@@ -1,0 +1,565 @@
+/// The SMTP submission session: a sans-I/O state machine for one connection (greeting, EHLO,
+/// mandatory TLS, AUTH, MAIL/RCPT/DATA with dot stuffing) that never delivers to a subset of the
+/// recipients and tells a message that may have left from one that certainly did not.
+namespace provider
+
+/// Preserve the original header and body bytes, except for every Bcc field including its
+/// continuation lines. In particular, a Bcc-looking line in the body is not a header.
+pub fn smtp_strip_bcc(message: [u8]) -> Option<Vec<u8>> {
+    let n: u64 = message.len()
+    let end: u64 = std.bytes.find(message, 0, n, b"\r\n\r\n")
+    if end == n || !std.bytes.is_valid_utf8(message[0..end]) { return .None }
+    let out: Vec<u8> = []
+    let skip: bool = false
+    let at: u64 = 0
+    while at <= end {
+        let stop: u64 = std.bytes.find(message, at, end, b"\r\n")
+        if at == stop || (message[at] != ' ' && message[at] != '\t') {
+            skip = stop - at >= 4 && scan_is(message, at, at + 4, "Bcc:")
+        }
+        if !skip { out.push_bytes(message[at..stop + 2]) }
+        at = stop + 2
+    }
+    out.push_bytes(message[end + 2..n])
+    .Some(out)
+}
+
+/// Append `message` to `out` with every line ending written as CRLF, a leading period on a
+/// line doubled and a final CRLF. Returns how many periods were added.
+fn smtpc_stuff(message: [u8], mut out: Vec<u8>) -> u64 {
+    let base: u64 = out.len()
+    let dots: u64 = 0
+    let start: bool = true
+    let i: u64 = 0
+    while i < message.len() {
+        let c: u8 = message[i]
+        i += 1
+        if c == '\r' || c == '\n' {
+            if c == '\r' && i < message.len() && message[i] == '\n' { i += 1 }
+            out.push_bytes(b"\r\n")
+            start = true
+        } else {
+            if start && c == '.' {
+                out.push('.')
+                dots += 1
+            }
+            out.push(c)
+            start = false
+        }
+    }
+    if !start || out.len() == base { out.push_bytes(b"\r\n") }
+    dots
+}
+
+/// Normalize line endings and protect a leading period on every line. The DATA terminator
+/// is separate.
+pub fn smtp_dot_stuff(message: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    smtpc_stuff(message, mut out)
+    out
+}
+
+/// In order of specificity. A generic temporary refusal, unlike an explicit rejection, can
+/// safely be tried again after a final SMTP reply.
+pub fn smtp_classify(code: u16, enhanced: str, text: str) -> ProviderError {
+    let lower: str = text.lower()
+    let failure: SendFailure = if code == 535 && (enhanced == "5.7.139" || lower.contains("smtpclientauthentication is disabled")) {
+        .SubmissionDisabled
+    } else if code == 530 || code == 534 || code == 535 || code == 538 {
+        .SignInNeeded
+    } else if code == 552 || enhanced == "5.2.3" || enhanced == "5.3.4" {
+        .MessageTooLarge
+    } else if enhanced.starts_with("5.1.7") || enhanced.starts_with("5.1.8")
+        || ((code == 550 || code == 553) && lower.contains("sender")) {
+        .SenderNotAllowed
+    } else if enhanced.starts_with("5.1.") || code == 551 || code == 553
+        || (code == 550 && (lower.contains("recipient") || lower.contains("mailbox") || lower.contains("user unknown"))) {
+        .RecipientRefused
+    } else if enhanced == "4.7.0" || enhanced == "4.7.1" || lower.contains("rate limit") {
+        .RateLimited { retry_after: .None }
+    } else if code >= 400 && code < 500 {
+        return .Refused
+    } else {
+        .ServerSaidNo { code: .Some(code), text: safe_text(text, 160) }
+    }
+    .SendRejected(failure)
+}
+
+/// One possibly multi-line reply; capabilities are tentative until the final EHLO line.
+struct SmtpcLines {
+    code: u16 = 0
+    count: u64 = 0
+    // The first bytes arrived while idle or before the command had left the transport pump.
+    unsolicited: bool = false
+    enhanced: str = ""
+    joined: Vec<u8> = []
+    caps: Vec<str> = []
+}
+
+/// A single, non-pipelining SMTP submission connection. The transport owns every byte it
+/// takes, in particular the only copy of the DATA payload once transfer has begun.
+pub struct SmtpSession {
+    config: SmtpConfig
+    input: LineBuffer
+    lines: SmtpcLines = SmtpcLines {}
+    stage: SmtpPhase = .Greeting
+    caps: Vec<str> = []
+    signed_in: bool = false
+    challenges: u8 = 0
+    last: Option<SmtpReply> = .None
+    out: Vec<u8> = []
+    peers: Vec<SmtpRecipient> = []
+    cursor: u64 = 0
+    denied: Option<SendFailure> = .None
+    deferred: Option<ProviderError> = .None
+    payload: Vec<u8> = []
+    begun: bool = false
+    completed: Vec<Delivery> = []
+}
+
+fn smtpc_clean_name(name: str) -> bool {
+    if name.len() == 0 { return false }
+    for i in 0..name.len() {
+        let c: u8 = name.byte(i)
+        if c <= ' ' || c == 127 { return false }
+    }
+    true
+}
+
+pub fn SmtpSession.new(config: SmtpConfig) -> SmtpSession {
+    let settings: SmtpConfig = config.clone()
+    if !smtpc_clean_name(settings.client_name) { settings.client_name = "[127.0.0.1]" }
+    SmtpSession { config: settings, input: LineBuffer.new(config.max_line) }
+}
+
+/// Start an SMTP session right after STARTTLS and the verified TLS handshake have completed:
+/// no new 220 greeting is awaited; the post-TLS EHLO is queued immediately (RFC 3207 §4.2).
+pub fn SmtpSession.after_starttls(config: SmtpConfig) -> SmtpSession {
+    let settings: SmtpConfig = config.clone()
+    settings.secure = true
+    let s: SmtpSession = SmtpSession.new(settings)
+    smtpc_hello(mut s)
+    s
+}
+
+pub fn SmtpSession.phase(s: SmtpSession) -> SmtpPhase {
+    s.stage
+}
+
+pub fn SmtpSession.ready(s: SmtpSession) -> bool {
+    s.stage == .Ready
+}
+
+pub fn SmtpSession.wants_tls(s: SmtpSession) -> bool {
+    s.stage == .TlsHandoff
+}
+
+pub fn SmtpSession.capabilities(s: SmtpSession) -> Vec<str> {
+    s.caps.clone()
+}
+
+pub fn SmtpSession.has_capability(s: SmtpSession, keyword: str) -> bool {
+    for line in s.caps {
+        let space: u64 = std.text.find_byte_in(line, 0, line.len(), ' ')
+        if scan_is(line, 0, space, keyword) { return true }
+    }
+    false
+}
+
+pub fn SmtpSession.size_limit(s: SmtpSession) -> Option<u64> {
+    for line in s.caps {
+        if line.starts_with("SIZE ") {
+            if scan_u64(line, 5, line.len()) is .Some(n) && n > 0 { return .Some(n) }
+        }
+    }
+    .None
+}
+
+pub fn SmtpSession.auth_mechanisms(s: SmtpSession) -> Vec<str> {
+    let mechanisms: Vec<str> = []
+    for line in s.caps {
+        if line.starts_with("AUTH ") {
+            let rest: str = line[5..line.len()].clone()
+            let words: Vec<str> = rest.split(" ")
+            for word in words {
+                if word.len() > 0 {
+                    let mechanism: str = std.text.upper(word)
+                    if !mechanisms.contains(mechanism) { mechanisms.push(mechanism) }
+                }
+            }
+        }
+    }
+    mechanisms
+}
+
+pub fn SmtpSession.authenticated(s: SmtpSession) -> bool {
+    s.signed_in
+}
+
+pub fn SmtpSession.last_reply(s: SmtpSession) -> Option<SmtpReply> {
+    s.last.clone()
+}
+
+pub fn SmtpSession.recipients(s: SmtpSession) -> Vec<SmtpRecipient> {
+    s.peers.clone()
+}
+
+pub fn SmtpSession.delivery(mut s: SmtpSession) -> Option<Delivery> {
+    let outcome: Delivery = s.completed.remove(0) ?? return .None
+    .Some(outcome)
+}
+
+pub fn SmtpSession.take_output(mut s: SmtpSession) -> Vec<u8> {
+    if s.stage == .Body && s.out.len() > 0 { s.begun = true }
+    std.mem.replace(mut s.out, [])
+}
+
+fn smtpc_close(mut s: SmtpSession, fault: ProviderError) {
+    if s.stage is .Mail | .Rcpt | .Data | .Body {
+        if s.begun {
+            s.completed.push(.Uncertain)
+        } else {
+            s.completed.push(.NotSent(fault.clone()))
+        }
+    }
+    if s.stage == .Auth {
+        for b in mut s.out { b = 0 }
+    }
+    s.out = []
+    s.payload = []
+    s.signed_in = false
+    s.stage = .Closed
+}
+
+pub fn SmtpSession.transport_closed(mut s: SmtpSession) {
+    smtpc_close(mut s, .Offline)
+}
+
+fn smtpc_command(mut s: SmtpSession, stage: SmtpPhase, text: str) {
+    s.out.push_bytes(text)
+    s.out.push_bytes(b"\r\n")
+    s.stage = stage
+}
+
+fn smtpc_hello(mut s: SmtpSession) {
+    let command: str = "EHLO ${s.config.client_name}"
+    smtpc_command(mut s, .Hello, command)
+}
+
+pub fn SmtpSession.tls_established(mut s: SmtpSession) fails { ProviderError } {
+    if !s.wants_tls() { fail .Protocol }
+    if s.input.buffered() > 0 {
+        smtpc_close(mut s, .Tls)
+        fail .Tls
+    }
+    s.input = LineBuffer.new(s.config.max_line)
+    s.caps.clear()
+    s.config.secure = true
+    smtpc_hello(mut s)
+}
+
+pub fn SmtpSession.quit(mut s: SmtpSession) {
+    if s.ready() { smtpc_command(mut s, .Quit, "QUIT") }
+}
+
+pub fn SmtpSession.authenticate(mut s: SmtpSession, mechanism: str, initial_response: [u8]) fails { ProviderError } {
+    if !s.ready() { fail .Protocol }
+    if !s.auth_mechanisms().contains(std.text.upper(mechanism)) { fail .Unsupported }
+    s.challenges = 0
+    s.signed_in = false
+    s.out.push_bytes("AUTH ${mechanism} ")
+    if initial_response.len() == 0 {
+        s.out.push('=')
+    } else {
+        s.out.push_bytes(b64_encode(initial_response))
+    }
+    s.out.push_bytes(b"\r\n")
+    s.stage = .Auth
+}
+
+/// The envelope paths are bare, already parsed addresses. Reject SMTP delimiters here before
+/// writing any part of a transaction, including when the bad address is the last forward-path.
+fn smtpc_path(address: str) -> bool fails { ProviderError } {
+    if !address.contains("@") { fail .Protocol }
+    for i in 0..address.len() {
+        let c: u8 = address.byte(i)
+        if c <= ' ' || c == 127 || c == '<' || c == '>' { fail .Protocol }
+    }
+    !std.bytes.is_ascii(address)
+}
+
+pub fn SmtpSession.submit(mut s: SmtpSession, envelope: Envelope, message: [u8]) fails { ProviderError } {
+    if !s.ready() || envelope.to.len() == 0 || envelope.to.len() > 1000 { fail .Protocol }
+    let sender_utf8: bool = smtpc_path(envelope.from)?
+    let recipient_utf8: bool = false
+    for address in envelope.to {
+        if smtpc_path(address)? { recipient_utf8 = true }
+    }
+    let .Some(stripped) = smtp_strip_bcc(message) else { fail .Protocol }
+    if !s.has_capability("SMTPUTF8") {
+        if sender_utf8 { fail .SendRejected(SendFailure.SenderNotAllowed) }
+        if recipient_utf8 { fail .SendRejected(SendFailure.RecipientRefused) }
+    }
+    let payload: Vec<u8> = []
+    let dots: u64 = smtpc_stuff(stripped, mut payload)
+    // RFC 1870: the declared size counts the message as sent, without the doubled periods.
+    let size: u64 = payload.len() - dots
+    if s.size_limit() is .Some(limit) && size > limit {
+        fail .SendRejected(SendFailure.MessageTooLarge)
+    }
+    let command: str = "MAIL FROM:<${envelope.from}>"
+    if s.has_capability("SIZE") { command.push(" SIZE=${size}") }
+    if !std.bytes.is_ascii(stripped) && s.has_capability("8BITMIME") { command.push(" BODY=8BITMIME") }
+    if sender_utf8 || recipient_utf8 { command.push(" SMTPUTF8") }
+
+    s.peers.clear()
+    for address in envelope.to {
+        s.peers.push(SmtpRecipient { address: address.clone() })
+    }
+    s.cursor = 0
+    s.denied = .None
+    s.deferred = .None
+    s.begun = false
+    s.payload = payload
+    smtpc_command(mut s, .Mail, command)
+}
+
+fn smtpc_conclude(mut s: SmtpSession, move delivery: Delivery, reset: bool) {
+    s.completed.push(delivery)
+    s.payload = []
+    s.begun = false
+    if reset {
+        smtpc_command(mut s, .Reset, "RSET")
+    } else {
+        s.stage = .Ready
+    }
+}
+
+fn smtpc_rcpt(mut s: SmtpSession) {
+    let command: str = "RCPT TO:<${s.peers[s.cursor].address}>"
+    smtpc_command(mut s, .Rcpt, command)
+}
+
+fn smtpc_recipient(mut s: SmtpSession, reply: SmtpReply, text: str) {
+    let code: u16 = reply.code
+    let accepted: bool = code == 250 || code == 251
+    let i: u64 = s.cursor
+    s.peers[i].code = code
+    s.peers[i].accepted = accepted
+    s.peers[i].enhanced = reply.enhanced.clone()
+    if !accepted {
+        let why: ProviderError = smtp_classify(code, reply.enhanced, text)
+        if code >= 500 {
+            if s.denied is .None { s.denied = .Some(SendFailure.RecipientRefused) }
+            if why is .SendRejected(f) {
+                if f is .SignInNeeded | .SubmissionDisabled | .SenderNotAllowed {
+                    s.denied = .Some(f.clone())
+                }
+            }
+        } else if s.deferred is .None {
+            s.deferred = .Some(why)
+        }
+    }
+    s.cursor += 1
+    if s.cursor < s.peers.len() && code != 421 {
+        smtpc_rcpt(mut s)
+        return
+    }
+
+    // Never send to a subset: finish collecting recipient statuses, then abandon the entire
+    // envelope on either a permanent refusal or a temporary one.
+    if s.denied is .Some(f) {
+        let outcome: Delivery = .Rejected(f.clone())
+        smtpc_conclude(mut s, outcome, code != 421)
+    } else if s.deferred is .Some(e) {
+        let outcome: Delivery = undelivered(e, false)
+        smtpc_conclude(mut s, outcome, code != 421)
+    } else {
+        smtpc_command(mut s, .Data, "DATA")
+    }
+}
+
+fn smtpc_auth_reply(mut s: SmtpSession, reply: SmtpReply, text: str) fails { ProviderError } {
+    if reply.code == 334 {
+        if s.challenges < 2 {
+            s.challenges += 1
+            s.out.push_bytes(b"\r\n")
+        } else {
+            s.out.push_bytes(b"*\r\n")
+        }
+        return
+    }
+    if reply.code == 421 { smtpc_close(mut s, .Offline) } else { s.stage = .Ready }
+    if reply.code == 235 {
+        s.signed_in = true
+        return
+    }
+    let why: ProviderError = smtp_classify(reply.code, reply.enhanced, text)
+    if why is .SendRejected(.SignInNeeded) { fail .Authorization }
+    fail why
+}
+
+fn smtpc_final(reply: SmtpReply, text: str) -> Delivery fails { ProviderError } {
+    if reply.code < 300 { return .Accepted { remote: "", thread: "" } }
+    if reply.code < 400 { fail .Protocol }
+    let why: ProviderError = smtp_classify(reply.code, reply.enhanced, text)
+    if reply.code < 500 { return undelivered(why, false) }
+    match move why {
+        .SendRejected(f) => .Rejected(f),
+        _ => .Rejected(SendFailure.ServerSaidNo { code: .Some(reply.code), text: reply.text.clone() }),
+    }
+}
+
+fn smtpc_setup(reply: SmtpReply, expected: u16, text: str) fails { ProviderError } {
+    if reply.code == expected { return }
+    if reply.code < 300 { fail .Protocol }
+    let why: ProviderError = smtp_classify(reply.code, reply.enhanced, text)
+    if why is .SendRejected(_) { fail .Refused }
+    fail why
+}
+
+fn smtpc_advance(mut s: SmtpSession, reply: SmtpReply, text: str, move caps: Vec<str>) fails { ProviderError } {
+    let code: u16 = reply.code
+    match s.stage {
+        .Greeting => {
+            smtpc_setup(reply, 220, text)?
+            smtpc_hello(mut s)
+        },
+        .Hello => {
+            smtpc_setup(reply, 250, text)?
+            s.caps = caps
+            if s.config.secure {
+                s.stage = .Ready
+            } else {
+                if !s.has_capability("STARTTLS") { fail .Tls }
+                smtpc_command(mut s, .StartTls, "STARTTLS")
+            }
+        },
+        .StartTls => {
+            if code != 220 { fail .Tls }
+            s.stage = .TlsHandoff
+        },
+        .Auth => smtpc_auth_reply(mut s, reply, text)?,
+        .Mail => {
+            if code == 250 {
+                smtpc_rcpt(mut s)
+            } else {
+                smtpc_conclude(mut s, undelivered(smtp_classify(code, reply.enhanced, text), false), false)
+            }
+        },
+        .Rcpt => smtpc_recipient(mut s, reply, text),
+        .Data => {
+            if code == 354 {
+                s.out = std.mem.replace(mut s.payload, [])
+                s.out.push_bytes(b".\r\n")
+                s.stage = .Body
+            } else {
+                smtpc_conclude(mut s, undelivered(smtp_classify(code, reply.enhanced, text), false), code != 421)
+            }
+        },
+        .Body => smtpc_conclude(mut s, smtpc_final(reply, text)?, false),
+        .Reset => s.stage = .Ready,
+        .Quit => s.stage = .Closed,
+        _ => {
+            if code != 421 { fail .Protocol }
+        },
+    }
+    if code == 421 || s.stage == .Closed { smtpc_close(mut s, .Offline) }
+}
+
+fn smtpc_enhanced(text: [u8]) -> str {
+    let n: u64 = text.len()
+    let start: u64 = 0
+    while start < n && std.text.is_ascii_space(text[start]) { start += 1 }
+    if n - start < 5 { return "" }
+    let first: u8 = text[start]
+    if (first != '2' && first != '4' && first != '5') || text[start + 1] != '.' { return "" }
+    let i: u64 = start + 2
+    while i < n && std.text.is_ascii_digit(text[i]) { i += 1 }
+    if i == start + 2 || i == n || text[i] != '.' { return "" }
+    i += 1
+    let last: u64 = i
+    while i < n && std.text.is_ascii_digit(text[i]) { i += 1 }
+    if i == last || (i < n && !std.text.is_ascii_space(text[i])) { return "" }
+    scan_text(text, start, i)
+}
+
+fn smtpc_capability(mut lines: SmtpcLines, bytes: [u8]) {
+    let line: str = safe_text(bytes, 160)
+    let n: u64 = line.len()
+    if n == 0 { return }
+    let end: u64 = std.text.find_byte_in(line, 0, n, ' ')
+    if n > 4 && line.byte(4) == '=' && scan_is(line, 0, 4, "AUTH") { end = 4 }
+    for i in 0..end {
+        let c: u8 = line.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' { return }
+    }
+    let keyword: str = scan_upper(line, 0, end)
+    // RFC 5321's first line ordinarily identifies the server. Tolerate servers that instead
+    // start immediately with one of the extensions we use.
+    if lines.count == 0 && keyword != "SIZE" && keyword != "STARTTLS" && keyword != "AUTH"
+        && keyword != "8BITMIME" && keyword != "SMTPUTF8" {
+        return
+    }
+    if end < n {
+        let params: str = std.text.trim(line[end + 1..n])
+        if params.len() > 0 {
+            keyword.push(" ")
+            keyword.push(params)
+        }
+    }
+    lines.caps.push(keyword)
+}
+
+fn smtpc_line(mut s: SmtpSession, line: [u8]) fails { ProviderError } {
+    let n: u64 = line.len()
+    let number: u32 = scan_u32(line, 0, 3) ?? 0
+    if number < 200 || number > 599 { fail .Protocol }
+    let code: u16 = number.to_u16()
+    if n > 3 && line[3] != ' ' && line[3] != '-' { fail .Protocol }
+    if s.lines.count > 0 && code != s.lines.code { fail .Protocol }
+    if s.lines.count >= s.config.max_reply_lines { fail .Limit }
+    let at: u64 = if n > 3 { 4 } else { 3 }
+    if s.lines.count == 0 {
+        s.lines.code = code
+        s.lines.enhanced = smtpc_enhanced(line[at..n])
+    } else {
+        s.lines.joined.push(' ')
+    }
+    if s.stage == .Hello && code == 250 { smtpc_capability(mut s.lines, line[at..n]) }
+    s.lines.joined.push_bytes(line[at..n])
+    s.lines.count += 1
+    if n > 3 && line[3] == '-' { return }
+
+    let lines: SmtpcLines = std.mem.replace(mut s.lines, SmtpcLines {})
+    let SmtpcLines { enhanced, joined, caps, unsolicited, .. } = move lines
+    if unsolicited && code != 421 { fail .Protocol }
+    let reply: SmtpReply = SmtpReply { code, enhanced, text: safe_text(joined, 160) }
+    let end: u64 = if joined.len() > 1024 { 1024 } else { joined.len() }
+    let text: str = scan_text(joined, 0, end)
+    s.last = .Some(reply.clone())
+    smtpc_advance(mut s, reply, text, caps)?
+}
+
+/// Stop at the STARTTLS response. The transport must report a verified upgrade before another
+/// line is interpreted. AUTH refusals are recoverable on the same connection.
+pub fn SmtpSession.receive(mut s: SmtpSession, bytes: [u8]) fails { ProviderError } {
+    if s.stage == .Closed { fail .Offline }
+    s.input.push(bytes)
+    try {
+        while s.stage != .Closed && !s.wants_tls() {
+            if s.input.buffered() > 0 && (s.ready() || s.out.len() > 0) { s.lines.unsolicited = true }
+            let .Some(line) = s.input.next_line()? else { break }
+            smtpc_line(mut s, line)?
+        }
+    } catch {
+        e => {
+            if !s.ready() || (e is .Limit | .Protocol) {
+                smtpc_close(mut s, e)
+            } else if s.input.buffered() > 0 {
+                s.lines.unsolicited = true
+            }
+            fail e
+        },
+    }
+}

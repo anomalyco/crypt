@@ -1,0 +1,193 @@
+/// Find in a conversation, on a message's document: the stretches of its text that blocks draw
+/// as words, and a copy of the document with matched byte ranges highlighted behind its runs.
+/// Pure data over `paper.Document` and `RfSpan`; the original document is never changed.
+namespace crypt
+
+/// Whether a find highlight may be painted behind run `r`: non-empty prose or link text, not a
+/// picture stand-in, a filled button, or monospace text.
+pub fn rf_markable(r: paper.Run) -> bool {
+    r.start < r.end && r.image == 0 && (r.flags & (paper.RUN_BUTTON | paper.INK_MONO)) == 0
+}
+
+/// Appends the joined byte stretches of `doc.runs[run_at .. run_at + run_n]` for one owner.
+/// Invalid runs are skipped; when `marks` is true, unmarkable runs close the open stretch.
+fn rf_mark_owner_stretches(
+    doc: paper.Document, run_at: u32, run_n: u32, marks: bool, mut out: Vec<RfSpan>
+) {
+    let lo = run_at.to_u64()
+    let hi = lo + run_n.to_u64()
+    if hi > doc.runs.len() { return }
+    let text_len = doc.text.len()
+    let has_open = false
+    let open = RfSpan { start: 0, end: 0 }
+    for i in lo..hi {
+        let r = doc.runs[i]
+        if r.start >= r.end || r.end.to_u64() > text_len { continue }
+        if marks && !rf_markable(r) {
+            if has_open {
+                out.push(open)
+                has_open = false
+            }
+            continue
+        }
+        if has_open && r.start == open.end {
+            open.end = r.end
+        } else {
+            if has_open { out.push(open) }
+            open = RfSpan { start: r.start, end: r.end }
+            has_open = true
+        }
+    }
+    if has_open { out.push(open) }
+}
+
+/// The stretches of `doc.text` that `blocks` draw as words, in block order, joining adjacent
+/// runs within each block or table cell. When `marks` is true, only markable runs are kept.
+pub fn rf_stretches(doc: paper.Document, blocks: Vec<paper.Block>, marks: bool) -> Vec<RfSpan> {
+    let out: Vec<RfSpan> = []
+    for b in blocks {
+        match b.kind {
+            .Rule => ()
+            .Pre => if !marks { rf_mark_owner_stretches(doc, b.run_at, b.run_n, marks, mut out) }
+            .Para | .Heading { level: _ } => rf_mark_owner_stretches(doc, b.run_at, b.run_n, marks, mut out)
+            .Table { table } => {
+                let t_ix = table.to_u64()
+                if t_ix < doc.tables.len() {
+                    let t = doc.tables[t_ix]
+                    let c_lo = t.cell_at.to_u64()
+                    let c_hi = c_lo + t.rows.to_u64() * t.cols.to_u64()
+                    if c_hi <= doc.cells.len() {
+                        for ci in c_lo..c_hi {
+                            let cell = doc.cells[ci]
+                            rf_mark_owner_stretches(doc, cell.run_at, cell.run_n, marks, mut out)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Filters `marks` to non-empty byte ranges inside `text_len`, and maps `current` to its index
+/// in the kept list (or the kept list's length when no kept mark is the current one).
+fn rf_mark_clean(marks: Vec<RfSpan>, text_len: u64, current: u64) -> (Vec<RfSpan>, u64) {
+    let clean: Vec<RfSpan> = []
+    let active: u64 = 0
+    let has_active = false
+    for i in 0..marks.len() {
+        let m = marks[i]
+        if m.start < m.end && m.end.to_u64() <= text_len {
+            if i == current {
+                active = clean.len()
+                has_active = true
+            }
+            clean.push(m)
+        }
+    }
+    let cur = if has_active { active } else { clean.len() }
+    (clean, cur)
+}
+
+/// The index of the first mark in ascending `marks` whose `end` lies past `pos`, or `marks.len()`.
+fn rf_mark_first(marks: Vec<RfSpan>, pos: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = marks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if marks[mid].end <= pos { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Writes `r` into `out_runs`, splitting a markable run at every mark in `marks` that touches it
+/// and painting the matched pieces with `strong` (for index `active`) or `quiet`.
+fn rf_mark_split_run(
+    r: paper.Run, marks: Vec<RfSpan>, active: u64, quiet: u32, strong: u32,
+    mut out_runs: Vec<paper.Run>
+) {
+    if !rf_markable(r) || marks.len() == 0 {
+        out_runs.push(r)
+        return
+    }
+    let first = rf_mark_first(marks, r.start)
+    if first >= marks.len() || marks[first].start >= r.end {
+        out_runs.push(r)
+        return
+    }
+    let cursor = r.start
+    let k = first
+    while k < marks.len() {
+        let m = marks[k]
+        if m.start >= r.end { break }
+        let seg_start = if m.start > cursor { m.start } else { cursor }
+        let seg_end = if m.end < r.end { m.end } else { r.end }
+        if seg_start < seg_end {
+            if cursor < seg_start {
+                out_runs.push(paper.Run { start: cursor, end: seg_start, ..r })
+            }
+            let mark_fill = if k == active { strong } else { quiet }
+            out_runs.push(paper.Run { start: seg_start, end: seg_end, fill: mark_fill, ..r })
+            cursor = seg_end
+        }
+        k += 1
+    }
+    if cursor < r.end {
+        out_runs.push(paper.Run { start: cursor, end: r.end, ..r })
+    }
+}
+
+/// Remaps an old `(run_at, run_n)` range through `at`, clamping to `old_runs` first so a
+/// malformed block or cell cannot index past `at`.
+fn rf_mark_remap(at: Vec<u32>, old_runs: u64, run_at: u32, run_n: u32) -> (u32, u32) {
+    let lo_raw = run_at.to_u64()
+    let hi_raw = lo_raw + run_n.to_u64()
+    let lo = if lo_raw > old_runs { old_runs } else { lo_raw }
+    let hi = if hi_raw > old_runs { old_runs } else { hi_raw }
+    let new_at = at[lo]
+    let new_end = at[hi]
+    (new_at, new_end - new_at)
+}
+
+/// A copy of `doc` in which every markable run touched by `marks` is split at the mark bounds
+/// and painted with `strong` (for `marks[current]`) or `quiet` (for every other mark). All else
+/// is as it was: the text, the blocks and cells (their runs counted again), and every link and
+/// picture with all it carries, so the copy draws and presses as the document does.
+pub fn rf_marked(
+    doc: paper.Document, marks: Vec<RfSpan>, current: u64, quiet: u32, strong: u32
+) -> paper.Document {
+    let (clean, active) = rf_mark_clean(marks, doc.text.len(), current)
+    let out = paper.Document.new()
+    out.text = doc.text.clone()
+
+    let old_runs = doc.runs.len()
+    let at: Vec<u32> = []
+    for i in 0..old_runs {
+        at.push(out.runs.len().to_u32())
+        rf_mark_split_run(doc.runs[i], clean, active, quiet, strong, mut out.runs)
+    }
+    at.push(out.runs.len().to_u32())
+
+    for b in doc.blocks {
+        let (ra, rn) = rf_mark_remap(at, old_runs, b.run_at, b.run_n)
+        out.blocks.push(paper.Block { run_at: ra, run_n: rn, ..b })
+    }
+    for t in doc.tables { out.tables.push(t) }
+    for c in doc.cells {
+        let (ra, rn) = rf_mark_remap(at, old_runs, c.run_at, c.run_n)
+        out.cells.push(paper.Cell { run_at: ra, run_n: rn, ..c })
+    }
+    // Only their text is owned: whatever else a link or a picture holds comes over as it is.
+    for l in doc.links {
+        out.links.push(paper.Link { href: l.href.clone(), host: l.host.clone(), ..l })
+    }
+    for im in doc.images {
+        out.images.push(paper.Image { src: im.src.clone(), alt: im.alt.clone(), ..im })
+    }
+    out.trackers = doc.trackers
+    out.blocked_images = doc.blocked_images
+    out.hidden = doc.hidden
+    out.dropped = doc.dropped
+    out.truncated = doc.truncated
+    out
+}

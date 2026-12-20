@@ -1,0 +1,242 @@
+/// Reading the answer of Google's OAuth token endpoint to a code exchange or a refresh, without
+/// I/O. Non-2xx replies map OAuth `error` and `error_description` fields to fixed `ProviderError`
+/// values so server text never leaves this function. Replies in 200..300 are scanned in place with
+/// `std.json.Cursor` so tokens move straight from `body` into pre-reserved `Vec<u8>` buffers
+/// without entering a `str`, and both buffers are wiped if any rule fails.
+namespace provider
+
+@derive(Copy, Eq)
+struct ConsenttMeta {
+    lifetime_s: u64
+    granted: ConsentAccess
+}
+
+struct ConsenttScan {
+    access_ok: bool = false
+    refresh_ok: bool = true
+    expires_in: Option<u64> = .None
+    scope: Option<str> = .None
+    token_type: Option<str> = .None
+}
+
+fn consentt_error_word(root: std.json.Value, key: str) -> str {
+    if !(root is .Object { .. }) { return "" }
+    match root.get(key) ?? std.json.Value.Null {
+        .Str { value } => value.clone(),
+        _ => "",
+    }
+}
+
+fn consentt_contains_ascii(haystack: str, needle: str) -> bool {
+    let m: u64 = needle.len()
+    if m == 0 { return true }
+    if haystack.len() < m { return false }
+    let limit: u64 = haystack.len() - m + 1
+    for i in 0..limit {
+        if scan_is(haystack, i, i + m, needle) { return true }
+    }
+    false
+}
+
+fn consentt_refusal(status: u16, body: [u8], renewing: bool) -> ProviderError {
+    let root: std.json.Value = json_parse(body, "token") ?? std.json.Value.Null
+    let error: str = consentt_error_word(root, "error")
+    let desc: str = consentt_error_word(root, "error_description")
+    if error == "deleted_client" { return .Provider(ProviderFailure.local(.Permission, "clientDeleted")) }
+    if error == "disabled_client" { return .Provider(ProviderFailure.local(.Permission, "clientDisabled")) }
+    if error == "invalid_client" && consentt_contains_ascii(desc, "not found") {
+        return .Provider(ProviderFailure.local(.Permission, "clientNotFound"))
+    }
+    if error == "invalid_client" || error == "unauthorized_client" || error == "redirect_uri_mismatch" {
+        return .Provider(ProviderFailure.local(.Permission, "clientInvalid"))
+    }
+    if renewing && error == "invalid_grant" { return .Provider(ProviderFailure.local(.Permission, "grantEnded")) }
+    if error == "invalid_grant" || error == "access_denied" { return .Authorization }
+    let kind: FailureKind = if error == "temporarily_unavailable" { .Unavailable } else {
+        match status {
+            400 | 422 => .InvalidRequest,
+            401 | 403 => .Permission,
+            404 => .NotFound,
+            429 => .RateLimited,
+            500..=599 => .Unavailable,
+            _ => .Refused,
+        }
+    }
+    let reason: str = match error {
+        "" => "absent",
+        "invalid_request" | "invalid_scope" | "unsupported_grant_type" => error.clone(),
+        "server_error" | "temporarily_unavailable" | "slow_down" => error.clone(),
+        _ => "unrecognized",
+    }
+    .Provider(ProviderFailure { kind, status: .Some(status), reason })
+}
+
+fn consentt_once(mut seen: u64, bit: u64) -> bool {
+    let mask: u64 = 1u64 << bit
+    if (seen & mask) != 0 { return false }
+    seen |= mask
+    true
+}
+
+fn consentt_parse_ttl(text: str) -> Option<u64> {
+    let n: u64 = text.len()
+    let from: u64 = scan_spaces(text, 0, n)
+    let to: u64 = n
+    while to > from && text.byte(to - 1) == ' ' { to -= 1 }
+    scan_u64(text, from, to)
+}
+
+/// Validate raw JSON string bytes for a token (visible ASCII, `\/` as the only allowed escape,
+/// decoded length within `max_len`) and copy the decoded bytes into pre-reserved `out`.
+fn consentt_copy_token(raw: [u8], max_len: u64, allow_empty: bool, mut out: Vec<u8>) -> bool {
+    let n: u64 = raw.len()
+    if n == 0 { return allow_empty }
+    if n > max_len * 2 { return false }
+    out.reserve(n)
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = raw[i]
+        if b == '\\' {
+            if i + 1 >= n || raw[i + 1] != '/' { return false }
+            out.push('/')
+            i += 2
+        } else {
+            if b <= ' ' || b >= 127 { return false }
+            out.push(b)
+            i += 1
+        }
+        if out.len() > max_len { return false }
+    }
+    out.len() > 0 && consent_visible(out)
+}
+
+fn consentt_read_token(value: std.json.Cursor, max_len: u64, allow_empty: bool, mut valid: bool, mut out: Vec<u8>) -> bool fails { std.json.Bad } {
+    match value.kind()? {
+        .Null => true,
+        .Str => {
+            valid = consentt_copy_token(value.as_str_raw()?, max_len, allow_empty, mut out)
+            true
+        },
+        .Bool | .Number | .Array | .Object => false,
+    }
+}
+
+fn consentt_read_str(value: std.json.Cursor, mut dest: Option<str>) -> bool fails { std.json.Bad } {
+    match value.kind()? {
+        .Null => true,
+        .Str => {
+            dest = .Some(value.as_str()?)
+            true
+        },
+        .Bool | .Number | .Array | .Object => false,
+    }
+}
+
+fn consentt_walk(body: [u8], mut access: Vec<u8>, mut refresh: Vec<u8>) -> Option<ConsenttScan> fails { std.json.Bad } {
+    let c: std.json.Cursor = std.json.Cursor.new(body)
+    let seen: u64 = 0
+    let access_ok: bool = false
+    let refresh_ok: bool = true
+    let expires_in: Option<u64> = .None
+    let scope: Option<str> = .None
+    let token_type: Option<str> = .None
+    while c.next_field()? is .Some(f) {
+        if f.key_eq("access_token") {
+            if !consentt_once(mut seen, 0) || !consentt_read_token(f.value, 8192, false, mut access_ok, mut access)? { return .None }
+        } else if f.key_eq("refresh_token") {
+            if !consentt_once(mut seen, 1) || !consentt_read_token(f.value, CONSENT_REFRESH_MAX, true, mut refresh_ok, mut refresh)? { return .None }
+        } else if f.key_eq("expires_in") {
+            if !consentt_once(mut seen, 2) { return .None }
+            match f.value.kind()? {
+                .Null => (),
+                .Number => { expires_in = .Some(f.value.as_u64()?) },
+                .Str => {
+                    let .Some(ttl) = consentt_parse_ttl(f.value.as_str()?) else { return .None }
+                    expires_in = .Some(ttl)
+                },
+                .Bool | .Array | .Object => return .None,
+            }
+        } else if f.key_eq("scope") {
+            if !consentt_once(mut seen, 3) || !consentt_read_str(f.value, mut scope)? { return .None }
+        } else if f.key_eq("token_type") {
+            if !consentt_once(mut seen, 4) || !consentt_read_str(f.value, mut token_type)? { return .None }
+        }
+    }
+    if !c.at_end() { return .None }
+    .Some(ConsenttScan { access_ok, refresh_ok, expires_in, scope, token_type })
+}
+
+fn consentt_extra_scope(word: str) -> bool {
+    match word {
+        "https://www.googleapis.com/auth/gmail.compose" | "https://www.googleapis.com/auth/gmail.send" => true,
+        "https://www.googleapis.com/auth/gmail.labels" | "https://www.googleapis.com/auth/gmail.metadata" => true,
+        "openid" | "email" => true,
+        "https://www.googleapis.com/auth/userinfo.email" | "https://www.googleapis.com/auth/userinfo.profile" => true,
+        _ => false,
+    }
+}
+
+fn consentt_scope(scope: Option<str>, asked: ConsentAccess, renewing: bool) -> Option<ConsentAccess> fails { ProviderError } {
+    let .Some(text) = scope else { return .Some(asked) }
+    let has_modify: bool = false
+    let has_read: bool = false
+    let words: Vec<str> = text.split(" ")
+    for word in words {
+        if word.len() > 0 {
+            if word == CONSENT_SCOPE_MODIFY {
+                has_modify = true
+            } else if word == CONSENT_SCOPE_READ {
+                has_read = true
+            } else if !consentt_extra_scope(word) {
+                fail .Provider(ProviderFailure.local(.Permission, "unexpectedScope"))
+            }
+        }
+    }
+    if asked is .Modify {
+        if has_modify { return .Some(ConsentAccess.Modify) }
+        if has_read { return .Some(ConsentAccess.ReadOnly) }
+        if !renewing { fail .Provider(ProviderFailure.local(.Permission, "readDenied")) }
+        return .None
+    }
+    if has_modify { fail .Provider(ProviderFailure.local(.Permission, "unexpectedScope")) }
+    if has_read { .Some(ConsentAccess.ReadOnly) } else { .None }
+}
+
+fn consentt_answer(body: [u8], asked: ConsentAccess, renewing: bool, mut access: Vec<u8>, mut refresh: Vec<u8>) -> ConsenttMeta fails { ProviderError } {
+    let scanned: Option<ConsenttScan> = try { consentt_walk(body, mut access, mut refresh)? } catch { std.json.Bad { .. } => fail .Protocol }
+    let .Some(scan) = move scanned else { fail .Protocol }
+    let allowed: Option<ConsentAccess> = consentt_scope(scan.scope, asked, renewing)?
+    let .Some(kind) = scan.token_type else { fail .Protocol }
+    if kind.len() != 6 || !scan_is(kind, 0, 6, "Bearer") { fail .Protocol }
+    let .Some(granted) = allowed else { fail .Authorization }
+    let .Some(raw_ttl) = scan.expires_in else { fail .Protocol }
+    if raw_ttl == 0 { fail .Protocol }
+    let lifetime_s: u64 = if raw_ttl > 86400 { 86400 } else { raw_ttl }
+    if !scan.access_ok || !scan.refresh_ok { fail .Protocol }
+    ConsenttMeta { lifetime_s, granted }
+}
+
+/// Read Google's OAuth token reply (`status` and `body`) for `asked`, either from an initial code
+/// exchange (`renewing` false) or a refresh (`renewing` true).
+///
+/// A non-2xx status never returns tokens: it fails `.Authorization` for a rejected code or
+/// `access_denied`, `.Provider` (`Permission`) with a fixed client or `"grantEnded"` reason when
+/// the client or refresh grant was refused, and `.Provider` with `status` and an allowlisted
+/// reason otherwise. A 2xx body must be one JSON object with `token_type` `"Bearer"`, positive
+/// `expires_in` (capped at 86400), an allowed `scope` granting at most `asked`, a visible-ASCII
+/// `access_token` (1..=8192 bytes) and an optional visible-ASCII `refresh_token`
+/// (1..=`CONSENT_REFRESH_MAX` bytes).
+pub fn consent_tokens(status: u16, body: [u8], asked: ConsentAccess, renewing: bool) -> ConsentTokens fails { ProviderError } {
+    if status < 200 || status >= 300 { fail consentt_refusal(status, body, renewing) }
+    let access: Vec<u8> = []
+    let refresh: Vec<u8> = []
+    let outcome: Result<ConsenttMeta, ProviderError> = try { .Ok(consentt_answer(body, asked, renewing, mut access, mut refresh)?) } catch { e => .Err(e) }
+    match move outcome {
+        .Ok(meta) => ConsentTokens { access, refresh, lifetime_s: meta.lifetime_s, granted: meta.granted },
+        .Err(e) => {
+            consent_wipe(mut access)
+            consent_wipe(mut refresh)
+            fail e
+        },
+    }
+}

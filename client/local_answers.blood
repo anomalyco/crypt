@@ -1,0 +1,708 @@
+/// Local answers: a question asked of the mail this app keeps here, and a brief of it. Both
+/// are read from this process's own store (`post` `Know.Ask` and `Know.Morning`, which only
+/// read one snapshot and are worked out by rule) and from nowhere else: no model, no network,
+/// no service's link. The command menu has two rows for them. "Ask your mail" turns the menu
+/// into a question's field: Return asks, the sentence the store quotes stands over the
+/// conversations it was drawn from, each with the passage read of it, and Return on one opens
+/// that conversation at that exact message. "Brief" turns the menu into what came in from
+/// people since last evening, what is on today and who is waiting, each row its conversation.
+/// Escape on a conversation opened from either goes back to the menu it was opened from.
+///
+/// Nothing here runs by itself: a question is asked only by the person's Return, a brief is
+/// read only when its row is chosen, and neither is read again unless asked again. An answer
+/// belongs to the asking that made it (`round`) and is dropped when the question has changed,
+/// the menu was closed or another asking took its place. A sentence is shown as an answer
+/// only when the passage it cites holds it (`la_quoted`), and a conversation is a source only
+/// in an account the directory lists.
+///
+/// This file holds the feature's types, its control and its hooks. The other files add
+/// functions over these types and never add fields, variants or second definitions:
+///   local_answers_wire.blood  the store's contract: the two commands, their guard, and the
+///                             strict reading of `Asked` and `Morning`
+///       la_question(text: str) -> str
+///       la_reads_as_question(text: str) -> bool
+///       la_command(ask: KnowAsk) -> str
+///       la_guard(json: str) -> bool
+///       la_quoted(passage: str, quote: str) -> bool
+///       la_read_asked(data: std.json.Value, question: str, accounts: Vec<Account>) -> Option<LocalAnswer>
+///       la_read_morning(data: std.json.Value, accounts: Vec<str>) -> Option<LocalBrief>
+///       la_since_ms(c: Clock) -> i64
+///   local_answers_text.blood  every sentence the two menus say
+///       la_title(mode: PaletteMode) -> str
+///       la_hint(s: Shell) -> str
+///       la_quiet(s: Shell) -> str
+///       la_fault(name: str, words: str, brief: bool) -> str
+///       la_ask_row(question: str) -> str
+///       la_search_row(question: str) -> str
+///       la_source_who(src: AnswerSource) -> str
+///       la_source_words(src: AnswerSource) -> str
+///       la_brief_lead(item: BriefItem) -> str
+///       la_brief_words(item: BriefItem) -> str
+///       la_brief_when(item: BriefItem, c: Clock) -> str
+///       la_brief_also(item: BriefItem) -> str
+///   local_answers_view.blood  the rows' block of the sheet: the banner, the rows, the quiet line
+///       la_rows(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>)
+namespace crypt
+
+/// The longest question, in bytes (the store refuses more than 1,024).
+pub const LA_QUESTION_MAX: u64 = 1024
+/// Conversations one answer is drawn from, at most (the store names four).
+pub const LA_SOURCES: u64 = 4
+/// Accounts one brief may name, at most: more is no command the store's loop runs.
+pub const LA_ACCOUNTS_MAX: u64 = 1024
+/// Conversations the store names in each of the brief's two lists, at most.
+pub const LA_NAMED: u64 = 50
+/// Rows the brief lists of what came in and of who is waiting, each at most: the banner
+/// says how many there are in all.
+pub const LA_BRIEF_ROWS: u64 = 6
+/// "Reading your mail…" waits this long before it shows, so an answer that comes at once
+/// never flashes it.
+pub const LA_PAUSE_MS: u64 = 300
+
+/// One conversation an answer is drawn from (the store's `Asked.sources[]`), as read and
+/// checked (local_answers_wire.blood). Every word in it is the mail's own: shown, never run.
+@derive(Clone)
+pub struct AnswerSource {
+    /// The conversation, by its account and id exactly as the store named it.
+    key: Key = Key {}
+    /// The one message the passage was read of: the reader opens at it.
+    message: str = ""
+    /// Who wrote that message: a clean name, else the address.
+    from: str = ""
+    /// The conversation's subject as All mail shows it; "" when it has none.
+    subject: str = ""
+    /// When that message was sent (UTC ms).
+    date_ms: i64 = 0
+    /// What was read of it for the question: whole sentences, 600 characters at most.
+    passage: str = ""
+}
+
+/// The store's answer to one question.
+pub struct LocalAnswer {
+    /// The question it answers, as the store read it.
+    question: str = ""
+    /// Best first, one a conversation, `LA_SOURCES` at most; none when nothing found answers.
+    sources: Vec<AnswerSource> = []
+    /// The one sentence the store quotes as the answer, and the source it is quoted from
+    /// (`sources[cite]`). "" when the store quoted none, or when the passage cited does not
+    /// hold the sentence: then nothing stands as an answer, and the sources are only listed.
+    quote: str = ""
+    cite: u64 = 0
+}
+
+/// What a row of the brief is.
+@derive(Copy, Eq)
+pub enum BriefKind {
+    /// Came in from a person since last evening and is still unread.
+    New
+    /// An invitation on today.
+    Event
+    /// A reminder that comes back today.
+    Back
+    /// A follow-up whose time comes today, still unanswered.
+    FollowUp
+    /// A task due today or before.
+    Task
+    /// From before last evening: someone asked something and has no answer yet.
+    Waiting
+}
+
+/// One conversation the brief names (the store's `Named`).
+@derive(Clone)
+pub struct BriefItem {
+    kind: BriefKind = BriefKind.New
+    key: Key = Key {}
+    /// Who (a clean name) for `New` and `Waiting`; "" for the dated kinds.
+    who: str = ""
+    /// The conversation's subject; an invitation's or a task's title.
+    subject: str = ""
+    /// When it came, starts, comes back or is due (UTC ms).
+    at_ms: i64 = 0
+    all_day: bool = false
+}
+
+/// The store's brief, as read and checked: its items in the order the menu lists them (what
+/// came in, then today's dated things, then who is waiting), and how many conversations the
+/// store counted for the two lists it only names the first of.
+pub struct LocalBrief {
+    items: Vec<BriefItem> = []
+    new_total: u64 = 0
+    waiting_total: u64 = 0
+}
+
+/// What the brief's banner counts, for the rows as they stand now (`la_brief_counts`).
+@derive(Copy)
+pub struct BriefCounts {
+    fresh: u64 = 0
+    dated: u64 = 0
+    waiting: u64 = 0
+}
+
+/// Where one asking stands.
+@derive(Copy, Eq)
+pub enum AnswerLoad { Idle, Asked, Here, Failed }
+
+/// Everything the client keeps about local answers. `Shell.answers`.
+pub struct LocalAnswers {
+    /// The mailbox is this process's own store (the host says so, shell.blood
+    /// `set_local_mail`). False, as a new `Shell` has it: nothing here is offered, queued or sent.
+    local: bool = false
+
+    /// Counts askings of a question: an answer for an earlier one is dropped.
+    round: u64 = 0
+    /// The question last asked; "" before any. Only its answer is kept.
+    question: str = ""
+    load: AnswerLoad = AnswerLoad.Idle
+    asked_ms: u64 = 0
+    /// Why it could not be answered, in words for the person; "" when it was.
+    fault: str = ""
+    answer: LocalAnswer = LocalAnswer {}
+    /// The mailbox revision the answer was read at: a later one says the mail has changed since.
+    revision: u64 = 0
+    /// The source last opened: the menu comes back with its cursor on it.
+    at: u64 = 0
+
+    /// The same for the brief: its askings, where the last one stands, and what it read.
+    brief_round: u64 = 0
+    brief_load: AnswerLoad = AnswerLoad.Idle
+    brief_asked_ms: u64 = 0
+    brief_fault: str = ""
+    brief: LocalBrief = LocalBrief {}
+    /// The accounts it was asked for, exactly: the place on screen then (`la_scope_accounts`).
+    /// What it names outside them is no part of it.
+    brief_accounts: Vec<str> = []
+    /// Whose mail that is, for the banner: an account's name, or "All accounts".
+    brief_title: str = ""
+    /// What counts as new: since this instant (the evening before, `la_since_ms`).
+    brief_since_ms: i64 = 0
+    brief_revision: u64 = 0
+    /// The item last opened: the menu comes back with its cursor on its row.
+    brief_at: u64 = 0
+
+    /// The conversation opened from an answer's source or a row of the brief: Escape there
+    /// goes back to that menu. No key when what is read was opened any other way.
+    reading: Key = Key {}
+    from_brief: bool = false
+}
+
+/// A request to this process's own store (`ReqKind.Know`). Written by `la_command`, sent as
+/// `Work.LocalAnswer` (bridge.blood): typed, never a service's command.
+@derive(Clone)
+pub enum KnowAsk {
+    /// `Know.Ask`: `question`, in asking `round`.
+    Question { round: u64, question: str, accounts: Vec<str> }
+    /// `Know.Morning`: what is new since `since_ms` for exactly `accounts`, in asking `round`.
+    Brief { round: u64, since_ms: i64, accounts: Vec<str> }
+}
+
+/// What the person does with local answers (`Act.Know`).
+@derive(Clone)
+pub enum KnowAct {
+    /// "Ask your mail": the command menu as a question's field. Nothing is asked yet.
+    AskOpen
+    /// Return on a question: ask the store. The only way a `Know.Ask` is queued.
+    Ask { question: str }
+    /// Open the conversation of the answer's source `index`, at the message it cites.
+    Source { index: u64 }
+    /// Nothing answers the question: search the mail for its words instead.
+    Search
+    /// "Brief": the command menu as the brief, read now. The only way a `Know.Morning` is queued.
+    BriefOpen
+    CopyBrief { round: u64 }
+    /// Open the conversation of the brief's item `index`.
+    BriefRow { index: u64 }
+}
+
+// What is on screen.
+
+/// Whether the command menu is one of this file's two.
+pub fn la_owns(mode: PaletteMode) -> bool { mode is .Ask | .Brief }
+
+/// Whether a question or a brief may be asked from here: the mailbox is this process's own
+/// store, its accounts are read and there is one, and no message is being written.
+pub fn la_offered(s: Shell) -> bool {
+    s.answers.local && s.dir.loaded && s.dir.accounts.len() > 0 && !s.draft.open
+}
+
+fn la_live(s: Shell, mode: PaletteMode) -> bool { s.palette.open && s.palette.mode == mode }
+
+/// The question in the menu's field, as the store would be asked it; "" when nothing is typed.
+pub fn la_typed(s: Shell) -> str { la_question(s.palette.query.value) }
+
+/// Whether what is typed is the question last asked: its answer, its wait or its failure is
+/// what the menu shows. Any other words are a question not asked yet.
+pub fn la_current(s: Shell) -> bool {
+    s.answers.question != "" && s.answers.load != AnswerLoad.Idle && la_typed(s) == s.answers.question
+}
+
+/// Whether the answer held answers what is typed.
+pub fn la_shown(s: Shell) -> bool { la_current(s) && s.answers.load == AnswerLoad.Here }
+
+/// Whether the mailbox has changed since the answer on screen was read, as far as is known
+/// here (the revision the last list, directory or notice named).
+pub fn la_changed(s: Shell) -> bool { la_shown(s) && s.net.revision != s.answers.revision }
+
+/// The same for the brief.
+pub fn la_brief_changed(s: Shell) -> bool {
+    s.answers.brief_load == AnswerLoad.Here && s.net.revision != s.answers.brief_revision
+}
+
+/// Whether `account` is one the directory lists: only such an account's mail is a source,
+/// and only its conversations are opened.
+pub fn la_account(s: Shell, account: str) -> bool {
+    if account == "" { return false }
+    for a in s.dir.accounts {
+        if a.id == account { return true }
+    }
+    false
+}
+
+/// Whether the list on screen holds `key` as read: read here since the brief named it new.
+fn la_read_since(s: Shell, key: Key) -> bool {
+    if s.row_of(key) is .Some(i) { return !s.rows[i].unread }
+    false
+}
+
+/// The brief's items the menu lists, as indexes into `LocalBrief.items`, in its order: what
+/// came in and is still unread here (`LA_BRIEF_ROWS` at most), today's dated things still
+/// ahead (a whole day's stay all day), and who is waiting (`LA_BRIEF_ROWS` at most).
+pub fn la_brief_listed(s: Shell) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let now = s.clock.now_ms.to_i64()
+    let fresh: u64 = 0
+    let waiting: u64 = 0
+    for i in 0..s.answers.brief.items.len() {
+        let kind = s.answers.brief.items[i].kind
+        if kind == BriefKind.New {
+            if fresh >= LA_BRIEF_ROWS || la_read_since(s, s.answers.brief.items[i].key) { continue }
+            fresh += 1
+        } else if kind == BriefKind.Waiting {
+            if waiting >= LA_BRIEF_ROWS { continue }
+            waiting += 1
+        } else if !s.answers.brief.items[i].all_day && s.answers.brief.items[i].at_ms < now {
+            continue
+        }
+        out.push(i)
+    }
+    out
+}
+
+/// What the brief's banner counts: the conversations the store counted as new, less those
+/// read here since; today's dated things still ahead; and who is waiting.
+pub fn la_brief_counts(s: Shell) -> BriefCounts {
+    let now = s.clock.now_ms.to_i64()
+    let read: u64 = 0
+    let dated: u64 = 0
+    for item in s.answers.brief.items {
+        if item.kind == BriefKind.New {
+            if la_read_since(s, item.key) { read += 1 }
+        } else if item.kind != BriefKind.Waiting && (item.all_day || item.at_ms >= now) {
+            dated += 1
+        }
+    }
+    let total = s.answers.brief.new_total
+    BriefCounts { fresh: if total > read { total - read } else { 0 }, dated, waiting: s.answers.brief.waiting_total }
+}
+
+/// Questions and briefs respect the current space. Otherwise use every account in a unified place or a
+/// search is on screen, else the one account the place on screen belongs to. A place the
+/// directory no longer lists names none: a brief is never widened to every account.
+fn la_scope_accounts(s: Shell) -> Vec<str> {
+    let out: Vec<str> = []
+    if spaces_scope(s.list.scope) {
+        for group in s.prefs.spaces {
+            if spaces_id(group) != s.list.scope { continue }
+            for account in group.accounts {
+                if la_account(s, account) { out.push(account.clone()) }
+            }
+            break
+        }
+        return out
+    }
+    let all = s.search.open || s.list.scope.starts_with("@")
+    for p in s.dir.places {
+        if p.id != s.list.scope { continue }
+        if p.unified { all = true } else if !all && la_account(s, p.account) { out.push(p.account.clone()) }
+        break
+    }
+    if all {
+        out.clear()
+        for a in s.dir.accounts { out.push(a.id.clone()) }
+    }
+    out
+}
+
+/// Whose mail a brief for `accounts` is about, for its banner.
+fn la_scope_title(s: Shell, accounts: Vec<str>) -> str {
+    if spaces_scope(s.list.scope) && s.place_of(s.list.scope) is .Some(i) { return s.dir.places[i].name.clone() }
+    if accounts.len() == 1 { return pane_account_name(s, accounts[0]) }
+    if accounts.len() == 0 { return "" }
+    "All accounts"
+}
+
+// The menu.
+
+/// The menu as `mode`, with `words` in its field and the cursor on row `cursor`, as far as
+/// there are rows. No request is made here.
+fn la_show(mut s: Shell, mode: PaletteMode, words: str, cursor: u64) {
+    s.link = LinkCard {}
+    s.folders_open = false
+    s.palette.open = true
+    s.palette.mode = mode
+    s.palette.loading = false
+    s.palette.query.set(words)
+    s.palette.cursor = cursor
+    s.palette.first = 0
+    palette_refresh(mut s)
+    s.focus_next = fid_palette()
+}
+
+/// "Ask your mail": the menu as a question's field. A new opening starts with nothing
+/// asked, so no earlier answer stands as if it were asked now; whatever was on its way for
+/// an earlier question is retired.
+fn la_ask_open(mut s: Shell) {
+    if !la_offered(s) { return }
+    s.answers.round += 1
+    s.answers.question = ""
+    s.answers.load = AnswerLoad.Idle
+    s.answers.fault = ""
+    s.answers.answer = LocalAnswer {}
+    s.answers.at = 0
+    la_show(mut s, .Ask, "", 0)
+}
+
+/// Return on a question: the store is asked, once. The row's run put the menu away: it is
+/// the question's again, with the question in its field, and its answer comes into it. A
+/// question the store would refuse (none, or too long) is not sent.
+fn la_ask(mut s: Shell, question: str) {
+    if !la_offered(s) { return }
+    let asked = la_question(question)
+    s.answers.round += 1
+    s.answers.answer = LocalAnswer {}
+    s.answers.fault = ""
+    s.answers.at = 0
+    if asked == "" || asked.len() > LA_QUESTION_MAX {
+        s.answers.question = ""
+        s.answers.load = AnswerLoad.Idle
+        la_show(mut s, .Ask, asked, 0)
+        return
+    }
+    s.answers.question = asked.clone()
+    s.answers.load = AnswerLoad.Asked
+    s.answers.asked_ms = s.clock.now_ms
+    la_show(mut s, .Ask, asked, 0)
+    let accounts = la_scope_accounts(s)
+    request(mut s, .Know { ask: .Question { round: s.answers.round, question: asked, accounts } })
+}
+
+/// "Brief": the menu as the brief, read now for the accounts of the place on screen. With
+/// no account there, nothing is asked and nothing is listed.
+fn la_brief_open(mut s: Shell) {
+    if !la_offered(s) { return }
+    let accounts = la_scope_accounts(s)
+    s.answers.brief_round += 1
+    s.answers.brief = LocalBrief {}
+    s.answers.brief_fault = ""
+    s.answers.brief_title = la_scope_title(s, accounts)
+    s.answers.brief_accounts = accounts.clone()
+    s.answers.brief_since_ms = la_since_ms(s.clock)
+    s.answers.brief_asked_ms = s.clock.now_ms
+    s.answers.brief_revision = s.net.revision
+    s.answers.brief_at = 0
+    s.answers.brief_load = if accounts.len() == 0 { AnswerLoad.Here } else { AnswerLoad.Asked }
+    la_show(mut s, .Brief, "", 0)
+    if accounts.len() == 0 { return }
+    request(mut s, .Know { ask: .Brief { round: s.answers.brief_round, since_ms: s.answers.brief_since_ms, accounts } })
+}
+
+/// A row that keeps its place whatever is typed: the menu's field is the question, not a filter.
+fn la_put(mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>, title: str, detail: str, caps: str, move act: Act) {
+    hits.push(PalHit { score: table.len(), at: table.len() })
+    table.push(PaletteItem { title: title.clone(), detail: detail.clone(), keys: caps.clone(), act: move act })
+}
+
+/// The question's rows. Words not asked yet: the one row that asks them. The question
+/// asked: nothing while its answer is on its way, the way to ask again when it failed, and
+/// once it is here one row a source, best first, as the store ordered them. With no source
+/// the mail is searched for the words instead; when the mailbox has changed since, the last
+/// row asks again.
+fn la_menu_ask(s: Shell, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let typed = la_typed(s)
+    if typed == "" || typed.len() > LA_QUESTION_MAX { return }
+    if !la_current(s) {
+        la_put(mut table, mut hits, la_ask_row(typed), "", "↩", Act.Know { act: KnowAct.Ask { question: typed.clone() } })
+        return
+    }
+    if s.answers.load == AnswerLoad.Failed {
+        la_put(mut table, mut hits, "Try again", "", "↩", Act.Know { act: KnowAct.Ask { question: typed.clone() } })
+        return
+    }
+    if s.answers.load != AnswerLoad.Here { return }
+    let n = s.answers.answer.sources.len()
+    for i in 0..n {
+        let src = s.answers.answer.sources[i]
+        la_put(mut table, mut hits, la_source_who(src), la_source_words(src), fmt_list_date(src.date_ms, s.clock),
+            Act.Know { act: KnowAct.Source { index: i } })
+    }
+    if n == 0 {
+        la_put(mut table, mut hits, la_search_row(typed), "", "↩", Act.Know { act: KnowAct.Search })
+    } else if la_changed(s) {
+        la_put(mut table, mut hits, "Ask again", "Mail changed since this answer", "",
+            Act.Know { act: KnowAct.Ask { question: typed.clone() } })
+    }
+}
+
+/// A brief is a snapshot of a particular set of accounts and local day.
+/// Recheck them when the action runs, including after a space was edited.
+fn la_can_copy(s: Shell) -> bool {
+    if !la_offered(s) || s.answers.brief_load != AnswerLoad.Here || la_brief_changed(s)
+        || s.answers.brief_since_ms != la_since_ms(s.clock) { return false }
+    let accounts = la_scope_accounts(s)
+    if accounts.len() == 0 || accounts.len() != s.answers.brief_accounts.len() { return false }
+    for account in s.answers.brief_accounts {
+        if !accounts.contains(account) { return false }
+    }
+    true
+}
+
+fn la_copy_brief(mut s: Shell, round: u64) {
+    if s.answers.brief_round != round || !la_can_copy(s) {
+        s.say("Open the brief again to copy it.", .Quiet, "", .Nothing, 3000)
+        return
+    }
+    s.copy_next = la_markdown(s.answers.brief, s.clock)
+    s.copy_notice = "Morning brief copied"
+}
+
+/// The brief's rows, found by what is typed: one a conversation it names, then the way to
+/// read it again when it failed or the mailbox has changed since.
+fn la_menu_brief(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.answers.brief_load == AnswerLoad.Failed {
+        la_put(mut table, mut hits, "Try again", "", "↩", Act.Know { act: KnowAct.BriefOpen })
+        return
+    }
+    if s.answers.brief_load != AnswerLoad.Here { return }
+    for i in la_brief_listed(s) {
+        let item = s.answers.brief.items[i]
+        pal_offer(mut table, mut hits, query, la_brief_lead(item), la_brief_words(item), la_brief_when(item, s.clock),
+            la_brief_also(item), Act.Know { act: KnowAct.BriefRow { index: i } })
+    }
+    if la_can_copy(s) {
+        pal_offer(mut table, mut hits, query, "Copy morning brief as Markdown", "With links to conversations", "", "clipboard",
+            Act.Know { act: KnowAct.CopyBrief { round: s.answers.brief_round } })
+    } else if s.answers.brief_accounts.len() > 0 {
+        pal_offer(mut table, mut hits, query, "Read again", "Mail changed since this brief", "", "reload refresh update",
+            Act.Know { act: KnowAct.BriefOpen })
+    }
+}
+
+/// The answer's source a row opens, as its index among the sources; none for any other row.
+pub fn la_row_source(item: PaletteItem) -> Option<u64> {
+    if item.act is .Know { act } {
+        if act is .Source { index } { return .Some(index) }
+    }
+    .None
+}
+
+/// The brief's item a row opens, as its index among the items; none for any other row.
+pub fn la_row_item(item: PaletteItem) -> Option<u64> {
+    if item.act is .Know { act } {
+        if act is .BriefRow { index } { return .Some(index) }
+    }
+    .None
+}
+
+/// The rows of this file's two menus (palette.blood `palette_refresh`).
+pub fn la_menu(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.palette.mode == PaletteMode.Ask { la_menu_ask(s, mut table, mut hits) }
+    else { la_menu_brief(s, query, mut table, mut hits) }
+}
+
+/// The command menu's own rows (palette.blood `pal_commands`): the two ways in, and, where
+/// what is typed there reads as a question, the row that asks it, first, so Return asks.
+pub fn la_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if !la_offered(s) { return }
+    let typed = la_question(query)
+    if typed.len() <= LA_QUESTION_MAX && la_reads_as_question(typed) {
+        hits.push(PalHit { score: 0, at: table.len() })
+        table.push(PaletteItem { title: la_ask_row(typed), keys: "↩", act: Act.Know { act: KnowAct.Ask { question: typed.clone() } } })
+    }
+    pal_offer(mut table, mut hits, query, "Ask your mail", "Local mail", "", "question answer when where who what how find",
+        Act.Know { act: KnowAct.AskOpen })
+    pal_offer(mut table, mut hits, query, "Brief", "Local mail", "", "morning today overnight new unread waiting summary digest",
+        Act.Know { act: KnowAct.BriefOpen })
+}
+
+// A row, opened.
+
+/// Reads `key` where conversations are read, at `message` when one is named, and notes that
+/// it was opened from here: Escape there comes back (`la_back`). The conversation is named
+/// by its account and id alone, never looked for by its words.
+fn la_read(mut s: Shell, key: Key, title: str, message: str, sent: i64) {
+    if s.picking() { let _ = picks_clear(mut s) }
+    s.folders_open = false
+    s.prefs_open = false
+    read_message(mut s, key, title, message, sent)
+    s.answers.reading = key.clone()
+}
+
+/// A source chosen: its conversation, at the exact message the passage was read of.
+fn la_open_source(mut s: Shell, index: u64) {
+    if s.draft.open || s.answers.load != AnswerLoad.Here || index >= s.answers.answer.sources.len() { return }
+    let src = s.answers.answer.sources[index].clone()
+    if src.key.none() || !la_account(s, src.key.account) {
+        s.say("That conversation’s account isn’t here anymore.", .Quiet, "", .Nothing, 4000)
+        return
+    }
+    s.answers.at = index
+    la_read(mut s, src.key, src.subject, src.message, src.date_ms)
+    s.answers.from_brief = false
+}
+
+/// A row of the brief chosen: its conversation.
+fn la_open_brief(mut s: Shell, index: u64) {
+    if s.draft.open || s.answers.brief_load != AnswerLoad.Here || index >= s.answers.brief.items.len() { return }
+    let item = s.answers.brief.items[index].clone()
+    if item.key.none() || !la_account(s, item.key.account) || !s.answers.brief_accounts.contains(item.key.account) {
+        s.say("That conversation’s account isn’t here anymore.", .Quiet, "", .Nothing, 4000)
+        return
+    }
+    s.answers.brief_at = index
+    la_read(mut s, item.key, item.subject, "", 0)
+    s.answers.from_brief = true
+}
+
+/// Nothing answered: the mail is searched for the question's words, as typing them into
+/// search would.
+fn la_search(mut s: Shell) {
+    let words = s.answers.question.clone()
+    if words == "" || s.draft.open || s.shelf.open { return }
+    s.folders_open = false
+    s.prefs_open = false
+    s.search.open = true
+    s.search.query.set(words)
+    red_search(mut s)
+}
+
+/// Whatever was being read is left (reduce.blood `red_leave`): nothing is read from an
+/// answer or the brief now.
+pub fn la_left(mut s: Shell) {
+    s.answers.reading = Key {}
+    s.answers.from_brief = false
+}
+
+/// Escape on a conversation opened from an answer or the brief (reduce.blood `red_back`):
+/// back to that menu as it was read, the cursor on the row that was opened. Nothing is asked
+/// again. False when what is read was opened any other way.
+pub fn la_back(mut s: Shell) -> bool {
+    if s.answers.reading.none() || !s.reader.open || !s.answers.reading.same(s.reader.key) { return false }
+    let brief = s.answers.from_brief
+    red_leave(mut s)
+    if brief {
+        if s.answers.brief_load != AnswerLoad.Here { return true }
+        la_show(mut s, .Brief, "", 0)
+        let row: Option<u64> = .None
+        for i in 0..s.palette.items.len() {
+            if la_row_item(s.palette.items[i]) is .Some(index) && index == s.answers.brief_at { row = .Some(i) }
+        }
+        if row is .Some(i) { s.palette.cursor = i }
+        pal_clamp(mut s.palette)
+        return true
+    }
+    if s.answers.load != AnswerLoad.Here || s.answers.question == "" { return true }
+    let words = s.answers.question.clone()
+    let at = s.answers.at
+    la_show(mut s, .Ask, words, at)
+    true
+}
+
+// The store's answers.
+
+/// Whether an asking is no longer anyone's (wire.blood `wire_retired`): asked of a mailbox
+/// that is not this process's own, the menu closed or turned to something else, the
+/// question changed, or another asking made since. It is dropped unsent, or its answer unread.
+pub fn la_retired(s: Shell, ask: KnowAsk) -> bool {
+    if !s.answers.local { return true }
+    match ask {
+        .Question { round, question, .. } => {
+            !la_live(s, PaletteMode.Ask) || round != s.answers.round || question != s.answers.question
+                || s.answers.load != AnswerLoad.Asked
+        }
+        .Brief { round, .. } => {
+            !la_live(s, PaletteMode.Brief) || round != s.answers.brief_round || s.answers.brief_load != AnswerLoad.Asked
+        }
+    }
+}
+
+/// The store's answer to an asking still current (wire.blood `wire_answer`). False for an
+/// answer of another shape, for one to another question, and for one a model is said to
+/// have written: none of those is shown.
+pub fn la_answered(mut s: Shell, ask: KnowAsk, tag: str, data: std.json.Value) -> bool {
+    if tag != "Know" { return false }
+    match ask {
+        .Question { question, accounts, .. } => {
+            let .Some(found) = la_read_asked(data, question, s.dir.accounts) else { return false }
+            for source in found.sources { if !accounts.contains(source.key.account) { return false } }
+            s.answers.answer = move found
+            s.answers.load = AnswerLoad.Here
+            s.answers.fault = ""
+            s.answers.revision = s.net.revision
+            s.answers.at = 0
+            if la_current(s) {
+                // The cursor starts on the source the sentence is quoted from: Return reads it there.
+                s.palette.cursor = if s.answers.answer.quote != "" { s.answers.answer.cite } else { 0 }
+                s.palette.first = 0
+            }
+        }
+        .Brief { accounts, .. } => {
+            let .Some(found) = la_read_morning(data, accounts) else { return false }
+            s.answers.brief = move found
+            s.answers.brief_load = AnswerLoad.Here
+            s.answers.brief_fault = ""
+            s.answers.brief_revision = s.net.revision
+        }
+    }
+    palette_refresh(mut s)
+    true
+}
+
+/// An asking the store refused, or whose answer could not be read (wire.blood `wire_failed`;
+/// `name` is the fault's, `words` what it means). The menu says it where the answer would
+/// be, with the way to ask again, and lists nothing it cannot stand behind. True always: it
+/// is said there, so the notice does not say it too.
+pub fn la_failed(mut s: Shell, ask: KnowAsk, name: str, words: str) -> bool {
+    match ask {
+        .Question { .. } => {
+            s.answers.answer = LocalAnswer {}
+            s.answers.load = AnswerLoad.Failed
+            s.answers.fault = la_fault(name, words, false)
+        }
+        .Brief { .. } => {
+            s.answers.brief = LocalBrief {}
+            s.answers.brief_load = AnswerLoad.Failed
+            s.answers.brief_fault = la_fault(name, words, true)
+        }
+    }
+    palette_refresh(mut s)
+    true
+}
+
+/// Whether the clock should paint again (reduce.blood `clock_tick`): "Reading your mail…"
+/// waits a moment before it shows.
+pub fn la_waiting(s: Shell) -> bool {
+    (la_live(s, PaletteMode.Ask) && la_current(s) && s.answers.load == AnswerLoad.Asked)
+        || (la_live(s, PaletteMode.Brief) && s.answers.brief_load == AnswerLoad.Asked)
+}
+
+/// Every `KnowAct` (reduce.blood `reduce`).
+pub fn la_reduce(mut s: Shell, act: KnowAct) {
+    match act {
+        .AskOpen => la_ask_open(mut s)
+        .Ask { question } => la_ask(mut s, question)
+        .Source { index } => la_open_source(mut s, index)
+        .Search => la_search(mut s)
+        .BriefOpen => la_brief_open(mut s)
+        .CopyBrief { round } => la_copy_brief(mut s, round)
+        .BriefRow { index } => la_open_brief(mut s, index)
+    }
+}

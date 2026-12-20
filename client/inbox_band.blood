@@ -1,0 +1,150 @@
+/// The inbox title bar. The tab track is centred in the available tray, independently of
+/// count changes or the selected tab. Compact windows trade the track for one picker.
+/// The tabs are the inbox's own splits, then the saved searches, then the pinned labels
+/// (inbox_tabs.blood `tabs_list`): one track and one picker for every kind.
+namespace crypt
+
+const BAND_PILL: f32 = 28.0
+const BAND_INSET: f32 = 3.0
+const BAND_SEP: f32 = 2.0
+/// The widest a tab grows: a saved search's or a label's long name keeps its start and its
+/// end around "…" (text.blood `middle_fit`).
+const BAND_TAB_MAX: f32 = 168.0
+
+fn band_count(n: u64, compact: bool) -> str {
+    if n > 0 { return "${fmt_count(n)} unread" }
+    if compact { "All read" } else { "Nothing unread" }
+}
+
+fn band_lead(s: Shell, k: Look, tabs: Vec<BandTab>, room: f32, mut v: ui.slab.View<Act>) {
+    let count = s.list.unread
+    for t in tabs { if t.on { count = t.unread; break } }
+    let summary = band_count(count, room < 136.0)
+    let title = tabs.len() == 0 || spaces_scope(s.list.scope)
+    let named = title && s.list.title != ""
+    // A list brought to a date says so where its place is named (date_jump.blood).
+    let place = date_jump_place(s, if named { s.list.title.clone() } else { summary.clone() }, named, room)
+    let issue = if s.net.down { "Offline" } else { "" }
+    if issue == "" {
+        for a in s.dir.accounts {
+            if a.trouble != "" { issue = sync_status(a); break }
+        }
+    }
+    let phrase = if issue == "" { place.clone() } else { "${place} · ${issue}" }
+    let words = if issue != "" && pane_guess_w(phrase, PT_CONTROL) + 20.0 > room { issue.clone() } else { phrase.clone() }
+    let said = if title { "${phrase}, ${summary}. Folders" } else { "${phrase}. Folders" }
+    let wide = std.num.min<f32>(room, pane_guess_w(words, PT_CONTROL) + 25.0)
+    let open = v.stack("folders", .Fixed(wide), .Fixed(34.0))
+    let id = pane_hit(mut v, "go", said, ui.Color.clear(), ui.Color.clear(), s.hover, R_KEY, Act.ToggleFolders)
+    let inner = v.aligned("text", .Fill, .Fill, 0.0, .Center)
+    v.decorative()
+    v.pad(insets(7.0, 0.0, 4.0, 0.0))
+    let fitted = middle_fit(words, pane_guess_w(words, PT_CONTROL), ui.nonneg_f32(wide - 11.0))
+    line(mut v, "name", fitted, .Fill, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR),
+        if id == s.hover || title { k.text } else { k.muted })
+    v.end(move inner)
+    v.end(move open)
+}
+
+fn band_tab_width(name: str) -> f32 {
+    std.num.min<f32>(BAND_TAB_MAX, std.num.max<f32>(58.0, pane_guess_w(name, PT_CONTROL) + 28.0))
+}
+
+/// What a tab is, said after its name where it is not one of the inbox's own splits.
+fn band_tab_kind(t: BandTab) -> str {
+    match t.kind {
+        .Split => ""
+        .Saved => ", saved search"
+        .Pin => ", label"
+    }
+}
+
+fn band_tabs(s: Shell, k: Look, tabs: Vec<BandTab>, wide: f32, mut v: ui.slab.View<Act>) {
+    let track = v.aligned("tabs", .Fixed(wide), .Fixed(BAND_PILL + 2.0 * BAND_INSET), BAND_SEP, .Center)
+    v.style(well_style(k, k.well_canvas, R_WELL + 1.0))
+    v.pad(insets(BAND_INSET, BAND_INSET, BAND_INSET, BAND_INSET))
+    for i in 0..tabs.len() {
+        let t = tabs[i]
+        let current = t.on
+        let width = band_tab_width(t.name)
+        let cell = v.col_ix(i, .Fixed(width), .Fill, 0.0)
+        let box = v.stack("tab", .Fill, .Fill)
+        if current {
+            // Only the face travels. The labels and hit areas keep their positions through
+            // a press, a reversal, or a second Tab before the first slide has settled.
+            let mark = v.stack("selected", .Fill, .Fill)
+            let key = key_style(k, false, false, R_KEY)
+            v.style(ui.slab.Style { transition: .Some(ui.motion.Spring { duration: 0.2, bounce: 0.0 }), ..key })
+            v.shared("inbox-pill")
+            v.decorative()
+            v.end(move mark)
+        }
+        let count = if t.unread > 0 { ", ${fmt_count(t.unread)} unread" } else { "" }
+        let active = if current { ", selected" } else { "" }
+        let id = pane_hit(mut v, "pick", "${t.name}${band_tab_kind(t)}${count}${active}", ui.Color.clear(), ui.Color.clear(),
+            s.hover, R_KEY, Act.TabPick { index: i })
+        let label = v.aligned("words", .Fill, .Fill, 0.0, .Center)
+        v.decorative()
+        let name = middle_fit(t.name, pane_guess_w(t.name, PT_CONTROL), width - 28.0)
+        line(mut v, "name", name, .Fill, PANE_WORDS_LH, font_mid(PT_CONTROL, ui.FACE_REGULAR),
+            if current || id == s.hover { k.text } else { k.muted })
+        v.end(move label)
+        v.end(move box)
+        v.end(move cell)
+    }
+    v.end(move track)
+}
+
+fn band_picker(s: Shell, k: Look, tabs: Vec<BandTab>, room: f32, mut v: ui.slab.View<Act>) {
+    // The tab on screen, whatever its kind; a list that is none of them goes by its own name.
+    let name = s.list.title.clone()
+    for t in tabs {
+        if t.on && t.name.len() > 0 { name = t.name.clone(); break }
+    }
+    let width = std.num.min<f32>(room, pane_guess_w(name, PT_CONTROL) + 45.0)
+    let picker = v.stack("picker", .Fixed(width), .Fixed(32.0))
+    let id = pane_hit(mut v, "go", "Choose inbox tab: ${name}", k.key, k.key_hover, s.hover, R_KEY, Act.TabMenu)
+    let row = v.aligned("inside", .Fill, .Fill, 5.0, .Center)
+    v.decorative()
+    v.pad(insets(10.0, 0.0, 9.0, 0.0))
+    let fitted = middle_fit(name, pane_guess_w(name, PT_CONTROL), ui.nonneg_f32(width - 45.0))
+    line(mut v, "name", fitted, .Fill, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR), k.text)
+    symbol(mut v, "arrow", "chevron.down", 14.0, 11.0, if id == s.hover { k.text } else { k.muted })
+    v.end(move row)
+    v.end(move picker)
+}
+
+fn band_mail(s: Shell, k: Look, m: Metrics, mut v: ui.slab.View<Act>) {
+    let inset: f32 = if m.tray.w >= 460.0 { 16.0 } else { 4.0 }
+    let extra = ui.nonneg_f32(s.controls_end - (m.tray.x + inset))
+    let available = ui.nonneg_f32(m.tray.w - 2.0 * inset)
+    let tabs = tabs_list(s)
+    let n = tabs.len()
+    let track = 0.0
+    if n > 0 {
+        track = 2.0 * BAND_INSET + (n - 1).to_f32() * BAND_SEP
+        for t in tabs { track = track + band_tab_width(t.name) }
+    }
+    let actions: f32 = if m.split && s.reader.open && !s.picking() { 182.0 } else { 0.0 }
+    let trail = actions + PANE_KEY
+    let side = ui.nonneg_f32((available - track) / 2.0)
+    let compact = n > 0 && (side < 111.0 + extra || side < trail + 6.0)
+    let lead: f32 = if compact { std.num.min<f32>(109.0, (available - extra) * 0.42) }
+        else if n == 0 { std.num.min<f32>(320.0, ui.nonneg_f32(available - trail - extra)) } else { side - extra }
+    let band = v.aligned("band", .Fill, .Fixed(BAND), 0.0, .Center)
+    v.pad(insets(m.tray.x + inset + extra, 0.0, ui.nonneg_f32(m.width - m.tray.x - m.tray.w + inset), 0.0))
+    let start = v.aligned("start", .Fixed(lead), .Fill, 0.0, .Center)
+    band_lead(s, k, tabs, ui.nonneg_f32(lead - 3.0), mut v)
+    v.end(move start)
+    if compact {
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        band_picker(s, k, tabs, ui.nonneg_f32(available - extra - lead - trail - 9.0), mut v)
+        v.spacer("pad", .Fixed(6.0), .Fill)
+    } else {
+        if n > 0 { band_tabs(s, k, tabs, track, mut v) }
+        v.spacer("gap", .Fill, .Fixed(1.0))
+    }
+    if actions > 0.0 { pane_acts(mut v, s, k, m) }
+    let _ = pane_key(mut v, s, k, "prefs", "gearshape", 15.0, "Settings", Act.PrefsOpen)
+    v.end(move band)
+}

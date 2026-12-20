@@ -1,0 +1,210 @@
+/// The two questions the client asks its own store, and what it keeps of the answers.
+/// A sentence belongs to the passage it cites. A brief belongs to the accounts it named.
+namespace crypt
+
+/// The question as the store reads it, with only the whitespace at either end taken off.
+pub fn la_question(text: str) -> str {
+    let span = post.kt_trim(text, 0, text.len())
+    text[span.start..span.end].clone()
+}
+
+/// A question in the command menu needs three words. A search operator in the first
+/// token keeps it a search even when the words end in a question mark.
+pub fn la_reads_as_question(text: str) -> bool {
+    for c in text.chars() {
+        if std.text.is_whitespace(c) { break }
+        if c == ':' { return false }
+    }
+    let words = post.kt_words_of(text)
+    if words.len() < 3 { return false }
+    if text.ends_with("?") { return true }
+    match words[0].text {
+        "what" | "when" | "where" | "who" | "whom" | "whose" | "which" | "why" | "how" => true
+        "did" | "does" | "do" | "is" | "are" | "was" | "were" => true
+        "can" | "could" | "should" | "will" | "would" | "has" | "have" | "had" => true
+        _ => false
+    }
+}
+
+/// The brief always names its accounts as a list. An empty list asks for none.
+pub fn la_command(ask: KnowAsk) -> str {
+    match ask {
+        .Question { question, accounts, .. } => {
+            "{\"Know\":{\"Ask\":{\"question\":${std.json.encode(question)},\"accounts\":${std.json.encode(accounts)}}}}"
+        }
+        .Brief { since_ms, accounts, .. } => {
+            "{\"Know\":{\"Morning\":{\"since_ms\":${since_ms},\"accounts\":${std.json.encode(accounts)}}}}"
+        }
+    }
+}
+
+/// Only the two read commands, with exactly their own fields, may reach the store here
+/// (bridge.blood `local_answer`): a question of at most `LA_QUESTION_MAX` bytes, or a brief
+/// for at most `LA_ACCOUNTS_MAX` named accounts. Count the members before looking any up so
+/// a repeated name cannot hide another value.
+pub fn la_guard(json: str) -> bool {
+    let .Object { keys, values } = json_value(json) else { return false }
+    if keys.len() != 1 || values.len() != 1 || keys.get(0) != "Know" { return false }
+    let know = values.get(0)
+    let .Object { keys: kinds, values: requests } = know else { return false }
+    if kinds.len() != 1 || requests.len() != 1 { return false }
+    let args = requests.get(0)
+    let .Object { keys: names, values: parts } = args else { return false }
+    if names.len() != 2 || parts.len() != 2 { return false }
+    if kinds.get(0) == "Ask" {
+        let .Str { value } = field(args, "question") else { return false }
+        if value == "" || value.len() > LA_QUESTION_MAX { return false }
+    } else if kinds.get(0) != "Morning" || !(field(args, "since_ms") is .Number { .. }) {
+        return false
+    }
+    let .List { items } = field(args, "accounts") else { return false }
+    if items.len() > LA_ACCOUNTS_MAX { return false }
+    for i in 0..items.len() {
+        if !(items.get(i) is .Str { .. }) { return false }
+    }
+    true
+}
+
+/// Whether a whole sentence of the passage, written and cut as the store quotes it,
+/// is exactly the answer given.
+pub fn la_quoted(passage: str, quote: str) -> bool {
+    if passage == "" || quote == "" { return false }
+    for span in post.kt_sentences(passage) {
+        if post.kt_cut(post.kt_written(passage, span.start, span.end), 240) == quote { return true }
+    }
+    false
+}
+
+/// Both parts of a conversation's key must be nonempty strings.
+fn law_key(row: std.json.Value) -> Option<Key> {
+    let raw = field(row, "key")
+    if !(field(raw, "account") is .Str { .. }) || !(field(raw, "id") is .Str { .. }) { return .None }
+    let key = wire_key(raw)
+    if key.account == "" || key.none() { return .None }
+    .Some(move key)
+}
+
+/// Keep one passage per conversation, only in an account the directory still lists.
+fn law_source(entry: std.json.Value, accounts: Vec<Account>, kept: Vec<AnswerSource>) -> Option<AnswerSource> {
+    let row = field(entry, "row")
+    let .Some(key) = law_key(row) else { return .None }
+    let known = false
+    for account in accounts {
+        if account.id == key.account {
+            known = true
+            break
+        }
+    }
+    if !known { return .None }
+    for source in kept {
+        if source.key.same(key) { return .None }
+    }
+    let message = wire_string(field(entry, "message"))
+    let passage = wire_string(field(entry, "passage"))
+    if message == "" || passage == "" || passage.len() > 4096 { return .None }
+    .Some(AnswerSource {
+        key, message, passage, date_ms: wire_signed(entry, "date_ms"),
+        from: first_words(wire_string(field(entry, "from")), 512),
+        subject: first_words(wire_string(field(field(row, "facts"), "subject")), 512)
+    })
+}
+
+/// The first citation names a source in the original list. A missing or dropped source
+/// leaves the answer without a quote, even if another passage holds the same sentence.
+fn law_quote(mut answer: LocalAnswer, asked: std.json.Value, place: Vec<u64>) {
+    let .Str { value: text } = field(asked, "answer") else { return }
+    if text == "" || text.len() > 1024 { return }
+    let cites = field(asked, "cites")
+    if !(cites is .List { .. }) { return }
+    let .Number { value } = wire_at(cites, 0) else { return }
+    let original = std.num.parse_u64(value.text) ?? place.len()
+    if original >= place.len() { return }
+    let cite = place[original]
+    if cite >= answer.sources.len() || !la_quoted(answer.sources[cite].passage, text) { return }
+    answer.quote = text.clone()
+    answer.cite = cite
+}
+
+/// Read only the store's own answer to this question. Each original source gets a place
+/// in the kept list, or an index past its end when that source was left out.
+pub fn la_read_asked(data: std.json.Value, question: str, accounts: Vec<Account>) -> Option<LocalAnswer> {
+    if !(data is .Object { .. }) { return .None }
+    let asked = field(data, "Asked")
+    if !(asked is .Object { .. }) { return .None }
+    let .Str { value } = field(asked, "question") else { return .None }
+    if value != question || wire_flag(asked, "written") || wire_flag(asked, "can_write") { return .None }
+    let .List { items } = field(asked, "sources") else { return .None }
+    if items.len() > LA_SOURCES { return .None }
+    let answer = LocalAnswer { question: question.clone() }
+    let place: Vec<u64> = []
+    for i in 0..items.len() {
+        let .Some(source) = law_source(items.get(i), accounts, answer.sources) else {
+            place.push(items.len())
+            continue
+        }
+        place.push(answer.sources.len())
+        answer.sources.push(move source)
+    }
+    law_quote(mut answer, asked, place)
+    .Some(move answer)
+}
+
+/// Count the conversations the store did not name, if any, and only the names we kept.
+fn law_total(total: u64, named: u64, kept: u64) -> u64 {
+    if total > named { total - named + kept } else { kept }
+}
+
+/// A conversation may appear under several headings, but only once under each.
+fn law_seen(items: Vec<BriefItem>, start: u64, key: Key) -> bool {
+    for i in start..items.len() {
+        if items[i].key.same(key) { return true }
+    }
+    false
+}
+
+/// Read one required list, in order, keeping only conversations in the accounts asked for.
+fn law_named(mut brief: LocalBrief, morning: std.json.Value, accounts: Vec<str>, name: str, kind: BriefKind) -> bool {
+    let .List { items } = field(morning, name) else { return false }
+    let start = brief.items.len()
+    for i in 0..std.num.min<u64>(items.len(), LA_NAMED) {
+        let entry = items.get(i)
+        let .Some(key) = law_key(entry) else { continue }
+        if !accounts.contains(key.account) || law_seen(brief.items, start, key) { continue }
+        brief.items.push(BriefItem {
+            kind, key, who: first_words(wire_string(field(entry, "who")), 512),
+            subject: first_words(wire_string(field(entry, "subject")), 512),
+            at_ms: wire_signed(entry, "at_ms"), all_day: wire_flag(entry, "all_day")
+        })
+    }
+    let kept = brief.items.len() - start
+    if kind == BriefKind.New {
+        brief.new_total = law_total(wire_num(morning, "overnight_total"), items.len(), kept)
+    } else if kind == BriefKind.Waiting {
+        brief.waiting_total = law_total(wire_num(morning, "waiting_total"), items.len(), kept)
+    }
+    true
+}
+
+/// A brief needs all six lists, even when empty. Read them in the order the menu shows.
+pub fn la_read_morning(data: std.json.Value, accounts: Vec<str>) -> Option<LocalBrief> {
+    if !(data is .Object { .. }) { return .None }
+    let morning = field(data, "Morning")
+    if !(morning is .Object { .. }) { return .None }
+    let brief = LocalBrief {}
+    if !law_named(mut brief, morning, accounts, "overnight", .New) { return .None }
+    if !law_named(mut brief, morning, accounts, "today", .Event) { return .None }
+    if !law_named(mut brief, morning, accounts, "back", .Back) { return .None }
+    if !law_named(mut brief, morning, accounts, "followups", .FollowUp) { return .None }
+    if !law_named(mut brief, morning, accounts, "tasks", .Task) { return .None }
+    if !law_named(mut brief, morning, accounts, "waiting", .Waiting) { return .None }
+    .Some(move brief)
+}
+
+/// Last evening at six on the clock's own offset, in UTC milliseconds.
+pub fn la_since_ms(c: Clock) -> i64 {
+    let now = txt_clamp_now_ms(c.now_ms)
+    let off = txt_clamp_offset_s(c.offset_s)
+    let local_s = txt_div_euclid(now, 1000) + off
+    let start = txt_div_euclid(local_s, TXT_DAY_S) * TXT_DAY_S
+    (start - 6 * 3600 - off) * 1000
+}

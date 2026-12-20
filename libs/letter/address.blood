@@ -1,0 +1,670 @@
+/// RFC 5322 address lists, canonical N3 address formatting and strict sender/recipient mailbox
+/// validation.
+namespace letter
+
+/// A parsed `local@domain` mailbox and any trailing comment text found after it.
+@derive(Eq, Clone)
+struct AddrParsed {
+    mailbox: str
+    comment: str
+}
+
+/// Whether `raw[at..end]` is a quoted string that starts and ends with an unescaped `"`.
+fn addr_quoted_closed(raw: [u8], at: u64, end: u64) -> bool {
+    if at >= end || raw[at] != '"' { return false }
+    let i = at + 1
+    while i < end {
+        let b = raw[i]
+        if b == '\\' {
+            if i + 1 >= end { return false }
+            i += 2
+        } else if b == '"' {
+            return i + 1 == end
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+/// Past a domain literal whose `[` is at `at`, or `end` when it never closes.
+fn addr_bracket_end(raw: [u8], at: u64, end: u64) -> u64 {
+    let i = at + 1
+    while i < end {
+        let b = raw[i]
+        if b == '\\' {
+            i = if i + 2 <= end { i + 2 } else { end }
+        } else if b == ']' {
+            return i + 1
+        } else {
+            i += 1
+        }
+    }
+    end
+}
+
+/// Past a syntactic RFC 2047 `=?charset?B/Q?payload?=` token at `at`, or `at` when none starts
+/// there, so punctuation inside a Q-encoded word is not mistaken for a list delimiter.
+fn addr_word_end(raw: [u8], at: u64, end: u64) -> u64 {
+    if at + 8 > end || raw[at] != '=' || raw[at + 1] != '?' { return at }
+    let q1 = std.bytes.find_byte(raw, at + 2, end, '?')
+    if q1 >= end || q1 == at + 2 || q1 - (at + 2) > 40 { return at }
+    for k in (at + 2)..q1 {
+        let b = raw[k]
+        if !(is_alpha(b) || is_digit(b) || b == '-' || b == '_' || b == '.' || b == '*' || b == ':') {
+            return at
+        }
+    }
+    if q1 + 2 >= end || raw[q1 + 2] != '?' { return at }
+    let enc = lower(raw[q1 + 1])
+    if enc != 'b' && enc != 'q' { return at }
+    let pay_at = q1 + 3
+    let reach = if end - pay_at > WORDS_REACH { pay_at + WORDS_REACH } else { end }
+    let close = std.bytes.find(raw, pay_at, reach, b"?=")
+    if close >= reach { return at }
+    for k in pay_at..close {
+        if is_fws(raw[k]) { return at }
+    }
+    close + 2
+}
+
+/// Matching `>` for the `<` at `at` within `end` when one stands before another `<` or `;`, else
+/// `end` so an unclosed `<` does not swallow later comma-separated recipients.
+fn addr_angle_close(raw: [u8], at: u64, end: u64) -> u64 {
+    let i = at + 1
+    while i < end {
+        let b = raw[i]
+        if b == '(' {
+            i = comment_end(raw, i, end)
+        } else if b == '"' {
+            i = quoted_end(raw, i, end)
+        } else if b == '[' {
+            i = addr_bracket_end(raw, i, end)
+        } else if b == '\\' {
+            i = if i + 2 <= end { i + 2 } else { end }
+        } else if b == '>' {
+            return i
+        } else if b == '<' || b == ';' {
+            return end
+        } else {
+            i += 1
+        }
+    }
+    end
+}
+
+/// First unquoted, uncommented `<` in `raw[at..end]`, or `end` when none is present.
+fn addr_find_angle(raw: [u8], at: u64, end: u64) -> u64 {
+    let i = at
+    while i < end {
+        let b = raw[i]
+        if b == '(' {
+            i = comment_end(raw, i, end)
+        } else if b == '"' {
+            i = quoted_end(raw, i, end)
+        } else if b == '=' && i + 1 < end && raw[i + 1] == '?' {
+            let we = addr_word_end(raw, i, end)
+            i = if we > i { we } else { i + 1 }
+        } else if b == '<' {
+            return i
+        } else {
+            i += 1
+        }
+    }
+    end
+}
+
+/// What `raw[at..end]` is as a group's display name or a comma-split name prefix (`Doe` in
+/// `Doe, Jo <jo@x.example>`): 0 when nothing stands there but comments and white space, 1 when
+/// it can be one, 2 when it cannot (an unquoted `@`, `<`, `>` or `;`, or a quote left open).
+fn addr_name_state(raw: [u8], at: u64, end: u64) -> u8 {
+    let i = skip_cfws(raw, at, end)
+    if i >= end { return 0 }
+    while i < end {
+        let b = raw[i]
+        if b == '(' {
+            i = comment_end(raw, i, end)
+        } else if b == '"' {
+            let qe = quoted_end(raw, i, end)
+            if !addr_quoted_closed(raw, i, qe) { return 2 }
+            i = qe
+        } else if b == '=' && i + 1 < end && raw[i + 1] == '?' {
+            let we = addr_word_end(raw, i, end)
+            i = if we > i { we } else { i + 1 }
+        } else if b == '@' || b == '<' || b == '>' || b == ';' {
+            return 2
+        } else {
+            i += 1
+        }
+    }
+    1
+}
+
+/// Whether `raw[at..end]` can be a group's display name or a comma-split name prefix.
+fn addr_is_name_piece(raw: [u8], at: u64, end: u64) -> bool {
+    addr_name_state(raw, at, end) == 1
+}
+
+/// Decodes a display-name phrase `raw[at..end]`: comments skipped, quoted strings unquoted,
+/// words joined by single spaces (keeping merged commas attached), then sent through
+/// `words_decode`.
+fn addr_phrase(raw: [u8], at: u64, end: u64) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i = skip_cfws(raw, at, end)
+    let need_space = false
+    while i < end {
+        let b = raw[i]
+        if b == ',' {
+            buf.push_byte(',')
+            need_space = true
+            i = skip_cfws(raw, i + 1, end)
+            continue
+        }
+        if need_space && buf.len() > 0 { buf.push_byte(' ') }
+        if b == '"' {
+            let qe = quoted_end(raw, i, end)
+            push_unquoted(mut buf, raw, i, qe)
+            i = skip_cfws(raw, qe, end)
+            need_space = true
+        } else {
+            while i < end && !is_fws(raw[i]) && raw[i] != '(' && raw[i] != '"' && raw[i] != ',' {
+                if raw[i] == '=' && i + 1 < end && raw[i + 1] == '?' {
+                    let we = addr_word_end(raw, i, end)
+                    if we > i {
+                        buf.push_bytes(raw[i..we])
+                        i = we
+                        continue
+                    }
+                }
+                if raw[i] == '\\' && i + 1 < end {
+                    buf.push_byte(raw[i + 1])
+                    i += 2
+                } else {
+                    buf.push_byte(raw[i])
+                    i += 1
+                }
+            }
+            i = skip_cfws(raw, i, end)
+            need_space = true
+        }
+    }
+    words_decode(buf, 0, buf.len())
+}
+
+/// Decodes the first non-empty comment `(...)` inside `raw[at..end]` as a fallback display name.
+fn addr_comment_name(raw: [u8], at: u64, end: u64) -> str {
+    let i = at
+    while i < end {
+        if is_fws(raw[i]) {
+            i += 1
+        } else if raw[i] == '(' {
+            let ce = comment_end(raw, i, end)
+            let stop = if ce > i + 1 && raw[ce - 1] == ')' { ce - 1 } else { ce }
+            let buf = std.bytes.Bytes.with_capacity(if stop > i + 1 { stop - (i + 1) } else { 0 })
+            let k = i + 1
+            while k < stop {
+                if raw[k] == '\\' && k + 1 < stop {
+                    buf.push_byte(raw[k + 1])
+                    k += 2
+                } else {
+                    if raw[k] != '\r' && raw[k] != '\n' { buf.push_byte(raw[k]) }
+                    k += 1
+                }
+            }
+            let decoded = words_decode(buf, 0, buf.len())
+            if decoded.len() > 0 { return decoded }
+            i = ce
+        } else {
+            break
+        }
+    }
+    ""
+}
+
+/// Whether the bytes in `buf` form a valid `dot-atom` (`1*atext *("." 1*atext)`).
+fn addr_bytes_dot_atom(buf: [u8]) -> bool {
+    let n = buf.len()
+    if n == 0 || buf[0] == '.' || buf[n - 1] == '.' { return false }
+    for i in 0..n {
+        let b = buf[i]
+        if b == '.' {
+            if i > 0 && buf[i - 1] == '.' { return false }
+        } else if !is_atext(b) {
+            return false
+        }
+    }
+    true
+}
+
+/// Past an obsolete source route `@a,@b:` at `raw[at..end]` (`raw[at] == '@'`), or `.None` when
+/// no route colon stands outside quotes, comments and domain literals.
+fn addr_skip_route(raw: [u8], at: u64, end: u64) -> Option<u64> {
+    let i = at + 1
+    while i < end {
+        let b = raw[i]
+        if b == '(' {
+            i = comment_end(raw, i, end)
+        } else if b == '"' {
+            i = quoted_end(raw, i, end)
+        } else if b == '[' {
+            i = addr_bracket_end(raw, i, end)
+        } else if b == ':' {
+            if skip_cfws(raw, at + 1, i) >= i { return .None }
+            return .Some(skip_cfws(raw, i + 1, end))
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Parses `[route] local "@" domain` from `raw[at..end]`, removing CFWS and keeping quotes on
+/// the local part only when needed.
+fn addr_spec(raw: [u8], at: u64, end: u64, allow_route: bool) -> Option<AddrParsed> {
+    let i = skip_cfws(raw, at, end)
+    if i >= end { return .None }
+    if allow_route && raw[i] == '@' {
+        if addr_skip_route(raw, i, end) is .Some(after_route) {
+            i = after_route
+        }
+    }
+
+    let lbuf = std.bytes.Bytes.new()
+    while true {
+        if i < end && raw[i] == '"' {
+            let qe = quoted_end(raw, i, end)
+            if !addr_quoted_closed(raw, i, qe) { return .None }
+            push_unquoted(mut lbuf, raw, i, qe)
+            i = skip_cfws(raw, qe, end)
+        } else if i < end && is_atext(raw[i]) {
+            let w_start = i
+            while i < end && is_atext(raw[i]) { i += 1 }
+            lbuf.push_bytes(raw[w_start..i])
+            i = skip_cfws(raw, i, end)
+        } else {
+            return .None
+        }
+        if i < end && raw[i] == '.' {
+            lbuf.push_byte('.')
+            i = skip_cfws(raw, i + 1, end)
+        } else {
+            break
+        }
+    }
+    if lbuf.len() == 0 || i >= end || raw[i] != '@' { return .None }
+    // A quoted local part may hide a tab or another control: that is no mailbox to keep.
+    for k in 0..lbuf.len() {
+        if is_ctl(lbuf.byte(k)) { return .None }
+    }
+
+    let mbuf = std.bytes.Bytes.new()
+    if addr_bytes_dot_atom(lbuf) {
+        charset_repair(lbuf, 0, lbuf.len(), mut mbuf)
+    } else {
+        let lrep = std.bytes.Bytes.new()
+        charset_repair(lbuf, 0, lbuf.len(), mut lrep)
+        mbuf.push_byte('"')
+        for k in 0..lrep.len() {
+            let b = lrep.byte(k)
+            if b == '"' || b == '\\' { mbuf.push_byte('\\') }
+            mbuf.push_byte(b)
+        }
+        mbuf.push_byte('"')
+    }
+    mbuf.push_byte('@')
+    i = skip_cfws(raw, i + 1, end)
+    if i >= end { return .None }
+
+    let tail_at = end
+    if raw[i] == '[' {
+        mbuf.push_byte('[')
+        i += 1
+        let closed = false
+        let count: u64 = 0
+        while i < end {
+            let b = raw[i]
+            if is_fws(b) {
+                i += 1
+                continue
+            }
+            if b == ']' {
+                closed = true
+                i += 1
+                break
+            }
+            if b == '[' || b == '\\' || is_ctl(b) { return .None }
+            mbuf.push_byte(b)
+            count += 1
+            i += 1
+        }
+        if !closed || count == 0 { return .None }
+        mbuf.push_byte(']')
+        tail_at = i
+        i = skip_cfws(raw, i, end)
+        if i < end { return .None }
+    } else {
+        let dbuf = std.bytes.Bytes.new()
+        while true {
+            if i >= end || !is_atext(raw[i]) { return .None }
+            let a_start = i
+            while i < end && is_atext(raw[i]) { i += 1 }
+            dbuf.push_bytes(raw[a_start..i])
+            tail_at = i
+            i = skip_cfws(raw, i, end)
+            if i < end && raw[i] == '.' {
+                dbuf.push_byte('.')
+                i = skip_cfws(raw, i + 1, end)
+            } else {
+                break
+            }
+        }
+        if i < end { return .None }
+        charset_repair(dbuf, 0, dbuf.len(), mut mbuf)
+    }
+
+    let mailbox = mbuf.to_str() ?? ""
+    if mailbox.len() == 0 { return .None }
+    let comment = addr_comment_name(raw, tail_at, end)
+    .Some(AddrParsed { mailbox, comment })
+}
+
+/// Appends one parsed mailbox to `out` (up to `MAX_MAILBOXES`), clearing any name that matches
+/// the mailbox ignoring ASCII case.
+fn addr_push(mut out: Vec<Address>, name: str, mailbox: str) {
+    if out.len() >= MAX_MAILBOXES { return }
+    let clean_name: str = if std.text.eq_ignore_ascii_case(name, mailbox) {
+        ""
+    } else {
+        name.clone()
+    }
+    out.push(Address { name: clean_name, mailbox: mailbox.clone() })
+}
+
+/// Parses an RFC 5322 address list `raw[at..end]`, appending up to `MAX_MAILBOXES` mailboxes to
+/// `out` in order and returning whether the entire range parsed without errors.
+pub fn address_parse(raw: [u8], at: u64, end: u64, mut out: Vec<Address>) -> bool {
+    let stop = if end <= raw.len() { end } else { raw.len() }
+    let clean = true
+    let in_group = false
+    let pending: Option<Cut> = .None
+    let i = at
+
+    while i < stop {
+        let elem_at = i
+        let j = i
+        let delim: u8 = 0
+        let group_open = false
+        // Once what stands before a colon cannot be a group's name, nothing longer can: the
+        // element is looked through once, however many colons it holds.
+        let barred = false
+        while j < stop {
+            let b = raw[j]
+            if b == '(' {
+                j = comment_end(raw, j, stop)
+            } else if b == '"' {
+                j = quoted_end(raw, j, stop)
+            } else if b == '[' {
+                j = addr_bracket_end(raw, j, stop)
+            } else if b == '=' && j + 1 < stop && raw[j + 1] == '?' {
+                let we = addr_word_end(raw, j, stop)
+                j = if we > j { we } else { j + 1 }
+            } else if b == '<' {
+                let close = addr_angle_close(raw, j, stop)
+                j = if close < stop { close + 1 } else { j + 1 }
+            } else if b == ':' && !in_group && !barred {
+                let state = addr_name_state(raw, elem_at, j)
+                if state == 1 {
+                    group_open = true
+                    break
+                }
+                if state == 2 { barred = true }
+                j += 1
+            } else if b == ',' || b == ';' {
+                delim = b
+                break
+            } else {
+                j += 1
+            }
+        }
+
+        if group_open {
+            if pending is .Some(_) {
+                clean = false
+                pending = .None
+            }
+            in_group = true
+            i = j + 1
+            continue
+        }
+
+        let elem_end = j
+        i = if delim != 0 { j + 1 } else { stop }
+
+        if skip_cfws(raw, elem_at, elem_end) >= elem_end {
+            if pending is .Some(_) {
+                clean = false
+                pending = .None
+            }
+            if delim == ';' && in_group { in_group = false }
+            continue
+        }
+
+        let angle_at = addr_find_angle(raw, elem_at, elem_end)
+        if angle_at < elem_end {
+            let k = angle_at + 1
+            let angle_close = elem_end
+            while k < elem_end {
+                let b = raw[k]
+                if b == '(' {
+                    k = comment_end(raw, k, elem_end)
+                } else if b == '"' {
+                    k = quoted_end(raw, k, elem_end)
+                } else if b == '[' {
+                    k = addr_bracket_end(raw, k, elem_end)
+                } else if b == '\\' {
+                    k = if k + 2 <= elem_end { k + 2 } else { elem_end }
+                } else if b == '>' {
+                    angle_close = k
+                    break
+                } else {
+                    k += 1
+                }
+            }
+
+            let tail_ok = if angle_close < elem_end {
+                skip_cfws(raw, angle_close + 1, elem_end) >= elem_end
+            } else {
+                true
+            }
+            if !tail_ok {
+                clean = false
+                pending = .None
+                if delim == ';' && in_group { in_group = false }
+                continue
+            }
+
+            let name_part = addr_phrase(raw, elem_at, angle_at)
+            let full_name: str = if pending is .Some(p) {
+                let prefix = addr_phrase(raw, p.at, p.end)
+                if name_part.len() > 0 { "${prefix}, ${name_part}" } else { prefix }
+            } else {
+                name_part
+            }
+            pending = .None
+
+            let inner_at = skip_cfws(raw, angle_at + 1, angle_close)
+            if inner_at >= angle_close {
+                if full_name.len() > 0 { clean = false }
+            } else if addr_spec(raw, inner_at, angle_close, true) is .Some(parsed) {
+                let final_name: str = if full_name.len() > 0 {
+                    full_name
+                } else if angle_close < elem_end {
+                    let after_c = addr_comment_name(raw, angle_close + 1, elem_end)
+                    if after_c.len() > 0 { after_c } else { parsed.comment.clone() }
+                } else {
+                    parsed.comment.clone()
+                }
+                addr_push(mut out, final_name, parsed.mailbox)
+            } else {
+                clean = false
+            }
+        } else if addr_spec(raw, elem_at, elem_end, false) is .Some(parsed) {
+            if pending is .Some(_) {
+                clean = false
+                pending = .None
+            }
+            addr_push(mut out, parsed.comment, parsed.mailbox)
+        } else if delim == ',' && addr_is_name_piece(raw, elem_at, elem_end) {
+            pending = if pending is .Some(p) {
+                .Some(Cut { at: p.at, end: elem_end })
+            } else {
+                .Some(Cut { at: elem_at, end: elem_end })
+            }
+        } else {
+            clean = false
+            pending = .None
+        }
+
+        if delim == ';' && in_group { in_group = false }
+    }
+
+    if pending is .Some(_) { clean = false }
+    if in_group { clean = false }
+    clean
+}
+
+/// Whether `name` may stand unquoted in `address_text`: `is_atext`, `.` and single spaces between
+/// words.
+fn addr_bare_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0 { return false }
+    for i in 0..n {
+        let b = name.byte(i)
+        if b == ' ' {
+            if i == 0 || i + 1 == n || name.byte(i - 1) == ' ' { return false }
+        } else if !is_atext(b) && b != '.' {
+            return false
+        }
+    }
+    true
+}
+
+/// Formats `list` in canonical N3 form (`Ana Li <ana@x.example>, bo@y.example`), quoting display
+/// names only when needed so `address_parse` returns `list` unchanged.
+pub fn address_text(list: Vec<Address>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..list.len() {
+        if i > 0 { out.push_str(", ") }
+        let nlen = list[i].name.len()
+        if nlen == 0 || std.text.eq_ignore_ascii_case(list[i].name, list[i].mailbox) {
+            out.push_str(list[i].mailbox)
+        } else {
+            if addr_bare_name(list[i].name) {
+                out.push_str(list[i].name)
+            } else {
+                out.push_byte('"')
+                for k in 0..nlen {
+                    let b = list[i].name.byte(k)
+                    if b == '"' || b == '\\' { out.push_byte('\\') }
+                    out.push_byte(b)
+                }
+                out.push_byte('"')
+            }
+            out.push_str(" <")
+            out.push_str(list[i].mailbox)
+            out.push_byte('>')
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Validates the local part `mailbox[0..end]` for `mailbox_valid`.
+fn addr_local_valid(mailbox: str, end: u64) -> bool {
+    if end == 0 || end > 64 { return false }
+    if mailbox.byte(0) == '"' {
+        if end < 3 { return false }
+        return addr_quoted_closed(mailbox, 0, end)
+    }
+    if mailbox.byte(0) == '.' || mailbox.byte(end - 1) == '.' { return false }
+    for i in 0..end {
+        let b = mailbox.byte(i)
+        if b == '.' {
+            if i > 0 && mailbox.byte(i - 1) == '.' { return false }
+        } else if !is_atext(b) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates the domain `mailbox[at..end]` for `mailbox_valid`: hostname labels or `[literal]`.
+fn addr_domain_valid(mailbox: str, at: u64, end: u64) -> bool {
+    if end <= at || end - at > 255 { return false }
+    if mailbox.byte(at) == '[' {
+        if end - at < 3 || mailbox.byte(end - 1) != ']' { return false }
+        let inner_at = at + 1
+        let inner_end = end - 1
+        if inner_end - inner_at >= 5
+            && std.bytes.eq_ignore_ascii_case(mailbox, inner_at, inner_at + 5, "ipv6:") {
+            inner_at += 5
+        }
+        if inner_at >= inner_end { return false }
+        let saw_hex = false
+        for i in inner_at..inner_end {
+            let b = mailbox.byte(i)
+            if hex_val(b) < 16 {
+                saw_hex = true
+            } else if b != '.' && b != ':' {
+                return false
+            }
+        }
+        return saw_hex
+    }
+    let i = at
+    while i < end {
+        let dot = std.bytes.find_byte(mailbox, i, end, '.')
+        let llen = dot - i
+        if llen == 0 || llen > 63 { return false }
+        if mailbox.byte(i) == '-' || mailbox.byte(dot - 1) == '-' { return false }
+        for k in i..dot {
+            let b = mailbox.byte(k)
+            if !(is_alpha(b) || is_digit(b) || b == '-' || b >= 128) { return false }
+        }
+        if dot >= end { return true }
+        if dot + 1 >= end { return false }
+        i = dot + 1
+    }
+    false
+}
+
+/// Whether a scalar over U+007F may stand in a mailbox written as UTF-8 (RFC 6532): not a C1
+/// control, a space or a line separator of any kind, an invisible format mark or U+FFFD. Some
+/// readers take those for a break, and the others hide what an address really is.
+fn addr_scalar_plain(c: u32) -> bool {
+    if c <= 0xA0 || c == 0xAD || c == 0x1680 || c == 0x180E { return false }
+    if c >= 0x2000 && c <= 0x200F { return false }
+    if c >= 0x2028 && c <= 0x202F { return false }
+    if c >= 0x205F && c <= 0x206F { return false }
+    if c == 0x3000 || c == 0xFEFF || c == 0xFFFD { return false }
+    if c >= 0xFFF9 && c <= 0xFFFB { return false }
+    true
+}
+
+/// Strict validation of a bare `local@domain` mailbox before submission: no white space or
+/// controls anywhere, local 1..=64 bytes (dot-atom or quoted string), domain 1..=255 bytes
+/// (1..=63-byte labels or an IPv4/IPv6 `[literal]`).
+pub fn mailbox_valid(mailbox: str) -> bool {
+    let n = mailbox.len()
+    if n < 3 { return false }
+    let at_sign = n
+    for i in 0..n {
+        let b = mailbox.byte(i)
+        if is_ctl(b) || is_wsp(b) { return false }
+        if b == '@' { at_sign = i }
+    }
+    if at_sign == 0 || at_sign >= n - 1 { return false }
+    for c in mailbox.chars() {
+        if c >= 128 && !addr_scalar_plain(c) { return false }
+    }
+    addr_local_valid(mailbox, at_sign) && addr_domain_valid(mailbox, at_sign + 1, n)
+}

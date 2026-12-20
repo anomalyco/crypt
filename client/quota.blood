@@ -1,0 +1,128 @@
+/// QuotaProbe is an explicit, read-only service diagnostic. One request at a
+/// time on its own serial Gmail link; a slow response never causes a burst
+/// to catch up. The socket's timer yields to other work between samples.
+namespace crypt
+
+const QUOTA_TIMER: i64 = -1
+const QUOTA_COST: u64 = 20
+
+struct QuotaRun {
+    account: str = ""
+    ceiling: u64 = 0
+    message: str = ""
+    start: u64 = 0
+    next: u64 = 0
+    times: Vec<u64> = []
+    counts: Vec<u64> = []
+}
+
+fn quota_pause(ms: u64) -> depot.Reply {
+    depot.Reply { result: "", progress: .Some(depot.CheckFrame { op: QUOTA_TIMER, state: "", delay_ms: ms }) }
+}
+
+fn quota_start(mut db: sqlite.Db, sessions: Vec<SignIn>, mut run: ServiceCheck, command: str, intent: str) -> depot.Reply
+    needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    if run.pick.id != 0 || run.quota.account != "" { fail post.Fault { kind: .Full } }
+    let c = post.as_variant(json_value(command))?
+    if c.name != "QuotaProbe" { fail post.invalid() }
+    let .Object { keys, .. } = c.value else { fail post.invalid() }
+    if keys.len() != 2 { fail post.invalid() }
+    let account = post.want_text(c.value, "account")?
+    let ceiling = post.want_int(c.value, "max_units_per_s")?
+    if account == "" || ceiling < 0 || ceiling > 4294967295 { fail post.invalid() }
+    check_network(mut db)?
+    let i = check_login(mut db, sessions, account, false)?
+    if sessions[i].kind != "gmail" { fail post.invalid() }
+    run.intent = intent.clone()
+    run.quota = QuotaRun { account: account.clone(), ceiling: ceiling.to_u64() }
+    quota_pause(1)
+}
+
+fn quota_seconds(ns: u64) -> str {
+    let ms = ns / 1000000
+    let part = "${1000 + ms % 1000}"
+    "${ms / 1000}.${part[1..part.len()]}"
+}
+
+fn quota_answer(q: QuotaRun, now: u64, rate: u64, sample: provider.QuotaSample) -> depot.Reply {
+    let out = post.Out.new()
+    let seconds = quota_seconds(now - q.start)
+    out.obj()
+    out.key("ok")
+    out.obj()
+    out.key("QuotaProbed")
+    out.obj()
+    out.field_uint("requests", q.times.len())
+    out.field_uint("units", q.times.len() * QUOTA_COST)
+    out.field_raw("seconds", seconds)
+    out.key("statuses")
+    out.list()
+    for code in 0..q.counts.len() {
+        if q.counts[code] == 0 { continue }
+        out.list()
+        out.uint(code)
+        out.uint(q.counts[code])
+        out.end_list()
+    }
+    out.end_list()
+    if sample.limited {
+        let second: u64 = 0
+        let minute: u64 = 0
+        for at in q.times {
+            if now - at <= 60000000000 { minute += QUOTA_COST }
+            if now - at <= 1000000000 { second += QUOTA_COST }
+        }
+        out.key("limited")
+        out.obj()
+        out.field_raw("at_seconds", seconds)
+        out.field_uint("status", sample.status)
+        out.field_text("reason", sample.reason)
+        out.field_uint("step_rate", rate)
+        out.field_uint("units_last_minute", minute)
+        out.field_uint("units_last_second", second)
+        out.end_obj()
+    } else { out.field_null("limited") }
+    out.end_obj()
+    out.end_obj()
+    out.end_obj()
+    depot.Reply { result: out.finish() }
+}
+
+fn quota_step(mut db: sqlite.Db, sessions: Vec<SignIn>, mut q: QuotaRun, mut link: provider.GmailLink) -> depot.Reply
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    check_network(mut db)?
+    if post.remote_gate(mut db, q.account)? != post.RemoteKind.Gmail { fail post.invalid() }
+    for login in sessions {
+        if login.account != q.account || login.kind != "gmail" { continue }
+        if q.message == "" {
+            q.message = try { link.quota_target(login.secret, login.address)? } catch {
+                provider.ProviderError.Gone => fail post.refusal("NotFound", "emptyMailbox")
+                provider.ProviderError.Protocol => fail post.refusal("InvalidResponse", "messageIdentity")
+                _ => ?
+            }
+            for _ in 0..1000 { q.counts.push(0) }
+            q.start = std.sys.Clock.now()
+        }
+        let now = std.sys.Clock.now()
+        let elapsed = (now - q.start) / 1000000000
+        let pace: u64 = if elapsed < 30 { 100 } else if elapsed < 60 { 150 }
+            else if elapsed < 90 { 250 } else { 400 }
+        if pace > q.ceiling || elapsed >= 110 {
+            return quota_answer(q, now, pace, provider.QuotaSample { status: 0 })
+        }
+        if now < q.next { return quota_pause((q.next - now + 999999) / 1000000) }
+        q.times.push(now)
+        q.next = now + (QUOTA_COST * 1000000000 + pace - 1) / pace
+        let sample = link.quota_sample(login.secret, q.message) catch {
+            provider.ProviderError.Tls => fail provider.ProviderError.Tls
+            provider.ProviderError.Protocol => fail post.refusal("InvalidResponse", "messageIdentity")
+            _ => provider.QuotaSample { status: 0 }
+        }
+        if sample.status >= q.counts.len() { fail provider.ProviderError.Protocol }
+        q.counts[sample.status] += 1
+        let finish = std.sys.Clock.now()
+        if sample.status != 200 { return quota_answer(q, finish, pace, sample) }
+        return quota_pause(if finish >= q.next { 1 } else { (q.next - finish + 999999) / 1000000 })
+    }
+    fail post.refusal("Permission", "signInNeeded")
+}

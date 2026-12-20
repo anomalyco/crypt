@@ -1,0 +1,520 @@
+namespace crypt
+
+/// Only files selected by the person in a local panel, drop, paste or
+/// command-line argument may become a filesystem operation.
+@derive(Clone)
+pub enum FileJob {
+    Add { path: str }
+    Original { item: Original }
+    Remove { id: str }
+    /// Ask for the whole order on the draft the file was moved in. No file on disk is touched.
+    Reorder { draft: str, ids: Vec<str>, moved: str }
+    Save { key: Key, message: str, part: str, path: str, open: bool = false }
+}
+
+pub enum FileStep {
+    Idle
+    Choose
+    Destination { key: Key, message: str, part: str, name: str }
+    OpenTemp { key: Key, message: str, part: str, name: str }
+    Transfer { job: FileJob }
+}
+
+pub fn can_attach(s: Shell) -> bool {
+    s.file is .Idle && s.draft.open && s.draft.id != "" && !s.draft.busy && !s.draft.sending
+        && !s.draft.send_after_save && !s.draft.close_after_save
+}
+
+/// A move needs the whole list of files. A save on its way can answer first.
+pub fn can_reorder(s: Shell) -> bool {
+    can_attach(s) && !s.draft.filing && !s.draft.conflict && !s.draft.locked()
+        && s.draft.revision > 0 && s.draft.pending_files.len() == 0
+        && s.draft.pending_original is .None && s.draft.files.len() > 1
+}
+
+pub fn edit_file(mut s: Shell, move job: FileJob) {
+    s.draft.filing = true
+    s.draft.fault = ""
+    s.file = .Transfer { job }
+}
+
+/// Ask to move one file one place. Keep the order on screen until the service answers.
+pub fn move_file(mut s: Shell, index: u64, later: bool) {
+    if !s.draft.open { return }
+    let n = s.draft.files.len()
+    if index >= n || (later && index + 1 >= n) || (!later && index == 0) { return }
+    if s.draft.conflict {
+        s.draft.fault = "Draft changed elsewhere. Save your edits before changing attachments."
+        return
+    }
+    if !can_reorder(s) { return }
+    let to: u64 = if later { index + 1 } else { index - 1 }
+    let moved = s.draft.files[index].id.clone()
+    if moved == "" { return }
+    let ids: Vec<str> = []
+    for i in 0..n {
+        let at = if i == index { to } else if i == to { index } else { i }
+        ids.push(s.draft.files[at].id.clone())
+    }
+    let draft = s.draft.id.clone()
+    edit_file(mut s, .Reorder { draft, ids, moved })
+}
+
+/// A save may have left a different draft or order. Only the same move still belongs to it.
+priv fn reorder_fits(s: Shell, draft: str, ids: Vec<str>, moved: str) -> bool {
+    if s.draft.id == "" || s.draft.id != draft || s.draft.conflict || s.draft.locked() || s.draft.revision <= 0 { return false }
+    let n = s.draft.files.len()
+    if n <= 1 || ids.len() != n { return false }
+    let from = n
+    let to = n
+    for i in 0..n {
+        if s.draft.files[i].id == moved {
+            if from != n { return false }
+            from = i
+        }
+        if ids[i] == moved {
+            if to != n { return false }
+            to = i
+        }
+    }
+    if from == n || to == n { return false }
+    if from + 1 != to && to + 1 != from { return false }
+    for i in 0..n {
+        let at = if i == from { to } else if i == to { from } else { i }
+        if ids[i] != s.draft.files[at].id { return false }
+    }
+    true
+}
+
+/// Words typed during a move must be saved before a waiting close can put the draft away.
+priv fn files_resume(mut s: Shell) {
+    if s.draft.dirty { red_save(mut s) }
+    else if s.draft.close_after_save { red_close(mut s) }
+}
+
+/// Once a save answers, drop a move that no longer fits before the worker can send it.
+pub fn reorder_lapsed(mut s: Shell) -> bool {
+    if s.draft.saving { return false }
+    let lapsed = false
+    if s.file is .Transfer { job } && job is .Reorder { draft, ids, moved } {
+        lapsed = !reorder_fits(s, draft, ids, moved)
+    }
+    if !lapsed { return false }
+    s.file = .Idle
+    s.draft.filing = false
+    if s.draft.open {
+        s.draft.fault = if s.draft.conflict { "Draft changed elsewhere. Save your edits before changing attachments." }
+            else { "Couldn’t move this file." }
+    }
+    if !s.draft.conflict { files_resume(mut s) }
+    // A message asked for while the move waited may begin now.
+    red_begin_next(mut s)
+    true
+}
+
+pub fn pick_attachment(mut s: Shell, message: u64, part: u64) {
+    if !(s.file is .Idle) || message >= s.reader.messages.len() { return }
+    let m = s.reader.messages[message]
+    if part >= m.files.len() { return }
+    let f = m.files[part]
+    s.file = .Destination { key: s.reader.key.clone(), message: m.id.clone(), part: f.id.clone(), name: letter.safe_name(f.name) }
+}
+
+pub fn file_chosen(mut s: Shell, path: str) -> bool {
+    if s.file is .Choose {
+        s.file = .Idle
+        if path == "" || !can_attach(s) { return false }
+        edit_file(mut s, .Add { path: path.clone() })
+        return true
+    }
+    if s.file is .Destination { .. } {
+        let pending = move s.file
+        s.file = .Idle
+        if path == "" { return false }
+        if pending is .Destination { key, message, part, .. } {
+            s.file = .Transfer { job: .Save { key: key.clone(), message: message.clone(), part: part.clone(), path: path.clone() } }
+            return true
+        }
+    }
+    false
+}
+
+/// Multiple choices, drops and Finder pastes are one ordered group. Keep
+/// pending paths on their draft only. Start the next copy on the revision
+/// returned by the last, even if a close arrived in between.
+fn next_attachment(mut s: Shell) -> bool {
+    if s.draft.pending_original is .Some(o) && s.draft.id != "" {
+        let item = o.clone()
+        s.draft.pending_original = .None
+        edit_file(mut s, .Original { item })
+        return true
+    }
+    if s.draft.pending_files.len() == 0 { return false }
+    if s.draft.busy { return true }
+    if s.draft.id == "" || !s.draft.open {
+        s.draft.pending_files.clear()
+        s.draft.filing = false
+        return false
+    }
+    let path = s.draft.pending_files.remove(0) ?? ""
+    edit_file(mut s, .Add { path })
+    true
+}
+
+fn attach_paths(mut s: Shell, move paths: Vec<str>) -> bool {
+    if paths.len() == 0 { return false }
+    if !(s.file is .Idle) || s.draft.sending || s.draft.send_after_save || s.draft.close_after_save ||
+        s.draft.filing || s.palette.open || s.prefs_open {
+        s.say("Finish the current action before attaching files.", .Warn, "", .Nothing, 4000)
+        return false
+    }
+    if !s.draft.open { red_compose(mut s) }
+    if !s.draft.open { return false }
+    if s.draft.files.len() + paths.len() > 100 {
+        s.draft.fault = "A draft can have up to 100 attachments."
+        return false
+    }
+    s.draft.filing = true
+    s.draft.pending_files = move paths
+    next_attachment(mut s)
+}
+
+/// Windows and GTK pass one entire selection as NUL-terminated local
+/// filenames. Reject the whole group on a malformed or oversized reply.
+fn desktop_attachments(kind: u64) -> Option<Vec<str>> needs { NativeDesktop } {
+    let paths: Vec<str> = []
+    if (kind != 1 && kind != 5) || !(std.os.linux() || std.os.windows()) { return .Some(paths) }
+    let cap: u64 = 524288
+    let storage = std.buf.filled<u8>(cap, 0)
+    let count = {
+        let into = std.buf.slice_mut<u8>(mut storage, 0, cap)
+        NativeDesktop.panel(kind, "", mut into)
+    }
+    if count > cap { return .None }
+    let data = storage.view_of()
+    let start: u64 = 0
+    for i in 0..count {
+        if data[i] != 0 { continue }
+        if i == start || paths.len() >= 100 { return .None }
+        let path = std.text.from_utf8_slice(data[start..i]) catch { _ => return .None }
+        paths.push(move path)
+        start = i + 1
+    }
+    if start != count { return .None }
+    .Some(move paths)
+}
+
+/// Picker kind 3 drains a drop; 4 continues a multiple selection or paste;
+/// 5 looks for actual file URLs on the pasteboard, never plain text paths.
+fn native_files(mut s: Shell, kind: u64) -> bool needs { NativeDesktop } {
+    if !std.os.macos() {
+        let .Some(group) = desktop_attachments(kind) else {
+            s.say("Choose up to 100 local files.", .Warn, "", .Nothing, 4000)
+            return true
+        }
+        if group.len() == 0 { return false }
+        let _ = attach_paths(mut s, move group)
+        return true
+    }
+    let paths: Vec<str> = []
+    let path = panel_path(kind, "")
+    let more = if kind == 3 { 3u64 } else { 4u64 }
+    while path != "" && paths.len() < 100 {
+        paths.push(move path)
+        path = panel_path(more, "")
+    }
+    if paths.len() == 0 { return false }
+    let _ = attach_paths(mut s, move paths)
+    true
+}
+
+pub fn file_panel(mut s: Shell) needs { NativeDesktop } {
+    if s.file is .Choose {
+        s.file = .Idle
+        let _ = native_files(mut s, 1)
+        return
+    }
+    let path = match s.file {
+        .Destination { name, .. } => panel_path(2, name)
+        _ => return
+    }
+    let _ = file_chosen(mut s, path)
+}
+
+priv fn content_type(name: str) -> str {
+    let dot = std.text.rfind(name, ".") ?? name.len()
+    let ext = std.text.ascii_lower_str(name[dot..name.len()].clone())
+    match ext {
+        ".pdf" => "application/pdf"
+        ".png" => "image/png"
+        ".jpg" | ".jpeg" => "image/jpeg"
+        ".heic" => "image/heic"
+        ".webp" => "image/webp"
+        ".gif" => "image/gif"
+        ".txt" => "text/plain"
+        ".csv" => "text/csv"
+        ".ics" => "text/calendar"
+        ".html" => "text/html"
+        ".zip" => "application/zip"
+        ".docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        ".xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        ".pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        ".mp4" => "video/mp4"
+        ".mov" => "video/quicktime"
+        ".mp3" => "audio/mpeg"
+        _ => "application/octet-stream"
+    }
+}
+
+@derive(std.Json)
+priv struct AttachmentInput {
+    draft: str
+    revision: Option<i64>
+    name: str
+    mime: str
+    bytes: str
+}
+
+/// This runs in the mail worker. A local pathname never comes from a
+/// message, and the file's original path never travels with AttachBytes.
+pub fn file_command(job: FileJob, draft: str, revision: Option<i64>) -> Option<str> needs { std.sys.Fs } {
+    let guard = if revision is .Some(n) { ",\"revision\":${n}" } else { "" }
+    match job {
+        .Add { path } => {
+            // Leave room for the JSON envelope after standard base64 encoding.
+            let data = read_bounded(path, ((MAX_COMMAND - 8192) / 4) * 3)?
+            let name = letter.safe_name(std.path.file_name(path) ?? "attachment")
+            let mime = content_type(name)
+            let file = AttachmentInput { draft: draft.clone(), revision, name, mime, bytes: post.b64_encode(data.view_of()) }
+            .Some("{\"AttachBytes\":${std.json.encode(file)}}")
+        }
+        .Original { item } => {
+            let name = std.json.encode(original_name(item))
+            .Some("{\"AttachPart\":{\"draft\":${std.json.encode(draft)}${guard},\"key\":${wire_key_json(item.key)},\"message\":${std.json.encode(item.message)},\"part\":\"@original\",\"name\":${name}}}")
+        }
+        .Remove { id } => .Some("{\"RemoveAttachment\":{\"draft\":${std.json.encode(draft)}${guard},\"id\":${std.json.encode(id)}}}")
+        .Reorder { draft: named, ids, .. } => {
+            if named != draft { return .None }
+            let .Some(n) = revision else { return .None }
+            .Some("{\"ReorderAttachments\":{\"draft\":${std.json.encode(draft)},\"revision\":${n},\"ids\":${std.json.encode(ids)}}}")
+        }
+        .Save { key, message, part, .. } => .Some("{\"Attachment\":{\"key\":${wire_key_json(key)},\"message\":${std.json.encode(message)},\"part\":${std.json.encode(part)}}}")
+    }
+}
+
+/// The Blood engine returns the bytes. The original service returns only
+/// metadata for its local cache; ask that engine to save to the chosen URL.
+/// Never open a file or follow a pathname supplied by a message or a reply.
+pub fn cache_save_command(job: FileJob, result: str) -> Option<str> {
+    let .Save { key, message, part, path, .. } = job else { return .None }
+    let f = field(field(json_value(result), "ok"), "Attachment")
+    if !(f is .Object { .. }) || !(field(f, "data") is .Null) { return .None }
+    .Some("{\"SaveAttachment\":{\"key\":${wire_key_json(key)},\"message\":${std.json.encode(message)},\"part\":${std.json.encode(part)},\"to\":${std.json.encode(path)},\"overwrite\":true}}")
+}
+
+pub fn file_result(job: FileJob, move result: str, cache: bool) -> str needs { std.sys.Fs } {
+    let .Save { path, open, .. } = job else { return move result }
+    let f = field(field(json_value(result), "ok"), "Attachment")
+    let bad = "{\"err\":\"Storage\"}"
+    let done = "{\"ok\":\"Configured\"}"
+    if cache { return if word(f, "saved_to") == path { done } else { bad } }
+    let .Str { value } = field(f, "data") else { return bad }
+    let data = try { post.b64_decode(value)? } catch { post.Fault { .. } => return bad }
+    if word(f, "bytes") != "${data.len()}" { return bad }
+    if open {
+        if !esc_write_private(path, data.view_of()) { return bad }
+    } else {
+        try { std.sys.Fs.write_atomic(path, data)? } catch { std.sys.IoError { .. } => return bad }
+    }
+    done
+}
+
+/// Only the draft that asked takes the answer. Follow the file by id in the returned order.
+priv fn reorder_finished(mut s: Shell, result: str, named: str, moved: str) {
+    s.draft.filing = false
+    // A message asked for while the move was on its way may begin once this is handled.
+    defer { red_begin_next(mut s) }
+    if named == "" || s.draft.id != named {
+        files_resume(mut s)
+        return
+    }
+    if word(json_value(result), "err") == "Stale" {
+        wire_stale_draft(mut s, false)
+        s.draft.fault = "Draft changed elsewhere. Save your edits before changing attachments."
+        return
+    }
+    let d = field(field(json_value(result), "ok"), "Draft")
+    let files = wire_files(field(d, "attachments"))
+    let old = s.draft.files.len()
+    // A move changes no file's membership: an answer with another count is not this move's,
+    // and the list keeps the order last confirmed.
+    if word(d, "id") != s.draft.id || wire_signed(d, "revision") < s.draft.revision || files.len() != old {
+        s.draft.send_after_save = false
+        s.draft.close_after_save = false
+        s.draft.fault = "Couldn’t move this file."
+        return
+    }
+    let from = old
+    for i in 0..old {
+        if s.draft.files[i].id == moved { from = i; break }
+    }
+    s.draft.touched = true
+    s.draft.revision = wire_signed(d, "revision")
+    s.draft.files = move files
+    s.draft.status = wire_status(field(d, "server"))
+    let n = s.draft.files.len()
+    let to = n
+    for i in 0..n {
+        if s.draft.files[i].id == moved { to = i; break }
+    }
+    if from < old && to < n {
+        s.draft.file_spot = .Some(FileSpot { row: to, left: from, moved: true })
+    }
+    files_resume(mut s)
+}
+
+/// File membership changed but none of the live fields belong to this
+/// reply. Typing during a copy must survive and save on its new revision.
+pub fn file_finished(mut s: Shell, result: str) {
+    let step = move s.file
+    s.file = .Idle
+    let .Transfer { job } = step else { return }
+    let ok = field(json_value(result), "ok")
+    if job is .Save { path, open, .. } {
+        let saved = wire_string(ok) == "Configured"
+        if ql_file_done(mut s, path, saved) { return }
+        if open {
+            if saved { s.extra.open_path = path.clone() }
+            else { s.say("Couldn’t open this file.", .Warn, "", .Nothing, 5000) }
+        } else if saved {
+            s.say("Attachment saved", .Quiet, "", .Nothing, 3500)
+        } else {
+            s.say("Couldn’t save this attachment.", .Warn, "", .Nothing, 5000)
+        }
+        return
+    }
+    if job is .Reorder { draft: named, moved, .. } {
+        reorder_finished(mut s, result, named, moved)
+        return
+    }
+    let draft = if !(job is .Remove { .. }) { field(field(ok, "Attached"), "draft") } else { field(ok, "Draft") }
+    s.draft.filing = false
+    if word(json_value(result), "err") == "Stale" {
+        s.draft.pending_files.clear()
+        wire_stale_draft(mut s, false)
+        s.draft.fault = "Draft changed elsewhere. Save your edits before changing attachments."
+        return
+    }
+    if s.draft.id == "" || word(draft, "id") != s.draft.id || wire_signed(draft, "revision") < s.draft.revision {
+        s.draft.send_after_save = false
+        s.draft.close_after_save = false
+        s.draft.fault = if s.draft.pending_files.len() > 0 { "Couldn’t finish attaching these files." }
+            else if !(job is .Remove { .. }) { "Couldn’t attach this file." } else { "Couldn’t remove this file." }
+        s.draft.pending_files.clear()
+        return
+    }
+    s.draft.touched = true
+    s.draft.revision = wire_signed(draft, "revision")
+    s.draft.files = wire_files(field(draft, "attachments"))
+    s.draft.status = wire_status(field(draft, "server"))
+    if next_attachment(mut s) { return }
+    if s.draft.dirty { red_save(mut s) }
+    else if s.draft.close_after_save { red_close(mut s) }
+}
+
+/// Only a process holding the mailbox lock has local file capabilities.
+/// None of these commands are routed through the HTTP or WebSocket server.
+priv fn copy_into_draft(mut db: sqlite.Db, draft: str, revision: Option<i64>, path: str, label: str, mime: str) -> str
+    needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    let .Some(bytes) = read_bounded(path, 67_108_864) else {
+        let size = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+        if size > 67_108_864 { fail post.over_limit("attachmentTooLarge") }
+        fail post.refusal("Unavailable", "fileUnreadable")
+    }
+    let name = letter.safe_name(if label == "" { std.path.file_name(path) ?? "attachment" } else { label.clone() })
+    let kind = if mime == "" { content_type(name) } else { mime.clone() }
+    post.attach_local(mut db, draft, revision, name, kind, bytes.into_vec(), wall_ms())?
+}
+
+priv fn save_part(mut db: sqlite.Db, key: post.Key, message: str, part: str, path: str, overwrite: bool, private: bool)
+    -> str needs { sqlite.SqliteSys, std.sys.Fs } fails { sqlite.SqliteError, post.Fault, std.sys.IoError } {
+    let file = post.stored_part(mut db, key, message, part)?
+    if private {
+        if !esc_write_private(path, file.data.view_of()) { fail post.refusal("Unavailable", "fileUnreadable") }
+    } else if !overwrite {
+        // Reserve this name exclusively before the atomic write. Two clients
+        // choosing the same name can't replace one another's document.
+        let fd = try { std.sys.Fs.open(path, .CreateNew)? } catch {
+            std.sys.IoError { kind: .Exists, .. } => fail post.bad_request("fileExists")
+            _ => ?
+        }
+        std.sys.Fs.close_quiet(move fd)
+        errdefer { let _ = try std.sys.Fs.remove(path) }
+        std.sys.Fs.write_atomic(path, file.data)?
+    } else { std.sys.Fs.write_atomic(path, file.data)? }
+    let out = post.Out.new()
+    out.obj()
+    out.key("ok")
+    out.obj()
+    out.key("Attachment")
+    out.obj()
+    out.field_text("name", file.name)
+    out.field_text("mime", file.mime)
+    out.field_null("detected")
+    out.field_uint("bytes", file.data.len())
+    out.field_text("path", "")
+    out.field_text("saved_to", path)
+    out.end_obj()
+    out.end_obj()
+    out.end_obj()
+    out.finish()
+}
+
+pub fn local_file(mut db: sqlite.Db, job: FileJob, draft: str, revision: Option<i64>) -> str needs { sqlite.SqliteSys, std.sys.Time, std.sys.Fs } {
+    try {
+        match job {
+            .Add { path } => copy_into_draft(mut db, draft, revision, path, "", "")?
+            .Save { key, message, part, path, open } => {
+                let k = post.Key { account: key.account.clone(), id: key.id.clone() }
+                let _ = save_part(mut db, k, message, part, path, !open, open)?
+                "{\"ok\":\"Configured\"}"
+            }
+            .Original { .. } | .Remove { .. } => local_command(mut db, file_command(job, draft, revision) ?? "")
+            .Reorder { .. } => {
+                let .Some(cmd) = file_command(job, draft, revision) else { return "{\"err\":\"Invalid\"}" }
+                local_command(mut db, cmd)
+            }
+        }
+    } catch {
+        post.Fault { kind, provider, reason, seconds } => post.err_text(post.Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds })
+        _ => "{\"err\":\"Storage\"}"
+    }
+}
+
+pub fn local_request(mut db: sqlite.Db, cmd: str) -> str needs { sqlite.SqliteSys, std.sys.Time, std.sys.Fs } {
+    let scan = std.json.Cursor.new(cmd)
+    let .Some(f) = (scan.next_field() ?? .None) else { return local_command(mut db, cmd) }
+    if !(f.key_eq("ExportMessages") || f.key_eq("AttachFile") || f.key_eq("SaveAttachment")) {
+        return local_command(mut db, cmd)
+    }
+    try {
+        let asked = post.as_variant(json_value(cmd))?
+        let args = asked.value.clone()
+        if asked.name == "ExportMessages" { return archive_local(mut db, args) }
+        if asked.name == "AttachFile" {
+            let path = post.want_text(args, "path")?
+            let label = post.want_text(args, "name")?
+            let mime = post.opt_text(args, "mime")? ?? ""
+            return copy_into_draft(mut db, post.want_text(args, "draft")?, post.opt_int(args, "revision")?, path, label, mime)?
+        }
+        let key = post.want_key(args, "key")?
+        let message = post.want_text(args, "message")?
+        let part = post.want_text(args, "part")?
+        let path = post.want_text(args, "to")?
+        let overwrite = post.want_bool(args, "overwrite")?
+        save_part(mut db, key, message, part, path, overwrite, false)?
+    } catch {
+        post.Fault { kind, provider, reason, seconds } => post.err_text(post.Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds })
+        _ => "{\"err\":\"Storage\"}"
+    }
+}

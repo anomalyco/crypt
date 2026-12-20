@@ -1,0 +1,104 @@
+/// HTML 4 character references and apos. The sorted, packed rows are name TAB scalar LF.
+/// Binary search the table without constructing a dictionary, key or replacement string.
+namespace paper
+
+priv const ent_names: str = "AElig\t\u{c6}\nAacute\t\u{c1}\nAcirc\t\u{c2}\nAgrave\t\u{c0}\nAlpha\t\u{391}\nAring\t\u{c5}\nAtilde\t\u{c3}\nAuml\t\u{c4}\nBeta\t\u{392}\nCcedil\t\u{c7}\nChi\t\u{3a7}\nDagger\t\u{2021}\nDelta\t\u{394}\nETH\t\u{d0}\nEacute\t\u{c9}\nEcirc\t\u{ca}\nEgrave\t\u{c8}\nEpsilon\t\u{395}\nEta\t\u{397}\nEuml\t\u{cb}\nGamma\t\u{393}\nIacute\t\u{cd}\nIcirc\t\u{ce}\nIgrave\t\u{cc}\nIota\t\u{399}\nIuml\t\u{cf}\nKappa\t\u{39a}\nLambda\t\u{39b}\nMu\t\u{39c}\nNtilde\t\u{d1}\nNu\t\u{39d}\nOElig\t\u{152}\nOacute\t\u{d3}\nOcirc\t\u{d4}\nOgrave\t\u{d2}\nOmega\t\u{3a9}\nOmicron\t\u{39f}\nOslash\t\u{d8}\nOtilde\t\u{d5}\nOuml\t\u{d6}\nPhi\t\u{3a6}\nPi\t\u{3a0}\nPrime\t\u{2033}\nPsi\t\u{3a8}\nRho\t\u{3a1}\nScaron\t\u{160}\nSigma\t\u{3a3}\nTHORN\t\u{de}\nTau\t\u{3a4}\nTheta\t\u{398}\nUacute\t\u{da}\nUcirc\t\u{db}\nUgrave\t\u{d9}\nUpsilon\t\u{3a5}\nUuml\t\u{dc}\nXi\t\u{39e}\nYacute\t\u{dd}\nYuml\t\u{178}\nZeta\t\u{396}\naacute\t\u{e1}\nacirc\t\u{e2}\nacute\t\u{b4}\naelig\t\u{e6}\nagrave\t\u{e0}\nalefsym\t\u{2135}\nalpha\t\u{3b1}\namp\t\u{26}\nand\t\u{2227}\nang\t\u{2220}\napos\t\u{27}\naring\t\u{e5}\nasymp\t\u{2248}\natilde\t\u{e3}\nauml\t\u{e4}\nbdquo\t\u{201e}\nbeta\t\u{3b2}\nbrvbar\t\u{a6}\nbull\t\u{2022}\ncap\t\u{2229}\nccedil\t\u{e7}\ncedil\t\u{b8}\ncent\t\u{a2}\nchi\t\u{3c7}\ncirc\t\u{2c6}\nclubs\t\u{2663}\ncong\t\u{2245}\ncopy\t\u{a9}\ncrarr\t\u{21b5}\ncup\t\u{222a}\ncurren\t\u{a4}\ndArr\t\u{21d3}\ndagger\t\u{2020}\ndarr\t\u{2193}\ndeg\t\u{b0}\ndelta\t\u{3b4}\ndiams\t\u{2666}\ndivide\t\u{f7}\neacute\t\u{e9}\necirc\t\u{ea}\negrave\t\u{e8}\nempty\t\u{2205}\nemsp\t\u{2003}\nensp\t\u{2002}\nepsilon\t\u{3b5}\nequiv\t\u{2261}\neta\t\u{3b7}\neth\t\u{f0}\neuml\t\u{eb}\neuro\t\u{20ac}\nexist\t\u{2203}\nfnof\t\u{192}\nforall\t\u{2200}\nfrac12\t\u{bd}\nfrac14\t\u{bc}\nfrac34\t\u{be}\nfrasl\t\u{2044}\ngamma\t\u{3b3}\nge\t\u{2265}\ngt\t\u{3e}\nhArr\t\u{21d4}\nharr\t\u{2194}\nhearts\t\u{2665}\nhellip\t\u{2026}\niacute\t\u{ed}\nicirc\t\u{ee}\niexcl\t\u{a1}\nigrave\t\u{ec}\nimage\t\u{2111}\ninfin\t\u{221e}\nint\t\u{222b}\niota\t\u{3b9}\niquest\t\u{bf}\nisin\t\u{2208}\niuml\t\u{ef}\nkappa\t\u{3ba}\nlArr\t\u{21d0}\nlambda\t\u{3bb}\nlang\t\u{2329}\nlaquo\t\u{ab}\nlarr\t\u{2190}\nlceil\t\u{2308}\nldquo\t\u{201c}\nle\t\u{2264}\nlfloor\t\u{230a}\nlowast\t\u{2217}\nloz\t\u{25ca}\nlrm\t\u{200e}\nlsaquo\t\u{2039}\nlsquo\t\u{2018}\nlt\t\u{3c}\nmacr\t\u{af}\nmdash\t\u{2014}\nmicro\t\u{b5}\nmiddot\t\u{b7}\nminus\t\u{2212}\nmu\t\u{3bc}\nnabla\t\u{2207}\nnbsp\t\u{a0}\nndash\t\u{2013}\nne\t\u{2260}\nni\t\u{220b}\nnot\t\u{ac}\nnotin\t\u{2209}\nnsub\t\u{2284}\nntilde\t\u{f1}\nnu\t\u{3bd}\noacute\t\u{f3}\nocirc\t\u{f4}\noelig\t\u{153}\nograve\t\u{f2}\noline\t\u{203e}\nomega\t\u{3c9}\nomicron\t\u{3bf}\noplus\t\u{2295}\nor\t\u{2228}\nordf\t\u{aa}\nordm\t\u{ba}\noslash\t\u{f8}\notilde\t\u{f5}\notimes\t\u{2297}\nouml\t\u{f6}\npara\t\u{b6}\npart\t\u{2202}\npermil\t\u{2030}\nperp\t\u{22a5}\nphi\t\u{3c6}\npi\t\u{3c0}\npiv\t\u{3d6}\nplusmn\t\u{b1}\npound\t\u{a3}\nprime\t\u{2032}\nprod\t\u{220f}\nprop\t\u{221d}\npsi\t\u{3c8}\nquot\t\u{22}\nrArr\t\u{21d2}\nradic\t\u{221a}\nrang\t\u{232a}\nraquo\t\u{bb}\nrarr\t\u{2192}\nrceil\t\u{2309}\nrdquo\t\u{201d}\nreal\t\u{211c}\nreg\t\u{ae}\nrfloor\t\u{230b}\nrho\t\u{3c1}\nrlm\t\u{200f}\nrsaquo\t\u{203a}\nrsquo\t\u{2019}\nsbquo\t\u{201a}\nscaron\t\u{161}\nsdot\t\u{22c5}\nsect\t\u{a7}\nshy\t\u{ad}\nsigma\t\u{3c3}\nsigmaf\t\u{3c2}\nsim\t\u{223c}\nspades\t\u{2660}\nsub\t\u{2282}\nsube\t\u{2286}\nsum\t\u{2211}\nsup\t\u{2283}\nsup1\t\u{b9}\nsup2\t\u{b2}\nsup3\t\u{b3}\nsupe\t\u{2287}\nszlig\t\u{df}\ntau\t\u{3c4}\nthere4\t\u{2234}\ntheta\t\u{3b8}\nthetasym\t\u{3d1}\nthinsp\t\u{2009}\nthorn\t\u{fe}\ntilde\t\u{2dc}\ntimes\t\u{d7}\ntrade\t\u{2122}\nuArr\t\u{21d1}\nuacute\t\u{fa}\nuarr\t\u{2191}\nucirc\t\u{fb}\nugrave\t\u{f9}\numl\t\u{a8}\nupsih\t\u{3d2}\nupsilon\t\u{3c5}\nuuml\t\u{fc}\nweierp\t\u{2118}\nxi\t\u{3be}\nyacute\t\u{fd}\nyen\t\u{a5}\nyuml\t\u{ff}\nzeta\t\u{3b6}\nzwj\t\u{200d}\nzwnj\t\u{200c}\n"
+
+priv fn ent_named(name: str) -> u32 {
+    let lo: u64 = 0
+    let hi = ent_names.len()
+    while lo < hi {
+        let a = lo + (hi - lo) / 2
+        while a > lo && ent_names.byte(a - 1) != '\n' { a -= 1 }
+        let tab = std.bytes.find_byte(ent_names, a, hi, '\t')
+        match std.text.cmp(name, ent_names[a..tab]) {
+            .Less => hi = a
+            .Greater => lo = std.bytes.find_byte(ent_names, tab, hi, '\n') + 1
+            _ => return char_at(ent_names, tab + 1).0
+        }
+    }
+    0
+}
+
+// The defined C1 replacements in the HTML numeric-reference state are Windows-1252.
+priv const ent_c1: [u16; 32] = [
+    8364, 129, 8218, 402, 8222, 8230, 8224, 8225, 710, 8240, 352, 8249, 338, 141, 381, 143,
+    144, 8216, 8217, 8220, 8221, 8226, 8211, 8212, 732, 8482, 353, 8250, 339, 157, 382, 376
+]
+
+priv fn ent_number(s: str, at: u64) -> (u32, u64) {
+    let i = at
+    let radix: u32 = 10
+    if i < s.len() && lower(s.byte(i)) == 'x' {
+        radix = 16
+        i += 1
+    }
+    let start = i
+    let value: u32 = 0
+    while i < s.len() {
+        let b = lower(s.byte(i))
+        let digit: u32 = if is_digit(b) { (b - '0').to_u32() }
+            else if radix == 16 && b >= 'a' && b <= 'f' { (b - 'a').to_u32() + 10 }
+            else { break }
+        // Consume even a very long run once, but stop arithmetic after the first overflow.
+        if value <= 1114111 { value = value * radix + digit }
+        i += 1
+    }
+    if i == start { return (0, 0) }
+    if i < s.len() && s.byte(i) == ';' { i += 1 }
+    if value == 0 || value > 1114111 || (value >= 55296 && value <= 57343) { value = 65533 }
+    if value >= 128 && value < 160 { value = ent_c1[(value - 128).to_u64()].to_u32() }
+    (value, i)
+}
+
+// `at` follows '&'. A miss consumes nothing past it, including the semicolon.
+priv fn ent_reference(s: str, at: u64, attr: bool) -> (u32, u64) {
+    if at >= s.len() { return (0, 0) }
+    if s.byte(at) == '#' { return ent_number(s, at + 1) }
+    let i = at
+    while i < s.len() && i < at + 9 && (is_alpha(s.byte(i)) || is_digit(s.byte(i))) { i += 1 }
+    if i == at || i > at + 8 { return (0, 0) }
+    let name = s[at..i]
+    if i < s.len() && s.byte(i) == ';' { return (ent_named(name), i + 1) }
+    if !attr {
+        match name {
+            "amp" | "lt" | "gt" | "quot" | "nbsp" | "copy" | "reg" => return (ent_named(name), i)
+            _ => ()
+        }
+    }
+    (0, 0)
+}
+
+@derive(Copy)
+pub enum ent_Mode { Text, Attribute, Raw }
+
+/// Append contiguous ordinary bytes in bulk, normalizing controls and character references
+/// on the way. Raw xmp content uses the same newline handling but never expands '&'.
+pub fn ent_write(mut out: std.bytes.Bytes, s: str, mode: ent_Mode) {
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 32 && (b != '&' || mode is .Raw) {
+            i += 1
+            continue
+        }
+        out.push_str_range(s, start, i - start)
+        i += 1
+        let c = b.to_u32()
+        if b == '&' {
+            let (v, stop) = ent_reference(s, i, mode is .Attribute)
+            if v != 0 {
+                i = stop
+                c = v
+            }
+        } else if b == '\r' && i < s.len() && s.byte(i) == '\n' {
+            i += 1
+        }
+        if c == 0 { out.push_scalar(65533) }
+        else if c == 13 { out.push_byte('\n') }
+        else if c >= 32 || c == 9 || c == 10 || c == 12 { out.push_scalar(c) }
+        start = i
+    }
+    out.push_str_range(s, start, i - start)
+}

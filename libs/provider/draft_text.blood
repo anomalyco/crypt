@@ -1,0 +1,88 @@
+/// Pure checks for draft copies: the snapshot a copy is known by, how an IMAP copy is named,
+/// and what a session and a message must offer before a draft is written to an IMAP mailbox.
+/// Nothing here performs I/O.
+namespace provider
+
+/// The snapshot of `raw`: its length and its SHA-256 as 64 lowercase hexadecimal digits.
+pub fn draft_snapshot(raw: [u8]) -> DraftSnapshot {
+    DraftSnapshot { size: raw.len(), sha256: std.enc.hex_32(std.crypto.sha256(raw)) }
+}
+
+/// Whether `snapshot` can be one `draft_snapshot` made: at least one byte, and a digest of
+/// exactly 64 lowercase hexadecimal digits.
+pub fn draft_snapshot_ok(snapshot: DraftSnapshot) -> bool {
+    let n: u64 = snapshot.sha256.len()
+    if snapshot.size == 0 || n != 64 { return false }
+    for i in 0..n {
+        let c: u8 = snapshot.sha256.byte(i)
+        let digit: bool = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        if !digit { return false }
+    }
+    true
+}
+
+/// The largest message the server takes in any mailbox, when it states one: the number of an
+/// "APPENDLIMIT=<n>" capability (RFC 7889). A bare "APPENDLIMIT" (a limit per mailbox) is not
+/// read.
+pub fn imap_append_limit(caps: Vec<str>) -> Option<u64> {
+    for cap in caps {
+        if cap.len() > 12 && scan_is(cap, 0, 12, "APPENDLIMIT=") {
+            if scan_u64(cap, 12, cap.len()) is .Some(n) { return .Some(n) }
+        }
+    }
+    .None
+}
+
+/// Whether a draft of `message` can be appended on a session that advertises `caps`, decided
+/// before anything is sent. Fails `.Protocol` for an empty message, `.Limit` past
+/// `IMAP_DRAFT_MAX`, `.Unsupported` for a NUL byte (a literal cannot carry one) or a server
+/// without UIDPLUS (the new copy could not be named, nor an old one removed by UID), and
+/// `.Provider` (kind `Limit`, reason "appendLimit") past the server's APPENDLIMIT.
+pub fn imap_draft_fits(caps: Vec<str>, message: [u8]) fails { ProviderError } {
+    let n: u64 = message.len()
+    if n == 0 { fail .Protocol }
+    if n > IMAP_DRAFT_MAX { fail .Limit }
+    if std.bytes.find_byte(message, 0, n, 0) < n { fail .Unsupported }
+    if !imap_has_flag(caps, "UIDPLUS") { fail .Unsupported }
+    if imap_append_limit(caps) is .Some(limit) && n > limit {
+        fail .Provider(ProviderFailure.local(.Limit, "appendLimit"))
+    }
+}
+
+fn draftt_copy_valid(copy: ImapDraftCopy) -> bool {
+    copy.place.mailbox != ""
+        && copy.place.validity != 0
+        && copy.uid != 0
+        && copy.uid != IMAP_STAR
+        && draft_snapshot_ok(copy.snapshot)
+}
+
+/// Fails `.Protocol` unless `copy` names one message: a mailbox name that is not empty, a
+/// UIDVALIDITY and a UID that are not 0 (the UID not `IMAP_STAR` either), and a snapshot that
+/// passes `draft_snapshot_ok`.
+pub fn imap_draft_copy_ok(copy: ImapDraftCopy) fails { ProviderError } {
+    if !draftt_copy_valid(copy) { fail .Protocol }
+}
+
+/// The copy a message key names. `mailbox` is the server's name of the mailbox, `entry` the
+/// key `imap_key` made for the message ("<mailbox key>:<UIDVALIDITY>:<UID>") and `snapshot`
+/// the bytes the caller holds for it. `.None` unless the result passes `imap_draft_copy_ok`.
+pub fn imap_draft_copy(mailbox: str, entry: str, snapshot: DraftSnapshot) -> Option<ImapDraftCopy> {
+    let .Some(parts) = imap_key_parts(entry) else { return .None }
+    let copy: ImapDraftCopy = ImapDraftCopy {
+        place: ImapPlace {
+            mailbox: mailbox.clone(),
+            key: parts.mailbox_key.clone(),
+            validity: parts.validity,
+        },
+        uid: parts.uid,
+        snapshot: snapshot.clone(),
+    }
+    if !draftt_copy_valid(copy) { return .None }
+    .Some(copy)
+}
+
+/// The message key of the copy: "<mailbox key>:<UIDVALIDITY>:<UID>", as `imap_key` makes it.
+pub fn ImapDraftCopy.entry(c: ImapDraftCopy) -> str {
+    imap_key(c.place.key, c.place.validity, c.uid)
+}

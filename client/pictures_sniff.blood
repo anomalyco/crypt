@@ -1,0 +1,273 @@
+/// What a picture's own bytes say before anything decodes them: its kind and its size, read
+/// only from a bounded PNG, JPEG, GIF or static WebP. Every PNG
+/// chunk carries its check and the last is the end chunk, a JPEG's scans run to its end
+/// marker, a GIF's first image runs to its last block, and WebP dimensions agree. No byte
+/// is read before its place is checked, and every walk is bounded.
+namespace crypt
+
+/// What a picture's own bytes say it is. Only these formats are ever decoded.
+@derive(Copy, Eq)
+pub enum PicKind { Png, Jpeg, Gif, Webp }
+
+/// A picture's header: its kind and its size in pixels.
+@derive(Copy, Eq)
+pub struct PicFace {
+    kind: PicKind
+    w: u32
+    h: u32
+}
+
+/// The longest side a picture may have, in pixels, and the most pixels it may hold (4096 x 4096).
+pub const PIC_SIDE: u64 = 16384
+pub const PIC_PIXELS: u64 = 16_777_216
+
+/// Read the size from the picture itself before handing it to a decoder.
+pub fn pic_probe(data: [u8]) -> Option<PicFace> {
+    if data.len() == 0 { return .None }
+    match data[0] {
+        0x89 => pic_hdr_png(data)
+        0xFF => pic_hdr_jpeg(data)
+        'G' => pic_hdr_gif(data)
+        'R' => pic_hdr_webp(data)
+        _ => .None
+    }
+}
+
+/// Read two bytes at `at`, high byte first.
+fn pic_hdr_be16(data: [u8], at: u64) -> u64 {
+    (data[at].to_u64() << 8) | data[at + 1].to_u64()
+}
+
+/// Read four bytes at `at`, high byte first.
+fn pic_hdr_be32(data: [u8], at: u64) -> u64 {
+    (pic_hdr_be16(data, at) << 16) | pic_hdr_be16(data, at + 2)
+}
+
+/// Read two bytes at `at`, low byte first.
+fn pic_hdr_le16(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1].to_u64() << 8)
+}
+
+/// Check both sides before counting the pixels.
+fn pic_hdr_face(kind: PicKind, w: u64, h: u64) -> Option<PicFace> {
+    if w == 0 || h == 0 || w > PIC_SIDE || h > PIC_SIDE { return .None }
+    if w * h > PIC_PIXELS { return .None }
+    .Some(PicFace { kind, w: w.to_u32(), h: h.to_u32() })
+}
+
+/// Whether the PNG chunk at `at` holding `size` bytes carries the check its tag and bytes give.
+/// The caller has made sure the whole chunk lies inside `data`.
+fn pic_hdr_sound(data: [u8], at: u64, size: u64) -> bool {
+    std.hash.crc32(data[at + 4..at + 8 + size]).to_u64() == pic_hdr_be32(data, at + 8 + size)
+}
+
+/// Check the PNG header and walk whole, sound chunks through the end marker.
+fn pic_hdr_png(data: [u8]) -> Option<PicFace> {
+    let n = data.len()
+    if n < 33 || !std.bytes.eq(data[0..8], b"\x89PNG\r\n\x1A\n") { return .None }
+    if pic_hdr_be32(data, 8) != 13 || !std.bytes.eq(data[12..16], b"IHDR") || !pic_hdr_sound(data, 8, 13) { return .None }
+    let face = pic_hdr_face(.Png, pic_hdr_be32(data, 16), pic_hdr_be32(data, 20))?
+    let depth = data[24]
+    let colour = data[25]
+    let indexed = depth == 1 || depth == 2 || depth == 4 || depth == 8
+    let direct = depth == 8 || depth == 16
+    let allowed = match colour {
+        0 => indexed || depth == 16
+        2 => direct
+        3 => indexed
+        4 => direct
+        6 => direct
+        _ => false
+    }
+    if !allowed || data[26] != 0 || data[27] != 0 || data[28] > 1 { return .None }
+
+    let palette = false
+    let image = false
+    let i: u64 = 33
+    // IHDR was the first chunk.
+    for _chunk in 1..65_536u64 {
+        if n - i < 12 { return .None }
+        let size = pic_hdr_be32(data, i)
+        if size > n - i - 12 || !pic_hdr_sound(data, i, size) { return .None }
+        let tag: [u8] = data[i + 4..i + 8]
+        for j in 0..tag.len() {
+            let b = tag[j]
+            if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')) { return .None }
+        }
+        if std.bytes.eq(tag, b"IHDR") { return .None }
+        if std.bytes.eq(tag, b"PLTE") { palette = true }
+        if std.bytes.eq(tag, b"IDAT") {
+            if colour == 3 && !palette { return .None }
+            image = true
+        }
+        if std.bytes.eq(tag, b"IEND") {
+            if size != 0 || !image { return .None }
+            return .Some(face)
+        }
+        i += size + 12
+    }
+    .None
+}
+
+/// Skip a scan's coded bytes from `at`: to the next marker that is neither a stuffed FF nor a
+/// restart, or to the end of the data when there is none.
+fn pic_hdr_scan(data: [u8], at: u64) -> u64 {
+    let n = data.len()
+    let i = at
+    while i < n {
+        let j = std.bytes.find_byte(data, i, n, 0xFF)
+        if n - j < 2 { return n }
+        let next = data[j + 1]
+        if next == 0 || (next >= 0xD0 && next <= 0xD7) {
+            i = j + 2
+        } else if next == 0xFF {
+            i = j + 1
+        } else {
+            return j
+        }
+    }
+    n
+}
+
+/// Walk a JPEG from its first marker to its end marker: one Huffman frame, a scan after it,
+/// and nothing cut short. Fill bytes count against the same limit as segments.
+fn pic_hdr_jpeg(data: [u8]) -> Option<PicFace> {
+    let n = data.len()
+    if n < 3 || !std.bytes.eq(data[0..3], b"\xFF\xD8\xFF") { return .None }
+    let face: Option<PicFace> = .None
+    let scanned = false
+    let i: u64 = 2
+    for _step in 0..4096u64 {
+        if n - i < 2 || data[i] != 0xFF { return .None }
+        let m = data[i + 1]
+        if m == 0xFF {
+            i += 1
+            continue
+        }
+        if m == 0xD9 {
+            if scanned { return face }
+            return .None
+        }
+        if m <= 1 || (m >= 0xD0 && m <= 0xD8) || n - i < 4 { return .None }
+        let size = pic_hdr_be16(data, i + 2)
+        if size < 2 || size > n - i - 2 { return .None }
+        if m >= 0xC0 && m <= 0xC2 {
+            if face is .Some(_) || size < 8 || data[i + 4] != 8 { return .None }
+            let components = data[i + 9].to_u64()
+            if components != 1 && components != 3 && components != 4 { return .None }
+            if size != components * 3 + 8 { return .None }
+            face = pic_hdr_face(.Jpeg, pic_hdr_be16(data, i + 7), pic_hdr_be16(data, i + 5))
+            if face is .None { return .None }
+        } else if m >= 0xC3 && m <= 0xCF && m != 0xC4 && m != 0xCC {
+            return .None
+        }
+        i += size + 2
+        if m == 0xDA {
+            if face is .None { return .None }
+            scanned = true
+            i = pic_hdr_scan(data, i)
+        }
+    }
+    .None
+}
+
+/// How many bytes follow a GIF header or image descriptor for its colour table.
+fn pic_hdr_table(flags: u8) -> u64 {
+    if (flags & 0x80) == 0 { return 0 }
+    3 << ((flags.to_u64() & 7) + 1)
+}
+
+/// Check the first GIF image against its canvas, walk it whole, and report the whole canvas.
+fn pic_hdr_gif(data: [u8]) -> Option<PicFace> {
+    let n = data.len()
+    if n < 13 { return .None }
+    if !std.bytes.eq(data[0..6], b"GIF87a") && !std.bytes.eq(data[0..6], b"GIF89a") { return .None }
+    let w = pic_hdr_le16(data, 6)
+    let h = pic_hdr_le16(data, 8)
+    let face = pic_hdr_face(.Gif, w, h)?
+    let i = 13 + pic_hdr_table(data[10])
+    for _block in 0..4096u64 {
+        if i >= n { return .None }
+        if data[i] == 0x21 {
+            if n - i < 2 { return .None }
+            i += 2
+            while i < n && data[i] != 0 {
+                let step = data[i].to_u64() + 1
+                if step > n - i { return .None }
+                i += step
+            }
+            if i == n { return .None }
+            i += 1
+            continue
+        }
+        if data[i] != 0x2C || n - i < 10 { return .None }
+        let left = pic_hdr_le16(data, i + 1)
+        let top = pic_hdr_le16(data, i + 3)
+        let width = pic_hdr_le16(data, i + 5)
+        let height = pic_hdr_le16(data, i + 7)
+        if width == 0 || height == 0 || left + width > w || top + height > h { return .None }
+        let table = pic_hdr_table(data[i + 9])
+        if table > n - i - 10 { return .None }
+        i += 10 + table
+        if n - i < 2 || data[i] < 2 || data[i] > 11 || data[i + 1] == 0 { return .None }
+        // The first image is all that is decoded: its coded bytes must run to their end.
+        i += 1
+        while i < n && data[i] != 0 {
+            let step = data[i].to_u64() + 1
+            if step > n - i { return .None }
+            i += step
+        }
+        if i == n { return .None }
+        return .Some(face)
+    }
+    .None
+}
+
+/// The container and the codec must agree on one bounded still image.
+/// Animation carries a separate canvas and independently sized frames; a
+/// still-only decoder never gets those chunks, even behind a normal header.
+fn pic_hdr_webp(data: [u8]) -> Option<PicFace> {
+    let n = data.len()
+    if n < 26 || !std.bytes.eq(data[0..4], b"RIFF") || !std.bytes.eq(data[8..12], b"WEBP") ||
+        pic_hdr_le32(data, 4) != n - 8 { return .None }
+    let canvas: Option<PicFace> = .None
+    let face: Option<PicFace> = .None
+    let alpha = false
+    let at: u64 = 12
+    for _chunk in 0..16u64 {
+        if at == n { break }
+        if n - at < 8 { return .None }
+        let tag = data[at..at + 4]
+        let size = pic_hdr_le32(data, at + 4)
+        let start = at + 8
+        at = start + size + (size & 1)
+        if at > n || size == 0 || ((size & 1) != 0 && data[at - 1] != 0) { return .None }
+        if std.bytes.eq(tag, b"VP8X") {
+            if start != 20 || size != 10 || (data[start] & 0xC3) != 0 || pic_hdr_le32(data, start) > 255 { return .None }
+            let w = 1 + (pic_hdr_le32(data, start + 4) & 0xFFFFFF)
+            let h = 1 + (pic_hdr_le32(data, start + 6) >> 8)
+            canvas = .Some(pic_hdr_face(.Webp, w, h)?)
+        } else if std.bytes.eq(tag, b"VP8L") {
+            if face is .Some(_) || alpha || size < 6 || data[start] != 0x2F { return .None }
+            let bits = pic_hdr_le32(data, start + 1)
+            if bits >> 29 != 0 { return .None }
+            face = .Some(pic_hdr_face(.Webp, 1 + (bits & 0x3FFF), 1 + ((bits >> 14) & 0x3FFF))?)
+        } else if std.bytes.eq(tag, b"VP8 ") {
+            if face is .Some(_) || size < 11 || (data[start] & 1) != 0 ||
+                !std.bytes.eq(data[start + 3..start + 6], b"\x9D\x01\x2A") { return .None }
+            face = .Some(pic_hdr_face(.Webp, pic_hdr_le16(data, start + 6) & 0x3FFF,
+                pic_hdr_le16(data, start + 8) & 0x3FFF)?)
+        } else if std.bytes.eq(tag, b"ALPH") {
+            if canvas is .None || face is .Some(_) || alpha { return .None }
+            alpha = true
+        } else if canvas is .None || !(std.bytes.eq(tag, b"ICCP") || std.bytes.eq(tag, b"EXIF") || std.bytes.eq(tag, b"XMP ")) {
+            return .None
+        }
+    }
+    if at != n || (canvas is .Some(_) && face != canvas) { return .None }
+    face
+}
+
+fn pic_hdr_le32(data: [u8], at: u64) -> u64 {
+    pic_hdr_le16(data, at) | (pic_hdr_le16(data, at + 2) << 16)
+}

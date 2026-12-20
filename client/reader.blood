@@ -1,0 +1,734 @@
+/// The conversation: its subject, who it is with, every message with its text and its files,
+/// and the keys that answer it (docs/style.md, Conversation). One centred column at the
+/// reader's measure; space parts the messages, never a rule. A folded message is one line and
+/// an open one begins with the same line, so folding never moves the words under the pointer.
+///
+/// A message's text is its document (`Message.doc`, libs/paper): the sender's HTML as native
+/// content, or the plain text set the same way. `rd_body_room` is the one place it is drawn,
+/// exactly as wide as the text column, and each document is declared once and replayed from
+/// the frame's memo until what it shows changes. A link in it is a press that sends
+/// `Act.LinkPick` and nothing more: the card that follows (link.blood) is where it opens.
+namespace crypt
+
+/// From the pane's edge to the text, and how far a row's fill stands out past the text.
+const RD_SIDE: f32 = 28.0
+const RD_BLEED: f32 = 10.0
+/// A folded message's line, an open message's first line, and where their words start in it.
+const RD_FOLD_H: f32 = 36.0
+const RD_TOP_H: f32 = 30.0
+const RD_WORDS_Y: f32 = 9.5
+const RD_WHO_W: f32 = 160.0
+const RD_WHEN_W: f32 = 150.0
+/// Over what stands under a message's text: the key that shows more of it, its quiet lines.
+const RD_UNDER: f32 = 12.0
+/// The key between a reply and the history quoted under it: its box, the space over it and
+/// under it, and each of its three dots (as far apart as they are wide).
+const RD_QUOTE_W: f32 = 32.0
+const RD_QUOTE_H: f32 = 20.0
+const RD_QUOTE_AIR: f32 = 8.0
+const RD_QUOTE_DOT: f32 = 3.0
+/// How much of a document's start and of its end its memo's stamp reads.
+const RD_SAMPLE: u64 = 256
+/// A file's chip, and the longest name it shows.
+const RD_CHIP_H: f32 = 30.0
+const RD_NAME_MAX: f32 = 220.0
+/// A chip's padding, its glyph and the gaps between its parts.
+const RD_CHIP_CHROME: f32 = 47.0
+/// The key beside the chip of a file that has a look (reader_preview.blood), the gap before
+/// it, and the least room a name keeps beside it: where a row has less, the key is left out,
+/// so a narrow window never trades a file's name for it.
+const RD_LOOK_W: f32 = 30.0
+const RD_LOOK_GAP: f32 = 2.0
+const RD_NAME_MIN: f32 = 96.0
+const RD_KEY_H: f32 = 32.0
+/// Folded messages in a row before they stand as their first, a count and their last.
+const RD_RUN: u64 = 6
+
+/// The conversation `s.reader` holds, filling its parent: the tray, or split view's reading
+/// column. `m.reader.w` is that pane's width.
+pub fn draw_reader(s: Shell, m: Metrics, mut v: ui.slab.View<Act>) {
+    let k = s.look()
+    let measure = rd_measure(m)
+    // A scroll view keeps its place by its identity: each opening of a conversation has its
+    // own, so none opens where the one before it was left.
+    let opening = v.col_ix(s.reader.epoch, .Fill, .Fill, 0.0)
+    // Find in this conversation: its bar stands over the messages (reader_find_view.blood).
+    if s.reader.find.open { draw_reader_find(s, k, mut v) }
+    let page = v.scroll("thread", .Fill, .Fill, 0.0)
+    let across = v.row("across", .Fill, .Hug, 0.0)
+    v.spacer("lead", .Fill, .Fixed(1.0))
+    let column = v.col("column", .Fixed(measure + 2.0 * RD_BLEED), .Hug, 0.0)
+    v.pad(insets(0.0, 28.0, 0.0, 40.0))
+    rd_head(s, k, mut v)
+    draw_code_strip(s, k, measure, mut v)
+    rd_thread(s, k, measure, mut v)
+    v.end(move column)
+    v.spacer("trail", .Fill, .Fixed(1.0))
+    v.end(move across)
+    v.end(move page)
+    v.end(move opening)
+}
+
+/// The scroll view the conversation reads in, as `draw_reader` declares it: under the tray, or
+/// under split view's reading column, in the group of this opening.
+pub fn rd_scroll_id(s: Shell, m: Metrics) -> ui.Id {
+    let pane = if m.split { tray_id().child("split").child("reading") } else { tray_id() }
+    pane.index(s.reader.epoch).child("thread")
+}
+
+/// Message `index`'s own box in that scroll view (`rd_message`), for scrolling to it.
+pub fn rd_message_id(s: Shell, m: Metrics, index: u64) -> ui.Id {
+    rd_scroll_id(s, m).child("across").child("column").index(index)
+}
+
+/// The text column's width: the reader's measure, or the pane less its margins.
+fn rd_measure(m: Metrics) -> f32 {
+    std.num.min<f32>(READER_MEASURE, ui.nonneg_f32(m.reader.w - 2.0 * RD_SIDE))
+}
+
+/// The subject, with account context only when it distinguishes mailboxes or delivery rights.
+fn rd_head(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+    let head = v.col("head", .Fill, .Hug, 6.0)
+    v.pad(insets(RD_BLEED, 0.0, RD_BLEED, 0.0))
+    let subject = if s.reader.title.len() == 0 { "(No subject)" } else { s.reader.title }
+    v.text_box("subject", subject, .Fill, .Hug, font(PT_TITLE, ui.FACE_SEMIBOLD))
+    ink(mut v, k.text)
+    let muted = quiet_is_muted(s, s.reader.key)
+    if rd_account(s) is .Some(i) {
+        let a = s.dir.accounts[i]
+        let name = if a.name.len() > 0 { a.name } else { a.address }
+        let owner = if s.dir.accounts.len() > 1 { name.clone() } else { "" }
+        let parts: Vec<str> = []
+        if owner != "" { parts.push(owner) }
+        if !a.can_send { parts.push(if a.can_draft { "Local drafts" } else { "Read only" }) }
+        if muted { parts.push("Muted") }
+        if parts.len() > 0 {
+            line(mut v, "account", std.text.join(parts, " · "), .Fill, LH_ROW, font(PT_META, ui.FACE_REGULAR), k.faint)
+        }
+    } else if muted {
+        label(mut v, "muted", "Muted", font(PT_META, ui.FACE_REGULAR), k.faint)
+    }
+    v.end(move head)
+}
+
+/// The conversation's account in the directory, when it is listed there.
+fn rd_account(s: Shell) -> Option<u64> {
+    for i in 0..s.dir.accounts.len() {
+        if s.dir.accounts[i].id == s.reader.key.account { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether the conversation's account may keep a draft. Unknown counts as yes until the directory says.
+fn rd_can_answer(s: Shell) -> bool {
+    if rd_account(s) is .Some(i) { return s.dir.accounts[i].can_draft }
+    true
+}
+
+/// Under the head: what went wrong, the messages oldest first, then the keys that answer.
+/// A conversation opens with no loading state: until its messages arrive only three quiet
+/// bars stand where the first one's text will. The keys that answer show whatever the
+/// mailbox may do: a draft can always be written, and the composer's foot says what Send
+/// does there.
+fn rd_thread(s: Shell, k: Look, measure: f32, mut v: ui.slab.View<Act>) {
+    let n = s.reader.messages.len()
+    v.spacer("air", .Fill, .Fixed(22.0))
+    if s.reader.fault.len() > 0 { rd_fault(s, k, mut v) }
+    if n == 0 {
+        if s.reader.loading && s.reader.fault.len() == 0 { rd_waiting(k, measure, mut v) }
+        return
+    }
+    // Over a long conversation's first message here: the way to the ones before it
+    // (reader_history_view.blood).
+    if rh_shows(s) { rh_row(s, k, mut v) }
+    let i: u64 = 0
+    // The next unfolded message's place among the unfolded ones, counted from the
+    // conversation's first: how a press on one of its links names it (`Shell.open_slot`).
+    let slot: u64 = 0
+    let after_open = false
+    while i < n {
+        if s.reader.messages[i].open {
+            rd_message(s, k, s.reader.messages[i], i, slot, after_open, measure, mut v)
+            slot += 1
+            after_open = true
+            i += 1
+        } else {
+            // The folded messages `i..j`. A long run of them stands as its first and its last
+            // with a count between, so the open message under it stays in sight.
+            let j = i
+            while j < n && !s.reader.messages[j].open { j += 1 }
+            let has_cursor = s.reader.msg_cursor >= 0 && s.reader.msg_cursor.to_u64() >= i && s.reader.msg_cursor.to_u64() < j
+            if j - i >= RD_RUN && !has_cursor {
+                rd_message(s, k, s.reader.messages[i], i, slot, after_open, measure, mut v)
+                rd_more(s, k, n + i, j - i - 2, j - 2, mut v)
+                rd_message(s, k, s.reader.messages[j - 1], j - 1, slot, false, measure, mut v)
+            } else {
+                for t in i..j { rd_message(s, k, s.reader.messages[t], t, slot, after_open && t == i, measure, mut v) }
+            }
+            after_open = false
+            i = j
+        }
+    }
+    if rd_can_answer(s) { rd_foot(s, k, mut v) }
+}
+
+/// The line between a long run's first and last folded message: how many more there are, and
+/// a press that unfolds the latest of them (press again for the one before it).
+fn rd_more(s: Shell, k: Look, slot: u64, count: u64, latest: u64, mut v: ui.slab.View<Act>) {
+    let cell = v.col_ix(slot, .Fill, .Hug, 0.0)
+    v.pad(insets(0.0, 2.0, 0.0, 0.0))
+    let box = v.stack("more", .Fill, .Fixed(RD_FOLD_H))
+    let id = rd_hit(mut v, "show", "Show an earlier message", k.lift, s.hover, Act.MessageToggle { index: latest })
+    let row = v.aligned("row", .Fill, .Fill, 0.0, .Baseline)
+    v.decorative()
+    v.pad(insets(RD_BLEED, RD_WORDS_Y, RD_BLEED, 0.0))
+    line(mut v, "count", "${fmt_count(count)} more messages", .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR),
+        if id == s.hover { k.muted } else { k.faint })
+    v.end(move row)
+    v.end(move box)
+    v.end(move cell)
+}
+
+/// Why the conversation isn't here, and the key that asks for it again.
+fn rd_fault(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+    let box = v.col("fault", .Fill, .Hug, 10.0)
+    v.pad(insets(RD_BLEED, 0.0, RD_BLEED, 18.0))
+    v.text_box("why", s.reader.fault, .Fill, .Hug, font(PT_BODY, ui.FACE_REGULAR))
+    ink(mut v, k.muted)
+    let _ = key_button(mut v, "again", "Try again", RD_KEY_H, s, Act.Open)
+    rd_centre(RD_KEY_H, mut v)
+    v.end(move box)
+}
+
+/// The key declared last keeps its label on one centred line. The shell sets a label box
+/// taller than about two lines of its type as a paragraph from the top, so the key's own
+/// padding leaves the label one line's height.
+fn rd_centre(height: f32, mut v: ui.slab.View<Act>) {
+    let y = ui.nonneg_f32((height - LH_CONTROL) / 2.0)
+    v.pad(insets(12.0, y, 12.0, y))
+}
+
+/// `hit` on a row of the conversation, with no focus ring of its own. Tab is the mailbox's key
+/// while a conversation is read, so a row here only ever has the keys because the pointer
+/// pressed it, and a ring left on it by the next key would mark nothing.
+fn rd_hit(mut v: ui.slab.View<Act>, key: str, name: str, hover: ui.Color, lit: ui.Id, move msg: Act) -> ui.Id {
+    let id = hit(mut v, key, name, ui.Color.clear(), hover, lit, R_ROW, move msg)
+    v.style(ui.slab.Style {
+        fill_color: .Some(if id == lit { hover } else { ui.Color.clear() }), ink_color: .Some(ui.Color.clear())
+        radius: R_ROW
+    })
+    id
+}
+
+fn rd_waiting(k: Look, measure: f32, mut v: ui.slab.View<Act>) {
+    let box = v.col("waiting", .Fill, .Hug, 0.0)
+    v.pad(insets(RD_BLEED, 0.0, RD_BLEED, 0.0))
+    rd_bars(k, measure, mut v)
+    v.end(move box)
+}
+
+/// Three quiet bars, a body line apart, where text is on its way.
+fn rd_bars(k: Look, width: f32, mut v: ui.slab.View<Act>) {
+    let bars = v.col("bars", .Fill, .Hug, LH_BODY - 8.0)
+    v.pad(insets(0.0, 7.0, 0.0, 7.0))
+    rd_bar(k, "first", width * 0.92, mut v)
+    rd_bar(k, "second", width, mut v)
+    rd_bar(k, "third", width * 0.64, mut v)
+    v.end(move bars)
+}
+
+fn rd_bar(k: Look, key: str, width: f32, mut v: ui.slab.View<Act>) {
+    v.spacer(key, .Fixed(width), .Fixed(8.0))
+    v.style(ui.slab.Style { fill_color: .Some(k.hair), radius: 4.0 })
+}
+
+/// One message. Folded ones stand close as a list; 18 pt parts an open one from its neighbours.
+/// `slot` is an open message's place among the unfolded ones (a folded one has no use for it).
+fn rd_message(s: Shell, k: Look, msg: Message, index: u64, slot: u64, after_open: bool, measure: f32,
+    mut v: ui.slab.View<Act>) {
+    let box = v.col_ix(index, .Fill, .Hug, 0.0)
+    if index > 0 {
+        let air: f32 = if msg.open || after_open { 18.0 } else { 2.0 }
+        v.pad(insets(0.0, air, 0.0, 0.0))
+    }
+    if msg.open { rd_open(s, k, msg, index, slot, measure, mut v) } else { rd_folded(s, k, msg, index, measure, mut v) }
+    v.end(move box)
+}
+
+/// Who a message is from, as its line says it.
+fn rd_sender(msg: Message) -> str {
+    if msg.from_me { return "Me" }
+    if msg.from_name.len() > 0 { return msg.from_name.clone() }
+    if msg.from_address.len() > 0 { return msg.from_address.clone() }
+    "(No sender)"
+}
+
+/// The address beside the sender's name; nothing when the name is the address already.
+fn rd_address(msg: Message) -> str {
+    if !msg.from_me && msg.from_name.len() == 0 { return "" }
+    msg.from_address.clone()
+}
+
+/// A folded message: one line, the whole of it the press that unfolds it.
+fn rd_folded(s: Shell, k: Look, msg: Message, index: u64, measure: f32, mut v: ui.slab.View<Act>) {
+    let who = rd_sender(msg)
+    let weight = if msg.unread { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+    let box = v.stack("folded", .Fill, .Fixed(RD_FOLD_H))
+    if rk_focused(s, index) {
+        v.style(ui.slab.Style { fill_color: .Some(k.lift), border_w: 1.0, border_color: .Some(k.key_edge), radius: R_ROW })
+    }
+    let _ = rd_hit(mut v, "open", "Show the message from ${who}", k.lift, s.hover, Act.MessageToggle { index })
+    let row = v.aligned("row", .Fill, .Fill, 12.0, .Baseline)
+    v.decorative()
+    v.pad(insets(RD_BLEED, RD_WORDS_Y, RD_BLEED, 0.0))
+    let room = measure - RD_WHEN_W - 24.0
+        - (if msg.starred { 24.0 } else { 0.0 }) - (if msg.files.len() > 0 { 24.0 } else { 0.0 })
+    if room >= RD_WHO_W + 84.0 {
+        line(mut v, "who", who, .Fixed(RD_WHO_W), LH_CONTROL, font(PT_CONTROL, weight), k.text)
+        line(mut v, "start", msg.preview, .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.muted)
+    } else {
+        line(mut v, "who", who, .Fill, LH_CONTROL, font(PT_CONTROL, weight), k.text)
+    }
+    if msg.files.len() > 0 { symbol(mut v, "files", "paperclip", 12.0, 11.0, k.muted) }
+    if msg.starred { symbol(mut v, "star", "star.fill", 12.0, 10.5, k.muted) }
+    line(mut v, "when", msg.when, .Fixed(RD_WHEN_W), LH_CONTROL, font_end(PT_META, ui.FACE_REGULAR), k.faint)
+    v.end(move row)
+    v.end(move box)
+}
+
+/// An open message: its first line (the press that folds it), who it went to, its text and
+/// its files.
+fn rd_open(s: Shell, k: Look, msg: Message, index: u64, slot: u64, measure: f32, mut v: ui.slab.View<Act>) {
+    let who = rd_sender(msg)
+    let quiet = font(PT_META, ui.FACE_REGULAR)
+    let top = v.stack("top", .Fill, .Fixed(RD_TOP_H))
+    if rk_focused(s, index) {
+        v.style(ui.slab.Style { fill_color: .Some(k.lift), border_w: 1.0, border_color: .Some(k.key_edge), radius: R_ROW })
+    }
+    let id = rd_hit(mut v, "fold", "Fold the message from ${who}", ui.Color.clear(), s.hover, Act.MessageToggle { index })
+    let row = v.aligned("row", .Fill, .Fill, 8.0, .Baseline)
+    v.decorative()
+    v.pad(insets(RD_BLEED, RD_WORDS_Y, RD_BLEED, 0.0))
+    let address = rd_address(msg)
+    let stacked = address != "" && pane_guess_w(who, PT_CONTROL) + pane_guess_w(address, PT_CONTROL) + RD_WHEN_W + 38.0 > measure
+    if stacked || address == "" {
+        line(mut v, "who", who, .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_SEMIBOLD), k.text)
+    } else {
+        line(mut v, "who", who, .Hug, LH_CONTROL, font(PT_CONTROL, ui.FACE_SEMIBOLD), k.text)
+        line(mut v, "address", address, .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.faint)
+    }
+    if msg.starred { symbol(mut v, "star", "star.fill", 12.0, 10.5, k.muted) }
+    line(mut v, "when", msg.when, .Fixed(RD_WHEN_W), LH_CONTROL, font_end(PT_META, ui.FACE_REGULAR),
+        if id == s.hover { k.muted } else { k.faint })
+    v.end(move row)
+    v.end(move top)
+
+    let rest = v.col("rest", .Fill, .Hug, 0.0)
+    v.pad(insets(RD_BLEED, 0.0, RD_BLEED, 0.0))
+    if stacked { line(mut v, "address", address, .Fill, LH_ROW, quiet, k.muted) }
+    if list_target(s, msg) is .Some(item) {
+        let row = v.aligned("list", .Fill, .Fixed(RD_KEY_H), 8.0, .Center)
+        if msg.to.len() > 0 { line(mut v, "to", "to ${msg.to}", .Fill, LH_ROW, quiet, k.muted) }
+        else { v.spacer("gap", .Fill, .Fixed(1.0)) }
+        let _ = key_button(mut v, "leave", "Unsubscribe…", RD_KEY_H, s, Act.ReviewLeave { item })
+        v.end(move row)
+    } else if msg.to.len() > 0 { line(mut v, "to", "to ${msg.to}", .Fill, LH_ROW, quiet, k.muted) }
+    if msg.cc.len() > 0 { line(mut v, "cc", "cc ${msg.cc}", .Fill, LH_ROW, quiet, k.muted) }
+    draw_impostor(k, msg, mut v)
+    photo_controls(s, k, msg, measure, mut v)
+    v.spacer("air", .Fill, .Fixed(10.0))
+    // An invitation the message carries stands over its text (meeting_view.blood).
+    draw_meeting(s, k, msg, mut v)
+    // So does the one fact it carries: a parcel, a flight, a booking, a total (glance_view.blood).
+    draw_glance(s, k, msg, measure, mut v)
+    rd_body_room(s, k, msg, index, slot, measure, mut v)
+    rd_files(s, k, msg, index, measure, mut v)
+    v.end(move rest)
+}
+
+/// A message's text, in the open column and as wide as it (`measure`), by the text's state:
+/// the document once the text is here, else the way to ask for it, the bars while it is on
+/// its way, or why it isn't here.
+fn rd_body_room(s: Shell, k: Look, msg: Message, index: u64, slot: u64, measure: f32, mut v: ui.slab.View<Act>) {
+    let face = font(PT_BODY, ui.FACE_REGULAR)
+    let room = v.col("text", .Fill, .Hug, 0.0)
+    if msg.state == TextState.Here {
+        rd_text(s, k, msg, index, slot, measure, mut v)
+    } else if msg.state == TextState.NotFetched {
+        if msg.preview.len() > 0 {
+            v.text_box("start", msg.preview, .Fill, .Hug, face)
+            ink(mut v, k.muted)
+            v.spacer("air", .Fill, .Fixed(10.0))
+        }
+        let _ = key_button(mut v, "load", "Load message", RD_KEY_H, s, Act.MessageFetch { index })
+        rd_centre(RD_KEY_H, mut v)
+    } else if msg.state == TextState.Fetching {
+        rd_bars(k, measure, mut v)
+    } else if msg.state == TextState.NoText {
+        label(mut v, "none", "(No text)", face, k.faint)
+    } else {
+        v.text_box("why", "Couldn't load this message.", .Fill, .Hug, face)
+        ink(mut v, k.muted)
+        v.spacer("air", .Fill, .Fixed(10.0))
+        let _ = key_button(mut v, "again", "Try again", RD_KEY_H, s, Act.MessageFetch { index })
+        rd_centre(RD_KEY_H, mut v)
+    }
+    v.end(move room)
+}
+
+/// The text that is here: the message's document, declared once and replayed from the memo
+/// while nothing it is made from changes (the stamp), then what is true under it. A message
+/// whose document holds nothing shows its start, or says it has no text.
+///
+/// A reply's quoted history has its key between what the person wrote and where the history
+/// stands (quote.blood). Shown, the two are parts of the one document, each declared under
+/// its own memo, so the key never moves from under the pointer that pressed it.
+fn rd_text(s: Shell, k: Look, msg: Message, index: u64, slot: u64, measure: f32, mut v: ui.slab.View<Act>) {
+    if msg.doc.blocks.len() == 0 {
+        let face = font(PT_BODY, ui.FACE_REGULAR)
+        if msg.preview.len() > 0 {
+            v.text_box("start", msg.preview, .Fill, .Hug, face)
+            ink(mut v, k.body)
+        } else {
+            label(mut v, "none", "(No text)", face, k.faint)
+        }
+    } else if v.decl.len() + msg.nodes + rf_extra(s, msg, index) + 2048 > NODE_CEILING {
+        // The frame is full. The reducer folds messages long before this (`RICH_FRAME_MAX`):
+        // it is here so that no conversation, whatever it carries, can outgrow the window.
+        v.text_box("full", "Fold another message to read this one.", .Fill, .Hug, font(PT_BODY, ui.FACE_REGULAR))
+        ink(mut v, k.faint)
+        return
+    } else {
+        // While a find is up its marks stand in a copy of the document (reader_find_lay.blood):
+        // that copy is declared in the document's place, and the memo is taken by both.
+        let marked = rf_doc(s, msg, index)
+        let stamp = rd_stamp(msg, measure, k.dark, slot) ^ rf_memo(s, marked)
+        // The history's first shown block, when it is shown: what stands before it is the person's own.
+        let n = msg.doc.blocks.len()
+        let cut = if msg.quote.open { quote_first(msg.doc.blocks, msg.quote.at) } else { n }
+        // Each part of the document stands in a group with the selection's marks over it
+        // (reader_selection.blood `rs_draw`): the marks are no part of the memo, so selecting
+        // words never declares the document again.
+        if cut == 0 || cut >= n {
+            let lay = v.stack("lay", .Fill, .Hug)
+            if v.begin_memo("doc", stamp) is .Some(g) {
+                if marked is .Some(j) { rd_doc(s.reader.find.marked[j].doc, measure, k.dark, slot, mut v) }
+                else { rd_doc(msg.doc, measure, k.dark, slot, mut v) }
+                v.end_memo(move g)
+            }
+            rs_draw(s, k, index, 0, stamp, mut v)
+            v.end(move lay)
+            if quote_offers(msg) { rd_quote_key(s, k, msg, index, mut v) }
+        } else {
+            let lay = v.stack("lay", .Fill, .Hug)
+            if v.begin_memo("doc", stamp) is .Some(g) {
+                rd_part(s, msg, marked, 0, cut, false, measure, k.dark, slot, mut v)
+                v.end_memo(move g)
+            }
+            rs_draw(s, k, index, 0, stamp, mut v)
+            v.end(move lay)
+            rd_quote_key(s, k, msg, index, mut v)
+            let history = v.col("quoted", .Fill, .Hug, 0.0)
+            v.pad(insets(0.0, RD_QUOTE_AIR, 0.0, 0.0))
+            let old = v.stack("lay", .Fill, .Hug)
+            if v.begin_memo("history", stamp) is .Some(g) {
+                rd_part(s, msg, marked, cut, n, true, measure, k.dark, slot, mut v)
+                v.end_memo(move g)
+            }
+            rs_draw(s, k, index, 1, stamp, mut v)
+            v.end(move old)
+            v.end(move history)
+        }
+    }
+    rd_under(s, k, msg, index, mut v)
+}
+
+/// Blocks `from..to` of a message's document, declared as `rd_doc` declares the whole of it:
+/// from the find's marked copy while that stands for the message (it holds the same blocks in
+/// the same order). The part is a copy made when its memo is taken again, never per frame.
+fn rd_part(s: Shell, msg: Message, marked: Option<u64>, from: u64, to: u64, flush: bool, measure: f32, dark: bool,
+    slot: u64, mut v: ui.slab.View<Act>) {
+    let part = if marked is .Some(j) { quote_slice(s.reader.find.marked[j].doc, from, to, flush) }
+        else { quote_slice(msg.doc, from, to, flush) }
+    rd_doc(part, measure, dark, slot, mut v)
+}
+
+/// The key between what a reply says and the history quoted under it: three quiet dots on
+/// the text's own edge, the whole of their box the press that shows the history or puts it
+/// away again. It stands in the same place either way.
+fn rd_quote_key(s: Shell, k: Look, msg: Message, index: u64, mut v: ui.slab.View<Act>) {
+    let open = msg.quote.open
+    v.spacer("quote_air", .Fill, .Fixed(RD_QUOTE_AIR))
+    let box = v.stack("quote", .Fixed(RD_QUOTE_W), .Fixed(RD_QUOTE_H))
+    let id = rd_hit(mut v, "go", if open { "Hide quoted text" } else { "Show quoted text" }, k.lift, s.hover,
+        Act.MessageQuote { index })
+    if open { v.describe(ui.slab.EXPANDED, "") }
+    let tone = if id == s.hover { k.text } else { k.muted }
+    v.canvas("dots", ui.slab.Size { w: RD_QUOTE_W, h: RD_QUOTE_H }, tone, rd_quote_dots)
+    v.decorative()
+    v.end(move box)
+}
+
+fn rd_quote_dots(tone: ui.Color, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
+    let style = ui.canvas.StrokeStyle { width: RD_QUOTE_DOT / 2.0, ink: tone }
+    let offsets: [f32; 3] = [-6.0, 0.0, 6.0]
+    for dx in offsets {
+        let centre = ui.canvas.Pt.new(RD_QUOTE_W / 2.0 + dx, RD_QUOTE_H / 2.0)
+        c.arc(centre, RD_QUOTE_DOT / 4.0, 0.0, 6.283186, style)
+    }
+    c
+}
+
+/// What a message's memo is taken by: everything its declaration is made from. `doc_rev`
+/// counts what the document shows. The message's id, the document's size and its first and
+/// last words tell two messages apart when one takes another's place in the column (a
+/// bounded read, however long the message). The measure and the appearance set its lines and
+/// its colours, and the slot is in its links' presses.
+fn rd_stamp(msg: Message, measure: f32, dark: bool, slot: u64) -> u64 {
+    let n = msg.doc.text.len()
+    let lead = if n > RD_SAMPLE { RD_SAMPLE } else { n }
+    while lead > 0 && !msg.doc.text.is_char_boundary(lead) { lead -= 1 }
+    let tail = if n > RD_SAMPLE { n - RD_SAMPLE } else { 0 }
+    while tail < n && !msg.doc.text.is_char_boundary(tail) { tail += 1 }
+    let h = std.hash.mix64(msg.id.hash() ^ msg.doc_rev)
+    h = std.hash.mix64(h ^ n)
+    h = std.hash.mix64(h ^ msg.doc.blocks.len())
+    h = std.hash.mix64(h ^ msg.doc.runs.len())
+    h = std.hash.mix64(h ^ msg.doc.text[0..lead].hash())
+    h = std.hash.mix64(h ^ msg.doc.text[tail..n].hash())
+    h = std.hash.mix64(h ^ (measure * 64.0).to_u64())
+    h = std.hash.mix64(h ^ slot)
+    if dark { std.hash.mix64(h ^ 1) } else { h }
+}
+
+/// A message's document in the open column, `measure` wide. Its links press as the message's
+/// slot: the first sixteen unfolded messages have one each (`RICH_OPEN_MAX`), and a message
+/// past them reads the same with links that take no press. Nothing is parsed here: the
+/// document was rendered when the text arrived.
+fn rd_doc(doc: paper.Document, measure: f32, dark: bool, slot: u64, mut v: ui.slab.View<Act>) {
+    match slot {
+        0 => paper.draw_links(mut v, doc, measure, dark, rd_link_0)
+        1 => paper.draw_links(mut v, doc, measure, dark, rd_link_1)
+        2 => paper.draw_links(mut v, doc, measure, dark, rd_link_2)
+        3 => paper.draw_links(mut v, doc, measure, dark, rd_link_3)
+        4 => paper.draw_links(mut v, doc, measure, dark, rd_link_4)
+        5 => paper.draw_links(mut v, doc, measure, dark, rd_link_5)
+        6 => paper.draw_links(mut v, doc, measure, dark, rd_link_6)
+        7 => paper.draw_links(mut v, doc, measure, dark, rd_link_7)
+        8 => paper.draw_links(mut v, doc, measure, dark, rd_link_8)
+        9 => paper.draw_links(mut v, doc, measure, dark, rd_link_9)
+        10 => paper.draw_links(mut v, doc, measure, dark, rd_link_10)
+        11 => paper.draw_links(mut v, doc, measure, dark, rd_link_11)
+        12 => paper.draw_links(mut v, doc, measure, dark, rd_link_12)
+        13 => paper.draw_links(mut v, doc, measure, dark, rd_link_13)
+        14 => paper.draw_links(mut v, doc, measure, dark, rd_link_14)
+        15 => paper.draw_links(mut v, doc, measure, dark, rd_link_15)
+        _ => paper.draw(mut v, doc, measure, dark)
+    }
+}
+
+// What a press on link `link` of the document in each slot sends. The renderer takes a
+// function that captures nothing, so each slot has its own; none of them opens anything.
+fn rd_link_0(link: u32) -> Option<Act> { .Some(Act.LinkPick { slot: 0, link }) }
+fn rd_link_1(link: u32) -> Option<Act> { .Some(Act.LinkPick { slot: 1, link }) }
+fn rd_link_2(link: u32) -> Option<Act> { .Some(Act.LinkPick { slot: 2, link }) }
+fn rd_link_3(link: u32) -> Option<Act> { .Some(Act.LinkPick { slot: 3, link }) }
+fn rd_link_4(link: u32) -> Option<Act> { .Some(Act.LinkPick { slot: 4, link }) }
+fn rd_link_5(link: u32) -> Option<Act> { .Some(Act.LinkPick { slot: 5, link }) }
+fn rd_link_6(link: u32) -> Option<Act> { .Some(Act.LinkPick { slot: 6, link }) }
+fn rd_link_7(link: u32) -> Option<Act> { .Some(Act.LinkPick { slot: 7, link }) }
+fn rd_link_8(link: u32) -> Option<Act> { .Some(Act.LinkPick { slot: 8, link }) }
+fn rd_link_9(link: u32) -> Option<Act> { .Some(Act.LinkPick { slot: 9, link }) }
+fn rd_link_10(link: u32) -> Option<Act> { .Some(Act.LinkPick { slot: 10, link }) }
+fn rd_link_11(link: u32) -> Option<Act> { .Some(Act.LinkPick { slot: 11, link }) }
+fn rd_link_12(link: u32) -> Option<Act> { .Some(Act.LinkPick { slot: 12, link }) }
+fn rd_link_13(link: u32) -> Option<Act> { .Some(Act.LinkPick { slot: 13, link }) }
+fn rd_link_14(link: u32) -> Option<Act> { .Some(Act.LinkPick { slot: 14, link }) }
+fn rd_link_15(link: u32) -> Option<Act> { .Some(Act.LinkPick { slot: 15, link }) }
+
+/// Under a message's text, each only when it is true: the key that shows the next share of a
+/// long message; that a message is too large to show whole, once nothing more of it waits
+/// or its quoted history has no room to be shown; and for a sender's HTML what was left out
+/// of it.
+fn rd_under(s: Shell, k: Look, msg: Message, index: u64, mut v: ui.slab.View<Act>) {
+    let quiet = font(PT_META, ui.FACE_REGULAR)
+    if msg.rest.len() > 0 && msg.nodes + RICH_SHARE <= RICH_FRAME_MAX {
+        v.spacer("more_air", .Fill, .Fixed(RD_UNDER))
+        let _ = key_button(mut v, "more", "Show more", RD_KEY_H, s, Act.MessageMore { index })
+        rd_centre(RD_KEY_H, mut v)
+    } else if msg.rest.len() > 0 || msg.doc.truncated || quote_shut(msg) {
+        v.spacer("cut_air", .Fill, .Fixed(RD_UNDER))
+        v.text_box("cut", "This message is too large to show whole.", .Fill, .Hug, quiet)
+        ink(mut v, k.faint)
+    }
+    if msg.plain_mode && msg.html.len() > 0 {
+        v.spacer("fmt_air", .Fill, .Fixed(RD_UNDER))
+        let _ = key_button(mut v, "formatted", "Show formatted", RD_KEY_H, s, Act.ReaderKey { act: RkAct.TogglePlain { index } })
+        rd_centre(RD_KEY_H, mut v)
+    }
+    if msg.rich {
+        let left = rd_left_out(msg.doc)
+        if left.len() > 0 {
+            v.spacer("left_air", .Fill, .Fixed(RD_UNDER))
+            v.text_box("left", left, .Fill, .Hug, quiet)
+            ink(mut v, k.faint)
+        }
+    }
+}
+
+/// Omitted remote pictures and dropped trackers, excluding those already shown.
+fn rd_left_out(doc: paper.Document) -> str {
+    let pictures = doc.blocked_images.to_u64()
+    for img in doc.images {
+        if pictures > 0 && img.kind is .Remote && img.tex != 0 { pictures -= 1 }
+    }
+    let trackers = doc.trackers.to_u64()
+    let out = std.text.with_capacity(64)
+    if pictures == 1 {
+        out.push("1 remote picture not loaded")
+    } else if pictures > 1 {
+        out.push("${fmt_count(pictures)} remote pictures not loaded")
+    }
+    if trackers > 0 {
+        if out.len() > 0 { out.push(" · ") }
+        if trackers == 1 { out.push("1 tracker removed") } else { out.push("${fmt_count(trackers)} trackers removed") }
+    }
+    out
+}
+
+/// The files a message carries: chips, on as many rows as they need. A press asks
+/// where to save the file before the client requests its contents. A file that has a look
+/// carries a quiet key beside its chip that asks for the look (reader_preview.blood).
+fn rd_files(s: Shell, k: Look, msg: Message, message: u64, room: f32, mut v: ui.slab.View<Act>) {
+    let n = msg.files.len()
+    if n == 0 { return }
+    let box = v.col("files", .Fill, .Hug, 8.0)
+    v.pad(insets(0.0, 14.0, 0.0, 0.0))
+    let at: u64 = 0
+    let row: u64 = 0
+    while at < n {
+        // As many chips as the row has room for, and one at least.
+        let used = rd_chip_width(msg.files[at], room)
+        let end = at + 1
+        while end < n && used + 8.0 + rd_chip_width(msg.files[end], room) <= room {
+            used += 8.0 + rd_chip_width(msg.files[end], room)
+            end += 1
+        }
+        let chips = v.row_ix(row, .Fill, .Fixed(RD_CHIP_H), 8.0)
+        for i in at..end { rd_chip(s, k, msg, msg.files[i], message, i, room, mut v) }
+        v.end(move chips)
+        at = end
+        row += 1
+    }
+    v.end(move box)
+}
+
+/// A file: a well with a paperclip, its name and its size, the whole of it the press that
+/// asks where to save it. Beside it, for a file that has a look, the key that looks at it.
+fn rd_chip(s: Shell, k: Look, msg: Message, file: FileMeta, message: u64, index: u64, room: f32,
+    mut v: ui.slab.View<Act>) {
+    let looks = rd_chip_looks(file, room)
+    let name = rd_chip_name(file, room, looks)
+    let cell = v.row_ix(index, .Hug, .Fixed(RD_CHIP_H), RD_LOOK_GAP)
+    let box = v.stack("attachment", .Hug, .Fill)
+    let id = rd_hit(mut v, "save", "Save ${name}", k.lift, s.hover, Act.SaveFile { message, part: index })
+    let chip = v.aligned("chip", .Hug, .Fill, 6.0, .Center)
+    v.decorative()
+    let floor = well_style(k, if s.hover == id { k.key_hover } else { k.well_tray }, R_KEY)
+    v.style(ui.slab.Style { pad: insets(9.0, 0.0, 10.0, 0.0), ..floor })
+    symbol(mut v, "clip", "paperclip", 14.0, 12.0, k.faint)
+    // A cut line sets its words at its top: 2.5 pt over them puts them on the chip's centre.
+    let words = v.aligned("words", .Hug, .Hug, 8.0, .Center)
+    v.pad(insets(0.0, 2.5, 0.0, 0.0))
+    line(mut v, "name", name, .Hug, LH_ROW, font(PT_META, ui.FACE_MEDIUM), k.text)
+    line(mut v, "size", fmt_size(file.size), .Hug, LH_ROW, font(PT_META, ui.FACE_REGULAR), k.faint)
+    v.end(move words)
+    v.end(move chip)
+    v.end(move box)
+    if looks {
+        // A quiet key of the chip's own height, made as the band's keys are: an eye that lifts
+        // under the pointer. It names the file by its message's id and its part's id.
+        let _ = pane_key_sized(mut v, s, k, "look", "eye", 13.0, RD_LOOK_W, "Preview ${name}",
+            Act.Preview { act: PreviewAct.Open { message: msg.id.clone(), part: file.id.clone() } })
+    }
+    if file.id != "" && room >= RD_CHIP_CHROME + RD_NAME_MIN + rd_width(fmt_size(file.size), PT_META) + RD_LOOK_GAP + RD_LOOK_W + (if looks { RD_LOOK_GAP + RD_LOOK_W } else { 0.0 }) {
+        let _ = pane_key_sized(mut v, s, k, "open", "arrow.up.forward.square", 13.0, RD_LOOK_W, "Open ${name}",
+            Act.Extra { act: .OpenAttachment { message: msg.id.clone(), part: file.id.clone() } })
+    }
+    v.end(move cell)
+}
+
+/// Whether a file's chip carries the key that looks at it: the file has a look
+/// (reader_preview.blood `reader_preview_offered`), and the row has room for the key beside
+/// the chip with `RD_NAME_MIN` of its name at least.
+fn rd_chip_looks(file: FileMeta, room: f32) -> bool {
+    reader_preview_offered(file)
+        && room >= RD_CHIP_CHROME + RD_NAME_MIN + rd_width(fmt_size(file.size), PT_META) + RD_LOOK_GAP + RD_LOOK_W
+}
+
+/// What a file's chip calls it: its name, the middle left out of one longer than `RD_NAME_MAX`.
+/// A chip that carries the key (`looks`) gives the key's room up from the middle of its name
+/// too, where the row is narrow: the name's start and its end both stay.
+fn rd_chip_name(file: FileMeta, room: f32, looks: bool) -> str {
+    let name = if file.name.len() > 0 { file.name } else { "Attachment" }
+    let most: f32 = RD_NAME_MAX
+    if looks {
+        let beside = room - RD_CHIP_CHROME - rd_width(fmt_size(file.size), PT_META) - RD_LOOK_GAP - RD_LOOK_W
+        if beside < most { most = beside }
+    }
+    middle_fit(name, rd_width(name, PT_META), most)
+}
+
+/// About how wide a file's chip is, with the key beside it when it carries one, to break the
+/// chips into rows.
+fn rd_chip_width(file: FileMeta, room: f32) -> f32 {
+    let looks = rd_chip_looks(file, room)
+    let key: f32 = if looks { RD_LOOK_GAP + RD_LOOK_W } else { 0.0 }
+    let extra: f32 = if file.id != "" && room >= RD_CHIP_CHROME + RD_NAME_MIN + rd_width(fmt_size(file.size), PT_META) + RD_LOOK_GAP + RD_LOOK_W + key { RD_LOOK_GAP + RD_LOOK_W } else { 0.0 }
+    RD_CHIP_CHROME + rd_width(rd_chip_name(file, room, looks), PT_META) + rd_width(fmt_size(file.size), PT_META) + key + extra
+}
+
+/// About how wide `text` sets at `pt` points. Enough to break chips into rows and to tell a
+/// long name from a short one: a row squeezes its widest chips when this guesses low.
+fn rd_width(text: str, pt: f32) -> f32 {
+    let em: f32 = 0.0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < 128 {
+            if c == ' ' || c == '.' || c == ',' || c == ':' || c == 'i' || c == 'j' || c == 'l' || c == 't' || c == 'f' || c == 'I' {
+                em += 0.32
+            } else if c == 'm' || c == 'w' || c == 'M' || c == 'W' || c == '@' {
+                em += 0.88
+            } else if c >= 'A' && c <= 'Z' {
+                em += 0.68
+            } else {
+                em += 0.57
+            }
+        } else if c >= 224 {
+            em += 1.0
+        } else if c >= 192 {
+            em += 0.62
+        }
+    }
+    em * pt
+}
+
+/// The keys that answer, each with its letter: shown once the conversation has messages.
+fn rd_foot(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+    v.spacer("foot_air", .Fill, .Fixed(18.0))
+    let row = v.aligned("answer", .Fill, .Fixed(RD_KEY_H), 6.0, .Center)
+    v.pad(insets(RD_BLEED, 0.0, RD_BLEED, 0.0))
+    rd_key(s, k, "reply", "Reply", "reply_key", "R", Act.Reply, mut v)
+    v.spacer("then_all", .Fixed(8.0), .Fixed(1.0))
+    rd_key(s, k, "all", "Reply all", "all_key", "A", Act.ReplyAll, mut v)
+    v.spacer("then_forward", .Fixed(8.0), .Fixed(1.0))
+    rd_key(s, k, "forward", "Forward", "forward_key", "F", Act.Forward, mut v)
+    v.end(move row)
+}
+
+/// A key and, after it, the letter that does the same.
+fn rd_key(s: Shell, k: Look, key: str, words: str, cap_key: str, cap: str, move msg: Act, mut v: ui.slab.View<Act>) {
+    let _ = key_button(mut v, key, words, RD_KEY_H, s, move msg)
+    rd_centre(RD_KEY_H, mut v)
+    keycap(mut v, cap_key, cap, k)
+}

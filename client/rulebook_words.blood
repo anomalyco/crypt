@@ -1,0 +1,254 @@
+/// A rule in words, as the Rust app says it: its conditions, its actions, what it did and
+/// what a test found. Also what may be typed into a new rule, and the id a new rule is given.
+namespace crypt
+
+fn rbw_header_field(name: str) -> str {
+    match name {
+        "from" => "From"
+        "to" => "To"
+        "cc" => "Cc"
+        "toOrCc" => "To or Cc"
+        "subject" => "Subject"
+        _ => ""
+    }
+}
+
+fn rbw_header_op(op: str) -> str {
+    match op {
+        "contains" => "contains"
+        "is" => "is"
+        "begins" => "starts with"
+        "ends" => "ends with"
+        _ => ""
+    }
+}
+
+fn rbw_kind_words(value: str) -> str {
+    match value {
+        "person" => "Mail from a person"
+        "receipt" => "A receipt"
+        "delivery" => "A delivery update"
+        "newsletter" => "A newsletter"
+        "notification" => "A notification"
+        "promotion" => "A promotion"
+        "social" => "A social update"
+        _ => ""
+    }
+}
+
+/// Whether this client can say the condition: a kind it knows, shaped as that kind is.
+pub fn rule_when_known(t: RuleTerm) -> bool {
+    match t.tag {
+        "header" => rbw_header_field(t.field) != "" && rbw_header_op(t.op) != ""
+        "from" | "to" | "subject" | "words" | "body" => t.field == "" && t.op == ""
+        "kind" => t.field == "" && t.op == "" && rbw_kind_words(t.value) != ""
+        "list" | "attachment" | "outreach" => t.value == "" && t.field == "" && t.op == ""
+        _ => false
+    }
+}
+
+/// The same for an action.
+pub fn rule_then_known(t: RuleTerm) -> bool {
+    match t.tag {
+        "label" | "move" | "remind" => t.field == "" && t.op == ""
+        "done" | "star" | "read" | "important" | "quiet" | "trashExpired" => {
+            t.value == "" && t.field == "" && t.op == ""
+        }
+        _ => false
+    }
+}
+
+/// Whether a term that needs words has none: such a rule is not whole.
+pub fn rule_term_blank(t: RuleTerm) -> bool {
+    match t.tag {
+        "header" | "from" | "to" | "subject" | "words" | "body" | "label" | "move" | "remind" => {
+            std.text.trim(t.value) == ""
+        }
+        _ => false
+    }
+}
+
+/// A condition as one line after "When": "From is “a@b.example”", "A receipt".
+pub fn rule_when_words(t: RuleTerm) -> str {
+    if !rule_when_known(t) { return "A condition this version can’t show" }
+    match t.tag {
+        "header" => "${rbw_header_field(t.field)} ${rbw_header_op(t.op)} “${t.value}”"
+        "from" => "From ${t.value}"
+        "to" => "To ${t.value}"
+        "subject" => "The subject has “${t.value}”"
+        "words" => "It mentions “${t.value}”"
+        "body" => "The body contains “${t.value}”"
+        "kind" => rbw_kind_words(t.value)
+        "list" => "Sent to a mailing list"
+        "attachment" => "It has a file attached"
+        "outreach" => "Cold sales outreach"
+        _ => "A condition this version can’t show"
+    }
+}
+
+fn rbw_action_words(t: RuleTerm, did: bool) -> str {
+    if !rule_then_known(t) { return "An action this version can’t show" }
+    match t.tag {
+        "label" => if did { "Labeled ${t.value}" } else { "Label ${t.value}" }
+        "move" => if did { "Moved to ${t.value}" } else { "Move to ${t.value}" }
+        "done" => if did { "Marked done" } else { "Mark done" }
+        "star" => if did { "Starred" } else { "Star" }
+        "read" => if did { "Marked as read" } else { "Mark as read" }
+        "remind" => if did { "Reminder ${t.value}" } else { "Remind me ${t.value}" }
+        "important" => if did { "Moved to Important" } else { "Move to Important" }
+        "quiet" => if did { "Moved to Other" } else { "Move to Other" }
+        "trashExpired" => if did { "Trashed expired offers" } else { "Trash expired offers" }
+        _ => "An action this version can’t show"
+    }
+}
+
+/// An action as one line after "Then": "Label Receipts", "Mark done".
+pub fn rule_then_words(t: RuleTerm) -> str {
+    rbw_action_words(t, false)
+}
+
+/// What an action did, for the list of runs: "Labeled Receipts", "Marked done".
+pub fn rule_did_words(t: RuleTerm) -> str {
+    rbw_action_words(t, true)
+}
+
+fn rbw_lower_first(words: str) -> str {
+    let n = words.len()
+    if n == 0 { return "" }
+    let b = words.byte(0)
+    if b < 'A' || b > 'Z' { return words.clone() }
+    "${std.text.from_scalar((b + 32).to_u32())}${words[1..n]}"
+}
+
+fn rbw_term_words(t: RuleTerm, mode: u8) -> str {
+    if mode == 0 { rule_when_words(t) }
+    else if mode == 1 { rule_then_words(t) }
+    else { rule_did_words(t) }
+}
+
+fn rbw_join_line(terms: Vec<RuleTerm>, mode: u8) -> str {
+    if terms.len() == 0 { return "" }
+    let parts: Vec<str> = []
+    parts.push(rbw_term_words(terms[0], mode))
+    for i in 1..terms.len() {
+        parts.push(rbw_lower_first(rbw_term_words(terms[i], mode)))
+    }
+    std.text.join(parts, ", ")
+}
+
+/// A rule's conditions on one line: "A receipt, from github.com".
+pub fn rule_when_line(terms: Vec<RuleTerm>) -> str {
+    rbw_join_line(terms, 0)
+}
+
+/// Its actions on one line: "Label Receipts, mark done".
+pub fn rule_then_line(terms: Vec<RuleTerm>) -> str {
+    rbw_join_line(terms, 1)
+}
+
+/// What a run did on one line: "Labeled Receipts, marked done".
+pub fn rule_did_line(terms: Vec<RuleTerm>) -> str {
+    rbw_join_line(terms, 2)
+}
+
+/// A rule in one line: "A receipt → Label Receipts, mark done".
+pub fn rule_summary(r: RuleItem) -> str {
+    "${rule_when_line(r.when)} → ${rule_then_line(r.then)}"
+}
+
+/// "1 conversation", "1,204 conversations".
+pub fn rule_count_words(n: u64) -> str {
+    if n == 1 { "1 conversation" } else { "${fmt_count(n)} conversations" }
+}
+
+/// What a test found: how many conversations match in the inbox now, and of how many looked at.
+pub fn rule_matches_words(m: RuleMatches) -> str {
+    if m.total == 0 { return "Matches nothing in your inbox now" }
+    if m.scanned >= RULE_SCAN {
+        return "Matches ${fmt_count(m.total)} of the newest ${fmt_count(RULE_SCAN)} conversations in your inbox"
+    }
+    "Matches ${rule_count_words(m.total)} in your inbox"
+}
+
+/// Whether `text` is one complete address a sender can be compared with: no name, no brackets.
+pub fn rule_sender_ok(text: str) -> bool {
+    text.len() <= 254 && letter.mailbox_valid(text)
+}
+
+/// Whether `text` can be looked for in a subject as it stands: 3 to 200 bytes, no space at
+/// either end, no control character.
+pub fn rule_subject_ok(text: str) -> bool {
+    if text.len() < 3 || text.len() > 200 || std.text.trim(text) != text { return false }
+    for c in text.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { return false }
+    }
+    true
+}
+
+/// What a rule with no condition still needs.
+pub const RULE_NO_WHEN: str = "Say which mail it’s for."
+/// What a rule with no action still needs.
+pub const RULE_NO_THEN: str = "Say what it should do."
+/// Why a rule can't move mail to both splits.
+pub const RULE_BOTH_SPLITS: str = "Choose either Important or Other."
+
+/// Whether `text` can be sent to the store's sentence reader as it stands: 1 to
+/// `post.PHRASING_MAX` bytes, no space at either end, no control character.
+pub fn rule_said_ok(text: str) -> bool {
+    if text.len() == 0 || text.len() > post.PHRASING_MAX || std.text.trim(text) != text { return false }
+    for c in text.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { return false }
+    }
+    true
+}
+
+/// What the conditions and actions read from a sentence still lack before they can be a rule:
+/// one line each, in fixed order, at most once; none when nothing is lacking.
+pub fn rule_terms_gaps(when: Vec<RuleTerm>, then: Vec<RuleTerm>) -> Vec<str> {
+    let gaps: Vec<str> = []
+    if when.len() == 0 { gaps.push(RULE_NO_WHEN.clone()) }
+    if then.len() == 0 { gaps.push(RULE_NO_THEN.clone()) }
+    let unshown = false
+    let partial = false
+    let important = false
+    let quiet = false
+    for t in when {
+        if !rule_when_known(t) { unshown = true }
+        if rule_term_blank(t) { partial = true }
+    }
+    for t in then {
+        if !rule_then_known(t) { unshown = true }
+        if rule_term_blank(t) { partial = true }
+        if t.tag == "important" { important = true }
+        if t.tag == "quiet" { quiet = true }
+    }
+    if unshown { gaps.push(RULE_UNSHOWN.clone()) }
+    if partial { gaps.push(RULE_PARTIAL.clone()) }
+    if important && quiet { gaps.push(RULE_BOTH_SPLITS.clone()) }
+    gaps
+}
+
+/// The first line `rule_terms_gaps` gives, or "" when it gives none.
+pub fn rule_terms_problem(when: Vec<RuleTerm>, then: Vec<RuleTerm>) -> str {
+    let gaps = rule_terms_gaps(when, then)
+    if gaps.len() == 0 { "" } else { gaps[0].clone() }
+}
+
+fn rbw_variant_hex(b: u8) -> str {
+    let digit: u8 = if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+        else if b >= '0' && b <= '9' { b - '0' }
+        else { 0 }
+    match (digit & 3) + 8 {
+        8 => "8"
+        9 => "9"
+        10 => "a"
+        _ => "b"
+    }
+}
+
+/// A new rule's id, shaped as a UUID, from the SHA-256 of `seed`: the same seed, the same id.
+pub fn rule_new_id(seed: str) -> str {
+    let h: str = std.enc.hex_32(std.crypto.sha256(seed))
+    let v = rbw_variant_hex(h.byte(16))
+    "${h[0..8]}-${h[8..12]}-8${h[13..16]}-${v}${h[17..20]}-${h[20..32]}"
+}

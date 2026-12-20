@@ -1,0 +1,135 @@
+/// What the reader says of one message beyond its row: the header details of its stored
+/// original, the image decision and what its list offers. `detail_shown` reads them once for
+/// a message, and the two writers put them where the wire's `ReaderMessage` has them.
+namespace post
+
+/// One message's details, read once for a reader page.
+pub struct detail_Shown {
+    /// The message has a stored original and `facts` are its header's.
+    known: bool
+    facts: detail_Facts
+    /// What its List-Unsubscribe offers, and the unsubscribe already done for that list.
+    unsubscribe: Option<detail_Unsubscribe>
+    done: Option<detail_Done>
+    /// Remote images may load for it without asking (`detail_images_allowed`).
+    images: bool
+    guarded: bool
+    /// `Header.automated`; "" for none.
+    automated: str
+    /// `Header.arrived_at`; "" for none.
+    arrived_at: str
+}
+
+/// Reads the details of message `rid` of `account`: a row the reader found inside the
+/// conversation it was asked for. `address` is its From address, `recipients` and `cc` its To
+/// and Cc lines, `own` the account's address and `category` the conversation's bundle.
+pub fn detail_shown(mut db: sqlite.Db, page: detail_Page, account: str, rid: i64, address: str, recipients: str,
+    cc: str, from_me: bool, own: str, category: str) -> detail_Shown needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let stored: Option<detail_Facts> = detail_message_facts(mut db, page, rid)?
+    let known: bool = !(stored is .None)
+    let facts: detail_Facts = stored ?? detail_Facts {}
+    let unsubscribe: Option<detail_Unsubscribe> = detail_unsubscribe_parse(facts.list_unsubscribe, facts.one_click)
+    let done: Option<detail_Done> = .None
+    let sender: str = lower(address.trim())
+    if unsubscribe is .Some(offer) {
+        if sender.len() > 0 {
+            done = detail_unsubscribe_done(mut db, account, sender, detail_list_key(offer))?
+        }
+    }
+    let evidence: str = detail_automated(facts, address)
+    let automated: str = if evidence.len() > 0 {
+        evidence.clone()
+    } else if category != "People" {
+        "category"
+    } else {
+        ""
+    }
+    // Mail with no original keeps what the store always said of it: it arrived at the account.
+    let arrived_at: str = if from_me {
+        ""
+    } else if known {
+        detail_arrived_at(own, facts, recipients, cc)
+    } else {
+        own.clone()
+    }
+    let guarded = detail_image_guarded(mut db, rid)?
+    let images = !guarded && detail_images_allowed(mut db, page, address)?
+    detail_Shown { known, facts, unsubscribe, done, images, guarded, automated, arrived_at }
+}
+
+/// The wire's `Unsubscribe`: the targets, whether one-click is offered, and when and how the
+/// person already unsubscribed from that list.
+fn detail_write_unsubscribe(mut out: Out, offer: detail_Unsubscribe, done: Option<detail_Done>) {
+    out.obj()
+    out.key("https")
+    out.list()
+    for target in offer.https { out.text(target) }
+    out.end_list()
+    out.key("mailto")
+    out.list()
+    for m in offer.mailto {
+        out.obj()
+        out.field_text("to", m.to)
+        out.field_text("subject", m.subject)
+        out.field_text("body", m.body)
+        out.end_obj()
+    }
+    out.end_list()
+    out.field_bool("one_click", offer.one_click)
+    if done is .Some(d) {
+        out.field_int("done_ms", d.at_ms)
+        out.field_text("done_how", d.how)
+    } else {
+        out.field_null("done_ms")
+        out.field_null("done_how")
+    }
+    out.end_obj()
+}
+
+/// The members a `Header` opens with: `automated`, `images_allowed` and `unsubscribe`.
+pub fn detail_write_lead(mut out: Out, shown: detail_Shown) {
+    if shown.automated.len() > 0 { out.field_text("automated", shown.automated) } else { out.field_null("automated") }
+    out.field_bool("images_allowed", shown.images)
+    out.field_bool("images_guarded", shown.guarded)
+    out.key("unsubscribe")
+    if shown.unsubscribe is .Some(offer) {
+        detail_write_unsubscribe(mut out, offer, shown.done)
+    } else {
+        out.null()
+    }
+}
+
+/// The wire's `MessageHeaders` of one message. `mid` is the row's Message-ID, "" when the row
+/// has none (then the original's own is used). `delivered_to` is null for a message with no
+/// stored original and a list, empty or not, for one that has it.
+pub fn detail_write_headers(mut out: Out, mid: str, shown: detail_Shown) {
+    out.obj()
+    detail_header_fields(mut out, mid, shown.known, shown.facts)
+    out.end_obj()
+}
+
+/// Search and the conversation reader flatten the same retained headers.
+pub fn detail_header_fields(mut out: Out, mid: str, known: bool, facts: detail_Facts) {
+    let id: str = if mid.len() > 0 { mid.clone() } else { facts.message_id.clone() }
+    if id.len() > 0 { out.field_text("message_id_header", "<${id}>") } else { out.field_null("message_id_header") }
+    out.key("reply_to")
+    out.list()
+    for line in facts.reply_to { out.text(line) }
+    out.end_list()
+    if facts.list_unsubscribe.len() > 0 {
+        out.field_text("list_unsubscribe", facts.list_unsubscribe)
+    } else {
+        out.field_null("list_unsubscribe")
+    }
+    out.key("delivered_to")
+    if known {
+        out.list()
+        for value in facts.delivered_to { out.text(value) }
+        out.end_list()
+    } else {
+        out.null()
+    }
+    if facts.receipt { out.field_bool("read_receipt_requested", true) }
+    if facts.return_path.len() > 0 { out.field_text("return_path", facts.return_path) }
+    if facts.auth_results.len() > 0 { out.field_text("authentication_results", facts.auth_results) }
+}

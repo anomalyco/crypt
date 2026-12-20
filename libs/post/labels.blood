@@ -1,0 +1,482 @@
+/// Custom labels (mailboxes of role `custom`): create, hierarchical rename, delete with impact
+/// preview, and undo (re-creating a deleted label under a fresh id and restoring its placements).
+namespace post
+
+priv struct lb_Box {
+    id: str
+    name: str
+    role: str
+}
+
+priv struct lb_Move {
+    id: str
+    name_before: str
+    name_after: str
+}
+
+priv struct lb_OpLabel {
+    mailbox: str
+    account: str
+    name_before: str
+}
+
+priv struct lb_MemberMsg {
+    rid: i64
+    account: str
+    thread: str
+}
+
+/// Trims and validates a label name: 1..=225 bytes, printable (no byte < 32 or 127), no leading
+/// or trailing `/`.
+priv fn lb_valid_name(raw: str) -> str fails { Fault } {
+    let clean: str = raw.trim()
+    let n: u64 = clean.len()
+    if n == 0 || n > 225 { fail invalid() }
+    if clean.byte(0) == '/' || clean.byte(n - 1) == '/' { fail invalid() }
+    for i in 0..n {
+        let b: u8 = clean.byte(i)
+        if b < 32 || b == 127 { fail invalid() }
+    }
+    clean
+}
+
+priv fn lb_has_str(list: Vec<str>, needle: str) -> bool {
+    for s in list {
+        if s == needle { return true }
+    }
+    false
+}
+
+priv fn lb_has_key(list: Vec<Key>, account: str, id: str) -> bool {
+    for k in list {
+        if k.account == account && k.id == id { return true }
+    }
+    false
+}
+
+/// Whether any mailbox of `account` already has `wanted` as its name (ASCII case-insensitive).
+priv fn lb_name_taken(mut db: sqlite.Db, account: str, wanted: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let low: str = lower(wanted)
+    let st = db.prepare("SELECT name FROM mailboxes WHERE account = ?1")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    while st.step()? {
+        let existing: str = st.text(0)?
+        if lower(existing) == low { return true }
+    }
+    false
+}
+
+/// Current name of `label` if it is a `custom` mailbox of `account`; `None` otherwise.
+priv fn lb_custom_name(mut db: sqlite.Db, account: str, label: str) -> Option<str> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT name FROM mailboxes WHERE id = ?1 AND account = ?2 AND role = 'custom'")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, label)?
+    st.bind_text(2, account)?
+    if !st.step()? { return .None }
+    .Some(st.text(0)?)
+}
+
+priv fn lb_account_boxes(mut db: sqlite.Db, account: str) -> Vec<lb_Box> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let out: Vec<lb_Box> = []
+    let st = db.prepare("SELECT id, name, role FROM mailboxes WHERE account = ?1 ORDER BY name ASC, id ASC")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    while st.step()? {
+        out.push(lb_Box {
+            id: st.text(0)?,
+            name: st.text(1)?,
+            role: st.text(2)?,
+        })
+    }
+    out
+}
+
+priv fn lb_insert_box(mut db: sqlite.Db, id: str, account: str, name: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("INSERT INTO mailboxes (id, account, name, role, ordinal) VALUES (?1, ?2, ?3, 'custom', 8)")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, id)?
+    st.bind_text(2, account)?
+    st.bind_text(3, name)?
+    while st.step()? { () }
+}
+
+priv fn lb_set_box_name(mut db: sqlite.Db, id: str, name: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("UPDATE mailboxes SET name = ?1 WHERE id = ?2")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, name)?
+    st.bind_text(2, id)?
+    while st.step()? { () }
+}
+
+priv fn lb_insert_op(mut db: sqlite.Db, verb: str, dest: str, now_ms: u64, conversations: i64) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    {
+        let st = db.prepare("INSERT INTO ops (kind, verb, dest, scope, at_ms, conversations) VALUES ('label', ?1, ?2, '', ?3, ?4)")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, verb)?
+        st.bind_text(2, dest)?
+        st.bind_u64(3, now_ms)?
+        st.bind_int(4, conversations)?
+        while st.step()? { () }
+    }
+    db.last_insert_rowid()
+}
+
+priv fn lb_insert_op_label(mut db: sqlite.Db, op: i64, mailbox: str, account: str, name_before: str, name_after: str, ordinal: i64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("INSERT INTO op_labels (op, mailbox, account, name_before, name_after, ordinal) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?
+    defer { let _ = try st.close() }
+    st.bind_int(1, op)?
+    st.bind_text(2, mailbox)?
+    st.bind_text(3, account)?
+    st.bind_text(4, name_before)?
+    st.bind_text(5, name_after)?
+    st.bind_int(6, ordinal)?
+    while st.step()? { () }
+}
+
+priv fn lb_insert_op_member(mut db: sqlite.Db, op: i64, mailbox: str, rid: i64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("INSERT INTO op_label_members (op, mailbox, rid) VALUES (?1, ?2, ?3)")?
+    defer { let _ = try st.close() }
+    st.bind_int(1, op)?
+    st.bind_text(2, mailbox)?
+    st.bind_int(3, rid)?
+    while st.step()? { () }
+}
+
+priv fn lb_add_placement(mut db: sqlite.Db, rid: i64, mailbox: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("INSERT OR IGNORE INTO placements (rid, mailbox) VALUES (?1, ?2)")?
+    defer { let _ = try st.close() }
+    st.bind_int(1, rid)?
+    st.bind_text(2, mailbox)?
+    while st.step()? { () }
+}
+
+priv fn lb_affected_by_box(mut db: sqlite.Db, mailbox: str) -> Vec<Key> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let out: Vec<Key> = []
+    let st = db.prepare("SELECT DISTINCT m.account, m.thread FROM placements p JOIN messages m ON m.rid = p.rid WHERE p.mailbox = ?1 ORDER BY m.account ASC, m.thread ASC")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, mailbox)?
+    while st.step()? {
+        out.push(Key { account: st.text(0)?, id: st.text(1)? })
+    }
+    out
+}
+
+priv fn lb_remove_box(mut db: sqlite.Db, mailbox: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    {
+        let st = db.prepare("DELETE FROM placements WHERE mailbox = ?1")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, mailbox)?
+        while st.step()? { () }
+    }
+    {
+        let st = db.prepare("DELETE FROM slots WHERE mailbox = ?1")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, mailbox)?
+        while st.step()? { () }
+    }
+    {
+        let st = db.prepare("DELETE FROM mailboxes WHERE id = ?1")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, mailbox)?
+        while st.step()? { () }
+    }
+}
+
+/// Applies `moves` in two phases using `/` temporary names (which no valid mailbox can carry) so
+/// self-nesting renames (`A` -> `A/A` with `A/A` -> `A/A/A`) never trip `UNIQUE (account, name)`.
+priv fn lb_apply_moves(mut db: sqlite.Db, moves: Vec<lb_Move>) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    for mv in moves {
+        lb_set_box_name(mut db, mv.id, "/${mv.id}")?
+    }
+    for mv in moves {
+        lb_set_box_name(mut db, mv.id, mv.name_after)?
+    }
+}
+
+priv fn lb_write_answer(mut out: Out, undo: i64, label: str) {
+    out.obj()
+    out.key("Label")
+    out.obj()
+    out.field_int("undo", undo)
+    out.field_text("label", label)
+    out.end_obj()
+    out.end_obj()
+}
+
+/// A provider account's labels are its provider's folders and labels, which this version reads
+/// but does not change: one made, renamed or deleted here would never reach the provider.
+priv fn lb_local_only(mut db: sqlite.Db, account: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !(remote_kind(mut db, account)? is .None) { fail bad_request("providerActionUnsupported") }
+}
+
+/// `CreateLabel`: adds a custom mailbox `<account>:label:<n>` and records its undo op.
+pub fn lb_create_label(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account: str = want_text(args, "account")?
+    let raw_name: str = want_text(args, "name")?
+    if !account_exists(mut db, account)? { fail invalid() }
+    lb_local_only(mut db, account)?
+    let guarded = !is_null(field(args, "revision"))
+    if guarded && want_uint(args, "revision")? != revision(mut db)? { fail stale() }
+    let name: str = lb_valid_name(raw_name)?
+    if lb_name_taken(mut db, account, name)? {
+        fail bad_request("labelExists")
+    }
+    let num: i64 = next_number(mut db, "label")?
+    let id: str = "${account}:label:${num}"
+    lb_insert_box(mut db, id, account, name)?
+    let op: i64 = lb_insert_op(mut db, "create", id, now_ms, 0)?
+    lb_insert_op_label(mut db, op, id, account, "", name, 0)?
+    let next = bump(mut db)?
+    if guarded {
+        out.obj()
+        out.key("Label")
+        out.obj()
+        out.field_int("undo", op)
+        out.field_text("label", id)
+        out.field_uint("revision", next)
+        out.end_obj()
+        out.end_obj()
+    } else {
+        lb_write_answer(mut out, op, id)
+    }
+}
+
+/// `RenameLabel`: renames a custom mailbox and every nested `<old>/...` custom mailbox with it.
+pub fn lb_rename_label(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account: str = want_text(args, "account")?
+    let label: str = want_text(args, "label")?
+    let raw_name: str = want_text(args, "name")?
+    if !account_exists(mut db, account)? { fail invalid() }
+    lb_local_only(mut db, account)?
+    let .Some(old_name) = lb_custom_name(mut db, account, label)? else { fail stale() }
+    let new_name: str = lb_valid_name(raw_name)?
+    let boxes: Vec<lb_Box> = lb_account_boxes(mut db, account)?
+    let prefix: str = "${old_name}/"
+    let moves: Vec<lb_Move> = []
+    moves.push(lb_Move {
+        id: label.clone(),
+        name_before: old_name.clone(),
+        name_after: new_name.clone(),
+    })
+    let staying_low: Vec<str> = []
+    for b in boxes {
+        if b.id == label {
+            continue
+        }
+        if b.role == "custom" && b.name.starts_with(prefix) {
+            let suffix: str = b.name[old_name.len()..b.name.len()].clone()
+            let target_name: str = lb_valid_name("${new_name}${suffix}")?
+            moves.push(lb_Move {
+                id: b.id.clone(),
+                name_before: b.name.clone(),
+                name_after: target_name,
+            })
+        } else {
+            staying_low.push(lower(b.name))
+        }
+    }
+    let moved_low: Vec<str> = []
+    for mv in moves {
+        let low: str = lower(mv.name_after)
+        if lb_has_str(staying_low, low) || lb_has_str(moved_low, low) {
+            fail bad_request("labelExists")
+        }
+        moved_low.push(low)
+    }
+    lb_apply_moves(mut db, moves)?
+    let op: i64 = lb_insert_op(mut db, "rename", label, now_ms, 0)?
+    for i in 0..moves.len() {
+        lb_insert_op_label(mut db, op, moves[i].id, account, moves[i].name_before, moves[i].name_after, i.to_i64())?
+    }
+    let _ = bump(mut db)?
+    lb_write_answer(mut out, op, label)
+}
+
+/// `DeleteLabel`: removes one custom mailbox (never its nested children), recording its members.
+pub fn lb_delete_label(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account: str = want_text(args, "account")?
+    let label: str = want_text(args, "label")?
+    if !account_exists(mut db, account)? { fail invalid() }
+    lb_local_only(mut db, account)?
+    let .Some(old_name) = lb_custom_name(mut db, account, label)? else { fail stale() }
+    let rids: Vec<i64> = []
+    {
+        let st = db.prepare("SELECT rid FROM placements WHERE mailbox = ?1 ORDER BY rid ASC")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, label)?
+        while st.step()? {
+            rids.push(st.int(0)?)
+        }
+    }
+    let affected: Vec<Key> = lb_affected_by_box(mut db, label)?
+    let op: i64 = lb_insert_op(mut db, "delete", label, now_ms, affected.len().to_i64())?
+    lb_insert_op_label(mut db, op, label, account, old_name, "", 0)?
+    for rid in rids {
+        lb_insert_op_member(mut db, op, label, rid)?
+    }
+    lb_remove_box(mut db, label)?
+    for k in affected {
+        refresh_thread(mut db, k.account, k.id)?
+    }
+    let _ = bump(mut db)?
+    lb_write_answer(mut out, op, label)
+}
+
+/// `LabelImpact`: read-only counts of messages, distinct conversations, and conversations with no
+/// other written placement.
+pub fn lb_label_impact(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account: str = want_text(args, "account")?
+    let label: str = want_text(args, "label")?
+    if !account_exists(mut db, account)? { fail invalid() }
+    if lb_custom_name(mut db, account, label)? is .None { fail stale() }
+    let messages: i64 = 0
+    let conversations: i64 = 0
+    {
+        let st = db.prepare("SELECT count(*), count(DISTINCT m.thread) FROM placements p JOIN messages m ON m.rid = p.rid WHERE p.mailbox = ?1 AND m.account = ?2")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, label)?
+        st.bind_text(2, account)?
+        if st.step()? {
+            messages = st.int(0)?
+            conversations = st.int(1)?
+        }
+    }
+    let only_here: i64 = 0
+    {
+        let st = db.prepare("SELECT count(*) FROM (SELECT DISTINCT m.thread AS thread FROM placements p JOIN messages m ON m.rid = p.rid WHERE p.mailbox = ?1 AND m.account = ?2) t WHERE NOT EXISTS (SELECT 1 FROM messages m2 JOIN placements p2 ON p2.rid = m2.rid JOIN mailboxes b2 ON b2.id = p2.mailbox WHERE m2.account = ?2 AND m2.thread = t.thread AND p2.mailbox != ?1 AND b2.role NOT IN ('all', 'flagged'))")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, label)?
+        st.bind_text(2, account)?
+        if st.step()? {
+            only_here = st.int(0)?
+        }
+    }
+    out.obj()
+    out.key("LabelImpact")
+    out.obj()
+    out.field_int("conversations", conversations)
+    out.field_int("messages", messages)
+    out.field_int("only_here", only_here)
+    out.end_obj()
+    out.end_obj()
+}
+
+/// `UndoLabel`: undoes a `CreateLabel`, `RenameLabel` or `DeleteLabel` op once.
+pub fn lb_undo_label(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let op: i64 = as_int(args)?
+    let verb: str = ""
+    {
+        let st = db.prepare("SELECT kind, verb, undone FROM ops WHERE id = ?1")?
+        defer { let _ = try st.close() }
+        st.bind_int(1, op)?
+        if !st.step()? { fail stale() }
+        let kind: str = st.text(0)?
+        verb = st.text(1)?
+        let undone: i64 = st.int(2)?
+        if kind != "label" || undone != 0 { fail stale() }
+    }
+    let entries: Vec<lb_OpLabel> = []
+    {
+        let st = db.prepare("SELECT mailbox, account, name_before FROM op_labels WHERE op = ?1 ORDER BY ordinal ASC")?
+        defer { let _ = try st.close() }
+        st.bind_int(1, op)?
+        while st.step()? {
+            entries.push(lb_OpLabel {
+                mailbox: st.text(0)?,
+                account: st.text(1)?,
+                name_before: st.text(2)?,
+            })
+        }
+    }
+    if entries.len() == 0 { fail stale() }
+    let main_box: str = entries[0].mailbox.clone()
+    let account: str = entries[0].account.clone()
+    let result_label: str = if verb == "create" {
+        if lb_custom_name(mut db, account, main_box)? is .None {
+            fail stale()
+        }
+        let affected: Vec<Key> = lb_affected_by_box(mut db, main_box)?
+        lb_remove_box(mut db, main_box)?
+        for k in affected {
+            refresh_thread(mut db, k.account, k.id)?
+        }
+        main_box
+    } else if verb == "rename" {
+        let boxes: Vec<lb_Box> = lb_account_boxes(mut db, account)?
+        let moves: Vec<lb_Move> = []
+        let target_ids: Vec<str> = []
+        for e in entries {
+            if !(lb_custom_name(mut db, account, e.mailbox)? is .None) {
+                target_ids.push(e.mailbox.clone())
+                moves.push(lb_Move {
+                    id: e.mailbox.clone(),
+                    name_before: "",
+                    name_after: e.name_before.clone(),
+                })
+            }
+        }
+        if moves.len() == 0 { fail stale() }
+        let staying_low: Vec<str> = []
+        for b in boxes {
+            if !lb_has_str(target_ids, b.id) {
+                staying_low.push(lower(b.name))
+            }
+        }
+        let moved_low: Vec<str> = []
+        for mv in moves {
+            let low: str = lower(mv.name_after)
+            if lb_has_str(staying_low, low) || lb_has_str(moved_low, low) {
+                fail bad_request("labelExists")
+            }
+            moved_low.push(low)
+        }
+        lb_apply_moves(mut db, moves)?
+        main_box
+    } else if verb == "delete" {
+        if !account_exists(mut db, account)? { fail stale() }
+        let restore_name: str = entries[0].name_before.clone()
+        if lb_name_taken(mut db, account, restore_name)? {
+            fail bad_request("labelExists")
+        }
+        let num: i64 = next_number(mut db, "label")?
+        let new_id: str = "${account}:label:${num}"
+        lb_insert_box(mut db, new_id, account, restore_name)?
+        let members: Vec<lb_MemberMsg> = []
+        {
+            let st = db.prepare("SELECT m.rid, m.account, m.thread FROM op_label_members lm JOIN messages m ON m.rid = lm.rid WHERE lm.op = ?1 AND lm.mailbox = ?2 ORDER BY m.rid ASC")?
+            defer { let _ = try st.close() }
+            st.bind_int(1, op)?
+            st.bind_text(2, main_box)?
+            while st.step()? {
+                members.push(lb_MemberMsg {
+                    rid: st.int(0)?,
+                    account: st.text(1)?,
+                    thread: st.text(2)?,
+                })
+            }
+        }
+        let affected: Vec<Key> = []
+        for m in members {
+            lb_add_placement(mut db, m.rid, new_id)?
+            if !lb_has_key(affected, m.account, m.thread) {
+                affected.push(Key { account: m.account.clone(), id: m.thread.clone() })
+            }
+        }
+        for k in affected {
+            refresh_thread(mut db, k.account, k.id)?
+        }
+        new_id
+    } else {
+        fail stale()
+    }
+    {
+        let st = db.prepare("UPDATE ops SET undone = 1, undone_ms = ?1 WHERE id = ?2")?
+        defer { let _ = try st.close() }
+        st.bind_u64(1, now_ms)?
+        st.bind_int(2, op)?
+        while st.step()? { () }
+    }
+    let _ = bump(mut db)?
+    lb_write_answer(mut out, op, result_label)
+}

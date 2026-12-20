@@ -1,0 +1,117 @@
+/// Verified STARTTLS SMTP submission (port 587) over `MailWire`, including Microsoft Exchange
+/// Online (`smtp.office365.com:587`) authenticated with SASL XOAUTH2.
+///
+/// The transport upgrades the connection via the strict RFC 3207 prelude (220/EHLO/STARTTLS/220
+/// with no trailing pipelined plaintext bytes) and completes a verified TLS 1.2+ handshake before
+/// `SmtpSession.after_starttls` queues the post-TLS EHLO, AUTH, and submission. Reuses `smtpd_run`,
+/// `smtpd_sign_in`, and `smtpd_quit` from `drive_smtp.blood` so dot-stuffing, Bcc stripping,
+/// credential wiping, and `Delivery.Uncertain` classification are identical to implicit-TLS SMTP.
+namespace provider
+
+/// Submit `message` to `envelope` over a STARTTLS-upgraded connection (e.g. port 587).
+pub fn smtp_send_starttls(server: MailServer, sign_in: SignIn, envelope: Envelope, message: [u8], wire: WireLimits) -> SmtpSent needs { MailWire, std.sys.Clock } {
+    let conn: u64 = try {
+        wire_open_smtp_starttls(server, wire)?
+    } catch {
+        f => return SmtpSent { delivery: undelivered(wire_error(f), false) },
+    }
+    defer { MailWire.close(conn) }
+    let by: u64 = wire_deadline(std.sys.Clock.now(), wire.total_ms)
+    let s: SmtpSession = SmtpSession.after_starttls(SmtpConfig { secure: true })
+    let delivery: Delivery = smtpd_run(conn, mut s, server, sign_in, envelope, message, wire, by)
+    let recipients: Vec<SmtpRecipient> = s.recipients()
+    smtpd_quit(conn, mut s, wire)
+    SmtpSent { delivery, recipients }
+}
+
+/// Sign in to `server` over STARTTLS and quit without sending anything.
+pub fn smtp_check_starttls(server: MailServer, sign_in: SignIn, wire: WireLimits) needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let conn: u64 = try { wire_open_smtp_starttls(server, wire)? } catch { f => fail wire_error(f) }
+    defer { MailWire.close(conn) }
+    let by: u64 = wire_deadline(std.sys.Clock.now(), wire.total_ms)
+    let s: SmtpSession = SmtpSession.after_starttls(SmtpConfig { secure: true })
+    let refused: Option<ProviderError> = smtpd_sign_in(conn, mut s, server, sign_in, wire, by)
+    smtpd_quit(conn, mut s, wire)
+    if refused is .Some(e) { fail e }
+}
+
+/// Authenticate to Microsoft's SMTP server strictly with `AUTH XOAUTH2`.
+fn mss_auth(conn: u64, mut s: SmtpSession, server: MailServer, user: str, token: str, wire: WireLimits, by: u64) -> Option<ProviderError> needs { MailWire, std.sys.Clock } {
+    if !wirec_plain(user) || !wire_token_ok(token) { return .Some(ProviderError.Authorization) }
+    while !s.ready() {
+        if smtpd_turn(conn, mut s, wire, by) is .Some(e) { return .Some(e) }
+    }
+    if !wirec_offers(s.auth_mechanisms(), "XOAUTH2") { return .Some(ProviderError.Unsupported) }
+    let start: SaslStart = try {
+        sasl_start(SignIn.OAuth { user: user.clone(), token: token.clone() }, ["XOAUTH2"], server)?
+    } catch {
+        e => return .Some(e),
+    }
+    let SaslStart { mechanism, response } = move start
+    let asked: Result<(), ProviderError> = try {
+        .Ok(s.authenticate(mechanism, response)?)
+    } catch {
+        e => .Err(e),
+    }
+    wire_wipe(mut response)
+    if asked is .Err(e) { return .Some(e) }
+    while !s.ready() {
+        if smtpd_turn(conn, mut s, wire, by) is .Some(e) { return .Some(e) }
+    }
+    if !s.authenticated() { return .Some(ProviderError.Authorization) }
+    .None
+}
+
+/// Submit `message` through Microsoft Exchange Online (`smtp.office365.com:587`) using STARTTLS
+/// and `AUTH XOAUTH2` with the account's OAuth bearer token. Never falls back to plaintext auth.
+pub fn ms_smtp_send(user: str, token: str, envelope: Envelope, message: [u8], wire: WireLimits) -> SmtpSent needs { MailWire, std.sys.Clock } {
+    if user == "" || !wire_token_ok(token) {
+        return SmtpSent { delivery: Delivery.Rejected(SendFailure.SignInNeeded) }
+    }
+    let server: MailServer = MailServer { host: MS_SMTP_HOST, port: MS_SMTP_PORT }
+    let conn: u64 = try {
+        wire_open_smtp_starttls(server, wire)?
+    } catch {
+        f => return SmtpSent { delivery: undelivered(wire_error(f), false) },
+    }
+    defer { MailWire.close(conn) }
+    let by: u64 = wire_deadline(std.sys.Clock.now(), wire.total_ms)
+    let s: SmtpSession = SmtpSession.after_starttls(SmtpConfig { secure: true })
+    let delivery: Delivery = if mss_auth(conn, mut s, server, user, token, wire, by) is .Some(e) {
+        smtpd_no_sign_in(e)
+    } else {
+        let submitted: Option<ProviderError> = try {
+            s.submit(envelope, message)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if submitted is .Some(e) {
+            undelivered(e, false)
+        } else {
+            loop {
+                if s.delivery() is .Some(d) { break d }
+                if smtpd_turn(conn, mut s, wire, by) is .Some(e) {
+                    if s.delivery() is .Some(d) { break smtpd_refine(d, e) }
+                    break undelivered(e, false)
+                }
+            }
+        }
+    }
+    let recipients: Vec<SmtpRecipient> = s.recipients()
+    smtpd_quit(conn, mut s, wire)
+    SmtpSent { delivery, recipients }
+}
+
+/// Verify `AUTH XOAUTH2` on `smtp.office365.com:587` over STARTTLS and quit without sending.
+pub fn ms_smtp_verify(user: str, token: str, wire: WireLimits) needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if user == "" || !wire_token_ok(token) { fail .Authorization }
+    let server: MailServer = MailServer { host: MS_SMTP_HOST, port: MS_SMTP_PORT }
+    let conn: u64 = try { wire_open_smtp_starttls(server, wire)? } catch { f => fail wire_error(f) }
+    defer { MailWire.close(conn) }
+    let by: u64 = wire_deadline(std.sys.Clock.now(), wire.total_ms)
+    let s: SmtpSession = SmtpSession.after_starttls(SmtpConfig { secure: true })
+    let refused: Option<ProviderError> = mss_auth(conn, mut s, server, user, token, wire, by)
+    smtpd_quit(conn, mut s, wire)
+    if refused is .Some(e) { fail e }
+}

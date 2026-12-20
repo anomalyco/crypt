@@ -1,0 +1,177 @@
+/// The send check: proof, read from this store alone, that mail one configured account sends
+/// reaches another (or itself). `BeginSendCheck` queues one ordinary test message: it waits out
+/// the outbox's undo window like any send, leaves only when the person flushes, and UndoSend or
+/// DiscardHeldSend take it back. `ConfirmSendCheck` reads what the providers' own copies say and
+/// marks the check confirmed only when every part is proven. Nothing here sends, pulls, tries
+/// again or schedules anything, and no answer is assumed: a transport hands the message over,
+/// pulls bring the copies, and until they have, the check is simply not proven. The handlers are
+/// in send_check_begin.blood and send_check_confirm.blood; this file holds what they share.
+namespace post
+
+/// The test message. Its subject begins with "[Inbox test]", the marker a cleanup knows a
+/// check's mail by.
+pub const SEND_CHECK_SUBJECT: str = "[Inbox test] Account-to-account delivery"
+pub const SEND_CHECK_BODY: str = "This is a test message sent by Crypt to verify delivery between your configured accounts."
+pub const SEND_CHECK_REPLY_BODY: str = "This is the Crypt test reply confirming the conversation."
+
+/// Adds `send_checks` to a store `init` has already checked: which outbox entries carry a
+/// check's message. Idempotent. `op` is the entry. `peer` is the account that must receive the
+/// message (the wire's `check_to`) and `recipient` that account's own address when the check
+/// began, as it stands on the wire and lowercase: the message's one recipient. `peer` is a
+/// name, not a reference: removing that account leaves the entry saying what it was, and such
+/// a check is never confirmed. `reply` is 1 for the second half of a check: the receiving
+/// account's answer to a confirmed first message, whose entry is `root`. `confirmed_ms` is when
+/// `ConfirmSendCheck` first found every part proven; NULL until then, and nothing else ever
+/// sets it.
+pub fn init_send_check(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec("CREATE TABLE IF NOT EXISTS send_checks (
+        op INTEGER PRIMARY KEY REFERENCES outbox(id) ON DELETE CASCADE,
+        peer TEXT NOT NULL,
+        recipient TEXT NOT NULL,
+        reply INTEGER NOT NULL DEFAULT 0 CHECK (reply IN (0, 1)),
+        root INTEGER REFERENCES outbox(id) ON DELETE SET NULL,
+        confirmed_ms INTEGER);
+        CREATE INDEX IF NOT EXISTS send_checks_peer ON send_checks(peer, reply);
+        CREATE INDEX IF NOT EXISTS send_checks_root ON send_checks(root);
+        CREATE TABLE IF NOT EXISTS send_runs (op INTEGER PRIMARY KEY REFERENCES send_checks(op) ON DELETE CASCADE);")?
+}
+
+/// One check with the send that carries its message.
+pub struct sc_Check {
+    op: i64
+    /// The account that sends the message, and where its outbox entry stands (`outbox.state`).
+    account: str
+    state: str
+    /// The message's Message-ID without angle brackets, and the address it is from: bare and
+    /// lowercase, "" when the entry does not name exactly one.
+    mid: str
+    sender: str
+    /// The account that must receive it, and that account's own address when the check began.
+    peer: str
+    recipient: str
+    reply: bool
+    /// A reply's first message; None for a first message, and for a reply whose first is gone.
+    root: Option<i64>
+}
+
+/// The check outbox entry `op` carries; None when there is no such entry or it is ordinary mail.
+pub fn sc_load(mut db: sqlite.Db, op: i64) -> Option<sc_Check> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT o.account, o.state, o.mid, o.sender, c.peer, c.recipient, c.reply, c.root
+        FROM send_checks c JOIN outbox o ON o.id = c.op WHERE c.op = ?1")?
+    defer { let _ = try st.close() }
+    st.bind_int(1, op)?
+    if !st.step()? { return .None }
+    let people: Vec<Person> = people_of(st.text(3)?)
+    let sender: str = if people.len() == 1 { people[0].address.clone() } else { "" }
+    let root: Option<i64> = if st.is_null(7)? { .None } else { .Some(st.int(7)?) }
+    .Some(sc_Check {
+        op,
+        account: st.text(0)?,
+        state: st.text(1)?,
+        mid: st.text(2)?,
+        sender,
+        peer: st.text(4)?,
+        recipient: st.text(5)?,
+        reply: st.int(6)? != 0,
+        root,
+    })
+}
+
+/// The newest confirmed first message of a check from account `from` to account `to`: what a
+/// reply answers. None when no such check was ever proven.
+pub fn sc_root(mut db: sqlite.Db, from: str, to: str) -> Option<sc_Check> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let op: Option<i64> = find_int(mut db, "SELECT c.op FROM send_checks c JOIN outbox o ON o.id = c.op
+        WHERE o.account = ?1 AND c.peer = ?2 AND c.reply = 0 AND c.confirmed_ms IS NOT NULL AND o.state = 'accepted'
+        ORDER BY c.op DESC LIMIT 1", [.Text(from.clone()), .Text(to.clone())])?
+    let .Some(id) = op else { return .None }
+    sc_load(mut db, id)?
+}
+
+/// Whether the account has mail waiting to leave or in doubt, or a change its provider has not
+/// answered: what a check must not begin over. The flush that hands the check's message over
+/// hands over everything of the account that is due, whenever the person makes it, so nothing
+/// else may be waiting (held, or scheduled for any time); and while a send or a change is
+/// unanswered, what a pull finds cannot be compared with what is here.
+pub fn sc_pending(mut db: sqlite.Db, account: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    has_row(mut db, "SELECT 1 FROM outbox WHERE account = ?1 AND state IN ('held', 'scheduled', 'submitting', 'uncertain', 'unconfirmed')
+        UNION ALL SELECT 1 FROM intents WHERE account = ?1 AND state IN ('queued', 'sending', 'uncertain')",
+        [.Text(account.clone())])?
+}
+
+/// The one mailbox `address` names, as it stands on the wire (a quoted local part that needs
+/// no quotes loses them) and lowercase; "" unless it names exactly one.
+pub fn sc_mailbox(address: str) -> str {
+    let named: Vec<letter.Address> = []
+    if !letter.address_parse(address, 0, address.len(), mut named) || named.len() != 1 { return "" }
+    lower(named[0].mailbox)
+}
+
+/// Whether a To line names `mailbox` (as `sc_mailbox` writes one) among its mailboxes. The
+/// line is read as an address list, so an address that only stands inside a display name is
+/// not one of them.
+fn sc_names(line: str, mailbox: str) -> bool {
+    let named: Vec<letter.Address> = []
+    let _ = letter.address_parse(line, 0, line.len(), mut named)
+    for a in named {
+        if lower(a.mailbox) == mailbox { return true }
+    }
+    false
+}
+
+/// Records that outbox entry `op` carries a check's message for account `peer` at `recipient`.
+/// Invalid when `recipient` is not one mailbox.
+pub fn sc_record(mut db: sqlite.Db, op: i64, peer: str, recipient: str, reply: bool, root: Option<i64>) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let mailbox: str = sc_mailbox(recipient)
+    if mailbox.len() == 0 { fail invalid() }
+    exec(mut db, "INSERT INTO send_checks (op, peer, recipient, reply, root) VALUES (?1, ?2, ?3, ?4, ?5)",
+        [.Int(op), .Text(peer.clone()), .Text(mailbox), .Bool(reply), int_or_null(root)])?
+}
+
+/// Records, the first time it is so, that every part of check `op` was proven.
+pub fn sc_mark(mut db: sqlite.Db, op: i64, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "UPDATE send_checks SET confirmed_ms = ?2 WHERE op = ?1 AND confirmed_ms IS NULL", [.Int(op), .UInt(now_ms)])?
+}
+
+/// A stored message that proves a copy: the account's own name for it, and its conversation.
+pub struct sc_Copy {
+    id: str
+    thread: str
+}
+
+/// The copy of a check's message that a provider holds in an account's Sent (`role` "sent") or
+/// Inbox (`role` "inbox"): the account's stored message with that Message-ID, from that very
+/// address, with the receiving mailbox among its To, of which the provider holds a copy in a
+/// place of that role (an IMAP copy lies in such a place; a Gmail copy carries its label).
+///
+/// Only what a provider holds proves anything. The copy this store files in Sent when a send is
+/// accepted counts once the provider's own is known under it (a pull found it in the Sent
+/// place, or the provider answered the send with its own id for it), never before. A copy
+/// proves no place while its place is in doubt: one a listing from nothing has not named
+/// again yet, and one this store asked its provider to move without learning the answer.
+/// What is compared is the stored message: its Message-ID, sender and To are kept once, from
+/// the copy that first brought it, and every copy the store joined to it shares them.
+/// Mail that merely repeats the Message-ID (from another address, to someone else, or lying
+/// in Spam, Trash or a folder) settles nothing. None when there is no such message; Invalid
+/// when more than one could be it: a proof does not rest on a guess.
+pub fn sc_copy(mut db: sqlite.Db, account: str, mid: str, sender: str, recipient: str, role: str) -> Option<sc_Copy> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if mid.len() == 0 || sender.len() == 0 || recipient.len() == 0 { return .None }
+    let found: Option<sc_Copy> = .None
+    let st = db.prepare("SELECT m.id, m.thread, m.recipients FROM messages m
+        WHERE m.account = ?1 AND m.mid = ?2 AND m.address = ?3 COLLATE NOCASE
+        AND EXISTS (SELECT 1 FROM copies c WHERE c.account = m.account AND c.rid = m.rid
+            AND (EXISTS (SELECT 1 FROM places p WHERE p.account = c.account AND p.key = c.place AND p.role = ?4)
+                OR EXISTS (SELECT 1 FROM json_each(c.labels) l JOIN places p ON p.account = c.account AND p.key = l.value WHERE p.role = ?4))
+            AND NOT EXISTS (SELECT 1 FROM streams s WHERE s.account = c.account AND s.place = c.place
+                AND s.resetting = 1 AND s.epoch > c.epoch)
+            AND NOT EXISTS (SELECT 1 FROM intents i WHERE i.cid = c.cid AND i.state IN ('sending', 'uncertain')
+                AND i.verb NOT IN ('read', 'unread', 'star', 'unstar')))
+        ORDER BY m.rid")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Text(account.clone()), .Text(mid.clone()), .Text(sender.clone()), .Text(role.clone())])?
+    while st.step()? {
+        if !sc_names(st.text(2)?, recipient) { continue }
+        if !(found is .None) { fail invalid() }
+        found = .Some(sc_Copy { id: st.text(0)?, thread: st.text(1)? })
+    }
+    found
+}

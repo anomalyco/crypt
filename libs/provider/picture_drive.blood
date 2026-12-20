@@ -1,0 +1,235 @@
+/// Fetching one remote picture that a message names, once the person has asked to see it.
+///
+/// `fetch_picture` asks only for an address `picture_admit` allows, each time on a connection of
+/// its own from `NativeMail.open_picture`: TLS to port 443 of a name whose addresses the
+/// transport found public and whose certificate it verified. A redirect is a new address: it is
+/// put to the same rule (`picture_follow`) before anything is dialed for it, at most
+/// `PICTURED_REDIRECTS` times. The request carries no cookie, no referrer and no sign-in data,
+/// and asks for no compression. The answer is bounded in its head, its size and its time, and
+/// only a body whose own first bytes are a PNG, a JPEG, a GIF or a WebP is returned: the
+/// server's `Content-Type` is never read. Every refusal and every failure is the same empty
+/// answer: nothing is logged and nothing says why.
+namespace provider
+
+/// Milliseconds for one whole picture: every request and redirect on the way to it.
+const PICTURED_TOTAL_MS: u64 = 15000
+
+/// Milliseconds for the name lookup, TCP connect and TLS handshake of one request.
+const PICTURED_CONNECT_MS: u64 = 8000
+
+/// Most redirects followed for one picture.
+const PICTURED_REDIRECTS: u64 = 3
+
+/// Most bytes before a reply's body: its head through the blank line, with any interim replies
+/// that came first.
+const PICTURED_HEAD_MAX: u64 = 32768
+
+/// What one request came to.
+enum PicturedAnswer {
+    /// A picture: the whole body of a 200, within the cap and a raster by its own first bytes.
+    Picture { bytes: Vec<u8> }
+    /// A redirect and the one address it names, as the server wrote it: not yet checked.
+    Moved { location: str }
+}
+
+/// The bytes of the picture at `url`, or nothing. `remaining` is how many more bytes the caller
+/// will take: the picture is at most that, and never more than `PICTURE_MAX_BYTES`. `denied`
+/// holds `letter.picture_key` refusal keys for hidden images in the same message, enforced on
+/// `url` and on every redirect hop. An address `picture_admit_for` refuses is never dialed. A
+/// refusal, a request that fails or runs late and an answer that is not a picture all give the
+/// same empty answer.
+pub fn fetch_picture(url: str, remaining: u64, denied: Vec<str>) -> Vec<u8> needs { NativeMail, MailWire, std.sys.Clock } {
+    let cap: u64 = if remaining < PICTURE_MAX_BYTES { remaining } else { PICTURE_MAX_BYTES }
+    if cap == 0 { return [] }
+    let got: Vec<u8> = try { pictured_fetch(url, cap, denied)? } catch { _ => [] }
+    got
+}
+
+/// `fetch_picture`, failing where it gives nothing. The first address is admitted before the
+/// clock is read. One deadline then covers every request, and each redirect has to pass
+/// `picture_follow_for` (including `denied`) before another connection is made.
+fn pictured_fetch(url: str, cap: u64, denied: Vec<str>) -> Vec<u8>
+    needs { NativeMail, MailWire, std.sys.Clock } fails { ProviderError } {
+    let at: PictureTarget = match picture_admit_for(url, denied) {
+        .Some(first) => first,
+        .None => return [],
+    }
+    let by: u64 = wire_deadline(std.sys.Clock.now(), PICTURED_TOTAL_MS)
+    for hop in 0..PICTURED_REDIRECTS + 1 {
+        let answer: PicturedAnswer = pictured_ask(at, cap, by)?
+        match move answer {
+            .Picture(bytes) => return bytes,
+            .Moved(location) => {
+                if hop == PICTURED_REDIRECTS { fail .Limit }
+                let next: PictureTarget = match picture_follow_for(at, location, denied) {
+                    .Some(found) => found,
+                    .None => fail .Provider(ProviderFailure.local(.Refused, "pictureRefused")),
+                }
+                at = next
+            },
+        }
+    }
+    fail .Limit
+}
+
+/// Whether `target` can stand on a request line: "/" first and visible ASCII only, so it cannot
+/// end the line it is written on.
+fn pictured_target(target: [u8]) -> bool {
+    if target.len() == 0 || target[0] != '/' { return false }
+    for i in 0..target.len() {
+        let c: u8 = target[i]
+        if c <= ' ' || c >= 127 { return false }
+    }
+    true
+}
+
+/// One GET of `at` on a connection of its own, closed before the answer goes back. The host is
+/// put to `wire_host` once more, as `NativeMailWire.open` does for every other connection: the
+/// name dialed, verified and written in `Host` is that one name.
+fn pictured_ask(at: PictureTarget, cap: u64, by: u64) -> PicturedAnswer
+    needs { NativeMail, MailWire, std.sys.Clock } fails { ProviderError } {
+    if !pictured_target(at.target) { fail .Provider(ProviderFailure.local(.Refused, "pictureRefused")) }
+    let .Some(host) = wire_host(at.host) else {
+        fail .Provider(ProviderFailure.local(.Refused, "pictureRefused"))
+    }
+    // The deadline bounds every write and read: only the connect has a shorter wait of its own.
+    let wire: WireLimits = WireLimits { connect_ms: PICTURED_CONNECT_MS, write_ms: PICTURED_TOTAL_MS, idle_ms: PICTURED_TOTAL_MS, total_ms: PICTURED_TOTAL_MS }
+    let wait: u64 = wire_wait_ms(std.sys.Clock.now(), by, wire.connect_ms)
+    if wait == 0 { fail wire_error(WireFault.Timeout) }
+    let status: u32 = WIRE_OK
+    let conn: u64 = NativeMail.open_picture(host, wait, mut status)
+    if conn == 0 { fail wire_error(wire_fault(status)) }
+    defer { MailWire.close(conn) }
+
+    let out: Vec<u8> = []
+    out.push_bytes(b"GET ")
+    out.push_bytes(at.target)
+    out.push_bytes(b" HTTP/1.1\r\nHost: ")
+    out.push_bytes(host)
+    out.push_bytes(b"\r\nUser-Agent: Mozilla/5.0\r\n")
+    out.push_bytes(b"Accept: image/png, image/jpeg, image/gif, image/webp\r\n")
+    out.push_bytes(b"Accept-Encoding: identity\r\n")
+    out.push_bytes(b"Connection: close\r\n\r\n")
+    try { wire_send(conn, out, wire, by)? } catch { f => fail wire_error(f) }
+    pictured_read(conn, cap, wire, by)?
+}
+
+/// The status of the reply's head; 0 until the head is in.
+fn pictured_status(reader: http.Reader) -> u16 {
+    match reader.head {
+        .Some(head) => head.status,
+        .None => 0,
+    }
+}
+
+/// How many of the bytes `reader` holds are head: all of them until the head is in, then those
+/// before the body.
+fn pictured_head_len(reader: http.Reader) -> u64 {
+    match reader.head {
+        .Some(head) => head.body_start,
+        .None => reader.plain.len(),
+    }
+}
+
+/// The header lines of the reply's head; empty until the head is in.
+fn pictured_headers(reader: http.Reader) -> str {
+    match reader.head {
+        .Some(head) => head.headers.clone(),
+        .None => "",
+    }
+}
+
+/// How many header lines are named `name`, in any ASCII case. The reader has checked that each
+/// name runs from the start of its line to the first colon.
+fn pictured_count(headers: [u8], name: str) -> u64 {
+    let n: u64 = headers.len()
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < n {
+        let nl: u64 = std.bytes.find_byte(headers, at, n, '\n')
+        let colon: u64 = std.bytes.find_byte(headers, at, nl, ':')
+        if colon < nl && scan_is(headers, at, colon, name) { count += 1 }
+        if nl == n { break }
+        at = nl + 1
+    }
+    count
+}
+
+/// The address a redirect names: `.None` unless exactly one line names one.
+fn pictured_location(headers: str) -> Option<str> {
+    if pictured_count(headers, "Location") != 1 { return .None }
+    header_value(headers, "Location")
+}
+
+/// Whether the body is the picture's own bytes: no content coding, or "identity" said once.
+fn pictured_identity(headers: str) -> bool {
+    if pictured_count(headers, "Content-Encoding") > 1 { return false }
+    let value: str = header_value(headers, "Content-Encoding") ?? ""
+    value.len() == 0 || value.eq_ignore_ascii_case("identity")
+}
+
+/// A reply past its cap is a limit; any other broken framing is one fixed word.
+fn pictured_framing(err: http.FetchError) -> ProviderError {
+    if err is .TooLarge { .. } { return .Limit }
+    .Provider(ProviderFailure.reply("picture", "framing"))
+}
+
+/// Add one read to the reply and let `reader` take it: false at the end of the stream. Every
+/// byte read counts in `taken`, which never passes `most`. All that comes before the body, the
+/// interim replies the reader drops as it meets them included, fits `PICTURED_HEAD_MAX` bytes.
+fn pictured_more(conn: u64, mut reader: http.Reader, wire: WireLimits, by: u64, most: u64, mut taken: u64) -> bool
+    needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let chunk: Vec<u8> = try { wire_recv(conn, wire, by)? } catch { f => fail wire_error(f) }
+    if chunk.len() == 0 { return false }
+    if taken > most || chunk.len() > most - taken { fail .Limit }
+    taken += chunk.len()
+    reader.plain.push_bytes(chunk)
+    try { reader.process()? } catch { err => fail pictured_framing(err) }
+    // What was read and is no longer held was an interim reply: it counts as head.
+    let held: u64 = reader.plain.len()
+    let dropped: u64 = if taken > held { taken - held } else { 0 }
+    if dropped + pictured_head_len(reader) > PICTURED_HEAD_MAX { fail .Limit }
+    true
+}
+
+/// Read the answer to the one request on `conn`. The head is read alone and judged first: a
+/// redirect goes back with its location, any reply but a 200 without a content coding fails, and
+/// neither has its body read. Only then is the body read, at most `cap` bytes of it, and what it
+/// is comes from its own first bytes.
+fn pictured_read(conn: u64, cap: u64, wire: WireLimits, by: u64) -> PicturedAnswer
+    needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    // The picture, all that comes before it, the chunked framing the reader tolerates, one read.
+    let most: u64 = cap + PICTURED_HEAD_MAX + http.MAX_REPLY_HEAD + WIRE_READ_MAX
+    let taken: u64 = 0
+    // Read as a reply without a body, so a redirect's body is neither sized nor decoded.
+    let opening: http.Reader = http.Reader.new(0, true)
+    while pictured_status(opening) == 0 {
+        if !pictured_more(conn, mut opening, wire, by, most, mut taken)? { fail .Offline }
+    }
+    let status: u16 = pictured_status(opening)
+    let headers: str = pictured_headers(opening)
+    if http.is_redirect(status) {
+        let .Some(location) = pictured_location(headers) else {
+            fail .Provider(ProviderFailure.reply("picture", "redirect"))
+        }
+        return .Moved(location)
+    }
+    if status != 200 { fail .Provider(ProviderFailure.reply("picture", "status")) }
+    if !pictured_identity(headers) { fail .Provider(ProviderFailure.reply("picture", "encoding")) }
+
+    // The head and what came with it once more, now framed as a reply whose body is held to `cap`.
+    let reader: http.Reader = http.Reader.new(cap, false)
+    reader.plain.push_bytes(opening.plain.view_of())
+    try { reader.process()? } catch { err => fail pictured_framing(err) }
+    while !reader.whole() {
+        if !pictured_more(conn, mut reader, wire, by, most, mut taken)? {
+            if reader.open_ended() { break }
+            fail .Offline
+        }
+    }
+    let reply: http.Reply = try { reader.reply()? } catch { err => fail pictured_framing(err) }
+    let http.Reply { body, .. } = move reply
+    if body.len() > cap { fail .Limit }
+    if body.len() == 0 || !picture_raster(body) { fail .Provider(ProviderFailure.reply("picture", "type")) }
+    .Picture(body)
+}

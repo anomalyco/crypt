@@ -1,0 +1,197 @@
+/// The text rules of Snippets (snippets.blood), as the native app has them: the trigger being
+/// typed, the snippets it offers, and a snippet's fill-ins filled for the person written to.
+/// Everything here is a pure function of text.
+namespace crypt
+
+/// The most snippets a trigger offers at once.
+pub const SNIP_MATCHES: u64 = 3
+
+/// A trigger being typed in the message: the ";" at `start` (a byte offset) and the letters
+/// after it up to the caret.
+pub struct SnipTrigger {
+    start: u64
+    typed: str
+}
+
+/// Punctuation, symbols and controls outside ASCII that end a name, as ranges in ascending
+/// order. The std has no table of letters and digits, so what is left of a script counts as one.
+const SX_NON_NAME: [(u32, u32); 27] = [
+    (0x0080, 0x00a9), (0x00ab, 0x00b1), (0x00b4, 0x00b4), (0x00b6, 0x00b8),
+    (0x00bb, 0x00bb), (0x00bf, 0x00bf), (0x00d7, 0x00d7), (0x00f7, 0x00f7),
+    (0x2000, 0x206f), (0x20a0, 0x20cf), (0x2190, 0x245f), (0x2500, 0x2bff),
+    (0x2e00, 0x2e7f), (0x3000, 0x3004), (0x3008, 0x3020), (0x3030, 0x3030),
+    (0x303d, 0x303f), (0xe000, 0xf8ff), (0xfe00, 0xfe1f), (0xfe30, 0xfe6f),
+    (0xff01, 0xff0f), (0xff1a, 0xff20), (0xff3b, 0xff40), (0xff5b, 0xff65),
+    (0xffe0, 0xffee), (0xfff9, 0xffff), (0x1f000, 0x1faff)
+]
+
+/// Whether `c` is one of the characters a snippet's name is typed with: a letter or a digit
+/// of any script, "-" or "_".
+pub fn snip_named(c: u32) -> bool {
+    if c < 128 { return std.text.is_ascii_alnum(c.to_u8()) || c == '-' || c == '_' }
+    if c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff) { return false }
+    if std.text.is_whitespace(std.text.Char(c)) { return false }
+    for span in SX_NON_NAME {
+        if c < span.0 { break }
+        if c <= span.1 { return false }
+    }
+    true
+}
+
+/// The trigger the caret is at the end of, in `text` with the caret at byte `caret`: a ";"
+/// that starts a word, then the letters of a name up to the caret, with no more of a name
+/// after it.
+pub fn snip_trigger(text: str, caret: u64) -> Option<SnipTrigger> {
+    if caret > text.len() || !std.text.is_char_boundary(text, caret) { return .None }
+    if caret < text.len() && snip_named(std.text.scalar_at(text, caret)) { return .None }
+    let at = caret
+    while at > 0 {
+        let prev = std.text.char_start_before(text, at)
+        if !snip_named(std.text.scalar_at(text, prev)) { break }
+        at = prev
+    }
+    if at == 0 || text.byte(at - 1) != ';' { return .None }
+    let start = at - 1
+    if start > 0 {
+        let prev = std.text.char_start_before(text, start)
+        if !std.text.is_whitespace(std.text.decode_char(text, prev).c) { return .None }
+    }
+    .Some(SnipTrigger { start, typed: text[at..caret].clone() })
+}
+
+/// The snippets a trigger offers, in the person's order: those whose name starts with `typed`
+/// whatever its case (every one for an empty `typed`), at most `SNIP_MATCHES` of them, as
+/// indexes into `all`.
+pub fn snip_matches(all: Vec<Snippet>, typed: str) -> Vec<u64> {
+    let prefix = std.text.lower(typed)
+    let out: Vec<u64> = []
+    for i in 0..all.len() {
+        if prefix == "" || std.text.lower(all[i].name).starts_with(prefix) {
+            out.push(i)
+            if out.len() == SNIP_MATCHES { break }
+        }
+    }
+    out
+}
+
+/// The first line of `text` that is not blank: what a row shows beside a snippet's name.
+pub fn snip_first_line(text: str) -> str {
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.text.find_byte_in(text, at, text.len(), '\n')
+        let line = snip_trim(text[at..end], false)
+        if line != "" { return line }
+        at = end + 1
+    }
+    ""
+}
+
+/// The words before the address's first "@", each with its first letter capitalized.
+fn sx_address_words(address: str) -> str {
+    let end = std.text.find_byte_in(address, 0, address.len(), '@')
+    let out = std.text.with_capacity(end)
+    let start: u64 = 0
+    while start < end {
+        let stop = start
+        while stop < end {
+            let b = address.byte(stop)
+            if b == '.' || b == '_' || b == '-' || b == '+' { break }
+            stop += 1
+        }
+        if start < stop {
+            if out.len() > 0 { out.push(" ") }
+            let first = std.text.decode_char(address, start)
+            out.push_char(std.text.upper_char(first.c))
+            out.push(address[start + first.len..stop])
+        }
+        start = stop + 1
+    }
+    out
+}
+
+/// A display name with the quotes around it taken off.
+fn sx_unquote(text: str) -> str {
+    let name = text.trim()
+    let n = name.len()
+    if n < 2 { return name }
+    let quote = name.byte(0)
+    if (quote == '"' || quote == '\'') && name.byte(n - 1) == quote {
+        return name[1..n - 1].trim()
+    }
+    name
+}
+
+/// The name a snippet's fill-ins use for a message whose To field holds `to` as typed: its
+/// first entry's display name, else its address's part before "@" as words. An entry still
+/// being typed counts as far as it goes. "" when there is nobody.
+pub fn snip_recipient_name(to: str) -> str {
+    let recipients = parse_recipients(to)
+    let .Some(r) = recipients.get_view(0) else { return "" }
+    if r.ok {
+        let name = r.name.trim()
+        if name != "" { return name }
+        return sx_address_words(r.address)
+    }
+    let open = r.raw.rfind("<") ?? r.raw.len()
+    if open < r.raw.len() {
+        let name = sx_unquote(r.raw[0..open])
+        if name != "" { return name }
+        let close = r.raw.rfind(">") ?? r.raw.len()
+        let end = if open < close { close } else { r.raw.len() }
+        return sx_address_words(r.raw[open + 1..end].trim())
+    }
+    sx_address_words(r.raw.trim())
+}
+
+/// A missing name leaves no space or stray comma before punctuation or the end of a line.
+fn sx_close_gap(mut out: std.bytes.Bytes, text: str, at: u64) {
+    if at < text.len() {
+        let b = text.byte(at)
+        let punctuation = b >= '!' && b <= '~' && !std.text.is_ascii_alnum(b)
+        if b != '\n' && !punctuation { return }
+    }
+    let end = out.len()
+    while end > 0 && out.byte(end - 1) == ' ' { end -= 1 }
+    if end > 0 && out.byte(end - 1) == ',' {
+        end -= 1
+        while end > 0 && out.byte(end - 1) == ' ' { end -= 1 }
+    }
+    out.truncate(end)
+}
+
+/// The snippet's text with its fill-ins filled for the person named `name`: {first name} is
+/// their first word and {name} all of it, whatever the case and spacing inside the braces;
+/// any other braces stay as written. With nobody to name (`name` is ""), a fill-in goes, with
+/// the space and the comma it would leave stranded.
+pub fn snip_fill(text: str, name: str) -> str {
+    let words = std.text.split_whitespace(name)
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let removed = false
+    let at: u64 = 0
+    while at < text.len() {
+        let open = std.text.find_byte_in(text, at, text.len(), '{')
+        if open == text.len() { break }
+        let close = std.text.find_byte_in(text, open + 1, text.len(), '}')
+        if close == text.len() { break }
+        let parts = std.text.split_whitespace(text[open + 1..close])
+        let key = std.text.lower(std.text.join(parts, " "))
+        out.push_str(text[at..open])
+        at = close + 1
+        if key != "name" && key != "first name" {
+            out.push_str(text[open..at])
+        } else if name == "" {
+            removed = true
+            sx_close_gap(mut out, text, at)
+        } else if key == "name" {
+            out.push_str(name)
+        } else if words.len() > 0 {
+            out.push_str(words[0])
+        }
+    }
+    out.push_str(text[at..text.len()])
+    let start: u64 = 0
+    if removed {
+        while start < out.len() && out.byte(start) == ' ' { start += 1 }
+    }
+    out.to_str_range(start, out.len()) ?? ""
+}

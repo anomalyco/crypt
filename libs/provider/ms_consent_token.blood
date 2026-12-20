@@ -1,0 +1,184 @@
+/// Read Microsoft's OAuth token answer without I/O. Walk one bounded JSON object in place:
+/// only the access token goes into a token buffer. Never read claims or keep a renewal.
+namespace provider
+
+struct MstScan {
+    error: Option<str> = .None
+    aadsts: u64 = 0
+    valid: bool = true
+    expires_in: Option<u64> = .None
+    scope: Option<str> = .None
+    token_type: Option<str> = .None
+}
+
+// Decode only JSON escapes for visible ASCII, directly into the reserved buffer. In
+// particular, a quoted slash and its literal spelling carry the same byte.
+fn mst_access(raw: [u8], mut out: Vec<u8>) -> bool {
+    let at: u64 = 0
+    while at < raw.len() {
+        if out.len() >= 8192 { return false }
+        let c: u8 = raw[at]
+        at += 1
+        if c == '\\' {
+            if at == raw.len() { return false }
+            c = raw[at]
+            at += 1
+            if c == 'u' {
+                if raw.len() - at < 4 || raw[at] != '0' || raw[at + 1] != '0' { return false }
+                let high: u8 = consentq_hex(raw[at + 2]) ?? return false
+                let low: u8 = consentq_hex(raw[at + 3]) ?? return false
+                c = high * 16 + low
+                at += 4
+            } else if c != '/' && c != '\\' && c != '"' {
+                return false
+            }
+        }
+        if c <= ' ' || c >= 127 { return false }
+        out.push(c)
+    }
+    out.len() > 0
+}
+
+fn mst_number(text: str) -> u64 {
+    let prefix: MsqPrefix = MsqPrefix {}
+    for i in 0..text.len() {
+        msq_prefix(mut prefix, text.byte(i))
+        if prefix.done { break }
+    }
+    prefix.number
+}
+
+// On an HTTP failure read just the two error members, skipping even unexpected tokens
+// without materializing them as strings. On success an OAuth error still takes precedence.
+fn mst_walk(body: [u8], success: bool, keep_refresh: bool, mut access: Vec<u8>, mut refresh: Vec<u8>) -> Option<MstScan> fails { std.json.Bad } {
+    let c: std.json.Cursor = std.json.Cursor.new(body)
+    let seen: u64 = 0
+    let scan: MstScan = MstScan {}
+    while c.next_field()? is .Some(f) {
+        let key: str = f.key_str()?
+        if key == "error" {
+            if f.value.kind()? is .Str { scan.error = .Some(f.value.as_str()?) }
+        } else if key == "error_description" {
+            if f.value.kind()? is .Str { scan.aadsts = mst_number(f.value.as_str()?) }
+        } else if !success {
+            continue
+        } else if key == "access_token" {
+            if !consentt_once(mut seen, 0) { return .None }
+            if !(f.value.kind()? is .Str) || !mst_access(f.value.as_str_raw()?, mut access) { scan.valid = false }
+        } else if key == "refresh_token" {
+            if !consentt_once(mut seen, 1) { return .None }
+            match f.value.kind()? {
+                .Null => (),
+                .Str => if keep_refresh && !mst_access(f.value.as_str_raw()?, mut refresh) { scan.valid = false },
+                _ => { scan.valid = false },
+            }
+        } else if key == "id_token" {
+            if !consentt_once(mut seen, 2) { return .None }
+            if !(f.value.kind()? is .Str | .Null) { scan.valid = false }
+        } else if key == "expires_in" {
+            if !consentt_once(mut seen, 3) { return .None }
+            match f.value.kind()? {
+                .Number => {
+                    scan.expires_in = try { .Some(f.value.as_u64()?) } catch { std.json.Bad { .. } => .None }
+                },
+                .Str => {
+                    let text: str = f.value.as_str()?
+                    scan.expires_in = scan_u64(text, 0, text.len())
+                },
+                _ => (),
+            }
+        } else if key == "scope" {
+            if !consentt_once(mut seen, 4) { return .None }
+            if !consentt_read_str(f.value, mut scan.scope)? { scan.valid = false }
+        } else if key == "token_type" {
+            if !consentt_once(mut seen, 5) { return .None }
+            if !consentt_read_str(f.value, mut scan.token_type)? { scan.valid = false }
+        }
+    }
+    if !c.at_end() { return .None }
+    .Some(scan)
+}
+
+fn mst_scope(scope: Option<str>, allow_smtp: bool, allow_offline: bool, renewing: bool) -> bool fails { ProviderError } {
+    let .Some(text) = scope else {
+        if renewing { return allow_smtp }
+        fail .Provider(ProviderFailure.local(.Permission, "msScopeMissing"))
+    }
+    let imap: bool = false
+    let smtp: bool = false
+    let words: Vec<str> = text.split(" ")
+    for word in words {
+        if word == "" { continue }
+        if word.eq_ignore_ascii_case(MS_SCOPE_IMAP) {
+            imap = true
+        } else if allow_smtp && word.eq_ignore_ascii_case(MS_SCOPE_SMTP) {
+            smtp = true
+        } else if allow_offline && word.eq_ignore_ascii_case(MS_SCOPE_OFFLINE) {
+            ()
+        } else {
+            match word {
+                "openid" | "profile" | "email" => (),
+                _ => fail .Provider(ProviderFailure.local(.Permission, "unexpectedScope")),
+            }
+        }
+    }
+    if !imap && !renewing { fail .Provider(ProviderFailure.local(.Permission, "msScopeMissing")) }
+    smtp
+}
+
+fn mst_answer(status: u16, body: [u8], allow_smtp: bool, allow_offline: bool, renewing: bool,
+              mut access: Vec<u8>, mut refresh: Vec<u8>) -> (u64, bool) fails { ProviderError } {
+    let success: bool = status >= 200 && status < 300
+    let scanned: Option<MstScan> = try {
+        mst_walk(body, success, allow_offline, mut access, mut refresh)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(scan) = move scanned else {
+        if success { fail .Protocol }
+        if status >= 500 && status < 600 { fail ms_refused(MsRefusal.Unavailable) }
+        fail ms_refused(MsRefusal.Other)
+    }
+    if scan.error is .Some(error) { fail ms_refused(ms_refusal(error, scan.aadsts)) }
+    if !success { fail ms_refused(ms_refusal("", scan.aadsts)) }
+    if !scan.valid { fail .Protocol }
+    let can_send: bool = mst_scope(scan.scope, allow_smtp, allow_offline, renewing)?
+    let .Some(kind) = scan.token_type else { fail .Protocol }
+    if !kind.eq_ignore_ascii_case("Bearer") { fail .Protocol }
+    let .Some(ttl) = scan.expires_in else { fail .Protocol }
+    if ttl == 0 || access.len() == 0 { fail .Protocol }
+    let capped: u64 = if ttl > 86400 { 86400 } else { ttl }
+    (capped, can_send)
+}
+
+/// Read a token reply with explicit `SMTP.Send` / `offline_access` allowance. A refusal carries
+/// only a fixed reason; the caller wipes `body`.
+pub fn ms_tokens_for(status: u16, body: [u8], allow_smtp: bool, allow_offline: bool, renewing: bool) -> MsTokens fails { ProviderError } {
+    if status == 429 {
+        fail .Provider(ProviderFailure { kind: .RateLimited, status: .Some(429), reason: "rateLimited" })
+    }
+    if body.len() > MS_ANSWER_MAX { fail .Limit }
+    let access: Vec<u8> = Vec.with_capacity(8192)
+    let refresh: Vec<u8> = if allow_offline { Vec.with_capacity(8192) } else { [] }
+    let (lifetime_s, can_send) = try {
+        mst_answer(status, body, allow_smtp, allow_offline, renewing, mut access, mut refresh)?
+    } catch {
+        e => {
+            consent_wipe(mut access)
+            consent_wipe(mut refresh)
+            fail e
+        },
+    }
+    MsTokens { access, refresh, lifetime_s, can_send }
+}
+
+/// Read an IMAP-only token reply. Require the Exchange IMAP permission, a bearer token and a
+/// positive lifetime (capped at one day). A refusal carries only a fixed reason; the caller wipes `body`.
+pub fn ms_tokens(status: u16, body: [u8]) -> MsTokens fails { ProviderError } {
+    ms_tokens_for(status, body, false, false, false)?
+}
+
+/// Read a token reply for an offline-capable sign-in or refresh, keeping `refresh_token`.
+pub fn ms_tokens_offline(status: u16, body: [u8], renewing: bool) -> MsTokens fails { ProviderError } {
+    ms_tokens_for(status, body, false, true, renewing)?
+}

@@ -1,0 +1,169 @@
+namespace crypt
+
+/// One plain-text footer per From in this profile. An explicitly empty
+/// signature suppresses the provider suggestion on later visits too.
+pub struct Signature {
+    address: str
+    text: str
+}
+
+pub struct SignaturePanel {
+    address: str = ""
+    editor: scribe.Editor = scribe.new("")
+    warning: str = ""
+    changed: bool = false
+}
+
+const SIGNATURE_MAX: u64 = 8192
+const SIGNATURE_ROWS: u64 = 128
+
+fn signature_for(p: Prefs, address: str) -> Option<str> {
+    for row in p.signatures {
+        if row.address.eq_ignore_ascii_case(address) { return .Some(row.text.clone()) }
+    }
+    .None
+}
+
+fn signature_json(p: Prefs) -> str {
+    if p.signatures.len() == 0 { return "" }
+    let out = ",\"signatures\":["
+    for i in 0..p.signatures.len() {
+        let row = p.signatures[i]
+        if i > 0 { out.push(",") }
+        out.push("{\"address\":${std.json.encode(row.address)},\"text\":${std.json.encode(row.text)}}")
+    }
+    out.push("]")
+    out
+}
+
+fn signature_load(mut p: Prefs, list: std.json.Value) {
+    p.signatures.clear()
+    for i in 0..std.num.min<u64>(length(list), SIGNATURE_ROWS) {
+        let row = wire_at(list, i)
+        let address = word(row, "address")
+        let .Str { value } = field(row, "text") else { continue }
+        if !letter.mailbox_valid(address) || value.len() > SIGNATURE_MAX || signature_for(p, address) is .Some(_) { continue }
+        p.signatures.push(Signature { address, text: value.clone() })
+    }
+}
+
+fn signature_open(mut s: Shell, address: str) {
+    if s.draft.open || s.signature.address != "" { return }
+    for a in s.dir.accounts {
+        for sender in a.senders {
+            if sender.address != address { continue }
+            let text = signature_for(s.prefs, address) ?? sender.suggestion.clone()
+            s.signature.editor = scribe.new(text)
+            s.signature.address = address.clone()
+            s.signature.warning = ""
+            red_blur(mut s)
+            return
+        }
+    }
+}
+
+fn signature_done(mut s: Shell, keep: bool) {
+    if s.signature.address == "" { return }
+    if keep {
+        let _ = scribe.unmark(mut s.signature.editor)
+        let text = scribe.text(s.signature.editor)
+        if text.len() > SIGNATURE_MAX { s.signature.warning = "Shorten this signature."; return }
+        let found = false
+        for row in mut s.prefs.signatures {
+            if row.address.eq_ignore_ascii_case(s.signature.address) {
+                row.text = text.clone()
+                found = true
+                break
+            }
+        }
+        if !found {
+            if s.prefs.signatures.len() >= SIGNATURE_ROWS { s.signature.warning = "Signature list full."; return }
+            s.prefs.signatures.push(Signature { address: s.signature.address.clone(), text })
+        }
+        s.signature.changed = true
+    }
+    s.signature.address = ""
+    red_blur(mut s)
+}
+
+fn signature_block(p: Prefs, address: str) -> str {
+    let text = signature_for(p, address) ?? ""
+    if text.trim() == "" { return "" }
+    let end = text.len()
+    while end > 0 {
+        let b = text.byte(end - 1)
+        if b != ' ' && b != '\n' && b != '\r' && b != '\t' { break }
+        end -= 1
+    }
+    let footer = text[0..end]
+    "\n\n-- \n${footer}"
+}
+
+/// Replace only a suffix this composer inserted and the person has left
+/// intact. Existing drafts and edited signatures are the person's text.
+fn signature_match(mut s: Shell) {
+    if !s.draft.fresh || !s.draft.open || s.draft.body.marked.len() > 0 { return }
+    let block = signature_block(s.prefs, s.draft.from)
+    if block == s.draft.signature { return }
+    let n = s.draft.body.doc.text.len()
+    let before = s.draft.signature.len()
+    if before != 0 && !s.draft.body.doc.text.ends_with(s.draft.signature) { return }
+    let at = n - before
+    if n == 0 {
+        scribe.set_text(mut s.draft.body, block)
+        scribe.place(mut s.draft.body, 0, 0)
+    } else {
+        let start = std.num.min<u64>(s.draft.body.sel.anchor, at)
+        let end = std.num.min<u64>(s.draft.body.sel.caret, at)
+        let range = s.draft.body.sel
+        range.anchor = at
+        range.caret = n
+        if !scribe.replace(mut s.draft.body, range, block, .Separate, 0) { return }
+        scribe.place(mut s.draft.body, start, end)
+    }
+    s.draft.signature = block
+}
+
+fn signature_field(s: Shell) -> ui.Rect {
+    let w = ui.nonneg_f32(std.num.min<f32>(s.vw - 48.0, PRF_W) - 40.0)
+    let h = ui.nonneg_f32(std.num.min<f32>(s.vh - 48.0, 312.0) - 132.0)
+    ui.Rect { x: (s.vw - w) / 2.0, y: (s.vh - h) / 2.0 + 4.0, w, h }
+}
+
+fn signature_prepare(mut s: Shell, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+    if s.signature.address == "" {
+        if s.signature.editor.focused { scribe.blur(mut s.signature.editor, mut sh) }
+        return
+    }
+    let rect = signature_field(s)
+    scribe.set_font(mut s.signature.editor, PT_BODY, ui_face(ui.FACE_REGULAR), LH_BODY)
+    scribe.set_placeholder(mut s.signature.editor, "Your signature")
+    scribe.layout(mut s.signature.editor, mut sh, rect.x, rect.y, rect.w, rect.h)
+    if !s.signature.editor.focused { scribe.focus(mut s.signature.editor, mut sh) }
+}
+
+fn signature_draw(s: Shell, mut v: ui.slab.View<Act>) {
+    let k = s.look()
+    let box = signature_field(s)
+    let layer = sheet_layer(mut v, "signature", k)
+    let pos = v.col("center", .Fill, .Fill, 0.0)
+    v.pad(insets(box.x - 20.0, box.y - 70.0, box.x - 20.0, 0.0))
+    let sheet = v.col("sheet", .Fill, .Fixed(box.h + 132.0), 0.0)
+    v.style(sheet_style(k))
+    v.pad(ui.slab.Insets.all(20.0))
+    v.describe_dialog()
+    v.describe(0, "Edit signature")
+    line(mut v, "title", "Signature", .Fill, 24.0, font(17.0, ui.FACE_SEMIBOLD), k.text)
+    line(mut v, "address", s.signature.address, .Fill, 18.0, font(PT_META, ui.FACE_REGULAR), k.muted)
+    v.spacer("gap", .Fill, .Fixed(8.0))
+    scribe.draw(mut v, s.signature.editor, box.w, k.dark, true)
+    v.spacer("bottom", .Fill, .Fixed(12.0))
+    let actions = v.aligned("actions", .Fill, .Fixed(30.0), 8.0, .Center)
+    line(mut v, "warning", s.signature.warning, .Fill, LH_CONTROL, font(PT_META, ui.FACE_REGULAR), k.bad)
+    let _ = key_button(mut v, "cancel", "Cancel", 30.0, s, .SignatureDone { keep: false })
+    let _ = key_button(mut v, "save", "Save", 30.0, s, .SignatureDone { keep: true })
+    v.end(move actions)
+    v.end(move sheet)
+    v.end(move pos)
+    v.end(move layer)
+}

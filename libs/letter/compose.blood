@@ -1,0 +1,495 @@
+/// Turn a Mail into a transport envelope and a deterministic RFC 5322 message. Bcc belongs
+/// only to the envelope, including when an original message is attached to a new one.
+namespace letter
+
+/// Keep the first spelling of each valid envelope mailbox, even in a partially typed list.
+fn compose_collect(value: str, mut out: Vec<str>) {
+    let list: Vec<Address> = []
+    let _clean = address_parse(value, 0, value.len(), mut list)
+    for item in list {
+        if !mailbox_valid(item.mailbox) { continue }
+        let seen = false
+        for existing in out {
+            if std.text.eq_ignore_ascii_case(existing, item.mailbox) {
+                seen = true
+                break
+            }
+        }
+        if !seen { out.push(item.mailbox.clone()) }
+    }
+}
+
+/// SMTP envelope recipients, in To, Cc, Bcc order, each mailbox once.
+pub fn recipients(m: Mail) -> Vec<str> {
+    let out: Vec<str> = []
+    compose_collect(m.to, mut out)
+    compose_collect(m.cc, mut out)
+    compose_collect(m.bcc, mut out)
+    out
+}
+
+/// A submission must account for the whole field, not just the mailboxes that parsed.
+fn compose_list(value: str, mut list: Vec<Address>) -> bool {
+    if value.len() == 0 { return true }
+    if has_ctl(value) || !address_parse(value, 0, value.len(), mut list) { return false }
+    for item in list {
+        if !mailbox_valid(item.mailbox) || has_ctl(item.name) { return false }
+    }
+    true
+}
+
+/// A bare Content-ID, or none. Unlike a message id it may contain UTF-8.
+fn compose_cid(cid: str) -> bool {
+    if cid.len() > 256 || has_ctl(cid) { return false }
+    for c in cid.chars() {
+        if c == ' ' || c == '<' || c == '>' || (c >= 0x80 && c <= 0xA0) || c == 0x1680
+            || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F
+            || c == 0x205F || c == 0x3000 {
+            return false
+        }
+    }
+    true
+}
+
+/// Check values before folding or trimming. `id_valid` also excludes every control byte.
+fn compose_valid(m: Mail) -> bool {
+    // A reader counts the text and the HTML among a message's parts: leave room for both.
+    if m.date_ms > MAX_DATE_MS || m.text.len() > MAX_TEXT || m.html.len() > MAX_TEXT
+        || m.attachments.len() + 2 > MAX_PARTS || m.sender.len() > 512 {
+        return false
+    }
+    if has_ctl(m.sender) || has_ctl(m.address) || has_ctl(m.subject) || !mailbox_valid(m.address) {
+        return false
+    }
+    if (m.id.len() > 0 && !id_valid(m.id)) || (m.thread.len() > 0 && !id_valid(m.thread))
+        || (m.in_reply_to.len() > 0 && !id_valid(m.in_reply_to)) {
+        return false
+    }
+    for id in m.references {
+        if id.len() > 0 && !id_valid(id) { return false }
+    }
+    for file in m.attachments {
+        if !compose_cid(file.cid) { return false }
+    }
+    true
+}
+
+/// Write one nonempty list, measuring the column from the start of its field name.
+fn compose_address_line(mut out: std.bytes.Bytes, label: str, list: Vec<Address>) {
+    if list.len() == 0 { return }
+    out.push_str(label)
+    let _end = wire_addresses(mut out, label.len(), list)
+    out.push_str("\r\n")
+}
+
+/// Form the reference chain in first-seen order, retaining the thread root and newest parents.
+fn compose_thread(mut out: std.bytes.Bytes, m: Mail) {
+    let refs: Vec<str> = []
+    if m.thread.len() > 0 && m.thread != m.id && !m.references.contains(m.thread) {
+        refs.push(m.thread.clone())
+    }
+    for id in m.references {
+        if id.len() > 0 && !refs.contains(id) { refs.push(id.clone()) }
+    }
+    let parent = m.in_reply_to.clone()
+    if parent.len() == 0 {
+        if refs.len() == 0 { return }
+        parent = refs[refs.len() - 1].clone()
+    }
+    if !refs.contains(parent) { refs.push(parent.clone()) }
+    id_trim(mut refs, MAX_IDS)
+    out.push_str("In-Reply-To: <")
+    out.push_str(parent)
+    out.push_str(">\r\nReferences:")
+    let col: u64 = 11
+    for id in refs {
+        let width = id.len() + 2
+        col = wire_space(mut out, col, width)
+        out.push_byte('<')
+        out.push_str(id)
+        out.push_byte('>')
+        col += width
+    }
+    out.push_str("\r\n")
+}
+
+/// Validate every list, including the blind copies, before emitting the visible headers.
+/// `keep_bcc` writes the Bcc field after Cc, for the copy that is kept and never for the wire.
+fn compose_headers(mut out: std.bytes.Bytes, m: Mail, keep_bcc: bool) -> bool {
+    let subject = m.subject.trim()
+    if subject.len() > MAX_SUBJECT { return false }
+    let to: Vec<Address> = []
+    let cc: Vec<Address> = []
+    let bcc: Vec<Address> = []
+    let reply: Vec<Address> = []
+    if !compose_list(m.to, mut to) || !compose_list(m.cc, mut cc) || !compose_list(m.bcc, mut bcc)
+        || !compose_list(m.reply_to, mut reply) || to.len() + cc.len() + bcc.len() > MAX_RECIPIENTS {
+        return false
+    }
+    out.push_str("From: ")
+    let _sender = wire_address(mut out, 6, m.sender, m.address)
+    out.push_str("\r\n")
+    if m.receipt {
+        out.push_str("Disposition-Notification-To: ")
+        let _receipt = wire_address(mut out, 29, "", m.address)
+        out.push_str("\r\n")
+    }
+    compose_address_line(mut out, "To: ", to)
+    compose_address_line(mut out, "Cc: ", cc)
+    if keep_bcc { compose_address_line(mut out, "Bcc: ", bcc) }
+    compose_address_line(mut out, "Reply-To: ", reply)
+    if subject.len() > 0 {
+        out.push_str("Subject: ")
+        let _subject = wire_text(mut out, 9, subject)
+        out.push_str("\r\n")
+    }
+    out.push_str("Date: ")
+    out.push_str(date_format(m.date_ms, m.offset_min))
+    out.push_str("\r\n")
+    if m.id.len() > 0 {
+        out.push_str("Message-ID: <")
+        out.push_str(m.id)
+        out.push_str(">\r\n")
+    }
+    compose_thread(mut out, m)
+    out.push_str("MIME-Version: 1.0\r\n")
+    out.len() <= MAX_RAW
+}
+
+/// A shared suffix for this message's boundaries, from what identifies the message and stays
+/// the same when it is read back and composed again: no body or file bytes are hashed.
+fn compose_suffix(m: Mail) -> str {
+    let seed = std.bytes.Bytes.new()
+    seed.push_str(m.id)
+    seed.push_byte(0)
+    seed.push_str(m.address)
+    seed.push_byte(0)
+    seed.push_str(m.to)
+    seed.push_byte(0)
+    seed.push_str(m.subject)
+    seed.push_byte(0)
+    seed.push_u64(m.date_ms)
+    seed.push_byte(0)
+    seed.push_u64(m.html.len())
+    // Names only, in the order the files are written (the HTML's resources first): an attached
+    // message's bytes change when its Bcc is scrubbed, and the same message read back and
+    // composed again must get the same boundaries.
+    let html = m.html.len() > 0
+    for file in m.attachments {
+        if compose_related(file, html) {
+            seed.push_byte(0)
+            seed.push_str(safe_name(file.name))
+        }
+    }
+    for file in m.attachments {
+        if !compose_related(file, html) {
+            seed.push_byte(1)
+            seed.push_str(safe_name(file.name))
+        }
+    }
+    let digest = std.hash.blake3(seed)
+    let suffix = std.bytes.Bytes.with_capacity(16)
+    let i: u64 = 0
+    while i < 8 {
+        suffix.push_hex(digest[i].to_u64(), 2, std.enc.Case.Lower)
+        i += 1
+    }
+    suffix.to_str() ?? ""
+}
+
+/// Emit a delimiter at a line start without adding a blank line after a terminated child.
+fn compose_delimiter(mut out: std.bytes.Bytes, boundary: str, close: bool) {
+    let n = out.len()
+    if n < 2 || out.byte(n - 2) != '\r' || out.byte(n - 1) != '\n' { out.push_str("\r\n") }
+    out.push_str("--")
+    out.push_str(boundary)
+    if close { out.push_str("--") }
+    out.push_str("\r\n")
+}
+
+/// Start a multipart and its first child. Numbers distinguish nested boundaries with one suffix.
+fn compose_open(mut out: std.bytes.Bytes, subtype: str, number: u64, suffix: str) -> str {
+    let boundary = "=_letter_${number}_${suffix}"
+    out.push_str("Content-Type: multipart/${subtype}; boundary=\"${boundary}\"\r\n\r\n")
+    compose_delimiter(mut out, boundary, false)
+    boundary
+}
+
+/// The three possible text transfer encodings.
+@derive(Copy, Eq)
+enum ComposeEncoding {
+    Seven
+    Quoted
+    Base64
+}
+
+/// Prefer short readable ASCII, then lightly escaped text. Reserve the boundary prefix even
+/// in a message that does not presently need a multipart wrapper.
+fn compose_encoding(body: [u8]) -> ComposeEncoding {
+    let seven = true
+    let escaped: u64 = 0
+    let col: u64 = 0
+    for i in 0..body.len() {
+        let b = body[i]
+        if b == 0 { return .Base64 }
+        if b == '\r' || b == '\n' {
+            col = 0
+            continue
+        }
+        col += 1
+        if col > FOLD_AT { seven = false }
+        if b > 126 || (b < 32 && b != '\t') {
+            seven = false
+            escaped += 1
+        } else if b == '=' {
+            escaped += 1
+        }
+    }
+    if seven {
+        if std.bytes.find(body, 0, body.len(), b"=_letter_") < body.len() { return .Quoted }
+        return .Seven
+    }
+    if escaped * 6 <= body.len() { return .Quoted }
+    .Base64
+}
+
+/// Convert newlines before choosing the transfer encoding, including for base64 text.
+fn compose_text(mut out: std.bytes.Bytes, subtype: str, text: str) {
+    let body = std.bytes.Bytes.with_capacity(text.len() + 2)
+    push_wire_text(mut body, text)
+    out.push_str("Content-Type: text/${subtype}; charset=utf-8\r\nContent-Transfer-Encoding: ")
+    let enc = compose_encoding(body)
+    if enc == ComposeEncoding.Seven {
+        out.push_str("7bit\r\n\r\n")
+        out.push_bytes(body)
+    } else if enc == ComposeEncoding.Quoted {
+        out.push_str("quoted-printable\r\n\r\n")
+        qp_encode(body, 0, body.len(), mut out)
+    } else {
+        out.push_str("base64\r\n\r\n")
+        b64_encode(body, 0, body.len(), 76, mut out)
+    }
+}
+
+/// Every line break must be CRLF and every physical line must fit the transport limit.
+fn compose_lines(raw: [u8]) -> bool {
+    let i: u64 = 0
+    while i < raw.len() {
+        let line = line_next(raw, i, raw.len())
+        if line.at - i > MAX_LINE || (line.at < raw.len() && line.end - line.at != 2) { return false }
+        i = line.end
+    }
+    true
+}
+
+/// How an attached message goes: as it is, in 7bit or 8bit, or not as a message at all.
+@derive(Copy, Eq)
+enum ComposeCarry {
+    Encoded
+    Seven
+    Eight
+}
+
+/// Whether an attached message can go as it is: no NUL, CRLF as its only line break, no line
+/// over the limit and nothing that reads like one of this message's boundaries. A message type
+/// takes no base64 or quoted-printable (RFC 2046 5.2), so there is no other way to carry one.
+fn compose_carry(data: [u8]) -> ComposeCarry {
+    let eight = false
+    for i in 0..data.len() {
+        if data[i] == 0 { return .Encoded }
+        if data[i] > 127 { eight = true }
+    }
+    if !compose_lines(data) || std.bytes.find(data, 0, data.len(), b"=_letter_") < data.len() {
+        return .Encoded
+    }
+    if eight { .Eight } else { .Seven }
+}
+
+/// Read a complete iCalendar METHOD line from the first 4096 bytes, never trusting a caller's
+/// unparsed Content-Type parameters.
+fn compose_method(data: [u8]) -> str {
+    let end: u64 = if data.len() > 4096 { 4096 } else { data.len() }
+    let i: u64 = 0
+    while i < end {
+        let line = line_next(data, i, end)
+        if line.at == end && end < data.len() && data[end] != '\r' && data[end] != '\n' { break }
+        let first = i + 7
+        if line.at > first && line.at <= first + 16
+            && std.bytes.eq_ignore_ascii_case(data, i, first, "METHOD:") {
+            let method = std.bytes.Bytes.new()
+            for k in first..line.at {
+                let b = data[k]
+                if !is_alpha(b) { break }
+                if b >= 'a' { method.push_byte(b - 32) } else { method.push_byte(b) }
+            }
+            if method.len() == line.at - first { return method.to_str() ?? "" }
+        }
+        i = line.end
+    }
+    ""
+}
+
+/// Write a file's two name representations and its transfer encoding. A message that goes as
+/// it is carries its name only on Content-Disposition.
+fn compose_file_headers(mut out: std.bytes.Bytes, file: Attachment, mime: str, name: str, carry: ComposeCarry) {
+    let raw = carry != ComposeCarry.Encoded
+    let start = out.len()
+    out.push_str("Content-Type: ")
+    out.push_str(mime)
+    if !raw {
+        let col = out.len() - start
+        if mime == "text/calendar" {
+            let method = compose_method(file.data)
+            if method.len() > 0 {
+                col = wire_parameter(mut out, col, "method=${method}")
+                col = wire_parameter(mut out, col, "charset=UTF-8")
+            }
+        }
+        wire_name(mut out, col, name)
+    }
+    out.push_str("\r\nContent-Transfer-Encoding: ")
+    if carry == ComposeCarry.Seven {
+        out.push_str("7bit\r\n")
+    } else if carry == ComposeCarry.Eight {
+        out.push_str("8bit\r\n")
+    } else {
+        out.push_str("base64\r\n")
+    }
+    let mark = out.len()
+    out.push_str("Content-Disposition: ")
+    if file.inline { out.push_str("inline") } else { out.push_str("attachment") }
+    let used = out.len() - mark
+    wire_filename(mut out, used, name)
+    if file.cid.len() > 0 {
+        out.push_str("\r\nContent-ID: <")
+        out.push_str(file.cid)
+        out.push_byte('>')
+    }
+    out.push_str("\r\n\r\n")
+}
+
+/// Check the expanded size before allocating the base64 output. `data` may be a scrubbed copy.
+/// A message type (`message/rfc822`, a delivery status) goes as it is when it can; one that
+/// cannot goes as a plain file, `application/octet-stream`, with its bytes kept exactly.
+fn compose_payload(mut out: std.bytes.Bytes, file: Attachment, mime: str, name: str, data: [u8]) -> bool {
+    if data.len() > MAX_RAW { return false }
+    let message = mime.starts_with("message/")
+    let carry = if message { compose_carry(data) } else { ComposeCarry.Encoded }
+    let raw = carry != ComposeCarry.Encoded
+    let kind: str = if message && !raw { "application/octet-stream" } else { mime.clone() }
+    compose_file_headers(mut out, file, kind, name, carry)
+    let size = data.len()
+    if !raw {
+        let digits = ((size + 2) / 3) * 4
+        size = digits + ((digits + 75) / 76) * 2
+    }
+    if out.len() > MAX_RAW || size > MAX_RAW - out.len() { return false }
+    if raw {
+        // The line break before a delimiter belongs to the delimiter (RFC 2046 5.1.1): one of
+        // its own after the bytes keeps a message that ends in CRLF whole.
+        out.push_bytes(data)
+        out.push_str("\r\n")
+    } else {
+        b64_encode(data, 0, data.len(), 76, mut out)
+    }
+    true
+}
+
+/// Scrub embedded mail by media type or file extension, even when it arrived as octet-stream.
+fn compose_file(mut out: std.bytes.Bytes, file: Attachment) -> bool {
+    let mime = mime_clean(file.mime)
+    let name = safe_name(file.name)
+    if mime == "message/rfc822" || mime == "message/global"
+        || std.text.ascii_lower_str(file.name.trim()).ends_with(".eml")
+        || std.text.ascii_lower_str(name).ends_with(".eml") {
+        let clean = scrub_bcc(file.data)
+        return compose_payload(mut out, file, mime, name, clean)
+    }
+    compose_payload(mut out, file, mime, name, file.data)
+}
+
+/// Only inline resources referenced by Content-ID belong with an HTML rendition.
+fn compose_related(file: Attachment, html: bool) -> bool {
+    html && file.inline && file.cid.len() > 0
+}
+
+/// Append the resources or the remaining files in source order, then close this multipart.
+fn compose_files(mut out: std.bytes.Bytes, m: Mail, boundary: str, related: bool) -> bool {
+    for file in m.attachments {
+        if compose_related(file, m.html.len() > 0) != related { continue }
+        compose_delimiter(mut out, boundary, false)
+        if !compose_file(mut out, file) { return false }
+    }
+    compose_delimiter(mut out, boundary, true)
+    true
+}
+
+/// Open only the layers the message needs: mixed around the body and files, alternative
+/// around two renditions, related around HTML and its resources.
+fn compose_body(mut out: std.bytes.Bytes, m: Mail, plain: str) -> bool {
+    let html = m.html.len() > 0
+    let resources: u64 = 0
+    for file in m.attachments {
+        if compose_related(file, html) { resources += 1 }
+    }
+    let both = html && plain.len() > 0
+    let suffix: str = ""
+    if both || m.attachments.len() > 0 { suffix = compose_suffix(m) }
+    let number: u64 = 1
+    let mixed: str = ""
+    if m.attachments.len() > resources {
+        mixed = compose_open(mut out, "mixed", number, suffix)
+        number += 1
+    }
+    let alternative: str = ""
+    if both {
+        alternative = compose_open(mut out, "alternative", number, suffix)
+        number += 1
+    }
+    if !html || both { compose_text(mut out, "plain", plain) }
+    if both { compose_delimiter(mut out, alternative, false) }
+    if html {
+        let related: str = ""
+        if resources > 0 { related = compose_open(mut out, "related", number, suffix) }
+        compose_text(mut out, "html", m.html)
+        if resources > 0 && !compose_files(mut out, m, related, true) { return false }
+    }
+    if both { compose_delimiter(mut out, alternative, true) }
+    if mixed.len() > 0 && !compose_files(mut out, m, mixed, false) { return false }
+    true
+}
+
+/// The whole message, with or without its Bcc field. Everything is checked before and after:
+/// nothing is repaired or cut to make a message fit.
+fn compose_message(m: Mail, keep_bcc: bool) -> Option<Vec<u8>> {
+    if !compose_valid(m) { return .None }
+    let out = std.bytes.Bytes.new()
+    if !compose_headers(mut out, m, keep_bcc) { return .None }
+    if m.text.len() == 0 && m.html.len() > 0 {
+        let plain = html_text(m.html)
+        if !compose_body(mut out, m, plain) { return .None }
+    } else if !compose_body(mut out, m, m.text) {
+        return .None
+    }
+    if out.len() > MAX_RAW || !compose_lines(out) { return .None }
+    .Some(out.into_vec())
+}
+
+/// RFC 5322 bytes for submission, with the caller's date and identifiers and never a Bcc field:
+/// the blind copies are only envelope recipients (`recipients`). Invalid headers, recipients
+/// and over-limit messages fail as a whole; an unfinished draft may have no recipients.
+///
+/// Every line ends in CRLF and none passes 998 bytes. The bytes are ASCII but for two things a
+/// transport has to allow: a mailbox written as UTF-8 (SMTPUTF8) and an attached message that
+/// holds 8-bit bytes, which goes as it is in `8bit` (8BITMIME).
+pub fn encode(m: Mail) -> Option<Vec<u8>> {
+    compose_message(m, false)
+}
+
+/// `encode` with the Bcc field written after Cc: the copy the sender keeps (Drafts, Sent, the
+/// local outbox) and what Gmail's send takes, which delivers to the blind copies and removes
+/// the field itself. Never hand these bytes to SMTP: `encode` gives the wire form, and so does
+/// `scrub_bcc` of these bytes, byte for byte.
+pub fn encode_with_bcc(m: Mail) -> Option<Vec<u8>> {
+    compose_message(m, true)
+}

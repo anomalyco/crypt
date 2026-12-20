@@ -1,0 +1,478 @@
+/// Deriving and claiming draft jobs (draft_remote.blood): which of an account's drafts has
+/// something for its provider, which provider draft exactly that is, and the durable claim.
+/// Nothing is queued ahead: every claim reads the drafts, their continuation links and the
+/// outbox as they stand.
+namespace post
+
+/// The longest a try that did not go may ask its work to wait: 30 days, the longest a
+/// provider's own wait is honoured for. A wait further ahead than that means the clock went
+/// back, and is over. `dj_SAVE_DUE` writes the same number.
+pub const DJ_LONGEST_WAIT_MS: u64 = 2_592_000_000
+
+/// The shortest wait after a try that did not go: long enough that the flush which could not
+/// write does not claim the same work again, short enough for the person's next one.
+pub const DJ_SHORTEST_WAIT_MS: u64 = 30_000
+
+/// One draft's record (`draft_remote`) as claims and answers read it. `id` 0: it has none yet.
+pub struct dj_Row {
+    id: i64 = 0
+    draft: str = ""
+    account: str = ""
+    state: str = "local"
+    claim: str = ""
+    uncertain: bool = false
+    attempt: i64 = 0
+    claimed_rev: i64 = 0
+    target: str = ""
+    mid: str = ""
+    marker: str = ""
+    date_ms: u64 = 0
+    saved_remote: str = ""
+    size: u64 = 0
+    hash: str = ""
+    server: str = ""
+    entry: str = ""
+    remote_ms: i64 = 0
+    other: str = ""
+    keep: bool = false
+    /// When the work may be claimed again (UTC ms); 0 when it does not wait.
+    next_ms: u64 = 0
+}
+
+pub const DJ_COLUMNS: str = "SELECT id, draft, account, state, claim, uncertain, attempt, claimed_rev, target, mid, marker,
+    date_ms, server, entry, remote_ms, other, keep, coalesce(next_ms, 0), saved_remote, saved_size, saved_hash FROM draft_remote"
+
+pub fn dj_row(st: sqlite.Stmt) -> dj_Row needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    dj_Row {
+        id: st.int(0)?,
+        draft: st.text(1)?,
+        account: st.text(2)?,
+        state: st.text(3)?,
+        claim: st.text(4)?,
+        uncertain: st.int(5)? != 0,
+        attempt: st.int(6)?,
+        claimed_rev: st.int(7)?,
+        target: st.text(8)?,
+        mid: st.text(9)?,
+        marker: st.text(10)?,
+        date_ms: st.u64(11)?,
+        server: st.text(12)?,
+        entry: st.text(13)?,
+        remote_ms: st.int(14)?,
+        other: st.text(15)?,
+        keep: st.int(16)? != 0,
+        next_ms: st.u64(17)?,
+        saved_remote: st.text(18)?, size: st.u64(19)?, hash: st.text(20)?,
+    }
+}
+
+/// The record of job `id`; None when there is none.
+pub fn dj_load(mut db: sqlite.Db, id: i64) -> Option<dj_Row> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("${DJ_COLUMNS} WHERE id = ?1")?
+    defer { let _ = try st.close() }
+    st.bind_int(1, id)?
+    if !st.step()? { return .None }
+    .Some(dj_row(st)?)
+}
+
+/// The record of a draft, or an empty one (`id` 0) that only names it.
+fn dj_of_draft(mut db: sqlite.Db, draft: str) -> dj_Row needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("${DJ_COLUMNS} WHERE draft = ?1")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, draft)?
+    if !st.step()? { return dj_Row { draft: draft.clone() } }
+    dj_row(st)?
+}
+
+/// Whether a wait for another try is over at `now_ms` (or was set across a clock step back).
+fn dj_wait_over(next_ms: u64, now_ms: u64) -> bool {
+    next_ms <= now_ms || next_ms - now_ms > DJ_LONGEST_WAIT_MS
+}
+
+/// Why the account's drafts may not go to its provider now; None when they may. ReadOnly:
+/// local or sample mail (it never reaches a server), or a provider account without the right
+/// to change its mail. Offline: a provider account that is switched off. Invalid for no such
+/// account.
+pub fn dj_bar(mut db: sqlite.Db, account: str) -> Option<FaultKind> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !account_exists(mut db, account)? { fail invalid() }
+    let rights: TransferOptions = transfer_rights(mut db, account)?
+    if !rights.remote { return .Some(FaultKind.ReadOnly) }
+    if rights.write { return .None }
+    if has_row(mut db, "SELECT 1 FROM remotes WHERE account = ?1 AND enabled = 1", [.Text(account.clone())])? {
+        return .Some(FaultKind.ReadOnly)
+    }
+    .Some(FaultKind.Offline)
+}
+
+/// Takes back what waits for the account's next flush: a "keep this one" not yet carried out
+/// (its conflict stands again) and a wait for another try. A claim already made is left to
+/// its worker. Answers how many drafts changed.
+pub fn dj_withdraw(mut db: sqlite.Db, account: str, now_ms: u64) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !account_exists(mut db, account)? { fail invalid() }
+    exec(mut db, "UPDATE draft_remote SET keep = 0, next_ms = NULL, settled_ms = ?2,
+            reason = CASE WHEN state = 'off' THEN reason ELSE '' END
+        WHERE account = ?1 AND claim = '' AND (keep = 1 OR next_ms IS NOT NULL)",
+        [.Text(account.clone()), .UInt(now_ms)])?
+    db.changes().to_u64()
+}
+
+/// Every claim a worker that is gone left in flight becomes uncertain. Answers how many.
+pub fn dj_recover(mut db: sqlite.Db, now_ms: u64) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let _ = now_ms
+    exec(mut db, "UPDATE draft_remote SET uncertain = 1 WHERE claim <> '' AND uncertain = 0", [])?
+    db.changes().to_u64()
+}
+
+/// Forgets the records of drafts that are gone with nothing standing for them (a held send
+/// that was discarded deletes its draft: `CD_LIVE`'s rule). A copy the account has of such a
+/// draft is left where it is and lists as the provider's own draft again.
+fn dj_sweep(mut db: sqlite.Db, account: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "DELETE FROM draft_remote WHERE account = ?1 AND claim = ''
+        AND NOT EXISTS (SELECT 1 FROM drafts d WHERE d.id = draft_remote.draft)
+        AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.draft = draft_remote.draft AND o.state <> 'canceled')",
+        [.Text(account.clone())])?
+}
+
+/// Where an account keeps its drafts.
+struct dj_Home {
+    /// A draft can be saved there: Gmail always, IMAP once a Drafts place is registered.
+    usable: bool = false
+    /// IMAP: that place's key and the name the server knows it by.
+    place: str = ""
+    remote: str = ""
+}
+
+fn dj_home(mut db: sqlite.Db, account: str) -> dj_Home needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if remote_kind(mut db, account)? == .Some(RemoteKind.Gmail) { return dj_Home { usable: true } }
+    let .Some(place) = place_for_role(mut db, account, PlaceRole.Drafts)? else { return dj_Home {} }
+    let remote: str = place_remote(mut db, account, place)?
+    dj_Home { usable: true, place: place.clone(), remote }
+}
+
+/// Over `drafts d LEFT JOIN draft_remote r ON r.draft = d.id`, with `?1` the account and `?2`
+/// now: the draft has something to save. It is open, nothing of it is claimed or in doubt, no
+/// wait stands, and its revision is newer than what its account has: a draft the store never
+/// asked a provider about once it holds anything (a provider draft continued here once it was
+/// edited: revision 1 or its restored successor); a saved one past `saved_rev`; a refused one past
+/// the revision that was refused. A draft whose copy changed or went elsewhere is saved only
+/// when the person kept it (ResolveDraft), one sent elsewhere never.
+const dj_SAVE_DUE: str = "d.account = ?1 AND d.state = 'open' AND coalesce(r.claim, '') = ''
+    AND (r.next_ms IS NULL OR r.next_ms <= ?2 OR r.next_ms > ?2 + 2592000000)
+    AND CASE coalesce(r.state, 'local')
+        WHEN 'local' THEN CASE
+            WHEN EXISTS (SELECT 1 FROM draft_continues k WHERE k.draft = d.id) THEN d.revision > max(1, coalesce(r.saved_rev, 0))
+            ELSE d.recipients <> '[]' OR d.cc <> '[]' OR d.bcc <> '[]'
+                OR trim(d.subject, char(32, 9, 10, 13)) <> '' OR trim(d.body, char(32, 9, 10, 13)) <> ''
+                OR EXISTS (SELECT 1 FROM draft_files f WHERE f.draft = d.id) END
+        WHEN 'saved' THEN d.revision > r.saved_rev
+        WHEN 'off' THEN d.revision > r.claimed_rev
+        WHEN 'conflict' THEN r.keep = 1
+        WHEN 'deleted' THEN r.keep = 1
+        ELSE 0 END"
+
+/// A draft with something to save, at the revision it has now.
+struct dj_Due {
+    draft: str
+    revision: i64
+}
+
+/// Share the normal due rules with a single-draft save. In particular an
+/// unanswered claim never becomes a second APPEND just because the person
+/// still has the composer open.
+pub fn draft_can_save(mut db: sqlite.Db, account: str, id: str, revision: i64, now_ms: u64) -> bool
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if id == "" || revision <= 0 || !dj_home(mut db, account)?.usable { return false }
+    let yes = find_int(mut db, "SELECT 1 FROM drafts d LEFT JOIN draft_remote r ON r.draft=d.id
+        WHERE d.id=?3 AND d.revision=?4 AND ${dj_SAVE_DUE}",
+        [.Text(account.clone()), .UInt(now_ms), .Text(id.clone()), .Int(revision)])?
+    yes is .Some(_)
+}
+
+/// The account's draft that has waited longest to be saved; None when none has anything.
+fn dj_next_save(mut db: sqlite.Db, account: str, now_ms: u64) -> Option<dj_Due> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT d.id, d.revision FROM drafts d LEFT JOIN draft_remote r ON r.draft = d.id
+        WHERE ${dj_SAVE_DUE} ORDER BY d.saved_ms, d.id LIMIT 1")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Text(account.clone()), .UInt(now_ms)])?
+    if !st.step()? { return .None }
+    .Some(dj_Due { draft: st.text(0)?, revision: st.int(1)? })
+}
+
+/// Fills in where the store's copies have the target's message: its provider key now, and for
+/// IMAP its place, that place's UIDVALIDITY and its UID. A message no pull has brought keeps
+/// `entry` as its key and names no place.
+fn dj_locate(mut db: sqlite.Db, account: str, mut target: DraftTarget) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    target.key = target.entry.clone()
+    if target.entry.len() == 0 { return }
+    let place: str = ""
+    {
+        let st = db.prepare("SELECT c.key, c.place, c.uid FROM messages m JOIN copies c ON c.rid = m.rid AND c.account = m.account
+            WHERE m.account = ?1 AND m.id = ?2
+            ORDER BY c.key = ?2 DESC,
+                EXISTS (SELECT 1 FROM places p WHERE p.account = c.account AND p.key = c.place AND p.role = 'drafts') DESC,
+                c.cid DESC LIMIT 1")?
+        defer { let _ = try st.close() }
+        bind(mut st, [.Text(account.clone()), .Text(target.entry.clone())])?
+        if !st.step()? { return }
+        target.key = st.text(0)?
+        place = st.text(1)?
+        let uid: i64 = st.int(2)?
+        target.uid = if uid > 0 { uid.to_u64().to_u32() } else { 0u32 }
+    }
+    if place.len() == 0 { return }
+    target.remote = place_remote(mut db, account, place)?
+    let validity: i64 = get_int(mut db, "SELECT validity FROM streams WHERE account = ?1 AND place = ?2",
+        [.Text(account.clone()), .Text(place.clone())])?
+    target.validity = if validity > 0 { validity.to_u64().to_u32() } else { 0u32 }
+    target.place = place
+}
+
+/// The provider draft a save of this draft may replace: the copy this store last wrote, else
+/// the provider draft it continues, else none (the save makes a first copy).
+fn dj_target_save(mut db: sqlite.Db, account: str, row: dj_Row) -> DraftTarget needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let target: DraftTarget = DraftTarget {}
+    // A copy the provider said is gone is not looked for again: a kept save makes a new one.
+    if row.state == "deleted" { return target }
+    if row.entry.len() > 0 {
+        target.server = row.server.clone()
+        target.saved_remote = row.saved_remote.clone()
+        target.size = row.size
+        target.hash = row.hash.clone()
+        target.entry = row.entry.clone()
+    } else {
+        let st = db.prepare("SELECT entry, look FROM draft_continues WHERE draft = ?1 AND account = ?2")?
+        defer { let _ = try st.close() }
+        bind(mut st, [.Text(row.draft.clone()), .Text(account.clone())])?
+        if !st.step()? { return target }
+        target.entry = st.text(0)?
+        target.look = st.text(1)?
+    }
+    if row.state == "conflict" && row.keep {
+        target.server = row.server.clone()
+        target.known = row.other.clone()
+        target.known_ms = row.remote_ms
+    }
+    dj_locate(mut db, account, mut target)?
+    target
+}
+
+/// The provider draft a retire deletes: the message its continuation link names. The
+/// provider's own id for the draft is named only while that draft holds the copy this store
+/// wrote, as far as the store knows: once it is known to hold someone else's version, or to
+/// be gone or sent, a retire can only look for the message itself, and find nothing.
+fn dj_target_retire(mut db: sqlite.Db, account: str, row: dj_Row, entry: str, look: str) -> DraftTarget needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let target: DraftTarget = DraftTarget { entry: entry.clone() }
+    if row.entry != entry {
+        target.look = look.clone()
+    } else if row.state != "conflict" && row.state != "deleted" && row.state != "sent" {
+        target.server = row.server.clone()
+        target.saved_remote = row.saved_remote.clone()
+        target.size = row.size
+        target.hash = row.hash.clone()
+    }
+    dj_locate(mut db, account, mut target)?
+    target
+}
+
+/// A draft that cannot be written as it stands (it names no address to write it from) is
+/// claimed by nobody and not looked at again until it has changed. A "keep this one" over
+/// such a draft is spent: its conflict stands.
+fn dj_set_aside(mut db: sqlite.Db, account: str, due: dj_Due, row: dj_Row, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if row.id == 0 {
+        exec(mut db, "INSERT INTO draft_remote (draft, account, state, claimed_rev, reason, settled_ms) VALUES (?1, ?2, 'off', ?3, 'noSender', ?4)",
+            [.Text(due.draft.clone()), .Text(account.clone()), .Int(due.revision), .UInt(now_ms)])?
+        return
+    }
+    exec(mut db, "UPDATE draft_remote SET state = CASE WHEN state IN ('conflict', 'deleted') THEN state ELSE 'off' END,
+            keep = 0, claimed_rev = ?2, reason = 'noSender', next_ms = NULL, settled_ms = ?3 WHERE id = ?1",
+        [.Int(row.id), .Int(due.revision), .UInt(now_ms)])?
+}
+
+/// Claims the save of one draft at the revision it has: the claim, its try number, the
+/// Message-ID and the Date it will write are kept before the job is handed out. None when the
+/// draft cannot be written and was set aside.
+fn dj_claim_save(mut db: sqlite.Db, account: str, due: dj_Due, home: dj_Home, now_ms: u64) -> Option<DraftJob> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let row: dj_Row = dj_of_draft(mut db, due.draft)?
+    let .Some(parcel) = dj_snapshot(mut db, due.draft, due.revision)? else {
+        dj_set_aside(mut db, account, due, row, now_ms)?
+        return .None
+    }
+    if row.attempt == 9223372036854775807 { fail Fault { kind: .Storage } }
+    let attempt: i64 = row.attempt + 1
+    // One Message-ID for the draft's life; the token and the Date are this try's alone. A
+    // later Date than every earlier try's keeps a pull from taking the new copy for the old.
+    let mid: str = if row.mid.len() > 0 { row.mid.clone() } else { dj_mid(due.draft, parcel.address, now_ms) }
+    let marker: str = uuid_from("draft-try:${due.draft}:${attempt}:${now_ms}")
+    let date_ms: u64 = std.num.max<u64>(now_ms / 1000 * 1000, row.date_ms + 1000)
+    let target: DraftTarget = dj_target_save(mut db, account, row)?
+    let id: i64 = row.id
+    if id == 0 {
+        exec(mut db, "INSERT INTO draft_remote (draft, account, claim, attempt, claimed_rev, claimed_ms, target, mid, marker, date_ms)
+            VALUES (?1, ?2, 'save', ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            [.Text(due.draft.clone()), .Text(account.clone()), .Int(attempt), .Int(due.revision), .UInt(now_ms),
+             .Text(target.entry.clone()), .Text(mid.clone()), .Text(marker.clone()), .UInt(date_ms)])?
+        id = db.last_insert_rowid()
+    } else {
+        // A refusal was of an earlier revision: the try of this one lifts it.
+        exec(mut db, "UPDATE draft_remote SET claim = 'save', uncertain = 0, attempt = ?2, claimed_rev = ?3, claimed_ms = ?4,
+                target = ?5, mid = ?6, marker = ?7, date_ms = ?8, reason = '', next_ms = NULL,
+                state = CASE WHEN state <> 'off' THEN state WHEN entry <> '' THEN 'saved' ELSE 'local' END
+            WHERE id = ?1 AND claim = ''",
+            [.Int(id), .Int(attempt), .Int(due.revision), .UInt(now_ms), .Text(target.entry.clone()), .Text(mid.clone()),
+             .Text(marker.clone()), .UInt(date_ms)])?
+        if db.changes() != 1 { fail stale() }
+    }
+    parcel.mid = mid.clone()
+    parcel.date_ms = date_ms
+    .Some(DraftJob {
+        id,
+        attempt,
+        account: account.clone(),
+        work: DraftWork.Save,
+        draft: due.draft.clone(),
+        revision: due.revision,
+        target,
+        drafts_place: home.place.clone(),
+        drafts_remote: home.remote.clone(),
+        mid,
+        marker,
+        content: .Some(parcel),
+    })
+}
+
+/// Whether a continued draft's provider copy can go at `now_ms`: its draft was discarded and
+/// the undo window is over, or its send was accepted (`continued_due`'s rule).
+pub fn dj_ripe(item: DraftCleanup, now_ms: u64) -> bool {
+    if item.after_op == 0 { cd_discard_due(item.due_ms, now_ms) } else { item.op_state == "accepted" }
+}
+
+/// Claims the retire of the account's first provider draft whose copy can go and that nothing
+/// holds back: a claim in flight or in doubt, or a wait for another try.
+fn dj_claim_retire(mut db: sqlite.Db, account: str, home: dj_Home, now_ms: u64) -> Option<DraftJob> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let waiting: Vec<DraftCleanup> = continued_cleanup(mut db, account)?
+    for item in waiting {
+        if !dj_ripe(item, now_ms) { continue }
+        let row: dj_Row = dj_of_draft(mut db, item.draft)?
+        if row.claim.len() > 0 || !dj_wait_over(row.next_ms, now_ms) { continue }
+        if row.attempt == 9223372036854775807 { fail Fault { kind: .Storage } }
+        let attempt: i64 = row.attempt + 1
+        let id: i64 = row.id
+        if id == 0 {
+            exec(mut db, "INSERT INTO draft_remote (draft, account, claim, attempt, claimed_ms, target) VALUES (?1, ?2, 'retire', ?3, ?4, ?5)",
+                [.Text(item.draft.clone()), .Text(account.clone()), .Int(attempt), .UInt(now_ms), .Text(item.entry.clone())])?
+            id = db.last_insert_rowid()
+        } else {
+            exec(mut db, "UPDATE draft_remote SET claim = 'retire', uncertain = 0, attempt = ?2, claimed_ms = ?3, target = ?4,
+                    reason = CASE WHEN state = 'off' THEN reason ELSE '' END, next_ms = NULL WHERE id = ?1 AND claim = ''",
+                [.Int(id), .Int(attempt), .UInt(now_ms), .Text(item.entry.clone())])?
+            if db.changes() != 1 { fail stale() }
+        }
+        let target: DraftTarget = dj_target_retire(mut db, account, row, item.entry, item.look)?
+        return .Some(DraftJob {
+            id,
+            attempt,
+            account: account.clone(),
+            work: DraftWork.Retire,
+            draft: item.draft.clone(),
+            target,
+            drafts_place: home.place.clone(),
+            drafts_remote: home.remote.clone(),
+            mid: row.mid.clone(),
+        })
+    }
+    .None
+}
+
+/// What a claim came to: a job, nothing, or why the account's drafts may not go. A refusal
+/// has withdrawn the account's waiting work, which must be kept: the caller commits, then
+/// refuses.
+pub struct dj_Taken {
+    job: Option<DraftJob> = .None
+    barred: Option<FaultKind> = .None
+}
+
+/// The account's next draft job, claimed: a save first, then a retire.
+pub fn dj_take(mut db: sqlite.Db, account: str, now_ms: u64, scope: DraftScope) -> dj_Taken needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if now_ms > 4611686018427387904 { fail invalid() }
+    let barred: Option<FaultKind> = dj_bar(mut db, account)?
+    if barred is .Some(kind) {
+        let _ = dj_withdraw(mut db, account, now_ms)?
+        return dj_Taken { barred: .Some(kind) }
+    }
+    let home: dj_Home = dj_home(mut db, account)?
+    if scope is .Save { id, revision } {
+        if !draft_can_save(mut db, account, id, revision, now_ms)? { fail stale() }
+        let due = dj_Due { draft: id.clone(), revision }
+        return dj_Taken { job: dj_claim_save(mut db, account, due, home, now_ms)? }
+    }
+    dj_sweep(mut db, account)?
+    if scope is .All && home.usable {
+        // A draft that cannot be written is set aside and the next one is looked at: every
+        // turn either claims or takes one draft out of the running.
+        while dj_next_save(mut db, account, now_ms)? is .Some(due) {
+            let made: Option<DraftJob> = dj_claim_save(mut db, account, due, home, now_ms)?
+            if made is .Some(_) { return dj_Taken { job: made } }
+        }
+    }
+    dj_Taken { job: dj_claim_retire(mut db, account, home, now_ms)? }
+}
+
+/// The account's claimed jobs, in flight and uncertain, the oldest claim first: each with the
+/// target as the store has it now, and without content.
+pub fn dj_pending(mut db: sqlite.Db, account: str, limit: u64) -> Vec<DraftJob> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !account_exists(mut db, account)? { fail invalid() }
+    let capped: u64 = std.num.min<u64>(std.num.max<u64>(limit, 1), 1000)
+    let rows: Vec<dj_Row> = []
+    {
+        let st = db.prepare("${DJ_COLUMNS} WHERE account = ?1 AND claim <> '' ORDER BY claimed_ms, id LIMIT ?2")?
+        defer { let _ = try st.close() }
+        bind(mut st, [.Text(account.clone()), .UInt(capped)])?
+        while st.step()? { rows.push(dj_row(st)?) }
+    }
+    let home: dj_Home = dj_home(mut db, account)?
+    let out: Vec<DraftJob> = []
+    for row in rows {
+        let save: bool = row.claim == "save"
+        let target: DraftTarget = if save {
+            dj_target_save(mut db, account, row)?
+        } else {
+            let look: str = find_text(mut db, "SELECT look FROM draft_continues WHERE account = ?1 AND entry = ?2",
+                [.Text(account.clone()), .Text(row.target.clone())])? ?? ""
+            dj_target_retire(mut db, account, row, row.target, look)?
+        }
+        out.push(DraftJob {
+            id: row.id,
+            attempt: row.attempt,
+            account: account.clone(),
+            work: if save { DraftWork.Save } else { DraftWork.Retire },
+            uncertain: row.uncertain,
+            draft: row.draft.clone(),
+            revision: if save { row.claimed_rev } else { 0 },
+            target,
+            drafts_place: home.place.clone(),
+            drafts_remote: home.remote.clone(),
+            mid: row.mid.clone(),
+            marker: if save { row.marker.clone() } else { "" },
+        })
+    }
+    out
+}
+
+/// Whether try `attempt` of job `id` should still go: the claim is the one the store waits on
+/// and not in doubt, the account may still change its mail, and the job's reason holds.
+pub fn dj_stands(mut db: sqlite.Db, id: i64, attempt: i64, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let .Some(row) = dj_load(mut db, id)? else { return false }
+    if attempt < 1 || attempt != row.attempt || row.claim.len() == 0 || row.uncertain { return false }
+    if !(dj_bar(mut db, row.account)? is .None) { return false }
+    if row.claim == "save" {
+        // A newer revision than the claimed one is no reason to stop: what was frozen is
+        // still the draft's, and the newer one goes with the next claim.
+        return has_row(mut db, "SELECT 1 FROM drafts WHERE id = ?1 AND account = ?2 AND state = 'open' AND revision >= ?3",
+            [.Text(row.draft.clone()), .Text(row.account.clone()), .Int(row.claimed_rev)])?
+    }
+    let waiting: Vec<DraftCleanup> = continued_cleanup(mut db, row.account)?
+    for item in waiting {
+        if item.entry == row.target && item.draft == row.draft { return dj_ripe(item, now_ms) }
+    }
+    false
+}

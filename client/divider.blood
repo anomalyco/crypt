@@ -1,0 +1,81 @@
+namespace crypt
+
+/// Resize only the visible split. A narrower window borrows space from the
+/// list without changing the saved width. Its edge always leaves the reader
+/// at least the remaining 58 percent of the tray.
+const LIST_MIN: u64 = 300
+const LIST_MAX: u64 = 480
+
+pub struct Divider {
+    active: bool = false
+    anchor: f32 = 0.0
+    start: f32 = 0.0
+    width: f32 = 0.0
+    clicked_ns: u64 = 0
+    click_y: f32 = 0.0
+}
+
+fn split_width(s: Shell, tray: f32) -> f32 {
+    let width = if s.divider.active { s.divider.width } else { s.prefs.split_width.to_f32() }
+    let most = std.num.min<f32>(LIST_MAX.to_f32(), std.f32.floor(tray * 0.42))
+    std.num.max<f32>(LIST_MIN.to_f32(), std.num.min<f32>(most, std.f32.floor(width + 0.5)))
+}
+
+fn split_hit(s: Shell, m: Metrics, x: f32, y: f32) -> bool {
+    m.split && !s.covered() && !s.folders_open && !s.away &&
+        x >= m.reader.x - 5.0 && x < m.reader.x + 4.0 &&
+        y >= m.tray.y && y < m.tray.y + m.tray.h
+}
+
+fn split_hover(s: Shell, m: Metrics) -> bool {
+    s.divider.active || split_hit(s, m, s.pointer_x, s.pointer_y)
+}
+
+/// Capture the divider before the list's press and release handlers. Only
+/// a completed drag changes preferences; Escape and focus loss cancel.
+fn split_input(mut s: Shell, mut w: ui.slab.Window<Act>, ev: ui.HostEvent) -> bool {
+    if ev.kind == ui.EV_BLUR || ev.kind == ui.EV_RESIZE || ev.kind == ui.EV_KEY {
+        let held = s.divider.active
+        s.divider = Divider {}
+        if held { w.invalidate() }
+        return held && ev.kind == ui.EV_KEY && ev.a == ui.HOST_KEY_ESCAPE
+    }
+    if ev.kind != ui.EV_DOWN && ev.kind != ui.EV_MOVE && ev.kind != ui.EV_UP { return false }
+    if !s.prefs.split && s.prefs.layout != UiKind.Classic && !s.divider.active { return false }
+    let m = metrics(s)
+    let x = ev.a.to_f32() / 16.0
+    let y = ev.b.to_f32() / 16.0
+    let hit = split_hit(s, m, x, y)
+    if ev.kind == ui.EV_DOWN {
+        let last = s.divider.clicked_ns
+        let dy = y - s.divider.click_y
+        s.divider = Divider {}
+        if !hit || !w.eph.press.is_none() { return false }
+        if last != 0 && ev.t_ns >= last && ev.t_ns - last <= 500_000_000 && dy >= -4.0 && dy <= 4.0 {
+            s.prefs.split_width = SPLIT_LIST_W
+        } else {
+            s.divider = Divider { active: true, anchor: x, start: m.list.w, width: m.list.w }
+        }
+        w.invalidate()
+        return true
+    }
+    if !s.divider.active {
+        if ev.kind == ui.EV_MOVE && hit != split_hover(s, m) { w.invalidate() }
+        return false
+    }
+    s.pointer_x = x
+    s.pointer_y = y
+    s.divider.width = s.divider.start + x - s.divider.anchor
+    if ev.kind == ui.EV_UP {
+        let width = split_width(s, m.tray.w)
+        if m.split && !s.covered() && !s.folders_open && width != s.divider.start {
+            s.prefs.split_width = width.to_u64()
+        } else if hit {
+            s.divider.clicked_ns = ev.t_ns
+            s.divider.click_y = y
+        }
+        s.divider.active = false
+    }
+    w.invalidate()
+    true
+}

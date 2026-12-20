@@ -1,0 +1,200 @@
+/// Labels and folders at a provider: what a label, an unlabel or a move of a provider
+/// account's mail comes to there, checked before anything changes, and the intents it queues.
+///
+/// A Gmail account files by label. A label goes on or comes off every copy of the message by
+/// the label's own ID, and the inbox is one more label: a move is the destination label put
+/// on, then the inbox taken off, and the second waits for the first to be answered. An IMAP
+/// account files by folder: a copy lies in one folder and leaves it only by being moved to
+/// another, so nothing is labelled there. Only a label or folder the provider itself listed
+/// (a registered place) is ever named to it. One that exists only here is not sent, and none
+/// is made there.
+namespace post
+
+/// Where a label, an unlabel or a move of a provider account's mail goes at the provider.
+pub struct wf_Dest {
+    /// Why the provider cannot do it, as a stable refusal reason; "" when it can.
+    refused: str = ""
+    /// The destination's place key: a Gmail label's ID, an IMAP folder's place key.
+    place: str = ""
+}
+
+/// One message an op changed, with its written placements before and after.
+struct wf_Item {
+    rid: i64
+    account: str
+    boxes_before: str
+    boxes_after: str
+}
+
+fn wf_no() -> wf_Dest {
+    wf_Dest { refused: "providerActionUnsupported" }
+}
+
+/// Checks `verb` ("label", "unlabel" or "move") to the mailbox `dest` against what the
+/// account's provider can do, before anything is planned; `to_inbox` says `dest` is the
+/// account's inbox. The mailbox must be filed in by exactly one of the account's places: a
+/// label or folder of the person's (role custom), or the inbox. A mailbox no place files in
+/// is a label that exists only here, and two places in one mailbox name no single
+/// destination: both are refused. An IMAP account takes a move, and a label only as the way
+/// back into its inbox.
+pub fn wf_dest(mut db: sqlite.Db, account: str, kind: RemoteKind, verb: str, dest: str, to_inbox: bool) -> wf_Dest needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if verb != "label" && verb != "unlabel" && verb != "move" { return wf_no() }
+    if kind == RemoteKind.Imap && (verb == "unlabel" || (verb == "label" && !to_inbox)) { return wf_no() }
+    let found: u64 = 0
+    let key: str = ""
+    let role: str = ""
+    {
+        let st = db.prepare("SELECT key, role FROM places WHERE account = ?1 AND mailbox = ?2 ORDER BY key LIMIT 2")?
+        defer { let _ = try st.close() }
+        bind(mut st, [.Text(account.clone()), .Text(dest.clone())])?
+        while st.step()? {
+            if found == 0 {
+                key = st.text(0)?
+                role = st.text(1)?
+            }
+            found += 1
+        }
+    }
+    let wanted: str = if to_inbox { "inbox" } else { "custom" }
+    if found != 1 || role != wanted { return wf_no() }
+    wf_Dest { place: key }
+}
+
+/// Whether a list is one no folder backs: All mail and Starred are derived from the others.
+pub fn wf_derived(role: str) -> bool {
+    role == "all" || role == "flagged"
+}
+
+/// Whether the provider holds a copy of the message. One it holds none of (a sent copy it
+/// has not shown yet) has nothing there to label or move.
+pub fn wf_has_copy(mut db: sqlite.Db, rid: i64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    has_row(mut db, "SELECT 1 FROM copies WHERE rid = ?1", [.Int(rid)])?
+}
+
+/// Whether a copy of the message is on its way into `place` by a move the provider has not
+/// answered. The message is shown there already, but its copy is not there to be taken out.
+pub fn wf_arriving(mut db: sqlite.Db, rid: i64, place: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    has_row(mut db, "SELECT 1 FROM intents WHERE rid = ?1 AND verb = 'move' AND dest = ?2 AND state IN ('queued', 'sending', 'uncertain')",
+        [.Int(rid), .Text(place.clone())])?
+}
+
+/// The mailbox ids `boxes` names that `other` does not, in order.
+fn wf_only_in(boxes: str, other: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if boxes.len() == 0 { return out }
+    for part in boxes.split("\n") {
+        if part.len() > 0 && !wi_has_box(other, part) {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+/// The scope an op was asked in; None when it names none any more.
+fn wf_scope(mut db: sqlite.Db, id: str) -> Option<Scope> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    try {
+        Option<Scope>.Some(scope_of(mut db, id)?)
+    } catch {
+        Fault { .. } => Option<Scope>.None,
+        _ => ?,
+    }
+}
+
+/// A Gmail message's label changes, for every copy of it: each label it gained is put on,
+/// then each it lost is taken off ("" names the inbox's). What is taken off waits for what
+/// was put on the same copy: were the destination refused, or gone, a move would otherwise
+/// leave the message in neither place. `moved_to` is the label a move goes to (its place
+/// key; "" for a label or an unlabel): a message that seems to carry it already is given
+/// it again before it leaves the inbox, since what is shown here may rest on a change the
+/// provider has not answered, and putting a label on twice changes nothing there.
+fn wf_note_labels(mut db: sqlite.Db, op: i64, moved_to: str, it: wf_Item, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let copies: Vec<wi_CopyPlace> = wi_copies_of(mut db, it.rid)?
+    if copies.len() == 0 { return }
+    let inbox_box: str = mailbox_id(it.account, "inbox")
+    let gained: Vec<str> = []
+    for mailbox in wf_only_in(it.boxes_after, it.boxes_before) {
+        let to: wf_Dest = wf_dest(mut db, it.account, RemoteKind.Gmail, "label", mailbox, mailbox == inbox_box)?
+        if to.refused.len() == 0 { gained.push(to.place.clone()) }
+    }
+    let lost: Vec<str> = []
+    for mailbox in wf_only_in(it.boxes_before, it.boxes_after) {
+        if mailbox == inbox_box {
+            lost.push("")
+        } else {
+            let from: wf_Dest = wf_dest(mut db, it.account, RemoteKind.Gmail, "unlabel", mailbox, false)?
+            if from.refused.len() == 0 { lost.push(from.place.clone()) }
+        }
+    }
+    if moved_to.len() > 0 && lost.len() > 0 && !gained.contains(moved_to) {
+        gained.push(moved_to.clone())
+    }
+    let alone: Option<i64> = .None
+    for cp in copies {
+        let put: Option<i64> = .None
+        for label in gained {
+            wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, alone, "inbox", label, cp.place, now_ms)?
+            put = .Some(db.last_insert_rowid())
+        }
+        for label in lost {
+            wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, put, "archive", label, cp.place, now_ms)?
+        }
+    }
+}
+
+/// An IMAP message's move: the copies `wf_move` picks for the list the op was asked in go
+/// to the destination folder, each remembering the folder it left as its way back.
+fn wf_note_move(mut db: sqlite.Db, op: i64, verb: str, dest: str, scope_id: str, it: wf_Item, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let to: wf_Dest = wf_dest(mut db, it.account, RemoteKind.Imap, verb, dest, dest == mailbox_id(it.account, "inbox"))?
+    if to.refused.len() > 0 { return }
+    let .Some(sc) = wf_scope(mut db, scope_id)? else { return }
+    let scope_box: str = if sc.unified() { mailbox_id(it.account, sc.role) } else { sc.id.clone() }
+    let mv: wf_Move = wf_move(mut db, it.account, it.rid, scope_box, wf_derived(sc.role), to.place, dest)?
+    let alone: Option<i64> = .None
+    for source in mv.sources {
+        wi_insert_intent(mut db, op, it.rid, it.account, source.cid, false, alone, "move", to.place, source.place, now_ms)?
+    }
+}
+
+/// Queues what the label, unlabel or move `op` asks of the provider, for every message of a
+/// provider account it changed. The plan that made the op (`ch_plan_thread`) has refused
+/// whatever a provider cannot do, so each change here has a place to go to.
+pub fn wf_note(mut db: sqlite.Db, op: i64, verb: str, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let dest: str = ""
+    let scope_id: str = ""
+    {
+        let st = db.prepare("SELECT dest, scope FROM ops WHERE id = ?1")?
+        defer { let _ = try st.close() }
+        st.bind_int(1, op)?
+        if !st.step()? { return }
+        dest = st.text(0)?
+        scope_id = st.text(1)?
+    }
+    let items: Vec<wf_Item> = []
+    {
+        let st = db.prepare("SELECT rid, account, boxes_before, boxes_after FROM op_items WHERE op = ?1 ORDER BY rid ASC")?
+        defer { let _ = try st.close() }
+        st.bind_int(1, op)?
+        while st.step()? {
+            items.push(wf_Item {
+                rid: st.int(0)?,
+                account: st.text(1)?,
+                boxes_before: st.text(2)?,
+                boxes_after: st.text(3)?,
+            })
+        }
+    }
+    for it in items {
+        let .Some(kind) = remote_kind(mut db, it.account)? else { continue }
+        if kind == RemoteKind.Gmail {
+            let moved_to: str = if verb == "move" {
+                let to: wf_Dest = wf_dest(mut db, it.account, kind, verb, dest, dest == mailbox_id(it.account, "inbox"))?
+                to.place.clone()
+            } else {
+                ""
+            }
+            wf_note_labels(mut db, op, moved_to, it, now_ms)?
+        } else {
+            wf_note_move(mut db, op, verb, dest, scope_id, it, now_ms)?
+        }
+    }
+}

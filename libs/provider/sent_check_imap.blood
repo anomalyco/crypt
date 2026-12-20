@@ -1,0 +1,365 @@
+/// Look for a draft copy and for candidates in Sent, always in a freshly examined mailbox.
+/// The examples start with tag A7. Each line ends in CRLF; \r\n within a line is also CRLF.
+namespace provider
+
+priv fn sentci_free(mut s: ImapSession) -> bool fails { ProviderError } {
+    if s.state() is .Closed { fail .Offline }
+    if s.busy() { return false }
+    while s.poll() is .Some(_) {
+        ()
+    }
+    true
+}
+
+priv fn sentci_wait(mut s: ImapSession) -> Option<ImapDone> fails { ProviderError } {
+    let done: Option<ImapDone> = s.poll()
+    if done is .None && !s.busy() {
+        if s.state() is .Closed { fail .Offline }
+        fail .Protocol
+    }
+    done
+}
+
+@derive(Copy, Eq)
+enum SentciCopyStage {
+    Start
+    Selecting
+    Looking
+    Done
+}
+
+/// Ask whether one UID is still in the mailbox epoch that held the draft.
+pub struct ImapSentCopy {
+    place: ImapPlace
+    uid: u32
+    stage: SentciCopyStage = .Start
+}
+
+/// Prepare the lookup for `step`. For UID 41 in Drafts, UIDVALIDITY 9:
+///
+///     C: A7 EXAMINE "Drafts"
+///     S: * 1 EXISTS
+///     S: * OK [UIDVALIDITY 9] ok
+///     S: A7 OK [READ-ONLY] done
+///     C: A8 UID FETCH 41 (UID FLAGS)
+///     S: * 1 FETCH (UID 41 FLAGS ())
+///     S: A8 OK done
+///
+/// `Draft` above. `Gone`: omit the FETCH row or give it FLAGS (\Deleted). With `* 0 EXISTS`
+/// the lookup ends at A7 with `Gone`.
+pub fn ImapSentCopy.new(place: ImapPlace, uid: u32) -> ImapSentCopy {
+    ImapSentCopy { place: place.clone(), uid }
+}
+
+/// Yield `.None` while waiting and the result once. A different or nonpersistent UIDVALIDITY
+/// fails `.InvalidCheckpoint`. The last FLAGS for this UID decides; \Draft is not required.
+///
+///     C: A7 EXAMINE "Drafts"
+///     S: * 1 EXISTS
+///     S: * OK [UIDVALIDITY 9] ok
+///     S: A7 OK [READ-ONLY] done
+///     C: A8 UID FETCH 41 (UID FLAGS)
+///     S: * 1 FETCH (UID 41 FLAGS ())
+///     S: A8 OK done
+///
+/// `Draft` above. `Gone`: `A8 OK done` alone or `* 1 FETCH (UID 41 FLAGS (\Deleted))`
+/// followed by that completion. `* 0 EXISTS` ends the lookup at A7 with `Gone`.
+pub fn ImapSentCopy.step(mut f: ImapSentCopy, mut s: ImapSession) -> Option<SentCopyState> fails { ProviderError } {
+    while true {
+        match f.stage {
+            .Start => {
+                if f.uid == 0 || f.uid == IMAP_STAR { fail .Protocol }
+                if f.place.validity == 0 { fail .InvalidCheckpoint }
+                if !sentci_free(mut s)? { return .None }
+                s.select(f.place.mailbox, true)?
+                f.stage = .Selecting
+            },
+            .Selecting => {
+                let .Some(done) = sentci_wait(mut s)? else { return .None }
+                done.check()?
+                let .Some(mailbox) = done.mailbox else { fail .Protocol }
+                if mailbox.validity != f.place.validity || mailbox.uid_not_sticky { fail .InvalidCheckpoint }
+                if mailbox.exists == 0 {
+                    f.stage = .Done
+                    return .Some(.Gone)
+                }
+                let epoch: ImapEpoch = ImapEpoch { mailbox: f.place.mailbox.clone(), validity: f.place.validity }
+                s.uid_fetch_flags(epoch, [ImapRange { lo: f.uid, hi: f.uid }], 0)?
+                f.stage = .Looking
+            },
+            .Looking => {
+                let .Some(done) = sentci_wait(mut s)? else { return .None }
+                done.check()?
+                if done.skipped > 0 { fail .Provider(ProviderFailure.reply("IMAP FETCH", "FLAGS")) }
+                let state: SentCopyState = .Gone
+                for row in done.fetched {
+                    if row.uid != .Some(f.uid) { continue }
+                    let .Some(flags) = row.flags else { fail .Protocol }
+                    state = if imap_has_flag(flags, "\\Deleted") { .Gone } else { .Draft }
+                }
+                f.stage = .Done
+                return .Some(state)
+            },
+            .Done => fail .Protocol,
+        }
+    }
+    .None
+}
+
+/// Check one copy under one deadline. The link must list `place.mailbox` as selectable.
+///
+///     C: A7 EXAMINE "Drafts"
+///     S: * 1 EXISTS
+///     S: * OK [UIDVALIDITY 9] ok
+///     S: A7 OK [READ-ONLY] done
+///     C: A8 UID FETCH 41 (UID FLAGS)
+///     S: * 1 FETCH (UID 41 FLAGS ())
+///     S: A8 OK done
+///
+/// `Draft` above. `Gone` for `* 0 EXISTS` (stop at A7), no FETCH row, or FLAGS (\Deleted).
+/// An unreadable row fails the lookup; IMAP never answers `Sent` by draft UID.
+pub fn ImapLink.sent_copy(mut l: ImapLink, place: ImapPlace, uid: u32) -> SentCopyState needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if !l.alive() { fail imapd_cause(l) }
+    if !imap_query_folder(l.folders, place.mailbox) { fail .Gone }
+    let by: u64 = wire_deadline(std.sys.Clock.now(), l.wire.total_ms)
+    let flow: ImapSentCopy = ImapSentCopy.new(place, uid)
+    loop {
+        let step: Option<SentCopyState> = try {
+            flow.step(mut l.session)?
+        } catch {
+            e => fail imapd_refine(l, e),
+        }
+        match step {
+            .Some(state) => break state,
+            .None => imapd_turn(mut l, by),
+        }
+    }
+}
+
+@derive(Copy, Eq)
+enum SentciSearchStage {
+    Start
+    Selecting
+    Searching
+    Reading
+    Done
+}
+
+/// One whole-mailbox UID SEARCH, then the first chunk of each of its newest matches.
+pub struct ImapSentSearch {
+    mailbox: str
+    key: str
+    query: ImapQuery
+    limit: u32
+    stage: SentciSearchStage = .Start
+    epoch: ImapEpoch = ImapEpoch { mailbox: "", validity: 0 }
+    /// The bounded set of matching UIDs, highest first.
+    uids: Vec<u32> = []
+    /// Index of the UID being read.
+    next: u64 = 0
+    found: SentFound = SentFound {}
+}
+
+/// Prepare a search for `step`, clamping `limit` to 1 through `SENT_CHECK_MAX`. For the bare
+/// Message-ID "id@host" and limit 1:
+///
+///     C: A7 EXAMINE "Sent"
+///     S: * 2 EXISTS
+///     S: * OK [UIDVALIDITY 9] ok
+///     S: A7 OK [READ-ONLY] done
+///     C: A8 UID SEARCH HEADER Message-ID "id@host"
+///     S: * SEARCH 7
+///     S: A8 OK done
+///     C: A9 UID FETCH 7 (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[]<0.65536>)
+///     S: * 2 FETCH (UID 7 BODY[]<0> {25}\r\nMessage-ID: <id@host>\r\n\r\n)
+///     S: A9 OK done
+///
+/// One head above. `* SEARCH` ends at A8 with none; `* SEARCH 6 7` gives the same head
+/// with `truncated`. An empty mailbox (`* 0 EXISTS`) ends at A7.
+pub fn ImapSentSearch.new(mailbox: str, key: str, query: ImapQuery, limit: u32) -> ImapSentSearch {
+    ImapSentSearch { mailbox: mailbox.clone(), key: key.clone(), query: query.clone(), limit: sentc_limit(limit) }
+}
+
+priv fn sentci_next(mut f: ImapSentSearch, mut s: ImapSession) -> Option<SentFound> fails { ProviderError } {
+    if f.next == f.uids.len() {
+        f.stage = .Done
+        return .Some(std.mem.replace(mut f.found, SentFound {}))
+    }
+    s.uid_fetch_raw(f.epoch, f.uids[f.next], 0, SENT_HEAD_BYTES)?
+    f.stage = .Reading
+    .None
+}
+
+priv fn sentci_prefix(bytes: [u8]) -> Vec<u8> {
+    let n: u64 = if bytes.len() > SENT_HEAD_BYTES { SENT_HEAD_BYTES } else { bytes.len() }
+    let head: Vec<u8> = []
+    head.push_bytes(bytes[0..n])
+    head
+}
+
+priv fn sentci_take(mut f: ImapSentSearch, done: ImapDone) fails { ProviderError } {
+    if done.skipped > 0 { fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]")) }
+    let uid: u32 = f.uids[f.next]
+    let listed: bool = false
+    for row in done.fetched {
+        if row.uid != .Some(uid) { continue }
+        listed = true
+        for body in row.bodies {
+            if body.section != "" { continue }
+            if body.origin is .Some(at) && at != 0 { continue }
+            let .Some(data) = body.data else { continue }
+            if data.len() == 0 { continue }
+            let key: str = imap_key(f.key, f.epoch.validity, uid)
+            let internal_ms: Option<i64> = imap_internal_date_ms(row.internal_date)
+            f.found.heads.push(SentHead { key, head: sentci_prefix(data), internal_ms })
+            return
+        }
+    }
+    if listed { fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]")) }
+}
+
+/// Yield `.None` while waiting and the result once. For limit 1:
+///
+///     C: A7 EXAMINE "Sent"
+///     S: * 2 EXISTS
+///     S: * OK [UIDVALIDITY 9] ok
+///     S: A7 OK [READ-ONLY] done
+///     C: A8 UID SEARCH HEADER Message-ID "id@host"
+///     S: * SEARCH 7
+///     S: A8 OK done
+///     C: A9 UID FETCH 7 (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[]<0.65536>)
+///     S: * 2 FETCH (UID 7 BODY[]<0> {25}\r\nMessage-ID: <id@host>\r\n\r\n)
+///     S: A9 OK done
+///
+/// One head above, `truncated` for `* SEARCH 6 7`. None for `* 0 EXISTS` (stop at A7),
+/// `* SEARCH` (stop at A8) or `A9 OK done` alone (gone since SEARCH). A UID returned
+/// without usable bytes fails the lookup. With more matches in budget, repeat A9 once per
+/// UID, highest first, advancing the tag.
+pub fn ImapSentSearch.step(mut f: ImapSentSearch, mut s: ImapSession) -> Option<SentFound> fails { ProviderError } {
+    while true {
+        match f.stage {
+            .Start => {
+                if f.mailbox == "" { fail .Gone }
+                if !sentci_free(mut s)? { return .None }
+                let _criteria: str = imap_search_text(f.query)?
+                s.select(f.mailbox, true)?
+                f.stage = .Selecting
+            },
+            .Selecting => {
+                let .Some(done) = sentci_wait(mut s)? else { return .None }
+                done.check()?
+                let .Some(mailbox) = done.mailbox else { fail .Protocol }
+                if mailbox.validity == 0 { fail .Protocol }
+                if mailbox.uid_not_sticky { fail .InvalidCheckpoint }
+                if mailbox.exists == 0 {
+                    f.stage = .Done
+                    return .Some(SentFound {})
+                }
+                f.epoch = ImapEpoch { mailbox: f.mailbox.clone(), validity: mailbox.validity }
+                s.uid_search_query(f.epoch, [], f.query)?
+                f.stage = .Searching
+            },
+            .Searching => {
+                let .Some(done) = sentci_wait(mut s)? else { return .None }
+                done.check()?
+                if done.skipped > 0 { fail .Provider(ProviderFailure.reply("IMAP SEARCH", "SEARCH")) }
+                let n: u64 = done.ids.len()
+                let limit: u64 = f.limit.to_u64()
+                f.found.truncated = n > limit
+                while n > 0 && f.uids.len() < limit {
+                    n -= 1
+                    f.uids.push(done.ids[n])
+                }
+                return sentci_next(mut f, mut s)?
+            },
+            .Reading => {
+                let .Some(done) = sentci_wait(mut s)? else { return .None }
+                done.check()?
+                sentci_take(mut f, done)?
+                f.next += 1
+                return sentci_next(mut f, mut s)?
+            },
+            .Done => fail .Protocol,
+        }
+    }
+    .None
+}
+
+priv fn sentci_search(mut l: ImapLink, mailbox: str, key: str, query: ImapQuery, limit: u32) -> SentFound needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if !l.alive() { fail imapd_cause(l) }
+    if !imap_query_folder(l.folders, mailbox) { fail .Gone }
+    let by: u64 = wire_deadline(std.sys.Clock.now(), l.wire.total_ms)
+    let flow: ImapSentSearch = ImapSentSearch.new(mailbox, key, query, limit)
+    loop {
+        let step: Option<SentFound> = try {
+            flow.step(mut l.session)?
+        } catch {
+            e => fail imapd_refine(l, e),
+        }
+        match move step {
+            .Some(found) => break found,
+            .None => imapd_turn(mut l, by),
+        }
+    }
+}
+
+/// Search Sent by Message-ID under one deadline. For "<id@host>" or "id@host", limit 1:
+///
+///     C: A7 EXAMINE "Sent"
+///     S: * 2 EXISTS
+///     S: * OK [UIDVALIDITY 9] ok
+///     S: A7 OK [READ-ONLY] done
+///     C: A8 UID SEARCH HEADER Message-ID "id@host"
+///     S: * SEARCH 7
+///     S: A8 OK done
+///     C: A9 UID FETCH 7 (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[]<0.65536>)
+///     S: * 2 FETCH (UID 7 BODY[]<0> {25}\r\nMessage-ID: <id@host>\r\n\r\n)
+///     S: A9 OK done
+///
+/// One candidate above, `truncated` for `* SEARCH 6 7`. None for `* 0 EXISTS` (stop at A7),
+/// `* SEARCH` (stop at A8) or no FETCH row. The caller compares the header exactly.
+pub fn ImapLink.sent_by_id(mut l: ImapLink, mailbox: str, key: str, message_id: str, limit: u32) -> SentFound needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let .Some(bare) = mail_message_id(message_id) else { fail .Protocol }
+    let query: ImapQuery = ImapQuery { message_id: bare }
+    sentci_search(mut l, mailbox, key, query, limit)?
+}
+
+priv fn sentci_sayable(query: ImapQuery) -> bool fails { ProviderError } {
+    try {
+        let _criteria: str = imap_search_text(query)?
+        true
+    } catch {
+        ProviderError.Unsupported => false,
+        ProviderError.Limit => false,
+        _ => ?,
+    }
+}
+
+/// Narrow Sent by each representable recipient and subject, and by the previous day to allow
+/// for the server's time zone. The caller compares the headers. For "Hi", ["a@b"], 86400000
+/// milliseconds and limit 1:
+///
+///     C: A7 EXAMINE "Sent"
+///     S: * 2 EXISTS
+///     S: * OK [UIDVALIDITY 9] ok
+///     S: A7 OK [READ-ONLY] done
+///     C: A8 UID SEARCH TO "a@b" SUBJECT "Hi" SINCE 1-Jan-1970
+///     S: * SEARCH 7
+///     S: A8 OK done
+///     C: A9 UID FETCH 7 (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[]<0.65536>)
+///     S: * 2 FETCH (UID 7 BODY[]<0> {24}\r\nSubject: Hi\r\nTo: a@b\r\n\r\n)
+///     S: A9 OK done
+///
+/// One candidate above, `truncated` for `* SEARCH 6 7`. None for `* 0 EXISTS` (stop at A7),
+/// `* SEARCH` (stop at A8) or no FETCH row. All commands share one deadline.
+pub fn ImapLink.sent_like(mut l: ImapLink, mailbox: str, key: str, subject: str, to: Vec<str>, after_ms: i64, limit: u32) -> SentFound needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let since: i64 = if after_ms > 86400000 { after_ms - 86400000 } else { 0 }
+    let query: ImapQuery = ImapQuery { after_ms: .Some(since) }
+    for addr in to {
+        if sentci_sayable(ImapQuery { to: [addr.clone()] })? { query.to.push(addr.clone()) }
+    }
+    if subject != "" && sentci_sayable(ImapQuery { subject: [subject.clone()] })? {
+        query.subject.push(subject.clone())
+    }
+    sentci_search(mut l, mailbox, key, query, limit)?
+}

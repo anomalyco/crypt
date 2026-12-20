@@ -1,0 +1,353 @@
+/// RFC 5322 envelope and bounded MIME walk. Only the outer message supplies the envelope;
+/// message parts stay files, and alternative bodies are selected independently in each branch.
+namespace letter
+
+/// Skip the optional UTF-8 mark, empty lines and one mbox envelope separator.
+fn parse_start(raw: [u8]) -> u64 {
+    let n = raw.len()
+    let i: u64 = 0
+    if n >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF { i = 3 }
+    while i < n && (raw[i] == '\r' || raw[i] == '\n') {
+        let line = line_next(raw, i, n)
+        i = line.end
+    }
+    if n - i >= 5 && std.bytes.eq(raw[i..i + 5], b"From ") {
+        // `From sender date` is an mbox separator; `From : a@x.example` is still the field.
+        let after = skip_wsp(raw, i + 5, n)
+        if after >= n || raw[after] != ':' {
+            let line = line_next(raw, i, n)
+            i = line.end
+        }
+    }
+    i
+}
+
+/// Cut an oversized header block back to a whole line, never between CR and LF.
+fn parse_head_end(raw: [u8], at: u64, end: u64) -> u64 {
+    if end - at <= MAX_HEAD { return end }
+    let stop = at + MAX_HEAD
+    if stop > at && raw[stop - 1] == '\r' && raw[stop] == '\n' { stop -= 1 }
+    while stop > at && raw[stop - 1] != '\r' && raw[stop - 1] != '\n' { stop -= 1 }
+    stop
+}
+
+/// Even a header too large to retain identifies a message if it contains a named field.
+fn parse_named(raw: [u8], at: u64, end: u64) -> bool {
+    let i = at
+    while i < end && raw[i] != '\r' && raw[i] != '\n' {
+        let f = field_at(raw, i, end)
+        if f.name.len() > 0 { return true }
+        i = f.next
+    }
+    false
+}
+
+/// Unfold a raw value one line at a time; leave encoded words for the header's own reader.
+fn parse_unfold(raw: [u8], value: Cut) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    let i = value.at
+    while i < value.end {
+        let line = line_next(raw, i, value.end)
+        let a = skip_wsp(raw, i, line.at)
+        let b = trim_end(raw, a, line.at)
+        if b > a {
+            if out.len() > 0 { out.push_byte(' ') }
+            charset_repair(raw, a, b, mut out)
+        }
+        i = line.end
+    }
+    out.to_str() ?? ""
+}
+
+/// The top-level fields in wire order, with repeated names kept and continuation lines joined.
+pub fn fields(raw: [u8]) -> Vec<Field> {
+    let out: Vec<Field> = []
+    let i = parse_start(raw)
+    let split = head_split(raw, i, raw.len())
+    let stop = parse_head_end(raw, i, split.at)
+    while i < stop && out.len() < 1024 {
+        let f = field_at(raw, i, stop)
+        if f.name.len() > 0 {
+            let name = text_lossy(raw, f.name.at, f.name.end)
+            out.push(Field { name, value: parse_unfold(raw, f.value) })
+        }
+        i = f.next
+    }
+    out
+}
+
+/// The first raw value of `name`, ignoring ASCII case, or empty when it is absent.
+pub fn field(list: Vec<Field>, name: str) -> str {
+    for item in list {
+        if std.text.eq_ignore_ascii_case(item.name, name) { return item.value.clone() }
+    }
+    ""
+}
+
+/// A modeled header is read from its last occurrence. Missing fields have an empty value.
+fn parse_value(raw: [u8], at: u64, end: u64, name: str) -> Cut {
+    field_last(raw, at, end, name) ?? Cut { at, end: at }
+}
+
+/// Recover every readable mailbox even if a neighbour is malformed.
+fn parse_addresses(raw: [u8], at: u64, end: u64, name: str) -> Vec<Address> {
+    let value = parse_value(raw, at, end, name)
+    let list: Vec<Address> = []
+    let _clean = address_parse(raw, value.at, value.end, mut list)
+    list
+}
+
+/// The first normalized id of a Message-ID or In-Reply-To value.
+fn parse_first_id(raw: [u8], value: Cut) -> str {
+    let ids: Vec<str> = []
+    id_list(raw, value.at, value.end, 1, mut ids)
+    if ids.len() > 0 { ids[0].clone() } else { "" }
+}
+
+/// What a From field says when it holds no mailbox that reads as one (a bounce's
+/// `Mail Delivery Subsystem <MAILER-DAEMON>`, a bare name): the text before an angle bracket,
+/// else what stands inside it, else the whole value; encoded words decoded, one pair of quotes
+/// taken off, at most 256 bytes. There is no address to answer, but the reader can still show
+/// who the message says it is from.
+fn parse_author(raw: [u8], value: Cut) -> str {
+    let said = words_decode(raw, value.at, value.end)
+    let open = said.len()
+    for i in 0..said.len() {
+        if said.byte(i) == '<' && open == said.len() { open = i }
+    }
+    let before: str = said[0..open].clone()
+    let name: str = before.trim()
+    if name.len() >= 2 && name.byte(0) == '"' && name.byte(name.len() - 1) == '"' {
+        let inner: str = name[1..name.len() - 1].clone()
+        name = inner.trim()
+    }
+    if name.len() == 0 && open < said.len() {
+        let close = said.len()
+        for i in (open + 1)..said.len() {
+            if said.byte(i) == '>' && close == said.len() { close = i }
+        }
+        let inside: str = said[open + 1..close].clone()
+        name = inside.trim()
+    }
+    if name.len() > 256 {
+        let short: str = name[0..name.floor_char_boundary(256)].clone()
+        name = short
+    }
+    name
+}
+
+/// Read the outer headers, keeping the thread root even when only the newest links fit.
+fn parse_envelope(raw: [u8], at: u64, end: u64, mut mail: Mail) {
+    let authors = parse_addresses(raw, at, end, "From")
+    if authors.len() > 0 {
+        mail.address = authors[0].mailbox.clone()
+        mail.sender = if authors[0].name.len() > 0 { authors[0].name.clone() } else { mail.address.clone() }
+    } else {
+        mail.sender = parse_author(raw, parse_value(raw, at, end, "From"))
+    }
+    mail.to = address_text(parse_addresses(raw, at, end, "To"))
+    mail.cc = address_text(parse_addresses(raw, at, end, "Cc"))
+    mail.bcc = address_text(parse_addresses(raw, at, end, "Bcc"))
+    mail.reply_to = address_text(parse_addresses(raw, at, end, "Reply-To"))
+    let subject = parse_value(raw, at, end, "Subject")
+    mail.subject = words_decode(raw, subject.at, subject.end)
+    let date = parse_value(raw, at, end, "Date")
+    if date_parse(raw, date.at, date.end) is .Some(stamp) {
+        mail.date_ms = stamp.ms
+        mail.offset_min = stamp.offset_min
+    }
+    mail.id = parse_first_id(raw, parse_value(raw, at, end, "Message-ID"))
+    let parent = parse_value(raw, at, end, "In-Reply-To")
+    mail.in_reply_to = parse_first_id(raw, parent)
+    let refs = parse_value(raw, at, end, "References")
+    id_list(raw, refs.at, refs.end, 1024, mut mail.references)
+    id_list(raw, parent.at, parent.end, 1024, mut mail.references)
+    id_trim(mut mail.references, MAX_IDS)
+    mail.thread = if mail.references.len() > 0 { mail.references[0].clone() } else { mail.id.clone() }
+}
+
+/// Only the immediate parent changes a leaf's role.
+@derive(Copy, Eq)
+enum ParseParent {
+    Ordinary
+    Related
+    Alternative
+}
+
+/// A branch's body choices and limits. Files append directly to the shared Mail in wire order,
+/// so choosing a different rendition never copies or discards a file.
+@derive(Eq, Clone)
+struct ParseAcc {
+    text: str = ""
+    html: str = ""
+    text_cut: bool = false
+    html_cut: bool = false
+    leaves: u64 = 0
+    truncated: bool = false
+}
+
+/// Append a normalized part with a single separating LF. Never keep half a character.
+fn parse_join(mut body: str, part: str) -> bool {
+    if part.len() == 0 { return true }
+    if body.len() >= MAX_TEXT { return false }
+    let room = MAX_TEXT - body.len()
+    if body.len() > 0 { room -= 1 }
+    let keep = part.floor_char_boundary(room)
+    if keep > 0 {
+        if body.len() > 0 { body.push("\n") }
+        body.push(part[0..keep])
+    }
+    keep == part.len()
+}
+
+/// Undo one transfer encoding. An unknown encoding preserves the file but marks it damaged.
+fn parse_transfer(raw: [u8], at: u64, end: u64, enc: MimeEncoding, mut out: std.bytes.Bytes) -> bool {
+    if enc == MimeEncoding.Base64 { return b64_decode(raw, at, end, mut out) }
+    if enc == MimeEncoding.Quoted { return qp_decode(raw, at, end, mut out) }
+    out.push_bytes(raw[at..end])
+    enc == MimeEncoding.Identity
+}
+
+/// Count and decode a leaf. An unnamed alternative in an unsupported format is a rendition,
+/// not a file, except for invitations that the calendar reader needs.
+fn parse_leaf(
+    raw: [u8], at: u64, end: u64, head: MimeHead, parent: ParseParent,
+    mut acc: ParseAcc, mut files: Vec<Attachment>
+) {
+    acc.leaves += 1
+    if acc.leaves > MAX_PARTS {
+        acc.truncated = true
+        return
+    }
+    let body = head.name.len() == 0 && head.disposition != MimeDisposition.Attachment
+    let plain = head.kind == "text/plain"
+    let html = head.kind == "text/html"
+    if body && !plain && !html && parent == ParseParent.Alternative
+        && head.kind != "text/calendar" && head.kind != "application/ics" {
+        return
+    }
+    if body && ((plain && acc.text_cut) || (html && acc.html_cut)) { return }
+    let bytes = std.bytes.Bytes.with_capacity(end - at)
+    let clean = parse_transfer(raw, at, end, head.encoding, mut bytes)
+    if body && (plain || html) {
+        if html {
+            let part = text_norm(charset_html(bytes, head.charset))
+            let complete = parse_join(mut acc.html, part)
+            acc.html_cut = !complete
+        } else {
+            let part = text_norm(charset_decode(bytes, head.charset))
+            let complete = parse_join(mut acc.text, part)
+            acc.text_cut = !complete
+        }
+        if acc.text_cut || acc.html_cut { acc.truncated = true }
+        return
+    }
+    let name = if head.name.len() == 0 { "unnamed part" } else { safe_name(head.name) }
+    let inline = head.disposition == MimeDisposition.Inline
+        || (parent == ParseParent.Related && head.cid.len() > 0)
+    files.push(Attachment {
+        name, mime: head.kind.clone(), data: bytes.into_vec(), cid: head.cid.clone(), inline, damaged: !clean
+    })
+}
+
+/// Select the last nonempty rendition of each kind and carry the walk's limits forward.
+fn parse_select(mut acc: ParseAcc, child: ParseAcc) {
+    if child.text.len() > 0 {
+        acc.text = child.text.clone()
+        acc.text_cut = child.text_cut
+    }
+    if child.html.len() > 0 {
+        acc.html = child.html.clone()
+        acc.html_cut = child.html_cut
+    }
+    acc.leaves = child.leaves
+    if child.truncated { acc.truncated = true }
+}
+
+/// Add an alternative's chosen renditions after what the message already holds, so text that
+/// stands before or after the alternative (a list footer, a second body part) is kept.
+fn parse_keep(mut acc: ParseAcc, best: ParseAcc) {
+    if !acc.text_cut {
+        let complete = parse_join(mut acc.text, best.text)
+        if !complete || best.text_cut { acc.text_cut = true }
+    }
+    if !acc.html_cut {
+        let complete = parse_join(mut acc.html, best.html)
+        if !complete || best.html_cut { acc.html_cut = true }
+    }
+    acc.leaves = best.leaves
+    if best.truncated || acc.text_cut || acc.html_cut { acc.truncated = true }
+}
+
+/// Walk one entity. A broken multipart with no delimiter is readable as its raw plain body.
+fn parse_walk(
+    raw: [u8], at: u64, end: u64, depth: u64, parent: ParseParent, mut acc: ParseAcc, mut mail: Mail
+) {
+    let split = head_split(raw, at, end)
+    let stop = parse_head_end(raw, at, split.at)
+    if stop < split.at { acc.truncated = true }
+    let head = mime_head(raw, at, stop)
+    if depth == 0 {
+        parse_envelope(raw, at, stop, mut mail)
+        let smime = head.kind == "application/pkcs7-mime" || head.kind == "application/x-pkcs7-mime"
+        mail.encrypted = head.kind == "multipart/encrypted" || (smime && !head.signed_data)
+    }
+    if !head.kind.starts_with("multipart/") {
+        parse_leaf(raw, split.end, end, head, parent, mut acc, mut mail.attachments)
+        return
+    }
+    if head.disposition == MimeDisposition.Attachment { return }
+    if depth >= MAX_DEPTH {
+        acc.truncated = true
+        return
+    }
+    let children: Vec<Cut> = []
+    if head.boundary.len() == 0 || !mime_parts(raw, split.end, end, head.boundary, mut children) {
+        let fallback = MimeHead { charset: head.charset.clone() }
+        parse_leaf(raw, split.end, end, fallback, parent, mut acc, mut mail.attachments)
+        return
+    }
+    let n = children.len()
+    if n > 0 && n == MAX_PARTS && mime_more(raw, children[n - 1], end, head.boundary) {
+        acc.truncated = true
+    }
+    let group = match head.kind {
+        "multipart/alternative" => ParseParent.Alternative
+        "multipart/related" => ParseParent.Related
+        _ => ParseParent.Ordinary
+    }
+    if group == ParseParent.Alternative {
+        let best = ParseAcc { leaves: acc.leaves }
+        for part in children {
+            if best.leaves > MAX_PARTS { break }
+            let child = ParseAcc { leaves: best.leaves }
+            parse_walk(raw, part.at, part.end, depth + 1, group, mut child, mut mail)
+            parse_select(mut best, child)
+        }
+        parse_keep(mut acc, best)
+        return
+    }
+    for part in children {
+        if acc.leaves > MAX_PARTS { break }
+        parse_walk(raw, part.at, part.end, depth + 1, group, mut acc, mut mail)
+    }
+}
+
+/// Decode a message or return none for an empty, oversized or headerless input.
+/// Damaged MIME keeps what was readable, with truncation and file damage reported separately.
+pub fn decode(raw: [u8]) -> Option<Mail> {
+    if raw.len() == 0 || raw.len() > MAX_RAW { return .None }
+    let at = parse_start(raw)
+    if !parse_named(raw, at, raw.len()) { return .None }
+    let mail = Mail {
+        sender: "", address: "", to: "", subject: "", date_ms: 0, id: "", thread: "",
+        text: "", html: "", attachments: []
+    }
+    let acc = ParseAcc {}
+    parse_walk(raw, at, raw.len(), 0, ParseParent.Ordinary, mut acc, mut mail)
+    mail.truncated = acc.truncated
+    mail.html = text_norm(acc.html)
+    mail.text = text_norm(acc.text)
+    if mail.text.len() == 0 && mail.html.len() > 0 { mail.text = text_norm(html_text(mail.html)) }
+    .Some(mail)
+}

@@ -1,0 +1,861 @@
+/// Time zones, property time values, durations and local display for iCalendar invitations.
+/// Places a TZID from the file's own VTIMEZONE rules first, then fixed-offset names by
+/// definition, then an undated VTIMEZONE's fallback offset, leaving unknown zones `Unplaced`
+/// rather than guessing an instant.
+namespace post
+
+/// Largest duration day offset accepted either way (covers years 1 to 9999 without overflow).
+priv const cz_MAX_DUR_DAYS: i64 = 4_000_000
+/// Largest duration second offset accepted either way.
+priv const cz_MAX_DUR_SECS: i64 = 400_000_000_000
+/// The most transitions the times of one file may make this reader work out (`cz_load`). Past
+/// it a time in a zone with rules of its own is not read. A real zone gives a handful a year;
+/// only a file built to be slow comes near.
+priv const cz_BUDGET: u64 = 500_000
+/// The most distinct offsets a zone with rules may switch between. Real zones use a few.
+priv const cz_MAX_OFFSETS: u64 = 24
+/// The most transitions within a day of a local time that are looked at for a gap.
+priv const cz_MAX_NEAR: u64 = 64
+
+/// One BYDAY token: either a plain weekday (`MO`) or an ordinal weekday (`2TU`, `-1FR`).
+@derive(Copy, Eq)
+pub enum cz_ByDay {
+    Plain { wd: i64 }
+    Nth { n: i64, wd: i64 }
+}
+
+/// An observance RRULE's UNTIL bound: seconds since 1970 (UTC when `utc`, else local).
+@derive(Copy, Eq)
+priv struct cz_Until {
+    secs: i64
+    utc: bool
+}
+
+/// How an observance's yearly RRULE picks its day within the month.
+@derive(Eq, Clone)
+priv enum cz_Day {
+    Nth { n: i64, wd: i64 }
+    MonthDay { n: i64 }
+    WeekdayIn { wd: i64, days: Vec<i64> }
+    Same
+}
+
+/// The yearly recurrence rule of one VTIMEZONE observance.
+@derive(Eq, Clone)
+priv struct cz_TzRule {
+    month: Option<i64>
+    day: cz_Day
+    until: Option<cz_Until>
+    count: Option<i64>
+}
+
+/// One parsed STANDARD or DAYLIGHT observance of a VTIMEZONE.
+@derive(Eq, Clone)
+priv struct cz_Obs {
+    daylight: bool
+    from: i64
+    to: i64
+    start: Option<cal_Civil>
+    rule: Option<cz_TzRule>
+    rdates: Vec<i64>
+}
+
+/// One parsed VTIMEZONE: its identifier, its observances, and its kept wire block for replies.
+@derive(Eq, Clone)
+priv struct cz_Zone {
+    tzid: str
+    obs: Vec<cz_Obs>
+    block: Option<str>
+    /// Each offset its dated observances change from or to, once.
+    offsets: Vec<i64>
+    /// How many transitions working out one year takes (`cz_transitions`), at least 1.
+    weight: u64
+}
+
+/// One offset transition: UTC instant of the onset, offset before, and offset after.
+@derive(Copy, Eq)
+priv struct cz_Trans {
+    utc: i64
+    from: i64
+    to: i64
+}
+
+/// How a TZID resolves: a file VTIMEZONE with dated rules, a fixed offset in seconds, or unplaced.
+@derive(Copy, Eq)
+priv enum cz_Placed {
+    Vtz { index: u64 }
+    Fixed { offset: i64 }
+    Unplaced
+}
+
+/// A parsed RFC 5545 duration split into nominal days and exact seconds, both signed.
+@derive(Copy, Eq)
+priv struct cz_Dur {
+    days: i64
+    secs: i64
+}
+
+/// The parsed VTIMEZONE definitions of one calendar file, and the work its times have taken.
+@derive(Eq, Clone)
+pub struct cal_Zones {
+    list: Vec<cz_Zone> = []
+    /// Transitions worked out so far, against `cz_BUDGET`.
+    spent: u64 = 0
+    /// The transitions last worked out, sorted: those of zone `at` around `year`.
+    trans: Vec<cz_Trans> = []
+    at: u64 = 0
+    year: i64 = 0
+    loaded: bool = false
+}
+
+/// Whether `text` ends with `Z` or `z`.
+pub fn cz_ends_z(text: str) -> bool {
+    let n: u64 = text.len()
+    if n == 0 { return false }
+    let b: u8 = text.byte(n - 1)
+    b == 'Z' || b == 'z'
+}
+
+/// `text` without any trailing `Z` or `z` characters.
+pub fn cz_strip_z(text: str) -> str {
+    let end: u64 = text.len()
+    while end > 0 {
+        let b: u8 = text.byte(end - 1)
+        if b != 'Z' && b != 'z' { break }
+        end -= 1
+    }
+    text[0..end].clone()
+}
+
+/// Parses an optional `+` or `-` followed by ASCII digits in the signed 32-bit range.
+pub fn cz_signed_int(text: str) -> Option<i64> {
+    if text.len() == 0 { return .None }
+    let b0: u8 = text.byte(0)
+    let neg: bool = b0 == '-'
+    let start: u64 = if b0 == '+' || b0 == '-' { 1 } else { 0 }
+    if start >= text.len() { return .None }
+    let acc: i64 = 0
+    for i in start..text.len() {
+        let b: u8 = text.byte(i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10 + (b - '0').to_i64()
+        if acc > 2147483648 { return .None }
+    }
+    if neg {
+        .Some(0 - acc)
+    } else if acc > 2147483647 {
+        .None
+    } else {
+        .Some(acc)
+    }
+}
+
+/// Reads a UTC offset (`+HHMM`, `-HHMM`, `+HHMMSS`, `-HHMMSS`) with hours up to 23, in seconds.
+priv fn cz_parse_offset(raw: str) -> Option<i64> {
+    let v: str = raw.trim()
+    let n: u64 = v.len()
+    if n != 5 && n != 7 { return .None }
+    let b0: u8 = v.byte(0)
+    let sign: i64 = if b0 == '+' { 1 } else if b0 == '-' { -1 } else { return .None }
+    let .Some(h) = cal_number(v, 1, 3) else { return .None }
+    let .Some(m) = cal_number(v, 3, 5) else { return .None }
+    let s: i64 = 0
+    if n == 7 {
+        let .Some(sec) = cal_number(v, 5, 7) else { return .None }
+        s = sec
+    }
+    if h > 23 || m > 59 || s > 59 { return .None }
+    .Some(sign * (h * 3600 + m * 60 + s))
+}
+
+/// Two-letter weekday code (`MO` 0 .. `SU` 6), ignoring ASCII case.
+pub fn cz_weekday_code(code: str) -> Option<i64> {
+    if code.len() != 2 { return .None }
+    let up: str = cal_upper(code)
+    match up {
+        "MO" => .Some(0),
+        "TU" => .Some(1),
+        "WE" => .Some(2),
+        "TH" => .Some(3),
+        "FR" => .Some(4),
+        "SA" => .Some(5),
+        "SU" => .Some(6),
+        _ => .None,
+    }
+}
+
+/// Parses one BYDAY item (`MO`, `2TU`, `+2TU`, `-1FR`), with nonzero ordinal up to 53.
+pub fn cz_byday(raw: str) -> Option<cz_ByDay> {
+    let s: str = raw.trim()
+    if s.len() < 2 { return .None }
+    for i in 0..s.len() {
+        if s.byte(i) >= 128 { return .None }
+    }
+    let cut: u64 = s.len() - 2
+    let tail: str = s[cut..s.len()].clone()
+    let .Some(wd) = cz_weekday_code(tail) else { return .None }
+    if cut == 0 { return .Some(.Plain { wd }) }
+    let head: str = s[0..cut].clone()
+    let .Some(ord) = cz_signed_int(head) else { return .None }
+    let mag: i64 = if ord < 0 { 0 - ord } else { ord }
+    if mag < 1 || mag > 53 { return .None }
+    .Some(.Nth { n: ord, wd })
+}
+
+/// The day of month (1..=31) of the `n`-th weekday `wd` in month `m` of year `y`.
+priv fn cz_nth_weekday(y: i64, m: i64, n: i64, wd: i64) -> Option<i64> {
+    let dim: i64 = cal_days_in_month(y, m)
+    if dim == 0 || n == 0 || n < -5 || n > 5 { return .None }
+    let n_abs: i64 = if n < 0 { 0 - n } else { n }
+    let day: i64 = if n > 0 {
+        let first: i64 = cal_weekday(cal_days_from_civil(y, m, 1))
+        1 + (wd + 7 - first) % 7 + 7 * (n_abs - 1)
+    } else {
+        let last: i64 = cal_weekday(cal_days_from_civil(y, m, dim))
+        let back: i64 = (last + 7 - wd) % 7 + 7 * (n_abs - 1)
+        if back >= dim { return .None }
+        dim - back
+    }
+    if day <= dim { .Some(day) } else { .None }
+}
+
+/// Parses a VTIMEZONE observance's yearly RRULE.
+priv fn cz_tz_rule(raw: str) -> Option<cz_TzRule> {
+    let month: Option<i64> = .None
+    let days: Option<str> = .None
+    let monthdays: Option<str> = .None
+    let until: Option<cz_Until> = .None
+    let count: Option<i64> = .None
+    let yearly: bool = false
+    let parts: Vec<str> = raw.split(";")
+    for i in 0..parts.len() {
+        let part: str = parts[i].clone()
+        let eq: u64 = cal_find_any(part, 0, '=', '=', '=')
+        if eq >= part.len() { continue }
+        let k_slice: str = part[0..eq].clone()
+        let key: str = cal_upper(k_slice.trim())
+        let val: str = part[eq + 1..part.len()].clone()
+        match key {
+            "FREQ" => { yearly = std.text.eq_ignore_ascii_case(val.trim(), "YEARLY") },
+            "BYMONTH" => {
+                let .Some(m) = cal_digits(val.trim()) else { return .None }
+                if m < 1 || m > 12 { return .None }
+                month = .Some(m)
+            },
+            "BYDAY" => { days = .Some(val) },
+            "BYMONTHDAY" => { monthdays = .Some(val) },
+            "UNTIL" => {
+                let trimmed: str = val.trim()
+                let is_utc: bool = cz_ends_z(trimmed)
+                let .Some(st) = cal_parse_civil(cz_strip_z(trimmed)) else { return .None }
+                until = .Some(cz_Until { secs: cal_secs(st.civil), utc: is_utc })
+            },
+            "COUNT" => {
+                let .Some(c) = cal_digits(val.trim()) else { return .None }
+                count = .Some(c)
+            },
+            _ => (),
+        }
+    }
+    if !yearly { return .None }
+    let day: cz_Day = match days {
+        .Some(d_text) => match monthdays {
+            .None => {
+                let .Some(bd) = cz_byday(d_text) else { return .None }
+                match bd {
+                    .Nth { n, wd } => .Nth { n, wd },
+                    .Plain { wd: _ } => return .None,
+                }
+            },
+            .Some(md_text) => {
+                let .Some(bd) = cz_byday(d_text) else { return .None }
+                let wd: i64 = match bd {
+                    .Plain { wd: w } => w,
+                    .Nth { n: _, wd: _ } => return .None,
+                }
+                let items: Vec<str> = md_text.split(",")
+                let lim: u64 = std.num.min<u64>(items.len(), 31)
+                let nums: Vec<i64> = []
+                for j in 0..lim {
+                    if cal_digits(items[j].trim()) is .Some(num) {
+                        nums.push(num)
+                    }
+                }
+                .WeekdayIn { wd, days: nums }
+            },
+        },
+        .None => match monthdays {
+            .Some(md_text) => {
+                let .Some(n) = cz_signed_int(md_text.trim()) else { return .None }
+                let mag: i64 = if n < 0 { 0 - n } else { n }
+                if mag < 1 || mag > 31 { return .None }
+                .MonthDay { n }
+            },
+            .None => .Same,
+        },
+    }
+    .Some(cz_TzRule { month, day, until, count })
+}
+
+/// First property in `props` with uppercase `name`.
+priv fn cz_first_prop(props: Vec<cal_Prop>, name: str) -> Option<cal_Prop> {
+    for p in props {
+        if p.name == name { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// Builds one parsed `cz_Zone` from a raw VTIMEZONE component.
+priv fn cz_zone_from_raw(raw_zone: cal_RawZone) -> cz_Zone {
+    let block: Option<str> = cal_zone_block(raw_zone)
+    let obs_out: Vec<cz_Obs> = []
+    let rdates_count: u64 = 0
+    let obs_lim: u64 = std.num.min<u64>(raw_zone.obs.len(), cal_MAX_OBSERVANCES)
+    for i in 0..obs_lim {
+        let .Some(to_prop) = cz_first_prop(raw_zone.obs[i].props, "TZOFFSETTO") else { continue }
+        let .Some(to_off) = cz_parse_offset(to_prop.value) else { continue }
+        let from_off: i64 = match cz_first_prop(raw_zone.obs[i].props, "TZOFFSETFROM") {
+            .Some(fp) => cz_parse_offset(fp.value) ?? to_off,
+            .None => to_off,
+        }
+        let start: Option<cal_Civil> = match cz_first_prop(raw_zone.obs[i].props, "DTSTART") {
+            .Some(sp) => match cal_parse_civil(cz_strip_z(sp.value.trim())) {
+                .Some(st) => .Some(st.civil),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let list: Vec<i64> = []
+        for p in raw_zone.obs[i].props {
+            if p.name != "RDATE" { continue }
+            let vals: Vec<str> = p.value.split(",")
+            for k in 0..vals.len() {
+                if rdates_count >= cal_MAX_RDATES { break }
+                if cal_parse_civil(cz_strip_z(vals[k].trim())) is .Some(st) {
+                    list.push(cal_secs(st.civil))
+                    rdates_count += 1
+                }
+            }
+        }
+        let rule: Option<cz_TzRule> = match cz_first_prop(raw_zone.obs[i].props, "RRULE") {
+            .Some(rp) => cz_tz_rule(rp.value),
+            .None => .None,
+        }
+        obs_out.push(cz_Obs {
+            daylight: raw_zone.obs[i].daylight,
+            from: from_off,
+            to: to_off,
+            start,
+            rule,
+            rdates: list,
+        })
+    }
+    let offsets: Vec<i64> = []
+    let weight: u64 = 0
+    for o in obs_out {
+        if o.start is .None { continue }
+        if !offsets.contains(o.from) { offsets.push(o.from) }
+        if !offsets.contains(o.to) { offsets.push(o.to) }
+        weight += 1 + o.rdates.len()
+        if !(o.rule is .None) { weight += 3 }
+        if offsets.len() > cz_MAX_OFFSETS { break }
+    }
+    // No real zone switches between this many offsets: such a one places nothing here.
+    if offsets.len() > cz_MAX_OFFSETS {
+        return cz_Zone { tzid: raw_zone.tzid.clone(), obs: [], block, offsets: [], weight: 1 }
+    }
+    cz_Zone { tzid: raw_zone.tzid.clone(), obs: obs_out, block, offsets, weight: std.num.max<u64>(weight, 1) }
+}
+
+/// Builds the parsed VTIMEZONE table of a calendar file.
+pub fn cal_zones_new(raw: Vec<cal_RawZone>) -> cal_Zones {
+    let list: Vec<cz_Zone> = []
+    let lim: u64 = std.num.min<u64>(raw.len(), cal_MAX_ZONES)
+    for i in 0..lim {
+        list.push(cz_zone_from_raw(raw[i]))
+    }
+    cal_Zones { list }
+}
+
+/// Whether `zone` has at least one observance with a valid `DTSTART`.
+priv fn cz_has_dated_obs(zone: cz_Zone) -> bool {
+    for o in zone.obs {
+        if o.start is .Some(_) { return true }
+    }
+    false
+}
+
+/// The last STANDARD observance's `to` offset, else the last observance's `to` offset.
+priv fn cz_fallback(zone: cz_Zone) -> Option<i64> {
+    let i: u64 = zone.obs.len()
+    while i > 0 {
+        i -= 1
+        if !zone.obs[i].daylight {
+            return .Some(zone.obs[i].to)
+        }
+    }
+    if zone.obs.len() > 0 {
+        return .Some(zone.obs[zone.obs.len() - 1].to)
+    }
+    .None
+}
+
+/// Resolves the day of month for `rule` in year `y` and month `m`.
+priv fn cz_rule_day(rule: cz_TzRule, start: cal_Civil, y: i64, m: i64) -> Option<i64> {
+    let dim: i64 = cal_days_in_month(y, m)
+    match rule.day {
+        .Nth { n, wd } => cz_nth_weekday(y, m, n, wd),
+        .MonthDay { n } => {
+            let d: i64 = if n > 0 { n } else { dim + 1 + n }
+            if d >= 1 && d <= dim { .Some(d) } else { .None }
+        },
+        .WeekdayIn { wd, days } => {
+            for cand in days {
+                if cand >= 1 && cand <= dim && cal_weekday(cal_days_from_civil(y, m, cand)) == wd {
+                    return .Some(cand)
+                }
+            }
+            .None
+        },
+        .Same => {
+            if start.d >= 1 && start.d <= dim { .Some(start.d) } else { .None }
+        },
+    }
+}
+
+/// One yearly rule transition for observance `obs` in year `y`, when active.
+priv fn cz_rule_trans(
+    obs: cz_Obs,
+    start: cal_Civil,
+    start_local: i64,
+    rule: cz_TzRule,
+    y: i64,
+) -> Option<cz_Trans> {
+    if y < start.y { return .None }
+    if rule.count is .Some(cap) {
+        if y - start.y >= cap { return .None }
+    }
+    let m: i64 = rule.month ?? start.mo
+    let .Some(d) = cz_rule_day(rule, start, y, m) else { return .None }
+    let local: i64 = cal_secs(cal_Civil { y, mo: m, d, h: start.h, mi: start.mi, s: start.s })
+    if local < start_local { return .None }
+    let utc: i64 = local - obs.from
+    if rule.until is .Some(u) {
+        let check_t: i64 = if u.utc { utc } else { local }
+        if check_t > u.secs { return .None }
+    }
+    .Some(cz_Trans { utc, from: obs.from, to: obs.to })
+}
+
+/// Sorted transitions `(utc, from, to)` of `zone` around `year` (`year - 1 ..= year + 1`).
+priv fn cz_transitions(zone: cz_Zone, year: i64) -> Vec<cz_Trans> {
+    let out: Vec<cz_Trans> = []
+    for o in zone.obs {
+        let .Some(start) = o.start else { continue }
+        let start_local: i64 = cal_secs(start)
+        out.push(cz_Trans { utc: start_local - o.from, from: o.from, to: o.to })
+        for r in o.rdates {
+            out.push(cz_Trans { utc: r - o.from, from: o.from, to: o.to })
+        }
+        let .Some(rule) = o.rule else { continue }
+        for y in (year - 1)..(year + 2) {
+            if cz_rule_trans(o, start, start_local, rule, y) is .Some(tr) {
+                out.push(tr)
+            }
+        }
+    }
+    out.sort_by(|a: cz_Trans, b: cz_Trans| -> std.Ordering {
+        match a.utc.cmp(b.utc) {
+            std.Ordering.Equal => match a.from.cmp(b.from) {
+                std.Ordering.Equal => a.to.cmp(b.to),
+                o2 => o2,
+            },
+            o1 => o1,
+        }
+    })
+    out
+}
+
+/// The first index of the sorted `trans` whose transition is after `utc`; `trans.len()` when
+/// none is.
+priv fn cz_after(trans: Vec<cz_Trans>, utc: i64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = trans.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if trans[mid].utc <= utc { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Offset in effect at `utc` from a sorted transition list: what the last transition at or
+/// before it changed to, else what the first one changed from.
+priv fn cz_offset_in(trans: Vec<cz_Trans>, utc: i64) -> Option<i64> {
+    if trans.len() == 0 { return .None }
+    let next: u64 = cz_after(trans, utc)
+    if next == 0 { return .Some(trans[0].from) }
+    .Some(trans[next - 1].to)
+}
+
+/// UTC seconds of local seconds `local` by a zone's sorted transitions and its distinct
+/// `offsets`: in a spring-forward gap the offset before it, and of a time that happens twice
+/// its first occurrence (RFC 5545 3.3.5).
+priv fn cz_to_utc(trans: Vec<cz_Trans>, offsets: Vec<i64>, local: i64) -> Option<i64> {
+    if trans.len() == 0 { return .None }
+    // Offsets are under a day, so a gap that holds `local` began within a day of it.
+    let i: u64 = cz_after(trans, local - 86401)
+    let looked: u64 = 0
+    while i < trans.len() && trans[i].utc <= local + 86400 && looked < cz_MAX_NEAR {
+        let tr: cz_Trans = trans[i]
+        if tr.to > tr.from && local >= tr.utc + tr.from && local < tr.utc + tr.to {
+            return .Some(local - tr.from)
+        }
+        i += 1
+        looked += 1
+    }
+    let best: Option<i64> = .None
+    for cand in offsets {
+        if cz_offset_in(trans, local - cand) == .Some(cand) {
+            let better: bool = match best {
+                .Some(prev) => cand > prev,
+                .None => true,
+            }
+            if better { best = .Some(cand) }
+        }
+    }
+    let chosen: Option<i64> = match best {
+        .Some(off) => .Some(off),
+        .None => cz_offset_in(trans, local),
+    }
+    let .Some(off) = chosen else { return .None }
+    .Some(local - off)
+}
+
+/// Makes `zones.trans` the sorted transitions of zone `index` around `year`. False, with
+/// nothing changed, once the file's budget is spent.
+priv fn cz_load(mut zones: cal_Zones, index: u64, year: i64) -> bool {
+    if zones.loaded && zones.at == index && zones.year == year { return true }
+    let weight: u64 = zones.list[index].weight
+    if zones.spent + weight > cz_BUDGET { return false }
+    zones.spent += weight
+    zones.trans = cz_transitions(zones.list[index], year)
+    zones.at = index
+    zones.year = year
+    zones.loaded = true
+    true
+}
+
+/// Index of `name` in `zones` by exact match first, then ASCII case-insensitive match.
+priv fn cz_find_zone(zones: cal_Zones, name: str) -> Option<u64> {
+    if name.len() == 0 { return .None }
+    for i in 0..zones.list.len() {
+        if zones.list[i].tzid == name { return .Some(i) }
+    }
+    for i in 0..zones.list.len() {
+        if std.text.eq_ignore_ascii_case(zones.list[i].tzid, name) { return .Some(i) }
+    }
+    .None
+}
+
+/// Fixed offset in seconds for TZIDs defined as UTC or POSIX `Etc/GMT±N`, ignoring ASCII case.
+priv fn cz_fixed_by_def(name: str) -> Option<i64> {
+    let up: str = cal_upper(name)
+    match up {
+        "UTC" => return .Some(0),
+        "ETC/UTC" => return .Some(0),
+        "Z" => return .Some(0),
+        "GMT" => return .Some(0),
+        "ETC/GMT" => return .Some(0),
+        "UCT" => return .Some(0),
+        "ETC/UCT" => return .Some(0),
+        "ZULU" => return .Some(0),
+        "ETC/ZULU" => return .Some(0),
+        "UNIVERSAL" => return .Some(0),
+        "ETC/UNIVERSAL" => return .Some(0),
+        "GREENWICH" => return .Some(0),
+        "ETC/GREENWICH" => return .Some(0),
+        "GMT0" => return .Some(0),
+        "ETC/GMT0" => return .Some(0),
+        "GMT+0" => return .Some(0),
+        "GMT-0" => return .Some(0),
+        "ETC/GMT+0" => return .Some(0),
+        "ETC/GMT-0" => return .Some(0),
+        _ => (),
+    }
+    if up.len() >= 9 && up.starts_with("ETC/GMT+") {
+        let rest: str = up[8..up.len()].clone()
+        if rest.byte(0) == '0' { return .None }
+        let .Some(n) = cal_digits(rest) else { return .None }
+        if n >= 1 && n <= 12 { return .Some(0 - n * 3600) }
+        return .None
+    }
+    if up.len() >= 9 && up.starts_with("ETC/GMT-") {
+        let rest: str = up[8..up.len()].clone()
+        if rest.byte(0) == '0' { return .None }
+        let .Some(n) = cal_digits(rest) else { return .None }
+        if n >= 1 && n <= 14 { return .Some(n * 3600) }
+        return .None
+    }
+    .None
+}
+
+/// Places a TZID under D1: dated file VTIMEZONE, fixed-by-definition name, undated fallback, else Unplaced.
+priv fn cz_place_tzid(zones: cal_Zones, name: str) -> cz_Placed {
+    let vtz: Option<u64> = cz_find_zone(zones, name)
+    if vtz is .Some(idx) {
+        if cz_has_dated_obs(zones.list[idx]) {
+            return .Vtz { index: idx }
+        }
+    }
+    if cz_fixed_by_def(name) is .Some(off) {
+        return .Fixed { offset: off }
+    }
+    if vtz is .Some(idx) {
+        if cz_fallback(zones.list[idx]) is .Some(off) {
+            return .Fixed { offset: off }
+        }
+    }
+    .Unplaced
+}
+
+/// UTC seconds of local seconds `local` for an already-placed TZID; None once the file's
+/// budget is spent. A zone whose rules give nothing at that time reads by its standard offset.
+priv fn cz_utc_of_placed(mut zones: cal_Zones, placed: cz_Placed, local: i64) -> Option<i64> {
+    match placed {
+        .Vtz { index } => {
+            if cal_civil_of_secs(local) is .Some(c) {
+                if !cz_load(mut zones, index, c.y) { return .None }
+                if cz_to_utc(zones.trans, zones.list[index].offsets, local) is .Some(u) { return .Some(u) }
+            }
+            if cz_fallback(zones.list[index]) is .Some(off) { return .Some(local - off) }
+            .Some(local)
+        },
+        .Fixed { offset } => .Some(local - offset),
+        .Unplaced => .Some(local),
+    }
+}
+
+/// The UTC offset in seconds at UTC instant `utc` for an already-placed TZID; None once the
+/// file's budget is spent.
+priv fn cz_offset_of_placed(mut zones: cal_Zones, placed: cz_Placed, utc: i64) -> Option<i64> {
+    match placed {
+        .Vtz { index } => {
+            if cal_civil_of_secs(utc) is .Some(c) {
+                if !cz_load(mut zones, index, c.y) { return .None }
+                if cz_offset_in(zones.trans, utc) is .Some(off) { return .Some(off) }
+            }
+            .Some(cz_fallback(zones.list[index]) ?? 0)
+        },
+        .Fixed { offset } => .Some(offset),
+        .Unplaced => .Some(0),
+    }
+}
+
+/// The kept VTIMEZONE wire block for `name` (exact match, then ASCII case-insensitive), if whole.
+pub fn cal_zones_block(zones: cal_Zones, name: str) -> Option<str> {
+    let .Some(idx) = cz_find_zone(zones, name) else { return .None }
+    zones.list[idx].block.clone()
+}
+
+/// Reads one date or date-time value using `p`'s parameters (`VALUE`, `TZID`) and `zones`.
+pub fn cal_time_value(mut zones: cal_Zones, p: cal_Prop, value: str) -> Option<cal_Timed> {
+    let v: str = value.trim()
+    let is_utc: bool = cz_ends_z(v)
+    let .Some(stamp) = cal_parse_civil(cz_strip_z(v)) else { return .None }
+    let val_kind: str = cal_param(p, "VALUE").trim()
+    if std.text.eq_ignore_ascii_case(val_kind, "DATE") && !stamp.date { return .None }
+    let tzid: str = cal_truncate(cal_param(p, "TZID").trim(), 256)
+    let local: i64 = cal_secs(stamp.civil)
+    let frame: cal_Frame = cal_Frame.Floating
+    let secs: i64 = local
+    let zone_name: str = ""
+    if stamp.date {
+        frame = cal_Frame.Date
+    } else if is_utc {
+        frame = cal_Frame.Utc
+        zone_name = "UTC"
+    } else if tzid.len() > 0 {
+        let placed: cz_Placed = cz_place_tzid(zones, tzid)
+        match placed {
+            .Unplaced => { frame = cal_Frame.Unplaced },
+            _ => {
+                let .Some(utc) = cz_utc_of_placed(mut zones, placed, local) else { return .None }
+                frame = cal_Frame.Zone
+                secs = utc
+            },
+        }
+        zone_name = tzid
+    }
+    let at: cal_When = cal_When {
+        utc_ms: secs * 1000,
+        zone: zone_name,
+        wall: cal_wall(stamp.civil, stamp.date),
+        frame,
+    }
+    .Some(cal_Timed { at, civil: stamp.civil })
+}
+
+/// Reads a `DTSTART`, `DTEND` or `RECURRENCE-ID` from the first comma-separated value of `p`.
+pub fn cal_time(mut zones: cal_Zones, p: cal_Prop) -> Option<cal_Timed> {
+    let trimmed: str = p.value.trim()
+    let comma: u64 = cal_find_any(trimmed, 0, ',', ',', ',')
+    let first: str = trimmed[0..comma].clone()
+    cal_time_value(mut zones, p, first)
+}
+
+/// Parses an RFC 5545 duration (`P1D`, `PT1H30M`, `-P2W`, `P1DT12H`) with bounded components.
+priv fn cz_parse_duration(raw: str) -> Option<cz_Dur> {
+    let v: str = raw.trim()
+    if v.len() == 0 { return .None }
+    let i: u64 = 0
+    let neg: bool = false
+    let first: u8 = v.byte(0)
+    if first == '-' {
+        neg = true
+        i = 1
+    } else if first == '+' {
+        i = 1
+    }
+    if i >= v.len() { return .None }
+    let p_byte: u8 = v.byte(i)
+    if p_byte != 'P' && p_byte != 'p' { return .None }
+    i += 1
+    let days: i64 = 0
+    let secs: i64 = 0
+    let num_len: u64 = 0
+    let num_val: i64 = 0
+    let in_time: bool = false
+    let any: bool = false
+    while i < v.len() {
+        let b: u8 = v.byte(i)
+        i += 1
+        if b >= '0' && b <= '9' {
+            if num_len >= 9 { return .None }
+            num_val = num_val * 10 + (b - '0').to_i64()
+            num_len += 1
+            continue
+        }
+        let u: u8 = if b >= 'a' && b <= 'z' { b - 32 } else { b }
+        if u == 'T' && num_len == 0 && !in_time {
+            in_time = true
+            continue
+        }
+        if num_len == 0 { return .None }
+        let n: i64 = num_val
+        num_len = 0
+        num_val = 0
+        any = true
+        if !in_time && u == 'W' {
+            days += n * 7
+        } else if !in_time && u == 'D' {
+            days += n
+        } else if in_time && u == 'H' {
+            secs += n * 3600
+        } else if in_time && u == 'M' {
+            secs += n * 60
+        } else if in_time && u == 'S' {
+            secs += n
+        } else {
+            return .None
+        }
+        if days > cz_MAX_DUR_DAYS || secs > cz_MAX_DUR_SECS { return .None }
+    }
+    if !any || num_len > 0 { return .None }
+    if neg {
+        .Some(cz_Dur { days: 0 - days, secs: 0 - secs })
+    } else {
+        .Some(cz_Dur { days, secs })
+    }
+}
+
+/// Whether `c` is a real civil date-time in years 1 to 9999.
+priv fn cz_valid_civil(c: cal_Civil) -> bool {
+    if c.y < 1 || c.y > 9999 || c.mo < 1 || c.mo > 12 { return false }
+    if c.d < 1 || c.d > cal_days_in_month(c.y, c.mo) { return false }
+    c.h >= 0 && c.h <= 23 && c.mi >= 0 && c.mi <= 59 && c.s >= 0 && c.s <= 59
+}
+
+/// Adds `duration` to `start`: nominal days in `start`'s frame and zone, then exact time.
+pub fn cal_plus(mut zones: cal_Zones, start: cal_Timed, duration: str) -> Option<cal_When> {
+    if !cz_valid_civil(start.civil) { return .None }
+    let .Some(dur) = cz_parse_duration(duration) else { return .None }
+    if start.at.frame == cal_Frame.Date {
+        let base_day: cal_Civil = cal_Civil { y: start.civil.y, mo: start.civil.mo, d: start.civil.d }
+        let next_secs: i64 = cal_secs(base_day) + dur.days * 86400
+        let .Some(c) = cal_civil_of_secs(next_secs) else { return .None }
+        return .Some(cal_When {
+            utc_ms: next_secs * 1000,
+            zone: "",
+            wall: cal_wall(c, true),
+            frame: cal_Frame.Date,
+        })
+    }
+    let local: i64 = cal_secs(start.civil) + dur.days * 86400
+    if cal_civil_of_secs(local) is .None { return .None }
+    let placed: cz_Placed = if start.at.frame == cal_Frame.Zone {
+        cz_place_tzid(zones, start.at.zone)
+    } else {
+        .Unplaced
+    }
+    let base_utc: i64 = local
+    if start.at.frame == cal_Frame.Zone {
+        let .Some(placed_utc) = cz_utc_of_placed(mut zones, placed, local) else { return .None }
+        base_utc = placed_utc
+    }
+    let utc: i64 = base_utc + dur.secs
+    if cal_civil_of_secs(utc) is .None { return .None }
+    let offset: i64 = 0
+    if start.at.frame == cal_Frame.Zone {
+        let .Some(placed_offset) = cz_offset_of_placed(mut zones, placed, utc) else { return .None }
+        offset = placed_offset
+    }
+    let wall_secs: i64 = utc + offset
+    let .Some(c) = cal_civil_of_secs(wall_secs) else { return .None }
+    .Some(cal_When {
+        utc_ms: utc * 1000,
+        zone: start.at.zone.clone(),
+        wall: cal_wall(c, false),
+        frame: start.at.frame,
+    })
+}
+
+/// `a + b` when it fits in `i64`; None on overflow.
+priv fn cz_checked_add(a: i64, b: i64) -> Option<i64> {
+    if b > 0 && a > std.i64.MAX - b { return .None }
+    if b < 0 && a < std.i64.MIN - b { return .None }
+    .Some(a + b)
+}
+
+/// Cuts `wall` to at most `max_bytes` on a character boundary, optionally replacing the first `T`.
+priv fn cz_wall_display(wall: str, max_bytes: u64, replace_t: bool) -> str {
+    let cut: u64 = if wall.len() <= max_bytes { wall.len() } else { wall.floor_char_boundary(max_bytes) }
+    if !replace_t { return wall[0..cut].clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cut)
+    let replaced: bool = false
+    for i in 0..cut {
+        let b: u8 = wall.byte(i)
+        if b == 'T' && !replaced {
+            out.push_byte(' ')
+            replaced = true
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Formats `w` for display at `offset_s` seconds from UTC (`YYYY-MM-DD HH:MM`, or `YYYY-MM-DD`).
+pub fn cal_local(w: cal_When, offset_s: i64) -> str {
+    if w.frame == cal_Frame.Date {
+        return cz_wall_display(w.wall, 10, false)
+    }
+    if w.frame == cal_Frame.Utc || w.frame == cal_Frame.Zone {
+        if cz_checked_add(cal_div(w.utc_ms, 1000), offset_s) is .Some(shifted) {
+            if cal_civil_of_secs(shifted) is .Some(c) {
+                let minute: cal_Civil = cal_Civil { y: c.y, mo: c.mo, d: c.d, h: c.h, mi: c.mi, s: 0 }
+                return cz_wall_display(cal_wall(minute, false), 16, true)
+            }
+        }
+    }
+    cz_wall_display(w.wall, 16, true)
+}

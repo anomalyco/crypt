@@ -1,0 +1,199 @@
+/// The shortcut tips: an optional lesson in the keys to start with, on the person's own mail.
+/// They begin only when the person runs "Learn shortcuts" in the command menu, and end with
+/// the last lesson, with "Hide tips" on the bar, or with the same row of the menu. While they
+/// are on, one lesson at a time stands in the list's floating bar (coach_view.blood draws it).
+///
+/// No key is taken or changed. Every key sends the `Act` it always sends, and `reduce` only
+/// lets this file see each act before and after it runs (`coach_before`, `coach_after`): a
+/// press counts when it did what its key does, where the lesson is on screen. A conversation
+/// opened while practising stays unread, even when someone moves faster than the tips.
+/// As for a restored reader, missing text waits for an explicit request.
+/// `clock_tick` moves the lessons along (`coach_tick`). Nothing is kept, in the settings or
+/// anywhere else: a launch starts without the tips.
+///
+/// From the Rust app's coach.rs: the lessons' order, a later lesson's first press going past
+/// the ones between, and a finished lesson's short stay. Marking done and undoing it are not
+/// taught here, since they change mail, and nothing here starts by itself.
+namespace crypt
+
+/// The lessons: moving, opening and going back, the command menu. `Coach.lesson` is this once
+/// all are done and the closing line shows.
+pub const COACH_LESSONS: u64 = 3
+/// A finished lesson stays this long, all its keys solid, before the next comes.
+const COACH_HOLD_MS: u64 = 200
+/// The closing line stays this long from the first tick it is on screen; then the tips are off.
+const COACH_END_MS: u64 = 4000
+
+/// The tips' state (`Shell.coach`).
+pub struct Coach {
+    /// "Learn shortcuts" turned them on. They stay on while something covers the bar (a sheet,
+    /// a message being written, a conversation read in the list's place) and show again after.
+    on: bool = false
+    /// The lesson shown, from 0; `COACH_LESSONS` for the closing line.
+    lesson: u64 = 0
+    /// How many of its presses have counted, in the order it asks for them.
+    pressed: u64 = 0
+    /// Its last press has counted: nothing counts until the next lesson comes.
+    done: bool = false
+    /// The clock, in Unix milliseconds, at the first tick of what is being timed: a finished
+    /// lesson's stay, then the closing line's. 0 until that tick. `coach_tick` stamps it, never
+    /// `reduce`, whose clock may be a loop turn old.
+    since_ms: u64 = 0
+}
+
+/// `Act.Coach`: the command menu's row turns the tips on; the same row, or the bar's own key,
+/// turns them off.
+@derive(Clone)
+pub enum CoachAct { Start, Stop }
+
+/// What a lesson asks for: an `Act` that did what its key does, whichever key or control sent it.
+@derive(Copy, Eq)
+pub enum CoachPress { Down, Up, Open, Back, Commands }
+
+/// What `coach_before` keeps of the moment an `Act` was sent, for `coach_after`.
+@derive(Copy)
+pub struct CoachWas {
+    /// The act is one a lesson can ask for, sent where it can count.
+    watch: bool = false
+    press: CoachPress = CoachPress.Down
+    /// The reader's epoch then: a conversation the act opens has another.
+    epoch: u64 = 0
+    /// A conversation was open then.
+    reading: bool = false
+}
+
+/// The presses a lesson asks for, in order; none past the last lesson.
+pub fn coach_presses(lesson: u64) -> Vec<CoachPress> {
+    if lesson == 0 {
+        let keys: Vec<CoachPress> = [CoachPress.Down, CoachPress.Up]
+        return keys
+    }
+    if lesson == 1 {
+        let keys: Vec<CoachPress> = [CoachPress.Open, CoachPress.Back]
+        return keys
+    }
+    if lesson == 2 {
+        let keys: Vec<CoachPress> = [CoachPress.Commands]
+        return keys
+    }
+    let none: Vec<CoachPress> = []
+    none
+}
+
+/// Whether the lesson is on screen: the floating bar shows (inbox_dock.blood `dock_show`) and
+/// is not given over to the picked conversations' actions.
+pub fn coach_seen(s: Shell) -> bool {
+    dock_show(s, metrics(s)) && !s.picking()
+}
+
+/// Whether "Learn shortcuts" is offered: the tips are off, the bar has a place in the list
+/// under the command menu that asks (`dock_room`), nothing else would hold that place
+/// (Settings, picked conversations, search, a list that failed), and there is a conversation
+/// to practise on.
+pub fn coach_can_start(s: Shell) -> bool {
+    if s.coach.on || s.prefs_open || s.picking() || s.search.open || s.list.fault != "" { return false }
+    if !dock_room(s, metrics(s)) { return false }
+    for row in s.rows {
+        if row.kind == RowKind.Thread { return true }
+    }
+    false
+}
+
+/// The press an act would be, if it does what its key does.
+fn coach_press_of(act: Act) -> Option<CoachPress> {
+    match act {
+        .CursorDown => .Some(CoachPress.Down)
+        .CursorUp => .Some(CoachPress.Up)
+        .Open | .OpenRow { .. } => .Some(CoachPress.Open)
+        .Back => .Some(CoachPress.Back)
+        .PaletteOpen => .Some(CoachPress.Commands)
+        _ => .None
+    }
+}
+
+/// Before an `Act` runs (`reduce`): whether it is a press a lesson can ask for, sent where it
+/// counts. Going back counts from the conversation it leaves, since in Zen the bar is not on
+/// screen while one is read; every other press counts only while the lesson is on screen.
+/// During a finished lesson's short hold the next lesson can already take a key.
+pub fn coach_before(s: Shell, act: Act) -> CoachWas {
+    if !s.coach.on || s.coach.lesson >= COACH_LESSONS { return CoachWas {} }
+    let .Some(press) = coach_press_of(act) else { return CoachWas {} }
+    let watch = if press == CoachPress.Back { s.reader.open } else { coach_seen(s) }
+    if !watch { return CoachWas {} }
+    CoachWas { watch, press, epoch: s.reader.epoch, reading: s.reader.open }
+}
+
+/// Counts `press` when it is the next one the lesson asks for. When it is a later lesson's
+/// first press, the person is past this lesson and the ones between: that lesson shows, its
+/// first key done (the Rust app's `Coach::saw`). A lesson's last press begins its stay.
+fn coach_saw(mut c: Coach, press: CoachPress) {
+    let first = c.lesson
+    for lesson in first..COACH_LESSONS {
+        let keys = coach_presses(lesson)
+        let at: u64 = if lesson == first { c.pressed } else { 0 }
+        if at >= keys.len() || keys[at] != press { continue }
+        c.lesson = lesson
+        c.pressed = at + 1
+        c.done = c.pressed == keys.len()
+        c.since_ms = 0
+        return
+    }
+}
+
+/// After the `Act` has run (`reduce`): the press counts if it did what its key does. A step
+/// counts whether or not the cursor moved (the first one only shows it); opening counts when a
+/// conversation opened; going back when the one that was open closed; the command menu when it
+/// is up.
+pub fn coach_after(mut s: Shell, was: CoachWas) {
+    if !was.watch { return }
+    let opened = s.reader.open && s.reader.epoch != was.epoch
+    if was.press == CoachPress.Open && !opened { return }
+    if was.press == CoachPress.Back && (!was.reading || s.reader.open) { return }
+    if was.press == CoachPress.Commands && (!s.palette.open || s.palette.mode != PaletteMode.Commands) { return }
+    coach_saw(mut s.coach, was.press)
+    // Stepping through mail in split view can open more than the key we asked for.
+    // Treat every such open as a restored reader until practice ends.
+    if opened { s.reader.restored = true }
+}
+
+/// The clock (`clock_tick`). A finished lesson stays `COACH_HOLD_MS` from the first tick after
+/// its last press, then the next comes. The closing line stays `COACH_END_MS` from the first
+/// tick it is on screen (the command menu its last key opened may still cover it), then the
+/// tips are off. True when what the bar shows changed.
+pub fn coach_tick(mut s: Shell, now_ms: u64) -> bool {
+    if !s.coach.on { return false }
+    if !s.coach.done && s.coach.lesson < COACH_LESSONS { return false }
+    if s.coach.since_ms == 0 {
+        if s.coach.done || coach_seen(s) { s.coach.since_ms = now_ms }
+        return false
+    }
+    if s.coach.done {
+        if now_ms < s.coach.since_ms + COACH_HOLD_MS { return false }
+        s.coach = Coach { on: true, lesson: s.coach.lesson + 1 }
+    } else {
+        if now_ms < s.coach.since_ms + COACH_END_MS { return false }
+        s.coach = Coach {}
+    }
+    true
+}
+
+/// `Act.Coach`. Turning the tips on or off changes nothing else: not the cursor, the list,
+/// what is read, or what has the keys.
+pub fn coach_reduce(mut s: Shell, act: CoachAct) {
+    match act {
+        .Start => { if coach_can_start(s) { s.coach = Coach { on: true } } }
+        .Stop => { s.coach = Coach {} }
+    }
+}
+
+/// The command menu's row (palette.blood `pal_commands`): "Learn shortcuts" where a lesson can
+/// stand, and the way out in its place while the tips are on.
+pub fn coach_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.coach.on {
+        pal_offer(mut table, mut hits, query, "Hide shortcut tips", "", "",
+            "learn tutorial keyboard keys stop end", Act.Coach { act: CoachAct.Stop })
+    } else if coach_can_start(s) {
+        pal_offer(mut table, mut hits, query, "Learn shortcuts", "", "",
+            "tutorial keyboard keys tips coach tour", Act.Coach { act: CoachAct.Start })
+    }
+}

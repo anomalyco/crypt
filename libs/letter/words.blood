@@ -1,0 +1,157 @@
+/// Unstructured header decoding: folding line breaks dropped, RFC 2047 encoded words found
+/// anywhere, adjacent words merged, raw 8-bit bytes repaired as Windows-1252, and controls
+/// folded to spaces.
+namespace letter
+
+/// One decoded RFC 2047 word inside the unfolded header buffer, with its charset slice and its
+/// decoded byte range inside the shared payload buffer.
+@derive(Copy, Eq)
+struct WordsSpan {
+    at: u64
+    end: u64
+    cs_at: u64
+    cs_end: u64
+    pay_at: u64
+    pay_end: u64
+}
+
+/// How far past its payload's start an encoded word's closing `?=` is looked for. RFC 2047 keeps
+/// a word to 75 bytes; mail in the wild writes whole subjects as one.
+pub const WORDS_REACH: u64 = 8192
+
+/// Whether `b` may stand in an RFC 2047 charset token (including an RFC 2231 `*language` tail).
+fn words_cs_byte(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == '-' || b == '_' || b == '.' || b == '*' || b == ':'
+}
+
+/// Whether every byte in `src[at..end]` is horizontal white space (`is_wsp`).
+fn words_all_wsp(src: [u8], at: u64, end: u64) -> bool {
+    for i in at..end {
+        if !is_wsp(src[i]) { return false }
+    }
+    true
+}
+
+/// Whether `src[a_at..a_end]` and `src[b_at..b_end]` name the same charset ignoring ASCII case.
+fn words_same_cs(src: [u8], a_at: u64, a_end: u64, b_at: u64, b_end: u64) -> bool {
+    if a_end < a_at || b_end < b_at { return false }
+    let len = a_end - a_at
+    if b_end - b_at != len { return false }
+    for k in 0..len {
+        if lower(src[a_at + k]) != lower(src[b_at + k]) { return false }
+    }
+    true
+}
+
+/// Tries to read an RFC 2047 encoded word starting at `src[at]` within `end`, appending its
+/// decoded payload bytes to `pay_buf` when valid and rolling `pay_buf` back otherwise.
+fn words_try_at(src: [u8], at: u64, end: u64, mut pay_buf: std.bytes.Bytes) -> Option<WordsSpan> {
+    if at + 8 > end || src[at] != '=' || src[at + 1] != '?' { return .None }
+    let q1 = std.bytes.find_byte(src, at + 2, end, '?')
+    if q1 >= end { return .None }
+    let cs_raw_len = q1 - (at + 2)
+    if cs_raw_len == 0 || cs_raw_len > 40 { return .None }
+    for k in (at + 2)..q1 {
+        if !words_cs_byte(src[k]) { return .None }
+    }
+    let star = std.bytes.find_byte(src, at + 2, q1, '*')
+    if star <= at + 2 { return .None }
+    if q1 + 2 >= end || src[q1 + 2] != '?' { return .None }
+    let enc = lower(src[q1 + 1])
+    if enc != 'b' && enc != 'q' { return .None }
+    let pay_raw_at = q1 + 3
+    // A word's end is looked for within WORDS_REACH bytes, so a header full of candidates that
+    // never close is still read in one pass.
+    let reach = if end - pay_raw_at > WORDS_REACH { pay_raw_at + WORDS_REACH } else { end }
+    let close = std.bytes.find(src, pay_raw_at, reach, b"?=")
+    if close >= reach { return .None }
+    for k in pay_raw_at..close {
+        if is_fws(src[k]) { return .None }
+    }
+    let pay_start = pay_buf.len()
+    let ok = if enc == 'b' {
+        b64_decode(src, pay_raw_at, close, mut pay_buf)
+    } else {
+        q_decode(src, pay_raw_at, close, mut pay_buf)
+    }
+    if !ok {
+        pay_buf.truncate(pay_start)
+        return .None
+    }
+    let pay_stop = pay_buf.len()
+    .Some(WordsSpan {
+        at
+        end: close + 2
+        cs_at: at + 2
+        cs_end: star
+        pay_at: pay_start
+        pay_end: pay_stop
+    })
+}
+
+/// Decodes slice `pay[at..end]` through `charset_decode`.
+fn words_decode_slice(pay: [u8], at: u64, end: u64, label: str) -> str {
+    if at >= end { return "" }
+    charset_decode(pay[at..end], label)
+}
+
+/// Decodes an unstructured header value `raw[at..end]`: unfolds CR and LF, decodes RFC 2047
+/// words (joining adjacent words of one charset before charset decoding), repairs raw 8-bit text
+/// as Windows-1252, replaces control bytes with spaces, and trims white space at both ends.
+pub fn words_decode(raw: [u8], at: u64, end: u64) -> str {
+    let stop = if end <= raw.len() { end } else { raw.len() }
+    if at >= stop { return "" }
+    let flat_buf = std.bytes.Bytes.with_capacity(stop - at)
+    for i in at..stop {
+        let b = raw[i]
+        if b != '\r' && b != '\n' { flat_buf.push_byte(b) }
+    }
+    let src = flat_buf.into_vec()
+    let n = src.len()
+    if n == 0 { return "" }
+
+    let spans: Vec<WordsSpan> = []
+    let pay_buf = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    while pos < n {
+        let cand = std.bytes.find(src, pos, n, b"=?")
+        if cand >= n { break }
+        if words_try_at(src, cand, n, mut pay_buf) is .Some(w) {
+            spans.push(w)
+            pos = w.end
+        } else {
+            pos = if cand + 2 <= n { cand + 2 } else { n }
+        }
+    }
+    let pay = pay_buf.into_vec()
+
+    let out = std.bytes.Bytes.with_capacity(n)
+    let last: u64 = 0
+    let k: u64 = 0
+    while k < spans.len() {
+        let w0 = spans[k]
+        if k == 0 || !words_all_wsp(src, last, w0.at) {
+            charset_repair(src, last, w0.at, mut out)
+        }
+        let m = k + 1
+        while m < spans.len()
+            && words_all_wsp(src, spans[m - 1].end, spans[m].at)
+            && words_same_cs(src, w0.cs_at, w0.cs_end, spans[m].cs_at, spans[m].cs_end) {
+            m += 1
+        }
+        let label = text_lossy(src, w0.cs_at, w0.cs_end)
+        let piece = words_decode_slice(pay, w0.pay_at, spans[m - 1].pay_end, label)
+        out.push_str(piece)
+        last = spans[m - 1].end
+        k = m
+    }
+    if last < n { charset_repair(src, last, n, mut out) }
+
+    let clean = std.bytes.Bytes.with_capacity(out.len())
+    for idx in 0..out.len() {
+        let b = out.byte(idx)
+        clean.push_byte(if is_ctl(b) { ' ' } else { b })
+    }
+    let text: str = clean.to_str() ?? ""
+    text.trim()
+}

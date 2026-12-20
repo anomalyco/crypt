@@ -1,0 +1,376 @@
+/// web: embedded browser support for Crypt's local service. Configuration, host and same-origin
+/// helpers, in-memory browser sessions stored strictly as keyed digests, cookie and login body
+/// parsing, and strict static-file resolution/reading.
+namespace depot
+
+/// Maximum concurrent browser sessions held in memory.
+pub const WEB_MAX_SESSIONS: u64 = 32
+
+/// Session lifetime on direct loopback (24 hours).
+pub const WEB_TTL_LOCAL_MS: u64 = 86_400_000
+
+/// Session lifetime behind an accepted reverse proxy (`X-Forwarded-Host`, 7 days).
+pub const WEB_TTL_PROXY_MS: u64 = 604_800_000
+
+/// Maximum accepted `POST /auth/login` body size in bytes.
+pub const WEB_LOGIN_BODY_LIMIT: u64 = 4_096
+
+/// Maximum served static file size in bytes (8 MiB).
+pub const WEB_STATIC_LIMIT: u64 = 8_388_608
+
+/// Maximum accepted URL path length for static files and SPA routes.
+pub const WEB_PATH_LIMIT: u64 = 256
+
+/// Content-Security-Policy applied to served HTML responses.
+pub const WEB_CSP: str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+
+/// Options enabling the embedded browser web server. Leave `web_dir` empty to keep strict
+/// local-only API mode.
+pub struct WebOptions {
+    web_dir: str = ""
+    /// Optional extra allowed Host / X-Forwarded-Host values (e.g. "crypt.i.vogel.dev" or "localhost:49731").
+    allow_hosts: Vec<str> = []
+}
+
+/// One active browser session. Only the keyed BLAKE3 digest of the cookie token is retained.
+@derive(Copy)
+struct BrowserSession {
+    digest: [u8; 32]
+    expires_ms: u64
+    last_used_ms: u64
+}
+
+/// In-memory browser session store, bounded to `WEB_MAX_SESSIONS` entries.
+pub struct BrowserSessions {
+    priv entries: Vec<BrowserSession> = []
+}
+
+pub fn BrowserSessions.new() -> BrowserSessions {
+    BrowserSessions { entries: [] }
+}
+
+fn sessions_prune(mut s: BrowserSessions, now_ms: u64) {
+    let i: u64 = 0
+    while i < s.entries.len() {
+        if now_ms >= s.entries[i].expires_ms {
+            let _ = try s.entries.swap_remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Records `token` (only its keyed digest) as an active session at `now_ms`. Expired sessions are
+/// pruned first; if still at capacity, the least-recently-used session is evicted.
+pub fn BrowserSessions.insert(mut s: BrowserSessions, guard: Guard, token: [u8], now_ms: u64, proxied: bool) {
+    sessions_prune(mut s, now_ms)
+    while s.entries.len() >= WEB_MAX_SESSIONS {
+        let oldest: u64 = 0
+        for i in 1..s.entries.len() {
+            if s.entries[i].last_used_ms < s.entries[oldest].last_used_ms {
+                oldest = i
+            }
+        }
+        let _ = try s.entries.swap_remove(oldest)
+    }
+    let ttl: u64 = if proxied { WEB_TTL_PROXY_MS } else { WEB_TTL_LOCAL_MS }
+    let max_u64: u64 = 0xffff_ffff_ffff_ffff
+    let expires_ms: u64 = if now_ms > max_u64 - ttl { max_u64 } else { now_ms + ttl }
+    s.entries.push(BrowserSession { digest: guard.digest(token), expires_ms, last_used_ms: now_ms })
+}
+
+/// Checks whether `token` names a live session, updating `last_used_ms` on match. Scans every
+/// stored digest with constant-time equality.
+pub fn BrowserSessions.verify(mut s: BrowserSessions, guard: Guard, token: [u8], now_ms: u64) -> bool {
+    let got: [u8; 32] = guard.digest(token)
+    let found: bool = false
+    let match_idx: u64 = 0
+    for i in 0..s.entries.len() {
+        let eq: bool = digest_eq(got, s.entries[i].digest)
+        let live: bool = now_ms < s.entries[i].expires_ms
+        if eq && live {
+            found = true
+            match_idx = i
+        }
+    }
+    if found { s.entries[match_idx].last_used_ms = now_ms }
+    found
+}
+
+/// Revokes any session matching `token`.
+pub fn BrowserSessions.revoke(mut s: BrowserSessions, guard: Guard, token: [u8]) {
+    let got: [u8; 32] = guard.digest(token)
+    let found: bool = false
+    let match_idx: u64 = 0
+    for i in 0..s.entries.len() {
+        if digest_eq(got, s.entries[i].digest) {
+            found = true
+            match_idx = i
+        }
+    }
+    if found {
+        let _ = try s.entries.swap_remove(match_idx)
+    }
+}
+
+/// Generates a fresh 32-byte random session token encoded as unpadded base64url (43 ASCII bytes).
+pub fn mint_session_token() -> Option<str> needs { std.sys.Random } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => return .None }
+    if raw.len() != 32 { return .None }
+    let raw_view: [u8] = raw.view_of()
+    let tok: str = std.text.with_capacity(44)
+    std.enc.push_base64(mut tok, raw_view, 32, std.enc.Base64.UrlNoPad)
+    if !grant_shaped(tok) { return .None }
+    .Some(tok)
+}
+
+/// Formats the `Set-Cookie` header value that installs a browser session token.
+pub fn session_cookie_set(token: str, is_https: bool) -> str {
+    if is_https {
+        "crypt_session=${token}; Path=/; HttpOnly; SameSite=Strict; Secure"
+    } else {
+        "crypt_session=${token}; Path=/; HttpOnly; SameSite=Strict"
+    }
+}
+
+/// Formats the `Set-Cookie` header value that clears `crypt_session`.
+pub fn session_cookie_clear(is_https: bool) -> str {
+    if is_https {
+        "crypt_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict; Secure"
+    } else {
+        "crypt_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"
+    }
+}
+
+/// Extracts the value of `crypt_session` from a `Cookie` header value, handling multiple
+/// `;`-separated cookies and trimming HTTP OWS around names and values.
+pub fn cookie_token(header: [u8]) -> Option<str> {
+    let n: u64 = header.len()
+    let at: u64 = 0
+    while at < n {
+        let semi: u64 = std.bytes.find_byte(header, at, n, ';')
+        let eq: u64 = std.bytes.find_byte(header, at, semi, '=')
+        if eq < semi {
+            let k0: u64 = at
+            let k1: u64 = eq
+            while k0 < k1 && http.is_ows(header[k0]) { k0 += 1 }
+            while k1 > k0 && http.is_ows(header[k1 - 1]) { k1 -= 1 }
+            if std.bytes.eq(header[k0..k1], "crypt_session") {
+                let v0: u64 = eq + 1
+                let v1: u64 = semi
+                while v0 < v1 && http.is_ows(header[v0]) { v0 += 1 }
+                while v1 > v0 && http.is_ows(header[v1 - 1]) { v1 -= 1 }
+                if v1 == v0 { return .None }
+                return try { .Some(std.bytes.to_str_view(header[v0..v1])?) } catch { std.Malformed { .. } => .None }
+            }
+        }
+        if semi >= n { break }
+        at = semi + 1
+    }
+    .None
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// Case-insensitive ASCII equality of two byte slices.
+fn bytes_eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) { return false }
+    }
+    true
+}
+
+/// Case-insensitive ASCII equality of `a` against `b` after stripping surrounding HTTP OWS.
+/// Rejects empty entries or entries containing delimiters that cannot appear in a host authority.
+fn bytes_eq_host_entry(a: [u8], b: str) -> bool {
+    let from: u64 = 0
+    let to: u64 = b.len()
+    while from < to && http.is_ows(b.byte(from)) { from += 1 }
+    while to > from && http.is_ows(b.byte(to - 1)) { to -= 1 }
+    let blen: u64 = to - from
+    if blen == 0 || a.len() != blen { return false }
+    for i in 0..blen {
+        let cb: u8 = b.byte(from + i)
+        if cb <= 0x20 || cb >= 0x7f || cb == '/' || cb == '?' || cb == '#' || cb == '@' || cb == '\\' { return false }
+        if ascii_lower(a[i]) != ascii_lower(cb) { return false }
+    }
+    true
+}
+
+fn web_in_allow_hosts(host: [u8], allow_hosts: Vec<str>) -> bool {
+    if host.len() == 0 { return false }
+    for entry in allow_hosts {
+        if bytes_eq_host_entry(host, entry) { return true }
+    }
+    false
+}
+
+/// Whether `host` is accepted as a `Host` header in web mode (`127.0.0.1:<port>`,
+/// `localhost:<port>`, or an entry in `web.allow_hosts`).
+fn web_host_allowed(host: [u8], guard: Guard, web: WebOptions) -> bool {
+    if host.len() == 0 { return false }
+    bytes_eq_ci(host, guard.host) || bytes_eq_ci(host, guard.localhost) || web_in_allow_hosts(host, web.allow_hosts)
+}
+
+/// Whether `host` is accepted as an `X-Forwarded-Host` header in web mode (`127.0.0.1:<port>` or
+/// an entry in `web.allow_hosts`).
+fn web_xf_host_allowed(host: [u8], guard: Guard, web: WebOptions) -> bool {
+    if host.len() == 0 { return false }
+    bytes_eq_ci(host, guard.host) || web_in_allow_hosts(host, web.allow_hosts)
+}
+
+/// Parses `secret` from a `POST /auth/login` JSON (`{"secret":"..."}`) or form-urlencoded body.
+/// Returns `None` for syntactically malformed input; a valid payload without `secret` yields `""`.
+fn parse_login_secret(body: [u8], is_form: bool) -> Option<str> {
+    if is_form {
+        let text: str = try { std.bytes.to_str_view(body)? } catch { std.Malformed { .. } => return .None }
+        let pairs: Vec<(str, str)> = http.form_parse(text)
+        return .Some(http.form_get(pairs, "secret") ?? "")
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(body)
+    let count: u64 = 0
+    let secret: str = ""
+    let ok: bool = try {
+        loop {
+            let next: Option<std.json.Field> = c.next_field()?
+            let .Some(f) = next else { break }
+            if f.key_eq("secret") {
+                count += 1
+                if count == 1 {
+                    if !(f.value.kind()? is .Str) { return .None }
+                    secret = f.value.as_str()?
+                }
+            }
+        }
+        c.at_end()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !ok || count > 1 { return .None }
+    .Some(secret)
+}
+
+fn web_root_len(web_dir: str) -> u64 {
+    let n: u64 = web_dir.len()
+    while n > 1 && web_dir.byte(n - 1) == '/' { n -= 1 }
+    n
+}
+
+fn web_mime_for_ext(ext: [u8]) -> Option<str> {
+    let n: u64 = ext.len()
+    if std.bytes.eq_ignore_ascii_case(ext, 0, n, ".html") { .Some("text/html; charset=utf-8") }
+    else if std.bytes.eq_ignore_ascii_case(ext, 0, n, ".js") { .Some("text/javascript; charset=utf-8") }
+    else if std.bytes.eq_ignore_ascii_case(ext, 0, n, ".css") { .Some("text/css; charset=utf-8") }
+    else if std.bytes.eq_ignore_ascii_case(ext, 0, n, ".svg") { .Some("image/svg+xml") }
+    else if std.bytes.eq_ignore_ascii_case(ext, 0, n, ".png") { .Some("image/png") }
+    else if std.bytes.eq_ignore_ascii_case(ext, 0, n, ".webp") { .Some("image/webp") }
+    else if std.bytes.eq_ignore_ascii_case(ext, 0, n, ".jpg") || std.bytes.eq_ignore_ascii_case(ext, 0, n, ".jpeg") { .Some("image/jpeg") }
+    else if std.bytes.eq_ignore_ascii_case(ext, 0, n, ".ico") { .Some("image/x-icon") }
+    else if std.bytes.eq_ignore_ascii_case(ext, 0, n, ".woff2") { .Some("font/woff2") }
+    else if std.bytes.eq_ignore_ascii_case(ext, 0, n, ".ttf") { .Some("font/ttf") }
+    else if std.bytes.eq_ignore_ascii_case(ext, 0, n, ".json") { .Some("application/json") }
+    else if std.bytes.eq_ignore_ascii_case(ext, 0, n, ".txt") { .Some("text/plain; charset=utf-8") }
+    else if std.bytes.eq_ignore_ascii_case(ext, 0, n, ".webmanifest") { .Some("application/manifest+json") }
+    else { .None }
+}
+
+/// Validates `raw_path` and resolves it under `web_dir`. Paths without a `.` in the final
+/// segment fall back to `/index.html`. Returns `(full_path, content_type, is_immutable)`.
+pub fn web_resolve_path(web_dir: str, raw_path: [u8]) -> Option<(str, str, bool)> {
+    let n: u64 = raw_path.len()
+    if web_dir.len() == 0 || n == 0 || n > WEB_PATH_LIMIT || raw_path[0] != '/' { return .None }
+    for i in 0..n {
+        let b: u8 = raw_path[i]
+        if b < 0x20 || b >= 0x7f || b == '\\' || b == '%' { return .None }
+        if b == '/' && i + 1 < n && raw_path[i + 1] == '/' { return .None }
+    }
+    let seg_start: u64 = 1
+    let last_seg_start: u64 = 1
+    let last_dot: Option<u64> = .None
+    let pos: u64 = 1
+    while pos <= n {
+        if pos == n || raw_path[pos] == '/' {
+            let seg_len: u64 = pos - seg_start
+            if (seg_len == 1 && raw_path[seg_start] == '.')
+                || (seg_len == 2 && raw_path[seg_start] == '.' && raw_path[seg_start + 1] == '.') {
+                return .None
+            }
+            if pos < n {
+                seg_start = pos + 1
+                last_seg_start = seg_start
+                last_dot = .None
+            }
+        } else if raw_path[pos] == '.' {
+            last_dot = .Some(pos)
+        }
+        pos += 1
+    }
+    let root_len: u64 = web_root_len(web_dir)
+    let prefix: str = if root_len == 1 && web_dir.byte(0) == '/' { "" } else { web_dir[0..root_len].clone() }
+    match last_dot {
+        .None => .Some(("${prefix}/index.html", "text/html; charset=utf-8", false))
+        .Some(dot) => {
+            if dot <= last_seg_start { return .None }
+            let .Some(ct) = web_mime_for_ext(raw_path[dot..n]) else { return .None }
+            let rel: str = try { std.bytes.to_str_view(raw_path)? } catch { std.Malformed { .. } => return .None }
+            let is_html: bool = ct == "text/html; charset=utf-8"
+            let is_immutable: bool = !is_html && n >= 8 && std.bytes.eq(raw_path[0..8], "/assets/")
+            .Some(("${prefix}${rel}", ct, is_immutable))
+        }
+    }
+}
+
+/// Verified regular static file read from `web_dir` (empty `body` when `head_only` was requested).
+pub struct StaticFile {
+    len: u64
+    body: std.bytes.Bytes
+}
+
+fn web_no_symlink_dirs(web_dir: str, full_path: str) -> bool needs { std.sys.Fs } {
+    let root_len: u64 = web_root_len(web_dir)
+    let base_len: u64 = if root_len == 1 && web_dir.byte(0) == '/' { 0 } else { root_len }
+    let total: u64 = full_path.len()
+    if total <= base_len + 1 || full_path.byte(base_len) != '/' { return false }
+    let pos: u64 = base_len + 1
+    while pos < total {
+        let slash: u64 = std.text.find_byte_in(full_path, pos, total, '/')
+        if slash >= total { break }
+        let dir_part: str = full_path[0..slash].clone()
+        let st: std.sys.Stat = try { std.sys.Fs.lstat(dir_part)? } catch { std.sys.IoError { .. } => return false }
+        if !(st.kind is .Dir) { return false }
+        pos = slash + 1
+    }
+    true
+}
+
+/// Checks that no component under `web_dir` is a symlink, `full_path` is a regular file within
+/// `WEB_STATIC_LIMIT`, opens it with `ReadNonBlock`, verifies `stat_fd` matches `lstat`, and reads
+/// its bytes (or only reports its length when `head_only` is true).
+pub fn web_read_static(web_dir: str, full_path: str, head_only: bool) -> Option<StaticFile> needs { std.sys.Fs } {
+    if !web_no_symlink_dirs(web_dir, full_path) { return .None }
+    let pre: std.sys.Stat = try { std.sys.Fs.lstat(full_path)? } catch { std.sys.IoError { .. } => return .None }
+    if !(pre.kind is .File) || pre.len > WEB_STATIC_LIMIT { return .None }
+    let fd: std.os.Fd = try { std.sys.Fs.open(full_path, .ReadNonBlock)? } catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let fst: std.sys.Stat = try { std.sys.Fs.stat_fd(fd)? } catch { std.sys.IoError { .. } => return .None }
+    if !(fst.kind is .File) || fst.dev != pre.dev || fst.inode != pre.inode || fst.inode_hi != pre.inode_hi || fst.len > WEB_STATIC_LIMIT {
+        return .None
+    }
+    if head_only {
+        return .Some(StaticFile { len: fst.len, body: std.bytes.Bytes.new() })
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(fst.len)
+    let ok: bool = try {
+        while std.sys.Fs.read_some(fd, mut out)? > 0 {
+            if out.len() > WEB_STATIC_LIMIT { return .None }
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok { return .None }
+    .Some(StaticFile { len: out.len(), body: move out })
+}

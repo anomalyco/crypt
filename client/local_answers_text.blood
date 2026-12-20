@@ -1,0 +1,295 @@
+/// Every sentence of the two local-answer menus ("Ask your mail" and "Brief"): what the sheet,
+/// its field, its banner, its rows and its one quiet line say. Pure words over `Shell`,
+/// `AnswerSource`, `BriefItem` and `Clock`, with no state changes and no I/O.
+namespace crypt
+
+/// The longest question quoted on an action row, in bytes ("…" where cut).
+const LAT_QUOTE_MAX: u64 = 72
+/// Starting byte cap before fitting a source's sender to `FIND_WHO_W`.
+const LAT_WHO_MAX: u64 = 40
+/// Most bytes on a source row's subject-and-passage line.
+const LAT_SOURCE_MAX: u64 = 200
+/// Most bytes in a brief row's lead column.
+const LAT_LEAD_MAX: u64 = 48
+/// Most bytes in a brief row's detail column.
+const LAT_WORDS_MAX: u64 = 160
+
+/// Fixed banner lines shared with `local_answers_view.blood`.
+const LAT_SINCE_TAIL: str = "since last evening"
+const LAT_NO_ANSWERS: str = "Nothing in your mail answers that."
+
+/// A subject flattened to one line, or "(No subject)" when empty.
+fn lat_subject(raw: str) -> str {
+    let clean = find_clean_words(raw)
+    if clean == "" { "(No subject)" } else { clean }
+}
+
+/// Banner line when sources mention the question's words without one quoted sentence.
+fn lat_no_quote(sources: u64) -> str {
+    if sources == 1 {
+        "No single sentence answers that. This conversation mentions it."
+    } else {
+        "No single sentence answers that. These conversations mention it."
+    }
+}
+
+/// Citation line over a quoted sentence: source number, sender and full message timestamp.
+fn lat_cite(index: u64, src: AnswerSource, c: Clock) -> str {
+    "${index + 1} · ${la_source_who(src)} · ${fmt_full_date(src.date_ms, c)}"
+}
+
+/// Second line of the brief's banner from `la_brief_counts`; "" when all three counts are zero.
+fn lat_brief_counts(c: BriefCounts) -> str {
+    let parts: Vec<str> = []
+    if c.fresh > 0 { parts.push("${fmt_count(c.fresh)} unread from people") }
+    if c.dated > 0 { parts.push("${fmt_count(c.dated)} on today") }
+    if c.waiting > 0 { parts.push("${fmt_count(c.waiting)} waiting on you") }
+    std.text.join(parts, " · ")
+}
+
+/// How a screen reader speaks a headed banner once.
+fn lat_banner_said(head: str, tail: str, note: str) -> str {
+    let said = std.text.with_capacity(96)
+    said.push(head)
+    if tail.len() > 0 {
+        if said.len() > 0 { said.push(", ") }
+        said.push(tail)
+    }
+    if note.len() > 0 {
+        if said.len() > 0 { said.push(". ") }
+        said.push(note)
+    }
+    said
+}
+
+/// How a screen reader speaks a source row once: "1, <who>, <words>, <date>".
+fn lat_source_said(index: u64, item: PaletteItem) -> str {
+    let said = std.text.with_capacity(item.title.len() + item.detail.len() + item.keys.len() + 12)
+    said.push("${index + 1}")
+    if item.title.len() > 0 {
+        said.push(", ")
+        said.push(item.title)
+    }
+    if item.detail.len() > 0 {
+        said.push(", ")
+        said.push(item.detail)
+    }
+    if item.keys.len() > 0 {
+        said.push(", ")
+        said.push(item.keys)
+    }
+    said
+}
+
+/// How a screen reader speaks a brief row once: "<lead>, <words>, <when>".
+fn lat_brief_said(item: PaletteItem) -> str {
+    let said = std.text.with_capacity(item.title.len() + item.detail.len() + item.keys.len() + 6)
+    said.push(item.title)
+    if item.detail.len() > 0 {
+        said.push(", ")
+        said.push(item.detail)
+    }
+    if item.keys.len() > 0 {
+        said.push(", ")
+        said.push(item.keys)
+    }
+    said
+}
+
+/// How a screen reader speaks an action row once: its title, and its detail when present.
+fn lat_action_said(item: PaletteItem) -> str {
+    if item.detail.len() == 0 { return item.title.clone() }
+    "${item.title}, ${item.detail}"
+}
+
+// Public contract.
+
+/// What the sheet is called for a screen reader (`draw_palette`).
+pub fn la_title(mode: PaletteMode) -> str {
+    if mode == PaletteMode.Ask { "Ask your mail" } else { "Brief" }
+}
+
+/// What the menu's field says while nothing is typed (`pal_head`).
+pub fn la_hint(s: Shell) -> str {
+    if s.palette.mode == PaletteMode.Ask { return "Ask your mail a question" }
+    if s.answers.brief_load == AnswerLoad.Failed { return "Couldn’t read the brief" }
+    if s.answers.brief_load == AnswerLoad.Asked || la_brief_listed(s).len() > 0 { return "Search the brief" }
+    "Nothing to brief"
+}
+
+/// The one quiet line in the rows' place when the menu has no row; "" while still pausing.
+pub fn la_quiet(s: Shell) -> str {
+    if s.palette.mode == PaletteMode.Ask {
+        let typed = la_typed(s)
+        if typed == "" {
+            return "Type a question and press Return. The answer is quoted from your mail."
+        }
+        if typed.len() > LA_QUESTION_MAX {
+            return "That question is too long."
+        }
+        if la_current(s) && s.answers.load == AnswerLoad.Asked {
+            if s.clock.now_ms >= s.answers.asked_ms + LA_PAUSE_MS { return "Reading your mail…" }
+            return ""
+        }
+        return ""
+    }
+    if s.answers.brief_load == AnswerLoad.Asked {
+        if s.clock.now_ms >= s.answers.brief_asked_ms + LA_PAUSE_MS { return "Reading your mail…" }
+        return ""
+    }
+    if s.answers.brief_load != AnswerLoad.Here { return "" }
+    if s.answers.brief_accounts.len() == 0 { return "This mailbox isn’t in your accounts anymore." }
+    // The brief has rows and none is on screen: what is typed finds none of them.
+    if la_brief_listed(s).len() > 0 { return "Nothing in the brief matches" }
+    "Nothing new since last evening, nothing on today and no one waiting."
+}
+
+/// Why an asking failed, for the menu's banner (`la_failed`).
+pub fn la_fault(name: str, words: str, brief: bool) -> str {
+    if name == "Busy" || name == "Full" || name == "Closed" || name == "Offline" {
+        return words.clone()
+    }
+    if brief { "Couldn’t read your mail for the brief." } else { "Couldn’t read your mail for that question." }
+}
+
+/// The row that asks `question`: one line, cut at a word where longer.
+pub fn la_ask_row(question: str) -> str {
+    let shown = find_flat(question, LAT_QUOTE_MAX)
+    "Ask “${shown}”"
+}
+
+/// The row that searches the mail for `question` when nothing answered it.
+pub fn la_search_row(question: str) -> str {
+    let shown = find_flat(question, LAT_QUOTE_MAX)
+    "Search mail for “${shown}”"
+}
+
+/// Who wrote a source's message, flattened and cut to fit `FIND_WHO_W`.
+pub fn la_source_who(src: AnswerSource) -> str {
+    let most = LAT_WHO_MAX
+    let name = find_flat(src.from, most)
+    while most > 8 && pane_guess_w(name, PT_CONTROL) > FIND_WHO_W - 6.0 {
+        most -= 2
+        name = find_flat(src.from, most)
+    }
+    if name == "" { "(No sender)" } else { name }
+}
+
+/// A source row's subject and passage on one line.
+pub fn la_source_words(src: AnswerSource) -> str {
+    let subject = lat_subject(src.subject)
+    let passage = find_clean_words(src.passage)
+    if passage == "" { return find_flat(subject, LAT_SOURCE_MAX) }
+    find_flat("${subject} · ${passage}", LAT_SOURCE_MAX)
+}
+
+/// Never let a sender supply a second line, close a Markdown link label, or
+/// turn a subject into markup. Count characters so a long title ends on a
+/// Unicode boundary. Conversation links are built from local keys alone.
+fn la_md_label(text: str) -> str {
+    let out = std.text.with_capacity(256)
+    let gap = false
+    let count: u64 = 0
+    for c in text.chars() {
+        if count >= 240 { break }
+        count += 1
+        if std.text.is_whitespace(c) {
+            gap = out.len() > 0
+            continue
+        }
+        if c < 32 || (c >= 127 && c <= 159) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) { continue }
+        if gap { out.push(" "); gap = false }
+        if c == '\\' || c == '`' || c == '*' || c == '_' || c == '[' || c == ']' || c == '<' ||
+            c == '>' || c == '!' || c == '|' || c == '~' || c == '&' { out.push("\\") }
+        out.push_char(c)
+    }
+    out
+}
+
+fn la_md_heading(kind: BriefKind) -> str {
+    match kind {
+        .New => "Unread since last night"
+        .Waiting => "Waiting for your reply"
+        .Task => "Tasks due"
+        .Event => "Today"
+        .Back => "Reminders"
+        .FollowUp => "Follow-ups"
+    }
+}
+
+/// Use the whole brief the store returned. Filtering its menu to "copy"
+/// must not filter the mail copied with it.
+fn la_markdown(brief: LocalBrief, clock: Clock) -> str {
+    let text = std.text.with_capacity(2048)
+    text.push("# Morning brief · ${fmt_today(clock)}\n")
+    let today = txt_civil(txt_clamp_now_ms(clock.now_ms), clock.offset_s)
+    let any = false
+    for kind in [BriefKind.New, BriefKind.Waiting, BriefKind.Task, BriefKind.Event, BriefKind.Back, BriefKind.FollowUp] {
+        let first = true
+        for item in brief.items {
+            if item.kind != kind { continue }
+            let .Some(link) = mail_link(item.key, "") else { continue }
+            if first {
+                text.push("\n## ${la_md_heading(kind)}\n\n")
+                first = false
+                any = true
+            }
+            let title = la_md_label(item.subject)
+            if title == "" { title = "(No subject)" }
+            text.push("- [${title}](${link})")
+            let who = la_md_label(item.who)
+            if who != "" { text.push(" · ${who}") }
+            let at = txt_civil(item.at_ms, clock.offset_s)
+            if at.days < today.days {
+                text.push(" · ${at.day} ${txt_month_short(at.month)}")
+            } else if !item.all_day {
+                text.push(" · ${txt_fmt_time(at.hour, at.minute, clock.hour12)}")
+            }
+            text.push("\n")
+        }
+    }
+    if !any { text.push("\nNothing to report.\n") }
+    text
+}
+
+/// A brief row's lead words: who sent `New`/`Waiting`, else the item's subject or title.
+pub fn la_brief_lead(item: BriefItem) -> str {
+    if item.kind == BriefKind.New || item.kind == BriefKind.Waiting {
+        let who = find_flat(item.who, LAT_LEAD_MAX)
+        return if who == "" { "(No sender)" } else { who }
+    }
+    let subject = find_flat(item.subject, LAT_LEAD_MAX)
+    if subject == "" { "(No subject)" } else { subject }
+}
+
+/// A brief row's detail words: what kind of row it is, with the subject when the lead is a person.
+pub fn la_brief_words(item: BriefItem) -> str {
+    match item.kind {
+        .New => find_flat("Unread · ${lat_subject(item.subject)}", LAT_WORDS_MAX)
+        .Waiting => find_flat("Waiting on you · ${lat_subject(item.subject)}", LAT_WORDS_MAX)
+        .Event => "Invitation today"
+        .Back => "Reminder comes back"
+        .FollowUp => "Follow up if no reply"
+        .Task => "Task due"
+    }
+}
+
+/// A brief row's trailing time or date label.
+pub fn la_brief_when(item: BriefItem, c: Clock) -> str {
+    if item.kind != BriefKind.New && item.kind != BriefKind.Waiting && item.all_day {
+        return if item.kind == BriefKind.Task { "Due" } else { "All day" }
+    }
+    fmt_list_date(item.at_ms, c)
+}
+
+/// Extra filter words a brief row matches by kind.
+pub fn la_brief_also(item: BriefItem) -> str {
+    match item.kind {
+        .New => "new unread overnight people"
+        .Event => "today invitation event meeting"
+        .Back => "today reminder snoozed back"
+        .FollowUp => "today follow up waiting reply"
+        .Task => "today task due todo"
+        .Waiting => "waiting on you unanswered"
+    }
+}

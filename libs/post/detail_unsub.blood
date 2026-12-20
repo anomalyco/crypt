@@ -1,0 +1,134 @@
+/// List requests use the original message's offer and the ordinary undoable outbox.
+/// Holding mail keeps its list identity; only transport acceptance records completion.
+namespace post
+
+/// Whether this sender's list already has a request awaiting an outcome on this account.
+/// Undo and discard leave a canceled submission, which no longer blocks another request.
+pub fn detail_unsubscribe_pending(mut db: sqlite.Db, account: str, sender: str, list: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    has_row(mut db, "SELECT 1 FROM list_requests q JOIN outbox o ON o.id = q.op
+        WHERE q.account = ?1 AND q.sender = ?2 AND q.list = ?3
+          AND o.state IN ('held', 'scheduled', 'submitting', 'uncertain', 'unconfirmed')",
+        [.Text(account.clone()), .Text(sender.clone()), .Text(list.clone())])?
+}
+
+/// The last completed unsubscribe for this sender and list, shared across its messages.
+pub fn detail_unsubscribe_done(mut db: sqlite.Db, account: str, sender: str, list: str) -> Option<detail_Done> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT at_ms, how FROM unsubscribed WHERE account = ?1 AND sender = ?2 AND list = ?3")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    st.bind_text(2, sender)?
+    st.bind_text(3, list)?
+    if !st.step()? { return .None }
+    .Some(detail_Done { at_ms: st.int(0)?, how: st.text(1)? })
+}
+
+/// Called in the transport's acceptance transaction. The original can have gone away by
+/// then: the request kept its target when the draft was frozen. Ordinary mail has no row.
+/// The reader shows what this records, so recording it moves the mail revision on.
+pub fn detail_unsubscribe_accepted(mut db: sqlite.Db, op: i64, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "INSERT OR REPLACE INTO unsubscribed (account, sender, list, at_ms, how)
+        SELECT account, sender, list, ?2, 'mail' FROM list_requests WHERE op = ?1",
+        [.Int(op), .UInt(now_ms)])?
+    if get_int(mut db, "SELECT changes()", [])? > 0 { let _ = bump(mut db)? }
+}
+
+/// Resolve the original and its sender together, only within the named conversation.
+fn detail_ls_message(mut db: sqlite.Db, key: Key, message: str) -> (i64, str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let st = db.prepare("SELECT rid, address FROM messages WHERE account = ?1 AND thread = ?2 AND id = ?3")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, key.account)?
+    st.bind_text(2, key.id)?
+    st.bind_text(3, message)?
+    if !st.step()? { fail invalid() }
+    let rid: i64 = st.int(0)?
+    let address: str = st.text(1)?
+    (rid, address)
+}
+
+/// Start with the account's own identity. Only the first mailto's recipient, subject
+/// and plain body enter the new draft. Each edit uses the revision the last one returned.
+fn detail_ls_hold(mut db: sqlite.Db, account: str, target: detail_Mailto, now_ms: u64) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let begin: Out = Out.new()
+    begin.obj()
+    begin.field_text("account", account)
+    begin.field_text("mode", "New")
+    begin.end_obj()
+    let opened: Out = Out.new()
+    dr_begin_draft(mut db, detail_args(begin.finish()), now_ms, mut opened)?
+    let draft: std.json.Value = field(detail_answer(move opened), "Draft")
+    let id: str = want_text(draft, "id")?
+    let rev: i64 = want_int(draft, "revision")?
+
+    let save: Out = Out.new()
+    save.obj()
+    save.field_text("id", id)
+    save.field_int("revision", rev)
+    save.key("fields")
+    save.obj()
+    save.key("to")
+    save.list()
+    save.text(target.to)
+    save.end_list()
+    save.key("cc")
+    save.list()
+    save.end_list()
+    save.key("bcc")
+    save.list()
+    save.end_list()
+    if target.subject.len() == 0 {
+        save.field_text("subject", "unsubscribe")
+    } else {
+        save.field_text("subject", target.subject)
+    }
+    save.field_text("body", target.body)
+    save.end_obj()
+    save.end_obj()
+    let saved: Out = Out.new()
+    dr_save_draft(mut db, detail_args(save.finish()), now_ms, mut saved)?
+    let edited: std.json.Value = field(detail_answer(move saved), "Draft")
+    let next: i64 = want_int(edited, "revision")?
+
+    let send: Out = Out.new()
+    send.obj()
+    send.field_text("id", id)
+    send.field_int("revision", next)
+    send.end_obj()
+    let held: Out = Out.new()
+    ob_send_draft(mut db, detail_args(send.finish()), now_ms, mut held)?
+    let submission: std.json.Value = field(detail_answer(move held), "Submission")
+    want_int(submission, "id")?
+}
+
+/// `Unsubscribe`: read the offer from this message's stored original. Mail uses the
+/// normal hold in the command's transaction; neither web method has a transport here.
+pub fn detail_unsubscribe(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let key: Key = want_key(args, "key")?
+    let message: str = want_text(args, "message")?
+    let how: str = as_text(field(args, "how"))?
+    if how != "OneClick" && how != "Mail" && how != "Agent" { fail invalid() }
+
+    let (rid, address) = detail_ls_message(mut db, key, message)?
+    let page: detail_Page = detail_page(mut db)?
+    let stored: Option<detail_Facts> = detail_message_facts(mut db, page, rid)?
+    let .Some(facts) = stored else { fail invalid() }
+    let offered: Option<detail_Unsubscribe> = detail_unsubscribe_parse(facts.list_unsubscribe, facts.one_click)
+    let .Some(offer) = offered else { fail invalid() }
+    let sender: str = lower(address.trim())
+    if sender.len() == 0 { fail invalid() }
+    let list: str = detail_list_key(offer)
+    if detail_unsubscribe_pending(mut db, key.account, sender, list)? { fail Fault { kind: .Busy } }
+    if how == "Agent" { fail refusal("Permission", "openCodeOff") }
+    if how == "OneClick" {
+        if !offer.one_click { fail invalid() }
+        fail offline()
+    }
+
+    if offer.mailto.len() == 0 { fail invalid() }
+    let own: str = account_address(mut db, key.account)?
+    if own.len() == 0 || !letter.mailbox_valid(own) { fail bad_request("noSender") }
+    let op: i64 = detail_ls_hold(mut db, key.account, offer.mailto[0], now_ms)?
+    exec(mut db, "INSERT INTO list_requests (op, account, sender, list, message) VALUES (?1, ?2, ?3, ?4, ?5)",
+        [.Int(op), .Text(key.account.clone()), .Text(sender), .Text(list), .Text(message)])?
+    // Read it back with its list identity so even the first answer marks it as unsubscribe.
+    ob_outgoing(mut db, detail_args("${op}"), now_ms, mut out)?
+}

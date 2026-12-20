@@ -1,0 +1,112 @@
+/// Writing an iMIP `METHOD:REPLY` (RFC 5546 3.2.3) for one answering attendee, with CRLF line
+/// ends folded at 75 octets and the invitation's VTIMEZONE blocks preserved.
+namespace post
+
+/// An organizer or attendee calendar URI (`mailto:` prefixed when no scheme is written); None
+/// when empty or holding a control character.
+priv fn ce_cal_address(address: str) -> Option<str> {
+    if address.len() == 0 || cal_has_control(address, .Nothing) { return .None }
+    if address.contains(":") { .Some(address.clone()) } else { .Some("mailto:${address}") }
+}
+
+/// `;CN="..."` when `name` is not blank, else "".
+priv fn ce_cn_param(name: str) -> str {
+    let trimmed: str = name.trim()
+    if trimmed.len() == 0 { "" } else { ";CN=${cal_quoted(trimmed)}" }
+}
+
+/// The parameter-and-value suffix of DTSTART or RECURRENCE-ID (`;VALUE=DATE:...`, `:...`,
+/// `;TZID=...:...` or `:...Z`); None when its wall time, UTC instant or TZID cannot be written.
+priv fn ce_time_value(w: cal_When) -> Option<str> {
+    let .Some(c) = cal_parse_wall(w.wall) else { return .None }
+    if w.frame == cal_Frame.Date {
+        return .Some(";VALUE=DATE:${cal_compact(c, true)}")
+    }
+    if w.frame == cal_Frame.Floating {
+        return .Some(":${cal_compact(c, false)}")
+    }
+    let zoned: bool = w.frame == cal_Frame.Zone || w.frame == cal_Frame.Unplaced
+    if zoned && w.zone.len() > 0 && !std.text.eq_ignore_ascii_case(w.zone, "UTC") {
+        if cal_has_control(w.zone, .Nothing) || w.zone.contains("\"") { return .None }
+        let quote: bool = w.zone.contains(";") || w.zone.contains(":") || w.zone.contains(",")
+        let tzid: str = if quote { "\"${w.zone}\"" } else { w.zone.clone() }
+        return .Some(";TZID=${tzid}:${cal_compact(c, false)}")
+    }
+    let .Some(u) = cal_civil_of_secs(cal_div(w.utc_ms, 1000)) else { return .None }
+    .Some(":${cal_compact(u, false)}Z")
+}
+
+/// Writes an iMIP `METHOD:REPLY` for `me` answering `Accepted`, `Tentative` or `Declined` on a
+/// `Request` or `Absent` invitation at `now_ms`; None when the invitation cannot be answered or a
+/// value cannot be encoded safely.
+pub fn cal_reply(
+    inv: cal_Invitation,
+    me: str,
+    answer: cal_Partstat,
+    now_ms: i64,
+    prodid: str,
+) -> Option<str> {
+    if inv.method != cal_Method.Absent && inv.method != cal_Method.Request { return .None }
+    let valid_answer: bool = match answer {
+        .Accepted => true,
+        .Tentative => true,
+        .Declined => true,
+        _ => false,
+    }
+    if !valid_answer { return .None }
+    let .Some(organizer) = inv.organizer else { return .None }
+    if organizer.address.len() == 0 { return .None }
+    let matched: Option<cal_Attendee> = .None
+    for att in inv.attendees {
+        if cal_same_address(att.address, me) {
+            matched = .Some(att.clone())
+            break
+        }
+    }
+    let .Some(attendee) = matched else { return .None }
+    if inv.uid.trim().len() == 0 { return .None }
+    let .Some(now) = cal_civil_of_secs(cal_div(now_ms, 1000)) else { return .None }
+    let .Some(start) = inv.start else { return .None }
+    for block in inv.vtimezones {
+        if cal_has_control(block, .TabAndBreak) { return .None }
+    }
+    let .Some(org_addr) = ce_cal_address(organizer.address) else { return .None }
+    let .Some(att_addr) = ce_cal_address(attendee.address) else { return .None }
+    let .Some(start_val) = ce_time_value(start) else { return .None }
+    let rid_line: str = ""
+    if inv.recurrence_id is .Some(rid) {
+        let .Some(rid_val) = ce_time_value(rid) else { return .None }
+        rid_line = "RECURRENCE-ID${rid_val}"
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    cal_fold("BEGIN:VCALENDAR", mut out)
+    cal_fold("PRODID:${cal_escape(prodid)}", mut out)
+    cal_fold("VERSION:2.0", mut out)
+    cal_fold("CALSCALE:GREGORIAN", mut out)
+    cal_fold("METHOD:REPLY", mut out)
+    for block in inv.vtimezones {
+        for vline in block.split("\n") {
+            if vline.len() > 0 {
+                cal_fold(vline, mut out)
+            }
+        }
+    }
+    let seq: i64 = if inv.sequence < 0 { 0 } else { inv.sequence }
+    let org_cn: str = ce_cn_param(organizer.name)
+    let att_cn: str = ce_cn_param(attendee.name)
+    let part_txt: str = cal_partstat_text(answer, "")
+    cal_fold("BEGIN:VEVENT", mut out)
+    cal_fold("UID:${cal_escape(inv.uid)}", mut out)
+    cal_fold("SEQUENCE:${seq}", mut out)
+    if rid_line.len() > 0 {
+        cal_fold(rid_line, mut out)
+    }
+    cal_fold("DTSTAMP:${cal_compact(now, false)}Z", mut out)
+    cal_fold("DTSTART${start_val}", mut out)
+    cal_fold("SUMMARY:${cal_escape(inv.summary)}", mut out)
+    cal_fold("ORGANIZER${org_cn}:${org_addr}", mut out)
+    cal_fold("ATTENDEE;PARTSTAT=${part_txt}${att_cn}:${att_addr}", mut out)
+    cal_fold("END:VEVENT", mut out)
+    cal_fold("END:VCALENDAR", mut out)
+    .Some(out.to_str() ?? "")
+}

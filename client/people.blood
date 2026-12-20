@@ -1,0 +1,146 @@
+namespace crypt
+
+/// The query belongs to one edit of one field. Nothing arriving from a previous
+/// request may replace somebody the person has typed since then.
+pub struct Completion {
+    edit: u64 = 0
+    target: ui.Id = ui.NO_KEY
+    query: str = ""
+    start: u64 = 0
+    due: u64 = 0
+    cursor: u64 = 0
+    hits: Vec<Contact> = []
+}
+
+pub struct Contact {
+    address: str
+    name: str
+}
+
+fn dismiss_people(mut s: Shell) {
+    s.draft.people = Completion { edit: s.draft.people.edit + 1 }
+}
+
+/// Only complete the unfinished last recipient. Quoted commas and escaped
+/// quotes belong to the display name; angle brackets may contain a comma.
+fn lookup_person(mut s: Shell, target: ui.Id) {
+    dismiss_people(mut s)
+    let value = if target == fid_to() { s.draft.to.value.clone() }
+        else if target == fid_cc() { s.draft.cc.value.clone() } else { s.draft.bcc.value.clone() }
+    if value.len() > 8192 { return }
+    let start: u64 = 0
+    let quoted = false
+    let escaped = false
+    let inside = false
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if escaped { escaped = false; continue }
+        if quoted && c == '\\' { escaped = true; continue }
+        if c == '"' { quoted = !quoted; continue }
+        if quoted { continue }
+        if c == '<' { inside = true }
+        if c == '>' { inside = false }
+        if !inside && (c == ',' || c == ';') { start = i + 1 }
+    }
+    if quoted || inside { return }
+    while start < value.len() && value.byte(start) == ' ' { start += 1 }
+    let query = value[start..value.len()].trim().clone()
+    if query.len() < 2 || query.len() > 254 || query.ends_with(">") { return }
+    s.draft.people.target = target
+    s.draft.people.start = start
+    s.draft.people.query = query
+    s.draft.people.due = s.clock.now_ms + 100
+}
+
+fn people_caret(f: ui.TextField) -> bool {
+    f.selection.anchor == f.value.len() && f.selection.caret == f.value.len() && f.marked_line == ""
+}
+
+fn people_active(s: Shell) -> bool {
+    if !s.draft.open || s.palette.open || s.prefs_open || s.draft.sending || s.draft.people.query == "" { return false }
+    let target = s.draft.people.target
+    if target != s.focus { return false }
+    if target == fid_to() { return people_caret(s.draft.to) }
+    if target == fid_cc() { return people_caret(s.draft.cc) }
+    target == fid_bcc() && people_caret(s.draft.bcc)
+}
+
+fn people_tick(mut s: Shell, now_ms: u64) {
+    if s.draft.people.query == "" { return }
+    if !people_active(s) { dismiss_people(mut s); return }
+    if s.draft.id == "" || s.draft.people.due == 0 || now_ms < s.draft.people.due { return }
+    s.draft.people.due = 0
+    let kind = ReqKind.People { draft: s.draft.id.clone(), edit: s.draft.people.edit, query: s.draft.people.query.clone() }
+    request(mut s, kind)
+}
+
+fn people_ready(mut s: Shell, data: std.json.Value) {
+    if !people_active(s) { return }
+    s.draft.people.hits = []
+    for i in 0..std.num.min<u64>(length(data), 5) {
+        let item = wire_at(data, i)
+        let address = word(item, "address")
+        if !letter.mailbox_valid(address) || address.eq_ignore_ascii_case(s.draft.people.query) { continue }
+        let name = word(item, "name")
+        s.draft.people.hits.push(Contact { name, address })
+    }
+}
+
+fn people_visible(s: Shell) -> bool { s.draft.people.hits.len() > 0 && people_active(s) }
+
+fn choose_person(mut s: Shell, index: u64) {
+    if index >= s.draft.people.hits.len() { return }
+    let start = s.draft.people.start
+    let target = s.draft.people.target
+    let address = s.draft.people.hits[index].address.clone()
+    if target == fid_to() {
+        let n = s.draft.to.value.len()
+        s.draft.to.select(start, n)
+        let _ = s.draft.to.paste(address)
+    } else if target == fid_cc() {
+        let n = s.draft.cc.value.len()
+        s.draft.cc.select(start, n)
+        let _ = s.draft.cc.paste(address)
+    } else if target == fid_bcc() {
+        let n = s.draft.bcc.value.len()
+        s.draft.bcc.select(start, n)
+        let _ = s.draft.bcc.paste(address)
+    } else { return }
+    dismiss_people(mut s)
+    draft_edited(mut s)
+    s.focus_next = target
+}
+
+fn draw_people(s: Shell, m: Metrics, k: Look, mut v: ui.slab.View<Act>) {
+    if !people_visible(s) { return }
+    let plan = cmp_plan(s, m)
+    let left = plan.side + plan.names - 12.0
+    let row: f32 = if s.focus == fid_to() { 1.0 } else if s.focus == fid_cc() { 2.0 } else { 3.0 }
+    let top = CMP_TOP + row * CMP_ADDRESS_H
+    let width = std.num.min<f32>(402.0, ui.nonneg_f32(m.tray.w - left - 12.0))
+    let layer = v.col("complete", .Fill, .Hug, 0.0)
+    v.pad(insets(left, top, 0.0, 0.0))
+    let rows = std.num.min<f32>(s.draft.people.hits.len().to_f32() * 44.0, m.tray.h - top - 22.0)
+    let sheet = v.scroll("people", .Fixed(width), .Fixed(rows + 10.0), 0.0)
+    v.style(float_style(k))
+    v.pad(insets(5.0, 5.0, 5.0, 5.0))
+    for i in 0..s.draft.people.hits.len() {
+        let contact = s.draft.people.hits[i]
+        let cell = v.col_ix(i, .Fill, .Fixed(44.0), 0.0)
+        let box = v.stack("row", .Fill, .Fill)
+        let under = s.draft.people.cursor == i
+        let _ = hit(mut v, "pick", contact.address, if under { k.sheet_lift } else { ui.Color.clear() },
+            k.sheet_lift, s.hover, R_SHEET_ROW, Act.PickPerson { index: i })
+        let text = v.col("words", .Fill, .Fill, 0.0)
+        v.decorative()
+        let named = contact.name != "" && contact.name != contact.address
+        v.pad(insets(9.0, if named { 4.0 } else { 12.0 }, 9.0, 0.0))
+        if named { line(mut v, "name", contact.name, .Fill, 19.0, font(PT_ROW, ui.FACE_MEDIUM), k.text) }
+        line(mut v, "address", contact.address, .Fill, 17.0, font(PT_META, ui.FACE_REGULAR), if named { k.muted } else { k.text })
+        v.end(move text)
+        v.end(move box)
+        v.end(move cell)
+    }
+    v.end(move sheet)
+    v.end(move layer)
+}

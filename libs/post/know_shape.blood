@@ -1,0 +1,290 @@
+/// Know's rules for what kind of answer a question asks for (`kt_want`) and whether a sentence
+/// has the shape of that answer (`kt_shape`), ported from `inbox-core/src/know_text.rs`.
+namespace post
+
+/// First words a yes-or-no question begins with.
+priv const KT_SH_YES_NO: [str; 15] = [
+    "did", "does", "do", "is", "are", "was", "were", "can",
+    "could", "should", "will", "would", "has", "have", "had"
+]
+
+/// Words that ask about money wherever they appear in a question.
+priv const KT_SH_MONEY: [str; 18] = [
+    "cost", "costs", "price", "prices", "pay", "pays", "paid", "paying", "payment",
+    "payments", "payable", "owe", "owes", "owed", "total", "totals", "budget", "budgets"
+]
+
+/// Days of the week, full and short, as written in mail.
+priv const KT_SH_WEEKDAY: [str; 17] = [
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    "mon", "tue", "tues", "wed", "thu", "thur", "thurs", "fri", "sat", "sun"
+]
+
+/// Months of the year, full and short.
+priv const KT_SH_MONTH: [str; 24] = [
+    "january", "february", "march", "april", "may", "june", "july", "august",
+    "september", "october", "november", "december", "jan", "feb", "mar", "apr",
+    "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec"
+]
+
+/// Words that name a day or part of a day without a date.
+priv const KT_SH_DAY_WORD: [str; 9] = [
+    "today", "tomorrow", "tonight", "yesterday", "morning",
+    "afternoon", "evening", "noon", "midnight"
+]
+
+/// Words that name a place on their own.
+priv const KT_SH_PLACE: [str; 23] = [
+    "road", "street", "st", "avenue", "ave", "lane", "way", "square",
+    "park", "station", "airport", "room", "office", "café", "cafe", "bakery",
+    "restaurant", "shop", "school", "museum", "hall", "boathouse", "gym"
+]
+
+/// Words in an answer that introduce a price within the next four words.
+priv const KT_SH_PRICE_LEAD: [str; 6] = [
+    "costs", "cost", "price", "paid", "pay", "payable"
+]
+
+/// Spelled-out numbers that count as an answer for `HowMany`.
+priv const KT_SH_COUNT: [str; 16] = [
+    "one", "two", "three", "four", "five", "six", "seven", "eight",
+    "nine", "ten", "eleven", "twelve", "twenty", "thirty", "hundred", "dozen"
+]
+
+/// Whether word `i` of `w` is present and equals `v`.
+priv fn kt_sh_at(w: Vec<kt_Word>, i: u64, v: str) -> bool {
+    i < w.len() && w[i].text == v
+}
+
+/// Whether `t` is non-empty and holds ASCII digits only.
+priv fn kt_sh_numeric(t: str) -> bool {
+    if t.len() == 0 { return false }
+    for i in 0..t.len() {
+        if !std.text.is_ascii_digit(t.byte(i)) { return false }
+    }
+    true
+}
+
+/// Whether `t` is a number word naming a clock hour from 1 to 12.
+priv fn kt_sh_hour(t: str) -> bool {
+    if !kt_sh_numeric(t) { return false }
+    let i: u64 = 0
+    while i < t.len() && t.byte(i) == '0' { i += 1 }
+    let rem: u64 = t.len() - i
+    if rem == 1 { return true }
+    if rem == 2 {
+        let d0: u8 = t.byte(i) - '0'
+        let d1: u8 = t.byte(i + 1) - '0'
+        let v: u64 = d0.to_u64() * 10 + d1.to_u64()
+        return v <= 12
+    }
+    false
+}
+
+/// Whether `t` is an ordinal number ("4th", "14th", "1st", "2nd", "3rd").
+priv fn kt_sh_is_ordinal(t: str) -> bool {
+    let n: u64 = 0
+    while n < t.len() && std.text.is_ascii_digit(t.byte(n)) { n += 1 }
+    if n == 0 { return false }
+    let rest: str = t[n..t.len()]
+    rest == "st" || rest == "nd" || rest == "rd" || rest == "th"
+}
+
+/// Whether a numeric word stands right before or right after word `i` ("May 5", "5 May").
+priv fn kt_sh_near_number(w: Vec<kt_Word>, i: u64) -> bool {
+    (i > 0 && i - 1 < w.len() && kt_sh_numeric(w[i - 1].text))
+        || (i + 1 < w.len() && kt_sh_numeric(w[i + 1].text))
+}
+
+/// Whether a clock time ("H:MM" or "HH:MM") has its hour at word `x` in `s`.
+priv fn kt_sh_clock(x: kt_Word, s: str) -> bool {
+    if x.text.len() == 0 || x.text.len() > 2 || !kt_sh_numeric(x.text) { return false }
+    let i: u64 = x.end
+    if i >= s.len() { return false }
+    let colon: std.text.Decoded = std.text.decode_char(s, i)
+    if colon.c != ':' { return false }
+    i += colon.len
+    if i >= s.len() { return false }
+    let a: std.text.Decoded = std.text.decode_char(s, i)
+    let ac: u32 = a.c
+    if ac < '0' || ac > '9' { return false }
+    i += a.len
+    if i >= s.len() { return false }
+    let b: std.text.Decoded = std.text.decode_char(s, i)
+    let bc: u32 = b.c
+    if bc < '0' || bc > '9' { return false }
+    i += b.len
+    if i < s.len() {
+        let next: u32 = std.text.decode_char(s, i).c
+        if next >= '0' && next <= '9' { return false }
+    }
+    true
+}
+
+/// Whether `t` is an hour (1 to 12, one or two digits) and "am" or "pm" as one word ("2pm").
+priv fn kt_sh_fused_ampm(t: str) -> bool {
+    let n: u64 = 0
+    while n < t.len() && std.text.is_ascii_digit(t.byte(n)) { n += 1 }
+    if n < 1 || n > 2 { return false }
+    if !kt_sh_hour(t[0..n]) { return false }
+    let rest: str = t[n..t.len()]
+    rest == "am" || rest == "pm"
+}
+
+/// Whether "am", "pm", "a.m." or "p.m." stands in `s` right after byte `from`.
+priv fn kt_sh_ampm_after(s: str, from: u64) -> bool {
+    let i: u64 = from
+    while i < s.len() {
+        let d: std.text.Decoded = std.text.decode_char(s, i)
+        if !std.text.is_whitespace(d.c) { break }
+        i += d.len
+    }
+    if i >= s.len() { return false }
+    let first: std.text.Decoded = std.text.decode_char(s, i)
+    if first.c != 'a' && first.c != 'A' && first.c != 'p' && first.c != 'P' { return false }
+    let j: u64 = i + first.len
+    let dotted: bool = j < s.len() && s.byte(j) == '.'
+    if dotted { j += 1 }
+    if j >= s.len() { return false }
+    let m: std.text.Decoded = std.text.decode_char(s, j)
+    if m.c != 'm' && m.c != 'M' { return false }
+    j += m.len
+    if dotted {
+        if j >= s.len() || s.byte(j) != '.' { return false }
+        j += 1
+    }
+    if j < s.len() && kt_wordy(std.text.decode_char(s, j).c) { return false }
+    true
+}
+
+/// Whether word `x` in `s` is an hour with "am" or "pm" ("2pm", "2 PM", "2 p.m.").
+priv fn kt_sh_ampm(x: kt_Word, s: str) -> bool {
+    kt_sh_fused_ampm(x.text) || (kt_sh_hour(x.text) && kt_sh_ampm_after(s, x.end))
+}
+
+/// Whether `s` names a day or a time, as a `When` question asks for.
+priv fn kt_sh_when(s: str) -> bool {
+    let w: Vec<kt_Word> = kt_words_of(s)
+    for i in 0..w.len() {
+        if kt_one_of(KT_SH_WEEKDAY, w[i].text) || kt_one_of(KT_SH_DAY_WORD, w[i].text) || kt_sh_is_ordinal(w[i].text) {
+            return true
+        }
+        if kt_one_of(KT_SH_MONTH, w[i].text) && (w[i].text != "may" || kt_sh_near_number(w, i)) {
+            return true
+        }
+        if kt_sh_clock(w[i], s) || kt_sh_ampm(w[i], s) {
+            return true
+        }
+        if (w[i].text == "at" || w[i].text == "from" || w[i].text == "by")
+            && i + 1 < w.len()
+            && kt_sh_hour(w[i + 1].text) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `s` names a place, as a `Where` question asks for.
+priv fn kt_sh_where(s: str) -> bool {
+    let w: Vec<kt_Word> = kt_words_of(s)
+    for i in 0..w.len() {
+        if kt_one_of(KT_SH_PLACE, w[i].text) { return true }
+        if (w[i].text == "at" || w[i].text == "in" || w[i].text == "on" || w[i].text == "near" || w[i].text == "to")
+            && i + 1 < w.len()
+            && kt_capital(s, w[i + 1].start)
+            && !kt_one_of(KT_SH_WEEKDAY, w[i + 1].text)
+            && !kt_one_of(KT_SH_MONTH, w[i + 1].text) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `s` names a person, as a `Who` question asks for.
+priv fn kt_sh_who(s: str) -> bool {
+    let w: Vec<kt_Word> = kt_words_of(s)
+    if w.len() < 2 { return false }
+    for i in 1..w.len() {
+        if w[i].text != "i"
+            && kt_capital(s, w[i].start)
+            && !kt_one_of(KT_SH_WEEKDAY, w[i].text)
+            && !kt_one_of(KT_SH_MONTH, w[i].text) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `s` names a price, amount or share, as a `HowMuch` question asks for.
+priv fn kt_sh_money(s: str) -> bool {
+    let at: u64 = 0
+    while at < s.len() {
+        let d: std.text.Decoded = std.text.decode_char(s, at)
+        let c: u32 = d.c
+        let next: u64 = at + d.len
+        if (c == 0x24 || c == 0xA3 || c == 0x20AC || c == 0xA5)
+            && next < s.len()
+            && std.text.is_ascii_digit(s.byte(next)) {
+            return true
+        }
+        at = next
+    }
+    let w: Vec<kt_Word> = kt_words_of(s)
+    for i in 0..w.len() {
+        if kt_sh_numeric(w[i].text) {
+            if i + 1 < w.len() && (w[i + 1].text == "usd" || w[i + 1].text == "eur" || w[i + 1].text == "gbp") {
+                return true
+            }
+            if w[i].end < s.len() && s.byte(w[i].end) == '%' {
+                return true
+            }
+        }
+        if kt_one_of(KT_SH_PRICE_LEAD, w[i].text) {
+            let stop: u64 = std.num.min<u64>(w.len(), i + 5)
+            for j in i + 1..stop {
+                if kt_sh_numeric(w[j].text) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Whether `s` names a count, as a `HowMany` question asks for.
+priv fn kt_sh_many(s: str) -> bool {
+    for x in kt_words_of(s) {
+        if kt_sh_numeric(x.text) || kt_one_of(KT_SH_COUNT, x.text) { return true }
+    }
+    false
+}
+
+/// A question's first words as the kind of answer it is after.
+pub fn kt_want(question: str) -> kt_Want {
+    let w: Vec<kt_Word> = kt_words_of(question)
+    if w.len() == 0 { return .Other }
+    if kt_sh_at(w, 0, "what") && (kt_sh_at(w, 1, "time") || kt_sh_at(w, 1, "day") || kt_sh_at(w, 1, "date")) {
+        return .When
+    }
+    if kt_sh_at(w, 0, "when") { return .When }
+    if kt_sh_at(w, 0, "where") { return .Where }
+    if kt_sh_at(w, 0, "who") || kt_sh_at(w, 0, "whom") || kt_sh_at(w, 0, "whose") { return .Who }
+    if kt_sh_at(w, 0, "how") && kt_sh_at(w, 1, "much") { return .HowMuch }
+    for x in w {
+        if kt_one_of(KT_SH_MONEY, x.text) { return .HowMuch }
+    }
+    if kt_sh_at(w, 0, "how") && kt_sh_at(w, 1, "many") { return .HowMany }
+    if kt_one_of(KT_SH_YES_NO, w[0].text) { return .YesNo }
+    .Other
+}
+
+/// Whether a sentence has the shape a question of this kind asks for.
+pub fn kt_shape(s: str, want: kt_Want) -> bool {
+    match want {
+        .When => kt_sh_when(s)
+        .Where => kt_sh_where(s)
+        .Who => kt_sh_who(s)
+        .HowMuch => kt_sh_money(s)
+        .HowMany => kt_sh_many(s)
+        .YesNo => false
+        .Other => false
+    }
+}

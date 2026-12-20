@@ -1,0 +1,89 @@
+/// The person's remote image preferences. The account records where a choice was made;
+/// the choice applies to mail from that sender across accounts. Spam always blocks images.
+namespace post
+
+/// The full list after a read, an add or a removal, newest choice first.
+fn detail_img_list(mut db: sqlite.Db, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT sender, account, added_ms FROM image_sender ORDER BY added_ms DESC, sender")?
+    defer { let _ = try st.close() }
+    out.obj()
+    out.key("ImageSenders")
+    out.list()
+    while st.step()? {
+        out.obj()
+        out.field_text("sender", st.text(0)?)
+        if st.is_null(1)? { out.field_null("account") } else { out.field_text("account", st.text(1)?) }
+        out.field_int("added_ms", st.int(2)?)
+        out.end_obj()
+    }
+    out.end_list()
+    out.end_obj()
+}
+
+/// `ImageSenders`: the addresses and domains whose remote images may show.
+pub fn detail_image_senders(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !is_null(args) { fail invalid() }
+    detail_img_list(mut db, mut out)?
+}
+
+/// `AllowImages`: add a sender or restore a removed choice with its original time.
+/// Changing only where or when it was chosen leaves the reader's decision unchanged.
+pub fn detail_allow_images(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let normalized: Option<str> = detail_image_sender(want_text(args, "sender")?)
+    let .Some(sender) = normalized else { fail invalid() }
+    let account: Option<str> = opt_text(args, "account")?
+    if account is .Some(id) {
+        if !account_exists(mut db, id)? { fail invalid() }
+    }
+    let added: Option<i64> = opt_int(args, "added_ms")?
+    let added_ms: i64 = match added {
+        .Some(ms) => ms,
+        .None => {
+            if now_ms > 9223372036854775807 { fail invalid() }
+            now_ms.to_i64()
+        },
+    }
+    if added_ms < 0 { fail invalid() }
+    let listed: bool = has_row(mut db, "SELECT 1 FROM image_sender WHERE sender = ?1", [.Text(sender.clone())])?
+    exec(mut db, "INSERT INTO image_sender (sender, account, added_ms) VALUES (?1, ?2, ?3)
+        ON CONFLICT (sender) DO UPDATE SET account = excluded.account, added_ms = excluded.added_ms",
+        [.Text(sender.clone()), text_or_null(account), .Int(added_ms)])?
+    if !listed { let _ = bump(mut db)? }
+    detail_img_list(mut db, mut out)?
+}
+
+/// `ForbidImages`: remove just this address or domain. Removing it twice is harmless.
+pub fn detail_forbid_images(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let normalized: Option<str> = detail_image_sender(as_text(args)?)
+    let .Some(sender) = normalized else { fail invalid() }
+    exec(mut db, "DELETE FROM image_sender WHERE sender = ?1", [.Text(sender.clone())])?
+    if get_int(mut db, "SELECT changes()", [])? > 0 { let _ = bump(mut db)? }
+    detail_img_list(mut db, mut out)?
+}
+
+/// `SetAutoImages`: allow images for ordinary mail, or go back to the sender list.
+pub fn detail_set_auto_images(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let on: bool = as_bool(args)?
+    if detail_set_setting(mut db, DETAIL_AUTO_IMAGES, on)? { let _ = bump(mut db)? }
+    out.text("Configured")
+}
+
+/// A grant never overrides a protected mailbox.
+pub fn detail_image_guarded(mut db: sqlite.Db, rid: i64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    has_row(mut db, "SELECT 1 FROM placements p JOIN mailboxes b ON b.id = p.mailbox
+        WHERE p.rid = ?1 AND b.role IN ('junk','trash','drafts')", [.Int(rid)])?
+}
+
+/// The reader's decision for one stored message. Only an exact address or its whole
+/// domain can match the list. Nothing here loads an image.
+pub fn detail_images_allowed(mut db: sqlite.Db, page: detail_Page, address: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if page.auto_images { return true }
+    let normalized: Option<str> = detail_image_sender(address)
+    let .Some(sender) = normalized else { return false }
+    if sender.starts_with("@") { return false }
+    let at: u64 = sender.len()
+    while at > 0 && sender.byte(at - 1) != '@' { at -= 1 }
+    if at == 0 { return false }
+    let domain: str = sender[at - 1..sender.len()].clone()
+    has_row(mut db, "SELECT 1 FROM image_sender WHERE sender IN (?1, ?2)", [.Text(sender.clone()), .Text(domain)])?
+}

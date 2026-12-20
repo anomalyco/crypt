@@ -1,0 +1,699 @@
+/// Files, the attachment browser: every file in the mail, one conversation's, or the files one
+/// person sent (correspondent.blood), newest first under the months they came in, in the
+/// list's place. It opens from the command menu, Escape goes back to where it was opened,
+/// Return asks where to save the cursor's file (the one `FileStep.Destination` the reader's
+/// files use), O opens the conversation it came with and Space looks at it in the tray's own
+/// place (shelf_look.blood).
+///
+/// This file holds the feature's types and its control. The other shelf files add functions
+/// over these types and never add fields, variants or second definitions:
+///   shelf_wire.blood  the service's shapes: the filter's words, the Files command, its page
+///   shelf_text.blood  what a file is called, its month, and every sentence said about it
+///   shelf_view.blood  the band, the rows, the place's states, the keys
+///   shelf_look.blood  the look at one file, with a wire file and a view file of its own
+/// Nothing here reads a file, opens one or follows a path: a file is its metadata until the
+/// person chooses where to save it or asks to look at it, and the answers of a listing since
+/// replaced are dropped.
+namespace crypt
+
+/// Files asked for a page at a time (the service takes 1 to 200).
+pub const SHELF_PAGE: u64 = 60
+/// The most files one listing keeps: paging stops there, and the place says so.
+pub const SHELF_CAP: u64 = 1200
+/// The filter's words as the service is asked with them, in bytes at most (it refuses more
+/// than 1,024).
+pub const SHELF_QUERY_MAX: u64 = 200
+/// The next page is asked for when the cursor is this near the end of what is listed.
+pub const SHELF_AHEAD: u64 = 20
+/// A page's cursor, in bytes at most: it is the service's own and goes back as it came.
+pub const SHELF_CURSOR_MAX: u64 = 4096
+
+/// One file as the service lists it (`FileHit`): what it is, and the message it came with.
+/// Metadata only: nothing here is opened, run or fetched.
+@derive(Clone)
+pub struct ShelfFile {
+    /// The conversation it is in, the message it came with and its part: what `Attachment` takes.
+    key: Key = Key {}
+    message: str = ""
+    part: str = ""
+    /// Its file name, as the service made it safe.
+    name: str = ""
+    mime: str = ""
+    size: u64 = 0
+    /// Its bytes are with the service already (`cached`): a look asks only for such a file.
+    cached: bool = false
+    date_ms: i64 = 0
+    /// The local month it is dated in, as `year * 12 + month - 1` (shelf_text.blood
+    /// `shelf_month`): files are listed under their months.
+    month: i64 = 0
+    /// Who sent it: the name the message gives (else the address), and the address.
+    from: str = ""
+    address: str = ""
+    from_me: bool = false
+    /// The conversation's subject.
+    subject: str = ""
+}
+
+/// A page of files as read from the service's `FilePage` (shelf_wire.blood `shelf_page`).
+pub struct ShelfPage {
+    files: Vec<ShelfFile> = []
+    /// The cursor of the page after this one; "" at the end.
+    next: str = ""
+    /// Files in all, counted on a first page only (0 on a later one), and whether there are
+    /// more than were counted.
+    total: u64 = 0
+    capped: bool = false
+}
+
+/// Whose files a listing is, when it is one sender's: the account their mail is in and their
+/// address as the service keys it (quiet_mail_wire.blood `quiet_address`), never a name.
+/// `name` is only what the place calls them. No address: every sender's files.
+@derive(Clone)
+pub struct ShelfSender {
+    account: str = ""
+    address: str = ""
+    name: str = ""
+}
+
+/// What a file is, for a person: a word ("PDF", "Spreadsheet", "CSV") and an SF Symbol.
+pub struct ShelfKind {
+    word: str = "File"
+    glyph: str = "doc"
+}
+
+/// Files while it is open. `Shell.shelf` is the one value; a closed one keeps only `round`.
+pub struct Shelf {
+    open: bool = false
+    /// Whose files: this conversation's, else (no key) every file in All mail.
+    conversation: Key = Key {}
+    /// Of every file, only the ones this sender sent (correspondent.blood); no address: all.
+    sender: ShelfSender = ShelfSender {}
+    /// The band's words for the place: "Files", "Files in Menu boards", "Files from Ana Lima".
+    title: str = "Files"
+    /// The conversation Files was opened over: Escape reads it again. No key: the list.
+    back: Key = Key {}
+    back_title: str = ""
+    /// The filter: its field, and the words the files on screen were asked with.
+    query: ui.TextField = ui.TextField {}
+    asked: str = ""
+    /// Ties the service's answers to this listing: an opening, a new filter or a closing makes
+    /// every earlier asking stale (wire.blood retires it unsent, or drops its answer).
+    round: u64 = 0
+    /// In the service's order (newest first), page after page, each file once.
+    files: Vec<ShelfFile> = []
+    /// The last page's cursor: more to ask for. "" at the end.
+    next: str = ""
+    total: u64 = 0
+    capped: bool = false
+    /// The first page of this round is in (or failed).
+    answered: bool = false
+    /// A first page is on its way (since `asked_ms`); `paging` the same for a later one.
+    busy: bool = false
+    paging: bool = false
+    asked_ms: u64 = 0
+    /// Why the listing failed, in words for the person; "" when it did not. `more_fault`: a
+    /// later page didn't come, and the files listed stay.
+    fault: str = ""
+    more_fault: bool = false
+    /// The cursor, and the first file on screen: indexes into `files` (0 when there are none).
+    at: u64 = 0
+    first: u64 = 0
+    /// What the wheel has turned since the rows last moved a whole row, in points.
+    wheel: f32 = 0.0
+}
+
+/// Actions from the file list, filter and menu. Escape is `Act.Back`.
+@derive(Clone)
+pub enum ShelfAct {
+    /// Files, as every file in All mail.
+    Open
+    /// Files, as the files of the conversation being read, else the cursor's.
+    OpenConversation
+    /// The cursor: a file on, a file back, a page each way, the first, the last listed.
+    Next
+    Prev
+    PageDown
+    PageUp
+    First
+    Last
+    /// Ask where to save the cursor's file; `SaveAt`: a pressed row's (the cursor goes there).
+    Save
+    SaveAt { index: u64 }
+    /// Open the conversation the cursor's file came with; `ReadAt`: a row's own key.
+    Read
+    ReadAt { index: u64 }
+    /// The keys to the filter's field, its typing, and the keys back to the files.
+    Filter
+    Edit { change: ui.FieldChange }
+    Rows
+    /// Escape in the field: the filter is taken off and the keys go back to the files.
+    Clear
+    /// The listing failed: ask again. `More`: the same for a later page.
+    Again
+    More
+    /// Space: a look at the cursor's file in the tray's place, or the look that is up put away
+    /// (shelf_look.blood). `LookClose` puts it away; `LookAgain` asks again for a file that
+    /// didn't come; `LookScroll` is the keys' move of a text longer than the tray.
+    Look
+    LookClose
+    LookAgain
+    LookScroll { to: SlMove }
+}
+
+pub fn on_shelf_edit(move change: ui.FieldChange) -> Act { Act.Shelf { act: ShelfAct.Edit { change: move change } } }
+
+/// Files is what the tray shows and what the keys act on: open, with no conversation read
+/// over it and no message being written.
+pub fn shelf_showing(s: Shell) -> bool { s.shelf.open && !s.reader.open && !s.draft.open }
+
+/// Whether the files held are no longer the listing's: other words were asked a moment ago
+/// and their answer has not come. They stay on screen for that moment, so typing never blanks
+/// the rows between letters, and are let go after it: the place then says it is looking.
+pub fn shelf_stale(s: Shell) -> bool { s.shelf.busy && s.clock.now_ms >= s.shelf.asked_ms + 300 }
+
+/// A file's row at the density in force. Split view's two-line rows are the list's own.
+pub fn shelf_row_h(s: Shell) -> f32 {
+    if s.prefs.density == 0 { 32.0 } else if s.prefs.density == 2 { 42.0 } else { 36.0 }
+}
+
+/// The rows' viewport: the tray less a row's inset at its top and its foot, as the list's is.
+pub fn shelf_view_h(s: Shell) -> f32 { ui.nonneg_f32(metrics(s).tray.h - 2.0 * ROW_INSET) }
+
+/// Whether file `i` starts a month: the first listed, or one dated in another month than the
+/// file before it. Its month's words stand over it.
+pub fn shelf_heads(sh: Shelf, i: u64) -> bool {
+    i == 0 || (i < sh.files.len() && sh.files[i].month != sh.files[i - 1].month)
+}
+
+/// How many files show whole from `first` on, in `view` points of rows `row` tall: the first
+/// has its month over it, and so has each that starts one. One at least while any is listed.
+pub fn shelf_fit(sh: Shelf, first: u64, view: f32, row: f32) -> u64 {
+    let n = sh.files.len()
+    let used: f32 = 0.0
+    let count: u64 = 0
+    let i = first
+    while i < n {
+        let h: f32 = if i == first || shelf_heads(sh, i) { HEADING_H + row } else { row }
+        if used + h > view { break }
+        used += h
+        count += 1
+        i += 1
+    }
+    if count == 0 && first < n { 1 } else { count }
+}
+
+/// Whether the cursor's file is whole on screen. The wheel moves the rows and never the
+/// cursor, so it can be out of sight.
+fn shelf_seen(s: Shell) -> bool {
+    let n = s.shelf.files.len()
+    if n == 0 || s.shelf.at < s.shelf.first { return false }
+    s.shelf.at < s.shelf.first + shelf_fit(s.shelf, s.shelf.first, shelf_view_h(s), shelf_row_h(s))
+}
+
+/// Moves the rows the least that shows the cursor's file whole, its month over the first.
+fn shelf_reveal(mut s: Shell) {
+    let n = s.shelf.files.len()
+    if n == 0 {
+        s.shelf.at = 0
+        s.shelf.first = 0
+        return
+    }
+    if s.shelf.at >= n { s.shelf.at = n - 1 }
+    if s.shelf.first >= n { s.shelf.first = n - 1 }
+    if s.shelf.at <= s.shelf.first {
+        s.shelf.first = s.shelf.at
+        return
+    }
+    if shelf_seen(s) { return }
+    // The rows end on the cursor's file: walk back from it while the files over it still fit.
+    let view = shelf_view_h(s)
+    let row = shelf_row_h(s)
+    let first = s.shelf.at
+    let used: f32 = HEADING_H + row
+    while first > 0 {
+        let more: f32 = if shelf_heads(s.shelf, first) { HEADING_H + row } else { row }
+        if used + more > view { break }
+        used += more
+        first -= 1
+    }
+    s.shelf.first = first
+}
+
+/// Whether the next page should be asked for: the cursor or the rows near the end of what is
+/// listed, more to come, nothing of this listing on its way and room under `SHELF_CAP`.
+fn shelf_wants_more(s: Shell) -> bool {
+    let n = s.shelf.files.len()
+    if !s.shelf.open || n == 0 || n >= SHELF_CAP || s.shelf.next == "" { return false }
+    if s.shelf.busy || s.shelf.paging || s.shelf.more_fault { return false }
+    if s.shelf.at + SHELF_AHEAD >= n { return true }
+    let fit = shelf_fit(s.shelf, s.shelf.first, shelf_view_h(s), shelf_row_h(s))
+    s.shelf.first + 2 * fit >= n
+}
+
+fn shelf_more(mut s: Shell) {
+    s.shelf.paging = true
+    s.shelf.more_fault = false
+    request(mut s, .Files { round: s.shelf.round, more: true })
+}
+
+fn shelf_ahead(mut s: Shell) {
+    if shelf_wants_more(s) { shelf_more(mut s) }
+}
+
+/// Takes every Files asking still waiting off the queue: a new listing, or none, has made
+/// them stale. The one already on its way is dropped when it answers (`shelf_retired`).
+fn shelf_unqueue(mut s: Shell) {
+    let i: u64 = 0
+    while i < s.net.queue.len() {
+        if s.net.queue[i].kind is .Files { .. } {
+            let _ = s.net.queue.remove(i) ?? Req {}
+        } else { i += 1 }
+    }
+}
+
+/// The listing's first page, asked again: a new round, so whatever was asked of the one
+/// before it is retired. The files on screen stay until the answer takes their place.
+fn shelf_load(mut s: Shell) {
+    shelf_unqueue(mut s)
+    s.shelf.round += 1
+    s.shelf.busy = true
+    s.shelf.paging = false
+    s.shelf.more_fault = false
+    s.shelf.fault = ""
+    s.shelf.asked_ms = s.clock.now_ms
+    request(mut s, .Files { round: s.shelf.round, more: false })
+}
+
+/// The conversation the command menu's "Files in this conversation" means: the one being
+/// read, else the cursor's when it carries a file. No key when there is none.
+fn shelf_here(s: Shell) -> Key {
+    if s.reader.open { return s.reader.key.clone() }
+    if s.shelf.open { return Key {} }
+    if s.cursor_row() is .Some(i) && s.rows[i].attachment { return s.rows[i].key.clone() }
+    Key {}
+}
+
+/// Opens Files on `conversation`'s files (no key: every file). Not while a message is being
+/// written. A conversation being read is put away under it, and Escape reads it again.
+fn shelf_open(mut s: Shell, conversation: Key, title: str) {
+    shelf_show(mut s, conversation, title, ShelfSender {})
+}
+
+/// The same, with every file narrowed to the ones `sender` sent (no address: not narrowed).
+/// Whose files they are is set with the listing itself, before its first page is asked for.
+fn shelf_show(mut s: Shell, conversation: Key, title: str, sender: ShelfSender) {
+    if s.draft.open { return }
+    if s.picking() { let _ = picks_clear(mut s) }
+    let round = s.shelf.round
+    let back = Key {}
+    let back_title = ""
+    if s.reader.open {
+        back = s.reader.key.clone()
+        back_title = s.reader.title.clone()
+    } else if s.shelf.open {
+        back = s.shelf.back.clone()
+        back_title = s.shelf.back_title.clone()
+    }
+    s.shelf = Shelf {
+        open: true, round, conversation: conversation.clone(), sender: sender.clone(), title: title.clone(), back, back_title
+    }
+    s.prefs_open = false
+    s.folders_open = false
+    if s.reader.open { red_leave(mut s) }
+    red_blur(mut s)
+    shelf_load(mut s)
+}
+
+fn shelf_open_conversation(mut s: Shell) {
+    let key = shelf_here(s)
+    if key.none() { return }
+    let subject = if s.reader.open { s.reader.title.clone() } else if s.row_of(key) is .Some(i) { s.rows[i].subject.clone() } else { "" }
+    let title = if subject == "" { "Files in this conversation" } else { "Files in ${first_words(subject, 48)}" }
+    shelf_open(mut s, key, title)
+}
+
+/// Files is put away where it is, with nothing to go back to: the person went somewhere else.
+/// The round moves on, so an answer still owed to it is dropped.
+fn shelf_drop(mut s: Shell) {
+    shelf_unqueue(mut s)
+    let round = s.shelf.round + 1
+    s.shelf = Shelf { round }
+}
+
+/// Escape: Files is put away, and what it was opened over is back: the conversation, read
+/// again, else the list as it was.
+pub fn shelf_back(mut s: Shell) {
+    // A look at a file is put away first: Escape then shows the files again, as they were.
+    if shelf_look_close(mut s) { return }
+    let key = s.shelf.back.clone()
+    let title = s.shelf.back_title.clone()
+    shelf_drop(mut s)
+    red_blur(mut s)
+    if !key.none() { red_read(mut s, key, title) }
+}
+
+/// Before every `Act` (`reduce`): going to another place, tab or search puts Files away.
+pub fn shelf_before(mut s: Shell, act: Act) {
+    if !s.shelf.open { return }
+    if act is .PlacePick { .. } || act is .TabPick { .. } || act is .TabNext || act is .TabPrev
+        || act is .SearchOpen || act is .SearchSubmit || act is .SearchAccount { .. } {
+        shelf_drop(mut s)
+    }
+}
+
+/// The cursor to file `to`, as far as there are files; the rows follow it, and the next page
+/// is asked for ahead of the end.
+fn shelf_move(mut s: Shell, to: u64) {
+    let n = s.shelf.files.len()
+    if n == 0 { return }
+    s.shelf.at = if to >= n { n - 1 } else { to }
+    shelf_reveal(mut s)
+    shelf_ahead(mut s)
+}
+
+fn shelf_step(mut s: Shell, down: bool, by: u64) {
+    let at = s.shelf.at
+    if down { shelf_move(mut s, at + by) } else { shelf_move(mut s, if at > by { at - by } else { 0 }) }
+}
+
+/// A page of rows, less one so the eye keeps its place.
+fn shelf_page_rows(s: Shell) -> u64 {
+    let fit = shelf_fit(s.shelf, s.shelf.first, shelf_view_h(s), shelf_row_h(s))
+    if fit > 2 { fit - 1 } else { 1 }
+}
+
+/// A key never acts on a file out of sight: it brings it back, and the next press acts.
+fn shelf_target(mut s: Shell) -> Option<u64> {
+    if shelf_stale(s) || s.shelf.at >= s.shelf.files.len() { return .None }
+    if !shelf_seen(s) {
+        shelf_reveal(mut s)
+        return .None
+    }
+    .Some(s.shelf.at)
+}
+
+/// Asks where to save file `index`: the one `FileStep.Destination` the reader's files use.
+/// Its contents are asked of the service only once the person has chosen a place.
+fn shelf_save(mut s: Shell, index: u64) {
+    if !shelf_showing(s) || s.shelf.busy || index >= s.shelf.files.len() { return }
+    s.shelf.at = index
+    shelf_reveal(mut s)
+    if !(s.file is .Idle) {
+        s.say("Still saving the last file.", .Quiet, "", .Nothing, 3000)
+        return
+    }
+    let f = s.shelf.files[index]
+    if f.key.none() || f.message == "" || f.part == "" { return }
+    // The panel's suggestion is the file's own name made safe; a file without one is "Attachment".
+    let name = letter.safe_name(f.name)
+    if name == "" { name = "Attachment" }
+    s.file = .Destination { key: f.key.clone(), message: f.message.clone(), part: f.part.clone(), name }
+}
+
+/// Opens the conversation file `index` came with, the place staying under it: Escape there
+/// comes back to Files. The reader unfolds the file's own message when the conversation answers.
+fn shelf_conversation(mut s: Shell, index: u64) {
+    if !shelf_showing(s) || s.shelf.busy || index >= s.shelf.files.len() { return }
+    s.shelf.at = index
+    shelf_reveal(mut s)
+    let key = s.shelf.files[index].key.clone()
+    let title = s.shelf.files[index].subject.clone()
+    let message = s.shelf.files[index].message.clone()
+    let sent = s.shelf.files[index].date_ms
+    read_message(mut s, key, title, message, sent)
+}
+
+/// The filter's field changed: its words, as the service takes them, are asked when they differ
+/// from the ones on screen. An asking still on its way for other words is retired by the round.
+fn shelf_edit(mut s: Shell, change: ui.FieldChange) {
+    if !s.shelf.open || !s.shelf.conversation.none() { return }
+    let _ = s.shelf.query.apply_change(change)
+    let words = shelf_query(s.shelf.query.value)
+    if words == s.shelf.asked { return }
+    s.shelf.asked = move words
+    shelf_load(mut s)
+}
+
+/// Escape in the filter's field: the keys go back to the files, and a filter is taken off.
+fn shelf_clear(mut s: Shell) {
+    red_blur(mut s)
+    if s.shelf.query.value == "" { return }
+    s.shelf.query.set("")
+    if s.shelf.asked == "" { return }
+    s.shelf.asked = ""
+    shelf_load(mut s)
+}
+
+/// Whether Files' rows are what the pointer at `(x, y)` is over and nothing covers them, as
+/// `list_under` (shell.blood) says it of the list. A look at a file stands in their place:
+/// the wheel is then its text's own.
+pub fn shelf_under(s: Shell, m: Metrics, x: f32, y: f32) -> bool {
+    shelf_showing(s) && !shelf_look_up(s) && !pane_sheet_up(s) && m.tray.contains(x, y)
+}
+
+/// The wheel over Files: the rows move with it a row at a time and ask for the next page
+/// ahead of their end; the cursor stays on its file. True when the rows moved. The wheel is
+/// `host_input`'s (shell.blood), which does not call this yet: it is to, where `shelf_under`
+/// holds, as it calls `feed_scroll` for the list. Until then the keys and the band's two page
+/// keys move the files.
+pub fn shelf_wheel(mut s: Shell, dy: f32) -> bool {
+    let n = s.shelf.files.len()
+    if n == 0 || shelf_stale(s) || !std.f32.is_finite(dy) { return false }
+    let view = shelf_view_h(s)
+    let row = shelf_row_h(s)
+    let before = s.shelf.first
+    s.shelf.wheel += dy
+    while s.shelf.wheel >= row {
+        s.shelf.wheel -= row
+        // The last file whole on screen is as far as the rows go.
+        if s.shelf.first + shelf_fit(s.shelf, s.shelf.first, view, row) < n { s.shelf.first += 1 } else { s.shelf.wheel = 0.0 }
+    }
+    while s.shelf.wheel <= 0.0 - row {
+        s.shelf.wheel += row
+        if s.shelf.first > 0 { s.shelf.first -= 1 } else { s.shelf.wheel = 0.0 }
+    }
+    if s.shelf.first == before { return false }
+    shelf_ahead(mut s)
+    true
+}
+
+/// The service's answer to a Files asking of this round (`wire_answer`). A first page is the
+/// listing: its files take the place of the ones on screen, the cursor on the first. A later
+/// page adds the files not listed yet, up to `SHELF_CAP`. False for an answer of another shape.
+pub fn shelf_answer(mut s: Shell, more: bool, data: std.json.Value) -> bool {
+    let .Some(page) = shelf_page(data, SHELF_PAGE) else { return false }
+    // One sender's files are that sender's and nobody else's, or the page is no answer to what
+    // was asked: none of it is listed (shelf_wire.blood `shelf_only`).
+    if s.shelf.sender.address != "" && !shelf_only(s.shelf.sender, data, page.files) { return false }
+    let ShelfPage { files, next, total, capped } = move page
+    let c = s.clock
+    if more {
+        let listed = s.shelf.files.len()
+        let room: u64 = if listed < SHELF_CAP { SHELF_CAP - listed } else { 0 }
+        let fresh = shelf_fresh(s.shelf.files, files, room)
+        let added = fresh.len()
+        for f in mut fresh { f.month = shelf_month(f.date_ms, c) }
+        s.shelf.files.append_move(fresh)
+        s.shelf.paging = false
+        s.shelf.more_fault = false
+        s.shelf.next = move next
+        // A page of files already listed moves nothing on: it is not asked past.
+        if added > 0 { shelf_ahead(mut s) }
+        return true
+    }
+    for f in mut files { f.month = shelf_month(f.date_ms, c) }
+    s.shelf.files = move files
+    s.shelf.next = move next
+    s.shelf.total = total
+    s.shelf.capped = capped
+    s.shelf.answered = true
+    s.shelf.busy = false
+    s.shelf.paging = false
+    s.shelf.more_fault = false
+    s.shelf.fault = ""
+    s.shelf.at = 0
+    s.shelf.first = 0
+    s.shelf.wheel = 0.0
+    true
+}
+
+/// A Files asking of this round failed (`wire_failed`). A first page: the place says so, with
+/// the way to try again, and lists nothing it cannot stand behind. A later page: the files
+/// listed stay, and the foot says it. True always: the place says it, so the notice does not.
+pub fn shelf_failed(mut s: Shell, more: bool, words: str, away: bool) -> bool {
+    if more {
+        s.shelf.paging = false
+        s.shelf.more_fault = true
+        return true
+    }
+    s.shelf.files.clear()
+    s.shelf.next = ""
+    s.shelf.total = 0
+    s.shelf.capped = false
+    s.shelf.answered = true
+    s.shelf.busy = false
+    s.shelf.paging = false
+    s.shelf.more_fault = false
+    s.shelf.at = 0
+    s.shelf.first = 0
+    // The service being away is said as everywhere; any other refusal is just this.
+    s.shelf.fault = if away { words.clone() } else { "Couldn’t list these files." }
+    true
+}
+
+/// Whether a Files asking is no longer anyone's (`wire_retired`): Files was closed, or its
+/// listing was asked again since (another filter, another opening).
+pub fn shelf_retired(s: Shell, round: u64) -> bool { !s.shelf.open || round != s.shelf.round }
+
+/// The Files command for this listing (`wire_command`), written as it is sent: a later page
+/// names the cursor the last one gave.
+pub fn shelf_command(s: Shell, more: bool) -> str {
+    let after = if more { s.shelf.next.clone() } else { "" }
+    if s.shelf.sender.address != "" {
+        return shelf_ask_from(space_or(s, "@live"), s.shelf.sender, s.shelf.asked, after, SHELF_PAGE)
+    }
+    shelf_ask(space_or(s, "@live"), s.shelf.conversation, s.shelf.asked, after, SHELF_PAGE)
+}
+
+/// Whether the clock should paint again (`clock_tick`): "Looking for files…" waits a moment
+/// before it shows, so a listing that answers at once never flashes it. The same for a look
+/// at a file whose bytes are on their way.
+pub fn shelf_waiting(s: Shell) -> bool { shelf_showing(s) && (s.shelf.busy || shelf_look_waiting(s)) }
+
+/// Every `ShelfAct` (`reduce`).
+pub fn shelf_reduce(mut s: Shell, act: ShelfAct) -> ui.Cmd<Act> {
+    match act {
+        .Open => shelf_open(mut s, Key {}, "Files")
+        .OpenConversation => shelf_open_conversation(mut s)
+        .Next => shelf_step(mut s, true, 1)
+        .Prev => shelf_step(mut s, false, 1)
+        .PageDown => {
+            let by = shelf_page_rows(s)
+            shelf_step(mut s, true, by)
+        }
+        .PageUp => {
+            let by = shelf_page_rows(s)
+            shelf_step(mut s, false, by)
+        }
+        .First => shelf_move(mut s, 0)
+        .Last => {
+            let n = s.shelf.files.len()
+            if n > 0 { shelf_move(mut s, n - 1) }
+        }
+        .Save => {
+            if shelf_target(mut s) is .Some(i) { shelf_save(mut s, i) }
+        }
+        .SaveAt { index } => shelf_save(mut s, index)
+        .Read => {
+            if shelf_target(mut s) is .Some(i) { shelf_conversation(mut s, i) }
+        }
+        .ReadAt { index } => shelf_conversation(mut s, index)
+        .Filter => {
+            if shelf_showing(s) && s.shelf.conversation.none() {
+                // The filter's field is the rows' band's: a look at a file is put away for it.
+                let _ = shelf_look_close(mut s)
+                s.focus_next = fid_shelf()
+            }
+        }
+        .Edit { change } => shelf_edit(mut s, change)
+        .Rows => red_blur(mut s)
+        .Clear => shelf_clear(mut s)
+        .Again => {
+            if s.shelf.open && s.shelf.fault != "" { shelf_load(mut s) }
+        }
+        .More => {
+            if s.shelf.open && s.shelf.more_fault && s.shelf.next != "" { shelf_more(mut s) }
+        }
+        .Look => shelf_look_toggle(mut s)
+        .LookClose => { let _ = shelf_look_close(mut s) }
+        .LookAgain => shelf_look_again(mut s)
+        .LookScroll { to } => shelf_look_move(mut s, to)
+    }
+    // A look that is up goes with the cursor to the file it moved to, or goes when Files did.
+    shelf_look_follow(mut s)
+    ui.Cmd<Act>.None
+}
+
+/// Whether a command of the menu may run while Files covers the list: Files' own, and the
+/// ones that act on no conversation. What is seen is what is acted on, so a command for the
+/// row behind Files is not offered (`shelf_cover`).
+fn shelf_allows(act: Act) -> bool {
+    match act {
+        .Shortcuts | .Automatic { .. } | .Download { .. } => true
+        .Shelf { .. } | .Back | .Compose | .ComposeFrom { .. } | .Undo | .SearchOpen | .SearchAccount { .. } => true
+        .ToggleFolders | .PlacePick { .. } | .CheckMail | .InboxCheck { .. } | .DraftsList | .DraftReopen | .TaskList | .Out { .. } => true
+        .SetSplit { .. } | .SetDark { .. } | .SetDensity { .. } | .TextSize { .. } | .ArchiveCodes { .. } | .PrefsOpen => true
+        .Nav { .. } | .Native { .. } => true
+        .SignatureOpen { .. } | .FromMenu { .. } | .ImapChoose { .. } | .NameAccount { .. } => true
+        .Extra { .. } => extra_allows_shelf(act)
+        _ => false
+    }
+}
+
+/// Files' own commands, first in the menu while it has the keys (palette.blood `pal_commands`).
+pub fn shelf_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if !shelf_showing(s) { return }
+    let listed = if shelf_stale(s) { 0 } else { s.shelf.files.len() }
+    if s.shelf.at < listed {
+        let f = s.shelf.files[s.shelf.at]
+        pal_offer(mut table, mut hits, query, "Open file", first_words(f.name, 60), "", "open external app launch attachment",
+            Act.Extra { act: .OpenShelfFile })
+        pal_offer(mut table, mut hits, query, "Save file…", first_words(f.name, 60), "↩", "download attachment export",
+            Act.Shelf { act: ShelfAct.Save })
+        pal_offer(mut table, mut hits, query, "Open conversation", first_words(f.subject, 60), "O", "message email thread",
+            Act.Shelf { act: ShelfAct.Read })
+    }
+    shelf_look_commands(s, query, mut table, mut hits)
+    if s.shelf.conversation.none() {
+        pal_offer(mut table, mut hits, query, "Filter files", "", "/", "search find", Act.Shelf { act: ShelfAct.Filter })
+    }
+    if listed > 1 {
+        pal_offer(mut table, mut hits, query, "Next file", "", "J", "", Act.Shelf { act: ShelfAct.Next })
+        pal_offer(mut table, mut hits, query, "Previous file", "", "K", "", Act.Shelf { act: ShelfAct.Prev })
+    }
+    if s.shelf.fault != "" {
+        pal_offer(mut table, mut hits, query, "Try again", "", "", "retry reload files", Act.Shelf { act: ShelfAct.Again })
+    }
+    // Escape puts a look away before it closes Files: the look's own row says so.
+    if !shelf_look_up(s) { pal_offer(mut table, mut hits, query, "Close files", "", "Esc", "back", Act.Back) }
+}
+
+/// The ways into Files the command menu offers from where the person is: every file, and the
+/// files of the conversation being read (else the cursor's, when it carries one).
+pub fn shelf_entries(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if shelf_showing(s) || s.draft.open { return }
+    pal_offer(mut table, mut hits, query, "Files", "", "", "attachments", Act.Shelf { act: ShelfAct.Open })
+    if !shelf_here(s).none() {
+        pal_offer(mut table, mut hits, query, "Files in this conversation", "", "", "attachments",
+            Act.Shelf { act: ShelfAct.OpenConversation })
+    }
+}
+
+/// While Files covers the list the menu keeps only what `shelf_allows`: nothing is done to
+/// the row behind it. The reader's look at a file covers its conversation the same way and
+/// keeps what it allows (reader_preview.blood). `hits` name rows of `table`, so both are
+/// rebuilt together.
+pub fn shelf_cover(s: Shell, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let looking = reader_preview_up(s)
+    if !shelf_showing(s) && !looking { return }
+    let out = table.len()
+    let kept: Vec<PaletteItem> = []
+    let place: Vec<u64> = []
+    for item in table {
+        let keep = if looking { reader_preview_allows(item.act) } else { shelf_allows(item.act) }
+        if keep {
+            place.push(kept.len())
+            kept.push(item.clone())
+        } else {
+            place.push(out)
+        }
+    }
+    let found: Vec<PalHit> = []
+    for h in hits {
+        if h.at < place.len() && place[h.at] != out { found.push(PalHit { score: h.score, at: place[h.at] }) }
+    }
+    table.clear()
+    table.append_move(kept)
+    hits.clear()
+    hits.append_move(found)
+}

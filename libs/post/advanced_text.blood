@@ -1,0 +1,591 @@
+/// The query language beyond the store's own search words, and the words a saved split's query
+/// is searched by: `advt_engine_text`, `advt_readable` and `advt_unread_text` for saved splits,
+/// and `advt_lower` for lowering OR groups, `sort:`, `category:`, `me`, `filename:`, `is:sales`,
+/// hour ages, date slashes and aliases into the store's search words. Filters over what this
+/// store does not keep (offers and file text) match nothing.
+namespace post
+
+/// One parsed operator token: its lowercased name, raw suffix after `:`, and unquoted value.
+priv struct advt_Op {
+    name: str
+    rest: str
+    val: str
+}
+
+/// One token's fate after the first pass of `advt_lower`, kept in token order.
+priv enum advt_Step {
+    Fixed { text: str }
+    Extra { extra: adv_Extra }
+    Text { group: u64, text: str }
+    Me { group: u64, kind: u8, raw: str }
+}
+
+/// One kept token or OR alternative at its original step position `pos`.
+priv struct advt_Alt {
+    pos: u64
+    text: str
+    plain: bool
+}
+
+priv fn advt_is_op_name(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn advt_unquote_one(s: str) -> str {
+    let a: u64 = if s.len() > 0 && s.byte(0) == '"' { 1 } else { 0 }
+    let b: u64 = if s.len() > a && s.byte(s.len() - 1) == '"' { s.len() - 1 } else { s.len() }
+    s[a..b].clone()
+}
+
+priv fn advt_parse_op(tk: q_RawToken) -> Option<advt_Op> {
+    if tk.quoted { return .None }
+    let colon: u64 = tk.raw.find(":") ?? tk.raw.len()
+    if colon == 0 || colon >= tk.raw.len() { return .None }
+    let head: str = tk.raw[0..colon].clone()
+    if !advt_is_op_name(head) { return .None }
+    let rest: str = tk.raw[colon + 1..tk.raw.len()].clone()
+    let val: str = advt_unquote_one(rest)
+    .Some(advt_Op { name: lower(head), rest, val })
+}
+
+priv fn advt_is_store_op(op: str) -> bool {
+    op == "from"
+        || op == "to"
+        || op == "subject"
+        || op == "has"
+        || op == "is"
+        || op == "task"
+        || op == "due"
+        || op == "in"
+        || op == "before"
+        || op == "after"
+        || op == "older_than"
+        || op == "newer_than"
+}
+
+priv fn advt_is_plain(raw: str) -> bool {
+    if raw.len() == 0 || raw.byte(0) == '"' { return false }
+    let colon: u64 = raw.find(":") ?? raw.len()
+    if colon < raw.len() && advt_is_store_op(lower(raw[0..colon])) { return false }
+    true
+}
+
+priv fn advt_is_known_is(lv: str) -> bool {
+    lv == "unread"
+        || lv == "read"
+        || lv == "starred"
+        || lv == "unstarred"
+        || lv == "pinned"
+        || lv == "watched"
+        || lv == "muted"
+        || lv == "unanswered"
+        || lv == "waiting"
+        || lv == "direct"
+        || lv == "group"
+        || lv == "task"
+        || lv == "overdue"
+        || lv == "sales"
+        || lv == "expired"
+}
+
+priv fn advt_is_known_has(lv: str) -> bool {
+    lv == "attachment" || lv == "attachments"
+}
+
+priv fn advt_is_valid_category(lv: str) -> bool {
+    lv == "primary"
+        || lv == "promotions"
+        || lv == "social"
+        || lv == "updates"
+        || lv == "forums"
+        || lv == "category_personal"
+        || lv == "category_promotions"
+        || lv == "category_social"
+        || lv == "category_updates"
+        || lv == "category_forums"
+}
+
+/// `is:` values Crypt works out from who answered whom, which this store cannot.
+priv fn advt_is_unworked(lv: str) -> bool {
+    lv == "unanswered" || lv == "waiting" || lv == "direct" || lv == "group"
+}
+
+priv fn advt_all_digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn advt_rewrite_date(val: str) -> Option<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..val.len() {
+        let b: u8 = val.byte(i)
+        if b == '-' || b == '/' {
+            parts.push(val[start..i].clone())
+            start = i + 1
+            if parts.len() > 3 { return .None }
+        }
+    }
+    parts.push(val[start..val.len()].clone())
+    if parts.len() != 3 { return .None }
+    let yr: str = parts[0].clone()
+    let mo: str = parts[1].clone()
+    let dy: str = parts[2].clone()
+    if yr.len() != 4 || !advt_all_digits(yr) { return .None }
+    if (mo.len() != 1 && mo.len() != 2) || !advt_all_digits(mo) { return .None }
+    if (dy.len() != 1 && dy.len() != 2) || !advt_all_digits(dy) { return .None }
+    let mm: str = if mo.len() == 1 { "0${mo}" } else { mo }
+    let dd: str = if dy.len() == 1 { "0${dy}" } else { dy }
+    let padded: str = "${yr}-${mm}-${dd}"
+    if padded == val { return .None }
+    .Some(padded)
+}
+
+priv fn advt_is_hours(val: str) -> bool {
+    if val.len() < 2 { return false }
+    let unit: u8 = val.byte(val.len() - 1)
+    if unit != 'h' && unit != 'H' { return false }
+    advt_all_digits(val[0..val.len() - 1])
+}
+
+priv fn advt_hour_cutoff(val: str, now_ms: u64) -> Option<i64> {
+    if val.len() < 2 || now_ms > 9223372036854775807 { return .None }
+    let digits: str = val[0..val.len() - 1].clone()
+    let n: i64 = std.num.parse_i64(digits) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if n < 0 { return .None }
+    let age_ms: i64 = n.checked_mul(3600000) catch {
+        std.Overflow { .. } => return .None,
+    }
+    let cutoff: i64 = now_ms.to_i64().checked_sub(age_ms) catch {
+        std.Overflow { .. } => return .None,
+    }
+    .Some(cutoff)
+}
+
+priv fn advt_copy_extra(e: adv_Extra) -> adv_Extra {
+    match e {
+        .FromMe => .FromMe,
+        .ToMe => .ToMe,
+        .CcMe => .CcMe,
+        .Filename { needle } => .Filename { needle: needle.clone() },
+        .Sales => .Sales,
+        .After { ms } => .After { ms },
+        .Before { ms } => .Before { ms },
+    }
+}
+
+priv fn advt_asks_read(query: str) -> bool {
+    let asks: bool = false
+    for tk in q_tokenize(query) {
+        if advt_parse_op(tk) is .Some(op) {
+            if op.name == "is" {
+                let lv: str = lower(op.val)
+                if lv == "read" {
+                    asks = true
+                } else if lv == "unread" {
+                    asks = false
+                }
+            }
+        }
+    }
+    asks
+}
+
+priv fn advt_add_to_group(mut group_sizes: Vec<u64>, was_joined: bool) -> u64 {
+    if was_joined && group_sizes.len() > 0 {
+        let last: u64 = group_sizes.len() - 1
+        group_sizes[last] = group_sizes[last] + 1
+        return last
+    }
+    let idx: u64 = group_sizes.len()
+    group_sizes.push(1)
+    idx
+}
+
+priv fn advt_has_pos(items: Vec<advt_Alt>, target: u64) -> bool {
+    for it in items {
+        if it.pos == target { return true }
+    }
+    false
+}
+
+/// Whether there is something to search for: not empty, at most ADV_TEXT_MAX bytes.
+pub fn advt_readable(text: str) -> bool {
+    text.len() > 0 && text.len() <= ADV_TEXT_MAX
+}
+
+/// A saved split's query as the search field would send it to the store.
+pub fn advt_engine_text(query: str) -> str {
+    let kept: Vec<str> = []
+    for tk in q_tokenize(query) {
+        if tk.raw.len() > 1 && tk.raw.byte(0) == '-' { continue }
+        if advt_parse_op(tk) is .Some(op) {
+            if op.val.len() == 0 { continue }
+            if op.name == "is" {
+                if !advt_is_known_is(lower(op.val)) {
+                    kept.push(op.val.clone())
+                } else {
+                    kept.push(tk.raw.clone())
+                }
+            } else if op.name == "has" {
+                if !advt_is_known_has(lower(op.val)) {
+                    kept.push(op.val.clone())
+                } else {
+                    kept.push(tk.raw.clone())
+                }
+            } else {
+                kept.push(tk.raw.clone())
+            }
+        } else {
+            kept.push(tk.raw.clone())
+        }
+    }
+    std.text.join(kept, " ")
+}
+
+/// The search that tallies a saved split's unread mail; None when it has none to tally.
+pub fn advt_unread_text(query: str, text: str) -> Option<str> {
+    if !advt_readable(text) || advt_asks_read(query) { return .None }
+    let unread: str = "is:unread ${text}"
+    if advt_readable(unread) { .Some(unread) } else { .None }
+}
+
+/// `text` read in the whole query language: what is left for the store's own parser, and what was
+/// taken out of it first.
+pub fn advt_lower(text: str, now_ms: u64, own: Vec<str>) -> adv_Lowered {
+    let tokens: Vec<q_RawToken> = q_tokenize(text)
+    let extended: bool = false
+    let order: adv_Order = .Newest
+    let ordered: bool = false
+    let never: bool = false
+    let rejected: Vec<q_Rejected> = []
+    let joined: bool = false
+    let group_sizes: Vec<u64> = []
+    let steps: Vec<advt_Step> = []
+
+    for i in 0..tokens.len() {
+        let tk = tokens[i]
+        if !tk.quoted && tk.raw == "OR" && i + 1 < tokens.len() {
+            extended = true
+            if group_sizes.len() == 0 {
+                rejected.push(q_Rejected { token: "OR", reason: "orNeedsText" })
+            } else {
+                joined = true
+            }
+            continue
+        }
+        let was_joined: bool = joined
+        joined = false
+
+        if advt_parse_op(tk) is .Some(op) {
+            if op.val.len() > 0 {
+                let lv: str = lower(op.val)
+                if op.name == "sort" {
+                    extended = true
+                    if lv == "newest" {
+                        order = .Newest
+                        ordered = true
+                    } else if lv == "oldest" {
+                        order = .Oldest
+                        ordered = true
+                    } else {
+                        rejected.push(q_Rejected { token: tk.raw.clone(), reason: "unknownSort" })
+                        never = true
+                    }
+                    if was_joined {
+                        rejected.push(q_Rejected { token: tk.raw.clone(), reason: "orNeedsText" })
+                    }
+                    continue
+                }
+                if op.name == "category" {
+                    extended = true
+                    never = true
+                    if !advt_is_valid_category(lv) {
+                        rejected.push(q_Rejected { token: tk.raw.clone(), reason: "unknownCategory" })
+                    }
+                    if was_joined {
+                        rejected.push(q_Rejected { token: tk.raw.clone(), reason: "orNeedsText" })
+                    }
+                    continue
+                }
+                if op.name == "is" && lv == "sales" {
+                    extended = true
+                    steps.push(.Extra { extra: .Sales })
+                    if was_joined {
+                        rejected.push(q_Rejected { token: tk.raw.clone(), reason: "orNeedsText" })
+                    }
+                    continue
+                }
+                // Filters over what this store does not keep narrow to nothing, as they do in
+                // a profile without that data; one it cannot work out is refused as well.
+                let unworked: bool = op.name == "is" && advt_is_unworked(lv)
+                if unworked || (op.name == "is" && lv == "expired") || op.name == "attachment" {
+                    extended = true
+                    never = true
+                    if unworked {
+                        rejected.push(q_Rejected { token: tk.raw.clone(), reason: "unknownIs" })
+                    }
+                    if was_joined {
+                        rejected.push(q_Rejected { token: tk.raw.clone(), reason: "orNeedsText" })
+                    }
+                    continue
+                }
+                if op.name == "filename" {
+                    extended = true
+                    steps.push(.Extra { extra: .Filename { needle: lv } })
+                    if was_joined {
+                        rejected.push(q_Rejected { token: tk.raw.clone(), reason: "orNeedsText" })
+                    }
+                    continue
+                }
+                if (op.name == "older_than" || op.name == "newer_than") && advt_is_hours(op.val) {
+                    extended = true
+                    if advt_hour_cutoff(op.val, now_ms) is .Some(ms) {
+                        let ex: adv_Extra = if op.name == "older_than" { .Before { ms } } else { .After { ms } }
+                        steps.push(.Extra { extra: ex })
+                    } else {
+                        rejected.push(q_Rejected { token: tk.raw.clone(), reason: "badAge" })
+                    }
+                    if was_joined {
+                        rejected.push(q_Rejected { token: tk.raw.clone(), reason: "orNeedsText" })
+                    }
+                    continue
+                }
+                if (op.name == "from" || op.name == "to" || op.name == "cc") && lv == "me" {
+                    extended = true
+                    let kind: u8 = if op.name == "from" { 0 } else if op.name == "to" { 1 } else { 2 }
+                    let g: u64 = advt_add_to_group(mut group_sizes, was_joined)
+                    steps.push(.Me { group: g, kind, raw: tk.raw.clone() })
+                    continue
+                }
+                if op.name == "label" {
+                    extended = true
+                    steps.push(.Fixed { text: "in:${op.rest}" })
+                    if was_joined {
+                        rejected.push(q_Rejected { token: tk.raw.clone(), reason: "orNeedsText" })
+                    }
+                    continue
+                }
+                if op.name == "cc" {
+                    extended = true
+                    let g: u64 = advt_add_to_group(mut group_sizes, was_joined)
+                    steps.push(.Text { group: g, text: "to:${op.rest}" })
+                    continue
+                }
+                if op.name == "has" && lv == "attachments" {
+                    extended = true
+                    steps.push(.Fixed { text: "has:attachment" })
+                    if was_joined {
+                        rejected.push(q_Rejected { token: tk.raw.clone(), reason: "orNeedsText" })
+                    }
+                    continue
+                }
+                if op.name == "in" && lv == "draft" {
+                    extended = true
+                    steps.push(.Fixed { text: "in:drafts" })
+                    if was_joined {
+                        rejected.push(q_Rejected { token: tk.raw.clone(), reason: "orNeedsText" })
+                    }
+                    continue
+                }
+                if op.name == "in" && lv == "bin" {
+                    extended = true
+                    steps.push(.Fixed { text: "in:trash" })
+                    if was_joined {
+                        rejected.push(q_Rejected { token: tk.raw.clone(), reason: "orNeedsText" })
+                    }
+                    continue
+                }
+                if op.name == "before" || op.name == "after" {
+                    let kept_date: str = if advt_rewrite_date(op.val) is .Some(padded) {
+                        extended = true
+                        "${op.name}:${padded}"
+                    } else {
+                        tk.raw.clone()
+                    }
+                    steps.push(.Fixed { text: kept_date })
+                    if was_joined {
+                        rejected.push(q_Rejected { token: tk.raw.clone(), reason: "orNeedsText" })
+                    }
+                    continue
+                }
+                if op.name == "from" || op.name == "to" || op.name == "subject" {
+                    let g: u64 = advt_add_to_group(mut group_sizes, was_joined)
+                    steps.push(.Text { group: g, text: tk.raw.clone() })
+                    continue
+                }
+                if advt_is_store_op(op.name) {
+                    steps.push(.Fixed { text: tk.raw.clone() })
+                    if was_joined {
+                        rejected.push(q_Rejected { token: tk.raw.clone(), reason: "orNeedsText" })
+                    }
+                    continue
+                }
+            } else if advt_is_store_op(op.name) {
+                steps.push(.Fixed { text: tk.raw.clone() })
+                if was_joined {
+                    rejected.push(q_Rejected { token: tk.raw.clone(), reason: "orNeedsText" })
+                }
+                continue
+            }
+        }
+
+        let g: u64 = advt_add_to_group(mut group_sizes, was_joined)
+        steps.push(.Text { group: g, text: tk.raw.clone() })
+    }
+
+    if !extended {
+        return adv_Lowered {
+            variants: [text.clone()],
+            extras: [],
+            order: .Newest,
+            ordered: false,
+            never: false,
+            rejected: [],
+        }
+    }
+
+    let extras: Vec<adv_Extra> = []
+    let fixed: Vec<advt_Alt> = []
+    let groups: Vec<Vec<advt_Alt>> = []
+    for _ in 0..group_sizes.len() {
+        let empty_group: Vec<advt_Alt> = []
+        groups.push(empty_group)
+    }
+    let last_plain_pos: Option<u64> = .None
+
+    for pos in 0..steps.len() {
+        match steps[pos] {
+            .Extra { extra } => extras.push(advt_copy_extra(extra)),
+            .Fixed { text: ft } => {
+                let p: bool = advt_is_plain(ft)
+                if p { last_plain_pos = .Some(pos) }
+                fixed.push(advt_Alt { pos, text: ft.clone(), plain: p })
+            },
+            .Text { group, text: tt } => {
+                let p: bool = advt_is_plain(tt)
+                if p { last_plain_pos = .Some(pos) }
+                groups[group].push(advt_Alt { pos, text: tt.clone(), plain: p })
+            },
+            .Me { group, kind, raw } => {
+                if group_sizes[group] <= 1 {
+                    let me_ex: adv_Extra = if kind == 0 { .FromMe } else if kind == 1 { .ToMe } else { .CcMe }
+                    extras.push(me_ex)
+                } else if own.len() == 0 {
+                    let kept_me: str = if kind == 2 { "to:me" } else { raw.clone() }
+                    groups[group].push(advt_Alt { pos, text: kept_me, plain: false })
+                } else {
+                    let prefix: str = if kind == 0 { "from:" } else { "to:" }
+                    for addr in own {
+                        groups[group].push(advt_Alt { pos, text: "${prefix}${addr}", plain: false })
+                    }
+                }
+            },
+        }
+    }
+
+    let active_groups: Vec<Vec<advt_Alt>> = []
+    for grp in groups {
+        if grp.len() > 0 {
+            let copy_grp: Vec<advt_Alt> = []
+            for a in grp {
+                copy_grp.push(advt_Alt { pos: a.pos, text: a.text.clone(), plain: a.plain })
+            }
+            active_groups.push(copy_grp)
+        }
+    }
+
+    let ways: u64 = 1
+    let too_many: bool = false
+    for grp in active_groups {
+        if grp.len() > 64 || ways * grp.len() > 64 {
+            too_many = true
+            break
+        }
+        ways = ways * grp.len()
+    }
+    if too_many {
+        rejected.push(q_Rejected { token: "OR", reason: "orNeedsText" })
+        return adv_Lowered {
+            variants: [text.clone()],
+            extras,
+            order,
+            ordered,
+            never: true,
+            rejected,
+        }
+    }
+
+    let g_count: u64 = active_groups.len()
+    let choice: Vec<u64> = []
+    for _ in 0..g_count { choice.push(0) }
+    let variants: Vec<str> = []
+
+    while true {
+        let chosen: Vec<advt_Alt> = []
+        for f in fixed {
+            chosen.push(advt_Alt { pos: f.pos, text: f.text.clone(), plain: f.plain })
+        }
+        for gi in 0..g_count {
+            let picked = active_groups[gi][choice[gi]]
+            chosen.push(advt_Alt { pos: picked.pos, text: picked.text.clone(), plain: picked.plain })
+        }
+        chosen.sort_by(|a: advt_Alt, b: advt_Alt| -> std.Ordering { a.pos.cmp(b.pos) })
+
+        let keeps_p: bool = match last_plain_pos {
+            .Some(pp) => advt_has_pos(chosen, pp),
+            .None => true,
+        }
+        let words: Vec<str> = []
+        for it in chosen {
+            if !keeps_p && it.plain && !it.text.contains("\"") {
+                words.push("\"${it.text}\"")
+            } else {
+                words.push(it.text.clone())
+            }
+        }
+        let variant: str = std.text.join(words, " ")
+        if !variants.contains(variant) {
+            variants.push(variant)
+        }
+
+        let idx: u64 = g_count
+        let advanced: bool = false
+        while idx > 0 {
+            idx -= 1
+            if choice[idx] + 1 < active_groups[idx].len() {
+                choice[idx] = choice[idx] + 1
+                advanced = true
+                break
+            }
+            choice[idx] = 0
+        }
+        if !advanced { break }
+    }
+
+    if variants.len() == 0 {
+        variants.push("")
+    }
+
+    adv_Lowered {
+        variants,
+        extras,
+        order,
+        ordered,
+        never,
+        rejected,
+    }
+}

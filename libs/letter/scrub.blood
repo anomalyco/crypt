@@ -1,0 +1,305 @@
+/// Remove blind-copy fields from a forwarded original and its nested messages. Read MIME
+/// conservatively and copy all other bytes, including the original line breaks, verbatim.
+namespace letter
+
+/// A message or part's header extent and the two fields needed to walk its body.
+/// A repeated field is ambiguous even if its values happen to agree.
+@derive(Copy, Eq)
+struct ScrubHead {
+    body: u64
+    types: u64 = 0
+    media: Cut
+    encodings: u64 = 0
+    encoding: Cut
+}
+
+/// Rust's ASCII trim includes form feed as well as folding white space.
+fn scrub_blank(b: u8) -> bool {
+    is_fws(b) || b == 12
+}
+
+/// The end of a field name or line without trailing ASCII white space.
+fn scrub_trim(raw: [u8], at: u64, end: u64) -> u64 {
+    let i = end
+    while i > at && scrub_blank(raw[i - 1]) { i -= 1 }
+    i
+}
+
+/// Copy the header block through its empty line, omitting blind fields only on messages.
+/// A continuation belongs to a valid field; one with no such field ends the readable block.
+fn scrub_head(raw: [u8], at: u64, end: u64, message: bool, mut out: std.bytes.Bytes) -> ScrubHead {
+    let empty = Cut { at, end: at }
+    let head = ScrubHead { body: at, media: empty, encoding: empty }
+    let copy_at = at
+    let i = at
+    while i < end {
+        if is_wsp(raw[i]) { break }
+        let line = line_next(raw, i, end)
+        if line.at == i {
+            i = line.end
+            break
+        }
+        let colon = std.bytes.find_byte(raw, i, line.at, ':')
+        let name_end = scrub_trim(raw, i, colon)
+        let named = colon < line.at && name_end > i
+        if named {
+            for j in i..name_end {
+                if raw[j] <= 32 || raw[j] >= 127 {
+                    named = false
+                    break
+                }
+            }
+        }
+        if !named {
+            i = line.end
+            continue
+        }
+        let next = line.end
+        while next < end && is_wsp(raw[next]) {
+            let more = line_next(raw, next, end)
+            next = more.end
+        }
+        if message && (std.bytes.eq_ignore_ascii_case(raw, i, name_end, "bcc")
+            || std.bytes.eq_ignore_ascii_case(raw, i, name_end, "resent-bcc")) {
+            out.push_bytes(raw[copy_at..i])
+            copy_at = next
+        } else if std.bytes.eq_ignore_ascii_case(raw, i, name_end, "content-type") {
+            head.types += 1
+            if head.types == 1 { head.media = Cut { at: colon + 1, end: next } }
+        } else if std.bytes.eq_ignore_ascii_case(raw, i, name_end, "content-transfer-encoding") {
+            head.encodings += 1
+            if head.encodings == 1 { head.encoding = Cut { at: colon + 1, end: next } }
+        }
+        i = next
+    }
+    out.push_bytes(raw[copy_at..i])
+    head.body = i
+    head
+}
+
+/// Unfold only for inspection. These bytes never replace any part of the original.
+fn scrub_value(raw: [u8], value: Cut) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    let i = value.at
+    while i < value.end {
+        let line = line_next(raw, i, value.end)
+        let start = i
+        while start < line.at && scrub_blank(raw[start]) { start += 1 }
+        let stop = scrub_trim(raw, start, line.at)
+        if i > value.at { out.push_byte(' ') }
+        out.push_bytes(raw[start..stop])
+        i = line.end
+    }
+    out.into_vec()
+}
+
+/// An embedded message is readable only when its bytes have not been transfer encoded.
+fn scrub_identity(raw: [u8], head: ScrubHead) -> bool {
+    if head.encodings == 0 { return true }
+    if head.encodings > 1 { return false }
+    let value = scrub_value(raw, head.encoding)
+    let token = mime_token_text(value, Cut { at: 0, end: value.len() })
+    token == "7bit" || token == "8bit" || token == "binary"
+}
+
+/// A strict parameter has exactly one token or one closed quoted string for its value.
+@derive(Copy, Eq)
+struct ScrubParam {
+    name: Cut
+    value: Cut
+}
+
+/// Distinguish a real closing quote from an unterminated string ending in an escaped quote.
+fn scrub_closed(raw: [u8], at: u64, end: u64) -> bool {
+    if end - at < 2 || raw[end - 1] != '"' { return false }
+    let i = end - 1
+    let escaped = false
+    while i > at && raw[i - 1] == '\\' {
+        escaped = !escaped
+        i -= 1
+    }
+    !escaped
+}
+
+/// Read one nonempty segment. Stray text after a value makes the whole type ambiguous.
+fn scrub_param(raw: [u8], at: u64, end: u64) -> Option<ScrubParam> {
+    let name_end = token_end(raw, at, end)
+    if name_end == at { return .None }
+    let eq = skip_cfws(raw, name_end, end)
+    if eq >= end || raw[eq] != '=' { return .None }
+    let start = skip_cfws(raw, eq + 1, end)
+    if start == end { return .None }
+    let stop = start
+    if raw[start] == '"' {
+        stop = quoted_end(raw, start, end)
+        if !scrub_closed(raw, start, stop) { return .None }
+    } else {
+        stop = token_end(raw, start, end)
+        if stop == start { return .None }
+    }
+    if skip_cfws(raw, stop, end) != end { return .None }
+    .Some(ScrubParam { name: Cut { at, end: name_end }, value: Cut { at: start, end: stop } })
+}
+
+/// A numbered boundary fragment. The strict reader keeps gaps and duplicate indices.
+@derive(Copy, Eq)
+struct ScrubPiece {
+    index: u64
+    value: Cut
+    encoded: bool
+}
+
+/// Read the suffix after `boundary*` as an unsigned index with an optional trailing star.
+fn scrub_piece(raw: [u8], at: u64, end: u64, value: Cut) -> Option<ScrubPiece> {
+    if at >= end { return .None }
+    let encoded = raw[end - 1] == '*'
+    let stop = if encoded { end - 1 } else { end }
+    let start = if raw[at] == '+' { at + 1 } else { at }
+    let .Some(index) = mime_number(raw, start, stop) else { return .None }
+    .Some(ScrubPiece { index, value, encoded })
+}
+
+/// Stable numeric order, even for repeated indices. Already ordered pieces need no scratch.
+/// Each pass orders one more bit of the 32-bit indices without rescanning the header bytes.
+fn scrub_order(mut pieces: Vec<ScrubPiece>) {
+    let high: u64 = 0
+    let sorted = true
+    for piece in pieces {
+        if piece.index < high { sorted = false }
+        if piece.index > high { high = piece.index }
+    }
+    if sorted { return }
+    let bit: u64 = 1
+    let next: Vec<ScrubPiece> = []
+    while bit <= high {
+        next.clear()
+        for i in 0..pieces.len() {
+            if (pieces[i].index & bit) == 0 { next.push(pieces[i]) }
+        }
+        for i in 0..pieces.len() {
+            if (pieces[i].index & bit) != 0 { next.push(pieces[i]) }
+        }
+        for i in 0..next.len() { pieces[i] = next[i] }
+        bit = bit * 2
+    }
+}
+
+/// Strict media type and byte-exact boundary. An empty kind means leave the body alone.
+@derive(Eq, Clone)
+struct ScrubType {
+    kind: str = ""
+    boundary: Vec<u8> = []
+}
+
+/// Read a single unfolded Content-Type. Check every parameter, including unrelated ones,
+/// before trusting any boundary or treating the body as a message.
+fn scrub_content(raw: [u8]) -> Option<ScrubType> {
+    let end = raw.len()
+    let .Some(media) = mime_media(raw, 0, end) else { return .None }
+    let semi = skip_cfws(raw, media.minor.end, end)
+    if semi < end && raw[semi] != ';' { return .None }
+    let plain: Option<Cut> = .None
+    let extended: Option<Cut> = .None
+    let pieces: Vec<ScrubPiece> = []
+    while semi < end {
+        let start = semi + 1
+        semi = mime_segment_end(raw, start, end)
+        let a = skip_cfws(raw, start, semi)
+        if a == semi { continue }
+        let .Some(p) = scrub_param(raw, a, semi) else { return .None }
+        if p.name.len() < 8 { continue }
+        let suffix = p.name.at + 8
+        if !std.bytes.eq_ignore_ascii_case(raw, p.name.at, suffix, "boundary") { continue }
+        if suffix == p.name.end {
+            if plain is .None { plain = .Some(p.value) }
+        } else if raw[suffix] == '*' {
+            if suffix + 1 == p.name.end {
+                if extended is .None { extended = .Some(p.value) }
+            } else if scrub_piece(raw, suffix + 1, p.name.end, p.value) is .Some(piece) {
+                pieces.push(piece)
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    if extended is .Some(value) {
+        let _charset = mime_append(raw, value, true, true, mut out)
+    } else if pieces.len() > 0 {
+        scrub_order(mut pieces)
+        for piece in pieces {
+            let _charset = mime_append(raw, piece.value, piece.encoded, piece.index == 0, mut out)
+        }
+    } else if plain is .Some(value) {
+        mime_value_bytes(raw, value, mut out)
+    }
+    let kind = std.text.ascii_lower_str(mime_media_text(raw, media))
+    .Some(ScrubType { kind, boundary: out.into_vec() })
+}
+
+/// Only an absent Content-Type in a digest defaults to message/rfc822. A duplicate or
+/// unreadable type stays opaque even there.
+fn scrub_target(raw: [u8], head: ScrubHead, digest: bool) -> ScrubType {
+    if head.types == 0 && digest { return ScrubType { kind: "message/rfc822" } }
+    if head.types != 1 { return ScrubType {} }
+    let value = scrub_value(raw, head.media)
+    scrub_content(value) ?? ScrubType {}
+}
+
+/// Copy a message or a multipart child into one output buffer. Unlike the display parser,
+/// this walk leaves the complete line break before a delimiter in the preceding part.
+fn scrub_walk(
+    raw: [u8], at: u64, end: u64, depth: u64, message: bool, digest: bool, mut out: std.bytes.Bytes
+) {
+    let head = scrub_head(raw, at, end, message, mut out)
+    if depth >= MAX_DEPTH {
+        out.push_bytes(raw[head.body..end])
+        return
+    }
+    let target = scrub_target(raw, head, digest)
+    if target.kind == "message/rfc822" || target.kind == "message/global" {
+        if scrub_identity(raw, head) {
+            scrub_walk(raw, head.body, end, depth + 1, true, false, mut out)
+        } else {
+            out.push_bytes(raw[head.body..end])
+        }
+        return
+    }
+    if !target.kind.starts_with("multipart/") || target.boundary.len() == 0 {
+        out.push_bytes(raw[head.body..end])
+        return
+    }
+    let children_are_messages = target.kind == "multipart/digest"
+    let part = false
+    let start = head.body
+    let i = start
+    while i < end {
+        let line = body_line(raw, i, end)
+        if mime_delimiter(raw, i, line.end, target.boundary) is .Some(close) {
+            if part {
+                scrub_walk(raw, start, i, depth + 1, false, children_are_messages, mut out)
+            } else {
+                out.push_bytes(raw[start..i])
+            }
+            out.push_bytes(raw[i..line.end])
+            if close {
+                out.push_bytes(raw[line.end..end])
+                return
+            }
+            start = line.end
+            part = true
+        }
+        i = line.end
+    }
+    if part {
+        scrub_walk(raw, start, end, depth + 1, false, children_are_messages, mut out)
+    } else {
+        out.push_bytes(raw[start..end])
+    }
+}
+
+/// A forwarded message without Bcc and Resent-Bcc fields or their folded continuations.
+/// Follow unencoded nested messages and multiparts up to 32 levels, as the Rust reader does.
+pub fn scrub_bcc(raw: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    scrub_walk(raw, 0, raw.len(), 1, true, false, mut out)
+    out.into_vec()
+}

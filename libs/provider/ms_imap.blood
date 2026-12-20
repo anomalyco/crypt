@@ -1,0 +1,66 @@
+/// Prove one Microsoft mailbox by having Exchange Online accept XOAUTH2 for that user. No
+/// claims are read, no other mechanism is tried and no mailbox command is sent.
+namespace provider
+
+fn msi_initial_due(s: ImapSession) -> bool {
+    s.pending is .Some(cmd) && cmd.awaiting_initial
+}
+
+fn msi_start(mut l: ImapLink, user: str, grant: MsGrant, by: u64) needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    while l.session.state() is .Greeting {
+        imapd_turn(mut l, by)
+    }
+    if l.session.state() is .Closed { fail imapd_cause(l) }
+    // PREAUTH says nothing about the user this attempt named.
+    if !(l.session.state() is .NotAuthenticated) { fail .Protocol }
+    if l.session.capabilities().len() == 0 {
+        l.session.capability()?
+        imapd_await_ok(mut l, by)?
+    }
+    if !l.session.has_capability("AUTH=XOAUTH2") { fail .Unsupported }
+    if !grant.fresh() { fail .Authorization }
+    let start: SaslStart = sasl_start(SignIn.OAuth { user: user.clone(), token: grant.bearer() }, ["XOAUTH2"], l.server)?
+    let SaslStart { mechanism, response } = move start
+    let asked: Result<(), ProviderError> = try {
+        .Ok(l.session.authenticate(mechanism, response)?)
+    } catch {
+        e => .Err(e),
+    }
+    wire_wipe(mut response)
+    if asked is .Err(e) { fail e }
+
+    // Without SASL-IR the first continuation releases the response. An OK before that
+    // point could not have checked the user. Still let a tagged NO report its refusal.
+    while msi_initial_due(l.session) { imapd_turn(mut l, by) }
+    let queued: bool = l.session.busy()
+    imapd_await_ok(mut l, by)?
+    if !queued || !(l.session.state() is .Authenticated) { fail .Protocol }
+}
+
+/// Open one verified IMAPS connection to the fixed server, authenticate as `user` and log out.
+/// A wiped or expired grant, an empty user or an authentication refusal fails `.Authorization`.
+pub fn ms_imap_verify(user: str, grant: MsGrant, limits: WireLimits) needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if user == "" || !grant.fresh() { fail .Authorization }
+    let server: MailServer = MailServer { host: MS_IMAP_HOST, port: MS_IMAP_PORT }
+    let by: u64 = wire_deadline(std.sys.Clock.now(), limits.total_ms)
+    let wire: WireLimits = limits
+    wire.connect_ms = wire_wait_ms(std.sys.Clock.now(), by, wire.connect_ms)
+    if wire.connect_ms == 0 { fail wire_error(WireFault.Timeout) }
+    let conn: u64 = try { wire_open(server, wire)? } catch { f => fail wire_error(f) }
+    let l: ImapLink = ImapLink {
+        conn,
+        session: ImapSession.new(ImapLimits {}, true),
+        server,
+        wire,
+    }
+    try {
+        msi_start(mut l, user, grant, by)?
+    } catch {
+        e => {
+            let err: ProviderError = imapd_refine(l, e)
+            imapd_drop(move l)
+            fail err
+        },
+    }
+    ImapLink.close(move l)
+}

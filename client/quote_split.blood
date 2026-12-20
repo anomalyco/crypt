@@ -1,0 +1,253 @@
+/// The quoted history at the end of a reply, its lines for comparison with earlier messages,
+/// and the subject prefixes that mark a reply.
+namespace crypt
+
+const QS_OPEN: [str; 8] = ["On ", "Le ", "Am ", "El ", "Il ", "Em ", "Op ", "Den "]
+const QS_WROTE: [str; 10] = [
+    "wrote:", "writes:", "a écrit :", "a écrit:", "schrieb:", "escribió:", "ha scritto:", "escreveu:", "schreef:", "skrev:"
+]
+const QS_REPLIES: [str; 15] = [
+    "re", "aw", "sv", "vs", "antw", "odp", "ris", "rif", "r", "res", "ynt", "atb", "回复", "答复", "返信"
+]
+
+/// Where a reply's quoted history starts among a document's blocks.
+@derive(Copy)
+pub struct QuoteCut {
+    /// The history's first block; the number of blocks when nothing folds.
+    at: u64 = 0
+    /// How many blocks from there are the history's own heading (a separator line, the attribution); 0 when nothing folds.
+    heads: u64 = 0
+}
+
+/// Whether a block or run names a whole stretch of characters in the document.
+fn qs_valid(text: str, start: u32, end: u32) -> bool {
+    let lo = start.to_u64()
+    let hi = end.to_u64()
+    lo <= hi && hi <= text.len() && text.is_char_boundary(lo) && text.is_char_boundary(hi)
+}
+
+/// Whether the block carries words of its own.
+fn qs_prose(b: paper.Block) -> bool {
+    match b.kind {
+        .Para | .Pre | .Heading { level: _ } => true
+        _ => false
+    }
+}
+
+/// Adds one trimmed attribution line, with ordinary spaces in place of nonbreaking spaces.
+fn qs_append_line(text: str, b: paper.Block, mut joined: str) {
+    let span = post.kt_trim(text, b.start.to_u64(), b.end.to_u64())
+    let from = span.start
+    let at = from
+    while at < span.end {
+        let (c, step) = paper.char_at(text, at)
+        if c == 0x00a0 || c == 0x202f {
+            joined.push(text[from..at])
+            joined.push(" ")
+            from = at + step
+        }
+        at += step
+    }
+    joined.push(text[from..span.end])
+}
+
+/// Whether the words end an attribution, including German mail with the name last.
+fn qs_wrote(s: str) -> bool {
+    for word in QS_WROTE {
+        if s.ends_with(word) { return true }
+    }
+    if !s.starts_with("Am ") || !s.contains(" schrieb ") || !s.ends_with(":") { return false }
+    let i: u64 = 0
+    while i + 3 < s.len() {
+        if std.text.is_ascii_digit(s.byte(i)) && s.byte(i + 1) == ':' &&
+            std.text.is_ascii_digit(s.byte(i + 2)) && std.text.is_ascii_digit(s.byte(i + 3)) { return true }
+        i += 1
+    }
+    false
+}
+
+/// Whether exactly the blocks `from..to` make one attribution at `depth`.
+fn qs_attribution(doc: paper.Document, from: u64, to: u64, depth: u8) -> bool {
+    let joined = std.text.with_capacity(320)
+    let opens = false
+    for i in from..to {
+        let b = doc.blocks[i]
+        if !(b.kind is .Para) || b.quote != depth || b.indent != 0 || !(b.marker is .None) { return false }
+        if b.start >= b.end || b.end - b.start > 640 || !qs_valid(doc.text, b.start, b.end) { return false }
+        if i > from {
+            if b.gap != paper.GAP_NONE || !opens || qs_wrote(joined) { return false }
+            joined.push(" ")
+        }
+        qs_append_line(doc.text, b, mut joined)
+        if std.text.char_count(joined) > 320 { return false }
+        if i == from {
+            for word in QS_OPEN {
+                if joined.starts_with(word) {
+                    opens = true
+                    break
+                }
+            }
+        }
+    }
+    if !qs_wrote(joined) || (!opens && !joined.contains("@")) { return false }
+    for i in 0..joined.len() {
+        if std.text.is_ascii_digit(joined.byte(i)) { return true }
+    }
+    false
+}
+
+/// A byte that can border the words "Original Message".
+fn qs_edge(b: u8) -> bool {
+    b == '-' || b == '_' || b == ' '
+}
+
+/// Whether the paragraph above an attribution is an original-message separator.
+fn qs_separator(text: str, b: paper.Block) -> bool {
+    if !(b.kind is .Para) || b.quote != 0 || b.indent != 0 { return false }
+    let span = post.kt_trim(text, b.start.to_u64(), b.end.to_u64())
+    let lo = span.start
+    let hi = span.end
+    if hi - lo < 10 || text.byte(lo) != '-' { return false }
+    while lo < hi && qs_edge(text.byte(lo)) { lo += 1 }
+    while hi > lo && qs_edge(text.byte(hi - 1)) { hi -= 1 }
+    std.text.eq_ignore_ascii_case(text[lo..hi], "original message")
+}
+
+/// Whether the blocks before the heading include the sender's own words and no forward marker.
+fn qs_reply_before(doc: paper.Document, cut: u64) -> bool {
+    let own = false
+    for i in 0..cut {
+        let b = doc.blocks[i]
+        if !qs_valid(doc.text, b.start, b.end) { return false }
+        let from = b.start.to_u64()
+        let to = b.end.to_u64()
+        if to - from <= 200 {
+            let span = post.kt_trim(doc.text, from, to)
+            let low = std.text.lower(doc.text[span.start..span.end].clone())
+            if low == "begin forwarded message:" || (low.starts_with("-") && low.contains("forwarded message")) {
+                return false
+            }
+        }
+        if !own && b.quote == 0 && qs_prose(b) {
+            for j in from..to {
+                let c = doc.text.byte(j)
+                if c >= 128 || std.text.is_ascii_alnum(c) {
+                    own = true
+                    break
+                }
+            }
+        }
+    }
+    own
+}
+
+/// The heading and history after the reply, or the end of the document when it reads whole.
+pub fn quote_cut(doc: paper.Document) -> QuoteCut {
+    let n = doc.blocks.len()
+    let whole = QuoteCut { at: n, heads: 0 }
+    if n < 3 || doc.truncated { return whole }
+
+    let tail = n
+    let least = doc.blocks[n - 1].quote
+    while tail > 0 {
+        let b = doc.blocks[tail - 1]
+        if !qs_valid(doc.text, b.start, b.end) { return whole }
+        if b.quote == 0 { break }
+        if b.quote < least { least = b.quote }
+        tail -= 1
+    }
+    if tail == n || tail == 0 { return whole }
+
+    let cut = tail
+    let heads: u64 = 0
+    for span in 1..4u64 {
+        if span > tail { break }
+        if !qs_attribution(doc, tail - span, tail, 0) { continue }
+        cut = tail - span
+        heads = span
+        if cut > 0 {
+            let b = doc.blocks[cut - 1]
+            if !qs_valid(doc.text, b.start, b.end) { return whole }
+            if qs_separator(doc.text, b) {
+                cut -= 1
+                heads += 1
+            }
+        }
+        break
+    }
+
+    // Apple Mail can put the heading inside the quote. Its depth must hold to the end.
+    if heads == 0 && doc.blocks[tail].quote == least {
+        for span in 1..4u64 {
+            if tail + span >= n { break }
+            if qs_attribution(doc, tail, tail + span, least) {
+                heads = span
+                break
+            }
+        }
+    }
+    if heads == 0 || !qs_reply_before(doc, cut) { return whole }
+    QuoteCut { at: cut, heads }
+}
+
+/// Adds nonblank lines from one stretch between pictures, up to the line and byte limits.
+fn qs_stretch(text: str, from: u64, to: u64, pre: bool, most: u64, mut out: Vec<str>) {
+    let at = from
+    while at < to && out.len() < most {
+        let end = if pre { std.text.find_byte_in(text, at, to, '\n') } else { to }
+        let span = post.kt_trim(text, at, end)
+        if span.start < span.end {
+            let stop = span.end
+            if stop - span.start > 2000 { stop = std.text.floor_char_boundary(text, span.start + 2000) }
+            out.push(text[span.start..stop].clone())
+        }
+        if end == to { break }
+        at = end + 1
+    }
+}
+
+/// The first `most` lines of quoted words, without tables, rules or picture descriptions.
+pub fn quote_lines(doc: paper.Document, blocks: Vec<paper.Block>, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in blocks {
+        if out.len() >= most { break }
+        if !qs_prose(b) || !qs_valid(doc.text, b.start, b.end) { continue }
+        let pre = b.kind is .Pre
+        let at = b.start.to_u64()
+        let lo = b.run_at.to_u64()
+        let hi = lo + b.run_n.to_u64()
+        if hi <= doc.runs.len() {
+            for i in lo..hi {
+                let r = doc.runs[i]
+                if r.image == 0 || r.start >= r.end || r.start < b.start || r.end > b.end { continue }
+                if !qs_valid(doc.text, r.start, r.end) { continue }
+                if at < r.start.to_u64() {
+                    qs_stretch(doc.text, at, r.start.to_u64(), pre, most, mut out)
+                    if out.len() >= most { return out }
+                }
+                if at < r.end.to_u64() { at = r.end.to_u64() }
+            }
+        }
+        qs_stretch(doc.text, at, b.end.to_u64(), pre, most, mut out)
+    }
+    out
+}
+
+/// Whether the subject starts with a reply prefix, including a numbered one such as "Re[2]:".
+pub fn quote_reply_subject(subject: str) -> bool {
+    let wide = std.text.find(subject, "：") ?? subject.len()
+    let colon = std.text.find_byte_in(subject, 0, wide, ':')
+    if colon == subject.len() { return false }
+    let before = post.kt_trim(subject, 0, colon)
+    let start = before.start
+    while start < before.end && subject.byte(start) == '[' { start += 1 }
+    let span = post.kt_trim(subject, start, before.end)
+    let head = std.text.lower(subject[span.start..span.end].clone())
+    let stop = std.text.find_byte_in(head, 0, head.len(), '[')
+    stop = std.text.find_byte_in(head, 0, stop, '(')
+    let word = post.kt_trim(head, 0, stop)
+    for prefix in QS_REPLIES {
+        if head[word.start..word.end] == prefix { return true }
+    }
+    false
+}

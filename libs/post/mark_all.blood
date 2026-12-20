@@ -1,0 +1,43 @@
+/// `MarkAllRead`: marks every unread conversation in `scope` (optionally narrowed to one inbox
+/// split `tab`: "important", "feed", or "other") read under one bundled, undoable op.
+namespace post
+
+/// Constant SQL fragment narrowing `(s, t)` to an inbox split, matching `q_init_sections(.Splits)`
+/// and `q_filter_sql` (list.blood).
+priv fn ma_split_sql(tab: str) -> str fails { Fault } {
+    if tab.len() == 0 { return "" }
+    if tab == "important" { return " AND t.category = 'People'" }
+    if tab == "feed" { return " AND t.category = 'Newsletters' AND s.unread > 0" }
+    if tab == "other" { return " AND t.category != 'People' AND NOT (t.category = 'Newsletters' AND s.unread > 0)" }
+    fail invalid()
+}
+
+/// Marks every unread conversation in `scope` (or its active split `tab`) read, revision-checked
+/// first. Answers `Bulk { op, conversations }` or `NoChange`, so `UndoMail` takes it back as one.
+pub fn ma_mark_all_read(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let rev: u64 = want_uint(args, "revision")?
+    if rev != revision(mut db)? { fail stale() }
+    let scope_id: str = want_text(args, "scope")?
+    let tab: str = opt_text(args, "tab")? ?? ""
+    let split_sql: str = ma_split_sql(tab)?
+    let sc: Scope = list_scope(mut db, scope_id, now_ms)?
+    if tab.len() > 0 && sc.role != "inbox" { fail invalid() }
+    if sc.role == "sent" || sc.role == "drafts" {
+        out.text("NoChange")
+        return
+    }
+    let filter: str = sc.on("s.mailbox")
+    let sql: str = "SELECT s.account, s.thread FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread WHERE ${filter} AND s.unread > 0${split_sql} GROUP BY s.account, s.thread ORDER BY max(s.date) DESC, s.account ASC, s.thread ASC"
+    let keys: Vec<Key> = []
+    {
+        let st = db.prepare(sql)?
+        defer { let _ = try st.close() }
+        q_bind_scope(mut st, sc)?
+        while st.step()? {
+            keys.push(Key { account: st.text(0)?, id: st.text(1)? })
+        }
+    }
+    let act = ch_Action { kind: .Read, verb: "read", dest: "" }
+    ch_run_bulk(mut db, keys, sc, scope_id, act, .None, now_ms, mut out)?
+}

@@ -1,0 +1,693 @@
+/// gate: the HTTP/1.1 front door, as plain data. It reads the requests buffered in a connection
+/// (`http.Conn`), enforces host, proxy, origin and credential checks, and either answers, hands a
+/// command or web action to its caller, or switches the connection to a WebSocket. No socket,
+/// clock, filesystem or channel is touched here.
+///
+/// When web mode is off (`web.web_dir == ""`), a request is let in only when, in this order, it
+/// names this service and no other (`421`), nothing stood between its sender and this service
+/// (`403`), no browser's page sent it (`403`) and it carries the grant (`401`). Only then is its
+/// path read: `GET /api/info`, `GET /api/connect` and `POST /api/command` are answered and
+/// nothing else is. A refusal is the last thing its connection hears, and it says nothing of what
+/// the request said.
+namespace depot
+
+/// A declared body over this takes one of the caller's places for large bodies.
+pub const LARGE_BODY: u64 = 1_048_576
+
+/// An emptied receive buffer gives its block back once the block grew past this.
+const GATE_SPARE: u64 = 65_536
+
+/// What the front door keeps for one connection between calls.
+@derive(Copy)
+pub struct Intake {
+    /// This connection holds one of the places for a body over `LARGE_BODY`.
+    large: bool = false
+    /// `100 Continue` went out for the request now arriving.
+    continued: bool = false
+    /// Whether the connection stays open once the command now with the engine is answered.
+    keep: bool = false
+}
+
+/// What `turn` / `turn_web` leaves its caller to do.
+pub enum Step {
+    /// Nothing more can be done with the bytes here: wait for what `http.interest(conn)` says.
+    Wait
+    /// A whole, authorized `POST /api/command` was taken off the connection: ask the engine for
+    /// `command`'s outcome and give it to `answer_command`.
+    Command { command: Ask }
+    /// `101` is queued and `conn` is upgraded: begin a `Session`. What the client sent after the
+    /// request head is still in `conn.rx`, from byte 0.
+    Upgraded
+    /// Web mode: `POST /auth/login` verified the secret; mint a session token, record it and call
+    /// `answer_login`.
+    Login { keep: bool, is_form: bool, is_https: bool, is_proxied: bool }
+    /// Web mode: `POST /api/service/stop` queued `200 {"ok":true}`; stop accepting and drain.
+    Stop
+    /// Web mode: a validated static file or SPA route was taken off the connection; read it via
+    /// `web_read_static` and call `answer_static` (or `refuse_not_found`).
+    Static { keep: bool, head_only: bool, full_path: str, content_type: str, is_immutable: bool }
+}
+
+/// The limits every connection is served under: a body up to `FRAME_LIMIT`, a whole request
+/// within 30 s of the connection opening or its last answer going out, 30 s for a peer to read
+/// an answer, 2 s for it to close after the last one.
+pub fn http_config() -> http.Config {
+    http.Config { max_body: FRAME_LIMIT, idle_ms: 30_000, write_ms: 30_000, linger_ms: 2_000 }
+}
+
+/// Why a request is not answered: the status that says so, in fixed words. Its connection closes
+/// behind it.
+struct GateNo {
+    status: u16
+    /// The word of the JSON body, `{"error":"<word>"}`; no body when empty.
+    error: str = ""
+    /// One more field the status calls for, `field: value` (`Allow: GET`); none when `field` is
+    /// empty.
+    field: str = ""
+    value: str = ""
+    /// The request was a `HEAD`: the body's length is stated and its bytes are not sent.
+    bare: bool = false
+}
+
+/// How an authenticated web-mode request proved its identity.
+@derive(Eq, Copy)
+enum GateAuth {
+    None
+    Bearer
+    Cookie
+}
+
+/// What the request at the front of a connection calls for, once it is let in. `n` is how many
+/// bytes of it come off the connection.
+enum GatePlan {
+    /// It is not all here yet. `interim`: its sender waits for `100 Continue` before the body.
+    More { interim: bool }
+    /// `GET /api/info`.
+    Info { n: u64, keep: bool }
+    /// `GET /api/health` (web mode only).
+    Health { n: u64, keep: bool }
+    /// `GET /api/connect`: a WebSocket handshake that began with `key`.
+    Upgrade { n: u64, key: str }
+    /// A `POST /api/command` answered `fault` here, without the engine.
+    Fault { n: u64, keep: bool, fault: Fault }
+    /// A `POST /api/command` whose `command` is the engine's to answer.
+    Command { n: u64, keep: bool, command: Ask }
+    /// `POST /auth/login` with a verified secret (web mode only).
+    Login { n: u64, keep: bool, is_form: bool, is_https: bool, is_proxied: bool }
+    /// `POST /auth/logout` (web mode only).
+    Logout { n: u64, keep: bool, is_https: bool, token: str }
+    /// `POST /api/service/stop` (web mode only).
+    Stop { n: u64 }
+    /// Static file or SPA fallback (web mode only).
+    Static { n: u64, keep: bool, head_only: bool, full_path: str, content_type: str, is_immutable: bool }
+}
+
+/// One field of a request head: how often it came, and where the value of the last one lies
+/// among the request's bytes, the spaces around it left out.
+@derive(Copy)
+struct GateField {
+    times: u64 = 0
+    from: u64 = 0
+    to: u64 = 0
+}
+
+/// One pass over a head's field lines: the fields the door reads, and whether one that bars the
+/// request is among the rest.
+@derive(Copy)
+struct GateFields {
+    host: GateField = GateField {}
+    authorization: GateField = GateField {}
+    key: GateField = GateField {}
+    version: GateField = GateField {}
+    origin: GateField = GateField {}
+    cookie: GateField = GateField {}
+    content_type: GateField = GateField {}
+    xf_host: GateField = GateField {}
+    xf_proto: GateField = GateField {}
+    xf_for: bool = false
+    xf_other: bool = false
+    /// `Forwarded` or `Via`: something between the sender and this service wrote it.
+    forwarded_hop: bool = false
+    /// Any `Sec-Fetch-Site` header equals `cross-site`.
+    cross_site: bool = false
+    /// A line that is not a name, a colon and a value.
+    broken: bool = false
+}
+
+/// Notes one more field of a name: its value is `view[from..to]` without the spaces around it.
+fn gate_seen(mut field: GateField, view: [u8], from: u64, to: u64) {
+    field.times += 1
+    field.from = from
+    field.to = to
+    while field.from < field.to && http.is_ows(view[field.from]) { field.from += 1 }
+    while field.to > field.from && http.is_ows(view[field.to - 1]) { field.to -= 1 }
+}
+
+/// Reads the field lines of `head` once, names compared whatever their case. The parser has
+/// made sure each line is a name, a colon and a value; one that is not is `broken`.
+fn gate_fields(view: [u8], head: http.RequestHead) -> GateFields {
+    let f: GateFields = GateFields {}
+    let pos: u64 = head.headers.off.to_u64()
+    let end: u64 = pos + head.headers.len.to_u64()
+    if end > view.len() {
+        f.broken = true
+        return f
+    }
+    while pos < end {
+        let cr: u64 = http.line_end_of(view, pos, end)
+        let colon: u64 = std.bytes.find_byte(view, pos, cr, ':')
+        if cr == end || colon == cr {
+            f.broken = true
+            return f
+        }
+        if std.bytes.eq_ignore_ascii_case(view, pos, colon, "host") {
+            gate_seen(mut f.host, view, colon + 1, cr)
+        } else if std.bytes.eq_ignore_ascii_case(view, pos, colon, "authorization") {
+            gate_seen(mut f.authorization, view, colon + 1, cr)
+        } else if std.bytes.eq_ignore_ascii_case(view, pos, colon, "sec-websocket-key") {
+            gate_seen(mut f.key, view, colon + 1, cr)
+        } else if std.bytes.eq_ignore_ascii_case(view, pos, colon, "sec-websocket-version") {
+            gate_seen(mut f.version, view, colon + 1, cr)
+        } else if std.bytes.eq_ignore_ascii_case(view, pos, colon, "origin") {
+            gate_seen(mut f.origin, view, colon + 1, cr)
+        } else if std.bytes.eq_ignore_ascii_case(view, pos, colon, "cookie") {
+            gate_seen(mut f.cookie, view, colon + 1, cr)
+        } else if std.bytes.eq_ignore_ascii_case(view, pos, colon, "content-type") {
+            gate_seen(mut f.content_type, view, colon + 1, cr)
+        } else if std.bytes.eq_ignore_ascii_case(view, pos, colon, "sec-fetch-site") {
+            let v0: u64 = colon + 1
+            let v1: u64 = cr
+            while v0 < v1 && http.is_ows(view[v0]) { v0 += 1 }
+            while v1 > v0 && http.is_ows(view[v1 - 1]) { v1 -= 1 }
+            if std.bytes.eq_ignore_ascii_case(view, v0, v1, "cross-site") { f.cross_site = true }
+        } else if std.bytes.eq_ignore_ascii_case(view, pos, colon, "forwarded") || std.bytes.eq_ignore_ascii_case(view, pos, colon, "via") {
+            f.forwarded_hop = true
+        } else if colon - pos >= 12 && std.bytes.eq_ignore_ascii_case(view, pos, pos + 12, "x-forwarded-") {
+            if std.bytes.eq_ignore_ascii_case(view, pos, colon, "x-forwarded-host") {
+                gate_seen(mut f.xf_host, view, colon + 1, cr)
+            } else if std.bytes.eq_ignore_ascii_case(view, pos, colon, "x-forwarded-proto") {
+                gate_seen(mut f.xf_proto, view, colon + 1, cr)
+            } else if std.bytes.eq_ignore_ascii_case(view, pos, colon, "x-forwarded-for") {
+                f.xf_for = true
+            } else {
+                f.xf_other = true
+            }
+        }
+        pos = cr + 2
+    }
+    f
+}
+
+/// Whether the request names this service and no other: one `Host`, byte for byte the address
+/// it listens at, and the same authority in a target that carries one.
+fn gate_named(view: [u8], head: http.RequestHead, f: GateFields, guard: Guard) -> bool {
+    if f.host.times != 1 || !std.bytes.eq(view[f.host.from..f.host.to], guard.host) { return false }
+    if head.authority.len == 0 { return true }
+    let from: u64 = head.authority.off.to_u64()
+    let to: u64 = from + head.authority.len.to_u64()
+    to <= view.len() && std.bytes.eq(view[from..to], guard.host)
+}
+
+/// Whether the request carries the grant: one `Authorization`, the scheme `Bearer`, one space,
+/// and a token `guard` holds. The token is whatever follows that space, so a second space or
+/// anything after the grant is a token that is not the grant.
+fn gate_granted(view: [u8], f: GateFields, guard: Guard) -> bool {
+    let from: u64 = f.authorization.from
+    let to: u64 = f.authorization.to
+    if f.authorization.times != 1 || to - from < 8 { return false }
+    if !std.bytes.eq_ignore_ascii_case(view, from, from + 6, "bearer") || view[from + 6] != ' ' { return false }
+    guard.holds(view[from + 7..to])
+}
+
+/// Same-origin CSRF check for web mode: rejects `Sec-Fetch-Site: cross-site`, duplicate `Origin`,
+/// or an `Origin` whose scheme or authority does not match `eff_host` (or `guard.host` on direct
+/// loopback).
+fn gate_same_origin(view: [u8], f: GateFields, eff_host: [u8], guard: Guard, is_https: bool, is_proxied: bool) -> bool {
+    if f.cross_site { return false }
+    if f.origin.times == 0 { return true }
+    if f.origin.times > 1 { return false }
+    let orig: [u8] = view[f.origin.from..f.origin.to]
+    let prefix_len: u64 = if is_https { 8 } else { 7 }
+    if orig.len() <= prefix_len { return false }
+    let scheme_ok: bool = if is_https {
+        std.bytes.eq_ignore_ascii_case(orig, 0, 8, "https://")
+    } else {
+        std.bytes.eq_ignore_ascii_case(orig, 0, 7, "http://")
+    }
+    if !scheme_ok { return false }
+    let auth: [u8] = orig[prefix_len..orig.len()]
+    if bytes_eq_ci(auth, eff_host) { return true }
+    !is_proxied && bytes_eq_ci(auth, guard.host)
+}
+
+/// The `Sec-WebSocket-Key` in `raw` when it is one: 24 base64 characters that are 16 bytes
+/// (RFC 6455 §4.2.1).
+fn gate_key(raw: [u8]) -> Option<str> {
+    if raw.len() != 24 { return .None }
+    let nonce: buf<u8> = std.buf.new<u8>()
+    let n: u64 = try { std.enc.base64_decode(raw, std.enc.Base64.Standard, mut nonce)? } catch { std.Malformed { .. } => return .None }
+    if n != 16 { return .None }
+    try { .Some(std.bytes.to_str_view(raw)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// `/api/info`, whose head is `end` bytes long: a `GET` with no body.
+fn gate_info(head: http.RequestHead, end: u64) -> GatePlan fails { GateNo } {
+    if !(head.method is .Get) { fail GateNo { status: 405, field: "Allow", value: "GET" } }
+    if head.content_length > 0 || head.chunked { fail GateNo { status: 400 } }
+    .Info { n: end, keep: head.keep_alive }
+}
+
+/// `/api/connect`, whose head is `end` bytes long: a `GET` that is the opening handshake of a
+/// WebSocket (RFC 6455 §4.2.1), version 13, while there is room for one more.
+fn gate_socket(view: [u8], head: http.RequestHead, f: GateFields, end: u64, sessions_free: u64) -> GatePlan fails { GateNo } {
+    if !(head.method is .Get) { fail GateNo { status: 405, field: "Allow", value: "GET" } }
+    if head.content_length > 0 || head.chunked { fail GateNo { status: 400 } }
+    let protocol: str = head.upgrade_protocol(view) ?? ""
+    if !protocol.eq_ignore_ascii_case("websocket") || f.key.times != 1 { fail GateNo { status: 400 } }
+    let .Some(key) = gate_key(view[f.key.from..f.key.to]) else { fail GateNo { status: 400 } }
+    if f.version.times != 1 || !std.bytes.eq(view[f.version.from..f.version.to], "13") {
+        fail GateNo { status: 426, field: "Sec-WebSocket-Version", value: "13" }
+    }
+    if sessions_free == 0 { fail GateNo { status: 503 } }
+    .Upgrade { n: end, key }
+}
+
+/// `/api/command`, whose head is `end` bytes long: a `POST` whose body has a declared length up
+/// to `FRAME_LIMIT`. A body over `LARGE_BODY` takes a place for large ones before any of it is
+/// waited for, once however often its head is read again while it arrives.
+fn gate_command(view: [u8], head: http.RequestHead, end: u64, mut t: Intake, mut large_free: u64) -> GatePlan fails { GateNo } {
+    if !(head.method is .Post) { fail GateNo { status: 405, field: "Allow", value: "POST" } }
+    if head.chunked { fail GateNo { status: 411 } }
+    let n: u64 = head.content_length
+    if n > FRAME_LIMIT { fail GateNo { status: 413 } }
+    if n > LARGE_BODY && !t.large {
+        if large_free == 0 { fail GateNo { status: 503 } }
+        t.large = true
+        large_free -= 1
+    }
+    if view.len() - end < n { return .More { interim: head.expect_continue && !t.continued } }
+    match read_posted(view[end..end + n]) {
+        .Malformed => fail GateNo { status: 400 }
+        .Refuse { fault } => .Fault { n: end + n, keep: head.keep_alive, fault }
+        .Command { command } => .Command { n: end + n, keep: head.keep_alive, command }
+    }
+}
+
+/// Returns `Some(false)` for `application/json`, `Some(true)` for
+/// `application/x-www-form-urlencoded`, or `None` otherwise (ignoring `;` parameters).
+fn login_content_kind(view: [u8], f: GateFields) -> Option<bool> {
+    if f.content_type.times != 1 { return .None }
+    let from: u64 = f.content_type.from
+    let to: u64 = f.content_type.to
+    let semi: u64 = std.bytes.find_byte(view, from, to, ';')
+    let end: u64 = semi
+    while end > from && http.is_ows(view[end - 1]) { end -= 1 }
+    if std.bytes.eq_ignore_ascii_case(view, from, end, "application/json") {
+        .Some(false)
+    } else if std.bytes.eq_ignore_ascii_case(view, from, end, "application/x-www-form-urlencoded") {
+        .Some(true)
+    } else {
+        .None
+    }
+}
+
+/// `/auth/login` (web mode): same-origin `POST` carrying `secret` as JSON or form-urlencoded,
+/// validated against `guard` in constant time.
+fn gate_login(view: [u8], head: http.RequestHead, f: GateFields, end: u64, guard: Guard,
+    eff_host: [u8], is_https: bool, is_proxied: bool, t: Intake) -> GatePlan fails { GateNo } {
+    if !(head.method is .Post) { fail GateNo { status: 405, field: "Allow", value: "POST" } }
+    if !gate_same_origin(view, f, eff_host, guard, is_https, is_proxied) { fail GateNo { status: 403, error: "origin" } }
+    if head.chunked { fail GateNo { status: 411 } }
+    let n: u64 = head.content_length
+    if n > WEB_LOGIN_BODY_LIMIT { fail GateNo { status: 413 } }
+    let .Some(is_form) = login_content_kind(view, f) else { fail GateNo { status: 415 } }
+    if view.len() - end < n { return .More { interim: head.expect_continue && !t.continued } }
+    let .Some(secret) = parse_login_secret(view[end..end + n], is_form) else { fail GateNo { status: 400 } }
+    if !guard.holds(secret) { fail GateNo { status: 401, error: "invalid_credentials" } }
+    .Login { n: end + n, keep: head.keep_alive, is_form, is_https, is_proxied }
+}
+
+/// Reads and routes a parsed request head when web mode is enabled.
+fn gate_read_web(view: [u8], head: http.RequestHead, end: u64, f: GateFields, mut t: Intake,
+    guard: Guard, web: WebOptions, mut sessions: BrowserSessions, now_wall_ms: u64,
+    mut large_free: u64, sessions_free: u64) -> GatePlan fails { GateNo } {
+    let bare: bool = head.method is .Head
+    if f.host.times != 1 { fail GateNo { status: 421, bare } }
+    let host: [u8] = view[f.host.from..f.host.to]
+    if !web_host_allowed(host, guard, web) { fail GateNo { status: 421, bare } }
+    if head.authority.len > 0 {
+        let a0: u64 = head.authority.off.to_u64()
+        let a1: u64 = a0 + head.authority.len.to_u64()
+        if a1 > view.len() || !bytes_eq_ci(view[a0..a1], host) { fail GateNo { status: 421, bare } }
+    }
+    if f.forwarded_hop || f.xf_other || f.xf_host.times > 1 {
+        fail GateNo { status: 403, error: "forwarded", bare }
+    }
+    let is_proxied: bool = false
+    let is_https: bool = false
+    let eff_from: u64 = f.host.from
+    let eff_to: u64 = f.host.to
+    if f.xf_host.times == 1 {
+        let xfh: [u8] = view[f.xf_host.from..f.xf_host.to]
+        if !web_xf_host_allowed(xfh, guard, web) || f.xf_proto.times > 1 {
+            fail GateNo { status: 403, error: "forwarded", bare }
+        }
+        if f.xf_proto.times == 1 {
+            if std.bytes.eq_ignore_ascii_case(view, f.xf_proto.from, f.xf_proto.to, "https") {
+                is_https = true
+            } else if !std.bytes.eq_ignore_ascii_case(view, f.xf_proto.from, f.xf_proto.to, "http") {
+                fail GateNo { status: 403, error: "forwarded", bare }
+            }
+        }
+        is_proxied = true
+        eff_from = f.xf_host.from
+        eff_to = f.xf_host.to
+    } else if f.xf_proto.times > 0 || f.xf_for {
+        fail GateNo { status: 403, error: "forwarded", bare }
+    }
+    let eff_host: [u8] = view[eff_from..eff_to]
+    let path: [u8] = http.path_bytes(view, head)
+    if std.bytes.eq(path, "/api/health") {
+        if !(head.method is .Get) { fail GateNo { status: 405, field: "Allow", value: "GET" } }
+        if head.content_length > 0 || head.chunked { fail GateNo { status: 400 } }
+        return .Health { n: end, keep: head.keep_alive }
+    }
+    let is_auth: bool = path.len() >= 6 && std.bytes.eq(path[0..6], "/auth/")
+    if is_auth {
+        if std.bytes.eq(path, "/auth/login") {
+            return gate_login(view, head, f, end, guard, eff_host, is_https, is_proxied, t)?
+        }
+        if std.bytes.eq(path, "/auth/logout") {
+            if !(head.method is .Post) { fail GateNo { status: 405, field: "Allow", value: "POST" } }
+            if !gate_same_origin(view, f, eff_host, guard, is_https, is_proxied) { fail GateNo { status: 403, error: "origin" } }
+            if head.content_length > 0 || head.chunked { fail GateNo { status: 400 } }
+            let token: str = if f.cookie.times == 1 { cookie_token(view[f.cookie.from..f.cookie.to]) ?? "" } else { "" }
+            return .Logout { n: end, keep: head.keep_alive, is_https, token }
+        }
+        fail GateNo { status: 404, error: "not_found", bare }
+    }
+    let is_api: bool = path.len() >= 5 && std.bytes.eq(path[0..5], "/api/")
+    if is_api {
+        let auth: GateAuth = if gate_granted(view, f, guard) {
+            .Bearer
+        } else if f.cookie.times == 1 {
+            match cookie_token(view[f.cookie.from..f.cookie.to]) {
+                .Some(tok) => if sessions.verify(guard, tok, now_wall_ms) { .Cookie } else { .None }
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        if auth is .None { fail GateNo { status: 401, error: "unauthorized", bare } }
+        let via_cookie: bool = auth is .Cookie
+        if std.bytes.eq(path, "/api/info") {
+            return gate_info(head, end)?
+        }
+        if std.bytes.eq(path, "/api/connect") {
+            if !(head.method is .Get) { fail GateNo { status: 405, field: "Allow", value: "GET" } }
+            if (f.origin.times > 0 || via_cookie) && !gate_same_origin(view, f, eff_host, guard, is_https, is_proxied) {
+                fail GateNo { status: 403, error: "origin" }
+            }
+            return gate_socket(view, head, f, end, sessions_free)?
+        }
+        if std.bytes.eq(path, "/api/command") {
+            if !(head.method is .Post) { fail GateNo { status: 405, field: "Allow", value: "POST" } }
+            if via_cookie && !gate_same_origin(view, f, eff_host, guard, is_https, is_proxied) {
+                fail GateNo { status: 403, error: "origin" }
+            }
+            return gate_command(view, head, end, mut t, mut large_free)?
+        }
+        if std.bytes.eq(path, "/api/service/stop") {
+            if !(head.method is .Post) { fail GateNo { status: 405, field: "Allow", value: "POST" } }
+            if via_cookie && !gate_same_origin(view, f, eff_host, guard, is_https, is_proxied) {
+                fail GateNo { status: 403, error: "origin" }
+            }
+            if head.content_length > 0 || head.chunked { fail GateNo { status: 400 } }
+            return .Stop { n: end }
+        }
+        fail GateNo { status: 404, error: "not_found", bare }
+    }
+    if !(head.method is .Get) && !bare { fail GateNo { status: 405, field: "Allow", value: "GET, HEAD" } }
+    if head.content_length > 0 || head.chunked { fail GateNo { status: 400, bare } }
+    let .Some((full_path, content_type, is_immutable)) = web_resolve_path(web.web_dir, path) else {
+        fail GateNo { status: 404, error: "not_found", bare }
+    }
+    .Static { n: end, keep: head.keep_alive, head_only: bare, full_path, content_type, is_immutable }
+}
+
+/// Reads the request at the front of `view`: whether it is all here, whether it is let in, and
+/// what it asks. `scan` is where the search for the end of its head resumes.
+fn gate_read(view: [u8], mut scan: u64, mut t: Intake, guard: Guard, web: WebOptions,
+    mut sessions: BrowserSessions, now_wall_ms: u64, mut large_free: u64, sessions_free: u64) -> GatePlan fails { GateNo } {
+    let web_on: bool = web.web_dir.len() > 0
+    let limits: http.ConnLimits = if web_on { http.ConnLimits { max_headers: 64 } } else { http.ConnLimits {} }
+    let (head, end): (http.RequestHead, u64) = match http.next_head_with_limits(view, mut scan, limits) {
+        .More => return .More { interim: false }
+        .Refused { status, .. } => fail GateNo { status }
+        .Whole { head, end } => (head, end)
+    }
+    let f: GateFields = gate_fields(view, head)
+    if f.broken { fail GateNo { status: 400 } }
+    if web_on {
+        return gate_read_web(view, head, end, f, mut t, guard, web, mut sessions, now_wall_ms, mut large_free, sessions_free)?
+    }
+    let bare: bool = head.method is .Head
+    if !gate_named(view, head, f, guard) { fail GateNo { status: 421 } }
+    if f.forwarded_hop || f.xf_host.times > 0 || f.xf_proto.times > 0 || f.xf_for || f.xf_other {
+        fail GateNo { status: 403, error: "forwarded", bare }
+    }
+    if f.origin.times > 0 || f.cookie.times > 0 { fail GateNo { status: 403, error: "origin", bare } }
+    if !gate_granted(view, f, guard) { fail GateNo { status: 401, error: "unauthorized", bare } }
+    let path: [u8] = http.path_bytes(view, head)
+    if std.bytes.eq(path, "/api/info") {
+        gate_info(head, end)?
+    } else if std.bytes.eq(path, "/api/connect") {
+        gate_socket(view, head, f, end, sessions_free)?
+    } else if std.bytes.eq(path, "/api/command") {
+        gate_command(view, head, end, mut t, mut large_free)?
+    } else {
+        fail GateNo { status: 404 }
+    }
+}
+
+/// Drops the first `upto` bytes `conn` received: a request that is answered or handed over, or
+/// everything when the connection is to close.
+fn gate_drop(mut conn: http.Conn, upto: u64) {
+    conn.rx.consume(upto)
+    conn.at = 0
+    conn.scan = 0
+    if conn.rx.len() == 0 && conn.rx.cap() > GATE_SPARE { conn.rx = std.bytes.Bytes.new() }
+}
+
+/// The request at the front of a connection is over: its place for a large body is free again
+/// and nothing of it is remembered.
+fn gate_done(mut t: Intake, mut large_free: u64) {
+    forget_intake(mut t, mut large_free)
+    t = Intake {}
+}
+
+/// Begins a final answer in `tx`: the status line, the date and the fields every answer carries,
+/// with `Connection: close` when it is the connection's last.
+fn gate_begin(mut tx: std.bytes.Bytes, status: u16, keep: bool, date: [u8]) -> http.Response {
+    let r: http.Response = http.begin_response(mut tx, status, date)
+    let _ = http.push_header(mut tx, r, "Cache-Control", "no-store")
+    let _ = http.push_header(mut tx, r, "X-Content-Type-Options", "nosniff")
+    let _ = http.push_header(mut tx, r, "X-Frame-Options", "DENY")
+    let _ = http.push_header(mut tx, r, "Referrer-Policy", "no-referrer")
+    if !keep { let _ = http.push_header(mut tx, r, "Connection", "close") }
+    r
+}
+
+/// Ends the fields of the answer `r` and writes its body: the JSON `body`, or none when it is
+/// empty.
+fn gate_body(mut tx: std.bytes.Bytes, move r: http.Response, body: str) {
+    if body.len() > 0 { let _ = http.push_header(mut tx, r, "Content-Type", "application/json") }
+    let b: http.ResponseBody = http.begin_body(mut tx, move r)
+    tx.push_str(body)
+    http.end_response(mut tx, move b)
+}
+
+/// Sets `conn` writing what is queued in `conn.tx`. When the connection closes behind it,
+/// whatever else it sent is dropped: nothing after a last answer is read.
+fn gate_writing(mut conn: http.Conn, keep: bool, now: http.Now) {
+    if !keep { gate_drop(mut conn, conn.rx.len()) }
+    conn.set_phase(.Writing { keep, until_ms: now.ms + http_config().write_ms })
+}
+
+/// Queues the refusal `no`. The connection closes once it is out.
+fn gate_refuse(mut conn: http.Conn, no: GateNo, now: http.Now) {
+    let r: http.Response = gate_begin(mut conn.tx, no.status, false, now.date)
+    if no.field.len() > 0 { let _ = http.push_header(mut conn.tx, r, no.field, no.value) }
+    let body: str = if no.error.len() > 0 { "{\"error\":\"${no.error}\"}" } else { "" }
+    gate_body(mut conn.tx, move r, body)
+    if no.bare { conn.tx.truncate(conn.tx.len() - body.len()) }
+    gate_writing(mut conn, false, now)
+}
+
+/// Strict local-only entry point: equivalent to `turn_web` with web mode disabled.
+pub fn turn(mut conn: http.Conn, mut t: Intake, guard: Guard, mut large_free: u64, sessions_free: u64, now: http.Now) -> Step {
+    let empty_web: WebOptions = WebOptions {}
+    let empty_sessions: BrowserSessions = BrowserSessions.new()
+    turn_web(mut conn, mut t, guard, empty_web, mut empty_sessions, 0, mut large_free, sessions_free, now)
+}
+
+/// Answers or hands over the request at the front of `conn` while it is `Reading`: one request
+/// a call, in order. An answer (or `100 Continue`) is queued in `conn.tx` with the phase set to
+/// `Writing`; a refusal closes the connection once it is out. `large_free` counts the free
+/// places for bodies over `LARGE_BODY`; `sessions_free` the WebSockets that may still open.
+pub fn turn_web(mut conn: http.Conn, mut t: Intake, guard: Guard, web: WebOptions,
+    mut sessions: BrowserSessions, now_wall_ms: u64, mut large_free: u64, sessions_free: u64, now: http.Now) -> Step {
+    if !(conn.phase() is .Reading { .. }) || !conn.owed() { return .Wait }
+    let view: [u8] = conn.rx.view_range(conn.at, conn.rx.len())
+    let plan: GatePlan = try {
+        gate_read(view, mut conn.scan, mut t, guard, web, mut sessions, now_wall_ms, mut large_free, sessions_free)?
+    } catch {
+        no => {
+            gate_done(mut t, mut large_free)
+            gate_refuse(mut conn, no, now)
+            return .Wait
+        }
+    }
+    match move plan {
+        .More { interim } => {
+            if interim {
+                // Its sender holds the body back until it hears this (RFC 9110 §10.1.1).
+                conn.tx.push_str(http.status_line(100))
+                conn.tx.push_str("\r\n")
+                t.continued = true
+                gate_writing(mut conn, true, now)
+            }
+            .Wait
+        }
+        .Info { n, keep } => {
+            gate_drop(mut conn, conn.at + n)
+            gate_done(mut t, mut large_free)
+            let r: http.Response = gate_begin(mut conn.tx, 200, keep, now.date)
+            gate_body(mut conn.tx, move r, info())
+            gate_writing(mut conn, keep, now)
+            .Wait
+        }
+        .Health { n, keep } => {
+            gate_drop(mut conn, conn.at + n)
+            gate_done(mut t, mut large_free)
+            let r: http.Response = gate_begin(mut conn.tx, 200, keep, now.date)
+            gate_body(mut conn.tx, move r, "{\"ok\":true,\"version\":\"${VERSION}\"}")
+            gate_writing(mut conn, keep, now)
+            .Wait
+        }
+        .Upgrade { n, key } => {
+            // Only the head comes off: what the client sent behind it is the socket's.
+            conn.at += n
+            let _ = http.write_websocket_upgrade(mut conn.tx, key, "", now.date)
+            conn.enter_upgraded()
+            gate_done(mut t, mut large_free)
+            .Upgraded
+        }
+        .Fault { n, keep, fault } => {
+            gate_drop(mut conn, conn.at + n)
+            gate_done(mut t, mut large_free)
+            t.keep = keep
+            answer_command(mut conn, mut t, fault.outcome(), now)
+            .Wait
+        }
+        .Command { n, keep, command } => {
+            gate_drop(mut conn, conn.at + n)
+            gate_done(mut t, mut large_free)
+            t.keep = keep
+            .Command { command }
+        }
+        .Login { n, keep, is_form, is_https, is_proxied } => {
+            gate_drop(mut conn, conn.at + n)
+            gate_done(mut t, mut large_free)
+            .Login { keep, is_form, is_https, is_proxied }
+        }
+        .Logout { n, keep, is_https, token } => {
+            if token.len() > 0 { sessions.revoke(guard, token) }
+            gate_drop(mut conn, conn.at + n)
+            gate_done(mut t, mut large_free)
+            let r: http.Response = gate_begin(mut conn.tx, 200, keep, now.date)
+            let _ = http.push_header(mut conn.tx, r, "Set-Cookie", session_cookie_clear(is_https))
+            gate_body(mut conn.tx, move r, "{\"ok\":true}")
+            gate_writing(mut conn, keep, now)
+            .Wait
+        }
+        .Stop { n } => {
+            gate_drop(mut conn, conn.at + n)
+            gate_done(mut t, mut large_free)
+            let r: http.Response = gate_begin(mut conn.tx, 200, false, now.date)
+            gate_body(mut conn.tx, move r, "{\"ok\":true}")
+            gate_writing(mut conn, false, now)
+            .Stop
+        }
+        .Static { n, keep, head_only, full_path, content_type, is_immutable } => {
+            gate_drop(mut conn, conn.at + n)
+            gate_done(mut t, mut large_free)
+            .Static { keep, head_only, full_path, content_type, is_immutable }
+        }
+    }
+}
+
+/// Queues the `200` (JSON) or `303 See Other` (form) response for a verified `POST /auth/login`.
+pub fn answer_login(mut conn: http.Conn, keep: bool, is_form: bool, is_https: bool, token: str, now: http.Now) {
+    let status: u16 = if is_form { 303 } else { 200 }
+    let r: http.Response = gate_begin(mut conn.tx, status, keep, now.date)
+    let _ = http.push_header(mut conn.tx, r, "Set-Cookie", session_cookie_set(token, is_https))
+    if is_form {
+        let _ = http.push_header(mut conn.tx, r, "Location", "/")
+        gate_body(mut conn.tx, move r, "")
+    } else {
+        gate_body(mut conn.tx, move r, "{\"ok\":true}")
+    }
+    gate_writing(mut conn, keep, now)
+}
+
+/// Queues a `200` static file response (`HEAD` sends identical headers and `Content-Length` with
+/// no body bytes).
+pub fn answer_static(mut conn: http.Conn, keep: bool, head_only: bool, content_type: str, is_immutable: bool, len: u64, body: [u8], now: http.Now) {
+    let r: http.Response = http.begin_response(mut conn.tx, 200, now.date)
+    let _ = http.push_header(mut conn.tx, r, "Content-Type", content_type)
+    let _ = http.push_header(mut conn.tx, r, "Cache-Control", if is_immutable { "public, max-age=31536000, immutable" } else { "no-cache" })
+    let _ = http.push_header(mut conn.tx, r, "X-Content-Type-Options", "nosniff")
+    let _ = http.push_header(mut conn.tx, r, "X-Frame-Options", "DENY")
+    let _ = http.push_header(mut conn.tx, r, "Referrer-Policy", "no-referrer")
+    if content_type == "text/html; charset=utf-8" {
+        let _ = http.push_header(mut conn.tx, r, "Content-Security-Policy", WEB_CSP)
+    }
+    if !keep { let _ = http.push_header(mut conn.tx, r, "Connection", "close") }
+    let _ = http.push_header(mut conn.tx, r, "Content-Length", "${len}")
+    http.finish_headers(mut conn.tx, move r)
+    if !head_only && body.len() > 0 {
+        conn.tx.push_bytes(body)
+    }
+    gate_writing(mut conn, keep, now)
+}
+
+/// Queues a `404 {"error":"not_found"}` response and closes the connection.
+pub fn refuse_not_found(mut conn: http.Conn, bare: bool, now: http.Now) {
+    gate_refuse(mut conn, GateNo { status: 404, error: "not_found", bare }, now)
+}
+
+/// Queues a `500 {"error":"internal"}` response and closes the connection.
+pub fn refuse_internal(mut conn: http.Conn, now: http.Now) {
+    gate_refuse(mut conn, GateNo { status: 500, error: "internal" }, now)
+}
+
+/// Queues the `200` answer to the command `turn` handed over: `{"answer":…}` or `{"fault":…}`
+/// for `outcome` (`{"ok":…}` or `{"err":…}`), and sets `conn` writing. An `outcome` that is
+/// neither is answered as the fault `Invalid`.
+pub fn answer_command(mut conn: http.Conn, mut t: Intake, outcome: str, now: http.Now) {
+    let keep: bool = t.keep
+    t.keep = false
+    let r: http.Response = gate_begin(mut conn.tx, 200, keep, now.date)
+    let _ = http.push_header(mut conn.tx, r, "Content-Type", "application/json")
+    let b: http.ResponseBody = http.begin_body(mut conn.tx, move r)
+    if !push_posted(mut conn.tx, outcome) { conn.tx.push_str("{\"fault\":\"${Fault.Invalid.name()}\"}") }
+    http.end_response(mut conn.tx, move b)
+    gate_writing(mut conn, keep, now)
+}
+
+/// The connection is gone: its place for a large body, if it held one, is free again.
+pub fn forget_intake(mut t: Intake, mut large_free: u64) {
+    if t.large { large_free += 1 }
+    t.large = false
+}

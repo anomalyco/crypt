@@ -1,0 +1,820 @@
+/// `inboxctl` CLI compatibility layer. Dispatched from `main()` when `argv[0]` ends with
+/// `inboxctl` (e.g. `Contents/Helpers/inboxctl` symlink) or when the first argument is `--ctl`.
+namespace crypt
+
+priv const CTL_USAGE: str = "usage: inboxctl [--profile PATH] COMMAND
+  mcp [--client ID] [--read-only] [--demo]       Run MCP server over stdio
+  tool NAME [JSON|-] [--client ID] [--read-only] Invoke one MCP tool and print JSON
+  serve [--demo]                                 Serve profile over Crypt protocol 1
+  service status | stop                          Inspect or stop the profile's service
+  directory                                      Print profile directory (JSON)
+  stats [--expect accounts=N,conversations=N]    Print account and conversation counts
+  view [--scope BOX] [--preset P] [--limit N]    Read a mailbox view (JSON)
+  list [NAME] [--scope BOX] [--limit N] [--ids-only] [--counts-only] [--unread]
+  search TEXT [--limit N] [--account ID] [--mailbox BOX] [--offline]
+  show ID [--max-chars N]                        Read conversation without marking read
+  read ID [--max-chars N]                        Alias for show
+  open ACCOUNT THREAD | open THREAD              Open conversation (marks read)
+  sync [NAME] [--once | --all]                   Trigger sync for one or all accounts
+  account list | rename ACCOUNT NAME | remove ACCOUNT --confirm
+  mail act ACCOUNT THREAD SCOPE ACTION [BOX] [--confirm]
+  mail draft-list [ACCOUNT] | draft-show ID | outgoing-list ACCOUNT | undo OP | undo-send OP
+  agents                                         List configured agent clients
+  agents allow CLIENT send|manage [--confirm]    Grant send or manage permission
+  agents stop CLIENT send|manage                 Revoke send or manage permission
+  agents scope CLIENT [JSON|all|-] [--confirm]   Inspect or set client scope
+  agents forget CLIENT --confirm                 Remove client from agents.json
+  demo init [--seed N] [--scale N] [--at TS]     Initialize sample mailbox in profile
+  migrate [--from DIR]                           Migrate a Rust/preview profile (JSON report)
+  version | help [GROUP [--json]]                Show version or command/tool help"
+
+priv fn ctl_println(s: str) needs { std.sys.Stdio } {
+    let b = std.text.to_bytes("${s}\n")
+    let _ = try std.sys.Stdio.write_out(b.view_of())
+}
+
+priv fn ctl_err(s: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("inboxctl: ${s}")
+    1u8
+}
+
+/// Returns true when the process was invoked as `inboxctl` (via symlink/argv[0]) or `--ctl`.
+pub fn ctl_should_run() -> bool needs { std.sys.Env } {
+    if std.sys.Env.arg(0) is .Some(first) && first == "--ctl" { return true }
+    let .Some(raw) = std.os.argv0_bytes() else { return false }
+    let argv0 = try { std.text.from_utf8_slice(raw.view_of())? } catch { std.Malformed { .. } => return false }
+    let start: u64 = 0
+    for i in 0..argv0.len() {
+        let b = argv0.byte(i)
+        if b == '/' || b == '\\' { start = i + 1 }
+    }
+    let base = argv0[start..argv0.len()]
+    base == "inboxctl" || base == "inboxctl.exe"
+}
+
+priv fn ctl_read_stdin(cap: u64) -> Option<str> needs { std.sys.Stdio } {
+    let bytes = try { std.sys.Stdio.read_all_bytes(cap)? } catch { std.sys.IoError { .. } => return .None }
+    let text = try { std.text.from_utf8_slice(bytes.view_of())? } catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+priv fn ctl_read_line_stdin() -> str needs { std.sys.Stdio } {
+    let scratch = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    loop {
+        scratch.clear()
+        let n = try { std.sys.Stdio.read_in(mut scratch)? } catch { std.sys.IoError { .. } => break }
+        if n == 0 { break }
+        let bytes = scratch.view_of()
+        for i in 0..bytes.len {
+            if bytes[i] == 10 {
+                line.push_bytes(bytes[0..i])
+                return (try { std.text.from_utf8_slice(line.view_of())? } catch { _ => "" }).trim().clone()
+            }
+        }
+        line.push_bytes(bytes)
+        if line.len() > 256 { break }
+    }
+    (try { std.text.from_utf8_slice(line.view_of())? } catch { _ => "" }).trim().clone()
+}
+
+priv fn ctl_ensure_dir(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.len() == 0 { return false }
+    try {
+        if !std.sys.Fs.exists(dir)? {
+            let parent = std.path.parent(dir) ?? ""
+            if parent.len() > 0 { std.sys.Fs.make_dir_all(parent)? }
+            std.sys.Fs.create_dir_mode(dir, 448u32)?
+        }
+        let st = std.sys.Fs.stat(dir)?
+        st.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn ctl_slice(args: Vec<str>, from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in from..args.len() { out.push(args[i].clone()) }
+    out
+}
+
+priv fn ctl_has_flag(args: Vec<str>, flag: str) -> bool {
+    for i in 0..args.len() { if args[i] == flag { return true } }
+    false
+}
+
+/// Runs a single backend session for `inboxctl`, executing either MCP stdio, one MCP tool, or a
+/// raw engine command. Discovers a live registered service first unless `demo` is set.
+priv enum CtlTask {
+    Mcp { cfg: McpConfig }
+    Tool { cfg: McpConfig, name: str, args: std.json.Value, mode: CtlOut }
+    Cmd { json: str, mode: CtlOut }
+    SyncAll
+    AccountList
+    OpenConv { account: str, thread: str }
+    Stats { expect: str }
+}
+
+@derive(Eq, Copy)
+priv enum CtlOut {
+    Json
+    Rows
+    Ids
+    Count
+    CmdOk
+}
+
+priv fn ctl_print_rows(json: str, mode: CtlOut) -> u8 needs { std.sys.Stdio } {
+    let root = json_value(json)
+    let list = field(root, "conversations")
+    if mode == CtlOut.Count {
+        ctl_println("${length(list)}")
+        return 0
+    }
+    for i in 0..length(list) {
+        let row = wire_at(list, i)
+        let id = wire_string(field(row, "id"))
+        if mode == CtlOut.Ids {
+            ctl_println(id)
+        } else {
+            let acc = wire_string(field(row, "account"))
+            let date = wire_string(field(row, "date"))
+            let subj = wire_string(field(row, "subject"))
+            ctl_println("${id}\t${acc}\t${date}\t${subj}")
+        }
+    }
+    0
+}
+
+priv fn ctl_dispatch_task(tx: std.sync.Sink<Work>, events: std.sync.Channel<MailEvent>, move task: CtlTask) -> u8
+    needs { std.sys.Poll, std.sys.Clock, std.sys.Time, std.sys.Zone, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random } {
+    match move task {
+        .Mcp { cfg } => mcp_serve_with(tx, events, cfg)
+        .Tool { cfg, name, args, mode: om } => match mcp_catalog_call(tx, events, cfg, name, args) {
+            .Done { json } => {
+                if om == CtlOut.Json { ctl_println(json); 0u8 }
+                else { ctl_print_rows(json, om) }
+            }
+            .Refused { sentence } => ctl_err(sentence)
+            .Invalid { sentence } => ctl_err(sentence)
+            .Unknown => ctl_err("unknown tool \"${name}\"")
+            .Stopped => ctl_err("Crypt stopped before answering")
+        }
+        .Cmd { json, mode: om } => {
+            let .Some(raw) = exchange(tx, events, .Command { json }) else { return ctl_err("Crypt stopped before answering") }
+            let root = json_value(raw)
+            if field(root, "ok") is .Null { return ctl_err(mcpc_fault(field(root, "err"))) }
+            if om == CtlOut.Json { ctl_println(mcpc_scrub_json(field(root, "ok"))) }
+            else { ctl_println(raw) }
+            0u8
+        }
+        .AccountList => {
+            let .Some(raw) = exchange(tx, events, .Command { json: "\"Directory\"" }) else { return ctl_err("Crypt stopped before answering") }
+            let accs = field(field(field(json_value(raw), "ok"), "Directory"), "accounts")
+            let n = length(accs)
+            if n == 0 {
+                ctl_println("none")
+            } else {
+                for i in 0..n {
+                    let info = field(wire_at(accs, i), "info")
+                    ctl_println("${wire_string(field(info, "id"))}\t${wire_string(field(info, "kind"))}\t${wire_string(field(info, "name"))}\t${wire_string(field(info, "address"))}")
+                }
+            }
+            0u8
+        }
+        .SyncAll => {
+            let .Some(raw) = exchange(tx, events, .Command { json: "\"Directory\"" }) else { return ctl_err("Crypt stopped before answering") }
+            let accs = field(field(field(json_value(raw), "ok"), "Directory"), "accounts")
+            let rc: u8 = 0
+            for i in 0..length(accs) {
+                let id = wire_string(field(field(wire_at(accs, i), "info"), "id"))
+                let .Some(sr) = exchange(tx, events, .Command { json: "{\"Sync\":${std.json.encode(id)}}" }) else { return 1u8 }
+                let sroot = json_value(sr)
+                if field(sroot, "ok") is .Null {
+                    std.sys.Stdio.eprintln("sync ${id}: ${mcpc_fault(field(sroot, "err"))}")
+                    rc = 1
+                } else {
+                    ctl_println("sync ${id}: ok")
+                }
+            }
+            rc
+        }
+        .OpenConv { account, thread } => {
+            let acc = account.clone()
+            if acc.len() == 0 {
+                match mcpc_locate(tx, events, thread) {
+                    .Ok(k) => { acc = k.account }
+                    .Err(_) => return ctl_err("no conversation with id \"${thread}\"")
+                }
+            }
+            let cmd = "{\"Open\":{\"key\":${wire_key_json(Key { account: acc, id: thread })}}}"
+            let .Some(raw) = exchange(tx, events, .Command { json: cmd }) else { return ctl_err("Crypt stopped before answering") }
+            let root = json_value(raw)
+            if field(root, "ok") is .Null { return ctl_err(mcpc_fault(field(root, "err"))) }
+            ctl_println(mcpc_scrub_json(field(root, "ok")))
+            0u8
+        }
+        .Stats { expect } => {
+            let .Some(raw) = exchange(tx, events, .Command { json: "\"Directory\"" }) else { return ctl_err("Crypt stopped before answering") }
+            let dir = field(field(json_value(raw), "ok"), "Directory")
+            let n_acc = length(field(dir, "accounts"))
+            let n_conv: u64 = 0
+            let unified = field(dir, "unified")
+            for i in 0..length(unified) {
+                let u = wire_at(unified, i)
+                if wire_string(field(u, "id")) == "@live" {
+                    n_conv = wire_num(field(u, "count"), "total")
+                }
+            }
+            let out = "accounts=${n_acc},conversations=${n_conv}"
+            ctl_println(out)
+            if expect.len() > 0 && expect != out { return ctl_err("expected ${expect}, got ${out}") }
+            0u8
+        }
+    }
+}
+
+priv fn ctl_run_session(b: Backend, read_only: bool, move task: CtlTask) -> u8
+    needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
+            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let commands = std.sync.Channel.new<Work>(2)
+    let events = std.sync.Channel.new<MailEvent>(32)
+    let tx = commands.sink()
+    let replies = events.sink()
+    let mode = if task is .Mcp { .. } { RunMode.Mcp } else { RunMode.Command }
+    let want_online = !read_only && (task is .SyncAll || (match task { .Cmd { json, .. } => json.starts_with("{\"Sync\":"), _ => false }))
+    let logins: Vec<SignIn> = []
+    let code: u8 = scope(max_concurrency = 2) {
+        let worker = fork {
+            provide { provider.NativeMailWire } { serve_mail(b, logins, want_online, commands, replies, 0u64, mode, read_only) }
+        }
+        let initial = try { events.recv()? } catch { std.sync.ChannelClosed {} => MailEvent.Stopped { fault: "Closed" } }
+        let result: u8 = if initial is .Ready {
+            ctl_dispatch_task(tx, events, move task)
+        } else {
+            ctl_err("could not open the mailbox")
+        }
+        tx.close()
+        events.close()
+        let _ = worker.join()
+        result
+    }
+    tx.release()
+    replies.release()
+    let _ = std.sync.Channel.into_vec(move commands)
+    let _ = std.sync.Channel.into_vec(move events)
+    code
+}
+
+/// Resolves a profile backend (preferring a live registered service), acquires `mail.sqlite3.lock`
+/// when opening a local writable profile, and executes `task`.
+priv fn ctl_exec(profile: str, demo: bool, read_only: bool, must_exist: bool, move task: CtlTask) -> u8
+    needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
+            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if demo && profile.len() == 0 {
+        return ctl_run_session(.Local { path: ":memory:", demo: true }, read_only, move task)
+    }
+    if !demo {
+        if svc_discover(profile) is .Some(reg) {
+            if svc_ws_endpoint(reg.url) is .Some(ep) {
+                return ctl_run_session(.Service { endpoint: ep, grant: reg.secret }, read_only, move task)
+            }
+        }
+    }
+    let db_name = if demo { "demo.sqlite3" } else { "mail.sqlite3" }
+    let db_path = "${profile}/${db_name}"
+    if must_exist && !(std.sys.Fs.exists(db_path) ?? false) {
+        return ctl_err("no mailbox at ${db_path} (run \"inboxctl --profile PATH demo init\" to create a sample)")
+    }
+    if !read_only && !ctl_ensure_dir(profile) {
+        return ctl_err("could not access profile directory ${profile}")
+    }
+    if !read_only {
+        let lock = try { std.sys.Fs.open("${db_path}.lock", .ReadWriteCreateNoFollow)? } catch {
+            std.sys.IoError { .. } => return ctl_err("could not open profile lock")
+        }
+        defer std.sys.Fs.close_quiet(move lock)
+        let locked = try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+        if !locked {
+            if svc_read_live(profile) is .Some(reg) {
+                std.sys.Stdio.eprintln("inboxctl: Crypt's service has this profile open (process ${reg.pid}).")
+            } else {
+                std.sys.Stdio.eprintln("inboxctl: Crypt (or another inboxctl) has this profile open.")
+            }
+            return 75u8
+        }
+        return ctl_run_session(.Local { path: db_path, demo }, false, move task)
+    }
+    ctl_run_session(.Local { path: db_path, demo }, true, move task)
+}
+
+priv fn ctl_help(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.len() == 0 {
+        ctl_println(CTL_USAGE)
+        return 0
+    }
+    let group = args[0]
+    let as_json = args.len() > 1 && args[1] == "--json"
+    let all = json_value(mcp_catalog_list(McpConfig {}))
+    let out = post.Out.new()
+    out.list()
+    let found: u64 = 0
+    for i in 0..length(all) {
+        let t = wire_at(all, i)
+        if wire_string(field(t, "x-crypt-group")) == group {
+            found += 1
+            if as_json {
+                mcpc_write_scrubbed(mut out, t)
+            } else {
+                ctl_println("name=${wire_string(field(t, "name"))} tier=${wire_string(field(t, "x-crypt-tier"))}")
+                ctl_println("  ${wire_string(field(t, "description"))}")
+            }
+        }
+    }
+    out.end_list()
+    if found == 0 { return ctl_err("no tool group \"${group}\" (try Mail, Views, Accounts, Preferences, General)") }
+    if as_json { ctl_println(out.finish()) }
+    0
+}
+
+priv fn ctl_service(profile: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Sleep, std.sys.Stdio } {
+    if args.len() == 1 && args[0] == "status" {
+        let .Some(reg) = svc_read_live(profile) else {
+            ctl_println("not running")
+            return 0
+        }
+        if svc_info(reg.clone()) is .Some(info) {
+            ctl_println("running pid=${reg.pid} url=${reg.url} version=${std.json.encode(info.version)} protocol=${info.protocol}")
+        } else {
+            ctl_println("not answering pid=${reg.pid}")
+        }
+        return 0
+    }
+    if args.len() == 1 && args[0] == "stop" {
+        let .Some(reg) = svc_read_live(profile) else {
+            svc_remove_left(profile)
+            ctl_println("not running")
+            return 0
+        }
+        if svc_stop(profile, reg.clone()) {
+            ctl_println("stopped pid=${reg.pid}")
+            return 0
+        }
+        return ctl_err("service pid=${reg.pid} did not stop in time")
+    }
+    ctl_err("usage: inboxctl [--profile PATH] service status | stop")
+}
+
+priv fn ctl_confirm_agent(client: str, action: str, confirmed_flag: bool) -> bool needs { std.sys.Stdio } {
+    if std.sys.Stdio.is_tty(0) {
+        std.sys.Stdio.eprintln("Allow ${client} to ${action}? Type ${client} to confirm: ")
+        let typed = ctl_read_line_stdin()
+        if typed != client {
+            std.sys.Stdio.eprintln("inboxctl: not confirmed; nothing was changed.")
+            return false
+        }
+        return true
+    }
+    if confirmed_flag { return true }
+    std.sys.Stdio.eprintln("inboxctl: allowing an agent is yours to do: run this in Terminal to confirm, pass --confirm, or use Crypt > Settings > Agents. Nothing was changed.")
+    false
+}
+
+priv fn ctl_agents(profile: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Time, std.sys.Stdio } {
+    if args.len() == 0 {
+        let all = agents_load(profile)
+        if all.len() == 0 { ctl_println("none"); return 0 }
+        for i in 0..all.len() {
+            let p = all[i]
+            ctl_println("client=${p.id} allow_send=${p.allow_send} allow_manage=${p.allow_manage} scope=${agent_scope_text(p)} send_hold_ms=${agent_hold_ms(p)} seen_ms=${p.seen_ms}")
+        }
+        return 0
+    }
+    let sub = args[0]
+    if (sub == "allow" || sub == "stop") && args.len() >= 3 {
+        let id = args[1]
+        let tier = args[2]
+        let confirmed = ctl_has_flag(args, "--confirm")
+        if !agent_valid_id(id) { return ctl_err("invalid client id \"${id}\"") }
+        if tier != "send" && tier != "manage" { return ctl_err("tier must be send or manage") }
+        let on = sub == "allow"
+        if on {
+            let desc = if tier == "send" { "send mail" } else { "change accounts, labels, and settings" }
+            if !ctl_confirm_agent(id, desc, confirmed) { return 1 }
+        }
+        if !ctl_ensure_dir(profile) { return ctl_err("could not access profile directory") }
+        let now = wall_ms()
+        let p = agent_get(profile, id)
+        if p.first_ms == 0 { p.first_ms = now }
+        p.seen_ms = now
+        if tier == "send" { p.allow_send = on } else { p.allow_manage = on }
+        if !agent_upsert(profile, p.clone()) { return ctl_err("could not save agents.json") }
+        ctl_println("client=${p.id} allow_send=${p.allow_send} allow_manage=${p.allow_manage} scope=${agent_scope_text(p)} send_hold_ms=${agent_hold_ms(p)}")
+        return 0
+    }
+    if sub == "scope" && args.len() >= 2 {
+        let id = args[1]
+        if !agent_valid_id(id) { return ctl_err("invalid client id \"${id}\"") }
+        if args.len() == 2 {
+            let p = agent_get(profile, id)
+            ctl_println("client=${p.id} scope=${agent_scope_text(p)}")
+            return 0
+        }
+        let wanted_arg = args[2]
+        let confirmed = ctl_has_flag(args, "--confirm")
+        let raw = if wanted_arg == "-" {
+            let .Some(s) = ctl_read_stdin(65_536) else { return ctl_err("could not read scope from stdin") }
+            s
+        } else { wanted_arg.clone() }
+        let .Some((scope_all, scope_ids)) = agent_parse_scope_arg(raw) else {
+            return ctl_err("scope must be \"all\", a JSON array of account/mailbox ids, or {\"allowed_accounts\":[...]}")
+        }
+        let p = agent_get(profile, id)
+        if scope_all && !p.scope_all {
+            if !ctl_confirm_agent(id, "see all mail", confirmed) { return 1 }
+        }
+        if !ctl_ensure_dir(profile) { return ctl_err("could not access profile directory") }
+        let now = wall_ms()
+        if p.first_ms == 0 { p.first_ms = now }
+        p.seen_ms = now
+        p.scope_all = scope_all
+        p.scope_ids = move scope_ids
+        if !agent_upsert(profile, p.clone()) { return ctl_err("could not save agents.json") }
+        ctl_println("client=${p.id} scope=${agent_scope_text(p)}")
+        return 0
+    }
+    if sub == "forget" && args.len() >= 2 {
+        let id = args[1]
+        if !agent_valid_id(id) { return ctl_err("invalid client id \"${id}\"") }
+        if !ctl_has_flag(args, "--confirm") {
+            return ctl_err("pass --confirm to forget client \"${id}\". Nothing was changed.")
+        }
+        if !agent_forget(profile, id) {
+            return ctl_err("no client \"${id}\" in agents.json")
+        }
+        ctl_println("forgot client=${id}")
+        return 0
+    }
+    ctl_err("usage: inboxctl agents | allow|stop CLIENT send|manage | scope CLIENT [JSON|all|-] | forget CLIENT --confirm")
+}
+
+priv fn ctl_demo_init(profile: str, args: Vec<str>) -> u8 needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Time, std.sys.Stdio } {
+    let seed = "0"
+    let scale = "1"
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--seed" && i + 1 < args.len() { seed = args[i + 1].clone(); i += 2 }
+        else if args[i] == "--scale" && i + 1 < args.len() { scale = args[i + 1].clone(); i += 2 }
+        else if args[i] == "--at" && i + 1 < args.len() { i += 2 }
+        else { return ctl_err("unknown demo init option \"${args[i]}\"") }
+    }
+    if !ctl_ensure_dir(profile) { return ctl_err("could not create profile directory ${profile}") }
+    let db_path = "${profile}/mail.sqlite3"
+    let ok = try {
+        let db = sqlite.Db.open(db_path, .ReadWrite { create: true })?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        post.demo(mut db, wall_ms())?
+        true
+    } catch { sqlite.SqliteError { .. } => false }
+    if !ok { return ctl_err("could not initialize demo store at ${db_path}") }
+    ctl_println("initialized seed=${seed} scale=${scale}")
+    0
+}
+
+priv fn ctl_migrate(profile: str, args: Vec<str>) -> u8 needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Time, std.sys.Stdio } {
+    let src = profile.clone()
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--from" && i + 1 < args.len() { src = args[i + 1].clone(); i += 2 }
+        else { return ctl_err("usage: inboxctl [--profile PATH] migrate [--from DIR]") }
+    }
+    if profile.len() == 0 {
+        return migrate_cli_error("invalid migration destination profile")
+    }
+    let dst = "${profile}/mail.sqlite3"
+    if std.sys.Fs.exists(profile) ?? false {
+        let is_dir = try { std.sys.Fs.stat(profile)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+        if !is_dir { return migrate_cli_error("destination profile is not a directory") }
+        let lock = try { std.sys.Fs.open("${dst}.lock", .ReadWriteCreateNoFollow)? } catch {
+            std.sys.IoError { .. } => return migrate_cli_error("could not lock destination mailbox")
+        }
+        defer std.sys.Fs.close_quiet(move lock)
+        let locked = try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+        if !locked { return migrate_cli_error("destination mailbox is already open") }
+        return migrate_cli(src, dst)
+    }
+    migrate_cli(src, dst)
+}
+
+priv fn ctl_mail(profile: str, args: Vec<str>) -> u8
+    needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
+            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if args.len() == 0 {
+        return ctl_err("usage: inboxctl mail act | draft-list | draft-show | outgoing-list | undo | undo-send")
+    }
+    let sub = args[0]
+    if sub == "draft-list" {
+        let acc_json = if args.len() >= 2 { std.json.encode(args[1]) } else { "null" }
+        return ctl_exec(profile, false, true, true, .Cmd { json: "{\"DraftRows\":{\"account\":${acc_json},\"limit\":100}}", mode: .Json })
+    }
+    if sub == "draft-show" && args.len() >= 2 {
+        return ctl_exec(profile, false, true, true, .Cmd { json: "{\"GetDraft\":${std.json.encode(args[1])}}", mode: .Json })
+    }
+    if sub == "outgoing-list" && args.len() >= 2 {
+        return ctl_exec(profile, false, true, true, .Cmd { json: "{\"ListOutgoing\":${std.json.encode(args[1])}}", mode: .Json })
+    }
+    if sub == "undo" && args.len() >= 2 {
+        let parsed: Option<i64> = try { .Some(std.num.parse_i64(args[1])?) } catch { _ => .None }
+        let .Some(op) = parsed else { return ctl_err("undo requires an integer operation id") }
+        return ctl_exec(profile, false, false, true, .Cmd { json: "{\"UndoMail\":${op}}", mode: .CmdOk })
+    }
+    if sub == "undo-send" && args.len() >= 2 {
+        let parsed: Option<i64> = try { .Some(std.num.parse_i64(args[1])?) } catch { _ => .None }
+        let .Some(op) = parsed else { return ctl_err("undo-send requires an integer operation id") }
+        return ctl_exec(profile, false, false, true, .Cmd { json: "{\"UndoSend\":${op}}", mode: .CmdOk })
+    }
+    if sub == "act" && args.len() >= 5 {
+        let thread = args[2]
+        let raw_act = args[4]
+        let action = match raw_act {
+            "not-spam" => "not_spam"
+            "label-add" => "label_add"
+            "label-remove" => "label_remove"
+            _ => raw_act.clone()
+        }
+        let label = if args.len() >= 6 && !args[5].starts_with("--") { args[5].clone() } else { "" }
+        let confirm = ctl_has_flag(args, "--confirm")
+        if action == "trash" && !confirm {
+            return ctl_err("add --confirm to move to trash. Nothing was changed.")
+        }
+        let out = post.Out.new()
+        out.obj()
+        out.field_raw("conversations", "[${std.json.encode(thread)}]")
+        out.field_text("action", action)
+        if label.len() > 0 { out.field_text("label", label) }
+        if confirm { out.field_bool("confirm", true) }
+        out.end_obj()
+        let cfg = McpConfig { profile_dir: profile.clone(), client_id: "inboxctl", read_only: false }
+        return ctl_exec(profile, false, false, true, .Tool { cfg, name: "update_conversations", args: json_value(out.finish()), mode: .Json })
+    }
+    ctl_err("usage: inboxctl mail act ACCOUNT THREAD SCOPE ACTION [BOX] [--confirm] | draft-list [ACCOUNT] | draft-show ID | outgoing-list ACCOUNT | undo OP | undo-send OP")
+}
+
+/// Entry point for `inboxctl` / `--ctl`.
+pub fn ctl_main() -> u8
+    needs { NativeKeychain, provider.NativeMail, provider.MailWire, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll,
+            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Sleep, std.sys.Signals } {
+    let raw = std.os.args()
+    let idx: u64 = 0
+    if idx < raw.len() && raw[idx] == "--ctl" { idx += 1 }
+    let args = ctl_slice(raw, idx)
+    if args.len() == 0 { ctl_println(CTL_USAGE); return 2 }
+    if args[0] == "version" || args[0] == "--version" || args[0] == "-V" {
+        ctl_println("inboxctl ${depot.VERSION} (protocol ${depot.PROTOCOL})")
+        return 0
+    }
+    if args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+        return ctl_help(ctl_slice(args, 1))
+    }
+
+    let profile = ""
+    let has_profile = false
+    let cmd_start: u64 = 0
+    if args[0] == "--profile" {
+        if args.len() < 2 || args[1].len() == 0 { return ctl_err("--profile requires a directory path") }
+        profile = args[1].clone()
+        has_profile = true
+        cmd_start = 2
+    }
+    let cmd = ctl_slice(args, cmd_start)
+    if cmd.len() == 0 { ctl_println(CTL_USAGE); return 2 }
+    if cmd[0] == "help" || cmd[0] == "--help" || cmd[0] == "-h" { return ctl_help(ctl_slice(cmd, 1)) }
+    if cmd[0] == "version" || cmd[0] == "--version" {
+        ctl_println("inboxctl ${depot.VERSION} (protocol ${depot.PROTOCOL})")
+        return 0
+    }
+
+    if !has_profile {
+        let .Some(home) = default_home() else { return ctl_err("could not determine default profile directory; pass --profile PATH") }
+        profile = home
+    }
+
+    let verb = cmd[0]
+    let rest = ctl_slice(cmd, 1)
+
+    if verb == "agents" { return ctl_agents(profile, rest) }
+    if verb == "service" { return ctl_service(profile, rest) }
+    if verb == "migrate" { return ctl_migrate(profile, rest) }
+    if verb == "demo" {
+        if rest.len() >= 1 && rest[0] == "init" { return ctl_demo_init(profile, ctl_slice(rest, 1)) }
+        return ctl_err("usage: inboxctl [--profile PATH] demo init [--seed N] [--scale N]")
+    }
+    if verb == "serve" {
+        let demo = ctl_has_flag(rest, "--demo")
+        if !ctl_ensure_dir(profile) { return ctl_err("could not access profile directory ${profile}") }
+        let db_path = "${profile}/${if demo { "demo.sqlite3" } else { "mail.sqlite3" }}"
+        let lock = try { std.sys.Fs.open("${db_path}.lock", .ReadWriteCreateNoFollow)? } catch {
+            std.sys.IoError { .. } => return ctl_err("could not open profile lock")
+        }
+        defer std.sys.Fs.close_quiet(move lock)
+        let locked = try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+        if !locked { return ctl_err("this profile is already open") }
+        return run_server(db_path, demo, [], !demo, false, 0, "", false, [])
+    }
+    if verb == "mcp" {
+        let client_id = "default"
+        let read_only = false
+        let demo = false
+        let i: u64 = 0
+        while i < rest.len() {
+            if rest[i] == "--client" && i + 1 < rest.len() {
+                if !agent_valid_id(rest[i + 1]) { return ctl_err("invalid --client id") }
+                client_id = rest[i + 1].clone()
+                i += 2
+            } else if rest[i] == "--read-only" {
+                read_only = true; i += 1
+            } else if rest[i] == "--demo" {
+                demo = true; i += 1
+            } else {
+                return ctl_err("unknown mcp option \"${rest[i]}\"")
+            }
+        }
+        let target_profile = if demo && !has_profile { "" } else { profile.clone() }
+        let cfg = McpConfig {
+            profile_dir: target_profile.clone(),
+            client_id,
+            read_only,
+            demo,
+            prefs_path: if target_profile.len() > 0 { "${target_profile}/${if demo { "demo.sqlite3.json" } else { "mail.sqlite3.json" }}" } else { "" },
+        }
+        return ctl_exec(target_profile, demo, read_only, !demo, .Mcp { cfg })
+    }
+    if verb == "tool" {
+        if rest.len() == 0 { return ctl_err("usage: inboxctl [--profile PATH] tool NAME [JSON|-] [--client ID] [--read-only]") }
+        let name = rest[0].clone()
+        let client_id = "inboxctl"
+        let read_only = false
+        let json_arg = ""
+        let has_json = false
+        let i: u64 = 1
+        while i < rest.len() {
+            if rest[i] == "--client" && i + 1 < rest.len() {
+                if !agent_valid_id(rest[i + 1]) { return ctl_err("invalid --client id") }
+                client_id = rest[i + 1].clone(); i += 2
+            } else if rest[i] == "--read-only" {
+                read_only = true; i += 1
+            } else if !has_json {
+                json_arg = rest[i].clone(); has_json = true; i += 1
+            } else {
+                return ctl_err("unexpected argument \"${rest[i]}\"")
+            }
+        }
+        let raw_json = if !has_json { "{}" }
+            else if json_arg == "-" {
+                let .Some(s) = ctl_read_stdin(16 * 1024 * 1024) else { return ctl_err("could not read JSON arguments from stdin") }
+                s
+            } else { json_arg }
+        let parsed = std.json.decode_value_bytes(raw_json, 48) ?? std.json.Value.Null
+        if !(parsed is .Object { .. }) { return ctl_err("tool arguments must be a JSON object") }
+        let tier = mcp_tool_tier(name)
+        let ro = read_only || (tier is .Some(.Read))
+        let cfg = McpConfig {
+            profile_dir: profile.clone(),
+            client_id,
+            read_only,
+            prefs_path: "${profile}/mail.sqlite3.json",
+        }
+        return ctl_exec(profile, false, ro, true, .Tool { cfg, name, args: parsed, mode: .Json })
+    }
+    if verb == "directory" {
+        return ctl_exec(profile, false, true, true, .Cmd { json: "\"Directory\"", mode: .Json })
+    }
+    if verb == "stats" {
+        let expect = ""
+        if rest.len() >= 2 && rest[0] == "--expect" { expect = rest[1].clone() }
+        return ctl_exec(profile, false, true, true, .Stats { expect })
+    }
+    if verb == "view" {
+        let scope = "@inboxes"
+        let preset = "editorial"
+        let limit: u64 = 30
+        let i: u64 = 0
+        while i < rest.len() {
+            if rest[i] == "--scope" && i + 1 < rest.len() { scope = rest[i + 1].clone(); i += 2 }
+            else if rest[i] == "--preset" && i + 1 < rest.len() { preset = rest[i + 1].clone(); i += 2 }
+            else if rest[i] == "--limit" && i + 1 < rest.len() { limit = std.num.parse_u64(rest[i + 1]) ?? 30; i += 2 }
+            else { i += 1 }
+        }
+        let sc = if scope == "inboxes" { "@inboxes" } else if scope == "starred" { "@starred" } else { scope }
+        let j = "{\"View\":{\"preset\":${std.json.encode(preset)},\"route\":{\"scope\":${wire_scope(sc)}},\"unread_only\":false,\"passive\":true,\"epoch\":1,\"after\":null,\"limit\":${limit}}}"
+        return ctl_exec(profile, false, true, true, .Cmd { json: j, mode: .Json })
+    }
+    if verb == "list" {
+        let mailbox = "@inboxes"
+        let limit: u64 = 30
+        let unread = false
+        let om = CtlOut.Rows
+        let i: u64 = 0
+        while i < rest.len() {
+            if rest[i] == "--scope" && i + 1 < rest.len() { mailbox = rest[i + 1].clone(); i += 2 }
+            else if rest[i] == "--limit" && i + 1 < rest.len() { limit = std.num.parse_u64(rest[i + 1]) ?? 30; i += 2 }
+            else if rest[i] == "--ids-only" { om = CtlOut.Ids; i += 1 }
+            else if rest[i] == "--counts-only" { om = CtlOut.Count; i += 1 }
+            else if rest[i] == "--unread" { unread = true; i += 1 }
+            else if rest[i] == "--offline" { i += 1 }
+            else if !rest[i].starts_with("--") && mailbox == "@inboxes" { mailbox = "${rest[i]}:inbox"; i += 1 }
+            else { return ctl_err("unknown list option \"${rest[i]}\"") }
+        }
+        let out = post.Out.new()
+        out.obj()
+        out.field_text("mailbox", mailbox)
+        out.field_uint("limit", std.num.min<u64>(std.num.max<u64>(limit, 1), 200))
+        if unread { out.field_bool("unread_only", true) }
+        out.end_obj()
+        let cfg = McpConfig { profile_dir: profile.clone(), client_id: "inboxctl", read_only: true }
+        return ctl_exec(profile, false, true, true, .Tool { cfg, name: "list_conversations", args: json_value(out.finish()), mode: om })
+    }
+    if verb == "search" {
+        if rest.len() == 0 { return ctl_err("usage: inboxctl [--profile PATH] search TEXT [--limit N] [--account ID] [--mailbox BOX]") }
+        let query = rest[0]
+        let limit: u64 = 30
+        let account = ""
+        let mailbox = ""
+        let i: u64 = 1
+        while i < rest.len() {
+            if rest[i] == "--limit" && i + 1 < rest.len() { limit = std.num.parse_u64(rest[i + 1]) ?? 30; i += 2 }
+            else if rest[i] == "--account" && i + 1 < rest.len() { account = rest[i + 1].clone(); i += 2 }
+            else if rest[i] == "--mailbox" && i + 1 < rest.len() { mailbox = rest[i + 1].clone(); i += 2 }
+            else if rest[i] == "--offline" { i += 1 }
+            else { return ctl_err("unknown search option \"${rest[i]}\"") }
+        }
+        let out = post.Out.new()
+        out.obj()
+        out.field_text("query", query)
+        out.field_uint("limit", std.num.min<u64>(std.num.max<u64>(limit, 1), 200))
+        out.field_bool("remote", false)
+        if account.len() > 0 { out.field_text("account", account) }
+        if mailbox.len() > 0 { out.field_text("mailbox", mailbox) }
+        out.end_obj()
+        let cfg = McpConfig { profile_dir: profile.clone(), client_id: "inboxctl", read_only: true }
+        return ctl_exec(profile, false, true, true, .Tool { cfg, name: "search_mail", args: json_value(out.finish()), mode: .Rows })
+    }
+    if verb == "show" || verb == "read" {
+        if rest.len() == 0 { return ctl_err("usage: inboxctl [--profile PATH] ${verb} ID [--max-chars N]") }
+        let conv = rest[0]
+        let max_chars: u64 = 8000
+        let i: u64 = 1
+        while i < rest.len() {
+            if rest[i] == "--max-chars" && i + 1 < rest.len() { max_chars = std.num.parse_u64(rest[i + 1]) ?? 8000; i += 2 }
+            else { i += 1 }
+        }
+        let out = post.Out.new()
+        out.obj()
+        out.field_text("conversation", conv)
+        out.field_uint("max_chars", std.num.min<u64>(std.num.max<u64>(max_chars, 200), 50000))
+        out.end_obj()
+        let cfg = McpConfig { profile_dir: profile.clone(), client_id: "inboxctl", read_only: true }
+        return ctl_exec(profile, false, true, true, .Tool { cfg, name: "read_conversation", args: json_value(out.finish()), mode: .Json })
+    }
+    if verb == "open" {
+        if rest.len() == 1 {
+            return ctl_exec(profile, false, false, true, .OpenConv { account: "", thread: rest[0].clone() })
+        }
+        if rest.len() >= 2 {
+            return ctl_exec(profile, false, false, true, .OpenConv { account: rest[0].clone(), thread: rest[1].clone() })
+        }
+        return ctl_err("usage: inboxctl [--profile PATH] open ACCOUNT THREAD")
+    }
+    if verb == "sync" {
+        // ctl_run_session enables auto_online (kc_load_all_sessions) for SyncAll and Sync commands.
+        let target = ""
+        for i in 0..rest.len() {
+            if !rest[i].starts_with("--") && target.len() == 0 { target = rest[i].clone() }
+        }
+        if target.len() == 0 || ctl_has_flag(rest, "--all") {
+            return ctl_exec(profile, false, false, true, .SyncAll)
+        }
+        return ctl_exec(profile, false, false, true, .Cmd { json: "{\"Sync\":${std.json.encode(target)}}", mode: .CmdOk })
+    }
+    if verb == "account" {
+        if rest.len() == 1 && rest[0] == "list" {
+            return ctl_exec(profile, false, true, true, .AccountList)
+        }
+        if rest.len() == 3 && rest[0] == "rename" {
+            let j = "{\"RenameAccount\":{\"account\":${std.json.encode(rest[1])},\"name\":${std.json.encode(rest[2])}}}"
+            return ctl_exec(profile, false, false, true, .Cmd { json: j, mode: .CmdOk })
+        }
+        if rest.len() >= 2 && rest[0] == "remove" {
+            if !ctl_has_flag(rest, "--confirm") {
+                return ctl_err("add --confirm to remove account \"${rest[1]}\". Nothing was changed.")
+            }
+            return ctl_exec(profile, false, false, true, .Cmd { json: "{\"Remove\":${std.json.encode(rest[1])}}", mode: .CmdOk })
+        }
+        return ctl_err("usage: inboxctl [--profile PATH] account list | rename ACCOUNT NAME | remove ACCOUNT --confirm")
+    }
+    if verb == "mail" { return ctl_mail(profile, rest) }
+
+    ctl_err("unknown command \"${verb}\"; run \"inboxctl help\"")
+}

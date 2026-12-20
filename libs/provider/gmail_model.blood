@@ -1,0 +1,114 @@
+/// The public data of the Gmail REST engine (`gmail.blood`).
+namespace provider
+
+/// Where the Gmail API lives; every call is relative to it.
+pub const GMAIL_API: str = "https://gmail.googleapis.com/gmail/v1/users/me/"
+
+/// The largest message `Send` carries in one request. A larger one needs a resumable upload,
+/// which this package does not do.
+pub const GMAIL_SIMPLE_SEND: u64 = 4194304
+
+/// One Gmail API call, as data. `gmail_request` turns it into an HTTP request without any
+/// authorization header: the transport that owns the credential adds it.
+@derive(Eq, Show, Clone)
+pub enum GmailCall {
+    /// users.getProfile: the address and the current history ID.
+    Profile
+    /// settings.sendAs.list.
+    SendAs
+    /// labels.list.
+    Labels
+    /// labels.get on INBOX: Gmail counts conversations.
+    InboxCounts
+    /// messages.list: one page of message IDs. `label` "" is the whole mailbox, `query` "" no
+    /// search, `page` "" the first page; `spam_trash` includes Spam and Trash.
+    List { label: str, query: str, page: str, max: u32, spam_trash: bool }
+    /// history.list: one page of the change log from history ID `start`. `page` "" is the first.
+    History { start: str, page: str, max: u32 }
+    /// messages.get, format=raw: the RFC 822 bytes with the message's labels. Never marks read.
+    Raw { id: str }
+    /// messages.get, format=minimal: the labels and thread without content.
+    Minimal { id: str }
+    /// messages.get, format=metadata: the labels and the From, To, Subject, Message-ID and Date
+    /// header fields, never a body.
+    Metadata { id: str }
+    /// Read-only quota sampling uses projections limited to the id.
+    QuotaNewest
+    QuotaRead { id: str }
+    /// messages.send: `message` is the whole RFC 822 message; `thread` "" starts a conversation.
+    Send { message: Vec<u8>, thread: str }
+    /// messages.modify: label IDs to put on and take off one message.
+    Modify { id: str, add: Vec<str>, remove: Vec<str> }
+    /// messages.batchModify: the same for up to 1000 messages; Google answers nothing.
+    BatchModify { ids: Vec<str>, add: Vec<str>, remove: Vec<str> }
+    Trash { id: str }
+    Untrash { id: str }
+    /// drafts.list: one page of draft IDs, each with the ID of the message it holds. `page` ""
+    /// is the first.
+    DraftList { page: str }
+    /// drafts.get, format=minimal: the message a draft holds now, without content.
+    DraftGet { id: str }
+    /// drafts.create: `message` is the whole RFC 822 message; `thread` "" starts a conversation.
+    DraftCreate { message: Vec<u8>, thread: str }
+    /// drafts.update: replace what draft `id` holds. Gmail gives the draft a new message.
+    DraftUpdate { id: str, message: Vec<u8>, thread: str }
+    /// drafts.delete: delete draft `id` for good; it does not go to Trash.
+    DraftDelete { id: str }
+}
+
+@derive(Eq, Show, Clone)
+pub struct GmailProfile {
+    address: str
+    history_id: str
+    messages_total: Option<u64> = .None
+}
+
+@derive(Eq, Show, Clone)
+pub struct GmailLabel {
+    id: str
+    /// The label's name; its ID when Google gives none.
+    name: str
+    /// A label Gmail defines itself (INBOX, UNREAD, STARRED, ...).
+    system: bool = false
+}
+
+/// A message as a listing names it.
+@derive(Eq, Show, Clone)
+pub struct GmailRef {
+    id: str
+    /// The conversation; the message's own ID when Google gives none.
+    thread: str
+}
+
+@derive(Eq, Show, Clone)
+pub struct GmailListing {
+    messages: Vec<GmailRef> = []
+    /// The token of the next page, "" on the last.
+    next_page: str = ""
+}
+
+/// One message read with `Raw` or `Minimal`.
+@derive(Eq, Show, Clone)
+pub struct GmailMessage {
+    id: str
+    thread: str
+    labels: Vec<str> = []
+    /// internalDate: when Gmail received it, in milliseconds since 1970.
+    internal_ms: Option<u64> = .None
+    /// sizeEstimate.
+    size: Option<u64> = .None
+    /// The last history record that changed it, 0 when not given.
+    history_id: u64 = 0
+    /// The RFC 822 bytes (`Raw`); empty for `Minimal`.
+    raw: Vec<u8> = []
+}
+
+/// One page of the change log, folded into changes.
+@derive(Eq, Show, Clone)
+pub struct GmailHistory {
+    changes: Vec<Change> = []
+    /// The mailbox's history ID as of this page: the next checkpoint once the last page is read.
+    history_id: str = ""
+    /// The token of the next page, "" on the last.
+    next_page: str = ""
+}

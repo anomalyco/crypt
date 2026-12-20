@@ -1,0 +1,54 @@
+/// Delivery tests on the wire: the three requests and what the store's answers prove.
+/// A missing part of an answer says nothing about where the message is.
+namespace crypt
+
+/// Write the request for a test. The first message always goes from `from` to `to`.
+pub fn cd_command(ask: CheckAsk) -> str {
+    match ask {
+        .Begin { from, to } => {
+            let sender = std.json.encode(from)
+            let receiver = std.json.encode(to)
+            "{\"BeginSendCheck\":{\"from\":${sender},\"to\":${receiver},\"reply\":false}}"
+        }
+        .Confirm { op } => "{\"ConfirmSendCheck\":${op}}"
+        .Discard { op } => "{\"DiscardHeldSend\":${op}}"
+    }
+}
+
+/// Take the submission only if it is the first message of a test between the accounts
+/// named in the request. `check_to` names the receiving account, not its address.
+pub fn cd_begun(tag: str, data: std.json.Value, from: str, to: str) -> Option<OutItem> {
+    if tag != "Submission" { return .None }
+    let .Some(item) = out_item(data) else { return .None }
+    if item.account != from || item.check_to != to || item.reply { return .None }
+    .Some(move item)
+}
+
+/// Read all three parts of the proof. The store answers only for an accepted message,
+/// even when it has not yet seen both copies.
+pub fn cd_checked(op: i64, tag: str, data: std.json.Value) -> Option<CheckResult> {
+    if tag != "SendCheck" { return .None }
+    let .Bool { value: sent } = field(data, "sent") else { return .None }
+    let .Bool { value: inbox } = field(data, "inbox") else { return .None }
+    let .Bool { value: threads } = field(data, "threads") else { return .None }
+    let verdict = if sent && inbox && threads { CheckVerdict.Confirmed } else { CheckVerdict.Waiting }
+    .Some(CheckResult { op, verdict, state: OutState.Gone, read: true, sent, inbox, threads })
+}
+
+/// Read a refusal in light of the message's last known state. An accepted message and
+/// a canceled one are both gone, but only the accepted one can have an ambiguous copy.
+pub fn cd_unchecked(op: i64, state: OutState, state_name: str, err: std.json.Value) -> CheckResult {
+    let why = out_refusal(err)
+    match why.kind {
+        .Stale => CheckResult { op, state, read: false, verdict: CheckVerdict.Waiting }
+        .Invalid => {
+            let verdict = if state == OutState.Gone && state_name == "accepted" {
+                CheckVerdict.Ambiguous
+            } else {
+                CheckVerdict.Refused
+            }
+            CheckResult { op, state, read: false, verdict }
+        }
+        _ => CheckResult { op, state, read: false, verdict: CheckVerdict.Failed, fault: why.kind }
+    }
+}

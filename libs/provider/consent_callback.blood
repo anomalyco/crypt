@@ -1,0 +1,236 @@
+/// Read one OAuth loopback callback from a request head or a pasted address.
+/// Both readers are pure. The caller compares the state and wipes the answer.
+namespace provider
+
+fn consentq_ows(c: u8) -> bool {
+    c == ' ' || c == '\t'
+}
+
+fn consentq_space(c: u8) -> bool {
+    consentq_ows(c) || c == '\r' || c == '\n'
+}
+
+fn consentq_tchar(c: u8) -> bool {
+    match c {
+        'a'..='z' | 'A'..='Z' | '0'..='9' => true,
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true,
+        _ => false,
+    }
+}
+
+// The last blank line must be the first. Check the framing of every line before
+// interpreting the request line, even when the target alone is too long.
+fn consentq_frame(head: [u8]) fails { ConsentIgnored } {
+    let n: u64 = head.len()
+    if n > CONSENT_HEAD_MAX { fail .TooLarge }
+    if n < 4 || !std.bytes.eq(head[n - 4..n], "\r\n\r\n") { fail .Malformed }
+    for i in 0..n {
+        if head[i] == '\r' {
+            if i + 1 >= n || head[i + 1] != '\n' { fail .Malformed }
+            if i + 4 < n && head[i + 2] == '\r' && head[i + 3] == '\n' { fail .Malformed }
+        } else if head[i] == '\n' && (i == 0 || head[i - 1] != '\r') {
+            fail .Malformed
+        }
+    }
+}
+
+// Each line includes its CRLF. Defer the Host decision until even the last
+// header has passed the syntax and body-framing checks.
+fn consentq_headers(lines: [u8], port: u16) fails { ConsentIgnored } {
+    let expected: str = "127.0.0.1:${port}"
+    let hosts: u64 = 0
+    let matched: bool = false
+    let at: u64 = 0
+    while at < lines.len() {
+        let end: u64 = std.bytes.find_byte(lines, at, lines.len(), '\r')
+        let colon: u64 = std.bytes.find_byte(lines, at, end, ':')
+        if colon == at || colon == end { fail .Malformed }
+        for i in at..colon {
+            if !consentq_tchar(lines[i]) { fail .Malformed }
+        }
+        let from: u64 = colon + 1
+        let to: u64 = end
+        for i in from..to {
+            let c: u8 = lines[i]
+            if (c < ' ' && c != '\t') || c == 127 { fail .Malformed }
+        }
+        while from < to && consentq_ows(lines[from]) { from += 1 }
+        while to > from && consentq_ows(lines[to - 1]) { to -= 1 }
+        if scan_is(lines, at, colon, "Transfer-Encoding") { fail .Malformed }
+        if scan_is(lines, at, colon, "Content-Length") && !std.bytes.eq(lines[from..to], "0") { fail .Malformed }
+        if scan_is(lines, at, colon, "Host") {
+            hosts += 1
+            matched = std.bytes.eq(lines[from..to], expected)
+        }
+        at = end + 2
+    }
+    if hosts != 1 || !matched { fail .WrongHost }
+}
+
+fn consentq_bounds(target: [u8]) fails { ConsentIgnored } {
+    if target.len() > CONSENT_TARGET_MAX { fail .TooLarge }
+    if !consent_visible(target) { fail .Malformed }
+}
+
+/// Read exactly one bounded HTTP/1.1 GET head through its blank line. Require
+/// one Host for this loopback port, no body and the exact callback path.
+pub fn consent_callback_request(head: [u8], port: u16) -> ConsentQuery fails { ConsentIgnored } {
+    consentq_frame(head)?
+    let n: u64 = head.len()
+    let line: u64 = std.bytes.find_byte(head, 0, n, '\r')
+    if line < 4 || !std.bytes.eq(head[0..4], "GET ") { fail .Malformed }
+    let stop: u64 = std.bytes.find_byte(head, 4, line, ' ')
+    if stop == 4 || !std.bytes.eq(head[stop..line], " HTTP/1.1") { fail .Malformed }
+    consentq_bounds(head[4..stop])?
+    consentq_headers(head[line + 2..n - 2], port)?
+    consentq_target(head[4..stop])?
+}
+
+/// Read a pasted HTTP redirect to the literal IPv4 loopback address and this
+/// port. Ignore surrounding spaces, tabs and line endings only.
+pub fn consent_callback_address(address: str, port: u16) -> ConsentQuery fails { ConsentIgnored } {
+    consentq_address(address, port)?
+}
+
+// Work on bytes throughout: even a rejected prefix need not end on a UTF-8 boundary.
+fn consentq_address(bytes: [u8], port: u16) -> ConsentQuery fails { ConsentIgnored } {
+    let from: u64 = 0
+    let to: u64 = bytes.len()
+    while from < to && consentq_space(bytes[from]) { from += 1 }
+    while to > from && consentq_space(bytes[to - 1]) { to -= 1 }
+    if to - from > CONSENT_TARGET_MAX + 32 { fail .TooLarge }
+    let origin: str = "http://127.0.0.1:${port}"
+    if to - from <= origin.len() { fail .WrongHost }
+    let path: u64 = from + origin.len()
+    if bytes[path] != '/' || !std.bytes.eq(bytes[from..path], origin) { fail .WrongHost }
+    consentq_target(bytes[path..to])?
+}
+
+fn consentq_hex(c: u8) -> u8 fails { ConsentIgnored } {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    fail .Malformed
+}
+
+// Read one decoded byte, never taking a hex digit from the next field.
+fn consentq_byte(raw: [u8], mut at: u64) -> u8 fails { ConsentIgnored } {
+    let c: u8 = raw[at]
+    at += 1
+    if c == '+' { return ' ' }
+    if c != '%' { return c }
+    if raw.len() - at < 2 { fail .Malformed }
+    let high: u8 = consentq_hex(raw[at])?
+    let low: u8 = consentq_hex(raw[at + 1])?
+    at += 2
+    high * 16 + low
+}
+
+// The four names have distinct initials. Compare against the one candidate
+// while decoding to the end, so even an unknown name must have valid escapes.
+fn consentq_name(raw: [u8]) -> str fails { ConsentIgnored } {
+    if raw.len() == 0 { fail .Malformed }
+    let at: u64 = 0
+    let first: u8 = consentq_byte(raw, mut at)?
+    let word: str = match first {
+        's' => "state",
+        'c' => "code",
+        'e' => "error",
+        'i' => "iss",
+        _ => "",
+    }
+    let same: bool = true
+    let i: u64 = 1
+    while at < raw.len() {
+        let c: u8 = consentq_byte(raw, mut at)?
+        if i >= word.len() || c != word.byte(i) { same = false }
+        i += 1
+    }
+    if same && i == word.len() { word } else { "" }
+}
+
+fn consentq_value(name: str, raw: [u8], mut q: ConsentQuery, mut issuer: bool) fails { ConsentIgnored } {
+    if name == "state" && q.state.len() > 0 { fail .Duplicate }
+    if name == "code" && q.code.len() > 0 { fail .Duplicate }
+    if name == "error" && q.error != "" { fail .Duplicate }
+    if name == "iss" && issuer { fail .Duplicate }
+
+    let at: u64 = 0
+    let n: u64 = 0
+    let same: bool = true
+    while at < raw.len() {
+        let c: u8 = consentq_byte(raw, mut at)?
+        match name {
+            "state" => {
+                if n >= 128 || c <= ' ' || c >= 127 { fail .Malformed }
+                q.state.push(c)
+            },
+            "code" => {
+                if n >= CONSENT_CODE_MAX || c <= ' ' || c >= 127 { fail .Malformed }
+                q.code.push(c)
+            },
+            "error" => {
+                if n >= 64 || !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { fail .Malformed }
+                q.error.push_byte(c)
+            },
+            "iss" => {
+                if n >= CONSENT_ISSUER.len() || c != CONSENT_ISSUER.byte(n) { same = false }
+            },
+            _ => (),
+        }
+        n += 1
+    }
+    if name == "iss" {
+        if !same || n != CONSENT_ISSUER.len() { fail .WrongIssuer }
+        issuer = true
+    } else if name != "" && n == 0 {
+        fail .Malformed
+    }
+}
+
+fn consentq_fields(query: [u8], mut q: ConsentQuery) fails { ConsentIgnored } {
+    let issuer: bool = false
+    let count: u64 = 0
+    let at: u64 = 0
+    loop {
+        let end: u64 = std.bytes.find_byte(query, at, query.len(), '&')
+        if at == end { fail .Malformed }
+        count += 1
+        if count > CONSENT_PARAMS_MAX { fail .TooLarge }
+        let equal: u64 = std.bytes.find_byte(query, at, end, '=')
+        let name: str = consentq_name(query[at..equal])?
+        let value: u64 = if equal == end { end } else { equal + 1 }
+        consentq_value(name, query[value..end], mut q, mut issuer)?
+        if end == query.len() { break }
+        at = end + 1
+    }
+    if q.state.len() == 0 { fail .NoState }
+    if q.code.len() > 0 && q.error != "" { fail .Conflict }
+    if q.code.len() == 0 && q.error == "" { fail .NoAnswer }
+}
+
+fn consentq_target(target: [u8]) -> ConsentQuery fails { ConsentIgnored } {
+    consentq_bounds(target)?
+    let n: u64 = target.len()
+    if std.bytes.find_byte(target, 0, n, '#') < n { fail .Malformed }
+    let mark: u64 = std.bytes.find_byte(target, 0, n, '?')
+    if !std.bytes.eq(target[0..mark], CONSENT_PATH) { fail .WrongPath }
+    if mark + 1 >= n { fail .NoState }
+
+    // Check each limit before pushing, so neither buffer grows and leaves a
+    // copy behind. A failed decode can have filled either buffer partway.
+    let q: ConsentQuery = ConsentQuery {
+        state: Vec.with_capacity(128),
+        code: Vec.with_capacity(CONSENT_CODE_MAX),
+    }
+    let read: Result<(), ConsentIgnored> = try {
+        .Ok(consentq_fields(target[mark + 1..n], mut q)?)
+    } catch {
+        why => .Err(why),
+    }
+    if read is .Err(why) {
+        q.wipe()
+        fail why
+    }
+    q
+}

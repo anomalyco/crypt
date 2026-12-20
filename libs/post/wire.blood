@@ -1,0 +1,455 @@
+/// The wire: commands read as JSON values, answers and faults written as JSON text in the
+/// exact shapes of the service's API (serde's: a unit variant is its name, a variant with data
+/// an object with one key, `None` is null).
+namespace post
+
+/// Which fault. `Provider` carries a `kind` and a `reason`; `RateLimited` its seconds.
+@derive(Copy, Eq)
+pub enum FaultKind {
+    Busy
+    Offline
+    ReadOnly
+    Stale
+    Invalid
+    Storage
+    Full
+    Closed
+    RateLimited
+    Provider
+}
+
+/// Why a command could not be done: the wire's `Fault`. A handler fails with one and the
+/// dispatcher rolls the command's whole transaction back before answering `{"err": …}`.
+pub struct Fault {
+    kind: FaultKind
+    /// Provider only: RateLimited, Permission, NotFound, InvalidRequest, Refused, Unavailable,
+    /// InvalidResponse or Limit.
+    provider: str = ""
+    /// Provider only: the stable reason ("alreadyInTrash", "attachmentTooLarge").
+    reason: str = ""
+    /// RateLimited only.
+    seconds: u64 = 0
+}
+
+/// The command or its target is not one: a malformed command, an unknown account, mailbox,
+/// conversation, message or draft.
+pub fn invalid() -> Fault { Fault { kind: .Invalid } }
+
+/// The revision, cursor, draft revision or op the command names is no longer current.
+pub fn stale() -> Fault { Fault { kind: .Stale } }
+
+/// Nothing here can reach a mail server.
+pub fn offline() -> Fault { Fault { kind: .Offline } }
+
+/// A typed refusal as the service words it: `Provider { kind, reason }` with domain "client".
+pub fn refusal(provider: str, reason: str) -> Fault {
+    Fault { kind: .Provider, provider: provider.clone(), reason: reason.clone() }
+}
+
+/// The request itself is refused: `refusal("InvalidRequest", reason)`.
+pub fn bad_request(reason: str) -> Fault { refusal("InvalidRequest", reason) }
+
+/// Over a limit: `refusal("Limit", reason)`.
+pub fn over_limit(reason: str) -> Fault { refusal("Limit", reason) }
+
+/// JSON text being written. Commas are placed by the writer: open a container, write its
+/// members, close it. Inside an object every member is `key` then one value.
+pub struct Out {
+    buf: std.bytes.Bytes
+    /// One entry per open container: whether it already holds a member.
+    used: Vec<bool>
+    /// A key was just written: the next value is its value.
+    keyed: bool
+}
+
+pub fn Out.new() -> Out {
+    Out { buf: std.bytes.Bytes.with_capacity(4096), used: [], keyed: false }
+}
+
+/// Before a value: the comma its place needs.
+priv fn Out.before(mut o: Out) {
+    if o.keyed {
+        o.keyed = false
+        return
+    }
+    let depth: u64 = o.used.len()
+    if depth == 0 { return }
+    if o.used[depth - 1] { o.buf.push_byte(',') } else { o.used[depth - 1] = true }
+}
+
+/// Opens an object as the next value.
+pub fn Out.obj(mut o: Out) {
+    o.before()
+    o.buf.push_byte('{')
+    o.used.push(false)
+}
+
+pub fn Out.end_obj(mut o: Out) {
+    let _ = try o.used.pop()
+    o.buf.push_byte('}')
+}
+
+/// Opens a list as the next value.
+pub fn Out.list(mut o: Out) {
+    o.before()
+    o.buf.push_byte('[')
+    o.used.push(false)
+}
+
+pub fn Out.end_list(mut o: Out) {
+    let _ = try o.used.pop()
+    o.buf.push_byte(']')
+}
+
+/// A member's name inside an object; its value comes next.
+pub fn Out.key(mut o: Out, name: str) {
+    o.before()
+    std.json.push_str(mut o.buf, name)
+    o.buf.push_byte(':')
+    o.keyed = true
+}
+
+pub fn Out.text(mut o: Out, value: str) {
+    o.before()
+    std.json.push_str(mut o.buf, value)
+}
+
+pub fn Out.int(mut o: Out, value: i64) {
+    o.before()
+    o.buf.push_i64(value)
+}
+
+pub fn Out.uint(mut o: Out, value: u64) {
+    o.before()
+    o.buf.push_u64(value)
+}
+
+pub fn Out.bool(mut o: Out, value: bool) {
+    o.before()
+    o.buf.push_str(if value { "true" } else { "false" })
+}
+
+pub fn Out.null(mut o: Out) {
+    o.before()
+    o.buf.push_str("null")
+}
+
+/// A value already written as JSON text (a stored JSON column, another writer's `finish`).
+pub fn Out.raw(mut o: Out, json: str) {
+    o.before()
+    o.buf.push_str(json)
+}
+
+/// A string, or null for `None`.
+pub fn Out.opt_text(mut o: Out, value: Option<str>) {
+    match value {
+        .Some(s) => o.text(s),
+        .None => o.null(),
+    }
+}
+
+/// An integer, or null for `None`.
+pub fn Out.opt_int(mut o: Out, value: Option<i64>) {
+    match value {
+        .Some(n) => o.int(n),
+        .None => o.null(),
+    }
+}
+
+/// Bytes as a standard padded base64 string (the wire's `bytes`).
+pub fn Out.bytes(mut o: Out, data: [u8]) {
+    o.text(b64_encode(data))
+}
+
+/// `"name": "value"`.
+pub fn Out.field_text(mut o: Out, name: str, value: str) {
+    o.key(name)
+    o.text(value)
+}
+
+pub fn Out.field_int(mut o: Out, name: str, value: i64) {
+    o.key(name)
+    o.int(value)
+}
+
+pub fn Out.field_uint(mut o: Out, name: str, value: u64) {
+    o.key(name)
+    o.uint(value)
+}
+
+pub fn Out.field_bool(mut o: Out, name: str, value: bool) {
+    o.key(name)
+    o.bool(value)
+}
+
+pub fn Out.field_null(mut o: Out, name: str) {
+    o.key(name)
+    o.null()
+}
+
+pub fn Out.field_opt_text(mut o: Out, name: str, value: Option<str>) {
+    o.key(name)
+    o.opt_text(value)
+}
+
+pub fn Out.field_opt_int(mut o: Out, name: str, value: Option<i64>) {
+    o.key(name)
+    o.opt_int(value)
+}
+
+pub fn Out.field_raw(mut o: Out, name: str, json: str) {
+    o.key(name)
+    o.raw(json)
+}
+
+/// A conversation's `Key`: `{"account": …, "id": …}`.
+pub fn Out.key_value(mut o: Out, account: str, id: str) {
+    o.obj()
+    o.field_text("account", account)
+    o.field_text("id", id)
+    o.end_obj()
+}
+
+/// A `Count`: `{"total": …, "unread": …}`.
+pub fn Out.count(mut o: Out, total: i64, unread: i64) {
+    o.obj()
+    o.field_int("total", total)
+    o.field_int("unread", unread)
+    o.end_obj()
+}
+
+/// The text written. Everything pushed was a `str`, so it is UTF-8; were a byte ever not, it
+/// is replaced (U+FFFD) rather than the whole answer lost.
+pub fn Out.finish(move o: Out) -> str {
+    std.text.from_utf8_lossy(o.buf)
+}
+
+/// A fault as the wire writes it: its name, `{"RateLimited": n}` or `{"Provider": {…}}`.
+pub fn Out.fault(mut o: Out, f: Fault) {
+    match f.kind {
+        .Busy => o.text("Busy"),
+        .Offline => o.text("Offline"),
+        .ReadOnly => o.text("ReadOnly"),
+        .Stale => o.text("Stale"),
+        .Invalid => o.text("Invalid"),
+        .Storage => o.text("Storage"),
+        .Full => o.text("Full"),
+        .Closed => o.text("Closed"),
+        .RateLimited => {
+            o.obj()
+            o.field_uint("RateLimited", f.seconds)
+            o.end_obj()
+        },
+        .Provider => {
+            o.obj()
+            o.key("Provider")
+            o.obj()
+            o.field_text("kind", f.provider)
+            o.field_null("status")
+            o.field_text("reason", f.reason)
+            o.field_text("domain", "client")
+            o.field_null("retry_after")
+            o.end_obj()
+            o.end_obj()
+        },
+    }
+}
+
+/// `{"err": <Fault>}`: the whole result of a refused command.
+pub fn err_text(f: Fault) -> str {
+    let o: Out = Out.new()
+    o.obj()
+    o.key("err")
+    o.fault(f)
+    o.end_obj()
+    o.finish()
+}
+
+/// Standard padded base64 of `data`.
+pub fn b64_encode(data: [u8]) -> str {
+    let out: str = ""
+    std.enc.push_base64(mut out, data, data.len(), std.enc.Base64.Standard)
+    out
+}
+
+/// The bytes of standard padded base64 `text`; Invalid when it is not that.
+pub fn b64_decode(text: str) -> Vec<u8> fails { Fault } {
+    let raw: buf<u8> = std.buf.new<u8>()
+    let n: u64 = std.enc.base64_decode(text, std.enc.Base64.Standard, mut raw) catch { std.Malformed { .. } => fail invalid() }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n { out.push(raw.get(i)) }
+    out
+}
+
+/// SHA-256 of `data` as 64 lowercase hex digits.
+pub fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+/// An enum value as serde writes it: a unit variant is its name ("Archive", `value` Null), a
+/// variant with data an object with exactly one key ({"Read": true}: name "Read", value true).
+pub struct Variant {
+    name: str
+    value: std.json.Value
+}
+
+/// `v` read as an enum value; Invalid when it is neither a string nor a one-key object.
+pub fn as_variant(v: std.json.Value) -> Variant fails { Fault } {
+    match v {
+        .Str { value } => Variant { name: value.clone(), value: std.json.Value.Null },
+        .Object { keys, values } => {
+            if keys.len() != 1 || values.len() != 1 { fail invalid() }
+            Variant { name: keys.get(0).clone(), value: values.get(0).clone() }
+        },
+        _ => fail invalid(),
+    }
+}
+
+/// A conversation as a command names it.
+pub struct Key {
+    account: str
+    id: str
+}
+
+/// The member `name` of object `v`: Null when `v` has none or is not an object.
+pub fn field(v: std.json.Value, name: str) -> std.json.Value {
+    std.json.Value.get(v, name) ?? std.json.Value.Null
+}
+
+/// Whether `v` is JSON null (also what `field` gives for a missing member).
+pub fn is_null(v: std.json.Value) -> bool {
+    v is .Null
+}
+
+/// `v` as a string; Invalid for anything else.
+pub fn as_text(v: std.json.Value) -> str fails { Fault } {
+    match v {
+        .Str { value } => value.clone(),
+        _ => fail invalid(),
+    }
+}
+
+/// `v` as a whole number; Invalid for anything else (a fraction, an exponent, out of range).
+pub fn as_int(v: std.json.Value) -> i64 fails { Fault } {
+    match v {
+        .Number { value } => std.num.parse_i64(value.text) catch { _ => fail invalid() },
+        _ => fail invalid(),
+    }
+}
+
+/// `v` as true or false; Invalid for anything else.
+pub fn as_bool(v: std.json.Value) -> bool fails { Fault } {
+    match v {
+        .Bool { value } => value,
+        _ => fail invalid(),
+    }
+}
+
+/// A required string member.
+pub fn want_text(v: std.json.Value, name: str) -> str fails { Fault } {
+    as_text(field(v, name))?
+}
+
+/// A required whole-number member.
+pub fn want_int(v: std.json.Value, name: str) -> i64 fails { Fault } {
+    as_int(field(v, name))?
+}
+
+/// A required member that is a count, a size or a revision: a whole number, never negative.
+pub fn want_uint(v: std.json.Value, name: str) -> u64 fails { Fault } {
+    let n: i64 = as_int(field(v, name))?
+    if n < 0 { fail invalid() }
+    n.to_u64()
+}
+
+/// A required true-or-false member.
+pub fn want_bool(v: std.json.Value, name: str) -> bool fails { Fault } {
+    as_bool(field(v, name))?
+}
+
+/// A string member that may be null or left out (`Option<String>`).
+pub fn opt_text(v: std.json.Value, name: str) -> Option<str> fails { Fault } {
+    let m: std.json.Value = field(v, name)
+    if m is .Null { return .None }
+    .Some(as_text(m)?)
+}
+
+/// A whole-number member that may be null or left out (`Option<i64>`).
+pub fn opt_int(v: std.json.Value, name: str) -> Option<i64> fails { Fault } {
+    let m: std.json.Value = field(v, name)
+    if m is .Null { return .None }
+    .Some(as_int(m)?)
+}
+
+/// A true-or-false member that is false when left out (serde's `default`).
+pub fn flag(v: std.json.Value, name: str) -> bool fails { Fault } {
+    let m: std.json.Value = field(v, name)
+    if m is .Null { return false }
+    as_bool(m)?
+}
+
+/// How many items the list `v` holds; 0 for anything that is not a list.
+pub fn list_len(v: std.json.Value) -> u64 {
+    match v {
+        .List { items } => items.len(),
+        _ => 0,
+    }
+}
+
+/// Item `i` of the list `v`; Null past its end.
+pub fn list_at(v: std.json.Value, i: u64) -> std.json.Value {
+    std.json.Value.at(v, i) ?? std.json.Value.Null
+}
+
+/// A required member that is a list of strings.
+pub fn want_texts(v: std.json.Value, name: str) -> Vec<str> fails { Fault } {
+    let m: std.json.Value = field(v, name)
+    if !(m is .List { .. }) { fail invalid() }
+    let out: Vec<str> = []
+    for i in 0..list_len(m) { out.push(as_text(list_at(m, i))?) }
+    out
+}
+
+/// A `Key`: `{"account": …, "id": …}`, both non-empty.
+pub fn as_key(v: std.json.Value) -> Key fails { Fault } {
+    let account: str = want_text(v, "account")?
+    let id: str = want_text(v, "id")?
+    if account.len() == 0 || id.len() == 0 { fail invalid() }
+    Key { account, id }
+}
+
+/// A required member that is a `Key`.
+pub fn want_key(v: std.json.Value, name: str) -> Key fails { Fault } {
+    as_key(field(v, name))?
+}
+
+/// A required member that is a list of `Key`s.
+pub fn want_keys(v: std.json.Value, name: str) -> Vec<Key> fails { Fault } {
+    let m: std.json.Value = field(v, name)
+    if !(m is .List { .. }) { fail invalid() }
+    let out: Vec<Key> = []
+    for i in 0..list_len(m) { out.push(as_key(list_at(m, i))?) }
+    out
+}
+
+/// A list of strings as JSON text, for a column that keeps one (`drafts.recipients`).
+pub fn texts_json(items: Vec<str>) -> str {
+    let o: Out = Out.new()
+    o.list()
+    for s in items { o.text(s) }
+    o.end_list()
+    o.finish()
+}
+
+/// The strings of a JSON array column written by `texts_json`; empty when it is not one.
+pub fn json_texts(json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let v: std.json.Value = std.json.decode_value_bytes(json, 8) ?? std.json.Value.Null
+    for i in 0..list_len(v) {
+        match list_at(v, i) {
+            .Str { value } => out.push(value.clone()),
+            _ => (),
+        }
+    }
+    out
+}

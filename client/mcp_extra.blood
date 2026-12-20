@@ -1,0 +1,1754 @@
+/// Essential Rust MCP parity tools (read, organize, send, manage) complementing
+/// `mcp_tools.blood`, `mcp_events.blood`, `mcp_controls.blood`, and `mcp_writes.blood`.
+///
+/// Covers:
+/// - Read: `read_message`, `list_identities`, `list_message_links`, `list_watched_threads`,
+///   `list_pinned`, `send_status`, `browse_files`, `read_attachment`
+/// - Organize: `watch_thread`, `write_draft`, `discard_draft`, `cancel_scheduled_send`,
+///   `attach_file`, `attach_bytes`
+/// - Send: `forward`
+/// - Manage: `save_attachments`
+///
+/// Security invariants:
+/// - Passive reads use `ReaderTail` / `ReaderEarlier` / `Body` and never call `Open`.
+/// - `read_attachment` and `save_attachments` read only inline base64 `data` returned by the
+///   engine's `Attachment` command and never open a raw path from a message or engine reply.
+/// - `attach_file` and `save_attachments` validate local paths against resolved user/temp roots,
+///   reject NUL bytes, control chars, relative paths, `..`, hidden/sensitive segments, symlinks
+///   resolving outside allowed roots, and anything inside `cfg.profile_dir`.
+/// - `attach_file` opens via `ReadNonBlock` and checks `stat_fd` kind + `(dev, inode, inode_hi)`
+///   to defeat FIFO hangs and symlink swaps; `save_attachments` sanitizes basenames and writes
+///   via `CreateNew` (when `!overwrite`) or `ReadWriteCreateNoFollow` (`O_NOFOLLOW`) + `stat_fd`
+///   + `truncate(0)` (when `overwrite`).
+namespace crypt
+
+priv const MCPX_READ_DEFAULT: u64 = 98_304
+priv const MCPX_READ_MAX: u64 = 2_097_152
+priv const MCPX_ATTACH_BYTES_MAX: u64 = 10_485_760
+priv const MCPX_ATTACH_FILE_MAX: u64 = 26_214_400
+priv const MCPX_B64_ATTACH_MAX: u64 = 13_981_016
+priv const MCPX_B64_WIRE_RAW_MAX: u64 = ((MAX_COMMAND - 8192) / 4) * 3
+priv const MCPX_HTML_MAX: u64 = 4_194_304
+priv const MCPX_LINKS_MAX: u64 = 200
+priv const MCPX_PAGES_MAX: u64 = 200
+
+/// Emits tool definitions for all 16 essential parity tools into `out`.
+pub fn mcp_extra_defs(mut out: post.Out) {
+    // --- Read tools (8) ---
+    mcpc_open(mut out, "read_message", "Read one message",
+        "Read one message without marking it read. Use account, conversation and message from search_messages or read_conversation. Returns crypt_url, plain text, recipients, stored Message-ID, Reply-To, List-Unsubscribe and Delivered-To, attachment part IDs, and optionally HTML.")
+    mcpc_pstr(mut out, "account", "", "Account id from list_accounts or search_messages.")
+    mcpc_pstr(mut out, "conversation", "", "Conversation id from list_conversations or search_messages.")
+    mcpc_pstr(mut out, "message", "", "Message id from read_conversation or search_messages.")
+    mcpc_pbool(mut out, "include_html", true, "Include the raw HTML body (truncated to max_chars) when present.")
+    mcpc_pint(mut out, "max_chars", true, 1, true, 100_000, "Maximum characters of text (and HTML if requested), default 50000.")
+    mcpc_close(mut out, ["account", "conversation", "message"], "Mail", "read", false, false)
+
+    mcpc_open(mut out, "list_identities", "List sender identities",
+        "List configured From addresses, their account IDs, and which addresses are verified and default. Optionally limit to one account.")
+    mcpc_pstr(mut out, "account", "", "Optional account id to filter identities.")
+    mcpc_close(mut out, [], "Mail", "read", false, false)
+
+    mcpc_open(mut out, "list_message_links", "List message links",
+        "List the distinct web (http/https) and mail (mailto) destinations in one message without marking it read or opening any URL. Reads HTML anchors when present (unwrapping known redirectors locally), else scans plain text. At most 200 destinations.")
+    mcpc_pstr(mut out, "account", "", "Account id.")
+    mcpc_pstr(mut out, "conversation", "", "Conversation id.")
+    mcpc_pstr(mut out, "message", "", "Message id.")
+    mcpc_close(mut out, ["account", "conversation", "message"], "Mail", "read", false, false)
+
+    mcpc_open(mut out, "list_watched_threads", "List watched threads",
+        "Lists all conversations currently marked as watched.")
+    mcpc_close(mut out, [], "Mail", "read", false, false)
+
+    mcpc_open(mut out, "list_pinned", "List pinned conversations",
+        "Lists all conversations currently pinned to the top of their inbox or split.")
+    mcpc_close(mut out, [], "Mail", "read", false, false)
+
+    mcpc_open(mut out, "send_status", "Outgoing send status",
+        "Look up an outgoing operation by the operation number returned from send_draft, reply, forward, or send_email, including after cancellation or provider acceptance.")
+    mcpc_pint(mut out, "operation", true, 1, false, 0, "Outgoing operation id.")
+    mcpc_close(mut out, ["operation"], "Mail", "read", false, false)
+
+    mcpc_open(mut out, "browse_files", "Browse attachments",
+        "Browse message attachments across a mailbox or account. Omit scope and account to search all mail.")
+    mcpc_pstr(mut out, "scope", "", "Mailbox id or unified scope (e.g. @inboxes, @live, @everywhere). Defaults to @everywhere (or <account>:all when account is given).")
+    mcpc_pstr(mut out, "account", "", "Optional account id when scope is omitted.")
+    mcpc_pstr(mut out, "text", "", "Optional filename, sender, address, or subject filter (max 1024 bytes).")
+    mcpc_pstr(mut out, "query", "", "Alias for text.")
+    mcpc_pstr(mut out, "cursor", "", "Pagination cursor from a previous browse_files response.")
+    mcpc_pint(mut out, "limit", true, 1, true, 200, "Maximum attachments to return (1 to 200, default 100).")
+    mcpc_close(mut out, [], "Mail", "read", false, false)
+
+    mcpc_open(mut out, "read_attachment", "Read attachment bytes",
+        "Read attachment bytes as base64 (or UTF-8 text preview when as_text is true), default 96 KiB and at most 2 MiB per call. Continue with next_offset until null. Supply account, conversation, message, and part from read_message, list_attachments, or browse_files.")
+    mcpc_pstr(mut out, "account", "", "Account id.")
+    mcpc_pstr(mut out, "conversation", "", "Conversation id.")
+    mcpc_pstr(mut out, "message", "", "Message id.")
+    mcpc_pstr(mut out, "part", "", "Attachment part id.")
+    mcpc_pint(mut out, "offset", true, 0, false, 0, "Byte offset to start reading from (default 0).")
+    mcpc_pint(mut out, "max_bytes", true, 1, true, 2_097_152, "Maximum decoded bytes to return (1 to 2097152, default 98304).")
+    mcpc_pbool(mut out, "as_text", true, "When true, decode the returned chunk as strict UTF-8 text instead of base64.")
+    mcpc_close(mut out, ["account", "conversation", "message", "part"], "Mail", "read", false, false)
+
+    // --- Organize tools (6) ---
+    mcpc_open(mut out, "watch_thread", "Watch or unwatch thread",
+        "Watches or stops watching a conversation. Replies to a watched thread always notify.")
+    mcpc_pstr(mut out, "account", "", "The conversation's account id.")
+    mcpc_pstr(mut out, "conversation", "", "A conversation id from list_conversations or search_mail.")
+    mcpc_pbool(mut out, "on", false, "true to watch the thread (default), false to stop watching.")
+    mcpc_close(mut out, ["account", "conversation"], "Mail", "organize", false, false)
+
+    mcpc_open(mut out, "write_draft", "Write or update draft",
+        "Writes a draft: creates a new message (or reply, reply_all, or forward via reply_to), or updates an existing draft when draft (or draft_id/id) is given. Saved in Drafts where the person can read and send it; send_draft sends it when send is allowed.")
+    mcpc_pstrs(mut out, "to", "The To addresses.")
+    mcpc_pstrs(mut out, "cc", "The Cc addresses.")
+    mcpc_pstrs(mut out, "bcc", "The Bcc addresses.")
+    mcpc_pstr(mut out, "subject", "", "The subject line.")
+    mcpc_pbool(mut out, "request_read_receipt", false, "Ask recipients for a read receipt. Off for new drafts; omit to preserve an existing choice.")
+    mcpc_pstr(mut out, "body", "", "Plain-text message body (max 200,000 bytes). A reply's quoted original is added by Crypt.")
+    mcpc_pstr(mut out, "reply_to", "", "Message id to reply to, reply all to, or forward (only for new drafts).")
+    mcpc_penum(mut out, "mode", ["new", "reply", "reply_all", "forward"], "Only with reply_to (default reply when reply_to is set, else new).")
+    mcpc_pstr(mut out, "account", "", "Account to write in; defaults to the reply's account, the matching From account, or a send-capable account.")
+    mcpc_pstr(mut out, "from", "", "Verified From address of that account.")
+    mcpc_pstr(mut out, "draft", "", "Existing draft id to update instead of creating a new draft.")
+    mcpc_pstr(mut out, "draft_id", "", "Alias for draft.")
+    mcpc_pstr(mut out, "id", "", "Alias for draft.")
+    mcpc_pint(mut out, "revision", true, 1, false, 0, "Expected draft revision when updating (omit to use current revision).")
+    mcpc_close(mut out, [], "Mail", "organize", false, false)
+
+    mcpc_open(mut out, "discard_draft", "Discard draft",
+        "Discard a draft with confirm:true. Pass revision to require an exact match; otherwise discards its current revision.")
+    mcpc_pstr(mut out, "draft", "", "Draft id to discard.")
+    mcpc_pint(mut out, "revision", true, 1, false, 0, "Optional expected draft revision.")
+    mcpc_pconfirm(mut out, "Must be true to discard the draft.")
+    mcpc_close(mut out, ["draft", "confirm"], "Mail", "organize", true, false)
+
+    mcpc_open(mut out, "cancel_scheduled_send", "Cancel scheduled send",
+        "Cancel an outstanding scheduled (or held) send via UndoSend and keep its draft.")
+    mcpc_pint(mut out, "operation", true, 1, false, 0, "Outgoing operation id to cancel.")
+    mcpc_pint(mut out, "op", true, 1, false, 0, "Alias for operation.")
+    mcpc_close(mut out, [], "Mail", "organize", false, false)
+
+    mcpc_open(mut out, "attach_file", "Attach local file",
+        "Copy an absolute local regular file (at most 25 MiB) onto a draft. Refuses symlinks outside user/temp directories, hidden/system folders, and the Crypt profile directory.")
+    mcpc_pstr(mut out, "draft", "", "Draft id.")
+    mcpc_pstr(mut out, "path", "", "Absolute path to a regular file inside a user or temporary directory.")
+    mcpc_pstr(mut out, "name", "", "Optional attachment filename override (defaults to file basename).")
+    mcpc_pstr(mut out, "mime", "", "Optional MIME type override (defaults to extension-based guess).")
+    mcpc_pint(mut out, "revision", true, 1, false, 0, "Optional expected draft revision.")
+    mcpc_close(mut out, ["draft", "path"], "Mail", "organize", false, false)
+
+    mcpc_open(mut out, "attach_bytes", "Attach base64 bytes",
+        "Attach standard padded base64-encoded bytes (at most 10 MiB decoded) onto a draft.")
+    mcpc_pstr(mut out, "draft", "", "Draft id.")
+    mcpc_pstr(mut out, "bytes", "", "Standard padded base64 data (at most 10 MiB decoded).")
+    mcpc_pstr(mut out, "name", "", "Attachment filename.")
+    mcpc_pstr(mut out, "mime", "", "Optional MIME type (defaults to extension-based guess).")
+    mcpc_pint(mut out, "revision", true, 1, false, 0, "Optional expected draft revision.")
+    mcpc_pstr(mut out, "id", "", "Optional idempotency id for the attachment.")
+    mcpc_close(mut out, ["draft", "bytes", "name"], "Mail", "organize", false, false)
+
+    // --- Send tool (1) ---
+    mcpc_open(mut out, "forward", "Forward conversation",
+        "Forward the latest message in a conversation with its quoted history and original attachments. Requires send permission and is held at least 10 seconds. Returns undo_id, state, and sends_at.")
+    mcpc_pstr(mut out, "conversation", "", "Conversation id from list_conversations or search_mail.")
+    mcpc_pstrs(mut out, "to", "One or more To recipient addresses.")
+    mcpc_pstrs(mut out, "cc", "Optional Cc recipient addresses.")
+    mcpc_pstr(mut out, "body", "", "Optional note placed above the forwarded message (max 200,000 bytes).")
+    mcpc_pstr(mut out, "from", "", "Optional verified From address.")
+    mcpc_pbool(mut out, "request_read_receipt", true, "Ask recipients for a read receipt.")
+    mcpc_close(mut out, ["conversation", "to"], "Mail", "send", false, true)
+
+    // --- Manage tool (1) ---
+    mcpc_open(mut out, "save_attachments", "Save attachments to disk",
+        "Save a message's attachments into directory (or a new private temporary folder if omitted) using sanitized basenames without following symlinks. Pass part to save just one. Existing files are kept unless overwrite is true. Requires manage permission.")
+    mcpc_pstr(mut out, "account", "", "Account id.")
+    mcpc_pstr(mut out, "conversation", "", "Conversation id.")
+    mcpc_pstr(mut out, "message", "", "Message id.")
+    mcpc_pstr(mut out, "directory", "", "Optional absolute local directory (created if missing). Must stay inside user/temp directories and outside the Crypt profile.")
+    mcpc_pstr(mut out, "part", "", "Optional attachment part id to save only one file.")
+    mcpc_pbool(mut out, "include_inline", false, "Include inline files (default true).")
+    mcpc_pbool(mut out, "overwrite", true, "When true, replace an existing regular file via O_NOFOLLOW; default false (fail if exists).")
+    mcpc_close(mut out, ["account", "conversation", "message"], "Mail", "manage", false, false)
+}
+
+/// Dispatches the 16 parity tools after `mcp_catalog_call` has checked tier and read-only policy.
+pub fn mcp_extra_call(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    cfg: McpConfig, policy: AgentPolicy, name: str, args: std.json.Value) -> McpCall
+    needs { std.sys.Fs, std.sys.Time, std.sys.Env, std.sys.Random } {
+    match name {
+        "read_message" => mcpx_read_message(tx, rx, policy, args)
+        "list_identities" => mcpx_list_identities(tx, rx, policy, args)
+        "list_message_links" => mcpx_list_message_links(tx, rx, policy, args)
+        "list_watched_threads" => mcpx_list_keyed(tx, rx, policy, args, "list_watched_threads", "\"WatchedThreads\"", "Watched", "watched")
+        "list_pinned" => mcpx_list_keyed(tx, rx, policy, args, "list_pinned", "\"Pinned\"", "Pinned", "pinned")
+        "send_status" => mcpx_send_status(tx, rx, policy, args)
+        "browse_files" => mcpx_browse_files(tx, rx, policy, args)
+        "read_attachment" => mcpx_read_attachment(tx, rx, policy, args)
+        "watch_thread" => mcpx_watch_thread(tx, rx, cfg, policy, args)
+        "write_draft" => mcpx_write_draft(tx, rx, cfg, policy, args)
+        "discard_draft" => mcpx_discard_draft(tx, rx, cfg, policy, args)
+        "cancel_scheduled_send" => mcpx_cancel_scheduled_send(tx, rx, cfg, policy, args)
+        "attach_file" => mcpx_attach_file(tx, rx, cfg, policy, args)
+        "attach_bytes" => mcpx_attach_bytes(tx, rx, cfg, policy, args)
+        "forward" => mcpx_forward(tx, rx, cfg, policy, args)
+        "save_attachments" => mcpx_save_attachments(tx, rx, cfg, policy, args)
+        _ => .Unknown
+    }
+}
+
+// --- Shared helpers ---
+
+priv fn mcpx_cut_chars(text: str, max_chars: u64) -> (str, bool) {
+    let count: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 128 || b >= 192 {
+            if count == max_chars { return (text[0..i].clone(), true) }
+            count += 1
+        }
+    }
+    (text.clone(), false)
+}
+
+priv fn mcpx_write_person(mut out: post.Out, person: std.json.Value) {
+    out.obj()
+    out.field_text("name", wire_string(field(person, "name")))
+    if field(person, "address") is .Str { value } { out.field_text("address", value) }
+    else { out.field_null("address") }
+    out.end_obj()
+}
+
+priv fn mcpx_write_people(mut out: post.Out, list: std.json.Value) {
+    out.list()
+    for i in 0..length(list) { mcpx_write_person(mut out, wire_at(list, i)) }
+    out.end_list()
+}
+
+/// Passively locates one message in `key` by walking `ReaderTail` and `ReaderEarlier` backwards.
+/// Never calls `Open`, so read state is untouched.
+priv fn mcpx_find_message(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    key: Key, msg_id: str) -> Result<(str, std.json.Value), McpCall> {
+    let key_json = wire_key_json(key.clone())
+    let cursor = ""
+    for _ in 0..MCPX_PAGES_MAX {
+        let cmd = if cursor.len() == 0 {
+            "{\"ReaderTail\":{\"key\":${key_json}}}"
+        } else {
+            "{\"ReaderEarlier\":{\"key\":${key_json},\"before\":${std.json.encode(cursor)}}}"
+        }
+        let ok = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let page = field(ok, "Reader")
+        let title = wire_string(field(page, "title"))
+        let msgs = field(page, "messages")
+        if !(page is .Object { .. }) || !(msgs is .List { .. }) {
+            return .Err(.Refused { sentence: "Crypt couldn't read that conversation." })
+        }
+        for i in 0..length(msgs) {
+            let item = wire_at(msgs, i)
+            let hdr = field(item, "header")
+            if wire_string(field(hdr, "id")) == msg_id {
+                let not_fetched = !(field(field(item, "text"), "NotFetched") is .Null)
+                if not_fetched && wire_flag(hdr, "fetchable") {
+                    let hcmd = "{\"Hydrate\":{\"key\":${key_json},\"message\":${std.json.encode(msg_id)}}}"
+                    let _ = match mcpc_ask(tx, rx, hcmd) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                    let ok2 = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                    let page2 = field(ok2, "Reader")
+                    let msgs2 = field(page2, "messages")
+                    for j in 0..length(msgs2) {
+                        let it2 = wire_at(msgs2, j)
+                        if wire_string(field(field(it2, "header"), "id")) == msg_id {
+                            return .Ok((wire_string(field(page2, "title")), it2))
+                        }
+                    }
+                    return .Err(.Refused { sentence: "The message changed while it was being fetched." })
+                }
+                return .Ok((title, item))
+            }
+        }
+        let next = if field(page, "earlier") is .Str { value } { value.clone() } else { "" }
+        if next.len() == 0 || next == cursor { break }
+        cursor = next
+    }
+    .Err(.Refused { sentence: "No message with that id in this conversation." })
+}
+
+/// Passively reads the raw HTML of one message via `Body` (standard base64 in the engine reply).
+priv fn mcpx_fetch_html(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    key: Key, msg_id: str) -> Result<Option<str>, McpCall> {
+    let cmd = "{\"Body\":{\"key\":${wire_key_json(key)},\"message\":${std.json.encode(msg_id)}}}"
+    let ok = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let body = field(ok, "Body")
+    if body is .Null { return .Ok(.None) }
+    let .Str { value } = body else {
+        return .Err(.Refused { sentence: "Crypt could not read the message HTML." })
+    }
+    let max_b64: u64 = ((MCPX_HTML_MAX + 2) / 3) * 4
+    if value.len() > max_b64 {
+        return .Err(.Refused { sentence: "The message HTML exceeds the 4 MiB limit." })
+    }
+    let decoded = try { post.b64_decode(value)? } catch {
+        post.Fault { .. } => return .Err(.Refused { sentence: "The message HTML could not be decoded." })
+    }
+    let text = try { std.text.from_utf8_slice(decoded.view_of())? } catch {
+        std.Malformed { .. } => return .Err(.Refused { sentence: "The message HTML is not valid UTF-8." })
+    }
+    .Ok(.Some(text))
+}
+
+priv fn mcpx_is_abs(p: str) -> bool {
+    if std.os.windows() {
+        return p.len() >= 3 && paper.is_alpha(p.byte(0)) && p.byte(1) == ':'
+            && (p.byte(2) == '\\' || p.byte(2) == '/')
+    }
+    p.starts_with("/")
+}
+
+priv fn mcpx_trim_sep(p: str) -> str {
+    let n = p.len()
+    let min_len: u64 = if std.os.windows() && n >= 3 && p.byte(1) == ':' { 3 } else { 1 }
+    while n > min_len && (p.byte(n - 1) == '/' || (std.os.windows() && p.byte(n - 1) == '\\')) {
+        n -= 1
+    }
+    p[0..n].clone()
+}
+
+priv fn mcpx_has_parent_ref(p: str) -> bool {
+    let start: u64 = 0
+    let n = p.len()
+    for i in 0..=n {
+        if i == n || p.byte(i) == '/' || p.byte(i) == '\\' {
+            if i > start && p[start..i] == ".." { return true }
+            start = i + 1
+        }
+    }
+    false
+}
+
+priv fn mcpx_is_root_dir(p: str) -> bool {
+    let t = mcpx_trim_sep(p)
+    if t == "/" { return true }
+    std.os.windows() && t.len() == 3 && t.byte(1) == ':' && (t.byte(2) == '\\' || t.byte(2) == '/')
+}
+
+priv fn mcpx_path_within(resolved: str, root: str) -> bool {
+    let r = mcpx_trim_sep(resolved)
+    let base = mcpx_trim_sep(root)
+    if base.len() == 0 || mcpx_is_root_dir(base) { return false }
+    if r == base { return true }
+    r.starts_with("${base}/") || (std.os.windows() && r.starts_with("${base}\\"))
+}
+
+priv fn mcpx_rel_safe(resolved: str, root: str) -> bool {
+    if !mcpx_path_within(resolved, root) { return false }
+    let r = mcpx_trim_sep(resolved)
+    let base = mcpx_trim_sep(root)
+    if r.len() <= base.len() { return true }
+    let i = base.len()
+    while i < r.len() {
+        while i < r.len() && (r.byte(i) == '/' || r.byte(i) == '\\') { i += 1 }
+        let start = i
+        while i < r.len() && r.byte(i) != '/' && r.byte(i) != '\\' { i += 1 }
+        if i == start { break }
+        let seg = std.text.ascii_lower_str(r[start..i].clone())
+        if seg.starts_with(".") || seg == "library" || seg == "appdata"
+            || seg == "secrets" || seg == "credentials" {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mcpx_push_root(mut roots: Vec<str>, raw: str) needs { std.sys.Fs } {
+    if raw.len() == 0 || !mcpx_is_abs(raw) { return }
+    let resolved = try { std.sys.Fs.resolve(raw)? } catch { std.sys.IoError { .. } => return }
+    let clean = mcpx_trim_sep(resolved)
+    if clean.len() == 0 || mcpx_is_root_dir(clean) { return }
+    if !roots.contains(clean) { roots.push(clean) }
+}
+
+priv fn mcpx_allowed_roots() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let roots: Vec<str> = []
+    if std.os.windows() {
+        mcpx_push_root(mut roots, std.sys.Env.var("USERPROFILE") ?? "")
+        mcpx_push_root(mut roots, std.sys.Env.var("TEMP") ?? "")
+        mcpx_push_root(mut roots, std.sys.Env.var("TMP") ?? "")
+    } else {
+        mcpx_push_root(mut roots, std.sys.Env.var("HOME") ?? "")
+        mcpx_push_root(mut roots, std.sys.Env.var("TMPDIR") ?? "")
+        mcpx_push_root(mut roots, "/tmp")
+    }
+    roots
+}
+
+priv fn mcpx_check_containment(resolved: str, profile_dir: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    let roots = mcpx_allowed_roots()
+    let allowed = false
+    for i in 0..roots.len() {
+        if mcpx_rel_safe(resolved, roots[i]) { allowed = true; break }
+    }
+    if !allowed {
+        return .Err("Choose a file or folder outside system, hidden, and configuration directories.")
+    }
+    if profile_dir.len() > 0 {
+        let prof_res = try { std.sys.Fs.resolve(profile_dir)? } catch {
+            std.sys.IoError { .. } => return .Err("Cannot resolve the Crypt profile directory.")
+        }
+        if mcpx_path_within(resolved, prof_res) {
+            return .Err("Choose a file or folder outside the Crypt profile directory.")
+        }
+    }
+    .Ok(())
+}
+
+/// Validates a local source file path for `attach_file`. Resolves symlinks and checks containment.
+priv fn mcpx_validate_local_file(raw: str, profile_dir: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    if raw.len() == 0 || !mcpx_is_abs(raw) || mcpx_has_parent_ref(raw) {
+        return .Err("Use an absolute path without .. components.")
+    }
+    let resolved = try { std.sys.Fs.resolve(raw)? } catch {
+        std.sys.IoError { .. } => return .Err("The local path does not exist or cannot be read.")
+    }
+    let _ = match mcpx_check_containment(resolved, profile_dir) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    let st = try { std.sys.Fs.stat(resolved)? } catch {
+        std.sys.IoError { .. } => return .Err("The local path does not exist or cannot be read.")
+    }
+    if !(st.kind is .File) { return .Err("The attachment must be a regular file.") }
+    if st.len > MCPX_ATTACH_FILE_MAX { return .Err("The file exceeds the 25 MiB attachment limit.") }
+    .Ok(resolved)
+}
+
+/// Opens a validated resolved regular file with `ReadNonBlock`, verifies `stat_fd` matches the
+/// `lstat` identity (preventing FIFO hangs and symlink swaps), and reads up to `limit` bytes.
+priv fn mcpx_read_local_file_checked(resolved: str, limit: u64) -> Result<std.bytes.Bytes, str> needs { std.sys.Fs } {
+    let pre = try { std.sys.Fs.stat(resolved)? } catch {
+        std.sys.IoError { .. } => return .Err("The local path does not exist or cannot be read.")
+    }
+    if !(pre.kind is .File) { return .Err("The attachment must be a regular file.") }
+    if pre.len > limit { return .Err("The file exceeds the 25 MiB attachment limit.") }
+    let fd = try { std.sys.Fs.open(resolved, .ReadNonBlock)? } catch {
+        std.sys.IoError { .. } => return .Err("The local file could not be opened.")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let fst = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { .. } => return .Err("The local file could not be inspected.")
+    }
+    if !(fst.kind is .File) || fst.dev != pre.dev || fst.inode != pre.inode || fst.inode_hi != pre.inode_hi {
+        return .Err("The attachment must be a regular file (changed during open).")
+    }
+    if fst.len > limit { return .Err("The file exceeds the 25 MiB attachment limit.") }
+    let buf = std.bytes.Bytes.new()
+    try {
+        while std.sys.Fs.read_some(fd, mut buf)? > 0 {
+            if buf.len() > limit { return .Err("The file exceeds the 25 MiB attachment limit.") }
+        }
+    } catch {
+        std.sys.IoError { .. } => return .Err("Could not read the local file.")
+    }
+    .Ok(move buf)
+}
+
+/// Validates or creates a destination directory for `save_attachments`.
+priv fn mcpx_validate_or_create_dir(raw: str, profile_dir: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    if raw.len() == 0 || !mcpx_is_abs(raw) || mcpx_has_parent_ref(raw) {
+        return .Err("Use an absolute directory path without .. components.")
+    }
+    let resolved = try { std.sys.Fs.resolve(raw)? } catch {
+        std.sys.IoError { .. } => return .Err("Cannot resolve the destination directory.")
+    }
+    let clean = mcpx_trim_sep(resolved)
+    let _ = match mcpx_check_containment(clean, profile_dir) { .Ok(()) => (), .Err(e) => return .Err(e) }
+    if std.sys.Fs.exists(clean) ?? false {
+        let st = try { std.sys.Fs.stat(clean)? } catch {
+            std.sys.IoError { .. } => return .Err("Cannot inspect the destination directory.")
+        }
+        if !(st.kind is .Dir) {
+            return .Err("The destination must be a directory, not a file or symlink.")
+        }
+        return .Ok(clean)
+    }
+    let created = try {
+        let parent = std.path.parent(clean) ?? ""
+        if parent.len() > 0 && !(std.sys.Fs.exists(parent) ?? false) {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        std.sys.Fs.create_dir_mode(clean, 448u32)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !created { return .Err("Cannot create the chosen directory.") }
+    let st = try { std.sys.Fs.stat(clean)? } catch {
+        std.sys.IoError { .. } => return .Err("Cannot inspect the created directory.")
+    }
+    if !(st.kind is .Dir) { return .Err("The destination must be a directory.") }
+    .Ok(clean)
+}
+
+/// Allocates a private (0700) temporary directory inside the OS temp root for `save_attachments`.
+priv fn mcpx_make_export_dir(profile_dir: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let base_raw = esc_base_temp()
+    if base_raw.len() == 0 { return .Err("Could not determine temporary folder.") }
+    let base = try { mcpx_trim_sep(std.sys.Fs.resolve(base_raw)?) } catch {
+        std.sys.IoError { .. } => return .Err("Could not resolve temporary folder.")
+    }
+    if profile_dir.len() > 0 {
+        if (try std.sys.Fs.resolve(profile_dir)) is .Ok(prof_res) {
+            if mcpx_path_within(base, prof_res) {
+                return .Err("Temporary folder overlaps the Crypt profile directory.")
+            }
+        }
+    }
+    let sep = esc_sep()
+    for _ in 0..16u64 {
+        let rnd = std.sys.Random.bytes(16) catch { _ => return .Err("Could not allocate an export folder.") }
+        if rnd.len() != 16 { return .Err("Could not allocate an export folder.") }
+        let candidate = "${base}${sep}crypt-mail-${esc_hex(rnd.view_of())}"
+        let ok = try {
+            std.sys.Fs.create_dir_mode(candidate, 448u32)?
+            true
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => false
+            std.sys.IoError { .. } => return .Err("Could not create the private export folder.")
+        }
+        if ok { return .Ok(candidate) }
+    }
+    .Err("Could not allocate a unique export folder.")
+}
+
+/// Writes `data` to `path` (mode 0600) without following a symlink at the final component.
+priv fn mcpx_write_file_nofollow(path: str, data: [u8], overwrite: bool) -> Result<(), str> needs { std.sys.Fs } {
+    if path.len() == 0 { return .Err("Invalid destination path.") }
+    let osp = std.path.OsPath.from_str(path)
+    if !overwrite {
+        let opened: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.open_mode_os(osp, .CreateNew, 384u32)?)
+        } catch { e => .Err(e) }
+        return match move opened {
+            .Err(err) => if err.kind is .Exists {
+                .Err("File already exists (pass overwrite: true to replace).")
+            } else {
+                .Err("Could not create destination file.")
+            }
+            .Ok(fd) => {
+                let ok_w = try {
+                    std.sys.Fs.write_all(fd, data)?
+                    std.sys.Fs.sync(fd, .Ordered)?
+                    true
+                } catch { std.sys.IoError { .. } => false }
+                if !ok_w {
+                    std.sys.Fs.close_quiet(move fd)
+                    let _ = try std.sys.Fs.remove(path)
+                    return .Err("Could not write destination file.")
+                }
+                let ok_c = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+                if !ok_c {
+                    let _ = try std.sys.Fs.remove(path)
+                    return .Err("Could not finalize destination file.")
+                }
+                .Ok(())
+            }
+        }
+    }
+    let opened: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open_mode_os(osp, .ReadWriteCreateNoFollow, 384u32)?)
+    } catch { e => .Err(e) }
+    match move opened {
+        .Err(_) => .Err("Could not open destination file without following symlinks.")
+        .Ok(fd) => {
+            let is_reg = try { std.sys.Fs.stat_fd(fd)?.kind is .File } catch { std.sys.IoError { .. } => false }
+            if !is_reg {
+                std.sys.Fs.close_quiet(move fd)
+                return .Err("Destination is not a regular file.")
+            }
+            let ok_w = try {
+                std.sys.Fs.truncate(fd, 0u64)?
+                std.sys.Fs.write_all(fd, data)?
+                std.sys.Fs.sync(fd, .Ordered)?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            if !ok_w {
+                std.sys.Fs.close_quiet(move fd)
+                return .Err("Could not write destination file.")
+            }
+            let ok_c = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+            if !ok_c { return .Err("Could not finalize destination file.") }
+            .Ok(())
+        }
+    }
+}
+
+priv fn mcpx_safe_name(raw: str) -> str {
+    let s = esc_safe_filename(raw)
+    let start: u64 = 0
+    while start < s.len() && s.byte(start) == '.' { start += 1 }
+    let trimmed = if start < s.len() { s[start..s.len()].clone() } else { "attachment" }
+    if trimmed.len() == 0 || trimmed == "." || trimmed == ".." { return "attachment" }
+    if trimmed.len() <= 200 { return trimmed }
+    // Trim cleanly on a UTF-8 lead boundary.
+    let end: u64 = 200
+    while end > 0 && trimmed.byte(end) >= 128 && trimmed.byte(end) < 192 { end -= 1 }
+    if end == 0 { "attachment" } else { trimmed[0..end].clone() }
+}
+
+priv fn mcpx_mime_for(name: str) -> str {
+    let dot = std.text.rfind(name, ".") ?? name.len()
+    let ext = std.text.ascii_lower_str(name[dot..name.len()].clone())
+    match ext {
+        ".pdf" => "application/pdf"
+        ".png" => "image/png"
+        ".jpg" | ".jpeg" => "image/jpeg"
+        ".heic" => "image/heic"
+        ".webp" => "image/webp"
+        ".gif" => "image/gif"
+        ".svg" => "image/svg+xml"
+        ".txt" => "text/plain"
+        ".md" => "text/markdown"
+        ".json" => "application/json"
+        ".csv" => "text/csv"
+        ".ics" => "text/calendar"
+        ".html" | ".htm" => "text/html"
+        ".xml" => "application/xml"
+        ".zip" => "application/zip"
+        ".docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        ".xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        ".pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        ".mp4" => "video/mp4"
+        ".mov" => "video/quicktime"
+        ".mp3" => "audio/mpeg"
+        _ => "application/octet-stream"
+    }
+}
+
+priv fn mcpx_is_url_stop(b: u8) -> bool {
+    b <= 32 || b == 127 || b == '<' || b == '>' || b == '"' || b == 39
+}
+
+priv fn mcpx_trim_url_trail(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let b = s.byte(end - 1)
+        if b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' {
+            end -= 1
+        } else if b == ')' || b == ']' || b == '}' {
+            let open: u8 = if b == ')' { '(' } else if b == ']' { '[' } else { '{' }
+            let opens: u64 = 0
+            let closes: u64 = 0
+            for i in 0..end {
+                let c = s.byte(i)
+                if c == open { opens += 1 }
+                else if c == b { closes += 1 }
+            }
+            if closes > opens { end -= 1 } else { break }
+        } else {
+            break
+        }
+    }
+    s[0..end].clone()
+}
+
+priv fn mcpx_push_link(mut out: Vec<str>, url: str) -> bool {
+    if url.len() == 0 || url.len() > paper.MAX_ATTR { return false }
+    let kind = paper.link_kind(url)
+    let ok = match kind {
+        .Web => paper.openable_web(url)
+        .Mail => letter.mailto(url) is .Some(_)
+        _ => false
+    }
+    if !ok { return false }
+    if out.contains(url) { return false }
+    if out.len() >= MCPX_LINKS_MAX { return true }
+    out.push(url.clone())
+    false
+}
+
+priv fn mcpx_extract_plain_links(text: str, mut out: Vec<str>) -> bool {
+    let n = text.len()
+    let i: u64 = 0
+    let truncated = false
+    while i < n {
+        let b = paper.lower(text.byte(i))
+        let is_start = (b == 'h' && (paper.word_at(text, i, "https://") || paper.word_at(text, i, "http://")))
+            || (b == 'm' && paper.word_at(text, i, "mailto:"))
+        if !is_start { i += 1; continue }
+        let j = i
+        while j < n && !mcpx_is_url_stop(text.byte(j)) { j += 1 }
+        let candidate = mcpx_trim_url_trail(text[i..j].clone())
+        if mcpx_push_link(mut out, candidate) {
+            truncated = true
+            break
+        }
+        i = j
+    }
+    truncated
+}
+
+priv fn mcpx_save_draft_cmd(id: str, rev: i64, from_addr: str, to: Vec<str>, cc: Vec<str>, bcc: Vec<str>,
+    subject: str, body: str, receipt: bool) -> str {
+    let from_part = if from_addr.len() > 0 { ",\"from\":${std.json.encode(from_addr)}" } else { "" }
+    "{\"SaveDraft\":{\"id\":${std.json.encode(id)},\"revision\":${rev}${from_part},\"fields\":{\"to\":${std.json.encode(to)},\"cc\":${std.json.encode(cc)},\"bcc\":${std.json.encode(bcc)},\"request_read_receipt\":${receipt},\"subject\":${std.json.encode(subject)},\"body\":${std.json.encode(body)}}}}"
+}
+
+priv fn mcpx_queue_send(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, draft_id: str, rev: i64) -> McpCall needs { std.sys.Time } {
+    if !policy.allow_send {
+        return .Refused { sentence: "Sending mail is not allowed for client \"${policy.id}\". Enable send permission in Crypt > Settings > Agents or run: inboxctl agents allow ${policy.id} send" }
+    }
+    let hold = agent_hold_ms(policy)
+    let now = wall_ms()
+    let cmd = if hold > AGENT_HOLD_DEFAULT_MS {
+        let send_at = now.to_i64() + hold.to_i64()
+        "{\"SendLater\":{\"id\":${std.json.encode(draft_id)},\"revision\":${rev},\"at_ms\":${send_at}}}"
+    } else {
+        "{\"SendDraft\":{\"id\":${std.json.encode(draft_id)},\"revision\":${rev}}}"
+    }
+    let ok = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
+    let sub = field(ok, "Submission")
+    if !(sub is .Object { .. }) { return .Done { json: mcpc_scrub_json(ok) } }
+    let op = wire_signed(sub, "id")
+    let state = wire_string(field(sub, "state"))
+    let due_ms = wire_signed(sub, "due_ms")
+    let acc = wire_string(field(sub, "account"))
+    let out = post.Out.new()
+    out.obj()
+    out.field_int("undo_id", op)
+    out.field_int("operation", op)
+    out.field_text("state", state)
+    out.field_text("sends_at", mcpc_iso(due_ms))
+    out.field_int("send_at", due_ms)
+    out.field_uint("hold_ms", hold)
+    out.field_text("draft", draft_id)
+    out.field_text("account", acc)
+    out.end_obj()
+    .Done { json: out.finish() }
+}
+
+priv fn mcpx_server_word(server: std.json.Value) -> str {
+    if server is .Str { value } { return std.text.ascii_lower_str(value.clone()) }
+    if server is .Object { keys, .. } && keys.len() > 0 {
+        return std.text.ascii_lower_str(keys.get(0).clone())
+    }
+    "local"
+}
+
+priv fn mcpx_pick_draft_account(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, requested: str, reply_to: str, from_addr: str) -> Result<str, McpCall> {
+    if requested.len() > 0 {
+        if !agent_scope_allows(policy, requested) {
+            return .Err(.Refused { sentence: "Account is outside client scope." })
+        }
+        return .Ok(requested.clone())
+    }
+    let ok = match mcpc_ask(tx, rx, "\"Directory\"") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let accs = field(field(ok, "Directory"), "accounts")
+    let n = length(accs)
+    if reply_to.len() > 0 {
+        let best = ""
+        for i in 0..n {
+            let aid = wire_string(field(field(wire_at(accs, i), "info"), "id"))
+            if aid.len() > best.len() && reply_to.starts_with("${aid}:") { best = aid }
+        }
+        if best.len() > 0 {
+            if !agent_scope_allows(policy, best) {
+                return .Err(.Refused { sentence: "Account is outside client scope." })
+            }
+            return .Ok(best)
+        }
+    }
+    if from_addr.len() > 0 {
+        let want = std.text.ascii_lower_str(from_addr.clone())
+        for i in 0..n {
+            let a = wire_at(accs, i)
+            let aid = wire_string(field(field(a, "info"), "id"))
+            if aid.len() == 0 || !agent_scope_allows(policy, aid) { continue }
+            let ids = field(a, "identities")
+            for j in 0..length(ids) {
+                if std.text.ascii_lower_str(wire_string(field(wire_at(ids, j), "address"))) == want {
+                    return .Ok(aid)
+                }
+            }
+        }
+    }
+    let fallback = ""
+    for i in 0..n {
+        let a = wire_at(accs, i)
+        let aid = wire_string(field(field(a, "info"), "id"))
+        if aid.len() == 0 || !agent_scope_allows(policy, aid) { continue }
+        if wire_flag(field(a, "rights"), "can_send") { return .Ok(aid) }
+        if fallback.len() == 0 { fallback = aid }
+    }
+    if fallback.len() > 0 { return .Ok(fallback) }
+    .Err(.Refused { sentence: "Specify the account to write this draft in." })
+}
+
+priv fn mcpx_parse_b64_arg(args: std.json.Value, name: str, max_b64: u64) -> Result<str, str> {
+    if !mcpc_has(args, name) { return .Err("${name} is required.") }
+    let .Str { value } = field(args, name) else { return .Err("${name} must be a base64 string.") }
+    if value.len() == 0 { return .Err("${name} must not be empty.") }
+    if value.len() > max_b64 { return .Err("Attachment exceeds the 10 MiB limit.") }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32 || b == 127 { return .Err("${name} must be valid base64 without control characters.") }
+    }
+    .Ok(value.clone())
+}
+
+// --- Read tool handlers ---
+
+priv fn mcpx_read_message(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if !mcpc_only(args, ["account", "conversation", "message", "include_html", "max_chars"]) {
+        return .Invalid { sentence: "Unknown argument for read_message." }
+    }
+    let .Some(account) = mcpc_str(args, "account", 1024) else { return .Invalid { sentence: "account must be a string." } }
+    let .Some(conv) = mcpc_str(args, "conversation", 1024) else { return .Invalid { sentence: "conversation must be a string." } }
+    let .Some(msg_id) = mcpc_str(args, "message", 1024) else { return .Invalid { sentence: "message must be a string." } }
+    if account.len() == 0 || conv.len() == 0 || msg_id.len() == 0 {
+        return .Invalid { sentence: "account, conversation, and message are required." }
+    }
+    let .Some(include_html) = mcpc_bool(args, "include_html", false) else {
+        return .Invalid { sentence: "include_html must be a boolean." }
+    }
+    let max_chars: u64 = 50_000
+    if mcpc_has(args, "max_chars") {
+        let .Some(n) = mcpc_u64(args, "max_chars", 1, 100_000) else {
+            return .Invalid { sentence: "max_chars must be from 1 to 100000." }
+        }
+        max_chars = n
+    }
+    if !agent_scope_allows(policy, account) {
+        return .Refused { sentence: "Account is outside client scope." }
+    }
+    let key = Key { account: account.clone(), id: conv.clone() }
+    let (subject, item) = match mcpx_find_message(tx, rx, key.clone(), msg_id) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let header = field(item, "header")
+    let headers = field(item, "headers")
+    let mid = wire_string(field(header, "id"))
+    let link = mail_link(key.clone(), mid)
+
+    let html_opt: Option<str> = if include_html {
+        match mcpx_fetch_html(tx, rx, key.clone(), mid) {
+            .Ok(v) => v
+            .Err(e) => return e
+        }
+    } else { .None }
+
+    let out = post.Out.new()
+    out.obj()
+    out.field_text("id", mid)
+    out.field_text("account", account)
+    out.field_text("conversation", conv)
+    out.field_text("subject", subject)
+    out.field_text("snippet", wire_string(field(header, "preview")))
+    out.field_opt_text("crypt_url", link)
+    out.field_raw("message_id_header", std.json.encode(field(headers, "message_id_header")))
+    out.field_raw("reply_to", std.json.encode(field(headers, "reply_to")))
+    out.field_raw("list_unsubscribe", std.json.encode(field(headers, "list_unsubscribe")))
+    out.field_raw("delivered_to", std.json.encode(field(headers, "delivered_to")))
+    out.key("from")
+    mcpx_write_person(mut out, field(header, "from"))
+    out.key("to")
+    mcpx_write_people(mut out, field(header, "to"))
+    out.field_text("date", mcpc_iso(wire_signed(header, "date")))
+    if wire_flag(headers, "read_receipt_requested") { out.field_bool("read_receipt_requested", true) }
+    let cc = field(header, "cc")
+    if length(cc) > 0 {
+        out.key("cc")
+        mcpx_write_people(mut out, cc)
+    }
+    if wire_flag(header, "unread") { out.field_bool("unread", true) }
+    if wire_string(field(item, "text")) == "NoText" { out.field_bool("no_text", true) }
+    if field(header, "text") is .Str { value } {
+        let (trimmed, was_cut) = mcpx_cut_chars(value, max_chars)
+        out.field_text("text", trimmed)
+        if was_cut || wire_flag(header, "clipped") || !(field(item, "text_cut") is .Null) {
+            out.field_bool("cut", true)
+        }
+    }
+    let files = field(header, "attachments")
+    out.key("attachments")
+    out.list()
+    for i in 0..length(files) {
+        let f = wire_at(files, i)
+        let fname = wire_string(field(f, "name"))
+        out.obj()
+        out.field_text("part", wire_string(field(f, "id")))
+        out.field_text("name", fname)
+        out.field_text("mime", wire_string(field(f, "mime")))
+        out.field_uint("bytes", wire_num(f, "size"))
+        out.field_bool("inline", wire_flag(f, "inline"))
+        out.field_bool("downloadable", wire_flag(f, "downloadable"))
+        if field(f, "original_name") is .Str { value } {
+            if value != fname { out.field_text("original_name", value) }
+        }
+        out.end_obj()
+    }
+    out.end_list()
+    if html_opt is .Some(raw_html) {
+        let (h_trimmed, h_cut) = mcpx_cut_chars(raw_html, max_chars)
+        out.field_text("html", h_trimmed)
+        out.field_bool("html_cut", h_cut)
+    }
+    out.end_obj()
+    .Done { json: out.finish() }
+}
+
+priv fn mcpx_list_identities(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if !mcpc_only(args, ["account"]) { return .Invalid { sentence: "Unknown argument for list_identities." } }
+    let .Some(account) = mcpc_str(args, "account", 1024) else { return .Invalid { sentence: "account must be a string." } }
+    if account.len() > 0 && !agent_scope_allows(policy, account) {
+        return .Refused { sentence: "Account is outside client scope." }
+    }
+    let ok = match mcpc_ask(tx, rx, "\"Directory\"") { .Ok(v) => v, .Err(e) => return e }
+    let accs = field(field(ok, "Directory"), "accounts")
+    let out = post.Out.new()
+    out.obj()
+    out.key("identities")
+    out.list()
+    for i in 0..length(accs) {
+        let a = wire_at(accs, i)
+        let aid = wire_string(field(field(a, "info"), "id"))
+        if aid.len() == 0 || !agent_scope_allows(policy, aid) { continue }
+        if account.len() > 0 && aid != account { continue }
+        let ids = field(a, "identities")
+        for j in 0..length(ids) {
+            let ident = wire_at(ids, j)
+            out.obj()
+            out.field_text("account", aid)
+            out.field_text("address", wire_string(field(ident, "address")))
+            out.field_text("name", wire_string(field(ident, "name")))
+            out.field_bool("default", wire_flag(ident, "default"))
+            out.field_bool("verified", wire_flag(ident, "verified"))
+            out.end_obj()
+        }
+    }
+    out.end_list()
+    out.end_obj()
+    .Done { json: out.finish() }
+}
+
+priv fn mcpx_list_message_links(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if !mcpc_only(args, ["account", "conversation", "message"]) {
+        return .Invalid { sentence: "Unknown argument for list_message_links." }
+    }
+    let .Some(account) = mcpc_str(args, "account", 1024) else { return .Invalid { sentence: "account must be a string." } }
+    let .Some(conv) = mcpc_str(args, "conversation", 1024) else { return .Invalid { sentence: "conversation must be a string." } }
+    let .Some(msg_id) = mcpc_str(args, "message", 1024) else { return .Invalid { sentence: "message must be a string." } }
+    if account.len() == 0 || conv.len() == 0 || msg_id.len() == 0 {
+        return .Invalid { sentence: "account, conversation, and message are required." }
+    }
+    if !agent_scope_allows(policy, account) {
+        return .Refused { sentence: "Account is outside client scope." }
+    }
+    let key = Key { account: account.clone(), id: conv.clone() }
+    let (_, item) = match mcpx_find_message(tx, rx, key.clone(), msg_id) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let html_opt = match mcpx_fetch_html(tx, rx, key.clone(), msg_id) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let links: Vec<str> = []
+    let truncated = false
+    if html_opt is .Some(raw_html) && raw_html.len() > 0 {
+        // `paper.render` decodes entities, validates schemes, and unwraps known redirectors locally.
+        let doc = paper.render(raw_html)
+        if doc.truncated { truncated = true }
+        for i in 0..doc.links.len() {
+            let l = doc.links[i]
+            if mcpx_push_link(mut links, l.href) {
+                truncated = true
+                break
+            }
+        }
+    } else {
+        let hdr = field(item, "header")
+        let incomplete = wire_flag(hdr, "clipped")
+            || !(field(item, "text_cut") is .Null)
+            || !(field(field(item, "text"), "NotFetched") is .Null)
+        let plain = wire_string(field(hdr, "text"))
+        if mcpx_extract_plain_links(plain, mut links) || incomplete {
+            truncated = true
+        }
+    }
+    let out = post.Out.new()
+    out.obj()
+    out.field_text("message", msg_id)
+    out.field_raw("links", std.json.encode(links))
+    out.field_bool("truncated", truncated)
+    out.end_obj()
+    .Done { json: out.finish() }
+}
+
+priv fn mcpx_list_keyed(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value, tool_name: str, cmd: str,
+    answer_key: str, out_key: str) -> McpCall {
+    if !mcpc_only(args, []) { return .Invalid { sentence: "${tool_name} takes no arguments." } }
+    let ok = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
+    let items = field(ok, answer_key)
+    let out = post.Out.new()
+    out.obj()
+    out.key(out_key)
+    out.list()
+    for i in 0..length(items) {
+        let k = wire_key(wire_at(items, i))
+        if k.account.len() == 0 || k.id.len() == 0 { continue }
+        if !agent_scope_allows(policy, k.account) { continue }
+        out.obj()
+        out.field_text("account", k.account)
+        out.field_text("conversation", k.id)
+        out.field_opt_text("crypt_url", mail_link(k.clone(), ""))
+        out.end_obj()
+    }
+    out.end_list()
+    out.end_obj()
+    .Done { json: out.finish() }
+}
+
+priv fn mcpx_send_status(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if !mcpc_only(args, ["operation"]) { return .Invalid { sentence: "Unknown argument for send_status." } }
+    if !mcpc_has(args, "operation") { return .Invalid { sentence: "operation is required." } }
+    let .Some(op) = mcpc_i64(args, "operation", 1) else {
+        return .Invalid { sentence: "operation must be a positive integer." }
+    }
+    let ok = match mcpc_ask(tx, rx, "{\"Outgoing\":${op}}") { .Ok(v) => v, .Err(e) => return e }
+    let sub = field(ok, "Submission")
+    if !(sub is .Object { .. }) {
+        return .Refused { sentence: "Could not read that outgoing operation." }
+    }
+    let account = wire_string(field(sub, "account"))
+    if !agent_scope_allows(policy, account) {
+        return .Refused { sentence: "Outgoing operation is outside client scope." }
+    }
+    let out = post.Out.new()
+    out.obj()
+    out.field_int("operation", wire_signed(sub, "id"))
+    out.field_text("account", account)
+    out.field_text("state", wire_string(field(sub, "state")))
+    out.field_int("due_ms", wire_signed(sub, "due_ms"))
+    let sched = field(sub, "scheduled_ms")
+    if sched is .Number { .. } { out.field_int("scheduled_ms", wire_signed(sub, "scheduled_ms")) }
+    else { out.field_null("scheduled_ms") }
+    let remote = field(sub, "remote_entry")
+    if remote is .Str { value } { out.field_text("message", value) }
+    else { out.field_null("message") }
+    let conv = field(sub, "conversation")
+    if conv is .Str { value } { out.field_text("conversation", value) }
+    else { out.field_null("conversation") }
+    out.key("failure")
+    mcpc_write_scrubbed(mut out, field(sub, "failure"))
+    out.key("waiting")
+    mcpc_write_scrubbed(mut out, field(sub, "waiting"))
+    out.end_obj()
+    .Done { json: out.finish() }
+}
+
+priv fn mcpx_browse_files(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if !mcpc_only(args, ["scope", "account", "text", "query", "cursor", "limit"]) {
+        return .Invalid { sentence: "Unknown argument for browse_files." }
+    }
+    let .Some(scope_in) = mcpc_str(args, "scope", 1024) else { return .Invalid { sentence: "scope must be a string." } }
+    let .Some(account) = mcpc_str(args, "account", 1024) else { return .Invalid { sentence: "account must be a string." } }
+    let .Some(text_in) = mcpc_str(args, "text", 1024) else { return .Invalid { sentence: "text must be a string." } }
+    let .Some(query_in) = mcpc_str(args, "query", 1024) else { return .Invalid { sentence: "query must be a string." } }
+    let .Some(cursor) = mcpc_str(args, "cursor", 4096) else { return .Invalid { sentence: "cursor must be a string." } }
+    if mcpc_has(args, "text") && mcpc_has(args, "query") {
+        return .Invalid { sentence: "Pass text or query, not both." }
+    }
+    let text = if text_in.len() > 0 { text_in } else { query_in }
+    let limit: u64 = 100
+    if mcpc_has(args, "limit") {
+        let .Some(n) = mcpc_u64(args, "limit", 1, 200) else {
+            return .Invalid { sentence: "limit must be from 1 to 200." }
+        }
+        limit = n
+    }
+    if account.len() > 0 && !agent_scope_allows(policy, account) {
+        return .Refused { sentence: "Account is outside client scope." }
+    }
+    let scope = if scope_in.len() > 0 { scope_in }
+        else if account.len() > 0 { "${account}:all" }
+        else { "@everywhere" }
+    if !scope.starts_with("@") && !agent_scope_allows(policy, scope) {
+        return .Refused { sentence: "Scope is outside client scope." }
+    }
+    let after = if cursor.len() > 0 { std.json.encode(cursor) } else { "null" }
+    let cmd = "{\"Files\":{\"scope\":${std.json.encode(scope)},\"text\":${std.json.encode(text)},\"conversation\":null,\"after\":${after},\"limit\":${limit}}}"
+    let ok = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
+    let page = field(ok, "FilePage")
+    if !(page is .Object { .. }) { page = field(ok, "Files") }
+    let rows = field(page, "files")
+    let out = post.Out.new()
+    out.obj()
+    out.key("files")
+    out.list()
+    let kept: u64 = 0
+    for i in 0..length(rows) {
+        let row = wire_at(rows, i)
+        let k = wire_key(field(row, "key"))
+        if k.account.len() > 0 && !agent_scope_allows(policy, k.account) { continue }
+        if account.len() > 0 && scope_in.len() > 0 && k.account != account { continue }
+        let msg_id = wire_string(field(row, "message"))
+        let link = if k.account.len() > 0 && k.id.len() > 0 { mail_link(k, msg_id) } else { Option<str>.None }
+        mcpc_write_obj_with_url(mut out, row, link)
+        kept += 1
+    }
+    out.end_list()
+    let next_val = field(page, "next")
+    if next_val is .Str { value } { out.field_text("next", value) } else { out.field_null("next") }
+    if policy.scope_all && !(account.len() > 0 && scope_in.len() > 0) {
+        out.field_int("total", wire_signed(page, "total"))
+        out.field_bool("capped", wire_flag(page, "capped"))
+    } else {
+        out.field_uint("total", kept)
+        out.field_bool("capped", !(next_val is .Null))
+    }
+    out.end_obj()
+    .Done { json: out.finish() }
+}
+
+priv fn mcpx_read_attachment(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if !mcpc_only(args, ["account", "conversation", "message", "part", "offset", "max_bytes", "as_text"]) {
+        return .Invalid { sentence: "Unknown argument for read_attachment." }
+    }
+    let .Some(account) = mcpc_str(args, "account", 1024) else { return .Invalid { sentence: "account must be a string." } }
+    let .Some(conv) = mcpc_str(args, "conversation", 1024) else { return .Invalid { sentence: "conversation must be a string." } }
+    let .Some(msg_id) = mcpc_str(args, "message", 1024) else { return .Invalid { sentence: "message must be a string." } }
+    let .Some(part) = mcpc_str(args, "part", 1024) else { return .Invalid { sentence: "part must be a string." } }
+    if account.len() == 0 || conv.len() == 0 || msg_id.len() == 0 || part.len() == 0 {
+        return .Invalid { sentence: "account, conversation, message, and part are required." }
+    }
+    let offset: u64 = 0
+    if mcpc_has(args, "offset") {
+        let .Some(n) = mcpc_u64(args, "offset", 0, 67_108_864) else {
+            return .Invalid { sentence: "offset must be a non-negative integer." }
+        }
+        offset = n
+    }
+    let max_bytes: u64 = MCPX_READ_DEFAULT
+    if mcpc_has(args, "max_bytes") {
+        let .Some(n) = mcpc_u64(args, "max_bytes", 1, MCPX_READ_MAX) else {
+            return .Invalid { sentence: "max_bytes must be from 1 to ${MCPX_READ_MAX}." }
+        }
+        max_bytes = n
+    }
+    let .Some(as_text) = mcpc_bool(args, "as_text", false) else {
+        return .Invalid { sentence: "as_text must be a boolean." }
+    }
+    if !agent_scope_allows(policy, account) {
+        return .Refused { sentence: "Account is outside client scope." }
+    }
+    let cmd = "{\"Attachment\":{\"key\":${wire_key_json(Key { account, id: conv })},\"message\":${std.json.encode(msg_id)},\"part\":${std.json.encode(part)}}}"
+    let ok = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
+    let att = field(ok, "Attachment")
+    if !(att is .Object { .. }) {
+        return .Refused { sentence: "Crypt couldn't read this attachment." }
+    }
+    // Never open `att.path`; only decode inline bytes returned by the engine.
+    let .Str { value: encoded } = field(att, "data") else {
+        return .Refused { sentence: "Attachment bytes are not available inline." }
+    }
+    if encoded.len() > 89_478_488 {
+        return .Refused { sentence: "Attachment exceeds the 64 MiB store limit." }
+    }
+    let raw = try { post.b64_decode(encoded)? } catch {
+        post.Fault { .. } => return .Refused { sentence: "Could not decode attachment bytes." }
+    }
+    let size = raw.len()
+    if offset > size {
+        return .Refused { sentence: "Offset exceeds the attachment length." }
+    }
+    let take = std.num.min<u64>(max_bytes, size - offset)
+    let end = offset + take
+    let chunk = std.bytes.Bytes.with_capacity(take)
+    for i in offset..end { chunk.push_byte(raw[i]) }
+
+    let out = post.Out.new()
+    out.obj()
+    out.field_text("name", wire_string(field(att, "name")))
+    out.field_text("mime", wire_string(field(att, "mime")))
+    out.field_uint("size", size)
+    if as_text {
+        let preview = try { std.text.from_utf8_slice(chunk.view_of())? } catch {
+            std.Malformed { .. } => return .Refused { sentence: "Attachment chunk is not valid UTF-8; omit as_text to read base64 bytes." }
+        }
+        out.field_uint("offset", offset)
+        out.field_uint("bytes_read", take)
+        out.field_text("encoding", "utf-8")
+        out.field_text("text", preview)
+        out.field_bool("truncated", end < size)
+    } else {
+        out.field_text("bytes", post.b64_encode(chunk.view_of()))
+    }
+    if end < size { out.field_uint("next_offset", end) } else { out.field_null("next_offset") }
+    out.end_obj()
+    .Done { json: out.finish() }
+}
+
+// --- Organize / Send / Manage tool handlers ---
+
+priv fn mcpx_watch_thread(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    cfg: McpConfig, policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if cfg.read_only { return .Refused { sentence: "This MCP session was started with --read-only." } }
+    if !mcpc_only(args, ["account", "conversation", "on"]) {
+        return .Invalid { sentence: "Unknown argument for watch_thread." }
+    }
+    let .Some(account) = mcpc_str(args, "account", 1024) else { return .Invalid { sentence: "account must be a string." } }
+    let .Some(conv) = mcpc_str(args, "conversation", 1024) else { return .Invalid { sentence: "conversation must be a string." } }
+    if account.len() == 0 || conv.len() == 0 {
+        return .Invalid { sentence: "account and conversation are required." }
+    }
+    let .Some(on) = mcpc_bool(args, "on", true) else { return .Invalid { sentence: "on must be a boolean." } }
+    if !agent_scope_allows(policy, account) {
+        return .Refused { sentence: "Account is outside client scope." }
+    }
+    let k = Key { account: account.clone(), id: conv.clone() }
+    let cmd = "{\"WatchThread\":{\"key\":${wire_key_json(k.clone())},\"on\":${on}}}"
+    let _ = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
+    let out = post.Out.new()
+    out.obj()
+    out.field_text("account", account)
+    out.field_text("conversation", conv)
+    out.field_bool("watched", on)
+    out.field_opt_text("crypt_url", mail_link(k, ""))
+    out.end_obj()
+    .Done { json: out.finish() }
+}
+
+priv fn mcpx_write_draft(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    cfg: McpConfig, policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if cfg.read_only { return .Refused { sentence: "This MCP session was started with --read-only." } }
+    if !mcpc_only(args, ["to", "cc", "bcc", "subject", "request_read_receipt", "body",
+        "reply_to", "mode", "account", "from", "draft", "draft_id", "id", "revision"]) {
+        return .Invalid { sentence: "Unknown argument for write_draft." }
+    }
+    let has_d = mcpc_has(args, "draft")
+    let has_did = mcpc_has(args, "draft_id")
+    let has_id = mcpc_has(args, "id")
+    let id_count: u64 = (if has_d { 1 } else { 0 }) + (if has_did { 1 } else { 0 }) + (if has_id { 1 } else { 0 })
+    if id_count > 1 { return .Invalid { sentence: "Pass only one of draft, draft_id, or id." } }
+    let existing = ""
+    if has_d {
+        let .Some(s) = mcpc_str(args, "draft", 1024) else { return .Invalid { sentence: "draft must be a string." } }
+        existing = s
+    } else if has_did {
+        let .Some(s) = mcpc_str(args, "draft_id", 1024) else { return .Invalid { sentence: "draft_id must be a string." } }
+        existing = s
+    } else if has_id {
+        let .Some(s) = mcpc_str(args, "id", 1024) else { return .Invalid { sentence: "id must be a string." } }
+        existing = s
+    }
+    if id_count == 1 && existing.len() == 0 {
+        return .Invalid { sentence: "draft id must not be empty." }
+    }
+    let .Some(reply_to) = mcpc_str(args, "reply_to", 1024) else { return .Invalid { sentence: "reply_to must be a string." } }
+    let .Some(mode_in) = mcpc_str(args, "mode", 16) else { return .Invalid { sentence: "mode must be a string." } }
+    let .Some(req_acc) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
+    let .Some(from_addr) = mcpc_str(args, "from", 320) else { return .Invalid { sentence: "from must be a string." } }
+    let .Some(subject_in) = mcpc_str(args, "subject", 2048) else { return .Invalid { sentence: "subject must be a string." } }
+    let .Some(body_in) = mcpc_text(args, "body", 200_000) else { return .Invalid { sentence: "body must be a string." } }
+
+    let has_rev = mcpc_has(args, "revision")
+    let rev_in: i64 = 0
+    if has_rev {
+        let .Some(r) = mcpc_i64(args, "revision", 1) else {
+            return .Invalid { sentence: "revision must be a positive integer." }
+        }
+        rev_in = r
+    }
+
+    if existing.len() > 0 && (reply_to.len() > 0 || mode_in.len() > 0) {
+        return .Invalid { sentence: "reply_to and mode are only for a new draft, not when updating." }
+    }
+    if existing.len() == 0 && has_rev {
+        return .Invalid { sentence: "revision is only used with an existing draft." }
+    }
+    if existing.len() == 0 && !mcpc_has(args, "body") {
+        return .Invalid { sentence: "body is required when creating a draft." }
+    }
+
+    let base_draft = std.json.Value.Null
+    let draft_id = ""
+    let rev: i64 = 0
+
+    if existing.len() > 0 {
+        let get_ok = match mcpc_ask(tx, rx, "{\"GetDraft\":${std.json.encode(existing)}}") {
+            .Ok(v) => v
+            .Err(e) => return e
+        }
+        let cur = field(get_ok, "Draft")
+        if !(cur is .Object { .. }) {
+            return .Refused { sentence: "No draft with that id." }
+        }
+        let cur_acc = wire_string(field(cur, "account"))
+        if !agent_scope_allows(policy, cur_acc) {
+            return .Refused { sentence: "Draft is outside client scope." }
+        }
+        if req_acc.len() > 0 && req_acc != cur_acc {
+            return .Invalid { sentence: "account is not the draft's own account." }
+        }
+        draft_id = existing.clone()
+        rev = if has_rev { rev_in } else { wire_signed(cur, "revision") }
+        base_draft = cur
+    } else {
+        if mode_in.len() > 0 && mode_in != "new" && reply_to.len() == 0 {
+            return .Invalid { sentence: "mode is only used with reply_to." }
+        }
+        let wire_mode = if mode_in == "reply" { "Reply" }
+            else if mode_in == "reply_all" { "ReplyAll" }
+            else if mode_in == "forward" { "Forward" }
+            else if mode_in == "new" { if reply_to.len() > 0 { return .Invalid { sentence: "mode cannot be new when reply_to is set." } } else { "New" } }
+            else if mode_in.len() == 0 { if reply_to.len() > 0 { "Reply" } else { "New" } }
+            else { return .Invalid { sentence: "mode must be new, reply, reply_all, or forward." } }
+        let account = match mcpx_pick_draft_account(tx, rx, policy, req_acc, reply_to, from_addr) {
+            .Ok(v) => v
+            .Err(e) => return e
+        }
+        let parent_part = if reply_to.len() > 0 { ",\"parent\":${std.json.encode(reply_to)}" } else { "" }
+        let from_part = if from_addr.len() > 0 { ",\"from\":${std.json.encode(from_addr)}" } else { "" }
+        let begin_cmd = "{\"BeginDraft\":{\"account\":${std.json.encode(account)},\"mode\":\"${wire_mode}\"${parent_part}${from_part}}}"
+        let b_ok = match mcpc_ask(tx, rx, begin_cmd) { .Ok(v) => v, .Err(e) => return e }
+        let d = field(b_ok, "Draft")
+        draft_id = wire_string(field(d, "id"))
+        rev = wire_signed(d, "revision")
+        base_draft = d
+    }
+
+    let fields = field(base_draft, "fields")
+    let to = if mcpc_has(args, "to") {
+        let .Some(v) = mcpc_strs(args, "to", 100) else { return .Invalid { sentence: "to must be an array of strings." } }
+        v
+    } else { wire_texts(field(fields, "to")) }
+    let cc = if mcpc_has(args, "cc") {
+        let .Some(v) = mcpc_strs(args, "cc", 100) else { return .Invalid { sentence: "cc must be an array of strings." } }
+        v
+    } else { wire_texts(field(fields, "cc")) }
+    let bcc = if mcpc_has(args, "bcc") {
+        let .Some(v) = mcpc_strs(args, "bcc", 100) else { return .Invalid { sentence: "bcc must be an array of strings." } }
+        v
+    } else { wire_texts(field(fields, "bcc")) }
+    let subject = if mcpc_has(args, "subject") { subject_in } else { wire_string(field(fields, "subject")) }
+    let body = if mcpc_has(args, "body") { body_in } else { wire_string(field(fields, "body")) }
+    let receipt = if mcpc_has(args, "request_read_receipt") {
+        let .Some(b) = mcpc_bool(args, "request_read_receipt", false) else {
+            return .Invalid { sentence: "request_read_receipt must be a boolean." }
+        }
+        b
+    } else { wire_flag(fields, "request_read_receipt") }
+
+    let save_ok = match mcpc_ask(tx, rx, mcpx_save_draft_cmd(draft_id, rev, from_addr, to, cc, bcc, subject, body, receipt)) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let saved = field(save_ok, "Draft")
+    let sf = field(saved, "fields")
+    let out = post.Out.new()
+    out.obj()
+    out.field_text("draft", wire_string(field(saved, "id")))
+    out.field_int("revision", wire_signed(saved, "revision"))
+    out.field_text("account", wire_string(field(saved, "account")))
+    let sfrom = field(saved, "from")
+    if sfrom is .Str { value } { out.field_text("from", value) } else { out.field_null("from") }
+    out.key("to")
+    mcpc_write_scrubbed(mut out, field(sf, "to"))
+    out.key("cc")
+    mcpc_write_scrubbed(mut out, field(sf, "cc"))
+    out.key("bcc")
+    mcpc_write_scrubbed(mut out, field(sf, "bcc"))
+    out.field_text("subject", wire_string(field(sf, "subject")))
+    out.field_bool("request_read_receipt", wire_flag(sf, "request_read_receipt"))
+    out.field_text("saved", mcpx_server_word(field(saved, "server")))
+    out.end_obj()
+    .Done { json: out.finish() }
+}
+
+priv fn mcpx_discard_draft(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    cfg: McpConfig, policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if cfg.read_only { return .Refused { sentence: "This MCP session was started with --read-only." } }
+    if !mcpc_only(args, ["draft", "revision", "confirm"]) {
+        return .Invalid { sentence: "Unknown argument for discard_draft." }
+    }
+    let .Some(confirm) = mcpc_bool(args, "confirm", false) else {
+        return .Invalid { sentence: "confirm must be true." }
+    }
+    if !confirm {
+        return .Refused { sentence: "Set confirm to true to discard this draft. Nothing was changed." }
+    }
+    let .Some(draft) = mcpc_str(args, "draft", 1024) else {
+        return .Invalid { sentence: "draft must be a string." }
+    }
+    if draft.len() == 0 { return .Invalid { sentence: "draft is required." } }
+    let get_ok = match mcpc_ask(tx, rx, "{\"GetDraft\":${std.json.encode(draft)}}") {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let cur = field(get_ok, "Draft")
+    if !(cur is .Object { .. }) { return .Refused { sentence: "No draft with that id." } }
+    if !agent_scope_allows(policy, wire_string(field(cur, "account"))) {
+        return .Refused { sentence: "Draft is outside client scope." }
+    }
+    let rev = wire_signed(cur, "revision")
+    if mcpc_has(args, "revision") {
+        let .Some(r) = mcpc_i64(args, "revision", 1) else {
+            return .Invalid { sentence: "revision must be a positive integer." }
+        }
+        rev = r
+    }
+    let _ = match mcpc_ask(tx, rx, "{\"DiscardDraft\":{\"id\":${std.json.encode(draft)},\"revision\":${rev}}}") {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    .Done { json: "{\"discarded\":true,\"draft\":${std.json.encode(draft)},\"revision\":${rev}}" }
+}
+
+priv fn mcpx_cancel_scheduled_send(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    cfg: McpConfig, policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if cfg.read_only { return .Refused { sentence: "This MCP session was started with --read-only." } }
+    if !mcpc_only(args, ["operation", "op"]) {
+        return .Invalid { sentence: "Unknown argument for cancel_scheduled_send." }
+    }
+    let op: i64 = 0
+    if mcpc_has(args, "operation") {
+        let .Some(n) = mcpc_i64(args, "operation", 1) else {
+            return .Invalid { sentence: "operation must be a positive integer." }
+        }
+        op = n
+    } else if mcpc_has(args, "op") {
+        let .Some(n) = mcpc_i64(args, "op", 1) else {
+            return .Invalid { sentence: "op must be a positive integer." }
+        }
+        op = n
+    } else {
+        return .Invalid { sentence: "operation is required." }
+    }
+    let cur_ok = match mcpc_ask(tx, rx, "{\"Outgoing\":${op}}") { .Ok(v) => v, .Err(e) => return e }
+    let sub = field(cur_ok, "Submission")
+    if !(sub is .Object { .. }) { return .Refused { sentence: "No outgoing operation with that id." } }
+    if !agent_scope_allows(policy, wire_string(field(sub, "account"))) {
+        return .Refused { sentence: "Outgoing operation is outside client scope." }
+    }
+    // `UndoSend` withdraws both held and scheduled sends and restores the draft to open state.
+    let ok = match mcpc_ask(tx, rx, "{\"UndoSend\":${op}}") { .Ok(v) => v, .Err(e) => return e }
+    .Done { json: "{\"canceled\":true,\"operation\":${op},\"draft\":${mcpc_scrub_json(field(ok, "Draft"))}}" }
+}
+
+priv fn mcpx_attach_file(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    cfg: McpConfig, policy: AgentPolicy, args: std.json.Value) -> McpCall
+    needs { std.sys.Env, std.sys.Fs } {
+    if cfg.read_only { return .Refused { sentence: "This MCP session was started with --read-only." } }
+    if !mcpc_only(args, ["draft", "path", "name", "mime", "revision"]) {
+        return .Invalid { sentence: "Unknown argument for attach_file." }
+    }
+    let .Some(draft) = mcpc_str(args, "draft", 1024) else { return .Invalid { sentence: "draft must be a string." } }
+    let .Some(raw_path) = mcpc_str(args, "path", 4096) else { return .Invalid { sentence: "path must be a string." } }
+    let .Some(name_in) = mcpc_str(args, "name", 255) else { return .Invalid { sentence: "name must be a string." } }
+    let .Some(mime_in) = mcpc_str(args, "mime", 255) else { return .Invalid { sentence: "mime must be a string." } }
+    if draft.len() == 0 || raw_path.len() == 0 {
+        return .Invalid { sentence: "draft and path are required." }
+    }
+    let rev_part = ""
+    if mcpc_has(args, "revision") {
+        let .Some(r) = mcpc_i64(args, "revision", 1) else {
+            return .Invalid { sentence: "revision must be a positive integer." }
+        }
+        rev_part = ",\"revision\":${r}"
+    }
+    let get_ok = match mcpc_ask(tx, rx, "{\"GetDraft\":${std.json.encode(draft)}}") {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let cur = field(get_ok, "Draft")
+    if !(cur is .Object { .. }) { return .Refused { sentence: "No draft with that id." } }
+    if !agent_scope_allows(policy, wire_string(field(cur, "account"))) {
+        return .Refused { sentence: "Draft is outside client scope." }
+    }
+    let resolved = match mcpx_validate_local_file(raw_path, cfg.profile_dir) {
+        .Ok(p) => p
+        .Err(why) => return .Refused { sentence: why }
+    }
+    let data = match mcpx_read_local_file_checked(resolved, MCPX_ATTACH_FILE_MAX) {
+        .Ok(b) => move b
+        .Err(why) => return .Refused { sentence: why }
+    }
+    let base_name = std.path.file_name(resolved) ?? "attachment"
+    let final_name = mcpx_safe_name(if name_in.len() > 0 { name_in } else { base_name })
+    let final_mime = if mime_in.len() > 0 { mime_in } else { mcpx_mime_for(final_name) }
+
+    // Prefer `AttachBytes` when it fits inside `MAX_COMMAND` so both local and remote-service
+    // sessions store the exact verified bytes without reopening the path.
+    let cmd = if data.len() <= MCPX_B64_WIRE_RAW_MAX {
+        let encoded = post.b64_encode(data.view_of())
+        "{\"AttachBytes\":{\"draft\":${std.json.encode(draft)}${rev_part},\"name\":${std.json.encode(final_name)},\"mime\":${std.json.encode(final_mime)},\"bytes\":${std.json.encode(encoded)}}}"
+    } else {
+        "{\"AttachFile\":{\"draft\":${std.json.encode(draft)}${rev_part},\"path\":${std.json.encode(resolved)},\"name\":${std.json.encode(final_name)},\"mime\":${std.json.encode(final_mime)}}}"
+    }
+    let ok = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
+    let attached = field(ok, "Attached")
+    if attached is .Object { .. } { return .Done { json: mcpc_scrub_json(attached) } }
+    .Done { json: mcpc_scrub_json(ok) }
+}
+
+priv fn mcpx_attach_bytes(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    cfg: McpConfig, policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if cfg.read_only { return .Refused { sentence: "This MCP session was started with --read-only." } }
+    if !mcpc_only(args, ["draft", "bytes", "name", "mime", "revision", "id"]) {
+        return .Invalid { sentence: "Unknown argument for attach_bytes." }
+    }
+    let .Some(draft) = mcpc_str(args, "draft", 1024) else { return .Invalid { sentence: "draft must be a string." } }
+    let .Some(name_in) = mcpc_str(args, "name", 255) else { return .Invalid { sentence: "name must be a string." } }
+    let .Some(mime_in) = mcpc_str(args, "mime", 255) else { return .Invalid { sentence: "mime must be a string." } }
+    let .Some(id_in) = mcpc_str(args, "id", 255) else { return .Invalid { sentence: "id must be a string." } }
+    if draft.len() == 0 || name_in.len() == 0 {
+        return .Invalid { sentence: "draft, bytes, and name are required." }
+    }
+    let encoded = match mcpx_parse_b64_arg(args, "bytes", MCPX_B64_ATTACH_MAX) {
+        .Ok(s) => s
+        .Err(why) => return .Invalid { sentence: why }
+    }
+    let decoded = try { post.b64_decode(encoded)? } catch {
+        post.Fault { .. } => return .Refused { sentence: "Invalid base64 attachment." }
+    }
+    if decoded.len() > MCPX_ATTACH_BYTES_MAX {
+        return .Refused { sentence: "Attachment exceeds the 10 MiB limit." }
+    }
+    let rev_part = ""
+    if mcpc_has(args, "revision") {
+        let .Some(r) = mcpc_i64(args, "revision", 1) else {
+            return .Invalid { sentence: "revision must be a positive integer." }
+        }
+        rev_part = ",\"revision\":${r}"
+    }
+    let get_ok = match mcpc_ask(tx, rx, "{\"GetDraft\":${std.json.encode(draft)}}") {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let cur = field(get_ok, "Draft")
+    if !(cur is .Object { .. }) { return .Refused { sentence: "No draft with that id." } }
+    if !agent_scope_allows(policy, wire_string(field(cur, "account"))) {
+        return .Refused { sentence: "Draft is outside client scope." }
+    }
+    let final_name = mcpx_safe_name(name_in)
+    let final_mime = if mime_in.len() > 0 { mime_in } else { mcpx_mime_for(final_name) }
+    let id_part = if id_in.len() > 0 { ",\"id\":${std.json.encode(id_in)}" } else { "" }
+    let cmd = "{\"AttachBytes\":{\"draft\":${std.json.encode(draft)}${rev_part}${id_part},\"name\":${std.json.encode(final_name)},\"mime\":${std.json.encode(final_mime)},\"bytes\":${std.json.encode(encoded)}}}"
+    let ok = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
+    let attached = field(ok, "Attached")
+    if attached is .Object { .. } { return .Done { json: mcpc_scrub_json(attached) } }
+    .Done { json: mcpc_scrub_json(ok) }
+}
+
+priv fn mcpx_forward(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    cfg: McpConfig, policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Time } {
+    if cfg.read_only { return .Refused { sentence: "This MCP session was started with --read-only." } }
+    if !policy.allow_send {
+        return .Refused { sentence: "Sending mail is not allowed for client \"${policy.id}\". Enable send permission in Crypt > Settings > Agents or run: inboxctl agents allow ${policy.id} send" }
+    }
+    if !mcpc_only(args, ["conversation", "to", "cc", "body", "from", "request_read_receipt"]) {
+        return .Invalid { sentence: "Unknown argument for forward." }
+    }
+    let .Some(conv) = mcpc_str(args, "conversation", 1024) else {
+        return .Invalid { sentence: "conversation must be a string." }
+    }
+    if conv.len() == 0 || !mcpc_has(args, "to") {
+        return .Invalid { sentence: "conversation and to are required." }
+    }
+    let .Some(to) = mcpc_strs(args, "to", 100) else {
+        return .Invalid { sentence: "to must be an array of addresses." }
+    }
+    if to.len() == 0 { return .Invalid { sentence: "to must contain at least one recipient." } }
+    let cc: Vec<str> = if mcpc_has(args, "cc") {
+        let .Some(v) = mcpc_strs(args, "cc", 100) else {
+            return .Invalid { sentence: "cc must be an array of addresses." }
+        }
+        v
+    } else { [] }
+    let .Some(body) = mcpc_text(args, "body", 200_000) else {
+        return .Invalid { sentence: "body must be a string." }
+    }
+    let .Some(from_addr) = mcpc_str(args, "from", 320) else {
+        return .Invalid { sentence: "from must be a string." }
+    }
+    let .Some(receipt) = mcpc_bool(args, "request_read_receipt", false) else {
+        return .Invalid { sentence: "request_read_receipt must be a boolean." }
+    }
+    let k = match mcpc_locate(tx, rx, conv) { .Ok(v) => v, .Err(e) => return e }
+    if !agent_scope_allows(policy, k.account) {
+        return .Refused { sentence: "No conversation with that id is available to client \"${policy.id}\"." }
+    }
+    // Use ReaderTail so reading never marks mail read.
+    let rd_ok = match mcpc_ask(tx, rx, "{\"ReaderTail\":{\"key\":${wire_key_json(k.clone())}}}") {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let msgs = field(field(rd_ok, "Reader"), "messages")
+    let n = length(msgs)
+    if n == 0 { return .Refused { sentence: "That conversation has no message to forward." } }
+    let latest_id = wire_string(field(field(wire_at(msgs, n - 1), "header"), "id"))
+    if latest_id.len() == 0 { return .Refused { sentence: "Could not read the latest message id." } }
+
+    let from_part = if from_addr.len() > 0 { ",\"from\":${std.json.encode(from_addr)}" } else { "" }
+    let begin_cmd = "{\"BeginDraft\":{\"account\":${std.json.encode(k.account)},\"mode\":\"Forward\",\"parent\":${std.json.encode(latest_id)}${from_part}}}"
+    let b_ok = match mcpc_ask(tx, rx, begin_cmd) { .Ok(v) => v, .Err(e) => return e }
+    let d = field(b_ok, "Draft")
+    let id = wire_string(field(d, "id"))
+    let rev = wire_signed(d, "revision")
+    let fields = field(d, "fields")
+    let subj = wire_string(field(fields, "subject"))
+    let bcc = wire_texts(field(fields, "bcc"))
+    let s_ok = match mcpc_ask(tx, rx, mcpx_save_draft_cmd(id, rev, from_addr, to, cc, bcc, subj, body, receipt)) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let next_rev = wire_signed(field(s_ok, "Draft"), "revision")
+    mcpx_queue_send(tx, rx, policy, id, next_rev)
+}
+
+priv enum McpxSaveOne {
+    Saved { path: str, bytes: u64 }
+    Failed { error: str }
+    Stopped
+}
+
+priv fn mcpx_save_one(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    key_json: str, msg_id: str, fid: str, to: str, overwrite: bool) -> McpxSaveOne needs { std.sys.Fs } {
+    let cmd = "{\"Attachment\":{\"key\":${key_json},\"message\":${std.json.encode(msg_id)},\"part\":${std.json.encode(fid)}}}"
+    let ok = match mcpc_ask(tx, rx, cmd) {
+        .Ok(v) => v
+        .Err(.Stopped) => return .Stopped
+        .Err(.Refused { sentence }) => return .Failed { error: sentence.clone() }
+        .Err(.Invalid { sentence }) => return .Failed { error: sentence.clone() }
+        .Err(_) => return .Failed { error: "Could not fetch attachment." }
+    }
+    let att = field(ok, "Attachment")
+    let .Str { value: encoded } = field(att, "data") else {
+        return .Failed { error: "Attachment bytes are not available inline." }
+    }
+    if encoded.len() > 89_478_488 {
+        return .Failed { error: "Attachment exceeds the 64 MiB store limit." }
+    }
+    let raw = try { post.b64_decode(encoded)? } catch {
+        post.Fault { .. } => return .Failed { error: "Could not decode attachment bytes." }
+    }
+    match mcpx_write_file_nofollow(to, raw.view_of(), overwrite) {
+        .Ok(()) => .Saved { path: to.clone(), bytes: raw.len() }
+        .Err(why) => .Failed { error: why.clone() }
+    }
+}
+
+priv fn mcpx_save_attachments(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    cfg: McpConfig, policy: AgentPolicy, args: std.json.Value) -> McpCall
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    if cfg.read_only { return .Refused { sentence: "This MCP session was started with --read-only." } }
+    if !policy.allow_manage {
+        return .Refused { sentence: "Saving attachments to disk requires manage permission for client \"${policy.id}\". Enable manage permission in Crypt > Settings > Agents or run: inboxctl agents allow ${policy.id} manage" }
+    }
+    if !mcpc_only(args, ["account", "conversation", "message", "directory", "part", "include_inline", "overwrite"]) {
+        return .Invalid { sentence: "Unknown argument for save_attachments." }
+    }
+    let .Some(account) = mcpc_str(args, "account", 1024) else { return .Invalid { sentence: "account must be a string." } }
+    let .Some(conv) = mcpc_str(args, "conversation", 1024) else { return .Invalid { sentence: "conversation must be a string." } }
+    let .Some(msg_id) = mcpc_str(args, "message", 1024) else { return .Invalid { sentence: "message must be a string." } }
+    let .Some(dir_in) = mcpc_str(args, "directory", 4096) else { return .Invalid { sentence: "directory must be a string." } }
+    let .Some(part_in) = mcpc_str(args, "part", 1024) else { return .Invalid { sentence: "part must be a string." } }
+    let .Some(include_inline) = mcpc_bool(args, "include_inline", true) else {
+        return .Invalid { sentence: "include_inline must be a boolean." }
+    }
+    let .Some(overwrite) = mcpc_bool(args, "overwrite", false) else {
+        return .Invalid { sentence: "overwrite must be a boolean." }
+    }
+    if account.len() == 0 || conv.len() == 0 || msg_id.len() == 0 {
+        return .Invalid { sentence: "account, conversation, and message are required." }
+    }
+    if !agent_scope_allows(policy, account) {
+        return .Refused { sentence: "Account is outside client scope." }
+    }
+    let key = Key { account: account.clone(), id: conv.clone() }
+    let (_, item) = match mcpx_find_message(tx, rx, key.clone(), msg_id) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let all_files = field(field(item, "header"), "attachments")
+    let pick_ids: Vec<str> = []
+    let pick_names: Vec<str> = []
+    for i in 0..length(all_files) {
+        let f = wire_at(all_files, i)
+        let fid = wire_string(field(f, "id"))
+        let fname = wire_string(field(f, "name"))
+        if part_in.len() > 0 {
+            if fid == part_in { pick_ids.push(fid); pick_names.push(fname) }
+        } else if !wire_flag(f, "inline") || include_inline {
+            pick_ids.push(fid)
+            pick_names.push(fname)
+        }
+    }
+    if part_in.len() > 0 && pick_ids.len() == 0 {
+        return .Refused { sentence: "No such part on this message." }
+    }
+    if pick_ids.len() == 0 {
+        return .Done { json: "{\"saved\":[],\"failed\":[]}" }
+    }
+    let used_temp = dir_in.len() == 0
+    let dir = if used_temp {
+        match mcpx_make_export_dir(cfg.profile_dir) {
+            .Ok(d) => d
+            .Err(why) => return .Refused { sentence: why }
+        }
+    } else {
+        match mcpx_validate_or_create_dir(dir_in, cfg.profile_dir) {
+            .Ok(d) => d
+            .Err(why) => return .Refused { sentence: why }
+        }
+    }
+    let sep = esc_sep()
+    let saved_out = post.Out.new()
+    saved_out.list()
+    let failed_out = post.Out.new()
+    failed_out.list()
+    let saved_count: u64 = 0
+    let key_json = wire_key_json(key)
+
+    for i in 0..pick_ids.len() {
+        let fid = pick_ids[i].clone()
+        let safe = mcpx_safe_name(pick_names[i].clone())
+        let to = "${dir}${sep}${i + 1}-${safe}"
+        match mcpx_save_one(tx, rx, key_json, msg_id, fid, to, overwrite) {
+            .Stopped => return .Stopped
+            .Saved { path: sp, bytes: sb } => {
+                saved_out.obj()
+                saved_out.field_text("part", fid)
+                saved_out.field_text("name", safe)
+                saved_out.field_text("path", sp)
+                saved_out.field_uint("bytes", sb)
+                saved_out.end_obj()
+                saved_count += 1
+            }
+            .Failed { error: why } => {
+                failed_out.obj()
+                failed_out.field_text("part", fid)
+                failed_out.field_text("error", why)
+                failed_out.end_obj()
+            }
+        }
+    }
+    saved_out.end_list()
+    failed_out.end_list()
+    if used_temp && saved_count == 0 {
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+    let out = post.Out.new()
+    out.obj()
+    if !used_temp || saved_count > 0 { out.field_text("directory", dir) }
+    out.field_raw("saved", saved_out.finish())
+    out.field_raw("failed", failed_out.finish())
+    out.end_obj()
+    .Done { json: out.finish() }
+}

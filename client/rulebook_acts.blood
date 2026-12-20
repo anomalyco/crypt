@@ -1,0 +1,979 @@
+/// Every step of the rules menu (`Act.Rule`), the requests it makes (`ReqKind.Rule`) and what
+/// their answers and refusals do.
+///
+/// A rule is never changed on what the menu remembers of it. Turning one on or off, deleting
+/// one, applying one and keeping a new one each first read the rules again (`RuleAsk.Check`)
+/// and go on only when the service still has the rule exactly as it was shown; the answer to
+/// the change itself is then read for the rule as asked for. Where a rule names an account, a
+/// label or a folder, that is found in the directory before the rule is turned on or applied:
+/// the service would make a missing label by itself, and nothing is made here unasked.
+/// Applying a rule to the mail already here is only offered once a test of that same rule has
+/// said how much it matches.
+///
+/// A rule described in a sentence is read by the store's own reader, on a mailbox kept here
+/// alone, and only when the person has it read (`RuleGo.Read`). The answer is kept for the
+/// draft and the sentence it was asked for and for no other. A draft takes a reading only
+/// whole (nothing left over, nothing lacking) and only together with its sentence; from
+/// there it is held to everything a rule built a step at a time is.
+///
+/// Thunderbird's filters are brought in by rulebook_import.blood: its steps are run from here,
+/// and its two requests (the file read on this computer, and `ImportRules`) are answered here.
+namespace crypt
+
+pub const RULE_GONE: str = "That rule isn’t here anymore."
+pub const RULE_CHANGED: str = "That rule changed elsewhere. Nothing was done."
+pub const RULE_BUSY: str = "Still finishing the last rule change."
+pub const RULE_UNSHOWN: str = "This rule has a part Crypt can’t show yet."
+pub const RULE_PARTIAL: str = "This rule is incomplete."
+/// A service that doesn't know the rules' commands answers the first of them `Invalid`.
+pub const RULE_NONE: str = "This mailbox doesn’t keep rules."
+/// A described draft that holds no reading of its sentence.
+pub const RULE_UNREAD: str = "Have the sentence read first."
+/// The store reads a reminder's time as it turns a rule on, and only then.
+pub const RULE_REMIND_OFF: str = "A reminder rule is kept by turning it on."
+/// A sentence only ever says "label". Where mail is filed in folders a new rule moves it
+/// (`rba_label`), and that is chosen from the menu.
+pub const RULE_FOLDERS: str = "To move mail to a folder, use New rule…"
+
+/// Whether a rule can be described in a sentence here: only on a mailbox this app keeps
+/// itself, whose reader is the fixed one in libs/post/phrasing.blood. A service may hand
+/// `ReadRule` to a model, so nothing offers the sentence's step there and nothing asks it
+/// (libs/relay refuses the command as well). `import_offered` is the host's own word for a
+/// mailbox kept here (`set_import(!l.service)`).
+pub fn rule_reads_here(s: Shell) -> bool {
+    s.import_offered
+}
+
+/// The index in `s.rulebook.rules` of the kept rule `id`.
+pub fn Shell.rule_of(s: Shell, id: str) -> Option<u64> {
+    if id == "" { return .None }
+    for i in 0..s.rulebook.rules.len() {
+        if s.rulebook.rules[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn rba_has_account(s: Shell, id: str) -> bool {
+    if id == "" { return false }
+    for a in s.dir.accounts {
+        if a.id == id { return true }
+    }
+    false
+}
+
+/// How many of the account's own labels (its folders, where mail is filed in folders) have
+/// exactly this whole name. A rule names its label by name: it is found when this is one.
+pub fn rule_places(s: Shell, account: str, name: str) -> u64 {
+    let n: u64 = 0
+    for p in s.dir.places {
+        if p.label() && p.account == account && p.name == name { n += 1 }
+    }
+    n
+}
+
+/// Whether a rule can mark this account's new mail done: always where mail has labels, and
+/// where it is filed in folders only when the account has an Archive folder to move it to.
+pub fn rule_can_done(s: Shell, account: str) -> bool {
+    if !s.folder_account(account) { return true }
+    for p in s.dir.places {
+        if !p.unified && p.account == account && p.role == "archive" { return true }
+    }
+    false
+}
+
+/// Whether the service tests this rule: never the one that trashes expired offers, whose own
+/// list is its review.
+pub fn rule_testable(r: RuleItem) -> bool {
+    if r.id == "builtin-expired-offers" || r.when.len() == 0 { return false }
+    for t in r.then {
+        if t.tag == "trashExpired" { return false }
+    }
+    true
+}
+
+/// Why this rule can't be turned on or applied from here; "" when it can. Every part of it has
+/// to be one this client can say, and its account and the label or folder it names have to be
+/// in the directory now.
+pub fn rule_unready(s: Shell, r: RuleItem) -> str {
+    if r.when.len() == 0 || r.then.len() == 0 { return RULE_PARTIAL }
+    for t in r.when {
+        if !rule_when_known(t) { return RULE_UNSHOWN }
+        if rule_term_blank(t) { return RULE_PARTIAL }
+    }
+    let important = false
+    let quiet = false
+    for t in r.then {
+        if !rule_then_known(t) { return RULE_UNSHOWN }
+        if rule_term_blank(t) { return RULE_PARTIAL }
+        if t.tag == "important" { important = true }
+        if t.tag == "quiet" { quiet = true }
+    }
+    if important && quiet { return RULE_BOTH_SPLITS }
+    if !s.dir.loaded { return "Mailboxes are still loading. Try again." }
+    if r.account != "" && !rba_has_account(s, r.account) { return "This rule’s account isn’t here anymore." }
+    for t in r.then {
+        if t.tag != "label" && t.tag != "move" { continue }
+        for a in s.dir.accounts {
+            if r.account != "" && a.id != r.account { continue }
+            // A rule for every account is held to the accounts a missing label would be made in.
+            if r.account == "" && (a.folders || t.tag == "move") { continue }
+            let n = rule_places(s, a.id, t.value)
+            if n == 1 { continue }
+            let kind = if a.folders { "folder" } else { "label" }
+            let name = rule_account_name(s, a.id)
+            if n == 0 { return "The ${kind} “${t.value}” isn’t in ${name}." }
+            return "${name} has more than one ${kind} named “${t.value}”."
+        }
+    }
+    ""
+}
+
+/// The conversation a new rule starts from: the one being read, else the cursor's.
+fn rba_seed_row(s: Shell) -> Option<u64> {
+    if s.reader.open && !metrics(s).split { return s.row_of(s.reader.key) }
+    s.cursor_row()
+}
+
+/// Its sender's address, when a rule can compare with it; "" otherwise.
+pub fn rule_seed_sender(s: Shell) -> str {
+    let .Some(i) = rba_seed_row(s) else { return "" }
+    if rule_sender_ok(s.rows[i].address) { s.rows[i].address.clone() } else { "" }
+}
+
+/// Its subject, when it has one a rule can look for; "" otherwise.
+pub fn rule_seed_subject(s: Shell) -> str {
+    let .Some(i) = rba_seed_row(s) else { return "" }
+    let subject = std.text.trim(s.rows[i].subject)
+    if subject == "(No subject)" || !rule_subject_ok(subject) { return "" }
+    subject
+}
+
+/// Its account when the directory has it, else the only account there is; "" where the
+/// person has to choose.
+fn rba_seed_account(s: Shell) -> str {
+    if rba_seed_row(s) is .Some(i) && rba_has_account(s, s.rows[i].key.account) { return s.rows[i].key.account.clone() }
+    if s.dir.accounts.len() == 1 { return s.dir.accounts[0].id.clone() }
+    ""
+}
+
+/// The draft as the rule it would be kept as, for one account: one condition and one action
+/// chosen from the menu, or a described draft's sentence with what was read from it.
+pub fn rule_draft_item(s: Shell, on: bool) -> RuleItem {
+    let d = s.rulebook.draft
+    if d.described {
+        return RuleItem {
+            id: d.id.clone(), said: d.said.clone(), when: d.when.clone(), then: d.then.clone(),
+            account: d.account.clone(), on, revision: 1
+        }
+    }
+    let first = if d.sender { rule_when_header("from", "is", d.value) } else { rule_when_header("subject", "contains", d.value) }
+    let when: Vec<RuleTerm> = [first]
+    let then: Vec<RuleTerm> = []
+    if d.action == "label" || d.action == "move" {
+        then.push(rule_then_named(d.action, d.target))
+    } else if d.action != "" {
+        then.push(rule_then_plain(d.action))
+    }
+    RuleItem { id: d.id.clone(), when, then, account: d.account.clone(), on, revision: 1 }
+}
+
+/// Why a new rule can't be kept as it is; "" when it can. What every rule is held to
+/// (`rule_unready`) and what only a new one is: an account that can mark mail done when the
+/// rule asks for that, no label where mail is filed in folders, and a reminder only on a rule
+/// that is turned on. The store reads a reminder's time as it turns the rule on, so one saved
+/// off would be kept with words nothing has read.
+fn rba_unkept(s: Shell, rule: RuleItem) -> str {
+    for t in rule.then {
+        if t.tag == "done" && !rule_can_done(s, rule.account) { return "This account has no Archive folder." }
+        if t.tag == "label" && s.folder_account(rule.account) { return RULE_FOLDERS }
+    }
+    let why = rule_unready(s, rule)
+    if why != "" { return why }
+    if !rule.on {
+        for t in rule.then {
+            if t.tag == "remind" { return RULE_REMIND_OFF }
+        }
+    }
+    ""
+}
+
+/// What the draft still needs before it can be kept turned on (`on`) or off. A described
+/// draft's sentence and what was read from it were taken together from one whole reading;
+/// they are looked at again here all the same.
+fn rba_draft_problem(s: Shell, on: bool) -> str {
+    let d = s.rulebook.draft
+    if d.id == "" { return "Start a new rule first." }
+    if d.described {
+        if !rule_reads_here(s) || d.said == "" { return RULE_UNREAD }
+        let gap = rule_terms_problem(d.when, d.then)
+        if gap != "" { return gap }
+        if !rba_has_account(s, d.account) { return "Choose the account this rule is for." }
+    } else {
+        if d.sender && !rule_sender_ok(d.value) { return "Enter the sender’s complete address." }
+        if !d.sender && !rule_subject_ok(d.value) { return "Enter words from the subject." }
+        if !rba_has_account(s, d.account) { return "Choose the account this rule is for." }
+        if d.action == "" { return "Choose what the rule does." }
+        if (d.action == "label" || d.action == "move") && d.target == "" { return "Choose where the mail goes." }
+    }
+    rba_unkept(s, rule_draft_item(s, on))
+}
+
+/// What the draft still needs before it can be tested or turned on; "" when it is whole and
+/// its account and label are in the directory.
+pub fn rule_draft_problem(s: Shell) -> str {
+    rba_draft_problem(s, true)
+}
+
+/// The same for the row that saves it turned off.
+pub fn rule_draft_off_problem(s: Shell) -> str {
+    rba_draft_problem(s, false)
+}
+
+/// Whether the reader has answered for exactly this sentence, typed for the draft being made.
+pub fn rule_reading_here(s: Shell, said: str) -> bool {
+    let r = s.rulebook.reading
+    said != "" && r.state == RuleReadState.Here && r.said == said && r.draft != "" && r.draft == s.rulebook.draft.id
+}
+
+/// Whether that reading can be a rule: every word of the sentence was understood, and what
+/// was understood lacks nothing (`rule_terms_gaps`). Only such a reading goes on to the review.
+pub fn rule_reading_whole(s: Shell, said: str) -> bool {
+    if !rule_reading_here(s, said) { return false }
+    let found = s.rulebook.reading.found
+    found.unread.len() == 0 && rule_terms_problem(found.when, found.then) == ""
+}
+
+/// The read row's own words: what reading does, that it is under way, or why it couldn't be done.
+pub fn rule_reading_words(s: Shell, said: str) -> str {
+    let r = s.rulebook.reading
+    if r.draft != s.rulebook.draft.id || r.said != said { return "Changes nothing" }
+    match r.state {
+        .Idle | .Here => "Changes nothing"
+        .Asked => "Reading…"
+        .Failed => r.fault.clone()
+    }
+}
+
+/// Whether the reader was asked for this sentence, for this draft, and has not answered yet.
+fn rba_reading_asked(s: Shell, draft: str, said: str) -> bool {
+    let r = s.rulebook.reading
+    r.state == RuleReadState.Asked && r.draft == draft && r.said == said
+}
+
+/// Whether the last test has answered, for the rule exactly as `raw` has it.
+pub fn rule_test_here(s: Shell, raw: str) -> bool {
+    raw != "" && s.rulebook.trial.state == RuleTestState.Here && s.rulebook.trial.raw == raw
+}
+
+/// How many conversations that test matched; 0 with no such test.
+pub fn rule_test_total(s: Shell, raw: str) -> u64 {
+    if rule_test_here(s, raw) { s.rulebook.trial.found.total } else { 0 }
+}
+
+/// The test row's own words: what a test does, that it is under way, what it found, or why
+/// it couldn't be made.
+pub fn rule_test_words(s: Shell, raw: str) -> str {
+    if raw == "" || s.rulebook.trial.raw != raw { return "Changes nothing" }
+    match s.rulebook.trial.state {
+        .Idle => "Changes nothing"
+        .Asked => "Looking through the inbox…"
+        .Here => rule_matches_words(s.rulebook.trial.found)
+        .Failed => s.rulebook.trial.fault.clone()
+    }
+}
+
+/// The menu on `page`, its field empty.
+fn rba_page(mut s: Shell, page: RulePage) {
+    s.rulebook.page = page
+    red_palette(mut s, .Rules)
+}
+
+/// The same with the keys on its `row`th row: a page whose first rows are the rule itself
+/// rests on the test, never on a row that keeps or changes anything.
+fn rba_page_at(mut s: Shell, page: RulePage, row: u64) {
+    rba_page(mut s, page)
+    s.palette.cursor = row
+    palette_refresh(mut s)
+}
+
+fn rba_show(mut s: Shell, page: RulePage, id: str, row: u64) {
+    s.rulebook.open = id.clone()
+    rba_page_at(mut s, page, row)
+}
+
+/// A rule's own page, the keys on its test. One the service doesn't test has no such row: the
+/// keys rest on the way back, its last, and never on the row that turns it on.
+fn rba_pick(mut s: Shell, id: str) {
+    let row: u64 = if s.rule_of(id) is .Some(i) && !rule_testable(s.rulebook.rules[i]) { 99 } else { 0 }
+    rba_show(mut s, .Detail, id, row)
+}
+
+/// The rows follow the rules as they are now, while the menu shows them.
+fn rba_refresh(mut s: Shell) {
+    if s.palette.open && s.palette.mode == PaletteMode.Rules { palette_refresh(mut s) }
+}
+
+/// One change at a time: a second waits for the person to ask again.
+fn rba_begin(mut s: Shell) -> bool {
+    if s.rulebook.busy {
+        s.say(RULE_BUSY, .Quiet, "", .Nothing, 4000)
+        return false
+    }
+    s.rulebook.busy = true
+    true
+}
+
+/// A change that did not go on: nothing was asked of the service, and the notice says why.
+fn rba_stop(mut s: Shell, words: str) {
+    s.rulebook.busy = false
+    s.say(words, .Warn, "", .Nothing, 7000)
+}
+
+fn rba_list(mut s: Shell) {
+    s.rulebook.loading = true
+    s.rulebook.fault = ""
+    request(mut s, .Rule { ask: .List })
+    rba_page(mut s, .List)
+}
+
+fn rba_toggle(mut s: Shell, id: str, on: bool) {
+    let .Some(i) = s.rule_of(id) else {
+        s.say(RULE_GONE, .Warn, "", .Nothing, 5000)
+        return
+    }
+    if on {
+        let why = rule_unready(s, s.rulebook.rules[i])
+        if why != "" {
+            s.say(why, .Warn, "", .Nothing, 7000)
+            return
+        }
+    }
+    if !rba_begin(mut s) { return }
+    let seen = s.rulebook.rules[i].clone()
+    request(mut s, .Rule { ask: .Check { step: .Switch { seen, on } } })
+}
+
+fn rba_delete(mut s: Shell, id: str) {
+    let .Some(i) = s.rule_of(id) else {
+        s.say(RULE_GONE, .Warn, "", .Nothing, 5000)
+        return
+    }
+    if !rba_begin(mut s) { return }
+    let seen = s.rulebook.rules[i].clone()
+    request(mut s, .Rule { ask: .Check { step: .Delete { seen } } })
+}
+
+/// A kept rule's test: the rule goes as the service sent it, and its page stays up for the answer.
+fn rba_test(mut s: Shell, id: str) {
+    let .Some(i) = s.rule_of(id) else {
+        s.say(RULE_GONE, .Warn, "", .Nothing, 5000)
+        return
+    }
+    if !rule_testable(s.rulebook.rules[i]) {
+        s.say("This rule can’t be tested here.", .Warn, "", .Nothing, 5000)
+        return
+    }
+    let json = s.rulebook.rules[i].raw.clone()
+    s.rulebook.trial = RuleTest { state: .Asked, raw: json.clone() }
+    request(mut s, .Rule { ask: .Test { json } })
+    rba_show(mut s, .Detail, id, 0)
+}
+
+fn rba_apply(mut s: Shell, id: str) {
+    let .Some(i) = s.rule_of(id) else {
+        s.say(RULE_GONE, .Warn, "", .Nothing, 5000)
+        return
+    }
+    if rule_test_total(s, s.rulebook.rules[i].raw) == 0 {
+        s.say("Test this rule first.", .Warn, "", .Nothing, 5000)
+        return
+    }
+    let why = rule_unready(s, s.rulebook.rules[i])
+    if why != "" {
+        s.say(why, .Warn, "", .Nothing, 7000)
+        return
+    }
+    if !rba_begin(mut s) { return }
+    let seen = s.rulebook.rules[i].clone()
+    request(mut s, .Rule { ask: .Check { step: .Run { seen } } })
+}
+
+fn rba_undo(mut s: Shell, seq: i64) {
+    if seq <= 0 || !rba_begin(mut s) { return }
+    request(mut s, .Rule { ask: .Undo { seq } })
+}
+
+/// The notice's Undo after "Apply": that run, taken back.
+pub fn rule_notice_undo(mut s: Shell) {
+    let seq = s.rulebook.last_run
+    rba_undo(mut s, seq)
+}
+
+/// A new rule begins: an id of its own, and the account of the conversation in sight. What
+/// was tested or read for the draft before it goes with that draft.
+fn rba_fresh(mut s: Shell, described: bool) {
+    let seed = "${s.clock.now_ms}:${s.next_ticket}:${s.rulebook.rules.len()}"
+    s.next_ticket += 1
+    let account = rba_seed_account(s)
+    s.rulebook.draft = RuleDraft { id: rule_new_id(seed), account, described }
+    s.rulebook.trial = RuleTest {}
+    s.rulebook.reading = RuleReading {}
+}
+
+/// A rule built a step at a time: what it is about comes first.
+fn rba_new(mut s: Shell) {
+    rba_fresh(mut s, false)
+    rba_page(mut s, .About)
+}
+
+/// A rule from a sentence, only where the mailbox is kept here: the step that takes the
+/// sentence, its field empty.
+fn rba_describe(mut s: Shell) {
+    if !rule_reads_here(s) { return }
+    rba_fresh(mut s, true)
+    rba_page(mut s, .Describe)
+}
+
+/// The sentence's step with `text` in its field, the caret after it.
+fn rba_sentence(mut s: Shell, text: str) {
+    rba_page(mut s, .Describe)
+    if text != "" {
+        s.palette.query.set(text)
+        palette_refresh(mut s)
+    }
+    rba_rest(mut s)
+}
+
+/// The keys on "Review this rule" while the menu shows the whole reading of the sentence in
+/// its field: the one row there that goes on, and it keeps nothing. They stay where they are
+/// when that row is past the rows on screen, so a long reading shows from its start.
+fn rba_rest(mut s: Shell) {
+    if !s.palette.open || s.palette.mode != PaletteMode.Rules || s.rulebook.page != RulePage.Describe { return }
+    let said = std.text.trim(s.palette.query.value)
+    if !rule_reading_whole(s, said) { return }
+    let at = s.rulebook.reading.found.when.len() + s.rulebook.reading.found.then.len()
+    if at >= PAL_ROWS { return }
+    s.palette.cursor = at
+    palette_refresh(mut s)
+}
+
+/// The review's way back to the sentence, and where the rows of what was read stay: the
+/// sentence's step with `text` in its field. Coming back reads nothing.
+fn rba_reword(mut s: Shell, text: str) {
+    if !rule_reads_here(s) || !s.rulebook.draft.described { return }
+    let said = std.text.trim(text)
+    rba_sentence(mut s, said)
+}
+
+/// The sentence is read: the one step that asks the reader, on a mailbox kept here and for a
+/// described draft alone. It goes exactly as it stands in the field, and one the reader is
+/// already reading for this draft is not asked twice. The step stays up for the answer,
+/// which is kept only while it is still for this draft and this sentence (`rule_answer`).
+fn rba_read(mut s: Shell, text: str) {
+    if !rule_reads_here(s) || !s.rulebook.draft.described { return }
+    let said = std.text.trim(text)
+    let draft = s.rulebook.draft.id.clone()
+    if rule_said_ok(said) && !rba_reading_asked(s, draft, said) {
+        s.rulebook.reading = RuleReading { state: .Asked, draft: draft.clone(), said: said.clone() }
+        request(mut s, .Rule { ask: .Read { draft, said: said.clone() } })
+    }
+    rba_sentence(mut s, said)
+}
+
+/// What was read becomes the draft's rule: only the reading of exactly this sentence, for
+/// this draft, with nothing left over and nothing lacking. The sentence, its conditions and
+/// its actions are taken in one step, so the draft never holds one sentence with another's
+/// reading, and a test made of other words goes. Then its account and its review, as for a
+/// rule built a step at a time. Anything else stays on the sentence's step and takes nothing.
+fn rba_take(mut s: Shell, text: str) {
+    if !rule_reads_here(s) || !s.rulebook.draft.described { return }
+    let said = std.text.trim(text)
+    if !rule_reading_whole(s, said) {
+        rba_sentence(mut s, said)
+        return
+    }
+    if s.rulebook.draft.said != said { s.rulebook.trial = RuleTest {} }
+    s.rulebook.draft.when = s.rulebook.reading.found.when.clone()
+    s.rulebook.draft.then = s.rulebook.reading.found.then.clone()
+    s.rulebook.draft.said = move said
+    rba_next(mut s)
+}
+
+/// The step that takes the rule's words, with the draft's own in it, else the sender or the
+/// subject of the conversation in sight, selected so that typing replaces them.
+fn rba_about(mut s: Shell, sender: bool) {
+    if s.rulebook.draft.id == "" || s.rulebook.draft.described { return }
+    if s.rulebook.draft.sender != sender { s.rulebook.draft.value = "" }
+    s.rulebook.draft.sender = sender
+    let words = if s.rulebook.draft.value != "" { s.rulebook.draft.value.clone() }
+        else if sender { rule_seed_sender(s) }
+        else { rule_seed_subject(s) }
+    rba_page(mut s, if sender { RulePage.Sender } else { RulePage.Subject })
+    if words != "" {
+        s.palette.query.set(words)
+        s.palette.query.select(0, words.len())
+        palette_refresh(mut s)
+    }
+}
+
+/// The step the draft still needs, in order: its account, its action, its label; then the
+/// review. What a described draft does is its sentence's: it has no step that chooses it, and
+/// one that holds no reading yet goes back to its sentence.
+fn rba_next(mut s: Shell) {
+    if s.rulebook.draft.id == "" { return }
+    if !rba_has_account(s, s.rulebook.draft.account) {
+        if s.dir.accounts.len() != 1 {
+            rba_page(mut s, .Account)
+            return
+        }
+        s.rulebook.draft.account = s.dir.accounts[0].id.clone()
+    }
+    if s.rulebook.draft.described {
+        if s.rulebook.draft.said == "" {
+            rba_sentence(mut s, "")
+            return
+        }
+        let rest = rule_review_rest(s)
+        rba_page_at(mut s, .Review, rest)
+        return
+    }
+    if s.rulebook.draft.action == "" {
+        rba_page(mut s, .Action)
+        return
+    }
+    if (s.rulebook.draft.action == "label" || s.rulebook.draft.action == "move") && s.rulebook.draft.target == "" {
+        rba_page(mut s, .Label)
+        return
+    }
+    let rest = rule_review_rest(s)
+    rba_page_at(mut s, .Review, rest)
+}
+
+/// What was typed, taken as it is: an address a sender is compared with, or the words a
+/// subject is searched for. Nothing is read into it.
+fn rba_value(mut s: Shell, text: str) {
+    let words = std.text.trim(text)
+    let ok = if s.rulebook.draft.sender { rule_sender_ok(words) } else { rule_subject_ok(words) }
+    if s.rulebook.draft.id == "" || s.rulebook.draft.described || !ok { return }
+    if s.rulebook.draft.value != words { s.rulebook.trial = RuleTest {} }
+    s.rulebook.draft.value = move words
+    rba_next(mut s)
+}
+
+/// A label belongs to one account, and not every account can mark mail done: an action the
+/// new account doesn't have is chosen again.
+fn rba_account(mut s: Shell, id: str) {
+    if s.rulebook.draft.id == "" { return }
+    if !rba_has_account(s, id) {
+        s.say("That account isn’t here anymore.", .Warn, "", .Nothing, 5000)
+        return
+    }
+    if s.rulebook.draft.account != id {
+        let action = s.rulebook.draft.action.clone()
+        if action == "label" || action == "move" || (action == "done" && !rule_can_done(s, id)) {
+            s.rulebook.draft.action = ""
+            s.rulebook.draft.target = ""
+        }
+        s.rulebook.draft.account = id.clone()
+        s.rulebook.trial = RuleTest {}
+    }
+    rba_next(mut s)
+}
+
+fn rba_action(mut s: Shell, tag: str) {
+    if s.rulebook.draft.id == "" || s.rulebook.draft.described || (tag != "done" && tag != "star") { return }
+    if tag == "done" && !rule_can_done(s, s.rulebook.draft.account) {
+        s.say("This account has no Archive folder.", .Warn, "", .Nothing, 6000)
+        return
+    }
+    if s.rulebook.draft.action != tag { s.rulebook.trial = RuleTest {} }
+    s.rulebook.draft.action = tag.clone()
+    s.rulebook.draft.target = ""
+    rba_next(mut s)
+}
+
+/// The label chosen from the menu, found again in the directory: one of the draft's own
+/// account, the only one of its name. A folder account's rule moves mail to it.
+fn rba_label(mut s: Shell, id: str) {
+    if s.rulebook.draft.id == "" || s.rulebook.draft.described { return }
+    let account = s.rulebook.draft.account.clone()
+    let .Some(i) = s.place_of(id) else {
+        s.say("That label isn’t here anymore.", .Warn, "", .Nothing, 5000)
+        return
+    }
+    if !s.dir.places[i].label() || s.dir.places[i].account != account || rule_places(s, account, s.dir.places[i].name) != 1 {
+        s.say("That label can’t be used for this rule.", .Warn, "", .Nothing, 5000)
+        return
+    }
+    let name = s.dir.places[i].name.clone()
+    let action = if s.folder_account(account) { "move" } else { "label" }
+    if s.rulebook.draft.action != action || s.rulebook.draft.target != name { s.rulebook.trial = RuleTest {} }
+    s.rulebook.draft.action = action.clone()
+    s.rulebook.draft.target = move name
+    rba_next(mut s)
+}
+
+/// The draft's test: the rule exactly as it would be kept, turned off. The review stays up
+/// for the answer.
+fn rba_test_draft(mut s: Shell) {
+    let why = rule_draft_problem(s)
+    if why != "" {
+        s.say(why, .Warn, "", .Nothing, 7000)
+        return
+    }
+    let json = rule_json(rule_draft_item(s, false))
+    s.rulebook.trial = RuleTest { state: .Asked, raw: json.clone() }
+    request(mut s, .Rule { ask: .Test { json } })
+    let rest = rule_review_rest(s)
+    rba_page_at(mut s, .Review, rest)
+}
+
+fn rba_keep(mut s: Shell, on: bool) {
+    let why = rba_draft_problem(s, on)
+    if why != "" {
+        s.say(why, .Warn, "", .Nothing, 7000)
+        return
+    }
+    if !rba_begin(mut s) { return }
+    let rule = rule_draft_item(s, on)
+    request(mut s, .Rule { ask: .Check { step: .Keep { rule } } })
+}
+
+fn rba_peek(mut s: Shell, key: Key) {
+    if s.row_of(key) is .Some(i) {
+        red_open_row(mut s, i)
+    } else {
+        s.say("That conversation isn’t in this list.", .Quiet, "", .Nothing, 4000)
+    }
+}
+
+/// Every `RuleGo`. The rules menu never acts through the composer.
+pub fn rule_reduce(mut s: Shell, go: RuleGo) {
+    if s.draft.open { return }
+    match go {
+        .List => rba_list(mut s)
+        .Pick { id } => rba_pick(mut s, id)
+        .Toggle { id, on } => rba_toggle(mut s, id, on)
+        .DeleteAsk { id } => rba_show(mut s, .Delete, id, 0)
+        .Delete { id } => rba_delete(mut s, id)
+        .Test { id } => rba_test(mut s, id)
+        .Apply { id } => rba_apply(mut s, id)
+        .Runs => rba_page(mut s, .Runs)
+        .Undo { seq } => rba_undo(mut s, seq)
+        .New => rba_new(mut s)
+        .About { sender } => rba_about(mut s, sender)
+        .Value { text } => rba_value(mut s, text)
+        .Accounts => rba_page(mut s, .Account)
+        .Account { id } => rba_account(mut s, id)
+        .Actions => rba_page(mut s, .Action)
+        .Action { tag } => rba_action(mut s, tag)
+        .Labels => rba_page(mut s, .Label)
+        .Label { id } => rba_label(mut s, id)
+        .TestDraft => rba_test_draft(mut s)
+        .Keep { on } => rba_keep(mut s, on)
+        .Peek { key } => rba_peek(mut s, key)
+        .Describe => rba_describe(mut s)
+        .Reword { text } => rba_reword(mut s, text)
+        .Read { text } => rba_read(mut s, text)
+        .Take { text } => rba_take(mut s, text)
+        .Import => rule_import_start(mut s)
+        .ImportAccounts => rule_import_accounts(mut s)
+        .ImportAccount { id } => rule_import_account(mut s, id)
+        .ImportToggle { filter } => rule_import_toggle(mut s, filter)
+        .ImportConfirm => rule_import_confirm(mut s)
+        .ImportBack => rule_import_back(mut s)
+        .ImportKeep => rule_import_keep(mut s)
+    }
+}
+
+/// The request as the service's own command. The filter file is read by this process's own
+/// worker and is no command: the host never writes it to a service (host.blood `pump`).
+pub fn rule_command(ask: RuleAsk) -> str {
+    match ask {
+        .List | .Check { .. } => "\"Rules\""
+        .Put { json, .. } => "{\"PutRule\":${json}}"
+        .Delete { id } => "{\"DeleteRule\":${std.json.encode(id)}}"
+        .Test { json } => "{\"DryRunRule\":${json}}"
+        .Run { id, .. } => "{\"RunRule\":${std.json.encode(id)}}"
+        .Undo { seq } => "{\"UndoRuleRun\":${seq}}"
+        .Read { said, .. } => "{\"ReadRule\":${std.json.encode(said)}}"
+        .Filters { .. } => ""
+        .Import { account, json, .. } => "{\"ImportRules\":{\"account\":${std.json.encode(account)},\"rules\":${json}}}"
+    }
+}
+
+/// Whether the service still has the rule exactly as it was shown; says why not.
+fn rba_still(mut s: Shell, seen: RuleItem) -> bool {
+    let .Some(i) = s.rule_of(seen.id) else {
+        rba_stop(mut s, RULE_GONE)
+        return false
+    }
+    if s.rulebook.rules[i].raw != seen.raw {
+        rba_stop(mut s, RULE_CHANGED)
+        return false
+    }
+    true
+}
+
+fn rba_same_terms(a: Vec<RuleTerm>, b: Vec<RuleTerm>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].tag == "" || a[i].tag != b[i].tag || a[i].field != b[i].field || a[i].op != b[i].op || a[i].value != b[i].value {
+            return false
+        }
+    }
+    true
+}
+
+/// A kept rule that is this one already: the same account, conditions and actions.
+fn rba_twin(s: Shell, r: RuleItem) -> Option<u64> {
+    for i in 0..s.rulebook.rules.len() {
+        let kept = s.rulebook.rules[i]
+        if kept.account == r.account && kept.message_only == r.message_only
+            && rba_same_terms(kept.when, r.when) && rba_same_terms(kept.then, r.then) { return .Some(i) }
+    }
+    .None
+}
+
+/// The rules were read again for a change that waited on them: it goes on only against the
+/// rule as it was shown, and only where its account and label are still found.
+fn rba_checked(mut s: Shell, step: RuleStep) {
+    match step {
+        .Keep { rule } => {
+            if s.rule_of(rule.id) is .Some(_) {
+                rba_stop(mut s, "That rule is already here.")
+                return
+            }
+            if rba_twin(s, rule) is .Some(i) {
+                let words = if s.rulebook.rules[i].on { "That rule is already here." } else { "That rule is already here, turned off." }
+                rba_stop(mut s, words)
+                return
+            }
+            let why = rba_unkept(s, rule)
+            if why != "" {
+                rba_stop(mut s, why)
+                return
+            }
+            request(mut s, .Rule { ask: .Put { json: rule_json(rule), id: rule.id.clone(), on: rule.on, revision: rule.revision, made: true } })
+        }
+        .Switch { seen, on } => {
+            if !rba_still(mut s, seen) { return }
+            if on {
+                let why = rule_unready(s, seen)
+                if why != "" {
+                    rba_stop(mut s, why)
+                    return
+                }
+            }
+            if seen.revision >= 9_000_000_000_000_000_000 {
+                rba_stop(mut s, "This rule can’t be changed from here.")
+                return
+            }
+            let revision = seen.revision + 1
+            let .Some(json) = rule_json_set(seen.raw, on, revision) else {
+                rba_stop(mut s, "This rule can’t be changed from here.")
+                return
+            }
+            request(mut s, .Rule { ask: .Put { json, id: seen.id.clone(), on, revision, made: false } })
+        }
+        .Delete { seen } => {
+            if !rba_still(mut s, seen) { return }
+            request(mut s, .Rule { ask: .Delete { id: seen.id.clone() } })
+        }
+        .Run { seen } => {
+            if !rba_still(mut s, seen) { return }
+            let why = rule_unready(s, seen)
+            if why != "" {
+                rba_stop(mut s, why)
+                return
+            }
+            let known: Vec<i64> = []
+            for run in s.rulebook.runs { known.push(run.seq) }
+            request(mut s, .Rule { ask: .Run { id: seen.id.clone(), known } })
+        }
+    }
+}
+
+/// `PutRule` answered. The service keeps nothing for a put older than what it has, and says
+/// so only by what it answers: the rule is read back as it was asked for, or it wasn't kept.
+fn rba_put(mut s: Shell, id: str, on: bool, revision: i64, made: bool) {
+    s.rulebook.busy = false
+    let kept = if s.rule_of(id) is .Some(i) { s.rulebook.rules[i].on == on && s.rulebook.rules[i].revision == revision } else { false }
+    if !kept {
+        s.say(if made { "The rule wasn’t kept. Try again." } else { RULE_CHANGED }, .Bad, "", .Nothing, 7000)
+        return
+    }
+    // Only the draft that was kept goes: one begun since is the person's to finish.
+    if made && s.rulebook.draft.id == id {
+        s.rulebook.draft = RuleDraft {}
+        s.rulebook.trial = RuleTest {}
+        s.rulebook.reading = RuleReading {}
+    }
+    let words = if on { "Rule on" } else if made { "Rule saved, turned off" } else { "Rule off" }
+    s.say(words, .Quiet, "", .Nothing, 4000)
+}
+
+fn rba_deleted(mut s: Shell, id: str) {
+    s.rulebook.busy = false
+    if s.rule_of(id) is .Some(_) {
+        s.say("The rule wasn’t deleted. Try again.", .Bad, "", .Nothing, 7000)
+        return
+    }
+    s.say("Rule deleted", .Quiet, "", .Nothing, 4000)
+}
+
+/// `RunRule` answered: what it did is the runs of this rule that were not listed before it.
+/// One run is the notice's to undo; several are undone from the menu's list of runs.
+fn rba_ran(mut s: Shell, id: str, known: Vec<i64>) {
+    s.rulebook.busy = false
+    s.rulebook.trial = RuleTest {}
+    let runs: u64 = 0
+    let touched: u64 = 0
+    let newest: i64 = 0
+    for run in s.rulebook.runs {
+        if run.rule != id || known.contains(run.seq) { continue }
+        runs += 1
+        touched += std.num.min<u64>(std.num.max<u64>(run.conversations, 1), 1_000_000_000)
+        if run.seq > newest { newest = run.seq }
+    }
+    if runs == 0 {
+        s.say("Nothing changed", .Quiet, "", .Nothing, 4000)
+        return
+    }
+    let words = "Applied to ${rule_count_words(touched)}"
+    if runs == 1 {
+        s.rulebook.last_run = newest
+        s.say(words, .Quiet, "Undo", .RuleUndo, 8000)
+    } else {
+        s.say(words, .Quiet, "", .Nothing, 5000)
+    }
+}
+
+fn rba_undone(mut s: Shell, seq: i64) {
+    s.rulebook.busy = false
+    if s.rulebook.last_run == seq { s.rulebook.last_run = 0 }
+    s.say("Rule run undone", .Quiet, "", .Nothing, 4000)
+}
+
+/// The answer to a rules request. A test answers `RuleMatches`, a sentence read
+/// `RuleReading`, every other `Autopilot`: the rules and their runs as they are now, taken
+/// before the request's own step goes on. A reading is kept only while the reader is still
+/// awaited for that draft and that sentence: one for a sentence since changed, a draft since
+/// left or a menu since closed is dropped, and none opens the menu or moves it to another page.
+/// A filter file read answers `Filters`, and only its own import takes it.
+pub fn rule_answer(mut s: Shell, ask: RuleAsk, tag: str, data: std.json.Value) -> bool {
+    if ask is .Filters { token, .. } {
+        if tag != "Filters" { return false }
+        return rule_import_read(mut s, token, data)
+    }
+    if ask is .Read { draft, said } {
+        if tag != "RuleReading" { return false }
+        let .Some(found) = rule_read_reading(data) else { return false }
+        if rba_reading_asked(s, draft, said) {
+            s.rulebook.reading.state = .Here
+            s.rulebook.reading.found = move found
+        }
+        rba_refresh(mut s)
+        rba_rest(mut s)
+        return true
+    }
+    if ask is .Test { json } {
+        if tag != "RuleMatches" { return false }
+        let .Some(found) = rule_read_matches(data) else { return false }
+        if s.rulebook.trial.state == RuleTestState.Asked && s.rulebook.trial.raw == json {
+            s.rulebook.trial.state = .Here
+            s.rulebook.trial.found = move found
+        }
+        rba_refresh(mut s)
+        return true
+    }
+    if tag != "Autopilot" { return false }
+    let .Some(shelf) = rule_read_shelf(data) else { return false }
+    let RuleShelf { rules, runs } = move shelf
+    s.rulebook.rules = move rules
+    s.rulebook.runs = move runs
+    s.rulebook.loaded = true
+    s.rulebook.loading = false
+    s.rulebook.fault = ""
+    match ask {
+        .List | .Test { .. } | .Read { .. } | .Filters { .. } => ()
+        .Check { step } => rba_checked(mut s, step)
+        .Put { id, on, revision, made, .. } => rba_put(mut s, id, on, revision, made)
+        .Delete { id } => rba_deleted(mut s, id)
+        .Run { id, known } => rba_ran(mut s, id, known)
+        .Undo { seq } => rba_undone(mut s, seq)
+        .Import { ids, token, .. } => rule_import_done(mut s, ids, token)
+    }
+    // An import's review follows the rules kept: one that is here now is not imported twice.
+    rule_import_recheck(mut s)
+    rba_refresh(mut s)
+    true
+}
+
+/// What to say of a new rule the service refused. Every part of it was looked at here but a
+/// reminder's time, which only the store's own clock reads: a rule with one is told that.
+fn rba_refused(s: Shell, id: str) -> str {
+    if s.rulebook.draft.id == id {
+        for t in s.rulebook.draft.then {
+            if t.tag == "remind" { return "“${first_words(t.value, 24)}” isn’t a time ahead." }
+        }
+    }
+    "The service refused this rule."
+}
+
+/// A rules request the service refused. What the menu shows says it there (the list, a
+/// test, a sentence read); a change says it in the notice, in the words this returns ("" for none).
+pub fn rule_failed(mut s: Shell, ask: RuleAsk, err: std.json.Value) -> str {
+    let name = wire_string(err)
+    match ask {
+        .List => {
+            s.rulebook.loading = false
+            s.rulebook.fault = if name == "Invalid" { RULE_NONE } else { fault_words(err) }
+            rba_refresh(mut s)
+            ""
+        }
+        .Test { json } => {
+            if s.rulebook.trial.state == RuleTestState.Asked && s.rulebook.trial.raw == json {
+                s.rulebook.trial.state = .Failed
+                s.rulebook.trial.fault = if name == "Invalid" { "This rule can’t be tested here." } else { fault_words(err) }
+            }
+            rba_refresh(mut s)
+            ""
+        }
+        .Read { draft, said } => {
+            if rba_reading_asked(s, draft, said) {
+                s.rulebook.reading.state = .Failed
+                s.rulebook.reading.fault = if name == "Invalid" || name == "" { "This sentence can’t be read here." } else { fault_words(err) }
+            }
+            rba_refresh(mut s)
+            ""
+        }
+        .Check { .. } => {
+            s.rulebook.busy = false
+            if name == "Invalid" { RULE_NONE } else { fault_words(err) }
+        }
+        .Delete { .. } => {
+            s.rulebook.busy = false
+            fault_words(err)
+        }
+        .Put { id, on, made, .. } => {
+            s.rulebook.busy = false
+            if name != "Invalid" { fault_words(err) }
+            else if made { rba_refused(s, id) }
+            else if on { "The rule couldn’t be turned on. It stays off." }
+            else { "The rule couldn’t be changed." }
+        }
+        .Run { .. } => {
+            s.rulebook.busy = false
+            if name == "Invalid" { "This rule can’t be applied as it is." } else { fault_words(err) }
+        }
+        .Undo { .. } => {
+            s.rulebook.busy = false
+            if name == "Stale" { "That rule run can no longer be undone." }
+            else if name == "Closed" || name == "Offline" { fault_words(err) }
+            else { "Couldn’t undo the rule run. Try again." }
+        }
+        .Filters { token, .. } => rule_import_unread(mut s, token)
+        .Import { token, .. } => rule_import_refused(mut s, token)
+    }
+}

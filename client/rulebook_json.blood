@@ -1,0 +1,187 @@
+/// The service's rules, what they did and what a test found, read from its JSON; and a rule
+/// written back. Each rule and term keeps its own JSON, so a change sends back even the parts
+/// this client doesn't know.
+namespace crypt
+
+fn rbj_term(v: std.json.Value, member: str) -> RuleTerm {
+    let raw = std.json.encode(v)
+    if !(v is .Object { .. }) { return RuleTerm { raw } }
+    let .Str { value: tag } = field(v, member) else { return RuleTerm { raw } }
+    let content = field(v, "value")
+    if content is .Null { return RuleTerm { tag: tag.clone(), raw } }
+    if content is .Str { value } { return RuleTerm { tag: tag.clone(), value: value.clone(), raw } }
+    if !(content is .Object { .. }) { return RuleTerm { raw } }
+    let .Str { value: name } = field(content, "field") else { return RuleTerm { raw } }
+    let .Str { value: check } = field(content, "test") else { return RuleTerm { raw } }
+    let .Str { value } = field(content, "value") else { return RuleTerm { raw } }
+    RuleTerm { tag: tag.clone(), field: name.clone(), op: check.clone(), value: value.clone(), raw }
+}
+
+/// One condition of a rule (`when`), tagged by "is".
+pub fn rule_read_when(v: std.json.Value) -> RuleTerm { rbj_term(v, "is") }
+
+/// One action of a rule or of a run (`then`, `did`), tagged by "do".
+pub fn rule_read_then(v: std.json.Value) -> RuleTerm { rbj_term(v, "do") }
+
+fn rbj_i64(v: std.json.Value, name: str) -> Option<i64> {
+    let .Number { value } = field(v, name) else { return .None }
+    let n = try { std.num.parse_i64(value.text)? } catch { _ => return .None }
+    .Some(n)
+}
+
+fn rbj_u64(v: std.json.Value, name: str) -> Option<u64> {
+    let .Number { value } = field(v, name) else { return .None }
+    let n = try { std.num.parse_u64(value.text)? } catch { _ => return .None }
+    .Some(n)
+}
+
+/// A kept rule. One without its id, its two lists, its switch or its revision is not read.
+pub fn rule_read_item(v: std.json.Value) -> Option<RuleItem> {
+    if !(v is .Object { .. }) { return .None }
+    let id = wire_string(field(v, "id"))
+    if id == "" { return .None }
+    let .List { items: conditions } = field(v, "when") else { return .None }
+    let .List { items: actions } = field(v, "then") else { return .None }
+    let .Bool { value: on } = field(v, "on") else { return .None }
+    let .Some(revision) = rbj_i64(v, "revision") else { return .None }
+    let rule = RuleItem {
+        id, name: wire_string(field(v, "name")), message_only: wire_flag(v, "message_only"),
+        said: wire_string(field(v, "said")), account: wire_string(field(v, "account")),
+        on, revision, changed_ms: rbj_i64(v, "changed_ms") ?? 0, raw: std.json.encode(v)
+    }
+    for i in 0..conditions.len() { rule.when.push(rule_read_when(conditions.get(i))) }
+    for i in 0..actions.len() { rule.then.push(rule_read_then(actions.get(i))) }
+    .Some(move rule)
+}
+
+/// One time a rule acted, by the service's own number for it.
+pub fn rule_read_run(v: std.json.Value) -> Option<RuleRun> {
+    if !(v is .Object { .. }) { return .None }
+    let seq = rbj_i64(v, "seq") ?? 0
+    if seq <= 0 { return .None }
+    let run = RuleRun {
+        seq, rule: wire_string(field(v, "rule")), key: wire_key(field(v, "key")),
+        subject: wire_string(field(v, "subject")), from: wire_string(field(v, "from")),
+        at_ms: rbj_i64(v, "at_ms") ?? 0, undone: wire_flag(v, "undone"), undoable: wire_flag(v, "undoable"),
+        conversations: rbj_u64(v, "conversations") ?? 0
+    }
+    if field(v, "did") is .List { items } {
+        for i in 0..items.len() { run.did.push(rule_read_then(items.get(i))) }
+    }
+    .Some(move run)
+}
+
+/// The whole `Autopilot` answer, in the service's order; an entry that can't be read is left out.
+pub fn rule_read_shelf(data: std.json.Value) -> Option<RuleShelf> {
+    if !(data is .Object { .. }) { return .None }
+    let .List { items: rules } = field(data, "rules") else { return .None }
+    let .List { items: runs } = field(data, "runs") else { return .None }
+    let shelf = RuleShelf {}
+    for i in 0..rules.len() {
+        let .Some(rule) = rule_read_item(rules.get(i)) else { continue }
+        shelf.rules.push(move rule)
+    }
+    for i in 0..runs.len() {
+        let .Some(run) = rule_read_run(runs.get(i)) else { continue }
+        shelf.runs.push(move run)
+    }
+    .Some(move shelf)
+}
+
+/// A `RuleMatches` answer: a dry run's counts and the conversations it names.
+pub fn rule_read_matches(data: std.json.Value) -> Option<RuleMatches> {
+    if !(data is .Object { .. }) { return .None }
+    let .Some(total) = rbj_u64(data, "total") else { return .None }
+    let .Some(scanned) = rbj_u64(data, "scanned") else { return .None }
+    let .List { items } = field(data, "keys") else { return .None }
+    let found = RuleMatches { total, scanned }
+    for i in 0..items.len() {
+        let key = wire_key(items.get(i))
+        if !key.none() { found.keys.push(move key) }
+    }
+    .Some(move found)
+}
+
+/// A `RuleReading` answer. Read none of it unless all three lists are there and every
+/// unread phrase is a nonempty string.
+pub fn rule_read_reading(data: std.json.Value) -> Option<RuleRead> {
+    if !(data is .Object { .. }) { return .None }
+    let .List { items: conditions } = field(data, "when") else { return .None }
+    let .List { items: actions } = field(data, "then") else { return .None }
+    let .List { items: unread } = field(data, "unread") else { return .None }
+    let reading = RuleRead {}
+    for i in 0..conditions.len() { reading.when.push(rule_read_when(conditions.get(i))) }
+    for i in 0..actions.len() { reading.then.push(rule_read_then(actions.get(i))) }
+    for i in 0..unread.len() {
+        let .Str { value } = unread.get(i) else { return .None }
+        if value == "" { return .None }
+        reading.unread.push(value.clone())
+    }
+    .Some(move reading)
+}
+
+/// A header condition: the header named, how it is compared, and the words as typed.
+pub fn rule_when_header(header: str, op: str, value: str) -> RuleTerm {
+    let raw = "{\"is\":\"header\",\"value\":{\"field\":${std.json.encode(header)},\"test\":${std.json.encode(op)},\"value\":${std.json.encode(value)}}}"
+    RuleTerm { tag: "header", field: header.clone(), op: op.clone(), value: value.clone(), raw }
+}
+
+/// An action with no words of its own: "done", "star".
+pub fn rule_then_plain(tag: str) -> RuleTerm {
+    RuleTerm { tag: tag.clone(), raw: "{\"do\":${std.json.encode(tag)}}" }
+}
+
+/// An action that names a label or a folder: "label", "move".
+pub fn rule_then_named(tag: str, name: str) -> RuleTerm {
+    let raw = "{\"do\":${std.json.encode(tag)},\"value\":${std.json.encode(name)}}"
+    RuleTerm { tag: tag.clone(), value: name.clone(), raw }
+}
+
+fn rbj_terms(terms: Vec<RuleTerm>) -> str {
+    let parts: Vec<str> = []
+    for term in terms { parts.push(term.raw.clone()) }
+    let joined = std.text.join(parts, ",")
+    "[${joined}]"
+}
+
+/// A rule made here, written as the service writes one (its members in its order; no name
+/// or `message_only` when there is none).
+pub fn rule_json(r: RuleItem) -> str {
+    let out = "{\"id\":${std.json.encode(r.id)}"
+    if r.name != "" { out.push(",\"name\":${std.json.encode(r.name)}") }
+    if r.message_only { out.push(",\"message_only\":true") }
+    out.push(",\"said\":${std.json.encode(r.said)},\"when\":${rbj_terms(r.when)},\"then\":${rbj_terms(r.then)}")
+    let account = if r.account == "" { "null" } else { std.json.encode(r.account) }
+    out.push(",\"account\":${account},\"on\":${r.on},\"revision\":${r.revision},\"changed_ms\":${r.changed_ms}}")
+    out
+}
+
+/// A kept rule's own JSON with only its switch and its revision replaced: every other member
+/// goes back as it came, in the same order. None when it has not exactly one of each.
+pub fn rule_json_set(raw: str, on: bool, revision: i64) -> Option<str> {
+    let .Object { keys, values } = json_value(raw) else { return .None }
+    let seen_on = false
+    let seen_revision = false
+    let parts: Vec<str> = []
+    for i in 0..keys.len() {
+        if i >= values.len() { return .None }
+        let key = keys.get(i)
+        let text = match key {
+            "on" => {
+                if seen_on { return .None }
+                seen_on = true
+                "$on"
+            }
+            "revision" => {
+                if seen_revision { return .None }
+                seen_revision = true
+                "$revision"
+            }
+            _ => std.json.encode(values.get(i))
+        }
+        parts.push("${std.json.encode(key)}:${text}")
+    }
+    if !seen_on || !seen_revision { return .None }
+    let joined = std.text.join(parts, ",")
+    .Some("{${joined}}")
+}

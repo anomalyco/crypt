@@ -1,0 +1,116 @@
+/// The screening menu's side of the wire: its four commands written as the service's
+/// `Command` reads them (ScreenedSenders, SenderGroups, SenderChoice, Screener), and the
+/// `SenderGroup` lists and the `Screened` answer read into rows. What the service sends is
+/// not trusted to be well made: a row it could not act on is left out.
+namespace crypt
+
+fn screening_choice_json(choice: ScreenChoice) -> str {
+    match choice {
+        .Yes => std.json.encode("yes")
+        .No => std.json.encode("no")
+        .Keep => std.json.encode("keep")
+        .Forget => "null"
+    }
+}
+
+/// The command's JSON. The service's own switch is asked with `on` and nothing else (it
+/// refuses any other key); `account` goes only to a service that keeps the switch by account.
+pub fn screening_command(ask: ScreenAsk) -> str {
+    match ask {
+        .Held { .. } => "\"ScreenedSenders\""
+        .Groups { .. } => "\"SenderGroups\""
+        .Choose { account, sender, choice } => {
+            let id = std.json.encode(account)
+            let address = std.json.encode(sender)
+            "{\"SenderChoice\":{\"account\":${id},\"sender\":${address},\"choice\":${screening_choice_json(choice)}}}"
+        }
+        .Switch { on, account } => {
+            if account == "" { return "{\"Screener\":{\"on\":${on}}}" }
+            "{\"Screener\":{\"on\":${on},\"account\":${std.json.encode(account)}}}"
+        }
+    }
+}
+
+/// Whether `sender` is one the service keeps a choice for: 1 to 320 bytes, none a space or a control.
+pub fn screening_sender_ok(sender: str) -> bool {
+    if sender.len() == 0 || sender.len() > 320 { return false }
+    for i in 0..sender.len() {
+        let b = sender.byte(i)
+        if b <= 32 || b == 127 { return false }
+    }
+    true
+}
+
+/// A name or a subject for one line of the menu: controls become spaces, and it is cut to `max_bytes`.
+fn screening_clean(text: str, max_bytes: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 32 || b == 127 { b = ' ' }
+        out.push_byte(b)
+    }
+    let clean = out.to_str() ?? ""
+    first_words(clean.trim(), max_bytes)
+}
+
+fn screening_conversations(list: std.json.Value) -> u64 {
+    let count: u64 = 0
+    for i in 0..length(list) {
+        if wire_string(wire_at(list, i)) != "" { count += 1 }
+    }
+    count
+}
+
+fn screening_seen(rows: Vec<ScreenSender>, account: str, sender: str) -> bool {
+    for row in rows {
+        if row.account == account && row.sender == sender { return true }
+    }
+    false
+}
+
+/// A list of the wire's `SenderGroup`s as rows, in its order: each (account, sender) once, none
+/// without an address or a conversation, `SCREEN_SENDERS_MAX` at most. What is no list has no rows.
+pub fn screening_senders(list: std.json.Value) -> Vec<ScreenSender> {
+    let rows: Vec<ScreenSender> = []
+    for i in 0..length(list) {
+        let e = wire_at(list, i)
+        let account = word(e, "account")
+        let sender = std.text.ascii_lower_str(word(e, "sender").trim())
+        if account == "" || !screening_sender_ok(sender) { continue }
+        if screening_seen(rows, account, sender) { continue }
+        let count = screening_conversations(field(e, "conversations"))
+        if count == 0 { continue }
+        let name = screening_clean(word(e, "name"), 120)
+        if name == "" { name = sender.clone() }
+        let subject = screening_clean(word(e, "subject"), 200)
+        if subject == "" { subject = "(No subject)" }
+        rows.push(ScreenSender {
+            account, sender, name, count, subject,
+            unread: std.num.min<u64>(wire_num(e, "unread"), count),
+            latest_ms: wire_signed(e, "latest_ms")
+        })
+        if rows.len() == SCREEN_SENDERS_MAX { break }
+    }
+    rows
+}
+
+/// The `Screened` answer: `on` and `senders`, and `accounts` from a service that keeps the
+/// switch by account. None for anything not shaped so.
+pub fn screening_state(data: std.json.Value) -> Option<ScreenState> {
+    if !(data is .Object { .. }) { return .None }
+    let on = false
+    if field(data, "on") is .Bool { value } { on = value } else { return .None }
+    let list = field(data, "senders")
+    if !(list is .List { .. }) { return .None }
+    let accounts = field(data, "accounts")
+    let by_account = accounts is .List { .. }
+    if !by_account && !(accounts is .Null) { return .None }
+    let on_for: Vec<str> = []
+    for i in 0..length(accounts) {
+        let id = wire_string(wire_at(accounts, i))
+        if id == "" || on_for.contains(id) { continue }
+        on_for.push(move id)
+        if on_for.len() == 64 { break }
+    }
+    .Some(ScreenState { on, by_account, on_for, senders: screening_senders(list) })
+}

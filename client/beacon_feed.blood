@@ -1,0 +1,293 @@
+/// The arrivals feed's shapes and a look's pure decisions for beacon.blood: folding a look's
+/// pages, reading how conversations stand, which mail alerts, a banner's id and words, what is
+/// posted and what is taken back. Pure: nothing here asks the service or reaches the system.
+namespace crypt
+
+/// Whether `a` arrived after `b` (`arrived_ms`, then `seq`).
+fn bf_newer(a: BeaconArrival, b: BeaconArrival) -> bool {
+    if a.arrived_ms != b.arrived_ms { return a.arrived_ms > b.arrived_ms }
+    a.seq > b.seq
+}
+
+/// Whether any of `boxes` is an inbox of `account` in `places`.
+fn bf_in_inbox(account: str, boxes: Vec<str>, places: Vec<Place>) -> bool {
+    for p in places {
+        if p.unified || p.role != "inbox" || p.account != account { continue }
+        for box_id in boxes {
+            if box_id == p.id { return true }
+        }
+    }
+    false
+}
+
+/// A subject on one line, or "(No subject)" when empty: at most 240 bytes of it, so a banner
+/// always fits what the system's side takes (mac/beacon.m).
+fn bf_subject(subject: str) -> str {
+    let clean = bf_collapse_ws(subject)
+    if clean == "" { return "(No subject)" }
+    bf_clip(clean, 240)
+}
+
+/// `text` whole when it is at most `max_bytes` long, else cut at a word with "…" after it.
+fn bf_clip(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    let head = first_words(text, max_bytes)
+    "${head}…"
+}
+
+/// `src` with every run of ASCII whitespace collapsed to one space and trimmed.
+fn bf_collapse_ws(src: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let gap = false
+    for i in 0..src.len() {
+        let b = src.byte(i)
+        if std.text.is_ascii_space(b) {
+            if out.len() > 0 { gap = true }
+        } else {
+            if gap {
+                out.push_byte(' ')
+                gap = false
+            }
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn bf_trail_punct(b: u8) -> bool {
+    b == ',' || b == '.' || b == ';' || b == ':' || b == ' '
+}
+
+/// Whether a posted banner for `key` still belongs up.
+fn bf_stays(key: Key, standing: Vec<BeaconStanding>) -> bool {
+    for st in standing {
+        if st.key.same(key) && st.unread && (st.watched || st.inbox) { return true }
+    }
+    false
+}
+
+fn bf_account(accounts: Vec<Account>, id: str) -> Option<u64> {
+    for i in 0..accounts.len() {
+        if accounts[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn bf_standing(standing: Vec<BeaconStanding>, key: Key) -> Option<u64> {
+    for i in 0..standing.len() {
+        if standing[i].key.same(key) { return .Some(i) }
+    }
+    .None
+}
+
+/// `Arrivals` as the service answers `NewMail`: the object under the tag.
+pub fn beacon_page(data: std.json.Value) -> BeaconPage {
+    let raw = field(data, "items")
+    let items: Vec<BeaconArrival> = []
+    for i in 0..std.num.min<u64>(length(raw), 500) {
+        let item = wire_at(raw, i)
+        let seq = wire_signed(item, "seq")
+        let key = wire_key(field(item, "key"))
+        if key.none() || seq <= 0 { continue }
+        let from = std.text.trim(word(item, "from"))
+        if from == "" { from = std.text.trim(word(item, "address")) }
+        items.push(BeaconArrival {
+            seq,
+            key,
+            from,
+            subject: word(item, "subject"),
+            preview: word(item, "preview"),
+            arrived_ms: wire_signed(item, "arrived_ms"),
+            category: word(item, "category"),
+            watched: wire_flag(item, "watched")
+        })
+    }
+    let next: Option<i64> = .None
+    if field(data, "next_after") is .Number { value } {
+        let n = std.num.parse_i64(value.text) ?? 0
+        if n > 0 { next = .Some(n) }
+    }
+    BeaconPage { items, last: wire_signed(data, "last"), next }
+}
+
+/// Folds one page into the look. True while another page is owed: ask again after `h.after`.
+pub fn BeaconHaul.push(mut h: BeaconHaul, page: BeaconPage) -> bool {
+    h.pages += 1
+    if h.last == 0 { h.last = page.last }
+    if h.priming { return false }
+    for a in page.items {
+        if a.seq > h.last { continue }
+        let found = false
+        for i in 0..h.newest.len() {
+            if h.newest[i].key.same(a.key) {
+                if bf_newer(a, h.newest[i]) { h.newest[i] = a.clone() }
+                found = true
+                break
+            }
+        }
+        if !found {
+            h.newest.push(a.clone())
+            while h.newest.len() > BEACON_NEWEST {
+                let worst: u64 = 0
+                for i in 1..h.newest.len() {
+                    if bf_newer(h.newest[worst], h.newest[i]) { worst = i }
+                }
+                let _ = h.newest.remove(worst) ?? BeaconArrival {}
+            }
+        }
+    }
+    if page.next is .Some(n) && n > h.after && n < h.last && h.pages < BEACON_PAGES {
+        h.after = n
+        return true
+    }
+    false
+}
+
+/// The conversations a `Summaries` answer lists (the list under the tag), as they stand.
+pub fn beacon_standing(rows: std.json.Value, places: Vec<Place>) -> Vec<BeaconStanding> {
+    let out: Vec<BeaconStanding> = []
+    for i in 0..length(rows) {
+        let row = wire_at(rows, i)
+        let key = wire_key(field(row, "key"))
+        if key.none() { continue }
+        let boxes = wire_texts(field(row, "mailboxes"))
+        let inbox = bf_in_inbox(key.account, boxes, places)
+        out.push(BeaconStanding {
+            key,
+            unread: wire_flag(field(row, "facts"), "unread"),
+            watched: wire_flag(row, "watched"),
+            inbox
+        })
+    }
+    out
+}
+
+/// The bundles that never alert unless the conversation is watched.
+pub fn alert_bulk(category: str) -> bool {
+    match category {
+        "Promotions" | "Sales" | "Notifications" | "Updates" | "Newsletters" | "Social" => true
+        _ => false
+    }
+}
+
+/// Whether a new unread message alerts.
+pub fn alert_wanted(which: BeaconFor, category: str, watched: bool) -> bool {
+    if watched { return true }
+    match which {
+        .All => !alert_bulk(category)
+        .People => category == "People"
+        .Watched => false
+    }
+}
+
+/// A conversation's banner id: stable and opaque.
+pub fn beacon_id(key: Key) -> str {
+    let raw = "${key.account}\n${key.id}"
+    "crypt.mail.${post.sha256_hex(raw)}"
+}
+
+/// A banner's two lines: the subject, then the message's first words.
+pub fn beacon_body(subject: str, preview: str) -> str {
+    let subj = bf_subject(subject)
+    let clean = bf_collapse_ws(preview)
+    if clean == "" { return subj }
+    let scalars: u64 = 0
+    let head_end = clean.len()
+    let over = false
+    for i in 0..clean.len() {
+        if !ui.utf8_is_cont(clean.byte(i)) {
+            if scalars == 140 {
+                head_end = i
+                over = true
+                break
+            }
+            scalars += 1
+        }
+    }
+    if !over { return "${subj}\n${clean}" }
+    let at = head_end
+    let k = head_end
+    while k > 81 {
+        k -= 1
+        if clean.byte(k) == ' ' {
+            at = k
+            break
+        }
+    }
+    while at > 0 && bf_trail_punct(clean.byte(at - 1)) {
+        at -= 1
+    }
+    let out = std.text.with_capacity(subj.len() + 1 + at + 3)
+    out.push(subj)
+    out.push("\n")
+    out.push(clean[0..at])
+    out.push("…")
+    out
+}
+
+/// Takes off `posted` every banner that should no longer be up, and returns their ids.
+pub fn beacon_retire(mut posted: Vec<BeaconPosted>, standing: Vec<BeaconStanding>) -> Vec<str> {
+    let retired: Vec<str> = []
+    let i: u64 = 0
+    while i < posted.len() {
+        if bf_stays(posted[i].key, standing) {
+            i += 1
+        } else {
+            let old = posted.remove(i) ?? BeaconPosted {}
+            retired.push(old.id)
+        }
+    }
+    retired
+}
+
+/// What one look posts: the newest few, then one summary for the rest.
+pub fn beacon_plan(newest: Vec<BeaconArrival>, standing: Vec<BeaconStanding>, which: BeaconFor, accounts: Vec<Account>) -> Vec<BeaconBanner> {
+    let own: u64 = 0
+    for acc in accounts {
+        if !acc.demo { own += 1 }
+    }
+    let picks: Vec<u64> = []
+    for i in 0..newest.len() {
+        let a = newest[i]
+        let .Some(ai) = bf_account(accounts, a.key.account) else { continue }
+        if accounts[ai].demo { continue }
+        // Mail can be read, filed or deleted after the arrival feed was read.
+        // Only a fresh summary can authorize displaying it outside the app.
+        let .Some(si) = bf_standing(standing, a.key) else { continue }
+        let st = standing[si]
+        if !st.unread || (!st.watched && !st.inbox) { continue }
+        if !alert_wanted(which, a.category, st.watched) { continue }
+        picks.push(i)
+    }
+    picks.sort_by(|i: u64, j: u64| -> Ordering {
+        newest[j].arrived_ms.cmp(newest[i].arrived_ms).then(newest[j].seq.cmp(newest[i].seq))
+    })
+    let banners: Vec<BeaconBanner> = []
+    let take = std.num.min<u64>(picks.len(), BEACON_AT_ONCE)
+    for k in 0..take {
+        let a = newest[picks[k]]
+        let sender = bf_clip(bf_collapse_ws(a.from), 96)
+        if sender == "" { sender = "New mail" }
+        let acc_name = if bf_account(accounts, a.key.account) is .Some(ai) { bf_clip(accounts[ai].name, 64) } else { "" }
+        let title = if own > 1 && acc_name != "" { "${sender} · ${acc_name}" } else { sender }
+        banners.push(BeaconBanner {
+            key: a.key.clone(),
+            id: beacon_id(a.key),
+            title,
+            body: beacon_body(a.subject, a.preview),
+            subject: bf_subject(a.subject)
+        })
+    }
+    if picks.len() > BEACON_AT_ONCE {
+        let more = picks.len() - BEACON_AT_ONCE
+        let body = if more == 1 { "1 more new conversation" } else { "${fmt_count(more)} more new conversations" }
+        banners.push(BeaconBanner {
+            key: Key {},
+            id: BEACON_SUMMARY,
+            title: "Crypt",
+            body,
+            subject: ""
+        })
+    }
+    banners
+}

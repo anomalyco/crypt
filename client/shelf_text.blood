@@ -1,0 +1,132 @@
+/// What Files calls a file, the month heading it stands under, and the words in its band
+/// and rows. Pure words over `ShelfFile` and `Clock`, with
+/// no state and no I/O.
+namespace crypt
+
+/// A file name's trailing extension in capitals when it is two to five ASCII letters or digits
+/// after a stem and holds at least one letter; `none` otherwise.
+fn shelf_ext(name: str, none: str) -> str {
+    let dot = std.text.rfind(name, ".") ?? 0u64
+    if dot == 0 { return none.clone() }
+    let from = dot + 1
+    let len = name.len() - from
+    if len < 2 || len > 5 { return none.clone() }
+    let letter = false
+    for i in from..name.len() {
+        let b = name.byte(i)
+        if std.text.is_ascii_alpha(b) {
+            letter = true
+        } else if !std.text.is_ascii_digit(b) {
+            return none.clone()
+        }
+    }
+    if letter { std.text.upper(name[from..name.len()]) } else { none.clone() }
+}
+
+/// What a file is for a person: a plain kind word ("PDF", "Spreadsheet", "GZ") and the SF
+/// Symbol drawn beside its row.
+pub fn shelf_kind(mime: str, name: str) -> ShelfKind {
+    let m = std.text.ascii_lower_str(mime.trim())
+    if m.starts_with("image/") {
+        return ShelfKind { word: shelf_ext(name, "Image"), glyph: "photo" }
+    }
+    let word = if m == "application/pdf" {
+        "PDF"
+    } else if m == "text/calendar" || m == "application/ics" {
+        "Calendar file"
+    } else if m.starts_with("application/ms-tnef") || m.starts_with("application/vnd.ms-tnef")
+        || name.trim().eq_ignore_ascii_case("winmail.dat") {
+        "Outlook attachment"
+    } else if m == "application/zip" || m == "application/x-zip-compressed" {
+        "ZIP archive"
+    } else if m.contains("wordprocessingml") || m == "application/msword" {
+        "Word document"
+    } else if m.contains("spreadsheetml") || m == "application/vnd.ms-excel" {
+        "Spreadsheet"
+    } else if m.contains("presentationml") || m == "application/vnd.ms-powerpoint" {
+        "Presentation"
+    } else if m.starts_with("audio/") {
+        "Audio"
+    } else if m.starts_with("video/") {
+        "Video"
+    } else {
+        shelf_ext(name, "File")
+    }
+    let glyph = if m.starts_with("text/") || m.contains("pdf") || m.contains("document") {
+        "doc.text"
+    } else {
+        "doc"
+    }
+    ShelfKind { word, glyph }
+}
+
+/// The local month `ms` falls in as `year * 12 + (month - 1)`, so files group under their months.
+pub fn shelf_month(ms: i64, c: Clock) -> i64 {
+    let d = txt_civil(ms, c.offset_s)
+    d.year * 12 + (d.month - 1).to_i64()
+}
+
+/// A month key as its group heading: the month name alone in the clock's local year, or with
+/// its year otherwise ("December 2025").
+pub fn shelf_month_words(month: i64, c: Clock) -> str {
+    let year = txt_div_euclid(month, 12)
+    let m = txt_rem_euclid(month, 12).to_u64() + 1
+    let name = txt_month_long(m)
+    let now_year = txt_civil(txt_clamp_now_ms(c.now_ms), c.offset_s).year
+    if year == now_year { name } else { "$name $year" }
+}
+
+/// Who sent a file: "Me" for one sent from here, else the sender's name, their address, or
+/// "(No sender)".
+pub fn shelf_who(f: ShelfFile) -> str {
+    if f.from_me { return "Me" }
+    let from = f.from.trim()
+    if from.len() > 0 { return from }
+    if f.address.len() > 0 { return f.address.clone() }
+    "(No sender)"
+}
+
+/// A file's row as a screen reader speaks it once: its name, kind, size, sender, full date
+/// when dated, and conversation subject.
+pub fn shelf_said(f: ShelfFile, c: Clock) -> str {
+    let kind = shelf_kind(f.mime, f.name)
+    let said = std.text.with_capacity(160)
+    if f.name.len() > 0 { said.push(f.name) } else { said.push("Attachment") }
+    said.push(", ")
+    said.push(kind.word)
+    said.push(", ")
+    said.push(fmt_size(f.size))
+    said.push(", from ")
+    if f.from_me { said.push("me") } else { said.push(shelf_who(f)) }
+    if f.date_ms != 0 {
+        said.push(", ")
+        said.push(fmt_full_date(f.date_ms, c))
+    }
+    said.push(", in ")
+    if f.subject.len() > 0 { said.push(f.subject) } else { said.push("(No subject)") }
+    said
+}
+
+/// The band's quiet words for where the cursor stands among the files ("3 of 6", "1 of 5,000+");
+/// empty before any file is listed.
+pub fn shelf_count(at: u64, loaded: u64, total: u64, capped: bool) -> str {
+    if loaded == 0 { return "" }
+    let ord = if at >= loaded { loaded } else { at + 1 }
+    let all = std.num.max<u64>(total, loaded)
+    if capped { "${fmt_count(ord)} of ${fmt_count(all)}+" } else { "${fmt_count(ord)} of ${fmt_count(all)}" }
+}
+
+/// The one quiet line an empty listing says: for one conversation, a filter with no hits, or
+/// a mailbox with no files at all.
+pub fn shelf_empty(conversation: bool, asked: str) -> str {
+    if conversation { return "No files in this conversation." }
+    if asked.len() > 0 { return "No files match “${first_words(asked, 60)}”." }
+    "No files."
+}
+
+/// The same line where the listing is one sender's files: a filter with no hits says so as
+/// it always does, and with no filter the line says whose files there are none of.
+pub fn shelf_empty_from(name: str, asked: str) -> str {
+    if asked.len() > 0 { return shelf_empty(false, asked) }
+    "No files from ${name}."
+}

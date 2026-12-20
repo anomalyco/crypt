@@ -1,0 +1,154 @@
+/// Every sentence of the sign-in apps lane (signin_apps.blood), and the rule that says
+/// whether a typed name can be an app's. Pure words and checks over `SignInApp` and the
+/// lane's own types: nothing here changes the model or asks the worker anything.
+namespace crypt
+
+/// Fixed notices and quiet lines of the lane's four menus.
+pub const SIA_GONE: str = "That sign-in app isn’t on the list anymore."
+/// Said while a rename or a removal is still on its way to the worker: the next one waits.
+pub const SIA_WORKING: str = "Crypt is still working on a sign-in app."
+pub const SIA_READING: str = "Reading this window’s sign-in apps…"
+pub const SIA_NONE: str = "No sign-in apps yet. Signing in with Google or Microsoft here lists one."
+pub const SIA_NO_MATCH: str = "No sign-in apps match"
+pub const SIA_NO_ACTION: str = "No actions match"
+pub const SIA_TYPE_NAME: str = "Type the app’s new name."
+
+/// The names in a row's words at most; the banner names them all.
+const SIA_ROW_PEOPLE: u64 = 2
+/// More accounts than one window signs in (setup.blood): the banner's names are never cut.
+const SIA_ALL_PEOPLE: u64 = 64
+
+/// Whose an app is: "Google" or "Microsoft".
+pub fn sia_provider(app: SignInApp) -> str {
+    if app.google { "Google" } else { "Microsoft" }
+}
+
+/// Whose an app is and who may sign in with it, as far as the worker said: a Google client
+/// for one organization alone names that organization where it is known, and a Microsoft
+/// registration its tenant unless it takes any account.
+pub fn sia_whose(app: SignInApp) -> str {
+    if app.google {
+        if !app.internal { return "Google" }
+        if app.domain == "" { return "Google · one organization only" }
+        return "Google · ${app.domain} only"
+    }
+    if app.tenant == "" || app.tenant.eq_ignore_ascii_case("common") { return "Microsoft" }
+    "Microsoft · ${app.tenant}"
+}
+
+/// Accounts as a sentence names them: "Ana", "Ana and Bo", "Ana, Bo and Cy"; past `most` of
+/// them, the first `most` and how many more there are.
+fn sia_people(accounts: Vec<str>, most: u64) -> str {
+    let n = accounts.len()
+    if n == 0 { return "" }
+    let shown = std.num.min<u64>(n, std.num.max<u64>(1, most))
+    let said = std.text.with_capacity(96)
+    for i in 0..shown {
+        if i > 0 { said.push(if i + 1 == n { " and " } else { ", " }) }
+        said.push(accounts[i])
+    }
+    if shown < n { said.push(" and ${fmt_count(n - shown)} more") }
+    said
+}
+
+/// A row's second part: whose the app is, then who signs in with it now.
+pub fn sia_facts(app: SignInApp) -> str {
+    if app.accounts.len() == 0 { return "${sia_whose(app)} · Not used" }
+    "${sia_whose(app)} · Used by ${sia_people(app.accounts, SIA_ROW_PEOPLE)}"
+}
+
+/// The other words a row of the list is found by: what its kind of app is called, whether
+/// it is used, and every account that signs in with it (the row itself names two at most).
+pub fn sia_also(app: SignInApp) -> str {
+    let kind = if app.google { "oauth client project" } else { "app registration tenant" }
+    if app.accounts.len() == 0 { return "${kind} unused" }
+    let people = std.text.join(app.accounts, " ")
+    "${kind} in use ${people}"
+}
+
+/// Under the app on its page: who signs in with it now, and so whether it can be removed.
+pub fn sia_use_words(app: SignInApp) -> str {
+    if app.accounts.len() == 0 { return "Not used: no account here signs in with it now." }
+    "Used by ${sia_people(app.accounts, SIA_ALL_PEOPLE)}. It can be removed once no account signs in with it."
+}
+
+/// Under the app in the name's field: what a name is here, and all it is.
+pub fn sia_name_note(app: SignInApp) -> str {
+    "The name is only what this list calls the app. Nothing changes at ${sia_provider(app)}."
+}
+
+/// Under the app in the question: what removing does, and what it does not.
+pub fn sia_question(app: SignInApp) -> str {
+    "No account signs in with it. Removing only takes it off this list: nothing is revoked or deleted at ${sia_provider(app)}."
+}
+
+/// Why `typed` can't be the new name of app `id`; "" when it can. This is the worker's own
+/// rule (client_book.blood `book_name`, `ClientBook.name_free`), said before it is asked: a
+/// name of 1 to 100 characters with no control character, that no other app of either kind
+/// goes by whatever the case of its letters, and that is no other app's entry id. The
+/// worker has the last word.
+pub fn sia_name_problem(apps: Vec<SignInApp>, id: str, typed: str) -> str {
+    let name = std.text.trim(typed)
+    let current = ""
+    let listed = false
+    for app in apps {
+        if app.id == id {
+            current = app.name.clone()
+            listed = true
+        }
+    }
+    if !listed { return SIA_GONE }
+    if name.len() == 0 || name == current { return SIA_TYPE_NAME }
+    if std.text.char_count(name) > 100 { return "Use a name of 100 characters or fewer." }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b == 127 { return "That can’t be an app’s name." }
+    }
+    for app in apps {
+        if app.id == id { continue }
+        if app.name.eq_ignore_ascii_case(name) { return "Another sign-in app is called “${app.name}” already." }
+        if app.id == name { return "That can’t be an app’s name." }
+    }
+    ""
+}
+
+/// The notice when the worker has renamed an app.
+pub fn sia_renamed_words(from: str, name: str) -> str {
+    "Renamed “${from}” to “${name}”"
+}
+
+/// The notice when the worker has taken an app off its list. It says what did not happen
+/// too: the list is this window's own, and nothing at the provider was touched.
+pub fn sia_removed_words(name: str) -> str {
+    "Removed “${name}” from this list. Nothing changed at Google or Microsoft."
+}
+
+/// Why an app stays on the list: who signs in with it, as the worker just counted.
+pub fn sia_in_use_words(name: str, accounts: Vec<str>) -> str {
+    if accounts.len() == 0 { return "An account signs in with “${name}”, so it wasn’t removed." }
+    if accounts.len() == 1 { return "${accounts[0]} signs in with “${name}”, so it wasn’t removed." }
+    "${sia_people(accounts, SIA_ROW_PEOPLE)} sign in with “${name}”, so it wasn’t removed."
+}
+
+/// Why the list could not be read, for the menu's banner (`sia_failed`): a worker that is
+/// busy or has stopped in the words that always has (`words`, wire.blood `fault_words`),
+/// anything else in the lane's own.
+pub fn sia_list_fault(fault: str, words: str) -> str {
+    if fault == "Busy" || fault == "Full" || fault == "Closed" { return words.clone() }
+    "Couldn’t read this window’s sign-in apps."
+}
+
+/// Why the worker did not rename or remove an app (`sia_failed`). Each says what stands:
+/// but for an answer that never came, nothing was changed.
+pub fn sia_refusal_words(ask: SignInAppsAsk, fault: str) -> str {
+    if fault == "Busy" || fault == "Full" { return "Crypt is busy. Try again in a moment." }
+    // No answer is not a refusal: the change may or may not have been made.
+    if fault == "Closed" || fault == "Offline" { return "No answer came. Open Manage sign-in apps to see how the list stands." }
+    if fault == "Stale" { return "That sign-in app changed or is gone, so nothing was done." }
+    if fault == "Storage" && ask is .Remove { .. } { return "The accounts on this Mac couldn’t be read, so nothing was removed." }
+    if ask is .Rename { name, .. } {
+        if fault == "Invalid" { return "“${name}” can’t be this app’s name. Try another." }
+        return "Couldn’t rename that sign-in app. Try again in a moment."
+    }
+    "Couldn’t remove that sign-in app. Try again in a moment."
+}

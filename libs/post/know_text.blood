@@ -1,0 +1,412 @@
+/// The text rules behind Know (Crypt's `know_text`): a text's words, the words of a question
+/// that carry its answer, and the passage and the sentence of a message that answer it. Plain
+/// text in, plain text out: no store, no model, no I/O. Mail is data here. It is cut, counted
+/// and quoted; nothing in it is run, followed or obeyed.
+namespace post
+
+/// What a question is after, read from its first words (`kt_want`).
+@derive(Copy, Eq)
+pub enum kt_Want {
+    When
+    Where
+    Who
+    HowMuch
+    HowMany
+    YesNo
+    Other
+}
+
+/// A word of a text: its bytes there (`start..end`) and its letters, lowercased.
+pub struct kt_Word {
+    start: u64
+    end: u64
+    text: str
+}
+
+/// Bytes `start..end` of a text: a sentence, or what trimming left.
+@derive(Copy, Eq)
+pub struct kt_Span {
+    start: u64
+    end: u64
+}
+
+/// Code points past ASCII that are neither letters nor numbers, as ranges in order: the
+/// punctuation, symbols, marks and private-use blocks mail meets. Past ASCII, a character in
+/// none of them counts as part of a word. The SDK has no table of Unicode's Alphabetic and
+/// Numeric properties, so these ranges stand for them: no letter or number is in one, and for
+/// Latin, Greek, Cyrillic, Hebrew, Arabic (to U+06FF), CJK and kana everything else assigned
+/// is. The marks and signs of other scripts are an approximation: they count as letters.
+priv const KT_NOT_WORD: [(u32, u32); 106] = [
+    (0x80, 0xA9), (0xAB, 0xB1), (0xB4, 0xB4), (0xB6, 0xB8), (0xBB, 0xBB), (0xBF, 0xBF),
+    (0xD7, 0xD7), (0xF7, 0xF7), (0x2C2, 0x2C5), (0x2D2, 0x2DF), (0x2E5, 0x2EB), (0x2ED, 0x2ED),
+    (0x2EF, 0x344), (0x346, 0x362), (0x375, 0x375), (0x37E, 0x37E), (0x384, 0x385), (0x387, 0x387),
+    (0x3F6, 0x3F6), (0x482, 0x489), (0x55A, 0x55F), (0x589, 0x58F), (0x591, 0x5AF), (0x5BE, 0x5BE),
+    (0x5C0, 0x5C0), (0x5C3, 0x5C3), (0x5C6, 0x5C6), (0x5F3, 0x5F4), (0x600, 0x60F), (0x61B, 0x61F),
+    (0x658, 0x658), (0x66A, 0x66D), (0x6D4, 0x6D4), (0x6DD, 0x6E0), (0x6E9, 0x6EC), (0x6FD, 0x6FE),
+    (0x964, 0x965), (0x970, 0x970), (0xE3F, 0xE3F), (0x2000, 0x206F), (0x207A, 0x207E), (0x208A, 0x208E),
+    (0x20A0, 0x20FF), (0x2100, 0x2101), (0x2103, 0x2106), (0x2108, 0x2109), (0x2114, 0x2114), (0x2116, 0x2118),
+    (0x211E, 0x2123), (0x2125, 0x2125), (0x2127, 0x2127), (0x2129, 0x2129), (0x212E, 0x212E), (0x213A, 0x213B),
+    (0x2140, 0x2144), (0x214A, 0x214D), (0x214F, 0x214F), (0x218A, 0x245F), (0x249C, 0x24B5), (0x2500, 0x2775),
+    (0x2794, 0x2BFF), (0x2E00, 0x2E2E), (0x2E30, 0x2FFF), (0x3000, 0x3004), (0x3008, 0x3020), (0x302A, 0x3030),
+    (0x3036, 0x3037), (0x303D, 0x3040), (0x3099, 0x309C), (0x30A0, 0x30A0), (0x30FB, 0x30FB), (0x3190, 0x3191),
+    (0x3196, 0x319F), (0x31C0, 0x31EF), (0x3200, 0x321F), (0x322A, 0x3247), (0x3250, 0x3250), (0x3260, 0x327F),
+    (0x328A, 0x32B0), (0x32C0, 0x33FF), (0x4DC0, 0x4DFF), (0xA490, 0xA4CF), (0xA700, 0xA716), (0xA720, 0xA721),
+    (0xD800, 0xF8FF), (0xFB29, 0xFB29), (0xFBB2, 0xFBC2), (0xFD3E, 0xFD4F), (0xFDFC, 0xFDFF), (0xFE00, 0xFE6F),
+    (0xFEFF, 0xFEFF), (0xFF00, 0xFF0F), (0xFF1A, 0xFF20), (0xFF3B, 0xFF40), (0xFF5B, 0xFF65), (0xFFE0, 0xFFFF),
+    (0x1D000, 0x1D2BF), (0x1D2D4, 0x1D2DF), (0x1D2F4, 0x1D35F), (0x1D379, 0x1D3FF), (0x1F000, 0x1F0FF), (0x1F10D, 0x1F12F),
+    (0x1F14A, 0x1F14F), (0x1F16A, 0x1F16F), (0x1F18A, 0x1FBEF), (0xE0000, 0x10FFFF)
+]
+
+/// Words that carry no answer: the grammar of a question, its possessives, and the words mail
+/// itself is about.
+priv const KT_STOP: [str; 133] = [
+    "a", "an", "the", "and", "or", "but", "of", "to", "in", "on", "at", "for", "from", "with",
+    "about", "by", "as", "into", "over", "after", "before", "than", "then", "so", "if", "i", "me", "my",
+    "mine", "we", "us", "our", "you", "your", "yours", "he", "him", "his", "she", "her", "hers", "it",
+    "its", "they", "them", "their", "this", "that", "these", "those", "there", "here", "is", "are", "was", "were",
+    "be", "been", "being", "am", "do", "does", "did", "done", "doing", "has", "have", "had", "having", "will",
+    "would", "can", "could", "should", "shall", "may", "might", "must", "what", "when", "where", "who", "whom", "whose",
+    "which", "why", "how", "any", "some", "all", "every", "each", "no", "not", "dont", "don", "t", "s",
+    "get", "got", "tell", "told", "say", "said", "know", "knew", "let", "lets", "mail", "email", "emails", "message",
+    "messages", "thread", "conversation", "inbox", "ever", "again", "please", "just", "still", "also", "yet", "only", "very", "really",
+    "much", "many", "more", "most", "time", "day", "date"
+]
+
+/// Whether `word` is one of `words`: how every table of words here is asked.
+pub fn kt_one_of(words: [str], word: str) -> bool {
+    for w in words {
+        if word == w { return true }
+    }
+    false
+}
+
+/// Whether `c` is a letter or a number (Rust's `char::is_alphanumeric`, see `KT_NOT_WORD`).
+pub fn kt_wordy(c: std.text.Char) -> bool {
+    let code: u32 = c
+    if code < 128 { return std.text.is_ascii_alnum(code.to_u8()) }
+    for range in KT_NOT_WORD {
+        if code < range.0 { return true }
+        if code <= range.1 { return false }
+    }
+    true
+}
+
+/// Whether `c` is a capital: a letter with a lowercase form of its own (Rust's
+/// `char::is_uppercase`, less the letterlike and mathematical capitals, which have none).
+pub fn kt_upper(c: std.text.Char) -> bool {
+    std.text.lower_char(c) != c
+}
+
+/// Whether the character that starts at byte `at` of `s` is a capital. False at the end.
+pub fn kt_capital(s: str, at: u64) -> bool {
+    if at >= s.len() { return false }
+    kt_upper(std.text.decode_char(s, at).c)
+}
+
+/// The words of a text in order: runs of letters and digits, lowercased, with their place.
+pub fn kt_words_of(s: str) -> Vec<kt_Word> {
+    let out: Vec<kt_Word> = []
+    let word: str = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d: std.text.Decoded = std.text.decode_char(s, i)
+        if kt_wordy(d.c) {
+            if word.len() == 0 { start = i }
+            word.push_char(std.text.lower_char(d.c))
+        } else if word.len() > 0 {
+            out.push(kt_Word { start, end: i, text: word.clone() })
+            word.clear()
+        }
+        i += d.len
+    }
+    if word.len() > 0 { out.push(kt_Word { start, end: s.len(), text: word }) }
+    out
+}
+
+/// Bytes `a..b` of `s` without the whitespace at either end (Unicode's White_Space). Both
+/// must be character boundaries, `a` at or before `b`.
+pub fn kt_trim(s: str, a: u64, b: u64) -> kt_Span {
+    let start: u64 = a
+    while start < b {
+        let d: std.text.Decoded = std.text.decode_char(s, start)
+        if !std.text.is_whitespace(d.c) { break }
+        start += d.len
+    }
+    let end: u64 = b
+    while end > start {
+        let before: u64 = std.text.char_start_before(s, end)
+        if !std.text.is_whitespace(std.text.decode_char(s, before).c) { break }
+        end = before
+    }
+    kt_Span { start, end }
+}
+
+/// Bytes `a..b` of `s` as they were written, each run of whitespace one space and none at
+/// either end.
+pub fn kt_written(s: str, a: u64, b: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if b > a { b - a } else { 0 })
+    let gap: bool = false
+    let i: u64 = a
+    while i < b {
+        let d: std.text.Decoded = std.text.decode_char(s, i)
+        i += d.len
+        if std.text.is_whitespace(d.c) {
+            gap = out.len() > 0
+            continue
+        }
+        if gap {
+            out.push_byte(' ')
+            gap = false
+        }
+        let _ = out.push_scalar(d.c)
+    }
+    out.to_str() ?? ""
+}
+
+/// How many characters `kt_written(s, a, b)` holds, without writing it.
+pub fn kt_written_len(s: str, a: u64, b: u64) -> u64 {
+    let n: u64 = 0
+    let gap: bool = false
+    let i: u64 = a
+    while i < b {
+        let d: std.text.Decoded = std.text.decode_char(s, i)
+        i += d.len
+        if std.text.is_whitespace(d.c) {
+            gap = n > 0
+            continue
+        }
+        if gap {
+            n += 1
+            gap = false
+        }
+        n += 1
+    }
+    n
+}
+
+/// `s` cut to at most `max` characters at a word, with "…" where it was cut.
+pub fn kt_cut(s: str, max: u64) -> str {
+    if std.text.char_count(s) <= max { return s.clone() }
+    let keep: u64 = if max > 0 { max - 1 } else { 0 }
+    // `solid` ends the last character that is not whitespace; `cut` is where it stood when
+    // the last whitespace was read: the text before that gap, trimmed.
+    let solid: u64 = 0
+    let cut: u64 = 0
+    let spaced: bool = false
+    let taken: u64 = 0
+    let i: u64 = 0
+    while i < s.len() && taken < keep {
+        let d: std.text.Decoded = std.text.decode_char(s, i)
+        i += d.len
+        taken += 1
+        if std.text.is_whitespace(d.c) {
+            cut = solid
+            spaced = true
+        } else {
+            solid = i
+        }
+    }
+    let end: u64 = if spaced { cut } else { solid }
+    let out: str = s[0..end].clone()
+    out.push("…")
+    out
+}
+
+/// A letter with the accents mail meets folded away (é to e), lowercased.
+priv fn kt_fold(c: std.text.Char) -> std.text.Char {
+    let low: u32 = std.text.lower_char(c)
+    let plain: u8 = match low {
+        0xE0..=0xE5 => 'a'
+        0xE7 => 'c'
+        0xE8..=0xEB => 'e'
+        0xEC..=0xEF => 'i'
+        0xF1 => 'n'
+        0xF2..=0xF6 | 0xF8 => 'o'
+        0xF9..=0xFC => 'u'
+        0xFD | 0xFF => 'y'
+        _ => 0
+    }
+    if plain != 0 { std.text.Char(plain.to_u32()) } else { std.text.Char(low) }
+}
+
+/// A word with every letter folded (`kt_fold`).
+priv fn kt_folded(word: str) -> str {
+    let out: str = std.text.with_capacity(word.len())
+    for c in word.chars() { out.push_char(kt_fold(c)) }
+    out
+}
+
+/// The words of a question that carry its answer: no grammar, no possessive s, no mail words,
+/// each once, at most twelve.
+pub fn kt_content_words(question: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in kt_words_of(question) {
+        if kt_stop(w.text) || out.contains(w.text) { continue }
+        out.push(w.text.clone())
+        if out.len() == 12 { break }
+    }
+    out
+}
+
+/// A word a question's answer never rests on: a stop word, or one character that is no digit.
+priv fn kt_stop(word: str) -> bool {
+    kt_one_of(KT_STOP, word) || (std.text.char_count(word) < 2 && !kt_digits(word))
+}
+
+/// Whether `word` is ASCII digits alone. True for "".
+priv fn kt_digits(word: str) -> bool {
+    for i in 0..word.len() {
+        if !std.text.is_ascii_digit(word.byte(i)) { return false }
+    }
+    true
+}
+
+/// A question's words made ready to look for (`kt_found`): each folded, each once, in order.
+/// At most 64 are kept; a question has twelve.
+pub fn kt_sought(words: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in words {
+        let q: str = kt_folded(w)
+        if q.len() == 0 || out.contains(q) || out.len() == 64 { continue }
+        out.push(q)
+    }
+    out
+}
+
+/// Whether a text's word `have` (folded) is the sought word `want`, a longer form of it (a
+/// word of four letters or more reaches "flights" from "flight"), or it with a plain ending.
+priv fn kt_same_word(want: str, have: str) -> bool {
+    if have == want { return true }
+    if !have.starts_with(want) { return false }
+    if std.text.char_count(want) >= 4 { return true }
+    let rest: str = have[want.len()..have.len()]
+    rest == "s" || rest == "es" || rest == "ed" || rest == "ing"
+}
+
+/// Which of the sought words (`kt_sought`) one word of a text is, as bits: word i is bit i.
+/// Digits match whole only ("4" is not "14").
+priv fn kt_word_bits(word: str, sought: Vec<str>) -> u64 {
+    let have: str = kt_folded(word)
+    let bits: u64 = 0
+    for i in 0..sought.len() {
+        let hit: bool = if kt_digits(sought[i]) { have == sought[i] } else { kt_same_word(sought[i], have) }
+        if hit { bits = bits | (1u64 << i) }
+    }
+    bits
+}
+
+/// Which of the sought words a text carries, as bits: each whole word of it is looked at once.
+pub fn kt_found(text: str, sought: Vec<str>) -> u64 {
+    let bits: u64 = 0
+    for w in kt_words_of(text) { bits = bits | kt_word_bits(w.text, sought) }
+    bits
+}
+
+/// How many of the sought words a text carries, each once.
+pub fn kt_hits(text: str, sought: Vec<str>) -> u64 {
+    kt_found(text, sought).popcount()
+}
+
+/// A message's passage for a question: what was read of it, and whether one of its sentences
+/// has the shape the question asks for (a time, a place, a name, an amount, a count).
+pub struct kt_Passage {
+    text: str
+    shaped: bool
+}
+
+/// The passage of `text` that best answers a question: the sentence, or run of up to three,
+/// that carries the most of the sought words, then has the shape the question asks for, then
+/// is fewer sentences, then comes earlier. At most `max` characters; when every sentence is
+/// longer than that, the best one alone, cut with "…". None when `text` carries none of the
+/// words. Every sentence is read once, however many runs it is part of.
+pub fn kt_best_passage(text: str, sought: Vec<str>, want: kt_Want, max: u64) -> Option<kt_Passage> {
+    let spans: Vec<kt_Span> = kt_sentences(text)
+    if spans.len() == 0 { return .None }
+    let words: Vec<kt_Word> = kt_words_of(text)
+    // For each sentence: the sought words it carries, its length as written, its shape.
+    let found: Vec<u64> = []
+    let sizes: Vec<u64> = []
+    let shapes: Vec<bool> = []
+    let seen: u64 = 0
+    let next: u64 = 0
+    for span in spans {
+        let bits: u64 = 0
+        while next < words.len() && words[next].start < span.end {
+            if words[next].start >= span.start { bits = bits | kt_word_bits(words[next].text, sought) }
+            next += 1
+        }
+        seen = seen | bits
+        found.push(bits)
+        sizes.push(kt_written_len(text, span.start, span.end))
+        shapes.push(kt_shape(text[span.start..span.end], want))
+    }
+    if seen == 0 { return .None }
+    // `top` is twice the words a run carries, and one more for the shape: halves never drift.
+    let first: u64 = 0
+    let count: u64 = 0
+    let top: u64 = 0
+    for i in 0..spans.len() {
+        let bits: u64 = 0
+        let size: u64 = 0
+        let shaped: bool = false
+        let n: u64 = 1
+        while n <= 3 && i + n <= spans.len() {
+            let j: u64 = i + n - 1
+            bits = bits | found[j]
+            // Whitespace alone lies between two sentences: one space as written.
+            size += sizes[j] + (if n > 1 { 1 } else { 0 })
+            if shapes[j] { shaped = true }
+            let halves: u64 = 2 * bits.popcount() + (if shaped { 1 } else { 0 })
+            if size <= max && (count == 0 || halves > top || (halves == top && n < count)) {
+                first = i
+                count = n
+                top = halves
+            }
+            n += 1
+        }
+    }
+    if count == 0 {
+        for i in 0..spans.len() {
+            let halves: u64 = 2 * found[i].popcount() + (if shapes[i] { 1 } else { 0 })
+            if count == 0 || halves > top {
+                first = i
+                count = 1
+                top = halves
+            }
+        }
+    }
+    let passage: str = kt_written(text, spans[first].start, spans[first + count - 1].end)
+    .Some(kt_Passage { text: kt_cut(passage, max), shaped: (top & 1) == 1 })
+}
+
+/// The sentence that answers a question: which passage it is from, and the sentence.
+pub struct kt_Answer {
+    source: u64
+    text: str
+}
+
+/// The one sentence across `passages` that best answers a question: more of the sought words,
+/// then the shape the question asks for, then a sentence right after one that carries a word;
+/// the earlier of any tie. Trimmed, at most 240 characters, cut at a word with "…". None when
+/// no sentence carries a word.
+pub fn kt_answer_sentence(passages: Vec<str>, sought: Vec<str>, want: kt_Want) -> Option<kt_Answer> {
+    let pick: Option<kt_Answer> = .None
+    let top: u64 = 0
+    for p in 0..passages.len() {
+        let before: bool = false
+        for span in kt_sentences(passages[p]) {
+            let sentence: str = passages[p][span.start..span.end]
+            let hits: u64 = kt_hits(sentence, sought)
+            let near: bool = before
+            before = hits > 0
+            if hits == 0 && !near { continue }
+            let halves: u64 = 2 * hits + (if kt_shape(sentence, want) { 3 } else { 0 }) + (if near { 1 } else { 0 })
+            if pick is .None || halves > top {
+                top = halves
+                pick = .Some(kt_Answer { source: p, text: kt_cut(kt_written(passages[p], span.start, span.end), 240) })
+            }
+        }
+    }
+    pick
+}

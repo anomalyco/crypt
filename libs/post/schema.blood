@@ -1,0 +1,653 @@
+/// Blood Crypt's own mail store: one SQLite file with one schema, owned by this package.
+/// Nothing here reads or migrates another program's database (a Crypt profile included): a file
+/// that is not empty and does not carry this store's application id is refused untouched.
+namespace post
+
+/// "BlCr" as SQLite's `application_id`: what marks a file as this store.
+pub const APP_ID: i64 = 1114391410
+/// The schema this build reads and writes (`user_version`). A higher one is a newer build's; a
+/// lower one (from 1) is an older build's, which `init` brings up to this one in one transaction.
+/// 1: local and sample mail. 2: provider accounts (remotes, places, streams, copies), the
+/// delivery journal's columns on `outbox`, write intents, and `messages.refs`.
+pub const SCHEMA_VERSION: i64 = 2
+
+/// Counters and settings. `revision` is the mail revision every list, reader and action names;
+/// the others are id counters (`next_number`).
+priv const DDL_META: str = "CREATE TABLE meta (k TEXT PRIMARY KEY NOT NULL, n INTEGER NOT NULL DEFAULT 0, v TEXT NOT NULL DEFAULT '') WITHOUT ROWID;
+INSERT INTO meta (k, n) VALUES ('revision', 1);"
+
+/// `kind`: 'local' (made by an import), 'synthetic' (the built-in sample; the service's API
+/// names sample accounts so), or a provider account's 'imap' or 'gmail' (it then has a row in
+/// `remotes`, and only such an account ever reaches a server; the Directory says a Gmail
+/// account's kind in the API's word, "google"). `address` is the account's own address, lowercase, '' while
+/// unknown (an import learns it from the account's id when that is an address, else from the
+/// first message filed in Sent). `hue` is its mark's colour in whole degrees. `ordinal` is the
+/// sidebar order.
+priv const DDL_ACCOUNTS: str = "CREATE TABLE accounts (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    address TEXT NOT NULL,
+    hue INTEGER NOT NULL,
+    ordinal INTEGER NOT NULL,
+    created_ms INTEGER NOT NULL
+) WITHOUT ROWID;"
+
+/// A mailbox of one account. `role` is the wire's: inbox, sent, drafts, trash, junk, custom (a
+/// label): placements a command writes; all ("All mail": every message in neither trash nor
+/// junk) and flagged ("Starred"): both derived by `refresh_thread`, never written by a
+/// command. Ids are `<account>:<role>` for the seven system mailboxes and
+/// `<account>:label:<n>` for a label; a label's `name` may nest with '/' ("Projects/Alpha").
+priv const DDL_MAILBOXES: str = "CREATE TABLE mailboxes (
+    id TEXT PRIMARY KEY NOT NULL,
+    account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    UNIQUE (account, name)
+) WITHOUT ROWID;
+CREATE INDEX mailboxes_role ON mailboxes (role, account);"
+
+/// One conversation of one account. `subject` is its title (its first message's subject),
+/// `category` its bundle (People, Receipts, Deliveries, Newsletters, Notifications, Promotions,
+/// Sales, Social) and `basis` the short reason for it. `messages` and `date` (its newest
+/// message) are kept by `refresh_thread`.
+priv const DDL_THREADS: str = "CREATE TABLE threads (
+    account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    category TEXT NOT NULL,
+    basis TEXT NOT NULL,
+    messages INTEGER NOT NULL DEFAULT 0,
+    date INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (account, id)
+) WITHOUT ROWID;"
+
+/// One message. `rid` is also its row in the search index. `sender`/`address` are who it is
+/// from (name as given, address lowercase or ''), `recipients` and `cc` the To and Cc lines as
+/// given ("Ada Vale <ada@example.invalid>, ben@example.invalid"). `preview` is one clean line
+/// of the text. `text` and `html` are the bodies ('' for none). `files` counts its attachments.
+/// `mid` is its Message-ID without angle brackets ('' unknown). Since schema 2: `refs`, its
+/// References chain oldest first as a JSON array of ids without angle brackets ('[]' none), and
+/// the index `messages_mid` (account, mid): how a provider copy and a reply find a message by
+/// its Message-ID. `id` is
+/// what a client names it by: an import's own id, a provider message's first key, or
+/// `out:<n>` for the copy filed in Sent when outbox entry n was accepted without a provider id.
+priv const DDL_MESSAGES: str = "CREATE TABLE messages (
+    rid INTEGER PRIMARY KEY,
+    account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
+    thread TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    address TEXT NOT NULL,
+    recipients TEXT NOT NULL,
+    cc TEXT NOT NULL DEFAULT '',
+    subject TEXT NOT NULL,
+    date INTEGER NOT NULL,
+    preview TEXT NOT NULL,
+    text TEXT NOT NULL,
+    html TEXT NOT NULL,
+    unread INTEGER NOT NULL CHECK (unread IN (0, 1)),
+    starred INTEGER NOT NULL DEFAULT 0 CHECK (starred IN (0, 1)),
+    from_me INTEGER NOT NULL DEFAULT 0 CHECK (from_me IN (0, 1)),
+    files INTEGER NOT NULL DEFAULT 0,
+    mid TEXT NOT NULL DEFAULT '',
+    size INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (account, id)
+);
+CREATE INDEX messages_thread ON messages (account, thread, date, rid);"
+
+/// Which mailboxes a message is in. Rows for an account's all and flagged mailboxes are derived.
+/// Trash and Spam are over every other mailbox: a message in one keeps its other placements (a
+/// label, Sent) so they come back with it, but is shown only there. `shown` is the placements
+/// a list, a search or an action may see; every scope reads it, never `placements` itself.
+priv const DDL_PLACEMENTS: str = "CREATE TABLE placements (
+    rid INTEGER NOT NULL REFERENCES messages(rid) ON DELETE CASCADE,
+    mailbox TEXT NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    PRIMARY KEY (rid, mailbox)
+) WITHOUT ROWID;
+CREATE INDEX placements_mailbox ON placements (mailbox, rid);
+CREATE VIEW shown AS SELECT p.rid AS rid, p.mailbox AS mailbox FROM placements p JOIN mailboxes b ON b.id = p.mailbox
+    WHERE b.role IN ('trash', 'junk') OR NOT EXISTS (
+        SELECT 1 FROM placements q JOIN mailboxes c ON c.id = q.mailbox WHERE q.rid = p.rid AND c.role IN ('trash', 'junk'));"
+
+/// A message's files. `part` is what `Attachment` and `FileInfo.id` name: "1", "2", … in the
+/// order they came. `data` is the decoded bytes.
+priv const DDL_ATTACHMENTS: str = "CREATE TABLE attachments (
+    rid INTEGER NOT NULL REFERENCES messages(rid) ON DELETE CASCADE,
+    part TEXT NOT NULL,
+    name TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    PRIMARY KEY (rid, part)
+) WITHOUT ROWID;"
+
+/// One row per (mailbox, conversation) with at least one message shown there (`shown`): what a
+/// list shows and counts. The inbox is ordered by the whole conversation's last activity
+/// or a later reminder. The counts and `newest` still describe only mail shown in that
+/// mailbox. Rebuilt by `refresh_thread`.
+priv const DDL_SLOTS: str = "CREATE TABLE slots (
+    mailbox TEXT NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    account TEXT NOT NULL,
+    thread TEXT NOT NULL,
+    date INTEGER NOT NULL,
+    newest INTEGER NOT NULL,
+    messages INTEGER NOT NULL,
+    unread INTEGER NOT NULL,
+    starred INTEGER NOT NULL,
+    files INTEGER NOT NULL,
+    PRIMARY KEY (mailbox, account, thread)
+) WITHOUT ROWID;
+CREATE INDEX slots_order ON slots (mailbox, date DESC, account, thread);
+CREATE INDEX slots_thread ON slots (account, thread);"
+
+/// The search index: one row per message, `rowid` = `messages.rid`. `sender` holds the name
+/// and address, `files` the attachment names.
+priv const DDL_SEARCH: str = "CREATE VIRTUAL TABLE search USING fts5(subject, sender, recipients, body, files, tokenize = 'unicode61 remove_diacritics 2');"
+
+/// The people in the mail, for completion. `address` is lowercase. `written` counts messages
+/// the person sent to them, `last_written_ms` the newest of those.
+priv const DDL_PEOPLE: str = "CREATE TABLE people (
+    address TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    seen INTEGER NOT NULL DEFAULT 0,
+    written INTEGER NOT NULL DEFAULT 0,
+    last_seen_ms INTEGER NOT NULL DEFAULT 0,
+    last_written_ms INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;"
+
+/// New mail in append order (`NewMail`). The index is for removing an account: without it
+/// every message deleted would scan this table for its row.
+priv const DDL_ARRIVALS: str = "CREATE TABLE arrivals (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    rid INTEGER NOT NULL REFERENCES messages(rid) ON DELETE CASCADE,
+    arrived_ms INTEGER NOT NULL
+);
+CREATE INDEX arrivals_rid ON arrivals (rid);"
+
+/// What a command did, so it can be undone exactly. `id` is the op a command answers
+/// (`Action`, `Bulk.op`, `Opened.undo`, `Label.undo`). `kind`: 'mail' (SubmitMail and its bulk
+/// forms), 'local' (Open, Act) or 'label' (CreateLabel, RenameLabel, DeleteLabel). `verb`:
+/// read, unread, star, unstar, archive, trash, spam, notspam, label, unlabel, move, create,
+/// rename, delete. `dest` is the mailbox a label, unlabel or move names, `scope` the list it
+/// was asked in, `conversations` how many it changed. `undone` is 1 once an undo took it back
+/// (at `undone_ms`): an op is undone at most once.
+priv const DDL_OPS: str = "CREATE TABLE ops (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    verb TEXT NOT NULL,
+    dest TEXT NOT NULL DEFAULT '',
+    scope TEXT NOT NULL DEFAULT '',
+    at_ms INTEGER NOT NULL,
+    conversations INTEGER NOT NULL DEFAULT 0,
+    undone INTEGER NOT NULL DEFAULT 0 CHECK (undone IN (0, 1)),
+    undone_ms INTEGER
+);"
+
+/// One row per message an op changed, with its state before and after. `boxes_*` are the
+/// message's written placements (never all or flagged): mailbox ids sorted and joined by
+/// '\n'. An undo restores `*_before` only where the message is still as `*_after`.
+/// `outcome`: 'done', or after an undo 'undone', 'changed' (left: no longer as the op left
+/// it) or 'gone'.
+priv const DDL_OP_ITEMS: str = "CREATE TABLE op_items (
+    op INTEGER NOT NULL REFERENCES ops(id) ON DELETE CASCADE,
+    rid INTEGER NOT NULL,
+    account TEXT NOT NULL,
+    thread TEXT NOT NULL,
+    message TEXT NOT NULL,
+    unread_before INTEGER NOT NULL,
+    unread_after INTEGER NOT NULL,
+    starred_before INTEGER NOT NULL,
+    starred_after INTEGER NOT NULL,
+    boxes_before TEXT NOT NULL,
+    boxes_after TEXT NOT NULL,
+    outcome TEXT NOT NULL DEFAULT 'done',
+    PRIMARY KEY (op, rid)
+) WITHOUT ROWID;
+CREATE INDEX op_items_thread ON op_items (account, thread);"
+
+/// A label op's labels: the name before and after ('' where the label did not exist), in the
+/// order made, and for a deleted label the messages it was on.
+priv const DDL_OP_LABELS: str = "CREATE TABLE op_labels (
+    op INTEGER NOT NULL REFERENCES ops(id) ON DELETE CASCADE,
+    mailbox TEXT NOT NULL,
+    account TEXT NOT NULL,
+    name_before TEXT NOT NULL,
+    name_after TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    PRIMARY KEY (op, mailbox)
+) WITHOUT ROWID;
+CREATE TABLE op_label_members (
+    op INTEGER NOT NULL REFERENCES ops(id) ON DELETE CASCADE,
+    mailbox TEXT NOT NULL,
+    rid INTEGER NOT NULL,
+    PRIMARY KEY (op, mailbox, rid)
+) WITHOUT ROWID;"
+
+/// A draft the person is writing. `recipients`, `cc`, `bcc` and `refs` are JSON arrays of
+/// strings. `sender` is the From address (NULL: the account's default). `thread` and `parent`
+/// are the conversation and message a reply or forward answers. `state`: 'open', 'discarded'
+/// (kept for UndoDiscardDraft) or 'sending' (frozen in the outbox: nothing may change it or its
+/// files until the send is taken back, refused or accepted; accepted, the row is deleted).
+priv const DDL_DRAFTS: str = "CREATE TABLE drafts (
+    id TEXT PRIMARY KEY NOT NULL,
+    account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL,
+    mode TEXT NOT NULL,
+    sender TEXT,
+    recipients TEXT NOT NULL DEFAULT '[]',
+    cc TEXT NOT NULL DEFAULT '[]',
+    bcc TEXT NOT NULL DEFAULT '[]',
+    receipt INTEGER NOT NULL DEFAULT 0,
+    subject TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    quote TEXT NOT NULL DEFAULT '',
+    thread TEXT,
+    parent TEXT,
+    refs TEXT NOT NULL DEFAULT '[]',
+    state TEXT NOT NULL DEFAULT 'open',
+    saved_ms INTEGER NOT NULL,
+    discarded_ms INTEGER
+) WITHOUT ROWID;
+CREATE INDEX drafts_account ON drafts (account, state, saved_ms);"
+
+/// A draft's files, in the person's order. `data` is the store's own copy, `sha256` its hex
+/// digest. `source_message`/`source_part` name the message file a forward took it from.
+priv const DDL_DRAFT_FILES: str = "CREATE TABLE draft_files (
+    draft TEXT NOT NULL REFERENCES drafts(id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    taken_ms INTEGER NOT NULL,
+    source_message TEXT,
+    source_part TEXT,
+    data BLOB NOT NULL,
+    PRIMARY KEY (draft, id)
+) WITHOUT ROWID;"
+
+/// Mail on its way out: the delivery journal. `frozen` is the draft as sent, in the wire's Draft
+/// shape; `mid` its Message-ID, the same on every try. `state`:
+///   'held'        the undo window until `due_ms`, or waiting to be tried again at `due_ms`
+///                 (`waiting` then says why: offline, signIn, serverRefusing, rateLimited,
+///                 unavailable, other; '' for a first hold)
+///   'scheduled'   send later, at `due_ms` (= `scheduled_ms`)
+///   'submitting'  a transport worker claimed it (try number `attempt`, at `claimed_ms`) and may
+///                 be handing it over right now: written before anything leaves
+///   'uncertain'   some of it may have left and no answer was read (or the app stopped while it
+///                 was 'submitting'): never sent again unasked
+///   'unconfirmed' a look at the provider did not find it: the person decides (RetrySend)
+///   'accepted'    the provider took it; its copy is filed in Sent (`filed` is that message's id)
+///   'rejected'    refused (`failure`: the wire's SendFailure as JSON) with nothing sent and the
+///                 draft open again, except a send found already sent from another device
+///                 (`failure` SentElsewhere: the draft is gone, never put back); only a
+///                 MaybeSentElsewhere refusal can be requeued, by SendAnyway
+///   'canceled'    taken back by the person; the draft is open again, or discarded
+/// Only a person's commands make and cancel a send (held, scheduled, canceled, and back to held
+/// from uncertain or unconfirmed); only the typed delivery API (`delivery_claim`,
+/// `delivery_settle`) makes the rest. Since schema 2: `attempt` (tries claimed so far),
+/// `claimed_ms`, `date_ms` (the Date written on it: fixed at the first claim, whole seconds),
+/// `name` (the From name written on it: the account owner's at the first claim), `waiting`, `failure`, `remote` (the provider's own id for the accepted message, NULL when it
+/// gave none), `filing` ('none'; accepted: 'pending' until the provider's own copy is seen,
+/// then 'confirmed'), `filed`, `settled_ms` (when it was accepted or rejected); `released_ms`
+/// is when a scheduled send was first claimed.
+priv const DDL_OUTBOX: str = "CREATE TABLE outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    draft TEXT NOT NULL,
+    frozen TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    state TEXT NOT NULL,
+    due_ms INTEGER NOT NULL,
+    scheduled_ms INTEGER,
+    released_ms INTEGER,
+    mid TEXT NOT NULL UNIQUE,
+    conversation TEXT,
+    reply INTEGER NOT NULL DEFAULT 0,
+    created_ms INTEGER NOT NULL
+);
+CREATE INDEX outbox_account ON outbox (account, state, due_ms);"
+
+/// Schema 2, columns: what the delivery journal and provider mail add to tables schema 1 made.
+priv const DDL_V2_COLUMNS: str = "ALTER TABLE messages ADD COLUMN refs TEXT NOT NULL DEFAULT '[]';
+CREATE INDEX messages_mid ON messages (account, mid);
+ALTER TABLE outbox ADD COLUMN attempt INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE outbox ADD COLUMN claimed_ms INTEGER;
+ALTER TABLE outbox ADD COLUMN date_ms INTEGER;
+ALTER TABLE outbox ADD COLUMN name TEXT;
+ALTER TABLE outbox ADD COLUMN waiting TEXT NOT NULL DEFAULT '';
+ALTER TABLE outbox ADD COLUMN failure TEXT;
+ALTER TABLE outbox ADD COLUMN remote TEXT;
+ALTER TABLE outbox ADD COLUMN filing TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE outbox ADD COLUMN filed TEXT;
+ALTER TABLE outbox ADD COLUMN settled_ms INTEGER;"
+
+/// A provider account's registration: which provider, whether it may be used, and where its
+/// servers are. Never how to sign in: no password, token or secret is kept in this store. An
+/// account without a row here is local or sample mail and never reaches a server. `enabled` 0
+/// switches every transport path off (no claim of a send or a change, no pull applied) and
+/// leaves the mail as it is. `*_security`: 'tls' (from the first byte) or 'starttls'. A Gmail
+/// account keeps the endpoint columns empty.
+priv const DDL_REMOTES: str = "CREATE TABLE remotes (
+    account TEXT PRIMARY KEY NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL CHECK (provider IN ('imap', 'gmail')),
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    imap_host TEXT NOT NULL DEFAULT '',
+    imap_port INTEGER NOT NULL DEFAULT 0,
+    imap_security TEXT NOT NULL DEFAULT 'tls',
+    imap_user TEXT NOT NULL DEFAULT '',
+    smtp_host TEXT NOT NULL DEFAULT '',
+    smtp_port INTEGER NOT NULL DEFAULT 0,
+    smtp_security TEXT NOT NULL DEFAULT 'tls',
+    smtp_user TEXT NOT NULL DEFAULT '',
+    registered_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL
+) WITHOUT ROWID;"
+
+/// Where a provider account's mail lives at the provider: an IMAP mailbox or a Gmail label.
+/// `key` is the transport's own name for it (IMAP: the first part of each of its message keys;
+/// Gmail: the label ID), `remote` the name the server knows it by. `role`: inbox, sent, drafts,
+/// trash, junk, archive (mail held outside every mailbox: IMAP's Archive or All Mail) or custom
+/// (a folder or label of the person's). `mailbox` is the local mailbox its mail is filed in:
+/// `<account>:<role>` for the five system roles, a label mailbox for custom, NULL for archive
+/// (and for a custom place whose label was deleted here).
+priv const DDL_PLACES: str = "CREATE TABLE places (
+    account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    key TEXT NOT NULL CHECK (key <> ''),
+    remote TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('inbox', 'sent', 'drafts', 'trash', 'junk', 'archive', 'custom')),
+    mailbox TEXT REFERENCES mailboxes(id) ON DELETE SET NULL,
+    PRIMARY KEY (account, key)
+) WITHOUT ROWID;
+CREATE INDEX places_mailbox ON places (mailbox);"
+
+/// One row per thing that is pulled: an IMAP mailbox (`place` is its `places.key`) or a Gmail
+/// account's change log (`place` ''). `validity` is the IMAP UIDVALIDITY its copies belong to
+/// (0 for Gmail and before the first pull). `checkpoint` is the durable progress the last
+/// complete pull ended with ('' before one); `cursor` where an unfinished pull goes on ('' none).
+/// Both are written only in the transaction that applied the changes they stand for. `epoch`
+/// counts listings from nothing: every copy named since the listing began carries it, and while
+/// `resetting` is 1 the copies of an older epoch are still held; the batch that completes the
+/// pull removes them. `synced_ms` is when a pull last completed.
+priv const DDL_STREAMS: str = "CREATE TABLE streams (
+    account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    place TEXT NOT NULL,
+    validity INTEGER NOT NULL DEFAULT 0,
+    checkpoint TEXT NOT NULL DEFAULT '',
+    cursor TEXT NOT NULL DEFAULT '',
+    epoch INTEGER NOT NULL DEFAULT 0,
+    resetting INTEGER NOT NULL DEFAULT 0 CHECK (resetting IN (0, 1)),
+    synced_ms INTEGER,
+    PRIMARY KEY (account, place)
+) WITHOUT ROWID;"
+
+/// One row per copy of a message a provider holds. `key` is the provider's own key for the
+/// copy (IMAP: "<place key>:<UIDVALIDITY>:<UID>"; Gmail: the message ID): private to the
+/// transport, never a name a client must know. `cid` names the copy for as long as it lives,
+/// whatever its key becomes (a move gives it a new one), and is never given to another copy
+/// afterwards: an intent that names a copy that is gone can never reach a newer one. `rid` is the message it is a copy of:
+/// one message may have several (one per IMAP mailbox it is in). `place` is the stream it
+/// belongs to (`streams.place`: the IMAP mailbox's place key, '' for Gmail) and `uid` its IMAP
+/// UID (0 for Gmail). `epoch` is the stream's epoch when it was last named. `unread`, `starred`
+/// and `labels` (Gmail: the place keys of the labels it carries, a JSON array; '[]' for IMAP)
+/// are what the provider last said, never what a pending change wants: `restate` makes a
+/// message what its copies say.
+priv const DDL_COPIES: str = "CREATE TABLE copies (
+    cid INTEGER PRIMARY KEY AUTOINCREMENT,
+    account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    key TEXT NOT NULL CHECK (key <> ''),
+    rid INTEGER NOT NULL REFERENCES messages(rid) ON DELETE CASCADE,
+    place TEXT NOT NULL DEFAULT '',
+    uid INTEGER NOT NULL DEFAULT 0,
+    epoch INTEGER NOT NULL DEFAULT 0,
+    unread INTEGER NOT NULL DEFAULT 0 CHECK (unread IN (0, 1)),
+    starred INTEGER NOT NULL DEFAULT 0 CHECK (starred IN (0, 1)),
+    labels TEXT NOT NULL DEFAULT '[]',
+    UNIQUE (account, key)
+);
+CREATE INDEX copies_rid ON copies (rid);
+CREATE INDEX copies_place ON copies (account, place, uid);"
+
+/// A change the provider still has to make to one copy, written in the transaction of the mail
+/// action (or its undo) that wants it. `op` is that action (`ops.id`), `rid` the message, `cid`
+/// the copy (`copies.cid`; the copy may be gone by the time it is claimed). `undo` is 1 for a
+/// change that takes `inverse` (another intent) back. `verb`: read, unread, star, unstar,
+/// archive (Gmail: remove `dest`, Inbox if empty), inbox (Gmail: add label `dest`),
+/// trash, restore (Gmail: out of the trash), move (IMAP: to the place `dest`).
+/// `origin` is the place the copy was in when the intent was made: a move's way back.
+/// `state`: 'queued' (waiting its turn), 'sending' (a worker claimed it, try `attempt`, and may
+/// be writing it now), 'uncertain' (the write may or may not have happened: never repeated
+/// unasked), 'done', 'conflict', 'gone', 'denied' (the provider's answer) or 'canceled' (undone
+/// before it was claimed). Queued, sending and uncertain are unresolved: while a message has an
+/// unresolved intent, what a pull says about it does not replace what the person did here.
+priv const DDL_INTENTS: str = "CREATE TABLE intents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    op INTEGER NOT NULL REFERENCES ops(id) ON DELETE CASCADE,
+    rid INTEGER NOT NULL,
+    account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    cid INTEGER NOT NULL,
+    undo INTEGER NOT NULL DEFAULT 0 CHECK (undo IN (0, 1)),
+    inverse INTEGER,
+    verb TEXT NOT NULL CHECK (verb IN ('read', 'unread', 'star', 'unstar', 'archive', 'inbox', 'trash', 'restore', 'move')),
+    dest TEXT NOT NULL DEFAULT '',
+    origin TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'queued' CHECK (state IN ('queued', 'sending', 'uncertain', 'done', 'conflict', 'gone', 'denied', 'canceled')),
+    attempt INTEGER NOT NULL DEFAULT 0,
+    created_ms INTEGER NOT NULL,
+    claimed_ms INTEGER,
+    settled_ms INTEGER
+);
+CREATE INDEX intents_queue ON intents (account, state, id);
+CREATE INDEX intents_rid ON intents (rid, state);
+CREATE INDEX intents_cid ON intents (cid, state);
+CREATE INDEX intents_op ON intents (op);"
+
+priv fn schema_refusal(primary: u32, move message: str) -> sqlite.SqliteError {
+    sqlite.SqliteError { kind: sqlite.ErrorKind.Sql { primary }, extended: primary, offset: .None, message }
+}
+
+/// Schema 1 as its build made it, application id included. A new store is made at 1 and
+/// brought up by the same steps an older file takes, so both arrive at one schema.
+priv fn create_v1(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec(DDL_META)?
+    db.exec(DDL_ACCOUNTS)?
+    db.exec(DDL_MAILBOXES)?
+    db.exec(DDL_THREADS)?
+    db.exec(DDL_MESSAGES)?
+    db.exec(DDL_PLACEMENTS)?
+    db.exec(DDL_ATTACHMENTS)?
+    db.exec(DDL_SLOTS)?
+    db.exec(DDL_SEARCH)?
+    db.exec(DDL_PEOPLE)?
+    db.exec(DDL_ARRIVALS)?
+    db.exec(DDL_OPS)?
+    db.exec(DDL_OP_ITEMS)?
+    db.exec(DDL_OP_LABELS)?
+    db.exec(DDL_DRAFTS)?
+    db.exec(DDL_DRAFT_FILES)?
+    db.exec(DDL_OUTBOX)?
+    db.exec("PRAGMA application_id = 1114391410")?
+    db.exec("PRAGMA user_version = 1")?
+}
+
+/// Schema 1 to 2. Nothing a schema 1 store holds is rewritten: columns are added with defaults
+/// and the new tables start empty.
+priv fn upgrade_to_2(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec(DDL_V2_COLUMNS)?
+    db.exec(DDL_REMOTES)?
+    db.exec(DDL_PLACES)?
+    db.exec(DDL_STREAMS)?
+    db.exec(DDL_COPIES)?
+    db.exec(DDL_INTENTS)?
+    db.exec("PRAGMA user_version = 2")?
+}
+
+/// What the database says it is: its application id, its schema and how many objects it holds.
+@derive(Copy)
+priv struct schema_Marks {
+    app: i64
+    version: i64
+    objects: i64
+}
+
+priv fn schema_marks(mut db: sqlite.Db) -> schema_Marks needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT a.application_id, v.user_version, (SELECT count(*) FROM sqlite_master) FROM pragma_application_id a, pragma_user_version v")?
+    defer { let _ = try st.close() }
+    if !st.step()? { return schema_Marks { app: 0, version: 0, objects: 0 } }
+    schema_Marks { app: st.int(0)?, version: st.int(1)?, objects: st.int(2)? }
+}
+
+priv fn schema_check(marks: schema_Marks) fails { sqlite.SqliteError } {
+    if marks.app != APP_ID { fail schema_refusal(26, "this database is not a Crypt mail store") }
+    if marks.version > SCHEMA_VERSION { fail schema_refusal(17, "this mail store was written by a newer Crypt") }
+    if marks.version < 1 { fail schema_refusal(26, "this mail store has no schema this build can read") }
+}
+
+/// Refuses a database that is not this store: one that holds anything else (SQLITE_NOTADB,
+/// 26) and one a newer build wrote (SQLITE_SCHEMA, 17). A store an older build wrote passes:
+/// `init` brings it up to this schema. Reads only, so it may be asked of a read-only connection
+/// before the file is opened for writing; no other program's database is ever touched.
+pub fn require_store(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    schema_check(schema_marks(mut db)?)?
+}
+
+/// `require_store`, and the store is at this build's schema: what every reader and writer of
+/// the tables asks first. A store an older build wrote that `init` has not opened yet is
+/// refused (SQLITE_SCHEMA, 17) before anything is read.
+pub fn require_current(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let marks: schema_Marks = schema_marks(mut db)?
+    schema_check(marks)?
+    if marks.version != SCHEMA_VERSION { fail schema_refusal(17, "this mail store is at an older schema: open it with init first") }
+}
+
+/// The steps from the schema the file is at to this build's, read again inside the write
+/// transaction: another connection may have made or upgraded the store while this one waited.
+priv fn schema_bring_up(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let marks: schema_Marks = schema_marks(mut db)?
+    let version: i64 = marks.version
+    if marks.app == 0 && marks.version == 0 && marks.objects == 0 {
+        create_v1(mut db)?
+        version = 1
+    } else {
+        schema_check(marks)?
+    }
+    if version == 1 { upgrade_to_2(mut db)? }
+}
+
+/// Makes an empty database this store, brings a store an older build wrote up to this schema,
+/// or checks that an existing one is current; the features that keep tables of their own
+/// beside the mail schema then make sure theirs are there. Idempotent: call it on every launch.
+/// Refuses, changing nothing, a database that holds anything else and one a newer build wrote.
+pub fn init(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    open_mail_schema(mut db)?
+    init_organizer(mut db)?
+    init_originals(mut db)?
+    init_identities(mut db)?
+    init_detail(mut db)?
+    init_unreadable(mut db)?
+    init_transfer_options(mut db)?
+    init_filing(mut db)?
+    org_init(mut db)?
+    init_activity(mut db)?
+    init_path(mut db)?
+    init_senders(mut db)?
+    init_continued(mut db)?
+    init_draft_remote(mut db)?
+    init_send_check(mut db)?
+    init_sent_check(mut db)?
+}
+
+/// The mail schema itself. Each change of schema is one transaction, so a file is never left
+/// between two schemas, and a store already at this one is not written at all.
+priv fn open_mail_schema(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let marks: schema_Marks = schema_marks(mut db)?
+    let empty: bool = marks.app == 0 && marks.version == 0 && marks.objects == 0
+    if !empty {
+        schema_check(marks)?
+        if marks.version == SCHEMA_VERSION { return }
+    }
+    db.exec("BEGIN IMMEDIATE")?
+    try {
+        schema_bring_up(mut db)?
+        db.exec("COMMIT")?
+    } catch {
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        }
+    }
+}
+
+/// A sound startup takes only two end-point lookups per table, never a
+/// scan of message bodies or an FTS integrity check. The index is a cache:
+/// every value in it can be recovered from messages and attachment names.
+priv fn search_gap(mut db: sqlite.Db) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    get_int(mut db, "SELECT
+        (SELECT rid FROM messages ORDER BY rid LIMIT 1) IS NOT (SELECT rowid FROM search ORDER BY rowid LIMIT 1)
+        OR (SELECT rid FROM messages ORDER BY rid DESC LIMIT 1) IS NOT (SELECT rowid FROM search ORDER BY rowid DESC LIMIT 1)", [])? != 0
+}
+
+/// Rebuild only our own derived index, in one transaction. A failed
+/// rebuild leaves the store as it was. Never touch provider state or the
+/// source mail, and never claim to have recovered damaged primary data.
+pub fn recover_search(mut db: sqlite.Db, now_ms: u64, corrupt: bool) -> bool
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    require_current(mut db)?
+    let definition = find_text(mut db, "SELECT sql FROM sqlite_master WHERE name='search'", [])?
+    if definition is .Some(sql) {
+        if "${sql};" != DDL_SEARCH { return false }
+        if !corrupt && !search_gap(mut db)? { return false }
+    }
+    db.exec("BEGIN IMMEDIATE")?
+    try {
+        require_current(mut db)?
+        let current = find_text(mut db, "SELECT sql FROM sqlite_master WHERE name='search'", [])?
+        if current is .Some(sql) {
+            if "${sql};" != DDL_SEARCH || (!corrupt && !search_gap(mut db)?) {
+                db.exec("ROLLBACK")?
+                return false
+            }
+            if corrupt { db.exec("INSERT INTO search(search) VALUES('rebuild')")? }
+        } else { db.exec(DDL_SEARCH)? }
+        if search_gap(mut db)? {
+            db.exec("DELETE FROM search;
+                INSERT INTO search(rowid, subject, sender, recipients, body, files)
+                SELECT m.rid, m.subject, m.sender || ' ' || m.address, m.recipients || ' ' || m.cc, m.text,
+                    coalesce((SELECT group_concat(name, ' ') FROM
+                        (SELECT name FROM attachments a WHERE a.rid=m.rid ORDER BY CAST(part AS INTEGER))), '')
+                FROM messages m")?
+        }
+        db.exec("INSERT INTO search(search) VALUES('integrity-check')")?
+        exec(mut db, "INSERT OR REPLACE INTO meta(k,n) VALUES('search_repair',?1)", [.UInt(now_ms)])?
+        let _ = bump(mut db)?
+        db.exec("COMMIT")?
+    } catch {
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        }
+    }
+    true
+}
+
+fn search_report(mut db: sqlite.Db, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let .Some(at) = find_int(mut db, "SELECT n FROM meta WHERE k='search_repair'", [])? else {
+        out.field_null("repaired")
+        return
+    }
+    out.key("repaired")
+    out.obj()
+    out.field_int("at_ms", at)
+    out.field_text("kind", "indexes")
+    out.key("tables")
+    out.list()
+    out.end_list()
+    out.field_null("kept")
+    out.field_bool("resync", false)
+    out.field_bool("precious_lost", false)
+    out.end_obj()
+}

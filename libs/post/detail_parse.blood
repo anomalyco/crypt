@@ -1,0 +1,416 @@
+/// Pure parsers for List-Unsubscribe header values (RFC 2369, RFC 6068) and "always show
+/// images" sender rules. Nothing here touches the database, a clock or the network: every
+/// target is checked as bytes and unsafe or malformed targets are dropped.
+namespace post
+
+/// The value of an ASCII hex digit of either case, or 255 for any other byte.
+fn detail_p_hex(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10 }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10 }
+    255
+}
+
+/// Whether `b` is an ASCII white-space byte (space, tab, LF, VT, FF or CR).
+fn detail_p_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+/// `s` without leading or trailing ASCII white space.
+fn detail_p_trim(s: str) -> str {
+    let n: u64 = s.len()
+    let a: u64 = 0
+    while a < n && detail_p_ws(s.byte(a)) { a += 1 }
+    let e: u64 = n
+    while e > a && detail_p_ws(s.byte(e - 1)) { e -= 1 }
+    s[a..e].clone()
+}
+
+/// Decodes `%XX` hex escapes in `v` into bytes and reads them as UTF-8 (U+FFFD for ill-formed
+/// sequences). A `%` not followed by two hex digits and `+` stay as written (RFC 6068).
+pub fn detail_percent_decode(v: str) -> str {
+    let n: u64 = v.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = v.byte(i)
+        if b == '%' && i + 2 < n {
+            let hi: u8 = detail_p_hex(v.byte(i + 1))
+            let lo: u8 = detail_p_hex(v.byte(i + 2))
+            if hi < 16 && lo < 16 {
+                out.push_byte((hi << 4) | lo)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Whether `b` is a visible ASCII byte allowed inside a raw List-Unsubscribe target.
+fn detail_p_target_byte(b: u8) -> bool {
+    b >= 0x21 && b <= 0x7E && b != '<' && b != '>' && b != '"' && b != '\\'
+}
+
+/// Whether `target` (starting with `https://` in any ASCII case) has a safe public host and
+/// optional port `1..=65535`, with no userinfo, IP literal or reserved local TLD.
+fn detail_p_https_ok(target: str) -> bool {
+    let n: u64 = target.len()
+    if n <= 8 { return false }
+    let auth_end: u64 = 8
+    while auth_end < n {
+        let b: u8 = target.byte(auth_end)
+        if b == '/' || b == '?' || b == '#' { break }
+        if b == '@' { return false }
+        auth_end += 1
+    }
+    if auth_end <= 8 { return false }
+    let host_end: u64 = auth_end
+    for i in 8..auth_end {
+        if target.byte(i) == ':' {
+            host_end = i
+            break
+        }
+    }
+    if host_end < auth_end {
+        let port_start: u64 = host_end + 1
+        let port_len: u64 = auth_end - port_start
+        if port_len == 0 || port_len > 5 { return false }
+        let port: u64 = 0
+        for k in port_start..auth_end {
+            let d: u8 = target.byte(k)
+            if d < '0' || d > '9' { return false }
+            port = port * 10 + (d - '0').to_u64()
+        }
+        if port == 0 || port > 65535 { return false }
+    }
+    let host_len: u64 = host_end - 8
+    if host_len == 0 || host_len > 253 { return false }
+    let labels: u64 = 0
+    let last_at: u64 = 8
+    let last_end: u64 = 8
+    let last_alpha: bool = false
+    let i: u64 = 8
+    while i <= host_end {
+        let dot: u64 = i
+        while dot < host_end && target.byte(dot) != '.' {
+            dot += 1
+        }
+        let llen: u64 = dot - i
+        if llen == 0 || llen > 63 { return false }
+        if target.byte(i) == '-' || target.byte(dot - 1) == '-' { return false }
+        let has_alpha: bool = false
+        for k in i..dot {
+            let b: u8 = target.byte(k)
+            let alpha: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            let digit: bool = b >= '0' && b <= '9'
+            if alpha { has_alpha = true }
+            if !alpha && !digit && b != '-' { return false }
+        }
+        labels += 1
+        last_at = i
+        last_end = dot
+        last_alpha = has_alpha
+        if dot == host_end { break }
+        i = dot + 1
+    }
+    if labels < 2 || !last_alpha { return false }
+    let tld: str = lower(target[last_at..last_end])
+    if tld == "localhost" || tld == "local" || tld == "internal" || tld == "lan"
+        || tld == "home" || tld == "corp" || tld == "arpa" {
+        return false
+    }
+    true
+}
+
+/// Cleans a decoded mailto subject into one line of at most 255 bytes: controls (`< 32` or
+/// `127..=159`) and U+2028 / U+2029 become spaces, runs of spaces collapse, and ends are trimmed.
+fn detail_p_clean_subject(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let prev_space: bool = false
+    for c in s.chars() {
+        let is_space: bool = c == ' ' || c < 32 || (c >= 127 && c <= 159) || c == 0x2028 || c == 0x2029
+        if is_space {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            let _w = out.push_scalar(c)
+            prev_space = false
+        }
+    }
+    let text: str = out.to_str() ?? ""
+    let trimmed: str = detail_p_trim(text)
+    if trimmed.len() > 255 {
+        let cut: u64 = trimmed.floor_char_boundary(255)
+        return trimmed[0..cut].clone()
+    }
+    trimmed
+}
+
+/// Cleans a decoded mailto body to at most 2048 bytes: CRLF and lone CR become LF, every other
+/// control character (`< 32` or `127..=159`) except TAB is dropped, and ends are trimmed.
+fn detail_p_clean_body(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let prev_cr: bool = false
+    for c in s.chars() {
+        if c == '\r' {
+            out.push_byte('\n')
+            prev_cr = true
+        } else if c == '\n' {
+            if prev_cr {
+                prev_cr = false
+            } else {
+                out.push_byte('\n')
+            }
+        } else {
+            prev_cr = false
+            if c == '\t' {
+                out.push_byte('\t')
+            } else if c < 32 || (c >= 127 && c <= 159) {
+                continue
+            } else {
+                let _w = out.push_scalar(c)
+            }
+        }
+    }
+    let text: str = out.to_str() ?? ""
+    let trimmed: str = detail_p_trim(text)
+    if trimmed.len() > 2048 {
+        let cut: u64 = trimmed.floor_char_boundary(2048)
+        return trimmed[0..cut].clone()
+    }
+    trimmed
+}
+
+/// Whether `to` is one plain ASCII mailbox with no quotes, brackets, list separators, comments
+/// or escapes.
+fn detail_p_mailto_to_ok(to: str) -> bool {
+    if to.len() == 0 { return false }
+    for i in 0..to.len() {
+        let b: u8 = to.byte(i)
+        if b <= 0x20 || b >= 0x7F { return false }
+        if b == '"' || b == '<' || b == '>' || b == ',' || b == ';'
+            || b == '(' || b == ')' || b == '\\' {
+            return false
+        }
+    }
+    letter.mailbox_valid(to)
+}
+
+/// Parses a `mailto:` target into one validated recipient plus optional cleaned `subject` and
+/// `body` parameters; every other query parameter is ignored.
+fn detail_p_mailto(target: str) -> Option<detail_Mailto> {
+    let n: u64 = target.len()
+    let q: u64 = target.find_from("?", 7) ?? n
+    let to: str = detail_percent_decode(target[7..q])
+    if !detail_p_mailto_to_ok(to) { return .None }
+    let subject: str = ""
+    let body: str = ""
+    if q < n {
+        let i: u64 = q + 1
+        while i <= n {
+            let amp: u64 = i
+            while amp < n && target.byte(amp) != '&' {
+                amp += 1
+            }
+            let eq: u64 = i
+            while eq < amp && target.byte(eq) != '=' {
+                eq += 1
+            }
+            let key: str = target[i..eq].clone()
+            let raw_val: str = if eq < amp { target[eq + 1..amp].clone() } else { "" }
+            if std.text.eq_ignore_ascii_case(key, "subject") {
+                subject = detail_p_clean_subject(detail_percent_decode(raw_val))
+            } else if std.text.eq_ignore_ascii_case(key, "body") {
+                body = detail_p_clean_body(detail_percent_decode(raw_val))
+            }
+            if amp == n { break }
+            i = amp + 1
+        }
+    }
+    .Some(detail_Mailto { to, subject, body })
+}
+
+/// Validates one candidate target and appends it to `https` or `mailto` (up to 8 distinct each).
+fn detail_p_add_target(target: str, mut https: Vec<str>, mut mailto: Vec<detail_Mailto>) {
+    if target.len() >= 8 && std.text.eq_ignore_ascii_case(target[0..8], "https://") {
+        if https.len() < 8 && detail_p_https_ok(target) && !https.contains(target) {
+            https.push(target.clone())
+        }
+        return
+    }
+    if target.len() >= 7 && std.text.eq_ignore_ascii_case(target[0..7], "mailto:") {
+        if mailto.len() >= 8 { return }
+        let parsed: Option<detail_Mailto> = detail_p_mailto(target)
+        let .Some(item) = parsed else { return }
+        if !mailto.contains(item) {
+            mailto.push(item.clone())
+        }
+    }
+}
+
+/// Parses an unfolded `List-Unsubscribe` header value (reading at most the first 16384 bytes)
+/// and `List-Unsubscribe-Post` one-click flag into safe `https` and `mailto` targets; `.None`
+/// when none remain.
+pub fn detail_unsubscribe_parse(value: str, one_click: bool) -> Option<detail_Unsubscribe> {
+    // Some senders fold a whole angle-bracketed target into adjacent
+    // encoded words. Decode before validating, retaining the original for
+    // the details view. Never decode an encoded-looking URI parameter.
+    let header = if value.starts_with("=?") && value.len() <= 16_384 {
+        letter.words_decode(value, 0, value.len())
+    } else { value.clone() }
+    let https: Vec<str> = []
+    let mailto: Vec<detail_Mailto> = []
+    let end: u64 = std.num.min<u64>(header.len(), 16384)
+    let first_open: u64 = end
+    for i in 0..end {
+        if header.byte(i) == '<' {
+            first_open = i
+            break
+        }
+    }
+    if first_open < end {
+        let i: u64 = first_open
+        while i < end {
+            let close: u64 = i + 1
+            while close < end && header.byte(close) != '>' {
+                close += 1
+            }
+            if close >= end { break }
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let ok: bool = true
+            for k in (i + 1)..close {
+                let b: u8 = header.byte(k)
+                if b == ' ' || b == '\t' || b == '\r' || b == '\n' { continue }
+                if buf.len() == 0 && b == '<' { continue }
+                if !detail_p_target_byte(b) || buf.len() >= 2048 {
+                    ok = false
+                    break
+                }
+                buf.push_byte(b)
+            }
+            if ok && buf.len() > 0 {
+                let target: str = buf.to_str() ?? ""
+                if target.len() > 0 {
+                    detail_p_add_target(target, mut https, mut mailto)
+                }
+            }
+            i = close + 1
+            while i < end && header.byte(i) != '<' {
+                i += 1
+            }
+        }
+    } else {
+        let i: u64 = 0
+        while i < end {
+            let comma: u64 = i
+            while comma < end && header.byte(comma) != ',' {
+                comma += 1
+            }
+            let a: u64 = i
+            while a < comma && detail_p_ws(header.byte(a)) { a += 1 }
+            let e: u64 = comma
+            while e > a && detail_p_ws(header.byte(e - 1)) { e -= 1 }
+            let len: u64 = e - a
+            if len >= 1 && len <= 2048 {
+                let ok: bool = true
+                for k in a..e {
+                    if !detail_p_target_byte(header.byte(k)) {
+                        ok = false
+                        break
+                    }
+                }
+                if ok {
+                    let target: str = header[a..e].clone()
+                    detail_p_add_target(target, mut https, mut mailto)
+                }
+            }
+            i = comma + 1
+        }
+    }
+    if https.len() == 0 && mailto.len() == 0 { return .None }
+    let allow_one_click: bool = one_click && https.len() > 0
+    .Some(detail_Unsubscribe { https, mailto, one_click: allow_one_click })
+}
+
+/// The stable list key an unsubscribe applies to: the first mailto `to` (ASCII-lowercased),
+/// else the first https target's authority (between `://` and `/`, `?` or `#`, lowercased),
+/// else `""`.
+pub fn detail_list_key(u: detail_Unsubscribe) -> str {
+    if u.mailto.len() > 0 {
+        return lower(u.mailto[0].to)
+    }
+    if u.https.len() == 0 {
+        return ""
+    }
+    let h: str = u.https[0].clone()
+    let scheme_end: u64 = h.find("://") ?? h.len()
+    if scheme_end >= h.len() {
+        return ""
+    }
+    let start: u64 = scheme_end + 3
+    let stop: u64 = start
+    while stop < h.len() {
+        let b: u8 = h.byte(stop)
+        if b == '/' || b == '?' || b == '#' { break }
+        stop += 1
+    }
+    lower(h[start..stop])
+}
+
+/// Whether `domain` is a multi-label hostname (not a bracketed literal) accepted as a mailbox
+/// domain.
+fn detail_p_domain_ok(domain: str) -> bool {
+    if domain.len() == 0 { return false }
+    if domain.byte(0) == '[' { return false }
+    if !domain.contains(".") { return false }
+    letter.mailbox_valid("x@${domain}")
+}
+
+/// Normalizes an image-sender entry (`"Ann <ANN@X.com>"`, `"ann@x.com"`, `"@X.com"` or `"x.com"`)
+/// into a lowercase address `"ann@x.com"` or domain `"@x.com"`; `.None` when malformed.
+pub fn detail_image_sender(v: str) -> Option<str> {
+    let s: str = detail_p_trim(v)
+    let has_open: bool = false
+    let last_open: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == '<' {
+            has_open = true
+            last_open = i
+        }
+    }
+    if has_open {
+        let after_open: u64 = last_open + 1
+        let end_gt: u64 = s.len()
+        while end_gt > after_open && s.byte(end_gt - 1) == '>' {
+            end_gt -= 1
+        }
+        s = detail_p_trim(s[after_open..end_gt])
+    }
+    s = lower(s)
+    if s.len() == 0 || s.len() > 320 { return .None }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b <= 0x20 || b == 0x7F { return .None }
+    }
+    if !s.contains("@") {
+        if !detail_p_domain_ok(s) { return .None }
+        return .Some("@${s}")
+    }
+    if s.byte(0) == '@' {
+        let rest: str = s[1..s.len()].clone()
+        if rest.contains("@") || !detail_p_domain_ok(rest) { return .None }
+        return .Some(s)
+    }
+    let last_at: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == '@' { last_at = i }
+    }
+    let domain: str = s[last_at + 1..s.len()].clone()
+    if !letter.mailbox_valid(s) || !detail_p_domain_ok(domain) { return .None }
+    .Some(s)
+}

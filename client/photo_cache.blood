@@ -1,0 +1,91 @@
+/// Derived data, owned only by the photo worker. A cache hit still requires
+/// this opening's permission. Separate SQLite files keep the mailbox and
+/// its revision independent of eviction, corruption and missing disk space.
+/// No URL, mailbox identity or tracking parameter is stored as a key.
+namespace crypt
+
+fn photo_file(b: Backend) -> str {
+    if b is .Local { path, demo } && !demo && path != ":memory:" { return "${path}.pictures" }
+    ""
+}
+
+fn photo_digest(job: PhotoJob) -> str {
+    let key = std.text.with_capacity(256)
+    for part in [job.account.clone(), job.message.clone(), job.src.clone()] {
+        key.push("${part.len()}:")
+        key.push(part)
+    }
+    for part in job.denied {
+        key.push("${part.len()}:")
+        key.push(part)
+    }
+    post.sha256_hex(key)
+}
+
+/// Refuse unrelated databases before any writable open. The SQLite binding
+/// also refuses symbolic links. 1114392941 = "BlIm", distinct from mail.
+fn photo_database(mut db: sqlite.Db) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    post.get_int(mut db, "PRAGMA application_id", [])? == 1114392941 &&
+        post.get_int(mut db, "PRAGMA user_version", [])? == 1 &&
+        post.has_row(mut db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pictures'", [])?
+}
+
+fn photo_disk(path: str, key: str) -> Vec<u8> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let db = sqlite.Db.open_readonly(path)?
+    defer { sqlite.Db.close(move db) ?? () }
+    if !photo_database(mut db)? { return [] }
+    let st = db.prepare("SELECT body FROM pictures WHERE key=?1 AND typeof(body)='blob'
+        AND length(body) BETWEEN 1 AND 5242880")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, key)?
+    if !st.step()? { return [] }
+    st.blob(0)?
+}
+
+fn photo_matching(path: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let db = sqlite.Db.open_readonly(path)?
+    defer { sqlite.Db.close(move db) ?? () }
+    photo_database(mut db)?
+}
+
+/// Start the file only after a successful authorized download. Keep the
+/// newest 4096 pictures within 128 MiB of original encoded bytes; an
+/// interrupted eviction can never separate a cache entry from its body.
+fn photo_store(path: str, key: str, data: [u8]) needs { sqlite.SqliteSys, std.sys.Fs } fails { sqlite.SqliteError } {
+    if path == "" || data.len() == 0 || data.len() > 5_242_880 { return }
+    let exists = std.sys.Fs.exists(path) ?? true
+    if exists && !photo_matching(path)? { return }
+    let db = sqlite.Db.open(path, .ReadWrite { create: !exists })?
+    defer { sqlite.Db.close(move db) ?? () }
+    db.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try db.exec("ROLLBACK") }
+    if !exists {
+        if post.get_int(mut db, "SELECT count(*) FROM sqlite_master", [])? != 0 {
+            db.exec("ROLLBACK")?
+            return
+        }
+        db.exec("PRAGMA application_id = 1114392941;
+            PRAGMA user_version = 1;
+            CREATE TABLE pictures(
+                id INTEGER PRIMARY KEY,
+                key TEXT UNIQUE NOT NULL,
+                body BLOB NOT NULL CHECK(length(body) BETWEEN 1 AND 5242880)
+            )")?
+    } else if !photo_database(mut db)? {
+        db.exec("ROLLBACK")?
+        return
+    }
+    let st = db.prepare("INSERT OR REPLACE INTO pictures(key,body) VALUES(?1,?2)")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, key)?
+    st.bind_blob(2, data)?
+    let _ = st.step()?
+    db.exec("DELETE FROM pictures WHERE id <= (
+        SELECT max(id) FROM (
+            SELECT id, row_number() OVER (ORDER BY id DESC) AS rank,
+                   sum(length(body)) OVER (ORDER BY id DESC) AS used
+            FROM pictures
+        ) WHERE rank > 4096 OR used > 134217728
+    )")?
+    db.exec("COMMIT")?
+}

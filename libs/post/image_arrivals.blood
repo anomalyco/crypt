@@ -1,0 +1,49 @@
+/// Discover genuinely new, already-downloaded mail on the owning SQLite
+/// worker. Checking for a changed high-water mark is an indexed lookup.
+/// Startup, enabling the option and a targeted search never reclassify old
+/// mail as new. Only provider inbox arrivals can trigger a background load.
+namespace post
+
+pub struct ImageArrival {
+    account: str
+    message: str
+    thread: str
+    html: str
+}
+
+pub fn image_cursor(mut db: sqlite.Db) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    get_int(mut db, "SELECT coalesce(max(seq), 0) FROM arrivals", [])?
+}
+
+pub fn image_arrivals(mut db: sqlite.Db, after: i64, upto: i64, now_ms: u64) -> Vec<ImageArrival>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let rows: Vec<ImageArrival> = []
+    if upto <= after || !detail_setting(mut db, DETAIL_AUTO_IMAGES)? { return rows }
+    let path = path_state(mut db)?
+    if path.path != "Unmetered" && path.path != "Unknown" { return rows }
+    let st = db.prepare("SELECT m.account, m.id, m.sender, m.address, m.html, m.thread
+        FROM arrivals n JOIN messages m ON m.rid = n.rid JOIN accounts a ON a.id = m.account
+        WHERE n.seq > ?1 AND n.seq <= ?2 AND n.arrived_ms BETWEEN ?3 - 604800000 AND ?3
+        AND a.kind IN ('imap','gmail','microsoft') AND NOT m.from_me AND m.html != ''
+        AND length(CAST(m.html AS BLOB)) <= 524288
+        AND EXISTS (SELECT 1 FROM placements p JOIN mailboxes b ON b.id = p.mailbox
+            WHERE p.rid = m.rid AND b.role = 'inbox')
+        AND NOT EXISTS (SELECT 1 FROM placements p JOIN mailboxes b ON b.id = p.mailbox
+            WHERE p.rid = m.rid AND b.role IN ('junk','trash','drafts'))
+        ORDER BY n.seq DESC LIMIT 40")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Int(after), .Int(upto), .UInt(now_ms)])?
+    let guard = imp_Page {}
+    let room: u64 = 2_097_152
+    while st.step()? {
+        // Apply the impostor guard conservatively even for list mail. A
+        // problem reading it drops the batch instead of granting permission.
+        let address = st.text(3)?
+        if !letter.mailbox_valid(address.trim()) || imp_check(mut db, mut guard, st.text(2)?, address, false, false)? is .Some(_) { continue }
+        let html = st.text(4)?
+        if html.len() > room { break }
+        room -= html.len()
+        rows.push(ImageArrival { account: st.text(0)?, message: st.text(1)?, thread: st.text(5)?, html })
+    }
+    rows
+}

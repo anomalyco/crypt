@@ -1,0 +1,81 @@
+/// A provider's own draft opened from the Drafts list (the Rust app's ContinueDraft). The
+/// service continues it as this app's own draft and answers that draft: the same one however
+/// often it is asked, so a row opened twice is never two drafts. One that can't be written
+/// in here yet but is still the provider's reads in its conversation, as in the Rust app.
+namespace crypt
+
+/// What is said of a draft whose words are not on this Mac yet.
+const CONTINUE_WAITING: str = "This draft isn’t downloaded yet."
+
+fn continue_command(account: str, entry: str) -> str {
+    "{\"ContinueDraft\":{\"account\":${std.json.encode(account)},\"entry\":${std.json.encode(entry)}}}"
+}
+
+/// The provider's draft of a Drafts row, opened to write in. The page shows at once and
+/// takes no typing until the service answers with the draft, as a saved draft opens.
+fn continue_row(mut s: Shell, row: DraftRow) {
+    if red_composer_held(mut s) || red_composer_busy(s) { return }
+    let last_id = s.draft.last_id.clone()
+    s.draft = Draft { open: true, busy: true, opening: true, last_id }
+    request(mut s, .ContinueDraft {
+        account: row.account.clone(), entry: row.id.clone(), conversation: row.conversation.clone(),
+        subject: row.subject.clone(), had_text: std.text.trim(row.preview).len() > 0
+    })
+}
+
+/// The conversation of a draft that can't be written in here, read in the list's place. The
+/// cursor goes to its row when the list has it, so the keys act on what is read.
+fn continue_read(mut s: Shell, key: Key, subject: str) {
+    if s.row_of(key) is .Some(i) { let _ = feed_goto(mut s, i) }
+    red_read(mut s, key, subject)
+}
+
+/// Puts the composer that waited for the draft away with nothing in it: nothing could be
+/// typed into it meanwhile. True when it was still showing, so what happened is said and
+/// shown; a page the person already closed says nothing more.
+fn continue_put_away(mut s: Shell) -> bool {
+    if !s.draft.busy || s.draft.fresh || s.draft.id != "" { return false }
+    let shown = s.draft.open
+    let last_id = s.draft.last_id.clone()
+    s.draft = Draft { last_id }
+    if shown { red_blur(mut s) }
+    shown
+}
+
+/// The service's answer: the draft that continues the provider's, opened in the composer
+/// that waited for it (put away meanwhile, it is kept for Reopen). One that came back
+/// without the words its row showed is not opened: an empty message must not stand where the
+/// person's was, so its conversation reads instead.
+fn continued_answer(mut s: Shell, key: Key, subject: str, had_text: bool, d: std.json.Value) -> bool {
+    let id = word(d, "id")
+    if id == "" || word(d, "account") != key.account { return false }
+    if had_text && std.text.trim(word(field(d, "fields"), "body")).len() == 0 {
+        if continue_put_away(mut s) {
+            if !key.none() { continue_read(mut s, key, subject) }
+            s.say(CONTINUE_WAITING, .Quiet, "", .Nothing, 6000)
+        }
+        return true
+    }
+    if !s.draft.busy || s.draft.fresh || s.draft.id != "" { return true }
+    if !wire_adopt(mut s, d) { return false }
+    s.draft.last_id = move id
+    true
+}
+
+/// The service would not continue it. Still the provider's draft, only not one to write in
+/// here yet (its words are not downloaded, the account is read-only), it reads in its
+/// conversation; anything else is said in the notice.
+fn continued_refused(mut s: Shell, key: Key, subject: str, err: std.json.Value) {
+    if !continue_put_away(mut s) { return }
+    let name = wire_string(err)
+    let waiting = word(field(err, "Provider"), "reason") == "hydrateOriginal"
+    let words = if waiting { CONTINUE_WAITING }
+        else if name == "Invalid" { "That draft can’t be opened here." }
+        else { fault_words(err) }
+    if (waiting || name == "ReadOnly") && !key.none() {
+        continue_read(mut s, key, subject)
+        s.say(words, .Quiet, "", .Nothing, 6000)
+    } else {
+        s.say(words, .Bad, "", .Nothing, 6000)
+    }
+}

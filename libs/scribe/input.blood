@@ -1,0 +1,717 @@
+/// Host events into edits: keys, typed and composed text, the pointer, the wheel and the pasteboard.
+namespace scribe
+
+/// Movement direction along an axis (`Back` = left/up, `Fwd` = right/down).
+@derive(Copy, Eq)
+enum InDir { Back, Fwd }
+
+/// A resolved pointer hit against `Editor.shown` and `Editor.doc`.
+@derive(Copy)
+struct InHit {
+    line: u64
+    lx: f32
+    vpos: u64
+    pos: u64
+    upstream: bool
+}
+
+/// Maps a boolean forward flag (`right` or `down`) to `InDir`.
+fn in_dir(fwd: bool) -> InDir {
+    if fwd { InDir.Fwd } else { InDir.Back }
+}
+
+/// Whether `cp` is a printable non-control Unicode scalar accepted from `EV_TEXT` or headless `EV_COMMIT`.
+fn in_valid_scalar(cp: i32) -> bool {
+    cp >= 32 && cp != 127 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)
+}
+
+/// Strips `\r`, `\n` and NUL bytes from IME preedit text so a marked run never spans paragraphs.
+fn in_clean_preedit(raw: str) -> str {
+    let bytes: [u8] = raw
+    let plain = true
+    for b in bytes {
+        if b == '\r' || b == '\n' || b == 0u8 {
+            plain = false
+            break
+        }
+    }
+    if plain { return raw.clone() }
+    let out = std.text.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < bytes.len {
+        let b = bytes[i]
+        if b == '\r' || b == '\n' || b == 0u8 {
+            i += 1
+        } else {
+            let from = i
+            while i < bytes.len && bytes[i] != '\r' && bytes[i] != '\n' && bytes[i] != 0u8 {
+                i += 1
+            }
+            out.push(raw[from..i])
+        }
+    }
+    out
+}
+
+/// Whether byte `i` of `bytes` begins a scalar that `in_clean` rewrites or drops.
+fn in_dirty_paste_at(bytes: [u8], i: u64) -> bool {
+    let b = bytes[i]
+    if b == 127u8 { return true }
+    if b < 32u8 { return b != '\n' && b != '\t' }
+    if b == 0xc2u8 { return i + 1 < bytes.len && bytes[i + 1] == 0x85u8 }
+    if b == 0xe2u8 {
+        return i + 2 < bytes.len && bytes[i + 1] == 0x80u8
+            && (bytes[i + 2] == 0xa8u8 || bytes[i + 2] == 0xa9u8)
+    }
+    false
+}
+
+/// Normalizes line breaks (`\r\n`, `\r`, U+0085, U+2028, U+2029 -> `\n`) and drops C0 controls
+/// and DEL while keeping `\n` and `\t`.
+fn in_clean(raw: str) -> str {
+    let bytes: [u8] = raw
+    let plain = true
+    for i in 0..bytes.len {
+        if in_dirty_paste_at(bytes, i) {
+            plain = false
+            break
+        }
+    }
+    if plain { return raw.clone() }
+    let out = std.text.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < bytes.len {
+        let b = bytes[i]
+        if b == '\r' {
+            out.push("\n")
+            if i + 1 < bytes.len && bytes[i + 1] == '\n' { i += 1 }
+            i += 1
+        } else if (b < 32u8 && b != '\n' && b != '\t') || b == 127u8 {
+            i += 1
+        } else if b == 0xc2u8 && i + 1 < bytes.len && bytes[i + 1] == 0x85u8 {
+            out.push("\n")
+            i += 2
+        } else if b == 0xe2u8 && i + 2 < bytes.len && bytes[i + 1] == 0x80u8
+            && (bytes[i + 2] == 0xa8u8 || bytes[i + 2] == 0xa9u8) {
+            out.push("\n")
+            i += 3
+        } else {
+            let from = i
+            while i < bytes.len && !in_dirty_paste_at(bytes, i) { i += 1 }
+            out.push(raw[from..i])
+        }
+    }
+    out
+}
+
+/// Whether `s` is non-empty and consists of exactly one extended grapheme cluster.
+fn in_one_cluster(s: str) -> bool {
+    let bytes: [u8] = s
+    bytes.len > 0 && ui.next_utf8_cluster(bytes, 0, bytes.len) == bytes.len
+}
+
+/// Ensures host-free callers have a valid line cache before reading visual lines.
+fn in_ensure_laid(mut e: Editor) {
+    if !laid(e) { fallback_layout(mut e) }
+}
+
+/// Commits an open IME composition as `.Separate`, returning `(had_composition, doc_changed)`.
+fn in_commit_marked(mut e: Editor, now_ns: u64) -> (bool, bool) {
+    e.ended_preedit = false
+    if !composing(e) { return (false, false) }
+    let marked = e.marked.clone()
+    let changed = insert(mut e, marked, .Separate, now_ns)
+    (true, changed)
+}
+
+/// Commits an open IME composition and resets the host's IME state when one was active.
+fn in_end_compose(mut e: Editor, mut sh: ui.WindowShell, now_ns: u64) -> bool needs { ui.WindowHost } {
+    let (had, changed) = in_commit_marked(mut e, now_ns)
+    if had { ime_reset(mut e, mut sh) }
+    changed
+}
+
+/// Re-wraps against the shell before an operation that reads lines if the cache is stale.
+fn in_prep_lines(mut e: Editor, mut sh: ui.WindowShell, keep_scroll: bool) needs { ui.WindowHost } {
+    if !laid(e) {
+        if keep_scroll { e.reveal = false }
+        relayout(mut e, mut sh)
+    }
+}
+
+/// One `ui.edit_step` over `e.doc.text` for grapheme and word movement or deletion.
+fn in_step(e: Editor, from: u64, dir: InDir, unit: ui.CaretUnit) -> u64 {
+    let bytes: [u8] = e.doc.text
+    ui.edit_step(bytes, 0, bytes.len, from, dir is .Fwd, unit)
+}
+
+/// Document byte range `(start, end)` of the paragraph containing `pos`, excluding its `\n`.
+fn in_para(e: Editor, pos: u64) -> (u64, u64) {
+    let bytes: [u8] = e.doc.text
+    let n = bytes.len
+    let at = if pos > n { n } else { pos }
+    let ps = at
+    while ps > 0 && bytes[ps - 1] != '\n' { ps -= 1 }
+    let pe = at
+    while pe < n && bytes[pe] != '\n' { pe += 1 }
+    (ps, pe)
+}
+
+/// Target document offset for `Option+Up` (`Back`) and `Option+Down` (`Fwd`) from `from`.
+fn in_para_step(e: Editor, from: u64, dir: InDir) -> u64 {
+    let bytes: [u8] = e.doc.text
+    let n = bytes.len
+    let (ps, pe) = in_para(e, from)
+    if dir is .Back {
+        if from > ps || ps == 0 { return ps }
+        let prev = ps - 1
+        while prev > 0 && bytes[prev - 1] != '\n' { prev -= 1 }
+        prev
+    } else {
+        if from < pe || pe >= n { return pe }
+        let next = pe + 1
+        while next < n && bytes[next] != '\n' { next += 1 }
+        next
+    }
+}
+
+/// Horizontal movement by grapheme cluster, word, or visual line edge.
+fn in_move(mut e: Editor, unit: ui.CaretUnit, dir: InDir, extend: bool) {
+    let right = dir is .Fwd
+    let s = e.sel
+    let has_sel = s.anchor != s.caret
+    if unit is .Grapheme {
+        let to = if has_sel && !extend {
+            if right { sel_hi(s) } else { sel_lo(s) }
+        } else {
+            in_step(e, s.caret, dir, .Grapheme)
+        }
+        place(mut e, if extend { s.anchor } else { to }, to)
+        return
+    }
+    if unit is .Word {
+        let from = if has_sel && !extend {
+            if right { sel_hi(s) } else { sel_lo(s) }
+        } else {
+            s.caret
+        }
+        let to = in_step(e, from, dir, .Word)
+        place(mut e, if extend { s.anchor } else { to }, to)
+        return
+    }
+    in_ensure_laid(mut e)
+    // Without Shift a selection gives way from the end it is left by, as a word step does.
+    let from = if has_sel && !extend {
+        if right { sel_hi(s) } else { sel_lo(s) }
+    } else {
+        s.caret
+    }
+    let li = line_of(e, to_view(e, from), e.upstream && from == s.caret)
+    let l = e.lines[li]
+    let to = to_doc(e, if right { l.end } else { l.start })
+    place(mut e, if extend { s.anchor } else { to }, to)
+    e.upstream = right && !l.last
+}
+
+/// Deletion by selection, grapheme cluster, word, or visual line edge (joining at an edge).
+fn in_delete(mut e: Editor, unit: ui.CaretUnit, dir: InDir, now_ns: u64) {
+    let right = dir is .Fwd
+    let s = e.sel
+    if s.anchor != s.caret {
+        let _ = replace(mut e, s, "", .Separate, now_ns)
+        return
+    }
+    let caret = s.caret
+    if unit is .Grapheme {
+        let to = in_step(e, caret, dir, .Grapheme)
+        if to != caret {
+            let kind = if right { EditKind.Delete } else { EditKind.Backspace }
+            let _ = replace(mut e, ui_doc.Selection { anchor: caret, caret: to }, "", kind, now_ns)
+        }
+        return
+    }
+    if unit is .Word {
+        let to = in_step(e, caret, dir, .Word)
+        if to != caret {
+            let _ = replace(mut e, ui_doc.Selection { anchor: caret, caret: to }, "", .Separate, now_ns)
+        }
+        return
+    }
+    in_ensure_laid(mut e)
+    let vcaret = to_view(e, caret)
+    let li = line_of(e, vcaret, e.upstream)
+    let l = e.lines[li]
+    let edge = to_doc(e, if right { l.end } else { l.start })
+    let to = if caret != edge { edge } else { in_step(e, caret, dir, .Grapheme) }
+    if to != caret {
+        let _ = replace(mut e, ui_doc.Selection { anchor: caret, caret: to }, "", .Separate, now_ns)
+    }
+}
+
+/// Visual lines stepped by one `PageUp` or `PageDown`: `max(1, floor(view.h / line_h) - 1)`.
+fn in_page_rows(e: Editor) -> u64 {
+    if !(e.view.h > 0.0) || !(e.line_h > 0.0) { return 1 }
+    let fit = std.f32.floor(e.view.h / e.line_h)
+    if !(fit >= 2.0) { 1 } else { fit.to_u64() - 1 }
+}
+
+/// Vertical movement by `rows` visual lines, preserving `goal_x` across short and empty lines.
+fn in_move_vert(mut e: Editor, dir: InDir, extend: bool, rows: u64) {
+    in_ensure_laid(mut e)
+    let down = dir is .Fwd
+    let s = e.sel
+    let from_doc = if s.anchor != s.caret && !extend {
+        if down { sel_hi(s) } else { sel_lo(s) }
+    } else {
+        s.caret
+    }
+    let from = to_view(e, from_doc)
+    let line = line_of(e, from, e.upstream && from_doc == s.caret)
+    let x = if e.goal_x >= 0.0 { e.goal_x } else { x_of(e, line, from) }
+    let last_idx = e.lines.len() - 1
+    let pos: u64 = 0
+    let upstream = false
+    if !down && line == 0 {
+        pos = 0
+    } else if down && line >= last_idx {
+        pos = e.doc.text.len()
+    } else {
+        let target = if down {
+            if rows >= last_idx - line { last_idx } else { line + rows }
+        } else {
+            if rows >= line { 0u64 } else { line - rows }
+        }
+        let tl = e.lines[target]
+        let vpos = pos_at(e, target, x)
+        pos = to_doc(e, vpos)
+        upstream = vpos == tl.end && !tl.last
+    }
+    place(mut e, if extend { s.anchor } else { pos }, pos)
+    e.goal_x = x
+    e.upstream = upstream
+}
+
+/// `Cmd+Up` and `Cmd+Down`: move or extend to the start or end of the document.
+fn in_move_doc_edge(mut e: Editor, dir: InDir, extend: bool) {
+    let s = e.sel
+    let to = if dir is .Fwd { e.doc.text.len() } else { 0u64 }
+    place(mut e, if extend { s.anchor } else { to }, to)
+}
+
+/// `Option+Up` and `Option+Down`: move or extend to paragraph boundaries.
+fn in_move_para(mut e: Editor, dir: InDir, extend: bool) {
+    let s = e.sel
+    let from = if s.anchor != s.caret && !extend {
+        if dir is .Fwd { sel_hi(s) } else { sel_lo(s) }
+    } else {
+        s.caret
+    }
+    let to = in_para_step(e, from, dir)
+    place(mut e, if extend { s.anchor } else { to }, to)
+}
+
+/// Updates or clears the IME marked text without mutating the committed selection.
+fn in_preedit(mut e: Editor, raw: str, a: i32, b: i32) {
+    let clean = in_clean_preedit(raw)
+    if clean.len() == 0 {
+        if composing(e) {
+            e.ended_preedit = true
+            let _ = unmark(mut e)
+            // The input method cleared it: the host holds nothing to let go of.
+            e.ime.discard = false
+        }
+        return
+    }
+    let anchor: u64 = if a < 0 { 0 } else { a.to_u64() }
+    let caret: u64 = if b < 0 { 0 } else { b.to_u64() }
+    set_marked(mut e, clean, ui_doc.Selection { anchor, caret })
+    e.ended_preedit = false
+}
+
+/// Commits IME or typed text over the committed selection with undo grouping for plain single clusters.
+fn in_commit(mut e: Editor, raw: str, mods: u32, now_ns: u64) {
+    let composed = (mods & ui.COMMIT_COMPOSED) != 0u32 || composing(e) || e.ended_preedit
+    e.ended_preedit = false
+    let clean = normalize(raw)
+    if clean.len() == 0 {
+        let _ = unmark(mut e)
+        e.ime.discard = false
+        return
+    }
+    let kind = if !composed && in_one_cluster(clean) { EditKind.Typing } else { EditKind.Separate }
+    let _ = insert(mut e, clean, kind, now_ns)
+    // The input method committed: its marked text is already gone.
+    e.ime.discard = false
+}
+
+/// Cleans and inserts pasted text as `.Separate`; an empty result leaves the selection intact.
+fn in_paste_raw(mut e: Editor, raw: str, now_ns: u64) -> bool {
+    let clean = in_clean(raw)
+    if clean.len() == 0 { return false }
+    insert(mut e, clean, .Separate, now_ns)
+}
+
+/// Resolves window coordinates `(px, py)` against the current visual line cache.
+fn in_hit(e: Editor, px: f32, py: f32) -> InHit {
+    let content_y = py - e.view.y + scroll_px(e)
+    let lx = px - e.view.x
+    let line = line_at_y(e, content_y)
+    let vpos = pos_at(e, line, lx)
+    let upstream = if line < e.lines.len() {
+        let l = e.lines[line]
+        vpos == l.end && !l.last
+    } else {
+        false
+    }
+    InHit { line, lx, vpos, pos: to_doc(e, vpos), upstream }
+}
+
+/// Word/space/symbol run in document bytes for `hit`, confined to its paragraph and visual line.
+fn in_word_at(e: Editor, hit: InHit) -> (u64, u64) {
+    let vpos = hit.vpos
+    if hit.line < e.lines.len() {
+        let l = e.lines[hit.line]
+        let sbytes: [u8] = e.shown
+        if !l.last && vpos >= l.vis && l.vis > l.start {
+            vpos = ui.prev_utf8_cluster(sbytes, l.start, l.vis)
+        } else if vpos > l.start && x_of(e, hit.line, vpos) > hit.lx {
+            vpos = ui.prev_utf8_cluster(sbytes, l.start, vpos)
+        }
+    }
+    let dpos = to_doc(e, vpos)
+    let (ps, pe) = in_para(e, dpos)
+    let dbytes: [u8] = e.doc.text
+    let (lo, hi) = ui.edit_run(dbytes, ps, pe - ps, dpos - ps)
+    (ps + lo, ps + hi)
+}
+
+/// Whether a pointer-down at `(px, py)` at `now_ns` continues a multi-click sequence.
+fn in_is_repeat(p: Pointer, px: f32, py: f32, extend: bool, now_ns: u64) -> bool {
+    !extend && p.clicks > 0u32 && now_ns >= p.at_ns && now_ns - p.at_ns <= CLICK_NS
+        && std.f32.abs(px - p.x) <= CLICK_SLOP && std.f32.abs(py - p.y) <= CLICK_SLOP
+}
+
+/// Handles an `EV_DOWN` known to lie inside `e.view` (single, double and triple click).
+fn in_press(mut e: Editor, px: f32, py: f32, extend: bool, now_ns: u64) {
+    let _ = in_commit_marked(mut e, now_ns)
+    in_ensure_laid(mut e)
+    let prev = e.pointer
+    let clicks = if in_is_repeat(prev, px, py, extend, now_ns) { (prev.clicks % 3u32) + 1u32 } else { 1u32 }
+    let hit = in_hit(e, px, py)
+    let grip = Grip.Glyph
+    if clicks == 1u32 {
+        let anchor = if extend { e.sel.anchor } else { hit.pos }
+        place(mut e, anchor, hit.pos)
+        e.upstream = hit.upstream
+        grip = Grip.Glyph
+    } else if clicks == 2u32 {
+        let (lo, hi) = in_word_at(e, hit)
+        place(mut e, lo, hi)
+        grip = Grip.Word
+    } else {
+        let (ps, pe) = in_para(e, hit.pos)
+        place(mut e, ps, pe)
+        grip = Grip.Block
+    }
+    let origin = e.sel
+    e.pointer = Pointer { grip, origin, clicks, at_ns: now_ns, x: px, y: py, last_x: px, last_y: py }
+}
+
+/// Handles `EV_MOVE`: records pointer position, and extends the active drag when one is live.
+fn in_drag(mut e: Editor, px: f32, py: f32) -> bool {
+    e.pointer.last_x = px
+    e.pointer.last_y = py
+    let grip = e.pointer.grip
+    if grip is .Idle { return false }
+    in_ensure_laid(mut e)
+    let hy = py
+    if e.view.h > 0.0 {
+        let line_step = e.line_h
+        if py < e.view.y {
+            let _ = scroll_by(mut e, -line_step)
+            hy = e.view.y
+        } else if py >= e.view.y + e.view.h {
+            let _ = scroll_by(mut e, line_step)
+            let bot = e.view.y + e.view.h - 0.01
+            hy = if bot > e.view.y { bot } else { e.view.y }
+        }
+    }
+    let hit = in_hit(e, px, hy)
+    let origin = e.pointer.origin
+    let orig_lo = sel_lo(origin)
+    let orig_hi = sel_hi(origin)
+    if grip is .Glyph {
+        place(mut e, origin.anchor, hit.pos)
+        e.upstream = hit.upstream
+    } else if grip is .Word {
+        let (ulo, uhi) = in_word_at(e, hit)
+        if ulo < orig_lo {
+            place(mut e, orig_hi, ulo)
+        } else {
+            place(mut e, orig_lo, uhi)
+        }
+    } else {
+        let (ulo, uhi) = in_para(e, hit.pos)
+        if ulo < orig_lo {
+            place(mut e, orig_hi, ulo)
+        } else {
+            place(mut e, orig_lo, uhi)
+        }
+    }
+    true
+}
+
+/// Ends an active pointer drag on `EV_UP`.
+fn in_release(mut e: Editor) -> bool {
+    if e.pointer.grip is .Idle { return false }
+    e.pointer.grip = .Idle
+    true
+}
+
+/// Decodes and applies `EV_KEY` chords; returns false untouched for app-level and unknown chords.
+fn in_key(mut e: Editor, mut sh: ui.WindowShell, ev: ui.HostEvent) -> bool needs { ui.WindowHost } {
+    if ev.a <= 0 { return false }
+    let key = ui.mac_key(ev.a)
+    let mods = ui.mac_mods(ev.mods)
+    if key is .Tab || key is .Escape { return false }
+    if (key is .Enter) && mods.cmd { return false }
+    if key is .Enter {
+        e.focused = true
+        let _ = in_end_compose(mut e, mut sh, ev.t_ns)
+        let _ = insert(mut e, "\n", .Separate, ev.t_ns)
+        return true
+    }
+    if (key is .Space) && !mods.cmd && !mods.ctrl {
+        e.focused = true
+        let _ = in_end_compose(mut e, mut sh, ev.t_ns)
+        // Option+Space is the no-break space, as everywhere on a Mac.
+        let _ = insert(mut e, if mods.opt { "\u{a0}" } else { " " }, .Typing, ev.t_ns)
+        return true
+    }
+    match ui.edit_key(key, mods) {
+        ui.EditKey.SelectAll => {
+            e.focused = true
+            let _ = in_end_compose(mut e, mut sh, ev.t_ns)
+            select_all(mut e)
+            true
+        }
+        ui.EditKey.Undo => {
+            e.focused = true
+            e.ended_preedit = false
+            if composing(e) {
+                // Undo takes back the composition itself, not the edit before it.
+                let _ = unmark(mut e)
+                ime_reset(mut e, mut sh)
+            } else {
+                let _ = undo(mut e)
+            }
+            true
+        }
+        ui.EditKey.Redo => {
+            e.focused = true
+            let _ = in_end_compose(mut e, mut sh, ev.t_ns)
+            let _ = redo(mut e)
+            true
+        }
+        ui.EditKey.Copy => {
+            e.focused = true
+            let _ = in_end_compose(mut e, mut sh, ev.t_ns)
+            if e.sel.anchor != e.sel.caret {
+                let piece = selected(e)
+                let _ = clip_write(mut e, sh, piece)
+            }
+            true
+        }
+        ui.EditKey.Cut => {
+            e.focused = true
+            let _ = in_end_compose(mut e, mut sh, ev.t_ns)
+            if e.sel.anchor != e.sel.caret {
+                let piece = selected(e)
+                if clip_write(mut e, sh, piece) {
+                    let _ = insert(mut e, "", .Separate, ev.t_ns)
+                }
+            }
+            true
+        }
+        ui.EditKey.Paste => {
+            e.focused = true
+            let _ = in_end_compose(mut e, mut sh, ev.t_ns)
+            let raw = clip_read(e, sh)
+            let _ = in_paste_raw(mut e, raw, ev.t_ns)
+            true
+        }
+        ui.EditKey.Move { unit, right, extend } => {
+            e.focused = true
+            let _ = in_end_compose(mut e, mut sh, ev.t_ns)
+            if unit is .Line { in_prep_lines(mut e, mut sh, false) }
+            in_move(mut e, unit, in_dir(right), extend)
+            true
+        }
+        ui.EditKey.Delete { unit, right } => {
+            e.focused = true
+            let _ = in_end_compose(mut e, mut sh, ev.t_ns)
+            if (unit is .Line) && e.sel.anchor == e.sel.caret { in_prep_lines(mut e, mut sh, false) }
+            in_delete(mut e, unit, in_dir(right), ev.t_ns)
+            true
+        }
+        ui.EditKey.Pass => {
+            if key is .Up || key is .Down {
+                let dir = in_dir(key is .Down)
+                if !mods.cmd && !mods.opt && !mods.ctrl {
+                    e.focused = true
+                    let _ = in_end_compose(mut e, mut sh, ev.t_ns)
+                    in_prep_lines(mut e, mut sh, false)
+                    in_move_vert(mut e, dir, mods.shift, 1)
+                    return true
+                }
+                if mods.cmd && !mods.opt && !mods.ctrl {
+                    e.focused = true
+                    let _ = in_end_compose(mut e, mut sh, ev.t_ns)
+                    in_move_doc_edge(mut e, dir, mods.shift)
+                    return true
+                }
+                if mods.opt && !mods.cmd && !mods.ctrl {
+                    e.focused = true
+                    let _ = in_end_compose(mut e, mut sh, ev.t_ns)
+                    in_move_para(mut e, dir, mods.shift)
+                    return true
+                }
+                return false
+            }
+            if (key is .PageUp || key is .PageDown) && !mods.cmd && !mods.opt && !mods.ctrl {
+                e.focused = true
+                let _ = in_end_compose(mut e, mut sh, ev.t_ns)
+                in_prep_lines(mut e, mut sh, false)
+                let rows = in_page_rows(e)
+                in_move_vert(mut e, in_dir(key is .PageDown), mods.shift, rows)
+                return true
+            }
+            if std.os.macos() && mods.ctrl && !mods.cmd && !mods.opt {
+                let ch: u32 = match key {
+                    ui.slab.KeyIn.Char { ch } => if ch >= 'A' && ch <= 'Z' { ch + 32u32 } else { ch }
+                    _ => 0u32
+                }
+                if ch == 'n' || ch == 'p' {
+                    e.focused = true
+                    let _ = in_end_compose(mut e, mut sh, ev.t_ns)
+                    in_prep_lines(mut e, mut sh, false)
+                    in_move_vert(mut e, in_dir(ch == 'n'), mods.shift, 1)
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+pub fn input(mut e: Editor, mut sh: ui.WindowShell, ev: ui.HostEvent) -> bool needs { ui.WindowHost } {
+    if ev.kind == ui.EV_KEY {
+        if !in_key(mut e, mut sh, ev) { return false }
+        relayout(mut e, mut sh)
+        return true
+    }
+    if ev.kind == ui.EV_TEXT {
+        let mods = ui.mac_mods(ev.mods)
+        if mods.cmd || mods.ctrl || !in_valid_scalar(ev.b) { return false }
+        e.focused = true
+        let _ = in_end_compose(mut e, mut sh, ev.t_ns)
+        let _ = insert(mut e, std.text.from_scalar(ev.b.to_u32()), .Typing, ev.t_ns)
+        relayout(mut e, mut sh)
+        return true
+    }
+    if ev.kind == ui.EV_PREEDIT {
+        e.focused = true
+        let raw = ui.field_ime_text(sh.host_handle(), ev)
+        in_preedit(mut e, raw, ev.a, ev.b)
+        relayout(mut e, mut sh)
+        return true
+    }
+    if ev.kind == ui.EV_COMMIT {
+        e.focused = true
+        let raw = ui.field_ime_text(sh.host_handle(), ev)
+        if sh.host_handle() == 0 && raw.len() == 0 && in_valid_scalar(ev.b) {
+            raw = std.text.from_scalar(ev.b.to_u32())
+        }
+        in_commit(mut e, raw, ev.mods, ev.t_ns)
+        relayout(mut e, mut sh)
+        return true
+    }
+    if ev.kind == ui.EV_DOWN {
+        let px = ev.a.to_f32() / 16.0
+        let py = ev.b.to_f32() / 16.0
+        if !e.view.contains(px, py) { return false }
+        e.focused = true
+        let _ = in_end_compose(mut e, mut sh, ev.t_ns)
+        in_prep_lines(mut e, mut sh, true)
+        in_press(mut e, px, py, ui.mac_mods(ev.mods).shift, ev.t_ns)
+        relayout(mut e, mut sh)
+        return true
+    }
+    if ev.kind == ui.EV_MOVE {
+        // (-1, -1) is the host's word for a pointer that left the window: there is nothing to
+        // hit, and a drag in progress keeps the selection it has.
+        if ev.a == -16 && ev.b == -16 {
+            e.pointer.last_x = -1.0
+            e.pointer.last_y = -1.0
+            return false
+        }
+        let px = ev.a.to_f32() / 16.0
+        let py = ev.b.to_f32() / 16.0
+        if !(e.pointer.grip is .Idle) { in_prep_lines(mut e, mut sh, true) }
+        if !in_drag(mut e, px, py) { return false }
+        relayout(mut e, mut sh)
+        return true
+    }
+    if ev.kind == ui.EV_UP {
+        if !in_release(mut e) { return false }
+        relayout(mut e, mut sh)
+        return true
+    }
+    if ev.kind == ui.EV_SCROLL {
+        if !e.view.contains(e.pointer.last_x, e.pointer.last_y) { return false }
+        in_prep_lines(mut e, mut sh, true)
+        let dy = -(ev.b.to_f32() / 16.0)
+        if !scroll_by(mut e, dy) { return false }
+        e.reveal = false
+        relayout(mut e, mut sh)
+        return true
+    }
+    if ev.kind == ui.EV_BLUR {
+        e.pointer.grip = .Idle
+        let _ = in_end_compose(mut e, mut sh, ev.t_ns)
+        relayout(mut e, mut sh)
+        return false
+    }
+    false
+}
+
+pub fn focus(mut e: Editor, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+    e.focused = true
+    touch(mut e)
+    relayout(mut e, mut sh)
+}
+
+pub fn blur(mut e: Editor, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+    let _ = in_end_compose(mut e, mut sh, 0)
+    e.pointer = Pointer { last_x: e.pointer.last_x, last_y: e.pointer.last_y }
+    e.focused = false
+    relayout(mut e, mut sh)
+}
+
+pub fn contains(e: Editor, ev: ui.HostEvent) -> bool {
+    e.view.contains(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
+}
+
+pub fn paste(mut e: Editor, mut sh: ui.WindowShell, text: str) -> bool needs { ui.WindowHost } {
+    let committed = in_end_compose(mut e, mut sh, 0)
+    let changed = in_paste_raw(mut e, text, 0)
+    relayout(mut e, mut sh)
+    committed || changed
+}
+
+pub fn select_all(mut e: Editor) {
+    let _ = unmark(mut e)
+    e.ended_preedit = false
+    let n = e.doc.text.len()
+    place(mut e, 0, n)
+}

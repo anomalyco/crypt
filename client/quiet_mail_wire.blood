@@ -1,0 +1,116 @@
+/// The quiet menu's side of the wire: its three commands written as the service's `Command`
+/// reads them (Quiet, Mute, Block), and the `Quiet` answer and a summary's `people` read into
+/// rows. What the service sends is not trusted to be well made: a row no step could act on is
+/// left out.
+namespace crypt
+
+/// Whether `address` is one a block can name: 3 to 320 bytes, one @ with something on each
+/// side of it, no space and no control.
+pub fn quiet_address_ok(address: str) -> bool {
+    let n = address.len()
+    if n < 3 || n > 320 { return false }
+    let found = false
+    for i in 0..n {
+        let b = address.byte(i)
+        if b <= 32 || b == 127 { return false }
+        if b == '@' {
+            if found || i == 0 || i + 1 == n { return false }
+            found = true
+        }
+    }
+    found
+}
+
+/// The address as the service keys a block: no space around it, ASCII letters lowered. "" for
+/// one a block can't name.
+pub fn quiet_address(raw: str) -> str {
+    let address = std.text.ascii_lower_str(raw.trim())
+    if quiet_address_ok(address) { address } else { "" }
+}
+
+/// A name for one line of the menu: controls become spaces, and it is cut to `max_bytes`.
+fn quiet_clean(text: str, max_bytes: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 32 || b == 127 { b = ' ' }
+        out.push_byte(b)
+    }
+    let clean = out.to_str() ?? ""
+    first_words(clean.trim(), max_bytes)
+}
+
+/// The command's JSON. A block names the conversation it was asked from; a sender unblocked
+/// from the blocked senders' own list names none (`"from":null`).
+pub fn quiet_command(ask: QuietAsk) -> str {
+    match ask {
+        .Lists => "\"Quiet\""
+        .Mute { key, on } => "{\"Mute\":{\"key\":${wire_key_json(key)},\"on\":${on}}}"
+        .Block { address, name, on, from } => {
+            let addr = std.json.encode(address)
+            let who = std.json.encode(name)
+            let key = if from.none() { "null" } else { wire_key_json(from) }
+            "{\"Block\":{\"address\":${addr},\"name\":${who},\"on\":${on},\"from\":${key}}}"
+        }
+    }
+}
+
+/// A row's address as the service keys it, when a block can name it and no earlier row had
+/// it: it is then kept in `seen`, so each sender is listed once, as first named.
+fn quiet_first_address(e: std.json.Value, mut seen: Map<str, bool>) -> Option<str> {
+    let address = quiet_address(word(e, "address"))
+    if address == "" || seen.contains(address) { return .None }
+    seen.insert(address.clone(), true)
+    .Some(address)
+}
+
+/// The `Quiet` answer: its muted conversations and its blocked senders, in its order (newest
+/// first), each once, `QUIET_MUTED_MAX` and `QUIET_BLOCKED_MAX` at most. None for anything
+/// not shaped so.
+pub fn quiet_lists(data: std.json.Value) -> Option<QuietLists> {
+    if !(data is .Object { .. }) { return .None }
+    let muted = field(data, "muted")
+    let blocked = field(data, "blocked")
+    if !(muted is .List { .. }) || !(blocked is .List { .. }) { return .None }
+    let lists = QuietLists {}
+    let conversations: Map<str, bool> = Map.new()
+    for i in 0..length(muted) {
+        let e = wire_at(muted, i)
+        let account = word(e, "a")
+        let conversation = word(e, "conversation")
+        if account == "" || conversation == "" { continue }
+        // The length marks where the account ends, whatever characters the two IDs hold.
+        let key = "${account.len()}:${account}${conversation}"
+        if conversations.contains(key) { continue }
+        conversations.insert(key, true)
+        lists.muted.push(QuietMuted { account, conversation, at_ms: wire_signed(e, "at_ms") })
+        if lists.muted.len() == QUIET_MUTED_MAX { break }
+    }
+    let addresses: Map<str, bool> = Map.new()
+    for i in 0..length(blocked) {
+        let e = wire_at(blocked, i)
+        let .Some(address) = quiet_first_address(e, mut addresses) else { continue }
+        let name = quiet_clean(word(e, "name"), 120)
+        lists.blocked.push(QuietBlocked { address, name, at_ms: wire_signed(e, "at_ms") })
+        if lists.blocked.len() == QUIET_BLOCKED_MAX { break }
+    }
+    .Some(lists)
+}
+
+/// A summary's `people` as who Block can be about, in its order: whoever wrote in the
+/// conversation and is not the person, each address once, `QUIET_SENDERS_MAX` at most. What
+/// is no list has no rows.
+pub fn quiet_people(list: std.json.Value) -> Vec<QuietSender> {
+    let senders: Vec<QuietSender> = []
+    let addresses: Map<str, bool> = Map.new()
+    for i in 0..length(list) {
+        let e = wire_at(list, i)
+        if !wire_flag(e, "sender") || wire_flag(e, "me") { continue }
+        let .Some(address) = quiet_first_address(e, mut addresses) else { continue }
+        let name = quiet_clean(word(e, "name"), 120)
+        if name == "" { name = address.clone() }
+        senders.push(QuietSender { address, name })
+        if senders.len() == QUIET_SENDERS_MAX { break }
+    }
+    senders
+}

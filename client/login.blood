@@ -1,0 +1,333 @@
+namespace crypt
+
+/// Only the locally launched process can provision a provider run. This
+/// record lives for that run; it is never serialized into the profile, a
+/// diagnostic, the command stream or a local service event.
+pub struct SignIn {
+    /// Nonzero only for the native sign-in which issued this session.
+    window_ticket: u64 = 0
+    expires_ns: u64 = 0
+    expires_ms: u64 = 0
+    kind: str
+    account: str
+    address: str
+    username: str
+    secret: str
+    smtp_oauth: bool
+    smtp_secret: str
+    smtp_username: str
+    oauth: bool
+    host: str
+    port: u16
+    smtp_host: str
+    smtp_port: u16
+    head_only: bool = false
+    retry: bool = false
+    page_limit: u64 = 0
+    send: bool
+    write: bool
+    folder: str
+}
+
+fn login_part(value: str, limit: u64) -> bool {
+    if value == "" || value.len() > limit { return false }
+    for b in 0..value.len() {
+        if value.byte(b) < 32 || value.byte(b) == 127 { return false }
+    }
+    true
+}
+
+fn login_auth(user: str, secret: str, oauth: bool) -> provider.SignIn {
+    if oauth { .OAuth { user: user.clone(), token: secret.clone() } }
+    else { .Password { user: user.clone(), secret: secret.clone() } }
+}
+
+priv fn login_fields(v: std.json.Value) -> bool {
+    let .Object { keys, values } = v else { return false }
+    if keys.len() > 15 || keys.len() != values.len() { return false }
+    for i in 0..keys.len() {
+        let name = keys.get(i)
+        for j in 0..i { if keys.get(j) == name { return false } }
+        match name {
+            "kind" | "address" | "username" | "host" | "mailbox" | "password" | "access_token" |
+            "smtp_host" | "smtp_username" | "smtp_password" | "smtp_access_token" => {
+                if !(values.get(i) is .Str { .. }) { return false }
+            }
+            "send" | "write" => if !(values.get(i) is .Bool { .. }) { return false }
+            "port" | "smtp_port" => if !(values.get(i) is .Number { .. }) { return false }
+            _ => return false
+        }
+    }
+    true
+}
+
+fn login_port(v: std.json.Value, name: str, fallback: u16) -> Option<u16> {
+    let value = field(v, name)
+    if value is .Null { return .Some(fallback) }
+    if !(value is .Number { .. }) { return .None }
+    let n = wire_num(v, name)
+    if n < 1 || n > 65535 { return .None }
+    .Some(n.to_u16())
+}
+
+fn login_str(v: std.json.Value, name: str) -> str {
+    let .Str { value } = field(v, name) else { return "" }
+    value.clone()
+}
+
+fn login_account(kind: str, host: str, port: u16, username: str, address: str) -> str {
+    let identity = "${kind}\n${std.text.ascii_lower_str(host)}\n${port}\n${username}\n${std.text.ascii_lower_str(address)}"
+    "${kind}:${post.sha256_hex(identity)}"
+}
+
+pub fn read_sign_in() -> Option<SignIn> needs { std.sys.Stdio } {
+    let raw = try { std.sys.Stdio.read_all_bytes(65536)? } catch { std.sys.IoError { .. } => return .None }
+    let v = std.json.decode_value_bytes(raw.view_of(), 8) ?? std.json.Value.Null
+    parse_login(v)
+}
+
+pub const LOGIN_LIMIT: u64 = 32
+
+/// Provision a window or the local service in one validated read. A bad
+/// element or repeated account invalidates the whole input, before any dial.
+/// Pull and flush intentionally continue to accept exactly one login.
+pub fn read_sessions() -> Option<Vec<SignIn>> needs { std.sys.Stdio } {
+    let raw = try { std.sys.Stdio.read_all_bytes(1048576)? } catch { std.sys.IoError { .. } => return .None }
+    let v = std.json.decode_value_bytes(raw.view_of(), 8) ?? std.json.Value.Null
+    let sessions: Vec<SignIn> = []
+    if v is .List { items } {
+        if items.len() == 0 || items.len() > LOGIN_LIMIT { return .None }
+        for i in 0..items.len() {
+            let login = parse_login(items.get(i))?
+            for existing in sessions {
+                if existing.account == login.account { return .None }
+            }
+            sessions.push(move login)
+        }
+    } else {
+        sessions.push(parse_login(v)?)
+    }
+    .Some(move sessions)
+}
+
+priv fn parse_login(v: std.json.Value) -> Option<SignIn> {
+    if !login_fields(v) { return .None }
+    let kind = login_str(v, "kind")
+    if kind != "gmail" && kind != "imap" { return .None }
+    let address = login_str(v, "address")
+    if !letter.mailbox_valid(address) || !login_part(address, 320) { return .None }
+    let user = login_str(v, "username")
+    let username = if user == "" { address.clone() } else { user.clone() }
+    if !login_part(username, 512) { return .None }
+    let bearer = login_str(v, "access_token")
+    let password = login_str(v, "password")
+    let oauth = bearer != ""
+    if (oauth && password != "") || (!oauth && kind == "gmail") { return .None }
+    let secret = if oauth { bearer.clone() } else { password.clone() }
+    if !login_part(secret, 32768) { return .None }
+    let host = if kind == "gmail" { "gmail.googleapis.com" } else { login_str(v, "host") }
+    let send = wire_flag(v, "send")
+    let write = wire_flag(v, "write")
+    let smtp_host = login_str(v, "smtp_host")
+    let smtp_password = login_str(v, "smtp_password")
+    let smtp_bearer = login_str(v, "smtp_access_token")
+    let smtp_user = login_str(v, "smtp_username")
+    let smtp_username = if smtp_user == "" { username.clone() } else { smtp_user.clone() }
+    if provider.wire_host(host) is .None || !login_part(smtp_username, 512) { return .None }
+    if kind == "imap" && send {
+        if provider.wire_host(smtp_host) is .None { return .None }
+    } else if smtp_host != "" || smtp_user != "" || smtp_password != "" || smtp_bearer != "" ||
+              !(field(v, "smtp_port") is .Null) { return .None }
+    if smtp_password != "" && smtp_bearer != "" { return .None }
+    let same_login = host.eq_ignore_ascii_case(smtp_host) && smtp_username == username
+    // Separate servers and identities require separate, explicit credentials.
+    let smtp_secret = if smtp_bearer != "" { smtp_bearer.clone() }
+        else if smtp_password != "" { smtp_password.clone() }
+        else if same_login && send { secret.clone() } else { "" }
+    let smtp_oauth = smtp_bearer != "" || (smtp_password == "" && same_login && oauth)
+    if send && kind == "imap" && !login_part(smtp_secret, 32768) { return .None }
+    let port = login_port(v, "port", if kind == "gmail" { 443 } else { 993 })?
+    let smtp_port = login_port(v, "smtp_port", 465)?
+    let mailbox = login_str(v, "mailbox")
+    let folder = if mailbox == "" { "INBOX" } else { mailbox.clone() }
+    if !login_part(folder, 512) { return .None }
+    if kind == "gmail" && (!provider.wire_token_ok(secret) || port != 443 || username != address || folder != "INBOX" || login_str(v, "host") != "") { return .None }
+    let account = login_account(kind, host, port, username, address)
+    .Some(SignIn { kind, account, address, username, secret, smtp_secret, smtp_username, oauth, smtp_oauth, host, port, smtp_host, smtp_port, send, write, folder })
+}
+
+/// Only the local window can initiate this transfer. Keep the supplied secret
+/// out of the service protocol, request journal and error path.
+fn window_sign_in(mut db: sqlite.Db, mut logins: Vec<SignIn>, ticket: u64, address: str, host: str, port: u16, user: str, secret: str) -> str
+    needs { provider.MailWire, std.sys.Clock, std.sys.Time, sqlite.SqliteSys } {
+    if ticket == 0 || !letter.mailbox_valid(address) || !login_part(address, 320) || provider.wire_host(host) is .None ||
+            port == 0 || !login_part(user, 512) || !login_part(secret, 32768) {
+        return "{\"err\":\"Invalid\"}"
+    }
+    let live = post.path_state(mut db) catch { _ => return "{\"err\":\"Storage\"}" }
+    if live.path == "Offline" { return "{\"err\":\"Offline\"}" }
+    if live.limited() { return "{\"err\":\"Limited\"}" }
+    let account = login_account("imap", host, port, user, address)
+    let slot = logins.len()
+    for i in 0..logins.len() {
+        if logins[i].account == account {
+            if logins[i].window_ticket == 0 { return "{\"err\":\"Active\"}" }
+            slot = i
+            break
+        }
+    }
+    if slot >= LOGIN_LIMIT { return "{\"err\":\"Full\"}" }
+    let login = SignIn {
+        kind: "imap", account, address: address.clone(), host: host.clone(), port,
+        username: user.clone(), secret: secret.clone(), oauth: false, folder: "INBOX",
+        smtp_host: "", smtp_port: 465, smtp_username: "", smtp_secret: "", smtp_oauth: false,
+        send: false, write: true, window_ticket: ticket,
+    }
+    // Authenticate before registering an account. A failed reconnect must
+    // never replace another login already serving the window.
+    try {
+        let _ = transfer_mail(mut db, login, true)?
+    } catch {
+        provider.ProviderError.Authorization => return "{\"err\":\"SignInNeeded\"}"
+        provider.ProviderError.Tls => return "{\"err\":\"Tls\"}"
+        sqlite.SqliteError { .. } => return "{\"err\":\"Storage\"}"
+        _ => return "{\"err\":\"Offline\"}"
+    }
+    if slot < logins.len() { logins[slot] = move login }
+    else { logins.push(move login) }
+    "{\"ok\":\"Configured\"}"
+}
+
+/// Look up the endpoint on the local owner only. No account login is part of
+/// Directory or a service response. The window displays the exact destination
+/// again before opening its secure field.
+fn setup_recall(mut db: sqlite.Db, account: str, smtp: bool) -> str needs { sqlite.SqliteSys, std.sys.Time } {
+    let old = post.account_remote(mut db, account) catch { _ => return "{\"err\":\"Storage\"}" }
+    let .Some(a) = old else { return "{\"err\":\"Invalid\"}" }
+    if !a.enabled || !(a.kind is .Imap) || !(a.imap.security is .Tls) {
+        return "{\"err\":\"Invalid\"}"
+    }
+    if smtp && a.smtp.host == "" { return local_command(mut db, setup_discover_command(a.address)) }
+    if smtp && !(a.smtp.security is .Tls) { return "{\"err\":\"Invalid\"}" }
+    let server = if smtp { a.smtp.clone() } else { a.imap.clone() }
+    let channel = if smtp { "smtp" } else { "imap" }
+    let address = std.json.encode(a.address)
+    let host = std.json.encode(server.host)
+    let user = std.json.encode(server.user)
+    let target = "{\"host\":${host},\"port\":${server.port},\"security\":\"Implicit\",\"username\":{\"Literal\":${user}}}"
+    "{\"ok\":{\"DiscoveredAccount\":{\"saved\":true,\"discovery\":{\"address\":${address},\"${channel}\":[${target}]}}}}"
+}
+
+fn setup_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, demo: bool, move entry: SetupEntry) -> str
+    needs { NativeKeychain, provider.MailWire, std.sys.Clock, std.sys.Time, sqlite.SqliteSys } {
+    defer { entry.secret.wipe() }
+    if demo || entry.ticket == 0 || entry.port == 143 { return "{\"err\":\"Invalid\"}" }
+    if entry.smtp { return setup_smtp(mut db, mut logins, profile_dir, mut entry) }
+    let account = login_account("imap", entry.host, entry.port, entry.username, entry.address)
+    let old = post.account_remote(mut db, account) catch { _ => return "{\"err\":\"Storage\"}" }
+    if entry.rejoin != "" {
+        if entry.rejoin != account { return "{\"err\":\"Stale\"}" }
+        let .Some(a) = old else { return "{\"err\":\"Stale\"}" }
+        if !a.enabled || !(a.kind is .Imap) || !(a.imap.security is .Tls) ||
+            !a.address.eq_ignore_ascii_case(entry.address) || !a.imap.host.eq_ignore_ascii_case(entry.host) ||
+            a.imap.port != entry.port.to_u32() || a.imap.user != entry.username {
+            return "{\"err\":\"Stale\"}"
+        }
+        for current in logins {
+            if current.account == account && current.window_ticket == 0 { return "{\"err\":\"Active\"}" }
+        }
+    } else if old is .Some(_) { return "{\"err\":\"Stale\"}" }
+    let secret = entry.secret.reveal()
+    let answer = window_sign_in(mut db, mut logins, entry.ticket, entry.address, entry.host, entry.port, entry.username, secret)
+    if answer == "{\"ok\":\"Configured\"}" {
+        if profile_dir != "" {
+            let stored = match kc_load_silent(profile_dir, account) {
+                .Ok { value: prev } => prev
+                _ => StoredSecret {}
+            }
+            stored.kind = "imap"
+            stored.account = account.clone()
+            stored.secret = secret
+            stored.host = entry.host.clone()
+            stored.port = entry.port
+            stored.tls = "tls"
+            stored.user = entry.username.clone()
+            stored.write = true
+            if kc_save(profile_dir, stored.clone()) {
+                let _ = kc_meta_put(mut db, stored, entry.address, "", wall_ms()) catch { _ => () }
+            }
+        }
+        return "{\"ok\":\"Configured\",\"reading\":${std.json.encode(account)}}"
+    }
+    answer
+}
+
+/// Sending has its own sign-in. The incoming credential is never used at
+/// another host. A successful check authenticates and quits without sending.
+fn setup_smtp(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, mut entry: SetupEntry) -> str
+    needs { NativeKeychain, provider.MailWire, std.sys.Clock, std.sys.Time, sqlite.SqliteSys } {
+    if entry.rejoin == "" || !sending_port(entry.port) || provider.wire_host(entry.host) is .None ||
+        !login_part(entry.username, 512) { return "{\"err\":\"Invalid\"}" }
+    let remote = post.account_remote(mut db, entry.rejoin) catch { _ => return "{\"err\":\"Storage\"}" }
+    let .Some(a) = remote else { return "{\"err\":\"Stale\"}" }
+    if !a.enabled || !(a.kind is .Imap) || !a.address.eq_ignore_ascii_case(entry.address) ||
+        !(a.imap.security is .Tls) || a.imap.port > 65535 ||
+        login_account("imap", a.imap.host, a.imap.port.to_u16(), a.imap.user, a.address) != entry.rejoin {
+        return "{\"err\":\"Stale\"}"
+    }
+    if a.smtp.host != "" && (!a.smtp.host.eq_ignore_ascii_case(entry.host) ||
+        a.smtp.port != entry.port.to_u32() || !(a.smtp.security is .Tls) || a.smtp.user != entry.username) {
+        return "{\"err\":\"Stale\"}"
+    }
+    let live = post.path_state(mut db) catch { _ => return "{\"err\":\"Storage\"}" }
+    if live.path == "Offline" { return "{\"err\":\"Offline\"}" }
+    for i in 0..logins.len() {
+        if logins[i].account != entry.rejoin || logins[i].kind != "imap" { continue }
+        if logins[i].window_ticket == 0 || logins[i].send { return "{\"err\":\"Active\"}" }
+        let login = logins[i].clone()
+        login.window_ticket = entry.ticket
+        login.smtp_host = entry.host.clone()
+        login.smtp_port = entry.port
+        login.smtp_username = entry.username.clone()
+        login.smtp_secret = entry.secret.reveal()
+        login.smtp_oauth = false
+        login.send = true
+        if !login_part(login.smtp_secret, 1024) { return "{\"err\":\"Invalid\"}" }
+        let server = provider.MailServer { host: login.smtp_host.clone(), port: login.smtp_port }
+        let auth = login_auth(login.smtp_username, login.smtp_secret, false)
+        try {
+            provider.smtp_check(server, auth, provider.WireLimits { total_ms: 30000 })?
+            register_login(mut db, login, true)?
+            post.transfer_options(mut db, login.account, true, login.write)?
+        } catch {
+            provider.ProviderError.Authorization => return "{\"err\":\"SignInNeeded\"}"
+            provider.ProviderError.Tls => return "{\"err\":\"Tls\"}"
+            sqlite.SqliteError { .. } => return "{\"err\":\"Storage\"}"
+            post.Fault { .. } => return "{\"err\":\"Stale\"}"
+            _ => return "{\"err\":\"Offline\"}"
+        }
+        if profile_dir != "" {
+            let stored = match kc_load_silent(profile_dir, login.account) {
+                .Ok { value: prev } => prev
+                _ => StoredSecret {
+                    kind: login.kind.clone(), account: login.account.clone(), secret: login.secret.clone(),
+                    host: login.host.clone(), port: login.port, tls: "tls", user: login.username.clone(),
+                    write: login.write,
+                }
+            }
+            stored.account = login.account.clone()
+            stored.smtp_host = login.smtp_host.clone()
+            stored.smtp_port = login.smtp_port
+            stored.smtp_tls = "tls"
+            stored.smtp_user = login.smtp_username.clone()
+            stored.smtp_secret = login.smtp_secret.clone()
+            stored.send = true
+            if kc_save(profile_dir, stored.clone()) {
+                let _ = kc_meta_put(mut db, stored, login.address, "", wall_ms()) catch { _ => () }
+            }
+        }
+        logins[i] = move login
+        return "{\"ok\":\"Configured\",\"sending\":${std.json.encode(entry.rejoin)}}"
+    }
+    "{\"err\":\"NotConnected\"}"
+}

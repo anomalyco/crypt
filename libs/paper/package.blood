@@ -1,0 +1,8 @@
+Package {
+    name: "paper"
+    ffi: .Some { value: Ffi {} }
+    deps: [
+        Dep { name: "letter" }
+        Dep { name: "ui", allow_ffi: true }
+    ]
+}

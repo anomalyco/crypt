@@ -1,0 +1,1052 @@
+/// The typed boundary between the store and the app's transport worker: provider accounts,
+/// what a pull found, mail on its way out, and changes a provider still has to make.
+///
+/// Nothing here opens a socket, reads a credential or encodes a message: the worker signs in,
+/// speaks IMAP, SMTP and the Gmail API, builds MIME, and tells the store what happened through
+/// the functions below. Each is one transaction of its own: it changes everything it says or
+/// nothing, fails `Fault { kind: .Busy }` when another connection holds the database, and is
+/// refused (`.Invalid`: no such account, place, send or intent; `.Stale`: not in the state the
+/// call needs; `.ReadOnly`: local or sample mail, which never reaches a server; `.Offline`: a
+/// provider account that is switched off) before anything is written. None of them is reachable
+/// through `run`: a client command never makes a transport transition.
+///
+///   accounts   account_put · account_remote · accounts_remote
+///   pulls      sync_places · sync_place_list · sync_progress · sync_known · sync_apply
+///   sends      delivery_recover · delivery_wake · delivery_claim · delivery_claim_next ·
+///              delivery_settle · delivery_state
+///   changes    intents_recover · intents_pending · intents_claim · intents_settle
+///
+/// This file also holds what the three lanes behind those functions share: the account gate,
+/// places, streams, copies, and `restate`, which makes a message what its provider copies say.
+namespace post
+
+/// Which provider an account is at.
+@derive(Copy, Eq)
+pub enum RemoteKind {
+    Imap
+    Gmail
+}
+
+/// As `remotes.provider` and `accounts.kind` write it: "imap" or "gmail".
+pub fn RemoteKind.word(k: RemoteKind) -> str {
+    match k {
+        .Imap => "imap",
+        .Gmail => "gmail",
+    }
+}
+
+pub fn remote_kind_of(word: str) -> Option<RemoteKind> {
+    if word == "imap" { return .Some(RemoteKind.Imap) }
+    if word == "gmail" { return .Some(RemoteKind.Gmail) }
+    .None
+}
+
+/// How a connection is protected: TLS from the first byte, or STARTTLS before anything else.
+@derive(Copy, Eq)
+pub enum Security {
+    Tls
+    StartTls
+}
+
+pub fn Security.word(s: Security) -> str {
+    match s {
+        .Tls => "tls",
+        .StartTls => "starttls",
+    }
+}
+
+priv fn ac_security_of(word: str) -> Security {
+    if word == "starttls" { Security.StartTls } else { Security.Tls }
+}
+
+/// Where one of an account's servers is, and the name to sign in as. Never a password or a token.
+pub struct Endpoint {
+    host: str = ""
+    port: u32 = 0
+    security: Security = .Tls
+    user: str = ""
+}
+
+/// A provider account as the transport registers it. `address` is its own address (the From of
+/// what it sends), `owner` the person's name, `name` what the account is called ("" keeps the
+/// name it has, or its address when new). `imap` and `smtp` are for an IMAP account; a Gmail
+/// account leaves them empty.
+pub struct Remote {
+    account: str
+    kind: RemoteKind
+    address: str
+    owner: str = ""
+    name: str = ""
+    enabled: bool = true
+    imap: Endpoint = Endpoint {}
+    smtp: Endpoint = Endpoint {}
+}
+
+/// What a provider place is for (`places.role`).
+@derive(Copy, Eq)
+pub enum PlaceRole {
+    Inbox
+    Sent
+    Drafts
+    Trash
+    Junk
+    /// Mail held outside every mailbox: IMAP's Archive or All Mail. It has no local mailbox.
+    Archive
+    /// A folder or label of the person's.
+    Custom
+}
+
+pub fn PlaceRole.word(r: PlaceRole) -> str {
+    match r {
+        .Inbox => "inbox",
+        .Sent => "sent",
+        .Drafts => "drafts",
+        .Trash => "trash",
+        .Junk => "junk",
+        .Archive => "archive",
+        .Custom => "custom",
+    }
+}
+
+/// The role a `places.role` word names; anything unknown is a custom place.
+pub fn place_role_of(word: str) -> PlaceRole {
+    if word == "inbox" { PlaceRole.Inbox }
+    else if word == "sent" { PlaceRole.Sent }
+    else if word == "drafts" { PlaceRole.Drafts }
+    else if word == "trash" { PlaceRole.Trash }
+    else if word == "junk" { PlaceRole.Junk }
+    else if word == "archive" { PlaceRole.Archive }
+    else { PlaceRole.Custom }
+}
+
+/// One place of a provider account, as the transport names it. `key` is the transport's own
+/// name for it and never changes (IMAP: the mailbox key every one of its message keys begins
+/// with; Gmail: the label ID); `remote` is the name the server knows it by (IMAP: the mailbox
+/// name for commands; Gmail: the label's name). `name` is what a custom place is called here
+/// ("Projects/Alpha"; "" is `remote`).
+pub struct Place {
+    key: str
+    remote: str
+    role: PlaceRole
+    name: str = ""
+}
+
+/// A registered place with the progress of its pull. `mailbox` is the local mailbox its mail is
+/// filed in ("" for none: an archive place). The progress members are those of `SyncProgress`
+/// for the place's own stream (an IMAP mailbox); a Gmail label has no stream of its own.
+pub struct PlaceState {
+    key: str
+    remote: str
+    role: PlaceRole
+    mailbox: str = ""
+    validity: u32 = 0
+    checkpoint: str = ""
+    cursor: str = ""
+    resetting: bool = false
+}
+
+/// How far a stream's pulls have come (`streams`). `checkpoint` is what the last complete pull
+/// ended with ("" before one), `cursor` where an unfinished pull goes on ("" none), `validity`
+/// the IMAP UIDVALIDITY the store's copies belong to (0: none yet, or Gmail). `resetting`: a
+/// listing from nothing is under way and copies from before it are still held.
+pub struct SyncProgress {
+    validity: u32 = 0
+    checkpoint: str = ""
+    cursor: str = ""
+    resetting: bool = false
+    synced_ms: u64 = 0
+}
+
+/// One IMAP copy the store holds for a mailbox, with the flags the provider last said.
+@derive(Copy, Eq)
+pub struct SyncSeen {
+    uid: u32
+    unread: bool
+    starred: bool
+}
+
+/// A whole message a provider holds: the Append format, with the provider's private key for
+/// this copy and the message's RFC ids. `key` is the provider's key (IMAP:
+/// "<place key>:<UIDVALIDITY>:<UID>"; Gmail: the message ID) and `uid` its IMAP UID (0 for
+/// Gmail). `mid` is the Message-ID without angle brackets ("" none), `refs` the References chain
+/// oldest first with In-Reply-To last. `thread` is the provider's conversation ID (Gmail); ""
+/// lets the store find the conversation from `refs` and `mid` (IMAP). `to` and `cc` are address
+/// lists as text, `date` UTC milliseconds. `places` are the place keys it is in besides the
+/// batch's own (Gmail: its label IDs; IMAP: none). `unread` and `starred` are as the provider
+/// has them. `source` is the message exactly as the provider holds it, kept with a new message so
+/// its original can be saved or forwarded; empty keeps none.
+pub struct SyncMail {
+    key: str
+    uid: u32 = 0
+    mid: str = ""
+    refs: Vec<str> = []
+    thread: str = ""
+    sender: str = ""
+    address: str = ""
+    to: str = ""
+    cc: str = ""
+    subject: str = ""
+    date: i64 = 0
+    text: str = ""
+    html: str = ""
+    unread: bool = false
+    starred: bool = false
+    places: Vec<str> = []
+    files: Vec<in_File> = []
+    source: Vec<u8> = []
+}
+
+/// One fact a pull found, in the order the provider gave it.
+pub enum SyncItem {
+    /// The provider returned a body but it could not be decoded locally.
+    Unreadable { key: str, large: bool }
+    /// The provider holds this copy; nothing else is said. A key the store lacks is answered in
+    /// `SyncReport.missing`: read the message and send it as `Mail`.
+    Present { key: str }
+    /// A copy the store may lack, whole.
+    Mail { mail: SyncMail }
+    /// Seen and flagged as the provider now has them.
+    Flags { key: str, unread: bool, starred: bool }
+    /// Gmail: the whole set of places (label IDs) the message is in, with its flags.
+    Placed { key: str, places: Vec<str>, unread: bool, starred: bool }
+    /// The copy is gone from its place (IMAP expunge, Gmail delete).
+    Removed { key: str }
+}
+
+/// How a batch leaves the pull's durable progress.
+pub enum SyncEnd {
+    /// More batches of this pull follow: progress is untouched.
+    Open
+    /// The pull goes on from `cursor` (kept so a restart can go on from it too).
+    More { cursor: str }
+    /// The pull is complete: `checkpoint` is the progress the next pull starts from.
+    Complete { checkpoint: str }
+}
+
+/// What one pull found, or a part of it: applied whole or not at all, with its progress.
+/// `place` is the stream: "" for a Gmail account's change log, an IMAP mailbox's place key
+/// otherwise. `validity` is the UIDVALIDITY of every key in the batch (0 for Gmail). `reset`
+/// begins a listing from nothing: every copy the store holds for the stream that no batch names
+/// from here to the `Complete` one is void.
+pub struct SyncBatch {
+    /// Provider search and exact lookups must neither drive the stream
+    /// cursor nor announce old matches as new arrivals.
+    targeted: bool = false
+    account: str
+    place: str = ""
+    validity: u32 = 0
+    reset: bool = false
+    items: Vec<SyncItem> = []
+    end: SyncEnd = .Open
+}
+
+/// What a batch did. `stored`: messages new to the store; `linked`: copies joined to a message
+/// it already had; `changed`: messages whose flags or mailboxes changed; `removed`: messages
+/// that went; `missing`: keys named without their message that the store does not hold;
+/// `revision` is the mail revision afterwards.
+pub struct SyncReport {
+    unreadable: u64 = 0
+    stored: u64 = 0
+    linked: u64 = 0
+    changed: u64 = 0
+    removed: u64 = 0
+    missing: Vec<str> = []
+    revision: u64 = 0
+}
+
+/// A claimed send, frozen: everything a transport needs to write the message (`letter.Mail`)
+/// and its envelope, the same on every try. `attempt` is which try this is (from 1): hand it
+/// back to `delivery_settle`. `mid` is the Message-ID without angle brackets; `date_ms` the Date
+/// to write (whole seconds); `name` and `address` the From; `to`, `cc` and `bcc` the recipients
+/// as the person wrote them ("Ana Li <ana@example.invalid>"), Bcc included for the envelope
+/// only; `text` the body with its quote; `in_reply_to` and `references` the ids of what it
+/// answers; `thread` the conversation it belongs to ("" for a new one), for a provider that
+/// threads by id; `files` its attachments' bytes in order.
+pub struct Parcel {
+    id: i64
+    attempt: i64
+    account: str
+    mid: str
+    date_ms: u64
+    name: str
+    address: str
+    to: Vec<str> = []
+    cc: Vec<str> = []
+    bcc: Vec<str> = []
+    subject: str = ""
+    text: str = ""
+    in_reply_to: str = ""
+    references: Vec<str> = []
+    thread: str = ""
+    receipt: bool = false
+    files: Vec<in_File> = []
+}
+
+/// Why a provider refused a send (the wire's SendFailure). Nothing was sent.
+pub enum SendFailure {
+    RecipientRefused
+    MessageTooLarge
+    SignInNeeded
+    SenderNotAllowed
+    RateLimited { retry_after: Option<u64> }
+    /// The server's own words, already made safe to show (at most 160 characters).
+    ServerSaidNo { code: Option<u16>, text: str }
+    SubmissionDisabled
+}
+
+/// What became of a claimed send.
+pub enum Delivered {
+    /// The provider took it. `remote` and `thread` are its own ids for the message and its
+    /// conversation when it gives them (Gmail), "" otherwise (SMTP).
+    /// `source` is the exact submission, before SMTP dot stuffing or Gmail base64url.
+    Accepted { remote: str, thread: str, source: Vec<u8> }
+    /// The provider refused it: nothing was sent and the person must fix something.
+    Rejected { failure: SendFailure }
+    /// Nothing was sent and nothing must be fixed: it waits and goes again. `reason` is why, in
+    /// the wire's words (offline, signIn, serverRefusing, rateLimited, unavailable, other);
+    /// `retry_ms` is when to try again (UTC ms; 0 is now).
+    NotSent { reason: str, retry_ms: u64 }
+    /// Some of it may have left and no answer was read: never sent again unasked.
+    Uncertain
+    /// An uncertain send was looked for at the provider and not found: the person decides.
+    Unconfirmed
+}
+
+/// Where a send stands (the wire's OutgoingChange, for an `outgoing` notice).
+pub struct SendState {
+    id: i64
+    account: str
+    state: str
+    filing: str
+    attempt: i64
+    due_ms: u64
+}
+
+/// The change an intent asks of the provider.
+@derive(Copy, Eq)
+pub enum IntentVerb {
+    Read
+    Unread
+    Star
+    Unstar
+    /// Gmail: out of the inbox.
+    Archive
+    /// Gmail: back into the inbox (`Intent.to` is the inbox label's place key).
+    Inbox
+    Trash
+    /// Gmail: out of the trash.
+    Restore
+    /// IMAP: to the place `Intent.to` (the server's name for it is `Intent.to_remote`).
+    Move
+}
+
+pub fn IntentVerb.word(v: IntentVerb) -> str {
+    match v {
+        .Read => "read",
+        .Unread => "unread",
+        .Star => "star",
+        .Unstar => "unstar",
+        .Archive => "archive",
+        .Inbox => "inbox",
+        .Trash => "trash",
+        .Restore => "restore",
+        .Move => "move",
+    }
+}
+
+pub fn intent_verb_of(word: str) -> Option<IntentVerb> {
+    if word == "read" { return .Some(IntentVerb.Read) }
+    if word == "unread" { return .Some(IntentVerb.Unread) }
+    if word == "star" { return .Some(IntentVerb.Star) }
+    if word == "unstar" { return .Some(IntentVerb.Unstar) }
+    if word == "archive" { return .Some(IntentVerb.Archive) }
+    if word == "inbox" { return .Some(IntentVerb.Inbox) }
+    if word == "trash" { return .Some(IntentVerb.Trash) }
+    if word == "restore" { return .Some(IntentVerb.Restore) }
+    if word == "move" { return .Some(IntentVerb.Move) }
+    .None
+}
+
+/// One change for the provider to make to one copy, as a worker sees it. `attempt` is which try
+/// a claim made it (0 while it was never claimed): hand it back to `intents_settle`. `state` is
+/// `intents.state`. `key` is the copy's provider key, `place` the place it is in ("" for Gmail)
+/// with the server's name for it (`remote`) and its UIDVALIDITY, `uid` its IMAP UID.
+pub struct Intent {
+    id: i64
+    attempt: i64
+    account: str
+    op: i64
+    undo: bool
+    state: str
+    verb: IntentVerb
+    key: str
+    place: str = ""
+    remote: str = ""
+    validity: u32 = 0
+    uid: u32 = 0
+    to: str = ""
+    to_remote: str = ""
+}
+
+/// What the provider did with a claimed intent.
+@derive(Copy, Eq)
+pub enum IntentOutcome {
+    Changed
+    /// Already so.
+    Unchanged
+    Conflict
+    /// The copy is not there now.
+    Gone
+    Denied
+    /// The write may or may not have happened: it stays unresolved and is not repeated.
+    Uncertain
+    /// Copied, but the server did not confirm the new identity; the original was left alone.
+    CopiedUnconfirmed
+    /// Nothing left this machine: it waits its turn again.
+    NotSent
+}
+
+/// Where a moved copy went, when the provider said: its new key and UID. Empty when it did not.
+pub struct Moved {
+    key: str = ""
+    uid: u32 = 0
+}
+
+/// Where an intent stands.
+pub struct IntentState {
+    id: i64
+    account: str
+    state: str
+    attempt: i64
+}
+
+// ---- Shared by the lanes ----------------------------------------------------------------
+
+/// Starts the one transaction of a transport call: a write transaction, or a read snapshot.
+/// Refuses a database that is not this store at this schema; Busy when another connection
+/// holds it.
+pub fn tr_begin(mut db: sqlite.Db, write: bool) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    require_current(mut db)?
+    let begun: Option<sqlite.SqliteError> = try {
+        db.exec(if write { "BEGIN IMMEDIATE" } else { "BEGIN" })?
+        Option<sqlite.SqliteError>.None
+    } catch {
+        err => .Some(err),
+    }
+    if begun is .Some(err) {
+        if is_busy(err) { fail Fault { kind: .Busy } }
+        fail sqlite.SqliteError { kind: err.kind, extended: err.extended, offset: err.offset, message: err.message.clone() }
+    }
+}
+
+/// Ends a transport call's transaction; a commit that fails is rolled back and fails as itself.
+pub fn tr_commit(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    try {
+        db.exec("COMMIT")?
+    } catch {
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+}
+
+/// The provider an account is registered at, whether it is switched on or not; None for local
+/// and sample mail (and an unknown account).
+pub fn remote_kind(mut db: sqlite.Db, account: str) -> Option<RemoteKind> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let word: str = find_text(mut db, "SELECT provider FROM remotes WHERE account = ?1", [.Text(account.clone())])? ?? ""
+    remote_kind_of(word)
+}
+
+/// The gate every transport path passes: the account must be a registered provider account
+/// that is switched on. Invalid for no such account, ReadOnly for local and sample mail (which
+/// never reaches a server), Offline for a provider account that is switched off.
+pub fn remote_gate(mut db: sqlite.Db, account: str) -> RemoteKind needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !account_exists(mut db, account)? { fail invalid() }
+    let st = db.prepare("SELECT provider, enabled FROM remotes WHERE account = ?1")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    if !st.step()? { fail Fault { kind: .ReadOnly } }
+    if st.int(1)? == 0 { fail offline() }
+    let word: str = st.text(0)?
+    let .Some(kind) = remote_kind_of(word) else { fail Fault { kind: .Storage } }
+    kind
+}
+
+/// The local mailbox a place's mail is filed in; None for an archive place and an unknown one.
+pub fn place_mailbox(mut db: sqlite.Db, account: str, key: str) -> Option<str> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    find_text(mut db, "SELECT mailbox FROM places WHERE account = ?1 AND key = ?2", [.Text(account.clone()), .Text(key.clone())])?
+}
+
+/// The key of the place whose mail a local mailbox holds; None when no place maps to it.
+pub fn place_for_mailbox(mut db: sqlite.Db, account: str, mailbox: str) -> Option<str> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    find_text(mut db, "SELECT key FROM places WHERE account = ?1 AND mailbox = ?2 ORDER BY key LIMIT 1", [.Text(account.clone()), .Text(mailbox.clone())])?
+}
+
+/// The key of the account's place of a role (its inbox, its trash, its archive); None when it
+/// has none. With several (two archive places), the first by key.
+pub fn place_for_role(mut db: sqlite.Db, account: str, role: PlaceRole) -> Option<str> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    find_text(mut db, "SELECT key FROM places WHERE account = ?1 AND role = ?2 ORDER BY key LIMIT 1", [.Text(account.clone()), .Text(role.word())])?
+}
+
+/// The name the server knows a place by; "" for an unknown place.
+pub fn place_remote(mut db: sqlite.Db, account: str, key: str) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    find_text(mut db, "SELECT remote FROM places WHERE account = ?1 AND key = ?2", [.Text(account.clone()), .Text(key.clone())])? ?? ""
+}
+
+/// A stream's current epoch; 0 before its first batch.
+pub fn stream_epoch(mut db: sqlite.Db, account: str, place: str) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    get_int(mut db, "SELECT epoch FROM streams WHERE account = ?1 AND place = ?2", [.Text(account.clone()), .Text(place.clone())])?
+}
+
+/// The copy an account holds under a provider key; None when it holds none.
+pub fn copy_cid(mut db: sqlite.Db, account: str, key: str) -> Option<i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    find_int(mut db, "SELECT cid FROM copies WHERE account = ?1 AND key = ?2", [.Text(account.clone()), .Text(key.clone())])?
+}
+
+/// Records a copy of message `rid` and answers its `cid`. `place` is its stream ("" for Gmail),
+/// `epoch` that stream's current epoch, `seen` its IMAP UID (0 for Gmail) with the flags the
+/// provider says, `labels` the place keys a Gmail copy carries. The caller has checked that
+/// the account holds no copy under `key`.
+pub fn copy_add(mut db: sqlite.Db, account: str, key: str, rid: i64, place: str, epoch: i64, seen: SyncSeen, labels: Vec<str>) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "INSERT INTO copies (account, key, rid, place, uid, epoch, unread, starred, labels) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        [.Text(account.clone()), .Text(key.clone()), .Int(rid), .Text(place.clone()), .UInt(seen.uid.to_u64()), .Int(epoch), .Bool(seen.unread), .Bool(seen.starred), .Text(texts_json(labels))])?
+    db.last_insert_rowid()
+}
+
+/// Whether a message has a change the provider has not answered yet (an intent that is queued,
+/// sending or uncertain). While it has, a pull records what the provider says on the message's
+/// copies but leaves the message as the person made it.
+pub fn unresolved(mut db: sqlite.Db, rid: i64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    has_row(mut db, "SELECT 1 FROM intents WHERE rid = ?1 AND state IN ('queued', 'sending', 'uncertain')", [.Int(rid)])?
+}
+
+/// The copies that say what a message is (a CTE; `?1` is its rid). A Gmail copy carries all
+/// its labels itself. An IMAP copy lies in one folder, and one in Trash or Spam hides nothing
+/// else: while another copy lies in a live folder (a duplicate, one of which was deleted),
+/// only the live ones count.
+priv const rs_COUNTED: str = "WITH live AS (SELECT EXISTS (SELECT 1 FROM copies c LEFT JOIN places p ON p.account = c.account AND p.key = c.place
+        WHERE c.rid = ?1 AND c.place <> '' AND coalesce(p.role, '') NOT IN ('trash', 'junk')) AS alive),
+    counted AS (SELECT c.account AS account, c.place AS place, c.labels AS labels, c.unread AS unread, c.starred AS starred
+        FROM live, copies c LEFT JOIN places p ON p.account = c.account AND p.key = c.place
+        WHERE c.rid = ?1 AND NOT (live.alive AND c.place <> '' AND coalesce(p.role, '') IN ('trash', 'junk')))"
+
+/// Makes a message what its provider copies say: unread and starred when any copy is, and filed
+/// in exactly the mailboxes its copies' places map to (IMAP: each copy's own place; Gmail: the
+/// labels each copy carries). A message with no copy (local mail, a sent copy the provider has
+/// not shown yet) is left alone: a provider message whose last copy went is removed by whoever
+/// dropped that copy (`forget_message`), never kept. Answers whether anything changed: the
+/// caller then refreshes the conversation (`refresh_thread`) and moves the revision on (`bump`).
+pub fn restate(mut db: sqlite.Db, rid: i64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let held: i64 = 0
+    let unread: i64 = 0
+    let starred: i64 = 0
+    {
+        let st = db.prepare("${rs_COUNTED} SELECT count(*), coalesce(max(unread), 0), coalesce(max(starred), 0) FROM counted")?
+        defer { let _ = try st.close() }
+        st.bind_int(1, rid)?
+        if st.step()? {
+            held = st.int(0)?
+            unread = st.int(1)?
+            starred = st.int(2)?
+        }
+    }
+    if held == 0 { return false }
+    let boxes: str = find_text(mut db, "${rs_COUNTED} SELECT group_concat(mailbox, char(10)) FROM (
+        SELECT p.mailbox AS mailbox FROM counted c JOIN places p ON p.account = c.account AND p.key = c.place
+            WHERE p.mailbox IS NOT NULL
+        UNION
+        SELECT p.mailbox FROM counted c, json_each(c.labels) l JOIN places p ON p.account = c.account AND p.key = l.value
+            WHERE p.mailbox IS NOT NULL
+        ORDER BY 1)", [.Int(rid)])? ?? ""
+    let changed: bool = false
+    exec(mut db, "UPDATE messages SET unread = ?2, starred = ?3 WHERE rid = ?1 AND (unread <> ?2 OR starred <> ?3)", [.Int(rid), .Int(unread), .Int(starred)])?
+    if db.changes() > 0 { changed = true }
+    if boxes != boxes_of(mut db, rid)? {
+        set_boxes(mut db, rid, boxes)?
+        changed = true
+    }
+    changed
+}
+
+/// Removes a message with everything that is its own (its search row, files, placements,
+/// copies, original) and rebuilds its conversation. Changes still waiting to be told to the
+/// provider about it end as gone, so none can reach a message that later takes its row. What
+/// actions kept about it for undo stays: an undo finds it gone. Nothing when there is no such
+/// message.
+pub fn forget_message(mut db: sqlite.Db, rid: i64, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let account: str = ""
+    let thread: str = ""
+    {
+        let st = db.prepare("SELECT account, thread FROM messages WHERE rid = ?1")?
+        defer { let _ = try st.close() }
+        st.bind_int(1, rid)?
+        if !st.step()? { return }
+        account = st.text(0)?
+        thread = st.text(1)?
+    }
+    exec(mut db, "UPDATE intents SET state = 'gone', settled_ms = ?2 WHERE rid = ?1 AND state IN ('queued', 'sending', 'uncertain')", [.Int(rid), .UInt(now_ms)])?
+    exec(mut db, "DELETE FROM search WHERE rowid = ?1", [.Int(rid)])?
+    exec(mut db, "DELETE FROM messages WHERE rid = ?1", [.Int(rid)])?
+    refresh_thread(mut db, account, thread)?
+}
+
+// ---- Provider accounts ------------------------------------------------------------------
+
+priv fn ac_text_ok(value: str, max: u64) -> bool {
+    if value.len() > max { return false }
+    for i in 0..value.len() {
+        let b: u8 = value.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+/// A server's place: a host name without spaces and a port, or (where one is not required)
+/// nothing at all.
+priv fn ac_endpoint_ok(e: Endpoint, required: bool) -> bool {
+    if e.host.len() == 0 { return !required && e.port == 0 && e.user.len() == 0 }
+    ac_text_ok(e.host, 253) && !e.host.contains(" ") && e.port >= 1 && e.port <= 65535 && ac_text_ok(e.user, 320)
+}
+
+priv const ac_COLUMNS: str = "SELECT a.id, r.provider, a.address, a.owner, a.name, r.enabled, r.imap_host, r.imap_port, r.imap_security, r.imap_user, r.smtp_host, r.smtp_port, r.smtp_security, r.smtp_user FROM remotes r JOIN accounts a ON a.id = r.account"
+
+priv fn ac_row(st: sqlite.Stmt) -> Remote needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let provider: str = st.text(1)?
+    let imap_security: str = st.text(8)?
+    let smtp_security: str = st.text(12)?
+    Remote {
+        account: st.text(0)?,
+        kind: remote_kind_of(provider) ?? RemoteKind.Imap,
+        address: st.text(2)?,
+        owner: st.text(3)?,
+        name: st.text(4)?,
+        enabled: st.int(5)? != 0,
+        imap: Endpoint { host: st.text(6)?, port: st.u64(7)?.to_u32(), security: ac_security_of(imap_security), user: st.text(9)? },
+        smtp: Endpoint { host: st.text(10)?, port: st.u64(11)?.to_u32(), security: ac_security_of(smtp_security), user: st.text(13)? },
+    }
+}
+
+/// Registers a provider account or updates the one registered: makes the account with its
+/// seven mailboxes when it is new. An account that exists as local or sample mail is never
+/// turned into a provider account, and a provider account never changes provider (Invalid).
+priv fn ac_put(mut db: sqlite.Db, r: Remote, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if r.account.len() == 0 || !ac_text_ok(r.account, 512) { fail invalid() }
+    if !ac_text_ok(r.name, 256) || r.name.trim() != r.name || !ac_text_ok(r.owner, 256) { fail invalid() }
+    let address: str = lower(r.address.trim())
+    let people: Vec<Person> = people_of(address)
+    if people.len() != 1 || people[0].name.len() > 0 || people[0].address != address || !address.contains("@") { fail invalid() }
+    let imap: bool = r.kind == RemoteKind.Imap
+    if imap && (!ac_endpoint_ok(r.imap, true) || !ac_endpoint_ok(r.smtp, false)) { fail invalid() }
+    let word: str = r.kind.word()
+    let made: bool = false
+    let existing: Option<str> = find_text(mut db, "SELECT kind FROM accounts WHERE id = ?1", [.Text(r.account.clone())])?
+    match existing {
+        .Some(kind) => {
+            if kind != word { fail invalid() }
+            exec(mut db, "UPDATE accounts SET name = CASE WHEN ?2 = '' THEN name ELSE ?2 END, owner = ?3, address = ?4 WHERE id = ?1",
+                [.Text(r.account.clone()), .Text(r.name.clone()), .Text(r.owner.clone()), .Text(address.clone())])?
+        },
+        .None => {
+            let name: str = if r.name.len() > 0 { r.name.clone() } else { address.clone() }
+            let _ = ensure_account(mut db, r.account, name, word, r.owner, address, now_ms)?
+            made = true
+        },
+    }
+    // A Gmail account has no servers of its own to name.
+    let incoming: Endpoint = if imap { Endpoint { host: lower(r.imap.host), port: r.imap.port, security: r.imap.security, user: r.imap.user.clone() } } else { Endpoint {} }
+    let outgoing: Endpoint = if imap { Endpoint { host: lower(r.smtp.host), port: r.smtp.port, security: r.smtp.security, user: r.smtp.user.clone() } } else { Endpoint {} }
+    exec(mut db, "INSERT INTO remotes (account, provider, enabled, imap_host, imap_port, imap_security, imap_user,
+            smtp_host, smtp_port, smtp_security, smtp_user, registered_ms, updated_ms)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
+        ON CONFLICT (account) DO UPDATE SET enabled = excluded.enabled,
+            imap_host = excluded.imap_host, imap_port = excluded.imap_port, imap_security = excluded.imap_security, imap_user = excluded.imap_user,
+            smtp_host = excluded.smtp_host, smtp_port = excluded.smtp_port, smtp_security = excluded.smtp_security, smtp_user = excluded.smtp_user,
+            updated_ms = excluded.updated_ms",
+        [.Text(r.account.clone()), .Text(word), .Bool(r.enabled),
+         .Text(incoming.host.clone()), .UInt(incoming.port.to_u64()), .Text(incoming.security.word()), .Text(incoming.user.clone()),
+         .Text(outgoing.host.clone()), .UInt(outgoing.port.to_u64()), .Text(outgoing.security.word()), .Text(outgoing.user.clone()),
+         .UInt(now_ms)])?
+    let _ = bump(mut db)?
+    made
+}
+
+/// Registers a provider account, or updates the one registered under `account.account`: its
+/// address, owner, name, servers and whether it is switched on. No sign-in data is taken or
+/// kept. Answers whether the account was made. Invalid: an empty or malformed id, address or
+/// server; an account that already exists as local or sample mail, or at another provider.
+pub fn account_put(mut db: sqlite.Db, account: Remote, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, true)?
+    let made: bool = try {
+        ac_put(mut db, account, now_ms)?
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            rollback_quiet(mut db)
+            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+        },
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+    made
+}
+
+/// Every registered provider account, switched on or not, in sidebar order.
+pub fn accounts_remote(mut db: sqlite.Db) -> Vec<Remote> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    require_current(mut db)?
+    let rows: Vec<Remote> = []
+    let st = db.prepare("${ac_COLUMNS} ORDER BY a.ordinal, a.id")?
+    defer { let _ = try st.close() }
+    while st.step()? { rows.push(ac_row(st)?) }
+    rows
+}
+
+/// One account's registration; None for local and sample mail and for no such account.
+pub fn account_remote(mut db: sqlite.Db, account: str) -> Option<Remote> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    require_current(mut db)?
+    let st = db.prepare("${ac_COLUMNS} WHERE a.id = ?1")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    if !st.step()? { return .None }
+    .Some(ac_row(st)?)
+}
+
+// ---- Pulls (sync.blood) -----------------------------------------------------------------
+
+/// Registers the places of a provider account, or updates those registered under the same
+/// keys (their server name, role and what a custom one is called here). A custom place gets a
+/// label mailbox of its name (the one that has that name already, when there is one). With
+/// `complete` the list is all of them: a registered place it does not name is retired with its
+/// stream and copies (a message left with no copy goes). Answers how many places were new.
+pub fn sync_places(mut db: sqlite.Db, account: str, places: Vec<Place>, complete: bool, now_ms: u64) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, true)?
+    let made: u64 = try {
+        filing_sync(mut db, account, places, complete, now_ms)?
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            rollback_quiet(mut db)
+            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+        },
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+    made
+}
+
+/// A provider account's registered places with the progress of each one's pull, by key.
+pub fn sync_place_list(mut db: sqlite.Db, account: str) -> Vec<PlaceState> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, false)?
+    let rows: Vec<PlaceState> = try {
+        sy_place_list(mut db, account)?
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            rollback_quiet(mut db)
+            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+        },
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+    rows
+}
+
+/// How far the pulls of one stream have come: `place` "" for a Gmail account's change log, an
+/// IMAP mailbox's place key otherwise. A stream never pulled answers the empty progress.
+pub fn sync_progress(mut db: sqlite.Db, account: str, place: str) -> SyncProgress needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, false)?
+    let progress: SyncProgress = try {
+        sy_progress(mut db, account, place)?
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            rollback_quiet(mut db)
+            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+        },
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+    progress
+}
+
+/// The copies the store holds for one IMAP mailbox under its current UIDVALIDITY, by UID, with
+/// the flags the provider last said: what an incremental pull compares the server against.
+pub fn sync_known(mut db: sqlite.Db, account: str, place: str) -> Vec<SyncSeen> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, false)?
+    let rows: Vec<SyncSeen> = try {
+        sy_known(mut db, account, place)?
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            rollback_quiet(mut db)
+            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+        },
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+    rows
+}
+
+/// Applies one batch of a pull: its items in order, then its progress, in one transaction. A
+/// refused batch changes nothing, its progress included.
+pub fn sync_apply(mut db: sqlite.Db, batch: SyncBatch, now_ms: u64) -> SyncReport needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, true)?
+    let report: SyncReport = try {
+        sy_apply(mut db, batch, now_ms)?
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            rollback_quiet(mut db)
+            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+        },
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+    report
+}
+
+// ---- Sends (delivery.blood) -------------------------------------------------------------
+
+/// What a transport worker asks first, once, when it starts: every send a worker that is gone
+/// left 'submitting' becomes 'uncertain' (it may have left; it is never sent again unasked).
+/// Answers how many.
+pub fn delivery_recover(mut db: sqlite.Db, now_ms: u64) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, true)?
+    let found: u64 = try {
+        dl_recover(mut db, now_ms)?
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            rollback_quiet(mut db)
+            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+        },
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+    found
+}
+
+/// When the next send of a switched-on provider account is due (UTC ms; it may be in the
+/// past): when to call `delivery_claim_next` again. None when nothing waits.
+pub fn delivery_wake(mut db: sqlite.Db, now_ms: u64) -> Option<u64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, false)?
+    let due: Option<u64> = try {
+        dl_wake(mut db, now_ms)?
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            rollback_quiet(mut db)
+            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+        },
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+    due
+}
+
+/// Claims one due send for delivery: it becomes 'submitting' with its next try number, durably,
+/// before this returns and so before anything can leave. Answers it frozen. Stale when it is
+/// not held or scheduled, or not due yet.
+pub fn delivery_claim(mut db: sqlite.Db, id: i64, now_ms: u64) -> Parcel needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, true)?
+    let parcel: Parcel = try {
+        dl_claim(mut db, id, now_ms)?
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            rollback_quiet(mut db)
+            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+        },
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+    parcel
+}
+
+/// Claims the account's next due send, the longest due first; None when none is due.
+pub fn delivery_claim_next(mut db: sqlite.Db, account: str, now_ms: u64) -> Option<Parcel> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    delivery_take(mut db, account, now_ms, .None)?
+}
+
+/// A local window may release only the frozen message it confirmed. The
+/// normal CLI flush has no selection and continues to drain the account.
+@derive(Clone)
+pub struct DeliveryPick {
+    diagnostic: bool = false
+    account: str
+    id: i64
+    due_ms: i64
+}
+
+pub fn delivery_take(mut db: sqlite.Db, account: str, now_ms: u64, pick: Option<DeliveryPick>) -> Option<Parcel>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, true)?
+    let parcel: Option<Parcel> = try {
+        if pick is .Some(want) {
+            // In the claim transaction: Undo, rescheduling or permission
+            // withdrawal after the confirmation invalidates this release.
+            if want.account != account || !transfer_rights(mut db, account)?.queue ||
+                !has_row(mut db, "SELECT 1 FROM outbox WHERE id=?1 AND account=?2 AND due_ms=?3 AND due_ms<=?4
+                    AND state IN ('held','scheduled') AND draft<>''
+                    AND EXISTS(SELECT 1 FROM send_runs WHERE op=?1)=?5
+                    AND (?5=0 OR (state='held' AND attempt=0 AND waiting=''))",
+                    [.Int(want.id), .Text(account.clone()), .Int(want.due_ms), .UInt(now_ms), .Bool(want.diagnostic)])? {
+                fail stale()
+            }
+            .Some(dl_claim(mut db, want.id, now_ms)?)
+        } else {
+            dl_claim_next(mut db, account, now_ms)?
+        }
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            rollback_quiet(mut db)
+            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+        },
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+    parcel
+}
+
+/// Records what became of try `attempt` of a claimed send. Stale when that try is not the one
+/// the store waits on.
+pub fn delivery_settle(mut db: sqlite.Db, id: i64, attempt: i64, outcome: Delivered, now_ms: u64) -> SendState needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, true)?
+    let state: SendState = try {
+        dl_settle(mut db, id, attempt, outcome, now_ms)?
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            rollback_quiet(mut db)
+            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+        },
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+    state
+}
+
+/// Where a send stands; Invalid when there is none.
+pub fn delivery_state(mut db: sqlite.Db, id: i64) -> SendState needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, false)?
+    let state: SendState = try {
+        dl_state(mut db, id)?
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            rollback_quiet(mut db)
+            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+        },
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+    state
+}
+
+// ---- Changes for the provider (intents.blood) -------------------------------------------
+
+/// What a transport worker asks first, once, when it starts: every intent a worker that is
+/// gone left 'sending' becomes 'uncertain'. Answers how many.
+pub fn intents_recover(mut db: sqlite.Db, now_ms: u64) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, true)?
+    let found: u64 = try {
+        wi_recover(mut db, now_ms)?
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            rollback_quiet(mut db)
+            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+        },
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+    found
+}
+
+/// The account's unresolved intents (queued, sending, uncertain), oldest first, at most
+/// `limit`: for inspection. Nothing is claimed.
+pub fn intents_pending(mut db: sqlite.Db, account: str, limit: u64) -> Vec<Intent> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, false)?
+    let rows: Vec<Intent> = try {
+        wi_pending(mut db, account, limit)?
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            rollback_quiet(mut db)
+            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+        },
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+    rows
+}
+
+/// Claims the account's next intents, oldest first, at most `limit`: each becomes 'sending'
+/// with its next try number, durably, before this returns. A message's intents go one at a
+/// time and in order: none is claimed while an earlier one of the same message is unresolved.
+pub fn intents_claim(mut db: sqlite.Db, account: str, limit: u64, now_ms: u64) -> Vec<Intent> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, true)?
+    let rows: Vec<Intent> = try {
+        wi_claim(mut db, account, limit, now_ms)?
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            rollback_quiet(mut db)
+            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+        },
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+    rows
+}
+
+/// Records what the provider did with try `attempt` of an intent. `moved` says where a moved
+/// copy went when the provider said. Stale when that try is not the one the store waits on.
+pub fn intents_settle(mut db: sqlite.Db, id: i64, attempt: i64, outcome: IntentOutcome, moved: Moved, now_ms: u64) -> IntentState needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, true)?
+    let state: IntentState = try {
+        wi_settle(mut db, id, attempt, outcome, moved, now_ms)?
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            rollback_quiet(mut db)
+            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+        },
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+    state
+}

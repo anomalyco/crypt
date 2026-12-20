@@ -1,0 +1,283 @@
+/// Picking conversations in the list on screen: X toggles one, Shift-J/K extend a range from the
+/// anchor without losing earlier single picks, Cmd-A picks all listed rows, and refreshes prune
+/// anything no longer listed.
+namespace crypt
+
+/// A conversation's map key (`account`, a newline, `id`).
+fn pk_member(k: Key) -> str {
+    "${k.account}\n${k.id}"
+}
+
+/// Toggles `row` in or out of `s.picks` and makes it the anchor for the next range.
+pub fn picks_toggle(mut s: Shell, row: u64) -> bool {
+    if row >= s.rows.len() || s.rows[row].kind != RowKind.Thread || s.rows[row].key.none() {
+        return false
+    }
+    s.picks.pending = 0
+    let key = s.rows[row].key.clone()
+    let found = false
+    let i: u64 = 0
+    while i < s.picks.keys.len() {
+        if s.picks.keys[i].same(key) {
+            let _ = s.picks.keys.remove(i) ?? Key {}
+            found = true
+        } else {
+            i += 1
+        }
+    }
+    if !found {
+        s.picks.keys.push(key.clone())
+    }
+    if s.picks.whole is .Some(_) {
+        pk_count(mut s.picks, s.rows[row], found)
+        if s.picks.keys.len() == 0 { s.picks = Picks {} }
+        return true
+    }
+    if s.picks.keys.len() == 0 {
+        s.picks = Picks {}
+    } else {
+        let base = s.picks.keys.clone()
+        s.picks.anchor = key
+        s.picks.base = move base
+    }
+    true
+}
+
+/// Keep toggle directions consistent when every page is already on screen
+/// or the person adds or removes one row from a whole-search selection.
+fn pk_count(mut picks: Picks, item: Row, removing: bool) {
+    if !item.pinned {
+        if removing { picks.unpinned = picks.unpinned.saturating_sub(1) } else { picks.unpinned += 1 }
+    }
+    for box in item.boxes {
+        let before = picks.labels.lookup(box) ?? 0
+        picks.labels.insert(box.clone(), if removing { before.saturating_sub(1) } else { before + 1 })
+    }
+    if item.unread {
+        if removing { picks.unread = picks.unread.saturating_sub(1) } else { picks.unread += 1 }
+    }
+    if !item.starred {
+        if removing { picks.unstarred = picks.unstarred.saturating_sub(1) } else { picks.unstarred += 1 }
+    }
+}
+
+/// Moves the cursor by `delta` and picks every conversation between the anchor and the cursor,
+/// keeping conversations picked one by one before the range began.
+pub fn picks_extend(mut s: Shell, delta: i64) -> bool {
+    s.picks.pending = 0
+    if s.picks.whole is .Some(_) {
+        let moved = feed_step_thread(mut s, delta)
+        if s.cursor_row() is .Some(i) && !s.picked(s.rows[i].key) { let _ = picks_toggle(mut s, i) }
+        return moved
+    }
+    // From a sender's header (the grouped Feed) the step is taken first, onto a conversation:
+    // the range ends there, and begins there when none has begun. A header is never picked.
+    let stepped = false
+    if s.fgroups.on && s.cursor_row() is .None {
+        if !feed_step_thread(mut s, delta) { return false }
+        stepped = true
+    }
+    let .Some(cur) = s.cursor_row() else { return stepped }
+    let cur_key = s.rows[cur].key.clone()
+    if cur_key.none() { return false }
+
+    let anc_row = cur
+    let old_anchor = s.picks.anchor.clone()
+    if old_anchor.none() || s.picks.keys.len() == 0 {
+        s.picks.anchor = cur_key
+        s.picks.base = []
+    } else if s.row_of(old_anchor) is .Some(ai) {
+        anc_row = ai
+    } else {
+        let kept = s.picks.keys.clone()
+        s.picks.anchor = cur_key
+        s.picks.base = move kept
+    }
+
+    let moved = if stepped { true } else { feed_step_thread(mut s, delta) }
+    let end_row = if s.cursor_row() is .Some(ci) { ci } else { cur }
+    let lo = std.num.min<u64>(anc_row, end_row)
+    let hi = std.num.max<u64>(anc_row, end_row)
+
+    let range: Vec<Key> = []
+    let in_range: Map<str, bool> = Map.new()
+    for i in lo..hi + 1 {
+        if i < s.rows.len() && s.rows[i].kind == RowKind.Thread && !s.rows[i].key.none() {
+            let m = pk_member(s.rows[i].key)
+            if !in_range.contains(m) {
+                in_range.insert(m, true)
+                range.push(s.rows[i].key.clone())
+            }
+        }
+    }
+
+    let next_keys: Vec<Key> = []
+    let added: Map<str, bool> = Map.new()
+    for k in s.picks.base {
+        if !k.none() {
+            let m = pk_member(k)
+            if !in_range.contains(m) && !added.contains(m) {
+                added.insert(m, true)
+                next_keys.push(k.clone())
+            }
+        }
+    }
+    for k in range {
+        next_keys.push(k.clone())
+    }
+    s.picks.keys = move next_keys
+    moved
+}
+
+/// Picks every listed conversation in list order and returns how many were picked.
+pub fn picks_all(mut s: Shell) -> u64 {
+    let keys: Vec<Key> = []
+    let seen: Map<str, bool> = Map.new()
+    // One person's mail is picked as a place's is: the rows listed (correspondent.blood).
+    let whole = triage_searching(s) && !cor_on(s)
+    let counts = Picks {}
+    for i in 0..s.rows.len() {
+        if s.rows[i].kind == RowKind.Thread && !s.rows[i].key.none() {
+            let m = pk_member(s.rows[i].key)
+            if !seen.contains(m) {
+                seen.insert(m, true)
+                if whole { pk_count(mut counts, s.rows[i], false) }
+                keys.push(s.rows[i].key.clone())
+            }
+        }
+    }
+    if keys.len() == 0 {
+        s.picks = Picks {}
+        return 0
+    }
+    let anchor = if s.cursor_row() is .Some(ci) && !s.rows[ci].key.none() {
+        s.rows[ci].key.clone()
+    } else {
+        keys[0].clone()
+    }
+    let count = keys.len()
+    if whole {
+        if (!s.search.more && count != s.search.total) || (s.search.more && count <= s.search.total) {
+            s.picks = Picks {}
+            s.say("Couldn’t select every result. Search again.", .Quiet, "", .Nothing, 3500)
+            return 0
+        }
+        counts.keys = move keys
+        counts.whole = .Some(s.net.revision)
+        s.picks = move counts
+        return count
+    }
+    let base = keys.clone()
+    s.picks = Picks { keys, anchor, base }
+    count
+}
+
+/// Clears the current selection, returning whether anything was picked.
+pub fn picks_clear(mut s: Shell) -> bool {
+    let had = s.picks.keys.len() > 0
+    s.feed.pointed = false
+    s.feed.focused = false
+    s.picks = Picks {}
+    had
+}
+
+/// Drops picked conversations and range state that are no longer listed in `s.rows`.
+pub fn picks_prune(mut s: Shell) {
+    if s.rows.len() == 0 { s.picks = Picks {}; return }
+    if s.picks.whole is .Some(rev) {
+        if !triage_searching(s) || rev != s.net.revision { s.picks = Picks {} }
+        return
+    }
+    if s.picks.keys.len() == 0 && s.picks.base.len() == 0 && s.picks.anchor.none() {
+        return
+    }
+    let listed: Map<str, bool> = Map.new()
+    for i in 0..s.rows.len() {
+        if s.rows[i].kind == RowKind.Thread && !s.rows[i].key.none() {
+            listed.insert(pk_member(s.rows[i].key), true)
+        }
+    }
+    let keys: Vec<Key> = []
+    let seen_keys: Map<str, bool> = Map.new()
+    for k in s.picks.keys {
+        if !k.none() {
+            let m = pk_member(k)
+            if listed.contains(m) && !seen_keys.contains(m) {
+                seen_keys.insert(m, true)
+                keys.push(k.clone())
+            }
+        }
+    }
+    if keys.len() == 0 {
+        s.picks = Picks {}
+        return
+    }
+    let base: Vec<Key> = []
+    let seen_base: Map<str, bool> = Map.new()
+    for k in s.picks.base {
+        if !k.none() {
+            let m = pk_member(k)
+            if listed.contains(m) && !seen_base.contains(m) {
+                seen_base.insert(m, true)
+                base.push(k.clone())
+            }
+        }
+    }
+    let anchor = if !s.picks.anchor.none() && listed.contains(pk_member(s.picks.anchor)) {
+        s.picks.anchor.clone()
+    } else {
+        Key {}
+    }
+    s.picks = Picks { keys, anchor, base }
+}
+
+/// A whole search already has the service's order. Other picks follow the visible list.
+pub fn picks_ordered(s: Shell) -> Vec<Key> {
+    if s.picks.whole is .Some(_) { return s.picks.keys.clone() }
+    if s.picks.keys.len() == 0 || s.rows.len() == 0 {
+        return []
+    }
+    let wanted: Map<str, bool> = Map.new()
+    for k in s.picks.keys {
+        if !k.none() {
+            wanted.insert(pk_member(k), true)
+        }
+    }
+    let out: Vec<Key> = []
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..s.rows.len() {
+        if s.rows[i].kind == RowKind.Thread && !s.rows[i].key.none() {
+            let m = pk_member(s.rows[i].key)
+            if wanted.contains(m) && !seen.contains(m) {
+                seen.insert(m, true)
+                out.push(s.rows[i].key.clone())
+            }
+        }
+    }
+    out
+}
+
+/// A modified press operates on the row under the pointer, even when the
+/// keyboard cursor is elsewhere. A sticky day heading covers the row below.
+fn pick_press(mut s: Shell, mut w: ui.slab.Window<Act>, ev: ui.HostEvent) -> bool {
+    let mods = ui.mac_mods(ev.mods)
+    if !(mods.shift || mods.cmd || (mods.ctrl && !std.os.macos())) || mods.opt { return false }
+    let x = ev.a.to_f32() / 16.0
+    let y = ev.b.to_f32() / 16.0
+    let m = metrics(s)
+    if !list_under(s, m, x, y) { return false }
+    if feed_at(s).sticky is .Some(_) && y - m.list.y < HEADING_H { return false }
+    let .Some(i) = feed_row_at(s, y - m.list.y) else { return false }
+    if i >= s.rows.len() || s.rows[i].kind != RowKind.Thread { return false }
+    s.feed.pointed = false
+    s.feed.focused = false
+    if mods.shift && s.picking() {
+        let _ = feed_goto(mut s, i)
+        let _ = picks_extend(mut s, 0)
+    } else {
+        let _ = feed_point(mut s, i)
+        let _ = picks_toggle(mut s, i)
+    }
+    w.invalidate()
+    true
+}

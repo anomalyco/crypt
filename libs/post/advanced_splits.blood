@@ -1,0 +1,265 @@
+/// An inbox's own tabs are View sections. Saved tabs search the messages shown there, but list
+/// whole conversations in inbox order. Only badge counts stop at SearchMail's tally limit.
+namespace post
+
+priv struct advs_Member {
+    key: Key
+    split: str
+    saved: Vec<str>
+}
+
+/// The tab and the exact view of it to continue. A different page size can resume the same view.
+priv struct advs_Page {
+    tab: adv_Tab
+    text: str
+    unread_only: bool
+    limit: u64
+    prefix: str
+    offset: u64
+}
+
+/// Only the keys on this page, with the size of the list they came from.
+priv struct advs_PageKeys {
+    keys: Vec<Key>
+    total: u64
+    more: bool
+}
+
+priv fn advs_write_count(id: str, name: str, total: adv_Tally, unread: adv_Tally, mut out: Out) {
+    out.obj()
+    out.field_text("id", id)
+    out.field_text("name", name)
+    out.field_uint("total", total.total)
+    out.field_uint("unread", unread.total)
+    if total.more { out.field_bool("more", true) }
+    if unread.more { out.field_bool("unread_more", true) }
+    out.end_obj()
+}
+
+/// View's sections in presentation order, then the saved searches in the order supplied.
+priv fn advs_counts(mut db: sqlite.Db, inbox: Scope, saved: Vec<adv_Saved>, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    out.list()
+    for sec in adv_sections(mut db, inbox, .Splits)? {
+        let total: adv_Tally = adv_Tally { total: sec.count.total.to_u64(), more: false }
+        let unread: adv_Tally = adv_Tally { total: sec.count.unread.to_u64(), more: false }
+        advs_write_count(sec.id, sec.name, total, unread, mut out)
+    }
+    for tab in saved {
+        let total: adv_Tally = adv_tab_tally(mut db, inbox, tab, false, now_ms)?
+        let unread: adv_Tally = adv_tab_tally(mut db, inbox, tab, true, now_ms)?
+        advs_write_count(tab.id, tab.name, total, unread, mut out)
+    }
+    out.end_list()
+}
+
+priv fn advs_write_members(members: Vec<advs_Member>, mut out: Out) {
+    out.list()
+    for m in members {
+        out.obj()
+        out.key("key")
+        out.key_value(m.key.account, m.key.id)
+        out.field_text("split", m.split)
+        out.key("saved")
+        out.list()
+        for id in m.saved { out.text(id) }
+        out.end_list()
+        out.end_obj()
+    }
+    out.end_list()
+}
+
+/// One member per distinct inbox slot. Each saved search tests the requested pairs in one
+/// statement, so even a conversation past the end of a tab's bounded key list is accounted for.
+priv fn advs_members(mut db: sqlite.Db, inbox: Scope, keys: Vec<Key>, saved: Vec<adv_Saved>, now_ms: u64) -> Vec<advs_Member> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let members: Vec<advs_Member> = []
+    let positions: Map<str, u64> = Map.new()
+    {
+        let recent: str = inbox.recent()
+        let st = db.prepare("SELECT t.category, s.unread FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread WHERE s.mailbox = ?1 AND s.account = ?2 AND s.thread = ?3${recent}")?
+        defer { let _ = try st.close() }
+        for k in keys {
+            if !inbox.covers(k.account) { continue }
+            let pair: str = "${k.account}\n${k.id}"
+            if positions.contains(pair) { continue }
+            st.reset()?
+            st.bind_text(1, mailbox_id(k.account, "inbox"))?
+            st.bind_text(2, k.account)?
+            st.bind_text(3, k.id)?
+            if !st.step()? { continue }
+            let split: str = adv_tab_of(st.text(0)?, st.int(1)? > 0)
+            positions.insert(pair, members.len())
+            members.push(advs_Member { key: Key { account: k.account.clone(), id: k.id.clone() }, split, saved: [] })
+        }
+    }
+    if members.len() == 0 { return members }
+    if saved.len() > 0 {
+        let pairs: str = adv_pairs_json(keys)
+        for tab in saved {
+            let .Some(s) = adv_tab_search(mut db, inbox, tab, false, now_ms)? else { continue }
+            // The asked keys are this statement's alone: bound by number after the search's own.
+            let at: u64 = s.params.len() + 1
+            let asked: str = adv_pairs_in("m.account, m.thread", at)
+            let st = db.prepare("SELECT DISTINCT m.account, m.thread FROM ${s.from_sql} WHERE ${s.where_sql} AND ${asked}")?
+            defer { let _ = try st.close() }
+            bind(mut st, s.params)?
+            st.bind_text(at.to_u32(), pairs)?
+            while st.step()? {
+                let account: str = st.text(0)?
+                let thread: str = st.text(1)?
+                if positions.lookup("${account}\n${thread}") is .Some(i) {
+                    members[i].saved.push(tab.id.clone())
+                }
+            }
+        }
+    }
+    members.sort_by(|a: advs_Member, b: advs_Member| -> std.Ordering {
+        a.key.account.cmp(b.key.account).then(a.key.id.cmp(b.key.id))
+    })
+    members
+}
+
+/// A cursor belongs to one revision, inbox, split, filter and ordered list of saved definitions.
+priv fn advs_page_request(v: std.json.Value, inbox: Scope, saved: Vec<adv_Saved>, rev: u64) -> advs_Page fails { Fault } {
+    let split: str = want_text(v, "split")?
+    let text: str = want_text(v, "text")?
+    if text.len() > ADV_TEXT_MAX || !adv_searchable(text) { fail invalid() }
+    let unread_only: bool = want_bool(v, "unread_only")?
+    let limit: u64 = std.num.min<u64>(200, std.num.max<u64>(1, want_uint(v, "limit")?))
+    let .Some(tab) = adv_find_tab(saved, split) else { fail invalid() }
+    let parts: Vec<str> = [inbox.id.clone(), split, text.clone(), if unread_only { "1" } else { "0" }]
+    for entry in saved {
+        parts.push(entry.id.clone())
+        parts.push(entry.name.clone())
+        parts.push(entry.query.clone())
+    }
+    let epoch: u64 = adv_digest(parts)
+    let prefix: str = "page:${rev}:${epoch}:"
+    let offset: u64 = 0
+    let after: Option<str> = opt_text(v, "after")?
+    if after is .Some(cursor) {
+        if !cursor.starts_with(prefix) { fail stale() }
+        offset = std.num.parse_u64(cursor[prefix.len()..cursor.len()]) catch { _ => fail stale() }
+    }
+    advs_Page { tab, text, unread_only, limit, prefix, offset }
+}
+
+/// With no search, a built-in tab pages the slots directly. Count and page use the same rule.
+priv fn advs_slot_page(mut db: sqlite.Db, inbox: Scope, rule: str, page: advs_Page) -> advs_PageKeys needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let pred: str = inbox.on("s.mailbox")
+    let source: str = "FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread WHERE ${pred}${rule}"
+    let total: u64 = get_int(mut db, "SELECT count(*) ${source}", [inbox.param()])?.to_u64()
+    if page.offset > total { fail stale() }
+    let keys: Vec<Key> = []
+    let st = db.prepare("SELECT s.mailbox, s.account, s.thread ${source} ORDER BY s.date DESC, s.account ASC, s.thread ASC LIMIT ?2 OFFSET ?3")?
+    defer { let _ = try st.close() }
+    q_bind_scope(mut st, inbox)?
+    st.bind_u64(2, page.limit)?
+    st.bind_u64(3, page.offset)?
+    while st.step()? { keys.push(Key { account: st.text(1)?, id: st.text(2)? }) }
+    advs_PageKeys { keys, total, more: false }
+}
+
+/// Count after intersecting whole conversations, keeping only the requested slice. The two
+/// searches can match different messages; `ordered` supplies the order of their common keys.
+priv fn advs_hit_page(page: advs_Page, ordered: adv_Keys, other: Option<adv_Keys>) -> advs_PageKeys fails { Fault } {
+    let more: bool = ordered.more
+    let keep: Map<str, bool> = Map.new()
+    if other is .Some(group) {
+        more = more || group.more
+        for h in group.rows { keep.insert("${h.account}\n${h.thread}", true) }
+    }
+    let keys: Vec<Key> = []
+    let total: u64 = 0
+    for h in ordered.rows {
+        if !(other is .None) && !keep.contains("${h.account}\n${h.thread}") { continue }
+        if total >= page.offset && keys.len() < page.limit {
+            keys.push(Key { account: h.account.clone(), id: h.thread.clone() })
+        }
+        total += 1
+    }
+    if page.offset > total { fail stale() }
+    advs_PageKeys { keys, total, more }
+}
+
+/// A built-in rule narrows the search itself. A saved search has its own order, overridden
+/// only when the additional search explicitly asks for an order.
+priv fn advs_page_keys(mut db: sqlite.Db, inbox: Scope, saved: Vec<adv_Saved>, page: advs_Page, now_ms: u64) -> advs_PageKeys needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    match page.tab {
+        .Builtin { filter } => {
+            let unread: str = if page.unread_only { " AND s.unread > 0" } else { "" }
+            let rule: str = "${q_filter_sql(filter)}${unread}"
+            if page.text.len() == 0 { return advs_slot_page(mut db, inbox, rule, page)? }
+            let s: adv_Search = adv_search(mut db, adv_in_scope(inbox), page.text, now_ms)?
+            if s.rejected.len() > 0 { fail invalid() }
+            let recent: str = inbox.recent()
+            adv_narrow(mut s, "EXISTS (SELECT 1 FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread WHERE s.mailbox = m.account || ':inbox' AND s.account = m.account AND s.thread = m.thread${rule}${recent})")
+            let hits: adv_Keys = adv_inbox_keys(mut db, s, 0, ADV_KEYS_MAX)?
+            advs_hit_page(page, hits, .None)?
+        },
+        .Saved { at } => {
+            let held: adv_Keys = adv_tab_keys(mut db, inbox, saved[at], page.unread_only, now_ms)?
+            if page.text.len() == 0 { return advs_hit_page(page, held, .None)? }
+            let s: adv_Search = adv_search(mut db, adv_in_scope(inbox), page.text, now_ms)?
+            if s.rejected.len() > 0 { fail invalid() }
+            adv_listed(mut s, inbox)
+            let hits: adv_Keys = adv_inbox_keys(mut db, s, 0, ADV_KEYS_MAX)?
+            if s.ordered { advs_hit_page(page, hits, .Some(held))? } else { advs_hit_page(page, held, .Some(hits))? }
+        },
+    }
+}
+
+priv fn advs_page(mut db: sqlite.Db, inbox: Scope, saved: Vec<adv_Saved>, page: advs_Page, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let found: advs_PageKeys = advs_page_keys(mut db, inbox, saved, page, now_ms)?
+    let end: u64 = page.offset + found.keys.len()
+    out.obj()
+    out.key("rows")
+    out.list()
+    for k in found.keys {
+        let .Some(row) = q_load_summary(mut db, mailbox_id(k.account, "inbox"), "inbox", k.account, k.id)? else { fail stale() }
+        q_write_summary_data(row, mut out)
+    }
+    out.end_list()
+    out.key("members")
+    let members: Vec<advs_Member> = advs_members(mut db, inbox, found.keys, saved, now_ms)?
+    advs_write_members(members, mut out)
+    out.field_uint("total", found.total)
+    out.field_bool("more", found.more)
+    if end < found.total { out.field_text("next", "${page.prefix}${end}") } else { out.field_null("next") }
+    out.end_obj()
+}
+
+/// `Command::InboxSplits`: an inbox by its tabs, without opening it. Counts, members and pages
+/// are of the inbox as its list shows it now (`list_scope`). `Counts`: the inbox's own
+/// tabs as View counts them, then each saved split as SearchMail counts its search there (to
+/// ADV_TALLY_MAX, then `more`). `Members`: for each asked conversation that is in the inbox,
+/// its own tab and the saved splits that hold it. `Page`: one tab's conversations as inbox
+/// rows, in inbox order, narrowed by `text` and `unread_only`, continued by `next`. Invalid: a
+/// mailbox that is not an inbox, more than ADV_SAVED_MAX saved splits, more than 500 keys, an
+/// unknown tab, a text the store cannot use in full. Stale: a cursor of another revision, tab,
+/// text, filter, mailbox or list of saved splits, or one past the end.
+pub fn advs_inbox_splits(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !(args is .Object { .. }) { fail invalid() }
+    let inbox: Scope = adv_inbox(mut db, want_text(args, "mailbox")?, now_ms)?
+    let saved: Vec<adv_Saved> = adv_saved_list(args, "saved")?
+    let read: Variant = as_variant(field(args, "read"))?
+    out.obj()
+    if read.name == "Counts" {
+        if !is_null(read.value) { fail invalid() }
+        out.key("SplitCounts")
+        advs_counts(mut db, inbox, saved, now_ms, mut out)?
+    } else if read.name == "Members" {
+        if !(read.value is .List { .. }) || list_len(read.value) > 500 { fail invalid() }
+        let keys: Vec<Key> = []
+        for i in 0..list_len(read.value) { keys.push(as_key(list_at(read.value, i))?) }
+        let members: Vec<advs_Member> = advs_members(mut db, inbox, keys, saved, now_ms)?
+        out.key("SplitMembers")
+        advs_write_members(members, mut out)
+    } else if read.name == "Page" {
+        let page: advs_Page = advs_page_request(read.value, inbox, saved, revision(mut db)?)?
+        out.key("SplitPage")
+        advs_page(mut db, inbox, saved, page, now_ms, mut out)?
+    } else {
+        fail invalid()
+    }
+    out.end_obj()
+}

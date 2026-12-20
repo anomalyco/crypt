@@ -1,0 +1,222 @@
+/// `letter`: MIME and message composition for Crypt. `decode` reads an RFC 5322 message into a
+/// `Mail`; `encode` writes a `Mail` as the bytes to submit. Pure Blood std: no services, no
+/// clock, no randomness, so the same input always gives the same output.
+///
+/// This file holds the public types, the limits both directions keep, and the two rules files
+/// and media types go through. `scan.blood`, `codec.blood` and `tables.blood` hold the shared
+/// primitives; `parse.blood`, `mime.blood` and `scrub.blood` read a message; `compose.blood`,
+/// `wire.blood` and `plain.blood` write one; `charset.blood`, `words.blood`, `address.blood` and
+/// `date.blood` read header values and text in both directions.
+namespace letter
+
+/// The largest message `decode` reads and `encode` writes, in bytes (100 MiB).
+pub const MAX_RAW: u64 = 104_857_600
+/// The header block read from one entity (256 KiB); an oversized one is read up to here, cut at
+/// a line break, as the Rust reader does.
+pub const MAX_HEAD: u64 = 262_144
+/// How deep multiparts and attached messages are followed.
+pub const MAX_DEPTH: u64 = 32
+/// How many leaf parts one message may hold; the rest are left out.
+pub const MAX_PARTS: u64 = 512
+/// The largest `text` and `html` body, each, in bytes (4 MiB).
+pub const MAX_TEXT: u64 = 4_194_304
+/// How many `References` ids are kept: the first and the newest 63.
+pub const MAX_IDS: u64 = 64
+/// How many mailboxes are read from one address field.
+pub const MAX_MAILBOXES: u64 = 512
+/// How many recipients (To, Cc and Bcc together) `encode` takes.
+pub const MAX_RECIPIENTS: u64 = 100
+/// The longest subject `encode` takes, in bytes.
+pub const MAX_SUBJECT: u64 = 2048
+/// The longest attachment file name, in bytes.
+pub const MAX_NAME: u64 = 200
+/// The longest line on the wire, without its CRLF (RFC 5322 2.1.1).
+pub const MAX_LINE: u64 = 998
+/// The line length headers are folded to (RFC 5322 2.1.1).
+pub const FOLD_AT: u64 = 78
+/// The latest date kept, the last millisecond of the year 9999, as the Rust engine bounds one.
+pub const MAX_DATE_MS: u64 = 253_402_300_799_999
+
+/// A file a message carries.
+@derive(Eq, Clone)
+pub struct Attachment {
+    /// The file name, safe to show and to save under (`safe_name`); `unnamed part` when the
+    /// message names none.
+    name: str
+    /// The media type as lowercase `type/subtype` (`mime_clean`), parameters dropped.
+    mime: str
+    /// The file's bytes, transfer encoding undone.
+    data: Vec<u8>
+    /// The Content-ID an HTML body refers to as `cid:…`, without angle brackets; empty for none.
+    cid: str = ""
+    /// Shown inside the HTML body rather than listed as a file: `Content-Disposition: inline`,
+    /// or a part of a `multipart/related` that has a Content-ID.
+    inline: bool = false
+    /// `decode`: the part's transfer encoding was damaged and `data` is what still decoded.
+    /// `encode` ignores it.
+    damaged: bool = false
+}
+
+/// One message, read (`decode`) or to be written (`encode`). Address fields are RFC 5322
+/// address lists as text, names decoded: `Ana Li <ana@x.example>, bo@y.example`, a name that
+/// holds a comma or other special written in double quotes.
+@derive(Eq, Clone)
+pub struct Mail {
+    /// The From mailbox's display name; the address itself when From carries no name. `decode`
+    /// of a From that holds no mailbox at all (a bounce's `MAILER-DAEMON`) keeps what it says
+    /// here and leaves `address` empty.
+    sender: str
+    /// The From mailbox, `local@domain`; empty when the message has none. `encode` needs one.
+    address: str
+    /// The To list.
+    to: str
+    /// The subject, encoded words decoded.
+    subject: str
+    /// The Date header as UTC milliseconds since 1970; 0 when absent, unreadable or earlier.
+    date_ms: u64
+    /// The Message-ID without angle brackets; empty when absent.
+    id: str
+    /// The id of the conversation's first message: the first `References` id, else the
+    /// `In-Reply-To` id, else this message's own `id`; empty when it has none of them.
+    thread: str
+    /// The plain-text body, LF line breaks, none at the end. `decode` derives it from `html`
+    /// when the message has no plain part.
+    text: str
+    /// The HTML body, LF line breaks, none at the end; empty when the message has none.
+    html: str
+    /// The files, inline images included, in the order the message carries them.
+    attachments: Vec<Attachment>
+    /// The Cc list.
+    cc: str = ""
+    /// The Bcc list. `decode` reads it from a kept copy that still has it; `encode` never
+    /// writes it: it only names envelope recipients (`recipients`). `encode_with_bcc` writes
+    /// it, for the copy the sender keeps.
+    bcc: str = ""
+    /// The Reply-To list.
+    reply_to: str = ""
+    /// Explicitly request a read receipt at the validated From mailbox.
+    receipt: bool = false
+    /// The id of the message this one answers (In-Reply-To), without angle brackets.
+    in_reply_to: str = ""
+    /// The thread's chain of ids, oldest first (References, then In-Reply-To when it is not
+    /// among them), each once, at most `MAX_IDS`.
+    references: Vec<str> = []
+    /// The Date header's offset from UTC in minutes, east positive: the sender's zone.
+    offset_min: i64 = 0
+    /// `decode`: a limit cut something (a part beyond `MAX_PARTS` or `MAX_DEPTH`, a body beyond
+    /// `MAX_TEXT`, a header block beyond `MAX_HEAD`). `encode` ignores it.
+    truncated: bool = false
+    /// `decode`: the message is encrypted (PGP/MIME or S/MIME enveloped) and its parts are
+    /// carried as files. `encode` ignores it.
+    encrypted: bool = false
+}
+
+/// One mailbox of an address list.
+@derive(Eq, Clone)
+pub struct Address {
+    /// The display name, decoded; empty when the mailbox has none.
+    name: str
+    /// `local@domain`, as written.
+    mailbox: str
+}
+
+/// A Date header read: the instant, and the zone it was written in.
+@derive(Copy, Eq)
+pub struct Stamp {
+    /// UTC milliseconds since 1970.
+    ms: u64
+    /// The zone's offset from UTC in minutes, east positive.
+    offset_min: i64
+}
+
+/// One header field as it stands in a message: for the headers `Mail` does not model
+/// (List-Unsubscribe, Delivered-To, Authentication-Results and the rest).
+@derive(Eq, Clone)
+pub struct Field {
+    /// The name as written.
+    name: str
+    /// The value unfolded onto one line and trimmed; encoded words are left as written.
+    value: str
+}
+
+/// Whether `stem` (lowercase) is a name Windows keeps for a device.
+fn safe_device(stem: str) -> bool {
+    stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" || stem == "com1" || stem == "com2"
+        || stem == "com3" || stem == "com4" || stem == "lpt1" || stem == "lpt2" || stem == "lpt3"
+}
+
+/// A file name safe on any system, as the Rust app keeps one: controls and direction marks are
+/// dropped, path separators and the characters Windows refuses become `_`, leading dots and
+/// surrounding white space go, a Windows device name gets a `_` in front, and at most `MAX_NAME`
+/// bytes are kept with the extension intact. An empty result is `attachment`.
+pub fn safe_name(name: str) -> str {
+    let kept = std.bytes.Bytes.with_capacity(name.len())
+    for c in name.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { continue }
+        if c == 0x200E || c == 0x200F || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069)
+            || c == 0x061C || c == 0xFEFF {
+            continue
+        }
+        if c == '/' || c == '\\' || c == ':' || c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*' {
+            kept.push_byte('_')
+        } else {
+            let _width = kept.push_scalar(c)
+        }
+    }
+    let spaced: str = kept.to_str() ?? ""
+    let trimmed: str = spaced.trim()
+    let dots: u64 = 0
+    while dots < trimmed.len() && trimmed.byte(dots) == '.' { dots += 1 }
+    let s: str = trimmed[dots..trimmed.len()].trim()
+    if s.len() == 0 { return "attachment" }
+    let dot = s.len()
+    for i in 0..s.len() {
+        if s.byte(i) == '.' { dot = i }
+    }
+    let stem_len = if dot > 0 && dot < s.len() && s.len() - dot <= 12 { dot } else { s.len() }
+    let stem: str = s[0..stem_len].clone()
+    if safe_device(std.text.ascii_lower_str(stem)) {
+        let guarded: str = "_"
+        guarded.push(s)
+        s = guarded
+        stem_len += 1
+    }
+    if s.len() > MAX_NAME {
+        let ext_len = s.len() - stem_len
+        let cut = s.floor_char_boundary(MAX_NAME - ext_len)
+        let short: str = std.text.with_capacity(MAX_NAME)
+        short.push(s[0..cut])
+        short.push(s[stem_len..s.len()])
+        s = short
+    }
+    s
+}
+
+/// Whether `raw[at..end]` is a media type half the Rust reader takes: 1 to 80 letters, digits
+/// or `.-_+`.
+fn mime_half(raw: str, at: u64, end: u64) -> bool {
+    if end <= at || end - at > 80 { return false }
+    for i in at..end {
+        let b = raw.byte(i)
+        if !(is_alpha(b) || is_digit(b) || b == '.' || b == '-' || b == '_' || b == '+') { return false }
+    }
+    true
+}
+
+/// `mime` as a lowercase `type/subtype` with its parameters dropped, or
+/// `application/octet-stream` when it is not two such halves (`mime_half`) around one `/`.
+pub fn mime_clean(mime: str) -> str {
+    let stop = mime.len()
+    for i in 0..mime.len() {
+        if mime.byte(i) == ';' && i < stop { stop = i }
+    }
+    let base: str = std.text.ascii_lower_str(mime[0..stop].trim())
+    let slash = base.len()
+    for i in 0..base.len() {
+        if base.byte(i) == '/' && slash == base.len() { slash = i }
+    }
+    if slash < base.len() && mime_half(base, 0, slash) && mime_half(base, slash + 1, base.len()) {
+        return base
+    }
+    "application/octet-stream"
+}

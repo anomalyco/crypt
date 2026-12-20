@@ -1,0 +1,1020 @@
+/// MCP triage/write tools (all routed through the mail store so Undo works) and compose/send tools
+/// (enforcing `allow_send == true` and the 10-second send hold before queuing in the outbox).
+namespace crypt
+
+/// Appends tool definitions for triage/writes and compose/send to `out`.
+pub fn mcp_writes_defs(mut out: post.Out) {
+    // Triage / writes
+    mcpc_open(mut out, "update_conversations", "Change conversations",
+        "Update conversations through Crypt's undo log: archive/done, restore/inbox/untrash, read, unread, star, unstar, pin, unpin, trash (requires confirm:true), spam, not_spam, label_add/add_label, label_remove/remove_label, or move.")
+    mcpc_pstrs(mut out, "conversations", "Conversation ids (1 to 200) from list_conversations or search_mail.")
+    mcpc_pstr(mut out, "query", "", "Optional local search_mail query when conversations is omitted.")
+    mcpc_pstr(mut out, "split", "", "Optional inbox split id, used with query.")
+    mcpc_pstr(mut out, "account", "", "Optional account id, used with query.")
+    mcpc_pstr(mut out, "mailbox", "", "Optional mailbox id, used with query.")
+    mcpc_pint(mut out, "limit", true, 1, true, 500, "Max query matches (default 200).")
+    mcpc_pbool(mut out, "dry_run", true, "Preview matched conversations without changing mail.")
+    mcpc_penum(mut out, "action", [
+        "archive", "done", "restore", "inbox", "untrash", "read", "unread",
+        "star", "unstar", "pin", "unpin", "trash", "spam", "not_spam",
+        "label_add", "add_label", "label_remove", "remove_label", "move"
+    ], "Action to apply to each conversation.")
+    mcpc_pstr(mut out, "label", "", "Mailbox/label id for label_add, label_remove, or move.")
+    mcpc_pbool(mut out, "confirm", false, "Required true to move conversations to Trash.")
+    mcpc_close(mut out, ["action"], "Mail", "organize", false, false)
+
+    mcpc_open(mut out, "undo", "Undo a change",
+        "Undo a previous change by the operation id returned by update_conversations, snooze_conversation, etc.")
+    mcpc_pint(mut out, "operation", true, 1, false, 0, "Operation id to undo.")
+    mcpc_close(mut out, ["operation"], "Mail", "organize", false, false)
+
+    mcpc_open(mut out, "snooze_conversation", "Snooze conversation",
+        "Removes a conversation from the inbox until until_ms (Unix ms UTC, ahead of now), then returns it unread.")
+    mcpc_pstr(mut out, "account", "", "Conversation's account id.")
+    mcpc_pstr(mut out, "conversation", "", "Conversation id.")
+    mcpc_pint(mut out, "until_ms", true, 1, false, 0, "When to return, Unix milliseconds UTC.")
+    mcpc_close(mut out, ["account", "conversation", "until_ms"], "Mail", "organize", false, false)
+
+    mcpc_open(mut out, "unsnooze_conversation", "Unsnooze conversation",
+        "Returns a snoozed conversation back to the inbox now.")
+    mcpc_pstr(mut out, "account", "", "Conversation's account id.")
+    mcpc_pstr(mut out, "conversation", "", "Conversation id.")
+    mcpc_close(mut out, ["account", "conversation"], "Mail", "organize", false, false)
+
+    mcpc_open(mut out, "set_follow_up", "Set follow-up",
+        "Reminds if no reply arrives by until_ms (Unix ms UTC, at least a minute ahead).")
+    mcpc_pstr(mut out, "account", "", "Conversation's account id.")
+    mcpc_pstr(mut out, "conversation", "", "Conversation id.")
+    mcpc_pint(mut out, "until_ms", true, 1, false, 0, "Follow-up deadline, Unix milliseconds UTC.")
+    mcpc_close(mut out, ["account", "conversation", "until_ms"], "Mail", "organize", false, false)
+
+    mcpc_open(mut out, "cancel_follow_up", "Cancel follow-up",
+        "Removes a waiting or returned follow-up from a conversation.")
+    mcpc_pstr(mut out, "account", "", "Conversation's account id.")
+    mcpc_pstr(mut out, "conversation", "", "Conversation id.")
+    mcpc_close(mut out, ["account", "conversation"], "Mail", "organize", false, false)
+
+    mcpc_open(mut out, "set_task", "Set task",
+        "Adds or updates a local task on a conversation without moving or marking mail.")
+    mcpc_pstr(mut out, "account", "", "Conversation's account id.")
+    mcpc_pstr(mut out, "conversation", "", "Conversation id.")
+    mcpc_pstr(mut out, "title", "", "Task title (1 to 240 chars).")
+    mcpc_pstr(mut out, "due", "", "Local calendar date, YYYY-MM-DD.")
+    mcpc_pint(mut out, "revision", true, 1, false, 0, "Current task revision when editing; omit when adding.")
+    mcpc_close(mut out, ["account", "conversation", "title", "due"], "Mail", "organize", false, false)
+
+    mcpc_open(mut out, "mute_conversation", "Mute conversation",
+        "Mutes or unmutes a conversation.")
+    mcpc_pstr(mut out, "account", "", "Conversation's account id.")
+    mcpc_pstr(mut out, "conversation", "", "Conversation id.")
+    mcpc_pbool(mut out, "on", false, "true to mute, false to unmute.")
+    mcpc_close(mut out, ["account", "conversation", "on"], "Mail", "organize", false, false)
+
+    mcpc_open(mut out, "set_screener", "Set screener",
+        "Turns the first-time sender screener on or off. Requires allow_manage.")
+    mcpc_pbool(mut out, "on", false, "true to enable, false to disable.")
+    mcpc_close(mut out, ["on"], "Mail", "manage", false, false)
+
+    mcpc_open(mut out, "create_label", "Create label",
+        "Creates a label in an account. A slash nests it. Requires allow_manage.")
+    mcpc_pstr(mut out, "account", "", "Account id.")
+    mcpc_pstr(mut out, "name", "", "Label name (1 to 225 chars).")
+    mcpc_close(mut out, ["account", "name"], "Mail", "manage", false, false)
+
+    mcpc_open(mut out, "rename_label", "Rename label",
+        "Renames a label. Requires allow_manage.")
+    mcpc_pstr(mut out, "account", "", "Account id.")
+    mcpc_pstr(mut out, "label", "", "Label mailbox id from list_mailboxes.")
+    mcpc_pstr(mut out, "name", "", "New label name (1 to 225 chars).")
+    mcpc_close(mut out, ["account", "label", "name"], "Mail", "manage", false, false)
+
+    mcpc_open(mut out, "delete_label", "Delete label",
+        "Deletes a label (conversations keep their mail). Requires allow_manage and confirm:true.")
+    mcpc_pstr(mut out, "account", "", "Account id.")
+    mcpc_pstr(mut out, "label", "", "Label mailbox id from list_mailboxes.")
+    mcpc_pconfirm(mut out, "Explicitly confirm deleting this label.")
+    mcpc_close(mut out, ["account", "label", "confirm"], "Mail", "manage", true, false)
+
+    mcpc_open(mut out, "unsubscribe", "Unsubscribe",
+        "Unsubscribes from a mailing list (one_click or mail). Requires allow_send.")
+    mcpc_pstr(mut out, "account", "", "Account id.")
+    mcpc_pstr(mut out, "conversation", "", "Conversation id.")
+    mcpc_pstr(mut out, "message", "", "Message id from read_conversation.")
+    mcpc_penum(mut out, "how", ["one_click", "mail"], "one_click or mail.")
+    mcpc_close(mut out, ["account", "conversation", "message", "how"], "Mail", "send", true, true)
+
+    // Compose / send
+    mcpc_open(mut out, "create_draft", "Create draft",
+        "Creates a new draft (or reply/reply_all/forward when reply_to is given) and saves its initial fields.")
+    mcpc_pstr(mut out, "account", "", "Account id (defaults to the first sending-capable account).")
+    mcpc_pstr(mut out, "from", "", "Optional From address.")
+    mcpc_pstrs(mut out, "to", "To addresses.")
+    mcpc_pstrs(mut out, "cc", "Cc addresses.")
+    mcpc_pstrs(mut out, "bcc", "Bcc addresses.")
+    mcpc_pstr(mut out, "subject", "", "Subject line.")
+    mcpc_pstr(mut out, "body", "", "Plain-text message body.")
+    mcpc_pstr(mut out, "reply_to", "", "Optional message id to reply to, reply all to, or forward.")
+    mcpc_penum(mut out, "mode", ["new", "reply", "reply_all", "forward"], "Draft mode (default new, or reply with reply_to).")
+    mcpc_pbool(mut out, "request_read_receipt", true, "Request a read receipt.")
+    mcpc_close(mut out, [], "Mail", "organize", false, false)
+
+    mcpc_open(mut out, "update_draft", "Update draft",
+        "Updates fields of an existing draft. Omitted fields keep their current saved values.")
+    mcpc_pstr(mut out, "draft", "", "Draft id.")
+    mcpc_pint(mut out, "revision", true, 1, false, 0, "Expected draft revision (optional; defaults to current).")
+    mcpc_pstr(mut out, "from", "", "Optional From address.")
+    mcpc_pstrs(mut out, "to", "To addresses.")
+    mcpc_pstrs(mut out, "cc", "Cc addresses.")
+    mcpc_pstrs(mut out, "bcc", "Bcc addresses.")
+    mcpc_pstr(mut out, "subject", "", "Subject line.")
+    mcpc_pstr(mut out, "body", "", "Plain-text body.")
+    mcpc_pbool(mut out, "request_read_receipt", false, "Request a read receipt.")
+    mcpc_close(mut out, ["draft"], "Mail", "organize", false, false)
+
+    mcpc_open(mut out, "delete_draft", "Delete draft",
+        "Discards a draft. Requires confirm:true.")
+    mcpc_pstr(mut out, "draft", "", "Draft id.")
+    mcpc_pint(mut out, "revision", true, 1, false, 0, "Optional expected draft revision.")
+    mcpc_pconfirm(mut out, "Explicitly confirm discarding this draft.")
+    mcpc_close(mut out, ["draft", "confirm"], "Mail", "organize", true, false)
+
+    mcpc_open(mut out, "remove_attachment", "Remove attachment",
+        "Removes an attachment from a draft. Requires confirm:true.")
+    mcpc_pstr(mut out, "draft", "", "Draft id.")
+    mcpc_pstr(mut out, "file", "", "Attachment id from read_draft.")
+    mcpc_pint(mut out, "revision", true, 1, false, 0, "Optional expected draft revision.")
+    mcpc_pconfirm(mut out, "Explicitly confirm removing this attachment.")
+    mcpc_close(mut out, ["draft", "file", "confirm"], "Mail", "organize", true, false)
+
+    mcpc_open(mut out, "reply", "Reply to conversation",
+        "Reply to the latest message in a conversation and queue with a 10-second hold (cancel with cancel_send/undo_send). Requires allow_send.")
+    mcpc_pstr(mut out, "conversation", "", "Conversation id from list_conversations or search_mail.")
+    mcpc_pstr(mut out, "body", "", "Plain-text reply body.")
+    mcpc_pbool(mut out, "reply_all", true, "true to reply to all recipients.")
+    mcpc_pstr(mut out, "from", "", "Optional From address.")
+    mcpc_pbool(mut out, "request_read_receipt", true, "Request a read receipt.")
+    mcpc_close(mut out, ["conversation", "body"], "Mail", "send", true, true)
+
+    mcpc_open(mut out, "send_email", "Send email",
+        "Compose and queue a new email with a 10-second hold (cancel with cancel_send/undo_send). Requires allow_send.")
+    mcpc_pstr(mut out, "account", "", "Optional account id.")
+    mcpc_pstr(mut out, "from", "", "Optional From address.")
+    mcpc_pstrs(mut out, "to", "To addresses (at least one).")
+    mcpc_pstrs(mut out, "cc", "Cc addresses.")
+    mcpc_pstrs(mut out, "bcc", "Bcc addresses.")
+    mcpc_pstr(mut out, "subject", "", "Subject line.")
+    mcpc_pstr(mut out, "body", "", "Plain-text body.")
+    mcpc_pbool(mut out, "request_read_receipt", true, "Request a read receipt.")
+    mcpc_close(mut out, ["to", "subject", "body"], "Mail", "send", true, true)
+
+    mcpc_open(mut out, "send_draft", "Send draft",
+        "Queues an existing draft with a 10-second hold (cancel with cancel_send/undo_send). Requires allow_send.")
+    mcpc_pstr(mut out, "draft", "", "Draft id.")
+    mcpc_pint(mut out, "revision", true, 1, false, 0, "Draft's current revision.")
+    mcpc_close(mut out, ["draft", "revision"], "Mail", "send", true, true)
+
+    mcpc_open(mut out, "send_later", "Send draft later",
+        "Schedules a draft to send at at_ms (Unix ms UTC, at least 10 seconds ahead). Requires allow_send.")
+    mcpc_pstr(mut out, "draft", "", "Draft id.")
+    mcpc_pint(mut out, "revision", true, 1, false, 0, "Draft's current revision.")
+    mcpc_pint(mut out, "at_ms", true, 1, false, 0, "Scheduled send time in Unix ms UTC.")
+    mcpc_close(mut out, ["draft", "revision", "at_ms"], "Mail", "send", true, true)
+
+    mcpc_open(mut out, "reschedule_send", "Reschedule send",
+        "Changes the scheduled time of a pending scheduled send. Requires allow_send.")
+    mcpc_pint(mut out, "op", true, 1, false, 0, "Outbox operation id.")
+    mcpc_pint(mut out, "operation", true, 1, false, 0, "Alias for op.")
+    mcpc_pint(mut out, "at_ms", true, 1, false, 0, "New scheduled send time in Unix ms UTC.")
+    mcpc_close(mut out, ["at_ms"], "Mail", "send", false, false)
+
+    mcpc_open(mut out, "cancel_send", "Cancel send",
+        "Cancels a held or scheduled send and returns it to Drafts.")
+    mcpc_pint(mut out, "op", true, 1, false, 0, "Outbox operation id.")
+    mcpc_pint(mut out, "operation", true, 1, false, 0, "Alias for op.")
+    mcpc_close(mut out, [], "Mail", "organize", false, false)
+
+    mcpc_open(mut out, "undo_send", "Undo send",
+        "Takes back a held or scheduled send and returns it to Drafts.")
+    mcpc_pint(mut out, "operation", true, 1, false, 0, "Outbox operation id.")
+    mcpc_pint(mut out, "op", true, 1, false, 0, "Alias for operation.")
+    mcpc_close(mut out, [], "Mail", "organize", false, false)
+}
+
+/// Dispatches triage/write and compose/send tools.
+pub fn mcp_writes_call(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    cfg: McpConfig, policy: AgentPolicy, name: str, args: std.json.Value) -> McpCall
+    needs { std.sys.Time } {
+    if cfg.read_only {
+        return .Refused { sentence: "This MCP session was started with --read-only." }
+    }
+    match name {
+        "update_conversations" => wr_update_conversations(tx, rx, policy, args)
+        "undo" => wr_undo(tx, rx, args)
+        "snooze_conversation" => wr_snooze(tx, rx, policy, args)
+        "unsnooze_conversation" => wr_unsnooze(tx, rx, policy, args)
+        "set_follow_up" => wr_set_follow_up(tx, rx, policy, args)
+        "cancel_follow_up" => wr_cancel_follow_up(tx, rx, policy, args)
+        "set_task" => wr_set_task(tx, rx, policy, args)
+        "mute_conversation" => wr_mute(tx, rx, policy, args)
+        "set_screener" => wr_set_screener(tx, rx, args)
+        "create_label" => wr_create_label(tx, rx, policy, args)
+        "rename_label" => wr_rename_label(tx, rx, policy, args)
+        "delete_label" => wr_delete_label(tx, rx, policy, args)
+        "unsubscribe" => wr_unsubscribe(tx, rx, policy, args)
+        "create_draft" => wr_create_draft(tx, rx, policy, args)
+        "update_draft" => wr_update_draft(tx, rx, policy, args)
+        "delete_draft" => wr_delete_draft(tx, rx, policy, args)
+        "remove_attachment" => wr_remove_attachment(tx, rx, policy, args)
+        "reply" => wr_reply(tx, rx, policy, args)
+        "send_email" => wr_send_email(tx, rx, policy, args)
+        "send_draft" => wr_send_draft(tx, rx, policy, args)
+        "send_later" => wr_send_later(tx, rx, policy, args)
+        "reschedule_send" => wr_reschedule_send(tx, rx, policy, args)
+        "cancel_send" | "undo_send" => wr_cancel_send(tx, rx, args)
+        _ => .Unknown
+    }
+}
+
+// --- Triage helpers & handlers ---
+
+priv fn wr_directory_rev(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>) -> Result<u64, McpCall> {
+    let ok = match mcpc_ask(tx, rx, "\"Directory\"") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    .Ok(wire_num(field(ok, "Directory"), "revision"))
+}
+
+priv fn wr_keys_json(keys: Vec<Key>) -> str {
+    let out = post.Out.new()
+    out.list()
+    for i in 0..keys.len() { out.key_value(keys[i].account, keys[i].id) }
+    out.end_list()
+    out.finish()
+}
+
+priv fn wr_action_json(action: str, label: str) -> Option<str> {
+    match action {
+        "archive" | "done" => .Some("\"Archive\"")
+        "read" => .Some("{\"Read\":true}")
+        "unread" => .Some("{\"Read\":false}")
+        "star" => .Some("{\"Star\":true}")
+        "unstar" => .Some("{\"Star\":false}")
+        "trash" => .Some("\"Trash\"")
+        "spam" => .Some("{\"Spam\":true}")
+        "not_spam" => .Some("{\"Spam\":false}")
+        "label_add" | "add_label" => if label.len() > 0 { .Some("{\"Label\":{\"collection\":${std.json.encode(label)},\"apply\":true}}") } else { .None }
+        "label_remove" | "remove_label" => if label.len() > 0 { .Some("{\"Label\":{\"collection\":${std.json.encode(label)},\"apply\":false}}") } else { .None }
+        "move" => if label.len() > 0 { .Some("{\"Move\":{\"collection\":${std.json.encode(label)}}}") } else { .None }
+        _ => .None
+    }
+}
+
+priv fn wr_resolve_query(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    query: str, split: str, account: str, mailbox: str, limit: u64) -> Result<Vec<Key>, McpCall> {
+    let full_q = if split.len() > 0 { "split:${split} ${query}" } else { query.clone() }
+    let sargs = post.Out.new()
+    sargs.obj()
+    sargs.field_text("query", full_q)
+    sargs.field_uint("limit", std.num.min<u64>(limit, 200))
+    sargs.field_bool("remote", false)
+    if account.len() > 0 { sargs.field_text("account", account) }
+    if mailbox.len() > 0 { sargs.field_text("mailbox", mailbox) }
+    sargs.end_obj()
+    let keys: Vec<Key> = []
+    match mcp_call(tx, rx, "search_mail", json_value(sargs.finish())) {
+        .Done { json } => {
+            let rows = field(json_value(json), "conversations")
+            for i in 0..length(rows) {
+                let r = wire_at(rows, i)
+                let acc = wire_string(field(r, "account"))
+                let id = wire_string(field(r, "id"))
+                if acc.len() > 0 && id.len() > 0 { keys.push(Key { account: acc, id }) }
+            }
+            .Ok(keys)
+        }
+        other => .Err(other)
+    }
+}
+
+priv fn wr_update_conversations(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if !mcpc_only(args, ["conversations", "query", "split", "account", "mailbox", "limit", "dry_run", "action", "label", "confirm"]) {
+        return .Invalid { sentence: "Unknown argument for update_conversations." }
+    }
+    let .Some(action) = mcpc_str(args, "action", 32) else { return .Invalid { sentence: "action must be a string." } }
+    if action.len() == 0 { return .Invalid { sentence: "action is required." } }
+    let .Some(label) = mcpc_str(args, "label", 1024) else { return .Invalid { sentence: "label must be a string." } }
+    let .Some(dry_run) = mcpc_bool(args, "dry_run", false) else { return .Invalid { sentence: "dry_run must be a boolean." } }
+    let .Some(confirm) = mcpc_bool(args, "confirm", false) else { return .Invalid { sentence: "confirm must be a boolean." } }
+    if action == "trash" && !dry_run && !confirm {
+        return .Refused { sentence: "Set confirm to true to move conversations to Trash. Nothing was changed." }
+    }
+    let is_restore = action == "restore" || action == "inbox" || action == "untrash"
+    let is_pin = action == "pin" || action == "unpin"
+    let act_json = ""
+    if !is_restore && !is_pin {
+        let .Some(aj) = wr_action_json(action, label) else {
+            return .Invalid { sentence: "Invalid action or missing label for update_conversations." }
+        }
+        act_json = aj
+    }
+
+    let has_convs = mcpc_has(args, "conversations")
+    let has_query = mcpc_has(args, "query")
+    if (has_convs && has_query) || (!has_convs && !has_query) {
+        return .Invalid { sentence: "Provide either conversations or query, not both." }
+    }
+
+    let keys: Vec<Key> = []
+    if has_convs {
+        let .Some(ids) = mcpc_strs(args, "conversations", 200) else {
+            return .Invalid { sentence: "conversations must be an array of 1 to 200 ids." }
+        }
+        if ids.len() == 0 { return .Invalid { sentence: "conversations must contain at least one id." } }
+        for i in 0..ids.len() {
+            if ids[i].len() == 0 { return .Invalid { sentence: "Conversation id must not be empty." } }
+            let k = match mcpc_locate(tx, rx, ids[i]) { .Ok(v) => v, .Err(e) => return e }
+            if !agent_scope_allows(policy, k.account) {
+                return .Refused { sentence: "No conversation with that id is available to client \"${policy.id}\"." }
+            }
+            keys.push(k)
+        }
+    } else {
+        let .Some(q) = mcpc_str(args, "query", 500) else { return .Invalid { sentence: "query must be a string." } }
+        let .Some(sp) = mcpc_str(args, "split", 128) else { return .Invalid { sentence: "split must be a string." } }
+        let .Some(acc) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
+        let .Some(mb) = mcpc_str(args, "mailbox", 1024) else { return .Invalid { sentence: "mailbox must be a string." } }
+        let limit: u64 = 200
+        if mcpc_has(args, "limit") {
+            let .Some(n) = mcpc_u64(args, "limit", 1, 500) else { return .Invalid { sentence: "limit must be from 1 to 500." } }
+            limit = n
+        }
+        let found = match wr_resolve_query(tx, rx, q, sp, acc, mb, limit) { .Ok(v) => v, .Err(e) => return e }
+        for i in 0..found.len() {
+            if agent_scope_allows(policy, found[i].account) { keys.push(found[i].clone()) }
+        }
+    }
+
+    if dry_run {
+        let out = post.Out.new()
+        out.obj()
+        out.field_bool("dry_run", true)
+        out.field_text("action", action)
+        out.field_uint("count", keys.len())
+        out.key("preview")
+        out.list()
+        let show = std.num.min<u64>(keys.len(), 10)
+        for i in 0..show {
+            out.obj()
+            out.field_text("account", keys[i].account)
+            out.field_text("id", keys[i].id)
+            out.field_opt_text("crypt_url", mail_link(keys[i].clone(), ""))
+            out.end_obj()
+        }
+        out.end_list()
+        out.end_obj()
+        return .Done { json: out.finish() }
+    }
+
+    if keys.len() == 0 {
+        return .Done { json: "{\"action\":${std.json.encode(action)},\"count\":0,\"undo_id\":null}" }
+    }
+
+    if is_pin {
+        let on = action == "pin"
+        let cmd = "{\"Pin\":{\"keys\":${wr_keys_json(keys)},\"on\":${on}}}"
+        let ok = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
+        if field(ok, "Action") is .Number { .. } {
+            let op = wire_signed(ok, "Action")
+            return .Done { json: "{\"action\":${std.json.encode(action)},\"count\":${keys.len()},\"undo_id\":${op}}" }
+        }
+        return .Done { json: "{\"action\":${std.json.encode(action)},\"count\":0,\"undo_id\":null}" }
+    }
+
+    if is_restore {
+        // Group by account because each inbox is `<account>:inbox`.
+        let accounts: Vec<str> = []
+        for i in 0..keys.len() {
+            if !accounts.contains(keys[i].account) { accounts.push(keys[i].account.clone()) }
+        }
+        let scope_id = if action == "untrash" { "@trash" } else { "@live" }
+        let total: u64 = 0
+        let first_op: i64 = 0
+        let ops: Vec<i64> = []
+        for a in 0..accounts.len() {
+            let acc = accounts[a]
+            let group: Vec<Key> = []
+            for i in 0..keys.len() {
+                if keys[i].account == acc { group.push(keys[i].clone()) }
+            }
+            let rev = match wr_directory_rev(tx, rx) { .Ok(v) => v, .Err(e) => return e }
+            let dest = "${acc}:inbox"
+            let cmd = "{\"SubmitMailKeys\":{\"revision\":${rev},\"scope\":${std.json.encode(scope_id)},\"action\":{\"Move\":{\"collection\":${std.json.encode(dest)}}},\"keys\":${wr_keys_json(group)}}}"
+            let ok = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
+            let bulk = field(ok, "Bulk")
+            if bulk is .Object { .. } {
+                let op = wire_signed(bulk, "op")
+                let cnt = wire_num(bulk, "conversations")
+                if first_op == 0 && op > 0 { first_op = op }
+                if op > 0 { ops.push(op) }
+                total += cnt
+            }
+        }
+        let out = post.Out.new()
+        out.obj()
+        out.field_text("action", action)
+        out.field_uint("count", total)
+        if first_op > 0 { out.field_int("undo_id", first_op) } else { out.field_null("undo_id") }
+        if ops.len() > 1 {
+            out.key("undo_ids")
+            out.list()
+            for i in 0..ops.len() { out.int(ops[i]) }
+            out.end_list()
+        }
+        out.end_obj()
+        return .Done { json: out.finish() }
+    }
+
+    let rev = match wr_directory_rev(tx, rx) { .Ok(v) => v, .Err(e) => return e }
+    let scope_id = if action == "archive" || action == "done" { "@inboxes" }
+        else if action == "not_spam" { "@junk" }
+        else { "@live" }
+    let cmd = "{\"SubmitMailKeys\":{\"revision\":${rev},\"scope\":${std.json.encode(scope_id)},\"action\":${act_json},\"keys\":${wr_keys_json(keys)}}}"
+    let ok = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
+    let bulk = field(ok, "Bulk")
+    if bulk is .Object { .. } {
+        let op = wire_signed(bulk, "op")
+        let cnt = wire_num(bulk, "conversations")
+        return .Done { json: "{\"action\":${std.json.encode(action)},\"count\":${cnt},\"undo_id\":${op}}" }
+    }
+    .Done { json: "{\"action\":${std.json.encode(action)},\"count\":0,\"undo_id\":null}" }
+}
+
+priv fn wr_undo(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, args: std.json.Value) -> McpCall {
+    if !mcpc_only(args, ["operation"]) { return .Invalid { sentence: "Unknown argument for undo." } }
+    let .Some(op) = mcpc_i64(args, "operation", 1) else { return .Invalid { sentence: "operation must be a positive integer." } }
+    let .Some(raw) = exchange(tx, rx, .Command { json: "{\"UndoMail\":${op}}" }) else { return .Stopped }
+    let root = json_value(raw)
+    if !(field(root, "ok") is .Null) {
+        return .Done { json: "{\"undone\":true,\"operation\":${op},\"result\":${mcpc_scrub_json(field(root, "ok"))}}" }
+    }
+    // Fall back to local `Undo` if the op was recorded as local.
+    let .Some(raw2) = exchange(tx, rx, .Command { json: "{\"Undo\":${op}}" }) else { return .Stopped }
+    let root2 = json_value(raw2)
+    if !(field(root2, "ok") is .Null) {
+        return .Done { json: "{\"undone\":true,\"operation\":${op},\"result\":${mcpc_scrub_json(field(root2, "ok"))}}" }
+    }
+    .Refused { sentence: mcpc_fault(field(root, "err")) }
+}
+
+priv fn wr_snooze(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if !mcpc_only(args, ["account", "conversation", "until_ms"]) { return .Invalid { sentence: "Unknown argument for snooze_conversation." } }
+    let .Some(account) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
+    let .Some(conv) = mcpc_str(args, "conversation", 1024) else { return .Invalid { sentence: "conversation must be a string." } }
+    let .Some(until_ms) = mcpc_i64(args, "until_ms", 1) else { return .Invalid { sentence: "until_ms must be a positive integer." } }
+    if account.len() == 0 || conv.len() == 0 { return .Invalid { sentence: "account and conversation are required." } }
+    if !agent_scope_allows(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
+    let cmd = "{\"Snooze\":{\"key\":${wire_key_json(Key { account, id: conv })},\"until_ms\":${until_ms}}}"
+    let ok = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
+    let undo_id = wire_signed(ok, "Action")
+    if undo_id > 0 { .Done { json: "{\"ok\":true,\"until_ms\":${until_ms},\"undo_id\":${undo_id}}" } }
+    else { .Done { json: "{\"ok\":true,\"until_ms\":${until_ms},\"undo_id\":null}" } }
+}
+
+priv fn wr_unsnooze(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if !mcpc_only(args, ["account", "conversation"]) { return .Invalid { sentence: "Unknown argument for unsnooze_conversation." } }
+    let .Some(account) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
+    let .Some(conv) = mcpc_str(args, "conversation", 1024) else { return .Invalid { sentence: "conversation must be a string." } }
+    if account.len() == 0 || conv.len() == 0 { return .Invalid { sentence: "account and conversation are required." } }
+    if !agent_scope_allows(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
+    let _ = match mcpc_ask(tx, rx, "{\"Unsnooze\":${wire_key_json(Key { account, id: conv })}}") { .Ok(v) => v, .Err(e) => return e }
+    .Done { json: "{\"ok\":true}" }
+}
+
+priv fn wr_set_follow_up(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if !mcpc_only(args, ["account", "conversation", "until_ms"]) { return .Invalid { sentence: "Unknown argument for set_follow_up." } }
+    let .Some(account) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
+    let .Some(conv) = mcpc_str(args, "conversation", 1024) else { return .Invalid { sentence: "conversation must be a string." } }
+    let .Some(until_ms) = mcpc_i64(args, "until_ms", 1) else { return .Invalid { sentence: "until_ms must be a positive integer." } }
+    if account.len() == 0 || conv.len() == 0 { return .Invalid { sentence: "account and conversation are required." } }
+    if !agent_scope_allows(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
+    let cmd = "{\"FollowUp\":{\"target\":{\"Conversation\":${wire_key_json(Key { account, id: conv })}},\"until_ms\":${until_ms}}}"
+    let _ = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
+    .Done { json: "{\"ok\":true,\"until_ms\":${until_ms}}" }
+}
+
+priv fn wr_cancel_follow_up(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if !mcpc_only(args, ["account", "conversation"]) { return .Invalid { sentence: "Unknown argument for cancel_follow_up." } }
+    let .Some(account) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
+    let .Some(conv) = mcpc_str(args, "conversation", 1024) else { return .Invalid { sentence: "conversation must be a string." } }
+    if account.len() == 0 || conv.len() == 0 { return .Invalid { sentence: "account and conversation are required." } }
+    if !agent_scope_allows(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
+    let cmd = "{\"Unfollow\":{\"Conversation\":${wire_key_json(Key { account, id: conv })}}}"
+    let _ = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
+    .Done { json: "{\"ok\":true}" }
+}
+
+priv fn wr_set_task(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if !mcpc_only(args, ["account", "conversation", "title", "due", "revision"]) {
+        return .Invalid { sentence: "Unknown argument for set_task." }
+    }
+    let .Some(account) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
+    let .Some(conv) = mcpc_str(args, "conversation", 1024) else { return .Invalid { sentence: "conversation must be a string." } }
+    let .Some(title) = mcpc_str(args, "title", 240) else { return .Invalid { sentence: "title must be a string." } }
+    let .Some(due) = mcpc_str(args, "due", 10) else { return .Invalid { sentence: "due must be YYYY-MM-DD." } }
+    if account.len() == 0 || conv.len() == 0 || title.trim().len() == 0 || due.len() != 10 {
+        return .Invalid { sentence: "account, conversation, title, and due (YYYY-MM-DD) are required." }
+    }
+    if !agent_scope_allows(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
+    let rev_json = "null"
+    if mcpc_has(args, "revision") {
+        let .Some(r) = mcpc_i64(args, "revision", 1) else { return .Invalid { sentence: "revision must be a positive integer." } }
+        rev_json = "${r}"
+    }
+    let cmd = "{\"SetTask\":{\"key\":${wire_key_json(Key { account, id: conv })},\"title\":${std.json.encode(title)},\"due\":${std.json.encode(due)},\"revision\":${rev_json}}}"
+    let ok = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
+    .Done { json: "{\"task\":${mcpc_scrub_json(field(ok, "Task"))}}" }
+}
+
+priv fn wr_mute(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if !mcpc_only(args, ["account", "conversation", "on"]) { return .Invalid { sentence: "Unknown argument for mute_conversation." } }
+    let .Some(account) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
+    let .Some(conv) = mcpc_str(args, "conversation", 1024) else { return .Invalid { sentence: "conversation must be a string." } }
+    if !mcpc_has(args, "on") { return .Invalid { sentence: "on is required." } }
+    let .Some(on) = mcpc_bool(args, "on", false) else { return .Invalid { sentence: "on must be true or false." } }
+    if account.len() == 0 || conv.len() == 0 { return .Invalid { sentence: "account and conversation are required." } }
+    if !agent_scope_allows(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
+    let cmd = "{\"Mute\":{\"key\":${wire_key_json(Key { account, id: conv })},\"on\":${on}}}"
+    let _ = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
+    .Done { json: "{\"ok\":true,\"muted\":${on}}" }
+}
+
+priv fn wr_set_screener(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, args: std.json.Value) -> McpCall {
+    if !mcpc_only(args, ["on"]) || !mcpc_has(args, "on") { return .Invalid { sentence: "on (boolean) is required." } }
+    let .Some(on) = mcpc_bool(args, "on", false) else { return .Invalid { sentence: "on must be true or false." } }
+    let _ = match mcpc_ask(tx, rx, "{\"Screener\":{\"on\":${on}}}") { .Ok(v) => v, .Err(e) => return e }
+    .Done { json: "{\"ok\":true,\"on\":${on}}" }
+}
+
+priv fn wr_create_label(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if !mcpc_only(args, ["account", "name"]) { return .Invalid { sentence: "Unknown argument for create_label." } }
+    let .Some(account) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
+    let .Some(lname) = mcpc_str(args, "name", 225) else { return .Invalid { sentence: "name must be a string." } }
+    if account.len() == 0 || lname.len() == 0 { return .Invalid { sentence: "account and name are required." } }
+    if !agent_scope_allows(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
+    let cmd = "{\"CreateLabel\":{\"account\":${std.json.encode(account)},\"name\":${std.json.encode(lname)}}}"
+    let ok = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
+    .Done { json: mcpc_scrub_json(ok) }
+}
+
+priv fn wr_rename_label(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if !mcpc_only(args, ["account", "label", "name"]) { return .Invalid { sentence: "Unknown argument for rename_label." } }
+    let .Some(account) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
+    let .Some(label) = mcpc_str(args, "label", 1024) else { return .Invalid { sentence: "label must be a string." } }
+    let .Some(lname) = mcpc_str(args, "name", 225) else { return .Invalid { sentence: "name must be a string." } }
+    if account.len() == 0 || label.len() == 0 || lname.len() == 0 { return .Invalid { sentence: "account, label, and name are required." } }
+    if !agent_scope_allows(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
+    let cmd = "{\"RenameLabel\":{\"account\":${std.json.encode(account)},\"label\":${std.json.encode(label)},\"name\":${std.json.encode(lname)}}}"
+    let ok = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
+    .Done { json: mcpc_scrub_json(ok) }
+}
+
+priv fn wr_delete_label(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if !mcpc_only(args, ["account", "label", "confirm"]) { return .Invalid { sentence: "Unknown argument for delete_label." } }
+    let .Some(confirm) = mcpc_bool(args, "confirm", false) else { return .Invalid { sentence: "confirm must be true." } }
+    if !confirm { return .Refused { sentence: "Set confirm to true to delete this label. Nothing was changed." } }
+    let .Some(account) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
+    let .Some(label) = mcpc_str(args, "label", 1024) else { return .Invalid { sentence: "label must be a string." } }
+    if account.len() == 0 || label.len() == 0 { return .Invalid { sentence: "account and label are required." } }
+    if !agent_scope_allows(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
+    let cmd = "{\"DeleteLabel\":{\"account\":${std.json.encode(account)},\"label\":${std.json.encode(label)}}}"
+    let ok = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
+    .Done { json: mcpc_scrub_json(ok) }
+}
+
+priv fn wr_unsubscribe(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if !policy.allow_send {
+        return .Refused { sentence: "Sending/unsubscribing is not allowed for client \"${policy.id}\". Enable send permission in Crypt > Settings > Agents or run: inboxctl agents allow ${policy.id} send" }
+    }
+    if !mcpc_only(args, ["account", "conversation", "message", "how"]) {
+        return .Invalid { sentence: "Unknown argument for unsubscribe." }
+    }
+    let .Some(account) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
+    let .Some(conv) = mcpc_str(args, "conversation", 1024) else { return .Invalid { sentence: "conversation must be a string." } }
+    let .Some(message) = mcpc_str(args, "message", 1024) else { return .Invalid { sentence: "message must be a string." } }
+    let .Some(how) = mcpc_str(args, "how", 32) else { return .Invalid { sentence: "how must be one_click or mail." } }
+    if account.len() == 0 || conv.len() == 0 || message.len() == 0 {
+        return .Invalid { sentence: "account, conversation, message, and how are required." }
+    }
+    let wire_how = if how == "mail" { "Mail" } else if how == "one_click" { "OneClick" } else {
+        return .Invalid { sentence: "how must be one_click or mail." }
+    }
+    if !agent_scope_allows(policy, account) { return .Refused { sentence: "Account is outside client scope." } }
+    let cmd = "{\"Unsubscribe\":{\"key\":${wire_key_json(Key { account, id: conv })},\"message\":${std.json.encode(message)},\"how\":\"${wire_how}\"}}"
+    let ok = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
+    .Done { json: "{\"result\":${mcpc_scrub_json(ok)}}" }
+}
+
+// --- Compose & send helpers ---
+
+priv fn wr_pick_account(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, requested: str) -> Result<str, McpCall> {
+    if requested.len() > 0 {
+        if !agent_scope_allows(policy, requested) {
+            return .Err(.Refused { sentence: "Account is outside client scope." })
+        }
+        return .Ok(requested.clone())
+    }
+    let ok = match mcpc_ask(tx, rx, "\"Directory\"") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let accs = field(field(ok, "Directory"), "accounts")
+    let fallback = ""
+    for i in 0..length(accs) {
+        let a = wire_at(accs, i)
+        let aid = wire_string(field(field(a, "info"), "id"))
+        if aid.len() == 0 || !agent_scope_allows(policy, aid) { continue }
+        if wire_flag(field(a, "rights"), "can_send") { return .Ok(aid) }
+        if fallback.len() == 0 { fallback = aid }
+    }
+    if fallback.len() > 0 { return .Ok(fallback) }
+    .Err(.Refused { sentence: "No account is available to compose in." })
+}
+
+priv fn wr_save_draft_cmd(id: str, rev: i64, from_addr: str, to: Vec<str>, cc: Vec<str>, bcc: Vec<str>,
+    subject: str, body: str, receipt: bool) -> str {
+    let from_part = if from_addr.len() > 0 { ",\"from\":${std.json.encode(from_addr)}" } else { "" }
+    "{\"SaveDraft\":{\"id\":${std.json.encode(id)},\"revision\":${rev}${from_part},\"fields\":{\"to\":${std.json.encode(to)},\"cc\":${std.json.encode(cc)},\"bcc\":${std.json.encode(bcc)},\"request_read_receipt\":${receipt},\"subject\":${std.json.encode(subject)},\"body\":${std.json.encode(body)}}}}"
+}
+
+priv fn wr_queue_send(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, draft_id: str, rev: i64) -> McpCall needs { std.sys.Time } {
+    if !policy.allow_send {
+        return .Refused { sentence: "Sending mail is not allowed for client \"${policy.id}\". Enable send permission in Crypt > Settings > Agents or run: inboxctl agents allow ${policy.id} send" }
+    }
+    let hold = agent_hold_ms(policy)
+    let now = wall_ms()
+    // `SendDraft` queues with the store's built-in 10s hold (`due_ms = now + 10_000`, state="held").
+    // If the client's `send_hold_ms` is longer than 10s, queue via `SendLater` at `now + hold`.
+    let cmd = if hold > AGENT_HOLD_DEFAULT_MS {
+        let send_at = now.to_i64() + hold.to_i64()
+        "{\"SendLater\":{\"id\":${std.json.encode(draft_id)},\"revision\":${rev},\"at_ms\":${send_at}}}"
+    } else {
+        "{\"SendDraft\":{\"id\":${std.json.encode(draft_id)},\"revision\":${rev}}}"
+    }
+    let ok = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
+    let sub = field(ok, "Submission")
+    if !(sub is .Object { .. }) { return .Done { json: mcpc_scrub_json(ok) } }
+    let op = wire_signed(sub, "id")
+    let state = wire_string(field(sub, "state"))
+    let due_ms = wire_signed(sub, "due_ms")
+    let acc = wire_string(field(sub, "account"))
+    let out = post.Out.new()
+    out.obj()
+    out.field_int("undo_id", op)
+    out.field_int("operation", op)
+    out.field_text("state", state)
+    out.field_text("sends_at", mcpc_iso(due_ms))
+    out.field_int("send_at", due_ms)
+    out.field_uint("hold_ms", hold)
+    out.field_text("draft", draft_id)
+    out.field_text("account", acc)
+    out.end_obj()
+    .Done { json: out.finish() }
+}
+
+priv fn wr_create_draft(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if !mcpc_only(args, ["account", "from", "to", "cc", "bcc", "subject", "body", "reply_to", "mode", "request_read_receipt"]) {
+        return .Invalid { sentence: "Unknown argument for create_draft." }
+    }
+    let .Some(req_acc) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
+    let .Some(from_addr) = mcpc_str(args, "from", 320) else { return .Invalid { sentence: "from must be a string." } }
+    let .Some(subject) = mcpc_str(args, "subject", 2048) else { return .Invalid { sentence: "subject must be a string." } }
+    let .Some(body) = mcpc_text(args, "body", 200_000) else { return .Invalid { sentence: "body must be a string." } }
+    let .Some(reply_to) = mcpc_str(args, "reply_to", 1024) else { return .Invalid { sentence: "reply_to must be a string." } }
+    let .Some(mode_in) = mcpc_str(args, "mode", 16) else { return .Invalid { sentence: "mode must be a string." } }
+    let .Some(receipt) = mcpc_bool(args, "request_read_receipt", false) else { return .Invalid { sentence: "request_read_receipt must be a boolean." } }
+    let account = match wr_pick_account(tx, rx, policy, req_acc) { .Ok(v) => v, .Err(e) => return e }
+    let wire_mode = if mode_in == "reply" { "Reply" }
+        else if mode_in == "reply_all" { "ReplyAll" }
+        else if mode_in == "forward" { "Forward" }
+        else if mode_in == "new" { "New" }
+        else if mode_in.len() == 0 { if reply_to.len() > 0 { "Reply" } else { "New" } }
+        else { return .Invalid { sentence: "mode must be new, reply, reply_all, or forward." } }
+    let parent_part = if reply_to.len() > 0 { ",\"parent\":${std.json.encode(reply_to)}" } else { "" }
+    let from_part = if from_addr.len() > 0 { ",\"from\":${std.json.encode(from_addr)}" } else { "" }
+    let begin_cmd = "{\"BeginDraft\":{\"account\":${std.json.encode(account)},\"mode\":\"${wire_mode}\"${parent_part}${from_part}}}"
+    let ok = match mcpc_ask(tx, rx, begin_cmd) { .Ok(v) => v, .Err(e) => return e }
+    let d = field(ok, "Draft")
+    let id = wire_string(field(d, "id"))
+    let rev = wire_signed(d, "revision")
+    let fields = field(d, "fields")
+
+    let to = if mcpc_has(args, "to") {
+        let .Some(v) = mcpc_strs(args, "to", 100) else { return .Invalid { sentence: "to must be an array of strings." } }
+        v
+    } else { wire_texts(field(fields, "to")) }
+    let cc = if mcpc_has(args, "cc") {
+        let .Some(v) = mcpc_strs(args, "cc", 100) else { return .Invalid { sentence: "cc must be an array of strings." } }
+        v
+    } else { wire_texts(field(fields, "cc")) }
+    let bcc = if mcpc_has(args, "bcc") {
+        let .Some(v) = mcpc_strs(args, "bcc", 100) else { return .Invalid { sentence: "bcc must be an array of strings." } }
+        v
+    } else { wire_texts(field(fields, "bcc")) }
+    let final_subj = if mcpc_has(args, "subject") { subject } else { wire_string(field(fields, "subject")) }
+    let final_body = if mcpc_has(args, "body") { body } else { wire_string(field(fields, "body")) }
+
+    let save_ok = match mcpc_ask(tx, rx, wr_save_draft_cmd(id, rev, from_addr, to, cc, bcc, final_subj, final_body, receipt)) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    .Done { json: "{\"draft\":${mcpc_scrub_json(field(save_ok, "Draft"))}}" }
+}
+
+priv fn wr_update_draft(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if !mcpc_only(args, ["draft", "revision", "from", "to", "cc", "bcc", "subject", "body", "request_read_receipt"]) {
+        return .Invalid { sentence: "Unknown argument for update_draft." }
+    }
+    let .Some(draft) = mcpc_str(args, "draft", 1024) else { return .Invalid { sentence: "draft must be a string." } }
+    if draft.len() == 0 { return .Invalid { sentence: "draft is required." } }
+    let get_ok = match mcpc_ask(tx, rx, "{\"GetDraft\":${std.json.encode(draft)}}") { .Ok(v) => v, .Err(e) => return e }
+    let cur = field(get_ok, "Draft")
+    if !(cur is .Object { .. }) { return .Refused { sentence: "No draft with that id." } }
+    if !agent_scope_allows(policy, wire_string(field(cur, "account"))) {
+        return .Refused { sentence: "Draft is outside client scope." }
+    }
+    let rev = wire_signed(cur, "revision")
+    if mcpc_has(args, "revision") {
+        let .Some(r) = mcpc_i64(args, "revision", 1) else { return .Invalid { sentence: "revision must be a positive integer." } }
+        rev = r
+    }
+    let fields = field(cur, "fields")
+    let from_addr = ""
+    if mcpc_has(args, "from") {
+        let .Some(s) = mcpc_str(args, "from", 320) else { return .Invalid { sentence: "from must be a string." } }
+        from_addr = s
+    }
+    let to = if mcpc_has(args, "to") {
+        let .Some(v) = mcpc_strs(args, "to", 100) else { return .Invalid { sentence: "to must be an array of strings." } }
+        v
+    } else { wire_texts(field(fields, "to")) }
+    let cc = if mcpc_has(args, "cc") {
+        let .Some(v) = mcpc_strs(args, "cc", 100) else { return .Invalid { sentence: "cc must be an array of strings." } }
+        v
+    } else { wire_texts(field(fields, "cc")) }
+    let bcc = if mcpc_has(args, "bcc") {
+        let .Some(v) = mcpc_strs(args, "bcc", 100) else { return .Invalid { sentence: "bcc must be an array of strings." } }
+        v
+    } else { wire_texts(field(fields, "bcc")) }
+    let subject = if mcpc_has(args, "subject") {
+        let .Some(s) = mcpc_str(args, "subject", 2048) else { return .Invalid { sentence: "subject must be a string." } }
+        s
+    } else { wire_string(field(fields, "subject")) }
+    let body = if mcpc_has(args, "body") {
+        let .Some(s) = mcpc_text(args, "body", 200_000) else { return .Invalid { sentence: "body must be a string." } }
+        s
+    } else { wire_string(field(fields, "body")) }
+    let receipt = if mcpc_has(args, "request_read_receipt") {
+        let .Some(b) = mcpc_bool(args, "request_read_receipt", false) else { return .Invalid { sentence: "request_read_receipt must be a boolean." } }
+        b
+    } else { wire_flag(fields, "request_read_receipt") }
+    let save_ok = match mcpc_ask(tx, rx, wr_save_draft_cmd(draft, rev, from_addr, to, cc, bcc, subject, body, receipt)) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    .Done { json: "{\"draft\":${mcpc_scrub_json(field(save_ok, "Draft"))}}" }
+}
+
+priv fn wr_delete_draft(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if !mcpc_only(args, ["draft", "revision", "confirm"]) { return .Invalid { sentence: "Unknown argument for delete_draft." } }
+    let .Some(confirm) = mcpc_bool(args, "confirm", false) else { return .Invalid { sentence: "confirm must be true." } }
+    if !confirm { return .Refused { sentence: "Set confirm to true to discard this draft. Nothing was changed." } }
+    let .Some(draft) = mcpc_str(args, "draft", 1024) else { return .Invalid { sentence: "draft must be a string." } }
+    if draft.len() == 0 { return .Invalid { sentence: "draft is required." } }
+    let get_ok = match mcpc_ask(tx, rx, "{\"GetDraft\":${std.json.encode(draft)}}") { .Ok(v) => v, .Err(e) => return e }
+    let cur = field(get_ok, "Draft")
+    if !agent_scope_allows(policy, wire_string(field(cur, "account"))) {
+        return .Refused { sentence: "Draft is outside client scope." }
+    }
+    let rev = wire_signed(cur, "revision")
+    if mcpc_has(args, "revision") {
+        let .Some(r) = mcpc_i64(args, "revision", 1) else { return .Invalid { sentence: "revision must be a positive integer." } }
+        rev = r
+    }
+    let _ = match mcpc_ask(tx, rx, "{\"DiscardDraft\":{\"id\":${std.json.encode(draft)},\"revision\":${rev}}}") {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    .Done { json: "{\"deleted\":true,\"draft\":${std.json.encode(draft)},\"revision\":${rev}}" }
+}
+
+priv fn wr_remove_attachment(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if !mcpc_only(args, ["draft", "file", "revision", "confirm"]) {
+        return .Invalid { sentence: "Unknown argument for remove_attachment." }
+    }
+    let .Some(confirm) = mcpc_bool(args, "confirm", false) else { return .Invalid { sentence: "confirm must be true." } }
+    if !confirm { return .Refused { sentence: "Set confirm to true to remove this attachment. Nothing was changed." } }
+    let .Some(draft) = mcpc_str(args, "draft", 1024) else { return .Invalid { sentence: "draft must be a string." } }
+    let .Some(file_id) = mcpc_str(args, "file", 1024) else { return .Invalid { sentence: "file must be a string." } }
+    if draft.len() == 0 || file_id.len() == 0 { return .Invalid { sentence: "draft and file are required." } }
+    let get_ok = match mcpc_ask(tx, rx, "{\"GetDraft\":${std.json.encode(draft)}}") { .Ok(v) => v, .Err(e) => return e }
+    if !agent_scope_allows(policy, wire_string(field(field(get_ok, "Draft"), "account"))) {
+        return .Refused { sentence: "Draft is outside client scope." }
+    }
+    let rev_part = ""
+    if mcpc_has(args, "revision") {
+        let .Some(r) = mcpc_i64(args, "revision", 1) else { return .Invalid { sentence: "revision must be a positive integer." } }
+        rev_part = ",\"revision\":${r}"
+    }
+    let cmd = "{\"RemoveAttachment\":{\"draft\":${std.json.encode(draft)},\"id\":${std.json.encode(file_id)}${rev_part}}}"
+    let ok = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
+    .Done { json: "{\"draft\":${mcpc_scrub_json(field(ok, "Draft"))}}" }
+}
+
+priv fn wr_reply(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Time } {
+    if !policy.allow_send {
+        return .Refused { sentence: "Sending mail is not allowed for client \"${policy.id}\". Enable send permission in Crypt > Settings > Agents or run: inboxctl agents allow ${policy.id} send" }
+    }
+    if !mcpc_only(args, ["conversation", "body", "reply_all", "from", "request_read_receipt"]) {
+        return .Invalid { sentence: "Unknown argument for reply." }
+    }
+    let .Some(conv) = mcpc_str(args, "conversation", 1024) else { return .Invalid { sentence: "conversation must be a string." } }
+    if conv.len() == 0 || !mcpc_has(args, "body") { return .Invalid { sentence: "conversation and body are required." } }
+    let .Some(body) = mcpc_text(args, "body", 200_000) else { return .Invalid { sentence: "body must be a string." } }
+    let .Some(reply_all) = mcpc_bool(args, "reply_all", false) else { return .Invalid { sentence: "reply_all must be a boolean." } }
+    let .Some(from_addr) = mcpc_str(args, "from", 320) else { return .Invalid { sentence: "from must be a string." } }
+    let .Some(receipt) = mcpc_bool(args, "request_read_receipt", false) else { return .Invalid { sentence: "request_read_receipt must be a boolean." } }
+    let k = match mcpc_locate(tx, rx, conv) { .Ok(v) => v, .Err(e) => return e }
+    if !agent_scope_allows(policy, k.account) {
+        return .Refused { sentence: "No conversation with that id is available to client \"${policy.id}\"." }
+    }
+    // Use ReaderTail so reading never marks mail read.
+    let rd_ok = match mcpc_ask(tx, rx, "{\"ReaderTail\":{\"key\":${wire_key_json(k.clone())}}}") {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let msgs = field(field(rd_ok, "Reader"), "messages")
+    let n = length(msgs)
+    if n == 0 { return .Refused { sentence: "That conversation has no message to reply to." } }
+    let latest_id = wire_string(field(field(wire_at(msgs, n - 1), "header"), "id"))
+    if latest_id.len() == 0 { return .Refused { sentence: "Could not read the latest message id." } }
+
+    let mode = if reply_all { "ReplyAll" } else { "Reply" }
+    let from_part = if from_addr.len() > 0 { ",\"from\":${std.json.encode(from_addr)}" } else { "" }
+    let begin_cmd = "{\"BeginDraft\":{\"account\":${std.json.encode(k.account)},\"mode\":\"${mode}\",\"parent\":${std.json.encode(latest_id)}${from_part}}}"
+    let b_ok = match mcpc_ask(tx, rx, begin_cmd) { .Ok(v) => v, .Err(e) => return e }
+    let d = field(b_ok, "Draft")
+    let id = wire_string(field(d, "id"))
+    let rev = wire_signed(d, "revision")
+    let fields = field(d, "fields")
+    let to = wire_texts(field(fields, "to"))
+    let cc = wire_texts(field(fields, "cc"))
+    let bcc = wire_texts(field(fields, "bcc"))
+    let subj = wire_string(field(fields, "subject"))
+    let s_ok = match mcpc_ask(tx, rx, wr_save_draft_cmd(id, rev, from_addr, to, cc, bcc, subj, body, receipt)) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let next_rev = wire_signed(field(s_ok, "Draft"), "revision")
+    wr_queue_send(tx, rx, policy, id, next_rev)
+}
+
+priv fn wr_send_email(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Time } {
+    if !policy.allow_send {
+        return .Refused { sentence: "Sending mail is not allowed for client \"${policy.id}\". Enable send permission in Crypt > Settings > Agents or run: inboxctl agents allow ${policy.id} send" }
+    }
+    if !mcpc_only(args, ["account", "from", "to", "cc", "bcc", "subject", "body", "request_read_receipt"]) {
+        return .Invalid { sentence: "Unknown argument for send_email." }
+    }
+    if !mcpc_has(args, "to") || !mcpc_has(args, "subject") || !mcpc_has(args, "body") {
+        return .Invalid { sentence: "to, subject, and body are required." }
+    }
+    let .Some(to) = mcpc_strs(args, "to", 100) else { return .Invalid { sentence: "to must be an array of addresses." } }
+    if to.len() == 0 { return .Invalid { sentence: "to must contain at least one recipient." } }
+    let cc: Vec<str> = if mcpc_has(args, "cc") {
+        let .Some(v) = mcpc_strs(args, "cc", 100) else { return .Invalid { sentence: "cc must be an array of addresses." } }
+        v
+    } else { [] }
+    let bcc: Vec<str> = if mcpc_has(args, "bcc") {
+        let .Some(v) = mcpc_strs(args, "bcc", 100) else { return .Invalid { sentence: "bcc must be an array of addresses." } }
+        v
+    } else { [] }
+    let .Some(subject) = mcpc_str(args, "subject", 2048) else { return .Invalid { sentence: "subject must be a string." } }
+    let .Some(body) = mcpc_text(args, "body", 200_000) else { return .Invalid { sentence: "body must be a string." } }
+    let .Some(req_acc) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
+    let .Some(from_addr) = mcpc_str(args, "from", 320) else { return .Invalid { sentence: "from must be a string." } }
+    let .Some(receipt) = mcpc_bool(args, "request_read_receipt", false) else { return .Invalid { sentence: "request_read_receipt must be a boolean." } }
+    let account = match wr_pick_account(tx, rx, policy, req_acc) { .Ok(v) => v, .Err(e) => return e }
+    let from_part = if from_addr.len() > 0 { ",\"from\":${std.json.encode(from_addr)}" } else { "" }
+    let b_ok = match mcpc_ask(tx, rx, "{\"BeginDraft\":{\"account\":${std.json.encode(account)},\"mode\":\"New\"${from_part}}}") {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let id = wire_string(field(field(b_ok, "Draft"), "id"))
+    let rev = wire_signed(field(b_ok, "Draft"), "revision")
+    let s_ok = match mcpc_ask(tx, rx, wr_save_draft_cmd(id, rev, from_addr, to, cc, bcc, subject, body, receipt)) {
+        .Ok(v) => v
+        .Err(e) => return e
+    }
+    let next_rev = wire_signed(field(s_ok, "Draft"), "revision")
+    wr_queue_send(tx, rx, policy, id, next_rev)
+}
+
+priv fn wr_send_draft(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Time } {
+    if !policy.allow_send {
+        return .Refused { sentence: "Sending mail is not allowed for client \"${policy.id}\". Enable send permission in Crypt > Settings > Agents or run: inboxctl agents allow ${policy.id} send" }
+    }
+    if !mcpc_only(args, ["draft", "revision"]) { return .Invalid { sentence: "Unknown argument for send_draft." } }
+    let .Some(draft) = mcpc_str(args, "draft", 1024) else { return .Invalid { sentence: "draft must be a string." } }
+    let .Some(rev) = mcpc_i64(args, "revision", 1) else { return .Invalid { sentence: "revision must be a positive integer." } }
+    if draft.len() == 0 { return .Invalid { sentence: "draft is required." } }
+    let get_ok = match mcpc_ask(tx, rx, "{\"GetDraft\":${std.json.encode(draft)}}") { .Ok(v) => v, .Err(e) => return e }
+    if !agent_scope_allows(policy, wire_string(field(field(get_ok, "Draft"), "account"))) {
+        return .Refused { sentence: "Draft is outside client scope." }
+    }
+    wr_queue_send(tx, rx, policy, draft, rev)
+}
+
+priv fn wr_send_later(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Time } {
+    if !policy.allow_send {
+        return .Refused { sentence: "Sending mail is not allowed for client \"${policy.id}\". Enable send permission in Crypt > Settings > Agents or run: inboxctl agents allow ${policy.id} send" }
+    }
+    if !mcpc_only(args, ["draft", "revision", "at_ms"]) { return .Invalid { sentence: "Unknown argument for send_later." } }
+    let .Some(draft) = mcpc_str(args, "draft", 1024) else { return .Invalid { sentence: "draft must be a string." } }
+    let .Some(rev) = mcpc_i64(args, "revision", 1) else { return .Invalid { sentence: "revision must be a positive integer." } }
+    let .Some(at_ms) = mcpc_i64(args, "at_ms", 1) else { return .Invalid { sentence: "at_ms must be a positive integer." } }
+    if draft.len() == 0 { return .Invalid { sentence: "draft is required." } }
+    let hold = agent_hold_ms(policy).to_i64()
+    let earliest = wall_ms().to_i64() + hold
+    if at_ms < earliest {
+        return .Refused { sentence: "at_ms must be at least ${hold} ms in the future to allow the undo hold." }
+    }
+    let get_ok = match mcpc_ask(tx, rx, "{\"GetDraft\":${std.json.encode(draft)}}") { .Ok(v) => v, .Err(e) => return e }
+    if !agent_scope_allows(policy, wire_string(field(field(get_ok, "Draft"), "account"))) {
+        return .Refused { sentence: "Draft is outside client scope." }
+    }
+    let cmd = "{\"SendLater\":{\"id\":${std.json.encode(draft)},\"revision\":${rev},\"at_ms\":${at_ms}}}"
+    let ok = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
+    let sub = field(ok, "Submission")
+    if !(sub is .Object { .. }) { return .Done { json: mcpc_scrub_json(ok) } }
+    let op = wire_signed(sub, "id")
+    let due_ms = wire_signed(sub, "due_ms")
+    .Done { json: "{\"undo_id\":${op},\"operation\":${op},\"state\":\"scheduled\",\"sends_at\":${std.json.encode(mcpc_iso(due_ms))},\"send_at\":${due_ms},\"draft\":${std.json.encode(draft)}}" }
+}
+
+priv fn wr_reschedule_send(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Time } {
+    if !policy.allow_send {
+        return .Refused { sentence: "Rescheduling mail is not allowed for client \"${policy.id}\". Enable send permission in Crypt > Settings > Agents or run: inboxctl agents allow ${policy.id} send" }
+    }
+    if !mcpc_only(args, ["op", "operation", "at_ms"]) { return .Invalid { sentence: "Unknown argument for reschedule_send." } }
+    let op: i64 = 0
+    if mcpc_has(args, "op") {
+        let .Some(n) = mcpc_i64(args, "op", 1) else { return .Invalid { sentence: "op must be a positive integer." } }
+        op = n
+    } else if mcpc_has(args, "operation") {
+        let .Some(n) = mcpc_i64(args, "operation", 1) else { return .Invalid { sentence: "operation must be a positive integer." } }
+        op = n
+    } else {
+        return .Invalid { sentence: "op is required." }
+    }
+    let .Some(at_ms) = mcpc_i64(args, "at_ms", 1) else { return .Invalid { sentence: "at_ms must be a positive integer." } }
+    let earliest = wall_ms().to_i64() + agent_hold_ms(policy).to_i64()
+    if at_ms < earliest {
+        return .Refused { sentence: "at_ms must be at least ${agent_hold_ms(policy)} ms in the future." }
+    }
+    let ok = match mcpc_ask(tx, rx, "{\"Reschedule\":{\"op\":${op},\"at_ms\":${at_ms}}}") { .Ok(v) => v, .Err(e) => return e }
+    .Done { json: "{\"submission\":${mcpc_scrub_json(field(ok, "Submission"))}}" }
+}
+
+priv fn wr_cancel_send(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, args: std.json.Value) -> McpCall {
+    if !mcpc_only(args, ["op", "operation"]) { return .Invalid { sentence: "Unknown argument for cancel_send." } }
+    let op: i64 = 0
+    if mcpc_has(args, "operation") {
+        let .Some(n) = mcpc_i64(args, "operation", 1) else { return .Invalid { sentence: "operation must be a positive integer." } }
+        op = n
+    } else if mcpc_has(args, "op") {
+        let .Some(n) = mcpc_i64(args, "op", 1) else { return .Invalid { sentence: "op must be a positive integer." } }
+        op = n
+    } else {
+        return .Invalid { sentence: "operation (or op) is required." }
+    }
+    // `UndoSend` withdraws both held and scheduled sends and restores the draft to open state.
+    let ok = match mcpc_ask(tx, rx, "{\"UndoSend\":${op}}") { .Ok(v) => v, .Err(e) => return e }
+    .Done { json: "{\"canceled\":true,\"operation\":${op},\"draft\":${mcpc_scrub_json(field(ok, "Draft"))}}" }
+}

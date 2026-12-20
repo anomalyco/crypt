@@ -1,0 +1,109 @@
+/// Pure list transformations for the screening menu: matching `(account, sender)` pairs,
+/// splitting waiting rows from this run's answers, retiring settled marks once the service lists
+/// a sender again, bounding kept marks, and joining account names for a sentence.
+namespace crypt
+
+fn screening_same(who: ScreenSender, account: str, sender: str) -> bool {
+    who.account == account && who.sender == sender
+}
+
+fn screening_account_in(accounts: Vec<Account>, id: str) -> bool {
+    for a in accounts {
+        if a.id == id { return true }
+    }
+    false
+}
+
+fn screening_oldest_settled(marks: Vec<ScreenMark>) -> Option<u64> {
+    for i in 0..marks.len() {
+        if marks[i].settled { return .Some(i) }
+    }
+    .None
+}
+
+/// The index of the first row of `list` with that account and sender.
+pub fn screening_find(list: Vec<ScreenSender>, account: str, sender: str) -> Option<u64> {
+    for i in 0..list.len() {
+        if screening_same(list[i], account, sender) { return .Some(i) }
+    }
+    .None
+}
+
+/// The index of the mark on `page` for that account and sender.
+pub fn screening_mark(marks: Vec<ScreenMark>, page: ScreenPage, account: str, sender: str) -> Option<u64> {
+    for i in 0..marks.len() {
+        if marks[i].page == page && screening_same(marks[i].who, account, sender) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Rows of `list`, in order, whose account is in `accounts` and that have no mark on `page`.
+pub fn screening_waiting(list: Vec<ScreenSender>, marks: Vec<ScreenMark>, page: ScreenPage, accounts: Vec<Account>) -> Vec<ScreenSender> {
+    let out: Vec<ScreenSender> = []
+    for row in list {
+        if screening_account_in(accounts, row.account) && screening_mark(marks, page, row.account, row.sender) is .None {
+            out.push(row.clone())
+        }
+    }
+    out
+}
+
+/// Marks of `page` whose choice is not `Forget` and whose account is in `accounts`, newest first.
+pub fn screening_answered(marks: Vec<ScreenMark>, page: ScreenPage, accounts: Vec<Account>) -> Vec<ScreenMark> {
+    let out: Vec<ScreenMark> = []
+    let i = marks.len()
+    while i > 0 {
+        i -= 1
+        if marks[i].page == page && marks[i].choice != ScreenChoice.Forget
+            && screening_account_in(accounts, marks[i].who.account) {
+            out.push(marks[i].clone())
+        }
+    }
+    out
+}
+
+/// Removes settled marks of `page` whose sender is listed again in `list`, keeping the rest in order.
+pub fn screening_settle(mut marks: Vec<ScreenMark>, list: Vec<ScreenSender>, page: ScreenPage) {
+    let i: u64 = 0
+    while i < marks.len() {
+        let hit = marks[i].page == page && marks[i].settled
+            && screening_find(list, marks[i].who.account, marks[i].who.sender) is .Some(_)
+        if hit {
+            let _ = marks.remove(i) ?? ScreenMark {}
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Keeps `mark` as the newest, replacing any mark for the same page, account and sender, then
+/// evicting the oldest settled marks past `SCREEN_MARKS_MAX`.
+pub fn screening_note(mut marks: Vec<ScreenMark>, move mark: ScreenMark) {
+    let i: u64 = 0
+    while i < marks.len() {
+        let hit = marks[i].page == mark.page && screening_same(marks[i].who, mark.who.account, mark.who.sender)
+        if hit {
+            let _ = marks.remove(i) ?? ScreenMark {}
+        } else {
+            i += 1
+        }
+    }
+    marks.push(move mark)
+    while marks.len() > SCREEN_MARKS_MAX {
+        let .Some(at) = screening_oldest_settled(marks) else { break }
+        let _ = marks.remove(at) ?? ScreenMark {}
+    }
+}
+
+/// Names for a sentence: `"Work"`, `"Work and Personal"`, `"Work, Personal and Family"`,
+/// `"Work, Personal and 2 more"`.
+pub fn screening_names(names: Vec<str>) -> str {
+    let n = names.len()
+    if n == 0 { return "" }
+    if n == 1 { return names[0].clone() }
+    if n == 2 { return "${names[0]} and ${names[1]}" }
+    if n == 3 { return "${names[0]}, ${names[1]} and ${names[2]}" }
+    "${names[0]}, ${names[1]} and ${n - 2} more"
+}

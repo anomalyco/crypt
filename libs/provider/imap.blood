@@ -1,0 +1,569 @@
+/// The IMAP session: a sans-I/O connection state machine over the wire decoder. It queues one
+/// command at a time, collects what the server answers into an `ImapDone`, guards every UID
+/// command by mailbox and UIDVALIDITY, and never lets a sign-in or mail cross an unprotected
+/// transport.
+namespace provider
+
+/// All mutable state that belongs to a single command, including a tentative selection.
+/// A zero EXISTS is meaningful and distinct from not receiving EXISTS at all.
+struct ImapcPending {
+    tag: str = ""
+    done: ImapDone
+    rows: u64 = 0
+    proposed: ImapMailbox = ImapMailbox {}
+    saw_exists: bool = false
+    awaiting_initial: bool = false
+    held: Vec<u8> = []
+    challenges: u8 = 0
+}
+
+/// A transport-independent IMAP connection. The caller provides verified transport and drains
+/// output before reading again. No command may cross a pending STARTTLS hand-off.
+pub struct ImapSession {
+    limits: ImapLimits
+    decoder: ImapDecoder
+    /// The transport is verified TLS: from the start (implicit TLS) or since STARTTLS.
+    secure: bool = false
+    stage: ImapState = .Greeting
+    caps: Vec<str> = []
+    quick: bool = false
+    upgrade: bool = false
+    selected: ImapMailbox = ImapMailbox {}
+    serial: u64 = 0
+    pending: Option<ImapcPending> = .None
+    out: Vec<u8> = []
+    taken: bool = false
+    finished: Vec<ImapDone> = []
+}
+
+/// A session awaiting the server's greeting. `secure`: the transport is already verified TLS
+/// (implicit TLS, port 993). When false the session refuses to sign in, and refuses a PREAUTH
+/// greeting, until STARTTLS has completed (`starttls`, then `tls_established`).
+pub fn ImapSession.new(limits: ImapLimits, secure: bool) -> ImapSession {
+    ImapSession { limits, decoder: ImapDecoder.new(limits), secure }
+}
+
+pub fn ImapSession.state(s: ImapSession) -> ImapState {
+    s.stage
+}
+
+/// The limits this session reads the server under.
+pub fn ImapSession.limits(s: ImapSession) -> ImapLimits {
+    s.limits
+}
+
+pub fn ImapSession.busy(s: ImapSession) -> bool {
+    s.pending.is_some() || s.upgrade
+}
+
+pub fn ImapSession.capabilities(s: ImapSession) -> Vec<str> {
+    s.caps.clone()
+}
+
+pub fn ImapSession.has_capability(s: ImapSession, name: str) -> bool {
+    imap_has_flag(s.caps, name)
+}
+
+pub fn ImapSession.qresync(s: ImapSession) -> bool {
+    s.quick
+}
+
+pub fn ImapSession.mailbox(s: ImapSession) -> Option<ImapMailbox> {
+    if s.stage != .Selected { return .None }
+    .Some(s.selected.clone())
+}
+
+pub fn ImapSession.epoch(s: ImapSession) -> Option<ImapEpoch> {
+    if s.stage != .Selected { return .None }
+    .Some(ImapEpoch { mailbox: s.selected.name.clone(), validity: s.selected.validity })
+}
+
+pub fn ImapSession.poll(mut s: ImapSession) -> Option<ImapDone> {
+    let done: ImapDone = s.finished.remove(0) ?? return .None
+    .Some(done)
+}
+
+pub fn ImapSession.take_output(mut s: ImapSession) -> Vec<u8> {
+    if s.out.len() > 0 { s.taken = true }
+    std.mem.replace(mut s.out, [])
+}
+
+pub fn ImapSession.wants_tls(s: ImapSession) -> bool {
+    s.upgrade
+}
+
+pub fn ImapSession.tls_established(mut s: ImapSession) fails { ProviderError } {
+    if !s.upgrade { fail .Protocol }
+    if s.decoder.pending() != 0 {
+        imapc_close(mut s, .Tls)
+        fail .Tls
+    }
+    s.decoder = ImapDecoder.new(s.limits)
+    s.caps.clear()
+    s.quick = false
+    s.upgrade = false
+    s.secure = true
+    s.stage = .NotAuthenticated
+}
+
+fn imapc_idle(s: ImapSession) fails { ProviderError } {
+    if s.busy() || (s.stage is .Closed | .Greeting) { fail .Protocol }
+    if s.serial == 18446744073709551615 { fail .Limit }
+}
+
+fn imapc_signed_in(s: ImapSession) fails { ProviderError } {
+    imapc_idle(s)?
+    if !(s.stage is .Authenticated | .Selected) { fail .Protocol }
+}
+
+fn imapc_uid(s: ImapSession, epoch: ImapEpoch) fails { ProviderError } {
+    imapc_idle(s)?
+    if s.stage != .Selected { fail .Protocol }
+    if epoch.mailbox != s.selected.name || epoch.validity != s.selected.validity {
+        fail .InvalidCheckpoint
+    }
+}
+
+fn imapc_set(s: ImapSession, epoch: ImapEpoch, set: Vec<ImapRange>) -> str fails { ProviderError } {
+    imapc_uid(s, epoch)?
+    if set.len() == 0 { fail .Protocol }
+    for r in set {
+        if r.lo == 0 || r.hi < r.lo { fail .Protocol }
+    }
+    imap_set_text(set)
+}
+
+fn imapc_queue(mut s: ImapSession, move request: ImapcPending, text: str) {
+    let cmd: ImapcPending = move request
+    s.serial += 1
+    cmd.tag = "A${s.serial}"
+    s.out.push_bytes(cmd.tag)
+    s.out.push(' ')
+    s.out.push_bytes(text)
+    s.out.push_bytes(b"\r\n")
+    s.taken = false
+    s.pending = .Some(cmd)
+}
+
+fn imapc_command(mut s: ImapSession, kind: ImapCommandKind, text: str) {
+    imapc_queue(mut s, ImapcPending { done: ImapDone { kind } }, text)
+}
+
+pub fn ImapSession.capability(mut s: ImapSession) fails { ProviderError } {
+    imapc_idle(s)?
+    imapc_command(mut s, .Capability, "CAPABILITY")
+}
+
+pub fn ImapSession.starttls(mut s: ImapSession) fails { ProviderError } {
+    if s.stage == .Greeting { fail .Tls }
+    imapc_idle(s)?
+    if s.stage != .NotAuthenticated || !s.has_capability("STARTTLS") { fail .Tls }
+    imapc_command(mut s, .StartTls, "STARTTLS")
+}
+
+pub fn ImapSession.authenticate(mut s: ImapSession, mechanism: str, initial_response: [u8]) fails { ProviderError } {
+    imapc_idle(s)?
+    if !s.secure { fail .Tls }
+    if s.stage != .NotAuthenticated || mechanism.len() == 0 { fail .Protocol }
+    for i in 0..mechanism.len() {
+        let c: u8 = mechanism.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' { fail .Protocol }
+    }
+    let cmd: ImapcPending = ImapcPending { done: ImapDone { kind: .Authenticate } }
+    let text: str = "AUTHENTICATE ${mechanism}"
+    if s.has_capability("SASL-IR") {
+        text.push(" ")
+        text.push(if initial_response.len() == 0 { "=" } else { b64_encode(initial_response) })
+    } else {
+        cmd.awaiting_initial = true
+        cmd.held.push_bytes(b64_encode(initial_response))
+    }
+    imapc_queue(mut s, cmd, text)
+}
+
+pub fn ImapSession.enable(mut s: ImapSession, qresync: bool) fails { ProviderError } {
+    imapc_signed_in(s)?
+    imapc_command(mut s, .Enable, if qresync { "ENABLE CONDSTORE QRESYNC" } else { "ENABLE CONDSTORE" })
+}
+
+pub fn ImapSession.list(mut s: ImapSession) fails { ProviderError } {
+    imapc_signed_in(s)?
+    imapc_command(mut s, .List, "LIST \"\" \"*\"")
+}
+
+pub fn ImapSession.select(mut s: ImapSession, mailbox: str, read_only: bool) fails { ProviderError } {
+    imapc_signed_in(s)?
+    let .Some(name) = imap_astring(mailbox) else { fail .Unsupported }
+    let verb: str = if read_only { "EXAMINE" } else { "SELECT" }
+    let proposed: ImapMailbox = ImapMailbox { name: mailbox.clone(), read_only }
+    imapc_queue(mut s, ImapcPending { done: ImapDone { kind: .Select }, proposed }, "${verb} ${name}")
+}
+
+pub fn ImapSession.uid_search(mut s: ImapSession, epoch: ImapEpoch, set: Vec<ImapRange>) fails { ProviderError } {
+    let ids: str = imapc_set(s, epoch, set)?
+    imapc_command(mut s, .Search, "UID SEARCH UID ${ids}")
+}
+
+/// UID SEARCH for `query` in the selected epoch, among the UIDs of `within` only (empty: the
+/// whole mailbox). The criteria are built here from the query's parts (`imap_search_text`), so
+/// no caller's text reaches the wire unchecked. A search changes no flag.
+pub fn ImapSession.uid_search_query(mut s: ImapSession, epoch: ImapEpoch, within: Vec<ImapRange>, query: ImapQuery) fails { ProviderError } {
+    let text: str = "UID SEARCH "
+    if within.len() == 0 {
+        imapc_uid(s, epoch)?
+    } else {
+        let ids: str = imapc_set(s, epoch, within)?
+        text.push("UID ${ids} ")
+    }
+    text.push(imap_search_text(query)?)
+    imapc_command(mut s, .Search, text)
+}
+
+pub fn ImapSession.uid_fetch_flags(mut s: ImapSession, epoch: ImapEpoch, set: Vec<ImapRange>, changed_since: u64) fails { ProviderError } {
+    let ids: str = imapc_set(s, epoch, set)?
+    let text: str = "UID FETCH ${ids} (UID FLAGS)"
+    if changed_since > 0 {
+        if !s.has_capability("CONDSTORE") && !s.has_capability("QRESYNC") { fail .Unsupported }
+        text.push(" (CHANGEDSINCE ${changed_since}")
+        if s.quick { text.push(" VANISHED") }
+        text.push(")")
+    }
+    imapc_command(mut s, .FetchFlags, text)
+}
+
+pub fn ImapSession.uid_fetch_raw(mut s: ImapSession, epoch: ImapEpoch, uid: u32, offset: u64, count: u64) fails { ProviderError } {
+    imapc_uid(s, epoch)?
+    if uid == 0 { fail .Protocol }
+    let text: str = "UID FETCH ${uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[]"
+    if count > 0 { text.push("<${offset}.${count}>") }
+    text.push(")")
+    imapc_command(mut s, .FetchRaw, text)
+}
+
+fn imapc_flag(flag: str) -> bool {
+    if flag.len() == 0 { return false }
+    let first: u8 = flag.byte(0)
+    if first != '\\' && first != '$' && !std.text.is_ascii_alnum(first) { return false }
+    for i in 0..flag.len() {
+        let c: u8 = flag.byte(i)
+        if c <= ' ' || c >= 127 || c == '"' || c == '(' || c == ')' || c == '{' || c == '}' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn ImapSession.uid_store(mut s: ImapSession, epoch: ImapEpoch, set: Vec<ImapRange>, flag: str, on: bool) fails { ProviderError } {
+    let ids: str = imapc_set(s, epoch, set)?
+    if !imapc_flag(flag) { fail .Protocol }
+    if !imap_can_store(s.selected, flag) { fail .Unsupported }
+    let sign: str = if on { "+" } else { "-" }
+    imapc_command(mut s, .Store, "UID STORE ${ids} ${sign}FLAGS.SILENT (${flag})")
+}
+
+pub fn ImapSession.uid_move(mut s: ImapSession, epoch: ImapEpoch, set: Vec<ImapRange>, destination: str) fails { ProviderError } {
+    let ids: str = imapc_set(s, epoch, set)?
+    if s.selected.read_only || s.selected.uid_not_sticky || !s.has_capability("MOVE") || !s.has_capability("UIDPLUS") {
+        fail .Unsupported
+    }
+    let .Some(name) = imap_astring(destination) else { fail .Unsupported }
+    imapc_command(mut s, .Move, "UID MOVE ${ids} ${name}")
+}
+
+/// APPEND `message` to `mailbox` as a draft: the flags \Seen and \Draft, the server's own date,
+/// the bytes as one synchronizing literal of at most `IMAP_DRAFT_MAX` bytes. Only the command
+/// line is queued; the literal is held until the server asks for it ("+") and is wiped once it
+/// has left or the server said no. Fails `.Limit` past the cap and `.Unsupported` for a mailbox
+/// name or a message (a NUL byte) a command cannot carry. The session has no other APPEND.
+pub fn ImapSession.append_draft(mut s: ImapSession, mailbox: str, message: [u8]) fails { ProviderError } {
+    imapc_signed_in(s)?
+    let n: u64 = message.len()
+    if n == 0 { fail .Protocol }
+    if n > IMAP_DRAFT_MAX { fail .Limit }
+    if std.bytes.find_byte(message, 0, n, 0) < n { fail .Unsupported }
+    let .Some(name) = imap_astring(mailbox) else { fail .Unsupported }
+    let cmd: ImapcPending = ImapcPending { done: ImapDone { kind: .Append } }
+    cmd.awaiting_initial = true
+    cmd.held.push_bytes(message)
+    let text: str = "APPEND ${name} (\\Seen \\Draft) {"
+    text.push_u64(n)
+    text.push("}")
+    imapc_queue(mut s, cmd, text)
+}
+
+/// UID EXPUNGE of exactly one UID (UIDPLUS, RFC 4315): removes that message for good when it
+/// carries \Deleted and touches no other. The session has no plain EXPUNGE and no CLOSE, which
+/// would also remove whatever else someone flagged.
+pub fn ImapSession.uid_expunge(mut s: ImapSession, epoch: ImapEpoch, uid: u32) fails { ProviderError } {
+    imapc_uid(s, epoch)?
+    if uid == 0 || uid == IMAP_STAR { fail .Protocol }
+    if s.selected.read_only || s.selected.uid_not_sticky || !s.has_capability("UIDPLUS") { fail .Unsupported }
+    imapc_command(mut s, .Expunge, "UID EXPUNGE ${uid}")
+}
+
+pub fn ImapSession.logout(mut s: ImapSession) fails { ProviderError } {
+    imapc_idle(s)?
+    imapc_command(mut s, .Logout, "LOGOUT")
+}
+
+fn imapc_wipe(mut held: Vec<u8>) {
+    for b in mut held { b = 0 }
+    held.clear()
+}
+
+fn imapc_continue(mut cmd: ImapcPending, mut out: Vec<u8>) {
+    if cmd.awaiting_initial {
+        out.push_bytes(cmd.held)
+        imapc_wipe(mut cmd.held)
+        cmd.awaiting_initial = false
+    } else if cmd.challenges < 3 {
+        cmd.challenges += 1
+    } else {
+        out.push('*')
+    }
+    out.push_bytes(b"\r\n")
+}
+
+fn imapc_publish(mut s: ImapSession, move result: ImapDone) {
+    let done: ImapDone = move result
+    done.ids.sort()
+    done.ids.dedup()
+    s.finished.push(done)
+}
+
+fn imapc_close(mut s: ImapSession, fault: ProviderError) {
+    s.stage = .Closed
+    s.upgrade = false
+    imapc_wipe(mut s.out)
+    let active: Option<ImapcPending> = std.mem.replace(mut s.pending, .None)
+    let .Some(cmd) = move active else { return }
+    let ImapcPending { done, held, awaiting_initial, .. } = move cmd
+    imapc_wipe(mut held)
+    if done.kind is .Store | .Move | .Expunge {
+        done.fault = if s.taken { .Some(ProviderError.Uncertain) } else { .Some(ProviderError.NotSent) }
+    } else if done.kind == .Append {
+        // A message whose literal never left cannot have been stored.
+        done.fault = if s.taken && !awaiting_initial { .Some(ProviderError.Uncertain) } else { .Some(ProviderError.NotSent) }
+    } else {
+        done.fault = .Some(fault.clone())
+    }
+    imapc_publish(mut s, done)
+}
+
+pub fn ImapSession.transport_closed(mut s: ImapSession) {
+    imapc_close(mut s, .Offline)
+}
+
+fn imapc_caps(mut s: ImapSession, code: ImapCode) {
+    if code is .Capability(caps) { s.caps = caps.clone() }
+}
+
+fn imapc_welcome(mut s: ImapSession, response: ImapResponse) fails { ProviderError } {
+    let .Status { status, code, text } = response else { fail .Protocol }
+    match status {
+        .Ok => s.stage = .NotAuthenticated,
+        .Preauth => {
+            // Signed in before TLS could start: the session would stay in clear for good.
+            if !s.secure { fail .Tls }
+            s.stage = .Authenticated
+        },
+        .Bye => {
+            let e: ProviderError = imap_refusal(code, text)
+            if e is .Refused { fail .Provider(ProviderFailure.local(.Unavailable, "serverUnavailable")) }
+            fail e
+        },
+        _ => fail .Protocol,
+    }
+    imapc_caps(mut s, code)
+}
+
+fn imapc_select_code(mut box_state: ImapMailbox, code: ImapCode) {
+    match code {
+        .UidValidity(n) => box_state.validity = n,
+        .UidNext(n) => box_state.uid_next = .Some(n),
+        .HighestModSeq(n) => box_state.highest_modseq = .Some(n),
+        .NoModSeq => box_state.highest_modseq = .None,
+        .PermanentFlags(flags) => box_state.permanent_flags = flags.clone(),
+        .UidNotSticky => box_state.uid_not_sticky = true,
+        _ => (),
+    }
+}
+
+fn imapc_finish(mut s: ImapSession, move cmd: ImapcPending) {
+    let ImapcPending { done, proposed, saw_exists, held, .. } = move cmd
+    imapc_wipe(mut held)
+    imapc_wipe(mut s.out)
+    imapc_caps(mut s, done.code)
+    match done.kind {
+        .Select => {
+            s.stage = .Authenticated
+            s.selected = ImapMailbox {}
+            if done.status == .Ok {
+                if proposed.validity == 0 {
+                    done.fault = .Some(ProviderError.Provider(ProviderFailure.reply("IMAP SELECT", "UIDVALIDITY")))
+                } else if !saw_exists {
+                    done.fault = .Some(ProviderError.Provider(ProviderFailure.reply("IMAP SELECT", "EXISTS")))
+                } else {
+                    proposed.read_only = proposed.read_only || !(done.code is .ReadWrite)
+                    done.mailbox = .Some(proposed.clone())
+                    s.selected = proposed
+                    s.stage = .Selected
+                }
+            }
+        },
+        .Authenticate => {
+            if done.status == .Ok {
+                s.stage = .Authenticated
+                if !(done.code is .Capability(_)) { s.caps.clear() }
+            }
+        },
+        .StartTls => s.upgrade = done.status == .Ok,
+        .Logout => s.stage = .Closed,
+        _ => (),
+    }
+    imapc_publish(mut s, done)
+}
+
+/// A row that would overflow the command is not retained. Its tagged reply must still be read.
+fn imapc_room(mut cmd: ImapcPending, limit: u64) -> bool {
+    if cmd.rows >= limit {
+        cmd.done.fault = .Some(ProviderError.Limit)
+        return false
+    }
+    cmd.rows += 1
+    true
+}
+
+fn imapc_active(s: ImapSession, kind: ImapCommandKind) -> bool {
+    s.pending is .Some(cmd) && cmd.done.kind == kind
+}
+
+/// An APPEND still holds its literal: the one continuation request it may be answered with.
+fn imapc_literal_due(s: ImapSession) -> bool {
+    s.pending is .Some(cmd) && cmd.done.kind == .Append && cmd.awaiting_initial
+}
+
+fn imapc_reply(mut s: ImapSession, move response: ImapResponse) fails { ProviderError } {
+    if s.stage == .Greeting {
+        imapc_welcome(mut s, response)?
+        return
+    }
+
+    // Apply connection-wide responses even between commands. Check the tag before taking the
+    // pending command so a broken stream still reports its write outcome through poll().
+    match response {
+        .Tagged { tag, .. } => {
+            let .Some(pending) = s.pending else { fail .Protocol }
+            if pending.tag != tag { fail .Protocol }
+        },
+        .Continue(_) => {
+            if !imapc_active(s, .Authenticate) && !imapc_literal_due(s) { fail .Protocol }
+        },
+        .Status { status, code, text } => {
+            if status == .Bye {
+                if !imapc_active(s, .Logout) {
+                    if imap_throttled(code, text) {
+                        imapc_close(mut s, imap_refusal(code, text))
+                    } else {
+                        imapc_close(mut s, .Offline)
+                    }
+                }
+                return
+            }
+            imapc_caps(mut s, code)
+        },
+        .Capability(caps) => {
+            s.caps = caps.clone()
+            return
+        },
+        .Enabled(caps) => {
+            if imap_has_flag(caps, "QRESYNC") { s.quick = true }
+            return
+        },
+        .Exists(n) => {
+            if !imapc_active(s, .Select) {
+                if s.stage == .Selected { s.selected.exists = n }
+                return
+            }
+        },
+        .Expunge(_) => {
+            if s.stage == .Selected && s.selected.exists > 0 { s.selected.exists -= 1 }
+            return
+        },
+        .Vanished { earlier, uids } => {
+            // QRESYNC reports an expunge that happens now as VANISHED instead of EXPUNGE.
+            if !earlier && s.stage == .Selected {
+                let gone: u64 = imap_set_count(uids)
+                let had: u64 = s.selected.exists.to_u64()
+                s.selected.exists = if had > gone { (had - gone).to_u32() } else { 0 }
+            }
+        },
+        _ => (),
+    }
+
+    let active: Option<ImapcPending> = std.mem.replace(mut s.pending, .None)
+    let .Some(cmd) = move active else { return }
+    let limit: u64 = s.limits.max_rows
+    match move response {
+        .Tagged { status, code, text, .. } => {
+            cmd.done.status = status
+            // A MOVE may name its COPYUID in an untagged OK before the completion (RFC 6851).
+            let keep: bool = cmd.done.kind == .Move && cmd.done.code is .CopyUid { .. } && !(code is .CopyUid { .. })
+            if !keep { cmd.done.code = code }
+            cmd.done.text = text
+            imapc_finish(mut s, cmd)
+            return
+        },
+        .Continue(_) => {
+            imapc_continue(mut cmd, mut s.out)
+            // An APPEND's literal is queued now and has not left yet.
+            if cmd.done.kind == .Append { s.taken = false }
+        },
+        .Status { status, code, text } => {
+            if cmd.done.kind == .Select { imapc_select_code(mut cmd.proposed, code) }
+            if (status is .No | .Bad) && (imap_throttled(code, text) || imap_unavailable(code, text)) {
+                if !(cmd.done.fault is .Some(.Limit)) {
+                    cmd.done.fault = .Some(imap_refusal(code, text))
+                }
+            }
+            if cmd.done.kind == .Move && code is .CopyUid { .. } { cmd.done.code = code }
+        },
+        .Exists(n) => {
+            cmd.proposed.exists = n
+            cmd.saw_exists = true
+        },
+        .Search(ids) => {
+            if imapc_room(mut cmd, limit) { cmd.done.ids.append_move(ids) }
+        },
+        .Fetch(row) => {
+            if imapc_room(mut cmd, limit) { cmd.done.fetched.push(row) }
+        },
+        .List(folder) => {
+            if imapc_room(mut cmd, limit) { cmd.done.folders.push(folder) }
+        },
+        .Vanished { uids, .. } => {
+            if imapc_room(mut cmd, limit) { cmd.done.vanished.append_move(uids) }
+        },
+        .Skipped(_) => cmd.done.skipped += 1,
+        _ => (),
+    }
+    s.pending = .Some(cmd)
+}
+
+/// Stop exactly at STARTTLS, even when a following plaintext response is already complete.
+pub fn ImapSession.receive(mut s: ImapSession, bytes: [u8]) fails { ProviderError } {
+    if s.stage == .Closed { fail .Offline }
+    s.decoder.push(bytes)
+    try {
+        while !s.upgrade && s.stage != .Closed {
+            let next: Option<ImapResponse> = s.decoder.next()?
+            let .Some(response) = move next else { break }
+            imapc_reply(mut s, response)?
+        }
+    } catch {
+        e => {
+            imapc_close(mut s, e)
+            fail e
+        },
+    }
+}

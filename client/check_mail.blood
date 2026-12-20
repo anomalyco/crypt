@@ -1,0 +1,109 @@
+namespace crypt
+
+/// A live comparison, never a repair. IMAP's empty checkpoint asks EXAMINE
+/// for a complete inventory of UIDs and flags only; Gmail counts threads.
+fn check_step(mut db: sqlite.Db, login: SignIn) -> str
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    post.ready_to_compare(mut db, login.account)?
+    let total: u64 = 0
+    let unread: u64 = 0
+    if login.kind == "gmail" {
+        let link = provider.gmail_open(provider.GMAIL_API, provider.WireLimits {})?
+        defer provider.GmailLink.close(move link)
+        let profile = link.profile(login.secret)?
+        if !profile.address.eq_ignore_ascii_case(login.address) { fail provider.ProviderError.Authorization }
+        let (all, fresh) = provider.gmail_inbox_counts(link.call(login.secret, .InboxCounts)?)?
+        total = all
+        unread = fresh
+    } else {
+        let server = provider.MailServer { host: login.host.clone(), port: login.port }
+        let auth = login_auth(login.username, login.secret, login.oauth)
+        let link = provider.imap_open(server, auth, provider.WireLimits {}, provider.ImapLimits {})?
+        defer provider.ImapLink.close(move link)
+        let inventory = link.sync("INBOX", "INBOX", "", [])?
+        if !inventory.consistent || !(inventory.page.end is .Complete(_)) { fail provider.ProviderError.Protocol }
+        for change in inventory.page.changes {
+            if change is .Flags { unread: unseen, .. } {
+                total += 1
+                if unseen { unread += 1 }
+            }
+        }
+        if total != inventory.arrived.len() { fail provider.ProviderError.Protocol }
+    }
+    post.compare_inbox(mut db, login.account, login.kind == "gmail", total, unread, wall_ms())?
+}
+
+/// Restrict the provider read to a message the account actually holds.
+fn check_star(mut db: sqlite.Db, login: SignIn, message: str) -> str
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    if login.kind != "gmail" { fail post.invalid() }
+    let local = false
+    let id = ""
+    {
+        let st = db.prepare("SELECT m.starred,c.key FROM messages m JOIN copies c ON m.rid=c.rid AND m.account=c.account
+            WHERE m.account=?1 AND m.id=?2 ORDER BY c.cid LIMIT 1")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, login.account)?
+        st.bind_text(2, message)?
+        if !st.step()? { fail post.invalid() }
+        local = st.int(0)? != 0
+        id = st.text(1)?
+    }
+    let link = provider.gmail_open(provider.GMAIL_API, provider.WireLimits {})?
+    defer provider.GmailLink.close(move link)
+    let profile = link.profile(login.secret)?
+    if !profile.address.eq_ignore_ascii_case(login.address) { fail provider.ProviderError.Authorization }
+    let record = link.peek(login.secret, id)?
+    if record.id != id { fail provider.ProviderError.Protocol }
+    let out = post.Out.new()
+    out.obj()
+    out.key("ok")
+    out.obj()
+    out.key("GoogleStar")
+    out.obj()
+    out.field_bool("local", local)
+    out.field_bool("server", record.labels.contains("STARRED"))
+    out.end_obj()
+    out.end_obj()
+    out.end_obj()
+    out.finish()
+}
+
+/// Check the outgoing login already selected by the local owner. A service
+/// caller cannot supply credentials, choose another host or enable sending.
+/// The TLS driver signs in and quits without starting a mail transaction.
+fn check_smtp(mut db: sqlite.Db, login: SignIn, args: std.json.Value) -> str
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    if login.kind != "imap" || !login.send || !post.transfer_rights(mut db, login.account)?.queue {
+        fail post.refusal("Permission", "smtpPasswordNeeded")
+    }
+    let host = post.want_text(args, "host")?
+    let user = post.opt_text(args, "user")? ?? login.username.clone()
+    if !(post.field(args, "password") is .Null) || !host.eq_ignore_ascii_case(login.smtp_host) ||
+        post.want_uint(args, "port")? != login.smtp_port.to_u64() ||
+        post.want_text(args, "tls")? != (if login.smtp_port == provider.MS_SMTP_PORT { "StartTls" } else { "Implicit" }) || user != login.smtp_username {
+        fail post.invalid()
+    }
+    if post.want_bool(args, "append")? { fail post.bad_request("providerActionUnsupported") }
+    if post.opt_text(args, "sent")? is .Some(sent) {
+        let matched = false
+        for place in post.sync_place_list(mut db, login.account)? {
+            if place.role is .Sent && place.mailbox == sent && sent != "" { matched = true }
+        }
+        if !matched { fail post.invalid() }
+    }
+    register_login(mut db, login, false)?
+    let server = provider.MailServer { host: login.smtp_host.clone(), port: login.smtp_port }
+    let auth = login_auth(login.smtp_username, login.smtp_secret, login.smtp_oauth)
+    if microsoft_smtp_endpoint(login.smtp_host, login.smtp_port) && login.smtp_oauth {
+        provider.ms_smtp_verify(login.smtp_username, login.smtp_secret, provider.WireLimits { total_ms: 30000 })?
+    } else if login.smtp_port == provider.MS_SMTP_PORT {
+        provider.smtp_check_starttls(server, auth, provider.WireLimits { total_ms: 30000 })?
+    } else {
+        provider.smtp_check(server, auth, provider.WireLimits { total_ms: 30000 })?
+    }
+    "{\"ok\":\"Configured\"}"
+}

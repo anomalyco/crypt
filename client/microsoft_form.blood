@@ -1,0 +1,261 @@
+namespace crypt
+
+/// Only a public Application (client) ID and whether this mode is on live in
+/// the form. The ID last used stays in memory for this window's run, never in settings.
+pub struct MicrosoftForm {
+    active: bool = false
+    /// A sign-in again whose saved server is Microsoft's own may switch between Microsoft and IMAP.
+    offered: bool = false
+    /// The Application (client) ID as typed. Public, not a secret.
+    app: ui.TextField = ui.TextField {}
+    /// The ID last signed in with in this window: memory only, offered again in the field.
+    recalled: str = ""
+    /// Whether this build carries a bundled Microsoft Application (client) ID.
+    bundled: bool = false
+}
+
+pub fn on_microsoft_app(move change: ui.FieldChange) -> Act { Act.MicrosoftEdit { change: move change } }
+
+/// The Application ID field's identity (`microsoft_fields`).
+pub fn fid_microsoft_app() -> ui.Id {
+    setup_all().child("microsoft").child("app").child("well").child("q")
+}
+
+/// Offer browser sign-in on desktop hosts with a native account form.
+fn microsoft_host() -> bool { secure_input() }
+
+/// A personal Microsoft address by its domain (lowercased): outlook.com, hotmail.com, live.com,
+/// msn.com, or a domain starting with "outlook.", "hotmail." or "live.".
+fn microsoft_personal(address: str) -> bool {
+    let clean = std.text.ascii_lower_str(std.text.trim(address))
+    let n = clean.len()
+    let ats: u64 = 0
+    let at: u64 = 0
+    for i in 0..n {
+        if clean.byte(i) == '@' {
+            ats += 1
+            at = i
+        }
+    }
+    if ats != 1 || at == 0 || at + 1 >= n { return false }
+    let domain: str = clean[at + 1..n]
+    if domain.ends_with(".") { return false }
+    domain == "outlook.com" || domain == "hotmail.com" || domain == "live.com" || domain == "msn.com" ||
+        domain.starts_with("outlook.") || domain.starts_with("hotmail.") || domain.starts_with("live.")
+}
+
+/// What a new form keeps of the last one: only `recalled`.
+fn microsoft_kept(old: MicrosoftForm) -> MicrosoftForm {
+    MicrosoftForm { recalled: old.recalled.clone(), bundled: old.bundled }
+}
+
+/// Turns Microsoft's sign-in on, offering the recalled Application ID when the field is empty.
+fn microsoft_enter(mut s: Shell) {
+    s.setup.microsoft.active = true
+    if std.text.trim(s.setup.microsoft.app.value) == "" && s.setup.microsoft.recalled != "" {
+        let recalled = s.setup.microsoft.recalled.clone()
+        s.setup.microsoft.app.set(recalled)
+    }
+    s.setup.microsoft.app.read_only = false
+    s.setup.problem = ""
+    s.setup.problem_at = .None
+    s.focus_next = if microsoft_show_app(s) && std.text.trim(s.setup.microsoft.app.value) == "" { fid_microsoft_app() } else { fid_setup_go() }
+}
+
+/// Starts Microsoft's state for a new address at the server step, entering it for a personal
+/// Microsoft address.
+fn microsoft_begin(mut s: Shell) {
+    microsoft_leave(mut s)
+    if microsoft_host() && !s.setup.google.active && !s.setup.smtp && s.setup.rejoin == "" &&
+        microsoft_personal(s.setup.address.value) {
+        microsoft_enter(mut s)
+    }
+}
+
+/// Offers and enters Microsoft's sign-in when a sign-in again's saved server is Microsoft's own.
+fn microsoft_offer(mut s: Shell) {
+    if !microsoft_host() || !s.setup.open || !(s.setup.step is .Server) || s.setup.smtp ||
+        s.setup.rejoin == "" || s.setup.google.active {
+        return
+    }
+    s.setup.microsoft.offered = true
+    microsoft_enter(mut s)
+}
+
+/// Whether the form offers switching between Microsoft's sign-in and IMAP.
+fn microsoft_switchable(s: Shell) -> bool {
+    microsoft_host() && s.setup.open && s.setup.step is .Server && !s.setup.smtp &&
+        !s.setup.google.active && (s.setup.rejoin == "" || s.setup.microsoft.offered)
+}
+
+/// Switches between Microsoft's sign-in and IMAP.
+fn microsoft_mode(mut s: Shell) {
+    if !microsoft_switchable(s) { return }
+    if !s.setup.microsoft.active {
+        microsoft_enter(mut s)
+        return
+    }
+    s.setup.microsoft.active = false
+    s.setup.problem = ""
+    s.setup.problem_at = .None
+    s.focus_next = if s.setup.host.value == "" && !s.setup.host.read_only { fid_setup(.Host) } else { fid_setup_go() }
+}
+
+/// Applies an edit to the Application ID field while its step shows it.
+fn microsoft_edit(mut s: Shell, change: ui.FieldChange) {
+    if !s.setup.open || !s.setup.microsoft.active || !(s.setup.step is .Server) { return }
+    if !(s.setup.microsoft.app.apply_change(change) is .Changed) { return }
+    s.setup.problem = ""
+    s.setup.problem_at = .None
+}
+
+/// Checks the Application ID and waits for the host to start Microsoft's sign-in.
+fn microsoft_submit(mut s: Shell) {
+    if !microsoft_host() || !s.setup.offered || !s.setup.open || !s.setup.microsoft.active || !(s.setup.step is .Server) {
+        return
+    }
+    if setup_address_problem(s.setup.address.value) != "" { return }
+    let typed = std.text.trim(s.setup.microsoft.app.value)
+    if typed == "" {
+        if !s.setup.microsoft.bundled {
+            s.setup.problem = "Paste your app registration’s Application (client) ID."
+            s.setup.problem_at = .None
+            s.focus_next = fid_microsoft_app()
+            return
+        }
+    } else {
+        let .Some(app) = provider.ms_client_id(typed) else {
+            s.setup.problem = "An Application (client) ID looks like 1a2b3c4d-1234-5678-9abc-1234567890ab."
+            s.setup.problem_at = .None
+            s.focus_next = fid_microsoft_app()
+            return
+        }
+        s.setup.microsoft.app.set(app)
+    }
+    s.setup.microsoft.app.read_only = true
+    s.setup.problem = ""
+    s.setup.problem_at = .None
+    s.setup.step = .Asking
+    s.setup.tickets += 1
+    s.setup.waiting = s.setup.tickets
+    red_blur(mut s)
+}
+
+/// Hands the waiting Microsoft sign-in to the mail worker once.
+fn microsoft_take(mut s: Shell) -> Option<MicrosoftSignIn> needs { NativeKeychain } {
+    if !microsoft_host() || !s.setup.open || !s.setup.microsoft.active || !(s.setup.step is .Asking) ||
+        s.setup.waiting == 0 {
+        return .None
+    }
+    let typed = std.text.trim(s.setup.microsoft.app.value)
+    let source = if typed != "" { typed.clone() } else { kc_bundled_ms_id() }
+    let tenant = if typed != "" { "" } else { kc_bundled_ms_tenant() }
+    if source == "" {
+        setup_unsubmit(mut s, "Paste your app registration’s Application (client) ID.")
+        return .None
+    }
+    let .Some(app) = provider.ms_client_id(source) else {
+        setup_unsubmit(mut s, "An Application (client) ID looks like 1a2b3c4d-1234-5678-9abc-1234567890ab.")
+        return .None
+    }
+    s.setup.step = .Held
+    if typed != "" { s.setup.microsoft.recalled = app.clone() }
+    .Some(MicrosoftSignIn { ticket: s.setup.waiting, account: s.setup.rejoin.clone(),
+        address: std.text.trim(s.setup.address.value), app, tenant })
+}
+
+/// Lets the Application ID field be edited again when an attempt is let go.
+fn microsoft_release(mut s: Shell) {
+    s.setup.microsoft.app.read_only = false
+}
+
+/// Clears Microsoft's step state when returning to the address, keeping `recalled`.
+fn microsoft_leave(mut s: Shell) {
+    let kept = microsoft_kept(s.setup.microsoft)
+    s.setup.microsoft = move kept
+}
+
+/// The step's one sentence in Microsoft's sign-in.
+fn microsoft_sentence(s: Shell) -> str {
+    if s.setup.step is .Held {
+        return "Finish signing in with Microsoft in your browser. This request expires in five minutes."
+    }
+    if s.setup.step is .Connecting {
+        return "Checking the address with Microsoft’s mail server and fetching your inbox."
+    }
+    "Sign in with Microsoft to read, send, and organize your mail."
+}
+
+/// Whether the Application (client) ID field is shown: only when no bundled ID is
+/// compiled in, or the user already entered a custom ID.
+fn microsoft_show_app(s: Shell) -> bool {
+    !s.setup.microsoft.bundled || std.text.trim(s.setup.microsoft.app.value) != ""
+}
+
+/// The quiet line over the button when nothing is wrong.
+fn microsoft_status(s: Shell) -> str {
+    if !(s.setup.step is .Server) || !microsoft_show_app(s) { return "" }
+    if std.text.trim(s.setup.microsoft.app.value) == "" {
+        return "Paste the Application (client) ID of your own Microsoft Entra app registration."
+    }
+    "The registration needs the redirect http://localhost and “Allow public client flows” on."
+}
+
+/// The solid button's words in Microsoft's sign-in.
+fn microsoft_go_words(s: Shell) -> str {
+    match s.setup.step {
+        .Server => "Sign in with Microsoft…"
+        .Connecting => "Connecting…"
+        _ => "Waiting for Microsoft…"
+    }
+}
+
+/// How tall `microsoft_fields` stands.
+fn microsoft_fields_h(s: Shell) -> f32 { if microsoft_show_app(s) { SETUP_FIELD_H } else { 0.0 } }
+
+/// The Application (client) ID row: its name in the names' column, then its well.
+fn microsoft_fields(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
+    if !microsoft_show_app(s) { return }
+    let names: f32 = if inner < 300.0 { 84.0 } else { 104.0 }
+    let rows = v.col("microsoft", .Fill, .Fixed(microsoft_fields_h(s)), 0.0)
+    let app = setup_row(k, "app", "App ID", names, mut v)
+    let app_well = setup_well(k, "well", .Fill, mut v)
+    v.field_in("q", "Application (client) ID", .Fill, .Fill, font(PT_CONTROL, ui.FACE_REGULAR),
+        s.setup.microsoft.app, on_microsoft_app)
+    setup_well_end(k, s.setup.microsoft.app, mut v, move app_well)
+    v.end(move app)
+    v.end(move rows)
+}
+
+/// The link under the button that switches between Microsoft's sign-in and IMAP.
+fn microsoft_link(s: Shell, k: Look, compact: bool, mut v: ui.slab.View<Act>) {
+    if !microsoft_switchable(s) { return }
+    let words = if s.setup.microsoft.active { "Use IMAP instead" } else { "Sign in with Microsoft" }
+    let label = if compact && !s.setup.microsoft.active { "Microsoft…" } else { words.clone() }
+    setup_link(s, k, "microsoft", label, words, Act.MicrosoftMode, mut v)
+    v.spacer("after_microsoft", .Fixed(if compact { 6.0 } else { 24.0 }), .Fixed(1.0))
+}
+
+/// The form's sentence for one of the worker's Microsoft outcome words, or `""` for any other.
+fn microsoft_problem(err: str) -> str {
+    match err {
+        "MsApp" => "An Application (client) ID looks like 1a2b3c4d-1234-5678-9abc-1234567890ab."
+        "MsDeclined" => "Crypt wasn’t allowed on Microsoft’s page."
+        "MsAdmin" => "Only an administrator of your organization can allow this app."
+        "MsBlocked" => "Your organization blocks this app."
+        "MsAccountType" => "This registration needs to support accounts in any directory and personal accounts."
+        "MsRedirect" => "This registration needs http://localhost as a mobile and desktop redirect."
+        "MsPublic" => "This registration needs “Allow public client flows” turned on."
+        "MsBroad" => "Microsoft granted more access than requested. Use an app with only the IMAP permission."
+        "MsScope" => "Microsoft didn’t grant IMAP access. Add the IMAP.AccessAsUser.All permission to this registration."
+        "MsIdentity" => "Microsoft’s mail server refused this sign-in. Sign in as the address above; IMAP must be on for the mailbox."
+        "MsRefused" => "Microsoft’s answer couldn’t be read."
+        "MsRedeem" => "Couldn’t finish Microsoft sign-in. Try again."
+        _ => ""
+    }
+}
+
+/// The notice once signed in with Microsoft.
+fn microsoft_done_words(rejoined: bool) -> str {
+    if rejoined { "Signed in with Microsoft" } else { "Microsoft account added" }
+}

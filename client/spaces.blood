@@ -1,0 +1,459 @@
+/// Spaces: named groups of inboxes, this profile's own (the Rust app's mail/spaces.rs). A
+/// space is a place of its own beside All inboxes: its list, its splits, its counts and what
+/// Select all picks are the inboxes of exactly the accounts it names, never more. It is no
+/// mailbox: nothing is filed to it, labeled with it or moved to it.
+///
+/// This file is the lane's types, the rule for what a space may be, how the spaces become
+/// places of the directory, how they are kept in the settings, and every `SpaceAct`.
+/// The editor, menu rows and the folders' "New space…" control are in spaces_menu.blood.
+///
+/// A space's place and scope id is `@space:` and the group as JSON, exactly as the Rust
+/// service's `InboxSpace` is written: `@space:{"name":"Work","accounts":["a","b"]}`. The
+/// store reads the membership from that id alone (libs/post/spaces.blood), so a list, a
+/// search, a split, a count and a bulk action all name the same accounts without the settings.
+/// The service is never told a space was made, changed or removed: the spaces are kept in
+/// the profile's settings file, beside the appearance (`spaces_json`, `spaces_load`).
+///
+/// A space is made and changed in the command menu (`PaletteMode.Space`): the field is its
+/// name, each row an inbox ticked in or out, then the row that keeps it. Nothing is kept
+/// until that row runs. Removing one asks first: the question's first row keeps the space,
+/// so Return alone never removes one, and `SpaceAct.Confirm` does nothing unless that
+/// question is the one on screen.
+namespace crypt
+
+/// What a space's place and scope id starts with (the Rust service's `SPACE_SCOPE`).
+pub const SPACE_SCOPE: str = "@space:"
+/// The most spaces a profile keeps, and the most characters of a space's name.
+pub const SPACES_MAX: u64 = 32
+pub const SPACE_NAME_MAX: u64 = 48
+
+/// Why a space can't be kept as the editor has it (`spaces_problem`), in the Rust app's words.
+pub const SPACE_NAME_LONG: str = "Use up to 48 characters"
+pub const SPACE_NAME_TAKEN: str = "That space name is taken"
+pub const SPACE_TOO_FEW: str = "Choose at least two inboxes"
+pub const SPACE_UNNAMED: str = "Name this space"
+pub const SPACE_FULL: str = "Remove a space to make another"
+/// Said when the space an action names is not one of the profile's anymore.
+pub const SPACE_GONE: str = "That space isn't here anymore."
+
+/// A named group of inboxes (the Rust service's `InboxSpace`).
+@derive(Clone)
+pub struct Space {
+    /// One line, no outer whitespace, at most `SPACE_NAME_MAX` characters, and no other
+    /// space's name in any letter case.
+    name: str = ""
+    /// The accounts whose inboxes it groups, by id: sorted, each once, two at least.
+    accounts: Vec<str> = []
+}
+
+/// Every workflow of the lane (`Act.Space`). The command menu's rows, the folders' "New
+/// space…" and Command-Return send these, and a headless driver sends the same ones:
+/// `ui.slab.dispatch(mut w, mut s, Act.Space { act: SpaceAct.New })`.
+@derive(Clone)
+pub enum SpaceAct {
+    /// The editor on a space still to be made: no name, no inbox ticked.
+    New
+    /// The editor on the space called `name`, as the settings keep it.
+    Edit { name: str }
+    /// An inbox ticked into the space being edited, or out of it (`account` is its account's id).
+    Toggle { account: str }
+    /// Keep the space as the editor has it. Nothing is kept while `spaces_problem` has a word to say.
+    Save
+    /// Ask before the space being edited is removed.
+    Remove
+    /// The question's "Keep space": back to the editor, nothing removed.
+    Cancel
+    /// The question's "Remove space": only while that question is on screen.
+    Confirm
+}
+
+/// The lane's part of the model (`Shell.space_desk`): the space in the editor. Its name is
+/// what the menu's field holds (`spaces_typed`).
+pub struct SpaceDesk {
+    /// The name the space had when the editor opened on it; "" for one still to be made.
+    original: str = ""
+    /// The accounts ticked, in the order they were ticked.
+    accounts: Vec<str> = []
+    /// The question before it is removed is on screen (else the editor's own rows).
+    removing: bool = false
+    /// The spaces changed: the host keeps the settings file as soon as it sees this, and
+    /// clears it (host.blood).
+    changed: bool = false
+}
+
+// What a space is.
+
+/// Whether a place or scope id is a space's.
+pub fn spaces_scope(id: str) -> bool { id.starts_with(SPACE_SCOPE) }
+
+/// Search and Files usually span all mail. Inside a space, the query,
+/// its counts and actions on its results must all use the same membership.
+pub fn space_or(s: Shell, fallback: str) -> str {
+    if spaces_scope(s.list.scope) { s.list.scope.clone() } else { fallback.clone() }
+}
+
+/// A space's place and scope id: the group as JSON after the prefix, as serde writes `InboxSpace`.
+pub fn spaces_id(space: Space) -> str {
+    "${SPACE_SCOPE}{\"name\":${std.json.encode(space.name)},\"accounts\":${std.json.encode(space.accounts)}}"
+}
+
+/// A name as it is kept: one line, no control characters, no whitespace at its ends.
+pub fn spaces_clean_name(name: str) -> str { snip_trim(ui.field_single_line(name), false) }
+
+/// Whether a name has more characters than a space's may.
+pub fn spaces_name_long(name: str) -> bool {
+    let n: u64 = 0
+    for _c in name.chars() { n += 1 }
+    n > SPACE_NAME_MAX
+}
+
+/// The index of the space called exactly `name`.
+pub fn spaces_named(spaces: Vec<Space>, name: str) -> Option<u64> {
+    for i in 0..spaces.len() {
+        if spaces[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether another space than the one called `except` has `name`, in any letter case.
+pub fn spaces_taken(spaces: Vec<Space>, name: str, except: str) -> bool {
+    let wanted = std.text.lower(name)
+    for g in spaces {
+        if g.name != except && std.text.lower(g.name) == wanted { return true }
+    }
+    false
+}
+
+/// Whether the directory lists `account`'s own inbox. Only such an account's inbox can be
+/// ticked into a space, shown in one or counted for one.
+pub fn spaces_inbox(s: Shell, account: str) -> bool {
+    for p in s.dir.places {
+        if !p.unified && p.role == "inbox" && p.account == account { return true }
+    }
+    false
+}
+
+/// Whether a space can be made here: two inboxes at least to group, and no message being
+/// written (the menu offers "New space…" only then, and so do the folders).
+pub fn spaces_offered(s: Shell) -> bool {
+    if s.draft.open { return false }
+    let n: u64 = 0
+    for a in s.dir.accounts {
+        if spaces_inbox(s, a.id) { n += 1 }
+    }
+    n >= 2
+}
+
+// The editor's state.
+
+/// Whether the command menu is a space's editor, or the question before one is removed.
+pub fn spaces_editing(s: Shell) -> bool { s.palette.open && s.palette.mode == PaletteMode.Space }
+
+/// Whether the question before a space is removed is the one on screen. What is typed then
+/// changes nothing (reduce.blood `red_palette_edit`): the name the editor held is the one
+/// "Keep space" goes back to.
+pub fn spaces_asking(s: Shell) -> bool { spaces_editing(s) && s.space_desk.removing }
+
+/// The name the editor would keep: what its field holds, as `spaces_clean_name` has it.
+pub fn spaces_typed(s: Shell) -> str { spaces_clean_name(s.palette.query.value) }
+
+/// Whether `account`'s inbox is ticked in the editor.
+pub fn spaces_ticked(s: Shell, account: str) -> bool { s.space_desk.accounts.contains(account) }
+
+/// The accounts the editor would keep: the ticked ones whose inbox the directory still
+/// lists, sorted, each once. An account that left since it was ticked is never kept.
+pub fn spaces_chosen(s: Shell) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in s.space_desk.accounts {
+        if spaces_inbox(s, id) && !out.contains(id) { out.push(id.clone()) }
+    }
+    out.sort()
+    out
+}
+
+/// Why the space can't be kept as the editor has it; "" when it can. The Rust app's
+/// `space_prompt`, in its order: the name's length, a name another space has, fewer than two
+/// inboxes, no name. The question before a space is removed is not this rule's.
+pub fn spaces_problem(s: Shell) -> str {
+    if s.space_desk.original == "" && s.prefs.spaces.len() >= SPACES_MAX { return SPACE_FULL }
+    let name = spaces_typed(s)
+    if spaces_name_long(name) { return SPACE_NAME_LONG }
+    if spaces_taken(s.prefs.spaces, name, s.space_desk.original) { return SPACE_NAME_TAKEN }
+    if spaces_chosen(s).len() < 2 { return SPACE_TOO_FEW }
+    if name == "" { return SPACE_UNNAMED }
+    ""
+}
+
+/// Whether running `act` from the menu leaves the menu up (reduce.blood `red_run`): the
+/// editor's own steps do, so an inbox is ticked without the editor going away under it.
+pub fn spaces_keeps(s: Shell, act: Act) -> bool {
+    spaces_editing(s) && act is .Space { .. }
+}
+
+// The directory.
+
+/// The spaces as places of the directory `d`: one each, beside All inboxes and above the
+/// filing places, in the order they were made. A space's count is its accounts' own
+/// inboxes' counts together. A space none of whose accounts has an inbox here is not listed:
+/// an account can leave while the window is open, and an empty group is never shown as All
+/// inboxes nor with a departed account's count. Places it made before are taken out first,
+/// so it can be called whenever the spaces or the directory change.
+pub fn spaces_place(mut d: Directory, spaces: Vec<Space>) {
+    let i: u64 = 0
+    while i < d.places.len() {
+        if spaces_scope(d.places[i].id) { let _ = d.places.remove(i) ?? Place {} } else { i += 1 }
+    }
+    let after: Option<u64> = .None
+    for j in 0..d.places.len() {
+        if d.places[j].unified && d.places[j].id == "@inboxes" {
+            after = .Some(j + 1)
+            break
+        }
+    }
+    let .Some(first) = after else { return }
+    let at = first
+    for space in spaces {
+        let total: u64 = 0
+        let unread: u64 = 0
+        let any = false
+        for p in d.places {
+            if p.unified || p.role != "inbox" || !space.accounts.contains(p.account) { continue }
+            total += p.total
+            unread += p.unread
+            any = true
+        }
+        if !any { continue }
+        let place = Place { id: spaces_id(space), name: space.name.clone(), role: "inbox", total, unread, unified: true }
+        try { d.places.insert(at, move place)? } catch { std.NotFound { .. } => return }
+        at += 1
+    }
+}
+
+/// The directory's space places again, after the spaces changed.
+fn spc_places(mut s: Shell) {
+    let spaces = s.prefs.spaces.clone()
+    spaces_place(mut s.dir, spaces)
+}
+
+/// The directory was read (wire.blood `wire_directory`): an editor that is up lists the
+/// inboxes as they stand now.
+pub fn spaces_follow(mut s: Shell) {
+    if spaces_editing(s) { palette_refresh(mut s) }
+}
+
+// The settings.
+
+/// The `"spaces"` member for the saved settings object, or `""` when there are none
+/// (reduce.blood `prefs_encode`). Each entry is the group as its scope id carries it.
+pub fn spaces_json(p: Prefs) -> str {
+    if p.spaces.len() == 0 { return "" }
+    let out = ",\"spaces\":["
+    for i in 0..p.spaces.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"name\":${std.json.encode(p.spaces[i].name)},\"accounts\":${std.json.encode(p.spaces[i].accounts)}}")
+    }
+    out.push("]")
+    out
+}
+
+/// Reads the settings' "spaces" into `p.spaces`, replacing what was there
+/// (`prefs_decode`). The file may be written by hand, so only sound entries are kept, in
+/// its order: a name that is a space's and no earlier entry's, and accounts that are all
+/// non-empty strings, two different ones at least. An entry that is anything else is left
+/// out whole: a part of a group is never kept as the group, and nothing is read as a wider one.
+pub fn spaces_load(mut p: Prefs, list: std.json.Value) {
+    p.spaces.clear()
+    for i in 0..length(list) {
+        if p.spaces.len() >= SPACES_MAX { break }
+        let row = wire_at(list, i)
+        if !(field(row, "name") is .Str { .. }) { continue }
+        let name = spaces_clean_name(word(row, "name"))
+        if name == "" || spaces_name_long(name) || spaces_taken(p.spaces, name, "") { continue }
+        let members = field(row, "accounts")
+        let accounts: Vec<str> = []
+        let sound = members is .List { .. }
+        for j in 0..length(members) {
+            let id = wire_string(wire_at(members, j))
+            if id == "" {
+                sound = false
+                break
+            }
+            if !accounts.contains(id) { accounts.push(move id) }
+        }
+        if !sound || accounts.len() < 2 { continue }
+        accounts.sort()
+        p.spaces.push(Space { name, accounts })
+    }
+}
+
+// The acts.
+
+/// The editor's rows again after the model changed, and the keys in its field: a row
+/// pressed with the pointer would otherwise keep them, and the name could not be typed on.
+fn spc_show(mut s: Shell) {
+    if !spaces_editing(s) { return }
+    palette_refresh(mut s)
+    s.focus_next = fid_palette()
+}
+
+/// The editor is put away and what it held is forgotten.
+fn spc_close(mut s: Shell) {
+    s.space_desk.original = ""
+    s.space_desk.accounts.clear()
+    s.space_desk.removing = false
+    red_palette_close(mut s)
+}
+
+/// The list goes to the place `id`, else to All inboxes: never to nothing, and never to a
+/// place the directory does not list.
+fn spc_go(mut s: Shell, id: str) {
+    let to = s.place_of(id)
+    if to is .None { to = s.place_of("@inboxes") }
+    if to is .Some(i) {
+        red_place(mut s, i)
+        return
+    }
+    s.list.scope = "@inboxes"
+    s.list.title = "Inbox"
+    s.list.tab = ""
+    s.list.own = ""
+    s.list.tabs.clear()
+    s.search = Search {}
+    red_leave(mut s)
+    list_load(mut s)
+}
+
+/// The editor: on a space still to be made (`name` ""), or on the one called `name`, with
+/// its inboxes ticked as far as the directory still lists them and its name in the field.
+fn spc_open(mut s: Shell, name: str) {
+    let ticked: Vec<str> = []
+    if name != "" {
+        let .Some(i) = spaces_named(s.prefs.spaces, name) else {
+            s.say(SPACE_GONE, .Quiet, "", .Nothing, 4000)
+            return
+        }
+        for id in s.prefs.spaces[i].accounts {
+            if spaces_inbox(s, id) { ticked.push(id.clone()) }
+        }
+    }
+    s.folders_open = false
+    s.prefs_open = false
+    s.space_desk.original = name.clone()
+    s.space_desk.accounts = move ticked
+    s.space_desk.removing = false
+    red_palette(mut s, PaletteMode.Space)
+    if name != "" {
+        s.palette.query.set(name)
+        s.palette.query.select(0, name.len())
+        palette_refresh(mut s)
+    }
+}
+
+/// An inbox ticked in, or out: only in the editor's own rows, and only an inbox the
+/// directory lists.
+fn spc_toggle(mut s: Shell, account: str) {
+    if !spaces_editing(s) || s.space_desk.removing || !spaces_inbox(s, account) { return }
+    let at: Option<u64> = .None
+    for i in 0..s.space_desk.accounts.len() {
+        if s.space_desk.accounts[i] == account {
+            at = .Some(i)
+            break
+        }
+    }
+    if at is .Some(i) { let _ = s.space_desk.accounts.remove(i) ?? "" } else { s.space_desk.accounts.push(account.clone()) }
+    spc_show(mut s)
+}
+
+/// The question before the space is removed (`removing`), or back from it to the editor.
+/// Only a space the settings keep can be asked about. The cursor goes to the first row:
+/// in the question that is the row that keeps the space.
+fn spc_ask(mut s: Shell, removing: bool) {
+    if !spaces_editing(s) || s.space_desk.original == "" { return }
+    if spaces_named(s.prefs.spaces, s.space_desk.original) is .None {
+        spc_close(mut s)
+        s.say(SPACE_GONE, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    s.space_desk.removing = removing
+    s.palette.cursor = 0
+    s.palette.first = 0
+    spc_show(mut s)
+}
+
+/// Save: the space is kept as the editor has it, under its typed name with the ticked
+/// inboxes the directory still lists. While `spaces_problem` has a word to say nothing is
+/// kept and the editor stays, saying it. A new space's list opens; a changed one's opens
+/// again where it was the place on screen (its id changed with it); any other list stays.
+fn spc_save(mut s: Shell) {
+    if !spaces_editing(s) || s.space_desk.removing { return }
+    if spaces_problem(s) != "" {
+        spc_show(mut s)
+        return
+    }
+    let name = spaces_typed(s)
+    let accounts = spaces_chosen(s)
+    let original = s.space_desk.original.clone()
+    let at: Option<u64> = if original == "" { .None } else { spaces_named(s.prefs.spaces, original) }
+    if original != "" && at is .None {
+        spc_close(mut s)
+        s.say(SPACE_GONE, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    let space = Space { name: name.clone(), accounts }
+    let id = spaces_id(space)
+    let open = original == ""
+    let words = "Created space “${name}”"
+    if at is .Some(i) {
+        let before = spaces_id(s.prefs.spaces[i])
+        if before == id {
+            // Nothing changed: nothing to keep, and nowhere to go.
+            spc_close(mut s)
+            return
+        }
+        open = before == s.list.scope
+        words = "Saved space “${name}”"
+        s.prefs.spaces[i] = move space
+    } else {
+        s.prefs.spaces.push(move space)
+    }
+    s.space_desk.changed = true
+    spc_close(mut s)
+    spc_places(mut s)
+    if open { spc_go(mut s, id) }
+    s.say(words, .Quiet, "", .Nothing, 4000)
+}
+
+/// Remove, confirmed: only while the question is on screen, and only the space it asks
+/// about. Where that space's list is the place on screen, All inboxes takes its place.
+/// No mail changes: a space holds none.
+fn spc_remove(mut s: Shell) {
+    if !spaces_editing(s) || !s.space_desk.removing { return }
+    let original = s.space_desk.original.clone()
+    let .Some(i) = spaces_named(s.prefs.spaces, original) else {
+        spc_close(mut s)
+        s.say(SPACE_GONE, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    let open = spaces_id(s.prefs.spaces[i]) == s.list.scope
+    let _ = s.prefs.spaces.remove(i) ?? Space {}
+    s.space_desk.changed = true
+    spc_close(mut s)
+    spc_places(mut s)
+    if open { spc_go(mut s, "@inboxes") }
+    s.say("Removed space “${original}”", .Quiet, "", .Nothing, 4000)
+}
+
+/// Every `SpaceAct` (`reduce`). None acts through the composer: a message being written
+/// keeps the keys, and the menu does not offer the lane's commands over it.
+pub fn spaces_reduce(mut s: Shell, act: SpaceAct) {
+    if s.draft.open { return }
+    match act {
+        .New => spc_open(mut s, "")
+        .Edit { name } => spc_open(mut s, name)
+        .Toggle { account } => spc_toggle(mut s, account)
+        .Save => spc_save(mut s)
+        .Remove => spc_ask(mut s, true)
+        .Cancel => spc_ask(mut s, false)
+        .Confirm => spc_remove(mut s)
+    }
+}

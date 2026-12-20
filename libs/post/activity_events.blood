@@ -1,0 +1,106 @@
+/// WatchEvents reads one page of the durable feed. The provider journal reports send and sync
+/// outcomes in its own transactions, so replay and deduplication both survive a restart.
+namespace post
+
+/// Read through a fixed watermark. Only a page with another match stops at its last event;
+/// the final page advances past any events the subscription filtered out.
+pub fn activity_watch_events(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let _ = now_ms
+    if !(args is .Object { .. }) { fail invalid() }
+    let after: i64 = std.num.max<i64>(0, want_int(args, "after")?)
+    let limit: u64 = std.num.min<u64>(want_uint(args, "limit")?, ACTIVITY_PAGE_MAX)
+    let account: Option<str> = opt_text(args, "account")?
+    let kinds: Vec<str> = want_texts(args, "types")?
+    let end: i64 = activity_watermark(mut db)?
+    let cursor: i64 = end
+    let more: bool = false
+    let events: Vec<activity_Event> = []
+    if limit > 0 {
+        let st = db.prepare("SELECT ${ACTIVITY_COLUMNS} FROM watch_events
+            WHERE seq > ?1 AND seq <= ?2 AND (?3 IS NULL OR account = ?3)
+              AND (?4 = '[]' OR kind IN (SELECT value FROM json_each(?4)))
+            ORDER BY seq LIMIT ?5")?
+        defer { let _ = try st.close() }
+        bind(mut st, [.Int(after), .Int(end), text_or_null(account), .Text(texts_json(kinds)), .UInt(limit + 1)])?
+        while st.step()? {
+            if events.len() == limit {
+                more = true
+                break
+            }
+            let event: activity_Event = activity_read_event(st)?
+            cursor = event.seq
+            events.push(event)
+        }
+        if !more { cursor = std.num.max<i64>(end, after) }
+    }
+
+    out.obj()
+    out.key("WatchEvents")
+    out.obj()
+    out.key("events")
+    out.list()
+    for event in events { activity_write_event(event, mut out) }
+    out.end_list()
+    out.field_int("cursor", cursor)
+    out.field_bool("has_more", more)
+    out.end_obj()
+    out.end_obj()
+}
+
+/// Compare details without changing how an absent detail is stored on the wire.
+priv fn activity_ev_matches(detail: Option<str>, fallback: str, value: str) -> bool {
+    match detail {
+        .Some(text) => text == value,
+        .None => fallback == value,
+    }
+}
+
+/// Record only transitions into trouble, a different problem, or recovery. An account
+/// with no history of trouble starts healthy.
+pub fn activity_note_sync(mut db: sqlite.Db, account: str, trouble: Option<str>, at_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let detail: str = match trouble {
+        .Some(reason) => reason.clone(),
+        .None => ACTIVITY_RECOVERED,
+    }
+    let last: Option<str> = find_text(mut db, "SELECT detail FROM watch_events
+        WHERE account = ?1 AND kind = 'account.trouble' ORDER BY seq DESC LIMIT 1", [.Text(account.clone())])?
+    if activity_ev_matches(last, ACTIVITY_RECOVERED, detail) { return false }
+    activity_record(mut db, ACTIVITY_TROUBLE, account, at_ms, .None, .None, .None, .Some(detail))?
+}
+
+/// A failed check is still the same incident on the next attempt. Keep the
+/// counter and the watch transition atomic, never the server's diagnostic.
+pub fn sync_outcome(mut db: sqlite.Db, account: str, trouble: str, now_ms: u64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec("BEGIN IMMEDIATE")?
+    errdefer rollback_quiet(mut db)
+    if trouble == "" {
+        exec(mut db, "DELETE FROM inbox_trouble WHERE account=?1", [.Text(account.clone())])?
+        let _ = activity_note_sync(mut db, account, .None, now_ms)?
+    } else {
+        exec(mut db, "INSERT INTO inbox_trouble(account,kind,since_ms,attempts)
+            SELECT id,?2,?3,1 FROM accounts WHERE id=?1
+            ON CONFLICT(account) DO UPDATE SET kind=excluded.kind,attempts=min(4294967295,inbox_trouble.attempts+1)",
+            [.Text(account.clone()), .Text(trouble.clone()), .UInt(now_ms)])?
+        let _ = activity_note_sync(mut db, account, .Some("syncFailed"), now_ms)?
+    }
+    db.exec("COMMIT")?
+}
+
+pub fn directory_trouble(mut db: sqlite.Db, account: str, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT kind,since_ms,attempts FROM inbox_trouble WHERE account=?1")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    if !st.step()? { out.field_null("trouble"); return }
+    out.key("trouble")
+    out.obj()
+    let raw_kind = st.text(0)?
+    let is_kc = raw_kind == "Keychain"
+    out.field_text("kind", if is_kc { "Other" } else { raw_kind })
+    out.field_int("since_ms", st.int(1)?)
+    out.field_int("attempts", st.int(2)?)
+    out.field_null("next_attempt_ms")
+    if is_kc { out.field_text("reason", "keychainWouldAsk") } else { out.field_null("reason") }
+    out.end_obj()
+}

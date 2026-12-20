@@ -1,0 +1,213 @@
+namespace crypt
+
+/// Only explicit, write-enabled provider operations come here. Each job
+/// owns a durably claimed revision. A missing reply is not a reason to append
+/// or upload the draft a second time.
+const DRAFT_BATCH: u64 = 32
+
+fn draft_bytes(mut db: sqlite.Db, job: post.DraftJob) -> Option<Vec<u8>>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, post.Fault } {
+    if job.work is .Retire { return .Some([]) }
+    let .Some(content) = job.content else { return .None }
+    if content.account != job.account || !post.sender_allowed(mut db, job.account, content.address)? { return .None }
+    letter.encode_with_bcc(parcel_mail(content))
+}
+
+fn draft_error(fault: provider.ProviderError) -> post.DraftOutcome {
+    match fault {
+        .Uncertain => .Uncertain
+        .Authorization => .NotSent { reason: "signIn", retry_ms: 0 }
+        .Limit => .Refused { why: "tooLarge" }
+        .Unsupported => .Refused { why: "server" }
+        .InvalidCheckpoint => .NotSent { reason: "unavailable", retry_ms: 0 }
+        .Offline | .Tls => .NotSent { reason: "offline", retry_ms: 0 }
+        _ => .NotSent { reason: "serverRefusing", retry_ms: 0 }
+    }
+}
+
+fn draft_finish(mut db: sqlite.Db, job: post.DraftJob, answer: post.DraftOutcome, mut result: Transfer) -> bool
+    needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    let _ = post.draft_jobs_finish(mut db, job.id, job.attempt, answer, wall_ms())?
+    if (answer is .Saved { .. } | .Retired) || (answer is .Gone && job.work is .Retire) {
+        result.drafts += 1
+        return true
+    }
+    result.unresolved += 1
+    answer is .Conflict { .. } | .Gone | .Refused { .. } | .Sent
+}
+
+fn google_draft(mut link: provider.GmailLink, login: SignIn, job: post.DraftJob, bytes: [u8]) -> post.DraftOutcome
+    needs { provider.MailWire, std.sys.Clock } fails { provider.ProviderError } {
+    let target = job.target
+    let previous: Option<provider.GmailDraftCopy> = .None
+    if target.entry != "" {
+        let message = if target.known != "" { target.known.clone() } else { target.entry.clone() }
+        if target.server != "" {
+            previous = .Some(provider.GmailDraftCopy { draft: target.server.clone(), message })
+        } else {
+            // A continued message is named by its message ID, not a draft
+            // ID. Never guess one from the subject or the conversation.
+            previous = link.draft_of(login.secret, message)?
+            if previous is .None { return .Gone }
+        }
+    }
+    if job.work is .Retire {
+        let .Some(copy) = previous else { return .Refused { why: "missingCopy" } }
+        return match link.draft_remove(login.secret, copy)? {
+            .Removed => .Retired
+            // The old version is gone. Leave a newer message alone.
+            .Gone | .Changed => .Gone
+            .Uncertain => .Uncertain
+        }
+    }
+    let .Some(content) = job.content else { return .Refused { why: "missingContent" } }
+    match link.draft_save(login.secret, bytes, content.thread, previous)? {
+        .Saved { copy } => .Saved { server: copy.draft.clone(), entry: copy.message.clone(), remote: "", size: 0, hash: "" }
+        .Changed { copy } => .Conflict { remote_at_ms: 0, other: copy.message.clone(), server: copy.draft.clone() }
+        .Gone => .Gone
+        .Uncertain => .Uncertain
+    }
+}
+
+fn flush_google_drafts(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, mut result: Transfer, scope: post.DraftScope)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    let limit: u64 = if scope is .Save { .. } { 1 } else { DRAFT_BATCH }
+    for _i in 0..limit {
+        let .Some(job) = post.draft_jobs_claim(mut db, login.account, wall_ms(), scope)? else { break }
+        let encoded = draft_bytes(mut db, job)?
+        let answer: post.DraftOutcome = if !post.draft_job_stands(mut db, job.id, job.attempt, wall_ms())? {
+            .NotSent { reason: "unavailable", retry_ms: 0 }
+        } else if encoded is .Some(bytes) {
+            google_draft(mut link, login, job, bytes) catch { e => draft_error(e) }
+        } else { .Refused { why: "invalidMessage" } }
+        if !draft_finish(mut db, job, answer, mut result)? { break }
+    }
+}
+
+/// An IMAP UID is meaningful only in its original mailbox and UIDVALIDITY.
+/// The old message must also match the original bytes, even between a save
+/// and the next pull of Drafts.
+fn imap_draft_target(mut db: sqlite.Db, job: post.DraftJob) -> Option<provider.ImapDraftCopy>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, post.Fault } {
+    let t = job.target
+    if t.entry == "" || t.key != t.entry || t.known != "" { return .None }
+    let remote = t.remote.clone()
+    let snapshot = provider.DraftSnapshot { size: 0, sha256: "" }
+    if t.server != "" {
+        if t.server != t.entry || (remote != "" && remote != t.saved_remote) { return .None }
+        remote = t.saved_remote.clone()
+        snapshot = provider.DraftSnapshot { size: t.size, sha256: t.hash.clone() }
+    } else {
+        let rid = post.find_int(mut db, "SELECT m.rid FROM messages m JOIN message_source s ON s.rid = m.rid
+            WHERE m.account = ?1 AND m.id = ?2 AND length(s.raw) BETWEEN 1 AND ?3",
+            [.Text(job.account.clone()), .Text(t.entry.clone()), .UInt(provider.IMAP_DRAFT_MAX)])?
+        let .Some(row) = rid else { return .None }
+        let source = post.source_bytes(mut db, row)?
+        snapshot = provider.draft_snapshot(source)
+    }
+    let .Some(copy) = provider.imap_draft_copy(remote, t.entry, snapshot) else { return .None }
+    if t.place != "" && (copy.place.key != t.place || t.validity != copy.place.validity || t.uid != copy.uid) { return .None }
+    if job.drafts_place != copy.place.key || job.drafts_remote != remote { return .None }
+    .Some(copy)
+}
+
+fn imap_draft(mut link: provider.ImapLink, job: post.DraftJob, previous: Option<provider.ImapDraftCopy>, bytes: [u8])
+    -> post.DraftOutcome needs { provider.MailWire, std.sys.Clock } fails { provider.ProviderError } {
+    if job.target.entry != "" && previous is .None { return .NotSent { reason: "unavailable", retry_ms: 0 } }
+    if job.work is .Retire {
+        let .Some(copy) = previous else { return .Refused { why: "missingCopy" } }
+        return match link.draft_remove(copy)? {
+            .Removed => .Retired
+            .Gone => .Gone
+            .Changed => .Refused { why: "differentMessage" }
+            .Uncertain => .Uncertain
+        }
+    }
+    match link.draft_save(job.drafts_remote, job.drafts_place, bytes, previous)? {
+        .Saved { copy, replaced } => {
+            // APPEND has already happened. Never replay if removal of the
+            // prior version could not be confirmed.
+            if (replaced is .Kept { .. } | .Uncertain) { return .Uncertain }
+            .Saved { server: copy.entry(), entry: copy.entry(), remote: copy.place.mailbox.clone(),
+                size: copy.snapshot.size, hash: copy.snapshot.sha256.clone() }
+        }
+        .Changed => .Conflict { remote_at_ms: 0, other: "", server: "" }
+        .Gone => .Gone
+        .Unnamed | .Uncertain => .Uncertain
+    }
+}
+
+fn flush_imap_drafts(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut result: Transfer, scope: post.DraftScope)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    let limit: u64 = if scope is .Save { .. } { 1 } else { DRAFT_BATCH }
+    for _i in 0..limit {
+        let .Some(job) = post.draft_jobs_claim(mut db, login.account, wall_ms(), scope)? else { break }
+        let previous = imap_draft_target(mut db, job)?
+        let encoded = draft_bytes(mut db, job)?
+        let answer: post.DraftOutcome = if !post.draft_job_stands(mut db, job.id, job.attempt, wall_ms())? {
+            .NotSent { reason: "unavailable", retry_ms: 0 }
+        } else if encoded is .Some(bytes) {
+            imap_draft(mut link, job, previous, bytes) catch { e => draft_error(e) }
+        } else { .Refused { why: "invalidMessage" } }
+        if !draft_finish(mut db, job, answer, mut result)? { break }
+    }
+}
+
+/// A draft-only session never applies flags or releases a submission.
+fn provider_drafts(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str, scope: post.DraftScope) -> Transfer
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    for login in sessions {
+        if login.account != account { continue }
+        if !login.write || !post.transfer_rights(mut db, account)?.write { fail post.Fault { kind: .ReadOnly } }
+        register_login(mut db, login, false)?
+        let result = Transfer {}
+        if login.kind == "gmail" {
+            let link = provider.gmail_open(provider.GMAIL_API, provider.WireLimits {})?
+            defer provider.GmailLink.close(move link)
+            let profile = link.profile(login.secret)?
+            if !login.address.eq_ignore_ascii_case(profile.address) { fail provider.ProviderError.Authorization }
+            flush_google_drafts(mut db, mut link, login, mut result, scope)?
+        } else {
+            let server = provider.MailServer { host: login.host.clone(), port: login.port }
+            let auth = login_auth(login.username, login.secret, login.oauth)
+            let link = provider.imap_open(server, auth, provider.WireLimits {}, provider.ImapLimits {})?
+            defer provider.ImapLink.close(move link)
+            flush_imap_drafts(mut db, mut link, login, mut result, scope)?
+        }
+        return move result
+    }
+    fail post.offline()
+}
+
+/// CleanDrafts only retires due provider copies.
+fn clean_drafts(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str) -> str
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let result = provider_drafts(mut db, sessions, account, .Retire)?
+    if result.unresolved != 0 && result.drafts == 0 { fail post.stale() }
+    "{\"ok\":{\"Action\":${result.drafts}}}"
+}
+
+/// Only the native worker accepts a single, freshly chosen draft. A failed
+/// provider operation can still carry useful status (including a conflict),
+/// so return the draft's actual server state after the handoff.
+fn upload_draft(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str, id: str, revision: i64) -> str
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } {
+    try {
+        let live = post.path_state(mut db)?
+        if live.path == "Offline" { fail post.offline() }
+        if live.limited() { fail post.refusal("Unavailable", "limitedNetwork") }
+        if !post.draft_can_save(mut db, account, id, revision, wall_ms())? { fail post.stale() }
+        let scope = post.DraftScope.Save { id: id.clone(), revision }
+        let _ = provider_drafts(mut db, sessions, account, scope)?
+        local_command(mut db, "{\"GetDraft\":${std.json.encode(id)}}")
+    } catch {
+        sqlite.SqliteError { .. } => "{\"err\":\"Storage\"}"
+        post.Fault { kind, provider, reason, seconds } => post.err_text(post.Fault {
+            kind, provider: provider.clone(), reason: reason.clone(), seconds })
+        provider.ProviderError.Authorization => post.err_text(post.refusal("Permission", "signInNeeded"))
+        provider.ProviderError.Tls => post.err_text(post.refusal("Unavailable", "secureConnectionFailed"))
+        _ => post.err_text(post.offline())
+    }
+}

@@ -1,0 +1,103 @@
+/// Pure list transformations for the suggestions menu: matching accounts and suggestions,
+/// setting aside suggestions whose changes are on their way, and putting several accounts'
+/// suggestions in the service's own order.
+namespace crypt
+
+/// Whether the two lists hold the same strings, whatever their order. Each holds a string
+/// at most once.
+pub fn suggest_same_strs(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for item in a {
+        if !b.contains(item) { return false }
+    }
+    true
+}
+
+/// The index of the first suggestion with that id.
+pub fn suggest_find(items: Vec<SuggestRec>, id: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The index of the change on its way for that suggestion.
+pub fn suggest_gone_at(gone: Vec<SuggestGone>, id: str) -> Option<u64> {
+    for i in 0..gone.len() {
+        if gone[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Suggestions of `accounts`, in order, for which no change is on its way.
+pub fn suggest_shown(items: Vec<SuggestRec>, gone: Vec<SuggestGone>, accounts: Vec<str>) -> Vec<SuggestRec> {
+    let out: Vec<SuggestRec> = []
+    for item in items {
+        if accounts.contains(item.account) && suggest_gone_at(gone, item.id) is .None {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+/// Whether the service offers `action` for this suggestion.
+pub fn suggest_offers(rec: SuggestRec, action: SuggestAction) -> bool {
+    for item in rec.actions {
+        if item == action { return true }
+    }
+    false
+}
+
+/// Keeps `item` as the newest change, replacing any for the same suggestion and dropping
+/// the oldest past `SUGGEST_GONE_MAX`.
+pub fn suggest_note(mut gone: Vec<SuggestGone>, move item: SuggestGone) {
+    suggest_settle(mut gone, item.id)
+    gone.push(move item)
+    while gone.len() > SUGGEST_GONE_MAX {
+        let _ = gone.remove(0) ?? SuggestGone {}
+    }
+}
+
+/// The change for `id` was answered. Removes every entry for it, keeping the rest in order.
+pub fn suggest_settle(mut gone: Vec<SuggestGone>, id: str) {
+    let i: u64 = 0
+    while i < gone.len() {
+        if gone[i].id == id {
+            let _ = gone.remove(i) ?? SuggestGone {}
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Removes changes for suggestions the service no longer lists, only for the accounts
+/// whose suggestions were just read.
+pub fn suggest_keep_gone(mut gone: Vec<SuggestGone>, items: Vec<SuggestRec>, covered: Vec<str>) {
+    let i: u64 = 0
+    while i < gone.len() {
+        let missing = covered.contains(gone[i].account) && suggest_find(items, gone[i].id) is .None
+        if missing {
+            let _ = gone.remove(i) ?? SuggestGone {}
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// How far the score is from half, weighed by how sure the service is of it.
+fn sgr_score(rec: SuggestRec) -> u64 {
+    let half: u64 = 500000
+    let distance = if rec.engage >= half { rec.engage - half } else { half - rec.engage }
+    rec.confidence * distance
+}
+
+/// Several accounts' suggestions in the service's order: strongest first, then newest,
+/// then by sender and account.
+pub fn suggest_rank(mut items: Vec<SuggestRec>) {
+    items.sort_by(|a: SuggestRec, b: SuggestRec| -> std.Ordering {
+        sgr_score(b).cmp(sgr_score(a))
+            .then(b.last_ms.cmp(a.last_ms))
+            .then(a.sender.cmp(b.sender))
+            .then(a.account.cmp(b.account))
+    })
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "relay"
+    ffi: .Some { value: Ffi {} }
+    deps: [
+        Dep { name: "ws", allow_ffi: true }
+        Dep { name: "tls", allow_ffi: true }
+    ]
+}

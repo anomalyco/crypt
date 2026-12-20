@@ -1,0 +1,325 @@
+namespace crypt
+
+/// Only the local launcher may supply this session's sign-in. The service
+/// accepts mailbox operations, never a host or a replacement sign-in. A
+/// check is a pull only: even an overdue send still needs an explicit flush.
+priv fn checked_account(args: std.json.Value, name: str, login: SignIn) -> str fails { post.Fault } {
+    if name == "TestSmtp" || name == "CheckStep" || name == "CompareGoogleStar" || name == "SyncPages" || name == "LookUpMessages" || name == "ProviderFacts" || name == "Probe" {
+        return post.want_text(args, "account")?
+    }
+    if args is .Null && (name == "CheckNow" || name == "RetryUnreadable") { return login.account.clone() }
+    post.as_text(args)?
+}
+
+priv fn sync_delta(reply: Transfer, visible: bool) -> str {
+    let out = post.Out.new()
+    out.obj()
+    out.key("ok")
+    out.obj()
+    out.key("Synced")
+    out.obj()
+    out.field_bool("visible_check", visible)
+    out.field_uint("added", reply.stored)
+    out.field_uint("removed", reply.removed)
+    out.field_uint("flags", reply.updated)
+    out.field_uint("pages", reply.pages)
+    out.field_uint("labels", reply.labels)
+    out.field_bool("complete", reply.complete)
+    out.field_uint("max_commit_us", reply.max_commit_us)
+    out.end_obj()
+    out.end_obj()
+    out.end_obj()
+    out.finish()
+}
+
+priv fn imap_observations(link: provider.ImapLink) -> str {
+    // Report only allow-listed facts negotiated on a normal, verified
+    // connection. Never expose a greeting, an address or user folder names.
+    let out = post.Out.new()
+    out.obj()
+    out.key("ok")
+    out.obj()
+    out.key("ProviderFacts")
+    out.list()
+    let names: Vec<str> = ["IMAP4rev1", "IMAP4rev2", "IDLE", "CONDSTORE", "QRESYNC",
+                           "MOVE", "UIDPLUS", "SPECIAL-USE", "LIST-EXTENDED", "LITERAL+"]
+    for name in names {
+        out.list()
+        out.text(name)
+        out.text(if link.advertises(name) { "advertised" } else { "not advertised" })
+        out.end_list()
+    }
+    let count: u64 = 0
+    for folder in link.folders() { if provider.imap_folder_selectable(folder) { count += 1 } }
+    out.list()
+    out.text("selectable mailboxes")
+    out.text("${count}")
+    out.end_list()
+    out.end_list()
+    out.end_obj()
+    out.end_obj()
+    out.finish()
+}
+
+priv fn network_read(mut db: sqlite.Db, sign: SignIn, name: str, args: std.json.Value) -> str
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let account = checked_account(args, name, sign)?
+    if account != sign.account { fail post.offline() }
+    let login = sign.clone()
+    if post.account_exists(mut db, account)? {
+        let kind = post.remote_gate(mut db, account)?
+        if (kind == post.RemoteKind.Gmail) != (login.kind == "gmail") { fail post.invalid() }
+    }
+    if name == "LookUpMessages" { return lookup_google(mut db, login, args)? }
+    if name == "TestSmtp" { return check_smtp(mut db, login, args)? }
+    if name == "CheckStep" { return check_step(mut db, login)? }
+    if name == "CompareGoogleStar" { return check_star(mut db, login, post.want_text(args, "message")?)? }
+    if name == "Probe" { return probe_evidence(mut db, login, args)? }
+    if name == "SyncPages" {
+        login.page_limit = post.want_uint(args, "max_pages")?
+        if login.page_limit == 0 { fail post.invalid() }
+    }
+    if name == "ProviderFacts" {
+        if login.kind != "imap" { fail post.invalid() }
+        let server = provider.MailServer { host: login.host.clone(), port: login.port }
+        let auth = login_auth(login.username, login.secret, login.oauth)
+        let link = provider.imap_open(server, auth, provider.WireLimits {}, provider.ImapLimits {})?
+        defer provider.ImapLink.close(move link)
+        return imap_observations(link)
+    }
+    if name == "RefreshIdentities" {
+        if !post.account_exists(mut db, account)? { fail post.invalid() }
+        if login.kind == "gmail" {
+            let link = provider.gmail_open(provider.GMAIL_API, provider.WireLimits {})?
+            defer provider.GmailLink.close(move link)
+            let profile = link.profile(login.secret)?
+            if !profile.address.eq_ignore_ascii_case(login.address) { fail provider.ProviderError.Authorization }
+            google_senders(mut db, mut link, login)?
+        }
+        let count = post.sender_list(mut db, account)?.len()
+        return "{\"ok\":{\"Count\":${count}}}"
+    }
+    let retries: Vec<str> = []
+    if name == "RetryUnreadable" {
+        if !post.account_exists(mut db, account)? { fail post.invalid() }
+        let place = login_place(login)
+        retries = post.unreadable_due(mut db, account, place, wall_ms(), true)?
+        if retries.len() == 0 { return "{\"ok\":{\"Count\":0}}" }
+        login.retry = true
+    }
+    if post.path_state(mut db)?.limited() {
+        if !post.has_row(mut db, "SELECT 1 FROM streams WHERE account=?1 AND place=?2 AND checkpoint<>'' AND resetting=0",
+                [.Text(account.clone()), .Text(login_place(login))])? { fail post.refusal("Unavailable", "limitedNetwork") }
+        login.page_limit = 1
+        login.head_only = !login.retry
+    }
+    let report = transfer_mail(mut db, login, true)?
+    if name == "CheckNow" { return "{\"ok\":\"Configured\"}" }
+    if name == "RetryUnreadable" {
+        let count: u64 = 0
+        // A missing entry is resolved too: it was deleted at the provider.
+        for key in retries {
+            if !post.has_row(mut db, "SELECT 1 FROM unreadable_mail WHERE account=?1 AND entry=?2",
+                    [.Text(account.clone()), .Text(key.clone())])? { count += 1 }
+        }
+        return "{\"ok\":{\"Count\":${count}}}"
+    }
+    sync_delta(report, name == "CheckNew")
+}
+
+/// A focus change or a scheduled check may advance one page of an existing
+/// stream. Neither starts a first import or flushes any kind of write. Each
+/// account backs off independently; manual checks can still try immediately.
+fn incoming_due(mut db: sqlite.Db, sign: SignIn, now: u64) -> bool
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    post.has_row(mut db, "SELECT 1 FROM streams s JOIN remotes r ON r.account=s.account
+        LEFT JOIN inbox_trouble t ON t.account=s.account
+        LEFT JOIN temp.mail_recent m ON m.account=s.account
+        WHERE s.account=?1 AND s.place=?2 AND r.enabled=1 AND s.checkpoint<>''
+          AND s.resetting=0 AND s.synced_ms IS NOT NULL AND s.synced_ms<=?3-15000
+          AND (t.kind IS NULL OR t.kind NOT IN ('SignIn','Certificate','Storage'))
+          AND coalesce(m.tried_ms,0)<=?3-CASE WHEN t.attempts>=5 THEN 900000
+              WHEN t.attempts>=3 THEN 300000 WHEN t.attempts>=1 THEN 60000 ELSE 15000 END",
+        [.Text(sign.account.clone()), .Text(login_place(sign)), .UInt(now)])?
+}
+
+fn incoming_once(mut db: sqlite.Db, sign: SignIn, now: u64)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError } {
+    post.exec(mut db, "INSERT OR REPLACE INTO temp.mail_recent(account,tried_ms) VALUES(?1,?2)",
+        [.Text(sign.account.clone()), .UInt(now)])?
+    let login = sign.clone()
+    login.page_limit = 1
+    login.head_only = true
+    try {
+        let _ = transfer_mail(mut db, login, true)?
+    } catch {
+        sqlite.SqliteError { kind, extended, offset, message } =>
+            fail sqlite.SqliteError { kind, extended, offset, message: message.clone() }
+        _ => ()
+    }
+}
+
+fn freshen_bound(mut db: sqlite.Db, sessions: Vec<SignIn>)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError } {
+    let now = wall_ms()
+    for sign in sessions {
+        if incoming_due(mut db, sign, now)? { incoming_once(mut db, sign, now)? }
+    }
+}
+
+/// Only a local window that opted in submits this work. A turn checks at
+/// most one account so UI requests can run between two slow servers.
+fn incoming_turn(mut db: sqlite.Db, sessions: Vec<SignIn>, start: u64) -> (u64, bool)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError } {
+    let path = post.path_state(mut db)?
+    if path.path == "Offline" || path.limited() || sessions.len() == 0 { return (0, false) }
+    let now = wall_ms()
+    for offset in 0..sessions.len() {
+        let i = (start + offset) % sessions.len()
+        if incoming_due(mut db, sessions[i], now)? {
+            let revision = post.revision(mut db)?
+            incoming_once(mut db, sessions[i], now)?
+            return (i + 1, post.revision(mut db)? != revision)
+        }
+    }
+    (start, false)
+}
+
+fn login_place(login: SignIn) -> str {
+    if login.kind == "gmail" { "" } else if login.folder.eq_ignore_ascii_case("INBOX") {
+        "INBOX"
+    } else { post.sha256_hex(login.folder) }
+}
+
+/// Only the local process can add to these in-memory sessions. An account
+/// selected over the protocol must match one of them before any dial.
+priv fn read_bound(mut db: sqlite.Db, sessions: Vec<SignIn>, name: str, args: std.json.Value) -> str
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    if name == "SearchServer" { return provider_search(mut db, sessions, args)? }
+    if sessions.len() == 1 { return network_read(mut db, sessions[0], name, args)? }
+    if args is .Null && (name == "CheckNow" || name == "RetryUnreadable") {
+        let count: u64 = 0
+        let unavailable = false
+        for login in sessions {
+            // One unreachable mailbox must not prevent checking the rest.
+            let answer = try { network_read(mut db, login, name, args)? } catch {
+                sqlite.SqliteError { kind, extended, offset, message } =>
+                    fail sqlite.SqliteError { kind, extended, offset, message: message.clone() }
+                _ => {
+                    unavailable = true
+                    continue
+                }
+            }
+            if name == "RetryUnreadable" { count += post.want_uint(field(json_value(answer), "ok"), "Count")? }
+        }
+        if unavailable { fail post.offline() }
+        if name == "RetryUnreadable" { return "{\"ok\":{\"Count\":${count}}}" }
+        return "{\"ok\":\"Configured\"}"
+    }
+    let account = checked_account(args, name, sessions[0])?
+    for login in sessions {
+        if account == login.account { return network_read(mut db, login, name, args)? }
+    }
+    fail post.offline()
+}
+
+/// Stay off the network for all normal local commands and for every
+/// invocation that didn't explicitly opt into a connected session.
+pub fn connected_request(mut db: sqlite.Db, mut sessions: Vec<SignIn>, command: str) -> Option<str>
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } {
+    if sessions.len() == 0 { return .None }
+    let scan = std.json.Cursor.new(command)
+    let .Some(f) = (scan.next_field() ?? .None) else { return .None }
+    if f.key_eq("NetworkChanged") || f.key_eq("SetForeground") {
+        let before = post.path_state(mut db) catch { _ => return .Some("{\"err\":\"Storage\"}") }
+        let result = local_command(mut db, command)
+        if result == "{\"ok\":\"Configured\"}" {
+            let after = post.path_state(mut db) catch { _ => return .Some("{\"err\":\"Storage\"}") }
+            if after.path != "Offline" && (before.path == "Offline" || (!before.active && after.active)) {
+                let _ = freshen_bound(mut db, sessions) ?? ()
+            }
+        }
+        return .Some(move result)
+    }
+    if f.key_eq("Remove") || f.key_eq("DisableGoogleWrites") {
+        // Apply the change to the active session only after SQLite commits.
+        // Replaying a service receipt does not visit this path a second time.
+        let result = local_command(mut db, command)
+        let status = word(json_value(result), "ok")
+        if status == "Removed" || status == "Configured" {
+            let item = json_value(command)
+            let account = if status == "Removed" { word(item, "Remove") }
+                else { word(field(item, "DisableGoogleWrites"), "account") }
+            for i in 0..sessions.len() {
+                if sessions[i].account != account { continue }
+                if status == "Removed" {
+                    let _ = try sessions.remove(i)
+                } else {
+                    sessions[i].write = false
+                    sessions[i].send = false
+                }
+                break
+            }
+        }
+        return .Some(move result)
+    }
+    if !(f.key_eq("SearchServer") || f.key_eq("LookUpMessages") || f.key_eq("CleanDrafts") || f.key_eq("TestSmtp") || f.key_eq("CheckStep") || f.key_eq("CompareGoogleStar") || f.key_eq("Probe") || f.key_eq("Sync") || f.key_eq("SyncPages") || f.key_eq("CheckNew") || f.key_eq("CheckNow") ||
+            f.key_eq("RefreshIdentities") || f.key_eq("ProviderFacts") || f.key_eq("RetryUnreadable")) { return .None }
+    let reply = try {
+        let c = post.as_variant(json_value(command))?
+        if post.path_state(mut db)?.path == "Offline" {
+            if c.name == "SearchServer" { return .None }
+            fail post.offline()
+        }
+        if c.name == "CleanDrafts" { clean_drafts(mut db, sessions, post.as_text(c.value)?)? }
+        else { read_bound(mut db, sessions, c.name, c.value)? }
+    } catch {
+        post.Fault { kind, provider, reason, seconds } => post.err_text(post.Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds })
+        sqlite.SqliteError { .. } => "{\"err\":\"Storage\"}"
+        provider.ProviderError.Authorization => post.err_text(post.refusal("Permission", "signInNeeded"))
+        provider.ProviderError.Tls => post.err_text(post.refusal("Unavailable", "secureConnectionFailed"))
+        provider.ProviderError.Limit => post.err_text(post.over_limit("providerLimit"))
+        _ => post.err_text(post.offline())
+    }
+    .Some(reply)
+}
+
+/// A folder check uses the selected IMAP account's existing login, but never
+/// changes its normal inbox, clears an inbox failure or modifies its rights.
+/// Resolve the name twice: against the account directory and today's LIST.
+fn read_folder(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str, name: str) -> str
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } {
+    try {
+        let path = post.path_state(mut db)?
+        if path.path == "Offline" { return "{\"err\":\"Offline\"}" }
+        if path.limited() { return "{\"err\":\"Limited\"}" }
+        if post.remote_gate(mut db, account)? != post.RemoteKind.Imap { fail post.invalid() }
+        if name == "" || !post.has_row(mut db, "SELECT 1 FROM places WHERE account=?1 AND key=?2
+                AND remote=?3 AND role<>'inbox'", [.Text(account.clone()), .Text(post.sha256_hex(name)), .Text(name.clone())])? {
+            fail post.stale()
+        }
+        for sign in sessions {
+            if sign.account != account || sign.kind != "imap" { continue }
+            register_login(mut db, sign, false)?
+            let login = sign.clone()
+            login.folder = name.clone()
+            let server = provider.MailServer { host: login.host.clone(), port: login.port }
+            let auth = login_auth(login.username, login.secret, login.oauth)
+            let link = provider.imap_open(server, auth, provider.WireLimits {}, provider.ImapLimits {})?
+            defer provider.ImapLink.close(move link)
+            let result = Transfer {}
+            pull_imap(mut db, mut link, login, mut result)?
+            return "{\"ok\":\"Configured\"}"
+        }
+        "{\"err\":\"AuthRequired\"}"
+    } catch {
+        sqlite.SqliteError { .. } => "{\"err\":\"Storage\"}"
+        post.Fault { .. } => "{\"err\":\"Stale\"}"
+        provider.ProviderError.Gone => "{\"err\":\"Stale\"}"
+        provider.ProviderError.Authorization => "{\"err\":\"AuthRequired\"}"
+        provider.ProviderError.Tls => "{\"err\":\"Certificate\"}"
+        _ => "{\"err\":\"Offline\"}"
+    }
+}

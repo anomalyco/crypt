@@ -1,0 +1,242 @@
+/// Shared vocabulary of the `provider` package. The three protocol engines (IMAP, SMTP and the
+/// Gmail REST API) speak these types to their caller. Everything here is plain data: nothing
+/// performs I/O, reads a credential or keeps provider-supplied text beyond what is documented.
+namespace provider
+
+/// Why a provider request failed, as an allowlisted class.
+@derive(Copy, Eq, Show)
+pub enum FailureKind {
+    RateLimited
+    Permission
+    NotFound
+    InvalidRequest
+    Refused
+    Unavailable
+    InvalidResponse
+    Limit
+}
+
+/// A provider's refusal in allowlisted symbols only. `reason` is a fixed protocol word chosen by
+/// this package ("rateLimited", "serverUnavailable", "invalidJsonShape", a Google reason from the
+/// allowlist), and `at` names where an unreadable answer went wrong ("IMAP EXAMINE: UIDVALIDITY",
+/// "messages.list messages[3].id: missing"). Neither ever holds a server's message, an address
+/// or an identifier.
+@derive(Eq, Show, Clone)
+pub struct ProviderFailure {
+    kind: FailureKind
+    status: Option<u16> = .None
+    reason: str = ""
+    at: str = ""
+    retry_after: Option<u64> = .None
+}
+
+/// A failure this package raises itself: no HTTP status, a fixed reason.
+pub fn ProviderFailure.local(kind: FailureKind, reason: str) -> ProviderFailure {
+    ProviderFailure { kind, reason: reason.clone() }
+}
+
+/// An answer that does not fit the documented shape: `at` says the call and the field path with
+/// what was wrong there, never a value from the answer.
+pub fn ProviderFailure.shape(at: str) -> ProviderFailure {
+    ProviderFailure { kind: .InvalidResponse, reason: "invalidJsonShape", at: at.clone() }
+}
+
+/// An unreadable protocol reply at a named stage ("IMAP EXAMINE", "UIDVALIDITY").
+pub fn ProviderFailure.reply(stage: str, what: str) -> ProviderFailure {
+    let at: str = stage.clone()
+    at.push(": ")
+    at.push(what)
+    ProviderFailure { kind: .InvalidResponse, reason: "invalidResponse", at }
+}
+
+/// Why a submission was refused. Nothing was sent.
+@derive(Eq, Show, Clone)
+pub enum SendFailure {
+    RecipientRefused
+    MessageTooLarge
+    SignInNeeded
+    SenderNotAllowed
+    RateLimited { retry_after: Option<u64> }
+    /// The server's own words, made safe to show (`safe_text`, at most 160 characters).
+    ServerSaidNo { code: Option<u16>, text: str }
+    /// The organisation turned SMTP submission off for this mailbox (Exchange 535 5.7.139).
+    SubmissionDisabled
+}
+
+/// The one failure type every engine in this package fails with.
+@derive(Eq, Show, Clone)
+pub enum ProviderError {
+    /// The provider refused a submission; nothing was sent.
+    SendRejected { failure: SendFailure }
+    Provider { failure: ProviderFailure }
+    /// The provider or this engine cannot do the operation.
+    Unsupported
+    /// Durable progress no longer means what it did (UIDVALIDITY changed, history expired, a page
+    /// token was refused): discard it and start over.
+    InvalidCheckpoint
+    /// The addressed message or mailbox is not there.
+    Gone
+    /// A size or count cap of this package was exceeded.
+    Limit
+    /// The connection ended; nothing ambiguous was in flight.
+    Offline
+    /// The provider wants a new sign-in.
+    Authorization
+    /// The peer did not speak the protocol.
+    Protocol
+    /// The server said no (or "not now") to a command.
+    Refused
+    /// Verified TLS was required and is unavailable.
+    Tls
+    Throttled
+    RetryAfter { seconds: u64 }
+    /// A write may or may not have happened: never repeat it blindly.
+    Uncertain
+    /// The request never left: it may be asked again.
+    NotSent
+}
+
+/// One observed fact about a provider's mailbox, keyed by provider-scoped keys. IMAP keys are
+/// "<mailbox key>:<UIDVALIDITY>:<UID>" (`imap_key`); Gmail keys are the API's message IDs.
+@derive(Eq, Show, Clone)
+pub enum Change {
+    /// The message exists at the provider. `thread` is the provider's conversation ID, "" when it
+    /// names none. Read its raw bytes (`ImapRead`, `GmailCall.Raw`) when the caller lacks them.
+    Present { key: str, thread: str }
+    /// Seen and flagged state as observed.
+    Flags { key: str, unread: bool, starred: bool }
+    /// The whole set of places (Gmail label IDs) the message is in, with its flags.
+    Placements { key: str, places: Vec<str>, unread: bool, starred: bool }
+    /// Something about the message changed that the provider's log did not fully name: read its
+    /// labels again (`GmailCall.Minimal`).
+    Touched { key: str }
+    /// The message is gone from this place (IMAP expunge, Gmail delete).
+    Removed { key: str }
+}
+
+/// How one page of a pull ended.
+@derive(Eq, Show, Clone)
+pub enum PageEnd {
+    /// More to read: pass `cursor` back for the next page.
+    More { cursor: str }
+    /// The pull is complete: keep `checkpoint` as the durable progress for the next pull.
+    Complete { checkpoint: str }
+}
+
+@derive(Eq, Show, Clone)
+pub struct ChangePage {
+    changes: Vec<Change>
+    end: PageEnd
+}
+
+/// A desired change to already-known messages.
+@derive(Eq, Show, Clone)
+pub enum Mutation {
+    SetRead { on: bool }
+    SetStar { on: bool }
+    /// Gmail: add a label by ID. IMAP: unsupported.
+    AddLabel { label: str }
+    /// Gmail: remove a label by ID. IMAP: unsupported.
+    RemoveLabel { label: str }
+    /// Gmail: remove INBOX. IMAP: use `Move` to the archive mailbox.
+    Archive
+    /// Gmail: messages.trash. IMAP: use `Move` to the trash mailbox.
+    Trash
+    /// Gmail: messages.untrash. IMAP: use `Move`.
+    Restore
+    /// IMAP: UID MOVE to the named mailbox. Gmail: unsupported (labels are not folders).
+    Move { to: str }
+}
+
+/// What became of one target of a mutation.
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Changed
+    /// Already so.
+    Unchanged
+    Conflict
+    /// Not there now.
+    Gone
+    Denied
+    /// The write may or may not have happened.
+    Uncertain
+    /// Copied, but the server did not confirm the new identity; the original was left alone.
+    CopiedUnconfirmed
+}
+
+@derive(Eq, Show, Clone)
+pub struct TargetResult {
+    key: str
+    outcome: Outcome
+    /// The message's new key after a move, when the provider said it.
+    replacement: Option<str> = .None
+}
+
+/// The SMTP envelope (or its Gmail equivalent), separate from the message's own header fields:
+/// the reverse-path and every forward-path as bare addresses ("user@example.com").
+@derive(Eq, Show, Clone)
+pub struct Envelope {
+    from: str
+    to: Vec<str>
+}
+
+/// What became of a submission.
+@derive(Eq, Show, Clone)
+pub enum Delivery {
+    /// The provider took the message. `remote` and `thread` are its IDs for the message and its
+    /// conversation when it gives them (Gmail), "" otherwise (SMTP).
+    Accepted { remote: str, thread: str }
+    /// Some of the message may have left and no final answer was read. Never resend blindly:
+    /// look for the message at the provider first.
+    Uncertain
+    /// The provider refused it. Nothing was sent; the person must fix something.
+    Rejected { failure: SendFailure }
+    /// Nothing was sent and nothing must be fixed: it may go again later.
+    NotSent { fault: ProviderError }
+}
+
+/// What became of a send that failed with `e`. `begun`: some of the message may have left.
+pub fn undelivered(e: ProviderError, begun: bool) -> Delivery {
+    match e {
+        .SendRejected(f) => match f {
+            .RateLimited { retry_after } => .NotSent(ProviderError.SendRejected(SendFailure.RateLimited { retry_after })),
+            other => .Rejected(other.clone()),
+        },
+        .Authorization => .Rejected(SendFailure.SignInNeeded),
+        .Unsupported => .Rejected(SendFailure.SenderNotAllowed),
+        .NotSent => .NotSent(ProviderError.NotSent),
+        .Tls => .NotSent(ProviderError.Tls),
+        .Refused => .NotSent(ProviderError.Refused),
+        .Throttled => .NotSent(ProviderError.Throttled),
+        .RetryAfter(seconds) => .NotSent(ProviderError.RetryAfter(seconds)),
+        .Provider(f) => {
+            if f.kind == .RateLimited {
+                .NotSent(ProviderError.Provider(f.clone()))
+            } else if client_status(f.status) {
+                .Rejected(SendFailure.ServerSaidNo { code: f.status, text: f.reason.clone() })
+            } else if begun {
+                .Uncertain
+            } else {
+                .NotSent(ProviderError.Provider(f.clone()))
+            }
+        },
+        other => if begun { .Uncertain } else { .NotSent(other.clone()) },
+    }
+}
+
+fn client_status(status: Option<u16>) -> bool {
+    match status {
+        .Some(code) => code >= 400 && code < 500,
+        .None => false,
+    }
+}
+
+/// The provider-scoped key of one IMAP message: "<mailbox key>:<UIDVALIDITY>:<UID>".
+pub fn imap_key(mailbox_key: str, validity: u32, uid: u32) -> str {
+    let key: str = mailbox_key.clone()
+    key.push(":")
+    key.push_u64(validity.to_u64())
+    key.push(":")
+    key.push_u64(uid.to_u64())
+    key
+}

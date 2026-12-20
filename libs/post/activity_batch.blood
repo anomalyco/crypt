@@ -1,0 +1,168 @@
+/// `SubmitMailBatch`: one undoable mail action (or return to each conversation's own inbox)
+/// across up to 500 located conversation ids, with a read-only preview.
+namespace post
+
+/// Answers `MailBatchPreview` without modifying mail, revisions or operations: counts distinct
+/// existing conversations and writes up to `ACTIVITY_PREVIEW_ROWS` list rows in input order.
+/// In a space (`sc`) a conversation of an account outside it is neither counted nor shown:
+/// the run would leave it alone, and a space never shows mail that is not its members'.
+priv fn activity_bt_preview(mut db: sqlite.Db, sc: Scope, conversations: Vec<str>, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let seen: Map<str, bool> = Map.new()
+    let hits: Vec<Key> = []
+    let count: u64 = 0
+    for id in conversations {
+        if seen.contains(id) { continue }
+        seen.insert(id.clone(), true)
+        let found: Option<str> = activity_owner(mut db, id)?
+        if found is .Some(owner) {
+            if sc.spaced() && !sc.covers(owner) { continue }
+            count += 1
+            if hits.len() < ACTIVITY_PREVIEW_ROWS {
+                hits.push(Key { account: owner.clone(), id: id.clone() })
+            }
+        }
+    }
+    out.obj()
+    out.key("MailBatchPreview")
+    out.obj()
+    out.field_uint("count", count)
+    out.key("rows")
+    out.list()
+    for h in hits {
+        let row_opt: Option<q_SummaryData> = activity_hit_row(mut db, h.account, h.id)?
+        if row_opt is .Some(row) {
+            q_write_summary_data(row, mut out)
+        }
+    }
+    out.end_list()
+    out.end_obj()
+    out.end_obj()
+}
+
+/// Plans one distinct conversation for a real batch run, appending any per-message diffs onto
+/// `changes` and recording the conversation in `touched` when it changes.
+priv fn activity_bt_plan_one(mut db: sqlite.Db, id: str, sc: Scope, cmd_act: Option<ch_Action>, cmd_dest: Option<ch_DestBox>, mut changes: Vec<ch_Change>, mut touched: Vec<Key>) -> activity_Outcome needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let found: Option<str> = activity_owner(mut db, id)?
+    let .Some(owner) = found else { return .NotFound }
+    if !sc.covers(owner) {
+        return .Unchanged
+    }
+    let rights = transfer_rights(mut db, owner)?
+    if rights.remote && !rights.write {
+        return .Failed { fault: Fault { kind: .ReadOnly } }
+    }
+    if cmd_act is .Some(act) {
+        if cmd_dest is .Some(d) {
+            if d.account != owner {
+                return .Failed { fault: refusal("Permission", "actionUnavailable") }
+            }
+        }
+        let (refused, changed) = ch_plan_thread(mut db, owner, id, sc, act, cmd_dest, mut changes)?
+        if refused is .Some(reason) {
+            return .Failed { fault: bad_request(reason) }
+        }
+        if changed {
+            touched.push(Key { account: owner.clone(), id: id.clone() })
+            return .Done
+        }
+        return .Unchanged
+    }
+    let inbox_opt: Option<str> = activity_inbox(mut db, owner)?
+    let .Some(inbox_id) = inbox_opt else { return .NoInbox }
+    let move_act: ch_Action = ch_Action { kind: .Move, verb: "move", dest: inbox_id.clone() }
+    let move_dest: Option<ch_DestBox> = .Some(ch_DestBox { account: owner.clone(), role: "inbox" })
+    let (refused, changed) = ch_plan_thread(mut db, owner, id, sc, move_act, move_dest, mut changes)?
+    if refused is .Some(reason) {
+        return .Failed { fault: bad_request(reason) }
+    }
+    if changed {
+        touched.push(Key { account: owner.clone(), id: id.clone() })
+        return .Done
+    }
+    .Unchanged
+}
+
+/// Destination recorded on the `ops` row for a return-to-inbox batch: the single inbox id when
+/// every changed conversation belongs to one account, or `"@inboxes"` across several accounts.
+priv fn activity_bt_return_dest(mut db: sqlite.Db, touched: Vec<Key>) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let first_account: str = touched[0].account.clone()
+    for k in touched {
+        if k.account != first_account {
+            return "@inboxes"
+        }
+    }
+    let inbox_opt: Option<str> = activity_inbox(mut db, first_account)?
+    if inbox_opt is .Some(inbox_id) {
+        return inbox_id.clone()
+    }
+    mailbox_id(first_account, "inbox")
+}
+
+/// `SubmitMailBatch`: validates the request, answers a read-only `MailBatchPreview` when
+/// `preview` is true, or plans and commits all changed conversations under one undoable op.
+pub fn activity_submit_mail_batch(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !(args is .Object { .. }) { fail invalid() }
+    let preview: bool = flag(args, "preview")?
+    let scope_id: str = want_text(args, "scope")?
+    let conversations: Vec<str> = want_texts(args, "conversations")?
+    if conversations.len() == 0 || conversations.len() > ACTIVITY_BATCH_MAX {
+        fail invalid()
+    }
+    let raw_act: std.json.Value = field(args, "action")
+    let cmd_act: Option<ch_Action> = if is_null(raw_act) {
+        .None
+    } else {
+        .Some(ch_parse_action(raw_act)?)
+    }
+    let sc: Scope = scope_of(mut db, scope_id)?
+    let cmd_dest: Option<ch_DestBox> = if cmd_act is .Some(a) {
+        ch_check_dest(mut db, a)?
+    } else {
+        .None
+    }
+    if preview {
+        activity_bt_preview(mut db, sc, conversations, mut out)?
+        return
+    }
+    let first_slot: Map<str, u64> = Map.new()
+    let outcomes: Vec<activity_Outcome> = []
+    let slot: Vec<u64> = []
+    let repeat: Vec<bool> = []
+    let changes: Vec<ch_Change> = []
+    let touched: Vec<Key> = []
+    for id in conversations {
+        let existing: Option<u64> = first_slot.lookup(id)
+        if existing is .Some(idx) {
+            slot.push(idx)
+            repeat.push(true)
+            continue
+        }
+        let idx: u64 = outcomes.len()
+        first_slot.insert(id.clone(), idx)
+        slot.push(idx)
+        repeat.push(false)
+        let outcome: activity_Outcome = activity_bt_plan_one(mut db, id, sc, cmd_act, cmd_dest, mut changes, mut touched)?
+        outcomes.push(outcome)
+    }
+    let op: i64 = 0
+    if touched.len() > 0 {
+        if cmd_act is .Some(a) {
+            op = activity_commit(mut db, a.verb, a.dest, scope_id, changes, touched, now_ms)?
+        } else {
+            let dest: str = activity_bt_return_dest(mut db, touched)?
+            op = activity_commit(mut db, "move", dest, scope_id, changes, touched, now_ms)?
+        }
+    }
+    out.obj()
+    out.key("MailBatch")
+    out.list()
+    for p in 0..slot.len() {
+        if repeat[p] && outcomes[slot[p]] is .Done {
+            out.text("Unchanged")
+        } else {
+            activity_write_outcome(outcomes[slot[p]], op, mut out)
+        }
+    }
+    out.end_list()
+    out.end_obj()
+}

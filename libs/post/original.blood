@@ -1,0 +1,93 @@
+namespace post
+
+/// Preserve the wire image independently of decoded bodies. A cascade from
+/// the message row gives it exactly the lifetime of this copy of the mail.
+pub fn init_originals(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec("CREATE TABLE IF NOT EXISTS message_source (
+        rid INTEGER PRIMARY KEY REFERENCES messages(rid) ON DELETE CASCADE,
+        raw BLOB NOT NULL)")?
+}
+
+/// The original is a virtual part. The UI can request it by opaque id only
+/// when this exact entry still belongs to the named account and thread.
+pub fn original_part(mut db: sqlite.Db, key: Key, message: str) -> dr_Copy
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let st = db.prepare("SELECT length(s.raw),s.raw FROM message_source s JOIN messages m ON m.rid=s.rid
+        WHERE m.account=?1 AND m.thread=?2 AND m.id=?3")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Text(key.account.clone()), .Text(key.id.clone()), .Text(message.clone())])?
+    if !st.step()? { fail stale() }
+    if st.int(0)? > 67_108_864 { fail over_limit("attachmentTooLarge") }
+    dr_Copy { name: "Original.eml", mime: "message/rfc822", data: st.blob(1)? }
+}
+
+pub fn retain_source(mut db: sqlite.Db, account: str, id: str, data: [u8])
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("INSERT INTO message_source(rid, raw) SELECT rid, ?3 FROM messages
+        WHERE account = ?1 AND id = ?2 ON CONFLICT(rid) DO NOTHING")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    st.bind_text(2, id)?
+    st.bind_blob(3, data)?
+    let _ = st.step()?
+    detail_retain_head(mut db, account, id, data)?
+}
+
+/// An import is one write. A duplicate Message-ID never supplants either
+/// an existing message or its original bytes.
+pub fn import_original(mut db: sqlite.Db, mail: in_Mail, data: [u8], mid: str, refs: Vec<str>, now_ms: u64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    require_store(mut db)?
+    if mail.account != "local" || mail.id == "" || mail.thread == "" || data.len == 0 { fail invalid() }
+    db.exec("BEGIN IMMEDIATE")?
+    errdefer rollback_quiet(mut db)
+    let _ = ensure_account(mut db, "local", "local", "local", "", "", now_ms)?
+    if in_store(mut db, mail, now_ms, true)? {
+        exec(mut db, "UPDATE messages SET mid=?3, refs=?4 WHERE account=?1 AND id=?2",
+            [.Text(mail.account.clone()), .Text(mail.id.clone()), .Text(mid.clone()), .Text(texts_json(refs))])?
+        retain_source(mut db, mail.account, mail.id, data)?
+        let before = revision(mut db)?
+        org_arrived(mut db, mail.account, mail.id, now_ms)?
+        let _ = org_settle(mut db, before, true)?
+    }
+    db.exec("COMMIT")?
+}
+
+/// Plan the whole export before touching the destination. Missing sources
+/// are not reconstructed: preserving signatures requires the original bytes.
+pub struct Source {
+    rid: i64
+    title: str
+    date: i64
+    offset: i64
+}
+
+pub fn export_sources(mut db: sqlite.Db, args: std.json.Value) -> Vec<Source>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let key = want_key(args, "key")?
+    let message = opt_text(args, "message")?
+    let st = db.prepare("SELECT m.rid, t.subject, m.date, s.rid FROM messages m
+        JOIN threads t ON t.account = m.account AND t.id = m.thread
+        LEFT JOIN message_source s ON s.rid = m.rid
+        WHERE m.account = ?1 AND m.thread = ?2 AND (?3 IS NULL OR m.id = ?3)
+        ORDER BY m.date, m.rid LIMIT 501")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Text(key.account.clone()), .Text(key.id.clone()), text_or_null(message)])?
+    let sources: Vec<Source> = []
+    while st.step()? {
+        if st.is_null(3)? { fail offline() }
+        if sources.len() == 500 { fail invalid() }
+        let date = st.int(2)?
+        sources.push(Source { rid: st.int(0)?, title: st.text(1)?, date, offset: local_offset_s(mut db, date)? })
+    }
+    if sources.len() == 0 { fail stale() }
+    sources
+}
+
+pub fn source_bytes(mut db: sqlite.Db, rid: i64) -> Vec<u8> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let st = db.prepare("SELECT raw FROM message_source WHERE rid = ?1")?
+    defer { let _ = try st.close() }
+    st.bind_int(1, rid)?
+    if !st.step()? { fail stale() }
+    st.blob(0)?
+}

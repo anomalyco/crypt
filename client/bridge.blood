@@ -1,0 +1,421 @@
+namespace crypt
+
+/// One owner per mailbox. The local sign-in and file jobs are typed and never
+/// serialized. Database handles and sockets stay on the I/O worker.
+pub enum Backend {
+    Local { path: str, demo: bool }
+    Service { endpoint: str, grant: str }
+}
+
+pub enum Work {
+    ResumeDraft { owner: str, id: str }
+    CheckIncoming
+    FolderRead { account: str, folder: str }
+    MailboxChanges { ask: ChangeRequest }
+    UploadDraft { account: str, id: str, revision: i64 }
+    Release { pick: post.DeliveryPick }
+    Reconnect
+    ImapSettings { account: str, smtp: bool }
+    SignInImap { entry: SetupEntry }
+    SignInGoogle { entry: GoogleSignIn }
+    GoogleDecision { ticket: u64, accept: bool }
+    SignInMicrosoft { entry: MicrosoftSignIn }
+    MicrosoftDecision { ticket: u64, accept: bool }
+    File { job: FileJob, draft: str, revision: Option<i64> }
+    Command { json: str }
+    /// A question or a brief for the mailbox this process keeps (local_answers.blood). Typed,
+    /// as the other local jobs are: only the local store's loop runs it, and a service's
+    /// loop refuses it unsent, so it is never written to a link.
+    LocalAnswer { json: str }
+    /// A window's request about its own sign-in apps (signin_apps.blood): read the list,
+    /// rename one, take an unused one off it. Typed, as the other local jobs are: only the
+    /// local store's loop runs it, a service's loop refuses it unsent, and no command line,
+    /// link or tool can write one.
+    SignInApps { ask: SignInAppsAsk }
+    Import { path: str }
+    /// The Thunderbird filter file the person chose for an import (rulebook_import.blood),
+    /// read as data by whichever loop runs here (rulebook_thunderbird.blood). Typed, and
+    /// answered on this computer: neither its path nor its text is ever written to a link.
+    Filters { path: str }
+}
+
+pub enum MailEvent {
+    WarmImages { plans: Vec<PhotoPlan> }
+    WakeAt { at: u64 }
+    Ready
+    Sessions { online: bool, authorized: Vec<str>, incoming: Vec<str>, writable: Vec<str>, signed: Vec<str>, blocked: Vec<str> }
+    Answer { result: str }
+    Notice { frame: str }
+    GoogleVisit { ticket: u64, url: str }
+    GoogleConfirm { ticket: u64 }
+    MicrosoftVisit { ticket: u64, url: str }
+    MicrosoftConfirm { ticket: u64 }
+    Expired { account: str }
+    Stopped { fault: str }
+}
+
+/// Unlike WindowHost, the host's posted-event queue can be used off the UI thread.
+pub shareable extern service MailWake {
+    fn post(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+}
+
+pub fn backend(l: Launch) -> Option<Backend> needs { std.sys.Env, std.sys.Fs } {
+    if l.service {
+        let found = discover_service(l.profile)?
+        return .Some(.Service { endpoint: found.endpoint, grant: found.grant })
+    }
+    let path = store_path(l)?
+    .Some(.Local { path, demo: l.demo })
+}
+
+fn emit_mail(tx: std.sync.Sink<MailEvent>, host: u64, move event: MailEvent) -> bool needs { MailWake } {
+    if tx.send(move event) is .Err(_) { return false }
+    if host != 0 {
+        let _ = MailWake.post(host, ui.EV_TICK.to_u64(), 0, 0, 0)
+    }
+    true
+}
+
+pub fn local_command(mut db: sqlite.Db, cmd: str) -> str needs { sqlite.SqliteSys, std.sys.Time } {
+    try { post.run(mut db, cmd, wall_ms())? } catch {
+        sqlite.SqliteError { kind, .. } => match kind {
+            .Busy | .BusySnapshot | .Locked => "{\"err\":\"Busy\"}"
+            _ => "{\"err\":\"Storage\"}"
+        }
+    }
+}
+
+/// A question or a brief, answered by this process's own store and by nothing else: no
+/// session, no provider, no file, no link. What is not exactly one of the two read-only
+/// commands (local_answers_wire.blood `la_guard`) is refused unrun.
+fn local_answer(mut db: sqlite.Db, json: str) -> str needs { sqlite.SqliteSys, std.sys.Time } {
+    if !la_guard(json) { return "{\"err\":\"Invalid\"}" }
+    local_command(mut db, json)
+}
+
+/// The SQLite owner does all housekeeping, including catch-up after a sleep.
+/// Each owner remembers one inbox boundary. An idle window or service
+/// wakes for that instant. Recompute only when mail or the clock changed.
+struct InboxAge {
+    checked: u64 = 0
+    expires: u64 = 0
+    revision: u64 = 0
+}
+
+fn advance_age(mut db: sqlite.Db, mut age: InboxAge, now: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let changed = age.expires != 0 && age.expires <= now
+    if now < age.checked {
+        let next = post.inbox_expiry(mut db, now)?
+        changed = next != 0 && next <= age.checked
+    }
+    if changed {
+        // Existing page and selection revisions no longer name this view.
+        let _ = post.bump(mut db)?
+    }
+    age.checked = now
+}
+
+/// Keep the cached deadline in the event loop: an idle client doesn't have to
+/// wake the database. A code reaches expiry after fifteen minutes.
+fn advance_mail(mut db: sqlite.Db, mut age: InboxAge, due: u64) needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError } {
+    let now = wall_ms()
+    advance_age(mut db, mut age, now)?
+    if due == 0 || due > now { return }
+    if post.next_wake(mut db)? is .Some(at) && at <= now {
+        let _ = post.run(mut db, "\"LaterNow\"", now)?
+    }
+    if post.detail_setting(mut db, post.DETAIL_AUTO_SIGNIN)? {
+        let _ = post.run(mut db, "\"SweepExpiredSignin\"", now)?
+    }
+}
+
+fn next_mail(mut db: sqlite.Db, mut age: InboxAge) -> u64 needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError } {
+    let now = wall_ms()
+    let at = post.next_wake(mut db)? ?? 0
+    let revision = post.revision(mut db)?
+    if age.revision != revision || age.checked == 0 {
+        age.expires = post.inbox_expiry(mut db, age.checked)?
+        age.revision = revision
+    }
+    if age.expires != 0 && (at == 0 || age.expires < at) { at = age.expires }
+    if post.detail_setting(mut db, post.DETAIL_AUTO_SIGNIN)? {
+        let minute = (now / 60_000 + 1) * 60_000
+        if at == 0 || at > minute { at = minute }
+    }
+    // An item which couldn't run should not keep the worker spinning.
+    if at != 0 && at <= now { now + 1000 } else { at }
+}
+
+/// An online Google or Microsoft grant is for this session only. Drop it before
+/// the worker can start another action. Check elapsed time and calendar time:
+/// sleep and a clock change must not give a grant a second lifetime.
+fn expire_sign_ins(mut db: sqlite.Db, profile_dir: str, mut logins: Vec<SignIn>, tx: std.sync.Sink<MailEvent>, host: u64) -> bool
+    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock, std.sys.Time, MailWake } fails { sqlite.SqliteError } {
+    let now = wall_ms()
+    let ticks = std.sys.Clock.now()
+    let offline = post.path_state(mut db)?.path == "Offline"
+    let i: u64 = 0
+    while i < logins.len() {
+        if logins[i].window_ticket != 0 && logins[i].oauth && !offline && profile_dir != "" &&
+            (logins[i].secret == "" || (logins[i].expires_ms != 0 && logins[i].expires_ms <= now + KC_REFRESH_WINDOW_MS)) {
+            let _ = kc_ensure_fresh(mut db, profile_dir, mut logins[i], false)
+        }
+        if logins[i].window_ticket == 0 || logins[i].expires_ms == 0 ||
+            (now < logins[i].expires_ms && (logins[i].expires_ns == 0 || ticks < logins[i].expires_ns)) ||
+            (offline && logins[i].oauth) {
+            i += 1
+            continue
+        }
+        let account = logins[i].account.clone()
+        let _ = try logins.remove(i)
+        try {
+            post.transfer_options(mut db, account, false, false)?
+        } catch {
+            post.Fault { .. } => ()
+            _ => ?
+        }
+        post.sync_outcome(mut db, account, "SignIn", now)?
+        if !emit_mail(tx, host, .Expired { account }) { return false }
+    }
+    true
+}
+
+fn sign_in_wake(sessions: Vec<SignIn>, next: u64) -> u64 {
+    let at = next
+    for login in sessions {
+        if login.expires_ms != 0 && (at == 0 || login.expires_ms < at) { at = login.expires_ms }
+    }
+    at
+}
+
+priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initial: Vec<SignIn>, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64)
+    needs { NativeKeychain, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Time, std.sys.Fs, MailWake, std.sys.Net, std.sys.Poll, std.sys.Random } fails { sqlite.SqliteError } {
+    let db = sqlite.Db.open(path, .ReadWrite { create: true })?
+    defer { sqlite.Db.close(move db) ?? () }
+    post.init(mut db)?
+    let profile_dir = if demo { "" } else { kc_profile_dir(path) }
+    if !demo { kc_meta_init(mut db)? }
+    recover_work(mut db)?
+    let logins = initial.clone()
+    let pending: Vec<PreparedImap> = []
+    let book = ClientBook {}
+    let compat_state = ApiCompat {}
+    if demo { post.demo(mut db, wall_ms())? }
+    let blocked: Vec<str> = if auto_online && !demo && logins.len() == 0 {
+        autosync_load_sessions(mut db, mut logins, profile_dir, demo)?
+    } else { [] }
+    let sched = autosync_start(path, wall_ms())
+    let age = InboxAge {}
+    advance_mail(mut db, mut age, 1)?
+    let images = host != 0 && !demo && !setup
+    let seen = if images { post.image_cursor(mut db) ?? -1 } else { -1i64 }
+    let due = autosync_next_wake(mut db, logins, sched, next_mail(mut db, mut age)?)?
+    if !emit_mail(tx, host, .Ready) { return }
+    if host != 0 && (logins.len() > 0 || blocked.len() > 0) && auto_online {
+        if !emit_mail(tx, host, autosync_sessions_event(logins, blocked)) { return }
+    }
+    if host != 0 && due != 0 {
+        let _ = emit_mail(tx, host, .WakeAt { at: sign_in_wake(logins, due) })
+    }
+    loop {
+        let work = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
+        advance_mail(mut db, mut age, due)?
+        if !expire_sign_ins(mut db, profile_dir, mut logins, tx, host)? { return }
+        let online_now = post.path_state(mut db)?.path != "Offline"
+        let result = match move work {
+            .Reconnect => continue
+            .ResumeDraft { owner, id } => place_draft(mut db, owner, id)
+            .CheckIncoming => {
+                if demo { "{\"ok\":\"Idle\",\"next\":0}" }
+                else {
+                    sched.enabled = true
+                    autosync_turn_json(autosync_tick(mut db, mut logins, mut sched, profile_dir, wall_ms())?)
+                }
+            }
+            .FolderRead { account, folder } => if demo { "{\"err\":\"Invalid\"}" } else {
+                let answer = read_folder(mut db, logins, account, folder)
+                if online_now && profile_dir != "" && kc_is_auth_error(answer) &&
+                    kc_refresh_account(mut db, profile_dir, mut logins, account, true) {
+                    read_folder(mut db, logins, account, folder)
+                } else { answer }
+            }
+            .UploadDraft { account, id, revision } => if demo { "{\"err\":\"Invalid\"}" } else {
+                if online_now && profile_dir != "" { let _ = kc_refresh_account(mut db, profile_dir, mut logins, account, false) }
+                upload_draft(mut db, logins, account, id, revision)
+            }
+            .MailboxChanges { ask } => if demo { "{\"err\":\"Invalid\"}" } else {
+                if online_now && profile_dir != "" && ask.choice != ChangeChoice.SignOut && ask.choice != ChangeChoice.Review {
+                    let _ = kc_refresh_account(mut db, profile_dir, mut logins, ask.account, false)
+                }
+                let answer = local_changes(mut db, mut logins, ask)
+                kc_on_changes_done(mut db, profile_dir, logins, ask, answer)
+                answer
+            }
+            .Release { pick } => if demo { "{\"err\":\"Invalid\"}" } else {
+                if online_now && profile_dir != "" { let _ = kc_refresh_account(mut db, profile_dir, mut logins, pick.account, false) }
+                send_picked(mut db, logins, pick)
+            }
+            .File { job, draft, revision } => local_file(mut db, job, draft, revision)
+            .Command { json } => {
+                // Only --setup-stdio manages the book. A window's worker lists what its sign-ins used.
+                let booked = if !demo && (setup || host != 0) { book_command(mut db, mut book, logins, setup, json) } else { Option<str>.None }
+                let prepared = if booked is .None && setup && !demo { setup_stdio(mut db, mut logins, mut pending, json) } else { Option<str>.None }
+                let prev_len = logins.len()
+                let compat = if booked is .None && prepared is .None {
+                    api_compat_command(mut db, mut logins, mut sched, mut compat_state, profile_dir, demo, json)
+                } else { Option<str>.None }
+                if compat is .Some(_) && host != 0 && logins.len() != prev_len {
+                    let _ = emit_mail(tx, host, autosync_sessions_event(logins, []))
+                }
+                if booked is .None && prepared is .None && compat is .None { autosync_note_command(mut sched, json) }
+                let answer = if booked is .Some(v) { v.clone() }
+                    else if prepared is .Some(v) { v.clone() }
+                    else if compat is .Some(v) { v.clone() }
+                    else {
+                        let first = connected_request(mut db, mut logins, json) ?? local_request(mut db, json)
+                        if !demo && online_now && profile_dir != "" && kc_is_auth_error(first) &&
+                            kc_command_is_read(json) && kc_refresh_any_oauth(mut db, profile_dir, mut logins) {
+                            connected_request(mut db, mut logins, json) ?? first.clone()
+                        } else { first }
+                    }
+                kc_on_command_done(mut db, profile_dir, json, answer)
+                answer
+            }
+            .LocalAnswer { json } => local_answer(mut db, json)
+            // Only a window's own worker has sign-in apps to list or change: never the demo's,
+            // a capture's or --setup-stdio's, whose book answers its own commands above.
+            .SignInApps { ask } => signin_apps_work(mut db, mut book, logins, !demo && !setup && host != 0, ask)
+            .ImapSettings { account, smtp } => if demo { "{\"err\":\"Invalid\"}" } else { setup_recall(mut db, account, smtp) }
+            .SignInGoogle { entry } => {
+                let mark = book_mark_google(entry)
+                compat_state.active_google = entry.ticket
+                let answer = google_connect(mut db, mut logins, move entry, profile_dir, demo, rx, tx, host)
+                compat_state.active_google = 0
+                book.signed_in(logins, mark, answer)
+                answer
+            }
+            .GoogleDecision { .. } => continue
+            .SignInMicrosoft { entry } => {
+                let mark = book_mark_microsoft(entry)
+                let answer = microsoft_connect(mut db, mut logins, move entry, profile_dir, demo, rx, tx, host)
+                book.signed_in(logins, mark, answer)
+                answer
+            }
+            .MicrosoftDecision { .. } => continue
+            .SignInImap { entry } => setup_connect(mut db, mut logins, profile_dir, demo, move entry)
+            .Import { path } => import_file(mut db, path)
+            .Filters { path } => rule_filters_file(path)
+        }
+        due = autosync_next_wake(mut db, logins, sched, next_mail(mut db, mut age)?)?
+        if host != 0 && tx.send(.WakeAt { at: sign_in_wake(logins, due) }) is .Err(_) { break }
+        if !emit_mail(tx, host, .Answer { result }) { break }
+        if images { photo_arrivals(mut db, mut seen, tx, host) }
+    }
+}
+
+/// Only one command is in flight. Do not replay it after a lost reply: the
+/// engine may already have committed it. Keep forwarding notices while waiting.
+priv fn remote_answer(mut link: relay.Link, cmd: str, rx: std.sync.Channel<Work>,
+                      tx: std.sync.Sink<MailEvent>, host: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, MailWake } fails { ws.WsError } {
+    let submitted = relay.submit(mut link, cmd)?
+    let id = match move submitted {
+        .Ok(n) => n
+        .Err(refused) => return refused.clone()
+    }
+    let started = std.sys.Clock.now()
+    loop {
+        if rx.is_closed() || std.sys.Clock.now() - started > 120_000_000_000 { fail .Timeout }
+        let .Some(frame) = relay.poll(mut link, 40)? else { continue }
+        if relay.result_for(frame, id) is .Some(answer) { return answer.clone() }
+        if host != 0 && !emit_mail(tx, host, .Notice { frame: frame.clone() }) { fail .Timeout }
+    }
+}
+
+priv fn service_loop(endpoint: str, grant: str, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Dns, std.sys.Fs, MailWake }
+    fails { ws.WsError } {
+    let link = relay.connect(endpoint, grant)?
+    defer relay.close(move link)
+    if !emit_mail(tx, host, .Ready) { return }
+    loop {
+        match rx.try_recv() {
+            .Ok(.Reconnect) => continue
+            .Ok(.File { job, draft, revision }) => {
+                let result = if file_command(job, draft, revision) is .Some(cmd) {
+                    let first = remote_answer(mut link, cmd, rx, tx, host)?
+                    if cache_save_command(job, first) is .Some(save) {
+                        file_result(job, remote_answer(mut link, save, rx, tx, host)?, true)
+                    } else { file_result(job, move first, false) }
+                } else { "{\"err\":\"Invalid\"}" }
+                if !emit_mail(tx, host, .Answer { result }) { break }
+            }
+            .Ok(.LocalAnswer { .. }) | .Ok(.SignInApps { .. }) | .Ok(.ResumeDraft { .. }) | .Ok(.CheckIncoming) | .Ok(.FolderRead { .. }) | .Ok(.MailboxChanges { .. }) | .Ok(.UploadDraft { .. }) | .Ok(.Release { .. }) | .Ok(.ImapSettings { .. }) | .Ok(.SignInMicrosoft { .. }) | .Ok(.MicrosoftDecision { .. }) | .Ok(.SignInGoogle { .. }) | .Ok(.GoogleDecision { .. }) | .Ok(.SignInImap { .. }) | .Ok(.Import { .. }) => {
+                if !emit_mail(tx, host, .Answer { result: "{\"err\":\"Invalid\"}" }) { break }
+            }
+            .Ok(.Command { json: cmd }) => {
+                let result = remote_answer(mut link, cmd, rx, tx, host)?
+                if !emit_mail(tx, host, .Answer { result }) { break }
+            }
+            // Read here, by this process: the service is asked nothing and sent nothing.
+            .Ok(.Filters { path }) => {
+                if !emit_mail(tx, host, .Answer { result: rule_filters_file(path) }) { break }
+            }
+            .Err(.Closed) => break
+            .Err(.Empty) => {
+                if relay.poll(mut link, 12)? is .Some(frame) && host != 0 {
+                    if !emit_mail(tx, host, .Notice { frame: frame.clone() }) { break }
+                }
+            }
+        }
+    }
+}
+
+/// An existing store served to MCP is a snapshot of local mail. Opening it
+/// must not run migrations, recover queued work, or advance scheduled mail.
+/// SQLite enforces the same read-only boundary as the bridge's tool list.
+priv fn read_mail(path: str, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>)
+    needs { sqlite.SqliteSys, std.sys.Time, MailWake } fails { sqlite.SqliteError } {
+    let db = sqlite.Db.open_readonly(path)?
+    defer { sqlite.Db.close(move db) ?? () }
+    post.require_current(mut db)?
+    // Directory reads this connection’s TEMP-only network policy.
+    post.init_path(mut db)?
+    if !emit_mail(tx, 0, .Ready) { return }
+    loop {
+        let work = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
+        let .Command { json } = move work else { break }
+        let result = local_command(mut db, json)
+        if !emit_mail(tx, 0, .Answer { result }) { break }
+    }
+}
+
+pub fn serve_mail(b: Backend, logins: Vec<SignIn>, auto_online: bool, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64, mode: RunMode, read_only: bool)
+    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Dns, MailWake } {
+    defer tx.close()
+    defer rx.close()
+    match b {
+        .Local { path, demo } => try {
+            if read_only && path != ":memory:" { read_mail(path, rx, tx)? }
+            else { local_loop(path, demo, mode is .SetupStdio, auto_online, logins, rx, tx, host)? }
+        } catch {
+            sqlite.SqliteError { .. } => { let _ = emit_mail(tx, host, .Stopped { fault: "Storage" }) }
+        }
+        .Service { endpoint, grant } => loop {
+            let fault = try {
+                service_loop(endpoint, grant, rx, tx, host)?
+                break
+            } catch {
+                ws.WsError.Handshake { status: 401, .. } | ws.WsError.Handshake { status: 403, .. } => "AuthRequired"
+                _ => "Offline"
+            }
+            if !emit_mail(tx, host, .Stopped { fault: fault.clone() }) || host == 0 || fault != "Offline" { break }
+            // Old queued work is failed by the host. Wait for an explicit new
+            // attempt, never treating that old work as a reason to replay.
+            loop {
+                let w = try { rx.recv()? } catch { std.sync.ChannelClosed {} => return }
+                if w is .Reconnect { break }
+            }
+        }
+    }
+}

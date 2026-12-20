@@ -1,0 +1,219 @@
+/// The command menu's side of a delivery test (docs/style.md, Command menu): its one command
+/// among the menu's own, its three steps (who sends it, who receives it, the question), and a
+/// test's own menu in the outbox. The steps are drawn as the outbox's menus are:
+/// outgoing_menu.blood hands over here for their rows, their banner and their one quiet line
+/// while one of them is up, and for a test's actions, banner and standing in the outbox.
+/// A row offers only what can be asked now and says what Return will do; the question's
+/// first row, where the cursor starts, queues nothing.
+namespace crypt
+
+/// What a test is, said over its first step.
+const CDM_WHAT: str = "One message between your accounts, to prove that mail arrives."
+/// Who can receive one, said over its second step.
+const CDM_WHERE: str = "To another of your accounts, or back to the one that sends it."
+
+/// An account as a row names it: its name, or its address when it has none.
+fn cdm_label(a: Account) -> str {
+    if a.name == "" { a.address.clone() } else { a.name.clone() }
+}
+
+// The command.
+
+/// "Test delivery…" among the menu's own commands (`pal_commands`): only in a window that
+/// makes tests, while no message is being written, and while some account can send one.
+pub fn cd_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if !cd_window(s) || s.draft.open { return }
+    let any = false
+    for a in s.dir.accounts {
+        if cd_may_send(s, a) { any = true }
+    }
+    if !any { return }
+    pal_offer(mut table, mut hits, query, "Test delivery…", "Between your accounts", "", "send check verify mail arrives smtp proof",
+        Act.Check { step: CheckStep.Open })
+}
+
+/// What the menu's field says while nothing is typed (`outbox_hint`).
+pub fn cd_hint(mode: PaletteMode) -> str {
+    match mode {
+        .CheckFrom => "Send the test from"
+        .CheckTo => "Deliver it to"
+        .CheckSure => "Queue this test?"
+        _ => ""
+    }
+}
+
+// The rows.
+
+/// The rows of a test's three steps (`outbox_refresh`).
+pub fn cd_menu(s: Shell, query: str, mut rows: Vec<PaletteItem>) {
+    match s.palette.mode {
+        .CheckFrom => cdm_senders(s, query, mut rows)
+        .CheckTo => cdm_receivers(s, query, mut rows)
+        .CheckSure => cdm_sure(s, mut rows)
+        _ => ()
+    }
+}
+
+/// Who can send the test: one row an account this run's own sign-in may send from, with the
+/// address the test goes out from where the row's own words are not that address.
+fn cdm_senders(s: Shell, query: str, mut rows: Vec<PaletteItem>) {
+    let table: Vec<PaletteItem> = []
+    let hits: Vec<PalHit> = []
+    for a in s.dir.accounts {
+        if !cd_may_send(s, a) { continue }
+        let label = cdm_label(a)
+        let sender = cd_sender(a)
+        let detail = if sender.eq_ignore_ascii_case(label) { "" } else { "From ${sender}" }
+        pal_offer(mut table, mut hits, query, label, detail, "", "${a.address} send",
+            Act.Check { step: CheckStep.From { account: a.id.clone() } })
+    }
+    om_ranked(query, table, mut hits, mut rows)
+}
+
+/// Who can receive it: the person's own provider accounts, the sending one among them. Each
+/// row says the address the test goes to.
+fn cdm_receivers(s: Shell, query: str, mut rows: Vec<PaletteItem>) {
+    let .Some(f) = cd_account(s, s.check.from) else { return }
+    if !cd_may_send(s, s.dir.accounts[f]) { return }
+    let table: Vec<PaletteItem> = []
+    let hits: Vec<PalHit> = []
+    for a in s.dir.accounts {
+        if !cd_may_receive(s.dir.accounts[f], a) { continue }
+        let label = cdm_label(a)
+        let detail = if a.address.eq_ignore_ascii_case(label) { "" } else { "To ${a.address}" }
+        let same = if a.id == s.check.from { "Same account" } else { "" }
+        let also = if a.id == s.check.from { "${a.address} same account itself self" } else { a.address.clone() }
+        pal_offer(mut table, mut hits, query, label, detail, same, also,
+            Act.Check { step: CheckStep.To { account: a.id.clone() } })
+    }
+    om_ranked(query, table, mut hits, mut rows)
+}
+
+/// The question before a test is queued. Not queueing is first and always there; queueing
+/// only while the pair the question shows can still be tested. What is typed changes nothing
+/// here: only the keys move the cursor off the row that queues nothing.
+fn cdm_sure(s: Shell, mut rows: Vec<PaletteItem>) {
+    rows.push(PaletteItem { title: "Cancel", act: Act.Noop })
+    if !s.check.sure || s.check.queueing || !cd_pair(s, s.check.from, s.check.to) { return }
+    let .Some(t) = cd_account(s, s.check.to) else { return }
+    let queue = Act.Check { step: CheckStep.Queue { from: s.check.from.clone(), to: s.check.to.clone() } }
+    rows.push(PaletteItem { title: "Queue test message", detail: "To ${s.dir.accounts[t].address}", act: queue })
+}
+
+/// A test's own menu in the outbox (`om_actions`). Sending it is the outbox's own "Send this
+/// message…" and nothing else; one that may have gone is sent again only through the
+/// outbox's own question; checking it asks the store by its operation; a refused one's
+/// message can be opened to be discarded; and a held one can be taken back. False when the
+/// picked message is no test this window lists.
+pub fn cd_actions(s: Shell, query: str, mut rows: Vec<PaletteItem>) -> bool {
+    let id = s.out.pick
+    let .Some(i) = cd_test(s, id) else { return false }
+    let it = s.out.items[i]
+    let now = s.clock.now_ms
+    if cd_window(s) && !it.busy {
+        if og_can_release(s, it) {
+            om_offer(mut rows, query, "Send this message…", "Only this message", "deliver transfer",
+                OutAct.Release { id, due: it.due_ms, confirm: false })
+        }
+        if s.may_send(it.account) && og_may(it, now, OutDo.Retry) {
+            om_offer(mut rows, query, "Send again…", "It may already have gone", "retry resend", OutAct.RetryAsk { id })
+        }
+        if !it.confirmed {
+            om_offer(mut rows, query, "Check delivery", "From local copies", "confirm verify proof arrived",
+                OutAct.CheckTest { id })
+        }
+        if og_may(it, now, OutDo.OpenDraft) {
+            let how = if og_composer_free(s) { "To discard it, or to send it as ordinary mail" }
+                else { "Finish or close the message you're writing first" }
+            om_offer(mut rows, query, "Open the draft", how, "edit discard", OutAct.OpenDraft { id })
+        }
+        if og_may(it, now, OutDo.Cancel) {
+            om_offer(mut rows, query, "Cancel test", "It won't be sent, and nothing is kept in Drafts", "undo stop discard",
+                OutAct.CancelTest { id })
+        }
+    }
+    rows.push(PaletteItem { title: "Back to outbox", keys: "⌫", act: Act.Out { act: OutAct.Back } })
+    true
+}
+
+// The banner.
+
+/// Whether the banner on screen is a test's (`om_about`): over each of its three steps, and
+/// over its own menu in the outbox. A test a change is on its way for keeps the outbox's
+/// own words for that, except while its delivery is being checked.
+pub fn cd_banner(s: Shell) -> bool {
+    if cd_owns(s.palette.mode) { return true }
+    if s.palette.mode != PaletteMode.OutboxItem { return false }
+    let .Some(i) = cd_test(s, s.out.pick) else { return false }
+    if !s.out.items[i].busy { return true }
+    if cd_result(s, s.out.items[i]) is .Some(r) { return r.verdict == CheckVerdict.Asking }
+    false
+}
+
+/// The banner over the question: what is queued, from which address to which, and what for.
+/// A pair that can no longer be tested says so instead, and the question has no row that queues.
+fn cdm_question(s: Shell) -> OmAbout {
+    let gone = OmAbout { head: "Test delivery", note: CD_CHANGED, mood: Mood.Warn }
+    if !s.check.sure || !cd_pair(s, s.check.from, s.check.to) { return gone }
+    let .Some(f) = cd_account(s, s.check.from) else { return gone }
+    let .Some(t) = cd_account(s, s.check.to) else { return gone }
+    let sender = cd_sender(s.dir.accounts[f])
+    let to = s.dir.accounts[t].address.clone()
+    let whom = if sender.eq_ignore_ascii_case(to) { "itself" } else { to.clone() }
+    let proof = if f == t { "mail this account sends comes back to its Inbox" } else { "mail one account sends reaches the other" }
+    let what = "Queues “${post.SEND_CHECK_SUBJECT}” from ${sender} to ${whom}, to prove that ${proof}."
+    OmAbout { head: "Test delivery", note: "${what} Nothing is sent until you send it from the Outbox." }
+}
+
+/// What the banner says (`om_about`, while `cd_banner`): over a step, what a test is and what
+/// has been chosen; over a test's own menu, the message and how its delivery stands.
+pub fn cd_about(s: Shell) -> OmAbout {
+    if s.palette.mode == PaletteMode.CheckFrom { return OmAbout { head: "Test delivery", note: CDM_WHAT } }
+    if s.palette.mode == PaletteMode.CheckTo {
+        let tail = if cd_account(s, s.check.from) is .Some(f) { "from ${cd_sender(s.dir.accounts[f])}" } else { "" }
+        return OmAbout { head: "Test delivery", tail, note: CDM_WHERE }
+    }
+    if s.palette.mode == PaletteMode.CheckSure { return cdm_question(s) }
+    let .Some(i) = cd_test(s, s.out.pick) else { return OmAbout { note: OM_GONE } }
+    let it = s.out.items[i]
+    let tail = if it.to.len() > 0 { "to ${it.to}" } else { "" }
+    OmAbout { head: om_subject(it.subject), tail, note: cd_status_full(s, it), mood: cd_mood(s, it) }
+}
+
+/// The one quiet line in the rows' place, when a step has no row (`om_quiet`).
+pub fn cd_quiet(s: Shell) -> str {
+    if std.text.trim(s.palette.query.value).len() > 0 { return "No accounts match" }
+    if s.palette.mode == PaletteMode.CheckTo { return "No account here can receive this test." }
+    "No account here can send a test."
+}
+
+// The standing.
+
+/// How a test that went stands, in place of the ordinary "Sent" (`om_status`): in the few
+/// words its row has, or whole. "" for any other message, and for a test that has not left
+/// yet, whose standing is every waiting message's.
+pub fn cd_status(s: Shell, it: OutItem, brief: bool) -> str {
+    if it.generated || it.check_to.len() == 0 { return "" }
+    let phase = og_phase(it, s.clock.now_ms)
+    if phase != OutPhase.Gone { return "" }
+    if brief { return cd_brief(it, phase, cd_result(s, it)) }
+    cd_words(it, phase, cd_result(s, it), "")
+}
+
+/// How test `it` stands, whole: what the last check of it said while that still speaks of
+/// it, else its standing as the outbox says every message's.
+pub fn cd_status_full(s: Shell, it: OutItem) -> str {
+    let phase = og_phase(it, s.clock.now_ms)
+    let ordinary = if phase == OutPhase.Gone { "" } else { om_status(s, it, false) }
+    cd_words(it, phase, cd_result(s, it), ordinary)
+}
+
+/// The tone a test's standing is said in: what cannot be confirmed as a problem that lasts,
+/// what was refused as what did not happen, anything else as the outbox has it.
+pub fn cd_mood(s: Shell, it: OutItem) -> Mood {
+    if cd_result(s, it) is .Some(r) {
+        if r.verdict == CheckVerdict.Refused { return Mood.Bad }
+        if r.verdict == CheckVerdict.Ambiguous || r.verdict == CheckVerdict.Failed { return Mood.Warn }
+    }
+    outbox_tone(it, s.clock.now_ms)
+}

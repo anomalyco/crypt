@@ -1,0 +1,199 @@
+/// Picture permissions belong to this mailbox. “Show images” lasts for this
+/// opening of this message. A sender exception or the global setting only
+/// changes when the mail worker confirms it.
+namespace crypt
+
+@derive(Copy, Eq)
+pub enum PhotoChoice { Ask, Show, Hide }
+
+pub struct Photos {
+    local: bool = false
+    capture: bool = false
+    can_download: bool = false
+    warm: Vec<PhotoPlan> = []
+    busy: bool = false
+    route: str = "Unknown"
+    checked: u64 = 0
+    generation: u64 = 0
+    pending: bool = false
+    senders: Vec<str> = []
+    failed: bool = false
+}
+
+@derive(Clone)
+pub enum PhotoStep {
+    Retry { epoch: u64, message: str }
+    Once { epoch: u64, message: str, show: bool }
+    Always { epoch: u64, message: str, sender: str }
+    Auto { on: bool }
+    Senders
+    Forget { sender: str }
+}
+
+@derive(Clone)
+pub enum PhotoAsk {
+    Auto { on: bool }
+    List
+    Add { account: str, sender: str }
+    Remove { sender: str }
+}
+
+fn photo_command(ask: PhotoAsk) -> str {
+    match ask {
+        .Auto { on } => "{\"SetAutoImages\":${on}}"
+        .List => "\"ImageSenders\""
+        .Add { account, sender } => "{\"AllowImages\":{\"sender\":${std.json.encode(sender)},\"account\":${std.json.encode(account)}}}"
+        .Remove { sender } => "{\"ForbidImages\":${std.json.encode(sender)}}"
+    }
+}
+
+fn photo_ask(mut s: Shell, move ask: PhotoAsk) {
+    if !(ask is .List) {
+        s.photos.warm.clear()
+        s.photos.generation += 1
+        s.photos.checked = 0
+    }
+    s.photos.pending = true
+    s.photos.failed = false
+    request(mut s, .Photo { ask })
+}
+
+fn photo_answer(mut s: Shell, ask: PhotoAsk, tag: str, data: std.json.Value) -> bool {
+    if ask is .Auto { on } {
+        if tag != "Configured" { return false }
+        s.dir.auto_images = on
+    } else {
+        if tag != "ImageSenders" || !(data is .List { .. }) { return false }
+        let senders: Vec<str> = []
+        for i in 0..length(data) {
+            let sender = word(wire_at(data, i), "sender")
+            if sender != "" { senders.push(move sender) }
+        }
+        s.photos.senders = move senders
+    }
+    s.photos.pending = false
+    if !(ask is .List) {
+        // Until the fresh reader page, a superseded permission cannot
+        // authorize a new fetch, even if its old document is still visible.
+        for m in mut s.reader.messages {
+            m.images_allowed = false
+            if m.images == PhotoChoice.Show && ((ask is .Auto { on } && !on) || ask is .Remove { .. }) { m.images = .Ask }
+            m.doc_rev += 1
+        }
+        red_refresh(mut s)
+        if ask is .Add { .. } { s.say("Images allowed from this sender", .Quiet, "", .Nothing, 3500) }
+        if ask is .Remove { .. } { s.say("Sender removed", .Quiet, "", .Nothing, 3500) }
+    }
+    if s.palette.open && s.palette.mode == PaletteMode.PhotoSenders { palette_refresh(mut s) }
+    true
+}
+
+fn photo_failed(mut s: Shell) {
+    s.photos.pending = false
+    s.photos.failed = true
+    if s.palette.open && s.palette.mode == PaletteMode.PhotoSenders { palette_refresh(mut s) }
+}
+
+fn photo_guarded(m: Message) -> bool { m.images_guarded || m.impostor is .Some(_) }
+
+fn photo_enabled(m: Message) -> bool {
+    m.images == PhotoChoice.Show || (m.images == PhotoChoice.Ask && m.images_allowed && !photo_guarded(m))
+}
+
+/// A one-message exception does not follow a changed body, sender or new
+/// warning across a refresh of the reader.
+fn photo_keep(mut m: Message, old: Message) -> bool {
+    m.image_version = old.image_version
+    if old.from_address != m.from_address || old.from_name != m.from_name ||
+        old.html != m.html || photo_guarded(m) != photo_guarded(old) {
+        m.image_version += 1
+        m.doc_rev += 1
+        return false
+    }
+    m.images = old.images
+    m.image_bytes = old.image_bytes
+    true
+}
+
+fn photo_sender(m: Message) -> str {
+    if photo_guarded(m) || m.images_allowed || m.images != PhotoChoice.Show { return "" }
+    let addr = post.lower(m.from_address.trim())
+    if !letter.mailbox_valid(addr) { return "" }
+    if post.detail_image_sender(addr) is .Some(sender) && sender == addr { return sender.clone() }
+    ""
+}
+
+fn photo_target(s: Shell, epoch: u64, id: str) -> Option<u64> {
+    if !s.reader.open || s.reader.epoch != epoch || id == "" { return .None }
+    for i in 0..s.reader.messages.len() {
+        let m = s.reader.messages[i]
+        if m.id == id && pic_reads(m) && photo_present(m) { return .Some(i) }
+    }
+    .None
+}
+
+fn photo_step(mut s: Shell, step: PhotoStep) {
+    if !s.photos.local || s.photos.pending { return }
+    match step {
+        .Retry { epoch, message } => photo_retry(mut s, epoch, message)
+        .Once { epoch, message, show } => {
+            let .Some(i) = photo_target(s, epoch, message) else { return }
+            if show && (s.dir.network == "Offline" || s.photos.route == "Offline") {
+                s.say("You’re offline.", .Quiet, "", .Nothing, 3000)
+                return
+            }
+            if show && photo_limited(s) && !s.dir.download {
+                s.say("Image downloads are paused on this network.", .Quiet, "", .Nothing, 4000)
+                return
+            }
+            s.photos.generation += 1
+            // A new explicit opening may use the cache again. Ordinary
+            // retry and redraw never reset the per-opening byte limit.
+            if show && s.reader.messages[i].images == PhotoChoice.Hide { s.reader.messages[i].image_bytes = 0 }
+            s.reader.messages[i].images = if show { .Show } else { .Hide }
+            s.reader.messages[i].doc_rev += 1
+        }
+        .Always { epoch, message, sender } => {
+            let .Some(i) = photo_target(s, epoch, message) else { return }
+            if sender == "" || photo_sender(s.reader.messages[i]) != sender { return }
+            photo_ask(mut s, .Add { account: s.reader.key.account.clone(), sender: sender.clone() })
+        }
+        .Auto { on } => {
+            if s.dir.auto_images != on { photo_ask(mut s, .Auto { on }) }
+        }
+        .Senders => {
+            s.prefs_open = false
+            s.photos.senders.clear()
+            photo_ask(mut s, .List)
+            red_palette(mut s, .PhotoSenders)
+        }
+        .Forget { sender } => {
+            if s.photos.senders.contains(sender) { photo_ask(mut s, .Remove { sender: sender.clone() }) }
+        }
+    }
+}
+
+/// A transfer that returned no usable picture can be retried explicitly.
+/// Textures already shown, and the bytes used against this opening's limit,
+/// stay put. A paint or resize never retries failed downloads.
+fn photo_retryable(s: Shell, m: Message) -> bool {
+    if !photo_enabled(m) || m.image_bytes >= PHOTO_MAX_BYTES || s.pictures.epoch != s.reader.epoch { return false }
+    for pic in s.pictures.items {
+        if pic.message == m.id && pic.url != "" && !pic.cached_only && pic.state == PicState.Refused && pic.face.w == 0 { return true }
+    }
+    false
+}
+
+fn photo_retry(mut s: Shell, epoch: u64, message: str) {
+    let .Some(at) = photo_target(s, epoch, message) else { return }
+    if !photo_retryable(s, s.reader.messages[at]) { return }
+    let i = s.pictures.items.len()
+    while i > 0 {
+        i -= 1
+        let pic = s.pictures.items[i]
+        if pic.message == message && pic.url != "" && !pic.cached_only && pic.state == PicState.Refused && pic.face.w == 0 {
+            let _ = try s.pictures.items.remove(i)
+        }
+    }
+    s.reader.messages[at].doc_rev += 1
+}

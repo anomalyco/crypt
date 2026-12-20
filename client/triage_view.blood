@@ -1,0 +1,125 @@
+/// Picked rows as the list shows them: a picked row's fill, the squared corners where picked
+/// rows meet (docs/style.md "Picked row": rows that meet join into one band), the check that
+/// stands in the unread dot's place (a press on it lets the row go) and the bar's keys for the
+/// picked conversations. Picking itself is the keys' (X, Shift-J, Shift-K, Cmd-A): a row under
+/// the pointer gets no key of its own for it. Nothing here keeps state or
+/// writes the model: every node is declared from `Shell`, every control sends an `Act`, and
+/// every colour is `Look`'s, flat. The list and its floating bar call these.
+namespace crypt
+
+/// The check's key, reduced only in a row too short for it.
+const TV_KEY: f32 = 28.0
+/// The check's glyph, in points.
+const TV_CHECK_PT: f32 = 11.0
+/// A band key's glyph as pane.blood `pane_acts` sets it, and the smaller cross that clears.
+const TV_BAND_PT: f32 = 14.0
+const TV_CROSS_PT: f32 = 12.0
+/// The unread dot's centre, from the edge of a row's fill.
+const TV_DOT: f32 = DOT_X - ROW_INSET
+/// Split view's two-line row as pane.blood `pane_thread_two` lays it out: its fill stands this
+/// far in from the row's top and from its foot, and its two lines are this far apart.
+const TV_SPLIT_AIR: f32 = 2.0
+const TV_SPLIT_GAP: f32 = 3.0
+
+/// Whether row `j` is a conversation, and picked.
+fn tv_picked_at(s: Shell, j: u64) -> bool {
+    j < s.rows.len() && s.rows[j].kind == RowKind.Thread && s.picked(s.rows[j].key)
+}
+
+/// A row's fill, the strongest that is true of it: the conversation being read beside the list
+/// (split view), then the cursor's row, then a picked row, else none. The cursor's is still the
+/// list's one lifted row; a picked row is latched flat, a step under it.
+pub fn triage_fill(s: Shell, k: Look, i: u64, r: Row) -> ui.Color {
+    if s.reader.open && s.reader.key.same(r.key) && metrics(s).split { return k.reading }
+    if (s.feed.focused || s.feed.pointed) && i == s.feed.cursor { return k.lift }
+    if s.picked(r.key) { return k.picked }
+    ui.Color.clear()
+}
+
+/// Picked rows that touch read as one band: where the row over or under row `i` is picked too,
+/// this row's corners on that side are square. Rows parted by a day's heading stay apart, and a
+/// row that is not picked joins nothing, the cursor's included.
+///
+/// Geometry, in the row stack's own box (the list's width by `h`). This is called before the
+/// stack's first child, so the marks lie under the row's rounded fill and show only where its
+/// corners are cut away. A mark is as wide as the fill: from ROW_INSET to ROW_INSET short of the
+/// far edge. On one line the fill is the whole of the row's height, so a mark is R_ROW (6) tall,
+/// at the row's top or, pinned to the end, at its foot. On two lines the fill stands 2 pt in
+/// from the top and the foot, so a mark is 2 + R_ROW (8) tall: the corners, and this row's half
+/// of the 4 pt between two fills.
+pub fn triage_band_join(mut v: ui.slab.View<Act>, s: Shell, k: Look, i: u64, h: f32) {
+    if !tv_picked_at(s, i) { return }
+    let above = false
+    if i > 0 { above = tv_picked_at(s, i - 1) }
+    let below = tv_picked_at(s, i + 1)
+    if !above && !below { return }
+    let m = metrics(s)
+    let w = ui.nonneg_f32(m.list.w - 2.0 * ROW_INSET)
+    let reach: f32 = if two_line_rows(m) { TV_SPLIT_AIR + R_ROW } else { R_ROW }
+    // Never past the row's middle: the two marks of one row can't cross.
+    let tall = std.num.min<f32>(reach, h / 2.0)
+    if above {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(ROW_INSET, 0.0, w, tall), fill: k.picked })
+    }
+    if below {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(ROW_INSET, 0.0, w, tall), fill: k.picked, pin_y: .End })
+    }
+}
+
+/// A picked row's check, in the unread dot's place: it says the row is picked, and a press on
+/// it lets the row go. Quiet at rest, and a key under the pointer, as the row's other keys are.
+///
+/// Geometry, in the row's padded stack (its left edge is the fill's, ROW_INSET from the
+/// tray's). The key is `size` square (28; a press target is never under 26) with its centre on
+/// the dot's, DOT_X - ROW_INSET (25) from the fill's edge: it spans 11 to 39 and stops 3 pt
+/// short of the text column (TEXT_X - ROW_INSET, 42). On one line its centre is the row's:
+/// (h - size) / 2 from the top. On two lines it is the first line's: that line is PANE_ROW_LH
+/// tall and starts `over` under the fill's top, as pane_thread_two sets its two lines and its
+/// dot, so the key's top is over + (PANE_ROW_LH - size) / 2 under the fill's (1 pt in a 54 pt
+/// row). The group lies over the row's press and takes none of it: only the key's own square
+/// does, and the rest of the row still opens the conversation.
+pub fn triage_check(mut v: ui.slab.View<Act>, s: Shell, k: Look, i: u64, r: Row, h: f32) {
+    if !s.picked(r.key) { return }
+    let size = std.num.min<f32>(TV_KEY, h - 4.0)
+    let left = ui.nonneg_f32(TV_DOT - size / 2.0)
+    let top: f32 = (h - size) / 2.0
+    if two_line_rows(metrics(s)) {
+        let over = ui.nonneg_f32((h - 2.0 * TV_SPLIT_AIR - 2.0 * PANE_ROW_LH - TV_SPLIT_GAP) / 2.0)
+        top = over + (PANE_ROW_LH - size) / 2.0
+    }
+    let spot = v.row("check", .Fill, .Fill, 0.0)
+    v.pad(insets(left, ui.nonneg_f32(top), 0.0, 0.0))
+    let _ = pane_key_sized(mut v, s, k, "mark", "checkmark", TV_CHECK_PT, size, "Deselect", Act.PickRow { row: i })
+    v.end(move spot)
+}
+
+/// The floating bar acts on the selection. Star and read state change only when all
+/// selected conversations already share the same mark.
+/// A short bar always leaves room to clear a selection; a wider one exposes every action.
+pub fn triage_dock_keys(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
+    // Only what is true of the place is offered: no Done in Trash or Spam, no Delete in Trash.
+    let role = scope_role(s)
+    let picks = v.aligned("picks", .Hug, .Fill, 2.0, .Center)
+    if role != "trash" && role != "junk" {
+        let _ = pane_key(mut v, s, k, "done", "checkmark", TV_BAND_PT, "Mark done", Act.Done)
+    }
+    if role != "trash" {
+        let _ = pane_key(mut v, s, k, "trash", "trash", TV_BAND_PT, "Delete", Act.Trash)
+    }
+    if dock_wide(m) {
+        let star_on = keys_star_on(s, s.picks.keys)
+        let read_on = keys_read_on(s, s.picks.keys)
+        let _ = pane_key(mut v, s, k, "star", if star_on { "star" } else { "star.fill" }, TV_BAND_PT,
+            if star_on { "Star" } else { "Unstar" }, Act.ToggleStar)
+        let _ = pane_key(mut v, s, k, "read", if read_on { "envelope.open" } else { "envelope.badge" }, TV_BAND_PT,
+            if read_on { "Mark read" } else { "Mark unread" }, Act.ToggleRead)
+        // A folder account's mail is moved to a folder, never labeled.
+        if keys_folders(s, s.picks.keys) {
+            let _ = pane_key(mut v, s, k, "label", "folder", TV_BAND_PT, "Move to", Act.MoveMenu)
+        } else {
+            let _ = pane_key(mut v, s, k, "label", "tag", TV_BAND_PT, "Label", Act.LabelMenu)
+        }
+    }
+    let _ = pane_key(mut v, s, k, "clear", "xmark", TV_CROSS_PT, "Clear selection", Act.PickClear)
+    v.end(move picks)
+}

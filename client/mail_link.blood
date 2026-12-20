@@ -1,0 +1,100 @@
+/// Crypt links: a citation for one of this profile's conversations, or for one exact message
+/// in it, written and read exactly as the Rust app does (`Key::mail_link` and
+/// `Key::from_mail_link`, crates/inbox-api/src/list.rs):
+///
+///   inbox://mail/<account>/<conversation>[/<message>]
+///
+/// Each part is an id's UTF-8 bytes in URL-safe base64 without padding. The address carries
+/// only local ids: it neither shares mail nor grants access to it. Reading one here looks
+/// nothing up and opens nothing: mail_jump.blood asks the service for exactly the conversation
+/// it names before anything is read.
+namespace crypt
+
+/// What every citation begins with. Written in lowercase; matched without regard to ASCII
+/// case when one is read.
+pub const MAIL_LINK_PREFIX: str = "inbox://mail/"
+/// The longest citation, and the longest id inside one, in bytes.
+pub const MAIL_LINK_MAX: u64 = 8192
+
+/// A citation read back: the conversation it names, and the one message when it names one.
+@derive(Clone)
+pub struct MailCite {
+    key: Key = Key {}
+    /// The message's own id; "" when the citation is for the conversation alone.
+    message: str = ""
+}
+
+/// The citation for conversation `key`, or for its one message `message` ("" for the
+/// conversation alone). `None` when an id could not be cited (empty, longer than
+/// `MAIL_LINK_MAX`, or holding a control character) or the citation would be longer than
+/// `MAIL_LINK_MAX`.
+pub fn mail_link(key: Key, message: str) -> Option<str> {
+    if !ml_citable(key.account) || !ml_citable(key.id) { return .None }
+    if message != "" && !ml_citable(message) { return .None }
+    let url: str = MAIL_LINK_PREFIX.clone()
+    ml_push(mut url, key.account)
+    url.push("/")
+    ml_push(mut url, key.id)
+    if message != "" {
+        url.push("/")
+        ml_push(mut url, message)
+    }
+    if url.len() > MAIL_LINK_MAX { return .None }
+    .Some(url)
+}
+
+/// Reads a citation: exactly two or three parts after the prefix, each a sound id. Anything
+/// else is `None`: another scheme or host, a fourth part, an empty part, padding, an argument
+/// or a fragment, white space, bytes that are not UTF-8, a control character, or more than
+/// `MAIL_LINK_MAX` bytes. `url` is read as given: nothing is trimmed or unescaped first.
+pub fn mail_link_parse(url: str) -> Option<MailCite> {
+    let n = url.len()
+    if n > MAIL_LINK_MAX || !mail_link_like(url) { return .None }
+    let start = MAIL_LINK_PREFIX.len()
+    // Keep empty parts: a final slash promises a message id too.
+    let first = n
+    let second = n
+    for i in start..n {
+        if url.byte(i) != '/' { continue }
+        if first == n { first = i }
+        else if second == n { second = i }
+        else { return .None }
+    }
+    if first == n { return .None }
+    let account = ml_decode(url[start..first])?
+    let id = ml_decode(url[first + 1..second])?
+    let message = if second < n { ml_decode(url[second + 1..n])? } else { "" }
+    .Some(MailCite { key: Key { account, id }, message })
+}
+
+/// Whether `text` begins as a citation does (the prefix, ASCII case ignored), sound or not:
+/// how the command menu tells a mistyped citation from words to search its commands by.
+pub fn mail_link_like(text: str) -> bool {
+    paper.word_at(text, 0, MAIL_LINK_PREFIX)
+}
+
+/// Whether an id can stand in a citation: something, no longer than a citation itself, and
+/// no control character (U+0000 to U+001F, U+007F to U+009F) anywhere in it.
+priv fn ml_citable(id: str) -> bool {
+    if id == "" || id.len() > MAIL_LINK_MAX { return false }
+    for c in id.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { return false }
+    }
+    true
+}
+
+/// Appends an id's bytes in URL-safe base64 without padding.
+priv fn ml_push(mut url: str, id: [u8]) {
+    std.enc.push_base64(mut url, id, id.len(), std.enc.Base64.UrlNoPad)
+}
+
+/// One part read back to its id. The decoder takes only the URL-safe alphabet, no padding and
+/// no stray tail bits, so each id is written exactly one way; then it must be UTF-8 and citable.
+priv fn ml_decode(part: str) -> Option<str> {
+    let raw: buf<u8> = std.buf.new<u8>()
+    let n: u64 = try { std.enc.base64_decode(part, std.enc.Base64.UrlNoPad, mut raw)? } catch { std.Malformed { .. } => return .None }
+    if n == 0 { return .None }
+    let id: str = try { std.text.from_utf8_slice(raw.view_of())? } catch { std.Malformed { .. } => return .None }
+    if !ml_citable(id) { return .None }
+    .Some(id)
+}

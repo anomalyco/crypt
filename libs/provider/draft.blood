@@ -1,0 +1,142 @@
+/// A provider's copy of one of the person's own drafts: how a caller names it, what must still
+/// hold before it is replaced or removed, and what became of a write. Plain data; the wire work
+/// is in `draft_imap.blood` (the IMAP flows), `draft_gmail.blood` (the Gmail calls) and
+/// `draft_drive.blood` (what the links do with them).
+///
+/// A copy is only ever touched as the exact copy the caller knew:
+///
+/// - IMAP: the mailbox by the server's name, its UIDVALIDITY, the message's UID and the bytes it
+///   held (`DraftSnapshot`). Before a write the mailbox is selected read-write, its UIDVALIDITY
+///   compared and the message read again and compared byte for byte. A copy leaves by
+///   "UID STORE +FLAGS.SILENT (\Deleted)" and "UID EXPUNGE" of its one UID (UIDPLUS): never a
+///   plain EXPUNGE or CLOSE, which would also remove what someone else flagged.
+/// - Gmail: the draft's ID with the ID of the message it holds. Gmail gives a draft a new
+///   message at every update, so the pair is identity and version; drafts.get must still show
+///   the pair before drafts.update or drafts.delete.
+///
+/// A write whose answer was lost is `Uncertain` and is never repeated here. Nothing in these
+/// files sends mail, edits labels or moves a message.
+namespace provider
+
+/// The largest draft written to an IMAP mailbox: one APPEND literal of at most this many bytes.
+pub const IMAP_DRAFT_MAX: u64 = 26214400
+
+/// The largest draft written to Gmail. As for `GMAIL_SIMPLE_SEND`: a larger one needs a
+/// resumable upload, which this package does not do.
+pub const GMAIL_DRAFT_MAX: u64 = 4194304
+
+/// Most drafts.list pages one `GmailLink.draft_of` reads, 500 drafts a page.
+pub const GMAIL_DRAFT_PAGES: u32 = 20
+
+/// The bytes a draft copy held when the caller last read it.
+@derive(Eq, Show, Clone)
+pub struct DraftSnapshot {
+    /// How many bytes the RFC 822 message has, as read (not the server's RFC822.SIZE).
+    size: u64
+    /// Their SHA-256 as 64 lowercase hexadecimal digits.
+    sha256: str
+}
+
+/// What a draft copy is now, against the copy the caller knew.
+@derive(Copy, Eq, Show)
+pub enum DraftState {
+    /// Still that copy.
+    Same
+    /// Something else is there: other bytes under the UID (IMAP), another message in the
+    /// draft (Gmail: it was edited elsewhere).
+    Changed
+    /// Not there: the UID is not in the mailbox, the draft does not exist.
+    Gone
+}
+
+/// What became of removing a draft copy.
+@derive(Copy, Eq, Show)
+pub enum DraftRemoval {
+    /// The copy is gone for good: the provider confirmed it.
+    Removed
+    /// It was not there any more. Nothing was written.
+    Gone
+    /// What is there is not the copy the caller knew. Nothing was written and nothing removed.
+    Changed
+    /// A write left and no answer was read, or the removal was acknowledged and could not be
+    /// confirmed: the copy may or may not be there. Look again later; a removal checks the
+    /// copy anew before it writes.
+    Uncertain
+}
+
+/// A draft copy in an IMAP mailbox as the caller last knew it.
+@derive(Eq, Show, Clone)
+pub struct ImapDraftCopy {
+    /// The mailbox it is in, with the UIDVALIDITY its UID belongs to.
+    place: ImapPlace
+    uid: u32
+    snapshot: DraftSnapshot
+}
+
+/// What became of the copy an IMAP save replaced, once the new copy was written.
+@derive(Eq, Show, Clone)
+pub enum DraftReplaced {
+    /// There was no earlier copy.
+    Nothing
+    /// The earlier copy was removed: one copy is left.
+    Removed
+    /// The earlier copy is still there beside the new one, as it was or flagged \Deleted:
+    /// removing it failed with `fault` and nothing about it is uncertain. Remove it later
+    /// (`ImapLink.draft_remove`).
+    Kept { fault: ProviderError }
+    /// A write for the earlier copy left and no answer was read, or its removal could not be
+    /// confirmed: it may still be there. Look again later (`ImapLink.draft_remove`).
+    Uncertain
+}
+
+/// What became of saving a draft to an IMAP mailbox.
+@derive(Eq, Show, Clone)
+pub enum ImapDraftSaved {
+    /// The new copy is in the mailbox as `copy` (APPENDUID). Its snapshot is of the bytes sent.
+    Saved { copy: ImapDraftCopy, replaced: DraftReplaced }
+    /// The copy to replace is not there any more. Nothing was written.
+    Gone
+    /// What is there is not the copy to replace. Nothing was written.
+    Changed
+    /// The server took the new copy without saying its UID (no APPENDUID). It is in the
+    /// mailbox under a UID only a pull can learn; the copy to replace was left alone.
+    Unnamed
+    /// The APPEND left and no answer was read: the new copy may or may not be in the mailbox.
+    /// Never save again before a pull of the mailbox showed which; the copy to replace was
+    /// left alone.
+    Uncertain
+}
+
+/// A Gmail draft as the caller last knew it.
+@derive(Eq, Show, Clone)
+pub struct GmailDraftCopy {
+    /// The draft's own ID (drafts.*), which stays while the draft is edited.
+    draft: str
+    /// The ID of the message the draft holds (messages.*): another one after every update.
+    message: str
+    /// The conversation that message is in, "" when Gmail did not say.
+    thread: str = ""
+}
+
+/// One page of drafts.list.
+@derive(Eq, Show, Clone)
+pub struct GmailDraftListing {
+    drafts: Vec<GmailDraftCopy> = []
+    /// The token of the next page, "" on the last.
+    next_page: str = ""
+}
+
+/// What became of saving a draft to Gmail.
+@derive(Eq, Show, Clone)
+pub enum GmailDraftSaved {
+    /// Gmail holds the draft as `copy`: a new draft, or the same draft with a new message.
+    Saved { copy: GmailDraftCopy }
+    /// The draft to replace does not exist any more. Nothing was written.
+    Gone
+    /// The draft to replace holds another message now: it was edited elsewhere. Nothing was
+    /// written.
+    Changed { copy: GmailDraftCopy }
+    /// The write left and no answer that names the draft was read: it may or may not have
+    /// happened. Never save again before a look at the account's drafts showed which.
+    Uncertain
+}

@@ -1,0 +1,164 @@
+/// The shortcut tips' lesson, drawn in the list's floating bar where its command button stands
+/// (inbox_dock.blood `draw_dock`): one short sentence, the keys it asks for, each solid once its
+/// press has counted, and the way to put the tips away. coach.blood has the lessons and counts
+/// the presses; this file only shows them. Nothing here binds a key or takes one.
+namespace crypt
+
+/// The bar's width while a lesson stands in it: its longest sentence and that sentence's keys
+/// on one line, and still clear of a notice in a window of the usual size (`dock_show`).
+const COACH_W: f32 = 376.0
+/// From the bar's inner edge to the sentence, as the bar's count of picked conversations has it.
+const COACH_LEAD: f32 = 10.0
+/// Between the sentence, its keys and the way out.
+const COACH_GAP: f32 = 8.0
+/// Between one press's keycaps and the next's.
+const COACH_KEYS_GAP: f32 = 6.0
+
+/// The key a press is shown by: the person's own first key for moving down and up (the arrow
+/// where they turned those keys off), and the mailbox's fixed keys for the rest. Return, Escape
+/// and Command-K are no keymap's to change (keys.blood).
+fn coach_chord(s: Shell, press: CoachPress) -> KeyChord {
+    match press {
+        .Down => coach_own(s, "next", KEYMAP_DOWN)
+        .Up => coach_own(s, "previous", KEYMAP_UP)
+        .Open => KeyChord { code: KEYMAP_ENTER }
+        .Back => KeyChord { code: KEYMAP_ESCAPE }
+        .Commands => KeyChord { code: 'k', cmd: true }
+    }
+}
+
+fn coach_own(s: Shell, id: str, fixed: u32) -> KeyChord {
+    let keys = keymap_keys(s.prefs.keymap, id)
+    if keys.len() > 0 { keys[0] } else { KeyChord { code: fixed } }
+}
+
+/// Keycaps ("⌘ K") as a sentence names them: run together on a Mac ("⌘K"), their names apart
+/// elsewhere ("Ctrl K"), as the caps themselves read there (tokens.blood `cap_title`).
+fn coach_say(caps: str) -> str {
+    let parts = caps.split(" ")
+    let out = ""
+    for i in 0..parts.len() {
+        if parts[i].len() == 0 { continue }
+        if out.len() > 0 && !std.os.macos() { out.push(" ") }
+        out.push(cap_title(parts[i]))
+    }
+    out
+}
+
+/// A press's key in its lesson's sentence. Return is spelled out, as the Rust app's lesson has
+/// it; `spoken` is the key as a screen reader says it (keymap.blood `keymap_said`). Off a Mac
+/// the keycaps read Ctrl and Enter, and what is said names the same keys.
+fn coach_key(s: Shell, press: CoachPress, spoken: bool) -> str {
+    let c = coach_chord(s, press)
+    if spoken && std.os.macos() { return keymap_said(c) }
+    if press == CoachPress.Open { return if std.os.macos() { "Return" } else { "Enter" } }
+    coach_say(keymap_caps(c))
+}
+
+/// The lesson's sentence, naming the keys its keycaps show. `brief` is the one for a bar with
+/// no room for the whole of it; `spoken` names the keys as a screen reader says them. Past the
+/// last lesson, the closing line: it names the guide's key where the guide has one.
+fn coach_words(s: Shell, lesson: u64, brief: bool, spoken: bool) -> str {
+    if lesson == 0 {
+        let down = coach_key(s, CoachPress.Down, spoken)
+        let up = coach_key(s, CoachPress.Up, spoken)
+        if brief { return "${down} down, ${up} up." }
+        return "${down} moves down. ${up} moves up."
+    }
+    if lesson == 1 {
+        if brief { return "Open, then go back." }
+        let open = coach_key(s, CoachPress.Open, spoken)
+        let back = coach_key(s, CoachPress.Back, spoken)
+        return "${open} opens mail. ${back} goes back."
+    }
+    if lesson == 2 {
+        if brief { return "Finds any command." }
+        let keys = coach_key(s, CoachPress.Commands, spoken)
+        return "${keys} finds any command by name."
+    }
+    let guide = keymap_keys(s.prefs.keymap, "shortcuts")
+    if brief || guide.len() == 0 { return "All done." }
+    let key = if spoken && std.os.macos() { keymap_said(guide[0]) } else { coach_say(keymap_caps(guide[0])) }
+    "Press ${key} for all shortcuts."
+}
+
+/// About how wide `caps` sets as keycaps: each its letters and its two 6 pt pads, 4 pt between
+/// a chord's (`coach_press`). A cautious guess, as `pane_guess_w` is.
+fn coach_caps_w(caps: str) -> f32 {
+    let parts = caps.split(" ")
+    let wide: f32 = 0.0
+    for i in 0..parts.len() {
+        if parts[i].len() == 0 { continue }
+        if wide > 0.0 { wide = wide + 4.0 }
+        wide = wide + 12.0 + pane_guess_w(cap_title(parts[i]), PT_SMALL)
+    }
+    wide
+}
+
+/// One press's keycaps: `keycap`'s own shape (tokens.blood), solid in the surface's one solid
+/// colour once the press has counted. The fill follows the press on the controls' short spring;
+/// where motion is reduced the toolkit sets it at once.
+fn coach_press(mut v: ui.slab.View<Act>, k: Look, n: u64, caps: str, done: bool) {
+    let parts = caps.split(" ")
+    let row = v.aligned("press-$n", .Hug, .Fixed(20.0), 4.0, .Center)
+    for i in 0..parts.len() {
+        if parts[i].len() == 0 || i >= 4 { continue }
+        let cap = v.aligned(pal_cap_key(i), .Hug, .Fixed(20.0), 0.0, .Center)
+        v.style(ui.slab.Style {
+            fill_color: .Some(if done { k.primary } else { k.key }), border_w: 1.0, border_color: .Some(k.key_edge)
+            radius: R_KEYCAP, pad: ui.slab.Insets.xy(6.0, 0.0)
+            transition: .Some(ui.motion.Spring { duration: 0.12, bounce: 0.0 })
+        })
+        v.text_box("t", cap_title(parts[i]), .Hug, .Hug, font(PT_SMALL, ui.FACE_MEDIUM))
+        ink(mut v, if done { k.on_primary } else { k.muted })
+        v.end(move cap)
+    }
+    v.end(move row)
+}
+
+/// The lesson, inside the bar's own row (`draw_dock` has opened it, `width` wide): the sentence
+/// and its keys as one thing a screen reader says whole, then the way out. Past the last lesson
+/// the closing line and a check stand alone, and leave by themselves (coach.blood `coach_tick`).
+/// A new lesson's sentence and keys are new nodes, so no key carries its fill over.
+fn coach_bar(s: Shell, k: Look, width: f32, mut v: ui.slab.View<Act>) {
+    let lesson = s.coach.lesson
+    let presses = coach_presses(lesson)
+    let closing = presses.len() == 0
+    // What the bar keeps from the sentence: its two pads and the lead, then the keys and the
+    // way out, or the check and the air after it.
+    let kept: f32 = 2.0 * DOCK_PAD + COACH_LEAD + COACH_GAP
+    if closing {
+        kept = kept + 16.0 + 6.0
+    } else {
+        kept = kept + COACH_GAP + PANE_KEY
+        for i in 0..presses.len() {
+            if i > 0 { kept = kept + COACH_KEYS_GAP }
+            kept = kept + coach_caps_w(keymap_caps(coach_chord(s, presses[i])))
+        }
+    }
+    let words = coach_words(s, lesson, false, false)
+    if pane_guess_w(words, PT_CONTROL) > width - kept { words = coach_words(s, lesson, true, false) }
+    // A screen reader is told the whole sentence, its keys by name; what stands under it is paint.
+    let said = v.aligned("lesson", .Fill, .Fill, 0.0, .Center)
+    v.pad(insets(COACH_LEAD, 0.0, 0.0, 0.0))
+    v.describe(0, coach_words(s, lesson, false, true))
+    let shown = v.aligned("shown", .Fill, .Fill, COACH_GAP, .Center)
+    v.decorative()
+    line(mut v, "words-$lesson", words, .Fill, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR), k.text)
+    if closing {
+        symbol(mut v, "check", "checkmark", 16.0, 14.0, k.muted)
+        v.end(move shown)
+        v.end(move said)
+        v.spacer("end", .Fixed(6.0), .Fill)
+        return
+    }
+    let keys = v.aligned("keys-$lesson", .Hug, .Fill, COACH_KEYS_GAP, .Center)
+    for i in 0..presses.len() {
+        coach_press(mut v, k, i, keymap_caps(coach_chord(s, presses[i])), i < s.coach.pressed)
+    }
+    v.end(move keys)
+    v.end(move shown)
+    v.end(move said)
+    v.spacer("gap", .Fixed(COACH_GAP), .Fill)
+    let _ = pane_key(mut v, s, k, "hide", "xmark", TV_CROSS_PT, "Hide tips", Act.Coach { act: CoachAct.Stop })
+}

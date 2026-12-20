@@ -1,0 +1,92 @@
+/// The floating command bar belongs to the list. Picking conversations replaces its
+/// command button with actions on those conversations; a sheet takes the bar's place. While
+/// the shortcut tips are on, their lesson stands where the command button does (coach_view.blood).
+namespace crypt
+
+const DOCK_H: f32 = 42.0
+const DOCK_W: f32 = 310.0
+const DOCK_BOTTOM: f32 = 14.0
+const DOCK_PAD: f32 = 5.0
+
+/// Give the last row and keyboard cursor enough travel to clear the bar. The visible list
+/// still paints down to the bottom edge, including the rows on either side of the bar.
+fn dock_reach(view: f32) -> f32 {
+    if view < 160.0 { return 0.0 }
+    DOCK_H + DOCK_BOTTOM + 4.0
+}
+
+fn dock_box(s: Shell, m: Metrics) -> ui.Rect {
+    let wide = s.picking() && dock_wide(m)
+    let want: f32 = if s.picking() { if wide { 334.0 } else { 240.0 } } else if s.coach.on { COACH_W } else { DOCK_W }
+    let width = std.num.min<f32>(ui.nonneg_f32(m.list.w - 22.0), want)
+    ui.Rect.new(m.list.x + (m.list.w - width) * 0.5, m.tray.y + m.tray.h - DOCK_BOTTOM - DOCK_H, width, DOCK_H)
+}
+
+fn dock_wide(m: Metrics) -> bool { m.list.w >= 356.0 }
+
+/// The bar has a place in the list, whatever stands over it just now (a sheet, a notice).
+fn dock_room(s: Shell, m: Metrics) -> bool {
+    if !ui_uses_dock(s) { return false }
+    if !m.list_shown || s.draft.open || shelf_showing(s) || reader_preview_up(s) { return false }
+    s.dir.loaded && s.dir.accounts.len() != 0 && m.list.w >= 230.0 && dock_reach(m.list.h) != 0.0
+}
+
+fn dock_show(s: Shell, m: Metrics) -> bool {
+    if !dock_room(s, m) || pane_sheet_up(s) { return false }
+    if s.picking() { return true }
+    if s.search.open || s.list.fault != "" { return false }
+    if pane_notice_up(s) {
+        let note = notice_rect(s, m)
+        if note.x + note.w + 8.0 > dock_box(s, m).x { return false }
+    }
+    true
+}
+
+fn dock_under(s: Shell, m: Metrics, x: f32, y: f32) -> bool {
+    dock_show(s, m) && dock_box(s, m).contains(x, y)
+}
+
+fn dock_ask(s: Shell, k: Look, m: Metrics, mut v: ui.slab.View<Act>) {
+    let inner = v.stack("ask", .Fill, .Fill)
+    let id = pane_hit(mut v, "open", "Search or run a command", k.well_sheet, k.key_hover,
+        s.hover, R_FLOAT - DOCK_PAD, Act.PaletteOpen)
+    let row = v.aligned("prompt", .Fill, .Fill, 9.0, .Center)
+    v.decorative()
+    v.pad(insets(11.0, 0.0, 6.0, 0.0))
+    let ink = if id == s.hover { k.text } else { k.muted }
+    symbol(mut v, "search", "magnifyingglass", 16.0, 14.0, ink)
+    let words = if m.list.w >= 327.0 { "Search or run a command" } else { "Commands" }
+    line(mut v, "name", words, .Fill, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR), ink)
+    let caps = v.aligned("caps", .Hug, .Fill, 4.0, .Center)
+    keycap(mut v, "mod", "⌘", k)
+    keycap(mut v, "k", "K", k)
+    v.end(move caps)
+    v.end(move row)
+    v.end(move inner)
+}
+
+fn draw_dock(s: Shell, k: Look, m: Metrics, mut v: ui.slab.View<Act>) {
+    if !dock_show(s, m) { return }
+    let at = dock_box(s, m)
+    let place = v.col("actions", .Fill, .Fill, 0.0)
+    v.style(ui.slab.Style { overlay: true, blocks_input: false, fill_color: .Some(ui.Color.clear()) })
+    v.pad(insets(at.x, at.y, ui.nonneg_f32(m.width - at.x - at.w), 0.0))
+    let bar = v.aligned("bar", .Fixed(at.w), .Fixed(at.h), 0.0, .Center)
+    let st = float_style(k)
+    v.style(ui.slab.Style {
+        pad: ui.slab.Insets.xy(DOCK_PAD, DOCK_PAD)
+        transition: .Some(ui.motion.Spring { duration: 0.19, bounce: 0.0 })
+        ..st
+    })
+    if s.picking() {
+        v.spacer("start", .Fixed(10.0), .Fill)
+        line(mut v, "count", picks_words(s), .Fill, PANE_WORDS_LH, font(PT_META, ui.FACE_MEDIUM), k.text)
+        triage_dock_keys(mut v, s, k, m)
+    } else {
+        v.shared("mail-commands")
+        // The shortcut tips' lesson grows out of the command menu and back into it, as the button does.
+        if s.coach.on { coach_bar(s, k, at.w, mut v) } else { dock_ask(s, k, m, mut v) }
+    }
+    v.end(move bar)
+    v.end(move place)
+}

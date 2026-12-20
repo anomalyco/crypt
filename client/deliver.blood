@@ -1,0 +1,138 @@
+namespace crypt
+
+/// A Parcel is already a durable claim. Copy exactly its envelope and its
+/// RFC conversation references, never the provider's private thread id.
+fn parcel_mail(p: post.Parcel) -> letter.Mail {
+    let files: Vec<letter.Attachment> = []
+    for file in p.files {
+        files.push(letter.Attachment { name: file.name.clone(), mime: file.mime.clone(), data: file.data.clone() })
+    }
+    letter.Mail {
+        sender: p.name.clone(), address: p.address.clone(), id: p.mid.clone(), date_ms: p.date_ms,
+        subject: p.subject.clone(), text: p.text.clone(), html: "", attachments: files,
+        to: join_addresses(p.to), cc: join_addresses(p.cc), bcc: join_addresses(p.bcc),
+        thread: "", in_reply_to: p.in_reply_to.clone(), references: p.references.clone(), receipt: p.receipt
+    }
+}
+
+/// Don't echo arbitrary text the peer sent back into the profile.
+fn refusal_reason(f: provider.SendFailure) -> post.SendFailure {
+    match f {
+        .RecipientRefused => .RecipientRefused
+        .MessageTooLarge => .MessageTooLarge
+        .SignInNeeded => .SignInNeeded
+        .SenderNotAllowed => .SenderNotAllowed
+        .RateLimited(after) => .RateLimited(after)
+        .ServerSaidNo { code, .. } => .ServerSaidNo { code, text: "The mail server declined this message." }
+        .SubmissionDisabled => .SubmissionDisabled
+    }
+}
+
+fn later_attempt(fault: provider.ProviderError, now: u64) -> post.Delivered {
+    let seconds: u64 = 60
+    let reason = match fault {
+        .RetryAfter(n) => { seconds = n; "rateLimited" }
+        .Provider(f) => {
+            seconds = f.retry_after ?? 60
+            if f.kind is .RateLimited { "rateLimited" } else { "unavailable" }
+        }
+        .SendRejected(f) => {
+            if f is .RateLimited(delay) { seconds = delay ?? 60 }
+            "rateLimited"
+        }
+        .Offline => "offline"
+        .Authorization => "signIn"
+        .Throttled => "rateLimited"
+        .Refused => "serverRefusing"
+        _ => "unavailable"
+    }
+    if seconds < 1 { seconds = 1 }
+    if seconds > 2_592_000 { seconds = 2_592_000 }
+    .NotSent { reason, retry_ms: now + seconds * 1000 }
+}
+
+fn record_delivery(mut db: sqlite.Db, p: post.Parcel, answer: provider.Delivery, move bytes: Vec<u8>, mut result: Transfer) -> bool
+    needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    let now = wall_ms()
+    let outcome: post.Delivered = match answer {
+        .Accepted { remote, thread } => .Accepted { remote: remote.clone(), thread: thread.clone(), source: move bytes }
+        .Uncertain => .Uncertain
+        .NotSent(e) => later_attempt(e, now)
+        .Rejected(f) => .Rejected(refusal_reason(f))
+    }
+    let _ = post.delivery_settle(mut db, p.id, p.attempt, outcome, now)?
+    if answer is .Accepted { .. } { result.delivered += 1; return true }
+    result.unresolved += 1
+    false
+}
+
+fn undeliverable() -> provider.Delivery {
+    .Rejected(provider.SendFailure.ServerSaidNo { code: .None, text: "This message could not be encoded." })
+}
+
+/// The SMTP envelope includes blind copies; the message on the wire does not.
+fn submit_smtp(mail: letter.Mail, bytes: [u8], login: SignIn) -> provider.Delivery needs { provider.MailWire, std.sys.Clock } {
+    let to = letter.recipients(mail)
+    if to.len() == 0 { return .Rejected(provider.SendFailure.RecipientRefused) }
+    let envelope = provider.Envelope { from: mail.address.clone(), to }
+    let server = provider.MailServer { host: login.smtp_host.clone(), port: login.smtp_port }
+    if microsoft_smtp_endpoint(login.smtp_host, login.smtp_port) && login.smtp_oauth {
+        let answer = provider.ms_smtp_send(login.smtp_username, login.smtp_secret, envelope, bytes, provider.WireLimits {})
+        return move answer.delivery
+    }
+    let auth = login_auth(login.smtp_username, login.smtp_secret, login.smtp_oauth)
+    let answer = if login.smtp_port == provider.MS_SMTP_PORT {
+        provider.smtp_send_starttls(server, auth, envelope, bytes, provider.WireLimits {})
+    } else {
+        provider.smtp_send(server, auth, envelope, bytes, provider.WireLimits {})
+    }
+    move answer.delivery
+}
+
+fn next_delivery(mut db: sqlite.Db, account: str, batch: Transfer) -> Option<post.Parcel>
+    needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    if batch.pick is .Some(_) && (batch.delivered > 0 || batch.unresolved > 0) { return .None }
+    post.delivery_take(mut db, account, wall_ms(), batch.pick)?
+}
+
+fn deliver_smtp(mut db: sqlite.Db, login: SignIn, mut result: Transfer)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Time, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
+    while next_delivery(mut db, login.account, result)? is .Some(p) {
+        if !post.sender_allowed(mut db, p.account, p.address)? {
+            let _ = record_delivery(mut db, p, .Rejected(.SenderNotAllowed), [], mut result)?
+            continue
+        }
+        let mail = parcel_mail(p)
+        let .Some(bytes) = letter.encode(mail) else {
+            let _ = record_delivery(mut db, p, undeliverable(), [], mut result)?
+            break
+        }
+        // The last thing before it leaves: its draft may have been sent elsewhere.
+        let look = before_send_imap(mut db, login, p, mut result)?
+        if look == LastLook.Refused { continue }
+        if look == LastLook.Waits { break }
+        let answer = submit_smtp(mail, bytes, login)
+        if !record_delivery(mut db, p, answer, move bytes, mut result)? { break }
+    }
+}
+
+/// Gmail's submission API takes the envelope, including Bcc, from the MIME.
+fn deliver_google(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, mut result: Transfer)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Time, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
+    while next_delivery(mut db, login.account, result)? is .Some(p) {
+        if !post.sender_allowed(mut db, p.account, p.address)? {
+            let _ = record_delivery(mut db, p, .Rejected(.SenderNotAllowed), [], mut result)?
+            continue
+        }
+        let mail = parcel_mail(p)
+        let .Some(bytes) = letter.encode_with_bcc(mail) else {
+            let _ = record_delivery(mut db, p, undeliverable(), [], mut result)?
+            break
+        }
+        let look = before_send_google(mut db, mut link, login, p, mut result)?
+        if look == LastLook.Refused { continue }
+        if look == LastLook.Waits { break }
+        let answer = link.send(login.secret, bytes, p.thread)
+        if !record_delivery(mut db, p, answer, move bytes, mut result)? { break }
+    }
+}

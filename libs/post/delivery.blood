@@ -1,0 +1,382 @@
+/// The worker's side of the outbox. A claim is durable before the worker gets the parcel;
+/// only an answer from that try, or a copy found by a pull, can settle it.
+namespace post
+
+/// A worker starting up cannot know how far the previous worker got.
+pub fn dl_recover(mut db: sqlite.Db, now_ms: u64) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    db.exec("UPDATE outbox SET state = 'uncertain' WHERE state = 'submitting'")?
+    db.changes().to_u64()
+}
+
+pub fn dl_wake(mut db: sqlite.Db, now_ms: u64) -> Option<u64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    // A first hold due more than its ten seconds ahead is due now (`dl_DUE`).
+    let due: Option<i64> = find_int(mut db, "SELECT min(CASE WHEN o.state = 'held' AND o.waiting = '' AND o.due_ms > ?1 + 10000 THEN ?1 ELSE o.due_ms END)
+        FROM outbox o JOIN remotes r ON r.account = o.account
+        WHERE r.enabled = 1 AND o.state IN ('held', 'scheduled')", [.UInt(now_ms)])?
+    let .Some(ms) = due else { return .None }
+    .Some(ms.to_u64())
+}
+
+pub fn dl_state(mut db: sqlite.Db, id: i64) -> SendState needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let st = db.prepare("SELECT account, state, filing, attempt, due_ms FROM outbox WHERE id = ?1")?
+    defer { let _ = try st.close() }
+    st.bind_int(1, id)?
+    if !st.step()? { fail invalid() }
+    SendState {
+        id,
+        account: st.text(0)?,
+        state: st.text(1)?,
+        filing: st.text(2)?,
+        attempt: st.int(3)?,
+        due_ms: st.u64(4)?,
+    }
+}
+
+/// A plain hold lasts at most ten seconds. A longer one means the clock went backwards;
+/// scheduled times and a provider's backoff, on the other hand, are absolute.
+priv const dl_DUE: str = "((state = 'held' AND (due_ms <= ?2 OR (waiting = '' AND due_ms > ?2 + 10000)))
+    OR (state = 'scheduled' AND due_ms <= ?2))"
+
+/// Both the wire message and the copy for Sent come from the same locked revision, with the
+/// Date and the From name the first claim fixed: every try writes the same message. Check
+/// the two manifests before reading any blobs: each frozen entry must name a distinct file
+/// of this draft with the same digest, and the draft must have exactly that many files.
+priv fn dl_envelope(mut db: sqlite.Db, id: i64, now_ms: u64) -> Parcel needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let st = db.prepare("SELECT o.account, o.mid, o.date_ms, o.attempt, coalesce(o.name, a.owner), o.sender, coalesce(o.conversation, ''),
+            d.recipients, d.cc, d.bcc, d.subject, d.body, d.quote, d.refs, d.receipt
+        FROM outbox o JOIN accounts a ON a.id = o.account JOIN drafts d ON d.id = o.draft AND d.account = o.account
+        WHERE o.id = ?1 AND d.state = 'sending' AND o.attempt >= 0 AND (o.attempt = 0 OR o.date_ms IS NOT NULL)
+        AND CASE WHEN json_valid(o.frozen) THEN
+            d.revision = json_extract(o.frozen, '$.revision') AND json_type(o.frozen, '$.attachments') = 'array'
+            AND json_array_length(o.frozen, '$.attachments') = (SELECT count(*) FROM draft_files WHERE draft = d.id)
+            AND json_array_length(o.frozen, '$.attachments') = (
+                SELECT count(DISTINCT f.id) FROM json_each(o.frozen, '$.attachments') j JOIN draft_files f
+                ON f.draft = d.id AND CASE WHEN j.type = 'object' THEN
+                    f.id = json_extract(j.value, '$.id') AND f.sha256 = json_extract(j.value, '$.sha256') END)
+        END")?
+    defer { let _ = try st.close() }
+    st.bind_int(1, id)?
+    if !st.step()? { fail Fault { kind: .Storage } }
+    let people: Vec<Person> = people_of(st.text(5)?)
+    if people.len() != 1 || !people[0].address.contains("@") { fail Fault { kind: .Storage } }
+    let date_ms: u64 = if st.is_null(2)? { now_ms / 1000 * 1000 } else { st.u64(2)? }
+    let body: str = st.text(11)?
+    let quoted: str = st.text(12)?
+    if quoted.len() > 0 {
+        if body.len() > 0 { body.push("\n\n") }
+        body.push(quoted)
+    }
+    let refs: Vec<str> = json_texts(st.text(13)?)
+    let parent: str = if refs.len() == 0 { "" } else { refs[refs.len() - 1].clone() }
+    Parcel {
+        id,
+        attempt: st.int(3)?,
+        account: st.text(0)?,
+        mid: st.text(1)?,
+        date_ms,
+        name: st.text(4)?,
+        address: people[0].address.clone(),
+        to: json_texts(st.text(7)?),
+        cc: json_texts(st.text(8)?),
+        bcc: json_texts(st.text(9)?),
+        subject: st.text(10)?,
+        text: body,
+        in_reply_to: parent,
+        references: refs,
+        thread: st.text(6)?,
+        receipt: st.int(14)? != 0,
+    }
+}
+
+/// Read the bytes straight into their destination, once per claim or new Sent copy.
+priv fn dl_files(mut db: sqlite.Db, id: i64) -> Vec<in_File> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let files: Vec<in_File> = []
+    let st = db.prepare("SELECT name, mime, data FROM draft_files
+        WHERE draft = (SELECT draft FROM outbox WHERE id = ?1) ORDER BY ordinal, id")?
+    defer { let _ = try st.close() }
+    st.bind_int(1, id)?
+    while st.step()? {
+        files.push(in_File { name: st.text(0)?, mime: st.text(1)?, data: st.blob(2)? })
+    }
+    files
+}
+
+/// The name written beside a From address: the one its sender entry carries (an alias has its
+/// own), else the account owner's.
+priv fn dl_from_name(mut db: sqlite.Db, account: str, sender: str) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let people: Vec<Person> = people_of(sender)
+    if people.len() == 1 {
+        for s in sender_list(mut db, account)? {
+            if lower(s.address) == people[0].address && s.name.len() > 0 { return s.name.clone() }
+        }
+        let alias_name = sender_alias_name(mut db, account, people[0].address)?
+        if alias_name.len() > 0 { return alias_name }
+    }
+    find_text(mut db, "SELECT owner FROM accounts WHERE id = ?1", [.Text(account.clone())])? ?? ""
+}
+
+pub fn dl_claim(mut db: sqlite.Db, id: i64, now_ms: u64) -> Parcel needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let owner: Option<str> = find_text(mut db, "SELECT account FROM outbox WHERE id = ?1", [.Int(id)])?
+    let .Some(account) = owner else { fail invalid() }
+    let _ = remote_gate(mut db, account)?
+    if !has_row(mut db, "SELECT 1 FROM outbox WHERE id = ?1 AND ${dl_DUE}", [.Int(id), .UInt(now_ms)])? { fail stale() }
+    // The first claim fixes the From name with the Date: later tries write the same message.
+    let unnamed: Option<str> = find_text(mut db, "SELECT sender FROM outbox WHERE id = ?1 AND name IS NULL", [.Int(id)])?
+    if unnamed is .Some(sender) {
+        let name: str = dl_from_name(mut db, account, sender)?
+        exec(mut db, "UPDATE outbox SET name = ?2 WHERE id = ?1", [.Int(id), .Text(name)])?
+    }
+    let parcel: Parcel = dl_envelope(mut db, id, now_ms)?
+    if parcel.attempt == 9223372036854775807 { fail Fault { kind: .Storage } }
+    parcel.attempt += 1
+    parcel.files = dl_files(mut db, id)?
+    exec(mut db, "UPDATE outbox SET state = 'submitting', attempt = ?2, claimed_ms = ?3, date_ms = ?4, waiting = '',
+            released_ms = CASE WHEN scheduled_ms IS NOT NULL AND released_ms IS NULL THEN ?3 ELSE released_ms END
+        WHERE id = ?1 AND state IN ('held', 'scheduled')", [.Int(id), .Int(parcel.attempt), .UInt(now_ms), .UInt(parcel.date_ms)])?
+    if db.changes() != 1 { fail stale() }
+    parcel
+}
+
+pub fn dl_claim_next(mut db: sqlite.Db, account: str, now_ms: u64) -> Option<Parcel> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let _ = remote_gate(mut db, account)?
+    let next: Option<i64> = find_int(mut db, "SELECT id FROM outbox WHERE account = ?1 AND ${dl_DUE}
+        AND NOT EXISTS (SELECT 1 FROM send_runs WHERE op=outbox.id) ORDER BY due_ms, id LIMIT 1",
+        [.Text(account.clone()), .UInt(now_ms)])?
+    let .Some(id) = next else { return .None }
+    .Some(dl_claim(mut db, id, now_ms)?)
+}
+
+priv fn dl_failure_json(f: SendFailure) -> str {
+    let o: Out = Out.new()
+    match f {
+        .RecipientRefused => o.text("RecipientRefused"),
+        .MessageTooLarge => o.text("MessageTooLarge"),
+        .SignInNeeded => o.text("SignInNeeded"),
+        .SenderNotAllowed => o.text("SenderNotAllowed"),
+        .SubmissionDisabled => o.text("SubmissionDisabled"),
+        .RateLimited(retry_after) => {
+            o.obj()
+            o.key("RateLimited")
+            o.obj()
+            o.key("retry_after")
+            match retry_after {
+                .Some(n) => o.uint(n),
+                .None => o.null(),
+            }
+            o.end_obj()
+            o.end_obj()
+        },
+        .ServerSaidNo { code, text } => {
+            o.obj()
+            o.key("ServerSaidNo")
+            o.obj()
+            o.key("code")
+            match code {
+                .Some(n) => o.int(n.to_i64()),
+                .None => o.null(),
+            }
+            o.field_text("text", text)
+            o.end_obj()
+            o.end_obj()
+        },
+    }
+    o.finish()
+}
+
+priv fn dl_waiting(reason: str) -> str {
+    if reason == "offline" || reason == "signIn" || reason == "serverRefusing" || reason == "rateLimited" || reason == "unavailable" {
+        return reason.clone()
+    }
+    "other"
+}
+
+/// What every acceptance ends with, however it was learned: the draft that was being sent is
+/// gone, and a send that was an unsubscribe request records that it went out (which moves the
+/// mail revision on by itself; ordinary mail has nothing to record).
+priv fn dl_retire(mut db: sqlite.Db, id: i64, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    sender_sent(mut db, id, now_ms)?
+    exec(mut db, "DELETE FROM drafts WHERE state = 'sending' AND (account, id) = (SELECT account, draft FROM outbox WHERE id = ?1)", [.Int(id)])?
+    detail_unsubscribe_accepted(mut db, id, now_ms)?
+}
+
+/// A pull may already have filed the provider's copy. Keep that message and its conversation
+/// intact. Otherwise file through normal ingest so the reader, search, contacts and files all
+/// see the same message. Bcc belongs only to the envelope.
+priv fn dl_accept(mut db: sqlite.Db, id: i64, remote: str, thread: str, source: [u8], now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let p: Parcel = dl_envelope(mut db, id, now_ms)?
+    let entry: str = if remote.len() > 0 { remote.clone() } else { "out:${id}" }
+    let prior: Option<str> = find_text(mut db, "SELECT thread FROM messages WHERE account = ?1 AND id = ?2",
+        [.Text(p.account.clone()), .Text(entry.clone())])?
+    let conversation: str = p.mid.clone()
+    if prior is .Some(found) {
+        conversation = found.clone()
+    } else {
+        if thread.len() > 0 {
+            conversation = thread.clone()
+        } else if p.thread.len() > 0 && thread_exists(mut db, p.account, p.thread)? {
+            conversation = p.thread.clone()
+        }
+        let mail: in_Mail = in_Mail {
+            account: p.account.clone(),
+            id: entry.clone(),
+            thread: conversation.clone(),
+            sender: p.name.clone(),
+            address: p.address.clone(),
+            recipients: std.text.join(p.to, ", "),
+            cc: std.text.join(p.cc, ", "),
+            subject: p.subject.clone(),
+            date: p.date_ms.to_i64(),
+            text: p.text.clone(),
+            html: "",
+            unread: false,
+            starred: false,
+            mailbox: "sent",
+            files: dl_files(mut db, id)?,
+        }
+        let _ = in_store(mut db, mail, now_ms, false)?
+    }
+    let .Some(rid) = message_rid(mut db, p.account, entry)? else { fail Fault { kind: .Storage } }
+    if prior is .None {
+        exec(mut db, "UPDATE messages SET mid = ?2, refs = ?3 WHERE rid = ?1",
+            [.Int(rid), .Text(p.mid.clone()), .Text(texts_json(p.references))])?
+    }
+    if source.len > 0 { retain_source(mut db, p.account, entry, source)? }
+    if remote.len() > 0 && (copy_cid(mut db, p.account, remote)? is .None) {
+        let labels: Vec<str> = []
+        let sent: Option<str> = place_for_role(mut db, p.account, PlaceRole.Sent)?
+        if sent is .Some(key) { labels.push(key.clone()) }
+        let epoch: i64 = stream_epoch(mut db, p.account, "")?
+        let _ = copy_add(mut db, p.account, remote, rid, "", epoch, SyncSeen { uid: 0, unread: false, starred: false }, labels)?
+    }
+    exec(mut db, "UPDATE outbox SET state = 'accepted', remote = nullif(?2, ''), filed = ?3,
+            filing = CASE WHEN ?2 = '' THEN 'pending' ELSE 'confirmed' END, conversation = ?4, waiting = '', settled_ms = ?5
+        WHERE id = ?1", [.Int(id), .Text(remote.clone()), .Text(entry), .Text(conversation), .UInt(now_ms)])?
+    dl_retire(mut db, id, now_ms)?
+    let _ = bump(mut db)?
+}
+
+/// An answer for a different try cannot settle this one. A late acceptance wins even after
+/// the person asked to retry, up to the moment a worker actually claims the new try.
+pub fn dl_settle(mut db: sqlite.Db, id: i64, attempt: i64, outcome: Delivered, now_ms: u64) -> SendState needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let current: SendState = dl_state(mut db, id)?
+    if attempt < 1 || attempt != current.attempt { fail stale() }
+    let active: bool = current.state == "submitting" || current.state == "uncertain"
+    match outcome {
+        .Accepted { remote, thread, source } => {
+            if current.state == "accepted" { return current }
+            if !active && current.state != "unconfirmed" && current.state != "held" { fail stale() }
+            dl_accept(mut db, id, remote, thread, source, now_ms)?
+        },
+        .Rejected(failure) => {
+            if !active { fail stale() }
+            exec(mut db, "UPDATE outbox SET state = 'rejected', failure = ?2, waiting = '', settled_ms = ?3 WHERE id = ?1",
+                [.Int(id), .Text(dl_failure_json(failure)), .UInt(now_ms)])?
+            exec(mut db, "UPDATE drafts SET state = 'open' WHERE state = 'sending'
+                AND (account, id) = (SELECT account, draft FROM outbox WHERE id = ?1)", [.Int(id)])?
+            if db.changes() != 1 { fail Fault { kind: .Storage } }
+        },
+        .NotSent { reason, retry_ms } => {
+            if !active { fail stale() }
+            let due: u64 = std.num.max<u64>(now_ms, retry_ms)
+            exec(mut db, "UPDATE outbox SET state = 'held', due_ms = ?2, waiting = ?3 WHERE id = ?1",
+                [.Int(id), .UInt(due), .Text(dl_waiting(reason))])?
+        },
+        .Uncertain => {
+            if current.state == "uncertain" { return current }
+            if current.state != "submitting" { fail stale() }
+            exec(mut db, "UPDATE outbox SET state = 'uncertain' WHERE id = ?1", [.Int(id)])?
+        },
+        .Unconfirmed => {
+            if current.state == "unconfirmed" { return current }
+            if current.state != "uncertain" { fail stale() }
+            exec(mut db, "UPDATE outbox SET state = 'unconfirmed' WHERE id = ?1", [.Int(id)])?
+        },
+    }
+    dl_state(mut db, id)?
+}
+
+/// Refuses the claimed, unsent try `attempt` of outbox entry `id` after a pre-send check at the
+/// provider: nothing of this try ever left this machine. With `maybe` (`MaybeSentElsewhere`),
+/// nothing is proven, so the entry is rejected and its local draft is open again for the person
+/// to inspect or release with `SendAnyway`. Without `maybe` (`SentElsewhere`), a genuine copy was
+/// already sent from another device: the entry is rejected, the local draft and its continuation
+/// link are removed for good, and any `draft_remote` record is marked `'sent'` (leaving any claim
+/// in flight to its worker) without filing a local Sent copy or bumping the mail revision.
+pub fn dl_refuse_sent(mut db: sqlite.Db, id: i64, attempt: i64, entry: str, maybe: bool, now_ms: u64) -> SendState needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let current: SendState = dl_state(mut db, id)?
+    if attempt < 1 || attempt != current.attempt || current.state != "submitting" { fail stale() }
+    if entry.len() > 1024 { fail invalid() }
+    for i in 0..entry.len() {
+        let b: u8 = entry.byte(i)
+        if b < 32 || b == 127 { fail invalid() }
+    }
+    let o: Out = Out.new()
+    o.obj()
+    o.key(if maybe { "MaybeSentElsewhere" } else { "SentElsewhere" })
+    o.obj()
+    if entry.len() > 0 {
+        o.field_text("entry", entry)
+    } else {
+        o.field_null("entry")
+    }
+    o.end_obj()
+    o.end_obj()
+    let failure: str = o.finish()
+    exec(mut db, "UPDATE outbox SET state = 'rejected', failure = ?2, waiting = '', settled_ms = ?3 WHERE id = ?1",
+        [.Int(id), .Text(failure), .UInt(now_ms)])?
+    if maybe {
+        exec(mut db, "UPDATE drafts SET state = 'open' WHERE state = 'sending'
+            AND (account, id) = (SELECT account, draft FROM outbox WHERE id = ?1)", [.Int(id)])?
+        if db.changes() != 1 { fail Fault { kind: .Storage } }
+    } else {
+        exec(mut db, "DELETE FROM drafts WHERE state = 'sending'
+            AND (account, id) = (SELECT account, draft FROM outbox WHERE id = ?1)", [.Int(id)])?
+        if db.changes() != 1 { fail Fault { kind: .Storage } }
+        let .Some(draft) = find_text(mut db, "SELECT draft FROM outbox WHERE id = ?1", [.Int(id)])? else {
+            fail Fault { kind: .Storage }
+        }
+        exec(mut db, "DELETE FROM draft_continues WHERE account = ?1 AND draft = ?2",
+            [.Text(current.account.clone()), .Text(draft.clone())])?
+        exec(mut db, "UPDATE draft_remote SET state = 'sent', keep = 0, reason = '', next_ms = NULL, settled_ms = ?3
+            WHERE account = ?1 AND draft = ?2",
+            [.Text(current.account.clone()), .Text(draft.clone()), .UInt(now_ms)])?
+    }
+    dl_state(mut db, id)?
+}
+
+/// A provider copy can resolve a lost delivery answer. It can never claim an untried send.
+/// Only the account's own Sent place proves a send: a message that merely carries the same
+/// Message-ID somewhere else (anyone can write one into mail they send) settles nothing.
+/// The pull already has the message, and owns the revision change for its whole batch.
+pub fn dl_seen(mut db: sqlite.Db, account: str, mid: str, rid: i64, key: str, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if mid.len() == 0 || key.len() == 0 { return false }
+    let id: i64 = 0
+    let accepted: bool = false
+    let entry: str = ""
+    let conversation: str = ""
+    {
+        let st = db.prepare("SELECT o.id, o.state, m.id, m.thread FROM outbox o JOIN messages m ON m.account = o.account AND m.rid = ?3
+            WHERE o.account = ?1 AND o.mid = ?2 AND m.mid = o.mid AND m.address = o.sender COLLATE NOCASE
+            AND (o.state IN ('accepted', 'submitting', 'uncertain', 'unconfirmed') OR (o.state = 'held' AND o.attempt >= 1))
+            AND EXISTS (SELECT 1 FROM copies c WHERE c.account = o.account AND c.key = ?4 AND c.rid = m.rid AND (
+                EXISTS (SELECT 1 FROM places p WHERE p.account = c.account AND p.key = c.place AND p.role = 'sent')
+                OR EXISTS (SELECT 1 FROM json_each(c.labels) l JOIN places p ON p.account = c.account AND p.key = l.value WHERE p.role = 'sent')))")?
+        defer { let _ = try st.close() }
+        bind(mut st, [.Text(account.clone()), .Text(mid.clone()), .Int(rid), .Text(key.clone())])?
+        if !st.step()? { return false }
+        id = st.int(0)?
+        accepted = st.text(1)? == "accepted"
+        entry = st.text(2)?
+        conversation = st.text(3)?
+    }
+    if accepted {
+        exec(mut db, "UPDATE outbox SET filing = 'confirmed', remote = coalesce(remote, ?2) WHERE id = ?1",
+            [.Int(id), .Text(key.clone())])?
+    } else {
+        exec(mut db, "UPDATE outbox SET state = 'accepted', filing = 'confirmed', filed = ?2, remote = ?3,
+                conversation = ?4, waiting = '', settled_ms = ?5 WHERE id = ?1",
+            [.Int(id), .Text(entry), .Text(key.clone()), .Text(conversation), .UInt(now_ms)])?
+        dl_retire(mut db, id, now_ms)?
+    }
+    true
+}

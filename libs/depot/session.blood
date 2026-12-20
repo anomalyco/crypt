@@ -1,0 +1,274 @@
+/// session: one client's WebSocket after the upgrade, as plain data. Bytes the peer sent go in,
+/// requests for the engine and frames to send come out; no socket, clock or channel is touched
+/// here, so every frame a client can send is a value to test.
+namespace depot
+
+/// What a socket is after a call.
+@derive(Eq, Show, Copy)
+pub enum Life {
+    /// Frames flow both ways.
+    Open
+    /// A close frame is queued in `tx`: nothing more is read. The owner writes `tx` out, ends its
+    /// side and lets the peer close.
+    Closing
+}
+
+pub struct Session {
+    /// Requests read and not yet handed to the engine, oldest first; at most `MAX_REQUESTS`.
+    priv waiting: Vec<Ask>
+    /// Recent ids belong to this socket alone, and retain no mail or keys.
+    priv recent: Vec<u64> = []
+    /// A text message arriving in fragments: its bytes so far.
+    priv partial: std.bytes.Bytes
+    priv fragmented: bool
+    /// When a frame last came from the client, and when it was last pinged (monotonic ms).
+    priv heard_ms: u64
+    priv pinged_ms: u64
+    priv life: Life
+}
+
+/// Whether `code` may appear on the wire in a close frame (RFC 6455 §7.4).
+fn ws_close_code_valid(code: u16) -> bool {
+    (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999)
+}
+
+/// Queues a close frame with `code`, drops any partial fragment and unread input, and marks `s`
+/// closing. Requests already queued stay until `forget` or `stop` returns their bytes to `room`.
+fn ws_close(mut s: Session, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, code: u16) -> Life {
+    push_close(mut tx, code)
+    s.partial = std.bytes.Bytes.new()
+    s.fragmented = false
+    s.life = .Closing
+    rx.clear()
+    .Closing
+}
+
+/// Handles one complete text message: validates UTF-8, parses the request envelope, queues a
+/// command when `waiting` and `room` allow (or replies `Full`), replies inline on a refusal, or
+/// returns the close code when the message ends the socket.
+fn ws_on_message(mut s: Session, bytes: [u8], mut room: u64, mut tx: std.bytes.Bytes) -> Option<u16> {
+    if !std.bytes.is_valid_utf8(bytes) { return .Some(CLOSE_BAD_TEXT) }
+    match read_message(bytes) {
+        .Command { ask } => {
+            if s.waiting.len() >= MAX_REQUESTS || ask.command.len() + ask.key.len() > room {
+                push_reply(mut tx, ask.id, Fault.Full.outcome())
+            } else {
+                room -= ask.command.len() + ask.key.len()
+                s.waiting.push(move ask)
+            }
+            .None
+        }
+        .Refuse { id, fault } => {
+            push_reply(mut tx, id, fault.outcome())
+            .None
+        }
+        .Unreadable => .Some(CLOSE_UNSUPPORTED)
+    }
+}
+
+/// A session not yet begun: holds nothing and allocates nothing.
+pub fn Session.new() -> Session {
+    Session { waiting: [], partial: std.bytes.Bytes.new(), fragmented: false, heard_ms: 0, pinged_ms: 0, life: .Open }
+}
+
+/// Begins the session at `now_ms`: queues `hello` (with `account_count`) and `ready` in `tx`.
+pub fn Session.begin(mut s: Session, account_count: u64, now_ms: u64, mut tx: std.bytes.Bytes) {
+    s.heard_ms = now_ms
+    s.pinged_ms = now_ms
+    push_text(mut tx, hello(account_count))
+    push_text(mut tx, READY)
+}
+
+/// Takes every whole frame at the front of `rx` and drops it from `rx`; part of a frame stays
+/// for the next call. Requests join the queue while there is a place among `MAX_REQUESTS` and
+/// their command fits in `room` (which shrinks by its length); otherwise they are answered
+/// `Full`. Pongs, refusals and a close are queued in `tx`. Once it answers `Closing`, `rx` is
+/// emptied and later calls read nothing.
+pub fn Session.receive(mut s: Session, mut rx: std.bytes.Bytes, now_ms: u64, mut room: u64, mut tx: std.bytes.Bytes) -> Life {
+    if s.life is .Closing {
+        rx.clear()
+        return .Closing
+    }
+    let total: u64 = rx.len()
+    let used: u64 = 0
+    while used < total {
+        let decoded: http.WsDecoded = http.ws_decode_frame(rx.view_range(used, total), FRAME_LIMIT)
+        match decoded {
+            .Incomplete => break
+            .Malformed => return ws_close(mut s, mut rx, mut tx, CLOSE_PROTOCOL)
+            .TooLarge { .. } => return ws_close(mut s, mut rx, mut tx, CLOSE_TOO_BIG)
+            .Frame { frame, consumed } => {
+                if !frame.masked || consumed == 0 {
+                    return ws_close(mut s, mut rx, mut tx, CLOSE_PROTOCOL)
+                }
+                s.heard_ms = now_ms
+                used += consumed
+                if frame.opcode == http.WS_OPCODE_TEXT {
+                    if s.fragmented {
+                        return ws_close(mut s, mut rx, mut tx, CLOSE_PROTOCOL)
+                    }
+                    if frame.fin {
+                        if ws_on_message(mut s, frame.payload, mut room, mut tx) is .Some(code) {
+                            return ws_close(mut s, mut rx, mut tx, code)
+                        }
+                    } else {
+                        s.fragmented = true
+                        s.partial.clear()
+                        s.partial.push_bytes(frame.payload)
+                    }
+                } else if frame.opcode == http.WS_OPCODE_CONTINUATION {
+                    if !s.fragmented {
+                        return ws_close(mut s, mut rx, mut tx, CLOSE_PROTOCOL)
+                    }
+                    if frame.payload.len() > FRAME_LIMIT - s.partial.len() {
+                        return ws_close(mut s, mut rx, mut tx, CLOSE_TOO_BIG)
+                    }
+                    s.partial.push_bytes(frame.payload)
+                    if frame.fin {
+                        s.fragmented = false
+                        let assembled: std.bytes.Bytes = std.mem.replace(mut s.partial, std.bytes.Bytes.new())
+                        if ws_on_message(mut s, assembled, mut room, mut tx) is .Some(code) {
+                            return ws_close(mut s, mut rx, mut tx, code)
+                        }
+                    }
+                } else if frame.opcode == http.WS_OPCODE_BINARY {
+                    if s.fragmented {
+                        return ws_close(mut s, mut rx, mut tx, CLOSE_PROTOCOL)
+                    }
+                    return ws_close(mut s, mut rx, mut tx, CLOSE_UNSUPPORTED)
+                } else if frame.opcode == http.WS_OPCODE_PING {
+                    push_frame(mut tx, http.WS_OPCODE_PONG, frame.payload)
+                } else if frame.opcode == http.WS_OPCODE_PONG {
+                    ()
+                } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                    if frame.payload.len() == 0 {
+                        return ws_close(mut s, mut rx, mut tx, CLOSE_NORMAL)
+                    }
+                    if frame.payload.len() == 1 {
+                        return ws_close(mut s, mut rx, mut tx, CLOSE_PROTOCOL)
+                    }
+                    let code: u16 = (frame.payload[0].to_u16() << 8) | frame.payload[1].to_u16()
+                    let view: [u8] = frame.payload.view_of()
+                    let reason: [u8] = view[2..frame.payload.len()]
+                    let reply: u16 = if ws_close_code_valid(code) && std.bytes.is_valid_utf8(reason) {
+                        code
+                    } else {
+                        CLOSE_PROTOCOL
+                    }
+                    return ws_close(mut s, mut rx, mut tx, reply)
+                } else {
+                    return ws_close(mut s, mut rx, mut tx, CLOSE_PROTOCOL)
+                }
+            }
+        }
+    }
+    if used > 0 { rx.consume(used) }
+    .Open
+}
+
+/// How many requests wait for the engine.
+pub fn Session.pending(s: Session) -> u64 {
+    s.waiting.len()
+}
+
+/// A cancellation already on this socket may pass the read it names, but
+/// never a reuse of that request id or a prior use of its own receipt key.
+fn part_stop(s: Session) -> u64 {
+    if !(s.waiting[0].part is .Fetch) { return 0 }
+    for i in 1..s.waiting.len() {
+        if s.waiting[i].id == s.waiting[0].id { break }
+        let .Cancel { request } = s.waiting[i].part else { continue }
+        if request != s.waiting[0].id { continue }
+        if s.waiting[i].key != "" {
+            for j in 0..i { if s.waiting[j].key == s.waiting[i].key { return 0 } }
+        }
+        return i
+    }
+    0
+}
+
+fn session_pop(mut s: Session, index: u64, mut room: u64) -> Option<Ask> {
+    let ask: Ask = try { s.waiting.remove(index)? } catch { std.NotFound { .. } => return .None }
+    room += ask.command.len() + ask.key.len()
+    if index != 0 {
+        ask.part = .Stop { key: s.waiting[0].key.clone() }
+    } else if ask.part is .Cancel { request } && s.recent.contains(request) {
+        ask.part = .Finished
+    }
+    if s.recent.len() == MAX_REQUESTS { let _ = try s.recent.remove(0) }
+    s.recent.push(ask.id)
+    .Some(move ask)
+}
+
+pub fn Session.take(mut s: Session, mut room: u64) -> Option<Ask> {
+    if s.waiting.len() == 0 { return .None }
+    let index = part_stop(s)
+    session_pop(mut s, index, mut room)
+}
+
+/// Called only for a fresh, accepted cancellation. No other command or
+/// socket event intervenes between take and the owner's reply.
+fn Session.stop_part(mut s: Session, mut room: u64, mut tx: std.bytes.Bytes) {
+    if session_pop(mut s, 0, mut room) is .Some(fetch) {
+        push_reply(mut tx, fetch.id, Fault.Stale.outcome())
+    }
+}
+
+/// Queues the reply to request `id` in `tx`. `outcome` is `{"ok":…}` or `{"err":…}` as it is sent.
+pub fn Session.answer(mut s: Session, id: u64, outcome: str, mut tx: std.bytes.Bytes) {
+    if s.life is .Open { push_reply(mut tx, id, outcome) }
+}
+
+/// When `tick` next has something to do (monotonic ms).
+pub fn Session.deadline(s: Session) -> u64 {
+    let idle_at: u64 = s.heard_ms + IDLE_MS
+    let ping_at: u64 = s.pinged_ms + PING_EVERY_MS
+    if idle_at < ping_at { idle_at } else { ping_at }
+}
+
+/// The clock reads `now_ms`: pings a client not pinged for `PING_EVERY_MS`, and closes `1001`
+/// one not heard from for `IDLE_MS`.
+pub fn Session.tick(mut s: Session, now_ms: u64, mut tx: std.bytes.Bytes) -> Life {
+    if s.life is .Closing { return .Closing }
+    if now_ms >= s.heard_ms + IDLE_MS {
+        push_close(mut tx, CLOSE_AWAY)
+        s.partial = std.bytes.Bytes.new()
+        s.fragmented = false
+        s.life = .Closing
+        return .Closing
+    }
+    if now_ms >= s.pinged_ms + PING_EVERY_MS {
+        push_frame(mut tx, http.WS_OPCODE_PING, "")
+        s.pinged_ms = now_ms
+    }
+    .Open
+}
+
+/// The service stops: every waiting request is answered `Closed` (its bytes back in `room`),
+/// then `stopped`, then close `1001`.
+pub fn Session.stop(mut s: Session, mut room: u64, mut tx: std.bytes.Bytes) -> Life {
+    if s.life is .Open {
+        let closed: str = Fault.Closed.outcome()
+        for ask in s.waiting {
+            push_reply(mut tx, ask.id, closed)
+            room += ask.command.len() + ask.key.len()
+        }
+        s.waiting = []
+        s.partial = std.bytes.Bytes.new()
+        s.fragmented = false
+        push_text(mut tx, STOPPED)
+        push_close(mut tx, CLOSE_AWAY)
+        s.life = .Closing
+    } else {
+        s.forget(mut room)
+    }
+    .Closing
+}
+
+/// The socket is gone: what waited is dropped and its bytes go back to `room`.
+pub fn Session.forget(mut s: Session, mut room: u64) {
+    for ask in s.waiting { room += ask.command.len() + ask.key.len() }
+    s.waiting = []
+    s.partial = std.bytes.Bytes.new()
+    s.fragmented = false
+}

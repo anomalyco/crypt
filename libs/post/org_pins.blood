@@ -1,0 +1,143 @@
+/// Pins: conversations the person keeps at the top of their inbox, the undo of each `Pin`,
+/// and what a list reads to show them in a group of their own.
+namespace post
+
+/// `Command::Pin { keys: Vec<Key>, on: bool }`: pins (on) or unpins the conversations named.
+/// A key named twice counts once; one whose conversation this store does not have is left
+/// out; more than `ORG_KEYS_MAX` keys, or a key of an unknown account, is Invalid. Answers
+/// `{"Action": op}` where op is `ORG_PIN_BASE` + the new `org_pin_ops` row (its items say,
+/// for each conversation whose state changed, what it was), or `"NoChange"` when every one
+/// was already so. A change moves the revision once (`org_settle`).
+pub fn org_pin(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let keys: Vec<Key> = want_keys(args, "keys")?
+    let on: bool = want_bool(args, "on")?
+    if keys.len() > ORG_KEYS_MAX { fail invalid() }
+    let before: u64 = revision(mut db)?
+    if !is_null(field(args, "revision")) && want_uint(args, "revision")? != before { fail stale() }
+    let id: i64 = 0
+    for k in keys {
+        if !account_exists(mut db, k.account)? { fail invalid() }
+        if !thread_exists(mut db, k.account, k.id)? { continue }
+        // Read after each write: a repeated key is already in the requested state.
+        let was: Option<i64> = find_int(mut db, "SELECT at_ms FROM org_pins WHERE account = ?1 AND thread = ?2",
+            [.Text(k.account.clone()), .Text(k.id.clone())])?
+        let pinned: bool = !(was is .None)
+        if pinned == on { continue }
+        if id == 0 {
+            exec(mut db, "INSERT INTO org_pin_ops (at_ms) VALUES (?1)", [.UInt(now_ms)])?
+            id = db.last_insert_rowid()
+        }
+        exec(mut db, "INSERT INTO org_pin_items (op, account, thread, pinned, was_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+            [.Int(id), .Text(k.account.clone()), .Text(k.id.clone()), .Bool(on), int_or_null(was)])?
+        if on {
+            exec(mut db, "INSERT INTO org_pins (account, thread, at_ms) VALUES (?1, ?2, ?3)",
+                [.Text(k.account.clone()), .Text(k.id.clone()), .UInt(now_ms)])?
+        } else {
+            exec(mut db, "DELETE FROM org_pins WHERE account = ?1 AND thread = ?2",
+                [.Text(k.account.clone()), .Text(k.id.clone())])?
+        }
+    }
+    if id == 0 {
+        out.text("NoChange")
+        return
+    }
+    let _ = org_settle(mut db, before, true)?
+    out.obj()
+    out.field_int("Action", ORG_PIN_BASE + id)
+    out.end_obj()
+}
+
+/// Takes one pin op back (`op` >= `ORG_PIN_BASE`): each conversation it changed is pinned as
+/// it was before (with its old time) or unpinned again, where the conversation still exists.
+/// Stale when the op is unknown or was undone already. Moves the revision once.
+pub fn org_pin_undo(mut db: sqlite.Db, op: i64, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if op < ORG_PIN_BASE { fail stale() }
+    let id: i64 = op - ORG_PIN_BASE
+    if !has_row(mut db, "SELECT 1 FROM org_pin_ops WHERE id = ?1 AND undone = 0", [.Int(id)])? { fail stale() }
+    let before: u64 = revision(mut db)?
+    // A deleted thread lost its pin by cascade. Do not recreate it from the undo record.
+    exec(mut db, "DELETE FROM org_pins WHERE (account, thread) IN (
+        SELECT account, thread FROM org_pin_items WHERE op = ?1 AND was_ms IS NULL)", [.Int(id)])?
+    exec(mut db, "INSERT OR REPLACE INTO org_pins (account, thread, at_ms)
+        SELECT i.account, i.thread, i.was_ms FROM org_pin_items i
+        JOIN threads t ON t.account = i.account AND t.id = i.thread
+        WHERE i.op = ?1 AND i.was_ms IS NOT NULL", [.Int(id)])?
+    exec(mut db, "UPDATE org_pin_ops SET undone = 1, undone_ms = ?2 WHERE id = ?1", [.Int(id), .UInt(now_ms)])?
+    let _ = org_settle(mut db, before, true)?
+}
+
+/// `Command::UndoPin(i64)`: `org_pin_undo`, then `"Configured"`. Stale for an op below
+/// `ORG_PIN_BASE`.
+pub fn org_pin_undo_cmd(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    org_pin_undo(mut db, as_int(args)?, now_ms)?
+    out.text("Configured")
+}
+
+/// `Command::Pinned`: `{"Pinned": [Key, ...]}`, most recently pinned first (then by account
+/// and conversation id).
+pub fn org_pinned(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let _ = now_ms
+    if !is_null(args) { fail invalid() }
+    let st = db.prepare("SELECT account, thread FROM org_pins ORDER BY at_ms DESC, account, thread")?
+    defer { let _ = try st.close() }
+    out.obj()
+    out.key("Pinned")
+    out.list()
+    while st.step()? {
+        out.key_value(st.text(0)?, st.text(1)?)
+    }
+    out.end_list()
+    out.end_obj()
+}
+
+/// Whether the conversation is pinned (a list row's `pinned`).
+pub fn org_is_pinned(mut db: sqlite.Db, account: str, thread: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    has_row(mut db, "SELECT 1 FROM org_pins WHERE account = ?1 AND thread = ?2", [.Text(account.clone()), .Text(thread.clone())])?
+}
+
+/// One pinned conversation's row in a list: the mailbox that shows it, and its key.
+pub struct org_PinSlot {
+    mailbox: str
+    account: str
+    thread: str
+}
+
+/// `scope` as the rows under a list's "Pinned" group are read: the same mailboxes, less the
+/// pinned conversations when `apart` (the list has that group); else as it is.
+pub fn org_pins_apart(scope: Scope, apart: bool) -> Scope {
+    Scope { id: scope.id.clone(), role: scope.role.clone(), account: scope.account.clone(), name: scope.name.clone(), unpinned: apart, since: scope.since }
+}
+
+/// What `Scope.on` adds for such a scope: a list's rows (`slots s`) whose conversation is
+/// not pinned. Constant SQL.
+pub fn org_unpinned_sql() -> str {
+    " AND NOT EXISTS (SELECT 1 FROM org_pins op WHERE op.account = s.account AND op.thread = s.thread)"
+}
+
+/// How many pinned conversations the list `scope` shows, among those `narrow` keeps: a SQL
+/// fragment over the list's `slots s` and `threads t` (" AND t.category = 'People'"), or "".
+/// `scope` is the whole list's, never one made by `org_pins_apart`.
+pub fn org_pinned_count(mut db: sqlite.Db, scope: Scope, narrow: str) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !has_row(mut db, "SELECT 1 FROM org_pins LIMIT 1", [])? { return 0 }
+    let place: str = scope.on("s.mailbox")
+    let st = db.prepare("SELECT count(*) FROM org_pins op JOIN slots s ON s.account = op.account AND s.thread = op.thread JOIN threads t ON t.account = s.account AND t.id = s.thread WHERE ${place}${narrow}")?
+    defer { let _ = try st.close() }
+    bind(mut st, [scope.param()])?
+    if !st.step()? { return 0 }
+    st.int(0)?.to_u64()
+}
+
+/// Those conversations' rows, most recently pinned first (then newest first, then by key):
+/// `take` of them from the `offset`th.
+pub fn org_pinned_slots(mut db: sqlite.Db, scope: Scope, narrow: str, offset: u64, take: u64) -> Vec<org_PinSlot> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let rows: Vec<org_PinSlot> = []
+    if take == 0 { return rows }
+    let place: str = scope.on("s.mailbox")
+    let st = db.prepare("SELECT s.mailbox, s.account, s.thread FROM org_pins op JOIN slots s ON s.account = op.account AND s.thread = op.thread JOIN threads t ON t.account = s.account AND t.id = s.thread WHERE ${place}${narrow} ORDER BY op.at_ms DESC, s.date DESC, s.account ASC, s.thread ASC LIMIT ?2 OFFSET ?3")?
+    defer { let _ = try st.close() }
+    bind(mut st, [scope.param(), .UInt(take), .UInt(offset)])?
+    while st.step()? {
+        rows.push(org_PinSlot { mailbox: st.text(0)?, account: st.text(1)?, thread: st.text(2)? })
+    }
+    rows
+}

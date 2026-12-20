@@ -1,0 +1,362 @@
+/// Add account's form (docs/style.md of the Rust app, "Adding an account"): a tier-3 sheet in
+/// Settings' place. Every step has one shape: the form's name, the address (with Change once
+/// it is given), at most one sentence, the fields, one line whose room is kept for what is
+/// wrong, one solid button the form's whole width, and Cancel as plain words under it. The
+/// keys start in the field that needs typing, Return goes on and Escape puts the form away.
+/// No password is ever typed or drawn here: the Mac's own secure field takes it
+/// (setup.blood `setup_prompt`). The two ways in (Settings' accounts, a mailbox with no mail)
+/// are declared here too and show only where the host offers them.
+namespace crypt
+
+const SETUP_W: f32 = 520.0
+const SETUP_PAD: f32 = 24.0
+/// The form's name, and the address line under it once the address is given.
+const SETUP_TITLE_H: f32 = 28.0
+const SETUP_FIELD_H: f32 = 36.0
+const SETUP_ROW_GAP: f32 = 8.0
+const SETUP_KEY_H: f32 = 36.0
+const SETUP_LINK_H: f32 = 24.0
+/// A line of the small type, where sentences stand under each other.
+const SETUP_PITCH: f32 = 17.0
+/// The air between the form's parts, top to bottom.
+const SETUP_UNDER_TITLE: f32 = 8.0
+const SETUP_OVER_FIELDS: f32 = 14.0
+const SETUP_OVER_STATUS: f32 = 8.0
+const SETUP_OVER_KEY: f32 = 10.0
+const SETUP_OVER_LINKS: f32 = 8.0
+
+/// The form's fields' identities: the layer, then the keys down to each (`draw_setup`).
+fn setup_all() -> ui.Id { root_id().child("setup").child("place").child("sheet").child("all") }
+
+pub fn fid_setup(field: SetupField) -> ui.Id {
+    match field {
+        .Address => setup_all().child("address").child("q")
+        .Host => setup_all().child("fields").child("host").child("well").child("q")
+        .Port => setup_all().child("fields").child("port").child("well").child("q")
+        .User => setup_all().child("fields").child("user").child("well").child("q")
+    }
+}
+
+/// The form's solid button.
+pub fn fid_setup_go() -> ui.Id { setup_all().child("go") }
+
+/// The form's name: the first account is the person's mail, any later one an account.
+fn setup_title(s: Shell) -> str {
+    if s.setup.smtp { return "Set up sending" }
+    if s.setup.rejoin != "" { return "Sign in again" }
+    if s.dir.accounts.len() == 0 { "Add your mail" } else { "Add an account" }
+}
+
+/// The step's one sentence.
+fn setup_sentence(s: Shell) -> str {
+    if s.setup.google.active { return google_sentence(s) }
+    if s.setup.microsoft.active { return microsoft_sentence(s) }
+    if s.setup.step is .Server && !s.setup.smtp {
+        let advice = setup_advice(s)
+        if advice != "" { return advice }
+    }
+    match s.setup.step {
+        .Address => "Mail is kept on this device. There’s no Crypt account."
+        .Server | .Asking => if s.setup.smtp { "Sign in to SMTP with TLS. Messages wait in Outbox until you send them." }
+            else { "Read mail over IMAP with TLS. Saved in your system keychain." }
+        .Held | .Connecting => "Your password isn’t saved until Crypt finishes connecting."
+    }
+}
+
+/// What the line over the button says: what is wrong, else where a waiting sign-in stands.
+fn setup_status_words(s: Shell) -> str {
+    if s.setup.problem != "" { return s.setup.problem.clone() }
+    if s.setup.google.active { return "" }
+    if s.setup.microsoft.active { return microsoft_status(s) }
+    if s.setup.step is .Held { return "Nothing has been sent to ${s.setup.entry.host} yet." }
+    ""
+}
+
+/// The solid button's words, by the step.
+fn setup_go_words(s: Shell) -> str {
+    if s.setup.google.active {
+        if s.setup.step is .Held { return "Waiting for Google…" }
+        if s.setup.step is .Connecting { return "Connecting…" }
+        return if s.setup.google.bundled || s.vw < 422.0 { "Sign in with Google…" } else { "Choose file and sign in with Google…" }
+    }
+    if s.setup.microsoft.active { return microsoft_go_words(s) }
+    match s.setup.step {
+        .Address => "Continue"
+        .Server => if setup_method(s.setup) is .Gmail | .AppPassword { "Enter app password…" } else { "Enter password…" }
+        .Asking => "Waiting for your password…"
+        .Held => "Waiting to connect…"
+        .Connecting => "Connecting…"
+    }
+}
+
+/// Reserve another line when word wrapping can carry a sentence past two lines.
+fn setup_words_h(text: str, inner: f32) -> f32 {
+    let w = lnk_wide(text, PT_META, false)
+    if w > inner * 1.8 { 3.0 * SETUP_PITCH } else if w > inner { 2.0 * SETUP_PITCH } else { SETUP_PITCH }
+}
+
+/// How tall the form's content stands at its step, every part of it a fixed height.
+fn setup_height(s: Shell, inner: f32) -> f32 {
+    let fields: f32 = if s.setup.step is .Address { SETUP_FIELD_H }
+        else if s.setup.google.active { SETUP_TITLE_H }
+        else if s.setup.microsoft.active { SETUP_TITLE_H + microsoft_fields_h(s) }
+        else { SETUP_TITLE_H + 3.0 * SETUP_FIELD_H + 2.0 * SETUP_ROW_GAP }
+    2.0 * SETUP_PAD + SETUP_TITLE_H + SETUP_UNDER_TITLE + setup_words_h(setup_sentence(s), inner) + SETUP_OVER_FIELDS
+        + fields + SETUP_OVER_STATUS + (if setup_help(s) != "" { SETUP_LINK_H } else { setup_words_h(setup_status_words(s), inner) }) + SETUP_OVER_KEY + SETUP_KEY_H
+        + SETUP_OVER_LINKS + SETUP_LINK_H
+}
+
+/// The same for the tallest step, the server's with a line for each sentence: the sheet's top
+/// stands where that one would be centred, so the form's name never moves from step to step.
+fn setup_tallest() -> f32 {
+    2.0 * SETUP_PAD + 2.0 * SETUP_TITLE_H + SETUP_UNDER_TITLE + SETUP_PITCH + SETUP_OVER_FIELDS
+        + 3.0 * SETUP_FIELD_H + 2.0 * SETUP_ROW_GAP + SETUP_OVER_STATUS + SETUP_PITCH + SETUP_OVER_KEY + SETUP_KEY_H
+        + SETUP_OVER_LINKS + SETUP_LINK_H
+}
+
+/// The form, a sheet layer directly under the root stack. A press outside it does nothing:
+/// what was typed is only put away by Escape or Cancel.
+pub fn draw_setup(s: Shell, mut v: ui.slab.View<Act>) {
+    // One sheet at a time, as Settings: the renderer sets every word of the overlay layer over
+    // every fill on it.
+    if s.palette.open { return }
+    let k = s.look()
+    let width = std.num.min<f32>(SETUP_W, ui.nonneg_f32(s.vw - 48.0))
+    let side = ui.nonneg_f32((s.vw - width) / 2.0)
+    let inner = ui.nonneg_f32(width - 2.0 * SETUP_PAD)
+    // A window too short for the form scrolls what it holds.
+    let room = ui.nonneg_f32(s.vh - 48.0)
+    let height = setup_height(s, inner)
+    let tall = height > room
+    let top: f32 = if tall { 24.0 } else { std.num.max<f32>(24.0, (s.vh - std.num.max<f32>(height, setup_tallest())) / 2.0) }
+    let high: ui.slab.Len = if tall { .Fixed(room) } else { .Hug }
+    let layer = sheet_layer(mut v, "setup", k)
+    let place = v.col("place", .Fill, .Fill, 0.0)
+    v.pad(insets(side, top, side, 24.0))
+    let sheet = v.col("sheet", .Fill, high, 0.0)
+    v.style(sheet_style(k))
+    v.describe_dialog()
+    v.describe(0, setup_title(s))
+    if tall {
+        let body = v.scroll("all", .Fill, .Fill, 0.0)
+        v.pad(ui.slab.Insets.all(SETUP_PAD))
+        setup_content(s, k, inner, mut v)
+        v.end(move body)
+    } else {
+        let body = v.col("all", .Fill, .Hug, 0.0)
+        v.pad(ui.slab.Insets.all(SETUP_PAD))
+        setup_content(s, k, inner, mut v)
+        v.end(move body)
+    }
+    v.end(move sheet)
+    v.end(move place)
+    v.end(move layer)
+}
+
+/// Everything the form holds, in the order Tab walks it.
+fn setup_content(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
+    let title = v.aligned("title", .Fill, .Fixed(SETUP_TITLE_H), 8.0, .Center)
+    label(mut v, "name", setup_title(s), font(17.0, ui.FACE_SEMIBOLD), k.text)
+    v.spacer("gap", .Fill, .Fixed(1.0))
+    keycap(mut v, "esc", "Esc", k)
+    v.end(move title)
+    v.spacer("under_title", .Fill, .Fixed(SETUP_UNDER_TITLE))
+    if s.setup.step is .Address {
+        setup_words(mut v, "about", setup_sentence(s), inner, k.muted)
+        v.spacer("over_fields", .Fill, .Fixed(SETUP_OVER_FIELDS))
+        let well = setup_well(k, "address", .Fill, mut v)
+        v.field_in("q", "Email address", .Fill, .Fill, font(PT_CONTROL, ui.FACE_REGULAR), s.setup.address, on_setup_address)
+        setup_well_end(k, s.setup.address, mut v, move well)
+    } else {
+        setup_who(s, k, inner, mut v)
+        setup_words(mut v, "about", setup_sentence(s), inner, k.muted)
+        v.spacer("over_fields", .Fill, .Fixed(SETUP_OVER_FIELDS))
+        if s.setup.microsoft.active { microsoft_fields(s, k, inner, mut v) }
+        else if !s.setup.google.active { setup_server(s, k, inner, mut v) }
+    }
+    v.spacer("over_status", .Fill, .Fixed(SETUP_OVER_STATUS))
+    if setup_help(s) != "" {
+        let row = v.aligned("app_password", .Fill, .Fixed(SETUP_LINK_H), 0.0, .Center)
+        v.spacer("before", .Fill, .Fixed(1.0))
+        setup_link(s, k, "visit", "Get an app password…", "Open ${s.setup.guide.name}’s app password settings in your browser",
+            .SetupHelp { address: s.setup.address.value.clone() }, mut v)
+        v.spacer("after", .Fill, .Fixed(1.0))
+        v.end(move row)
+    } else {
+        setup_words(mut v, "status", setup_status_words(s), inner, if s.setup.problem != "" { k.bad } else { k.faint })
+    }
+    v.spacer("over_go", .Fill, .Fixed(SETUP_OVER_KEY))
+    setup_go(s, k, mut v)
+    v.spacer("over_links", .Fill, .Fixed(SETUP_OVER_LINKS))
+    setup_links(s, k, inner, mut v)
+}
+
+/// A sentence in the small type, in a cell as tall as the lines it takes: nothing under it
+/// moves when its words change, and an empty one keeps its line.
+fn setup_words(mut v: ui.slab.View<Act>, key: str, text: str, inner: f32, color: ui.Color) {
+    let cell = v.col(key, .Fill, .Fixed(setup_words_h(text, inner)), 0.0)
+    v.style(ui.slab.Style { clip_children: true })
+    v.text_box("t", text, .Fill, .Hug, font(PT_META, ui.FACE_REGULAR))
+    ink(mut v, color)
+    v.end(move cell)
+}
+
+/// A well cut into the sheet for the field declared next: the whole well types.
+fn setup_well(k: Look, key: str, w: ui.slab.Len, mut v: ui.slab.View<Act>) -> ui.slab.Group {
+    let well = v.stack(key, w, .Fixed(SETUP_FIELD_H))
+    v.style(well_style(k, k.well_sheet, R_KEY))
+    well
+}
+
+/// The field just declared in its well: no box of its own, its words on one centred line, a
+/// tone back while they are only its name or stand still, and the keys' ring on the well's
+/// own corners.
+fn setup_well_end(k: Look, f: ui.TextField, mut v: ui.slab.View<Act>, move well: ui.slab.Group) {
+    let id = v.last_id()
+    let y = (SETUP_FIELD_H - LH_CONTROL) / 2.0
+    v.style(ui.slab.Style {
+        fill_color: .Some(ui.Color.clear())
+        ink_color: .Some(if f.value.len() == 0 { k.faint } else if f.read_only { k.muted } else { k.text })
+        pad: insets(12.0, y, 12.0, y), radius: R_KEY, focus_for: id
+    })
+    v.end(move well)
+}
+
+/// The address being added, its middle left out where it is longer than its line, and Change
+/// while it can still be changed.
+fn setup_who(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
+    let changing = s.setup.step is .Server && !s.setup.smtp
+    let link: f32 = if changing { 72.0 } else { 0.0 }
+    let room = ui.nonneg_f32(inner - link) * 0.94
+    let address = middle_fit(s.setup.address.value, lnk_wide(s.setup.address.value, PT_CONTROL, true), room)
+    let row = v.aligned("who", .Fill, .Fixed(SETUP_TITLE_H), 8.0, .Center)
+    line(mut v, "address", address, .Fill, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_MEDIUM), k.text)
+    if changing { setup_link(s, k, "change", "Change", "Change the address", Act.SetupBack, mut v) }
+    v.end(move row)
+}
+
+/// The server's fields, each a row with its name before it: the server, its port, the user
+/// name. They stand still (and a tone back) once they are submitted.
+fn setup_server(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
+    let names: f32 = if inner < 300.0 { 84.0 } else { 104.0 }
+    let rows = v.col("fields", .Fill, .Hug, SETUP_ROW_GAP)
+
+    let server = if s.setup.smtp { "SMTP server" } else { "IMAP server" }
+    let host = setup_row(k, "host", server, names, mut v)
+    let host_well = setup_well(k, "well", .Fill, mut v)
+    v.field_in("q", server, .Fill, .Fill, font(PT_CONTROL, ui.FACE_REGULAR), s.setup.host, on_setup_host)
+    setup_well_end(k, s.setup.host, mut v, move host_well)
+    v.end(move host)
+
+    let port = setup_row(k, "port", "Port", names, mut v)
+    let port_well = setup_well(k, "well", .Fixed(96.0), mut v)
+    v.field_in("q", "Port", .Fill, .Fill, font(PT_CONTROL, ui.FACE_REGULAR), s.setup.port, on_setup_port)
+    setup_well_end(k, s.setup.port, mut v, move port_well)
+    v.spacer("rest", .Fill, .Fixed(1.0))
+    v.end(move port)
+
+    let user = setup_row(k, "user", "Username", names, mut v)
+    let user_well = setup_well(k, "well", .Fill, mut v)
+    v.field_in("q", "Username", .Fill, .Fill, font(PT_CONTROL, ui.FACE_REGULAR), s.setup.user, on_setup_user)
+    setup_well_end(k, s.setup.user, mut v, move user_well)
+    v.end(move user)
+
+    v.end(move rows)
+}
+
+/// A field's row: its name in the names' column, then (declared by the caller) its well.
+fn setup_row(k: Look, key: str, name: str, names: f32, mut v: ui.slab.View<Act>) -> ui.slab.Group {
+    let row = v.aligned(key, .Fill, .Fixed(SETUP_FIELD_H), 0.0, .Center)
+    v.text_box("name", name, .Fixed(names), .Hug, font(PT_CONTROL, ui.FACE_REGULAR))
+    ink(mut v, k.muted)
+    row
+}
+
+/// The form's one solid action, its whole width. While a password is asked for or a sign-in
+/// waits there is nothing to press: it lies flat and says what is waited for.
+fn setup_go(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+    let live = s.setup.step is .Address | .Server
+    if live {
+        let _ = setup_solid(mut v, "go", setup_go_words(s), .Fill, SETUP_KEY_H, s, k, Act.SetupNext)
+        return
+    }
+    v.button_box("go", setup_go_words(s), .Fill, .Fixed(SETUP_KEY_H), font_mid(PT_CONTROL, ui.FACE_MEDIUM), Act.Noop)
+    let y = (SETUP_KEY_H - LH_CONTROL) / 2.0
+    let flat = well_style(k, k.well_sheet, R_KEY)
+    v.style(ui.slab.Style { ink_color: .Some(k.faint), pad: insets(18.0, y, 18.0, y), ..flat })
+    v.describe(ui.slab.DISABLED, "")
+}
+
+/// A surface's one solid action (Detent's primary), `h` tall, its words on one centred line.
+fn setup_solid(mut v: ui.slab.View<Act>, key: str, words: str, w: ui.slab.Len, h: f32, s: Shell, k: Look,
+    move msg: Act) -> ui.Id {
+    v.button_box(key, words, w, .Fixed(h), font_mid(PT_CONTROL, ui.FACE_SEMIBOLD), move msg)
+    let id = v.last_id()
+    let y = ui.nonneg_f32((h - LH_CONTROL) / 2.0)
+    let solid = primary_style(k, id == s.hover, R_KEY)
+    v.style(ui.slab.Style { pad: insets(18.0, y, 18.0, y), focus_for: id, ..solid })
+    id
+}
+
+/// Plain words that are pressed, quiet until the pointer is on them. `said` is what a screen
+/// reader says where the words alone would not do.
+fn setup_link(s: Shell, k: Look, key: str, words: str, said: str, move msg: Act, mut v: ui.slab.View<Act>) {
+    v.button_box(key, words, .Hug, .Fixed(SETUP_LINK_H), font_mid(PT_META, ui.FACE_MEDIUM), move msg)
+    let id = v.last_id()
+    let y = ui.nonneg_f32((SETUP_LINK_H - LH_ROW) / 2.0)
+    v.style(ui.slab.Style {
+        fill_color: .Some(if id == s.hover { k.sheet_lift } else { ui.Color.clear() })
+        ink_color: .Some(if id == s.hover { k.text } else { k.muted })
+        radius: R_ROW, pad: insets(8.0, y, 8.0, y), focus_for: id
+    })
+    if said != "" { v.describe(0, said) }
+}
+
+/// Cancel, under the button: it puts the form away, or lets go of a sign-in that is being
+/// asked for or waiting and returns to the server's fields.
+fn setup_links(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
+    let compact = inner < 408.0
+    let waiting = s.setup.step is .Asking | .Held | .Connecting
+    let row = v.aligned("links", .Fill, .Fixed(SETUP_LINK_H), 0.0, .Center)
+    v.spacer("lead", .Fill, .Fixed(1.0))
+    if secure_input() && s.setup.step is .Server && !s.setup.smtp && s.setup.rejoin == "" && !s.setup.microsoft.active {
+        let method = if s.setup.google.active && setup_method(s.setup) is .Gmail { "Use an app password" }
+            else if s.setup.google.active { "Use IMAP instead" } else { "Sign in with Google" }
+        let label = if compact && !s.setup.google.active { "Google…" } else { method.clone() }
+        setup_link(s, k, "method", label, method, Act.GoogleMode, mut v)
+        v.spacer("between", .Fixed(if compact { 6.0 } else { 24.0 }), .Fixed(1.0))
+    }
+    microsoft_link(s, k, compact, mut v)
+    let words = if s.setup.step is .Connecting { "Close" } else { "Cancel" }
+    setup_link(s, k, "cancel", words, "", if waiting && !(s.setup.step is .Connecting) { Act.SetupBack } else { Act.SetupClose }, mut v)
+    v.spacer("trail", .Fill, .Fixed(1.0))
+    v.end(move row)
+}
+
+// The ways in.
+
+/// Settings' accounts end with the way to add one, a row like theirs: its glyph and its words,
+/// lifted under the pointer.
+pub fn setup_entry_row(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+    let cell = v.col("add_account", .Fill, .Fixed(PRF_ACCOUNT_H), 0.0)
+    let box = v.stack("row", .Fill, .Fill)
+    let id = hit(mut v, "open", "Add account", ui.Color.clear(), k.sheet_lift, s.hover, R_SHEET_ROW, Act.SetupOpen)
+    let tone = if id == s.hover { k.text } else { k.muted }
+    let words = v.aligned("words", .Fill, .Fill, 8.0, .Center)
+    v.decorative()
+    symbol(mut v, "glyph", "plus", 16.0, 13.0, tone)
+    line(mut v, "name", "Add account", .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_MEDIUM), tone)
+    v.end(move words)
+    v.end(move box)
+    v.end(move cell)
+}
+
+/// A mailbox with no mail in it offers the same as its one solid action, centred in the
+/// open column.
+pub fn setup_entry_key(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
+    let row = v.row("add_account", .Fill, .Hug, 0.0)
+    v.spacer("lead", .Fill, .Fixed(1.0))
+    let _ = setup_solid(mut v, "open", "Add account", .Hug, 34.0, s, k, Act.SetupOpen)
+    v.spacer("trail", .Fill, .Fixed(1.0))
+    v.end(move row)
+}

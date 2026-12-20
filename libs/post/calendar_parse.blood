@@ -1,0 +1,464 @@
+/// Reading iCalendar (RFC 5545) files into `cal_Invitation` records: bounded component walk over
+/// unfolded content lines, time placement through `cal_Zones`, organizer and attendee addresses,
+/// recurrence summaries and meeting links.
+namespace post
+
+/// The METHOD of one VCALENDAR component.
+@derive(Eq, Clone)
+priv struct ce_CalMethod {
+    method: cal_Method
+    other: str = ""
+}
+
+/// One open or collected VEVENT before time placement.
+@derive(Eq, Clone)
+priv struct ce_Event {
+    calendar: u64 = 0
+    depth: u64 = 0
+    props: Vec<cal_Prop> = []
+}
+
+/// The UTF-8 byte width (1 to 3) when `text` at `i` starts a Unicode white-space character; 0
+/// otherwise. Covers ASCII white space and U+0085, U+00A0, U+1680, U+2000..U+200A, U+2028,
+/// U+2029, U+202F, U+205F and U+3000.
+priv fn ce_ws_len_at(text: str, i: u64) -> u64 {
+    let n: u64 = text.len()
+    if i >= n { return 0 }
+    let b0: u8 = text.byte(i)
+    if b0 == ' ' || (b0 >= 9 && b0 <= 13) { return 1 }
+    if b0 == 0xC2 && i + 1 < n {
+        let b1: u8 = text.byte(i + 1)
+        if b1 == 0x85 || b1 == 0xA0 { return 2 }
+        return 0
+    }
+    if i + 2 >= n { return 0 }
+    let b1: u8 = text.byte(i + 1)
+    let b2: u8 = text.byte(i + 2)
+    if b0 == 0xE1 && b1 == 0x9A && b2 == 0x80 { return 3 }
+    if b0 == 0xE2 {
+        if b1 == 0x80 && ((b2 >= 0x80 && b2 <= 0x8A) || b2 == 0xA8 || b2 == 0xA9 || b2 == 0xAF) {
+            return 3
+        }
+        if b1 == 0x81 && b2 == 0x9F { return 3 }
+        return 0
+    }
+    if b0 == 0xE3 && b1 == 0x80 && b2 == 0x80 { return 3 }
+    0
+}
+
+/// Byte offset past any trailing ASCII or Unicode white space in `text[lo..text.len()]`.
+priv fn ce_ws_end(text: str, lo: u64) -> u64 {
+    let hi: u64 = text.len()
+    while hi > lo {
+        if ce_ws_len_at(text, hi - 1) == 1 {
+            hi -= 1
+        } else if hi - lo >= 2 && ce_ws_len_at(text, hi - 2) == 2 {
+            hi -= 2
+        } else if hi - lo >= 3 && ce_ws_len_at(text, hi - 3) == 3 {
+            hi -= 3
+        } else {
+            break
+        }
+    }
+    hi
+}
+
+/// `text` without leading or trailing ASCII or Unicode white space.
+priv fn ce_trim_ws(text: str) -> str {
+    let n: u64 = text.len()
+    let lo: u64 = 0
+    while lo < n {
+        let w: u64 = ce_ws_len_at(text, lo)
+        if w == 0 { break }
+        lo += w
+    }
+    let hi: u64 = ce_ws_end(text, lo)
+    if !text.is_char_boundary(lo) || !text.is_char_boundary(hi) { return text.trim() }
+    text[lo..hi].clone()
+}
+
+/// `text` without trailing ASCII or Unicode white space.
+priv fn ce_trim_ws_end(text: str) -> str {
+    let hi: u64 = ce_ws_end(text, 0)
+    if !text.is_char_boundary(hi) { return text.trim_end() }
+    text[0..hi].clone()
+}
+
+/// Whether `text` starts with ASCII `prefix`, case ignored.
+priv fn ce_starts_with_ascii(text: str, prefix: str) -> bool {
+    if text.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        let a: u8 = text.byte(i)
+        let b: u8 = prefix.byte(i)
+        let la: u8 = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+        let lb: u8 = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if la != lb { return false }
+    }
+    true
+}
+
+/// The first property of `props` with uppercase `name`.
+priv fn ce_first(props: Vec<cal_Prop>, name: str) -> Option<cal_Prop> {
+    for p in props {
+        if p.name == name { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// Unescaped value of the first `name` property cut to `cal_MAX_TEXT`, or "" when absent.
+priv fn ce_text(props: Vec<cal_Prop>, name: str) -> str {
+    let .Some(p) = ce_first(props, name) else { return "" }
+    cal_truncate(cal_unescape(p.value), cal_MAX_TEXT)
+}
+
+/// Non-negative SEQUENCE integer (optional '+' and 1 to 18 ASCII digits), or 0.
+priv fn ce_sequence(value: str) -> i64 {
+    let s: str = value.trim()
+    if s.len() == 0 { return 0 }
+    let at: u64 = if s.byte(0) == '+' { 1 } else { 0 }
+    cal_number(s, at, s.len()) ?? 0
+}
+
+/// Name and address of an ORGANIZER or ATTENDEE property; falls back to EMAIL when the value is
+/// not a `mailto:` URI.
+priv fn ce_person(p: cal_Prop) -> cal_Person {
+    let value: str = p.value.trim()
+    let address: str = cal_strip_mailto(value)
+    if address.len() == value.len() {
+        let email: str = cal_param(p, "EMAIL")
+        if email.contains("@") {
+            address = email.trim()
+        }
+    }
+    let cn: str = cal_param(p, "CN")
+    cal_Person {
+        name: cal_truncate(cn.trim(), cal_MAX_TEXT),
+        address: cal_truncate(cal_clean(address), cal_MAX_TEXT),
+    }
+}
+
+/// `raw` trimmed when it is an http:// or https:// URL within `cal_MAX_TEXT` bytes holding no
+/// white space or control character; None otherwise.
+priv fn ce_link(raw: str) -> Option<str> {
+    let s: str = ce_trim_ws(raw)
+    if s.len() > cal_MAX_TEXT { return .None }
+    if !ce_starts_with_ascii(s, "https://") && !ce_starts_with_ascii(s, "http://") {
+        return .None
+    }
+    if cal_has_control(s, .Nothing) { return .None }
+    for i in 0..s.len() {
+        if ce_ws_len_at(s, i) > 0 { return .None }
+    }
+    .Some(s)
+}
+
+/// Unescaped DESCRIPTION without Google's `-::~:~::~` footer block, trimmed at the end and cut to
+/// `cal_MAX_DESCRIPTION` bytes.
+priv fn ce_description(raw: str) -> str {
+    let text: str = cal_unescape(raw)
+    let marker: u64 = text.find("-::~:~::~") ?? text.len()
+    if marker < text.len() {
+        let line_start: u64 = 0
+        let k: u64 = marker
+        while k > 0 {
+            k -= 1
+            if text.byte(k) == '\n' {
+                line_start = k + 1
+                break
+            }
+        }
+        let prefix: str = text[line_start..marker].clone()
+        if ce_trim_ws(prefix).len() == 0 {
+            text = text[0..line_start].clone()
+        }
+    }
+    cal_truncate(ce_trim_ws_end(text), cal_MAX_DESCRIPTION)
+}
+
+/// Appends the file's VTIMEZONE block for the zone `when` names to `out`, once: a reply
+/// repeats it beside the TZID, also for a zone whose rules place nothing here.
+priv fn ce_keep_vtimezone(zones: cal_Zones, when: Option<cal_When>, mut out: Vec<str>) {
+    let .Some(w) = when else { return }
+    if w.zone.len() > 0 {
+        if cal_zones_block(zones, w.zone) is .Some(block) {
+            if !out.contains(block) {
+                out.push(block)
+            }
+        }
+    }
+}
+
+/// Converts one collected VEVENT into a `cal_Invitation`; None when DTSTART is missing or
+/// unreadable on anything other than CANCEL or REPLY.
+priv fn ce_invitation(ev: ce_Event, cm: ce_CalMethod, mut zones: cal_Zones) -> Option<cal_Invitation> {
+    let parsed: Option<cal_Timed> = if ce_first(ev.props, "DTSTART") is .Some(p) {
+        cal_time(mut zones, p)
+    } else {
+        .None
+    }
+    if parsed is .None && cm.method != cal_Method.Cancel && cm.method != cal_Method.Reply {
+        return .None
+    }
+    let start: Option<cal_When> = .None
+    let start_civil: Option<cal_Civil> = .None
+    let end: Option<cal_When> = .None
+    if parsed is .Some(st) {
+        start = .Some(st.at.clone())
+        start_civil = .Some(st.civil)
+        if ce_first(ev.props, "DTEND") is .Some(dtend) {
+            if cal_time(mut zones, dtend) is .Some(t) {
+                end = .Some(t.at.clone())
+            }
+        } else if ce_first(ev.props, "DURATION") is .Some(dur) {
+            end = cal_plus(mut zones, st.clone(), dur.value)
+        }
+    }
+    let recurrence_id: Option<cal_When> = if ce_first(ev.props, "RECURRENCE-ID") is .Some(rp) {
+        if cal_time(mut zones, rp) is .Some(rt) { .Some(rt.at.clone()) } else { .None }
+    } else {
+        .None
+    }
+    let sequence: i64 = if ce_first(ev.props, "SEQUENCE") is .Some(sp) {
+        ce_sequence(sp.value)
+    } else {
+        0
+    }
+    let has_rid: bool = !(recurrence_id is .None)
+    let kind: cal_Kind = match cm.method {
+        .Request => if sequence > 0 || has_rid { cal_Kind.Update } else { cal_Kind.New },
+        .Add => cal_Kind.Update,
+        .Cancel => cal_Kind.Cancellation,
+        .Reply => cal_Kind.Reply,
+        _ => cal_Kind.Other,
+    }
+    let organizer: Option<cal_Person> = if ce_first(ev.props, "ORGANIZER") is .Some(op) {
+        let who: cal_Person = ce_person(op)
+        if who.name.len() > 0 || who.address.len() > 0 { .Some(who) } else { .None }
+    } else {
+        .None
+    }
+    let attendees: Vec<cal_Attendee> = []
+    for ap in ev.props {
+        if ap.name != "ATTENDEE" { continue }
+        if attendees.len() >= cal_MAX_ATTENDEES { break }
+        let who: cal_Person = ce_person(ap)
+        let raw_role: str = cal_truncate(cal_upper(cal_param(ap, "ROLE").trim()), 64)
+        let role: str = if raw_role.len() > 0 { raw_role } else { "REQ-PARTICIPANT" }
+        let ps_raw: str = cal_truncate(cal_param(ap, "PARTSTAT"), 64)
+        let partstat: cal_Partstat = cal_partstat_of(ps_raw)
+        let partstat_other: str = if partstat == cal_Partstat.Other {
+            cal_upper(ps_raw.trim())
+        } else {
+            ""
+        }
+        let rsvp: bool = std.text.eq_ignore_ascii_case(cal_param(ap, "RSVP").trim(), "TRUE")
+        attendees.push(cal_Attendee {
+            name: who.name,
+            address: who.address,
+            role,
+            partstat,
+            partstat_other,
+            rsvp,
+        })
+    }
+    let recurrence: Option<cal_Recurrence> = if ce_first(ev.props, "RRULE") is .Some(rr) {
+        let rule: str = cal_truncate(cal_clean(rr.value.trim()), 1024)
+        let exceptions: u64 = 0
+        let excluded_ms: Vec<i64> = []
+        for ex in ev.props {
+            if ex.name != "EXDATE" { continue }
+            for part in ex.value.split(",") {
+                let val: str = part.trim()
+                if val.len() == 0 { continue }
+                exceptions += 1
+                if exceptions <= 512 && excluded_ms.len() < 512 {
+                    if cal_time_value(mut zones, ex, val) is .Some(et) {
+                        excluded_ms.push(et.at.utc_ms)
+                    }
+                }
+            }
+        }
+        let words: str = cal_words(rule, start_civil)
+        .Some(cal_Recurrence { rule, words, exceptions, excluded_ms })
+    } else {
+        .None
+    }
+    let status: str = ""
+    if ce_first(ev.props, "STATUS") is .Some(stp) {
+        let cand: str = cal_upper(stp.value.trim())
+        if cal_is_name(cand) && cand.len() <= 64 {
+            status = cand
+        }
+    }
+    let url: str = ""
+    for uname in ["X-GOOGLE-CONFERENCE", "X-MICROSOFT-SKYPETEAMSMEETINGURL", "URL"] {
+        if ce_first(ev.props, uname) is .Some(up) {
+            if ce_link(up.value) is .Some(found) {
+                url = found
+                break
+            }
+        }
+    }
+    let vtimezones: Vec<str> = []
+    ce_keep_vtimezone(zones, start, mut vtimezones)
+    ce_keep_vtimezone(zones, recurrence_id, mut vtimezones)
+    let uid: str = if ce_first(ev.props, "UID") is .Some(uid_prop) {
+        cal_truncate(cal_unescape(uid_prop.value.trim()), cal_MAX_TEXT)
+    } else {
+        ""
+    }
+    let summary: str = ce_text(ev.props, "SUMMARY")
+    let location: str = ce_text(ev.props, "LOCATION")
+    let description: str = if ce_first(ev.props, "DESCRIPTION") is .Some(dp) {
+        ce_description(dp.value)
+    } else {
+        ""
+    }
+    let all_day: bool = if start is .Some(sw) { cal_date_only(sw) } else { false }
+    .Some(cal_Invitation {
+        method: cm.method,
+        method_other: cm.other.clone(),
+        uid,
+        sequence,
+        kind,
+        summary,
+        location,
+        description,
+        start,
+        end,
+        all_day,
+        organizer,
+        attendees,
+        recurrence,
+        recurrence_id,
+        status,
+        url,
+        vtimezones,
+    })
+}
+
+/// Every readable VEVENT of an iCalendar byte slice (at most `cal_MAX_EVENTS`); `[]` when `bytes`
+/// is over `cal_MAX_INPUT` or holds no readable event.
+pub fn cal_parse(bytes: [u8]) -> Vec<cal_Invitation> {
+    if bytes.len() > cal_MAX_INPUT { return [] }
+    let stack: Vec<str> = []
+    let methods: Vec<ce_CalMethod> = [ce_CalMethod { method: .Absent }]
+    let cal: u64 = 0
+    let events: Vec<ce_Event> = []
+    let event: ce_Event = ce_Event {}
+    let in_event: bool = false
+    let raw_zones: Vec<cal_RawZone> = []
+    let zone: cal_RawZone = cal_RawZone {}
+    let in_zone: bool = false
+    let zone_depth: u64 = 0
+    let obs: cal_RawObs = cal_RawObs { daylight: false }
+    let in_obs: bool = false
+    let obs_depth: u64 = 0
+    let lines: Vec<str> = cal_unfold(bytes)
+    for raw_line in lines {
+        let .Some(p) = cal_parse_line(raw_line) else { continue }
+        if p.name == "BEGIN" {
+            let comp: str = cal_upper(p.value.trim())
+            if stack.len() >= cal_MAX_DEPTH || !cal_is_name(comp) { continue }
+            let top_level: bool = stack.len() == 0 || stack[stack.len() - 1] == "VCALENDAR"
+            let depth: u64 = stack.len() + 1
+            if comp == "VCALENDAR" && stack.len() == 0 {
+                if methods.len() < cal_MAX_CALENDARS {
+                    methods.push(ce_CalMethod { method: .Absent })
+                }
+                cal = methods.len() - 1
+            } else if comp == "VEVENT" && top_level && !in_event && events.len() < cal_MAX_EVENTS {
+                event = ce_Event { calendar: cal, depth }
+                in_event = true
+            } else if comp == "VTIMEZONE" && top_level && !in_zone && raw_zones.len() < cal_MAX_ZONES {
+                zone = cal_RawZone {}
+                in_zone = true
+                zone_depth = depth
+            } else if (comp == "STANDARD" || comp == "DAYLIGHT") && !in_obs {
+                if in_zone && zone_depth + 1 == depth && zone.obs.len() < cal_MAX_OBSERVANCES {
+                    obs = cal_RawObs { daylight: comp == "DAYLIGHT" }
+                    in_obs = true
+                    obs_depth = depth
+                }
+            }
+            stack.push(comp)
+        } else if p.name == "END" {
+            let comp: str = cal_upper(p.value.trim())
+            let found: bool = false
+            let pos: u64 = 0
+            let k: u64 = stack.len()
+            while k > 0 {
+                k -= 1
+                if stack[k] == comp {
+                    pos = k
+                    found = true
+                    break
+                }
+            }
+            if !found { continue }
+            while stack.len() > pos {
+                let depth: u64 = stack.len()
+                let closed: str = stack[depth - 1].clone()
+                stack.truncate(depth - 1)
+                if closed == "VEVENT" && in_event && event.depth == depth {
+                    events.push(event.clone())
+                    event = ce_Event {}
+                    in_event = false
+                } else if (closed == "STANDARD" || closed == "DAYLIGHT") && in_obs && obs_depth == depth {
+                    if in_zone {
+                        zone.obs.push(obs.clone())
+                    }
+                    obs = cal_RawObs { daylight: false }
+                    in_obs = false
+                } else if closed == "VTIMEZONE" && in_zone && zone_depth == depth {
+                    raw_zones.push(zone.clone())
+                    zone = cal_RawZone {}
+                    in_zone = false
+                } else if closed == "VCALENDAR" {
+                    cal = 0
+                }
+            }
+        } else {
+            let depth: u64 = stack.len()
+            if in_event && event.depth == depth {
+                event.props.push(p)
+            } else if in_obs && obs_depth == depth {
+                if in_zone && cal_zone_keep(mut zone, raw_line) {
+                    obs.lines.push(raw_line.clone())
+                }
+                obs.props.push(p)
+            } else if in_zone && zone_depth == depth {
+                if p.name == "TZID" {
+                    if zone.tzid.len() > 0 { continue }
+                    zone.tzid = cal_truncate(cal_clean(p.value.trim()), 256)
+                }
+                if cal_zone_keep(mut zone, raw_line) {
+                    zone.lines.push(raw_line.clone())
+                }
+            } else if p.name == "METHOD" && stack.len() == 1 && stack[0] == "VCALENDAR" {
+                if cal < methods.len() {
+                    let m: cal_Method = cal_method_of(p.value)
+                    let other: str = if m == cal_Method.Other {
+                        cal_truncate(cal_clean(cal_upper(p.value.trim())), 64)
+                    } else {
+                        ""
+                    }
+                    methods[cal] = ce_CalMethod { method: m, other }
+                }
+            }
+        }
+    }
+    let zones: cal_Zones = cal_zones_new(raw_zones)
+    let out: Vec<cal_Invitation> = []
+    for ev in events {
+        let cm: ce_CalMethod = if ev.calendar < methods.len() {
+            methods[ev.calendar].clone()
+        } else {
+            ce_CalMethod { method: .Absent }
+        }
+        if ce_invitation(ev, cm, mut zones) is .Some(inv) {
+            out.push(inv)
+        }
+    }
+    out
+}

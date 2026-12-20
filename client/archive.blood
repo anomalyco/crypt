@@ -1,0 +1,98 @@
+namespace crypt
+
+/// The row's newest original or the last expanded original in the reader.
+/// Capture the message id here: the list can change while a panel is open.
+@derive(Clone)
+pub struct Original {
+    key: Key
+    message: str
+    title: str
+}
+
+fn original_target(s: Shell) -> Option<Original> {
+    if s.draft.open || !(s.file is .Idle) { return .None }
+    if s.reader.open {
+        let n = s.reader.messages.len()
+        if n == 0 { return .None }
+        let at = n - 1
+        for i in 0..n { if s.reader.messages[i].open { at = i } }
+        if !s.reader.messages[at].original { return .None }
+        return .Some(Original { key: s.reader.key.clone(), message: s.reader.messages[at].id.clone(), title: s.reader.title.clone() })
+    }
+    let i = s.cursor_row()?
+    let row = s.rows[i]
+    if row.original == "" { return .None }
+    .Some(Original { key: row.key.clone(), message: row.original.clone(), title: row.subject.clone() })
+}
+
+fn original_name(item: Original) -> str {
+    let title = if item.title == "" { "Message" } else { first_words(item.title, 120) }
+    letter.safe_name("${title}.eml")
+}
+
+fn original_action(mut s: Shell, item: Original, forward: bool) {
+    if !(s.file is .Idle) || s.draft.open { return }
+    if !forward {
+        s.file = .Destination { key: item.key.clone(), message: item.message.clone(), part: "@original", name: original_name(item) }
+        return
+    }
+    if s.draft.busy || s.draft.saving || s.draft.sending || s.draft.filing { return }
+    red_begin(mut s, ComposeAsk { mode: .New, account: item.key.account.clone() })
+    if !s.draft.open { return }
+    let lower = std.text.ascii_lower_str(item.title)
+    if lower.starts_with("fwd:") || lower.starts_with("fw:") { s.draft.subject.set(item.title) }
+    else { s.draft.subject.set("Fwd: ${item.title}") }
+    draft_edited(mut s)
+    s.draft.pending_original = .Some(item.clone())
+    s.draft.filing = true
+}
+
+fn archive_pair(value: u64) -> str {
+    if value < 10 { "0${value}" } else { "${value}" }
+}
+
+fn archive_name(source: post.Source) -> str {
+    let d = txt_civil(source.date, source.offset)
+    let title = if source.title.trim() == "" { "Message" } else { first_words(source.title, 120) }
+    let date = "${d.year}-${archive_pair(d.month)}-${archive_pair(d.day)}"
+    letter.safe_name("${title} ${date} ${archive_pair(d.hour)}${archive_pair(d.minute)}.eml")
+}
+
+priv fn archive_one(dir: str, name: str, data: [u8]) -> str needs { std.sys.Fs } fails { std.sys.IoError, post.Fault } {
+    let stem = name[0..name.len() - 4]
+    for i in 1..1001u64 {
+        let path = if i == 1 { "${dir}/${name}" } else { "${dir}/${stem} ${i}.eml" }
+        let fd = try { std.sys.Fs.open(path, .CreateNew)? } catch {
+            std.sys.IoError { kind: .Exists, .. } => continue
+            _ => ?
+        }
+        errdefer { let _ = try std.sys.Fs.remove(path) }
+        {
+            errdefer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, data)?
+        }
+        std.sys.Fs.close(move fd)?
+        return path
+    }
+    fail post.bad_request("fileExists")
+}
+
+/// Export is only available to the process that owns the filesystem:
+/// a JSON request to the loopback server cannot choose a destination.
+pub fn archive_local(mut db: sqlite.Db, args: std.json.Value) -> str needs { std.sys.Fs, sqlite.SqliteSys } {
+    try {
+        let dir = post.want_text(args, "dir")?
+        let st = std.sys.Fs.stat(dir)?
+        if !(st.kind is .Dir) { return post.err_text(post.invalid()) }
+        let rows = post.export_sources(mut db, args)?
+        let paths: Vec<str> = []
+        for item in rows {
+            let bytes = post.source_bytes(mut db, item.rid)?
+            paths.push(archive_one(dir, archive_name(item), bytes.view_of())?)
+        }
+        "{\"ok\":{\"Files\":${std.json.encode(paths)}}}"
+    } catch {
+        post.Fault { kind, provider, reason, seconds } => post.err_text(post.Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds })
+        _ => "{\"err\":\"Storage\"}"
+    }
+}

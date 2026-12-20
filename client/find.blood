@@ -1,0 +1,1186 @@
+/// Search that reaches a message, and searches kept for later (docs/style.md, Command menu
+/// and Tabs). Three rows of the command menu:
+///
+/// "Search messages" turns the menu into a message search. What is typed is asked of the
+/// service's message index (`SearchMessages`): each hit is one message, newest first, and
+/// Return reads its conversation at that message. The conversation is named by its account
+/// and id and checked with `LocateMail` before it opens, never looked for by subject or
+/// sender. A message outside the window the reader loaded is reached by the window's own
+/// cursors (the page after `next`, the page before its first message), and Escape goes back
+/// to the hits.
+///
+/// "Save search" keeps the words on screen under a name made from them. "Saved searches"
+/// lists what was kept: Return searches again, and a row says how much of the inbox is unread
+/// for it (`InboxSplits` Counts) where the service can count. They are kept in the profile's
+/// settings beside the appearance (shell.blood `prefs_json`), so each profile has its own.
+///
+/// Every request here is retired the moment what it was asked for changes: an answer for
+/// words since retyped, a hit since left or a list of saved searches since edited is dropped
+/// (wire.blood `wire_retired`, by `find_epoch`).
+namespace crypt
+
+/// Files and Agenda can name a message on a different reader page.
+fn read_message(mut s: Shell, key: Key, title: str, message: str, sent: i64) {
+    if key.none() { return }
+    if s.row_of(key) is .Some(i) { let _ = feed_goto(mut s, i) }
+    red_read(mut s, key, title)
+    s.find.reading = key.clone()
+    s.find.target = message.clone()
+    s.find.target_ms = sent
+    red_blur(mut s)
+}
+
+
+/// How long the message search waits after the last letter before it asks. The clock is
+/// looked at a few times a second, so this is the least of the wait, not the whole of it.
+const FIND_PAUSE_MS: u64 = 90
+/// The next page of hits is asked for when the menu's cursor is this near the last one.
+const FIND_AHEAD: u64 = 4
+/// Pages the reader's window is moved by, at most, to reach a hit.
+const FIND_STEPS: u8 = 40
+/// From the pane's top to a hit's message once it is scrolled to.
+const FIND_OVER: f32 = 10.0
+/// The column a hit's sender keeps in the menu, so the subjects under each other start on one edge.
+const FIND_WHO_W: f32 = 164.0
+/// Hits shown per page of a message search. One more is asked for: when it comes, more follow.
+pub const FIND_PAGE: u64 = 30
+/// Saved searches a profile keeps at most, the longest words one saves (the service reads no
+/// search longer), and the longest name one is given.
+pub const FIND_SAVED_MAX: u64 = 24
+pub const FIND_QUERY_MAX: u64 = 1024
+pub const FIND_NAME_BYTES: u64 = 64
+
+/// A saved search: the name on its row and the words it searches for (the service's `SavedSplit`).
+@derive(Clone)
+pub struct SavedSearch {
+    id: str = ""
+    name: str = ""
+    query: str = ""
+}
+
+/// One message a search found (the service's `MessageHit`).
+@derive(Clone)
+pub struct FindHit {
+    /// The conversation it is in: its account and the conversation's id.
+    key: Key = Key {}
+    /// The message's own id.
+    message: str = ""
+    /// Who wrote it: the name, else the address.
+    who: str = ""
+    address: str = ""
+    subject: str = ""
+    snippet: str = ""
+    date_ms: i64 = 0
+}
+
+/// How much of the inbox a saved search matches (the service's `SplitCount`).
+@derive(Clone)
+pub struct FindCount {
+    id: str = ""
+    total: u64 = 0
+    unread: u64 = 0
+    /// More than `total` match; more than `unread` of them are unread.
+    more: bool = false
+    unread_more: bool = false
+}
+
+/// What a find request asks of the service.
+@derive(Clone)
+pub enum FindAsk {
+    /// SearchMessages for the words in the menu; `more` goes on after the last hit loaded.
+    Messages { more: bool }
+    /// LocateMail: the conversation's own row, answered only when `message` is in exactly it.
+    Locate { key: Key, message: str }
+    /// The reader's window moved toward a hit: the page after `after` (ReaderWithBodies), or
+    /// the page before `before` (ReaderEarlier) when that is set. A long conversation's
+    /// earlier messages are asked for with the same page before (reader_history.blood).
+    Step { key: Key, after: str, before: str }
+    /// RichBody: a hit's formatted text, when the reader's own read did not bring it.
+    Body { key: Key, message: str }
+    /// InboxSplits Counts for the saved searches.
+    Counts
+    /// InboxSplits Counts for the band's tabs: what the inbox on screen holds, by its own
+    /// splits and by each saved search (inbox_tabs.blood).
+    Tabs
+}
+
+/// What the person does with search (`Act.Find`).
+@derive(Clone)
+pub enum FindOp {
+    /// "Search messages": the command menu as the message search.
+    Messages
+    /// A hit chosen: read its conversation at that message.
+    Pick { index: u64 }
+    /// The next page of hits.
+    More
+    /// "Save search": keep the words on screen.
+    Save
+    /// "Saved searches": the command menu as their list.
+    Saved
+    /// Search again for a saved search's words.
+    Open { id: str }
+    /// The menu asks for a saved search's new name; `Name` is the name it was given.
+    Rename { id: str }
+    Name { id: str, name: str }
+    Remove { id: str }
+}
+
+/// The search place as it was before a found conversation took it.
+pub struct FindPrior {
+    open: bool = false
+    asked: str = ""
+    query: str = ""
+    /// One person's mail, when the place showed that (correspondent.blood).
+    lens: CorLens = CorLens {}
+}
+
+/// A saved search just removed, for Undo: where it stood and the action's place among the
+/// ones Z takes back (`Shell.next_ticket`).
+pub struct FindRemoved {
+    on: bool = false
+    at: u64 = 0
+    search: SavedSearch = SavedSearch {}
+    ticket: u64 = 0
+}
+
+pub struct Finder {
+    /// The words in the message search's field as last typed, and the words the hits answer
+    /// ("" before the first answer).
+    words: str = ""
+    asked: str = ""
+    hits: Vec<FindHit> = []
+    /// Every message that matches, as the service counted them.
+    total: u64 = 0
+    /// More hits follow the last one loaded.
+    more: bool = false
+    /// Messages the service has still to index: a search that finds nothing says so.
+    indexing: u64 = 0
+    /// A first page is asked for and not here yet; `paging` the same for a later one.
+    loading: bool = false
+    paging: bool = false
+    fault: str = ""
+    /// Counts searches. A request keeps the count it was queued under, and an answer for an
+    /// older one is dropped.
+    epoch: u64 = 1
+    /// When the words last typed are searched for (clock ms); 0 when nothing waits.
+    due_ms: u64 = 0
+    /// The hit last opened: the menu comes back with its cursor on it.
+    at: u64 = 0
+
+    /// Counts picks as `epoch` counts searches: a newer pick or a navigation retires a
+    /// LocateMail still on its way.
+    pick: u64 = 1
+    /// The conversation opened for a hit and the message it was opened for. `target` is ""
+    /// when what is read was opened any other way.
+    reading: Key = Key {}
+    from_results: bool = false
+    target: str = ""
+    target_ms: i64 = 0
+    /// The message was unfolded; `reveal` asks `prepare` to scroll it into view.
+    landed: bool = false
+    reveal: bool = false
+    /// Its formatted text was asked for.
+    bodied: bool = false
+    /// Pages the window was moved by to reach it, and whether a cursor went stale on the way.
+    steps: u8 = 0
+    stale: bool = false
+    /// The cursors of the window loaded so far: the page after it, the page before it.
+    later: str = ""
+    earlier: str = ""
+    /// The search place was taken to hold a found conversation the list did not; `prior` is
+    /// what it showed before. `giving`: the place is to be given back, once the mail actions
+    /// asked in it have gone to the service (each is written for the place on screen as it is sent).
+    took: bool = false
+    giving: bool = false
+    prior: FindPrior = FindPrior {}
+
+    saved: Vec<SavedSearch> = []
+    /// Counts changes to `saved`: a count asked for an older list is dropped.
+    saved_rev: u64 = 1
+    counts: Vec<FindCount> = []
+    /// The list and the mailbox revision `counts` were read for; 0 before any.
+    count_scope: str = "@inboxes"
+    counted_rev: u64 = 0
+    counted_at: u64 = 0
+    counting: bool = false
+    /// The service has no way to count them (it refused InboxSplits): not asked again.
+    no_counts: bool = false
+    /// Changed since the host last wrote the settings (`find_unsaved`).
+    unsaved: bool = false
+    /// The saved search being renamed.
+    naming: str = ""
+    removed: FindRemoved = FindRemoved {}
+}
+
+// Requests.
+
+/// What retires a find request: the count it was queued under is no longer the current one.
+pub fn find_epoch(s: Shell, ask: FindAsk) -> u64 {
+    match ask {
+        .Messages { .. } => s.find.epoch
+        .Locate { .. } => s.find.pick
+        .Step { .. } | .Body { .. } => s.reader.epoch
+        .Counts => s.find.saved_rev
+        .Tabs => s.tab_desk.round
+    }
+}
+
+/// The command a find request is, written as it is sent.
+pub fn find_command(s: Shell, ask: FindAsk) -> str {
+    match ask {
+        .Messages { more } => {
+            let n = s.find.hits.len()
+            if more && n > 0 {
+                let last = s.find.hits[n - 1].clone()
+                return find_messages_json(space_or(s, "@live"), s.find.asked, .Some(last), FIND_PAGE + 1)
+            }
+            find_messages_json(space_or(s, "@live"), s.find.words, .None, FIND_PAGE + 1)
+        }
+        .Locate { key, message } => find_locate_json(key, message)
+        .Step { key, after, before } => {
+            if before != "" { find_earlier_json(key, before) } else { find_later_json(key, after) }
+        }
+        .Body { key, message } => find_body_json(key, message)
+        .Counts => find_counts_json(s.find.count_scope, s.find.saved)
+        .Tabs => find_counts_json(s.tab_desk.count_home, s.find.saved)
+    }
+}
+
+/// A find request's answer. False when it is not the answer that request has.
+pub fn find_answer(mut s: Shell, ask: FindAsk, tag: str, data: std.json.Value) -> bool {
+    match ask {
+        .Messages { more } => {
+            if tag != "MessageHits" || !(data is .Object { .. }) { return false }
+            find_found(mut s, data, more)
+        }
+        .Locate { key, message } => {
+            if tag != "Summaries" || !(data is .List { .. }) { return false }
+            find_located(mut s, key, message, data)
+        }
+        .Step { key, after, before } => {
+            if !(data is .Object { .. }) { return false }
+            if tag == "ReaderWithBodies" { return find_window(mut s, key, field(data, "page"), data, after, before) }
+            if tag != "Reader" { return false }
+            return find_window(mut s, key, data, std.json.Value.Null, after, before)
+        }
+        .Body { key, message } => {
+            if tag != "RichBody" { return false }
+            find_body(mut s, key, message, data)
+        }
+        .Counts => {
+            if tag != "SplitCounts" || !(data is .List { .. }) { return false }
+            find_counted(mut s, data)
+        }
+        .Tabs => {
+            if tag != "SplitCounts" || !(data is .List { .. }) { return false }
+            return tabs_counted(mut s, data)
+        }
+    }
+    true
+}
+
+/// A find request the service refused (`name` is the fault's, `words` what it means). What a
+/// menu asked for is said in that menu, so only a hit that can no longer be reached is a notice.
+pub fn find_failed(mut s: Shell, ask: FindAsk, name: str, words: str) {
+    match ask {
+        .Messages { more } => {
+            s.find.loading = false
+            s.find.paging = false
+            let why = if name == "Invalid" || name == "" { "Message search isn’t available in this mailbox." } else { words.clone() }
+            find_fault(mut s, why, more)
+        }
+        .Locate { .. } => {
+            if name == "Invalid" { s.say("That message isn’t in this mailbox anymore.", .Quiet, "", .Nothing, 5000) }
+            else { s.say(words, .Bad, "", .Nothing, 6000) }
+        }
+        // A long conversation's earlier page is its reader's to lose first (reader_history.blood).
+        .Step { key, before, .. } => {
+            if rh_lost(mut s, key, before, name, words) { find_lost(mut s, key, name == "Stale") }
+        }
+        .Body { .. } => ()
+        .Counts => {
+            s.find.counting = false
+            if name == "Invalid" { s.find.no_counts = true }
+        }
+        .Tabs => tabs_uncounted(mut s, name)
+    }
+}
+
+// The message search.
+
+/// Whether the command menu is one of this file's lists.
+pub fn find_mode(mode: PaletteMode) -> bool { mode is .Messages | .Saved | .SavedName }
+
+/// Whether a row's last slot is plain words (a hit's date, a saved search's count) and not keys.
+pub fn find_plain(mode: PaletteMode) -> bool { mode is .Messages | .Saved }
+
+/// How wide a row's first words are set (palette.blood `pal_row`): a hit's sender keeps a
+/// column of its own; any other row's words hug.
+pub fn find_title_w(mode: PaletteMode) -> ui.slab.Len {
+    if mode == PaletteMode.Messages { .Fixed(FIND_WHO_W) } else { .Hug }
+}
+
+/// The menu's rows again, when it is showing one of this file's lists.
+fn find_refresh(mut s: Shell) {
+    if s.palette.open && find_mode(s.palette.mode) { palette_refresh(mut s) }
+}
+
+/// "Search messages": the menu as the message search. It opens where it was left (its words,
+/// their hits, the cursor on the hit last read); from a search on screen it takes that
+/// search's words instead.
+fn find_open(mut s: Shell) {
+    if s.draft.open { return }
+    let words = if s.search.open { find_screen_words(s) } else { "" }
+    if words == "" { words = s.find.words.clone() }
+    red_palette(mut s, .Messages)
+    s.palette.query.set(words)
+    s.palette.query.select(0, words.len())
+    find_typed(mut s)
+    if s.find.words == s.find.asked { s.palette.cursor = s.find.at }
+    palette_refresh(mut s)
+    find_schedule(mut s, 0)
+}
+
+/// The words in the message search's field changed (reduce.blood, on every edit of the
+/// menu's field). The hits on screen stay until the new words are answered.
+pub fn find_typed(mut s: Shell) {
+    if s.palette.mode != PaletteMode.Messages { return }
+    let words = std.text.trim(s.palette.query.value).clone()
+    // A caret that moved, or a selection: the same words.
+    if words == s.find.words { return }
+    s.find.words = words.clone()
+    // Whatever was asked for other words is no answer to these.
+    s.find.epoch += 1
+    s.find.loading = false
+    s.find.paging = false
+    s.find.fault = ""
+    s.find.due_ms = 0
+    if words == "" {
+        s.find.hits.clear()
+        s.find.asked = ""
+        s.find.total = 0
+        s.find.more = false
+        s.find.at = 0
+        return
+    }
+    find_schedule(mut s, FIND_PAUSE_MS)
+}
+
+/// Has the words in the field searched for after `pause`, unless the hits answer them already.
+fn find_schedule(mut s: Shell, pause: u64) {
+    if s.find.words == "" || s.find.words == s.find.asked || s.find.loading { return }
+    s.find.due_ms = std.num.max<u64>(1, s.clock.now_ms + pause)
+}
+
+/// The clock (reduce.blood `clock_tick`): the search asked for once the typing has paused,
+/// and the next page of hits ahead of the cursor reaching the last one. True when it asked.
+pub fn find_tick(mut s: Shell, now_ms: u64) -> bool {
+    if s.find.giving && !find_owed(s) {
+        s.find.giving = false
+        find_restore(mut s)
+        return true
+    }
+    let live = s.palette.open && s.palette.mode == PaletteMode.Messages
+    if s.find.due_ms != 0 && now_ms >= s.find.due_ms {
+        s.find.due_ms = 0
+        if live && s.find.words != "" && s.find.words != s.find.asked {
+            // The service reads no search longer than this: said here, never asked.
+            if s.find.words.len() > FIND_QUERY_MAX {
+                find_fault(mut s, "That search is too long.", false)
+                return true
+            }
+            s.find.loading = true
+            request(mut s, .Find { ask: .Messages { more: false } })
+            return true
+        }
+    }
+    if live && s.find.more && !s.find.loading && !s.find.paging && s.find.fault == "" && s.find.words == s.find.asked
+        && s.palette.cursor + FIND_AHEAD >= s.find.hits.len() {
+        find_page(mut s)
+        return true
+    }
+    false
+}
+
+/// Whether a mail action is still to be written or answered. It was asked of the place on
+/// screen and is written for that place as it is sent, so the place stays until it has gone.
+fn find_owed(s: Shell) -> bool {
+    if s.net.flying is .Some(r) && r.kind is .Mail { .. } { return true }
+    for q in s.net.queue {
+        if q.kind is .Mail { .. } { return true }
+    }
+    false
+}
+
+fn find_page(mut s: Shell) {
+    s.find.paging = true
+    s.find.fault = ""
+    request(mut s, .Find { ask: .Messages { more: true } })
+    find_refresh(mut s)
+}
+
+/// The words in the field can't be answered: the menu says why where their hits would be,
+/// and the hits for other words go. A page of more that failed keeps the hits it was to
+/// follow: its row says why, and choosing it asks again.
+fn find_fault(mut s: Shell, why: str, more: bool) {
+    s.find.fault = why.clone()
+    if !more {
+        s.find.hits.clear()
+        s.find.asked = ""
+        s.find.total = 0
+        s.find.more = false
+        s.find.at = 0
+    }
+    find_refresh(mut s)
+}
+
+/// The row after the last hit was chosen: the menu stays, and the next page is asked for.
+fn find_more(mut s: Shell) {
+    s.palette.open = true
+    s.palette.mode = PaletteMode.Messages
+    s.focus_next = fid_palette()
+    if s.find.more && !s.find.paging && !s.find.loading && s.find.words == s.find.asked { find_page(mut s) }
+}
+
+fn find_has(s: Shell, hit: FindHit) -> bool {
+    for h in s.find.hits {
+        if h.message == hit.message && h.key.same(hit.key) { return true }
+    }
+    false
+}
+
+/// A page of hits. One more than a page was asked for: when it came, more follow.
+fn find_found(mut s: Shell, data: std.json.Value, more: bool) {
+    let page = find_read_hits(data)
+    if !more {
+        s.find.hits.clear()
+        s.find.asked = s.find.words.clone()
+        s.find.at = 0
+    }
+    let added: u64 = 0
+    for i in 0..std.num.min<u64>(page.len(), FIND_PAGE) {
+        if find_has(s, page[i]) { continue }
+        s.find.hits.push(page[i].clone())
+        added += 1
+    }
+    // A later page that brought nothing new ends the list: its cursor would only be asked again.
+    s.find.more = page.len() > FIND_PAGE && (added > 0 || !more)
+    s.find.total = std.num.max<u64>(wire_num(data, "total"), s.find.hits.len())
+    s.find.indexing = wire_num(data, "indexing")
+    s.find.loading = false
+    s.find.paging = false
+    s.find.fault = ""
+    if !more && s.palette.open && s.palette.mode == PaletteMode.Messages {
+        s.palette.cursor = 0
+        s.palette.first = 0
+    }
+    find_refresh(mut s)
+}
+
+// A hit, read.
+
+/// A hit chosen: its conversation is looked up by its own account, id and message before
+/// anything opens.
+fn find_pick(mut s: Shell, index: u64) {
+    if index >= s.find.hits.len() || s.draft.open { return }
+    s.find.at = index
+    s.find.pick += 1
+    let key = s.find.hits[index].key.clone()
+    let message = s.find.hits[index].message.clone()
+    request(mut s, .Find { ask: .Locate { key, message } })
+}
+
+fn find_hit_ms(s: Shell, key: Key, message: str) -> i64 {
+    for h in s.find.hits {
+        if h.message == message && h.key.same(key) { return h.date_ms }
+    }
+    0
+}
+
+/// The message with this id among the ones being read.
+fn find_message(s: Shell, id: str) -> Option<u64> {
+    if id == "" { return .None }
+    for i in 0..s.reader.messages.len() {
+        if s.reader.messages[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// LocateMail answered: `message` is in exactly this conversation, and `data` holds its row
+/// as it is wherever it is filed. The conversation opens from a row of the list: the list's
+/// own when it holds it, else the search place is taken to hold it, so everything that acts
+/// on what is read acts on this conversation and it reads in the whole window.
+fn find_located(mut s: Shell, key: Key, message: str, data: std.json.Value) {
+    let page: Vec<Row> = []
+    for i in 0..length(data) { wire_summary(mut page, wire_at(data, i), s.clock) }
+    let at: Option<u64> = .None
+    for i in 0..page.len() {
+        if page[i].key.same(key) { at = .Some(i) }
+    }
+    let .Some(found) = at else {
+        s.say("That message isn’t in this mailbox anymore.", .Quiet, "", .Nothing, 5000)
+        return
+    }
+    if s.draft.open { return }
+    let sent = find_hit_ms(s, key, message)
+    // What was read is left. A place taken for the hit before this one stays taken (one about
+    // to be given back too: what it showed before is still what to give back).
+    let carry = s.find.took || s.find.giving
+    s.find.took = false
+    red_leave(mut s)
+    s.folders_open = false
+    s.prefs_open = false
+    // A conversation folded under its sender (the grouped Feed) is unfolded to be found.
+    let _ = feed_groups_show(mut s, key)
+    if s.row_of(key) is .Some(i) {
+        let _ = feed_goto(mut s, i)
+        s.find.took = carry
+    } else {
+        let row = page.remove(found) ?? Row {}
+        find_take(mut s, move row, carry)
+    }
+    let .Some(c) = s.cursor_row() else { return }
+    s.reader.open = true
+    s.reader.key = key.clone()
+    s.reader.title = s.rows[c].subject.clone()
+    s.reader.loading = true
+    request(mut s, .Reader { key: key.clone() })
+    s.find.from_results = true
+    s.find.reading = key.clone()
+    s.find.target = message.clone()
+    s.find.target_ms = if sent != 0 { sent } else { s.rows[c].date_ms }
+}
+
+/// The search place holds the found conversation and nothing else, under the words that
+/// found it. What it showed before is kept for when the conversation is left.
+fn find_take(mut s: Shell, move row: Row, carry: bool) {
+    if !carry {
+        s.find.prior = FindPrior { open: s.search.open, asked: s.search.asked.clone(), query: s.search.query.value.clone() }
+        // One person's mail goes with the place it was in, and comes back with it (correspondent.blood).
+        cor_lend(mut s)
+    }
+    let words = if s.find.asked == "" { row.subject.clone() } else { s.find.asked.clone() }
+    s.find.took = true
+    s.search.open = true
+    s.search.query.set(words)
+    s.search.asked = move words
+    s.search.total = 1
+    s.search.more = false
+    // Whatever was asked of the place before is retired with it.
+    s.list.epoch += 1
+    s.list.next = ""
+    s.list.loading = false
+    s.list.paging = false
+    s.list.loaded = true
+    s.list.fault = ""
+    s.list.total = 1
+    s.list.unread = 0
+    if row.unread { s.list.unread = 1 }
+    s.list.title = "Search"
+    s.list.tabs.clear()
+    let page: Vec<Row> = [Row { kind: RowKind.Heading, label: "Results" }]
+    page.push(move row)
+    rows_set(mut s, move page, false)
+}
+
+/// The place a found conversation took is as it was before, and read again.
+fn find_restore(mut s: Shell) {
+    let typed = s.find.prior.query.clone()
+    s.search.open = s.find.prior.open
+    s.search.asked = s.find.prior.asked.clone()
+    s.search.query.set(typed)
+    s.search.total = 0
+    s.search.more = false
+    cor_given(mut s)
+    s.find.prior = FindPrior {}
+    list_load(mut s)
+}
+
+/// Whatever was being read is left (reduce.blood `red_leave`): no conversation is read for a
+/// hit now, and a lookup still on its way is for nothing.
+pub fn find_left(mut s: Shell) {
+    let read = s.find.reading.clone()
+    s.find.pick += 1
+    // Wherever the person goes from here is theirs: nothing is given back over it.
+    s.find.giving = false
+    s.find.from_results = false
+    s.find.reading = Key {}
+    s.find.target = ""
+    s.find.target_ms = 0
+    s.find.landed = false
+    s.find.reveal = false
+    s.find.bodied = false
+    s.find.steps = 0
+    s.find.stale = false
+    s.find.later = ""
+    s.find.earlier = ""
+    if !s.find.took { return }
+    s.find.took = false
+    // With its row still there the place is a search like any other. With nothing in it (the
+    // conversation was marked done or deleted as it was read) the place before it comes back,
+    // and the row is no part of that one: undoing the action is the service's alone.
+    if fd_first_thread_from(s.rows, 0) is .Some(_) { return }
+    for item in mut s.undo {
+        if item.key.same(read) { item.removed = Removed {} }
+    }
+    s.list.loading = true
+    s.list.asked_ms = s.clock.now_ms
+    s.find.giving = true
+}
+
+/// Escape on a conversation opened for a hit: back to the hits, and to the place the person
+/// was in before the search place was taken for it. False when what is read was opened any
+/// other way (reduce.blood `red_back` then leaves it as always).
+pub fn find_back(mut s: Shell) -> bool {
+    if !s.find.from_results || !s.reader.open || s.find.reading.none() || !s.find.reading.same(s.reader.key) { return false }
+    let took = s.find.took
+    s.find.took = false
+    red_leave(mut s)
+    s.find.giving = took
+    if s.find.hits.len() > 0 { find_show(mut s) }
+    true
+}
+
+/// Search is closed (reduce.blood `red_search_close`): a conversation read in the place
+/// taken for it goes with the place.
+pub fn find_closed(mut s: Shell) {
+    if !s.find.took && !s.find.giving { return }
+    let reading = s.find.took
+    s.find.took = false
+    s.find.giving = false
+    s.find.prior = FindPrior {}
+    if reading && s.reader.open { red_leave(mut s) }
+}
+
+/// The menu again on the hits, its cursor on the one last read.
+fn find_show(mut s: Shell) {
+    s.palette.open = true
+    s.palette.mode = PaletteMode.Messages
+    s.palette.loading = false
+    let words = s.find.asked.clone()
+    s.palette.query.set(words)
+    s.find.words = move words
+    s.palette.cursor = s.find.at
+    s.palette.first = 0
+    palette_refresh(mut s)
+    s.focus_next = fid_palette()
+}
+
+/// The conversation being read has its messages (wire.blood `wire_reader`, with the page the
+/// service answered). When it was opened for a hit, that message is unfolded and brought into
+/// view; when the window that was read does not hold it, the window is moved toward it.
+pub fn find_arrived(mut s: Shell, page: std.json.Value) {
+    if s.find.target == "" || !s.reader.open || !s.find.reading.same(s.reader.key) { return }
+    s.find.later = word(page, "next")
+    // A window that begins after a cursor has messages before it: the page before its first.
+    s.find.earlier = if word(page, "start") != "" && s.reader.messages.len() > 0 { s.reader.messages[0].id.clone() } else { "" }
+    // Read again without it (the window was moved to reach it): it is walked to again from
+    // here, and shown again when reached.
+    s.find.steps = 0
+    if find_message(s, s.find.target) is .None {
+        s.find.landed = false
+        // A long conversation's earlier pages bring no formatted text: the hit's is asked for again.
+        if s.reader.tail { s.find.bodied = false }
+    }
+    find_reach(mut s)
+}
+
+/// Shows the hit's message when the reader holds it, else moves the window a page toward it:
+/// earlier when it was sent before the window's first message, else later.
+fn find_reach(mut s: Shell) {
+    // A long conversation is read from its end: the page before it is its reader's to name
+    // (reader_history.blood), and nothing follows it.
+    if s.reader.tail { s.find.earlier = s.reader.earlier.clone() }
+    if find_message(s, s.find.target) is .Some(i) {
+        find_unfold(mut s, i)
+        return
+    }
+    // A long conversation's earlier page already on its way is the one the hit waits for.
+    if s.reader.tail && s.reader.asked != "" { return }
+    if s.find.later == "" && s.find.earlier == "" {
+        find_stop(mut s, "That message isn’t in this conversation anymore.")
+        return
+    }
+    if s.find.steps >= FIND_STEPS {
+        find_stop(mut s, "That message is too far into this conversation to reach.")
+        return
+    }
+    s.find.steps += 1
+    let first: i64 = if s.reader.messages.len() > 0 { s.reader.messages[0].date_ms } else { 0 }
+    let back = s.find.earlier != "" && (s.find.later == "" || s.find.target_ms < first)
+    let key = s.reader.key.clone()
+    if back {
+        // A long conversation's earlier page is asked once, whoever wants it (reader_history.blood).
+        if s.reader.tail {
+            rh_ask(mut s)
+            return
+        }
+        let before = s.find.earlier.clone()
+        request(mut s, .Find { ask: .Step { key, after: "", before } })
+    } else {
+        let after = s.find.later.clone()
+        request(mut s, .Find { ask: .Step { key, after, before: "" } })
+    }
+}
+
+/// The hit can't be reached: the conversation stays as it is read, and the notice says why.
+fn find_stop(mut s: Shell, words: str) {
+    s.find.target = ""
+    s.say(words, .Quiet, "", .Nothing, 5000)
+}
+
+/// A page the window was moved by (the one after `after`, or the one before `before` when
+/// that is set): its messages join the ones being read (each once, in the order they were
+/// sent), the cursor on that side moves on, and the hit is looked for again.
+fn find_window(mut s: Shell, key: Key, page: std.json.Value, packed: std.json.Value, after: str, before: str) -> bool {
+    // A long conversation's earlier page goes above what is read, whether a hit asked for it or
+    // the person did (reader_history.blood). A hit still looked for is looked for again in it.
+    if before != "" && s.reader.open && s.reader.key.same(key) && s.reader.tail {
+        if !rh_page(mut s, key, page, before) { return false }
+        if s.find.target != "" && s.find.reading.same(key) {
+            let landed = s.find.landed
+            find_reach(mut s)
+            // The hit it unfolded may carry an invitation: asked for as an unfolding does (meeting.blood).
+            if s.find.landed && !landed { meet_want(mut s) }
+        }
+        return true
+    }
+    if !s.reader.open || !s.reader.key.same(key) || s.find.target == "" { return true }
+    // Exactly the conversation asked for: a page that names another is no answer.
+    let named = wire_key(field(page, "key"))
+    if !named.none() && !named.same(key) { return false }
+    let data = field(page, "messages")
+    let bodies = wire_bodies(packed)
+    for i in 0..length(data) {
+        let msg = wire_message(wire_at(data, i), s.clock)
+        if msg.id == "" || find_message(s, msg.id) is .Some(_) { continue }
+        if bodies.contains(msg.id) { msg.html = bodies.remove(msg.id) ?? "" }
+        if msg.html != "" { msg.state = TextState.Here }
+        if msg.state == TextState.Here { rich_set(mut msg) }
+        s.reader.messages.push(move msg)
+    }
+    s.reader.messages.sort_by(|a: Message, b: Message| -> Ordering {
+        if a.date_ms < b.date_ms { .Less }
+        else if a.date_ms > b.date_ms { .Greater }
+        else { .Equal }
+    })
+    s.reader.total = std.num.max<u64>(s.reader.total, wire_num(page, "total"))
+    // A cursor that did not move ends that side: it would only be asked again.
+    if before != "" {
+        let earlier = word(page, "earlier")
+        s.find.earlier = if earlier == before { "" } else { earlier }
+    } else {
+        let later = word(page, "next")
+        s.find.later = if later == after { "" } else { later }
+    }
+    find_reach(mut s)
+    meet_reader(mut s, data)
+    true
+}
+
+/// A cursor the window was to move by was refused. One from before the conversation changed
+/// (`stale`) is read past once: the conversation is read again from its start and walked again.
+fn find_lost(mut s: Shell, key: Key, stale: bool) {
+    if !s.reader.open || !s.reader.key.same(key) || s.find.target == "" { return }
+    if stale && !s.find.stale {
+        s.find.stale = true
+        s.find.steps = 0
+        request(mut s, .Reader { key: key.clone() })
+        return
+    }
+    find_stop(mut s, "Couldn’t reach that message in this conversation.")
+}
+
+/// The hit's message is among the ones being read: unfolded the first time, its text asked
+/// for when it is not here, and its formatted text when the reader's own read left it out.
+fn find_unfold(mut s: Shell, i: u64) {
+    if !s.find.landed {
+        s.find.landed = true
+        s.find.reveal = true
+        s.reader.messages[i].open = true
+        // A long conversation's earlier messages come folded, their documents not made yet.
+        if s.reader.tail { rich_ready(mut s.reader.messages[i]) }
+        red_fold(mut s.reader.messages, i)
+    }
+    let state = s.reader.messages[i].state
+    if state == TextState.NotFetched && s.reader.messages[i].fetch_tries == 0 {
+        red_fetch(mut s, i)
+    } else if state == TextState.Here && s.reader.messages[i].html == "" && !s.find.bodied {
+        s.find.bodied = true
+        let key = s.reader.key.clone()
+        let message = s.reader.messages[i].id.clone()
+        request(mut s, .Find { ask: .Body { key, message } })
+    }
+}
+
+/// RichBody answered: the hit reads as the sender set it, as the reader's own read does for
+/// the messages it unfolds itself.
+fn find_body(mut s: Shell, key: Key, message: str, data: std.json.Value) {
+    if !s.reader.open || !s.reader.key.same(key) { return }
+    let html = word(data, "html")
+    if html == "" { return }
+    let .Some(i) = find_message(s, message) else { return }
+    if s.reader.messages[i].html != "" { return }
+    s.reader.messages[i].html = move html
+    s.reader.messages[i].state = TextState.Here
+    rich_set(mut s.reader.messages[i])
+    // A long conversation's formatted text comes after its messages (reader_history.blood):
+    // the frame's room is kept then as it is when the two come together, the hit or the
+    // newest message keeping its place.
+    if s.reader.tail {
+        let keep = if message == s.find.target { i } else { s.reader.messages.len() - 1 }
+        red_fold(mut s.reader.messages, keep)
+    }
+}
+
+/// Scrolls the conversation so the hit's message stands at the top of the pane, in the frame
+/// that has it unfolded (shell.blood `prepare`). True when the conversation moved.
+pub fn find_reveal(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+    if !s.find.reveal { return false }
+    s.find.reveal = false
+    if !s.reader.open || s.draft.open { return false }
+    let .Some(i) = find_message(s, s.find.target) else { return false }
+    let m = metrics(s)
+    // The frame on screen may predate the message's unfolding: lay out the one that has it.
+    w.invalidate()
+    let _ = w.step_host(s, mut sh)
+    let pane = rd_scroll_id(s, m)
+    let .Some(view) = w.slab.v.decl.find(pane) else { return false }
+    let .Some(all) = w.slab.v.decl.find(pane.child("across")) else { return false }
+    let .Some(box) = w.slab.v.decl.find(rd_message_id(s, m, i)) else { return false }
+    let port = w.slab.laid.target[view.to_u64()]
+    let whole = w.slab.laid.target[all.to_u64()]
+    let at = w.slab.laid.target[box.to_u64()]
+    let most = ui.nonneg_f32(whole.h - port.h)
+    // The conversation's first message keeps the subject over it.
+    let want: f32 = if i == 0 { 0.0 } else { std.num.min<f32>(most, ui.nonneg_f32(at.y - whole.y - FIND_OVER)) }
+    let dy = want - w.eph.scroll_of(pane)
+    if dy == 0.0 { return false }
+    if w.eph.scroll_by(pane, dy, most, w.now_ns) { w.scroll_moved = true }
+    w.invalidate()
+    true
+}
+
+// The saved searches.
+
+/// The words a search on screen is for: the search place's (asked, else as typed), else the
+/// message search's.
+pub fn find_screen_words(s: Shell) -> str {
+    if s.search.open {
+        if s.search.asked != "" { return s.search.asked.clone() }
+        return std.text.trim(s.search.query.value).clone()
+    }
+    s.find.asked.clone()
+}
+
+fn find_saved_at(s: Shell, id: str) -> Option<u64> {
+    for i in 0..s.find.saved.len() {
+        if s.find.saved[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The saved search for these words: the same words twice are one saved search.
+fn find_saved_for(s: Shell, words: str) -> Option<u64> {
+    if words == "" { return .None }
+    for i in 0..s.find.saved.len() {
+        if find_same_words(s.find.saved[i].query, words) { return .Some(i) }
+    }
+    .None
+}
+
+/// An id no saved search has had: "s" and the next number, counting one just removed.
+fn find_next_id(s: Shell) -> str {
+    let most = find_id_number(s.find.removed.search.id)
+    for item in s.find.saved { most = std.num.max<u64>(most, find_id_number(item.id)) }
+    "s${most + 1}"
+}
+
+fn find_id_number(id: str) -> u64 {
+    if id.len() < 2 || id.byte(0) != 's' { return 0 }
+    std.num.parse_u64(id[1..id.len()]) ?? 0
+}
+
+/// The saved searches changed: the settings are owed a write, and what was counted is for
+/// another list.
+fn find_changed(mut s: Shell) {
+    s.find.saved_rev += 1
+    s.find.unsaved = true
+    s.find.counting = false
+    find_refresh(mut s)
+    if s.palette.open && s.palette.mode == PaletteMode.Saved { find_count(mut s) }
+    // The band's tabs list the saved searches too (inbox_tabs.blood).
+    tabs_saved_changed(mut s)
+}
+
+/// "Save search": the words on screen, under a name made from them.
+fn find_save(mut s: Shell) {
+    let words = find_clean_words(find_screen_words(s))
+    if words == "" {
+        s.say("Search for something first, then save it.", .Quiet, "", .Nothing, 4000)
+        return
+    }
+    if words.len() > FIND_QUERY_MAX {
+        s.say("That search is too long to save.", .Warn, "", .Nothing, 4000)
+        return
+    }
+    if find_saved_for(s, words) is .Some(i) {
+        let name = s.find.saved[i].name.clone()
+        s.say("Already saved as “${name}”", .Quiet, "", .Nothing, 4000)
+        return
+    }
+    if s.find.saved.len() >= FIND_SAVED_MAX {
+        s.say("Remove a saved search to make room for this one.", .Warn, "", .Nothing, 5000)
+        return
+    }
+    let name = find_name_of(words)
+    let id = find_next_id(s)
+    s.find.saved.push(SavedSearch { id, name: name.clone(), query: words })
+    find_changed(mut s)
+    s.say("Saved as “${name}”", .Quiet, "", .Nothing, 4000)
+}
+
+/// "Saved searches": the menu as their list, with how much of the inbox each holds.
+fn find_list(mut s: Shell) {
+    red_palette(mut s, .Saved)
+    find_count(mut s)
+}
+
+/// A saved search chosen: its words are searched for again, as typing them would.
+fn find_again(mut s: Shell, id: str) {
+    let .Some(i) = find_saved_at(s, id) else { return }
+    if s.draft.open { return }
+    let words = s.find.saved[i].query.clone()
+    s.folders_open = false
+    s.search.open = true
+    s.search.query.set(words)
+    red_search(mut s)
+}
+
+/// The menu asks for a saved search's new name, its own selected.
+fn find_rename(mut s: Shell, id: str) {
+    let .Some(i) = find_saved_at(s, id) else { return }
+    let name = s.find.saved[i].name.clone()
+    s.find.naming = id.clone()
+    red_palette(mut s, .SavedName)
+    s.palette.query.set(name)
+    s.palette.query.select(0, name.len())
+    palette_refresh(mut s)
+}
+
+fn find_named(mut s: Shell, id: str, name: str) {
+    let .Some(i) = find_saved_at(s, id) else { return }
+    let clean = find_clean_name(name)
+    if clean == "" || clean == s.find.saved[i].name { return }
+    s.find.saved[i].name = clean.clone()
+    find_changed(mut s)
+    s.say("Renamed to “${clean}”", .Quiet, "", .Nothing, 3500)
+}
+
+/// A saved search taken away. Undo puts it back where it was.
+fn find_remove(mut s: Shell, id: str) {
+    let .Some(i) = find_saved_at(s, id) else { return }
+    let gone = s.find.saved.remove(i) ?? SavedSearch {}
+    let ticket = s.next_ticket
+    s.next_ticket += 1
+    s.find.removed = FindRemoved { on: true, at: i, search: move gone, ticket }
+    find_changed(mut s)
+    s.say("Saved search removed", .Quiet, "Undo", .Undo, 6000)
+}
+
+/// Z, or the notice's Undo (reduce.blood `red_undo`): a saved search just removed is back
+/// where it was, when nothing done since comes first. False when it is not this file's to undo.
+pub fn find_undo(mut s: Shell) -> bool {
+    if !s.find.removed.on { return false }
+    // Newest first: a mail action made since, or a message in its hold, is taken back before it.
+    let i = s.undo.len()
+    while i > 0 && s.undo[i - 1].wanted { i -= 1 }
+    if i > 0 && s.undo[i - 1].ticket > s.find.removed.ticket { return false }
+    if s.net.held_send != 0 && s.net.held_ticket > s.find.removed.ticket { return false }
+    let at = std.num.min<u64>(s.find.removed.at, s.find.saved.len())
+    let back = s.find.removed.search.clone()
+    s.find.removed = FindRemoved {}
+    try { s.find.saved.insert(at, move back)? } catch { std.NotFound { .. } => return false }
+    find_changed(mut s)
+    s.say("Undone", .Quiet, "", .Nothing, 3000)
+    true
+}
+
+/// Asks how much of the inbox each saved search holds, when what is known is for another
+/// list of them or an older mailbox.
+fn find_count(mut s: Shell) {
+    let inbox = space_or(s, "@inboxes")
+    if inbox != s.find.count_scope {
+        s.find.count_scope = move inbox
+        s.find.saved_rev += 1
+        s.find.counting = false
+    }
+    if s.find.no_counts || s.find.counting || s.find.saved.len() == 0 || s.net.down { return }
+    if s.find.counted_rev == s.find.saved_rev && s.find.counted_at == s.net.revision { return }
+    s.find.counting = true
+    request(mut s, .Find { ask: .Counts })
+}
+
+fn find_counted(mut s: Shell, data: std.json.Value) {
+    s.find.counts = find_read_counts(data)
+    s.find.counted_rev = s.find.saved_rev
+    s.find.counted_at = s.net.revision
+    s.find.counting = false
+    find_refresh(mut s)
+}
+
+/// What a saved search's row says at its end: how many of the inbox's conversations it
+/// matches are unread, and nothing when none are or they were not counted.
+fn find_count_words(s: Shell, id: str) -> str {
+    if s.find.counted_rev != s.find.saved_rev { return "" }
+    for c in s.find.counts {
+        if c.id == id && c.unread > 0 {
+            let n = fmt_count(c.unread)
+            return if c.unread_more { "${n}+ unread" } else { "${n} unread" }
+        }
+    }
+    ""
+}
+
+/// Whether the saved searches changed since this was last asked: the host writes the
+/// settings then, so a saved search outlives a run that ends badly.
+pub fn find_unsaved(mut s: Shell) -> bool {
+    let was = s.find.unsaved
+    s.find.unsaved = false
+    was
+}
+
+// The reducer and the menu.
+
+pub fn find_reduce(mut s: Shell, op: FindOp) {
+    match op {
+        .Messages => find_open(mut s)
+        .Pick { index } => find_pick(mut s, index)
+        .More => find_more(mut s)
+        .Save => find_save(mut s)
+        .Saved => find_list(mut s)
+        .Open { id } => find_again(mut s, id)
+        .Rename { id } => find_rename(mut s, id)
+        .Name { id, name } => find_named(mut s, id, name)
+        .Remove { id } => find_remove(mut s, id)
+    }
+}
+
+/// The command menu's three rows (palette.blood `pal_commands`). While the search on screen
+/// is a saved one, its own two rows stand where "Save search" would.
+pub fn find_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.draft.open { return }
+    pal_offer(mut table, mut hits, query, "Search messages", "", "", "find deep message", Act.Find { op: FindOp.Messages })
+    let words = find_screen_words(s)
+    if find_saved_for(s, words) is .Some(i) {
+        let id = s.find.saved[i].id.clone()
+        pal_offer(mut table, mut hits, query, "Rename saved search", s.find.saved[i].name, "", "favorite split",
+            Act.Find { op: FindOp.Rename { id: id.clone() } })
+        pal_offer(mut table, mut hits, query, "Remove saved search", s.find.saved[i].name, "", "delete favorite split",
+            Act.Find { op: FindOp.Remove { id } })
+    } else {
+        // Found by its own words and not by the ones it would save: how long the search on
+        // screen is must not put "Saved searches" ahead of it for "save".
+        let found: Option<u64> = if query.len() > 0 { fuzzy_score(query, "Save search favorite split keep") } else { .Some(0) }
+        if found is .Some(score) {
+            if query.len() > 0 { hits.push(PalHit { score, at: table.len() }) }
+            let detail = if words == "" { "" } else { "“${find_flat(words, 48)}”" }
+            table.push(PaletteItem { title: "Save search", detail, keys: "", act: Act.Find { op: FindOp.Save } })
+        }
+    }
+    let count = if s.find.saved.len() == 0 { "" } else { "${s.find.saved.len()}" }
+    pal_offer(mut table, mut hits, query, "Saved searches", count, "", "favorites splits reopen", Act.Find { op: FindOp.Saved })
+}
+
+/// The rows of this file's lists (palette.blood `palette_refresh`).
+pub fn find_menu(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.palette.mode == PaletteMode.Messages { find_menu_hits(s, mut table, mut hits) }
+    else if s.palette.mode == PaletteMode.Saved { find_menu_saved(s, query, mut table, mut hits) }
+    else { find_menu_name(s, query, mut table, mut hits) }
+}
+
+/// One row a hit, in the service's order whatever is typed: who wrote it, its subject and
+/// its start, and when. Then the row that asks for more of them.
+fn find_menu_hits(s: Shell, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let n = s.find.hits.len()
+    for i in 0..n {
+        let h = s.find.hits[i]
+        hits.push(PalHit { score: i, at: table.len() })
+        table.push(PaletteItem {
+            title: find_who(h), detail: find_hit_words(h), keys: fmt_list_date(h.date_ms, s.clock)
+            act: Act.Find { op: FindOp.Pick { index: i } }
+        })
+    }
+    if !s.find.more || n == 0 { return }
+    let title = if find_oldest_first(s.find.asked) { "Later messages" } else { "Earlier messages" }
+    let shown = fmt_count(n)
+    let all = fmt_count(s.find.total)
+    let detail = if s.find.paging { "Loading…" } else if s.find.fault != "" { s.find.fault.clone() }
+        else if s.find.total > n { "${shown} of ${all} shown" } else { "${shown} shown" }
+    hits.push(PalHit { score: n, at: table.len() })
+    table.push(PaletteItem { title, detail, keys: "", act: Act.Find { op: FindOp.More } })
+}
+
+/// Who wrote a hit, fit to the sender's column: a name that sets wider is cut and ends in "…".
+fn find_who(h: FindHit) -> str {
+    let most: u64 = 40
+    let name = find_flat(h.who, most)
+    while most > 8 && pane_guess_w(name, PT_CONTROL) > FIND_WHO_W - 6.0 {
+        most -= 2
+        name = find_flat(h.who, most)
+    }
+    if name == "" { "(No sender)" } else { name }
+}
+
+/// A hit's subject and the message's start, on one line.
+fn find_hit_words(h: FindHit) -> str {
+    let subject = if h.subject == "" { "(No subject)" } else { h.subject }
+    if h.snippet == "" { return find_flat(subject, 160) }
+    find_flat("${subject} · ${h.snippet}", 160)
+}
+
+/// The saved searches, found by their names and their words. What is typed also finds the
+/// two things done to one, so the list itself stays the searches.
+fn find_menu_saved(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    for item in s.find.saved {
+        pal_offer(mut table, mut hits, query, item.name, item.query, find_count_words(s, item.id), "",
+            Act.Find { op: FindOp.Open { id: item.id.clone() } })
+    }
+    if query.len() == 0 { return }
+    for item in s.find.saved {
+        pal_offer(mut table, mut hits, query, "Rename ${item.name}", "", "", "", Act.Find { op: FindOp.Rename { id: item.id.clone() } })
+        pal_offer(mut table, mut hits, query, "Remove ${item.name}", "", "", "", Act.Find { op: FindOp.Remove { id: item.id.clone() } })
+    }
+}
+
+/// The one row a new name makes: Return gives it to the saved search being renamed.
+fn find_menu_name(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let .Some(i) = find_saved_at(s, s.find.naming) else { return }
+    let name = find_clean_name(query)
+    if name == "" || name == s.find.saved[i].name { return }
+    pal_offer(mut table, mut hits, query, "Rename ${s.find.saved[i].name}", name, "↩", query,
+        Act.Find { op: FindOp.Name { id: s.find.naming.clone(), name: name.clone() } })
+}
+
+/// What the menu's field says before anything is typed.
+pub fn find_hint(mode: PaletteMode) -> str {
+    if mode == PaletteMode.Messages { "Search messages" }
+    else if mode == PaletteMode.Saved { "Saved searches" }
+    else { "Name this search" }
+}
+
+/// The one quiet line in the rows' place.
+pub fn find_empty(s: Shell) -> str {
+    let typed = std.text.trim(s.palette.query.value)
+    if s.palette.mode == PaletteMode.Saved {
+        return if s.find.saved.len() == 0 { "No saved searches yet. Search, then choose Save search." } else { "No saved searches match" }
+    }
+    if s.palette.mode == PaletteMode.SavedName {
+        return if find_clean_name(typed) == "" { "Enter a name" } else { "Enter a new name" }
+    }
+    if typed.len() == 0 { return "Type words, a name, or from: and subject:" }
+    if s.find.fault != "" { return s.find.fault.clone() }
+    if s.find.loading || s.find.due_ms != 0 || s.find.asked != typed { return "Searching…" }
+    if s.find.indexing > 0 { return "No messages match yet. Mail is still being indexed." }
+    "No messages match"
+}

@@ -1,0 +1,142 @@
+/// BeginSendCheck: queues one ordinary held test message between configured provider
+/// accounts (or from an account to itself) and marks its outbox entry as a send check.
+namespace post
+
+/// Opens a draft on `account` (answering `parent` when it is a reply), writes the check's
+/// one recipient, subject and body into it, and hands it to the ordinary held outbox.
+fn sc_hold(mut db: sqlite.Db, account: str, recipient: str, parent: Option<str>, now_ms: u64) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let reply: bool = !(parent is .None)
+    let begin: Out = Out.new()
+    begin.obj()
+    begin.field_text("account", account)
+    begin.field_text("mode", if reply { "Reply" } else { "New" })
+    if parent is .Some(message) { begin.field_text("parent", message) }
+    begin.end_obj()
+    let opened: Out = Out.new()
+    dr_begin_draft(mut db, detail_args(begin.finish()), now_ms, mut opened)?
+    let draft: std.json.Value = field(detail_answer(move opened), "Draft")
+    let id: str = want_text(draft, "id")?
+    let rev: i64 = want_int(draft, "revision")?
+
+    let save: Out = Out.new()
+    save.obj()
+    save.field_text("id", id)
+    save.field_int("revision", rev)
+    save.key("fields")
+    save.obj()
+    save.key("to")
+    save.list()
+    save.text(recipient)
+    save.end_list()
+    save.key("cc")
+    save.list()
+    save.end_list()
+    save.key("bcc")
+    save.list()
+    save.end_list()
+    save.field_text("subject", SEND_CHECK_SUBJECT)
+    save.field_text("body", if reply { SEND_CHECK_REPLY_BODY } else { SEND_CHECK_BODY })
+    save.end_obj()
+    save.end_obj()
+    let saved: Out = Out.new()
+    dr_save_draft(mut db, detail_args(save.finish()), now_ms, mut saved)?
+    let edited: std.json.Value = field(detail_answer(move saved), "Draft")
+    let next: i64 = want_int(edited, "revision")?
+
+    let send: Out = Out.new()
+    send.obj()
+    send.field_text("id", id)
+    send.field_int("revision", next)
+    send.end_obj()
+    let held: Out = Out.new()
+    ob_send_draft(mut db, detail_args(send.finish()), now_ms, mut held)?
+    let submission: std.json.Value = field(detail_answer(move held), "Submission")
+    want_int(submission, "id")?
+}
+
+/// `BeginSendCheck`: queues one held test message (a new message from `from` to `to`, or
+/// `to`'s reply to the newest confirmed first check from `from` to `to` still in `to`'s
+/// Inbox), records it in `send_checks`, and answers `{"Submission": …}`.
+///
+/// Refused before any draft is opened: Invalid for an unknown account, an invalid or shared
+/// address across two accounts, a self-reply, or a reply without a confirmed first check;
+/// ReadOnly for local or sample mail; Offline for a switched-off provider account;
+/// `pendingMailActions` when either account has mail waiting to leave (held or scheduled)
+/// or in doubt, or a change its provider has not answered;
+/// Stale when the confirmed first message is no longer in the receiving account's Inbox.
+/// The sending account's own rights are the ordinary ones: `ob_send_draft` refuses an account
+/// that may not queue mail (ReadOnly) and a From that is not verified, and the refused command
+/// leaves no draft behind. What is queued is an ordinary held send: the ten second undo
+/// window, then the person's own flush; UndoSend and DiscardHeldSend take it back. Nothing is
+/// sent, scheduled or tried again here.
+pub fn send_check_begin(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let op = sc_start(mut db, args, now_ms)?
+    ob_outgoing(mut db, detail_args("${op}"), now_ms, mut out)?
+}
+
+fn sc_start(mut db: sqlite.Db, args: std.json.Value, now_ms: u64) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let from: str = want_text(args, "from")?
+    let to: str = want_text(args, "to")?
+    let reply: bool = want_bool(args, "reply")?
+
+    let _ = remote_gate(mut db, from)?
+    let _ = remote_gate(mut db, to)?
+    if from == to && reply { fail invalid() }
+
+    let from_address: str = account_address(mut db, from)?
+    let to_address: str = account_address(mut db, to)?
+    if !letter.mailbox_valid(from_address) || !letter.mailbox_valid(to_address) { fail invalid() }
+    if from != to && sc_mailbox(from_address) == sc_mailbox(to_address) { fail invalid() }
+
+    if sc_pending(mut db, from)? { fail bad_request("pendingMailActions") }
+    if to != from && sc_pending(mut db, to)? { fail bad_request("pendingMailActions") }
+
+    let parent: Option<str> = .None
+    let root: Option<i64> = .None
+    if reply {
+        let prior: Option<sc_Check> = sc_root(mut db, from, to)?
+        let .Some(first) = prior else { fail invalid() }
+        let delivered: Option<sc_Copy> = sc_copy(mut db, to, first.mid, first.sender, first.recipient, "inbox")?
+        let .Some(copy) = delivered else { fail stale() }
+        parent = .Some(copy.id.clone())
+        root = .Some(first.op)
+    }
+    let sending: str = if reply { to.clone() } else { from.clone() }
+    let receiving: str = if reply { from.clone() } else { to.clone() }
+    let recipient: str = if reply { from_address.clone() } else { to_address.clone() }
+
+    let op: i64 = sc_hold(mut db, sending, recipient, parent, now_ms)?
+    sc_record(mut db, op, receiving, recipient, reply, root)?
+    op
+}
+
+/// An explicit RunSendCheck owns one held submission until its connection
+/// releases it. Its marker and the submission commit together, so an unrelated
+/// flush can never pick up a diagnostic orphaned inside its undo window.
+pub fn start_diagnostic(mut db: sqlite.Db, args: std.json.Value, now_ms: u64) -> DeliveryPick
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, true)?
+    errdefer rollback_quiet(mut db)
+    let op = sc_start(mut db, args, now_ms)?
+    exec(mut db, "INSERT INTO send_runs(op) VALUES(?1)", [.Int(op)])?
+    let .Some(account) = find_text(mut db, "SELECT account FROM outbox WHERE id=?1", [.Int(op)])? else { fail stale() }
+    let due = get_int(mut db, "SELECT due_ms FROM outbox WHERE id=?1", [.Int(op)])?
+    if due <= 0 || due.to_u64() < now_ms || due.to_u64() - now_ms > 10000 { fail stale() }
+    tr_commit(mut db)?
+    DeliveryPick { id: op, account, due_ms: due, diagnostic: true }
+}
+
+/// A dead connection cannot authorize a later attempt. At startup (op=0)
+/// retire abandoned runs only. Ordinary BeginSendCheck holds remain manual.
+/// Keep every accepted, rejected or ambiguous handoff in its actual state.
+pub fn finish_diagnostic(mut db: sqlite.Db, op: i64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec("BEGIN IMMEDIATE")?
+    errdefer rollback_quiet(mut db)
+    exec(mut db, "DELETE FROM drafts WHERE state='sending' AND id IN
+        (SELECT o.draft FROM outbox o JOIN send_runs r ON r.op=o.id
+         WHERE (?1=0 OR r.op=?1) AND o.state='held')", [.Int(op)])?
+    exec(mut db, "UPDATE outbox SET state='canceled' WHERE state='held'
+        AND id IN (SELECT op FROM send_runs WHERE ?1=0 OR op=?1)", [.Int(op)])?
+    exec(mut db, "DELETE FROM send_runs WHERE ?1=0 OR op=?1", [.Int(op)])?
+    tr_commit(mut db)?
+}

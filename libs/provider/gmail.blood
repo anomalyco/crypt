@@ -1,0 +1,755 @@
+namespace provider
+
+/// A schema name, never a request URL or a message identifier.
+pub fn GmailCall.name(c: GmailCall) -> str {
+    match c {
+        .Profile => "getProfile",
+        .SendAs => "settings.sendAs.list",
+        .Labels => "labels.list",
+        .InboxCounts => "labels.get",
+        .List { .. } | .QuotaNewest => "messages.list",
+        .History { .. } => "history.list",
+        .Raw(_) | .Minimal(_) | .Metadata(_) | .QuotaRead(_) => "messages.get",
+        .Send { .. } => "messages.send",
+        .Modify { .. } => "messages.modify",
+        .BatchModify { .. } => "messages.batchModify",
+        .Trash(_) => "messages.trash",
+        .Untrash(_) => "messages.untrash",
+        .DraftList(_) => "drafts.list",
+        .DraftGet(_) => "drafts.get",
+        .DraftCreate { .. } => "drafts.create",
+        .DraftUpdate { .. } => "drafts.update",
+        .DraftDelete(_) => "drafts.delete",
+    }
+}
+
+pub fn GmailCall.is_write(c: GmailCall) -> bool {
+    match c {
+        .Send { .. } | .Modify { .. } | .BatchModify { .. } | .Trash(_) | .Untrash(_) => true,
+        .DraftCreate { .. } | .DraftUpdate { .. } | .DraftDelete(_) => true,
+        .Profile | .SendAs | .Labels | .InboxCounts | .List { .. } | .History { .. } | .Raw(_) | .Minimal(_) | .Metadata(_) | .QuotaNewest | .QuotaRead(_) => false,
+        .DraftList(_) | .DraftGet(_) => false,
+    }
+}
+
+pub fn gmail_entry_id(id: str) -> bool {
+    if id.len() == 0 || id.len() > 512 { return false }
+    for i in 0..id.len() {
+        match id.byte(i) {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' => (),
+            _ => return false,
+        }
+    }
+    true
+}
+
+// History IDs stay decimal text even when they are wider than a machine integer.
+fn gmailc_digits(text: str) -> bool {
+    if text.len() == 0 { return false }
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+fn gmailc_page(page: str) -> bool {
+    if page.len() > 4096 { return false }
+    for i in 0..page.len() {
+        let c: u8 = page.byte(i)
+        if c < 32 || c == 127 { return false }
+    }
+    true
+}
+
+fn gmailc_max(mut url: str, max: u32) {
+    let count: u32 = if max == 0 { 1 } else if max > 500 { 500 } else { max }
+    url_query(mut url, "maxResults", "$count")
+}
+
+fn gmailc_path(mut url: str, id: str) fails { ProviderError } {
+    if !gmail_entry_id(id) { fail .Protocol }
+    url.push("messages/")
+    url.push(id)
+}
+
+fn gmailc_ids(ids: Vec<str>) fails { ProviderError } {
+    for id in ids {
+        if !gmail_entry_id(id) { fail .Protocol }
+    }
+}
+
+fn gmailc_edit_body(ids: Vec<str>, add: Vec<str>, remove: Vec<str>) -> str fails { ProviderError } {
+    if add.len() == 0 && remove.len() == 0 { fail .Protocol }
+    gmailc_ids(ids)?
+    gmailc_ids(add)?
+    gmailc_ids(remove)?
+    let obj: std.json.ObjectBuilder = std.json.object()
+    if ids.len() > 0 { obj.add("ids", json_string_list(ids)) }
+    obj.add("addLabelIds", json_string_list(add))
+    obj.add("removeLabelIds", json_string_list(remove))
+    std.json.encode(obj.finish())
+}
+
+/// Build one request. Only the transport adds the credential, and only to this origin.
+pub fn gmail_request(api: str, call: GmailCall) -> http.FetchRequest fails { ProviderError } {
+    if !api.starts_with("https://") || !api.ends_with("/") { fail .Protocol }
+    let url: str = api.clone()
+    let body: str = ""
+    let max_bytes: u64 = match call {
+        .Profile => {
+            url.push("profile")
+            url_query(mut url, "fields", "emailAddress,historyId,messagesTotal")
+            65536
+        },
+        .SendAs => {
+            url.push("settings/sendAs")
+            url_query(mut url, "fields", "sendAs(sendAsEmail,displayName,isPrimary,isDefault,verificationStatus,signature)")
+            1048576
+        },
+        .InboxCounts => {
+            url.push("labels/INBOX")
+            url_query(mut url, "fields", "id,threadsTotal,threadsUnread")
+            65536
+        },
+        .Labels => {
+            url.push("labels")
+            url_query(mut url, "fields", "labels(id,name,type)")
+            1048576
+        },
+        .List { label, query, page, max, spam_trash } => {
+            if !gmailc_page(page) || (label != "" && !gmail_entry_id(label)) { fail .Protocol }
+            url.push("messages")
+            gmailc_max(mut url, max)
+            url_query(mut url, "fields", "messages(id,threadId),nextPageToken")
+            if label != "" { url_query(mut url, "labelIds", label) }
+            if query != "" { url_query(mut url, "q", query) }
+            if page != "" { url_query(mut url, "pageToken", page) }
+            if spam_trash { url_query(mut url, "includeSpamTrash", "true") }
+            2097152
+        },
+        .History { start, page, max } => {
+            if !gmailc_digits(start) || !gmailc_page(page) { fail .Protocol }
+            url.push("history")
+            url_query(mut url, "startHistoryId", start)
+            gmailc_max(mut url, max)
+            url_query(mut url, "fields", "history(id,messagesAdded,labelsAdded,labelsRemoved,messagesDeleted),historyId,nextPageToken")
+            if page != "" { url_query(mut url, "pageToken", page) }
+            4194304
+        },
+        .Raw(id) => {
+            gmailc_path(mut url, id)?
+            url_query(mut url, "format", "raw")
+            url_query(mut url, "fields", "id,threadId,labelIds,internalDate,sizeEstimate,historyId,raw")
+            73400320
+        },
+        .Minimal(id) => {
+            gmailc_path(mut url, id)?
+            url_query(mut url, "format", "minimal")
+            url_query(mut url, "fields", "id,threadId,labelIds,internalDate,sizeEstimate,historyId")
+            65536
+        },
+        .QuotaNewest => {
+            url.push("messages")
+            url_query(mut url, "maxResults", "1")
+            url_query(mut url, "fields", "messages(id)")
+            65536
+        },
+        .QuotaRead(id) => {
+            gmailc_path(mut url, id)?
+            url_query(mut url, "format", "metadata")
+            url_query(mut url, "metadataHeaders", "Subject")
+            url_query(mut url, "fields", "id")
+            32768
+        },
+        .Metadata(id) => {
+            gmailc_path(mut url, id)?
+            url_query(mut url, "format", "metadata")
+            url_query(mut url, "metadataHeaders", "From")
+            url_query(mut url, "metadataHeaders", "To")
+            url_query(mut url, "metadataHeaders", "Subject")
+            url_query(mut url, "metadataHeaders", "Message-ID")
+            url_query(mut url, "metadataHeaders", "Date")
+            url_query(mut url, "fields", "id,threadId,labelIds,internalDate,payload/headers")
+            1048576
+        },
+        .Send { message, thread } => {
+            if message.len() == 0 || (thread != "" && !gmail_entry_id(thread)) { fail .Protocol }
+            if message.len() > GMAIL_SIMPLE_SEND { fail .Limit }
+            url.push("messages/send")
+            url_query(mut url, "fields", "id,threadId")
+            let obj: std.json.ObjectBuilder = std.json.object()
+            obj.add("raw", std.json.Value.Str { value: b64url_encode(message) })
+            if thread != "" { obj.add("threadId", std.json.Value.Str { value: thread.clone() }) }
+            body = std.json.encode(obj.finish())
+            65536
+        },
+        .Modify { id, add, remove } => {
+            gmailc_path(mut url, id)?
+            url.push("/modify")
+            url_query(mut url, "fields", "id,threadId,labelIds")
+            body = gmailc_edit_body([], add, remove)?
+            1048576
+        },
+        .Trash(id) => {
+            gmailc_path(mut url, id)?
+            url.push("/trash")
+            url_query(mut url, "fields", "id,threadId,labelIds")
+            body = "{}"
+            1048576
+        },
+        .Untrash(id) => {
+            gmailc_path(mut url, id)?
+            url.push("/untrash")
+            url_query(mut url, "fields", "id,threadId,labelIds")
+            body = "{}"
+            1048576
+        },
+        .BatchModify { ids, add, remove } => {
+            if ids.len() == 0 || ids.len() > 1000 { fail .Limit }
+            url.push("messages/batchModify")
+            body = gmailc_edit_body(ids, add, remove)?
+            65536
+        },
+        // The draft calls differ in method and body: `draft_gmail.blood` builds them whole.
+        .DraftList(_) | .DraftGet(_) | .DraftCreate { .. } | .DraftUpdate { .. } | .DraftDelete(_) => {
+            return gmail_draft_request(api, call)?
+        },
+    }
+    if call.is_write() {
+        http.FetchRequest {
+            url, method: http.Method.Post, headers: "Accept: application/json\r\nContent-Type: application/json\r\n",
+            body: http.FetchBody.Text { value: body }, max_bytes, max_redirects: 0
+        }
+    } else {
+        http.FetchRequest { url, headers: "Accept: application/json\r\n", max_bytes, max_redirects: 0 }
+    }
+}
+
+/// A transport failure after handing off a write says nothing about whether it took effect.
+pub fn gmail_lost(call: GmailCall, written: bool) -> ProviderError {
+    if !call.is_write() { .Offline } else if written { .Uncertain } else { .NotSent }
+}
+
+// IDs and schema symbols are strings. In particular, never turn a JSON number into an ID.
+fn gmailc_string(obj: std.json.Value, key: str) -> Option<str> {
+    match obj.get(key) ?? std.json.Value.Null {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+fn gmailc_rate_reason(reason: str) -> bool {
+    match reason {
+        "userRateLimitExceeded" | "rateLimitExceeded" | "quotaExceeded" | "dailyLimitExceeded" | "RATE_LIMIT_EXCEEDED" | "QUOTA_EXCEEDED" | "RESOURCE_EXHAUSTED" => true,
+        _ => false,
+    }
+}
+
+fn gmailc_symbol(reason: Option<str>) -> str {
+    let .Some(s) = reason else { return "absent" }
+    match s {
+        "accessNotConfigured" | "SERVICE_DISABLED" => "apiNotEnabled",
+        "invalid_grant" | "invalid_client" | "access_denied" | "insufficientPermissions" | "forbidden" | "authError" => s.clone(),
+        "badRequest" | "invalidArgument" | "invalidParameter" | "invalid" | "parseError" | "notFound" | "failedPrecondition" | "domainPolicy" => s.clone(),
+        "ACCESS_TOKEN_SCOPE_INSUFFICIENT" | "INVALID_ARGUMENT" | "PERMISSION_DENIED" | "RESOURCE_EXHAUSTED" => s.clone(),
+        "NOT_FOUND" | "UNAUTHENTICATED" | "FAILED_PRECONDITION" | "backendError" | "internalError" | "UNAVAILABLE" | "INTERNAL" => s.clone(),
+        _ => if gmailc_rate_reason(s) { s.clone() } else { "unrecognized" },
+    }
+}
+
+fn gmailc_issue(reply: http.FetchReply, err: std.json.Value) -> ProviderFailure {
+    let status: u16 = reply.status
+    let fallback: Option<str> = gmailc_string(err, "status")
+    let rate: bool = status == 429 || (status == 403 && fallback == .Some("RESOURCE_EXHAUSTED"))
+    let reason: Option<str> = .None
+    let groups: Vec<str> = ["errors", "details"]
+    for group in groups {
+        for detail in json_items(err, group) {
+            if gmailc_string(detail, "reason") is .Some(word) {
+                if status == 403 && gmailc_rate_reason(word) { rate = true }
+                if reason is .None { reason = .Some(word.clone()) }
+            }
+        }
+    }
+    if reason is .None { reason = fallback }
+    let kind: FailureKind = if rate { .RateLimited } else {
+        match status {
+            400 | 422 => .InvalidRequest,
+            401 | 403 => .Permission,
+            404 => .NotFound,
+            500..=599 => .Unavailable,
+            _ => .Refused,
+        }
+    }
+    let retry_after: Option<u64> = .None
+    if rate && header_value(reply.headers, "Retry-After") is .Some(seconds) {
+        retry_after = scan_u64(seconds, 0, seconds.len())
+    }
+    ProviderFailure { kind, status: .Some(status), reason: gmailc_symbol(reason), retry_after }
+}
+
+fn gmailc_send_failure(status: u16, err: std.json.Value) -> ProviderError {
+    if status == 408 { return .Uncertain }
+    let text: str = gmailc_string(err, "message") ?? ""
+    let lower: str = text.lower()
+    let size: bool = lower.contains("too large") || lower.contains("too big") || lower.contains("size limit") || lower.contains("payload") ||
+        (lower.contains("exceed") && (lower.contains("size") || lower.contains("limit") || lower.contains("bytes")))
+    let sender: bool = lower.contains("sender") || lower.contains("from address") || lower.contains("send-as")
+    let failure: SendFailure = match status {
+        401 => .SignInNeeded,
+        413 => .MessageTooLarge,
+        400 if size => .MessageTooLarge,
+        400 | 403 if sender => .SenderNotAllowed,
+        400 if lower.contains("recipient") || lower.contains("to header") => .RecipientRefused,
+        _ => .ServerSaidNo { code: .Some(status), text: safe_text(text, 160) },
+    }
+    .SendRejected(failure)
+}
+
+/// Status takes precedence over a malformed error document. The first reason is diagnostic;
+/// a quota reason anywhere in either array still turns a 403 into a retryable refusal.
+pub fn gmail_check(call: GmailCall, reply: http.FetchReply) fails { ProviderError } {
+    let status: u16 = reply.status
+    if status >= 200 && status < 300 { return }
+    let root: std.json.Value = json_parse(reply.body, call.name()) ?? std.json.Value.Null
+    let err: std.json.Value = root.get("error") ?? std.json.Value.Null
+    let issue: ProviderFailure = gmailc_issue(reply, err)
+    if status >= 400 && status < 500 && issue.kind != .RateLimited && call is .Send { .. } {
+        fail gmailc_send_failure(status, err)
+    }
+    if status == 401 { fail .Authorization }
+    if status == 400 {
+        let paged: bool = match call {
+            .List { page, .. } => page != "",
+            .History { page, .. } => page != "",
+            _ => false,
+        }
+        if paged { fail .InvalidCheckpoint }
+    }
+    if status == 404 && call is .History { .. } { fail .InvalidCheckpoint }
+    fail .Provider(issue)
+}
+
+// Reads request a projection. An empty response is an object with all the projected fields
+// absent, not a JSON syntax error. Shape errors include only names we supplied and indices.
+fn gmailc_object(call: GmailCall, reply: http.FetchReply) -> std.json.Value fails { ProviderError } {
+    gmail_check(call, reply)?
+    let name: str = call.name()
+    if !call.is_write() && std.json.skip_ws(reply.body, 0) == reply.body.len() {
+        return json_parse(b"{}", name)?
+    }
+    let obj: std.json.Value = json_parse(reply.body, name) ?? std.json.Value.Null
+    if !(obj is .Object { .. }) { fail .Provider(ProviderFailure.shape("$name (the answer): invalid")) }
+    obj
+}
+
+fn gmailc_array(obj: std.json.Value, key: str, at: str) -> Vec<std.json.Value> fails { ProviderError } {
+    let items: Vec<std.json.Value> = json_items(obj, key)
+    if items.len() == 0 && json_get(obj, key) is .Some(field) && !(field is .List { .. }) {
+        fail .Provider(ProviderFailure.shape("$at: invalid"))
+    }
+    items
+}
+
+fn gmailc_number(obj: std.json.Value, key: str, name: str) -> Option<u64> fails { ProviderError } {
+    let number: Option<u64> = json_u64(obj, key)
+    if number is .None && json_get(obj, key) is .Some(_) {
+        fail .Provider(ProviderFailure.shape("$name $key: invalid"))
+    }
+    number
+}
+
+fn gmailc_required_id(obj: std.json.Value, at: str) -> str fails { ProviderError } {
+    let .Some(field) = json_get(obj, "id") else { fail .Provider(ProviderFailure.shape("$at: missing")) }
+    if field is .Str { value } && gmail_entry_id(value) { return value.clone() }
+    fail .Provider(ProviderFailure.shape("$at: invalid"))
+}
+
+fn gmailc_next(obj: std.json.Value, name: str) -> str fails { ProviderError } {
+    let .Some(token) = json_get(obj, "nextPageToken") else { return "" }
+    if token is .Str { value } && gmailc_page(value) { return value.clone() }
+    fail .Provider(ProviderFailure.shape("$name nextPageToken: invalid"))
+}
+
+// None means the event did not describe the current label set. Some([]) means no labels.
+fn gmailc_labels(obj: std.json.Value, at: str) -> Option<Vec<str>> fails { ProviderError } {
+    let .Some(field) = json_get(obj, "labelIds") else { return .None }
+    let .List { items } = field else { fail .Provider(ProviderFailure.shape("$at: invalid")) }
+    let labels: Vec<str> = []
+    for i in 0..items.len() {
+        if items.get(i) is .Str { value } && gmail_entry_id(value) {
+            labels.push(value.clone())
+        } else {
+            fail .Provider(ProviderFailure.shape("${at}[${i}]: invalid"))
+        }
+    }
+    .Some(labels)
+}
+
+pub fn gmail_inbox_counts(reply: http.FetchReply) -> (u64, u64) fails { ProviderError } {
+    let obj = gmailc_object(.InboxCounts, reply)?
+    let .Some(total) = gmailc_number(obj, "threadsTotal", "labels.get")? else { fail .Protocol }
+    let .Some(unread) = gmailc_number(obj, "threadsUnread", "labels.get")? else { fail .Protocol }
+    if json_str(obj, "id") != "INBOX" || unread > total { fail .Protocol }
+    (total, unread)
+}
+
+pub fn gmail_profile(reply: http.FetchReply) -> GmailProfile fails { ProviderError } {
+    let obj: std.json.Value = gmailc_object(.Profile, reply)?
+    let .Some(email) = json_get(obj, "emailAddress") else { fail .Provider(ProviderFailure.shape("getProfile emailAddress: missing")) }
+    let .Str { value: address } = email else { fail .Provider(ProviderFailure.shape("getProfile emailAddress: invalid")) }
+    if !address.contains("@") { fail .Protocol }
+    let history_id: str = json_str(obj, "historyId")
+    if !gmailc_digits(history_id) {
+        if json_get(obj, "historyId") is .None { fail .Provider(ProviderFailure.shape("getProfile historyId: missing")) }
+        fail .Provider(ProviderFailure.shape("getProfile historyId: invalid"))
+    }
+    let messages_total: Option<u64> = gmailc_number(obj, "messagesTotal", "getProfile")?
+    GmailProfile { address: address.clone(), history_id, messages_total }
+}
+
+/// Only a verified alias or the authenticated primary can be a sender.
+pub struct GmailSender {
+    verified: bool
+    address: str
+    name: str
+    primary: bool
+    preferred: bool
+    signature: str
+}
+
+pub fn gmail_senders(reply: http.FetchReply, own: str) -> Vec<GmailSender> fails { ProviderError } {
+    let obj = gmailc_object(.SendAs, reply)?
+    let senders: Vec<GmailSender> = []
+    let primary_seen = false
+    for item in gmailc_array(obj, "sendAs", "settings.sendAs.list sendAs")? {
+        let address = gmailc_string(item, "sendAsEmail") ?? ""
+        let primary = json_bool(item, "isPrimary") ?? false
+        if primary {
+            if primary_seen || !address.eq_ignore_ascii_case(own) { fail .Protocol }
+            primary_seen = true
+        }
+        let verified = primary || gmailc_string(item, "verificationStatus") == .Some("accepted")
+        let signature = json_str(item, "signature")
+        let name = json_str(item, "displayName")
+        if senders.len() >= 256 || name.len() > 1024 || signature.len() > 65536 { fail .Limit }
+        senders.push(GmailSender { address, name, primary, verified, preferred: json_bool(item, "isDefault") ?? false, signature })
+    }
+    if !primary_seen { fail .Protocol }
+    senders
+}
+
+pub fn gmail_labels(reply: http.FetchReply) -> Vec<GmailLabel> fails { ProviderError } {
+    let obj: std.json.Value = gmailc_object(.Labels, reply)?
+    let labels: Vec<GmailLabel> = []
+    for item in gmailc_array(obj, "labels", "labels.list labels")? {
+        let id: str = gmailc_string(item, "id") ?? ""
+        if !gmail_entry_id(id) { continue }
+        let name: str = gmailc_string(item, "name") ?? id.clone()
+        let system: bool = gmailc_string(item, "type") == .Some("system")
+        labels.push(GmailLabel { id, name, system })
+    }
+    labels
+}
+
+fn gmailc_listing(call: GmailCall, reply: http.FetchReply) -> GmailListing fails { ProviderError } {
+    let obj: std.json.Value = gmailc_object(call, reply)?
+    let next_page: str = gmailc_next(obj, call.name())?
+    let messages: Vec<GmailRef> = []
+    for item in gmailc_array(obj, "messages", "messages.list messages")? {
+        let id: str = gmailc_string(item, "id") ?? ""
+        if !gmail_entry_id(id) { continue }
+        let thread: str = gmailc_string(item, "threadId") ?? ""
+        if !gmail_entry_id(thread) { thread = id.clone() }
+        messages.push(GmailRef { id, thread })
+    }
+    GmailListing { messages, next_page }
+}
+
+pub fn gmail_listing(reply: http.FetchReply) -> GmailListing fails { ProviderError } {
+    gmailc_listing(.List { label: "", query: "", page: "", max: 500, spam_trash: true }, reply)?
+}
+
+// Check the decoded length before allocating the byte buffer. Padding, if given, must fill
+// exactly the last quartet; the shared decoder validates the base64url alphabet and tail.
+fn gmailc_raw(text: str, max_bytes: u64) -> Vec<u8> fails { ProviderError } {
+    let n: u64 = text.len()
+    while n > 0 && text.byte(n - 1) == '=' { n -= 1 }
+    if n % 4 == 1 || text.len() - n > 2 || (n < text.len() && text.len() % 4 != 0) { fail .Protocol }
+    let length: u64 = (n / 4) * 3 + (n % 4) * 3 / 4
+    if length > max_bytes { fail .Limit }
+    b64url_decode(text)?
+}
+
+/// Decode either projection of messages.get. The RFC 822 document remains arbitrary bytes.
+pub fn gmail_message(reply: http.FetchReply, max_bytes: u64) -> GmailMessage fails { ProviderError } {
+    let obj: std.json.Value = gmailc_object(.Raw(""), reply)?
+    let id: str = gmailc_required_id(obj, "messages.get id")?
+    let thread: str = match obj.get("threadId") ?? std.json.Value.Null {
+        .Null => id.clone(),
+        .Str { value } if gmail_entry_id(value) => value.clone(),
+        _ => fail .Provider(ProviderFailure.shape("messages.get threadId: invalid")),
+    }
+    let labels: Vec<str> = gmailc_labels(obj, "messages.get labelIds")? ?? []
+    let internal_ms: Option<u64> = gmailc_number(obj, "internalDate", "messages.get")?
+    let size: Option<u64> = gmailc_number(obj, "sizeEstimate", "messages.get")?
+    let history_id: u64 = json_u64(obj, "historyId") ?? 0
+    let raw: Vec<u8> = match obj.get("raw") ?? std.json.Value.Null {
+        .Null => [],
+        .Str { value } => gmailc_raw(value, max_bytes)?,
+        _ => fail .Provider(ProviderFailure.shape("messages.get raw: invalid")),
+    }
+    GmailMessage { id, thread, labels, internal_ms, size, history_id, raw }
+}
+
+fn gmailc_placements(key: str, labels: Vec<str>) -> Change {
+    Change.Placements {
+        key: key.clone(), places: labels.clone(),
+        unread: labels.contains("UNREAD"), starred: labels.contains("STARRED")
+    }
+}
+
+pub fn gmail_message_changes(m: GmailMessage) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    changes.push(Change.Present { key: m.id.clone(), thread: m.thread.clone() })
+    changes.push(gmailc_placements(m.id, m.labels))
+    changes
+}
+
+// One entry per message, in first-seen order. The index map lets repeated events replace
+// only that entry, without searching or sorting the rest of a history page.
+struct GmailcSeen {
+    key: str
+    thread: str = ""
+    added: bool = false
+    deleted: bool = false
+    labels: Option<Vec<str>> = .None
+}
+
+fn gmailc_events(record: std.json.Value, row: u64, group: str, mut positions: Map<str, u64>, mut seen: Vec<GmailcSeen>) fails { ProviderError } {
+    let path: str = "history.list history[${row}].${group}"
+    let events: Vec<std.json.Value> = gmailc_array(record, group, path)?
+    for j in 0..events.len() {
+        let message: std.json.Value = events[j].get("message") ?? std.json.Value.Null
+        let id: str = gmailc_required_id(message, "${path}[${j}].message.id")?
+        let i: u64 = positions.lookup(id) ?? seen.len()
+        if i == seen.len() {
+            positions.insert(id.clone(), i)
+            seen.push(GmailcSeen { key: id.clone() })
+        }
+        if i >= seen.len() { fail .Protocol }
+        if group == "messagesDeleted" {
+            seen[i].added = false
+            seen[i].deleted = true
+            seen[i].labels = .None
+            continue
+        }
+        seen[i].deleted = false
+        if group == "messagesAdded" {
+            seen[i].added = true
+            let thread: str = gmailc_string(message, "threadId") ?? ""
+            seen[i].thread = if gmail_entry_id(thread) { thread } else { id.clone() }
+        }
+        // The event's own labelIds is only a delta. Only message.labelIds is a snapshot.
+        // An event without a snapshot invalidates an older one, so the caller reads again.
+        seen[i].labels = gmailc_labels(message, "${path}[${j}].message.labelIds")?
+    }
+}
+
+fn gmailc_history(call: GmailCall, reply: http.FetchReply) -> GmailHistory fails { ProviderError } {
+    let obj: std.json.Value = gmailc_object(call, reply)?
+    let history_id: str = json_str(obj, "historyId")
+    if !gmailc_digits(history_id) { fail .InvalidCheckpoint }
+    let next_page: str = gmailc_next(obj, call.name())?
+    let records: Vec<std.json.Value> = gmailc_array(obj, "history", "history.list history")?
+    let groups: Vec<str> = ["messagesAdded", "labelsAdded", "labelsRemoved", "messagesDeleted"]
+    let positions: Map<str, u64> = Map.new()
+    let seen: Vec<GmailcSeen> = []
+    for i in 0..records.len() {
+        if !(records[i] is .Object { .. }) {
+            fail .Provider(ProviderFailure.shape("history.list history[${i}]: invalid"))
+        }
+        for group in groups {
+            gmailc_events(records[i], i, group, mut positions, mut seen)?
+        }
+    }
+    let changes: Vec<Change> = []
+    for entry in seen {
+        if entry.deleted {
+            changes.push(Change.Removed(entry.key.clone()))
+            continue
+        }
+        if entry.added {
+            changes.push(Change.Present { key: entry.key.clone(), thread: entry.thread.clone() })
+        }
+        if entry.labels is .Some(labels) {
+            changes.push(gmailc_placements(entry.key, labels))
+        } else if !entry.added {
+            changes.push(Change.Touched(entry.key.clone()))
+        }
+    }
+    GmailHistory { changes, history_id, next_page }
+}
+
+pub fn gmail_history(reply: http.FetchReply) -> GmailHistory fails { ProviderError } {
+    gmailc_history(.History { start: "", page: "", max: 500 }, reply)?
+}
+
+/// Once a send may have been accepted, a missing receipt is never grounds to repeat it.
+pub fn gmail_sent(reply: http.FetchReply) -> Delivery {
+    let obj: std.json.Value = try {
+        gmailc_object(.Send { message: [], thread: "" }, reply)?
+    } catch {
+        e => {
+            if reply.status >= 200 && reply.status < 300 { return .Uncertain }
+            return undelivered(e, reply.status >= 500 || reply.status == 408)
+        },
+    }
+    let id: str = gmailc_string(obj, "id") ?? ""
+    if !gmail_entry_id(id) { return .Uncertain }
+    let thread: str = gmailc_string(obj, "threadId") ?? ""
+    if !gmail_entry_id(thread) { thread = "" }
+    .Accepted { remote: id, thread }
+}
+
+pub fn gmail_modified(call: GmailCall, reply: http.FetchReply) -> Vec<TargetResult> fails { ProviderError } {
+    let results: Vec<TargetResult> = []
+    if call is .BatchModify { ids, .. } {
+        gmail_check(call, reply)?
+        for id in ids {
+            results.push(TargetResult { key: id.clone(), outcome: .Changed })
+        }
+        return results
+    }
+    let key: str = match call {
+        .Modify { id, .. } => id.clone(),
+        .Trash(id) => id.clone(),
+        .Untrash(id) => id.clone(),
+        _ => fail .Protocol,
+    }
+    let obj: std.json.Value = try {
+        gmailc_object(call, reply)?
+    } catch {
+        ProviderError.Provider(f) => {
+            if reply.status == 404 {
+                results.push(TargetResult { key: key.clone(), outcome: .Gone })
+                return results
+            }
+            if call is .Modify { .. } && f.kind == .InvalidRequest {
+                // A rejected label (for example, one since removed) was
+                // definitely not applied. Do not strand the dependent move.
+                results.push(TargetResult { key: key.clone(), outcome: .Conflict })
+                return results
+            }
+            if reply.status == 403 && f.kind != .RateLimited {
+                results.push(TargetResult { key: key.clone(), outcome: .Denied })
+                return results
+            }
+            fail .Provider(f.clone())
+        },
+        _ => ?,
+    }
+    let id: str = gmailc_required_id(obj, "${call.name()} id")?
+    if id != key { fail .Protocol }
+    results.push(TargetResult { key, outcome: .Changed })
+    results
+}
+
+/// Translate a desired state to a single operation, never a toggle.
+pub fn gmail_mutation(ids: Vec<str>, mutation: Mutation) -> GmailCall fails { ProviderError } {
+    if ids.len() == 0 { fail .Protocol }
+    let add: Vec<str> = []
+    let remove: Vec<str> = []
+    match mutation {
+        .SetRead(on) => if on { remove.push("UNREAD") } else { add.push("UNREAD") },
+        .SetStar(on) => if on { add.push("STARRED") } else { remove.push("STARRED") },
+        .AddLabel(label) => add.push(label.clone()),
+        .RemoveLabel(label) => remove.push(label.clone()),
+        .Archive => remove.push("INBOX"),
+        .Trash | .Restore => {
+            if ids.len() != 1 { fail .Unsupported }
+            if !gmail_entry_id(ids[0]) { fail .Protocol }
+            if mutation is .Trash { return .Trash(ids[0].clone()) }
+            return .Untrash(ids[0].clone())
+        },
+        .Move(_) => fail .Unsupported,
+    }
+    if ids.len() > 1000 { fail .Limit }
+    gmailc_ids(ids)?
+    gmailc_ids(add)?
+    gmailc_ids(remove)?
+    if ids.len() == 1 {
+        .Modify { id: ids[0].clone(), add, remove }
+    } else {
+        .BatchModify { ids: ids.clone(), add, remove }
+    }
+}
+
+// Keep the pre-listing high-water mark across every page, even though messages.list does
+// not send it. In a history walk the start likewise stays fixed until the final response.
+struct GmailcPull {
+    call: GmailCall
+    base: str = ""
+}
+
+fn gmailc_pull(progress: str, page_size: u32) -> GmailcPull fails { ProviderError } {
+    if progress == "" { return GmailcPull { call: .Profile } }
+    let listing: bool = progress.starts_with("list:")
+    let base: str = ""
+    let page: str = ""
+    if listing || progress.starts_with("hist:") {
+        let n: u64 = progress.len()
+        let split: u64 = std.text.find_byte_in(progress, 5, n, ':')
+        if split == n { fail .InvalidCheckpoint }
+        base = progress[5..split].clone()
+        page = progress[split + 1..n].clone()
+    } else {
+        base = progress.clone()
+    }
+    if !gmailc_digits(base) || !gmailc_page(page) { fail .InvalidCheckpoint }
+    let call: GmailCall = if listing {
+        .List { label: "", query: "", page, max: page_size, spam_trash: true }
+    } else {
+        .History { start: base.clone(), page, max: 500 }
+    }
+    GmailcPull { call, base }
+}
+
+pub fn gmail_pull_call(progress: str, page_size: u32) -> GmailCall fails { ProviderError } {
+    let step: GmailcPull = gmailc_pull(progress, page_size)?
+    step.call
+}
+
+pub fn gmail_pull_page(progress: str, reply: http.FetchReply) -> ChangePage fails { ProviderError } {
+    let step: GmailcPull = gmailc_pull(progress, 500)?
+    match step.call {
+        .Profile => {
+            let profile: GmailProfile = gmail_profile(reply)?
+            ChangePage { changes: [], end: .More("list:${profile.history_id}:") }
+        },
+        .List { .. } => {
+            let listing: GmailListing = gmailc_listing(step.call, reply)?
+            let changes: Vec<Change> = []
+            for item in listing.messages {
+                changes.push(Change.Present { key: item.id.clone(), thread: item.thread.clone() })
+            }
+            let end: PageEnd = if listing.next_page == "" {
+                .Complete(step.base.clone())
+            } else {
+                .More("list:${step.base}:${listing.next_page}")
+            }
+            ChangePage { changes, end }
+        },
+        .History { .. } => {
+            let history: GmailHistory = gmailc_history(step.call, reply)?
+            let end: PageEnd = if history.next_page == "" {
+                .Complete(history.history_id.clone())
+            } else {
+                .More("hist:${step.base}:${history.next_page}")
+            }
+            ChangePage { changes: history.changes, end }
+        },
+        _ => fail .InvalidCheckpoint,
+    }
+}

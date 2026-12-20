@@ -1,0 +1,172 @@
+/// What a conversation's earlier messages said, normalised to lower-case letters and digits
+/// without the link addresses a mail program adds when quoting, and the check that every line
+/// of a reply's quoted history comes from those earlier messages.
+namespace crypt
+
+/// The fewest characters a normalised line or joined neighbour pair needs to match anywhere in `all`.
+const QK_LONG_CHARS: u64 = 20
+
+/// What a conversation's earlier messages said, to check a reply's quoted history against.
+pub struct QuoteKnown {
+    /// All of it as letters and digits, in the order it was said, as one string.
+    all: str = ""
+    /// Each of its lines the same way.
+    lines: Map<str, bool> = Map.new()
+}
+
+/// Whether `text` has `prefix` (given in ASCII lower case) at byte `at`, ignoring ASCII case.
+fn qk_has_prefix(text: str, at: u64, prefix: str) -> bool {
+    let m = prefix.len()
+    if at + m > text.len() { return false }
+    for i in 0..m {
+        let b = text.byte(at + i)
+        let low: u8 = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if low != prefix.byte(i) { return false }
+    }
+    true
+}
+
+/// The byte past a quoted link decoration starting at `at` ('<' or '['), or 0 when none closes.
+fn qk_decoration_end(line: str, at: u64) -> u64 {
+    let n = line.len()
+    if at + 1 >= n { return 0 }
+    let open = line.byte(at)
+    if open == '<' {
+        let close = std.text.find_byte_in(line, at + 1, n, '>')
+        if close >= n { return 0 }
+        let hit = qk_has_prefix(line, at, "<mailto:")
+            || qk_has_prefix(line, at, "<http")
+            || qk_has_prefix(line, at, "<tel:")
+            || qk_has_prefix(line, at, "<sip:")
+            || std.text.find_byte_in(line, at + 1, close, '%') < close
+        return if hit { close + 1 } else { 0 }
+    }
+    if open == '[' {
+        let close = std.text.find_byte_in(line, at + 1, n, ']')
+        if close >= n { return 0 }
+        return if qk_has_prefix(line, at, "[cid:") { close + 1 } else { 0 }
+    }
+    0
+}
+
+/// A line as its letters and digits in lower case, without what a mail program adds when quoting.
+pub fn quote_norm(line: str) -> str {
+    let n = line.len()
+    if n == 0 { return "" }
+    let out = std.text.with_capacity(n)
+    let at: u64 = 0
+    while at < n {
+        let b = line.byte(at)
+        if b == '<' || b == '[' {
+            let after = qk_decoration_end(line, at)
+            if after > 0 {
+                at = after
+            } else {
+                at += 1
+            }
+        } else if b < 128 {
+            if std.text.is_ascii_alnum(b) {
+                let end = at + 1
+                while end < n && line.byte(end) < 128 && std.text.is_ascii_alnum(line.byte(end)) {
+                    end += 1
+                }
+                out.push(line[at..end])
+                at = end
+            } else {
+                at += 1
+            }
+        } else {
+            let (c, step) = paper.char_at(line, at)
+            let next = at + step
+            if c >= 128 && snip_named(c) && !paper.unseen(c) && next <= n && line.is_char_boundary(next) {
+                out.push(line[at..next])
+            }
+            at = next
+        }
+    }
+    if out.len() == 0 { return "" }
+    std.text.lower(out)
+}
+
+/// `line` trimmed, with every leading '>' and ' ' taken off, and trimmed again when `trim_after` is set.
+fn qk_clean_line(line: str, trim_after: bool) -> str {
+    let t = std.text.trim(line).clone()
+    let n = t.len()
+    let i: u64 = 0
+    while i < n {
+        let b = t.byte(i)
+        if b != '>' && b != ' ' { break }
+        i += 1
+    }
+    if i >= n { return "" }
+    let rest = t[i..n].clone()
+    if trim_after { std.text.trim(rest).clone() } else { rest }
+}
+
+/// Appends one earlier message's normalised non-empty lines to `all` and records each in `lines`.
+fn qk_add_text(text: str, mut all: str, mut lines: Map<str, bool>) {
+    let n = text.len()
+    let at: u64 = 0
+    while at < n {
+        let end = std.text.find_byte_in(text, at, n, '\n')
+        let raw = text[at..end].clone()
+        let t = qk_clean_line(raw, false)
+        let nl = quote_norm(t)
+        if nl.len() > 0 {
+            all.push(nl)
+            if !lines.contains(nl) {
+                lines.insert(nl, true)
+            }
+        }
+        if end >= n { break }
+        at = end + 1
+    }
+}
+
+/// What the earlier messages in `texts` said, as one combined string and a set of normalised lines.
+pub fn quote_known(texts: Vec<str>) -> QuoteKnown {
+    let cap: u64 = 0
+    for i in 0..texts.len() {
+        cap += texts[i].len()
+    }
+    let all = std.text.with_capacity(cap)
+    let lines: Map<str, bool> = Map.new()
+    for i in 0..texts.len() {
+        qk_add_text(texts[i], mut all, mut lines)
+    }
+    QuoteKnown { all, lines }
+}
+
+/// Whether `a` followed by `b` has at least `QK_LONG_CHARS` characters and appears in `all`.
+fn qk_joined_in(a: str, a_chars: u64, b: str, b_chars: u64, all: str) -> bool {
+    if a_chars + b_chars < QK_LONG_CHARS { return false }
+    let joined = std.text.with_capacity(a.len() + b.len())
+    joined.push(a)
+    joined.push(b)
+    std.text.contains(all, joined)
+}
+
+/// Whether every line of `lines` was said by the earlier messages in `known`.
+pub fn quote_lines_known(lines: Vec<str>, known: QuoteKnown) -> bool {
+    let norms: Vec<str> = []
+    let counts: Vec<u64> = []
+    for i in 0..lines.len() {
+        let clean = qk_clean_line(lines[i], true)
+        if clean.len() == 0 { continue }
+        let nl = quote_norm(clean)
+        counts.push(std.text.char_count(nl))
+        norms.push(nl)
+    }
+    let m = norms.len()
+    for k in 0..m {
+        if norms[k].len() == 0 || known.lines.contains(norms[k]) { continue }
+        if counts[k] >= QK_LONG_CHARS {
+            if !std.text.contains(known.all, norms[k]) { return false }
+            continue
+        }
+        if k > 0 && qk_joined_in(norms[k - 1], counts[k - 1], norms[k], counts[k], known.all) { continue }
+        if k + 1 < m && qk_joined_in(norms[k], counts[k], norms[k + 1], counts[k + 1], known.all) { continue }
+        return false
+    }
+    true
+}

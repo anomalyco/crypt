@@ -1,0 +1,205 @@
+/// The quiet menu's rows and words (quiet_mail.blood has its state and steps): the rows that
+/// mute, unmute and lead to a sender in the main command menu, the blocked senders, the
+/// senders of one conversation, one sender's own page, and what the menu's field, its name
+/// and its one quiet line say. Every row runs a `QuietStep`.
+namespace crypt
+
+/// The notice is one line and what doesn't fit it is cut: a sentence longer than this many
+/// bytes is said a shorter way.
+const QUIET_NOTICE_FIT: u64 = 48
+/// The longest name a command's title says, so the words after it keep their room: a longer
+/// one is "this sender" there, and the page's field says who that is.
+const QUIET_NAME_FIT: u64 = 24
+
+fn quiet_do(move step: QuietStep) -> Act { Act.QuietDo { step: move step } }
+
+/// What the notice says of a block made or taken back: with the sender's name where the
+/// sentence still fits the notice's one line.
+pub fn quiet_said(on: bool, name: str) -> str {
+    let named = if on { "Blocked ${name}" } else { "Unblocked ${name}" }
+    if named.len() <= QUIET_NOTICE_FIT { return named }
+    if on { "Blocked that sender" } else { "Unblocked that sender" }
+}
+
+/// "1 conversation", "412 conversations".
+fn quiet_count(n: u64) -> str {
+    if n == 1 { "1 conversation" } else { "${fmt_count(n)} conversations" }
+}
+
+/// When a sender was blocked, for their row; "" for one the service hasn't dated yet.
+fn quiet_since(s: Shell, address: str) -> str {
+    let .Some(i) = quiet_blocked_at(s.quiet.blocked, address) else { return "" }
+    let at = s.quiet.blocked[i].at_ms
+    if at > 0 { "since ${fmt_list_date(at, s.clock)}" } else { "" }
+}
+
+/// The ways in, in the main command menu: Mute or Unmute and who wrote, for the conversation
+/// the menu acts on, then the blocked senders. Only what the account's rights allow is offered.
+pub fn quiet_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.draft.open { return }
+    if quiet_peek(s) is .Some(i) { quiet_conversation(s, s.rows[i], query, mut table, mut hits) }
+    pal_offer(mut table, mut hits, query, "Review muted and blocked", "", "", "quiet senders conversations unmute unblock",
+        quiet_do(.Review))
+}
+
+/// One conversation's rows. Mute and Unmute say what they do and do it; a sender's row only
+/// opens their page, where nothing is blocked or unblocked until its own row is pressed.
+fn quiet_conversation(s: Shell, row: Row, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let key = row.key.clone()
+    if quiet_is_muted(s, key) {
+        pal_offer(mut table, mut hits, query, "Unmute", "Later replies come to the inbox again", "", "quiet conversation",
+            quiet_do(.MuteSet { key: key.clone(), on: false }))
+    } else if quiet_refusal(s, key.account, .Archive) == "" {
+        pal_offer(mut table, mut hits, query, "Mute", "Later replies stay out of the inbox unless sent only to you", "",
+            "quiet silence conversation", quiet_do(.MuteSet { key: key.clone(), on: true }))
+    }
+    let senders = quiet_senders(s, row)
+    let n = senders.len()
+    if n == 0 { return }
+    let may = quiet_refusal(s, key.account, .Trash) == ""
+    if n == 1 {
+        let who = senders[0]
+        let named = quiet_called(who.name, who.address)
+        let brief = named.len() <= QUIET_NAME_FIT
+        let detail = if !brief { quiet_shown(who.name, who.address) }
+            else if named == who.address { "" }
+            else { who.address.clone() }
+        let whom = if brief { named } else { "sender" }
+        if quiet_is_blocked(s, who.address) {
+            pal_offer(mut table, mut hits, query, "Unblock ${whom}…", detail, "", "sender allow",
+                quiet_do(.Senders { key: key.clone() }))
+        } else if may {
+            pal_offer(mut table, mut hits, query, "Block ${whom}…", detail, "", "sender stop trash",
+                quiet_do(.Senders { key: key.clone() }))
+        }
+        return
+    }
+    let blocked = false
+    for who in senders {
+        if quiet_is_blocked(s, who.address) { blocked = true }
+    }
+    if may || blocked {
+        let title = if may { "Block a sender…" } else { "Unblock a sender…" }
+        pal_offer(mut table, mut hits, query, title, "${fmt_count(n)} senders in this conversation", "",
+            "block unblock stop trash", quiet_do(.Senders { key: key.clone() }))
+    }
+}
+
+/// The rows of the page on screen. None until the service has answered its lists.
+pub fn quiet_menu(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if !s.quiet.loaded || !s.dir.loaded { return }
+    match s.quiet.page {
+        .Review => quiet_review_rows(s, query, mut table, mut hits)
+        .Senders => quiet_senders_rows(s, query, mut table, mut hits)
+        .Sender => quiet_sender_rows(s, query, mut table, mut hits)
+    }
+}
+
+/// One row a blocked sender, newest first (who, their address, since when), then the way to
+/// the muted conversations while there are any. A sender's row opens their page.
+fn quiet_review_rows(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    for b in s.quiet.blocked {
+        let named = quiet_called(b.name, b.address)
+        let since = quiet_since(s, b.address)
+        let detail = if named == b.address { since }
+            else if since == "" { b.address.clone() }
+            else { "${b.address} · ${since}" }
+        pal_offer(mut table, mut hits, query, first_words(named, 40), detail, "", b.address,
+            quiet_do(.Pick { address: b.address.clone() }))
+    }
+    let muted = s.quiet.muted.len()
+    if muted > 0 {
+        pal_offer(mut table, mut hits, query, "Show muted conversations", quiet_count(muted), "", "search unmute",
+            quiet_do(.ShowMuted))
+    }
+}
+
+/// One row each sender of the conversation the menu was opened on, in the order they wrote.
+fn quiet_senders_rows(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    for who in s.quiet.senders {
+        let named = quiet_called(who.name, who.address)
+        let state = if quiet_is_blocked(s, who.address) { "Blocked" } else { "" }
+        let detail = if named == who.address { state }
+            else if state == "" { who.address.clone() }
+            else { "${who.address} · ${state}" }
+        pal_offer(mut table, mut hits, query, first_words(named, 40), detail, "", who.address,
+            quiet_do(.Pick { address: who.address.clone() }))
+    }
+}
+
+/// One sender's page. Their mail first: Return on a page just opened blocks and unblocks
+/// nobody. Then the one thing that can be said about them now, in full: a block where the
+/// page was opened on a conversation whose account may delete, an unblock wherever they are
+/// blocked. The service keeps a block for every account, which the row says where there are
+/// several.
+fn quiet_sender_rows(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let address = s.quiet.target.address.clone()
+    if address == "" { return }
+    let named = quiet_called(s.quiet.target.name, address)
+    let whom = if named.len() <= QUIET_NAME_FIT { named } else { "this sender" }
+    let blocked = quiet_is_blocked(s, address)
+    let several = s.dir.accounts.len() > 1
+    let since = quiet_since(s, address)
+    let state = if !blocked { "" } else if since == "" { "Blocked" } else { "Blocked ${since}" }
+    pal_offer(mut table, mut hits, query, "Show their mail", state, "", "search read from",
+        quiet_do(.Show { address: address.clone() }))
+    if blocked {
+        let about = if several { "Every account · their new mail no longer goes to Trash" }
+            else { "Their new mail no longer goes to Trash" }
+        pal_offer(mut table, mut hits, query, "Unblock ${whom}", about, "", "allow take back undo",
+            quiet_do(.Block { address: address.clone(), on: false }))
+    } else if !s.quiet.key.none() && quiet_refusal(s, s.quiet.key.account, .Trash) == "" {
+        pal_offer(mut table, mut hits, query, "Block ${whom}", quiet_block_about(s, several), "", "stop trash delete",
+            quiet_do(.Block { address: address.clone(), on: true }))
+    }
+    if s.quiet.from == QuietPage.Review {
+        pal_offer(mut table, mut hits, query, "Back to blocked senders", "", "", "", quiet_do(.Back))
+    } else if s.quiet.from == QuietPage.Senders {
+        pal_offer(mut table, mut hits, query, "Back to senders", "", "", "", quiet_do(.Back))
+    }
+}
+
+/// What blocking does, said before it is done: where their new mail goes, and that the
+/// conversation the page was opened on goes with it unless it is in Trash already.
+fn quiet_block_about(s: Shell, several: bool) -> str {
+    let here = if s.row_of(s.quiet.key) is .Some(i) { quiet_binned(s, s.rows[i]) } else { false }
+    if here {
+        return if several { "Every account · their new mail goes to Trash" } else { "Their new mail goes to Trash" }
+    }
+    if several { "Every account · their new mail and this conversation go to Trash" }
+    else { "Their new mail and this conversation go to Trash" }
+}
+
+/// What the menu's field says while nothing is typed: the page, or the sender it is about.
+pub fn quiet_hint(s: Shell) -> str {
+    match s.quiet.page {
+        .Review => "Search blocked senders"
+        .Senders => "Choose a sender"
+        .Sender => {
+            // Who they say they are and the address it came from; the address when both don't fit.
+            let both = quiet_shown(s.quiet.target.name, s.quiet.target.address)
+            if both.len() > 56 { first_words(s.quiet.target.address, 56) } else { both }
+        }
+    }
+}
+
+/// The sheet's name for a screen reader.
+pub fn quiet_title(s: Shell) -> str {
+    match s.quiet.page {
+        .Review => "Muted and blocked"
+        .Senders => "Senders"
+        .Sender => quiet_called(s.quiet.target.name, s.quiet.target.address)
+    }
+}
+
+/// The one quiet line in the rows' place.
+pub fn quiet_empty(s: Shell) -> str {
+    let page = s.quiet.page
+    if !s.quiet.loaded || !s.dir.loaded {
+        if s.quiet.fault != "" { return s.quiet.fault.clone() }
+        return if page == QuietPage.Review { "Loading blocked senders…" } else { "Checking who is blocked…" }
+    }
+    if page == QuietPage.Sender { return "No commands match" }
+    if std.text.trim(s.palette.query.value) != "" { return "No senders match" }
+    if page == QuietPage.Senders { QUIET_NOBODY } else { "Nobody is blocked and nothing is muted." }
+}

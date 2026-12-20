@@ -1,0 +1,93 @@
+namespace post
+
+/// A failed MIME read belongs to the exact copy and listing epoch, not
+/// its sender or thread. Never persist raw diagnostic text from the server.
+pub fn init_unreadable(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec("CREATE TABLE IF NOT EXISTS unreadable_mail (
+        account TEXT NOT NULL, place TEXT NOT NULL, entry TEXT NOT NULL,
+        epoch INTEGER NOT NULL, reason TEXT NOT NULL, tries INTEGER NOT NULL,
+        next_ms INTEGER,
+        PRIMARY KEY(account,place,entry),
+        FOREIGN KEY(account,place) REFERENCES streams(account,place) ON DELETE CASCADE
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS unreadable_due ON unreadable_mail(account,place,next_ms);")?
+}
+
+/// Each fresh read resets the retry schedule. A damaged message gets
+/// increasing backoff; an oversize one needs an explicit new read.
+pub fn unreadable_record(mut db: sqlite.Db, account: str, place: str, key: str, epoch: i64, large: bool, now_ms: u64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let previous = find_int(mut db, "SELECT tries FROM unreadable_mail WHERE account=?1 AND place=?2 AND entry=?3",
+        [.Text(account.clone()), .Text(place.clone()), .Text(key.clone())])?
+    let tries = if previous is .Some(t) { std.num.min<i64>(t, 1000000) + 1 } else { 0 }
+    let delay: u64 = if tries == 0 { 300000 } else if tries == 1 { 1800000 } else if tries == 2 { 21600000 } else { 86400000 }
+    let next: sqlite.Value = if large { .Null } else { .UInt(now_ms + delay) }
+    exec(mut db, "INSERT INTO unreadable_mail(account,place,entry,epoch,reason,tries,next_ms)
+        VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(account,place,entry) DO UPDATE SET
+        epoch=excluded.epoch,reason=excluded.reason,tries=excluded.tries,next_ms=excluded.next_ms",
+        [.Text(account.clone()), .Text(place.clone()), .Text(key.clone()), .Int(epoch),
+         .Text(if large { "tooLarge" } else { "badMime" }), .Int(tries), next])?
+}
+
+pub fn unreadable_clear(mut db: sqlite.Db, account: str, place: str, key: str)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "DELETE FROM unreadable_mail WHERE account=?1 AND place=?2 AND entry=?3",
+        [.Text(account.clone()), .Text(place.clone()), .Text(key.clone())])?
+}
+
+/// A fresh listing rediscovers unreadable entries. Never issue a direct
+/// read of an old UID during a rebuild or under a different UIDVALIDITY.
+pub fn unreadable_due(mut db: sqlite.Db, account: str, place: str, now_ms: u64, all: bool) -> Vec<str>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT p.entry FROM unreadable_mail p JOIN streams s USING(account,place)
+        WHERE p.account=?1 AND p.place=?2 AND s.resetting=0 AND s.epoch=p.epoch AND (?4 OR p.next_ms<=?3)
+        ORDER BY p.next_ms,p.entry LIMIT 100")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Text(account.clone()), .Text(place.clone()), .UInt(now_ms), .Bool(all)])?
+    let keys: Vec<str> = []
+    while st.step()? { keys.push(st.text(0)?) }
+    keys
+}
+
+pub fn unreadable_list(mut db: sqlite.Db, args: std.json.Value, retry: bool, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account: Option<str> = if args is .Null { .None } else { .Some(as_text(args)?) }
+    if account is .Some(id) && !account_exists(mut db, id)? { fail invalid() }
+    let st = db.prepare("SELECT account,entry,reason,tries,next_ms FROM unreadable_mail
+        WHERE ?1 IS NULL OR account=?1 ORDER BY account,place,entry")?
+    defer { let _ = try st.close() }
+    bind(mut st, [text_or_null(account)])?
+    out.obj()
+    if retry {
+        // No provider login belongs to the RPC client or service owner.
+        if st.step()? { fail offline() }
+        out.field_int("Count", 0)
+    } else {
+        out.key("Unreadable")
+        out.list()
+        while st.step()? {
+            out.obj()
+            out.field_text("a", st.text(0)?)
+            out.field_text("entry", st.text(1)?)
+            out.field_text("reason", st.text(2)?)
+            out.field_int("tries", st.int(3)?)
+            if st.is_null(4)? { out.field_null("next_ms") } else { out.field_int("next_ms", st.int(4)?) }
+            out.end_obj()
+        }
+        out.end_list()
+    }
+    out.end_obj()
+}
+
+/// Include unreadable UIDs in the known set so IMAP does not rediscover
+/// them as new on every poll, and can still tell us when they disappear.
+pub fn unreadable_known(mut db: sqlite.Db, account: str, place: str) -> Vec<str>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT entry FROM unreadable_mail p JOIN streams s USING(account,place)
+        WHERE account=?1 AND place=?2 AND s.resetting=0 AND p.epoch=s.epoch")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Text(account.clone()), .Text(place.clone())])?
+    let keys: Vec<str> = []
+    while st.step()? { keys.push(st.text(0)?) }
+    keys
+}

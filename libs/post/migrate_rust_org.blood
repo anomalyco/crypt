@@ -1,0 +1,1381 @@
+/// Non-destructive migration of Rust/Rune Crypt auxiliary tables (provider metadata, organizer,
+/// senders, identities, people, tasks, watchers, adaptive signals, and preserved legacy rows)
+/// into Blood Crypt's store. Called inside the single migration transaction of `migrate_rust.blood`.
+namespace post
+
+/// Checks whether a table named `name` exists in `db`'s `sqlite_master`.
+fn mig_has_table(mut db: sqlite.Db, name: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    has_row(mut db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", [.Text(name.clone())])?
+}
+
+/// Checks whether column `col` exists on table `table` in `db`.
+fn mig_has_col(mut db: sqlite.Db, table: str, col: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, table)?
+    st.bind_text(2, col)?
+    st.step()?
+}
+
+/// Reads an optional text column as `""` when NULL.
+fn mig_text0(st: sqlite.Stmt, col: u32) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if st.is_null(col)? { return "" }
+    st.text(col)?
+}
+
+/// Reads an optional text column as `Option<str>`.
+fn mig_opt_text(st: sqlite.Stmt, col: u32) -> Option<str> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if st.is_null(col)? { return .None }
+    .Some(st.text(col)?)
+}
+
+/// Reads an optional integer column as `fallback` when NULL.
+fn mig_int0(st: sqlite.Stmt, col: u32, fallback: i64) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if st.is_null(col)? { return fallback }
+    st.int(col)?
+}
+
+/// Reads an optional integer column as `Option<i64>`.
+fn mig_opt_int(st: sqlite.Stmt, col: u32) -> Option<i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if st.is_null(col)? { return .None }
+    .Some(st.int(col)?)
+}
+
+/// Binds an optional text parameter.
+fn mig_bind_opt_text(mut st: sqlite.Stmt, at: u32, v: Option<str>) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    match v {
+        .Some(s) => st.bind_text(at, s)?,
+        .None => st.bind_null(at)?,
+    }
+}
+
+/// Binds an optional integer parameter.
+fn mig_bind_opt_int(mut st: sqlite.Stmt, at: u32, v: Option<i64>) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    match v {
+        .Some(n) => st.bind_int(at, n)?,
+        .None => st.bind_null(at)?,
+    }
+}
+
+/// Strips optional surrounding `<` and `>` and whitespace from a Message-ID.
+fn mig_bare_mid(raw: str) -> str {
+    let s: str = raw.trim()
+    if s.len() >= 2 && s.byte(0) == '<' && s.byte(s.len() - 1) == '>' {
+        return s[1..s.len() - 1].trim()
+    }
+    s
+}
+
+/// Strips a single trailing slash or backslash unless the path is root.
+fn mig_trim_slash(p: str) -> str {
+    let n: u64 = p.len()
+    while n > 1 && (p.byte(n - 1) == '/' || p.byte(n - 1) == '\\') { n -= 1 }
+    p[0..n].clone()
+}
+
+/// Returns true if `name` is a single safe filename component (no separators, no `..`, no NUL).
+fn mig_safe_leaf(name: str) -> bool {
+    if name.len() == 0 || name == "." || name == ".." { return false }
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        if b == '/' || b == '\\' || b == 0 { return false }
+    }
+    true
+}
+
+/// Key for the Rust-to-Blood collection map.
+fn mig_box_key(account: str, rust_id: str) -> str {
+    "${account}\x1f${rust_id}"
+}
+
+/// Creates auxiliary preservation tables for Rust metadata that has no direct column in Blood's
+/// core schema yet (so `p1-keychain`, prefs rewriting, and future features lose nothing).
+/// Never stores passwords, tokens, or client secrets.
+fn mig_init_aux_tables(mut dst: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    dst.exec("CREATE TABLE IF NOT EXISTS migrated_providers (
+        account TEXT PRIMARY KEY NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        rust_kind TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        filing TEXT NOT NULL DEFAULT 'none',
+        archivable INTEGER NOT NULL DEFAULT 1,
+        credential TEXT NOT NULL DEFAULT '',
+        smtp_credential TEXT NOT NULL DEFAULT '',
+        imap_host TEXT NOT NULL DEFAULT '',
+        imap_port INTEGER NOT NULL DEFAULT 0,
+        imap_tls TEXT NOT NULL DEFAULT '',
+        imap_user TEXT NOT NULL DEFAULT '',
+        smtp_host TEXT NOT NULL DEFAULT '',
+        smtp_port INTEGER NOT NULL DEFAULT 0,
+        smtp_starttls INTEGER NOT NULL DEFAULT 0,
+        smtp_user TEXT NOT NULL DEFAULT '',
+        smtp_sent TEXT NOT NULL DEFAULT '',
+        smtp_append_copy INTEGER NOT NULL DEFAULT 0,
+        config_path TEXT NOT NULL DEFAULT '',
+        api_base TEXT NOT NULL DEFAULT '',
+        needs_auth INTEGER NOT NULL DEFAULT 0,
+        test_ca TEXT NOT NULL DEFAULT '',
+        server_caps TEXT NOT NULL DEFAULT '',
+        oauth_json TEXT NOT NULL DEFAULT '',
+        public_only INTEGER NOT NULL DEFAULT 0,
+        fixture_file INTEGER NOT NULL DEFAULT 0,
+        modify_grant INTEGER NOT NULL DEFAULT 0
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS migrated_clients (
+        kind TEXT NOT NULL,
+        id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        hint TEXT NOT NULL DEFAULT '',
+        project TEXT NOT NULL DEFAULT '',
+        domain TEXT NOT NULL DEFAULT '',
+        credential TEXT NOT NULL DEFAULT '',
+        host TEXT NOT NULL DEFAULT '',
+        client_id TEXT NOT NULL DEFAULT '',
+        tenant TEXT NOT NULL DEFAULT '',
+        added_ms INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (kind, id)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS migrated_mailbox_map (
+        account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        rust_id TEXT NOT NULL,
+        mailbox_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        PRIMARY KEY (account, rust_id)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS migrated_label_colors (
+        account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        rust_id TEXT NOT NULL,
+        mailbox_id TEXT NOT NULL DEFAULT '',
+        bg TEXT NOT NULL,
+        fg TEXT NOT NULL,
+        PRIMARY KEY (account, rust_id)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS migrated_thread_aliases (
+        account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        alias TEXT NOT NULL,
+        thread TEXT NOT NULL,
+        PRIMARY KEY (account, alias)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS migrated_compose_headers (
+        rid INTEGER PRIMARY KEY REFERENCES messages(rid) ON DELETE CASCADE,
+        account TEXT NOT NULL,
+        entry TEXT NOT NULL,
+        mid TEXT NOT NULL DEFAULT '',
+        refs TEXT NOT NULL DEFAULT '',
+        reply_to TEXT NOT NULL DEFAULT '',
+        subject TEXT NOT NULL DEFAULT '',
+        delivery_addresses TEXT NOT NULL DEFAULT '[]',
+        unsub TEXT,
+        unsub_post INTEGER NOT NULL DEFAULT 0,
+        bcc TEXT,
+        delivered_to TEXT,
+        read_receipt_requested INTEGER NOT NULL DEFAULT 0
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS migrated_entry_quotes (
+        rid INTEGER PRIMARY KEY REFERENCES messages(rid) ON DELETE CASCADE,
+        quote_by TEXT,
+        quote_text TEXT
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS migrated_inline_parts (
+        rid INTEGER NOT NULL REFERENCES messages(rid) ON DELETE CASCADE,
+        part_id TEXT NOT NULL,
+        cid TEXT NOT NULL,
+        mime TEXT NOT NULL,
+        name TEXT NOT NULL DEFAULT '',
+        size INTEGER NOT NULL DEFAULT 0,
+        data BLOB,
+        PRIMARY KEY (rid, part_id)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS migrated_remote_parts (
+        rid INTEGER NOT NULL REFERENCES messages(rid) ON DELETE CASCADE,
+        part_id TEXT NOT NULL,
+        mime TEXT NOT NULL,
+        name TEXT NOT NULL DEFAULT '',
+        cid TEXT,
+        size INTEGER NOT NULL DEFAULT 0,
+        downloadable INTEGER NOT NULL DEFAULT 1,
+        PRIMARY KEY (rid, part_id)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS migrated_invites (
+        rid INTEGER PRIMARY KEY REFERENCES messages(rid) ON DELETE CASCADE,
+        account TEXT NOT NULL,
+        entry TEXT NOT NULL,
+        title TEXT,
+        start_ms INTEGER,
+        end_ms INTEGER,
+        location TEXT
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS migrated_calendar_events (
+        rid INTEGER NOT NULL REFERENCES messages(rid) ON DELETE CASCADE,
+        part TEXT NOT NULL,
+        ordinal INTEGER NOT NULL,
+        uid TEXT NOT NULL,
+        instance TEXT NOT NULL,
+        organizer TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        cancelled INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        location TEXT NOT NULL,
+        start_ms INTEGER,
+        end_ms INTEGER,
+        wall INTEGER NOT NULL,
+        end_wall INTEGER NOT NULL,
+        all_day INTEGER NOT NULL,
+        recurring INTEGER NOT NULL,
+        tentative INTEGER NOT NULL,
+        response TEXT NOT NULL,
+        series TEXT,
+        PRIMARY KEY (rid, part, ordinal)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS migrated_invite_answers (
+        account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        uid TEXT NOT NULL,
+        instance TEXT NOT NULL,
+        answer TEXT NOT NULL,
+        at_ms INTEGER NOT NULL,
+        sequence INTEGER NOT NULL,
+        start_ms INTEGER,
+        end_ms INTEGER,
+        location TEXT NOT NULL,
+        held INTEGER,
+        PRIMARY KEY (account, uid, instance)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS migrated_draft_followups (
+        id INTEGER PRIMARY KEY,
+        account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        draft TEXT NOT NULL,
+        after_ms INTEGER NOT NULL,
+        until_ms INTEGER NOT NULL,
+        at_ms INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        returned_ms INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS migrated_submissions_raw (
+        outbox_id INTEGER PRIMARY KEY REFERENCES outbox(id) ON DELETE CASCADE,
+        raw BLOB NOT NULL,
+        envelope TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS migrated_write_jobs (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        source TEXT NOT NULL,
+        orig_id INTEGER NOT NULL,
+        op_id INTEGER NOT NULL DEFAULT 0,
+        account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        entry TEXT NOT NULL DEFAULT '',
+        thread TEXT NOT NULL DEFAULT '',
+        verb TEXT NOT NULL,
+        dest TEXT NOT NULL DEFAULT '',
+        state TEXT NOT NULL,
+        reason TEXT,
+        created_ms INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS migrated_checkpoints (
+        account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        stream TEXT NOT NULL,
+        checkpoint TEXT,
+        continuation TEXT,
+        PRIMARY KEY (account, stream)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS migrated_filing (
+        account TEXT NOT NULL,
+        thread TEXT NOT NULL,
+        bundle TEXT NOT NULL,
+        basis TEXT NOT NULL DEFAULT '',
+        is_override INTEGER NOT NULL DEFAULT 0,
+        at_ms INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (account, thread, is_override)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS migrated_entry_problems (
+        rid INTEGER PRIMARY KEY REFERENCES messages(rid) ON DELETE CASCADE,
+        reason TEXT NOT NULL,
+        tries INTEGER NOT NULL DEFAULT 0,
+        next_ms INTEGER
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS migrated_screened (
+        account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        thread TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        at_ms INTEGER NOT NULL,
+        PRIMARY KEY (account, thread, sender)
+    ) WITHOUT ROWID;")?
+}
+
+/// Extracts only public fields from Rust's `imap_accounts.oauth` JSON (never secrets or tokens).
+fn mig_public_oauth_json(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    if trimmed.len() == 0 { return "" }
+    let v: std.json.Value = std.json.decode_value_bytes(trimmed, 8) ?? return ""
+    if !(v is .Object { .. }) { return "" }
+    let o: Out = Out.new()
+    o.obj()
+    let keep: [str; 6] = ["app", "tenant", "source", "provider", "kind", "client_id"]
+    for i in 0..6u64 {
+        let k: str = keep[i]
+        match field(v, k) {
+            .Str { value } => o.field_text(k, value),
+            .Bool { value } => o.field_bool(k, value),
+            _ => (),
+        }
+    }
+    o.end_obj()
+    o.finish()
+}
+
+/// Normalizes a Rust `imap_accounts.tls` string into Blood's `'tls'` or `'starttls'`.
+fn mig_security_word(tls: str) -> str {
+    if lower(tls.trim()) == "starttls" { "starttls" } else { "tls" }
+}
+
+/// Migrates `imap_accounts`, `smtp_settings`, `google_accounts`, `modify_grant`, `write_policy`,
+/// `imap_signin_needed`, `google_clients`, and `ms_registrations`. Returns the set of accounts
+/// that have `imap_accounts.oauth` (Microsoft OAuth). Never reads or stores secrets.
+fn mig_copy_providers(
+    mut src: sqlite.Db,
+    mut dst: sqlite.Db,
+    now_ms: u64,
+    mut own_addrs: Map<str, bool>,
+    mut warnings: Vec<str>,
+) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    // Load modify_grant map for Google accounts.
+    let grants: Map<str, bool> = Map.new()
+    if mig_has_table(mut src, "modify_grant")? {
+        let c_en: str = if mig_has_col(mut src, "modify_grant", "enabled")? { "coalesce(enabled, 0)" } else { "1" }
+        let st = src.prepare("SELECT a, ${c_en} FROM modify_grant")?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            if st.int(1)? != 0 { grants.insert(st.text(0)?, true) }
+        }
+    }
+    // Load write_policy set for IMAP accounts.
+    let has_wp: Map<str, bool> = Map.new()
+    if mig_has_table(mut src, "write_policy")? {
+        let st = src.prepare("SELECT a FROM write_policy")?
+        defer { let _ = try st.close() }
+        while st.step()? { has_wp.insert(st.text(0)?, true) }
+    }
+    // Seed migrated_providers for every account so `filing`, `archivable`, and `rust_kind` survive.
+    {
+        let st = src.prepare("SELECT id, kind, filing, archivable FROM accounts")?
+        defer { let _ = try st.close() }
+        let ins = dst.prepare("INSERT OR IGNORE INTO migrated_providers (account, rust_kind, provider, filing, archivable) VALUES (?1, ?2, ?3, ?4, ?5)")?
+        defer { let _ = try ins.close() }
+        while st.step()? {
+            let id: str = st.text(0)?
+            let rk: str = st.text(1)?
+            let prov: str = if rk == "google" { "gmail" } else if rk == "imap" { "imap" } else if rk == "synthetic" { "synthetic" } else { "local" }
+            let filing: str = mig_text0(st, 2)?
+            let arch: i64 = mig_int0(st, 3, 1)?
+            ins.bind_text(1, id)?
+            ins.bind_text(2, rk)?
+            ins.bind_text(3, prov)?
+            ins.bind_text(4, filing)?
+            ins.bind_int(5, arch)?
+            let _ = ins.step()?
+            ins.reset()?
+        }
+    }
+    // IMAP (+ optional SMTP + Microsoft OAuth metadata).
+    if mig_has_table(mut src, "imap_accounts")? {
+        let c_oauth: str = if mig_has_col(mut src, "imap_accounts", "oauth")? { "coalesce(i.oauth, '')" } else { "''" }
+        let c_pub: str = if mig_has_col(mut src, "imap_accounts", "public_only")? { "coalesce(i.public_only, 0)" } else { "0" }
+        let c_ca: str = if mig_has_col(mut src, "imap_accounts", "test_ca")? { "coalesce(i.test_ca, '')" } else { "''" }
+        let c_cred: str = if mig_has_col(mut src, "imap_accounts", "credential")? { "coalesce(i.credential, '')" } else { "''" }
+        let c_fix: str = if mig_has_col(mut src, "imap_accounts", "fixture_file")? { "coalesce(i.fixture_file, 0)" } else { "0" }
+        let c_caps: str = if mig_has_col(mut src, "imap_accounts", "server_caps")? { "coalesce(i.server_caps, '')" } else { "''" }
+        let has_smtp: bool = mig_has_table(mut src, "smtp_settings")?
+        let sql: str = if has_smtp {
+            "SELECT i.a, i.host, i.port, i.tls, i.username, ${c_ca}, ${c_cred}, ${c_fix}, ${c_caps}, ${c_oauth}, ${c_pub},
+                coalesce(s.host, ''), coalesce(s.port, 0), coalesce(s.starttls, 0), coalesce(s.username, ''),
+                coalesce(s.credential, ''), coalesce(s.sent, ''), coalesce(s.append_copy, 0)
+             FROM imap_accounts i LEFT JOIN smtp_settings s ON s.a = i.a"
+        } else {
+            "SELECT i.a, i.host, i.port, i.tls, i.username, ${c_ca}, ${c_cred}, ${c_fix}, ${c_caps}, ${c_oauth}, ${c_pub},
+                '', 0, 0, '', '', '', 0
+             FROM imap_accounts i"
+        }
+        let st = src.prepare(sql)?
+        defer { let _ = try st.close() }
+        let ins_rem = dst.prepare("INSERT OR REPLACE INTO remotes
+            (account, provider, enabled, imap_host, imap_port, imap_security, imap_user,
+             smtp_host, smtp_port, smtp_security, smtp_user, registered_ms, updated_ms)
+            VALUES (?1, 'imap', 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)")?
+        defer { let _ = try ins_rem.close() }
+        let upd_mp = dst.prepare("UPDATE migrated_providers SET provider = ?2, credential = ?3, smtp_credential = ?4,
+            imap_host = ?5, imap_port = ?6, imap_tls = ?7, imap_user = ?8,
+            smtp_host = ?9, smtp_port = ?10, smtp_starttls = ?11, smtp_user = ?12,
+            smtp_sent = ?13, smtp_append_copy = ?14, test_ca = ?15, server_caps = ?16,
+            oauth_json = ?17, public_only = ?18, fixture_file = ?19
+            WHERE account = ?1")?
+        defer { let _ = try upd_mp.close() }
+        while st.step()? {
+            let a: str = st.text(0)?
+            if !account_exists(mut dst, a)? { continue }
+            let host: str = lower(mig_text0(st, 1)?.trim())
+            let port: i64 = mig_int0(st, 2, 0)?
+            let tls_raw: str = mig_text0(st, 3)?
+            let user: str = mig_text0(st, 4)?
+            let ca: str = mig_text0(st, 5)?
+            let cred: str = mig_text0(st, 6)?
+            let fix: i64 = mig_int0(st, 7, 0)?
+            let caps: str = mig_text0(st, 8)?
+            let oauth_raw: str = mig_text0(st, 9)?
+            let pub_only: i64 = mig_int0(st, 10, 0)?
+            let shost: str = lower(mig_text0(st, 11)?.trim())
+            let sport: i64 = mig_int0(st, 12, 0)?
+            let sstart: i64 = mig_int0(st, 13, 0)?
+            let suser: str = mig_text0(st, 14)?
+            let scred: str = mig_text0(st, 15)?
+            let ssent: str = mig_text0(st, 16)?
+            let sappend: i64 = mig_int0(st, 17, 0)?
+            if user.contains("@") { own_addrs.insert("${a}\x1f${lower(user.trim())}", true) }
+            if account_address(mut dst, a)?.len() == 0 && user.contains("@") {
+                exec(mut dst, "UPDATE accounts SET address = ?2 WHERE id = ?1", [.Text(a.clone()), .Text(lower(user.trim()))])?
+            }
+            let isec: str = mig_security_word(tls_raw)
+            let ssec: str = if sstart != 0 { "starttls" } else { "tls" }
+            let oauth_pub: str = mig_public_oauth_json(oauth_raw)
+            let prov_tag: str = if oauth_pub.len() > 2 || host.contains("office365.com") || host.contains("outlook.com") {
+                if oauth_pub.len() > 2 { "microsoft" } else { "imap" }
+            } else { "imap" }
+            exec(mut dst, "UPDATE accounts SET kind = 'imap' WHERE id = ?1", [.Text(a.clone())])?
+            ins_rem.bind_text(1, a)?
+            ins_rem.bind_text(2, host)?
+            ins_rem.bind_int(3, port)?
+            ins_rem.bind_text(4, isec)?
+            ins_rem.bind_text(5, user)?
+            ins_rem.bind_text(6, shost)?
+            ins_rem.bind_int(7, sport)?
+            ins_rem.bind_text(8, ssec)?
+            ins_rem.bind_text(9, suser)?
+            ins_rem.bind_u64(10, now_ms)?
+            let _ = ins_rem.step()?
+            ins_rem.reset()?
+            upd_mp.bind_text(1, a)?
+            upd_mp.bind_text(2, prov_tag)?
+            upd_mp.bind_text(3, cred)?
+            upd_mp.bind_text(4, scred)?
+            upd_mp.bind_text(5, host)?
+            upd_mp.bind_int(6, port)?
+            upd_mp.bind_text(7, tls_raw)?
+            upd_mp.bind_text(8, user)?
+            upd_mp.bind_text(9, shost)?
+            upd_mp.bind_int(10, sport)?
+            upd_mp.bind_int(11, sstart)?
+            upd_mp.bind_text(12, suser)?
+            upd_mp.bind_text(13, ssent)?
+            upd_mp.bind_int(14, sappend)?
+            upd_mp.bind_text(15, ca)?
+            upd_mp.bind_text(16, caps)?
+            upd_mp.bind_text(17, oauth_pub)?
+            upd_mp.bind_int(18, pub_only)?
+            upd_mp.bind_int(19, fix)?
+            let _ = upd_mp.step()?
+            upd_mp.reset()?
+            let qm: i64 = if shost.len() > 0 { 1 } else { 0 }
+            let wm: i64 = if has_wp.contains(a) { 1 } else { 0 }
+            exec(mut dst, "INSERT OR REPLACE INTO transfer_options (account, queue_mail, write_mail) VALUES (?1, ?2, ?3)",
+                [.Text(a.clone()), .Int(qm), .Int(wm)])?
+        }
+    }
+    // Google / Gmail accounts.
+    if mig_has_table(mut src, "google_accounts")? {
+        let c_cfg: str = if mig_has_col(mut src, "google_accounts", "config_path")? { "coalesce(config_path, '')" } else { "''" }
+        let c_base: str = if mig_has_col(mut src, "google_accounts", "api_base")? { "coalesce(api_base, '')" } else { "''" }
+        let c_cred: str = if mig_has_col(mut src, "google_accounts", "credential")? { "coalesce(credential, '')" } else { "''" }
+        let c_na: str = if mig_has_col(mut src, "google_accounts", "needs_auth")? { "coalesce(needs_auth, 0)" } else { "0" }
+        let st = src.prepare("SELECT a, ${c_cfg}, ${c_base}, ${c_cred}, ${c_na} FROM google_accounts")?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            let a: str = st.text(0)?
+            if !account_exists(mut dst, a)? { continue }
+            let cfg: str = mig_text0(st, 1)?
+            let base: str = mig_text0(st, 2)?
+            let cred: str = mig_text0(st, 3)?
+            let na: i64 = mig_int0(st, 4, 0)?
+            let mg: i64 = if grants.contains(a) { 1 } else { 0 }
+            exec(mut dst, "UPDATE accounts SET kind = 'gmail' WHERE id = ?1", [.Text(a.clone())])?
+            exec(mut dst, "INSERT OR REPLACE INTO remotes
+                (account, provider, enabled, imap_host, imap_port, imap_security, imap_user,
+                 smtp_host, smtp_port, smtp_security, smtp_user, registered_ms, updated_ms)
+                VALUES (?1, 'gmail', 1, '', 0, 'tls', '', '', 0, 'tls', '', ?2, ?2)",
+                [.Text(a.clone()), .UInt(now_ms)])?
+            exec(mut dst, "UPDATE migrated_providers SET provider = 'gmail', credential = ?2,
+                config_path = ?3, api_base = ?4, needs_auth = ?5, modify_grant = ?6 WHERE account = ?1",
+                [.Text(a.clone()), .Text(cred), .Text(cfg), .Text(base), .Int(na), .Int(mg)])?
+            exec(mut dst, "INSERT OR REPLACE INTO transfer_options (account, queue_mail, write_mail) VALUES (?1, ?2, ?3)",
+                [.Text(a.clone()), .Int(mg), .Int(mg)])?
+            if na != 0 {
+                exec(mut dst, "INSERT OR REPLACE INTO inbox_trouble (account, kind, since_ms, attempts) VALUES (?1, 'SignIn', ?2, 1)",
+                    [.Text(a.clone()), .UInt(now_ms)])?
+            }
+        }
+    }
+    // IMAP sign-in needed marker.
+    if mig_has_table(mut src, "imap_signin_needed")? {
+        let st = src.prepare("SELECT a FROM imap_signin_needed")?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            let a: str = st.text(0)?
+            if account_exists(mut dst, a)? {
+                exec(mut dst, "INSERT OR REPLACE INTO inbox_trouble (account, kind, since_ms, attempts) VALUES (?1, 'SignIn', ?2, 1)",
+                    [.Text(a), .UInt(now_ms)])?
+            }
+        }
+    }
+    // Google OAuth client registrations (metadata & public IDs only; no secrets).
+    if mig_has_table(mut src, "google_clients")? {
+        let c_cid: str = if mig_has_col(mut src, "google_clients", "client_id")? { "coalesce(client_id, '')" } else { "''" }
+        let st = src.prepare("SELECT id, name, hint, project, coalesce(domain, ''), credential, host, added_ms, ${c_cid} FROM google_clients")?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            exec(mut dst, "INSERT OR REPLACE INTO migrated_clients
+                (kind, id, name, hint, project, domain, credential, host, client_id, tenant, added_ms)
+                VALUES ('google', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', ?9)",
+                [.Text(st.text(0)?), .Text(st.text(1)?), .Text(mig_text0(st, 2)?), .Text(mig_text0(st, 3)?),
+                 .Text(mig_text0(st, 4)?), .Text(mig_text0(st, 5)?), .Text(mig_text0(st, 6)?),
+                 .Text(mig_text0(st, 8)?), .Int(mig_int0(st, 7, 0)?)])?
+        }
+    }
+    // Microsoft OAuth app registrations (public app + tenant IDs only).
+    if mig_has_table(mut src, "ms_registrations")? {
+        let st = src.prepare("SELECT id, name, app, tenant, added_ms FROM ms_registrations")?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            exec(mut dst, "INSERT OR REPLACE INTO migrated_clients
+                (kind, id, name, hint, project, domain, credential, host, client_id, tenant, added_ms)
+                VALUES ('microsoft', ?1, ?2, '', '', '', '', '', ?3, ?4, ?5)",
+                [.Text(st.text(0)?), .Text(st.text(1)?), .Text(mig_text0(st, 2)?),
+                 .Text(mig_text0(st, 3)?), .Int(mig_int0(st, 4, 0)?)])?
+        }
+    }
+    // Note if legacy send-as/adoption/revoke metadata tables had pending rows.
+    if mig_has_table(mut src, "google_adoption")? {
+        let n: i64 = get_int(mut src, "SELECT count(*) FROM google_adoption", [])?
+        if n > 0 { warnings.push("Skipped ${n} google_adoption row(s); legacy OAuth adoption flow is not reused.") }
+    }
+    if mig_has_table(mut src, "google_revoke_offer")? {
+        let n: i64 = get_int(mut src, "SELECT count(*) FROM google_revoke_offer", [])?
+        if n > 0 { warnings.push("Skipped ${n} google_revoke_offer row(s); legacy token revocation prompts are not migrated.") }
+    }
+}
+
+/// Copies `send_as`, `send_as_signature`, `default_from`, `identity_seen`, and `identity_check`,
+/// and adds own addresses to `own_addrs` so `messages.from_me` is accurate.
+fn mig_copy_identities(
+    mut src: sqlite.Db,
+    mut dst: sqlite.Db,
+    mut own_addrs: Map<str, bool>,
+) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if mig_has_table(mut src, "send_as")? {
+        let has_sig: bool = mig_has_table(mut src, "send_as_signature")?
+        let sql: str = if has_sig {
+            "SELECT s.a, s.address, coalesce(s.name, ''), coalesce(s.preferred, 0), coalesce(s.verified, 1), coalesce(g.html, '')
+             FROM send_as s LEFT JOIN send_as_signature g ON g.a = s.a AND g.address = s.address COLLATE NOCASE"
+        } else {
+            "SELECT a, address, coalesce(name, ''), coalesce(preferred, 0), coalesce(verified, 1), '' FROM send_as"
+        }
+        let st = src.prepare(sql)?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            let a: str = st.text(0)?
+            if !account_exists(mut dst, a)? { continue }
+            let addr: str = lower(mig_text0(st, 1)?.trim())
+            if addr.len() == 0 { continue }
+            own_addrs.insert("${a}\x1f${addr}", true)
+            let name: str = mig_text0(st, 2)?
+            let pref: i64 = if mig_int0(st, 3, 0)? != 0 { 1 } else { 0 }
+            let verified: i64 = mig_int0(st, 4, 1)?
+            let html: str = mig_text0(st, 5)?
+            let plain: str = if html.len() > 0 { letter.html_text(html).trim() } else { "" }
+            if verified != 0 {
+                exec(mut dst, "INSERT OR REPLACE INTO sender_addresses (account, address, name, preferred, signature, html)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    [.Text(a.clone()), .Text(addr.clone()), .Text(name), .Int(pref), .Text(plain), .Text(html)])?
+                exec(mut dst, "INSERT OR IGNORE INTO sender_history (account, address) VALUES (?1, ?2)",
+                    [.Text(a), .Text(addr)])?
+            } else {
+                exec(mut dst, "INSERT OR REPLACE INTO sender_history (account, address, inactive) VALUES (?1, ?2, 'notVerified')",
+                    [.Text(a), .Text(addr)])?
+            }
+        }
+    }
+    if mig_has_table(mut src, "default_from")? {
+        let st = src.prepare("SELECT a, address FROM default_from")?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            let a: str = st.text(0)?
+            let addr: str = lower(mig_text0(st, 1)?.trim())
+            if account_exists(mut dst, a)? && addr.len() > 0 {
+                exec(mut dst, "INSERT OR REPLACE INTO sender_choice_local (account, address) VALUES (?1, ?2)",
+                    [.Text(a), .Text(addr)])?
+            }
+        }
+    }
+    if mig_has_table(mut src, "identity_seen")? {
+        let st = src.prepare("SELECT a, address FROM identity_seen")?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            let a: str = st.text(0)?
+            let addr: str = lower(mig_text0(st, 1)?.trim())
+            if account_exists(mut dst, a)? && addr.len() > 0 {
+                exec(mut dst, "INSERT OR IGNORE INTO sender_history (account, address) VALUES (?1, ?2)",
+                    [.Text(a), .Text(addr)])?
+            }
+        }
+    }
+    if mig_has_table(mut src, "identity_check")? {
+        let st = src.prepare("SELECT a, address, at_ms, passed, why FROM identity_check")?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            let a: str = st.text(0)?
+            let addr: str = lower(mig_text0(st, 1)?.trim())
+            if account_exists(mut dst, a)? && addr.len() > 0 {
+                exec(mut dst, "INSERT INTO sender_history (account, address, checked_ms, passed, why)
+                    VALUES (?1, ?2, ?3, ?4, ?5)
+                    ON CONFLICT (account, address) DO UPDATE SET
+                        checked_ms = excluded.checked_ms, passed = excluded.passed, why = excluded.why",
+                    [.Text(a), .Text(addr), .Int(st.int(2)?), .Int(st.int(3)?), text_or_null(mig_opt_text(st, 4)?)])?
+            }
+        }
+    }
+}
+
+/// Copies `role_override` into `imap_filing` and `label_color` into `migrated_label_colors`.
+fn mig_copy_box_extras(
+    mut src: sqlite.Db,
+    mut dst: sqlite.Db,
+    box_map: Map<str, str>,
+    place_key_map: Map<str, str>,
+) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if mig_has_table(mut src, "label_color")? {
+        let st = src.prepare("SELECT a, id, bg, fg FROM label_color")?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            let a: str = st.text(0)?
+            let rid: str = st.text(1)?
+            if !account_exists(mut dst, a)? { continue }
+            let mb: str = box_map.lookup(mig_box_key(a, rid)) ?? ""
+            exec(mut dst, "INSERT OR REPLACE INTO migrated_label_colors (account, rust_id, mailbox_id, bg, fg)
+                VALUES (?1, ?2, ?3, ?4, ?5)",
+                [.Text(a), .Text(rid), .Text(mb), .Text(st.text(2)?), .Text(st.text(3)?)])?
+        }
+    }
+    if mig_has_table(mut src, "role_override")? {
+        let st = src.prepare("SELECT a, role, box FROM role_override")?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            let a: str = st.text(0)?
+            let role: str = st.text(1)?
+            let rbox: str = st.text(2)?
+            if !has_row(mut dst, "SELECT 1 FROM remotes WHERE account = ?1 AND provider = 'imap'", [.Text(a.clone())])? { continue }
+            let .Some(pkey) = place_key_map.lookup(mig_box_key(a, rbox)) else { continue }
+            let mb: str = box_map.lookup(mig_box_key(a, rbox)) ?? ""
+            let custom: Option<str> = if role == "custom" && mb.len() > 0 { .Some(mb) } else { .None }
+            exec(mut dst, "INSERT OR IGNORE INTO imap_filing (account, place, advertised, assigned, custom_box)
+                VALUES (?1, ?2, 'custom', ?3, ?4)",
+                [.Text(a), .Text(pkey), .Text(role), text_or_null(custom)])?
+        }
+    }
+}
+
+/// Copies organizer tables (pins, snoozes, followups, muted, blocked, autopilot rules/runs) BEFORE
+/// rebuilding `slots` so the `org_slot_lift` trigger lifts returned snoozes automatically.
+fn mig_copy_organizer(
+    mut src: sqlite.Db,
+    mut dst: sqlite.Db,
+    box_map: Map<str, str>,
+    mut warnings: Vec<str>,
+) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    // Pins (pinned_conversation, or legacy `pins`).
+    let pin_table: str = if mig_has_table(mut src, "pinned_conversation")? {
+        "pinned_conversation"
+    } else if mig_has_table(mut src, "pins")? {
+        "pins"
+    } else { "" }
+    if pin_table.len() > 0 {
+        let st = src.prepare("SELECT a, conversation, at_ms FROM ${pin_table}")?
+        defer { let _ = try st.close() }
+        let ins = dst.prepare("INSERT OR REPLACE INTO org_pins (account, thread, at_ms) VALUES (?1, ?2, ?3)")?
+        defer { let _ = try ins.close() }
+        while st.step()? {
+            let a: str = st.text(0)?
+            let c: str = st.text(1)?
+            if !thread_exists(mut dst, a, c)? { continue }
+            ins.bind_text(1, a)?
+            ins.bind_text(2, c)?
+            ins.bind_int(3, st.int(2)?)?
+            let _ = ins.step()?
+            ins.reset()?
+        }
+    }
+    // Snoozes.
+    if mig_has_table(mut src, "snoozes")? {
+        let c_op: str = if mig_has_col(mut src, "snoozes", "op")? { "op" } else { "NULL" }
+        let st = src.prepare("SELECT a, conversation, until_ms, at_ms, label, state, returned_ms, ${c_op} FROM snoozes")?
+        defer { let _ = try st.close() }
+        let ins = dst.prepare("INSERT OR REPLACE INTO org_snoozes
+            (account, thread, until_ms, at_ms, label, state, returned_ms, op)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?
+        defer { let _ = try ins.close() }
+        while st.step()? {
+            let a: str = st.text(0)?
+            let c: str = st.text(1)?
+            if !thread_exists(mut dst, a, c)? { continue }
+            let raw_label: str = mig_text0(st, 4)?
+            let label: str = box_map.lookup(mig_box_key(a, raw_label)) ?? raw_label
+            let raw_state: str = mig_text0(st, 5)?
+            let state: str = if raw_state == "returned" { "returned" } else { "away" }
+            ins.bind_text(1, a)?
+            ins.bind_text(2, c)?
+            ins.bind_int(3, st.int(2)?)?
+            ins.bind_int(4, st.int(3)?)?
+            ins.bind_text(5, label)?
+            ins.bind_text(6, state)?
+            mig_bind_opt_int(mut ins, 7, mig_opt_int(st, 6)?)?
+            mig_bind_opt_int(mut ins, 8, mig_opt_int(st, 7)?)?
+            let _ = ins.step()?
+            ins.reset()?
+        }
+    }
+    // Follow-ups.
+    if mig_has_table(mut src, "followups")? {
+        let c_draft: str = if mig_has_col(mut src, "followups", "draft")? { "draft" } else { "NULL" }
+        let st = src.prepare("SELECT id, a, conversation, ${c_draft}, after_ms, until_ms, at_ms, state, returned_ms FROM followups ORDER BY id ASC")?
+        defer { let _ = try st.close() }
+        let ins = dst.prepare("INSERT INTO org_followups
+            (account, thread, after_ms, until_ms, at_ms, state, returned_ms)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT (account, thread) DO UPDATE SET
+                after_ms = excluded.after_ms, until_ms = excluded.until_ms, at_ms = excluded.at_ms,
+                state = excluded.state, returned_ms = excluded.returned_ms")?
+        defer { let _ = try ins.close() }
+        let ins_d = dst.prepare("INSERT OR REPLACE INTO migrated_draft_followups
+            (id, account, draft, after_ms, until_ms, at_ms, state, returned_ms)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?
+        defer { let _ = try ins_d.close() }
+        while st.step()? {
+            let fid: i64 = st.int(0)?
+            let a: str = st.text(1)?
+            if !account_exists(mut dst, a)? { continue }
+            let conv: Option<str> = mig_opt_text(st, 2)?
+            let draft: Option<str> = mig_opt_text(st, 3)?
+            let after_ms: i64 = st.int(4)?
+            let until_ms: i64 = st.int(5)?
+            let at_ms: i64 = st.int(6)?
+            let raw_state: str = mig_text0(st, 7)?
+            let state: str = if raw_state == "returned" { "returned" } else { "waiting" }
+            let ret: Option<i64> = mig_opt_int(st, 8)?
+            if conv is .Some(c) && thread_exists(mut dst, a, c)? {
+                ins.bind_text(1, a)?
+                ins.bind_text(2, c)?
+                ins.bind_int(3, after_ms)?
+                ins.bind_int(4, until_ms)?
+                ins.bind_int(5, at_ms)?
+                ins.bind_text(6, state)?
+                mig_bind_opt_int(mut ins, 7, ret)?
+                let _ = ins.step()?
+                ins.reset()?
+            } else if draft is .Some(d) {
+                ins_d.bind_int(1, fid)?
+                ins_d.bind_text(2, a)?
+                ins_d.bind_text(3, d)?
+                ins_d.bind_int(4, after_ms)?
+                ins_d.bind_int(5, until_ms)?
+                ins_d.bind_int(6, at_ms)?
+                ins_d.bind_text(7, state)?
+                mig_bind_opt_int(mut ins_d, 8, ret)?
+                let _ = ins_d.step()?
+                ins_d.reset()?
+            }
+        }
+    }
+    // Muted conversations.
+    if mig_has_table(mut src, "muted_conversation")? {
+        let st = src.prepare("SELECT a, conversation, at_ms FROM muted_conversation")?
+        defer { let _ = try st.close() }
+        let ins = dst.prepare("INSERT OR REPLACE INTO org_muted (account, thread, at_ms) VALUES (?1, ?2, ?3)")?
+        defer { let _ = try ins.close() }
+        while st.step()? {
+            let a: str = st.text(0)?
+            let c: str = st.text(1)?
+            if !thread_exists(mut dst, a, c)? { continue }
+            ins.bind_text(1, a)?
+            ins.bind_text(2, c)?
+            ins.bind_int(3, st.int(2)?)?
+            let _ = ins.step()?
+            ins.reset()?
+        }
+    }
+    // Blocked senders.
+    if mig_has_table(mut src, "blocked_sender")? {
+        let st = src.prepare("SELECT address, name, at_ms, from_a, from_conversation FROM blocked_sender")?
+        defer { let _ = try st.close() }
+        let ins = dst.prepare("INSERT OR REPLACE INTO org_blocked (address, name, at_ms, from_account, from_thread) VALUES (?1, ?2, ?3, ?4, ?5)")?
+        defer { let _ = try ins.close() }
+        while st.step()? {
+            let addr: str = lower(mig_text0(st, 0)?.trim())
+            if addr.len() == 0 { continue }
+            ins.bind_text(1, addr)?
+            ins.bind_text(2, mig_text0(st, 1)?)?
+            ins.bind_int(3, st.int(2)?)?
+            mig_bind_opt_text(mut ins, 4, mig_opt_text(st, 3)?)?
+            mig_bind_opt_text(mut ins, 5, mig_opt_text(st, 4)?)?
+            let _ = ins.step()?
+            ins.reset()?
+        }
+    }
+    // Autopilot rules.
+    if mig_has_table(mut src, "autopilot_rule")? {
+        let c_del: str = if mig_has_col(mut src, "autopilot_rule", "deleted")? { "coalesce(deleted, 0)" } else { "0" }
+        let st = src.prepare("SELECT id, body, revision, made_ms, changed_ms, ${c_del} FROM autopilot_rule")?
+        defer { let _ = try st.close() }
+        let ins = dst.prepare("INSERT OR REPLACE INTO org_rules (id, body, revision, made_ms, changed_ms, deleted) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?
+        defer { let _ = try ins.close() }
+        while st.step()? {
+            let id: str = st.text(0)?
+            let body: str = st.text(1)?
+            if id == "builtin-expired-offers" || body.contains("\"trashExpired\"") {
+                warnings.push("Skipped rule ${id}: expired-offers rule is unsupported in standalone Crypt.")
+                continue
+            }
+            let del: i64 = if mig_int0(st, 5, 0)? != 0 { 1 } else { 0 }
+            ins.bind_text(1, id)?
+            ins.bind_text(2, body)?
+            ins.bind_int(3, st.int(2)?)?
+            ins.bind_int(4, st.int(3)?)?
+            ins.bind_int(5, st.int(4)?)?
+            ins.bind_int(6, del)?
+            let _ = ins.step()?
+            ins.reset()?
+        }
+    }
+    // Autopilot runs.
+    if mig_has_table(mut src, "autopilot_run")? {
+        let has_f: bool = mig_has_table(mut src, "autopilot_firing")?
+        let sql: str = if has_f {
+            "SELECT r.seq, coalesce(f.firing, 0), r.rule, r.a, r.conversation, r.entry, r.subject, r.sender, r.at_ms, r.did, r.ops, r.undone
+             FROM autopilot_run r LEFT JOIN autopilot_firing f ON f.run = r.seq ORDER BY r.seq ASC"
+        } else {
+            "SELECT seq, 0, rule, a, conversation, entry, subject, sender, at_ms, did, ops, undone FROM autopilot_run ORDER BY seq ASC"
+        }
+        let st = src.prepare(sql)?
+        defer { let _ = try st.close() }
+        let ins = dst.prepare("INSERT OR REPLACE INTO org_rule_runs
+            (seq, firing, rule, account, thread, message, subject, sender, at_ms, did, ops, undone)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)")?
+        defer { let _ = try ins.close() }
+        while st.step()? {
+            let a: str = st.text(3)?
+            if !account_exists(mut dst, a)? { continue }
+            let undone: i64 = if mig_int0(st, 11, 0)? != 0 { 1 } else { 0 }
+            ins.bind_int(1, st.int(0)?)?
+            ins.bind_int(2, st.int(1)?)?
+            ins.bind_text(3, st.text(2)?)?
+            ins.bind_text(4, a)?
+            ins.bind_text(5, st.text(4)?)?
+            ins.bind_text(6, st.text(5)?)?
+            ins.bind_text(7, mig_text0(st, 6)?)?
+            ins.bind_text(8, mig_text0(st, 7)?)?
+            ins.bind_int(9, st.int(8)?)?
+            ins.bind_text(10, mig_text0(st, 9)?)?
+            ins.bind_text(11, mig_text0(st, 10)?)?
+            ins.bind_int(12, undone)?
+            let _ = ins.step()?
+            ins.reset()?
+        }
+    }
+}
+
+/// Copies sender choices, screener state, image_sender, unsubscribed, signin_auto_archived,
+/// people (correspondents), mail_tasks, watched, watcher_event, arrivals, invites,
+/// invite_answer, adaptive tables, entry_problem, and checkpoints.
+fn mig_copy_post_tables(
+    mut src: sqlite.Db,
+    mut dst: sqlite.Db,
+    mut warnings: Vec<str>,
+) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    // sender_choice
+    if mig_has_table(mut src, "sender_choice")? {
+        let st = src.prepare("SELECT a, sender, choice, at_ms FROM sender_choice")?
+        defer { let _ = try st.close() }
+        let ins = dst.prepare("INSERT OR REPLACE INTO sender_choice (account, sender, choice, at_ms) VALUES (?1, ?2, ?3, ?4)")?
+        defer { let _ = try ins.close() }
+        while st.step()? {
+            let a: str = st.text(0)?
+            if !account_exists(mut dst, a)? { continue }
+            let s: str = sender_fold(st.text(1)?)
+            if s.len() == 0 { continue }
+            ins.bind_text(1, a)?
+            ins.bind_text(2, s)?
+            ins.bind_text(3, st.text(2)?)?
+            ins.bind_int(4, st.int(3)?)?
+            let _ = ins.step()?
+            ins.reset()?
+        }
+    }
+    // screener
+    if mig_has_table(mut src, "screener")? {
+        let st = src.prepare("SELECT since_ms FROM screener WHERE singleton = 1")?
+        defer { let _ = try st.close() }
+        if st.step()? {
+            exec(mut dst, "INSERT OR REPLACE INTO screener (singleton, since_ms) VALUES (1, ?1)", [.Int(st.int(0)?)])?
+        }
+    }
+    // screened (must run AFTER placements are inserted because of `screened_back` trigger).
+    if mig_has_table(mut src, "screened")? {
+        let st = src.prepare("SELECT a, conversation, sender, at_ms FROM screened")?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            let a: str = st.text(0)?
+            let c: str = st.text(1)?
+            let s: str = sender_fold(st.text(2)?)
+            let at: i64 = st.int(3)?
+            if !account_exists(mut dst, a)? { continue }
+            let rid_opt: Option<i64> = find_int(mut dst, "SELECT rid FROM messages WHERE account = ?1 AND thread = ?2 ORDER BY date DESC, rid DESC LIMIT 1",
+                [.Text(a.clone()), .Text(c.clone())])?
+            if rid_opt is .Some(rid) {
+                let boxes: str = boxes_of(mut dst, rid)?
+                exec(mut dst, "INSERT OR REPLACE INTO screened (rid, account, thread, sender, boxes_before, boxes_after, op, at_ms)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?5, 0, ?6)",
+                    [.Int(rid), .Text(a), .Text(c), .Text(s), .Text(boxes), .Int(at)])?
+            } else {
+                exec(mut dst, "INSERT OR REPLACE INTO migrated_screened (account, thread, sender, at_ms) VALUES (?1, ?2, ?3, ?4)",
+                    [.Text(a), .Text(c), .Text(s), .Int(at)])?
+            }
+        }
+    }
+    // image_sender
+    if mig_has_table(mut src, "image_sender")? {
+        let st = src.prepare("SELECT sender, account, added_ms FROM image_sender")?
+        defer { let _ = try st.close() }
+        let ins = dst.prepare("INSERT OR REPLACE INTO image_sender (sender, account, added_ms) VALUES (?1, ?2, ?3)")?
+        defer { let _ = try ins.close() }
+        while st.step()? {
+            let s: str = lower(mig_text0(st, 0)?.trim())
+            if s.len() == 0 { continue }
+            let acct: Option<str> = mig_opt_text(st, 1)?
+            let kept_acct: Option<str> = match acct {
+                .Some(a) => if account_exists(mut dst, a)? { .Some(a) } else { .None },
+                .None => .None,
+            }
+            ins.bind_text(1, s)?
+            mig_bind_opt_text(mut ins, 2, kept_acct)?
+            ins.bind_int(3, st.int(2)?)?
+            let _ = ins.step()?
+            ins.reset()?
+        }
+    }
+    // unsubscribed
+    if mig_has_table(mut src, "unsubscribed")? {
+        let st = src.prepare("SELECT a, sender, list, at_ms, how FROM unsubscribed")?
+        defer { let _ = try st.close() }
+        let ins = dst.prepare("INSERT OR REPLACE INTO unsubscribed (account, sender, list, at_ms, how) VALUES (?1, ?2, ?3, ?4, ?5)")?
+        defer { let _ = try ins.close() }
+        while st.step()? {
+            let a: str = st.text(0)?
+            if !account_exists(mut dst, a)? { continue }
+            ins.bind_text(1, a)?
+            ins.bind_text(2, lower(st.text(1)?.trim()))?
+            ins.bind_text(3, st.text(2)?)?
+            ins.bind_int(4, st.int(3)?)?
+            ins.bind_text(5, st.text(4)?)?
+            let _ = ins.step()?
+            ins.reset()?
+        }
+    }
+    // signin_auto_archived (or legacy signin_archived)
+    let sa_tbl: str = if mig_has_table(mut src, "signin_auto_archived")? {
+        "signin_auto_archived"
+    } else if mig_has_table(mut src, "signin_archived")? {
+        "signin_archived"
+    } else { "" }
+    if sa_tbl.len() > 0 {
+        let c_entry: str = if mig_has_col(mut src, sa_tbl, "entry")? { "entry" } else { "message" }
+        let st = src.prepare("SELECT a, ${c_entry}, at_ms FROM ${sa_tbl}")?
+        defer { let _ = try st.close() }
+        let ins = dst.prepare("INSERT OR REPLACE INTO signin_archived (account, message, at_ms, op) VALUES (?1, ?2, ?3, 0)")?
+        defer { let _ = try ins.close() }
+        while st.step()? {
+            let a: str = st.text(0)?
+            if !account_exists(mut dst, a)? { continue }
+            ins.bind_text(1, a)?
+            ins.bind_text(2, st.text(1)?)?
+            ins.bind_int(3, st.int(2)?)?
+            let _ = ins.step()?
+            ins.reset()?
+        }
+    }
+    // correspondent -> people (merge across accounts by lowercase address)
+    let got_corr: bool = false
+    if mig_has_table(mut src, "correspondent")? {
+        let st = src.prepare("SELECT address, name, last_ms, written FROM correspondent")?
+        defer { let _ = try st.close() }
+        let ins = dst.prepare("INSERT INTO people (address, name, seen, written, last_seen_ms, last_written_ms)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT (address) DO UPDATE SET
+                name = CASE WHEN excluded.name <> '' AND (people.name = '' OR excluded.last_seen_ms >= people.last_seen_ms) THEN excluded.name ELSE people.name END,
+                seen = people.seen + excluded.seen,
+                written = people.written + excluded.written,
+                last_seen_ms = max(people.last_seen_ms, excluded.last_seen_ms),
+                last_written_ms = max(people.last_written_ms, excluded.last_written_ms)")?
+        defer { let _ = try ins.close() }
+        while st.step()? {
+            let addr: str = lower(mig_text0(st, 0)?.trim())
+            if addr.len() == 0 { continue }
+            got_corr = true
+            let name: str = mig_text0(st, 1)?.trim()
+            let last_ms: i64 = mig_int0(st, 2, 0)?
+            let written: i64 = mig_int0(st, 3, 0)?
+            let seen: i64 = if written > 0 { written } else { 1 }
+            let last_w: i64 = if written > 0 { last_ms } else { 0 }
+            ins.bind_text(1, addr)?
+            ins.bind_text(2, name)?
+            ins.bind_int(3, seen)?
+            ins.bind_int(4, written)?
+            ins.bind_int(5, last_ms)?
+            ins.bind_int(6, last_w)?
+            let _ = ins.step()?
+            ins.reset()?
+        }
+    }
+    if !got_corr {
+        // Backfill people from incoming messages when `correspondent` was absent or empty.
+        dst.exec("INSERT INTO people (address, name, seen, written, last_seen_ms, last_written_ms)
+            SELECT address,
+                coalesce((SELECT m2.sender FROM messages m2 WHERE m2.address = m.address AND m2.sender <> '' ORDER BY m2.date DESC LIMIT 1), ''),
+                count(*), 0, max(date), 0
+            FROM messages m WHERE m.from_me = 0 AND m.address <> '' GROUP BY m.address
+            ON CONFLICT (address) DO NOTHING")?
+    }
+    // mail_task -> mail_tasks
+    let task_tbl: str = if mig_has_table(mut src, "mail_task")? {
+        "mail_task"
+    } else if mig_has_table(mut src, "tasks")? {
+        "tasks"
+    } else { "" }
+    if task_tbl.len() > 0 && mig_has_col(mut src, task_tbl, "conversation")? {
+        let c_rev: str = if mig_has_col(mut src, task_tbl, "revision")? { "revision" } else { "rowid" }
+        let st = src.prepare("SELECT ${c_rev}, a, conversation, title, due FROM ${task_tbl} ORDER BY ${c_rev} ASC")?
+        defer { let _ = try st.close() }
+        let ins = dst.prepare("INSERT OR REPLACE INTO mail_tasks (revision, account, thread, title, due) VALUES (?1, ?2, ?3, ?4, ?5)")?
+        defer { let _ = try ins.close() }
+        while st.step()? {
+            let a: str = st.text(1)?
+            let c: str = st.text(2)?
+            if !thread_exists(mut dst, a, c)? { continue }
+            ins.bind_int(1, st.int(0)?)?
+            ins.bind_text(2, a)?
+            ins.bind_text(3, c)?
+            ins.bind_text(4, mig_text0(st, 3)?)?
+            ins.bind_text(5, mig_text0(st, 4)?)?
+            let _ = ins.step()?
+            ins.reset()?
+        }
+    }
+    // watched_conversation -> watched
+    let w_tbl: str = if mig_has_table(mut src, "watched_conversation")? {
+        "watched_conversation"
+    } else if mig_has_table(mut src, "watched")? {
+        "watched"
+    } else { "" }
+    if w_tbl.len() > 0 && mig_has_col(mut src, w_tbl, "conversation")? {
+        let st = src.prepare("SELECT a, conversation, at_ms FROM ${w_tbl}")?
+        defer { let _ = try st.close() }
+        let ins = dst.prepare("INSERT OR REPLACE INTO watched (account, thread, at_ms) VALUES (?1, ?2, ?3)")?
+        defer { let _ = try ins.close() }
+        while st.step()? {
+            let a: str = st.text(0)?
+            let c: str = st.text(1)?
+            if !thread_exists(mut dst, a, c)? { continue }
+            ins.bind_text(1, a)?
+            ins.bind_text(2, c)?
+            ins.bind_int(3, st.int(2)?)?
+            let _ = ins.step()?
+            ins.reset()?
+        }
+    }
+    // arrival -> arrivals
+    if mig_has_table(mut src, "arrival")? {
+        let st = src.prepare("SELECT v.seq, e.row_id, v.at_ms FROM arrival v JOIN entries e ON e.a = v.a AND e.id = v.entry ORDER BY v.seq ASC")?
+        defer { let _ = try st.close() }
+        let ins = dst.prepare("INSERT OR IGNORE INTO arrivals (seq, rid, arrived_ms) VALUES (?1, ?2, ?3)")?
+        defer { let _ = try ins.close() }
+        while st.step()? {
+            let rid: i64 = st.int(1)?
+            if !has_row(mut dst, "SELECT 1 FROM messages WHERE rid = ?1", [.Int(rid)])? { continue }
+            ins.bind_int(1, st.int(0)?)?
+            ins.bind_int(2, rid)?
+            ins.bind_int(3, st.int(2)?)?
+            let _ = ins.step()?
+            ins.reset()?
+        }
+    }
+    // watcher_event -> watch_events
+    if mig_has_table(mut src, "watcher_event")? {
+        let st = src.prepare("SELECT seq, a, kind, at_ms, entry, conversation, operation, detail FROM watcher_event ORDER BY seq ASC")?
+        defer { let _ = try st.close() }
+        let ins = dst.prepare("INSERT OR IGNORE INTO watch_events (seq, account, kind, at_ms, message, thread, operation, detail)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?
+        defer { let _ = try ins.close() }
+        while st.step()? {
+            let a: str = st.text(1)?
+            if !account_exists(mut dst, a)? { continue }
+            ins.bind_int(1, st.int(0)?)?
+            ins.bind_text(2, a)?
+            ins.bind_text(3, st.text(2)?)?
+            ins.bind_int(4, st.int(3)?)?
+            mig_bind_opt_text(mut ins, 5, mig_opt_text(st, 4)?)?
+            mig_bind_opt_text(mut ins, 6, mig_opt_text(st, 5)?)?
+            mig_bind_opt_int(mut ins, 7, mig_opt_int(st, 6)?)?
+            mig_bind_opt_text(mut ins, 8, mig_opt_text(st, 7)?)?
+            let _ = ins.step()?
+            ins.reset()?
+        }
+    }
+    // adaptive: sender_signal
+    if mig_has_table(mut src, "sender_signal")? {
+        let st = src.prepare("SELECT a, sender, domain, opened, replied, archived_unopened, deleted_unopened,
+            starred_or_pinned, moved_split, pos_weight, neg_weight, last_event_ms, first_event_ms FROM sender_signal")?
+        defer { let _ = try st.close() }
+        let ins = dst.prepare("INSERT OR REPLACE INTO sender_signal
+            (account, sender, domain, opened, replied, archived_unopened, deleted_unopened,
+             starred_or_pinned, moved_split, pos_weight, neg_weight, last_event_ms, first_event_ms)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)")?
+        defer { let _ = try ins.close() }
+        while st.step()? {
+            let a: str = st.text(0)?
+            if !account_exists(mut dst, a)? { continue }
+            ins.bind_text(1, a)?
+            ins.bind_text(2, sender_fold(st.text(1)?))?
+            ins.bind_text(3, lower(st.text(2)?.trim()))?
+            ins.bind_int(4, st.int(3)?)?
+            ins.bind_int(5, st.int(4)?)?
+            ins.bind_int(6, st.int(5)?)?
+            ins.bind_int(7, st.int(6)?)?
+            ins.bind_int(8, st.int(7)?)?
+            ins.bind_int(9, st.int(8)?)?
+            ins.bind_real(10, st.real(9)?)?
+            ins.bind_real(11, st.real(10)?)?
+            ins.bind_int(12, st.int(11)?)?
+            ins.bind_int(13, st.int(12)?)?
+            let _ = ins.step()?
+            ins.reset()?
+        }
+    }
+    // adaptive: conversation_viewed -> thread_viewed
+    if mig_has_table(mut src, "conversation_viewed")? {
+        let st = src.prepare("SELECT a, conversation, opened_ms, replied_ms, starred_ms FROM conversation_viewed")?
+        defer { let _ = try st.close() }
+        let ins = dst.prepare("INSERT OR REPLACE INTO thread_viewed (account, thread, opened_ms, replied_ms, starred_ms)
+            VALUES (?1, ?2, ?3, ?4, ?5)")?
+        defer { let _ = try ins.close() }
+        while st.step()? {
+            let a: str = st.text(0)?
+            let c: str = st.text(1)?
+            if !thread_exists(mut dst, a, c)? { continue }
+            ins.bind_text(1, a)?
+            ins.bind_text(2, c)?
+            ins.bind_int(3, st.int(2)?)?
+            mig_bind_opt_int(mut ins, 4, mig_opt_int(st, 3)?)?
+            mig_bind_opt_int(mut ins, 5, mig_opt_int(st, 4)?)?
+            let _ = ins.step()?
+            ins.reset()?
+        }
+    }
+    // adaptive: adaptive_dismissal -> sender_dismissal
+    if mig_has_table(mut src, "adaptive_dismissal")? {
+        let st = src.prepare("SELECT a, sender, kind, dismissed_ms, until_ms, events_at_dismiss FROM adaptive_dismissal")?
+        defer { let _ = try st.close() }
+        let ins = dst.prepare("INSERT OR REPLACE INTO sender_dismissal
+            (account, sender, kind, dismissed_ms, until_ms, events_at_dismiss)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?
+        defer { let _ = try ins.close() }
+        while st.step()? {
+            let a: str = st.text(0)?
+            if !account_exists(mut dst, a)? { continue }
+            ins.bind_text(1, a)?
+            ins.bind_text(2, sender_fold(st.text(1)?))?
+            ins.bind_text(3, st.text(2)?)?
+            ins.bind_int(4, st.int(3)?)?
+            ins.bind_int(5, st.int(4)?)?
+            ins.bind_int(6, st.int(5)?)?
+            let _ = ins.step()?
+            ins.reset()?
+        }
+    }
+    // invites -> migrated_invites (Blood reads .ics natively from attachments; preserve summary rows too)
+    if mig_has_table(mut src, "invites")? {
+        let st = src.prepare("SELECT e.row_id, i.a, i.entry, i.title, i.start_ms, i.end_ms, i.location
+            FROM invites i JOIN entries e ON e.a = i.a AND e.id = i.entry")?
+        defer { let _ = try st.close() }
+        let ins = dst.prepare("INSERT OR REPLACE INTO migrated_invites (rid, account, entry, title, start_ms, end_ms, location)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?
+        defer { let _ = try ins.close() }
+        while st.step()? {
+            let rid: i64 = st.int(0)?
+            if !has_row(mut dst, "SELECT 1 FROM messages WHERE rid = ?1", [.Int(rid)])? { continue }
+            ins.bind_int(1, rid)?
+            ins.bind_text(2, st.text(1)?)?
+            ins.bind_text(3, st.text(2)?)?
+            mig_bind_opt_text(mut ins, 4, mig_opt_text(st, 3)?)?
+            mig_bind_opt_int(mut ins, 5, mig_opt_int(st, 4)?)?
+            mig_bind_opt_int(mut ins, 6, mig_opt_int(st, 5)?)?
+            mig_bind_opt_text(mut ins, 7, mig_opt_text(st, 6)?)?
+            let _ = ins.step()?
+            ins.reset()?
+        }
+    }
+    // calendar_event -> migrated_calendar_events
+    if mig_has_table(mut src, "calendar_event")? {
+        let st = src.prepare("SELECT e.row_id, c.part, c.ordinal, c.uid, c.instance, c.organizer, c.seq,
+            c.cancelled, c.title, c.location, c.start_ms, c.end_ms, c.wall, c.end_wall,
+            c.all_day, c.recurring, c.tentative, c.response, c.series
+            FROM calendar_event c JOIN entries e ON e.a = c.a AND e.id = c.entry")?
+        defer { let _ = try st.close() }
+        let ins = dst.prepare("INSERT OR REPLACE INTO migrated_calendar_events
+            (rid, part, ordinal, uid, instance, organizer, seq, cancelled, title, location,
+             start_ms, end_ms, wall, end_wall, all_day, recurring, tentative, response, series)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)")?
+        defer { let _ = try ins.close() }
+        while st.step()? {
+            let rid: i64 = st.int(0)?
+            if !has_row(mut dst, "SELECT 1 FROM messages WHERE rid = ?1", [.Int(rid)])? { continue }
+            ins.bind_int(1, rid)?
+            ins.bind_text(2, st.text(1)?)?
+            ins.bind_int(3, st.int(2)?)?
+            ins.bind_text(4, st.text(3)?)?
+            ins.bind_text(5, st.text(4)?)?
+            ins.bind_text(6, st.text(5)?)?
+            ins.bind_int(7, st.int(6)?)?
+            ins.bind_int(8, st.int(7)?)?
+            ins.bind_text(9, st.text(8)?)?
+            ins.bind_text(10, st.text(9)?)?
+            mig_bind_opt_int(mut ins, 11, mig_opt_int(st, 10)?)?
+            mig_bind_opt_int(mut ins, 12, mig_opt_int(st, 11)?)?
+            ins.bind_int(13, st.int(12)?)?
+            ins.bind_int(14, st.int(13)?)?
+            ins.bind_int(15, st.int(14)?)?
+            ins.bind_int(16, st.int(15)?)?
+            ins.bind_int(17, st.int(16)?)?
+            ins.bind_text(18, st.text(17)?)?
+            mig_bind_opt_text(mut ins, 19, mig_opt_text(st, 18)?)?
+            let _ = ins.step()?
+            ins.reset()?
+        }
+    }
+    // invite_answer -> migrated_invite_answers
+    if mig_has_table(mut src, "invite_answer")? {
+        let st = src.prepare("SELECT a, uid, instance, answer, at_ms, sequence, start_ms, end_ms, location, held FROM invite_answer")?
+        defer { let _ = try st.close() }
+        let ins = dst.prepare("INSERT OR REPLACE INTO migrated_invite_answers
+            (account, uid, instance, answer, at_ms, sequence, start_ms, end_ms, location, held)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)")?
+        defer { let _ = try ins.close() }
+        let count: u64 = 0
+        while st.step()? {
+            let a: str = st.text(0)?
+            if !account_exists(mut dst, a)? { continue }
+            ins.bind_text(1, a)?
+            ins.bind_text(2, st.text(1)?)?
+            ins.bind_text(3, st.text(2)?)?
+            ins.bind_text(4, st.text(3)?)?
+            ins.bind_int(5, st.int(4)?)?
+            ins.bind_int(6, st.int(5)?)?
+            mig_bind_opt_int(mut ins, 7, mig_opt_int(st, 6)?)?
+            mig_bind_opt_int(mut ins, 8, mig_opt_int(st, 7)?)?
+            ins.bind_text(9, mig_text0(st, 8)?)?
+            mig_bind_opt_int(mut ins, 10, mig_opt_int(st, 9)?)?
+            let _ = ins.step()?
+            ins.reset()?
+            count += 1
+        }
+        if count > 0 {
+            warnings.push("Preserved ${count} invite_answer row(s) in migrated_invite_answers; standalone Crypt derives live RSVP state from outbox entries.")
+        }
+    }
+    // entry_problem -> migrated_entry_problems
+    if mig_has_table(mut src, "entry_problem")? {
+        let c_tr: str = if mig_has_col(mut src, "entry_problem", "tries")? { "coalesce(p.tries, 0)" } else { "0" }
+        let c_nx: str = if mig_has_col(mut src, "entry_problem", "next_ms")? { "p.next_ms" } else { "NULL" }
+        let st = src.prepare("SELECT e.row_id, p.reason, ${c_tr}, ${c_nx} FROM entry_problem p JOIN entries e ON e.a = p.a AND e.id = p.entry")?
+        defer { let _ = try st.close() }
+        let ins = dst.prepare("INSERT OR REPLACE INTO migrated_entry_problems (rid, reason, tries, next_ms) VALUES (?1, ?2, ?3, ?4)")?
+        defer { let _ = try ins.close() }
+        while st.step()? {
+            let rid: i64 = st.int(0)?
+            if !has_row(mut dst, "SELECT 1 FROM messages WHERE rid = ?1", [.Int(rid)])? { continue }
+            ins.bind_int(1, rid)?
+            ins.bind_text(2, st.text(1)?)?
+            ins.bind_int(3, st.int(2)?)?
+            mig_bind_opt_int(mut ins, 4, mig_opt_int(st, 3)?)?
+            let _ = ins.step()?
+            ins.reset()?
+        }
+    }
+    // thread_alias -> migrated_thread_aliases
+    if mig_has_table(mut src, "thread_alias")? {
+        let st = src.prepare("SELECT a, alias, cid FROM thread_alias")?
+        defer { let _ = try st.close() }
+        let ins = dst.prepare("INSERT OR REPLACE INTO migrated_thread_aliases (account, alias, thread) VALUES (?1, ?2, ?3)")?
+        defer { let _ = try ins.close() }
+        while st.step()? {
+            let a: str = st.text(0)?
+            if !account_exists(mut dst, a)? { continue }
+            ins.bind_text(1, a)?
+            ins.bind_text(2, st.text(1)?)?
+            ins.bind_text(3, st.text(2)?)?
+            let _ = ins.step()?
+            ins.reset()?
+        }
+    }
+    // checkpoints -> migrated_checkpoints (never copied directly into `streams.checkpoint` because
+    // Rust's multi-stream Gmail/IMAP cursor format differs; initial sync will validate instead of skipping mail).
+    if mig_has_table(mut src, "checkpoints")? {
+        let st = src.prepare("SELECT a, stream, checkpoint, continuation FROM checkpoints")?
+        defer { let _ = try st.close() }
+        let ins = dst.prepare("INSERT OR REPLACE INTO migrated_checkpoints (account, stream, checkpoint, continuation) VALUES (?1, ?2, ?3, ?4)")?
+        defer { let _ = try ins.close() }
+        let count: u64 = 0
+        while st.step()? {
+            let a: str = st.text(0)?
+            if !account_exists(mut dst, a)? { continue }
+            ins.bind_text(1, a)?
+            ins.bind_text(2, st.text(1)?)?
+            mig_bind_opt_text(mut ins, 3, mig_opt_text(st, 2)?)?
+            mig_bind_opt_text(mut ins, 4, mig_opt_text(st, 3)?)?
+            let _ = ins.step()?
+            ins.reset()?
+            count += 1
+        }
+        if count > 0 {
+            warnings.push("Recorded ${count} legacy checkpoint(s) in migrated_checkpoints; streams start empty so initial sync validates rather than skipping mail.")
+        }
+    }
+    // profile & demo metadata
+    if mig_has_table(mut src, "profile")? {
+        let c_id: str = if mig_has_col(mut src, "profile", "id")? { "coalesce(id, '')" } else { "''" }
+        let st = src.prepare("SELECT fixture, ${c_id} FROM profile WHERE singleton = 1")?
+        defer { let _ = try st.close() }
+        if st.step()? {
+            let fix: i64 = st.int(0)?
+            let pid: str = mig_text0(st, 1)?
+            exec(mut dst, "INSERT OR REPLACE INTO meta (k, n, v) VALUES ('migrated_profile_fixture', ?1, ?2)", [.Int(fix), .Text("${fix}")])?
+            if pid.len() > 0 {
+                exec(mut dst, "INSERT OR REPLACE INTO meta (k, n, v) VALUES ('migrated_profile_id', 0, ?1)", [.Text(pid)])?
+            }
+        }
+    }
+    if mig_has_table(mut src, "demo")? {
+        let st = src.prepare("SELECT seed, epoch_ms, offset_s, scale FROM demo WHERE singleton = 1")?
+        defer { let _ = try st.close() }
+        if st.step()? {
+            let o: Out = Out.new()
+            o.obj()
+            o.field_int("seed", st.int(0)?)
+            o.field_int("epoch_ms", st.int(1)?)
+            o.field_int("offset_s", st.int(2)?)
+            o.field_int("scale", st.int(3)?)
+            o.end_obj()
+            exec(mut dst, "INSERT OR REPLACE INTO meta (k, n, v) VALUES ('migrated_demo', 1, ?1)", [.Text(o.finish())])?
+        }
+    }
+}

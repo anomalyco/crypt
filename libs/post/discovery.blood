@@ -1,0 +1,386 @@
+/// What `Discover` and `DiscoverAccount` answer: how to add an address (its provider, sign-in and
+/// servers), in the service API's `Discovery`, from the provider catalog alone. Nothing is looked
+/// up. What the service answers without the network is answered the same: text that is not an
+/// address, and a provider's own domain whose servers the catalog trusts or that has none. Any
+/// other address gets what the service says while it is offline (`complete` false, `reason`
+/// "offline"): the catalog's unconfirmed servers for a provider it knows, and no provider and no
+/// servers for a domain it does not. A server is never guessed.
+namespace post
+
+/// Which kind of mail provider discovery found.
+@derive(Copy, Eq)
+pub enum dc_ProviderKind {
+    Google
+    Microsoft
+    Imap
+    Unknown
+}
+
+/// Where discovery's server settings came from. Here only a known provider's record
+/// (`KnownProvider`, or `Autoconfig` for one whose servers were never confirmed) and nothing
+/// (`Guess`); the others are a live lookup's.
+@derive(Copy, Eq)
+pub enum dc_Source {
+    KnownProvider
+    Autoconfig
+    Mx
+    Srv
+    Guess
+}
+
+/// An app-specific password a provider requires for IMAP and SMTP.
+pub struct dc_AppPassword {
+    provider: str
+    /// The page where one is made; "" when the catalog has none.
+    page: str
+    /// Only once two-step sign-in is on (Zoho, GMX): otherwise the account password works.
+    needs_two_factor: bool
+}
+
+/// How an address signs in.
+pub enum dc_SignIn {
+    /// Google's own sign-in in the browser.
+    Google
+    /// Microsoft 365 / Outlook.com: OAuth only.
+    Microsoft
+    /// A password for IMAP and SMTP; an app-specific one where the provider requires it.
+    Password { app_password: Option<dc_AppPassword> }
+}
+
+/// What a mail server takes as its user name.
+pub enum dc_UsernameForm {
+    Address
+    LocalPart
+    /// This text; "" is one the provider issues, for the person to type.
+    Literal { value: str }
+}
+
+/// One incoming or outgoing server.
+pub struct dc_ServerSetting {
+    host: str
+    port: u16
+    security: dc_Security
+    username: dc_UsernameForm
+}
+
+/// What discovery found for an address: its provider, sign-in and mail servers.
+pub struct dc_Discovery {
+    /// As asked, without the white space around it.
+    address: str
+    provider: dc_ProviderKind
+    provider_name: Option<str>
+    /// The provider by its id in the catalog (`dc_by_id`); None for one discovery does not know
+    /// by name.
+    provider_id: Option<str>
+    sign_in: dc_SignIn
+    imap: Vec<dc_ServerSetting>
+    smtp: Vec<dc_ServerSetting>
+    source: dc_Source
+    /// When SMTP came from a different lookup than IMAP. Never here.
+    smtp_source: Option<dc_Source>
+    complete: bool
+    /// Why not complete ("offline", "timeout"), or what stands in the way: "notFound",
+    /// "bridgeRequired", "noImap", "accountServer", "invalidAddress".
+    reason: Option<str>
+}
+
+/// What the record's servers take as the user name: an empty literal one is the person's own.
+priv fn dc_username_form(form: dc_Username) -> dc_UsernameForm {
+    match form {
+        .Address => .Address,
+        .LocalPart => .LocalPart,
+        .Other => .Literal(""),
+    }
+}
+
+/// A record's server for an address at `domain`: one setting, or none when the record has no
+/// server or its host cannot be named.
+priv fn dc_server_list(server: Option<dc_Server>, domain: str, form: dc_Username) -> Vec<dc_ServerSetting> {
+    if server is .Some(s) {
+        if dc_host_on(s.host, domain) is .Some(host) {
+            return [dc_ServerSetting {
+                host: host.clone(),
+                port: s.port,
+                security: s.security,
+                username: dc_username_form(form),
+            }]
+        }
+    }
+    []
+}
+
+/// The text of `value`, or "" when there is none.
+priv fn dc_opt_or_empty(value: Option<str>) -> str {
+    match value {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+}
+
+/// Whether the record's incoming server is the account's own.
+priv fn dc_imap_per_account(imap: Option<dc_Server>) -> bool {
+    if imap is .Some(s) { return s.host is .PerAccount }
+    false
+}
+
+/// Whether the record's incoming server is a pattern on the address's domain.
+priv fn dc_imap_on_domain(imap: Option<dc_Server>) -> bool {
+    if imap is .Some(s) { return s.host is .OnDomain { .. } }
+    false
+}
+
+/// Whether the record's servers are to be looked up first, its own only the fallback: they were
+/// never reached, or are a pattern.
+pub fn dc_needs_lookup(p: dc_Provider) -> bool {
+    (p.kind is .Imap || p.kind is .Google) && !(p.imap is .None) && (p.trust is .Unchecked)
+}
+
+/// The record's answer for `address` at `domain` (lower case, no dot after it): its kind,
+/// sign-in, servers and the one reason there are none. `named` is false for a record that lends
+/// only its servers.
+pub fn dc_answer(address: str, domain: str, p: dc_Provider, source: dc_Source, named: bool) -> dc_Discovery {
+    let servers: bool = p.kind is .Imap || p.kind is .Google || p.kind is .Bridge
+    let imap: Vec<dc_ServerSetting> = if servers { dc_server_list(p.imap, domain, p.username) } else { [] }
+    let smtp: Vec<dc_ServerSetting> = if servers { dc_server_list(p.smtp, domain, p.username) } else { [] }
+    let sign_in: dc_SignIn = if p.kind is .Google {
+        .Google
+    } else if p.kind is .Microsoft {
+        .Microsoft
+    } else if p.kind is .Imap && (p.password is .AppPassword || p.password is .AppPasswordIf2fa) {
+        .Password(.Some(dc_AppPassword {
+            provider: p.name.clone(),
+            page: dc_opt_or_empty(p.app_password_url),
+            needs_two_factor: p.password is .AppPasswordIf2fa,
+        }))
+    } else {
+        .Password(.None)
+    }
+    let reason: Option<str> = .None
+    let complete: bool = true
+    if p.kind is .Bridge {
+        reason = .Some("bridgeRequired")
+    } else if p.kind is .Unsupported {
+        reason = .Some("noImap")
+    } else if p.kind is .Imap && dc_imap_per_account(p.imap) {
+        reason = .Some("accountServer")
+    } else if p.kind is .Imap && dc_imap_on_domain(p.imap) && imap.len() == 0 {
+        reason = .Some("notFound")
+        complete = false
+    }
+    let provider: dc_ProviderKind = match p.kind {
+        .Google => .Google,
+        .Microsoft => .Microsoft,
+        .Imap => .Imap,
+        .Bridge => if imap.len() > 0 { .Imap } else { .Unknown },
+        .Unsupported => .Unknown,
+    }
+    dc_Discovery {
+        address: address.clone(),
+        provider,
+        provider_name: if named { .Some(p.name.clone()) } else { .None },
+        provider_id: if named { .Some(p.id.clone()) } else { .None },
+        sign_in,
+        imap,
+        smtp,
+        source,
+        smtp_source: .None,
+        complete,
+        reason,
+    }
+}
+
+/// The answer that knows nothing of `address`: no provider, no servers, and why.
+priv fn dc_unknown(address: str, complete: bool, reason: str) -> dc_Discovery {
+    dc_Discovery {
+        address: address.clone(),
+        provider: .Unknown,
+        provider_name: .None,
+        provider_id: .None,
+        sign_in: .Password(.None),
+        imap: [],
+        smtp: [],
+        source: .Guess,
+        smtp_source: .None,
+        complete,
+        reason: .Some(reason.clone()),
+    }
+}
+
+/// What can be said of `address` with no network, as the service says it: the catalog's answer
+/// for the domain after its last "@", else nothing known, not complete, "offline". The text is
+/// not checked to be an address.
+pub fn dc_offline(address: str) -> dc_Discovery {
+    let a: str = dc_trim(address)
+    let domain: str = if dc_last(a, '@') is .Some(at) {
+        lower(dc_undotted(a[at + 1..a.len()]))
+    } else {
+        ""
+    }
+    if dc_by_domain(domain) is .Some(p) {
+        let source: dc_Source = if dc_needs_lookup(p) { .Autoconfig } else { .KnownProvider }
+        return dc_answer(a, domain, p, source, true)
+    }
+    dc_unknown(a, false, "offline")
+}
+
+/// Whether `d` can be an address's domain as the service takes one: it has a dot, and holds
+/// only letters, digits, dots and hyphens.
+priv fn dc_domain_ok(d: str) -> bool {
+    if !d.contains(".") { return false }
+    let at: u64 = 0
+    while at < d.len() {
+        let (c, n) = dc_scalar(d, at)
+        if !(c == '.' || c == '-' || dc_alphanumeric(c)) { return false }
+        at += n
+    }
+    true
+}
+
+/// The domain of `a` (trimmed), lower case and with no dot after it; None when `a` is not an
+/// address: something before one "@", and a domain after it.
+pub fn dc_address_domain(a: str) -> Option<str> {
+    let at: u64 = dc_last(a, '@')?
+    if at == 0 || a[0..at].contains("@") || !dc_domain_ok(a[at + 1..a.len()]) { return .None }
+    .Some(lower(dc_undotted(a[at + 1..a.len()])))
+}
+
+/// What the commands answer for `address`, with no lookup made: "invalidAddress" for text that
+/// is not an address; the record of a provider whose servers need no lookup, as it is; else the
+/// offline answer, never complete.
+pub fn dc_discovery(address: str) -> dc_Discovery {
+    let a: str = dc_trim(address)
+    let .Some(domain) = dc_address_domain(a) else { return dc_unknown(a, true, "invalidAddress") }
+    if dc_by_domain(domain) is .Some(p) && !dc_needs_lookup(p) {
+        return dc_answer(a, domain, p, .KnownProvider, true)
+    }
+    let d: dc_Discovery = dc_offline(a)
+    d.complete = false
+    d.reason = .Some("offline")
+    d
+}
+
+/// A provider kind as the wire names it.
+priv fn dc_kind_word(kind: dc_ProviderKind) -> str {
+    match kind {
+        .Google => "Google",
+        .Microsoft => "Microsoft",
+        .Imap => "Imap",
+        .Unknown => "Unknown",
+    }
+}
+
+/// A source as the wire names it.
+priv fn dc_source_word(source: dc_Source) -> str {
+    match source {
+        .KnownProvider => "KnownProvider",
+        .Autoconfig => "Autoconfig",
+        .Mx => "Mx",
+        .Srv => "Srv",
+        .Guess => "Guess",
+    }
+}
+
+/// A server's security as the wire names it.
+priv fn dc_security_word(security: dc_Security) -> str {
+    match security {
+        .Implicit => "Implicit",
+        .Starttls => "Starttls",
+    }
+}
+
+/// A sign-in as serde writes it: its name, or `{"Password": {"app_password": …}}`.
+priv fn dc_write_sign_in(mut out: Out, sign_in: dc_SignIn) {
+    match sign_in {
+        .Google => out.text("Google"),
+        .Microsoft => out.text("Microsoft"),
+        .Password(app_password) => {
+            out.obj()
+            out.key("Password")
+            out.obj()
+            out.key("app_password")
+            match app_password {
+                .Some(ap) => {
+                    out.obj()
+                    out.field_text("provider", ap.provider)
+                    out.field_text("page", ap.page)
+                    out.field_bool("needs_two_factor", ap.needs_two_factor)
+                    out.end_obj()
+                },
+                .None => out.null(),
+            }
+            out.end_obj()
+            out.end_obj()
+        },
+    }
+}
+
+/// A list of servers, each `{"host", "port", "security", "username"}`.
+priv fn dc_write_servers(mut out: Out, list: Vec<dc_ServerSetting>) {
+    out.list()
+    for s in list {
+        out.obj()
+        out.field_text("host", s.host)
+        out.field_uint("port", s.port.to_u64())
+        out.field_text("security", dc_security_word(s.security))
+        out.key("username")
+        match s.username {
+            .Address => out.text("Address"),
+            .LocalPart => out.text("LocalPart"),
+            .Literal(value) => {
+                out.obj()
+                out.field_text("Literal", value)
+                out.end_obj()
+            },
+        }
+        out.end_obj()
+    }
+    out.end_list()
+}
+
+/// Writes `d` as the next value of `out`, in the exact shape of the service's `Discovery`:
+/// `smtp_source` is left out when there is none.
+pub fn dc_write_discovery(mut out: Out, d: dc_Discovery) {
+    out.obj()
+    out.field_text("address", d.address)
+    out.field_text("provider", dc_kind_word(d.provider))
+    out.field_opt_text("provider_name", d.provider_name)
+    out.field_opt_text("provider_id", d.provider_id)
+    out.key("sign_in")
+    dc_write_sign_in(mut out, d.sign_in)
+    out.key("imap")
+    dc_write_servers(mut out, d.imap)
+    out.key("smtp")
+    dc_write_servers(mut out, d.smtp)
+    out.field_text("source", dc_source_word(d.source))
+    if d.smtp_source is .Some(src) {
+        out.field_text("smtp_source", dc_source_word(src))
+    }
+    out.field_bool("complete", d.complete)
+    out.field_opt_text("reason", d.reason)
+    out.end_obj()
+}
+
+/// Discover: `{"Discovered": <Discovery>}` for the `address` asked about.
+pub fn dc_discover(args: std.json.Value, mut out: Out) fails { Fault } {
+    let address: str = want_text(args, "address")?
+    out.obj()
+    out.key("Discovered")
+    dc_write_discovery(mut out, dc_discovery(address))
+    out.end_obj()
+}
+
+/// DiscoverAccount: the same discovery, and which of the person's Google clients would fit the
+/// address. This store keeps no clients, so there are none.
+pub fn dc_discover_account(args: std.json.Value, mut out: Out) fails { Fault } {
+    let address: str = want_text(args, "address")?
+    out.obj()
+    out.key("DiscoveredAccount")
+    out.obj()
+    out.key("discovery")
+    dc_write_discovery(mut out, dc_discovery(address))
+    out.key("google_clients")
+    out.list()
+    out.end_list()
+    out.end_obj()
+    out.end_obj()
+}

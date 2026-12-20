@@ -1,0 +1,230 @@
+namespace provider
+
+// Gmail over HTTP/1.1. Pin every request to the verified origin and never follow redirects.
+// Only a read on a reused connection can retry, before the first reply byte. A write handed
+// to the wire without a whole reply is Uncertain.
+
+/// A serial link to one Gmail API origin. Only a connection left reusable by a whole reply
+/// lives here between calls. The caller supplies the bearer token anew for each call.
+pub linear struct GmailLink {
+    api: str
+    server: MailServer
+    wire: WireLimits
+    conn: Option<u64> = .None
+}
+
+/// Check the trusted HTTPS base URL (normally `GMAIL_API`). The first call opens the stream.
+pub fn gmail_open(api: str, wire: WireLimits) -> GmailLink fails { ProviderError } {
+    if !api.starts_with("https://") || !api.ends_with("/") { fail .Protocol }
+    let u: http.Url = try { http.parse_url(api)? } catch { http.BadUrl { .. } => fail .Protocol }
+    if !(u.scheme is .Https) { fail .Protocol }
+    let .Some(host) = wire_host(u.host) else { fail .Protocol }
+    GmailLink { api: api.clone(), server: MailServer { host, port: u.port }, wire }
+}
+
+/// Release a retained connection at a session boundary.
+pub fn GmailLink.disconnect(mut l: GmailLink) needs { MailWire } {
+    if l.conn is .Some(conn) { MailWire.close(conn) }
+    l.conn = .None
+}
+
+/// Close any retained connection and consume the link.
+pub fn GmailLink.close(move l: GmailLink) needs { MailWire } {
+    let GmailLink { conn, .. } = move l
+    if conn is .Some(c) { MailWire.close(c) }
+}
+
+// The checked request and its header lines, without the blank line or any sign-in data.
+struct GmaildRequest {
+    req: http.FetchRequest
+    head: str
+    body_len: u64
+}
+
+fn gmaild_prepare(l: GmailLink, token: str, call: GmailCall, cap: u64) -> GmaildRequest fails { ProviderError } {
+    if !wire_token_ok(token) { fail .Authorization }
+    let req: http.FetchRequest = gmail_request(l.api, call)?
+    let u: http.Url = try { http.parse_url(req.url)? } catch { http.BadUrl { .. } => fail .Protocol }
+    let .Some(host) = wire_host(u.host) else { fail .Protocol }
+    if !(u.scheme is .Https) || host != l.server.host || u.port != l.server.port { fail .Protocol }
+    if cap > 0 && cap < req.max_bytes { req.max_bytes = cap }
+    let body_len: u64 = match req.body {
+        .Empty => 0,
+        .Text { value } => value.len(),
+        .Bytes { value } => value.len(),
+    }
+    let head: str = try {
+        http.format_request_head(req.method, u, "application/json", req.headers, body_len, true)?
+    } catch {
+        http.BadUrl { .. } => fail .Protocol,
+    }
+    if head.len() < 4 || !head.ends_with("\r\n\r\n") { fail .Protocol }
+    GmaildRequest { req, head: head[0..head.len() - 2].clone(), body_len }
+}
+
+fn gmaild_dial(l: GmailLink, by: u64) -> u64 needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let limits: WireLimits = l.wire
+    limits.connect_ms = wire_wait_ms(std.sys.Clock.now(), by, limits.connect_ms)
+    if limits.connect_ms == 0 { fail wire_error(WireFault.Timeout) }
+    try { wire_open(l.server, limits)? } catch { f => fail wire_error(f) }
+}
+
+// The stale-connection window ends at the first byte, even of an informational response.
+// Reserve the whole request before copying the token so no growth leaves an unwiped copy.
+fn gmaild_begin(conn: u64, r: GmaildRequest, token: str, wire: WireLimits, by: u64) -> Vec<u8> needs { MailWire, std.sys.Clock } fails { WireFault } {
+    let auth: str = "Authorization: Bearer "
+    let out: Vec<u8> = Vec.with_capacity(r.head.len() + auth.len() + token.len() + 4 + r.body_len)
+    out.push_bytes(r.head)
+    out.push_bytes(auth)
+    out.push_bytes(token)
+    out.push_bytes(b"\r\n\r\n")
+    match r.req.body {
+        .Empty => (),
+        .Text { value } => out.push_bytes(value),
+        .Bytes { value } => out.push_bytes(value),
+    }
+    wire_send_wiped(conn, mut out, wire, by)?
+    let first: Vec<u8> = wire_recv(conn, wire, by)?
+    if first.len() == 0 { fail .Closed }
+    first
+}
+
+fn gmaild_framing(err: http.FetchError) -> ProviderError {
+    if err is .TooLarge { .. } { return .Limit }
+    .Provider(ProviderFailure.reply("HTTP", "framing"))
+}
+
+fn gmaild_finish(conn: u64, mut reader: http.Reader, first: [u8], wire: WireLimits, by: u64) -> http.Reply needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    reader.plain.push_bytes(first)
+    loop {
+        try { reader.process()? } catch { err => fail gmaild_framing(err) }
+        if reader.whole() { break }
+        let chunk: Vec<u8> = try { wire_recv(conn, wire, by)? } catch { f => fail wire_error(f) }
+        if chunk.len() == 0 {
+            if reader.open_ended() { break }
+            fail .Offline
+        }
+        reader.plain.push_bytes(chunk)
+    }
+    try { reader.reply()? } catch { err => fail gmaild_framing(err) }
+}
+
+fn gmaild_exchange(mut l: GmailLink, token: str, call: GmailCall, cap: u64, by: u64) -> http.FetchReply needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let r: GmaildRequest = try {
+        gmaild_prepare(l, token, call, cap)?
+    } catch {
+        e => {
+            l.disconnect()
+            fail e
+        },
+    }
+    let writing: bool = call.is_write()
+    if writing { l.disconnect() }
+    loop {
+        // Take the connection out of the link. Only a clean final frame can put it back,
+        // so a retry necessarily dials fresh and cannot itself retry.
+        let reused: bool = l.conn is .Some(_)
+        let conn: u64 = match l.conn {
+            .Some(c) => c,
+            .None => gmaild_dial(l, by)?,
+        }
+        l.conn = .None
+        let first: Vec<u8> = try {
+            gmaild_begin(conn, r, token, l.wire, by)?
+        } catch {
+            f => {
+                MailWire.close(conn)
+                if !writing && reused { continue }
+                fail if writing { gmail_lost(call, true) } else { wire_error(f) }
+            },
+        }
+        let reader: http.Reader = http.Reader.new(r.req.max_bytes, false)
+        let reply: http.Reply = try {
+            gmaild_finish(conn, mut reader, first, l.wire, by)?
+        } catch {
+            e => {
+                MailWire.close(conn)
+                if writing { fail gmail_lost(call, true) }
+                fail e
+            },
+        }
+        if reader.can_keep_alive() { l.conn = .Some(conn) } else { MailWire.close(conn) }
+        let http.Reply { status, headers, body, .. } = move reply
+        break http.FetchReply { status, headers, body, final_url: r.req.url.clone() }
+    }
+}
+
+/// Exchange one call. Return the complete HTTP reply at any status, including a redirect.
+pub fn GmailLink.call(mut l: GmailLink, token: str, call: GmailCall) -> http.FetchReply needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let by: u64 = wire_deadline(std.sys.Clock.now(), l.wire.total_ms)
+    gmaild_exchange(mut l, token, call, 0, by)?
+}
+
+/// The signed-in address and the mailbox's current history ID.
+pub fn GmailLink.profile(mut l: GmailLink, token: str) -> GmailProfile needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    gmail_profile(l.call(token, .Profile)?)?
+}
+
+/// The mailbox's system and user labels.
+pub fn GmailLink.labels(mut l: GmailLink, token: str) -> Vec<GmailLabel> needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    gmail_labels(l.call(token, .Labels)?)?
+}
+
+/// Read one page, starting with `""` or resuming from a cursor or durable checkpoint.
+pub fn GmailLink.pull(mut l: GmailLink, token: str, progress: str, page_size: u32) -> ChangePage needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let by: u64 = wire_deadline(std.sys.Clock.now(), l.wire.total_ms)
+    let call: GmailCall = gmail_pull_call(progress, page_size)?
+    let reply: http.FetchReply = gmaild_exchange(mut l, token, call, 0, by)?
+    gmail_pull_page(progress, reply)?
+}
+
+/// Read up to `max_bytes` of RFC 822 content without marking the message read.
+pub fn GmailLink.read(mut l: GmailLink, token: str, id: str, max_bytes: u64) -> GmailMessage needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let by: u64 = wire_deadline(std.sys.Clock.now(), l.wire.total_ms)
+    // Allow base64 and metadata. A bound wider than u64 cannot lower the engine's cap.
+    let groups: u64 = max_bytes / 3
+    let cap: u64 = if groups > (std.u64.MAX - 65536) / 4 { 0 } else { groups * 4 + 65536 }
+    let reply: http.FetchReply = gmaild_exchange(mut l, token, .Raw(id.clone()), cap, by)?
+    gmail_message(reply, max_bytes)?
+}
+
+/// Read labels and thread identity without downloading the message body.
+pub fn GmailLink.peek(mut l: GmailLink, token: str, id: str) -> GmailMessage needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    gmail_message(l.call(token, .Minimal(id.clone()))?, 0)?
+}
+
+/// Submit once on a fresh connection. An unanswered submission is never sent again.
+pub fn GmailLink.send(mut l: GmailLink, token: str, message: [u8], thread: str) -> Delivery needs { MailWire, std.sys.Clock } {
+    let by: u64 = wire_deadline(std.sys.Clock.now(), l.wire.total_ms)
+    let copy: Vec<u8> = []
+    copy.push_bytes(message)
+    let call: GmailCall = .Send { message: copy, thread: thread.clone() }
+    try {
+        gmail_sent(gmaild_exchange(mut l, token, call, 0, by)?)
+    } catch {
+        e => {
+            if e is .Uncertain { return .Uncertain }
+            if e is .Limit { return .Rejected(SendFailure.MessageTooLarge) }
+            undelivered(e, false)
+        },
+    }
+}
+
+/// Apply one change. A lost answer leaves each target uncertain, in request order.
+pub fn GmailLink.apply(mut l: GmailLink, token: str, ids: Vec<str>, mutation: Mutation) -> Vec<TargetResult> needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let by: u64 = wire_deadline(std.sys.Clock.now(), l.wire.total_ms)
+    let call: GmailCall = gmail_mutation(ids, mutation)?
+    let reply: http.FetchReply = try {
+        gmaild_exchange(mut l, token, call, 0, by)?
+    } catch {
+        ProviderError.Uncertain => {
+            let results: Vec<TargetResult> = []
+            for id in ids {
+                results.push(TargetResult { key: id.clone(), outcome: .Uncertain })
+            }
+            return results
+        },
+        _ => ?,
+    }
+    gmail_modified(call, reply)?
+}

@@ -1,0 +1,324 @@
+/// Rules for new mail: the service's own structured rules (`Rules`, `PutRule`, `DeleteRule`,
+/// `DryRunRule`, `RunRule`, `UndoRuleRun`), kept, shown and changed from the command menu. This
+/// file is the lane's shared types; the other rulebook_*.blood files add functions over them.
+///
+///   rulebook_json.blood   the service's JSON read into these types, and written back exactly
+///   rulebook_words.blood  a rule in words, what may be typed into one, a new rule's id
+///   rulebook_menu.blood   the command menu's pages: the rules, one rule, a new rule's steps
+///   rulebook_acts.blood   every `RuleGo`, the requests and what their answers and refusals do
+///   rulebook_import.blood Thunderbird's filters brought in as rules: the file, its review, the import
+///   rulebook_thunderbird.blood  the worker's reader of that one file, as data
+///
+/// A rule is built a step at a time: a condition and an action chosen from the menu, with the
+/// sender's address or the subject's words taken as typed. On a mailbox kept here it can also
+/// be described in a sentence. Nothing in this client reads that sentence, and nothing reads
+/// it while it is typed: the row that says so sends it to the store's own reader (`ReadRule`,
+/// libs/post/phrasing.blood: fixed rules of English, no model), and the menu shows what that
+/// reader understood and what it did not before the rule can go on to its review. A service
+/// may hand `ReadRule` to a model, so it is never asked there. A rule is turned on, applied or
+/// deleted only by the row that says so, and only when the service still has the rule exactly
+/// as it was shown.
+namespace crypt
+
+/// Matched conversations a tested rule's page names at most.
+pub const RULE_SHOWN: u64 = 5
+/// How many of the inboxes' newest conversations a dry run looks at (the service's limit).
+pub const RULE_SCAN: u64 = 2000
+
+/// One condition (`when`) or action (`then`) of a rule, as the service keeps it.
+@derive(Clone)
+pub struct RuleTerm {
+    /// A condition's `is` or an action's `do`: "header", "from", "kind", "label", "done"…
+    tag: str = ""
+    /// A header condition's `field` ("from", "to", "cc", "toOrCc", "subject") and how it is
+    /// compared, its `test` ("contains", "is", "begins", "ends"); "" for every other term.
+    field: str = ""
+    op: str = ""
+    /// The term's words: what a condition compares, a kind of mail's name ("receipt"), a
+    /// label's or folder's whole name, a reminder's time. "" for a term with none.
+    value: str = ""
+    /// The term's own JSON, sent back exactly as it came.
+    raw: str = ""
+}
+
+/// A rule as the service keeps it (`rules::Rule`).
+@derive(Clone)
+pub struct RuleItem {
+    id: str = ""
+    name: str = ""
+    message_only: bool = false
+    said: str = ""
+    when: Vec<RuleTerm> = []
+    then: Vec<RuleTerm> = []
+    /// The one account whose mail it is for; "" for every account's (`null`).
+    account: str = ""
+    on: bool = false
+    revision: i64 = 0
+    changed_ms: i64 = 0
+    /// The whole rule's JSON as the service sent it; "" for one being made here. It is what a
+    /// test sends, what a change is written from, and how "still as it was shown" is told.
+    raw: str = ""
+}
+
+/// One time a rule acted (`rules::RuleRun`).
+@derive(Clone)
+pub struct RuleRun {
+    seq: i64 = 0
+    /// The rule's id.
+    rule: str = ""
+    key: Key = Key {}
+    subject: str = ""
+    from: str = ""
+    at_ms: i64 = 0
+    /// What it did, in order.
+    did: Vec<RuleTerm> = []
+    undone: bool = false
+    undoable: bool = false
+    conversations: u64 = 0
+}
+
+/// The service's whole answer about rules (`rules::Autopilot`): the rules oldest first, what
+/// they did newest first.
+pub struct RuleShelf {
+    rules: Vec<RuleItem> = []
+    runs: Vec<RuleRun> = []
+}
+
+/// What a dry run found (`rules::RuleMatches`): the newest matches, how many match in all and
+/// how many conversations were looked at.
+@derive(Clone)
+pub struct RuleMatches {
+    keys: Vec<Key> = []
+    total: u64 = 0
+    scanned: u64 = 0
+}
+
+/// The command menu's page while it shows rules (`PaletteMode.Rules`). `Describe` is the step
+/// that takes a rule as a sentence and shows what was read from it. `Import` is the review of
+/// a Thunderbird filter file, `ImportAccount` the account its rules are for, and
+/// `ImportConfirm` the question before they are imported (rulebook_import.blood).
+@derive(Copy, Eq)
+pub enum RulePage { List, Detail, Delete, Runs, About, Sender, Subject, Account, Action, Label, Review, Describe, Import, ImportAccount, ImportConfirm }
+
+/// A new rule while it is made, a step at a time. Every step can be gone back to from the
+/// review; nothing is kept until the review's own row says so.
+@derive(Clone)
+pub struct RuleDraft {
+    /// The id it will be kept under, made when the draft began.
+    id: str = ""
+    /// For mail from one sender (false: with words in its subject).
+    sender: bool = true
+    /// The sender's address, or the subject's words, as typed.
+    value: str = ""
+    account: str = ""
+    /// What it does: "label", "move", "done" or "star"; "" until chosen. `target` is the
+    /// label's or folder's whole name.
+    action: str = ""
+    target: str = ""
+    /// It is made from a sentence (`RuleGo.Describe`): its steps are the sentence and what was
+    /// read from it, and the four members above stay unused.
+    described: bool = false
+    /// The sentence exactly as the reader was sent it, with the conditions and actions the
+    /// reader understood from that same sentence. The three are only ever set together, from
+    /// a reading with nothing left over; "" and none until then, and for a rule built by hand.
+    said: str = ""
+    when: Vec<RuleTerm> = []
+    then: Vec<RuleTerm> = []
+}
+
+/// What the reader made of a sentence (`rules::Reading`): the conditions and actions it
+/// understood, in the sentence's order, and the phrases it did not understand, as typed.
+@derive(Clone)
+pub struct RuleRead {
+    when: Vec<RuleTerm> = []
+    then: Vec<RuleTerm> = []
+    unread: Vec<str> = []
+}
+
+@derive(Copy, Eq)
+pub enum RuleReadState { Idle, Asked, Here, Failed }
+
+/// The last sentence the reader was asked to read. Its answer stands for one draft and one
+/// sentence exactly (`draft`, `said`): the menu shows it, and the draft takes it, only while
+/// both are still those. A sentence changed by one character has no reading.
+pub struct RuleReading {
+    state: RuleReadState = RuleReadState.Idle
+    /// The draft the sentence was typed for.
+    draft: str = ""
+    /// The sentence exactly as it was sent.
+    said: str = ""
+    found: RuleRead = RuleRead {}
+    fault: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum RuleTestState { Idle, Asked, Here, Failed }
+
+/// The last dry run. Its answer stands for the rule exactly as it was tested (`raw`): a rule
+/// changed since has no test.
+pub struct RuleTest {
+    state: RuleTestState = RuleTestState.Idle
+    raw: str = ""
+    found: RuleMatches = RuleMatches {}
+    fault: str = ""
+}
+
+/// One filter of a Thunderbird file, as its review shows it.
+@derive(Clone)
+pub struct RuleFilter {
+    name: str = ""
+    /// Ticked to be imported: as the file has it switched on, until the person changes it.
+    picked: bool = false
+    /// Why the file's reader could not translate it in full; "" for one it could.
+    skip: str = ""
+    /// What it became: its conditions and its actions, none for a skipped one.
+    when: Vec<RuleTerm> = []
+    then: Vec<RuleTerm> = []
+    /// Why it can't be imported into the account chosen now: `skip`, a folder that account
+    /// doesn't have, or a rule already there. "" when it can; only then can it be ticked.
+    held: str = ""
+    /// Its conditions and actions in one line, cut to what a row shows.
+    does: str = ""
+}
+
+/// Where an import stands: waiting for its file, for the file to be read, on its review, or
+/// for the store to keep what was chosen.
+@derive(Copy, Eq)
+pub enum RuleImportStep { Idle, Asking, Reading, Review, Saving }
+
+/// One import of Thunderbird filters, from the row that begins it to the store's answer. It
+/// never holds the file's path: that goes with the one request that reads the file.
+pub struct RuleIntake {
+    step: RuleImportStep = RuleImportStep.Idle
+    /// Which import an answer is for: one that arrives for another is dropped.
+    token: u64 = 0
+    /// The start of every id its rules get, made when the file was chosen.
+    batch: str = ""
+    /// The account the rules are for; "" until one is chosen.
+    account: str = ""
+    /// Every filter of the file, in the file's order.
+    filters: Vec<RuleFilter> = []
+    /// Why the file can't be used at all; "" for one that was read.
+    fault: str = ""
+    /// The store refused the import: the review says so until it is sent again.
+    failed: bool = false
+}
+
+/// The rules as last answered, the page on screen and the change on its way.
+pub struct Rulebook {
+    page: RulePage = RulePage.List
+    /// The rule whose page (or whose "Delete this rule?") is up.
+    open: str = ""
+    loaded: bool = false
+    loading: bool = false
+    fault: str = ""
+    rules: Vec<RuleItem> = []
+    runs: Vec<RuleRun> = []
+    draft: RuleDraft = RuleDraft {}
+    trial: RuleTest = RuleTest {}
+    /// What the reader last answered about a sentence typed for the draft.
+    reading: RuleReading = RuleReading {}
+    /// A change to a rule, or a run, is on its way: no other begins until it is answered.
+    busy: bool = false
+    /// The run "Apply" just made, for its notice's Undo; 0 when there is none.
+    last_run: i64 = 0
+    /// The import of Thunderbird filters under way, if any (rulebook_import.blood).
+    intake: RuleIntake = RuleIntake {}
+}
+
+/// A change that waits for the rules to be read again (`RuleAsk.Check`): it goes on only when
+/// the service still has the rule exactly as it was shown.
+@derive(Clone)
+pub enum RuleStep {
+    /// Keep a new rule; `rule.on` says whether it is turned on.
+    Keep { rule: RuleItem }
+    Switch { seen: RuleItem, on: bool }
+    Delete { seen: RuleItem }
+    Run { seen: RuleItem }
+}
+
+/// One request about rules (`ReqKind.Rule`).
+@derive(Clone)
+pub enum RuleAsk {
+    /// `Rules`, for the menu's list.
+    List
+    /// `Rules` again, just before a change.
+    Check { step: RuleStep }
+    /// `PutRule` with this JSON. The answer must show the rule `id` kept with this `on` and
+    /// `revision`; `made`: it is a new rule.
+    Put { json: str, id: str, on: bool, revision: i64, made: bool }
+    Delete { id: str }
+    /// `DryRunRule` with this JSON.
+    Test { json: str }
+    /// `RunRule`. `known` are the runs listed before it, so what it added can be counted.
+    Run { id: str, known: Vec<i64> }
+    Undo { seq: i64 }
+    /// `ReadRule` with this sentence, typed for the draft `draft`. Only ever asked of a
+    /// mailbox kept here; it changes nothing there.
+    Read { draft: str, said: str }
+    /// The one Thunderbird filter file the person chose, read on this computer by this
+    /// process's own worker for the import `token`. It is no command: nothing of it is
+    /// written to a service, and its path is kept nowhere else.
+    Filters { path: str, token: u64 }
+    /// `ImportRules` with this list of rules (`json`) for `account`: all are kept turned
+    /// off, or none. `ids` are the rules sent, so what was added can be counted.
+    Import { account: str, json: str, ids: Vec<str>, token: u64 }
+}
+
+/// Every step of the rules menu (`Act.Rule`).
+@derive(Clone)
+pub enum RuleGo {
+    /// The menu as the rules kept, read again from the service.
+    List
+    /// One rule's page.
+    Pick { id: str }
+    Toggle { id: str, on: bool }
+    /// "Delete this rule?", then the deletion itself.
+    DeleteAsk { id: str }
+    Delete { id: str }
+    /// What the rule matches in the inboxes now; nothing changes.
+    Test { id: str }
+    /// Do the rule's actions now to what it matches, after a test showed how many.
+    Apply { id: str }
+    /// The runs that can still be undone, and the undoing of one.
+    Runs
+    Undo { seq: i64 }
+    /// A new rule: what it is about, then its words.
+    New
+    About { sender: bool }
+    Value { text: str }
+    /// The draft's account, action and label: the page that asks, and the answer.
+    Accounts
+    Account { id: str }
+    Actions
+    Action { tag: str }
+    Labels
+    Label { id: str }
+    /// The draft's own test, from its review.
+    TestDraft
+    /// Keep the draft as a rule, turned on or off as the row says.
+    Keep { on: bool }
+    /// Open a conversation a test matched.
+    Peek { key: Key }
+    /// A new rule from a sentence: the step that takes it, its field empty.
+    Describe
+    /// That step again with `text` in its field: where its own rows stay, and the review's
+    /// way back to the sentence.
+    Reword { text: str }
+    /// Have the reader read `text`. The one step that does: nothing is read as it is typed.
+    Read { text: str }
+    /// Take what was read from exactly `text` as the draft's rule and go on to its review.
+    Take { text: str }
+    /// Thunderbird filters as rules: ask for the file (rulebook_import.blood).
+    Import
+    /// The account the imported rules are for: the page that asks, and the answer.
+    ImportAccounts
+    ImportAccount { id: str }
+    /// Tick the file's `filter`th filter in or out. The review stays up.
+    ImportToggle { filter: u64 }
+    /// The question before anything is imported, back from it or from the accounts to the
+    /// review, and the import itself: what is ticked, kept turned off.
+    ImportConfirm
+    ImportBack
+    ImportKeep
+}

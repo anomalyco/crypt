@@ -1,0 +1,660 @@
+/// The inbox's tabs beyond the service's own (the Rust app's mail/strip.rs and
+/// mail/splits.rs). An inbox's band lists the service's splits (Important, Feed, Other:
+/// `MailList.tabs`, as View answers them), then the saved searches (find.blood
+/// `Finder.saved`), then the labels the person pinned (`Prefs.pins`). This file is that list,
+/// what going to one of its tabs does, and what keeps it true as mail, saved searches, labels
+/// and spaces change. The band draws it (inbox_band.blood), Tab and Shift-Tab step through it
+/// and the compact band's menu lists it: all three go through `tabs_go`.
+///
+/// A saved search's tab lists the conversations of that inbox its words match, and only
+/// those. The list stays the inbox's (`MailList.scope`, so every mail command names the
+/// inbox) and `MailList.own` names the saved search. Its rows are the service's `InboxSplits`
+/// `Page` for exactly that inbox and that saved search: the list's own request
+/// (`ReqKind.View`) is written as that page while one has the list, so the list's epoch
+/// retires it like any other page, and an answer that is not that page is never shown in its
+/// place. Nothing here searches all mail, and a saved search the service cannot read lists
+/// nothing.
+///
+/// A pinned label's tab goes to the label's own list, as the folders do. The band then keeps
+/// the tabs of the inbox last on screen (`TabDesk.home`) as ways back. A pin is this
+/// profile's own, kept in its settings ("pinned_labels") and never sent to a provider. Its
+/// tab shows in the inboxes its label's account belongs to: that account's own, a space
+/// that holds it, and All inboxes.
+///
+/// inbox_tabs_wire.blood encodes page and count requests and stores the pinned labels.
+namespace crypt
+
+/// Labels a profile pins at most, and the longest id one of them may have (a remembered
+/// place's mailbox id is held to the same).
+pub const TABS_PINS_MAX: u64 = 32
+pub const TABS_PIN_ID_MAX: u64 = 2048
+/// The most rows one read of a saved search's tab asks for: the service's own limit.
+pub const TABS_PAGE_MAX: u64 = 200
+
+/// What a tab of the band is.
+@derive(Copy, Eq)
+pub enum TabKind {
+    /// One of the service's own splits of the inbox: `id` is the split's, "" for the inbox
+    /// as the service opens it where its splits are not known.
+    Split
+    /// A saved search over the inbox: `id` is the saved search's.
+    Saved
+    /// A pinned label: `id` is its `Place.id`.
+    Pin
+}
+
+/// A tab as the band draws it and its menu lists it.
+@derive(Clone)
+pub struct BandTab {
+    kind: TabKind = TabKind.Split
+    id: str = ""
+    name: str = ""
+    unread: u64 = 0
+    /// Its list is the one on screen.
+    on: bool = false
+}
+
+/// One entry of the service's `SplitCounts`: a tab of an inbox and how much it holds.
+@derive(Clone)
+pub struct TabTally {
+    id: str = ""
+    name: str = ""
+    total: u64 = 0
+    unread: u64 = 0
+    /// More than `total` match: a saved search counted as far as the service counts.
+    more: bool = false
+}
+
+/// Inbox and label state for the tab strip (`Shell.tab_desk`).
+pub struct TabDesk {
+    /// The inbox last on screen: a pinned label's list keeps that inbox's tabs as ways back.
+    /// `splits` are its own splits and `title` its list's name, as they stood when a page of
+    /// it was last read.
+    home: str = "@inboxes"
+    splits: Vec<Tab> = []
+    title: str = ""
+    /// What the inbox `count_home` holds, as the service last counted it: `sections` its own
+    /// splits, `counts` each saved search in the saved searches' order. `counted` once an
+    /// answer for that inbox came.
+    counts: Vec<TabTally> = []
+    sections: Vec<TabTally> = []
+    count_home: str = ""
+    counted: bool = false
+    /// `Finder.saved_rev` and the mailbox revision the last count was asked for.
+    count_saved: u64 = 0
+    count_at: u64 = 0
+    /// A count is asked for and not here yet. `round` counts the asks given up: an answer
+    /// for another inbox or an older list of saved searches is dropped.
+    counting: bool = false
+    round: u64 = 1
+    /// The service would not count `count_home`: it is not asked again for that inbox until
+    /// the saved searches change, and every saved search keeps its tab there.
+    refused: bool = false
+    /// The pins changed: the host keeps the settings file as soon as it sees this, and
+    /// clears it (host.blood).
+    changed: bool = false
+}
+
+// What has tabs.
+
+/// Whether a place is an inbox, the only kind of place with tabs of its own: every inbox, a
+/// space the directory lists, or one account's.
+pub fn tabs_inbox(s: Shell, scope: str) -> bool {
+    if scope == "@inboxes" { return true }
+    if s.place_of(scope) is .Some(i) { return s.dir.places[i].role == "inbox" }
+    false
+}
+
+/// An inbox's name as the directory has it, else "Inbox".
+fn tabs_home_name(s: Shell, id: str) -> str {
+    if s.place_of(id) is .Some(i) {
+        if s.dir.places[i].name != "" { return s.dir.places[i].name.clone() }
+    }
+    "Inbox"
+}
+
+/// The saved search whose conversations have the list: its place in `Finder.saved`. None
+/// while search's results have the list, in a place that is no inbox, and for a saved search
+/// no longer kept: the list is then the place's own, never a saved search's.
+pub fn tabs_own(s: Shell) -> Option<u64> {
+    if s.list.own == "" || triage_searching(s) || !tabs_inbox(s, s.list.scope) { return .None }
+    find_saved_at(s, s.list.own)
+}
+
+/// Whether a place is a label the person can pin: one of an account's own labels (a folder,
+/// on a folder account). Never a unified place, a space or a system mailbox.
+pub fn tabs_can_pin(p: Place) -> bool { p.label() && p.id != "" }
+
+/// Whether label `id` is pinned.
+pub fn tabs_pinned(s: Shell, id: str) -> bool { s.prefs.pins.contains(id) }
+
+/// The pinned labels that belong to the inbox `home`, as places of the directory, in the
+/// order they were pinned: every account's in All inboxes, its accounts' in a space, one
+/// account's in that account's inbox. A pin whose label the directory does not list as a
+/// label has no tab, and an inbox that is not known has none: never another inbox's.
+fn tabs_pins(s: Shell, home: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.prefs.pins.len() == 0 || !tabs_inbox(s, home) { return out }
+    let every = home == "@inboxes"
+    let accounts: Vec<str> = []
+    if !every {
+        if spaces_scope(home) {
+            for g in s.prefs.spaces {
+                if spaces_id(g) == home {
+                    accounts = g.accounts.clone()
+                    break
+                }
+            }
+        } else if s.place_of(home) is .Some(i) {
+            if !s.dir.places[i].unified && s.dir.places[i].role == "inbox" { accounts.push(s.dir.places[i].account.clone()) }
+        }
+        if accounts.len() == 0 { return out }
+    }
+    for id in s.prefs.pins {
+        let .Some(i) = s.place_of(id) else { continue }
+        if !tabs_can_pin(s.dir.places[i]) { continue }
+        if every || accounts.contains(s.dir.places[i].account) { out.push(i) }
+    }
+    out
+}
+
+/// A pinned label's name on its tab: the last part of a nested label's ("Atlas" for
+/// "Projects/Atlas"), else its whole name.
+fn tabs_pin_name(p: Place) -> str {
+    if p.depth > 0 {
+        let at = p.name.len()
+        while at > 0 && p.name.byte(at - 1) != '/' { at -= 1 }
+        if at > 0 && at < p.name.len() { return p.name[at..p.name.len()].clone() }
+    }
+    p.name.clone()
+}
+
+// The band's list.
+
+/// The tabs of the band, in its order: the inbox's own splits, the saved searches, the pinned
+/// labels. None over search's results, and none where the place on screen is neither an
+/// inbox nor one of the pinned labels of the inbox last on screen.
+pub fn tabs_list(s: Shell) -> Vec<BandTab> {
+    let out: Vec<BandTab> = []
+    if triage_searching(s) { return out }
+    let here = tabs_inbox(s, s.list.scope)
+    if !here && s.list.tabs.len() > 0 {
+        // Splits the service answered for a place the directory does not list as an inbox
+        // (it is not read yet): they stand alone, as they always did.
+        for t in s.list.tabs {
+            out.push(BandTab { kind: TabKind.Split, id: t.id.clone(), name: t.name.clone(), unread: t.unread, on: t.id == s.list.tab })
+        }
+        return out
+    }
+    let home = if here { s.list.scope.clone() } else { s.tab_desk.home.clone() }
+    let pins = tabs_pins(s, home)
+    let own = ""
+    if here && s.list.own != "" {
+        if find_saved_at(s, s.list.own) is .Some(_) { own = s.list.own.clone() }
+    }
+    if here {
+        // Not here yet: an inbox on its way has no tabs, as it has no rows.
+        if s.list.tabs.len() == 0 && own == "" && !s.list.loaded { return out }
+        for t in s.list.tabs {
+            out.push(BandTab { kind: TabKind.Split, id: t.id.clone(), name: t.name.clone(), unread: t.unread, on: own == "" && t.id == s.list.tab })
+        }
+    } else {
+        let pinned = false
+        for i in pins {
+            if s.dir.places[i].id == s.list.scope {
+                pinned = true
+                break
+            }
+        }
+        if !pinned { return out }
+        // From a label, what the inbox's tabs hold is not read: they are names to go back
+        // by, the same ones the inbox showed when it was left.
+        for t in s.tab_desk.splits {
+            out.push(BandTab { kind: TabKind.Split, id: t.id.clone(), name: t.name.clone() })
+        }
+    }
+    let rest: Vec<BandTab> = []
+    let counted = s.tab_desk.count_home == home
+    for item in s.find.saved {
+        let on = own != "" && item.id == own
+        let unread: u64 = if on { s.list.unread } else { 0 }
+        let empty = false
+        if counted {
+            for c in s.tab_desk.counts {
+                if c.id == item.id {
+                    if here { unread = c.unread }
+                    empty = c.total == 0 && !c.more
+                    break
+                }
+            }
+        }
+        // A saved search with nothing in this inbox hides unless it is the one on screen.
+        if empty && !on { continue }
+        rest.push(BandTab { kind: TabKind.Saved, id: item.id.clone(), name: item.name.clone(), unread, on })
+    }
+    for i in pins {
+        let p = s.dir.places[i]
+        let on = !here && p.id == s.list.scope
+        // The label on screen counts what its own list does, as every label's list: the
+        // folders' count of it may be older than the page just read.
+        let unread = if on && s.list.loaded { s.list.unread } else { p.unread }
+        rest.push(BandTab { kind: TabKind.Pin, id: p.id.clone(), name: tabs_pin_name(p), unread, on })
+    }
+    // Where the inbox's own splits are not known, the inbox itself is the first tab: the way
+    // back from a saved search or a label is never missing.
+    if out.len() == 0 && rest.len() > 0 {
+        out.push(BandTab { kind: TabKind.Split, id: "", name: tabs_home_name(s, home), on: here && own == "" })
+    }
+    for t in rest { out.push(t.clone()) }
+    out
+}
+
+/// The tab whose list is on screen; None where the place has no tabs or none of them is it.
+pub fn tabs_on(s: Shell) -> Option<BandTab> {
+    for t in tabs_list(s) {
+        if t.on { return .Some(t.clone()) }
+    }
+    .None
+}
+
+/// What names a tab among the band's (`Act.TabChoose`): its kind, then its id.
+pub fn tabs_key(t: BandTab) -> str {
+    match t.kind {
+        .Split => "split:${t.id}"
+        .Saved => "saved:${t.id}"
+        .Pin => "pin:${t.id}"
+    }
+}
+
+// Going to a tab.
+
+/// The inbox on screen is the one a pinned label's list goes back to. What its band shows is
+/// kept as it stands once a page of it was read; an inbox left before that is remembered by
+/// its id alone.
+fn tabs_keep_home(mut s: Shell) {
+    if s.tab_desk.home != s.list.scope {
+        s.tab_desk.home = s.list.scope.clone()
+        s.tab_desk.splits.clear()
+        s.tab_desk.title = ""
+    }
+    if !s.list.loaded { return }
+    s.tab_desk.splits = s.list.tabs.clone()
+    s.tab_desk.title = s.list.title.clone()
+}
+
+/// Before one of the inbox's tabs is gone to from a pinned label's list: the list is that
+/// inbox's again, with the splits it showed when it was left until its page says them anew.
+/// False when the inbox is not one the directory lists anymore, and then nothing moves.
+fn tabs_return(mut s: Shell) -> bool {
+    // An inbox on screen, or a place whose own splits the service answered, stays as it is.
+    if tabs_inbox(s, s.list.scope) || s.list.tabs.len() > 0 { return true }
+    let home = s.tab_desk.home.clone()
+    if !tabs_inbox(s, home) { return false }
+    s.list.title = if s.tab_desk.title != "" { s.tab_desk.title.clone() } else { tabs_home_name(s, home) }
+    s.list.scope = move home
+    s.list.tabs = s.tab_desk.splits.clone()
+    if s.search.open {
+        s.search = Search {}
+        red_blur(mut s)
+    }
+    true
+}
+
+/// A tab gone to, by the pointer, by Tab and Shift-Tab or from the menu alike. The tab on
+/// screen is nowhere to go, unless a conversation is read from it: that is put away and the
+/// tab read again, as the splits always did. One of the inbox's splits is the inbox's own
+/// list on that split; a saved search takes the inbox's list; a pinned label's list is
+/// gone to as the folders go to it.
+pub fn tabs_go(mut s: Shell, t: BandTab) {
+    if t.on && !s.reader.open { return }
+    match t.kind {
+        .Split => {
+            if !tabs_return(mut s) { return }
+            s.list.own = ""
+            s.list.tab = t.id.clone()
+            red_leave(mut s)
+            list_load(mut s)
+        }
+        .Saved => {
+            // Only an inbox the directory lists is read by a saved search.
+            if find_saved_at(s, t.id) is .None || !tabs_return(mut s) || !tabs_inbox(s, s.list.scope) { return }
+            s.list.own = t.id.clone()
+            red_leave(mut s)
+            list_load(mut s)
+        }
+        .Pin => {
+            let .Some(i) = s.place_of(t.id) else { return }
+            if !tabs_can_pin(s.dir.places[i]) { return }
+            // The inbox left is the one the label's list keeps the tabs of.
+            if tabs_inbox(s, s.list.scope) { tabs_keep_home(mut s) }
+            red_place(mut s, i)
+        }
+    }
+}
+
+/// The band's tab `index` (`Act.TabPick`).
+pub fn tabs_pick(mut s: Shell, index: u64) {
+    let tabs = tabs_list(s)
+    if index >= tabs.len() { return }
+    let to = tabs[index].clone()
+    tabs_go(mut s, to)
+}
+
+/// The tab a row of the menu names (`Act.TabChoose`): the one with that key now, wherever
+/// it stands among the tabs since the row was written. A tab no longer there goes nowhere.
+pub fn tabs_choose(mut s: Shell, key: str) {
+    let tabs = tabs_list(s)
+    for i in 0..tabs.len() {
+        if tabs_key(tabs[i]) == key {
+            let to = tabs[i].clone()
+            tabs_go(mut s, to)
+            return
+        }
+    }
+}
+
+/// Tab and Shift-Tab: the tab after or before the one on screen, round the ends. One tab
+/// alone is nowhere to go.
+pub fn tabs_cycle(mut s: Shell, forward: bool) {
+    let tabs = tabs_list(s)
+    let n = tabs.len()
+    if n < 2 { return }
+    let pick: u64 = if forward { 0 } else { n - 1 }
+    for i in 0..n {
+        if tabs[i].on {
+            pick = if forward { (i + 1) % n } else if i == 0 { n - 1 } else { i - 1 }
+            break
+        }
+    }
+    let to = tabs[pick].clone()
+    tabs_go(mut s, to)
+}
+
+/// The inbox's own list takes the saved search's place, on the inbox's first tab: Escape on
+/// a saved search's tab (reduce.blood `red_back`), and a saved search removed while its tab
+/// was on screen.
+pub fn tabs_leave_own(mut s: Shell) {
+    s.list.own = ""
+    s.list.tab = if s.list.tabs.len() > 0 { s.list.tabs[0].id.clone() } else { "" }
+    red_leave(mut s)
+    list_load(mut s)
+}
+
+// A saved search's page.
+
+/// The list's page while saved search `at` has the list (wire.blood `wire_command`): the
+/// service's `InboxSplits` `Page` for the inbox on screen and that saved search, the first
+/// page or (`more`) the one after `MailList.next`. `keep`: a refresh, which reads as many
+/// rows as are listed, as far as one page goes.
+pub fn tabs_page_command(s: Shell, at: u64, more: bool, keep: bool) -> str {
+    let limit = PAGE_ROWS
+    if keep {
+        let (_, count) = feed_position(s)
+        limit = std.num.min<u64>(TABS_PAGE_MAX, std.num.max<u64>(PAGE_ROWS, count))
+    }
+    let after = if more { s.list.next.clone() } else { "" }
+    tabs_page_json(s.list.scope, s.find.saved, s.find.saved[at].id, limit, after)
+}
+
+/// The service's `SplitPage` (wire.blood `wire_answer`): the conversations of the saved
+/// search that has the list, in the inbox's order, and the cursor of the page after them.
+/// `more` adds them under the rows; a first page or a refresh (`keep`) takes the rows' place,
+/// a refresh with the cursor kept on its conversation. Nothing read before stays under a
+/// refresh: what is listed is what the service says the saved search holds now. False when
+/// no saved search has the list or the answer is not such a page: nothing is listed from it.
+pub fn tabs_page(mut s: Shell, data: std.json.Value, more: bool, keep: bool) -> bool {
+    if tabs_own(s) is .None || !tabs_page_sound(data) { return false }
+    let page = tabs_read_rows(data, s.clock)
+    let next = word(data, "next")
+    let before = s.rows.len()
+    // What the queue still owes the service is already shown here (wire.blood `wire_owed`).
+    wire_owed(s, mut page)
+    if more { rows_append(mut s, move page) } else { rows_set(mut s, move page, keep) }
+    s.list.next = move next
+    s.list.total = wire_num(data, "total")
+    s.list.unread = 0
+    for row in s.rows {
+        if row.kind == RowKind.Thread && row.unread { s.list.unread += 1 }
+    }
+    // The list is still the inbox's: search's results may have named it last.
+    if !more {
+        s.list.title = if s.tab_desk.home == s.list.scope && s.tab_desk.title != "" { s.tab_desk.title.clone() } else { tabs_home_name(s, s.list.scope) }
+    }
+    if !keep { s.list.loading = false }
+    if more || !keep { s.list.paging = false }
+    s.list.loaded = true
+    s.list.fault = ""
+    // A page of rows already listed moves the cursor on and no more: the next is asked for
+    // while the list still wants rows.
+    if more && s.rows.len() == before && feed_wants_more(s) { red_more(mut s) }
+    true
+}
+
+/// Why the list's page did not come, in words for the person (wire.blood `wire_failed`;
+/// `name` is the fault's, "" for an answer of another shape). A saved search's tab the
+/// service will not list says so itself: nothing else is listed in its place.
+pub fn tabs_fault(s: Shell, name: str, words: str) -> str {
+    if tabs_own(s) is .Some(_) && (name == "Invalid" || name == "") { return "This saved search can’t be listed here." }
+    words.clone()
+}
+
+// What each saved search holds.
+
+/// Asks how much of the inbox on screen each saved search holds, when what is known is for
+/// another inbox, another list of saved searches or an older mailbox. Only an inbox on
+/// screen is counted: from a pinned label the tabs are names to go back by.
+fn tabs_count(mut s: Shell) {
+    if s.find.saved.len() == 0 || triage_searching(s) || !tabs_inbox(s, s.list.scope) { return }
+    if s.list.scope != s.tab_desk.count_home {
+        // Another inbox: what was counted is not its own, and a count on its way is for nothing.
+        s.tab_desk.count_home = s.list.scope.clone()
+        s.tab_desk.counts.clear()
+        s.tab_desk.sections.clear()
+        s.tab_desk.counted = false
+        s.tab_desk.refused = false
+        if s.tab_desk.counting {
+            s.tab_desk.counting = false
+            s.tab_desk.round += 1
+        }
+    }
+    if s.tab_desk.counting || s.tab_desk.refused || s.net.down { return }
+    if s.tab_desk.counted && s.tab_desk.count_saved == s.find.saved_rev && s.tab_desk.count_at == s.net.revision { return }
+    s.tab_desk.count_saved = s.find.saved_rev
+    s.tab_desk.count_at = s.net.revision
+    s.tab_desk.counting = true
+    request(mut s, .Find { ask: .Tabs })
+}
+
+/// While a saved search has the list no View names the inbox's own splits: the last count
+/// does, as View's page says it for a split on screen (wire.blood `wire_view`). A split with
+/// nothing in it hides unless it is the one the inbox was last on.
+fn tabs_splits(mut s: Shell) {
+    if tabs_own(s) is .None || !s.tab_desk.counted || s.tab_desk.count_home != s.list.scope { return }
+    if s.tab_desk.sections.len() == 0 { return }
+    let splits: Vec<Tab> = []
+    for t in s.tab_desk.sections {
+        if t.id == "" || (t.total == 0 && !t.more && t.id != s.list.tab) { continue }
+        splits.push(Tab { id: t.id.clone(), name: t.name.clone(), unread: t.unread })
+    }
+    s.list.tabs = move splits
+}
+
+/// The service's `SplitCounts` for the inbox on screen (find.blood `find_answer`): the
+/// inbox's own splits first, as View counts them, then each saved search in the order it
+/// was sent. False for an answer that is not that: nothing is counted from it.
+pub fn tabs_counted(mut s: Shell, data: std.json.Value) -> bool {
+    let .Some(all) = tabs_read_counts(data) else { return false }
+    let kept = s.find.saved.len()
+    if all.len() < kept { return false }
+    let own = all.len() - kept
+    let counts: Vec<TabTally> = []
+    for j in 0..kept {
+        if all[own + j].id != s.find.saved[j].id { return false }
+        counts.push(all[own + j].clone())
+    }
+    let sections: Vec<TabTally> = []
+    for i in 0..own { sections.push(all[i].clone()) }
+    s.tab_desk.counts = move counts
+    s.tab_desk.sections = move sections
+    s.tab_desk.counted = true
+    s.tab_desk.counting = false
+    if tabs_own(s) is .Some(_) {
+        tabs_splits(mut s)
+        tabs_keep_home(mut s)
+    }
+    if s.palette.open && s.palette.mode == PaletteMode.Tabs { palette_refresh(mut s) }
+    true
+}
+
+/// The count was refused, or answered with what is no count (find.blood `find_failed`;
+/// `name` is the fault's, "" for an answer of another shape). A service that cannot count
+/// this inbox is not asked again for it, and what it counted before is not gone by; one
+/// that was only away is asked when it is back.
+pub fn tabs_uncounted(mut s: Shell, name: str) {
+    s.tab_desk.counting = false
+    s.tab_desk.counted = false
+    if name == "Invalid" || name == "" {
+        s.tab_desk.refused = true
+        s.tab_desk.counts.clear()
+        s.tab_desk.sections.clear()
+    }
+}
+
+/// A conversation of the list on screen was marked read or unread (reduce.blood
+/// `red_count`). True when a saved search has the list: its tab's count moves, and no split's.
+pub fn tabs_moved(mut s: Shell, up: bool) -> bool {
+    if tabs_own(s) is .None { return false }
+    if s.tab_desk.count_home != s.list.scope { return true }
+    let own = s.list.own.clone()
+    for c in mut s.tab_desk.counts {
+        if c.id == own {
+            if up { c.unread += 1 } else if c.unread > 0 { c.unread -= 1 }
+        }
+    }
+    true
+}
+
+// What keeps the tabs true.
+
+/// A page of the list was read (wire.blood `wire_answer`): an inbox on screen is the one a
+/// pinned label's list goes back to from here on, and its saved searches are counted.
+pub fn tabs_landed(mut s: Shell) {
+    if triage_searching(s) || !tabs_inbox(s, s.list.scope) { return }
+    if s.list.tabs.len() == 0 { tabs_splits(mut s) }
+    tabs_keep_home(mut s)
+    tabs_count(mut s)
+    if s.palette.open && s.palette.mode == PaletteMode.Tabs { palette_refresh(mut s) }
+}
+
+/// The directory was read (wire.blood `wire_answer`). A saved search whose inbox the
+/// directory no longer lists gives the list back to the place on screen; otherwise the
+/// counts follow a mailbox that moved on, and a menu of the tabs lists them as they stand.
+pub fn tabs_follow(mut s: Shell) {
+    if s.list.own != "" && !tabs_inbox(s, s.list.scope) {
+        s.list.own = ""
+        if !triage_searching(s) {
+            red_leave(mut s)
+            list_load(mut s)
+            return
+        }
+    }
+    tabs_count(mut s)
+    if s.palette.open && s.palette.mode == PaletteMode.Tabs { palette_refresh(mut s) }
+}
+
+/// The saved searches changed (find.blood `find_changed`): one was added, renamed, removed
+/// or put back. A removed one whose tab was on screen gives the list back to the inbox's
+/// first tab, and nothing is listed under its name. Any other change makes the page's cursor
+/// another list's (the service ties it to every saved search as it was sent): the tab on
+/// screen is read again, and its next pages are walked from the new cursor.
+pub fn tabs_saved_changed(mut s: Shell) {
+    if s.list.own != "" && find_saved_at(s, s.list.own) is .None {
+        if tabs_inbox(s, s.list.scope) && !triage_searching(s) { tabs_leave_own(mut s) } else { s.list.own = "" }
+    } else if tabs_own(s) is .Some(_) {
+        s.list.next = ""
+        list_refresh(mut s)
+    }
+    // What was counted for a saved search no longer kept is let go: its id may be given to
+    // another, and nothing is said of that one before it is counted itself.
+    let kept: Vec<TabTally> = []
+    for c in s.tab_desk.counts {
+        if find_saved_at(s, c.id) is .Some(_) { kept.push(c.clone()) }
+    }
+    s.tab_desk.counts = move kept
+    // A count on its way is for the saved searches as they were, and so was a refusal.
+    if s.tab_desk.counting {
+        s.tab_desk.counting = false
+        s.tab_desk.round += 1
+    }
+    s.tab_desk.refused = false
+    tabs_count(mut s)
+    if s.palette.open && s.palette.mode == PaletteMode.Tabs { palette_refresh(mut s) }
+}
+
+/// A label the service just deleted (label_editor.blood `le_removed`): its pin goes with it.
+/// A label brought back by Undo comes back under a new id, as one that was never pinned.
+pub fn tabs_label_removed(mut s: Shell, label: str) {
+    for i in 0..s.prefs.pins.len() {
+        if s.prefs.pins[i] == label {
+            let _ = s.prefs.pins.remove(i) ?? ""
+            s.tab_desk.changed = true
+            return
+        }
+    }
+}
+
+// Pinning.
+
+/// `Act.TabPin`: label `id` is pinned to the inbox's tabs, or taken off them when it is
+/// pinned. Only a label the directory lists as one is pinned; a pin can always be taken off.
+/// No mail changes, and nothing is sent to a provider.
+pub fn tabs_pin(mut s: Shell, id: str) {
+    let name = le_short(label_name(s, id))
+    for i in 0..s.prefs.pins.len() {
+        if s.prefs.pins[i] == id {
+            let _ = s.prefs.pins.remove(i) ?? ""
+            s.tab_desk.changed = true
+            s.say("Removed “${name}” from tabs", .Quiet, "", .Nothing, 3500)
+            return
+        }
+    }
+    let .Some(at) = s.place_of(id) else { return }
+    if !tabs_can_pin(s.dir.places[at]) || id.len() > TABS_PIN_ID_MAX { return }
+    if s.prefs.pins.len() >= TABS_PINS_MAX {
+        s.say("Remove a label from the tabs to pin another.", .Warn, "", .Nothing, 5000)
+        return
+    }
+    s.prefs.pins.push(id.clone())
+    s.tab_desk.changed = true
+    s.say("Pinned “${name}” to tabs", .Quiet, "", .Nothing, 3500)
+}
+
+// The command menu.
+
+/// The command to pin or unpin this label (palette.blood `pal_commands`), beside the label
+/// editor's: the label on screen pinned to the inbox's tabs, or taken off them. Never over
+/// a message being written or search's results, and only for a place that is a label.
+pub fn tabs_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.draft.open || triage_searching(s) { return }
+    let .Some(i) = s.place_of(s.list.scope) else { return }
+    if !tabs_can_pin(s.dir.places[i]) { return }
+    let name = le_short(s.dir.places[i].name)
+    let title = if tabs_pinned(s, s.list.scope) { "Remove from tabs “${name}”" } else { "Pin to tabs “${name}”" }
+    pal_offer(mut table, mut hits, query, title, "", "", "label tab pin unpin inbox", Act.TabPin { id: s.list.scope.clone() })
+}
+
+/// The menu as the band's tabs (`PaletteMode.Tabs`, the compact band's picker): one row a
+/// tab, in the band's order, with what is unread in it; the one on screen is ticked. A
+/// saved search is found by its words as well, a pinned label by what it is.
+pub fn tabs_menu(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    for t in tabs_list(s) {
+        let detail = if t.unread > 0 { band_count(t.unread, false) } else { "" }
+        let also = ""
+        if t.kind == TabKind.Saved {
+            if find_saved_at(s, t.id) is .Some(i) { also = "saved search ${s.find.saved[i].query}" }
+        } else if t.kind == TabKind.Pin {
+            also = "pinned label"
+        }
+        pal_offer(mut table, mut hits, query, t.name, detail, if t.on { "✓" } else { "" }, also, Act.TabChoose { id: tabs_key(t) })
+    }
+}

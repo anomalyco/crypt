@@ -1,0 +1,642 @@
+/// Smart facts in the reader: the one fact that matters in a message, read on this computer
+/// from its own words and, where the sender included it, its schema.org JSON-LD: a parcel on
+/// its way, a flight, a booking, or what a receipt or an invoice comes to. The reader shows it
+/// as one quiet block over the message's text (glance_view.blood). Ported from the Rust app's
+/// `mail/glance.rs` and `mail/smart.rs`, without what this build doesn't offer: no sign-in
+/// codes, no links, nothing to press.
+///
+/// Everything read here is the sender's text, taken as data: nothing in it is followed, opened
+/// or run, nothing is looked up, and nothing here says who a message is really from. Every
+/// string kept is short and of a narrow form (digits, capitals, airport letters, an amount as
+/// written), and a name is cleaned and capped. Rare and right beats often: where a rule isn't
+/// sure there is no fact.
+///
+/// A fact belongs to one message. It is read from that message's own document (what the
+/// reader shows of it, `Message.doc.text`), its HTML and its sender, and kept in
+/// `Message.glance` with a stamp of what it was read from: read once (`glance_sync`, before a
+/// frame), and moved with the message when the conversation is read again (`glance_keep`).
+/// The conversation's subject counts as one message's words only: the first message's, and a
+/// later one's from the same sender (a shop's second parcel). Any other reply reads by its
+/// own words alone, and only as far as the text it quotes.
+///
+/// This file is the model, the rules both readers share and the order they are asked in.
+/// glance_text.blood reads the words, glance_ld.blood the JSON-LD.
+namespace crypt
+
+/// How much of a message's words is read, how much of the subject, and how much of the start
+/// of the words a parcel's stage and a carrier's name are looked for in.
+pub const GL_TEXT_MAX: u64 = 65536
+pub const GL_SUBJECT_MAX: u64 = 512
+pub const GL_HEAD_MAX: u64 = 600
+
+/// What a message's fact is about. `Nothing`: it has none, as nearly all mail.
+@derive(Copy, Eq)
+pub enum GlanceKind { Nothing, Package, Flight, Booking, Total }
+
+/// A time as the sender wrote it: the wall clock at the place it happens (a flight leaves at
+/// 9:30 at its airport), as milliseconds since 1970 as if that wall clock were UTC, so it is
+/// shown with no offset and reads exactly as written. `date_only`: no time of day was given.
+@derive(Copy, Eq)
+pub struct GlanceWall {
+    ms: i64 = 0
+    date_only: bool = true
+}
+
+/// Where a parcel is. `Unknown`: the mail didn't say.
+@derive(Copy, Eq)
+pub enum GlanceStage { Unknown, Preparing, Shipped, OutForDelivery, Delivered, Problem }
+
+@derive(Clone)
+pub struct GlancePackage {
+    stage: GlanceStage = GlanceStage.Unknown
+    /// The carrier as this app names it ("UPS", "FedEx", "USPS", "DHL", "Royal Mail"), or as
+    /// the markup names it (cleaned, at most 40 characters); "" when none is known.
+    carrier: str = ""
+    /// The tracking number as written, without spaces: 8 to 34 capitals and digits, at least
+    /// 6 of them digits; "" when none was read.
+    number: str = ""
+    /// The latest expected arrival (JSON-LD `expectedArrivalUntil`).
+    arrives: Option<GlanceWall> = .None
+}
+
+@derive(Clone)
+pub struct GlanceFlight {
+    /// The airline's code and the flight's number, one space between: "UA 1234".
+    number: str = ""
+    /// The airline's name (cleaned, at most 40 characters); "" when not given.
+    airline: str = ""
+    /// Three-letter airport codes in capitals; "" when not given.
+    from: str = ""
+    to: str = ""
+    departs: Option<GlanceWall> = .None
+    arrives: Option<GlanceWall> = .None
+    /// The booking reference: 5 to 12 capitals and digits; "" when none was read.
+    confirmation: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum GlanceBookingKind { Event, Restaurant, Hotel }
+
+@derive(Clone)
+pub struct GlanceBooking {
+    kind: GlanceBookingKind = GlanceBookingKind.Event
+    /// The event's, restaurant's or hotel's name (cleaned, at most 80 characters); "" unknown.
+    name: str = ""
+    /// The start (a hotel's check-in) and the end (its check-out).
+    starts: Option<GlanceWall> = .None
+    ends: Option<GlanceWall> = .None
+    /// The place's name or address (cleaned, at most 80 characters); "" unknown.
+    place: str = ""
+    /// The booking's reference: 4 to 20 capitals, digits and '-'; "" when none was read.
+    confirmation: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum GlanceTotalKind { Receipt, Invoice, Refund }
+
+@derive(Clone)
+pub struct GlanceTotal {
+    kind: GlanceTotalKind = GlanceTotalKind.Receipt
+    /// The amount as it reads: a currency sign or code and the number as written ("$42.18",
+    /// "£1,204.00", "€12,50", "42.18 USD"); JSON-LD's number and currency put in that form.
+    amount: str = ""
+    /// An invoice's due date.
+    due: Option<GlanceWall> = .None
+    /// The order or invoice number: letters, digits and '-', 3 to 24 characters, a leading
+    /// '#' taken off; "" when none was read.
+    reference: str = ""
+}
+
+/// What a message's JSON-LD says (glance_ld.blood `gld_read`): the first of each kind it
+/// marks up. `package.carrier` is the carrier's name as the markup wrote it, cleaned.
+pub struct GlanceLd {
+    flight: Option<GlanceFlight> = .None
+    booking: Option<GlanceBooking> = .None
+    package: Option<GlancePackage> = .None
+    total: Option<GlanceTotal> = .None
+}
+
+/// A message's one fact (`Message.glance`). Only the part `kind` names is filled.
+pub struct Glance {
+    /// The stamp of what the fact was read from (`glance_stamp`); 0 before it was read.
+    read: u64 = 0
+    kind: GlanceKind = GlanceKind.Nothing
+    package: GlancePackage = GlancePackage {}
+    flight: GlanceFlight = GlanceFlight {}
+    booking: GlanceBooking = GlanceBooking {}
+    total: GlanceTotal = GlanceTotal {}
+}
+
+// ---- Bytes ----
+
+pub fn gl_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+pub fn gl_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+pub fn gl_lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
+pub fn gl_alpha(b: u8) -> bool { gl_upper(b) || gl_lower(b) }
+pub fn gl_alnum(b: u8) -> bool { gl_alpha(b) || gl_digit(b) }
+
+/// ASCII white space: space, tab, line feed, carriage return, 11 and 12.
+pub fn gl_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+// ---- Text ----
+
+/// `at`, or the text's end when it is past it, moved back onto a character boundary.
+pub fn gl_bound(s: str, at: u64) -> u64 {
+    if at >= s.len() { return s.len() }
+    s.floor_char_boundary(at)
+}
+
+/// At most `max` bytes of `s`, cut on a character boundary.
+pub fn gl_cut(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    s[0..s.floor_char_boundary(max)].clone()
+}
+
+/// `s` with its ASCII capitals in lower case and nothing else changed: every byte keeps its
+/// place, so a position found in the copy is the same position in `s`.
+pub fn gl_low(s: str) -> str { std.text.ascii_lower_str(s) }
+
+/// Whether `word` is written in `s` at `at`, byte for byte. False past the end.
+pub fn gl_at(s: str, at: u64, word: str) -> bool {
+    let n = s.len()
+    let m = word.len()
+    if at > n || m > n - at { return false }
+    for i in 0..m {
+        if s.byte(at + i) != word.byte(i) { return false }
+    }
+    true
+}
+
+/// Where `needle` first stands in `hay` at or after `from`; `hay.len()` when it doesn't.
+/// `from` is a character boundary (the end of an earlier find, or one ASCII byte on).
+pub fn gl_find(hay: str, needle: str, from: u64) -> u64 {
+    let n = hay.len()
+    if from >= n || needle.len() == 0 { return n }
+    hay.find_from(needle, from) ?? n
+}
+
+/// Whether the `len` bytes of `hay` at `at` stand as a word: no ASCII letter or digit against
+/// either side (the text's ends and any other byte are word edges).
+pub fn gl_word_at(hay: str, at: u64, len: u64) -> bool {
+    let n = hay.len()
+    if at > n || len > n - at { return false }
+    if at > 0 && gl_alnum(hay.byte(at - 1)) { return false }
+    let end = at + len
+    !(end < n && gl_alnum(hay.byte(end)))
+}
+
+/// Whether `hay` holds `needle` as a word. Both as written: lower `hay` first (`gl_low`) to
+/// find a lower-case needle in any case.
+pub fn gl_has_word(hay: str, needle: str) -> bool {
+    let m = needle.len()
+    if m == 0 { return false }
+    let n = hay.len()
+    let from: u64 = 0
+    while from < n {
+        let at = gl_find(hay, needle, from)
+        if at >= n { return false }
+        if gl_word_at(hay, at, m) { return true }
+        from = at + m
+    }
+    false
+}
+
+/// The first position at or after `at` that holds no ASCII white space.
+pub fn gl_skip_spaces(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && gl_space(s.byte(i)) { i += 1 }
+    i
+}
+
+/// A byte that, against a token, makes the token part of something longer: a word, a
+/// number, an address, a link, an amount.
+fn gl_edge(b: u8) -> bool {
+    gl_alnum(b) || b == '.' || b == ',' || b == ':' || b == '/' || b == '=' || b == '?' || b == '&'
+        || b == '$' || b == '%' || b == '+' || b == '#' || b == '@' || b == '_'
+}
+
+/// Whether a euro or a pound sign ends just before `at` ("€" is E2 82 AC, "£" is C2 A3).
+fn gl_sign_before(s: str, at: u64) -> bool {
+    if at > s.len() { return false }
+    if at >= 3 && s.byte(at - 3) == 226 && s.byte(at - 2) == 130 && s.byte(at - 1) == 172 { return true }
+    at >= 2 && s.byte(at - 2) == 194 && s.byte(at - 1) == 163
+}
+
+/// Whether a euro or a pound sign begins at `at`.
+fn gl_sign_at(s: str, at: u64) -> bool {
+    let n = s.len()
+    if at + 2 < n && s.byte(at) == 226 && s.byte(at + 1) == 130 && s.byte(at + 2) == 172 { return true }
+    at + 1 < n && s.byte(at) == 194 && s.byte(at + 1) == 163
+}
+
+/// Whether a token that ends at `end` stands clear on its right: no letter, digit or sign
+/// against it. A sentence's closing '.', ',' or ':' is fine when white space or the end
+/// follows it, and so is a '-' no digit follows.
+pub fn gl_ends(s: str, end: u64) -> bool {
+    let n = s.len()
+    if end > n { return false }
+    if end == n { return true }
+    let c = s.byte(end)
+    if c == '.' || c == ',' || c == ':' {
+        return end + 1 >= n || gl_space(s.byte(end + 1))
+    }
+    if c == '-' { return !(end + 1 < n && gl_digit(s.byte(end + 1))) }
+    !(gl_edge(c) || gl_sign_at(s, end))
+}
+
+/// Whether the token `s[start..end]` stands alone: no letter, digit or sign against it on
+/// either side (`gl_ends` on its right).
+pub fn gl_stands(s: str, start: u64, end: u64) -> bool {
+    if start > end || end > s.len() { return false }
+    if start > 0 && (gl_edge(s.byte(start - 1)) || gl_sign_before(s, start)) { return false }
+    gl_ends(s, end)
+}
+
+/// A sender's name or place as it may be shown: control characters and the marks that turn
+/// text around or hide in it are left out, each run of white space is one space, none stands
+/// at either end, and it is at most `max` characters. "" when nothing is left.
+pub fn gl_clean(s: str, max: u64) -> str {
+    let out = std.text.with_capacity(std.num.min<u64>(s.len(), max * 4))
+    let count: u64 = 0
+    let gap = false
+    for c in s.chars() {
+        if count >= max { break }
+        if (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) || (c >= 0x200b && c <= 0x200f)
+            || c == 0x061c || c == 0xfeff {
+            continue
+        }
+        if std.text.is_whitespace(c) || c < 32 || (c >= 127 && c <= 159) {
+            gap = count > 0
+            continue
+        }
+        if gap {
+            // The space counts, and the character after it needs room too.
+            if count + 2 > max { break }
+            out.push(" ")
+            count += 1
+            gap = false
+        }
+        out.push_char(c)
+        count += 1
+    }
+    out
+}
+
+// ---- Dates ----
+
+/// The days in `month` (1 to 12) of `year`.
+fn gl_month_days(year: i64, month: i64) -> i64 {
+    if month == 2 {
+        if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 { return 29 }
+        return 28
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+/// Days from 1970-01-01 to a real date (Howard Hinnant's `days_from_civil`).
+fn gl_days(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = txt_div_euclid(y, 400)
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+/// A whole day as a wall time at its midnight; none unless it is a real date of the years
+/// 1 to 9999 (so 30 February is no date).
+pub fn gl_civil(year: i64, month: i64, day: i64) -> Option<GlanceWall> {
+    if year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 { return .None }
+    if day > gl_month_days(year, month) { return .None }
+    .Some(GlanceWall { ms: gl_days(year, month, day) * 86400000, date_only: true })
+}
+
+/// The `len` digits of `s` at `at` as a number (`len` is at most 9); none when any of them
+/// is no digit or they run past the end.
+pub fn gl_digits(s: str, at: u64, len: u64) -> Option<i64> {
+    let n = s.len()
+    if len == 0 || len > 9 || at > n || len > n - at { return .None }
+    let v: i64 = 0
+    for i in 0..len {
+        let b = s.byte(at + i)
+        if !gl_digit(b) { return .None }
+        let d: u8 = b - '0'
+        v = v * 10 + d.to_u64().to_i64()
+    }
+    .Some(v)
+}
+
+/// A time written the ISO 8601 way, the whole of `s`: "2026-12-02", or "2026-12-02T09:30"
+/// with seconds, a fraction and an offset ("Z", "-08:00", "+0100") if written. The offset is
+/// dropped and the wall clock kept: the time as it reads at the place. None for anything else.
+pub fn gl_wall(s: str) -> Option<GlanceWall> {
+    let n = s.len()
+    if n < 10 || n > 40 { return .None }
+    if s.byte(4) != '-' || s.byte(7) != '-' { return .None }
+    let .Some(year) = gl_digits(s, 0, 4) else { return .None }
+    let .Some(month) = gl_digits(s, 5, 2) else { return .None }
+    let .Some(day) = gl_digits(s, 8, 2) else { return .None }
+    let .Some(date) = gl_civil(year, month, day) else { return .None }
+    if n == 10 { return .Some(date) }
+    if n < 16 || (s.byte(10) != 'T' && s.byte(10) != 't') || s.byte(13) != ':' { return .None }
+    let .Some(hour) = gl_digits(s, 11, 2) else { return .None }
+    let .Some(minute) = gl_digits(s, 14, 2) else { return .None }
+    let second: i64 = 0
+    let i: u64 = 16
+    if i < n && s.byte(i) == ':' {
+        let .Some(sec) = gl_digits(s, i + 1, 2) else { return .None }
+        second = sec
+        i += 3
+    }
+    if i < n && (s.byte(i) == '.' || s.byte(i) == ',') {
+        let end = i + 1
+        while end < n && gl_digit(s.byte(end)) { end += 1 }
+        if end == i + 1 { return .None }
+        i = end
+    }
+    if i < n && (s.byte(i) == 'Z' || s.byte(i) == 'z') {
+        i += 1
+    } else if i < n && (s.byte(i) == '+' || s.byte(i) == '-') {
+        let from = i + 1
+        let colon = from + 2 < n && s.byte(from + 2) == ':'
+        let minutes_at = if colon { from + 3 } else { from + 2 }
+        let .Some(off_h) = gl_digits(s, from, 2) else { return .None }
+        let .Some(off_m) = gl_digits(s, minutes_at, 2) else { return .None }
+        if off_h > 23 || off_m > 59 { return .None }
+        i = minutes_at + 2
+    }
+    if i != n || hour > 23 || minute > 59 || second > 59 { return .None }
+    .Some(GlanceWall { ms: date.ms + hour * 3600000 + minute * 60000 + second * 1000, date_only: false })
+}
+
+/// The year a date written without one takes: the one that puts it on or after the day the
+/// message was sent (`date_ms`, read as UTC).
+pub fn gl_year_for(month: i64, day: i64, date_ms: i64) -> i64 {
+    let sent = txt_civil(date_ms, 0)
+    let m = sent.month.to_i64()
+    let d = sent.day.to_i64()
+    if month < m || (month == m && day < d) { sent.year + 1 } else { sent.year }
+}
+
+// ---- Carriers ----
+
+/// The address without its local part: "updates@parcelpath.example" is "parcelpath.example".
+pub fn gl_domain_of(from: str) -> str {
+    let at = from.rfind("@") ?? from.len()
+    if at >= from.len() { return from.clone() }
+    from[at + 1..from.len()].clone()
+}
+
+/// The part of a domain someone registers, in lower case: "mail.paypal.co.uk" is
+/// "paypal.co.uk".
+pub fn gl_registrable(domain: str) -> str {
+    let low = gl_low(gl_cut(domain, 255))
+    let labels: Vec<str> = []
+    for part in low.split(".") {
+        if part.len() > 0 { labels.push(part.clone()) }
+    }
+    let n = labels.len()
+    if n == 0 { return "" }
+    let keep: u64 = 2
+    if n >= 3 && labels[n - 1].len() == 2 {
+        let second = labels[n - 2].clone()
+        if second == "co" || second == "com" || second == "org" || second == "net" || second == "ac"
+            || second == "gov" || second == "ne" || second == "or" {
+            keep = 3
+        }
+    }
+    let first: u64 = if n > keep { n - keep } else { 0 }
+    let out = std.text.with_capacity(low.len())
+    for i in first..n {
+        if i > first { out.push(".") }
+        out.push(labels[i])
+    }
+    out
+}
+
+/// The carrier a registrable domain is the own domain of; "" for any other.
+fn gl_carrier_of(domain: str) -> str {
+    match domain {
+        "ups.com" => "UPS"
+        "fedex.com" => "FedEx"
+        "usps.com" => "USPS"
+        "dhl.com" | "dhl.de" => "DHL"
+        "royalmail.com" => "Royal Mail"
+        _ => ""
+    }
+}
+
+/// The carrier a text names, if it is one this app knows: UPS, USPS and DHL in capitals, as
+/// a courier writes itself, FedEx and Royal Mail as words in any case. "" when it names none.
+pub fn gl_carrier_in(text: str) -> str {
+    if gl_has_word(text, "UPS") { return "UPS" }
+    let low = gl_low(text)
+    if gl_has_word(low, "fedex") { return "FedEx" }
+    if gl_has_word(text, "USPS") { return "USPS" }
+    if gl_has_word(text, "DHL") { return "DHL" }
+    if gl_has_word(low, "royal mail") { return "Royal Mail" }
+    ""
+}
+
+/// The carrier a parcel is with: the one the markup named (`named`, "" for none) when this
+/// app knows it, else the sender's own (`from` is the sender's address), else UPS for a UPS
+/// number, else one `head` (the subject and the start of the words) names, else the markup's
+/// name cleaned. "" when nothing says.
+pub fn gl_carrier(from: str, head: str, number: str, named: str) -> str {
+    if named.len() > 0 {
+        let brief = gl_cut(named, 200)
+        let known = gl_carrier_in(brief)
+        if known.len() > 0 { return known }
+    }
+    if from.len() > 0 {
+        let domain = gl_domain_of(from)
+        let registered = gl_registrable(domain)
+        let own = gl_carrier_of(registered)
+        if own.len() > 0 { return own }
+    }
+    if gl_at(number, 0, "1Z") { return "UPS" }
+    let said = gl_carrier_in(head)
+    if said.len() > 0 { return said }
+    gl_clean(named, 40)
+}
+
+// ---- One message's fact ----
+
+/// The words a sign-in code is written with. Mail whose subject has them gets no fact: what
+/// it carries is a credential, and this build shows none.
+const GL_CODE_WORDS: [str; 19] = [
+    "verification code", "verify code", "security code", "sign-in code", "sign in code",
+    "signin code", "login code", "log-in code", "log in code", "one-time code", "one time code",
+    "one-time passcode", "one-time password", "passcode", "authentication code",
+    "authorization code", "2fa code", "two-factor code", "access code"
+]
+
+/// Whether a subject (in lower case) is a sign-in code's.
+fn gl_code_subject(low: str) -> bool {
+    if gl_has_word(low, "otp") { return true }
+    for phrase in GL_CODE_WORDS {
+        if low.contains(phrase) { return true }
+    }
+    false
+}
+
+/// Where a message's own words end in `text`: at the first line it quotes (a line that
+/// begins ">", or an "On … wrote:" line, which may run on to a second line), else at the end
+/// of what is read (`GL_TEXT_MAX`). Always a character boundary.
+fn gl_own_end(text: str) -> u64 {
+    let n = gl_bound(text, GL_TEXT_MAX)
+    let line: u64 = 0
+    let prev: u64 = 0
+    let prev_on = false
+    while line < n {
+        let end = line
+        while end < n && text.byte(end) != '\n' { end += 1 }
+        if text.byte(line) == '>' { return line }
+        // The line without the white space at its end.
+        let last = end
+        while last > line && (text.byte(last - 1) == ' ' || text.byte(last - 1) == '\t' || text.byte(last - 1) == '\r') {
+            last -= 1
+        }
+        let on = gl_at(text, line, "On ")
+        if last >= line + 6 && gl_at(text, last - 6, "wrote:") {
+            if on { return line }
+            if prev_on { return prev }
+        }
+        prev = line
+        prev_on = on
+        line = end + 1
+    }
+    n
+}
+
+/// The subject, a line break and the start of the words: where a parcel's stage and a
+/// carrier's name are read.
+pub fn gl_head(subject: str, words: str) -> str {
+    let start = gl_cut(words, GL_HEAD_MAX)
+    let out = std.text.with_capacity(subject.len() + start.len() + 1)
+    out.push(subject)
+    out.push("\n")
+    out.push(start)
+    out
+}
+
+/// The one fact message `m` carries, or a fact of kind `Nothing`: never one for the person's
+/// own mail or for a sign-in code's. `title` is the conversation's subject and `owns` whether
+/// it counts as this message's words. What the sender marked up comes first (it says what the
+/// mail is without guessing: a flight, a booking, a parcel, a total), then what the words
+/// say: a flight, a stay, a parcel, a total. The first found is the fact.
+fn glance_read(title: str, owns: bool, m: Message) -> Glance {
+    let g = Glance {}
+    if m.from_me { return g }
+    let subject = gl_cut(title, GL_SUBJECT_MAX)
+    let subject_low = gl_low(subject)
+    if gl_code_subject(subject_low) { return g }
+    let from = gl_cut(m.from_address, 320)
+    let mine: str = if owns { subject.clone() } else { "" }
+    // The message's own words: what its document shows, as far as the text it quotes.
+    let own = gl_own_end(m.doc.text)
+    let words = m.doc.text[0..own].clone()
+    if m.html.len() > 0 {
+        let ld = gld_read(m.html)
+        if ld.flight is .Some(f) {
+            g.kind = GlanceKind.Flight
+            g.flight = f.clone()
+            return g
+        }
+        if ld.booking is .Some(b) {
+            g.kind = GlanceKind.Booking
+            g.booking = b.clone()
+            return g
+        }
+        if ld.package is .Some(p) {
+            let head = gl_head(mine, words)
+            let carrier = gl_carrier(from, head, p.number, p.carrier)
+            g.kind = GlanceKind.Package
+            g.package = p.clone()
+            g.package.carrier = carrier
+            return g
+        }
+        if ld.total is .Some(t) {
+            g.kind = GlanceKind.Total
+            g.total = t.clone()
+            return g
+        }
+    }
+    if words.len() == 0 { return g }
+    let flight = glt_flight(mine, words, m.date_ms)
+    if flight is .Some(f) {
+        g.kind = GlanceKind.Flight
+        g.flight = f.clone()
+        return g
+    }
+    let stay = glt_stay(mine, words, m.date_ms)
+    if stay is .Some(b) {
+        g.kind = GlanceKind.Booking
+        g.booking = b.clone()
+        return g
+    }
+    let parcel = glt_package(mine, from, words)
+    if parcel is .Some(p) {
+        g.kind = GlanceKind.Package
+        g.package = p.clone()
+        return g
+    }
+    let total = glt_total(mine, from, words, m.date_ms)
+    if total is .Some(t) {
+        g.kind = GlanceKind.Total
+        g.total = t.clone()
+        return g
+    }
+    g
+}
+
+/// What a message's fact is read from, as one number: the message, the subject, how long its
+/// document's text and its HTML are, who sent it and when, and whether the subject counts as
+/// its own. A message's words never change under one id, so their lengths tell a text that
+/// arrived from one still on its way. Never 0: that is a message not read yet.
+fn glance_stamp(m: Message, title: u64, owns: bool) -> u64 {
+    let sent: u64 = if m.date_ms > 0 { m.date_ms.to_u64() } else { 0 }
+    let h = std.hash.mix64(m.id.hash() ^ title)
+    h = std.hash.mix64(h ^ m.doc.text.len())
+    h = std.hash.mix64(h ^ m.html.len())
+    h = std.hash.mix64(h ^ m.from_address.hash())
+    h = std.hash.mix64(h ^ sent)
+    if owns { h = std.hash.mix64(h ^ 1) }
+    if m.from_me { h = std.hash.mix64(h ^ 2) }
+    if h == 0 { 1 } else { h }
+}
+
+/// Before a frame (shell.blood `prepare`): every unfolded message whose document is here has
+/// its fact, read from what it holds now. A message is read once: again only when its stamp
+/// changes (its text or its HTML arrived, the subject changed, an earlier message joined the
+/// conversation). A folded message costs nothing, and at most `RICH_OPEN_MAX` are unfolded.
+/// True when a fact was read, so the frame is drawn again.
+pub fn glance_sync(mut s: Shell) -> bool {
+    if !s.reader.open { return false }
+    let n = s.reader.messages.len()
+    if n == 0 { return false }
+    let title = s.reader.title.hash()
+    let changed = false
+    for i in 0..n {
+        if !s.reader.messages[i].open || !s.reader.messages[i].doc_ready { continue }
+        if s.reader.messages[i].state != TextState.Here { continue }
+        // The subject is the first message's, and a later one's from the same sender.
+        let owns = i == 0 || std.text.eq_ignore_ascii_case(s.reader.messages[i].from_address, s.reader.messages[0].from_address)
+        let stamp = glance_stamp(s.reader.messages[i], title, owns)
+        if s.reader.messages[i].glance.read == stamp { continue }
+        let fact = glance_read(s.reader.title, owns, s.reader.messages[i])
+        fact.read = stamp
+        s.reader.messages[i].glance = move fact
+        changed = true
+    }
+    changed
+}
+
+/// A conversation read again (wire.blood `wire_reader`): `old` is `msg` as the reader held it,
+/// and its fact moves over with its document. `glance_sync` reads it again only if what it
+/// was read from changed.
+pub fn glance_keep(mut msg: Message, mut old: Message) {
+    std.mem.swap(mut msg.glance, mut old.glance)
+}

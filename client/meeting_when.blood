@@ -1,0 +1,386 @@
+/// When a meeting or an agenda row is, in plain English words: the reader's invitation line
+/// (on the person's clock, with the organizer's beside it when it differs, or as written for
+/// dates and floating times), spoken time-zone names, and the agenda's day headings, times,
+/// midnight anchors and window labels. Pure functions over `MeetTime`, `AgendaItem` and `Clock`.
+namespace crypt
+
+/// Howard Hinnant's `days_from_civil`, the inverse of `txt_civil_from_days`.
+fn meet_wh_days_from_civil(year: i64, month: u64, day: u64) -> i64 {
+    let m = month.to_i64()
+    let d = day.to_i64()
+    let y = if m <= 2 { year - 1 } else { year }
+    let era = txt_div_euclid(y, 400)
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+/// One ASCII digit at `at`, when `at` is inside `s`.
+fn meet_wh_digit(s: str, at: u64) -> Option<u64> {
+    if at >= s.len() { return .None }
+    let b = s.byte(at)
+    if b < '0' || b > '9' { return .None }
+    let d: u8 = b - '0'
+    .Some(d.to_u64())
+}
+
+/// Two ASCII digits at `at`.
+fn meet_wh_two(s: str, at: u64) -> Option<u64> {
+    let .Some(a) = meet_wh_digit(s, at) else { return .None }
+    let .Some(b) = meet_wh_digit(s, at + 1) else { return .None }
+    .Some(a * 10 + b)
+}
+
+/// Four ASCII digits at `at`.
+fn meet_wh_four(s: str, at: u64) -> Option<u64> {
+    let .Some(a) = meet_wh_two(s, at) else { return .None }
+    let .Some(b) = meet_wh_two(s, at + 2) else { return .None }
+    .Some(a * 100 + b)
+}
+
+/// Strictly parses `"YYYY-MM-DD"`, `"YYYY-MM-DDTHH:MM"` (`":SS"` may follow) or `"YYYY-MM-DD HH:MM"`
+/// into `(days_since_epoch, minutes_of_day)`.
+fn meet_wh_wall(s: str) -> Option<(i64, u64)> {
+    let n = s.len()
+    if n != 10 && n != 16 && n != 19 { return .None }
+    if s.byte(4) != '-' || s.byte(7) != '-' { return .None }
+    let .Some(y) = meet_wh_four(s, 0) else { return .None }
+    let .Some(m) = meet_wh_two(s, 5) else { return .None }
+    let .Some(d) = meet_wh_two(s, 8) else { return .None }
+    if y < 1 || y > 9999 || m < 1 || m > 12 || d < 1 || d > 31 { return .None }
+    let days = meet_wh_days_from_civil(y.to_i64(), m, d)
+    let midnight: u64 = 0
+    if n == 10 { return .Some((days, midnight)) }
+    let sep = s.byte(10)
+    if n == 16 && sep != 'T' && sep != ' ' { return .None }
+    if n == 19 && sep != 'T' { return .None }
+    if s.byte(13) != ':' { return .None }
+    let .Some(hr) = meet_wh_two(s, 11) else { return .None }
+    let .Some(mi) = meet_wh_two(s, 14) else { return .None }
+    if hr > 23 || mi > 59 { return .None }
+    if n == 19 {
+        if s.byte(16) != ':' { return .None }
+        let .Some(sc) = meet_wh_two(s, 17) else { return .None }
+        if sc > 59 { return .None }
+    }
+    .Some((days, hr * 60 + mi))
+}
+
+/// Reads an instant at `offset_s` into `(days_since_epoch, minutes_of_day)`.
+fn meet_wh_civil_wall(ms: i64, offset_s: i64) -> (i64, u64) {
+    let cv = txt_civil(ms, offset_s)
+    (cv.days, cv.hour * 60 + cv.minute)
+}
+
+/// Total minutes since 1970-01-01 00:00 for a bounded `(days, mins)` reading.
+fn meet_wh_total_mins(days: i64, mins: u64) -> i64 {
+    days * 1440 + mins.to_i64()
+}
+
+/// Whether `end_ms` is at or after `start_ms` and at most `span_ms` later, without overflow.
+fn meet_wh_within_ms(start_ms: i64, end_ms: i64, span_ms: i64) -> bool {
+    if end_ms < start_ms || span_ms < 0 { return false }
+    if start_ms < 0 && end_ms >= 0 {
+        if start_ms < -span_ms || end_ms > span_ms { return false }
+    }
+    end_ms - start_ms <= span_ms
+}
+
+/// Long day words (`"Thursday 3 December"`, with the year when outside `now_year`).
+fn meet_wh_day_words(days: i64, now_year: i64) -> str {
+    let (year, month, day) = txt_civil_from_days(days)
+    let wd = txt_weekday_long(txt_rem_euclid(days + 3, 7).to_u64())
+    let mon = txt_month_long(month)
+    if year == now_year {
+        "${wd} ${day} ${mon}"
+    } else {
+        "${wd} ${day} ${mon} ${year}"
+    }
+}
+
+/// Short day words (`"Fri 20 Dec"`, with the year when outside `now_year`).
+fn meet_wh_short_day(days: i64, now_year: i64) -> str {
+    let (year, month, day) = txt_civil_from_days(days)
+    let wd = txt_weekday_short(txt_rem_euclid(days + 3, 7).to_u64())
+    let mon = txt_month_short(month)
+    if year == now_year {
+        "${wd} ${day} ${mon}"
+    } else {
+        "${wd} ${day} ${mon} ${year}"
+    }
+}
+
+/// Day and short month (`"17 Dec"`, with the year when outside `now_year`).
+fn meet_wh_day_month_year(days: i64, now_year: i64) -> str {
+    let (year, month, day) = txt_civil_from_days(days)
+    let mon = txt_month_short(month)
+    if year == now_year {
+        "${day} ${mon}"
+    } else {
+        "${day} ${mon} ${year}"
+    }
+}
+
+/// Formats minutes of the day (`0..1440`) on a 12- or 24-hour clock.
+fn meet_wh_time(mins: u64, hour12: bool) -> str {
+    txt_fmt_time(mins / 60, mins % 60, hour12)
+}
+
+/// Formats a timed start and optional end on one day or across two days.
+fn meet_wh_timed_words(s_days: i64, s_mins: u64, has_end: bool, e_days: i64, e_mins: u64, now_year: i64, hour12: bool) -> str {
+    let day_s = meet_wh_day_words(s_days, now_year)
+    let time_s = meet_wh_time(s_mins, hour12)
+    if !has_end {
+        return "${day_s}, ${time_s}"
+    }
+    let time_e = meet_wh_time(e_mins, hour12)
+    if e_days == s_days {
+        return "${day_s}, ${time_s}–${time_e}"
+    }
+    let day_e = meet_wh_day_words(e_days, now_year)
+    "${day_s}, ${time_s} – ${day_e}, ${time_e}"
+}
+
+/// Cuts `s` to at most `max_bytes` bytes on a UTF-8 scalar boundary.
+fn meet_wh_cut_utf8(s: str, max_bytes: u64) -> str {
+    let n = s.len()
+    if n <= max_bytes { return s.clone() }
+    if max_bytes == 0 { return "" }
+    let end = max_bytes
+    while end > 0 && ui.utf8_is_cont(s.byte(end)) {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+/// A time zone as people say it (`"America/Los_Angeles"` -> `"Los Angeles"`), at most 48 bytes.
+pub fn meet_zone_words(zone: str) -> str {
+    let z = std.text.trim(zone)
+    let n = z.len()
+    if n == 0 { return "" }
+    let has_slash = false
+    let last_slash: u64 = 0
+    let has_space = false
+    for i in 0..n {
+        let b = z.byte(i)
+        if b == '/' {
+            has_slash = true
+            last_slash = i
+        } else if std.text.is_ascii_space(b) {
+            has_space = true
+        }
+    }
+    if has_slash && !has_space && last_slash + 1 < n {
+        let from = last_slash + 1
+        let city = z[from..n].clone()
+        let cut = meet_wh_cut_utf8(city, 48)
+        let out = std.bytes.Bytes.with_capacity(cut.len())
+        for i in 0..cut.len() {
+            let b = cut.byte(i)
+            out.push_byte(if b == '_' { ' ' } else { b })
+        }
+        return out.to_str() ?? ""
+    }
+    meet_wh_cut_utf8(z, 48)
+}
+
+/// Says when an invitation is, on the person's own clock (with the organizer's when it reads
+/// differently), or on the written clock for whole days and floating times.
+pub fn meet_when_words(start: MeetTime, end: MeetTime, all_day: bool, c: Clock, z: Vec<ZoneStep>) -> str {
+    if !start.known { return "" }
+    let now_year = txt_civil(txt_clamp_now_ms(c.now_ms), c.offset_s).year
+    let year_mins: i64 = 527040
+    let year_ms: i64 = 31622400000
+
+    if start.date_only || all_day || start.floating {
+        let (s_days, s_mins) = match meet_wh_wall(start.wall) {
+            .Some(p) => p
+            .None => {
+                if start.utc_ms == 0 { return "" }
+                meet_wh_civil_wall(start.utc_ms, 0)
+            }
+        }
+        let s_tot = meet_wh_total_mins(s_days, s_mins)
+        let has_e = false
+        let e_days: i64 = 0
+        let e_mins: u64 = 0
+        if end.known {
+            if meet_wh_wall(end.wall) is .Some(ep) {
+                let (ed, em) = ep
+                if meet_wh_total_mins(ed, em) - s_tot <= year_mins {
+                    has_e = true
+                    e_days = ed
+                    e_mins = em
+                }
+            }
+        }
+        if start.date_only || all_day {
+            let day_s = meet_wh_day_words(s_days, now_year)
+            if has_e {
+                let last_day = e_days - 1
+                if last_day > s_days {
+                    let day_last = meet_wh_day_words(last_day, now_year)
+                    return "${day_s} – ${day_last}, all day"
+                }
+            }
+            return "${day_s}, all day"
+        }
+        let valid_e = has_e && meet_wh_total_mins(e_days, e_mins) >= s_tot
+        return meet_wh_timed_words(s_days, s_mins, valid_e, e_days, e_mins, now_year, c.hour12)
+    }
+
+    let (ls_days, ls_mins) = match meet_wh_wall(start.local) {
+        .Some(p) => p
+        .None => meet_wh_civil_wall(start.utc_ms, zone_offset(c, z, start.utc_ms))
+    }
+    let has_le = false
+    let le_days: i64 = 0
+    let le_mins: u64 = 0
+    if end.known && meet_wh_within_ms(start.utc_ms, end.utc_ms, year_ms) {
+        let (ed, em) = match meet_wh_wall(end.local) {
+            .Some(p) => p
+            .None => meet_wh_civil_wall(end.utc_ms, zone_offset(c, z, end.utc_ms))
+        }
+        has_le = true
+        le_days = ed
+        le_mins = em
+    }
+    let local_words = meet_wh_timed_words(ls_days, ls_mins, has_le, le_days, le_mins, now_year, c.hour12)
+
+    if start.zone.len() > 0 {
+        let zw = meet_zone_words(start.zone)
+        if zw.len() > 0 {
+            if meet_wh_wall(start.wall) is .Some(wp) {
+                let (w_days, w_mins) = wp
+                if w_days != ls_days || w_mins != ls_mins {
+                    let w_tot = meet_wh_total_mins(w_days, w_mins)
+                    let time_w = meet_wh_time(w_mins, c.hour12)
+                    let has_ew = false
+                    let ew_mins: u64 = 0
+                    if end.known {
+                        if meet_wh_wall(end.wall) is .Some(ewp) {
+                            let (ewd, ewm) = ewp
+                            let ew_tot = meet_wh_total_mins(ewd, ewm)
+                            if ew_tot >= w_tot && ew_tot - w_tot <= year_mins && ewd == w_days {
+                                has_ew = true
+                                ew_mins = ewm
+                            }
+                        }
+                    }
+                    let hours = if has_ew {
+                        let time_ew = meet_wh_time(ew_mins, c.hour12)
+                        "${time_w}–${time_ew}"
+                    } else {
+                        time_w
+                    }
+                    let that = if w_days != ls_days {
+                        let day_w = meet_wh_day_words(w_days, now_year)
+                        "${day_w}, ${hours}"
+                    } else {
+                        hours
+                    }
+                    return "${local_words} (${that} in ${zw})"
+                }
+            }
+        }
+    }
+    local_words
+}
+
+/// The day number an agenda row belongs under inside the window starting at `from_ms`.
+fn meet_wh_item_day(item: AgendaItem, c: Clock, z: Vec<ZoneStep>, from_ms: i64) -> i64 {
+    let first_day = txt_civil(from_ms, zone_offset(c, z, from_ms)).days
+    if item.all_day && item.dated {
+        let d = txt_div_euclid(txt_clamp_ms(item.date_ms), MEET_DAY_MS)
+        return if d < first_day { first_day } else { d }
+    }
+    let at_ms = if item.start_ms > from_ms { item.start_ms } else { from_ms }
+    txt_civil(at_ms, zone_offset(c, z, at_ms)).days
+}
+
+/// The day heading for an agenda row (`"Overdue"`, `"Today"`, `"Tomorrow"` or `"Fri 20 Dec"`).
+pub fn meet_agenda_day(item: AgendaItem, c: Clock, z: Vec<ZoneStep>, from_ms: i64) -> str {
+    if item.kind == AgendaKind.Task && item.start_ms < from_ms { return "Overdue" }
+    let now = txt_civil(txt_clamp_now_ms(c.now_ms), c.offset_s)
+    let day = meet_wh_item_day(item, c, z, from_ms)
+    if day == now.days { return "Today" }
+    if day == now.days + 1 { return "Tomorrow" }
+    meet_wh_short_day(day, now.year)
+}
+
+/// The time column's words for an agenda row (`"Task"`, `"Due 12 Dec"`, `"All day"`, `"14:00–15:00"`…).
+pub fn meet_agenda_time(item: AgendaItem, c: Clock, z: Vec<ZoneStep>, from_ms: i64) -> str {
+    if item.kind == AgendaKind.Task {
+        if item.start_ms < from_ms {
+            let cv = if item.dated {
+                txt_civil(item.date_ms, 0)
+            } else {
+                txt_civil(item.start_ms, zone_offset(c, z, item.start_ms))
+            }
+            let mon = txt_month_short(cv.month)
+            return "Due ${cv.day} ${mon}"
+        }
+        return "Task"
+    }
+
+    let now = txt_civil(txt_clamp_now_ms(c.now_ms), c.offset_s)
+    if item.all_day {
+        if item.dated && item.date_ends {
+            let item_day = meet_wh_item_day(item, c, z, from_ms)
+            let last_day = txt_div_euclid(txt_clamp_ms(item.date_end_ms), MEET_DAY_MS) - 1
+            if last_day > item_day {
+                let end_words = meet_wh_short_day(last_day, now.year)
+                return "All day to ${end_words}"
+            }
+        }
+        return "All day"
+    }
+
+    if item.start_ms < from_ms {
+        if item.ends && item.end_ms > item.start_ms {
+            let first_day = txt_civil(from_ms, zone_offset(c, z, from_ms)).days
+            let end_cv = txt_civil(item.end_ms, zone_offset(c, z, item.end_ms))
+            if end_cv.days == first_day {
+                let end_time = txt_fmt_time(end_cv.hour, end_cv.minute, c.hour12)
+                return "Ongoing until ${end_time}"
+            }
+            let end_day = meet_wh_short_day(end_cv.days, now.year)
+            return "Ongoing until ${end_day}"
+        }
+        return "Ongoing"
+    }
+
+    let start_cv = txt_civil(item.start_ms, zone_offset(c, z, item.start_ms))
+    let start_time = txt_fmt_time(start_cv.hour, start_cv.minute, c.hour12)
+    if item.ends && item.end_ms > item.start_ms {
+        let end_cv = txt_civil(item.end_ms, zone_offset(c, z, item.end_ms))
+        if end_cv.days == start_cv.days {
+            let end_time = txt_fmt_time(end_cv.hour, end_cv.minute, c.hour12)
+            return "${start_time}–${end_time}"
+        }
+        let end_day = meet_wh_short_day(end_cv.days, now.year)
+        return "${start_time} to ${end_day}"
+    }
+    start_time
+}
+
+/// The UTC instant in milliseconds of local midnight `days` days after today's (clamped to `-4000..4000`).
+pub fn meet_day_start(c: Clock, z: Vec<ZoneStep>, days: i64) -> i64 {
+    let delta = if days < -4000 { -4000 } else if days > 4000 { 4000 } else { days }
+    let now = txt_civil(txt_clamp_now_ms(c.now_ms), c.offset_s)
+    let target_day = now.days + delta
+    zone_instant(c, z, target_day, 0, 0)
+}
+
+/// The window as its first and last local days (`"17 Dec – 30 Dec"`, with years outside this year).
+pub fn meet_range_words(from_ms: i64, days: i64, c: Clock, z: Vec<ZoneStep>) -> str {
+    let span = if days < 1 { 1 } else if days > 400 { 400 } else { days }
+    let now = txt_civil(txt_clamp_now_ms(c.now_ms), c.offset_s)
+    let base = txt_clamp_ms(from_ms)
+    let first_day = zone_day(c, z, base)
+    let last_day = first_day + span - 1
+    let first = meet_wh_day_month_year(first_day, now.year)
+    let last = meet_wh_day_month_year(last_day, now.year)
+    "${first} – ${last}"
+}

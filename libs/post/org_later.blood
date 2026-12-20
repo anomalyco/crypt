@@ -1,0 +1,425 @@
+/// Later: snoozes ("remind me") and follow-ups ("remind me if no reply"), and the tick that
+/// brings a conversation back to the inbox when its time comes, however long the app was shut.
+namespace post
+
+/// Snoozes the conversation until `until_ms` (UTC ms, after `now_ms`): its messages in the
+/// inbox move to the account's `ORG_SNOOZE_LABEL` label (`org_label_ensure`, then
+/// `org_submit(.., "@inboxes", .Move(label), ..)`) and its `org_snoozes` row says 'away' with
+/// that op. Answers the move's op; None when nothing moved (then no row is kept). A
+/// conversation that is not in its inbox is Stale; an unknown one, or a time not ahead, Invalid.
+/// Bumps as its store actions do: the caller settles the revision.
+pub fn org_snooze_set(mut db: sqlite.Db, account: str, thread: str, until_ms: i64, now_ms: u64) -> Option<i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if until_ms <= 0 || until_ms.to_u64() <= now_ms { fail invalid() }
+    if !account_exists(mut db, account)? || !thread_exists(mut db, account, thread)? { fail invalid() }
+    if !org_in_inbox(mut db, account, thread)? { fail stale() }
+    let label: str = org_label_ensure(mut db, account, ORG_SNOOZE_LABEL, now_ms)?
+    let .Some(op) = org_submit(mut db, account, thread, "@inboxes", .Move(label.clone()), now_ms)? else { return .None }
+    exec(mut db, "INSERT OR REPLACE INTO org_snoozes (account, thread, until_ms, at_ms, label, state, returned_ms, op)
+        VALUES (?1, ?2, ?3, ?4, ?5, 'away', NULL, ?6)",
+        [.Text(account.clone()), .Text(thread.clone()), .Int(until_ms), .UInt(now_ms), .Text(label), .Int(op)])?
+    .Some(op)
+}
+
+/// The inbox was restored elsewhere, the person cancelled, or there was nothing live to return.
+priv fn org_lt_forget(mut db: sqlite.Db, account: str, thread: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "DELETE FROM org_snoozes WHERE account = ?1 AND thread = ?2 AND state = 'away'",
+        [.Text(account.clone()), .Text(thread.clone())])?
+}
+
+/// Returns true only for a due reminder that brought mail back. A new reply in the inbox
+/// ends the snooze without bringing its older siblings along or changing their read flags.
+priv fn org_lt_bring(mut db: sqlite.Db, account: str, thread: str, label: str, due: bool, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let back: bool = org_in_inbox(mut db, account, thread)?
+    let waiting: bool = org_in_box(mut db, label, account, thread)?
+    let rights = transfer_rights(mut db, account)?
+    let returning: Option<i64> = .None
+    // A reminder can end before the chosen mailbox has been flushed. Cancel
+    // the original unclaimed move when it is still exactly reversible.
+    if !back && waiting && rights.remote {
+        let queued = find_int(mut db, "SELECT s.op FROM org_snoozes s
+            WHERE s.account=?1 AND s.thread=?2 AND s.state='away'
+              AND EXISTS (SELECT 1 FROM intents WHERE op=s.op)
+              AND NOT EXISTS (SELECT 1 FROM intents WHERE op=s.op AND state<>'queued')",
+            [.Text(account.clone()), .Text(thread.clone())])?
+        if queued is .Some(id) {
+            org_mark(mut db, "org_unflushed")?
+            if org_undo_op(mut db, id, now_ms)? && !org_in_box(mut db, label, account, thread)? {
+                org_keep(mut db, "org_unflushed")?
+                waiting = false
+            } else { org_back(mut db, "org_unflushed")? }
+        }
+    }
+    if !back && !org_in_inbox(mut db, account, thread)? {
+        // If the label disappeared, the live scope still excludes Trash and Spam.
+        let scope: str = if waiting { label.clone() } else { "@live" }
+        returning = org_submit(mut db, account, thread, scope,
+            .Label { mailbox: mailbox_id(account, "inbox"), on: true }, now_ms)?
+        if returning is .None && !org_in_inbox(mut db, account, thread)? {
+            org_lt_forget(mut db, account, thread)?
+            return false
+        }
+    }
+    // A folder move already gave up its source. Only a label account
+    // needs a second edit. Do not give up its last label if Gmail denies
+    // the corresponding add-to-Inbox on that same copy.
+    if waiting && !rights.imap {
+        let remove = org_submit(mut db, account, thread, label, .Label { mailbox: label.clone(), on: false }, now_ms)?
+        if rights.remote && returning is .Some(add_op) && remove is .Some(drop_op) {
+            exec(mut db, "UPDATE intents AS drop_label SET inverse = (
+                SELECT add_label.id FROM intents add_label WHERE add_label.op=?1
+                    AND add_label.cid=drop_label.cid AND add_label.rid=drop_label.rid AND add_label.verb='inbox')
+                WHERE drop_label.op=?2 AND drop_label.verb='archive' AND drop_label.state='queued'",
+                [.Int(add_op), .Int(drop_op)])?
+        }
+    }
+    if back || !due {
+        org_lt_forget(mut db, account, thread)?
+        return false
+    }
+    let _ = org_submit(mut db, account, thread, "@inboxes", .Read(false), now_ms)?
+    exec(mut db, "UPDATE org_snoozes SET state = 'returned', returned_ms = ?3
+        WHERE account = ?1 AND thread = ?2 AND state = 'away'", [.Text(account.clone()), .Text(thread.clone()), .UInt(now_ms)])?
+    org_lift(mut db, account, thread)?
+    true
+}
+
+/// Ends a snooze now, before its time: the conversation's messages waiting in the label come
+/// back to the inbox, as read as they were, and the row goes. False when it is not snoozed
+/// (no 'away' row): nothing changes. Bumps as its store actions do.
+pub fn org_snooze_end(mut db: sqlite.Db, account: str, thread: str, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let row: Option<str> = find_text(mut db, "SELECT label FROM org_snoozes WHERE account = ?1 AND thread = ?2 AND state = 'away'",
+        [.Text(account.clone()), .Text(thread.clone())])?
+    let .Some(label) = row else { return false }
+    let _ = org_lt_bring(mut db, account, thread, label, false, now_ms)?
+    true
+}
+
+/// The mail op `op` was just taken back by the store's undo: the snooze that op began ('away',
+/// same `op`) is forgotten, since its conversation is back where it was.
+pub fn org_snooze_undone(mut db: sqlite.Db, op: i64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "DELETE FROM org_snoozes WHERE op = ?1 AND state = 'away'", [.Int(op)])?
+}
+
+/// `Command::Snooze { key: Key, until_ms: i64 }`: `org_snooze_set`; answers `{"Action": op}`
+/// or `"NoChange"`. One revision step. Asked again of a conversation that is away, it moves
+/// the time alone and answers the op that put it away (the same time again: `"NoChange"`).
+pub fn org_snooze(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let before: u64 = revision(mut db)?
+    let key: Key = want_key(args, "key")?
+    let until_ms: i64 = want_int(args, "until_ms")?
+    // Asking again while it is still away changes only the time. Keep the original move's
+    // undo: moving out and back just to retime it would create two spurious mail actions.
+    let op: Option<i64> = find_int(mut db, "SELECT z.op FROM org_snoozes z
+        JOIN slots s ON s.mailbox = z.label AND s.account = z.account AND s.thread = z.thread
+        WHERE z.account = ?1 AND z.thread = ?2 AND z.state = 'away'
+            AND NOT EXISTS (SELECT 1 FROM slots i WHERE i.mailbox = ?3 AND i.account = ?1 AND i.thread = ?2)",
+        [.Text(key.account.clone()), .Text(key.id.clone()), .Text(mailbox_id(key.account, "inbox"))])?
+    let retime: bool = !(op is .None)
+    if retime {
+        if until_ms <= 0 || until_ms.to_u64() <= now_ms { fail invalid() }
+        exec(mut db, "UPDATE org_snoozes SET until_ms = ?3, at_ms = ?4
+            WHERE account = ?1 AND thread = ?2 AND state = 'away' AND until_ms <> ?3",
+            [.Text(key.account.clone()), .Text(key.id.clone()), .Int(until_ms), .UInt(now_ms)])?
+        if db.changes() == 0 {
+            out.text("NoChange")
+            return
+        }
+    } else {
+        op = org_snooze_set(mut db, key.account, key.id, until_ms, now_ms)?
+    }
+    let _ = org_settle(mut db, before, retime)?
+    if op is .Some(id) {
+        out.obj()
+        out.field_int("Action", id)
+        out.end_obj()
+    } else {
+        out.text("NoChange")
+    }
+}
+
+/// `Command::Unsnooze(Key)`: `org_snooze_end`; answers `"Configured"`, Stale when the
+/// conversation is not snoozed. One revision step.
+pub fn org_unsnooze(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let before: u64 = revision(mut db)?
+    let key: Key = as_key(args)?
+    if !org_snooze_end(mut db, key.account, key.id, now_ms)? { fail stale() }
+    let _ = org_settle(mut db, before, false)?
+    out.text("Configured")
+}
+
+/// Both Later lists take either one account id or null for all accounts.
+priv fn org_lt_account(args: std.json.Value) -> sqlite.Value fails { Fault } {
+    if is_null(args) { return .Null }
+    .Text(as_text(args)?)
+}
+
+/// `Command::Snoozes(Option<String>)`: the conversations away now (one account's, or all),
+/// soonest back first: `{"Snoozes": [{"a", "conversation", "until_ms", "at_ms", "label",
+/// "state", "returned_ms"}, ...]}`.
+pub fn org_snoozes(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let _ = now_ms
+    let account: sqlite.Value = org_lt_account(args)?
+    let st = db.prepare("SELECT z.account, z.thread, z.until_ms, z.at_ms, z.label FROM org_snoozes z
+        WHERE z.state = 'away' AND (?1 IS NULL OR z.account = ?1)
+            AND NOT EXISTS (SELECT 1 FROM slots s WHERE s.mailbox = z.account || ':inbox'
+                AND s.account = z.account AND s.thread = z.thread)
+        ORDER BY z.until_ms, z.account, z.thread")?
+    defer { let _ = try st.close() }
+    bind(mut st, [account])?
+    out.obj()
+    out.key("Snoozes")
+    out.list()
+    while st.step()? {
+        out.obj()
+        out.field_text("a", st.text(0)?)
+        out.field_text("conversation", st.text(1)?)
+        out.field_int("until_ms", st.int(2)?)
+        out.field_int("at_ms", st.int(3)?)
+        out.field_text("label", st.text(4)?)
+        out.field_text("state", "away")
+        out.field_null("returned_ms")
+        out.end_obj()
+    }
+    out.end_list()
+    out.end_obj()
+}
+
+/// A due follow-up with no live mail has nothing to bring back. Otherwise include all its
+/// live messages, even if a few are already in the inbox. Never displace an active snooze.
+priv fn org_lt_follow_return(mut db: sqlite.Db, account: str, thread: str, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !org_in_box(mut db, mailbox_id(account, "all"), account, thread)? {
+        org_lt_drop_follow(mut db, account, thread)?
+        return false
+    }
+    let _ = org_submit(mut db, account, thread, "@live", .Label { mailbox: mailbox_id(account, "inbox"), on: true }, now_ms)?
+    let _ = org_submit(mut db, account, thread, "@inboxes", .Read(false), now_ms)?
+    exec(mut db, "UPDATE org_followups SET state = 'returned', returned_ms = ?3
+        WHERE account = ?1 AND thread = ?2 AND state = 'waiting'",
+        [.Text(account.clone()), .Text(thread.clone()), .UInt(now_ms)])?
+    exec(mut db, "INSERT OR REPLACE INTO org_snoozes (account, thread, until_ms, at_ms, label, state, returned_ms, op)
+        SELECT ?1, ?2, ?3, ?3, '', 'returned', ?3, NULL
+        WHERE NOT EXISTS (SELECT 1 FROM org_snoozes WHERE account = ?1 AND thread = ?2 AND state = 'away')",
+        [.Text(account.clone()), .Text(thread.clone()), .UInt(now_ms)])?
+    org_lift(mut db, account, thread)?
+    true
+}
+
+/// A label names a snooze (already back, or due); no label means a due follow-up. A refusal
+/// rolls back just this conversation, including any earlier actions on its messages.
+priv fn org_lt_step(mut db: sqlite.Db, account: str, thread: str, label: Option<str>, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    org_mark(mut db, "org_lt_step")?
+    let returned: bool = false
+    let refused: bool = try {
+        returned = match label {
+            .Some(id) => org_lt_bring(mut db, account, thread, id, true, now_ms)?,
+            .None => org_lt_follow_return(mut db, account, thread, now_ms)?,
+        }
+        false
+    } catch {
+        Fault { .. } => true,
+        _ => ?,
+    }
+    if refused {
+        org_back(mut db, "org_lt_step")?
+        return false
+    }
+    org_keep(mut db, "org_lt_step")?
+    returned
+}
+
+priv struct org_LtSnooze {
+    account: str
+    thread: str
+    label: str
+}
+
+/// What is due at `now_ms`, done: every snooze whose time has come is back in its inbox,
+/// unread and at the top; every follow-up whose time has come with no reply likewise; a
+/// snooze or follow-up that ended by itself is forgotten. Answers how many conversations came
+/// back. Never fails on one conversation's refusal: that one waits for the next tick.
+/// Bumps as its store actions do: the caller settles the revision.
+pub fn org_later_tick(mut db: sqlite.Db, now_ms: u64) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let n: u64 = 0
+    let snoozes: Vec<org_LtSnooze> = []
+    {
+        // Take one snapshot before changing any slots. End those already back first.
+        let st = db.prepare("SELECT z.account, z.thread, z.label FROM org_snoozes z
+            LEFT JOIN slots s ON s.mailbox = z.account || ':inbox' AND s.account = z.account AND s.thread = z.thread
+            WHERE z.state = 'away' AND (s.thread IS NOT NULL OR z.until_ms <= ?1)
+            ORDER BY s.thread IS NULL, z.until_ms, z.account, z.thread")?
+        defer { let _ = try st.close() }
+        st.bind_u64(1, now_ms)?
+        while st.step()? {
+            snoozes.push(org_LtSnooze { account: st.text(0)?, thread: st.text(1)?, label: st.text(2)? })
+        }
+    }
+    for z in snoozes {
+        if org_lt_step(mut db, z.account, z.thread, .Some(z.label.clone()), now_ms)? { n += 1 }
+    }
+
+    // Replies end waiting and returned reminders alike, including replies received while
+    // this store was closed. Keep an unanswered return for the reader for thirty days.
+    exec(mut db, "DELETE FROM org_followups WHERE (state = 'returned' AND returned_ms < ?1 - ?2)
+        OR EXISTS (SELECT 1 FROM messages m WHERE m.account = org_followups.account AND m.thread = org_followups.thread
+            AND m.from_me = 0 AND m.date > org_followups.after_ms)", [.UInt(now_ms), .Int(ORG_DAY_MS * 30)])?
+    let waiting: Vec<Key> = []
+    {
+        let st = db.prepare("SELECT account, thread FROM org_followups WHERE state = 'waiting' AND until_ms <= ?1
+            ORDER BY until_ms, account, thread")?
+        defer { let _ = try st.close() }
+        st.bind_u64(1, now_ms)?
+        while st.step()? {
+            waiting.push(Key { account: st.text(0)?, id: st.text(1)? })
+        }
+    }
+    for key in waiting {
+        if org_lt_step(mut db, key.account, key.id, .None, now_ms)? { n += 1 }
+    }
+    // What is still due now was refused just now: it is looked at again a minute from this
+    // look (`org_later_next`), so a conversation that cannot come back never spins the timer.
+    let stuck: bool = has_row(mut db, "SELECT 1 FROM org_snoozes WHERE state = 'away' AND until_ms <= ?1
+        UNION ALL SELECT 1 FROM org_followups WHERE state = 'waiting' AND until_ms <= ?1 LIMIT 1", [.UInt(now_ms)])?
+    org_lt_looked(mut db, if stuck { now_ms.to_i64() } else { 0 })?
+    n
+}
+
+/// Keeps when the tick last left something due behind (`meta.k = 'org_looked'`; 0: nothing
+/// was left). Written only when it changes, so a tick with nothing to do writes nothing.
+priv fn org_lt_looked(mut db: sqlite.Db, at: i64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if get_int(mut db, "SELECT n FROM meta WHERE k = 'org_looked'", [])? == at { return }
+    exec(mut db, "INSERT INTO meta (k, n) VALUES ('org_looked', ?1) ON CONFLICT (k) DO UPDATE SET n = excluded.n", [.Int(at)])?
+}
+
+/// `Command::LaterNow`: `org_later_tick` now; answers `{"Count": n}`. One revision step when
+/// anything came back or ended.
+pub fn org_later_now(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !is_null(args) { fail invalid() }
+    let before: u64 = revision(mut db)?
+    let n: u64 = org_later_tick(mut db, now_ms)?
+    let _ = org_settle(mut db, before, n > 0)?
+    out.obj()
+    out.field_uint("Count", n)
+    out.end_obj()
+}
+
+/// The next time `org_later_tick` has something to do (UTC ms; it may be in the past: do it
+/// now): the soonest 'away' snooze or 'waiting' follow-up. None when nothing waits. One the
+/// last tick could not bring back is due again a minute after that tick, or when something
+/// else comes due if that is sooner: never at once, whatever its own time.
+pub fn org_later_next(mut db: sqlite.Db) -> Option<i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let soonest: Option<i64> = find_int(mut db, "SELECT min(due) FROM (
+        SELECT min(until_ms) AS due FROM org_snoozes WHERE state = 'away'
+        UNION ALL SELECT min(until_ms) FROM org_followups WHERE state = 'waiting')", [])?
+    let .Some(at) = soonest else { return .None }
+    let looked: i64 = get_int(mut db, "SELECT n FROM meta WHERE k = 'org_looked'", [])?
+    if looked == 0 || at > looked { return .Some(at) }
+    let retry: i64 = looked + ORG_MINUTE_MS
+    let later: Option<i64> = find_int(mut db, "SELECT min(due) FROM (
+        SELECT min(until_ms) AS due FROM org_snoozes WHERE state = 'away' AND until_ms > ?1
+        UNION ALL SELECT min(until_ms) FROM org_followups WHERE state = 'waiting' AND until_ms > ?1)", [.Int(looked)])?
+    match later {
+        .Some(t) => .Some(std.num.min<i64>(t, retry)),
+        .None => .Some(retry),
+    }
+}
+
+/// The account's message `message` has just arrived: a follow-up on its conversation ends
+/// when it is someone else's reply; a snooze on its conversation ends when the message is in
+/// the inbox (the conversation is back there by itself). Never fails on a refusal.
+pub fn org_later_arrived(mut db: sqlite.Db, account: str, message: str, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let thread: str = ""
+    let reply: bool = false
+    let label: Option<str> = .None
+    {
+        // One indexed lookup per arriving message. Read no bodies or other messages.
+        let st = db.prepare("SELECT m.thread, f.account IS NOT NULL, z.label FROM messages m
+            LEFT JOIN org_followups f ON f.account = m.account AND f.thread = m.thread
+                AND m.from_me = 0 AND m.date > f.after_ms
+            LEFT JOIN org_snoozes z ON z.account = m.account AND z.thread = m.thread AND z.state = 'away'
+            WHERE m.account = ?1 AND m.id = ?2 AND (f.account IS NOT NULL OR z.account IS NOT NULL)")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, account)?
+        st.bind_text(2, message)?
+        if !st.step()? { return }
+        thread = st.text(0)?
+        reply = st.int(1)? != 0
+        if !st.is_null(2)? { label = .Some(st.text(2)?) }
+    }
+    if reply { org_lt_drop_follow(mut db, account, thread)? }
+    if !(label is .None) && org_message_in_inbox(mut db, account, message)? {
+        let _ = org_lt_step(mut db, account, thread, label, now_ms)?
+    }
+}
+
+/// This local store has conversations to follow, but no sent-draft handoff.
+priv fn org_lt_target(v: std.json.Value) -> Key fails { Fault } {
+    let target: Variant = as_variant(v)?
+    if target.name != "Conversation" { fail invalid() }
+    as_key(target.value)?
+}
+
+priv fn org_lt_drop_follow(mut db: sqlite.Db, account: str, thread: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "DELETE FROM org_followups WHERE account = ?1 AND thread = ?2", [.Text(account.clone()), .Text(thread.clone())])?
+}
+
+/// `Command::FollowUp { target: FollowTarget, until_ms: i64 }`: remind me if no reply. The
+/// target is `{"Conversation": Key}` (a `{"Draft": ..}` target is Invalid here: nothing in
+/// this store sends). Answers `"Configured"`.
+pub fn org_follow_up(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let key: Key = org_lt_target(field(args, "target"))?
+    let until_ms: i64 = want_int(args, "until_ms")?
+    if until_ms <= ORG_MINUTE_MS || (until_ms - ORG_MINUTE_MS).to_u64() <= now_ms { fail invalid() }
+    if !thread_exists(mut db, key.account, key.id)? { fail invalid() }
+    // Use the same newest live message the list shows (including its rid tie-break).
+    let last: Option<i64> = find_int(mut db, "SELECT m.from_me FROM slots s JOIN messages m ON m.rid = s.newest
+        WHERE s.mailbox = ?1 AND s.account = ?2 AND s.thread = ?3",
+        [.Text(mailbox_id(key.account, "all")), .Text(key.account.clone()), .Text(key.id.clone())])?
+    let .Some(own) = last else { fail stale() }
+    if own == 0 { fail invalid() }
+    exec(mut db, "INSERT OR REPLACE INTO org_followups (account, thread, after_ms, until_ms, at_ms, state, returned_ms)
+        SELECT ?1, ?2, max(date), ?3, ?4, 'waiting', NULL FROM messages
+        WHERE account = ?1 AND thread = ?2 AND from_me = 1",
+        [.Text(key.account.clone()), .Text(key.id.clone()), .Int(until_ms), .UInt(now_ms)])?
+    out.text("Configured")
+}
+
+/// `Command::Unfollow(FollowTarget)`: the follow-up, waiting or returned, is forgotten.
+/// Answers `"Configured"` whether or not there was one.
+pub fn org_unfollow(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let _ = now_ms
+    let key: Key = org_lt_target(args)?
+    org_lt_drop_follow(mut db, key.account, key.id)?
+    out.text("Configured")
+}
+
+/// `Command::FollowUps(Option<String>)`: follow-ups waiting and returned (one account's, or
+/// all), soonest first: `{"FollowUps": [{"a", "conversation", "draft", "after_ms",
+/// "until_ms", "at_ms", "state", "returned_ms"}, ...]}`.
+pub fn org_follow_ups(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let _ = now_ms
+    let account: sqlite.Value = org_lt_account(args)?
+    let st = db.prepare("SELECT f.account, f.thread, f.after_ms, f.until_ms, f.at_ms, f.state, f.returned_ms
+        FROM org_followups f WHERE (?1 IS NULL OR f.account = ?1) AND f.state IN ('waiting', 'returned')
+            AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.account = f.account AND m.thread = f.thread
+                AND m.from_me = 0 AND m.date > f.after_ms)
+        ORDER BY f.until_ms, f.account, f.thread")?
+    defer { let _ = try st.close() }
+    bind(mut st, [account])?
+    out.obj()
+    out.key("FollowUps")
+    out.list()
+    while st.step()? {
+        out.obj()
+        out.field_text("a", st.text(0)?)
+        out.field_text("conversation", st.text(1)?)
+        out.field_null("draft")
+        out.field_int("after_ms", st.int(2)?)
+        out.field_int("until_ms", st.int(3)?)
+        out.field_int("at_ms", st.int(4)?)
+        out.field_text("state", st.text(5)?)
+        if st.is_null(6)? { out.field_null("returned_ms") } else { out.field_int("returned_ms", st.int(6)?) }
+        out.end_obj()
+    }
+    out.end_list()
+    out.end_obj()
+}

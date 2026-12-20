@@ -1,0 +1,165 @@
+/// Pure projection for `Probe`: turning what a provider just confirmed about one conversation's
+/// copies into the numbers of the wire's `Probed` and writing that answer as JSON.
+///
+/// The store never answers a probe from its own rows: this file only turns confirmed provider
+/// evidence into mailbox and flag counts, answering `None` whenever the evidence does not cover
+/// the conversation's members cleanly.
+namespace post
+
+/// One provider copy the provider just confirmed, as the projection reads it.
+@derive(Eq, Clone)
+pub struct EvidenceFact {
+    /// The message it is a copy of (`messages.rid`).
+    rid: i64
+    /// IMAP: the key of the place (mailbox) the copy lies in. Gmail: "".
+    place: str = ""
+    /// Gmail: every label ID the message carries now. IMAP: empty.
+    labels: Vec<str> = []
+    unread: bool = false
+    starred: bool = false
+}
+
+/// One registered place of the account (`places`): its key, its role word (inbox, sent, drafts,
+/// trash, junk, archive, custom) and the local mailbox its mail is filed in ("" for none).
+@derive(Eq, Clone)
+pub struct EvidencePlace {
+    key: str
+    role: str
+    mailbox: str = ""
+}
+
+/// How many of a conversation's messages the provider holds in one local mailbox.
+@derive(Eq, Clone)
+pub struct EvidenceBox {
+    mailbox: str
+    members: u64
+}
+
+/// The provider's view of one conversation: the numbers of the wire's `Probed`.
+@derive(Eq, Clone)
+pub struct EvidenceView {
+    boxes: Vec<EvidenceBox> = []
+    members: u64 = 0
+    unread: u64 = 0
+    starred: u64 = 0
+}
+
+/// The facts of one member, as indices into `facts`.
+priv struct ev_view_Member {
+    facts: Vec<u64>
+}
+
+/// Trash and Spam: where a copy hides nothing while another copy lies in a live mailbox.
+priv fn ev_view_disposable(role: str) -> bool {
+    role == "trash" || role == "junk"
+}
+
+/// Records one local mailbox for the current message: empty mailboxes (such as an archive place)
+/// have no local box, and a mailbox counts once per message however many copies or labels lead to it.
+priv fn ev_view_count_box(mailbox: str, mut seen_in_msg: Map<str, bool>, mut box_counts: Map<str, u64>, mut box_ids: Vec<str>) {
+    if mailbox.len() == 0 || seen_in_msg.contains(mailbox) { return }
+    seen_in_msg.insert(mailbox.clone(), true)
+    let prior: u64 = box_counts.lookup(mailbox) ?? 0
+    if prior == 0 { box_ids.push(mailbox.clone()) }
+    box_counts.insert(mailbox.clone(), prior + 1)
+}
+
+/// Computes the provider's view of one conversation from its `members` (the rid of each of its
+/// messages), the confirmed `facts` and the account's registered `places`, mirroring `restate`
+/// (`rs_COUNTED`): a message is unread or starred when a counted copy is, and lies in the
+/// mailboxes its counted copies' places (IMAP) or labels (Gmail) are filed in. None when the
+/// evidence does not cover the conversation exactly: no member or one named twice, a fact about a
+/// message that is not a member, a member with no fact, an IMAP fact that carries labels or lies
+/// in no registered place, or a place registered twice.
+pub fn evidence_view(members: Vec<i64>, facts: Vec<EvidenceFact>, places: Vec<EvidencePlace>) -> Option<EvidenceView> {
+    if members.len() == 0 { return .None }
+    let place_by_key: Map<str, u64> = Map.new()
+    for i in 0..places.len() {
+        if place_by_key.contains(places[i].key) { return .None }
+        place_by_key.insert(places[i].key.clone(), i)
+    }
+    let member_slot: Map<i64, u64> = Map.new()
+    let grouped: Vec<ev_view_Member> = []
+    for i in 0..members.len() {
+        let rid: i64 = members[i]
+        if member_slot.contains(rid) { return .None }
+        member_slot.insert(rid, i)
+        grouped.push(ev_view_Member { facts: [] })
+    }
+    for fi in 0..facts.len() {
+        let .Some(slot) = member_slot.lookup(facts[fi].rid) else { return .None }
+        if facts[fi].place.len() > 0 {
+            if facts[fi].labels.len() > 0 || !place_by_key.contains(facts[fi].place) { return .None }
+        }
+        grouped[slot].facts.push(fi)
+    }
+    for m in 0..grouped.len() {
+        if grouped[m].facts.len() == 0 { return .None }
+    }
+    let unread: u64 = 0
+    let starred: u64 = 0
+    let box_counts: Map<str, u64> = Map.new()
+    let box_ids: Vec<str> = []
+    for m in 0..grouped.len() {
+        let alive: bool = false
+        for k in 0..grouped[m].facts.len() {
+            let fi: u64 = grouped[m].facts[k]
+            if facts[fi].place.len() > 0 {
+                let .Some(pi) = place_by_key.lookup(facts[fi].place) else { return .None }
+                if !ev_view_disposable(places[pi].role) { alive = true }
+            }
+        }
+        let msg_unread: bool = false
+        let msg_starred: bool = false
+        let seen_in_msg: Map<str, bool> = Map.new()
+        for k in 0..grouped[m].facts.len() {
+            let fi: u64 = grouped[m].facts[k]
+            if facts[fi].place.len() > 0 {
+                let .Some(pi) = place_by_key.lookup(facts[fi].place) else { return .None }
+                // A Trash or Spam IMAP copy hides nothing while a live IMAP copy exists.
+                if alive && ev_view_disposable(places[pi].role) { continue }
+                if facts[fi].unread { msg_unread = true }
+                if facts[fi].starred { msg_starred = true }
+                ev_view_count_box(places[pi].mailbox, mut seen_in_msg, mut box_counts, mut box_ids)
+            } else {
+                if facts[fi].unread { msg_unread = true }
+                if facts[fi].starred { msg_starred = true }
+                for li in 0..facts[fi].labels.len() {
+                    if place_by_key.lookup(facts[fi].labels[li]) is .Some(pi) {
+                        ev_view_count_box(places[pi].mailbox, mut seen_in_msg, mut box_counts, mut box_ids)
+                    }
+                }
+            }
+        }
+        if msg_unread { unread += 1 }
+        if msg_starred { starred += 1 }
+    }
+    box_ids.sort()
+    let boxes: Vec<EvidenceBox> = []
+    for id in box_ids {
+        let count: u64 = box_counts.lookup(id) ?? 0
+        if count > 0 { boxes.push(EvidenceBox { mailbox: id.clone(), members: count }) }
+    }
+    .Some(EvidenceView { boxes, members: members.len(), unread, starred })
+}
+
+/// Writes `view` as the wire's `{"ok":{"Probed":{...}}}` JSON answer.
+pub fn evidence_text(view: EvidenceView) -> str {
+    let out: Out = Out.new()
+    out.obj()
+    out.key("ok")
+    out.obj()
+    out.key("Probed")
+    out.obj()
+    out.key("boxes")
+    out.obj()
+    for one in view.boxes { out.field_uint(one.mailbox, one.members) }
+    out.end_obj()
+    out.field_uint("members", view.members)
+    out.field_uint("unread", view.unread)
+    out.field_uint("starred", view.starred)
+    out.end_obj()
+    out.end_obj()
+    out.end_obj()
+    out.finish()
+}

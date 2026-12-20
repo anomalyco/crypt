@@ -1,0 +1,261 @@
+/// Crypt links in the window (the Rust app's apps/desktop/src/mail/links.rs and the two rows
+/// of its command menu, apps/desktop/src/mail/commands.rs):
+///
+/// "Copy conversation link" and "Copy message link" put a citation on the pasteboard
+/// (mail_link.blood writes it). A citation pasted into the command menu gets one row that
+/// opens it, and a launch may name one (launch.blood). Nothing else follows one: a citation
+/// inside a message stays a blocked link (libs/paper), the pasteboard is never read here, and
+/// nothing is handed to the system.
+///
+/// Opening is a lookup first. The citation is read again when its row runs, the service is
+/// asked for exactly that conversation of that account (`LocateMail`, which also answers only
+/// when the message is in it), and only its own row opens anything: the reader, through the
+/// same exact-message paging Files and Agenda use (find.blood `read_message`). No other row is
+/// ever opened in its place, and nothing is changed but what reading a conversation changes.
+namespace crypt
+
+const JUMP_ALSO: str = "citation crypt internal address url reference share"
+const JUMP_ALSO_MESSAGE: str = "citation crypt internal address url reference share message"
+const JUMP_INVALID: str = "This Crypt link is invalid."
+const JUMP_RETURN: str = "Return to your mail to open this link."
+const JUMP_UNAVAILABLE: str = "This mail isn’t available in this profile."
+
+/// What the person does with a Crypt link (`Act.Jump`).
+@derive(Clone)
+pub enum JumpStep {
+    /// "Copy conversation link", "Copy message link": the citation for conversation `key`, or
+    /// for its message `message` ("" for the conversation alone), to the pasteboard.
+    Copy { key: Key, message: str }
+    /// The row a pasted citation gets, or a launch's: `link` as it was typed. It is read
+    /// again here, and looked up before anything opens.
+    Follow { link: str }
+}
+
+/// What a link asks of the service (`ReqKind.Jump`).
+@derive(Clone)
+pub enum JumpAsk {
+    /// LocateMail: the conversation's own row wherever it is filed, answered only when
+    /// `message` ("" for none) is in exactly it. `list` and `reader` are `MailList.epoch` and
+    /// `Reader.epoch` as the lookup was asked: an answer that finds the person somewhere else
+    /// opens nothing.
+    Locate { key: Key, message: str, list: u64, reader: u64 }
+}
+
+/// The lookups (`Shell.jump`).
+pub struct MailJump {
+    /// Counts lookups: a newer citation retires one still on its way (wire.blood
+    /// `wire_retired`, by `jump_epoch`).
+    round: u64 = 1
+}
+
+// The command menu.
+
+/// Whether account `id` is listed in `s.dir.accounts`.
+priv fn jump_has_account(s: Shell, id: str) -> bool {
+    for a in s.dir.accounts {
+        if a.id == id { return true }
+    }
+    false
+}
+
+/// What the Open row says beside its title: the account's name (else its address), or that
+/// this profile does not hold it once the directory is loaded.
+priv fn jump_account_detail(s: Shell, id: str) -> str {
+    for a in s.dir.accounts {
+        if a.id == id {
+            return if a.name != "" { a.name.clone() } else { a.address.clone() }
+        }
+    }
+    if s.dir.loaded { "Not in this profile" } else { "" }
+}
+
+/// The message "Copy message link" cites: the unfolded message a citation, Files or Agenda
+/// brought the reader to, else the last unfolded one, else the newest.
+priv fn jump_message_at(s: Shell) -> Option<u64> {
+    let n = s.reader.messages.len()
+    if !s.reader.open || n == 0 { return .None }
+    if s.find.target != "" && s.find.reading.same(s.reader.key) {
+        for i in 0..n {
+            if s.reader.messages[i].id == s.find.target && s.reader.messages[i].open {
+                return .Some(i)
+            }
+        }
+    }
+    let at = n - 1
+    for i in 0..n {
+        if s.reader.messages[i].open { at = i }
+    }
+    .Some(at)
+}
+
+/// The command menu's rows (palette.blood `pal_commands`): "Copy conversation link" for the
+/// conversation at hand, "Copy message link" for the message at hand while one is read, and,
+/// when what is typed is a citation, the one row that opens it.
+pub fn jump_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if mail_link_parse(query) is .Some(cite) {
+        if query.len() > 0 { hits.push(PalHit { score: 0, at: table.len() }) }
+        let title = if cite.message != "" { "Open linked message" } else { "Open linked conversation" }
+        let detail = jump_account_detail(s, cite.key.account)
+        table.push(PaletteItem { title, detail, keys: "↩", act: Act.Jump { step: JumpStep.Follow { link: query.clone() } } })
+    }
+    if s.draft.open || s.picking() || shelf_showing(s) { return }
+    // The conversation the keys would act on: the one read in the list's place (in the list
+    // or not), else the cursor's. Its subject stands on the row, so what is copied is seen.
+    let key = Key {}
+    let subject = ""
+    if s.reader.open && !metrics(s).split {
+        key = s.reader.key.clone()
+        subject = s.reader.title.clone()
+    } else if s.cursor_row() is .Some(i) {
+        key = s.rows[i].key.clone()
+        subject = s.rows[i].subject.clone()
+    } else {
+        return
+    }
+    if key.none() { return }
+    if mail_link(key, "") is .Some(_) {
+        pal_offer(mut table, mut hits, query, "Copy conversation link", first_words(subject, 60), "", JUMP_ALSO,
+            Act.Jump { step: JumpStep.Copy { key: key.clone(), message: "" } })
+    }
+    // A message's row only while that conversation is the one being read (beside the list
+    // the pointer can leave the cursor on another row).
+    if !s.reader.open || !s.reader.key.same(key) { return }
+    if jump_message_at(s) is .Some(at) {
+        let msg = s.reader.messages[at]
+        let id = msg.id.clone()
+        if id != "" && mail_link(s.reader.key, id) is .Some(_) {
+            pal_offer(mut table, mut hits, query, "Copy message link", "${rd_sender(msg)} · ${msg.when}", "",
+                JUMP_ALSO_MESSAGE, Act.Jump { step: JumpStep.Copy { key: s.reader.key.clone(), message: id.clone() } })
+        }
+    }
+}
+
+/// The menu's one quiet line (palette.blood `pal_empty`) when what is typed begins as a
+/// citation and is not one; "" for anything else.
+pub fn jump_empty(s: Shell) -> str {
+    if s.palette.mode != PaletteMode.Commands { return "" }
+    let typed = std.text.trim(s.palette.query.value)
+    if mail_link_parse(typed) is .Some(_) {
+        return if shelf_showing(s) || reader_preview_up(s) { JUMP_RETURN } else { "" }
+    }
+    if mail_link_like(typed) { return JUMP_INVALID }
+    ""
+}
+
+// The reducer.
+
+pub fn jump_reduce(mut s: Shell, step: JumpStep) {
+    match step {
+        .Copy { key, message } => {
+            let .Some(link) = mail_link(key, message) else { return }
+            s.copy_next = move link
+            let words = if message != "" { "Message link copied" } else { "Conversation link copied" }
+            s.say(words, .Quiet, "", .Nothing, 2500)
+        }
+        .Follow { link } => jump_follow(mut s, link)
+    }
+}
+
+/// A citation the app was launched with (host.blood, once the directory is here and nothing
+/// covers the mailbox): followed as the menu's row follows one.
+pub fn jump_launch(mut s: Shell, link: str) {
+    jump_follow(mut s, link)
+}
+
+/// Whether something covers the mailbox or conversations are picked: opening a link waits for
+/// the person to come back to their mail first.
+priv fn jump_blocked(mut s: Shell) -> bool {
+    if !s.covered() && !s.picking() { return false }
+    s.say(JUMP_RETURN, .Quiet, "", .Nothing, 5000)
+    true
+}
+
+/// Reads `link` as given and queues its `LocateMail` lookup when the mailbox is uncovered and
+/// this profile holds the account. Nothing opens until the service answers with that exact row.
+priv fn jump_follow(mut s: Shell, link: str) {
+    let .Some(cite) = mail_link_parse(link) else {
+        s.say(JUMP_INVALID, .Quiet, "", .Nothing, 5000)
+        return
+    }
+    if jump_blocked(mut s) { return }
+    if s.dir.loaded && !jump_has_account(s, cite.key.account) {
+        s.say(JUMP_UNAVAILABLE, .Quiet, "", .Nothing, 5000)
+        return
+    }
+    s.jump.round += 1
+    request(mut s, .Jump { ask: .Locate { key: cite.key.clone(), message: cite.message.clone(), list: s.list.epoch, reader: s.reader.epoch } })
+}
+
+// Requests.
+
+/// What retires a lookup (wire.blood `wire_epoch`): the count it was queued under is no
+/// longer the current one.
+pub fn jump_epoch(s: Shell, ask: JumpAsk) -> u64 {
+    s.jump.round
+}
+
+/// The command a lookup is (wire.blood `wire_command`).
+pub fn jump_command(ask: JumpAsk) -> str {
+    match ask {
+        .Locate { key, message, .. } => {
+            "{\"LocateMail\":{\"key\":${wire_key_json(key)},\"message\":${wire_optional(message)}}}"
+        }
+    }
+}
+
+/// A lookup's answer (wire.blood `wire_answer`). False when it is not the answer a lookup has.
+pub fn jump_answer(mut s: Shell, ask: JumpAsk, tag: str, data: std.json.Value) -> bool {
+    match ask {
+        .Locate { key, message, list, reader } => {
+            if tag != "Summaries" || !(data is .List { .. }) { return false }
+            jump_located(mut s, key, message, list, reader, data)
+            true
+        }
+    }
+}
+
+/// LocateMail answered: opens `key` (and unfolds `message` when named) only when the person is
+/// still where the lookup was asked, the account is in this profile, and the answer holds
+/// `key`'s own row.
+priv fn jump_located(mut s: Shell, key: Key, message: str, list: u64, reader: u64, data: std.json.Value) {
+    if s.list.epoch != list || s.reader.epoch != reader { return }
+    let page: Vec<Row> = []
+    for i in 0..length(data) { wire_summary(mut page, wire_at(data, i), s.clock) }
+    let at: Option<u64> = .None
+    for i in 0..page.len() {
+        if page[i].key.same(key) {
+            at = .Some(i)
+            break
+        }
+    }
+    let .Some(found) = at else {
+        s.say(JUMP_UNAVAILABLE, .Quiet, "", .Nothing, 5000)
+        return
+    }
+    if s.dir.loaded && !jump_has_account(s, key.account) {
+        s.say(JUMP_UNAVAILABLE, .Quiet, "", .Nothing, 5000)
+        return
+    }
+    if jump_blocked(mut s) { return }
+    let subject = page[found].subject.clone()
+    let sent = page[found].date_ms
+    s.folders_open = false
+    read_message(mut s, key, subject, message, sent)
+}
+
+/// A lookup the service refused (wire.blood `wire_failed`): `name` is the fault's, `words`
+/// what it means. An away service is said once by the caller, and a refusal that finds the
+/// person somewhere else is no longer theirs to hear.
+pub fn jump_failed(mut s: Shell, ask: JumpAsk, name: str, words: str) {
+    if name == "Closed" || name == "Offline" { return }
+    match ask {
+        .Locate { list, reader, .. } => {
+            if s.list.epoch != list || s.reader.epoch != reader { return }
+        }
+    }
+    if name == "Invalid" {
+        s.say(JUMP_UNAVAILABLE, .Quiet, "", .Nothing, 5000)
+        return
+    }
+    s.say(words, .Bad, "", .Nothing, 6000)
+}

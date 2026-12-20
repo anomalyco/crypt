@@ -1,0 +1,72 @@
+/// The label editor's four commands on the wire, their answers and the faults it tells apart.
+namespace crypt
+
+/// Write a label command. A count just before a delete is the same question asked again.
+/// Undo names just the operation the service gave us.
+pub fn label_editor_command(ask: LabelAsk) -> str {
+    match ask {
+        .Impact { account, label, .. } | .Recount { account, label, .. } => {
+            "{\"LabelImpact\":{\"account\":${std.json.encode(account)},\"label\":${std.json.encode(label)}}}"
+        }
+        .Rename { account, label, name, .. } => {
+            "{\"RenameLabel\":{\"account\":${std.json.encode(account)},\"label\":${std.json.encode(label)},\"name\":${std.json.encode(name)}}}"
+        }
+        .Delete { account, label, .. } => {
+            "{\"DeleteLabel\":{\"account\":${std.json.encode(account)},\"label\":${std.json.encode(label)}}}"
+        }
+        .Undo { done } => "{\"UndoLabel\":${done.op}}"
+    }
+}
+
+/// Read one unsigned JSON integer. A missing or unreadable count is not zero.
+fn lw_count(v: std.json.Value) -> Option<u64> {
+    let .Number { value } = v else { return .None }
+    let n = std.num.parse_u64(value.text) ?? return .None
+    .Some(n)
+}
+
+/// Read what deleting the label would do, only when all three counts agree.
+pub fn le_read_count(tag: str, data: std.json.Value) -> Option<LabelCount> {
+    if tag != "LabelImpact" || !(data is .Object { .. }) { return .None }
+    let .Some(conversations) = lw_count(field(data, "conversations")) else { return .None }
+    let .Some(messages) = lw_count(field(data, "messages")) else { return .None }
+    let .Some(only_here) = lw_count(field(data, "only_here")) else { return .None }
+    if only_here > conversations || conversations > messages { return .None }
+    if messages > 0 && conversations == 0 { return .None }
+    .Some(LabelCount { conversations, messages, only_here })
+}
+
+/// Read the operation and label id a rename, delete or undo returned.
+pub fn le_read_made(tag: str, data: std.json.Value) -> Option<LabelMade> {
+    if tag != "Label" || !(data is .Object { .. }) { return .None }
+    let .Number { value } = field(data, "undo") else { return .None }
+    let undo = std.num.parse_i64(value.text) ?? return .None
+    if undo <= 0 { return .None }
+    let .Str { value: label } = field(data, "label") else { return .None }
+    if label == "" { return .None }
+    .Some(LabelMade { undo, label: label.clone() })
+}
+
+/// Read why a label command was refused. An unreadable answer has no known cause.
+pub fn le_fault(err: std.json.Value) -> LabelFault {
+    if err is .Str { value } {
+        if value == "Offline" { return .Offline }
+        if value == "Closed" { return .Closed }
+        if value == "Busy" || value == "Full" { return .Busy }
+        if value == "Stale" { return .Stale }
+        if value == "Invalid" { return .Invalid }
+        if value == "ReadOnly" { return .ReadOnly }
+        if value == "Storage" { return .Storage }
+        return .Other
+    }
+    if !(err is .Object { .. }) { return .Other }
+    if !(field(err, "RateLimited") is .Null) { return .Busy }
+    let provider = field(err, "Provider")
+    if !(provider is .Object { .. }) { return .Other }
+    let reason = wire_string(field(provider, "reason"))
+    if field(provider, "status") is .Number { value } && value.text == "409" { return .Exists }
+    if reason == "labelExists" || std.text.contains(reason, "xists") || std.text.contains(reason, "onflict") { return .Exists }
+    if reason == "providerActionUnsupported" || reason == "labelsGmailOnly" { return .Unsupported }
+    if reason == "modifyScopeRequired" { return .ReadOnly }
+    .Other
+}

@@ -1,0 +1,378 @@
+/// Drafts kept at the provider: the typed boundary between the store and the transport worker
+/// for writing a local draft to its account and for deleting the account's copy of a draft
+/// that was discarded or sent. Like the other transport lanes (remote.blood), nothing here
+/// opens a socket or encodes a message, each function is one transaction of its own, and none
+/// is reachable through `run`.
+///
+///   drafts     draft_jobs_recover · draft_jobs_claim · draft_job_stands · draft_jobs_finish ·
+///              draft_jobs_pending · draft_jobs_withdraw
+///
+/// Work is never queued by a command: a claim derives it from what the store already holds.
+/// A save is an open draft whose revision is newer than the one its account has (or that the
+/// account has no copy of, once it holds anything); a retire is a provider draft whose local
+/// draft was discarded past the undo window or sent and accepted (continued_cleanup.blood).
+/// Only explicit saves or flushes for accounts with write access ask for claims. A check,
+/// a pull and a window coming to the front never do, so none of them saves or deletes a draft.
+///
+/// A claim is durable before the worker gets the job, and only `draft_jobs_finish` with that
+/// claim's try number ends it. A claim whose worker is gone, or whose write may or may not
+/// have happened, stays uncertain: the store never hands it out again by itself.
+///
+/// The account's copy is linked to its draft by `draft_continues` (continued.blood): a save's
+/// answer names the message the provider draft holds now by the key a pull will later bring it
+/// under, so the Drafts list shows the one draft and the copy can be found again to retire it.
+/// This file holds the types, the table and the transport's entry points; claims are in
+/// draft_remote_claim.blood, answers in draft_remote_finish.blood, a draft's message in
+/// draft_remote_snapshot.blood, and what a Draft says of its copy (and ResolveDraft) in
+/// draft_remote_status.blood.
+namespace post
+
+/// What a draft job asks of the provider.
+@derive(Copy, Eq)
+pub enum DraftWork {
+    /// Write the draft, as it stands at the claimed revision, as the account's copy of it.
+    Save
+    /// Delete the account's copy: its draft was discarded past the undo window, or sent.
+    Retire
+}
+
+/// The provider draft a job is about: the one copy the store stands for, and how to find it.
+/// A transport may replace or delete that draft only while it still holds exactly `entry`
+/// (for a save the person kept over a known conflict, also while it holds exactly the version
+/// `known` names). A draft that holds anything else was edited elsewhere: it is left as it
+/// is and the job ends `Conflict` or `Gone`.
+pub struct DraftTarget {
+    /// Exact bytes appended to IMAP. Needed even before the next Drafts pull.
+    saved_remote: str = ""
+    size: u64 = 0
+    hash: str = ""
+    /// The provider's own id for the draft when a save of this store's last wrote it (Gmail:
+    /// the draft ID; IMAP: the copy's key). "" for a provider draft continued here that this
+    /// store never wrote (find the draft that holds `entry`), when there is no copy, and for
+    /// a retire once the store knows that draft holds another version or is gone.
+    server: str = ""
+    /// The message the draft must still hold, as the store names it (`messages.id`: the
+    /// provider key a pull first brought it under, `SyncMail.key`). "" when the account
+    /// holds no copy of the draft: a save then makes one.
+    entry: str = ""
+    /// That message's provider key as the store's copies have it now (`copies.key`); `entry`
+    /// itself while no pull has brought the message.
+    key: str = ""
+    /// IMAP, once a pull has brought the copy: the place it lies in (its key, and the name
+    /// the server knows it by), that place's UIDVALIDITY and the copy's UID. "" and 0 for
+    /// Gmail and for a copy no pull has brought (an IMAP `key` then says them itself).
+    place: str = ""
+    remote: str = ""
+    validity: u32 = 0
+    uid: u32 = 0
+    /// Only for a save the person kept over a known conflict (ResolveDraft): the other
+    /// version's message key ("" when the provider gave none) and when it changed (UTC ms;
+    /// 0 when unknown).
+    known: str = ""
+    known_ms: i64 = 0
+    /// For a provider draft continued here that this store never wrote: how it looked then,
+    /// the provider's `CopyLook` tuple as JSON (subject, To addresses, date, Message-ID or
+    /// null), for a transport that looks in Sent before it calls a missing copy deleted.
+    /// "" otherwise.
+    look: str = ""
+}
+
+/// One claimed draft job. `id` and `attempt` are what `draft_jobs_finish` takes back.
+pub struct DraftJob {
+    id: i64
+    /// Which try of this draft's provider work the claim is, from 1.
+    attempt: i64
+    account: str
+    work: DraftWork
+    /// The write may or may not have happened: the worker that claimed it is gone, or it
+    /// said so. Never claimed again; `draft_jobs_pending` lists it so a worker that has
+    /// looked at the provider can finish that same try.
+    uncertain: bool = false
+    /// The local draft (`drafts.id`). A retire's draft may be gone from `drafts` (sent).
+    draft: str
+    /// Save: the local revision the claim froze, the one `content` holds. 0 for a retire.
+    revision: i64 = 0
+    target: DraftTarget = DraftTarget {}
+    /// IMAP: where a save appends, the account's Drafts place (its key, and the name the
+    /// server knows it by). "" for Gmail.
+    drafts_place: str = ""
+    drafts_remote: str = ""
+    /// The Message-ID every copy of this draft is written with, without angle brackets: the
+    /// same for the draft's life. "" for a retire of a draft this store never saved.
+    mid: str = ""
+    /// A token of this try alone (hex digits and dashes): what a transport that can write a
+    /// private header marks the copy with, to know a write whose answer was lost again.
+    marker: str = ""
+    /// Save, from `draft_jobs_claim` only: the draft's message as it stands at `revision`,
+    /// frozen. It is a send's `Parcel` in every member a transport encodes (Bcc is kept in a
+    /// draft's copy), with `id` and `attempt` 0 so that it can never settle a send, `mid` the
+    /// Message-ID above and `date_ms` the Date to write: whole seconds, later than every
+    /// earlier try's. None for a retire and in a pending list.
+    content: Option<Parcel> = .None
+}
+
+/// What became of a claimed draft job.
+pub enum DraftOutcome {
+    /// Save: the account holds the claimed revision now. `server` is the provider's own id
+    /// for the draft (Gmail: the draft ID; IMAP: the new copy's key; "" when it has none of
+    /// its own) and `entry` the provider key of the message it holds, exactly as a pull will
+    /// name it (`SyncMail.key`). The copy it replaced is gone from the provider.
+    Saved { server: str, entry: str, remote: str, size: u64, hash: str }
+    /// Save: the provider draft holds another version than the one this store stands for (it
+    /// was edited elsewhere). Nothing was written; both versions are kept. `other` is that
+    /// version's message key when the provider gave one ("" otherwise), `remote_at_ms` when
+    /// it changed (UTC ms; 0 when unknown).
+    Conflict { remote_at_ms: i64, other: str, server: str }
+    /// The copy this store stands for is not at the provider any more (deleted there, or
+    /// replaced by a message of its own). Nothing was written or deleted.
+    Gone
+    /// Save: the draft was sent from elsewhere (its message lies in Sent). Nothing was written.
+    Sent
+    /// Retire: the copy, still exactly the one the job named, was deleted.
+    Retired
+    /// Nothing left this machine: the work waits and is derived again. `reason` is why, in
+    /// the wire's words (offline, signIn, serverRefusing, rateLimited, unavailable; anything
+    /// else is kept as "other"); `retry_ms` is when it may be claimed again (UTC ms). It is
+    /// never sooner than half a minute on, so the flush that could not write does not claim
+    /// the same work again, and never later than 30 days.
+    NotSent { reason: str, retry_ms: u64 }
+    /// The provider will not take it, and trying again as it is would not help: `why` is
+    /// "readOnly" (no permission), "server" (it cannot keep drafts), "tooLarge", or another
+    /// short word of letters and digits. A refused save is tried again only once the draft
+    /// has changed; a refused retire is derived again at a later flush.
+    Refused { why: str }
+    /// The write may or may not have happened and no answer was read: the claim stays, marked
+    /// uncertain, and is never handed out again unasked.
+    Uncertain
+}
+
+/// Where a draft's provider work stands after an answer.
+pub struct DraftJobState {
+    id: i64
+    account: str
+    draft: str
+    /// What the store knows of the account's copy: "local" (none of this store's), "saved",
+    /// "conflict", "deleted", "sent", "off"; "retired" once a retire ended and the record of
+    /// the copy went with it.
+    state: str
+    /// "" when nothing is in flight; "save" or "retire" while a claim is (it is uncertain).
+    claim: str = ""
+    uncertain: bool = false
+    attempt: i64
+}
+
+/// `draft_remote`: one row per local draft the store has asked a provider about. Beside the
+/// mail schema, like the continuation links it works with. `draft` is `drafts.id` and no
+/// foreign key: the draft's row leaves when its send is accepted, while this row stays until
+/// the account's copy is retired. `id` is the job id a claim hands out.
+///
+/// `state` is what the store knows of the account's copy:
+///   'local'     none that this store wrote (a first save has not been answered yet; for a
+///               provider draft continued here the provider still has its own)
+///   'saved'     the provider holds revision `saved_rev` since `saved_ms`: `server` is its own
+///               id for the draft and `entry` the key of the message it holds
+///   'conflict'  the provider draft holds another version, changed at `remote_ms` (`other` is
+///               that version's message key, '' unknown): nothing is written over it unless
+///               the person kept this one (`keep` 1, ResolveDraft)
+///   'deleted'   the copy is gone from the provider: none is made anew unless the person kept
+///               this one (`keep` 1)
+///   'sent'      it was sent from elsewhere: never saved again
+///   'off'       revision `claimed_rev` could not be saved as it stands (`reason` is why:
+///               the provider's refusal, or 'noSender' for a draft with no address to write
+///               it from): tried again only once the draft has changed
+/// `claim` is the job in flight ('' none, 'save', 'retire') with its try number `attempt`,
+/// made at `claimed_ms`: a save's froze revision `claimed_rev`, and `target` is the message
+/// key the claim is about ('' for a save that makes a first copy). `uncertain` 1: that
+/// claim's write may or may not have happened. `mid` is the Message-ID the draft's copies are
+/// written with, `marker` the last try's token and `date_ms` the Date it wrote. `reason` and
+/// `next_ms` say why a try did not go and when the work may be claimed again.
+pub fn init_draft_remote(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec("CREATE TABLE IF NOT EXISTS draft_remote (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        draft TEXT NOT NULL UNIQUE,
+        account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        state TEXT NOT NULL DEFAULT 'local' CHECK (state IN ('local', 'saved', 'conflict', 'deleted', 'sent', 'off')),
+        claim TEXT NOT NULL DEFAULT '' CHECK (claim IN ('', 'save', 'retire')),
+        uncertain INTEGER NOT NULL DEFAULT 0 CHECK (uncertain IN (0, 1)),
+        attempt INTEGER NOT NULL DEFAULT 0,
+        claimed_rev INTEGER NOT NULL DEFAULT 0,
+        claimed_ms INTEGER,
+        target TEXT NOT NULL DEFAULT '',
+        mid TEXT NOT NULL DEFAULT '',
+        marker TEXT NOT NULL DEFAULT '',
+        date_ms INTEGER NOT NULL DEFAULT 0,
+        server TEXT NOT NULL DEFAULT '',
+        entry TEXT NOT NULL DEFAULT '',
+        saved_remote TEXT NOT NULL DEFAULT '',
+        saved_size INTEGER NOT NULL DEFAULT 0,
+        saved_hash TEXT NOT NULL DEFAULT '',
+        saved_rev INTEGER NOT NULL DEFAULT 0,
+        saved_ms INTEGER,
+        remote_ms INTEGER NOT NULL DEFAULT 0,
+        other TEXT NOT NULL DEFAULT '',
+        keep INTEGER NOT NULL DEFAULT 0 CHECK (keep IN (0, 1)),
+        reason TEXT NOT NULL DEFAULT '',
+        next_ms INTEGER,
+        settled_ms INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS draft_remote_account ON draft_remote (account, claim);")?
+}
+
+/// What a transport worker asks first, once, when it starts: every draft job a worker that is
+/// gone left claimed becomes uncertain (its write may have happened; it is never handed out
+/// again unasked). Answers how many.
+pub fn draft_jobs_recover(mut db: sqlite.Db, now_ms: u64) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, true)?
+    let found: u64 = try {
+        dj_recover(mut db, now_ms)?
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            rollback_quiet(mut db)
+            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+        },
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+    found
+}
+
+pub enum DraftScope {
+    All
+    Retire
+    Save { id: str, revision: i64 }
+}
+
+/// A single save is bound to its exact draft and revision. An account flush prefers the
+/// oldest due save, then a retirement. A cleanup takes retirements only.
+/// None when nothing is due. Only for an explicit request on an account that may
+/// change its mail. Invalid: no such account. ReadOnly: local or sample mail, or an account
+/// without the right to change its mail. Offline: a provider account that is switched off.
+/// A refused account's waiting work is withdrawn before the refusal (`draft_jobs_withdraw`).
+pub fn draft_jobs_claim(mut db: sqlite.Db, account: str, now_ms: u64, scope: DraftScope) -> Option<DraftJob> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, true)?
+    let taken: dj_Taken = try {
+        dj_take(mut db, account, now_ms, scope)?
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            rollback_quiet(mut db)
+            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+        },
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+    let dj_Taken { job, barred } = move taken
+    if barred is .Some(kind) { fail Fault { kind } }
+    job
+}
+
+/// Whether try `attempt` of job `id` should still go, asked right before the provider write:
+/// the claim is the one the store waits on and is not uncertain, the account may still change
+/// its mail, and the reason for the job still holds (a save's draft is still open; a retire's
+/// draft is still discarded past its undo window, or sent and accepted: an Undo since the
+/// claim takes it back). False: write nothing and finish the try `NotSent`. Reads only.
+pub fn draft_job_stands(mut db: sqlite.Db, id: i64, attempt: i64, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, false)?
+    let stands: bool = try {
+        dj_stands(mut db, id, attempt, now_ms)?
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            rollback_quiet(mut db)
+            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+        },
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+    stands
+}
+
+/// Records what became of try `attempt` of draft job `id`. Invalid: no such job, or an
+/// outcome the job's work cannot have (`Retired` for a save; `Saved`, `Conflict` or `Sent`
+/// for a retire), or a `Saved` that names no message or another draft's copy. Stale: that
+/// try is not the one the store waits on. An uncertain try is finished the same way, by the
+/// worker that has since learned what happened.
+pub fn draft_jobs_finish(mut db: sqlite.Db, id: i64, attempt: i64, outcome: DraftOutcome, now_ms: u64) -> DraftJobState needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, true)?
+    let state: DraftJobState = try {
+        dj_finish(mut db, id, attempt, outcome, now_ms)?
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            rollback_quiet(mut db)
+            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+        },
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+    state
+}
+
+/// The account's claimed draft jobs, in flight and uncertain, the oldest claim first, at most
+/// `limit`: for inspection, and for a worker that looks an uncertain try up at the provider
+/// (by `mid`, `marker` and `target`) and then finishes it. Nothing is claimed and no content
+/// is read.
+pub fn draft_jobs_pending(mut db: sqlite.Db, account: str, limit: u64) -> Vec<DraftJob> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, false)?
+    let rows: Vec<DraftJob> = try {
+        dj_pending(mut db, account, limit)?
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            rollback_quiet(mut db)
+            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+        },
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+    rows
+}
+
+/// Withdraws what waits for the account's next flush: every "keep this one" decision not yet
+/// carried out (its conflict stands again) and every wait for another try. For when the
+/// account loses the right to change its mail or is switched off; a claim on such an account
+/// does it too. A claim already made is left to its worker: a write that may have reached the
+/// provider is never turned into a new one. Answers how many drafts it changed.
+pub fn draft_jobs_withdraw(mut db: sqlite.Db, account: str, now_ms: u64) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, true)?
+    let changed: u64 = try {
+        dj_withdraw(mut db, account, now_ms)?
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            rollback_quiet(mut db)
+            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+        },
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+    changed
+}
+
+/// Whether `account` has at least one draft save or retire job ready to claim at `now_ms`.
+/// Reads only; never creates a claim or blocks writers.
+pub fn draft_jobs_due(mut db: sqlite.Db, account: str, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    require_current(mut db)?
+    if !dj_home(mut db, account)?.usable { return false }
+    if dj_next_save(mut db, account, now_ms)? is .Some(_) { return true }
+    let waiting: Vec<DraftCleanup> = continued_cleanup(mut db, account)?
+    for item in waiting {
+        if !dj_ripe(item, now_ms) { continue }
+        let row: dj_Row = dj_of_draft(mut db, item.draft)?
+        if row.claim.len() == 0 && dj_wait_over(row.next_ms, now_ms) { return true }
+    }
+    false
+}

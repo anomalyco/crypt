@@ -1,0 +1,415 @@
+/// wire: protocol 1 of Crypt's local service as plain data. Limits, the faults this layer may
+/// answer itself, the client's request envelope read in place, the service's own frames, and the
+/// one credential check. Nothing here touches a socket, a clock or a channel, so every byte a
+/// client can send is a value to test.
+///
+/// Messages are JSON as serde writes the Rust types (`inbox-api`): an enum is an object with one
+/// key, a unit variant its bare name. A command and an outcome pass through as raw JSON text;
+/// only the envelope around them is read here.
+namespace depot
+
+/// A client that sees another number refuses the connection.
+pub const PROTOCOL: u64 = 1
+
+/// What `hello` and `/api/info` call this build.
+pub const VERSION: str = "0.2.0"
+
+/// The largest message either side takes: a WebSocket message or a `/api/command` body.
+pub const FRAME_LIMIT: u64 = 33_554_432
+
+/// The longest `at` or `key` of an envelope.
+pub const ENVELOPE_LIMIT: u64 = 64
+
+/// Requests one connection may have waiting; one more is answered `Full`.
+pub const MAX_REQUESTS: u64 = 16
+
+/// Command bytes that may wait across every connection; one that does not fit is answered `Full`.
+pub const QUEUE_ROOM: u64 = 67_108_864
+
+/// A WebSocket is pinged this often, and closed `1001` when nothing came from it for `IDLE_MS`.
+pub const PING_EVERY_MS: u64 = 20_000
+pub const IDLE_MS: u64 = 60_000
+
+/// The local bearer secret: 32 random bytes as unpadded base64url.
+pub const GRANT_LEN: u64 = 43
+
+/// RFC 6455 close codes this service says.
+pub const CLOSE_NORMAL: u16 = 1000
+pub const CLOSE_AWAY: u16 = 1001
+pub const CLOSE_PROTOCOL: u16 = 1002
+pub const CLOSE_UNSUPPORTED: u16 = 1003
+pub const CLOSE_BAD_TEXT: u16 = 1007
+pub const CLOSE_TOO_BIG: u16 = 1009
+
+/// The faults this layer answers by itself. Every other fault is the engine's and passes through
+/// inside its outcome untouched.
+@derive(Eq, Show, Copy)
+pub enum Fault {
+    /// The envelope or command is not one.
+    Invalid
+    /// The command was addressed to another server (`at`): this service has no id.
+    Stale
+    /// Too much is already waiting; ask again later.
+    Full
+    /// The engine stopped.
+    Closed
+}
+
+/// The fault as serde writes it: its bare name.
+pub fn Fault.name(f: Fault) -> str {
+    match f {
+        .Invalid => "Invalid"
+        .Stale => "Stale"
+        .Full => "Full"
+        .Closed => "Closed"
+    }
+}
+
+/// The outcome that carries `f`: `{"err":"Full"}`.
+pub fn Fault.outcome(f: Fault) -> str {
+    "{\"err\":\"${f.name()}\"}"
+}
+
+/// Only a socket can refer to a previous request. The two acknowledgements
+/// below are set by its queue, never by either wire decoder.
+pub enum PartRequest {
+    Other
+    Fetch
+    Cancel { request: u64 }
+    Finished
+    Stop { key: str }
+}
+
+fn part_request(command: str) -> PartRequest fails { std.json.Bad } {
+    let c = std.json.Cursor.new(command)
+    let .Some(f) = c.next_field()? else { return .Other }
+    let part: PartRequest = if f.key_eq("Attachment") {
+        .Fetch
+    } else if f.key_eq("CancelAttachment") {
+        let args = f.value
+        let .Some(id) = args.next_field()? else { return .Other }
+        if !id.key_eq("request") { return .Other }
+        let request = id.value.as_u64()?
+        if args.next_field()? is .Some(_) { return .Other }
+        .Cancel { request }
+    } else { return .Other }
+    if c.next_field()? is .Some(_) { return .Other }
+    part
+}
+
+/// One request waiting for the engine: the client's own id and the command's raw JSON.
+pub struct Ask {
+    /// Set only by the service loop. Neither field is decoded from requests.
+    resume: i64 = 0
+    part: PartRequest = .Other
+    abandon: bool = false
+    id: u64 = 0
+    command: str
+    key: str = ""
+}
+
+/// What a text message from a client is.
+pub enum Asked {
+    /// A request to hand to the engine.
+    Command { ask: Ask }
+    /// A request answered here: its envelope or command is not one.
+    Refuse { id: u64, fault: Fault }
+    /// Not a request at all: the socket closes `1003`.
+    Unreadable
+}
+
+/// What a `/api/command` body is.
+pub enum Posted {
+    /// The command's raw JSON, to hand to the engine.
+    Command { command: Ask }
+    /// Answered `200 {"fault":…}` here.
+    Refuse { fault: Fault }
+    /// Not a request: `400` with no body.
+    Malformed
+}
+
+/// An `at` or `key` as the envelope carries it.
+@derive(Eq, Copy)
+enum Word {
+    /// Left out, or `null`.
+    Absent
+    /// A string of 1 to `ENVELOPE_LIMIT` printable ASCII bytes.
+    Fits
+    /// Anything else.
+    Bad
+}
+
+/// One pass over a request object: how often each envelope member came and what it held.
+struct Envelope {
+    ids: u64 = 0
+    id: Option<u64> = .None
+    ats: u64 = 0
+    at: Word = .Absent
+    keys: u64 = 0
+    key: Word = .Absent
+    intent: str = ""
+    commands: u64 = 0
+    command: str = ""
+    /// Bytes other than whitespace follow the object.
+    trailing: bool = false
+}
+
+/// Whether `text` is an `at` or `key`: printable ASCII, 1 to `ENVELOPE_LIMIT` bytes
+/// (`inbox_api::wire::envelope_fits`).
+fn word_fits(text: str) -> bool {
+    if text.len() == 0 || text.len() > ENVELOPE_LIMIT { return false }
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b < '!' || b > '~' { return false }
+    }
+    true
+}
+
+fn read_word(value: std.json.Cursor) -> Word {
+    let kind: std.json.Kind = try { value.kind()? } catch { std.json.Bad { .. } => return .Bad }
+    match kind {
+        .Null => .Absent
+        .Str => {
+            let text: str = try { value.as_str()? } catch { std.json.Bad { .. } => return .Bad }
+            if word_fits(text) { .Fits } else { .Bad }
+        }
+        _ => .Bad
+    }
+}
+
+/// Reads the members of the request object `text`, validating every byte of it as RFC 8259 JSON
+/// (nesting to `std.json.MAX_DEPTH`, 128 as serde_json). Members it does not know are skipped,
+/// as serde skips them. Fails when `text` is not one JSON object.
+fn read_envelope(text: [u8]) -> Envelope fails { std.json.Bad, std.Malformed } {
+    let c: std.json.Cursor = std.json.Cursor.new(text)
+    let e: Envelope = Envelope {}
+    loop {
+        let next: Option<std.json.Field> = c.next_field()?
+        let .Some(f) = next else { break }
+        if f.key_eq("id") {
+            e.ids += 1
+            e.id = try { .Some(f.value.as_u64()?) } catch { std.json.Bad { .. } => .None }
+        } else if f.key_eq("at") {
+            e.ats += 1
+            e.at = read_word(f.value)
+        } else if f.key_eq("key") {
+            e.keys += 1
+            e.key = read_word(f.value)
+            if e.key == Word.Fits { e.intent = f.value.as_str()? }
+        } else if f.key_eq("command") {
+            e.commands += 1
+            if e.commands == 1 { e.command = std.bytes.to_str_view(f.value.raw()?)? }
+        }
+    }
+    e.trailing = !c.at_end()
+    e
+}
+
+/// Why the engine is not asked: `Invalid` for an envelope serde would refuse (a member twice, no
+/// command, an `at` or `key` that is not one), `Stale` for a command addressed to a server
+/// (`at`). This service names none in its hello, so whatever `at` names is another one and the
+/// numbers the command carries are that server's.
+fn envelope_fault(e: Envelope) -> Option<Fault> {
+    if e.ats > 1 || e.keys > 1 || e.commands != 1 { return .Some(.Invalid) }
+    if e.at is .Bad || e.key is .Bad { return .Some(.Invalid) }
+    if e.at is .Fits { return .Some(.Stale) }
+    .None
+}
+
+/// A client's text message, `{"id":1,"command":…}` with an optional `at` and `key`, as the Rust
+/// service reads it: a message with exactly one unsigned `id` is always answered, `Invalid` when
+/// the rest is not a request; anything else is unreadable.
+pub fn read_message(text: [u8]) -> Asked {
+    let e: Envelope = try { read_envelope(text)? } catch {
+        std.json.Bad { .. } => return .Unreadable
+        std.Malformed { .. } => return .Unreadable
+    }
+    if e.trailing || e.ids != 1 { return .Unreadable }
+    let .Some(id) = e.id else { return .Unreadable }
+    if envelope_fault(e) is .Some(fault) { return .Refuse { id, fault } }
+    let Envelope { command, intent, .. } = move e
+    let part = part_request(command) ?? PartRequest.Other
+    .Command { ask: Ask { id, command, key: intent, part } }
+}
+
+/// A `/api/command` body, `{"command":…}` with an optional `at` and `key`.
+pub fn read_posted(body: [u8]) -> Posted {
+    let e: Envelope = try { read_envelope(body)? } catch {
+        std.json.Bad { .. } => return .Malformed
+        std.Malformed { .. } => return .Malformed
+    }
+    if e.trailing || e.ats > 1 || e.keys > 1 || e.commands != 1 { return .Malformed }
+    if envelope_fault(e) is .Some(fault) { return .Refuse { fault } }
+    let Envelope { command, intent, .. } = move e
+    .Command { command: Ask { command, key: intent } }
+}
+
+/// The first frame of every socket. `server` and `mesh_revision` are null: this service is one
+/// computer's and has no id among others.
+pub fn hello(account_count: u64) -> str {
+    "{\"type\":\"hello\",\"protocol\":${PROTOCOL},\"version\":\"${VERSION}\",\"local\":true,\"account_count\":${account_count},\"server\":null,\"mesh_revision\":null}"
+}
+
+pub const READY: str = "{\"type\":\"ready\"}"
+pub const STOPPED: str = "{\"type\":\"stopped\"}"
+
+/// `/api/info`'s answer.
+pub fn info() -> str {
+    "{\"version\":\"${VERSION}\",\"protocol\":${PROTOCOL},\"remote\":{\"enabled\":false,\"url\":null},\"local\":true}"
+}
+
+/// Appends the head of one whole server frame carrying `len` payload bytes: FIN set, never masked
+/// (RFC 6455 §5.1: a server must not mask). The caller appends exactly `len` bytes after it.
+pub fn push_frame_head(mut out: std.bytes.Bytes, opcode: u8, len: u64) {
+    out.push_byte(0x80 | (opcode & 0x0f))
+    if len < 126 {
+        out.push_byte(len.to_u8())
+    } else if len <= 0xffff {
+        out.push_byte(126)
+        out.push_u16_be(len.to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(len)
+    }
+}
+
+/// Appends one whole server frame.
+pub fn push_frame(mut out: std.bytes.Bytes, opcode: u8, payload: [u8]) {
+    push_frame_head(mut out, opcode, payload.len())
+    out.push_bytes(payload)
+}
+
+/// Appends `text` as one text frame: one JSON message.
+pub fn push_text(mut out: std.bytes.Bytes, text: str) {
+    push_frame(mut out, http.WS_OPCODE_TEXT, text)
+}
+
+/// Appends a close frame with `code` and no words.
+pub fn push_close(mut out: std.bytes.Bytes, code: u16) {
+    push_frame_head(mut out, http.WS_OPCODE_CLOSE, 2)
+    out.push_u16_be(code)
+}
+
+/// Whether `outcome` is what an engine answers: one object whose only member is `ok` or `err`.
+/// `Some(true)` for an answer, `Some(false)` for a fault.
+pub fn outcome_kind(outcome: [u8]) -> Option<bool> {
+    let c: std.json.Cursor = std.json.Cursor.new(outcome)
+    let members: u64 = 0
+    let kind: Option<bool> = .None
+    let whole: bool = try {
+        loop {
+            let next: Option<std.json.Field> = c.next_field()?
+            let .Some(f) = next else { break }
+            members += 1
+            if members == 1 {
+                kind = if f.key_eq("ok") { .Some(true) } else if f.key_eq("err") { .Some(false) } else { .None }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !whole || members != 1 || !c.at_end() { return .None }
+    kind
+}
+
+/// The outcome to send for what the engine answered: itself when it is one a client can take,
+/// else `Invalid`, so a socket never carries a frame its client cannot read.
+pub fn sendable(move outcome: str) -> str {
+    if outcome.len() + 64 > FRAME_LIMIT || outcome_kind(outcome) is .None { return Fault.Invalid.outcome() }
+    outcome
+}
+
+/// Appends the reply to request `id` as one text frame:
+/// `{"type":"reply","id":1,"result":{"ok":…}}`. `outcome` is written as it is (see `sendable`).
+pub fn push_reply(mut out: std.bytes.Bytes, id: u64, outcome: str) {
+    let head: str = "{\"type\":\"reply\",\"id\":${id},\"result\":"
+    push_frame_head(mut out, http.WS_OPCODE_TEXT, head.len() + outcome.len() + 1)
+    out.push_str(head)
+    out.push_str(outcome)
+    out.push_byte('}')
+}
+
+/// Appends `/api/command`'s body for `outcome`: `{"answer":…}` for `{"ok":…}`, `{"fault":…}` for
+/// `{"err":…}`. Appends nothing and answers false when `outcome` is neither.
+pub fn push_posted(mut out: std.bytes.Bytes, outcome: str) -> bool {
+    let .Some(answered) = outcome_kind(outcome) else { return false }
+    let c: std.json.Cursor = std.json.Cursor.new(outcome)
+    try {
+        let only: Option<std.json.Field> = c.next_field()?
+        let .Some(f) = only else { return false }
+        let value: [u8] = f.value.raw()?
+        out.push_str(if answered { "{\"answer\":" } else { "{\"fault\":" })
+        out.push_bytes(value)
+        out.push_byte('}')
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+/// How many accounts a `Directory` answer lists (`{"ok":{"Directory":{"accounts":[…]}}}`): what
+/// the next hello says. `None` for any other outcome.
+pub fn directory_accounts(outcome: [u8]) -> Option<u64> {
+    try {
+        let list: std.json.Cursor = std.json.Cursor.new(outcome).field("ok")?.field("Directory")?.field("accounts")?
+        let n: u64 = 0
+        loop {
+            let next: Option<std.json.Cursor> = list.next_elem()?
+            if next is .None { break }
+            n += 1
+        }
+        .Some(n)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Who may ask: the one name this service answers to and its bearer secret, kept only as a keyed
+/// digest. Both sides of a comparison are 32-byte digests under a key drawn for this process, so
+/// its time says nothing about the secret or how much of it a guess got right.
+pub struct Guard {
+    /// `127.0.0.1:<port>`: the only `Host` answered in strict mode.
+    host: str
+    /// `localhost:<port>`: also accepted as `Host` in web mode.
+    localhost: str
+    priv key: [u8; 32]
+    priv want: [u8; 32]
+}
+
+/// Whether `grant` has the shape of a local secret: `GRANT_LEN` base64url characters.
+pub fn grant_shaped(grant: [u8]) -> bool {
+    if grant.len() != GRANT_LEN { return false }
+    for i in 0..grant.len() {
+        let b: u8 = grant[i]
+        let ok: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Constant-time equality for two 32-byte digests.
+pub fn digest_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    let diff: u8 = 0
+    for i in 0..32u64 {
+        diff = (diff | (a[i] ^ b[i])).black_box()
+    }
+    diff == 0
+}
+
+/// The guard for a service on `port` whose clients hold `grant`. `key` is 32 fresh random bytes.
+/// `None` when `grant` is not a local secret: such a service must not start.
+pub fn Guard.new(grant: str, port: u16, key: [u8; 32]) -> Option<Guard> {
+    if !grant_shaped(grant) { return .None }
+    .Some(Guard { host: "127.0.0.1:${port}", localhost: "localhost:${port}", key, want: std.hash.blake3_keyed(key, grant) })
+}
+
+/// Keyed 32-byte BLAKE3 digest of `data` under this guard's per-process key.
+pub fn Guard.digest(g: Guard, data: [u8]) -> [u8; 32] {
+    std.hash.blake3_keyed(g.key, data)
+}
+
+/// Whether `token` is the grant. Constant time for every `token`.
+pub fn Guard.holds(g: Guard, token: [u8]) -> bool {
+    digest_eq(g.digest(token), g.want)
+}

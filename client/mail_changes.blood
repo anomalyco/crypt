@@ -1,0 +1,177 @@
+namespace crypt
+
+/// Only a foreground, locally authenticated window may ask its mail owner to
+/// apply mailbox changes. Neither this choice nor its login travels by RPC.
+@derive(Copy, Eq)
+pub enum ChangeChoice { Review, Enable, Disable, Apply, SignOut }
+
+@derive(Clone)
+pub struct ChangeRequest {
+    account: str = ""
+    ticket: u64 = 0
+    login: u64 = 0
+    leaving: bool = false
+    /// When signing out, delete the saved credential from `ly.anoma.inbox.crypt` (preserving local mail).
+    delete_secret: bool = true
+    choice: ChangeChoice = ChangeChoice.Review
+    revision: u64 = 0
+    pending: u64 = 0
+    uncertain: u64 = 0
+    enabled: bool = false
+}
+
+const CHANGE_BATCH: u64 = 50
+
+fn changes_open(mut s: Shell, account: str, leaving: bool) {
+    if !s.setup.offered || !s.setup.signed.contains(account) || s.draft.open { return }
+    let ask = ChangeRequest { account: account.clone(), ticket: s.palette.changes.ticket + 1, leaving }
+    s.prefs_open = false
+    s.palette.changes = ask.clone()
+    red_palette(mut s, .MailboxChanges)
+    request(mut s, .MailboxChanges { ask })
+}
+
+fn changes_choose(mut s: Shell, ask: ChangeRequest) {
+    if ask.choice == ChangeChoice.Review || !s.setup.offered || !s.setup.signed.contains(ask.account) ||
+        ask.ticket != s.palette.changes.ticket || ask.account != s.palette.changes.account ||
+        ask.login == 0 || ask.login != s.palette.changes.login || (ask.choice == ChangeChoice.SignOut) != s.palette.changes.leaving { return }
+    s.net.queue.push(Req { kind: .MailboxChanges { ask: ask.clone() }, tries: 2 })
+}
+
+fn changes_menu(mut s: Shell) {
+    let ask = s.palette.changes.clone()
+    let rows: Vec<PaletteItem> = []
+    if ask.leaving {
+        let address = ""
+        for a in s.dir.accounts { if a.id == ask.account { address = a.address.clone() } }
+        if address == pal_account(s, ask.account) { address = "" }
+        rows.push(PaletteItem { title: "Cancel", detail: address, act: .Noop })
+        if !s.palette.loading {
+            ask.choice = .SignOut
+            rows.push(PaletteItem { title: "Sign out", detail: "Keep mail and drafts on this device",
+                act: .ChooseChanges { ask: ask.clone() } })
+        }
+        s.palette.items = move rows
+        pal_clamp(mut s.palette)
+        return
+    }
+    let detail = if s.palette.loading { "Checking this account…" }
+        else if ask.uncertain != 0 { "Some earlier changes couldn’t be confirmed" }
+        else if ask.pending == 0 { "No pending changes" }
+        else if ask.pending == 1 { "1 pending change" }
+        else { "${ask.pending} pending changes" }
+    rows.push(PaletteItem { title: "Cancel", detail, act: .Noop })
+    if !s.palette.loading {
+        let google = false
+        for a in s.dir.accounts { if a.id == ask.account && a.google { google = true } }
+        if !ask.enabled && google {
+            rows.push(PaletteItem { title: "Sign in again", detail: "Reconnect with Google to send and organize mail",
+                act: .SetupRejoin { account: ask.account.clone() } })
+        } else if ask.enabled && ask.pending > 0 {
+            ask.choice = .Apply
+            let n = std.num.min<u64>(ask.pending, CHANGE_BATCH)
+            let title = if n == 1 { "Apply 1 change" } else { "Apply ${n} changes" }
+            rows.push(PaletteItem { title, detail: "Update this mailbox only. Outbox stays queued.",
+                act: .ChooseChanges { ask: ask.clone() } })
+        }
+    }
+    s.palette.items = move rows
+    pal_clamp(mut s.palette)
+}
+
+fn changes_answer(mut s: Shell, ask: ChangeRequest, data: std.json.Value) {
+    if ask.choice == ChangeChoice.Review {
+        if !s.palette.open || s.palette.mode != PaletteMode.MailboxChanges ||
+            ask.ticket != s.palette.changes.ticket || ask.account != s.palette.changes.account { return }
+        s.palette.changes.login = wire_num(data, "login")
+        s.palette.changes.revision = wire_num(data, "revision")
+        s.palette.changes.pending = wire_num(data, "pending")
+        s.palette.changes.uncertain = wire_num(data, "uncertain")
+        s.palette.changes.enabled = wire_flag(data, "enabled")
+        s.palette.loading = false
+        palette_refresh(mut s)
+        return
+    }
+    if ask.choice == ChangeChoice.SignOut {
+        setup_signed_out(mut s, ask.account)
+        s.say("Signed out", .Quiet, "", .Nothing, 4000)
+        return
+    }
+    red_refresh(mut s)
+    let n = wire_num(data, "applied")
+    if wire_flag(data, "incomplete") {
+        s.say("Some changes couldn’t be confirmed. Check this mailbox.", .Warn, "", .Nothing, 6000)
+        return
+    }
+    let words = if ask.choice == ChangeChoice.Enable { "Mailbox changes enabled" }
+        else if ask.choice == ChangeChoice.Disable { "Mailbox changes turned off" }
+        else if n == 0 { "No changes to apply" }
+        else if n == 1 { "Applied 1 change" } else { "Applied ${n} changes" }
+    s.say(words, .Quiet, "", .Nothing, 4000)
+}
+
+/// All checks and claims take place on the single SQLite owner. Review is
+/// entirely local. An intervening sync, action or Undo retires the choice.
+fn local_changes(mut db: sqlite.Db, mut logins: Vec<SignIn>, ask: ChangeRequest) -> str
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } {
+    for i in 0..logins.len() {
+        if logins[i].account != ask.account || logins[i].window_ticket == 0 { continue }
+        let login = logins[i].clone()
+        try {
+            if ask.choice != ChangeChoice.Review && ask.login != login.window_ticket {
+                return "{\"err\":\"Stale\"}"
+            }
+            if ask.choice == ChangeChoice.SignOut {
+                if !ask.leaving { return "{\"err\":\"Invalid\"}" }
+                post.transfer_options(mut db, login.account, false, false)?
+                let _ = try logins.remove(i)
+                return "{\"ok\":{\"MailboxChanges\":{}}}"
+            }
+            register_login(mut db, login, false)?
+            let rights = post.transfer_rights(mut db, ask.account)?
+            let rev = post.revision(mut db)?
+            let pending = (post.find_int(mut db, "SELECT count(*) FROM intents WHERE account=?1 AND state='queued'",
+                [.Text(ask.account.clone())])? ?? 0).to_u64()
+            let uncertain = (post.find_int(mut db, "SELECT count(*) FROM intents WHERE account=?1 AND state IN ('sending','uncertain')",
+                [.Text(ask.account.clone())])? ?? 0).to_u64()
+            if ask.choice == ChangeChoice.Review {
+                let enabled = if rights.write && login.write { "true" } else { "false" }
+                return "{\"ok\":{\"MailboxChanges\":{\"login\":${login.window_ticket},\"revision\":${rev},\"pending\":${pending},\"uncertain\":${uncertain},\"enabled\":${enabled}}}}"
+            }
+            if ask.revision != rev || ask.pending != pending || ask.uncertain != uncertain ||
+                ask.enabled != (rights.write && login.write) { return "{\"err\":\"Stale\"}" }
+            if ask.choice == ChangeChoice.Enable || ask.choice == ChangeChoice.Disable {
+                let write = ask.choice == ChangeChoice.Enable
+                if login.kind == "gmail" && write { return "{\"err\":\"ReadOnly\"}" }
+                if write == ask.enabled { return "{\"err\":\"Stale\"}" }
+                post.transfer_options(mut db, ask.account, rights.queue && login.send, write)?
+                logins[i].write = write
+                return "{\"ok\":{\"MailboxChanges\":{}}}"
+            }
+            if !ask.enabled || pending == 0 { return "{\"err\":\"Stale\"}" }
+            if post.path_state(mut db)?.path == "Offline" { return "{\"err\":\"Offline\"}" }
+            let result = Transfer { change_limit: std.num.min<u64>(pending, CHANGE_BATCH) }
+            if login.kind == "gmail" {
+                let link = provider.gmail_open(provider.GMAIL_API, provider.WireLimits {})?
+                defer provider.GmailLink.close(move link)
+                let who = link.profile(login.secret)?
+                if !who.address.eq_ignore_ascii_case(login.address) { fail provider.ProviderError.Authorization }
+                apply_google(mut db, mut link, login, mut result)?
+            } else {
+                let server = provider.MailServer { host: login.host.clone(), port: login.port }
+                let auth = login_auth(login.username, login.secret, login.oauth)
+                let link = provider.imap_open(server, auth, provider.WireLimits {}, provider.ImapLimits {})?
+                defer provider.ImapLink.close(move link)
+                apply_imap(mut db, mut link, login, mut result)?
+            }
+            let incomplete = if result.unresolved != 0 || result.applied < result.change_limit { "true" } else { "false" }
+            return "{\"ok\":{\"MailboxChanges\":{\"applied\":${result.applied},\"incomplete\":${incomplete}}}}"
+        } catch {
+            sqlite.SqliteError { .. } => return "{\"err\":\"Storage\"}"
+            post.Fault { .. } => return "{\"err\":\"Stale\"}"
+            provider.ProviderError.Authorization => return "{\"err\":\"SignInNeeded\"}"
+            _ => return "{\"err\":\"Offline\"}"
+        }
+    }
+    "{\"err\":\"ReadOnly\"}"
+}

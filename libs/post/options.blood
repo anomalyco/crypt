@@ -1,0 +1,54 @@
+namespace post
+
+/// A successful foreground pull establishes which operations can be
+/// prepared for a later transfer. This never authorizes network access:
+/// the next flush needs its own login and explicit send/write flags.
+pub fn init_transfer_options(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec("CREATE TABLE IF NOT EXISTS inbox_checks (
+        account TEXT PRIMARY KEY REFERENCES remotes(account) ON DELETE CASCADE,
+        answer TEXT NOT NULL CHECK(json_valid(answer))
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS transfer_options (
+        account TEXT PRIMARY KEY REFERENCES remotes(account) ON DELETE CASCADE,
+        queue_mail INTEGER NOT NULL CHECK (queue_mail IN (0,1)),
+        write_mail INTEGER NOT NULL CHECK (write_mail IN (0,1))
+    ) WITHOUT ROWID;")?
+}
+
+pub fn transfer_options(mut db: sqlite.Db, account: str, send: bool, write: bool)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    db.exec("BEGIN IMMEDIATE")?
+    errdefer rollback_quiet(mut db)
+    let _ = remote_gate(mut db, account)?
+    exec(mut db, "INSERT INTO transfer_options(account, queue_mail, write_mail) VALUES(?1, ?2, ?3)
+        ON CONFLICT(account) DO UPDATE SET queue_mail=excluded.queue_mail,write_mail=excluded.write_mail
+        WHERE queue_mail<>excluded.queue_mail OR write_mail<>excluded.write_mail",
+        [.Text(account.clone()), .Bool(send), .Bool(write)])?
+    let changed = db.changes() != 0
+    let withdrawn = if !write { dj_withdraw(mut db, account, 0)? } else { 0u64 }
+    if changed || withdrawn != 0 { let _ = bump(mut db)? }
+    db.exec("COMMIT")?
+}
+
+pub struct TransferOptions {
+    queue: bool = false
+    write: bool = false
+    remote: bool = false
+    imap: bool = false
+    archive: bool = false
+    trash: bool = false
+}
+
+pub fn transfer_rights(mut db: sqlite.Db, account: str) -> TransferOptions
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT r.provider, r.enabled AND coalesce(o.queue_mail,0) AND (r.provider='gmail' OR r.smtp_host!=''),
+            r.enabled AND coalesce(o.write_mail,0),
+            r.provider='gmail' OR EXISTS(SELECT 1 FROM places WHERE account=r.account AND role='archive'),
+            r.provider='gmail' OR EXISTS(SELECT 1 FROM places WHERE account=r.account AND role='trash')
+        FROM remotes r LEFT JOIN transfer_options o ON o.account=r.account WHERE r.account=?1")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    if !st.step()? { return TransferOptions {} }
+    TransferOptions { queue: st.int(1)? != 0, write: st.int(2)? != 0,
+        remote: true, imap: st.text(0)? == "imap", archive: st.int(3)? != 0, trash: st.int(4)? != 0 }
+}

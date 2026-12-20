@@ -1,0 +1,381 @@
+/// Detent × Strata in Blood (docs/style.md of the Rust app): the four flat tiers, what controls
+/// are made of, the measures and the type, for light and dark alike. Lead-owned. Every colour a
+/// pane paints comes from `Shell.look`; nothing has a gradient, a glow or a bar down an edge.
+/// The renderer blends in linear light, so every tint here is the opaque colour its CSS veil
+/// makes on the ground it sits on: use these, never a translucent white or ink of your own.
+namespace crypt
+
+// Measures, in points.
+pub const GUTTER: f32 = 8.0
+pub const BAND: f32 = 50.0
+pub const R_TRAY: f32 = 12.0
+pub const R_ROW: f32 = 6.0
+pub const R_SHEET: f32 = 16.0
+pub const R_SHEET_ROW: f32 = 10.0
+pub const R_FLOAT: f32 = 14.0
+pub const R_KEY: f32 = 8.0
+pub const R_WELL: f32 = 10.0
+pub const R_CELL: f32 = 7.0
+pub const R_KEYCAP: f32 = 5.0
+/// From the tray's edge: a row's fill, the unread dot's centre, the text column, the last character.
+pub const ROW_INSET: f32 = 6.0
+pub const DOT_X: f32 = 31.0
+pub const TEXT_X: f32 = 48.0
+pub const END_X: f32 = 22.0
+pub const TIME_W: f32 = 68.0
+/// A day's heading: 22 pt of air over 16 pt of words.
+pub const HEADING_H: f32 = 38.0
+pub const SPLIT_FROM: f32 = 960.0
+pub const SPLIT_LIST_W: u64 = 360
+pub const FOLDERS_W: f32 = 280.0
+pub const READER_MEASURE: f32 = 720.0
+pub const PALETTE_W: f32 = 680.0
+pub const PALETTE_ROW_H: f32 = 44.0
+pub const NOTICE_W: f32 = 420.0
+pub const NOTICE_H: f32 = 46.0
+
+// Type: size in points; weights are `ui.FACE_REGULAR`, `FACE_MEDIUM` (the sender), `FACE_SEMIBOLD`
+// (unread, the current tab), `FACE_TABULAR_MONO` never (times are FACE_REGULAR, right-aligned).
+pub const PT_ROW: f32 = 13.5
+pub const PT_CONTROL: f32 = 14.0
+pub const PT_META: f32 = 13.0
+pub const PT_DAY: f32 = 12.5
+pub const PT_TAB: f32 = 15.0
+pub const PT_BODY: f32 = 14.5
+pub const PT_TITLE: f32 = 26.0
+pub const PT_PALETTE: f32 = 20.0
+pub const PT_SMALL: f32 = 12.0
+/// Line heights that go with them.
+pub const LH_ROW: f32 = 18.0
+pub const LH_CONTROL: f32 = 20.0
+pub const LH_BODY: f32 = 22.0
+pub const LH_TITLE: f32 = 32.0
+
+/// One appearance: every colour the frame uses, opaque unless its name says otherwise.
+@derive(Copy)
+pub struct Look {
+    dark: bool
+    /// Tier 0, the window's ground; tier 1, the mail's page, and its one even hairline.
+    canvas: ui.Color
+    tray: ui.Color
+    tray_edge: ui.Color
+    /// Tier 2 (the notice) and tier 3 (the command menu, folders, settings) with their edges.
+    float: ui.Color
+    float_edge: ui.Color
+    sheet: ui.Color
+    sheet_edge: ui.Color
+    /// Laid over the tiers under a sheet. The one translucent colour.
+    scrim: ui.Color
+    /// A well's floor on each ground, and its rim there.
+    well_canvas: ui.Color
+    well_tray: ui.Color
+    well_sheet: ui.Color
+    well_edge: ui.Color
+    /// A key's face, its edge, and the face under the pointer and under a press.
+    key: ui.Color
+    key_edge: ui.Color
+    key_hover: ui.Color
+    key_press: ui.Color
+    /// A surface's one solid action and the words on it.
+    primary: ui.Color
+    on_primary: ui.Color
+    /// The list's cursor row; the row being read beside it (split); a sheet's row under the keys.
+    lift: ui.Color
+    reading: ui.Color
+    sheet_lift: ui.Color
+    /// A row picked with X: latched flat into the tray, a step under the cursor's lift.
+    picked: ui.Color
+    /// A hairline inside the tray or a sheet.
+    hair: ui.Color
+    text: ui.Color
+    body: ui.Color
+    muted: ui.Color
+    faint: ui.Color
+    /// Unread, keyboard focus, links, selection. Never a fill.
+    accent: ui.Color
+    warn: ui.Color
+    bad: ui.Color
+}
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+/// OpenCode with its own blue, the look the app comes in. The other built-in theme and the
+/// other accents are appearance.blood's (`look_of`).
+pub fn look_for(dark: bool) -> Look {
+    if dark {
+        Look {
+            dark: true
+            canvas: rgb(0x090909), tray: rgb(0x161616), tray_edge: rgb(0x262626)
+            float: rgb(0x202020), float_edge: rgb(0x3d3d3d)
+            sheet: rgb(0x252525), sheet_edge: rgb(0x414141)
+            scrim: ui.Color.srgb(0, 0, 0, 0.5)
+            well_canvas: rgb(0x060606), well_tray: rgb(0x0e0e0e), well_sheet: rgb(0x181818), well_edge: rgb(0x242424)
+            key: rgb(0x2f2f2f), key_edge: rgb(0x444444), key_hover: rgb(0x383838), key_press: rgb(0x2a2a2a)
+            primary: rgb(0x434343), on_primary: rgb(0xf3f3f3)
+            lift: rgb(0x303030), reading: rgb(0x3a3a3a), sheet_lift: rgb(0x383838)
+            picked: rgb(0x272727)
+            hair: rgb(0x292929)
+            text: rgb(0xf3f3f3), body: rgb(0xe8e8e8), muted: rgb(0xb7b7b7), faint: rgb(0xa4a4a4)
+            accent: rgb(0xa2bcff), warn: rgb(0xe0ae57), bad: rgb(0xfb9890)
+        }
+    } else {
+        Look {
+            dark: false
+            canvas: rgb(0xefefef), tray: rgb(0xfcfcfc), tray_edge: rgb(0xe6e6e6)
+            float: rgb(0xffffff), float_edge: rgb(0xe2e2e2)
+            sheet: rgb(0xffffff), sheet_edge: rgb(0xe2e2e2)
+            scrim: ui.Color.srgb(22, 22, 22, 0.16)
+            well_canvas: rgb(0xe3e3e3), well_tray: rgb(0xf0f0f0), well_sheet: rgb(0xf3f3f3), well_edge: rgb(0xdcdcdc)
+            key: rgb(0xffffff), key_edge: rgb(0xdedede), key_hover: rgb(0xf6f6f6), key_press: rgb(0xe9e9e9)
+            primary: rgb(0x161616), on_primary: rgb(0xfcfcfc)
+            lift: rgb(0xe2e2e2), reading: rgb(0xd8d8d8), sheet_lift: rgb(0xe9e9e9)
+            picked: rgb(0xeaeaea)
+            hair: rgb(0xe8e8e8)
+            text: rgb(0x161616), body: rgb(0x161616), muted: rgb(0x5b5b5b), faint: rgb(0x626262)
+            accent: rgb(0x2f5ae8), warn: rgb(0x7e4f04), bad: rgb(0xb3261e)
+        }
+    }
+}
+
+/// The look in force: `let k = s.look()` at the top of every draw function. The theme and the
+/// accent the person chose (appearance.blood); as it comes, `look_for` and nothing else.
+pub fn Shell.look(s: Shell) -> Look { look_of(s.prefs.theme, s.prefs.accent, s.prefs.dark) }
+
+/// A conversation row's height: two lines in split view's column, else one line at the chosen density.
+pub const SPLIT_ROW_H: f32 = 54.0
+pub fn row_height(s: Shell) -> f32 {
+    if two_line_rows(metrics(s)) { return SPLIT_ROW_H }
+    if s.prefs.density == 0 { 32.0 } else if s.prefs.density == 2 { 42.0 } else { 36.0 }
+}
+
+/// Fixed identities, so a field's id can be named without the frame that declares it. pane.blood
+/// declares exactly this chain: `v.stack("root")` > `v.col("frame")` > `v.row("body")` >
+/// `v.stack("tray")`; sheets (`sheet_layer`) are direct children of the root stack.
+pub fn root_id() -> ui.Id { ui.key("root") }
+pub fn tray_id() -> ui.Id { root_id().child("frame").child("body").child("tray") }
+
+/// Where the panes are, from the window's size and what is open. Pure: `Shell.draw`, `prepare`
+/// and `host_input` all read the same numbers, so what is drawn is what the pointer hits.
+@derive(Copy)
+pub struct Metrics {
+    band_extra: f32
+    width: f32
+    height: f32
+    /// The sidebar's width while it stands at the window's start, else 0 (leftnav.blood). The
+    /// tray then starts a gutter past it.
+    nav: f32
+    /// The tray: the mail's page, a gutter in from the window on three sides, under the band.
+    tray: ui.Rect
+    /// Split view is in force: the list keeps a column and the conversation reads beside it.
+    split: bool
+    /// The list's rows are on screen (false while a conversation covers them in Zen).
+    list_shown: bool
+    /// The rows' viewport (the list's own rect, a row's inset inside the tray's top and foot).
+    list: ui.Rect
+    /// The conversation's pane inside the tray, when one shows.
+    reader_shown: bool
+    reader: ui.Rect
+}
+
+pub fn metrics(s: Shell) -> Metrics {
+    let width = ui.nonneg_f32(s.vw)
+    let height = ui.nonneg_f32(s.vh)
+    // Fit the list and optional reading column in the room beside the sidebar.
+    let nav: f32 = if leftnav_on(s) { NAV_W } else { 0.0 }
+    let layout = s.prefs.layout
+    let nav_space: f32 = if nav > 0.0 { if layout == UiKind.Classic { nav } else { nav + GUTTER } } else { 0.0 }
+    let tray = if layout == UiKind.Classic {
+        ui.Rect.new(nav, BAND, ui.nonneg_f32(width - nav), ui.nonneg_f32(height - BAND))
+    } else if layout == UiKind.Mail {
+        let top: f32 = if mail_tabs_visible(s) { BAND + MAIL_TABS_H } else { BAND }
+        ui.Rect.new(GUTTER + nav_space, top, ui.nonneg_f32(width - 2.0 * GUTTER - nav_space), ui.nonneg_f32(height - top - GUTTER))
+    } else {
+        ui.Rect.new(GUTTER + nav_space, BAND, ui.nonneg_f32(width - 2.0 * GUTTER - nav_space), ui.nonneg_f32(height - BAND - GUTTER))
+    }
+    let want_split = match layout {
+        .Classic => true
+        .Mail => false
+        .Zen => s.prefs.split
+    }
+    let split = want_split && width - nav_space >= SPLIT_FROM && !s.search.open && !s.shelf.open &&
+        !(s.reader.open && !s.find.from_results && !s.find.reading.none())
+    let reading = s.reader.open
+    let list_shown = split || !reading
+    let list_w: f32 = if split { split_width(s, tray.w) } else { tray.w }
+    let list = ui.Rect.new(tray.x, tray.y + ROW_INSET, list_w, ui.nonneg_f32(tray.h - 2.0 * ROW_INSET))
+    let reader = if split {
+        ui.Rect.new(tray.x + list_w, tray.y, ui.nonneg_f32(tray.w - list_w), tray.h)
+    } else { tray }
+    let band_extra = ui.nonneg_f32(s.controls_end - (tray.x + DOT_X - PANE_KEY / 2.0))
+    Metrics { band_extra, nav, width, height, tray, split, list_shown, list, reader_shown: reading || split, reader }
+}
+
+pub fn font(pt: f32, face: u8) -> ui.slab.Font { ui.slab.Font.sized(pt, ui_face(face)) }
+
+pub fn font_end(pt: f32, face: u8) -> ui.slab.Font { ui.slab.Font.aligned(pt, ui_face(face), ui.TextAlign.Right) }
+
+pub fn font_mid(pt: f32, face: u8) -> ui.slab.Font { ui.slab.Font.aligned(pt, ui_face(face), ui.TextAlign.Center) }
+
+pub fn insets(left: f32, top: f32, right: f32, bottom: f32) -> ui.slab.Insets {
+    ui.slab.Insets { left, top, right, bottom }
+}
+
+/// Colours the text node declared last. `View.style` replaces a node's style (it keeps only its
+/// pad and clip), so call this on text and icon leaves alone.
+pub fn ink(mut v: ui.slab.View<Act>, color: ui.Color) {
+    v.style(ui.slab.Style { ink_color: .Some(color) })
+}
+
+/// A short label that hugs its words.
+pub fn label(mut v: ui.slab.View<Act>, key: str, text: str, f: ui.slab.Font, color: ui.Color) {
+    v.text_box(key, text, .Hug, .Hug, f)
+    ink(mut v, color)
+}
+
+/// One line that never wraps into view: `w` wide and `h` tall, with what doesn't fit cut at a
+/// word. Every sender, subject, preview, name and address goes through this, since the toolkit
+/// wraps long text instead of cutting it.
+pub fn line(mut v: ui.slab.View<Act>, key: str, text: str, w: ui.slab.Len, h: f32, f: ui.slab.Font, color: ui.Color) {
+    let cell = v.col(key, w, .Fixed(h), 0.0)
+    v.style(ui.slab.Style { clip_children: true })
+    v.text_box("t", text, .Fill, .Hug, f)
+    ink(mut v, color)
+    v.end(move cell)
+}
+
+/// The same square art slot on every desktop.
+pub fn symbol(mut v: ui.slab.View<Act>, key: str, name: str, box_pt: f32, pt: f32, color: ui.Color) {
+    if std.os.macos() {
+        v.sf_symbol(key, name, box_pt, pt, ui.FACE_REGULAR, .Color { color })
+        return
+    }
+    let stroke = ui.canvas.StrokeStyle { width: std.num.max<f32>(1.15, pt * 0.092), ink: color }
+    let mark = DeskMark { name: name.clone(), origin: (box_pt - pt) * 0.5, scale: pt / 20.0, stroke }
+    v.canvas(key, ui.slab.Size { w: box_pt, h: box_pt }, mark, desk_mark)
+}
+
+/// A one-point hairline across the open column.
+pub fn rule(mut v: ui.slab.View<Act>, key: str, color: ui.Color) {
+    v.spacer(key, .Fill, .Fixed(1.0))
+    v.style(ui.slab.Style { fill_color: .Some(color) })
+}
+
+/// The whole box of the open stack as one press target under decorative content: declare this
+/// first in a `v.stack`, then the content in a group marked `v.decorative()`. `lit` is
+/// `s.hover` (the control under the pointer), `rest` and `hover` its two fills, `name` what a
+/// screen reader says. Returns the control's id, to compare with `s.hover` or `s.focus`.
+pub fn hit(mut v: ui.slab.View<Act>, key: str, name: str, rest: ui.Color, hover: ui.Color, lit: ui.Id,
+    radius: f32, move msg: Act) -> ui.Id {
+    v.button_box(key, "", .Fill, .Fill, ui.slab.Font.body(), move msg)
+    let id = v.last_id()
+    v.style(ui.slab.Style {
+        fill_color: .Some(if id == lit { hover } else { rest }), ink_color: .Some(ui.Color.clear())
+        radius, focus_for: id
+    })
+    v.describe(0, name)
+    id
+}
+
+/// Tier 1: the tray. Apply to the tray's own container.
+pub fn tray_style(k: Look) -> ui.slab.Style {
+    ui.slab.Style {
+        fill_color: .Some(k.tray), border_w: 1.0, border_color: .Some(k.tray_edge), radius: R_TRAY
+        clip_children: true
+        shadow_blur: if k.dark { 0.0 } else { 2.0 }, shadow_dy: if k.dark { 0.0 } else { 1.0 }
+        shadow_alpha: if k.dark { 0.0 } else { 0.05 }
+    }
+}
+
+/// Tier 2: what floats over the tray and takes no keys (the notice).
+pub fn float_style(k: Look) -> ui.slab.Style {
+    ui.slab.Style {
+        overlay: true, blocks_input: true
+        fill_color: .Some(k.float), border_w: 1.0, border_color: .Some(k.float_edge), radius: R_FLOAT
+        clip_children: true
+        shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: if k.dark { 0.42 } else { 0.10 }
+    }
+}
+
+/// Tier 3: what takes the keys (the command menu, the folders, settings). Apply to the sheet's
+/// own container inside a `sheet_layer`.
+pub fn sheet_style(k: Look) -> ui.slab.Style {
+    ui.slab.Style {
+        overlay: true, blocks_input: true
+        fill_color: .Some(k.sheet), border_w: 1.0, border_color: .Some(k.sheet_edge), radius: R_SHEET
+        clip_children: true
+        shadow_blur: 72.0, shadow_dy: 28.0, shadow_alpha: if k.dark { 0.56 } else { 0.17 }
+    }
+}
+
+/// The modal layer a sheet stands in: a window-sized stack on the overlay layer that dims and
+/// blocks the tiers under it. Declare it as a direct child of the root stack, put a `hit` in it
+/// that closes the sheet, then the sheet. Close it with `v.end`.
+pub fn sheet_layer(mut v: ui.slab.View<Act>, key: str, k: Look) -> ui.slab.Group {
+    let layer = v.stack(key, .Fill, .Fill)
+    v.style(ui.slab.Style { overlay: true, blocks_input: true, fill_color: .Some(k.scrim) })
+    layer
+}
+
+/// A well: what is typed in or slides. `floor` is `k.well_canvas`, `k.well_tray` or `k.well_sheet`
+/// by the ground it is cut into.
+pub fn well_style(k: Look, floor: ui.Color, radius: f32) -> ui.slab.Style {
+    ui.slab.Style { fill_color: .Some(floor), border_w: 1.0, border_color: .Some(k.well_edge), radius }
+}
+
+/// A key: what is pressed. `lit` is whether the pointer is on it, `down` whether it is held.
+pub fn key_style(k: Look, lit: bool, down: bool, radius: f32) -> ui.slab.Style {
+    let face = if down { k.key_press } else if lit { k.key_hover } else { k.key }
+    ui.slab.Style {
+        fill_color: .Some(face), border_w: 1.0, border_color: .Some(k.key_edge), radius
+        ink_color: .Some(k.text)
+        shadow_blur: 1.5, shadow_dy: 1.0, shadow_alpha: if k.dark { 0.5 } else { 0.11 }
+    }
+}
+
+/// A surface's one solid action (Send).
+pub fn primary_style(k: Look, lit: bool, radius: f32) -> ui.slab.Style {
+    ui.slab.Style {
+        fill_color: .Some(k.primary), border_w: 1.0, border_color: .Some(if lit { k.muted } else { k.key_edge }), radius
+        ink_color: .Some(k.on_primary)
+        shadow_blur: 1.5, shadow_dy: 1.0, shadow_alpha: if k.dark { 0.5 } else { 0.11 }
+    }
+}
+
+/// Rune maps Control to Cmd, Alt to Option and the system key to Ctrl
+/// on Linux and Windows. Keep bindings logical and translate just the face.
+fn cap_title(text: str) -> str {
+    if std.os.macos() { return text.clone() }
+    if text == "⌘" { return "Ctrl" }
+    if text == "⌥" { return "Alt" }
+    if text == "⇧" { return "Shift" }
+    if text == "⌃" { return if std.os.windows() { "Win" } else { "Super" } }
+    if text == "↩" { return "Enter" }
+    if text == "⌫" { return "Backspace" }
+    text.clone()
+}
+
+/// A keycap ("⌘", "K", "Esc") at a letter's size. Decorative: it takes no input.
+pub fn keycap(mut v: ui.slab.View<Act>, key: str, text: str, k: Look) {
+    let cap = v.aligned(key, .Hug, .Fixed(20.0), 0.0, .Center)
+    v.style(ui.slab.Style {
+        fill_color: .Some(k.key), border_w: 1.0, border_color: .Some(k.key_edge), radius: R_KEYCAP
+        pad: ui.slab.Insets.xy(6.0, 0.0)
+    })
+    v.text_box("t", cap_title(text), .Hug, .Hug, font(PT_SMALL, ui.FACE_MEDIUM))
+    ink(mut v, k.muted)
+    v.end(move cap)
+}
+
+/// A labelled key the pointer presses (band and sheet buttons): `label` on a key face, `height`
+/// tall, hugging its words. Returns its id.
+pub fn key_button(mut v: ui.slab.View<Act>, key: str, text: str, height: f32, s: Shell, move msg: Act) -> ui.Id {
+    let k = s.look()
+    v.button_box(key, text, .Hug, .Fixed(height), font_mid(PT_CONTROL, ui.FACE_MEDIUM), move msg)
+    let id = v.last_id()
+    let st = key_style(k, id == s.hover, id == s.press, R_KEY)
+    v.style(ui.slab.Style { pad: ui.slab.Insets.xy(12.0, 0.0), focus_for: id, ..st })
+    id
+}
+
+/// A narrow list needs the second line for its subject, even when no reader is beside it.
+pub fn two_line_rows(m: Metrics) -> bool { m.split || m.list.w < 532.0 }

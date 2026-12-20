@@ -1,0 +1,805 @@
+namespace crypt
+
+/// One request is in flight at a time. A reply always belongs to the request
+/// the shell popped, even if a view changed or an event arrived in between.
+priv struct Pump {
+    wake_at: u64 = 0
+    resuming: bool = false
+    checking: bool = false
+    waiting: bool = false
+    fault: str = ""
+    import_path: str = ""
+    importing: bool = false
+    setup_ticket: u64 = 0
+    google: u64 = 0
+    confirm_google: bool = false
+    microsoft: u64 = 0
+    confirm_microsoft: bool = false
+    file_active: bool = false
+    reconnecting: bool = false
+}
+
+priv fn imported(mut s: Shell, ok: bool) {
+    if !ok {
+        s.say("Couldn’t import this message.", .Warn, "", .Nothing, 4500)
+        return
+    }
+    let _ = reduce(mut s, Act.Refresh)
+    s.say("Message imported", .Quiet, "", .Nothing, 3500)
+}
+
+priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { NativeDesktop } {
+    match event {
+        .GoogleVisit { ticket, url } => {
+            if p.google == ticket && setup_awaits(s, ticket) && url.starts_with("${provider.CONSENT_AUTHORIZE}?") &&
+                NativeDesktop.open_link(url) == 1 { return }
+            if setup_awaits(s, ticket) { setup_unsubmit(mut s, "Couldn’t open your browser.") }
+        }
+        .GoogleConfirm { ticket } => {
+            if p.google == ticket && setup_awaits(s, ticket) && s.setup.step is .Held {
+                s.setup.step = .Connecting
+                p.confirm_google = true
+            }
+        }
+        // Only Microsoft's own sign-in page is ever opened, and only for the form that asked.
+        .MicrosoftVisit { ticket, url } => {
+            if p.microsoft == ticket && setup_awaits(s, ticket) && s.setup.microsoft.active &&
+                provider.ms_authorize_url_ok(url) && NativeDesktop.open_link(url) == 1 { return }
+            if setup_awaits(s, ticket) { setup_unsubmit(mut s, "Couldn’t open your browser.") }
+        }
+        .MicrosoftConfirm { ticket } => {
+            if p.microsoft == ticket && setup_awaits(s, ticket) && s.setup.microsoft.active && s.setup.step is .Held {
+                s.setup.step = .Connecting
+                p.confirm_microsoft = true
+            }
+        }
+        .Expired { account } => {
+            setup_signed_out(mut s, account)
+            let words = expired_words(s, account)
+            if s.draft.open {
+                s.say(words, .Warn, "", .Nothing, 6500)
+            } else {
+                s.say(words, .Warn, "Sign in", .SetupAgain, 9000)
+                s.notice.account = account.clone()
+            }
+        }
+        .WarmImages { plans } => photo_warm(mut s, plans)
+        .Sessions { online, authorized, incoming, writable, signed, blocked } => {
+            autosync_apply_sessions(mut s, online, authorized, incoming, writable, signed, blocked)
+        }
+        .WakeAt { at } => {
+            p.wake_at = at
+            if s.automatic && at != 0 && (s.next_incoming == 0 || at < s.next_incoming) {
+                s.next_incoming = at
+            }
+        }
+        .Ready => {
+            if p.reconnecting {
+                p.reconnecting = false
+                notice(mut s, "{\"type\":\"ready\"}")
+            }
+        }
+        .Answer { result } => {
+            p.waiting = false
+            if p.resuming {
+                p.resuming = false
+                place_received(mut s, result)
+            } else if p.checking {
+                p.checking = false
+                let v = json_value(result)
+                let next = wire_num(v, "next")
+                if next != 0 { s.next_incoming = next }
+                let ok = word(v, "ok")
+                if ok == "Changed" { red_refresh(mut s) }
+                else if ok == "NoChange" { request(mut s, .Directory) }
+            } else if p.setup_ticket != 0 {
+                let ticket = p.setup_ticket
+                p.setup_ticket = 0
+                p.google = 0
+                p.confirm_google = false
+                p.microsoft = 0
+                p.confirm_microsoft = false
+                setup_finish(mut s, ticket, result)
+            } else if p.file_active {
+                p.file_active = false
+                file_finished(mut s, result)
+            } else if p.importing {
+                p.importing = false
+                imported(mut s, word(json_value(result), "ok") == "Configured")
+            } else { deliver(mut s, result) }
+        }
+        .Notice { frame } => notice(mut s, frame)
+        .Stopped { fault } => {
+            p.fault = fault.clone()
+            p.reconnecting = false
+            if !p.waiting && s.net.queue.len() == 0 { notice(mut s, "{\"type\":\"stopped\"}") }
+        }
+    }
+}
+
+priv fn pump(mut p: Pump, mut s: Shell, mut w: ui.slab.Window<Act>, tx: std.sync.Sink<Work>,
+             rx: std.sync.Channel<MailEvent>, blocking: bool) -> bool needs { NativeDesktop, NativeKeychain } {
+    if p.fault == "Offline" && !p.waiting && s.net.queue.len() > 0 && !blocking {
+        if tx.try_send(Work.Reconnect) is .Ok(_) {
+            p.fault = ""
+            p.reconnecting = true
+        } else {
+            p.fault = "Closed"
+        }
+    }
+    // Don't let a stream of service notifications starve the display link.
+    for _i in 0..64u64 {
+        if p.fault.len() == 0 {
+            let pending = rx.try_recv()
+            match move pending {
+                .Ok(ev) => {
+                    receive_mail(mut p, mut s, ev)
+                    w.invalidate()
+                    continue
+                }
+                .Err(.Closed) => p.fault = "Closed"
+                .Err(.Empty) => ()
+            }
+        }
+        if p.google != 0 && p.waiting && (p.confirm_google || !setup_awaits(s, p.google)) {
+            let accept = p.confirm_google && setup_awaits(s, p.google)
+            if tx.try_send(Work.GoogleDecision { ticket: p.google, accept }) is .Ok(_) {
+                p.google = 0
+                p.confirm_google = false
+            }
+        }
+        if p.microsoft != 0 && p.waiting && (p.confirm_microsoft || !setup_awaits(s, p.microsoft)) {
+            let accept = p.confirm_microsoft && setup_awaits(s, p.microsoft)
+            if tx.try_send(Work.MicrosoftDecision { ticket: p.microsoft, accept }) is .Ok(_) {
+                p.microsoft = 0
+                p.confirm_microsoft = false
+            }
+        }
+        if p.reconnecting {
+            if !blocking { return true }
+            let ev = try { rx.recv()? } catch { std.sync.ChannelClosed {} => return false }
+            receive_mail(mut p, mut s, ev)
+            continue
+        }
+        if !p.waiting {
+            // An attachment's move that no longer fits the draft as it stands is put away
+            // here, unsent, before anything is asked (files.blood).
+            if reorder_lapsed(mut s) { w.invalidate(); continue }
+            let command = if s.returning.draft {
+                p.resuming = true
+                Work.ResumeDraft { owner: s.prefs.session.owner.clone(), id: s.prefs.session.draft.clone() }
+            } else if s.setup.open && s.setup.google.active && s.setup.step is .Asking {
+                // Capture and service operations never launch consent.
+                if blocking || p.fault != "" { setup_unsubmit(mut s, "Open a window to sign in."); continue }
+                let .Some(entry) = google_take(mut s) else { w.invalidate(); continue }
+                p.google = entry.ticket
+                p.setup_ticket = entry.ticket
+                w.invalidate()
+                Work.SignInGoogle { entry: move entry }
+            } else if s.setup.open && s.setup.microsoft.active && s.setup.step is .Asking {
+                // Capture and service operations never launch consent.
+                if blocking || p.fault != "" { setup_unsubmit(mut s, "Open a window to sign in."); continue }
+                let .Some(entry) = microsoft_take(mut s) else { w.invalidate(); continue }
+                p.microsoft = entry.ticket
+                p.setup_ticket = entry.ticket
+                w.invalidate()
+                Work.SignInMicrosoft { entry: move entry }
+            } else if setup_take(mut s) is .Some(entry) {
+                p.setup_ticket = entry.ticket
+                w.invalidate()
+                Work.SignInImap { entry: move entry }
+            } else if s.file is .Transfer { job } && !s.draft.saving {
+                p.file_active = true
+                // Bind after a pending save: a concurrent edit may have
+                // moved this window to a new, independently saved copy.
+                // A move of an attachment always names the revision whose order it was made
+                // from, whichever way the service keeps a concurrent edit.
+                let ordering = job is .Reorder { .. }
+                let revision: Option<i64> = if s.dir.keep_copy || ordering { .Some(s.draft.revision) } else { .None }
+                Work.File { job: job.clone(), draft: s.draft.id.clone(), revision }
+            } else if p.import_path.len() > 0 {
+                p.importing = true
+                let path = move p.import_path
+                p.import_path = ""
+                Work.Import { path }
+            } else if !blocking && p.fault == "" && s.automatic && s.clock.now_ms >= s.next_incoming &&
+                !s.draft.dirty && !s.setup.open && s.net.queue.len() == 0 && !s.net.down &&
+                s.dir.network != "Offline" {
+                s.next_incoming = s.clock.now_ms + AUTOSYNC_INTERVAL_MS
+                p.checking = true
+                Work.CheckIncoming
+            } else {
+                let .Some(json) = pop_request(mut s) else { return true }
+                if s.net.flying is .Some(r) && r.kind is .FolderRead { account, folder, .. } {
+                    Work.FolderRead { account: account.clone(), folder: folder.clone() }
+                } else if s.net.flying is .Some(r) && r.kind is .UploadDraft { account, id, revision } {
+                    Work.UploadDraft { account: account.clone(), id: id.clone(), revision }
+                } else if s.net.flying is .Some(r) && r.kind is .MailboxChanges { ask } {
+                    Work.MailboxChanges { ask: ask.clone() }
+                } else if s.net.flying is .Some(r) && r.release is .Some(pick) {
+                    Work.Release { pick: pick.clone() }
+                } else if s.net.flying is .Some(r) && r.kind is .Discover { account, smtp, .. } && account != "" {
+                    Work.ImapSettings { account: account.clone(), smtp }
+                } else if s.net.flying is .Some(r) && r.kind is .Rule { ask: .Filters { path, .. } } {
+                    // The filter file an import's person chose is read by this process's own
+                    // worker (rulebook_import.blood): typed work, never a service's command.
+                    Work.Filters { path: path.clone() }
+                } else if s.net.flying is .Some(r) && r.kind is .Know { .. } {
+                    // A question or a brief is this process's own store's alone to answer.
+                    Work.LocalAnswer { json }
+                } else if s.net.flying is .Some(r) && r.kind is .SignInApps { ask } {
+                    // This window's sign-in apps are its own worker's alone to list or change.
+                    Work.SignInApps { ask: ask.clone() }
+                } else { Work.Command { json } }
+            }
+            p.waiting = true
+            if p.fault.len() == 0 && tx.try_send(command) is .Err(_) { p.fault = "Closed" }
+        }
+        if p.fault.len() > 0 {
+            let result = "{\"err\":${std.json.encode(p.fault)}}"
+            receive_mail(mut p, mut s, .Answer { result })
+            w.invalidate()
+            if blocking { return false }
+            continue
+        }
+        if !blocking { return true }
+        let event = try { rx.recv()? } catch { std.sync.ChannelClosed {} => return false }
+        receive_mail(mut p, mut s, event)
+        w.invalidate()
+    }
+    !blocking
+}
+
+priv fn route(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell, ev: ui.HostEvent)
+    -> bool needs { ui.WindowHost } {
+    if ev.kind == ui.EV_QUIT { return false }
+    if ev.kind == ui.EV_KEY || ev.kind == ui.EV_TEXT || ev.kind == ui.EV_DOWN || ev.kind == ui.EV_SCROLL ||
+        ev.kind == ui.EV_COMMIT || ev.kind == ui.EV_PREEDIT { s.returning = Returning {} }
+    if (ev.kind == ui.EV_FOCUS || ev.kind == ui.EV_BLUR) && s.dir.loaded {
+        request(mut s, .Foreground { on: ev.kind == ui.EV_FOCUS })
+        if ev.kind == ui.EV_FOCUS { ui.slab.dispatch(mut w, mut s, Act.Refresh) }
+    }
+    if ev.kind == ui.EV_RESIZE {
+        resize(mut s, ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
+        w.invalidate()
+    }
+    // A wheel comes in the screen's points whatever the text size: it is the page's at the
+    // scale in force before anything reads it (text_size.blood).
+    let sent = if ev.kind == ui.EV_SCROLL { text_size_scroll(ev, sh.ui_scale()) } else { ev }
+    if host_input(mut s, mut w, mut sh, sent) { return !w.quit }
+    sh.route_event(sent, mut w, mut s)
+}
+
+priv fn capture_input(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell, g: Gesture, ns: u64)
+    -> bool needs { ui.WindowHost, std.sys.Fs } {
+    match g {
+        .Key { code, mods } => {
+            let plain = code > 32 && code < 127 && (mods & 13u32) == 0
+            let typed = if (mods & 2u32) != 0 && code >= 97 && code <= 122 { code - 32 } else { code }
+            let ev = if plain { ui.HostEvent { kind: ui.EV_TEXT, a: 0, b: typed, mods, t_ns: ns } }
+                     else { ui.HostEvent { kind: ui.EV_KEY, a: code, b: 0, mods, t_ns: ns } }
+            route(mut s, mut w, mut sh, ev)
+        }
+        .Type { text } => {
+            if !s.typing && !s.draft.open { return false }
+            let at: u64 = 0
+            while at < text.len() {
+                let ch = std.text.scalar_at(text, at).to_i32()
+                at += std.text.scalar_len(text.byte(at))
+                let kind = if ch == 10 || ch == 13 { ui.EV_KEY } else { ui.EV_TEXT }
+                let ev = ui.HostEvent { kind, a: if kind == ui.EV_KEY { 13 } else { 0 }, b: ch, mods: 0, t_ns: ns }
+                if !route(mut s, mut w, mut sh, ev) { return false }
+            }
+            true
+        }
+        .Drop { paths } => attach_paths(mut s, paths.clone())
+        .File { path } => {
+            // An import of filters that waits for its file takes it (rulebook_import.blood).
+            if rule_import_wants(s) { return rule_import_file(mut s, path) }
+            if s.file is .Idle && can_attach(s) { s.file = .Choose }
+            if s.file is .Destination { .. } && (std.sys.Fs.exists(path) ?? true) { return false }
+            file_chosen(mut s, path)
+        }
+        .Drag { x, y, end_x, end_y } => {
+            for kind in [ui.EV_MOVE, ui.EV_DOWN, ui.EV_MOVE, ui.EV_UP] {
+                let ev = ui.HostEvent { kind, a: x * 16, b: y * 16, mods: 0, t_ns: ns }
+                if !route(mut s, mut w, mut sh, ev) { return false }
+                if kind == ui.EV_DOWN { x = end_x; y = end_y }
+            }
+            true
+        }
+        .Click { x, y, mods } => {
+            for kind in [ui.EV_MOVE, ui.EV_DOWN, ui.EV_UP] {
+                let ev = ui.HostEvent { kind, a: x * 16, b: y * 16, mods, t_ns: ns }
+                if !route(mut s, mut w, mut sh, ev) { return false }
+            }
+            true
+        }
+    }
+}
+
+priv fn capture(l: Launch, mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell,
+                tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+                fetch: std.sync.Sink<PhotoJob>, loaded: std.sync.Channel<PhotoReply>) -> u8
+    needs { ui.WindowHost, NativeDesktop, NativeKeychain, std.sys.Time, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    w.prefer(.Instant)
+    let launch_link = l.mailto != ""
+    let launch_cite = l.cite != ""
+    let p = Pump {}
+    let now = wall_ms()
+    let ns = std.sys.Clock.now()
+    w.rebase_clock(ns)
+    for i in 0..(l.inputs.len() + 1) {
+        if i != 0 && !capture_input(mut s, mut w, mut sh, l.inputs[i - 1], ns) { return 4 }
+        // Settle the search debounce, focus transfers and any follow-up reads.
+        for dt in [0u64, 450, 32] {
+            now += dt
+            ns += dt * 1_000_000
+            w.input(mut s, .Tick { now_ns: ns })
+            let _ = clock(mut s, now)
+            if !pump(mut p, mut s, mut w, tx, rx, true) { return 1 }
+            // The pictures the open messages carry are asked for, read and set before the
+            // frame is taken.
+            while pictures_turn(mut s, mut sh) {
+                if !pump(mut p, mut s, mut w, tx, rx, true) { return 1 }
+            }
+            photo_capture(mut s, mut sh, fetch, loaded)
+            // A look at one of Files' files: its picture is decoded before the frame is taken.
+            let _ = shelf_look_turn(mut s, mut sh)
+            if s.print_next {
+                // A capture never shows the print panel: the pages are laid out and that is all.
+                let all = s.print_all
+                s.print_next = false
+                s.print_all = false
+                if all { print_rehearse_all(mut s) } else { print_rehearse(mut s) }
+            }
+            if launch_link && s.dir.loaded {
+                launch_link = false
+                compose_link(mut s, l.mailto)
+            }
+            if launch_cite && s.dir.loaded {
+                launch_cite = false
+                jump_launch(mut s, l.cite)
+            }
+            if pop_url(mut s) is .Some(url) { follow_link(mut s, url, true) }
+            // The text size the profile keeps, in a frame of the same pixels (text_size.blood).
+            text_size_capture(mut s, mut w, mut sh, l.width, l.height)
+            prepare(mut s, mut w, mut sh)
+            w.invalidate()
+            let k = w.step_host(s, mut sh)
+            let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), k, false)
+            after_present(mut s, mut sh)
+            if w.quit { return 4 }
+        }
+    }
+    if !sh.screenshot(l.capture) { std.sys.Stdio.eprintln("Could not save the native frame."); return 4 }
+    0
+}
+
+/// Settings follow the selected profile. An in-memory demo has no settings file.
+pub fn preferences(b: Backend) -> str needs { std.sys.Env, std.sys.Fs } {
+    match b {
+        .Local { path, .. } => if path == ":memory:" { "" } else { "${path}.json" }
+        .Service { .. } => {
+            let .Some(path) = store_path(Launch {}) else { return "" }
+            "${path}.service.json"
+        }
+    }
+}
+
+priv fn load_settings(mut s: Shell, path: str) needs { std.sys.Fs } {
+    if path == "" { return }
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if st.kind is .File && st.len <= 8_388_608 {
+            let saved = std.sys.Fs.read_text(path)?
+            apply_prefs(mut s, saved)
+        }
+    } catch {
+        std.sys.IoError { .. } => return
+        std.Malformed { .. } => return
+    }
+}
+
+priv fn save_settings(s: Shell, path: str, initial: str) -> bool needs { std.sys.Fs } {
+    if path == "" { return true }
+    let value = prefs_json(s)
+    if value == initial { return true }
+    try {
+        std.sys.Fs.write_atomic(path, value)?
+        true
+    } catch { std.sys.IoError { .. } => return false }
+}
+
+pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str>, writable: Vec<str>, mut sh: ui.WindowShell,
+    tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, fetch: std.sync.Sink<PhotoJob>, loaded: std.sync.Channel<PhotoReply>, ntx: std.sync.Sink<NativeJob>, nrx: std.sync.Channel<NativeReply>)
+    -> u8 needs { ui.WindowHost, NativeDesktop, NativeKeychain, std.sys.Time, std.sys.Zone, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let s = start()
+    s.setup.google.bundled = kc_bundled_google_id() != "" && kc_bundled_google_secret() != ""
+    s.setup.microsoft.bundled = kc_bundled_ms_id() != ""
+    s.out.online_send = authorized.clone()
+    s.bound_imap = incoming.clone()
+    s.bound_write = writable.clone()
+    s.online = l.online && !l.service && !l.demo
+    s.photos.local = !l.service && !l.demo && picture_decoder()
+    let today = wall_ms()
+    outgoing_zone(mut s, zone_probe(today))
+    // A connected window waits for the initial path before fetching any
+    // history. A service controls its own route; captures have no OS events.
+    let observe = std.os.macos() && l.mode is .Window && !l.service && !l.demo
+    if observe { s.photos.route = "" }
+    let route_seen: u64 = 0
+    let first_check = l.online && observe
+    if l.online && !observe { request(mut s, .CheckMail) }
+    set_import(mut s, !l.service)
+    // Questions and the brief are for a mailbox this process keeps itself, never a service's.
+    set_local_mail(mut s, !l.service)
+    setup_offer(mut s, !l.service && !l.demo && secure_input())
+    defer { s.setup.entry.secret.wipe() }
+    load_settings(mut s, settings)
+    native_init(mut s, l, settings)
+    if l.mode is .Window && l.online && !l.offline && !l.service && !l.demo && s.prefs.auto_sync {
+        s.automatic = true
+        s.next_incoming = today + AUTOSYNC_INITIAL_MS
+    }
+    let initial = prefs_json(s)
+    let view_dir = if !l.service && l.mode is .Window && settings != "" { std.path.parent(settings) ?? "" } else { "" }
+    let last_view = ""
+    let remember = !l.service && settings != "" && (l.mode is .Window || l.resume)
+    if remember && l.mailto == "" { place_begin(mut s, today) }
+    defer {
+        if !save_settings(s, settings, initial) {
+            std.sys.Stdio.eprintln("Could not save settings.")
+        }
+    }
+    resize(mut s, l.width.to_f32(), l.height.to_f32())
+    let w = ui.slab.Window.open<Act>(NODE_CAP, l.width.to_f32(), l.height.to_f32())
+    // A text size is offered where the host can scale its window (text_size.blood).
+    s.text_size_offered = sh.has_cap(ui.CAP_UI_SCALE)
+    if l.mode is .Capture {
+        s.photos.capture = true
+        let code = capture(l, mut s, mut w, mut sh, tx, rx, fetch, loaded)
+        if remember && code == 0 { let _ = place_keep(mut s, wall_ms(), true, s.draft.open, s.in_body) }
+        return code
+    }
+
+    if install_native(sh, !l.service) { w.prefer(.Instant) }
+    system_install(mut s, l, sh)
+    initial = prefs_json(s)
+    system_restore_frame(s, l, remember)
+    let crash_draft = crash_draft_open(settings, !l.service && !l.demo && l.mode is .Window)
+    // The full-size content view extends behind the unified title bar. Keep ten points
+    // beyond the rightmost traffic light; headless captures have no window buttons.
+    if std.os.macos() { s.controls_end = 89.0 }
+    let resize_cursor = false
+    // What the menu bar was last told of its commands (native.blood `menu_sync`).
+    let bar = BarMasks {}
+    beacon_install(mut s, l)
+    awaken_serve(l, sh.host_handle())
+    defer { status_hide(mut s, mut sh); native_shutdown(mut s, mut sh) }
+    let p = Pump {}
+    let empty = ui.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
+    let ev = std.buf.filled<ui.HostEvent>(64, empty)
+    let launch_link = l.mailto != ""
+    let launch_cite = l.cite != ""
+    let incoming_mail = std.os.macos()
+    let closing = false
+    let writing = false
+    let in_body = false
+    let keep_at = today + 2000
+    // Links that later launches of this profile handed over (awaken.blood), oldest first.
+    let handed: Vec<str> = []
+    let esc_dir = ""
+    loop {
+        if observe && !closing {
+            let next = NativeDesktop.network()
+            if next != 0 && next != route_seen {
+                route_seen = next
+                let path = match next {
+                    1 => "Offline"
+                    2 => "Metered"
+                    3 => "Constrained"
+                    4 => "Unmetered"
+                    _ => "Unknown"
+                }
+                s.photos.route = path.clone()
+                if path != "Unmetered" && path != "Unknown" { s.photos.warm.clear() }
+                request(mut s, .Network { path })
+                if first_check && next != 1 {
+                    first_check = false
+                    request(mut s, .CheckMail)
+                }
+            }
+        }
+        if !closing && l.mode is .Window { esc_prepare(mut s, mut esc_dir) }
+        file_panel(mut s)
+        if s.signature.changed {
+            s.signature.changed = false
+            if save_settings(s, settings, initial) { initial = prefs_json(s) }
+            else { s.say("Couldn’t save this signature.", .Warn, "", .Nothing, 6000); w.invalidate() }
+        }
+        // Snippets are the person's own words too: kept as soon as one changes (snippets.blood).
+        if s.snip.changed {
+            s.snip.changed = false
+            if save_settings(s, settings, initial) { initial = prefs_json(s) }
+            else { s.say("Couldn’t save this snippet.", .Warn, "", .Nothing, 6000); w.invalidate() }
+        }
+        // Spaces are the profile's own as well: kept as soon as one is made, changed or removed (spaces.blood).
+        if s.space_desk.changed {
+            s.space_desk.changed = false
+            if save_settings(s, settings, initial) { initial = prefs_json(s) }
+            else { s.say("Couldn’t save this space.", .Warn, "", .Nothing, 6000); w.invalidate() }
+        }
+        // The pinned labels are the profile's own too: kept as soon as one is pinned or taken
+        // off the tabs (inbox_tabs.blood).
+        if s.tab_desk.changed {
+            s.tab_desk.changed = false
+            if save_settings(s, settings, initial) { initial = prefs_json(s) }
+            else { s.say("Couldn’t save the pinned tabs.", .Warn, "", .Nothing, 6000); w.invalidate() }
+        }
+        // The person's shortcuts are kept as soon as one changes (keymap_acts.blood).
+        if s.keydesk.changed {
+            s.keydesk.changed = false
+            if save_settings(s, settings, initial) { initial = prefs_json(s) }
+            else { s.say("Couldn’t save shortcuts.", .Warn, "", .Nothing, 6000); w.invalidate() }
+        }
+        let now = wall_ms()
+        if now / 86_400_000 != today / 86_400_000 {
+            today = now
+            outgoing_zone(mut s, zone_probe(now))
+            w.invalidate()
+        }
+        if clock(mut s, now) { w.invalidate() }
+        if p.wake_at != 0 && now >= p.wake_at && !closing && !p.waiting {
+            p.wake_at = 0
+            ui.slab.dispatch(mut w, mut s, Act.Refresh)
+        }
+        if !closing && beacon_turn(mut s, sh.host_handle()) { w.invalidate() }
+        if !closing { status_turn(mut s, mut sh) }
+        if !closing && native_turn(mut s, mut sh, ntx, nrx) { w.invalidate() }
+        if s.native.prefs_dirty {
+            s.native.prefs_dirty = false
+            if save_settings(s, settings, initial) { initial = prefs_json(s) }
+            else { s.say("Couldn’t save settings.", .Warn, "", .Nothing, 6000); w.invalidate() }
+        }
+        if awaken_turn(mut s, mut sh, mut handed, closing) { w.invalidate() }
+        let _ = pump(mut p, mut s, mut w, tx, rx, false)
+        if !closing && photo_take(mut s, loaded) { w.invalidate() }
+        // A message's own pictures: what arrived is decoded and set into its text, and what
+        // an unfolded message still names is asked for at once.
+        if pictures_turn(mut s, mut sh) {
+            w.invalidate()
+            let _ = pump(mut p, mut s, mut w, tx, rx, false)
+        }
+        if !closing { photo_turn(mut s, fetch) }
+        if system_turn(mut s, sh, closing) { w.invalidate() }
+        if !closing && crash_draft_restore(mut crash_draft, mut s) { w.invalidate() }
+        crash_draft_turn(mut crash_draft, s, now, closing)
+        if remember && !closing && now >= keep_at {
+            keep_at = now + 2000
+            let moved = system_capture_frame(mut s, now)
+            if (place_keep(mut s, now, false, s.draft.open, s.in_body) || moved) && save_settings(s, settings, initial) {
+                initial = prefs_json(s)
+            }
+            if view_dir.len() > 0 {
+                let snap = view_state_from_shell(s, now)
+                let encoded = view_state_json(snap)
+                if encoded != last_view {
+                    if view_state_save(view_dir, snap) { last_view = encoded }
+                }
+            }
+        }
+        // A look at one of Files' files (shelf_look.blood): a picture that arrived is decoded
+        // and shown, and the texture of one put away is let go.
+        if shelf_look_turn(mut s, mut sh) { w.invalidate() }
+        if find_unsaved(mut s) {
+            if save_settings(s, settings, initial) { initial = prefs_json(s) }
+            else { s.say("Couldn’t save this search.", .Warn, "", .Nothing, 6000); w.invalidate() }
+        }
+        if !closing && s.dir.loaded && !s.covered() && !s.draft.busy && !s.draft.saving && !s.draft.sending {
+            if launch_link {
+                launch_link = false
+                compose_link(mut s, l.mailto)
+                w.invalidate()
+            } else if launch_cite {
+                launch_cite = false
+                jump_launch(mut s, l.cite)
+                w.invalidate()
+            } else if incoming_mail {
+                let url = panel_path(6, "")
+                if url == "" { incoming_mail = false }
+                else if paper.word_at(url, 0, "mailto:") {
+                    sh.set_visible(true)
+                    compose_link(mut s, url)
+                    w.invalidate()
+                } else if mail_link_like(url) || paper.word_at(url, 0, "inbox://") {
+                    sh.set_visible(true)
+                    if !s.picking() { jump_launch(mut s, url) }
+                    else { s.say(JUMP_RETURN, .Quiet, "", .Nothing, 5000) }
+                    w.invalidate()
+                }
+            } else if awaken_ready(s, handed) {
+                awaken_open(mut s, mut handed)
+                w.invalidate()
+            }
+        }
+        if pop_url(mut s) is .Some(url) {
+            follow_link(mut s, url, false)
+            w.invalidate()
+        }
+        if s.copy_next.len() > 0 {
+            if !closing {
+                if !sh.clipboard_write(s.copy_next) {
+                    s.say("Couldn’t copy to the clipboard.", .Quiet, "", .Nothing, 3000)
+                    s.copy_archive = Key {}
+                } else {
+                    if s.copy_notice != "" {
+                        s.say(s.copy_notice.clone(), .Quiet, "", .Nothing, 2500)
+                    }
+                    code_after_copy(mut s)
+                }
+                w.invalidate()
+            }
+            s.copy_next = ""
+            s.copy_notice = ""
+            s.copy_archive = Key {}
+        }
+        if s.print_next {
+            // The person's own Print…, in a real window: the system's panel, over this one.
+            let all = s.print_all
+            s.print_next = false
+            s.print_all = false
+            if l.mode is .Window && !closing {
+                if all { print_all_conversation(mut s, sh.host_handle()) } else { print_conversation(mut s, sh.host_handle()) }
+            }
+            w.invalidate()
+        }
+        if !closing && l.mode is .Window && esc_open_pending(mut s, mut esc_dir) { w.invalidate() }
+        if closing && !p.waiting && !p.reconnecting && s.net.queue.len() == 0 {
+            if !s.draft.dirty && !s.draft.saving && !s.draft.filing {
+                crash_draft_clear(mut crash_draft)
+                if remember {
+                    let _ = system_capture_frame(mut s, now)
+                    let _ = place_keep(mut s, now, true, writing, in_body)
+                }
+                return 0
+            }
+            // A save failed. Bring back the same composer, including the last
+            // keystroke, even when the native close button already hid it.
+            closing = false
+            s.draft.open = true
+            s.draft.close_after_save = false
+            s.draft.fault = "Couldn’t save this draft. Try again before closing."
+            sh.set_visible(true)
+            w.invalidate()
+        }
+        // The text size the person chose is the window's own scale, taken before the frame is
+        // laid out (text_size.blood). The Mac's window buttons keep their place on the screen,
+        // so the band's room for them follows. The choice is kept as soon as it is taken.
+        if text_size_turn(mut s, mut w, mut sh) {
+            if std.os.macos() { s.controls_end = text_size_controls_end(sh.ui_scale()) }
+            if save_settings(s, settings, initial) { initial = prefs_json(s) }
+            else { s.say("Couldn’t save text size.", .Warn, "", .Nothing, 6000); w.invalidate() }
+        }
+        prepare(mut s, mut w, mut sh)
+        if std.os.macos() {
+            let hover = split_hover(s, metrics(s))
+            if hover != resize_cursor {
+                let _ = NativeDesktop.divider(if hover { 1 } else { 0 })
+                resize_cursor = hover
+            }
+        }
+        let k = w.step_host(s, mut sh)
+        if !(k is .Idle) {
+            let _ = sh.present(mut w, k, w.wants_frame())
+            after_present(mut s, mut sh)
+            system_cursor_after_present(mut s)
+        }
+        // A password is asked for only after the frame that says so is shown.
+        if !closing && setup_prompt(mut s) { w.invalidate(); continue }
+        // The menu bar's items say what their commands may do in the frame just shown.
+        menu_sync(s, mut bar)
+        // An import's filter file is chosen in the system's panel once the menu has gone.
+        if !closing && rule_import_panel(mut s) { w.invalidate(); continue }
+        let wait: u64 = if w.wants_frame() { 16 } else { 200 }
+        let n = {
+            let into = std.buf.slice_mut<ui.HostEvent>(mut ev, 0, 64)
+            sh.poll_window(wait, mut into, mut w, ui.slab.OutlineText {})
+        }
+        for i in 0..n {
+            let e = ev[i]
+            if e.kind == MBAR_EVENT {
+                // A pick in the menu bar (native.blood). It is asked again whether it acts in
+                // the state as it is now. An Edit command goes on from here as the key it
+                // stands for, to whatever has that key below.
+                let id: u64 = if e.a > 0 { e.a.to_u64() } else { 0 }
+                if !std.os.macos() || closing || !mbar_allows(s, id) { continue }
+                let key = mbar_key(id, e.t_ns)
+                if key.kind != ui.EV_KEY {
+                    s.returning = Returning {}
+                    if mbar_act(mut s, id) is .Some(act) { ui.slab.dispatch(mut w, mut s, act) }
+                    continue
+                }
+                e = key
+            }
+            if e.kind == 203 && std.os.macos() {
+                incoming_mail = true
+                sh.set_visible(true)
+                if s.draft.open { s.say("Close this draft to open the email link.", .Quiet, "", .Nothing, 5000) }
+                continue
+            }
+            if e.kind == CLOSE_HIDE_EVENT && std.os.macos() {
+                if !closing && s.prefs.keep_running {
+                    sh.set_visible(false)
+                }
+                continue
+            }
+            if e.kind == REOPEN_EVENT && std.os.macos() {
+                if !closing {
+                    sh.set_visible(true)
+                    w.invalidate()
+                }
+                continue
+            }
+            if e.kind == CONTACTS_EVENT && std.os.macos() {
+                native_contacts_updated(mut s)
+                w.invalidate()
+                continue
+            }
+            if e.kind == 202 {
+                if native_files(mut s, 3) { w.invalidate() }
+                continue
+            }
+            if std.os.macos() && (e.kind == MENU_EVENT || (e.kind == ui.EV_HOTKEY && e.a == MENU_COMPOSE.to_i32())) {
+                if !closing && s.beacon.menu.presented && s.prefs.menu_bar {
+                    sh.set_visible(true)
+                    if e.kind == MENU_EVENT { status_pick(mut s, e.a, e.b) }
+                    else if s.beacon.menu.shortcut { status_pick(mut s, 1, s.beacon.menu.generation.to_i32()) }
+                    w.invalidate()
+                }
+                continue
+            }
+            if e.kind == BEACON_EVENT && std.os.macos() {
+                // A pressed banner brings the window forward for its conversation.
+                if beacon_wake(mut s) { sh.set_visible(true) }
+                w.invalidate()
+                continue
+            }
+            let polish_ev = system_event(mut s, e)
+            if polish_ev != 0u8 {
+                if polish_ev == 2u8 && !closing {
+                    route_seen = 0
+                    s.next_incoming = 0
+                    if s.dir.loaded {
+                        request(mut s, .Directory)
+                        if s.online || s.setup.signed.len() != 0 { request(mut s, .CheckMail) }
+                    }
+                }
+                w.invalidate()
+                continue
+            }
+            if e.kind == ui.EV_KEY && e.mods == 1 && e.a == 118 &&
+                s.draft.open && s.focus == fid_body() && !s.palette.open && !s.prefs_open && native_files(mut s, 5) {
+                w.invalidate()
+                continue
+            }
+            if !l.service && !s.setup.open && s.signature.address == "" && e.kind == ui.EV_KEY && e.mods == 1 && e.a == 111 {
+                if p.import_path.len() == 0 { p.import_path = panel_path(0, "") }
+                continue
+            }
+            if !route(mut s, mut w, mut sh, e) {
+                // Finish accepted work asynchronously: neither a slow service
+                // nor a final save may block the window's event loop.
+                w.quit = false
+                if s.setup.open { setup_close(mut s) }
+                if !closing { writing = s.draft.open && !s.draft.sending; in_body = s.in_body }
+                if !closing && s.draft.open && !s.draft.sending {
+                    ui.slab.dispatch(mut w, mut s, Act.DraftClose)
+                }
+                s.automatic = false
+                closing = true
+                break
+            }
+        }
+    }
+}

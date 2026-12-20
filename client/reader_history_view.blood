@@ -1,0 +1,112 @@
+/// A long conversation's earlier messages, as the reader shows them (reader_history.blood
+/// reads them; parts/thread.rs `earlier_row` of the Rust app): one quiet line over the first
+/// message here that says how many messages are before it, the whole of it the press that
+/// brings the page before, and the conversation held still when that page lands above what
+/// is being read.
+///
+/// Nothing comes by itself as the conversation is scrolled: the line is the one way to the
+/// earlier messages besides the command menu's "Show earlier messages", a find in the
+/// conversation that the service answered with them, and a message opened from a search, a
+/// link or a reminder. While a page is on its way the line says so and takes no press.
+namespace crypt
+
+/// What the line says: how many messages are before the first one here, as the service
+/// counted the conversation, or that they are on their way. A count it can't vouch for (the
+/// conversation changed under the cursor) is left out, never guessed.
+pub fn rh_words(s: Shell) -> str {
+    let n = rh_hidden(s)
+    let what = if n == 0 { "earlier messages" } else if n == 1 { "1 earlier message" } else { "${fmt_count(n)} earlier messages" }
+    if s.reader.asked != "" { return "Getting ${what}…" }
+    "Show ${what}"
+}
+
+/// The same count beside the command menu's "Show earlier messages".
+pub fn rh_detail(s: Shell) -> str {
+    let n = rh_hidden(s)
+    if n == 0 { return "" }
+    if n == 1 { return "1 not shown" }
+    "${fmt_count(n)} not shown"
+}
+
+/// The line over a long conversation's first message here, in a folded message's own box
+/// (`RD_FOLD_H`, its words where a sender's stand), as far over that message as a message
+/// before it would be. A screen reader hears what it says as a button's name; while the page
+/// is on its way the button is dimmed and nothing lights under the pointer.
+pub fn rh_row(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+    let getting = s.reader.asked != ""
+    let words = rh_words(s)
+    let cell = v.col("earlier", .Fill, .Hug, 0.0)
+    let under: f32 = if s.reader.messages.len() > 0 && s.reader.messages[0].open { 18.0 } else { 2.0 }
+    v.pad(insets(0.0, 0.0, 0.0, under))
+    let box = v.stack("row", .Fill, .Fixed(RD_FOLD_H))
+    // `rd_hit`'s press and fill, with the one mark a control may carry saying both its name
+    // and that it is dimmed.
+    v.button_box("show", "", .Fill, .Fill, ui.slab.Font.body(), Act.MessagesEarlier)
+    let id = v.last_id()
+    let lit = id == s.hover && !getting
+    v.style(ui.slab.Style {
+        fill_color: .Some(if lit { k.lift } else { ui.Color.clear() }), ink_color: .Some(ui.Color.clear())
+        radius: R_ROW
+    })
+    v.describe(if getting { ui.slab.DISABLED } else { 0u8 }, words)
+    let row = v.aligned("words", .Fill, .Fill, 8.0, .Baseline)
+    v.decorative()
+    v.pad(insets(RD_BLEED, RD_WORDS_Y, RD_BLEED, 0.0))
+    let tone = if lit { k.muted } else { k.faint }
+    symbol(mut v, "up", "chevron.up", 12.0, 10.0, tone)
+    line(mut v, "count", words, .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), tone)
+    v.end(move row)
+    v.end(move box)
+    v.end(move cell)
+}
+
+/// Where a message's first line starts, from the conversation's top, as the frame the window
+/// holds laid it out. Its box begins with the space that parts it from the message before
+/// (reader.blood `rd_message`), which the conversation's first message has none of: the line
+/// is measured, not the box. None when that frame has no such box.
+fn rh_top(w: ui.slab.Window<Act>, pane: ui.Id, id: ui.Id) -> Option<f32> {
+    let all = w.slab.v.decl.find(pane.child("across"))?
+    let box = w.slab.v.decl.find(id)?
+    let laid = w.slab.laid.target.len()
+    if all.to_u64() >= laid || box.to_u64() >= laid { return .None }
+    let air = w.slab.v.decl.style_of(box.to_u64()).pad.top
+    .Some(w.slab.laid.target[box.to_u64()].y + air - w.slab.laid.target[all.to_u64()].y)
+}
+
+/// Before a frame (shell.blood `prepare`, ahead of everything else that lays one out):
+/// earlier messages were put above the ones shown since the last frame, `Reader.shift` of
+/// them. What is read stays where it stood.
+///
+/// The new messages are folded, and they change the conversation only above the first box
+/// they cannot touch: the first message that was here when it is unfolded, else the last of
+/// the folded ones it began with (they and the new ones stand as one run now, and a run
+/// always shows its last). That box is found in the frame on screen, by the place it had
+/// then, and in the frame laid out from the model as it is now; the conversation is moved by
+/// how far it went, at once and without a spring, so everything from it down is drawn where
+/// it was. A frame that never showed the box (the conversation was not on screen, or it was
+/// folded and unfolded in the same turn) moves nothing. True when the conversation moved.
+pub fn rh_settle(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+    let shift = s.reader.shift
+    if shift == 0 { return false }
+    s.reader.shift = 0
+    let n = s.reader.messages.len()
+    if !s.reader.open || s.draft.open || shift >= n { return false }
+    let at = shift
+    while at + 1 < n && !s.reader.messages[at].open && !s.reader.messages[at + 1].open { at += 1 }
+    let m = metrics(s)
+    let pane = rd_scroll_id(s, m)
+    let .Some(was) = rh_top(w, pane, rd_message_id(s, m, at - shift)) else { return false }
+    w.invalidate()
+    let _ = w.step_host(s, mut sh)
+    let .Some(now) = rh_top(w, pane, rd_message_id(s, m, at)) else { return false }
+    let .Some(view) = w.slab.v.decl.find(pane) else { return false }
+    let .Some(all) = w.slab.v.decl.find(pane.child("across")) else { return false }
+    let laid = w.slab.laid.target.len()
+    if view.to_u64() >= laid || all.to_u64() >= laid { return false }
+    let most = ui.nonneg_f32(w.slab.laid.target[all.to_u64()].h - w.slab.laid.target[view.to_u64()].h)
+    let dy = now - was
+    if dy == 0.0 { return false }
+    if w.eph.scroll_by(pane, dy, most, w.now_ns) { w.scroll_moved = true }
+    w.invalidate()
+    true
+}

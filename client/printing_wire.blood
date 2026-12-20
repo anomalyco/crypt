@@ -1,0 +1,195 @@
+/// A printed conversation as plain data: a title, then paragraphs, each followed by its runs.
+/// At most 32 MiB, 1024 bytes of title, 100000 paragraphs and 65535 runs per paragraph.
+/// `mac/printing.m` reads this layout. Offsets and lengths are in bytes, integers little-endian,
+/// distances in quarter points. The title and each run's text are UTF-8.
+///
+/// Header     0 CPL1    4 paras   8 bar    10 title length   12 bar colour   16 grid colour   20 title
+/// Paragraph  0 kind    1 align   2 flags   3 quote    4 indent   6 hang   8 tail   10 after
+///           12 lead   14 table  16 row    18 col     19 cols    20 fill  24 runs   26 pad   28 runs follow
+/// Run        0 face    1 flags   2 size    4 color    8 fill    12 length           16 text
+namespace crypt
+
+pub const PW_KIND_TEXT: u8 = 0
+pub const PW_KIND_RULE: u8 = 1
+pub const PW_KIND_CELL: u8 = 2
+
+/// No page ends right under it: it stays with what follows.
+pub const PW_KEEP: u8 = 1
+/// One line, cut where the line ends.
+pub const PW_ONE_LINE: u8 = 2
+/// Its band is the band of the paragraph before it: the space between the two is painted too.
+pub const PW_JOIN: u8 = 4
+
+pub const PW_FACE_REGULAR: u8 = 0
+pub const PW_FACE_MEDIUM: u8 = 1
+pub const PW_FACE_SEMIBOLD: u8 = 2
+pub const PW_FACE_BOLD: u8 = 3
+pub const PW_FACE_MONO: u8 = 4
+pub const PW_FACE_MONO_BOLD: u8 = 5
+
+pub const PW_ITALIC: u8 = 1
+pub const PW_UNDER: u8 = 2
+pub const PW_STRIKE: u8 = 4
+pub const PW_RAISED: u8 = 8
+pub const PW_LOWERED: u8 = 16
+
+pub const PW_MAX_BYTES: u64 = 33554432
+pub const PW_MAX_PARAS: u64 = 100000
+pub const PW_MAX_RUNS: u64 = 65535
+pub const PW_MAX_TITLE: u64 = 1024
+
+/// One paragraph, rule or table cell, with its own spacing.
+@derive(Copy)
+pub struct PrintPara {
+    /// `PW_KIND_*`.
+    kind: u8 = 0
+    /// 0 start, 1 centre, 2 end.
+    align: u8 = 0
+    /// `PW_KEEP`, `PW_ONE_LINE` and `PW_JOIN` bits.
+    flags: u8 = 0
+    /// Quotation bars beside it, 0 to 6.
+    quote: u8 = 0
+    /// Where its lines start, in points from the left edge.
+    indent: f32 = 0.0
+    /// Points its first line starts to the left of `indent`.
+    hang: f32 = 0.0
+    /// Inset from the right edge, in points.
+    tail: f32 = 0.0
+    /// Points above it, written as `after` on the paragraph before it.
+    before: f32 = 0.0
+    /// Extra points between its lines.
+    lead: f32 = 0.0
+    /// The table this cell belongs to, counted from 1; 0 for none.
+    table: u16 = 0
+    /// Its row in the table.
+    row: u16 = 0
+    /// Its column in the row.
+    col: u8 = 0
+    /// Columns in the table.
+    cols: u8 = 0
+    /// Colour behind the paragraph. A clear top byte means no fill.
+    fill: u32 = 0
+    /// Points the fill reaches above and below its lines.
+    pad: f32 = 0.0
+}
+
+/// The style of one run of text.
+@derive(Copy)
+pub struct PrintInk {
+    /// `PW_FACE_*`.
+    face: u8 = 0
+    /// `PW_ITALIC`, `PW_UNDER`, `PW_STRIKE`, `PW_RAISED` and `PW_LOWERED` bits.
+    flags: u8 = 0
+    /// Type size in points.
+    size: f32 = 10.5
+    /// Text colour, `0xRRGGBB`. The top byte is ignored.
+    color: u32 = 0
+    /// Colour behind the text. A clear top byte means no fill.
+    fill: u32 = 0
+}
+
+/// A plan being written: `new`, then `para` and its `run`s in reading order, then `seal`.
+/// `bytes` is what the print view is handed.
+pub struct PrintPlan {
+    /// The header, title and complete records so far.
+    bytes: std.bytes.Bytes
+    /// Paragraphs written.
+    paras: u32 = 0
+    /// Byte offset of the last paragraph's record when `paras` is not 0.
+    open: u64 = 0
+    /// Runs written into the open paragraph.
+    runs: u32 = 0
+    /// The plan ran out of room for a paragraph or a run.
+    full: bool = false
+}
+
+fn pw_quarters(x: f32) -> u16 {
+    if !(x > 0.0) { return 0 }
+    if x > 16383.0 { return 65532 }
+    (x * 4.0 + 0.5).to_u16()
+}
+
+fn pw_fill(c: u32) -> u32 {
+    if (c & 0xFF000000) == 0 { 0 } else { 0xFF000000 | (c & 0x00FFFFFF) }
+}
+
+/// A plan with no paragraphs yet. `title` names the print job; `bar` is the step between
+/// quotation bars in points, `bar_color` their ink and `grid_color` a table's lines.
+pub fn PrintPlan.new(title: str, bar: f32, bar_color: u32, grid_color: u32) -> PrintPlan {
+    let n = std.num.min(title.len(), PW_MAX_TITLE)
+    while n > 0 && !title.is_char_boundary(n) { n -= 1 }
+    let bytes = std.bytes.Bytes.with_capacity(20 + n)
+    bytes.push_str("CPL1")
+    bytes.push_u32_le(0)
+    bytes.push_u16_le(pw_quarters(bar))
+    bytes.push_u16_le(n.to_u16())
+    bytes.push_u32_le(bar_color & 0x00FFFFFF)
+    bytes.push_u32_le(grid_color & 0x00FFFFFF)
+    bytes.push_str_range(title, 0, n)
+    PrintPlan { bytes }
+}
+
+/// Start a paragraph. Only a paragraph that fits adds space after the one before it.
+pub fn PrintPlan.para(mut p: PrintPlan, a: PrintPara) -> bool {
+    if p.full { return false }
+    let at = p.bytes.len()
+    if p.paras.to_u64() >= PW_MAX_PARAS || at + 28 > PW_MAX_BYTES {
+        p.full = true
+        return false
+    }
+    if p.paras > 0 { p.bytes.put_u16_le(p.open + 10, pw_quarters(a.before)) }
+    let indent = pw_quarters(a.indent)
+    p.bytes.push_byte(if a.kind > PW_KIND_CELL { PW_KIND_TEXT } else { a.kind })
+    p.bytes.push_byte(if a.align > 2 { 0 } else { a.align })
+    p.bytes.push_byte(a.flags)
+    p.bytes.push_byte(std.num.min<u8>(a.quote, 6))
+    p.bytes.push_u16_le(indent)
+    p.bytes.push_u16_le(std.num.min(pw_quarters(a.hang), indent))
+    p.bytes.push_u16_le(pw_quarters(a.tail))
+    p.bytes.push_u16_le(0)
+    p.bytes.push_u16_le(pw_quarters(a.lead))
+    p.bytes.push_u16_le(a.table)
+    p.bytes.push_u16_le(a.row)
+    p.bytes.push_byte(a.col)
+    p.bytes.push_byte(a.cols)
+    p.bytes.push_u32_le(pw_fill(a.fill))
+    p.bytes.push_u16_le(0)
+    p.bytes.push_u16_le(pw_quarters(a.pad))
+    p.open = at
+    p.runs = 0
+    p.paras += 1
+    true
+}
+
+/// Add the whole characters in `text[from..to]` to the open paragraph as one run.
+pub fn PrintPlan.run(mut p: PrintPlan, ink: PrintInk, text: str, from: u64, to: u64) {
+    if p.paras == 0 || p.full || p.runs.to_u64() >= PW_MAX_RUNS { return }
+    let hi = std.num.min(to, text.len())
+    let lo = std.num.min(from, hi)
+    while lo < hi && !text.is_char_boundary(lo) { lo += 1 }
+    while hi > lo && !text.is_char_boundary(hi) { hi -= 1 }
+    if lo == hi { return }
+    let n = hi - lo
+    if p.bytes.len() + 16 + n > PW_MAX_BYTES {
+        p.full = true
+        return
+    }
+    let size = pw_quarters(ink.size)
+    p.bytes.push_byte(if ink.face > PW_FACE_MONO_BOLD { PW_FACE_REGULAR } else { ink.face })
+    p.bytes.push_byte(ink.flags & 31)
+    p.bytes.push_u16_le(if size < 16 { 16 } else if size > 400 { 400 } else { size })
+    p.bytes.push_u32_le(ink.color & 0x00FFFFFF)
+    p.bytes.push_u32_le(pw_fill(ink.fill))
+    p.bytes.push_u32_le(n.to_u32())
+    p.bytes.push_str_range(text, lo, n)
+    p.runs += 1
+    p.bytes.put_u16_le(p.open + 24, p.runs.to_u16())
+}
+
+/// Add all of `text` to the open paragraph as one run.
+pub fn PrintPlan.words(mut p: PrintPlan, ink: PrintInk, text: str) {
+    p.run(ink, text, 0, text.len())
+}
+
+/// Write the paragraph count into the header.
+pub fn PrintPlan.seal(mut p: PrintPlan) { p.bytes.put_u32_le(4, p.paras) }

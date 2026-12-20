@@ -1,0 +1,277 @@
+/// The look at a file in Files as the frame shows it (shelf_look.blood has its state): the
+/// band's row while the look holds the tray, the look itself in the tray's own place (plain text
+/// in a centred column, a picture fitted to the pane on a light plate where dark ink needs one,
+/// or the one quiet line a waiting or refused look says), its keys, and the nodes it may declare.
+/// Nothing here keeps state: every node is declared from `Shell`, every control sends an `Act`,
+/// and every colour and measure is the frame's own.
+namespace crypt
+
+/// Slack kept on the band's estimated width for the file's name (`PT_TAB` semibold).
+const SLV_NAME_FIT: f32 = 0.90
+/// From the tray's side to a text's column, and over and under its lines.
+const SLV_TEXT_SIDE: f32 = 28.0
+const SLV_TEXT_TOP: f32 = 24.0
+const SLV_TEXT_FOOT: f32 = 40.0
+/// Between one line of the file and the next: a line that wraps keeps its own closer together,
+/// so the file's lines stay told apart.
+const SLV_LINE_GAP: f32 = 3.0
+const SLV_CUT_GAP: f32 = 14.0
+/// Around a picture, between it and its size line, its soft corners, and its light plate.
+const SLV_PIC_MARGIN: f32 = 24.0
+const SLV_PIC_GAP: f32 = 16.0
+const SLV_PIC_SOFT: f32 = 64.0
+const SLV_PIC_R: f32 = 4.0
+const SLV_PLATE_PAD: f32 = 6.0
+const SLV_PLATE_R: f32 = 6.0
+
+// The band.
+
+/// The band while the look has the tray: the way back to the files in the folders' place, the
+/// file's name in the tabs' room with its start and end kept, where the cursor stands among the
+/// files, and the keys for the file before and after, saving it, and opening its conversation.
+pub fn shelf_look_band(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
+    let n = s.shelf.files.len()
+    if s.shelf.at >= n { return }
+    let at = s.shelf.at
+    let f = s.shelf.files[at]
+    let full = if f.name.len() > 0 { f.name } else { "Attachment" }
+    let said = shelf_count(at, n, s.shelf.total, s.shelf.capped)
+    let keys_w: f32 = if n > 1 { 4.0 * PANE_KEY + 6.0 } else { 2.0 * PANE_KEY + 2.0 }
+    let count_w: f32 = if said.len() > 0 { pane_guess_w(said, PT_META) + 10.0 } else { 0.0 }
+    let room = ui.nonneg_f32(m.tray.w - m.band_extra - TEXT_X - END_X + 8.0 - 12.0 - count_w - keys_w) * SLV_NAME_FIT
+    let name = middle_fit(full, pane_guess_w(full, PT_TAB), room)
+    let band = v.aligned("band", .Fill, .Fixed(BAND), 0.0, .Center)
+    v.pad(insets(m.tray.x + m.band_extra + DOT_X - PANE_KEY / 2.0, 0.0,
+        ui.nonneg_f32(m.width - (m.tray.x + m.tray.w - END_X + 8.0)), 0.0))
+    let _ = pane_key(mut v, s, k, "back", "chevron.left", 15.0, "Back to files", Act.Back)
+    v.spacer("lead", .Fixed(TEXT_X - DOT_X - PANE_KEY / 2.0), .Fill)
+    pane_where(mut v, k, name, k.text)
+    slv_band_end(mut v, s, k, at, n, said)
+    v.end(move band)
+}
+
+/// The band's end while the look is up: where the cursor is among the files, then the keys that
+/// step to the file before and after (when more than one is listed), save this file, and open
+/// the conversation it came with.
+fn slv_band_end(mut v: ui.slab.View<Act>, s: Shell, k: Look, at: u64, n: u64, said: str) {
+    v.spacer("air", .Fixed(12.0), .Fill)
+    if said.len() > 0 {
+        label(mut v, "count", said, font(PT_META, ui.FACE_REGULAR), k.faint)
+        v.spacer("gap", .Fixed(10.0), .Fill)
+    }
+    let keys = v.aligned("keys", .Hug, .Fill, 2.0, .Center)
+    if n > 1 {
+        let _ = pane_key(mut v, s, k, "up", "chevron.up", 13.0, "Previous file",
+            Act.Shelf { act: ShelfAct.Prev })
+        let _ = pane_key(mut v, s, k, "down", "chevron.down", 13.0, "Next file",
+            Act.Shelf { act: ShelfAct.Next })
+    }
+    let _ = pane_key(mut v, s, k, "save", "square.and.arrow.down", 14.0, "Save file…",
+        Act.Shelf { act: ShelfAct.SaveAt { index: at } })
+    let _ = pane_key(mut v, s, k, "open", "envelope", 14.0, "Open conversation",
+        Act.Shelf { act: ShelfAct.ReadAt { index: at } })
+    v.end(move keys)
+}
+
+// The tray.
+
+/// Files' look in the tray, filling its parent: the look at the cursor's file, named for it.
+pub fn draw_shelf_look(s: Shell, m: Metrics, mut v: ui.slab.View<Act>) {
+    if s.shelf.at >= s.shelf.files.len() { return }
+    let f = s.shelf.files[s.shelf.at]
+    let name = if f.name.len() > 0 { f.name } else { "Attachment" }
+    slv_look(s, m, name, mut v)
+}
+
+/// The look itself, for whoever shows it (Files here, the conversation being read in
+/// reader_preview_view.blood), filling its parent inside a group keyed by `s.shelf_look.ask`
+/// so each looking has its own identity and a text never opens where an earlier one was
+/// scrolled. `name` is what the file is called, for a screen reader.
+fn slv_look(s: Shell, m: Metrics, name: str, mut v: ui.slab.View<Act>) {
+    let k = s.look()
+    let pane = v.stack("look", .Fill, .Fill)
+    let looking = v.col_ix(s.shelf_look.ask, .Fill, .Fill, 0.0)
+    match s.shelf_look.phase {
+        .Text => slv_text(mut v, s, k, m, name)
+        .Picture => slv_picture(mut v, s, k, m, name)
+        .Asking | .Decoding => slv_waiting(mut v, s, k, m)
+        .Refused => slv_refused(mut v, s, k, m, s.shelf_look.words, s.shelf_look.again)
+        .Closed => ()
+    }
+    v.end(move looking)
+    v.end(move pane)
+}
+
+/// Plain text in a scroll view filling the pane: one centred column at the reader's measure,
+/// each line its own node so long lines wrap without being cut. An empty line is an empty text
+/// box, which the toolkit gives one line's height, so every line of the file stands on the same
+/// pitch. One quiet line follows when the file goes on past what is shown.
+fn slv_text(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics, name: str) {
+    let measure = std.num.min<f32>(READER_MEASURE, ui.nonneg_f32(m.tray.w - 2.0 * SLV_TEXT_SIDE))
+    let body = font(PT_BODY, ui.FACE_REGULAR)
+    let page = v.scroll("text", .Fill, .Fill, 0.0)
+    let across = v.row("across", .Fill, .Hug, 0.0)
+    v.spacer("lead", .Fill, .Fixed(1.0))
+    let column = v.col("column", .Fixed(measure), .Hug, SLV_LINE_GAP)
+    v.pad(insets(0.0, SLV_TEXT_TOP, 0.0, SLV_TEXT_FOOT))
+    v.describe(0, "Preview of ${name}")
+    for i in 0..s.shelf_look.lines.len() {
+        let cell = v.col_ix(i, .Fill, .Hug, 0.0)
+        v.text_box("t", s.shelf_look.lines[i], .Fill, .Hug, body)
+        ink(mut v, k.body)
+        v.end(move cell)
+    }
+    if s.shelf_look.cut {
+        v.spacer("cut_air", .Fill, .Fixed(SLV_CUT_GAP))
+        v.text_box("cut", "The rest of this file isn’t shown.", .Fill, .Hug, font(PT_META, ui.FACE_REGULAR))
+        ink(mut v, k.faint)
+    }
+    v.end(move column)
+    v.spacer("trail", .Fill, .Fixed(1.0))
+    v.end(move across)
+    v.end(move page)
+}
+
+/// A picture centred on the pane, never larger than its own pixels, with its pixel dimensions in
+/// one quiet line under it. Dark ink on a clear ground stands on the reader's light plate when
+/// the tray is dark, with the plate's room taken off first so the whole still fits.
+fn slv_picture(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics, name: str) {
+    if s.shelf_look.tex.is_none() || s.shelf_look.px_w == 0 || s.shelf_look.px_h == 0 {
+        let words = if s.shelf_look.words.len() > 0 {
+            s.shelf_look.words
+        } else {
+            "This picture can’t be shown."
+        }
+        slv_refused(mut v, s, k, m, words, s.shelf_look.again)
+        return
+    }
+    let pad: f32 = if s.shelf_look.plate && k.dark { SLV_PLATE_PAD } else { 0.0 }
+    let room_w = ui.nonneg_f32(m.tray.w - 2.0 * SLV_PIC_MARGIN - 2.0 * pad)
+    let room_h = ui.nonneg_f32(m.tray.h - 2.0 * SLV_PIC_MARGIN - SLV_PIC_GAP - PANE_META_LH - 2.0 * pad)
+    let (w, h) = slv_fit(s.shelf_look.px_w, s.shelf_look.px_h, room_w, room_h)
+    let mid = v.col("picture", .Fill, .Fill, 0.0)
+    v.pad(insets(SLV_PIC_MARGIN, SLV_PIC_MARGIN, SLV_PIC_MARGIN, SLV_PIC_MARGIN))
+    v.spacer("over", .Fill, .Fill)
+    let across = v.row("across", .Fill, .Hug, 0.0)
+    v.spacer("lead", .Fill, .Fixed(1.0))
+    let pic = v.col("pic", .Fixed(w + 2.0 * pad), .Fixed(h + 2.0 * pad), 0.0)
+    v.describe(0, "Preview of ${name}")
+    if pad > 0.0 {
+        v.style(ui.slab.Style {
+            fill_color: .Some(rgb(0xececec)), radius: SLV_PLATE_R, pad: ui.slab.Insets.all(pad)
+        })
+    } else if w >= SLV_PIC_SOFT && h >= SLV_PIC_SOFT {
+        v.style(ui.slab.Style { radius: SLV_PIC_R, clip_children: true })
+    }
+    v.image("i", ui.slab.Size { w, h }, s.shelf_look.tex)
+    v.end(move pic)
+    v.spacer("trail", .Fill, .Fixed(1.0))
+    v.end(move across)
+    v.spacer("air", .Fill, .Fixed(SLV_PIC_GAP))
+    let dims = "${s.shelf_look.px_w} × ${s.shelf_look.px_h}"
+    pane_words(mut v, "size", dims, PT_META, ui.FACE_REGULAR, k.faint)
+    v.spacer("under", .Fill, .Fill)
+    v.end(move mid)
+}
+
+/// A picture's size in points inside `room_w × room_h`: one point a pixel at most (`scale <= 1.0`,
+/// never enlarged), shrunk by one factor on both sides when the room is smaller so its aspect is
+/// kept, and clamped to at least `1.0` pt a side; a `0`-pixel side or a room axis that is not
+/// finite and positive (`!(room > 0.0)`) gives `(1.0, 1.0)`.
+fn slv_fit(px_w: u32, px_h: u32, room_w: f32, room_h: f32) -> (f32, f32) {
+    if px_w == 0 || px_h == 0 { return (1.0, 1.0) }
+    if !std.f32.is_finite(room_w) || !std.f32.is_finite(room_h) || !(room_w > 0.0) || !(room_h > 0.0) {
+        return (1.0, 1.0)
+    }
+    let pw = px_w.to_f32()
+    let ph = px_h.to_f32()
+    let scale: f32 = 1.0
+    if room_w / pw < scale { scale = room_w / pw }
+    if room_h / ph < scale { scale = room_h / ph }
+    let w = pw * scale
+    let h = ph * scale
+    let fit_w: f32 = if !std.f32.is_finite(w) || w < 1.0 { 1.0 } else { w }
+    let fit_h: f32 = if !std.f32.is_finite(h) || h < 1.0 { 1.0 } else { h }
+    (fit_w, fit_h)
+}
+
+/// What a look on its way says: nothing for the first `SL_QUIET_MS` so a file that answers at
+/// once never flashes it, then one quiet line on the pane's optical centre.
+fn slv_waiting(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
+    let mid = v.col("state", .Fill, .Fill, 0.0)
+    v.pad(insets(24.0, 0.0, 24.0, m.tray.h * 0.12))
+    v.spacer("over", .Fill, .Fill)
+    if s.clock.now_ms >= s.shelf_look.asked_ms + SL_QUIET_MS {
+        pane_words(mut v, "words", "Loading preview…", PT_CONTROL, ui.FACE_REGULAR, k.faint)
+    }
+    v.spacer("under", .Fill, .Fill)
+    v.end(move mid)
+}
+
+/// What a look that cannot show the file says: one quiet line on the pane's optical centre, and
+/// the way to try again when the asking itself failed.
+fn slv_refused(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics, words: str, again: bool) {
+    let mid = v.col("state", .Fill, .Fill, 0.0)
+    v.pad(insets(24.0, 0.0, 24.0, m.tray.h * 0.12))
+    v.spacer("over", .Fill, .Fill)
+    pane_words(mut v, "words", words, PT_CONTROL, ui.FACE_REGULAR, k.muted)
+    if again {
+        v.spacer("air", .Fill, .Fixed(12.0))
+        let row = v.row("again", .Fill, .Hug, 0.0)
+        v.spacer("l", .Fill, .Fixed(1.0))
+        let _ = key_button(mut v, "retry", "Try again", 30.0, s, Act.Shelf { act: ShelfAct.LookAgain })
+        pane_key_words(mut v, 30.0)
+        v.spacer("r", .Fill, .Fixed(1.0))
+        v.end(move row)
+    } else if ql_shelf_ready(s) {
+        v.spacer("air", .Fill, .Fixed(12.0))
+        let row = v.row("ql", .Fill, .Hug, 0.0)
+        v.spacer("l", .Fill, .Fixed(1.0))
+        let _ = key_button(mut v, "quicklook", "Quick Look", 30.0, s, Act.Native { act: NativeAct.QuickLookShelf })
+        pane_key_words(mut v, 30.0)
+        v.spacer("r", .Fill, .Fixed(1.0))
+        v.end(move row)
+    }
+    v.spacer("under", .Fill, .Fill)
+    v.end(move mid)
+}
+
+// The keys.
+
+/// The look's keys while it is up: Space or Escape puts it away; the arrows, J and K and Tab
+/// step to the next file and the one before, as they do in the rows (and as the Finder's do
+/// while it looks at a file); the page keys, Home and End move a long text; Return and
+/// Command-S save this file, and O opens its conversation. None of the mailbox's letters act
+/// behind it.
+pub fn shelf_look_keys(s: Shell, mut v: ui.slab.View<Act>) {
+    if s.shelf.at >= s.shelf.files.len() { return }
+    let at = s.shelf.at
+    letter(mut v, '?', .Shortcuts)
+    v.key(.Char { ch: '/' }, shifted(), .Shortcuts)
+    v.key(.Escape, bare(), .Back)
+    v.key(.Space, bare(), Act.Shelf { act: ShelfAct.Look })
+    v.key(.Char { ch: 'j' }, bare(), Act.Shelf { act: ShelfAct.Next })
+    v.key(.Down, bare(), Act.Shelf { act: ShelfAct.Next })
+    v.key(.Right, bare(), Act.Shelf { act: ShelfAct.Next })
+    v.key(.Tab, bare(), Act.Shelf { act: ShelfAct.Next })
+    v.key(.Char { ch: 'k' }, bare(), Act.Shelf { act: ShelfAct.Prev })
+    v.key(.Up, bare(), Act.Shelf { act: ShelfAct.Prev })
+    v.key(.Left, bare(), Act.Shelf { act: ShelfAct.Prev })
+    v.key(.Tab, shifted(), Act.Shelf { act: ShelfAct.Prev })
+    v.key(.PageDown, bare(), Act.Shelf { act: ShelfAct.LookScroll { to: SlMove.PageDown } })
+    v.key(.PageUp, bare(), Act.Shelf { act: ShelfAct.LookScroll { to: SlMove.PageUp } })
+    v.key(.Home, bare(), Act.Shelf { act: ShelfAct.LookScroll { to: SlMove.Top } })
+    v.key(.Up, chord(), Act.Shelf { act: ShelfAct.LookScroll { to: SlMove.Top } })
+    v.key(.End, bare(), Act.Shelf { act: ShelfAct.LookScroll { to: SlMove.End } })
+    v.key(.Down, chord(), Act.Shelf { act: ShelfAct.LookScroll { to: SlMove.End } })
+    v.key(.Enter, bare(), Act.Shelf { act: ShelfAct.SaveAt { index: at } })
+    v.key(.Char { ch: 's' }, chord(), Act.Shelf { act: ShelfAct.SaveAt { index: at } })
+    v.key(.Char { ch: 'o' }, bare(), Act.Shelf { act: ShelfAct.ReadAt { index: at } })
+}
+
+/// The nodes the look's frame may declare, from the model alone, for the window's reserve.
+pub fn shelf_look_nodes(s: Shell) -> u64 {
+    if !sl_held(s) { return 0 }
+    if s.shelf_look.phase == SlPhase.Text { return 2 * s.shelf_look.lines.len() + 32 }
+    32
+}

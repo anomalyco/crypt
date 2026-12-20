@@ -1,0 +1,93 @@
+namespace crypt
+
+/// The verification page is a separate, short-lived IPv4 loopback listener.
+/// It never shares the service's port, parser, credentials or routing.
+priv struct ConsentPeer {
+    since: u64 = 0
+    head: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn callback_complete(head: [u8], start: u64) -> bool {
+    if head.len() < 4 { return false }
+    for i in std.num.max<u64>(start, 3)..head.len() {
+        if head[i - 3] == 13 && head[i - 2] == 10 && head[i - 1] == 13 && head[i] == 10 { return true }
+    }
+    false
+}
+
+priv fn callback_page(mut sockets: depot.Sockets, slot: u64, answer: provider.ConsentAnswer) needs { std.sys.Net } {
+    let page = provider.consent_page(answer)
+    let words = match page {
+        .Done => "Return to Crypt to finish signing in."
+        .Refused | .Blocked => "Google did not grant access. Return to Crypt."
+        .Stopped => "This sign-in has ended. Return to Crypt."
+        .Other => "This address is not a sign-in response."
+    }
+    let reply = std.bytes.Bytes.new()
+    reply.push_str(provider.consent_page_response(page, words))
+    let _ = sockets.write(slot, reply, 0)
+}
+
+priv fn callback_end(mut sockets: depot.Sockets, mut peer: ConsentPeer, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    peer.head.zeroize()
+    peer.head.clear()
+    peer.since = 0
+    sockets.release(slot)
+}
+
+/// Ignore unrelated browser requests (including preconnect and favicon), and
+/// unrelated states. Give an incomplete head three seconds, independent of
+/// the five-minute authorization deadline. No callback bytes leave the owner.
+fn google_wait(listener: std.os.Fd, mut attempt: provider.ConsentAttempt, rx: std.sync.Channel<Work>) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let sockets = depot.Sockets.open(listener, 4)?
+    defer sockets.close()
+    let peers: Vec<ConsentPeer> = []
+    defer { for i in 0..peers.len() { peers[i].head.zeroize() } }
+    loop {
+        match rx.try_recv() {
+            .Err(.Empty) => ()
+            _ => return "Cancelled"
+        }
+        let span = attempt.wait_ms(80)
+        if span == 0 { return "Expired" }
+        let now = std.sys.Clock.now() / 1_000_000
+        let count = sockets.wait(now, .Some(now + span))?
+        for i in 0..count {
+            match sockets.ready(i) {
+                .Listener => {
+                    for _n in 0..8u64 {
+                        let .Peer { slot } = sockets.accept(now)? else { break }
+                        while peers.len() <= slot { peers.push(ConsentPeer {}) }
+                        peers[slot].since = now
+                    }
+                }
+                .Peer { slot, readable, gone, .. } => {
+                    let close = gone
+                    if readable {
+                        let start = peers[slot].head.len()
+                        let flow = sockets.read(slot, mut peers[slot].head, provider.CONSENT_HEAD_MAX - start)
+                        if callback_complete(peers[slot].head.view_of(), start) {
+                            let answer = attempt.receive(peers[slot].head.view_of())
+                            callback_page(mut sockets, slot, answer)
+                            match answer {
+                                .Granted => return ""
+                                .Refused { .. } => return "Denied"
+                                .Over { .. } => return "Expired"
+                                .Ignored { .. } => close = true
+                            }
+                        } else if peers[slot].head.len() >= provider.CONSENT_HEAD_MAX || flow is .Ended | .Failed {
+                            close = true
+                        }
+                    }
+                    if close { callback_end(mut sockets, mut peers[slot], slot) }
+                }
+                .Stale => ()
+            }
+        }
+        for i in 0..peers.len() {
+            if peers[i].since != 0 && now - peers[i].since >= 3000 { callback_end(mut sockets, mut peers[i], i) }
+        }
+        sockets.end_turn()
+    }
+}

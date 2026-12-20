@@ -1,0 +1,379 @@
+/// A reader walks the whole conversation, including messages in trash or spam. A cursor names
+/// a message, never an offset: date and row id give it a stable place among equal timestamps.
+namespace post
+
+priv struct rd_Thread {
+    title: str
+    category: str
+    own: str
+    total: i64
+    ready: i64
+}
+
+priv struct rd_Message {
+    rid: i64
+    id: str
+    sender: str
+    address: str
+    recipients: str
+    cc: str
+    date: i64
+    preview: str
+    text: str
+    html_bytes: u64
+    unread: bool
+    starred: bool
+    from_me: bool
+    files: i64
+    mid: str
+    size: i64
+}
+
+priv struct rd_File {
+    part: str
+    name: str
+    mime: str
+    size: u64
+}
+
+priv fn rd_thread(mut db: sqlite.Db, key: Key) -> rd_Thread needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let st = db.prepare("SELECT t.subject, t.category, a.address, t.messages,
+        (SELECT count(*) FROM messages m WHERE m.account = t.account AND m.thread = t.id AND m.text <> '')
+        FROM threads t JOIN accounts a ON a.id = t.account WHERE t.account = ?1 AND t.id = ?2")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Text(key.account.clone()), .Text(key.id.clone())])?
+    if !st.step()? { fail invalid() }
+    rd_Thread { title: st.text(0)?, category: st.text(1)?, own: st.text(2)?, total: st.int(3)?, ready: st.int(4)? }
+}
+
+priv fn rd_member(mut db: sqlite.Db, key: Key, message: str) -> Option<i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    find_int(mut db, "SELECT rid FROM messages WHERE account = ?1 AND thread = ?2 AND id = ?3",
+        [.Text(key.account.clone()), .Text(key.id.clone()), .Text(message.clone())])?
+}
+
+/// Read at most one page in traversal order. The extra row only tells us whether to offer
+/// another page. HTML stays in the database until requested; parts only need its byte length.
+priv fn rd_rows(mut db: sqlite.Db, key: Key, cursor: Option<str>, backward: bool, limit: u64, mut rows: Vec<rd_Message>) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let anchor: Option<i64> = .None
+    if cursor is .Some(id) {
+        anchor = rd_member(mut db, key, id)?
+        if anchor is .None { fail stale() }
+    }
+    let edge: str = if anchor is .None {
+        ""
+    } else if backward {
+        "AND (date, rid) < (SELECT date, rid FROM messages WHERE rid = ?4)"
+    } else {
+        "AND (date, rid) > (SELECT date, rid FROM messages WHERE rid = ?4)"
+    }
+    let order: str = if backward { "date DESC, rid DESC" } else { "date, rid" }
+    let st = db.prepare("SELECT rid, id, sender, address, recipients, cc, date, preview, text,
+        length(CAST(html AS BLOB)), unread, starred, from_me, files, mid, size
+        FROM messages WHERE account = ?1 AND thread = ?2 ${edge} ORDER BY ${order} LIMIT ?3")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Text(key.account.clone()), .Text(key.id.clone()), .UInt(limit + 1)])?
+    if anchor is .Some(rid) { st.bind_int(4, rid)? }
+    while st.step()? {
+        if rows.len() == limit { return true }
+        rows.push(rd_Message {
+            rid: st.int(0)?, id: st.text(1)?, sender: st.text(2)?, address: st.text(3)?,
+            recipients: st.text(4)?, cc: st.text(5)?, date: st.int(6)?, preview: st.text(7)?,
+            text: st.text(8)?, html_bytes: st.u64(9)?, unread: st.int(10)? != 0,
+            starred: st.int(11)? != 0, from_me: st.int(12)? != 0, files: st.int(13)?,
+            mid: st.text(14)?, size: st.int(15)?,
+        })
+    }
+    false
+}
+
+priv fn rd_files(mut db: sqlite.Db, message: rd_Message) -> Vec<rd_File> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let files: Vec<rd_File> = []
+    if message.files == 0 { return files }
+    let st = db.prepare("SELECT part, name, mime, size FROM attachments WHERE rid = ?1 ORDER BY CAST(part AS INTEGER)")?
+    defer { let _ = try st.close() }
+    st.bind_int(1, message.rid)?
+    while st.step()? {
+        files.push(rd_File { part: st.text(0)?, name: st.text(1)?, mime: st.text(2)?, size: st.u64(3)? })
+    }
+    files
+}
+
+priv fn rd_mailboxes(mut db: sqlite.Db, rid: i64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT b.id FROM placements p JOIN mailboxes b ON b.id = p.mailbox
+        WHERE p.rid = ?1 ORDER BY b.ordinal, b.id")?
+    defer { let _ = try st.close() }
+    st.bind_int(1, rid)?
+    out.list()
+    while st.step()? { out.text(st.text(0)?) }
+    out.end_list()
+}
+
+priv fn rd_optional(mut out: Out, name: str, value: str) {
+    if value.len() > 0 { out.field_text(name, value) } else { out.field_null(name) }
+}
+
+priv fn rd_person(mut out: Out, name: str, address: str) {
+    out.obj()
+    if name.len() > 0 { out.field_text("name", name) } else { out.field_text("name", address) }
+    rd_optional(mut out, "address", address)
+    out.end_obj()
+}
+
+priv fn rd_people(mut out: Out, line: str) {
+    out.list()
+    for p in people_of(line) { rd_person(mut out, p.name, p.address) }
+    out.end_list()
+}
+
+priv fn rd_part(mut out: Out, id: str, mime: str, bytes: u64, attachment: bool) {
+    out.obj()
+    out.field_text("id", id)
+    out.field_text("mime", mime)
+    out.field_uint("bytes", bytes)
+    out.field_bool("attachment", attachment)
+    out.field_bool("cached", true)
+    out.end_obj()
+}
+
+priv fn rd_file(mut out: Out, f: rd_File) {
+    out.obj()
+    out.field_text("id", f.part)
+    out.field_text("name", f.name)
+    out.field_uint("size", f.size)
+    out.field_text("mime", f.mime)
+    out.field_bool("downloadable", true)
+    out.field_bool("inline", false)
+    out.field_bool("cached", true)
+    out.field_null("detected")
+    out.field_bool("size_estimated", false)
+    out.field_bool("too_large", false)
+    out.field_null("calendar")
+    out.field_null("message")
+    out.field_null("original_name")
+    out.end_obj()
+}
+
+priv fn rd_header(mut db: sqlite.Db, m: rd_Message, shown: detail_Shown, title: str, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let files: Vec<rd_File> = rd_files(mut db, m)?
+    out.obj()
+    detail_write_lead(mut out, shown)
+    if has_row(mut db, "SELECT 1 FROM message_source WHERE rid=?1", [.Int(m.rid)])? { out.field_bool("original_available", true) }
+    out.field_null("problem")
+    rd_optional(mut out, "arrived_at", shown.arrived_at)
+    out.field_bool("starred", m.starred)
+    out.field_int("size_estimate", m.size)
+    out.field_bool("unread", m.unread)
+    out.key("parts")
+    out.list()
+    if m.text.len() > 0 { rd_part(mut out, "text", "text/plain", m.text.len(), false) }
+    if m.html_bytes > 0 { rd_part(mut out, "html", "text/html", m.html_bytes, false) }
+    for f in files { rd_part(mut out, f.part, f.mime, f.size, true) }
+    out.end_list()
+    out.key("mailboxes")
+    rd_mailboxes(mut db, m.rid, mut out)?
+    out.field_text("id", m.id)
+    out.field_int("date", m.date)
+    out.key("from")
+    rd_person(mut out, m.sender, m.address)
+    out.key("to")
+    rd_people(mut out, m.recipients)
+    out.key("cc")
+    rd_people(mut out, m.cc)
+    out.field_text("preview", m.preview)
+    out.field_null("quoted")
+    out.key("invite")
+    if m.files > 0 { cal_header_invite(mut db, m.rid, title, mut out)? } else { out.null() }
+    out.key("attachments")
+    out.list()
+    for f in files { rd_file(mut out, f) }
+    out.end_list()
+    if m.html_bytes > 0 { out.field_text("mime", "text/html") }
+    else if m.text.len() > 0 { out.field_text("mime", "text/plain") }
+    else { out.field_null("mime") }
+    out.field_bool("fetchable", true)
+    rd_optional(mut out, "text", m.text)
+    out.field_bool("clipped", false)
+    out.end_obj()
+}
+
+/// The header details come from the message's stored original (`detail_shown`), read once and
+/// written in both places the wire has them. `guard` is the page's impostor guard (impostor.blood).
+priv fn rd_message(mut db: sqlite.Db, thread: rd_Thread, page: detail_Page, mut guard: imp_Page, account: str, m: rd_Message, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let shown: detail_Shown = detail_shown(mut db, page, account, m.rid, m.address, m.recipients, m.cc, m.from_me, thread.own, thread.category)?
+    // Auto-loading is a network disclosure. A missing address, impostor
+    // warning or unavailable guard must never count as permission.
+    if !shown.guarded && (!letter.mailbox_valid(m.address.trim()) ||
+        !((try imp_check(mut db, mut guard, m.sender, m.address, m.from_me, false)) is .Ok(.None))) {
+        shown.guarded = true
+        shown.images = false
+    }
+    out.obj()
+    out.field_null("text_cut")
+    out.field_text("from_raw", m.sender)
+    out.key("headers")
+    detail_write_headers(mut out, m.mid, shown)
+    out.field_text("text", if m.text.len() > 0 { "Here" } else { "NoText" })
+    out.field_bool("from_me", m.from_me)
+    out.key("header")
+    rd_header(mut db, m, shown, thread.title, mut out)?
+    out.field_text("content", "Loaded")
+    out.field_raw("markup", "[]")
+    out.field_null("authenticated_domain")
+    out.key("impostor")
+    imp_write(mut db, mut guard, m.sender, m.address, m.from_me, !(shown.unsubscribe is .None), mut out)
+    out.end_obj()
+}
+
+/// Every page is emitted oldest first. On backward reads the final row fetched is the first
+/// one displayed, so it is the exclusive `earlier` cursor. Only forward reads have a `start`.
+priv fn rd_window(mut db: sqlite.Db, key: Key, cursor: Option<str>, backward: bool, limit: u64, mut out: Out) -> Vec<rd_Message> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let thread: rd_Thread = rd_thread(mut db, key)?
+    let page: detail_Page = detail_page(mut db)?
+    let guard: imp_Page = imp_Page {}
+    let rows: Vec<rd_Message> = []
+    let more: bool = rd_rows(mut db, key, cursor, backward, limit, mut rows)?
+    out.obj()
+    if backward && more { out.field_text("earlier", rows[rows.len() - 1].id) } else { out.field_null("earlier") }
+    out.field_null("failure")
+    out.field_int("failed", 0)
+    out.field_int("ready", thread.ready)
+    if backward { out.field_null("start") } else { out.field_opt_text("start", cursor) }
+    out.field_null("focus")
+    out.key("key")
+    out.key_value(key.account, key.id)
+    out.field_text("title", thread.title)
+    out.field_uint("revision", revision(mut db)?)
+    out.field_int("total", thread.total)
+    out.key("messages")
+    out.list()
+    for i in 0..rows.len() {
+        let pos: u64 = if backward { rows.len() - 1 - i } else { i }
+        rd_message(mut db, thread, page, mut guard, key.account, rows[pos], mut out)?
+    }
+    out.end_list()
+    if !backward && more { out.field_text("next", rows[rows.len() - 1].id) } else { out.field_null("next") }
+    out.end_obj()
+    rows
+}
+
+/// The first page, unwrapped, for Open's read-after-marking result.
+pub fn rd_page(mut db: sqlite.Db, account: str, thread: str, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let key: Key = Key { account: account.clone(), id: thread.clone() }
+    let _ = rd_window(mut db, key, .None, false, 200, mut out)?
+}
+
+pub fn rd_reader(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let key: Key = want_key(args, "key")?
+    let after: Option<str> = opt_text(args, "after")?
+    out.obj()
+    out.key("Reader")
+    let _ = rd_window(mut db, key, after, false, 200, mut out)?
+    out.end_obj()
+}
+
+pub fn rd_reader_tail(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let key: Key = want_key(args, "key")?
+    out.obj()
+    out.key("Reader")
+    let _ = rd_window(mut db, key, .None, true, 50, mut out)?
+    out.end_obj()
+}
+
+pub fn rd_reader_earlier(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let key: Key = want_key(args, "key")?
+    let before: str = want_text(args, "before")?
+    out.obj()
+    out.key("Reader")
+    let _ = rd_window(mut db, key, .Some(before), true, 200, mut out)?
+    out.end_obj()
+}
+
+priv fn rd_rich(mut out: Out, html: str) {
+    if html.len() == 0 {
+        out.null()
+        return
+    }
+    out.obj()
+    out.field_text("html", html)
+    out.field_raw("inline_images", "[]")
+    out.field_bool("legacy_metadata", false)
+    out.end_obj()
+}
+
+priv fn rd_pair(mut db: sqlite.Db, m: rd_Message, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    out.list()
+    out.text(m.id)
+    if m.html_bytes == 0 {
+        out.null()
+    } else {
+        let html: str = find_text(mut db, "SELECT html FROM messages WHERE rid = ?1", [.Int(m.rid)])? ?? ""
+        rd_rich(mut out, html)
+    }
+    out.end_list()
+}
+
+/// An explicit list preserves request order and is scoped to this page. With no list the
+/// reader initially unfolds its unread messages and the newest one, without duplicating it.
+pub fn rd_reader_with_bodies(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let key: Key = want_key(args, "key")?
+    let after: Option<str> = opt_text(args, "after")?
+    let automatic: bool = is_null(field(args, "bodies"))
+    let ids: Vec<str> = if automatic { [] } else { want_texts(args, "bodies")? }
+    out.obj()
+    out.key("ReaderWithBodies")
+    out.obj()
+    out.key("page")
+    let rows: Vec<rd_Message> = rd_window(mut db, key, after, false, 200, mut out)?
+    out.key("bodies")
+    out.list()
+    if automatic {
+        for i in 0..rows.len() {
+            if rows[i].unread || i + 1 == rows.len() { rd_pair(mut db, rows[i], mut out)? }
+        }
+    } else {
+        for id in ids {
+            for m in rows {
+                if m.id == id {
+                    rd_pair(mut db, m, mut out)?
+                    break
+                }
+            }
+        }
+    }
+    out.end_list()
+    out.end_obj()
+    out.end_obj()
+}
+
+priv fn rd_html(mut db: sqlite.Db, args: std.json.Value) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let key: Key = want_key(args, "key")?
+    let id: str = want_text(args, "message")?
+    let html: Option<str> = find_text(mut db, "SELECT html FROM messages WHERE account = ?1 AND thread = ?2 AND id = ?3",
+        [.Text(key.account.clone()), .Text(key.id.clone()), .Text(id)])?
+    if html is .None { fail stale() }
+    html ?? ""
+}
+
+pub fn rd_rich_body(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let html: str = rd_html(mut db, args)?
+    out.obj()
+    out.key("RichBody")
+    rd_rich(mut out, html)
+    out.end_obj()
+}
+
+pub fn rd_body(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let html: str = rd_html(mut db, args)?
+    out.obj()
+    out.key("Body")
+    if html.len() > 0 { out.bytes(html) } else { out.null() }
+    out.end_obj()
+}
+
+pub fn rd_hydrate(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let key: Key = want_key(args, "key")?
+    let id: str = want_text(args, "message")?
+    let rid: Option<i64> = rd_member(mut db, key, id)?
+    if rid is .None { fail invalid() }
+    out.text("Hydrated")
+}

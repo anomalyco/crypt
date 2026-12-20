@@ -1,0 +1,1103 @@
+/// What the store learns from how the person treats each sender's mail, and the insights and
+/// split recommendations derived from it. Every count and weight comes from the six interactive
+/// signal hooks; every score, reason and recommendation is a pure function of the stored rows and
+/// the caller's clock, with no model and no network call.
+namespace post
+
+priv const sa_PRIOR_ALPHA: f64 = 1.5
+priv const sa_PRIOR_BETA: f64 = 1.5
+priv const sa_HALF_LIFE_MS: f64 = 3888000000.0
+priv const sa_LN2: f64 = 0.6931471805599453
+
+priv const sa_W_OPENED: f64 = 1.0
+priv const sa_W_REPLIED: f64 = 3.0
+priv const sa_W_STARRED: f64 = 2.0
+priv const sa_W_ARCHIVED_UNOPENED: f64 = 1.5
+priv const sa_W_DELETED_UNOPENED: f64 = 2.0
+priv const sa_W_MOVED_IMPORTANT: f64 = 2.0
+priv const sa_W_MOVED_LOWER: f64 = 1.5
+
+priv const sa_SPARSE_THRESHOLD: f64 = 3.0
+priv const sa_DOMAIN_MIN_SAMPLES: f64 = 3.0
+priv const sa_DOMAIN_MAX_WEIGHT: f64 = 2.0
+
+priv const sa_DEMOTE_MIN_UNOPENED: i64 = 3
+priv const sa_DEMOTE_MAX_P_ENGAGE: f64 = 0.25
+priv const sa_DEMOTE_MAX_OPEN_RATE: f64 = 0.20
+priv const sa_PROMOTE_MIN_P_ENGAGE: f64 = 0.72
+priv const sa_PROMOTE_MIN_OPENS: i64 = 3
+
+priv const sa_DISMISS_COOLDOWN_MS: i64 = 7776000000
+priv const sa_DISMISS_NEW_EVENTS: i64 = 3
+
+priv const sa_SIGNAL_COLS: str = "SELECT account, sender, domain, opened, replied, archived_unopened, deleted_unopened, starred_or_pinned, moved_split, CAST(pos_weight AS REAL), CAST(neg_weight AS REAL), last_event_ms FROM sender_signal"
+
+@derive(Copy, Eq)
+priv enum sa_Signal {
+    Opened
+    Replied
+    ArchivedUnopened
+    DeletedUnopened
+    StarredOrPinned
+    MovedSplit
+}
+
+@derive(Copy, Eq)
+priv enum sa_RecKind {
+    DemoteToFeed
+    DemoteToOther
+    UnsubscribeCandidate
+    PromoteToImportant
+}
+
+@derive(Copy, Eq)
+priv enum sa_RecAction {
+    MoveToFeed
+    MoveToOther
+    MoveToImportant
+    Unsubscribe
+    Keep
+}
+
+priv struct sa_Norm {
+    sender: str
+    domain: str
+}
+
+priv struct sa_Primary {
+    sender: str
+    last_ms: i64
+}
+
+priv struct sa_DomAgg {
+    pos: Map<str, f64>
+    neg: Map<str, f64>
+}
+
+@derive(Copy)
+priv struct sa_DomPrior {
+    p: f64
+    n_eff: f64
+}
+
+@derive(Copy)
+priv struct sa_Score {
+    p_engage: f64
+    n_eff: f64
+    confidence: f64
+    domain_used: bool
+}
+
+priv struct sa_SignalRow {
+    account: str
+    sender: str
+    domain: str
+    opened: i64
+    replied: i64
+    archived_unopened: i64
+    deleted_unopened: i64
+    starred_or_pinned: i64
+    moved_split: i64
+    pos_weight: f64
+    neg_weight: f64
+    last_event_ms: i64
+}
+
+priv struct sa_Context {
+    name: str
+    has_mail: bool
+    split: str
+    listish: bool
+}
+
+priv struct sa_Insight {
+    account: str
+    sender: str
+    domain: str
+    name: str
+    current_split: Option<str>
+    choice: Option<str>
+    opened: i64
+    replied: i64
+    archived_unopened: i64
+    deleted_unopened: i64
+    starred_or_pinned: i64
+    moved_split: i64
+    p_engage: f64
+    effective_samples: f64
+    confidence: f64
+    domain_fallback_used: bool
+    last_event_ms: i64
+    why: str
+}
+
+priv struct sa_Scored {
+    row: sa_SignalRow
+    rank: f64
+    p_engage: f64
+    confidence: f64
+    high: bool
+}
+
+priv struct sa_Rec {
+    list: Option<sender_List>
+    id: str
+    account: str
+    sender: str
+    name: str
+    kind: sa_RecKind
+    current_split: str
+    suggested_split: str
+    reason: str
+    actions: Vec<sa_RecAction>
+    p_engage: f64
+    confidence: f64
+    opened: i64
+    replied: i64
+    archived_unopened: i64
+    deleted_unopened: i64
+    starred_or_pinned: i64
+    last_event_ms: i64
+    total_events: i64
+}
+
+priv struct sa_RecId {
+    kind: sa_RecKind
+    account: str
+    sender: str
+}
+
+priv fn sa_clock(now_ms: u64) -> i64 {
+    if now_ms > std.i64.MAX.to_u64() { std.i64.MAX } else { now_ms.to_i64() }
+}
+
+priv fn sa_sat_add(a: i64, b: i64) -> i64 {
+    if b > 0 && a > std.i64.MAX - b { std.i64.MAX }
+    else if b < 0 && a < std.i64.MIN - b { std.i64.MIN }
+    else { a + b }
+}
+
+priv fn sa_sat_mul3(a: i64) -> i64 {
+    if a <= 0 { 0 } else if a > std.i64.MAX / 3 { std.i64.MAX } else { a * 3 }
+}
+
+priv fn sa_max0(x: f64) -> f64 {
+    if x > 0.0 { x } else { 0.0 }
+}
+
+priv fn sa_min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn sa_clamp01(x: f64) -> f64 {
+    if !(x >= 0.0) { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+priv fn sa_abs_f64(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+priv fn sa_cmp_f64(a: f64, b: f64) -> std.Ordering {
+    if a < b { std.Ordering.Less }
+    else if a > b { std.Ordering.Greater }
+    else if a == b { std.Ordering.Equal }
+    else if a != a {
+        if b != b { std.Ordering.Equal } else { std.Ordering.Greater }
+    } else {
+        std.Ordering.Less
+    }
+}
+
+/// Normalizes a raw sender address into `(sender, domain)` split at the last `@`.
+priv fn sa_normalize(address: str) -> Option<sa_Norm> {
+    let folded: str = sender_fold(address)
+    let len: u64 = folded.len()
+    if len == 0 { return .None }
+    let at: u64 = len
+    let i: u64 = len
+    while i > 0 {
+        i -= 1
+        if folded.byte(i) == '@' {
+            at = i
+            break
+        }
+    }
+    if at == len { return .None }
+    let local_part: str = folded[0..at].trim()
+    let domain: str = folded[at + 1..len].trim()
+    if local_part.len() == 0 || domain.len() == 0 || !domain.contains(".") {
+        return .None
+    }
+    .Some(sa_Norm { sender: folded, domain })
+}
+
+/// Whether `domain` is a shared consumer email provider whose senders never pool signals.
+priv fn sa_freemail(domain: str) -> bool {
+    let d: str = sender_fold(domain)
+    d == "gmail.com"
+        || d == "googlemail.com"
+        || d == "yahoo.com"
+        || d == "ymail.com"
+        || d == "outlook.com"
+        || d == "hotmail.com"
+        || d == "live.com"
+        || d == "msn.com"
+        || d == "icloud.com"
+        || d == "me.com"
+        || d == "mac.com"
+        || d == "proton.me"
+        || d == "protonmail.com"
+        || d == "pm.me"
+        || d == "fastmail.com"
+        || d == "fastmail.fm"
+        || d == "aol.com"
+        || d == "hey.com"
+        || d == "gmx.com"
+        || d == "gmx.net"
+        || d == "zoho.com"
+        || d == "yandex.com"
+        || d == "mail.com"
+        || d == "comcast.net"
+        || d == "verizon.net"
+        || d == "att.net"
+}
+
+/// Exponential recency decay `0.5^(dt_ms / 45 days)` in `(0, 1]`, 1.0 when `dt_ms <= 0`.
+priv fn sa_decay(dt_ms: i64) -> f64 {
+    if dt_ms <= 0 { return 1.0 }
+    let x: f64 = dt_ms.to_f64() / sa_HALF_LIFE_MS
+    let n: i64 = x.to_i64()
+    if n > 1074 { return 0.0 }
+    let f: f64 = x - n.to_f64()
+    let y: f64 = 0.0 - f * sa_LN2
+    let sum: f64 = 1.0
+    let term: f64 = 1.0
+    let k: i64 = 1
+    while k < 20 {
+        term = term * y / k.to_f64()
+        sum = sum + term
+        k += 1
+    }
+    let step: i64 = 0
+    while step < n {
+        sum = sum * 0.5
+        step += 1
+    }
+    sum
+}
+
+priv fn sa_elapsed_decay(last_event_ms: i64, now_ms: i64) -> f64 {
+    if last_event_ms <= 0 || now_ms <= last_event_ms { return 1.0 }
+    sa_decay(now_ms - last_event_ms)
+}
+
+/// Decayed Beta-Binomial posterior engagement score with optional non-freemail domain prior.
+priv fn sa_score(pos_weight: f64, neg_weight: f64, last_event_ms: i64, now_ms: i64, domain_prior: Option<sa_DomPrior>) -> sa_Score {
+    let d: f64 = sa_elapsed_decay(last_event_ms, now_ms)
+    let pos_now: f64 = sa_max0(pos_weight * d)
+    let neg_now: f64 = sa_max0(neg_weight * d)
+    let n_eff: f64 = pos_now + neg_now
+    let alpha_prior: f64 = sa_PRIOR_ALPHA
+    let beta_prior: f64 = sa_PRIOR_BETA
+    let domain_used: bool = false
+    if domain_prior is .Some(dp) {
+        if n_eff < sa_SPARSE_THRESHOLD && dp.n_eff >= sa_DOMAIN_MIN_SAMPLES {
+            let k_dom: f64 = sa_min_f64(dp.n_eff * 0.25, sa_DOMAIN_MAX_WEIGHT)
+            let p: f64 = sa_clamp01(dp.p)
+            alpha_prior = sa_PRIOR_ALPHA + k_dom * p
+            beta_prior = sa_PRIOR_BETA + k_dom * (1.0 - p)
+            domain_used = true
+        }
+    }
+    let denom: f64 = alpha_prior + beta_prior + n_eff
+    let p_engage: f64 = if denom > 0.0 {
+        sa_clamp01((alpha_prior + pos_now) / denom)
+    } else {
+        0.5
+    }
+    let confidence: f64 = if n_eff > 0.0 {
+        sa_clamp01(n_eff / (n_eff + sa_PRIOR_ALPHA + sa_PRIOR_BETA))
+    } else {
+        0.0
+    }
+    sa_Score { p_engage, n_eff, confidence, domain_used }
+}
+
+priv fn sa_split_label(split: str) -> str {
+    if split == "important" { "Important" } else if split == "feed" { "Feed" } else { "Other" }
+}
+
+priv fn sa_plural(n: i64, singular: str) -> str {
+    if n == 1 { "1 ${singular}" } else { "${n} ${singular}s" }
+}
+
+priv fn sa_rec_kind_name(k: sa_RecKind) -> str {
+    match k {
+        .DemoteToFeed => "demote_to_feed",
+        .DemoteToOther => "demote_to_other",
+        .UnsubscribeCandidate => "unsubscribe_candidate",
+        .PromoteToImportant => "promote_to_important",
+    }
+}
+
+priv fn sa_parse_rec_kind(name: str) -> Option<sa_RecKind> {
+    if name == "demote_to_feed" { .Some(sa_RecKind.DemoteToFeed) }
+    else if name == "demote_to_other" { .Some(sa_RecKind.DemoteToOther) }
+    else if name == "unsubscribe_candidate" { .Some(sa_RecKind.UnsubscribeCandidate) }
+    else if name == "promote_to_important" { .Some(sa_RecKind.PromoteToImportant) }
+    else { .None }
+}
+
+priv fn sa_rec_action_name(a: sa_RecAction) -> str {
+    match a {
+        .MoveToFeed => "move_to_feed",
+        .MoveToOther => "move_to_other",
+        .MoveToImportant => "move_to_important",
+        .Unsubscribe => "unsubscribe",
+        .Keep => "keep",
+    }
+}
+
+priv fn sa_parse_rec_action(name: str) -> Option<sa_RecAction> {
+    if name == "move_to_feed" { .Some(sa_RecAction.MoveToFeed) }
+    else if name == "move_to_other" { .Some(sa_RecAction.MoveToOther) }
+    else if name == "move_to_important" { .Some(sa_RecAction.MoveToImportant) }
+    else if name == "unsubscribe" { .Some(sa_RecAction.Unsubscribe) }
+    else if name == "keep" { .Some(sa_RecAction.Keep) }
+    else { .None }
+}
+
+priv fn sa_parse_rec_id(id: str) -> Option<sa_RecId> {
+    let n: u64 = id.len()
+    let p1: u64 = id.find("|") ?? n
+    if p1 >= n { return .None }
+    let .Some(kind) = sa_parse_rec_kind(id[0..p1]) else { return .None }
+    let p2: u64 = id.find_from("|", p1 + 1) ?? n
+    if p2 >= n { return .None }
+    let account: str = id[p1 + 1..p2].trim()
+    let raw_sender: str = id[p2 + 1..n].trim()
+    if account.len() == 0 || raw_sender.len() == 0 { return .None }
+    let sender: str = lower(raw_sender)
+    .Some(sa_RecId { kind, account, sender })
+}
+
+priv fn sa_has_action(actions: Vec<sa_RecAction>, wanted: sa_RecAction) -> bool {
+    for item in actions {
+        if item == wanted { return true }
+    }
+    false
+}
+
+priv fn sa_demote_reason(name: str, r: sa_SignalRow, kind: sa_RecKind) -> str {
+    let arch_text: str = sa_plural(r.archived_unopened, "email")
+    let del_text: str = sa_plural(r.deleted_unopened, "email")
+    let behavior: str = if r.deleted_unopened == 0 {
+        "You archived ${arch_text} from ${name} without opening them."
+    } else if r.archived_unopened == 0 {
+        "You deleted ${del_text} from ${name} without opening them."
+    } else {
+        "You archived ${arch_text} and deleted ${del_text} from ${name} without opening them."
+    }
+    let ask: str = match kind {
+        .DemoteToFeed => "Move future mail to Feed?",
+        .DemoteToOther => "Move future mail to Other?",
+        .UnsubscribeCandidate => "Unsubscribe?",
+        .PromoteToImportant => "Move future mail to Important?",
+    }
+    "${behavior} ${ask}"
+}
+
+priv fn sa_promote_reason(name: str, current_split: str, r: sa_SignalRow) -> str {
+    let place: str = sa_split_label(current_split)
+    let open_text: str = sa_plural(r.opened, "email")
+    let behavior: str = if r.replied >= 1 && r.opened >= 1 {
+        "You opened ${open_text} and replied to ${name} in ${place}."
+    } else if r.replied >= 1 {
+        "You replied to ${name} in ${place}."
+    } else if r.starred_or_pinned >= 1 && r.opened >= 1 {
+        "You opened ${open_text} and starred mail from ${name} in ${place}."
+    } else {
+        "You opened ${open_text} from ${name} in ${place}."
+    }
+    "${behavior} Move future mail to Important?"
+}
+
+priv fn sa_explain_insight(r: sa_SignalRow, p_engage: f64, domain_fallback: bool) -> str {
+    let parts: Vec<str> = []
+    if r.replied > 0 { parts.push("${r.replied} replied") }
+    if r.opened > 0 { parts.push("${r.opened} opened") }
+    if r.starred_or_pinned > 0 { parts.push("${r.starred_or_pinned} starred") }
+    if r.archived_unopened > 0 { parts.push("${r.archived_unopened} archived unopened") }
+    if r.deleted_unopened > 0 { parts.push("${r.deleted_unopened} deleted unopened") }
+    if r.moved_split > 0 { parts.push("${r.moved_split} split moves") }
+    let summary: str = if parts.len() == 0 { "no signals yet" } else { std.text.join(parts, ", ") }
+    let pct: i64 = (sa_clamp01(p_engage) * 100.0 + 0.5).to_i64()
+    if domain_fallback {
+        "${pct}% engagement (${summary}; domain prior blended)"
+    } else {
+        "${pct}% engagement (${summary})"
+    }
+}
+
+priv fn sa_total_events(r: sa_SignalRow) -> i64 {
+    let s1: i64 = sa_sat_add(r.opened, r.replied)
+    let s2: i64 = sa_sat_add(s1, r.archived_unopened)
+    let s3: i64 = sa_sat_add(s2, r.deleted_unopened)
+    let s4: i64 = sa_sat_add(s3, r.starred_or_pinned)
+    sa_sat_add(s4, r.moved_split)
+}
+
+priv fn sa_clone_row(r: sa_SignalRow) -> sa_SignalRow {
+    sa_SignalRow {
+        account: r.account.clone(),
+        sender: r.sender.clone(),
+        domain: r.domain.clone(),
+        opened: r.opened,
+        replied: r.replied,
+        archived_unopened: r.archived_unopened,
+        deleted_unopened: r.deleted_unopened,
+        starred_or_pinned: r.starred_or_pinned,
+        moved_split: r.moved_split,
+        pos_weight: r.pos_weight,
+        neg_weight: r.neg_weight,
+        last_event_ms: r.last_event_ms,
+    }
+}
+
+/// Primary external sender of a conversation: the first normalizing address among its newest 64
+/// outside messages, paired with `threads.date`.
+priv fn sa_primary_sender(mut db: sqlite.Db, account: str, thread: str) -> Option<sa_Primary> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let .Some(last_ms) = find_int(mut db, "SELECT date FROM threads WHERE account = ?1 AND id = ?2", [.Text(account.clone()), .Text(thread.clone())])? else {
+        return .None
+    }
+    let st = db.prepare("SELECT address FROM messages WHERE account = ?1 AND thread = ?2 AND from_me = 0 AND address <> '' ORDER BY date DESC, rid DESC LIMIT 64")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    st.bind_text(2, thread)?
+    while st.step()? {
+        let addr: str = st.text(0)?
+        if sa_normalize(addr) is .Some(norm) {
+            return .Some(sa_Primary { sender: norm.sender.clone(), last_ms })
+        }
+    }
+    .None
+}
+
+/// Whether a conversation is unread now: the largest `unread` of its slots in the account's inbox
+/// and all mailboxes is above 0, or (when it has no slot there) any message of it is unread.
+priv fn sa_thread_unread(mut db: sqlite.Db, account: str, thread: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let slot_u: Option<i64> = find_int(mut db, "SELECT max(unread) FROM slots WHERE account = ?1 AND thread = ?2 AND mailbox IN (SELECT id FROM mailboxes WHERE account = ?1 AND role IN ('inbox', 'all'))",
+        [.Text(account.clone()), .Text(thread.clone())])?
+    if slot_u is .Some(u) {
+        return u > 0
+    }
+    get_int(mut db, "SELECT max(unread) FROM messages WHERE account = ?1 AND thread = ?2",
+        [.Text(account.clone()), .Text(thread.clone())])? > 0
+}
+
+/// Applies one behavioral event to `sender_signal` with lazy exponential recency decay.
+priv fn sa_record_signal(mut db: sqlite.Db, account: str, sender: str, signal: sa_Signal, pos_delta: f64, neg_delta: f64, now_i: i64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let .Some(norm) = sa_normalize(sender) else { return }
+    if !account_exists(mut db, account)? { return }
+    let opened: i64 = 0
+    let replied: i64 = 0
+    let archived_unopened: i64 = 0
+    let deleted_unopened: i64 = 0
+    let starred_or_pinned: i64 = 0
+    let moved_split: i64 = 0
+    let pos_w: f64 = 0.0
+    let neg_w: f64 = 0.0
+    let last_ms: i64 = 0
+    let first_ms: i64 = now_i
+    {
+        let st = db.prepare("SELECT opened, replied, archived_unopened, deleted_unopened, starred_or_pinned, moved_split, CAST(pos_weight AS REAL), CAST(neg_weight AS REAL), last_event_ms, first_event_ms FROM sender_signal WHERE account = ?1 AND sender = ?2")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, account)?
+        st.bind_text(2, norm.sender)?
+        if st.step()? {
+            opened = st.int(0)?
+            replied = st.int(1)?
+            archived_unopened = st.int(2)?
+            deleted_unopened = st.int(3)?
+            starred_or_pinned = st.int(4)?
+            moved_split = st.int(5)?
+            pos_w = st.real(6)?
+            neg_w = st.real(7)?
+            last_ms = st.int(8)?
+            first_ms = st.int(9)?
+        }
+    }
+    let d: f64 = sa_elapsed_decay(last_ms, now_i)
+    let new_pos: f64 = sa_max0(pos_w * d + pos_delta)
+    let new_neg: f64 = sa_max0(neg_w * d + neg_delta)
+    let new_last: i64 = std.num.max<i64>(last_ms, now_i)
+    let new_first: i64 = if first_ms > 0 { std.num.min<i64>(first_ms, now_i) } else { now_i }
+    match signal {
+        .Opened => opened = sa_sat_add(opened, 1),
+        .Replied => replied = sa_sat_add(replied, 1),
+        .ArchivedUnopened => archived_unopened = sa_sat_add(archived_unopened, 1),
+        .DeletedUnopened => deleted_unopened = sa_sat_add(deleted_unopened, 1),
+        .StarredOrPinned => starred_or_pinned = sa_sat_add(starred_or_pinned, 1),
+        .MovedSplit => moved_split = sa_sat_add(moved_split, 1),
+    }
+    exec(mut db, "INSERT INTO sender_signal (account, sender, domain, opened, replied, archived_unopened, deleted_unopened, starred_or_pinned, moved_split, pos_weight, neg_weight, last_event_ms, first_event_ms)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+        ON CONFLICT (account, sender) DO UPDATE SET
+            domain = excluded.domain,
+            opened = excluded.opened,
+            replied = excluded.replied,
+            archived_unopened = excluded.archived_unopened,
+            deleted_unopened = excluded.deleted_unopened,
+            starred_or_pinned = excluded.starred_or_pinned,
+            moved_split = excluded.moved_split,
+            pos_weight = excluded.pos_weight,
+            neg_weight = excluded.neg_weight,
+            last_event_ms = excluded.last_event_ms,
+            first_event_ms = excluded.first_event_ms",
+        [.Text(account.clone()), .Text(norm.sender.clone()), .Text(norm.domain.clone()),
+         .Int(opened), .Int(replied), .Int(archived_unopened), .Int(deleted_unopened),
+         .Int(starred_or_pinned), .Int(moved_split), .Real(new_pos), .Real(new_neg),
+         .Int(new_last), .Int(new_first)])?
+}
+
+/// Records an interactive conversation open, deduplicated per thread state (`threads.date`).
+pub fn sa_opened(mut db: sqlite.Db, account: str, thread: str, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let .Some(prim) = sa_primary_sender(mut db, account, thread)? else { return }
+    let prev: Option<i64> = find_int(mut db, "SELECT opened_ms FROM thread_viewed WHERE account = ?1 AND thread = ?2",
+        [.Text(account.clone()), .Text(thread.clone())])?
+    if prev is .Some(t) {
+        if t >= prim.last_ms && t > 0 { return }
+    }
+    let now_i: i64 = sa_clock(now_ms)
+    let mark: i64 = std.num.max<i64>(std.num.max<i64>(now_i, prim.last_ms), 1)
+    exec(mut db, "INSERT INTO thread_viewed (account, thread, opened_ms) VALUES (?1, ?2, ?3)
+        ON CONFLICT (account, thread) DO UPDATE SET opened_ms = max(opened_ms, excluded.opened_ms)",
+        [.Text(account.clone()), .Text(thread.clone()), .Int(mark)])?
+    sa_record_signal(mut db, account, prim.sender, sa_Signal.Opened, sa_W_OPENED, 0.0, now_i)?
+}
+
+/// Records an interactive reply sent in a conversation, deduplicated per thread state.
+pub fn sa_replied(mut db: sqlite.Db, account: str, thread: str, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let .Some(prim) = sa_primary_sender(mut db, account, thread)? else { return }
+    let prev: Option<i64> = find_int(mut db, "SELECT replied_ms FROM thread_viewed WHERE account = ?1 AND thread = ?2",
+        [.Text(account.clone()), .Text(thread.clone())])?
+    if prev is .Some(t) {
+        if t >= prim.last_ms && t > 0 { return }
+    }
+    let now_i: i64 = sa_clock(now_ms)
+    let mark: i64 = std.num.max<i64>(std.num.max<i64>(now_i, prim.last_ms), 1)
+    exec(mut db, "INSERT INTO thread_viewed (account, thread, opened_ms, replied_ms) VALUES (?1, ?2, ?3, ?3)
+        ON CONFLICT (account, thread) DO UPDATE SET
+            opened_ms = max(opened_ms, excluded.opened_ms),
+            replied_ms = max(coalesce(replied_ms, 0), excluded.replied_ms)",
+        [.Text(account.clone()), .Text(thread.clone()), .Int(mark)])?
+    sa_record_signal(mut db, account, prim.sender, sa_Signal.Replied, sa_W_REPLIED, 0.0, now_i)?
+}
+
+/// Records an interactive star on a conversation, deduplicated per thread state.
+pub fn sa_starred(mut db: sqlite.Db, account: str, thread: str, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let .Some(prim) = sa_primary_sender(mut db, account, thread)? else { return }
+    let prev: Option<i64> = find_int(mut db, "SELECT starred_ms FROM thread_viewed WHERE account = ?1 AND thread = ?2",
+        [.Text(account.clone()), .Text(thread.clone())])?
+    if prev is .Some(t) {
+        if t >= prim.last_ms && t > 0 { return }
+    }
+    let now_i: i64 = sa_clock(now_ms)
+    let mark: i64 = std.num.max<i64>(std.num.max<i64>(now_i, prim.last_ms), 1)
+    exec(mut db, "INSERT INTO thread_viewed (account, thread, opened_ms, starred_ms) VALUES (?1, ?2, 0, ?3)
+        ON CONFLICT (account, thread) DO UPDATE SET
+            starred_ms = max(coalesce(starred_ms, 0), excluded.starred_ms)",
+        [.Text(account.clone()), .Text(thread.clone()), .Int(mark)])?
+    sa_record_signal(mut db, account, prim.sender, sa_Signal.StarredOrPinned, sa_W_STARRED, 0.0, now_i)?
+}
+
+/// Inspects a conversation before a single-conversation archive or trash: answers the primary
+/// outside sender when the conversation is unread now and has not been opened at its current state,
+/// else `""`. Read only.
+pub fn sa_unopened(mut db: sqlite.Db, account: str, thread: str) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !sa_thread_unread(mut db, account, thread)? { return "" }
+    let .Some(prim) = sa_primary_sender(mut db, account, thread)? else { return "" }
+    let prev: Option<i64> = find_int(mut db, "SELECT opened_ms FROM thread_viewed WHERE account = ?1 AND thread = ?2",
+        [.Text(account.clone()), .Text(thread.clone())])?
+    if prev is .Some(t) {
+        if t >= prim.last_ms && t > 0 { return "" }
+    }
+    prim.sender.clone()
+}
+
+/// Records an archive or delete of unopened mail once the action has applied.
+pub fn sa_dismissed_unopened(mut db: sqlite.Db, account: str, sender: str, deleted: bool, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let now_i: i64 = sa_clock(now_ms)
+    if deleted {
+        sa_record_signal(mut db, account, sender, sa_Signal.DeletedUnopened, 0.0, sa_W_DELETED_UNOPENED, now_i)?
+    } else {
+        sa_record_signal(mut db, account, sender, sa_Signal.ArchivedUnopened, 0.0, sa_W_ARCHIVED_UNOPENED, now_i)?
+    }
+}
+
+/// Records an explicit split move (`Important`, `Feed` or `Other`); any other choice does nothing.
+pub fn sa_split_moved(mut db: sqlite.Db, account: str, sender: str, choice: sender_Choice, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let now_i: i64 = sa_clock(now_ms)
+    match choice {
+        .Important => sa_record_signal(mut db, account, sender, sa_Signal.MovedSplit, sa_W_MOVED_IMPORTANT, 0.0, now_i)?,
+        .Feed | .Other => sa_record_signal(mut db, account, sender, sa_Signal.MovedSplit, 0.0, sa_W_MOVED_LOWER, now_i)?,
+        _ => (),
+    }
+}
+
+priv fn sa_sender_context(mut db: sqlite.Db, account: str, sender: str) -> sa_Context needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let (auto_cat, _) = in_category(sender, false)
+    let listish: bool = auto_cat != "People"
+    let st = db.prepare("SELECT m.sender, t.category FROM messages m JOIN threads t ON t.account = m.account AND t.id = m.thread WHERE m.account = ?1 AND m.address = ?2 ORDER BY m.date DESC, m.rid DESC LIMIT 1")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    st.bind_text(2, sender)?
+    if !st.step()? {
+        return sa_Context { name: sender.clone(), has_mail: false, split: "", listish }
+    }
+    let raw_name: str = st.text(0)?
+    let thread_cat: str = st.text(1)?
+    let trimmed: str = raw_name.trim()
+    let display_name: str = if trimmed.len() == 0 { sender.clone() } else { trimmed }
+    sa_Context { name: display_name, has_mail: true, split: sender_split(thread_cat), listish }
+}
+
+priv fn sa_read_signal_row(st: sqlite.Stmt) -> sa_SignalRow needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    sa_SignalRow {
+        account: st.text(0)?,
+        sender: st.text(1)?,
+        domain: st.text(2)?,
+        opened: st.int(3)?,
+        replied: st.int(4)?,
+        archived_unopened: st.int(5)?,
+        deleted_unopened: st.int(6)?,
+        starred_or_pinned: st.int(7)?,
+        moved_split: st.int(8)?,
+        pos_weight: st.real(9)?,
+        neg_weight: st.real(10)?,
+        last_event_ms: st.int(11)?,
+    }
+}
+
+priv fn sa_load_signal_rows(mut db: sqlite.Db, account: Option<str>) -> Vec<sa_SignalRow> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let rows: Vec<sa_SignalRow> = []
+    let st = db.prepare("${sa_SIGNAL_COLS} WHERE (?1 IS NULL OR account = ?1) ORDER BY account ASC, sender ASC")?
+    defer { let _ = try st.close() }
+    bind(mut st, [text_or_null(account)])?
+    while st.step()? {
+        rows.push(sa_read_signal_row(st)?)
+    }
+    rows
+}
+
+priv fn sa_load_domain_rows(mut db: sqlite.Db, account: str, domain: str) -> Vec<sa_SignalRow> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let rows: Vec<sa_SignalRow> = []
+    let st = db.prepare("${sa_SIGNAL_COLS} WHERE account = ?1 AND domain = ?2 ORDER BY account ASC, sender ASC")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    st.bind_text(2, domain)?
+    while st.step()? {
+        rows.push(sa_read_signal_row(st)?)
+    }
+    rows
+}
+
+priv fn sa_find_signal_row(mut db: sqlite.Db, account: str, sender: str) -> Option<sa_SignalRow> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("${sa_SIGNAL_COLS} WHERE account = ?1 AND sender = ?2")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    st.bind_text(2, sender)?
+    if !st.step()? { return .None }
+    .Some(sa_read_signal_row(st)?)
+}
+
+priv fn sa_add_dom(mut agg: sa_DomAgg, key: str, p_add: f64, n_add: f64) {
+    let cur_p: f64 = agg.pos.lookup(key) ?? 0.0
+    let cur_n: f64 = agg.neg.lookup(key) ?? 0.0
+    agg.pos.insert(key.clone(), cur_p + p_add)
+    agg.neg.insert(key.clone(), cur_n + n_add)
+}
+
+priv fn sa_domain_aggregates(rows: Vec<sa_SignalRow>, now_i: i64) -> sa_DomAgg {
+    let agg: sa_DomAgg = sa_DomAgg { pos: Map.new(), neg: Map.new() }
+    for r in rows {
+        if sa_freemail(r.domain) { continue }
+        let d: f64 = sa_elapsed_decay(r.last_event_ms, now_i)
+        let p_add: f64 = sa_max0(r.pos_weight * d)
+        let n_add: f64 = sa_max0(r.neg_weight * d)
+        sa_add_dom(mut agg, "${r.account}\n${r.domain}", p_add, n_add)
+    }
+    agg
+}
+
+priv fn sa_domain_prior_for(agg: sa_DomAgg, r: sa_SignalRow, now_i: i64) -> Option<sa_DomPrior> {
+    if sa_freemail(r.domain) { return .None }
+    let key: str = "${r.account}\n${r.domain}"
+    let .Some(tot_p) = agg.pos.lookup(key) else { return .None }
+    let tot_n: f64 = agg.neg.lookup(key) ?? 0.0
+    let d: f64 = sa_elapsed_decay(r.last_event_ms, now_i)
+    let other_pos: f64 = sa_max0(tot_p - sa_max0(r.pos_weight * d))
+    let other_neg: f64 = sa_max0(tot_n - sa_max0(r.neg_weight * d))
+    let n_eff: f64 = other_pos + other_neg
+    if n_eff < sa_DOMAIN_MIN_SAMPLES { return .None }
+    let p: f64 = (sa_PRIOR_ALPHA + other_pos) / (sa_PRIOR_ALPHA + sa_PRIOR_BETA + n_eff)
+    .Some(sa_DomPrior { p, n_eff })
+}
+
+priv fn sa_is_dismissed(mut db: sqlite.Db, account: str, sender: str, kind: sa_RecKind, total_events: i64, now_i: i64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT until_ms, events_at_dismiss FROM sender_dismissal WHERE account = ?1 AND sender = ?2 AND kind = ?3")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    st.bind_text(2, sender)?
+    st.bind_text(3, sa_rec_kind_name(kind))?
+    if !st.step()? { return false }
+    let until_ms: i64 = st.int(0)?
+    let events_at: i64 = st.int(1)?
+    if now_i < until_ms { return true }
+    total_events < sa_sat_add(events_at, sa_DISMISS_NEW_EVENTS)
+}
+
+priv fn sa_write_dismissal(mut db: sqlite.Db, account: str, sender: str, kind: sa_RecKind, total_events: i64, now_i: i64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let until_ms: i64 = sa_sat_add(now_i, sa_DISMISS_COOLDOWN_MS)
+    exec(mut db, "INSERT INTO sender_dismissal (account, sender, kind, dismissed_ms, until_ms, events_at_dismiss)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        ON CONFLICT (account, sender, kind) DO UPDATE SET
+            dismissed_ms = excluded.dismissed_ms,
+            until_ms = excluded.until_ms,
+            events_at_dismiss = excluded.events_at_dismiss",
+        [.Text(account.clone()), .Text(sender.clone()), .Text(sa_rec_kind_name(kind)),
+         .Int(now_i), .Int(until_ms), .Int(total_events)])?
+}
+
+priv fn sa_build_rec(mut db: sqlite.Db, r: sa_SignalRow, p_engage: f64, confidence: f64, high: bool, now_i: i64) -> Option<sa_Rec> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if has_row(mut db, "SELECT 1 FROM org_blocked WHERE address=?1", [.Text(r.sender.clone())])? { return .None }
+    let choice_opt: Option<sender_Choice> = sender_choice(mut db, r.account, r.sender)?
+    if choice_opt is .Some(ch) {
+        if !high { return .None }
+        if ch != sender_Choice.Keep && ch != sender_Choice.Yes { return .None }
+    }
+    let ctx: sa_Context = sa_sender_context(mut db, r.account, r.sender)?
+    if !ctx.has_mail { return .None }
+    let current_split: str = ctx.split.clone()
+    let list = sender_list_offer(mut db, r.account, r.sender)?
+    let kind: sa_RecKind = if high && current_split != "important" {
+        sa_RecKind.PromoteToImportant
+    } else if !high && r.deleted_unopened >= 3 && list is .Some(_) {
+        if has_row(mut db, "SELECT 1 FROM people WHERE address=?1 AND written>0
+            UNION ALL SELECT 1 FROM accounts WHERE address=?1
+            UNION ALL SELECT 1 FROM sender_addresses WHERE address=?1",
+            [.Text(r.sender.clone())])? { return .None }
+        sa_RecKind.UnsubscribeCandidate
+    } else if !high && current_split == "important" {
+        if ctx.listish || list is .Some(_) { sa_RecKind.DemoteToFeed } else { sa_RecKind.DemoteToOther }
+    } else {
+        return .None
+    }
+    let total_events: i64 = sa_total_events(r)
+    if sa_is_dismissed(mut db, r.account, r.sender, kind, total_events, now_i)? {
+        return .None
+    }
+    let actions: Vec<sa_RecAction> = []
+    let suggested_split: str = match kind {
+        .PromoteToImportant => {
+            actions.push(sa_RecAction.MoveToImportant)
+            "important"
+        },
+        .DemoteToFeed => {
+            actions.push(sa_RecAction.MoveToFeed)
+            actions.push(sa_RecAction.MoveToOther)
+            "feed"
+        },
+        .DemoteToOther => {
+            actions.push(sa_RecAction.MoveToOther)
+            actions.push(sa_RecAction.MoveToFeed)
+            "other"
+        },
+        .UnsubscribeCandidate => {
+            actions.push(sa_RecAction.Unsubscribe)
+            current_split.clone()
+        },
+    }
+    if current_split == "important" {
+        if kind == sa_RecKind.UnsubscribeCandidate {
+            actions.push(sa_RecAction.MoveToOther)
+            actions.push(sa_RecAction.MoveToFeed)
+        }
+        actions.push(sa_RecAction.Keep)
+    }
+    let reason: str = if high {
+        sa_promote_reason(ctx.name, current_split, r)
+    } else {
+        sa_demote_reason(ctx.name, r, kind)
+    }
+    let kind_str: str = sa_rec_kind_name(kind)
+    let rec_id: str = "${kind_str}|${r.account}|${r.sender}"
+    .Some(sa_Rec {
+        list,
+        id: rec_id,
+        account: r.account.clone(),
+        sender: r.sender.clone(),
+        name: ctx.name.clone(),
+        kind,
+        current_split,
+        suggested_split,
+        reason,
+        actions,
+        p_engage,
+        confidence,
+        opened: r.opened,
+        replied: r.replied,
+        archived_unopened: r.archived_unopened,
+        deleted_unopened: r.deleted_unopened,
+        starred_or_pinned: r.starred_or_pinned,
+        last_event_ms: r.last_event_ms,
+        total_events,
+    })
+}
+
+priv fn sa_current_rec_for(mut db: sqlite.Db, account: str, sender: str, now_i: i64) -> Option<sa_Rec> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let .Some(r) = sa_find_signal_row(mut db, account, sender)? else { return .None }
+    let unopened: i64 = sa_sat_add(r.archived_unopened, r.deleted_unopened)
+    let pos_opens: i64 = sa_sat_add(r.opened, r.starred_or_pinned)
+    let positive: bool = r.replied > 0 || pos_opens >= sa_PROMOTE_MIN_OPENS
+    if unopened < sa_DEMOTE_MIN_UNOPENED && !positive { return .None }
+    let prior: Option<sa_DomPrior> = if sa_freemail(r.domain) {
+        .None
+    } else {
+        let dom_rows: Vec<sa_SignalRow> = sa_load_domain_rows(mut db, account, r.domain)?
+        let agg: sa_DomAgg = sa_domain_aggregates(dom_rows, now_i)
+        sa_domain_prior_for(agg, r, now_i)
+    }
+    let sc: sa_Score = sa_score(r.pos_weight, r.neg_weight, r.last_event_ms, now_i, prior)
+    let low: bool = unopened >= sa_DEMOTE_MIN_UNOPENED
+        && sc.p_engage <= sa_DEMOTE_MAX_P_ENGAGE
+        && r.replied == 0
+        && r.starred_or_pinned == 0
+        && r.opened.to_f64() <= sa_DEMOTE_MAX_OPEN_RATE * sa_sat_add(r.opened, unopened).to_f64()
+    let high: bool = positive
+        && sc.p_engage >= sa_PROMOTE_MIN_P_ENGAGE
+        && sa_sat_add(r.opened, r.replied) >= sa_sat_mul3(unopened)
+    if !low && !high { return .None }
+    sa_build_rec(mut db, r, sc.p_engage, sc.confidence, high, now_i)?
+}
+
+/// `SenderInsights`: learned per-sender engagement counts, decayed Beta-Binomial scores and
+/// plain-English explanations.
+pub fn sa_sender_insights(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !(args is .Object { .. }) { fail invalid() }
+    let account: Option<str> = opt_text(args, "account")?
+    let raw_filter: Option<str> = opt_text(args, "sender")?
+    let needle: str = match raw_filter {
+        .Some(s) => sender_fold(s),
+        .None => "",
+    }
+    let raw_limit: i64 = opt_int(args, "limit")? ?? 50
+    if raw_limit < 0 { fail invalid() }
+    let limit: u64 = std.num.max<i64>(1, std.num.min<i64>(raw_limit, 200)).to_u64()
+    let now_i: i64 = sa_clock(now_ms)
+    let rows: Vec<sa_SignalRow> = sa_load_signal_rows(mut db, account)?
+    let items: Vec<sa_Insight> = []
+    if rows.len() > 0 {
+        let agg: sa_DomAgg = sa_domain_aggregates(rows, now_i)
+        for r in rows {
+            if needle.len() > 0 && !r.sender.contains(needle) && !r.domain.contains(needle) {
+                continue
+            }
+            let dom_prior: Option<sa_DomPrior> = sa_domain_prior_for(agg, r, now_i)
+            let sc: sa_Score = sa_score(r.pos_weight, r.neg_weight, r.last_event_ms, now_i, dom_prior)
+            let ctx: sa_Context = sa_sender_context(mut db, r.account, r.sender)?
+            let cur_split: Option<str> = if ctx.has_mail { .Some(ctx.split.clone()) } else { .None }
+            let choice_opt: Option<sender_Choice> = sender_choice(mut db, r.account, r.sender)?
+            let choice_str: Option<str> = match choice_opt {
+                .Some(c) => .Some(sender_choice_name(c)),
+                .None => .None,
+            }
+            let why: str = sa_explain_insight(r, sc.p_engage, sc.domain_used)
+            items.push(sa_Insight {
+                account: r.account.clone(),
+                sender: r.sender.clone(),
+                domain: r.domain.clone(),
+                name: ctx.name.clone(),
+                current_split: cur_split,
+                choice: choice_str,
+                opened: r.opened,
+                replied: r.replied,
+                archived_unopened: r.archived_unopened,
+                deleted_unopened: r.deleted_unopened,
+                starred_or_pinned: r.starred_or_pinned,
+                moved_split: r.moved_split,
+                p_engage: sc.p_engage,
+                effective_samples: sc.n_eff,
+                confidence: sc.confidence,
+                domain_fallback_used: sc.domain_used,
+                last_event_ms: r.last_event_ms,
+                why,
+            })
+        }
+        items.sort_by(|x: sa_Insight, y: sa_Insight| -> std.Ordering {
+            sa_cmp_f64(y.effective_samples, x.effective_samples)
+                .then(y.last_event_ms.cmp(x.last_event_ms))
+                .then(x.sender.cmp(y.sender))
+                .then(x.account.cmp(y.account))
+        })
+        items.truncate(limit)
+    }
+    out.obj()
+    out.key("SenderInsights")
+    out.list()
+    for item in items {
+        out.obj()
+        out.field_text("account", item.account)
+        out.field_text("sender", item.sender)
+        out.field_text("domain", item.domain)
+        out.field_text("name", item.name)
+        out.field_opt_text("current_split", item.current_split)
+        out.field_opt_text("choice", item.choice)
+        out.field_int("opened", item.opened)
+        out.field_int("replied", item.replied)
+        out.field_int("archived_unopened", item.archived_unopened)
+        out.field_int("deleted_unopened", item.deleted_unopened)
+        out.field_int("starred_or_pinned", item.starred_or_pinned)
+        out.field_int("moved_split", item.moved_split)
+        sender_field_real(mut out, "p_engage", item.p_engage)
+        sender_field_real(mut out, "effective_samples", item.effective_samples)
+        sender_field_real(mut out, "confidence", item.confidence)
+        out.field_bool("domain_fallback_used", item.domain_fallback_used)
+        out.field_int("last_event_ms", item.last_event_ms)
+        out.field_text("why", item.why)
+        out.end_obj()
+    }
+    out.end_list()
+    out.end_obj()
+}
+
+/// `Recommendations`: prioritized, explainable, non-dismissed split recommendations derived from
+/// local behavior.
+pub fn sa_recommendations(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !(args is .Object { .. }) { fail invalid() }
+    let account: Option<str> = opt_text(args, "account")?
+    let raw_limit: i64 = opt_int(args, "limit")? ?? 20
+    if raw_limit < 0 { fail invalid() }
+    let limit: u64 = std.num.max<i64>(1, std.num.min<i64>(raw_limit, 100)).to_u64()
+    let now_i: i64 = sa_clock(now_ms)
+    let rows: Vec<sa_SignalRow> = sa_load_signal_rows(mut db, account)?
+    let items: Vec<sa_Rec> = []
+    if rows.len() > 0 {
+        let agg: sa_DomAgg = sa_domain_aggregates(rows, now_i)
+        let scored: Vec<sa_Scored> = []
+        for r in rows {
+            let unopened: i64 = sa_sat_add(r.archived_unopened, r.deleted_unopened)
+            let pos_opens: i64 = sa_sat_add(r.opened, r.starred_or_pinned)
+            let positive: bool = r.replied > 0 || pos_opens >= sa_PROMOTE_MIN_OPENS
+            if unopened < sa_DEMOTE_MIN_UNOPENED && !positive { continue }
+            let prior: Option<sa_DomPrior> = sa_domain_prior_for(agg, r, now_i)
+            let sc: sa_Score = sa_score(r.pos_weight, r.neg_weight, r.last_event_ms, now_i, prior)
+            let low: bool = unopened >= sa_DEMOTE_MIN_UNOPENED
+                && sc.p_engage <= sa_DEMOTE_MAX_P_ENGAGE
+                && r.replied == 0
+                && r.starred_or_pinned == 0
+                && r.opened.to_f64() <= sa_DEMOTE_MAX_OPEN_RATE * sa_sat_add(r.opened, unopened).to_f64()
+            let high: bool = positive
+                && sc.p_engage >= sa_PROMOTE_MIN_P_ENGAGE
+                && sa_sat_add(r.opened, r.replied) >= sa_sat_mul3(unopened)
+            if low || high {
+                let rank: f64 = sc.confidence * sa_abs_f64(0.5 - sc.p_engage)
+                scored.push(sa_Scored {
+                    row: sa_clone_row(r),
+                    rank,
+                    p_engage: sc.p_engage,
+                    confidence: sc.confidence,
+                    high,
+                })
+            }
+        }
+        scored.sort_by(|x: sa_Scored, y: sa_Scored| -> std.Ordering {
+            sa_cmp_f64(y.rank, x.rank)
+                .then(y.row.last_event_ms.cmp(x.row.last_event_ms))
+                .then(x.row.sender.cmp(y.row.sender))
+                .then(x.row.account.cmp(y.row.account))
+        })
+        for cand in scored {
+            let .Some(rec) = sa_build_rec(mut db, cand.row, cand.p_engage, cand.confidence, cand.high, now_i)? else {
+                continue
+            }
+            items.push(rec)
+            if items.len() == limit { break }
+        }
+    }
+    out.obj()
+    out.key("Recommendations")
+    out.list()
+    for item in items {
+        out.obj()
+        out.field_text("id", item.id)
+        out.field_text("account", item.account)
+        out.field_text("sender", item.sender)
+        out.field_text("name", item.name)
+        out.field_text("kind", sa_rec_kind_name(item.kind))
+        out.field_text("current_split", item.current_split)
+        out.field_text("suggested_split", item.suggested_split)
+        out.field_text("reason", item.reason)
+        out.key("actions")
+        out.list()
+        for act in item.actions {
+            out.text(sa_rec_action_name(act))
+        }
+        out.end_list()
+        sender_field_real(mut out, "p_engage", item.p_engage)
+        sender_field_real(mut out, "confidence", item.confidence)
+        out.field_int("opened", item.opened)
+        out.field_int("replied", item.replied)
+        out.field_int("archived_unopened", item.archived_unopened)
+        out.field_int("deleted_unopened", item.deleted_unopened)
+        out.field_int("starred_or_pinned", item.starred_or_pinned)
+        out.field_int("last_event_ms", item.last_event_ms)
+        sender_write_list(item.list, mut out)
+        out.end_obj()
+    }
+    out.end_list()
+    out.end_obj()
+}
+
+/// `ApplyRecommendation`: validates the recommendation id, account and action, verifies the store
+/// still offers that recommendation now (`Stale` when not), and applies the chosen split decision
+/// through `sender_decide`.
+pub fn sa_apply_recommendation(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !(args is .Object { .. }) { fail invalid() }
+    let id_str: str = want_text(args, "id")?
+    let action_str: str = want_text(args, "action")?
+    let .Some(rec_id) = sa_parse_rec_id(id_str) else { fail invalid() }
+    let .Some(action) = sa_parse_rec_action(action_str) else { fail invalid() }
+    if action == sa_RecAction.Unsubscribe { fail invalid() }
+    if !account_exists(mut db, rec_id.account)? { fail invalid() }
+    let now_i: i64 = sa_clock(now_ms)
+    let .Some(rec) = sa_current_rec_for(mut db, rec_id.account, rec_id.sender, now_i)? else { fail stale() }
+    if rec.kind != rec_id.kind { fail stale() }
+    if !sa_has_action(rec.actions, action) { fail invalid() }
+    let choice: sender_Choice = match action {
+        .MoveToFeed => sender_Choice.Feed,
+        .MoveToOther => sender_Choice.Other,
+        .MoveToImportant => sender_Choice.Important,
+        .Keep => {
+            sa_write_dismissal(mut db, rec_id.account, rec_id.sender, rec_id.kind, rec.total_events, now_i)?
+            sender_Choice.Important
+        },
+        .Unsubscribe => fail invalid(),
+    }
+    sender_decide(mut db, rec_id.account, rec_id.sender, .Some(choice), now_ms)?
+    out.text("Configured")
+}
+
+/// `DismissRecommendation`: validates the recommendation id and account, verifies the store still
+/// offers that recommendation now (`Stale` when not), and records a 90-day + 3-event dismissal.
+pub fn sa_dismiss_recommendation(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !(args is .Object { .. }) { fail invalid() }
+    let id_str: str = want_text(args, "id")?
+    let .Some(rec_id) = sa_parse_rec_id(id_str) else { fail invalid() }
+    if !account_exists(mut db, rec_id.account)? { fail invalid() }
+    let now_i: i64 = sa_clock(now_ms)
+    let .Some(rec) = sa_current_rec_for(mut db, rec_id.account, rec_id.sender, now_i)? else { fail stale() }
+    if rec.kind != rec_id.kind { fail stale() }
+    sa_write_dismissal(mut db, rec_id.account, rec_id.sender, rec_id.kind, rec.total_events, now_i)?
+    out.text("Configured")
+}

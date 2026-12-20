@@ -1,0 +1,201 @@
+/// Character-set decoding for bodies, HTML parts and raw 8-bit header bytes: BOM detection,
+/// UTF-8, UTF-16LE/BE, the WHATWG single-byte tables in `tables.blood`, HTML `<meta>` sniffing
+/// and byte-by-byte Windows-1252 repair.
+namespace letter
+
+/// Width (`1..=4`) of a well-formed RFC 3629 UTF-8 scalar at `raw[i]` within `end`, or `0` when
+/// `raw[i]` starts no valid scalar (lone continuations, overlongs, surrogates, > U+10FFFF, cut).
+fn charset_utf8_step(raw: [u8], i: u64, end: u64) -> u64 {
+    if i >= end { return 0 }
+    let b0 = raw[i]
+    if b0 < 0x80 { return 1 }
+    if b0 < 0xC2 || b0 > 0xF4 { return 0 }
+    if b0 <= 0xDF {
+        if i + 1 >= end { return 0 }
+        let b1 = raw[i + 1]
+        return if b1 >= 0x80 && b1 <= 0xBF { 2 } else { 0 }
+    }
+    if b0 <= 0xEF {
+        if i + 2 >= end { return 0 }
+        let b1 = raw[i + 1]
+        let b2 = raw[i + 2]
+        if b2 < 0x80 || b2 > 0xBF { return 0 }
+        if b0 == 0xE0 { return if b1 >= 0xA0 && b1 <= 0xBF { 3 } else { 0 } }
+        if b0 == 0xED { return if b1 >= 0x80 && b1 <= 0x9F { 3 } else { 0 } }
+        return if b1 >= 0x80 && b1 <= 0xBF { 3 } else { 0 }
+    }
+    if i + 3 >= end { return 0 }
+    let b1 = raw[i + 1]
+    let b2 = raw[i + 2]
+    let b3 = raw[i + 3]
+    if b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF { return 0 }
+    if b0 == 0xF0 { return if b1 >= 0x90 && b1 <= 0xBF { 4 } else { 0 } }
+    if b0 == 0xF4 { return if b1 >= 0x80 && b1 <= 0x8F { 4 } else { 0 } }
+    if b1 >= 0x80 && b1 <= 0xBF { 4 } else { 0 }
+}
+
+/// Whether every byte in `raw[at..end]` forms well-formed UTF-8.
+fn charset_is_utf8(raw: [u8], at: u64, end: u64) -> bool {
+    let i = at
+    while i < end {
+        let step = charset_utf8_step(raw, i, end)
+        if step == 0 { return false }
+        i += step
+    }
+    true
+}
+
+/// Reads one 16-bit code unit at `bytes[at..at + 2]` in little- or big-endian order.
+fn charset_u16(bytes: [u8], at: u64, le: bool) -> u32 {
+    if le {
+        bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8)
+    } else {
+        (bytes[at].to_u32() << 8) | bytes[at + 1].to_u32()
+    }
+}
+
+/// Decodes `bytes[at..end]` as UTF-16LE (`le` true) or UTF-16BE (`le` false), joining surrogate
+/// pairs and writing U+FFFD for lone surrogates and a trailing odd byte.
+fn charset_utf16(bytes: [u8], at: u64, end: u64, le: bool) -> str {
+    if at >= end { return "" }
+    let out = std.bytes.Bytes.with_capacity(end - at)
+    let i = at
+    while i < end {
+        if i + 1 >= end {
+            let _w = out.push_scalar(0xFFFD)
+            break
+        }
+        let u = charset_u16(bytes, i, le)
+        i += 2
+        if u >= 0xD800 && u <= 0xDBFF {
+            if i + 1 < end {
+                let u2 = charset_u16(bytes, i, le)
+                if u2 >= 0xDC00 && u2 <= 0xDFFF {
+                    i += 2
+                    let cp: u32 = 0x10000 + ((u - 0xD800) << 10) + (u2 - 0xDC00)
+                    let _w = out.push_scalar(cp)
+                } else {
+                    let _w = out.push_scalar(0xFFFD)
+                }
+            } else {
+                let _w = out.push_scalar(0xFFFD)
+            }
+        } else if u >= 0xDC00 && u <= 0xDFFF {
+            let _w = out.push_scalar(0xFFFD)
+        } else {
+            let _w = out.push_scalar(u)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Decodes `bytes[at..end]` through single-byte table `row`.
+fn charset_single(bytes: [u8], at: u64, end: u64, row: u64) -> str {
+    if at >= end { return "" }
+    let out = std.bytes.Bytes.with_capacity(end - at)
+    for i in at..end {
+        let _w = out.push_scalar(single_scalar(row, bytes[i]))
+    }
+    out.to_str() ?? ""
+}
+
+/// Leading BOM in `bytes`: its charset and byte length (`0` when no BOM is present).
+fn charset_bom(bytes: [u8]) -> (Charset, u64) {
+    let n = bytes.len()
+    if n >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF { return (.Utf8, 3) }
+    if n >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE { return (.Utf16Le, 2) }
+    if n >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF { return (.Utf16Be, 2) }
+    (.Unknown, 0)
+}
+
+/// Decodes `bytes[at..end]` according to `cs`, falling back to UTF-8 when valid else Windows-1252.
+fn charset_with(bytes: [u8], at: u64, end: u64, cs: Charset) -> str {
+    if at >= end { return "" }
+    match cs {
+        .Utf8 => text_lossy(bytes, at, end)
+        .Utf16Le => charset_utf16(bytes, at, end, true)
+        .Utf16Be => charset_utf16(bytes, at, end, false)
+        .Single(row) => charset_single(bytes, at, end, row)
+        .ShiftJis => cjk_decode(bytes, at, end, cs)
+        .EucJp => cjk_decode(bytes, at, end, cs)
+        .Iso2022Jp => cjk_decode(bytes, at, end, cs)
+        .Gbk => cjk_decode(bytes, at, end, cs)
+        .Big5 => cjk_decode(bytes, at, end, cs)
+        .EucKr => cjk_decode(bytes, at, end, cs)
+        .Unknown => {
+            if charset_is_utf8(bytes, at, end) {
+                text_lossy(bytes, at, end)
+            } else {
+                charset_single(bytes, at, end, ROW_1252)
+            }
+        }
+    }
+}
+
+/// Scans the first 2048 bytes of an HTML body for a `charset=...` declaration known to
+/// `charset_of`, or `.Unknown` when none is found.
+fn charset_meta(bytes: [u8]) -> Charset {
+    let limit = if bytes.len() < 2048 { bytes.len() } else { 2048 }
+    let i: u64 = 0
+    while i + 7 < limit {
+        if (i == 0 || !(is_alpha(bytes[i - 1]) || is_digit(bytes[i - 1])))
+            && std.bytes.eq_ignore_ascii_case(bytes, i, i + 7, "charset") {
+            let j = skip_fws(bytes, i + 7, limit)
+            if j < limit && bytes[j] == '=' {
+                j = skip_fws(bytes, j + 1, limit)
+                if j < limit && (bytes[j] == '"' || bytes[j] == '\'') { j += 1 }
+                let k = j
+                while k < limit {
+                    let b = bytes[k]
+                    if b == '"' || b == '\'' || b == ';' || b == '>' || b == '/' || is_fws(b) {
+                        break
+                    }
+                    k += 1
+                }
+                if k > j {
+                    let found = charset_of(text_lossy(bytes, j, k))
+                    if found != Charset.Unknown { return found }
+                }
+                i = if k > i { k } else { i + 1 }
+                continue
+            }
+        }
+        i += 1
+    }
+    .Unknown
+}
+
+/// Decodes `bytes` using a leading BOM, else the charset `label` names (`charset_of`), else
+/// UTF-8 when well-formed or Windows-1252 otherwise.
+pub fn charset_decode(bytes: [u8], label: str) -> str {
+    let (bom_cs, bom_len) = charset_bom(bytes)
+    if bom_len > 0 { return charset_with(bytes, bom_len, bytes.len(), bom_cs) }
+    charset_with(bytes, 0, bytes.len(), charset_of(label))
+}
+
+/// Decodes an HTML body's `bytes`: as `charset_decode`, sniffing a `charset=...` declaration in
+/// the first 2048 bytes when there is no BOM and `label` is unknown.
+pub fn charset_html(bytes: [u8], label: str) -> str {
+    let (bom_cs, bom_len) = charset_bom(bytes)
+    if bom_len > 0 { return charset_with(bytes, bom_len, bytes.len(), bom_cs) }
+    let cs = charset_of(label)
+    if cs == Charset.Unknown { cs = charset_meta(bytes) }
+    charset_with(bytes, 0, bytes.len(), cs)
+}
+
+/// Appends `raw[at..end]` to `out` as valid UTF-8: every well-formed UTF-8 sequence is copied as
+/// it stands, and each byte that starts none is decoded alone as Windows-1252.
+pub fn charset_repair(raw: [u8], at: u64, end: u64, mut out: std.bytes.Bytes) {
+    let stop = if end <= raw.len() { end } else { raw.len() }
+    let i = at
+    while i < stop {
+        let step = charset_utf8_step(raw, i, stop)
+        if step > 0 {
+            out.push_bytes(raw[i..i + step])
+            i += step
+        } else {
+            let _w = out.push_scalar(single_scalar(ROW_1252, raw[i]))
+            i += 1
+        }
+    }
+}

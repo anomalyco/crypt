@@ -1,0 +1,184 @@
+/// Search's words in plain language, offered under search's field (natural.blood reads them).
+/// While the field has the keys and what is typed reads as operators the search already takes
+/// ("files from lina" is from:lina has:attachment), one quiet line floats under the field with
+/// those operators and the key that takes them.
+///
+/// Nothing changes by itself. Return and Down search the words exactly as they are typed, as
+/// they always did. Tab, or a press on the line, writes the operators into the field in the
+/// words' place and leaves the keys there: the field then shows exactly what Return will search,
+/// to change as any search. It is one step of the field's own undo, so Command-Z brings the
+/// words back as they were typed. Escape puts the line away for those words and leaves them in
+/// the field; it comes back when they change, and the next Escape leaves search as before.
+///
+/// The line is derived from the words and the person's day each time it is asked for, never
+/// kept: at midnight it names the new day. It asks nothing of the service and sends nothing.
+namespace crypt
+
+/// From the search well's foot to the line's top.
+const NAT_UNDER: f32 = 4.0
+/// The line's height: the search well's own (pane.blood `PANE_WELL`).
+const NAT_H: f32 = 34.0
+/// The float's hairline: the press target stays inside it, so its lift never paints over it.
+const NAT_EDGE: f32 = 1.0
+/// Between the glass, the words and the keycap.
+const NAT_GAP: f32 = 8.0
+/// From the line's edges to the glass and to the keycap, as the well's glass stands in it.
+const NAT_PAD_L: f32 = 12.0
+const NAT_PAD_R: f32 = 8.0
+/// Where the words start in the line (the inset, the glass and a gap): the field's own left
+/// pad, so the operators stand exactly under the words typed.
+const NAT_WORDS_X: f32 = 36.0
+/// What the line's end keeps for a gap, the keycap and the right inset.
+const NAT_TAIL: f32 = 60.0
+
+/// The line's press target: `root` > `suggest` > `box` > `take`, as `draw_natural` declares it.
+pub fn fid_natural() -> ui.Id { root_id().child("suggest").child("box").child("take") }
+
+/// The person's local day now, read where the app reads every local day (the system's zone
+/// steps, else the service's offset). It is read when it is asked for and never kept, so a
+/// suggestion never names yesterday's date after midnight.
+fn natural_today(s: Shell) -> NatDay {
+    let now = txt_clamp_now_ms(s.clock.now_ms)
+    let d = txt_civil(now, zone_offset(s.clock, s.out.zone, now))
+    NatDay { year: d.year, month: d.month.to_i64(), day: d.day.to_i64() }
+}
+
+/// The operators offered for the words in search's field now, "" when there are none: before
+/// the clock is known, for no words or more than the service reads (`FIND_QUERY_MAX`, of the
+/// words or of what would replace them), for words whose suggestion Escape put away, and for
+/// words no rule reads (natural.blood `natural_read`).
+pub fn natural_offer(s: Shell) -> str {
+    if !s.search.open || s.clock.now_ms == 0 { return "" }
+    let words = std.text.trim(s.search.query.value)
+    if words.len() == 0 || words.len() > FIND_QUERY_MAX { return "" }
+    if words == s.search.hushed { return "" }
+    let .Some(offer) = natural_read(words, natural_today(s)) else { return "" }
+    if offer.len() == 0 || offer.len() > FIND_QUERY_MAX || offer == words { return "" }
+    offer
+}
+
+/// Whether a suggestion has a place to show: search is up with nothing over the mailbox, and
+/// its field has the keys. A press on the line itself counts: the window gives a pressed
+/// control the keys at once (the field loses them before the release is routed), and a line
+/// no longer declared by then would lose its own press.
+fn natural_at_field(s: Shell) -> bool {
+    if !s.search.open || s.covered() || s.folders_open { return false }
+    if s.press == fid_natural() { return true }
+    s.typing && s.focus == fid_search()
+}
+
+/// Whether the line shows under search's field: Tab then takes it and Escape puts it away
+/// (keys.blood).
+pub fn natural_showing(s: Shell) -> bool {
+    natural_at_field(s) && natural_offer(s) != ""
+}
+
+/// Tab, or a press on the line: the suggestion's operators take the words' place in the field,
+/// with a space after them to go on typing, and the keys are the field's with the caret at the
+/// end. One step of the field's undo. Nothing is searched: Return does that, as for any words.
+/// A key bound by a frame since outdated finds nothing to take and does nothing.
+pub fn natural_take(mut s: Shell) {
+    let offer = natural_offer(s)
+    if offer == "" { return }
+    s.search.query.select_all()
+    let _ = s.search.query.paste("${offer} ")
+    s.focus_next = fid_search()
+}
+
+/// Escape while the line shows: it is put away for the words in the field, which stay as they
+/// are. With no suggestion left to put away (a key bound by a frame since outdated) Escape
+/// is what it is without one: it leaves search.
+pub fn natural_hush(mut s: Shell) {
+    if natural_offer(s) == "" {
+        red_search_close(mut s)
+        return
+    }
+    s.search.hushed = std.text.trim(s.search.query.value)
+}
+
+/// The line's left edge: the search well's own. The band stands the folders' key and a spacer
+/// before the well, which bring it to the rows' text column (pane.blood `pane_band`).
+fn nat_left(m: Metrics) -> f32 { m.tray.x + m.band_extra + TEXT_X }
+
+/// The line's top: under the well, which stands on the band's centre.
+fn nat_top() -> f32 { (BAND + PANE_WELL) / 2.0 + NAT_UNDER }
+
+/// The most the line is wide: from the well's left edge to the rows' last character.
+fn nat_room(m: Metrics) -> f32 { ui.nonneg_f32(m.tray.x + m.tray.w - END_X - nat_left(m)) }
+
+/// Whether the operators set whole in `room` points of line, the glass and the keycap aside.
+fn nat_fits(offer: str, room: f32) -> bool {
+    pane_guess_w(offer, PT_CONTROL) <= room - NAT_WORDS_X - NAT_TAIL
+}
+
+/// Whether the line is what the pointer at `(x, y)` is over (shell.blood `list_under`): the
+/// rows it floats over are then not pointed at, picked or given keys of their own.
+pub fn natural_under(s: Shell, m: Metrics, x: f32, y: f32) -> bool {
+    if !natural_at_field(s) { return false }
+    let left = nat_left(m)
+    let top = nat_top()
+    if x < left || y < top || y >= top + NAT_H { return false }
+    let offer = natural_offer(s)
+    if offer == "" { return false }
+    let room = nat_room(m)
+    // A line that hugs its words is about this wide; one that doesn't takes the room.
+    let wide = if nat_fits(offer, room) { NAT_WORDS_X + pane_guess_w(offer, PT_CONTROL) + NAT_TAIL } else { room }
+    x < left + wide
+}
+
+/// `text` for `room` points of line: whole when it fits, else its first whole words that do
+/// with " …" after them, so a line that is cut always says so and never ends as if an operator
+/// it left out were not there. It is cut only at a space; when not even its first word fits
+/// it comes back whole, and the line clips it.
+fn nat_fit(text: str, room: f32) -> str {
+    if pane_guess_w(text, PT_CONTROL) <= room { return text.clone() }
+    let n = text.len()
+    let tail = pane_guess_w(" …", PT_CONTROL)
+    let first: u64 = 0
+    while first < n && text.byte(first) == ' ' { first += 1 }
+    let cut: u64 = 0
+    for i in first..n {
+        if i > first && text.byte(i) == ' ' && text.byte(i - 1) != ' ' {
+            if pane_guess_w(text[0..i], PT_CONTROL) + tail > room { break }
+            cut = i
+        }
+    }
+    if cut == 0 { return text.clone() }
+    let out = std.text.with_capacity(cut + 4)
+    out.push(text[0..cut])
+    out.push(" …")
+    out
+}
+
+/// The line, when it shows: a float under the search well, on the well's left edge and never
+/// past the rows' last character, hugging its words when they fit. The glass, the operators
+/// under the words typed, and the key that takes them; the whole of it is the press that does
+/// the same. Declared as a child of the root stack (pane.blood `draw_root`), on the layer the
+/// notice floats on, in a group that takes no input of its own.
+pub fn draw_natural(s: Shell, m: Metrics, k: Look, mut v: ui.slab.View<Act>) {
+    if !natural_at_field(s) { return }
+    let offer = natural_offer(s)
+    if offer == "" { return }
+    let x = nat_left(m)
+    let room = nat_room(m)
+    let fits = nat_fits(offer, room)
+    let wide: ui.slab.Len = if fits { .Hug } else { .Fill }
+    let shown = if fits { offer.clone() } else { nat_fit(offer, room - NAT_WORDS_X - NAT_TAIL) }
+    let pos = v.aligned("suggest", .Fill, .Fill, 0.0, .Start)
+    v.style(ui.slab.Style { overlay: true, blocks_input: false, fill_color: .Some(ui.Color.clear()) })
+    v.pad(insets(x, nat_top(), ui.nonneg_f32(m.width - x - room), 0.0))
+    let box = v.stack("box", wide, .Fixed(NAT_H))
+    let st = float_style(k)
+    v.style(ui.slab.Style { radius: R_WELL, pad: insets(NAT_EDGE, NAT_EDGE, NAT_EDGE, NAT_EDGE), ..st })
+    let id = pane_hit(mut v, "take", "Use suggested search: ${offer}", ui.Color.clear(), k.sheet_lift, s.hover,
+        R_WELL - NAT_EDGE, Act.SearchSuggest)
+    let c = v.aligned("c", wide, .Fill, NAT_GAP, .Center)
+    v.decorative()
+    v.pad(insets(NAT_PAD_L - NAT_EDGE, 0.0, NAT_PAD_R - NAT_EDGE, 0.0))
+    symbol(mut v, "glyph", "magnifyingglass", 16.0, 13.0, if id == s.hover { k.text } else { k.muted })
+    line(mut v, "words", shown, wide, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR), k.text)
+    keycap(mut v, "tab", "Tab", k)
+    v.end(move c)
+    v.end(move box)
+    v.end(move pos)
+}

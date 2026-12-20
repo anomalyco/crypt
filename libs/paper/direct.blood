@@ -1,0 +1,75 @@
+namespace paper
+
+/// Inspect a link without contacting its redirector. Only unwrap known mail
+/// formats with a complete web destination. Both the label check and the OS
+/// must see the same address the reader shows before the click.
+fn direct_link(url: str, host: str) -> Option<str> {
+    let google = host == "google.com" || host == "www.google.com"
+    let youtube = host == "youtube.com" || host == "www.youtube.com"
+    let facebook = (host.starts_with("l.") || host.starts_with("lm.")) && host.ends_with(".facebook.com")
+    let outlook = host == "safelinks.protection.outlook.com" || host.ends_with(".safelinks.protection.outlook.com")
+    let reddit = host == "out.reddit.com" || host.ends_with(".out.reddit.com")
+    let proofpoint = host == "urldefense.com" || host.ends_with(".urldefense.com")
+    if !(google || youtube || facebook || outlook || reddit || proofpoint ||
+         host == "www.linkedin.com" || host == "l.instagram.com" || host == "slack-redir.net" || host == "away.vk.com") {
+        return .None
+    }
+    let from: u64 = if word_at(url, 0, "https://") { 8 } else { 7 }
+    let end = std.text.find_byte_in(url, from, url.len(), '#')
+    let query = std.text.find_byte_in(url, from, end, '?')
+    let slash = std.text.find_byte_in(url, from, query, '/')
+    if url[from..slash].contains("@") || url.contains("\\") { return .None }
+    let path = std.text.ascii_lower_str(url[slash..query].clone())
+    let target = ""
+    if proofpoint && path.starts_with("/v3/__") {
+        // The original query and fragment are *inside* a v3 wrapper.
+        let raw = url[slash + 6..url.len()].clone()
+        let stop = std.text.find(raw, "__;") ?? raw.len()
+        if stop == raw.len() {
+            if !raw.ends_with("__") { return .None }
+            stop -= 2
+        }
+        target = raw[0..stop].clone()
+    } else {
+        let param = if google && path == "/url" { "q" }
+            else if (facebook && path == "/l.php") || (host == "l.instagram.com" && path == "/") { "u" }
+            else if outlook || reddit || (host == "www.linkedin.com" && path == "/redir/redirect") ||
+                (host == "slack-redir.net" && path == "/link") { "url" }
+            else if youtube && path == "/redirect" { "q" }
+            else if host == "away.vk.com" && path == "/away.php" { "to" }
+            else { return .None }
+        if query >= end { return .None }
+        let raw = ""
+        for pair in url[query + 1..end].clone().split("&") {
+            let eq = std.text.find_byte_in(pair, 0, pair.len(), '=')
+            if eq == pair.len() { continue }
+            if pair[0..eq] == param { raw = pair[eq + 1..pair.len()].clone(); break }
+            if google && pair[0..eq] == "url" && raw == "" { raw = pair[eq + 1..pair.len()].clone() }
+        }
+        try {
+            if google { std.enc.percent_decode_form(raw, mut target)? }
+            else { std.enc.percent_decode(raw, mut target)? }
+        } catch { std.Malformed { .. } => return .None }
+    }
+    if target.len() > 2048 || !(link_kind(target) is .Web) || !openable_web(target) || link_host(target) == host { return .None }
+    .Some(target)
+}
+
+/// The authority must describe an actual host. Never hand an OS a pathname,
+/// userinfo, an ambiguous backslash URL or a hidden scheme separator.
+pub fn openable_web(url: str) -> bool {
+    if url.len() > MAX_ATTR || !(link_kind(url) is .Web) { return false }
+    let start: u64 = if word_at(url, 0, "https://") { 8 } else { 7 }
+    let authority = true
+    for i in start..url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' { authority = false }
+        if authority && (b == '@' || b == '%') { return false }
+        if b <= 32 || b == 127 || b == '\\' { return false }
+    }
+    for c in url.chars() {
+        if (c >= 128 && c <= 160) || (c >= 0x2000 && c <= 0x200f) ||
+            (c >= 0x2028 && c <= 0x202f) || (c >= 0x2060 && c <= 0x206f) || c == 0xfeff { return false }
+    }
+    link_host(url) != ""
+}

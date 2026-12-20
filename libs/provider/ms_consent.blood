@@ -1,0 +1,292 @@
+/// Signing in to incoming Microsoft mail for one run: a public application, the authorization
+/// code grant with PKCE (S256), and a loopback redirect to localhost.
+///
+/// `ms_consent_callback.blood` reads a callback, `ms_consent_token.blood` reads a token answer
+/// and `ms_consent_drive.blood` holds the attempt and trades its code once over `MailWire`.
+/// `ms_imap.blood` proves the mailbox by signing in to Exchange Online with XOAUTH2.
+///
+/// Only the application ID, a listener's port and an optional hint come from the caller. Both
+/// endpoints, the tenant, the one permission and the IMAP server are fixed. The state, verifier,
+/// code and token are overwritten when done with, never stored, shown or part of a failure.
+namespace provider
+
+/// The authorization endpoint for personal and work or school accounts.
+pub const MS_AUTHORIZE: str = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+
+/// The only host the code and verifier are sent to, over verified TLS on port 443.
+pub const MS_TOKEN_HOST: str = "login.microsoftonline.com"
+/// The token endpoint for the same tenant as `MS_AUTHORIZE`.
+pub const MS_TOKEN_PATH: str = "/common/oauth2/v2.0/token"
+
+/// Delegated permissions for Exchange Online IMAP, SMTP submission, and token refresh.
+pub const MS_SCOPE_IMAP: str = "https://outlook.office.com/IMAP.AccessAsUser.All"
+pub const MS_SCOPE_SMTP: str = "https://outlook.office.com/SMTP.Send"
+/// Requested alongside `MS_SCOPE_IMAP` when obtaining a refresh token for persistent sessions.
+pub const MS_SCOPE_OFFLINE: str = "offline_access"
+
+/// Space-separated scope list requested for Microsoft OAuth 2.0.
+pub fn ms_scopes(send: bool, offline: bool) -> str {
+    let out: str = ""
+    if offline { out.push("${MS_SCOPE_OFFLINE} ") }
+    out.push(MS_SCOPE_IMAP)
+    if send { out.push(" ${MS_SCOPE_SMTP}") }
+    out
+}
+
+/// Whether `tenant` is a safe Microsoft Entra tenant segment (e.g. "common", "consumers",
+/// a GUID, or a verified domain). No slashes, whitespace, or `..`.
+pub fn ms_tenant_ok(tenant: str) -> bool {
+    let n: u64 = tenant.len()
+    if n == 0 || n > 128 { return false }
+    let prev_dot: bool = false
+    for i in 0..n {
+        let c: u8 = tenant.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '.'
+        if !ok { return false }
+        if (i == 0 || i + 1 == n) && (c == '.' || c == '-') { return false }
+        if c == '.' && prev_dot { return false }
+        prev_dot = c == '.'
+    }
+    true
+}
+
+/// Whether `url` points at Microsoft's v2.0 authorize endpoint for a valid tenant.
+pub fn ms_authorize_url_ok(url: str) -> bool {
+    let head: str = "https://${MS_TOKEN_HOST}/"
+    let tail: str = "/oauth2/v2.0/authorize?"
+    if !url.starts_with(head) { return false }
+    let rest: str = url[head.len()..url.len()]
+    let slash: u64 = std.text.find_byte_in(rest, 0, rest.len(), '/')
+    if slash == 0 || slash >= rest.len() { return false }
+    let tenant: str = rest[0..slash]
+    ms_tenant_ok(tenant) && rest[slash..rest.len()].starts_with(tail)
+}
+
+/// Where the mailbox is proved by XOAUTH2.
+pub const MS_IMAP_HOST: str = "outlook.office365.com"
+/// Implicit TLS only.
+pub const MS_IMAP_PORT: u16 = 993
+
+/// Microsoft Exchange Online SMTP submission server (STARTTLS + XOAUTH2).
+pub const MS_SMTP_HOST: str = "smtp.office365.com"
+pub const MS_SMTP_PORT: u16 = 587
+
+/// The loopback redirect's path.
+pub const MS_PATH: str = "/"
+/// How long an attempt waits for its answer.
+pub const MS_WAIT_MS: u64 = 300000
+/// How long an answered attempt holds its code.
+pub const MS_REDEEM_MS: u64 = 60000
+/// How long one exchange may take, connecting included.
+pub const MS_TOKEN_MS: u64 = 30000
+
+/// Most bytes of one callback head, blank line included. Shared framing with `CONSENT_HEAD_MAX`.
+pub const MS_HEAD_MAX: u64 = 16384
+/// Most bytes of its path and query together.
+pub const MS_TARGET_MAX: u64 = 8192
+/// Most parameters in one query.
+pub const MS_PARAMS_MAX: u64 = 32
+/// Most decoded bytes of one authorization code.
+pub const MS_CODE_MAX: u64 = 4096
+/// Most bytes of the token answer's body.
+pub const MS_ANSWER_MAX: u64 = 32768
+
+/// A canonical Application (client) ID: 8-4-4-4-12 lowercase hexadecimal digits.
+pub fn ms_client_id_ok(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0..id.len() {
+        let c: u8 = id.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != '-' { return false }
+        } else if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+            return false
+        }
+    }
+    true
+}
+
+/// Read an ID as pasted: ignore surrounding spaces, tabs and line endings, take off one
+/// matching pair of braces and lower ASCII letters.
+pub fn ms_client_id(text: str) -> Option<str> {
+    if text.len() > 64 || !std.bytes.is_ascii(text) { return .None }
+    let from: u64 = 0
+    let to: u64 = text.len()
+    while from < to && consentq_space(text.byte(from)) { from += 1 }
+    while to > from && consentq_space(text.byte(to - 1)) { to -= 1 }
+    if to - from == 38 && text.byte(from) == '{' && text.byte(to - 1) == '}' {
+        from += 1
+        to -= 1
+    }
+    if to - from != 36 { return .None }
+    let id: str = std.text.lower(text[from..to])
+    if ms_client_id_ok(id) { .Some(id) } else { .None }
+}
+
+/// The public client's registered `http://localhost` redirect on the listener's chosen port.
+pub fn ms_redirect(port: u16) -> str {
+    "http://localhost:${port}${MS_PATH}"
+}
+
+/// Why Microsoft sent the person back without a grant.
+@derive(Copy, Eq, Show)
+pub enum MsRefusal {
+    Declined
+    NeedsAdmin
+    TenantBlocks
+    WrongAccountType
+    RedirectNotRegistered
+    NotPublicClient
+    SignInAgain
+    Unavailable
+    Other
+}
+
+/// Classify an OAuth error word and the leading AADSTS number (0 when absent). A policy or
+/// registration error can be more specific than the accompanying `access_denied`.
+pub fn ms_refusal(error: str, aadsts: u64) -> MsRefusal {
+    if error == "consent_required" { return .NeedsAdmin }
+    match aadsts {
+        65001 | 90094 | 90008 => return .NeedsAdmin,
+        53003 | 7000112 | 50105 | 53000 | 530003 => return .TenantBlocks,
+        50020 | 700016 | 50194 | 500200 | 9002331 | 9002332 => return .WrongAccountType,
+        50011 | 500113 => return .RedirectNotRegistered,
+        7000218 | 700025 => return .NotPublicClient,
+        65004 => return .Declined,
+        _ => (),
+    }
+    if error == "access_denied" { return .Declined }
+    match aadsts {
+        70008 | 700082 | 50173 | 50076 | 50079 | 54005 | 700084 | 50148 => .SignInAgain,
+        _ => match error {
+            "invalid_grant" | "interaction_required" => .SignInAgain,
+            "unauthorized_client" => .WrongAccountType,
+            "invalid_client" => .NotPublicClient,
+            "temporarily_unavailable" | "server_error" => .Unavailable,
+            _ => .Other,
+        },
+    }
+}
+
+/// The fixed reason word the client can explain to the person.
+pub fn ms_refusal_reason(why: MsRefusal) -> str {
+    match why {
+        .Declined => "msDeclined",
+        .NeedsAdmin => "msConsentNeedsAdmin",
+        .TenantBlocks => "msTenantBlocksApp",
+        .WrongAccountType => "msWrongAccountType",
+        .RedirectNotRegistered => "msRedirectNotRegistered",
+        .NotPublicClient => "msNotPublicClient",
+        .SignInAgain => "signInNeeded",
+        .Unavailable => "msUnavailable",
+        .Other => "msRefused",
+    }
+}
+
+/// The same refusal as this package's failure, with nothing from the server's text.
+pub fn ms_refused(why: MsRefusal) -> ProviderError {
+    let reason: str = ms_refusal_reason(why)
+    match why {
+        .SignInAgain => .Authorization,
+        .Unavailable => .Provider(ProviderFailure.local(.Unavailable, reason)),
+        .RedirectNotRegistered | .NotPublicClient => .Provider(ProviderFailure.local(.InvalidRequest, reason)),
+        .Other => .Provider(ProviderFailure.local(.InvalidResponse, reason)),
+        _ => .Provider(ProviderFailure.local(.Permission, reason)),
+    }
+}
+
+/// What one callback was to the attempt it was shown to.
+@derive(Copy, Eq, Show)
+pub enum MsAnswer {
+    /// The attempt now holds the code.
+    Granted
+    /// Microsoft refused this attempt. It is over.
+    Refused { why: MsRefusal }
+    /// Not this attempt's answer: keep listening.
+    Ignored { why: ConsentIgnored }
+    /// A well-formed callback for an attempt already ended.
+    Over { why: ConsentOver }
+}
+
+/// Which page the listener answers a callback with.
+pub fn ms_page(answer: MsAnswer) -> ConsentPage {
+    match answer {
+        .Granted => .Done,
+        .Refused(why) => if why is .NeedsAdmin | .TenantBlocks { .Blocked } else { .Refused },
+        .Over(why) => if why is .Cancelled { .Stopped } else { .Other },
+        .Ignored(_) => .Other,
+    }
+}
+
+/// One callback, not yet compared with an attempt. Only the number of a description survives.
+pub struct MsQuery {
+    state: Vec<u8>
+    code: Vec<u8> = []
+    error: str = ""
+    aadsts: u64 = 0
+}
+
+/// Overwrite the state and any code this callback held.
+pub fn MsQuery.wipe(mut q: MsQuery) {
+    consent_wipe(mut q.state)
+    consent_wipe(mut q.code)
+}
+
+/// The access token (and optional refresh token) from one answer and how many seconds it lasts.
+pub struct MsTokens {
+    access: Vec<u8>
+    refresh: Vec<u8> = []
+    lifetime_s: u64
+    can_send: bool = false
+}
+
+/// Overwrite the tokens once the caller is done with them.
+pub fn MsTokens.wipe(mut t: MsTokens) {
+    consent_wipe(mut t.access)
+    consent_wipe(mut t.refresh)
+    t.can_send = false
+}
+
+/// What one sign-in or refresh was granted. Held in memory; overwrite with `wipe`.
+pub struct MsGrant {
+    priv token: Vec<u8>
+    priv renewal: Vec<u8> = []
+    priv expires_ns: u64
+    priv can_send: bool = false
+}
+
+/// The token as text for a SASL message, or "" once wiped. Never store, log or show the copy.
+pub fn MsGrant.bearer(g: MsGrant) -> str {
+    std.text.from_utf8_lossy(g.token)
+}
+
+/// Whether the grant carries a refresh token.
+pub fn MsGrant.renewable(g: MsGrant) -> bool {
+    g.renewal.len() > 0
+}
+
+/// The refresh token as text for saving to the OS credential store; "" when absent or wiped.
+pub fn MsGrant.refresh_token(g: MsGrant) -> str {
+    std.text.from_utf8_lossy(g.renewal)
+}
+
+/// Whether the grant includes `SMTP.Send`.
+pub fn MsGrant.can_send(g: MsGrant) -> bool {
+    g.can_send
+}
+
+/// Whether the token has time left on the monotonic clock.
+pub fn MsGrant.fresh(g: MsGrant) -> bool needs { std.sys.Clock } {
+    g.token.len() > 0 && std.sys.Clock.now() < g.expires_ns
+}
+
+/// The monotonic cutoff including the same margin as `fresh`.
+pub fn MsGrant.deadline_ns(g: MsGrant) -> u64 { g.expires_ns }
+
+/// Overwrite the tokens and end the grant.
+pub fn MsGrant.wipe(mut g: MsGrant) {
+    consent_wipe(mut g.token)
+    consent_wipe(mut g.renewal)
+    g.expires_ns = 0
+    g.can_send = false
+}

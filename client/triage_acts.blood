@@ -1,0 +1,314 @@
+/// Picking, acting on the picks and choosing a label from the command menu. The keyboard and
+/// the menu use the same targets and put one action in the undo history.
+namespace crypt
+
+/// Act on the picks together, otherwise on the conversation in sight. A hidden cursor is revealed first.
+pub fn triage_targets(mut s: Shell) -> Vec<Key> {
+    if s.picking() { return picks_ordered(s) }
+    let keys: Vec<Key> = []
+    if red_target(mut s) is .Some(i) { keys.push(s.rows[i].key.clone()) }
+    keys
+}
+
+/// The menu can look at the same conversations without moving the cursor or posting a notice.
+pub fn triage_peek(s: Shell) -> Vec<Key> {
+    if s.picking() { return picks_ordered(s) }
+    let keys: Vec<Key> = []
+    if s.reader.open && !metrics(s).split {
+        if s.row_of(s.reader.key) is .Some(i) { keys.push(s.rows[i].key.clone()) }
+    } else if s.cursor_row() is .Some(i) {
+        keys.push(s.rows[i].key.clone())
+    }
+    keys
+}
+
+/// Show one change at once and keep exactly what Z or a refusal will put back.
+pub fn triage_run(mut s: Shell, deed: Deed, scope: str, keys: Vec<Key>) {
+    if keys.len() == 0 || deed is .Made { .. } { return }
+    let problem = selection_refusal(s, keys, deed)
+    if problem != "" { s.say(problem, .Quiet, "", .Nothing, 4000); return }
+    let snapshot = s.picks.whole
+    if snapshot is .Some(rev) && rev != s.net.revision {
+        let _ = picks_clear(mut s)
+        s.say("Search results changed. Select again.", .Quiet, "", .Nothing, 3500)
+        return
+    }
+    let ticket = s.next_ticket
+    s.next_ticket += 1
+    let leaving = deed_leaves(s, deed)
+    let read_on = leaving && s.reader.open && key_in(keys, s.reader.key)
+    let batch = batch_apply(mut s, deed, keys)
+    if s.undo.len() >= 50 { let _ = s.undo.remove(0) ?? UndoItem {} }
+    s.undo.push(UndoItem { ticket, batch: .Some(move batch) })
+    request(mut s, .Bulk { deed: deed.clone(), scope: scope.clone(), keys: keys.clone(), ticket, snapshot })
+    if leaving || snapshot is .Some(_) { let _ = picks_clear(mut s) }
+    let words = deed_words(s, deed, keys.len())
+    s.say(words, .Quiet, "Undo", .Undo, 5000)
+    if read_on {
+        if s.cursor_row() is .Some(_) { red_open(mut s) } else { red_leave(mut s) }
+    }
+}
+
+/// Done, Delete and the two marks use the same verbs as on one conversation.
+pub fn triage_mail(mut s: Shell, verb: Verb) {
+    let keys = picks_ordered(s)
+    let scope = triage_scope(s)
+    triage_run(mut s, mail_deed(verb), scope, keys)
+}
+
+/// Star or mark read together; take the mark off only when every picked row has it.
+pub fn triage_toggle(mut s: Shell, star: bool) {
+    let keys = picks_ordered(s)
+    let scope = triage_scope(s)
+    let deed: Deed = if star { .Star { on: keys_star_on(s, keys) } } else { .Read { on: keys_read_on(s, keys) } }
+    triage_run(mut s, deed, scope, keys)
+}
+
+/// A label belongs to just one account, even in a list showing several.
+fn ta_across(move_to: bool) -> str {
+    if move_to { MOVE_ACROSS } else { LABEL_ACROSS }
+}
+
+/// Check the label against the conversations again when the menu's choice is run.
+fn ta_label(mut s: Shell, id: str, deed: Deed) {
+    let keys = triage_targets(mut s)
+    if keys.len() == 0 { return }
+    let .Some(i) = s.place_of(id) else { return }
+    if keys_account(keys) is .Some(account) && account == s.dir.places[i].account {
+        let scope = triage_scope(s)
+        triage_run(mut s, deed, scope, keys)
+    } else {
+        s.say(ta_across(deed is .Move { .. }), .Warn, "", .Nothing, 5000)
+    }
+}
+
+/// Keep the original targets and place while the service makes the label.
+fn ta_create(mut s: Shell, name: str, move_to: bool) {
+    let keys = triage_targets(mut s)
+    if keys.len() == 0 { return }
+    let .Some(account) = keys_account(keys) else {
+        s.say(ta_across(move_to), .Warn, "", .Nothing, 5000)
+        return
+    }
+    if !can_make_label(s, account) { return }
+    let clean = std.text.trim(name)
+    if clean == "" { return }
+    let scope = triage_scope(s)
+    request(mut s, .MakeLabel { account: account.clone(), name: clean, scope, keys, move_to, snapshot: s.picks.whole })
+}
+
+/// Whether the place on screen is a label that can be taken off the mail in it: one of a label
+/// account's own, never a folder (mail leaves a folder only by being moved) nor search's results.
+fn ta_label_here(s: Shell) -> bool {
+    if triage_searching(s) || scope_role(s) != "custom" { return false }
+    let .Some(i) = s.place_of(s.list.scope) else { return false }
+    !s.folder_account(s.dir.places[i].account)
+}
+
+/// The list's picking keys, label choices and pin command never act through the composer.
+pub fn triage_reduce(mut s: Shell, act: Act) {
+    if s.draft.open { return }
+    let zen = s.reader.open && !metrics(s).split
+    match act {
+        .PickToggle => {
+            if zen { return }
+            let .Some(i) = s.cursor_row() else { return }
+            if !feed_cursor_visible(s) {
+                let _ = feed_reveal(mut s)
+                return
+            }
+            s.feed.focused = true
+            s.feed.pointed = false
+            let _ = picks_toggle(mut s, i)
+        }
+        .PickRow { row } => {
+            s.feed.focused = false
+            s.feed.pointed = false
+            let _ = picks_toggle(mut s, row)
+        }
+        .PickDown | .PickUp => {
+            if zen { return }
+            let delta: i64 = if act is .PickDown { 1 } else { -1 }
+            s.feed.pointed = false
+            s.feed.focused = true
+            let moved = picks_extend(mut s, delta)
+            red_moved(mut s, moved)
+        }
+        .PickAll => {
+            if zen { return }
+            // One person's mail is the rows listed, as a place's are: what the service's words
+            // found besides is not theirs, so it is never picked unseen (correspondent.blood).
+            let searching = triage_searching(s) && !cor_on(s)
+            if searching && (s.search.combined || s.search.partial) {
+                s.say("Select individual results or repeat the search locally.", .Quiet, "", .Nothing, 4500)
+                return
+            }
+            if searching && (s.list.loading || s.search.selection_revision != .Some(s.net.revision)) {
+                s.picks = Picks {}
+                s.say("Couldn’t select every result. Search again.", .Quiet, "", .Nothing, 3500)
+                return
+            }
+            if searching && s.list.next != "" {
+                if s.picks.pending != 0 { return }
+                let ticket = s.next_ticket
+                s.next_ticket += 1
+                s.picks = Picks { pending: ticket }
+                request(mut s, .PickSearch { ticket, text: s.search.asked.clone(), after: s.list.next.clone(), revision: s.net.revision })
+                return
+            }
+            let n = picks_all(mut s)
+            if n > 0 {
+                let words = picks_all_words(s, n)
+                if words != "" { s.say(words, .Quiet, "", .Nothing, 4000) }
+            }
+        }
+        .PickClear => { let _ = picks_clear(mut s) }
+        .LabelMenu | .MoveMenu => {
+            let selected = triage_peek(s)
+            let problem = selection_refusal(s, selected, .Move { id: "" })
+            if problem != "" { s.say(problem, .Quiet, "", .Nothing, 4000); return }
+            if selected.len() == 0 {
+                s.say(NOTHING_CHOSEN, .Quiet, "", .Nothing, 3000)
+                return
+            }
+            // A folder account has no labels: L is Move to there, as V is.
+            let moves = act is .MoveMenu || keys_folders(s, selected)
+            red_palette(mut s, if moves { PaletteMode.Moves } else { PaletteMode.Labels })
+        }
+        .LabelSet { id, on } => ta_label(mut s, id, .Label { id: id.clone(), on })
+        .LabelMove { id } => ta_label(mut s, id, .Move { id: id.clone() })
+        .LabelCreate { name, move_to } => ta_create(mut s, name, move_to)
+        .LabelOff => {
+            if ta_label_here(s) {
+                let id = s.list.scope.clone()
+                ta_label(mut s, id, .Label { id: id.clone(), on: false })
+            } else {
+                s.say(NO_LABEL_HERE, .Quiet, "", .Nothing, 3000)
+            }
+        }
+        .PinToggle => {
+            let keys = triage_targets(mut s)
+            if keys.len() == 0 { return }
+            let on = keys_pin_on(s, keys)
+            let scope = triage_scope(s)
+            triage_run(mut s, .Pin { on }, scope, keys)
+        }
+        _ => ()
+    }
+}
+
+/// Offer this account's labels, then making the typed name if it isn't already one of them.
+pub fn triage_menu(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let keys = triage_peek(s)
+    let .Some(account) = keys_account(keys) else { return }
+    let move_to = s.palette.mode == PaletteMode.Moves
+    let typed = std.text.lower(query)
+    let exists = false
+    for place in s.dir.places {
+        if !place.label() || place.account != account { continue }
+        if query != "" && std.text.lower(place.name) == typed { exists = true }
+        if move_to {
+            if place.id == s.list.scope { continue }
+            pal_offer(mut table, mut hits, query, place.name, "", "", "", Act.LabelMove { id: place.id.clone() })
+        } else {
+            let applied = keys_with_label(s, keys, place.id) == keys.len()
+            let detail = if applied { "Take off" } else { "" }
+            pal_offer(mut table, mut hits, query, place.name, detail, "", "", Act.LabelSet { id: place.id.clone(), on: !applied })
+        }
+    }
+    // Provider folders and labels can only be picked from the catalog.
+    if query != "" && !exists && can_make_label(s, account) {
+        hits.push(PalHit { score: 9000000000000000000, at: table.len() })
+        let title = if move_to { "Move to new label “${query}”" } else { "Create label “${query}”" }
+        table.push(PaletteItem { title, act: .LabelCreate { name: query.clone(), move_to } })
+    }
+}
+
+/// Picking, labeling, moving and pinning in the main command menu, with their mailbox keys.
+pub fn triage_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    // Picking is the list's: nothing to pick while a conversation reads in its place.
+    if !(s.reader.open && !metrics(s).split) {
+        pal_offer(mut table, mut hits, query, "Select conversation", "", "X", "pick deselect", Act.PickToggle)
+        pal_offer(mut table, mut hits, query, "Select all", "", "⌘ A", "", Act.PickAll)
+    }
+    if s.picks.keys.len() > 0 {
+        pal_offer(mut table, mut hits, query, "Clear selection", "", "Esc", "deselect none", Act.PickClear)
+    }
+    let peek = triage_peek(s)
+    let folders = keys_folders(s, peek)
+    let filing = selection_refusal(s, peek, .Move { id: "" }) == ""
+    if filing && !folders { pal_offer(mut table, mut hits, query, "Label…", "", "L", "tag", Act.LabelMenu) }
+    if filing { pal_offer(mut table, mut hits, query, "Move to…", "", "V", "file folder", Act.MoveMenu) }
+    if ta_label_here(s) {
+        pal_offer(mut table, mut hits, query, "Take off this label", "", "Y", "remove unlabel", Act.LabelOff)
+    }
+    let title = if keys_pin_on(s, peek) { "Pin to top" } else { "Unpin" }
+    pal_offer(mut table, mut hits, query, title, "", "", "pinned", Act.PinToggle)
+}
+
+/// The label field says what choosing a row will do.
+pub fn triage_menu_hint(s: Shell) -> str {
+    if s.palette.mode == PaletteMode.Moves { "Move to…" } else { "Label as…" }
+}
+
+/// Why there are no labels to choose from here.
+pub fn triage_menu_empty(s: Shell) -> str {
+    let keys = triage_peek(s)
+    if keys.len() == 0 { return NOTHING_CHOSEN }
+    if keys_account(keys) is .None { return ta_across(s.palette.mode == PaletteMode.Moves) }
+    if keys_folders(s, keys) {
+        return if std.text.trim(s.palette.query.value) == "" { NO_FOLDERS } else { NO_FOLDER_MATCH }
+    }
+    NO_LABELS
+}
+
+/// The directory is also the source of the reader's permission to mark
+/// something seen. Do not briefly change a row that cannot be written.
+fn mail_deed(verb: Verb) -> Deed {
+    match verb {
+        .Archive => .Archive
+        .Trash => .Trash
+        .Read { on } => .Read { on }
+        .Star { on } => .Star { on }
+    }
+}
+
+fn edit_refusal(s: Shell, account: str, deed: Deed) -> str {
+    for a in s.dir.accounts {
+        if a.id != account { continue }
+        match deed {
+            .Pin { .. } => return ""
+            .Read { .. } => if a.can_mark { return "" }
+            .Star { .. } => if a.can_star { return "" }
+            .Archive => {
+                if a.can_archive { return "" }
+                if a.imap && a.can_mark { return "Choose an Archive folder in Assign folders." }
+            }
+            .Trash => {
+                if a.can_trash { return "" }
+                if a.imap && a.can_mark { return "Choose a Trash folder in Assign folders." }
+            }
+            .Spam { .. } | .Label { .. } | .Move { .. } | .Made { .. } => if a.can_file { return "" }
+        }
+        return "This account is read-only."
+    }
+    ""
+}
+
+fn selection_refusal(s: Shell, keys: Vec<Key>, deed: Deed) -> str {
+    let checked: Map<str, bool> = Map.new()
+    for key in keys {
+        if checked.contains(key.account) { continue }
+        let problem = edit_refusal(s, key.account, deed)
+        if problem != "" { return problem }
+        checked.insert(key.account.clone(), true)
+    }
+    ""
+}
+
+fn can_make_label(s: Shell, account: str) -> bool {
+    for a in s.dir.accounts {
+        if a.id == account { return a.can_file && !a.folders && a.can_make_label }
+    }
+    false
+}

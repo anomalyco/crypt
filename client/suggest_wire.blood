@@ -1,0 +1,183 @@
+/// The suggestions menu's side of the wire: its four commands written as the service's
+/// `Command` reads them, and the `Recommendation` and `SenderInsight` lists read into rows.
+/// What the service sends is not trusted to be well made: a row the menu could not act on is
+/// left out.
+namespace crypt
+
+fn sgw_action_json(action: SuggestAction) -> str {
+    match action {
+        .Feed => std.json.encode("move_to_feed")
+        .Other => std.json.encode("move_to_other")
+        .Important => std.json.encode("move_to_important")
+        .Keep => std.json.encode("keep")
+        .Leave => "null"
+    }
+}
+
+/// The command's JSON. Leaving a list is never asked of `ApplyRecommendation`: even for
+/// `Leave` the action is `null`, never "unsubscribe". The service refuses a command without
+/// an action and nothing changes.
+pub fn suggest_command(ask: SuggestAsk) -> str {
+    match ask {
+        .Read { account, .. } => {
+            let id = if account == "" { "null" } else { std.json.encode(account) }
+            "{\"Recommendations\":{\"account\":${id},\"limit\":${SUGGEST_MAX}}}"
+        }
+        .Why { account, sender, .. } => {
+            let id = std.json.encode(account)
+            let address = std.json.encode(sender)
+            "{\"SenderInsights\":{\"account\":${id},\"sender\":${address},\"limit\":200}}"
+        }
+        .Apply { id, action, .. } => {
+            "{\"ApplyRecommendation\":{\"id\":${std.json.encode(id)},\"action\":${sgw_action_json(action)}}}"
+        }
+        .Dismiss { id, .. } => "{\"DismissRecommendation\":{\"id\":${std.json.encode(id)}}}"
+    }
+}
+
+fn sgw_kind(name: str) -> Option<SuggestKind> {
+    match name {
+        "demote_to_feed" => .Some(.ToFeed)
+        "demote_to_other" => .Some(.ToOther)
+        "promote_to_important" => .Some(.ToImportant)
+        "unsubscribe_candidate" => .Some(.Leave)
+        _ => .None
+    }
+}
+
+fn sgw_split(name: str) -> Option<SuggestSplit> {
+    match name {
+        "important" => .Some(.Important)
+        "feed" => .Some(.Feed)
+        "other" => .Some(.Other)
+        _ => .None
+    }
+}
+
+fn sgw_action(name: str) -> Option<SuggestAction> {
+    match name {
+        "move_to_feed" => .Some(.Feed)
+        "move_to_other" => .Some(.Other)
+        "move_to_important" => .Some(.Important)
+        "keep" => .Some(.Keep)
+        "unsubscribe" => .Some(.Leave)
+        _ => .None
+    }
+}
+
+/// What the service offers, each action once, its own choice first.
+fn sgw_actions(mut rec: SuggestRec, list: std.json.Value) {
+    for i in 0..length(list) {
+        let .Some(action) = sgw_action(wire_string(wire_at(list, i))) else { continue }
+        if !suggest_offers(rec, action) { rec.actions.push(action) }
+    }
+}
+
+/// A score in millionths, at most one whole. Past one whole or six decimal places the
+/// remaining digits are checked but no longer counted.
+fn sgw_millionths(text: str) -> u64 {
+    let score: u64 = 0
+    let fraction = false
+    let place: u64 = 100000
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '.' {
+            if fraction || i == 0 || i + 1 == text.len() { return 0 }
+            fraction = true
+            continue
+        }
+        if b < '0' || b > '9' { return 0 }
+        if score == 1000000 || place == 0 { continue }
+        if !fraction {
+            if b != '0' { score = 1000000 }
+            continue
+        }
+        let d: u8 = b - '0'
+        score += d.to_u64() * place
+        place = place / 10
+    }
+    score
+}
+
+/// Whether the message's own Unsubscribe can still ask by mail (`list_offer`).
+fn sgw_mail(offer: std.json.Value) -> bool {
+    let mail = wire_at(field(offer, "mailto"), 0)
+    let to = word(mail, "to")
+    if to == "" || to.len() > 320 || !letter.mailbox_valid(to) { return false }
+    let subject = word(mail, "subject")
+    let body = word(mail, "body")
+    if subject.len() > 255 || body.len() > 2048 { return false }
+    // Even a number outside the range of a timestamp counts as done when it is nonzero.
+    let .Number { value } = field(offer, "done_ms") else { return wire_num(offer, "done_ms") == 0 }
+    for i in 0..value.text.len() {
+        let b = value.text.byte(i)
+        if b == 'e' || b == 'E' { break }
+        if b >= '1' && b <= '9' { return false }
+    }
+    true
+}
+
+/// The message that carries the offer can be read even when it takes no request by mail.
+fn sgw_leave(mut rec: SuggestRec, list: std.json.Value) {
+    if length(list) != 3 { return }
+    let message = wire_string(wire_at(list, 0))
+    let thread = wire_string(wire_at(list, 1))
+    if message == "" || thread == "" { return }
+    rec.leave_message = move message
+    rec.leave_thread = move thread
+    rec.leave_mail = sgw_mail(wire_at(list, 2))
+}
+
+/// The wire's `Recommendation`s in the service's order, each id once, `SUGGEST_MAX` at most.
+/// A change names only the id, so it must name the very kind, account and sender of its row.
+pub fn suggest_recs(data: std.json.Value) -> Vec<SuggestRec> {
+    let rows: Vec<SuggestRec> = []
+    for i in 0..length(data) {
+        let e = wire_at(data, i)
+        let id = word(e, "id")
+        let account = word(e, "account")
+        let raw = word(e, "sender")
+        let sender = std.text.ascii_lower_str(raw.trim())
+        if id == "" || account == "" || !screening_sender_ok(sender) { continue }
+        if suggest_find(rows, id) is .Some(_) { continue }
+        let proposal = word(e, "kind")
+        let .Some(kind) = sgw_kind(proposal) else { continue }
+        if id != "${proposal}|${account}|${raw}" { continue }
+        let .Some(current) = sgw_split(word(e, "current_split")) else { continue }
+        let name = screening_clean(word(e, "name"), 120)
+        if name == "" { name = sender.clone() }
+        let rec = SuggestRec {
+            id, account, sender, name, kind, current,
+            opened: wire_num(e, "opened"),
+            replied: wire_num(e, "replied"),
+            starred: wire_num(e, "starred_or_pinned"),
+            archived: wire_num(e, "archived_unopened"),
+            deleted: wire_num(e, "deleted_unopened"),
+            engage: sgw_millionths(word(e, "p_engage")),
+            confidence: sgw_millionths(word(e, "confidence")),
+            last_ms: wire_signed(e, "last_event_ms")
+        }
+        sgw_actions(mut rec, field(e, "actions"))
+        sgw_leave(mut rec, field(e, "unsubscribe"))
+        rows.push(move rec)
+        if rows.len() == SUGGEST_MAX { break }
+    }
+    rows
+}
+
+/// The first `SenderInsight` for this account and sender. The service also lists senders
+/// whose address or domain has `sender` somewhere in it.
+pub fn suggest_insight(data: std.json.Value, account: str, sender: str) -> Option<SuggestInsight> {
+    for i in 0..length(data) {
+        let e = wire_at(data, i)
+        if word(e, "account") != account { continue }
+        if std.text.ascii_lower_str(word(e, "sender").trim()) != sender { continue }
+        return .Some(SuggestInsight {
+            domain: screening_clean(word(e, "domain"), 120),
+            engage: sgw_millionths(word(e, "p_engage")),
+            blended: wire_flag(e, "domain_fallback_used"),
+            moved: wire_num(e, "moved_split")
+        })
+    }
+    .None
+}

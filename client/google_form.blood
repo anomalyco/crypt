@@ -1,0 +1,60 @@
+namespace crypt
+
+/// Only whether Google sign-in is active lives in the form. The selected
+/// registration goes straight to the worker, never into the view or settings.
+pub struct GoogleForm {
+    active: bool = false
+    bundled: bool = false
+}
+
+fn google_kept(old: GoogleForm) -> GoogleForm {
+    GoogleForm { bundled: old.bundled }
+}
+
+fn google_mode(mut s: Shell) {
+    if !s.setup.open || !secure_input() || !(s.setup.step is .Server) || s.setup.smtp || s.setup.rejoin != "" { return }
+    s.setup.google = GoogleForm { active: !s.setup.google.active, bundled: s.setup.google.bundled }
+    s.setup.problem = ""
+    s.setup.problem_at = .None
+    s.focus_next = fid_setup_go()
+}
+
+fn google_submit(mut s: Shell) {
+    if !secure_input() || !s.setup.offered || !s.setup.open || !s.setup.google.active || !(s.setup.step is .Server) { return }
+    if setup_address_problem(s.setup.address.value) != "" { return }
+    s.setup.problem = ""
+    s.setup.step = .Asking
+    s.setup.tickets += 1
+    s.setup.waiting = s.setup.tickets
+    red_blur(mut s)
+}
+
+fn google_sentence(s: Shell) -> str {
+    if s.setup.step is .Held { return "Finish signing in with Google in your browser. This request expires in five minutes." }
+    if s.setup.step is .Connecting { return "Checking the signed-in address with Google and fetching your inbox." }
+    "Sign in with Google to read, send, and organize your mail."
+}
+
+fn google_take(mut s: Shell) -> Option<GoogleSignIn> needs { NativeDesktop, NativeKeychain } {
+    let bid = kc_bundled_google_id()
+    let bsec = kc_bundled_google_secret()
+    if bid != "" && bsec != "" {
+        let bundled = try { Option<provider.ConsentClient>.Some(provider.consent_client(bid, bsec)?) } catch { _ => Option<provider.ConsentClient>.None }
+        if move bundled is .Some(client) {
+            s.setup.step = .Held
+            return .Some(GoogleSignIn { ticket: s.setup.waiting, account: s.setup.rejoin.clone(),
+                address: s.setup.address.value.clone(), client })
+        }
+    }
+    let bytes = std.bytes.Bytes.zeroed(65_536)
+    defer bytes.zeroize()
+    let count = NativeDesktop.google_json(mut bytes.slice_mut(0, 65_536))
+    if count == 0 { setup_unsubmit(mut s, ""); return .None }
+    if count <= 65_536 && google_client(bytes.view_range(0, count)) is .Some(client) {
+        s.setup.step = .Held
+        return .Some(GoogleSignIn { ticket: s.setup.waiting, account: s.setup.rejoin.clone(),
+            address: s.setup.address.value.clone(), client })
+    }
+    setup_unsubmit(mut s, "Choose a Google Desktop client JSON file.")
+    .None
+}

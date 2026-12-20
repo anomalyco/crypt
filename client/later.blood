@@ -1,0 +1,588 @@
+/// Reminders (docs/style.md of the Rust app, "Reminders"): a conversation leaves the inbox until
+/// a time and comes back, unread, at the top. This lane's shared types and words, its `Act`s'
+/// handlers and its rows in the command menu. The service does the work: Snooze sets a
+/// reminder, Unsnooze brings a conversation back now and Snoozes lists what waits; nothing here
+/// keeps a timer, and nothing comes back by this file's doing.
+///
+///   later_time.blood   the times: the menu's choices, a time as typed, how a time is said
+///   later_wire.blood   the commands (Snooze, Unsnooze, Snoozes, Summaries) and what they answer
+///
+/// A reminder is shown at once and asked of the service after, one command a conversation, as
+/// Done is (reduce.blood `red_mail`): each row leaves under its own ticket in `Shell.undo`, its
+/// answer gives that entry the operation id UndoMail takes back, and a refusal puts its row
+/// back (once every command of the reminder has answered, `later_tally`). One Z takes back
+/// every conversation of the reminder (`later_undo_more`). A command is asked once: an
+/// answer that is lost is never asked for again.
+namespace crypt
+
+/// The most conversations one reminder is set on. Each is its own command and its own entry
+/// in the undo history, which holds 50: so one Z still takes back all of them.
+pub const LATER_MAX: u64 = 50
+/// The label (Gmail) or folder (IMAP) a conversation waits in, as the service names it.
+pub const LATER_BOX: str = "Snoozed by Inbox"
+
+/// The field's words while nothing is typed, and the notices for a reminder that can't be set:
+/// each short enough for the notice's one line, beside the list in split view too.
+pub const LATER_HINT: str = "Remind me: 8 am, fri 3pm, in 2 days"
+pub const LATER_NOT_INBOX: str = "Reminders are for mail in the inbox."
+pub const LATER_WAITING: str = "That's in Reminders already."
+pub const LATER_GONE: str = "That conversation isn't here anymore."
+pub const LATER_MOVED: str = "The selection changed. Nothing was set."
+pub const LATER_PASSED: str = "That time has passed. Choose another."
+pub const LATER_TOO_MANY: str = "Select 50 or fewer to set a reminder."
+
+/// A conversation waiting in Reminders as the service lists it (`Snoozes`), with what its row
+/// says once its summary is read (`Summaries`).
+@derive(Clone)
+pub struct LaterItem {
+    key: Key = Key {}
+    /// When it comes back to the inbox (UTC ms).
+    until_ms: i64 = 0
+    /// Its subject and who it is with; "" until its summary is here.
+    subject: str = ""
+    who: str = ""
+}
+
+/// One time the Remind me menu offers: its words ("Tomorrow") and the instant (UTC ms).
+@derive(Clone)
+pub struct LaterChoice {
+    title: str = ""
+    at_ms: i64 = 0
+}
+
+/// The tickets of one reminder set on several conversations: `first..=last` in `Shell.undo`.
+@derive(Copy)
+pub struct LaterSpan {
+    first: u64 = 0
+    last: u64 = 0
+}
+
+pub struct Later {
+    /// The conversations the Remind me menu was opened on, in the list's order: the time
+    /// chosen there is theirs, and only while they are still what a command would act on.
+    keys: Vec<Key> = []
+    /// The newest reminder: the tickets of its conversations (`first..=last`), the answers
+    /// still owed, how many were refused and the last refusal's words.
+    first: u64 = 0
+    last: u64 = 0
+    owed: u64 = 0
+    refused: u64 = 0
+    why: str = ""
+    /// The tickets of its refused commands, in the order they answered. Their rows go back
+    /// once every command has answered, last first: the order they left in, undone.
+    held: Vec<u64> = []
+    /// The reminders set on several conversations that Z may still reach, oldest first: each
+    /// is taken back whole (`later_undo_more`). As many as the undo history holds.
+    spans: Vec<LaterSpan> = []
+    /// The reminders waiting as the service last listed them, soonest first.
+    items: Vec<LaterItem> = []
+    /// Counts "Show reminders", so an answer for an earlier one is dropped.
+    generation: u64 = 0
+    loading: bool = false
+    failed: bool = false
+    /// The reminder whose actions the menu shows.
+    edit: LaterItem = LaterItem {}
+}
+
+/// Where a listed conversation is, as far as its row says.
+@derive(Copy, Eq)
+enum LaterSpot { Unknown, Inbox, Waiting, Elsewhere }
+
+/// Whether the command menu is one of this lane's.
+pub fn later_mode(s: Shell) -> bool { s.palette.mode is .LaterWhen | .LaterList | .LaterActions }
+
+/// A reminder's words in a row: its subject, once its summary is here.
+fn later_title(item: LaterItem) -> str {
+    if item.subject.len() > 0 { item.subject.clone() } else { "Conversation" }
+}
+
+/// The subject of `key`'s conversation as far as it is known here, for the reader's title
+/// until the conversation itself answers.
+fn later_subject(s: Shell, key: Key) -> str {
+    if s.later.edit.key.same(key) && s.later.edit.subject.len() > 0 { return s.later.edit.subject.clone() }
+    for item in s.later.items {
+        if item.key.same(key) { return item.subject.clone() }
+    }
+    if s.row_of(key) is .Some(i) { return s.rows[i].subject.clone() }
+    ""
+}
+
+/// Where the row's conversation is: in its inbox, waiting in Reminders (in the service's own
+/// label or folder and out of the inbox), somewhere else, or not said (the row names no
+/// mailbox, or the folders are not read yet or don't list this account's inbox).
+fn later_spot(s: Shell, r: Row) -> LaterSpot {
+    if !s.dir.loaded || r.boxes.len() == 0 { return .Unknown }
+    let inbox = false
+    let waits = false
+    for id in r.boxes {
+        if s.place_of(id) is .Some(p) {
+            if s.dir.places[p].role == "inbox" { inbox = true }
+            if s.dir.places[p].name == LATER_BOX { waits = true }
+        }
+    }
+    if inbox { return .Inbox }
+    if waits { return .Waiting }
+    for p in s.dir.places {
+        if !p.unified && p.account == r.key.account && p.role == "inbox" { return .Elsewhere }
+    }
+    .Unknown
+}
+
+/// Why a reminder can't be set on these conversations, in words for the person; "" when it
+/// can, as far as is known here (the service has the last word). All of them or none: a
+/// reminder is never set on only some of what was chosen.
+fn later_fit(s: Shell, keys: Vec<Key>) -> str {
+    // A reminder is one operation per conversation, not an atomic write
+    // against a saved search revision. Never apply it to a partial page.
+    if s.picks.whole is .Some(_) { return "Select individual conversations to set reminders." }
+    if keys.len() > LATER_MAX { return LATER_TOO_MANY }
+    let denied = selection_refusal(s, keys, .Move { id: "" })
+    if denied != "" { return denied }
+    // A list that is an inbox holds only what is in it.
+    let inbox_list = scope_role(s) == "inbox"
+    for key in keys {
+        let .Some(i) = s.row_of(key) else { return LATER_GONE }
+        if inbox_list { continue }
+        let spot = later_spot(s, s.rows[i])
+        if spot == LaterSpot.Waiting { return LATER_WAITING }
+        if spot == LaterSpot.Elsewhere { return LATER_NOT_INBOX }
+    }
+    ""
+}
+
+/// The one conversation in sight: the open one while it reads in the list's place (in the
+/// list or not), else the cursor's.
+fn later_active(s: Shell) -> Option<Key> {
+    if s.reader.open && !metrics(s).split {
+        if s.reader.key.none() { return .None }
+        return .Some(s.reader.key.clone())
+    }
+    let i = s.cursor_row()?
+    .Some(s.rows[i].key.clone())
+}
+
+/// Whether `key` waits in Reminders as far as is known here: its row says so, or it is not
+/// in the list on screen and the service listed it (one opened from "Show reminders").
+fn later_held(s: Shell, key: Key) -> bool {
+    if s.row_of(key) is .Some(i) { return later_spot(s, s.rows[i]) == LaterSpot.Waiting }
+    for item in s.later.items {
+        if item.key.same(key) { return true }
+    }
+    false
+}
+
+/// Whether `a` and `b` name the same conversations, in any order.
+fn later_same(a: Vec<Key>, b: Vec<Key>) -> bool {
+    if a.len() != b.len() { return false }
+    for k in a {
+        if !key_in(b, k) { return false }
+    }
+    true
+}
+
+/// What setting a reminder says. The Rust app's sentence is "Reminder set for 8:00 AM
+/// tomorrow"; this notice is one line, cut at a word where it runs out (beside the list in
+/// split view it holds some twenty-five letters next to Undo), and that sentence without its
+/// last word names the wrong day. So the day stands first and the words are few: "Reminder:
+/// tomorrow 8:00 AM", and on several "3 reminders: tomorrow 8:00 AM".
+fn later_set_words(c: Clock, z: Vec<ZoneStep>, until_ms: i64, n: u64) -> str {
+    let brief = later_brief(c, z, until_ms)
+    if n <= 1 { return "Reminder: ${brief}" }
+    let count = fmt_count(n)
+    "${count} reminders: ${brief}"
+}
+
+/// H, B and "Remind me…": the command menu as the times to choose from, for the picked
+/// conversations, else the one in sight. They are kept as they are now: the time chosen is theirs.
+fn later_ask(mut s: Shell) {
+    if s.draft.open { return }
+    let zen = s.reader.open && !metrics(s).split
+    // A key never acts on a row scrolled out of sight: it brings it back, and the next press acts.
+    if !zen && !s.picking() && s.cursor_row() is .Some(_) && !feed_cursor_visible(s) {
+        let _ = feed_reveal(mut s)
+        return
+    }
+    let keys = triage_peek(s)
+    if keys.len() == 0 {
+        // Reading a conversation the list doesn't hold: one opened from the reminders, or one that left.
+        let words = if !zen { NOTHING_CHOSEN } else if later_held(s, s.reader.key) { LATER_WAITING } else { LATER_GONE }
+        s.say(words, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    let why = later_fit(s, keys)
+    if why != "" {
+        s.say(why, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    s.later.keys = move keys
+    red_palette(mut s, .LaterWhen)
+}
+
+/// A time was chosen: every conversation the menu was opened on leaves the inbox until then.
+/// What's seen is what's acted on: when they are no longer what a command would act on (one
+/// left the list, the picks changed), nothing is done and the notice says so.
+fn later_set(mut s: Shell, until_ms: i64) {
+    let keys: Vec<Key> = []
+    std.mem.swap(mut keys, mut s.later.keys)
+    // Only the menu the conversations were kept for gives them a time.
+    if keys.len() == 0 || s.draft.open || s.palette.mode != PaletteMode.LaterWhen { return }
+    if !later_same(keys, triage_peek(s)) {
+        s.say(if keys.len() == 1 { LATER_GONE } else { LATER_MOVED }, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    let why = later_fit(s, keys)
+    if why != "" {
+        s.say(why, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    // The menu may have stood open past the time it offered.
+    if s.clock.now_ms == 0 || until_ms <= txt_clamp_now_ms(s.clock.now_ms) {
+        s.say(LATER_PASSED, .Warn, "", .Nothing, 4000)
+        return
+    }
+    // An earlier reminder may still be waiting on its last answers: what it held back goes back first.
+    later_flush(mut s)
+    let leaving = deed_leaves(s, .Archive)
+    let read_on = leaving && s.reader.open && key_in(keys, s.reader.key)
+    let first = s.next_ticket
+    for key in keys {
+        let ticket = s.next_ticket
+        s.next_ticket += 1
+        let one: Vec<Key> = [key.clone()]
+        let batch = batch_apply(mut s, .Archive, one)
+        if s.undo.len() >= 50 { let _ = s.undo.remove(0) ?? UndoItem {} }
+        s.undo.push(UndoItem { ticket, batch: .Some(move batch) })
+        request(mut s, .LaterSnooze { key: key.clone(), until_ms, ticket })
+    }
+    s.later.first = first
+    s.later.last = s.next_ticket - 1
+    if keys.len() > 1 {
+        if s.later.spans.len() >= 50 { let _ = s.later.spans.remove(0) ?? LaterSpan {} }
+        s.later.spans.push(LaterSpan { first, last: s.next_ticket - 1 })
+    }
+    s.later.owed = keys.len()
+    s.later.refused = 0
+    s.later.why = ""
+    if leaving { let _ = picks_clear(mut s) }
+    let words = later_set_words(s.clock, s.out.zone, until_ms, keys.len())
+    s.say(words, .Quiet, "Undo", .Undo, 5000)
+    if read_on {
+        if s.cursor_row() is .Some(_) { red_open(mut s) } else { red_leave(mut s) }
+    }
+}
+
+/// "Show reminders": the command menu as what waits, asked of the service each time.
+fn later_fetch(mut s: Shell) {
+    if s.draft.open { return }
+    let generation = s.later.generation + 1
+    s.later.generation = generation
+    s.later.items = []
+    s.later.loading = true
+    s.later.failed = false
+    red_palette(mut s, .LaterList)
+    request(mut s, .LaterPage { generation })
+}
+
+/// Whether the reminders asked for under `generation` are still what the menu waits for.
+pub fn later_live(s: Shell, generation: u64) -> bool {
+    s.palette.open && s.palette.mode == PaletteMode.LaterList && s.later.generation == generation
+}
+
+/// A waiting conversation, read where conversations are read. The list stays as it is: where
+/// it holds the conversation the cursor goes to it, so the list and what is read agree.
+fn later_open(mut s: Shell, key: Key) {
+    if key.none() || s.draft.open { return }
+    let title = later_subject(s, key)
+    red_leave(mut s)
+    s.reader.open = true
+    s.reader.key = key.clone()
+    s.reader.title = move title
+    s.reader.loading = true
+    request(mut s, .Reader { key: key.clone() })
+    if s.row_of(key) is .Some(i) { let _ = feed_goto(mut s, i) }
+}
+
+/// The reminder is let go here once the service has moved its conversation back.
+fn later_forget(mut s: Shell, key: Key) {
+    let i: u64 = 0
+    while i < s.later.items.len() {
+        if s.later.items[i].key.same(key) { let _ = s.later.items.remove(i) ?? LaterItem {} } else { i += 1 }
+    }
+}
+
+/// This lane's `Act`s.
+pub fn later_reduce(mut s: Shell, act: Act) {
+    match act {
+        .LaterMenu => later_ask(mut s)
+        .LaterSet { until_ms } => later_set(mut s, until_ms)
+        .LaterList => later_fetch(mut s)
+        .LaterActions { item } => {
+            s.later.edit = item.clone()
+            red_palette(mut s, .LaterActions)
+        }
+        .LaterOpen { key } => later_open(mut s, key)
+        .LaterWake { key } => {
+            if !key.none() { request(mut s, .LaterWake { key: key.clone() }) }
+        }
+        _ => ()
+    }
+}
+
+/// Z took back the entry `ticket`: whether it was one conversation of a reminder set on
+/// several, with more of them still to take back. reduce.blood `red_undo` goes on while it
+/// is, so one Z takes back the whole reminder.
+pub fn later_undo_more(s: Shell, ticket: u64) -> bool {
+    for span in s.later.spans {
+        if ticket >= span.first && ticket <= span.last {
+            let i = s.undo.len()
+            while i > 0 && s.undo[i - 1].wanted { i -= 1 }
+            return i > 0 && s.undo[i - 1].ticket >= span.first && s.undo[i - 1].ticket <= span.last
+        }
+    }
+    false
+}
+
+/// The rows of the newest reminder's refused commands, put back last first. Each left the
+/// list at its place among the rows still there, so the way back is the way out reversed:
+/// put back as each refusal came, a row would land among the wrong ones.
+fn later_flush(mut s: Shell) {
+    let i = s.later.held.len()
+    while i > 0 {
+        i -= 1
+        let ticket = s.later.held[i]
+        wire_rollback(mut s, Key {}, Verb.Archive, ticket)
+    }
+    s.later.held = []
+}
+
+/// What a refusal says by itself: its words, or that nothing changed.
+fn later_say(mut s: Shell, why: str) {
+    if why == "" { s.say("Nothing changed", .Quiet, "", .Nothing, 4000) } else { s.say(why, .Bad, "", .Nothing, 6000) }
+}
+
+/// One conversation's command has answered; `refused` when nothing was set for it. Once every
+/// command of the newest reminder has, the rows of the refused ones go back and the list is
+/// read again, and what didn't take is said in one notice (Z still takes back the ones that
+/// took). An earlier reminder's refusal is put back and said at once. Nothing is said of a
+/// service that is away, nor is the list asked of it: wire.blood `wire_down` has said so.
+fn later_tally(mut s: Shell, ticket: u64, refused: bool, why: str, away: bool) {
+    let newest = s.later.owed > 0 && ticket >= s.later.first && ticket <= s.later.last
+    if !newest {
+        if refused {
+            wire_rollback(mut s, Key {}, Verb.Archive, ticket)
+            if !away {
+                list_refresh(mut s)
+                later_say(mut s, why)
+            }
+        }
+        return
+    }
+    s.later.owed -= 1
+    if refused {
+        s.later.refused += 1
+        s.later.held.push(ticket)
+        if !away && why != "" { s.later.why = why.clone() }
+    }
+    if s.later.owed > 0 || s.later.refused == 0 { return }
+    later_flush(mut s)
+    if away && s.later.why == "" { return }
+    if !away { list_refresh(mut s) }
+    let total = s.later.last - s.later.first + 1
+    let done = if total > s.later.refused { total - s.later.refused } else { 0 }
+    let said = s.later.why.clone()
+    if total == 1 {
+        later_say(mut s, said)
+        return
+    }
+    if done == 0 {
+        let words = if said == "" { "Nothing changed" } else { "Nothing was changed. ${said}" }
+        s.say(words, if said == "" { Mood.Quiet } else { Mood.Bad }, "", .Nothing, 6000)
+        return
+    }
+    let a = fmt_count(done)
+    let b = fmt_count(total)
+    let rest = fmt_count(s.later.refused)
+    let tail = if said == "" { "${rest} didn't change." } else { said.clone() }
+    s.say("Reminder set: ${a} of ${b}. ${tail}", if said == "" { Mood.Quiet } else { Mood.Bad }, "", .Nothing, 6000)
+}
+
+/// The answer to one of this lane's requests. False for an answer of another shape, which
+/// wire.blood then treats as a refusal (`later_failed`).
+pub fn later_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) -> bool {
+    match kind {
+        .LaterSnooze { ticket, .. } => {
+            if tag == "NoChange" {
+                // Nothing was set: the row comes back, and there is nothing to take back.
+                later_tally(mut s, ticket, true, "", false)
+            } else if tag == "Action" && data is .Number { value } {
+                let op = std.num.parse_i64(value.text) ?? 0
+                if op == 0 { return false }
+                // The move's operation: UndoMail takes it back, and the reminder with it.
+                wire_action(mut s, ticket, op)
+                later_tally(mut s, ticket, false, "", false)
+            } else { return false }
+        }
+        .LaterWake { key } => {
+            if tag != "Configured" { return false }
+            later_forget(mut s, key)
+            request(mut s, .Directory)
+            list_refresh(mut s)
+            s.say("Moved to Inbox", .Quiet, "", .Nothing, 3500)
+        }
+        .LaterPage { generation } => {
+            if tag != "Snoozes" || !(data is .List { .. }) { return false }
+            s.later.items = later_read_items(data)
+            // Their subjects come with their rows; until then the menu still says it is loading.
+            if s.later.items.len() > 0 { request(mut s, .LaterNames { generation }) } else { s.later.loading = false }
+            palette_refresh(mut s)
+        }
+        .LaterNames { .. } => {
+            if tag != "Summaries" || !(data is .List { .. }) { return false }
+            let _ = later_read_names(mut s.later.items, data)
+            s.later.loading = false
+            palette_refresh(mut s)
+        }
+        _ => return false
+    }
+    true
+}
+
+/// A refused request of this lane's. A reminder's row goes back where it was and the list is
+/// read again (`later_tally`); nothing is asked a second time. Returns the words wire.blood
+/// should say now, "" when there are none (a reminder says its own once all its commands
+/// have answered).
+pub fn later_failed(mut s: Shell, r: Req, err: std.json.Value) -> str {
+    let name = wire_string(err)
+    let away = name == "Closed" || name == "Offline"
+    match r.kind {
+        .LaterSnooze { ticket, .. } => later_tally(mut s, ticket, true, later_fault(err), away)
+        .LaterWake { .. } => {
+            if !away {
+                list_refresh(mut s)
+                return later_fault(err)
+            }
+        }
+        .LaterPage { .. } => {
+            s.later.loading = false
+            s.later.failed = true
+            palette_refresh(mut s)
+        }
+        .LaterNames { .. } => {
+            // The reminders are listed without their subjects.
+            s.later.loading = false
+            palette_refresh(mut s)
+        }
+        _ => ()
+    }
+    ""
+}
+
+/// A reminder still waiting to be asked of the service is already shown: a page read before
+/// it ran must not bring its row back (wire.blood `wire_owed` does the same for the rest).
+pub fn later_owed(s: Shell, mut page: Vec<Row>) {
+    if page.len() == 0 || !deed_leaves(s, .Archive) { return }
+    for q in s.net.queue {
+        if q.kind is .LaterSnooze { key, .. } {
+            let i: u64 = 0
+            while i < page.len() {
+                if page[i].kind == RowKind.Thread && page[i].key.same(key) {
+                    let _ = page.remove(i) ?? Row {}
+                } else { i += 1 }
+            }
+        }
+    }
+}
+
+// The command menu.
+
+/// The main command menu: a reminder for what is chosen, the way back for
+/// a conversation that waits, and what waits.
+pub fn later_commands(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.draft.open { return }
+    let keys = triage_peek(s)
+    if keys.len() > 0 && later_fit(s, keys) == "" {
+        pal_offer(mut table, mut hits, q, "Remind me…", "", "H", "snooze later reminder", .LaterMenu)
+    }
+    if !s.picking() {
+        if later_active(s) is .Some(key) && later_held(s, key) {
+            pal_offer(mut table, mut hits, q, "Move back to inbox", "", "", "unsnooze wake reminder", .LaterWake { key: key.clone() })
+        }
+    }
+    pal_offer(mut table, mut hits, q, "Show reminders", "", "", "snoozed snoozes later", .LaterList)
+}
+
+/// A row that keeps its place whatever is typed: the times stand soonest first, never by
+/// how well their words match.
+fn later_row(mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>, title: str, detail: str, at_ms: i64) {
+    hits.push(PalHit { score: table.len(), at: table.len() })
+    table.push(PaletteItem { title: title.clone(), detail: detail.clone(), act: .LaterSet { until_ms: at_ms } })
+}
+
+/// The times a reminder can be set for, as the Rust app offers them: its choices, narrowed
+/// to the ones whose words hold what is typed, and before them the time typed itself ("fri
+/// 3pm", "in 2 days", "2026-12-20 9:30") when it reads as one that no choice shown already is.
+fn later_times(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.clock.now_ms == 0 { return }
+    let typed = std.text.lower(q)
+    let shown: Vec<LaterChoice> = []
+    for c in later_choices(s.clock, s.out.zone) {
+        if typed == "" || std.text.lower(c.title).contains(typed) { shown.push(c.clone()) }
+    }
+    if typed != "" {
+        if when_parse(typed, s.clock, s.out.zone) is .Some(at) {
+            let twice = false
+            for c in shown {
+                if c.at_ms == at { twice = true }
+            }
+            if !twice { later_row(mut table, mut hits, later_day_words(s.clock, s.out.zone, at), later_typed_when(s.clock, s.out.zone, at), at) }
+        }
+    }
+    for c in shown { later_row(mut table, mut hits, c.title, later_row_when(s.clock, s.out.zone, c.at_ms), c.at_ms) }
+}
+
+/// The reminder menu's rows: the times, the reminders waiting (found by subject
+/// and by who), or one reminder's actions.
+pub fn later_menu(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.palette.mode == PaletteMode.LaterWhen {
+        later_times(s, q, mut table, mut hits)
+        return
+    }
+    if s.palette.mode == PaletteMode.LaterActions {
+        let item = s.later.edit.clone()
+        let back = later_when(s.clock, s.out.zone, item.until_ms)
+        pal_offer(mut table, mut hits, q, "Open conversation", first_words(item.who, 44), "", "read", .LaterOpen { key: item.key.clone() })
+        pal_offer(mut table, mut hits, q, "Move back to inbox", "Comes back ${back}", "", "unsnooze wake now", .LaterWake { key: item.key.clone() })
+        return
+    }
+    if s.later.loading || s.later.failed { return }
+    let several = s.dir.accounts.len() > 1
+    for item in s.later.items {
+        let when = later_when(s.clock, s.out.zone, item.until_ms)
+        let account = pal_account(s, item.key.account)
+        let detail = if several && account != "" { "${when} · ${account}" } else { when.clone() }
+        pal_offer(mut table, mut hits, q, first_words(later_title(item), 66), detail, "", "${item.who} ${item.subject}", .LaterActions { item: item.clone() })
+    }
+}
+
+/// The field's words while nothing is typed.
+pub fn later_hint(s: Shell) -> str {
+    if s.palette.mode == PaletteMode.LaterWhen { return LATER_HINT }
+    if s.palette.mode == PaletteMode.LaterList { return "Search reminders" }
+    first_words(later_title(s.later.edit), 46)
+}
+
+/// The one quiet line in the rows' place.
+pub fn later_empty(s: Shell) -> str {
+    if s.palette.mode == PaletteMode.LaterWhen {
+        let typed = first_words(std.text.trim(s.palette.query.value), 40)
+        if typed == "" { return "The time isn't known yet." }
+        return "“${typed}” isn't a time ahead that Crypt can read."
+    }
+    if s.palette.mode == PaletteMode.LaterList {
+        if s.later.loading { return "Loading reminders…" }
+        if s.later.failed { return "Couldn’t load reminders" }
+        if s.later.items.len() == 0 { return "No reminders" }
+        return "No reminders match"
+    }
+    "No commands match"
+}

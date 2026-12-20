@@ -1,0 +1,232 @@
+namespace crypt
+
+/// The guide lists what `draw_keys` binds (keys.blood). A command's line shows the key the
+/// person's keymap gives it (keymap.blood): a preset's, or their own. A fixed key's line shows
+/// the key itself.
+fn guide_line(mut v: ui.slab.View<Act>, k: Look, name: str, caps: str) {
+    let row = v.aligned(name, .Fill, .Fixed(29.0), 8.0, .Center)
+    line(mut v, "name", name, .Fill, 18.0, font(PT_META, ui.FACE_REGULAR), k.text)
+    pal_caps(k, caps, mut v)
+    v.end(move row)
+}
+
+/// A command's line: its name and its first key. A command whose keys are off has no line.
+fn guide_cmd(mut v: ui.slab.View<Act>, k: Look, m: Keymap, id: str) {
+    let caps = keymap_hint(m, id)
+    if caps == "" { return }
+    guide_line(mut v, k, keymap_label(id), caps)
+}
+
+fn guide_browse(mut v: ui.slab.View<Act>, k: Look, m: Keymap) {
+    guide_cmd(mut v, k, m, "next")
+    guide_cmd(mut v, k, m, "previous")
+    guide_cmd(mut v, k, m, "open")
+    guide_line(mut v, k, "Page down", "Space")
+    guide_cmd(mut v, k, m, "find")
+    // Escape always goes back and has no line; a key that does too (Gmail's U) has one.
+    guide_cmd(mut v, k, m, "back")
+    guide_line(mut v, k, "Next tab", "Tab")
+    guide_line(mut v, k, "Previous tab", "⇧ Tab")
+    guide_cmd(mut v, k, m, "check_mail")
+    guide_line(mut v, k, "Find in conversation", "⌘ F")
+    guide_line(mut v, k, "Next or previous match", "⌘ G / ⇧ ⌘ G")
+    if print_offered() { guide_line(mut v, k, "Print conversation", "⌘ P") }
+    guide_cmd(mut v, k, m, "sidebar")
+    guide_line(mut v, k, "Commands", "⌘ K")
+    guide_line(mut v, k, "Settings", "⌘ ,")
+}
+
+fn guide_mail(mut v: ui.slab.View<Act>, k: Look, m: Keymap) {
+    guide_cmd(mut v, k, m, "archive")
+    extra_guide_mail(mut v, k)
+    guide_cmd(mut v, k, m, "star")
+    guide_cmd(mut v, k, m, "read")
+    guide_cmd(mut v, k, m, "delete")
+    guide_cmd(mut v, k, m, "remind")
+    guide_cmd(mut v, k, m, "undo")
+    guide_cmd(mut v, k, m, "pick")
+    guide_line(mut v, k, "Extend selection", "⇧ J / K")
+    guide_line(mut v, k, "Select all", "⌘ A")
+    guide_cmd(mut v, k, m, "label")
+    guide_cmd(mut v, k, m, "move")
+    guide_cmd(mut v, k, m, "remove_label")
+    guide_cmd(mut v, k, m, "pin")
+    guide_cmd(mut v, k, m, "mute")
+    guide_cmd(mut v, k, m, "watch")
+}
+
+fn guide_write(mut v: ui.slab.View<Act>, k: Look, m: Keymap) {
+    guide_cmd(mut v, k, m, "compose")
+    guide_cmd(mut v, k, m, "reply")
+    guide_cmd(mut v, k, m, "reply_all")
+    guide_cmd(mut v, k, m, "forward")
+    guide_line(mut v, k, "Attach file", "⇧ ⌘ A")
+    guide_line(mut v, k, "Move attachment up or down", "⌥ ↑ / ↓")
+    guide_line(mut v, k, "To", "⇧ ⌘ O")
+    guide_line(mut v, k, "Add Cc and Bcc", "⇧ ⌘ C")
+    guide_line(mut v, k, "Add Bcc", "⇧ ⌘ B")
+    guide_line(mut v, k, "Show or hide Bcc", "⌥ ⌘ B")
+    guide_line(mut v, k, "Move to Bcc (an introduction)", "⇧ ⌘ I")
+    guide_line(mut v, k, "Subject", "⇧ ⌘ S")
+    guide_line(mut v, k, "Message", "⇧ ⌘ M")
+    guide_line(mut v, k, "From", "⇧ ⌘ F")
+    guide_line(mut v, k, "Save draft", "⌘ S")
+    guide_line(mut v, k, "Send later", "⇧ ⌘ L")
+    guide_line(mut v, k, "Follow up if no reply", "⇧ ⌘ H")
+    guide_line(mut v, k, "Insert snippet", "; / ⌘ ;")
+    guide_line(mut v, k, "Send", "⌘ ↩")
+    guide_line(mut v, k, "Send and mark done", "⇧ ⌘ ↩")
+    guide_line(mut v, k, "Discard draft", "⇧ ⌘ ,")
+    guide_line(mut v, k, "Close draft", "Esc")
+}
+
+fn guide_read(mut v: ui.slab.View<Act>, k: Look, m: Keymap) {
+    guide_cmd(mut v, k, m, "next_message")
+    if keymap_overridden(m, "previous_message") || keymap_overridden(m, "pin") {
+        guide_cmd(mut v, k, m, "previous_message")
+    } else {
+        guide_line(mut v, k, "Previous message in thread", "P / ⇧ P")
+    }
+    guide_cmd(mut v, k, m, "fold_message")
+    guide_cmd(mut v, k, m, "all_messages")
+    guide_cmd(mut v, k, m, "message_details")
+    guide_cmd(mut v, k, m, "quoted_text")
+    guide_cmd(mut v, k, m, "copy_sender")
+    guide_line(mut v, k, "First unread message", "⇧ N")
+    guide_line(mut v, k, "Newest message", "⇧ L")
+    guide_line(mut v, k, "Copy sign-in code", "⇧ ⌘ C")
+    guide_line(mut v, k, "Open sign-in link", "⇧ ⌘ O")
+}
+fn place_caps(p: Place) -> str {
+    // A space is an inbox with no pair of its own: G I stays All inboxes'.
+    if !p.unified || spaces_scope(p.id) { return "" }
+    match p.role {
+        "inbox" => "G I"
+        "flagged" => "G S"
+        "drafts" => "G D"
+        "sent" => "G T"
+        "all" => "G E"
+        "junk" => "G !"
+        "trash" => "G #"
+        _ => ""
+    }
+}
+
+/// Opening folders with G gives the second key to the folders alone.
+/// In particular # and ! navigate here; they never act on the row behind.
+fn folder_shortcuts(s: Shell, mut v: ui.slab.View<Act>, k: Look, show: bool) {
+    for i in 0..s.dir.places.len() {
+        let place = s.dir.places[i]
+        if !place.unified { break }
+        let caps = place_caps(place)
+        if caps == "" { continue }
+        if show {
+            guide_line(mut v, k, place.name, caps)
+            continue
+        }
+        let code = caps.byte(2).to_u32()
+        let pick = Act.PlacePick { index: i }
+        if code == '#' || code == '!' {
+            letter(mut v, code, pick.clone())
+            v.key(.Char { ch: if code == '#' { '3' } else { '1' } }, shifted(), move pick)
+        } else {
+            v.key(.Char { ch: code + 32 }, bare(), pick.clone())
+            if code == 'E' { v.key(.Char { ch: 'a' }, bare(), move pick) }
+        }
+    }
+    extra_go_shortcuts(s, mut v, k, show)
+}
+
+fn guide_section(mut v: ui.slab.View<Act>, k: Look, title: str) {
+    let row = v.aligned(title, .Fill, .Fixed(36.0), 0.0, .Center)
+    label(mut v, "title", title, font(PT_CONTROL, ui.FACE_SEMIBOLD), k.text)
+    v.end(move row)
+}
+
+fn guide_left(s: Shell, mut v: ui.slab.View<Act>, k: Look) {
+    guide_section(mut v, k, "Navigate")
+    guide_browse(mut v, k, s.prefs.keymap)
+    // The text size's chords, where the window can take one (text_size_view.blood).
+    text_size_guide(s, mut v, k)
+    v.spacer("gap-left", .Fill, .Fixed(16.0))
+    guide_section(mut v, k, "Write")
+    guide_write(mut v, k, s.prefs.keymap)
+}
+
+fn guide_right(s: Shell, mut v: ui.slab.View<Act>, k: Look) {
+    guide_section(mut v, k, "Organize")
+    guide_mail(mut v, k, s.prefs.keymap)
+    v.spacer("gap-right", .Fill, .Fixed(16.0))
+    guide_section(mut v, k, "Reading")
+    guide_read(mut v, k, s.prefs.keymap)
+    v.spacer("gap-read", .Fill, .Fixed(16.0))
+    guide_section(mut v, k, "Go to")
+    guide_line(mut v, k, "Folders", "G")
+    folder_shortcuts(s, mut v, k, true)
+}
+
+fn draw_shortcuts(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+    let width = std.num.min<f32>(720.0, ui.nonneg_f32(s.vw - 40.0))
+    let wide = width >= 612.0
+    let side = ui.nonneg_f32((s.vw - width) * 0.5)
+    let height = std.num.min<f32>(if shelf_showing(s) { 337.0 } else if reader_preview_up(s) { 221.0 } else if wide { 724.0 } else { 1384.0 }, ui.nonneg_f32(s.vh - 40.0))
+    let top = ui.nonneg_f32((s.vh - height) * 0.5)
+    let layer = sheet_layer(mut v, "shortcuts", k)
+    let _ = pane_hit(mut v, "close", "Close keyboard shortcuts", ui.Color.clear(), ui.Color.clear(), s.hover, 0.0, .Shortcuts)
+    let pad = v.col("position", .Fill, .Fill, 0.0)
+    v.pad(insets(side, top, side, top))
+    let sheet = v.col("sheet", .Fill, .Fill, 0.0)
+    v.style(sheet_style(k))
+    v.describe_dialog()
+    v.describe(0, "Keyboard shortcuts")
+    let title = v.aligned("title", .Fill, .Fixed(58.0), 0.0, .Center)
+    v.pad(insets(24.0, 0.0, 24.0, 0.0))
+    label(mut v, "heading", "Keyboard shortcuts", font(17.0, ui.FACE_SEMIBOLD), k.text)
+    v.spacer("gap", .Fill, .Hug)
+    let close = v.stack("escape", .Fixed(42.0), .Fixed(32.0))
+    let _ = pane_hit(mut v, "button", "Close keyboard shortcuts", ui.Color.clear(), k.sheet_lift, s.hover, R_SHEET_ROW, .Shortcuts)
+    let cap = v.aligned("key", .Fill, .Fill, 0.0, .Center)
+    v.decorative()
+    v.pad(insets(4.0, 0.0, 0.0, 0.0))
+    keycap(mut v, "esc", "Esc", k)
+    v.end(move cap)
+    v.end(move close)
+    v.end(move title)
+    rule(mut v, "separator", k.hair)
+    let body = v.scroll("all", .Fill, .Fill, 0.0)
+    v.pad(insets(24.0, 6.0, 24.0, 20.0))
+    if shelf_showing(s) {
+        guide_section(mut v, k, "Files")
+        guide_line(mut v, k, "Preview file", "Space")
+        guide_line(mut v, k, "Save file", "↩")
+        guide_line(mut v, k, "Open conversation", "O")
+        if s.shelf.conversation.none() { guide_line(mut v, k, "Filter files", "/") }
+        guide_line(mut v, k, "Next file", "J")
+        guide_line(mut v, k, "Previous file", "K")
+        guide_line(mut v, k, "Back", "Esc")
+    } else if reader_preview_up(s) {
+        // The reader's look at a file has the keys: these are the ones that act
+        // (reader_preview_view.blood `reader_preview_keys`).
+        guide_section(mut v, k, "Preview")
+        guide_line(mut v, k, "Save file", "↩")
+        guide_line(mut v, k, "Close preview", "Space")
+        guide_line(mut v, k, "Back", "Esc")
+    } else if wide {
+        let columns = v.row("columns", .Fill, .Hug, 46.0)
+        let left = v.col("left", .Fill, .Hug, 0.0)
+        guide_left(s, mut v, k)
+        v.end(move left)
+        let right = v.col("right", .Fill, .Hug, 0.0)
+        guide_right(s, mut v, k)
+        v.end(move right)
+        v.end(move columns)
+    } else {
+        guide_left(s, mut v, k)
+        v.spacer("groups", .Fill, .Fixed(16.0))
+        guide_right(s, mut v, k)
+    }
+    v.end(move body)
+    v.end(move sheet)
+    v.end(move pad)
+    v.end(move layer)
+}

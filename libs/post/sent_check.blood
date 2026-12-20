@@ -1,0 +1,324 @@
+/// Before a claimed send leaves: the provider copies, Message-IDs and appearance of the draft it
+/// was frozen from, and how a "sent elsewhere" verdict settles that claim without sending again.
+///
+/// Nothing here opens a socket or reads a credential. `sent_check_plan` reads one snapshot of what
+/// this send's own draft had at the provider; the transport worker asks the account's provider
+/// about those copies and candidates in Sent; `sent_check_settle` refuses the claimed, unsent try
+/// when the draft was already sent (or resembles a sent message, until `SendAnyway` switches the
+/// resemblance part off for that outbox entry).
+namespace post
+
+/// Adds `sent_anyway` to a store `init` has already checked: outbox entries the person released
+/// with `SendAnyway` after a resemblance-only refusal (`MaybeSentElsewhere`). A row switches the
+/// resemblance part of that entry's check off for good, never its exact parts. Idempotent.
+pub fn init_sent_check(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec("CREATE TABLE IF NOT EXISTS sent_anyway (op INTEGER PRIMARY KEY REFERENCES outbox(id) ON DELETE CASCADE, at_ms INTEGER NOT NULL)")?
+}
+
+/// One provider copy of the draft a send was frozen from, as the store last knew it.
+@derive(Clone, Eq)
+pub struct SentCopy {
+    key: str
+    place: str = ""
+    remote: str = ""
+    validity: u32 = 0
+    uid: u32 = 0
+}
+
+/// How the provider draft the local draft began as looked (only kept when it carried no Message-ID).
+@derive(Clone, Eq)
+pub struct SentLook {
+    subject: str
+    to: Vec<str>
+    after_ms: i64
+}
+
+/// What a pre-send check of one claimed outbox try must ask the account's provider about.
+@derive(Clone, Eq)
+pub struct SentPlan {
+    op: i64
+    attempt: i64
+    account: str
+    kind: RemoteKind
+    sender: str
+    gmail_draft: str = ""
+    copies: Vec<SentCopy> = []
+    mids: Vec<str> = []
+    looks: Vec<SentLook> = []
+    sent_place: str = ""
+    sent_remote: str = ""
+    anyway: bool = false
+}
+
+/// Whether the send's draft has (or had) a copy at the provider: only then is a check asked.
+pub fn SentPlan.guarded(p: SentPlan) -> bool {
+    p.copies.len() > 0 || p.mids.len() > 0 || p.looks.len() > 0 || p.gmail_draft != ""
+}
+
+/// What the provider check found before anything of the claimed try left this machine.
+@derive(Clone, Eq)
+pub enum SentVerdict {
+    /// A genuine copy lies in the account's own Sent place; `entry` is its provider key ("" unknown).
+    Sent { entry: str }
+    /// A sent message only resembles it (or one could not be ruled out); `entry` is its provider key ("" none).
+    Maybe { entry: str }
+}
+
+/// A parsed IMAP copy key: `<place>:<validity>:<uid>`.
+priv struct se_ImapKey {
+    place: str
+    validity: u32
+    uid: u32
+}
+
+/// Index of the last `:` in `text[0..end]`; None when there is none.
+priv fn se_last_colon(text: str, end: u64) -> Option<u64> {
+    let i: u64 = end
+    while i > 0 {
+        i -= 1
+        if text.byte(i) == ':' { return .Some(i) }
+    }
+    .None
+}
+
+/// Plain decimal `text[from..to]` of 1..=10 digits with no leading zero, in `1..=max`.
+priv fn se_u32(text: str, from: u64, to: u64, max: u64) -> Option<u32> {
+    if to <= from || to - from > 10 || text.byte(from) == '0' { return .None }
+    let n: u64 = 0
+    for i in from..to {
+        let c: u8 = text.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    if n < 1 || n > max { return .None }
+    .Some(n.to_u32())
+}
+
+/// Parses `key` from the right as `<place>:<validity>:<uid>` (`place` may hold colons).
+priv fn se_imap_key(key: str) -> Option<se_ImapKey> {
+    let .Some(c2) = se_last_colon(key, key.len()) else { return .None }
+    let .Some(uid) = se_u32(key, c2 + 1, key.len(), 4294967294) else { return .None }
+    let .Some(c1) = se_last_colon(key, c2) else { return .None }
+    if c1 == 0 { return .None }
+    let .Some(validity) = se_u32(key, c1 + 1, c2, 4294967295) else { return .None }
+    .Some(se_ImapKey { place: key[0..c1].clone(), validity, uid })
+}
+
+/// Normalizes `raw` (trimmed, one enclosing `<…>` pair stripped) and adds it to `mids` once when
+/// it is 1..=254 visible ASCII bytes (`0x21..=0x7e`) with none of `< > " \`.
+priv fn se_push_mid(mut mids: Vec<str>, raw: str) {
+    let trimmed: str = raw.trim()
+    let tlen: u64 = trimmed.len()
+    let id: str = if tlen >= 2 && trimmed.byte(0) == '<' && trimmed.byte(tlen - 1) == '>' {
+        trimmed[1..tlen - 1].clone()
+    } else {
+        trimmed.clone()
+    }
+    let n: u64 = id.len()
+    if n == 0 || n > 254 { return }
+    for i in 0..n {
+        let b: u8 = id.byte(i)
+        if b < 0x21 || b > 0x7e || b == '<' || b == '>' || b == '"' || b == '\\' { return }
+    }
+    if !mids.contains(id) { mids.push(id.clone()) }
+}
+
+/// Reads a `cd_look` 4-element JSON list `[subject, [to…], after_ms, mid|null]` when it carries
+/// no Message-ID; None when it has a Message-ID, is empty after cleaning, or is malformed.
+priv fn se_look(v: std.json.Value) -> Option<SentLook> {
+    if list_len(v) != 4 { return .None }
+    let fourth: std.json.Value = list_at(v, 3)
+    let no_mid: bool = match fourth {
+        .Null => true,
+        .Str { value } => value.trim().len() == 0,
+        _ => false,
+    }
+    if !no_mid { return .None }
+    let subject: str = match list_at(v, 0) {
+        .Str { value } => value.clone(),
+        _ => return .None,
+    }
+    if subject.trim().len() == 0 { return .None }
+    let raw_to: std.json.Value = list_at(v, 1)
+    if !(raw_to is .List { .. }) { return .None }
+    let count: u64 = list_len(raw_to)
+    let to: Vec<str> = []
+    for i in 0..count {
+        match list_at(raw_to, i) {
+            .Str { value } => {
+                let clean: str = lower(value.trim())
+                if clean.len() > 0 { to.push(clean) }
+            },
+            _ => return .None,
+        }
+    }
+    if to.len() == 0 { return .None }
+    let after_ms: i64 = match list_at(v, 2) {
+        .Number { value } => std.num.parse_i64(value.text) catch { _ => return .None },
+        _ => return .None,
+    }
+    .Some(SentLook { subject, to, after_ms })
+}
+
+/// Builds the pre-send check plan inside the caller's read snapshot, bound strictly to `id`'s draft.
+priv fn se_plan(mut db: sqlite.Db, id: i64, attempt: i64) -> SentPlan needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account: str = ""
+    let draft: str = ""
+    let raw_sender: str = ""
+    let state: str = ""
+    let row_attempt: i64 = 0
+    {
+        let st = db.prepare("SELECT account, draft, sender, state, attempt FROM outbox WHERE id = ?1")?
+        defer { let _ = try st.close() }
+        st.bind_int(1, id)?
+        if !st.step()? { fail invalid() }
+        account = st.text(0)?
+        draft = st.text(1)?
+        raw_sender = st.text(2)?
+        state = st.text(3)?
+        row_attempt = st.int(4)?
+    }
+    if attempt < 1 || state != "submitting" || row_attempt != attempt { fail stale() }
+    let kind: RemoteKind = remote_gate(mut db, account)?
+    let people: Vec<Person> = people_of(raw_sender)
+    if people.len() != 1 || !people[0].address.contains("@") { fail Fault { kind: .Storage } }
+    let sender: str = people[0].address.clone()
+    let anyway: bool = has_row(mut db, "SELECT 1 FROM sent_anyway WHERE op = ?1", [.Int(id)])?
+    let link_entry: str = ""
+    let link_look: str = ""
+    {
+        let st = db.prepare("SELECT entry, look FROM draft_continues WHERE draft = ?1 AND account = ?2")?
+        defer { let _ = try st.close() }
+        bind(mut st, [.Text(draft.clone()), .Text(account.clone())])?
+        if st.step()? {
+            link_entry = st.text(0)?
+            link_look = st.text(1)?
+        }
+    }
+    let record: dj_Row = dj_Row {}
+    {
+        let st = db.prepare("${DJ_COLUMNS} WHERE draft = ?1 AND account = ?2")?
+        defer { let _ = try st.close() }
+        bind(mut st, [.Text(draft.clone()), .Text(account.clone())])?
+        if st.step()? {
+            record = dj_row(st)?
+        }
+    }
+    let keys: Vec<str> = []
+    let candidates: Vec<str> = [link_entry, record.entry.clone(), record.other.clone()]
+    for k in candidates {
+        if k.len() > 0 && !keys.contains(k) { keys.push(k.clone()) }
+    }
+    let gmail: bool = kind == RemoteKind.Gmail
+    let gmail_draft: str = if gmail { record.server.clone() } else { "" }
+    let copies: Vec<SentCopy> = []
+    for key in keys {
+        let copy: SentCopy = SentCopy { key: key.clone() }
+        if !gmail {
+            if se_imap_key(key) is .Some(parsed) {
+                let remote: Option<str> = find_text(mut db,
+                    "SELECT remote FROM places WHERE account = ?1 AND key = ?2 AND role = 'drafts' AND remote <> ''",
+                    [.Text(account.clone()), .Text(parsed.place.clone())])?
+                if remote is .Some(name) {
+                    copy.place = parsed.place.clone()
+                    copy.remote = name.clone()
+                    copy.validity = parsed.validity
+                    copy.uid = parsed.uid
+                }
+            }
+        }
+        copies.push(move copy)
+    }
+    let parsed_look: std.json.Value = if link_look.len() > 0 {
+        std.json.decode_value_bytes(link_look, 8) ?? std.json.Value.Null
+    } else {
+        std.json.Value.Null
+    }
+    let mids: Vec<str> = []
+    se_push_mid(mut mids, record.mid)
+    if list_len(parsed_look) == 4 {
+        match list_at(parsed_look, 3) {
+            .Str { value } => se_push_mid(mut mids, value),
+            _ => (),
+        }
+    }
+    for key in keys {
+        let stored_mid: Option<str> = find_text(mut db, "SELECT mid FROM messages WHERE account = ?1 AND id = ?2",
+            [.Text(account.clone()), .Text(key.clone())])?
+        if stored_mid is .Some(m) { se_push_mid(mut mids, m) }
+    }
+    let looks: Vec<SentLook> = []
+    if !anyway && !is_null(parsed_look) {
+        if se_look(parsed_look) is .Some(look) { looks.push(look.clone()) }
+    }
+    let sent_place: str = ""
+    let sent_remote: str = ""
+    if !gmail {
+        let found_sent: Option<str> = place_for_role(mut db, account, PlaceRole.Sent)?
+        if found_sent is .Some(key) {
+            if key.len() > 0 {
+                sent_place = key.clone()
+                sent_remote = place_remote(mut db, account, sent_place)?
+            }
+        }
+    }
+    SentPlan {
+        op: id,
+        attempt,
+        account,
+        kind,
+        sender,
+        gmail_draft,
+        copies,
+        mids,
+        looks,
+        sent_place,
+        sent_remote,
+        anyway,
+    }
+}
+
+/// What a pre-send check of claimed try `attempt` of outbox entry `id` must ask the provider
+/// about: read in one snapshot, nothing written. Invalid: no such outbox entry, or no such
+/// account. Stale: `attempt < 1`, the entry is not `'submitting'`, or its try number differs.
+/// ReadOnly: local or sample mail. Offline: a provider account that is switched off.
+pub fn sent_check_plan(mut db: sqlite.Db, id: i64, attempt: i64) -> SentPlan needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, false)?
+    let plan: SentPlan = try {
+        se_plan(mut db, id, attempt)?
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            rollback_quiet(mut db)
+            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+        },
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+    plan
+}
+
+/// Settles claimed try `attempt` of outbox entry `id` when the pre-send check found the draft
+/// already sent elsewhere (or resembling a sent message), in one write transaction.
+pub fn sent_check_settle(mut db: sqlite.Db, id: i64, attempt: i64, verdict: SentVerdict, now_ms: u64) -> SendState needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, true)?
+    let state: SendState = try {
+        match verdict {
+            .Sent { entry } => dl_refuse_sent(mut db, id, attempt, entry, false, now_ms)?,
+            .Maybe { entry } => dl_refuse_sent(mut db, id, attempt, entry, true, now_ms)?,
+        }
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            rollback_quiet(mut db)
+            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+        },
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+    state
+}

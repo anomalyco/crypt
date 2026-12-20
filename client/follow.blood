@@ -1,0 +1,627 @@
+/// Follow-ups ("Remind me if no reply": the Rust app's mail/followup.rs and app/followup.rs)
+/// and the list of watched conversations, in the command menu. A follow-up leaves its
+/// conversation where it is: the service brings it back to the inbox, unread, at the time
+/// chosen unless someone else has written in it first. It is not a reminder (later.blood: the
+/// conversation leaves the inbox until a time) and not a task (tasks.blood): neither is made,
+/// moved or completed here. The service does the work (FollowUp, Unfollow, FollowUps,
+/// WatchedThreads); nothing here keeps a timer, nothing is sent, and nothing comes back by
+/// this file's doing. A follow-up is said once the service has kept it, never before.
+///
+/// The menu has five pages. `When`: the times for one conversation, and the way out of the
+/// follow-up it has. `Waiting`: the follow-ups waiting and back. `Item`: one of them, to read
+/// it, give it another time or let it go. `Watched`: the watched conversations. `WatchedItem`:
+/// one of them, to read it or stop watching it. Watching itself stays tasks.blood's: the
+/// list's own "Watch conversation" row and its `PlanApply` are unchanged, and this menu's
+/// "Stop watching conversation" asks that same `PlanApply` of the service.
+///
+/// A step names its conversation by key, never by a row's number. A follow-up set from the
+/// list on screen is the conversation in sight's, and only while it still is (docs/style.md,
+/// "What's seen is what's acted on"); conversations picked with X are never given one
+/// together. The lists are those of the place on screen: a space's own accounts, one
+/// mailbox's account, every account for the unified places and for a search. An answer is
+/// kept only for those accounts, and a listed conversation is acted on only in one of them.
+///
+///   follow_menu.blood   the menu's rows and words
+///   follow_wire.blood   the commands (FollowUp, Unfollow, FollowUps, WatchedThreads,
+///                       Summaries) and what they answer
+namespace crypt
+
+/// Conversations one of the menu's lists keeps at most, in the service's order, and the keys
+/// one `Summaries` is asked (the service's own limit).
+pub const FOLLOW_MAX: u64 = 2000
+pub const FOLLOW_NAMES: u64 = 500
+/// A follow-up's time is at least this far ahead. The service refuses one within a minute; a
+/// row waits a moment for its press, so the menu asks for two.
+pub const FOLLOW_SOONEST_MS: i64 = 120000
+
+/// The notices for a follow-up that can't be set or changed: the Rust app's words where it
+/// has them (mail/followup.rs, words.rs), each short enough for the notice's one line.
+pub const FOLLOW_ONE: str = "Choose one conversation you’ve replied to."
+pub const FOLLOW_BINNED: str = "Follow-ups aren’t available in Spam or Trash."
+pub const FOLLOW_NOT_YET: str = "You can set a follow-up after you reply."
+pub const FOLLOW_GONE: str = "That conversation isn't here anymore."
+pub const FOLLOW_NO_ACCOUNT: str = "That account isn't here anymore."
+pub const FOLLOW_WAIT: str = "Still loading. Try again in a moment."
+pub const FOLLOW_PASSED: str = "That time has passed. Choose another."
+pub const FOLLOW_SOON: str = "Choose a time at least two minutes ahead."
+pub const FOLLOW_UNLISTED: str = "That isn't in the list anymore."
+/// What letting a follow-up go says, and what a refusal with no words of its own says.
+pub const FOLLOW_OFF: str = "It won't come back by itself."
+pub const FOLLOW_REMOVED: str = "Removed from follow-ups"
+pub const FOLLOW_FAILED: str = "Couldn't set that reminder. Try again."
+pub const FOLLOW_KEPT: str = "Couldn't change that. Try again."
+
+/// A conversation one of the menu's lists names: a follow-up as the service lists it
+/// (`FollowUps`) or a watched conversation (`WatchedThreads`), with what its row says once
+/// its summary is read (`Summaries`).
+@derive(Clone)
+pub struct FollowItem {
+    key: Key = Key {}
+    /// A follow-up's time: when it comes back if nobody has replied (UTC ms). 0 for a
+    /// watched conversation.
+    until_ms: i64 = 0
+    /// The person's own last message in it, which a reply must come after (UTC ms).
+    after_ms: i64 = 0
+    /// Nobody replied by `until_ms`: the conversation is back in the inbox.
+    returned: bool = false
+    /// Its subject and who it is with; "" until its summary is here.
+    subject: str = ""
+    who: str = ""
+}
+
+/// A page of the follow menu: the times for one conversation, the follow-ups, one of them,
+/// the watched conversations, one of them.
+@derive(Copy, Eq)
+pub enum FollowPage { When, Waiting, Item, Watched, WatchedItem }
+
+/// One step. A step names its conversation by key, never by a row's number: the list can be
+/// read again between a row's drawing and its press.
+@derive(Clone)
+pub enum FollowStep {
+    /// "Remind me if no reply…": the menu as the times to choose from, for the conversation
+    /// in sight. Opening it sets nothing.
+    Ask { key: Key }
+    /// A time chosen there (UTC ms), for the conversation the page was opened on.
+    Set { key: Key, until_ms: i64 }
+    /// "Don't remind me if no reply". `listed`: the follow-up whose page is open in this
+    /// menu; else the conversation in sight in the list on screen.
+    Stop { key: Key, listed: bool }
+    /// "Show follow-ups": the menu as the follow-ups waiting and back, read anew.
+    Review
+    /// "Show watched conversations": the menu as the watched conversations, read anew.
+    Watched
+    /// One conversation of the list in the menu: its own page. Opening it changes nothing.
+    Pick { key: Key }
+    /// "Change time…" on a follow-up's page: the times again, for that conversation.
+    Change { key: Key }
+    /// Read the conversation whose page is open.
+    Open { key: Key }
+    /// "Stop watching conversation" on a watched conversation's page.
+    Unwatch { key: Key }
+}
+
+/// One request, and what its answer means.
+@derive(Clone)
+pub enum FollowAsk {
+    /// FollowUp: bring the conversation back at `until_ms` unless someone else writes in it
+    /// first. Asking again for the same conversation replaces its time.
+    Set { key: Key, until_ms: i64 }
+    /// Unfollow: the conversation's follow-up, waiting or back, is forgotten.
+    Stop { key: Key }
+    /// FollowUps: the follow-ups of the accounts the menu was opened for.
+    List { generation: u64 }
+    /// WatchedThreads: the watched conversations.
+    Watched { generation: u64 }
+    /// Summaries: the subjects and correspondents of the conversations listed from `at` on,
+    /// `FOLLOW_NAMES` at most.
+    Names { generation: u64, at: u64 }
+}
+
+/// The follow menu's state.
+pub struct FollowDesk {
+    /// The page on screen.
+    page: FollowPage = FollowPage.Waiting
+    /// The conversation the times are for (`When`), or the listed one whose page is open.
+    target: FollowItem = FollowItem {}
+    /// `target` was chosen from one of this menu's lists. False: it is the conversation in
+    /// sight in the list on screen, and a step acts only while it still is.
+    listed: bool = false
+    /// The accounts the lists were last asked of: those of the place on screen. An answer is
+    /// kept only for these, and a listed conversation is acted on only in one of them.
+    accounts: Vec<str> = []
+    /// The follow-ups as the service last listed them for `accounts`, soonest first (what
+    /// came back stands before what waits), with what was set and let go here since.
+    items: Vec<FollowItem> = []
+    /// `items` answers the read the page on screen asked for.
+    fresh: bool = false
+    /// The watched conversations as last listed for `accounts`, newest watched first.
+    watched: Vec<FollowItem> = []
+    /// Counts the menu's openings, so an answer for an earlier one is dropped.
+    generation: u64 = 0
+    /// The list on screen is asked for and not here yet; `failed`: it could not be read.
+    loading: bool = false
+    failed: bool = false
+}
+
+/// Whether the follow menu is up and still the one opened under `generation`.
+pub fn follow_live(s: Shell, generation: u64) -> bool {
+    s.palette.open && s.palette.mode == PaletteMode.Follow && s.follow.generation == generation
+}
+
+/// Where `key`'s conversation stands in a list, if it is there.
+pub fn follow_at(items: Vec<FollowItem>, key: Key) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i].key.same(key) { return .Some(i) }
+    }
+    .None
+}
+
+/// A listed conversation's words in a row: its subject, once its summary is here.
+pub fn follow_name(item: FollowItem) -> str {
+    if item.subject.len() > 0 { item.subject.clone() } else { "Conversation" }
+}
+
+/// Soonest first, as the service lists them: what came back stands before what waits.
+pub fn follow_order(mut items: Vec<FollowItem>) {
+    items.sort_by(|a: FollowItem, b: FollowItem| -> Ordering {
+        if a.until_ms < b.until_ms { .Less }
+        else if a.until_ms > b.until_ms { .Greater }
+        else { a.key.account.cmp(b.key.account).then(a.key.id.cmp(b.key.id)) }
+    })
+}
+
+/// Whether `at_ms` is far enough ahead for a follow-up to be set for it now.
+pub fn follow_ahead(c: Clock, at_ms: i64) -> bool {
+    c.now_ms != 0 && at_ms >= txt_clamp_now_ms(c.now_ms) + FOLLOW_SOONEST_MS
+}
+
+/// Whether `address` is one of the account's own: its address, or one it sends from.
+fn follow_mine(a: Account, address: str) -> bool {
+    let from = address.trim()
+    if from == "" { return false }
+    if a.address.eq_ignore_ascii_case(from) { return true }
+    for id in a.senders {
+        if id.address.eq_ignore_ascii_case(from) { return true }
+    }
+    false
+}
+
+/// Whether the row's newest message is the person's own, as far as the row says: written
+/// from its account's address, or from one that account sends from. A reply from anyone
+/// else ends a follow-up, so a row that names someone else has none left.
+pub fn follow_own(s: Shell, r: Row) -> bool {
+    for a in s.dir.accounts {
+        if a.id == r.key.account { return follow_mine(a, r.address) }
+    }
+    false
+}
+
+/// Whether the conversation is in Trash or Spam as far as is known here: the list on screen
+/// is one of them, or every mailbox its row names is.
+fn follow_binned(s: Shell, r: Row) -> bool {
+    let role = scope_role(s)
+    if role == "trash" || role == "junk" { return true }
+    if r.boxes.len() == 0 { return false }
+    for id in r.boxes {
+        let .Some(p) = s.place_of(id) else { return false }
+        if s.dir.places[p].role != "trash" && s.dir.places[p].role != "junk" { return false }
+    }
+    true
+}
+
+/// Why a follow-up can't be set on this row's conversation, in words for the person; "" when
+/// it can, as far as is known here. A follow-up waits for a reply to the person's own
+/// message, so the conversation's newest message must be theirs: the row names who wrote it,
+/// and the account's own addresses are the directory's. The service has the last word: it
+/// looks at that same message.
+pub fn follow_fit(s: Shell, r: Row) -> str {
+    if !s.dir.loaded { return FOLLOW_WAIT }
+    let listed = false
+    let mine = false
+    for a in s.dir.accounts {
+        if a.id != r.key.account { continue }
+        listed = true
+        mine = follow_mine(a, r.address)
+    }
+    if !listed { return FOLLOW_NO_ACCOUNT }
+    // Drafts lists what is still being written: nothing there has been sent yet.
+    if scope_role(s) == "drafts" { return FOLLOW_ONE }
+    if follow_binned(s, r) { return FOLLOW_BINNED }
+    if !mine { return FOLLOW_NOT_YET }
+    ""
+}
+
+/// The row a step acts on, when it is still the conversation the step names: the one in
+/// sight. Otherwise nothing is done and the notice says why.
+fn follow_row(mut s: Shell, key: Key) -> Option<u64> {
+    if s.picking() {
+        s.say(FOLLOW_ONE, .Quiet, "", .Nothing, 4000)
+        return .None
+    }
+    let .Some(i) = red_target(mut s) else { return .None }
+    if !s.rows[i].key.same(key) {
+        s.say(FOLLOW_GONE, .Quiet, "", .Nothing, 4000)
+        return .None
+    }
+    .Some(i)
+}
+
+/// Whether a listed conversation may still be acted on: its account is one the directory
+/// lists and one the menu's lists were asked of. Otherwise nothing is done and the notice
+/// says so: a step never reaches an account outside the place on screen.
+fn follow_reach(mut s: Shell, key: Key) -> bool {
+    if !key.none() && la_account(s, key.account) && s.follow.accounts.contains(key.account) { return true }
+    s.say(FOLLOW_NO_ACCOUNT, .Quiet, "", .Nothing, 4000)
+    false
+}
+
+/// The page's conversation is let go once its step has run: the same row pressed twice
+/// finds nothing to act on the second time.
+fn follow_spent(mut s: Shell) {
+    s.follow.target = FollowItem {}
+    s.follow.listed = false
+}
+
+/// The menu as the times for `item`'s conversation. The follow-ups are read anew, so the
+/// page knows whether there is one to let go; its times don't wait for that answer.
+fn follow_when(mut s: Shell, item: FollowItem, listed: bool) {
+    let generation = s.follow.generation + 1
+    s.follow.generation = generation
+    // A conversation of this menu's own list keeps the accounts that list was asked of.
+    if !listed {
+        let scope = la_scope_accounts(s)
+        s.follow.accounts = move scope
+    }
+    let asked = s.follow.accounts.contains(item.key.account)
+    s.follow.target = item.clone()
+    s.follow.listed = listed
+    s.follow.fresh = false
+    s.follow.loading = false
+    s.follow.failed = false
+    s.follow.page = FollowPage.When
+    red_palette(mut s, .Follow)
+    if asked { request(mut s, .Follow { ask: .List { generation } }) }
+}
+
+/// "Remind me if no reply…": the menu as the times to choose from, for the conversation in
+/// sight. Nothing is set until a time is chosen there.
+fn follow_ask(mut s: Shell, key: Key) {
+    let .Some(i) = follow_row(mut s, key) else { return }
+    let why = follow_fit(s, s.rows[i])
+    if why != "" {
+        s.say(why, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    let item = FollowItem { key: key.clone(), subject: s.rows[i].subject.clone(), who: s.rows[i].who.clone() }
+    follow_when(mut s, item, false)
+}
+
+/// "Change time…" on a listed follow-up's page: the times again, for that conversation.
+fn follow_change(mut s: Shell, key: Key) {
+    if s.palette.mode != PaletteMode.Follow || s.follow.page != FollowPage.Item || !s.follow.target.key.same(key) { return }
+    if !follow_reach(mut s, key) { return }
+    let item = s.follow.target.clone()
+    follow_when(mut s, item, true)
+}
+
+/// A time was chosen: the service is asked to bring the conversation back then if nobody has
+/// replied. Only the page opened for this conversation gives it a time. From the list on
+/// screen it must still be the conversation in sight, and still one a follow-up fits; nothing
+/// is said until the service answers.
+fn follow_set(mut s: Shell, key: Key, until_ms: i64) {
+    if key.none() || s.palette.mode != PaletteMode.Follow || s.follow.page != FollowPage.When { return }
+    if !s.follow.target.key.same(key) { return }
+    if s.follow.listed {
+        if !follow_reach(mut s, key) { return }
+    } else {
+        let .Some(i) = follow_row(mut s, key) else { return }
+        let why = follow_fit(s, s.rows[i])
+        if why != "" {
+            s.say(why, .Quiet, "", .Nothing, 4000)
+            return
+        }
+    }
+    // The menu may have stood open past the time it offered.
+    if s.clock.now_ms == 0 || until_ms <= txt_clamp_now_ms(s.clock.now_ms) {
+        s.say(FOLLOW_PASSED, .Warn, "", .Nothing, 4000)
+        return
+    }
+    if !follow_ahead(s.clock, until_ms) {
+        s.say(FOLLOW_SOON, .Warn, "", .Nothing, 4000)
+        return
+    }
+    follow_spent(mut s)
+    request(mut s, .Follow { ask: .Set { key: key.clone(), until_ms } })
+}
+
+/// "Don't remind me if no reply": the service forgets the follow-up, waiting or back. From
+/// the list on screen it is the conversation in sight's; from this menu's own list, the one
+/// whose page is open. Nothing is said until the service answers.
+fn follow_stop(mut s: Shell, key: Key, listed: bool) {
+    if key.none() { return }
+    if listed {
+        if s.palette.mode != PaletteMode.Follow || !s.follow.listed || !s.follow.target.key.same(key) { return }
+        if s.follow.page != FollowPage.When && s.follow.page != FollowPage.Item { return }
+        if !follow_reach(mut s, key) { return }
+    } else if follow_row(mut s, key) is .None {
+        return
+    }
+    follow_spent(mut s)
+    request(mut s, .Follow { ask: .Stop { key: key.clone() } })
+}
+
+/// "Show follow-ups" and "Show watched conversations": the menu as that list, asked of the
+/// service each time, for the accounts of the place on screen and no other. A place that
+/// names no account lists nothing, and nothing is asked.
+fn follow_list(mut s: Shell, page: FollowPage) {
+    if !s.dir.loaded {
+        s.say(FOLLOW_WAIT, .Quiet, "", .Nothing, 3000)
+        return
+    }
+    let generation = s.follow.generation + 1
+    s.follow.generation = generation
+    let scope = la_scope_accounts(s)
+    let any = scope.len() > 0
+    s.follow.accounts = move scope
+    let watched = page == FollowPage.Watched
+    if watched { s.follow.watched = [] } else { s.follow.items = [] }
+    s.follow.target = FollowItem {}
+    s.follow.listed = false
+    s.follow.fresh = false
+    s.follow.loading = any
+    s.follow.failed = false
+    s.follow.page = if watched { FollowPage.Watched } else { FollowPage.Waiting }
+    red_palette(mut s, .Follow)
+    if !any { return }
+    if watched {
+        request(mut s, .Follow { ask: .Watched { generation } })
+    } else {
+        request(mut s, .Follow { ask: .List { generation } })
+    }
+}
+
+/// One conversation's own page, from the list in the menu. One the list no longer holds is
+/// said, and nothing opens.
+fn follow_pick(mut s: Shell, key: Key) {
+    if s.palette.mode != PaletteMode.Follow { return }
+    if s.follow.page == FollowPage.Waiting {
+        let .Some(i) = follow_at(s.follow.items, key) else {
+            s.say(FOLLOW_UNLISTED, .Quiet, "", .Nothing, 4000)
+            return
+        }
+        s.follow.target = s.follow.items[i].clone()
+        s.follow.page = FollowPage.Item
+    } else if s.follow.page == FollowPage.Watched {
+        let .Some(i) = follow_at(s.follow.watched, key) else {
+            s.say(FOLLOW_UNLISTED, .Quiet, "", .Nothing, 4000)
+            return
+        }
+        s.follow.target = s.follow.watched[i].clone()
+        s.follow.page = FollowPage.WatchedItem
+    } else {
+        return
+    }
+    s.follow.listed = true
+    red_palette(mut s, .Follow)
+}
+
+/// The conversation whose page is open, read where conversations are read. The list on
+/// screen stays as it is: where it holds the conversation the cursor goes to it, so the list
+/// and what is read agree.
+fn follow_open(mut s: Shell, key: Key) {
+    if s.palette.mode != PaletteMode.Follow || !s.follow.listed || !s.follow.target.key.same(key) { return }
+    if s.follow.page != FollowPage.Item && s.follow.page != FollowPage.WatchedItem { return }
+    if !follow_reach(mut s, key) { return }
+    let title = s.follow.target.subject.clone()
+    follow_spent(mut s)
+    red_read(mut s, key, title)
+    if s.row_of(key) is .Some(i) { let _ = feed_goto(mut s, i) }
+}
+
+/// "Stop watching conversation" on a watched conversation's page: the request the list's own
+/// row makes (tasks.blood `PlanEdit.Watch`), which says so once the service has stopped.
+fn follow_unwatch(mut s: Shell, key: Key) {
+    if s.palette.mode != PaletteMode.Follow || s.follow.page != FollowPage.WatchedItem { return }
+    if !s.follow.listed || !s.follow.target.key.same(key) { return }
+    if !follow_reach(mut s, key) { return }
+    follow_spent(mut s)
+    request(mut s, .PlanApply { edit: PlanEdit.Watch { key: key.clone(), on: false } })
+}
+
+/// Every step. None acts through the composer, or on the list while Files covers it.
+pub fn follow_reduce(mut s: Shell, step: FollowStep) {
+    if s.draft.open || shelf_showing(s) { return }
+    match step {
+        .Ask { key } => follow_ask(mut s, key)
+        .Set { key, until_ms } => follow_set(mut s, key, until_ms)
+        .Stop { key, listed } => follow_stop(mut s, key, listed)
+        .Review => follow_list(mut s, FollowPage.Waiting)
+        .Watched => follow_list(mut s, FollowPage.Watched)
+        .Pick { key } => follow_pick(mut s, key)
+        .Change { key } => follow_change(mut s, key)
+        .Open { key } => follow_open(mut s, key)
+        .Unwatch { key } => follow_unwatch(mut s, key)
+    }
+}
+
+// The service's answers.
+
+/// Whether a request of this lane's is no longer wanted: dropped unsent, or its answer
+/// unread. A follow-up set or let go is never dropped. The follow-ups are kept for whichever
+/// opening asked last, menu up or not (the main menu's "Don't remind me if no reply" reads
+/// them); the watched conversations and the rows' summaries only while their list is the
+/// page on screen.
+pub fn follow_retired(s: Shell, ask: FollowAsk) -> bool {
+    match ask {
+        .Set { .. } | .Stop { .. } => false
+        .List { generation } => generation != s.follow.generation
+        .Watched { generation } => !follow_live(s, generation) || s.follow.page != FollowPage.Watched
+        .Names { generation, .. } => {
+            !follow_live(s, generation) || (s.follow.page != FollowPage.Waiting && s.follow.page != FollowPage.Watched)
+        }
+    }
+}
+
+/// What a row of this menu is, for telling whether the one under the cursor changed: a
+/// listed conversation by its key, whatever its words are by now (its subject comes after
+/// its row); any other row by its title.
+fn follow_row_id(item: PaletteItem) -> str {
+    if item.act is .Follow { step: .Pick { key } } { return "${key.account.len()}:${key.account}${key.id}" }
+    item.title.clone()
+}
+
+/// The menu's rows again, while it is this menu. When the row under the cursor is no longer
+/// the one that was there, the cursor goes back to the first row: a row never arrives under
+/// a cursor that rested on another.
+fn follow_refresh(mut s: Shell) {
+    if !s.palette.open || s.palette.mode != PaletteMode.Follow { return }
+    let at = s.palette.cursor
+    let was = if at < s.palette.items.len() { follow_row_id(s.palette.items[at]) } else { "" }
+    palette_refresh(mut s)
+    let now = if at < s.palette.items.len() { follow_row_id(s.palette.items[at]) } else { "" }
+    if was != now {
+        s.palette.cursor = 0
+        s.palette.first = 0
+    }
+}
+
+/// A list of `n` conversations is here. While it is the page on screen their subjects come
+/// with their rows: until then the menu still says it is loading.
+fn follow_listed(mut s: Shell, generation: u64, page: FollowPage, n: u64) {
+    if follow_live(s, generation) && s.follow.page == page {
+        if n > 0 { request(mut s, .Follow { ask: .Names { generation, at: 0 } }) } else { s.follow.loading = false }
+    }
+    follow_refresh(mut s)
+}
+
+/// The follow-up the service now keeps for `key` is laid over the list: one time a
+/// conversation, waiting again, in the list's order.
+fn follow_note(mut items: Vec<FollowItem>, key: Key, until_ms: i64) {
+    let kept = FollowItem { key: key.clone(), until_ms }
+    let had = false
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].key.same(key) {
+            let was = items.remove(i) ?? FollowItem {}
+            kept.after_ms = was.after_ms
+            kept.subject = was.subject.clone()
+            kept.who = was.who.clone()
+            had = true
+        } else { i += 1 }
+    }
+    // A full list takes no new conversation: it is read again when it is next shown.
+    if !had && items.len() >= FOLLOW_MAX { return }
+    items.push(move kept)
+    follow_order(mut items)
+}
+
+/// The follow-up is let go here once the service has forgotten it. True when it had come
+/// back already.
+fn follow_forget(mut items: Vec<FollowItem>, key: Key) -> bool {
+    let back = false
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i].key.same(key) {
+            if items[i].returned { back = true }
+            let _ = items.remove(i) ?? FollowItem {}
+        } else { i += 1 }
+    }
+    back
+}
+
+/// The answer to one of this lane's requests. False for an answer of another shape, which
+/// wire.blood then treats as a refusal (`follow_failed`).
+pub fn follow_answer(mut s: Shell, ask: FollowAsk, tag: str, data: std.json.Value) -> bool {
+    match ask {
+        .Set { key, until_ms } => {
+            if tag != "Configured" { return false }
+            // Kept for the way out of it, while it is of the accounts the lists were last asked of.
+            if s.follow.accounts.contains(key.account) { follow_note(mut s.follow.items, key, until_ms) }
+            // The day stands first: the notice is one line, and what it cuts is its end.
+            let when = later_brief(s.clock, s.out.zone, until_ms)
+            s.say("If no reply: ${when}", .Quiet, "", .Nothing, 5000)
+        }
+        .Stop { key } => {
+            if tag != "Configured" { return false }
+            let back = follow_forget(mut s.follow.items, key)
+            s.say(if back { FOLLOW_REMOVED } else { FOLLOW_OFF }, .Quiet, "", .Nothing, 4000)
+        }
+        .List { generation } => {
+            if tag != "FollowUps" || !(data is .List { .. }) { return false }
+            let items = follow_read_items(data, s.follow.accounts)
+            let n = items.len()
+            s.follow.items = move items
+            s.follow.fresh = true
+            follow_listed(mut s, generation, FollowPage.Waiting, n)
+        }
+        .Watched { generation } => {
+            if tag != "Watched" || !(data is .List { .. }) { return false }
+            let watched = follow_read_watched(data, s.follow.accounts)
+            let n = watched.len()
+            s.follow.watched = move watched
+            follow_listed(mut s, generation, FollowPage.Watched, n)
+        }
+        .Names { generation, at } => {
+            if tag != "Summaries" || !(data is .List { .. }) { return false }
+            let total: u64 = 0
+            if s.follow.page == FollowPage.Watched {
+                let _ = follow_read_names(mut s.follow.watched, data)
+                total = s.follow.watched.len()
+            } else {
+                let _ = follow_read_names(mut s.follow.items, data)
+                total = s.follow.items.len()
+            }
+            s.follow.loading = false
+            // A list longer than one `Summaries` names is read on, a share at a time.
+            if at + FOLLOW_NAMES < total { request(mut s, .Follow { ask: .Names { generation, at: at + FOLLOW_NAMES } }) }
+            follow_refresh(mut s)
+        }
+    }
+    true
+}
+
+/// Why the service refused, in words: its own reason where the client has words for it,
+/// else `otherwise`.
+fn follow_why(err: std.json.Value, otherwise: str) -> str {
+    let why = fault_words(err)
+    if why != fault_words(std.json.Value.Null) { return why }
+    otherwise.clone()
+}
+
+/// A refused request of this lane's. A follow-up that wasn't kept, or wasn't let go, comes
+/// back as the notice's words: the service's own reason where it gave one the client has
+/// words for, else that it couldn't be done. A list's failure is said in the menu's own
+/// line, so "" comes back; nothing is asked a second time.
+pub fn follow_failed(mut s: Shell, ask: FollowAsk, err: std.json.Value) -> str {
+    match ask {
+        .Set { .. } => {
+            // The time was looked at before it was asked for, so what the service finds
+            // invalid is the conversation: its newest message is no longer the person's own.
+            if wire_string(err) == "Invalid" { return FOLLOW_NOT_YET }
+            return follow_why(err, FOLLOW_FAILED)
+        }
+        .Stop { .. } => return follow_why(err, FOLLOW_KEPT)
+        .List { generation } => {
+            if follow_live(s, generation) && s.follow.page == FollowPage.Waiting {
+                s.follow.loading = false
+                s.follow.failed = true
+                follow_refresh(mut s)
+            }
+        }
+        .Watched { generation } => {
+            if follow_live(s, generation) && s.follow.page == FollowPage.Watched {
+                s.follow.loading = false
+                s.follow.failed = true
+                follow_refresh(mut s)
+            }
+        }
+        .Names { generation, .. } => {
+            // The conversations are listed without their subjects.
+            if follow_live(s, generation) {
+                s.follow.loading = false
+                follow_refresh(mut s)
+            }
+        }
+    }
+    ""
+}

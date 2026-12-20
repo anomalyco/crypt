@@ -1,0 +1,409 @@
+/// The opt-in sample: two mailboxes belonging to a mapmaker. Each entry is a conversation,
+/// with the newest message `minutes` ago. Exchanges alternate between the correspondent and
+/// Mira; rich text, flags and enclosures belong to the final note.
+namespace post
+
+priv struct dm_Thread {
+    minutes: u64
+    sender: str
+    local: str
+    subject: str
+    notes: Vec<str>
+    cc: str = ""
+    html: str = ""
+    file: Option<in_File> = .None
+    label: str = ""
+    mailbox: str = ""
+    unread: bool = false
+    starred: bool = false
+}
+
+priv fn dm_text(name: str, mime: str, body: str) -> in_File {
+    in_File { name: name.clone(), mime: mime.clone(), data: std.text.to_bytes(body) }
+}
+
+/// A single opaque black pixel, for the printer's registration swatch.
+priv fn dm_pixel() -> in_File {
+    let data: Vec<u8> = [
+        137, 80, 78, 71, 13, 10, 26, 10,
+        0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 4, 0, 0, 0, 181, 28, 12, 2,
+        0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100, 248, 15, 0, 1, 5, 1, 1, 39, 24, 227, 102,
+        0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ]
+    in_File { name: "registration-black.png", mime: "image/png", data }
+}
+
+/// The appointment is always three days ahead of the sample's date, in UTC.
+priv fn dm_invite(mut db: sqlite.Db, now_ms: u64) -> in_File needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let day: str = find_text(mut db, "SELECT strftime('%Y%m%d', ?1 / 1000, 'unixepoch', '+3 days')", [.UInt(now_ms)])? ?? "19700104"
+    let stamp: str = find_text(mut db, "SELECT strftime('%Y%m%dT%H%M%SZ', ?1 / 1000, 'unixepoch')", [.UInt(now_ms)])? ?? "19700101T000000Z"
+    let body: str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//North Quay//Atlas//EN\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:atlas-proof@example.invalid\r\nDTSTAMP:${stamp}\r\nDTSTART:${day}T160000Z\r\nDTEND:${day}T163000Z\r\nSUMMARY:Atlas press check\r\nLOCATION:Marlow Letterpress / Bay 2\r\nORGANIZER:mailto:cora@example.invalid\r\nATTENDEE:mailto:studio@example.invalid\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    dm_text("press-check.ics", "text/calendar", body)
+}
+
+priv fn dm_studio_recent(mut rows: Vec<dm_Thread>, move invite: in_File) {
+    rows.push(dm_Thread {
+        minutes: 6, sender: "Lina Park", local: "lina", subject: "Atlas proofs: the inlet fold",
+        label: "Projects/Atlas", cc: "Cora Lin <cora@example.invalid>", unread: true, starred: true,
+        notes: [
+            "Mira, I folded the new proof against the light. Half of Salt Inlet lands on the crease. Can we gain four millimetres on the left?",
+            "Yes. If I bring the scale inside the neatline I can move the whole sheet west. Will the ferry key still clear the trim?",
+            "Just. Put the key below the lighthouse instead of beside it and we have room to spare.",
+            "Done. I also opened up the space between the two soundings. Could you try one more fold before we commit?",
+            "The inlet is clear on both sides now. I’ve pencilled the fold on the copy by your desk.\n\nHere’s the split for the first 480 copies. Shall I give Marlow the go-ahead?",
+        ],
+        file: .Some(dm_text("atlas-first-run.csv", "text/csv", "edition,copies\nPocket,300\nFlat,120\nLibrary,60\n")),
+    })
+    rows.push(dm_Thread {
+        minutes: 42, sender: "Soren Bell", local: "soren", subject: "A voice for the ferry landing", label: "Projects", unread: true,
+        notes: [
+            "The former pilot at Bell Quay has kept every shift book since 1976. Would you like to record her for the walk?",
+            "Very much. Could we meet on the landing while the first boat comes in? I’d love the sound of the cable under her story.",
+            "She said yes, as long as we bring coffee. Meet by the blue crane at seven. I’ll bring the recorder.",
+        ],
+    })
+    rows.push(dm_Thread {
+        minutes: 121, sender: "Cora Lin", local: "cora", subject: "Calendar hold: Atlas press check", label: "Projects/Atlas", starred: true,
+        notes: ["Half an hour at the proofing table in Bay 2. Bring the paper dummy and your loupe. We’ll start with the darkest blue while the rollers are clean."],
+        file: .Some(invite),
+    })
+    rows.push(dm_Thread {
+        minutes: 253, sender: "Marlow Letterpress", local: "shipping.marlow", subject: "Two cartons are on the van", unread: true,
+        notes: [""],
+        html: "<h2>Out for delivery</h2><p>Two cartons of <strong>Atlas cover stock</strong> have left the mill.</p><p>North Quay Studio<br>Receiving door, Pier 4</p><p>Expected between 2 &amp; 4 this afternoon.</p>",
+    })
+    rows.push(dm_Thread {
+        minutes: 425, sender: "Nell Hart", local: "nell", subject: "Which blue for the shoals?", label: "Projects/Atlas",
+        notes: [
+            "The shallow water tint vanishes on the cream stock. Would it be too much to take it up to 18 percent?",
+            "Try 16 and leave the mudflats unprinted. I don’t want the paths at low tide to disappear.",
+            "Sixteen it is. You can follow the causeway right across the bay from the other side of the room.",
+        ],
+    })
+    rows.push(dm_Thread {
+        minutes: 780, sender: "Northlight Supply", local: "receipts.northlight", subject: "Receipt for your cutting mats",
+        notes: ["Payment received: 38.40 for two A2 cutting mats. Collect at the trade counter under North Quay Studio."],
+        html: "<h2>Northlight Supply</h2><p>Payment received: <b>38.40</b> for two A2 cutting mats.</p><p>Collect at the trade counter under North Quay Studio.</p>",
+    })
+    rows.push(dm_Thread {
+        minutes: 1242, sender: "Idris Vale", local: "idris", subject: "Open studio running order", unread: true, label: "Projects",
+        notes: [
+            "We have two school groups coming before lunch. Could you run the relief table before the model boats?",
+            "That works if you can give me ten minutes to reset the trays. How many people are we expecting?",
+            "Twelve in each group, plus a teacher. I moved the second arrival back a quarter of an hour. New sheet attached.",
+        ],
+        file: .Some(dm_text("open-studio.txt", "text/plain", "09:15  Open side gate\n09:30  Clay relief, group one\n10:10  Reset tables\n10:30  Clay relief, group two\n11:00  Boats on the terrace\n")),
+    })
+    rows.push(dm_Thread {
+        minutes: 1502, sender: "Jun Reyes", local: "jun", subject: "A quiet route for the audio walk", label: "Projects", unread: true,
+        notes: [
+            "The building site on Bow Street is louder than the narration. Can we send people through Lantern Court?",
+            "I’ll redraw the route. Does the little arch open onto the quay or do you have to come back up the steps?",
+            "Straight through, no steps. I timed it at four minutes including a stop by the clock.",
+        ],
+    })
+    rows.push(dm_Thread {
+        minutes: 1760, sender: "North Yard Facilities", local: "status.yard", subject: "Freight lift back in service",
+        notes: ["The west lift passed inspection this morning. Please take deliveries through that entrance again so the main hall stays clear."],
+    })
+    rows.push(dm_Thread {
+        minutes: 1960, sender: "Mati Finch", local: "mati", subject: "One-pixel black swatch", label: "Projects/Atlas",
+        notes: [
+            "The proof viewer adds a fine white line around my grey sample. Are you seeing it on the studio screen?",
+            "Only at odd zoom levels. Send a single opaque black pixel and I can check the scaling against plain paper.",
+            "Here’s the black pixel. If the edge goes grey at 200 percent, turn off smoothing before you proof.",
+        ],
+        file: .Some(dm_pixel()),
+    })
+}
+
+priv fn dm_studio_month(mut rows: Vec<dm_Thread>) {
+    rows.push(dm_Thread {
+        minutes: 2510, sender: "Pia Moss", local: "pia", subject: "Who has the archive keys?", label: "Projects",
+        notes: ["I need the shipping ledgers for a caption. Did the brass keys go back to the library?", "They’re in the shallow drawer under the light table. The tiny one is for the glass case."],
+    })
+    rows.push(dm_Thread {
+        minutes: 3210, sender: "Small Press Ledger", local: "newsletter.ledger", subject: "No. 31 · A book that folds into a street", unread: true,
+        notes: ["On the workbench this week: a six-metre accordion book, printed from house numbers salvaged along Orchard Row."],
+        html: "<h2>Small Press Ledger · No. 31</h2><p>On the workbench this week: a six-metre <em>accordion book</em>, printed from house numbers salvaged along Orchard Row.</p>",
+    })
+    rows.push(dm_Thread {
+        minutes: 4180, sender: "Arun Hale", local: "arun", subject: "What’s left in the framing budget?",
+        notes: ["I’m pricing the long frames for the west wall. Did we spend the contingency on glass?", "The glazier reused two panes, so there’s 180 left for the oak. Can we still do all four frames?", "Yes, if I cut the short sides from the same board. I’ll pick it up on my way in."],
+    })
+    rows.push(dm_Thread {
+        minutes: 5390, sender: "Eastern Paper", local: "sales.paper", subject: "Uncoated samples for your next edition", unread: true,
+        notes: ["Hello Mira,\n\nWe’ve put aside a pack of the uncoated stocks you asked about at the fair. Would you like a sheet of the new seaweed paper as well?\n\nBea"],
+    })
+    rows.push(dm_Thread {
+        minutes: 6840, sender: "Lina Park", local: "lina", subject: "The old name for Low Bridge", label: "Projects/Atlas",
+        notes: ["A reader says the bridge used to be called Rook Crossing. Can we fit both names?", "Only in the index. Can you find a dated reference so we know when the old name was current?", "Found it in the harbour book for 1938. I’ve marked the page with a yellow slip."],
+    })
+    rows.push(dm_Thread {
+        minutes: 9170, sender: "Cable Ferry", local: "payment.ferry", subject: "Crossing pass renewed", mailbox: "archive",
+        notes: ["The studio’s ten-trip pass is loaded. Show the green card to the deckhand on either side of the channel."],
+    })
+    rows.push(dm_Thread {
+        minutes: 11700, sender: "Rafi Shah", local: "rafi", subject: "Harbour soundings for plate 7", label: "Projects/Atlas", starred: true,
+        notes: [
+            "I have the last three depths at the east moorings. Do you need them measured from the tide staff or chart datum?",
+            "Chart datum, please, and one decimal place. That way the labels will match the last survey.",
+            "Converted and checked against the field log. The middle buoy has moved a little north since the spring.",
+        ],
+        file: .Some(dm_text("east-moorings.csv", "text/csv", "point,east_m,north_m,depth_m\nE1,84,45,3.2\nE2,91,83,3.9\nE3,102,104,4.1\n")),
+    })
+    rows.push(dm_Thread {
+        minutes: 14230, sender: "Pier Four Studios", local: "no-reply.pier", subject: "Roof garden access on Friday",
+        notes: ["The planters are being moved by crane on Friday morning. The roof will reopen after lunch. The downstairs courtyard is open as usual."],
+    })
+    rows.push(dm_Thread {
+        minutes: 16800, sender: "Tali Amari", local: "tali", subject: "Window lettering", label: "Projects",
+        notes: ["I can paint NORTH QUAY straight onto the old glass, or letter a board we could take with us.", "Let’s use a board. Could you leave a hand’s width at each end for the hanging bolts?"],
+    })
+}
+
+priv fn dm_studio_older(mut rows: Vec<dm_Thread>) {
+    rows.push(dm_Thread {
+        minutes: 19640, sender: "Printmakers Circle", local: "community.print", subject: "Three places left at the ink exchange", unread: true,
+        notes: ["The big table is booked for the last Sunday of the month. Bring a jar of ink and a sample of how it prints on your favourite stock."],
+    })
+    rows.push(dm_Thread {
+        minutes: 23250, sender: "Milo Onu", local: "milo", subject: "Library copies of the shoreline guide",
+        notes: ["The branch librarians asked if the guide could lie flat on a desk. Is there a sewn version?", "We’ve done a trial run with an exposed spine. Would one copy per branch be useful?", "Perfect. Send all six to the central desk and I’ll put them on the van."],
+    })
+    rows.push(dm_Thread {
+        minutes: 27640, sender: "Bench & Block", local: "offers.bench", subject: "Offcuts by the kilo",
+        notes: ["The wood room is clearing its offcut bins. Choose your own box of maple, birch and cherry through Saturday."],
+        html: "<h2>Bench &amp; Block</h2><p>The wood room is clearing its offcut bins. Choose your own box of maple, birch and cherry through Saturday.</p>",
+    })
+    rows.push(dm_Thread {
+        minutes: 32120, sender: "Adele Wu", local: "adele", subject: "Could we borrow the scale model?", label: "Projects",
+        notes: ["We’d like to put the river model in the foyer during the talks. How much table space does it need?", "A metre square, away from the radiator. The little houses are held down with wax.", "The reading table will do. I’ll collect it in a flat crate on Wednesday."],
+    })
+    rows.push(dm_Thread {
+        minutes: 36440, sender: "Thread Bindery", local: "orders.bindery", subject: "Your sample books are ready", mailbox: "archive",
+        notes: ["Six sample books with linen spines are waiting in the front office. We tucked the leftover cloth into the first box."],
+    })
+    rows.push(dm_Thread {
+        minutes: 41800, sender: "Cam Rivera", local: "cam", subject: "What goes on the back of the poster?",
+        notes: ["Can we print the exhibition dates on the reverse, or will they show through?", "We’ll be safe on the heavier sheet. Leave the top half blank for the hanging rail.", "Good idea. I’ll put the dates and directions together along the bottom."],
+    })
+    rows.push(dm_Thread {
+        minutes: 48200, sender: "Quay Storage", local: "notifications.storage", subject: "Shelf booking ended", mailbox: "archive",
+        notes: ["Shelf B12 is empty and the reservation has ended. The deposit will appear as a credit on your next statement."],
+    })
+    rows.push(dm_Thread {
+        minutes: 54600, sender: "Amir West", local: "amir", subject: "A title for the new atlas", label: "Projects/Atlas",
+        notes: ["I keep coming back to ‘Water at the Door’. Too much like a flood warning?", "A little. How about ‘Between Tides’? It leaves room for the streets as well as the water.", "Between Tides it is. I’ll set it in the big wooden type and see how wide it comes out."],
+    })
+    rows.push(dm_Thread {
+        minutes: 62900, sender: "Exhibition Listings", local: "promo.listings", subject: "Last chance for a featured listing", mailbox: "junk",
+        notes: ["We have one premium directory slot left in our special studio issue. Reserve a full page before the directory closes."],
+    })
+}
+
+priv fn dm_home_recent(mut rows: Vec<dm_Thread>) {
+    rows.push(dm_Thread {
+        minutes: 18, sender: "Tessa Okafor", local: "tessa", subject: "Dinner on the steps?", unread: true, starred: true,
+        notes: [
+            "The bakery is doing those little tomato pies again. Want to meet on the museum steps after work?",
+            "Yes! I can be there by six. Should I bring something to sit on?",
+            "I’ve got the striped blanket. Bring two forks and that lemonade you made last time. I asked Cal to join us too.",
+        ],
+    })
+    rows.push(dm_Thread {
+        minutes: 89, sender: "Basin Garden Co-op", local: "news", subject: "In the share this week: the first pears", unread: true,
+        notes: ["The small green pears are ready. Let them soften on the counter for two days. Also in your box: chard, leeks and a bunch of thyme."],
+        html: "<h2>The first pears</h2><p>The small green pears are ready. Let them soften on the counter for <strong>two days</strong>.</p><p>Also in your box: chard, leeks and a bunch of thyme.</p>",
+    })
+    rows.push(dm_Thread {
+        minutes: 198, sender: "Lev Rowan", local: "lev", subject: "Saturday train to the headland", label: "Day trips",
+        notes: ["The bike carriage is full on the 8:10. Can we leave a little later and still get to the lighthouse before high tide?", "The 8:42 takes the coast line, so we’d actually get there first. I’ll bring my pump.", "Booked. I’ve attached the stops with the platforms in case we get separated."],
+        file: .Some(dm_text("coast-line.csv", "text/csv", "station,time,platform\nNorth Quay,08:42,3\nSalt Inlet,09:06,1\nBeacon End,09:19,2\n")),
+    })
+    rows.push(dm_Thread {
+        minutes: 530, sender: "Ren Ito", local: "ren", subject: "An extra seat at the matinee", unread: true,
+        notes: ["Jude can’t make the puppet show on Sunday. Do you know anyone who might like the spare seat?", "My niece has been making shadow animals all week. Could she come with us?", "Of course. We’re in row C, right by the aisle. I’ll wait for you at the box office."],
+    })
+    rows.push(dm_Thread {
+        minutes: 936, sender: "Orchard Street Library", local: "no-reply.library", subject: "Your hold is ready", unread: true,
+        notes: [""],
+        html: "<div><h2>Ready to collect</h2><p><em>Field Notes from the Salt Marsh</em> is on the hold shelf.</p><p>Look under <strong>OKA</strong> at our Orchard Street branch.<br>We’ll keep it for seven days.</p></div>",
+    })
+    rows.push(dm_Thread {
+        minutes: 1380, sender: "Cal Mercer", local: "cal", subject: "Small ladder",
+        notes: ["Could I borrow your folding ladder to put up a shelf this evening?", "It’s on the back porch. Take the little level too, the bubble on yours was sticking."],
+    })
+    rows.push(dm_Thread {
+        minutes: 1460, sender: "Pine Parcel", local: "tracking.pine", subject: "Delivered to the front desk", unread: true,
+        notes: ["Your parcel from Three Reeds Pottery was signed for at the front desk. It’s on the low shelf marked Fragile."],
+        html: "<h2>Delivered</h2><p>Your parcel from <b>Three Reeds Pottery</b> was signed for at the front desk. It’s on the low shelf marked Fragile.</p>",
+    })
+    rows.push(dm_Thread {
+        minutes: 1681, sender: "Sasha Green", local: "sasha", subject: "Seedlings for the courtyard", unread: true,
+        notes: ["I’ve grown far too many tomatoes. Do your upstairs neighbours still have the big wooden planters?", "They do. We have room for six if we move the mint to its own pot.", "I left three of each variety by the gate. The labels washed off in the rain, so here’s how to tell them apart."],
+        file: .Some(dm_text("tomatoes.txt", "text/plain", "Blue pots — Gold Drop, small yellow fruit. Tie to canes.\nGrey pots — Red Sail, compact bushes. No supports needed.\n")),
+    })
+    rows.push(dm_Thread {
+        minutes: 2234, sender: "Eastbank Baths", local: "billing.baths", subject: "Ten swims added to your pass",
+        notes: ["Payment of 42.00 received. Your old pass had two swims left, so you now have twelve visits."],
+        html: "<h2>Eastbank Baths</h2><p>Payment of 42.00 received. Your old pass had two swims left, so you now have <b>twelve visits</b>.</p>",
+    })
+    rows.push(dm_Thread {
+        minutes: 2820, sender: "Kit Lawrence", local: "kit", subject: "Book swap at the old tram shed", starred: true,
+        notes: [
+            "Do you still have the folding tables from the street party? We could use two for the book swap.",
+            "Yes, but only one fits in my car. Are you taking the van?",
+            "I can stop by yours at nine. Can we borrow some chalk as well?",
+            "I found half a box and a roll of brown paper for signs. I’ll leave both on top of the tables.",
+            "That saves me a trip to town. You get first pick of the cookbooks.",
+        ],
+    })
+}
+
+priv fn dm_home_month(mut rows: Vec<dm_Thread>) {
+    rows.push(dm_Thread {
+        minutes: 3830, sender: "Lantern Row Neighbours", local: "community.lantern", subject: "Around the block · garden tools and a lost scarf", unread: true,
+        notes: ["Three notes from the street this week: the tool cupboard has new hinges, a green scarf was found by the fountain, and the choir needs another alto."],
+    })
+    rows.push(dm_Thread {
+        minutes: 4970, sender: "Wes Lake", local: "wes", subject: "A longer way home from Beacon End", label: "Day trips",
+        notes: ["The cliff path has reopened. Shall we take it back instead of retracing our steps?", "Yes, if there’s time to stop at the tea room. I’m still thinking about that lemon cake.", "We have an hour to spare. Here’s the turn after the lighthouse that everyone misses."],
+        file: .Some(dm_text("cliff-path.txt", "text/plain", "At the stone trough turn inland, through the wooden gate.\nBear left under the pines. Follow the white posts to Beacon Farm.\nTea room in the yard; station 12 minutes downhill.\n")),
+    })
+    rows.push(dm_Thread {
+        minutes: 6210, sender: "South Shore Rail", local: "receipt.rail", subject: "Return journey: Beach Road to North Quay", mailbox: "archive",
+        notes: ["Your two off-peak returns cost 16.80. The fare includes the connecting shuttle from the pier."],
+    })
+    rows.push(dm_Thread {
+        minutes: 8068, sender: "Zuri May", local: "zuri", subject: "Can I have your flatbread recipe?", unread: true,
+        notes: [
+            "Mine keep turning into crackers. What did you put in those soft ones at the picnic?",
+            "Half yoghurt, half flour by weight, then a pinch of salt. Let the dough sit for twenty minutes and keep the hot breads under a towel.",
+            "It was the towel! They stayed soft right through dinner. Thank you.",
+        ],
+    })
+    rows.push(dm_Thread {
+        minutes: 10040, sender: "Lantern Cinema", local: "deals.cinema", subject: "Two seats for the price of one on Tuesdays",
+        notes: ["Bring a friend to any Tuesday afternoon screening this month. The second seat is on us, even in the balcony."],
+    })
+    rows.push(dm_Thread {
+        minutes: 13024, sender: "Mae Ortiz", local: "mae", subject: "The bowl survived the kiln",
+        notes: ["Your wide blue bowl came out this morning. The glaze pooled beautifully in the thumbprint.", "I was sure the rim would crack! Can I collect it after the evening class?", "Yes, I’ll put it on the shelf with your initials. Wrap it in a towel for the ride home."],
+    })
+    rows.push(dm_Thread {
+        minutes: 16500, sender: "Canal Watch", local: "alerts.canal", subject: "Towpath diversion lifted", label: "Day trips",
+        notes: ["Both sides of the canal are open from Mill Lock to Grey Bridge. Keep left at the new ramp until the fence is finished."],
+    })
+    rows.push(dm_Thread {
+        minutes: 20500, sender: "Rina Bose", local: "rina", subject: "Packing for the overnighter", label: "Day trips", unread: true,
+        notes: ["I’m trying to fit everything in two panniers. Can we share a stove?", "I’ll bring mine with a fresh canister. Can you take the kettle and the folding cups?", "Done. I made us a list so we don’t end up with two tents and no poles again."],
+        file: .Some(dm_text("kit.txt", "text/plain", "Mira: stove, fuel, tent and pegs\nRina: poles, kettle, cups, tea, oats\nBoth: sleeping bag, mat, rain shell and lights\n")),
+    })
+}
+
+priv fn dm_home_older(mut rows: Vec<dm_Thread>) {
+    rows.push(dm_Thread {
+        minutes: 24440, sender: "River Notes", local: "river.digest", subject: "A heron at the old lock",
+        notes: ["This week’s sightings include a young heron at Mill Lock and six swifts above the railway bridge. Dawn walks start again next month."],
+    })
+    rows.push(dm_Thread {
+        minutes: 30080, sender: "Edda Shaw", local: "edda", subject: "Canoe seats for Sunday", label: "Day trips",
+        notes: ["The club has a spare double canoe. Would you like the front seat?", "I’d love it. I’ll meet you at the slipway and bring my own buoyancy aid."],
+    })
+    rows.push(dm_Thread {
+        minutes: 33710, sender: "Owen Pike", local: "owen", subject: "The radio in the kitchen",
+        notes: ["I found a replacement dial for your old radio at the repair café. Does the shaft have a flat side?", "Yes, a little half-moon shape. I can bring the set down on Saturday.", "That’s the right size then. I’ll put it in an envelope behind the counter."],
+    })
+    rows.push(dm_Thread {
+        minutes: 38412, sender: "Three Reeds Pottery", local: "orders.reeds", subject: "Thank you for your order", mailbox: "archive",
+        notes: ["Your four speckled cups will go into our next firing. We’ll send them when the glaze has cooled."],
+    })
+    rows.push(dm_Thread {
+        minutes: 44270, sender: "Ina Fox", local: "ina", subject: "Do you remember the orchard?",
+        notes: ["I found a photograph of us under a huge pear tree. Was that in your grandmother’s garden?", "It was the orchard behind the little station. We used to wait there for the afternoon train.", "Of course. I can just make out the platform sign through the branches now."],
+    })
+    rows.push(dm_Thread {
+        minutes: 51730, sender: "Moorland Walking Club", local: "social.walks", subject: "New walk leaders for the spring", label: "Day trips",
+        notes: ["Four volunteers have joined the rota. Our first easy walk is a loop from the old pump house, with a bench every half mile."],
+    })
+    rows.push(dm_Thread {
+        minutes: 58370, sender: "Tessa Okafor", local: "tessa", subject: "Dad’s birthday print",
+        notes: ["I found the map of the village Dad grew up in. Do you think you could make a small print for his birthday?", "Absolutely. Could you ask him where the old school was, without giving the game away?", "He says it was behind the bakery. He also told me all about the day a goat got into the classroom."],
+    })
+    rows.push(dm_Thread {
+        minutes: 64400, sender: "Museum Box Office", local: "no-reply.museum", subject: "Your seat hold has expired", mailbox: "trash",
+        notes: ["The temporary hold on row F has ended. The seats are available again and no payment was taken."],
+    })
+}
+
+priv fn dm_label(mut db: sqlite.Db, account: str, name: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let n: i64 = next_number(mut db, "label")?
+    exec(mut db, "INSERT INTO mailboxes (id, account, name, role, ordinal) VALUES (?1, ?2, ?3, 'custom', 8)",
+        [.Text("${account}:label:${n}"), .Text(account.clone()), .Text(name.clone())])?
+}
+
+/// Note `i` of a conversation as a message: the correspondent and Mira write in turn, and the
+/// final note carries the conversation's rich text, flags and enclosure.
+priv fn dm_note(account: str, own: str, thread: str, row: dm_Thread, i: u64, date: u64) -> in_Mail {
+    let last: bool = i + 1 == row.notes.len()
+    let sent: bool = i % 2 == 1
+    let address: str = "${row.local}@example.invalid"
+    let files: Vec<in_File> = []
+    if last {
+        if row.file is .Some(f) {
+            files.push(in_File { name: f.name.clone(), mime: f.mime.clone(), data: f.data.clone() })
+        }
+    }
+    in_Mail {
+        account: account.clone(), id: "${thread}:${i + 1}", thread: thread.clone(),
+        sender: if sent { "Mira Okafor" } else { row.sender.clone() },
+        address: if sent { own.clone() } else { address.clone() },
+        recipients: if sent { "${row.sender} <${address}>" } else { "Mira Okafor <${own}>" },
+        cc: row.cc.clone(),
+        subject: if i == 0 { row.subject.clone() } else { "Re: ${row.subject}" },
+        date: date.to_i64(), text: row.notes[i].clone(), html: if last { row.html.clone() } else { "" },
+        unread: last && row.unread && !sent, starred: last && row.starred,
+        mailbox: row.mailbox.clone(), files,
+    }
+}
+
+priv fn dm_write(mut db: sqlite.Db, account: str, own: str, n: u64, row: dm_Thread, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let thread: str = "demo:${account}:${n}"
+    for i in 0..row.notes.len() {
+        let left: u64 = row.notes.len() - 1 - i
+        let age: u64 = (row.minutes + left * (n * 13 % 119 + left * 7 + 14)) * 60000
+        let date: u64 = if now_ms > age { now_ms - age } else { 0 }
+        let _ = in_store(mut db, dm_note(account, own, thread, row, i, date), now_ms, false)?
+    }
+    if row.label.len() > 0 {
+        exec(mut db, "INSERT INTO placements (rid, mailbox)
+            SELECT m.rid, b.id FROM messages m JOIN mailboxes b ON b.account = m.account
+            WHERE m.account = ?1 AND m.thread = ?2 AND b.role = 'custom' AND b.name = ?3",
+            [.Text(account.clone()), .Text(thread.clone()), .Text(row.label.clone())])?
+        refresh_thread(mut db, account, thread)?
+    }
+}
+
+/// Called only inside `demo`'s empty-store transaction. The sample is history, not new mail.
+pub fn in_demo(mut db: sqlite.Db, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let home: str = "mira@example.invalid"
+    let work: str = "studio@example.invalid"
+    let _ = ensure_account(mut db, "personal", "Mira Okafor", "synthetic", "Mira Okafor", home, now_ms)?
+    let _ = ensure_account(mut db, "studio", "North Quay Studio", "synthetic", "Mira Okafor", work, now_ms)?
+    dm_label(mut db, "studio", "Projects")?
+    dm_label(mut db, "studio", "Projects/Atlas")?
+    dm_label(mut db, "personal", "Day trips")?
+    let personal: Vec<dm_Thread> = []
+    dm_home_recent(mut personal)
+    dm_home_month(mut personal)
+    dm_home_older(mut personal)
+    for i in 0..personal.len() { dm_write(mut db, "personal", home, i + 1, personal[i], now_ms)? }
+    let studio: Vec<dm_Thread> = []
+    let invite: in_File = dm_invite(mut db, now_ms)?
+    dm_studio_recent(mut studio, invite)
+    dm_studio_month(mut studio)
+    dm_studio_older(mut studio)
+    for i in 0..studio.len() { dm_write(mut db, "studio", work, i + 1, studio[i], now_ms)? }
+    let _ = bump(mut db)?
+}

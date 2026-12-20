@@ -1,0 +1,575 @@
+/// One person's files and mail, from the command menu: "Files from …", "Mail from …" and
+/// "Mail to …" for the person a conversation is with. While a conversation is read they are the
+/// person of the message at hand; else of the conversation that was highlighted when the menu
+/// was opened: the first who wrote in it and is not the person themself, else the first it went
+/// to (a conversation only the person wrote in, or one listed as Sent). Nothing is looked up
+/// until a row is run, and nothing here sends, changes or asks anything outside the mailbox.
+///
+/// A person is an account and an address, never a name: the account of the conversation they
+/// were read from, and their address as the service keys it (quiet_mail_wire.blood
+/// `quiet_address`). What is listed is that account's mail alone, inside the space on screen. A
+/// step names its conversation by key and the person by address, never by a row's number, and
+/// is carried out only while that conversation is still at hand and still with them
+/// (docs/style.md, "What's seen is what's acted on").
+///
+/// Their files are Files (shelf.blood) asked for one sender: the service lists the files of
+/// that account's messages from that address and says so, and a page that is anything else is
+/// refused whole. Their mail is search, asked `from:` or `to:` their address, with every row
+/// then checked here: the service's words also find a name or an address spelled nearly alike
+/// and other accounts' mail, and none of that is theirs. Escape puts either away, and what was
+/// on screen before is back.
+///
+/// A row is theirs only when the service's own answer says so. Mail from them is a
+/// conversation they wrote in: one of the senders its row names, or of the senders the search
+/// says its words matched. Mail to them is a conversation only the person wrote in whose
+/// newest message went to them: a row names who it went to for no other, so a conversation
+/// someone else answered in is not listed as sent to them, though it may have been.
+namespace crypt
+
+/// The longest name a row's title or the results' heading says, and the longest in the band
+/// of Files, which keeps room for its filter. A longer one is cut at a word.
+const COR_NAME_FIT: u64 = 40
+const COR_BAND_FIT: u64 = 28
+/// A message's To and Cc kept at most, for who it went to.
+const COR_ADDRESSEES_MAX: u64 = 16
+/// The pages of the place that is back, read at most to find where the cursor was.
+const COR_HOME_PAGES: u64 = 8
+
+pub const COR_CHANGED: str = "That conversation changed. Try again."
+pub const COR_NO_FILES: str = "One sender’s files can’t be listed here."
+
+/// Someone a conversation is with.
+@derive(Clone)
+pub struct CorWho {
+    /// The conversation they were read from: its account is the one whose mail is theirs here.
+    key: Key = Key {}
+    /// Their address as the service keys it: no space around it, ASCII letters lowered.
+    address: str = ""
+    /// As their mail names them; their address when it gave no name.
+    name: str = ""
+}
+
+/// One step, from a row of the command menu. It names the conversation the person was read
+/// from by key and the person by address, never by a row's number: the list can be read again
+/// between a row's drawing and its press.
+@derive(Clone)
+pub enum CorStep {
+    /// Files, as the files they sent.
+    Files { key: Key, address: str }
+    /// Search, as the conversations they wrote in; `to`: the ones sent to them.
+    Mail { key: Key, address: str, to: bool }
+}
+
+/// What the command menu was opened on, and where the list goes back to (`Shell.cor`).
+pub struct CorSeen {
+    /// The conversation highlighted in the list when the menu was opened; no key when none was.
+    key: Key = Key {}
+    /// The conversation the list's cursor goes back to once the place that was on screen
+    /// before one person's mail lists it again (`cor_landed`). No key: none is looked for.
+    home: Key = Key {}
+    /// The asking of that place (`List.epoch`), and how many of its pages came without it.
+    epoch: u64 = 0
+    pages: u64 = 0
+}
+
+/// One person's mail in search's place (`Search.lens`).
+pub struct CorLens {
+    on: bool = false
+    /// Set for the one asking of search that is its own (`cor_asked`).
+    asking: bool = false
+    /// The conversations sent to them, not the ones they wrote in.
+    to: bool = false
+    /// Whose mail: the account, and their address as the service keys it.
+    account: str = ""
+    address: str = ""
+    /// The heading over the results: "Mail from Ana Lima".
+    label: str = ""
+    /// The words search was asked with for them. The results are theirs only while these are
+    /// the words asked.
+    text: str = ""
+    /// What search showed before, for Escape: whether it was up, the words its results
+    /// answered and the words in its field.
+    prior_open: bool = false
+    prior_asked: str = ""
+    prior_query: str = ""
+    /// The conversation read when their mail was asked for: Escape reads it again. No key:
+    /// the list.
+    back: Key = Key {}
+    back_title: str = ""
+    /// The conversation their mail was asked from: where the list's cursor goes back.
+    from: Key = Key {}
+}
+
+// The service's shapes.
+
+/// Adds who a `people` entry or an address of a message names, when the address is one the
+/// service keys and no earlier entry had it.
+fn cor_add(mut out: Vec<QuietSender>, mut seen: Map<str, bool>, e: std.json.Value) {
+    let .Some(address) = quiet_first_address(e, mut seen) else { return }
+    let name = quiet_clean(word(e, "name"), 120)
+    if name == "" { name = address.clone() }
+    out.push(QuietSender { address, name })
+}
+
+/// A summary's `people` it went to, in its order: who the row names that neither wrote in it
+/// nor is the person themself, each address once, `QUIET_SENDERS_MAX` at most. The service
+/// names them for a conversation only the person wrote in, and for one listed as Sent or
+/// Drafts. An entry that does not say it is no sender is left out.
+pub fn cor_recipients(list: std.json.Value) -> Vec<QuietSender> {
+    let out: Vec<QuietSender> = []
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..length(list) {
+        let e = wire_at(list, i)
+        if !(field(e, "sender") is .Bool { value: false }) || !(field(e, "me") is .Bool { value: false }) { continue }
+        cor_add(mut out, mut seen, e)
+        if out.len() == QUIET_SENDERS_MAX { break }
+    }
+    out
+}
+
+/// Who a message went to: its To then its Cc (`header.to`, `header.cc`), each address once,
+/// `COR_ADDRESSEES_MAX` at most.
+pub fn cor_addressees(to: std.json.Value, cc: std.json.Value) -> Vec<QuietSender> {
+    let out: Vec<QuietSender> = []
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..length(to) {
+        if out.len() == COR_ADDRESSEES_MAX { break }
+        let e = wire_at(to, i)
+        cor_add(mut out, mut seen, e)
+    }
+    for i in 0..length(cc) {
+        if out.len() == COR_ADDRESSEES_MAX { break }
+        let e = wire_at(cc, i)
+        cor_add(mut out, mut seen, e)
+    }
+    out
+}
+
+// Who a conversation is with.
+
+/// Whether the directory lists the account: the mail of one it does not is nobody's to look
+/// through.
+fn cor_has_account(s: Shell, id: str) -> bool {
+    if id == "" { return false }
+    for a in s.dir.accounts {
+        if a.id == id { return true }
+    }
+    false
+}
+
+/// What an account is called where several have mail; "" for one the directory does not list.
+fn cor_account_name(s: Shell, id: str) -> str {
+    for a in s.dir.accounts {
+        if a.id == id { return if a.name == "" { a.address.clone() } else { a.name.clone() } }
+    }
+    ""
+}
+
+/// Who a conversation's row is with: the first who wrote in it, else the first it went to,
+/// never the person themself under any of their addresses.
+fn cor_of_row(s: Shell, row: Row) -> Option<CorWho> {
+    if row.kind != RowKind.Thread || row.key.none() { return .None }
+    for who in row.senders {
+        if !quiet_own(s, who.address) {
+            return .Some(CorWho { key: row.key.clone(), address: who.address.clone(), name: who.name.clone() })
+        }
+    }
+    for who in row.recipients {
+        if !quiet_own(s, who.address) {
+            return .Some(CorWho { key: row.key.clone(), address: who.address.clone(), name: who.name.clone() })
+        }
+    }
+    .None
+}
+
+/// Who one message of the conversation `key` is with: who wrote it, else (it is the person's
+/// own) the first it went to, never the person themself. Someone else's message whose sender
+/// has no address the service keys is with nobody that can be told apart: the people it went
+/// to beside the person are not who it is with.
+fn cor_of_message(s: Shell, key: Key, msg: Message) -> Option<CorWho> {
+    if !msg.from_me {
+        let address = quiet_address(msg.from_address)
+        if address == "" { return .None }
+        if !quiet_own(s, address) {
+            let name = quiet_clean(msg.from_name, 120)
+            if name == "" { name = address.clone() }
+            return .Some(CorWho { key: key.clone(), address, name })
+        }
+    }
+    for who in msg.recipients {
+        if !quiet_own(s, who.address) {
+            return .Some(CorWho { key: key.clone(), address: who.address.clone(), name: who.name.clone() })
+        }
+    }
+    .None
+}
+
+/// The message at hand in the conversation being read, as "Copy message link" has it
+/// (mail_jump.blood): the unfolded one a citation, Files or Agenda brought the reader to, else
+/// the last unfolded, else the newest. None until its messages are here.
+fn cor_message_at(s: Shell) -> Option<u64> {
+    let n = s.reader.messages.len()
+    if !s.reader.open || n == 0 { return .None }
+    if s.find.target != "" && s.find.reading.same(s.reader.key) {
+        for i in 0..n {
+            if s.reader.messages[i].id == s.find.target && s.reader.messages[i].open { return .Some(i) }
+        }
+    }
+    let at = n - 1
+    for i in 0..n {
+        if s.reader.messages[i].open { at = i }
+    }
+    .Some(at)
+}
+
+/// Who the conversation `key` is with, as it stands now: by the message at hand when it is the
+/// one being read, else by its row in the list. None when it is neither, or is with nobody but
+/// the person.
+fn cor_of(s: Shell, key: Key) -> Option<CorWho> {
+    if key.none() { return .None }
+    if s.reader.open && s.reader.key.same(key) {
+        let .Some(i) = cor_message_at(s) else { return .None }
+        return cor_of_message(s, key, s.reader.messages[i])
+    }
+    let .Some(i) = s.row_of(key) else { return .None }
+    cor_of_row(s, s.rows[i])
+}
+
+/// A menu is being opened (reduce.blood `red_palette`, while none is up): the conversation
+/// highlighted in the list now is the one the rows about a person stand for, wherever the
+/// pointer goes while the menu is up and through the menus one menu leads to. None when no
+/// row is highlighted (as in a window just opened), when the highlighted one is not whole on
+/// screen, or when something covers the list.
+pub fn cor_see(mut s: Shell) {
+    s.cor.key = Key {}
+    if s.covered() || !metrics(s).list_shown { return }
+    if !(s.feed.focused || s.feed.pointed) { return }
+    let .Some(i) = s.cursor_row() else { return }
+    if feed_cursor_visible(s) { s.cor.key = s.rows[i].key.clone() }
+}
+
+/// The conversation the menu's rows about a person stand for: the one being read, unless
+/// another was highlighted beside it when the menu was opened; else the one highlighted then,
+/// while the list still holds it. No key when there is none.
+fn cor_here(s: Shell) -> Key {
+    let m = metrics(s)
+    let lit = !s.cor.key.none() && m.list_shown && s.row_of(s.cor.key) is .Some(_)
+    if s.reader.open {
+        if lit && m.split && !s.cor.key.same(s.reader.key) { return s.cor.key.clone() }
+        return s.reader.key.clone()
+    }
+    if lit { s.cor.key.clone() } else { Key {} }
+}
+
+// The menu's rows and their words.
+
+fn cor_do(move step: CorStep) -> Act { Act.Correspondent { step: move step } }
+
+/// What the person is called in a row's title, the results' heading and the band, in `fit`
+/// bytes at most: their name as their mail gives it, cut at a word. A name that is itself an
+/// address is not said, only the address their mail came from: a title never shows one
+/// address for another. An address too long to say whole ends in an ellipsis, so what is left
+/// of it is never read as someone else's.
+fn cor_called(name: str, address: str, fit: u64) -> str {
+    let named = name.trim()
+    if named != "" && !named.contains("@") { return first_words(named, fit) }
+    if address.len() <= fit { return address.clone() }
+    "${first_words(address, fit)}…"
+}
+
+/// A row's quiet words, so who it is about is past doubt: their address, unless the title is
+/// it already, then the account whose mail is meant where there are several.
+fn cor_detail(s: Shell, who: CorWho, named: str) -> str {
+    let address = if named == who.address { "" } else { who.address.clone() }
+    if s.dir.accounts.len() < 2 { return address }
+    let account = cor_account_name(s, who.key.account)
+    if address == "" { return account }
+    if account == "" { return address }
+    "${address} · ${account}"
+}
+
+/// The rows of the main command menu (palette.blood `pal_commands`), for the person the
+/// conversation at hand is with. None while a message is written, conversations are picked or
+/// Files has the keys, and none for a conversation that is with nobody but the person.
+pub fn cor_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.draft.open || s.picking() || shelf_showing(s) || !s.dir.loaded { return }
+    let .Some(who) = cor_of(s, cor_here(s)) else { return }
+    if !cor_has_account(s, who.key.account) { return }
+    let named = cor_called(who.name, who.address, COR_NAME_FIT)
+    let detail = cor_detail(s, who, named)
+    // One sender's files are asked of this process's own store alone: a service that does not
+    // know the question would list every sender's (shelf_wire.blood `shelf_only`).
+    if s.answers.local {
+        pal_offer(mut table, mut hits, query, "Files from ${named}", detail, "", "attachments sender person",
+            cor_do(.Files { key: who.key.clone(), address: who.address.clone() }))
+    }
+    pal_offer(mut table, mut hits, query, "Mail from ${named}", detail, "", "search history conversations sender person",
+        cor_do(.Mail { key: who.key.clone(), address: who.address.clone(), to: false }))
+    pal_offer(mut table, mut hits, query, "Mail to ${named}", detail, "", "search history conversations sent recipient person",
+        cor_do(.Mail { key: who.key.clone(), address: who.address.clone(), to: true }))
+}
+
+// The steps.
+
+/// The person a step names, while its conversation is still at hand (the one being read, or
+/// one the list holds) and they are still who it is with. Otherwise nothing is done, and the
+/// notice says why.
+fn cor_still(mut s: Shell, key: Key, address: str) -> Option<CorWho> {
+    let reading = s.reader.open && s.reader.key.same(key)
+    if !reading && s.row_of(key) is .None {
+        s.say(QUIET_LEFT, .Quiet, "", .Nothing, 4000)
+        return .None
+    }
+    if s.dir.loaded && cor_has_account(s, key.account) && cor_of(s, key) is .Some(who) && who.address == address {
+        return .Some(who.clone())
+    }
+    s.say(COR_CHANGED, .Quiet, "", .Nothing, 4000)
+    .None
+}
+
+/// Files, as the files this person sent: Files itself, asked for their account and address.
+/// Its filter, its keys and its Escape are Files' own.
+fn cor_files(mut s: Shell, who: CorWho) {
+    if !s.answers.local {
+        s.say(COR_NO_FILES, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    let sender = ShelfSender {
+        account: who.key.account.clone(), address: who.address.clone(),
+        name: cor_called(who.name, who.address, COR_NAME_FIT)
+    }
+    shelf_show(mut s, Key {}, "Files from ${cor_called(who.name, who.address, COR_BAND_FIT)}", sender)
+}
+
+/// Search, as this person's mail: the conversations they wrote in, or (`to`) the ones sent to
+/// them. The one word asked is their address after `from:` or `to:`. An address holds no
+/// space, so it is one word of the search whatever else it holds, and never an operator of its
+/// own. What search showed before, the conversation read and the one their mail was asked
+/// from are kept for Escape (`cor_close`).
+fn cor_mail(mut s: Shell, who: CorWho, to: bool) {
+    let named = cor_called(who.name, who.address, COR_NAME_FIT)
+    let label = if to { "Mail to ${named}" } else { "Mail from ${named}" }
+    let account = cor_account_name(s, who.key.account)
+    if s.dir.accounts.len() > 1 && account != "" { label = "${label} · ${account}" }
+    let text = if to { "to:${who.address}" } else { "from:${who.address}" }
+    let lens = CorLens {
+        on: true, asking: true, to, account: who.key.account.clone(), address: who.address.clone(), label, text: text.clone()
+    }
+    if cor_on(s) {
+        // Their mail asked from another's: Escape goes back to what was there before the first.
+        lens.prior_open = s.search.lens.prior_open
+        lens.prior_asked = s.search.lens.prior_asked.clone()
+        lens.prior_query = s.search.lens.prior_query.clone()
+        lens.back = s.search.lens.back.clone()
+        lens.back_title = s.search.lens.back_title.clone()
+        lens.from = s.search.lens.from.clone()
+    } else {
+        lens.prior_open = s.search.open
+        lens.prior_asked = s.search.asked.clone()
+        lens.prior_query = s.search.query.value.clone()
+        lens.from = who.key.clone()
+        if s.reader.open {
+            lens.back = s.reader.key.clone()
+            lens.back_title = s.reader.title.clone()
+        }
+    }
+    // Files, when the conversation was read over it, is put away as for any other search.
+    if s.shelf.open { shelf_drop(mut s) }
+    s.prefs_open = false
+    s.folders_open = false
+    s.search.lens = move lens
+    s.search.query.set(text)
+    red_search(mut s)
+}
+
+/// Every step. None acts through the composer: a new message covers the list.
+pub fn cor_reduce(mut s: Shell, step: CorStep) {
+    if s.draft.open { return }
+    match step {
+        .Files { key, address } => {
+            let .Some(who) = cor_still(mut s, key, address) else { return }
+            cor_files(mut s, who)
+        }
+        .Mail { key, address, to } => {
+            let .Some(who) = cor_still(mut s, key, address) else { return }
+            cor_mail(mut s, who, to)
+        }
+    }
+}
+
+// One person's mail in search's place.
+
+/// The results on screen are one person's mail: search is up and asked for the words their
+/// mail was asked with. A place taken for a found conversation is not theirs (find.blood
+/// `find_take`).
+pub fn cor_on(s: Shell) -> bool {
+    s.search.lens.on && s.search.open && !s.find.took && s.search.asked == s.search.lens.text
+}
+
+/// Search is asked for `query` (reduce.blood `red_search`). The results are one person's mail
+/// only when the asking is their mail's own (`cor_mail`, `cor_again`). Any other is a search
+/// like any other, even for the same words: a sender's mail shown before something is said
+/// about them (quiet_mail.blood `quiet_show`) is every account's, and is not checked here.
+pub fn cor_asked(mut s: Shell, query: str) {
+    if !s.search.lens.on { return }
+    if s.search.lens.asking && s.search.lens.text == query {
+        s.search.lens.asking = false
+        return
+    }
+    s.search.lens = CorLens {}
+}
+
+/// Return in search's field (reduce.blood, `SearchSubmit`): one person's mail asked again
+/// with its words as they are is still theirs.
+pub fn cor_again(mut s: Shell) {
+    if cor_on(s) && s.search.lens.text == std.text.trim(s.search.query.value) { s.search.lens.asking = true }
+}
+
+/// The search place is taken for a found conversation (find.blood `find_take`): one person's
+/// mail is kept with what the place showed before, and is not what the place shows now.
+pub fn cor_lend(mut s: Shell) {
+    let lens = CorLens {}
+    std.mem.swap(mut lens, mut s.search.lens)
+    s.find.prior.lens = move lens
+}
+
+/// The place is as it was before the found conversation took it (find.blood `find_restore`):
+/// one person's mail, when it showed that, is theirs again.
+pub fn cor_given(mut s: Shell) {
+    let lens = CorLens {}
+    std.mem.swap(mut lens, mut s.find.prior.lens)
+    s.search.lens = move lens
+}
+
+/// Whether the search's own hit for the conversation `key` names `address` among the senders
+/// its words matched (`matches.addresses`): who wrote in the conversation, past the first few
+/// its row names.
+fn cor_matched(data: std.json.Value, key: Key, address: str) -> bool {
+    let hits = field(data, "hits")
+    for i in 0..length(hits) {
+        let hit = wire_at(hits, i)
+        let at = wire_key(field(field(hit, "row"), "key"))
+        if !at.same(key) { continue }
+        let found = field(field(hit, "matches"), "addresses")
+        for j in 0..length(found) {
+            let e = wire_at(found, j)
+            if wire_flag(e, "sender") && quiet_address(word(e, "address")) == address { return true }
+        }
+        return false
+    }
+    false
+}
+
+/// Whether a row is theirs: a conversation of their account that they wrote in or, for mail
+/// to them, that the service's row says went to them. Their address is compared whole, as the
+/// service keys it: a name, or an address that only starts or reads alike, is not them.
+fn cor_theirs(lens: CorLens, data: std.json.Value, row: Row) -> bool {
+    if row.kind != RowKind.Thread || row.key.account != lens.account { return false }
+    if lens.to { return quiet_sender_at(row.recipients, lens.address) is .Some(_) }
+    if quiet_sender_at(row.senders, lens.address) is .Some(_) { return true }
+    cor_matched(data, row.key, lens.address)
+}
+
+/// A page of search's results, before it is listed (wire.blood `wire_search`): of one person's
+/// mail only the rows that are theirs stay, under their name whichever page they first come
+/// on. What the service counted is every conversation its words found, so the band counts the
+/// rows listed instead, and says when more may follow.
+pub fn cor_sift(mut s: Shell, data: std.json.Value, more: bool, mut page: Vec<Row>) {
+    if !cor_on(s) { return }
+    let kept: Vec<Row> = []
+    let any = false
+    for row in page {
+        if row.kind == RowKind.Heading {
+            kept.push(row.clone())
+        } else if cor_theirs(s.search.lens, data, row) {
+            kept.push(row.clone())
+            any = true
+        }
+    }
+    if !more && kept.len() > 0 && kept[0].kind == RowKind.Heading {
+        kept[0].label = s.search.lens.label.clone()
+    } else if any && s.rows.len() == 0 {
+        let _ = try kept.insert(0, Row { kind: RowKind.Heading, label: s.search.lens.label.clone() })
+    }
+    page.clear()
+    page.append_move(kept)
+    s.search.total = 0
+    s.search.more = word(data, "next") != "" || s.search.partial
+}
+
+/// After a page of one person's mail is listed (wire.blood `wire_search`). A page can hold none
+/// of theirs while later ones do: with nothing listed yet the next is asked for at once, and
+/// the place says it is loading until a row of theirs comes or the results end, never that
+/// there is no mail while there may be. With rows listed, pages are asked for as the list
+/// wants them. Escape, or going anywhere else, retires the asking as it does any page.
+pub fn cor_walk(mut s: Shell) {
+    if !cor_on(s) || s.list.next == "" || s.list.paging || s.list.loading { return }
+    if fd_first_thread_from(s.rows, 0) is .Some(_) {
+        if feed_wants_more(s) { red_more(mut s) }
+        return
+    }
+    s.list.loading = true
+    s.list.loaded = false
+    s.list.paging = true
+    request(mut s, .Search { more: true })
+}
+
+/// Search is being closed (reduce.blood `red_search_close`) while one person's mail is on
+/// screen: what search showed before is back, asked again (its words in its field, when none
+/// were asked); then the conversation read when their mail was asked for is read again, and
+/// the list's cursor goes back to where it was (`cor_landed`). False when the results are not
+/// theirs: search closes as it always does.
+pub fn cor_close(mut s: Shell) -> bool {
+    if !s.search.lens.on { return false }
+    let theirs = cor_on(s)
+    let lens = CorLens {}
+    std.mem.swap(mut lens, mut s.search.lens)
+    if !theirs { return false }
+    if lens.prior_open && lens.prior_asked != "" {
+        find_closed(mut s)
+        s.search.query.set(lens.prior_query)
+        s.search.asked = lens.prior_asked.clone()
+        s.search.total = 0
+        s.search.more = false
+        red_blur(mut s)
+        list_load(mut s)
+    } else {
+        // Their mail is put away already: this is search's own close.
+        red_search_close(mut s)
+        if lens.prior_open {
+            s.search.open = true
+            s.search.query.set(lens.prior_query)
+        }
+    }
+    s.cor.home = lens.from.clone()
+    s.cor.epoch = s.list.epoch
+    s.cor.pages = 0
+    if !lens.back.none() { red_read(mut s, lens.back, lens.back_title) }
+    true
+}
+
+/// A page of the place is listed (wire.blood `wire_page`). When it is the place that came back
+/// as one person's mail was put away, the list's cursor goes back to the conversation their
+/// mail was asked from, so the keys act where they did before and what is read again is the
+/// row they act on. Its row is looked for through the place's first pages only, and not at
+/// all once the person has moved the cursor or gone elsewhere.
+pub fn cor_landed(mut s: Shell) {
+    if s.cor.home.none() { return }
+    if s.cor.epoch != s.list.epoch || s.feed.focused || s.feed.pointed {
+        s.cor.home = Key {}
+        return
+    }
+    // A conversation folded under its sender (the grouped Feed) is unfolded to be found.
+    let _ = feed_groups_show(mut s, s.cor.home)
+    if s.row_of(s.cor.home) is .Some(i) {
+        let _ = feed_goto(mut s, i)
+        s.cor.home = Key {}
+        return
+    }
+    s.cor.pages += 1
+    if s.list.next == "" || s.cor.pages >= COR_HOME_PAGES {
+        s.cor.home = Key {}
+        return
+    }
+    red_more(mut s)
+}

@@ -1,0 +1,357 @@
+/// The appearance a person can choose, from the Rust app (its settings.rs and theme.rs,
+/// docs/style.md "Appearance"): the built-in themes, OpenCode and Slate, and nine accents,
+/// each tuned for the theme's grounds in light and in dark. Here are their names and ids, the
+/// look a choice makes (`look_of`, behind `Shell.look`), the reducer and what the settings
+/// file keeps. As the app comes it is OpenCode with its own blue: `look_for`, untouched. The
+/// chooser is appearance_view.blood's.
+namespace crypt
+
+/// Whether the window follows the OS appearance or stays light or dark.
+@derive(Copy, Eq)
+pub enum AppearanceMode {
+    System
+    Light
+    Dark
+}
+
+pub const APPEARANCE_MODES: [AppearanceMode; 3] = [AppearanceMode.System, AppearanceMode.Light, AppearanceMode.Dark]
+
+pub fn AppearanceMode.name(m: AppearanceMode) -> str {
+    match m {
+        .System => "System"
+        .Light => "Light"
+        .Dark => "Dark"
+    }
+}
+
+pub fn AppearanceMode.id(m: AppearanceMode) -> str {
+    match m {
+        .System => "system"
+        .Light => "light"
+        .Dark => "dark"
+    }
+}
+
+pub fn appearance_mode_from_id(id: str) -> Option<AppearanceMode> {
+    for m in APPEARANCE_MODES {
+        if m.id() == id { return .Some(m) }
+    }
+    .None
+}
+
+/// A built-in theme: its surfaces, its greys and the tuning of its accent, in light and dark.
+@derive(Copy, Eq)
+pub enum Theme {
+    /// OpenCode's own neutral greys and blue: the default (tokens.blood `look_for`).
+    OpenCode
+    /// Cool slate greys and a sky blue.
+    Slate
+}
+
+/// The colour that marks unread mail and what is switched on. `Ink` is the neutral one.
+@derive(Copy, Eq)
+pub enum Accent {
+    Indigo
+    Blue
+    Teal
+    Green
+    Amber
+    Vermilion
+    Rose
+    Violet
+    Ink
+}
+
+/// Every theme and every accent, in the order the chooser and the command menu offer them.
+pub const THEMES: [Theme; 2] = [Theme.OpenCode, Theme.Slate]
+pub const ACCENTS: [Accent; 9] = [Accent.Indigo, Accent.Blue, Accent.Teal, Accent.Green, Accent.Amber, Accent.Vermilion, Accent.Rose, Accent.Violet, Accent.Ink]
+
+pub fn Theme.name(t: Theme) -> str {
+    match t {
+        .OpenCode => "OpenCode"
+        .Slate => "Slate"
+    }
+}
+
+/// Its id in the settings file.
+pub fn Theme.id(t: Theme) -> str {
+    match t {
+        .OpenCode => "opencode"
+        .Slate => "slate"
+    }
+}
+
+pub fn theme_from_id(id: str) -> Option<Theme> {
+    for t in THEMES {
+        if t.id() == id { return .Some(t) }
+    }
+    .None
+}
+
+/// The accent the theme comes with.
+pub fn Theme.accent(t: Theme) -> Accent {
+    match t {
+        .OpenCode | .Slate => Accent.Blue
+    }
+}
+
+pub fn Accent.name(a: Accent) -> str {
+    match a {
+        .Indigo => "Indigo"
+        .Blue => "Blue"
+        .Teal => "Teal"
+        .Green => "Green"
+        .Amber => "Amber"
+        .Vermilion => "Vermilion"
+        .Rose => "Rose"
+        .Violet => "Violet"
+        .Ink => "Ink"
+    }
+}
+
+/// Its id in the settings file.
+pub fn Accent.id(a: Accent) -> str {
+    match a {
+        .Indigo => "indigo"
+        .Blue => "blue"
+        .Teal => "teal"
+        .Green => "green"
+        .Amber => "amber"
+        .Vermilion => "vermilion"
+        .Rose => "rose"
+        .Violet => "violet"
+        .Ink => "ink"
+    }
+}
+
+pub fn accent_from_id(id: str) -> Option<Accent> {
+    for a in ACCENTS {
+        if a.id() == id { return .Some(a) }
+    }
+    .None
+}
+
+/// Slate (theme.rs `tones`), every colour opaque as tokens.blood has them: each of the Rust
+/// app's veils is laid over the ground it sits on, in sRGB, at the alphas that give `look_for`
+/// its own numbers from OpenCode's tones, so the two themes are one design. The scrim, the
+/// amber and the red are the mode's own, as OpenCode has them.
+fn apd_slate(dark: bool) -> Look {
+    if dark {
+        // OKLCH: canvas 0.215 0.006 262, tray 0.28 0.008 265, float 0.33 0.01 264, sheet
+        // 0.355 0.012 262; greys at chroma 0.006, hue 265: text 0.955, body 0.925, muted
+        // 0.85, faint 0.81; its Blue 0.80 0.10 235. A key and the solid action take the
+        // tray's tint at L 0.37 and 0.41. Black at 36% in a well and 10% on a pressed key;
+        // white at 7, 13, 13, 9 and 10% on the tray's, float's, sheet's, well's and key's
+        // edge, 4.5% on a key under the pointer, 11, 15.5, 8.5, 7.5 and 8% for lift,
+        // reading, sheet lift, picked and hair.
+        Look {
+            dark: true
+            canvas: rgb(0x18191c), tray: rgb(0x27292d), tray_edge: rgb(0x36383c)
+            float: rgb(0x33353b), float_edge: rgb(0x4d5054)
+            sheet: rgb(0x383c42), sheet_edge: rgb(0x52555b)
+            scrim: ui.Color.srgb(0, 0, 0, 0.5)
+            well_canvas: rgb(0x0f1012), well_tray: rgb(0x191a1d), well_sheet: rgb(0x24262a), well_edge: rgb(0x2e2f31)
+            key: rgb(0x3e4044), key_edge: rgb(0x515357), key_hover: rgb(0x46484c), key_press: rgb(0x37393d)
+            primary: rgb(0x484a4f), on_primary: rgb(0xeef0f4)
+            lift: rgb(0x3f4044), reading: rgb(0x484a4d), sheet_lift: rgb(0x494d52)
+            picked: rgb(0x37393d)
+            hair: rgb(0x383a3e)
+            text: rgb(0xeef0f4), body: rgb(0xe4e6ea), muted: rgb(0xccced2), faint: rgb(0xbfc1c5)
+            accent: rgb(0x7ac8f5), warn: rgb(0xe0ae57), bad: rgb(0xfb9890)
+        }
+    } else {
+        // OKLCH: canvas 0.952 0.006 255, tray 0.992 0.002 255, float and sheet white; greys
+        // at chroma 0.006, hue 260: text 0.24, body 0.25, muted 0.46, faint 0.495; its Blue
+        // 0.51 0.12 242. Its ink (0.22 0.02 262) at 5% in a well; at 9.3, 12, 12, 9 and
+        // 13.6% on the tray's, float's, sheet's, well's and key's edge; 3.75% on a key under
+        // the pointer and 9% on a pressed one; 11, 15, 9, 7.5 and 8.5% for lift, reading,
+        // sheet lift, picked and hair.
+        Look {
+            dark: false
+            canvas: rgb(0xeceff3), tray: rgb(0xfbfcfe), tray_edge: rgb(0xe6e7e9)
+            float: rgb(0xffffff), float_edge: rgb(0xe3e4e5)
+            sheet: rgb(0xffffff), sheet_edge: rgb(0xe3e4e5)
+            scrim: ui.Color.srgb(22, 22, 22, 0.16)
+            well_canvas: rgb(0xe2e5e9), well_tray: rgb(0xf0f1f3), well_sheet: rgb(0xf3f4f4), well_edge: rgb(0xdcdee0)
+            key: rgb(0xffffff), key_edge: rgb(0xdfe0e1), key_hover: rgb(0xf6f6f7), key_press: rgb(0xeaeaeb)
+            primary: rgb(0x1e1f22), on_primary: rgb(0xfbfcfe)
+            lift: rgb(0xe2e4e6), reading: rgb(0xd9dbdd), sheet_lift: rgb(0xeaeaeb)
+            picked: rgb(0xeaeced)
+            hair: rgb(0xe8e9eb)
+            text: rgb(0x1e1f22), body: rgb(0x202225), muted: rgb(0x56585b), faint: rgb(0x606265)
+            accent: rgb(0x036ca4), warn: rgb(0x7e4f04), bad: rgb(0xb3261e)
+        }
+    }
+}
+
+/// An accent in a theme and a mode, as sRGB (theme.rs `accent_lch`): the theme's own Blue as
+/// the theme tunes it; any other at its own chroma and hue (`base_accent`), its lightness
+/// moved by the theme's shift for those grounds and held to 0.2..0.92. Each is deep enough to
+/// read as text on the light page and holds 3:1 as the unread dot on any row fill.
+fn apd_accent(theme: Theme, accent: Accent, dark: bool) -> u32 {
+    match theme {
+        .OpenCode => if dark {
+            // Its Blue 0.80 0.10 268. The others +0.02: Indigo 0.74 0.12 268, Teal 0.77 0.10
+            // 192, Green 0.77 0.14 150, Amber 0.82 0.135 74, Vermilion 0.74 0.16 45, Rose
+            // 0.75 0.14 5, Violet 0.75 0.14 302, Ink 0.90 0.004 285.
+            match accent {
+                .Indigo => 0x8aa8f7
+                .Blue => 0xa2bcff
+                .Teal => 0x5cc9c5
+                .Green => 0x6ccd83
+                .Amber => 0xf8b656
+                .Vermilion => 0xfb864d
+                .Rose => 0xf786a2
+                .Violet => 0xbf97f7
+                .Ink => 0xdddee1
+            }
+        } else {
+            // Its Blue 0.53 0.22 266. The others -0.015: Indigo 0.50 0.15 268, Teal 0.485
+            // 0.085 196, Green 0.48 0.125 150, Amber 0.50 0.115 62, Vermilion 0.53 0.175 38,
+            // Rose 0.515 0.178 8, Violet 0.51 0.17 302, Ink 0.285 0.005 285.
+            match accent {
+                .Indigo => 0x3f5bb8
+                .Blue => 0x2f5ae8
+                .Teal => 0x006d6f
+                .Green => 0x117034
+                .Amber => 0x905100
+                .Vermilion => 0xba3800
+                .Rose => 0xb52754
+                .Violet => 0x7946b5
+                .Ink => 0x2a2a2d
+            }
+        }
+        .Slate => if dark {
+            // Its Blue 0.80 0.10 235. The others +0.07: Indigo 0.79 0.12 268, Teal 0.82 0.10
+            // 192, Green 0.82 0.14 150, Amber 0.87 0.135 74, Vermilion 0.79 0.16 45, Rose
+            // 0.80 0.14 5, Violet 0.80 0.14 302, Ink 0.92 0.004 285 (held at 0.92).
+            match accent {
+                .Indigo => 0x99b7ff
+                .Blue => 0x7ac8f5
+                .Teal => 0x6dd9d5
+                .Green => 0x7cdd93
+                .Amber => 0xffc667
+                .Vermilion => 0xff965d
+                .Rose => 0xff95b2
+                .Violet => 0xcfa7ff
+                .Ink => 0xe4e4e7
+            }
+        } else {
+            // Its Blue 0.51 0.12 242. The others -0.015, as on OpenCode's light grounds.
+            match accent {
+                .Indigo => 0x3f5bb8
+                .Blue => 0x036ca4
+                .Teal => 0x006d6f
+                .Green => 0x117034
+                .Amber => 0x905100
+                .Vermilion => 0xba3800
+                .Rose => 0xb52754
+                .Violet => 0x7946b5
+                .Ink => 0x2a2a2d
+            }
+        }
+    }
+}
+
+/// The accent as `theme` tunes it in a mode: a swatch's colour, and the look's.
+pub fn accent_color(theme: Theme, accent: Accent, dark: bool) -> ui.Color {
+    rgb(apd_accent(theme, accent, dark))
+}
+
+/// The look of a theme with an accent. OpenCode with its Blue is `look_for` and nothing
+/// else; a theme's own accent is in its table, and any other replaces the accent alone.
+pub fn look_of(theme: Theme, accent: Accent, dark: bool) -> Look {
+    let base = match theme {
+        .OpenCode => look_for(dark)
+        .Slate => apd_slate(dark)
+    }
+    if accent == theme.accent() { return base }
+    Look { accent: accent_color(theme, accent, dark), ..base }
+}
+
+/// The person's own choices (Settings › Appearance, the command menu).
+@derive(Clone)
+pub enum AppearanceAct {
+    /// System, light, or dark appearance.
+    Mode { which: AppearanceMode }
+    /// Another theme, with the accent it comes with.
+    Theme { which: Theme }
+    /// Another accent on the theme in force.
+    Accent { which: Accent }
+    /// The mode, the theme, the accent, the rows' height and the text size back as they come.
+    Reset
+}
+
+/// Nothing differs from how the appearance comes: System, OpenCode with its Blue, default
+/// rows, text at 100% (text_size.blood). While it holds there is nothing to reset.
+pub fn appearance_default(p: Prefs) -> bool {
+    p.appearance == AppearanceMode.System && p.theme == Theme.OpenCode && p.accent == Accent.Blue && p.density == 1 && p.text_size == TextSize.Default
+}
+
+/// A theme brings its own accent (settings.rs `set_theme`); the one already in force is
+/// left as it is, so pressing it never takes a chosen accent away. An accent stays with the
+/// theme in force. Reset is settings.rs `reset_appearance` with this client's defaults; the
+/// density sets the rows' height, so the list is measured again, and the text size is the
+/// host's to take before the next frame (text_size.blood).
+pub fn appearance_reduce(mut s: Shell, act: AppearanceAct) {
+    match act {
+        .Mode { which } => {
+            s.prefs.appearance = which
+            match which {
+                .System => { s.prefs.dark = s.sys.system_dark }
+                .Light => { s.prefs.dark = false }
+                .Dark => { s.prefs.dark = true }
+            }
+        }
+        .Theme { which } => {
+            if s.prefs.theme != which {
+                s.prefs.theme = which
+                s.prefs.accent = which.accent()
+            }
+        }
+        .Accent { which } => { s.prefs.accent = which }
+        .Reset => {
+            s.prefs.appearance = .System
+            s.prefs.dark = s.sys.system_dark
+            s.prefs.theme = .OpenCode
+            s.prefs.accent = .Blue
+            s.prefs.density = 1
+            s.prefs.text_size = .Default
+            red_resize(mut s)
+        }
+    }
+}
+
+/// What the settings file keeps alongside `dark`: `appearance` is always written; theme and
+/// accent are written only when they differ from OpenCode and its Blue.
+pub fn appearance_json(p: Prefs) -> str {
+    let mode_id = p.appearance.id()
+    let mode = ",\"appearance\":\"${mode_id}\""
+    let theme = if p.theme == Theme.OpenCode { "" } else {
+        let id = p.theme.id()
+        ",\"theme\":\"${id}\""
+    }
+    let accent = if p.accent == Accent.Blue { "" } else {
+        let id = p.accent.id()
+        ",\"accent\":\"${id}\""
+    }
+    "${mode}${theme}${accent}"
+}
+
+/// A missing id, or one this client does not know, leaves that choice as it stands.
+/// Legacy profiles with only `dark: true|false` keep their explicit Light/Dark choice.
+pub fn appearance_load(mut p: Prefs, v: std.json.Value) {
+    if appearance_mode_from_id(word(v, "appearance")) is .Some(m) {
+        p.appearance = m
+        match m {
+            .Light => { p.dark = false }
+            .Dark => { p.dark = true }
+            .System => ()
+        }
+    } else if field(v, "dark") is .Bool { value } {
+        p.dark = value
+        p.appearance = if value { .Dark } else { .Light }
+    }
+    if theme_from_id(word(v, "theme")) is .Some(t) { p.theme = t }
+    if accent_from_id(word(v, "accent")) is .Some(a) { p.accent = a }
+}

@@ -1,0 +1,196 @@
+/// Read-only Gmail evidence: a draft's own identity, then candidate messages listed in SENT.
+/// The examples use `GMAIL_API` and show the query fields in `url_query` order.
+namespace provider
+
+/// Interpret a minimal messages.get for this exact message. DRAFT takes precedence over SENT.
+///
+///     GET /gmail/v1/users/me/messages/m1?format=minimal&fields=id%2CthreadId%2ClabelIds%2CinternalDate%2CsizeEstimate%2ChistoryId
+///     200 {"id":"m1","labelIds":["DRAFT"]}    Draft
+///     200 {"id":"m1","labelIds":["SENT"]}     Sent
+///     200 {"id":"m1"}                         Gone
+///     404                                     Gone
+pub fn gmail_sent_state(message: str, reply: http.FetchReply) -> SentCopyState fails { ProviderError } {
+    if reply.status == 404 { return .Gone }
+    let m: GmailMessage = gmail_message(reply, 0)?
+    if m.id != message { fail .Protocol }
+    if m.labels.contains("DRAFT") { return .Draft }
+    if m.labels.contains("SENT") { return .Sent }
+    .Gone
+}
+
+/// Ask what became of the message itself, without reading its body.
+///
+///     GET /gmail/v1/users/me/messages/m1?format=minimal&fields=id%2CthreadId%2ClabelIds%2CinternalDate%2CsizeEstimate%2ChistoryId
+///     200 {"id":"m1","labelIds":["DRAFT"]}    Draft (even with SENT)
+///     200 {"id":"m1","labelIds":["SENT"]}     Sent
+///     200 {"id":"m1"}                         Gone
+///     404                                     Gone
+pub fn GmailLink.sent_copy(mut l: GmailLink, token: str, message: str) -> SentCopyState needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if !gmail_entry_id(message) { fail .Protocol }
+    gmail_sent_state(message, l.call(token, .Minimal(message.clone()))?)?
+}
+
+/// Whether the draft itself is still there, even if it now holds another message.
+///
+///     GET /gmail/v1/users/me/drafts/r1?format=minimal&fields=id%2Cmessage%28id%2CthreadId%29
+///     200 {"id":"r1","message":{"id":"m2"}}    true
+///     404                                      false
+pub fn GmailLink.sent_draft_alive(mut l: GmailLink, token: str, draft: str) -> bool needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if !gmail_entry_id(draft) { fail .Protocol }
+    let reply: http.FetchReply = l.call(token, .DraftGet(draft.clone()))?
+    gmail_draft_current(draft, reply)? is .Some(_)
+}
+
+priv fn sentcg_string(obj: std.json.Value, key: str) -> Option<str> {
+    match obj.get(key) ?? std.json.Value.Null {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn sentcg_sent(obj: std.json.Value) -> bool fails { ProviderError } {
+    let .Some(field) = json_get(obj, "labelIds") else { return false }
+    let .List { items } = field else { fail .Provider(ProviderFailure.shape("messages.get labelIds: invalid")) }
+    let sent: bool = false
+    let draft: bool = false
+    for i in 0..items.len() {
+        let .Str { value } = items.get(i) else { fail .Provider(ProviderFailure.shape("messages.get labelIds[${i}]: invalid")) }
+        if value == "SENT" { sent = true }
+        if value == "DRAFT" { draft = true }
+    }
+    sent && !draft
+}
+
+priv fn sentcg_headers(obj: std.json.Value) -> Vec<u8> {
+    let payload: std.json.Value = json_get(obj, "payload") ?? std.json.Value.Null
+    let names: Vec<str> = ["From", "To", "Subject", "Message-ID", "Date"]
+    let head: Vec<u8> = []
+    for item in json_items(payload, "headers") {
+        let .Some(name) = sentcg_string(item, "name") else { continue }
+        let .Some(value) = sentcg_string(item, "value") else { continue }
+        for canonical in names {
+            if !name.eq_ignore_ascii_case(canonical) { continue }
+            head.push_bytes(canonical)
+            head.push_bytes(b": ")
+            for i in 0..value.len() {
+                let b: u8 = value.byte(i)
+                head.push(if b < 0x20 || b == 0x7f { ' ' } else { b })
+            }
+            head.push_bytes(b"\r\n")
+            break
+        }
+    }
+    head.push_bytes(b"\r\n")
+    head
+}
+
+/// Interpret a metadata messages.get. Only SENT without DRAFT counts. Rebuild the five header
+/// fields in reply order, replacing controls so no value can add another header line.
+///
+///     GET /gmail/v1/users/me/messages/m1?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Message-ID&metadataHeaders=Date&fields=id%2CthreadId%2ClabelIds%2CinternalDate%2Cpayload%2Fheaders
+///     200 {"id":"m1","labelIds":["SENT"],"payload":{"headers":[{"name":"subject","value":"Hi"}]}}    Some
+///     200 {"id":"m1"}                                                                               None
+///     200 {"id":"m1","labelIds":["SENT","DRAFT"]}                                                    None
+///     404                                                                                           None
+pub fn gmail_sent_head(id: str, reply: http.FetchReply) -> Option<SentHead> fails { ProviderError } {
+    if reply.status == 404 { return .None }
+    gmail_check(.Metadata(id.clone()), reply)?
+    let obj: std.json.Value = json_parse(reply.body, "messages.get") ?? std.json.Value.Null
+    if !(obj is .Object { .. }) || sentcg_string(obj, "id") != .Some(id.clone()) {
+        fail .Provider(ProviderFailure.shape("messages.get id: invalid"))
+    }
+    if !sentcg_sent(obj)? { return .None }
+    let internal_ms: Option<i64> = .None
+    if json_u64(obj, "internalDate") is .Some(ms) && ms <= std.i64.MAX.to_u64() {
+        internal_ms = .Some(ms.to_i64())
+    }
+    .Some(SentHead { key: id.clone(), head: sentcg_headers(obj), internal_ms })
+}
+
+/// Build a single SENT listing by RFC 822 Message-ID. For "<id@host>" or "id@host", limit 1:
+///
+///     GET /gmail/v1/users/me/messages?maxResults=1&fields=messages%28id%2CthreadId%29%2CnextPageToken&labelIds=SENT&q=rfc822msgid%3Aid%40host
+///     200 {"messages":[{"id":"m1"}]}                         Found
+///     200 {}                                                 Not found
+///     200 {"messages":[{"id":"m1"}],"nextPageToken":"p2"}    Truncated
+pub fn gmail_sent_id_call(message_id: str, limit: u32) -> GmailCall fails { ProviderError } {
+    let call: GmailCall = gmail_message_id_call(message_id)?
+    let .List { query, .. } = move call else { fail .Protocol }
+    GmailCall.List { label: "SENT", query, page: "", max: sentc_limit(limit), spam_trash: false }
+}
+
+priv fn sentcg_plain(addr: str) -> bool {
+    let n: u64 = addr.len()
+    if n < 3 || n > 254 { return false }
+    let at: bool = false
+    for i in 0..n {
+        match addr.byte(i) {
+            '@' => {
+                if at || i == 0 || i + 1 == n { return false }
+                at = true
+            },
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '.' | '_' | '%' | '+' | '-' => (),
+            _ => return false,
+        }
+    }
+    at
+}
+
+/// Narrow one SENT page by time (one minute early) and plain recipient addresses. For ["a@b"],
+/// 1060000 milliseconds and limit 1:
+///
+///     GET /gmail/v1/users/me/messages?maxResults=1&fields=messages%28id%2CthreadId%29%2CnextPageToken&labelIds=SENT&q=after%3A1000%20to%3Aa%40b
+///     200 {"messages":[{"id":"m1"}]}                         Found
+///     200 {}                                                 Not found
+///     200 {"messages":[{"id":"m1"}],"nextPageToken":"p2"}    Truncated
+pub fn gmail_sent_like_call(to: Vec<str>, after_ms: i64, limit: u32) -> GmailCall {
+    let secs: i64 = if after_ms >= 61000 { (after_ms - 60000) / 1000 } else { 1 }
+    let query: str = "after:${secs}"
+    for addr in to {
+        if sentcg_plain(addr) { query.push(" to:${addr}") }
+    }
+    GmailCall.List { label: "SENT", query, page: "", max: sentc_limit(limit), spam_trash: false }
+}
+
+priv fn sentcg_search(mut l: GmailLink, token: str, call: GmailCall) -> SentFound needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let found: GmailFound = gmail_found(call, l.call(token, call)?)?
+    let heads: Vec<SentHead> = []
+    for id in found.ids {
+        let item: Option<SentHead> = gmail_sent_head(id, l.call(token, .Metadata(id.clone()))?)?
+        let .Some(head) = move item else { continue }
+        heads.push(head)
+    }
+    SentFound { heads, truncated: found.truncated }
+}
+
+/// List candidates by Message-ID, then read metadata for each unique ID in order. For "id@host",
+/// limit 1:
+///
+///     GET /gmail/v1/users/me/messages?maxResults=1&fields=messages%28id%2CthreadId%29%2CnextPageToken&labelIds=SENT&q=rfc822msgid%3Aid%40host
+///     200 {"messages":[{"id":"m1"}]}
+///     GET /gmail/v1/users/me/messages/m1?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Message-ID&metadataHeaders=Date&fields=id%2CthreadId%2ClabelIds%2CinternalDate%2Cpayload%2Fheaders
+///     200 {"id":"m1","labelIds":["SENT"],"payload":{"headers":[{"name":"Message-ID","value":"<id@host>"}]}}
+///
+/// One head above. `200 {}` on the list ends with none. `200 {"messages":[{"id":"m1"}],
+/// "nextPageToken":"p2"}` gives the same lookup with `truncated`. A metadata 404,
+/// `200 {"id":"m1"}` or `200 {"id":"m1","labelIds":["DRAFT","SENT"]}` leaves that ID out.
+pub fn GmailLink.sent_by_id(mut l: GmailLink, token: str, message_id: str, limit: u32) -> SentFound needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let call: GmailCall = gmail_sent_id_call(message_id, limit)?
+    sentcg_search(mut l, token, call)?
+}
+
+/// List candidates by time and plain recipients, then read metadata for each unique ID in order.
+/// For ["a@b"], 1060000 milliseconds and limit 1:
+///
+///     GET /gmail/v1/users/me/messages?maxResults=1&fields=messages%28id%2CthreadId%29%2CnextPageToken&labelIds=SENT&q=after%3A1000%20to%3Aa%40b
+///     200 {"messages":[{"id":"m1"}]}
+///     GET /gmail/v1/users/me/messages/m1?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Message-ID&metadataHeaders=Date&fields=id%2CthreadId%2ClabelIds%2CinternalDate%2Cpayload%2Fheaders
+///     200 {"id":"m1","labelIds":["SENT"],"internalDate":"1060000","payload":{"headers":[{"name":"To","value":"a@b"}]}}
+///
+/// One head above. `200 {}` on the list ends with none. `200 {"messages":[{"id":"m1"}],
+/// "nextPageToken":"p2"}` gives the same lookup with `truncated`. A metadata 404,
+/// `200 {"id":"m1"}` or `200 {"id":"m1","labelIds":["DRAFT","SENT"]}` leaves that ID out.
+pub fn GmailLink.sent_like(mut l: GmailLink, token: str, to: Vec<str>, after_ms: i64, limit: u32) -> SentFound needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let call: GmailCall = gmail_sent_like_call(to, after_ms, limit)
+    sentcg_search(mut l, token, call)?
+}

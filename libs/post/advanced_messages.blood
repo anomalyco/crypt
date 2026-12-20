@@ -1,0 +1,203 @@
+/// Message search. Merge local and provider hits by message identity before picking a
+/// conversation's representative, counting or applying the page boundary.
+namespace post
+
+priv struct advm_Cursor {
+    date: i64
+    account: str
+    id: str
+}
+
+priv struct advm_Query {
+    text: str
+    scope: str
+    remote_hits: Vec<Key>
+    after: Option<advm_Cursor>
+    limit: u64
+    conversations: bool
+    split: Option<str>
+    saved: Vec<adv_Saved>
+}
+
+/// The last message of the previous page, in wire order. Its position survives a deletion.
+priv fn advm_after(v: std.json.Value) -> Option<advm_Cursor> fails { Fault } {
+    if is_null(v) { return .None }
+    if list_len(v) != 3 { fail invalid() }
+    .Some(advm_Cursor {
+        date: as_int(list_at(v, 0))?,
+        account: as_text(list_at(v, 1))?,
+        id: as_text(list_at(v, 2))?,
+    })
+}
+
+priv fn advm_query(args: std.json.Value) -> advm_Query fails { Fault } {
+    if !(args is .Object { .. }) { fail invalid() }
+    let text: str = want_text(args, "text")?
+    if text.len() > ADV_TEXT_MAX || !adv_searchable(text) || list_len(field(args, "remote_hits")) > 500 { fail invalid() }
+    let limit: u64 = want_uint(args, "limit")?
+    advm_Query {
+        text,
+        scope: want_text(args, "scope")?,
+        remote_hits: want_keys(args, "remote_hits")?,
+        after: advm_after(field(args, "after"))?,
+        limit: std.num.min<u64>(std.num.max<u64>(limit, 1), 201),
+        conversations: want_bool(args, "conversations")?,
+        split: opt_text(args, "split")?,
+        saved: adv_saved_list(args, "saved")?,
+    }
+}
+
+/// A provider may have searched text the local index lacks. It can add a message only in
+/// the same placement, and never when the query depends on local labels or ordering.
+priv fn advm_hits(mut s: adv_Search, q: advm_Query, placement: str) -> str {
+    let local: str = "SELECT m.rid FROM ${s.from_sql} WHERE ${s.where_sql}"
+    let matched: str = if q.remote_hits.len() > 0 && !s.local_only {
+        let at: u64 = adv_bind(mut s, .Text(adv_pairs_json(q.remote_hits)))
+        let pairs: str = adv_pairs_in("m.account, m.id", at)
+        "${local} UNION SELECT m.rid FROM messages m WHERE ${pairs} AND ${placement}"
+    } else {
+        local
+    }
+    if !q.conversations { return matched }
+    // Even in oldest-first order the newest matching message stands for its conversation.
+    "SELECT rid FROM (SELECT m.rid AS rid,
+        row_number() OVER (PARTITION BY m.account, m.thread ORDER BY m.date DESC, m.rid DESC) AS rn
+        FROM messages m WHERE m.rid IN (${matched})) WHERE rn = 1"
+}
+
+priv struct advm_Message {
+    id: str
+    thread: str
+    account: str
+    sender: str
+    address: str
+    recipients: str
+    cc: str
+    date: i64
+    subject: str
+    preview: str
+    unread: bool
+    mid: str
+    rid: i64
+}
+
+/// The page alone binds the keyset and limit. Equal dates are ordered by the whole
+/// message key, with the same direction on all three columns as in the boundary.
+priv fn advm_page(mut db: sqlite.Db, s: adv_Search, q: advm_Query, hits: str) -> Vec<advm_Message> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let oldest: bool = s.order == adv_Order.Oldest
+    let way: str = if oldest { "ASC" } else { "DESC" }
+    let at: u64 = s.params.len() + 1
+    let lim_at: u64 = at
+    let edge: str = ""
+    if q.after is .Some(_) {
+        let beyond: str = if oldest { ">" } else { "<" }
+        edge = "AND (m.date, m.account, m.id) ${beyond} (?${at}, ?${at + 1}, ?${at + 2})"
+        lim_at += 3
+    }
+    let sql: str = "SELECT m.id, m.thread, m.account, m.sender, m.address, m.recipients, m.cc,
+        m.date, coalesce(nullif(m.subject, ''), t.subject), m.preview, m.unread,
+        trim(coalesce(m.mid, ''), '<>'), m.rid
+        FROM messages m JOIN threads t ON t.account = m.account AND t.id = m.thread
+        WHERE m.rid IN (${hits}) ${edge}
+        ORDER BY m.date ${way}, m.account ${way}, m.id ${way} LIMIT ?${lim_at}"
+    let st = db.prepare(sql)?
+    defer { let _ = try st.close() }
+    bind(mut st, s.params)?
+    if q.after is .Some(cursor) {
+        st.bind_int(at.to_u32(), cursor.date)?
+        st.bind_text((at + 1).to_u32(), cursor.account)?
+        st.bind_text((at + 2).to_u32(), cursor.id)?
+    }
+    st.bind_u64(lim_at.to_u32(), q.limit)?
+    let messages: Vec<advm_Message> = []
+    while st.step()? {
+        messages.push(advm_Message {
+            id: st.text(0)?, thread: st.text(1)?, account: st.text(2)?,
+            sender: st.text(3)?, address: st.text(4)?, recipients: st.text(5)?, cc: st.text(6)?,
+            date: st.int(7)?, subject: st.text(8)?, preview: st.text(9)?, unread: st.int(10)? != 0,
+            mid: st.text(11)?, rid: st.int(12)?,
+        })
+    }
+    messages
+}
+
+priv fn advm_write(mut db: sqlite.Db, page: detail_Page, m: advm_Message, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    out.obj()
+    out.field_text("message_id", m.id)
+    out.field_text("conversation_id", m.thread)
+    out.field_text("account", m.account)
+    out.key("from")
+    adv_person(mut out, m.sender, m.address)
+    out.key("to")
+    adv_people(mut out, m.recipients)
+    out.key("cc")
+    adv_people(mut out, m.cc)
+    out.field_int("date_ms", m.date)
+    out.field_text("subject", m.subject)
+    out.field_text("snippet", m.preview)
+    out.field_bool("unread", m.unread)
+    let stored = detail_message_facts(mut db, page, m.rid)?
+    detail_header_fields(mut out, m.mid, !(stored is .None), stored ?? detail_Facts {})
+    out.end_obj()
+}
+
+/// Count before paging so even an empty last page gives the full total. A conversation
+/// page must have one Summary per message, in the same order, in this snapshot.
+priv fn advm_answer(mut db: sqlite.Db, s: adv_Search, q: advm_Query, hits: str, row_scope: q_SearchScope, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let total: i64 = get_int(mut db, "SELECT count(*) FROM (${hits})", s.params)?
+    let messages: Vec<advm_Message> = advm_page(mut db, s, q, hits)?
+    let rows: Vec<q_SummaryData> = []
+    if q.conversations {
+        for m in messages {
+            let .Some(row) = q_load_hit_summary(mut db, row_scope, m.account, m.thread)? else { fail stale() }
+            rows.push(row)
+        }
+    }
+    out.obj()
+    out.key("MessageHits")
+    out.obj()
+    out.key("messages")
+    out.list()
+    let page = detail_page(mut db)?
+    for m in messages { advm_write(mut db, page, m, mut out)? }
+    out.end_list()
+    out.field_uint("indexing", 0)
+    out.field_int("total", total)
+    out.key("rows")
+    out.list()
+    for row in rows { q_write_summary_data(row, mut out) }
+    out.end_list()
+    out.end_obj()
+    out.end_obj()
+}
+
+/// `Command::SearchMessages`: the messages a search finds, one hit per message or with
+/// `conversations` one per conversation (its newest hit, with the conversation's row beside it),
+/// newest first (oldest first for `sort:oldest`), continued from `after`: the
+/// [date_ms, account, message_id] of the last hit of the page before. `total` counts every
+/// hit, on every page. An ordinary scope admits each message by its own placement, as
+/// SearchMail does. With `split` (a tab of the inbox `scope`) whole conversations of that tab
+/// are searched, less their messages in Trash or Spam, and the rows are the inbox's. The index
+/// is written with the message, so `indexing` is always zero. Operators the store cannot use
+/// are ignored, as SearchMail ignores them. Invalid: a malformed command, a text over
+/// ADV_TEXT_MAX bytes, more than 500 remote hits, an unknown scope, a `split` that names no tab
+/// or a scope that is not an inbox.
+pub fn advm_search_messages(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let q: advm_Query = advm_query(args)?
+    if q.split is .Some(id) {
+        let inbox: Scope = adv_inbox(mut db, q.scope, now_ms)?
+        let .Some(tab) = adv_find_tab(q.saved, id) else { fail invalid() }
+        let s: adv_Search = adv_search(mut db, adv_anywhere(), q.text, now_ms)?
+        let cond: str = adv_tab_sql(mut db, mut s, inbox, tab, q.saved, now_ms)?
+        adv_narrow(mut s, cond)
+        let hits: str = advm_hits(mut s, q, cond)
+        advm_answer(mut db, s, q, hits, adv_in_scope(inbox), mut out)?
+    } else {
+        let ss: q_SearchScope = q_resolve_search_scope(mut db, q.scope)?
+        let s: adv_Search = adv_search(mut db, move ss, q.text, now_ms)?
+        let placement: str = adv_scope_sql(s.ss)
+        let hits: str = advm_hits(mut s, q, placement)
+        advm_answer(mut db, s, q, hits, s.ss, mut out)?
+    }
+}

@@ -1,0 +1,400 @@
+/// A new message, a reply or a forward: a page in the tray's place (docs/style.md, New
+/// message). To, Cc and Bcc are rows with a label column and no rules, the subject is in the
+/// heading's type, the message is a native multiline editor that fills the page (libs/scribe)
+/// and Send sits at its foot. Everything is declared in the order Tab walks it: To, Cc, Bcc,
+/// Subject, the message, Send, Discard. The fields' identities are fixed (`fid_*`).
+///
+/// `cmp_plan` is the page's one layout: what it has room for and where the message stands in
+/// the window. The frame is declared from it and shell.blood lays the editor out and reads the
+/// pointer by the same numbers (`cmp_body_rect`), so a press lands on the line it is over.
+namespace crypt
+
+/// From the tray's edge to the page's words, and the air over and under the page.
+const CMP_SIDE: f32 = 28.0
+const CMP_TOP: f32 = 24.0
+const CMP_FOOT: f32 = 16.0
+/// Where words start inside a field or a row of the page, so a caret at a line's start and a
+/// letter's overhang stay inside the field's own box. The page stands this much further out,
+/// and every row's words start on one edge.
+pub const CMP_INSET: f32 = 2.0
+const CMP_ADDRESS_H: f32 = 32.0
+const CMP_FROM_H: f32 = 24.0
+const CMP_SUBJECT_H: f32 = 40.0
+const CMP_SEND_H: f32 = 34.0
+const CMP_OVER_SUBJECT: f32 = 8.0
+const CMP_UNDER_SUBJECT: f32 = 6.0
+const CMP_OVER_FOOT: f32 = 12.0
+/// The quoted message's start under the body: the air over it and the most lines of it.
+const CMP_QUOTE_AIR: f32 = 10.0
+const CMP_QUOTE_LINES: u64 = 3
+/// The message keeps four lines of its own before the page's quiet rows (the sender's address,
+/// the quoted message's start) take any room from it.
+const CMP_BODY_MIN: f32 = 4.0 * LH_BODY
+/// The key at the Cc row's end that shows the Bcc row.
+const CMP_BCC_KEY_H: f32 = 24.0
+/// An attachment's row, the square each of its two moving keys stands in, and the least
+/// width of the page that has room for the files' sizes beside those keys.
+const CMP_FILE_H: f32 = 32.0
+const CMP_FILE_KEY: f32 = 28.0
+const CMP_FILE_ROOMY: f32 = 340.0
+
+/// The page's layout for the window as it is.
+@derive(Copy)
+struct CmpPlan {
+    /// From the tray's edge to the page's words, and the rows' label column.
+    side: f32
+    names: f32
+    /// The quiet rows the page has room for: the sender's address, lines of the quoted message.
+    from: bool
+    quote: u64
+    /// The message's text column in window points.
+    body: ui.Rect
+}
+
+/// From the tray's edge to the page's column: the reader's measure centred, or 28 pt.
+fn cmp_side(m: Metrics) -> f32 {
+    let measure = std.num.min<f32>(READER_MEASURE, ui.nonneg_f32(m.tray.w - 2.0 * CMP_SIDE))
+    ui.nonneg_f32((m.tray.w - measure) / 2.0)
+}
+
+fn cmp_plan(s: Shell, m: Metrics) -> CmpPlan {
+    let side = cmp_side(m)
+    let names: f32 = if m.tray.w < 560.0 { 36.0 } else { 48.0 }
+    let bcc: f32 = if s.draft.bcc_open { CMP_ADDRESS_H } else { 0.0 }
+    let over = CMP_TOP + 2.0 * CMP_ADDRESS_H + bcc
+    let under = CMP_OVER_SUBJECT + CMP_SUBJECT_H + CMP_UNDER_SUBJECT
+    let free = ui.nonneg_f32(m.tray.h - over - under - draft_files_h(s) - CMP_OVER_FOOT - CMP_SEND_H - CMP_FOOT)
+    let from = s.draft.from.len() > 0 && free >= CMP_BODY_MIN + CMP_FROM_H
+    let sender: f32 = if from { CMP_FROM_H } else { 0.0 }
+    free = free - sender
+    let quote: u64 = 0
+    if s.draft.quote.len() > 0 {
+        let lines = cmp_quote_lines(s).len()
+        let tall = CMP_QUOTE_AIR + lines.to_f32() * LH_ROW
+        if lines > 0 && free >= CMP_BODY_MIN + tall {
+            quote = lines
+            free = free - tall
+        }
+    }
+    let body = ui.Rect.new(m.tray.x + side, m.tray.y + over + sender + under, ui.nonneg_f32(m.tray.w - 2.0 * side), free)
+    CmpPlan { side, names, from, quote, body }
+}
+
+/// Where the message's editor stands, in window points: its text column, as the page declares
+/// it. shell.blood gives the editor this rect before every frame and reads presses against it.
+pub fn cmp_body_rect(s: Shell, m: Metrics) -> ui.Rect { cmp_plan(s, m).body }
+
+/// The composer, with the tray as the innermost open container. Its first node is the
+/// "compose" column every field's identity starts from.
+pub fn draw_compose(s: Shell, m: Metrics, mut v: ui.slab.View<Act>) {
+    let k = s.look()
+    let plan = cmp_plan(s, m)
+    let page = v.col("compose", .Fill, .Fill, 0.0)
+    v.pad(insets(ui.nonneg_f32(plan.side - CMP_INSET), CMP_TOP, plan.side, CMP_FOOT))
+
+    let to_row = v.aligned("to_row", .Fill, .Fixed(CMP_ADDRESS_H), 0.0, .Center)
+    cmp_name(k, "To", plan.names, mut v)
+    v.field_in("to", "", .Fill, .Fixed(CMP_ADDRESS_H), font(PT_CONTROL, ui.FACE_REGULAR), s.draft.to, on_draft_to)
+    cmp_plain(k.text, mut v)
+    v.end(move to_row)
+
+    let cc_row = v.aligned("cc_row", .Fill, .Fixed(CMP_ADDRESS_H), 0.0, .Center)
+    cmp_name(k, "Cc", plan.names, mut v)
+    v.field_in("cc", "", .Fill, .Fixed(CMP_ADDRESS_H), font(PT_CONTROL, ui.FACE_REGULAR), s.draft.cc, on_draft_cc)
+    cmp_plain(k.text, mut v)
+    if !s.draft.bcc_open { cmp_bcc_key(s, k, mut v) }
+    v.end(move cc_row)
+
+    if s.draft.bcc_open {
+        let bcc_row = v.aligned("bcc_row", .Fill, .Fixed(CMP_ADDRESS_H), 0.0, .Center)
+        cmp_name(k, "Bcc", plan.names, mut v)
+        v.field_in("bcc", "", .Fill, .Fixed(CMP_ADDRESS_H), font(PT_CONTROL, ui.FACE_REGULAR), s.draft.bcc, on_draft_bcc)
+        cmp_plain(k.text, mut v)
+        v.end(move bcc_row)
+    }
+
+    if plan.from { cmp_from(s, k, plan.names, mut v) }
+
+    v.spacer("over_subject", .Fill, .Fixed(CMP_OVER_SUBJECT))
+    v.field_in("subject", "Subject", .Fill, .Fixed(CMP_SUBJECT_H), font(20.0, ui.FACE_SEMIBOLD), s.draft.subject, on_draft_subject)
+    cmp_plain(if s.draft.subject.value.len() == 0 { k.faint } else { k.text }, mut v)
+    v.spacer("under_subject", .Fill, .Fixed(CMP_UNDER_SUBJECT))
+
+    // The message: the editor's own column, on the rows' text edge, exactly `plan.body`.
+    let room = v.col("body", .Fill, .Fixed(plan.body.h), 0.0)
+    v.pad(insets(CMP_INSET, 0.0, 0.0, 0.0))
+    scribe.draw(mut v, s.draft.body, plan.body.w, k.dark, s.in_body)
+    v.end(move room)
+
+    if plan.quote > 0 { cmp_quote(s, k, plan.quote, mut v) }
+    draw_draft_files(s, k, plan.body.w, mut v)
+    v.spacer("over_foot", .Fill, .Fixed(CMP_OVER_FOOT))
+    cmp_foot(s, k, mut v)
+    v.end(move page)
+}
+
+/// The To, Cc, Bcc and Subject fields' identities (the "compose" column, then the keys down to
+/// each), the editor's (no control of the window: the name `focus_next` and `focus` use for
+/// it) and Send's.
+pub fn fid_to() -> ui.Id { tray_id().child("compose").child("to_row").child("to") }
+pub fn fid_cc() -> ui.Id { tray_id().child("compose").child("cc_row").child("cc") }
+pub fn fid_bcc() -> ui.Id { tray_id().child("compose").child("bcc_row").child("bcc") }
+pub fn fid_subject() -> ui.Id { tray_id().child("compose").child("subject") }
+pub fn fid_body() -> ui.Id { tray_id().child("compose").child("body").child("scribe") }
+pub fn fid_send() -> ui.Id { tray_id().child("compose").child("foot").child("send") }
+
+/// A row's name in the label column ("To", "Cc", "Bcc").
+fn cmp_name(k: Look, words: str, width: f32, mut v: ui.slab.View<Act>) {
+    v.text_box("name", words, .Fixed(width), .Hug, font(PT_CONTROL, ui.FACE_REGULAR))
+    v.style(ui.slab.Style { ink_color: .Some(k.muted), pad: insets(CMP_INSET, 0.0, 0.0, 0.0) })
+}
+
+/// The field declared last as part of the page: no box of its own, its words in `color`, on
+/// one centred line.
+fn cmp_plain(color: ui.Color, mut v: ui.slab.View<Act>) {
+    v.style(ui.slab.Style {
+        fill_color: .Some(ui.Color.clear()), ink_color: .Some(color)
+        pad: insets(CMP_INSET, 6.0, 0.0, 6.0)
+    })
+}
+
+/// The quiet key at the Cc row's end that shows the Bcc row (Option-Command-B does the same).
+/// The pointer's alone: Tab walks the fields and goes past it.
+fn cmp_bcc_key(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+    v.button_box("bcc_key", "Bcc", .Hug, .Fixed(CMP_BCC_KEY_H), font_mid(PT_META, ui.FACE_REGULAR), Act.BccToggle)
+    let id = v.last_id()
+    let y = ui.nonneg_f32((CMP_BCC_KEY_H - LH_ROW) / 2.0)
+    v.style(ui.slab.Style {
+        fill_color: .Some(if id == s.hover { k.lift } else { ui.Color.clear() })
+        ink_color: .Some(if id == s.hover { k.text } else { k.faint })
+        radius: R_ROW, pad: insets(8.0, y, 8.0, y)
+    })
+    v.describe(0, "Add Bcc")
+}
+
+/// The address the message goes from, quiet, in the rows' own columns.
+fn cmp_from(s: Shell, k: Look, names: f32, mut v: ui.slab.View<Act>) {
+    let quiet = font(PT_META, ui.FACE_REGULAR)
+    let row = v.aligned("from_row", .Fill, .Fixed(CMP_FROM_H), 0.0, .Center)
+    v.text_box("name", "From", .Fixed(names + CMP_INSET), .Hug, quiet)
+    v.style(ui.slab.Style { ink_color: .Some(k.faint), pad: insets(CMP_INSET, 0.0, 0.0, 0.0) })
+    if from_choices(s) && s.draft.id != "" {
+        let y = ui.nonneg_f32((CMP_FROM_H - LH_ROW) / 2.0)
+        v.button_box("from", "${s.draft.from}  ⌄", .Hug, .Fixed(CMP_FROM_H), font_mid(PT_META, ui.FACE_REGULAR),
+            Act.FromMenu { account: s.draft.account.clone(), draft: true })
+        let id = v.last_id()
+        v.style(ui.slab.Style {
+            fill_color: .Some(if id == s.hover { k.lift } else { ui.Color.clear() })
+            ink_color: .Some(if id == s.hover { k.text } else { k.muted })
+            radius: R_ROW, pad: insets(4.0, y, 4.0, y), focus_for: id
+        })
+        v.describe(0, "Send from ${s.draft.from}")
+    } else {
+        line(mut v, "from", s.draft.from, .Fill, LH_ROW, quiet, k.faint)
+    }
+    v.end(move row)
+}
+
+/// The quoted message's first lines, for the quiet block under the body: three at most, the
+/// empty ones left out.
+fn cmp_quote_lines(s: Shell) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.draft.quote.len() == 0 { return out }
+    let words = first_words(s.draft.quote, 240)
+    let n = words.len()
+    let lo: u64 = 0
+    for i in 0..n + 1 {
+        if i == n || words.byte(i) == '\n' {
+            if out.len() < CMP_QUOTE_LINES {
+                let piece = std.text.trim(words[lo..i])
+                if piece.len() > 0 { out.push(piece) }
+            }
+            lo = i + 1
+        }
+    }
+    out
+}
+
+/// What the reply quotes, a tone back under the body: it goes with the message as it is.
+fn cmp_quote(s: Shell, k: Look, count: u64, mut v: ui.slab.View<Act>) {
+    let rows = cmp_quote_lines(s)
+    let n = std.num.min<u64>(count, rows.len())
+    let box = v.col("quote", .Fill, .Fixed(CMP_QUOTE_AIR + count.to_f32() * LH_ROW), 0.0)
+    v.pad(insets(CMP_INSET, CMP_QUOTE_AIR, 0.0, 0.0))
+    for i in 0..n {
+        let cell = v.col_ix(i, .Fill, .Fixed(LH_ROW), 0.0)
+        line(mut v, "words", rows[i], .Fill, LH_ROW, font(PT_META, ui.FACE_REGULAR), k.faint)
+        v.end(move cell)
+    }
+    v.end(move box)
+}
+
+fn draft_files_h(s: Shell) -> f32 {
+    let rows = if s.vh < 550.0 { 1u64 } else { 2u64 }
+    std.num.min<u64>(s.draft.files.len(), rows).to_f32() * CMP_FILE_H
+}
+
+/// The draft's files in the order they go with the message: a list a row or two tall that
+/// scrolls. With two or more, each row has the pair of keys that move its file one place up
+/// and one down; the row at an end of the list keeps the pair's place, and the key with
+/// nowhere to go stands quiet. A page too narrow for both leaves the sizes out before it cuts
+/// the names.
+fn draw_draft_files(s: Shell, k: Look, width: f32, mut v: ui.slab.View<Act>) {
+    let n = s.draft.files.len()
+    if n == 0 { return }
+    let ordered = n > 1
+    let sized = !ordered || width >= CMP_FILE_ROOMY
+    let list = v.scroll("attachments", .Fill, .Fixed(draft_files_h(s)), 0.0)
+    for i in 0..n {
+        let item = s.draft.files[i]
+        let wrap = v.row_ix(i, .Fill, .Fixed(CMP_FILE_H), 0.0)
+        let row = v.aligned("file", .Fill, .Fill, 8.0, .Center)
+        v.pad(insets(CMP_INSET, 0.0, 0.0, 0.0))
+        symbol(mut v, "clip", "paperclip", 14.0, 12.0, k.muted)
+        line(mut v, "name", item.name, .Fill, LH_ROW, font(PT_META, ui.FACE_MEDIUM), k.text)
+        if sized { line(mut v, "size", fmt_size(item.size), .Hug, LH_ROW, font(PT_META, ui.FACE_REGULAR), k.muted) }
+        if ordered {
+            let place = "${i + 1} of ${n}"
+            let order = v.aligned("order", .Hug, .Fill, 0.0, .Center)
+            cmp_file_key(mut v, s, k, "earlier", "chevron.up", "Move ${item.name} up, ${place}", i > 0,
+                Act.MoveFile { index: i, later: false })
+            cmp_file_key(mut v, s, k, "later", "chevron.down", "Move ${item.name} down, ${place}", i + 1 < n,
+                Act.MoveFile { index: i, later: true })
+            v.end(move order)
+        }
+        let _ = pane_key(mut v, s, k, "remove", "xmark", 11.0, "Remove ${item.name}", Act.RemoveFile { index: i })
+        v.end(move row)
+        v.end(move wrap)
+    }
+    v.end(move list)
+}
+
+/// One of a row's two moving keys: the band's key at a row's size (pane.blood
+/// `pane_key_sized`), with the keys' ring, since the keyboard moves the file whose key it is
+/// on. One with nowhere to go stands quiet and takes no press.
+fn cmp_file_key(mut v: ui.slab.View<Act>, s: Shell, k: Look, key: str, glyph: str, name: str, on: bool, move msg: Act) {
+    if !on {
+        let rest = v.aligned(key, .Fixed(CMP_FILE_KEY), .Fixed(CMP_FILE_KEY), 0.0, .Center)
+        v.decorative()
+        v.spacer("lead", .Fill, .Fixed(1.0))
+        symbol(mut v, "glyph", glyph, 15.0, 12.0, k.faint)
+        v.spacer("trail", .Fill, .Fixed(1.0))
+        v.end(move rest)
+        return
+    }
+    let box = v.stack(key, .Fixed(CMP_FILE_KEY), .Fixed(CMP_FILE_KEY))
+    let held = v.last_id().child("go") == s.press
+    let id = hit(mut v, "go", name, ui.Color.clear(), if held { k.key_press } else { k.key_hover }, s.hover, R_KEY, move msg)
+    let art = v.aligned("art", .Fill, .Fill, 0.0, .Center)
+    v.decorative()
+    v.spacer("lead", .Fill, .Fixed(1.0))
+    symbol(mut v, "glyph", glyph, 15.0, 12.0, if id == s.hover { k.text } else { k.muted })
+    v.spacer("trail", .Fill, .Fixed(1.0))
+    v.end(move art)
+    v.end(move box)
+}
+
+/// The attachments' list (its scroll view), and the key of its row `row` that moves that
+/// row's file down (`later`) or up.
+fn fid_files() -> ui.Id { tray_id().child("compose").child("attachments") }
+fn fid_file_key(row: u64, later: bool) -> ui.Id {
+    fid_files().index(row).child("file").child("order").child(if later { "later" } else { "earlier" }).child("go")
+}
+
+/// Which of the `n` rows' moving keys `id` is: its row twice over, and one more for the key
+/// that moves down.
+fn files_key_slot(n: u64, id: ui.Id) -> Option<u64> {
+    if id.is_none() { return .None }
+    let list = fid_files()
+    for i in 0..n {
+        let order = list.index(i).child("file").child("order")
+        if id == order.child("earlier").child("go") { return .Some(i * 2) }
+        if id == order.child("later").child("go") { return .Some(i * 2 + 1) }
+    }
+    .None
+}
+
+/// The row of the attachment whose moving key has the keys, when one has: Option-Up and
+/// Option-Down move that file, and the arrows walk the rows (keys.blood).
+pub fn files_row(s: Shell) -> Option<u64> {
+    if !s.draft.open || s.typing || s.draft.files.len() < 2 { return .None }
+    let slot = files_key_slot(s.draft.files.len(), s.focus)?
+    .Some(slot / 2)
+}
+
+/// Sees to the row the model asked for (`Draft.file_spot`), before the frame that shows it
+/// (shell.blood `prepare`): the list moves the least that shows the row whole, and the keys
+/// go to its moving key, the one they were on where the row has it. A file an order just
+/// moved takes the keys only when they were on the row it left and the keyboard put them
+/// there: after a pointer's press they stay under the pointer. True when there was a row to
+/// see to, so the window is drawn again.
+pub fn files_follow(mut s: Shell, mut w: ui.slab.Window<Act>) -> bool {
+    let .Some(spot) = s.draft.file_spot else { return false }
+    s.draft.file_spot = .None
+    let n = s.draft.files.len()
+    if !s.draft.open || n < 2 || spot.row >= n { return false }
+    let later = true
+    let keys = !spot.moved
+    if files_key_slot(n, w.eph.focus) is .Some(slot) {
+        later = slot % 2 == 1
+        if spot.moved && !w.eph.pointer_focus && slot / 2 == spot.left { keys = true }
+    }
+    if keys {
+        if spot.row == 0 { later = true } else if spot.row + 1 == n { later = false }
+        s.focus_next = fid_file_key(spot.row, later)
+    }
+    let pane = fid_files()
+    let port = draft_files_h(s)
+    let top = spot.row.to_f32() * CMP_FILE_H
+    let now = w.eph.scroll_at(pane, w.now_ns).x
+    let want = if top < now { top } else if top + CMP_FILE_H > now + port { top + CMP_FILE_H - port } else { now }
+    let most = ui.nonneg_f32(n.to_f32() * CMP_FILE_H - port)
+    if want != now && w.eph.scroll_by(pane, want - now, most, w.now_ns) { w.scroll_moved = true }
+    true
+}
+
+/// What the foot says: what went wrong first, then what is under way, then how the draft stands.
+fn cmp_status(s: Shell) -> str {
+    if s.draft.fault.len() > 0 { return s.draft.fault.clone() }
+    if s.draft.filing { return "Updating files…" }
+    if s.draft.sending { return "Sending…" }
+    if s.draft.busy { return "Opening…" }
+    if s.draft.uploading && !s.draft.dirty { return "Saving on server…" }
+    if keep_remote_choice(s) {
+        let keys = if std.os.macos() { "⌘K" } else { "Ctrl+K" }
+        return "${s.draft.status} · ${keys}"
+    }
+    if s.draft.status == "Changed elsewhere" || s.draft.status == "Sent elsewhere" || s.draft.status == "Deleted elsewhere" { return s.draft.status.clone() }
+    if s.draft.follow_ms > 0 { return rk_status_follow(s) }
+    if s.draft.receipt { return "Read receipt requested" }
+    s.draft.status.clone()
+}
+
+/// The page's foot: the one solid action with its keys, Discard, and the draft's status at
+/// the row's end.
+fn cmp_foot(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+    let foot = v.aligned("foot", .Fill, .Fixed(CMP_SEND_H), 6.0, .Center)
+    v.pad(insets(CMP_INSET, 0.0, 0.0, 0.0))
+    let sending = s.may_send(s.draft.account)
+    let title = if !sending { "Save draft" } else if s.manual_delivery(s.draft.account) { "Queue" } else { "Send" }
+    v.button_box("send", title, .Hug, .Fixed(CMP_SEND_H),
+        font_mid(PT_CONTROL, ui.FACE_SEMIBOLD), if sending { Act.DraftSend } else { Act.DraftSave })
+    let send = v.last_id()
+    let solid = primary_style(k, send == s.hover, R_KEY)
+    v.style(ui.slab.Style { pad: insets(18.0, 7.0, 18.0, 7.0), focus_for: send, ..solid })
+    if s.vw >= 550.0 {
+        keycap(mut v, "command", "⌘", k)
+        keycap(mut v, "return", if sending { "↩" } else { "S" }, k)
+    }
+    let _ = pane_key(mut v, s, k, "attach", "paperclip", 15.0, "Attach file", Act.AttachFile)
+    v.spacer("then", .Fixed(10.0), .Fixed(1.0))
+    let _ = key_button(mut v, "discard", "Discard", CMP_SEND_H, s, Act.DraftDiscard)
+    v.pad(insets(12.0, 7.0, 12.0, 7.0))
+    // A cut line sets its words at its top: 2.5 pt over them puts them on the row's centre.
+    let status = v.col("status", .Fill, .Hug, 0.0)
+    v.pad(insets(12.0, 2.5, 0.0, 0.0))
+    line(mut v, "words", cmp_status(s), .Fill, LH_ROW, font_end(PT_META, ui.FACE_REGULAR),
+        if s.draft.fault.len() > 0 { k.bad } else { k.faint })
+    v.end(move status)
+    v.end(move foot)
+}

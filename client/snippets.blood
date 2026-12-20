@@ -1,0 +1,652 @@
+/// Snippets: saved replies the person puts in while writing. Typing ";" and the start of a
+/// snippet's name offers it by the line being written; Tab puts it in, its fill-ins filled
+/// for the first To recipient, in place of the trigger as one step of the message's undo. The
+/// command menu puts one in too, and Settings lists them: each opens as a card in the menu's
+/// place, its name in the menu's field and what it says in an editor under it.
+///
+/// A snippet reaches a message only by `snip_put_in`: Tab while the offer shows, a press on one
+/// of its rows, or a row of the command menu. Nothing else reads `Prefs.snippets` into a draft.
+/// snippets_text.blood has the rules of the text (the trigger, the matches, the fill-ins) and
+/// snippets_prefs.blood how they are kept in the settings file.
+namespace crypt
+
+/// A saved reply: its name, as typed after ";", and what it says ({first name} and {name} are
+/// the person written to).
+@derive(Clone)
+pub struct Snippet {
+    name: str = ""
+    text: str = ""
+}
+
+/// Every workflow of the feature (`Act.Snippet`). Keys, rows and the command menu send these.
+@derive(Copy, Eq)
+pub enum SnipAct {
+    /// The card for a new snippet; `Edit` the card for the one at `index`.
+    New
+    Edit { index: u64 }
+    /// The card's Remove: the snippet it holds goes.
+    Remove
+    /// Tab in the card: the keys go on (the name, what it says, Remove, Done) or back.
+    Next { back: bool }
+    /// Put the snippet at `index` in the message being written.
+    Insert { index: u64 }
+    /// Tab while the message offers snippets: put the highlighted one in.
+    Take
+    /// The offer's highlight, a row down or up.
+    Move { down: bool }
+    /// Escape while the message offers snippets: the offer is put away for this trigger.
+    Hide
+    /// Command-semicolon in a message: the command menu on the snippets.
+    Menu
+}
+
+/// What the feature keeps between frames: the card's snippet and the message's offer.
+pub struct SnipDesk {
+    /// The snippet the card holds; `None` while it holds a new one. Its name is the menu's
+    /// field (`Palette.query`) and what it says is `editor`.
+    editing: Option<u64> = .None
+    editor: scribe.Editor = scribe.new("")
+    /// The card's editor has the keys. Like the message's, it is no control of the window.
+    in_text: bool = false
+    /// `reduce` asked for the keys on the card's editor; `snip_settle` gives them.
+    want_text: bool = false
+    /// Why the card could not be put away, said beside its keys.
+    warning: str = ""
+    /// A snippet changed: the host keeps the settings file as soon as it sees this
+    /// (host.blood), as it does for a signature.
+    changed: bool = false
+    /// Which of the offer's matches is highlighted.
+    at: u64 = 0
+    /// The byte offset of the ";" whose offer Escape put away.
+    hidden: Option<u64> = .None
+}
+
+/// The words, as the native app has them. The name's hint is the command menu's field's while
+/// it holds a card (palette.blood `pal_head`).
+const SNIP_UNNAMED: str = "Unnamed snippet"
+pub const SNIP_NAME_HINT: str = "Name, as you'd type it after ;"
+const SNIP_TEXT_HINT: str = "What it says. {first name} is the person you're writing to."
+/// The other words the command menu finds a snippet's rows by.
+const SNIP_FIND: str = "canned saved reply template"
+
+/// The offer: a row, the air between two and the line of type in one, the float's width and
+/// the air inside its edge, and from a row's fill to its words.
+const SNIP_ROW_H: f32 = 32.0
+const SNIP_ROW_GAP: f32 = 2.0
+const SNIP_LINE_H: f32 = 17.0
+const SNIP_OFFER_W: f32 = 420.0
+const SNIP_OFFER_PAD: f32 = 6.0
+const SNIP_WORDS_X: f32 = 10.0
+/// The card: from the sheet's edge to its words (the menu's own text edge) and to its keys,
+/// the air over what it says, between that and the keys and under them, a key's height, and
+/// the most lines of what it says that show at once.
+const SNIP_CARD_X: f32 = 20.0
+const SNIP_CARD_KEYS_X: f32 = 8.0
+const SNIP_CARD_TOP: f32 = 12.0
+const SNIP_CARD_GAP: f32 = 12.0
+const SNIP_CARD_FOOT: f32 = 14.0
+const SNIP_CARD_KEY_H: f32 = 30.0
+const SNIP_CARD_LINES: f32 = 8.0
+
+/// A snippet's name as a row says it.
+fn snip_title(it: Snippet) -> str {
+    if snip_blank(it.name) { SNIP_UNNAMED } else { it.name.clone() }
+}
+
+/// The snippets changed: the host keeps them in the settings file.
+fn snip_keep(mut s: Shell) { s.snip.changed = true }
+
+// The message's offer.
+
+/// A row of the offer's press target, as `snippets_offer_draw` declares it.
+fn snip_row_id(n: u64) -> ui.Id {
+    tray_id().child("snip_offer").child("rows").index(n).child("row").child("pick")
+}
+
+/// A press on one of the offer's rows took the keys from the message's editor. The offer
+/// stays up for it: a row that left with the keys would never see the press let go.
+fn snip_row_held(s: Shell) -> bool {
+    for n in 0..SNIP_MATCHES {
+        if s.focus == snip_row_id(n) { return true }
+    }
+    false
+}
+
+/// The trigger the message's caret is at the end of, while an offer may show: the message's
+/// editor has the keys, nothing is selected, no input method is composing, and Escape has not
+/// put this trigger's offer away.
+fn snip_live(s: Shell) -> Option<SnipTrigger> {
+    if !s.draft.open || s.draft.locked() || s.palette.open || s.prefs_open || s.link.open || s.signature.address != "" { return .None }
+    if !s.in_body && !snip_row_held(s) { return .None }
+    if scribe.composing(s.draft.body) { return .None }
+    let sel = s.draft.body.sel
+    if sel.anchor != sel.caret { return .None }
+    let .Some(t) = snip_trigger(s.draft.body.doc.text, sel.caret) else { return .None }
+    if s.snip.hidden is .Some(at) {
+        if at == t.start { return .None }
+    }
+    .Some(t)
+}
+
+/// The snippets the message offers now, as indexes into `Prefs.snippets`; none when it offers
+/// none.
+fn snip_offer(s: Shell) -> Vec<u64> {
+    let none: Vec<u64> = []
+    let .Some(t) = snip_live(s) else { return none }
+    snip_matches(s.prefs.snippets, t.typed)
+}
+
+/// Puts the snippet at `index` in the open message: in place of the trigger when one ends at
+/// the caret, else at the caret (over a selection). Its fill-ins are filled for the first To
+/// recipient, it is one step of the message's undo, the caret stands after it, and the keys
+/// are the message's again.
+fn snip_put_in(mut s: Shell, index: u64) {
+    if !s.draft.open || s.draft.locked() || index >= s.prefs.snippets.len() { return }
+    // Words an input method is still composing are its own: nothing goes in over them.
+    if scribe.composing(s.draft.body) { return }
+    let range = s.draft.body.sel
+    let found = snip_trigger(s.draft.body.doc.text, range.caret)
+    if found is .Some(t) { range.anchor = t.start }
+    let filled = snip_fill(s.prefs.snippets[index].text, snip_recipient_name(s.draft.to.value))
+    // A snippet that says nothing still takes its trigger away.
+    if filled.len() == 0 && found is .None { return }
+    if scribe.replace(mut s.draft.body, range, filled, .Separate, 0) { draft_edited(mut s) }
+    s.focus_next = fid_body()
+}
+
+/// An offer Escape put away stays away only while its trigger is still the one at the caret
+/// of the message being written: the next ";" is offered again.
+fn snip_unhide(mut s: Shell) {
+    let .Some(at) = s.snip.hidden else { return }
+    if s.draft.open {
+        if snip_trigger(s.draft.body.doc.text, s.draft.body.sel.caret) is .Some(t) {
+            if t.start == at { return }
+        }
+    }
+    s.snip.hidden = .None
+}
+
+/// The message's words changed (`draft_edited`): the highlight starts again at the offer's
+/// first row.
+pub fn snippets_typed(mut s: Shell) {
+    s.snip.at = 0
+    snip_unhide(mut s)
+}
+
+/// A key while the message's editor has the keys, before the editor sees it (`host_input`):
+/// Tab, the arrows and Escape are the offer's while it shows. Return stays the editor's. True
+/// when the key was the offer's.
+pub fn snippets_key(mut s: Shell, mut w: ui.slab.Window<Act>, ev: ui.HostEvent) -> bool {
+    if ev.kind != ui.EV_KEY || ev.a <= 0 { return false }
+    let mods = ui.mac_mods(ev.mods)
+    if mods.cmd || mods.opt || mods.ctrl || mods.shift { return false }
+    let key = ui.mac_key(ev.a)
+    if !(key is .Tab || key is .Down || key is .Up || key is .Escape) { return false }
+    let .Some(t) = snip_live(s) else { return false }
+    let rows = snip_matches(s.prefs.snippets, t.typed).len()
+    if rows == 0 { return false }
+    // A key never acts on an offer that is not on screen: its line may be scrolled out of sight.
+    if snip_offer_rect(s, metrics(s), t.start, rows) is .None { return false }
+    let act: SnipAct = if key is .Tab { .Take } else if key is .Escape { .Hide } else { .Move { down: key is .Down } }
+    advance(mut s, mut w, ev.t_ns)
+    ui.slab.dispatch(mut w, mut s, Act.Snippet { act })
+    w.invalidate()
+    true
+}
+
+/// How tall the offer stands with `rows` rows, one at least.
+fn snip_offer_h(rows: u64) -> f32 {
+    let n = std.num.max<u64>(1, rows)
+    n.to_f32() * SNIP_ROW_H + (n - 1).to_f32() * SNIP_ROW_GAP + 2.0 * SNIP_OFFER_PAD
+}
+
+/// Whether two rects share any room.
+fn snip_overlap(a: ui.Rect, b: ui.Rect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+/// Where the offer stands, in window points: under the line the trigger is on, its names on
+/// the trigger's own edge, or over that line where it would reach the page's foot, so Send
+/// stays in sight. `None` while that line is scrolled out of the message's view.
+fn snip_offer_rect(s: Shell, m: Metrics, start: u64, rows: u64) -> Option<ui.Rect> {
+    if !scribe.laid(s.draft.body) { return .None }
+    let view = s.draft.body.view
+    let line_h = s.draft.body.line_h
+    let pos = scribe.to_view(s.draft.body, start)
+    let line = scribe.line_of(s.draft.body, pos, false)
+    let top = view.y + line.to_f32() * line_h - scribe.scroll_px(s.draft.body)
+    if top + line_h <= view.y || top >= view.y + view.h { return .None }
+    let wide = std.num.min<f32>(SNIP_OFFER_W, ui.nonneg_f32(m.tray.w - 16.0))
+    let tall = snip_offer_h(rows)
+    // Its side of the line is chosen for a full offer, so it never changes sides as letters
+    // narrow it.
+    let full = snip_offer_h(std.num.min<u64>(SNIP_MATCHES, s.prefs.snippets.len()))
+    let most = m.tray.x + m.tray.w - 8.0 - wide
+    let want = view.x + scribe.x_of(s.draft.body, line, pos) - SNIP_OFFER_PAD - SNIP_WORDS_X
+    let x = std.num.max<f32>(m.tray.x + 8.0, std.num.min<f32>(want, most))
+    let under = top + line_h + 4.0
+    let over = top - 4.0
+    let foot = m.tray.y + m.tray.h - CMP_FOOT - CMP_SEND_H - CMP_OVER_FOOT
+    let ceiling = m.tray.y + 8.0
+    // The notice is a float too, and two floats never share room: the offer keeps clear of it.
+    let noted = s.notice.on
+    let note = notice_rect(s, m)
+    if under + full <= foot && !(noted && snip_overlap(ui.Rect.new(x, under, wide, full), note)) {
+        return .Some(ui.Rect.new(x, under, wide, tall))
+    }
+    if noted && snip_overlap(ui.Rect.new(x, over - full, wide, full), note) {
+        return .Some(ui.Rect.new(x, std.num.max<f32>(ceiling, note.y - 8.0 - tall), wide, tall))
+    }
+    .Some(ui.Rect.new(x, std.num.max<f32>(ceiling, over - tall), wide, tall))
+}
+
+/// Whether the offer is what the pointer at `(x, y)` is over (shell.blood `body_under`): a
+/// press on it is its row's, never the message's under it.
+pub fn snippets_offer_under(s: Shell, m: Metrics, x: f32, y: f32) -> bool {
+    let .Some(t) = snip_live(s) else { return false }
+    let rows = snip_matches(s.prefs.snippets, t.typed).len()
+    if rows == 0 { return false }
+    if snip_offer_rect(s, m, t.start, rows) is .Some(at) { return at.contains(x, y) }
+    false
+}
+
+/// The offer: a float by the line being written, a row a match, each its name and how it
+/// starts, the highlighted one with the key that puts it in. Declared in the tray's stack
+/// after the page (pane.blood `draw_root`), so it stands over the message.
+pub fn snippets_offer_draw(s: Shell, m: Metrics, k: Look, mut v: ui.slab.View<Act>) {
+    let .Some(t) = snip_live(s) else { return }
+    let found = snip_matches(s.prefs.snippets, t.typed)
+    if found.len() == 0 { return }
+    let .Some(at) = snip_offer_rect(s, m, t.start, found.len()) else { return }
+    let cursor = std.num.min<u64>(s.snip.at, found.len() - 1)
+    let layer = v.col("snip_offer", .Fill, .Hug, 0.0)
+    v.pad(insets(at.x - m.tray.x, at.y - m.tray.y, 0.0, 0.0))
+    let rows = v.col("rows", .Fixed(at.w), .Fixed(at.h), SNIP_ROW_GAP)
+    v.style(float_style(k))
+    v.pad(ui.slab.Insets.all(SNIP_OFFER_PAD))
+    for n in 0..found.len() {
+        let index = found[n]
+        let title = snip_title(s.prefs.snippets[index])
+        let first = snip_first_line(s.prefs.snippets[index].text)
+        // Spoken once: the name, then how it starts.
+        let said = if first == "" { title.clone() } else { "${title}, ${first_words(first, 200)}" }
+        let cell = v.col_ix(n, .Fill, .Fixed(SNIP_ROW_H), 0.0)
+        let box = v.stack("row", .Fill, .Fill)
+        let _ = hit(mut v, "pick", said, if n == cursor { k.sheet_lift } else { ui.Color.clear() }, k.sheet_lift, s.hover,
+            R_KEY, .Snippet { act: SnipAct.Insert { index } })
+        let words = v.aligned("words", .Fill, .Fill, 12.0, .Center)
+        v.decorative()
+        v.pad(insets(SNIP_WORDS_X, 0.0, 8.0, 0.0))
+        line(mut v, "name", first_words(title, 48), .Hug, SNIP_LINE_H, font(PT_ROW, ui.FACE_REGULAR), k.text)
+        line(mut v, "first", first_words(first, 160), .Fill, SNIP_LINE_H, font(PT_ROW, ui.FACE_REGULAR), k.faint)
+        if n == cursor { keycap(mut v, "tab", "Tab", k) }
+        v.end(move words)
+        v.end(move box)
+        v.end(move cell)
+    }
+    v.end(move rows)
+    v.end(move layer)
+}
+
+// The command menu.
+
+/// The command menu's rows while a message is being written: one for each snippet that says
+/// something, to put it in.
+pub fn snippets_insert_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    for i in 0..s.prefs.snippets.len() {
+        if snip_blank(s.prefs.snippets[i].text) { continue }
+        let title = "Insert snippet: ${snip_title(s.prefs.snippets[i])}"
+        pal_offer(mut table, mut hits, query, title, first_words(snip_first_line(s.prefs.snippets[i].text), 60), "",
+            SNIP_FIND, .Snippet { act: SnipAct.Insert { index: i } })
+    }
+}
+
+/// The command menu's rows wherever it opens: a new snippet, and each one's card.
+pub fn snippets_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.prefs.snippets.len() < SNIP_ROWS {
+        pal_offer(mut table, mut hits, query, "New snippet", "", "", SNIP_FIND, .Snippet { act: SnipAct.New })
+    }
+    for i in 0..s.prefs.snippets.len() {
+        let title = "Edit snippet: ${snip_title(s.prefs.snippets[i])}"
+        pal_offer(mut table, mut hits, query, title, first_words(snip_first_line(s.prefs.snippets[i].text), 60), "",
+            SNIP_FIND, .Snippet { act: SnipAct.Edit { index: i } })
+    }
+}
+
+/// Command-semicolon in a message: the command menu with its snippets asked for.
+fn snip_menu(mut s: Shell) {
+    if !s.draft.open || s.draft.locked() { return }
+    red_palette(mut s, .Commands)
+    s.palette.query.set("Insert snippet")
+    palette_refresh(mut s)
+}
+
+// Settings.
+
+/// How tall Settings' Snippets stand (`prf_height`): the heading, a row a snippet, and the
+/// row that makes a new one.
+pub fn snippets_settings_h(s: Shell) -> f32 {
+    let more: u64 = if s.prefs.snippets.len() < SNIP_ROWS { 1 } else { 0 }
+    HEADING_H + (s.prefs.snippets.len() + more).to_f32() * PRF_ACCOUNT_H
+}
+
+/// Settings › Snippets: a row a snippet, its name and how it starts, that opens its card;
+/// then the row that makes a new one.
+pub fn snippets_settings(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+    prf_heading(k, "snippets", "Snippets", mut v)
+    let rows = v.col("snippet_rows", .Fill, .Hug, 0.0)
+    for i in 0..s.prefs.snippets.len() {
+        let title = snip_title(s.prefs.snippets[i])
+        let row = v.col_ix(i, .Fill, .Fixed(PRF_ACCOUNT_H), 0.0)
+        let box = v.stack("snippet", .Fill, .Fill)
+        let edit = hit(mut v, "edit", "Edit snippet: $title", ui.Color.clear(), k.sheet_lift, s.hover, R_SHEET_ROW,
+            .Snippet { act: SnipAct.Edit { index: i } })
+        let words = v.aligned("words", .Fill, .Fill, 10.0, .Center)
+        v.decorative()
+        line(mut v, "name", first_words(title, 48), .Hug, LH_CONTROL, font(PT_CONTROL, ui.FACE_MEDIUM), k.text)
+        line(mut v, "first", first_words(snip_first_line(s.prefs.snippets[i].text), 160), .Fill, LH_CONTROL,
+            font(PT_CONTROL, ui.FACE_REGULAR), k.muted)
+        if edit == s.hover { label(mut v, "change", "Edit", font(PT_META, ui.FACE_MEDIUM), k.muted) }
+        v.end(move words)
+        v.end(move box)
+        v.end(move row)
+    }
+    if s.prefs.snippets.len() < SNIP_ROWS {
+        let row = v.col("new", .Fill, .Fixed(PRF_ACCOUNT_H), 0.0)
+        let box = v.stack("snippet", .Fill, .Fill)
+        let add = hit(mut v, "add", "New snippet", ui.Color.clear(), k.sheet_lift, s.hover, R_SHEET_ROW,
+            .Snippet { act: SnipAct.New })
+        let words = v.aligned("words", .Fill, .Fill, 10.0, .Center)
+        v.decorative()
+        line(mut v, "name", "New snippet", .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR),
+            if add == s.hover { k.text } else { k.muted })
+        v.end(move words)
+        v.end(move box)
+        v.end(move row)
+    }
+    v.end(move rows)
+}
+
+// The card.
+
+/// The card is up: the command menu's sheet holds a snippet.
+pub fn snip_card(s: Shell) -> bool { s.palette.open && s.palette.mode == PaletteMode.Snippet }
+
+/// The card's Remove and Done, as `snippets_card_draw` declares them under the menu's sheet.
+fn fid_snip_remove() -> ui.Id {
+    root_id().child("palette").child("place").child("sheet").child("snippet").child("foot").child("remove")
+}
+fn fid_snip_done() -> ui.Id {
+    root_id().child("palette").child("place").child("sheet").child("snippet").child("foot").child("done")
+}
+
+/// Opens the card on the snippet at `at`, or on a new one. A snippet already written opens
+/// with the keys on what it says, a new one on its name.
+fn snip_card_open(mut s: Shell, at: Option<u64>) {
+    let name = ""
+    let text = ""
+    if at is .Some(i) {
+        if i >= s.prefs.snippets.len() { return }
+        name = s.prefs.snippets[i].name.clone()
+        text = s.prefs.snippets[i].text.clone()
+    } else if s.prefs.snippets.len() >= SNIP_ROWS {
+        return
+    }
+    s.snip.editing = at
+    s.snip.warning = ""
+    scribe.set_text(mut s.snip.editor, text)
+    red_palette(mut s, .Snippet)
+    s.palette.query.set(name)
+    s.snip.want_text = at is .Some(_)
+    if s.snip.want_text { s.focus_next = ui.NO_KEY }
+}
+
+/// Takes the card down. Its editor lets the keys go in `snippets_prepare`; they are the
+/// message's again when one is being written with no sheet over it.
+fn snip_card_away(mut s: Shell) {
+    s.palette.open = false
+    s.snip.editing = .None
+    s.snip.want_text = false
+    s.snip.warning = ""
+    if s.draft.open && !s.prefs_open { s.focus_next = fid_body() } else { red_blur(mut s) }
+}
+
+/// The card is put away (`red_palette_close`: Escape, Done, a press outside it) with what it
+/// holds kept: a snippet with nothing written in it goes, as in the native app. It stays up
+/// when what it says is too long to keep. False when the menu is not the card.
+pub fn snippets_card_close(mut s: Shell) -> bool {
+    if !snip_card(s) { return false }
+    // Words an input method was still composing are kept, as a press elsewhere keeps them.
+    if scribe.composing(s.snip.editor) {
+        let held = s.snip.editor.marked.clone()
+        let _ = scribe.insert(mut s.snip.editor, held, .Separate, 0)
+    }
+    let name = snip_clean_name(s.palette.query.value)
+    let text = snip_clean_text(scribe.text(s.snip.editor))
+    if text.len() > SNIP_TEXT_MAX {
+        s.snip.warning = "Shorten this snippet."
+        return true
+    }
+    let blank = name == "" && snip_blank(text)
+    let changed = false
+    if s.snip.editing is .Some(i) {
+        if i < s.prefs.snippets.len() {
+            if blank {
+                let _ = s.prefs.snippets.remove(i) ?? Snippet {}
+                changed = true
+            } else if s.prefs.snippets[i].name != name || s.prefs.snippets[i].text != text {
+                s.prefs.snippets[i] = Snippet { name, text }
+                changed = true
+            }
+        }
+    } else if !blank && s.prefs.snippets.len() < SNIP_ROWS {
+        s.prefs.snippets.push(Snippet { name, text })
+        changed = true
+    }
+    if changed { snip_keep(mut s) }
+    snip_card_away(mut s)
+    true
+}
+
+/// The card's Remove: the snippet it holds goes, and a new one is never kept.
+fn snip_card_remove(mut s: Shell) {
+    if !snip_card(s) { return }
+    if s.snip.editing is .Some(i) {
+        if i < s.prefs.snippets.len() {
+            let _ = s.prefs.snippets.remove(i) ?? Snippet {}
+            snip_keep(mut s)
+        }
+    }
+    snip_card_away(mut s)
+}
+
+/// Tab's order through the card: the name, what it says, Remove, Done, and round again.
+fn snip_card_next(mut s: Shell, back: bool) {
+    if !snip_card(s) { return }
+    // Keys already asked for count as given: Tab pressed twice goes on twice.
+    let held = if s.focus_next.is_none() { s.focus } else { s.focus_next }
+    let at: u64 = if s.snip.want_text || (s.snip.in_text && s.focus_next.is_none()) { 1 }
+        else if held == fid_palette() { 0 }
+        else if held == fid_snip_remove() { 2 }
+        else if held == fid_snip_done() { 3 }
+        else { 4 }
+    // With the keys nowhere, Tab starts at the name and Shift-Tab at Done.
+    let to = if at == 4 { if back { 3u64 } else { 0u64 } } else if back { (at + 3) % 4 } else { (at + 1) % 4 }
+    s.snip.want_text = to == 1
+    s.blur_next = false
+    s.focus_next = if to == 0 { fid_palette() } else if to == 2 { fid_snip_remove() } else if to == 3 { fid_snip_done() } else { ui.NO_KEY }
+}
+
+/// The card's keys (`draw_keys`), in the command menu's place. False when the menu is not the
+/// card.
+pub fn snippets_card_keys(s: Shell, mut v: ui.slab.View<Act>) -> bool {
+    if !snip_card(s) { return false }
+    v.key(.Escape, bare(), .PaletteClose)
+    // Return in the name goes on to what it says; the editor keeps its own Return.
+    if s.focus == fid_palette() { v.key(.Enter, bare(), .Snippet { act: SnipAct.Next { back: false } }) }
+    v.key(.Tab, bare(), .Snippet { act: SnipAct.Next { back: false } })
+    v.key(.Tab, shifted(), .Snippet { act: SnipAct.Next { back: true } })
+    true
+}
+
+/// Where the card's editor stands, in window points: under the menu's field, on its text
+/// edge. `draw_palette` (palette.blood) stands the menu by the same width, side and top.
+fn snip_card_rect(s: Shell) -> ui.Rect {
+    let width = std.num.min<f32>(PALETTE_W, ui.nonneg_f32(s.vw - 48.0))
+    let side = ui.nonneg_f32((s.vw - width) / 2.0)
+    let top = std.num.max<f32>(BAND + 8.0, s.vh / 2.0 - 199.0)
+    let y = top + PAL_HEAD_H + 1.0 + SNIP_CARD_TOP
+    // Whole lines: as many as the window has room for under the menu's field, two at least.
+    let room = s.vh - 24.0 - y - SNIP_CARD_GAP - SNIP_CARD_KEY_H - SNIP_CARD_FOOT
+    let fit = std.f32.floor(ui.nonneg_f32(room) / LH_BODY)
+    let lines = std.num.max<f32>(2.0, std.num.min<f32>(SNIP_CARD_LINES, fit))
+    ui.Rect.new(side + SNIP_CARD_X, y, ui.nonneg_f32(width - 2.0 * SNIP_CARD_X), lines * LH_BODY)
+}
+
+/// The card, in the command menu's sheet under its field (palette.blood `pal_rows`): what the
+/// snippet says, then Remove, what went wrong, and Done.
+pub fn snippets_card_draw(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+    let at = snip_card_rect(s)
+    let card = v.col("snippet", .Fill, .Hug, 0.0)
+    v.pad(insets(SNIP_CARD_KEYS_X, SNIP_CARD_TOP, SNIP_CARD_KEYS_X, SNIP_CARD_FOOT))
+    let text = v.col("text", .Fill, .Fixed(at.h), 0.0)
+    v.pad(insets(SNIP_CARD_X - SNIP_CARD_KEYS_X, 0.0, 0.0, 0.0))
+    scribe.draw(mut v, s.snip.editor, at.w, k.dark, s.snip.in_text)
+    v.end(move text)
+    v.spacer("gap", .Fill, .Fixed(SNIP_CARD_GAP))
+    let foot = v.aligned("foot", .Fill, .Fixed(SNIP_CARD_KEY_H), 8.0, .Center)
+    v.pad(insets(0.0, 0.0, SNIP_CARD_X - SNIP_CARD_KEYS_X, 0.0))
+    // Remove is quiet words that lift under the pointer, on the text's own edge; Done is a key.
+    v.button_box("remove", "Remove", .Hug, .Fixed(SNIP_CARD_KEY_H), font_mid(PT_CONTROL, ui.FACE_REGULAR),
+        .Snippet { act: SnipAct.Remove })
+    let remove = v.last_id()
+    v.style(ui.slab.Style {
+        fill_color: .Some(if remove == s.hover { k.sheet_lift } else { ui.Color.clear() })
+        ink_color: .Some(if remove == s.hover { k.text } else { k.muted })
+        radius: R_KEY, pad: ui.slab.Insets.xy(SNIP_CARD_X - SNIP_CARD_KEYS_X, 0.0), focus_for: remove
+    })
+    line(mut v, "warning", s.snip.warning, .Fill, LH_CONTROL, font(PT_META, ui.FACE_REGULAR), k.bad)
+    let _ = key_button(mut v, "done", "Done", SNIP_CARD_KEY_H, s, .PaletteClose)
+    v.end(move foot)
+    v.end(move card)
+}
+
+/// The card's editor lets the keys go; what an input method was composing is kept.
+fn snip_text_blur(mut s: Shell, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+    s.snip.in_text = false
+    scribe.blur(mut s.snip.editor, mut sh)
+}
+
+/// The card's editor takes the keys from the window's own controls.
+fn snip_text_focus(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+    s.snip.want_text = false
+    w.input(mut s, ui.slab.Input.Focus { id: ui.Id.none() })
+    s.snip.in_text = true
+    scribe.focus(mut s.snip.editor, mut sh)
+    w.invalidate()
+}
+
+/// Moves the keys `reduce` asked to move: to the card's editor, or to a control of the
+/// window's own (the name, a key), which takes them from the editor.
+fn snip_settle(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+    if s.blur_next || !s.focus_next.is_none() { settle_focus(mut s, mut w, mut sh, true) }
+    if s.snip.want_text {
+        snip_text_focus(mut s, mut w, mut sh)
+    } else if s.snip.in_text && !w.eph.focus.is_none() {
+        snip_text_blur(mut s, mut sh)
+        w.invalidate()
+    }
+}
+
+/// Before each frame (`prepare`): while the card is up its editor stands where the card draws
+/// it, in the message's own type, and the keys are where `reduce` asked. With the card away
+/// the editor lets them go.
+pub fn snippets_prepare(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+    // The caret may have left a trigger with no word changed, or its message may be gone.
+    snip_unhide(mut s)
+    if !snip_card(s) {
+        s.snip.want_text = false
+        if s.snip.in_text || s.snip.editor.focused {
+            snip_text_blur(mut s, mut sh)
+            w.invalidate()
+        }
+        return
+    }
+    let at = snip_card_rect(s)
+    scribe.set_font(mut s.snip.editor, PT_BODY, ui_face(ui.FACE_REGULAR), LH_BODY)
+    scribe.set_placeholder(mut s.snip.editor, SNIP_TEXT_HINT)
+    scribe.layout(mut s.snip.editor, mut sh, at.x, at.y, at.w, at.h)
+    snip_settle(mut s, mut w, mut sh)
+}
+
+/// After every present (`after_present`): the card's editor tells the host's input method
+/// its place again, as the message's does.
+pub fn snippets_present(mut s: Shell, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+    if snip_card(s) && s.snip.in_text { scribe.relayout(mut s.snip.editor, mut sh) }
+}
+
+/// One host event while the card is up, before the window sees it (`host_input`). The editor
+/// is given a press in it (it takes the keys), the drag and release that follow, the wheel,
+/// and every key while it has the keys; what it leaves (Escape, Tab, the name's typing, a
+/// press anywhere else) is the window's. True when the event was the editor's.
+pub fn snippets_input(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell, ev: ui.HostEvent) -> bool needs { ui.WindowHost } {
+    if ev.kind == ui.EV_TICK {
+        // The caret's blink.
+        if s.snip.in_text && scribe.tick(mut s.snip.editor, ev.t_ns) { w.invalidate() }
+        return false
+    }
+    if ev.kind == ui.EV_KEY || ev.kind == ui.EV_TEXT || ev.kind == ui.EV_COMMIT || ev.kind == ui.EV_PREEDIT {
+        // A key that arrives before the keys asked for have moved waits for them.
+        snip_settle(mut s, mut w, mut sh)
+        if !s.snip.in_text { return false }
+    }
+    if ev.kind == ui.EV_DOWN {
+        if !scribe.contains(s.snip.editor, ev) {
+            if s.snip.in_text {
+                snip_text_blur(mut s, mut sh)
+                w.invalidate()
+            }
+            return false
+        }
+        // The person's own press outranks keys the model was about to hand elsewhere.
+        s.focus_next = ui.NO_KEY
+        s.blur_next = false
+        if !s.snip.in_text { snip_text_focus(mut s, mut w, mut sh) }
+    }
+    if scribe.input(mut s.snip.editor, mut sh, ev) {
+        s.snip.warning = ""
+        w.invalidate()
+        return true
+    }
+    // The wheel is the card's: nothing behind it scrolls.
+    ev.kind == ui.EV_SCROLL
+}
+
+/// Every `SnipAct` (`reduce`).
+pub fn snippets_reduce(mut s: Shell, act: SnipAct) {
+    match act {
+        .New => snip_card_open(mut s, .None)
+        .Edit { index } => snip_card_open(mut s, .Some(index))
+        .Remove => snip_card_remove(mut s)
+        .Next { back } => snip_card_next(mut s, back)
+        .Insert { index } => snip_put_in(mut s, index)
+        .Take => {
+            let found = snip_offer(s)
+            if found.len() > 0 {
+                let pick = found[std.num.min<u64>(s.snip.at, found.len() - 1)]
+                snip_put_in(mut s, pick)
+            }
+        }
+        .Move { down } => {
+            let n = snip_offer(s).len()
+            if n > 0 {
+                let at = std.num.min<u64>(s.snip.at, n - 1)
+                s.snip.at = if down { (at + 1) % n } else { (at + n - 1) % n }
+            }
+        }
+        .Hide => {
+            if snip_live(s) is .Some(t) { s.snip.hidden = .Some(t.start) }
+        }
+        .Menu => snip_menu(mut s)
+    }
+}

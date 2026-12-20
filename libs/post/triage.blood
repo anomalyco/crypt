@@ -1,0 +1,154 @@
+namespace post
+
+/// Rewrites like "Sam via Team" name the relay rather than the author.
+priv fn tr_relay(name: str) -> bool {
+    let i = std.text.rfind(name, " via ") ?? return false
+    let group = name[i + 5..name.len()].trim()
+    name[0..i].trim() != "" && group != "" && !group.contains(" ")
+}
+
+/// Read only the sender's own words. Do not turn the question they were
+/// answering, an old forwarded letter or a signature into a new request.
+priv fn tr_own(text: str) -> str {
+    let lines = text.split("\n")
+    let own = ""
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with(">") { continue }
+        if line == "--" || line.starts_with("-----Original Message-----") { break }
+        if line.starts_with("On ") && (line.ends_with("wrote:") ||
+                (i + 1 < lines.len() && lines[i + 1].trim().ends_with("wrote:"))) { break }
+        if line.starts_with("From: ") && (i == 0 || lines[i - 1].trim() == "") {
+            let header = false
+            for j in i + 1..std.num.min<u64>(lines.len(), i + 5) {
+                let next = lines[j].trim()
+                if next.starts_with("Sent: ") || next.starts_with("Date: ") { header = true }
+            }
+            if header { break }
+        }
+        own.push(line)
+        own.push("\n")
+    }
+    lower(own)
+}
+
+priv fn tr_request(words: str, count: u64) -> bool {
+    if count == 0 { return false }
+    if count <= 3 {
+        for word in ["thanks", "thank", "cheers", "love", "best", "regards", "kind",
+                     "warm", "take", "talk", "later", "bye", "xx"] {
+            if words.starts_with(" ${word} ") { return false }
+        }
+    }
+    for phrase in ["can you", "could you", "would you", "will you", "can we", "shall we", "should we",
+                   "do you", "are you", "please", "let me know", "lmk", "any update", "any news",
+                   "send me", "let us know", "get back to me", "your thoughts"] {
+        if words.contains(" ${phrase} ") { return true }
+    }
+    false
+}
+
+/// A question mark at a sentence boundary, not the query string of a URL,
+/// or one of Crypt's direct requests. Match whole words, across soft wraps.
+priv fn tr_asks(text: str) -> bool {
+    let body = tr_own(text)
+    let words = " "
+    let count: u64 = 0
+    let gap = true
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            if gap { count += 1 }
+            words.push_byte(b & 127)
+            gap = false
+            continue
+        }
+        if !gap { words.push(" "); gap = true }
+        if b == '.' || b == '!' || b == '?' || (b == '\n' && i + 1 < body.len() && body.byte(i + 1) == '\n') {
+            let end = i + 1
+            while end < body.len() {
+                let c = body.byte(end)
+                if c != '"' && c != 39 && c != ')' && c != ']' && c != '}' { break }
+                end += 1
+            }
+            if end < body.len() && body.byte(end) > 32 { continue }
+            if b == '?' || tr_request(words, count) { return true }
+            words = " "
+            count = 0
+        }
+    }
+    if !gap { words.push(" ") }
+    tr_request(words, count)
+}
+
+priv fn tr_to_own(to: str, own: Vec<str>) -> bool {
+    for person in people_of(to) {
+        if person.address != "" && own.contains(person.address) { return true }
+    }
+    false
+}
+
+/// Every key is looked up in the same read snapshot, in the order requested.
+/// Prefer a non-draft over a newer draft, just as Reader does. Bound both the
+/// candidate list and the amount of text read from any one message.
+pub fn conversation_triage(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let input = field(args, "keys")
+    if !(input is .List { .. }) || list_len(input) > 200 { fail invalid() }
+    let keys = want_keys(args, "keys")?
+    let own: Vec<str> = []
+    {
+        let st = db.prepare("SELECT lower(trim(address)) FROM accounts WHERE trim(address)!=''
+            UNION SELECT lower(address) FROM sender_addresses")?
+        defer { let _ = try st.close() }
+        while st.step()? { own.push(st.text(0)?) }
+    }
+    let page = detail_page(mut db)?
+    let rows = db.prepare("WITH recent AS MATERIALIZED (
+          SELECT s.account, s.thread FROM slots s
+          JOIN mailboxes b ON b.id=s.mailbox AND b.role='inbox'
+          JOIN accounts a ON a.id=s.account
+          JOIN threads t ON t.account=s.account AND t.id=s.thread
+          JOIN messages n ON n.rid=(SELECT m.rid FROM messages m WHERE m.account=s.account AND m.thread=s.thread
+              AND NOT EXISTS(SELECT 1 FROM placements p WHERE p.rid=m.rid AND p.mailbox=m.account||':drafts')
+              ORDER BY m.date DESC,m.id DESC LIMIT 1)
+          WHERE t.date>=?2 AND t.category='People' AND lower(n.address) NOT IN (
+                SELECT lower(address) FROM accounts WHERE address!='' UNION SELECT lower(address) FROM sender_addresses)
+              AND (a.kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))
+          ORDER BY t.date DESC,s.account,s.thread LIMIT 1500
+        )
+        SELECT k.key,m.rid,m.sender,m.address,m.recipients,substr(m.text,1,16384),
+            EXISTS(SELECT 1 FROM recent r WHERE r.account=m.account AND r.thread=m.thread),
+            EXISTS(SELECT 1 FROM copies c,json_each(c.labels) l WHERE c.rid=m.rid
+                AND l.value IN ('CATEGORY_PROMOTIONS','CATEGORY_SOCIAL','CATEGORY_UPDATES','CATEGORY_FORUMS'))
+        FROM json_each(?1) k LEFT JOIN messages m ON m.rid=(
+            SELECT e.rid FROM messages e WHERE e.account=json_extract(k.value,'$.account') AND e.thread=json_extract(k.value,'$.id')
+            ORDER BY EXISTS(SELECT 1 FROM placements p WHERE p.rid=e.rid AND p.mailbox=e.account||':drafts'),e.date DESC,e.id DESC LIMIT 1)
+        ORDER BY k.key")?
+    defer { let _ = try rows.close() }
+    rows.bind_text(1, std.json.encode(input))?
+    rows.bind_int(2, now_ms.to_i64() - 14 * 86_400_000)?
+    out.obj()
+    out.key("ConversationTriage")
+    out.list()
+    while rows.step()? {
+        if rows.is_null(1)? { fail stale() }
+        let i = rows.u64(0)?
+        let address = lower(rows.text(3)?.trim())
+        let mine = own.contains(address) && !tr_relay(rows.text(2)?)
+        let facts = detail_message_facts(mut db, page, rows.int(1)?)? ?? detail_Facts {}
+        let unsub = facts.list_unsubscribe.trim() != ""
+        let automated = unsub || detail_automated(facts, address) != "" || rows.int(7)? != 0
+        let waiting = !mine && !automated && rows.int(6)? != 0 && tr_to_own(rows.text(4)?, own) && tr_asks(rows.text(5)?)
+        out.obj()
+        out.key("key")
+        out.key_value(keys[i].account, keys[i].id)
+        out.field_bool("last_sender_is_me", mine)
+        out.field_bool("awaiting_my_reply", waiting)
+        out.field_bool("is_automated", automated)
+        out.field_bool("has_unsubscribe", unsub)
+        out.end_obj()
+    }
+    out.end_list()
+    out.end_obj()
+}

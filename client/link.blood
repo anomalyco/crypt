@@ -1,0 +1,553 @@
+/// A pressed link's card (docs/style.md, Detent × Strata): a tier-3 sheet that stands between
+/// a press on a link in a message and anything opening. It says where the link goes in the
+/// card's strongest words, then the whole address, the words the message showed for it when
+/// they say something else, and what is odd about the address, one sentence each. Nothing
+/// here opens anything: the solid key only sends `Act.LinkOpen` (Return does the same), and
+/// the reducer alone decides what that hands to the host. Cancel, Escape and a press outside
+/// the card put it away.
+namespace crypt
+
+/// The card's width where the window has room for it, and from its edge to its words.
+const LNK_W: f32 = 520.0
+const LNK_SIDE: f32 = 22.0
+/// Over the question and under the keys.
+const LNK_TOP: f32 = 20.0
+const LNK_FOOT: f32 = 20.0
+/// The air over each part that follows the question: where it goes, the whole address, the
+/// words it was shown as, the first caution (and between two of them), the keys.
+const LNK_OVER_HOST: f32 = 4.0
+const LNK_OVER_ADDRESS: f32 = 4.0
+const LNK_OVER_SHOWN: f32 = 6.0
+const LNK_OVER_CAUTIONS: f32 = 14.0
+const LNK_BETWEEN: f32 = 6.0
+const LNK_OVER_KEYS: f32 = 18.0
+/// The line where it goes is set on (20 pt type), and a line of the small type under it.
+const LNK_HOST_H: f32 = 26.0
+const LNK_PITCH: f32 = 17.0
+/// The most lines of the address, and the most of it and of the link's own words that is read.
+const LNK_LINES: u64 = 3
+const LNK_ADDRESS_MAX: u64 = 280
+const LNK_WORDS_MAX: u64 = 400
+/// The keys' height, as the composer's Send, and a caution's glyph.
+const LNK_KEY_H: f32 = 34.0
+const LNK_GLYPH: f32 = 16.0
+/// The share of a line's room that words fitted by estimate may fill.
+const LNK_TRUST: f32 = 0.97
+/// How an estimate weighs a face: the regular one, and the medium and heavier ones.
+const LNK_PLAIN: u16 = 0
+const LNK_HEAVY: u16 = paper.INK_BOLD
+
+/// What the card says about the link in hand, fitted to the card's width.
+struct LnkPlan {
+    /// Where it goes, on one line.
+    host: str = ""
+    /// The whole address on the lines it takes; none when it would only say the whole host again.
+    lines: Vec<str> = []
+    /// The words the message showed for it, as the card quotes them; "" when they say nothing more.
+    shown: str = ""
+    cautions: Vec<str> = []
+    /// About how tall the card stands with all of it.
+    height: f32 = 0.0
+}
+
+/// The link's card: a sheet over the frame, declared as a direct child of the root stack.
+pub fn draw_link(s: Shell, mut v: ui.slab.View<Act>) {
+    // One sheet at a time: the command menu has the keys before the card does, and the
+    // renderer sets every word of the overlay layer over every fill on it.
+    if s.palette.open { return }
+    let k = s.look()
+    let m = metrics(s)
+    let width = std.num.min<f32>(LNK_W, ui.nonneg_f32(m.width - 48.0))
+    let side = ui.nonneg_f32((m.width - width) / 2.0)
+    let top = std.num.max<f32>(BAND + 8.0, m.height / 2.0 - 150.0)
+    let inner = ui.nonneg_f32(width - 2.0 * LNK_SIDE)
+    let plan = lnk_plan(s.link, inner)
+    // A window too short for all of it scrolls what the card says: its keys stay in reach.
+    let room = ui.nonneg_f32(m.height - top - 24.0)
+    let tall = plan.height > room
+    let high: ui.slab.Len = if tall { .Fixed(room) } else { .Hug }
+    let layer = sheet_layer(mut v, "link", k)
+    // The whole layer puts the card away. It is no part of the sheet, so the keys draw no ring on it.
+    v.button_box("close", "", .Fill, .Fill, ui.slab.Font.body(), Act.LinkClose)
+    v.style(ui.slab.Style { fill_color: .Some(ui.Color.clear()), ink_color: .Some(ui.Color.clear()) })
+    v.describe(0, "Close")
+    let pos = v.col("pos", .Fill, .Fill, 0.0)
+    v.pad(insets(side, top, side, 0.0))
+    let sheet = v.col("sheet", .Fill, high, 0.0)
+    v.style(sheet_style(k))
+    v.describe_dialog()
+    v.describe(0, if s.link.leave is .Some(_) { "Send an unsubscribe request?" } else { lnk_question(s.link.kind) })
+    if tall {
+        let about = v.scroll("about", .Fill, .Fill, 0.0)
+        v.pad(insets(LNK_SIDE, LNK_TOP, LNK_SIDE, LNK_OVER_CAUTIONS))
+        lnk_about(s, k, plan, inner, mut v)
+        v.end(move about)
+        rule(mut v, "hair", k.hair)
+        v.spacer("over_keys", .Fill, .Fixed(LNK_OVER_CAUTIONS))
+    } else {
+        let about = v.col("about", .Fill, .Hug, 0.0)
+        v.pad(insets(LNK_SIDE, LNK_TOP, LNK_SIDE, 0.0))
+        lnk_about(s, k, plan, inner, mut v)
+        v.end(move about)
+        v.spacer("over_keys", .Fill, .Fixed(LNK_OVER_KEYS))
+    }
+    lnk_keys(s, k, inner, mut v)
+    v.spacer("under_keys", .Fill, .Fixed(LNK_FOOT))
+    v.end(move sheet)
+    v.end(move pos)
+    v.end(move layer)
+}
+
+/// The identities of the card's keys other than its solid one (the layer, then the keys down
+/// to each), so the key bindings can tell when Tab has put the keys on one of them.
+pub fn fid_link_copy() -> ui.Id { root_id().child("link").child("pos").child("sheet").child("keys").child("copy") }
+pub fn fid_link_cancel() -> ui.Id { root_id().child("link").child("pos").child("sheet").child("keys").child("cancel") }
+
+/// What the card asks, by what the link is.
+fn lnk_question(kind: paper.LinkKind) -> str {
+    match kind {
+        .Mail => "Write to this address?"
+        .Tel => "Phone number"
+        _ => "Open this link?"
+    }
+}
+
+/// What the card's solid key does with the link, in its own words.
+fn lnk_action(kind: paper.LinkKind) -> str {
+    match kind {
+        .Mail => "New message"
+        .Tel => "Copy number"
+        _ => "Open link"
+    }
+}
+
+/// Everything the card says, top to bottom on one edge: the question, where the link goes,
+/// the whole address a tone back, the words the message showed for it, and what is odd.
+fn lnk_about(s: Shell, k: Look, plan: LnkPlan, inner: f32, mut v: ui.slab.View<Act>) {
+    let quiet = font(PT_META, ui.FACE_REGULAR)
+    line(mut v, "ask", if s.link.leave is .Some(_) { "Send an unsubscribe request?" } else { lnk_question(s.link.kind) }, .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_SEMIBOLD), k.text)
+    v.spacer("over_host", .Fill, .Fixed(LNK_OVER_HOST))
+    line(mut v, "host", plan.host, .Fill, LNK_HOST_H, font(PT_PALETTE, ui.FACE_SEMIBOLD), k.text)
+    if plan.lines.len() > 0 {
+        let whole = v.col("address", .Fill, .Hug, 0.0)
+        v.pad(insets(0.0, LNK_OVER_ADDRESS, 0.0, 0.0))
+        for i in 0..plan.lines.len() {
+            let cell = v.col_ix(i, .Fill, .Fixed(LNK_PITCH), 0.0)
+            line(mut v, "words", plan.lines[i], .Fill, LNK_PITCH, quiet, k.muted)
+            v.end(move cell)
+        }
+        v.end(move whole)
+    }
+    if plan.shown.len() > 0 {
+        v.spacer("over_shown", .Fill, .Fixed(LNK_OVER_SHOWN))
+        line(mut v, "shown", plan.shown, .Fill, LH_ROW, quiet, k.faint)
+    }
+    if plan.cautions.len() > 0 {
+        // The glyph's colour is the only alarm: no fill, no bar, no box.
+        let odd = v.col("cautions", .Fill, .Hug, LNK_BETWEEN)
+        v.pad(insets(0.0, LNK_OVER_CAUTIONS, 0.0, 0.0))
+        let room = lnk_caution_room(inner)
+        for i in 0..plan.cautions.len() {
+            let row = v.row_ix(i, .Fill, .Hug, LNK_BETWEEN)
+            symbol(mut v, "glyph", "exclamationmark.triangle", LNK_GLYPH, 13.0, k.warn)
+            v.text_box("words", plan.cautions[i], lnk_even(plan.cautions[i], room), .Hug, quiet)
+            ink(mut v, k.text)
+            v.end(move row)
+        }
+        v.end(move odd)
+    }
+}
+
+/// The card's keys, built as the composer's foot is: the one solid action first with the key
+/// that does the same, the way to copy the address (a web or a mail link) with its chord, and
+/// Cancel at the row's end. Where the card is too narrow for all of it the keycaps go first
+/// (the chord's, then the rest), then some of the keys' own air: their words are never cut.
+fn lnk_keys(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
+    let action = if s.link.leave is .Some(_) { "Unsubscribe" } else { lnk_action(s.link.kind) }
+    let copies = !(s.link.kind is .Tel)
+    // What the row takes: the keys with their own air, six points between neighbours, a
+    // little more after the solid key's group.
+    let keys: f32 = if copies { 3.0 } else { 2.0 }
+    let words = lnk_wide(action, PT_CONTROL, true) + lnk_wide("Cancel", PT_CONTROL, true)
+        + if copies { lnk_wide("Copy address", PT_CONTROL, true) } else { 0.0 }
+    let roomy = words + 36.0 + (keys - 1.0) * 24.0
+    let ends = lnk_cap("↩") + lnk_cap("Esc")
+    let caps = roomy + ends + (if copies { 46.0 } else { 24.0 }) <= inner
+    let chord = caps && copies && roomy + ends + lnk_cap("⌘") + lnk_cap("C") + 56.0 <= inner
+    let tight = !caps && roomy + (keys + 1.0) * 6.0 + 2.0 > inner
+    let solid_x: f32 = if tight { 14.0 } else { 18.0 }
+    let key_x: f32 = if tight { 10.0 } else { 12.0 }
+    let y = ui.nonneg_f32((LNK_KEY_H - LH_CONTROL) / 2.0)
+    let row = v.aligned("keys", .Fill, .Fixed(LNK_KEY_H), 6.0, .Center)
+    v.pad(insets(LNK_SIDE, 0.0, LNK_SIDE, 0.0))
+    v.button_box("open", action, .Hug, .Fixed(LNK_KEY_H), font_mid(PT_CONTROL, ui.FACE_SEMIBOLD), Act.LinkOpen)
+    let open = v.last_id()
+    let solid = primary_style(k, open == s.hover, R_KEY)
+    v.style(ui.slab.Style { pad: insets(solid_x, y, solid_x, y), focus_for: open, ..solid })
+    if caps { keycap(mut v, "return", "↩", k) }
+    if copies {
+        if caps {
+            v.spacer("then", .Fixed(10.0), .Fixed(1.0))
+        } else if !tight {
+            v.spacer("then", .Fixed(2.0), .Fixed(1.0))
+        }
+        let _ = key_button(mut v, "copy", "Copy address", LNK_KEY_H, s, Act.LinkCopy)
+        v.pad(insets(key_x, y, key_x, y))
+        if chord {
+            let pair = v.aligned("chord", .Hug, .Fixed(20.0), 4.0, .Center)
+            keycap(mut v, "command", "⌘", k)
+            keycap(mut v, "c", "C", k)
+            v.end(move pair)
+        }
+    }
+    v.spacer("gap", .Fill, .Fixed(1.0))
+    let _ = key_button(mut v, "cancel", "Cancel", LNK_KEY_H, s, Act.LinkClose)
+    v.pad(insets(key_x, y, key_x, y))
+    if caps { keycap(mut v, "esc", "Esc", k) }
+    v.end(move row)
+}
+
+/// About how wide a keycap with `text` on it stands.
+fn lnk_cap(text: str) -> f32 { lnk_wide(cap_title(text), PT_SMALL, true) + 12.0 }
+
+/// What the card says about `link` in a card whose words have `inner` points across.
+fn lnk_plan(link: LinkCard, inner: f32) -> LnkPlan {
+    let room = inner * LNK_TRUST
+    if link.leave is .Some(item) { return list_plan(item, room, inner) }
+    let host = lnk_host(link.host, room)
+    let lines: Vec<str> = []
+    if (link.kind is .Mail) && letter.mailto(link.href) is .Some(mail) {
+        host = middle_fit(mail.to, lnk_wide(mail.to, PT_PALETTE, true), room)
+        if mail.cc != "" { lines.push(lnk_fit("Cc: ${mail.cc}", PT_META, room)) }
+        if mail.bcc != "" { lines.push(lnk_fit("Bcc: ${mail.bcc}", PT_META, room)) }
+        if mail.subject != "" { lines.push(lnk_fit("Subject: ${mail.subject}", PT_META, room)) }
+    } else if host.len() != link.host.len() || !lnk_repeats(link) {
+        let end = lnk_floor(link.href, LNK_ADDRESS_MAX)
+        lines = lnk_lines(link.href[0..end], end < link.href.len(), PT_META, room, LNK_LINES)
+    }
+    let shown = lnk_shown(link, room)
+    let cautions = link_cautions(link.kind, link.flags, link.href)
+    let height = lnk_height(lines.len(), shown.len() > 0, cautions, inner)
+    LnkPlan { host, lines, shown, cautions, height }
+}
+
+/// About how tall the card stands: every part at its own height, a caution on as many lines
+/// as its sentence takes. A little over is fine (the card scrolls a moment early); under would
+/// let a short window cut the keys.
+fn lnk_height(lines: u64, shown: bool, cautions: Vec<str>, inner: f32) -> f32 {
+    let h = LNK_TOP + LH_CONTROL + LNK_OVER_HOST + LNK_HOST_H
+    if lines > 0 { h += LNK_OVER_ADDRESS + lines.to_f32() * LNK_PITCH }
+    if shown { h += LNK_OVER_SHOWN + LH_ROW }
+    if cautions.len() > 0 {
+        h += LNK_OVER_CAUTIONS - LNK_BETWEEN
+        let room = lnk_caution_room(inner)
+        for c in cautions { h += LNK_BETWEEN + lnk_rows(c, room).to_f32() * LNK_PITCH }
+    }
+    h + LNK_OVER_KEYS + LNK_KEY_H + LNK_FOOT
+}
+
+/// Where the link goes, on one line of the card's largest type. A name too long for the line
+/// has its middle left out and never its end: the end of a host is the site itself, and a
+/// start that reads like a known name must not stand in for it. So the site's own name stays
+/// whole (`lnk_site`), then whole parts before it while the end keeps to two thirds of the
+/// line, and the start takes the room that is left. A name whose site alone is too long for
+/// the line keeps its end.
+fn lnk_host(host: str, room: f32) -> str {
+    let n = host.len()
+    if lnk_span(host, 0, n, PT_PALETTE, LNK_HEAVY) <= room { return host.clone() }
+    let free = room - lnk_wide("…", PT_PALETTE, true)
+    let tail = lnk_site(host)
+    if lnk_span(host, tail, n, PT_PALETTE, LNK_HEAVY) > free {
+        tail = lnk_tail(host, PT_PALETTE, LNK_HEAVY, free)
+    } else {
+        let i = tail
+        while i > 0 {
+            i -= 1
+            if host.byte(i) == '.' || host.byte(i) == '@' {
+                if lnk_span(host, i, n, PT_PALETTE, LNK_HEAVY) > room * 0.66 { break }
+                tail = i
+            }
+        }
+    }
+    let left = free - lnk_span(host, tail, n, PT_PALETTE, LNK_HEAVY)
+    let head = lnk_break(host[0..tail], 0, PT_PALETTE, LNK_HEAVY, left, false)
+    // A start of a few letters says nothing: the end stands alone then, without the dot
+    // that parted them.
+    if head < 5 || lnk_span(host, 0, head, PT_PALETTE, LNK_HEAVY) > left { head = 0 }
+    if head == 0 && tail < n && host.byte(tail) == '.' { tail += 1 }
+    let out = std.text.with_capacity(head + 3 + n - tail)
+    out.push(host[0..head])
+    out.push("…")
+    out.push(host[tail..n])
+    out
+}
+
+/// Where the site's own name starts in `host`: at the "@" of an address, else at the dot
+/// before its last two parts, or before three where the last two are a country's short pair
+/// ("co.uk"). 0 when the host is no more than that.
+fn lnk_site(host: str) -> u64 {
+    let n = host.len()
+    let dots: u64 = 0
+    let last = n
+    let i = n
+    while i > 0 {
+        i -= 1
+        let b = host.byte(i)
+        if b == '@' { return i }
+        if b == '.' {
+            dots += 1
+            // A two-letter last part under a part of three letters or fewer is a country's pair.
+            let pair = dots == 2 && n - last == 3 && last - i <= 4
+            if dots == 3 || (dots == 2 && !pair) { return i }
+            if dots == 1 { last = i }
+        }
+    }
+    0
+}
+
+/// The room a caution's sentence has beside its glyph.
+fn lnk_caution_room(inner: f32) -> f32 { std.num.max<f32>(80.0, inner - LNK_GLYPH - LNK_BETWEEN) }
+
+/// How many lines a caution's sentence takes in `room` points, about and never under.
+fn lnk_rows(text: str, room: f32) -> u64 { (lnk_wide(text, PT_META, false) * 1.06 / room).to_u64() + 1 }
+
+/// How wide a caution's sentence is set: the row's whole room on one line, and when it
+/// takes more the least width that keeps that many lines, so they come out even and none
+/// is one stray word. A line can fall short of even by a word at most: the widest word is
+/// the slack each line is given.
+fn lnk_even(text: str, room: f32) -> ui.slab.Len {
+    let rows = lnk_rows(text, room)
+    if rows < 2 { return .Fill }
+    let n = text.len()
+    let widest: f32 = 0.0
+    let from: u64 = 0
+    for i in 0..n + 1 {
+        if i == n || text.byte(i) == ' ' {
+            widest = std.num.max<f32>(widest, lnk_span(text, from, i, PT_META, LNK_PLAIN))
+            from = i + 1
+        }
+    }
+    let even = (lnk_wide(text, PT_META, false) + (rows - 1).to_f32() * widest) / rows.to_f32() * 1.04 + 2.0
+    .Fixed(std.num.min<f32>(room, even))
+}
+
+/// Whether the whole address would only say the host again behind its scheme: a mail link
+/// that is its address and nothing more, a phone link. A web address always shows whole.
+fn lnk_repeats(link: LinkCard) -> bool {
+    if link.kind is .Web { return false }
+    let from = lnk_after_scheme(link.href)
+    lnk_same(link.href, from, link.href.len(), link.host, 0, link.host.len())
+}
+
+/// The link's own words as the card quotes them (Shown as “…”), cut to one line; "" when
+/// they are the address or the host already, or there are none.
+fn lnk_shown(link: LinkCard, room: f32) -> str {
+    let words = lnk_flat(link.label[0..lnk_floor(link.label, LNK_WORDS_MAX)])
+    if words.len() == 0 || lnk_said(words, link) { return "" }
+    let lead = "Shown as “"
+    let free = room - lnk_wide(lead, PT_META, false) - lnk_wide("”", PT_META, false)
+    let out = std.text.with_capacity(words.len() + 24)
+    out.push(lead)
+    out.push(lnk_fit(words, PT_META, free))
+    out.push("”")
+    out
+}
+
+/// Whether the link's words say nothing the card has not said: they are where it goes, or
+/// its address with or without the scheme and a last slash. A phone link's words are its
+/// number however they space it.
+fn lnk_said(words: str, link: LinkCard) -> bool {
+    if link.kind is .Tel { return lnk_same_number(words, link.host) }
+    let a = lnk_after_scheme(words)
+    let b = lnk_before_slash(words, a)
+    if lnk_same(words, a, b, link.host, 0, link.host.len()) { return true }
+    let from = lnk_after_scheme(link.href)
+    lnk_same(words, a, b, link.href, from, lnk_before_slash(link.href, from))
+}
+
+/// Where `text` goes on after a scheme ("https://", "mailto:"); 0 when it starts with none.
+fn lnk_after_scheme(text: str) -> u64 {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n && i < 12 && paper.is_alpha(text.byte(i)) { i += 1 }
+    if i == 0 || i >= n || text.byte(i) != ':' { return 0 }
+    i += 1
+    if i + 1 < n && text.byte(i) == '/' && text.byte(i + 1) == '/' { i += 2 }
+    i
+}
+
+/// The end of `text` without one last slash, never before `from`.
+fn lnk_before_slash(text: str, from: u64) -> u64 {
+    let n = text.len()
+    if n > from && text.byte(n - 1) == '/' { n - 1 } else { n }
+}
+
+/// Whether `a[a0..a1]` and `b[b0..b1]` are the same bytes, whatever the case of their letters.
+fn lnk_same(a: str, a0: u64, a1: u64, b: str, b0: u64, b1: u64) -> bool {
+    if a1 < a0 || b1 < b0 || a1 > a.len() || b1 > b.len() || a1 - a0 != b1 - b0 { return false }
+    for i in 0..a1 - a0 {
+        if paper.lower(a.byte(a0 + i)) != paper.lower(b.byte(b0 + i)) { return false }
+    }
+    true
+}
+
+/// Whether `a` and `b` are one phone number: the same digits and signs in the same order,
+/// whatever spaces, dashes, dots or brackets part them.
+fn lnk_same_number(a: str, b: str) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    while true {
+        while i < a.len() && !lnk_dialled(a.byte(i)) { i += 1 }
+        while j < b.len() && !lnk_dialled(b.byte(j)) { j += 1 }
+        if i >= a.len() || j >= b.len() { break }
+        if a.byte(i) != b.byte(j) { return false }
+        i += 1
+        j += 1
+    }
+    i >= a.len() && j >= b.len()
+}
+
+fn lnk_dialled(b: u8) -> bool { paper.is_digit(b) || b == '+' || b == '*' || b == '#' }
+
+/// `text` on one line: its line breaks, tabs and runs of spaces each one space, none at
+/// its ends.
+fn lnk_flat(text: str) -> str {
+    let n = text.len()
+    let out = std.text.with_capacity(n)
+    let from: u64 = 0
+    for i in 0..n + 1 {
+        if i == n || paper.is_space(text.byte(i)) {
+            if i > from {
+                if out.len() > 0 { out.push(" ") }
+                out.push(text[from..i])
+            }
+            from = i + 1
+        }
+    }
+    out
+}
+
+/// The most of `text` up to `most` bytes that ends between two characters.
+fn lnk_floor(text: str, most: u64) -> u64 {
+    let n = text.len()
+    if n <= most { return n }
+    let end = most
+    while end > 0 && !text.is_char_boundary(end) { end -= 1 }
+    end
+}
+
+/// About how wide `text[from..to]` sets at `pt` points in a face of `weight` (`LNK_PLAIN`, or
+/// `LNK_HEAVY` for the medium and heavier ones). The renderer's own measured tables
+/// (libs/paper), which come out a hair wide: what fits by them fits.
+fn lnk_span(text: str, from: u64, to: u64, pt: f32, weight: u16) -> f32 { paper.advance(text, from, to, pt, weight) }
+
+/// The whole of `text`, `heavy` in the heavier weights.
+fn lnk_wide(text: str, pt: f32, heavy: bool) -> f32 {
+    lnk_span(text, 0, text.len(), pt, if heavy { LNK_HEAVY } else { LNK_PLAIN })
+}
+
+/// The end of the character that starts at `at`: an accent or a joined sign stays with its letter.
+fn lnk_step(text: str, at: u64) -> u64 {
+    let n = text.len()
+    if text.byte(at) < 128 && (at + 1 >= n || text.byte(at + 1) < 128) { return at + 1 }
+    let end = std.text.next_grapheme(text, at)
+    if end <= at { at + 1 } else if end > n { n } else { end }
+}
+
+/// Marks an address reads well broken after.
+fn lnk_breaks_after(b: u8) -> bool {
+    match b {
+        '/' | '?' | '&' | '=' | '#' | ',' | ';' | ':' | '|' | '-' | '_' | '.' | '+' | '@' | ' ' => true
+        _ => false
+    }
+}
+
+/// Where the line of `text` that starts at `from` ends: as much as sets within `room` points
+/// at `pt`, one character at least. `tidy` ends it after a slash or the like when that leaves
+/// the line two thirds full or more.
+fn lnk_break(text: str, from: u64, pt: f32, weight: u16, room: f32, tidy: bool) -> u64 {
+    let n = text.len()
+    let x: f32 = 0.0
+    let i = from
+    let mark = from
+    while i < n {
+        let next = lnk_step(text, i)
+        let w = lnk_span(text, i, next, pt, weight)
+        if x + w > room && i > from { break }
+        x += w
+        if lnk_breaks_after(text.byte(i)) { mark = next }
+        i = next
+    }
+    if i >= n { return n }
+    if tidy && (mark - from) * 3 >= (i - from) * 2 { return mark }
+    i
+}
+
+/// Where the end of `text` that sets within `room` points starts, one character at least.
+fn lnk_tail(text: str, pt: f32, weight: u16, room: f32) -> u64 {
+    let n = text.len()
+    let x: f32 = 0.0
+    let at = n
+    while at > 0 {
+        let prev = at - 1
+        while prev > 0 && !text.is_char_boundary(prev) { prev -= 1 }
+        let w = lnk_span(text, prev, at, pt, weight)
+        if x + w > room && at < n { break }
+        x += w
+        at = prev
+    }
+    at
+}
+
+/// `text` with its end left out to fit `room` points on one line, "…" in its place; whole
+/// when it fits.
+fn lnk_fit(text: str, pt: f32, room: f32) -> str {
+    if lnk_wide(text, pt, false) <= room { return text.clone() }
+    let end = lnk_break(text, 0, pt, LNK_PLAIN, room - lnk_wide("…", pt, false), false)
+    // At the end of a word, when that keeps two thirds of what fits.
+    let space = end
+    while space > 0 && text.byte(space - 1) != ' ' { space -= 1 }
+    if space * 3 >= end * 2 { end = space }
+    let out = std.text.with_capacity(end + 3)
+    out.push(std.text.trim(text[0..end]))
+    out.push("…")
+    out
+}
+
+/// `text` on at most `most` lines of `room` points, broken where an address reads best. When
+/// not all of it shows (`more` of it was left out before, or the lines ran out), the last
+/// line ends with "…".
+fn lnk_lines(text: str, more: bool, pt: f32, room: f32, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let dots = lnk_wide("…", pt, false)
+    let at: u64 = 0
+    while at < n && out.len() < most {
+        let end = lnk_break(text, at, pt, LNK_PLAIN, room, true)
+        let rest = end >= n
+        if rest && !more {
+            out.push(text[at..n].clone())
+            at = n
+        } else if rest && lnk_span(text, at, n, pt, LNK_PLAIN) + dots <= room {
+            out.push(lnk_cut(text, at, n))
+            at = n
+        } else if out.len() + 1 == most {
+            out.push(lnk_cut(text, at, lnk_break(text, at, pt, LNK_PLAIN, room - dots, false)))
+            at = n
+        } else {
+            // A line whose "…" would not fit beside its end gives that end to the next line.
+            let stop = if rest { lnk_break(text, at, pt, LNK_PLAIN, room - dots, true) } else { end }
+            out.push(text[at..stop].clone())
+            at = stop
+        }
+    }
+    out
+}
+
+/// `text[from..to]` and the "…" that says there is more.
+fn lnk_cut(text: str, from: u64, to: u64) -> str {
+    let out = std.text.with_capacity(to - from + 3)
+    out.push(text[from..to])
+    out.push("…")
+    out
+}

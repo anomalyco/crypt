@@ -1,9 +1,7 @@
 name: CI
 on:
-  # Release calls this exact suite for each dev-branch release candidate.
   push:
-    branches-ignore: [dev]
-    tags: ['**']
+    branches-ignore: [dev, production]
   pull_request:
   workflow_call:
     inputs:
@@ -15,81 +13,248 @@ on:
         description: Run release checks without restoring shared caches
         type: boolean
         default: false
+      skip-platform-links:
+        description: Skip duplicate 5-platform link jobs when invoked from release.yml
+        type: boolean
+        default: false
+
 permissions:
   contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.release-channel }}
   cancel-in-progress: true
+
 env:
-  CARGO_INCREMENTAL: "0"
-  CARGO_PROFILE_DEV_DEBUG: "0"
+  LLVM_VERSION: "21.1.8"
+  LLVM_WIN64_ARCHIVE: "clang+llvm-21.1.8-x86_64-pc-windows-msvc.tar.xz"
+  LLVM_WIN64_SHA256: "749d22f565fcd5718dbed06512572d0e5353b502c03fe1f7f17ee8b8aca21a47"
+
 defaults:
   run:
     shell: bash
+
 jobs:
   native:
     # Keep the check name `native (macos-15)` to match the dev branch required status check.
-    name: native (${{ matrix.name }})
+    name: native (macos-15)
+    runs-on: macos-26
+    timeout-minutes: 45
+    outputs:
+      sha_linux_arm64: ${{ steps.emit.outputs.sha_linux_arm64 }}
+      sha_linux_x64: ${{ steps.emit.outputs.sha_linux_x64 }}
+      sha_win_x64: ${{ steps.emit.outputs.sha_win_x64 }}
+      sha_web: ${{ steps.emit.outputs.sha_web }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check changelog frontmatter and shell syntax
+        run: |
+          ver="$(tr -d '[:space:]' < VERSION)"
+          [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ -f "changelog/$ver.md" ]]
+          bash -c '. .github/release/lib.sh; release_notes HEAD "'"$ver"'" >/dev/null'
+          sh -n scripts/b scripts/build scripts/bundle-mac scripts/bundle-linux
+          bash -n scripts/install-toolchain.sh scripts/ci-link-mac-x64.sh scripts/ci-link-linux.sh \
+            scripts/package-linux-ci.sh scripts/release-check-blood.sh .github/release/*.sh
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+          no-cache: true
+
+      - name: Typecheck and build browser web UI
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun run build
+          test -s dist/index.html
+          ! grep -rnE 'innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function' src/ dist/assets/*.js
+
+      - name: Install pinned Blood toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/install-toolchain.sh
+
+      - name: Blood type and ownership check
+        run: ./scripts/b --all-errors check
+
+      - name: Build macOS arm64, cross-link macOS x64, and emit cross-platform IR
+        id: emit
+        if: ${{ !inputs.skip-platform-links }}
+        env:
+          CRYPT_RELEASE_VERSION: "0.2.0-ci"
+          CRYPT_BUILD_NUMBER: "${{ github.run_number }}"
+        run: |
+          ./scripts/build --release
+          strip -x out/blood-crypt
+          t="$(mktemp -d)"
+          got="$(env -i HOME="$t" PATH=/usr/bin:/bin ./out/blood-crypt --version)"
+          [[ "$got" == "Crypt 0.2.0-ci (${GITHUB_RUN_NUMBER})" ]]
+          [[ -z "$(ls -A "$t")" ]]
+          rm -rf "$t"
+
+          CRYPT_VERSION=0.2.0-ci CRYPT_BUILD="${GITHUB_RUN_NUMBER}" ./scripts/bundle-mac
+          bash scripts/release-check-blood.sh out/Crypt.app
+
+          mkdir -p "$RUNNER_TEMP/emit"
+          ./scripts/b --all-errors build crypt.main --release --target x86_64-apple-darwin --emit-ir -o "$RUNNER_TEMP/ir-mac-x64"
+          bash scripts/ci-link-mac-x64.sh "$RUNNER_TEMP/ir-mac-x64" "$RUNNER_TEMP/inbox-mac-x64"
+          CRYPT_BIN="$RUNNER_TEMP/inbox-mac-x64" CRYPT_VERSION=0.2.0-ci CRYPT_BUILD="${GITHUB_RUN_NUMBER}" ./scripts/bundle-mac
+          [[ "$(lipo -archs out/Crypt.app/Contents/MacOS/inbox)" == "x86_64" ]]
+
+          for spec in \
+            "linux_arm64|aarch64-unknown-linux-gnu" \
+            "linux_x64|x86_64-unknown-linux-gnu" \
+            "win_x64|x86_64-pc-windows-msvc"; do
+            IFS='|' read -r key triple <<< "$spec"
+            ./scripts/b --all-errors build crypt.main --release --target "$triple" --emit-ir -o "$RUNNER_TEMP/ir-$key"
+            COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/emit/ir-$key.tar.gz" -C "$RUNNER_TEMP/ir-$key" .
+            echo "sha_$key=$(shasum -a 256 "$RUNNER_TEMP/emit/ir-$key.tar.gz" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          done
+          COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/emit/web-dist.tar.gz" -C web/dist .
+          echo "sha_web=$(shasum -a 256 "$RUNNER_TEMP/emit/web-dist.tar.gz" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+
+      - if: ${{ !inputs.skip-platform-links }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ci-ir-bundles
+          path: ${{ runner.temp }}/emit/
+          retention-days: 1
+          if-no-files-found: error
+
+  linux:
+    if: ${{ !inputs.skip-platform-links }}
+    needs: native
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {name: macos-15, os: blacksmith-6vcpu-macos-15}
-          - {name: windows-2025, os: windows-2025}
-          - {name: ubuntu-24.04, os: ubuntu-24.04}
+          - { os: ubuntu-24.04, arch: x64, key: linux_x64 }
+          - { os: ubuntu-24.04-arm, arch: arm64, key: linux_arm64 }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
-      - uses: &checkout actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          fetch-depth: 2
-      - uses: ./.github/actions/toolchain
-        with: {cache: '${{ !inputs.skip-cache }}'}
-      - name: Check
-        run: cargo check --locked --workspace --all-targets --config 'profile.dev.package."*".opt-level=0'
-      - name: Clippy
-        run: cargo clippy --locked --workspace --all-targets --config 'profile.dev.package."*".opt-level=0'
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-      - name: Tests
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ci-ir-bundles
+          path: ${{ runner.temp }}/emit
+      - name: Install build dependencies
         run: |
-          prefix=()
-          if [[ "$RUNNER_OS" == Linux ]]; then prefix=(dbus-run-session -- xvfb-run -a); fi
-          "${prefix[@]}" cargo test --locked --workspace --config 'profile.dev.package."*".opt-level=0'
-      - name: Check migration on a disposable previous-revision profile
-        if: runner.os == 'macOS'
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-20 lld-20 pkg-config curl unzip squashfs-tools desktop-file-utils \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev \
+            libsqlite3-dev libssl-dev || \
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 pkg-config curl unzip squashfs-tools desktop-file-utils \
+            libwayland-dev libxkbcommon-dev libxcb1-dev libxcb-randr0-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev libdbus-1-dev \
+            libsqlite3-dev libssl-dev
+      - name: Link and package Linux ${{ matrix.arch }}
+        env:
+          KEY: ${{ matrix.key }}
+          ARCH: ${{ matrix.arch }}
+          EXPECTED_SHA: ${{ needs.native.outputs[format('sha_{0}', matrix.key)] }}
+          EXPECTED_WEB_SHA: ${{ needs.native.outputs.sha_web }}
+          CRYPT_RELEASE_VERSION: "0.2.0-dev-${{ github.run_number }}"
+          CRYPT_BUILD_NUMBER: "${{ github.run_number }}"
         run: |
-          export CARGO_TARGET_DIR="$PWD/target"
-          previous="$RUNNER_TEMP/previous"
-          # The previous revision builds into a target directory of its own. Cargo names a
-          # workspace crate's output by its path inside the workspace, so in one shared directory
-          # the old revision's crates pass for this one's and the new build links against them.
-          previous_target="$RUNNER_TEMP/previous-target"
-          git worktree add --detach "$previous" "$(git rev-parse --verify HEAD^ || git rev-parse HEAD)"
-          profile="$RUNNER_TEMP/migration-fixture"
-          CARGO_TARGET_DIR="$previous_target" cargo run --locked --manifest-path "$previous/Cargo.toml" -p inboxctl \
-            --config 'profile.dev.package."*".opt-level=0' -- --profile "$profile" --fixture directory
-          # Opening a previously used fixture creates lazy tables that a just-created profile
-          # lacks. Do that with the old binary, before asking the new one to migrate its copy.
-          "$previous_target/debug/inboxctl" --profile "$profile" --fixture directory
-          cargo build --locked -p inboxctl --config 'profile.dev.package."*".opt-level=0'
-          PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH" bash scripts/check-migration.sh "$profile" "$CARGO_TARGET_DIR/debug/inboxctl"
-      - name: Two-server suite (also run its ignored scenarios when merged)
-        if: runner.os == 'macOS'
-        run: |
-          cargo metadata --locked --no-deps --format-version 1 > "$RUNNER_TEMP/workspace.json"
-          if jq -e '.packages[] | select(.name == "inbox-server") | .targets[] |
-              select(.name == "mesh" and (.kind | index("test")))' "$RUNNER_TEMP/workspace.json" >/dev/null; then
-            cargo test --locked -p inbox-server --test mesh --config 'profile.dev.package."*".opt-level=0' -- --ignored
-          fi
-  wasm:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
+          printf '%s  %s\n' "$EXPECTED_SHA" "$RUNNER_TEMP/emit/ir-$KEY.tar.gz" | sha256sum -c -
+          printf '%s  %s\n' "$EXPECTED_WEB_SHA" "$RUNNER_TEMP/emit/web-dist.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/ir" "$RUNNER_TEMP/web" "$RUNNER_TEMP/wgpu" "$RUNNER_TEMP/dist"
+          tar -xzf "$RUNNER_TEMP/emit/ir-$KEY.tar.gz" -C "$RUNNER_TEMP/ir"
+          tar -xzf "$RUNNER_TEMP/emit/web-dist.tar.gz" -C "$RUNNER_TEMP/web"
+          bash scripts/ci-link-linux.sh "$RUNNER_TEMP/ir" "$RUNNER_TEMP/inbox" "$RUNNER_TEMP/wgpu"
+          bash scripts/package-linux-ci.sh "$RUNNER_TEMP/inbox" "$RUNNER_TEMP/wgpu" "$RUNNER_TEMP/web" "$RUNNER_TEMP/dist" "$ARCH"
+
+  windows:
+    if: ${{ !inputs.skip-platform-links }}
+    needs: native
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
     steps:
-      - uses: *checkout
-        with: {persist-credentials: false}
-      - run: rustup target add wasm32-unknown-unknown
-      - if: ${{ !inputs.skip-cache }}
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with: {shared-key: wasm}
-      - run: cargo check --locked -p inbox-web --target wasm32-unknown-unknown --config 'profile.dev.package."*".opt-level=0'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ci-ir-bundles
+          path: ${{ runner.temp }}/emit
+      - name: Locate MSVC & Windows 11 SDK
+        run: |
+          $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          foreach ($p in ($env:PATH -split ';')) { if ($p) { $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append } }
+          foreach ($v in @("INCLUDE","LIB","LIBPATH","WindowsSdkDir","WindowsSDKVersion","VCToolsInstallDir")) {
+            $val = [Environment]::GetEnvironmentVariable($v)
+            if (-not [string]::IsNullOrWhiteSpace($val)) { "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append }
+          }
+      - name: Provision LLVM ${{ env.LLVM_VERSION }}
+        run: |
+          $llvmRoot = Join-Path $env:RUNNER_TEMP "llvm-$($env:LLVM_VERSION)"
+          New-Item -ItemType Directory -Force -Path $llvmRoot | Out-Null
+          $archive = Join-Path $env:RUNNER_TEMP $env:LLVM_WIN64_ARCHIVE
+          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$($env:LLVM_VERSION)/$($env:LLVM_WIN64_ARCHIVE)"
+          curl.exe --proto '=https' -fsSL --retry 3 --retry-delay 5 -o $archive $url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM" }
+          $got = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($got -ne $env:LLVM_WIN64_SHA256) { throw "LLVM SHA-256 mismatch: $got" }
+          tar.exe -xf $archive --strip-components=1 -C $llvmRoot
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract LLVM" }
+          Remove-Item -LiteralPath $archive -Force
+          (Join-Path $llvmRoot 'bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Link and package Windows x64
+        env:
+          EXPECTED_SHA: ${{ needs.native.outputs.sha_win_x64 }}
+          EXPECTED_WEB_SHA: ${{ needs.native.outputs.sha_web }}
+          CRYPT_RELEASE_VERSION: "0.2.0-dev-${{ github.run_number }}"
+          CRYPT_BUILD_NUMBER: "${{ github.run_number }}"
+        run: |
+          $irTar = Join-Path $env:RUNNER_TEMP 'emit\ir-win_x64.tar.gz'
+          $webTar = Join-Path $env:RUNNER_TEMP 'emit\web-dist.tar.gz'
+          if ((Get-FileHash -LiteralPath $irTar -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:EXPECTED_SHA) { throw 'win IR SHA mismatch' }
+          if ((Get-FileHash -LiteralPath $webTar -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:EXPECTED_WEB_SHA) { throw 'web SHA mismatch' }
+          $irDir = Join-Path $env:RUNNER_TEMP 'ir'
+          $webDir = Join-Path $env:RUNNER_TEMP 'web'
+          $binDir = Join-Path $env:RUNNER_TEMP 'bin'
+          $distDir = Join-Path $env:RUNNER_TEMP 'dist'
+          New-Item -ItemType Directory -Force -Path $irDir, $webDir, $binDir, $distDir | Out-Null
+          tar.exe -xzf $irTar -C $irDir
+          tar.exe -xzf $webTar -C $webDir
+          ./scripts/ci-link-win.ps1 -IrDir $irDir -OutDir $binDir
+          ./scripts/package-win-ci.ps1 -BinDir $binDir -WebDir $webDir -OutDir $distDir
+
+  site:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+          no-cache: true
+      - name: Build site and verify Cloudflare Workers asset limit
+        working-directory: site
+        run: |
+          bun install --frozen-lockfile
+          VITE_SITE_URL="https://anoma.ly/crypt" bun run build
+          for f in index.html whats-new/index.html privacy/index.html terms/index.html index.md; do
+            test -s "dist/crypt/$f"
+          done
+          big="$(find dist -type f -size +25M)"
+          [[ -z "$big" ]] || { echo "Assets over 25 MiB: $big" >&2; exit 1; }

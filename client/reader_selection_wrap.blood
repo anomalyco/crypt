@@ -1,0 +1,574 @@
+/// Where a wrapped paragraph's lines start (reader_selection.blood): once by layout's own
+/// greedy word and space rule (`ui.HostText.wrap`, `ct == false`) so the reader can check that
+/// its measurements agree with the laid box, and once as CoreText's framesetter breaks the
+/// same UTF-8 bytes in that width (`ct == true`, or 0 when a break depends on shaping or a
+/// boundary this table leaves uncertain).
+namespace crypt
+
+/// Pushes each wrapped line's first byte offset in `text` into `starts` (cleared first; the
+/// first line starts at 0) and returns the line count (`starts.len()`), or 0 with `starts`
+/// cleared in `ct` mode when the break positions cannot be told.
+pub fn rs_wrap(sh: ui.WindowShell, text: [u8], size_pt: f32, sc: f32, face: u8, width: f32, ct: bool, mut starts: Vec<u32>) -> u64 needs { ui.WindowHost } {
+    let lim = ui.nonneg_f32(width)
+    if ct && !(lim > 0.0) {
+        starts.clear()
+        return 0u64
+    }
+    let n = text.len
+    let sp_ix = n
+    for i in 0u64..n {
+        if text[i] == 32u8 && sp_ix == n { sp_ix = i }
+    }
+    let space_w = if sp_ix < n {
+        rsw_measure(sh, text, sp_ix, sp_ix + 1u64, size_pt, sc, face)
+    } else {
+        7.8 * sc
+    }
+    if ct {
+        rsw_ct(sh, text, size_pt, sc, face, lim, space_w, mut starts)
+    } else {
+        rsw_layout(sh, text, size_pt, sc, face, lim, space_w, mut starts)
+    }
+}
+
+/// Width in points of `text[lo..hi]`, mirroring `ui.HostText`'s span measurement (`7.8 * sc`
+/// per UTF-8 lead byte when the host has no positive answer).
+fn rsw_measure(sh: ui.WindowShell, text: [u8], lo: u64, hi: u64, size_pt: f32, sc: f32, face: u8) -> f32 needs { ui.WindowHost } {
+    let n = text.len
+    let a = if lo <= n { lo } else { n }
+    let b = if hi <= n { hi } else { n }
+    if b <= a || !(sc > 0.0) { return 0.0 }
+    let got = sh.measure_bytes(text[a..b], size_pt, ui_face(face), text[0..0])
+    if got > 0.0 { return got }
+    let scalars: u64 = 0u64
+    for i in a..b {
+        if ui.utf8_is_lead(text[i]) { scalars = scalars + 1u64 }
+    }
+    7.8 * sc * scalars.to_f32()
+}
+
+// ---- Layout's lines (`ct == false`) ----
+
+/// `host_break_spaces` with line-start recording for `spaces` bytes starting at `sp0`.
+fn rsw_break_spaces(
+    spaces: u64,
+    sp0: u64,
+    space_w: f32,
+    lim: f32,
+    tail_w: f32,
+    mut cur_w: f32,
+    mut lines: u64,
+    mut starts: Vec<u32>,
+) {
+    if spaces == 0u64 { return }
+    let gap = space_w * spaces.to_f32()
+    if !(cur_w + gap + tail_w > lim) {
+        cur_w = cur_w + gap
+        return
+    }
+    if !(lim > 0.0) {
+        if cur_w > 0.0 {
+            lines = lines + 1u64
+            starts.push((sp0 + spaces).to_u32())
+            cur_w = 0.0
+        }
+        return
+    }
+    let rem = spaces
+    while rem > 0u64 {
+        let fit_sp = if space_w > 0.0 {
+            let room = ui.nonneg_f32(lim - cur_w)
+            if room >= space_w * rem.to_f32() { rem } else { (room / space_w).to_u64() }
+        } else { rem }
+        if fit_sp > 0u64 {
+            cur_w = cur_w + space_w * (fit_sp - 1u64).to_f32()
+            rem = rem - fit_sp
+        } else {
+            rem = rem - 1u64
+        }
+        lines = lines + 1u64
+        starts.push((sp0 + (spaces - rem)).to_u32())
+        cur_w = 0.0
+        if rem == 0u64 || !(space_w * rem.to_f32() + tail_w > lim) { break }
+    }
+    cur_w = space_w * rem.to_f32()
+}
+
+/// `host_place_word` with line-start recording for `text[w0..w1]`.
+fn rsw_place_word(
+    sh: ui.WindowShell,
+    text: [u8],
+    size_pt: f32,
+    sc: f32,
+    face: u8,
+    w0: u64,
+    w1: u64,
+    lim: f32,
+    space_w: f32,
+    mut spaces: u64,
+    mut cur_w: f32,
+    mut lines: u64,
+    mut starts: Vec<u32>,
+) needs { ui.WindowHost } {
+    if w1 <= w0 { return }
+    let ww = rsw_measure(sh, text, w0, w1, size_pt, sc, face)
+    rsw_break_spaces(spaces, w0 - spaces, space_w, lim, ww, mut cur_w, mut lines, mut starts)
+    spaces = 0u64
+    if cur_w > 0.0 {
+        cur_w = cur_w + ww
+        return
+    }
+    if !(lim > 0.0) || ww <= lim {
+        cur_w = ww
+        return
+    }
+    let seg0 = w0
+    let i = w0
+    let prev_w: f32 = 0.0
+    while i < w1 {
+        let next_i = ui.next_utf8_cluster(text, i, w1)
+        let seg_w = rsw_measure(sh, text, seg0, next_i, size_pt, sc, face)
+        if seg_w > lim && i > seg0 {
+            lines = lines + 1u64
+            starts.push(i.to_u32())
+            seg0 = i
+            prev_w = rsw_measure(sh, text, seg0, next_i, size_pt, sc, face)
+        } else {
+            prev_w = seg_w
+        }
+        i = next_i
+    }
+    cur_w = prev_w
+}
+
+/// `ui.HostText.wrap` over `text`, recording each line's start byte in `starts`.
+fn rsw_layout(
+    sh: ui.WindowShell,
+    text: [u8],
+    size_pt: f32,
+    sc: f32,
+    face: u8,
+    lim: f32,
+    space_w: f32,
+    mut starts: Vec<u32>,
+) -> u64 needs { ui.WindowHost } {
+    let n = text.len
+    starts.clear()
+    starts.push(0u32)
+    let spaces: u64 = 0u64
+    let cur_w: f32 = 0.0
+    let lines: u64 = 1u64
+    let w0: u64 = 0u64
+    for i in 0u64..n {
+        let b = text[i]
+        if b == 32u8 {
+            rsw_place_word(sh, text, size_pt, sc, face, w0, i, lim, space_w, mut spaces, mut cur_w, mut lines, mut starts)
+            spaces = spaces + 1u64
+            w0 = i + 1u64
+        } else if b == 10u8 {
+            rsw_place_word(sh, text, size_pt, sc, face, w0, i, lim, space_w, mut spaces, mut cur_w, mut lines, mut starts)
+            rsw_break_spaces(spaces, i - spaces, space_w, lim, 0.0, mut cur_w, mut lines, mut starts)
+            spaces = 0u64
+            lines = lines + 1u64
+            starts.push((i + 1u64).to_u32())
+            cur_w = 0.0
+            w0 = i + 1u64
+        }
+    }
+    rsw_place_word(sh, text, size_pt, sc, face, w0, n, lim, space_w, mut spaces, mut cur_w, mut lines, mut starts)
+    rsw_break_spaces(spaces, n - spaces, space_w, lim, 0.0, mut cur_w, mut lines, mut starts)
+    lines
+}
+
+// ---- CoreText's lines (`ct == true`) ----
+
+/// Whether `c` is a letter in the Latin, Greek or Cyrillic ranges modeled for word edges.
+fn rsw_is_letter(c: u32) -> bool {
+    (c >= 65u32 && c <= 90u32)
+        || (c >= 97u32 && c <= 122u32)
+        || (c >= 192u32 && c <= 591u32 && c != 215u32 && c != 247u32)
+        || (c >= 880u32 && c <= 1023u32 && c != 894u32)
+        || (c >= 1024u32 && c <= 1327u32)
+}
+
+/// Whether `c` is an ASCII digit.
+fn rsw_is_digit(c: u32) -> bool {
+    c >= 48u32 && c <= 57u32
+}
+
+/// Whether `c` is a letter or an ASCII digit.
+fn rsw_is_alnum(c: u32) -> bool {
+    rsw_is_letter(c) || rsw_is_digit(c)
+}
+
+/// Whether `c` is `alnum` or one of `# & * < = > @ ^ _ ~` or backtick.
+fn rsw_is_wordy(c: u32) -> bool {
+    rsw_is_alnum(c)
+        || c == 35u32 || c == 38u32 || c == 42u32
+        || c == 60u32 || c == 61u32 || c == 62u32 || c == 64u32
+        || c == 94u32 || c == 95u32 || c == 96u32 || c == 126u32
+}
+
+/// Whether `c` is one of `$ + %` or backslash, or a cent, pound, yen, degree or euro sign: the
+/// marks set against a number or a word on either side of them.
+fn rsw_is_prefix(c: u32) -> bool {
+    c == 36u32 || c == 43u32 || c == 37u32 || c == 92u32
+        || c == 162u32 || c == 163u32 || c == 165u32 || c == 176u32 || c == 8364u32
+}
+
+/// Whether `c` never allows a break on either side.
+fn rsw_is_no_opp(c: u32) -> bool {
+    c == 160u32 || c == 8288u32 || c == 65279u32
+        || c == 34u32 || c == 39u32
+        || (c >= 8216u32 && c <= 8223u32)
+}
+
+/// Whether `c` forbids a break immediately before it.
+fn rsw_is_no_before(c: u32) -> bool {
+    c == 41u32 || c == 93u32 || c == 125u32
+        || c == 33u32 || c == 63u32
+        || c == 44u32 || c == 46u32 || c == 58u32 || c == 59u32
+        || c == 47u32 || c == 45u32 || c == 124u32
+        || c == 8230u32 || c == 8208u32 || c == 8211u32 || c == 8203u32
+        || (c >= 768u32 && c <= 879u32)
+}
+
+/// Whether `c` forbids a break immediately after it.
+fn rsw_is_no_after(c: u32) -> bool {
+    c == 40u32 || c == 91u32 || c == 123u32
+}
+
+/// Edge class between scalar `a` (preceded by `p`, or 0 at word start) and scalar `b`:
+/// 0 for glue, 1 for a break opportunity, 2 when uncertain.
+fn rsw_edge_kind(p: u32, a: u32, b: u32) -> u8 {
+    if a == 8203u32 { return 1u8 }
+    if rsw_is_no_opp(a) || rsw_is_no_opp(b) || rsw_is_no_before(b) || rsw_is_no_after(a) {
+        return 0u8
+    }
+    if a == 45u32 {
+        if rsw_is_digit(b) { return 0u8 }
+        if rsw_is_alnum(p) && rsw_is_letter(b) { return 1u8 }
+        return 2u8
+    }
+    if a == 47u32 {
+        if rsw_is_digit(b) { return 0u8 }
+        if rsw_is_letter(b) { return 1u8 }
+        return 2u8
+    }
+    if a == 8212u32 {
+        return if rsw_is_alnum(b) { 1u8 } else { 2u8 }
+    }
+    if b == 8212u32 {
+        return if rsw_is_alnum(a) { 1u8 } else { 2u8 }
+    }
+    if a == 8211u32 || a == 8208u32 {
+        return if rsw_is_alnum(b) { 1u8 } else { 2u8 }
+    }
+    if a == 44u32 || a == 46u32 || a == 58u32 || a == 59u32 || a == 41u32 || a == 93u32 {
+        return if rsw_is_alnum(b) { 0u8 } else { 2u8 }
+    }
+    if a == 33u32 || a == 63u32 || a == 124u32 || a == 125u32 || a == 8230u32 {
+        return 2u8
+    }
+    if rsw_is_wordy(a) && (rsw_is_wordy(b) || rsw_is_prefix(b)) { return 0u8 }
+    if rsw_is_prefix(a) && rsw_is_wordy(b) { return 0u8 }
+    2u8
+}
+
+/// Whether a word that begins with `c` may start a line after the spaces before it: a letter
+/// or a digit, an ordinary symbol, an opening mark or a dash. Any other mark may be kept with
+/// the word in front of it, even across the spaces.
+fn rsw_is_line_head(c: u32) -> bool {
+    rsw_is_wordy(c) || rsw_is_prefix(c) || rsw_is_no_after(c)
+        || c == 34u32 || c == 39u32 || c == 45u32
+        || c == 161u32 || c == 171u32 || c == 191u32
+        || c == 8211u32 || c == 8212u32 || c == 8216u32 || c == 8220u32
+}
+
+/// Whether a word that ends with `c` lets go of the word after it at the spaces between
+/// them: a letter or a digit, an ordinary symbol, a closing mark, a dash, or a closing or a
+/// straight quotation mark. Any other mark (an opening one above all) may keep that word on
+/// its line.
+fn rsw_is_line_tail(c: u32) -> bool {
+    rsw_is_wordy(c) || rsw_is_prefix(c)
+        || c == 41u32 || c == 93u32 || c == 125u32
+        || c == 33u32 || c == 63u32
+        || c == 44u32 || c == 46u32 || c == 58u32 || c == 59u32
+        || c == 47u32 || c == 45u32 || c == 124u32
+        || c == 8230u32 || c == 8208u32 || c == 8211u32 || c == 8212u32
+        || c == 34u32 || c == 39u32 || c == 187u32 || c == 8217u32 || c == 8221u32 || c == 8250u32
+}
+
+/// Whether `c` is a quotation mark.
+fn rsw_is_quote(c: u32) -> bool {
+    c == 34u32 || c == 39u32 || c == 171u32 || c == 187u32 || c == 8249u32 || c == 8250u32
+        || (c >= 8216u32 && c <= 8223u32)
+}
+
+/// Start byte of the UTF-8 scalar ending at `at` (`at > base`), clamped at `base`.
+fn rsw_scalar_start(text: [u8], base: u64, at: u64) -> u64 {
+    let j = at - 1u64
+    while j > base && (text[j] & 192u8) == 128u8 {
+        j = j - 1u64
+    }
+    j
+}
+
+/// The scalar `text[w0..w1]` ends with (`w1 > w0`).
+fn rsw_last_scalar(text: [u8], w0: u64, w1: u64) -> u32 {
+    let at = rsw_scalar_start(text, w0, w1)
+    let (c, len) = ui.utf8_scalar(text, at, w1)
+    if at + len == w1 { c } else { 65533u32 }
+}
+
+/// Whether any scalar boundary strictly inside `text[w0..w1]` has an uncertain break rule.
+fn rsw_has_uncertain(text: [u8], w0: u64, w1: u64) -> bool {
+    if w1 <= w0 { return false }
+    let (first, flen) = ui.utf8_scalar(text, w0, w1)
+    let p: u32 = 0u32
+    let a: u32 = first
+    let i: u64 = w0 + flen
+    while i < w1 {
+        let (b, blen) = ui.utf8_scalar(text, i, w1)
+        if rsw_edge_kind(p, a, b) == 2u8 { return true }
+        p = a
+        a = b
+        i = i + blen
+    }
+    false
+}
+
+/// Last break edge strictly inside `text[start..w1]` (of word `w0..w1`) that fits `lim`, or 0
+/// when none does. With `with_prefix`, tests `!(prefix_w + measure(w0..b) > lim)`; otherwise
+/// tests `measure(start..b) <= lim`.
+fn rsw_last_break_fit(
+    sh: ui.WindowShell,
+    text: [u8],
+    w0: u64,
+    start: u64,
+    w1: u64,
+    size_pt: f32,
+    sc: f32,
+    face: u8,
+    with_prefix: bool,
+    prefix_w: f32,
+    lim: f32,
+) -> u64 needs { ui.WindowHost } {
+    if w1 <= start { return 0u64 }
+    let p: u32 = if start > w0 {
+        let p_at = rsw_scalar_start(text, w0, start)
+        let (ps, plen) = ui.utf8_scalar(text, p_at, start)
+        if p_at + plen == start { ps } else { 65533u32 }
+    } else {
+        0u32
+    }
+    let (first, flen) = ui.utf8_scalar(text, start, w1)
+    let a: u32 = first
+    let i: u64 = start + flen
+    let best: u64 = 0u64
+    while i < w1 {
+        let (b, blen) = ui.utf8_scalar(text, i, w1)
+        if rsw_edge_kind(p, a, b) == 1u8 {
+            if with_prefix {
+                let m = rsw_measure(sh, text, w0, i, size_pt, sc, face)
+                if !(prefix_w + m > lim) { best = i }
+            } else {
+                let m = rsw_measure(sh, text, start, i, size_pt, sc, face)
+                if m <= lim { best = i }
+            }
+        }
+        p = a
+        a = b
+        i = i + blen
+    }
+    best
+}
+
+/// Places `text[seg0..w1]` (a suffix of word `w0..w1`) at the start of a line under CoreText's
+/// rule, pushing any continuation line starts into `starts` and updating `cur_w`. False when an
+/// overlong piece contains an uncertain edge.
+fn rsw_ct_word_start(
+    sh: ui.WindowShell,
+    text: [u8],
+    w0: u64,
+    seg0: u64,
+    w1: u64,
+    size_pt: f32,
+    sc: f32,
+    face: u8,
+    lim: f32,
+    mut cur_w: f32,
+    mut starts: Vec<u32>,
+) -> bool needs { ui.WindowHost } {
+    let ww = rsw_measure(sh, text, seg0, w1, size_pt, sc, face)
+    if ww <= lim {
+        cur_w = ww
+        return true
+    }
+    if rsw_has_uncertain(text, w0, w1) {
+        return false
+    }
+    let start = seg0
+    while start < w1 {
+        let b = rsw_last_break_fit(sh, text, w0, start, w1, size_pt, sc, face, false, 0.0, lim)
+        if b > start {
+            starts.push(b.to_u32())
+            start = b
+        } else {
+            let cut = ui.next_utf8_cluster(text, start, w1)
+            if cut >= w1 {
+                cur_w = rsw_measure(sh, text, start, w1, size_pt, sc, face)
+                return true
+            }
+            while cut < w1 {
+                let next_c = ui.next_utf8_cluster(text, cut, w1)
+                if next_c < w1 && rsw_measure(sh, text, start, next_c, size_pt, sc, face) <= lim {
+                    cut = next_c
+                } else {
+                    break
+                }
+            }
+            starts.push(cut.to_u32())
+            start = cut
+        }
+        let rem_w = rsw_measure(sh, text, start, w1, size_pt, sc, face)
+        if rem_w <= lim {
+            cur_w = rem_w
+            return true
+        }
+    }
+    true
+}
+
+/// Breaks one newline-free span `text[p0..p1]` under CoreText's greedy rule, pushing wrapped
+/// line starts after `p0` into `starts`. False when any break decision cannot be told.
+fn rsw_ct_line(
+    sh: ui.WindowShell,
+    text: [u8],
+    p0: u64,
+    p1: u64,
+    size_pt: f32,
+    sc: f32,
+    face: u8,
+    lim: f32,
+    space_w: f32,
+    mut starts: Vec<u32>,
+) -> bool needs { ui.WindowHost } {
+    let pos = p0
+    let lead: u64 = 0u64
+    while pos < p1 && text[pos] == 32u8 {
+        lead = lead + 1u64
+        pos = pos + 1u64
+    }
+    if pos >= p1 { return true }
+    let w0 = pos
+    while pos < p1 && text[pos] != 32u8 {
+        pos = pos + 1u64
+    }
+    let w1 = pos
+    let cur_w: f32 = 0.0
+    if lead > 0u64 {
+        cur_w = space_w * lead.to_f32()
+        let ww = rsw_measure(sh, text, w0, w1, size_pt, sc, face)
+        if !(cur_w + ww > lim) {
+            cur_w = cur_w + ww
+        } else {
+            return false
+        }
+    } else {
+        if !rsw_ct_word_start(sh, text, w0, w0, w1, size_pt, sc, face, lim, mut cur_w, mut starts) {
+            return false
+        }
+    }
+    let prev_last = rsw_last_scalar(text, w0, w1)
+    while pos < p1 {
+        let k: u64 = 0u64
+        while pos < p1 && text[pos] == 32u8 {
+            k = k + 1u64
+            pos = pos + 1u64
+        }
+        if pos >= p1 { break }
+        let nw0 = pos
+        while pos < p1 && text[pos] != 32u8 {
+            pos = pos + 1u64
+        }
+        let nw1 = pos
+        let ww = rsw_measure(sh, text, nw0, nw1, size_pt, sc, face)
+        let gap = space_w * k.to_f32()
+        if !(cur_w + gap + ww > lim) {
+            cur_w = cur_w + gap + ww
+        } else {
+            // A break at these spaces is certain only between a word that lets go of what
+            // follows it and a word that may begin a line: never between two long dashes, or
+            // between a quotation mark and an opening mark.
+            let (head, _) = ui.utf8_scalar(text, nw0, nw1)
+            if !rsw_is_line_head(head) || !rsw_is_line_tail(prev_last)
+                || (head == 8212u32 && prev_last == 8212u32)
+                || ((rsw_is_no_after(head) || head == 161u32 || head == 191u32) && rsw_is_quote(prev_last)) {
+                return false
+            }
+            if rsw_has_uncertain(text, nw0, nw1) {
+                return false
+            }
+            let b = rsw_last_break_fit(sh, text, nw0, nw0, nw1, size_pt, sc, face, true, cur_w + gap, lim)
+            if b > nw0 {
+                starts.push(b.to_u32())
+                if !rsw_ct_word_start(sh, text, nw0, b, nw1, size_pt, sc, face, lim, mut cur_w, mut starts) {
+                    return false
+                }
+            } else {
+                starts.push(nw0.to_u32())
+                if !rsw_ct_word_start(sh, text, nw0, nw0, nw1, size_pt, sc, face, lim, mut cur_w, mut starts) {
+                    return false
+                }
+            }
+        }
+        prev_last = rsw_last_scalar(text, nw0, nw1)
+    }
+    true
+}
+
+/// CoreText line-start solver over `text`: returns `starts.len()` on success, or 0 with
+/// `starts` cleared when `!(lim > 0.0)` or any break is uncertain.
+fn rsw_ct(
+    sh: ui.WindowShell,
+    text: [u8],
+    size_pt: f32,
+    sc: f32,
+    face: u8,
+    lim: f32,
+    space_w: f32,
+    mut starts: Vec<u32>,
+) -> u64 needs { ui.WindowHost } {
+    starts.clear()
+    if !(lim > 0.0) { return 0u64 }
+    let n = text.len
+    // A tab, another control or a line or paragraph separator is set by the frame's own rule
+    // (the separators end a line wherever they stand), and bytes that are no character are
+    // not set at all.
+    let at: u64 = 0u64
+    while at < n {
+        let (c, clen) = ui.utf8_scalar(text, at, n)
+        if (c < 32u32 && c != 10u32) || (c >= 127u32 && c <= 159u32)
+            || c == 8232u32 || c == 8233u32 || (c == 65533u32 && clen == 1u64) {
+            return 0u64
+        }
+        at = at + clen
+    }
+    starts.push(0u32)
+    let p0: u64 = 0u64
+    loop {
+        let p1 = p0
+        while p1 < n && text[p1] != 10u8 {
+            p1 = p1 + 1u64
+        }
+        if !rsw_ct_line(sh, text, p0, p1, size_pt, sc, face, lim, space_w, mut starts) {
+            starts.clear()
+            return 0u64
+        }
+        if p1 >= n { break }
+        starts.push((p1 + 1u64).to_u32())
+        p0 = p1 + 1u64
+    }
+    starts.len()
+}

@@ -1,0 +1,111 @@
+/// Follow-ups and watched conversations on the wire (`FollowUp`, `Unfollow`, `FollowUps`,
+/// `WatchedThreads`, `Summaries`). What the service sends is not trusted: an entry no step
+/// could act on, or of an account the list was not asked of, is left out.
+namespace crypt
+
+/// JSON list of the keys from `at` on, capped at `Summaries`'s 500-key limit.
+fn fw_keys(items: Vec<FollowItem>, at: u64) -> str {
+    if at >= items.len() { return "[]" }
+    let parts: Vec<str> = []
+    let limit = std.num.min<u64>(items.len() - at, FOLLOW_NAMES)
+    for i in 0..limit { parts.push(wire_key_json(items[at + i].key)) }
+    let joined = std.text.join(parts, ",")
+    "[${joined}]"
+}
+
+/// Whether the conversation is of an account the list was asked of and no earlier entry
+/// kept had its key. It is then kept in `seen`, so each conversation is listed once.
+fn fw_first(account: str, conversation: str, accounts: Vec<str>, mut seen: Map<str, bool>) -> bool {
+    if account == "" || conversation == "" || !accounts.contains(account) { return false }
+    let key = "${account.len()}:${account}${conversation}"
+    if seen.contains(key) { return false }
+    seen.insert(key, true)
+    true
+}
+
+/// The service command for one request of the follow menu.
+pub fn follow_command(s: Shell, ask: FollowAsk) -> str {
+    match ask {
+        .Set { key, until_ms } => "{\"FollowUp\":{\"target\":{\"Conversation\":${wire_key_json(key)}},\"until_ms\":${until_ms}}}"
+        .Stop { key } => "{\"Unfollow\":{\"Conversation\":${wire_key_json(key)}}}"
+        .List { .. } => {
+            let account = if s.follow.accounts.len() == 1 { std.json.encode(s.follow.accounts[0]) } else { "null" }
+            "{\"FollowUps\":${account}}"
+        }
+        .Watched { .. } => "\"WatchedThreads\""
+        .Names { at, .. } => {
+            let keys = if s.follow.page == FollowPage.Watched { fw_keys(s.follow.watched, at) } else { fw_keys(s.follow.items, at) }
+            "{\"Summaries\":{\"scope\":\"@live\",\"keys\":${keys}}}"
+        }
+    }
+}
+
+/// Reads `Answer::FollowUps` into the follow-ups waiting and back, soonest first,
+/// `FOLLOW_MAX` at most.
+pub fn follow_read_items(data: std.json.Value, accounts: Vec<str>) -> Vec<FollowItem> {
+    let out: Vec<FollowItem> = []
+    let seen: Map<str, bool> = Map.new()
+    let n = length(data)
+    for i in 0..n {
+        let entry = wire_at(data, i)
+        let account = word(entry, "a")
+        let id = word(entry, "conversation")
+        let until_ms = wire_signed(entry, "until_ms")
+        let state = word(entry, "state")
+        if until_ms <= 0 || !(field(entry, "draft") is .Null) { continue }
+        if state != "waiting" && state != "returned" { continue }
+        if !fw_first(account, id, accounts, mut seen) { continue }
+        let after_ms = wire_signed(entry, "after_ms")
+        if after_ms < 0 { after_ms = 0 }
+        let returned = state == "returned"
+        out.push(FollowItem { key: Key { account, id }, until_ms, after_ms, returned })
+        if out.len() >= FOLLOW_MAX { break }
+    }
+    follow_order(mut out)
+    out
+}
+
+/// Reads `Answer::Watched` in the service's order, newest watched first, `FOLLOW_MAX` at most.
+pub fn follow_read_watched(data: std.json.Value, accounts: Vec<str>) -> Vec<FollowItem> {
+    let out: Vec<FollowItem> = []
+    let seen: Map<str, bool> = Map.new()
+    let n = length(data)
+    for i in 0..n {
+        let key = wire_key(wire_at(data, i))
+        if !fw_first(key.account, key.id, accounts, mut seen) { continue }
+        out.push(FollowItem { key })
+        if out.len() >= FOLLOW_MAX { break }
+    }
+    out
+}
+
+/// Fills the listed conversations' `subject` and `who` from `Answer::Summaries`, and returns
+/// how many items were given a subject.
+pub fn follow_read_names(mut items: Vec<FollowItem>, data: std.json.Value) -> u64 {
+    let n = length(data)
+    if items.len() == 0 || n == 0 { return 0 }
+    let hit: Vec<bool> = []
+    while hit.len() < items.len() { hit.push(false) }
+    let named: u64 = 0
+    for i in 0..n {
+        let row = wire_at(data, i)
+        let key = wire_key(field(row, "key"))
+        if key.none() { continue }
+        let facts = field(row, "facts")
+        let subject = word(facts, "subject")
+        if subject == "" { subject = "(No subject)" }
+        let who = word(row, "participants")
+        if who == "" { who = word(facts, "sender") }
+        for j in 0..items.len() {
+            if items[j].key.same(key) {
+                items[j].subject = subject.clone()
+                items[j].who = who.clone()
+                if !hit[j] {
+                    hit[j] = true
+                    named += 1
+                }
+            }
+        }
+    }
+    named
+}

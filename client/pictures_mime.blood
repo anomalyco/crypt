@@ -1,0 +1,144 @@
+/// From the service's answer to the pictures a message's text names: the key a `cid:`
+/// address and a part's Content-ID are compared by, and the named parts taken out of the
+/// message's stored original. It reads nothing but its arguments: no file, no path a reply
+/// names, no service.
+namespace crypt
+
+/// The most bytes of one picture part, and of the stored original a picture is read from.
+pub const PIC_PART_BYTES: u64 = 8_388_608
+pub const PIC_SOURCE_BYTES: u64 = 12_582_912
+
+/// One picture a message carries, by the key its text names it with (`pic_cid`).
+pub struct PicPart {
+    cid: str
+    data: Vec<u8>
+}
+
+/// Whether `s` starts with `cid:` in any ASCII letter case.
+fn pic_src_has_scheme(s: str) -> bool {
+    s.len() >= 4
+        && std.text.ascii_lower(s.byte(0)) == 'c'
+        && std.text.ascii_lower(s.byte(1)) == 'i'
+        && std.text.ascii_lower(s.byte(2)) == 'd'
+        && s.byte(3) == ':'
+}
+
+/// Trim ASCII white space, strip one surrounding pair of `<` and `>`, and trim again.
+fn pic_src_trim(s: str) -> str {
+    let t: str = s.trim()
+    if t.len() >= 2 && t.byte(0) == '<' && t.byte(t.len() - 1) == '>' {
+        return t[1..t.len() - 1].trim()
+    }
+    t
+}
+
+/// Turn an HTML `cid:` address or a part's Content-ID into the lowercase key both sides share.
+pub fn pic_cid(src: str) -> str {
+    let s: str = src.trim()
+    if pic_src_has_scheme(s) {
+        let decoded: str = ""
+        try { std.enc.percent_decode(s[4..s.len()], mut decoded)? } catch {
+            std.Malformed { .. } => return ""
+        }
+        s = decoded
+    }
+    s = pic_src_trim(s)
+    if s.len() == 0 || s.len() > 256 { return "" }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b == 127 || b == '<' || b == '>' { return "" }
+    }
+    std.text.ascii_lower_str(s)
+}
+
+/// Count how many distinct non-empty keys `wanted` asks for.
+fn pic_src_goal(wanted: Vec<str>) -> u64 {
+    let count: u64 = 0
+    for i in 0..wanted.len() {
+        if wanted[i].len() == 0 { continue }
+        let seen = false
+        for j in 0..i {
+            if wanted[j] == wanted[i] {
+                seen = true
+                break
+            }
+        }
+        if !seen { count += 1 }
+    }
+    count
+}
+
+/// Whether `wanted` names `key`.
+fn pic_src_wanted(wanted: Vec<str>, key: str) -> bool {
+    for w in wanted {
+        if w == key { return true }
+    }
+    false
+}
+
+/// Whether `parts` already holds a picture for `key`.
+fn pic_src_taken(parts: Vec<PicPart>, key: str) -> bool {
+    for part in parts {
+        if part.cid == key { return true }
+    }
+    false
+}
+
+/// Check an `@original` `Attachment` reply where it lies and decode its base64 `data`. The
+/// reply's `path` and `saved_to` are never read: a path a reply names is never opened.
+fn pic_src_read(answer: str) -> buf<u8> fails { std.json.Bad, std.Malformed } {
+    let att = std.json.Cursor.new(answer).field("ok")?.field("Attachment")?
+    let mime_ok = false
+    let expected: u64 = 0
+    let it = att
+    while it.next_field()? is .Some(f) {
+        if f.key_eq("mime") {
+            mime_ok = std.bytes.eq(f.value.as_str_raw()?, "message/rfc822")
+        } else if f.key_eq("bytes") {
+            expected = f.value.as_u64()?
+        }
+    }
+    if !mime_ok || expected == 0 || expected > PIC_SOURCE_BYTES { return std.buf.new<u8>() }
+    let raw: [u8] = att.field("data")?.as_str_raw()?
+    if raw.len() != (expected + 2) / 3 * 4 { return std.buf.new<u8>() }
+    let out: buf<u8> = std.buf.new<u8>()
+    let got: u64 = std.enc.base64_decode(raw, std.enc.Base64.Standard, mut out)?
+    if got != expected || out.len() != expected { return std.buf.new<u8>() }
+    out
+}
+
+/// Decode the stored RFC 5322 message bytes from `answer`, or return an empty buffer.
+fn pic_src_original(answer: str) -> buf<u8> {
+    try { pic_src_read(answer)? } catch {
+        std.json.Bad { .. } => std.buf.new<u8>()
+        std.Malformed { .. } => std.buf.new<u8>()
+    }
+}
+
+/// Parse the stored RFC 5322 message from `answer` and drop the raw buffer before walking parts.
+fn pic_src_mail(answer: str) -> Option<letter.Mail> {
+    let raw = pic_src_original(answer)
+    if raw.len() == 0 { return .None }
+    letter.decode(raw.view_of())
+}
+
+/// Read the wanted picture parts from an `@original` `Attachment` reply in wire order.
+pub fn pic_parts(answer: str, wanted: Vec<str>) -> Vec<PicPart> {
+    if wanted.len() == 0 || answer.len() > PIC_SOURCE_BYTES / 3 * 4 + 4096 { return [] }
+    let goal = pic_src_goal(wanted)
+    if goal == 0 { return [] }
+    let .Some(mail) = pic_src_mail(answer) else { return [] }
+    let out: Vec<PicPart> = []
+    for item in mut mail.attachments {
+        if item.damaged || item.cid.len() == 0 || item.data.len() == 0 || item.data.len() > PIC_PART_BYTES {
+            continue
+        }
+        let key = pic_cid(item.cid)
+        if key.len() == 0 || !pic_src_wanted(wanted, key) || pic_src_taken(out, key) { continue }
+        let data: Vec<u8> = []
+        std.mem.swap(mut item.data, mut data)
+        out.push(PicPart { cid: key, data })
+        if out.len() >= goal { break }
+    }
+    out
+}

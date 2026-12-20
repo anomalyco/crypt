@@ -1,0 +1,59 @@
+/// One background picture at a time. Only this task owns its HTTPS streams
+/// and derived cache. Neither the mail worker nor a live window frame waits
+/// for a DNS lookup, the disk or an image server.
+namespace crypt
+
+pub struct PhotoJob {
+    epoch: u64 = 0
+    generation: u64 = 0
+    version: u64 = 0
+    warm: bool = false
+    cached_only: bool = false
+    account: str
+    message: str
+    src: str
+    denied: Vec<str>
+    room: u64
+}
+
+pub struct PhotoReply {
+    job: PhotoJob
+    size: u64
+    face: Option<PicFace>
+    bytes: Vec<u8>
+}
+
+fn photo_face(body: [u8], room: u64) -> Option<PicFace> {
+    if body.len() == 0 || body.len() > room || body.len() > 5_242_880 { return .None }
+    let info = pic_probe(body)?
+    if info.w <= 3 && info.h <= 3 { return .None }
+    .Some(info)
+}
+
+fn photo_read(path: str, live: bool, move job: PhotoJob) -> PhotoReply
+    needs { provider.MailWire, provider.NativeMail, std.sys.Clock, std.sys.Fs, sqlite.SqliteSys } {
+    let key = photo_digest(job)
+    let body: Vec<u8> = photo_disk(path, key) ?? []
+    let face = photo_face(body, job.room)
+    // Captures read previously authorized data only. This second check
+    // belongs to the owner of the network capability.
+    if face is .None && body.len() <= job.room && live && !job.cached_only {
+        body = provider.fetch_picture(job.src, job.room, job.denied)
+        face = photo_face(body, job.room)
+        if face is .Some(_) { let _ = try photo_store(path, key, body) }
+    }
+    let size = body.len()
+    if job.warm || face is .None { body = [] }
+    PhotoReply { job: move job, size, face, bytes: move body }
+}
+
+fn photo_worker(rx: std.sync.Channel<PhotoJob>, tx: std.sync.Sink<PhotoReply>, host: u64, path: str)
+    needs { provider.MailWire, provider.NativeMail, std.sys.Clock, sqlite.SqliteSys, std.sys.Fs, MailWake } {
+    if path == "" { return }
+    loop {
+        let job = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
+        let result = photo_read(path, host != 0, move job)
+        if tx.send(move result) is .Err(_) { break }
+        if host != 0 { let _ = MailWake.post(host, ui.EV_TICK.to_u64(), 0, 0, 0) }
+    }
+}

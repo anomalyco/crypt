@@ -1,0 +1,314 @@
+/// Non-destructive migration entry points for the desktop client and `--migrate-from` CLI.
+/// Supports Rust/Rune Crypt profiles (`inbox.sqlite`) and earlier Blood Crypt preview folders
+/// (`mail.sqlite3` + `mail.sqlite3.json` + `mail.sqlite3.pictures`).
+namespace crypt
+
+priv fn cm_trim_slash(p: str) -> str {
+    let n: u64 = p.len()
+    while n > 1 && (p.byte(n - 1) == '/' || p.byte(n - 1) == '\\') { n -= 1 }
+    p[0..n].clone()
+}
+
+priv fn cm_remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+priv fn cm_remove_db_files(base: str) needs { std.sys.Fs } {
+    cm_remove_quiet("${base}-wal")
+    cm_remove_quiet("${base}-shm")
+    cm_remove_quiet("${base}-journal")
+    cm_remove_quiet(base)
+}
+
+priv fn cm_write_stdout(line: str) -> bool needs { std.sys.Stdio } {
+    let b = std.text.to_bytes("${line}\n")
+    try {
+        std.sys.Stdio.write_out(b.view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Streams a single regular file from `src` into `dst` (which must not exist yet), without
+/// holding the whole file in memory. Never modifies `src`.
+priv fn cm_copy_file(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    cm_remove_quiet(dst)
+    try {
+        let in_fd = std.sys.Fs.open(src, .Read)?
+        defer std.sys.Fs.close_quiet(move in_fd)
+        let out_fd = std.sys.Fs.open(dst, .CreateNew)?
+        errdefer { let _ = try std.sys.Fs.remove(dst) }
+        {
+            errdefer std.sys.Fs.close_quiet(move out_fd)
+            let buf = std.bytes.Bytes.with_capacity(65536)
+            while std.sys.Fs.read_some(in_fd, mut buf)? > 0 {
+                std.sys.Fs.write_all(out_fd, buf.view_of())?
+                buf.clear()
+            }
+        }
+        std.sys.Fs.close(move out_fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            cm_remove_quiet(dst)
+            false
+        }
+    }
+}
+
+/// Recursively copies a directory tree (files and subdirectories only; skips symlinks).
+priv fn cm_copy_dir(src: str, dst: str, depth: u64) -> bool needs { std.sys.Fs } {
+    if depth > 16 { return false }
+    try {
+        std.sys.Fs.create_dir_mode(dst, 448)?
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(src)?
+        for i in 0..entries.len() {
+            let e: std.sys.DirEntry = entries[i].clone()
+            let sp: str = "${src}/${e.name}"
+            let dp: str = "${dst}/${e.name}"
+            match e.kind {
+                .File => if !cm_copy_file(sp, dp) { return false },
+                .Dir => if !cm_copy_dir(sp, dp, depth + 1) { return false },
+                _ => (),
+            }
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Copies a regular file or directory from `src` to `dst` atomically via `dst + ".migrating"`.
+priv fn cm_copy_entry_atomic(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(src) ?? false) { return true }
+    if std.sys.Fs.exists(dst) ?? true { return true }
+    let tmp: str = "${dst}.migrating"
+    let _ = try std.sys.Fs.remove_tree(tmp)
+    cm_remove_quiet(tmp)
+    let is_dir: bool = try {
+        let st = std.sys.Fs.stat(src)?
+        st.kind is .Dir
+    } catch { std.sys.IoError { .. } => return false }
+    let copied: bool = if is_dir { cm_copy_dir(src, tmp, 0) } else { cm_copy_file(src, tmp) }
+    if !copied {
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        cm_remove_quiet(tmp)
+        return false
+    }
+    try {
+        std.sys.Fs.rename(tmp, dst)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = try std.sys.Fs.remove_tree(tmp)
+            cm_remove_quiet(tmp)
+            false
+        }
+    }
+}
+
+/// True when `profile_dir` contains a Rust/Rune Crypt `inbox.sqlite` and does not yet have a
+/// Blood Crypt `mail.sqlite3`.
+pub fn migrate_needed(profile_dir: str) -> bool needs { std.sys.Fs } {
+    let dir: str = cm_trim_slash(profile_dir)
+    if dir.len() == 0 { return false }
+    let has_rust: bool = std.sys.Fs.exists("${dir}/inbox.sqlite") ?? false
+    if !has_rust { return false }
+    !(std.sys.Fs.exists("${dir}/mail.sqlite3") ?? true)
+}
+
+/// Migrates a Rust/Rune Crypt profile's database and preferences non-destructively into
+/// `dst_db_path` (and `<dst_db_path>.json`). Never modifies `src_dir`.
+pub fn migrate_rust_profile(src_dir: str, dst_db_path: str) -> post.MigrateReport
+    needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Time } {
+    let rep: post.MigrateReport = post.migrate_rust_db(src_dir, dst_db_path)
+    if !rep.ok { return rep }
+    let pref_warnings: Vec<str> = post.migrate_prefs(src_dir, dst_db_path)
+    for w in pref_warnings { rep.warnings.push(w.clone()) }
+    rep
+}
+
+/// Copies an earlier Blood Crypt preview profile (`mail.sqlite3`, `mail.sqlite3.json`,
+/// `mail.sqlite3.pictures`) non-destructively into `dst_dir` via `.migrating` staging files.
+pub fn migrate_blood_preview(src_dir: str, dst_dir: str) -> post.MigrateReport
+    needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Time } {
+    let rep: post.MigrateReport = post.MigrateReport { from_kind: "blood-preview" }
+    let sdir: str = cm_trim_slash(src_dir)
+    let ddir: str = cm_trim_slash(dst_dir)
+    if sdir.len() == 0 || ddir.len() == 0 {
+        rep.error = "invalid source or destination directory"
+        return rep
+    }
+    if sdir == ddir {
+        rep.error = "source and destination directories must differ"
+        return rep
+    }
+    let src_db: str = "${sdir}/mail.sqlite3"
+    let dst_db: str = "${ddir}/mail.sqlite3"
+    if !(std.sys.Fs.exists(src_db) ?? false) {
+        rep.error = "source mail.sqlite3 does not exist"
+        return rep
+    }
+    if std.sys.Fs.exists(dst_db) ?? true {
+        rep.error = "destination mail.sqlite3 already exists"
+        return rep
+    }
+    if !(std.sys.Fs.exists(ddir) ?? false) {
+        let mk_ok: bool = try {
+            let parent = std.path.parent(ddir) ?? ""
+            if parent.len() > 0 { std.sys.Fs.make_dir_all(parent)? }
+            std.sys.Fs.create_dir_mode(ddir, 448)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !mk_ok {
+            rep.error = "could not create destination directory"
+            return rep
+        }
+    }
+    let tmp: str = "${dst_db}.migrating"
+    cm_remove_db_files(tmp)
+    let err: str = ""
+    let used_fallback: bool = false
+    {
+        let open_res: Result<sqlite.Db, sqlite.SqliteError> = try {
+            Result.Ok { value: sqlite.Db.open_readonly(src_db)? }
+        } catch { e => Result.Err { error: e } }
+        match move open_res {
+            .Err { error } => { err = "could not open source mail.sqlite3 read-only: ${error.message}" },
+            .Ok { value: src } => {
+                defer { sqlite.Db.close(move src) ?? () }
+                let valid_err: str = try {
+                    post.require_store(mut src)?
+                    ""
+                } catch { e => e.message.clone() }
+                if valid_err.len() > 0 {
+                    err = "source mail.sqlite3 is not a compatible Blood Crypt store: ${valid_err}"
+                } else {
+                    let vac_err: str = try {
+                        src.vacuum_into(tmp)?
+                        ""
+                    } catch { e => e.message.clone() }
+                    if vac_err.len() > 0 {
+                        cm_remove_db_files(tmp)
+                        // If there is no uncheckpointed WAL, fall back to a plain read-only file copy.
+                        if !(std.sys.Fs.exists("${src_db}-wal") ?? false) && cm_copy_file(src_db, tmp) {
+                            used_fallback = true
+                        } else {
+                            err = "could not copy source mail.sqlite3: ${vac_err}"
+                        }
+                    }
+                }
+            },
+        }
+    }
+    if err.len() > 0 {
+        cm_remove_db_files(tmp)
+        rep.error = err
+        return rep
+    }
+    // Verify integrity of the staged copy and read counts.
+    let chk_err: str = ""
+    {
+        let chk_res: Result<sqlite.Db, sqlite.SqliteError> = try {
+            Result.Ok { value: sqlite.Db.open_readonly(tmp)? }
+        } catch { e => Result.Err { error: e } }
+        match move chk_res {
+            .Err { error } => { chk_err = "could not open staged copy for check: ${error.message}" },
+            .Ok { value: chk } => {
+                defer { sqlite.Db.close(move chk) ?? () }
+                try {
+                    let st = chk.prepare("PRAGMA integrity_check")?
+                    defer { let _ = try st.close() }
+                    while st.step()? {
+                        let line: str = st.text(0)?
+                        if line != "ok" { chk_err = "integrity_check failed: ${line}"; break }
+                    }
+                    if chk_err.len() == 0 {
+                        rep.accounts = post.get_int(mut chk, "SELECT count(*) FROM accounts", [])?.to_u64()
+                        rep.mailboxes = post.get_int(mut chk, "SELECT count(*) FROM mailboxes", [])?.to_u64()
+                        rep.threads = post.get_int(mut chk, "SELECT count(*) FROM threads", [])?.to_u64()
+                        rep.messages = post.get_int(mut chk, "SELECT count(*) FROM messages", [])?.to_u64()
+                        rep.attachments = post.get_int(mut chk, "SELECT count(*) FROM attachments", [])?.to_u64()
+                        rep.drafts = post.get_int(mut chk, "SELECT count(*) FROM drafts", [])?.to_u64()
+                    }
+                } catch { e => { chk_err = "staged copy check failed: ${e.message}" } }
+            },
+        }
+    }
+    if chk_err.len() > 0 {
+        cm_remove_db_files(tmp)
+        rep.error = chk_err
+        return rep
+    }
+    cm_remove_quiet("${tmp}-wal")
+    cm_remove_quiet("${tmp}-shm")
+    let renamed: bool = try {
+        std.sys.Fs.rename(tmp, dst_db)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !renamed {
+        cm_remove_db_files(tmp)
+        rep.error = "could not atomically rename staged mail.sqlite3 into place"
+        return rep
+    }
+    if !cm_copy_entry_atomic("${sdir}/mail.sqlite3.json", "${ddir}/mail.sqlite3.json") {
+        rep.warnings.push("Could not copy mail.sqlite3.json from preview profile.")
+    }
+    if !cm_copy_entry_atomic("${sdir}/mail.sqlite3.pictures", "${ddir}/mail.sqlite3.pictures") {
+        rep.warnings.push("Could not copy mail.sqlite3.pictures from preview profile.")
+    }
+    if used_fallback {
+        rep.warnings.push("Copied mail.sqlite3 using direct file copy (no WAL present).")
+    }
+    rep.ok = true
+    rep
+}
+
+/// Concise, non-secret one-line summary for stderr logging on auto-migration.
+pub fn migrate_summary_line(r: post.MigrateReport) -> str {
+    "Migrated ${r.from_kind} profile: ${r.accounts} account(s), ${r.mailboxes} mailbox(es), ${r.threads} thread(s), ${r.messages} message(s), ${r.attachments} attachment(s), ${r.drafts} draft(s), ${r.warnings.len()} warning(s)."
+}
+
+/// Emits a JSON error report for `--migrate-from` CLI failures and returns exit code 1.
+pub fn migrate_cli_error(msg: str) -> u8 needs { std.sys.Stdio } {
+    let rep: post.MigrateReport = post.MigrateReport { ok: false, error: msg.clone() }
+    let _ = cm_write_stdout(post.migrate_report_json(rep))
+    1u8
+}
+
+/// Runs `--migrate-from src_dir` into `dst_db_path`, auto-detecting Rust (`inbox.sqlite`) or
+/// Blood preview (`mail.sqlite3`), printing the JSON `MigrateReport` to stdout and returning
+/// 0 on success or 1 on failure.
+pub fn migrate_cli(src_dir: str, dst_db_path: str) -> u8
+    needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Time, std.sys.Stdio } {
+    let sdir: str = cm_trim_slash(src_dir)
+    let dst_dir: str = std.path.parent(dst_db_path) ?? "."
+    if sdir.len() == 0 || dst_dir.len() == 0 {
+        return migrate_cli_error("invalid migration source or destination path")
+    }
+    let resolved: str = sdir.clone()
+    let is_rust: bool = std.sys.Fs.exists("${resolved}/inbox.sqlite") ?? false
+    let is_blood: bool = !is_rust && (std.sys.Fs.exists("${resolved}/mail.sqlite3") ?? false)
+    if !is_rust && !is_blood {
+        let nested: str = "${sdir}/profile"
+        if std.sys.Fs.exists("${nested}/inbox.sqlite") ?? false {
+            resolved = nested
+            is_rust = true
+        } else if std.sys.Fs.exists("${nested}/mail.sqlite3") ?? false {
+            resolved = nested
+            is_blood = true
+        }
+    }
+    if !is_rust && !is_blood {
+        return migrate_cli_error("no inbox.sqlite or mail.sqlite3 found in ${sdir}")
+    }
+    let rep: post.MigrateReport = if is_rust {
+        migrate_rust_profile(resolved, dst_db_path)
+    } else {
+        migrate_blood_preview(resolved, dst_dir)
+    }
+    if rep.ok {
+        std.sys.Stdio.eprintln(migrate_summary_line(rep))
+    }
+    let _ = cm_write_stdout(post.migrate_report_json(rep))
+    if rep.ok { 0u8 } else { 1u8 }
+}

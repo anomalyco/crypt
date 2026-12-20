@@ -1,0 +1,207 @@
+/// Settings › Appearance's theme and accent, and the command menu's rows for them
+/// (docs/style.md, Appearance and Detent × Strata): a well of one cell a theme, nine round
+/// swatches for the accent, and the quiet link after Density that puts the mode, the theme,
+/// the accent and the rows' height back once something differs. Nothing here keeps state:
+/// every node is declared from `Shell`, every control sends `Act.Appearance`, and every
+/// colour is `Look`'s or `accent_color`'s.
+namespace crypt
+
+/// The theme's well and the accents' strip are as tall as Density's well (`prf_density`).
+const APV_WELL_H: f32 = 34.0
+/// A swatch: the ring that marks the accent in force, and the colour inside it. The ring's
+/// 2 pt line leaves 2 pt of the sheet round the colour.
+const APV_RING: f32 = 24.0
+const APV_DOT: f32 = 16.0
+/// The sheet's inner width from which the row has room to name an accent beside the strip.
+const APV_NAME_FROM: f32 = 400.0
+/// "Reset appearance" stands in a row this tall: the link's 24 pt with 3 pt over and under.
+const APV_RESET_H: f32 = 30.0
+
+/// How much taller Settings stands for these rows (prefs.blood `prf_height`): the theme's and
+/// the accent's, and the way back only while something differs.
+pub fn appearance_prefs_height(s: Shell) -> f32 {
+    let reset: f32 = if appearance_default(s.prefs) { 0.0 } else { APV_RESET_H }
+    2.0 * PRF_ROW_H + reset
+}
+
+/// One theme of the well: a key's face while it is the one in force, else quiet words on the
+/// well's floor (the density's cell, prefs.blood `prf_cell`, with a message of its own).
+fn apv_cell(s: Shell, k: Look, t: Theme, mut v: ui.slab.View<Act>) {
+    let chosen = s.prefs.theme == t
+    let weight = if chosen { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+    v.button_box(t.id(), t.name(), .Fill, .Fill, font_mid(PT_META, weight), Act.Appearance { act: .Theme { which: t } })
+    let id = v.last_id()
+    if chosen {
+        let face = key_style(k, false, false, R_CELL)
+        v.style(ui.slab.Style { pad: insets(4.0, 5.0, 4.0, 5.0), focus_for: id, ..face })
+    } else {
+        v.style(ui.slab.Style {
+            fill_color: .Some(ui.Color.clear()), ink_color: .Some(if id == s.hover { k.text } else { k.muted })
+            pad: insets(4.0, 5.0, 4.0, 5.0), radius: R_CELL, focus_for: id
+        })
+    }
+    v.describe(if chosen { ui.slab.SELECTABLE | ui.slab.SELECTED } else { ui.slab.SELECTABLE }, "")
+}
+
+fn apv_mode_cell(s: Shell, k: Look, m: AppearanceMode, mut v: ui.slab.View<Act>) {
+    let chosen = s.prefs.appearance == m
+    let weight = if chosen { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+    v.button_box(m.id(), m.name(), .Fill, .Fill, font_mid(PT_META, weight), Act.Appearance { act: .Mode { which: m } })
+    let id = v.last_id()
+    if chosen {
+        let face = key_style(k, false, false, R_CELL)
+        v.style(ui.slab.Style { pad: insets(4.0, 5.0, 4.0, 5.0), focus_for: id, ..face })
+    } else {
+        v.style(ui.slab.Style {
+            fill_color: .Some(ui.Color.clear()), ink_color: .Some(if id == s.hover { k.text } else { k.muted })
+            pad: insets(4.0, 5.0, 4.0, 5.0), radius: R_CELL, focus_for: id
+        })
+    }
+    v.describe(if chosen { ui.slab.SELECTABLE | ui.slab.SELECTED } else { ui.slab.SELECTABLE }, "")
+}
+
+/// The appearance mode: System, Light, or Dark in a well of three cells (same height as a row).
+pub fn appearance_mode_row(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+    let row = v.aligned("appearance-mode", .Fill, .Fixed(PRF_ROW_H), 12.0, .Center)
+    label(mut v, "name", "Mode", font(PT_CONTROL, ui.FACE_REGULAR), k.text)
+    v.spacer("gap", .Fill, .Fixed(1.0))
+    let cells = v.row("cells", .Fixed(PRF_CELLS_W), .Fixed(APV_WELL_H), 0.0)
+    let floor = well_style(k, k.well_sheet, R_WELL)
+    v.style(ui.slab.Style { pad: ui.slab.Insets.all(3.0), ..floor })
+    for m in APPEARANCE_MODES { apv_mode_cell(s, k, m, mut v) }
+    v.end(move cells)
+    v.end(move row)
+}
+
+/// The theme: a well of one cell a theme, the one in force a key, as Density's is.
+fn apv_theme(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+    let row = v.aligned("theme", .Fill, .Fixed(PRF_ROW_H), 12.0, .Center)
+    label(mut v, "name", "Theme", font(PT_CONTROL, ui.FACE_REGULAR), k.text)
+    v.spacer("gap", .Fill, .Fixed(1.0))
+    let cells = v.row("cells", .Fixed(PRF_CELLS_W), .Fixed(APV_WELL_H), 0.0)
+    let floor = well_style(k, k.well_sheet, R_WELL)
+    v.style(ui.slab.Style { pad: ui.slab.Insets.all(3.0), ..floor })
+    for t in THEMES { apv_cell(s, k, t, mut v) }
+    v.end(move cells)
+    v.end(move row)
+}
+
+/// One accent's swatch: the whole target is its press, and over it a ring with the colour
+/// inside, as the theme in force tunes it. The accent in force is ringed in the text's ink
+/// with a check in the page's tone on the colour (every accent holds 4.5:1 against the page);
+/// another under the pointer lifts its ring's circle, as a sheet's row lifts.
+///
+/// Geometry: nine targets share the strip, each 246 / 9 = 27.33 pt wide and 34 tall, so the
+/// 24 pt ring stands 1.67 pt inside its target's sides and 5 pt inside its top and foot. The
+/// ring's 2 pt line runs from 10 to 12 pt from the centre and the colour ends at 8. The keys'
+/// ring is the ring's own (`focus_for`), so it is round about the round colour: the toolkit
+/// sets it 3.5 pt outside the ring, 1.5 pt wide, from 14 to 15.5 pt from the centre. The next
+/// swatch's ring begins 27.33 - 12 = 15.33 pt from this centre and its colour at 19.33, so
+/// the keys' ring meets a ringed neighbour edge to edge and crosses nothing.
+fn apv_swatch(s: Shell, k: Look, a: Accent, chosen: bool, mut v: ui.slab.View<Act>) {
+    let cell = v.stack(a.id(), .Fill, .Fill)
+    v.button_box("pick", "", .Fill, .Fill, ui.slab.Font.body(), Act.Appearance { act: .Accent { which: a } })
+    let id = v.last_id()
+    v.style(ui.slab.Style { fill_color: .Some(ui.Color.clear()), ink_color: .Some(ui.Color.clear()) })
+    v.describe(if chosen { ui.slab.SELECTABLE | ui.slab.SELECTED } else { ui.slab.SELECTABLE }, a.name())
+
+    let art = v.aligned("art", .Fill, .Fill, 0.0, .Center)
+    v.decorative()
+    v.spacer("lead", .Fill, .Fixed(1.0))
+    let ring = v.aligned("ring", .Fixed(APV_RING), .Fixed(APV_RING), 0.0, .Center)
+    v.style(ui.slab.Style {
+        corners: .Circle, focus_for: id
+        fill_color: .Some(if !chosen && id == s.hover { k.sheet_lift } else { ui.Color.clear() })
+        border_w: if chosen { 2.0 } else { 0.0 }, border_color: .Some(if chosen { k.text } else { ui.Color.clear() })
+    })
+    v.spacer("lead", .Fill, .Fixed(1.0))
+    let dot = v.aligned("dot", .Fixed(APV_DOT), .Fixed(APV_DOT), 0.0, .Center)
+    v.style(ui.slab.Style { corners: .Circle, fill_color: .Some(accent_color(s.prefs.theme, a, k.dark)) })
+    if chosen {
+        v.spacer("lead", .Fill, .Fixed(1.0))
+        symbol(mut v, "check", "checkmark", 10.0, 9.0, k.tray)
+        v.spacer("trail", .Fill, .Fixed(1.0))
+    }
+    v.end(move dot)
+    v.spacer("trail", .Fill, .Fixed(1.0))
+    v.end(move ring)
+    v.spacer("trail", .Fill, .Fixed(1.0))
+    v.end(move art)
+    v.end(move cell)
+}
+
+/// The accent: a name, then the nine swatches in a strip as wide as the wells over and under
+/// it, so the three controls stand in one column. The name is the accent's in force; while the
+/// pointer or the keys are on a swatch it is that one's, so a colour can be read before it is
+/// chosen. Where the sheet is narrow the strip stands alone.
+fn apv_accent(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
+    let now = s.prefs.accent
+    let row = v.aligned("accent", .Fill, .Fixed(PRF_ROW_H), 12.0, .Center)
+    // A swatch's press is `cells` > the accent's id > `pick` under this row (`apv_swatch`).
+    let strip = v.last_id().child("cells")
+    label(mut v, "name", "Accent", font(PT_CONTROL, ui.FACE_REGULAR), k.text)
+    v.spacer("gap", .Fill, .Fixed(1.0))
+    if inner >= APV_NAME_FROM {
+        let named = now
+        for a in ACCENTS {
+            if strip.child(a.id()).child("pick") == s.focus { named = a }
+        }
+        for a in ACCENTS {
+            if strip.child(a.id()).child("pick") == s.hover { named = a }
+        }
+        label(mut v, "which", named.name(), font(PT_META, ui.FACE_REGULAR), k.muted)
+    }
+    let cells = v.row("cells", .Fixed(PRF_CELLS_W), .Fixed(APV_WELL_H), 0.0)
+    for a in ACCENTS { apv_swatch(s, k, a, a == now, mut v) }
+    v.end(move cells)
+    v.end(move row)
+}
+
+/// The theme's row then the accent's, after "Dark appearance" and before Density (prefs.blood
+/// `prf_content`).
+pub fn appearance_prefs(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
+    apv_theme(s, k, mut v)
+    apv_accent(s, k, inner, mut v)
+}
+
+/// "Reset appearance", after Density: the quiet link at the row's end, where this sheet puts
+/// its links. It is there only while something differs from how the appearance comes.
+pub fn appearance_reset_row(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+    if appearance_default(s.prefs) { return }
+    let row = v.aligned("reset-appearance", .Fill, .Fixed(APV_RESET_H), 0.0, .Center)
+    v.spacer("lead", .Fill, .Fixed(1.0))
+    setup_link(s, k, "go", "Reset appearance", "", Act.Appearance { act: .Reset }, mut v)
+    v.end(move row)
+}
+
+/// A choice's row in the command menu; the one in force says so (palette.blood `pal_density`).
+fn apv_offer(mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>, query: str, title: str, current: bool, also: str,
+    move act: Act) {
+    pal_offer(mut table, mut hits, query, title, if current { "Current" } else { "" }, "", also, move act)
+}
+
+/// The command menu's rows: every theme, every accent, every text size, and the way back
+/// while something differs (palette.blood `pal_commands`, after the density's rows).
+pub fn appearance_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    for m in APPEARANCE_MODES {
+        let name = m.name()
+        apv_offer(mut table, mut hits, query, "Appearance: $name", s.prefs.appearance == m, "theme mode system light dark",
+            Act.Appearance { act: .Mode { which: m } })
+    }
+    for t in THEMES {
+        let name = t.name()
+        apv_offer(mut table, mut hits, query, "Theme: $name", s.prefs.theme == t, "appearance colors look",
+            Act.Appearance { act: .Theme { which: t } })
+    }
+    for a in ACCENTS {
+        let name = a.name()
+        apv_offer(mut table, mut hits, query, "Accent: $name", s.prefs.accent == a, "appearance color",
+            Act.Appearance { act: .Accent { which: a } })
+    }
+    // Every text size, where the window can take one (text_size_view.blood).
+    text_size_commands(s, query, mut table, mut hits)
+    if !appearance_default(s.prefs) {
+        pal_offer(mut table, mut hits, query, "Reset appearance", "", "", "theme accent density text size colors default",
+            Act.Appearance { act: .Reset })
+    }
+}

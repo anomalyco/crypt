@@ -1,0 +1,192 @@
+namespace crypt
+
+@derive(Clone)
+pub struct FromAddress {
+    address: str
+    name: str
+    preferred: bool
+    suggestion: str
+}
+
+fn verified_addresses(account: std.json.Value) -> Vec<FromAddress> {
+    let options: Vec<FromAddress> = []
+    let rows = field(account, "identities")
+    for i in 0..std.num.min<u64>(length(rows), 256) {
+        let row = wire_at(rows, i)
+        let address = word(row, "address")
+        if wire_flag(row, "verified") && letter.mailbox_valid(address) {
+            options.push(FromAddress { address, name: word(row, "name"), suggestion: word(row, "signature"), preferred: wire_flag(row, "default") })
+        }
+    }
+    options
+}
+
+fn sender_aliases_of(account: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let rows = field(account, "sender_aliases")
+    for i in 0..std.num.min<u64>(length(rows), 128) {
+        let pat = word(wire_at(rows, i), "pattern")
+        if post.sender_alias_normalize(pat) is .Some(norm) && !out.contains(norm) {
+            out.push(norm)
+        }
+    }
+    out
+}
+
+fn from_alias_match(a: Account, address: str) -> Option<str> {
+    for pat in a.aliases {
+        if post.sender_alias_matches(pat, address) { return .Some(pat.clone()) }
+    }
+    .None
+}
+
+fn from_has_aliases(s: Shell, account: str) -> bool {
+    for a in s.dir.accounts {
+        if a.id == account { return a.aliases.len() > 0 }
+    }
+    false
+}
+
+fn from_choices(s: Shell) -> bool {
+    for a in s.dir.accounts {
+        if a.id != s.draft.account || a.senders.len() == 0 { continue }
+        return a.senders.len() > 1 || a.aliases.len() > 0 || !a.senders[0].address.eq_ignore_ascii_case(s.draft.from)
+    }
+    false
+}
+
+fn from_hint(s: Shell) -> str {
+    if from_has_aliases(s, s.palette.naming) { "From — pick or type an alias" } else { "From" }
+}
+
+fn from_default_hint(s: Shell) -> str {
+    if from_has_aliases(s, s.palette.naming) { "Default sender — pick or type an alias" } else { "Default sender" }
+}
+
+fn from_empty(s: Shell) -> str {
+    let typed = std.text.trim(s.palette.query.value)
+    if from_has_aliases(s, s.palette.naming) && typed.len() > 0 && letter.mailbox_valid(typed) {
+        return "Doesn’t match a saved alias for this account"
+    }
+    if from_has_aliases(s, s.palette.naming) && typed.len() > 0 {
+        return "Type an address matching a saved alias"
+    }
+    "No addresses match"
+}
+
+fn alias_empty(s: Shell) -> str {
+    let typed = std.text.trim(s.palette.query.value)
+    if typed.len() == 0 { return "Type an alias or wildcard, like *@*.domain.com" }
+    "Use name@domain.com, *@domain.com, or *@*.domain.com"
+}
+
+fn alias_keeps(s: Shell, msg: Act) -> bool {
+    s.palette.open && s.palette.mode == PaletteMode.SenderAliases && msg is .AliasAdd { .. } | .AliasRemove { .. }
+}
+
+fn sender_menu(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let editing = s.palette.mode == PaletteMode.FromDraft
+    for a in s.dir.accounts {
+        if a.id != s.palette.naming { continue }
+        // If typing a concrete address matching a saved alias/wildcard pattern (not already listed),
+        // offer it first so manual From override works without enumerating every alias.
+        if query.len() > 0 && letter.mailbox_valid(query) {
+            let typed = post.lower(query)
+            if from_alias_match(a, typed) is .Some(pat) {
+                let listed = editing && s.draft.from.eq_ignore_ascii_case(typed)
+                for sender in a.senders {
+                    if sender.address.eq_ignore_ascii_case(typed) { listed = true; break }
+                }
+                if !listed {
+                    let act = if editing { Act.FromPick { draft: s.draft.id.clone(), address: typed.clone() } }
+                        else { Act.FromDefault { account: a.id.clone(), address: typed.clone() } }
+                    let at = table.len()
+                    table.push(PaletteItem { title: "Use ${typed}", detail: "Matches ${pat}", keys: "↩", act: move act })
+                    hits.push(PalHit { score: 0, at })
+                }
+            }
+        }
+        // When editing a reply whose From is a wildcard-matched alias outside a.senders, keep it visible.
+        if editing && s.draft.from.len() > 0 {
+            let listed = false
+            for sender in a.senders {
+                if sender.address.eq_ignore_ascii_case(s.draft.from) { listed = true; break }
+            }
+            if !listed {
+                pal_offer(mut table, mut hits, query, s.draft.from, "Current", "", "alias",
+                    .FromPick { draft: s.draft.id.clone(), address: s.draft.from.clone() })
+            }
+        }
+        for sender in a.senders {
+            let chosen = if editing { s.draft.from.eq_ignore_ascii_case(sender.address) } else { sender.preferred }
+            let detail = if chosen { "Current" } else { sender.name.clone() }
+            let act = if editing { Act.FromPick { draft: s.draft.id.clone(), address: sender.address.clone() } }
+                else { Act.FromDefault { account: a.id.clone(), address: sender.address.clone() } }
+            pal_offer(mut table, mut hits, query, sender.address, detail, "", sender.name, move act)
+        }
+        if !editing {
+            pal_offer(mut table, mut hits, query, "Use provider default", a.name, "", "reset",
+                .FromDefault { account: a.id.clone(), address: "" })
+        }
+        if editing && query.len() == 0 && a.aliases.len() > 0 {
+            let summary = if a.aliases.len() == 1 { a.aliases[0].clone() } else { "${a.aliases[0]} + ${a.aliases.len() - 1} more" }
+            table.push(PaletteItem { title: "Manage sender aliases", detail: summary, keys: "",
+                act: .AliasesOpen { account: a.id.clone() } })
+        }
+    }
+}
+
+fn alias_menu(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let low_q = post.lower(query)
+    for a in s.dir.accounts {
+        if a.id != s.palette.naming { continue }
+        if query.len() > 0 && post.sender_alias_normalize(query) is .Some(norm) && !a.aliases.contains(norm) {
+            let at = table.len()
+            table.push(PaletteItem { title: "Add ${norm}", detail: post.sender_alias_kind(norm), keys: "↩",
+                act: .AliasAdd { account: a.id.clone(), pattern: norm } })
+            hits.push(PalHit { score: 0, at })
+        }
+        for i in 0..a.aliases.len() {
+            let pat = a.aliases[i]
+            let kind = post.sender_alias_kind(pat)
+            if query.len() == 0 {
+                table.push(PaletteItem { title: pat.clone(), detail: "${kind} · Remove", keys: "",
+                    act: .AliasRemove { account: a.id.clone(), pattern: pat.clone() } })
+            } else if post.lower(pat).contains(low_q) || fuzzy_score(query, "${pat} ${kind}") is .Some(_) {
+                let at = table.len()
+                table.push(PaletteItem { title: pat.clone(), detail: "${kind} · Remove", keys: "",
+                    act: .AliasRemove { account: a.id.clone(), pattern: pat.clone() } })
+                hits.push(PalHit { score: 10 + i, at })
+            }
+        }
+    }
+}
+
+/// Editing the draft never changes an account default. Recheck the directory
+/// and the draft id because a reply can arrive while the chooser is open.
+fn choose_from(mut s: Shell, draft: str, address: str) {
+    if !s.draft.open || s.draft.locked() || s.draft.id != draft || draft == "" { return }
+    for a in s.dir.accounts {
+        if a.id != s.draft.account { continue }
+        let chosen = ""
+        for sender in a.senders {
+            if sender.address.eq_ignore_ascii_case(address) {
+                chosen = sender.address.clone()
+                break
+            }
+        }
+        if chosen == "" && letter.mailbox_valid(address) && from_alias_match(a, address) is .Some(_) {
+            chosen = post.lower(address)
+        }
+        if chosen != "" {
+            if !s.draft.from.eq_ignore_ascii_case(chosen) {
+                s.draft.from = chosen
+                s.draft.chose_from = true
+                signature_match(mut s)
+                draft_edited(mut s)
+            }
+            return
+        }
+    }
+    s.draft.fault = "This address is no longer available."
+}

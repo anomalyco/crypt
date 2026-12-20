@@ -1,0 +1,315 @@
+/// The impostor guard in `impostor.blood` holds a sender's domain against a familiar one
+/// for look-alike letters, a typo or a borrowed brand name. This is pure text: no table
+/// is read and nothing is kept.
+namespace post
+
+/// At a mailbox provider, two addresses with the same domain can belong to strangers.
+const IMP_LK_FREE_MAIL: [str; 24] = [
+    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "msn.com",
+    "yahoo.com", "ymail.com", "icloud.com", "me.com", "mac.com", "aol.com",
+    "proton.me", "protonmail.com", "gmx.com", "gmx.de", "web.de", "mail.com",
+    "zoho.com", "fastmail.com", "hey.com", "yandex.ru", "qq.com", "163.com",
+]
+
+/// Domains whose names an impostor might borrow, in the order the guard tries them.
+pub const IMP_BRANDS: [str; 47] = [
+    "paypal.com", "apple.com", "icloud.com", "google.com", "gmail.com", "microsoft.com",
+    "outlook.com", "office.com", "live.com", "amazon.com", "netflix.com", "facebook.com",
+    "instagram.com", "whatsapp.com", "linkedin.com", "dropbox.com", "docusign.com", "docusign.net",
+    "chase.com", "wellsfargo.com", "bankofamerica.com", "citibank.com", "americanexpress.com", "capitalone.com",
+    "coinbase.com", "binance.com", "stripe.com", "github.com", "adobe.com", "ebay.com",
+    "fedex.com", "dhl.com", "usps.com", "irs.gov", "spotify.com", "steampowered.com",
+    "steamcommunity.com", "twitter.com", "zoom.us", "slack.com", "intuit.com", "venmo.com",
+    "revolut.com", "hsbc.com", "barclays.co.uk", "santander.co.uk", "natwest.com",
+]
+
+/// Whether `domain`, already in lower case, names a mailbox provider.
+pub fn imp_free_mail(domain: str) -> bool {
+    for name in IMP_LK_FREE_MAIL {
+        if name == domain { return true }
+    }
+    false
+}
+
+/// What follows the last '@' of an address, or "" when there is none.
+pub fn imp_domain_of(address: str) -> str {
+    let i: u64 = address.len()
+    while i > 0 {
+        if address.byte(i - 1) == '@' { return address[i..address.len()].clone() }
+        i -= 1
+    }
+    ""
+}
+
+/// The last name before the suffix, with the suffix: "a.b.example.co.uk" is "example.co.uk".
+pub fn imp_registrable(domain: str) -> str {
+    let text: str = lower(domain)
+    let end: u64 = text.len()
+    while end > 0 && text.byte(end - 1) == '.' { end -= 1 }
+    let whole: str = text[0..end].clone()
+    let labels: Vec<str> = []
+    for label in whole.split(".") {
+        if label.len() > 0 { labels.push(label.clone()) }
+    }
+    let n: u64 = labels.len()
+    if n <= 2 { return std.text.join(labels, ".") }
+    let mid: str = labels[n - 2]
+    let last: str = labels[n - 1]
+    let two_level: bool = last.len() == 2 && (mid == "co" || mid == "com" || mid == "org" || mid == "net"
+        || mid == "ac" || mid == "gov" || mid == "ne" || mid == "or")
+    if two_level { return "${labels[n - 3]}.${mid}.${last}" }
+    "${mid}.${last}"
+}
+
+/// Punycode arithmetic is limited to 32 bits even though the working numbers are wider.
+const IMP_LK_MAX: u64 = 4294967295
+
+/// The bias to use for the next number in a punycode label (RFC 3492, section 6.1).
+fn imp_lk_adapt(delta: u64, points: u64, first: bool) -> u64 {
+    let d: u64 = if first { delta / 700 } else { delta / 2 }
+    d += d / points
+    let k: u64 = 0
+    while d > 455 {
+        d = d / 35
+        k += 36
+    }
+    k + (d * 36) / (d + 38)
+}
+
+/// One label after "xn--". The last dash leaves the plain letters before it, except that
+/// a dash at byte zero stays among the digits and makes the label unreadable.
+fn imp_lk_punycode(rest: str) -> Option<str> {
+    if rest.len() > 255 { return .None }
+    let basic: u64 = 0
+    for j in 0..rest.len() {
+        let b: u8 = rest.byte(j)
+        if b >= 128 { return .None }
+        if b == '-' { basic = j }
+    }
+    let out: Vec<u32> = []
+    for j in 0..basic { out.push(rest.byte(j).to_u32()) }
+    let at: u64 = if basic > 0 { basic + 1 } else { 0 }
+    let n: u64 = 128
+    let bias: u64 = 72
+    let i: u64 = 0
+    while at < rest.len() {
+        let prev: u64 = i
+        let w: u64 = 1
+        let k: u64 = 36
+        while true {
+            if at >= rest.len() { return .None }
+            let b: u8 = rest.byte(at)
+            at += 1
+            let digit: u64 = if b >= 'a' && b <= 'z' {
+                (b - 'a').to_u64()
+            } else if b >= 'A' && b <= 'Z' {
+                (b - 'A').to_u64()
+            } else if b >= '0' && b <= '9' {
+                (b - '0').to_u64() + 26
+            } else {
+                return .None
+            }
+            if digit > (IMP_LK_MAX - i) / w { return .None }
+            i += digit * w
+            let t: u64 = if k <= bias { 1 } else if k >= bias + 26 { 26 } else { k - bias }
+            if digit < t { break }
+            let radix: u64 = 36 - t
+            if w > IMP_LK_MAX / radix { return .None }
+            w *= radix
+            k += 36
+        }
+        let points: u64 = out.len() + 1
+        bias = imp_lk_adapt(i - prev, points, prev == 0)
+        if i / points > IMP_LK_MAX - n { return .None }
+        n += i / points
+        i = i % points
+        if n > 1114111 || (n >= 55296 && n <= 57343) { return .None }
+        // The remainder is an insertion point from zero through out.len(), inclusive.
+        let next: Vec<u32> = []
+        for j in 0..i { next.push(out[j]) }
+        next.push(n.to_u32())
+        for j in i..out.len() { next.push(out[j]) }
+        out = next
+        i += 1
+    }
+    let text: std.bytes.Bytes = std.bytes.Bytes.with_capacity(out.len())
+    for c in out { text.push_str(std.text.from_scalar(c)) }
+    .Some(text.to_str() ?? "")
+}
+
+/// The letters each punycode label stands for. Empty labels keep their dots and a label
+/// that cannot be read stays exactly as written.
+pub fn imp_decoded(domain: str) -> str {
+    if !domain.contains("xn--") { return domain.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(domain.len())
+    let first: bool = true
+    for label in domain.split(".") {
+        if !first { out.push_byte('.') }
+        first = false
+        if label.starts_with("xn--") {
+            if imp_lk_punycode(label[4..label.len()]) is .Some(text) {
+                out.push_str(text)
+                continue
+            }
+        }
+        out.push_str(label)
+    }
+    out.to_str() ?? ""
+}
+
+/// The Latin letter a look-alike character prints as.
+fn imp_lk_latin(c: u32) -> u32 {
+    if c < 128 { return c }
+    if c == 0x0430 { return 'a' }
+    if c == 0x0435 { return 'e' }
+    if c == 0x043e { return 'o' }
+    if c == 0x0440 { return 'p' }
+    if c == 0x0441 { return 'c' }
+    if c == 0x0443 { return 'y' }
+    if c == 0x0445 { return 'x' }
+    if c == 0x0456 { return 'i' }
+    if c == 0x0458 { return 'j' }
+    if c == 0x0455 { return 's' }
+    if c == 0x0501 { return 'd' }
+    if c == 0x0261 { return 'g' }
+    if c == 0x03bf { return 'o' }
+    if c == 0x03b1 { return 'a' }
+    if c == 0x03bd { return 'v' }
+    if c == 0x03c4 { return 't' }
+    if c == 0x03b9 { return 'i' }
+    if c == 0x03ba { return 'k' }
+    if c == 0x03c1 { return 'p' }
+    c
+}
+
+/// A label reduced to the letters it can be mistaken for. Read pairs before dropping
+/// punctuation: "c1" looks like "cl" then "d", but "r-n" never looked like "m".
+pub fn imp_skeleton(label: str) -> str {
+    let text: str = std.text.lower(label)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let d: std.text.Decoded = std.text.decode_char(text, i)
+        let c: u32 = imp_lk_latin(d.c)
+        if c == '0' { out.push_byte('o') }
+        else if c == '1' || c == '|' { out.push_byte('l') }
+        else if c == '5' { out.push_byte('s') }
+        else if c == '3' { out.push_byte('e') }
+        else if c == '@' { out.push_byte('a') }
+        else if c < 128 { out.push_byte(c.to_u8()) }
+        else {
+            for k in 0..d.len { out.push_byte(text.byte(i + k)) }
+        }
+        i += d.len
+    }
+    let name: str = out.to_str() ?? ""
+    if name.contains("rn") { name = std.text.join(name.split("rn"), "m") }
+    if name.contains("vv") { name = std.text.join(name.split("vv"), "w") }
+    if name.contains("cl") { name = std.text.join(name.split("cl"), "d") }
+    if name.contains("-") { name = std.text.join(name.split("-"), "") }
+    if name.contains("_") { name = std.text.join(name.split("_"), "") }
+    name
+}
+
+/// Exactly one letter added, lost or changed, or two neighbours swapped. Peel off the
+/// matching ends by byte, then read at most two whole characters on each side.
+pub fn imp_one_off(a: str, b: str) -> bool {
+    let limit: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let p: u64 = 0
+    while p < limit && a.byte(p) == b.byte(p) { p += 1 }
+    while p > 0 && !a.is_char_boundary(p) { p -= 1 }
+    let s: u64 = 0
+    while s < limit - p && a.byte(a.len() - s - 1) == b.byte(b.len() - s - 1) { s += 1 }
+    while s > 0 && !a.is_char_boundary(a.len() - s) { s -= 1 }
+
+    let end_a: u64 = a.len() - s
+    let end_b: u64 = b.len() - s
+    if p == end_a { return p < end_b && std.text.decode_char(b, p).len == end_b - p }
+    if p == end_b { return std.text.decode_char(a, p).len == end_a - p }
+    let x: std.text.Decoded = std.text.decode_char(a, p)
+    let y: std.text.Decoded = std.text.decode_char(b, p)
+    let next_a: u64 = p + x.len
+    let next_b: u64 = p + y.len
+    if next_a >= end_a || next_b >= end_b { return next_a == end_a && next_b == end_b }
+    let tail_a: std.text.Decoded = std.text.decode_char(a, next_a)
+    let tail_b: std.text.Decoded = std.text.decode_char(b, next_b)
+    next_a + tail_a.len == end_a && next_b + tail_b.len == end_b && x.c == tail_b.c && y.c == tail_a.c
+}
+
+/// A domain ready to compare, so a page of messages can use the same references throughout.
+pub struct imp_Shape {
+    /// The registrable domain as given: the sender's `reg` or the reference itself.
+    domain: str
+    /// The sender's whole domain, punycode decoded and ASCII letters lowered; "" for a reference.
+    full: str
+    /// The first label of the registrable domain, decoded for a sender.
+    label: str
+    /// Everything after its first dot ("com", "co.uk"), or "" when there is no dot.
+    suffix: str
+    /// How many Unicode scalars the label holds.
+    count: u64
+    /// The letters the label can be mistaken for, from `imp_skeleton`.
+    skeleton: str
+    /// A reference in `IMP_BRANDS`; false for a sender.
+    brand: bool
+}
+
+/// The parts both sides use, read from `text` while keeping the original domain.
+fn imp_lk_shape(domain: str, text: str) -> imp_Shape {
+    let dot: u64 = text.find(".") ?? text.len()
+    let label: str = text[0..dot].clone()
+    let suffix: str = if dot < text.len() { text[dot + 1..text.len()].clone() } else { "" }
+    let count: u64 = std.text.char_count(label)
+    let skeleton: str = imp_skeleton(label)
+    imp_Shape { domain: domain.clone(), full: "", label: label, suffix: suffix, count: count, skeleton: skeleton, brand: false }
+}
+
+/// A sender is read by the letters its domains stand for, including any subdomains.
+pub fn imp_sender_shape(full: str, reg: str) -> imp_Shape {
+    let shape: imp_Shape = imp_lk_shape(reg, imp_decoded(reg))
+    shape.full = lower(imp_decoded(full))
+    shape
+}
+
+/// A familiar domain is read as written, even when a label starts with "xn--".
+pub fn imp_reference_shape(r: str) -> imp_Shape {
+    let shape: imp_Shape = imp_lk_shape(r, r)
+    for name in IMP_BRANDS {
+        if name == r {
+            shape.brand = true
+            break
+        }
+    }
+    shape
+}
+
+/// Whether a whole dash-separated piece of a longer label names the brand.
+fn imp_lk_piece(label: str, name: str) -> bool {
+    if label.len() <= name.len() { return false }
+    let start: u64 = 0
+    for i in 0..label.len() {
+        if label.byte(i) == '-' {
+            if i - start == name.len() && label[start..i] == name { return true }
+            start = i + 1
+        }
+    }
+    label.len() - start == name.len() && label[start..label.len()] == name
+}
+
+/// A look-alike spelling, a single typo in a long name under the same suffix, a brand
+/// between dashes or a brand's whole domain at the front of someone else's.
+pub fn imp_alike(sender: imp_Shape, reference: imp_Shape) -> bool {
+    if reference.count >= 4 && sender.skeleton == reference.skeleton && sender.label != reference.label { return true }
+    if reference.count >= 6 && sender.suffix == reference.suffix {
+        let gap: u64 = if sender.count >= reference.count {
+            sender.count - reference.count
+        } else {
+            reference.count - sender.count
+        }
+        if gap <= 1 && imp_one_off(sender.label, reference.label) { return true }
+    }
+    if !reference.brand { return false }
+    if reference.count >= 5 && sender.label != reference.label && imp_lk_piece(sender.label, reference.label) { return true }
+    let dot: u64 = reference.domain.len()
+    sender.full.len() > dot && sender.full.byte(dot) == '.' && sender.full.starts_with(reference.domain)
+}

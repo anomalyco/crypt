@@ -1,0 +1,112 @@
+/// Expired sign-in mail. Each archive is an ordinary local edit; undo restores the mail
+/// but leaves the record that this sweep has already taken care of it.
+namespace post
+
+/// One untouched conversation and the part of its only message needed to recognize a code.
+struct detail_sw_Candidate {
+    account: str
+    thread: str
+    message: str
+    subject: str
+    body: str
+}
+
+/// Read the whole batch before an archive can change the inbox slots we are walking.
+fn detail_sw_candidates(mut db: sqlite.Db, cutoff: i64, oldest: i64) -> Vec<detail_sw_Candidate> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT s.account, s.thread, m.id, m.subject, substr(m.text, 1, 2000), m.preview
+        FROM mailboxes b
+        JOIN accounts a ON a.id = b.account
+        JOIN slots s ON s.mailbox = b.id AND s.account = b.account
+        JOIN threads t ON t.account = s.account AND t.id = s.thread
+        JOIN messages m ON m.rid = s.newest AND m.account = s.account AND m.thread = s.thread
+        WHERE b.role = 'inbox' AND a.kind IN ('local', 'synthetic')
+          AND s.date <= ?1 AND s.date >= ?2
+          AND s.messages = 1 AND s.unread = 1 AND s.starred = 0
+          AND t.messages = 1 AND m.from_me = 0
+          AND NOT EXISTS (SELECT 1 FROM placements p JOIN mailboxes x ON x.id = p.mailbox
+              WHERE p.rid = m.rid AND x.role IN ('junk', 'trash', 'sent', 'drafts'))
+          AND NOT EXISTS (SELECT 1 FROM org_pins p WHERE p.account = s.account AND p.thread = s.thread)
+          AND NOT EXISTS (SELECT 1 FROM org_followups f WHERE f.account = s.account AND f.thread = s.thread)
+          AND NOT EXISTS (SELECT 1 FROM watched w WHERE w.account = s.account AND w.thread = s.thread)
+          AND NOT EXISTS (SELECT 1 FROM mail_tasks k WHERE k.account = s.account AND k.thread = s.thread)
+          AND NOT EXISTS (SELECT 1 FROM signin_archived h WHERE h.account = s.account AND h.message = m.id)
+        ORDER BY s.date DESC, m.rid DESC LIMIT 200")?
+    defer { let _ = try st.close() }
+    st.bind_int(1, cutoff)?
+    st.bind_int(2, oldest)?
+    let rows: Vec<detail_sw_Candidate> = []
+    while st.step()? {
+        let body: str = st.text(4)?
+        if body.len() == 0 { body = st.text(5)? }
+        rows.push(detail_sw_Candidate {
+            account: st.text(0)?, thread: st.text(1)?, message: st.text(2)?,
+            subject: st.text(3)?, body,
+        })
+    }
+    rows
+}
+
+/// `Act` checks the current revision and advances it for each archive. Its `Action`
+/// names the op `Undo` takes; `NoChange` has no op.
+fn detail_sw_archive(mut db: sqlite.Db, item: detail_sw_Candidate, now_ms: u64) -> Option<i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let a: Out = Out.new()
+    a.obj()
+    a.field_uint("revision", revision(mut db)?)
+    a.key("target")
+    a.obj()
+    a.key("Thread")
+    a.key_value(item.account, item.thread)
+    a.end_obj()
+    a.key("view")
+    a.obj()
+    a.key("route")
+    a.obj()
+    a.field_text("scope", "Inboxes")
+    a.end_obj()
+    a.end_obj()
+    a.field_text("edit", "Archive")
+    a.end_obj()
+    let did: Out = Out.new()
+    ch_act(mut db, detail_args(a.finish()), now_ms, mut did)?
+    let answer: std.json.Value = detail_answer(move did)
+    opt_int(answer, "Action")?
+}
+
+/// Archive at most 200 local conversations, from fifteen minutes to seven days old.
+/// The caller's transaction covers both the edits and the record of each one.
+pub fn detail_sweep_signin(mut db: sqlite.Db, now_ms: u64) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if now_ms > 9223372036854775807 { return 0 }
+    if !detail_setting(mut db, DETAIL_AUTO_SIGNIN)? { return 0 }
+    let now: i64 = now_ms.to_i64()
+    let cutoff: i64 = now - 900000
+    let oldest: i64 = now - 604800000
+    let rows: Vec<detail_sw_Candidate> = detail_sw_candidates(mut db, cutoff, oldest)?
+    let count: u64 = 0
+    for item in rows {
+        if !detail_signin_code(item.subject, item.body) { continue }
+        let action: Option<i64> = detail_sw_archive(mut db, item, now_ms)?
+        if action is .Some(op) {
+            exec(mut db, "INSERT OR IGNORE INTO signin_archived (account, message, at_ms, op) VALUES (?1, ?2, ?3, ?4)",
+                [.Text(item.account.clone()), .Text(item.message.clone()), .Int(now), .Int(op)])?
+            count += 1
+        }
+    }
+    count
+}
+
+/// `SetAutoArchiveSignin`: turning it on also sweeps mail already in the inbox.
+pub fn detail_set_auto_archive_signin(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let on: bool = as_bool(args)?
+    if detail_set_setting(mut db, DETAIL_AUTO_SIGNIN, on)? { let _ = bump(mut db)? }
+    if on { let _ = detail_sweep_signin(mut db, now_ms)? }
+    out.text("Configured")
+}
+
+/// `SweepExpiredSignin`: how many conversations this pass archived.
+pub fn detail_sweep_expired_signin(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !is_null(args) { fail invalid() }
+    let n: u64 = detail_sweep_signin(mut db, now_ms)?
+    out.obj()
+    out.field_uint("Count", n)
+    out.end_obj()
+}

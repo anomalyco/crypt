@@ -1,0 +1,130 @@
+namespace crypt
+
+/// The installed client is selected for this attempt by the person at the
+/// keyboard. No mail, saved setting, service command or pasted URL can start it.
+pub struct GoogleSignIn {
+    ticket: u64
+    address: str
+    account: str
+    client: provider.ConsentClient
+}
+
+fn google_client(raw: [u8]) -> Option<provider.ConsentClient> {
+    if raw.len() == 0 || raw.len() > 65_536 { return .None }
+    let value = std.json.decode_value_bytes(raw, 6) ?? return .None
+    let .Object { keys, values } = value else { return .None }
+    if keys.len() != 1 || keys.get(0) != "installed" { return .None }
+    let meta = values.get(0)
+    let .Object { keys: names, values: parts } = meta else { return .None }
+    if names.len() > 32 { return .None }
+    for i in 0..names.len() {
+        for j in 0..i { if names.get(j) == names.get(i) { return .None } }
+        match names.get(i) {
+            "client_secret" | "client_id" => if !(parts.get(i) is .Str { .. }) { return .None }
+            "auth_uri" => if word(meta, "auth_uri") != "https://accounts.google.com/o/oauth2/auth" &&
+                word(meta, "auth_uri") != provider.CONSENT_AUTHORIZE { return .None }
+            "token_uri" => if word(meta, "token_uri") != "https://oauth2.googleapis.com/token" { return .None }
+            _ => ()
+        }
+    }
+    let client = provider.consent_client(word(meta, "client_id"), word(meta, "client_secret")) catch { _ => return .None }
+    .Some(move client)
+}
+
+fn google_error(reason: str) -> str { "{\"err\":${std.json.encode(reason)}}" }
+
+/// Only the corresponding live form can proceed after a browser callback.
+/// Closing the form before that handoff prevents the code exchange.
+priv fn google_browser(listener: std.os.Fd, mut attempt: provider.ConsentAttempt, ticket: u64,
+                       rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, MailWake } {
+    let .Some(url) = attempt.url() else { return "Invalid" }
+    if !emit_mail(tx, host, .GoogleVisit { ticket, url }) { return "Cancelled" }
+    let error = google_wait(listener, mut attempt, rx) catch { _ => return "Loopback" }
+    if error != "" { return error }
+    if !emit_mail(tx, host, .GoogleConfirm { ticket }) { return "Cancelled" }
+    let answer = try { rx.recv()? } catch { std.sync.ChannelClosed {} => return "Cancelled" }
+    match move answer {
+        .GoogleDecision { ticket: t, accept } => if t == ticket && accept { "" } else { "Cancelled" }
+        _ => "Cancelled"
+    }
+}
+
+fn google_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, move entry: GoogleSignIn, profile_dir: str, demo: bool,
+                  rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64) -> str
+    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Net, std.sys.Poll, std.sys.Time, std.sys.Random, std.sys.Clock, MailWake } {
+    defer entry.client.wipe()
+    let address = entry.address.clone()
+    if demo || host == 0 || !letter.mailbox_valid(address) || !login_part(address, 320) || entry.ticket == 0 {
+        return google_error("Invalid")
+    }
+    let path = post.path_state(mut db) catch { _ => return google_error("Storage") }
+    if path.path == "Offline" { return google_error("Offline") }
+    if path.limited() { return google_error("Limited") }
+    let server = "gmail.googleapis.com"
+    let account = login_account("gmail", server, 443, address, address)
+    if entry.account != "" && entry.account != account { return google_error("Stale") }
+    let slot = logins.len()
+    for i in 0..logins.len() {
+        if logins[i].account == account {
+            if logins[i].window_ticket == 0 { return google_error("Active") }
+            slot = i
+            break
+        }
+    }
+    if slot >= LOGIN_LIMIT { return google_error("Full") }
+    let access = provider.ConsentAccess.Modify
+    let listener = std.sys.Net.listen(0x7f000001, 0, 8) catch { _ => return google_error("Loopback") }
+    let port = std.sys.Net.local_port(listener) catch { _ => 0u16 }
+    let lifetime = if profile_dir != "" { provider.ConsentLifetime.Offline } else { provider.ConsentLifetime.Online }
+    let attempt = provider.consent_begin(entry.client, access, lifetime, port, address) catch {
+        _ => { std.sys.Net.close(move listener) ?? (); return google_error("Invalid") }
+    }
+    let error = google_browser(listener, mut attempt, entry.ticket, rx, tx, host)
+    std.sys.Net.close(move listener) ?? ()
+    if error != "" {
+        attempt.cancel()
+        provider.ConsentAttempt.close(move attempt)
+        return google_error(error)
+    }
+    let grant = provider.ConsentAttempt.exchange(move attempt, entry.client, provider.WireLimits {}) catch {
+        _ => return google_error("Redeem")
+    }
+    defer grant.wipe()
+    if !grant.fresh() || grant.access() != access { return google_error("Denied") }
+    let deadline = grant.deadline_ns()
+    let left = provider.wire_wait_ms(std.sys.Clock.now(), deadline, 86_400_000)
+    if left == 0 { return google_error("Expired") }
+    let login = SignIn {
+        expires_ns: deadline, expires_ms: wall_ms() + left,
+        window_ticket: entry.ticket, kind: "gmail", account: account.clone(), address: address.clone(), host: server.clone(), port: 443,
+        username: address.clone(), secret: grant.bearer(), oauth: true, folder: "INBOX",
+        smtp_host: "", smtp_port: 465, smtp_username: "", smtp_secret: "", smtp_oauth: false,
+        send: true, write: true
+    }
+    // exchange_mail verifies the Gmail profile before registering this login.
+    // The existing session remains usable on a refusal or failed pull.
+    try {
+        let _ = transfer_mail(mut db, login, true)?
+    } catch {
+        provider.ProviderError.Authorization => return google_error("Identity")
+        provider.ProviderError.Tls => return google_error("Tls")
+        sqlite.SqliteError { .. } => return google_error("Storage")
+        _ => return google_error("Offline")
+    }
+    if profile_dir != "" {
+        let stored = StoredSecret {
+            kind: "gmail", account: account.clone(), secret: login.secret.clone(),
+            refresh: grant.refresh_token(), expires_ms: login.expires_ms,
+            host: server.clone(), port: 443, tls: "tls", user: address.clone(),
+            client_id: entry.client.id(), client_secret: entry.client.secret(),
+            send: true, write: true,
+        }
+        if kc_save(profile_dir, stored.clone()) {
+            let _ = kc_meta_put(mut db, stored, address, "", wall_ms()) catch { _ => () }
+        }
+    }
+    if slot == logins.len() { logins.push(move login) } else { logins[slot] = move login }
+    let sending = account.clone()
+    "{\"ok\":\"Configured\",\"google\":true,\"reading\":${std.json.encode(account)},\"sending\":${std.json.encode(sending)}}"
+}

@@ -1,0 +1,187 @@
+/// Read one Microsoft OAuth loopback callback without I/O. The caller compares the state and
+/// wipes the answer. No description, issuer or other server text is needed to settle it.
+namespace provider
+
+// Each line includes its CRLF. Decide on Host only after all headers have passed the
+// syntax and body-framing checks.
+fn msq_headers(lines: [u8], port: u16) fails { ConsentIgnored } {
+    let expected: str = "localhost:${port}"
+    let hosts: u64 = 0
+    let matched: bool = false
+    let at: u64 = 0
+    while at < lines.len() {
+        let end: u64 = std.bytes.find_byte(lines, at, lines.len(), '\r')
+        let colon: u64 = std.bytes.find_byte(lines, at, end, ':')
+        if colon == at || colon == end { fail .Malformed }
+        for i in at..colon {
+            if !consentq_tchar(lines[i]) { fail .Malformed }
+        }
+        let from: u64 = colon + 1
+        let to: u64 = end
+        for i in from..to {
+            let c: u8 = lines[i]
+            if (c < ' ' && c != '\t') || c == 127 { fail .Malformed }
+        }
+        while from < to && consentq_ows(lines[from]) { from += 1 }
+        while to > from && consentq_ows(lines[to - 1]) { to -= 1 }
+        if scan_is(lines, at, colon, "Transfer-Encoding") { fail .Malformed }
+        if scan_is(lines, at, colon, "Content-Length") && !std.bytes.eq(lines[from..to], "0") { fail .Malformed }
+        if scan_is(lines, at, colon, "Host") {
+            hosts += 1
+            matched = scan_is(lines, from, to, expected)
+        }
+        at = end + 2
+    }
+    if hosts != 1 || !matched { fail .WrongHost }
+}
+
+// The callback supplies decoded bytes one at a time, the token endpoint a JSON string.
+// Recognize only a leading AADSTS number, never a later number in the explanation.
+struct MsqPrefix {
+    matched: u64 = 0
+    digits: u64 = 0
+    number: u64 = 0
+    done: bool = false
+}
+
+fn msq_prefix(mut p: MsqPrefix, c: u8) {
+    if p.done { return }
+    let word: str = "AADSTS"
+    if p.matched == 0 && c == ' ' { return }
+    if p.matched < word.len() {
+        if c != word.byte(p.matched) { p.done = true; return }
+        p.matched += 1
+    } else if c < '0' || c > '9' {
+        p.done = true
+    } else if p.digits == 12 {
+        p.number = 0
+        p.done = true
+    } else {
+        p.number = p.number * 10 + (c - '0').to_u64()
+        p.digits += 1
+    }
+}
+
+// `error` is a prefix of `error_description`. Decode to the end even on a mismatch,
+// so an ignored name still has to have valid escapes.
+fn msq_name(raw: [u8]) -> str fails { ConsentIgnored } {
+    if raw.len() == 0 { fail .Malformed }
+    let at: u64 = 0
+    let first: u8 = consentq_byte(raw, mut at)?
+    let word: str = match first {
+        's' => "state",
+        'c' => "code",
+        'e' => "error_description",
+        _ => "",
+    }
+    let same: bool = true
+    let i: u64 = 1
+    while at < raw.len() {
+        let c: u8 = consentq_byte(raw, mut at)?
+        if i >= word.len() || c != word.byte(i) { same = false }
+        i += 1
+    }
+    if same && first == 'e' && i == 5 { return "error" }
+    if same && i == word.len() { word } else { "" }
+}
+
+fn msq_value(name: str, raw: [u8], mut q: MsQuery, mut described: bool) fails { ConsentIgnored } {
+    if name == "state" && q.state.len() > 0 { fail .Duplicate }
+    if name == "code" && q.code.len() > 0 { fail .Duplicate }
+    if name == "error" && q.error != "" { fail .Duplicate }
+    if name == "error_description" && described { fail .Duplicate }
+
+    let prefix: MsqPrefix = MsqPrefix {}
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < raw.len() {
+        let c: u8 = consentq_byte(raw, mut at)?
+        match name {
+            "state" => {
+                if n >= 128 || c <= ' ' || c >= 127 { fail .Malformed }
+                q.state.push(c)
+            },
+            "code" => {
+                if n >= MS_CODE_MAX || c <= ' ' || c >= 127 { fail .Malformed }
+                q.code.push(c)
+            },
+            "error" => {
+                if n >= 64 || !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { fail .Malformed }
+                q.error.push_byte(c)
+            },
+            "error_description" => {
+                if n >= 2048 { fail .Malformed }
+                msq_prefix(mut prefix, c)
+            },
+            _ => (),
+        }
+        n += 1
+    }
+    if name == "error_description" {
+        described = true
+        q.aadsts = prefix.number
+    } else if name != "" && n == 0 {
+        fail .Malformed
+    }
+}
+
+fn msq_fields(query: [u8], mut q: MsQuery) fails { ConsentIgnored } {
+    let described: bool = false
+    let count: u64 = 0
+    let at: u64 = 0
+    loop {
+        let end: u64 = std.bytes.find_byte(query, at, query.len(), '&')
+        if at == end { fail .Malformed }
+        count += 1
+        if count > MS_PARAMS_MAX { fail .TooLarge }
+        let equal: u64 = std.bytes.find_byte(query, at, end, '=')
+        let name: str = msq_name(query[at..equal])?
+        let value: u64 = if equal == end { end } else { equal + 1 }
+        msq_value(name, query[value..end], mut q, mut described)?
+        if end == query.len() { break }
+        at = end + 1
+    }
+    if q.state.len() == 0 { fail .NoState }
+    if q.code.len() > 0 && q.error != "" { fail .Conflict }
+    if q.code.len() == 0 && q.error == "" { fail .NoAnswer }
+}
+
+fn msq_target(target: [u8]) -> MsQuery fails { ConsentIgnored } {
+    let n: u64 = target.len()
+    if std.bytes.find_byte(target, 0, n, '#') < n { fail .Malformed }
+    let mark: u64 = std.bytes.find_byte(target, 0, n, '?')
+    if !std.bytes.eq(target[0..mark], MS_PATH) { fail .WrongPath }
+    if mark + 1 >= n { fail .NoState }
+
+    // Neither buffer can grow after the first byte goes in. A failed decode can have
+    // filled either of them partway.
+    let q: MsQuery = MsQuery {
+        state: Vec.with_capacity(128),
+        code: Vec.with_capacity(MS_CODE_MAX),
+    }
+    let read: Result<(), ConsentIgnored> = try {
+        .Ok(msq_fields(target[mark + 1..n], mut q)?)
+    } catch {
+        why => .Err(why),
+    }
+    if read is .Err(why) {
+        q.wipe()
+        fail why
+    }
+    q
+}
+
+/// Read exactly one bounded HTTP/1.1 GET head through its blank line. Require one Host naming
+/// localhost on this port, no body and the exact callback path.
+pub fn ms_callback_request(head: [u8], port: u16) -> MsQuery fails { ConsentIgnored } {
+    consentq_frame(head)?
+    let n: u64 = head.len()
+    let line: u64 = std.bytes.find_byte(head, 0, n, '\r')
+    if line < 4 || !std.bytes.eq(head[0..4], "GET ") { fail .Malformed }
+    let stop: u64 = std.bytes.find_byte(head, 4, line, ' ')
+    if stop == 4 || !std.bytes.eq(head[stop..line], " HTTP/1.1") { fail .Malformed }
+    if stop - 4 > MS_TARGET_MAX { fail .TooLarge }
+    if !consent_visible(head[4..stop]) { fail .Malformed }
+    msq_headers(head[line + 2..n - 2], port)?
+    msq_target(head[4..stop])?
+}

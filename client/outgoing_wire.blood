@@ -1,0 +1,480 @@
+/// The outbox on the wire and in memory. Only answers replace whole messages; an outgoing
+/// frame carries just the state and progress. The clock can ask for readings, never a send.
+namespace crypt
+
+/// Write the request at the head of the queue, with the revision or clock it has now.
+pub fn out_command(s: Shell, ask: OutAsk) -> str {
+    match ask {
+        .List { account } => "{\"ListOutgoing\":${std.json.encode(account)}}"
+        .Read { op } => "{\"Outgoing\":${op}}"
+        .Later { at_ms } => {
+            let id = std.json.encode(s.draft.id)
+            "{\"SendLater\":{\"id\":${id},\"revision\":${s.draft.revision},\"at_ms\":${at_ms}}}"
+        }
+        .Move { op, at_ms, soon } => {
+            let at = if soon { txt_clamp_now_ms(s.clock.now_ms) + OUT_SOON_MS } else { at_ms }
+            "{\"Reschedule\":{\"op\":${op},\"at_ms\":${at}}}"
+        }
+        .Undo { op, .. } => "{\"UndoSend\":${op}}"
+        .Drive { op } => "{\"DriveOutgoing\":${op}}"
+        .Retry { op, anyway } => if anyway { "{\"SendAnyway\":${op}}" } else { "{\"RetrySend\":${op}}" }
+    }
+}
+
+/// Borrow a member rather than copy the frozen draft and its whole body for a short preview.
+/// As in std.json.Value.get, the last occurrence wins.
+fn ow_member(keys: buf<str>, values: buf<std.json.Value>, name: str) -> Option<view std.json.Value> from { values } {
+    let i = std.num.min<u64>(keys.len(), values.len())
+    while i > 0 {
+        i -= 1
+        if keys.get(i) == name { return .Some(values.get(i)) }
+    }
+    .None
+}
+
+/// Unlike a general wire word, a state, address or draft id cannot be a number.
+fn ow_text(v: std.json.Value, name: str) -> str {
+    if v is .Object { keys, values } && ow_member(keys, values, name) is .Some(member) {
+        return wire_string(member)
+    }
+    ""
+}
+
+/// Submission ids and times are nonnegative JSON integers in the service's signed range.
+fn ow_number(v: std.json.Value, name: str) -> i64 {
+    if field(v, name) is .Number { value } {
+        return std.num.max<i64>(0, std.num.parse_i64(value.text) ?? 0)
+    }
+    0
+}
+
+/// Bytes and wait intervals use the whole unsigned range. A malformed count is not zero.
+fn ow_count(v: std.json.Value) -> Option<u64> {
+    let .Number { value } = v else { return .None }
+    let n = std.num.parse_u64(value.text) ?? return .None
+    .Some(n)
+}
+
+/// Both byte counts belong to one observation; show neither unless both can be read.
+fn ow_progress(v: std.json.Value) -> (u64, u64) {
+    if field(v, "progress") is .List { items } && items.len() == 2 {
+        let .Some(sent) = ow_count(items.get(0)) else { return (0, 0) }
+        let .Some(total) = ow_count(items.get(1)) else { return (0, 0) }
+        return (sent, total)
+    }
+    (0, 0)
+}
+
+/// Only a known terminal state takes a message off the list.
+fn ow_state(name: str) -> OutState {
+    match name {
+        "held" => .Held
+        "scheduled" => .Scheduled
+        "submitting" => .Submitting
+        "uncertain" => .Uncertain
+        "unconfirmed" => .Unconfirmed
+        "rejected" => .Rejected
+        "accepted" | "canceled" => .Gone
+        _ => .Other
+    }
+}
+
+/// Read what an outgoing frame and a whole submission have in common.
+pub fn out_change(v: std.json.Value) -> Option<OutChange> {
+    let id = ow_number(v, "id")
+    let state_name = ow_text(v, "state")
+    if id == 0 || state_name == "" { return .None }
+    let (sent_bytes, total_bytes) = ow_progress(v)
+    .Some(OutChange {
+        id, account: ow_text(v, "account"), state: ow_state(state_name), state_name, sent_bytes, total_bytes
+    })
+}
+
+/// Distinguish no waiting record from one whose reason this client cannot name.
+fn ow_why(waiting: std.json.Value) -> OutWhy {
+    if waiting is .Null { return .Unsaid }
+    match ow_text(waiting, "reason") {
+        "held" => .Hold
+        "scheduled" => .Scheduled
+        "checking" => .Checking
+        "offline" => .Offline
+        "signIn" | "keychainWouldAsk" | "keychainBusy" => .SignIn
+        "serverRefusing" => .Refusing
+        "rateLimited" => .RateLimited
+        "unavailable" => .Unavailable
+        "storage" => .Storage
+        "manual" => .Manual
+        _ => .Other
+    }
+}
+
+/// Collapse whitespace as we read. A preview needs just one scalar past the limit to find
+/// the last whole word. The server's line instead stops at a scalar and loses bidi controls.
+fn ow_line(v: std.json.Value, server: bool) -> str {
+    let .Str { value: text } = v else { return "" }
+    let line = std.text.with_capacity(160)
+    let at: u64 = 0
+    let gap: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        at += d.len
+        let c = d.c
+        if server && ((c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)) { continue }
+        if std.text.is_whitespace(c) || (server && (c < 32 || (c >= 127 && c <= 159))) {
+            if line.len() > 0 { gap = 1 }
+            continue
+        }
+        if server && line.len() + gap + d.len > 160 { break }
+        if gap != 0 {
+            line.push(" ")
+            gap = 0
+        }
+        line.push_char(c)
+        if !server && line.len() > 120 { return first_words(line, 120) }
+    }
+    line
+}
+
+/// Read a SendFailure, retaining only the detail carried by that variant.
+fn ow_failure(mut it: OutItem, v: std.json.Value) {
+    if v is .Null { return }
+    if v is .Str { value } {
+        it.refused = match value {
+            "RecipientRefused" => OutFail.Recipient
+            "MessageTooLarge" => OutFail.TooLarge
+            "SignInNeeded" => OutFail.SignIn
+            "SenderNotAllowed" => OutFail.Sender
+            "SubmissionDisabled" => OutFail.Disabled
+            _ => OutFail.Other
+        }
+        return
+    }
+    it.refused = OutFail.Other
+    if v is .Object { keys, values } && keys.len() == 1 && values.len() == 1 {
+        let detail = values.get(0)
+        if !(detail is .Object { .. }) { return }
+        match keys.get(0) {
+            "RateLimited" => {
+                it.refused = OutFail.RateLimited
+                it.refused_secs = ow_count(field(detail, "retry_after")).unwrap_or(0)
+            }
+            "ServerSaidNo" => {
+                it.refused = OutFail.ServerSaidNo
+                it.refused_text = ow_line(field(detail, "text"), true)
+            }
+            "SentElsewhere" => it.refused = OutFail.SentElsewhere
+            "MaybeSentElsewhere" => it.refused = OutFail.MaybeSent
+            _ => ()
+        }
+    }
+}
+
+/// A recipient's display name, with enclosing quotes removed, or just the address.
+fn ow_name(entry: str) -> str {
+    let s = std.text.trim(entry)
+    if !s.ends_with(">") { return s }
+    let lt = s.rfind("<") ?? return s
+    let name = txt_trim_range(s, 0, lt)
+    if name.len() >= 2 && name.starts_with("\"") && name.ends_with("\"") {
+        let inside = txt_trim_range(name, 1, name.len() - 1)
+        name = inside.replace("\\\"", "\"").replace("\\\\", "\\")
+    }
+    if name == "" { return txt_trim_range(s, lt + 1, s.len() - 1) }
+    name
+}
+
+/// Each entry is already one mailbox, even when its quoted name contains a comma.
+fn ow_names(mut names: Vec<str>, list: std.json.Value) {
+    if list is .List { items } {
+        for i in 0..items.len() {
+            if items.get(i) is .Str { value } {
+                let name = ow_name(value)
+                if name != "" { names.push(move name) }
+            }
+        }
+    }
+}
+
+/// Take just what the menu needs from the frozen draft. Bcc is never displayed.
+fn ow_fields(mut it: OutItem, fields: std.json.Value) {
+    let .Object { keys: headers, values: parts } = fields else { return }
+    it.subject = ow_text(fields, "subject")
+    let names: Vec<str> = []
+    if ow_member(headers, parts, "to") is .Some(to) { ow_names(mut names, to) }
+    if ow_member(headers, parts, "cc") is .Some(cc) { ow_names(mut names, cc) }
+    it.to = join_addresses(names)
+    if ow_member(headers, parts, "body") is .Some(body) { it.preview = ow_line(body, false) }
+}
+
+/// A draft can still be reopened by id if the service left its fields out.
+fn ow_draft(mut it: OutItem, draft: std.json.Value) {
+    it.draft = ow_text(draft, "id")
+    if draft is .Object { keys, values } && ow_member(keys, values, "fields") is .Some(fields) {
+        ow_fields(mut it, fields)
+    }
+}
+
+/// A submission must identify its operation, account and state. The other fields are optional.
+pub fn out_item(v: std.json.Value) -> Option<OutItem> {
+    let .Some(ch) = out_change(v) else { return .None }
+    if ch.account == "" { return .None }
+    let waiting = field(v, "waiting")
+    let it = OutItem {
+        id: ch.id, account: ch.account, state: ch.state, state_name: ch.state_name,
+        sent_bytes: ch.sent_bytes, total_bytes: ch.total_bytes, due_ms: ow_number(v, "due_ms"),
+        scheduled_ms: ow_number(v, "scheduled_ms"), released_ms: ow_number(v, "released_ms"),
+        why: ow_why(waiting), next_try_ms: ow_number(waiting, "next_try_ms"),
+        sender: ow_text(v, "sender"), reply: wire_flag(v, "reply"),
+        generated: wire_flag(v, "unsubscribe") || !(field(v, "check_to") is .Null),
+        check_to: ow_text(v, "check_to"), confirmed: wire_flag(v, "confirmed")
+    }
+    if v is .Object { keys, values } {
+        if ow_member(keys, values, "failure") is .Some(failure) { ow_failure(mut it, failure) }
+        if ow_member(keys, values, "draft") is .Some(draft) { ow_draft(mut it, draft) }
+    }
+    .Some(move it)
+}
+
+/// Keep the service's order and skip unreadable rows without losing their neighbours.
+pub fn out_items(v: std.json.Value) -> Vec<OutItem> {
+    let rows: Vec<OutItem> = []
+    if v is .List { items } {
+        for i in 0..items.len() {
+            let .Some(it) = out_item(items.get(i)) else { continue }
+            rows.push(move it)
+        }
+    }
+    rows
+}
+
+/// A request fault is distinct from the message's own failure to be delivered.
+pub fn out_refusal(err: std.json.Value) -> OutRefusal {
+    if err is .Str { value } {
+        let kind: OutFault = match value {
+            "Stale" => .Stale
+            "Invalid" => .Invalid
+            "Offline" => .Offline
+            "Full" | "Busy" => .Busy
+            "Closed" => .Closed
+            "AuthRequired" | "Credentials" => .SignIn
+            "ReadOnly" => .ReadOnly
+            "Storage" => .Storage
+            "Certificate" | "ServerRefused" => .Provider
+            _ => .Unread
+        }
+        if kind == OutFault.Provider { return OutRefusal { kind, reason: value.clone() } }
+        return OutRefusal { kind }
+    }
+    if err is .Object { keys, values } && keys.len() == 1 && values.len() == 1 {
+        let detail = values.get(0)
+        if keys.get(0) == "RateLimited" && ow_count(detail) is .Some(wait_s) {
+            return OutRefusal { kind: OutFault.RateLimited, wait_s }
+        }
+        if keys.get(0) == "Provider" && detail is .Object { .. } {
+            let reason = ow_text(detail, "reason")
+            if reason == "" { reason = ow_text(detail, "kind") }
+            let wait_s = ow_count(field(detail, "retry_after")).unwrap_or(0)
+            return OutRefusal { kind: OutFault.Provider, reason, wait_s }
+        }
+    }
+    OutRefusal {}
+}
+
+/// Refusals age out after a fortnight. Subtract from the clock, not from untrusted dates.
+/// A delivery test its provider accepted stays as long, to be checked (check_delivery.blood).
+pub fn out_listed(it: OutItem, now_ms: u64) -> bool {
+    if it.generated { return false }
+    match og_phase(it, now_ms) {
+        .Gone => cd_kept(it, now_ms)
+        .Refused => it.due_ms <= 0 || it.due_ms >= txt_clamp_now_ms(now_ms) - OUT_REFUSED_MS
+        _ => true
+    }
+}
+
+/// Messages that need a decision come before those the service is handling.
+fn ow_rank(phase: OutPhase) -> u8 {
+    match phase {
+        .Refused => 0
+        .Unsure => 1
+        .Checking => 2
+        .Waiting => 3
+        .Sending => 4
+        .Hold => 5
+        .Scheduled => 6
+        .Other => 7
+        .Gone => 8
+    }
+}
+
+/// Within a timed group the earliest is first; within any other group the newest is first.
+fn ow_compare(a: OutItem, b: OutItem, now_ms: u64) -> Ordering {
+    let phase = og_phase(a, now_ms)
+    let other = og_phase(b, now_ms)
+    if phase != other { return ow_rank(phase).cmp(ow_rank(other)) }
+    if phase == OutPhase.Waiting || phase == OutPhase.Hold || phase == OutPhase.Scheduled {
+        if a.due_ms != b.due_ms { return a.due_ms.cmp(b.due_ms) }
+        return a.id.cmp(b.id)
+    }
+    b.id.cmp(a.id)
+}
+
+/// Sort indices so a refresh never has to copy a row or reorder the model.
+pub fn out_order(o: Outgoing, now_ms: u64) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..o.items.len() {
+        if out_listed(o.items[i], now_ms) { order.push(i) }
+    }
+    order.sort_by(|a: u64, b: u64| -> Ordering { ow_compare(o.items[a], o.items[b], now_ms) })
+    order
+}
+
+/// Forget a submission that has left the outbox.
+pub fn Outgoing.forget(mut o: Outgoing, id: i64) {
+    if o.at(id) is .Some(i) { let _ = o.items.remove(i) ?? OutItem {} }
+}
+
+/// Replace the service's facts but keep our own pending request. At capacity, find the
+/// last row in display order in one pass instead of sorting for each extra submission.
+pub fn Outgoing.put(mut o: Outgoing, move it: OutItem, now_ms: u64) {
+    if !out_listed(it, now_ms) {
+        o.forget(it.id)
+        return
+    }
+    it.read_ms = now_ms
+    if o.at(it.id) is .Some(i) {
+        it.busy = o.items[i].busy
+        it.asked_ms = o.items[i].asked_ms
+        o.items[i] = move it
+        return
+    }
+    o.items.push(move it)
+    if o.items.len() <= OUT_CAP { return }
+    let last: u64 = 0
+    for i in 0..o.items.len() {
+        if !out_listed(o.items[i], now_ms) {
+            last = i
+            break
+        }
+        if ow_compare(o.items[i], o.items[last], now_ms) == Ordering.Greater { last = i }
+    }
+    let _ = o.items.remove(last) ?? OutItem {}
+}
+
+/// A refused message the person has since sent again, or taken back and kept: the service's
+/// list has a later submission of the same draft, and that one speaks for it.
+fn ow_superseded(items: Vec<OutItem>, it: OutItem) -> bool {
+    if it.state != OutState.Rejected || it.draft == "" { return false }
+    for other in items {
+        if other.id > it.id && other.draft == it.draft && other.account == it.account { return true }
+    }
+    false
+}
+
+/// An account's list supersedes only that account. Keep request times for the ids it still has.
+pub fn Outgoing.take_account(mut o: Outgoing, account: str, move items: Vec<OutItem>, now_ms: u64) {
+    let seen: Set<i64> = []
+    for it in items {
+        if it.account == account && !ow_superseded(items, it) { let _ = seen.insert(it.id) }
+    }
+    o.items.retain(|it: OutItem| -> bool { it.account != account || seen.contains(it.id) })
+    for it in move items {
+        if seen.contains(it.id) { o.put(move it, now_ms) }
+    }
+    for l in mut o.listed {
+        if l.account == account {
+            l.at_ms = now_ms
+            l.failed = false
+            return
+        }
+    }
+    o.listed.push(OutListed { account: account.clone(), at_ms: now_ms })
+}
+
+/// A frame does not count as a full reading. Only a newly seen message or a transition
+/// needs another reading; progress alone is already complete in the frame.
+pub fn Outgoing.change(mut o: Outgoing, ch: OutChange, now_ms: u64) -> bool {
+    let .Some(i) = o.at(ch.id) else { return ch.state != OutState.Gone && ch.account != "" }
+    let changed = o.items[i].state != ch.state
+        || (ch.state == OutState.Other && o.items[i].state_name != ch.state_name)
+    o.items[i].state = ch.state
+    o.items[i].state_name = ch.state_name.clone()
+    o.items[i].sent_bytes = ch.sent_bytes
+    o.items[i].total_bytes = ch.total_bytes
+    if og_phase(o.items[i], now_ms) == OutPhase.Gone {
+        o.forget(ch.id)
+        return false
+    }
+    changed
+}
+
+/// The three counts use the same clock and visibility rules as the rows.
+pub fn Outgoing.counts(o: Outgoing, now_ms: u64) -> OutCounts {
+    let n = OutCounts {}
+    for it in o.items {
+        if !out_listed(it, now_ms) { continue }
+        match og_phase(it, now_ms) {
+            .Scheduled | .Hold => n.going += 1
+            .Waiting | .Sending | .Checking | .Other => n.waiting += 1
+            .Refused | .Unsure => n.trouble += 1
+            .Gone => ()
+        }
+    }
+    n
+}
+
+/// Measure from the last request, not the last answer, so refusals are spaced too.
+fn ow_refresh(o: Outgoing, account: str, now_ms: u64) -> bool {
+    for l in o.listed {
+        if l.account == account {
+            return l.asked_ms == 0 || (now_ms >= l.asked_ms && now_ms - l.asked_ms >= OUT_REFRESH_MS)
+        }
+    }
+    true
+}
+
+/// Did the due time or next attempt pass after the last answer?
+fn ow_crossed(at_ms: i64, read_ms: u64, now_ms: u64) -> bool {
+    at_ms > 0 && at_ms <= txt_clamp_now_ms(now_ms) && read_ms < at_ms.to_u64()
+}
+
+/// Read on a deadline crossing, and periodically while sending or checking.
+fn ow_reread(it: OutItem, now_ms: u64) -> bool {
+    if it.busy || now_ms < it.asked_ms || now_ms - it.asked_ms < OUT_REREAD_MS { return false }
+    if ow_crossed(it.due_ms, it.read_ms, now_ms) || ow_crossed(it.next_try_ms, it.read_ms, now_ms) { return true }
+    let phase = og_phase(it, now_ms)
+    (phase == OutPhase.Sending || phase == OutPhase.Checking)
+        && now_ms >= it.read_ms && now_ms - it.read_ms >= OUT_REREAD_MS
+}
+
+/// Opening reads every account. A tick sends at most one wave, with up to four individual
+/// readings for messages whose account is not already in that wave.
+pub fn out_plan(s: Shell, now_ms: u64, all: bool) -> Vec<OutAsk> {
+    if !all {
+        if s.net.down { return [] }
+        if s.net.flying is .Some(r) && r.kind is .Out { .. } { return [] }
+        for q in s.net.queue {
+            if q.kind is .Out { .. } { return [] }
+        }
+    }
+    let asks: Vec<OutAsk> = []
+    for a in s.dir.accounts {
+        if a.id != "" && (all || ow_refresh(s.out, a.id, now_ms)) {
+            asks.push(OutAsk.List { account: a.id.clone() })
+        }
+    }
+    if all { return asks }
+    let listed = asks.len()
+    for it in s.out.items {
+        if !ow_reread(it, now_ms) { continue }
+        let covered = false
+        for i in 0..listed {
+            if asks[i] is .List { account } && account == it.account {
+                covered = true
+                break
+            }
+        }
+        if !covered { asks.push(OutAsk.Read { op: it.id }) }
+        if asks.len() == listed + 4 { break }
+    }
+    asks
+}

@@ -1,0 +1,849 @@
+/// The IMAP flows: the multi-command operations the app needs, each a small sans-I/O state
+/// machine driven over one `ImapSession`. A flow is stepped whenever the session may have
+/// news; it sends its next command through the session and yields its result when done:
+///
+///     loop: if flow.step(mut session)? is .Some(result) -> done
+///           transport.write(session.take_output()); session.receive(transport.read())
+///
+/// One flow runs at a time on a session. A step that fails ends the flow; the session stays
+/// usable unless it closed.
+namespace provider
+
+/// About how many rows one listing command should return. A mailbox is listed in UID windows
+/// sized for this (wider where UIDs are sparse), and a window that still overflows the session's
+/// `ImapLimits.max_rows` is halved and asked again.
+pub const IMAP_LIST_WINDOW: u32 = 20000
+
+/// Bytes one read command asks for; must not exceed the session's `ImapLimits.max_literal`.
+pub const IMAP_READ_CHUNK: u64 = 1048576
+
+/// Most messages one `ImapApply` changes.
+pub const IMAP_APPLY_MAX: u64 = 1000
+
+/// One mailbox epoch and the caller's name for it.
+@derive(Eq, Show, Clone)
+pub struct ImapPlace {
+    /// The mailbox as the server names it (`ImapFolder.name`).
+    mailbox: str
+    /// The caller's key for the mailbox: the first part of each of its message keys.
+    key: str
+    /// The UIDVALIDITY the caller's UIDs belong to.
+    validity: u32
+}
+
+/// The parts of a message key made by `imap_key`.
+@derive(Eq, Show, Clone)
+pub struct ImapKeyParts {
+    mailbox_key: str
+    validity: u32
+    uid: u32
+}
+
+fn imapf_colon_before(text: str, before: u64) -> Option<u64> {
+    let i: u64 = before
+    while i > 0 {
+        i -= 1
+        if text.byte(i) == ':' { return .Some(i) }
+    }
+    .None
+}
+
+/// Take a message key apart again; the mailbox key may itself hold colons.
+pub fn imap_key_parts(key: str) -> Option<ImapKeyParts> {
+    let n: u64 = key.len()
+    let last: u64 = imapf_colon_before(key, n)?
+    let prev: u64 = imapf_colon_before(key, last)?
+    let uid: u32 = scan_u32(key, last + 1, n)?
+    let validity: u32 = scan_u32(key, prev + 1, last)?
+    .Some(ImapKeyParts { mailbox_key: key[0..prev].clone(), validity, uid })
+}
+
+/// What a mailbox is for, from its LIST attributes (RFC 6154 special use).
+@derive(Copy, Eq, Show)
+pub enum ImapRole {
+    Inbox
+    Archive
+    All
+    Trash
+    Drafts
+    Flagged
+    Junk
+    Sent
+    Important
+    Custom
+}
+
+pub fn imap_folder_role(folder: ImapFolder) -> ImapRole {
+    if folder.name.eq_ignore_ascii_case("INBOX") { return .Inbox }
+    let a: Vec<str> = folder.attributes.clone()
+    if a.contains("\\trash") { return .Trash }
+    if a.contains("\\archive") { return .Archive }
+    if a.contains("\\all") { return .All }
+    if a.contains("\\junk") { return .Junk }
+    if a.contains("\\sent") { return .Sent }
+    if a.contains("\\drafts") { return .Drafts }
+    if a.contains("\\flagged") { return .Flagged }
+    if a.contains("\\important") { return .Important }
+    .Custom
+}
+
+/// Whether the mailbox can be selected (it is not a mere hierarchy node).
+pub fn imap_folder_selectable(folder: ImapFolder) -> bool {
+    !folder.attributes.contains("\\noselect") && !folder.attributes.contains("\\nonexistent")
+}
+
+/// Whether the session is free for a flow's first command. The results of earlier commands
+/// nobody collected are dropped.
+fn imapf_free(mut s: ImapSession) -> bool fails { ProviderError } {
+    if s.state() is .Closed { fail .Offline }
+    if s.busy() { return false }
+    while s.poll() is .Some(_) {
+        ()
+    }
+    true
+}
+
+/// The result of the flow's command in flight, `.None` while it is still awaited.
+fn imapf_wait(mut s: ImapSession) -> Option<ImapDone> fails { ProviderError } {
+    let done: Option<ImapDone> = s.poll()
+    if done is .None && !s.busy() {
+        if s.state() is .Closed { fail .Offline }
+        fail .Protocol
+    }
+    done
+}
+
+/// Whether the session already has this mailbox epoch selected (read-write when `writable`).
+fn imapf_selected(s: ImapSession, place: ImapPlace, writable: bool) -> bool {
+    let .Some(mailbox) = s.mailbox() else { return false }
+    mailbox.name == place.mailbox && mailbox.validity == place.validity && (!writable || !mailbox.read_only)
+}
+
+/// A SELECT's result: fails unless it entered this mailbox epoch.
+fn imapf_entered(done: ImapDone, place: ImapPlace) -> ImapMailbox fails { ProviderError } {
+    done.check()?
+    let .Some(mailbox) = done.mailbox else { fail .Protocol }
+    if mailbox.validity != place.validity { fail .InvalidCheckpoint }
+    mailbox.clone()
+}
+
+fn imapf_epoch(place: ImapPlace) -> ImapEpoch {
+    ImapEpoch { mailbox: place.mailbox.clone(), validity: place.validity }
+}
+
+@derive(Copy, Eq)
+enum ImapfPrepareStage {
+    Start
+    Caps
+    Enabling
+    Listing
+    Done
+}
+
+/// After sign-in: learn the capabilities when the server has not said them, turn on CONDSTORE
+/// (and QRESYNC) when offered, and list the mailboxes.
+@derive(Copy)
+pub struct ImapPrepare {
+    stage: ImapfPrepareStage = .Start
+}
+
+pub fn ImapPrepare.new() -> ImapPrepare {
+    ImapPrepare {}
+}
+
+fn imapf_prepare_next(mut f: ImapPrepare, mut s: ImapSession) fails { ProviderError } {
+    let modseq: bool = s.has_capability("CONDSTORE") || s.has_capability("QRESYNC")
+    if s.has_capability("ENABLE") && modseq && !s.qresync() {
+        s.enable(s.has_capability("QRESYNC"))?
+        f.stage = .Enabling
+    } else {
+        s.list()?
+        f.stage = .Listing
+    }
+}
+
+pub fn ImapPrepare.step(mut f: ImapPrepare, mut s: ImapSession) -> Option<Vec<ImapFolder>> fails { ProviderError } {
+    while true {
+        match f.stage {
+            .Start => {
+                if !imapf_free(mut s)? { return .None }
+                if s.capabilities().len() == 0 {
+                    s.capability()?
+                    f.stage = .Caps
+                } else {
+                    imapf_prepare_next(mut f, mut s)?
+                }
+            },
+            .Caps => {
+                let .Some(done) = imapf_wait(mut s)? else { return .None }
+                done.check()?
+                imapf_prepare_next(mut f, mut s)?
+            },
+            .Enabling => {
+                // A server that refuses ENABLE is used without it.
+                let .Some(done) = imapf_wait(mut s)? else { return .None }
+                if done.fault is .Some(e) { fail e.clone() }
+                s.list()?
+                f.stage = .Listing
+            },
+            .Listing => {
+                let .Some(done) = imapf_wait(mut s)? else { return .None }
+                done.check()?
+                f.stage = .Done
+                return .Some(done.folders.clone())
+            },
+            .Done => fail .Protocol,
+        }
+    }
+    .None
+}
+
+/// What one pull of a mailbox found.
+@derive(Eq, Show, Clone)
+pub struct ImapSynced {
+    /// The changes, then `Complete` with the checkpoint text to keep for the next pull.
+    page: ChangePage
+    /// The mailbox's UIDVALIDITY: the epoch of every key in `page` and of `arrived`.
+    validity: u32
+    /// UIDs new to the caller, ascending: read their bytes with `ImapRead`.
+    arrived: Vec<u32> = []
+    /// The mailbox was listed from nothing (no usable checkpoint, or UIDVALIDITY changed): every
+    /// row the caller still holds for this mailbox that `page` does not name is void.
+    reset: bool = false
+    /// The server's evidence added up. When false nothing was removed on a guess, and the
+    /// checkpoint makes the next pull list the mailbox whole.
+    consistent: bool = true
+}
+
+@derive(Copy, Eq)
+enum ImapfSyncStage {
+    Start
+    Selecting
+    NewRows
+    Changed
+    Listing
+    Done
+}
+
+/// Bring the caller's copy of one mailbox up to date: EXAMINE, then the cheapest safe reading
+/// (`imap_plan`): nothing, what is new and what changed since the checkpoint, or the whole
+/// mailbox in windows. Whenever the cheap evidence does not add up the mailbox is listed whole.
+pub struct ImapSync {
+    mailbox: str
+    key: str
+    checkpoint: Option<ImapCheckpoint>
+    known: Vec<ImapSeen>
+    window: u32 = IMAP_LIST_WINDOW
+    /// The caller chose the window: it is not widened for sparse UIDs.
+    pinned: bool = false
+    stage: ImapfSyncStage = .Start
+    epoch: ImapEpoch = ImapEpoch { mailbox: "", validity: 0 }
+    /// Incremental: the checkpoint's high-water UID and modseq, and whether the modseq moved.
+    high: u32 = 0
+    since: u64 = 0
+    moved: bool = false
+    observed: ImapObserved = ImapObserved {}
+    /// Listing: the next window's first UID, the first UID of the window in flight, the last
+    /// UID the mailbox may hold, whether the window in flight is the last, and whether every
+    /// answer so far could be read.
+    cursor: u32 = 1
+    from: u32 = 1
+    last: Option<u32> = .None
+    closing: bool = false
+    whole: bool = true
+    /// Removals owed for rows of an older UIDVALIDITY.
+    voided: Vec<Change> = []
+    reset: bool = false
+}
+
+fn imapf_checkpoint(text: str) -> Option<ImapCheckpoint> {
+    if text == "" { return .None }
+    let none: ImapCheckpoint = ImapCheckpoint { validity: 0, high: 0, modseq: 0 }
+    let parsed: ImapCheckpoint = ImapCheckpoint.parse(text) ?? none
+    if parsed.validity == 0 { .None } else { .Some(parsed) }
+}
+
+/// `mailbox` is the server's name, `key` the caller's key for it, `checkpoint` the text the
+/// last pull completed with ("" for none), and `known` the caller's rows for the mailbox under
+/// that checkpoint's UIDVALIDITY (ignored without a checkpoint).
+pub fn ImapSync.new(mailbox: str, key: str, checkpoint: str, known: Vec<ImapSeen>) -> ImapSync {
+    ImapSync {
+        mailbox: mailbox.clone(),
+        key: key.clone(),
+        checkpoint: imapf_checkpoint(checkpoint),
+        known: known.clone(),
+    }
+}
+
+/// List in windows of exactly `uids` UIDs instead of sizing them from the mailbox.
+pub fn ImapSync.set_window(mut f: ImapSync, uids: u32) {
+    f.window = if uids == 0 { 1 } else { uids }
+    f.pinned = true
+}
+
+/// UIDs per listing command so that one command returns about `IMAP_LIST_WINDOW` rows: the
+/// fewer messages there are for the UIDs spent, the wider the window.
+fn imapf_window(exists: u32, last: Option<u32>) -> u32 {
+    let .Some(span) = last else { return IMAP_LIST_WINDOW }
+    if exists == 0 { return IMAP_LIST_WINDOW }
+    let per: u64 = span.to_u64() / exists.to_u64()
+    let scaled: u64 = IMAP_LIST_WINDOW.to_u64() * (if per == 0 { 1 } else { per })
+    if scaled >= IMAP_STAR.to_u64() { IMAP_STAR - 1 } else { scaled.to_u32() }
+}
+
+fn imapf_absorb(mut observed: ImapObserved, done: ImapDone) {
+    for row in done.fetched {
+        if imap_seen(row) is .Some(seen) { observed.rows.push(seen) }
+    }
+    for range in done.vanished {
+        observed.vanished.push(range)
+    }
+}
+
+/// Send the next listing window. The last window is open-ended, so mail that arrives while
+/// the listing runs is still seen.
+fn imapf_sync_window(mut f: ImapSync, mut s: ImapSession) fails { ProviderError } {
+    let lo: u32 = f.cursor
+    let closing: bool = match f.last {
+        .Some(last) => last <= lo || last - lo < f.window,
+        .None => true,
+    }
+    let hi: u32 = if closing { IMAP_STAR } else { lo + (f.window - 1) }
+    f.closing = closing
+    f.from = lo
+    if !closing { f.cursor = hi + 1 }
+    s.uid_fetch_flags(f.epoch, [ImapRange { lo, hi }], 0)?
+}
+
+/// The window in flight returned more rows than the session keeps: ask for it again in
+/// halves. Fails `Limit` when it cannot be made smaller.
+fn imapf_sync_narrow(mut f: ImapSync, mut s: ImapSession) fails { ProviderError } {
+    let width: u32 = match f.last {
+        .Some(last) => if f.closing { if last > f.from { last - f.from + 1 } else { 1 } } else { f.window },
+        .None => 1,
+    }
+    if width <= 1 { fail .Limit }
+    f.window = width / 2
+    f.cursor = f.from
+    imapf_sync_window(mut f, mut s)?
+}
+
+/// Start listing the mailbox whole, forgetting any partial evidence.
+fn imapf_sync_list(mut f: ImapSync, mut s: ImapSession) fails { ProviderError } {
+    f.observed = ImapObserved {}
+    f.whole = true
+    f.cursor = 1
+    f.stage = .Listing
+    imapf_sync_window(mut f, mut s)?
+}
+
+/// `readable`: every answer the evidence rests on could be read. A listing with an unreadable
+/// row may have missed a flag change, so it is not trusted even when the count adds up.
+fn imapf_sync_result(mut f: ImapSync, delta: ImapDelta, readable: bool) -> ImapSynced {
+    let validity: u32 = f.epoch.validity
+    let consistent: bool = delta.consistent && readable
+    // Evidence that does not add up keeps no modseq: the next pull lists the mailbox whole.
+    let checkpoint: ImapCheckpoint = if consistent {
+        delta.checkpoint
+    } else {
+        ImapCheckpoint { validity, high: delta.checkpoint.high, modseq: 0 }
+    }
+    let changes: Vec<Change> = std.mem.replace(mut f.voided, [])
+    changes.append_move(imap_delta_changes(f.key, validity, delta))
+    let arrived: Vec<u32> = []
+    for row in delta.arrived {
+        arrived.push(row.uid)
+    }
+    f.stage = .Done
+    ImapSynced {
+        page: ChangePage { changes, end: .Complete(checkpoint.token()) },
+        validity,
+        arrived,
+        reset: f.reset,
+        consistent,
+    }
+}
+
+fn imapf_sync_finish(mut f: ImapSync, s: ImapSession) -> ImapSynced fails { ProviderError } {
+    let .Some(mailbox) = s.mailbox() else { fail .Offline }
+    let delta: ImapDelta = imap_reconcile(mailbox, f.known, f.observed)
+    let readable: bool = f.whole
+    imapf_sync_result(mut f, delta, readable)
+}
+
+/// Reconcile the incremental evidence; when it does not add up, list the mailbox whole.
+fn imapf_sync_settle(mut f: ImapSync, mut s: ImapSession) -> Option<ImapSynced> fails { ProviderError } {
+    let .Some(mailbox) = s.mailbox() else { fail .Offline }
+    let delta: ImapDelta = imap_reconcile(mailbox, f.known, f.observed)
+    if delta.consistent { return .Some(imapf_sync_result(mut f, delta, true)) }
+    imapf_sync_list(mut f, mut s)?
+    .None
+}
+
+/// Ask which known messages changed since the checkpoint. False when there is nothing to ask;
+/// a server that cannot answer is listed whole instead.
+fn imapf_sync_changed(mut f: ImapSync, mut s: ImapSession) -> bool fails { ProviderError } {
+    if !f.moved || f.high == 0 || f.known.len() == 0 { return false }
+    let asked: bool = try {
+        s.uid_fetch_flags(f.epoch, [ImapRange { lo: 1, hi: f.high }], f.since)?
+        true
+    } catch {
+        ProviderError.Unsupported => false,
+        _ => ?,
+    }
+    if asked {
+        f.stage = .Changed
+    } else {
+        imapf_sync_list(mut f, mut s)?
+    }
+    true
+}
+
+/// After EXAMINE: settle the plan and send its first command, or finish at once.
+fn imapf_sync_begin(mut f: ImapSync, mut s: ImapSession, mailbox: ImapMailbox) -> Option<ImapSynced> fails { ProviderError } {
+    let validity: u32 = mailbox.validity
+    f.epoch = ImapEpoch { mailbox: f.mailbox.clone(), validity }
+    f.last = match mailbox.uid_next {
+        .Some(next) => if next > 1 { .Some(next - 1) } else { .None },
+        .None => .None,
+    }
+    if !f.pinned { f.window = imapf_window(mailbox.exists, f.last) }
+    let plan: ImapPlan = imap_plan(f.checkpoint, mailbox, f.known.len())
+    let incremental: bool = false
+    match plan {
+        .Reset => {
+            // Every row the caller holds belongs to an epoch that is gone.
+            let old: u32 = match f.checkpoint {
+                .Some(c) => c.validity,
+                .None => validity,
+            }
+            let voided: Vec<Change> = []
+            for row in f.known {
+                voided.push(Change.Removed(imap_key(f.key, old, row.uid)))
+            }
+            f.voided = voided
+            f.known = []
+            f.reset = true
+        },
+        .Full => {
+            if f.checkpoint is .None {
+                f.known = []
+                f.reset = true
+            }
+        },
+        .Unchanged => {
+            let token: str = match f.checkpoint {
+                .Some(c) => c.token(),
+                .None => "",
+            }
+            f.stage = .Done
+            return .Some(ImapSynced { page: ChangePage { changes: [], end: .Complete(token) }, validity })
+        },
+        .Incremental { high, modseq } => {
+            incremental = true
+            f.high = high
+            f.since = modseq
+            f.moved = (mailbox.highest_modseq ?? 0) != modseq
+        },
+    }
+    // Nothing can be fetched from an empty mailbox, and some servers refuse to try.
+    if mailbox.exists == 0 { return .Some(imapf_sync_finish(mut f, s)?) }
+    if incremental && f.high < IMAP_STAR - 1 {
+        s.uid_fetch_flags(f.epoch, [ImapRange { lo: f.high + 1, hi: IMAP_STAR }], 0)?
+        f.stage = .NewRows
+    } else {
+        imapf_sync_list(mut f, mut s)?
+    }
+    .None
+}
+
+pub fn ImapSync.step(mut f: ImapSync, mut s: ImapSession) -> Option<ImapSynced> fails { ProviderError } {
+    while true {
+        match f.stage {
+            .Start => {
+                if !imapf_free(mut s)? { return .None }
+                s.select(f.mailbox, true)?
+                f.stage = .Selecting
+            },
+            .Selecting => {
+                let .Some(done) = imapf_wait(mut s)? else { return .None }
+                done.check()?
+                let .Some(mailbox) = done.mailbox else { fail .Protocol }
+                if imapf_sync_begin(mut f, mut s, mailbox)? is .Some(result) { return .Some(result) }
+            },
+            .NewRows => {
+                let .Some(done) = imapf_wait(mut s)? else { return .None }
+                if done.fault is .Some(.Limit) || (done.fault is .None && done.skipped > 0) {
+                    // Too many new rows for one command, or rows that could not be read.
+                    imapf_sync_list(mut f, mut s)?
+                } else {
+                    done.check()?
+                    imapf_absorb(mut f.observed, done)
+                    if !imapf_sync_changed(mut f, mut s)? {
+                        if imapf_sync_settle(mut f, mut s)? is .Some(result) { return .Some(result) }
+                    }
+                }
+            },
+            .Changed => {
+                let .Some(done) = imapf_wait(mut s)? else { return .None }
+                if done.fault is .Some(.Limit) {
+                    imapf_sync_list(mut f, mut s)?
+                } else {
+                    if done.fault is .Some(e) { fail e.clone() }
+                    if !(done.status is .Ok) {
+                        // A server that will not say what changed is listed whole; one that
+                        // asks for patience is left alone.
+                        let refusal: ProviderError = imap_refusal(done.code, done.text)
+                        if refusal != ProviderError.Refused { fail refusal }
+                        imapf_sync_list(mut f, mut s)?
+                    } else if done.skipped > 0 {
+                        imapf_sync_list(mut f, mut s)?
+                    } else {
+                        imapf_absorb(mut f.observed, done)
+                        if imapf_sync_settle(mut f, mut s)? is .Some(result) { return .Some(result) }
+                    }
+                }
+            },
+            .Listing => {
+                let .Some(done) = imapf_wait(mut s)? else { return .None }
+                if done.fault is .Some(.Limit) {
+                    imapf_sync_narrow(mut f, mut s)?
+                } else {
+                    done.check()?
+                    if done.skipped > 0 { f.whole = false }
+                    imapf_absorb(mut f.observed, done)
+                    if f.closing {
+                        f.observed.complete = f.whole
+                        return .Some(imapf_sync_finish(mut f, s)?)
+                    }
+                    imapf_sync_window(mut f, mut s)?
+                }
+            },
+            .Done => fail .Protocol,
+        }
+    }
+    .None
+}
+
+/// One message's bytes with what the mailbox says about it.
+@derive(Eq, Show, Clone)
+pub struct ImapRaw {
+    /// The RFC 822 message exactly as the server holds it.
+    bytes: Vec<u8> = []
+    unread: bool = true
+    starred: bool = false
+    /// INTERNALDATE in milliseconds since 1970, when the server sent one that reads.
+    internal_ms: Option<i64> = .None
+    /// RFC822.SIZE as the server states it.
+    size: Option<u64> = .None
+}
+
+@derive(Copy, Eq)
+enum ImapfReadStage {
+    Start
+    Selecting
+    Reading
+    Done
+}
+
+/// Read one message's raw bytes by UID, in chunks, without marking it read.
+pub struct ImapRead {
+    place: ImapPlace
+    uid: u32
+    max_bytes: u64
+    chunk: u64 = IMAP_READ_CHUNK
+    stage: ImapfReadStage = .Start
+    raw: ImapRaw = ImapRaw {}
+    first: bool = true
+}
+
+/// Fails `.Limit` once the message proves larger than `max_bytes`.
+pub fn ImapRead.new(place: ImapPlace, uid: u32, max_bytes: u64) -> ImapRead {
+    ImapRead { place: place.clone(), uid, max_bytes }
+}
+
+/// Read `bytes` at a time instead of `IMAP_READ_CHUNK`.
+pub fn ImapRead.set_chunk(mut f: ImapRead, bytes: u64) {
+    f.chunk = if bytes == 0 { 1 } else { bytes }
+}
+
+fn imapf_read_chunk(mut f: ImapRead, mut s: ImapSession) fails { ProviderError } {
+    s.uid_fetch_raw(imapf_epoch(f.place), f.uid, f.raw.bytes.len(), f.chunk)?
+    f.stage = .Reading
+}
+
+/// Take one chunk's answer. True when the message is complete.
+fn imapf_read_take(mut f: ImapRead, done: ImapDone) -> bool fails { ProviderError } {
+    let offset: u64 = f.raw.bytes.len()
+    let found: bool = false
+    let listed: bool = false
+    let ranged: bool = false
+    let got: u64 = 0
+    for row in done.fetched {
+        if found || row.uid != .Some(f.uid) { continue }
+        listed = true
+        for body in row.bodies {
+            if found || body.section != "" { continue }
+            if body.origin is .Some(at) {
+                if at != offset { continue }
+                ranged = true
+            } else if offset != 0 {
+                continue
+            }
+            found = true
+            if body.data is .Some(data) {
+                got = data.len()
+                if got > f.max_bytes || offset > f.max_bytes - got { fail .Limit }
+                f.raw.bytes.push_bytes(data)
+            }
+        }
+        if found && f.first {
+            f.first = false
+            if imap_seen(row) is .Some(seen) {
+                f.raw.unread = seen.unread
+                f.raw.starred = seen.starred
+            }
+            f.raw.internal_ms = imap_internal_date_ms(row.internal_date)
+            f.raw.size = row.size
+        }
+    }
+    if !found {
+        // A literal larger than the session keeps is skipped on the wire, never truncated.
+        if done.skipped > 0 { fail .Limit }
+        if !listed { fail .Gone }
+        // The message is there but no bytes came: past its end that is the end, at its start
+        // the answer cannot be used.
+        if offset == 0 { fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]")) }
+        return true
+    }
+    if f.raw.size is .Some(size) && size > f.max_bytes { fail .Limit }
+    if ranged { return got < f.chunk }
+    // No origin: the server sent the message whole. Exactly one chunk's worth cannot be told
+    // from an unlabelled part.
+    if got == f.chunk { fail .Protocol }
+    true
+}
+
+pub fn ImapRead.step(mut f: ImapRead, mut s: ImapSession) -> Option<ImapRaw> fails { ProviderError } {
+    while true {
+        match f.stage {
+            .Start => {
+                if !imapf_free(mut s)? { return .None }
+                if imapf_selected(s, f.place, false) {
+                    imapf_read_chunk(mut f, mut s)?
+                } else {
+                    s.select(f.place.mailbox, true)?
+                    f.stage = .Selecting
+                }
+            },
+            .Selecting => {
+                let .Some(done) = imapf_wait(mut s)? else { return .None }
+                imapf_entered(done, f.place)?
+                imapf_read_chunk(mut f, mut s)?
+            },
+            .Reading => {
+                let .Some(done) = imapf_wait(mut s)? else { return .None }
+                done.check()?
+                if imapf_read_take(mut f, done)? {
+                    f.stage = .Done
+                    return .Some(std.mem.replace(mut f.raw, ImapRaw {}))
+                }
+                imapf_read_chunk(mut f, mut s)?
+            },
+            .Done => fail .Protocol,
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+enum ImapfApplyStage {
+    Start
+    Selecting
+    Looking
+    Writing
+    Done
+}
+
+/// Apply `SetRead`, `SetStar` or `Move` to messages of one mailbox epoch: select it read-write,
+/// look at what is there, write only what must change, and say what became of each target.
+/// A write whose answer was lost is `Uncertain`, never repeated.
+pub struct ImapApply {
+    place: ImapPlace
+    uids: Vec<u32>
+    mutation: Mutation
+    to_key: str
+    moving: bool = false
+    destination: str = ""
+    flag: str = ""
+    on: bool = false
+    stage: ImapfApplyStage = .Start
+    writable: bool = false
+    gone: Vec<u32> = []
+    unchanged: Vec<u32> = []
+    todo: Vec<u32> = []
+    outcome: Outcome = .Denied
+    copied: Vec<ImapMoved> = []
+    copied_validity: u32 = 0
+}
+
+/// `uids` are the targets in `place`. For `Move`, `Mutation.Move.to` is the destination
+/// mailbox as the server names it and `to_key` the caller's key for it ("" otherwise).
+pub fn ImapApply.new(place: ImapPlace, uids: Vec<u32>, mutation: Mutation, to_key: str) -> ImapApply {
+    let targets: Vec<u32> = []
+    for uid in uids {
+        if !targets.contains(uid) { targets.push(uid) }
+    }
+    let f: ImapApply = ImapApply { place: place.clone(), uids: targets, mutation: mutation.clone(), to_key: to_key.clone() }
+    match mutation {
+        .SetRead(on) => {
+            f.flag = "\\Seen"
+            f.on = on
+        },
+        .SetStar(on) => {
+            f.flag = "\\Flagged"
+            f.on = on
+        },
+        .Move(to) => {
+            f.moving = true
+            f.destination = to.clone()
+        },
+        _ => (),
+    }
+    f
+}
+
+fn imapf_apply_look(mut f: ImapApply, mut s: ImapSession) fails { ProviderError } {
+    s.uid_fetch_flags(imapf_epoch(f.place), imap_ranges(f.uids), 0)?
+    f.stage = .Looking
+}
+
+/// Decide from what is there and send the write. True when nothing needs writing.
+fn imapf_apply_write(mut f: ImapApply, mut s: ImapSession, done: ImapDone) -> bool fails { ProviderError } {
+    let present: Vec<ImapSeen> = []
+    for row in done.fetched {
+        if imap_seen(row) is .Some(seen) { present.push(seen) }
+    }
+    if f.moving {
+        let here: Vec<u32> = []
+        let gone: Vec<u32> = []
+        for uid in f.uids {
+            let found: bool = false
+            for row in present {
+                if row.uid == uid { found = true }
+            }
+            if found { here.push(uid) } else { gone.push(uid) }
+        }
+        f.gone = gone
+        f.todo = here
+    } else {
+        let plan: ImapFlagPlan = imap_flag_plan(f.uids, present, f.mutation)?
+        let .Some(todo) = imap_set_expand(plan.todo, IMAP_APPLY_MAX) else { fail .Limit }
+        f.gone = plan.gone.clone()
+        f.unchanged = plan.unchanged.clone()
+        f.todo = todo
+    }
+    if f.todo.len() == 0 { return true }
+    let .Some(mailbox) = s.mailbox() else { fail .Offline }
+    let allowed: bool = if f.moving { f.writable } else { f.writable && imap_can_store(mailbox, f.flag) }
+    if !allowed {
+        f.outcome = .Denied
+        return true
+    }
+    if f.moving {
+        s.uid_move(imapf_epoch(f.place), imap_ranges(f.todo), f.destination)?
+    } else {
+        s.uid_store(imapf_epoch(f.place), imap_ranges(f.todo), f.flag, f.on)?
+    }
+    f.stage = .Writing
+    false
+}
+
+fn imapf_apply_written(mut f: ImapApply, done: ImapDone) fails { ProviderError } {
+    if done.fault is .Some(e) {
+        if e == ProviderError.Uncertain {
+            f.outcome = .Uncertain
+            return
+        }
+        fail e.clone()
+    }
+    if !(done.status is .Ok) {
+        let refusal: ProviderError = imap_refusal(done.code, done.text)
+        if refusal == ProviderError.Refused {
+            f.outcome = .Denied
+            return
+        }
+        fail refusal
+    }
+    f.outcome = .Changed
+    if f.moving {
+        if done.code is .CopyUid { validity, .. } { f.copied_validity = validity }
+        f.copied = imap_copied(done.code, f.todo.len()) ?? []
+    }
+}
+
+fn imapf_apply_results(mut f: ImapApply) -> Vec<TargetResult> {
+    f.stage = .Done
+    let out: Vec<TargetResult> = []
+    for uid in f.uids {
+        let key: str = imap_key(f.place.key, f.place.validity, uid)
+        if f.gone.contains(uid) {
+            out.push(TargetResult { key, outcome: .Gone })
+        } else if f.unchanged.contains(uid) {
+            out.push(TargetResult { key, outcome: .Unchanged })
+        } else {
+            let replacement: Option<str> = .None
+            for pair in f.copied {
+                if pair.from == uid { replacement = .Some(imap_key(f.to_key, f.copied_validity, pair.to)) }
+            }
+            out.push(TargetResult { key, outcome: f.outcome, replacement })
+        }
+    }
+    out
+}
+
+pub fn ImapApply.step(mut f: ImapApply, mut s: ImapSession) -> Option<Vec<TargetResult>> fails { ProviderError } {
+    while true {
+        match f.stage {
+            .Start => {
+                if !f.moving && f.flag == "" { fail .Unsupported }
+                if f.uids.len() > IMAP_APPLY_MAX { fail .Limit }
+                if f.uids.len() == 0 {
+                    f.stage = .Done
+                    return .Some([])
+                }
+                if !imapf_free(mut s)? { return .None }
+                if imapf_selected(s, f.place, true) {
+                    f.writable = match s.mailbox() {
+                        .Some(mailbox) => !mailbox.uid_not_sticky,
+                        .None => false,
+                    }
+                    imapf_apply_look(mut f, mut s)?
+                } else {
+                    s.select(f.place.mailbox, false)?
+                    f.stage = .Selecting
+                }
+            },
+            .Selecting => {
+                let .Some(done) = imapf_wait(mut s)? else { return .None }
+                let mailbox: ImapMailbox = imapf_entered(done, f.place)?
+                f.writable = !mailbox.read_only && !mailbox.uid_not_sticky
+                imapf_apply_look(mut f, mut s)?
+            },
+            .Looking => {
+                let .Some(done) = imapf_wait(mut s)? else { return .None }
+                done.check()?
+                // A row that cannot be read would pass for a message that is gone.
+                if done.skipped > 0 { fail .Provider(ProviderFailure.reply("IMAP FETCH", "FLAGS")) }
+                if imapf_apply_write(mut f, mut s, done)? { return .Some(imapf_apply_results(mut f)) }
+            },
+            .Writing => {
+                let .Some(done) = imapf_wait(mut s)? else { return .None }
+                imapf_apply_written(mut f, done)?
+                return .Some(imapf_apply_results(mut f))
+            },
+            .Done => fail .Protocol,
+        }
+    }
+    .None
+}

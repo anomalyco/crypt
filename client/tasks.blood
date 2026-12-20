@@ -1,0 +1,182 @@
+namespace crypt
+
+/// A task always travels with the conversation and version the person saw,
+/// including while they change its title or pick a due date.
+@derive(Clone)
+pub struct ToDo {
+    key: Key = Key {}
+    title: str = ""
+    date: str = ""
+    revision: i64 = 0
+}
+
+@derive(Clone)
+pub enum PlanEdit {
+    Watch { key: Key, on: bool }
+    Save { task: ToDo }
+    Done { task: ToDo }
+}
+
+pub struct Planner {
+    edit: ToDo = ToDo {}
+    tasks: Vec<ToDo> = []
+    generation: u64 = 0
+    pending: u64 = 0
+    incomplete: bool = false
+}
+
+fn plan_task(key: Key, t: std.json.Value) -> ToDo {
+    ToDo { key: key.clone(), title: word(t, "title"), date: word(t, "due"), revision: wire_signed(t, "revision") }
+}
+
+fn plan_request(edit: PlanEdit) -> str {
+    match edit {
+        .Watch { key, on } => "{\"WatchThread\":{\"key\":${wire_key_json(key)},\"on\":${on}}}"
+        .Done { task } => "{\"CompleteTask\":{\"key\":${wire_key_json(task.key)},\"revision\":${task.revision}}}"
+        .Save { task } => {
+            let rev = if task.revision > 0 { "${task.revision}" } else { "null" }
+            let title = std.json.encode(task.title)
+            "{\"SetTask\":{\"key\":${wire_key_json(task.key)},\"title\":${title},\"due\":${std.json.encode(task.date)},\"revision\":${rev}}}"
+        }
+    }
+}
+
+fn plan_today(c: Clock, after: i64) -> str {
+    let now = txt_civil(txt_clamp_now_ms(c.now_ms), c.offset_s)
+    let (y, m, d) = txt_civil_from_days(now.days + after)
+    let mm = if m < 10 { "0$m" } else { "$m" }
+    let dd = if d < 10 { "0$d" } else { "$d" }
+    "$y-$mm-$dd"
+}
+
+fn plan_caption(c: Clock, due: str) -> str {
+    if due == plan_today(c, 0) { return "Today" }
+    if due == plan_today(c, 1) { return "Tomorrow" }
+    due.clone()
+}
+
+fn plan_commands(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.draft.open { return }
+    pal_offer(mut table, mut hits, q, "Show tasks", "", "", "due dates agenda", .TaskList)
+    let row = if s.reader.open && !metrics(s).split { s.row_of(s.reader.key) } else { s.cursor_row() }
+    let .Some(i) = row else { return }
+    let r = s.rows[i]
+    let title = if r.watched { "Stop watching conversation" } else { "Watch conversation" }
+    let watch = PlanEdit.Watch { key: r.key.clone(), on: !r.watched }
+    pal_offer(mut table, mut hits, q, title, "", "", "watch thread", .PlanApply { edit: watch })
+    if r.task.revision > 0 {
+        plan_offer_actions(s, r.task, q, mut table, mut hits)
+    } else {
+        let task = ToDo { key: r.key.clone(), title: first_words(r.subject, 220) }
+        pal_offer(mut table, mut hits, q, "Add task", "", "", "remind me due date", .TaskName { task })
+    }
+}
+
+fn plan_offer_actions(s: Shell, task: ToDo, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let detail = first_words(task.title, 44)
+    pal_offer(mut table, mut hits, q, "Complete task", detail, "", "done", .PlanApply { edit: .Done { task: task.clone() } })
+    pal_offer(mut table, mut hits, q, "Edit task", plan_caption(s.clock, task.date), "", "rename reschedule", .TaskName { task: task.clone() })
+}
+
+fn plan_menu(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let task = s.plan.edit.clone()
+    if s.palette.mode == PaletteMode.TaskTitle {
+        if q == "" { return }
+        task.title = q.clone()
+        pal_offer(mut table, mut hits, q, first_words(task.title, 64), "Choose due date", "", q, .TaskDate { task })
+        return
+    }
+    if s.palette.mode == PaletteMode.TaskDate {
+        let days = [0i64, 1, 2, 7]
+        for n in days {
+            let pick = task.clone()
+            pick.date = plan_today(s.clock, n)
+            let day = if n == 2 { "In two days" } else if n == 7 { "In one week" } else { plan_caption(s.clock, pick.date) }
+            pal_offer(mut table, mut hits, q, day, pick.date, "", "", .PlanApply { edit: .Save { task: pick.clone() } })
+        }
+        if q.len() == 10 && q.byte(4) == '-' && q.byte(7) == '-' && table.len() == 0 {
+            task.date = q.clone()
+            pal_offer(mut table, mut hits, q, q, "Due date", "", "", .PlanApply { edit: .Save { task } })
+        }
+        return
+    }
+    if s.palette.mode == PaletteMode.TaskActions {
+        plan_offer_actions(s, task, q, mut table, mut hits)
+        return
+    }
+    for item in s.plan.tasks {
+        let account = pal_account(s, item.key.account)
+        let date = plan_caption(s.clock, item.date)
+        let title = first_words(item.title, 66)
+        pal_offer(mut table, mut hits, q, title, "$date · $account", "", item.title, .TaskActions { task: item.clone() })
+    }
+}
+
+fn plan_title(mut s: Shell, task: ToDo) {
+    s.plan.edit = task.clone()
+    red_palette(mut s, .TaskTitle)
+    s.palette.query.set(task.title)
+    s.palette.query.select(0, task.title.len())
+    palette_refresh(mut s)
+}
+
+fn plan_fetch(mut s: Shell) {
+    let generation = s.plan.generation + 1
+    s.plan = Planner { generation, pending: s.dir.accounts.len() }
+    red_palette(mut s, .TaskList)
+    for i in 0..s.dir.accounts.len() {
+        let account = s.dir.accounts[i].id.clone()
+        request(mut s, .TaskPage { generation, account, after: 0 })
+    }
+}
+
+fn plan_live(s: Shell, generation: u64) -> bool {
+    s.palette.open && s.palette.mode == PaletteMode.TaskList && s.plan.generation == generation
+}
+
+fn plan_page(mut s: Shell, generation: u64, account: str, after: i64, data: std.json.Value) {
+    if !plan_live(s, generation) { return }
+    let newest = after
+    let count = length(data)
+    for i in 0..std.num.min<u64>(count, 100) {
+        let item = wire_at(data, i)
+        let key = wire_key(field(item, "key"))
+        let task = plan_task(key, field(item, "task"))
+        if key.none() || key.account != account || task.revision <= newest || task.date == "" { continue }
+        newest = task.revision
+        s.plan.tasks.push(move task)
+    }
+    if count == 100 && newest > after && s.plan.tasks.len() < 2000 {
+        request(mut s, .TaskPage { generation, account: account.clone(), after: newest })
+        return
+    }
+    if count >= 100 || !(data is .List { .. }) { s.plan.incomplete = true }
+    if s.plan.pending > 0 { s.plan.pending -= 1 }
+    if s.plan.pending > 0 { return }
+    s.plan.tasks.sort_by(|a: ToDo, b: ToDo| -> std.Ordering { a.date.cmp(b.date).then(a.title.cmp(b.title)) })
+    palette_refresh(mut s)
+    if s.plan.incomplete { s.say("Some tasks couldn’t be shown.", .Warn, "", .Nothing, 5000) }
+}
+
+fn plan_done(mut s: Shell, edit: PlanEdit, tag: str, data: std.json.Value) -> bool {
+    match edit {
+        .Watch { key, on } => {
+            if tag != "Configured" { return false }
+            if s.row_of(key) is .Some(i) { s.rows[i].watched = on }
+            s.say(if on { "Watching conversation" } else { "Stopped watching" }, .Quiet, "", .Nothing, 3000)
+        }
+        .Save { task } => {
+            if tag != "Task" || wire_signed(data, "revision") < 1 { return false }
+            if s.row_of(task.key) is .Some(i) { s.rows[i].task = plan_task(task.key, data) }
+            s.say("Task saved", .Quiet, "", .Nothing, 3000)
+        }
+        .Done { task } => {
+            if tag != "Task" || !(data is .Null) { return false }
+            if s.row_of(task.key) is .Some(i) { s.rows[i].task = ToDo {} }
+            s.say("Task completed", .Quiet, "", .Nothing, 3000)
+        }
+    }
+    request(mut s, .Directory)
+    list_refresh(mut s)
+    true
+}

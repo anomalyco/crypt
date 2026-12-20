@@ -1,0 +1,271 @@
+/// The sidebar's rows (leftnav.blood), from the directory and the place on screen. A label
+/// stays with its parent even where another name comes between them in the directory. Folding
+/// the list keeps the way to the place on screen in sight, then the way to unread mail.
+namespace crypt
+
+/// The places, accounts and labels to draw, each with the index the folders would send for it.
+pub fn leftnav_list(s: Shell) -> NavList {
+    let out = NavList { labels_title: "Labels" }
+    let many = s.dir.accounts.len() > 1
+    let view = leftnav_account(s)
+    let by_account = many && view != ""
+    let lit = !s.shelf.open && !(s.search.open && s.search.asked != "")
+    let twin = lnm_twin(s)
+    let folders: Map<str, bool> = Map.new()
+    for a in s.dir.accounts {
+        if a.folders { folders.insert(a.id.clone(), true) }
+    }
+
+    let inboxes: Map<str, u64> = Map.new()
+    let labels: Vec<u64> = []
+    let all_folders = true
+    for i in 0..s.dir.places.len() {
+        let p = s.dir.places[i]
+        if p.unified {
+            let space = spaces_scope(p.id)
+            let here = p.id == s.list.scope || (!space && twin != "" && twin == p.role)
+            let row = lnm_box(i, p, folders.contains(p.account), lit && here)
+            if !space && many && p.role == "inbox" { row.label = "All inboxes" }
+            out.places.push(move row)
+        } else if many && p.role == "inbox" {
+            if !inboxes.contains(p.account) { inboxes.insert(p.account.clone(), i) }
+        } else if p.role == "custom" && (!by_account || p.account == view) {
+            labels.push(i)
+            if !folders.contains(p.account) { all_folders = false }
+        }
+    }
+    if many { lnm_accounts(s, view, lit, inboxes, mut out) }
+    if labels.len() == 0 { return out }
+
+    out.all_folders = all_folders
+    let noun = if all_folders { "Folders" } else { "Labels" }
+    if by_account {
+        let name = pane_account_name(s, view)
+        out.labels_title = "${noun} in ${name}"
+    } else {
+        out.labels_title = noun
+    }
+    lnm_labels(s, labels, folders, lit, mut out)
+    out
+}
+
+/// With just one account, the role whose shared row stands for the account's own place.
+fn lnm_twin(s: Shell) -> str {
+    if s.dir.accounts.len() != 1 { return "" }
+    let .Some(i) = s.place_of(s.list.scope) else { return "" }
+    let p = s.dir.places[i]
+    if p.unified || p.role == "custom" || p.role == "drafts" { return "" }
+    p.role.clone()
+}
+
+/// A place's mark, a tag for a label and a folder for a place mail is moved to.
+fn lnm_glyph(p: Place, folders: bool) -> str {
+    if p.role == "custom" && !folders { return "tag" }
+    match p.role {
+        "inbox" => "tray"
+        "flagged" => "star"
+        "drafts" => "doc"
+        "sent" => "paperplane"
+        "all" => "archivebox"
+        "archive" => "archivebox"
+        "junk" => "xmark.bin"
+        "trash" => "trash"
+        _ => "folder"
+    }
+}
+
+/// A mailbox's row. An inbox counts unread mail; Drafts counts every draft and is never lifted.
+fn lnm_box(i: u64, p: Place, folders: bool, current: bool) -> NavRow {
+    let name = if p.name.len() > 0 { p.name.clone() } else { p.id.clone() }
+    let inbox = p.role == "inbox"
+    let drafts = p.role == "drafts"
+    let count: u64 = if inbox { p.unread } else if drafts { p.total } else { 0 }
+    NavRow {
+        place: i, id: p.id.clone(), label: name, glyph: lnm_glyph(p, folders),
+        count, strong: inbox, current: current && !drafts
+    }
+}
+
+/// Each account's inbox under its name, with the other mailboxes of the account in view just below it.
+fn lnm_accounts(s: Shell, view: str, lit: bool, inboxes: Map<str, u64>, mut out: NavList) {
+    for a in s.dir.accounts {
+        if inboxes.lookup(a.id) is .Some(i) {
+            let p = s.dir.places[i]
+            let row = lnm_box(i, p, a.folders, lit && p.id == s.list.scope)
+            row.label = pane_account_name(s, a.id)
+            row.quiet = true
+            out.accounts.push(move row)
+        }
+        if view == "" || a.id != view { continue }
+        for i in 0..s.dir.places.len() {
+            let p = s.dir.places[i]
+            if p.unified || p.account != a.id || p.role == "inbox" || p.role == "custom" { continue }
+            let row = lnm_box(i, p, a.folders, lit && p.id == s.list.scope)
+            row.depth = 1
+            out.accounts.push(move row)
+        }
+    }
+}
+
+/// A name in just its own account, however many accounts' labels are listed together.
+fn lnm_key(account: str, name: str) -> str {
+    "${account.len()}:${account}${name}"
+}
+
+/// The nearest parent there is a place for, or `n` for a top-level label.
+fn lnm_parent(p: Place, names: Map<str, u64>, n: u64) -> u64 {
+    let pos = p.name.len()
+    while pos > 1 {
+        pos -= 1
+        if p.name.byte(pos) == '/' {
+            let prefix = p.name[0..pos].clone()
+            let key = lnm_key(p.account, prefix)
+            if names.lookup(key) is .Some(j) { return j }
+        }
+    }
+    n
+}
+
+/// The links between labels, each one's rank and the number at the top. `n` stands for no
+/// label, so `first[n]` is the first of the top-level labels.
+fn lnm_links(s: Shell, labels: Vec<u64>, mut parent: Vec<u64>, mut first: Vec<u64>, mut sibling: Vec<u64>, mut rank: Vec<u64>) -> u64 {
+    let n = labels.len()
+    let names: Map<str, u64> = Map.new()
+    for i in 0..n {
+        let index = labels[i]
+        let p = s.dir.places[index]
+        names.insert(lnm_key(p.account, p.name), i)
+        parent.push(n)
+        first.push(n)
+        sibling.push(n)
+        let r: u64 = if p.id == s.list.scope { 0 } else if p.unread > 0 { 17 } else { 1000000 }
+        rank.push(r)
+    }
+    first.push(n)
+
+    // Read back to front, each takes its place before the siblings already there, so the
+    // labels under one parent keep the directory's order.
+    let tops: u64 = 0
+    let pos = n
+    while pos > 0 {
+        pos -= 1
+        let index = labels[pos]
+        let up = lnm_parent(s.dir.places[index], names, n)
+        parent[pos] = up
+        sibling[pos] = first[up]
+        first[up] = pos
+        if up == n { tops += 1 }
+    }
+    // A branch's best rank is each of its parents' too. A parent can stand after its child (a
+    // label just made is the directory's last until it is read again), so each rank climbs.
+    for i in 0..n {
+        let r = rank[i]
+        let at = parent[i]
+        while at < n && rank[at] > r {
+            rank[at] = r
+            at = parent[at]
+        }
+    }
+    tops
+}
+
+/// Which top-level labels stay in sight. Among equals the earlier one keeps its place.
+fn lnm_kept(tops: u64, head: u64, sibling: Vec<u64>, rank: Vec<u64>, show_all: bool, mut out: NavList) -> Vec<bool> {
+    out.folding = tops > NAV_SHOWN + 1
+    let folded = out.folding && !show_all
+    let n = rank.len()
+    let kept: Vec<bool> = []
+    while kept.len() < n { kept.push(!folded) }
+    if !folded { return kept }
+    let chosen: u64 = 0
+    while chosen < NAV_SHOWN {
+        let best = n
+        let at = head
+        while at < n {
+            if !kept[at] && (best == n || rank[at] < rank[best]) { best = at }
+            at = sibling[at]
+        }
+        if best == n { break }
+        kept[best] = true
+        chosen += 1
+    }
+    if tops > chosen { out.hidden = tops - chosen }
+    kept
+}
+
+/// A label as it is read under its parent, or its whole path with room about each slash at the top.
+fn lnm_text(s: Shell, p: Place, labels: Vec<u64>, up: u64) -> str {
+    if up == labels.len() {
+        let name = if p.name.len() > 0 { p.name } else { p.id }
+        return name.replace("/", " / ")
+    }
+    let index = labels[up]
+    let pos = s.dir.places[index].name.len() + 1
+    if pos < p.name.len() {
+        let leaf = p.name[pos..p.name.len()].clone()
+        if leaf.trim() != "" { return leaf }
+    }
+    p.name.clone()
+}
+
+/// The rows in sight, each open label followed by all that shows under it before its next sibling.
+fn lnm_labels(s: Shell, labels: Vec<u64>, folders: Map<str, bool>, lit: bool, mut out: NavList) {
+    let n = labels.len()
+    let parent: Vec<u64> = []
+    let first: Vec<u64> = []
+    let sibling: Vec<u64> = []
+    let rank: Vec<u64> = []
+    let tops = lnm_links(s, labels, mut parent, mut first, mut sibling, mut rank)
+    // Two accounts can both have a folder named Projects. Distinguish them
+    // at the top level, before a click changes accounts or opens the tree.
+    let names: Map<str, u64> = Map.new()
+    if s.dir.accounts.len() > 1 && leftnav_account(s) == "" {
+        for i in 0..n {
+            if parent[i] != n { continue }
+            let p = s.dir.places[labels[i]]
+            let key = std.text.ascii_lower_str(p.name)
+            let count = names.lookup(key) ?? 0
+            names.insert(key, count + 1)
+        }
+    }
+    let kept = lnm_kept(tops, first[n], sibling, rank, s.prefs.sidebar_all, mut out)
+    let expanded: Map<str, bool> = Map.new()
+    for id in s.prefs.sidebar_open { expanded.insert(id.clone(), true) }
+
+    let at = first[n]
+    let level: u64 = 0
+    while at < n {
+        let up = parent[at]
+        if up == n && !kept[at] {
+            at = sibling[at]
+            continue
+        }
+        let index = labels[at]
+        let p = s.dir.places[index]
+        let folder = folders.contains(p.account)
+        let here = p.id == s.list.scope
+        let kids = first[at] < n
+        // Only the label on screen and its parents have rank zero. Its parents stay open.
+        let opened = kids && ((!here && rank[at] == 0) || expanded.contains(p.id))
+        let depth: u64 = if level > 4 { 4 } else { level }
+        let label = lnm_text(s, p, labels, up)
+        if up == n && (names.lookup(std.text.ascii_lower_str(p.name)) ?? 0) > 1 {
+            let owner = pane_account_name(s, p.account)
+            label = "${label} · ${owner}"
+        }
+        out.labels.push(NavRow {
+            place: index, id: p.id.clone(), label, glyph: lnm_glyph(p, folder),
+            quiet: true, depth, count: p.unread, kids, open: opened, current: lit && here, folders: folder
+        })
+        if opened {
+            at = first[at]
+            level += 1
+            continue
+        }
+        while sibling[at] == n && parent[at] < n {
+            at = parent[at]
+            if level > 0 { level -= 1 }
+        }
+        at = sibling[at]
+    }
+}

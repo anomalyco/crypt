@@ -1,0 +1,309 @@
+/// The person's side of the outbox. A command can queue a send or take it back; only the
+/// transport worker can claim one and report what happened to it.
+namespace post
+
+priv const ob_COLUMNS: str = "SELECT id, account, frozen, sender, state, due_ms, scheduled_ms, mid, conversation, reply,
+    waiting, released_ms, remote, failure, filing,
+    EXISTS (SELECT 1 FROM remotes r WHERE r.account = outbox.account AND r.enabled = 1),
+    EXISTS (SELECT 1 FROM list_requests q WHERE q.op = outbox.id),
+    (SELECT k.peer FROM send_checks k WHERE k.op = outbox.id),
+    EXISTS (SELECT 1 FROM send_checks k WHERE k.op = outbox.id AND k.confirmed_ms IS NOT NULL) FROM outbox"
+
+priv const ob_ACTIVE: str = "('held', 'scheduled', 'submitting', 'uncertain', 'unconfirmed')"
+
+/// Over `outbox o` and `drafts d`: the draft and its files are still the exact revision and
+/// manifest `o.frozen` locked, the same condition `dl_envelope` checks in `delivery.blood`.
+priv const ob_FROZEN_MATCH: str = "CASE WHEN json_valid(o.frozen) THEN
+    d.revision = json_extract(o.frozen, '$.revision') AND json_type(o.frozen, '$.attachments') = 'array'
+    AND json_array_length(o.frozen, '$.attachments') = (SELECT count(*) FROM draft_files WHERE draft = d.id)
+    AND json_array_length(o.frozen, '$.attachments') = (
+        SELECT count(DISTINCT f.id) FROM json_each(o.frozen, '$.attachments') j JOIN draft_files f
+        ON f.draft = d.id AND CASE WHEN j.type = 'object' THEN
+            f.id = json_extract(j.value, '$.id') AND f.sha256 = json_extract(j.value, '$.sha256') END)
+    ELSE 0 END"
+
+priv fn ob_waiting(state: str, due: u64, now_ms: u64, waiting: str, enabled: bool, mut out: Out) {
+    if state != "scheduled" && state != "held" && state != "uncertain" && state != "unconfirmed" {
+        out.null()
+        return
+    }
+    out.obj()
+    if state == "uncertain" || state == "unconfirmed" {
+        out.field_text("reason", "checking")
+        out.field_null("next_try_ms")
+    } else if state == "scheduled" {
+        out.field_text("reason", "scheduled")
+        out.field_uint("next_try_ms", due)
+    } else if waiting.len() > 0 {
+        out.field_text("reason", waiting)
+        out.field_uint("next_try_ms", due)
+    } else if due > now_ms || enabled {
+        out.field_text("reason", "held")
+        out.field_uint("next_try_ms", std.num.max<u64>(due, now_ms))
+    } else {
+        out.field_text("reason", "manual")
+        out.field_null("next_try_ms")
+    }
+    out.end_obj()
+}
+
+/// The frozen JSON remains the submission's draft even after an undo, another edit or a
+/// permanent discard. A read never releases a scheduled message or changes its state.
+priv fn ob_write(st: sqlite.Stmt, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let state: str = st.text(4)?
+    let due: u64 = st.u64(5)?
+    out.obj()
+    out.field_bool("unsubscribe", st.int(16)? != 0)
+    out.key("waiting")
+    ob_waiting(state, due, now_ms, st.text(10)?, st.int(15)? != 0, mut out)
+    out.field_null("progress")
+    if st.is_null(6)? { out.field_null("scheduled_ms") } else { out.field_int("scheduled_ms", st.int(6)?) }
+    if st.is_null(11)? { out.field_null("released_ms") } else { out.field_int("released_ms", st.int(11)?) }
+    if st.is_null(12)? { out.field_null("remote_entry") } else { out.field_text("remote_entry", st.text(12)?) }
+    if st.is_null(13)? { out.field_null("failure") } else { out.field_raw("failure", st.text(13)?) }
+    if st.is_null(8)? { out.field_null("conversation") } else { out.field_text("conversation", st.text(8)?) }
+    out.field_raw("draft", st.text(2)?)
+    out.field_text("sender", st.text(3)?)
+    out.field_int("id", st.int(0)?)
+    out.field_text("account", st.text(1)?)
+    out.field_text("state", state)
+    out.field_uint("due_ms", due)
+    out.field_text("mid", st.text(7)?)
+    out.field_text("filing", st.text(14)?)
+    if st.is_null(17)? { out.field_null("check_to") } else { out.field_text("check_to", st.text(17)?) }
+    out.field_bool("reply", st.int(9)? != 0)
+    out.field_bool("confirmed", st.int(18)? != 0)
+    out.end_obj()
+}
+
+priv fn ob_submission(mut db: sqlite.Db, op: i64, now_ms: u64, drive: bool, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let st = db.prepare("${ob_COLUMNS} WHERE id = ?1")?
+    defer { let _ = try st.close() }
+    st.bind_int(1, op)?
+    if !st.step()? { fail invalid() }
+    if drive {
+        let state: str = st.text(4)?
+        if (state == "held" || state == "scheduled") && st.u64(5)? <= now_ms && st.int(15)? == 0 { fail offline() }
+    }
+    out.obj()
+    out.key("Submission")
+    ob_write(st, now_ms, mut out)?
+    out.end_obj()
+}
+
+priv fn ob_state(mut db: sqlite.Db, op: i64) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let state: Option<str> = find_text(mut db, "SELECT state FROM outbox WHERE id = ?1", [.Int(op)])?
+    let .Some(value) = state else { fail invalid() }
+    value.clone()
+}
+
+priv fn ob_recipients(json: str) -> u64 fails { Fault } {
+    let entries: Vec<str> = json_texts(json)
+    for entry in entries {
+        let people: Vec<Person> = people_of(entry)
+        if people.len() != 1 { fail bad_request("invalidRecipient") }
+        if !people[0].address.contains("@") { fail bad_request("invalidRecipient") }
+    }
+    entries.len()
+}
+
+/// Validate the saved version, including Bcc, before giving up the draft's editability.
+priv fn ob_sender(mut db: sqlite.Db, id: str, rev: i64) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let st = db.prepare("SELECT d.state, d.revision, coalesce(nullif(trim(d.sender), ''), a.address), d.recipients, d.cc, d.bcc, d.account
+        FROM drafts d JOIN accounts a ON a.id = d.account WHERE d.id = ?1")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, id)?
+    if !st.step()? { fail invalid() }
+    if st.text(0)? != "open" || st.int(1)? != rev { fail stale() }
+    let sender: str = st.text(2)?
+    if sender.len() == 0 { fail bad_request("noSender") }
+    let account = st.text(6)?
+    let rights = transfer_rights(mut db, account)?
+    if rights.remote && !rights.queue { fail Fault { kind: .ReadOnly } }
+    if !sender_allowed(mut db, account, sender)? { fail bad_request("fromNotVerified") }
+    let recipients: u64 = ob_recipients(st.text(3)?)?
+    recipients += ob_recipients(st.text(4)?)?
+    recipients += ob_recipients(st.text(5)?)?
+    if recipients == 0 { fail bad_request("noRecipients") }
+    sender
+}
+
+priv fn ob_earliest(now_ms: u64) -> i64 fails { Fault } {
+    if now_ms > 9223372036854765807 { fail invalid() }
+    (now_ms + 10000).to_i64()
+}
+
+/// The normal id depends on the draft, revision and clock. Undo and a second send can
+/// occur at the same clock tick; the first submission must keep its own unique id.
+priv fn ob_mid(mut db: sqlite.Db, id: str, rev: i64, now_ms: u64, sender: str) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let people: Vec<Person> = people_of(sender)
+    if people.len() != 1 { fail bad_request("noSender") }
+    let address: str = people[0].address.clone()
+    let at: u64 = address.find("@") ?? address.len()
+    if at + 1 >= address.len() { fail bad_request("noSender") }
+    let domain: str = address[at + 1..address.len()].clone()
+    let seed: str = "mid:${id}:${rev}:${now_ms}"
+    let mid: str = "${uuid_from(seed)}@${domain}"
+    while has_row(mut db, "SELECT 1 FROM outbox WHERE mid = ?1", [.Text(mid.clone())])? {
+        let n: i64 = next_number(mut db, "mid")?
+        let unique: str = "${seed}:${n}"
+        mid = "${uuid_from(unique)}@${domain}"
+    }
+    mid
+}
+
+priv fn ob_send(mut db: sqlite.Db, args: std.json.Value, later: bool, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let id: str = want_text(args, "id")?
+    let rev: i64 = want_int(args, "revision")?
+    let sender: str = ob_sender(mut db, id, rev)?
+    let due: i64 = ob_earliest(now_ms)?
+    let scheduled: Option<i64> = .None
+    let state: str = "held"
+    if later {
+        let at: i64 = want_int(args, "at_ms")?
+        if at < due { fail invalid() }
+        due = at
+        scheduled = .Some(at)
+        state = "scheduled"
+    }
+    let mid: str = ob_mid(mut db, id, rev, now_ms, sender)?
+    // Use GetDraft's single writer. json_each takes the Draft member of the answer as
+    // one JSON value, including the ordered attachment metadata, without copying blobs.
+    let snapshot: Out = Out.new()
+    dr_get_draft(mut db, field(args, "id"), now_ms, mut snapshot)?
+    exec(mut db, "INSERT INTO outbox (account, draft, frozen, sender, state, due_ms, scheduled_ms, mid, conversation, reply, created_ms)
+        SELECT account, id, (SELECT value FROM json_each(?2) WHERE key = 'Draft'), ?3, ?4, ?5, ?6, ?7, thread,
+            mode IN ('Reply', 'ReplyAll'), ?8 FROM drafts WHERE id = ?1",
+        [.Text(id.clone()), .Text(snapshot.finish()), .Text(sender), .Text(state), .Int(due), int_or_null(scheduled), .Text(mid), .UInt(now_ms)])?
+    let op: i64 = get_int(mut db, "SELECT last_insert_rowid()", [])?
+    exec(mut db, "UPDATE drafts SET state = 'sending' WHERE id = ?1", [.Text(id)])?
+    ob_submission(mut db, op, now_ms, false, mut out)?
+}
+
+pub fn ob_send_draft(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    ob_send(mut db, args, false, now_ms, mut out)?
+}
+
+pub fn ob_send_later(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    ob_send(mut db, args, true, now_ms, mut out)?
+}
+
+priv fn ob_may_requeue(mut db: sqlite.Db, op: i64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let .Some(account) = find_text(mut db, "SELECT account FROM outbox WHERE id = ?1", [.Int(op)])? else { fail invalid() }
+    let rights = transfer_rights(mut db, account)?
+    if rights.remote && !rights.queue { fail Fault { kind: .ReadOnly } }
+}
+
+pub fn ob_reschedule(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let op: i64 = want_int(args, "op")?
+    let at: i64 = want_int(args, "at_ms")?
+    if ob_state(mut db, op)? != "scheduled" { fail stale() }
+    ob_may_requeue(mut db, op)?
+    if at < ob_earliest(now_ms)? { fail invalid() }
+    exec(mut db, "UPDATE outbox SET due_ms = ?2, scheduled_ms = ?2 WHERE id = ?1", [.Int(op), .Int(at)])?
+    ob_submission(mut db, op, now_ms, false, mut out)?
+}
+
+/// Only a live submission can release its draft. Replaying an undo on an old operation
+/// cannot unlock a later send of that same draft.
+priv fn ob_withdraw(mut db: sqlite.Db, op: i64, discard: bool) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let draft: Option<str> = find_text(mut db, "SELECT draft FROM outbox WHERE id = ?1 AND (state = 'held' OR (state = 'scheduled' AND ?2 = 0))",
+        [.Int(op), .Bool(discard)])?
+    let .Some(id) = draft else { fail stale() }
+    exec(mut db, "UPDATE outbox SET state = 'canceled' WHERE id = ?1", [.Int(op)])?
+    if discard {
+        exec(mut db, "DELETE FROM drafts WHERE id = ?1 AND state = 'sending'", [.Text(id.clone())])?
+    } else {
+        exec(mut db, "UPDATE drafts SET state = 'open' WHERE id = ?1 AND state = 'sending'", [.Text(id.clone())])?
+    }
+    if get_int(mut db, "SELECT changes()", [])? == 0 { fail stale() }
+    id.clone()
+}
+
+pub fn ob_undo_send(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let id: str = ob_withdraw(mut db, as_int(args)?, false)?
+    dr_get_draft(mut db, std.json.Value.Str(id), now_ms, mut out)?
+}
+
+pub fn ob_discard_held_send(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let _ = ob_withdraw(mut db, as_int(args)?, true)?
+    out.text("Undone")
+}
+
+pub fn ob_cancel_send(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    // CancelSend is only for an upload in progress. A held send uses UndoSend instead.
+    let _ = ob_state(mut db, as_int(args)?)?
+    fail bad_request("cancelTooLate")
+}
+
+pub fn ob_drive_outgoing(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    ob_submission(mut db, as_int(args)?, now_ms, true, mut out)?
+}
+
+pub fn ob_retry_send(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let op: i64 = as_int(args)?
+    ob_may_requeue(mut db, op)?
+    let due: i64 = ob_earliest(now_ms)?
+    exec(mut db, "UPDATE outbox SET state = 'held', due_ms = ?2, waiting = ''
+        WHERE id = ?1 AND state IN ('uncertain', 'unconfirmed')", [.Int(op), .Int(due)])?
+    if db.changes() != 1 { fail invalid() }
+    ob_submission(mut db, op, now_ms, false, mut out)?
+}
+
+/// `Command::SendAnyway(op)`: requeues one entry refused as `MaybeSentElsewhere` into the ordinary
+/// ten-second hold and records in `sent_anyway` that its resemblance check is off for good (its
+/// exact provider-copy and Message-ID checks remain). Invalid: no such entry, or an entry in any
+/// other state or refused for any other reason (`SentElsewhere` included). ReadOnly: the account
+/// may no longer queue mail. Stale: the entry's draft is no longer open at the exact frozen
+/// revision and attachment manifest.
+pub fn ob_send_anyway(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let op: i64 = as_int(args)?
+    ob_may_requeue(mut db, op)?
+    let account: str = ""
+    let draft: str = ""
+    {
+        let st = db.prepare("SELECT account, draft FROM outbox WHERE id = ?1 AND state = 'rejected'
+            AND CASE WHEN json_valid(failure) THEN json_type(failure, '$.MaybeSentElsewhere') = 'object' ELSE 0 END")?
+        defer { let _ = try st.close() }
+        st.bind_int(1, op)?
+        if !st.step()? { fail invalid() }
+        account = st.text(0)?
+        draft = st.text(1)?
+    }
+    if !has_row(mut db, "SELECT 1 FROM outbox o JOIN drafts d ON d.id = o.draft AND d.account = o.account
+            WHERE o.id = ?1 AND d.state = 'open'
+            AND NOT EXISTS (SELECT 1 FROM outbox newer WHERE newer.account=o.account AND newer.draft=o.draft AND newer.id>o.id)
+            AND ${ob_FROZEN_MATCH}", [.Int(op)])? {
+        fail stale()
+    }
+    let due: i64 = ob_earliest(now_ms)?
+    exec(mut db, "UPDATE outbox SET state = 'held', due_ms = ?2, waiting = '', failure = NULL, settled_ms = NULL
+        WHERE id = ?1 AND state = 'rejected'", [.Int(op), .Int(due)])?
+    if db.changes() != 1 { fail invalid() }
+    exec(mut db, "UPDATE drafts SET state = 'sending' WHERE id = ?1 AND account = ?2 AND state = 'open'",
+        [.Text(draft), .Text(account)])?
+    if db.changes() != 1 { fail stale() }
+    exec(mut db, "INSERT INTO sent_anyway (op, at_ms) VALUES (?1, ?2) ON CONFLICT (op) DO UPDATE SET at_ms = excluded.at_ms",
+        [.Int(op), .UInt(now_ms)])?
+    ob_submission(mut db, op, now_ms, false, mut out)?
+}
+
+pub fn ob_outgoing(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    ob_submission(mut db, as_int(args)?, now_ms, false, mut out)?
+}
+
+pub fn ob_list_outgoing(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account: str = as_text(args)?
+    if !account_exists(mut db, account)? { fail invalid() }
+    let st = db.prepare("${ob_COLUMNS} WHERE account = ?1 AND (state IN ${ob_ACTIVE} OR id IN (
+        SELECT id FROM outbox WHERE account = ?1 AND state NOT IN ${ob_ACTIVE} ORDER BY id DESC LIMIT 128))
+        ORDER BY id DESC")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    out.obj()
+    out.key("OutgoingList")
+    out.list()
+    while st.step()? { ob_write(st, now_ms, mut out)? }
+    out.end_list()
+    out.end_obj()
+}

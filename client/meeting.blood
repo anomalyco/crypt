@@ -1,0 +1,861 @@
+/// The reader and agenda use the mailbox service’s calendar
+/// commands (`Invitation`, `RespondInvitation`, `DiscardHeldSend`, `Agenda`) and their answers
+/// (`Invitations`, `Submission`, `Undone`, `Agenda`). This file holds an invitation's types,
+/// every request and what its answer means, and the hooks the reducer, the command menu and
+/// the wire call; meeting_view.blood draws a message's invitation, meeting_agenda.blood is the
+/// agenda, meeting_wire.blood reads and writes the JSON, meeting_when.blood says when things are.
+///
+/// Nothing here answers an invitation by itself. An answer leaves only on the person's own
+/// press of Accept, Maybe or Decline (`MeetAct.Answer`), names the conversation, message and
+/// version the press was made on, and is dropped unsent when that conversation is no longer the
+/// one open. The service holds the reply as it holds any message: Undo takes it back.
+namespace crypt
+
+/// An answer to an invitation: the service's `InvitationAnswer`.
+@derive(Copy, Eq)
+pub enum Rsvp { Accepted, Tentative, Declined }
+
+/// What an invitation's message means for the person (the service's `invite::Kind`).
+@derive(Copy, Eq)
+pub enum MeetKind { New, Update, Cancellation, Reply, Other }
+
+/// A time as the calendar file gives it (the service's `invite::When`), with the same instant
+/// on the person's own clock as the service resolved it with that day's rules
+/// (`InvitationFacts.local_start`, `local_end`).
+@derive(Clone)
+pub struct MeetTime {
+    /// The file gave one.
+    known: bool = false
+    utc_ms: i64 = 0
+    /// The TZID as written, "UTC" for a time ending in Z; "" for floating times and dates.
+    zone: str = ""
+    /// The clock as written: "2026-12-03T09:30" (":SS" added when not zero), "2026-12-03" for a date.
+    wall: str = ""
+    /// No zone at all: the same wall time wherever the person is.
+    floating: bool = false
+    /// A whole day.
+    date_only: bool = false
+    /// The person's own clock at that instant: "2026-12-03 18:30"; a date stays a date
+    /// ("2026-12-03"); "" when the service gave none.
+    local: str = ""
+}
+
+/// Someone an invitation names: its organizer, or one of the people asked.
+@derive(Clone)
+pub struct MeetGuest {
+    name: str = ""
+    address: str = ""
+    /// Their answer as iCalendar writes it: "NEEDS-ACTION", "ACCEPTED", "TENTATIVE", "DECLINED",
+    /// "DELEGATED", or another value in capitals; "" for an organizer.
+    partstat: str = ""
+}
+
+/// One invitation a message carries (the service's `InvitationFacts`). Every word in it is the
+/// sender's: read cleaned and capped (meeting_wire.blood), and never made a link.
+@derive(Clone)
+pub struct Invite {
+    /// The event's UID exactly as the file has it: an answer names it.
+    uid: str = ""
+    /// Its SEQUENCE: an organizer's change worth answering again raises it.
+    sequence: i64 = 0
+    /// The file asks for an answer (METHOD:REQUEST).
+    request: bool = false
+    /// The file has no METHOD at all: a calendar file someone only attached.
+    bare: bool = false
+    kind: MeetKind = MeetKind.Other
+    title: str = ""
+    place: str = ""
+    start: MeetTime = MeetTime {}
+    end: MeetTime = MeetTime {}
+    all_day: bool = false
+    organizer: MeetGuest = MeetGuest {}
+    guests: Vec<MeetGuest> = []
+    /// It repeats, and how in the service's words ("Every weekday"); "" when it has none for the rule.
+    repeats: bool = false
+    often: str = ""
+    /// One date of a series (RECURRENCE-ID), and that date's instant.
+    instance: bool = false
+    instance_ms: i64 = 0
+    /// Called off: a cancellation, or a STATUS of CANCELLED.
+    cancelled: bool = false
+    /// The person's answer as the service keeps it (`KeptAnswer`): what it was, the reply's
+    /// operation while it is still held (0 otherwise), and for a later version of the event
+    /// whether it stands or what changed since.
+    answered: bool = false
+    answer: Rsvp = Rsvp.Accepted
+    held: i64 = 0
+    stands: bool = true
+    time_changed: bool = false
+    place_changed: bool = false
+}
+
+/// Maximum attempts to read a message’s invitations each time the conversation opens.
+const MEET_TRIES: u8 = 3
+
+/// Where the facts of one message's invitations stand.
+@derive(Copy, Eq)
+pub enum MeetLoad { Asked, Here, Failed }
+
+/// The current reader's facts for one message.
+pub struct MeetCard {
+    account: str = ""
+    message: str = ""
+    load: MeetLoad = MeetLoad.Asked
+    tries: u8 = 0
+    invites: Vec<Invite> = []
+    // The rest belongs to one opening of the conversation.
+    /// The answer pressed here and on its way to the service: shown at once, sent once.
+    sending: Option<Rsvp> = Option.None
+    /// The answers are offered again (Change answer).
+    changing: bool = false
+    /// An answer given here was taken back: the block says so and offers the answers.
+    undone: bool = false
+}
+
+/// A card's invitation: where it stands in `Meetings.cards`.
+@derive(Copy)
+pub struct MeetAt {
+    card: u64 = 0
+    invite: u64 = 0
+}
+
+/// The newest answer given here that is still in the service's hold: the notice's Undo and Z
+/// take it back. Its ticket orders it among the mail actions Z takes back, newest first.
+pub struct MeetHold {
+    op: i64 = 0
+    ticket: u64 = 0
+    /// When the hold ends by this client's clock; 0 when the reply waits for no time.
+    until_ms: u64 = 0
+}
+
+/// What an invitation has become since its message came.
+@derive(Copy, Eq)
+pub enum MeetGone {
+    No
+    /// It is itself a cancellation.
+    Off
+    /// A later message of the conversation calls it off, replaces it, or (for a cancellation)
+    /// sets a new time.
+    OffSince
+    ChangedSince
+    Rescheduled
+}
+
+/// Everything the client keeps about meetings. `Shell.meet`.
+pub struct Meetings {
+    /// `Reader.epoch` the marks belong to: another opening notes its own.
+    epoch: u64 = 0
+    /// The messages of the conversation being read that carry a calendar part.
+    marks: Vec<str> = []
+    cards: Vec<MeetCard> = []
+    hold: MeetHold = MeetHold {}
+    /// The held answer being taken back (`DiscardHeldSend` is out); 0 otherwise.
+    taking: i64 = 0
+    agenda: AgendaMenu = AgendaMenu {}
+}
+
+/// One answer as the person pressed it: the conversation, message and version on screen then.
+@derive(Clone)
+pub struct MeetAsk {
+    key: Key = Key {}
+    message: str = ""
+    uid: str = ""
+    sequence: i64 = 0
+    answer: Rsvp = Rsvp.Accepted
+    /// `Reader.epoch` at the press: an answer for a conversation since left is never sent.
+    epoch: u64 = 0
+}
+
+/// A request to the service (`ReqKind.Meet`).
+@derive(Clone)
+pub enum MeetReq {
+    /// Read a message's invitations, for the opening of its conversation `epoch`. Nothing is
+    /// marked read and nothing is answered.
+    Facts { key: Key, message: str, epoch: u64 }
+    /// The person's own answer. Only `MeetAct.Answer` queues one.
+    Respond { ask: MeetAsk }
+    /// Take a held answer back.
+    Unanswer { op: i64 }
+    /// One window of the agenda.
+    Agenda { generation: u64, from_ms: i64, to_ms: i64 }
+    /// An invitation the agenda only has a header of, read because the person asked.
+    AgendaFacts { generation: u64, key: Key, message: str }
+}
+
+/// What the person does with meetings (`Act.Meet`).
+@derive(Clone)
+pub enum MeetAct {
+    /// Answer an invitation: a press on Accept, Maybe or Decline, or the command menu's row.
+    Answer { ask: MeetAsk }
+    /// Offer the answers again for the message's invitation.
+    Change { message: str }
+    /// Take back the answer whose reply the service still holds.
+    TakeBack { op: i64 }
+    /// The command menu as the agenda, from today.
+    Agenda
+    /// The agenda's next (1) or earlier (-1) window; 0 asks for the one on screen again.
+    AgendaStep { by: i64 }
+    /// Open the conversation of the agenda's row `index`.
+    AgendaOpen { index: u64 }
+    /// Read the invitations the agenda only has headers of.
+    AgendaLoad
+}
+
+// The conversation being read.
+
+/// Reopening a conversation refreshes answers changed in the Outbox or a second client.
+fn meet_sync(mut s: Shell) {
+    if s.meet.epoch == s.reader.epoch { return }
+    s.meet.epoch = s.reader.epoch
+    s.meet.marks.clear()
+    s.meet.cards.clear()
+}
+
+fn meet_marked(s: Shell, message: str) -> bool {
+    if s.meet.epoch != s.reader.epoch { return false }
+    for id in s.meet.marks {
+        if id == message { return true }
+    }
+    false
+}
+
+/// The card of `message` in `account`, if it has one.
+fn meet_card_in(s: Shell, account: str, message: str) -> Option<u64> {
+    for i in 0..s.meet.cards.len() {
+        if s.meet.cards[i].message == message && s.meet.cards[i].account == account { return .Some(i) }
+    }
+    .None
+}
+
+/// The card of `message` in the conversation being read, if it has one.
+pub fn meet_card(s: Shell, message: str) -> Option<u64> {
+    meet_card_in(s, s.reader.key.account, message)
+}
+
+/// Asks for the invitations of every unfolded message that carries a calendar part and has
+/// no card yet. One that could not be read is asked again a few times, never while the
+/// service is away.
+pub fn meet_want(mut s: Shell) {
+    if !s.reader.open { return }
+    meet_sync(mut s)
+    let key = s.reader.key.clone()
+    for i in 0..s.reader.messages.len() {
+        if !s.reader.messages[i].open { continue }
+        let id = s.reader.messages[i].id.clone()
+        if !meet_marked(s, id) { continue }
+        if meet_card(s, id) is .Some(c) {
+            if s.meet.cards[c].load != MeetLoad.Failed || s.meet.cards[c].tries >= MEET_TRIES || s.net.down { continue }
+            s.meet.cards[c].load = MeetLoad.Asked
+            s.meet.cards[c].tries += 1
+        } else {
+            s.meet.cards.push(MeetCard { account: key.account.clone(), message: id.clone(), tries: 1 })
+        }
+        request(mut s, .Meet { ask: .Facts { key: key.clone(), message: id.clone(), epoch: s.reader.epoch } })
+    }
+}
+
+/// The reader's hook (wire.blood `wire_reader`): the messages of the conversation just read,
+/// as the service listed them. Request facts only for open messages with a calendar part.
+pub fn meet_reader(mut s: Shell, messages: std.json.Value) {
+    meet_sync(mut s)
+    for i in 0..length(messages) {
+        let header = field(wire_at(messages, i), "header")
+        let id = word(header, "id")
+        if id != "" && meet_has_calendar(header) && !meet_marked(s, id) { s.meet.marks.push(id.clone()) }
+    }
+    meet_want(mut s)
+}
+
+/// The invitation of a message that the reader shows: its first that asks or says something.
+/// A calendar file someone only attached (no METHOD, nothing asked) stays a file like any other.
+pub fn meet_shown(s: Shell, message: str) -> Option<MeetAt> {
+    let c = meet_card(s, message)?
+    if s.meet.cards[c].load != MeetLoad.Here { return .None }
+    for i in 0..s.meet.cards[c].invites.len() {
+        if s.meet.cards[c].invites[i].bare && s.meet.cards[c].invites[i].kind == MeetKind.Other { continue }
+        return .Some(MeetAt { card: c, invite: i })
+    }
+    .None
+}
+
+/// Whether `address` is one the account answers from: its own, or one of its verified
+/// senders. The service refuses an answer from any other ("notInvited").
+fn meet_mine(s: Shell, account: str, address: str) -> bool {
+    if address == "" { return false }
+    for a in s.dir.accounts {
+        if a.id != account { continue }
+        if a.address.eq_ignore_ascii_case(address) { return true }
+        for sender in a.senders {
+            if sender.address.eq_ignore_ascii_case(address) { return true }
+        }
+    }
+    false
+}
+
+/// The person among the people an invitation asks, if they are one.
+fn meet_me(s: Shell, inv: Invite) -> Option<u64> {
+    for i in 0..inv.guests.len() {
+        if meet_mine(s, s.reader.key.account, inv.guests[i].address) { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether the person can answer it here: a request (new or changed) that names them, not
+/// called off, not one they organize, in an account that can send.
+pub fn meet_answerable(s: Shell, inv: Invite) -> bool {
+    if !inv.request || inv.cancelled || inv.uid == "" { return false }
+    if inv.kind != MeetKind.New && inv.kind != MeetKind.Update { return false }
+    if meet_mine(s, s.reader.key.account, inv.organizer.address) { return false }
+    if !s.may_send(s.reader.key.account) { return false }
+    meet_me(s, inv) is .Some(_)
+}
+
+/// Whether `later` is about the same event as `inv`: the same UID and the same date of a
+/// series, or a cancellation of the whole series.
+fn meet_same(inv: Invite, later: Invite) -> bool {
+    if inv.uid == "" || later.uid != inv.uid { return false }
+    if later.instance == inv.instance && later.instance_ms == inv.instance_ms { return true }
+    !later.instance && later.kind == MeetKind.Cancellation
+}
+
+/// Whether a version at the same sequence still says something else.
+fn meet_differs(a: Invite, b: Invite) -> bool {
+    a.start.utc_ms != b.start.utc_ms || a.end.utc_ms != b.end.utc_ms || a.all_day != b.all_day
+        || a.place != b.place || a.title != b.title || a.kind != b.kind
+}
+
+/// What became of the invitation in `message` since, by the last later message of the
+/// conversation that changes it; a cancellation nothing replaced is `Off`.
+pub fn meet_gone(s: Shell, message: str, inv: Invite) -> MeetGone {
+    let since = MeetGone.No
+    let after = false
+    for m in s.reader.messages {
+        if !after {
+            if m.id == message { after = true }
+            continue
+        }
+        let .Some(c) = meet_card(s, m.id) else { continue }
+        for later in s.meet.cards[c].invites {
+            if later.kind == MeetKind.Reply || !meet_same(inv, later) { continue }
+            if later.kind == MeetKind.Cancellation {
+                if later.sequence >= inv.sequence || inv.kind != MeetKind.Cancellation { since = MeetGone.OffSince }
+            } else if later.kind == MeetKind.New || later.kind == MeetKind.Update {
+                if later.sequence > inv.sequence || (later.sequence == inv.sequence && meet_differs(inv, later)) {
+                    since = if inv.kind == MeetKind.Cancellation { MeetGone.Rescheduled } else { MeetGone.ChangedSince }
+                }
+            }
+        }
+    }
+    if since == MeetGone.No && inv.kind == MeetKind.Cancellation { return MeetGone.Off }
+    since
+}
+
+/// What the block says in the answers' place when nothing is left to answer. A newer version
+/// further down matters only to someone who could have answered this one.
+pub fn meet_gone_words(gone: MeetGone, answerable: bool) -> str {
+    match gone {
+        .No => ""
+        .Off => "This event won’t take place, so there’s nothing to answer."
+        .OffSince => "Canceled since, so there’s nothing to answer."
+        .ChangedSince => if answerable { "Changed since: answer the newer invitation below." } else { "" }
+        .Rescheduled => "Rescheduled since: see the newer invitation below."
+    }
+}
+
+/// Whether the person's answer to it is still in the service's hold, as far as is known here.
+pub fn meet_held(s: Shell, inv: Invite) -> bool {
+    if !inv.answered || inv.held == 0 { return false }
+    !(s.meet.hold.op == inv.held && s.meet.hold.until_ms != 0 && s.clock.now_ms >= s.meet.hold.until_ms)
+}
+
+/// The answer the organizer has from the person: the one the service keeps while it stands,
+/// else the one the file itself carries for them.
+fn meet_kept(s: Shell, at: MeetAt) -> Option<Rsvp> {
+    let inv = s.meet.cards[at.card].invites[at.invite]
+    if inv.answered {
+        if inv.stands { return .Some(inv.answer) }
+        return .None
+    }
+    let me = meet_me(s, inv)?
+    let said = inv.guests[me].partstat
+    if said == "ACCEPTED" { return .Some(Rsvp.Accepted) }
+    if said == "TENTATIVE" { return .Some(Rsvp.Tentative) }
+    if said == "DECLINED" { return .Some(Rsvp.Declined) }
+    .None
+}
+
+/// The answer the block shows: the one on its way, else the one the organizer has. None
+/// while the answers are offered again.
+pub fn meet_given(s: Shell, at: MeetAt) -> Option<Rsvp> {
+    if s.meet.cards[at.card].sending is .Some(answer) { return .Some(answer) }
+    if s.meet.cards[at.card].changing || s.meet.cards[at.card].undone { return .None }
+    meet_kept(s, at)
+}
+
+fn meet_is(given: Option<Rsvp>, answer: Rsvp) -> bool {
+    if given is .Some(now) { return now == answer }
+    false
+}
+
+/// Whether an answer to it would still be sent: it can be answered and nothing later in the
+/// conversation replaced it.
+fn meet_sendable(s: Shell, at: MeetAt) -> bool {
+    let inv = s.meet.cards[at.card].invites[at.invite]
+    meet_answerable(s, inv) && meet_gone(s, s.meet.cards[at.card].message, inv) == MeetGone.No
+}
+
+/// Whether an answer may be pressed for it now: it would be sent, and no answer of the
+/// person's is on its way or still held.
+pub fn meet_pressable(s: Shell, at: MeetAt) -> bool {
+    if s.meet.cards[at.card].sending is .Some(_) { return false }
+    if meet_held(s, s.meet.cards[at.card].invites[at.invite]) { return false }
+    meet_sendable(s, at)
+}
+
+/// The answer a press would send: the conversation, message and version on screen, as they are.
+pub fn meet_ask(s: Shell, at: MeetAt, answer: Rsvp) -> MeetAsk {
+    MeetAsk {
+        key: s.reader.key.clone(), message: s.meet.cards[at.card].message.clone(),
+        uid: s.meet.cards[at.card].invites[at.invite].uid.clone(),
+        sequence: s.meet.cards[at.card].invites[at.invite].sequence, answer, epoch: s.reader.epoch
+    }
+}
+
+/// The invitation an answer was pressed on, while its conversation is still the one open.
+fn meet_asked(s: Shell, ask: MeetAsk) -> Option<MeetAt> {
+    if !s.reader.open || !s.reader.key.same(ask.key) || s.reader.epoch != ask.epoch { return .None }
+    let c = meet_card(s, ask.message)?
+    for i in 0..s.meet.cards[c].invites.len() {
+        if s.meet.cards[c].invites[i].uid == ask.uid { return .Some(MeetAt { card: c, invite: i }) }
+    }
+    .None
+}
+
+/// The invitation the command menu answers: the newest unfolded message's that can be pressed.
+pub fn meet_target(s: Shell) -> Option<MeetAt> {
+    if !s.reader.open { return .None }
+    let i = s.reader.messages.len()
+    while i > 0 {
+        i -= 1
+        if !s.reader.messages[i].open { continue }
+        if meet_shown(s, s.reader.messages[i].id) is .Some(at) {
+            if meet_pressable(s, at) { return .Some(at) }
+        }
+    }
+    .None
+}
+
+// What the block and the notice say.
+
+pub fn meet_title(inv: Invite) -> str {
+    if inv.title == "" { "Untitled event" } else { inv.title.clone() }
+}
+
+fn meet_named(g: MeetGuest) -> str {
+    if g.name != "" { return g.name.clone() }
+    g.address.clone()
+}
+
+fn meet_people(n: u64) -> str {
+    if n == 1 { "1 person" } else { "${fmt_count(n)} people" }
+}
+
+/// Someone's answer, as its own message says it; the person's own says "You".
+fn meet_replied(s: Shell, inv: Invite) -> str {
+    if inv.guests.len() == 0 { return "Answer to an invitation" }
+    let who = if meet_mine(s, s.reader.key.account, inv.guests[0].address) { "You" } else { meet_named(inv.guests[0]) }
+    let said = inv.guests[0].partstat
+    if said == "ACCEPTED" { return "${who} accepted" }
+    if said == "TENTATIVE" { return "${who} answered maybe" }
+    if said == "DECLINED" { return "${who} declined" }
+    if said == "DELEGATED" { return "${who} passed it to someone else" }
+    "${who} answered"
+}
+
+/// Who sent it and who is asked, in the words of what it is.
+pub fn meet_said(s: Shell, inv: Invite) -> str {
+    let org = meet_named(inv.organizer)
+    let mine = meet_mine(s, s.reader.key.account, inv.organizer.address)
+    let me = meet_me(s, inv) is .Some(_)
+    let asked: u64 = 0
+    let others: u64 = 0
+    for g in inv.guests {
+        if inv.organizer.address != "" && g.address.eq_ignore_ascii_case(inv.organizer.address) { continue }
+        asked += 1
+        if !meet_mine(s, s.reader.key.account, g.address) { others += 1 }
+    }
+    let you = if others == 0 { "you" } else if others == 1 { "you and 1 other" } else { "you and ${fmt_count(others)} others" }
+    match inv.kind {
+        .New => {
+            if mine {
+                if asked == 0 { return "Your invitation" }
+                return "You invited ${meet_people(asked)}"
+            }
+            if org != "" && me { return "${org} invited ${you}" }
+            if org != "" && asked > 0 { return "Invitation from ${org} · ${meet_people(asked)} invited" }
+            if org != "" { return "Invitation from ${org}" }
+            if asked > 0 { return "Invitation · ${meet_people(asked)} invited" }
+            "Invitation"
+        }
+        .Update => {
+            let what = if inv.instance { "changed one date of this series" } else { "changed this event" }
+            let who = if mine { "You" } else if org != "" { org.clone() } else { "The organizer" }
+            if me { return "${who} ${what}" }
+            if asked > 0 { return "${who} ${what} · ${meet_people(asked)} invited" }
+            "${who} ${what}"
+        }
+        .Cancellation => if org != "" && !mine { "Canceled by ${org}" } else { "Canceled" }
+        .Reply => meet_replied(s, inv)
+        .Other => if org != "" { "Calendar event from ${org}" } else { "Calendar event" }
+    }
+}
+
+/// The answer given, as the block says it.
+pub fn meet_did(answer: Rsvp) -> str {
+    match answer {
+        .Accepted => "You accepted."
+        .Tentative => "You answered maybe."
+        .Declined => "You declined."
+    }
+}
+
+/// An answer in its hold, as the notice says it.
+fn meet_hold_words(answer: Rsvp) -> str {
+    match answer {
+        .Accepted => "Accepted"
+        .Tentative => "Answered maybe"
+        .Declined => "Declined"
+    }
+}
+
+/// What the block says over the answers when the person has something to know first: an
+/// answer taken back, or one that a change to the event has set aside.
+pub fn meet_lead(s: Shell, at: MeetAt) -> str {
+    if s.meet.cards[at.card].undone { return "Not answered." }
+    let inv = s.meet.cards[at.card].invites[at.invite]
+    if !inv.answered || inv.stands || s.meet.cards[at.card].changing { return "" }
+    let did = match inv.answer {
+        .Accepted => "accepted"
+        .Tentative => "answered maybe to"
+        .Declined => "declined"
+    }
+    let what = if inv.time_changed && inv.place_changed { "the time and the place changed" }
+        else if inv.time_changed { "the time changed" }
+        else if inv.place_changed { "the place changed" }
+        else { "it changed" }
+    "You ${did} the earlier version; ${what}, so it needs your answer again."
+}
+
+// Answering.
+
+/// A press on an answer. What is seen is what is answered: the press names its conversation,
+/// message and version, and anything else on screen by now sends nothing.
+fn meet_press(mut s: Shell, ask: MeetAsk) {
+    meet_sync(mut s)
+    if !s.reader.open || !s.reader.key.same(ask.key) || s.reader.epoch != ask.epoch {
+        s.say("That invitation isn’t open anymore.", .Quiet, "", .Nothing, 4000)
+        return
+    }
+    let .Some(at) = meet_shown(s, ask.message) else { return }
+    if s.meet.cards[at.card].invites[at.invite].uid != ask.uid || s.meet.cards[at.card].invites[at.invite].sequence != ask.sequence {
+        s.say("This invitation changed. Check it and answer again.", .Quiet, "", .Nothing, 5000)
+        return
+    }
+    if !meet_pressable(s, at) { return }
+    // The answer the organizer already has is not sent a second time: offered again and
+    // pressed again, it only stands as it was.
+    if meet_is(meet_kept(s, at), ask.answer) {
+        s.meet.cards[at.card].changing = false
+        s.meet.cards[at.card].undone = false
+        return
+    }
+    s.meet.cards[at.card].sending = .Some(ask.answer)
+    s.meet.cards[at.card].changing = false
+    s.meet.cards[at.card].undone = false
+    request(mut s, .Meet { ask: .Respond { ask: ask.clone() } })
+}
+
+/// Before a request leaves (wire.blood `wire_pop`): true when it is dropped instead. An
+/// answer whose conversation is no longer the one open, or that something on screen has
+/// overtaken, is never sent, and the notice says so. A message's invitations are not read
+/// for a conversation since left: they are asked for when it is opened again.
+pub fn meet_stale(mut s: Shell, ask: MeetReq) -> bool {
+    if ask is .Facts { key, epoch, .. } {
+        return !s.reader.open || !s.reader.key.same(key) || s.reader.epoch != epoch
+    }
+    if ask is .Respond { ask: a } {
+        if meet_asked(s, a) is .Some(at) {
+            if meet_is(s.meet.cards[at.card].sending, a.answer) && meet_sendable(s, at) { return false }
+            s.meet.cards[at.card].sending = .None
+        }
+        s.say("Your answer wasn’t sent. Open the invitation to answer it.", .Warn, "", .Nothing, 6000)
+        return true
+    }
+    false
+}
+
+/// The invitation an answer names, whatever is open by now.
+fn meet_named_by(s: Shell, ask: MeetAsk) -> Option<MeetAt> {
+    let c = meet_card_in(s, ask.key.account, ask.message)?
+    for i in 0..s.meet.cards[c].invites.len() {
+        if s.meet.cards[c].invites[i].uid == ask.uid { return .Some(MeetAt { card: c, invite: i }) }
+    }
+    .None
+}
+
+/// The service took the answer: its reply is held as any message is, with Undo for as long.
+/// The answer left while its conversation was the one open; whatever is open by the time
+/// the service says so, its card keeps it.
+fn meet_responded(mut s: Shell, ask: MeetAsk, data: std.json.Value) -> bool {
+    let op = wire_signed(data, "id")
+    if op == 0 { return false }
+    if meet_named_by(s, ask) is .Some(at) {
+        s.meet.cards[at.card].sending = .None
+        s.meet.cards[at.card].undone = false
+        s.meet.cards[at.card].invites[at.invite].answered = true
+        s.meet.cards[at.card].invites[at.invite].answer = ask.answer
+        s.meet.cards[at.card].invites[at.invite].held = op
+        s.meet.cards[at.card].invites[at.invite].stands = true
+        s.meet.cards[at.card].invites[at.invite].time_changed = false
+        s.meet.cards[at.card].invites[at.invite].place_changed = false
+    }
+    let account = word(data, "account")
+    if account == "" { account = ask.key.account.clone() }
+    let manual = word(field(data, "waiting"), "reason") == "manual" || s.manual_delivery(account) || wire_local_only(s, account)
+    let due = wire_num(data, "due_ms")
+    let left: u64 = if due > s.clock.now_ms { due - s.clock.now_ms } else { 0 }
+    let life = std.num.min<u64>(15000, std.num.max<u64>(3000, left))
+    let until: u64 = if manual { 0 } else if due > s.clock.now_ms { due } else { s.clock.now_ms + life }
+    s.meet.hold = MeetHold { op, ticket: s.next_ticket, until_ms: until }
+    s.next_ticket += 1
+    if manual {
+        s.say("Answer queued in Outbox", .Quiet, "Undo", .Undo, 8000)
+    } else {
+        s.say(meet_hold_words(ask.answer), .Quiet, "Undo", .Undo, life)
+    }
+    true
+}
+
+/// A held reply has left its hold (`sent`), or will never go: nothing is left to take back,
+/// and one that will never go leaves its invitation unanswered again.
+fn meet_settle(mut s: Shell, op: i64, sent: bool) {
+    if s.meet.hold.op == op { s.meet.hold = MeetHold {} }
+    for c in 0..s.meet.cards.len() {
+        for i in 0..s.meet.cards[c].invites.len() {
+            if s.meet.cards[c].invites[i].held != op { continue }
+            s.meet.cards[c].invites[i].held = 0
+            if sent { continue }
+            s.meet.cards[c].invites[i].answered = false
+            s.meet.cards[c].sending = .None
+            s.meet.cards[c].changing = false
+            s.meet.cards[c].undone = true
+        }
+    }
+}
+
+/// Take back the answer whose reply is operation `op`. One ask at a time.
+fn meet_take_back(mut s: Shell, op: i64) {
+    if op == 0 || s.meet.taking != 0 { return }
+    s.meet.taking = op
+    if s.meet.hold.op == op { s.meet.hold = MeetHold {} }
+    request(mut s, .Meet { ask: .Unanswer { op } })
+}
+
+/// Z and the notice's Undo (reduce.blood `red_undo`): an answer still held is taken back
+/// before the mail actions made before it. `newest` is the ticket of the newest of those.
+pub fn meet_undo(mut s: Shell, newest: u64) -> bool {
+    let op = s.meet.hold.op
+    if op == 0 { return false }
+    if s.meet.hold.until_ms != 0 && s.clock.now_ms >= s.meet.hold.until_ms {
+        s.meet.hold = MeetHold {}
+        return false
+    }
+    if s.meet.hold.ticket < newest { return false }
+    if s.net.held_send != 0 && s.meet.hold.ticket < s.net.held_ticket { return false }
+    if s.notice.on && s.notice.does == NoticeDo.Undo { s.notice.on = false }
+    meet_take_back(mut s, op)
+    true
+}
+
+/// The service's word on a message on its way (wire.blood `wire_outgoing`): true when it is
+/// an answer's reply. Out of its hold nothing is left to take back; refused or canceled, the
+/// invitation is unanswered again.
+pub fn meet_outgoing(mut s: Shell, change: std.json.Value) -> bool {
+    let op = wire_signed(change, "id")
+    if op == 0 { return false }
+    let ours = s.meet.hold.op == op || s.meet.taking == op
+    for c in 0..s.meet.cards.len() {
+        for i in 0..s.meet.cards[c].invites.len() {
+            if s.meet.cards[c].invites[i].held == op { ours = true }
+        }
+    }
+    if !ours { return false }
+    let state = word(change, "state")
+    let back = state == "rejected" || state == "canceled"
+    if !back && state != "accepted" { return true }
+    meet_settle(mut s, op, !back)
+    if state == "rejected" { s.say("Couldn’t send your answer.", .Bad, "", .Nothing, 6000) }
+    true
+}
+
+fn meet_change(mut s: Shell, message: str) {
+    let .Some(at) = meet_shown(s, message) else { return }
+    if !meet_pressable(s, at) { return }
+    s.meet.cards[at.card].changing = true
+    s.meet.cards[at.card].undone = false
+}
+
+// The reducer's, the command menu's and the wire's hooks.
+
+/// The command menu's own rows (palette.blood `pal_commands`): the agenda, and the answers to
+/// the invitation in view. An answer's row names the event, and is the same press as its key.
+pub fn meet_commands(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.draft.open { return }
+    // Its name leads its words, so "agenda" finds it before any row that only mentions one.
+    pal_offer(mut table, mut hits, q, "Agenda", "", "", "show calendar meetings invitations events schedule upcoming",
+        Act.Meet { act: .Agenda })
+    let .Some(at) = meet_target(s) else { return }
+    let detail = first_words(meet_title(s.meet.cards[at.card].invites[at.invite]), 44)
+    let given = meet_given(s, at)
+    if !meet_is(given, Rsvp.Accepted) {
+        pal_offer(mut table, mut hits, q, "Accept invitation", detail, "", "rsvp yes going attend answer",
+            Act.Meet { act: .Answer { ask: meet_ask(s, at, Rsvp.Accepted) } })
+    }
+    if !meet_is(given, Rsvp.Tentative) {
+        pal_offer(mut table, mut hits, q, "Answer maybe", detail, "", "rsvp tentative invitation",
+            Act.Meet { act: .Answer { ask: meet_ask(s, at, Rsvp.Tentative) } })
+    }
+    if !meet_is(given, Rsvp.Declined) {
+        pal_offer(mut table, mut hits, q, "Decline invitation", detail, "", "rsvp no answer",
+            Act.Meet { act: .Answer { ask: meet_ask(s, at, Rsvp.Declined) } })
+    }
+}
+
+/// Every `MeetAct` (reduce.blood `reduce`).
+pub fn meet_act(mut s: Shell, act: MeetAct) {
+    match act {
+        .Answer { ask } => meet_press(mut s, ask)
+        .Change { message } => meet_change(mut s, message)
+        .TakeBack { op } => meet_take_back(mut s, op)
+        .Agenda => meet_agenda(mut s, 0)
+        .AgendaStep { by } => {
+            let delta: i64 = if by > 0 { 1 } else if by < 0 { -1 } else { 0 }
+            let step = s.meet.agenda.step + delta
+            meet_agenda(mut s, step)
+        }
+        .AgendaOpen { index } => meet_agenda_open(mut s, index)
+        .AgendaLoad => meet_agenda_load(mut s)
+    }
+}
+
+/// What a request's answer must still belong to (wire.blood `wire_epoch`): the agenda's
+/// reads to the window on screen while the menu is the agenda's. Nothing else here is
+/// retired by navigation once it has left: an invitation read is kept for its message, and
+/// an answer's hold is the person's to take back wherever they are by then.
+pub fn meet_epoch(s: Shell, ask: MeetReq) -> u64 {
+    match ask {
+        .Agenda { .. } => if meet_agenda_live(s) { s.meet.agenda.generation } else { 0 }
+        .AgendaFacts { .. } => if meet_agenda_live(s) { s.meet.agenda.generation } else { 0 }
+        .Facts { .. } => 0
+        .Respond { .. } => 0
+        .Unanswer { .. } => 0
+    }
+}
+
+/// The service's command for a request (wire.blood `wire_command`).
+pub fn meet_command(s: Shell, ask: MeetReq) -> str {
+    match ask {
+        .Facts { key, message, .. } => meet_cmd_invitation(key, message)
+        .Respond { ask: a } => meet_cmd_respond(a.key, a.message, a.uid, a.answer)
+        .Unanswer { op } => meet_cmd_discard(op)
+        .Agenda { from_ms, to_ms, .. } => {
+            let accounts: Vec<str> = []
+            for a in s.dir.accounts { accounts.push(a.id.clone()) }
+            meet_cmd_agenda(accounts, from_ms, to_ms)
+        }
+        .AgendaFacts { key, message, .. } => meet_cmd_invitation(key, message)
+    }
+}
+
+/// A request's answer (wire.blood `wire_answer`): false when it is not the shape asked for.
+pub fn meet_answered(mut s: Shell, ask: MeetReq, tag: str, data: std.json.Value) -> bool {
+    match ask {
+        .Facts { key, message, .. } => {
+            if tag != "Invitations" || !(data is .List { .. }) { return false }
+            if meet_card_in(s, key.account, message) is .Some(c) {
+                s.meet.cards[c].invites = meet_read_invites(data)
+                s.meet.cards[c].load = MeetLoad.Here
+            }
+        }
+        .Respond { ask: a } => {
+            if tag != "Submission" || !(data is .Object { .. }) { return false }
+            return meet_responded(mut s, a, data)
+        }
+        .Unanswer { op } => {
+            if tag != "Undone" { return false }
+            s.meet.taking = 0
+            meet_settle(mut s, op, false)
+            s.say("Undone", .Quiet, "", .Nothing, 3000)
+        }
+        .Agenda { .. } => {
+            if tag != "Agenda" || !(data is .Object { .. }) { return false }
+            meet_agenda_page(mut s, data)
+        }
+        .AgendaFacts { .. } => {
+            if tag != "Invitations" { return false }
+            meet_agenda_read(mut s, true)
+        }
+    }
+    true
+}
+
+/// Whether a failure is one that passes: the service away, busy or asked to slow down.
+fn meet_passing(name: str, err: std.json.Value) -> bool {
+    if name == "Offline" || name == "Closed" || name == "Busy" || name == "Full" { return true }
+    if !(field(err, "RateLimited") is .Null) { return true }
+    let kind = word(field(err, "Provider"), "kind")
+    kind == "Unavailable" || kind == "RateLimited"
+}
+
+/// Why an answer was not sent, in words for the person.
+fn meet_refusal(name: str, err: std.json.Value) -> str {
+    if word(field(err, "Provider"), "reason") == "notInvited" { return "This invitation wasn’t sent to one of your addresses." }
+    if name == "Stale" { return "This invitation isn’t in the mailbox anymore." }
+    if name == "Invalid" { return "This invitation can’t be answered." }
+    if name == "Offline" { return "You’re offline. Your answer wasn’t sent." }
+    "Couldn’t send your answer. ${fault_words(err)}"
+}
+
+/// A request the service refused (wire.blood `wire_failed`). Everything is said here, so it
+/// answers true: nothing more is to be said of it.
+pub fn meet_failed(mut s: Shell, ask: MeetReq, err: std.json.Value) -> bool {
+    let name = wire_string(err)
+    match ask {
+        .Facts { key, message, .. } => {
+            if meet_card_in(s, key.account, message) is .Some(c) {
+                s.meet.cards[c].load = MeetLoad.Failed
+                if !meet_passing(name, err) { s.meet.cards[c].tries = MEET_TRIES }
+            }
+        }
+        .Respond { ask: a } => {
+            if meet_asked(s, a) is .Some(at) { s.meet.cards[at.card].sending = .None }
+            s.say(meet_refusal(name, err), .Bad, "", .Nothing, 6000)
+        }
+        .Unanswer { op } => {
+            s.meet.taking = 0
+            if name == "Stale" {
+                meet_settle(mut s, op, true)
+                s.say("Your answer was already sent.", .Quiet, "", .Nothing, 4000)
+            } else {
+                s.say("Couldn’t take your answer back. ${fault_words(err)}", .Bad, "", .Nothing, 6000)
+            }
+        }
+        .Agenda { .. } => {
+            s.meet.agenda.loading = false
+            s.meet.agenda.fault = fault_words(err)
+            palette_refresh(mut s)
+        }
+        .AgendaFacts { .. } => meet_agenda_read(mut s, false)
+    }
+    true
+}

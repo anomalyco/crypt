@@ -1,0 +1,422 @@
+/// Signing a Gmail account in with Google for one run of the app: OAuth 2.0 for an installed
+/// client, the authorization-code grant with PKCE (RFC 7636, S256) over a loopback redirect
+/// (RFC 8252 §7.3).
+///
+/// This file is the vocabulary and its pure parts. `consent_callback.blood` takes a callback
+/// apart and `consent_token.blood` reads a token answer, both without I/O.
+/// `consent_drive.blood` holds the attempt itself and trades its code, or a refresh token, for
+/// tokens over `MailWire`.
+///
+/// A caller cannot change Google's two endpoints, the scopes, the redirect
+/// (`http://127.0.0.1:<port>` and `CONSENT_PATH`: never a name, never IPv6), S256 or how long an
+/// attempt waits. Nothing here listens, opens a browser, stores anything or carries a client of
+/// its own: the caller supplies the client for the run, owns the loopback listener and keeps
+/// what it is granted in memory.
+///
+/// The state, the code verifier, the authorization code, the client's secret and every token
+/// are bytes that are overwritten when they are done with (`consent_wipe`). None is ever part
+/// of a failure, of `Show` output or of anything this package writes down.
+namespace provider
+
+/// Google's authorization endpoint: where the person's browser is sent.
+pub const CONSENT_AUTHORIZE: str = "https://accounts.google.com/o/oauth2/v2/auth"
+
+/// Who answers there. A callback that names an issuer (RFC 9207) must name this one.
+pub const CONSENT_ISSUER: str = "https://accounts.google.com"
+
+/// Google's token endpoint, `https://oauth2.googleapis.com/token`: the one place a code, a code
+/// verifier, a client's secret or a refresh token is ever sent.
+pub const CONSENT_TOKEN_HOST: str = "oauth2.googleapis.com"
+pub const CONSENT_TOKEN_PATH: str = "/token"
+
+/// The one scope each kind of access asks for.
+pub const CONSENT_SCOPE_READ: str = "https://www.googleapis.com/auth/gmail.readonly"
+pub const CONSENT_SCOPE_MODIFY: str = "https://www.googleapis.com/auth/gmail.modify"
+
+/// The path of the loopback redirect. With the listener's port it is the whole redirect.
+pub const CONSENT_PATH: str = "/v1/oauth/google/callback"
+
+/// How long an attempt waits for its answer.
+pub const CONSENT_WAIT_MS: u64 = 300000
+
+/// How long an answered attempt holds its code: `exchange` must begin within this.
+pub const CONSENT_REDEEM_MS: u64 = 60000
+
+/// How long one exchange with the token endpoint may take, connecting included.
+pub const CONSENT_TOKEN_MS: u64 = 30000
+
+/// Most bytes of one callback's request head, its blank line included: what the listener reads
+/// from a connection before it gives up on it.
+pub const CONSENT_HEAD_MAX: u64 = 16384
+
+/// Most bytes of one callback's request target (its path and query).
+pub const CONSENT_TARGET_MAX: u64 = 4096
+
+/// Most parameters in one callback's query.
+pub const CONSENT_PARAMS_MAX: u64 = 32
+
+/// Most bytes of an authorization code.
+pub const CONSENT_CODE_MAX: u64 = 1024
+
+/// Most bytes of a refresh token.
+pub const CONSENT_REFRESH_MAX: u64 = 2048
+
+/// Most bytes of a token answer's body.
+pub const CONSENT_ANSWER_MAX: u64 = 32768
+
+/// How many characters a state and a code verifier have: RFC 7636's shortest verifier.
+pub const CONSENT_SECRET_LEN: u64 = 43
+
+/// What a sign-in asks Google to let this app do with the mailbox. It is asked for explicitly:
+/// the consent screen names exactly this.
+@derive(Copy, Eq, Show)
+pub enum ConsentAccess {
+    /// `gmail.readonly`: read mail and labels, change nothing.
+    ReadOnly
+    /// `gmail.modify`: read, change labels, keep drafts and send; never delete for good.
+    Modify
+}
+
+/// The one scope `access` asks for.
+pub fn ConsentAccess.scope(access: ConsentAccess) -> str {
+    match access {
+        .ReadOnly => CONSENT_SCOPE_READ,
+        .Modify => CONSENT_SCOPE_MODIFY,
+    }
+}
+
+/// Whether a grant can outlast its first access token.
+@derive(Copy, Eq, Show)
+pub enum ConsentLifetime {
+    /// `access_type=online`: one access token, good for about an hour, and nothing to renew it.
+    Online
+    /// `access_type=offline`: a refresh token as well, held in memory for `ConsentGrant.renew`.
+    Offline
+}
+
+/// The `access_type` word.
+pub fn ConsentLifetime.word(lifetime: ConsentLifetime) -> str {
+    match lifetime {
+        .Online => "online",
+        .Offline => "offline",
+    }
+}
+
+/// Why Google sent the person back without a code.
+@derive(Copy, Eq, Show)
+pub enum ConsentRefusal {
+    /// The person said no (`access_denied`).
+    Denied
+    /// Their organisation does not allow this app (`admin_policy_enforced`).
+    AdminPolicy
+    /// The client is for its own organisation's people only (`org_internal`).
+    InternalClient
+    /// The client's consent screen does not allow the scope asked for (`invalid_scope`).
+    ScopeNotAllowed
+    /// Google does not take the client (`unauthorized_client`, `invalid_client`).
+    ClientInvalid
+    /// Google could not answer now (`server_error`, `temporarily_unavailable`).
+    Unavailable
+    /// Any other error word.
+    Other
+}
+
+/// The refusal an OAuth `error` word stands for.
+pub fn consent_refusal(error: str) -> ConsentRefusal {
+    match error {
+        "access_denied" => .Denied,
+        "admin_policy_enforced" => .AdminPolicy,
+        "org_internal" => .InternalClient,
+        "invalid_scope" => .ScopeNotAllowed,
+        "unauthorized_client" | "invalid_client" => .ClientInvalid,
+        "server_error" | "temporarily_unavailable" => .Unavailable,
+        _ => .Other,
+    }
+}
+
+/// A refusal as this package's failure. `reason` is a fixed word: "consentDenied",
+/// "adminPolicy", "internalClient", "scopeNotAllowed", "clientInvalid" or "consentUnavailable".
+pub fn consent_refused(why: ConsentRefusal) -> ProviderError {
+    match why {
+        .Denied | .Other => .Provider(ProviderFailure.local(.Permission, "consentDenied")),
+        .AdminPolicy => .Provider(ProviderFailure.local(.Permission, "adminPolicy")),
+        .InternalClient => .Provider(ProviderFailure.local(.Permission, "internalClient")),
+        .ScopeNotAllowed => .Provider(ProviderFailure.local(.Permission, "scopeNotAllowed")),
+        .ClientInvalid => .Provider(ProviderFailure.local(.Permission, "clientInvalid")),
+        .Unavailable => .Provider(ProviderFailure.local(.Unavailable, "consentUnavailable")),
+    }
+}
+
+/// Why a callback was not an attempt's answer. A fixed class: nothing of the request is in it.
+@derive(Copy, Eq, Show)
+pub enum ConsentIgnored {
+    /// The request head or its target is longer than this package reads.
+    TooLarge
+    /// Not one whole, well-formed `GET` request head, or a parameter that does not read.
+    Malformed
+    /// Not addressed to `127.0.0.1:<port>`.
+    WrongHost
+    /// Another path than `CONSENT_PATH`.
+    WrongPath
+    /// `state`, `code`, `error` or `iss` more than once.
+    Duplicate
+    /// No `state`.
+    NoState
+    /// A `state` that is not the attempt's.
+    WrongState
+    /// An `iss` that is not `CONSENT_ISSUER`.
+    WrongIssuer
+    /// Neither a code nor an error.
+    NoAnswer
+    /// Both a code and an error.
+    Conflict
+}
+
+/// How an attempt ended.
+@derive(Copy, Eq, Show)
+pub enum ConsentOver {
+    /// It holds its code: `exchange` it.
+    Answered
+    /// Google sent the person back with a refusal.
+    Refused
+    /// `cancel` was called.
+    Cancelled
+    /// Its time ran out.
+    Expired
+}
+
+/// What one callback was to the attempt it was shown to.
+@derive(Copy, Eq, Show)
+pub enum ConsentAnswer {
+    /// The attempt's own answer, with a code the attempt now holds: `exchange` it. The attempt
+    /// takes nothing more.
+    Granted
+    /// Google's refusal of this attempt, which is over.
+    Refused { why: ConsentRefusal }
+    /// Not this attempt's answer. The attempt is as it was: keep listening.
+    Ignored { why: ConsentIgnored }
+    /// A well-formed callback for an attempt that had already ended. Nothing in it was used.
+    Over { why: ConsentOver }
+}
+
+/// Overwrite and empty a buffer that held a secret, spare capacity included, with stores the
+/// compiler cannot drop.
+pub fn consent_wipe(mut bytes: Vec<u8>) {
+    std.crypto.Wipe.wipe_in_place(mut bytes)
+}
+
+/// Whether every byte of `bytes` is visible ASCII: no space, no control byte, nothing above 126.
+pub fn consent_visible(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() {
+        let c: u8 = bytes[i]
+        if c <= ' ' || c >= 127 { return false }
+    }
+    true
+}
+
+/// A Google OAuth client of the "Desktop app" kind, as the person supplied it for this run.
+/// It is never stored or shown: `consent_begin` reads its ID, and a token request sends its
+/// secret to Google's token endpoint and nowhere else. Only `consent_client` makes one.
+pub struct ConsentClient {
+    priv id: str
+    priv secret: Vec<u8>
+}
+
+/// Whether `id` has the shape of a Google OAuth client ID: a project number, a dash, sixteen or
+/// more lowercase letters and digits, then ".apps.googleusercontent.com".
+pub fn consent_client_id_ok(id: str) -> bool {
+    let suffix: str = ".apps.googleusercontent.com"
+    let n: u64 = id.len()
+    if n > 255 || n <= suffix.len() || !id.ends_with(suffix) { return false }
+    let end: u64 = n - suffix.len()
+    let dash: u64 = std.text.find_byte_in(id, 0, end, '-')
+    if dash == 0 || dash == end || end - dash - 1 < 16 { return false }
+    for i in 0..dash {
+        let c: u8 = id.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    for i in dash + 1..end {
+        let c: u8 = id.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) { return false }
+    }
+    true
+}
+
+/// Take the client the person supplied. `secret` is "" for a client that has none. Fails
+/// `.Provider` (`InvalidRequest`, "clientMalformed") unless `id` is a client ID
+/// (`consent_client_id_ok`) and `secret` is at most 512 visible ASCII bytes. The failure carries
+/// neither.
+pub fn consent_client(id: str, secret: str) -> ConsentClient fails { ProviderError } {
+    if !consent_client_id_ok(id) || secret.len() > 512 || !consent_visible(secret) {
+        fail .Provider(ProviderFailure.local(.InvalidRequest, "clientMalformed"))
+    }
+    let bytes: Vec<u8> = Vec.with_capacity(secret.len())
+    bytes.push_bytes(secret)
+    ConsentClient { id: id.clone(), secret: bytes }
+}
+
+/// The client's ID. It is public: Google shows it in the address the browser opens.
+pub fn ConsentClient.id(c: ConsentClient) -> str {
+    c.id.clone()
+}
+
+/// The client's secret as text for saving to the OS credential store; "" once wiped.
+pub fn ConsentClient.secret(c: ConsentClient) -> str {
+    std.text.from_utf8_lossy(c.secret)
+}
+
+/// Overwrite the client's secret and forget its ID. It can sign nothing in afterwards.
+pub fn ConsentClient.wipe(mut c: ConsentClient) {
+    consent_wipe(mut c.secret)
+    c.id = ""
+}
+
+/// The parameters of one callback, read but not yet compared with any attempt
+/// (`consent_callback.blood`). `state` is never empty, and exactly one of `code` and `error`
+/// is. It holds the state and the code: it is never shown, and whoever takes it wipes it.
+pub struct ConsentQuery {
+    /// The `state` value: 1 to 128 visible ASCII bytes.
+    state: Vec<u8>
+    /// The authorization code: 1 to `CONSENT_CODE_MAX` visible ASCII bytes, or empty.
+    code: Vec<u8> = []
+    /// The OAuth `error` word: 1 to 64 lowercase letters, digits and underscores, or "".
+    error: str = ""
+}
+
+pub fn ConsentQuery.wipe(mut q: ConsentQuery) {
+    consent_wipe(mut q.state)
+    consent_wipe(mut q.code)
+}
+
+/// What a token answer came to (`consent_token.blood`). It holds the tokens: it is never
+/// shown, and whoever takes it wipes it.
+pub struct ConsentTokens {
+    /// The access token: a bearer token that can travel (`wire_token_ok`).
+    access: Vec<u8>
+    /// The refresh token the answer carried: 1 to `CONSENT_REFRESH_MAX` visible ASCII bytes,
+    /// or empty when it carried none.
+    refresh: Vec<u8> = []
+    /// How many seconds the access token lasts: 1 to 86400.
+    lifetime_s: u64
+    /// What the tokens allow: never more than was asked for.
+    granted: ConsentAccess
+}
+
+pub fn ConsentTokens.wipe(mut t: ConsentTokens) {
+    consent_wipe(mut t.access)
+    consent_wipe(mut t.refresh)
+}
+
+/// What Google granted one sign-in, for this run. It is held in memory and never stored or
+/// shown; `wipe` it when the account's session ends. Only `ConsentAttempt.exchange` makes one.
+pub struct ConsentGrant {
+    priv client: str
+    priv access: ConsentAccess
+    priv token: Vec<u8>
+    priv renewal: Vec<u8>
+    priv expires_ns: u64
+}
+
+/// What the grant allows: what was asked for, or less when the person allowed less.
+pub fn ConsentGrant.access(g: ConsentGrant) -> ConsentAccess {
+    g.access
+}
+
+/// The access token as text for one request or one SASL message (`GmailLink.call`,
+/// `SignIn.OAuth`); "" once wiped. The copy is the caller's to hold in memory only: never store
+/// it, log it or show it.
+pub fn ConsentGrant.bearer(g: ConsentGrant) -> str {
+    std.text.from_utf8_lossy(g.token)
+}
+
+/// Whether the grant holds a refresh token (`ConsentLifetime.Offline`).
+pub fn ConsentGrant.renewable(g: ConsentGrant) -> bool {
+    g.renewal.len() > 0
+}
+
+/// The refresh token as text for saving to the OS credential store; "" when absent or wiped.
+pub fn ConsentGrant.refresh_token(g: ConsentGrant) -> str {
+    std.text.from_utf8_lossy(g.renewal)
+}
+
+/// Rebuilds a renewable grant from a stored refresh token so `ConsentGrant.renew` can fetch a
+/// fresh access token. Fails `.Authorization` if `refresh` is empty or malformed.
+pub fn consent_grant_from_refresh(client: ConsentClient, access: ConsentAccess, refresh: str) -> ConsentGrant fails { ProviderError } {
+    if !consent_client_id_ok(client.id) {
+        fail .Provider(ProviderFailure.local(.InvalidRequest, "clientMalformed"))
+    }
+    if refresh.len() == 0 || refresh.len() > CONSENT_REFRESH_MAX || !consent_visible(refresh) {
+        fail .Authorization
+    }
+    let renewal: Vec<u8> = Vec.with_capacity(refresh.len())
+    renewal.push_bytes(refresh)
+    ConsentGrant { client: client.id.clone(), access, token: [], renewal, expires_ns: 0 }
+}
+
+/// Overwrite the tokens. The grant is of no use afterwards.
+pub fn ConsentGrant.wipe(mut g: ConsentGrant) {
+    consent_wipe(mut g.token)
+    consent_wipe(mut g.renewal)
+    g.expires_ns = 0
+}
+
+/// The redirect for a loopback listener on `port`: the IPv4 loopback address itself, the port
+/// and `CONSENT_PATH`.
+pub fn consent_redirect(port: u16) -> str {
+    "http://127.0.0.1:${port}${CONSENT_PATH}"
+}
+
+/// The S256 code challenge of a code verifier (RFC 7636 §4.2): the SHA-256 of the verifier's
+/// ASCII bytes in URL-safe base64 without padding.
+pub fn consent_challenge(verifier: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(verifier)
+    b64url_encode(digest)
+}
+
+/// Which page the listener answers a callback with.
+@derive(Copy, Eq, Show)
+pub enum ConsentPage {
+    /// The sign-in went through.
+    Done
+    /// The person, or Google for them, said no.
+    Refused
+    /// Their organisation does not allow it.
+    Blocked
+    /// The person stopped the sign-in before this arrived.
+    Stopped
+    /// Nothing was waiting for this request.
+    Other
+}
+
+/// The page for an answer. Every request that was not an attempt's own gets the same one.
+pub fn consent_page(answer: ConsentAnswer) -> ConsentPage {
+    match answer {
+        .Granted => .Done,
+        .Refused(why) => if why is .AdminPolicy { .Blocked } else { .Refused },
+        .Over(why) => if why is .Cancelled { .Stopped } else { .Other },
+        .Ignored(_) => .Other,
+    }
+}
+
+fn consentc_line(text: str) -> bool {
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if c < ' ' || c == 127 { return false }
+    }
+    true
+}
+
+/// The whole HTTP/1.1 response for `page`, ready to write to the callback's connection before
+/// closing it: 404 for `Other` and 200 otherwise, never cached, plain text. `words` is the one
+/// line the caller shows the person; it is left out if it is over 512 bytes or holds a control
+/// byte. Nothing of the request is ever in it.
+pub fn consent_page_response(page: ConsentPage, words: str) -> str {
+    let body: str = if words.len() <= 512 && consentc_line(words) { words.clone() } else { "" }
+    let out: str = if page is .Other { "HTTP/1.1 404 Not Found\r\n" } else { "HTTP/1.1 200 OK\r\n" }
+    out.push("Cache-Control: no-store\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\n")
+    out.push("Referrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push("\r\n\r\n")
+    out.push(body)
+    out
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "post"
+    ffi: .Some { value: Ffi {} }
+    deps: [
+        Dep { name: "letter" }
+        Dep { name: "sqlite", allow_ffi: true }
+    ]
+}

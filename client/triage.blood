@@ -1,0 +1,294 @@
+/// Selection, labels and mailbox actions on several conversations: this lane's shared types,
+/// words and small primitives. Lead-owned, like model.blood: the other triage_*.blood files add
+/// functions over these and never a field, a variant or a second definition.
+///
+///   triage_picks.blood  the picks themselves: X, a range, all, none, kept in step with the rows
+///   triage_rows.blood   what a bulk action shows at once, and how it is put back exactly
+///   triage_wire.blood   the commands (SubmitMailKeys, Pin, CreateLabel and their undos), answers, refusals
+///   triage_acts.blood   the `Act`s' handlers and the command menu's label rows
+///   triage_view.blood   picked rows, the band's count and keys
+///
+/// A bulk action is shown at once and asked of the service after, as one conversation's is
+/// (reduce.blood `red_mail`): `batch_apply` changes the rows and gives a `Batch`, which waits in
+/// `Shell.undo` under a ticket; the answer gives that item its operation id (wire.blood
+/// `wire_action`), a refusal puts the `Batch` back (`wire_rollback` > `red_restore` >
+/// `batch_restore`), and Z does the same and asks the service to undo (`undo_kind`).
+namespace crypt
+
+/// The conversations picked with X (docs/style.md "Picking"), by key, so they hold through a
+/// refresh of the list. They belong to the list on screen: a place, tab or search left drops them.
+pub struct Picks {
+    /// A whole search can include conversations outside the loaded pages.
+    pending: u64 = 0
+    whole: Option<u64> = .None
+    unread: u64 = 0
+    unstarred: u64 = 0
+    unpinned: u64 = 0
+    labels: Map<str, u64> = Map.new()
+    /// Picked conversations in the order picked; each at most once.
+    keys: Vec<Key> = []
+    /// Where a range began: Shift-J/K pick from this conversation to the cursor's. `none()`
+    /// before anything is picked.
+    anchor: Key = Key {}
+    /// What was picked one by one before the range began: a range adds to these and never
+    /// replaces them (Superhuman's and Finder's rule).
+    base: Vec<Key> = []
+}
+
+/// What a bulk action does to every conversation it names: a `MailAction` of SubmitMailKeys,
+/// or the `Pin` command.
+@derive(Clone)
+pub enum Deed {
+    Archive
+    Trash
+    Spam { on: bool }
+    Read { on: bool }
+    Star { on: bool }
+    /// A label put on (`on`) or taken off; `id` is the label's mailbox id (`Place.id`).
+    Label { id: str, on: bool }
+    /// Out of the inbox (and Trash and Spam) to the label `id`.
+    Move { id: str }
+    /// Pinned to the top of the inbox, or let go.
+    Pin { on: bool }
+    /// A label was made (CreateLabel). It changes no row and is never sent as a deed: it only
+    /// stands in `Shell.undo`, so Z can take the label back (UndoLabel).
+    Made { id: str, name: str }
+}
+
+/// What a bulk action changed on screen, so a refusal or Z puts exactly that back.
+pub struct Batch {
+    deed: Deed = Deed.Archive
+    /// Every conversation the command names, in the list's order.
+    keys: Vec<Key> = []
+    /// Rows taken out of the list, in the order taken: each `at` is its index at that moment,
+    /// so they go back last first.
+    removed: Vec<Removed> = []
+    /// Conversations whose row the action changed in place (a star, unread, a label, a pin):
+    /// the way back changes only these.
+    flipped: Vec<Key> = []
+    /// `MailList.epoch` when the rows left. They go back only into that same list: once the
+    /// person has gone to another place, tab or search, the list they left is read again instead.
+    epoch: u64 = 0
+}
+
+/// The command menu's one line where a label can't be offered, and the notices for a key
+/// pressed with nothing to act on.
+pub const LABEL_ACROSS: str = "Select conversations from one account to label them."
+pub const MOVE_ACROSS: str = "Select conversations from one account to move them."
+pub const NOTHING_CHOSEN: str = "No conversation selected"
+pub const NO_LABELS: str = "No labels yet. Type a name to make one."
+pub const NO_LABEL_HERE: str = "There's no label in view to take off."
+pub const NO_FOLDERS: str = "This account has no folders to move mail to."
+pub const NO_FOLDER_MATCH: str = "No folder matches that."
+
+/// Whether `key` is among `list`.
+pub fn key_in(list: Vec<Key>, key: Key) -> bool {
+    for k in list {
+        if k.same(key) { return true }
+    }
+    false
+}
+
+/// Whether `key`'s conversation is picked.
+pub fn Shell.picked(s: Shell, key: Key) -> bool { key_in(s.picks.keys, key) }
+
+/// Whether conversations are picked and their list is what the keys act on: never while a
+/// conversation reads in the list's place (Zen) or a message is being written. While this
+/// holds, Done, Trash, ToggleStar and ToggleRead act on every picked conversation.
+pub fn Shell.picking(s: Shell) -> bool {
+    (s.picks.pending != 0 || s.picks.keys.len() > 0) && !s.draft.open && !(s.reader.open && !metrics(s).split)
+}
+
+/// The band's words while conversations are picked: "1 selected", "3 selected".
+pub fn picks_words(s: Shell) -> str {
+    if s.picks.pending != 0 { return "Selecting…" }
+    let n = fmt_count(s.picks.keys.len())
+    "${n} selected"
+}
+
+/// What Cmd-A says when the place holds more than the list has read: it picks what is
+/// listed, never the whole mailbox. "" when every conversation of the place is listed.
+pub fn picks_all_words(s: Shell, n: u64) -> str {
+    if s.list.next == "" { return "" }
+    let count = fmt_count(n)
+    "${count} selected. Older mail isn't listed yet."
+}
+
+/// Whether the notice on screen is still the one action `ticket` put up (its Undo is that
+/// action's): only then may the action's answer reword it.
+pub fn notice_of(s: Shell, ticket: u64) -> bool {
+    if !s.notice.on || s.notice.does != NoticeDo.Undo { return false }
+    let n = s.undo.len()
+    n > 0 && s.undo[n - 1].ticket == ticket
+}
+
+/// A search has results on screen, across the current space or all mail.
+pub fn triage_searching(s: Shell) -> bool { s.search.open && s.search.asked != "" }
+
+/// The `scope` a mail command names for the list on screen: where its conversations were
+/// shown (as wire.blood writes SubmitMail's).
+pub fn triage_scope(s: Shell) -> str {
+    if triage_searching(s) { space_or(s, "@live") } else { s.list.scope.clone() }
+}
+
+/// The index in `s.dir.places` of the place with this id.
+pub fn Shell.place_of(s: Shell, id: str) -> Option<u64> {
+    for i in 0..s.dir.places.len() {
+        if s.dir.places[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The role of the place on screen as the directory has it: "inbox", "flagged", "drafts",
+/// "sent", "all", "junk", "trash", or "custom" for a label or folder. Search outside spaces lists all mail.
+/// "" when the directory doesn't list the place.
+pub fn scope_role(s: Shell) -> str {
+    if triage_searching(s) && !spaces_scope(s.list.scope) { return "all" }
+    if s.place_of(s.list.scope) is .Some(i) { return s.dir.places[i].role.clone() }
+    if s.list.scope == "@inboxes" { return "inbox" }
+    if s.list.scope == "@starred" { return "flagged" }
+    ""
+}
+
+/// Whether a place is one of an account's own labels (a folder, on a folder account): what
+/// the label menu lists and CreateLabel makes.
+pub fn Place.label(p: Place) -> bool { !p.unified && p.role == "custom" }
+
+/// Whether an account's own mailboxes are folders (IMAP, Microsoft): mail there is moved,
+/// never labeled, and a folder is not made from here (CreateLabel is Gmail's).
+pub fn Shell.folder_account(s: Shell, account: str) -> bool {
+    for a in s.dir.accounts {
+        if a.id == account { return a.folders }
+    }
+    false
+}
+
+/// Whether the conversations are all in one account whose mailboxes are folders.
+pub fn keys_folders(s: Shell, keys: Vec<Key>) -> bool {
+    if keys_account(keys) is .Some(account) { return s.folder_account(account) }
+    false
+}
+
+/// A label as a notice names it: its whole name ("Projects/Inbox app"), else "label".
+pub fn label_name(s: Shell, id: str) -> str {
+    if s.place_of(id) is .Some(i) {
+        if s.dir.places[i].name.len() > 0 { return s.dir.places[i].name.clone() }
+    }
+    "label"
+}
+
+/// The one account every conversation of `keys` is in; None for none, or for several.
+pub fn keys_account(keys: Vec<Key>) -> Option<str> {
+    if keys.len() == 0 { return .None }
+    for k in keys {
+        if k.account != keys[0].account { return .None }
+    }
+    .Some(keys[0].account.clone())
+}
+
+/// Whether the action takes its conversations out of the list on screen (they leave at once,
+/// and Z brings them back). Done leaves an inbox alone; Delete leaves every place but Trash; a
+/// label taken off leaves that label's own list, a star taken off Starred; a move leaves an
+/// inbox, Trash and Spam.
+pub fn deed_leaves(s: Shell, deed: Deed) -> bool {
+    let role = scope_role(s)
+    match deed {
+        .Archive => role == "inbox"
+        .Trash => role != "trash"
+        .Spam { on } => if on { role != "junk" } else { role == "junk" || role == "trash" }
+        .Star { on } => !on && role == "flagged"
+        .Label { id, on } => !on && !triage_searching(s) && id == s.list.scope
+        .Move { id } => id != s.list.scope && (role == "inbox" || role == "trash" || role == "junk" || (role == "custom" && s.place_of(s.list.scope) is .Some(si) && s.folder_account(s.dir.places[si].account)))
+        .Read { .. } | .Pin { .. } | .Made { .. } => false
+    }
+}
+
+/// What an action is called, as the Rust app words it.
+pub fn deed_said(s: Shell, deed: Deed) -> str {
+    match deed {
+        .Archive => "Marked done"
+        .Trash => "Deleted"
+        .Spam { on } => if on { "Marked as spam" } else { "Not spam" }
+        .Read { on } => if on { "Marked read" } else { "Marked unread" }
+        .Star { on } => if on { "Starred" } else { "Unstarred" }
+        .Label { id, on } => {
+            let name = label_name(s, id)
+            if on { "Labeled ${name}" } else { "Removed ${name}" }
+        }
+        .Move { id } => {
+            let name = label_name(s, id)
+            "Moved to ${name}"
+        }
+        .Pin { on } => if on { "Pinned" } else { "Unpinned" }
+        .Made { name, .. } => "Created label “${name}”"
+    }
+}
+
+/// The notice for an action on `n` conversations. One reads as it always has ("Marked done",
+/// "Labeled Receipts"); several say how many ("Marked done: 3", "Deleted 3", "Starred 3").
+pub fn deed_words(s: Shell, deed: Deed, n: u64) -> str {
+    let said = deed_said(s, deed)
+    if n <= 1 { return said }
+    let count = fmt_count(n)
+    match deed {
+        .Trash | .Star { .. } => "${said} ${count}"
+        _ => "${said}: ${count}"
+    }
+}
+
+/// The notice when the service changed fewer conversations than the command named (the rest
+/// were already so, or can't be): "Marked done: 2 of 3. 1 didn't change.", or "Nothing changed".
+pub fn deed_partial(s: Shell, deed: Deed, done: u64, all: u64) -> str {
+    if done == 0 { return "Nothing changed" }
+    let rest = fmt_count(if all > done { all - done } else { 0 })
+    let said = deed_said(s, deed)
+    let a = fmt_count(done)
+    let b = fmt_count(all)
+    "${said}: ${a} of ${b}. ${rest} didn't change."
+}
+
+/// Why the service refused a bulk or label command, where the refusal has words of its own;
+/// "" otherwise (say wire.blood's `fault_words(err)` then). `name` is the label being made or
+/// changed, "" when the command names none.
+pub fn refusal_words(err: std.json.Value, name: str) -> str {
+    let reason = word(field(err, "Provider"), "reason")
+    if reason == "providerChangePending" { return "Apply the pending move first." }
+    if reason == "moveInTrash" { return "Restore this mail from Trash before moving it." }
+    if reason == "moveInSpam" { return "Take this mail out of Spam before moving it." }
+    if reason == "providerActionUnsupported" { return "This mailbox doesn’t support that change." }
+    if reason == "alreadyInTrash" { return "That's in Trash already." }
+    if reason == "archiveInTrash" { return "Mail in Trash can't be marked done." }
+    if reason == "archiveInSpam" { return "Mail in Spam can't be marked done." }
+    if reason == "labelsGmailOnly" { return "Labels can be made and changed only on Gmail accounts." }
+    if reason == "snoozeFolderMissing" { return "Reminders need a folder named “Snoozed by Inbox” on this account's server." }
+    if name != "" {
+        if reason == "labelExists" { return "There's a label called “${name}” already." }
+        if err is .Str { value } {
+            if value == "Invalid" { return "“${name}” can't be a label's name." }
+            if value == "Stale" { return "That label is gone already." }
+        }
+    }
+    ""
+}
+
+/// Whether the action took rows out of the list (Z then brings them back, and reads on).
+pub fn UndoItem.took(item: UndoItem) -> bool {
+    if item.batch is .Some(b) { return b.removed.len() > 0 }
+    false
+}
+
+/// Whether the rows the action took left a list that is no longer the one on screen.
+pub fn UndoItem.away(item: UndoItem, s: Shell) -> bool {
+    if item.batch is .Some(b) { return b.removed.len() > 0 && b.epoch != s.list.epoch }
+    false
+}
+
+/// The command that takes an answered action back: UndoPin for a pin, UndoLabel for a label
+/// made, UndoMail for every other (one conversation's action too).
+pub fn undo_kind(item: UndoItem) -> ReqKind {
+    if item.batch is .Some(b) {
+        if b.deed is .Pin { .. } { return .UndoPin { op: item.op } }
+        if b.deed is .Made { name, .. } { return .UndoLabel { op: item.op, name: name.clone() } }
+    }
+    .UndoMail { op: item.op }
+}

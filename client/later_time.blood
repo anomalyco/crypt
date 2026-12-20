@@ -1,0 +1,93 @@
+/// Remind me shares the local clock, typed times and daylight-saving
+/// transitions with Send later. Its presets and compact row words differ.
+namespace crypt
+
+/// The times Remind me offers, soonest first and none twice.
+pub fn later_choices(c: Clock, z: Vec<ZoneStep>) -> Vec<LaterChoice> {
+    let choices: Vec<LaterChoice> = []
+    if c.now_ms == 0 { return choices }
+    let now = txt_clamp_now_ms(c.now_ms)
+    let local = txt_civil(now, zone_offset(c, z, now))
+    let today = local.days
+    let weekday = local.weekday.to_i64()
+    let soon = now + 10800000
+    if soon < zone_instant(c, z, today, 20, 0) {
+        choices.push(LaterChoice { title: "Later today", at_ms: soon })
+    }
+    choices.push(LaterChoice { title: "Tomorrow", at_ms: zone_instant(c, z, today + 1, 8, 0) })
+    if weekday < 4 {
+        choices.push(LaterChoice { title: "This weekend", at_ms: zone_instant(c, z, today + 5 - weekday, 8, 0) })
+    }
+    if weekday < 6 {
+        choices.push(LaterChoice { title: "Next week", at_ms: zone_instant(c, z, today + 7 - weekday, 8, 0) })
+    }
+    choices.push(LaterChoice { title: "In a month", at_ms: zone_instant(c, z, today + 30, 8, 0) })
+    choices.sort_by(|a: LaterChoice, b: LaterChoice| -> Ordering {
+        if a.at_ms < b.at_ms { .Less }
+        else if a.at_ms > b.at_ms { .Greater }
+        else { .Equal }
+    })
+    let i: u64 = 1
+    while i < choices.len() {
+        if choices[i].at_ms == choices[i - 1].at_ms {
+            let _ = choices.remove(i) ?? LaterChoice {}
+        } else {
+            i += 1
+        }
+    }
+    choices
+}
+
+/// When a reminder is set for, as the notice says it: "8:00 AM tomorrow".
+pub fn later_when(c: Clock, z: Vec<ZoneStep>, at_ms: i64) -> str {
+    let d = txt_civil(at_ms, zone_offset(c, z, at_ms))
+    let now = txt_civil(txt_clamp_now_ms(c.now_ms), zone_offset(c, z, txt_clamp_now_ms(c.now_ms)))
+    let ahead = d.days - now.days
+    let tm = txt_fmt_time(d.hour, d.minute, c.hour12)
+    if ahead == 0 { return "$tm today" }
+    if ahead == 1 { return "$tm tomorrow" }
+    if ahead >= 2 && ahead <= 6 { return "$tm ${txt_weekday_long(d.weekday)}" }
+    let mon = txt_month_short(d.month)
+    if d.year == now.year { "$tm on ${d.day} $mon" } else { "$tm on ${d.day} $mon ${d.year}" }
+}
+
+/// The same with its day first ("tomorrow 8:00 AM"), for the notice: what its one line cuts
+/// is the end, and the day is what must not be lost.
+pub fn later_brief(c: Clock, z: Vec<ZoneStep>, at_ms: i64) -> str {
+    let d = txt_civil(at_ms, zone_offset(c, z, at_ms))
+    let now = txt_civil(txt_clamp_now_ms(c.now_ms), zone_offset(c, z, txt_clamp_now_ms(c.now_ms)))
+    let ahead = d.days - now.days
+    let tm = txt_fmt_time(d.hour, d.minute, c.hour12)
+    if ahead == 0 { return "today $tm" }
+    if ahead == 1 { return "tomorrow $tm" }
+    if ahead >= 2 && ahead <= 6 { return "${txt_weekday_long(d.weekday)} $tm" }
+    let mon = txt_month_short(d.month)
+    if d.year == now.year { "${d.day} $mon $tm" } else { "${d.day} $mon ${d.year} $tm" }
+}
+
+/// A preset row's time, with a short weekday within the week or a full date beyond it.
+pub fn later_row_when(c: Clock, z: Vec<ZoneStep>, at_ms: i64) -> str {
+    let d = txt_civil(at_ms, zone_offset(c, z, at_ms))
+    let ahead = d.days - zone_day(c, z, txt_clamp_now_ms(c.now_ms))
+    if ahead < 0 || ahead > 6 { return when_words(at_ms, c, z) }
+    let tm = txt_fmt_time(d.hour, d.minute, c.hour12)
+    if ahead <= 1 { return tm }
+    "${txt_weekday_short(d.weekday)} $tm"
+}
+
+/// A typed row's time, with the full date after tomorrow.
+pub fn later_typed_when(c: Clock, z: Vec<ZoneStep>, at_ms: i64) -> str {
+    let d = txt_civil(at_ms, zone_offset(c, z, at_ms))
+    if d.days - zone_day(c, z, txt_clamp_now_ms(c.now_ms)) <= 1 { return txt_fmt_time(d.hour, d.minute, c.hour12) }
+    when_words(at_ms, c, z)
+}
+
+/// The day a typed row names before its time.
+pub fn later_day_words(c: Clock, z: Vec<ZoneStep>, at_ms: i64) -> str {
+    let d = txt_civil(at_ms, zone_offset(c, z, at_ms))
+    let ahead = d.days - zone_day(c, z, txt_clamp_now_ms(c.now_ms))
+    if ahead <= 0 { return "Today" }
+    if ahead == 1 { return "Tomorrow" }
+    if ahead <= 6 { return txt_weekday_long(d.weekday) }
+    "In $ahead days"
+}

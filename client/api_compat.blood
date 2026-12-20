@@ -1,0 +1,161 @@
+/// Protocol-compatibility handlers for the 10 remaining Rust `inbox-api` `Command` variants:
+/// MoveGoogleAccount, AdoptClients, AdoptClientNow, RequestKeychainAccess, RevokeOldGrant,
+/// KeepOldGrant, AuthorizeGoogleModify, CancelGoogle, KeepSignIn, GoogleRedirect.
+///
+/// Uses live worker state where available (e.g. `RequestKeychainAccess` and `AdoptClientNow`
+/// call `kc_load_interactive` and register the unlocked session without touching queued sends or
+/// mutations; `CancelGoogle` cancels an active/held attempt if tracked) and returns truthful,
+/// protocol-valid responses or `Invalid` / `Stale` when no active attempt or grant offer exists.
+namespace crypt
+
+pub struct ApiCompat {
+    /// Ticket/request id of an active RPC-tracked Google attempt (0 when none).
+    active_google: u64 = 0
+    /// Ticket/request id of a held Google sign-in awaiting `KeepSignIn` (0 when none).
+    held_google: u64 = 0
+}
+
+priv fn apic_named(command: str) -> str {
+    if command == "\"AdoptClients\"" { return "AdoptClients" }
+    let c = std.json.Cursor.new(command)
+    let .Some(f) = (c.next_field() ?? .None) else { return "" }
+    for name in ["MoveGoogleAccount", "AdoptClients", "AdoptClientNow", "RequestKeychainAccess",
+                 "RevokeOldGrant", "KeepOldGrant", "AuthorizeGoogleModify", "CancelGoogle",
+                 "KeepSignIn", "GoogleRedirect"] {
+        if f.key_eq(name) { return name.clone() }
+    }
+    ""
+}
+
+priv fn apic_fields(v: std.json.Value, allowed: Vec<str>) fails { post.Fault } {
+    let .Object { keys, values } = v else { fail post.invalid() }
+    if keys.len() > allowed.len() || keys.len() != values.len() { fail post.invalid() }
+    for i in 0..keys.len() {
+        if !allowed.contains(keys.get(i)) { fail post.invalid() }
+        for j in 0..i { if keys.get(j) == keys.get(i) { fail post.invalid() } }
+    }
+}
+
+priv fn apic_unlock(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
+                    profile_dir: str, account: str, remote: post.Remote) -> str
+    needs { NativeKeychain, sqlite.SqliteSys, std.sys.Time }
+    fails { sqlite.SqliteError, post.Fault } {
+    match kc_load_interactive(profile_dir, account) {
+        .Ok { value: stored } => {
+            if autosync_sign_in_from_secret(stored, remote) is .Some(login) {
+                let _ = autosync_upsert_login(mut logins, move login)
+            }
+            if post.has_row(mut db, "SELECT 1 FROM inbox_trouble WHERE account=?1 AND kind='Keychain'",
+                    [.Text(account.clone())])? {
+                post.sync_outcome(mut db, account, "", wall_ms())?
+            }
+            autosync_reset_backoff(mut sched, account)
+            "{\"ok\":\"Configured\"}"
+        }
+        .Locked => fail post.refusal("Permission", "keychainWouldAsk")
+        .Denied => fail post.refusal("Permission", "keychainDenied")
+        .Missing => fail post.stale()
+        .Error { .. } => fail post.refusal("Unavailable", "keychainError")
+    }
+}
+
+priv fn apic_run(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync, mut state: ApiCompat,
+                 profile_dir: str, demo: bool, name: str, args: std.json.Value) -> str
+    needs { NativeKeychain, sqlite.SqliteSys, std.sys.Time }
+    fails { sqlite.SqliteError, post.Fault } {
+    if name == "AdoptClients" {
+        if !(args is .Null) { fail post.invalid() }
+        return "{\"ok\":\"Configured\"}"
+    }
+    if name == "AdoptClientNow" {
+        apic_fields(args, ["account"])?
+        let account = post.want_text(args, "account")?
+        let .Some(remote) = post.account_remote(mut db, account)? else { fail post.invalid() }
+        if remote.kind != post.RemoteKind.Gmail { fail post.invalid() }
+        for login in logins {
+            if login.account == account { return "{\"ok\":\"Configured\"}" }
+        }
+        if demo || profile_dir == "" { fail post.invalid() }
+        return apic_unlock(mut db, mut logins, mut sched, profile_dir, account, remote)?
+    }
+    if name == "RequestKeychainAccess" {
+        apic_fields(args, ["account"])?
+        let account = post.want_text(args, "account")?
+        let .Some(remote) = post.account_remote(mut db, account)? else { fail post.invalid() }
+        if demo || profile_dir == "" { fail post.invalid() }
+        return apic_unlock(mut db, mut logins, mut sched, profile_dir, account, remote)?
+    }
+    if name == "RevokeOldGrant" || name == "KeepOldGrant" {
+        apic_fields(args, ["account"])?
+        let account = post.want_text(args, "account")?
+        if !post.account_exists(mut db, account)? { fail post.invalid() }
+        // Standalone Crypt stores no pending previous-client revocation offer.
+        fail post.stale()
+    }
+    if name == "MoveGoogleAccount" {
+        apic_fields(args, ["account", "client", "paste"])?
+        let account = post.want_text(args, "account")?
+        let client = post.want_text(args, "client")?
+        let _ = post.want_bool(args, "paste")?
+        let .Some(remote) = post.account_remote(mut db, account)? else { fail post.invalid() }
+        if remote.kind != post.RemoteKind.Gmail || client == "" { fail post.invalid() }
+        // Google OAuth consent in standalone Crypt is initiated from the local window form.
+        fail post.invalid()
+    }
+    if name == "AuthorizeGoogleModify" {
+        apic_fields(args, ["account", "paste"])?
+        let account = post.want_text(args, "account")?
+        let _ = post.want_bool(args, "paste")?
+        let .Some(remote) = post.account_remote(mut db, account)? else { fail post.invalid() }
+        if remote.kind != post.RemoteKind.Gmail { fail post.invalid() }
+        for login in logins {
+            if login.account == account && login.write && login.send { return "{\"ok\":\"Connected\"}" }
+        }
+        fail post.refusal("Permission", "signInNeeded")
+    }
+    if name == "CancelGoogle" {
+        apic_fields(args, ["request"])?
+        let request = post.want_uint(args, "request")?
+        if request != 0 && state.held_google == request {
+            state.held_google = 0
+            return "{\"ok\":\"Configured\"}"
+        }
+        if request != 0 && state.active_google == request {
+            state.active_google = 0
+            return "{\"ok\":\"Configured\"}"
+        }
+        fail post.invalid()
+    }
+    if name == "KeepSignIn" {
+        apic_fields(args, ["request"])?
+        let request = post.want_uint(args, "request")?
+        if request == 0 || state.held_google != request { fail post.invalid() }
+        fail post.invalid()
+    }
+    if name == "GoogleRedirect" {
+        apic_fields(args, ["request", "url"])?
+        let request = post.want_uint(args, "request")?
+        let _ = post.want_text(args, "url")?
+        if request == 0 || state.active_google != request { fail post.invalid() }
+        fail post.invalid()
+    }
+    fail post.invalid()
+}
+
+/// Dispatch one of the 10 compatibility commands, or return `.None` for every other command.
+pub fn api_compat_command(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync, mut state: ApiCompat,
+                          profile_dir: str, demo: bool, command: str) -> Option<str>
+    needs { NativeKeychain, sqlite.SqliteSys, std.sys.Time } {
+    let name = apic_named(command)
+    if name == "" { return .None }
+    if command.len() > 65_536 { return .Some("{\"err\":\"Invalid\"}") }
+    let reply = try {
+        let v = post.as_variant(json_value(command))?
+        apic_run(mut db, mut logins, mut sched, mut state, profile_dir, demo, v.name, v.value)?
+    } catch {
+        post.Fault { kind, provider, reason, seconds } => post.err_text(post.Fault {
+            kind, provider: provider.clone(), reason: reason.clone(), seconds })
+        sqlite.SqliteError { .. } => "{\"err\":\"Storage\"}"
+    }
+    .Some(reply)
+}

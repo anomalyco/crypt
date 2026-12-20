@@ -1,0 +1,537 @@
+/// Reader keyboard navigation, message focus cursor, fold/quote/plain/print-all actions,
+/// composer shortcut helpers (focus fields, From picker, follow-up on send), and Drafts list
+/// deletion with Undo.
+namespace crypt
+
+const RK_SCROLL_PAD: f32 = 24.0
+
+/// Actions handled by `rk_reduce`.
+@derive(Copy, Eq)
+pub enum RkAct {
+    Next
+    Prev
+    FirstUnread
+    Newest
+    ToggleFold
+    ToggleAll
+    ExpandAll
+    FoldAll
+    ToggleQuote
+    CopySender
+    TogglePlain { index: u64 }
+    TogglePlainAt
+    PrintAll
+    ToggleHeaders
+    CloseHeaders
+    FocusBcc
+    FocusSubject
+    FocusBody
+    DraftFrom
+    DraftFollowOpen
+    DraftFollowSet { at_ms: i64 }
+    DraftFollowClear
+    DraftDelete { index: u64 }
+}
+
+/// The focused message index if `msg_cursor` is set and valid, else the newest (last) message.
+pub fn rk_target(s: Shell) -> Option<u64> {
+    let n = s.reader.messages.len()
+    if n == 0 { return .None }
+    if s.reader.msg_cursor >= 0 && s.reader.msg_cursor.to_u64() < n {
+        return .Some(s.reader.msg_cursor.to_u64())
+    }
+    .Some(n - 1)
+}
+
+/// Whether message `index` currently carries the explicit keyboard focus cursor.
+pub fn rk_focused(s: Shell, index: u64) -> bool {
+    s.reader.msg_cursor >= 0 && s.reader.msg_cursor.to_u64() == index
+}
+
+/// Whether the reader owns overlapping list keys (`o`, `p`): always in single-pane reading,
+/// and in split view once the user has explicitly moved the message cursor into the thread.
+pub fn rk_in_reader(s: Shell) -> bool {
+    s.reader.open && s.reader.messages.len() > 0 && (!metrics(s).split || s.reader.msg_cursor >= 0)
+}
+
+/// Whether `id` is a reader-scoped customizable command in `keymap.blood`.
+pub fn rk_is_reader_cmd(id: str) -> bool {
+    id == "next_message" || id == "previous_message" || id == "fold_message"
+        || id == "all_messages" || id == "message_details" || id == "quoted_text"
+        || id == "copy_sender"
+}
+
+/// Whether every message that can stay open under `RICH_OPEN_MAX` is currently unfolded.
+pub fn rk_all_open(s: Shell) -> bool {
+    let n = s.reader.messages.len()
+    if n == 0 { return true }
+    let open: u64 = 0
+    for m in s.reader.messages {
+        if m.open { open += 1 }
+    }
+    open == n || (n > RICH_OPEN_MAX && open >= RICH_OPEN_MAX)
+}
+
+/// Whether any message before the newest one is currently unfolded.
+pub fn rk_any_earlier_open(s: Shell) -> bool {
+    let n = s.reader.messages.len()
+    if n <= 1 { return false }
+    for i in 0..n - 1 {
+        if s.reader.messages[i].open { return true }
+    }
+    false
+}
+
+/// The message index eligible for "Show plain text" / "Show formatted" (focused/latest HTML msg).
+pub fn rk_html_target(s: Shell) -> Option<u64> {
+    let .Some(i) = rk_target(s) else { return .None }
+    let m = s.reader.messages[i]
+    if m.state == TextState.Here && m.html.len() > 0 && (m.text.len() > 0 || m.plain_mode) {
+        return .Some(i)
+    }
+    .None
+}
+
+/// First unread message index, falling back to `first_new` captured before auto-mark-read.
+fn rk_first_unread_index(s: Shell) -> Option<u64> {
+    let n = s.reader.messages.len()
+    for i in 0..n {
+        if s.reader.messages[i].unread { return .Some(i) }
+    }
+    if s.reader.first_new >= 0 && s.reader.first_new.to_u64() < n {
+        return .Some(s.reader.first_new.to_u64())
+    }
+    .None
+}
+
+/// Binds fixed reader navigation keys (never while typing, composing, finding, or under a sheet).
+/// Customizable reader keys (`n`, `⇧P`, `o`, `⇧O`, `i`, `q`, `⇧C`) are bound via `keymap_bind_all`.
+pub fn rk_keys(s: Shell, mut b: KeyBinder, mut v: ui.slab.View<Act>) {
+    if !s.reader.open || s.reader.messages.len() == 0 || s.typing || s.covered() || s.folders_open { return }
+    // Shift-N: first unread/new message; Shift-L: newest (last) message.
+    fixed_letter(mut b, mut v, 'N', Act.ReaderKey { act: RkAct.FirstUnread })
+    fixed(mut b, mut v, .Char { ch: 'n' }, shifted(), Act.ReaderKey { act: RkAct.FirstUnread })
+    fixed_letter(mut b, mut v, 'L', Act.ReaderKey { act: RkAct.Newest })
+    fixed(mut b, mut v, .Char { ch: 'l' }, shifted(), Act.ReaderKey { act: RkAct.Newest })
+    // Plain `p` steps to the previous message while reading a thread (unless the user customized
+    // `pin` or `previous_message`); `Shift-P` is always bound via keymap `previous_message`.
+    if rk_in_reader(s) && !keymap_overridden(s.prefs.keymap, "pin") && !keymap_overridden(s.prefs.keymap, "previous_message") {
+        fixed(mut b, mut v, .Char { ch: 'p' }, bare(), Act.ReaderKey { act: RkAct.Prev })
+    }
+}
+
+/// Scrolls the reader so `s.reader.msg_cursor` is visible (`shell.blood` `prepare`).
+pub fn rk_reveal(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+    if !s.reader.msg_reveal { return false }
+    s.reader.msg_reveal = false
+    if !s.reader.open || s.draft.open || s.reader.msg_cursor < 0 { return false }
+    let i = s.reader.msg_cursor.to_u64()
+    if i >= s.reader.messages.len() { return false }
+    let m = metrics(s)
+    w.invalidate()
+    let _ = w.step_host(s, mut sh)
+    let pane = rd_scroll_id(s, m)
+    let .Some(view) = w.slab.v.decl.find(pane) else { return false }
+    let .Some(all) = w.slab.v.decl.find(pane.child("across")) else { return false }
+    let .Some(box) = w.slab.v.decl.find(rd_message_id(s, m, i)) else { return false }
+    let port = w.slab.laid.target[view.to_u64()]
+    let whole = w.slab.laid.target[all.to_u64()]
+    let at = w.slab.laid.target[box.to_u64()]
+    let most = ui.nonneg_f32(whole.h - port.h)
+    let cur = w.eph.scroll_of(pane)
+    let rel_top = at.y - whole.y
+    let rel_bot = rel_top + at.h
+    let want: f32 = cur
+    if i == 0 && rel_top < cur + RK_SCROLL_PAD {
+        want = 0.0
+    } else if rel_top < cur || at.h >= port.h {
+        want = std.num.min<f32>(most, ui.nonneg_f32(rel_top - RK_SCROLL_PAD))
+    } else if rel_bot > cur + port.h {
+        want = std.num.min<f32>(most, ui.nonneg_f32(rel_bot - port.h + RK_SCROLL_PAD))
+    } else {
+        return false
+    }
+    let dy = want - cur
+    if dy == 0.0 { return false }
+    if w.eph.scroll_by(pane, dy, most, w.now_ns) { w.scroll_moved = true }
+    w.invalidate()
+    true
+}
+
+fn rk_unfold(mut s: Shell, index: u64) {
+    if index >= s.reader.messages.len() { return }
+    if !s.reader.messages[index].open {
+        s.reader.messages[index].open = true
+        rich_ready(mut s.reader.messages[index])
+        red_fold(mut s.reader.messages, index)
+        meet_want(mut s)
+    }
+}
+
+fn rk_step(mut s: Shell, delta: i64) {
+    let n = s.reader.messages.len().to_i64()
+    if n == 0 { return }
+    let next: i64 = 0
+    if s.reader.msg_cursor < 0 {
+        next = if delta > 0 { 0 } else if n >= 2 { n - 2 } else { 0 }
+    } else {
+        next = s.reader.msg_cursor + delta
+        if next < 0 { next = 0 }
+        if next >= n { next = n - 1 }
+    }
+    s.reader.msg_cursor = next
+    s.reader.msg_reveal = true
+}
+
+fn rk_toggle_fold(mut s: Shell) {
+    let .Some(i) = rk_target(s) else { return }
+    s.reader.messages[i].open = !s.reader.messages[i].open
+    if s.reader.messages[i].open {
+        rich_ready(mut s.reader.messages[i])
+        red_fold(mut s.reader.messages, i)
+    }
+    meet_want(mut s)
+}
+
+fn rk_expand_all(mut s: Shell) {
+    let n = s.reader.messages.len()
+    if n == 0 { return }
+    let i = n
+    while i > 0 {
+        i -= 1
+        if !s.reader.messages[i].open {
+            s.reader.messages[i].open = true
+            rich_ready(mut s.reader.messages[i])
+        }
+    }
+    let keep = rk_target(s) ?? (n - 1)
+    red_fold(mut s.reader.messages, keep)
+    meet_want(mut s)
+}
+
+fn rk_fold_all(mut s: Shell) {
+    let n = s.reader.messages.len()
+    if n == 0 { return }
+    for i in 0..n - 1 { s.reader.messages[i].open = false }
+    s.reader.messages[n - 1].open = true
+    rich_ready(mut s.reader.messages[n - 1])
+    meet_want(mut s)
+}
+
+fn rk_toggle_plain(mut s: Shell, index: u64) {
+    if !s.reader.open || index >= s.reader.messages.len() { return }
+    if s.reader.messages[index].html.len() == 0 { return }
+    s.reader.messages[index].plain_mode = !s.reader.messages[index].plain_mode
+    if s.reader.messages[index].state == TextState.Here {
+        rich_set(mut s.reader.messages[index])
+        red_fold(mut s.reader.messages, index)
+    }
+}
+
+fn rk_copy_sender(mut s: Shell) {
+    if !s.reader.open { return }
+    let .Some(i) = rk_target(s) else { return }
+    let addr = std.text.trim(s.reader.messages[i].from_address)
+    if addr.len() == 0 { return }
+    s.copy_next = addr.clone()
+    s.copy_notice = "Copied ${addr}"
+    s.copy_archive = Key {}
+}
+
+/// Command palette rows for the open reader (called inside `if s.reader.open && !s.draft.open`).
+pub fn rk_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.reader.messages.len() == 0 { return }
+    pal_offer(mut table, mut hits, query, "Next message in thread", "", "N", "message step down",
+        Act.ReaderKey { act: RkAct.Next })
+    pal_offer(mut table, mut hits, query, "Previous message in thread", "", "⇧ P", "message step up",
+        Act.ReaderKey { act: RkAct.Prev })
+    pal_offer(mut table, mut hits, query, "Expand / collapse message", "", "O", "fold unfold toggle",
+        Act.ReaderKey { act: RkAct.ToggleFold })
+    if s.reader.messages.len() > 1 {
+        let all = rk_all_open(s)
+        let cap = keymap_hint(s.prefs.keymap, "all_messages")
+        if !all {
+            pal_offer(mut table, mut hits, query, "Show all messages", "", cap, "expand unfold every thread",
+                Act.ReaderKey { act: RkAct.ExpandAll })
+        }
+        if all || rk_any_earlier_open(s) {
+            pal_offer(mut table, mut hits, query, "Fold all messages", "", if all { cap } else { "" },
+                "collapse fold every thread", Act.ReaderKey { act: RkAct.FoldAll })
+        }
+    }
+    pal_offer(mut table, mut hits, query, "Message details", "", "I", "headers info raw auth spf dkim",
+        Act.ReaderKey { act: RkAct.ToggleHeaders })
+    pal_offer(mut table, mut hits, query, "Toggle quoted text", "", "Q", "quote trimmed history",
+        Act.ReaderKey { act: RkAct.ToggleQuote })
+    if rk_target(s) is .Some(i) && s.reader.messages[i].from_address.len() > 0 {
+        pal_offer(mut table, mut hits, query, "Copy sender address", s.reader.messages[i].from_address, "⇧ C",
+            "email clipboard", Act.ReaderKey { act: RkAct.CopySender })
+    }
+    if rk_first_unread_index(s) is .Some(_) {
+        pal_offer(mut table, mut hits, query, "First unread message", "", "⇧ N", "jump new",
+            Act.ReaderKey { act: RkAct.FirstUnread })
+    }
+    pal_offer(mut table, mut hits, query, "Newest message", "", "⇧ L", "jump latest bottom last",
+        Act.ReaderKey { act: RkAct.Newest })
+    if rk_html_target(s) is .Some(hi) {
+        let title = if s.reader.messages[hi].plain_mode { "Show formatted" } else { "Show plain text" }
+        pal_offer(mut table, mut hits, query, title, "", "", "html text plain formatted raw",
+            Act.ReaderKey { act: RkAct.TogglePlainAt })
+    }
+    if print_ready(s) {
+        pal_offer(mut table, mut hits, query, "Print all messages…", "", "", "pdf paper everything unfolded quotes",
+            Act.ReaderKey { act: RkAct.PrintAll })
+    }
+}
+
+/// Composer palette rows (called after non-destructive rows so Send/Discard are never row 0).
+pub fn rk_draft_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if !s.draft.open || s.draft.busy || s.draft.sending { return }
+    let send_title = if s.may_send(s.draft.account) && s.manual_delivery(s.draft.account) { "Queue" } else { "Send" }
+    if s.may_send(s.draft.account) {
+        pal_offer(mut table, mut hits, query, send_title, "", "⌘ ↩", "send deliver mail", Act.DraftSend)
+    }
+    let f_title = if s.draft.follow_ms > 0 { "Change follow-up…" } else { "Remind me if no reply…" }
+    let f_detail = if s.draft.follow_ms > 0 { later_row_when(s.clock, s.out.zone, s.draft.follow_ms) } else { "" }
+    pal_offer(mut table, mut hits, query, f_title, f_detail, "⇧ ⌘ H", "follow up followup nudge",
+        Act.ReaderKey { act: RkAct.DraftFollowOpen })
+    pal_offer(mut table, mut hits, query, "Discard draft", "", "⇧ ⌘ ,", "delete throw away cancel", Act.DraftDiscard)
+}
+
+/// Short status phrase for the composer foot when a follow-up is scheduled on send.
+pub fn rk_status_follow(s: Shell) -> str {
+    if s.draft.follow_ms <= 0 { return "" }
+    "Follow up · ${later_row_when(s.clock, s.out.zone, s.draft.follow_ms)}"
+}
+
+/// Applies a draft's scheduled follow-up after `Submission` when the conversation is eligible.
+/// Note: `libs/post/org_later.blood` accepts `FollowUp` on a `Conversation` whose newest live
+/// message is `from_me = 1`; newly delivered sends wait until the delivery lane appends them.
+pub fn rk_on_submission(mut s: Shell, data: std.json.Value, follow_ms: i64) {
+    if follow_ms <= 0 { return }
+    let account = word(data, "account")
+    if account.len() == 0 { account = s.draft.account.clone() }
+    let conv = word(data, "conversation")
+    if account.len() == 0 || conv.len() == 0 { return }
+    let key = Key { account, id: conv }
+    if s.row_of(key) is .Some(i) && follow_own(s, s.rows[i]) {
+        request(mut s, .Follow { ask: .Set { key, until_ms: follow_ms } })
+    }
+}
+
+/// Palette rows for `PaletteMode.FollowDraft` (choose when to follow up if no reply).
+pub fn rk_follow_draft_menu(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let typed = std.text.lower(query)
+    if s.clock.now_ms != 0 {
+        let shown: Vec<LaterChoice> = []
+        for c in follow_choices(s.clock, s.out.zone) {
+            if typed == "" || std.text.lower(c.title).contains(typed) { shown.push(c.clone()) }
+        }
+        if typed != "" {
+            if when_parse(typed, s.clock, s.out.zone) is .Some(at) {
+                let twice = false
+                for c in shown { if c.at_ms == at { twice = true } }
+                if !twice && follow_ahead(s.clock, at) {
+                    fm_row(mut table, mut hits, later_day_words(s.clock, s.out.zone, at),
+                        later_typed_when(s.clock, s.out.zone, at),
+                        Act.ReaderKey { act: RkAct.DraftFollowSet { at_ms: at } })
+                }
+            }
+        }
+        for c in shown {
+            fm_row(mut table, mut hits, c.title, later_row_when(s.clock, s.out.zone, c.at_ms),
+                Act.ReaderKey { act: RkAct.DraftFollowSet { at_ms: c.at_ms } })
+        }
+    }
+    if s.draft.follow_ms > 0 {
+        let title = "Don't remind me if no reply"
+        if typed == "" || std.text.lower(title).contains(typed) {
+            fm_row(mut table, mut hits, title, later_row_when(s.clock, s.out.zone, s.draft.follow_ms),
+                Act.ReaderKey { act: RkAct.DraftFollowClear })
+        }
+    }
+}
+
+/// Returns the index in `s.palette.drafts` of the currently highlighted local draft, if any.
+pub fn rk_draft_focused(s: Shell) -> Option<u64> {
+    if s.palette.mode != PaletteMode.Drafts { return .None }
+    if s.palette.cursor < s.palette.items.len() {
+        let act = s.palette.items[s.palette.cursor].act
+        if act is .DraftOpen { index } {
+            if index < s.palette.drafts.len() && s.palette.drafts[index].local { return .Some(index) }
+            return .None
+        }
+        if act is .ReaderKey { act: .DraftDelete { index } } {
+            if index < s.palette.drafts.len() && s.palette.drafts[index].local { return .Some(index) }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Appends the "Delete draft" row in `PaletteMode.Drafts` for the focused local draft.
+pub fn rk_draft_delete_row(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let idx = s.palette.draft_focus
+    if idx >= s.palette.drafts.len() || !s.palette.drafts[idx].local { return }
+    let d = s.palette.drafts[idx]
+    let detail = if d.subject.len() > 0 { d.subject.clone() }
+        else if d.to.len() > 0 { "To ${d.to}" }
+        else { "(No subject)" }
+    pal_offer(mut table, mut hits, query, "Delete draft", detail, "⌘ ⌫", "discard remove trash",
+        Act.ReaderKey { act: RkAct.DraftDelete { index: idx } })
+}
+
+/// Syncs `s.palette.draft_focus` after cursor movement in `PaletteMode.Drafts`.
+pub fn rk_drafts_moved(mut s: Shell) {
+    if s.palette.mode != PaletteMode.Drafts || s.palette.cursor >= s.palette.items.len() { return }
+    let act = s.palette.items[s.palette.cursor].act
+    if act is .DraftOpen { index } {
+        let want: u64 = if index < s.palette.drafts.len() && s.palette.drafts[index].local { index } else { s.palette.drafts.len() }
+        if want != s.palette.draft_focus {
+            let keep = s.palette.cursor
+            let first = s.palette.first
+            s.palette.draft_focus = want
+            palette_refresh(mut s)
+            if keep < s.palette.items.len() { s.palette.cursor = keep }
+            s.palette.first = first
+            pal_clamp(mut s.palette)
+        }
+    }
+}
+
+/// Syncs `s.palette.draft_focus` right after `palette_refresh` in `PaletteMode.Drafts`.
+pub fn rk_drafts_refreshed(mut s: Shell) {
+    if s.palette.mode != PaletteMode.Drafts { return }
+    if s.palette.cursor < s.palette.items.len() {
+        if s.palette.items[s.palette.cursor].act is .DraftOpen { index } {
+            let want: u64 = if index < s.palette.drafts.len() && s.palette.drafts[index].local { index } else { s.palette.drafts.len() }
+            if want != s.palette.draft_focus { s.palette.draft_focus = want }
+        }
+    }
+}
+
+/// Deletes a local draft from the Drafts list palette, reusing existing `DiscardDraft` + Undo.
+fn rk_delete_draft(mut s: Shell, index: u64) {
+    if index >= s.palette.drafts.len() { return }
+    let row = s.palette.drafts[index].clone()
+    if !row.local || row.id.len() == 0 { return }
+    if s.draft.open && s.draft.id == row.id {
+        red_discard(mut s)
+        return
+    }
+    let _ = s.palette.drafts.remove(index) ?? DraftRow {}
+    if s.palette.draft_focus >= s.palette.drafts.len() { s.palette.draft_focus = 0 }
+    if s.palette.open && s.palette.mode == PaletteMode.Drafts { red_palette_close(mut s) }
+    if s.draft.last_id == row.id { s.draft.last_id = "" }
+    s.discard = DiscardHold {
+        ticket: s.next_ticket, at_ms: s.clock.now_ms
+        editor: Draft { id: row.id.clone(), account: row.account.clone(), revision: row.revision }
+        from_list: true
+    }
+    s.next_ticket += 1
+    request(mut s, .DiscardDraft { id: row.id, revision: row.revision, quiet: false })
+    s.say("Draft discarded", .Quiet, "Undo", .UndoDiscard, DISCARD_NOTICE_MS)
+}
+
+/// Reducer entry for `Act.ReaderKey`.
+pub fn rk_reduce(mut s: Shell, act: RkAct) {
+    match act {
+        .Next => rk_step(mut s, 1)
+        .Prev => rk_step(mut s, -1)
+        .FirstUnread => {
+            if !s.reader.open { return }
+            if rk_first_unread_index(s) is .Some(i) {
+                s.reader.msg_cursor = i.to_i64()
+                rk_unfold(mut s, i)
+                s.reader.msg_reveal = true
+            } else {
+                s.say("No unread messages", .Quiet, "", .Nothing, 2500)
+            }
+        }
+        .Newest => {
+            let n = s.reader.messages.len()
+            if !s.reader.open || n == 0 { return }
+            s.reader.msg_cursor = (n - 1).to_i64()
+            rk_unfold(mut s, n - 1)
+            s.reader.msg_reveal = true
+        }
+        .ToggleFold => { if s.reader.open { rk_toggle_fold(mut s) } }
+        .ToggleAll => {
+            if !s.reader.open || s.reader.messages.len() <= 1 { return }
+            if rk_all_open(s) { rk_fold_all(mut s) } else { rk_expand_all(mut s) }
+        }
+        .ExpandAll => { if s.reader.open && s.reader.messages.len() > 1 { rk_expand_all(mut s) } }
+        .FoldAll => { if s.reader.open && s.reader.messages.len() > 1 { rk_fold_all(mut s) } }
+        .ToggleQuote => {
+            if !s.reader.open { return }
+            if rk_target(s) is .Some(i) { red_quote(mut s, i) }
+        }
+        .CopySender => rk_copy_sender(mut s)
+        .TogglePlain { index } => rk_toggle_plain(mut s, index)
+        .TogglePlainAt => {
+            if rk_html_target(s) is .Some(i) { rk_toggle_plain(mut s, i) }
+        }
+        .PrintAll => {
+            if !print_offered() || s.draft.open { return }
+            if !s.reader.open {
+                s.say("Open a conversation to print it.", .Quiet, "", .Nothing, 4000)
+                return
+            }
+            if print_ready(s) {
+                s.print_all = true
+                s.print_next = true
+            }
+        }
+        .ToggleHeaders => {
+            if !s.reader.open || s.reader.messages.len() == 0 { return }
+            if s.reader.headers_open {
+                s.reader.headers_open = false
+            } else {
+                s.reader.headers_index = rk_target(s) ?? 0
+                s.reader.headers_open = true
+            }
+        }
+        .CloseHeaders => { s.reader.headers_open = false }
+        .FocusBcc => {
+            if !rcp_ready(s) { return }
+            s.draft.bcc_open = true
+            rcp_keys_to(mut s, fid_bcc())
+        }
+        .FocusSubject => {
+            if !rcp_ready(s) { return }
+            rcp_keys_to(mut s, fid_subject())
+        }
+        .FocusBody => {
+            if !rcp_ready(s) { return }
+            rcp_keys_to(mut s, fid_body())
+        }
+        .DraftFrom => {
+            if !rcp_ready(s) { return }
+            if from_choices(s) {
+                s.palette.naming = s.draft.account.clone()
+                red_palette(mut s, .FromDraft)
+            } else {
+                s.draft.fault = "Only one sender address is set up."
+            }
+        }
+        .DraftFollowOpen => {
+            if !s.draft.open || s.draft.locked() { return }
+            red_palette(mut s, .FollowDraft)
+        }
+        .DraftFollowSet { at_ms } => {
+            if !s.draft.open || s.draft.locked() { return }
+            if s.clock.now_ms == 0 || !follow_ahead(s.clock, at_ms) {
+                s.draft.fault = FOLLOW_SOON
+                return
+            }
+            s.draft.follow_ms = at_ms
+            s.say("Follow-up set for send", .Quiet, "", .Nothing, 2500)
+        }
+        .DraftFollowClear => {
+            if !s.draft.open { return }
+            s.draft.follow_ms = 0
+            s.say("Follow-up cleared", .Quiet, "", .Nothing, 2500)
+        }
+        .DraftDelete { index } => rk_delete_draft(mut s, index)
+    }
+}

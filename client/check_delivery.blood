@@ -1,0 +1,506 @@
+/// Delivery tests: one ordinary test message from an account the person signed in to send
+/// from, to an account of their own (or back to itself), and what the store can prove of it
+/// afterwards. The store's BeginSendCheck queues the message and its ConfirmSendCheck reads
+/// what the two providers' own copies say (libs/post/send_check.blood). The view and wire adapters:
+///   check_delivery_wire.blood   the three commands, and what their answers mean  `cd_command` …
+///   check_delivery_menu.blood   the command menu's three steps and a test's own menu  `cdm_*`
+///   check_delivery_words.blood  every sentence a test's standing is said in  `cd_words` … `cdw_*`
+///
+/// Only a window that keeps its own mailbox and takes its own sign-ins makes or checks a
+/// test (`cd_window`: never a service's window or the demo's), and only from an account this
+/// run's own sign-in may send from (`Outgoing.online_send`). A test is queued once, only
+/// after the person answered its question, and then waits in the outbox like any message:
+/// "Send this message…" there is the one way it leaves. Nothing here sends, releases, pulls
+/// or tries again by itself, and what is said of a test is what the store answered.
+namespace crypt
+
+/// Answers about tests kept, oldest first.
+pub const CHECK_RESULTS_MAX: u64 = 32
+
+/// What a row named is no longer so: said in the notice, and the step is shown again.
+const CD_NO_SENDER: str = "That account can't send a test from this window."
+const CD_NO_RECEIVER: str = "That account can't receive this test."
+pub const CD_CHANGED: str = "These accounts changed. Start the test again."
+/// A test its provider accepted: what proves its delivery next is the person's to do.
+const CD_SENT: str = "Test sent. Check for new mail, then check its delivery."
+const CD_CANCELED: str = "Test canceled. Nothing was sent."
+
+/// What the store's answer to ConfirmSendCheck means for a test.
+@derive(Copy, Eq)
+pub enum CheckVerdict {
+    /// ConfirmSendCheck is asked and not answered yet.
+    Asking
+    /// `SendCheck` with `sent`, `inbox` and `threads` all true: every part is proven.
+    Confirmed
+    /// Not proven yet. `Stale`: the message has not been accepted (`CheckResult.read` false).
+    /// Or a `SendCheck` with a part missing (`read` true; `sent`, `inbox`, `threads` say which).
+    Waiting
+    /// `Invalid` for a message its provider accepted: more than one stored message could be
+    /// its copy, or the receiving account no longer has the address it went to. No guess is made.
+    Ambiguous
+    /// `Invalid` for a message that was taken back or that its provider refused: there is
+    /// nothing to confirm.
+    Refused
+    /// The check itself could not be made (`CheckResult.fault`): nothing is known of the test.
+    Failed
+}
+
+/// The last answer about one test.
+@derive(Copy)
+pub struct CheckResult {
+    /// The test's outbox operation: what ConfirmSendCheck was asked with.
+    op: i64 = 0
+    verdict: CheckVerdict = CheckVerdict.Asking
+    /// The message's state when this was asked or answered. An answer speaks of the message
+    /// only while it still stands so (`cd_result`).
+    state: OutState = OutState.Other
+    /// The store answered `SendCheck`: `sent`, `inbox` and `threads` are its three parts.
+    read: bool = false
+    sent: bool = false
+    inbox: bool = false
+    threads: bool = false
+    /// Why the check could not be made (`Failed`).
+    fault: OutFault = OutFault.Unread
+}
+
+/// One request of the service about a test (`ReqKind.Check`). The command's JSON is written
+/// when it is sent (`cd_command`).
+@derive(Clone)
+pub enum CheckAsk {
+    /// `{"BeginSendCheck":{"from":…,"to":…,"reply":false}}`, answered `{"Submission":{…}}`:
+    /// a first message from account `from` to account `to`'s own address, held.
+    Begin { from: str, to: str }
+    /// `{"ConfirmSendCheck":<op>}`, answered `{"SendCheck":{"sent":…,"inbox":…,"threads":…}}`.
+    Confirm { op: i64 }
+    /// `{"DiscardHeldSend":<op>}`, answered `"Undone"`: the held test is taken back, and the
+    /// message the store wrote for it goes with it.
+    Discard { op: i64 }
+}
+
+/// Every step that queues a test (`Act.Check`). The command menu's rows send these, and a
+/// headless driver sends the same ones. A step names its accounts by id, never by a row's
+/// number: the directory can be read again between a row's drawing and its press. What is
+/// done with a test once it is in the outbox is the outbox's own (`OutAct.CheckTest`,
+/// `OutAct.CancelTest`, and its "Send this message…").
+@derive(Clone)
+pub enum CheckStep {
+    /// The command menu as the accounts a test can be sent from.
+    Open
+    /// The sending account is chosen: the menu as the accounts that can receive the test.
+    From { account: str }
+    /// The receiving account is chosen: the question, with what is queued and where it goes.
+    To { account: str }
+    /// The question's answer: queue the test from `from` to `to`, as the question showed them.
+    Queue { from: str, to: str }
+}
+
+/// The feature's part of the model (`Shell.check`).
+pub struct DeliveryCheck {
+    /// The accounts chosen so far, by id: the one that sends the test, the one that receives it.
+    from: str = ""
+    to: str = ""
+    /// The question for `from` and `to` was put up and not answered or left: only then is a
+    /// test queued.
+    sure: bool = false
+    /// BeginSendCheck is asked and not answered: no second one is taken until it is.
+    queueing: bool = false
+    /// The test whose hold's notice offers Undo: Undo and Z discard it. 0 when none.
+    held: i64 = 0
+    /// The last answer about each test asked about in this run, oldest first.
+    results: Vec<CheckResult> = []
+}
+
+/// Whether a mode of the command menu is one of a test's three steps.
+pub fn cd_owns(mode: PaletteMode) -> bool {
+    mode == PaletteMode.CheckFrom || mode == PaletteMode.CheckTo || mode == PaletteMode.CheckSure
+}
+
+/// Whether tests are this window's to make and to check: it keeps its own mailbox and takes
+/// its own sign-ins (`Setup.offered`), which a service's window and the demo's never do.
+pub fn cd_window(s: Shell) -> bool { s.setup.offered }
+
+/// Where account `id` stands in the directory, if it is there.
+pub fn cd_account(s: Shell, id: str) -> Option<u64> {
+    if id.len() > 0 {
+        for i in 0..s.dir.accounts.len() {
+            if s.dir.accounts[i].id == id { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// The address a test goes out from: the account's default among the addresses it is
+/// verified to send from, as the store takes it for a new message; "" when it has none.
+pub fn cd_sender(a: Account) -> str {
+    for sender in a.senders {
+        if sender.preferred { return sender.address.clone() }
+    }
+    if a.senders.len() > 0 { return a.senders[0].address.clone() }
+    ""
+}
+
+/// A provider's account (never local or sample mail) with an address of its own.
+fn cd_provided(a: Account) -> bool { (a.imap || a.google) && letter.mailbox_valid(a.address) }
+
+/// Whether a test can be sent from account `a` here: the window is one that makes tests,
+/// this run's own sign-in may send from the account, the account queues mail, and it has a
+/// verified address to send from.
+pub fn cd_may_send(s: Shell, a: Account) -> bool {
+    cd_window(s) && s.out.online_send.contains(a.id) && a.can_send && cd_provided(a) && cd_sender(a).len() > 0
+}
+
+/// Whether a test from account `sending` can go to account `a`: one of the person's own
+/// provider accounts, the sending one included. Two accounts that share an address are not
+/// two places a message can be told apart in, and the store refuses them.
+pub fn cd_may_receive(sending: Account, a: Account) -> bool {
+    cd_provided(a) && (a.id == sending.id || !a.address.eq_ignore_ascii_case(sending.address))
+}
+
+/// Whether account `id` may send a test here now.
+pub fn cd_sends(s: Shell, id: str) -> bool {
+    let .Some(i) = cd_account(s, id) else { return false }
+    cd_may_send(s, s.dir.accounts[i])
+}
+
+/// Whether a test from account `from` may go to account `to` now.
+pub fn cd_pair(s: Shell, from: str, to: str) -> bool {
+    let .Some(f) = cd_account(s, from) else { return false }
+    let .Some(t) = cd_account(s, to) else { return false }
+    cd_may_send(s, s.dir.accounts[f]) && cd_may_receive(s.dir.accounts[f], s.dir.accounts[t])
+}
+
+/// Lets a test the service answered into the outbox's own list (`OutItem.generated` off)
+/// where it is this window's to send and to check: a window that makes tests, and an account
+/// this run's own sign-in may send from. Anywhere else it stays what every message the
+/// service wrote itself is: never listed. `og_answer` calls this on what it reads.
+pub fn cd_admit(s: Shell, mut it: OutItem) {
+    if it.check_to.len() > 0 && cd_window(s) && s.out.online_send.contains(it.account) { it.generated = false }
+}
+
+pub fn cd_admit_all(s: Shell, mut items: Vec<OutItem>) {
+    for it in mut items { cd_admit(s, mut it) }
+}
+
+/// Whether a message that has left the outbox still stands in its list (`out_listed`): a
+/// test its provider accepted, for as long as a refused message is kept, so its delivery can
+/// be checked from there. A test that was taken back is not listed.
+pub fn cd_kept(it: OutItem, now_ms: u64) -> bool {
+    it.check_to.len() > 0 && it.state_name == "accepted"
+        && (it.due_ms <= 0 || it.due_ms >= txt_clamp_now_ms(now_ms) - OUT_REFUSED_MS)
+}
+
+/// Where test `id` stands in the outbox, when it is one this window lists.
+pub fn cd_test(s: Shell, id: i64) -> Option<u64> {
+    let .Some(i) = s.out.at(id) else { return .None }
+    if s.out.items[i].check_to.len() == 0 || !out_listed(s.out.items[i], s.clock.now_ms) { return .None }
+    .Some(i)
+}
+
+/// The last answer about test `it`, while it still speaks of the message as it stands: one
+/// made before the message's state changed says nothing of it now.
+pub fn cd_result(s: Shell, it: OutItem) -> Option<CheckResult> {
+    for r in s.check.results {
+        if r.op == it.id && r.state == it.state { return .Some(r) }
+    }
+    .None
+}
+
+/// Whether the menu on screen is test `op`'s own: its banner then says how it stands.
+fn cd_showing(s: Shell, op: i64) -> bool {
+    s.palette.open && s.palette.mode == PaletteMode.OutboxItem && s.out.pick == op
+}
+
+/// Keeps `r` as the last answer about its test.
+fn DeliveryCheck.note(mut c: DeliveryCheck, r: CheckResult) {
+    for i in 0..c.results.len() {
+        if c.results[i].op == r.op {
+            c.results[i] = r
+            return
+        }
+    }
+    if c.results.len() >= CHECK_RESULTS_MAX { let _ = c.results.remove(0) ?? CheckResult {} }
+    c.results.push(r)
+}
+
+fn DeliveryCheck.forget(mut c: DeliveryCheck, op: i64) {
+    for i in 0..c.results.len() {
+        if c.results[i].op == op {
+            let _ = c.results.remove(i) ?? CheckResult {}
+            return
+        }
+    }
+}
+
+/// What a row named is no longer so. Nothing is asked of the service for it: the notice
+/// says so, and the menu comes back on `mode` as things stand now.
+fn cd_stale(mut s: Shell, mode: PaletteMode, words: str) {
+    s.say(words, .Quiet, "", .Nothing, 5000)
+    red_palette(mut s, mode)
+}
+
+/// "Test delivery…": the menu as the accounts a test can be sent from. Over a message being
+/// written nothing opens, as for every command that is an account's.
+fn cd_open(mut s: Shell) {
+    if !cd_window(s) || s.draft.open { return }
+    s.prefs_open = false
+    s.check.from = ""
+    s.check.to = ""
+    s.check.sure = false
+    red_palette(mut s, PaletteMode.CheckFrom)
+}
+
+fn cd_from(mut s: Shell, account: str) {
+    if !cd_window(s) || s.draft.open { return }
+    s.check.to = ""
+    s.check.sure = false
+    if !cd_sends(s, account) {
+        s.check.from = ""
+        cd_stale(mut s, PaletteMode.CheckFrom, CD_NO_SENDER)
+        return
+    }
+    s.check.from = account.clone()
+    red_palette(mut s, PaletteMode.CheckTo)
+}
+
+fn cd_to(mut s: Shell, account: str) {
+    if !cd_window(s) || s.draft.open { return }
+    s.check.sure = false
+    let sending = s.check.from.clone()
+    if !cd_sends(s, sending) {
+        cd_stale(mut s, PaletteMode.CheckFrom, CD_NO_SENDER)
+        return
+    }
+    if !cd_pair(s, sending, account) {
+        cd_stale(mut s, PaletteMode.CheckTo, CD_NO_RECEIVER)
+        return
+    }
+    s.check.to = account.clone()
+    s.check.sure = true
+    red_palette(mut s, PaletteMode.CheckSure)
+}
+
+/// The question's answer. A test is queued only for the pair the question showed, while
+/// that pair is still one a test can be made of, and one test at a time. It is asked exactly
+/// once: `wire_failed` asks again only below two tries, so nothing is queued twice by itself.
+fn cd_queue(mut s: Shell, from: str, to: str) {
+    if !cd_window(s) || s.draft.open { return }
+    if !s.check.sure || from != s.check.from || to != s.check.to { return }
+    s.check.sure = false
+    if s.check.queueing {
+        s.say("Crypt is still queueing a test.", .Quiet, "", .Nothing, 4000)
+        return
+    }
+    if !cd_pair(s, from, to) {
+        cd_stale(mut s, PaletteMode.CheckFrom, CD_CHANGED)
+        return
+    }
+    s.check.queueing = true
+    let ask = CheckAsk.Begin { from: from.clone(), to: to.clone() }
+    s.net.queue.push(Req { kind: ReqKind.Check { ask }, epoch: 0, tries: 2 })
+}
+
+/// One menu back (Backspace in the menu's empty field): the question to who receives the
+/// test, that to who sends it, that to the commands. The question is no longer up.
+pub fn cd_back(mut s: Shell) {
+    let mode = s.palette.mode
+    s.check.sure = false
+    if mode == PaletteMode.CheckSure { red_palette(mut s, PaletteMode.CheckTo) }
+    else if mode == PaletteMode.CheckTo { red_palette(mut s, PaletteMode.CheckFrom) }
+    else { red_palette(mut s, PaletteMode.Commands) }
+}
+
+/// "Check delivery" (`OutAct.CheckTest`): what the store can prove of test `id`, asked by
+/// the test's own operation id, one ask at a time. The store reads only the mail it holds:
+/// nothing is asked of a provider, sent or fetched. The test's own menu comes back up to say
+/// the answer.
+pub fn cd_confirm(mut s: Shell, id: i64) {
+    if !cd_window(s) { return }
+    let .Some(i) = cd_test(s, id) else {
+        og_gone(mut s)
+        return
+    }
+    if s.out.items[i].busy {
+        s.say("Crypt is still working on that message.", .Quiet, "", .Nothing, 4000)
+        return
+    }
+    // Proven once is proven: the store never takes it back, and it is not asked again.
+    if !s.out.items[i].confirmed {
+        let state = s.out.items[i].state
+        s.out.items[i].busy = true
+        s.check.note(CheckResult { op: id, state })
+        request(mut s, ReqKind.Check { ask: CheckAsk.Confirm { op: id } })
+    }
+    og_menu(mut s, PaletteMode.OutboxItem, id)
+}
+
+/// Asks once for held test `op` to be discarded.
+fn cd_discard(mut s: Shell, op: i64) {
+    if s.out.at(op) is .Some(i) { s.out.items[i].busy = true }
+    s.net.queue.push(Req { kind: ReqKind.Check { ask: CheckAsk.Discard { op } }, epoch: 0, tries: 2 })
+}
+
+/// "Cancel test" (`OutAct.CancelTest`): the held test is taken back. Nothing is sent, and
+/// the message the store wrote for it goes with it: nobody wrote it, so it is no draft to keep.
+pub fn cd_cancel(mut s: Shell, id: i64) {
+    if !cd_window(s) { return }
+    let .Some(i) = cd_test(s, id) else {
+        og_gone(mut s)
+        return
+    }
+    if s.out.items[i].busy {
+        s.say("Crypt is still working on that message.", .Quiet, "", .Nothing, 4000)
+        return
+    }
+    if !og_may(s.out.items[i], s.clock.now_ms, OutDo.Cancel) {
+        og_late(mut s, id, "It can't be taken back anymore.")
+        return
+    }
+    cd_discard(mut s, id)
+}
+
+/// The hold's Undo (the notice's button, or Z) for a test (`red_undo_send`): the test is
+/// discarded, never opened to be changed, since nobody wrote it. True when `op` is a test:
+/// the one just queued here, or one the outbox lists (held again after "Send again…"). One
+/// already on its way back is not asked for twice.
+pub fn cd_undo(mut s: Shell, op: i64) -> bool {
+    if op == 0 { return false }
+    let listed = if s.out.at(op) is .Some(i) { !s.out.items[i].generated && s.out.items[i].check_to.len() > 0 } else { false }
+    if !listed && op != s.check.held { return false }
+    let busy = if s.out.at(op) is .Some(i) { s.out.items[i].busy } else { false }
+    if !busy { cd_discard(mut s, op) }
+    true
+}
+
+/// The hold's Undo no longer reaches test `op`.
+fn cd_disarm(mut s: Shell, op: i64) {
+    if s.check.held == op { s.check.held = 0 }
+    if s.out.undo_id == op { s.out.undo_id = 0 }
+    if s.net.held_send == op {
+        s.net.held_send = 0
+        s.net.held_draft = ""
+        if s.notice.does == NoticeDo.UndoSend { s.notice.on = false }
+    }
+}
+
+/// A test just queued, said as the ordinary Send says a held message and with the same
+/// Undo, for as long as its hold: Undo and Z take it back until then. One that is not in a
+/// hold (a clock that disagrees with the service's) is said as it stands, with the way to it.
+fn cd_queued(mut s: Shell, it: OutItem) {
+    if it.state != OutState.Held {
+        s.say("Test queued. It's in the Outbox.", .Quiet, "Outbox", .Outbox, 6000)
+        return
+    }
+    let now = txt_clamp_now_ms(s.clock.now_ms)
+    let left: u64 = if it.due_ms > now { (it.due_ms - now).to_u64() } else { 0 }
+    og_offer_undo(mut s, it.id, it.draft, left + OUT_FOLLOW_MS)
+    s.check.held = it.id
+    s.say(cd_queued_words(it), .Quiet, "Undo", .UndoSend, std.num.min<u64>(15000, std.num.max<u64>(3000, left)))
+}
+
+/// What the service answered about a test it was asked to send (`og_told`): once its
+/// provider accepted it, the notice says what proves its delivery next. Any other standing
+/// is said as every message's is. True when it was said here.
+pub fn cd_told(mut s: Shell, it: OutItem) -> bool {
+    if it.generated || it.check_to.len() == 0 || it.state_name != "accepted" { return false }
+    s.say(CD_SENT, .Quiet, "Outbox", .Outbox, 8000)
+    true
+}
+
+/// A check answered or refused: the test's own menu says it while it is up; anywhere else
+/// the notice does, with the way to the outbox.
+fn cd_judged(mut s: Shell, r: CheckResult) {
+    s.check.note(r)
+    let .Some(i) = s.out.at(r.op) else {
+        s.check.forget(r.op)
+        return
+    }
+    if r.verdict == CheckVerdict.Confirmed { s.out.items[i].confirmed = true }
+    if cd_showing(s, r.op) { return }
+    let words = cd_status_full(s, s.out.items[i])
+    let mood = cd_mood(s, s.out.items[i])
+    s.say(words, mood, "Outbox", .Outbox, 8000)
+}
+
+/// Every `CheckStep` (`reduce`).
+pub fn cd_reduce(mut s: Shell, step: CheckStep) {
+    match step {
+        .Open => cd_open(mut s)
+        .From { account } => cd_from(mut s, account)
+        .To { account } => cd_to(mut s, account)
+        .Queue { from, to } => cd_queue(mut s, from, to)
+    }
+}
+
+/// The answer to an ask (`wire_answer`). False when it is not the answer the ask has: the
+/// request then fails as one the service refused (`cd_failed`), and nothing is claimed.
+pub fn cd_answer(mut s: Shell, ask: CheckAsk, tag: str, data: std.json.Value) -> bool {
+    match ask {
+        .Begin { from, to } => {
+            let .Some(it) = cd_begun(tag, data, from, to) else { return false }
+            let now = s.clock.now_ms
+            s.check.queueing = false
+            cd_admit(s, mut it)
+            cd_queued(mut s, it)
+            s.out.put(move it, now)
+        }
+        .Confirm { op } => {
+            let .Some(r) = cd_checked(op, tag, data) else { return false }
+            s.out.settle(op)
+            // The store answers only for a message its provider accepted: one that still
+            // reads otherwise here is read again.
+            if s.out.at(op) is .Some(i) && s.out.items[i].state != OutState.Gone { og_ask(mut s, OutAsk.Read { op }) }
+            cd_judged(mut s, r)
+        }
+        .Discard { op } => {
+            if tag != "Undone" { return false }
+            s.out.forget(op)
+            s.check.forget(op)
+            cd_disarm(mut s, op)
+            s.say(CD_CANCELED, .Quiet, "", .Nothing, 5000)
+        }
+    }
+    og_show(mut s)
+    true
+}
+
+/// An ask the service refused, or answered with something else (`err` is then `Null`). The
+/// refusal is said as it is, and nothing is asked a second time: a test whose state was not
+/// what this window thought is read again, and one whose queueing is in doubt is looked for
+/// in its account's outbox.
+pub fn cd_failed(mut s: Shell, ask: CheckAsk, err: std.json.Value) {
+    let why = out_refusal(err)
+    let closed = why.kind == OutFault.Closed
+    match ask {
+        .Begin { from, .. } => {
+            s.check.queueing = false
+            let unsure = closed || why.kind == OutFault.Unread
+            let waiting = why.kind == OutFault.Provider && why.reason == "pendingMailActions"
+            let words = cd_begin_refused(why)
+            if unsure || waiting { s.say(words, if waiting { Mood.Warn } else { Mood.Bad }, "Outbox", .Outbox, 8000) }
+            else { s.say(words, .Bad, "", .Nothing, 8000) }
+            // The service may hold the test already (an answer lost or unreadable): its
+            // outbox says which, now or, when the service stopped, the next time it is read.
+            if unsure && !closed { og_ask(mut s, OutAsk.List { account: from.clone() }) }
+        }
+        .Confirm { op } => {
+            s.out.settle(op)
+            let state = if s.out.at(op) is .Some(i) { s.out.items[i].state } else { OutState.Other }
+            let name = if s.out.at(op) is .Some(i) { s.out.items[i].state_name.clone() } else { "" }
+            let r = cd_unchecked(op, state, name, err)
+            // Refused for a message this window still lists as waiting: it was taken back or
+            // changed elsewhere, and is read again.
+            if r.verdict == CheckVerdict.Refused && state != OutState.Rejected { og_ask(mut s, OutAsk.Read { op }) }
+            cd_judged(mut s, r)
+        }
+        .Discard { op } => {
+            s.out.settle(op)
+            // Too late to take back: Z goes on to what was done before it.
+            if why.kind == OutFault.Stale || why.kind == OutFault.Invalid { cd_disarm(mut s, op) }
+            if !closed { og_ask(mut s, OutAsk.Read { op }) }
+            s.say(cd_discard_refused(why), .Bad, "Outbox", .Outbox, 8000)
+        }
+    }
+    // A test's own words stand: the service's stopping is not said over them.
+    if closed { wire_down(mut s, false, true) }
+    og_show(mut s)
+}

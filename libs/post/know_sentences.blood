@@ -1,0 +1,228 @@
+/// Know's rules for quoted mail, sentence boundaries and requests in a message.
+namespace post
+
+/// The byte offset of the next newline, or the end of the text.
+priv fn kt_line_end(text: str, start: u64) -> u64 {
+    let end: u64 = start
+    while end < text.len() && text.byte(end) != '\n' { end += 1 }
+    end
+}
+
+/// Whether any of the four lines following a "From: " line gives a date or time.
+priv fn kt_header_ahead(text: str, end: u64) -> bool {
+    let i: u64 = end
+    let count: u64 = 0
+    while i < text.len() && count < 4 {
+        let start: u64 = i + 1
+        i = kt_line_end(text, start)
+        let span: kt_Span = kt_trim(text, start, i)
+        let t: str = text[span.start..span.end]
+        if t.starts_with("Sent: ") || t.starts_with("Date: ") { return true }
+        count += 1
+    }
+    false
+}
+
+/// A message's own words: its lines without the quoted mail below them.
+pub fn kt_own_text(text: str) -> str {
+    let out: str = ""
+    let kept: bool = false
+    let prev_blank: bool = true
+    let prev_on: bool = false
+    // End of the last non-whitespace character in the output, now and before the last line.
+    let solid: u64 = 0
+    let before: u64 = 0
+    let start: u64 = 0
+    while start <= text.len() {
+        let end: u64 = kt_line_end(text, start)
+        let span: kt_Span = kt_trim(text, start, end)
+        let t: str = text[span.start..span.end]
+        let starts_on: bool = t.starts_with("On ")
+        if !t.starts_with(">") {
+            if t == "--" || t.starts_with("-----Original Message-----") || (starts_on && t.ends_with("wrote:")) { break }
+            if t.starts_with("From: ") && prev_blank && kt_header_ahead(text, end) { break }
+            if prev_on && t.ends_with("wrote:") {
+                // A preceding "On " line was necessarily kept. Drop both halves of the quote header.
+                solid = before
+                break
+            }
+            before = solid
+            if kept { out.push("\n") }
+            if t.len() > 0 { solid = out.len() + (span.end - start) }
+            out.push(text[start..end])
+            kept = true
+        }
+        // The previous line for both header rules is the raw one, even when skipped.
+        prev_blank = t.len() == 0
+        prev_on = starts_on
+        if end == text.len() { break }
+        start = end + 1
+    }
+    if solid == out.len() { return out }
+    out[0..solid].clone()
+}
+
+/// Keep the nonempty part of a sentence after trimming both ends.
+priv fn kt_push_trimmed(text: str, start: u64, end: u64, mut out: Vec<kt_Span>) {
+    let span: kt_Span = kt_trim(text, start, end)
+    if span.end > span.start { out.push(span) }
+}
+
+/// Whether the line starting at `at` is blank or starts a bulleted or numbered list item.
+priv fn kt_paragraph_break(text: str, at: u64) -> bool {
+    let i: u64 = at
+    while i < text.len() {
+        let d: std.text.Decoded = std.text.decode_char(text, i)
+        if d.c == '\n' { return true }
+        if !std.text.is_whitespace(d.c) { break }
+        i += d.len
+    }
+    if i == text.len() { return true }
+    let marker: std.text.Decoded = std.text.decode_char(text, i)
+    if marker.c == '-' || marker.c == '*' || marker.c == 0x2022 {
+        i += marker.len
+    } else if std.text.is_ascii_digit(text.byte(i)) {
+        while i < text.len() && std.text.is_ascii_digit(text.byte(i)) { i += 1 }
+        if i == text.len() || (text.byte(i) != '.' && text.byte(i) != ')') { return false }
+        i += 1
+    } else {
+        return false
+    }
+    i < text.len() && text.byte(i) == ' '
+}
+
+/// A dot in a number, list marker, abbreviation or initial ends no sentence.
+priv fn kt_abbrev(text: str, dot: u64) -> bool {
+    let next: u64 = dot + 1
+    if dot > 0 && next < text.len() && std.text.is_ascii_digit(text.byte(dot - 1)) && std.text.is_ascii_digit(text.byte(next)) {
+        return true
+    }
+    let start: u64 = dot
+    let letters: u64 = 0
+    let digits: bool = true
+    while start > 0 {
+        let prev: u64 = std.text.char_start_before(text, start)
+        let c: std.text.Char = std.text.decode_char(text, prev).c
+        if !kt_wordy(c) { break }
+        let low: u32 = std.text.lower_char(c)
+        if low < '0' || low > '9' { digits = false }
+        start = prev
+        letters += 1
+    }
+    // An empty word passes the digits check too: ". " can start a line.
+    if digits && next < text.len() && text.byte(next) == ' ' {
+        let k: u64 = start
+        while k > 0 && (text.byte(k - 1) == ' ' || text.byte(k - 1) == '\t') { k -= 1 }
+        if k == 0 || text.byte(k - 1) == '\n' { return true }
+    }
+    if letters == 0 || letters > 3 { return false }
+    let word: str = ""
+    let at: u64 = start
+    while at < dot {
+        let d: std.text.Decoded = std.text.decode_char(text, at)
+        word.push_char(std.text.lower_char(d.c))
+        at += d.len
+    }
+    if letters == 1 {
+        // The preceding dot must itself have a character before it, as in "e.g.".
+        return kt_capital(text, start) || (start >= 2 && text.byte(start - 1) == '.' && (word == "e" || word == "i" || word == "g"))
+    }
+    word == "mr" || word == "mrs" || word == "dr" || word == "st"
+}
+
+/// The end after any closing quotes and brackets, only at whitespace or the end of the text.
+priv fn kt_after_closers(text: str, at: u64) -> Option<u64> {
+    let i: u64 = at
+    while i < text.len() {
+        let d: std.text.Decoded = std.text.decode_char(text, i)
+        if std.text.is_whitespace(d.c) { return .Some(i) }
+        let c: u32 = d.c
+        match c {
+            '"' | 0x27 | 0x201D | 0x2019 | ')' | ']' => { i += d.len }
+            _ => return .None
+        }
+    }
+    .Some(i)
+}
+
+/// The sentences of a text as byte ranges, in order, each trimmed.
+pub fn kt_sentences(text: str) -> Vec<kt_Span> {
+    let out: Vec<kt_Span> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    // Each delimiter is ASCII, so both its offset and the one after it are UTF-8 boundaries.
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b == '\n' && kt_paragraph_break(text, i + 1) {
+            kt_push_trimmed(text, start, i, mut out)
+            start = i
+        } else if b == '!' || b == '?' || (b == '.' && !kt_abbrev(text, i)) {
+            if kt_after_closers(text, i + 1) is .Some(end) {
+                kt_push_trimmed(text, start, end, mut out)
+                start = end
+                i = end
+                continue
+            }
+        }
+        i += 1
+    }
+    kt_push_trimmed(text, start, text.len(), mut out)
+    out
+}
+
+/// Requests that need no question mark, in whole words.
+priv const KT_ASK_PHRASES: [str; 19] = [
+    "can you", "could you", "would you", "will you", "can we", "shall we", "should we", "do you",
+    "are you", "please", "let me know", "lmk", "any update", "any news", "what do you think",
+    "send me", "let us know", "get back to me", "your thoughts"
+]
+
+/// First words of short goodbyes and thanks.
+priv const KT_SIGN_OFFS: [str; 13] = [
+    "thanks", "thank", "cheers", "love", "best", "regards", "kind", "warm", "take", "talk", "later", "bye", "xx"
+]
+
+/// Whether the sentence has at most three words and opens with a sign-off.
+priv fn kt_sign_off(words: Vec<kt_Word>) -> bool {
+    words.len() > 0 && words.len() <= 3 && kt_one_of(KT_SIGN_OFFS, words[0].text)
+}
+
+/// Match a phrase's space-separated words against consecutive words starting at `at`.
+priv fn kt_ask_phrase_at(words: Vec<kt_Word>, at: u64, phrase: str) -> bool {
+    let i: u64 = at
+    let start: u64 = 0
+    while i < words.len() {
+        let end: u64 = start
+        while end < phrase.len() && phrase.byte(end) != ' ' { end += 1 }
+        if words[i].text != phrase[start..end] { return false }
+        if end == phrase.len() { return true }
+        start = end + 1
+        i += 1
+    }
+    false
+}
+
+/// A question mark takes precedence over a sign-off; otherwise look for a request in the words.
+priv fn kt_asks_sentence(s: str) -> bool {
+    let span: kt_Span = kt_trim(s, 0, s.len())
+    let t: str = s[span.start..span.end]
+    if t.len() == 0 { return false }
+    if t.ends_with("?") { return true }
+    let words: Vec<kt_Word> = kt_words_of(t)
+    if kt_sign_off(words) { return false }
+    for phrase in KT_ASK_PHRASES {
+        for i in 0..words.len() {
+            if kt_ask_phrase_at(words, i, phrase) { return true }
+        }
+    }
+    false
+}
+
+/// Whether a message's own text asks something of its reader.
+pub fn kt_asks(text: str) -> bool {
+    let own: str = kt_own_text(text)
+    for span in kt_sentences(own) {
+        if kt_asks_sentence(own[span.start..span.end]) { return true }
+    }
+    false
+}

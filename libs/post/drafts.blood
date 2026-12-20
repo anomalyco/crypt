@@ -1,0 +1,791 @@
+/// A local draft owns its fields and copies of its files. Its revision moves independently
+/// of the mail revision, even when it is a reply to a message in the store.
+namespace post
+
+pub struct dr_Fields {
+    recipients: Vec<str> = []
+    cc: Vec<str> = []
+    bcc: Vec<str> = []
+    receipt: bool = false
+    subject: str = ""
+    body: str = ""
+}
+
+pub struct dr_Composition {
+    id: str
+    account: str
+    mode: str
+    sender: Option<str>
+    fields: dr_Fields
+    rev: i64 = 1
+    quoted: str = ""
+    thread: Option<str> = .None
+    parent: Option<str> = .None
+    refs: Vec<str> = []
+}
+
+priv fn dr_fields(args: std.json.Value) -> dr_Fields fails { Fault } {
+    let f: std.json.Value = field(args, "fields")
+    dr_Fields {
+        recipients: want_texts(f, "to")?,
+        cc: want_texts(f, "cc")?,
+        bcc: want_texts(f, "bcc")?,
+        receipt: flag(f, "request_read_receipt")?,
+        subject: want_text(f, "subject")?,
+        body: want_text(f, "body")?,
+    }
+}
+
+priv fn dr_mode(args: std.json.Value) -> str fails { Fault } {
+    let mode: str = want_text(args, "mode")?
+    if mode != "New" && mode != "Reply" && mode != "ReplyAll" && mode != "Forward" { fail invalid() }
+    mode
+}
+
+/// The metadata is the same in Attached, in a draft and in the frozen outbox copy. Never
+/// materialise the blobs just to list them.
+priv fn dr_file(st: sqlite.Stmt, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let digest: str = st.text(4)?
+    out.obj()
+    out.field_text("id", st.text(0)?)
+    out.field_text("name", st.text(1)?)
+    out.field_text("mime", st.text(2)?)
+    out.field_int("size", st.int(3)?)
+    out.field_text("blob", digest)
+    out.field_text("sha256", digest)
+    out.field_int("taken_ms", st.int(5)?)
+    out.field_text("state", "Ready")
+    out.key("source")
+    if st.is_null(6)? {
+        out.null()
+    } else {
+        out.list()
+        out.text(st.text(6)?)
+        out.text(st.text(7)?)
+        out.end_list()
+    }
+    out.end_obj()
+}
+
+priv const dr_FILE_COLUMNS: str = "SELECT id, name, mime, size, sha256, taken_ms, source_message, source_part FROM draft_files WHERE draft = ?1"
+
+/// `live`: the draft says where its account's copy stands (draft_remote_status.blood). A
+/// send freezes the draft without that, as it always has.
+priv fn dr_write(mut db: sqlite.Db, id: str, live: bool, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let st = db.prepare("SELECT quote, sender, account, revision, mode, recipients, cc, bcc, receipt, subject, body, thread, parent, refs FROM drafts WHERE id = ?1")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, id)?
+    if !st.step()? { fail invalid() }
+    out.obj()
+    dj_server(mut db, id, live, mut out)?
+    out.field_text("quote", st.text(0)?)
+    if st.is_null(1)? { out.field_null("from") } else { out.field_text("from", st.text(1)?) }
+    out.field_text("id", id)
+    out.field_text("account", st.text(2)?)
+    out.field_int("revision", st.int(3)?)
+    out.field_text("mode", st.text(4)?)
+    out.key("fields")
+    out.obj()
+    out.field_raw("to", st.text(5)?)
+    out.field_raw("cc", st.text(6)?)
+    out.field_raw("bcc", st.text(7)?)
+    if st.int(8)? != 0 { out.field_bool("request_read_receipt", true) }
+    out.field_text("subject", st.text(9)?)
+    out.field_text("body", st.text(10)?)
+    out.end_obj()
+    if st.is_null(11)? { out.field_null("thread") } else { out.field_text("thread", st.text(11)?) }
+    if st.is_null(12)? { out.field_null("parent_id") } else { out.field_text("parent_id", st.text(12)?) }
+    out.field_raw("refs", st.text(13)?)
+    out.key("attachments")
+    out.list()
+    let files = db.prepare("${dr_FILE_COLUMNS} ORDER BY ordinal, id")?
+    defer { let _ = try files.close() }
+    files.bind_text(1, id)?
+    while files.step()? { dr_file(files, mut out)? }
+    out.end_list()
+    out.end_obj()
+}
+
+pub fn dr_answer(mut db: sqlite.Db, id: str, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    out.obj()
+    out.key("Draft")
+    dr_write(mut db, id, true, mut out)?
+    out.end_obj()
+}
+
+/// An edit always targets the current open revision. A missing draft and one that has
+/// since been discarded or frozen are different faults.
+priv fn dr_open_rev(mut db: sqlite.Db, id: str) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let st = db.prepare("SELECT state, revision FROM drafts WHERE id = ?1")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, id)?
+    if !st.step()? { fail invalid() }
+    if st.text(0)? != "open" { fail stale() }
+    st.int(1)?
+}
+
+/// File operations from older clients do not carry a revision. A window
+/// editing a specific revision must not adopt a concurrent edit by attaching
+/// a file and then saving its own text over the other window's.
+priv fn dr_file_revision(mut db: sqlite.Db, draft: str, expected: Option<i64>)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let current = dr_open_rev(mut db, draft)?
+    if expected is .Some(revision) && revision != current { fail stale() }
+}
+
+priv fn dr_check_rev(mut db: sqlite.Db, id: str, args: std.json.Value) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let expected: i64 = want_int(args, "revision")?
+    if dr_open_rev(mut db, id)? != expected { fail stale() }
+}
+
+/// A client can supply a complete draft with its own revision. On replacement its identity,
+/// parent, file order and lifecycle belong to the existing row.
+pub fn dr_store(mut db: sqlite.Db, d: dr_Composition, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "INSERT INTO drafts (id, account, revision, mode, sender, recipients, cc, bcc, receipt, subject, body, quote, thread, parent, refs, saved_ms)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+        ON CONFLICT (id) DO UPDATE SET revision = excluded.revision, mode = excluded.mode, sender = excluded.sender,
+            recipients = excluded.recipients, cc = excluded.cc, bcc = excluded.bcc, receipt = excluded.receipt,
+            subject = excluded.subject, body = excluded.body, quote = excluded.quote, saved_ms = excluded.saved_ms
+        WHERE excluded.revision >= drafts.revision",
+        [.Text(d.id.clone()), .Text(d.account.clone()), .Int(d.rev), .Text(d.mode.clone()), text_or_null(d.sender),
+         .Text(texts_json(d.fields.recipients)), .Text(texts_json(d.fields.cc)), .Text(texts_json(d.fields.bcc)),
+         .Bool(d.fields.receipt), .Text(d.fields.subject.clone()), .Text(d.fields.body.clone()), .Text(d.quoted.clone()),
+         text_or_null(d.thread), text_or_null(d.parent), .Text(texts_json(d.refs)), .UInt(now_ms)])?
+}
+
+priv fn dr_subject(subject: str, forward: bool) -> str {
+    let folded: str = lower(subject)
+    if forward {
+        if folded.starts_with("fwd:") || folded.starts_with("fw:") { return subject.clone() }
+        return "Fwd: ${subject}"
+    }
+    if folded.starts_with("re:") { return subject.clone() }
+    "Re: ${subject}"
+}
+
+priv fn dr_is_own(address: str, own: Vec<str>, aliases: Vec<str>) -> bool {
+    if address.len() == 0 { return false }
+    own.contains(address) || sender_alias_any(aliases, address)
+}
+
+/// Reply-all walks From, To, Cc in order. Only the first occurrence of each address
+/// survives; the account's own address never becomes a recipient.
+priv fn dr_include(p: Person, own: Vec<str>, aliases: Vec<str>, mut seen: Vec<str>, mut dest: Vec<str>) {
+    if p.address.len() > 0 {
+        if dr_is_own(p.address, own, aliases) || seen.contains(p.address) { return }
+        seen.push(p.address.clone())
+    }
+    dest.push(p.line())
+}
+
+/// Prefer the verified or alias-matched address that first received the message. A catch-all's
+/// final Delivered-To must not obscure an explicitly addressed alias.
+priv fn dr_arrived(own: Vec<str>, aliases: Vec<str>, primary: str, delivery: Vec<str>, recipients: str, cc: str) -> Option<str> {
+    for a in delivery {
+        if a != primary && dr_is_own(a, own, aliases) { return .Some(lower(a)) }
+    }
+    let named = people_of("${recipients}, ${cc}")
+    if delivery.contains(primary) && own.contains(primary) {
+        for p in named { if p.address == primary { return .Some(primary.clone()) } }
+    }
+    for p in named { if dr_is_own(p.address, own, aliases) { return .Some(lower(p.address)) } }
+    for a in delivery { if dr_is_own(a, own, aliases) { return .Some(lower(a)) } }
+    .None
+}
+
+/// Reply-To replaces the author, except for our own outgoing mail. Delivery
+/// addresses count for removing ourselves, never as authority to send.
+priv fn dr_recipients(mut f: dr_Fields, mode: str, own: Vec<str>, aliases: Vec<str>, sender: Person, mine: bool,
+                      recipients: str, cc: str, facts: detail_Facts) {
+    let skip = own.clone()
+    for a in facts.delivery { if !skip.contains(a) { skip.push(a.clone()) } }
+    let seen: Vec<str> = []
+    if mine || dr_is_own(sender.address, skip, aliases) {
+        let first: Option<Person> = .None
+        for p in people_of(recipients) {
+            if first is .None && p.address != "" { first = .Some(p.clone()) }
+            dr_include(p, skip, aliases, mut seen, mut f.recipients)
+        }
+        if f.recipients.len() == 0 {
+            // A note to self, or one of our addresses writing to another.
+            if first is .Some(p) && p.address == sender.address { f.recipients.push(p.line()) }
+            else { f.recipients.push(sender.line()) }
+        }
+    } else if facts.reply_to.len() == 0 {
+        dr_include(sender, skip, aliases, mut seen, mut f.recipients)
+    } else {
+        for target in facts.reply_to {
+            for p in people_of(target) {
+                if p.address == sender.address { dr_include(sender, skip, aliases, mut seen, mut f.recipients) }
+                else { dr_include(p, skip, aliases, mut seen, mut f.recipients) }
+            }
+        }
+    }
+    if mode == "ReplyAll" {
+        for p in people_of(recipients) { dr_include(p, skip, aliases, mut seen, mut f.recipients) }
+        for p in people_of(cc) { dr_include(p, skip, aliases, mut seen, mut f.cc) }
+    }
+}
+
+/// Keep the root of a long conversation and the most recent links to the parent.
+priv fn dr_refs(json: str, mid: str) -> Vec<str> {
+    if mid == "" { return [] }
+    let refs: Vec<str> = []
+    for value in json_texts(json) {
+        if value != "" && value != mid && !refs.contains(value) { refs.push(value.clone()) }
+    }
+    refs.push(mid.clone())
+    if refs.len() <= 32 { return refs }
+    let kept: Vec<str> = [refs[0].clone()]
+    let start: u64 = refs.len() - 31
+    for i in start..refs.len() { kept.push(refs[i].clone()) }
+    kept
+}
+
+/// Reply information is resolved in the account that owns the draft, never by message
+/// id alone. The quote stays separate from the person's authored text.
+priv fn dr_origin(mut db: sqlite.Db, mut d: dr_Composition, parent: str, own: Vec<str>) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let st = db.prepare("SELECT sender, address, recipients, cc, subject,
+            coalesce(strftime('%Y-%m-%d %H:%M', date / 1000, 'unixepoch', 'localtime'), ''),
+            text, mid, thread, from_me, refs, rid FROM messages WHERE account = ?1 AND id = ?2")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Text(d.account.clone()), .Text(parent.clone())])?
+    if !st.step()? { fail invalid() }
+    let sender: Person = Person { name: st.text(0)?, address: st.text(1)? }
+    let recipients: str = st.text(2)?
+    let subject: str = st.text(4)?
+    let date: str = st.text(5)?
+    let text: str = st.text(6)?
+    let mid: str = st.text(7)?
+    d.thread = .Some(st.text(8)?)
+    d.parent = .Some(parent.clone())
+    d.refs = dr_refs(st.text(10)?, mid)
+    let page = detail_page(mut db)?
+    let facts = detail_message_facts(mut db, page, st.int(11)?)? ?? detail_Facts {}
+    let cc = st.text(3)?
+    let aliases = sender_alias_patterns(mut db, d.account)?
+    let is_mine: bool = st.int(9)? != 0
+    if d.sender is .None {
+        let primary = account_address(mut db, d.account)?
+        d.sender = dr_arrived(own, aliases, primary, facts.delivery, recipients, cc)
+        if d.sender is .None && (is_mine || dr_is_own(sender.address, own, aliases))
+            && letter.mailbox_valid(sender.address) && dr_is_own(sender.address, own, aliases) {
+            d.sender = .Some(lower(sender.address))
+        }
+    }
+    let forward: bool = d.mode == "Forward"
+    d.fields.subject = dr_subject(subject, forward)
+    if forward {
+        d.quoted = "---------- Forwarded message ----------\nFrom: ${sender.line()}\nDate: ${date}\nSubject: ${subject}\nTo: ${recipients}\n\n${text}"
+    } else {
+        let mode: str = d.mode.clone()
+        dr_recipients(mut d.fields, mode, own, aliases, sender, is_mine, recipients, cc, facts)
+        let lines: str = std.text.join(text.split("\n"), "\n> ")
+        d.quoted = "On ${date}, ${sender.best()} wrote:\n> ${lines}"
+    }
+}
+
+/// An id no draft has. The counter tells apart two begun in the same millisecond.
+pub fn dr_new_id(mut db: sqlite.Db, account: str, now_ms: u64) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    loop {
+        let n: i64 = next_number(mut db, "draft")?
+        let id: str = uuid_from("draft:${account}:${now_ms}:${n}")
+        if !has_row(mut db, "SELECT 1 FROM drafts WHERE id = ?1", [.Text(id.clone())])? { break id }
+    }
+}
+
+pub fn dr_begin_draft(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account: str = want_text(args, "account")?
+    let mode: str = dr_mode(args)?
+    let parent: Option<str> = opt_text(args, "parent")?
+    let sender: Option<str> = opt_text(args, "from")?
+    if !account_exists(mut db, account)? { fail invalid() }
+    let requested: Option<str> = opt_text(args, "id")?
+    let id: str = ""
+    if requested is .Some(given) {
+        id = given.clone()
+        let existing: Option<str> = find_text(mut db, "SELECT account FROM drafts WHERE id = ?1", [.Text(id.clone())])?
+        if existing is .Some(owner) {
+            if owner != account { fail invalid() }
+            let _ = dr_open_rev(mut db, id)?
+            dr_answer(mut db, id, mut out)?
+            return
+        }
+    } else {
+        id = dr_new_id(mut db, account, now_ms)?
+    }
+    let own = sender_addresses(mut db, account)?
+    if sender is .Some(want) {
+        if !letter.mailbox_valid(want) || !sender_allowed(mut db, account, want)? { fail bad_request("fromNotVerified") }
+        sender = .Some(lower(want))
+    }
+    let d: dr_Composition = dr_Composition { id: id.clone(), account, mode, sender, fields: dr_Fields {} }
+    if d.mode != "New" {
+        let .Some(message) = parent else { fail invalid() }
+        dr_origin(mut db, mut d, message, own)?
+    }
+    if d.sender is .None && own.len() > 0 { d.sender = .Some(own[0].clone()) }
+    dr_store(mut db, d, now_ms)?
+    if d.mode == "Forward" && d.parent is .Some(source) {
+        dr_forward_files(mut db, id, d.account, source, now_ms)?
+    }
+    dr_answer(mut db, id, mut out)?
+}
+
+pub fn dr_put_draft(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let id: str = want_text(args, "id")?
+    let account: str = want_text(args, "account")?
+    if !account_exists(mut db, account)? { fail invalid() }
+    let parent: Option<str> = opt_text(args, "parent")?
+    let d: dr_Composition = dr_Composition {
+        id: id.clone(),
+        account: account.clone(),
+        mode: dr_mode(args)?,
+        sender: opt_text(args, "from")?,
+        fields: dr_fields(args)?,
+        rev: want_uint(args, "revision")?.to_i64(),
+        quoted: want_text(args, "quote")?,
+    }
+    if d.sender is .Some(from) && !sender_allowed(mut db, account, from)? { fail bad_request("fromNotVerified") }
+    let existing: Option<str> = find_text(mut db, "SELECT account FROM drafts WHERE id = ?1", [.Text(id.clone())])?
+    if existing is .Some(owner) {
+        if owner != account { fail invalid() }
+        let _ = dr_open_rev(mut db, id)?
+    } else if parent is .Some(message) {
+        d.parent = .Some(message.clone())
+        let st = db.prepare("SELECT thread, mid, refs FROM messages WHERE account = ?1 AND id = ?2")?
+        defer { let _ = try st.close() }
+        bind(mut st, [.Text(account.clone()), .Text(message.clone())])?
+        if st.step()? {
+            d.thread = .Some(st.text(0)?)
+            d.refs = dr_refs(st.text(2)?, st.text(1)?)
+        }
+    }
+    dr_store(mut db, d, now_ms)?
+    dr_answer(mut db, id, mut out)?
+}
+
+/// A window still editing an earlier revision can keep its words separately.
+/// The original (possibly frozen for delivery) and its file ownership do not
+/// change. Only files the window actually saw may go with the new copy.
+priv fn dr_keep_copy(mut db: sqlite.Db, source: str, args: std.json.Value, now_ms: u64, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let keep = field(args, "preserve")
+    let account = want_text(keep, "account")?
+    let expected = want_int(args, "revision")?
+    let files = want_texts(keep, "files")?
+    let quote = opt_text(keep, "quote")?
+    if files.len() > 100 || expected < 0 { fail invalid() }
+    let from = opt_text(keep, "from")?
+    if from is .Some(sender) && !sender_allowed(mut db, account, sender)? { fail bad_request("fromNotVerified") }
+    let fields = dr_fields(args)?
+    let seed = texts_json([account.clone(), source.clone(), "${expected}", texts_json(files),
+        (from ?? "").clone(), fields.subject.clone(), fields.body.clone(), texts_json(fields.recipients), texts_json(fields.cc),
+        texts_json(fields.bcc), "${fields.receipt}", (quote ?? "").clone()])
+    let id = uuid_from("kept:${seed}")
+    exec(mut db, "INSERT OR IGNORE INTO drafts(id,account,revision,mode,sender,recipients,cc,bcc,receipt,
+            subject,body,quote,thread,parent,refs,saved_ms)
+        SELECT ?1,account,1,mode,?2,?3,?4,?5,?6,?7,?8,coalesce(?13,quote),thread,parent,refs,?9
+        FROM drafts WHERE id=?10 AND account=?11 AND revision>=?12 AND (state<>'open' OR revision<>?12)",
+        [.Text(id.clone()), text_or_null(from), .Text(texts_json(fields.recipients)), .Text(texts_json(fields.cc)),
+         .Text(texts_json(fields.bcc)), .Bool(fields.receipt), .Text(fields.subject.clone()), .Text(fields.body.clone()),
+         .UInt(now_ms), .Text(source.clone()), .Text(account.clone()), .Int(expected), text_or_null(quote)])?
+    if db.changes() != 1 { fail stale() }
+    for i in 0..files.len() {
+        exec(mut db, "INSERT OR IGNORE INTO draft_files (draft,id,ordinal,name,mime,size,sha256,taken_ms,source_message,source_part,data)
+            SELECT ?1,id,?2,name,mime,size,sha256,taken_ms,source_message,source_part,data
+            FROM draft_files WHERE draft=?3 AND id=?4", [.Text(id.clone()),.UInt(i),.Text(source.clone()),.Text(files[i].clone())])?
+    }
+    out.obj()
+    out.key("SavedCopy")
+    out.obj()
+    out.field_text("source", source)
+    out.key("draft")
+    dr_write(mut db, id, true, mut out)?
+    out.end_obj()
+    out.end_obj()
+}
+
+priv fn dr_save(mut db: sqlite.Db, args: std.json.Value, parts: bool, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let id: str = want_text(args, "id")?
+    if !parts && field(args, "preserve") is .Object { .. } {
+        let account = want_text(field(args, "preserve"), "account")?
+        if !has_row(mut db, "SELECT 1 FROM drafts WHERE id=?1 AND account=?2",
+                [.Text(id.clone()),.Text(account)])? { fail invalid() }
+        if !has_row(mut db, "SELECT 1 FROM drafts WHERE id=?1 AND state='open' AND revision=?2",
+                [.Text(id.clone()),.Int(want_int(args, "revision")?)])? {
+            dr_keep_copy(mut db, id, args, now_ms, mut out)?
+            return
+        }
+    } else { dr_check_rev(mut db, id, args)? }
+    let f: dr_Fields = dr_fields(args)?
+    let sender: Option<str> = opt_text(args, "from")?
+    if sender is .Some(from) {
+        let account = find_text(mut db, "SELECT account FROM drafts WHERE id=?1", [.Text(id.clone())])? ?? ""
+        if !sender_allowed(mut db, account, from)? { fail bad_request("fromNotVerified") }
+    }
+    let quoted: Option<str> = if parts { .Some(want_text(args, "quote")?) } else { .None }
+    exec(mut db, "UPDATE drafts SET recipients = ?2, cc = ?3, bcc = ?4, receipt = ?5, subject = ?6, body = ?7,
+            sender = coalesce(?8, sender), quote = coalesce(?9, quote), revision = revision + 1, saved_ms = ?10
+        WHERE id = ?1 AND revision < 9223372036854775807",
+        [.Text(id.clone()), .Text(texts_json(f.recipients)), .Text(texts_json(f.cc)), .Text(texts_json(f.bcc)),
+         .Bool(f.receipt), .Text(f.subject.clone()), .Text(f.body.clone()), text_or_null(sender), text_or_null(quoted), .UInt(now_ms)])?
+    if get_int(mut db, "SELECT changes()", [])? == 0 { fail invalid() }
+    dr_answer(mut db, id, mut out)?
+}
+
+pub fn dr_save_draft(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    dr_save(mut db, args, false, now_ms, mut out)?
+}
+
+pub fn dr_save_draft_parts(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    dr_save(mut db, args, true, now_ms, mut out)?
+}
+
+/// The draft as it is kept, with no word about its account's copy: what a send freezes and
+/// what an undone send answers (outbox.blood). GetDraft itself is `dr_read_draft`.
+pub fn dr_get_draft(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let id: str = as_text(args)?
+    if has_row(mut db, "SELECT 1 FROM drafts WHERE id = ?1 AND state = 'discarded'", [.Text(id.clone())])? { fail stale() }
+    out.obj()
+    out.key("Draft")
+    dr_write(mut db, id, false, mut out)?
+    out.end_obj()
+}
+
+/// GetDraft: the draft, saying where its account's copy stands.
+pub fn dr_read_draft(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let id: str = as_text(args)?
+    if has_row(mut db, "SELECT 1 FROM drafts WHERE id = ?1 AND state = 'discarded'", [.Text(id.clone())])? { fail stale() }
+    dr_answer(mut db, id, mut out)?
+}
+
+pub fn dr_list_drafts(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account: str = as_text(args)?
+    if !account_exists(mut db, account)? { fail invalid() }
+    let st = db.prepare("SELECT id FROM drafts WHERE account = ?1 AND state = 'open' ORDER BY saved_ms DESC, id DESC")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    out.obj()
+    out.key("DraftIds")
+    out.list()
+    while st.step()? { out.text(st.text(0)?) }
+    out.end_list()
+    out.end_obj()
+}
+
+priv fn dr_names(json: str, mut out: Out) {
+    for line in json_texts(json) {
+        let people: Vec<Person> = people_of(line)
+        if people.len() > 0 { out.text(people[0].best()) }
+    }
+}
+
+pub fn dr_draft_rows(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account: Option<str> = opt_text(args, "account")?
+    if account is .Some(a) {
+        if !account_exists(mut db, a)? { fail invalid() }
+    }
+    let limit: u64 = std.num.max<u64>(1, std.num.min<u64>(500, want_uint(args, "limit")?))
+    // One list, newest first: the drafts kept here and the provider's own that none of them
+    // continues (continued.blood), so a provider's draft is never listed beside its continuation.
+    let st = db.prepare("SELECT 1 AS local, account, id, revision, thread, recipients, cc, subject, body, saved_ms AS date
+        FROM drafts WHERE state = 'open' AND (?1 IS NULL OR account = ?1)
+        UNION ALL ${cd_rows_sql()}
+        ORDER BY date DESC, id DESC LIMIT ?2")?
+    defer { let _ = try st.close() }
+    bind(mut st, [text_or_null(account), .UInt(limit)])?
+    out.obj()
+    out.key("DraftRows")
+    out.list()
+    while st.step()? {
+        let local: bool = st.int(0)? != 0
+        out.obj()
+        let saved = local && has_row(mut db, "SELECT 1 FROM draft_remote
+            WHERE draft=?1 AND account=?2 AND state='saved' AND saved_rev=?3 AND claim=''",
+            [.Text(st.text(2)?), .Text(st.text(1)?), .Int(st.int(3)?)])?
+        out.field_bool("on_server", saved)
+        out.field_text("account", st.text(1)?)
+        out.field_text("id", st.text(2)?)
+        out.field_bool("local", local)
+        out.field_int("revision", st.int(3)?)
+        if st.is_null(4)? { out.field_null("conversation") } else { out.field_text("conversation", st.text(4)?) }
+        out.key("to")
+        out.list()
+        if local {
+            dr_names(st.text(5)?, mut out)
+            dr_names(st.text(6)?, mut out)
+        } else {
+            cd_names(st.text(5)?, st.text(6)?, mut out)
+        }
+        out.end_list()
+        out.field_text("subject", st.text(7)?)
+        out.field_text("preview", clean_line(st.text(8)?, 200))
+        out.field_int("date", st.int(9)?)
+        out.end_obj()
+    }
+    out.end_list()
+    out.end_obj()
+}
+
+pub fn dr_discard_draft(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let id: str = want_text(args, "id")?
+    dr_check_rev(mut db, id, args)?
+    exec(mut db, "UPDATE drafts SET state = 'discarded', discarded_ms = ?2 WHERE id = ?1", [.Text(id), .UInt(now_ms)])?
+    out.text("Removed")
+}
+
+pub fn dr_undo_discard_draft(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let id: str = want_text(args, "id")?
+    let rev: i64 = want_int(args, "revision")?
+    // A continued draft can be retired after the grace period. Never bring
+    // it back then, or let an old edit target a restored revision.
+    exec(mut db, "UPDATE drafts SET state = 'open', discarded_ms = NULL, revision = revision + 1
+        WHERE id = ?1 AND state = 'discarded' AND revision = ?2 AND discarded_ms <= ?3 AND discarded_ms > ?3 - ?4",
+        [.Text(id.clone()), .Int(rev), .UInt(now_ms), .UInt(CONTINUED_GRACE_MS)])?
+    if get_int(mut db, "SELECT changes()", [])? == 0 { fail stale() }
+    // Restoring is a new local revision of the same content. An unchanged
+    // continuation, a saved copy or a refusal must not become a provider edit.
+    if rev == 1 {
+        exec(mut db, "INSERT OR IGNORE INTO draft_remote (draft, account, saved_rev)
+            SELECT draft, account, 1 FROM draft_continues WHERE draft = ?1", [.Text(id.clone())])?
+    }
+    exec(mut db, "UPDATE draft_remote SET
+            saved_rev = CASE WHEN saved_rev = ?2 THEN ?2 + 1 ELSE saved_rev END,
+            claimed_rev = CASE WHEN claimed_rev = ?2 THEN ?2 + 1 ELSE claimed_rev END
+        WHERE draft = ?1 AND claim = ''", [.Text(id.clone()), .Int(rev)])?
+    dr_answer(mut db, id, mut out)?
+}
+
+pub fn dr_flush_draft(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let id: str = want_text(args, "id")?
+    if !has_row(mut db, "SELECT 1 FROM drafts WHERE id = ?1 AND state = 'open'", [.Text(id)])? { fail invalid() }
+    out.text("Configured")
+}
+
+/// The stored file remains attached across discard/undo and send/undo. It is deleted by
+/// removing it explicitly or by deleting its draft.
+pub struct dr_Copy {
+    name: str
+    mime: str
+    data: Vec<u8>
+    message: Option<str> = .None
+    part: Option<str> = .None
+}
+
+priv fn dr_attached(mut db: sqlite.Db, draft: str, id: str, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let st = db.prepare("${dr_FILE_COLUMNS} AND id = ?2")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Text(draft.clone()), .Text(id.clone())])?
+    if !st.step()? { fail invalid() }
+    out.obj()
+    out.key("Attached")
+    out.obj()
+    out.key("attachment")
+    dr_file(st, mut out)?
+    out.key("draft")
+    dr_write(mut db, draft, true, mut out)?
+    out.end_obj()
+    out.end_obj()
+}
+
+priv fn dr_touch(mut db: sqlite.Db, draft: str, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    exec(mut db, "UPDATE drafts SET revision = revision + 1, saved_ms = ?2 WHERE id = ?1 AND revision < 9223372036854775807",
+        [.Text(draft.clone()), .UInt(now_ms)])?
+    if get_int(mut db, "SELECT changes()", [])? == 0 { fail invalid() }
+}
+
+priv fn dr_has_file(mut db: sqlite.Db, draft: str, id: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    has_row(mut db, "SELECT 1 FROM draft_files WHERE draft = ?1 AND id = ?2", [.Text(draft.clone()), .Text(id.clone())])?
+}
+
+priv fn dr_file_id(mut db: sqlite.Db, draft: str, now_ms: u64) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    loop {
+        let n: i64 = next_number(mut db, "file")?
+        let id: str = uuid_from("file:${draft}:${now_ms}:${n}")
+        if !dr_has_file(mut db, draft, id)? { break id }
+    }
+}
+
+/// Removal can leave gaps. Append after the last ordinal, not at the number of files.
+priv fn dr_next_slot(mut db: sqlite.Db, draft: str) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let slot: Option<i64> = find_int(mut db, "SELECT CASE WHEN count(*) < 100 THEN coalesce(max(ordinal), -1) + 1 END FROM draft_files WHERE draft = ?1",
+        [.Text(draft.clone())])?
+    let .Some(n) = slot else { fail over_limit("tooManyAttachments") }
+    n
+}
+
+/// A forward owns independent copies; removing a file or deleting the
+/// original cannot change the other. The draft and every copy commit together.
+priv fn dr_forward_files(mut db: sqlite.Db, draft: str, account: str, message: str, now_ms: u64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let st = db.prepare("SELECT a.part, a.name, a.mime, a.size, a.data
+        FROM messages m JOIN attachments a ON a.rid=m.rid WHERE m.account=?1 AND m.id=?2
+        ORDER BY CAST(a.part AS INTEGER), a.part")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Text(account.clone()), .Text(message.clone())])?
+    let ordinal: i64 = 0
+    while st.step()? {
+        if ordinal >= 100 { fail over_limit("tooManyAttachments") }
+        if st.int(3)? > 67108864 { fail over_limit("attachmentTooLarge") }
+        let file = dr_Copy { name: st.text(1)?, mime: st.text(2)?, data: st.blob(4)?,
+            message: .Some(message.clone()), part: .Some(st.text(0)?) }
+        let id = dr_file_id(mut db, draft, now_ms)?
+        dr_store_file(mut db, draft, id, ordinal, file, now_ms)?
+        ordinal += 1
+    }
+}
+
+/// Bind the bytes in place; the SQLite blob is the durable copy. The digest covers the
+/// decoded bytes exactly, including embedded zeroes.
+priv fn dr_store_file(mut db: sqlite.Db, draft: str, id: str, ordinal: i64, file: dr_Copy, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if file.data.len() > 67108864 { fail over_limit("attachmentTooLarge") }
+    let name: str = file.name.trim()
+    if name.len() == 0 { name = "attachment" }
+    let mime: str = file.mime.trim()
+    if mime.len() == 0 { mime = "application/octet-stream" }
+    {
+        let st = db.prepare("INSERT INTO draft_files (draft, id, ordinal, name, mime, size, sha256, taken_ms, source_message, source_part, data)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, coalesce(?11, zeroblob(0)))")?
+        defer { let _ = try st.close() }
+        bind(mut st, [.Text(draft.clone()), .Text(id.clone()), .Int(ordinal), .Text(name), .Text(mime), .UInt(file.data.len()),
+            .Text(sha256_hex(file.data)), .UInt(now_ms), text_or_null(file.message), text_or_null(file.part)])?
+        st.bind_blob(11, file.data)?
+        let _ = st.step()?
+    }
+}
+
+priv fn dr_take(mut db: sqlite.Db, draft: str, id: str, ordinal: i64, file: dr_Copy, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    dr_store_file(mut db, draft, id, ordinal, file, now_ms)?
+    dr_touch(mut db, draft, now_ms)?
+    dr_attached(mut db, draft, id, mut out)?
+}
+
+/// One more file on `draft`, stored without answering it: a continued draft (continued.blood)
+/// takes its provider draft's files in one command and answers once. False, with nothing
+/// stored, when this draft can't take the file (it is full, or the file is over a draft's
+/// size): it is left out, for the person to add.
+pub fn dr_keep(mut db: sqlite.Db, draft: str, file: dr_Copy, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    try {
+        let ordinal: i64 = dr_next_slot(mut db, draft)?
+        let id: str = dr_file_id(mut db, draft, now_ms)?
+        dr_store_file(mut db, draft, id, ordinal, file, now_ms)?
+        true
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            if provider != "Limit" { fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds } }
+            false
+        },
+        _ => ?,
+    }
+}
+
+pub fn dr_attach_bytes(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let draft: str = want_text(args, "draft")?
+    dr_file_revision(mut db, draft, opt_int(args, "revision")?)?
+    let requested: Option<str> = opt_text(args, "id")?
+    if requested is .Some(existing) {
+        if dr_has_file(mut db, draft, existing)? {
+            dr_attached(mut db, draft, existing, mut out)?
+            return
+        }
+    }
+    let ordinal: i64 = dr_next_slot(mut db, draft)?
+    let encoded: str = want_text(args, "bytes")?
+    // 64 MiB ends one byte into its final base64 group. Refuse a larger file before
+    // allocating its decoded buffer, including the other two sizes of that last group.
+    if encoded.len() > 89478488 || (encoded.len() == 89478488 && !encoded.ends_with("==")) { fail over_limit("attachmentTooLarge") }
+    let file: dr_Copy = dr_Copy {
+        name: want_text(args, "name")?,
+        mime: want_text(args, "mime")?,
+        data: b64_decode(encoded)?,
+    }
+    let id: str = match requested {
+        .Some(value) => value.clone(),
+        .None => dr_file_id(mut db, draft, now_ms)?,
+    }
+    dr_take(mut db, draft, id, ordinal, file, now_ms, mut out)?
+}
+
+pub fn stored_part(mut db: sqlite.Db, key: Key, message: str, part: str) -> dr_Copy needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if part == "@original" { return original_part(mut db, key, message)? }
+    let st = db.prepare("SELECT a.name, a.mime, a.size, a.data FROM messages m JOIN attachments a ON a.rid = m.rid
+        WHERE m.account = ?1 AND m.thread = ?2 AND m.id = ?3 AND a.part = ?4")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Text(key.account.clone()), .Text(key.id.clone()), .Text(message.clone()), .Text(part.clone())])?
+    if !st.step()? { fail stale() }
+    if st.int(2)? > 67108864 { fail over_limit("attachmentTooLarge") }
+    dr_Copy { name: st.text(0)?, mime: st.text(1)?, data: st.blob(3)?, message: .Some(message.clone()), part: .Some(part.clone()) }
+}
+
+pub fn dr_attach_part(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let draft: str = want_text(args, "draft")?
+    dr_file_revision(mut db, draft, opt_int(args, "revision")?)?
+    let ordinal: i64 = dr_next_slot(mut db, draft)?
+    let key = want_key(args, "key")?
+    let part = want_text(args, "part")?
+    let file = stored_part(mut db, key, want_text(args, "message")?, part)?
+    if part == "@original" {
+        let name = opt_text(args, "name")? ?? ""
+        if name.ends_with(".eml") && name.len() <= 240 && !name.contains("/") && !name.contains("\\") && !name.contains("\r") && !name.contains("\n") {
+            file.name = name
+        }
+    }
+    let id: str = dr_file_id(mut db, draft, now_ms)?
+    dr_take(mut db, draft, id, ordinal, file, now_ms, mut out)?
+}
+
+pub fn dr_remove_attachment(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let draft: str = want_text(args, "draft")?
+    let id: str = want_text(args, "id")?
+    dr_file_revision(mut db, draft, opt_int(args, "revision")?)?
+    exec(mut db, "DELETE FROM draft_files WHERE draft = ?1 AND id = ?2", [.Text(draft.clone()), .Text(id)])?
+    if get_int(mut db, "SELECT changes()", [])? == 0 { fail invalid() }
+    dr_touch(mut db, draft, now_ms)?
+    dr_answer(mut db, draft, mut out)?
+}
+
+pub fn dr_reorder_attachments(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let draft: str = want_text(args, "draft")?
+    dr_file_revision(mut db, draft, opt_int(args, "revision")?)?
+    let ids: Vec<str> = want_texts(args, "ids")?
+    let count: i64 = get_int(mut db, "SELECT count(*) FROM draft_files WHERE draft = ?1", [.Text(draft.clone())])?
+    if ids.len() != count.to_u64() { fail invalid() }
+    {
+        // Every file is set aside (a negative ordinal) and each id places one back: as many ids
+        // as files and none left aside means every file was named exactly once.
+        let st = db.prepare("UPDATE draft_files SET ordinal = ?3 WHERE draft = ?1 AND id = ?2 AND ordinal < 0")?
+        defer { let _ = try st.close() }
+        exec(mut db, "UPDATE draft_files SET ordinal = -1 - ordinal WHERE draft = ?1", [.Text(draft.clone())])?
+        for i in 0..ids.len() {
+            st.bind_text(1, draft)?
+            st.bind_text(2, ids[i])?
+            st.bind_u64(3, i)?
+            let _ = st.step()?
+            st.reset()?
+        }
+    }
+    if has_row(mut db, "SELECT 1 FROM draft_files WHERE draft = ?1 AND ordinal < 0", [.Text(draft.clone())])? { fail invalid() }
+    dr_touch(mut db, draft, now_ms)?
+    dr_answer(mut db, draft, mut out)?
+}
+
+/// The owner passes bytes here, never a path. Store the exact selected bytes
+/// without first making 90 MB of base64 and a JSON copy for a 64 MiB file.
+pub fn attach_local(mut db: sqlite.Db, draft: str, revision: Option<i64>, name: str, mime: str, move bytes: Vec<u8>, now_ms: u64)
+    -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    require_store(mut db)?
+    db.exec("BEGIN IMMEDIATE")?
+    errdefer rollback_quiet(mut db)
+    dr_file_revision(mut db, draft, revision)?
+    let ordinal = dr_next_slot(mut db, draft)?
+    let id = dr_file_id(mut db, draft, now_ms)?
+    let file = dr_Copy { name: name.clone(), mime: mime.clone(), data: move bytes }
+    let out = Out.new()
+    out.obj()
+    out.key("ok")
+    dr_take(mut db, draft, id, ordinal, file, now_ms, mut out)?
+    out.end_obj()
+    db.exec("COMMIT")?
+    out.finish()
+}

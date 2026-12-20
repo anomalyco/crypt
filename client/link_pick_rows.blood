@@ -1,0 +1,111 @@
+/// Pure data over `paper.Document` and strings for client/link_pick.blood: the links the reader
+/// shows, what follows a web address's host, and the menu's word filter. Nothing here reads the
+/// model, opens or copies a link, or asks for anything.
+namespace crypt
+
+/// Adds the links first met in the runs of one block or cell, up to `most` in all. A link is
+/// judged once, by the test a press on it meets (reduce.blood `red_link`): its kind may
+/// open, and a mail link parses. One that names no host, address or number is left out too:
+/// there is nothing to list it by.
+priv fn lpr_owner(doc: paper.Document, run_at: u32, run_n: u32, most: u64, mut seen: Vec<bool>, mut out: Vec<u32>) {
+    let lo = run_at.to_u64()
+    let hi = lo + run_n.to_u64()
+    if hi > doc.runs.len() { return }
+    for i in lo..hi {
+        let r = doc.runs[i]
+        if r.link == 0 { continue }
+        let a = r.start.to_u64()
+        let e = r.end.to_u64()
+        if a >= e || e > doc.text.len() { continue }
+        if !doc.text.is_char_boundary(a) || !doc.text.is_char_boundary(e) { continue }
+        let at = (r.link - 1).to_u64()
+        if at >= doc.links.len() { continue }
+        if seen[at] { continue }
+        seen[at] = true
+        let l = doc.links[at]
+        if !l.kind.opens() || l.host == "" { continue }
+        if (l.kind is .Mail) && letter.mailto(l.href) is .None { continue }
+        out.push(r.link - 1)
+        if out.len() >= most { return }
+    }
+}
+
+/// The first `most` indexes into `doc.links` a press in the reader can reach, each once,
+/// in the order their runs first appear in the blocks shown. Preformatted text is set in one
+/// ink and its links take no press (libs/paper/draw.blood), so none of them is here, and
+/// neither is a link whose runs all wait outside `doc.blocks`.
+pub fn lpr_live(doc: paper.Document, most: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if most == 0 || doc.links.len() == 0 { return out }
+    let seen: Vec<bool> = []
+    for _ in 0..doc.links.len() { seen.push(false) }
+    for b in doc.blocks {
+        if b.start > b.end || b.end.to_u64() > doc.text.len() { continue }
+        match b.kind {
+            .Rule | .Pre => ()
+            .Para | .Heading { level: _ } => {
+                lpr_owner(doc, b.run_at, b.run_n, most, mut seen, mut out)
+                if out.len() >= most { return out }
+            }
+            .Table { table } => {
+                let t_ix = table.to_u64()
+                if t_ix < doc.tables.len() {
+                    let t = doc.tables[t_ix]
+                    let c_lo = t.cell_at.to_u64()
+                    let c_hi = c_lo + t.rows.to_u64() * t.cols.to_u64()
+                    if c_hi <= doc.cells.len() {
+                        for ci in c_lo..c_hi {
+                            let cell = doc.cells[ci]
+                            if cell.start > cell.end || cell.end.to_u64() > doc.text.len() { continue }
+                            lpr_owner(doc, cell.run_at, cell.run_n, most, mut seen, mut out)
+                            if out.len() >= most { return out }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What follows `host` in a web address, port and all, as written. An address whose
+/// authority does not name that host gives no text.
+pub fn lpr_rest(href: str, host: str) -> str {
+    let n = href.len()
+    let scheme = std.text.find(href, "://") ?? n
+    if scheme == n || host == "" { return "" }
+    let start = scheme + 3
+    let stop = start
+    while stop < n {
+        let b = href.byte(stop)
+        if b == '/' || b == '?' || b == '#' || b == 92 { break }
+        stop += 1
+    }
+    let i = start
+    while i < stop {
+        if href.byte(i) == '@' { start = i + 1 }
+        i += 1
+    }
+    let k = start + host.len()
+    if k > stop || !lnk_same(href, start, k, host, 0, host.len()) { return "" }
+    if k < stop {
+        if href.byte(k) != ':' { return "" }
+        for j in k + 1..stop {
+            if !paper.is_digit(href.byte(j)) { return "" }
+        }
+    }
+    href[k..n].clone()
+}
+
+/// The typed words in lowercase, separated by whitespace.
+pub fn lpr_words(query: str) -> Vec<str> {
+    std.text.split_whitespace(std.text.lower(query))
+}
+
+/// Whether the lowercase row text holds every typed word. No words find every row.
+pub fn lpr_match(hay: str, words: Vec<str>) -> bool {
+    for word in words {
+        if !std.text.contains(hay, word) { return false }
+    }
+    true
+}

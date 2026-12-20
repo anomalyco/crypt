@@ -1,0 +1,297 @@
+/// A reply's quoted history, put away under one quiet key as the Rust app has it (mail/quote.rs
+/// `split`, parts/thread.rs `fold_control`): the reader shows what the person wrote, then three
+/// dots, and a press on them shows the correspondence quoted under it where it always stood.
+///
+/// One shape folds and no other (quote_split.blood `quote_cut`): something the person wrote,
+/// then an attribution ("On … wrote:"), then quoted text and nothing else to the message's
+/// end. A quote answered line by line, a forwarded message, a quotation nothing attributes
+/// and a message cut short read whole. What would be put away is then held against the
+/// conversation's earlier messages once their words are here (`quote_sync`): a line they
+/// never said gives the fold up, and the message reads whole from then on.
+///
+/// Nothing is taken out of the message. Its document stays one (`Message.doc`: the text, the
+/// runs, the links and the pictures as they were rendered, so a link keeps its index and a
+/// picture its place); only the history's blocks leave what the reader declares, and wait in
+/// `QuoteFold.blocks` as a long message's wait in `Message.rest`. Printing and find in the
+/// conversation read them where they wait, and a reply quotes the message's text, never its
+/// document.
+namespace crypt
+
+/// The most of the conversation a fold is checked against: the nearest `QUOTE_EARLIER` of the
+/// last `QUOTE_BACK` messages whose words are here, each text to `QUOTE_TEXT_MAX` bytes and
+/// `QUOTE_ALL_MAX` together (the nearest one always).
+const QUOTE_EARLIER: u64 = 6
+const QUOTE_BACK: u64 = 12
+const QUOTE_TEXT_MAX: u64 = 400000
+const QUOTE_ALL_MAX: u64 = 800000
+/// The most of the history that is checked: its first blocks, and the lines read from them.
+const QUOTE_BLOCKS: u64 = 320
+const QUOTE_LINES: u64 = 240
+
+/// A message's quoted history (`Message.quote`). A message with none keeps every field as
+/// it is made here.
+pub struct QuoteFold {
+    /// The message ends in history the reader puts away.
+    found: bool = false
+    /// Where the history starts in `doc.text`: the `start` of its first block. Every block
+    /// from there on is history, wherever it waits.
+    at: u32 = 0
+    /// How many of its first blocks are its own heading, which no earlier message said: the
+    /// attribution, and a separator line over it.
+    heads: u64 = 0
+    /// The person has it shown.
+    open: bool = false
+    /// Its blocks while it is put away, in reading order. Shown, they stand in `doc.blocks`
+    /// (and in `Message.rest` past the node budget) after the person's own.
+    blocks: Vec<paper.Block> = []
+    /// The nodes its shown blocks added to `Message.nodes`.
+    nodes: u64 = 0
+    /// What it was last checked against (`quote_stamp`); 0 before.
+    checked: u64 = 0
+}
+
+/// The first of `blocks` that starts at or after `at` in the text; their count when none
+/// does. Blocks stand in reading order, so their starts only grow.
+pub fn quote_first(blocks: Vec<paper.Block>, at: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = blocks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if blocks[mid].start < at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Takes the blocks from `from` on out of `blocks`, in their order.
+pub fn quote_tail(mut blocks: Vec<paper.Block>, from: u64) -> Vec<paper.Block> {
+    let out: Vec<paper.Block> = []
+    let n = blocks.len()
+    if from >= n { return out }
+    for i in from..n { out.push(blocks[i]) }
+    blocks.truncate(from)
+    out
+}
+
+/// Whether the key that shows or hides the history is there: always while the history is
+/// shown, and while it is put away once all the person wrote is shown and the frame has room
+/// for a share more (`red_show_more`'s rule).
+pub fn quote_offers(msg: Message) -> bool {
+    if !msg.quote.found { return false }
+    msg.quote.open || (msg.rest.len() == 0 && msg.nodes + RICH_SHARE <= RICH_FRAME_MAX)
+}
+
+/// Whether history is put away that the frame has no room to show: the reader then says the
+/// message is not shown whole, as it does under a long one.
+pub fn quote_shut(msg: Message) -> bool {
+    msg.quote.found && !msg.quote.open && msg.rest.len() == 0 && msg.nodes + RICH_SHARE > RICH_FRAME_MAX
+}
+
+/// Shows the history: its blocks follow the person's own, a share of them at once as a long
+/// message's do ("Show more" brings the rest). Only once all the person wrote is shown, so
+/// history never stands before words still waiting. True when it was shown.
+pub fn quote_show(mut msg: Message) -> bool {
+    if !msg.quote.found || msg.quote.open || msg.rest.len() > 0 { return false }
+    let hidden: Vec<paper.Block> = []
+    std.mem.swap(mut hidden, mut msg.quote.blocks)
+    msg.rest = move hidden
+    let added = rich_more(mut msg.doc, mut msg.rest, RICH_SHARE)
+    msg.nodes += added
+    msg.quote.nodes = added
+    msg.quote.open = true
+    msg.doc_rev += 1
+    true
+}
+
+/// Puts the history away again: every block of it leaves what is shown and what waits, in
+/// the order it stood, and the nodes it took are given back. True when it was put away.
+pub fn quote_hide(mut msg: Message) -> bool {
+    if !msg.quote.found || !msg.quote.open { return false }
+    let shown = quote_first(msg.doc.blocks, msg.quote.at)
+    let hidden = quote_tail(mut msg.doc.blocks, shown)
+    let waits = quote_first(msg.rest, msg.quote.at)
+    let waiting = quote_tail(mut msg.rest, waits)
+    for b in waiting { hidden.push(b) }
+    msg.quote.blocks = move hidden
+    msg.nodes = if msg.nodes > msg.quote.nodes { msg.nodes - msg.quote.nodes } else { 0 }
+    msg.quote.nodes = 0
+    msg.quote.open = false
+    msg.doc_rev += 1
+    true
+}
+
+/// The fold given up: the message reads whole, as one that never had a fold does. History
+/// that was put away comes back behind what waits under "Show more", and when the person's
+/// own words left room in the first share it is filled.
+fn quote_release(mut msg: Message) {
+    let hidden: Vec<paper.Block> = []
+    std.mem.swap(mut hidden, mut msg.quote.blocks)
+    let waited = msg.rest.len() > 0
+    for b in hidden { msg.rest.push(b) }
+    let checked = msg.quote.checked
+    msg.quote = QuoteFold { checked }
+    if !waited && msg.rest.len() > 0 && msg.nodes < RICH_SHARE {
+        let room = RICH_SHARE - msg.nodes
+        let added = rich_more(mut msg.doc, mut msg.rest, room)
+        msg.nodes += added
+    }
+    msg.doc_rev += 1
+}
+
+/// A copy of `doc` that shows only its blocks `from..to`. Everything they point into comes
+/// over whole (the text, the runs, the tables and cells, every link and picture with all it
+/// carries), so the part draws and presses exactly as it does in the document: a link keeps
+/// its index. `flush` sets the first block against what stands over it, for a part whose
+/// space above is the reader's to give.
+pub fn quote_slice(doc: paper.Document, from: u64, to: u64, flush: bool) -> paper.Document {
+    let out = paper.Document.new()
+    out.text = doc.text.clone()
+    for r in doc.runs { out.runs.push(r) }
+    let end = std.num.min<u64>(to, doc.blocks.len())
+    if from < end {
+        for i in from..end {
+            let b = doc.blocks[i]
+            if flush && i == from { out.blocks.push(paper.Block { gap: paper.GAP_NONE, ..b }) } else { out.blocks.push(b) }
+        }
+    }
+    for t in doc.tables { out.tables.push(t) }
+    for c in doc.cells { out.cells.push(c) }
+    // Only their text is owned: whatever else a link or a picture holds comes over as it is.
+    for l in doc.links {
+        out.links.push(paper.Link { href: l.href.clone(), host: l.host.clone(), ..l })
+    }
+    for im in doc.images {
+        out.images.push(paper.Image { src: im.src.clone(), alt: im.alt.clone(), ..im })
+    }
+    out.trackers = doc.trackers
+    out.blocked_images = doc.blocked_images
+    out.hidden = doc.hidden
+    out.dropped = doc.dropped
+    out.truncated = doc.truncated
+    out
+}
+
+// What the conversation says of a fold.
+
+/// How much of an earlier message's words is here to check a fold against, in bytes: its
+/// plain text, and its document's text when that was read from its HTML (a reply quotes what
+/// was read, which a sender's plain text need not say). 0 when neither is here.
+fn quote_said_len(m: Message) -> u64 {
+    let n: u64 = 0
+    if m.text.len() > 0 { n += std.num.min<u64>(m.text.len(), QUOTE_TEXT_MAX) }
+    if m.doc_ready && m.rich { n += std.num.min<u64>(m.doc.text.len(), QUOTE_TEXT_MAX) }
+    n
+}
+
+/// `text` to at most `QUOTE_TEXT_MAX` bytes, never cutting through a character.
+fn quote_head(text: str) -> str {
+    if text.len() <= QUOTE_TEXT_MAX { return text.clone() }
+    text[0..std.text.floor_char_boundary(text, QUOTE_TEXT_MAX)].clone()
+}
+
+/// Those words, added to `out`.
+fn quote_said(m: Message, mut out: Vec<str>) {
+    if m.text.len() > 0 { out.push(quote_head(m.text)) }
+    if m.doc_ready && m.rich && m.doc.text.len() > 0 { out.push(quote_head(m.doc.text)) }
+}
+
+/// Adds to `out` the blocks of `blocks` from text offset `at` on, past the first `skip` of
+/// them, while `out` holds fewer than `QUOTE_BLOCKS`. Returns how many are still to skip.
+fn quote_gather(blocks: Vec<paper.Block>, at: u32, skip: u64, mut out: Vec<paper.Block>) -> u64 {
+    let left = skip
+    let n = blocks.len()
+    let from = quote_first(blocks, at)
+    if from >= n { return left }
+    for i in from..n {
+        if left > 0 {
+            left -= 1
+        } else if out.len() < QUOTE_BLOCKS {
+            out.push(blocks[i])
+        } else {
+            break
+        }
+    }
+    left
+}
+
+/// The history's blocks under its heading, in reading order wherever they stand now (shown,
+/// waiting under "Show more", put away): its first `QUOTE_BLOCKS`.
+fn quote_history(m: Message) -> Vec<paper.Block> {
+    let out: Vec<paper.Block> = []
+    let skip = quote_gather(m.doc.blocks, m.quote.at, m.quote.heads, mut out)
+    skip = quote_gather(m.rest, m.quote.at, skip, mut out)
+    let _ = quote_gather(m.quote.blocks, m.quote.at, skip, mut out)
+    out
+}
+
+/// What a fold is checked against, as one number: the message and how long its text is, the
+/// conversation's subject and size, and of each earlier message that may speak for it which
+/// of its words are here. A message's words never change under one id, so their lengths tell
+/// words that arrived from words still on their way. Never 0: that is a fold not checked yet.
+fn quote_stamp(r: Reader, i: u64) -> u64 {
+    let h = std.hash.mix64(r.messages[i].id.hash() ^ r.title.hash())
+    h = std.hash.mix64(h ^ r.messages[i].doc.text.len())
+    h = std.hash.mix64(h ^ r.messages.len())
+    h = std.hash.mix64(h ^ r.total)
+    let from: u64 = if i > QUOTE_BACK { i - QUOTE_BACK } else { 0 }
+    for j in from..i {
+        h = std.hash.mix64(h ^ r.messages[j].id.hash())
+        h = std.hash.mix64(h ^ r.messages[j].text.len())
+        if r.messages[j].doc_ready && r.messages[j].rich {
+            h = std.hash.mix64(h ^ r.messages[j].doc.text.len())
+            h = std.hash.mix64(h ^ 1)
+        }
+    }
+    if h == 0 { 1 } else { h }
+}
+
+/// Whether message `i`'s fold stands: every line of the history it puts away was said by the
+/// conversation's earlier messages (quote_known.blood), the nearest ones whose words are
+/// here. With none of them here the rules alone decide, as they did when the document was
+/// made, and the fold is asked about again when words arrive (`quote_stamp`); except in a
+/// conversation of this one message whose subject answers nothing, which quotes no history.
+fn quote_holds(r: Reader, i: u64) -> bool {
+    let texts: Vec<str> = []
+    let size: u64 = 0
+    let held: u64 = 0
+    let back: u64 = 0
+    let j = i
+    while j > 0 && back < QUOTE_BACK && held < QUOTE_EARLIER {
+        j -= 1
+        back += 1
+        let n = quote_said_len(r.messages[j])
+        if n == 0 { continue }
+        if size > 0 && size + n > QUOTE_ALL_MAX { break }
+        size += n
+        held += 1
+        quote_said(r.messages[j], mut texts)
+    }
+    if texts.len() == 0 {
+        let alone = i == 0 && r.messages.len() == 1 && r.total <= 1
+        return !alone || quote_reply_subject(r.title)
+    }
+    let known = quote_known(texts)
+    let lines = quote_lines(r.messages[i].doc, quote_history(r.messages[i]), QUOTE_LINES)
+    quote_lines_known(lines, known)
+}
+
+/// Before a frame (shell.blood `prepare`): every unfolded message that puts history away has
+/// had it checked against the conversation as it is now. A fold is checked once, and again
+/// only when its stamp changes (an earlier message's words arrived, the conversation grew).
+/// One the conversation does not bear out is given up for good: the message reads whole. A
+/// folded message costs nothing, and at most `RICH_OPEN_MAX` are unfolded. True when a fold
+/// was given up, so the frame is drawn again.
+pub fn quote_sync(mut s: Shell) -> bool {
+    if !s.reader.open { return false }
+    let n = s.reader.messages.len()
+    let changed = false
+    for i in 0..n {
+        if !s.reader.messages[i].quote.found || !s.reader.messages[i].open || !s.reader.messages[i].doc_ready { continue }
+        let stamp = quote_stamp(s.reader, i)
+        if s.reader.messages[i].quote.checked == stamp { continue }
+        s.reader.messages[i].quote.checked = stamp
+        if quote_holds(s.reader, i) { continue }
+        quote_release(mut s.reader.messages[i])
+        changed = true
+    }
+    changed
+}

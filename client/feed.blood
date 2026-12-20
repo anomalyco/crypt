@@ -1,0 +1,561 @@
+/// Virtualized conversation list, sticky day headings, scroll anchor preservation and cursor
+/// movement over `Shell.rows` and `Shell.feed`. Pure and deterministic: no drawing, JSON or I/O.
+namespace crypt
+
+const FD_DEFAULT_ROW_H: f32 = 36.0
+const FD_OVER_PT: f32 = 80.0
+
+struct FdAnchor {
+    has_key: bool = false
+    key: Key = Key {}
+    delta: i64 = 0
+    old_off: i64 = 0
+}
+
+fn fd_clean_row_h(row_h: f32) -> f32 {
+    if std.f32.is_finite(row_h) && row_h > 0.0 { row_h } else { FD_DEFAULT_ROW_H }
+}
+
+fn fd_clean_view_h(view_h: f32) -> f32 {
+    ui.nonneg_f32(view_h)
+}
+
+fn fd_first_thread_from(rows: Vec<Row>, from: u64) -> Option<u64> {
+    if from >= rows.len() { return .None }
+    for i in from..rows.len() {
+        if rows[i].kind == RowKind.Thread { return .Some(i) }
+    }
+    .None
+}
+
+fn fd_last_thread_before(rows: Vec<Row>, limit: u64) -> Option<u64> {
+    let end = std.num.min<u64>(limit, rows.len())
+    for k in 0..end {
+        let i = end - 1 - k
+        if rows[i].kind == RowKind.Thread { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether a sender's header and the row that loads older mail (the grouped Feed's rows,
+/// feed_groups.blood) hold the cursor as it moves: wherever the list is what the keys move
+/// in. While a conversation reads in the list's place the keys go from one conversation to
+/// the next, and only conversations do.
+fn fd_headers_stop(s: Shell) -> bool {
+    !(s.reader.open && !metrics(s).split)
+}
+
+/// Whether a row of this kind holds the cursor: a conversation always, a day's heading never.
+fn fd_stop_kind(kind: RowKind, headers: bool) -> bool {
+    kind == RowKind.Thread || (headers && kind != RowKind.Heading)
+}
+
+fn fd_first_stop(rows: Vec<Row>, from: u64, headers: bool) -> Option<u64> {
+    if from >= rows.len() { return .None }
+    for i in from..rows.len() {
+        if fd_stop_kind(rows[i].kind, headers) { return .Some(i) }
+    }
+    .None
+}
+
+fn fd_last_stop(rows: Vec<Row>, limit: u64, headers: bool) -> Option<u64> {
+    let end = std.num.min<u64>(limit, rows.len())
+    for k in 0..end {
+        let i = end - 1 - k
+        if fd_stop_kind(rows[i].kind, headers) { return .Some(i) }
+    }
+    .None
+}
+
+/// The row the cursor rests on: a conversation, or one of the grouped Feed's own rows. A mail
+/// command asks `Shell.cursor_row` instead, which is a conversation or nothing.
+fn fd_cursor(s: Shell) -> Option<u64> {
+    if s.feed.cursor < s.rows.len() && s.rows[s.feed.cursor].kind != RowKind.Heading { .Some(s.feed.cursor) } else { .None }
+}
+
+fn fd_capture(s: Shell) -> FdAnchor {
+    let old_off = s.feed.index.offset()
+    let lim = std.num.min<u64>(s.rows.len(), s.feed.index.len())
+    if lim == 0 { return FdAnchor { old_off } }
+    let from = std.num.min<u64>(s.feed.index.anchor.row, lim - 1)
+    for i in from..lim {
+        if s.rows[i].kind == RowKind.Thread && !s.rows[i].key.none() {
+            let top = s.feed.index.rows.top(i)
+            if top >= old_off {
+                return FdAnchor {
+                    has_key: true
+                    key: s.rows[i].key.clone()
+                    delta: top - old_off
+                    old_off
+                }
+            }
+        }
+    }
+    if s.rows[from].kind == RowKind.Thread && !s.rows[from].key.none() {
+        let top = s.feed.index.rows.top(from)
+        return FdAnchor {
+            has_key: true
+            key: s.rows[from].key.clone()
+            delta: top - old_off
+            old_off
+        }
+    }
+    FdAnchor { old_off }
+}
+
+fn fd_rebuild_with(mut s: Shell, keep: bool, saved: FdAnchor) {
+    let vh = fd_clean_view_h(s.feed.view_h)
+    let rh = fd_clean_row_h(s.feed.row_h)
+    s.feed.view_h = vh
+    s.feed.row_h = rh
+
+    let n = s.rows.len()
+    let head_u = ui.slab.units(HEADING_H)
+    let row_u = ui.slab.units(rh)
+    let heights = Vec.with_capacity<i64>(n)
+    let heads = Vec.with_capacity<bool>(n)
+    for i in 0..n {
+        let is_head = s.rows[i].kind == RowKind.Heading
+        heights.push(if is_head { head_u } else { row_u })
+        heads.push(is_head)
+    }
+
+    let cap = std.num.max<u64>(n, 1)
+    s.feed.index = ui.slab.VList.from(cap, 0, heights, heads, vh - dock_reach(vh), FD_OVER_PT)
+    s.feed.count = n
+
+    if keep {
+        if saved.has_key && s.row_of(saved.key) is .Some(ai) {
+            let target_off = s.feed.index.rows.top(ai) - saved.delta
+            let _ = s.feed.index.scroll_to(target_off)
+        } else {
+            let _ = s.feed.index.scroll_to(saved.old_off)
+        }
+    } else {
+        let _ = s.feed.index.scroll_to(0)
+    }
+
+    let old_cur = s.feed.cursor
+    let old_key = s.feed.cursor_key.clone()
+    let next_cur: Option<u64> = if !keep {
+        fd_first_thread_from(s.rows, 0)
+    } else if !old_key.none() && s.row_of(old_key) is .Some(ci) {
+        .Some(ci)
+    } else if old_key.none() && old_cur < n && s.rows[old_cur].kind != RowKind.Heading && s.rows[old_cur].kind != RowKind.Thread {
+        // One of the grouped Feed's own rows held the cursor and still does (the list was resized).
+        .Some(old_cur)
+    } else if fd_first_thread_from(s.rows, old_cur) is .Some(ci) {
+        .Some(ci)
+    } else {
+        fd_last_thread_before(s.rows, old_cur)
+    }
+
+    if next_cur is .Some(ci) {
+        let ck = s.rows[ci].key.clone()
+        s.feed.cursor = ci
+        s.feed.cursor_key = ck
+    } else {
+        s.feed.cursor = 0
+        s.feed.cursor_key = Key {}
+    }
+}
+
+/// Rebuilds the virtual list index after `s.rows` changed.
+pub fn feed_rebuild(mut s: Shell, keep: bool) {
+    let saved = if keep { fd_capture(s) } else { FdAnchor {} }
+    fd_rebuild_with(mut s, keep, saved)
+}
+
+/// Updates the list viewport height and conversation row height; rebuilds when either changed.
+pub fn feed_resize(mut s: Shell, view_h: f32, row_h: f32) -> bool {
+    let vh = fd_clean_view_h(view_h)
+    let rh = fd_clean_row_h(row_h)
+    if vh == s.feed.view_h && rh == s.feed.row_h { return false }
+    s.feed.view_h = vh
+    s.feed.row_h = rh
+    // The grouped Feed keeps the row at its top by its place: a header has no key to be found
+    // by (feed_groups.blood).
+    if s.fgroups.on { feed_groups_resize(mut s) } else { feed_rebuild(mut s, true) }
+    true
+}
+
+/// Moves the cursor by `delta` conversations (skipping headings), clamped at the ends, and reveals.
+/// In the grouped Feed a sender's header and the row that loads older mail are steps too.
+pub fn feed_step(mut s: Shell, delta: i64) -> bool {
+    let headers = fd_headers_stop(s)
+    fd_step(mut s, delta, headers)
+}
+
+/// The same over conversations alone: a range of picks runs from one conversation to another.
+pub fn feed_step_thread(mut s: Shell, delta: i64) -> bool {
+    fd_step(mut s, delta, false)
+}
+
+fn fd_step(mut s: Shell, delta: i64, headers: bool) -> bool {
+    let n = s.rows.len()
+    if n == 0 || delta == 0 { return false }
+    let has_cur = fd_cursor(s) is .Some(_)
+    let cur = s.feed.cursor
+
+    if delta > 0 {
+        let from: u64 = if has_cur { cur + 1 } else { std.num.min<u64>(cur, n) }
+        let rem: u64 = delta.to_u64()
+        let best: Option<u64> = .None
+        for i in from..n {
+            if fd_stop_kind(s.rows[i].kind, headers) {
+                best = .Some(i)
+                rem -= 1
+                if rem == 0 { break }
+            }
+        }
+        if best is .Some(target) && (!has_cur || target != cur) {
+            let ck = s.rows[target].key.clone()
+            s.feed.cursor = target
+            s.feed.cursor_key = ck
+            let _ = feed_reveal(mut s)
+            return true
+        }
+        return false
+    }
+
+    let steps: u64 = if delta == std.i64.MIN {
+        9223372036854775808u64
+    } else {
+        (0 - delta).to_u64()
+    }
+    let lim: u64 = if has_cur { cur } else { std.num.min<u64>(cur, n) }
+    let rem = steps
+    let best: Option<u64> = .None
+    for k in 0..lim {
+        let i = lim - 1 - k
+        if fd_stop_kind(s.rows[i].kind, headers) {
+            best = .Some(i)
+            rem -= 1
+            if rem == 0 { break }
+        }
+    }
+    if best is .Some(target) && (!has_cur || target != cur) {
+        let ck = s.rows[target].key.clone()
+        s.feed.cursor = target
+        s.feed.cursor_key = ck
+        let _ = feed_reveal(mut s)
+        return true
+    }
+    false
+}
+
+/// Moves the cursor by a viewport's worth of conversations (`floor(view_h / row_h) - 1`, at least 1).
+pub fn feed_page(mut s: Shell, down: bool) -> bool {
+    let rh = fd_clean_row_h(s.feed.row_h)
+    let vh = fd_clean_view_h(s.feed.view_h)
+    let fit = std.f32.floor((vh - dock_reach(vh)) / rh).to_i64()
+    let step: i64 = if fit > 2 { fit - 1 } else { 1 }
+    feed_step(mut s, if down { step } else { 0 - step })
+}
+
+/// Moves the cursor to the first (`!last`) or last (`last`) conversation and reveals it.
+pub fn feed_edge(mut s: Shell, last: bool) -> bool {
+    let headers = fd_headers_stop(s)
+    let target = if last {
+        fd_last_stop(s.rows, s.rows.len(), headers)
+    } else {
+        fd_first_stop(s.rows, 0, headers)
+    }
+    let .Some(idx) = target else {
+        if !last { return s.feed.index.scroll_to(0) }
+        return false
+    }
+    let moved = !(fd_cursor(s) is .Some(c) && c == idx)
+    let ck = s.rows[idx].key.clone()
+    s.feed.cursor = idx
+    s.feed.cursor_key = ck
+    let scrolled = if !last {
+        s.feed.index.scroll_to(0)
+    } else {
+        feed_reveal(mut s)
+    }
+    moved || scrolled
+}
+
+/// Moves the cursor to `row` when it is a conversation (or one of the grouped Feed's own rows)
+/// and reveals it.
+pub fn feed_goto(mut s: Shell, row: u64) -> bool {
+    if row >= s.rows.len() || s.rows[row].kind == RowKind.Heading { return false }
+    let moved = !(fd_cursor(s) is .Some(c) && c == row)
+    let ck = s.rows[row].key.clone()
+    s.feed.cursor = row
+    s.feed.cursor_key = ck
+    let scrolled = feed_reveal(mut s)
+    moved || scrolled
+}
+
+/// Keep the pointer target in sync without scrolling. A group header can take
+/// focus in the list but can never serve as the target of a mail action.
+pub fn feed_point(mut s: Shell, row: u64) -> bool {
+    if row >= s.rows.len() || !fd_stop_kind(s.rows[row].kind, fd_headers_stop(s)) { return false }
+    if fd_cursor(s) is .Some(c) && c == row { return false }
+    let ck = s.rows[row].key.clone()
+    s.feed.cursor = row
+    s.feed.cursor_key = ck
+    true
+}
+
+/// Scrolls the least distance needed to show the whole cursor conversation clear of any pinned heading.
+pub fn feed_reveal(mut s: Shell) -> bool {
+    let .Some(cur) = fd_cursor(s) else { return false }
+    if cur >= s.feed.index.len() { return false }
+    if s.rows.len() > 0 && s.rows[0].kind == RowKind.Heading {
+        if fd_first_stop(s.rows, 0, true) is .Some(first_t) && first_t == cur {
+            return s.feed.index.scroll_to(0)
+        }
+    }
+    let off = s.feed.index.offset()
+    let view = s.feed.index.view
+    let row_top = s.feed.index.rows.top(cur)
+    let row_h_u = s.feed.index.rows.height(cur)
+    if view <= row_h_u {
+        return s.feed.index.scroll_to(row_top)
+    }
+    let row_bot = row_top + row_h_u
+    let head_u: i64 = if s.feed.index.heads.top(cur) > 0 { ui.slab.units(HEADING_H) } else { 0 }
+    let top_pad: i64 = if view >= head_u + row_h_u { head_u } else { view - row_h_u }
+    let min_off = row_bot - view
+    let max_off = row_top - top_pad
+    if off < min_off {
+        return s.feed.index.scroll_to(min_off)
+    }
+    if off > max_off {
+        return s.feed.index.scroll_to(max_off)
+    }
+    false
+}
+
+/// Whether the cursor conversation's whole box sits inside the viewport clear of any pinned heading.
+pub fn feed_cursor_visible(s: Shell) -> bool {
+    let .Some(cur) = fd_cursor(s) else { return false }
+    if cur >= s.feed.index.len() { return false }
+    let view = s.feed.index.view
+    let row_h_u = s.feed.index.rows.height(cur)
+    if view <= 0 || view < row_h_u { return false }
+    let off = s.feed.index.offset()
+    let row_top = s.feed.index.rows.top(cur)
+    let row_bot = row_top + row_h_u
+    let head_u = ui.slab.units(HEADING_H)
+    let has_head = s.feed.index.heads.top(cur) > 0
+    let top_pad: i64 = if has_head && view >= head_u + row_h_u { head_u } else { 0 }
+    row_top >= off + top_pad && row_bot <= off + view
+}
+
+/// Scrolls by `dy` points (`dy > 0` moves content up), clamped to `[0, max(total - view, 0)]`.
+pub fn feed_scroll(mut s: Shell, dy: f32) -> bool {
+    if s.rows.len() == 0 || s.feed.index.len() == 0 { return false }
+    s.feed.index.scroll_by(dy)
+}
+
+/// Row index under `y` points from the viewport's top, or `None` outside the rows.
+pub fn feed_row_at(s: Shell, y: f32) -> Option<u64> {
+    if !std.f32.is_finite(y) || y < 0.0 || y >= s.feed.view_h { return .None }
+    let n = std.num.min<u64>(s.rows.len(), s.feed.index.len())
+    if n == 0 { return .None }
+    let total = s.feed.index.rows.total()
+    let at = s.feed.index.offset() + ui.slab.units(y)
+    if at < 0 || at >= total { return .None }
+    let row = s.feed.index.rows.seek(at).row
+    if row >= n { .None } else { .Some(row) }
+}
+
+/// Window of rows and sticky day heading for `v.list` to realize this frame.
+pub fn feed_at(s: Shell) -> ui.slab.ListAt {
+    let n = s.rows.len()
+    if n == 0 || s.feed.index.len() == 0 { return ui.slab.ListAt.none() }
+    let at = s.feed.index.shown()
+    let end = std.num.min<u64>(at.end, n)
+    let first = std.num.min<u64>(at.first, end)
+    let anchor = std.num.min<u64>(at.anchor, n - 1)
+    let sticky: Option<ui.slab.Sticky> = if at.sticky is .Some(st) && st.row < n {
+        .Some(st)
+    } else {
+        .None
+    }
+    ui.slab.ListAt { first, end, anchor, top: at.top, sticky, count: n }
+}
+
+/// Whether the list should ask for its next page.
+pub fn feed_wants_more(s: Shell) -> bool {
+    // A grouped Feed folds many rows into few: where it is scrolled says nothing of how much is
+    // read. It keeps a share loaded instead, and has its own row for older mail (feed_groups.blood).
+    if s.fgroups.on { return false }
+    let n = s.rows.len()
+    if n == 0 || s.list.next.len() == 0 || s.list.paging || s.list.loading { return false }
+    if s.feed.cursor + 10 >= n { return true }
+    if s.feed.index.len() == 0 { return false }
+    let total = s.feed.index.rows.total()
+    let off = s.feed.index.offset()
+    let view = s.feed.index.view
+    total <= off + view + view + view / 2
+}
+
+/// `(cursor_1_based, conversations_loaded)`, or `(0, 0)` when no conversation is listed.
+pub fn feed_position(s: Shell) -> (u64, u64) {
+    // In the grouped Feed: among the conversations as the service lists them, folded or not.
+    if s.fgroups.on { return feed_groups_position(s) }
+    let total: u64 = 0
+    let ord: u64 = 0
+    let has_cur = s.cursor_row() is .Some(_)
+    let cur = s.feed.cursor
+    for i in 0..s.rows.len() {
+        if s.rows[i].kind == RowKind.Thread {
+            total += 1
+            if has_cur && i == cur { ord = total }
+        }
+    }
+    if total == 0 { (0, 0) } else { (ord, total) }
+}
+
+/// Replaces `s.rows` with `page` and rebuilds the virtual list.
+pub fn rows_set(mut s: Shell, move page: Vec<Row>, keep: bool) {
+    // The grouped Feed's rows are the service's while they change, and are folded again after
+    // (feed_groups.blood): the same in `rows_take` and `rows_put`.
+    let fold = feed_groups_unfold(mut s)
+    let saved = if keep { fd_capture(s) } else { FdAnchor {} }
+    s.rows = move page
+    fd_rebuild_with(mut s, keep, saved)
+    // A pin moved the cursor's row to the list's top (or its undo moved it back): show it.
+    let shown = s.feed.reveal_next
+    if s.feed.reveal_next {
+        s.feed.reveal_next = false
+        let _ = feed_reveal(mut s)
+    }
+    // Picks belong to the conversations listed: one the list no longer holds is let go.
+    picks_prune(mut s)
+    let how: FgHow = if !keep { FgHow.Top } else if shown { FgHow.Reveal } else { FgHow.Stay }
+    feed_groups_refold(mut s, move fold, how)
+}
+
+/// Appends a later page, skipping duplicate conversations and empty or repeated headings.
+pub fn rows_append(mut s: Shell, move page: Vec<Row>) {
+    let fold = feed_groups_unfold(mut s)
+    let saved = fd_capture(s)
+    let has_active = false
+    let active_lbl = ""
+    for k in 0..s.rows.len() {
+        let idx = s.rows.len() - 1 - k
+        if s.rows[idx].kind == RowKind.Heading {
+            has_active = true
+            active_lbl = s.rows[idx].label.clone()
+            break
+        }
+    }
+
+    let has_pending = false
+    let pending_idx: u64 = 0
+    for i in 0..page.len() {
+        if page[i].kind == RowKind.Heading {
+            has_pending = true
+            pending_idx = i
+        } else if s.row_of(page[i].key) is .None {
+            if has_pending {
+                let h = page[pending_idx].clone()
+                if !has_active || active_lbl != h.label {
+                    has_active = true
+                    active_lbl = h.label.clone()
+                    s.rows.push(move h)
+                }
+                has_pending = false
+            }
+            s.rows.push(page[i].clone())
+        }
+    }
+    fd_rebuild_with(mut s, true, saved)
+    feed_groups_refold(mut s, move fold, FgHow.Stay)
+}
+
+/// Removes `key`'s conversation (and its heading when that leaves the heading empty).
+pub fn rows_take(mut s: Shell, key: Key) -> Removed {
+    let fold = feed_groups_unfold(mut s)
+    let out = fd_take(mut s, key)
+    feed_groups_refold(mut s, move fold, FgHow.Stay)
+    out
+}
+
+fn fd_take(mut s: Shell, key: Key) -> Removed {
+    let .Some(idx) = s.row_of(key) else { return Removed {} }
+    let saved = fd_capture(s)
+    let n = s.rows.len()
+    let take_head = idx > 0 && s.rows[idx - 1].kind == RowKind.Heading
+        && (idx + 1 >= n || s.rows[idx + 1].kind == RowKind.Heading)
+    let at: u64 = if take_head { idx - 1 } else { idx }
+    let count: u64 = if take_head { 2 } else { 1 }
+    let out: Vec<Row> = []
+    for _k in 0..count {
+        if at < s.rows.len() {
+            try {
+                let r = s.rows.remove(at)?
+                out.push(r)
+            } catch {
+                std.NotFound { .. } => ()
+            }
+        }
+    }
+    s.feed.cursor = at
+    s.feed.cursor_key = Key {}
+    fd_rebuild_with(mut s, true, saved)
+    // A picked conversation that left (done with while it was being read) is picked no more.
+    picks_prune(mut s)
+    Removed { at, rows: out }
+}
+
+/// Restores rows removed by `rows_take`, collapsing adjacent equal headings, and reveals the cursor.
+pub fn rows_put(mut s: Shell, removed: Removed) {
+    if removed.rows.len() == 0 { return }
+    let fold = feed_groups_unfold(mut s)
+    let saved = fd_capture(s)
+    let pos = std.num.min<u64>(removed.at, s.rows.len())
+    let restored_key = Key {}
+    let restored_idx = pos
+    let has_thread = false
+    let ins = pos
+    for i in 0..removed.rows.len() {
+        let r = removed.rows[i].clone()
+        if r.kind == RowKind.Thread {
+            has_thread = true
+            restored_idx = ins
+            if !r.key.none() { restored_key = r.key.clone() }
+        }
+        try {
+            s.rows.insert(ins, move r)?
+            ins += 1
+        } catch {
+            std.NotFound { .. } => ()
+        }
+    }
+
+    let j: u64 = 0
+    while j + 1 < s.rows.len() {
+        if s.rows[j].kind == RowKind.Heading && s.rows[j + 1].kind == RowKind.Heading
+            && s.rows[j].label == s.rows[j + 1].label {
+            try {
+                let _ = s.rows.remove(j + 1)?
+                if has_thread && j + 1 <= restored_idx && restored_idx > 0 {
+                    restored_idx -= 1
+                }
+            } catch {
+                std.NotFound { .. } => { j += 1 }
+            }
+        } else {
+            j += 1
+        }
+    }
+
+    if !restored_key.none() {
+        s.feed.cursor_key = restored_key
+        s.feed.cursor = restored_idx
+    } else {
+        s.feed.cursor = restored_idx
+        s.feed.cursor_key = Key {}
+    }
+    fd_rebuild_with(mut s, true, saved)
+    let _ = feed_reveal(mut s)
+    // The cursor is on the row put back: in the grouped Feed its sender is unfolded to show it.
+    feed_groups_refold(mut s, move fold, FgHow.Follow)
+}

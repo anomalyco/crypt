@@ -1,0 +1,164 @@
+/// The words a printed conversation says: one date and person form for every printed header,
+/// short addresses after web links, a message's files, a folded message's one-line start, and
+/// the quiet notes for partial threads and unshown pictures, following the Rust printout.
+namespace crypt
+
+fn pt_scalar_step(s: str, at: u64) -> u64 {
+    let n = s.len()
+    if at >= n { return 0 }
+    let step: u64 = 1
+    while at + step < n && !s.is_char_boundary(at + step) { step += 1 }
+    step
+}
+
+fn pt_space_step(text: str, at: u64) -> u64 {
+    let b = text.byte(at)
+    if b <= 32 || b == 127 { return 1 }
+    if b == 0xE2 && at + 2 < text.len() && text.byte(at + 1) == 0x80 {
+        let tail = text.byte(at + 2)
+        if tail == 0xA8 || tail == 0xA9 { return 3 }
+    }
+    0
+}
+
+/// The date every printed header says, on the person's clock:
+/// `"Wednesday 25 November 2026 at 9:24 PM"` (24-hour `"Wednesday 25 November 2026 at 21:24"`).
+pub fn print_date(ms: i64, c: Clock) -> str {
+    let d = txt_civil(ms, c.offset_s)
+    let wd = txt_weekday_long(d.weekday)
+    let mon = txt_month_long(d.month)
+    let tm = txt_fmt_time(d.hour, d.minute, c.hour12)
+    "$wd ${d.day} $mon ${d.year} at $tm"
+}
+
+/// Who a printed header row names (`"Ana Ruiz <ana@north-quay.example>"`), or the address alone.
+pub fn print_person(name: str, address: str) -> str {
+    let clean = std.text.trim(name)
+    if address.len() == 0 { return clean }
+    if clean.len() == 0 || std.text.eq_ignore_ascii_case(clean, address) { return address.clone() }
+    "$clean <$address>"
+}
+
+/// Where a link goes, short enough to print after it: host and path up to 34 characters
+/// without its scheme, leading `"www."` or query (`"shop.example/p…"`).
+pub fn print_short_address(href: str) -> str {
+    let n = href.len()
+    let scheme = std.text.find(href, "://") ?? n
+    let from: u64 = if scheme < n { scheme + 3 } else { 0 }
+    if from + 4 <= n && std.text.matches_at(href, from, "www.") { from += 4 }
+    let end = from
+    let cut = false
+    while end < n {
+        let b = href.byte(end)
+        if b == '?' || b == '#' {
+            cut = true
+            break
+        }
+        end += 1
+    }
+    while end > from && href.byte(end - 1) == '/' { end -= 1 }
+    let at = from
+    let chars: u64 = 0
+    while at < end {
+        if chars == 34 {
+            end = at
+            cut = true
+            break
+        }
+        at += pt_scalar_step(href, at)
+        chars += 1
+    }
+    if !cut { return href[from..end].clone() }
+    let out = std.text.with_capacity(end - from + 3)
+    out.push(href[from..end])
+    out.push("…")
+    out
+}
+
+/// The short address printed after a web link's words (`"example.com/r/2026…"`), or `""`
+/// when it is not an `http(s)` link or its words already name the host.
+pub fn print_link_note(label: str, href: str) -> str {
+    let clean = std.text.trim(href)
+    let n = clean.len()
+    let after: u64 = if paper.word_at(clean, 0, "http://") { 7 }
+        else if paper.word_at(clean, 0, "https://") { 8 }
+        else { return "" }
+    let end = after
+    while end < n && clean.byte(end) != '/' && clean.byte(end) != '?' && clean.byte(end) != '#' {
+        end += 1
+    }
+    while after + 4 <= end && std.text.matches_at(clean, after, "www.") { after += 4 }
+    if after >= end { return print_short_address(clean) }
+    let host = std.text.ascii_lower_str(clean[after..end].clone())
+    let words = std.text.ascii_lower_str(label)
+    if !words.contains(host) { return print_short_address(clean) }
+    ""
+}
+
+/// One line naming a message's files with their sizes (`"File: report.pdf (1.2 MB)"`), or `""`.
+pub fn print_files(files: Vec<FileMeta>) -> str {
+    let n = files.len()
+    if n == 0 { return "" }
+    let out = std.text.with_capacity(n * 32)
+    out.push(if n == 1 { "File: " } else { "Files: " })
+    for i in 0..n {
+        if i > 0 { out.push(", ") }
+        if files[i].name.len() > 0 { out.push(files[i].name) } else { out.push("Attachment") }
+        out.push(" (")
+        out.push(fmt_size(files[i].size))
+        out.push(")")
+    }
+    out
+}
+
+/// What a partial printout holds (`"The newest 50 of 259 messages."`), or `""` when all show.
+pub fn print_scope(shown: u64, total: u64) -> str {
+    if total <= shown { return "" }
+    "The newest ${fmt_count(shown)} of ${fmt_count(total)} messages."
+}
+
+/// Unshown pictures note (`"22 pictures weren’t shown in Crypt, so they aren’t printed."`), or `""`.
+pub fn print_pictures(n: u64) -> str {
+    if n == 0 { return "" }
+    if n == 1 { return "1 picture wasn’t shown in Crypt, so it isn’t printed." }
+    "${fmt_count(n)} pictures weren’t shown in Crypt, so they aren’t printed."
+}
+
+/// A message's start collapsed onto one trimmed line of at most `max_bytes` UTF-8 bytes
+/// (`"  Hi\n\n there\tyou  "` -> `"Hi there you"`).
+pub fn print_one_line(text: str, max_bytes: u64) -> str {
+    if max_bytes == 0 { return "" }
+    let n = text.len()
+    let out = std.text.with_capacity(std.num.min(n, max_bytes))
+    let gap = false
+    let at: u64 = 0
+    while at < n {
+        let ws = pt_space_step(text, at)
+        if ws > 0 {
+            if out.len() > 0 { gap = true }
+            at += ws
+        } else {
+            let extra: u64 = if gap { 1 } else { 0 }
+            let end = at
+            let cut = false
+            while end < n && pt_space_step(text, end) == 0 {
+                let step = pt_scalar_step(text, end)
+                if out.len() + extra + (end - at) + step > max_bytes {
+                    cut = true
+                    break
+                }
+                end += step
+            }
+            if end > at {
+                if gap {
+                    out.push(" ")
+                    gap = false
+                }
+                out.push(text[at..end])
+            }
+            if cut { break }
+            at = end
+        }
+    }
+    out
+}

@@ -1,0 +1,1369 @@
+/// IMAP4rev1 / QRESYNC / CONDSTORE incremental wire response decoder, sequence-set codecs,
+/// quoted astring encoder and INTERNALDATE timestamp parser. Pure and sans-I/O.
+namespace provider
+
+@derive(Copy)
+enum ImapwWait {
+    Line
+    KeepLiteral { count: u64 }
+    SkipLiteral { remaining: u64 }
+}
+
+struct ImapwSeg {
+    line: Vec<u8>
+    lit: Option<Vec<u8>> = .None
+}
+
+@derive(Copy)
+enum ImapwLitEnd {
+    None
+    Announced { prefix_end: u64, count: u64 }
+}
+
+@derive(Copy)
+struct ImapwCursor {
+    seg: u64 = 0
+    pos: u64 = 0
+}
+
+enum ImapwNstring {
+    Bad
+    Nil
+    Bytes { data: Vec<u8> }
+}
+
+struct ImapwQuoted {
+    bytes: Vec<u8>
+    next: u64
+}
+
+struct ImapwStatusTail {
+    code: ImapCode
+    text: str
+}
+
+/// Incremental IMAP response decoder over `LineBuffer`, framing multi-literal responses and
+/// skipping oversized literals in place without losing stream synchronisation.
+pub struct ImapDecoder {
+    limits: ImapLimits
+    buf: LineBuffer
+    poison: Option<ProviderError> = .None
+    wait: ImapwWait = .Line
+    segs: Vec<ImapwSeg> = []
+    cur_line: Vec<u8> = []
+    started: bool = false
+    can_lit: bool = false
+    oversized: bool = false
+    kept_bytes: u64 = 0
+    in_flight_raw: u64 = 0
+}
+
+pub fn ImapDecoder.new(limits: ImapLimits) -> ImapDecoder {
+    ImapDecoder {
+        limits,
+        buf: LineBuffer.new(limits.max_line),
+    }
+}
+
+pub fn ImapDecoder.push(mut d: ImapDecoder, bytes: [u8]) {
+    d.buf.push(bytes)
+}
+
+pub fn ImapDecoder.pending(d: ImapDecoder) -> u64 {
+    let buffered: u64 = d.buf.buffered()
+    if 18446744073709551615 - d.in_flight_raw < buffered {
+        18446744073709551615
+    } else {
+        d.in_flight_raw + buffered
+    }
+}
+
+fn imapw_add_sat(a: u64, b: u64) -> u64 {
+    if 18446744073709551615 - a < b { 18446744073709551615 } else { a + b }
+}
+
+/// Whether a response whose first line is `line` may announce literals: starts with `* ` and
+/// its first word after `* ` is not OK, NO, BAD, BYE or PREAUTH.
+fn imapw_can_carry_literal(line: [u8]) -> bool {
+    if line.len() < 2 || line[0] != '*' || line[1] != ' ' { return false }
+    let ws: u64 = scan_spaces(line, 2, line.len())
+    if ws >= line.len() { return false }
+    let we: u64 = std.bytes.find_byte2(line, ws, line.len(), ' ', '[')
+    if scan_is(line, ws, we, "OK")
+        || scan_is(line, ws, we, "NO")
+        || scan_is(line, ws, we, "BAD")
+        || scan_is(line, ws, we, "BYE")
+        || scan_is(line, ws, we, "PREAUTH")
+    {
+        return false
+    }
+    true
+}
+
+/// Whether a line of a literal-capable response ends by announcing a literal: `{digits}` or
+/// `{digits+}`. A quoted string cannot hold a line break, so the end of a line is never inside
+/// one and the braces need no quote tracking. Fails `.Protocol` when the count does not fit.
+fn imapw_line_literal(line: [u8]) -> ImapwLitEnd fails { ProviderError } {
+    let n: u64 = line.len()
+    if n < 3 || line[n - 1] != '}' { return .None }
+    let end: u64 = n - 1
+    let num_end: u64 = if line[end - 1] == '+' { end - 1 } else { end }
+    let open: u64 = num_end
+    while open > 0 && line[open - 1] >= '0' && line[open - 1] <= '9' {
+        open -= 1
+    }
+    if open == num_end || open == 0 || line[open - 1] != '{' { return .None }
+    let .Some(count) = scan_u64(line, open, num_end) else { fail .Protocol }
+    .Announced { prefix_end: open - 1, count }
+}
+
+pub fn ImapDecoder.next(mut d: ImapDecoder) -> Option<ImapResponse> fails { ProviderError } {
+    if d.poison is .Some(e) { fail e.clone() }
+    while true {
+        match d.wait {
+            .Line => {
+                let before: u64 = d.buf.buffered()
+                let maybe_line: Option<Vec<u8>> = try {
+                    d.buf.next_line()?
+                } catch {
+                    e => {
+                        d.poison = .Some(e.clone())
+                        fail e
+                    },
+                }
+                let .Some(line) = maybe_line else { return .None }
+                let consumed: u64 = if before >= d.buf.buffered() { before - d.buf.buffered() } else { 0 }
+                d.in_flight_raw = imapw_add_sat(d.in_flight_raw, consumed)
+                if line.len() > d.limits.max_response || d.kept_bytes > d.limits.max_response - line.len() {
+                    d.poison = .Some(ProviderError.Limit)
+                    fail .Limit
+                }
+                d.kept_bytes += line.len()
+                if !d.started {
+                    d.started = true
+                    d.can_lit = imapw_can_carry_literal(line)
+                }
+                let lit_end: ImapwLitEnd = if d.can_lit {
+                    try {
+                        imapw_line_literal(line)?
+                    } catch {
+                        e => {
+                            d.poison = .Some(e.clone())
+                            fail e
+                        },
+                    }
+                } else {
+                    .None
+                }
+                match lit_end {
+                    .Announced { prefix_end, count } => {
+                        if d.oversized || count > d.limits.max_literal {
+                            // Nothing more of this response is kept: its literals are passed
+                            // over byte for byte so the stream stays in step.
+                            d.oversized = true
+                            d.segs.clear()
+                            d.cur_line.clear()
+                            if count > 0 { d.wait = .SkipLiteral { remaining: count } }
+                        } else {
+                            if count > d.limits.max_response || d.kept_bytes > d.limits.max_response - count {
+                                d.poison = .Some(ProviderError.Limit)
+                                fail .Limit
+                            }
+                            d.kept_bytes += count
+                            let prefix: Vec<u8> = []
+                            prefix.push_bytes(line.view_of()[0..prefix_end])
+                            if count == 0 {
+                                d.segs.push(ImapwSeg { line: prefix, lit: .Some([]) })
+                                d.wait = .Line
+                            } else {
+                                d.cur_line = prefix
+                                d.wait = .KeepLiteral { count }
+                            }
+                        }
+                    },
+                    .None => {
+                        let was_oversized: bool = d.oversized
+                        let segs: Vec<ImapwSeg> = std.mem.replace(mut d.segs, [])
+                        d.cur_line.clear()
+                        d.started = false
+                        d.can_lit = false
+                        d.oversized = false
+                        d.kept_bytes = 0
+                        d.in_flight_raw = 0
+                        d.wait = .Line
+                        if was_oversized {
+                            return .Some(ImapResponse.Skipped("oversized"))
+                        }
+                        segs.push(ImapwSeg { line, lit: .None })
+                        let resp: ImapResponse = try {
+                            imapw_parse_response(segs, d.limits)?
+                        } catch {
+                            e => {
+                                d.poison = .Some(e.clone())
+                                fail e
+                            },
+                        }
+                        return .Some(resp)
+                    },
+                }
+            },
+            .KeepLiteral { count } => {
+                let .Some(lit) = d.buf.take(count) else { return .None }
+                d.in_flight_raw = imapw_add_sat(d.in_flight_raw, count)
+                let prefix: Vec<u8> = std.mem.replace(mut d.cur_line, [])
+                d.segs.push(ImapwSeg { line: prefix, lit: .Some(lit) })
+                d.wait = .Line
+            },
+            .SkipLiteral { remaining } => {
+                let dropped: u64 = d.buf.skip(remaining)
+                d.in_flight_raw = imapw_add_sat(d.in_flight_raw, dropped)
+                let left: u64 = if remaining >= dropped { remaining - dropped } else { 0 }
+                if left > 0 {
+                    d.wait = .SkipLiteral { remaining: left }
+                    return .None
+                }
+                d.wait = .Line
+            },
+        }
+    }
+    .None
+}
+
+// --- Cursor primitives over framed segments ---
+
+fn imapw_at_end(segs: Vec<ImapwSeg>, c: ImapwCursor) -> bool {
+    if c.seg >= segs.len() { return true }
+    c.pos >= segs[c.seg].line.len() && segs[c.seg].lit is .None
+}
+
+fn imapw_peek(segs: Vec<ImapwSeg>, c: ImapwCursor) -> Option<u8> {
+    if c.seg >= segs.len() { return .None }
+    if c.pos >= segs[c.seg].line.len() { return .None }
+    .Some(segs[c.seg].line[c.pos])
+}
+
+fn imapw_eat_byte(segs: Vec<ImapwSeg>, mut c: ImapwCursor, want: u8) -> bool {
+    if c.seg >= segs.len() { return false }
+    if c.pos >= segs[c.seg].line.len() { return false }
+    if segs[c.seg].line[c.pos] != want { return false }
+    c.pos += 1
+    true
+}
+
+fn imapw_skip_spaces(segs: Vec<ImapwSeg>, mut c: ImapwCursor) {
+    if c.seg >= segs.len() { return }
+    let n: u64 = segs[c.seg].line.len()
+    c.pos = scan_spaces(segs[c.seg].line, c.pos, n)
+}
+
+fn imapw_has_literal(segs: Vec<ImapwSeg>, c: ImapwCursor) -> bool {
+    c.seg < segs.len() && c.pos == segs[c.seg].line.len() && segs[c.seg].lit is .Some(_)
+}
+
+fn imapw_take_literal(segs: Vec<ImapwSeg>, mut c: ImapwCursor) -> Option<Vec<u8>> {
+    if c.seg >= segs.len() { return .None }
+    if c.pos != segs[c.seg].line.len() { return .None }
+    let .Some(bytes) = segs[c.seg].lit else { return .None }
+    let out: Vec<u8> = bytes.clone()
+    c.seg += 1
+    c.pos = 0
+    .Some(out)
+}
+
+fn imapw_skip_literal(segs: Vec<ImapwSeg>, mut c: ImapwCursor) -> bool {
+    if c.seg >= segs.len() { return false }
+    if c.pos != segs[c.seg].line.len() { return false }
+    if segs[c.seg].lit is .None { return false }
+    c.seg += 1
+    c.pos = 0
+    true
+}
+
+fn imapw_read_quoted_at(line: [u8], start: u64) -> Option<ImapwQuoted> {
+    if start >= line.len() || line[start] != '"' { return .None }
+    let i: u64 = start + 1
+    let out: Vec<u8> = []
+    while i < line.len() {
+        let b: u8 = line[i]
+        if b == '\\' {
+            if i + 1 >= line.len() { return .None }
+            out.push(line[i + 1])
+            i += 2
+        } else if b == '"' {
+            return .Some(ImapwQuoted { bytes: out, next: i + 1 })
+        } else {
+            out.push(b)
+            i += 1
+        }
+    }
+    .None
+}
+
+fn imapw_skip_quoted_at(line: [u8], start: u64) -> Option<u64> {
+    if start >= line.len() || line[start] != '"' { return .None }
+    let i: u64 = start + 1
+    while i < line.len() {
+        let b: u8 = line[i]
+        if b == '\\' {
+            if i + 1 >= line.len() { return .None }
+            i += 2
+        } else if b == '"' {
+            return .Some(i + 1)
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+fn imapw_cursor_quoted(segs: Vec<ImapwSeg>, mut c: ImapwCursor) -> Option<Vec<u8>> {
+    if c.seg >= segs.len() { return .None }
+    let seg_idx: u64 = c.seg
+    let p: u64 = c.pos
+    let .Some(quoted) = imapw_read_quoted_at(segs[seg_idx].line, p) else { return .None }
+    c.pos = quoted.next
+    .Some(quoted.bytes)
+}
+
+fn imapw_cursor_token(segs: Vec<ImapwSeg>, mut c: ImapwCursor) -> Option<Vec<u8>> {
+    if c.seg >= segs.len() { return .None }
+    let seg_idx: u64 = c.seg
+    let start: u64 = c.pos
+    let n: u64 = segs[seg_idx].line.len()
+    let i: u64 = start
+    while i < n {
+        let b: u8 = segs[seg_idx].line[i]
+        if b <= ' ' || b == '(' || b == ')' || b == '"' || b == '{' { break }
+        i += 1
+    }
+    if i == start { return .None }
+    let out: Vec<u8> = []
+    out.push_bytes(segs[seg_idx].line.view_of()[start..i])
+    c.pos = i
+    .Some(out)
+}
+
+fn imapw_read_nstring(segs: Vec<ImapwSeg>, mut c: ImapwCursor) -> ImapwNstring {
+    if imapw_take_literal(segs, mut c) is .Some(lit) {
+        return .Bytes(lit)
+    }
+    if imapw_peek(segs, c) == .Some('"') {
+        let .Some(q) = imapw_cursor_quoted(segs, mut c) else { return .Bad }
+        return .Bytes(q)
+    }
+    let .Some(tok) = imapw_cursor_token(segs, mut c) else { return .Bad }
+    if scan_is(tok, 0, tok.len(), "NIL") {
+        return .Nil
+    }
+    .Bad
+}
+
+fn imapw_read_string(segs: Vec<ImapwSeg>, mut c: ImapwCursor) -> Option<str> {
+    if imapw_take_literal(segs, mut c) is .Some(lit) {
+        return .Some(std.text.from_utf8_lossy(lit))
+    }
+    if imapw_peek(segs, c) == .Some('"') {
+        let .Some(q) = imapw_cursor_quoted(segs, mut c) else { return .None }
+        return .Some(std.text.from_utf8_lossy(q))
+    }
+    .None
+}
+
+fn imapw_read_astring(segs: Vec<ImapwSeg>, mut c: ImapwCursor) -> Option<str> {
+    if imapw_read_string(segs, mut c) is .Some(s) {
+        return .Some(s)
+    }
+    let .Some(tok) = imapw_cursor_token(segs, mut c) else { return .None }
+    .Some(std.text.from_utf8_lossy(tok))
+}
+
+/// Generic skipper for arbitrary IMAP FETCH values (ENVELOPE, BODYSTRUCTURE, BODY, X-GM-*, etc.).
+/// Understands nested parentheses, quoted strings with escapes, literals, NIL, numbers and atoms.
+fn imapw_skip_value(segs: Vec<ImapwSeg>, mut c: ImapwCursor) -> bool {
+    if imapw_skip_literal(segs, mut c) { return true }
+    let .Some(first) = imapw_peek(segs, c) else { return false }
+    if first == ')' { return false }
+    if first == '"' {
+        let seg_idx: u64 = c.seg
+        let .Some(next_pos) = imapw_skip_quoted_at(segs[seg_idx].line, c.pos) else { return false }
+        c.pos = next_pos
+        return true
+    }
+    if first == '(' {
+        c.pos += 1
+        let depth: u64 = 1
+        while depth > 0 {
+            imapw_skip_spaces(segs, mut c)
+            if imapw_skip_literal(segs, mut c) {
+                continue
+            }
+            let .Some(ch) = imapw_peek(segs, c) else { return false }
+            if ch == '(' {
+                depth += 1
+                c.pos += 1
+            } else if ch == ')' {
+                depth -= 1
+                c.pos += 1
+            } else if ch == '"' {
+                let seg_idx: u64 = c.seg
+                let .Some(next_pos) = imapw_skip_quoted_at(segs[seg_idx].line, c.pos) else { return false }
+                c.pos = next_pos
+            } else {
+                let seg_idx: u64 = c.seg
+                let n: u64 = segs[seg_idx].line.len()
+                let i: u64 = c.pos
+                while i < n {
+                    let tb: u8 = segs[seg_idx].line[i]
+                    if tb == ' ' || tb == '(' || tb == ')' || tb == '"' { break }
+                    i += 1
+                }
+                if i == c.pos { return false }
+                c.pos = i
+            }
+        }
+        return true
+    }
+    if imapw_cursor_token(segs, mut c) is .None { return false }
+    true
+}
+
+// --- Response codes and status lines ---
+
+fn imapw_trim_end_spaces(bytes: [u8], from: u64, to: u64) -> u64 {
+    let end: u64 = to
+    while end > from && bytes[end - 1] == ' ' {
+        end -= 1
+    }
+    end
+}
+
+fn imapw_split_atoms_upper(bytes: [u8], from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = scan_spaces(bytes, from, to)
+    while i < to {
+        let j: u64 = std.bytes.find_byte(bytes, i, to, ' ')
+        out.push(scan_upper(bytes, i, j))
+        i = scan_spaces(bytes, j, to)
+    }
+    out
+}
+
+fn imapw_parse_paren_flags(bytes: [u8], from: u64, to: u64) -> Option<Vec<str>> {
+    let s: u64 = scan_spaces(bytes, from, to)
+    let e: u64 = imapw_trim_end_spaces(bytes, s, to)
+    if e < s + 2 || bytes[s] != '(' || bytes[e - 1] != ')' { return .None }
+    let out: Vec<str> = []
+    let i: u64 = scan_spaces(bytes, s + 1, e - 1)
+    while i < e - 1 {
+        let j: u64 = i
+        while j < e - 1 {
+            let b: u8 = bytes[j]
+            if b == ' ' { break }
+            if b < 0x20 || b == '(' || b == ')' || b == '"' || b == '{' { return .None }
+            j += 1
+        }
+        if j == i { return .None }
+        out.push(scan_text(bytes, i, j))
+        i = scan_spaces(bytes, j, e - 1)
+    }
+    .Some(out)
+}
+
+fn imapw_parse_code(line: [u8], from: u64, to: u64) -> ImapCode {
+    let s: u64 = scan_spaces(line, from, to)
+    let e: u64 = imapw_trim_end_spaces(line, s, to)
+    if s >= e {
+        return ImapCode.Other { name: "", text: "" }
+    }
+    let sp: u64 = std.bytes.find_byte(line, s, e, ' ')
+    let name: str = scan_upper(line, s, sp)
+    let arg_s: u64 = scan_spaces(line, sp, e)
+    let has_args: bool = arg_s < e
+
+    if name == "ALERT" && !has_args { return .Alert }
+    if name == "READ-ONLY" && !has_args { return .ReadOnly }
+    if name == "READ-WRITE" && !has_args { return .ReadWrite }
+    if name == "TRYCREATE" && !has_args { return .TryCreate }
+    if name == "NOMODSEQ" && !has_args { return .NoModSeq }
+    if name == "UIDNOTSTICKY" && !has_args { return .UidNotSticky }
+    if name == "CLOSED" && !has_args { return .Closed }
+
+    if name == "CAPABILITY" && has_args {
+        let caps: Vec<str> = imapw_split_atoms_upper(line, arg_s, e)
+        if caps.len() > 0 { return .Capability(caps) }
+    }
+    if name == "PERMANENTFLAGS" && has_args {
+        if imapw_parse_paren_flags(line, arg_s, e) is .Some(flags) {
+            return .PermanentFlags(flags)
+        }
+    }
+    if name == "UIDNEXT" && has_args {
+        if scan_u32(line, arg_s, e) is .Some(n) && n > 0 {
+            return .UidNext(n)
+        }
+    }
+    if name == "UIDVALIDITY" && has_args {
+        if scan_u32(line, arg_s, e) is .Some(n) && n > 0 {
+            return .UidValidity(n)
+        }
+    }
+    if name == "UNSEEN" && has_args {
+        if scan_u32(line, arg_s, e) is .Some(n) && n > 0 {
+            return .Unseen(n)
+        }
+    }
+    if name == "HIGHESTMODSEQ" && has_args {
+        if scan_u64(line, arg_s, e) is .Some(n) && n > 0 {
+            return .HighestModSeq(n)
+        }
+    }
+    if name == "APPENDUID" && has_args {
+        let sp1: u64 = std.bytes.find_byte(line, arg_s, e, ' ')
+        let a2: u64 = scan_spaces(line, sp1, e)
+        if sp1 < e && a2 < e {
+            if scan_u32(line, arg_s, sp1) is .Some(v) && v > 0 {
+                if scan_u32(line, a2, e) is .Some(u) && u > 0 {
+                    return .AppendUid { validity: v, uid: u }
+                }
+            }
+        }
+    }
+    if name == "COPYUID" && has_args {
+        let sp1: u64 = std.bytes.find_byte(line, arg_s, e, ' ')
+        let a2: u64 = scan_spaces(line, sp1, e)
+        let sp2: u64 = std.bytes.find_byte(line, a2, e, ' ')
+        let a3: u64 = scan_spaces(line, sp2, e)
+        let sp3: u64 = std.bytes.find_byte(line, a3, e, ' ')
+        if sp1 < e && a2 < e && sp2 < e && a3 < e && sp3 == e {
+            if scan_u32(line, arg_s, sp1) is .Some(v) && v > 0 {
+                if imap_parse_set(line[a2..sp2]) is .Some(src) {
+                    if imap_parse_set(line[a3..e]) is .Some(dst) {
+                        return .CopyUid { validity: v, from: src, to: dst }
+                    }
+                }
+            }
+        }
+    }
+
+    let rest_text: str = if has_args { safe_text(line[arg_s..to], 160) } else { "" }
+    ImapCode.Other { name, text: rest_text }
+}
+
+fn imapw_status_tail(line: [u8], after_status: u64) -> ImapwStatusTail {
+    let n: u64 = line.len()
+    let i: u64 = scan_spaces(line, after_status, n)
+    if i >= n {
+        return ImapwStatusTail { code: .Absent, text: "" }
+    }
+    if line[i] == '[' {
+        let close: u64 = std.bytes.find_byte(line, i + 1, n, ']')
+        if close < n {
+            let code: ImapCode = imapw_parse_code(line, i + 1, close)
+            let ts: u64 = scan_spaces(line, close + 1, n)
+            let text: str = if ts >= n { "" } else { safe_text(line[ts..n], 160) }
+            return ImapwStatusTail { code, text }
+        }
+    }
+    ImapwStatusTail { code: .Absent, text: safe_text(line[i..n], 160) }
+}
+
+// --- Specific untagged response parsers ---
+
+fn imapw_parse_search(line: [u8], after_kw: u64, limits: ImapLimits) -> ImapResponse {
+    let n: u64 = line.len()
+    if after_kw < n && line[after_kw] != ' ' {
+        return .Skipped("unknown")
+    }
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let i: u64 = scan_spaces(line, after_kw, n)
+    while i < n {
+        let j: u64 = std.bytes.find_byte(line, i, n, ' ')
+        starts.push(i)
+        ends.push(j)
+        i = scan_spaces(line, j, n)
+    }
+    let count: u64 = starts.len()
+    if count >= 2 && scan_is(line, starts[count - 2], ends[count - 2], "(MODSEQ") {
+        let ls: u64 = starts[count - 1]
+        let le: u64 = ends[count - 1]
+        if le > ls + 1 && line[le - 1] == ')' && scan_u64(line, ls, le - 1) is .Some(_) {
+            count -= 2
+        }
+    } else if count >= 3
+        && scan_is(line, starts[count - 3], ends[count - 3], "(MODSEQ")
+        && ends[count - 1] == starts[count - 1] + 1
+        && line[starts[count - 1]] == ')'
+        && scan_u64(line, starts[count - 2], ends[count - 2]) is .Some(_)
+    {
+        count -= 3
+    }
+    if count > limits.max_rows {
+        return .Skipped("search")
+    }
+    let ids: Vec<u32> = []
+    for k in 0..count {
+        let .Some(uid) = scan_u32(line, starts[k], ends[k]) else {
+            return .Skipped("search")
+        }
+        if uid == 0 {
+            return .Skipped("search")
+        }
+        ids.push(uid)
+    }
+    .Search(ids)
+}
+
+fn imapw_parse_esearch(segs: Vec<ImapwSeg>, after_kw: u64, limits: ImapLimits) -> ImapResponse {
+    let first_len: u64 = segs[0].line.len()
+    if after_kw < first_len && segs[0].line[after_kw] != ' ' {
+        return .Skipped("unknown")
+    }
+    let c: ImapwCursor = ImapwCursor { seg: 0, pos: after_kw }
+    imapw_skip_spaces(segs, mut c)
+    if imapw_at_end(segs, c) {
+        return .Search([])
+    }
+    if c.pos + 5 <= segs[c.seg].line.len() && scan_is(segs[c.seg].line, c.pos, c.pos + 5, "(TAG ") {
+        c.pos += 5
+        imapw_skip_spaces(segs, mut c)
+        if imapw_read_astring(segs, mut c) is .None {
+            return .Skipped("search")
+        }
+        imapw_skip_spaces(segs, mut c)
+        if !imapw_eat_byte(segs, mut c, ')') {
+            return .Skipped("search")
+        }
+        if imapw_at_end(segs, c) {
+            return .Search([])
+        }
+        if !imapw_eat_byte(segs, mut c, ' ') {
+            return .Skipped("search")
+        }
+        imapw_skip_spaces(segs, mut c)
+        if imapw_at_end(segs, c) {
+            return .Search([])
+        }
+    }
+    if c.seg + 1 != segs.len() {
+        return .Skipped("search")
+    }
+    let .Some(marker) = imapw_cursor_token(segs, mut c) else {
+        return .Skipped("search")
+    }
+    if !scan_is(marker, 0, marker.len(), "UID") {
+        return .Skipped("search")
+    }
+    imapw_skip_spaces(segs, mut c)
+    let has_all: bool = false
+    let ids: Vec<u32> = []
+    let seen_count: Option<u64> = .None
+    let has_min: bool = false
+    let has_max: bool = false
+    while !imapw_at_end(segs, c) {
+        let .Some(key) = imapw_cursor_token(segs, mut c) else {
+            return .Skipped("search")
+        }
+        if !imapw_eat_byte(segs, mut c, ' ') {
+            return .Skipped("search")
+        }
+        imapw_skip_spaces(segs, mut c)
+        let .Some(val) = imapw_cursor_token(segs, mut c) else {
+            return .Skipped("search")
+        }
+        if scan_is(key, 0, key.len(), "ALL") {
+            if has_all { return .Skipped("search") }
+            let .Some(ranges) = imap_parse_set(val) else { return .Skipped("search") }
+            let .Some(expanded) = imap_set_expand(ranges, limits.max_rows) else { return .Skipped("search") }
+            has_all = true
+            ids = expanded
+        } else if scan_is(key, 0, key.len(), "COUNT") {
+            if seen_count is .Some(_) { return .Skipped("search") }
+            let .Some(cnt) = scan_u64(val, 0, val.len()) else { return .Skipped("search") }
+            seen_count = .Some(cnt)
+        } else if scan_is(key, 0, key.len(), "MIN") {
+            if has_min { return .Skipped("search") }
+            let .Some(mn) = scan_u32(val, 0, val.len()) else { return .Skipped("search") }
+            if mn == 0 { return .Skipped("search") }
+            has_min = true
+        } else if scan_is(key, 0, key.len(), "MAX") {
+            if has_max { return .Skipped("search") }
+            let .Some(mx) = scan_u32(val, 0, val.len()) else { return .Skipped("search") }
+            if mx == 0 { return .Skipped("search") }
+            has_max = true
+        } else {
+            return .Skipped("search")
+        }
+        imapw_skip_spaces(segs, mut c)
+    }
+    if (has_min || has_max) && !has_all {
+        return .Skipped("search")
+    }
+    if seen_count is .Some(cnt) && cnt != ids.len() {
+        return .Skipped("search")
+    }
+    .Search(ids)
+}
+
+fn imapw_parse_vanished(line: [u8], after_kw: u64) -> ImapResponse {
+    let n: u64 = line.len()
+    if after_kw >= n || line[after_kw] != ' ' {
+        return .Skipped("unknown")
+    }
+    let i: u64 = scan_spaces(line, after_kw, n)
+    let earlier: bool = false
+    if i + 9 <= n && scan_is(line, i, i + 9, "(EARLIER)") {
+        earlier = true
+        if i + 9 >= n || line[i + 9] != ' ' {
+            return .Skipped("unknown")
+        }
+        i = scan_spaces(line, i + 9, n)
+    }
+    let e: u64 = imapw_trim_end_spaces(line, i, n)
+    if i >= e {
+        return .Skipped("unknown")
+    }
+    let .Some(uids) = imap_parse_set(line[i..e]) else {
+        return .Skipped("unknown")
+    }
+    .Vanished { earlier, uids }
+}
+
+fn imapw_parse_list(segs: Vec<ImapwSeg>, after_kw: u64) -> ImapResponse {
+    let first_len: u64 = segs[0].line.len()
+    if after_kw >= first_len || segs[0].line[after_kw] != ' ' {
+        return .Skipped("unknown")
+    }
+    let c: ImapwCursor = ImapwCursor { seg: 0, pos: after_kw }
+    imapw_skip_spaces(segs, mut c)
+    if !imapw_eat_byte(segs, mut c, '(') {
+        return .Skipped("unknown")
+    }
+    let attributes: Vec<str> = []
+    while true {
+        imapw_skip_spaces(segs, mut c)
+        if imapw_eat_byte(segs, mut c, ')') { break }
+        let .Some(tok) = imapw_cursor_token(segs, mut c) else {
+            return .Skipped("unknown")
+        }
+        attributes.push(std.text.lower(std.text.from_utf8_lossy(tok)))
+    }
+    if !imapw_eat_byte(segs, mut c, ' ') {
+        return .Skipped("unknown")
+    }
+    imapw_skip_spaces(segs, mut c)
+    let delimiter: str = ""
+    if imapw_peek(segs, c) == .Some('"') {
+        let .Some(dbytes) = imapw_cursor_quoted(segs, mut c) else {
+            return .Skipped("unknown")
+        }
+        delimiter = std.text.from_utf8_lossy(dbytes)
+    } else {
+        let .Some(dtok) = imapw_cursor_token(segs, mut c) else {
+            return .Skipped("unknown")
+        }
+        if !scan_is(dtok, 0, dtok.len(), "NIL") {
+            return .Skipped("unknown")
+        }
+        delimiter = ""
+    }
+    if !imapw_eat_byte(segs, mut c, ' ') {
+        return .Skipped("unknown")
+    }
+    imapw_skip_spaces(segs, mut c)
+    let .Some(raw_name) = imapw_read_astring(segs, mut c) else {
+        return .Skipped("unknown")
+    }
+    imapw_skip_spaces(segs, mut c)
+    if !imapw_at_end(segs, c) {
+        return .Skipped("unknown")
+    }
+    let name: str = if raw_name.eq_ignore_ascii_case("INBOX") { "INBOX" } else { raw_name }
+    .List(ImapFolder { name, delimiter, attributes })
+}
+
+fn imapw_cursor_flags(segs: Vec<ImapwSeg>, mut c: ImapwCursor) -> Option<Vec<str>> {
+    if !imapw_eat_byte(segs, mut c, '(') { return .None }
+    let out: Vec<str> = []
+    while true {
+        imapw_skip_spaces(segs, mut c)
+        if imapw_eat_byte(segs, mut c, ')') { return .Some(out) }
+        let .Some(tok) = imapw_cursor_token(segs, mut c) else { return .None }
+        out.push(std.text.from_utf8_lossy(tok))
+    }
+    .None
+}
+
+fn imapw_scan_section_end(line: [u8], sec_start: u64) -> Option<u64> {
+    let q: u64 = sec_start
+    let depth: u64 = 1
+    let in_q: bool = false
+    while q < line.len() {
+        let ch: u8 = line[q]
+        if in_q {
+            if ch == '\\' {
+                if q + 1 >= line.len() { return .None }
+                q += 2
+            } else if ch == '"' {
+                in_q = false
+                q += 1
+            } else {
+                q += 1
+            }
+        } else {
+            if ch == '"' {
+                in_q = true
+                q += 1
+            } else if ch == '[' {
+                depth += 1
+                q += 1
+            } else if ch == ']' {
+                depth -= 1
+                if depth == 0 { return .Some(q) }
+                q += 1
+            } else {
+                q += 1
+            }
+        }
+    }
+    .None
+}
+
+fn imapw_parse_fetch(segs: Vec<ImapwSeg>, seq_opt: Option<u32>, after_kw: u64) -> ImapResponse {
+    let .Some(seq) = seq_opt else { return .Skipped("fetch") }
+    if seq == 0 { return .Skipped("fetch") }
+    let c: ImapwCursor = ImapwCursor { seg: 0, pos: after_kw }
+    imapw_skip_spaces(segs, mut c)
+    if !imapw_eat_byte(segs, mut c, '(') {
+        return .Skipped("fetch")
+    }
+    let out: ImapFetch = ImapFetch { seq }
+    while true {
+        imapw_skip_spaces(segs, mut c)
+        if imapw_eat_byte(segs, mut c, ')') {
+            imapw_skip_spaces(segs, mut c)
+            if !imapw_at_end(segs, c) {
+                return .Skipped("fetch")
+            }
+            return .Fetch(out)
+        }
+        if c.seg >= segs.len() { return .Skipped("fetch") }
+        let seg_idx: u64 = c.seg
+        let n: u64 = segs[seg_idx].line.len()
+        let head_s: u64 = c.pos
+        let p: u64 = head_s
+        while p < n {
+            let b: u8 = segs[seg_idx].line[p]
+            if b <= ' ' || b == '[' || b == '(' || b == ')' || b == '"' || b == '{' { break }
+            p += 1
+        }
+        if p == head_s { return .Skipped("fetch") }
+
+        let is_body_sec: bool = p < n
+            && segs[seg_idx].line[p] == '['
+            && (scan_is(segs[seg_idx].line, head_s, p, "BODY") || scan_is(segs[seg_idx].line, head_s, p, "BODY.PEEK"))
+
+        if is_body_sec {
+            let .Some(sec_end) = imapw_scan_section_end(segs[seg_idx].line, p + 1) else {
+                return .Skipped("fetch")
+            }
+            let section: str = scan_upper(segs[seg_idx].line, p + 1, sec_end)
+            let after_sec: u64 = sec_end + 1
+            let origin: Option<u64> = .None
+            if after_sec < n && segs[seg_idx].line[after_sec] == '<' {
+                let gt: u64 = std.bytes.find_byte(segs[seg_idx].line, after_sec + 1, n, '>')
+                if gt >= n { return .Skipped("fetch") }
+                let .Some(orig) = scan_u64(segs[seg_idx].line, after_sec + 1, gt) else {
+                    return .Skipped("fetch")
+                }
+                origin = .Some(orig)
+                after_sec = gt + 1
+            }
+            c.pos = after_sec
+            let data: Option<Vec<u8>> = .None
+            if imapw_has_literal(segs, c) {
+                // GreenMail omits the space between BODY[section]<origin> and {count}.
+                data = imapw_take_literal(segs, mut c)
+            } else {
+                if !imapw_eat_byte(segs, mut c, ' ') { return .Skipped("fetch") }
+                imapw_skip_spaces(segs, mut c)
+                match imapw_read_nstring(segs, mut c) {
+                    .Bad => return .Skipped("fetch"),
+                    .Nil => { data = .None },
+                    .Bytes(bytes) => { data = .Some(bytes) },
+                }
+            }
+            out.bodies.push(ImapBody { section, origin, data })
+        } else {
+            let name_end: u64 = p
+            if p < n && segs[seg_idx].line[p] == '[' {
+                let .Some(sec_end) = imapw_scan_section_end(segs[seg_idx].line, p + 1) else {
+                    return .Skipped("fetch")
+                }
+                p = sec_end + 1
+                if p < n && segs[seg_idx].line[p] == '<' {
+                    let gt: u64 = std.bytes.find_byte(segs[seg_idx].line, p + 1, n, '>')
+                    if gt >= n { return .Skipped("fetch") }
+                    p = gt + 1
+                }
+            }
+            let is_known_bracketed: bool = p != name_end
+            c.pos = p
+
+            if !is_known_bracketed && scan_is(segs[seg_idx].line, head_s, name_end, "UID") {
+                if !imapw_eat_byte(segs, mut c, ' ') { return .Skipped("fetch") }
+                imapw_skip_spaces(segs, mut c)
+                let .Some(tok) = imapw_cursor_token(segs, mut c) else { return .Skipped("fetch") }
+                let .Some(uid) = scan_u32(tok, 0, tok.len()) else { return .Skipped("fetch") }
+                if uid == 0 { return .Skipped("fetch") }
+                out.uid = .Some(uid)
+            } else if !is_known_bracketed && scan_is(segs[seg_idx].line, head_s, name_end, "FLAGS") {
+                if !imapw_eat_byte(segs, mut c, ' ') { return .Skipped("fetch") }
+                imapw_skip_spaces(segs, mut c)
+                let .Some(flags) = imapw_cursor_flags(segs, mut c) else { return .Skipped("fetch") }
+                out.flags = .Some(flags)
+            } else if !is_known_bracketed && scan_is(segs[seg_idx].line, head_s, name_end, "MODSEQ") {
+                if !imapw_eat_byte(segs, mut c, ' ') { return .Skipped("fetch") }
+                imapw_skip_spaces(segs, mut c)
+                if !imapw_eat_byte(segs, mut c, '(') { return .Skipped("fetch") }
+                imapw_skip_spaces(segs, mut c)
+                let .Some(tok) = imapw_cursor_token(segs, mut c) else { return .Skipped("fetch") }
+                let .Some(ms) = scan_u64(tok, 0, tok.len()) else { return .Skipped("fetch") }
+                imapw_skip_spaces(segs, mut c)
+                if !imapw_eat_byte(segs, mut c, ')') { return .Skipped("fetch") }
+                out.modseq = .Some(ms)
+            } else if !is_known_bracketed && scan_is(segs[seg_idx].line, head_s, name_end, "RFC822.SIZE") {
+                if !imapw_eat_byte(segs, mut c, ' ') { return .Skipped("fetch") }
+                imapw_skip_spaces(segs, mut c)
+                let .Some(tok) = imapw_cursor_token(segs, mut c) else { return .Skipped("fetch") }
+                let .Some(sz) = scan_u64(tok, 0, tok.len()) else { return .Skipped("fetch") }
+                out.size = .Some(sz)
+            } else if !is_known_bracketed && scan_is(segs[seg_idx].line, head_s, name_end, "INTERNALDATE") {
+                if !imapw_eat_byte(segs, mut c, ' ') { return .Skipped("fetch") }
+                imapw_skip_spaces(segs, mut c)
+                let .Some(dt) = imapw_read_string(segs, mut c) else { return .Skipped("fetch") }
+                out.internal_date = dt
+            } else if !is_known_bracketed
+                && (scan_is(segs[seg_idx].line, head_s, name_end, "RFC822")
+                    || scan_is(segs[seg_idx].line, head_s, name_end, "RFC822.HEADER")
+                    || scan_is(segs[seg_idx].line, head_s, name_end, "RFC822.TEXT"))
+            {
+                let sec_name: str = if scan_is(segs[seg_idx].line, head_s, name_end, "RFC822.HEADER") {
+                    "HEADER"
+                } else if scan_is(segs[seg_idx].line, head_s, name_end, "RFC822.TEXT") {
+                    "TEXT"
+                } else {
+                    ""
+                }
+                if !imapw_eat_byte(segs, mut c, ' ') { return .Skipped("fetch") }
+                imapw_skip_spaces(segs, mut c)
+                match imapw_read_nstring(segs, mut c) {
+                    .Bad => return .Skipped("fetch"),
+                    .Nil => out.bodies.push(ImapBody { section: sec_name, origin: .None, data: .None }),
+                    .Bytes(bytes) => out.bodies.push(ImapBody { section: sec_name, origin: .None, data: .Some(bytes) }),
+                }
+            } else {
+                if is_known_bracketed && imapw_has_literal(segs, c) {
+                    if !imapw_skip_literal(segs, mut c) { return .Skipped("fetch") }
+                } else {
+                    if !imapw_eat_byte(segs, mut c, ' ') { return .Skipped("fetch") }
+                    imapw_skip_spaces(segs, mut c)
+                    if !imapw_skip_value(segs, mut c) { return .Skipped("fetch") }
+                }
+            }
+        }
+
+        if imapw_peek(segs, c) != .Some(')') {
+            if !imapw_eat_byte(segs, mut c, ' ') {
+                return .Skipped("fetch")
+            }
+        }
+    }
+    .Skipped("fetch")
+}
+
+fn imapw_all_digits(bytes: [u8], from: u64, to: u64) -> bool {
+    if from >= to || to > bytes.len() { return false }
+    for i in from..to {
+        if bytes[i] < '0' || bytes[i] > '9' { return false }
+    }
+    true
+}
+
+fn imapw_parse_response(segs: Vec<ImapwSeg>, limits: ImapLimits) -> ImapResponse fails { ProviderError } {
+    let first: [u8] = segs[0].line.view_of()
+    let n: u64 = first.len()
+    if n == 0 { fail .Protocol }
+
+    // Continuation request: "+" or "+ text"
+    if first[0] == '+' {
+        if n == 1 {
+            return .Continue("")
+        }
+        if first[1] == ' ' {
+            return .Continue(safe_text(first[2..n], 160))
+        }
+        return .Continue(safe_text(first[1..n], 160))
+    }
+
+    // Tagged completion: "tag SP OK|NO|BAD [SP [code]] [SP text]"
+    if first[0] != '*' {
+        let sp: u64 = std.bytes.find_byte(first, 0, n, ' ')
+        if sp == 0 || sp >= n { fail .Protocol }
+        let tag: str = scan_text(first, 0, sp)
+        let st_s: u64 = scan_spaces(first, sp, n)
+        if st_s >= n { fail .Protocol }
+        let st_e: u64 = std.bytes.find_byte2(first, st_s, n, ' ', '[')
+        let status: ImapStatus = if scan_is(first, st_s, st_e, "OK") {
+            .Ok
+        } else if scan_is(first, st_s, st_e, "NO") {
+            .No
+        } else if scan_is(first, st_s, st_e, "BAD") {
+            .Bad
+        } else {
+            fail .Protocol
+        }
+        let tail: ImapwStatusTail = imapw_status_tail(first, st_e)
+        return .Tagged { tag, status, code: tail.code, text: tail.text }
+    }
+
+    // Untagged response: starts with '*'
+    if n < 2 || first[1] != ' ' {
+        return .Skipped("unknown")
+    }
+    let w1_s: u64 = scan_spaces(first, 2, n)
+    if w1_s >= n {
+        return .Skipped("unknown")
+    }
+    let w1_e: u64 = std.bytes.find_byte2(first, w1_s, n, ' ', '[')
+
+    // Untagged status: * OK|NO|BAD|BYE|PREAUTH ...
+    if segs.len() == 1 {
+        let status_opt: Option<ImapStatus> = if scan_is(first, w1_s, w1_e, "OK") {
+            .Some(.Ok)
+        } else if scan_is(first, w1_s, w1_e, "NO") {
+            .Some(.No)
+        } else if scan_is(first, w1_s, w1_e, "BAD") {
+            .Some(.Bad)
+        } else if scan_is(first, w1_s, w1_e, "BYE") {
+            .Some(.Bye)
+        } else if scan_is(first, w1_s, w1_e, "PREAUTH") {
+            .Some(.Preauth)
+        } else {
+            .None
+        }
+        if status_opt is .Some(status) {
+            let tail: ImapwStatusTail = imapw_status_tail(first, w1_e)
+            return .Status { status, code: tail.code, text: tail.text }
+        }
+    }
+
+    let w1_sp: u64 = std.bytes.find_byte(first, w1_s, n, ' ')
+
+    // * STATUS mailbox (items) -> not modeled, Skipped("status")
+    if scan_is(first, w1_s, w1_sp, "STATUS") {
+        return .Skipped("status")
+    }
+
+    if scan_is(first, w1_s, w1_sp, "CAPABILITY") {
+        if segs.len() != 1 { return .Skipped("unknown") }
+        return .Capability(imapw_split_atoms_upper(first, w1_sp, n))
+    }
+    if scan_is(first, w1_s, w1_sp, "ENABLED") {
+        if segs.len() != 1 { return .Skipped("unknown") }
+        return .Enabled(imapw_split_atoms_upper(first, w1_sp, n))
+    }
+    if scan_is(first, w1_s, w1_sp, "FLAGS") {
+        if segs.len() != 1 || w1_sp >= n { return .Skipped("unknown") }
+        let .Some(flags) = imapw_parse_paren_flags(first, w1_sp, n) else {
+            return .Skipped("unknown")
+        }
+        return .Flags(flags)
+    }
+    if scan_is(first, w1_s, w1_sp, "LIST") {
+        return imapw_parse_list(segs, w1_sp)
+    }
+    if scan_is(first, w1_s, w1_sp, "SEARCH") {
+        if segs.len() != 1 { return .Skipped("search") }
+        return imapw_parse_search(first, w1_sp, limits)
+    }
+    if scan_is(first, w1_s, w1_sp, "ESEARCH") {
+        return imapw_parse_esearch(segs, w1_sp, limits)
+    }
+    if scan_is(first, w1_s, w1_sp, "VANISHED") {
+        if segs.len() != 1 { return .Skipped("unknown") }
+        return imapw_parse_vanished(first, w1_sp)
+    }
+
+    // Numeric-prefixed untagged responses: * n EXISTS | RECENT | EXPUNGE | FETCH (...)
+    if imapw_all_digits(first, w1_s, w1_sp) {
+        let num_opt: Option<u32> = scan_u32(first, w1_s, w1_sp)
+        let w2_s: u64 = scan_spaces(first, w1_sp, n)
+        if w2_s >= n { return .Skipped("unknown") }
+        let w2_e: u64 = std.bytes.find_byte(first, w2_s, n, ' ')
+        if scan_is(first, w2_s, w2_e, "FETCH") {
+            return imapw_parse_fetch(segs, num_opt, w2_e)
+        }
+        if segs.len() == 1 && scan_spaces(first, w2_e, n) == n {
+            if num_opt is .Some(num) {
+                if scan_is(first, w2_s, w2_e, "EXISTS") {
+                    return .Exists(num)
+                }
+                if scan_is(first, w2_s, w2_e, "RECENT") {
+                    return .Recent(num)
+                }
+                if scan_is(first, w2_s, w2_e, "EXPUNGE") && num > 0 {
+                    return .Expunge(num)
+                }
+            }
+        }
+    }
+
+    .Skipped("unknown")
+}
+
+// --- Command encoders, UID set helpers, COPYUID and INTERNALDATE ---
+
+/// `text` as an IMAP quoted string (`"` and `\` escaped); `.None` when it holds CR, LF, NUL or a
+/// byte >= 0x80.
+pub fn imap_astring(text: str) -> Option<str> {
+    let n: u64 = text.len()
+    for i in 0..n {
+        let b: u8 = text.byte(i)
+        if b == 0 || b == '\r' || b == '\n' || b >= 0x80 {
+            return .None
+        }
+    }
+    let out: str = "\""
+    for i in 0..n {
+        let b: u8 = text.byte(i)
+        if b == '"' || b == '\\' {
+            out.push("\\")
+        }
+        if b < 128 { out.push_byte(b) }
+    }
+    out.push("\"")
+    .Some(out)
+}
+
+/// Sorted UID ranges without repeats or 0, with consecutive numbers merged.
+pub fn imap_ranges(uids: Vec<u32>) -> Vec<ImapRange> {
+    let clean: Vec<u32> = []
+    for u in uids {
+        if u > 0 { clean.push(u) }
+    }
+    if clean.len() == 0 { return [] }
+    clean.sort()
+    clean.dedup()
+    let out: Vec<ImapRange> = []
+    let lo: u32 = clean[0]
+    let hi: u32 = clean[0]
+    for i in 1..clean.len() {
+        let u: u32 = clean[i]
+        if hi < 4294967295 && u == hi + 1 {
+            hi = u
+        } else {
+            out.push(ImapRange { lo, hi })
+            lo = u
+            hi = u
+        }
+    }
+    out.push(ImapRange { lo, hi })
+    out
+}
+
+/// Format UID ranges as an IMAP sequence set ("1:3,7,9:12", `IMAP_STAR` as `*`, "" when empty).
+pub fn imap_set_text(ranges: Vec<ImapRange>) -> str {
+    let out: str = ""
+    for i in 0..ranges.len() {
+        if i > 0 { out.push(",") }
+        let r: ImapRange = ranges[i]
+        if r.lo == r.hi {
+            if r.hi == IMAP_STAR {
+                out.push("*")
+            } else {
+                out.push_u64(r.lo.to_u64())
+            }
+        } else {
+            if r.lo == IMAP_STAR {
+                out.push("*")
+            } else {
+                out.push_u64(r.lo.to_u64())
+            }
+            out.push(":")
+            if r.hi == IMAP_STAR {
+                out.push("*")
+            } else {
+                out.push_u64(r.hi.to_u64())
+            }
+        }
+    }
+    out
+}
+
+/// Parse a concrete UID sequence set ("1:3,7"). Swapped bounds are normalised; `*`, 0 or anything
+/// else returns `.None`.
+pub fn imap_parse_set(text: [u8]) -> Option<Vec<ImapRange>> {
+    let n: u64 = text.len()
+    if n == 0 { return .None }
+    let out: Vec<ImapRange> = []
+    let i: u64 = 0
+    while true {
+        let comma: u64 = std.bytes.find_byte(text, i, n, ',')
+        if comma == i { return .None }
+        let colon: u64 = std.bytes.find_byte(text, i, comma, ':')
+        if colon == comma {
+            let .Some(v) = scan_u32(text, i, comma) else { return .None }
+            if v == 0 { return .None }
+            out.push(ImapRange { lo: v, hi: v })
+        } else {
+            let .Some(a) = scan_u32(text, i, colon) else { return .None }
+            let .Some(b) = scan_u32(text, colon + 1, comma) else { return .None }
+            if a == 0 || b == 0 { return .None }
+            let lo: u32 = if a <= b { a } else { b }
+            let hi: u32 = if a <= b { b } else { a }
+            out.push(ImapRange { lo, hi })
+        }
+        if comma >= n { break }
+        i = comma + 1
+        if i >= n { return .None }
+    }
+    .Some(out)
+}
+
+/// Total count of numbers across `ranges`.
+pub fn imap_set_count(ranges: Vec<ImapRange>) -> u64 {
+    let total: u64 = 0
+    for r in ranges {
+        if r.hi >= r.lo {
+            let span: u64 = (r.hi.to_u64() - r.lo.to_u64()) + 1
+            total = imapw_add_sat(total, span)
+        }
+    }
+    total
+}
+
+/// Whether `uid` falls within any range of `ranges`.
+pub fn imap_set_has(ranges: Vec<ImapRange>, uid: u32) -> bool {
+    if uid == 0 { return false }
+    for r in ranges {
+        if uid >= r.lo && uid <= r.hi { return true }
+    }
+    false
+}
+
+/// Expand `ranges` in order; `.None` when the total exceeds `cap`.
+pub fn imap_set_expand(ranges: Vec<ImapRange>, cap: u64) -> Option<Vec<u32>> {
+    if imap_set_count(ranges) > cap { return .None }
+    let out: Vec<u32> = []
+    for r in ranges {
+        if r.hi >= r.lo {
+            let span: u64 = (r.hi.to_u64() - r.lo.to_u64()) + 1
+            if span > cap || out.len() > cap - span { return .None }
+            for k in 0..span {
+                out.push((r.lo.to_u64() + k).to_u32())
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// Pair the source and destination UID sets of a `CopyUid` response code in step.
+pub fn imap_copied(code: ImapCode, cap: u64) -> Option<Vec<ImapMoved>> {
+    match code {
+        .CopyUid { from: src, to: dst, .. } => {
+            let n: u64 = imap_set_count(src)
+            if n != imap_set_count(dst) || n > cap { return .None }
+            let .Some(a) = imap_set_expand(src, cap) else { return .None }
+            let .Some(b) = imap_set_expand(dst, cap) else { return .None }
+            if a.len() != b.len() { return .None }
+            let out: Vec<ImapMoved> = []
+            for i in 0..a.len() {
+                out.push(ImapMoved { from: a[i], to: b[i] })
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+fn imapw_month_num(text: str, at: u64) -> Option<u32> {
+    if scan_is(text, at, at + 3, "Jan") { return .Some(1) }
+    if scan_is(text, at, at + 3, "Feb") { return .Some(2) }
+    if scan_is(text, at, at + 3, "Mar") { return .Some(3) }
+    if scan_is(text, at, at + 3, "Apr") { return .Some(4) }
+    if scan_is(text, at, at + 3, "May") { return .Some(5) }
+    if scan_is(text, at, at + 3, "Jun") { return .Some(6) }
+    if scan_is(text, at, at + 3, "Jul") { return .Some(7) }
+    if scan_is(text, at, at + 3, "Aug") { return .Some(8) }
+    if scan_is(text, at, at + 3, "Sep") { return .Some(9) }
+    if scan_is(text, at, at + 3, "Oct") { return .Some(10) }
+    if scan_is(text, at, at + 3, "Nov") { return .Some(11) }
+    if scan_is(text, at, at + 3, "Dec") { return .Some(12) }
+    .None
+}
+
+fn imapw_month_days(year: u32, month: u32) -> u32 {
+    let leap: bool = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap { 29 } else { 28 },
+        _ => 0,
+    }
+}
+
+fn imapw_days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let yr: i64 = if month <= 2 { year - 1 } else { year }
+    let era: i64 = if yr >= 0 { yr / 400 } else { (yr - 399) / 400 }
+    let yoe: i64 = yr - era * 400
+    let mp: i64 = if month > 2 { month - 3 } else { month + 9 }
+    let doy: i64 = (153 * mp + 2) / 5 + day - 1
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// Parse an IMAP INTERNALDATE ("17-Jul-1996 02:44:25 -0700", day may be space-padded) into
+/// milliseconds since 1970-01-01T00:00:00Z.
+pub fn imap_internal_date_ms(text: str) -> Option<i64> {
+    let n: u64 = text.len()
+    if n < 25 || n > 26 { return .None }
+    let dash1: u64 = std.text.find_byte_in(text, 0, n, '-')
+    if dash1 != 1 && dash1 != 2 { return .None }
+    let day_opt: Option<u32> = if dash1 == 2 && text.byte(0) == ' ' {
+        scan_u32(text, 1, 2)
+    } else {
+        scan_u32(text, 0, dash1)
+    }
+    let .Some(day) = day_opt else { return .None }
+    let ms: u64 = dash1 + 1
+    if ms + 23 != n { return .None }
+    if text.byte(ms + 3) != '-' || text.byte(ms + 8) != ' ' { return .None }
+    let .Some(month) = imapw_month_num(text, ms) else { return .None }
+    let .Some(year) = scan_u32(text, ms + 4, ms + 8) else { return .None }
+    if year < 1 { return .None }
+    let max_d: u32 = imapw_month_days(year, month)
+    if day < 1 || day > max_d { return .None }
+
+    let ts: u64 = ms + 9
+    if text.byte(ts + 2) != ':' || text.byte(ts + 5) != ':' || text.byte(ts + 8) != ' ' {
+        return .None
+    }
+    let .Some(hh) = scan_u32(text, ts, ts + 2) else { return .None }
+    let .Some(mm) = scan_u32(text, ts + 3, ts + 5) else { return .None }
+    let .Some(ss) = scan_u32(text, ts + 6, ts + 8) else { return .None }
+    if hh > 23 || mm > 59 || ss > 60 { return .None }
+
+    let zs: u64 = ts + 9
+    let sign: u8 = text.byte(zs)
+    if sign != '+' && sign != '-' { return .None }
+    let .Some(zh) = scan_u32(text, zs + 1, zs + 3) else { return .None }
+    let .Some(zm) = scan_u32(text, zs + 3, zs + 5) else { return .None }
+    if zh > 23 || zm > 59 { return .None }
+
+    let days: i64 = imapw_days_from_civil(year.to_i64(), month.to_i64(), day.to_i64())
+    let local_secs: i64 = days * 86400 + hh.to_i64() * 3600 + mm.to_i64() * 60 + ss.to_i64()
+    let offset_secs: i64 = zh.to_i64() * 3600 + zm.to_i64() * 60
+    let utc_secs: i64 = if sign == '+' { local_secs - offset_secs } else { local_secs + offset_secs }
+    .Some(utc_secs * 1000)
+}

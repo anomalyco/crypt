@@ -1,0 +1,169 @@
+/// Classic 3-pane desktop mail layout: full-width top toolbar, docked sidebar on the left,
+/// full-bleed square tray separated by crisp 1 px hairlines, and side-by-side list + reading
+/// pane when wide enough (`width - nav >= SPLIT_FROM`).
+namespace crypt
+
+const CL_TAB_H: f32 = 26.0
+const CL_TAB_INSET: f32 = 2.0
+const CL_TAB_SEP: f32 = 2.0
+const CL_TAB_MAX: f32 = 148.0
+const CL_BAR_H: f32 = 30.0
+
+pub fn ui_classic_draw(s: Shell, mut v: ui.slab.View<Act>) {
+    let k = s.look()
+    let m = metrics(s)
+    let root = v.stack("root", .Fill, .Fill)
+    v.style(ui.slab.Style { fill_color: .Some(k.canvas) })
+    draw_keys(s, mut v)
+    let frame = v.col("frame", .Fill, .Fill, 0.0)
+    let reading = s.reader.open && !m.split && !s.draft.open
+    if shelf_showing(s) || reader_preview_up(s) || s.draft.open || s.search.open || reading {
+        pane_band(mut v, s, k, m)
+    } else {
+        ui_classic_band(mut v, s, k, m)
+    }
+    let body = v.row("body", .Fill, .Fill, 0.0)
+    v.spacer("lead", .Fixed(m.tray.x), .Fill)
+    let tray = v.stack("tray", .Fixed(m.tray.w), .Fixed(m.tray.h))
+    v.style(ui.slab.Style { fill_color: .Some(k.tray), radius: 0.0, clip_children: true })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, m.tray.w, 1.0), fill: k.hair })
+    if m.nav > 0.0 {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 1.0, m.tray.h), fill: k.hair })
+    }
+    pane_tray_body(s, k, m, mut v)
+    v.end(move tray)
+    v.end(move body)
+    v.end(move frame)
+    if m.nav > 0.0 { draw_leftnav(s, m, k, mut v) }
+    pane_overlays(s, k, m, mut v)
+    v.end(move root)
+}
+
+fn cl_tab_width(name: str) -> f32 {
+    std.num.min<f32>(CL_TAB_MAX, std.num.max<f32>(54.0, pane_guess_w(name, PT_META) + 24.0))
+}
+
+fn cl_tabs(s: Shell, k: Look, tabs: Vec<BandTab>, wide: f32, mut v: ui.slab.View<Act>) {
+    let track = v.aligned("tabs", .Fixed(wide), .Fixed(CL_TAB_H + 2.0 * CL_TAB_INSET), CL_TAB_SEP, .Center)
+    v.style(well_style(k, k.well_canvas, R_KEY))
+    v.pad(ui.slab.Insets.all(CL_TAB_INSET))
+    for i in 0..tabs.len() {
+        let t = tabs[i]
+        let current = t.on
+        let width = cl_tab_width(t.name)
+        let cell = v.col_ix(i, .Fixed(width), .Fill, 0.0)
+        let box = v.stack("tab", .Fill, .Fill)
+        let count = if t.unread > 0 { ", ${fmt_count(t.unread)} unread" } else { "" }
+        let active = if current { ", selected" } else { "" }
+        let id = pane_hit(mut v, "pick", "${t.name}${band_tab_kind(t)}${count}${active}", ui.Color.clear(), ui.Color.clear(),
+            s.hover, R_CELL, Act.TabPick { index: i })
+        if current {
+            v.style(ui.slab.Style {
+                fill_color: .Some(k.key), border_w: 1.0, border_color: .Some(k.key_edge)
+                ink_color: .Some(ui.Color.clear()), radius: R_CELL
+            })
+        }
+        let words = v.aligned("words", .Fill, .Fill, 0.0, .Center)
+        v.decorative()
+        let name = middle_fit(t.name, pane_guess_w(t.name, PT_META), ui.nonneg_f32(width - 20.0))
+        let weight = if current { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }
+        line(mut v, "name", name, .Fill, PANE_META_LH, font_mid(PT_META, weight),
+            if current || id == s.hover { k.text } else { k.muted })
+        v.end(move words)
+        v.end(move box)
+        v.end(move cell)
+    }
+    v.end(move track)
+}
+
+/// Full-width Classic top toolbar: active place and unread count on the left (clearing macOS
+/// window controls), compact segmented tabs in the center, and message actions, search, New,
+/// and Settings on the right.
+fn ui_classic_band(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
+    let left_pad = std.num.max<f32>(14.0, s.controls_end + 4.0)
+    let right_pad: f32 = 14.0
+    let usable = ui.nonneg_f32(m.width - left_pad - right_pad)
+    let tabs = tabs_list(s)
+    let n = tabs.len()
+    let tabs_w: f32 = 0.0
+    if n > 0 {
+        tabs_w = 2.0 * CL_TAB_INSET + (n - 1).to_f32() * CL_TAB_SEP
+        for t in tabs { tabs_w = tabs_w + cl_tab_width(t.name) }
+    }
+
+    let can_compose = nav_writes(s)
+    let show_new_text = can_compose && usable >= 620.0
+    let compose_w: f32 = if !can_compose { 0.0 } else if show_new_text { 72.0 + 6.0 } else { PANE_KEY + 6.0 }
+    let search_w: f32 = if usable >= 1040.0 { 220.0 } else if usable >= 740.0 { 196.0 } else if usable >= 540.0 { 136.0 } else { PANE_KEY }
+    let search_full = search_w > PANE_KEY
+    let search_caps = search_w >= 190.0
+    let folders_w: f32 = if m.nav == 0.0 { PANE_KEY + 8.0 } else { 0.0 }
+    let base_right = search_w + 8.0 + compose_w + PANE_KEY
+
+    let raw_title = if s.list.title != "" { s.list.title.clone() } else { "Inbox" }
+    let title = date_jump_place(s, raw_title, true, 180.0)
+    let title_w = std.num.min<f32>(180.0, pane_guess_w(title, PT_TAB) + 6.0)
+    let unread = ui_unread_summary(s, tabs, usable < 920.0)
+    let unread_w = std.num.min<f32>(140.0, pane_guess_w(unread, PT_META) + 6.0)
+
+    let want_acts = m.split && s.reader.open && !s.picking()
+    let acts_need: f32 = 196.0
+    let min_center: f32 = if n > 0 { 120.0 } else { 0.0 }
+    let show_acts = want_acts && usable >= folders_w + title_w + 16.0 + min_center + acts_need + base_right
+    let right_w = base_right + (if show_acts { acts_need } else { 0.0 })
+
+    let show_unread = usable >= folders_w + title_w + 8.0 + unread_w + 16.0 + min_center + right_w
+    let lead_w = title_w + (if show_unread { 8.0 + unread_w } else { 0.0 })
+    let center_room = ui.nonneg_f32(usable - folders_w - lead_w - right_w - 24.0)
+
+    let band = v.aligned("band", .Fill, .Fixed(BAND), 0.0, .Center)
+    v.pad(insets(left_pad, 0.0, right_pad, 0.0))
+
+    if m.nav == 0.0 {
+        let count_s = fmt_count(s.dir.inbox_unread)
+        let said = if s.dir.inbox_unread > 0 { "Folders, ${count_s} unread in the inbox" } else { "Folders" }
+        let _ = pane_key(mut v, s, k, "folders", "line.3.horizontal", 15.0, said, Act.ToggleFolders)
+        v.spacer("f_gap", .Fixed(8.0), .Fill)
+    }
+
+    let fitted_title = middle_fit(title, pane_guess_w(title, PT_TAB), title_w)
+    line(mut v, "title", fitted_title, .Fixed(title_w), PANE_TAB_LH, font(PT_TAB, ui.FACE_SEMIBOLD), k.text)
+    if show_unread {
+        v.spacer("u_gap", .Fixed(8.0), .Fill)
+        let fitted_unread = middle_fit(unread, pane_guess_w(unread, PT_META), unread_w)
+        line(mut v, "unread", fitted_unread, .Fixed(unread_w), PANE_META_LH, font(PT_META, ui.FACE_REGULAR), k.muted)
+    }
+
+    v.spacer("left_gap", .Fill, .Fixed(1.0))
+
+    if n > 0 {
+        if tabs_w <= center_room {
+            cl_tabs(s, k, tabs, tabs_w, mut v)
+        } else if center_room >= 88.0 {
+            band_picker(s, k, tabs, center_room, mut v)
+        }
+    }
+
+    v.spacer("right_gap", .Fill, .Fixed(1.0))
+
+    if show_acts { pane_acts(mut v, s, k, m) }
+
+    if search_full {
+        ui_search_trigger(mut v, s, k, "search", "Search", .Fixed(search_w), CL_BAR_H, search_caps)
+    } else {
+        let _ = pane_key(mut v, s, k, "search", "magnifyingglass", 14.0, "Search or run a command", Act.PaletteOpen)
+    }
+    v.spacer("s_gap", .Fixed(8.0), .Fill)
+
+    if can_compose {
+        if show_new_text {
+            ui_compose_button(mut v, s, k, "compose", "New", CL_BAR_H, false)
+        } else {
+            let _ = pane_key(mut v, s, k, "compose", "square.and.pencil", 15.0, "New message", Act.Compose)
+        }
+        v.spacer("c_gap", .Fixed(6.0), .Fill)
+    }
+
+    let _ = pane_key(mut v, s, k, "prefs", "gearshape", 15.0, "Settings", Act.PrefsOpen)
+    v.end(move band)
+}

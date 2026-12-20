@@ -1,0 +1,56 @@
+/// ConfirmSendCheck: what this store can prove of a check's message. Reads only what is here.
+namespace post
+
+/// Whether the first message a reply answers and the reply lie in one conversation on both
+/// sides: in the replying account, the reply's Sent copy beside the first message in its
+/// Inbox; in the account that began the check, the reply in its Inbox beside the first
+/// message in its Sent. A reply whose first message is gone, or is no longer the check it
+/// was begun from, proves no conversation.
+fn sc_answers(mut db: sqlite.Db, check: sc_Check, filed: sc_Copy, arrived: sc_Copy) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let .Some(root) = check.root else { return false }
+    let .Some(first) = sc_load(mut db, root)? else { return false }
+    if first.reply || first.account != check.peer || first.peer != check.account { return false }
+    let .Some(theirs) = sc_copy(mut db, check.account, first.mid, first.sender, first.recipient, "inbox")? else { return false }
+    let .Some(ours) = sc_copy(mut db, check.peer, first.mid, first.sender, first.recipient, "sent")? else { return false }
+    filed.thread == theirs.thread && arrived.thread == ours.thread
+}
+
+/// `ConfirmSendCheck(op)`: answers `SendCheck { sent, inbox, threads }` for the check outbox
+/// entry `op` carries, from the copies the two accounts' providers hold (`sc_copy`). `sent`:
+/// the sending account's provider has the message in Sent. `inbox`: the receiving account's
+/// provider has it in the Inbox. `threads`: both are so, and for a reply each lies in the
+/// conversation of the message it answers. The check is marked confirmed the first time all
+/// three hold, and by nothing else; asking again later never takes that back.
+///
+/// Refused before anything is read: Invalid when `op` is no check, was taken back or refused
+/// by its provider, or the receiving account no longer has the address the message went to;
+/// Stale while the message has not been accepted (held, being handed over, or its fate not
+/// known). Invalid also when more than one stored message could be the copy in a place: the
+/// answer is never a guess. Nothing is looked up at a provider and nothing is sent again:
+/// what a pull has not brought is not proven yet.
+pub fn send_check_confirm(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let op: i64 = as_int(args)?
+    let .Some(check) = sc_load(mut db, op)? else { fail invalid() }
+    let waiting: bool = check.state == "held" || check.state == "scheduled" || check.state == "submitting" || check.state == "uncertain" || check.state == "unconfirmed"
+    if waiting { fail stale() }
+    if check.state != "accepted" { fail invalid() }
+    if check.sender.len() == 0 || (check.reply && check.account == check.peer) { fail invalid() }
+    if sc_mailbox(account_address(mut db, check.peer)?) != check.recipient { fail invalid() }
+    let left: Option<sc_Copy> = sc_copy(mut db, check.account, check.mid, check.sender, check.recipient, "sent")?
+    let right: Option<sc_Copy> = sc_copy(mut db, check.peer, check.mid, check.sender, check.recipient, "inbox")?
+    let threads: bool = false
+    if left is .Some(filed) && right is .Some(arrived) {
+        threads = if check.reply { sc_answers(mut db, check, filed, arrived)? } else { true }
+    }
+    let sent: bool = !(left is .None)
+    let inbox: bool = !(right is .None)
+    if sent && inbox && threads { sc_mark(mut db, op, now_ms)? }
+    out.obj()
+    out.key("SendCheck")
+    out.obj()
+    out.field_bool("sent", sent)
+    out.field_bool("inbox", inbox)
+    out.field_bool("threads", threads)
+    out.end_obj()
+    out.end_obj()
+}

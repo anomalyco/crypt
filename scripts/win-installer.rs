@@ -184,6 +184,10 @@ fn uninstall(options: &Options) -> Result<()> {
     for name in ["inbox.exe", "inboxctl.exe", "Inbox.ico", "README.txt"] {
         remove_file(&dir.join(name))?;
     }
+    for sub in ["web", "fonts"] {
+        let path = dir.join(sub);
+        if path.exists() { let _ = fs::remove_dir_all(&path); }
+    }
     if setup.parent().is_some_and(|parent| same_dir(parent, &dir)) {
         schedule_removal(&setup, &dir)?;
         println!("Crypt is uninstalled: its background service is stopped and no longer starts at sign-in.");

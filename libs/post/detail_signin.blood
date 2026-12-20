@@ -1,0 +1,214 @@
+/// Deterministic, zero-AI detection of one-time sign-in code and magic-link mail, ported from
+/// `inbox-core/src/signin.rs`. White space here means ASCII white space (space, tab, LF, CR,
+/// 11, 12): the one narrowing of Rust's Unicode `is_whitespace`.
+namespace post
+
+/// Whether `b` is an ASCII white-space byte (space, tab, LF, CR, 11 or 12).
+fn detail_s_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+/// Whether `b` is an ASCII letter or digit.
+fn detail_s_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+/// At most `max` bytes of `s`, cut on a UTF-8 character boundary.
+fn detail_s_cut(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    s[0..s.floor_char_boundary(max)].clone()
+}
+
+/// Whether lowercased `hay` holds `needle` as a word: the byte before and the byte after are
+/// not ASCII letters or digits (non-ASCII UTF-8 bytes count as boundaries).
+fn detail_s_has(hay: str, needle: str) -> bool {
+    let m: u64 = needle.len()
+    if m == 0 { return true }
+    let n: u64 = hay.len()
+    let from: u64 = 0
+    while from <= n {
+        let at: u64 = hay.find_from(needle, from) ?? n
+        if at >= n { return false }
+        let before: bool = at == 0 || !detail_s_alnum(hay.byte(at - 1))
+        let end: u64 = at + m
+        let after: bool = end >= n || !detail_s_alnum(hay.byte(end))
+        if before && after { return true }
+        from = end
+    }
+    false
+}
+
+/// Subjects that say the mail is something else (`NOT` in `signin.rs`), whatever else it says.
+fn detail_s_has_not(subj: str) -> bool {
+    if detail_s_has(subj, "newsletter") { return true }
+    if detail_s_has(subj, "digest") { return true }
+    if detail_s_has(subj, "receipt") { return true }
+    if detail_s_has(subj, "invoice") { return true }
+    if detail_s_has(subj, "order") { return true }
+    if detail_s_has(subj, "unsubscribe") { return true }
+    if detail_s_has(subj, "webinar") { return true }
+    if detail_s_has(subj, "sale") { return true }
+    if detail_s_has(subj, "statement") { return true }
+    false
+}
+
+/// Words a sign-in mail's subject or opening text says (`INTENT` in `signin.rs`).
+fn detail_s_has_intent(s: str) -> bool {
+    if detail_s_has(s, "sign in") { return true }
+    if detail_s_has(s, "sign-in") { return true }
+    if detail_s_has(s, "signin") { return true }
+    if detail_s_has(s, "signing in") { return true }
+    if detail_s_has(s, "log in") { return true }
+    if detail_s_has(s, "log-in") { return true }
+    if detail_s_has(s, "login") { return true }
+    if detail_s_has(s, "magic link") { return true }
+    if detail_s_has(s, "verify your email") { return true }
+    if detail_s_has(s, "confirm your email") { return true }
+    if detail_s_has(s, "verify your account") { return true }
+    if detail_s_has(s, "confirm your account") { return true }
+    if detail_s_has(s, "verification code") { return true }
+    if detail_s_has(s, "security code") { return true }
+    if detail_s_has(s, "one-time") { return true }
+    if detail_s_has(s, "passcode") { return true }
+    if detail_s_has(s, "device code") { return true }
+    false
+}
+
+/// Subjects that say the mail is a sign-in link on their own (`LINK_SUBJECTS` in `signin.rs`).
+fn detail_s_has_link_subject(subj: str) -> bool {
+    if subj.contains("sign in to") { return true }
+    if subj.contains("log in to") { return true }
+    if subj.contains("login link") { return true }
+    if subj.contains("sign-in link") { return true }
+    if subj.contains("sign in link") { return true }
+    if subj.contains("magic link") { return true }
+    if subj.contains("verify your email") { return true }
+    if subj.contains("confirm your email") { return true }
+    if subj.contains("secure link") { return true }
+    false
+}
+
+/// Whether `subject` and the start of `text` read like sign-in mail at all.
+fn detail_s_intent(subject: str, text: str) -> bool {
+    let subj: str = lower(detail_s_cut(subject, 512))
+    if detail_s_has_not(subj) { return false }
+    let start: str = lower(detail_s_cut(text, 600))
+    detail_s_has_intent(subj) || detail_s_has_intent(start)
+}
+
+/// Whether `subject` alone says the mail is a sign-in link.
+fn detail_s_says_link(subject: str) -> bool {
+    let subj: str = lower(detail_s_cut(subject, 512))
+    detail_s_has_link_subject(subj)
+}
+
+/// Piece separator for `detail_s_device_code`: ASCII white space or `, . : ; ( ) "`.
+fn detail_s_device_sep(b: u8) -> bool {
+    detail_s_ws(b) || b == ',' || b == '.' || b == ':' || b == ';'
+        || b == '(' || b == ')' || b == '"'
+}
+
+/// Whether mail about a device holds a `W3K9-QT2F` device code (four and four uppercase ASCII
+/// letters or digits around one hyphen, with at least one digit).
+fn detail_s_device_code(subject: str, text: str) -> bool {
+    let body: str = detail_s_cut(text, 16384)
+    let subj_low: str = lower(detail_s_cut(subject, 512))
+    let head_low: str = lower(detail_s_cut(body, 2048))
+    if !detail_s_has(subj_low, "device") && !detail_s_has(head_low, "device") {
+        return false
+    }
+    let n: u64 = body.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && detail_s_device_sep(body.byte(i)) { i += 1 }
+        let a: u64 = i
+        while i < n && !detail_s_device_sep(body.byte(i)) { i += 1 }
+        let e: u64 = i
+        if e - a == 9 && body.byte(a + 4) == '-' {
+            let valid: bool = true
+            let has_digit: bool = false
+            for k in 0..9u64 {
+                if k == 4 { continue }
+                let c: u8 = body.byte(a + k)
+                let upper: bool = c >= 'A' && c <= 'Z'
+                let digit: bool = c >= '0' && c <= '9'
+                if digit { has_digit = true }
+                if !upper && !digit { valid = false }
+            }
+            if valid && has_digit { return true }
+        }
+    }
+    false
+}
+
+/// Piece separator for `detail_s_has_numeric_code`: ASCII white space or `, . : ; ( ) " ' < > [ ]`.
+fn detail_s_code_sep(b: u8) -> bool {
+    detail_s_ws(b) || b == ',' || b == '.' || b == ':' || b == ';'
+        || b == '(' || b == ')' || b == '"' || b == 39
+        || b == '<' || b == '>' || b == '[' || b == ']'
+}
+
+/// Leading and trailing punctuation stripped around a numeric code token (`-`, `#`, `*`).
+fn detail_s_trim_mark(b: u8) -> bool {
+    b == '-' || b == '#' || b == '*'
+}
+
+/// Whether every byte in `s[at..end]` is an ASCII digit.
+fn detail_s_all_digits(s: str, at: u64, end: u64) -> bool {
+    for k in at..end {
+        let b: u8 = s.byte(k)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// The integer value of four verified ASCII digits starting at `s.byte(at)`.
+fn detail_s_four_digits(s: str, at: u64) -> u64 {
+    let d0: u64 = (s.byte(at) - '0').to_u64()
+    let d1: u64 = (s.byte(at + 1) - '0').to_u64()
+    let d2: u64 = (s.byte(at + 2) - '0').to_u64()
+    let d3: u64 = (s.byte(at + 3) - '0').to_u64()
+    d0 * 1000 + d1 * 100 + d2 * 10 + d3
+}
+
+/// Whether `s` holds a standalone 4..=8 digit code (excluding bare 4-digit years `1990..=2099`)
+/// or a hyphenated 3-3 or 4-4 digit code.
+fn detail_s_has_numeric_code(s: str) -> bool {
+    let n: u64 = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && detail_s_code_sep(s.byte(i)) { i += 1 }
+        let a: u64 = i
+        while i < n && !detail_s_code_sep(s.byte(i)) { i += 1 }
+        let e: u64 = i
+        while a < e && detail_s_trim_mark(s.byte(a)) { a += 1 }
+        while e > a && detail_s_trim_mark(s.byte(e - 1)) { e -= 1 }
+        if e <= a { continue }
+        let len: u64 = e - a
+        if len >= 4 && len <= 8 && detail_s_all_digits(s, a, e) {
+            if len == 4 {
+                let year: u64 = detail_s_four_digits(s, a)
+                if year >= 1990 && year <= 2099 { continue }
+            }
+            return true
+        }
+        if len == 7 && s.byte(a + 3) == '-'
+            && detail_s_all_digits(s, a, a + 3) && detail_s_all_digits(s, a + 4, e) {
+            return true
+        }
+        if len == 9 && s.byte(a + 4) == '-'
+            && detail_s_all_digits(s, a, a + 4) && detail_s_all_digits(s, a + 5, e) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `subject` and `text` deterministically look like a one-time sign-in code or
+/// magic-link message (`looks_like_signin_code` in `inbox-core/src/signin.rs`). White space is
+/// narrowed to ASCII white space (space, tab, LF, CR, 11, 12).
+pub fn detail_signin_code(subject: str, text: str) -> bool {
+    if !detail_s_intent(subject, text) { return false }
+    if detail_s_says_link(subject) || detail_s_device_code(subject, text) { return true }
+    detail_s_has_numeric_code(subject) || detail_s_has_numeric_code(detail_s_cut(text, 1024))
+}

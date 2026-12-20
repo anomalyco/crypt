@@ -1,0 +1,533 @@
+/// Agent permissions (`<profile_dir>/agents.json`), scope checks, atomic 0600 file writes,
+/// and the desktop's live view snapshot (`<profile_dir>/view_state.json`) for MCP `current_view`.
+namespace crypt
+
+pub const AGENT_HOLD_DEFAULT_MS: u64 = 10_000
+pub const AGENT_HOLD_MIN_MS: u64 = 10_000
+pub const AGENT_FILE_MAX: u64 = 1_048_576
+pub const AGENT_ID_MAX: u64 = 64
+pub const AGENT_CLIENTS_MAX: u64 = 64
+
+/// Runtime configuration for one MCP connection or single `inboxctl tool` call.
+@derive(Clone)
+pub struct McpConfig {
+    profile_dir: str = ""
+    client_id: str = "default"
+    read_only: bool = false
+    demo: bool = false
+    prefs_path: str = ""
+}
+
+/// Permission tier required by an MCP tool, matching Rust `agents::Tier`.
+@derive(Eq, Copy)
+pub enum McpTier {
+    Read
+    Organize
+    Send
+    Manage
+}
+
+/// Stored policy for one agent client in `<profile_dir>/agents.json`.
+@derive(Clone)
+pub struct AgentPolicy {
+    id: str = "default"
+    allow_send: bool = false
+    allow_manage: bool = false
+    /// When true, `"scope": "all"`. When false, `scope_ids` lists allowed account or mailbox IDs.
+    scope_all: bool = true
+    scope_ids: Vec<str> = []
+    send_hold_ms: u64 = AGENT_HOLD_DEFAULT_MS
+    first_ms: u64 = 0
+    seen_ms: u64 = 0
+}
+
+/// Snapshot of the active desktop view, persisted to `<profile_dir>/view_state.json`.
+@derive(Clone)
+pub struct ViewSnapshot {
+    mailbox: str = "@inboxes"
+    split: str = ""
+    account: str = ""
+    conversation: str = ""
+    unread: u64 = 0
+    total: u64 = 0
+    updated_ms: u64 = 0
+}
+
+/// Atomically writes `data` to `path` via a sibling exclusive temp file created with mode 0600,
+/// synced before close and renamed into place. Cleans up the temp file on any error.
+pub fn fs_write_atomic_0600(path: str, data: str) -> bool needs { std.sys.Fs } {
+    if path.len() == 0 { return false }
+    let leaf = std.path.file_name(path) ?? ""
+    let dir = std.path.parent(path) ?? ""
+    if leaf.len() == 0 || dir.len() == 0 { return false }
+    let bytes = std.text.to_bytes(data)
+    let (pid, seed) = std.sys.Fs.temp_seed(leaf)
+    for attempt: u64 in 0..64 {
+        let tmp = std.os.temp_name(dir, leaf, pid, std.u64.wrapping_add(seed, attempt))
+        let tmp_os = std.path.OsPath.from_str(tmp)
+        let opened: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.open_mode_os(tmp_os, .CreateNew, 384u32)?)
+        } catch {
+            e => .Err(e)
+        }
+        match move opened {
+            .Ok(fd) => {
+                let wrote = try {
+                    std.sys.Fs.write_all(fd, bytes.view_of())?
+                    std.sys.Fs.sync(fd, .Ordered)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if !wrote {
+                    std.sys.Fs.close_quiet(move fd)
+                    let _ = try std.sys.Fs.remove(tmp)
+                    return false
+                }
+                let closed = try {
+                    std.sys.Fs.close(move fd)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if !closed {
+                    let _ = try std.sys.Fs.remove(tmp)
+                    return false
+                }
+                let renamed = try {
+                    std.sys.Fs.rename(tmp, path)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if !renamed {
+                    let _ = try std.sys.Fs.remove(tmp)
+                    return false
+                }
+                return true
+            }
+            .Err(err) => {
+                if !(err.kind is .Exists) { return false }
+            }
+        }
+    }
+    false
+}
+
+/// Validates an agent client ID: 1..64 ASCII letters, digits, `.`, `_`, `-`, `:`.
+pub fn agent_valid_id(raw: str) -> bool {
+    let s = raw.trim()
+    if s.len() == 0 || s.len() > AGENT_ID_MAX || s.len() != raw.len() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '.' || b == '_' || b == '-' || b == ':'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Normalizes a client ID or falls back to `"default"`.
+pub fn agent_clean_id(raw: str) -> str {
+    let trimmed = raw.trim().clone()
+    if agent_valid_id(trimmed) { trimmed } else { "default" }
+}
+
+pub fn agents_path(profile_dir: str) -> str {
+    if profile_dir.len() == 0 { "" } else { "${profile_dir}/agents.json" }
+}
+
+pub fn view_state_path(profile_dir: str) -> str {
+    if profile_dir.len() == 0 { "" } else { "${profile_dir}/view_state.json" }
+}
+
+/// Default conservative policy for an unknown client: cannot send or manage, 10s hold, all mail.
+pub fn agent_default(id: str) -> AgentPolicy {
+    AgentPolicy { id: agent_clean_id(id) }
+}
+
+priv fn agent_parse_scope_into(mut p: AgentPolicy, v: std.json.Value) {
+    if v is .Str { value } {
+        if value == "all" {
+            p.scope_all = true
+            p.scope_ids.clear()
+        } else if value.len() > 0 {
+            p.scope_all = false
+            p.scope_ids = [value.clone()]
+        }
+        return
+    }
+    if v is .List { items } {
+        p.scope_all = false
+        let ids: Vec<str> = []
+        for i in 0..items.len() {
+            if items.get(i) is .Str { value } {
+                let t = value.trim().clone()
+                if t.len() > 0 && !ids.contains(t) { ids.push(t) }
+            }
+        }
+        p.scope_ids = move ids
+        return
+    }
+    // Also accept Rust Scope JSON shape: {"allowed_accounts":[...], ...}
+    if v is .Object { .. } {
+        let accs = field(v, "allowed_accounts")
+        if accs is .List { items } {
+            if items.len() == 0 {
+                p.scope_all = true
+                p.scope_ids.clear()
+            } else {
+                p.scope_all = false
+                let ids: Vec<str> = []
+                for i in 0..items.len() {
+                    if items.get(i) is .Str { value } {
+                        let t = value.trim().clone()
+                        if t.len() > 0 && !ids.contains(t) { ids.push(t) }
+                    }
+                }
+                p.scope_ids = move ids
+            }
+        }
+    }
+}
+
+priv fn agent_parse_one(fallback_id: str, obj: std.json.Value) -> Option<AgentPolicy> {
+    if !(obj is .Object { .. }) { return .None }
+    let raw_id = if field(obj, "id") is .Str { value } { value.clone() } else { fallback_id.clone() }
+    if !agent_valid_id(raw_id) { return .None }
+    let p = AgentPolicy { id: raw_id }
+    if field(obj, "allow_send") is .Bool { value } { p.allow_send = value }
+    else if field(obj, "send") is .Bool { value } { p.allow_send = value }
+    if field(obj, "allow_manage") is .Bool { value } { p.allow_manage = value }
+    else if field(obj, "manage") is .Bool { value } { p.allow_manage = value }
+    if field(obj, "send_hold_ms") is .Number { value } {
+        let n = std.num.parse_u64(value.text) ?? AGENT_HOLD_DEFAULT_MS
+        p.send_hold_ms = if n < AGENT_HOLD_MIN_MS { AGENT_HOLD_MIN_MS } else { n }
+    } else if field(obj, "hold_seconds") is .Number { value } {
+        let secs = std.num.parse_u64(value.text) ?? 10
+        let clamped = std.num.max<u64>(10, std.num.min<u64>(secs, 300))
+        p.send_hold_ms = clamped * 1000
+    }
+    if field(obj, "first_ms") is .Number { value } { p.first_ms = std.num.parse_u64(value.text) ?? 0 }
+    if field(obj, "seen_ms") is .Number { value } { p.seen_ms = std.num.parse_u64(value.text) ?? 0 }
+    agent_parse_scope_into(mut p, field(obj, "scope"))
+    .Some(p)
+}
+
+/// Parses a legacy flat single-client `agents.json` object (e.g. `{"allow_send":true,"hold_seconds":10}`)
+/// as the `"default"` client policy. Returns `.None` for `{"clients":[...]}` or keyed client maps.
+pub fn agent_parse_legacy_flat(root: std.json.Value) -> Option<AgentPolicy> {
+    if !(root is .Object { .. }) || !(field(root, "clients") is .Null) { return .None }
+    let has_flat = (field(root, "allow_send") is .Bool { .. })
+        || (field(root, "send") is .Bool { .. })
+        || (field(root, "allow_manage") is .Bool { .. })
+        || (field(root, "manage") is .Bool { .. })
+        || (field(root, "hold_seconds") is .Number { .. })
+        || (field(root, "send_hold_ms") is .Number { .. })
+        || (field(root, "scope") is .Str { .. })
+        || (field(root, "scope") is .List { .. })
+    if !has_flat { return .None }
+    agent_parse_one("default", root)
+}
+
+/// Loads all client policies from `<profile_dir>/agents.json`. Missing/invalid file returns empty.
+pub fn agents_load(profile_dir: str) -> Vec<AgentPolicy> needs { std.sys.Fs } {
+    let out: Vec<AgentPolicy> = []
+    let path = agents_path(profile_dir)
+    if path.len() == 0 { return out }
+    let text = try {
+        let st = std.sys.Fs.stat(path)?
+        if !(st.kind is .File) || st.len > AGENT_FILE_MAX { return out }
+        if !std.os.windows() && (st.mode & 63u16) != 0u16 { return out }
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return out
+        std.Malformed { .. } => return out
+    }
+    let root = std.json.decode_value_bytes(text, 32) ?? std.json.Value.Null
+    if !(root is .Object { .. }) { return out }
+    let list = field(root, "clients")
+    if list is .List { items } {
+        for i in 0..items.len() {
+            if out.len() >= AGENT_CLIENTS_MAX { break }
+            if agent_parse_one("", items.get(i)) is .Some(p) { out.push(p) }
+        }
+        return out
+    }
+    // Support legacy flat single-client form: {"allow_send": ..., "hold_seconds": ...}
+    if agent_parse_legacy_flat(root) is .Some(flat) {
+        out.push(flat)
+        return out
+    }
+    // Also support flat map form: {"default": {...}, ...}
+    if root is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if out.len() >= AGENT_CLIENTS_MAX { break }
+            if i < values.len() {
+                if agent_parse_one(keys.get(i), values.get(i)) is .Some(p) { out.push(p) }
+            }
+        }
+    }
+    out
+}
+
+pub fn agent_write_scope(mut out: post.Out, p: AgentPolicy) {
+    if p.scope_all {
+        out.text("all")
+    } else {
+        out.list()
+        for i in 0..p.scope_ids.len() { out.text(p.scope_ids[i]) }
+        out.end_list()
+    }
+}
+
+pub fn agent_scope_text(p: AgentPolicy) -> str {
+    let out = post.Out.new()
+    agent_write_scope(mut out, p)
+    out.finish()
+}
+
+pub fn agent_write_json(mut out: post.Out, p: AgentPolicy) {
+    out.obj()
+    out.field_text("id", p.id)
+    out.field_bool("allow_send", p.allow_send)
+    out.field_bool("allow_manage", p.allow_manage)
+    out.key("scope")
+    agent_write_scope(mut out, p)
+    let hold = if p.send_hold_ms < AGENT_HOLD_MIN_MS { AGENT_HOLD_MIN_MS } else { p.send_hold_ms }
+    out.field_uint("send_hold_ms", hold)
+    if p.first_ms != 0 { out.field_uint("first_ms", p.first_ms) }
+    if p.seen_ms != 0 { out.field_uint("seen_ms", p.seen_ms) }
+    out.end_obj()
+}
+
+/// Atomically saves `policies` to `<profile_dir>/agents.json` with mode 0600.
+pub fn agents_save(profile_dir: str, policies: Vec<AgentPolicy>) -> bool needs { std.sys.Fs } {
+    let path = agents_path(profile_dir)
+    if path.len() == 0 { return false }
+    let out = post.Out.new()
+    out.obj()
+    out.key("clients")
+    out.list()
+    let limit = std.num.min<u64>(policies.len(), AGENT_CLIENTS_MAX)
+    for i in 0..limit { agent_write_json(mut out, policies[i]) }
+    out.end_list()
+    out.end_obj()
+    fs_write_atomic_0600(path, "${out.finish()}\n")
+}
+
+/// Looks up `client_id` in `<profile_dir>/agents.json`, returning safe defaults if missing.
+pub fn agent_get(profile_dir: str, client_id: str) -> AgentPolicy needs { std.sys.Fs } {
+    let id = agent_clean_id(client_id)
+    let all = agents_load(profile_dir)
+    for i in 0..all.len() {
+        if all[i].id == id { return all[i].clone() }
+    }
+    agent_default(id)
+}
+
+/// Inserts or updates a client policy in `<profile_dir>/agents.json`.
+pub fn agent_upsert(profile_dir: str, move policy: AgentPolicy) -> bool needs { std.sys.Fs } {
+    let all = agents_load(profile_dir)
+    let replaced = false
+    for i in 0..all.len() {
+        if all[i].id == policy.id {
+            all[i] = policy.clone()
+            replaced = true
+            break
+        }
+    }
+    if !replaced {
+        while all.len() >= AGENT_CLIENTS_MAX {
+            let oldest: u64 = 0
+            for i in 1..all.len() {
+                if all[i].seen_ms < all[oldest].seen_ms { oldest = i }
+            }
+            let _ = try all.remove(oldest)
+        }
+        all.push(move policy)
+    }
+    agents_save(profile_dir, all)
+}
+
+/// Records that `client_id` connected, creating a default entry if not yet present.
+pub fn agent_touch(profile_dir: str, client_id: str, now_ms: u64) needs { std.sys.Fs } {
+    if profile_dir.len() == 0 { return }
+    let id = agent_clean_id(client_id)
+    let all = agents_load(profile_dir)
+    for i in 0..all.len() {
+        if all[i].id == id {
+            if now_ms > all[i].seen_ms + 60_000 {
+                all[i].seen_ms = now_ms
+                let _ = agents_save(profile_dir, all)
+            }
+            return
+        }
+    }
+    let p = AgentPolicy { id, first_ms: now_ms, seen_ms: now_ms }
+    let _ = agent_upsert(profile_dir, move p)
+}
+
+/// Removes `client_id` from `<profile_dir>/agents.json`. Returns true if it was present and saved.
+pub fn agent_forget(profile_dir: str, client_id: str) -> bool needs { std.sys.Fs } {
+    let id = agent_clean_id(client_id)
+    let all = agents_load(profile_dir)
+    let found = false
+    let i: u64 = 0
+    while i < all.len() {
+        if all[i].id == id {
+            let _ = try all.remove(i)
+            found = true
+        } else {
+            i += 1
+        }
+    }
+    if !found { return false }
+    agents_save(profile_dir, all)
+}
+
+/// Whether `policy` allows an account ID or mailbox ID (e.g. `"acct:inbox"`).
+pub fn agent_scope_allows(p: AgentPolicy, target: str) -> bool {
+    if p.scope_all || target.len() == 0 { return true }
+    for i in 0..p.scope_ids.len() {
+        let entry = p.scope_ids[i]
+        if entry == "all" || entry == target { return true }
+        // An account entry `"acct"` allows any mailbox `"acct:..."`.
+        if target.starts_with("${entry}:") { return true }
+        // A mailbox entry `"acct:inbox"` allows querying account `"acct"` (further filtered per mailbox).
+        if entry.starts_with("${target}:") { return true }
+    }
+    false
+}
+
+/// Whether `policy` allows a tool tier. Returns `""` if allowed, or a clear permission error message.
+pub fn agent_check_tier(cfg: McpConfig, p: AgentPolicy, tier: McpTier) -> str {
+    if tier == McpTier.Read { return "" }
+    if cfg.read_only {
+        return "This MCP session was started with --read-only and cannot modify mail, drafts, or settings."
+    }
+    if tier == McpTier.Organize { return "" }
+    if tier == McpTier.Send {
+        if p.allow_send { return "" }
+        return "Sending mail is not allowed for client \"${p.id}\". Enable send permission in Crypt > Settings > Agents or run: inboxctl agents allow ${p.id} send"
+    }
+    if p.allow_manage { return "" }
+    "Managing accounts, labels, or settings is not allowed for client \"${p.id}\". Enable manage permission in Crypt > Settings > Agents or run: inboxctl agents allow ${p.id} manage"
+}
+
+/// Effective send hold duration in milliseconds (always at least 10 seconds).
+pub fn agent_hold_ms(p: AgentPolicy) -> u64 {
+    if p.send_hold_ms < AGENT_HOLD_MIN_MS { AGENT_HOLD_MIN_MS } else { p.send_hold_ms }
+}
+
+/// Parses a scope argument (`"all"` or JSON array / object) into `(scope_all, scope_ids)`.
+pub fn agent_parse_scope_arg(raw: str) -> Option<(bool, Vec<str>)> {
+    let trimmed = raw.trim()
+    if trimmed == "all" { return .Some((true, [])) }
+    let v = std.json.decode_value_bytes(trimmed, 16) ?? std.json.Value.Null
+    if v is .Str { value } {
+        if value == "all" { return .Some((true, [])) }
+        return .None
+    }
+    if v is .List { items } {
+        let ids: Vec<str> = []
+        for i in 0..items.len() {
+            let .Str { value } = items.get(i) else { return .None }
+            let t = value.trim().clone()
+            if t.len() == 0 { return .None }
+            if !ids.contains(t) { ids.push(t) }
+        }
+        return .Some((false, move ids))
+    }
+    if v is .Object { .. } {
+        let accs = field(v, "allowed_accounts")
+        if accs is .List { items } {
+            let ids: Vec<str> = []
+            for i in 0..items.len() {
+                let .Str { value } = items.get(i) else { return .None }
+                let t = value.trim().clone()
+                if t.len() == 0 { return .None }
+                if !ids.contains(t) { ids.push(t) }
+            }
+            if ids.len() == 0 { return .Some((true, [])) }
+            return .Some((false, move ids))
+        }
+        return .None
+    }
+    .None
+}
+
+/// Serializes `ViewSnapshot` to JSON (including `crypt_url` when a conversation is open).
+pub fn view_state_json(v: ViewSnapshot) -> str {
+    let out = post.Out.new()
+    out.obj()
+    out.field_text("mailbox", if v.mailbox.len() > 0 { v.mailbox } else { "@inboxes" })
+    if v.split.len() > 0 { out.field_text("split", v.split) } else { out.field_null("split") }
+    if v.account.len() > 0 { out.field_text("account", v.account) } else { out.field_null("account") }
+    if v.conversation.len() > 0 { out.field_text("conversation", v.conversation) } else { out.field_null("conversation") }
+    if v.account.len() > 0 && v.conversation.len() > 0 {
+        out.field_opt_text("crypt_url", mail_link(Key { account: v.account.clone(), id: v.conversation.clone() }, ""))
+    } else {
+        out.field_null("crypt_url")
+    }
+    out.field_uint("unread", v.unread)
+    out.field_uint("total", v.total)
+    out.field_uint("updated_ms", v.updated_ms)
+    out.end_obj()
+    out.finish()
+}
+
+/// Writes `<profile_dir>/view_state.json` atomically (mode 0600).
+pub fn view_state_save(profile_dir: str, v: ViewSnapshot) -> bool needs { std.sys.Fs } {
+    let path = view_state_path(profile_dir)
+    if path.len() == 0 { return false }
+    fs_write_atomic_0600(path, view_state_json(v))
+}
+
+/// Reads `<profile_dir>/view_state.json`, or returns `.None` when absent/unreadable.
+pub fn view_state_load(profile_dir: str) -> Option<ViewSnapshot> needs { std.sys.Fs } {
+    let path = view_state_path(profile_dir)
+    if path.len() == 0 { return .None }
+    let text = try {
+        let st = std.sys.Fs.stat(path)?
+        if !(st.kind is .File) || st.len > 65_536 { return .None }
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let root = std.json.decode_value_bytes(text, 16) ?? std.json.Value.Null
+    if !(root is .Object { .. }) { return .None }
+    let v = ViewSnapshot {}
+    let mb = wire_string(field(root, "mailbox"))
+    if mb.len() > 0 { v.mailbox = mb }
+    v.split = wire_string(field(root, "split"))
+    v.account = wire_string(field(root, "account"))
+    v.conversation = wire_string(field(root, "conversation"))
+    v.unread = wire_num(root, "unread")
+    v.total = wire_num(root, "total")
+    v.updated_ms = wire_num(root, "updated_ms")
+    .Some(v)
+}
+
+/// Builds a `ViewSnapshot` from the live desktop `Shell` state.
+pub fn view_state_from_shell(s: Shell, now_ms: u64) -> ViewSnapshot {
+    let account = ""
+    let conversation = ""
+    if s.reader.open && !s.reader.key.none() {
+        account = s.reader.key.account.clone()
+        conversation = s.reader.key.id.clone()
+    } else if s.list.scope.contains(":") && !s.list.scope.starts_with("@") {
+        let colon = s.list.scope.find(":") ?? 0
+        if colon > 0 { account = s.list.scope[0..colon].clone() }
+    }
+    ViewSnapshot {
+        mailbox: if s.list.scope.len() > 0 { s.list.scope.clone() } else { "@inboxes" },
+        split: if s.list.own.len() > 0 { s.list.own.clone() } else { s.list.tab.clone() },
+        account,
+        conversation,
+        unread: s.list.unread,
+        total: s.list.total,
+        updated_ms: now_ms,
+    }
+}

@@ -1,0 +1,73 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+mkdir -p out
+
+# When build-time OAuth client env vars are set, inject -D flags solely when compiling
+# client/oauth_bundle.c via a temporary private BLOOD_CC wrapper. Never print secret values,
+# and bypass any shared object cache so credentialed object files are not cached or stale.
+if [ -n "${CRYPT_GOOGLE_CLIENT_ID:-}${CRYPT_GOOGLE_CLIENT_SECRET:-}${INBOX_MICROSOFT_APP_ID:-}${INBOX_MICROSOFT_TENANT:-}${CRYPT_RELEASE_VERSION:-}${CRYPT_BUILD_NUMBER:-}${CRYPT_UPDATE_PUBLIC_KEY:-}" ]; then
+    real_cc=${BLOOD_CC:-}
+    if [ -z "$real_cc" ]; then
+        real_cc=$(command -v clang || command -v cc || true)
+    fi
+    if [ -z "$real_cc" ]; then
+        echo 'Set BLOOD_CC or install clang/cc.' >&2
+        exit 1
+    fi
+    mkdir -p .blood
+    old_umask=$(umask)
+    umask 077
+    wrap_dir=$(mktemp -d .blood/oauth.XXXXXXXX)
+    trap 'rm -rf "$wrap_dir"' EXIT
+    cat > "$wrap_dir/cc" <<'WRAP'
+#!/bin/sh
+set -eu
+is_bundle=0
+for arg in "$@"; do
+    case "$arg" in
+        *oauth_bundle.c) is_bundle=1 ;;
+    esac
+done
+if [ "$is_bundle" -eq 0 ]; then
+    exec "$BLOOD_REAL_CC" "$@"
+fi
+nl='
+'
+cr=$(printf '\r')
+c_esc() {
+    case "$1" in
+        *"$nl"*|*"$cr"*)
+            echo 'OAuth build variable must not contain newlines.' >&2
+            exit 1
+            ;;
+    esac
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+g_id=$(c_esc "${CRYPT_GOOGLE_CLIENT_ID:-}") || exit 1
+g_sec=$(c_esc "${CRYPT_GOOGLE_CLIENT_SECRET:-}") || exit 1
+m_id=$(c_esc "${INBOX_MICROSOFT_APP_ID:-}") || exit 1
+m_ten=$(c_esc "${INBOX_MICROSOFT_TENANT:-}") || exit 1
+r_ver=$(c_esc "${CRYPT_RELEASE_VERSION:-0.2.0}") || exit 1
+r_bld=$(c_esc "${CRYPT_BUILD_NUMBER:-0}") || exit 1
+r_pk=$(c_esc "${CRYPT_UPDATE_PUBLIC_KEY:-}") || exit 1
+exec "$BLOOD_REAL_CC" \
+    "-DCRYPT_GOOGLE_CLIENT_ID=\"$g_id\"" \
+    "-DCRYPT_GOOGLE_CLIENT_SECRET=\"$g_sec\"" \
+    "-DINBOX_MICROSOFT_APP_ID=\"$m_id\"" \
+    "-DINBOX_MICROSOFT_TENANT=\"$m_ten\"" \
+    "-DCRYPT_RELEASE_VERSION=\"$r_ver\"" \
+    "-DCRYPT_BUILD_NUMBER=\"$r_bld\"" \
+    "-DCRYPT_UPDATE_PUBLIC_KEY=\"$r_pk\"" \
+    "$@"
+WRAP
+    chmod 700 "$wrap_dir/cc"
+    umask "$old_umask"
+    export BLOOD_REAL_CC="$real_cc"
+    export BLOOD_CC="$PWD/$wrap_dir/cc"
+    unset BLOOD_OBJ_CACHE
+    ./scripts/b --all-errors build crypt.main -o out/blood-crypt "$@"
+    exit $?
+fi
+
+exec ./scripts/b --all-errors build crypt.main -o out/blood-crypt "$@"

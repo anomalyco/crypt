@@ -1,0 +1,8 @@
+Package {
+    name: "depot"
+    ffi: .Some { value: Ffi {} }
+    deps: [
+        Dep { name: "http", allow_ffi: true }
+        Dep { name: "ws", allow_ffi: true }
+    ]
+}

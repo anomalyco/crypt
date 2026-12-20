@@ -1,0 +1,743 @@
+/// The command menu (docs/style.md, Command menu): Superhuman's palette in Crypt's colours. A
+/// tier-3 sheet with what is typed in large type, then the commands that match it, each with
+/// its keys as keycaps; the same sheet lists the drafts (`PaletteMode.Drafts`).
+/// `palette_refresh` is the only writer of `Palette.items`, and every row runs a real `Act`.
+namespace crypt
+
+/// Rows on screen at most: the menu shows a window of its rows that follows the cursor.
+pub const PAL_ROWS: u64 = 8
+const PAL_HEAD_H: f32 = 56.0
+/// Where a row's words start inside its fill; what is typed starts on the same edge.
+const PAL_WORDS_X: f32 = 14.0
+
+/// One match: its rank (lower is better) and where its row stands in the table.
+@derive(Copy)
+struct PalHit { score: u64, at: u64 }
+
+/// Rebuilds `s.palette.items` from the mode and what is typed: the commands (or the drafts)
+/// that match, best first, equal ranks in the table's order; nothing typed lists them all.
+/// Then keeps the cursor on a row and the rows on screen around it.
+pub fn palette_refresh(mut s: Shell) {
+    if s.palette.mode == PaletteMode.MailboxChanges { changes_menu(mut s); return }
+    if og_owns(s.palette.mode) {
+        outbox_refresh(mut s)
+        return
+    }
+    // A snippet's card has no rows: the field is its name (snippets.blood).
+    if s.palette.mode == PaletteMode.Snippet {
+        s.palette.items.clear()
+        return
+    }
+    if le_owns(s.palette.mode) {
+        label_editor_refresh(mut s)
+        return
+    }
+    // This window's sign-in apps, one of them's page, its name and its question (signin_apps_menu.blood).
+    if sia_owns(s.palette.mode) {
+        sia_refresh(mut s)
+        return
+    }
+    // The question before a message that speaks of a file goes with none (unattached_menu.blood).
+    if s.palette.mode == PaletteMode.Unattached {
+        unattached_refresh(mut s)
+        return
+    }
+    // A space's editor: its field is the space's name, its rows the inboxes (spaces_menu.blood).
+    if s.palette.mode == PaletteMode.Space {
+        spaces_refresh(mut s)
+        return
+    }
+    let query = std.text.trim(s.palette.query.value)
+    let table: Vec<PaletteItem> = []
+    let hits: Vec<PalHit> = []
+    if s.palette.mode == PaletteMode.PhotoSenders {
+        photo_menu(s, query, mut table, mut hits)
+    } else if s.palette.mode == PaletteMode.Tabs {
+        // The band's tabs, of every kind, in the band's order (inbox_tabs.blood).
+        tabs_menu(s, query, mut table, mut hits)
+    } else if s.palette.mode is .ImapFolders | .ImapSender | .ReadFolder {
+        imap_menu(s, query, mut table, mut hits)
+    } else if s.palette.mode is .FromDraft | .FromDefault {
+        sender_menu(s, query, mut table, mut hits)
+    } else if s.palette.mode == PaletteMode.SenderAliases {
+        alias_menu(s, query, mut table, mut hits)
+    } else if s.palette.mode == PaletteMode.NameAccount {
+        if account_problem(s, query) == "" {
+            let current = pal_account(s, s.palette.naming)
+            pal_offer(mut table, mut hits, query, "Rename $current", query, "↩", query,
+                .RenameAccount { account: s.palette.naming.clone(), name: query.clone() })
+        }
+    } else if s.palette.mode is .TaskTitle | .TaskDate | .TaskList | .TaskActions {
+        plan_menu(s, query, mut table, mut hits)
+    } else if find_mode(s.palette.mode) {
+        find_menu(s, query, mut table, mut hits)
+    } else if s.palette.mode == PaletteMode.Drafts {
+        pal_drafts(s, query, mut table, mut hits)
+    } else if s.palette.mode == PaletteMode.Labels || s.palette.mode == PaletteMode.Moves {
+        triage_menu(s, query, mut table, mut hits)
+    } else if s.palette.mode == PaletteMode.Screening {
+        screening_menu(s, query, mut table, mut hits)
+    } else if s.palette.mode == PaletteMode.Suggest {
+        suggest_menu(s, query, mut table, mut hits)
+    } else if s.palette.mode == PaletteMode.Rules {
+        rule_menu(s, query, mut table, mut hits)
+    } else if later_mode(s) {
+        later_menu(s, query, mut table, mut hits)
+    } else if s.palette.mode == PaletteMode.Agenda {
+        meet_menu(s, query, mut table, mut hits)
+    } else if s.palette.mode == PaletteMode.Quiet {
+        quiet_menu(s, query, mut table, mut hits)
+    } else if s.palette.mode == PaletteMode.Follow {
+        follow_menu(s, query, mut table, mut hits)
+    } else if la_owns(s.palette.mode) {
+        // A question's rows, or the brief's (local_answers.blood).
+        la_menu(s, query, mut table, mut hits)
+    } else if keymap_mode(s.palette.mode) {
+        keymap_menu(s, query, mut table, mut hits)
+    } else if link_pick_mode(s.palette.mode) {
+        // The links the reader shows, to copy or to open by hand (link_pick.blood).
+        link_pick_menu(s, query, mut table, mut hits)
+    } else if s.palette.mode == PaletteMode.GoToDate {
+        // The one place a typed date would go (date_jump.blood).
+        date_jump_menu(s, query, mut table, mut hits)
+    } else if s.palette.mode == PaletteMode.ExtraConfirm {
+        extra_confirm_menu(s, mut table, mut hits)
+    } else if s.palette.mode == PaletteMode.ExtraLabels {
+        extra_labels_menu(s, query, mut table, mut hits)
+    } else if s.palette.mode == PaletteMode.SearchTips {
+        // What search's field reads, an example a row (search_tips.blood).
+        search_tips_menu(s, query, mut table, mut hits)
+    } else if s.palette.mode == PaletteMode.FollowDraft {
+        rk_follow_draft_menu(s, query, mut table, mut hits)
+    } else {
+        pal_commands(s, query, mut table, mut hits)
+        // Each command's row shows the key the person's keymap gives it (keymap_acts.blood).
+        keymap_hints(s.prefs.keymap, mut table)
+    }
+    if query.len() == 0 {
+        s.palette.items = move table
+    } else {
+        pal_rank(mut hits)
+        let best: Vec<PaletteItem> = []
+        for h in hits { best.push(table[h.at].clone()) }
+        if s.palette.mode == PaletteMode.Commands && !s.draft.open && !s.shelf.open && !s.prefs_open
+            && query.len() <= 1024 && !mail_link_like(query) && !query.starts_with("mailto:") {
+            best.push(PaletteItem { title: "Search mail for “${first_words(query, 90)}”",
+                act: Act.SearchWords { words: query.clone() } })
+        }
+        s.palette.items = move best
+    }
+    pal_clamp(mut s.palette)
+    if s.palette.mode == PaletteMode.Drafts { rk_drafts_refreshed(mut s) }
+}
+
+/// Adds a row to the table when what is typed finds it: by its title, its detail or the other
+/// words it goes by.
+fn pal_offer(mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>, query: str, title: str, detail: str, caps: str,
+    also: str, move act: Act) {
+    if query.len() > 0 {
+        let .Some(score) = fuzzy_score(query, "${title} ${detail} ${also}") else { return }
+        hits.push(PalHit { score, at: table.len() })
+    }
+    table.push(PaletteItem { title: title.clone(), detail: detail.clone(), keys: caps.clone(), act: move act })
+}
+
+/// Every command, in the menu's own order, then one row for each place to go to. A setting's
+/// row says what pressing it does.
+fn pal_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    // Files' own commands come first while it has the keys (shelf.blood).
+    shelf_commands(s, query, mut table, mut hits)
+    // So do the reader's look's, while it has the tray (reader_preview.blood).
+    reader_preview_commands(s, query, mut table, mut hits)
+    if s.draft.open && !s.draft.busy && !s.draft.sending {
+        if from_choices(s) {
+            pal_offer(mut table, mut hits, query, "Change sender", s.draft.from, "⇧ ⌘ F", "send as from",
+                .FromMenu { account: s.draft.account.clone(), draft: true })
+        }
+        let receipt = if s.draft.receipt { "Remove read receipt request" } else { "Request a read receipt" }
+        pal_offer(mut table, mut hits, query, receipt, "", "", "", .ReceiptToggle)
+        // The attachments' order: the keys go to the first file's moving key, where Option
+        // with an arrow moves a file and the arrows walk the rows (compose.blood, keys.blood).
+        if s.draft.files.len() > 1 && !s.draft.locked() && !s.prefs_open {
+            let keys = if std.os.macos() { "⌥↑ or ⌥↓" } else { "Alt+↑ or Alt+↓" }
+            pal_offer(mut table, mut hits, query, "Reorder attachments", "${keys} moves a file", "",
+                "move order files sort arrange up down first last", .FileKeys { index: 0 })
+        }
+        // Add Cc and Bcc, as Shift-Command-C in the message (draft_recipients.blood). Never
+        // under Settings or the folders, which cover the row it shows and the field it gives
+        // the keys.
+        if !s.prefs_open && !s.folders_open {
+            pal_offer(mut table, mut hits, query, "Add Cc and Bcc", "", "⇧ ⌘ C", "carbon copy blind", .AddCc)
+        }
+        if draft_upload_choice(s) {
+            pal_offer(mut table, mut hits, query, "Save draft on server", pal_account(s, s.draft.account), "", "upload sync draft",
+                .UploadDraft { account: s.draft.account.clone(), id: s.draft.id.clone(), revision: s.draft.revision })
+        }
+        if keep_remote_choice(s) {
+            let detail = if s.draft.other_version == "" { "Restore the deleted copy on the next draft sync" }
+                         else { "Replace the other version on the next draft sync" }
+            pal_offer(mut table, mut hits, query, "Keep this draft", detail, "", "keep local version resolve conflict",
+                .KeepDraft { id: s.draft.id.clone(), revision: s.draft.revision, other: s.draft.other_version.clone() })
+        }
+        // Send and mark done, for a reply whose account may be sent from and marked done
+        // (reply_done.blood). Never the menu's first row: Return on an empty field sends nothing.
+        if rd_offered(s) {
+            pal_offer(mut table, mut hits, query, rd_title(s), "", "⇧ ⌘ ↩", "send deliver archive", Act.DraftSendDone)
+        }
+        rk_draft_commands(s, query, mut table, mut hits)
+        snippets_insert_commands(s, query, mut table, mut hits)
+    }
+    pal_offer(mut table, mut hits, query, "New message", "", "C", "compose write", Act.Compose)
+    pal_offer(mut table, mut hits, query, "Reply", "", "R", "", Act.Reply)
+    pal_offer(mut table, mut hits, query, "Reply all", "", "A", "", Act.ReplyAll)
+    pal_offer(mut table, mut hits, query, "Forward", "", "F", "", Act.Forward)
+    pal_offer(mut table, mut hits, query, "Mark done", "", "E", "archive", Act.Done)
+    pal_offer(mut table, mut hits, query, "Delete", "", "#", "trash", Act.Trash)
+    pal_offer(mut table, mut hits, query, "Star or unstar", "", "S", "", Act.ToggleStar)
+    if !(s.picking() && te_mixed_read(s, triage_peek(s))) {
+        pal_offer(mut table, mut hits, query, "Mark read or unread", "", "U", "", Act.ToggleRead)
+    }
+    pal_offer(mut table, mut hits, query, "Undo", "", "Z", "", Act.Undo)
+    triage_commands(s, query, mut table, mut hits)
+    extra_commands(s, query, mut table, mut hits)
+    quiet_commands(s, query, mut table, mut hits)
+    // "Copy link…" and "Open link…" while the conversation read shows a link (link_pick.blood).
+    link_pick_commands(s, query, mut table, mut hits)
+    jump_commands(s, query, mut table, mut hits)
+    pal_offer(mut table, mut hits, query, "Search mail", "", "/", "find", Act.SearchOpen)
+    // What that field reads, as a list to take from (search_tips.blood).
+    search_tips_commands(s, query, mut table, mut hits)
+    if !s.draft.open { code_commands(s, query, mut table, mut hits) }
+    if s.reader.open && !s.draft.open {
+        rk_commands(s, query, mut table, mut hits)
+        pal_offer(mut table, mut hits, query, "Find in conversation", "", "⌘ F", "search here words", Act.FindHereOpen)
+        // A long conversation's earlier messages, the next page of them (reader_history.blood).
+        if rh_offers(s) {
+            pal_offer(mut table, mut hits, query, "Show earlier messages", rh_detail(s), "", "older previous history more", Act.MessagesEarlier)
+        }
+    }
+    // A look at each file of the conversation that has one (reader_preview.blood).
+    reader_preview_entries(s, query, mut table, mut hits)
+    if !s.draft.open && !s.prefs_open {
+        pal_offer(mut table, mut hits, query, "Keyboard shortcuts", "", "?", "keys help", Act.Shortcuts)
+    }
+    // The shortcut tips, where their lesson has a place to stand (coach.blood).
+    coach_commands(s, query, mut table, mut hits)
+    find_commands(s, query, mut table, mut hits)
+    // A question for the mail kept here, and the brief of it (local_answers.blood).
+    la_commands(s, query, mut table, mut hits)
+    shelf_entries(s, query, mut table, mut hits)
+    // The list on screen at a day, a month or a year, and the way back (date_jump.blood).
+    date_jump_commands(s, query, mut table, mut hits)
+    // The files and the mail of the person the conversation at hand is with (correspondent.blood).
+    cor_commands(s, query, mut table, mut hits)
+    pal_offer(mut table, mut hits, query, "Go to folders", "", "←", "mailboxes labels", Act.ToggleFolders)
+    pal_offer(mut table, mut hits, query, "Next tab", "", "⇥", "", Act.TabNext)
+    pal_offer(mut table, mut hits, query, "Check for new mail", "", "⌘ R", "sync refresh", Act.CheckMail)
+    if s.online || s.setup.signed.len() != 0 {
+        let title = if s.automatic { "Stop automatic mail checks" } else { "Check mail automatically" }
+        pal_offer(mut table, mut hits, query, title, "Until you quit", "", "sync background incoming refresh",
+            .Automatic { on: !s.automatic })
+    }
+    pal_offer(mut table, mut hits, query, "Open drafts", "", "", "", Act.DraftsList)
+    pal_offer(mut table, mut hits, query, "Reopen last draft", "", "", "", Act.DraftReopen)
+    if s.reader.open {
+        for m in s.reader.messages {
+            if list_target(s, m) is .Some(item) {
+                pal_offer(mut table, mut hits, query, "Unsubscribe…", m.from_address, "", "mailing list", .ReviewLeave { item })
+            }
+        }
+    }
+    if original_target(s) is .Some(item) {
+        pal_offer(mut table, mut hits, query, "Save original…", "", "", "eml export", .Original { item: item.clone(), forward: false })
+        if red_can_draft(s, item.key.account) {
+            pal_offer(mut table, mut hits, query, "Forward as attachment", "", "", "eml original", .Original { item: item.clone(), forward: true })
+        }
+    }
+    if print_ready(s) {
+        pal_offer(mut table, mut hits, query, "Print conversation…", "", "⌘ P", "pdf paper", Act.Print)
+    }
+    plan_commands(s, query, mut table, mut hits)
+    outbox_commands(s, query, mut table, mut hits)
+    cd_commands(s, query, mut table, mut hits)
+    screening_commands(s, query, mut table, mut hits)
+    suggest_commands(s, query, mut table, mut hits)
+    rule_commands(s, query, mut table, mut hits)
+    later_commands(s, query, mut table, mut hits)
+    follow_commands(s, query, mut table, mut hits)
+    meet_commands(s, query, mut table, mut hits)
+    let beside = if s.prefs.split { "Turn split view off" } else { "Turn split view on" }
+    pal_offer(mut table, mut hits, query, beside, "", "\\", "zen list beside", Act.SetSplit { on: !s.prefs.split })
+    // The Feed grouped by sender, and what Return does on its own rows (feed_groups.blood).
+    feed_groups_commands(s, query, mut table, mut hits)
+    // The key shown is the keymap's own (keymap_acts.blood `keymap_hints`).
+    let places = if s.prefs.sidebar { "Hide sidebar" } else { "Show sidebar" }
+    pal_offer(mut table, mut hits, query, places, "", "", "left navigation panel mailboxes labels folders",
+        Act.Nav { act: NavAct.Toggle })
+    if s.dir.download || limited_downloads(s) {
+        let words = if s.dir.download { "Pause older mail on metered networks" } else { "Download older mail on this network" }
+        pal_offer(mut table, mut hits, query, words, "This session", "", "limited data", Act.Download { on: !s.dir.download })
+    }
+    if s.dir.auto_signin is .Some(on) {
+        let title = if on { "Keep expired sign-in codes" } else { "Archive expired sign-in codes" }
+        pal_offer(mut table, mut hits, query, title, "Local mail", "", "automatic verification codes", .ArchiveCodes { on: !on })
+    }
+    let wanted = if s.prefs.dark { "Light appearance" } else { "Dark appearance" }
+    pal_offer(mut table, mut hits, query, wanted, "", "", "theme mode", Act.SetDark { on: !s.prefs.dark })
+    pal_density(mut table, mut hits, query, "Compact rows", 0, s.prefs.density)
+    pal_density(mut table, mut hits, query, "Default rows", 1, s.prefs.density)
+    pal_density(mut table, mut hits, query, "Roomy rows", 2, s.prefs.density)
+    appearance_commands(s, query, mut table, mut hits)
+    ui_commands(s, query, mut table, mut hits)
+    photo_commands(s, query, mut table, mut hits)
+    beacon_commands(s, query, mut table, mut hits)
+    native_commands(s, query, mut table, mut hits)
+    keymap_commands(s, query, mut table, mut hits)
+    pal_offer(mut table, mut hits, query, "Settings", "", "⌘ ,", "preferences", Act.PrefsOpen)
+    if s.setup.offered && !s.draft.open {
+        pal_offer(mut table, mut hits, query, "Add account", "", "", "mail address server sign in", Act.SetupOpen)
+    }
+    // The apps this window's own sign-ins went through (signin_apps_menu.blood).
+    sia_commands(s, query, mut table, mut hits)
+    snippets_commands(s, query, mut table, mut hits)
+    label_editor_commands(s, query, mut table, mut hits)
+    // The label on screen, pinned to the inbox's tabs or taken off them (inbox_tabs.blood).
+    tabs_commands(s, query, mut table, mut hits)
+    spaces_commands(s, query, mut table, mut hits)
+    account_commands(s, query, mut table, mut hits)
+    let several = s.dir.accounts.len() > 1
+    for i in 0..s.dir.places.len() {
+        // A space is told from a label of the same name, and found by what it is.
+        let space = spaces_scope(s.dir.places[i].id)
+        let detail = if space { "Space" } else if several && !s.dir.places[i].unified { pal_account(s, s.dir.places[i].account) } else { "" }
+        pal_offer(mut table, mut hits, query, "Go to ${s.dir.places[i].name}", detail, place_caps(s.dir.places[i]),
+            if space { "inboxes group" } else { "" }, Act.PlacePick { index: i })
+    }
+    // While Files covers the list, nothing here is done to the row behind it; the same while
+    // the reader's look at a file covers its conversation.
+    shelf_cover(s, mut table, mut hits)
+}
+
+/// Hold the directory id, never a row number: the window can refresh while
+/// the person is naming the account or picking a sender.
+fn account_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    for a in s.dir.accounts {
+        let label = if a.name == "" { a.address.clone() } else { a.name.clone() }
+        if a.can_draft && s.dir.accounts.len() > 1 && !s.draft.open {
+            pal_offer(mut table, mut hits, query, "New message from $label", a.address, "", "compose as sender",
+                .ComposeFrom { account: a.id.clone() })
+        }
+        if !s.draft.open && a.can_draft {
+            for from in a.senders {
+                pal_offer(mut table, mut hits, query, "Edit signature", from.address, "", label,
+                    .SignatureOpen { address: from.address.clone() })
+            }
+        }
+        if a.senders.len() > 1 || a.aliases.len() > 0 {
+            pal_offer(mut table, mut hits, query, "Default sender", label, "", a.address,
+                .FromMenu { account: a.id.clone(), draft: false })
+        }
+        if a.can_draft && !a.google && !s.draft.open {
+            let detail = if a.aliases.len() == 0 { label.clone() }
+                else if a.aliases.len() == 1 { "1 alias" }
+                else { "${a.aliases.len()} aliases" }
+            pal_offer(mut table, mut hits, query, "Sender aliases", detail, "",
+                "alias aliases wildcard catch-all catchall domain from fastmail ${a.address}",
+                .AliasesOpen { account: a.id.clone() })
+        }
+        if a.imap || a.google {
+            if server_query_ready(s) {
+                pal_offer(mut table, mut hits, query, "Search on server", a.address, "", "provider older mail $label",
+                    .SearchAccount { account: a.id.clone() })
+            }
+            pal_offer(mut table, mut hits, query, "Compare inbox counts", label, "", "check server unread missing mail",
+                .InboxCheck { account: a.id.clone(), retry: false })
+            if a.skipped > 0 {
+                let title = if a.skipped == 1 { "Retry skipped message" } else { "Retry ${fmt_count(a.skipped)} skipped messages" }
+                pal_offer(mut table, mut hits, query, title, label, "", "check download unreadable mail",
+                    .InboxCheck { account: a.id.clone(), retry: true })
+            }
+        }
+        if a.imap || (secure_input() && a.google) {
+            if s.setup.offered && !s.draft.open {
+                if s.setup.signed.contains(a.id) {
+                    pal_offer(mut table, mut hits, query, "Mailbox changes", a.address, "", "apply sync enable allow disable filing $label",
+                        .ShowChanges { account: a.id.clone() })
+                    pal_offer(mut table, mut hits, query, "Sign out…", a.address, "", "disconnect log out $label",
+                        .SignOut { account: a.id.clone() })
+                }
+                if a.imap && s.setup.signed.contains(a.id) && !s.out.online_send.contains(a.id) {
+                    pal_offer(mut table, mut hits, query, "Set up sending", a.address, "", "smtp $label",
+                        .SetupSending { account: a.id.clone() })
+                }
+                pal_offer(mut table, mut hits, query, "Sign in again", a.address, "", if a.google { "reconnect google permissions access $label" } else { "reconnect imap $label" },
+                    .SetupRejoin { account: a.id.clone() })
+            }
+            if a.imap_folders.len() > 0 {
+                if folder_bound(s, a.id) && !s.draft.open {
+                    pal_offer(mut table, mut hits, query, "Check a folder…", a.address, "", "download imap mail $label",
+                        .ReadFolder { account: a.id.clone(), name: "" })
+                }
+                pal_offer(mut table, mut hits, query, "Assign folders", label, "", "IMAP sent trash archive junk drafts",
+                    .ImapChoose { account: a.id.clone(), role: "", sender: false })
+            }
+            pal_offer(mut table, mut hits, query, "Edit sender name", label, "", a.address,
+                .ImapChoose { account: a.id.clone(), role: "", sender: true })
+        }
+        pal_offer(mut table, mut hits, query, "Rename account", label, "", a.address,
+            .NameAccount { account: a.id.clone() })
+    }
+}
+
+fn account_problem(s: Shell, name: str) -> str {
+    if name == "" { return "Enter an account name" }
+    if name.len() > 256 { return "Use a shorter name" }
+    for c in name.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { return "Choose a different name" }
+    }
+    let found = false
+    for a in s.dir.accounts {
+        if a.id == s.palette.naming {
+            found = true
+            if name == a.name { return "Enter a new account name" }
+        } else if name.eq_ignore_ascii_case(a.name) || name.eq_ignore_ascii_case(a.id) {
+            return "That name is already in use"
+        }
+    }
+    if found { "" } else { "This account is no longer available" }
+}
+
+fn account_name(mut s: Shell, account: str) {
+    let name = pal_account(s, account)
+    s.prefs_open = false
+    s.palette.naming = account.clone()
+    red_palette(mut s, .NameAccount)
+    s.palette.query.set(name)
+    s.palette.query.select(0, name.len())
+    palette_refresh(mut s)
+}
+
+/// A density's row; the one in force says so.
+fn pal_density(mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>, query: str, title: str, level: u8, now: u8) {
+    pal_offer(mut table, mut hits, query, title, if level == now { "Current" } else { "" }, "", "density", Act.SetDensity { level })
+}
+
+/// An account's name, for a mailbox's row where several accounts have mailboxes.
+fn pal_account(s: Shell, id: str) -> str {
+    for a in s.dir.accounts {
+        if a.id == id { return a.name.clone() }
+    }
+    ""
+}
+
+/// One row for each draft, found by its subject, who it is to, or its start. A draft kept
+/// here ends in when it was saved; the provider's own says where it is, as in the Rust app.
+fn pal_drafts(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    for i in 0..s.palette.drafts.len() {
+        let title = if s.palette.drafts[i].subject.len() > 0 { s.palette.drafts[i].subject } else { "(No subject)" }
+        let detail = if s.palette.drafts[i].to.len() > 0 { "To ${s.palette.drafts[i].to}" } else { first_words(s.palette.drafts[i].preview, 60) }
+        let mark = if !s.palette.drafts[i].local { "On the server" } else if s.palette.drafts[i].on_server { "Synced" }
+            else { s.palette.drafts[i].when }
+        pal_offer(mut table, mut hits, query, title, detail, mark, s.palette.drafts[i].preview,
+            Act.DraftOpen { index: i })
+    }
+    rk_draft_delete_row(s, query, mut table, mut hits)
+}
+
+/// Best first; equal ranks keep the table's order.
+fn pal_rank(mut hits: Vec<PalHit>) {
+    let n = hits.len()
+    let i: u64 = 1
+    while i < n {
+        let cur = hits[i]
+        let j = i
+        while j > 0 && hits[j - 1].score > cur.score {
+            hits[j] = hits[j - 1]
+            j -= 1
+        }
+        hits[j] = cur
+        i += 1
+    }
+}
+
+/// The cursor on a row, and the rows on screen (`first..first + PAL_ROWS`) around it.
+fn pal_clamp(mut p: Palette) {
+    let n = p.items.len()
+    if n == 0 {
+        p.cursor = 0
+        p.first = 0
+        return
+    }
+    if p.cursor >= n { p.cursor = n - 1 }
+    if p.first > p.cursor { p.first = p.cursor }
+    if p.cursor >= p.first + PAL_ROWS { p.first = p.cursor + 1 - PAL_ROWS }
+    if n <= PAL_ROWS { p.first = 0 } else if p.first + PAL_ROWS > n { p.first = n - PAL_ROWS }
+}
+
+/// The menu, a sheet layer directly under the root stack: a press outside it closes it.
+pub fn draw_palette(s: Shell, mut v: ui.slab.View<Act>) {
+    let k = s.look()
+    let width = std.num.min<f32>(PALETTE_W, ui.nonneg_f32(s.vw - 48.0))
+    let side = ui.nonneg_f32((s.vw - width) / 2.0)
+    let top = std.num.max<f32>(BAND + 8.0, s.vh / 2.0 - 199.0)
+    // A snippet's card stands its editor by this width, side and top (snippets.blood `snip_card_rect`).
+    let layer = sheet_layer(mut v, "palette", k)
+    // The whole layer closes the menu. It is no part of the sheet, so the keys draw no ring on it.
+    v.button_box("close", "", .Fill, .Fill, ui.slab.Font.body(), Act.PaletteClose)
+    v.style(ui.slab.Style { fill_color: .Some(ui.Color.clear()), ink_color: .Some(ui.Color.clear()) })
+    v.describe(0, "Close the command menu")
+    let place = v.col("place", .Fill, .Fill, 0.0)
+    v.pad(insets(side, top, side, 0.0))
+    let sheet = v.col("sheet", .Fill, .Hug, 0.0)
+    let surface = sheet_style(k)
+    if s.palette.mode == PaletteMode.Commands && !s.draft.open && !s.reader.open {
+        v.style(ui.slab.Style { transition: .Some(ui.motion.Spring { duration: 0.19, bounce: 0.0 }), ..surface })
+        v.shared("mail-commands")
+    } else { v.style(surface) }
+    v.describe_dialog()
+    v.describe(0, if s.palette.mode == PaletteMode.Unattached { unattached_hint(s) } else if s.palette.mode == PaletteMode.Space { spaces_title(s) } else if snip_card(s) { "Snippet" } else if le_owns(s.palette.mode) { label_editor_hint(s) } else if sia_owns(s.palette.mode) { sia_title(s) } else if og_owns(s.palette.mode) { outbox_hint(s) } else if s.palette.mode == PaletteMode.Drafts { "Drafts" } else if pal_labels(s) { "Labels" } else if find_mode(s.palette.mode) { find_hint(s.palette.mode) } else if s.palette.mode == PaletteMode.Screening { screening_title(s) } else if s.palette.mode == PaletteMode.Suggest { suggest_title(s) } else if s.palette.mode == PaletteMode.Rules { "Rules" } else if later_mode(s) { "Reminders" } else if s.palette.mode == PaletteMode.Agenda { "Agenda" } else if s.palette.mode == PaletteMode.Quiet { quiet_title(s) } else if s.palette.mode == PaletteMode.Follow { follow_title(s) } else if la_owns(s.palette.mode) { la_title(s.palette.mode) } else if keymap_mode(s.palette.mode) { keymap_menu_title() } else if link_pick_mode(s.palette.mode) { link_pick_title(s.palette.mode) } else if s.palette.mode == PaletteMode.GoToDate { date_jump_hint() } else if s.palette.mode == PaletteMode.SearchTips { search_tips_title() } else if s.palette.mode == PaletteMode.FollowDraft { "Remind me if no reply" } else if s.palette.mode == PaletteMode.ExtraConfirm { extra_confirm_title(s) } else if s.palette.mode == PaletteMode.ExtraLabels { "Labels" } else { "Command menu" })
+    pal_head(s, k, mut v)
+    rule(mut v, "under", k.hair)
+    pal_rows(s, k, pal_room(s, top), mut v)
+    v.end(move sheet)
+    v.end(move place)
+    v.end(move layer)
+}
+
+/// The sheet whose motion carries the menu's field.
+fn palette_sheet_id() -> ui.Id {
+    root_id().child("palette").child("place").child("sheet")
+}
+
+pub fn fid_palette() -> ui.Id { palette_sheet_id().child("head").child("q") }
+
+/// What is typed, in large type on the rows' text edge, and the key that closes the menu.
+fn pal_head(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+    let head = v.aligned("head", .Fill, .Fixed(PAL_HEAD_H), 10.0, .Center)
+    v.pad(insets(ROW_INSET + PAL_WORDS_X - 2.0, 0.0, 20.0, 0.0))
+    let hint = if s.palette.mode == PaletteMode.MailboxChanges { pal_account(s, s.palette.changes.account) }
+        else if s.palette.mode == PaletteMode.FromDraft { from_hint(s) }
+        else if s.palette.mode == PaletteMode.FromDefault { from_default_hint(s) }
+        else if s.palette.mode == PaletteMode.SenderAliases { "Add alias, e.g. *@*.domain.com" }
+        else if s.palette.mode == PaletteMode.PhotoSenders { "Remove an image sender" }
+        else if s.palette.mode == PaletteMode.ReadFolder { "Choose a folder to check" }
+        else if s.palette.mode == PaletteMode.ImapFolders && s.palette.filing == "" { "Choose a folder role" }
+        else if s.palette.mode == PaletteMode.ImapFolders { "Choose a folder for ${role_title(s.palette.filing)}" }
+        else if s.palette.mode == PaletteMode.ImapSender { "Sender name" }
+        else if s.palette.mode == PaletteMode.NameAccount { "Account name" }
+        else if s.palette.mode == PaletteMode.TaskList { "Search tasks" }
+        else if s.palette.mode == PaletteMode.TaskTitle { "Task name" }
+        else if s.palette.mode == PaletteMode.TaskDate { "Due date or YYYY-MM-DD" }
+        else if s.palette.mode == PaletteMode.TaskActions { first_words(s.plan.edit.title, 46) }
+        else if s.palette.mode == PaletteMode.Agenda { meet_hint(s) }
+        else if later_mode(s) { later_hint(s) }
+        else if find_mode(s.palette.mode) { find_hint(s.palette.mode) }
+        else if s.palette.mode == PaletteMode.Drafts { "Search drafts" } else if pal_labels(s) { triage_menu_hint(s) } else if s.palette.mode == PaletteMode.Screening { screening_hint(s) } else if s.palette.mode == PaletteMode.Suggest { suggest_hint(s) } else if s.palette.mode == PaletteMode.Rules { rule_menu_hint(s) } else if s.palette.mode == PaletteMode.Quiet { quiet_hint(s) } else if s.palette.mode == PaletteMode.Follow { follow_hint(s) } else if s.palette.mode == PaletteMode.FollowDraft { "Try: fri 3pm, in 2 days" } else { "Type a command" }
+    if s.palette.mode == PaletteMode.Tabs { hint = "Choose an inbox tab" }
+    if s.palette.mode == PaletteMode.Commands && !s.draft.open && !s.shelf.open && !s.prefs_open {
+        hint = "Search or run a command"
+    }
+    if og_owns(s.palette.mode) { hint = outbox_hint(s) }
+    if snip_card(s) { hint = SNIP_NAME_HINT }
+    if le_owns(s.palette.mode) { hint = label_editor_hint(s) }
+    if sia_owns(s.palette.mode) { hint = sia_hint(s) }
+    if s.palette.mode == PaletteMode.Unattached { hint = unattached_hint(s) }
+    if s.palette.mode == PaletteMode.Space { hint = spaces_hint() }
+    if la_owns(s.palette.mode) { hint = la_hint(s) }
+    if keymap_mode(s.palette.mode) { hint = keymap_menu_hint(s) }
+    if link_pick_mode(s.palette.mode) { hint = link_pick_hint(s.palette.mode) }
+    if s.palette.mode == PaletteMode.GoToDate { hint = date_jump_hint() }
+    if s.palette.mode == PaletteMode.ExtraConfirm { hint = extra_confirm_hint(s) }
+    if s.palette.mode == PaletteMode.ExtraLabels { hint = "Go to label…" }
+    if s.palette.mode == PaletteMode.SearchTips { hint = search_tips_hint() }
+    v.field_in("q", hint, .Fill, .Fixed(40.0), font(PT_PALETTE, ui.FACE_REGULAR), s.palette.query, on_palette_edit)
+    v.style(ui.slab.Style {
+        fill_color: .Some(ui.Color.clear())
+        ink_color: .Some(if s.palette.query.value.len() == 0 { k.faint } else { k.text })
+        pad: insets(2.0, 6.0, 0.0, 6.0)
+    })
+    keycap(mut v, "esc", "Esc", k)
+    v.end(move head)
+}
+
+/// Rows the window has room for under the head: eight, fewer in a short window, one at least.
+fn pal_room(s: Shell, top: f32) -> u64 {
+    let under = ui.nonneg_f32(s.vh - top - 24.0 - PAL_HEAD_H - 1.0 - ROW_INSET - 6.0)
+    let fit = (under / PALETTE_ROW_H).to_u64()
+    std.num.max<u64>(1, std.num.min<u64>(PAL_ROWS, fit))
+}
+
+/// The rows on screen: the window that follows the cursor, or one quiet line when none match.
+fn pal_rows(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) {
+    if og_owns(s.palette.mode) {
+        outbox_rows(s, k, room, mut v)
+        return
+    }
+    if snip_card(s) {
+        snippets_card_draw(s, k, mut v)
+        return
+    }
+    if le_owns(s.palette.mode) {
+        label_editor_rows(s, k, room, mut v)
+        return
+    }
+    // A sign-in app's page, its name and its question stand under what they are about (signin_apps_menu.blood).
+    if sia_owns(s.palette.mode) {
+        sia_rows(s, k, room, mut v)
+        return
+    }
+    if s.palette.mode == PaletteMode.Unattached {
+        unattached_rows(s, k, room, mut v)
+        return
+    }
+    if s.palette.mode == PaletteMode.Space {
+        spaces_rows(s, k, room, mut v)
+        return
+    }
+    // A suggestion's page and its question stand under what they are about (suggest_menu.blood).
+    if s.palette.mode == PaletteMode.Suggest {
+        suggest_draw(s, k, room, mut v)
+        return
+    }
+    // An import's review stands under the line that says what it will do (rulebook_import.blood).
+    if rule_import_owns(s) {
+        rule_import_rows(s, k, room, mut v)
+        return
+    }
+    // The question before a sender's mail is marked done stands under who it is about
+    // (cleanup_menu.blood).
+    if cleanup_asking(s) {
+        cleanup_draw(s, k, room, mut v)
+        return
+    }
+    if extra_asking(s) {
+        extra_confirm_draw(s, k, room, mut v)
+        return
+    }
+    // A question's answer and the brief stand over their rows (local_answers_view.blood).
+    if la_owns(s.palette.mode) {
+        la_rows(s, k, room, mut v)
+        return
+    }
+    let n = s.palette.items.len()
+    let list = v.col("rows", .Fill, .Hug, 0.0)
+    v.pad(insets(ROW_INSET, ROW_INSET, ROW_INSET, 6.0))
+    if n == 0 {
+        let cell = v.col("none", .Fill, .Fixed(PALETTE_ROW_H), 0.0)
+        v.pad(insets(PAL_WORDS_X, 13.5, PAL_WORDS_X, 0.0))
+        line(mut v, "why", pal_empty(s), .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.muted)
+        v.end(move cell)
+    } else {
+        let cursor = std.num.min<u64>(s.palette.cursor, n - 1)
+        let first = std.num.min<u64>(s.palette.first, cursor)
+        if cursor >= first + room { first = cursor + 1 - room }
+        let end = std.num.min<u64>(n, first + room)
+        for i in first..end { pal_row(s, k, s.palette.items[i], i, i == cursor, mut v) }
+    }
+    v.end(move list)
+}
+
+/// The one quiet line in the rows' place.
+fn pal_empty(s: Shell) -> str {
+    if s.palette.mode == PaletteMode.PhotoSenders { return photo_empty(s) }
+    if s.palette.mode is .ImapFolders | .ReadFolder { return "No matching folders" }
+    if s.palette.mode == PaletteMode.ImapSender {
+        if !imap_name_ok(s.palette.query.value.trim()) { return "Use a shorter, single-line name" }
+        return "Enter a new sender name"
+    }
+    if find_mode(s.palette.mode) { return find_empty(s) }
+    if s.palette.mode is .FromDraft | .FromDefault { return from_empty(s) }
+    if s.palette.mode == PaletteMode.SenderAliases { return alias_empty(s) }
+    if s.palette.mode == PaletteMode.NameAccount { return account_problem(s, s.palette.query.value.trim()) }
+    if s.palette.mode == PaletteMode.TaskList {
+        if s.plan.pending > 0 { return "Loading tasks…" }
+        if s.plan.incomplete { return "Couldn’t load tasks" }
+        if s.plan.tasks.len() == 0 { return "No tasks" }
+        return "No tasks match"
+    }
+    if s.palette.mode == PaletteMode.TaskTitle { return "Enter a task name" }
+    if s.palette.mode == PaletteMode.TaskDate { return "Enter the due date as YYYY-MM-DD" }
+    if s.palette.mode == PaletteMode.Drafts {
+        if s.palette.loading { return "Loading drafts…" }
+        if s.palette.drafts.len() == 0 { return "No drafts" }
+        return "No drafts match"
+    }
+    if pal_labels(s) { return triage_menu_empty(s) }
+    if s.palette.mode == PaletteMode.Screening { return screening_empty(s) }
+    if s.palette.mode == PaletteMode.Rules { return rule_menu_empty(s) }
+    if later_mode(s) { return later_empty(s) }
+    if s.palette.mode == PaletteMode.Agenda { return meet_empty(s) }
+    if s.palette.mode == PaletteMode.Quiet { return quiet_empty(s) }
+    if s.palette.mode == PaletteMode.Follow { return follow_empty(s) }
+    if s.palette.mode == PaletteMode.FollowDraft { return "No matching time" }
+    if link_pick_mode(s.palette.mode) { return link_pick_empty(s) }
+    // How a date is typed, or that what is typed is none (date_jump.blood).
+    if s.palette.mode == PaletteMode.GoToDate { return date_jump_empty(s) }
+    if s.palette.mode == PaletteMode.ExtraLabels { return if std.text.trim(s.palette.query.value) == "" { NO_LABELS } else { "No labels match" } }
+    if s.palette.mode == PaletteMode.SearchTips { return search_tips_empty() }
+    // A Crypt link that is mistyped, or that can't open from here, says so (mail_jump.blood).
+    let why = jump_empty(s)
+    if why != "" { return why }
+    if keymap_mode(s.palette.mode) { return keymap_menu_empty() }
+    "No commands match"
+}
+
+/// The menu lists an account's labels, to put one on conversations or to move them to one.
+fn pal_labels(s: Shell) -> bool {
+    s.palette.mode == PaletteMode.Labels || s.palette.mode == PaletteMode.Moves
+}
+
+/// One row: the whole of it the press that runs it, lifted under the keys or the pointer, its
+/// title, its detail a tone back, and its keys at its end.
+fn pal_row(s: Shell, k: Look, item: PaletteItem, index: u64, under: bool, mut v: ui.slab.View<Act>) {
+    let cell = v.col_ix(index, .Fill, .Fixed(PALETTE_ROW_H), 0.0)
+    let box = v.stack("row", .Fill, .Fill)
+    // An agenda row is spoken with its day and its time, not its title alone; a link's with
+    // where it goes.
+    let said = if s.palette.mode == PaletteMode.Agenda { meet_row_said(item) }
+        else if keymap_mode(s.palette.mode) { keymap_row_said(s, item) }
+        else if link_pick_mode(s.palette.mode) { link_pick_said(item) }
+        else if s.palette.mode == PaletteMode.SearchTips { search_tips_said(item) }
+        else { item.title.clone() }
+    let _ = hit(mut v, "pick", said, if under { k.sheet_lift } else { ui.Color.clear() }, k.sheet_lift, s.hover,
+        R_SHEET_ROW, Act.PalettePick { index })
+    let words = v.aligned("words", .Fill, .Fill, 10.0, .Baseline)
+    v.decorative()
+    v.pad(insets(PAL_WORDS_X, 13.5, 12.0, 0.0))
+    line(mut v, "title", item.title, search_tips_title_w(s.palette.mode), LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), if under { k.text } else { k.muted })
+    line(mut v, "detail", item.detail, .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.faint)
+    if (s.palette.mode == PaletteMode.Drafts && !(item.act is .ReaderKey { .. })) || s.palette.mode == PaletteMode.Agenda || find_plain(s.palette.mode) || screening_dated(s) || rule_menu_plain(s) {
+        // A draft's last slot is when it was written: a date, not keys. A found message's is
+        // its date too, and a saved search's how much of the inbox is unread for it.
+        if item.keys.len() > 0 { label(mut v, "when", item.keys, font(PT_META, ui.FACE_REGULAR), k.faint) }
+    } else {
+        pal_caps(k, item.keys, mut v)
+    }
+    v.end(move words)
+    v.end(move box)
+    v.end(move cell)
+}
+
+/// A command's keys as keycaps, one a word: "⌘ K" is two.
+fn pal_caps(k: Look, caps: str, mut v: ui.slab.View<Act>) {
+    let n = caps.len()
+    if n == 0 { return }
+    let row = v.aligned("caps", .Hug, .Fixed(20.0), 4.0, .Center)
+    let lo: u64 = 0
+    let made: u64 = 0
+    for i in 0..n + 1 {
+        if i == n || caps.byte(i) == ' ' {
+            if i > lo && made < 4 {
+                keycap(mut v, pal_cap_key(made), caps[lo..i], k)
+                made += 1
+            }
+            lo = i + 1
+        }
+    }
+    v.end(move row)
+}
+
+/// A keycap's key among its row's.
+fn pal_cap_key(n: u64) -> str {
+    if n == 0 { "first" } else if n == 1 { "second" } else if n == 2 { "third" } else { "fourth" }
+}

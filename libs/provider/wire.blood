@@ -1,0 +1,390 @@
+/// The transport seam of the `provider` package and what its drivers share.
+///
+/// The engines in this package are sans-I/O. The drivers (`drive_imap.blood`, `drive_smtp.blood`,
+/// `drive_gmail.blood`) run them over one kind of connection only: a TCP stream under TLS 1.2 or
+/// newer whose handshake verified the server's certificate chain against the system's trust
+/// anchors and its name against the host the caller named. There is no plaintext mode, no
+/// STARTTLS upgrade, no pinning and no way to switch verification off: a connection either is
+/// verified or does not exist.
+///
+/// `MailWire` is that connection as a Blood service, so a test can provide a scripted layer and
+/// drive every driver without a socket. `NativeMailWire` is the production layer over the
+/// `NativeMail` C binding (`native/mail_mac.m`: Network.framework on Darwin).
+namespace provider
+
+/// Why the transport could not do what was asked, as a fixed class. No host name, address,
+/// certificate detail or server text ever travels in one.
+@derive(Copy, Eq, Show)
+pub enum WireFault {
+    /// Nothing happened within the time allowed.
+    Timeout
+    /// The peer closed or reset the connection, or could not be reached.
+    Closed
+    /// The host name did not resolve.
+    NoAddress
+    /// The TLS handshake failed, or the server's certificate could not be verified for the host.
+    Tls
+    /// Refused before anything was dialed: not a DNS host name, port 0, an unknown connection.
+    Invalid
+    /// The transport itself failed (no memory, too many connections).
+    Failed
+}
+
+/// The status numbers `NativeMail` answers with: the same in `native/mail_wire.h`.
+pub const WIRE_OK: u32 = 0
+pub const WIRE_TIMEOUT: u32 = 1
+pub const WIRE_CLOSED: u32 = 2
+pub const WIRE_NO_ADDRESS: u32 = 3
+pub const WIRE_TLS: u32 = 4
+pub const WIRE_INVALID: u32 = 5
+pub const WIRE_FAILED: u32 = 6
+
+/// The fault a status number other than `WIRE_OK` stands for; a number this package does not
+/// know is `Failed`.
+pub fn wire_fault(status: u32) -> WireFault {
+    match status {
+        1 => .Timeout,
+        2 => .Closed,
+        3 => .NoAddress,
+        4 => .Tls,
+        5 => .Invalid,
+        _ => .Failed,
+    }
+}
+
+/// What a transport fault is to a caller of this package. `reason` is a fixed word.
+pub fn wire_error(fault: WireFault) -> ProviderError {
+    match fault {
+        .Timeout => .Provider(ProviderFailure.local(.Unavailable, "timeout")),
+        .Closed => .Offline,
+        .NoAddress => .Offline,
+        .Tls => .Tls,
+        .Invalid => .Provider(ProviderFailure.local(.InvalidRequest, "invalidEndpoint")),
+        .Failed => .Provider(ProviderFailure.local(.Unavailable, "transportFailed")),
+    }
+}
+
+/// Where a server listens. The transport is implicit TLS only: IMAPS (993), SMTPS submission
+/// (465), HTTPS (443). A STARTTLS port (143, 587) cannot be used.
+@derive(Eq, Show, Clone)
+pub struct MailServer {
+    /// The DNS host name the caller trusts. It is resolved, sent as the TLS server name and
+    /// required to match the server's certificate.
+    host: str
+    port: u16
+}
+
+/// `host` as the name the transport dials and verifies, ASCII letters lowered. `.None` unless it
+/// is a whole DNS host name: two or more labels of letters, digits and inner hyphens, each 1 to
+/// 63 bytes, at most 253 in all, the last label not a number (all digits, or "0x" and
+/// hexadecimal digits: the forms resolvers read as an IPv4 address). So never an IP literal, a
+/// port, a trailing dot, a blank or a control byte: nothing a certificate cannot be checked
+/// against.
+pub fn wire_host(host: str) -> Option<str> {
+    let n: u64 = host.len()
+    if n == 0 || n > 253 { return .None }
+    let out: str = ""
+    let dots: u64 = 0
+    let label: u64 = 0
+    let digits: bool = true
+    let prev: u8 = '.'
+    for i in 0..n {
+        let c: u8 = host.byte(i)
+        if c == '.' {
+            if label == 0 || prev == '-' { return .None }
+            dots += 1
+            label = 0
+            digits = true
+            out.push_byte('.')
+        } else {
+            let upper: bool = c >= 'A' && c <= 'Z'
+            let digit: bool = c >= '0' && c <= '9'
+            if !upper && !digit && !(c >= 'a' && c <= 'z') && c != '-' { return .None }
+            if (c == '-' && label == 0) || label >= 63 { return .None }
+            if !digit { digits = false }
+            label += 1
+            let low: u8 = if upper { c + 32 } else { c }
+            out.push_byte(low & 127)
+        }
+        prev = c
+    }
+    if label == 0 || prev == '-' || digits || dots == 0 { return .None }
+    let last: u64 = n - label
+    if label >= 2 && out.byte(last) == '0' && out.byte(last + 1) == 'x' {
+        let hex: bool = true
+        for i in last + 2..n {
+            let c: u8 = out.byte(i)
+            if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { hex = false }
+        }
+        if hex { return .None }
+    }
+    .Some(out)
+}
+
+/// How long the transport may take. Every wait is bounded twice: by its own limit and by the
+/// deadline of the whole operation it belongs to.
+@derive(Copy, Eq, Show)
+pub struct WireLimits {
+    /// Name lookup, TCP connect and TLS handshake together.
+    connect_ms: u64 = 20000
+    /// One write of up to `WIRE_WRITE_CHUNK` bytes.
+    write_ms: u64 = 30000
+    /// Silence while bytes are awaited.
+    idle_ms: u64 = 60000
+    /// One whole operation: a sign-in, a pull, a read, a change, a submission.
+    total_ms: u64 = 600000
+}
+
+/// Most bytes one read returns.
+pub const WIRE_READ_MAX: u64 = 16384
+
+/// Most bytes handed to the transport in one write.
+pub const WIRE_WRITE_CHUNK: u64 = 65536
+
+/// The monotonic instant `ms` after `now_ns`, never wrapping.
+pub fn wire_deadline(now_ns: u64, ms: u64) -> u64 {
+    let span: u64 = if ms > std.u64.MAX / 1000000 { std.u64.MAX } else { ms * 1000000 }
+    if span > std.u64.MAX - now_ns { std.u64.MAX } else { now_ns + span }
+}
+
+/// How long one wait may last at `now_ns`: what is left until `deadline_ns`, at most `cap_ms`,
+/// at least 1. 0 once the deadline has passed.
+pub fn wire_wait_ms(now_ns: u64, deadline_ns: u64, cap_ms: u64) -> u64 {
+    if now_ns >= deadline_ns { return 0 }
+    let left: u64 = (deadline_ns - now_ns) / 1000000
+    let wait: u64 = if left < cap_ms { left } else { cap_ms }
+    if wait == 0 { 1 } else { wait }
+}
+
+/// Verified implicit-TLS byte streams, by connection number. One connection is used by one task
+/// at a time and closed exactly once by the driver link that owns it.
+pub service MailWire {
+    /// Connect to `host`:`port` and complete a TLS handshake (1.2 or newer) that verified the
+    /// certificate chain against the system's trust anchors and the certificate's name against
+    /// `host`. Returns the connection's number, never 0.
+    fn open(host: str, port: u16, timeout_ms: u64) -> u64 fails { WireFault }
+    /// Connect to `host`:`port`, complete the strict SMTP STARTTLS prelude (220/EHLO/STARTTLS/220
+    /// with no trailing plaintext bytes), and complete a verified TLS 1.2+ handshake.
+    fn open_smtp_starttls(host: str, port: u16, timeout_ms: u64) -> u64 fails { WireFault }
+    /// Hand all of `bytes` to the connection, in order.
+    fn write(conn: u64, bytes: [u8], timeout_ms: u64) fails { WireFault }
+    /// The next bytes the peer sent, at least one and about `max` at most; empty once the peer
+    /// has ended the stream in order. `Timeout` leaves the connection usable.
+    fn read(conn: u64, max: u64, timeout_ms: u64) -> Vec<u8> fails { WireFault }
+    /// Close the connection and forget its number. Never fails; an unknown number is ignored.
+    fn close(conn: u64)
+}
+
+/// The C binding under `NativeMailWire` (`native/mail_wire.h`). Every call blocks its caller for
+/// at most the time it is given and may be made from any task: provide it once from `main` and
+/// call the drivers on a background worker. `status` is a `WIRE_*` number.
+pub shareable extern service NativeMail {
+    /// The connection's number, or 0 with `status` saying why not. `host` is a DNS host name.
+    fn open(host: [u8], port: u64, timeout_ms: u64, mut status: u32) -> u64 = "blood_crypt_mail_open"
+    /// As `open` on port 443, for a remote picture: the addresses `host` resolves to must be
+    /// public, and the connection is made to an address that was checked, never to a second
+    /// answer for the name. The certificate is verified for `host` as for `open`.
+    fn open_picture(host: [u8], timeout_ms: u64, mut status: u32) -> u64 = "blood_crypt_mail_open_picture"
+    fn open_smtp_starttls(host: [u8], port: u64, timeout_ms: u64, mut status: u32) -> u64 = "blood_crypt_mail_open_smtp_starttls"
+    fn write(conn: u64, bytes: [u8], timeout_ms: u64) -> u32 = "blood_crypt_mail_write"
+    /// Copies up to `want` bytes (and never more than `out` holds) and returns how many. 0 with
+    /// `status` `WIRE_OK` is the end of the stream.
+    fn read(conn: u64, mut out: [u8], want: u64, timeout_ms: u64, mut status: u32) -> u64 = "blood_crypt_mail_read"
+    fn close(conn: u64) = "blood_crypt_mail_close"
+}
+
+/// `MailWire` over the operating system's TLS and trust evaluation.
+pub layer NativeMailWire: MailWire needs { NativeMail } {
+    fn open(host: str, port: u16, timeout_ms: u64) -> u64 fails { WireFault } {
+        let .Some(name) = wire_host(host) else { fail .Invalid }
+        if port == 0 { fail .Invalid }
+        let status: u32 = WIRE_OK
+        let conn: u64 = NativeMail.open(name, port.to_u64(), timeout_ms, mut status)
+        if conn == 0 { fail wire_fault(status) }
+        conn
+    }
+    fn open_smtp_starttls(host: str, port: u16, timeout_ms: u64) -> u64 fails { WireFault } {
+        let .Some(name) = wire_host(host) else { fail .Invalid }
+        if port == 0 { fail .Invalid }
+        let status: u32 = WIRE_OK
+        let conn: u64 = NativeMail.open_smtp_starttls(name, port.to_u64(), timeout_ms, mut status)
+        if conn == 0 { fail wire_fault(status) }
+        conn
+    }
+    fn write(conn: u64, bytes: [u8], timeout_ms: u64) fails { WireFault } {
+        if bytes.len() == 0 { return }
+        let status: u32 = NativeMail.write(conn, bytes, timeout_ms)
+        if status != WIRE_OK { fail wire_fault(status) }
+    }
+    fn read(conn: u64, max: u64, timeout_ms: u64) -> Vec<u8> fails { WireFault } {
+        let buf: [u8; 16384] = [0; 16384]
+        let want: u64 = if max == 0 || max > WIRE_READ_MAX { WIRE_READ_MAX } else { max }
+        let status: u32 = WIRE_OK
+        let n: u64 = NativeMail.read(conn, mut buf, want, timeout_ms, mut status)
+        if status != WIRE_OK { fail wire_fault(status) }
+        let out: Vec<u8> = []
+        if n > 0 && n <= want { out.push_bytes(buf[0..n]) }
+        out
+    }
+    fn close(conn: u64) {
+        NativeMail.close(conn)
+    }
+}
+
+/// Open a connection to `server` for a driver. Fails `Invalid`, without dialing, unless
+/// `server.host` is a DNS host name (`wire_host`) and the port is not 0.
+pub fn wire_open(server: MailServer, limits: WireLimits) -> u64 needs { MailWire } fails { WireFault } {
+    let .Some(host) = wire_host(server.host) else { fail .Invalid }
+    if server.port == 0 { fail .Invalid }
+    MailWire.open(host, server.port, limits.connect_ms)?
+}
+
+/// Open a STARTTLS-upgraded SMTP connection to `server` (e.g. port 587).
+pub fn wire_open_smtp_starttls(server: MailServer, limits: WireLimits) -> u64 needs { MailWire } fails { WireFault } {
+    let .Some(host) = wire_host(server.host) else { fail .Invalid }
+    if server.port == 0 { fail .Invalid }
+    MailWire.open_smtp_starttls(host, server.port, limits.connect_ms)?
+}
+
+/// Write all of `bytes` in chunks, each within `limits.write_ms`, none starting after
+/// `deadline_ns`.
+pub fn wire_send(conn: u64, bytes: [u8], limits: WireLimits, deadline_ns: u64) needs { MailWire, std.sys.Clock } fails { WireFault } {
+    let n: u64 = bytes.len()
+    let at: u64 = 0
+    while at < n {
+        let wait: u64 = wire_wait_ms(std.sys.Clock.now(), deadline_ns, limits.write_ms)
+        if wait == 0 { fail .Timeout }
+        let end: u64 = if n - at > WIRE_WRITE_CHUNK { at + WIRE_WRITE_CHUNK } else { n }
+        MailWire.write(conn, bytes[at..end], wait)?
+        at = end
+    }
+}
+
+/// `wire_send`, then overwrite and empty `bytes` whatever the outcome: for a buffer taken from a
+/// session or built for a request, which may hold sign-in data.
+pub fn wire_send_wiped(conn: u64, mut bytes: Vec<u8>, limits: WireLimits, deadline_ns: u64) needs { MailWire, std.sys.Clock } fails { WireFault } {
+    let sent: Result<(), WireFault> = try { .Ok(wire_send(conn, bytes, limits, deadline_ns)?) } catch { f => .Err(f) }
+    wire_wipe(mut bytes)
+    if sent is .Err(f) { fail f }
+}
+
+/// Read once: the next bytes, empty at the end of the stream. Waits at most `limits.idle_ms`
+/// and never past `deadline_ns`.
+pub fn wire_recv(conn: u64, limits: WireLimits, deadline_ns: u64) -> Vec<u8> needs { MailWire, std.sys.Clock } fails { WireFault } {
+    let wait: u64 = wire_wait_ms(std.sys.Clock.now(), deadline_ns, limits.idle_ms)
+    if wait == 0 { fail .Timeout }
+    MailWire.read(conn, WIRE_READ_MAX, wait)?
+}
+
+/// Sign-in data the caller holds in memory for one call. This package never stores, logs or
+/// shows it: a driver copies it into the one SASL message or header that carries it and wipes
+/// that copy (`wire_wipe`).
+pub enum SignIn {
+    /// A user name with a password or an app password (SASL PLAIN).
+    Password { user: str, secret: str }
+    /// A user name with an OAuth 2.0 access token (SASL XOAUTH2, else OAUTHBEARER).
+    OAuth { user: str, token: str }
+}
+
+/// A SASL exchange's first and only client message.
+pub struct SaslStart {
+    /// The mechanism's name as sent ("PLAIN", "XOAUTH2", "OAUTHBEARER").
+    mechanism: str
+    /// The initial response, not yet base64. Wipe it once the session has taken it.
+    response: Vec<u8>
+}
+
+/// Overwrite and empty a buffer that held sign-in data.
+pub fn wire_wipe(mut bytes: Vec<u8>) {
+    for b in mut bytes {
+        b = 0
+    }
+    bytes.clear()
+}
+
+/// Whether `token` can travel as an OAuth bearer token: 1 to 8192 visible ASCII bytes, no space.
+pub fn wire_token_ok(token: str) -> bool {
+    let n: u64 = token.len()
+    if n == 0 || n > 8192 { return false }
+    for i in 0..n {
+        let c: u8 = token.byte(i)
+        if c <= ' ' || c >= 127 { return false }
+    }
+    true
+}
+
+/// A user name or password a SASL message can carry: 1 to 1024 bytes, none a control byte.
+fn wirec_plain(text: str) -> bool {
+    let n: u64 = text.len()
+    if n == 0 || n > 1024 { return false }
+    for i in 0..n {
+        let c: u8 = text.byte(i)
+        if c < ' ' || c == 127 { return false }
+    }
+    true
+}
+
+fn wirec_offers(offered: Vec<str>, mechanism: str) -> bool {
+    for name in offered {
+        if name.eq_ignore_ascii_case(mechanism) { return true }
+    }
+    false
+}
+
+/// The SASL mechanism and initial response for `sign_in`, chosen among the mechanisms a server
+/// `offered` (names in any case: `SmtpSession.auth_mechanisms()`, or IMAP "AUTH=" capabilities
+/// without the prefix). `server` is the one being signed in to (OAUTHBEARER names it).
+/// Fails `.Authorization` when the sign-in data cannot be sent as it is (empty, over-long or
+/// holding control bytes) and `.Unsupported` when the server offers no mechanism for it. The
+/// failure never carries any of the data.
+pub fn sasl_start(sign_in: SignIn, offered: Vec<str>, server: MailServer) -> SaslStart fails { ProviderError } {
+    match sign_in {
+        .Password { user, secret } => {
+            if !wirec_plain(user) || !wirec_plain(secret) { fail .Authorization }
+            if !wirec_offers(offered, "PLAIN") { fail .Unsupported }
+            let response: Vec<u8> = []
+            response.push(0)
+            response.push_bytes(user)
+            response.push(0)
+            response.push_bytes(secret)
+            SaslStart { mechanism: "PLAIN", response }
+        },
+        .OAuth { user, token } => {
+            if !wirec_plain(user) || !wire_token_ok(token) { fail .Authorization }
+            let response: Vec<u8> = []
+            if wirec_offers(offered, "XOAUTH2") {
+                response.push_bytes(b"user=")
+                response.push_bytes(user)
+                response.push_bytes(b"\x01auth=Bearer ")
+                response.push_bytes(token)
+                response.push_bytes(b"\x01\x01")
+                return SaslStart { mechanism: "XOAUTH2", response }
+            }
+            if !wirec_offers(offered, "OAUTHBEARER") { fail .Unsupported }
+            // RFC 7628: a GS2 header naming the user, with "," and "=" escaped.
+            response.push_bytes(b"n,a=")
+            for i in 0..user.len() {
+                let c: u8 = user.byte(i)
+                if c == ',' {
+                    response.push_bytes(b"=2C")
+                } else if c == '=' {
+                    response.push_bytes(b"=3D")
+                } else {
+                    response.push(c)
+                }
+            }
+            // The name as it is dialed and verified, whatever case the caller wrote.
+            let host: str = wire_host(server.host) ?? server.host.clone()
+            response.push_bytes(b",\x01host=")
+            response.push_bytes(host)
+            response.push_bytes(b"\x01port=")
+            let port: str = ""
+            port.push_u64(server.port.to_u64())
+            response.push_bytes(port)
+            response.push_bytes(b"\x01auth=Bearer ")
+            response.push_bytes(token)
+            response.push_bytes(b"\x01\x01")
+            SaslStart { mechanism: "OAUTHBEARER", response }
+        },
+    }
+}

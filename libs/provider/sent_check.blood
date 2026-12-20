@@ -1,0 +1,44 @@
+/// Read-only evidence of a draft sent elsewhere. The caller compares candidate headers with
+/// the draft it knew; a provider search alone never establishes that two messages are the same.
+namespace provider
+
+/// Most Sent messages one lookup reads the header of.
+pub const SENT_CHECK_MAX: u32 = 32
+
+/// How much of a message an IMAP lookup reads for its header: its first bytes, never the rest.
+pub const SENT_HEAD_BYTES: u64 = 65536
+
+fn sentc_limit(limit: u32) -> u32 {
+    if limit == 0 { 1 } else if limit > SENT_CHECK_MAX { SENT_CHECK_MAX } else { limit }
+}
+
+/// What became of a draft copy, by its own provider identity.
+@derive(Copy, Eq, Show)
+pub enum SentCopyState {
+    /// The copy is still a draft.
+    Draft
+    /// Gmail only: that very message now carries SENT and no DRAFT.
+    Sent
+    /// The copy is no longer there as a draft.
+    Gone
+}
+
+/// One candidate in Sent, with its provider identity and the header fields to compare.
+@derive(Eq, Show, Clone)
+pub struct SentHead {
+    /// `imap_key` of the Sent place, UIDVALIDITY and UID, or the Gmail message ID.
+    key: str
+    /// RFC 5322 bytes: the first IMAP chunk or the header block made from Gmail metadata.
+    head: Vec<u8>
+    /// INTERNALDATE or internalDate in milliseconds since 1970, when it reads.
+    internal_ms: Option<i64> = .None
+}
+
+/// The candidates from one bounded search of Sent.
+@derive(Eq, Show, Clone)
+pub struct SentFound {
+    /// Newest first, at most the limit asked.
+    heads: Vec<SentHead> = []
+    /// The provider matched more messages than the lookup took.
+    truncated: bool = false
+}

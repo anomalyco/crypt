@@ -1,0 +1,925 @@
+/// The model every stage of `paper` shares: the bounds, the parsed tree (`Dom`), the drawable
+/// content model (`Document`) and the pure helpers the stages must agree on.
+///
+/// `parse.blood` (with `css.blood` and `entity.blood`) reads HTML into a `Dom`, `compose.blood`
+/// turns a `Dom` into a `Document`, `draw.blood` declares a `Document` into a `ui.slab.View`, and
+/// `paper.blood` holds the public entry points. This file names no `ui` type, so the first two
+/// stages check with `std` alone.
+///
+/// Supported on purpose, and no more: HTML structure, entities, inline `style` attributes and the
+/// legacy presentational attributes listed on `Ink` and the `BOX_*` flags, plus `display: none`
+/// rules for simple class and id selectors in `<style>`. No other CSS, no scripts, no fetching.
+namespace paper
+
+// ---- Bounds: every stage stops at these and says so instead of growing. ----
+
+/// Bytes of HTML read. The rest is dropped and `Dom.truncated` is set.
+pub const MAX_INPUT: u64 = 2097152
+/// Nodes a `Dom` holds.
+pub const MAX_NODES: u64 = 60000
+/// Open elements. A deeper element is not opened: its children join the deepest open one.
+pub const MAX_DEPTH: u64 = 96
+/// Bytes kept of one attribute value (`href`, `src`, `alt`, `title`).
+pub const MAX_ATTR: u64 = 4096
+/// Bytes of `<style>` text scanned for hiding rules.
+pub const MAX_STYLE: u64 = 131072
+/// Bytes of `Document.text`.
+pub const MAX_TEXT: u64 = 1048576
+pub const MAX_BLOCKS: u64 = 20000
+pub const MAX_RUNS: u64 = 60000
+pub const MAX_LINKS: u64 = 2000
+pub const MAX_IMAGES: u64 = 2000
+pub const MAX_TABLES: u64 = 200
+/// A data table past either bound is linearized like a layout table.
+pub const MAX_TABLE_COLS: u64 = 12
+pub const MAX_TABLE_ROWS: u64 = 200
+pub const MAX_QUOTE: u8 = 6
+pub const MAX_INDENT: u8 = 8
+
+pub const NO_NODE: u32 = 4294967295
+
+// ---- Text style ----
+
+pub const INK_BOLD: u16 = 1
+pub const INK_ITALIC: u16 = 2
+pub const INK_UNDER: u16 = 4
+pub const INK_STRIKE: u16 = 8
+/// `code`, `kbd`, `samp`, `tt`, `pre` and monospace families.
+pub const INK_MONO: u16 = 16
+/// `white-space: pre | pre-wrap | break-spaces` and `pre`: whitespace is kept as written.
+pub const INK_PRE: u16 = 32
+pub const INK_SUP: u16 = 64
+pub const INK_SUB: u16 = 128
+/// `text-transform: uppercase`.
+pub const INK_UPPER: u16 = 256
+/// Only on a `Run`: a link the sender drew as a filled button (`Run.fill` is its colour).
+pub const RUN_BUTTON: u16 = 512
+
+pub const ALIGN_START: u8 = 0
+pub const ALIGN_CENTER: u8 = 1
+pub const ALIGN_END: u8 = 2
+
+/// CSS pixels of unstyled text, the size `Ink.size` starts from.
+pub const CSS_BASE_PX: u16 = 16
+
+/// The inherited text style of a node, computed while parsing (parent's, then the element's own
+/// tag defaults, legacy attributes and inline `style`).
+@derive(Copy, Eq)
+pub struct Ink {
+    /// `INK_*` bits.
+    flags: u16 = 0
+    /// Font size in CSS pixels, never 0. Headings keep their parent's size unless the sender set
+    /// one: the reader picks a heading's size from its level. A size of 1 stands for anything
+    /// set at 1.5 px or less: text in it is unseen, and the parser leaves it out.
+    size: u16 = 16
+    /// Text colour: 0 when the sender set none, else `COLOR_SET | 0xRRGGBB`.
+    color: u32 = 0
+    /// `ALIGN_*`, from `text-align`, `align` and `<center>`.
+    align: u8 = 0
+}
+
+// ---- Colours: 0 is "none", anything else carries COLOR_SET over 0xRRGGBB. ----
+
+pub const COLOR_SET: u32 = 4278190080
+
+pub fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    COLOR_SET | (r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32()
+}
+
+/// The `0xRRGGBB` of a colour, for `ui.Color.from_rgb`.
+pub fn rgb_of(c: u32) -> u32 { c & 16777215 }
+
+pub fn has_color(c: u32) -> bool { (c & COLOR_SET) != 0 }
+
+priv fn mdl_chan(c: u32, shift: u32) -> f32 { ((c >> shift) & 255).to_f32() / 255.0 }
+
+// Close to the sRGB curve (within 3% of it) without a power function.
+priv fn mdl_linear(v: f32) -> f32 { v * v * (0.8 + 0.2 * v) }
+
+/// Relative luminance, 0 (black) to 1 (white).
+pub fn luma(c: u32) -> f32 {
+    0.2126 * mdl_linear(mdl_chan(c, 16)) + 0.7152 * mdl_linear(mdl_chan(c, 8)) + 0.0722 * mdl_linear(mdl_chan(c, 0))
+}
+
+/// WCAG contrast ratio of two colours, 1 to 21.
+pub fn contrast(a: u32, b: u32) -> f32 {
+    let la = luma(a)
+    let lb = luma(b)
+    if la > lb { (la + 0.05) / (lb + 0.05) } else { (lb + 0.05) / (la + 0.05) }
+}
+
+priv fn mdl_mix_chan(a: u32, b: u32, shift: u32, t: f32) -> u32 {
+    let x = ((a >> shift) & 255).to_f32()
+    let y = ((b >> shift) & 255).to_f32()
+    let v = x + (y - x) * t + 0.5
+    let n: u32 = if v <= 0.0 { 0 } else if v >= 255.0 { 255 } else { v.to_u32() }
+    n << shift
+}
+
+/// `a` moved `t` (0 to 1) of the way to `b`, channel by channel.
+pub fn mix(a: u32, b: u32, t: f32) -> u32 {
+    COLOR_SET | mdl_mix_chan(a, b, 16, t) | mdl_mix_chan(a, b, 8, t) | mdl_mix_chan(a, b, 0, t)
+}
+
+/// `ink` as it should be drawn on `ground`: itself when it already reads at `min` contrast,
+/// otherwise moved toward white (dark ground) or black (light ground) just far enough, keeping
+/// its hue as long as it can.
+pub fn readable(ink: u32, ground: u32, min: f32) -> u32 {
+    if contrast(ink, ground) >= min { return ink }
+    let toward: u32 = if luma(ground) < 0.35 { rgb(255, 255, 255) } else { rgb(0, 0, 0) }
+    let step: u32 = 1
+    while step < 10 {
+        let c = mix(ink, toward, step.to_f32() / 10.0)
+        if contrast(c, ground) >= min { return c }
+        step += 1
+    }
+    toward
+}
+
+/// A background a sender painted only as its page (white or a near-white grey): not worth keeping.
+pub fn page_tone(c: u32) -> bool {
+    let r = (c >> 16) & 255
+    let g = (c >> 8) & 255
+    let b = c & 255
+    let lo = if r < g { if r < b { r } else { b } } else { if g < b { g } else { b } }
+    let hi = if r > g { if r > b { r } else { b } } else { if g > b { g } else { b } }
+    lo >= 236 && hi - lo <= 10
+}
+
+/// The reader's own colours for one appearance, as `COLOR_SET | 0xRRGGBB`.
+@derive(Copy)
+pub struct Palette {
+    /// The page mail is read on. Never painted by `draw`: the host owns the page.
+    page: u32
+    text: u32
+    /// Quoted mail, captions, table headings.
+    muted: u32
+    /// Markers, blocked-picture labels.
+    faint: u32
+    link: u32
+    /// Hairlines: rules, table lines, chip outlines.
+    rule: u32
+    /// A sunken fill: preformatted text, code, picture placeholders, heading rows.
+    well: u32
+    /// The bar beside quoted mail.
+    bar: u32
+}
+
+pub fn palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            page: rgb(22, 22, 22), text: rgb(232, 232, 232), muted: rgb(183, 183, 183), faint: rgb(138, 138, 138)
+            link: rgb(162, 188, 255), rule: rgb(52, 52, 52), well: rgb(32, 32, 32), bar: rgb(66, 66, 66)
+        }
+    } else {
+        Palette {
+            page: rgb(255, 255, 255), text: rgb(28, 28, 30), muted: rgb(92, 92, 96), faint: rgb(134, 134, 139)
+            link: rgb(26, 92, 214), rule: rgb(226, 226, 229), well: rgb(244, 244, 246), bar: rgb(208, 208, 212)
+        }
+    }
+}
+
+/// A fill the sender painted (a highlight, a button, a notice band) as it should be drawn: its
+/// own colour on a light page, and on a dark page a light fill is stepped down to a tinted dark
+/// one so it never glares. Vivid and dark fills stay.
+pub fn band(fill: u32, dark: bool) -> u32 {
+    if !dark || luma(fill) < 0.45 { return fill }
+    mix(palette(true).page, fill, 0.24)
+}
+
+// ---- The parsed tree (parse.blood writes it, compose.blood reads it) ----
+
+/// A byte range of `Dom.text`.
+@derive(Copy, Eq)
+pub struct Span { at: u32 = 0, len: u32 = 0 }
+
+pub fn Span.stop(s: Span) -> u64 { s.at.to_u64() + s.len.to_u64() }
+
+/// What a node means to the composer. Elements with no entry here are `Inline` or `Block` by
+/// their HTML content model; elements that never show (script, style, head, frames, form
+/// controls, svg, ...) are not in the tree at all.
+@derive(Copy, Eq)
+pub enum Tag {
+    /// Characters: `Node.text` in `Dom.text`, entities decoded, whitespace as written.
+    Text
+    /// A phrasing element that only carries its `Ink` (span, b, i, font, code, an `a` without href).
+    Inline
+    /// A flow container with no meaning of its own (div, section, center, form, body, ...).
+    Block
+    /// p
+    Para
+    /// h1 to h6: `Node.n` is the level.
+    Heading
+    /// pre, xmp, listing, plaintext.
+    Pre
+    /// blockquote.
+    Quote
+    /// ul, menu, dir.
+    List
+    /// ol: `Node.n` is the first number (`start`, default 1).
+    OList
+    /// li: `Node.n` is its `value` attribute, 0 when absent.
+    Item
+    /// dt
+    Term
+    /// dd
+    Desc
+    Table
+    /// tr. `BOX_HEAD` when inside thead.
+    Row
+    /// td: `Node.n` is its colspan (at least 1).
+    Cell
+    /// th: `Node.n` is its colspan (at least 1).
+    HeadCell
+    Caption
+    /// hr
+    Rule
+    /// br
+    Break
+    /// img: `Node.href` is `src`, `Node.label` is `alt` (or `title` when there is no alt),
+    /// `BOX_ALT` says the alt attribute was present, `w` and `h` its stated size.
+    Image
+    /// a with an href: `Node.href` is the address, `Node.label` its `title`. Its ink takes no colour
+    /// from the text around it (a browser gives links their own): `ink.color` is 0 unless the
+    /// sender coloured the link itself.
+    Link
+}
+
+/// Whether an element of this tag starts a block when no style says otherwise.
+pub fn Tag.blockish(t: Tag) -> bool {
+    match t {
+        .Text | .Inline | .Break | .Image | .Link => false
+        _ => true
+    }
+}
+
+/// Author styles or attributes hide the element: it is never drawn, read or copied. Also set on
+/// the wrapper the parser puts around text nobody can see for its own ink (set at 1.5 px or less,
+/// in a transparent colour, or in the colour of the fill known to lie under it).
+pub const BOX_HIDDEN: u16 = 1
+/// `display: block | flex | grid | table | list-item` on an element that is inline by default.
+pub const BOX_BLOCK: u16 = 2
+/// `display: inline` on an element that is a block by default.
+pub const BOX_INLINE: u16 = 4
+/// Reads as quoted mail without being a blockquote: `type="cite"`, or a left border and no other.
+pub const BOX_QUOTE: u16 = 8
+/// Its class or id names it a preheader or preview text.
+pub const BOX_PREHEADER: u16 = 16
+/// A `Row` inside thead.
+pub const BOX_HEAD: u16 = 32
+/// A `Table` with `role="presentation"` or `role="none"`.
+pub const BOX_PRESENTATION: u16 = 64
+/// A `Table` with a `border` attribute above 0.
+pub const BOX_BORDER: u16 = 128
+/// An `Image` whose `alt` attribute was present (an empty one marks decoration).
+pub const BOX_ALT: u16 = 256
+/// A `List`, `OList` or `Item` with `list-style: none` (or `list-style-type: none`).
+pub const BOX_NOMARK: u16 = 512
+
+/// One node of the tree, in document order. The children of node `i` are `i + 1`, then the
+/// `end` of each child in turn, up to `nodes[i].end`.
+@derive(Copy)
+pub struct Node {
+    tag: Tag
+    /// `NO_NODE` for a root.
+    parent: u32 = 4294967295
+    /// One past the last descendant; `i + 1` for a leaf.
+    end: u32 = 0
+    /// `Tag.Text` only: its characters in `Dom.text`.
+    text: Span = Span { at: 0, len: 0 }
+    ink: Ink = Ink { flags: 0, size: 16, color: 0, align: 0 }
+    /// `BOX_*` bits of this element alone (not inherited).
+    flags: u16 = 0
+    /// Its own background (`background-color`, `background`, `bgcolor`): 0 or `COLOR_SET | rgb`.
+    fill: u32 = 0
+    /// Stated width and height in CSS pixels (attributes or style), 0 when unknown.
+    w: u16 = 0
+    h: u16 = 0
+    /// See `Tag`: heading level, list start, item value, colspan.
+    n: u32 = 0
+    /// `Link`: href. `Image`: src. In `Dom.text`, entities decoded, trimmed.
+    href: Span = Span { at: 0, len: 0 }
+    /// `Image`: alt or title. `Link`: title. In `Dom.text`.
+    label: Span = Span { at: 0, len: 0 }
+}
+
+/// Whether node `n` starts a block: its tag's default unless its own display says otherwise.
+pub fn Node.is_block(n: Node) -> bool {
+    if (n.flags & BOX_BLOCK) != 0 { return true }
+    if (n.flags & BOX_INLINE) != 0 { return false }
+    n.tag.blockish()
+}
+
+/// The tree. `nodes[0]` is always the root: a `Block` standing for the document (it carries
+/// `<body>`'s colours and style), whose `end` is `nodes.len()`. Every other node lies inside it.
+/// A `Table`'s children are `Caption` and `Row` nodes, a `Row`'s are `Cell` and `HeadCell` nodes
+/// (row groups are not nodes; whitespace between them is not kept). `Image`, `Break`, `Rule` and
+/// `Text` are leaves. A hidden element (`BOX_HIDDEN`) is in the tree with everything under it, so
+/// the composer can count what it leaves out; it must skip the whole subtree. Unseen text is
+/// hidden by itself (an `Inline` wrapper with `BOX_HIDDEN` around that text node alone): the
+/// pictures and restyled children beside it stay.
+pub struct Dom {
+    nodes: Vec<Node>
+    /// Every text node's characters and every kept attribute value, valid UTF-8.
+    text: str
+    /// The input or a bound was cut short.
+    truncated: bool = false
+    /// Elements removed because they never show or could act: script, style, frames, objects,
+    /// form controls, svg, and so on.
+    dropped: u32 = 0
+}
+
+pub fn Dom.new() -> Dom { Dom { nodes: [], text: "" } }
+
+// ---- The drawable document (compose.blood writes it, draw.blood and the host read it) ----
+
+/// No space: the block starts on the next line (after a `br`, between sibling `div`s).
+pub const GAP_NONE: u8 = 0
+/// A small step: between a list and its neighbours' lines, between layout rows.
+pub const GAP_HALF: u8 = 1
+/// A paragraph's space.
+pub const GAP_PARA: u8 = 2
+/// Before a heading and around a rule.
+pub const GAP_SECTION: u8 = 3
+
+/// The reader's body size in points; `Run.size` 0 means this (or the heading's size).
+pub const BODY_SIZE: u8 = 15
+/// Monospace text is set a step smaller.
+pub const CODE_SIZE: u8 = 13
+
+/// The host's face slots for italic text. The toolkit has no italic face of its own: a host that
+/// wants italics registers the system's two in slots of its choosing when its window opens
+/// (`sh.font(slot, "System Font Regular Italic", 0)` and
+/// `sh.font(slot, "System Font Regular Italic Bold Italic", 0)`) and names them here. A slot of 0
+/// means none: that text is set upright.
+@derive(Copy, Eq)
+pub struct Faces {
+    italic: u8 = 0
+    bold_italic: u8 = 0
+}
+
+/// The size a heading of `level` is set in when the sender gave it none.
+pub fn heading_size(level: u8) -> u8 {
+    match level {
+        1 => 22
+        2 => 19
+        3 => 17
+        _ => 15
+    }
+}
+
+/// A stretch of one block's text in one style. Its characters are `Document.text[start..end]`.
+@derive(Copy)
+pub struct Run {
+    start: u32
+    end: u32
+    /// `INK_*` bits and `RUN_BUTTON`.
+    flags: u16 = 0
+    /// Points; 0 is the block's own size (`BODY_SIZE`, or `heading_size` in a heading).
+    size: u8 = 0
+    /// The sender's text colour, 0 for none. Draw it through `readable`.
+    color: u32 = 0
+    /// The sender's fill behind this text (a highlight or a button), 0 for none.
+    fill: u32 = 0
+    /// 0, or 1 + the index in `Document.links` of the link this text belongs to.
+    link: u32 = 0
+    /// 0, or 1 + the index in `Document.images` of the picture this text stands in for (its
+    /// description, or "Image").
+    image: u32 = 0
+}
+
+@derive(Copy, Eq)
+pub enum Marker {
+    None
+    Bullet
+    Number { n: u32 }
+}
+
+@derive(Copy, Eq)
+pub enum BlockKind {
+    /// A paragraph or any other line of text.
+    Para
+    Heading { level: u8 }
+    /// Preformatted: monospace, its line breaks kept (`\n` in its text), long lines wrap.
+    Pre
+    /// A horizontal rule; no runs.
+    Rule
+    /// A data table: `Document.tables[table]`; no runs of its own.
+    Table { table: u32 }
+}
+
+/// One block, top to bottom in reading order. The list is flat: quoting and list nesting are
+/// depths on the block, never containers.
+@derive(Copy)
+pub struct Block {
+    kind: BlockKind
+    /// Its characters in `Document.text` (for a table: first cell's start to last cell's end).
+    /// Selection and copy use this range; its runs lie inside it in order, without overlap.
+    start: u32
+    end: u32
+    /// Its runs: `Document.runs[run_at .. run_at + run_n]`.
+    run_at: u32 = 0
+    run_n: u32 = 0
+    /// How many quotations deep, 0 to `MAX_QUOTE`.
+    quote: u8 = 0
+    /// How many lists (or definition descriptions) deep, 0 to `MAX_INDENT`.
+    indent: u8 = 0
+    /// The list marker in front of it: set on the first block of an item only.
+    marker: Marker = Marker.None
+    /// `ALIGN_*`.
+    align: u8 = 0
+    /// Space above it, `GAP_*`. The first block's is `GAP_NONE`.
+    gap: u8 = 0
+    /// A band the sender painted behind it (a notice, a coloured cell), 0 for none. Never a
+    /// page tone (`page_tone`).
+    fill: u32 = 0
+}
+
+/// A data table: `rows * cols` cells in `Document.cells` from `cell_at`, row by row. Spans are
+/// already resolved: a cell spanning columns is followed by empty cells.
+@derive(Copy)
+pub struct Table {
+    cols: u32
+    rows: u32
+    cell_at: u32
+    /// Leading rows that are headings (thead rows, or a first row of th cells).
+    head: u32 = 0
+    /// The sender drew cell borders.
+    ruled: bool = false
+}
+
+/// One cell: inline content only, on one logical line. Line breaks and block boundaries inside
+/// a cell become one space, so its text never holds `\n`. An empty cell has no runs.
+@derive(Copy)
+pub struct Cell {
+    start: u32
+    end: u32
+    run_at: u32 = 0
+    run_n: u32 = 0
+    /// A heading cell (th), also when it is outside the heading rows (a row's first cell).
+    head: bool = false
+    align: u8 = 0
+}
+
+@derive(Copy, Eq)
+pub enum LinkKind {
+    /// http or https with a host: the browser's.
+    Web
+    /// mailto with an address: the composer's.
+    Mail
+    /// tel.
+    Tel
+    /// Anything else (no scheme, a fragment, javascript, data, file, a custom scheme): never
+    /// opened, drawn as plain text.
+    Blocked
+}
+
+/// The link's label names another host than the one it goes to.
+pub const LINK_MISMATCH: u8 = 1
+/// The address carries a user name or password.
+pub const LINK_CREDENTIALS: u8 = 2
+/// The host is an IP address.
+pub const LINK_IP: u8 = 4
+/// A port other than the scheme's own.
+pub const LINK_PORT: u8 = 8
+/// The host is written in punycode or with letters outside ASCII.
+pub const LINK_PUNY: u8 = 16
+
+pub struct Link {
+    /// The address as the sender wrote it: entities decoded, trimmed, without control or
+    /// direction characters, at most `MAX_ATTR` bytes.
+    href: str
+    /// `link_kind(href)`: set by the composer.
+    kind: LinkKind = LinkKind.Blocked
+    /// `link_host(href)`: where it goes, for showing. Set by the composer.
+    host: str = ""
+    /// `LINK_*` warnings. Filled by `render` once the document is composed.
+    flags: u8 = 0
+    /// Its label in `Document.text`: from its first run's start to its last run's end.
+    start: u32 = 0
+    end: u32 = 0
+}
+
+@derive(Copy, Eq)
+pub enum ImageKind {
+    /// http, https or scheme-relative: not loaded.
+    Remote
+    /// cid: a part of the message.
+    Part
+    /// data:image/...
+    Data
+    /// Anything else: never loaded.
+    Other
+}
+
+pub struct Image {
+    /// The address as written, at most `MAX_ATTR` bytes. Of a `data:` picture only the scheme and
+    /// media type are kept ("data:image/png;base64"), never its bytes.
+    src: str
+    /// Its description, "" when it has none (a picture sent with the message then stands in as
+    /// "Image").
+    alt: str
+    kind: ImageKind
+    /// Stated size in CSS pixels, 0 when unknown.
+    w: u16 = 0
+    h: u16 = 0
+    /// Remote and hidden, at most 3 px a side, or addressed to a known open tracker.
+    tracker: bool = false
+    /// A run stands in for it in the document. False for trackers, spacers, decoration and
+    /// remote pictures that have neither a description nor a stated size worth a picture's.
+    shown: bool = false
+    /// 0, or 1 + the index in `Document.links` of the link around it.
+    link: u32 = 0
+    /// Its stand-in's characters in `Document.text` when `shown`.
+    start: u32 = 0
+    end: u32 = 0
+    /// 0 until the host holds this picture's texels: then the id it uploaded them under (the
+    /// raw value of a `ui.ImageId`; this file names no `ui` type). `render` never sets it and
+    /// nothing here loads anything: a host that read a `Part` picture out of the message itself
+    /// sets it, and `draw` then sets the picture where its stand-in was.
+    tex: u32 = 0
+    /// The picture's own size in pixels, set with `tex`.
+    px_w: u32 = 0
+    px_h: u32 = 0
+    /// Its ink is dark on a clear ground (a mark drawn for a white page): on a dark page it
+    /// is set on a light plate. Set with `tex`.
+    plate: bool = false
+    /// A remote picture with no description: its stand-in reads "Image", which tells a reader
+    /// nothing, so `draw` sets nothing for it until it is reserved or loaded. Set by the composer.
+    bare: bool = false
+    /// The host may load this picture. `draw` then holds a box of one size for it
+    /// (`picture_box`) from the first frame, a quiet placeholder until its texels arrive (`tex`)
+    /// and the picture fitted inside it after, so nothing set after it ever moves. `render`
+    /// never sets it, and it counts only where `reserved` says so.
+    reserve: bool = false
+}
+
+/// Whether `draw` holds a box for this picture: the host marked it, a run stands in for it, it
+/// is no tracker, and it is of a kind a host loads (remote, or a part of the message).
+pub fn Image.reserved(img: Image) -> bool {
+    img.reserve && img.shown && !img.tracker && (img.kind is .Remote | .Part)
+}
+
+/// The tallest a picture is set, in points.
+pub const PICTURE_MAX_H: f32 = 8192.0
+
+/// The size in points a loaded picture is set at in a column `room` points wide. The sender's
+/// stated size is a box the picture is fitted into in its own shape (one stated side alone
+/// follows that shape), a picture with none is a point a pixel, and it is never set larger than
+/// its own pixels, wider than the column or taller than `PICTURE_MAX_H`. `(0, 0)` for a
+/// picture that is not loaded.
+pub fn picture_points(img: Image, room: f32) -> (f32, f32) {
+    if img.tex == 0 || img.px_w == 0 || img.px_h == 0 || !(room > 0.0) { return (0.0, 0.0) }
+    let pw = img.px_w.to_f32()
+    let ph = img.px_h.to_f32()
+    let box_w: f32 = if img.w > 0 { img.w.to_f32() } else if img.h > 0 { img.h.to_f32() * pw / ph } else { pw }
+    let box_h: f32 = if img.h > 0 { img.h.to_f32() } else if img.w > 0 { img.w.to_f32() * ph / pw } else { ph }
+    let scale: f32 = 1.0
+    if box_w / pw < scale { scale = box_w / pw }
+    if box_h / ph < scale { scale = box_h / ph }
+    if room / pw < scale { scale = room / pw }
+    if PICTURE_MAX_H / ph < scale { scale = PICTURE_MAX_H / ph }
+    let w = pw * scale
+    let h = ph * scale
+    (if w < 1.0 { 1.0 } else { w }, if h < 1.0 { 1.0 } else { h })
+}
+
+/// The box a reserved picture with no stated size is given when it stands alone in its block:
+/// wide rather than tall, so a picture of any shape fitted into it leaves no band of blank
+/// page above or below worth the name.
+pub const PICTURE_BOX_W: f32 = 320.0
+pub const PICTURE_BOX_H: f32 = 180.0
+/// And among words: a square about a line tall, the size of the small pictures set in a line.
+pub const PICTURE_BOX_INLINE: f32 = 20.0
+/// A picture stated only as wide is taken to be twice as wide as tall, and no flatter than this.
+pub const PICTURE_BOX_LEAST: f32 = 64.0
+
+/// The box in points held for a reserved picture in a column `room` points wide; `alone` when
+/// it shares its block with no words. It is made of what the sender stated and the column
+/// only, never of the picture's own pixels, so it is the same before and after the picture is
+/// loaded: the stated size; from a width alone, half as tall as wide; from a height alone, three
+/// times as wide as tall (twice among words); with neither, `PICTURE_BOX_W` by
+/// `PICTURE_BOX_H` (a `PICTURE_BOX_INLINE` square among words). Then scaled down in its own
+/// shape to the column and to `PICTURE_MAX_H`, in whole points. `(0, 0)` when there is no room.
+pub fn picture_box(img: Image, room: f32, alone: bool) -> (f32, f32) {
+    if !(room > 0.0) { return (0.0, 0.0) }
+    let w: f32 = PICTURE_BOX_INLINE
+    let h: f32 = PICTURE_BOX_INLINE
+    if img.w > 0 && img.h > 0 {
+        w = img.w.to_f32()
+        h = img.h.to_f32()
+    } else if img.w > 0 {
+        w = img.w.to_f32()
+        let least: f32 = if w < PICTURE_BOX_LEAST { w } else { PICTURE_BOX_LEAST }
+        h = if w * 0.5 > least { w * 0.5 } else { least }
+    } else if img.h > 0 {
+        h = img.h.to_f32()
+        w = if alone { h * 3.0 } else { h * 2.0 }
+    } else if alone {
+        w = PICTURE_BOX_W
+        h = PICTURE_BOX_H
+    }
+    let scale: f32 = 1.0
+    if room / w < scale { scale = room / w }
+    if PICTURE_MAX_H / h < scale { scale = PICTURE_MAX_H / h }
+    // Whole points: the hairline round the waiting box and the lines under it stay sharp.
+    w = (w * scale).to_u64().to_f32()
+    h = (h * scale + 0.5).to_u64().to_f32()
+    (if w < 1.0 { 1.0 } else { w }, if h < 1.0 { 1.0 } else { h })
+}
+
+/// The size in points a loaded picture is set at inside a box `w` by `h` points: its own
+/// shape, as large as the box holds and never larger than its own pixels. `(0, 0)` for a
+/// picture that is not loaded or a box with no room.
+pub fn picture_fit(img: Image, w: f32, h: f32) -> (f32, f32) {
+    if img.tex == 0 || img.px_w == 0 || img.px_h == 0 || !(w > 0.0) || !(h > 0.0) { return (0.0, 0.0) }
+    let pw = img.px_w.to_f32()
+    let ph = img.px_h.to_f32()
+    let scale: f32 = 1.0
+    if w / pw < scale { scale = w / pw }
+    if h / ph < scale { scale = h / ph }
+    let fw = pw * scale
+    let fh = ph * scale
+    (if fw < 1.0 { 1.0 } else { fw }, if fh < 1.0 { 1.0 } else { fh })
+}
+
+/// A message's HTML as native content. Everything drawn comes from `text`, in reading order.
+///
+/// What every reader may rely on: all ranges are byte ranges of `text` on character boundaries
+/// with `start <= end <= text.len()`; blocks are in reading order and do not overlap; a `Para`,
+/// `Heading` or `Pre` block has at least one run and every run is non-empty; only a `Pre` block's
+/// text holds `\n`; a `Rule` has no runs; `link` and `image` values point inside `links` and
+/// `images`; every `Link` has at least one run.
+pub struct Document {
+    /// The message as plain text: every block on its own line(s), quotations behind "> ", list
+    /// items behind their markers, table cells separated by tabs. This is the readable fallback,
+    /// what copy and a screen reader's reading order are made of, and the buffer every range in
+    /// the document points into.
+    text: str
+    blocks: Vec<Block>
+    runs: Vec<Run>
+    tables: Vec<Table>
+    cells: Vec<Cell>
+    links: Vec<Link>
+    images: Vec<Image>
+    /// Pictures suppressed as tracking pixels.
+    trackers: u32 = 0
+    /// Remote pictures that were not loaded, shown as stand-ins or not, trackers excluded.
+    blocked_images: u32 = 0
+    /// Elements the sender hid (preheaders, hidden duplicates) that were left out.
+    hidden: u32 = 0
+    /// Elements removed because they never show or could act (from `Dom.dropped`).
+    dropped: u32 = 0
+    /// A bound was reached: the document is a prefix of the message.
+    truncated: bool = false
+}
+
+pub fn Document.new() -> Document {
+    Document { text: "", blocks: [], runs: [], tables: [], cells: [], links: [], images: [] }
+}
+
+// ---- Bytes and characters ----
+
+/// HTML whitespace: space, tab, line feed, form feed, carriage return.
+pub fn is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' || b == 12 }
+
+pub fn is_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+pub fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+pub fn lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// Whether `text[from..to]` is `word`, ignoring ASCII case. `word` is written in lowercase.
+pub fn word_is(text: str, from: u64, to: u64, word: str) -> bool {
+    if to < from || to > text.len() || to - from != word.len() { return false }
+    let i: u64 = 0
+    while i < word.len() {
+        if lower(text.byte(from + i)) != word.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Whether `text` continues with `word` at `at`, ignoring ASCII case. `word` is in lowercase.
+pub fn word_at(text: str, at: u64, word: str) -> bool {
+    at + word.len() <= text.len() && word_is(text, at, at + word.len(), word)
+}
+
+/// How many bytes the UTF-8 character starting with `lead` takes (1 for a stray byte).
+pub fn char_len(lead: u8) -> u64 {
+    if lead < 192 { 1 } else if lead < 224 { 2 } else if lead < 240 { 3 } else { 4 }
+}
+
+/// The scalar at `at` in `text` and its length in bytes, `(0xFFFD, 1)` when it is cut short.
+pub fn char_at(text: str, at: u64) -> (u32, u64) {
+    let b0 = text.byte(at)
+    let n = char_len(b0)
+    if n == 1 || at + n > text.len() { return (if b0 < 128 { b0.to_u32() } else { 65533 }, 1) }
+    let c: u32 = if n == 2 { (b0 & 31).to_u32() } else if n == 3 { (b0 & 15).to_u32() } else { (b0 & 7).to_u32() }
+    let i: u64 = 1
+    while i < n {
+        c = (c << 6) | (text.byte(at + i) & 63).to_u32()
+        i += 1
+    }
+    (c, n)
+}
+
+/// Characters that take no space and can make text read differently than it matches: zero-width
+/// spaces and joiners, the soft hyphen, the byte order mark, the combining grapheme joiner and
+/// direction controls. The composer
+/// leaves them out of the document.
+pub fn unseen(c: u32) -> bool {
+    (c >= 8203 && c <= 8207) || c == 8288 || c == 65279 || c == 173 || (c >= 8234 && c <= 8238)
+        || (c >= 8294 && c <= 8297) || c == 1564 || c == 847 || c == 6158
+}
+
+// ---- Addresses ----
+
+priv fn mdl_scheme_end(href: str) -> u64 {
+    let i: u64 = 0
+    while i < href.len() {
+        let b = href.byte(i)
+        if b == ':' { return i }
+        if !(is_alpha(b) || is_digit(b) || b == '+' || b == '-' || b == '.') { return href.len() }
+        i += 1
+    }
+    href.len()
+}
+
+/// What may open `href` (already trimmed). Only http and https with a host, mailto with an
+/// address and tel are ever opened.
+pub fn link_kind(href: str) -> LinkKind {
+    let colon = mdl_scheme_end(href)
+    if colon >= href.len() { return .Blocked }
+    let rest = colon + 1
+    if word_is(href, 0, colon, "http") || word_is(href, 0, colon, "https") {
+        if rest + 2 < href.len() && href.byte(rest) == '/' && href.byte(rest + 1) == '/' {
+            let b = href.byte(rest + 2)
+            if b != '/' && b != '?' && b != '#' && b != '@' && b != ':' && !is_space(b) { return .Web }
+        }
+        return .Blocked
+    }
+    if word_is(href, 0, colon, "mailto") {
+        let i = rest
+        while i < href.len() && href.byte(i) != '?' {
+            if href.byte(i) == '@' && i > rest && i + 1 < href.len() { return .Mail }
+            i += 1
+        }
+        return .Blocked
+    }
+    if word_is(href, 0, colon, "tel") && rest < href.len() { return .Tel }
+    .Blocked
+}
+
+/// Where `href` goes, for showing: the lowercase host of a web link (without user name or
+/// port), the address of a mail link, the number of a tel link, "" for anything else.
+pub fn link_host(href: str) -> str {
+    let kind = link_kind(href)
+    if kind is .Blocked { return "" }
+    let from = mdl_scheme_end(href) + 1
+    let out = std.bytes.Bytes.new()
+    if kind is .Web {
+        // The authority runs to the first slash, question mark, hash or backslash.
+        let start = from + 2
+        let stop = start
+        while stop < href.len() {
+            let b = href.byte(stop)
+            if b == '/' || b == '?' || b == '#' || b == 92 { break }
+            stop += 1
+        }
+        // A user name and password end at the last "@"; a port starts at the last ":".
+        let i = start
+        while i < stop {
+            if href.byte(i) == '@' { start = i + 1 }
+            i += 1
+        }
+        let j = stop
+        while j > start && is_digit(href.byte(j - 1)) { j -= 1 }
+        if j > start && href.byte(j - 1) == ':' { stop = j - 1 }
+        let k = start
+        while k < stop {
+            out.push_byte(lower(href.byte(k)))
+            k += 1
+        }
+    } else {
+        let k = from
+        while k < href.len() && href.byte(k) != '?' {
+            out.push_byte(href.byte(k))
+            k += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+/// How a picture's address would be loaded.
+pub fn image_kind(src: str) -> ImageKind {
+    if word_at(src, 0, "https://") || word_at(src, 0, "http://") || word_at(src, 0, "//") { return .Remote }
+    if word_at(src, 0, "cid:") { return .Part }
+    if word_at(src, 0, "data:image/") { return .Data }
+    .Other
+}
+
+// ---- Width estimates: draw has no text measurer, so inline flow breaks lines by these. ----
+
+// Advances of ASCII 32..126 in thousandths of an em: the system face at 15 pt, regular and bold,
+// as the Mac host measures them (twenty of each character in a row).
+const MDL_ADV: [u16; 95] = [
+    266, 295, 462, 614, 614, 910, 696, 281, 366, 366, 456, 614, 281, 456, 281, 289,
+    614, 448, 588, 611, 628, 603, 621, 572, 623, 621, 281, 281, 614, 614, 614, 497,
+    902, 658, 642, 700, 711, 580, 557, 731, 727, 252, 522, 643, 552, 858, 727, 756,
+    620, 756, 638, 622, 618, 722, 658, 952, 663, 640, 646, 366, 289, 366, 614, 531,
+    484, 536, 599, 544, 599, 556, 346, 594, 573, 231, 231, 527, 237, 854, 568, 575,
+    595, 594, 375, 499, 348, 568, 526, 759, 509, 527, 523, 366, 243, 366, 614
+]
+
+const MDL_ADV_BOLD: [u16; 95] = [
+    242, 341, 553, 656, 656, 1020, 729, 332, 413, 413, 469, 656, 332, 469, 332, 319,
+    669, 496, 627, 653, 671, 648, 668, 607, 678, 668, 332, 332, 656, 656, 656, 542,
+    911, 717, 678, 726, 732, 606, 582, 745, 768, 303, 585, 694, 579, 891, 752, 771,
+    658, 771, 679, 659, 645, 745, 706, 994, 714, 692, 660, 413, 319, 413, 656, 574,
+    484, 574, 636, 572, 636, 585, 397, 630, 616, 271, 271, 586, 279, 917, 612, 604,
+    631, 632, 424, 542, 402, 612, 567, 832, 565, 582, 551, 413, 284, 413, 656
+]
+
+/// The monospace face's advance, thousandths of an em.
+const MDL_MONO: u64 = 602
+
+// Thousandths of an em for a character outside ASCII, by its script and kind.
+priv fn mdl_wide(c: u32) -> u64 {
+    if c == 160 { return 266 }
+    if c < 768 { return 610 }
+    if c < 880 { return 0 }
+    if c < 4352 { return 640 }
+    if c < 4448 { return 1000 }
+    if c >= 8192 && c < 8304 {
+        if unseen(c) { return 0 }
+        return match c {
+            8194 => 500
+            8195 => 1000
+            8201 | 8202 => 200
+            8211 => 620
+            8212 => 920
+            8216 | 8217 => 281
+            8220 | 8221 => 462
+            8226 => 420
+            8230 => 820
+            _ => 420
+        }
+    }
+    if c >= 65024 && c <= 65039 { return 0 }
+    if (c >= 11904 && c < 42192) || (c >= 44032 && c < 55204) || (c >= 63744 && c < 64256)
+        || (c >= 65072 && c < 65104) || (c >= 65280 && c < 65377) || (c >= 65504 && c < 65511) {
+        return 1000
+    }
+    if c >= 65536 { return 1400 }
+    660
+}
+
+/// The estimated width in points of `text[from..to]` set at `pt` points with the `INK_*` bits
+/// `flags` (bold and monospace have their own widths). Measured tables, so prose comes out
+/// within 1% of the host's own measure and on the wide side of it: a line broken by this
+/// estimate fits the real one. Below 15 pt the system face is tracked looser, which is added;
+/// above 15 pt it is tracked tighter, which is left as margin.
+pub fn advance(text: str, from: u64, to: u64, pt: f32, flags: u16) -> f32 {
+    let mono = (flags & INK_MONO) != 0
+    let bold = (flags & INK_BOLD) != 0
+    let units: u64 = 0
+    let count: u64 = 0
+    let i = from
+    while i < to && i < text.len() {
+        let b = text.byte(i)
+        if b < 128 {
+            if mono {
+                units += MDL_MONO
+            } else if b >= 32 && b < 127 {
+                let at = (b - 32).to_u64()
+                units += if bold { MDL_ADV_BOLD[at].to_u64() } else { MDL_ADV[at].to_u64() }
+            }
+            count += 1
+            i += 1
+        } else {
+            let (c, n) = char_at(text, i)
+            let w = mdl_wide(c)
+            units += if mono && w > 0 && w < 1000 { MDL_MONO } else { w }
+            if w > 0 { count += 1 }
+            i += n
+        }
+    }
+    let loose: f32 = if !mono && pt < 15.0 { (15.0 - pt) * 5.3 * count.to_f32() } else { 0.0 }
+    (units.to_f32() + loose) / 1000.0 * pt
+}
+
+/// The size in points a run is set in inside a block of `kind`: its own when the sender set
+/// one, else the code size for monospace and preformatted text, a heading's size by its level,
+/// and the body size.
+pub fn run_points(r: Run, kind: BlockKind) -> f32 {
+    if r.size != 0 { return r.size.to_f32() }
+    if (r.flags & INK_MONO) != 0 { return CODE_SIZE.to_f32() }
+    match kind {
+        .Heading { level } => heading_size(level).to_f32()
+        .Pre => CODE_SIZE.to_f32()
+        _ => BODY_SIZE.to_f32()
+    }
+}
+
+/// Whether a link of this kind is ever opened (and so drawn as a link).
+pub fn LinkKind.opens(k: LinkKind) -> bool { !(k is .Blocked) }

@@ -1,0 +1,18 @@
+/// Gmail's own search over a `GmailLink`: one messages.list GET per call, bounded and read-only.
+namespace provider
+
+/// Ask Gmail's search for the newest messages matching `query.text`, in one label or the whole
+/// mailbox: one page of unique message IDs, `truncated` when Gmail has more. Nothing is read,
+/// marked or changed. A blank, over-long or unprintable search fails before anything is sent.
+pub fn GmailLink.search(mut l: GmailLink, token: str, query: GmailQuery) -> GmailFound needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let call: GmailCall = gmail_query_call(query)?
+    gmail_found(call, l.call(token, call)?)?
+}
+
+/// Look up the messages that carry exactly this RFC 822 Message-ID ("<id@host>" or "id@host"),
+/// Spam and Trash included: at most `GMAIL_LOOKUP_MAX` unique message IDs. A value that is not
+/// one Message-ID fails before anything is sent.
+pub fn GmailLink.look_up(mut l: GmailLink, token: str, message_id: str) -> GmailFound needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let call: GmailCall = gmail_message_id_call(message_id)?
+    gmail_found(call, l.call(token, call)?)?
+}

@@ -1,0 +1,354 @@
+namespace crypt
+
+/// The client opens only its own mailbox. Even a persistent demo has its own
+/// database. Coordinates for a running service are explicit and never inherited
+/// by a normal launch.
+pub struct Launch {
+    profile: str = ""
+    migrate_from: str = ""
+    mailto: str = ""
+    resume: bool = false
+    /// A Crypt link to open: looked up in this profile, never handed to the system.
+    cite: str = ""
+    retry: bool = false
+    online: bool = false
+    offline: bool = false
+    demo: bool = false
+    service: bool = false
+    read_only: bool = false
+    client_id: str = "default"
+    mode: RunMode = .Window
+    capture: str = ""
+    width: u64 = 1260
+    height: u64 = 816
+    inputs: Vec<Gesture> = []
+    imports: Vec<str> = []
+    port: u16 = 0
+    web_dir: str = ""
+    no_web: bool = false
+    allow_hosts: Vec<str> = []
+}
+
+@derive(Eq, Copy)
+pub enum RunMode { Window, Capture, Command, Stdio, SetupStdio, Import, Migrate, Serve, Pull, Flush, Mcp, Help, Version }
+
+pub enum Gesture {
+    Key { code: i32, mods: u32 }
+    Type { text: str }
+    File { path: str }
+    Drop { paths: Vec<str> }
+    Click { x: i32, y: i32, mods: u32 }
+    Drag { x: i32, y: i32, end_x: i32, end_y: i32 }
+}
+
+pub fn usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Usage: crypt [--profile DIR] [--demo] | --service")
+    std.sys.Stdio.eprintln("       mailto:ADDRESS        Open an addressed draft")
+    std.sys.Stdio.eprintln("       inbox://mail/...      Open a copied conversation or message link")
+    std.sys.Stdio.eprintln("       --import FILE.eml     Add a message to a local mailbox (repeatable)")
+    std.sys.Stdio.eprintln("       --migrate-from DIR    Migrate a Rust Crypt or Blood Crypt preview profile and exit")
+    std.sys.Stdio.eprintln("       --command             Read a Crypt command as JSON from stdin")
+    std.sys.Stdio.eprintln("       --stdio               One JSON command and result per line")
+    std.sys.Stdio.eprintln("       --mcp [--client ID] [--read-only]  MCP on stdin and stdout; with --demo, --profile DIR or --service")
+    std.sys.Stdio.eprintln("       --ctl [ARGS...]       Run the inboxctl CLI (or invoke via an inboxctl symlink)")
+    std.sys.Stdio.eprintln("       --profile DIR --setup-stdio    Manage sign-in apps and IMAP logins for this session")
+    std.sys.Stdio.eprintln("       --profile DIR --pull | --flush     Read a provider login from stdin")
+    std.sys.Stdio.eprintln("       --profile DIR --online     Read a login or list of logins from stdin for this window or --serve")
+    std.sys.Stdio.eprintln("       --offline             Force offline without loading saved sessions or contacting providers")
+    std.sys.Stdio.eprintln("       --retry-unreadable    Retry skipped messages during --pull")
+    std.sys.Stdio.eprintln("       --serve [--port N] [--web-dir DIR] [--no-web] [--allow-host HOST]  Serve local API and browser web UI on 127.0.0.1")
+    std.sys.Stdio.eprintln("       --capture FILE.png    Render offscreen; optionally --size 1260x816, --resume to remember a profile’s window")
+    std.sys.Stdio.eprintln("       --key cmd+k | --type TEXT | --click X,Y | --drag X,Y:X,Y | --file PATH | --drop PATH    Interact before capture")
+    std.sys.Stdio.eprintln("       --version | -V        Print Crypt version and exit")
+}
+
+priv fn named_code(s: str) -> i32 {
+    match s {
+        "tab" => 9
+        "enter" | "return" => 13
+        "esc" | "escape" => 27
+        "backspace" => 127
+        "space" => 32
+        "up" => 63232
+        "down" => 63233
+        "left" => 63234
+        "right" => 63235
+        "delete" => 63272
+        "home" => 63273
+        "end" => 63275
+        "pageup" => 63276
+        "pagedown" => 63277
+        _ => if s.len() == 1 && s.byte(0) > 32 && s.byte(0) < 127 { s.byte(0).to_i32() } else { 0 }
+    }
+}
+
+priv fn launch_chord(s: str) -> Option<Gesture> {
+    let parts = s.split("+")
+    if parts.len() == 0 { return .None }
+    let mods: u32 = 0
+    for i in 0..(parts.len() - 1) {
+        let bit: u32 = match parts[i] {
+            "cmd" => 1
+            "shift" => 2
+            "alt" => 4
+            "ctrl" => 8
+            _ => return .None
+        }
+        mods = mods | bit
+    }
+    let code = named_code(parts[parts.len() - 1])
+    if code == 0 { return .None }
+    .Some(.Key { code, mods })
+}
+
+priv fn pair(s: str, sep: str) -> Option<(u64, u64)> {
+    let parts = s.split(sep)
+    if parts.len() != 2 { return .None }
+    let a = std.num.parse_u64(parts[0]) ?? 99999u64
+    let b = std.num.parse_u64(parts[1]) ?? 99999u64
+    if a > 4096 || b > 4096 { return .None }
+    .Some((a, b))
+}
+
+priv fn parse_port(s: str) -> Option<u16> {
+    let n = s.len()
+    if n < 4 || n > 5 || s.byte(0) == '0' { return .None }
+    for i in 0..n {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let v = std.num.parse_u64(s) ?? 0u64
+    if v < 1024 || v > 65535 { return .None }
+    .Some(v.to_u16())
+}
+
+priv fn parse_allow_host(s: str) -> Option<str> {
+    let n = s.len()
+    if n == 0 || n > 255 { return .None }
+    let colon = n
+    for i in 0..n {
+        if s.byte(i) == ':' {
+            if colon != n { return .None }
+            colon = i
+        }
+    }
+    if colon == 0 { return .None }
+    let out = std.text.with_capacity(n)
+    let label: u64 = 0
+    let prev: u8 = '.'
+    for i in 0..colon {
+        let b = s.byte(i)
+        if b == '.' {
+            if label == 0 || prev == '-' { return .None }
+            label = 0
+            prev = '.'
+            out.push_byte('.')
+        } else {
+            let upper = b >= 'A' && b <= 'Z'
+            let lower = b >= 'a' && b <= 'z'
+            let digit = b >= '0' && b <= '9'
+            if !upper && !lower && !digit && b != '-' { return .None }
+            if (b == '-' && label == 0) || label >= 63 { return .None }
+            label += 1
+            prev = b
+            out.push_byte(if upper { b + 32 } else { b })
+        }
+    }
+    if label == 0 || prev == '-' { return .None }
+    if colon < n {
+        let pstart = colon + 1
+        let plen = n - pstart
+        if plen == 0 || plen > 5 || s.byte(pstart) == '0' { return .None }
+        let port: u64 = 0
+        for i in pstart..n {
+            let b = s.byte(i)
+            if b < '0' || b > '9' { return .None }
+            port = port * 10 + (b - '0').to_u64()
+        }
+        if port == 0 || port > 65535 { return .None }
+        out.push_byte(':')
+        for i in pstart..n { out.push_byte(s.byte(i)) }
+    }
+    .Some(out)
+}
+
+pub fn parse_launch() -> Option<Launch> needs { std.sys.Env } {
+    let l = Launch {}
+    let sized = false
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(arg) {
+        i += 1
+        if paper.word_at(arg, 0, "mailto:") {
+            if l.mailto != "" || letter.mailto(arg) is .None { return .None }
+            l.mailto = arg.clone()
+            continue
+        }
+        if mail_link_like(arg) {
+            if l.cite != "" || mail_link_parse(arg) is .None { return .None }
+            l.cite = arg.clone()
+            continue
+        }
+        match arg {
+            "--help" | "-h" => return .Some(Launch { mode: .Help })
+            "--version" | "-V" => return .Some(Launch { mode: .Version })
+            "--demo" => l.demo = true
+            "--resume" => l.resume = true
+            "--service" => l.service = true
+            "--read-only" => l.read_only = true
+            "--online" => l.online = true
+            "--offline" => l.offline = true
+            "--retry-unreadable" => l.retry = true
+            "--no-web" => l.no_web = true
+            "--pull" | "--flush" => {
+                if !(l.mode is .Window) { return .None }
+                l.mode = if arg == "--pull" { .Pull } else { .Flush }
+            }
+            "--serve" => {
+                if !(l.mode is .Window) { return .None }
+                l.mode = .Serve
+            }
+            "--command" | "--stdio" | "--setup-stdio" => {
+                if !(l.mode is .Window) { return .None }
+                l.mode = if arg == "--command" { .Command } else if arg == "--setup-stdio" { .SetupStdio } else { .Stdio }
+            }
+            "--mcp" => {
+                if !(l.mode is .Window) { return .None }
+                l.mode = .Mcp
+            }
+            _ => {
+                let a = std.sys.Env.arg(i)?
+                i += 1
+                if a.len() == 0 || (a.starts_with("--") && arg != "--type") { return .None }
+                match arg {
+                    "--profile" => {
+                        if l.profile.len() > 0 || a.starts_with("file:") { return .None }
+                        l.profile = a.clone()
+                    }
+                    "--port" => {
+                        if l.port != 0 { return .None }
+                        l.port = parse_port(a)?
+                    }
+                    "--web-dir" => {
+                        if l.web_dir.len() > 0 || a.starts_with("file:") { return .None }
+                        l.web_dir = a.clone()
+                    }
+                    "--allow-host" => {
+                        if l.allow_hosts.len() >= 16 { return .None }
+                        l.allow_hosts.push(parse_allow_host(a)?)
+                    }
+                    "--migrate-from" => {
+                        if !(l.mode is .Window) || l.migrate_from.len() > 0 { return .None }
+                        l.mode = .Migrate
+                        l.migrate_from = a.clone()
+                    }
+                    "--client" => {
+                        if !agent_valid_id(a) { return .None }
+                        l.client_id = a.clone()
+                    }
+                    "--import" => {
+                        if !(l.mode is .Window | .Import) { return .None }
+                        l.mode = .Import
+                        l.imports.push(a.clone())
+                    }
+                    "--capture" => {
+                        if !(l.mode is .Window) || !a.ends_with(".png") { return .None }
+                        l.mode = .Capture
+                        l.capture = a.clone()
+                    }
+                    "--size" => {
+                        let (w, h) = pair(a, "x")?
+                        if w < 320 || h < 240 || w * h > 8388608 { return .None }
+                        l.width = w
+                        l.height = h
+                        sized = true
+                    }
+                    "--key" => l.inputs.push(launch_chord(a)?)
+                    "--drop" => {
+                        let paths: Vec<str> = [a.clone()]
+                        while std.sys.Env.arg(i) is .Some(flag) && flag == "--drop" {
+                            let path = std.sys.Env.arg(i + 1)?
+                            if path.len() == 0 || path.starts_with("--") || paths.len() >= 100 { return .None }
+                            paths.push(path.clone())
+                            i += 2
+                        }
+                        l.inputs.push(.Drop { paths })
+                    }
+                    "--file" => l.inputs.push(.File { path: a.clone() })
+                    "--type" => l.inputs.push(.Type { text: a.clone() })
+                    "--drag" => {
+                        let ends = a.split(":")
+                        if ends.len() != 2 { return .None }
+                        let (x, y) = pair(ends[0], ",")?
+                        let (end_x, end_y) = pair(ends[1], ",")?
+                        l.inputs.push(.Drag { x: x.to_i32(), y: y.to_i32(), end_x: end_x.to_i32(), end_y: end_y.to_i32() })
+                    }
+                    "--click" | "--cmd-click" | "--shift-click" => {
+                        let (x, y) = pair(a, ",")?
+                        let mods: u32 = if arg == "--cmd-click" { 1 } else if arg == "--shift-click" { 2 } else { 0 }
+                        l.inputs.push(.Click { x: x.to_i32(), y: y.to_i32(), mods })
+                    }
+                    _ => return .None
+                }
+            }
+        }
+    }
+    if l.mailto != "" && !(l.mode is .Window | .Capture) { return .None }
+    if l.cite != "" && !(l.mode is .Window | .Capture) { return .None }
+    if l.cite != "" && l.mailto != "" { return .None }
+    if l.offline && l.online { return .None }
+    if l.online && (l.demo || l.service || l.profile == "" || !(l.mode is .Window | .Capture | .Serve)) { return .None }
+    if l.resume && (!(l.mode is .Capture) || l.profile == "" || l.service) { return .None }
+    if l.retry && !(l.mode is .Pull) { return .None }
+    if l.mode is .Pull | .Flush | .SetupStdio && (l.service || l.demo || l.profile == "") { return .None }
+    if !(l.mode is .Serve) && (l.port != 0 || l.web_dir.len() > 0 || l.no_web || l.allow_hosts.len() > 0) { return .None }
+    if l.mode is .Serve && (l.service || (!l.demo && l.profile.len() == 0)) { return .None }
+    // The MCP bridge is asked for alone and reads one mailbox named on purpose: the sample, a
+    // profile folder or the service. Never the default profile, a sign-in, a window or a file.
+    if !(l.mode is .Mcp) && (l.read_only || l.client_id != "default") { return .None }
+    if l.mode is .Mcp && (sized || l.online || l.resume || l.retry || l.mailto != "" || l.cite != "" || l.capture != "" ||
+        l.inputs.len() > 0 || l.imports.len() > 0 || (!l.demo && !l.service && l.profile.len() == 0)) { return .None }
+    if l.service && (l.demo || l.mode is .Import) { return .None }
+    if l.inputs.len() > 0 && !(l.mode is .Capture) { return .None }
+    if l.mode is .Import && l.demo && l.profile.len() == 0 { return .None }
+    if l.mode is .Migrate && (l.service || l.demo || l.online || l.resume || l.retry || l.mailto != "" || l.cite != "" || l.capture != "" || l.inputs.len() > 0 || l.imports.len() > 0) { return .None }
+    .Some(l)
+}
+
+pub fn default_home() -> Option<str> needs { std.sys.Env } {
+    if std.os.windows() {
+        let p = std.sys.Env.var("LOCALAPPDATA")?
+        if p.len() == 0 { return .None }
+        return .Some("${p}/ly.anoma.inbox/profile")
+    }
+    let home = std.sys.Env.var("HOME")?
+    if !home.starts_with("/") { return .None }
+    if std.os.macos() { return .Some("${home}/Library/Application Support/ly.anoma.inbox/profile") }
+    let root = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if root.starts_with("/") { .Some("${root}/ly.anoma.inbox/profile") } else { .Some("${home}/.local/share/ly.anoma.inbox/profile") }
+}
+
+pub fn store_path(l: Launch) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if l.service { return .None }
+    if l.profile.len() == 0 && l.demo { return .Some(":memory:") }
+    let dir = if l.profile.len() == 0 { default_home()? } else { l.profile.clone() }
+    let name = if l.demo { "demo.sqlite3" } else { "mail.sqlite3" }
+    let ok = try {
+        // The MCP bridge reads a mailbox that is already there: it makes neither folder nor store.
+        if l.mode is .Mcp && !std.sys.Fs.exists("${dir}/${name}")? { return .None }
+        if !std.sys.Fs.exists(dir)? {
+            let parent = std.path.parent(dir) ?? ""
+            if parent.len() > 0 { std.sys.Fs.make_dir_all(parent)? }
+            std.sys.Fs.create_dir_mode(dir, 448)?
+        }
+        // A legacy Rust profile without mail.sqlite3 is migrated on launch (never during read-only --mcp).
+        let st = std.sys.Fs.stat(dir)?
+        st.kind is .Dir && (std.os.windows() || (st.mode & 63u16) == 0u16)
+    } catch { std.sys.IoError { .. } => false }
+    if !ok { return .None }
+    .Some("${dir}/${name}")
+}
+
+pub fn wall_ms() -> u64 needs { std.sys.Time } {
+    let stamp = std.sys.Time.now().ns
+    if stamp < 0 { 0 } else { (stamp / 1_000_000).to_u64() }
+}

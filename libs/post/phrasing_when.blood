@@ -1,0 +1,370 @@
+/// The when-part of a sentence read as a rule: which mail it is about, as conditions in the
+/// order it says them, with the words it did not understand (Crypt's `rules::conditions`).
+/// Every phrase here is one the native reader knows; a word that is none of them is never
+/// guessed at.
+namespace post
+
+/// "cold sales outreach", "cold outreach", "cold sales".
+priv const PHRASING_COLD: [str; 4] = ["cold sales outreach", "cold sales email", "cold outreach", "cold sales"]
+
+/// "mailing lists", "a list", "list mail", "sent to a list", "from a list". A list comes
+/// before "from": "from a list" is the list itself, not a sender called "a".
+priv const PHRASING_LISTS: [str; 6] = ["sent to a list", "from a list", "mailing lists", "mailing list", "list mail", "a list"]
+
+/// "with an attachment", "has attachments".
+priv const PHRASING_ATTACHED: [str; 7] = [
+    "that has an attachment",
+    "with an attachment",
+    "has an attachment",
+    "with attachments",
+    "with files",
+    "has attachments",
+    "with a file",
+]
+
+/// Words that say mail is coming, or that the person gets it: "arrives", "comes in", "i get".
+priv const PHRASING_SKIPPED: [str; 22] = [
+    "comes in",
+    "come in",
+    "is received",
+    "shows up",
+    "gets here",
+    "i receive",
+    "we get",
+    "i get",
+    "it is",
+    "it's",
+    "there's",
+    "arrives",
+    "arrive",
+    "comes",
+    "lands",
+    "come",
+    "land",
+    "shows",
+    "show",
+    "gets",
+    "get",
+    "received",
+]
+
+/// What each kind of mail is called, with the words that name it. Where two name the words
+/// at one place, the longer does; of two as long, the first.
+priv const PHRASING_KINDS: [(org_Kind, str); 46] = [
+    (org_Kind.Person, "mail from a person"),
+    (org_Kind.Person, "mail from people"),
+    (org_Kind.Person, "from a person"),
+    (org_Kind.Person, "from people"),
+    (org_Kind.Person, "personal mail"),
+    (org_Kind.Delivery, "delivery update"),
+    (org_Kind.Delivery, "delivery updates"),
+    (org_Kind.Delivery, "shipping update"),
+    (org_Kind.Delivery, "shipping updates"),
+    (org_Kind.Social, "social update"),
+    (org_Kind.Social, "social updates"),
+    (org_Kind.Social, "social notification"),
+    (org_Kind.Social, "social notifications"),
+    (org_Kind.Social, "social mail"),
+    (org_Kind.Promotion, "marketing email"),
+    (org_Kind.Promotion, "marketing emails"),
+    (org_Kind.Receipt, "order confirmation"),
+    (org_Kind.Receipt, "order confirmations"),
+    (org_Kind.Delivery, "delivery"),
+    (org_Kind.Delivery, "deliveries"),
+    (org_Kind.Delivery, "package"),
+    (org_Kind.Delivery, "packages"),
+    (org_Kind.Delivery, "shipment"),
+    (org_Kind.Delivery, "shipments"),
+    (org_Kind.Receipt, "receipt"),
+    (org_Kind.Receipt, "receipts"),
+    (org_Kind.Receipt, "bill"),
+    (org_Kind.Receipt, "bills"),
+    (org_Kind.Newsletter, "newsletter"),
+    (org_Kind.Newsletter, "newsletters"),
+    (org_Kind.Newsletter, "digest"),
+    (org_Kind.Newsletter, "digests"),
+    (org_Kind.Notification, "notification"),
+    (org_Kind.Notification, "notifications"),
+    (org_Kind.Notification, "alert"),
+    (org_Kind.Notification, "alerts"),
+    (org_Kind.Promotion, "promotion"),
+    (org_Kind.Promotion, "promotions"),
+    (org_Kind.Promotion, "promo"),
+    (org_Kind.Promotion, "promos"),
+    (org_Kind.Promotion, "deal"),
+    (org_Kind.Promotion, "deals"),
+    (org_Kind.Promotion, "offer"),
+    (org_Kind.Promotion, "offers"),
+    (org_Kind.Promotion, "marketing"),
+    (org_Kind.Social, "social"),
+]
+
+/// The words that may come before a kind's own: "a receipt", "my newsletter".
+priv fn phrasing_determiner(low: str) -> bool {
+    low == "a" || low == "an" || low == "any" || low == "my" || low == "the" || low == "new"
+}
+
+/// The words a value stops at, an arrival among them ("from Stripe arrive").
+priv fn phrasing_stop(low: str) -> bool {
+    match low {
+        "and" | "or" | "with" | "about" | "to" | "that" | "which" | "who" | "is" | "has" | "mentioning" | "containing"
+            | "saying" | "in" | "on" | "arrive" | "arrives" | "come" | "comes" | "land" | "lands" | "show" | "shows"
+            | "get" | "gets" | "received" => true,
+        _ => false,
+    }
+}
+
+/// Words that say nothing about which mail a rule is for.
+priv fn phrasing_filler(low: str) -> bool {
+    match low {
+        "mail" | "email" | "emails" | "message" | "messages" | "anything" | "something" | "everything" | "any" | "a"
+            | "an" | "the" | "new" | "it" | "one" | "and" | "that" | "which" | "is" => true,
+        _ => false,
+    }
+}
+
+/// How many words the phrase `want` (its words parted by single spaces) takes at word `at`:
+/// 0 when the words there are not it, whatever their case and the punctuation around them.
+priv fn phrasing_starts(ws: phrasing_Words, at: u64, want: str) -> u64 {
+    if at >= ws.low.len() { return 0 }
+    let first: str = ws.low[at]
+    if first.len() == 0 || first.byte(0) != want.byte(0) { return 0 }
+    let used: u64 = 0
+    let a: u64 = 0
+    while a < want.len() {
+        let b: u64 = std.text.find_byte_in(want, a, want.len(), ' ')
+        if at + used >= ws.low.len() { return 0 }
+        let have: str = ws.low[at + used]
+        if have.len() != b - a || !std.text.matches_at(want, a, have) { return 0 }
+        used += 1
+        a = b + 1
+    }
+    used
+}
+
+/// The first of these phrases at word `at`, as how many words it takes; 0 when none is there.
+priv fn phrasing_said_at(ws: phrasing_Words, at: u64, table: [str]) -> u64 {
+    for want in table {
+        let used: u64 = phrasing_starts(ws, at, want)
+        if used > 0 { return used }
+    }
+    0
+}
+
+/// Where the phrase `want` is, at or after word `from`.
+priv fn phrasing_find(ws: phrasing_Words, from: u64, want: str) -> Option<u64> {
+    let at: u64 = from
+    while at < ws.low.len() {
+        if phrasing_starts(ws, at, want) > 0 { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+/// One past the last word the phrase `want` starts at; 0 when it is nowhere among the words.
+priv fn phrasing_last_end(ws: phrasing_Words, want: str) -> u64 {
+    let at: u64 = ws.low.len()
+    while at > 0 {
+        if phrasing_starts(ws, at - 1, want) > 0 { return at }
+        at -= 1
+    }
+    0
+}
+
+/// The kind of mail named at word `at`; `used` is how many words it takes, a determiner
+/// before it included.
+priv fn phrasing_kind_at(ws: phrasing_Words, at: u64, mut used: u64) -> Option<org_Kind> {
+    if at >= ws.low.len() { return .None }
+    let lead: u64 = if phrasing_determiner(ws.low[at]) { 1 } else { 0 }
+    let best: u64 = 0
+    let kind: org_Kind = .Person
+    for entry in PHRASING_KINDS {
+        let took: u64 = phrasing_starts(ws, at + lead, entry.1)
+        if took > 0 && took + lead > best {
+            best = took + lead
+            kind = entry.0
+        }
+    }
+    if best == 0 { return .None }
+    used = best
+    .Some(kind)
+}
+
+/// A value after a cue like "contains", from word `from`: a quoted phrase, else the words up
+/// to a stop word. `used` is how many words it took.
+priv fn phrasing_value_to_stop(ws: phrasing_Words, from: u64, mut used: u64) -> str {
+    let n: u64 = ws.raw.len()
+    used = 0
+    if from >= n { return "" }
+    if ws.raw[from].starts_with("\"") {
+        used = phrasing_quote_end(ws.raw, from, n)
+        return phrasing_value_rest(ws.raw, from, from + used)
+    }
+    let end: u64 = from
+    while end < n && !phrasing_stop(ws.low[end]) {
+        end += 1
+    }
+    used = end - from
+    phrasing_clean(phrasing_join(ws.raw, from, end))
+}
+
+/// "from X": who it is from, a quoted name, an address or one to three words.
+priv fn phrasing_from_at(ws: phrasing_Words, at: u64, mut used: u64) -> Option<org_Cond> {
+    let n: u64 = ws.raw.len()
+    if at >= n || ws.low[at] != "from" { return .None }
+    let rest: u64 = at + 1
+    if rest >= n { return .None }
+    let word: str = ws.raw[rest]
+    let took: u64 = 1
+    let value: str = ""
+    if word.starts_with("\"") {
+        took = phrasing_quote_end(ws.raw, rest, n)
+        value = phrasing_value_rest(ws.raw, rest, rest + took)
+    } else if word.contains("@") || word.contains(".") {
+        value = phrasing_clean(word)
+    } else {
+        let end: u64 = rest
+        while end < n && end < rest + 3 && !phrasing_stop(ws.low[end]) {
+            end += 1
+        }
+        took = end - rest
+        value = phrasing_clean(phrasing_join(ws.raw, rest, end))
+    }
+    if value.len() == 0 { return .None }
+    used = 1 + took
+    .Some(.From(value))
+}
+
+/// "to X", "sent to X", "addressed to X": an address it came to, and only an address.
+priv fn phrasing_to_at(ws: phrasing_Words, at: u64, mut used: u64) -> Option<org_Cond> {
+    let n: u64 = ws.raw.len()
+    if at >= n { return .None }
+    let cue: u64 = at
+    if (ws.low[cue] == "sent" || ws.low[cue] == "addressed") && cue + 1 < n && ws.low[cue + 1] == "to" { cue += 1 }
+    if ws.low[cue] != "to" || cue + 1 >= n { return .None }
+    let value: str = phrasing_clean(ws.raw[cue + 1])
+    if !value.contains("@") { return .None }
+    used = cue + 2 - at
+    .Some(.To(value))
+}
+
+/// "the subject contains X", "body: X", "titled X", "with X in the subject". `subject_end`
+/// is `phrasing_last_end` of "in the subject": a "with" past it has nothing to look for, so
+/// a sentence full of them is still read in one pass.
+priv fn phrasing_text_field_at(ws: phrasing_Words, at: u64, subject_end: u64, mut used: u64) -> Option<org_Cond> {
+    let n: u64 = ws.raw.len()
+    if at >= n { return .None }
+    let cue: str = ws.low[at]
+    let after: u64 = at + 1
+    if cue == "subject" || cue == "body" {
+        if !ws.raw[at].ends_with(":") {
+            if after >= n { return .None }
+            let next: str = ws.low[after]
+            let joins: bool = ws.raw[after].starts_with(":") || next == "contains" || next == "has" || next == "includes"
+                || next == "says" || next == "mentions" || next == "is"
+            if !joins { return .None }
+            after += 1
+        }
+    } else if cue == "with" {
+        if after >= subject_end { return .None }
+        let .Some(end) = phrasing_find(ws, after, "in the subject") else { return .None }
+        let value: str = phrasing_value_rest(ws.raw, after, end)
+        if value.len() == 0 { return .None }
+        used = end + 3 - at
+        return .Some(.Subject(value))
+    } else if cue != "titled" {
+        return .None
+    }
+    let took: u64 = 0
+    let value: str = phrasing_value_to_stop(ws, after, mut took)
+    if value.len() == 0 { return .None }
+    used = after - at + took
+    if cue == "body" { return .Some(.Body(value)) }
+    .Some(.Subject(value))
+}
+
+/// "mentions X", "contains X", "about X": the words it says.
+priv fn phrasing_words_at(ws: phrasing_Words, at: u64, mut used: u64) -> Option<org_Cond> {
+    if at >= ws.raw.len() { return .None }
+    let cue: str = ws.low[at]
+    let says: bool = cue == "mentions" || cue == "mentioning" || cue == "contains" || cue == "containing" || cue == "says"
+        || cue == "saying" || cue == "about"
+    if !says { return .None }
+    let took: u64 = 0
+    let value: str = phrasing_value_to_stop(ws, at + 1, mut took)
+    if value.len() == 0 { return .None }
+    used = 1 + took
+    .Some(.Words(value))
+}
+
+/// What condition starts at word `at`; `used` is how many words it takes.
+priv fn phrasing_condition_at(ws: phrasing_Words, at: u64, subject_end: u64, mut used: u64) -> Option<org_Cond> {
+    used = phrasing_said_at(ws, at, PHRASING_COLD)
+    if used > 0 { return .Some(.Outreach) }
+    used = phrasing_said_at(ws, at, PHRASING_LISTS)
+    if used > 0 { return .Some(.List) }
+    if phrasing_kind_at(ws, at, mut used) is .Some(kind) { return .Some(.Kind(kind)) }
+    if at < ws.low.len() && (ws.low[at] == "invoice" || ws.low[at] == "invoices") {
+        used = 1
+        return .Some(.Words("invoice"))
+    }
+    let from: Option<org_Cond> = phrasing_from_at(ws, at, mut used)
+    if !(from is .None) { return from }
+    let to: Option<org_Cond> = phrasing_to_at(ws, at, mut used)
+    if !(to is .None) { return to }
+    let field: Option<org_Cond> = phrasing_text_field_at(ws, at, subject_end, mut used)
+    if !(field is .None) { return field }
+    let words: Option<org_Cond> = phrasing_words_at(ws, at, mut used)
+    if !(words is .None) { return words }
+    used = phrasing_said_at(ws, at, PHRASING_ATTACHED)
+    if used > 0 { return .Some(.Attachment) }
+    .None
+}
+
+priv fn phrasing_has_cond(found: Vec<org_Cond>, cond: org_Cond) -> bool {
+    for have in found {
+        if have == cond { return true }
+    }
+    false
+}
+
+/// What a when-part says, in the order it says it, each condition once. A run of words not
+/// understood is added to `unread` as one phrase, as typed; words that only say mail is
+/// coming ("arrives", "i get") or name no mail ("anything", "the") are passed over.
+pub fn phrasing_conditions(when: str, mut unread: Vec<str>) -> Vec<org_Cond> {
+    let ws: phrasing_Words = phrasing_words(when)
+    let n: u64 = ws.raw.len()
+    let subject_end: u64 = phrasing_last_end(ws, "in the subject")
+    let found: Vec<org_Cond> = []
+    let gap: bool = false
+    let gap_from: u64 = 0
+    let at: u64 = 0
+    while at < n {
+        let used: u64 = 0
+        let cond: Option<org_Cond> = phrasing_condition_at(ws, at, subject_end, mut used)
+        match move cond {
+            .Some(c) => {
+                if !phrasing_has_cond(found, c) { found.push(c) }
+            },
+            .None => {
+                used = phrasing_said_at(ws, at, PHRASING_SKIPPED)
+                if used == 0 && phrasing_filler(ws.low[at]) { used = 1 }
+            },
+        }
+        if used == 0 {
+            if !gap {
+                gap = true
+                gap_from = at
+            }
+            at += 1
+        } else {
+            if gap {
+                unread.push(phrasing_join(ws.raw, gap_from, at))
+                gap = false
+            }
+            at += used
+        }
+    }
+    if gap { unread.push(phrasing_join(ws.raw, gap_from, n)) }
+    found
+}

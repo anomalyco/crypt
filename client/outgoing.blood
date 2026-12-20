@@ -1,0 +1,1189 @@
+/// Scheduled mail and the outbox: the feature's shared types, the control of it, and the seams
+/// the client calls. Lead-owned. The other outgoing files add functions over these types and
+/// never add fields, variants or second definitions:
+///   outgoing_wire.blood  the service's shapes (commands out, answers in), the list's own
+///                        algorithms and what to read again                          `out_*`
+///   outgoing_time.blood  the local zone, the times offered, a typed time, a time in words
+///                                                                          `zone_*` `when_*`
+///   outgoing_menu.blood  the command menu as the outbox, and every sentence it says `outbox_*`
+/// Nothing here sends by itself: a change is asked of the service once, only because the person
+/// chose it, and what is said afterwards is what the service answered.
+namespace crypt
+
+/// The service holds a message this long before it goes; Send later and Reschedule take a time
+/// further ahead than this (docs/api.md, SendLater).
+pub const OUT_HOLD_MS: i64 = 10000
+/// "Send now" on a scheduled message: this far ahead, so it leaves through the ordinary hold.
+/// A second over the service's floor, for the time the request takes to reach it.
+pub const OUT_SOON_MS: i64 = OUT_HOLD_MS + 1000
+/// The least and the most a chosen time may be ahead.
+pub const OUT_SOONEST_MS: i64 = 60000
+pub const OUT_FARTHEST_MS: i64 = 157680000000
+/// While the outbox is on screen it is read again this often, and one message at most this often.
+pub const OUT_REFRESH_MS: u64 = 15000
+pub const OUT_REREAD_MS: u64 = 5000
+/// A refused message stays listed this long after it was due.
+pub const OUT_REFUSED_MS: i64 = 604800000
+/// After a hold ends, the hold's notice still follows the message this long (its "Sent").
+pub const OUT_FOLLOW_MS: u64 = 60000
+/// The most messages the outbox keeps.
+pub const OUT_CAP: u64 = 256
+
+/// A submission's state as the service names it (`Outgoing.state`).
+@derive(Copy, Eq)
+pub enum OutState {
+    /// "held": in its undo hold, or past it and not handed over yet.
+    Held
+    /// "scheduled": it waits for its time.
+    Scheduled
+    /// "submitting": being handed to the server now.
+    Submitting
+    /// "uncertain": handed over and the answer lost; the service is looking in Sent.
+    Uncertain
+    /// "unconfirmed": it may have gone and Sent has no match. The one state RetrySend takes.
+    Unconfirmed
+    /// "rejected": the server refused it (`OutItem.refused`); its words are a draft again.
+    Rejected
+    /// "accepted" or "canceled": nothing is left to do, and the outbox does not list it.
+    Gone
+    /// A state this client does not know ("relayed", or one added since): listed, never acted on.
+    Other
+}
+
+/// Why a message has not gone yet (`Outgoing.waiting.reason`).
+@derive(Copy, Eq)
+pub enum OutWhy {
+    /// The service gave no reason.
+    Unsaid
+    /// "held": its hold, or it goes on the service's next turn.
+    Hold
+    /// "scheduled".
+    Scheduled
+    /// "checking": the service is looking in Sent for it.
+    Checking
+    /// "offline".
+    Offline
+    /// "signIn", and the keychain's two ("keychainWouldAsk", "keychainBusy").
+    SignIn
+    /// "serverRefusing".
+    Refusing
+    /// "rateLimited".
+    RateLimited
+    /// "unavailable".
+    Unavailable
+    /// "storage".
+    Storage
+    /// "manual": nothing sends it by itself; only the person's "Try sending now" does.
+    Manual
+    /// "other", or a reason this client does not know.
+    Other
+}
+
+/// Why the server refused a message (`Outgoing.failure`, the service's `SendFailure`).
+@derive(Copy, Eq)
+pub enum OutFail {
+    /// It was not refused.
+    Nothing
+    /// "RecipientRefused".
+    Recipient
+    /// "MessageTooLarge".
+    TooLarge
+    /// "SignInNeeded".
+    SignIn
+    /// "SenderNotAllowed".
+    Sender
+    /// `{"RateLimited":{"retry_after":n}}`: `OutItem.refused_secs`.
+    RateLimited
+    /// `{"ServerSaidNo":{"code":n,"text":"…"}}`: `OutItem.refused_text`.
+    ServerSaidNo
+    /// `{"SentElsewhere":{…}}`: already sent from another device; nothing was sent from here.
+    SentElsewhere
+    /// `{"MaybeSentElsewhere":{…}}`: a sent message looks like it; nothing was sent from here.
+    MaybeSent
+    /// "SubmissionDisabled".
+    Disabled
+    /// A failure this client does not know.
+    Other
+}
+
+/// One message in the outbox, as the service last answered it (`Outgoing` in docs/api.md), and
+/// what this client has asked of it since.
+@derive(Clone)
+pub struct OutItem {
+    /// The service's submission id: what every outbox command names.
+    id: i64 = 0
+    account: str = ""
+    state: OutState = OutState.Other
+    /// `state` as the service wrote it ("accepted" and "canceled" are both `Gone`).
+    state_name: str = ""
+    /// When it is due (the hold's end, or its time), the time it was scheduled for and the time
+    /// it was released at, in UTC milliseconds; 0 where the service gave none.
+    due_ms: i64 = 0
+    scheduled_ms: i64 = 0
+    released_ms: i64 = 0
+    why: OutWhy = OutWhy.Unsaid
+    /// When the service tries again by itself; 0 when it gave no time.
+    next_try_ms: i64 = 0
+    /// Bytes handed over, of the whole, while a large message goes up; both 0 otherwise.
+    sent_bytes: u64 = 0
+    total_bytes: u64 = 0
+    /// Why the server refused it (state `Rejected`).
+    refused: OutFail = OutFail.Nothing
+    /// The server's own words for `ServerSaidNo`: one line, no control characters, 160 bytes at most.
+    refused_text: str = ""
+    /// Seconds the server asked to wait (`RateLimited`); 0 when it gave none.
+    refused_secs: u64 = 0
+    /// The frozen draft: its id (what UndoSend gives back), who it is from and to, what it says.
+    draft: str = ""
+    sender: str = ""
+    /// To then Cc as one display line ("Ana Kim, ben@example.test").
+    to: str = ""
+    subject: str = ""
+    /// The body's start on one line, 120 bytes at most.
+    preview: str = ""
+    reply: bool = false
+    /// One the service wrote itself (an unsubscribe request, a delivery test): never listed.
+    /// A delivery test is listed only where `cd_admit` lets it in (check_delivery.blood).
+    generated: bool = false
+    /// The account a delivery test must reach (the wire's `check_to`); "" for any other
+    /// message. `confirmed`: the store once found every part of that test proven.
+    check_to: str = ""
+    confirmed: bool = false
+    /// A change of ours for it is asked and not answered: no second one is taken until it is.
+    busy: bool = false
+    /// When (clock ms) it was last read from the service, and last asked to be.
+    read_ms: u64 = 0
+    asked_ms: u64 = 0
+}
+
+/// What a message is doing now, from its state and the clock: the one reading both the menu and
+/// the control go by (`og_phase`).
+@derive(Copy, Eq)
+pub enum OutPhase {
+    /// Scheduled, its time further ahead than a hold.
+    Scheduled
+    /// In its hold: it goes when `due_ms` comes, and can be taken back until then.
+    Hold
+    /// Past its time and not handed over: it waits (`OutItem.why` says for what).
+    Waiting
+    /// Being handed to the server.
+    Sending
+    /// The service is finding out whether it went.
+    Checking
+    /// It may have gone: only the person can decide to send it again.
+    Unsure
+    /// The server refused it.
+    Refused
+    /// Sent or canceled: not the outbox's anymore.
+    Gone
+    /// A state this client does not know.
+    Other
+}
+
+/// What the person can do with a message (`og_may` says whether, for one message, now).
+@derive(Copy, Eq)
+pub enum OutDo {
+    /// UndoSend, and the draft opens to be changed.
+    Edit
+    /// UndoSend, and the draft stays in Drafts.
+    Cancel
+    /// Reschedule to a hold's length from now.
+    SendNow
+    /// Reschedule to a chosen time.
+    Move
+    /// DriveOutgoing: try a waiting message now.
+    Drive
+    /// RetrySend: send again one that may or may not have gone.
+    Retry
+    /// A resemblance-only refusal, with the original draft still editable.
+    Anyway
+    /// GetDraft: a refused message's words, to fix and send again.
+    OpenDraft
+}
+
+/// One request of the service about the outbox (`ReqKind.Out`). The command's JSON is written
+/// when it is sent (`out_command`).
+@derive(Clone)
+pub enum OutAsk {
+    /// `{"ListOutgoing":"<account>"}`, answered `{"OutgoingList":[…]}`.
+    List { account: str }
+    /// `{"Outgoing":<op>}`, answered `{"Submission":{…}}`.
+    Read { op: i64 }
+    /// `{"SendLater":{"id":…,"revision":…,"at_ms":…}}` for the open draft, answered `Submission`.
+    Later { at_ms: i64 }
+    /// `{"Reschedule":{"op":…,"at_ms":…}}`, answered `Submission`. `soon`: Send now, whose time
+    /// is `OUT_SOON_MS` from the clock when the command is written; `at_ms` is then not used.
+    Move { op: i64, at_ms: i64, soon: bool }
+    /// `{"UndoSend":<op>}`, answered `{"Draft":{…}}`. `edit`: the draft opens in the composer.
+    Undo { op: i64, edit: bool }
+    /// `{"DriveOutgoing":<op>}`, answered `Submission`.
+    Drive { op: i64 }
+    /// RetrySend for an unconfirmed delivery, SendAnyway for resemblance only.
+    Retry { op: i64, anyway: bool }
+}
+
+/// The submission an ask names; 0 for the two that name none.
+pub fn OutAsk.op(a: OutAsk) -> i64 {
+    match a {
+        .Read { op } => op
+        .Move { op, .. } => op
+        .Undo { op, .. } => op
+        .Drive { op } => op
+        .Retry { op, .. } => op
+        _ => 0
+    }
+}
+
+/// Every workflow of the feature (`Act.Out`). The command menu's rows send these, and a headless
+/// driver sends the same ones: `ui.slab.dispatch(mut w, mut s, Act.Out { act: OutAct.Open })`.
+@derive(Copy, Eq)
+pub enum OutAct {
+    /// The command menu as the outbox, read again from the service.
+    Open
+    /// One message's menu.
+    Pick { id: i64 }
+    /// Backspace in the menu's empty field: one menu back.
+    Back
+    /// Take a message back and open it to change it; `Cancel` leaves it in Drafts.
+    Edit { id: i64 }
+    Cancel { id: i64 }
+    /// A scheduled message goes now, through the ordinary hold.
+    SendNow { id: i64 }
+    /// The menu as the times a scheduled message can move to, and the move itself.
+    MoveOpen { id: i64 }
+    MoveTo { id: i64, at_ms: i64 }
+    /// Try a waiting message now.
+    Drive { id: i64 }
+    Release { id: i64, due: i64, confirm: bool }
+    /// A message that may have gone: ask whether to send it again, and (asked) send it again.
+    RetryAsk { id: i64 }
+    Retry { id: i64 }
+    Anyway { id: i64, confirm: bool }
+    /// A refused message's draft, opened to fix.
+    OpenDraft { id: i64 }
+    /// The menu as the times the open draft can be sent at, and the choice of one.
+    LaterOpen
+    LaterAt { at_ms: i64 }
+    /// A delivery test's own two (check_delivery.blood): ask what the store can prove of its
+    /// delivery, and take a held one back so that nothing is sent or kept.
+    CheckTest { id: i64 }
+    CancelTest { id: i64 }
+}
+
+/// From `from_ms` on (UTC milliseconds) the local clock runs `offset_s` seconds east of UTC.
+@derive(Copy)
+pub struct ZoneStep {
+    from_ms: i64 = 0
+    offset_s: i64 = 0
+}
+
+/// One time the menu offers: its words ("Tomorrow morning") and the instant, UTC milliseconds.
+@derive(Clone)
+pub struct WhenChoice {
+    label: str = ""
+    at_ms: i64 = 0
+}
+
+/// Why the service refused an ask, read from its fault (`out_refusal`).
+@derive(Copy, Eq)
+pub enum OutFault {
+    /// "Stale": the draft's revision or the message's state is not what was named.
+    Stale
+    /// "Invalid": no such message, a time too soon, or a retry the service does not offer.
+    Invalid
+    /// "Offline": the mail server cannot be reached now.
+    Offline
+    /// "Full" or "Busy": the service is at work on something else.
+    Busy
+    /// "Closed": the service stopped, or the connection to it was lost.
+    Closed
+    /// "AuthRequired" or "Credentials".
+    SignIn
+    /// "ReadOnly".
+    ReadOnly
+    /// "Storage".
+    Storage
+    /// `{"RateLimited":n}`: `OutRefusal.wait_s`.
+    RateLimited
+    /// `{"Provider":{…}}`: `OutRefusal.reason` is its reason ("noRecipients", "invalidRecipient",
+    /// "noSender", "cancelTooLate", …).
+    Provider
+    /// An answer that was no fault this client knows, or a success it could not read.
+    Unread
+}
+
+pub struct OutRefusal {
+    kind: OutFault = OutFault.Unread
+    reason: str = ""
+    wait_s: u64 = 0
+}
+
+/// A change the service announced by itself (the `outgoing` frame's `change`).
+pub struct OutChange {
+    id: i64 = 0
+    account: str = ""
+    state: OutState = OutState.Other
+    state_name: str = ""
+    sent_bytes: u64 = 0
+    total_bytes: u64 = 0
+}
+
+/// One account's last reading of its outbox.
+@derive(Clone)
+pub struct OutListed {
+    account: str = ""
+    /// When (clock ms) it was last asked and last answered; 0 before.
+    asked_ms: u64 = 0
+    at_ms: u64 = 0
+    /// The last asking was refused.
+    failed: bool = false
+}
+
+/// What the outbox counts for the command menu's own row.
+@derive(Copy)
+pub struct OutCounts {
+    /// Scheduled or in a hold.
+    going: u64 = 0
+    /// Waiting, being sent or being checked.
+    waiting: u64 = 0
+    /// Refused, or not known to have gone: the person has something to decide.
+    trouble: u64 = 0
+}
+
+/// The feature's part of the model (`Shell.out`).
+pub struct Outgoing {
+    online_send: Vec<str> = []
+    release_due: i64 = 0
+    anyway: bool = false
+    /// What the outbox lists, in no order of its own: `out_order` gives the order shown.
+    items: Vec<OutItem> = []
+    listed: Vec<OutListed> = []
+    /// A reading is asked and none of this opening has answered yet.
+    loading: bool = false
+    /// Why an account's outbox could not be read, in words; "" once every account's could.
+    fault: str = ""
+    /// The message whose menu is up (`OutboxItem`, `OutboxSure`) or whose time is being chosen
+    /// (`OutboxWhen`); 0 in `OutboxWhen` is the open draft: Send later.
+    pick: i64 = 0
+    /// Send later asked while the draft still had to be saved: the time, and the draft it was
+    /// asked of ("" until it has an id). 0: nothing is waiting.
+    later_ms: i64 = 0
+    later_id: str = ""
+    /// A draft whose Send later the service refused as stale, or answered unreadably ("" when
+    /// none): the outbox is read to see whether the message is already there, and the next
+    /// Send later the person chooses saves what is written first.
+    stale_id: str = ""
+    /// The message whose notice offers Undo, and when (clock ms) that offer ends; 0 when none.
+    undo_id: i64 = 0
+    undo_until_ms: u64 = 0
+    /// The local zone's changes ahead, when the host gave them (`outgoing_zone`); empty reads
+    /// every time at `Clock.offset_s`.
+    zone: Vec<ZoneStep> = []
+    /// What was last painted: the second, and every message's phase folded into one number.
+    painted_s: u64 = 0
+    painted: u64 = 0
+    /// True while the rows are rebuilt for a change of the model, not for the person's typing:
+    /// the cursor then stays on its message (`og_show` sets it around the rebuild).
+    follow: bool = false
+}
+
+/// Whether a mode of the command menu is one of the outbox's four, or a step of a delivery
+/// test, which queues into it and is drawn as its menus are (check_delivery.blood).
+pub fn og_owns(mode: PaletteMode) -> bool {
+    mode == PaletteMode.Outbox || mode == PaletteMode.OutboxItem || mode == PaletteMode.OutboxWhen
+        || mode == PaletteMode.OutboxSure || mode == PaletteMode.OutboxRelease || cd_owns(mode)
+}
+
+/// The outbox act a row of the menu runs, if it runs one.
+pub fn og_row_act(item: PaletteItem) -> Option<OutAct> {
+    if item.act is .Out { act } { return .Some(act) }
+    .None
+}
+
+/// Where message `id` stands in the list, if it is there.
+pub fn Outgoing.at(o: Outgoing, id: i64) -> Option<u64> {
+    if id != 0 {
+        for i in 0..o.items.len() {
+            if o.items[i].id == id { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// What a message is doing at `now_ms` (the clock, Unix milliseconds).
+pub fn og_phase(it: OutItem, now_ms: u64) -> OutPhase {
+    let now = txt_clamp_now_ms(now_ms)
+    match it.state {
+        .Scheduled => {
+            if it.due_ms > now + OUT_SOON_MS + 1000 { OutPhase.Scheduled }
+            else if it.due_ms > now { OutPhase.Hold }
+            else { OutPhase.Waiting }
+        }
+        .Held => if it.due_ms > now { OutPhase.Hold } else { OutPhase.Waiting }
+        .Submitting => OutPhase.Sending
+        .Uncertain => OutPhase.Checking
+        .Unconfirmed => OutPhase.Unsure
+        .Rejected => OutPhase.Refused
+        .Gone => OutPhase.Gone
+        .Other => OutPhase.Other
+    }
+}
+
+/// Whether `what` can be asked of a message now. The menu offers only what this allows, and
+/// the control asks again before it sends anything: a row drawn a moment ago proves nothing.
+pub fn og_may(it: OutItem, now_ms: u64, what: OutDo) -> bool {
+    if it.busy { return false }
+    let phase = og_phase(it, now_ms)
+    match what {
+        .Edit | .Cancel => it.state == OutState.Held || it.state == OutState.Scheduled
+        .SendNow => phase == OutPhase.Scheduled
+        .Move => it.state == OutState.Scheduled
+        .Drive => phase == OutPhase.Waiting && it.why != OutWhy.Checking
+        .Retry => it.state == OutState.Unconfirmed
+        .Anyway => it.state == OutState.Rejected && it.refused == OutFail.MaybeSent && it.draft != ""
+        .OpenDraft => it.state == OutState.Rejected && it.draft.len() > 0 && it.refused != OutFail.SentElsewhere
+    }
+}
+
+/// The host's word on the local zone, soonest first or in any order: from each step's
+/// `from_ms` the clock runs its `offset_s` east of UTC (`zone_probe` reads them from the
+/// system). With none given every time is read at `Clock.offset_s`, the service's offset now.
+pub fn outgoing_zone(mut s: Shell, steps: Vec<ZoneStep>) {
+    let kept: Vec<ZoneStep> = []
+    for st in steps {
+        if st.offset_s < -86400 || st.offset_s > 86400 || kept.len() >= 64 { continue }
+        kept.push(st)
+        let at = kept.len() - 1
+        while at > 0 && kept[at - 1].from_ms > kept[at].from_ms {
+            kept.swap(at, at - 1)
+            at -= 1
+        }
+    }
+    s.out.zone = move kept
+    og_show(mut s)
+}
+
+fn og_same(a: OutAsk, b: OutAsk) -> bool {
+    match a {
+        .List { account } => {
+            if b is .List { account: other } { return account == other }
+            false
+        }
+        .Read { op } => {
+            if b is .Read { op: other } { return op == other }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Notes an ask on what it is about: an account's reading, a message's reading, or (a change)
+/// the message as busy until it is answered.
+fn Outgoing.asked(mut o: Outgoing, ask: OutAsk, now_ms: u64) {
+    if ask is .List { account } {
+        for i in 0..o.listed.len() {
+            if o.listed[i].account == account {
+                o.listed[i].asked_ms = now_ms
+                return
+            }
+        }
+        o.listed.push(OutListed { account: account.clone(), asked_ms: now_ms })
+        return
+    }
+    let .Some(i) = o.at(ask.op()) else { return }
+    o.items[i].asked_ms = now_ms
+    if !(ask is .Read { .. }) { o.items[i].busy = true }
+}
+
+fn Outgoing.settle(mut o: Outgoing, op: i64) {
+    if o.at(op) is .Some(i) { o.items[i].busy = false }
+}
+
+/// Queues one ask. A reading already waiting is not asked twice, and may be asked once more
+/// when the service is full; a change is asked exactly once (`wire_failed` asks again only
+/// below two tries), so nothing is ever sent, moved or taken back a second time by itself.
+pub fn og_ask(mut s: Shell, ask: OutAsk) {
+    let reading = ask is .List { .. } || ask is .Read { .. }
+    if reading {
+        for q in s.net.queue {
+            if q.kind is .Out { ask: waiting } && og_same(ask, waiting) { return }
+        }
+    }
+    let now = s.clock.now_ms
+    s.out.asked(ask, now)
+    let tries: u8 = if reading { 1 } else { 2 }
+    s.net.queue.push(Req { kind: ReqKind.Out { ask: ask.clone() }, epoch: 0, tries })
+}
+
+/// Whether a reading of an account is still waiting its turn.
+fn og_listing(s: Shell) -> bool {
+    for q in s.net.queue {
+        if q.kind is .Out { ask } && ask is .List { .. } { return true }
+    }
+    false
+}
+
+/// Whether some account's last reading was refused: the fault's words stay up until none was.
+fn og_unread(s: Shell) -> bool {
+    for l in s.out.listed {
+        if l.failed { return true }
+    }
+    false
+}
+
+fn og_list_flying(s: Shell) -> bool {
+    if s.net.flying is .Some(r) {
+        if r.kind is .Out { ask } && ask is .List { .. } { return true }
+    }
+    false
+}
+
+/// The menu's rows follow the model while one of the outbox's menus is on screen.
+fn og_show(mut s: Shell) {
+    if s.palette.open && og_owns(s.palette.mode) {
+        s.out.follow = true
+        palette_refresh(mut s)
+        s.out.follow = false
+    }
+}
+
+fn og_composer_free(s: Shell) -> bool {
+    !s.draft.open && !s.draft.busy && !s.draft.saving && !s.draft.sending
+}
+
+/// A message in its hold: the notice the ordinary Send gives, with the same Undo. Over a
+/// message being written the Undo is left out, since its answer would open in that place.
+fn og_held(mut s: Shell, it: OutItem) {
+    let words = if s.manual_delivery(it.account) { "Queued for the next transfer" } else { "Sending…" }
+    if !og_composer_free(s) {
+        s.say(words, .Quiet, "Outbox", .Outbox, 5000)
+        return
+    }
+    let now = txt_clamp_now_ms(s.clock.now_ms)
+    let left: u64 = if it.due_ms > now { (it.due_ms - now).to_u64() } else { 0 }
+    let due_u: u64 = if it.due_ms > 0 { it.due_ms.to_u64() } else { 0 }
+    if !s.manual_delivery(it.account) && left > 0 {
+        te_hold_start(mut s, it.id, due_u)
+        words = te_sends_in(left)
+    } else {
+        te_hold_clear(mut s)
+    }
+    og_offer_undo(mut s, it.id, it.draft, left + OUT_FOLLOW_MS)
+    s.say(words, .Quiet, "Undo", .UndoSend, std.num.min<u64>(15000, std.num.max<u64>(3000, left)))
+}
+
+/// Arms the notice's Undo (and Z) for message `id`, as the ordinary Send does for its hold,
+/// for `for_ms` from now: `og_tick` disarms it then, so Z is the mailbox's undo again and
+/// never takes back a message scheduled long ago.
+fn og_offer_undo(mut s: Shell, id: i64, draft: str, for_ms: u64) {
+    s.net.held_send = id
+    s.net.held_draft = draft.clone()
+    s.net.held_ticket = s.next_ticket
+    s.next_ticket += 1
+    s.out.undo_id = id
+    s.out.undo_until_ms = s.clock.now_ms + for_ms
+}
+
+/// A time in words for the middle of a sentence: "today at 5:00 PM", "tomorrow at 8:00 AM";
+/// a date as it is.
+pub fn og_mid(words: str) -> str {
+    if words.starts_with("Today ") { return "today ${words[6..words.len()]}" }
+    if words.starts_with("Tomorrow ") { return "tomorrow ${words[9..words.len()]}" }
+    words.clone()
+}
+
+/// What the service answered about a message, said in the notice: its state as it is now,
+/// never what was hoped for. `moved`: the answer is to a Reschedule.
+fn og_told(mut s: Shell, it: OutItem, moved: bool) {
+    // A delivery test that went says what proves its delivery next (check_delivery.blood).
+    if cd_told(mut s, it) { return }
+    let now = s.clock.now_ms
+    let phase = og_phase(it, now)
+    if phase == OutPhase.Scheduled {
+        let when = og_mid(when_words(it.due_ms, s.clock, s.out.zone))
+        if s.manual_delivery(it.account) {
+            let words = "Queued for transfer after ${when}"
+            if !moved && og_composer_free(s) {
+                og_offer_undo(mut s, it.id, it.draft, 8000)
+                s.say(words, .Quiet, "Undo", .UndoSend, 8000)
+            } else {
+                s.say(words, .Quiet, "Outbox", .Outbox, 6000)
+            }
+        } else if moved {
+            s.say("Rescheduled for ${when}", .Quiet, "Outbox", .Outbox, 6000)
+        } else if og_composer_free(s) {
+            og_offer_undo(mut s, it.id, it.draft, 8000)
+            s.say("Scheduled for ${when}", .Quiet, "Undo", .UndoSend, 8000)
+        } else {
+            s.say("Scheduled for ${when}", .Quiet, "Outbox", .Outbox, 8000)
+        }
+    } else if phase == OutPhase.Hold {
+        og_held(mut s, it)
+    } else if phase == OutPhase.Gone {
+        if it.state_name == "accepted" { s.say("Sent", .Quiet, "", .Nothing, 3500) }
+        else { s.say("It won't be sent.", .Quiet, "", .Nothing, 5000) }
+    } else {
+        // The notice is one short line: the standing in the few words its row has.
+        let words = om_status(s, it, true)
+        let mood = outbox_tone(it, now)
+        s.say(words, mood, "Outbox", .Outbox, 8000)
+    }
+}
+
+/// A message taken back (UndoSend answered with its draft). Asked to edit, it opens where a
+/// message is written, unless one is being written there by now: then, as for Cancel, it
+/// stays in Drafts and the notice says so.
+fn og_taken(mut s: Shell, op: i64, edit: bool, data: std.json.Value) -> bool {
+    s.out.forget(op)
+    if s.net.held_send == op {
+        s.net.held_send = 0
+        s.net.held_draft = ""
+        if s.notice.does == NoticeDo.UndoSend { s.notice.on = false }
+    }
+    let draft = word(data, "id")
+    if draft == "" {
+        s.say("It won't be sent.", .Quiet, "", .Nothing, 5000)
+        return true
+    }
+    if !og_composer_free(s) {
+        s.say("It won't be sent. It's in Drafts.", .Quiet, "", .Nothing, 6000)
+        return true
+    }
+    if edit {
+        s.draft = Draft { open: true, touched: true }
+        return wire_adopt(mut s, data)
+    }
+    s.draft.last_id = move draft
+    s.say("It won't be sent. It's in Drafts.", .Quiet, "Reopen", .Reopen, 6000)
+    true
+}
+
+/// The answer to an ask (`wire_answer`). False when it is not the answer the ask has: the
+/// request then fails as one the service refused, and nothing is claimed.
+pub fn og_answer(mut s: Shell, ask: OutAsk, tag: str, data: std.json.Value) -> bool {
+    let now = s.clock.now_ms
+    s.out.settle(ask.op())
+    match ask {
+        .List { account } => {
+            if tag != "OutgoingList" || !(data is .List { .. }) { return false }
+            let items = out_items(data)
+            cd_admit_all(s, mut items)
+            s.out.take_account(account, move items, now)
+            if !og_listing(s) { s.out.loading = false }
+            if !og_unread(s) { s.out.fault = "" }
+            og_already(mut s)
+        }
+        .Read { op } => {
+            if tag != "Submission" { return false }
+            let .Some(it) = out_item(data) else { return false }
+            if it.id != op { return false }
+            cd_admit(s, mut it)
+            s.out.put(move it, now)
+        }
+        .Later { .. } => {
+            if tag != "Submission" { return false }
+            let .Some(it) = out_item(data) else { return false }
+            if it.draft != s.draft.id { return false }
+            s.draft.sending = false
+            red_put_away(mut s, false)
+            // It is the outbox's now, not a draft to reopen.
+            s.draft.last_id = ""
+            s.out.stale_id = ""
+            og_told(mut s, it, false)
+            s.out.put(move it, now)
+        }
+        .Move { op, .. } => {
+            if tag != "Submission" { return false }
+            let .Some(it) = out_item(data) else { return false }
+            if it.id != op { return false }
+            og_told(mut s, it, true)
+            s.out.put(move it, now)
+        }
+        .Undo { op, edit } => {
+            let undone = tag == "Undone"
+            if !undone && !(tag == "Draft" && data is .Object { .. }) { return false }
+            if !og_taken(mut s, op, edit, data) { return false }
+        }
+        .Drive { op } => {
+            if tag != "Submission" { return false }
+            let .Some(it) = out_item(data) else { return false }
+            if it.id != op { return false }
+            cd_admit(s, mut it)
+            og_told(mut s, it, false)
+            s.out.put(move it, now)
+        }
+        .Retry { op, .. } => {
+            if tag != "Submission" { return false }
+            let .Some(it) = out_item(data) else { return false }
+            if it.id != op { return false }
+            cd_admit(s, mut it)
+            og_told(mut s, it, false)
+            s.out.put(move it, now)
+        }
+    }
+    og_show(mut s)
+    true
+}
+
+/// An ask the service refused, or answered with something else (`err` is then `Null`). The
+/// refusal is said as it is; a message whose state was not what we thought is read again, and
+/// nothing is asked a second time.
+pub fn og_failed(mut s: Shell, ask: OutAsk, err: std.json.Value) {
+    let why = out_refusal(err)
+    let words = outbox_refusal(ask, why)
+    let op = ask.op()
+    s.out.settle(op)
+    match ask {
+        .List { account } => {
+            for i in 0..s.out.listed.len() {
+                if s.out.listed[i].account == account { s.out.listed[i].failed = true }
+            }
+            if !og_listing(s) { s.out.loading = false }
+            s.out.fault = words.clone()
+        }
+        // A reading that fails changes nothing and says nothing: the list keeps what it last read.
+        .Read { .. } => ()
+        .Later { .. } => {
+            s.draft.sending = false
+            s.out.later_ms = 0
+            s.draft.open = true
+            s.draft.fault = words.clone()
+            // Nothing is asked a second time. The service has another version of the draft, or
+            // already holds the message (an answer lost on its way): its outbox says which, now
+            // or, when the service stopped, once it is back (`og_seen`).
+            let unsure = why.kind == OutFault.Stale || why.kind == OutFault.Unread || why.kind == OutFault.Closed
+            if unsure && s.draft.id != "" && s.draft.account != "" {
+                s.out.stale_id = s.draft.id.clone()
+                if why.kind != OutFault.Closed {
+                    let account = s.draft.account.clone()
+                    og_ask(mut s, .List { account })
+                }
+            }
+        }
+        _ => {
+            if op != 0 && why.kind != OutFault.Closed { og_ask(mut s, .Read { op }) }
+            s.say(words, .Bad, "Outbox", .Outbox, 8000)
+        }
+    }
+    // A change's own words stand: the service's stopping is not said over them.
+    let said = !(ask is .List { .. } || ask is .Read { .. })
+    if why.kind == OutFault.Closed { wire_down(mut s, false, said) }
+    og_show(mut s)
+}
+
+/// A draft's save, begin or reading failed (`wire_failed`): a Send later waiting on it is
+/// dropped with it. The composer says why the save failed; nothing is scheduled later by itself.
+pub fn og_draft_failed(mut s: Shell, kind: ReqKind) {
+    if kind is .SaveDraft || kind is .BeginDraft { .. } || kind is .GetDraft { .. } { s.out.later_ms = 0 }
+}
+
+/// After every answer (`wire_answer`): a Send later waiting for its draft goes on. The time is
+/// bound to the one message it was asked of: put away, replaced, or sent now since, it is
+/// forgotten and never acted on.
+pub fn og_saved(mut s: Shell) {
+    if s.out.later_ms == 0 { return }
+    if s.out.later_id == "" { s.out.later_id = s.draft.id.clone() }
+    if !s.draft.open || s.draft.sending || s.draft.send_after_save || s.draft.close_after_save
+        || s.draft.id != s.out.later_id {
+        s.out.later_ms = 0
+        return
+    }
+    if s.draft.busy || s.draft.saving { return }
+    if s.draft.id == "" || s.draft.dirty {
+        red_save(mut s)
+        return
+    }
+    let at_ms = s.out.later_ms
+    s.out.later_ms = 0
+    // What was saved is what goes, and it may have changed while it was saved: look once more.
+    if !og_sendable(mut s) { return }
+    if !when_ok(at_ms, s.clock.now_ms) {
+        s.draft.fault = "That time has passed. Choose Send later again."
+        return
+    }
+    // Its words too: they may now speak of a file that is not there (unattached.blood).
+    if !unattached_gate(mut s, Act.Out { act: OutAct.LaterAt { at_ms } }) { return }
+    s.draft.sending = true
+    og_ask(mut s, .Later { at_ms })
+}
+
+/// After a Send later the service refused as stale or answered unreadably, the outbox was
+/// read: when it holds that very message, the composer is put away and the notice says where
+/// the message is. Otherwise the composer keeps the refusal's words.
+fn og_already(mut s: Shell) {
+    if s.out.stale_id == "" { return }
+    if !s.draft.open || s.draft.id != s.out.stale_id {
+        s.out.stale_id = ""
+        return
+    }
+    let found = false
+    for it in s.out.items {
+        if it.draft == s.out.stale_id && it.state != OutState.Rejected && it.state != OutState.Gone { found = true }
+    }
+    if !found { return }
+    s.out.stale_id = ""
+    if s.draft.dirty || s.draft.saving {
+        s.draft.send_after_save = false
+        s.out.later_ms = 0
+        if !s.draft.saving { red_save(mut s) }
+        return
+    }
+    red_put_away(mut s, false)
+    s.draft.last_id = ""
+    s.say("This message is already in the outbox.", .Quiet, "Outbox", .Outbox, 8000)
+}
+
+/// Every answer, before it is read (`wire_answer`): what the client's own Send and Undo do to
+/// the outbox is taken into it at once, so the list is right without being read again; and a
+/// Directory (the service is there) reads the outbox for a Send later left in doubt.
+pub fn og_seen(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) {
+    let now = s.clock.now_ms
+    if kind is .Directory && tag == "Directory" {
+        // The service answers again: a Send later whose answer never came is looked for.
+        if s.out.stale_id != "" && s.draft.open && s.draft.id == s.out.stale_id && s.draft.account != "" {
+            let account = s.draft.account.clone()
+            og_ask(mut s, .List { account })
+        }
+        return
+    }
+    if kind is .SendDraft && tag == "Submission" {
+        let .Some(it) = out_item(data) else { return }
+        s.out.put(move it, now)
+    } else if kind is .UndoSend { op } && (tag == "Undone" || tag == "Draft") {
+        s.out.forget(op)
+        if s.out.undo_id == op { s.out.undo_id = 0 }
+    } else {
+        return
+    }
+    og_show(mut s)
+}
+
+/// A change the service announced (`wire_outgoing`, before the hold's own notice is looked at).
+pub fn og_changed(mut s: Shell, change: std.json.Value) {
+    let .Some(ch) = out_change(change) else { return }
+    let id = ch.id
+    let state = ch.state
+    let now = s.clock.now_ms
+    if s.out.change(ch, now) { og_ask(mut s, .Read { op: id }) }
+    // The message whose hold's notice is up is spoken for by that notice.
+    if id != s.net.held_send {
+        if state == OutState.Rejected {
+            s.say("A message couldn't be sent.", .Bad, "Outbox", .Outbox, 8000)
+        } else if state == OutState.Unconfirmed {
+            s.say("Crypt isn't sure a message was sent.", .Warn, "Outbox", .Outbox, 8000)
+        }
+    }
+    og_show(mut s)
+}
+
+fn og_phase_code(p: OutPhase) -> u64 {
+    match p {
+        .Scheduled => 1
+        .Hold => 2
+        .Waiting => 3
+        .Sending => 4
+        .Checking => 5
+        .Unsure => 6
+        .Refused => 7
+        .Gone => 8
+        .Other => 9
+    }
+}
+
+/// The clock (`clock_tick`). An Undo offered in a notice ends on time. While one of the
+/// outbox's menus is on screen, what is due to be read again is asked, rows whose phase the
+/// clock changed are rebuilt, and words that count down are painted each second. True when the
+/// window should be painted again.
+pub fn og_tick(mut s: Shell, now_ms: u64) -> bool {
+    // An Undo a notice offered ends: Z no longer reaches that message.
+    if s.out.undo_id != 0 && now_ms >= s.out.undo_until_ms {
+        if s.net.held_send == s.out.undo_id { s.net.held_send = 0; s.net.held_draft = "" }
+        s.out.undo_id = 0
+    }
+    if !s.palette.open || !og_owns(s.palette.mode) { return false }
+    let asks = out_plan(s, now_ms, false)
+    for i in 0..asks.len() { og_ask(mut s, asks[i]) }
+    let second = now_ms / 1000
+    if second == s.out.painted_s { return false }
+    s.out.painted_s = second
+    let now = txt_clamp_now_ms(now_ms)
+    let fold: u64 = 0
+    let counting = false
+    for it in s.out.items {
+        let phase = og_phase(it, now_ms)
+        fold = (fold * 31 + og_phase_code(phase) + (it.id % 1000003).to_u64()) % 1000000007
+        if phase == OutPhase.Hold || phase == OutPhase.Sending { counting = true }
+        if it.next_try_ms > now && it.next_try_ms - now <= 90000 { counting = true }
+    }
+    if fold != s.out.painted {
+        s.out.painted = fold
+        og_show(mut s)
+        return true
+    }
+    counting
+}
+
+fn og_menu(mut s: Shell, mode: PaletteMode, id: i64) {
+    red_palette(mut s, mode)
+    s.out.pick = id
+    palette_refresh(mut s)
+}
+
+/// Messages and readings of accounts the directory no longer has go with them.
+fn og_prune(mut s: Shell) {
+    if !s.dir.loaded { return }
+    let i: u64 = 0
+    while i < s.out.items.len() {
+        if og_account(s, s.out.items[i].account) { i += 1 } else { let _ = s.out.items.remove(i) ?? OutItem {} }
+    }
+    let j: u64 = 0
+    while j < s.out.listed.len() {
+        if og_account(s, s.out.listed[j].account) { j += 1 } else { let _ = s.out.listed.remove(j) ?? OutListed {} }
+    }
+}
+
+fn og_account(s: Shell, id: str) -> bool {
+    for a in s.dir.accounts {
+        if a.id == id { return true }
+    }
+    false
+}
+
+fn og_open(mut s: Shell) {
+    red_palette(mut s, PaletteMode.Outbox)
+    og_prune(mut s)
+    s.out.pick = 0
+    s.out.fault = ""
+    let asks = out_plan(s, s.clock.now_ms, true)
+    for i in 0..asks.len() { og_ask(mut s, asks[i]) }
+    s.out.loading = og_listing(s) || og_list_flying(s)
+    palette_refresh(mut s)
+}
+
+fn og_gone(mut s: Shell) {
+    s.say("That message left the outbox.", .Quiet, "Outbox", .Outbox, 5000)
+}
+
+/// A message's state is not what its row said: say so, and read it again.
+fn og_late(mut s: Shell, id: i64, words: str) {
+    s.say(words, .Warn, "Outbox", .Outbox, 6000)
+    og_ask(mut s, .Read { op: id })
+}
+
+fn og_pick(mut s: Shell, id: i64) {
+    if s.out.at(id) is .None {
+        og_gone(mut s)
+        return
+    }
+    og_menu(mut s, PaletteMode.OutboxItem, id)
+}
+
+/// Message `id`, when `what` can be asked of it now. Otherwise says why not (it left the
+/// outbox, a change of ours is still on its way, or its state moved on: `late`) and gives none.
+fn og_ready(mut s: Shell, id: i64, what: OutDo, late: str) -> Option<u64> {
+    let .Some(i) = s.out.at(id) else {
+        og_gone(mut s)
+        return .None
+    }
+    if s.out.items[i].busy {
+        s.say("Crypt is still working on that message.", .Quiet, "", .Nothing, 4000)
+        return .None
+    }
+    if what is .Drive | .SendNow | .Move | .Retry | .Anyway {
+        if !s.may_send(s.out.items[i].account) {
+            og_late(mut s, id, "Sending is off for this account.")
+            return .None
+        }
+    }
+    if !og_may(s.out.items[i], s.clock.now_ms, what) {
+        og_late(mut s, id, late)
+        return .None
+    }
+    .Some(i)
+}
+
+fn og_take(mut s: Shell, id: i64, edit: bool) {
+    if og_ready(mut s, id, OutDo.Edit, "It can't be taken back anymore.") is .None { return }
+    if edit && !og_composer_free(s) {
+        s.say("Close the message you're writing first.", .Warn, "", .Nothing, 5000)
+        return
+    }
+    og_ask(mut s, .Undo { op: id, edit })
+}
+
+fn og_move(mut s: Shell, id: i64, at_ms: i64, soon: bool) {
+    let what = if soon { OutDo.SendNow } else { OutDo.Move }
+    if og_ready(mut s, id, what, "It isn't scheduled anymore.") is .None { return }
+    if !soon && !when_ok(at_ms, s.clock.now_ms) {
+        s.say("Pick a time at least a minute ahead.", .Warn, "Outbox", .Outbox, 6000)
+        return
+    }
+    og_ask(mut s, .Move { op: id, at_ms, soon })
+}
+
+fn og_can_release(s: Shell, it: OutItem) -> bool {
+    if it.generated || !s.out.online_send.contains(it.account) || !og_may(it, s.clock.now_ms, OutDo.Drive) {
+        return false
+    }
+    for a in s.dir.accounts {
+        if a.id == it.account { return a.can_send && a.manual_delivery }
+    }
+    false
+}
+
+fn og_release(mut s: Shell, id: i64, due: i64, confirm: bool) {
+    let .Some(i) = s.out.at(id) else { og_gone(mut s); return }
+    let it = s.out.items[i]
+    if !og_can_release(s, it) || it.due_ms != due {
+        og_late(mut s, id, "That message changed. Check the Outbox.")
+        return
+    }
+    if !confirm {
+        s.out.release_due = due
+        og_menu(mut s, PaletteMode.OutboxRelease, id)
+        return
+    }
+    if s.out.pick != id || s.out.release_due != due { return }
+    let release = post.DeliveryPick { id, account: it.account.clone(), due_ms: due }
+    let ask = OutAsk.Drive { op: id }
+    s.out.asked(ask, s.clock.now_ms)
+    s.net.queue.push(Req { kind: .Out { ask }, tries: 2, release: .Some(release) })
+    s.say("Sending…", .Quiet, "", .Nothing, 4000)
+}
+
+fn og_drive(mut s: Shell, id: i64) {
+    if og_ready(mut s, id, OutDo.Drive, "It isn't waiting anymore.") is .None { return }
+    og_ask(mut s, .Drive { op: id })
+}
+
+fn og_retry(mut s: Shell, id: i64, anyway: bool, asked: bool) {
+    let action = if anyway { OutDo.Anyway } else { OutDo.Retry }
+    if og_ready(mut s, id, action, "It can't be sent again from here.") is .None { return }
+    if anyway && !og_composer_free(s) {
+        s.say("Close the message you’re writing first.", .Warn, "", .Nothing, 5000)
+        return
+    }
+    if !asked {
+        s.out.anyway = anyway
+        og_menu(mut s, PaletteMode.OutboxSure, id)
+        return
+    }
+    if s.out.pick == id && s.out.anyway == anyway { og_ask(mut s, .Retry { op: id, anyway }) }
+}
+
+fn og_draft(mut s: Shell, id: i64) {
+    let .Some(i) = og_ready(mut s, id, OutDo.OpenDraft, "It has no draft to open.") else { return }
+    if !og_composer_free(s) {
+        s.say("Close the message you're writing first.", .Warn, "", .Nothing, 5000)
+        return
+    }
+    let draft = s.out.items[i].draft.clone()
+    red_get(mut s, draft)
+}
+
+fn og_time(mut s: Shell, id: i64) {
+    if og_ready(mut s, id, OutDo.Move, "It isn't scheduled anymore.") is .None { return }
+    og_menu(mut s, PaletteMode.OutboxWhen, id)
+}
+
+/// One menu back: a message's menu from its times or its question, the outbox from a
+/// message's menu, the commands from the outbox; Send later's times close on the message.
+fn og_back(mut s: Shell) {
+    let mode = s.palette.mode
+    let id = s.out.pick
+    // A delivery test's steps go back through their own (check_delivery.blood).
+    if cd_owns(mode) {
+        cd_back(mut s)
+        return
+    }
+    if mode == PaletteMode.OutboxItem {
+        og_menu(mut s, PaletteMode.Outbox, 0)
+    } else if mode == PaletteMode.Outbox {
+        red_palette(mut s, PaletteMode.Commands)
+    } else if id != 0 && s.out.at(id) is .Some(_) {
+        og_menu(mut s, PaletteMode.OutboxItem, id)
+    } else if id != 0 {
+        og_menu(mut s, PaletteMode.Outbox, 0)
+    } else {
+        red_palette_close(mut s)
+    }
+}
+
+/// Backspace in the menu's empty field goes one menu back (`red_palette_edit`). True when it did.
+pub fn og_backspace(mut s: Shell, change: ui.FieldChange) -> bool {
+    if !s.palette.open || !og_owns(s.palette.mode) || s.palette.query.value.len() > 0 { return false }
+    if !(change.operation is ui.FieldOperation.Backspace) { return false }
+    og_back(mut s)
+    true
+}
+
+/// Whether the open draft can be sent, now or later: an account that delivers, someone to send
+/// it to, addresses that read as addresses. Says what is missing where Send says it.
+fn og_sendable(mut s: Shell) -> bool {
+    if !s.draft.open {
+        s.say("Write a message first, then choose Send later.", .Quiet, "", .Nothing, 5000)
+        return false
+    }
+    red_sendable(mut s)
+}
+
+fn og_later_open(mut s: Shell) {
+    if !og_sendable(mut s) { return }
+    og_menu(mut s, PaletteMode.OutboxWhen, 0)
+}
+
+/// Send later at `at_ms`: what Send does, with a time. What is written is saved first, and
+/// the request names the revision that save answered with.
+fn og_later(mut s: Shell, at_ms: i64) {
+    if !og_sendable(mut s) { return }
+    if !when_ok(at_ms, s.clock.now_ms) {
+        s.draft.fault = "Pick a time at least a minute ahead."
+        return
+    }
+    // Words that speak of a file with none attached are asked about first; the question
+    // holds this very time (unattached.blood).
+    if !unattached_gate(mut s, Act.Out { act: OutAct.LaterAt { at_ms } }) { return }
+    s.draft.send_after_save = false
+    s.draft.close_after_save = false
+    // Refused as stale a moment ago and chosen again: what is written here is saved first, so
+    // the service's revision is read and the request names it.
+    if s.out.stale_id != "" && s.out.stale_id == s.draft.id {
+        s.draft.dirty = true
+        s.draft.edited_ms = s.clock.now_ms
+    }
+    s.out.stale_id = ""
+    if s.draft.fresh && !s.draft.touched && s.draft.signature != "" { s.draft.dirty = true }
+    s.out.later_ms = at_ms
+    s.out.later_id = s.draft.id.clone()
+    og_saved(mut s)
+    // Still waiting with nothing on its way that could bring the draft: it cannot begin.
+    if s.out.later_ms != 0 && !s.draft.busy && !s.draft.saving {
+        s.out.later_ms = 0
+        s.draft.fault = "This message couldn't be saved. Try again."
+    }
+}
+
+/// Every `OutAct` (`reduce`).
+pub fn og_reduce(mut s: Shell, act: OutAct) -> ui.Cmd<Act> {
+    match act {
+        .Open => og_open(mut s)
+        .Pick { id } => og_pick(mut s, id)
+        .Back => og_back(mut s)
+        .Edit { id } => og_take(mut s, id, true)
+        .Cancel { id } => og_take(mut s, id, false)
+        .SendNow { id } => og_move(mut s, id, 0, true)
+        .MoveOpen { id } => og_time(mut s, id)
+        .MoveTo { id, at_ms } => og_move(mut s, id, at_ms, false)
+        .Drive { id } => og_drive(mut s, id)
+        .Release { id, due, confirm } => og_release(mut s, id, due, confirm)
+        .RetryAsk { id } => og_retry(mut s, id, false, false)
+        .Retry { id } => og_retry(mut s, id, false, true)
+        .Anyway { id, confirm } => og_retry(mut s, id, true, confirm)
+        .OpenDraft { id } => og_draft(mut s, id)
+        .LaterOpen => og_later_open(mut s)
+        .LaterAt { at_ms } => og_later(mut s, at_ms)
+        .CheckTest { id } => cd_confirm(mut s, id)
+        .CancelTest { id } => cd_cancel(mut s, id)
+    }
+    ui.Cmd<Act>.None
+}

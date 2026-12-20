@@ -1,0 +1,161 @@
+/// Quiet: muted conversations (later replies stay out of the inbox) and blocked senders (their
+/// new mail goes to Trash), applied to each message as it arrives.
+namespace post
+
+/// `Command::Mute { key: Key, on: bool }`: mutes the conversation, or not anymore. It is not
+/// moved by this. Answers `"Configured"`; an unknown conversation is Invalid.
+pub fn org_mute(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let key: Key = want_key(args, "key")?
+    let on: bool = want_bool(args, "on")?
+    if !thread_exists(mut db, key.account, key.id)? { fail invalid() }
+    if on {
+        ss_let_go(mut db, key.account, key.id)?
+        exec(mut db, "INSERT OR REPLACE INTO org_muted (account, thread, at_ms) VALUES (?1, ?2, ?3)",
+            [.Text(key.account.clone()), .Text(key.id.clone()), .UInt(now_ms)])?
+    } else {
+        exec(mut db, "DELETE FROM org_muted WHERE account = ?1 AND thread = ?2", [.Text(key.account.clone()), .Text(key.id.clone())])?
+    }
+    out.text("Configured")
+}
+
+/// `Command::Block { address: String, name: String, on: bool, from: Option<Key> }`: blocks a
+/// sender's address on every account, or not anymore. Answers `"Configured"`; Invalid when
+/// `address` holds no '@'.
+pub fn org_block(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let raw: str = want_text(args, "address")?
+    let address: str = lower(raw.trim())
+    if !address.contains("@") { fail invalid() }
+    let on: bool = want_bool(args, "on")?
+    let name: str = want_text(args, "name")?
+    let from: std.json.Value = field(args, "from")
+    let account: sqlite.Value = .Null
+    let thread: sqlite.Value = .Null
+    if !is_null(from) {
+        let key: Key = as_key(from)?
+        account = .Text(key.account.clone())
+        thread = .Text(key.id.clone())
+    }
+    if on {
+        exec(mut db, "DELETE FROM screened WHERE sender=?1", [.Text(address.clone())])?
+        exec(mut db, "INSERT OR REPLACE INTO org_blocked (address, name, at_ms, from_account, from_thread)
+            VALUES (?1, ?2, ?3, ?4, ?5)", [.Text(address), .Text(name.trim()), .UInt(now_ms), account, thread])?
+    } else {
+        exec(mut db, "DELETE FROM org_blocked WHERE address = ?1", [.Text(address)])?
+    }
+    out.text("Configured")
+}
+
+/// `Command::Quiet`: `{"Quiet": {"muted": [{"a", "conversation", "at_ms"}, ...], "blocked":
+/// [{"address", "name", "at_ms"}, ...]}}`, each newest first.
+pub fn org_quiet(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let _ = now_ms
+    if !is_null(args) { fail invalid() }
+    out.obj()
+    out.key("Quiet")
+    out.obj()
+    out.key("muted")
+    out.list()
+    {
+        let st = db.prepare("SELECT account, thread, at_ms FROM org_muted ORDER BY at_ms DESC, account, thread")?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            out.obj()
+            out.field_text("a", st.text(0)?)
+            out.field_text("conversation", st.text(1)?)
+            out.field_int("at_ms", st.int(2)?)
+            out.end_obj()
+        }
+    }
+    out.end_list()
+    out.key("blocked")
+    out.list()
+    {
+        let st = db.prepare("SELECT address, name, at_ms FROM org_blocked ORDER BY at_ms DESC, address")?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            out.obj()
+            out.field_text("address", st.text(0)?)
+            out.field_text("name", st.text(1)?)
+            out.field_int("at_ms", st.int(2)?)
+            out.end_obj()
+        }
+    }
+    out.end_list()
+    out.end_obj()
+    out.end_obj()
+}
+
+/// A reply with no named recipients, or to an account whose address is not yet known, does
+/// not bypass a mute. A Cc counts just as much as a To.
+priv fn org_qt_alone(own: str, recipients: str, cc: str) -> bool {
+    if own.len() == 0 { return false }
+    let to: Vec<Person> = people_of(recipients)
+    let copies: Vec<Person> = people_of(cc)
+    for p in to {
+        if p.address != own { return false }
+    }
+    for p in copies {
+        if p.address != own { return false }
+    }
+    to.len() > 0 || copies.len() > 0
+}
+
+/// The account's message `message` has just arrived. A blocked sender's goes to Trash; a
+/// muted conversation's reply leaves the inbox unless it is to the person alone; each by
+/// `org_submit_one`, so only that message moves. True when it was taken (nothing else should
+/// look at it). Never fails on a refusal: the message then stays where it came.
+pub fn org_quiet_arrived(mut db: sqlite.Db, account: str, message: str, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !has_row(mut db, "SELECT 1 FROM org_muted UNION ALL SELECT 1 FROM org_blocked LIMIT 1", [])? { return false }
+    let blocked: bool = false
+    let recipients: str = ""
+    let cc: str = ""
+    {
+        // Test this message's own placements, never a sibling's. A block wins over a mute.
+        let st = db.prepare("SELECT b.address IS NOT NULL, m.recipients, m.cc FROM messages m
+            LEFT JOIN org_blocked b ON b.address = trim(m.address)
+            LEFT JOIN org_muted u ON u.account = m.account AND u.thread = m.thread
+            WHERE m.account = ?1 AND m.id = ?2 AND m.from_me = 0
+                AND (b.address IS NOT NULL OR u.thread IS NOT NULL)
+                AND NOT EXISTS (SELECT 1 FROM placements p JOIN mailboxes x ON x.id = p.mailbox
+                    WHERE p.rid = m.rid AND x.role IN ('trash', 'junk'))")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, account)?
+        st.bind_text(2, message)?
+        if !st.step()? { return false }
+        blocked = st.int(0)? != 0
+        if !blocked {
+            recipients = st.text(1)?
+            cc = st.text(2)?
+        }
+    }
+    if !blocked {
+        if !org_message_in_inbox(mut db, account, message)? { return false }
+        if org_qt_alone(account_address(mut db, account)?, recipients, cc) { return false }
+    }
+    let action: org_Act = if blocked { .Trash } else { .Archive }
+    org_mark(mut db, "org_qt_arrival")?
+    let refused: bool = try {
+        let op: Option<i64> = org_submit_one(mut db, account, message, action, now_ms)?
+        op is .None
+    } catch {
+        Fault { .. } => true,
+        _ => ?,
+    }
+    if refused { org_back(mut db, "org_qt_arrival")? } else { org_keep(mut db, "org_qt_arrival")? }
+    !refused
+}
+
+/// The mail op `op` was just taken back by the store's undo: a mute of one of its
+/// conversations, or a block made from one, set within 15 s of that op goes with it.
+pub fn org_quiet_undone(mut db: sqlite.Db, op: i64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let .Some(at) = find_int(mut db, "SELECT at_ms FROM ops WHERE id = ?1", [.Int(op)])? else { return }
+    exec(mut db, "DELETE FROM org_muted WHERE at_ms BETWEEN ?2 - 15000 AND ?2 + 15000
+        AND (account, thread) IN (SELECT account, thread FROM op_items WHERE op = ?1)", [.Int(op), .Int(at)])?
+    exec(mut db, "DELETE FROM org_blocked WHERE at_ms BETWEEN ?2 - 15000 AND ?2 + 15000
+        AND (from_account, from_thread) IN (SELECT account, thread FROM op_items WHERE op = ?1)", [.Int(op), .Int(at)])?
+}
+
+/// Whether the conversation is muted.
+pub fn org_is_muted(mut db: sqlite.Db, account: str, thread: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    has_row(mut db, "SELECT 1 FROM org_muted WHERE account = ?1 AND thread = ?2", [.Text(account.clone()), .Text(thread.clone())])?
+}

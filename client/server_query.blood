@@ -1,0 +1,95 @@
+namespace crypt
+
+/// A server search is an explicit command on a submitted local query. It
+/// names one account, never every provider on the directory.
+pub fn server_query_ready(s: Shell) -> bool {
+    // One person's mail is the rows checked as theirs: a provider's are not (correspondent.blood).
+    triage_searching(s) && !cor_on(s) && !spaces_scope(s.list.scope) && !s.list.loading && !s.list.paging && !s.reader.open &&
+        !s.draft.open && !s.picking() && s.search.asked == std.text.trim(s.search.query.value)
+}
+
+pub fn server_query_start(mut s: Shell, account: str) {
+    if !server_query_ready(s) { return }
+    if s.net.flying is .Some(r) && r.kind is .ServerQuery { .. } { return }
+    for q in s.net.queue { if q.kind is .ServerQuery { .. } { return } }
+    for a in s.dir.accounts {
+        if a.id != account || !(a.google || a.imap) { continue }
+        request(mut s, .ServerQuery { account: account.clone(), text: s.search.asked.clone() })
+        s.say("Searching ${a.address}…", .Quiet, "", .Nothing, 4000)
+        return
+    }
+}
+
+pub fn server_query_answer(mut s: Shell, account: str, text: str, data: std.json.Value) -> bool {
+    if !server_query_ready(s) || text != s.search.asked { return true }
+    let address = ""
+    for a in s.dir.accounts { if a.id == account { address = a.address.clone(); break } }
+    if address == "" { return true }
+    let skipped = field(data, "not_searched")
+    for i in 0..length(skipped) {
+        let pair = wire_at(skipped, i)
+        if wire_string(wire_at(pair, 0)) != account { continue }
+        let words = match wire_string(wire_at(pair, 1)) {
+            "filterNotOnServer" => "This filter only works on downloaded mail."
+            "signInNeeded" => "Sign in again to search this server."
+            "noMatchingMailbox" => "No matching mailbox on this server."
+            "secureConnectionFailed" => "Couldn’t connect securely to this server."
+            _ => "Couldn’t search this server. Showing downloaded mail."
+        }
+        s.say(words, .Warn, "", .Nothing, 5000)
+        return true
+    }
+    let searched = field(data, "searched")
+    if !wire_flag(data, "ran") || length(searched) != 1 || wire_string(wire_at(searched, 0)) != account { return false }
+    let hits = field(data, "hits")
+    if !(hits is .List { .. }) || length(hits) > 200 { return false }
+    let more = length(field(data, "partial")) > 0
+    let rows: Vec<Row> = []
+    for i in 0..length(hits) {
+        let item = field(wire_at(hits, i), "row")
+        let key = wire_key(field(item, "key"))
+        if key.none() || key.account != account { return false }
+        wire_summary(mut rows, item, s.clock)
+    }
+    if more {
+        s.say("The server returned partial results.", .Warn, "", .Nothing, 5500)
+    } else if rows.len() == 0 {
+        s.say("No matches on ${address}", .Quiet, "", .Nothing, 4000)
+    } else {
+        let count = fmt_count(rows.len())
+        let words = if rows.len() == 1 { "1 match" } else { "${count} matches" }
+        s.say("${words} on ${address}", .Quiet, "", .Nothing, 4000)
+    }
+    // Provider lookup can materialize new mail locally. Read a fresh page
+    // before merging so the local cursor, counts and revision agree.
+    list_load(mut s)
+    s.search.server_rows = move rows
+    s.search.server_label = address.clone()
+    s.search.partial = more
+    true
+}
+
+pub fn server_query_merge(mut s: Shell, more: bool, mut page: Vec<Row>) {
+    if s.search.server_label == "" { return }
+    if !more {
+        let seen: Map<str, bool> = Map.new()
+        for row in page {
+            if row.kind == RowKind.Thread { seen.insert(pk_member(row.key), true) }
+        }
+        for row in s.search.server_rows {
+            let key = pk_member(row.key)
+            if seen.contains(key) { continue }
+            seen.insert(key, true)
+            if !s.search.combined {
+                page.push(Row { kind: RowKind.Heading, label: "Also on ${s.search.server_label}" })
+                s.search.combined = true
+            }
+            page.push(row.clone())
+        }
+        s.search.server_rows.clear()
+    } else if s.search.combined && s.rows.len() > 0 {
+        let _ = try page.insert(0, Row { kind: RowKind.Heading, label: "More results" })
+    }
+    // A local selection cursor cannot certify an extended or partial set.
+    if s.search.partial || s.search.combined { s.search.selection_revision = .None }
+}

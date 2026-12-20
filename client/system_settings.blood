@@ -1,0 +1,227 @@
+/// Desktop system polish: first-click-through guard, stationary-pointer cursor refresh,
+/// system Light/Dark tracking, sleep/wake refresh, window frame persistence, crash log setup,
+/// and the Settings › General "Email links" row. Only live windows call the native hooks;
+/// headless captures stay completely deterministic.
+namespace crypt
+
+/// Custom host events posted by `mac/polish.m` (202 drop, 203 URL, 204 beacon, 205 menu bar,
+/// 206 menus, 207 hide-on-close, 208 reopen, 209 contacts).
+pub const POLISH_APPEARANCE_EVENT: u32 = 210
+pub const POLISH_WAKE_EVENT: u32 = 211
+pub const POLISH_MAIL_LINKS_EVENT: u32 = 212
+
+/// User actions originating from Settings › General.
+@derive(Clone)
+pub enum SystemAct {
+    UseDefaultMail
+}
+
+/// Host-owned desktop polish state (never serialized into prefs).
+pub struct SystemDesk {
+    /// Whether the OS is currently in dark appearance (true in headless/non-macOS for determinism).
+    system_dark: bool = true
+    /// 0 = another app, 1 = this app, 2 = unknown (unpackaged, non-macOS, or capture).
+    mail_links: u8 = 2u8
+    /// True once the user pressed "Use Crypt" and the host should prompt macOS.
+    mail_links_ask: bool = false
+    /// Whether `prefs_open` was true on the previous host turn (refreshes mail_links on open).
+    prefs_was_open: bool = false
+    /// Whether `blood_crypt_install_first_click` succeeded on `UiMetalView`.
+    first_click_done: bool = false
+    /// Last `ui_scale` sent to `install_first_click`, in milli-units.
+    first_click_scale: u64 = 0
+    /// Last layout fingerprint used to trigger stationary-pointer cursor refreshes.
+    cursor_sig: u64 = 0
+}
+
+pub fn system_reduce(mut s: Shell, act: SystemAct) {
+    match act {
+        .UseDefaultMail => {
+            if std.os.macos() && s.sys.mail_links == 0u8 {
+                s.sys.mail_links_ask = true
+            }
+        }
+    }
+}
+
+/// Syncs `s.prefs.dark` from `s.sys.system_dark` when `AppearanceMode.System` is active.
+/// Returns true if the resolved `dark` flag changed.
+pub fn system_sync_dark(mut s: Shell) -> bool {
+    if s.prefs.appearance != AppearanceMode.System { return false }
+    if s.prefs.dark == s.sys.system_dark { return false }
+    s.prefs.dark = s.sys.system_dark
+    true
+}
+
+priv fn sys_round_i64(v: f64) -> i64 {
+    if v >= 0.0 { (v + 0.5).to_i64() } else { (v - 0.5).to_i64() }
+}
+
+/// Installs native macOS polish hooks for a live window (never called during `--capture`).
+pub fn system_install(mut s: Shell, l: Launch, sh: ui.WindowShell) needs { NativeDesktop, ui.WindowHost, std.sys.Env } {
+    if !std.os.macos() || !(l.mode is .Window) { return }
+    let host = sh.host_handle()
+    let scale = sh.ui_scale()
+    let band = BAND.to_f64() * scale.to_f64()
+    s.sys.first_click_done = NativeDesktop.install_first_click(band) == 1
+    s.sys.first_click_scale = (scale * 1000.0).to_u64()
+    let _ = NativeDesktop.watch_appearance(host)
+    let _ = NativeDesktop.install_wake_monitor(host)
+    s.sys.system_dark = NativeDesktop.system_dark() == 1u8
+    let _ = system_sync_dark(mut s)
+    s.sys.mail_links = NativeDesktop.default_mail_status()
+    if !l.demo && !l.service {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home.starts_with("/") {
+            let _ = NativeDesktop.install_crash_log("${home}/Library/Logs/Crypt")
+        }
+    }
+}
+
+/// Restores the saved window frame on a live window (clamped on-screen natively).
+/// Skips when no frame was saved or an explicit non-default `--size` was passed.
+pub fn system_restore_frame(s: Shell, l: Launch, remember: bool) needs { NativeDesktop } {
+    if !std.os.macos() || !(l.mode is .Window) || !remember { return }
+    if l.width != 1260 || l.height != 816 { return }
+    let p = s.prefs.session
+    if p.win_w < 320 || p.win_h < 240 { return }
+    let _ = NativeDesktop.window_frame_set(p.win_x.to_f64(), p.win_y.to_f64(), p.win_w.to_f64(), p.win_h.to_f64())
+}
+
+/// Captures the live window's frame into `s.prefs.session`. Returns true when it changed.
+pub fn system_capture_frame(mut s: Shell, now: u64) -> bool needs { NativeDesktop } {
+    if !std.os.macos() { return false }
+    let buf = std.buf.filled<f64>(4, 0.0)
+    let ok = {
+        let out = std.buf.slice_mut<f64>(mut buf, 0, 4)
+        NativeDesktop.window_frame_get(mut out)
+    }
+    if ok != 1 { return false }
+    let v = buf.view_of()
+    let x = sys_round_i64(v[0])
+    let y = sys_round_i64(v[1])
+    let w = sys_round_i64(v[2])
+    let h = sys_round_i64(v[3])
+    if w < 320 || h < 240 || w > 16384 || h > 16384 || x < -32768 || x > 32768 || y < -32768 || y > 32768 {
+        return false
+    }
+    if s.prefs.session.win_x == x && s.prefs.session.win_y == y &&
+        s.prefs.session.win_w == w && s.prefs.session.win_h == h {
+        return false
+    }
+    s.prefs.session.win_x = x
+    s.prefs.session.win_y = y
+    s.prefs.session.win_w = w
+    s.prefs.session.win_h = h
+    if s.prefs.session.at_ms == 0 { s.prefs.session.at_ms = now }
+    true
+}
+
+/// Per-turn maintenance for live windows: keeps the first-click drag strip synced to `ui_scale`,
+/// refreshes the default-mail status when Settings opens, and triggers the OS prompt on click.
+/// Returns true when the UI should repaint.
+pub fn system_turn(mut s: Shell, sh: ui.WindowShell, closing: bool) -> bool needs { NativeDesktop, ui.WindowHost } {
+    if !std.os.macos() || closing { return false }
+    let scale = sh.ui_scale()
+    let milli = (scale * 1000.0).to_u64()
+    if !s.sys.first_click_done || milli != s.sys.first_click_scale {
+        s.sys.first_click_done = NativeDesktop.install_first_click(BAND.to_f64() * scale.to_f64()) == 1
+        s.sys.first_click_scale = milli
+    }
+    let changed = false
+    if s.prefs_open && !s.sys.prefs_was_open {
+        let status = NativeDesktop.default_mail_status()
+        if status != s.sys.mail_links {
+            s.sys.mail_links = status
+            changed = true
+        }
+    }
+    s.sys.prefs_was_open = s.prefs_open
+    if s.sys.mail_links_ask {
+        s.sys.mail_links_ask = false
+        let _ = NativeDesktop.request_default_mail()
+        let status = NativeDesktop.default_mail_status()
+        if status != s.sys.mail_links {
+            s.sys.mail_links = status
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Handles a custom polish host event. Returns:
+/// - 0 if `e` was not a polish event
+/// - 1 if handled (appearance or mail-links changed)
+/// - 2 if the system woke from sleep (caller should recheck network & mail)
+pub fn system_event(mut s: Shell, e: ui.HostEvent) -> u8 needs { NativeDesktop } {
+    if !std.os.macos() { return 0u8 }
+    if e.kind == POLISH_APPEARANCE_EVENT {
+        s.sys.system_dark = NativeDesktop.system_dark() == 1u8
+        let _ = system_sync_dark(mut s)
+        return 1u8
+    }
+    if e.kind == POLISH_MAIL_LINKS_EVENT {
+        s.sys.mail_links = NativeDesktop.default_mail_status()
+        return 1u8
+    }
+    if e.kind == POLISH_WAKE_EVENT {
+        s.sys.system_dark = NativeDesktop.system_dark() == 1u8
+        let _ = system_sync_dark(mut s)
+        s.sys.mail_links = NativeDesktop.default_mail_status()
+        return 2u8
+    }
+    0u8
+}
+
+/// Refreshes the cursor under a stationary pointer whenever the visible layout structure changes.
+pub fn system_cursor_after_present(mut s: Shell) needs { NativeDesktop } {
+    if !std.os.macos() { return }
+    let flags: u64 = 0
+    if s.reader.open { flags |= 1u64 }
+    if s.draft.open { flags |= 2u64 }
+    if s.palette.open { flags |= 4u64 }
+    if s.prefs_open { flags |= 8u64 }
+    if s.folders_open { flags |= 16u64 }
+    if s.search.open { flags |= 32u64 }
+    if s.setup.open { flags |= 64u64 }
+    if s.keys_open { flags |= 128u64 }
+    if s.link.open { flags |= 256u64 }
+    if s.shelf.open { flags |= 512u64 }
+    if s.reader.find.open { flags |= 1024u64 }
+    if s.prefs.split { flags |= 2048u64 }
+    if s.prefs.sidebar { flags |= 4096u64 }
+    if s.notice.on { flags |= 8192u64 }
+    let h = std.hash.mix64(flags ^ (s.prefs.density.to_u64() << 16) ^ (s.prefs.text_size.milli() << 24))
+    h = std.hash.mix64(h ^ s.list.epoch ^ (s.reader.epoch << 17))
+    h = std.hash.mix64(h ^ s.rows.len() ^ (s.list.scope.len() << 20))
+    let off: u64 = if s.feed.index.offset() > 0 { s.feed.index.offset().to_u64() } else { 0u64 }
+    h = std.hash.mix64(h ^ off)
+    h = std.hash.mix64(h ^ (s.vw.to_i64().to_u64() & 0xffffu64) ^ ((s.vh.to_i64().to_u64() & 0xffffu64) << 16))
+    if h == 0 { h = 1 }
+    if s.sys.cursor_sig != 0 && s.sys.cursor_sig != h {
+        let _ = NativeDesktop.refresh_cursor()
+    }
+    s.sys.cursor_sig = h
+}
+
+/// Height of the Settings › General "Email links" row (0 when unavailable or outside a macOS app bundle).
+pub fn system_general_height(s: Shell) -> f32 {
+    if !std.os.macos() || s.sys.mail_links == 2u8 { return 0.0 }
+    PRF_ROW_H
+}
+
+/// Settings › General "Email links" row on macOS inside a packaged app bundle.
+/// Rendered inside `native_prefs` under the single "General" heading (avoiding duplicate keys).
+pub fn system_general_prefs(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+    if !std.os.macos() || s.sys.mail_links == 2u8 { return }
+    let row = v.aligned("email-links", .Fill, .Fixed(PRF_ROW_H), 12.0, .Center)
+    label(mut v, "name", "Email links", font(PT_CONTROL, ui.FACE_REGULAR), k.text)
+    v.spacer("gap", .Fill, .Fixed(1.0))
+    if s.sys.mail_links == 1u8 {
+        label(mut v, "status", "Crypt", font(PT_META, ui.FACE_REGULAR), k.muted)
+    } else {
+        label(mut v, "status", "Another app", font(PT_META, ui.FACE_REGULAR), k.muted)
+        let _ = key_button(mut v, "use-crypt", "Use Crypt", 28.0, s, Act.System { act: .UseDefaultMail })
+    }
+    v.end(move row)
+}

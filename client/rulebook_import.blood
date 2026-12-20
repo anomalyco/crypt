@@ -1,0 +1,845 @@
+/// Thunderbird's message filters brought in as rules (`RuleGo.Import`; the Rust app's
+/// Settings › Rules › Import…). The person names one file in the system's own panel, or a
+/// capture names it with `--file`. This process's worker reads it once, as data
+/// (rulebook_thunderbird.blood), and answers with every filter in it: translated in full, or
+/// listed with the reason it was skipped. The menu then shows the review: the account the
+/// rules are for, every filter in the file's order with its tick, and the row that asks
+/// before anything is kept. What is ticked goes to the store's own `ImportRules`, which adds
+/// the rules turned off, all or none, and leaves out any the account has already.
+///
+/// The path lives only in the one queued request that reads the file. Nothing in the file is
+/// opened, run or sent anywhere. No folder is made and no mail is filed: a filter that moves
+/// mail to a folder the account does not have is skipped, and so is one the account keeps
+/// already. What the worker answers is checked again here, part by part, and the rules sent
+/// are written from the checked parts alone.
+namespace crypt
+
+/// The file could not be read, or its reader answered something other than it promises.
+const RBI_UNREAD: str = "Couldn’t read filters. Try again."
+/// The system showed no panel.
+const RBI_NO_PANEL: str = "Couldn’t open the file picker. Try again."
+/// Where the system's panel takes several files, an import still takes one.
+const RBI_ONE_FILE: str = "Choose one file."
+/// The two reasons only the review finds: they follow the account chosen and the rules kept.
+const RBI_NO_FOLDER: str = "No matching folder in this account"
+const RBI_TWICE: str = "Duplicate rule"
+/// A filter with words the store would refuse as blank.
+const RBI_BLANK: str = "Incomplete filter"
+
+/// What the system's file panel answered.
+enum RbiChoice {
+    Cancelled
+    Failed
+    Several
+    File { path: str }
+}
+
+/// What the file's reader answered, once checked: why the file can't be used, or its filters.
+struct RbiFile {
+    fault: str = ""
+    filters: Vec<RuleFilter> = []
+}
+
+// Where the import stands.
+
+/// Whether the command menu is on an import's review.
+pub fn rule_import_owns(s: Shell) -> bool {
+    s.palette.open && s.palette.mode == PaletteMode.Rules && s.rulebook.page == RulePage.Import
+}
+
+/// Whether the menu is on any page of an import: its review, its accounts, its question.
+fn rbi_here(s: Shell) -> bool {
+    if !s.palette.open || s.palette.mode != PaletteMode.Rules { return false }
+    s.rulebook.page == RulePage.Import || s.rulebook.page == RulePage.ImportAccount || s.rulebook.page == RulePage.ImportConfirm
+}
+
+/// Whether running `act` from the menu leaves the menu up (reduce.blood `red_run`): a filter
+/// is ticked without its review going away under it, and a skipped filter's row does nothing.
+pub fn rule_import_keeps(s: Shell, act: Act) -> bool {
+    rule_import_owns(s) && (act is .Noop || act is .Rule { go: .ImportToggle { .. } })
+}
+
+/// Whether a capture's `--file` names this import's file (host.blood `capture_input`): only
+/// while an import waits for one, with no message being written and no other file asked for.
+pub fn rule_import_wants(s: Shell) -> bool {
+    s.rulebook.intake.step == RuleImportStep.Asking && !s.draft.open && s.file is .Idle
+}
+
+/// The accounts an import can be for, by id, in the directory's order: never the built-in
+/// sample's while a real account is here, and inside a space only that space's own.
+fn rbi_accounts(s: Shell) -> Vec<str> {
+    let sample_only = true
+    for a in s.dir.accounts {
+        if !a.demo { sample_only = false }
+    }
+    let scoped = spaces_scope(s.list.scope)
+    let members: Vec<str> = []
+    if scoped {
+        for group in s.prefs.spaces {
+            if spaces_id(group) != s.list.scope { continue }
+            for id in group.accounts { members.push(id.clone()) }
+            break
+        }
+    }
+    let out: Vec<str> = []
+    for a in s.dir.accounts {
+        if a.demo && !sample_only { continue }
+        if scoped && !members.contains(a.id) { continue }
+        out.push(a.id.clone())
+    }
+    out
+}
+
+fn rbi_allowed(s: Shell, id: str) -> bool {
+    id != "" && rbi_accounts(s).contains(id)
+}
+
+// The review: which filters the account chosen can take.
+
+/// Whether `account` has exactly one mailbox named `path`, whole, and it is a folder of the
+/// person's own: never a system folder, never one the server suggests for Trash or Junk, and
+/// never a folder that only ends in the same name.
+fn rbi_target(s: Shell, account: str, path: str) -> bool {
+    let found: u64 = 0
+    let at: u64 = 0
+    for i in 0..s.dir.places.len() {
+        if s.dir.places[i].unified || s.dir.places[i].account != account || s.dir.places[i].name != path { continue }
+        found += 1
+        at = i
+    }
+    if found != 1 || s.dir.places[at].role != "custom" { return false }
+    for a in s.dir.accounts {
+        if a.id != account { continue }
+        for f in a.imap_folders {
+            if f.box == s.dir.places[at].id && (f.suggested == "trash" || f.suggested == "junk") { return false }
+        }
+    }
+    true
+}
+
+fn rbi_moves_found(s: Shell, account: str, then: Vec<RuleTerm>) -> bool {
+    for t in then {
+        if t.tag == "move" && !rbi_target(s, account, t.value) { return false }
+    }
+    true
+}
+
+fn rbi_key_term(mut out: str, side: str, t: RuleTerm) {
+    out.push(side)
+    out.push(std.json.encode(t.tag))
+    out.push(std.json.encode(t.field))
+    out.push(std.json.encode(t.op))
+    out.push(std.json.encode(t.value))
+}
+
+/// A rule's conditions and actions as one key: two rules with the same key do the same.
+fn rbi_key(when: Vec<RuleTerm>, then: Vec<RuleTerm>) -> str {
+    let out = std.text.with_capacity(128)
+    for t in when { rbi_key_term(mut out, "w", t) }
+    for t in then { rbi_key_term(mut out, "t", t) }
+    out
+}
+
+/// Whether every part of a kept rule was read: one with a part this client can't read is
+/// no filter's twin.
+fn rbi_whole(r: RuleItem) -> bool {
+    for t in r.when {
+        if t.tag == "" { return false }
+    }
+    for t in r.then {
+        if t.tag == "" { return false }
+    }
+    true
+}
+
+/// Why each filter of the file can't be imported now, in the file's order; "" for one that
+/// can. The Rust app's review, in its order: what the file's reader skipped; then, with an
+/// account chosen, a move to a folder that account doesn't have; then a rule the account
+/// keeps already or an earlier filter of the file already is. With no account chosen only
+/// the file's own repeats are found.
+fn rbi_reasons(s: Shell) -> Vec<str> {
+    let account = s.rulebook.intake.account.clone()
+    let chosen = rbi_allowed(s, account)
+    let seen: Map<str, bool> = Map.new()
+    if chosen {
+        for r in s.rulebook.rules {
+            if r.account != account || !r.message_only || !rbi_whole(r) { continue }
+            seen.insert(rbi_key(r.when, r.then), true)
+        }
+    }
+    let out: Vec<str> = []
+    for f in s.rulebook.intake.filters {
+        if f.skip != "" {
+            out.push(f.skip.clone())
+            continue
+        }
+        if chosen && !rbi_moves_found(s, account, f.then) {
+            out.push(RBI_NO_FOLDER.clone())
+            continue
+        }
+        let key = rbi_key(f.when, f.then)
+        if seen.contains(key) {
+            out.push(RBI_TWICE.clone())
+            continue
+        }
+        seen.insert(key, true)
+        out.push("")
+    }
+    out
+}
+
+/// The review made again for the account chosen and the rules kept now. Each filter keeps
+/// its answer (`RuleFilter.held`), so the rows are drawn and searched without making it again.
+fn rbi_review(mut s: Shell) {
+    let reasons = rbi_reasons(s)
+    let n = std.num.min<u64>(reasons.len(), s.rulebook.intake.filters.len())
+    for i in 0..n {
+        s.rulebook.intake.filters[i].held = reasons[i].clone()
+    }
+}
+
+/// How many filters would be imported now: ticked, and not held back.
+fn rbi_count(s: Shell) -> u64 {
+    let n: u64 = 0
+    for f in s.rulebook.intake.filters {
+        if f.picked && f.held == "" { n += 1 }
+    }
+    n
+}
+
+fn rbi_skipped(s: Shell) -> u64 {
+    let n: u64 = 0
+    for f in s.rulebook.intake.filters {
+        if f.held != "" { n += 1 }
+    }
+    n
+}
+
+/// Why nothing can be imported yet; "" when the row that asks can go on. The rules kept are
+/// read before anything is imported: they say which filters the account has already.
+fn rbi_unready(s: Shell) -> str {
+    if s.rulebook.intake.step == RuleImportStep.Saving { return "Importing…" }
+    if rbi_accounts(s).len() == 0 { return "Add an account first." }
+    if !rbi_allowed(s, s.rulebook.intake.account) { return "Choose an account first." }
+    if !s.rulebook.loaded {
+        if s.rulebook.loading { return "Loading rules…" }
+        return if s.rulebook.fault != "" { s.rulebook.fault.clone() } else { "Rules couldn’t be read." }
+    }
+    if rbi_skipped(s) == s.rulebook.intake.filters.len() { return "No filters to import." }
+    if rbi_count(s) == 0 { return "Choose at least one filter." }
+    ""
+}
+
+// The steps.
+
+fn rbi_reset(mut s: Shell) {
+    s.rulebook.intake = RuleIntake {}
+}
+
+/// The review, the keys on the row that goes on: the account while none is chosen, else the
+/// row that asks before anything is imported. Never on a filter's tick.
+fn rbi_show(mut s: Shell) {
+    rbi_review(mut s)
+    let row: u64 = if s.rulebook.intake.fault != "" || !rbi_allowed(s, s.rulebook.intake.account) { 0 } else { 1 }
+    rba_page_at(mut s, .Import, row)
+}
+
+/// The review again from a step that changed nothing, while there is one to show.
+fn rbi_again(mut s: Shell) {
+    if s.rulebook.intake.step == RuleImportStep.Review || s.rulebook.intake.step == RuleImportStep.Saving { rbi_show(mut s) }
+}
+
+/// The review with no filters: only why the file can't be used, and the way to choose another.
+fn rbi_fault(mut s: Shell, words: str) {
+    s.rulebook.intake.step = .Review
+    s.rulebook.intake.filters.clear()
+    s.rulebook.intake.fault = words.clone()
+    rba_page_at(mut s, .Import, 0)
+}
+
+/// "Import Thunderbird filters…": the import waits for its file. The menu is put away, the
+/// host shows the system's panel after the next frame (`rule_import_panel`), and the rules
+/// kept are read meanwhile. An import begun before is forgotten: its answers are dropped.
+pub fn rule_import_start(mut s: Shell) {
+    let token = s.next_ticket
+    s.next_ticket += 1
+    s.rulebook.intake = RuleIntake { step: .Asking, token }
+    s.rulebook.loading = true
+    s.rulebook.fault = ""
+    request(mut s, .Rule { ask: .List })
+    if s.palette.open { red_palette_close(mut s) }
+}
+
+/// One file, chosen by the person in the system's own panel. On the Mac and on Windows that
+/// is the panel a draft's files are chosen in, the one there that lists every file; it can
+/// take several, and more than one is refused whole. On Linux it is the single-file panel.
+fn rbi_choose() -> RbiChoice needs { NativeDesktop } {
+    if std.os.macos() {
+        let path = panel_path(1, "")
+        if path == "" { return .Cancelled }
+        // The rest of a multiple selection is taken off the panel's list and never used.
+        let more: u64 = 0
+        while more < 100 && panel_path(4, "") != "" { more += 1 }
+        if more > 0 { return .Several }
+        return .File { path }
+    }
+    if std.os.linux() {
+        let cap: u64 = 4096
+        let storage = std.buf.filled<u8>(cap, 0)
+        let count = {
+            let target = std.buf.slice_mut<u8>(mut storage, 0, cap)
+            NativeDesktop.panel(0, "", mut target)
+        }
+        if count == 0 { return .Cancelled }
+        // GTK is not installed, or the path is longer than a path can be.
+        if count > cap { return .Failed }
+        let bytes = storage.view_of()
+        let path = std.text.from_utf8_slice(bytes[0..count]) ?? ""
+        if path == "" { return .Failed }
+        return .File { path }
+    }
+    let .Some(group) = desktop_attachments(1) else { return .Several }
+    if group.len() == 0 { return .Cancelled }
+    if group.len() > 1 { return .Several }
+    .File { path: group[0].clone() }
+}
+
+/// The host's turn for an import that waits for its file (host.blood `desktop`), after the
+/// frame that put the menu away: the system's panel, and the file it answers. Cancelling
+/// forgets the import. Returns whether there was one waiting.
+pub fn rule_import_panel(mut s: Shell) -> bool needs { NativeDesktop } {
+    if s.rulebook.intake.step != RuleImportStep.Asking { return false }
+    if s.draft.open {
+        rbi_reset(mut s)
+        return true
+    }
+    match rbi_choose() {
+        .Cancelled => rbi_reset(mut s)
+        .Failed => rbi_fault(mut s, RBI_NO_PANEL)
+        .Several => rbi_fault(mut s, RBI_ONE_FILE)
+        .File { path } => {
+            let _ = rule_import_file(mut s, path)
+        }
+    }
+    true
+}
+
+/// The file the person chose, by the panel or by a capture's `--file`: the one request that
+/// reads it is queued with its path, and the review opens to wait for the answer. The rules
+/// it may become get their ids here, so importing the same choice twice adds nothing twice.
+/// Returns false, and takes nothing, when no import waits for a file or none was named.
+pub fn rule_import_file(mut s: Shell, path: str) -> bool {
+    if s.rulebook.intake.step != RuleImportStep.Asking { return false }
+    if path == "" {
+        rbi_reset(mut s)
+        return false
+    }
+    let seed = "${s.clock.now_ms}:${s.next_ticket}:${s.rulebook.rules.len()}"
+    s.next_ticket += 1
+    s.rulebook.intake.batch = rule_new_id(seed)
+    s.rulebook.intake.step = .Reading
+    let token = s.rulebook.intake.token
+    request(mut s, .Rule { ask: .Filters { path: path.clone(), token } })
+    rba_page(mut s, .Import)
+    true
+}
+
+/// The page that chooses the account. Not while the import is on its way.
+pub fn rule_import_accounts(mut s: Shell) {
+    if s.rulebook.intake.step == RuleImportStep.Review && s.rulebook.intake.fault == "" {
+        rba_page(mut s, .ImportAccount)
+        return
+    }
+    rbi_again(mut s)
+}
+
+/// The account the rules are for: one of those the import may be for, and it is found again
+/// here. The folders and the rules kept are that account's, so the review is made again.
+pub fn rule_import_account(mut s: Shell, id: str) {
+    if s.rulebook.intake.step != RuleImportStep.Review {
+        rbi_again(mut s)
+        return
+    }
+    if rbi_allowed(s, id) {
+        s.rulebook.intake.account = id.clone()
+        s.rulebook.intake.failed = false
+    } else {
+        s.say("That account isn’t here anymore.", .Warn, "", .Nothing, 5000)
+    }
+    rbi_show(mut s)
+}
+
+/// A filter ticked in or out: only one the account can take, and not while the import is
+/// on its way. The menu stays as it is, its words and its cursor too.
+pub fn rule_import_toggle(mut s: Shell, filter: u64) {
+    if s.rulebook.intake.step != RuleImportStep.Review || filter >= s.rulebook.intake.filters.len() { return }
+    rbi_review(mut s)
+    if s.rulebook.intake.filters[filter].held == "" {
+        let ticked = !s.rulebook.intake.filters[filter].picked
+        s.rulebook.intake.filters[filter].picked = ticked
+    }
+    rba_refresh(mut s)
+}
+
+/// The question before anything is imported, once there is something to import; else the
+/// review stays up and the notice says what is missing.
+pub fn rule_import_confirm(mut s: Shell) {
+    if s.rulebook.intake.step != RuleImportStep.Review || s.rulebook.intake.fault != "" {
+        rbi_again(mut s)
+        return
+    }
+    rbi_review(mut s)
+    let why = rbi_unready(s)
+    if why != "" {
+        s.say(why, .Warn, "", .Nothing, 6000)
+        rbi_show(mut s)
+        return
+    }
+    rba_page(mut s, .ImportConfirm)
+}
+
+/// Back to the review from its accounts or its question: nothing changed.
+pub fn rule_import_back(mut s: Shell) {
+    rbi_again(mut s)
+}
+
+fn rbi_three(n: u64) -> str {
+    if n < 10 { return "00${n}" }
+    if n < 100 { return "0${n}" }
+    "${n}"
+}
+
+/// The ticked filters the account can take, as the list of rules `ImportRules` is sent: each
+/// for that account alone, for the matching message only, turned off, with the filter's name
+/// and an id made of the import's own and the filter's place in the file. `ids` gets the ids.
+fn rbi_rules(s: Shell, mut ids: Vec<str>) -> str {
+    let it = s.rulebook.intake
+    let parts: Vec<str> = []
+    for i in 0..it.filters.len() {
+        let f = it.filters[i]
+        if !f.picked || f.held != "" { continue }
+        let id = "${it.batch}-${rbi_three(i)}"
+        parts.push(rule_json(RuleItem {
+            id: id.clone(), name: f.name.clone(), message_only: true, when: f.when.clone(), then: f.then.clone(),
+            account: it.account.clone(), on: false, revision: 1
+        }))
+        ids.push(move id)
+    }
+    let joined = std.text.join(parts, ",")
+    "[${joined}]"
+}
+
+/// The question's own row: the import itself. The review is made once more, and what is
+/// ticked and still importable goes to the store in one command. The review comes back to
+/// wait for the answer.
+pub fn rule_import_keep(mut s: Shell) {
+    if s.rulebook.intake.step != RuleImportStep.Review || s.rulebook.intake.fault != "" {
+        rbi_again(mut s)
+        return
+    }
+    rbi_review(mut s)
+    let why = rbi_unready(s)
+    if why != "" {
+        s.say(why, .Warn, "", .Nothing, 6000)
+        rbi_show(mut s)
+        return
+    }
+    if !rba_begin(mut s) {
+        rbi_show(mut s)
+        return
+    }
+    let ids: Vec<str> = []
+    let json = rbi_rules(s, mut ids)
+    let account = s.rulebook.intake.account.clone()
+    let token = s.rulebook.intake.token
+    s.rulebook.intake.step = .Saving
+    s.rulebook.intake.failed = false
+    request(mut s, .Rule { ask: .Import { account, json, ids, token } })
+    rbi_show(mut s)
+}
+
+/// The rules were read again while a review is up (`rule_answer`): what the account keeps
+/// already may have changed.
+pub fn rule_import_recheck(mut s: Shell) {
+    if s.rulebook.intake.step == RuleImportStep.Review && rbi_here(s) { rbi_review(mut s) }
+}
+
+// What the worker and the store answer.
+
+/// Whether `text` can be shown as it is: 1 to `max` bytes and no control character.
+fn rbi_plain(text: str, max: u64) -> bool {
+    if text.len() == 0 || text.len() > max { return false }
+    for c in text.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { return false }
+    }
+    true
+}
+
+/// Whether the store would call `text` blank (libs/post `org_mt_blank`, the same measure).
+fn rbi_blank(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b < 128 {
+            if b != ' ' && b != '\t' && b != '\n' && b != '\r' && b != 11 && b != 12 { return false }
+            i += 1
+        } else {
+            let d = std.text.decode_char(text, i)
+            if !std.text.is_whitespace(d.c) { return false }
+            i += d.len
+        }
+    }
+    true
+}
+
+/// A condition an import may bring: a file attached, or one header compared with words. It
+/// is written again from its parts, so nothing of the worker's own JSON is kept.
+fn rbi_when(v: std.json.Value) -> Option<RuleTerm> {
+    let t = rule_read_when(v)
+    if !rule_when_known(t) { return .None }
+    if t.tag == "attachment" { return .Some(RuleTerm { tag: "attachment", raw: "{\"is\":\"attachment\"}" }) }
+    if t.tag != "header" || !rbi_plain(t.value, 1024) { return .None }
+    .Some(rule_when_header(t.field, t.op, t.value))
+}
+
+/// An action an import may bring: mark as read, star, or move to a folder named whole.
+fn rbi_then(v: std.json.Value) -> Option<RuleTerm> {
+    let t = rule_read_then(v)
+    if t.field != "" || t.op != "" { return .None }
+    if t.tag == "read" || t.tag == "star" {
+        if t.value != "" { return .None }
+        return .Some(rule_then_plain(t.tag))
+    }
+    if t.tag != "move" || !rbi_plain(t.value, 2048) { return .None }
+    .Some(rule_then_named("move", t.value))
+}
+
+/// How many members an object has; 0 for anything else.
+fn rbi_members(v: std.json.Value) -> u64 {
+    if v is .Object { keys, values } && keys.len() == values.len() { return keys.len() }
+    0
+}
+
+/// One filter of the answer: its name and its tick with why it was skipped, or with 1 to 32
+/// conditions and 1 to 16 actions, each of a kind an import may bring and a move only as the
+/// last. Anything else is no filter, and the whole answer is refused. One whose words the
+/// store would call blank is listed as skipped: it is never sent to be refused there.
+fn rbi_filter(v: std.json.Value) -> Option<RuleFilter> {
+    let members = rbi_members(v)
+    if members != 3 && members != 4 { return .None }
+    let .Str { value: name } = field(v, "name") else { return .None }
+    if !rbi_plain(name, 256) { return .None }
+    let .Bool { value: picked } = field(v, "selected") else { return .None }
+    if members == 3 {
+        let .Str { value: skip } = field(v, "skip") else { return .None }
+        if !rbi_plain(skip, 120) { return .None }
+        return .Some(RuleFilter { name: name.clone(), picked, skip: skip.clone() })
+    }
+    let .List { items: conditions } = field(v, "when") else { return .None }
+    let .List { items: actions } = field(v, "then") else { return .None }
+    if conditions.len() == 0 || conditions.len() > 32 || actions.len() == 0 || actions.len() > 16 { return .None }
+    let f = RuleFilter { name: name.clone(), picked }
+    let blank = false
+    for i in 0..conditions.len() {
+        let .Some(t) = rbi_when(conditions.get(i)) else { return .None }
+        if t.tag == "header" && rbi_blank(t.value) { blank = true }
+        f.when.push(move t)
+    }
+    for i in 0..actions.len() {
+        let .Some(t) = rbi_then(actions.get(i)) else { return .None }
+        if t.tag == "move" {
+            // Flags are set before the message leaves the inbox, and it leaves once.
+            if i + 1 != actions.len() { return .None }
+            if rbi_blank(t.value) { blank = true }
+        }
+        f.then.push(move t)
+    }
+    if blank { return .Some(RuleFilter { name: name.clone(), picked, skip: RBI_BLANK.clone() }) }
+    f.does = rbm_cut("${rule_when_line(f.when)} → ${rule_then_line(f.then)}", 160)
+    .Some(move f)
+}
+
+/// The worker's whole answer, checked: one member, either why the file can't be used (one
+/// short line) or 1 to 500 filters.
+fn rbi_decode(data: std.json.Value) -> Option<RbiFile> {
+    if rbi_members(data) != 1 { return .None }
+    if field(data, "fault") is .Str { value: words } {
+        if !rbi_plain(words, 120) { return .None }
+        return .Some(RbiFile { fault: words.clone() })
+    }
+    let .List { items } = field(data, "filters") else { return .None }
+    if items.len() == 0 || items.len() > 500 { return .None }
+    let file = RbiFile {}
+    for i in 0..items.len() {
+        let .Some(f) = rbi_filter(items.get(i)) else { return .None }
+        file.filters.push(move f)
+    }
+    .Some(move file)
+}
+
+/// The file was read (`rule_answer`). False when the answer is not what the reader promises:
+/// the request then fails as any refused one does. The filters are taken only while the
+/// review that asked for them is still up and still waits: after Escape, or once another
+/// import began, the answer is dropped and nothing opens. With exactly one account an import
+/// can be for, that account is chosen; with several the person chooses.
+pub fn rule_import_read(mut s: Shell, token: u64, data: std.json.Value) -> bool {
+    let .Some(file) = rbi_decode(data) else { return false }
+    if s.rulebook.intake.step != RuleImportStep.Reading || s.rulebook.intake.token != token { return true }
+    if !rule_import_owns(s) {
+        rbi_reset(mut s)
+        return true
+    }
+    let RbiFile { fault, filters } = move file
+    if fault != "" {
+        rbi_fault(mut s, fault)
+        return true
+    }
+    s.rulebook.intake.filters = move filters
+    s.rulebook.intake.fault = ""
+    s.rulebook.intake.failed = false
+    s.rulebook.intake.step = .Review
+    let allowed = rbi_accounts(s)
+    if allowed.len() == 1 { s.rulebook.intake.account = allowed[0].clone() }
+    rbi_show(mut s)
+    true
+}
+
+/// The file's request failed (`rule_failed`): the worker is away, or its answer was refused.
+/// A review that still waits says so in the file's place; nothing is said twice.
+pub fn rule_import_unread(mut s: Shell, token: u64) -> str {
+    if s.rulebook.intake.step == RuleImportStep.Reading && s.rulebook.intake.token == token {
+        if rule_import_owns(s) { rbi_fault(mut s, RBI_UNREAD) } else { rbi_reset(mut s) }
+    }
+    ""
+}
+
+/// `ImportRules` answered (`rule_answer`, after the rules were taken): what was added is the
+/// rules of this import's ids that are kept now. The import is over; a menu still on it
+/// shows the rules, where each new one stands turned off.
+pub fn rule_import_done(mut s: Shell, ids: Vec<str>, token: u64) {
+    s.rulebook.busy = false
+    let added: u64 = 0
+    for r in s.rulebook.rules {
+        if ids.contains(r.id) { added += 1 }
+    }
+    if s.rulebook.intake.step == RuleImportStep.Saving && s.rulebook.intake.token == token {
+        let here = rbi_here(s)
+        rbi_reset(mut s)
+        if here { rba_page(mut s, .List) }
+    }
+    let words = if added == 0 { "These rules are already here" }
+        else if added == 1 { "Imported 1 rule · Off" }
+        else { "Imported ${fmt_count(added)} rules · Off" }
+    s.say(words, .Quiet, "", .Nothing, 5000)
+}
+
+/// `ImportRules` was refused (`rule_failed`): nothing was added. A review still up says so
+/// over its rows and can be sent again; otherwise the notice says it, in the words returned.
+pub fn rule_import_refused(mut s: Shell, token: u64) -> str {
+    s.rulebook.busy = false
+    if s.rulebook.intake.step == RuleImportStep.Saving && s.rulebook.intake.token == token {
+        s.rulebook.intake.step = .Review
+        if rbi_here(s) {
+            s.rulebook.intake.failed = true
+            rba_refresh(mut s)
+            return ""
+        }
+    }
+    "Couldn’t import rules"
+}
+
+// The menu's pages.
+
+/// What the menu's field says before anything is typed (`rule_menu_hint`).
+pub fn rule_import_hint(s: Shell) -> str {
+    if s.rulebook.page == RulePage.ImportAccount { return "Import into…" }
+    if s.rulebook.page == RulePage.ImportConfirm { return "Import these rules?" }
+    if s.rulebook.intake.step == RuleImportStep.Reading || s.rulebook.intake.fault != "" { return "Thunderbird filters" }
+    "Search filters"
+}
+
+/// The one quiet line in the rows' place (`rule_menu_empty`).
+pub fn rule_import_empty(s: Shell, typed: bool) -> str {
+    if s.rulebook.page == RulePage.ImportAccount { return if typed { "No account matches" } else { "No accounts yet" } }
+    if s.rulebook.page == RulePage.Import {
+        if s.rulebook.intake.step == RuleImportStep.Reading { return "Reading filters…" }
+        if typed { return "No filters match" }
+    }
+    "No commands match"
+}
+
+/// The review: the account the rules are for, the row that asks before they are imported
+/// (with what it still needs), then every filter in the file's order: one the account can
+/// take with what it does and its tick, any other with why it was skipped and nothing to
+/// press. A file that can't be used has only the way to choose another.
+fn rbi_review_rows(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let it = s.rulebook.intake
+    if it.step == RuleImportStep.Reading { return }
+    if it.fault != "" {
+        pal_offer(mut table, mut hits, q, "Choose another file…", "", "", "import thunderbird filters again retry", .Rule { go: .Import })
+        pal_offer(mut table, mut hits, q, "All rules", "", "", "back list cancel", .Rule { go: .List })
+        return
+    }
+    if it.step == RuleImportStep.Review || it.step == RuleImportStep.Saving {
+        if rbi_allowed(s, it.account) {
+            let other = if rbi_accounts(s).len() > 1 { "Change" } else { "" }
+            pal_offer(mut table, mut hits, q, "In ${rule_account_name(s, it.account)}", rbm_pair(rbm_address(s, it.account), other), "",
+                "account mailbox", .Rule { go: .ImportAccounts })
+        } else {
+            pal_offer(mut table, mut hits, q, "Choose an account…", "", "", "account mailbox", .Rule { go: .ImportAccounts })
+        }
+        let why = rbi_unready(s)
+        let count = rbi_count(s)
+        let title = if why != "" { "Import…" } else if count == 1 { "Import 1 rule…" } else { "Import ${fmt_count(count)} rules…" }
+        pal_offer(mut table, mut hits, q, title, why, "", "add keep save rules", .Rule { go: .ImportConfirm })
+        for i in 0..it.filters.len() {
+            let f = it.filters[i]
+            if f.held == "" {
+                pal_offer(mut table, mut hits, q, rbm_cut(f.name, 48), f.does, "", "filter", .Rule { go: .ImportToggle { filter: i } })
+            } else {
+                pal_offer(mut table, mut hits, q, rbm_cut(f.name, 48), "Skipped · ${f.held}", "", "filter", Act.Noop)
+            }
+        }
+    }
+    pal_offer(mut table, mut hits, q, "All rules", "", "", "back list cancel", .Rule { go: .List })
+}
+
+/// The accounts an import can be for, then the way back.
+fn rbi_account_rows(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let allowed = rbi_accounts(s)
+    for a in s.dir.accounts {
+        if !allowed.contains(a.id) { continue }
+        let title = if a.name != "" { a.name.clone() } else { a.address.clone() }
+        let address = if a.name != "" { a.address.clone() } else { "" }
+        let detail = if a.id == s.rulebook.intake.account { rbm_pair(address, "Chosen") } else { address.clone() }
+        pal_offer(mut table, mut hits, q, title, detail, "", a.address, .Rule { go: .ImportAccount { id: a.id.clone() } })
+    }
+    pal_offer(mut table, mut hits, q, "Back to filters", "", "", "cancel review", .Rule { go: .ImportBack })
+}
+
+/// The question before the import. The row under the keys goes back and imports nothing.
+fn rbi_confirm_rows(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let count = rbi_count(s)
+    let title = if count == 1 { "Import 1 rule" } else { "Import ${fmt_count(count)} rules" }
+    pal_offer(mut table, mut hits, q, "Back to filters", "Nothing is imported yet", "", "cancel no review", .Rule { go: .ImportBack })
+    pal_offer(mut table, mut hits, q, title, "Into ${rule_account_name(s, s.rulebook.intake.account)}, turned off", "",
+        "yes confirm add keep save", .Rule { go: .ImportKeep })
+}
+
+/// The rows of the import's page on screen (`rule_menu`).
+pub fn rule_import_menu(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.rulebook.page == RulePage.ImportAccount {
+        rbi_account_rows(s, q, mut table, mut hits)
+    } else if s.rulebook.page == RulePage.ImportConfirm {
+        rbi_confirm_rows(s, q, mut table, mut hits)
+    } else {
+        rbi_review_rows(s, q, mut table, mut hits)
+    }
+}
+
+// The drawing.
+
+/// The line over the review's rows: what will happen, in the Rust sheet's words and order.
+fn rbi_heading(s: Shell) -> str {
+    let it = s.rulebook.intake
+    if it.step == RuleImportStep.Reading { return "Thunderbird filters" }
+    if it.fault != "" { return it.fault.clone() }
+    if it.step == RuleImportStep.Saving { return "Importing…" }
+    if it.failed { return "Couldn’t import these rules. Try again." }
+    if rbi_accounts(s).len() == 0 { return "Add an account first." }
+    let skipped = rbi_skipped(s)
+    if skipped == it.filters.len() { return "No filters to import." }
+    if skipped == 0 { return "Imported rules stay off until you turn them on." }
+    "${skipped} skipped. Imported rules stay off until you turn them on."
+}
+
+/// Whether that line says something went wrong.
+fn rbi_alarm(s: Shell) -> bool {
+    let it = s.rulebook.intake
+    if it.step == RuleImportStep.Reading || it.step == RuleImportStep.Saving { return false }
+    it.fault != "" || it.failed
+}
+
+/// The quiet line over the rows, spoken once and taking one row slot (spaces_menu.blood
+/// `spm_heading`'s box and type).
+fn rbi_heading_line(text: str, color: ui.Color, mut v: ui.slab.View<Act>) {
+    let box = v.col("heading", .Fill, .Fixed(HEADING_H - ROW_INSET), 0.0)
+    v.pad(insets(ROW_INSET + PAL_WORDS_X, 16.0, ROW_INSET + 12.0, 0.0))
+    v.describe(0, text)
+    let words = v.col("words", .Fill, .Fill, 0.0)
+    v.decorative()
+    line(mut v, "title", text, .Fill, 16.0, font(PT_DAY, ui.FACE_SEMIBOLD), color)
+    v.end(move words)
+    v.end(move box)
+}
+
+/// A filter the account can take: `pal_row`'s layout with switch semantics and a check mark
+/// at its end while it is ticked (spaces_menu.blood `spm_row`).
+fn rbi_tick_row(s: Shell, k: Look, item: PaletteItem, filter: u64, index: u64, under: bool, mut v: ui.slab.View<Act>) {
+    let ticked = filter < s.rulebook.intake.filters.len() && s.rulebook.intake.filters[filter].picked
+    let said = if item.detail.len() > 0 { "${item.title}. ${item.detail}" } else { item.title.clone() }
+    let cell = v.col_ix(index, .Fill, .Fixed(PALETTE_ROW_H), 0.0)
+    let box = v.stack("row", .Fill, .Fill)
+    let _ = hit(mut v, "pick", said, if under { k.sheet_lift } else { ui.Color.clear() }, k.sheet_lift, s.hover,
+        R_SHEET_ROW, Act.PalettePick { index })
+    v.describe_switch(ticked)
+    let words = v.aligned("words", .Fill, .Fill, 10.0, .Baseline)
+    v.decorative()
+    v.pad(insets(PAL_WORDS_X, 13.5, 12.0, 0.0))
+    line(mut v, "title", item.title, .Hug, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR),
+        if under || ticked { k.text } else { k.muted })
+    line(mut v, "detail", item.detail, .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.faint)
+    if ticked { symbol(mut v, "tick", "checkmark", 12.0, 11.0, k.muted) }
+    v.end(move words)
+    v.end(move box)
+    v.end(move cell)
+}
+
+/// A skipped filter: the same line a tone back, with nothing to press. The keys can rest on
+/// it, and a screen reader hears its name and why it was skipped as one sentence.
+fn rbi_skipped_row(k: Look, item: PaletteItem, index: u64, under: bool, mut v: ui.slab.View<Act>) {
+    let cell = v.col_ix(index, .Fill, .Fixed(PALETTE_ROW_H), 0.0)
+    if under { v.style(ui.slab.Style { fill_color: .Some(k.sheet_lift), radius: R_SHEET_ROW }) }
+    v.describe(0, "${item.title}. ${item.detail}")
+    let words = v.aligned("words", .Fill, .Fill, 10.0, .Baseline)
+    v.decorative()
+    v.pad(insets(PAL_WORDS_X, 13.5, 12.0, 0.0))
+    line(mut v, "title", item.title, .Hug, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), if under { k.muted } else { k.faint })
+    line(mut v, "detail", item.detail, .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.faint)
+    v.end(move words)
+    v.end(move cell)
+}
+
+fn rbi_draw_row(s: Shell, k: Look, item: PaletteItem, index: u64, under: bool, mut v: ui.slab.View<Act>) {
+    if item.act is .Rule { go: .ImportToggle { filter } } {
+        rbi_tick_row(s, k, item, filter, index, under, mut v)
+    } else if item.act is .Noop {
+        rbi_skipped_row(k, item, index, under, mut v)
+    } else {
+        pal_row(s, k, item, index, under, mut v)
+    }
+}
+
+/// The rows' block of the sheet on an import's review (`pal_rows`): the line that says what
+/// will happen, then the menu's own column of rows with the window that follows the cursor,
+/// or one quiet line while the file is read or nothing typed is found.
+pub fn rule_import_rows(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) {
+    rbi_heading_line(rbi_heading(s), if rbi_alarm(s) { k.warn } else { k.faint }, mut v)
+    let fit: u64 = if room > 1 { room - 1 } else { 1 }
+    let n = s.palette.items.len()
+    let list = v.col("rows", .Fill, .Hug, 0.0)
+    v.pad(insets(ROW_INSET, ROW_INSET, ROW_INSET, 6.0))
+    if n == 0 {
+        let cell = v.col("none", .Fill, .Fixed(PALETTE_ROW_H), 0.0)
+        v.pad(insets(PAL_WORDS_X, 13.5, PAL_WORDS_X, 0.0))
+        line(mut v, "why", rule_menu_empty(s), .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.muted)
+        v.end(move cell)
+    } else {
+        let cursor = std.num.min<u64>(s.palette.cursor, n - 1)
+        let first = std.num.min<u64>(s.palette.first, cursor)
+        if cursor >= first + fit { first = cursor + 1 - fit }
+        let end = std.num.min<u64>(n, first + fit)
+        for i in first..end { rbi_draw_row(s, k, s.palette.items[i], i, i == cursor, mut v) }
+    }
+    v.end(move list)
+}

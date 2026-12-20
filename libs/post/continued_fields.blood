@@ -1,0 +1,142 @@
+/// A continued draft keeps each recipient in one place, the chain it answers and copies of
+/// its intact files. The store also keeps how the provider's copy looked before the first edit.
+namespace post
+
+/// One entry per mailbox, with the quotes its name needs even when it stands alone.
+pub fn cd_entries(line: str) -> Vec<str> {
+    let list: Vec<letter.Address> = []
+    let _ = letter.address_parse(line, 0, line.len(), mut list)
+    let out: Vec<str> = []
+    for address in list {
+        if address.mailbox.len() > 0 { out.push(letter.address_text([address.clone()])) }
+    }
+    out
+}
+
+/// A single mailbox compares by address alone. Anything else compares as written, trimmed
+/// at both ends. Neither comparison distinguishes ASCII case.
+pub fn cd_key(entry: str) -> str {
+    let list: Vec<letter.Address> = []
+    if letter.address_parse(entry, 0, entry.len(), mut list) && list.len() == 1 {
+        return lower(list[0].mailbox)
+    }
+    lower(entry.trim())
+}
+
+/// The three recipient lists as the local draft keeps them.
+pub struct cd_Lists {
+    to: Vec<str> = []
+    cc: Vec<str> = []
+    bcc: Vec<str> = []
+}
+
+/// A recipient's first place: which list (To, Cc, Bcc) and where in it.
+priv struct cd_Seen {
+    key: str
+    list: u8
+    at: u64
+}
+
+/// A later name can replace a bare address, never a name already kept.
+priv fn cd_name(mut list: Vec<str>, at: u64, entry: str) {
+    if !list[at].contains("<") && entry.contains("<") { list[at] = entry.clone() }
+}
+
+/// A duplicate can supply a name without moving the recipient to another list.
+priv fn cd_include(entry: str, list: u8, mut seen: Vec<cd_Seen>, mut out: cd_Lists) {
+    let key: str = cd_key(entry)
+    for prior in seen {
+        if prior.key != key { continue }
+        if prior.list == 0 { cd_name(mut out.to, prior.at, entry) }
+        else if prior.list == 1 { cd_name(mut out.cc, prior.at, entry) }
+        else { cd_name(mut out.bcc, prior.at, entry) }
+        return
+    }
+    if list == 0 {
+        seen.push(cd_Seen { key, list, at: out.to.len() })
+        out.to.push(entry.clone())
+    } else if list == 1 {
+        seen.push(cd_Seen { key, list, at: out.cc.len() })
+        out.cc.push(entry.clone())
+    } else {
+        seen.push(cd_Seen { key, list, at: out.bcc.len() })
+        out.bcc.push(entry.clone())
+    }
+}
+
+/// Each address appears once, at its first place across To, then Cc, then Bcc.
+pub fn cd_normalize(to: Vec<str>, cc: Vec<str>, bcc: Vec<str>) -> cd_Lists {
+    let out: cd_Lists = cd_Lists {}
+    let seen: Vec<cd_Seen> = []
+    for entry in to { cd_include(entry, 0, mut seen, mut out) }
+    for entry in cc { cd_include(entry, 1, mut seen, mut out) }
+    for entry in bcc { cd_include(entry, 2, mut seen, mut out) }
+    out
+}
+
+/// Subjects and recipient entries have byte limits and admit no control characters.
+priv fn cd_line_fits(text: str, max: u64) -> bool {
+    if text.len() > max { return false }
+    for c in text.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { return false }
+    }
+    true
+}
+
+/// The limit applies to each whole entry, its display name included.
+priv fn cd_list_fits(list: Vec<str>) -> bool {
+    for entry in list {
+        if !cd_line_fits(entry, 512) { return false }
+    }
+    true
+}
+
+/// Whether the draft fits without cutting its body, subject or recipients short.
+pub fn cd_fits(lists: cd_Lists, subject: str, body: str) -> bool {
+    body.len() <= 1_048_576 && cd_line_fits(subject, 2048)
+        && lists.to.len() + lists.cc.len() + lists.bcc.len() <= 100
+        && cd_list_fits(lists.to) && cd_list_fits(lists.cc) && cd_list_fits(lists.bcc)
+}
+
+/// Each id once, oldest first, with the message the draft answers always last.
+pub fn cd_refs(mail: letter.Mail) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in mail.references {
+        if mail.in_reply_to.len() > 0 && id == mail.in_reply_to { continue }
+        if !out.contains(id) { out.push(id.clone()) }
+    }
+    if mail.in_reply_to.len() > 0 { out.push(mail.in_reply_to.clone()) }
+    out
+}
+
+/// Inline pictures below 2 KiB are usually spacers, tracking pixels or icons.
+priv fn cd_picture(file: letter.Attachment) -> bool {
+    file.inline && !file.damaged && file.data.len() >= 2048 && lower(file.mime).starts_with("image/")
+}
+
+/// The parts to copy: files first, then inline pictures, each in message order. Damaged
+/// parts no longer hold the bytes that were sent.
+pub fn cd_files(mail: letter.Mail) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..mail.attachments.len() {
+        if !mail.attachments[i].inline && !mail.attachments[i].damaged { out.push(i) }
+    }
+    for i in 0..mail.attachments.len() {
+        if cd_picture(mail.attachments[i]) { out.push(i) }
+    }
+    out
+}
+
+/// The provider's `CopyLook` tuple: subject, To addresses, date and Message-ID or null.
+pub fn cd_look(subject: str, to: Vec<str>, date_ms: i64, mid: str) -> str {
+    let o: Out = Out.new()
+    o.list()
+    o.text(subject)
+    o.list()
+    for entry in to { o.text(cd_key(entry)) }
+    o.end_list()
+    o.int(date_ms)
+    if mid.trim().len() == 0 { o.null() } else { o.text(mid) }
+    o.end_list()
+    o.finish()
+}

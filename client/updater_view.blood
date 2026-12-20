@@ -1,0 +1,41 @@
+/// Settings › Updates section (called from `native_prefs` in native_settings.blood).
+namespace crypt
+
+const UPV_NOTE_H: f32 = 22.0
+
+fn upv_has_note(s: Shell) -> bool {
+    s.native.update.message != ""
+}
+
+pub fn updater_prefs_height(s: Shell) -> f32 {
+    let note: f32 = if upv_has_note(s) { UPV_NOTE_H } else { 0.0 }
+    HEADING_H + PRF_ROW_H + note
+}
+
+pub fn updater_prefs(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+    prf_heading(k, "updates", "Updates", mut v)
+    let info = s.native.info
+    let tag = if std.os.macos() && !info.signed { " · unsigned" } else { "" }
+    let ver_line = "Crypt ${info.version} (${info.build})${tag}"
+
+    let row = v.aligned("update-row", .Fill, .Fixed(PRF_ROW_H), 12.0, .Center)
+    label(mut v, "version", ver_line, font(PT_CONTROL, ui.FACE_REGULAR), k.text)
+    v.spacer("gap", .Fill, .Fixed(1.0))
+    let st = s.native.update.status
+    let btn_label = match st {
+        .Checking => "Checking…"
+        .Ready => "Restart to install"
+        .ManualAvailable => "Download…"
+        _ => "Check for updates"
+    }
+    let _ = key_button(mut v, "check", btn_label, 28.0, s, Act.Native { act: NativeAct.UpdatePress })
+    v.end(move row)
+
+    if upv_has_note(s) {
+        let note_row = v.col("update-note", .Fill, .Fixed(UPV_NOTE_H), 0.0)
+        v.pad(insets(0.0, 2.0, 0.0, 0.0))
+        let tone = if st == UpdateStatus.Error { k.text } else { k.faint }
+        line(mut v, "words", s.native.update.message, .Fill, LH_ROW, font(PT_META, ui.FACE_REGULAR), tone)
+        v.end(move note_row)
+    }
+}

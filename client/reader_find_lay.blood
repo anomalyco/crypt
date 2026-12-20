@@ -1,0 +1,197 @@
+/// The find's marks (reader_find.blood): for each unfolded message that has matches a mark can
+/// be laid over, a copy of its document with those matches filled (reader_find_marks.blood
+/// `rf_marked`), which the reader declares in the document's place. A marked paragraph is
+/// set line by line and so declares more nodes than the plain one: the marks are laid only
+/// in the room the unfolded documents leave of `RICH_FRAME_MAX`, measured as the reader
+/// measures a block (`rich_cost`), so they never fold a message or crowd the frame. With no
+/// room there are no marks, and the find still steps.
+namespace crypt
+
+/// Marks laid in one frame at most, the current match's message first.
+const RF_MARKS_MAX: u64 = 64
+
+/// A mark's fill, opaque as `paper` takes one: the accent over the tray at a fifth of its
+/// strength in light and a third in dark, and for the match the reader is on at a third and a
+/// half, as the Rust app marks a find. Dark enough in dark that `paper.band` leaves it as it is.
+pub fn rf_tint(dark: bool, current: bool) -> u32 {
+    if dark {
+        if current { paper.rgb(92, 105, 139) } else { paper.rgb(70, 78, 101) }
+    } else {
+        if current { paper.rgb(182, 197, 245) } else { paper.rgb(211, 220, 248) }
+    }
+}
+
+/// Everything the marks are made from beyond the hits: the current one, the appearance, and
+/// what is unfolded with the nodes it takes (the marks' room is what the frame has left).
+pub fn rf_lay_stamp(s: Shell) -> u64 {
+    let h = std.hash.mix64(s.reader.find.hits_stamp ^ s.reader.find.at)
+    if s.prefs.dark { h = std.hash.mix64(h ^ 1) }
+    for msg in s.reader.messages {
+        let nodes: u64 = if msg.open { msg.nodes + 1 } else { 0 }
+        h = std.hash.mix64(h ^ nodes)
+    }
+    h
+}
+
+/// The marks, made again: the current match's message first, then the other unfolded
+/// messages oldest first, while the frame has room and marks are left to lay.
+pub fn rf_lay(mut s: Shell) {
+    let marked: Vec<RfMarked> = []
+    let total: u64 = 0
+    let n = s.reader.find.hits.len()
+    if n > 0 {
+        let used: u64 = 0
+        for msg in s.reader.messages {
+            if msg.open { used += msg.nodes }
+        }
+        let room: u64 = if RICH_FRAME_MAX > used { RICH_FRAME_MAX - used } else { 0 }
+        let left = RF_MARKS_MAX
+        let at = if s.reader.find.at < n { s.reader.find.at } else { n - 1 }
+        let home = s.reader.find.hits[at].message
+        for pass in 0..2u64 {
+            for i in 0..s.reader.messages.len() {
+                if (pass == 0) != (i == home) { continue }
+                if room == 0 || left == 0 { break }
+                if rf_lay_one(s, i, at, room, left, mut marked) {
+                    let made = marked.len() - 1
+                    room = if room > marked[made].extra { room - marked[made].extra } else { 0 }
+                    left = if left > marked[made].marks { left - marked[made].marks } else { 0 }
+                    total += marked[made].extra
+                }
+            }
+        }
+    }
+    s.reader.find.marked = move marked
+    s.reader.find.extra = total
+}
+
+/// Adds message `i`'s marked document to `marked` when it is unfolded and rendered with
+/// matches a mark can be laid over, and the frame has `room` nodes for what they add. At most
+/// `left` of its matches are marked, the ones round the current match when that is one of
+/// them. With no room for them all the current match alone is marked. True when it was added.
+fn rf_lay_one(s: Shell, i: u64, at: u64, room: u64, left: u64, mut marked: Vec<RfMarked>) -> bool {
+    if i >= s.reader.messages.len() { return false }
+    if !s.reader.messages[i].open || !s.reader.messages[i].doc_ready || s.reader.messages[i].doc.blocks.len() == 0 {
+        return false
+    }
+    // This message's hits are `lo..hi`: the hits stand message by message.
+    let n = s.reader.find.hits.len()
+    let lo = n
+    let hi = n
+    for j in 0..n {
+        if s.reader.find.hits[j].message == i {
+            if lo == n { lo = j }
+            hi = j + 1
+        } else if lo < n {
+            break
+        }
+    }
+    if lo == n { return false }
+    let here = at >= lo && at < hi
+    if hi - lo > left {
+        if here && at - lo > left / 2 { lo = at - left / 2 }
+        if lo + left > hi { lo = hi - left }
+        hi = lo + left
+    }
+    let spans: Vec<RfSpan> = []
+    for j in lo..hi {
+        let h = s.reader.find.hits[j]
+        if !h.whole { spans.push(RfSpan { start: h.start, end: h.end }) }
+    }
+    if spans.len() == 0 { return false }
+    let able = rf_stretches(s.reader.messages[i].doc, s.reader.messages[i].doc.blocks, true)
+    able.sort()
+    let marks = rf_within(spans, able)
+    if marks.len() == 0 { return false }
+    let current = marks.len()
+    if here {
+        let start = s.reader.find.hits[at].start
+        for k in 0..marks.len() {
+            if marks[k].start == start {
+                current = k
+                break
+            }
+        }
+    }
+    let quiet = rf_tint(s.prefs.dark, false)
+    let strong = rf_tint(s.prefs.dark, true)
+    let doc = rf_marked(s.reader.messages[i].doc, marks, current, quiet, strong)
+    let extra = rf_cost(s.reader.messages[i].doc, doc, marks)
+    if extra > room {
+        if current >= marks.len() { return false }
+        let one: Vec<RfSpan> = [marks[current]]
+        doc = rf_marked(s.reader.messages[i].doc, one, 0, quiet, strong)
+        extra = rf_cost(s.reader.messages[i].doc, doc, one)
+        if extra > room { return false }
+        marks = move one
+        current = 0
+    }
+    marked.push(RfMarked {
+        message: i, id: s.reader.messages[i].id.clone(), doc_rev: s.reader.messages[i].doc_rev
+        doc: move doc, marks: marks.len(), extra, stamp: rf_marks_hash(marks, current, s.prefs.dark)
+    })
+    true
+}
+
+/// The nodes the marks add: for each shown block a mark lies in, what the marked block
+/// declares over the plain one by the reader's own measure of a block (`rich_cost`), and a
+/// little over. Both documents hold the same blocks in the same order.
+fn rf_cost(plain: paper.Document, marked: paper.Document, marks: Vec<RfSpan>) -> u64 {
+    let cost: u64 = 0
+    let k: u64 = 0
+    let n = std.num.min<u64>(plain.blocks.len(), marked.blocks.len())
+    for bi in 0..n {
+        let b = plain.blocks[bi]
+        while k < marks.len() && marks[k].end <= b.start { k += 1 }
+        if k >= marks.len() { break }
+        if marks[k].start >= b.end { continue }
+        let after = rich_cost(marked, bi)
+        let before = rich_cost(plain, bi)
+        let more: u64 = if after > before { after - before } else { 0 }
+        cost += more + 4
+    }
+    cost
+}
+
+/// What a marked document's marks are, for the frame's memo: the same marks replay, any
+/// others are declared again. Never 0, which stands for no marks.
+fn rf_marks_hash(marks: Vec<RfSpan>, current: u64, dark: bool) -> u64 {
+    let on: u64 = if current < marks.len() { current + 1 } else { 0 }
+    let h = std.hash.mix64(marks.len() ^ (on << 32))
+    for m in marks {
+        h = std.hash.mix64(h ^ m.start.to_u64())
+        h = std.hash.mix64(h ^ m.end.to_u64())
+    }
+    if dark { h = std.hash.mix64(h ^ 1) }
+    h | 1
+}
+
+/// The marked document that stands for message `index` as it is now: its place in
+/// `Reader.find.marked`. One made from another state of the message is not used.
+pub fn rf_doc(s: Shell, msg: Message, index: u64) -> Option<u64> {
+    if !s.reader.find.open { return .None }
+    for j in 0..s.reader.find.marked.len() {
+        if s.reader.find.marked[j].message == index {
+            if s.reader.find.marked[j].doc_rev == msg.doc_rev && s.reader.find.marked[j].id == msg.id { return .Some(j) }
+            return .None
+        }
+    }
+    .None
+}
+
+/// What a message's marks add to the stamp its memo is taken by: 0 with none, so a message
+/// with no marks keeps the stamp it always had.
+pub fn rf_memo(s: Shell, marked: Option<u64>) -> u64 {
+    if marked is .Some(j) { s.reader.find.marked[j].stamp } else { 0 }
+}
+
+/// The nodes message `index`'s marks declare over its own.
+pub fn rf_extra(s: Shell, msg: Message, index: u64) -> u64 {
+    if rf_doc(s, msg, index) is .Some(j) { s.reader.find.marked[j].extra } else { 0 }
+}
+
+/// The nodes the find adds to the frame: its bar, and what its marks declare over the
+/// documents' own. The window's reserve grows ahead of them (shell.blood `frame_nodes`).
+pub fn rf_nodes(s: Shell) -> u64 {
+    if s.reader.find.open { 64 + s.reader.find.extra } else { 0 }
+}

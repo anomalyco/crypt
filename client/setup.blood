@@ -1,0 +1,564 @@
+/// Adding an account (docs/style.md of the Rust app, "Adding an account"), for a mailbox this
+/// Mac keeps itself: the person types the address, then the server its mail is on, and only
+/// once they press the form's own button, the password, in a secure field of the Mac's own
+/// (native.blood `secure_prompt`). What is typed there is bytes in this process's memory and
+/// nothing else: never drawn, logged, encoded, read from the pasteboard, sent to the service
+/// or kept past the run. Nothing a message or a link says ever fills a field here.
+///
+/// Nothing in this file connects to anything. A sign-in that is ready waits as a `SetupEntry`
+/// until the host's mail worker takes it (`setup_take`) and says what became of it
+/// (`setup_finish`); until then the form says that nothing has been sent.
+namespace crypt
+
+/// The most bytes of a password: what one sign-in can carry (libs/provider `sasl_start`).
+pub const SETUP_SECRET_MAX: u64 = 1024
+
+/// Where adding stands. The form keeps one shape through all of it.
+@derive(Copy, Eq)
+pub enum SetupStep {
+    /// The address alone.
+    Address
+    /// The server the address's mail is on.
+    Server
+    /// The server was submitted with the form's own button: the host asks for the password.
+    Asking
+    /// A sign-in waits in memory for the mail worker. Nothing has been sent anywhere.
+    Held
+    /// The mail worker has the sign-in.
+    Connecting
+}
+
+/// A field of the form.
+@derive(Copy, Eq)
+pub enum SetupField { Address, Host, Port, User }
+
+/// A password as it was typed into the host's secure field: bytes in memory and nowhere
+/// else, with no copy and no encoding. Whoever lets one go overwrites it first (`wipe`); the
+/// one sign-in that sends it to its server takes it as text, once (`reveal`).
+pub struct SetupSecret {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn SetupSecret.len(k: SetupSecret) -> u64 { k.bytes.len() }
+
+/// Overwrites the bytes, then lets them go.
+pub fn SetupSecret.wipe(mut k: SetupSecret) {
+    k.bytes.zeroize()
+    k.bytes.clear()
+}
+
+/// The password as text, for the one sign-in that carries it to its server. Handed over
+/// once: the bytes held here are overwritten as it is made. "" when nothing is held.
+pub fn SetupSecret.reveal(mut k: SetupSecret) -> str {
+    let text = k.bytes.to_str() ?? ""
+    k.wipe()
+    text
+}
+
+/// One sign-in on its way to the mail worker, by value and by no other road: the address the
+/// account is for, the server its mail is on and the sign-in itself. It has no JSON form and
+/// is never a command.
+pub struct SetupEntry {
+    /// Names this entry when its outcome comes back (`setup_finish`).
+    ticket: u64 = 0
+    rejoin: str = ""
+    smtp: bool = false
+    address: str = ""
+    /// A DNS name as the transport takes it (`provider.wire_host`), dialed with TLS from the
+    /// first byte on `port`.
+    host: str = ""
+    port: u16 = 993
+    username: str = ""
+    secret: SetupSecret = SetupSecret {}
+}
+
+/// The form, and the sign-in it made.
+pub struct Setup {
+    guide: SetupGuide = SetupGuide {}
+    /// The host offers adding an account: the mailbox is its own, and it has a secure field
+    /// to take a password in (`setup_offer`). Nothing shows a way in while this is false.
+    google: GoogleForm = GoogleForm {}
+    /// Microsoft's own sign-in for an Outlook or Microsoft 365 mailbox (microsoft_form.blood).
+    microsoft: MicrosoftForm = MicrosoftForm {}
+    offered: bool = false
+    signed: Vec<str> = []
+    bound_server: bool = false
+    open: bool = false
+    step: SetupStep = SetupStep.Address
+    address: ui.TextField = ui.TextField {}
+    host: ui.TextField = ui.TextField {}
+    port: ui.TextField = ui.TextField {}
+    user: ui.TextField = ui.TextField {}
+    /// Typed by the person: neither a new address nor a lookup's answer fills these in again.
+    host_typed: bool = false
+    port_typed: bool = false
+    user_typed: bool = false
+    /// The address the server's fields were last filled for, and looked up for.
+    asked: str = ""
+    rejoin: str = ""
+    smtp: bool = false
+    /// What is wrong, in one sentence, and the field it names (none: said over the button).
+    problem: str = ""
+    problem_at: Option<SetupField> = Option.None
+    /// The sign-in being made: its server once that is submitted, its password once typed.
+    entry: SetupEntry = SetupEntry {}
+    /// The last ticket given out, and the one whose outcome the form waits for (0: none).
+    tickets: u64 = 0
+    waiting: u64 = 0
+}
+
+pub fn on_setup_address(move change: ui.FieldChange) -> Act { Act.SetupEdit { field: SetupField.Address, change: move change } }
+pub fn on_setup_host(move change: ui.FieldChange) -> Act { Act.SetupEdit { field: SetupField.Host, change: move change } }
+pub fn on_setup_port(move change: ui.FieldChange) -> Act { Act.SetupEdit { field: SetupField.Port, change: move change } }
+pub fn on_setup_user(move change: ui.FieldChange) -> Act { Act.SetupEdit { field: SetupField.User, change: move change } }
+
+/// Whether adding an account is offered here. The host says so once, before the first frame:
+/// only for a mailbox it keeps itself (no demo, no service), where it can take a password in
+/// a secure field of its own (native.blood `secure_input`).
+pub fn setup_offer(mut s: Shell, offered: bool) { s.setup.offered = offered }
+
+/// A new form: whatever sign-in the last one held is overwritten first.
+fn setup_reset(mut s: Shell) {
+    s.setup.entry.secret.wipe()
+    let offered = s.setup.offered
+    let tickets = s.setup.tickets
+    let signed = move s.setup.signed
+    let google = google_kept(s.setup.google)
+    let microsoft = microsoft_kept(s.setup.microsoft)
+    s.setup = Setup { offered, tickets, signed, google, microsoft }
+}
+
+/// The server's fields stand still while their sign-in is asked for or waits.
+fn setup_lock(mut s: Shell, on: bool) {
+    s.setup.host.read_only = on
+    s.setup.port.read_only = on
+    s.setup.user.read_only = on
+}
+
+/// Says what is wrong with a field and gives it the keys.
+fn setup_say(mut s: Shell, words: str, at: SetupField) {
+    s.setup.problem = words.clone()
+    s.setup.problem_at = .Some(at)
+    s.focus_next = fid_setup(at)
+}
+
+/// Opens the form on its address, empty. A message being written keeps its page: the form
+/// waits until it is put away.
+pub fn setup_open(mut s: Shell) {
+    if !s.setup.offered || s.setup.open || s.signature.address != "" { return }
+    if s.draft.open {
+        s.prefs_open = false
+        s.say("Close this message to add an account.", .Quiet, "", .Nothing, 5000)
+        return
+    }
+    setup_reset(mut s)
+    s.setup.open = true
+    s.focus_next = fid_setup(.Address)
+}
+
+/// Puts the form away. Nothing is added, and a sign-in it held is overwritten.
+pub fn setup_close(mut s: Shell) {
+    if !s.setup.open { return }
+    setup_reset(mut s)
+    red_blur(mut s)
+}
+
+/// A field's edit, while its step shows it.
+pub fn setup_edit(mut s: Shell, field: SetupField, change: ui.FieldChange) {
+    if !s.setup.open { return }
+    let changed = match field {
+        .Address => s.setup.step is .Address && s.setup.address.apply_change(change) is .Changed
+        .Host => s.setup.step is .Server && s.setup.host.apply_change(change) is .Changed
+        .Port => s.setup.step is .Server && s.setup.port.apply_change(change) is .Changed
+        .User => s.setup.step is .Server && s.setup.user.apply_change(change) is .Changed
+    }
+    if !changed { return }
+    // A field left as the form filled it still follows the address and its lookup.
+    match field {
+        .Address => ()
+        .Host => { s.setup.host_typed = s.setup.host.value != "" }
+        .Port => { s.setup.port_typed = std.text.trim(s.setup.port.value) != (if s.setup.smtp { "465" } else { "993" }) }
+        .User => { s.setup.user_typed = s.setup.user.value != "" && s.setup.user.value != s.setup.asked }
+    }
+    s.setup.problem = ""
+    s.setup.problem_at = .None
+}
+
+/// The address is an account already: its mail, and nothing added.
+fn setup_here(mut s: Shell, account: str) {
+    setup_close(mut s)
+    s.prefs_open = false
+    let at = s.dir.places.len()
+    for i in 0..s.dir.places.len() {
+        if s.dir.places[i].account == account && s.dir.places[i].role == "inbox" {
+            at = i
+            break
+        }
+    }
+    if at < s.dir.places.len() { red_place(mut s, at) }
+    s.say("That address is already in Crypt.", .Quiet, "", .Nothing, 4000)
+}
+
+/// Continue on the address: one whole address goes on to its server. The fields the person
+/// has not typed in are filled for it (the user name is the address, the port 993), and the
+/// service is asked what it knows of the address; the form never waits for that answer.
+/// Reopening an existing mailbox must use its own saved TLS endpoint. This
+/// lookup stays on the worker, and its result belongs to this form alone.
+fn setup_rejoin(mut s: Shell, account: str) {
+    if !s.setup.open { setup_open(mut s) }
+    if !s.setup.open || !(s.setup.step is .Address) { return }
+    let address = ""
+    for a in s.dir.accounts {
+        if a.id == account && (a.imap || (secure_input() && a.google)) {
+            address = a.address.clone()
+            if a.google {
+                setup_reset(mut s)
+                s.setup.open = true
+                s.setup.rejoin = account.clone()
+                s.setup.address.set(address)
+                s.setup.step = .Server
+                s.setup.google.active = true
+                s.focus_next = fid_setup_go()
+                return
+            }
+            break
+        }
+    }
+    if address == "" { return }
+    setup_reset(mut s)
+    s.setup.open = true
+    s.setup.rejoin = account.clone()
+    s.setup.address.set(address)
+    s.setup.asked = address.clone()
+    s.setup.guide = setup_guide(address, false)
+    s.setup.step = .Server
+    setup_lock(mut s, true)
+    request(mut s, .Discover { address, account: account.clone(), smtp: false })
+    s.focus_next = fid_setup_go()
+}
+
+/// Outgoing server settings are offered only after this window authenticated
+/// the incoming account. They never follow a selection from another account.
+fn setup_sending(mut s: Shell, account: str) {
+    if s.setup.open || !s.setup.signed.contains(account) || s.out.online_send.contains(account) { return }
+    setup_open(mut s)
+    if !s.setup.open || !(s.setup.step is .Address) { return }
+    let address = ""
+    for a in s.dir.accounts {
+        if a.id == account && a.imap { address = a.address.clone(); break }
+    }
+    if address == "" { setup_close(mut s); return }
+    s.setup.smtp = true
+    s.setup.rejoin = account.clone()
+    s.setup.address.set(address)
+    s.setup.asked = address.clone()
+    s.setup.guide = setup_guide(address, true)
+    s.setup.port.set("465")
+    s.setup.user.set(address)
+    s.setup.step = .Server
+    setup_lock(mut s, true)
+    request(mut s, .Discover { address, account: account.clone(), smtp: true })
+    s.focus_next = fid_setup(.Host)
+}
+
+fn sending_port(p: u16) -> bool { p != 0 && p != 25 && p != 143 && p != 587 }
+
+fn setup_submit_address(mut s: Shell) {
+    let address = std.text.trim(s.setup.address.value)
+    let why = setup_address_problem(address)
+    if why != "" {
+        setup_say(mut s, why, .Address)
+        return
+    }
+    let here = ""
+    for a in s.dir.accounts {
+        if !a.address.eq_ignore_ascii_case(address) { continue }
+        if a.imap || (secure_input() && a.google) { let account = a.id.clone(); setup_rejoin(mut s, account); return }
+        here = a.id.clone()
+    }
+    if here != "" {
+        setup_here(mut s, here)
+        return
+    }
+    if address != s.setup.address.value { s.setup.address.set(address) }
+    s.setup.guide = setup_guide(address, false)
+    if address != s.setup.asked {
+        if !s.setup.host_typed { s.setup.host.set("") }
+        if !s.setup.port_typed { s.setup.port.set("993") }
+        if !s.setup.user_typed { s.setup.user.set(address) }
+        s.setup.asked = address.clone()
+        request(mut s, .Discover { address, account: "", smtp: false })
+    }
+    s.setup.problem = ""
+    s.setup.problem_at = .None
+    s.setup.step = .Server
+    let lower = std.text.ascii_lower_str(s.setup.address.value)
+    s.setup.google = GoogleForm { active: secure_input() && (lower.ends_with("@gmail.com") || lower.ends_with("@googlemail.com")), bundled: s.setup.google.bundled }
+    s.focus_next = if !s.setup.google.active && s.setup.host.value == "" { fid_setup(.Host) } else { fid_setup_go() }
+    microsoft_begin(mut s)
+}
+
+/// The form's own button on the server: its fields are checked and stand still, and the host
+/// is asked to take the password (`setup_prompt`). Nothing is asked for before this press.
+fn setup_submit_server(mut s: Shell) {
+    let host_why = setup_host_problem(s.setup.host.value)
+    if host_why != "" {
+        setup_say(mut s, host_why, .Host)
+        return
+    }
+    if s.setup.smtp && !sending_port(setup_port(s.setup.port.value) ?? 0) {
+        setup_say(mut s, "Use the port for SMTP with TLS, usually 465.", .Port)
+        return
+    }
+    let port_why = setup_port_problem(s.setup.port.value)
+    if port_why != "" {
+        setup_say(mut s, port_why, .Port)
+        return
+    }
+    let user_why = setup_user_problem(s.setup.user.value)
+    if user_why != "" {
+        setup_say(mut s, user_why, .User)
+        return
+    }
+    let .Some(host) = provider.wire_host(std.text.trim(s.setup.host.value)) else { return }
+    let .Some(port) = setup_port(s.setup.port.value) else { return }
+    let username = std.text.trim(s.setup.user.value)
+    let address = std.text.trim(s.setup.address.value)
+    s.setup.entry.secret.wipe()
+    if !s.setup.smtp && s.setup.rejoin != "" && s.setup.rejoin != login_account("imap", host, port, username, address) {
+        s.setup.problem = "Couldn’t match this account to its saved server."
+        return
+    }
+    s.setup.entry = SetupEntry { address, host, port, username, rejoin: s.setup.rejoin.clone(), smtp: s.setup.smtp }
+    setup_lock(mut s, true)
+    s.setup.problem = ""
+    s.setup.problem_at = .None
+    s.setup.step = .Asking
+    red_blur(mut s)
+}
+
+/// Back to the server's fields from a sign-in that is let go: bytes held here are
+/// overwritten, and a ticket the worker already has is no longer waited for. `why` is said
+/// over the button.
+fn setup_unsubmit(mut s: Shell, why: str) {
+    s.setup.entry.secret.wipe()
+    s.setup.entry = SetupEntry {}
+    s.setup.waiting = 0
+    microsoft_release(mut s)
+    let locked = s.setup.bound_server || (s.setup.rejoin != "" && !s.setup.smtp)
+    setup_lock(mut s, locked)
+    s.setup.step = .Server
+    s.setup.problem = why.clone()
+    s.setup.problem_at = .None
+    s.focus_next = fid_setup_go()
+}
+
+/// Return, or the form's solid button.
+pub fn setup_next(mut s: Shell) {
+    if !s.setup.open { return }
+    match s.setup.step {
+        .Address => setup_submit_address(mut s)
+        .Server => if s.setup.google.active { google_submit(mut s) }
+            else if s.setup.microsoft.active { microsoft_submit(mut s) }
+            else { setup_submit_server(mut s) }
+        .Asking | .Held | .Connecting => ()
+    }
+}
+
+/// One step back: Change returns to the address with its words selected, and Cancel lets a
+/// sign-in that is being asked for or waiting go.
+pub fn setup_back(mut s: Shell) {
+    if !s.setup.open { return }
+    match s.setup.step {
+        .Address => setup_close(mut s)
+        .Server => {
+            if s.setup.rejoin != "" {
+                let address = s.setup.address.value.clone()
+                setup_reset(mut s)
+                s.setup.open = true
+                s.setup.address.set(address)
+            }
+            s.setup.google = google_kept(s.setup.google)
+            microsoft_leave(mut s)
+            s.setup.step = .Address
+            s.setup.problem = ""
+            s.setup.problem_at = .None
+            s.setup.address.select_all()
+            s.focus_next = fid_setup(.Address)
+        }
+        .Asking | .Held | .Connecting => setup_unsubmit(mut s, "")
+    }
+}
+
+/// Whether the lookup for `address` is still wanted: the form is up and that is its address.
+pub fn setup_asked(s: Shell, address: str) -> bool { s.setup.open && s.setup.asked == address }
+
+/// The service's answer to the lookup for `address` (`None`: it knew nothing, or could not
+/// say). What it found fills only the fields the person has not typed in, and only while
+/// they can still see and change them; with no answer the form is filled in by hand.
+pub fn setup_looked(mut s: Shell, address: str, found: Option<SetupFound>) {
+    if !setup_asked(s, address) || !(s.setup.step is .Address | .Server) { return }
+    if s.setup.smtp {
+        if found is .Some(server) && server.saved {
+            s.setup.bound_server = true
+            s.focus_next = fid_setup_go()
+        } else {
+            setup_lock(mut s, false)
+            s.focus_next = fid_setup(.Host)
+        }
+    }
+    let .Some(f) = found else {
+        if !s.setup.smtp && s.setup.rejoin != "" { s.setup.problem = "Couldn’t read the saved server. Open this account again." }
+        return
+    }
+    if !s.setup.host_typed && s.setup.host.value == "" { s.setup.host.set(f.host) }
+    if !s.setup.port_typed { s.setup.port.set("${f.port}") }
+    if !s.setup.user_typed { s.setup.user.set(f.user) }
+    // Only an account saved on Microsoft's own server is offered Microsoft's sign-in again;
+    // the worker checks the saved account once more before anything is opened.
+    if f.saved && !s.setup.smtp && s.setup.rejoin != "" &&
+        microsoft_endpoint(f.host, f.port, f.user, s.setup.address.value) { microsoft_offer(mut s) }
+}
+
+/// The host's turn on the window's own thread, after a frame is shown: once the server has
+/// been submitted, asks for its password in the host's secure field, in a panel that names
+/// the server and waits for the person. What they typed is written once, into the entry's
+/// own bytes; Cancel, or a password no sign-in can carry, leaves nothing behind. True when
+/// the form changed. A host that draws without a window never calls this, so a captured
+/// frame never holds a password.
+pub fn setup_prompt(mut s: Shell) -> bool needs { NativeDesktop } {
+    if !s.setup.open || s.setup.google.active || s.setup.microsoft.active || !(s.setup.step is .Asking) { return false }
+    let held = std.bytes.Bytes.zeroed(SETUP_SECRET_MAX)
+    let count = {
+        let room = held.slice_mut(0, SETUP_SECRET_MAX)
+        secure_prompt(s.setup.entry.host, s.setup.entry.username, s.setup.entry.port, mut room)
+    }
+    if count == 0 {
+        held.zeroize()
+        setup_unsubmit(mut s, "")
+        return true
+    }
+    if count > SETUP_SECRET_MAX || !setup_secret_fits(held.view_range(0, count)) {
+        held.zeroize()
+        setup_unsubmit(mut s, "That password can't be used. Enter it again.")
+        return true
+    }
+    if setup_method(s.setup) is .Gmail {
+        let span = held.slice_mut(0, count)
+        count = setup_google_code(mut span)
+        if count == 0 {
+            held.zeroize()
+            setup_unsubmit(mut s, "Enter the 16-character app password from Google.")
+            return true
+        }
+    }
+    held.truncate(count)
+    s.setup.tickets += 1
+    s.setup.waiting = s.setup.tickets
+    s.setup.entry.ticket = s.setup.tickets
+    s.setup.entry.secret = SetupSecret { bytes: move held }
+    s.setup.step = .Held
+    true
+}
+
+/// Whether the form still waits for the outcome of `ticket`.
+pub fn setup_awaits(s: Shell, ticket: u64) -> bool {
+    s.setup.open && ticket != 0 && s.setup.waiting == ticket
+}
+
+/// The sign-in that waits for the mail worker, handed over once and whole: after this the
+/// form holds no password. `None` while there is none, or the person let it go. The worker
+/// answers with `setup_finish` and the entry's ticket.
+pub fn setup_take(mut s: Shell) -> Option<SetupEntry> {
+    if !s.setup.open || !(s.setup.step is .Held) || s.setup.entry.secret.len() == 0 { return .None }
+    let entry = SetupEntry {}
+    std.mem.swap(mut entry, mut s.setup.entry)
+    s.setup.step = .Connecting
+    .Some(move entry)
+}
+
+/// The worker reports a bounded status. An old reply cannot close a newer
+/// form or put its fields back, but a successful account still needs to load.
+pub fn setup_finish(mut s: Shell, ticket: u64, result: str) {
+    let here = setup_awaits(s, ticket)
+    let reply = json_value(result)
+    if word(reply, "ok") == "Configured" {
+        let reading = word(reply, "reading")
+        let sending = word(reply, "sending")
+        if reading != "" && !s.setup.signed.contains(reading) { s.setup.signed.push(reading.clone()) }
+        if sending != "" && !s.out.online_send.contains(sending) { s.out.online_send.push(sending.clone()) }
+        let google = wire_flag(reply, "google")
+        let microsoft = wire_flag(reply, "microsoft")
+        if google && sending == "" {
+            for i in 0..s.out.online_send.len() {
+                if s.out.online_send[i] == reading { let _ = s.out.online_send.remove(i) ?? ""; break }
+            }
+        }
+        let rejoined = here && s.setup.rejoin != ""
+        if here {
+            setup_close(mut s)
+            s.prefs_open = false
+        }
+        red_refresh(mut s)
+        if here {
+            if google {
+                s.say(if rejoined { "Signed in with Google" } else { "Google account added" }, .Quiet, "", .Nothing, 4000)
+            } else if microsoft {
+                s.say(microsoft_done_words(rejoined), .Quiet, "", .Nothing, 4000)
+            } else if sending != "" {
+                s.say("Sending enabled", .Quiet, "", .Nothing, 4000)
+            } else {
+                s.say(if rejoined { "Signed in" } else { "Account added" }, .Quiet, "Set up sending",
+                    .SetupSending, 7000)
+                s.notice.account = reading.clone()
+            }
+        }
+        return
+    }
+    if !here { return }
+    // Microsoft's sign-in says its own outcomes (microsoft_form.blood).
+    let said = microsoft_problem(word(reply, "err"))
+    if said != "" {
+        setup_unsubmit(mut s, said)
+        return
+    }
+    let why = match word(reply, "err") {
+        "Denied" => "Google didn’t grant the requested access."
+        "Expired" => "This request expired. Start a new sign-in."
+        "Loopback" => "Couldn’t receive the browser’s reply on this device."
+        "Identity" => "Sign in to Google with the address shown above."
+        "Redeem" => "Couldn’t finish Google sign-in. Try again."
+        "Cancelled" => "Sign-in cancelled."
+        "Tls" => "Couldn’t verify this server’s certificate."
+        "Offline" => "Couldn’t connect. Check the server and your network."
+        "Limited" => "Connect to an unrestricted network or allow downloads in Settings."
+        "Full" => "This window already has 32 signed-in accounts."
+        "Stale" => "This account changed. Close this form and open it again."
+        "NotConnected" => "Sign in to this account before setting up sending."
+        "Active" => "This account is already connected for sending or filing."
+        "Storage" => "Couldn’t update this mailbox. Check the available disk space."
+        "SignInNeeded" => "Sign-in failed. Check the username and password."
+        _ => "Couldn’t sign in. Check the server, username and password."
+    }
+    setup_unsubmit(mut s, why)
+}
+
+/// Read, write and send belong to this window's login. Drop all three
+/// together, leaving the local mailbox and the Outbox available for review.
+fn setup_signed_out(mut s: Shell, account: str) {
+    photo_cancel_warm(mut s, account, "")
+    for i in 0..s.setup.signed.len() {
+        if s.setup.signed[i] == account { let _ = s.setup.signed.remove(i) ?? ""; break }
+    }
+    for i in 0..s.out.online_send.len() {
+        if s.out.online_send[i] == account { let _ = s.out.online_send.remove(i) ?? ""; break }
+    }
+    if s.setup.signed.len() == 0 && !s.online { s.automatic = false }
+    for i in 0..s.dir.accounts.len() {
+        if s.dir.accounts[i].id != account { continue }
+        s.dir.accounts[i].can_send = false
+        s.dir.accounts[i].remote_writes = false
+        break
+    }
+    red_refresh(mut s)
+}

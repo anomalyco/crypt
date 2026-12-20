@@ -1,0 +1,105 @@
+namespace crypt
+
+/// A probe answers one question about one conversation while a person waits.
+/// A slow provider is given up on, never asked a second time.
+priv fn evidence_limits() -> provider.WireLimits {
+    provider.WireLimits { connect_ms: 10000, write_ms: 10000, idle_ms: 10000, total_ms: 20000 }
+}
+
+/// Ask Gmail for the labels of each copy, by its own message ID. The token
+/// must answer for the session's address before any copy is named to it.
+priv fn evidence_google(login: SignIn, plan: post.EvidencePlan, by: u64) -> Vec<post.EvidenceSeen>
+    needs { provider.MailWire, std.sys.Clock } fails { post.Fault, provider.ProviderError } {
+    // A key the Gmail API could not have issued names no message to ask about.
+    for copy in plan.copies {
+        if !provider.gmail_entry_id(copy.key) { fail post.stale() }
+    }
+    let link = provider.gmail_open(provider.GMAIL_API, evidence_limits())?
+    defer provider.GmailLink.close(move link)
+    let profile = link.profile(login.secret)?
+    if !profile.address.eq_ignore_ascii_case(login.address) { fail provider.ProviderError.Authorization }
+    let seen: Vec<post.EvidenceSeen> = []
+    for copy in plan.copies {
+        if std.sys.Clock.now() >= by { fail post.offline() }
+        // Labels only, never the body. A message Gmail no longer has leaves
+        // the conversation unconfirmed; any other refusal says nothing about it.
+        let record = try { link.peek(login.secret, copy.key)? } catch {
+            provider.ProviderError.Provider(f) => {
+                if f.kind == provider.FailureKind.NotFound && f.status == .Some(404) { fail post.stale() }
+                fail provider.ProviderError.Provider(f.clone())
+            }
+            _ => ?
+        }
+        if record.id != copy.key { fail provider.ProviderError.Protocol }
+        seen.push(post.EvidenceSeen { cid: copy.cid, unread: record.labels.contains("UNREAD"),
+            starred: record.labels.contains("STARRED"), labels: record.labels.clone() })
+    }
+    seen
+}
+
+/// Examine each mailbox once and ask for the flags of the store's own UIDs
+/// there. The mailbox must still be in the UIDVALIDITY those UIDs belong to.
+priv fn evidence_imap(login: SignIn, plan: post.EvidencePlan, by: u64) -> Vec<post.EvidenceSeen>
+    needs { provider.MailWire, std.sys.Clock } fails { post.Fault, provider.ProviderError } {
+    let server = provider.MailServer { host: login.host.clone(), port: login.port }
+    let auth = login_auth(login.username, login.secret, login.oauth)
+    let link = provider.imap_open(server, auth, evidence_limits(), provider.ImapLimits {})?
+    defer provider.ImapLink.close(move link)
+    let seen: Vec<post.EvidenceSeen> = []
+    let asked: Vec<str> = []
+    for first in plan.copies {
+        if asked.contains(first.place) { continue }
+        asked.push(first.place.clone())
+        if std.sys.Clock.now() >= by { fail post.offline() }
+        let uids: Vec<u32> = []
+        for copy in plan.copies {
+            if copy.place != first.place { continue }
+            // One mailbox, one epoch: copies that disagree cannot both be current.
+            if copy.validity != first.validity || copy.remote != first.remote { fail post.stale() }
+            uids.push(copy.uid)
+        }
+        let place = provider.ImapPlace { mailbox: first.remote.clone(), key: first.place.clone(), validity: first.validity }
+        let rows = link.peek(place, uids)?
+        for copy in plan.copies {
+            if copy.place != first.place { continue }
+            let found = false
+            for row in rows {
+                if row.uid != copy.uid { continue }
+                seen.push(post.EvidenceSeen { cid: copy.cid, unread: row.unread, starred: row.starred })
+                found = true
+                break
+            }
+            // The mailbox answered and left this UID out: the copy is not there now.
+            if !found { fail post.stale() }
+        }
+    }
+    seen
+}
+
+/// Probe(Key): what the provider says, right now, about the copies of one
+/// conversation. Only the session provisioned for that account asks, only at
+/// the server the account is registered at, and only about those copies.
+/// Nothing is written, at the provider or in the profile, and a copy the
+/// provider did not confirm is never counted from what the profile holds.
+fn probe_evidence(mut db: sqlite.Db, login: SignIn, args: std.json.Value) -> str
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let key = post.as_key(args)?
+    if key.account != login.account { fail post.offline() }
+    let plan = post.evidence_plan(mut db, key.account, key.id)?
+    let gmail = plan.kind == post.RemoteKind.Gmail
+    if gmail != (login.kind == "gmail") || !plan.address.eq_ignore_ascii_case(login.address) { fail post.invalid() }
+    if !gmail && (!plan.imap.host.eq_ignore_ascii_case(login.host) || plan.imap.port != login.port.to_u32() ||
+            plan.imap.user != login.username || !(plan.imap.security is .Tls)) { fail post.invalid() }
+    let by = provider.wire_deadline(std.sys.Clock.now(), 30000)
+    let seen = try {
+        if gmail { evidence_google(login, plan, by)? } else { evidence_imap(login, plan, by)? }
+    } catch {
+        // A UIDVALIDITY that moved on, or a mailbox that went: the profile's
+        // copies belong to another epoch. That is stale, not an outage.
+        provider.ProviderError.InvalidCheckpoint => fail post.stale()
+        provider.ProviderError.Gone => fail post.stale()
+        _ => ?
+    }
+    post.evidence_answer(mut db, plan, seen)?
+}

@@ -1,0 +1,314 @@
+/// The command menu's rows block for "Ask your mail" and "Brief" (`pal_rows` while `la_owns`):
+/// the non-interactive banner over a hairline, then the windowed rows or one quiet line in a
+/// `PALETTE_ROW_H` cell. Pure declaration over `Shell` and `Look`; mutates nothing.
+namespace crypt
+
+/// Most wrapped lines a quoted answer takes in the banner before slot capping.
+const LAV_QUOTE_LINES: u64 = 6
+/// Wide-sheet lead column for a brief row (`FIND_WHO_W` is used for a source row's sender).
+const LAV_BRIEF_LEAD_W: f32 = 184.0
+
+/// What the banner says over the rows; all empty when no banner stands.
+struct LavBanner {
+    quote: str = ""
+    head: str = ""
+    tail: str = ""
+    note: str = ""
+    warn: bool = false
+}
+
+/// Which of the three row layouts a `PaletteItem` takes.
+@derive(Copy, Eq)
+enum LavRowKind {
+    Action
+    Brief
+    Source { index: u64 }
+}
+
+/// Column budget for a source or brief row at the sheet's current `om_room(s)` width.
+@derive(Copy)
+struct LavCols {
+    num: f32 = 0.0
+    lead: f32 = 0.0
+    when_max: f32 = 0.0
+    show_detail: bool = true
+    show_when: bool = true
+}
+
+/// Whether the answer on screen holds a valid, citable quoted sentence.
+fn lav_quote_stands(s: Shell) -> bool {
+    s.answers.answer.quote != ""
+        && s.answers.answer.cite < s.answers.answer.sources.len()
+        && find_clean_words(s.answers.answer.quote) != ""
+}
+
+/// How many `PALETTE_ROW_H` slots a banner `tall` points high takes (at least 1).
+fn lav_slots(tall: f32) -> u64 {
+    let slots: u64 = 1
+    while tall > slots.to_f32() * PALETTE_ROW_H { slots += 1 }
+    slots
+}
+
+/// Estimates how many wrapped `PT_CONTROL` lines `quote` takes in `width` points (1..=6),
+/// leaning wide in the same manner as `om_note_lines`.
+fn lav_quote_lines(quote: str, width: f32) -> u64 {
+    if quote.len() == 0 { return 0 }
+    let wide = om_wide(quote, PT_CONTROL) * 1.1
+    if wide <= width || width <= 0.0 { return 1 }
+    std.num.min<u64>(LAV_QUOTE_LINES, (wide * 1.05 / width).to_u64() + 1)
+}
+
+/// Height of `lines` wrapped `PT_CONTROL` lines (`LH_ROW` each, plus descender slack when wrapped).
+fn lav_quote_h(lines: u64) -> f32 {
+    if lines == 0 { return 0.0 }
+    let slack: f32 = if lines > 1 { 2.0 } else { 0.0 }
+    lines.to_f32() * LH_ROW + slack
+}
+
+/// Height of `lines` wrapped `PT_META` lines (`OM_NOTE_LH` each, plus descender slack when wrapped).
+fn lav_note_h(lines: u64) -> f32 {
+    if lines == 0 { return 0.0 }
+    let slack: f32 = if lines > 1 { 2.0 } else { 0.0 }
+    lines.to_f32() * OM_NOTE_LH + slack
+}
+
+/// Selects the banner content for the current menu state.
+fn lav_about(s: Shell) -> LavBanner {
+    if s.palette.mode == PaletteMode.Ask {
+        if la_shown(s) {
+            if lav_quote_stands(s) {
+                let clean = find_clean_words(s.answers.answer.quote)
+                let cite_ix = s.answers.answer.cite
+                let cite = lat_cite(cite_ix, s.answers.answer.sources[cite_ix], s.clock)
+                return LavBanner { quote: "“${clean}”", note: cite }
+            }
+            let n = s.answers.answer.sources.len()
+            if n > 0 { return LavBanner { note: lat_no_quote(n) } }
+            return LavBanner { note: LAT_NO_ANSWERS }
+        }
+        if la_current(s) && s.answers.load == AnswerLoad.Failed {
+            return LavBanner { note: s.answers.fault.clone(), warn: true }
+        }
+        return LavBanner {}
+    }
+    if s.answers.brief_load == AnswerLoad.Failed {
+        return LavBanner { note: s.answers.brief_fault.clone(), warn: true }
+    }
+    if s.answers.brief_load == AnswerLoad.Here && s.answers.brief_accounts.len() > 0 {
+        let head = if s.answers.brief_title != "" { s.answers.brief_title.clone() } else { "All accounts" }
+        return LavBanner { head, tail: LAT_SINCE_TAIL, note: lat_brief_counts(la_brief_counts(s)) }
+    }
+    LavBanner {}
+}
+
+/// Draws the banner when the menu has something to say over its rows, ending in a hairline.
+/// Returns the row slots taken (`0` when absent, never more than `room - 1` when `room > 1`).
+fn lav_banner(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) -> u64 {
+    let b = lav_about(s)
+    if b.quote.len() == 0 && b.head.len() == 0 && b.note.len() == 0 { return 0 }
+    let room_w = om_room(s)
+    let max_slots: u64 = if room > 1 { room - 1 } else { 1 }
+
+    if b.quote.len() > 0 {
+        let q_lines = lav_quote_lines(b.quote, room_w)
+        let quote_h = lav_quote_h(q_lines)
+        let tall = std.num.max<f32>(PALETTE_ROW_H, quote_h + OM_NOTE_LH + 2.0 * OM_ABOUT_PAD)
+        while q_lines > 1 && lav_slots(tall) > max_slots {
+            q_lines -= 1
+            quote_h = lav_quote_h(q_lines)
+            tall = std.num.max<f32>(PALETTE_ROW_H, quote_h + OM_NOTE_LH + 2.0 * OM_ABOUT_PAD)
+        }
+        let box = v.col("about", .Fill, .Fixed(tall), 0.0)
+        v.pad(insets(ROW_INSET + PAL_WORDS_X, (tall - quote_h - OM_NOTE_LH) / 2.0, ROW_INSET + 12.0, 0.0))
+        v.describe(0, "${b.note}. ${b.quote}")
+        let words = v.col("words", .Fill, .Fill, 0.0)
+        v.decorative()
+        // Who is quoted stands first, as a message's sender stands over its words: a short
+        // window then cuts the sentence's last lines, never its citation, and a sentence
+        // that sets in fewer lines than guessed leaves its slack under it, not between the two.
+        line(mut v, "cite", b.note, .Fill, OM_NOTE_LH, font(PT_META, ui.FACE_REGULAR), k.muted)
+        line(mut v, "quote", b.quote, .Fill, quote_h, font(PT_CONTROL, ui.FACE_REGULAR), k.text)
+        v.end(move words)
+        v.end(move box)
+        rule(mut v, "edge", k.hair)
+        return lav_slots(tall)
+    }
+
+    let head_h: f32 = if b.head.len() > 0 { LH_ROW } else { 0.0 }
+    let n_lines = om_note_lines(b.note, room_w)
+    let note_h = lav_note_h(n_lines)
+    if head_h + note_h == 0.0 { return 0 }
+    let tall = std.num.max<f32>(PALETTE_ROW_H, head_h + note_h + 2.0 * OM_ABOUT_PAD)
+    while n_lines > 1 && lav_slots(tall) > max_slots {
+        n_lines -= 1
+        note_h = lav_note_h(n_lines)
+        tall = std.num.max<f32>(PALETTE_ROW_H, head_h + note_h + 2.0 * OM_ABOUT_PAD)
+    }
+    let said = if b.head.len() > 0 { lat_banner_said(b.head, b.tail, b.note) } else { b.note.clone() }
+    let box = v.col("about", .Fill, .Fixed(tall), 0.0)
+    v.pad(insets(ROW_INSET + PAL_WORDS_X, (tall - head_h - note_h) / 2.0, ROW_INSET + 12.0, 0.0))
+    v.describe(0, said)
+    let words = v.col("words", .Fill, .Fill, 0.0)
+    v.decorative()
+    if b.head.len() > 0 {
+        let head_w = om_wide(b.head, PT_CONTROL)
+        let whole = head_w <= room_w
+        let wide: ui.slab.Len = if whole { .Hug } else { .Fill }
+        let tail = if whole { om_part(b.tail, PT_CONTROL, room_w - head_w - 10.0) } else { "" }
+        let first = v.aligned("first", .Fill, .Hug, 10.0, .Baseline)
+        line(mut v, "head", b.head, wide, LH_ROW, font(PT_CONTROL, ui.FACE_MEDIUM), k.text)
+        if tail.len() > 0 { line(mut v, "tail", tail, .Fill, LH_ROW, font(PT_CONTROL, ui.FACE_REGULAR), k.faint) }
+        v.end(move first)
+    }
+    if n_lines > 0 {
+        let ink_color = if b.warn { k.warn } else { k.muted }
+        line(mut v, "note", b.note, .Fill, note_h, font(PT_META, ui.FACE_REGULAR), ink_color)
+    }
+    v.end(move words)
+    v.end(move box)
+    rule(mut v, "edge", k.hair)
+    lav_slots(tall)
+}
+
+/// Classifies a row from its `Act` so source rows, brief rows and action rows draw accordingly.
+fn lav_row_kind(item: PaletteItem) -> LavRowKind {
+    if item.act is .Know { act } {
+        if act is .Source { index } { return LavRowKind.Source { index } }
+        if act is .BriefRow { .. } { return LavRowKind.Brief }
+    }
+    LavRowKind.Action
+}
+
+/// Breakpoints for source and brief rows: narrow the fixed columns first, then drop the trailing
+/// date/when line in narrow windows so nothing overlaps or runs past the sheet.
+fn lav_cols(room_w: f32, source: bool) -> LavCols {
+    if source {
+        if room_w >= 520.0 {
+            return LavCols { num: 16.0, lead: FIND_WHO_W, when_max: 88.0, show_detail: true, show_when: true }
+        }
+        if room_w >= 380.0 {
+            return LavCols { num: 14.0, lead: 116.0, when_max: 84.0, show_detail: true, show_when: true }
+        }
+        let rest = ui.nonneg_f32(room_w - 24.0)
+        if rest >= 180.0 {
+            return LavCols {
+                num: 14.0
+                lead: std.num.min<f32>(108.0, rest * 0.36)
+                show_detail: true
+                show_when: false
+            }
+        }
+        return LavCols { num: 14.0, show_detail: false, show_when: false }
+    }
+    if room_w >= 520.0 {
+        return LavCols { lead: LAV_BRIEF_LEAD_W, when_max: 88.0, show_detail: true, show_when: true }
+    }
+    if room_w >= 380.0 {
+        return LavCols { lead: 132.0, when_max: 84.0, show_detail: true, show_when: true }
+    }
+    if room_w >= 180.0 {
+        return LavCols {
+            lead: std.num.min<f32>(120.0, room_w * 0.38)
+            show_detail: true
+            show_when: false
+        }
+    }
+    LavCols { show_detail: false, show_when: false }
+}
+
+/// Plain small trailing date/when column (never keycaps), clipped via `line` if wider than `max_w`.
+fn lav_when(mut v: ui.slab.View<Act>, text: str, max_w: f32, k: Look) {
+    if text.len() == 0 || max_w <= 0.0 { return }
+    let cut = om_wide(text, PT_META) * 1.15 > max_w
+    let wide: ui.slab.Len = if cut { .Fixed(max_w) } else { .Hug }
+    line(mut v, "when", text, wide, OM_NOTE_LH, font_end(PT_META, ui.FACE_REGULAR), k.faint)
+}
+
+/// Draws one row of the Ask or Brief sheet.
+fn lav_row(s: Shell, k: Look, item: PaletteItem, row_ix: u64, under: bool, mut v: ui.slab.View<Act>) {
+    let kind = lav_row_kind(item)
+    let said = match kind {
+        .Source { index } => lat_source_said(index, item)
+        .Brief => lat_brief_said(item)
+        .Action => lat_action_said(item)
+    }
+    let f = font(PT_CONTROL, ui.FACE_REGULAR)
+    let tone = if under { k.text } else { k.muted }
+    let room_w = om_room(s)
+    let cell = v.col_ix(row_ix, .Fill, .Fixed(PALETTE_ROW_H), 0.0)
+    let box = v.stack("row", .Fill, .Fill)
+    let _ = hit(mut v, "pick", said, if under { k.sheet_lift } else { ui.Color.clear() }, k.sheet_lift, s.hover,
+        R_SHEET_ROW, Act.PalettePick { index: row_ix })
+    let words = v.aligned("words", .Fill, .Fill, 10.0, .Baseline)
+    v.decorative()
+    v.pad(insets(PAL_WORDS_X, 13.5, 12.0, 0.0))
+    match kind {
+        .Source { index: src_ix } => {
+            let cols = lav_cols(room_w, true)
+            let cited = la_shown(s) && lav_quote_stands(s) && s.answers.answer.cite == src_ix
+            let num_ink = if cited { k.text } else { k.faint }
+            line(mut v, "num", "${src_ix + 1}", .Fixed(cols.num), OM_NOTE_LH, font(PT_META, ui.FACE_REGULAR), num_ink)
+            if cols.show_detail {
+                line(mut v, "title", item.title, .Fixed(cols.lead), LH_CONTROL, f, tone)
+                line(mut v, "detail", item.detail, .Fill, LH_CONTROL, f, k.faint)
+            } else {
+                line(mut v, "title", item.title, .Fill, LH_CONTROL, f, tone)
+            }
+            if cols.show_when { lav_when(mut v, item.keys, cols.when_max, k) }
+        }
+        .Brief => {
+            let cols = lav_cols(room_w, false)
+            if cols.show_detail {
+                line(mut v, "title", item.title, .Fixed(cols.lead), LH_CONTROL, f, tone)
+                line(mut v, "detail", item.detail, .Fill, LH_CONTROL, f, k.faint)
+            } else {
+                line(mut v, "title", item.title, .Fill, LH_CONTROL, f, tone)
+            }
+            if cols.show_when { lav_when(mut v, item.keys, cols.when_max, k) }
+        }
+        .Action => {
+            if item.detail.len() == 0 {
+                line(mut v, "title", item.title, .Fill, LH_CONTROL, f, tone)
+            } else {
+                let caps_w: f32 = if item.keys.len() > 0 { om_wide(item.keys, PT_SMALL) + 28.0 } else { 0.0 }
+                let avail = ui.nonneg_f32(room_w - caps_w)
+                let title_w = om_wide(item.title, PT_CONTROL)
+                if title_w * 1.1 + 82.0 <= avail {
+                    line(mut v, "title", item.title, .Hug, LH_CONTROL, f, tone)
+                    line(mut v, "detail", item.detail, .Fill, LH_CONTROL, f, k.faint)
+                } else if avail >= 180.0 {
+                    line(mut v, "title", item.title, .Fixed(avail * 0.55), LH_CONTROL, f, tone)
+                    line(mut v, "detail", item.detail, .Fill, LH_CONTROL, f, k.faint)
+                } else {
+                    line(mut v, "title", item.title, .Fill, LH_CONTROL, f, tone)
+                }
+            }
+            pal_caps(k, item.keys, mut v)
+        }
+    }
+    v.end(move words)
+    v.end(move box)
+    v.end(move cell)
+}
+
+/// The rows' block of the command-menu sheet for `PaletteMode.Ask` and `PaletteMode.Brief` (`pal_rows`).
+pub fn la_rows(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) {
+    let taken = lav_banner(s, k, room, mut v)
+    let fit: u64 = if room > taken { room - taken } else { 1 }
+    let n = s.palette.items.len()
+    let list = v.col("rows", .Fill, .Hug, 0.0)
+    v.pad(insets(ROW_INSET, ROW_INSET, ROW_INSET, 6.0))
+    if n == 0 {
+        let cell = v.col("none", .Fill, .Fixed(PALETTE_ROW_H), 0.0)
+        v.pad(insets(PAL_WORDS_X, 13.5, PAL_WORDS_X, 0.0))
+        line(mut v, "why", la_quiet(s), .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.muted)
+        v.end(move cell)
+    } else {
+        let cursor = std.num.min<u64>(s.palette.cursor, n - 1)
+        let first = std.num.min<u64>(s.palette.first, cursor)
+        if cursor >= first + fit { first = cursor + 1 - fit }
+        let end = std.num.min<u64>(n, first + fit)
+        for i in first..end { lav_row(s, k, s.palette.items[i], i, i == cursor, mut v) }
+    }
+    v.end(move list)
+}

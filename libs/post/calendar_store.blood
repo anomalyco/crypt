@@ -1,0 +1,548 @@
+/// The calendar parts of a stored message, their reader facts and the person's reply.
+/// A reply is an ordinary draft and an undoable submission. Its frozen file id remembers
+/// which version was answered, so undo also takes the answer off the invitation.
+namespace post
+
+/// A message part and the position of this event in it, before duplicate copies are removed.
+priv struct cs_Event {
+    part: str
+    ordinal: u64
+    inv: cal_Invitation
+}
+
+/// Read a calendar body and its attached copy only once as an invitation. Two events without
+/// UIDs have no such identity. Keep different methods, sequences and instances apart.
+priv fn cs_events(mut db: sqlite.Db, rid: i64) -> Vec<cs_Event>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT part, data FROM attachments WHERE rid = ?1 AND size <= 1048576
+        AND (lower(trim(substr(mime, 1, instr(mime || ';', ';') - 1))) IN ('text/calendar', 'application/ics')
+             OR lower(substr(name, -4)) = '.ics')
+        ORDER BY CAST(part AS INTEGER) LIMIT 16")?
+    defer { let _ = try st.close() }
+    st.bind_int(1, rid)?
+    let events: Vec<cs_Event> = []
+    let seen: Map<str, bool> = Map.new()
+    while st.step()? {
+        let part: str = st.text(0)?
+        let bytes: Vec<u8> = st.blob(1)?
+        let parsed: Vec<cal_Invitation> = cal_parse(bytes)
+        let ordinal: u64 = 0
+        for inv in parsed {
+            let index: u64 = ordinal
+            ordinal += 1
+            if inv.uid.len() > 0 {
+                let key: str = "${inv.uid.len()}:${inv.uid}:${cal_instance(inv)}:${inv.sequence}:"
+                key.push(cal_method_name(inv.method))
+                key.push(":")
+                key.push(inv.method_other)
+                if seen.contains(key) { continue }
+                seen.insert(key, true)
+            }
+            events.push(cs_Event { part: part.clone(), ordinal: index, inv: inv.clone() })
+        }
+    }
+    events
+}
+
+/// The exact message in this conversation. A moved or missing message is a stale target.
+priv fn cs_message(mut db: sqlite.Db, key: Key, message: str) -> Vec<cs_Event>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let row = find_int(mut db, "SELECT rid FROM messages WHERE account = ?1 AND thread = ?2 AND id = ?3",
+        [.Text(key.account.clone()), .Text(key.id.clone()), .Text(message.clone())])?
+    let .Some(rid) = row else { fail stale() }
+    cs_events(mut db, rid)?
+}
+
+/// One end of the short reader preview, placed on the reader's clock for dates and wall times.
+priv fn cs_instant(mut db: sqlite.Db, w: cal_When) -> i64
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if cal_nominal(w) { return cal_resolve_wall(mut db, w.utc_ms)? }
+    w.utc_ms
+}
+
+/// The first meeting this message announces, or null. Replies, cancellations and times whose
+/// zone cannot be placed have no preview.
+pub fn cal_header_invite(mut db: sqlite.Db, rid: i64, title: str, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let events: Vec<cs_Event> = cs_events(mut db, rid)?
+    for event in events {
+        let m: cal_Method = event.inv.method
+        if m != cal_Method.Absent && m != cal_Method.Request && m != cal_Method.Publish
+            && m != cal_Method.Add { continue }
+        if cal_cancelled(event.inv) { continue }
+        let .Some(w) = event.inv.start else { continue }
+        if w.frame == cal_Frame.Unplaced { continue }
+        let start: i64 = cs_instant(mut db, w)?
+        let end: i64 = start
+        if event.inv.end is .Some(e) { end = cs_instant(mut db, e)? }
+        out.obj()
+        if event.inv.summary.len() == 0 { out.field_text("title", title) }
+        else { out.field_text("title", event.inv.summary) }
+        out.field_int("start", start)
+        out.field_int("end", end)
+        out.field_text("location", event.inv.location)
+        out.end_obj()
+        return
+    }
+    out.null()
+}
+
+/// The stable, opaque part of a reply draft's id. Lengths disambiguate even UIDs with colons.
+priv fn cs_prefix(account: str, inv: cal_Invitation) -> str {
+    let seed: str = "${account.len()}:${account}:${inv.uid.len()}:${inv.uid}:${cal_instance(inv)}"
+    let hash: str = sha256_hex(seed)
+    "rsvp-${hash[0..32]}"
+}
+
+/// The file id keeps a comparison key for the location, never its text.
+priv fn cs_place(location: str) -> str {
+    let trimmed: str = location.trim()
+    let hash: str = sha256_hex(trimmed)
+    hash[0..16].clone()
+}
+
+/// An instant or nominal wall time as kept on the reply. Absence differs from the epoch.
+priv fn cs_stamp(time: Option<cal_When>) -> str {
+    let .Some(w) = time else { return "x" }
+    "${w.utc_ms}"
+}
+
+/// An id for the one reply file, carried by the draft into the frozen submission.
+priv fn cs_file_id(inv: cal_Invitation, answer: cal_Partstat) -> str {
+    let word: str = lower(cal_partstat_name(answer))
+    let start: str = cs_stamp(inv.start)
+    let end: str = cs_stamp(inv.end)
+    "rsvp.${word}.${inv.sequence}.${start}.${end}.${cs_place(inv.location)}"
+}
+
+/// Which version was answered and what counted as a change of plans.
+@derive(Eq, Clone)
+priv struct cs_Marker {
+    answer: cal_Partstat
+    sequence: i64
+    start: str
+    end: str
+    place: str
+}
+
+/// The submission holding that answer. Only a held or scheduled one can still be withdrawn.
+priv struct cs_Kept {
+    marker: cs_Marker
+    at_ms: i64
+    held: Option<i64>
+    scheduled: bool
+    draft: str
+}
+
+/// Admit only the decimal form the writer uses, or the marker for an absent time.
+priv fn cs_valid_stamp(s: str) -> bool {
+    if s == "x" { return true }
+    let n: i64 = std.num.parse_i64(s) ?? 0
+    s == "${n}"
+}
+
+/// A draft file id is client-supplied in general. Recognize only a complete reply marker.
+priv fn cs_marker(id: str) -> Option<cs_Marker> {
+    if id.len() > 96 || !id.starts_with("rsvp.") { return .None }
+    let parts: Vec<str> = id.split(".")
+    if parts.len() != 6 { return .None }
+    let answer: cal_Partstat = match parts[1] {
+        "accepted" => .Accepted,
+        "tentative" => .Tentative,
+        "declined" => .Declined,
+        _ => return .None,
+    }
+    let sequence: i64 = std.num.parse_i64(parts[2]) ?? 0
+    if sequence < 0 || parts[2] != "${sequence}" { return .None }
+    if !cs_valid_stamp(parts[3]) || !cs_valid_stamp(parts[4]) { return .None }
+    if parts[5].len() != 16 { return .None }
+    for i in 0..parts[5].len() {
+        let c: u8 = parts[5].byte(i)
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return .None }
+    }
+    .Some(cs_Marker {
+        answer, sequence, start: parts[3].clone(), end: parts[4].clone(), place: parts[5].clone(),
+    })
+}
+
+/// Read a frozen draft or one of the small command arguments made below.
+priv fn cs_json(text: str) -> std.json.Value {
+    std.json.decode_value_bytes(text, 16) ?? std.json.Value.Null
+}
+
+/// Find the most recent answer that survived undo. The draft may have been removed or edited;
+/// the version sent is the frozen one, and no attachment bytes are needed here.
+priv fn cs_kept(mut db: sqlite.Db, account: str, inv: cal_Invitation) -> Option<cs_Kept>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if inv.uid.len() == 0 { return .None }
+    let prefix: str = cs_prefix(account, inv)
+    let st = db.prepare("SELECT id, state, created_ms, frozen FROM outbox
+        WHERE account = ?1 AND state <> 'canceled' AND draft >= ?2 AND draft < ?3
+        ORDER BY id DESC LIMIT 8")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Text(account.clone()), .Text("${prefix}-"), .Text("${prefix}.")])?
+    while st.step()? {
+        let frozen: std.json.Value = cs_json(st.text(3)?)
+        let files: std.json.Value = field(frozen, "attachments")
+        for i in 0..list_len(files) {
+            let id: str = want_text(list_at(files, i), "id") ?? ""
+            let .Some(marker) = cs_marker(id) else { continue }
+            let state: str = st.text(1)?
+            let held: Option<i64> = .None
+            if state == "held" || state == "scheduled" { held = .Some(st.int(0)?) }
+            return .Some(cs_Kept {
+                marker: marker.clone(), at_ms: st.int(2)?, held, scheduled: state == "scheduled",
+                draft: want_text(frozen, "id") ?? "",
+            })
+        }
+    }
+    .None
+}
+
+/// A higher sequence asks for a fresh answer only after a change of time or place.
+priv fn cs_changed(inv: cal_Invitation, marker: cs_Marker) -> Vec<str> {
+    let changed: Vec<str> = []
+    if inv.sequence > marker.sequence {
+        if cs_stamp(inv.start) != marker.start || cs_stamp(inv.end) != marker.end {
+            changed.push("time")
+        }
+        if cs_place(inv.location) != marker.place { changed.push("place") }
+    }
+    changed
+}
+
+/// The first guest addressed at this account, never the message's To or the organizer.
+priv fn cs_guest(inv: cal_Invitation, own: str) -> Option<cal_Attendee> {
+    if own.len() == 0 { return .None }
+    for guest in inv.attendees {
+        if cal_same_address(guest.address, own) { return .Some(guest.clone()) }
+    }
+    .None
+}
+
+/// The agenda's effective PARTSTAT: a standing answer takes precedence over the file.
+pub fn cs_effective(mut db: sqlite.Db, account: str, own: str, inv: cal_Invitation) -> str
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let kept: Option<cs_Kept> = cs_kept(mut db, account, inv)?
+    if kept is .Some(k) {
+        let changed: Vec<str> = cs_changed(inv, k.marker)
+        if changed.len() == 0 { return cal_partstat_text(k.marker.answer, "") }
+    }
+    let .Some(guest) = cs_guest(inv, own) else { return "" }
+    cal_partstat_text(guest.partstat, guest.partstat_other)
+}
+
+/// A text fact with null for absence.
+priv fn cs_optional(mut out: Out, name: str, text: str) {
+    if text.len() == 0 { out.field_null(name) } else { out.field_text(name, text) }
+}
+
+/// A method or participation status. Extension values carry the extension text in Other.
+priv fn cs_variant(mut out: Out, name: str, other: str) {
+    if name == "" { out.null() }
+    else if name == "Other" {
+        out.obj()
+        out.field_text("Other", other)
+        out.end_obj()
+    } else { out.text(name) }
+}
+
+/// A time as the invitation states it, without a conversion to the reader's zone.
+priv fn cs_when(mut out: Out, time: Option<cal_When>) {
+    let .Some(w) = time else {
+        out.null()
+        return
+    }
+    out.obj()
+    out.field_int("utc_ms", w.utc_ms)
+    cs_optional(mut out, "zone", w.zone)
+    out.field_text("wall", w.wall)
+    out.field_bool("floating", cal_floating(w))
+    out.field_bool("date_only", cal_date_only(w))
+    out.end_obj()
+}
+
+/// One guest as named by the calendar file.
+priv fn cs_attendee(mut out: Out, a: cal_Attendee) {
+    out.obj()
+    out.field_text("name", a.name)
+    out.field_text("address", a.address)
+    out.field_text("role", a.role)
+    out.key("partstat")
+    cs_variant(mut out, cal_partstat_name(a.partstat), a.partstat_other)
+    out.field_bool("rsvp", a.rsvp)
+    out.end_obj()
+}
+
+/// The rule, its plain words when known and its exclusions, even for a rule we cannot expand.
+priv fn cs_recurrence(mut out: Out, recurrence: Option<cal_Recurrence>) {
+    let .Some(r) = recurrence else {
+        out.null()
+        return
+    }
+    out.obj()
+    out.field_text("rule", r.rule)
+    cs_optional(mut out, "words", r.words)
+    out.field_uint("exceptions", r.exceptions)
+    if r.excluded_ms.len() > 0 {
+        out.key("excluded_ms")
+        out.list()
+        for ms in r.excluded_ms { out.int(ms) }
+        out.end_list()
+    }
+    out.end_obj()
+}
+
+/// The complete Invitation value from one VEVENT, in API order.
+priv fn cs_write_invitation(mut out: Out, inv: cal_Invitation) {
+    out.obj()
+    out.key("method")
+    cs_variant(mut out, cal_method_name(inv.method), inv.method_other)
+    out.field_text("uid", inv.uid)
+    out.field_int("sequence", inv.sequence)
+    out.field_text("kind", cal_kind_name(inv.kind))
+    out.field_text("summary", inv.summary)
+    out.field_text("location", inv.location)
+    out.field_text("description", inv.description)
+    out.key("start")
+    cs_when(mut out, inv.start)
+    out.key("end")
+    cs_when(mut out, inv.end)
+    out.field_bool("all_day", inv.all_day)
+    out.key("organizer")
+    if inv.organizer is .Some(person) {
+        out.obj()
+        out.field_text("name", person.name)
+        out.field_text("address", person.address)
+        out.end_obj()
+    } else { out.null() }
+    out.key("attendees")
+    out.list()
+    for a in inv.attendees { cs_attendee(mut out, a) }
+    out.end_list()
+    out.key("recurrence")
+    cs_recurrence(mut out, inv.recurrence)
+    out.key("recurrence_id")
+    cs_when(mut out, inv.recurrence_id)
+    cs_optional(mut out, "status", inv.status)
+    cs_optional(mut out, "url", inv.url)
+    out.key("vtimezones")
+    out.list()
+    for zone in inv.vtimezones { out.text(zone) }
+    out.end_list()
+    out.end_obj()
+}
+
+/// A display time where instants follow the reader's clock, dates and wall times stay as given.
+priv fn cs_local(mut db: sqlite.Db, time: Option<cal_When>, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let .Some(w) = time else {
+        out.null()
+        return
+    }
+    let offset: i64 = 0
+    if w.frame == cal_Frame.Utc || w.frame == cal_Frame.Zone {
+        offset = local_offset_s(mut db, w.utc_ms)?
+    }
+    out.text(cal_local(w, offset))
+}
+
+/// The person's answer and how this version differs from the one they answered.
+priv fn cs_write_answer(mut out: Out, inv: cal_Invitation, kept: Option<cs_Kept>) {
+    let .Some(k) = kept else {
+        out.null()
+        return
+    }
+    let changed: Vec<str> = cs_changed(inv, k.marker)
+    out.obj()
+    out.field_text("answer", cal_partstat_name(k.marker.answer))
+    out.field_int("at_ms", k.at_ms)
+    out.field_int("sequence", k.marker.sequence)
+    out.field_opt_int("held", k.held)
+    out.field_bool("stands", changed.len() == 0)
+    out.key("changed")
+    out.list()
+    for name in changed { out.text(name) }
+    out.end_list()
+    out.end_obj()
+}
+
+/// One InvitationFacts. The original times, their local readings and any answer stay together.
+priv fn cs_facts(mut db: sqlite.Db, account: str, inv: cal_Invitation, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    out.obj()
+    out.key("invitation")
+    cs_write_invitation(mut out, inv)
+    out.key("local_start")
+    cs_local(mut db, inv.start, mut out)?
+    out.key("local_end")
+    cs_local(mut db, inv.end, mut out)?
+    out.key("answer")
+    let kept: Option<cs_Kept> = cs_kept(mut db, account, inv)?
+    cs_write_answer(mut out, inv, kept)
+    out.end_obj()
+}
+
+/// Read a message's invitation facts without marking the message read.
+pub fn cal_invitation(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let key: Key = want_key(args, "key")?
+    let message: str = want_text(args, "message")?
+    let events: Vec<cs_Event> = cs_message(mut db, key, message)?
+    out.obj()
+    out.key("Invitations")
+    out.list()
+    for event in events { cs_facts(mut db, key.account, event.inv, mut out)? }
+    out.end_list()
+    out.end_obj()
+}
+
+/// The revision to send or discard is always the draft's current one, after attach or undo.
+priv fn cs_revision(mut db: sqlite.Db, id: str) -> std.json.Value
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let rev = find_int(mut db, "SELECT revision FROM drafts WHERE id = ?1", [.Text(id.clone())])?
+    let .Some(n) = rev else { fail stale() }
+    let request: Out = Out.new()
+    request.obj()
+    request.field_text("id", id)
+    request.field_int("revision", n)
+    request.end_obj()
+    cs_json(request.finish())
+}
+
+/// Send only the last answer. A scheduled send must first be undone, then its open draft discarded.
+priv fn cs_withdraw(mut db: sqlite.Db, kept: cs_Kept, now_ms: u64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let .Some(id) = kept.held else { return }
+    let number: Out = Out.new()
+    number.int(id)
+    let op: std.json.Value = cs_json(number.finish())
+    let scratch: Out = Out.new()
+    if !kept.scheduled {
+        ob_discard_held_send(mut db, op, now_ms, mut scratch)?
+        return
+    }
+    ob_undo_send(mut db, op, now_ms, mut scratch)?
+    let args: std.json.Value = cs_revision(mut db, kept.draft)?
+    let discarded: Out = Out.new()
+    dr_discard_draft(mut db, args, now_ms, mut discarded)?
+}
+
+/// A client may have chosen a draft id itself. Never replace an existing draft or include its
+/// files in a reply. Bound retries even for a succession of deliberately occupied ids.
+priv fn cs_new_draft_id(mut db: sqlite.Db, account: str, inv: cal_Invitation) -> str
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let prefix: str = cs_prefix(account, inv)
+    let attempts: u64 = 0
+    while attempts < 16 {
+        attempts += 1
+        let n: i64 = next_number(mut db, "rsvp")?
+        let id: str = "${prefix}-${n}"
+        if !has_row(mut db, "SELECT 1 FROM drafts WHERE id = ?1", [.Text(id.clone())])? { return id }
+    }
+    fail stale()
+}
+
+/// PutDraft arguments: thread through the parent, but address just the organizer. No quoted
+/// mail, other recipients, or invitation notes enter this message.
+priv fn cs_draft(id: str, account: str, parent: str, own: str, organizer: str, me: cal_Attendee,
+    summary: str, answer: cal_Partstat) -> std.json.Value {
+    let word: str = if answer == cal_Partstat.Tentative { "Maybe" } else { cal_partstat_name(answer) }
+    let says: str = if answer == cal_Partstat.Accepted { "has accepted" }
+        else if answer == cal_Partstat.Tentative { "might attend" }
+        else { "has declined" }
+    let who: str = clean_line(me.name, cal_MAX_TEXT)
+    if who.len() == 0 { who = me.address.clone() }
+    let draft: Out = Out.new()
+    draft.obj()
+    draft.field_text("id", id)
+    draft.field_text("account", account)
+    draft.field_text("mode", "New")
+    draft.field_text("from", own)
+    draft.field_text("parent", parent)
+    draft.field_int("revision", 1)
+    draft.field_text("quote", "")
+    draft.key("fields")
+    draft.obj()
+    draft.key("to")
+    draft.list()
+    draft.text(organizer)
+    draft.end_list()
+    draft.key("cc")
+    draft.list()
+    draft.end_list()
+    draft.key("bcc")
+    draft.list()
+    draft.end_list()
+    draft.field_text("subject", clean_line("${word}: ${summary}", 900))
+    draft.field_text("body", "${who} ${says}.\n")
+    draft.end_obj()
+    draft.end_obj()
+    cs_json(draft.finish())
+}
+
+/// AttachBytes arguments: the REPLY itself goes through the normal decoded-file path.
+priv fn cs_attachment(draft: str, inv: cal_Invitation, answer: cal_Partstat, ics: str) -> std.json.Value {
+    let file: Out = Out.new()
+    file.obj()
+    file.field_text("draft", draft)
+    file.field_text("id", cs_file_id(inv, answer))
+    file.field_text("name", "reply.ics")
+    file.field_text("mime", "text/calendar; method=REPLY; charset=UTF-8")
+    file.field_text("bytes", b64_encode(ics))
+    file.end_obj()
+    cs_json(file.finish())
+}
+
+/// Validate everything, including later versions from this organizer, before withdrawing the
+/// previous answer. The dispatcher's transaction covers withdrawal, draft, file and submission.
+priv fn cs_respond(mut db: sqlite.Db, key: Key, message: str, event: cs_Event,
+    answer: cal_Partstat, now_ms: u64, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if cal_cancelled(event.inv) { fail invalid() }
+    let own: str = account_address(mut db, key.account)?
+    let .Some(me) = cs_guest(event.inv, own) else { fail refusal("Permission", "notInvited") }
+    let .Some(person) = event.inv.organizer else { fail invalid() }
+    let organizer: str = cal_strip_mailto(person.address)
+    if !letter.mailbox_valid(organizer) { fail invalid() }
+    if now_ms > 9223372036854775807 { fail invalid() }
+    let reply: Option<str> = cal_reply(event.inv, me.address, answer, now_ms.to_i64(), cal_PRODID)
+    let .Some(ics) = reply else { fail invalid() }
+    if !cs_event_current(mut db, key.account, message, event.part, event.ordinal)? { fail stale() }
+    let kept: Option<cs_Kept> = cs_kept(mut db, key.account, event.inv)?
+    if kept is .Some(k) { cs_withdraw(mut db, k, now_ms)? }
+    let id: str = cs_new_draft_id(mut db, key.account, event.inv)?
+    let draft = cs_draft(id, key.account, message, own, organizer, me, event.inv.summary, answer)
+    let put: Out = Out.new()
+    dr_put_draft(mut db, draft, now_ms, mut put)?
+    let file = cs_attachment(id, event.inv, answer, ics)
+    let attached: Out = Out.new()
+    dr_attach_bytes(mut db, file, now_ms, mut attached)?
+    let send: std.json.Value = cs_revision(mut db, id)?
+    ob_send_draft(mut db, send, now_ms, mut out)?
+}
+
+/// Answer the named invitation through SendDraft; its held Submission is the whole result.
+pub fn cal_respond_invitation(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let key: Key = want_key(args, "key")?
+    let message: str = want_text(args, "message")?
+    let uid: str = want_text(args, "uid")?
+    let raw: std.json.Value = field(args, "answer")
+    let variant: Variant = as_variant(raw)?
+    if !(raw is .Str { .. }) { fail invalid() }
+    let answer: cal_Partstat = match variant.name {
+        "Accepted" => .Accepted,
+        "Tentative" => .Tentative,
+        "Declined" => .Declined,
+        _ => fail invalid(),
+    }
+    let events: Vec<cs_Event> = cs_message(mut db, key, message)?
+    for event in events {
+        if event.inv.uid == uid {
+            cs_respond(mut db, key, message, event, answer, now_ms, mut out)?
+            return
+        }
+    }
+    fail stale()
+}

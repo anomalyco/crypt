@@ -1,0 +1,118 @@
+namespace crypt
+
+/// Claim just one change at a time. A connection failure must not strand a
+/// batch of unattempted changes in the same state as an ambiguous write.
+fn claim_change(mut db: sqlite.Db, account: str) -> Option<post.Intent>
+    needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    let entries = post.intents_claim(mut db, account, 1, wall_ms())?
+    let first = entries.remove(0) ?? return .None
+    .Some(first)
+}
+
+/// A folder account only moves a copy, to a folder the store names by key and by the
+/// server's own name. A label account puts on or takes off the one label the store names by
+/// its ID, so every other label stays as it is; taking off none is leaving the inbox.
+fn mutation(op: post.Intent, imap: bool) -> Option<provider.Mutation> {
+    if op.verb is .Read | .Unread { return .Some(provider.Mutation.SetRead(op.verb is .Read)) }
+    if op.verb is .Star | .Unstar { return .Some(provider.Mutation.SetStar(op.verb is .Star)) }
+    if imap {
+        if !(op.verb is .Move) || op.to == "" || op.to_remote == "" { return .None }
+        return .Some(provider.Mutation.Move(op.to_remote.clone()))
+    }
+    match op.verb {
+        .Archive => if op.to == "" { .Some(provider.Mutation.Archive) } else { .Some(provider.Mutation.RemoveLabel(op.to.clone())) }
+        .Trash => .Some(provider.Mutation.Trash)
+        .Restore => .Some(provider.Mutation.Restore)
+        .Inbox => if op.to == "" { .None } else { .Some(provider.Mutation.AddLabel(op.to.clone())) }
+        _ => .None
+    }
+}
+
+fn finish_change(mut db: sqlite.Db, op: post.Intent, outcome: post.IntentOutcome, moved: post.Moved, mut result: Transfer) -> bool
+    needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    let _ = post.intents_settle(mut db, op.id, op.attempt, outcome, moved, wall_ms())?
+    if outcome is .Changed | .Unchanged {
+        result.applied += 1
+        return result.change_limit == 0 || result.applied < result.change_limit
+    }
+    result.unresolved += 1
+    false
+}
+
+fn record_change(mut db: sqlite.Db, op: post.Intent, answers: Vec<provider.TargetResult>, mut result: Transfer) -> bool
+    needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    let moved = post.Moved {}
+    let state: post.IntentOutcome = .Uncertain
+    if answers.len() == 1 && answers[0].key == op.key {
+        state = match answers[0].outcome {
+            .Changed => .Changed
+            .Unchanged => .Unchanged
+            .Conflict => .Conflict
+            .Gone => .Gone
+            .Denied => .Denied
+            .Uncertain => .Uncertain
+            .CopiedUnconfirmed => .CopiedUnconfirmed
+        }
+        if answers[0].replacement is .Some(key) {
+            let parts = provider.imap_key_parts(key)
+            if parts is .Some(p) && p.mailbox_key == op.to && p.uid > 0 {
+                moved.key = key.clone()
+                moved.uid = p.uid
+            } else { state = .Uncertain }
+        }
+    }
+    finish_change(mut db, op, state, moved, mut result)?
+}
+
+/// Preserve an uncertain outcome unless the provider knows the write was
+/// never sent. In particular, a lost acknowledgement is not a retry signal.
+fn apply_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut result: Transfer)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    while claim_change(mut db, login.account)? is .Some(op) {
+        let .Some(change) = mutation(op, true) else {
+            let _ = finish_change(mut db, op, .NotSent, post.Moved {}, mut result)?
+            break
+        }
+        // A freshly moved copy has a COPYUID before its destination has
+        // ever been pulled. SELECT must match that exact UIDVALIDITY.
+        let .Some(source) = provider.imap_key_parts(op.key) else {
+            let _ = finish_change(mut db, op, .Conflict, post.Moved {}, mut result)?
+            break
+        }
+        if source.mailbox_key != op.place || source.uid != op.uid || source.validity == 0 {
+            let _ = finish_change(mut db, op, .Conflict, post.Moved {}, mut result)?
+            break
+        }
+        let place = provider.ImapPlace { mailbox: op.remote.clone(), key: op.place.clone(), validity: source.validity }
+        let answers = try { link.apply(place, [op.uid], change, op.to)? } catch {
+            provider.ProviderError.InvalidCheckpoint => {
+                let _ = finish_change(mut db, op, .Conflict, post.Moved {}, mut result)?
+                break
+            }
+            provider.ProviderError.NotSent | provider.ProviderError.Authorization | provider.ProviderError.Unsupported => {
+                let _ = finish_change(mut db, op, .NotSent, post.Moved {}, mut result)?
+                break
+            }
+            _ => []
+        }
+        if !record_change(mut db, op, answers, mut result)? { break }
+    }
+}
+
+fn apply_google(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, mut result: Transfer)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    while claim_change(mut db, login.account)? is .Some(op) {
+        let .Some(change) = mutation(op, false) else {
+            let _ = finish_change(mut db, op, .NotSent, post.Moved {}, mut result)?
+            break
+        }
+        let answers = try { link.apply(login.secret, [op.key.clone()], change)? } catch {
+            provider.ProviderError.NotSent | provider.ProviderError.Authorization | provider.ProviderError.Unsupported => {
+                let _ = finish_change(mut db, op, .NotSent, post.Moved {}, mut result)?
+                break
+            }
+            _ => []
+        }
+        if !record_change(mut db, op, answers, mut result)? { break }
+    }
+}

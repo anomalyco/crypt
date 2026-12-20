@@ -1,0 +1,450 @@
+namespace post
+
+/// The account's primary address is already bound to its registration. Extra
+/// senders can only enter here through the provider's verified send-as list.
+@derive(Clone, Eq)
+pub struct SenderAddress {
+    address: str
+    name: str = ""
+    primary: bool = false
+    preferred: bool = false
+    signature: str = ""
+    html: str = ""
+}
+
+/// A user-configured sender alias or wildcard catch-all pattern for an account
+/// (exact address `user@domain.tld`, domain catch-all `*@domain.tld`, or
+/// subdomain wildcard `*@*.domain.tld`). Stored locally and never populated
+/// from incoming mail headers.
+@derive(Clone, Eq)
+pub struct SenderAlias {
+    pattern: str
+    name: str = ""
+}
+
+const SENDER_ALIAS_LIMIT: u64 = 128
+
+priv fn sender_alias_domain_ok(dom: str) -> bool {
+    if dom.len() < 3 || dom.len() > 253 { return false }
+    if dom.byte(0) == '.' || dom.byte(dom.len() - 1) == '.' || dom.byte(0) == '[' { return false }
+    let dots: u64 = 0
+    for i in 0..dom.len() {
+        let b = dom.byte(i)
+        if b == '*' || b <= 32 || b >= 127 || b == '@' || b == '[' || b == ']' { return false }
+        if b == '.' {
+            if i > 0 && dom.byte(i - 1) == '.' { return false }
+            dots += 1
+        }
+    }
+    if dots == 0 { return false }
+    letter.mailbox_valid("a@${dom}")
+}
+
+/// Validate and normalize a sender alias pattern to lowercase: exact address,
+/// `*@domain.tld`, or `*@*.domain.tld`.
+pub fn sender_alias_normalize(raw: str) -> Option<str> {
+    let s: str = lower(raw.trim())
+    if s.len() == 0 || s.len() > 256 { return .None }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b == 127 { return .None }
+    }
+    if s.starts_with("*@*.") {
+        if !sender_alias_domain_ok(s[4..s.len()]) { return .None }
+        return .Some(s)
+    }
+    if s.starts_with("*@") {
+        if !sender_alias_domain_ok(s[2..s.len()]) { return .None }
+        return .Some(s)
+    }
+    if s.contains("*") || !letter.mailbox_valid(s) { return .None }
+    .Some(s)
+}
+
+/// Short label describing a normalized sender alias pattern.
+pub fn sender_alias_kind(pattern: str) -> str {
+    if pattern.starts_with("*@*.") { return "Subdomain wildcard" }
+    if pattern.starts_with("*@") { return "Domain catch-all" }
+    "Exact alias"
+}
+
+/// Whether `address` is a valid mailbox matching a normalized `pattern`.
+/// `*@*.domain.tld` matches one or more subdomain labels (e.g. `a@shop.domain.tld`
+/// or `a@x.y.domain.tld`) and does not match the bare apex `a@domain.tld`.
+pub fn sender_alias_matches(pattern: str, address: str) -> bool {
+    if pattern.len() == 0 || address.len() == 0 || address.len() > 320 { return false }
+    if !letter.mailbox_valid(address) { return false }
+    let p: str = lower(pattern)
+    let a: str = lower(address)
+    if p.starts_with("*@*.") {
+        let at: u64 = a.len()
+        for i in 0..a.len() { if a.byte(i) == '@' { at = i } }
+        if at == 0 || at + 1 >= a.len() { return false }
+        let dom = a[at + 1..a.len()]
+        let suffix = p[4..p.len()]
+        return dom.len() > suffix.len() + 1 && dom.ends_with(suffix) && dom.byte(dom.len() - suffix.len() - 1) == '.'
+    }
+    if p.starts_with("*@") {
+        let at: u64 = a.len()
+        for i in 0..a.len() { if a.byte(i) == '@' { at = i } }
+        if at == 0 || at + 1 >= a.len() { return false }
+        return a[at + 1..a.len()] == p[2..p.len()]
+    }
+    a == p
+}
+
+/// Whether `address` matches any normalized pattern in `patterns`.
+pub fn sender_alias_any(patterns: Vec<str>, address: str) -> bool {
+    for pat in patterns {
+        if sender_alias_matches(pat, address) { return true }
+    }
+    false
+}
+
+pub fn init_identities(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec("CREATE TABLE IF NOT EXISTS sender_addresses (
+        account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        address TEXT NOT NULL COLLATE NOCASE,
+        name TEXT NOT NULL,
+        preferred INTEGER NOT NULL,
+        signature TEXT NOT NULL,
+        html TEXT NOT NULL,
+        PRIMARY KEY(account, address)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS sender_choice_local (
+        account TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+        address TEXT NOT NULL
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS sender_history (
+        account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        address TEXT NOT NULL COLLATE NOCASE,
+        inactive TEXT CHECK (inactive IN ('notVerified','goneFromAccount')),
+        checked_ms INTEGER,
+        passed INTEGER,
+        why TEXT,
+        PRIMARY KEY(account,address)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS sender_aliases (
+        account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        pattern TEXT NOT NULL COLLATE NOCASE,
+        name TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY(account, pattern)
+    ) WITHOUT ROWID;
+    INSERT OR IGNORE INTO sender_history(account,address) SELECT account,address FROM sender_addresses;")?
+}
+
+pub fn sender_aliases(mut db: sqlite.Db, account: str) -> Vec<SenderAlias>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let list: Vec<SenderAlias> = []
+    let st = db.prepare("SELECT pattern, name FROM sender_aliases WHERE account=?1 ORDER BY pattern")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    while st.step()? {
+        list.push(SenderAlias { pattern: st.text(0)?, name: st.text(1)? })
+    }
+    list
+}
+
+pub fn sender_alias_patterns(mut db: sqlite.Db, account: str) -> Vec<str>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let list: Vec<str> = []
+    for a in sender_aliases(mut db, account)? { list.push(a.pattern.clone()) }
+    list
+}
+
+/// Best display name from matching user-configured alias patterns (exact, then
+/// domain catch-all, then longest subdomain wildcard), or `""` when none carries a name.
+pub fn sender_alias_name(mut db: sqlite.Db, account: str, address: str) -> str
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !letter.mailbox_valid(address) { return "" }
+    let best_rank: u64 = 0
+    let best_len: u64 = 0
+    let best: str = ""
+    for row in sender_aliases(mut db, account)? {
+        if row.name.len() == 0 || !sender_alias_matches(row.pattern, address) { continue }
+        let rank: u64 = if row.pattern.starts_with("*@*.") { 1 }
+            else if row.pattern.starts_with("*@") { 2 }
+            else { 3 }
+        if rank > best_rank || (rank == best_rank && row.pattern.len() > best_len) {
+            best_rank = rank
+            best_len = row.pattern.len()
+            best = row.name.clone()
+        }
+    }
+    best
+}
+
+pub fn sender_alias_directory(mut db: sqlite.Db, account: str, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    out.list()
+    for row in sender_aliases(mut db, account)? {
+        out.obj()
+        out.field_text("pattern", row.pattern)
+        out.field_text("name", row.name)
+        out.end_obj()
+    }
+    out.end_list()
+}
+
+pub fn sender_alias_add(mut db: sqlite.Db, args: std.json.Value, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account = want_text(args, "account")?
+    let .Some(kind) = find_text(mut db, "SELECT kind FROM accounts WHERE id=?1", [.Text(account.clone())])? else { fail invalid() }
+    if kind == "gmail" { fail invalid() }
+    let .Some(pattern) = sender_alias_normalize(want_text(args, "pattern")?) else { fail invalid() }
+    let name: str = (opt_text(args, "name")? ?? "").trim().clone()
+    if name.len() > 256 { fail invalid() }
+    for c in name.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { fail invalid() }
+    }
+    let exists = has_row(mut db, "SELECT 1 FROM sender_aliases WHERE account=?1 AND pattern=?2",
+        [.Text(account.clone()), .Text(pattern.clone())])?
+    if !exists {
+        let count = (find_int(mut db, "SELECT count(*) FROM sender_aliases WHERE account=?1",
+            [.Text(account.clone())])? ?? 0).to_u64()
+        if count >= SENDER_ALIAS_LIMIT { fail invalid() }
+    }
+    exec(mut db, "INSERT INTO sender_aliases(account, pattern, name) VALUES(?1,?2,?3)
+        ON CONFLICT(account, pattern) DO UPDATE SET name=excluded.name WHERE name!=excluded.name",
+        [.Text(account), .Text(pattern), .Text(name)])?
+    if db.changes() != 0 { let _ = bump(mut db)? }
+    out.text("Configured")
+}
+
+pub fn sender_alias_remove(mut db: sqlite.Db, args: std.json.Value, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account = want_text(args, "account")?
+    if !account_exists(mut db, account)? { fail invalid() }
+    let .Some(pattern) = sender_alias_normalize(want_text(args, "pattern")?) else { fail invalid() }
+    exec(mut db, "DELETE FROM sender_aliases WHERE account=?1 AND pattern=?2",
+        [.Text(account.clone()), .Text(pattern)])?
+    if db.changes() != 0 {
+        if find_text(mut db, "SELECT address FROM sender_choice_local WHERE account=?1",
+                [.Text(account.clone())])? is .Some(chosen) {
+            if !sender_allowed(mut db, account, chosen)? {
+                exec(mut db, "DELETE FROM sender_choice_local WHERE account=?1", [.Text(account.clone())])?
+            }
+        }
+        let _ = bump(mut db)?
+    }
+    out.text("Configured")
+}
+
+pub fn sender_allowed(mut db: sqlite.Db, account: str, address: str) -> bool
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if address == "" { return false }
+    if has_row(mut db, "SELECT 1 FROM accounts WHERE id=?1 AND address=?2 COLLATE NOCASE
+        UNION ALL SELECT 1 FROM sender_addresses WHERE account=?1 AND address=?2",
+        [.Text(account.clone()), .Text(address.clone())])? { return true }
+    if !letter.mailbox_valid(address) { return false }
+    for pat in sender_alias_patterns(mut db, account)? {
+        if sender_alias_matches(pat, address) { return true }
+    }
+    false
+}
+
+/// Capture a complete list in one transaction. A revoked alias loses its
+/// override, but a stored draft's From never silently changes to someone else.
+pub fn refresh_senders(mut db: sqlite.Db, account: str, senders: Vec<SenderAddress>, pending: Vec<str>, listed: bool)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if senders.len() + pending.len() > 256 || (!listed && senders.len() + pending.len() != 0) { fail invalid() }
+    db.exec("BEGIN IMMEDIATE")?
+    errdefer rollback_quiet(mut db)
+    let .Some(own) = find_text(mut db, "SELECT address FROM accounts WHERE id=?1 AND kind='gmail'", [.Text(account.clone())])? else { fail invalid() }
+    let chosen = false
+    let seen: Vec<str> = []
+    let changed = false
+    for sender in senders {
+        let address = lower(sender.address)
+        if address == "" || seen.contains(address) || sender.primary != (address == own) { fail invalid() }
+        if sender.preferred && chosen { fail invalid() }
+        if sender.preferred { chosen = true }
+        seen.push(address.clone())
+        exec(mut db, "INSERT INTO sender_addresses(account, address, name, preferred, signature, html) VALUES(?1,?2,?3,?4,?5,?6)
+            ON CONFLICT(account,address) DO UPDATE SET name=excluded.name,preferred=excluded.preferred,
+                signature=excluded.signature,html=excluded.html
+            WHERE (name,preferred,signature,html) != (excluded.name,excluded.preferred,excluded.signature,excluded.html)",
+            [.Text(account.clone()), .Text(address), .Text(sender.name.clone()), .Bool(sender.preferred),
+             .Text(sender.signature.clone()), .Text(sender.html.clone())])?
+        if db.changes() != 0 { changed = true }
+    }
+    if listed && !seen.contains(own) { fail invalid() }
+    exec(mut db, "DELETE FROM sender_addresses WHERE account=?1 AND address NOT IN (SELECT value FROM json_each(?2))",
+        [.Text(account.clone()), .Text(texts_json(seen))])?
+    if db.changes() != 0 { changed = true }
+    // Authentication and the display history are deliberately separate.
+    // Losing permission to read the list withdraws aliases, but doesn't
+    // establish that Google removed a particular address.
+    for address in pending {
+        let key = lower(address)
+        if key == "" || key == own || seen.contains(key) { fail invalid() }
+        seen.push(key)
+    }
+    for address in seen {
+        let inactive: Option<str> = if sender_allowed(mut db, account, address)? { .None } else { .Some("notVerified") }
+        exec(mut db, "INSERT INTO sender_history(account,address,inactive) VALUES(?1,?2,?3)
+            ON CONFLICT(account,address) DO UPDATE SET inactive=excluded.inactive
+            WHERE inactive IS NOT excluded.inactive", [.Text(account.clone()), .Text(address.clone()), text_or_null(inactive)])?
+        if db.changes() != 0 { changed = true }
+    }
+    let missing = if listed { "goneFromAccount" } else { "notVerified" }
+    exec(mut db, "UPDATE sender_history SET inactive=?3 WHERE account=?1 AND address!=?2
+        AND address NOT IN (SELECT value FROM json_each(?4))
+        AND inactive IS NOT ?3 AND (?5 OR inactive IS NULL)",
+        [.Text(account.clone()), .Text(own.clone()), .Text(missing), .Text(texts_json(seen)), .Bool(listed)])?
+    if db.changes() != 0 { changed = true }
+    if changed {
+        exec(mut db, "DELETE FROM sender_choice_local WHERE account=?1 AND address!=?2 COLLATE NOCASE
+            AND address NOT IN (SELECT address FROM sender_addresses WHERE account=?1)", [.Text(account.clone()), .Text(own.clone())])?
+        let _ = bump(mut db)?
+    }
+    db.exec("COMMIT")?
+}
+
+/// A check records an observation about a known address. It can neither
+/// provision an address nor make one usable in From.
+pub fn sender_check(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account = want_text(args, "account")?
+    let address = lower(want_text(args, "address")?)
+    let passed = want_bool(args, "passed")?
+    let why: Option<str> = .None
+    if opt_text(args, "why")? is .Some(note) { why = .Some(clean_line(note, 512)) }
+    if !sender_allowed(mut db, account, address)? && !has_row(mut db,
+            "SELECT 1 FROM sender_history WHERE account=?1 AND address=?2",
+            [.Text(account.clone()), .Text(address.clone())])? { fail invalid() }
+    exec(mut db, "INSERT INTO sender_history(account,address,checked_ms,passed,why) VALUES(?1,?2,?3,?4,?5)
+        ON CONFLICT(account,address) DO UPDATE SET checked_ms=excluded.checked_ms,passed=excluded.passed,why=excluded.why",
+        [.Text(account), .Text(address), .UInt(now_ms), .Bool(passed), text_or_null(why)])?
+    let _ = bump(mut db)?
+    out.text("Configured")
+}
+
+pub fn sender_facts(mut db: sqlite.Db, account: str, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("WITH names(address) AS (
+        SELECT address FROM accounts WHERE id=?1 AND address!=''
+        UNION SELECT address FROM sender_history WHERE account=?1)
+        SELECT n.address,h.inactive,h.checked_ms,h.passed,h.why FROM names n
+        LEFT JOIN sender_history h ON h.account=?1 AND h.address=n.address
+        ORDER BY h.inactive IS NOT NULL, n.address=(SELECT address FROM accounts WHERE id=?1) DESC, n.address")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    out.list()
+    while st.step()? {
+        out.obj()
+        out.field_text("address", st.text(0)?)
+        if st.is_null(1)? { out.field_null("unusable") } else { out.field_text("unusable", st.text(1)?) }
+        if st.is_null(2)? {
+            out.field_null("checked_ms")
+            out.field_null("passed")
+        } else {
+            out.field_int("checked_ms", st.int(2)?)
+            out.field_bool("passed", st.int(3)? != 0)
+        }
+        if st.is_null(4)? { out.field_null("why") } else { out.field_text("why", st.text(4)?) }
+        out.end_obj()
+    }
+    out.end_list()
+}
+
+/// Change the display name, but never authorize a new From address.
+/// The account's address is bound to the sign-in that created the profile.
+pub fn sender_imap_name(mut db: sqlite.Db, args: std.json.Value, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account = want_text(args, "account")?
+    let identity = field(args, "identity")
+    let name = want_text(identity, "name")?
+    let address = want_text(identity, "address")?
+    if name.len() > 256 || name.trim() != name { fail invalid() }
+    for c in name.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { fail invalid() }
+    }
+    if !has_row(mut db, "SELECT 1 FROM accounts WHERE id=?1 AND kind='imap' AND address=?2 COLLATE NOCASE AND address!=''",
+        [.Text(account.clone()), .Text(address.clone())])? { fail invalid() }
+    if has_row(mut db, "SELECT 1 FROM outbox WHERE account=?1 AND state IN ('held','scheduled','submitting','uncertain','unconfirmed')",
+        [.Text(account.clone())])? { fail stale() }
+    exec(mut db, "UPDATE accounts SET owner=?2 WHERE id=?1 AND owner<>?2", [.Text(account), .Text(name)])?
+    if db.changes() != 0 { let _ = bump(mut db)? }
+    out.text("Configured")
+}
+
+pub fn sender_select(mut db: sqlite.Db, args: std.json.Value, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account = want_text(args, "account")?
+    if !account_exists(mut db, account)? { fail invalid() }
+    if opt_text(args, "address")? is .Some(address) {
+        if !letter.mailbox_valid(address) || !sender_allowed(mut db, account, address)? { fail bad_request("fromNotVerified") }
+        exec(mut db, "INSERT INTO sender_choice_local(account,address) VALUES(?1,?2)
+            ON CONFLICT(account) DO UPDATE SET address=excluded.address WHERE address!=excluded.address",
+            [.Text(account.clone()), .Text(lower(address))])?
+    } else {
+        exec(mut db, "DELETE FROM sender_choice_local WHERE account=?1", [.Text(account.clone())])?
+    }
+    if db.changes() != 0 { let _ = bump(mut db)? }
+    out.text("Configured")
+}
+
+/// Highest priority: the person's local preference, then the provider's
+/// default, then the account primary. The directory and composer agree.
+pub fn sender_list(mut db: sqlite.Db, account: str) -> Vec<SenderAddress>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let list: Vec<SenderAddress> = []
+    let st = db.prepare("WITH senders(address,name,preferred,signature,html) AS (
+            SELECT address,name,preferred,signature,html FROM sender_addresses WHERE account=?1
+            UNION ALL SELECT address, owner, 0, '', '' FROM accounts a WHERE id=?1 AND address!=''
+                AND NOT EXISTS(SELECT 1 FROM sender_addresses WHERE account=a.id AND address=a.address))
+        SELECT s.address,s.name,s.signature,s.html,s.address=a.address AS is_primary
+        FROM senders s JOIN accounts a ON a.id=?1 LEFT JOIN sender_choice_local c ON c.account=a.id
+        ORDER BY (s.address=c.address) DESC,s.preferred DESC,is_primary DESC,s.address")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    while st.step()? {
+        list.push(SenderAddress { address: st.text(0)?, name: st.text(1)?, signature: st.text(2)?,
+            html: st.text(3)?, primary: st.int(4)? != 0, preferred: list.len() == 0 })
+    }
+    // Include a locally chosen default alias when it matches a configured alias pattern
+    // rather than an enumerated sender row, so new drafts and the directory agree.
+    if find_text(mut db, "SELECT address FROM sender_choice_local WHERE account=?1",
+            [.Text(account.clone())])? is .Some(chosen) {
+        let low: str = lower(chosen)
+        let present = false
+        for s in list { if lower(s.address) == low { present = true; break } }
+        if !present && letter.mailbox_valid(low) && sender_allowed(mut db, account, low)? {
+            let alias_name = sender_alias_name(mut db, account, low)?
+            let owner = if alias_name.len() > 0 { alias_name }
+                else { find_text(mut db, "SELECT owner FROM accounts WHERE id=?1", [.Text(account.clone())])? ?? "" }
+            let out: Vec<SenderAddress> = [SenderAddress { address: low, name: owner, primary: false, preferred: true }]
+            for s in list {
+                let copy = s.clone()
+                copy.preferred = false
+                out.push(move copy)
+            }
+            return out
+        }
+    }
+    list
+}
+
+pub fn sender_directory(mut db: sqlite.Db, account: str, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    out.list()
+    for s in sender_list(mut db, account)? {
+        out.obj()
+        out.field_text("address", s.address)
+        out.field_text("name", s.name)
+        out.field_bool("default", s.preferred)
+        out.field_bool("verified", true)
+        out.field_text("signature_html", s.html)
+        out.field_text("signature", s.signature)
+        out.end_obj()
+    }
+    out.end_list()
+}
+
+pub fn sender_addresses(mut db: sqlite.Db, account: str) -> Vec<str>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let own: Vec<str> = []
+    for s in sender_list(mut db, account)? { own.push(s.address.clone()) }
+    own
+}

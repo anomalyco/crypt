@@ -1,0 +1,297 @@
+namespace crypt
+
+priv fn service_command(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync, mut compat: ApiCompat,
+                        profile_dir: str, demo: bool, mut run: ServiceCheck, ask: depot.Ask, intent: str) -> depot.Reply
+    needs { NativeKeychain, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError } {
+    // A repeated cancellation may replay its receipt, but cannot stop a
+    // newer read which happens to have the same socket-local request id.
+    if ask.part is .Stop { key } {
+        if key != "" {
+            let now = wall_ms()
+            let before = if now > 86_400_000 { now - 86_400_000 } else { 0 }
+            post.exec(mut db, "INSERT INTO service_requests(intent, at_ms) VALUES(?1, ?2)
+                ON CONFLICT(intent) DO UPDATE SET at_ms=?2,answer=NULL WHERE at_ms<=?3",
+                [.Text(post.sha256_hex(key)), .UInt(now), .UInt(before)])?
+            if post.get_int(mut db, "SELECT changes()", [])? == 0 {
+                return depot.Reply { result: "{\"ok\":\"NoChange\"}" }
+            }
+        }
+        return depot.Reply { result: "{\"ok\":\"Configured\"}", stop_part: true }
+    }
+    if ask.part is .Finished { return depot.Reply { result: "{\"ok\":\"NoChange\"}" } }
+    let command = ask.command
+    let fields = std.json.Cursor.new(command)
+    if (fields.next_field() ?? .None) is .Some(first) && (first.key_eq("RunSendCheck") || first.key_eq("QuotaProbe")) {
+        return try {
+            if first.key_eq("QuotaProbe") { quota_start(mut db, logins, mut run, command, intent)? }
+            else { check_start(mut db, logins, mut run, command, intent)? }
+        } catch {
+            post.Fault { kind, provider, reason, seconds } => depot.Reply {
+                result: post.err_text(post.Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }) }
+            err => fail err
+        }
+    }
+    let compat_reply = api_compat_command(mut db, mut logins, mut sched, mut compat, profile_dir, demo, command)
+    if compat_reply is .None { autosync_note_command(mut sched, command) }
+    let result = compat_reply ?? connected_request(mut db, mut logins, command) ?? local_command(mut db, command)
+    let changed = draft_change(command, result)
+    depot.Reply { result: move result, changed }
+}
+
+/// A local client's intent is identified by its envelope key, independent of
+/// the socket's transient request id. Keep the result across service restarts.
+/// Recording the intent first matters: a crash after committing the command
+/// but before recording its reply must return Stale rather than run it again.
+priv fn service_result(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync, mut compat: ApiCompat,
+                       profile_dir: str, demo: bool, mut run: ServiceCheck, mut probe: provider.GmailLink, ask: depot.Ask) -> depot.Reply
+    needs { NativeKeychain, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError } {
+    if ask.resume != 0 { return check_resume(mut db, logins, mut run, mut probe, ask)? }
+    if ask.command == "" { return depot.Reply { result: "" } }
+    if ask.key == "" { return service_command(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, ask, "")? }
+    let now = wall_ms()
+    let key = post.sha256_hex(ask.key)
+    if now >= 86_400_000 {
+        post.exec(mut db, "DELETE FROM service_requests WHERE at_ms <= ?1", [.UInt(now - 86_400_000)])?
+    }
+    post.exec(mut db, "INSERT OR IGNORE INTO service_requests(intent, at_ms) VALUES(?1, ?2)",
+        [.Text(key.clone()), .UInt(now)])?
+    if post.get_int(mut db, "SELECT changes()", [])? == 0 {
+        let prior = post.find_text(mut db, "SELECT answer FROM service_requests WHERE intent = ?1", [.Text(key)])?
+        return depot.Reply { result: prior ?? "{\"err\":\"Stale\"}" }
+    }
+    let reply = service_command(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, ask, key)?
+    // A large response needn't be duplicated in the profile. Retain its
+    // marker so a reconnecting client knows to read the current state.
+    // A pending diagnostic completes its receipt after the last step.
+    if reply.result != "" && reply.result.len() <= 1_048_576 {
+        post.exec(mut db, "UPDATE service_requests SET answer = ?2 WHERE intent = ?1",
+            [.Text(key), .Text(reply.result.clone())])?
+    }
+    reply
+}
+
+priv fn draft_change(command: str, result: str) -> bool {
+    if !result.starts_with("{\"ok\":") { return false }
+    let c = std.json.Cursor.new(command)
+    let .Some(first) = (c.next_field() ?? .None) else { return false }
+    first.key_eq("CleanDrafts") || first.key_eq("ResolveDraft") || first.key_eq("BeginDraft") || first.key_eq("ContinueDraft") || first.key_eq("SaveDraft") || first.key_eq("PutDraft")
+        || first.key_eq("SaveDraftParts") || first.key_eq("DiscardDraft") || first.key_eq("UndoDiscardDraft")
+        || first.key_eq("AttachBytes") || first.key_eq("AttachPart") || first.key_eq("RemoveAttachment")
+        || first.key_eq("ReorderAttachments") || first.key_eq("SendDraft") || first.key_eq("SendLater")
+        || first.key_eq("BeginSendCheck") || first.key_eq("ConfirmSendCheck")
+        || first.key_eq("UndoSend") || first.key_eq("RetrySend") || first.key_eq("SendAnyway") || first.key_eq("CancelSend")
+        || first.key_eq("DownloadAnyway") || first.key_eq("NetworkChanged")
+        || first.key_eq("Unsubscribe") || first.key_eq("DiscardHeldSend") || first.key_eq("Reschedule")
+}
+
+/// One local service per profile. The launching process supplies a fresh
+/// grant; the server only reports its chosen loopback port. No file discovery,
+/// environment inheritance from an interactive client or password prompts.
+priv fn server_owner(path: str, demo: bool, auto_online: bool, offline: bool, initial: Vec<SignIn>, commands: std.sync.Channel<depot.Ask>, replies: std.sync.Sink<depot.Reply>)
+    needs { NativeKeychain, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Time, std.sys.Fs } fails { sqlite.SqliteError } {
+    defer commands.close()
+    defer replies.close()
+    let db = sqlite.Db.open(path, .ReadWrite { create: true })?
+    defer { sqlite.Db.close(move db) ?? () }
+    post.init(mut db)?
+    recover_work(mut db)?
+    let profile_dir = if demo { "" } else { kc_profile_dir(path) }
+    if !demo { kc_meta_init(mut db)? }
+    let logins = initial.clone()
+    let compat = ApiCompat {}
+    let run = ServiceCheck {}
+    // No socket is opened until an authenticated QuotaProbe is admitted.
+    let probe = provider.gmail_open(provider.GMAIL_API, provider.WireLimits { total_ms: 10000 }) catch { _ => return }
+    defer provider.GmailLink.close(move probe)
+    db.exec("CREATE TABLE IF NOT EXISTS service_requests (
+        intent TEXT PRIMARY KEY, at_ms INTEGER NOT NULL, answer TEXT) WITHOUT ROWID")?
+    db.exec("CREATE INDEX IF NOT EXISTS service_expiry ON service_requests(at_ms)")?
+    if demo { post.demo(mut db, wall_ms())? }
+    if auto_online && !demo && !offline && logins.len() == 0 {
+        let _ = autosync_load_sessions(mut db, mut logins, profile_dir, demo)?
+    }
+    let sched = autosync_start(path, wall_ms())
+    if offline || demo { sched.enabled = false }
+    let age = InboxAge {}
+    advance_mail(mut db, mut age, 1)?
+    let first = post.run(mut db, "\"Directory\"", wall_ms())?
+    let revision = post.revision(mut db)?
+    let due = autosync_next_wake(mut db, logins, sched, next_mail(mut db, mut age)?)?
+    if replies.send(depot.Reply { result: move first, wake_at: due }) is .Err(_) { return }
+    loop {
+        let command = try { commands.recv()? } catch { std.sync.ChannelClosed {} => break }
+        advance_mail(mut db, mut age, due)?
+        let tick_changed = false
+        if !demo && !offline && sched.enabled && logins.len() > 0 && command.command == "" && command.resume == 0 {
+            let turn = autosync_tick(mut db, mut logins, mut sched, profile_dir, wall_ms())?
+            tick_changed = turn.changed
+        }
+        let reply = service_result(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, mut probe, command)?
+        if !demo { kc_on_command_done(mut db, profile_dir, command.command, reply.result) }
+        due = autosync_next_wake(mut db, logins, sched, next_mail(mut db, mut age)?)?
+        let latest = post.revision(mut db)?
+        reply.changed = latest != revision || reply.changed || tick_changed
+        reply.wake_at = due
+        revision = latest
+        if replies.send(move reply) is .Err(_) { break }
+    }
+}
+
+priv fn web_trim_slash(path: str) -> str {
+    let n = path.len()
+    let min_len: u64 = if std.os.windows() && n >= 3 && path.byte(1) == ':' { 3 } else { 1 }
+    while n > min_len && (path.byte(n - 1) == '/' || (std.os.windows() && path.byte(n - 1) == 92u8)) {
+        n -= 1
+    }
+    path[0..n].clone()
+}
+
+priv fn web_parent(path: str) -> str {
+    let n = path.len()
+    while n > 1 && (path.byte(n - 1) == '/' || (std.os.windows() && path.byte(n - 1) == 92u8)) { n -= 1 }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let b = path.byte(i)
+        if b == '/' || (std.os.windows() && b == 92u8) {
+            return if i == 0 { path[0..1].clone() } else { path[0..i].clone() }
+        }
+    }
+    ""
+}
+
+priv fn has_index(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.len() == 0 { return false }
+    let idx = if dir == "/" { "/index.html" } else { "${dir}/index.html" }
+    try {
+        let dst = std.sys.Fs.lstat(dir)?
+        if !(dst.kind is .Dir) { return false }
+        let ist = std.sys.Fs.lstat(idx)?
+        ist.kind is .File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn resolve_web_dir(explicit: str, no_web: bool) -> str needs { std.sys.Fs, std.sys.Process } {
+    if no_web { return "" }
+    if explicit != "" {
+        let clean = web_trim_slash(explicit)
+        return if has_index(clean) { clean } else { "" }
+    }
+    let exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "" }
+    let exe_dir = if std.os.windows() { web_parent(exe) } else { std.path.parent(exe) ?? "" }
+    if exe_dir.len() > 0 {
+        if std.os.macos() {
+            let up = std.path.parent(exe_dir) ?? ""
+            if up.len() > 0 {
+                let cand = if up == "/" { "/Resources/web" } else { "${up}/Resources/web" }
+                if has_index(cand) { return cand }
+            }
+        } else if std.os.linux() {
+            let up = std.path.parent(exe_dir) ?? ""
+            if up.len() > 0 {
+                let cand = if up == "/" { "/share/crypt/web" } else { "${up}/share/crypt/web" }
+                if has_index(cand) { return cand }
+            }
+        } else if std.os.windows() {
+            let cand = "${exe_dir}/web"
+            if has_index(cand) { return cand }
+        }
+    }
+    if has_index("web/dist") { return "web/dist" }
+    if has_index("web") { return "web" }
+    ""
+}
+
+priv fn bind_mail(profile_dir: str, grant: str, port: u16, web: depot.WebOptions, requests: std.sync.Sink<depot.Ask>, answers: std.sync.Channel<depot.Reply>) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Stdio, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError } {
+    let directory = try { answers.recv()? } catch { std.sync.ChannelClosed {} => return 1 }
+    let accounts = field(field(field(json_value(directory.result), "ok"), "Directory"), "accounts")
+    if !(accounts is .List { .. }) { return 1 }
+    let listener = std.sys.Net.listen(0x7f000001, port, 32)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let bound_port = std.sys.Net.local_port(listener)?
+    let url = "http://127.0.0.1:${bound_port}"
+    let reg: Option<ServiceReg> = if profile_dir.len() > 0 { svc_register(profile_dir, depot.VERSION, url, grant) } else { .None }
+    defer { if reg is .Some(r) { svc_remove_if_ours(profile_dir, r) } }
+    let ready = "{\"protocol\":1,\"url\":\"${url}\"}\n"
+    std.sys.Stdio.write_out(ready)?
+    if web.web_dir.len() > 0 {
+        if profile_dir.len() > 0 {
+            std.sys.Stdio.eprintln("Crypt web UI: ${url}/ (sign in with secret from ${profile_dir}/service.json)")
+        } else {
+            std.sys.Stdio.eprintln("Crypt web UI (demo): ${url}/ (access key: ${grant})")
+        }
+    }
+    depot.serve_with_web(listener, grant, length(accounts), directory.wake_at, web, requests, answers)?
+    0
+}
+
+pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool, offline: bool, port: u16, web_dir: str, no_web: bool, allow_hosts: Vec<str>) -> u8
+    needs { NativeKeychain, provider.NativeMail, std.sys.Env, std.sys.Fs, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
+            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Stdio, std.sys.Process, std.sys.Signals } {
+    let resolved_web = resolve_web_dir(web_dir, no_web)
+    if !no_web && web_dir.len() > 0 && resolved_web.len() == 0 {
+        std.sys.Stdio.eprintln("Web UI directory is missing index.html: ${web_dir}")
+        return 2
+    }
+    let web = depot.WebOptions { web_dir: move resolved_web, allow_hosts: allow_hosts.clone() }
+    let env_grant = std.sys.Env.var("CRYPT_DEMO_GRANT") ?? ""
+    let grant = if env_grant.len() > 0 {
+        if !depot.grant_shaped(env_grant) { return 2 }
+        env_grant
+    } else {
+        let .Some(fresh) = svc_new_secret() else { return 2 }
+        fresh
+    }
+    let profile_dir = if path != ":memory:" { std.path.parent(path) ?? "" } else { "" }
+    if profile_dir.len() > 0 { svc_remove_left(profile_dir) }
+    let commands = std.sync.Channel.new<depot.Ask>(1)
+    let answers = std.sync.Channel.new<depot.Reply>(1)
+    let requests = commands.sink()
+    let sig_req = commands.sink()
+    let sig_ans = answers.sink()
+    let tx = answers.sink()
+    let code: u8 = scope(max_concurrency = 3) {
+        let store = fork {
+            provide { provider.NativeMailWire } {
+                try { server_owner(path, demo, auto_online, offline, logins, commands, tx)? } catch { sqlite.SqliteError { .. } => () }
+            }
+        }
+        let sig_task = fork {
+            let watcher: Option<std.sys.SignalWatcher> = try {
+                .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+            } catch { std.sys.IoError { .. } => .None }
+            match move watcher {
+                .Some(w) => {
+                    loop {
+                        if answers.is_closed() { break }
+                        let got = try { std.sys.Signals.wait(w, .Some(200_000_000u64))? } catch { std.sys.IoError { .. } => break }
+                        if got is .Some(_) {
+                            sig_req.close()
+                            sig_ans.close()
+                            break
+                        }
+                    }
+                    let _ = try std.sys.Signals.close(move w)
+                }
+                .None => ()
+            }
+        }
+        let status = try { bind_mail(profile_dir, grant, port, web, requests, answers)? } catch { std.sys.IoError { .. } => 1u8 }
+        requests.close()
+        answers.close()
+        let _ = store.join()
+        let _ = sig_task.join()
+        status
+    }
+    sig_ans.release()
+    sig_req.release()
+    tx.release()
+    requests.release()
+    let _ = std.sync.Channel.into_vec(move commands)
+    let _ = std.sync.Channel.into_vec(move answers)
+    code
+}

@@ -1,0 +1,338 @@
+/// A search's words, read as the Rust app reads them (its `search_text::tokens` and the
+/// splits' `name_of`): the name a saved search is given, whether two searches are the same,
+/// which way a search runs, and text made fit for one line of a menu. Pure text, no state.
+namespace crypt
+
+/// Characters of a saved search's name made from its words, at most.
+const FIND_TITLE_CHARS: u64 = 24
+
+/// One whitespace-separated token of a search query, with `op` empty when it carries no operator.
+@derive(Clone)
+struct FindToken {
+    op: str = ""
+    value: str = ""
+}
+
+/// True when `b` is one of the six ASCII whitespace bytes.
+fn find_is_space(b: u8) -> bool {
+    b == ' ' || (b >= 9 && b <= 13)
+}
+
+/// Returns `s` with leading and trailing ASCII whitespace removed.
+fn find_trim(s: str) -> str {
+    let n = s.len()
+    let lo: u64 = 0
+    while lo < n && find_is_space(s.byte(lo)) { lo += 1 }
+    let hi = n
+    while hi > lo && find_is_space(s.byte(hi - 1)) { hi -= 1 }
+    if lo >= hi { "" } else { s[lo..hi].clone() }
+}
+
+/// Returns `s` with trailing ASCII whitespace removed.
+fn find_trim_end(s: str) -> str {
+    let hi = s.len()
+    while hi > 0 && find_is_space(s.byte(hi - 1)) { hi -= 1 }
+    if hi == 0 { "" } else { s[0..hi].clone() }
+}
+
+/// Slices `s[from..to]` after dropping any leading and trailing double quotes.
+fn find_trim_quotes(s: str, from: u64, to: u64) -> str {
+    let lo = from
+    while lo < to && s.byte(lo) == '"' { lo += 1 }
+    let hi = to
+    while hi > lo && s.byte(hi - 1) == '"' { hi -= 1 }
+    if lo >= hi { "" } else { s[lo..hi].clone() }
+}
+
+/// Returns `s` with every double quote removed.
+fn find_strip_quotes(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = s.byte(i)
+        if b != '"' { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// True when `s[from..to]` is a non-empty operator name made of ASCII letters or underscores.
+fn find_is_op_key(s: str, from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    for i in from..to {
+        let b = s.byte(i)
+        let alpha = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if !alpha && b != '_' { return false }
+    }
+    true
+}
+
+/// Breaks `q` into whitespace-separated tokens, keeping quoted runs together and splitting `op:value`.
+fn find_tokens(q: str) -> Vec<FindToken> {
+    let n = q.len()
+    let out: Vec<FindToken> = []
+    let i: u64 = 0
+    while i < n {
+        if find_is_space(q.byte(i)) {
+            i += 1
+            continue
+        }
+        let start = i
+        let quoted = false
+        while i < n && (quoted || !find_is_space(q.byte(i))) {
+            if q.byte(i) == '"' { quoted = !quoted }
+            i += 1
+        }
+        let end = i
+        let colon = end
+        for k in start..end {
+            if q.byte(k) == ':' {
+                colon = k
+                break
+            }
+        }
+        if colon < end && find_is_op_key(q, start, colon) {
+            let name = q[start..colon].clone()
+            let op = std.text.ascii_lower_str(name)
+            let value = find_trim_quotes(q, colon + 1, end)
+            out.push(FindToken { op, value })
+        } else {
+            let value = find_trim_quotes(q, start, end)
+            out.push(FindToken { op: "", value })
+        }
+    }
+    out
+}
+
+/// Returns the built-in title for a single recipient filter token, or `""` when it is not one.
+fn find_recipient_name(op: str, value: str) -> str {
+    if op == "is" && value.eq_ignore_ascii_case("direct") { return "Just me" }
+    if op == "is" && value.eq_ignore_ascii_case("group") { return "Me and others" }
+    if op == "to" && value.eq_ignore_ascii_case("me") { return "To me" }
+    if op == "cc" && value.eq_ignore_ascii_case("me") { return "Cc’d to me" }
+    ""
+}
+
+/// True when `label` is a common mail-sending subdomain prefix before the organisation's own label.
+fn find_is_sending(label: str) -> bool {
+    if label.eq_ignore_ascii_case("mail") || label.eq_ignore_ascii_case("email") || label.eq_ignore_ascii_case("e") || label.eq_ignore_ascii_case("em") { return true }
+    if label.eq_ignore_ascii_case("news") || label.eq_ignore_ascii_case("newsletter") || label.eq_ignore_ascii_case("info") || label.eq_ignore_ascii_case("notifications") { return true }
+    if label.eq_ignore_ascii_case("notify") || label.eq_ignore_ascii_case("alerts") || label.eq_ignore_ascii_case("updates") || label.eq_ignore_ascii_case("hello") { return true }
+    label.eq_ignore_ascii_case("team") || label.eq_ignore_ascii_case("noreply") || label.eq_ignore_ascii_case("no-reply")
+}
+
+/// Extracts the organisation label from a domain or email address, skipping a sending subdomain.
+fn find_organisation(value: str) -> Option<str> {
+    let trimmed = find_trim(value)
+    let n = trimmed.len()
+    let dom_start: u64 = 0
+    for i in 0..n {
+        if trimmed.byte(i) == '@' { dom_start = i + 1 }
+    }
+    let labels: Vec<str> = []
+    let seg = dom_start
+    for i in dom_start..n {
+        if trimmed.byte(i) == '.' {
+            if i == seg { return .None }
+            labels.push(trimmed[seg..i].clone())
+            seg = i + 1
+        }
+    }
+    if seg >= n { return .None }
+    labels.push(trimmed[seg..n].clone())
+    if labels.len() < 2 { return .None }
+    let skip = labels.len() > 2 && find_is_sending(labels[0])
+    let idx: u64 = if skip { 1 } else { 0 }
+    .Some(labels[idx].clone())
+}
+
+/// Uppercases a leading ASCII lowercase letter `a`..`z` and leaves any other start unchanged.
+fn find_capitalized(s: str) -> str {
+    let n = s.len()
+    if n == 0 { return "" }
+    let b = s.byte(0)
+    if b < 'a' || b > 'z' { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_byte(b - 32)
+    for i in 1..n {
+        out.push_byte(s.byte(i))
+    }
+    out.to_str() ?? ""
+}
+
+/// Cuts `s` to at most `max_chars` UTF-8 scalars, preferring the last word boundary that fits.
+fn find_cut(s: str, max_chars: u64) -> str {
+    if max_chars == 0 { return "" }
+    let n = s.len()
+    let count: u64 = 0
+    let head_end = n
+    let over = false
+    for i in 0..n {
+        if !ui.utf8_is_cont(s.byte(i)) {
+            if count == max_chars {
+                head_end = i
+                over = true
+                break
+            }
+            count += 1
+        }
+    }
+    if !over { return s.clone() }
+    if find_is_space(s.byte(head_end)) {
+        let head = s[0..head_end].clone()
+        return find_trim_end(head)
+    }
+    let k = head_end
+    while k > 1 {
+        k -= 1
+        if find_is_space(s.byte(k)) {
+            let head = s[0..k].clone()
+            let trimmed = find_trim_end(head)
+            if trimmed.len() > 0 { return trimmed }
+            break
+        }
+    }
+    s[0..head_end].clone()
+}
+
+/// Returns `"Newest first"` or `"Oldest first"` from the last valid `sort:` token, or `""` when none applies.
+fn find_sort_label(tokens: Vec<FindToken>) -> str {
+    let label: str = ""
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if t.op == "sort" {
+            if t.value.eq_ignore_ascii_case("oldest") {
+                label = "Oldest first"
+            } else if t.value.eq_ignore_ascii_case("newest") {
+                label = "Newest first"
+            }
+        }
+    }
+    label
+}
+
+/// Collapses runs of ASCII control bytes, spaces and UTF-8 no-break spaces into single spaces, trimmed.
+fn find_flatten(text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let gap = false
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b < 33 || b == 127 {
+            if out.len() > 0 { gap = true }
+            i += 1
+        } else if b == 194 && i + 1 < n && text.byte(i + 1) == 160 {
+            if out.len() > 0 { gap = true }
+            i += 2
+        } else {
+            if gap {
+                out.push_byte(' ')
+                gap = false
+            }
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Cuts already-flattened `flat` to at most `max_bytes` bytes at a UTF-8 scalar boundary with no trailing space.
+fn find_cut_bytes(flat: str, max_bytes: u64) -> str {
+    if flat.len() <= max_bytes { return flat.clone() }
+    if max_bytes == 0 { return "" }
+    let end = max_bytes
+    while end > 0 && ui.utf8_is_cont(flat.byte(end)) { end -= 1 }
+    while end > 0 && flat.byte(end - 1) == ' ' { end -= 1 }
+    if end == 0 { "" } else { flat[0..end].clone() }
+}
+
+/// A saved search's name from its words. One from: or to: of a domain or an address is the
+/// domain's organisation ("from:mail.notion.so" is "Notion"); anything else is its words with
+/// the operators' prefixes dropped and the quotes removed, the first letter a capital, at most
+/// 24 characters cut at a word ("from:stripe.com invoice" is "Stripe.com invoice"). Words
+/// that leave nothing to say are "Search".
+pub fn find_name_of(query: str) -> str {
+    let tokens = find_tokens(query)
+    if tokens.len() == 1 {
+        let t = tokens[0]
+        let rec = find_recipient_name(t.op, t.value)
+        if rec != "" { return rec }
+        if t.op == "from" || t.op == "to" {
+            if find_organisation(t.value) is .Some(org) {
+                let titled = find_cut(find_capitalized(org), FIND_TITLE_CHARS)
+                if find_trim(titled) == "" { return "Search" }
+                return titled
+            }
+        }
+    }
+    let words: Vec<str> = []
+    for i in 0..tokens.len() {
+        if tokens[i].op == "sort" { continue }
+        let w = find_trim(tokens[i].value)
+        if w != "" { words.push(w) }
+    }
+    if words.len() == 0 {
+        let order = find_sort_label(tokens)
+        if order != "" { return order }
+    }
+    let name = std.text.join(words, " ")
+    if name == "" {
+        name = find_trim(find_strip_quotes(query))
+    }
+    let out = find_cut(find_capitalized(name), FIND_TITLE_CHARS)
+    if find_trim(out) == "" { "Search" } else { out }
+}
+
+/// Whether two searches are the same words: the same twice are one saved search.
+pub fn find_same_words(a: str, b: str) -> bool {
+    find_trim(a) == find_trim(b)
+}
+
+/// Whether the words ask for the oldest first (the last `sort:` that says which way decides):
+/// more of such a search's hits are later ones, not earlier.
+pub fn find_oldest_first(query: str) -> bool {
+    find_sort_label(find_tokens(query)) == "Oldest first"
+}
+
+/// `text` on one line for a menu's row: runs of spaces, line breaks and control bytes are one
+/// space each, and what is longer than `max_bytes` is cut at a word and ends in "…".
+pub fn find_flat(text: str, max_bytes: u64) -> str {
+    let flat = find_flatten(text)
+    let n = flat.len()
+    if n <= max_bytes { return flat }
+    if max_bytes < 4 { return find_cut_bytes(flat, max_bytes) }
+    let room = max_bytes - 3
+    let idx = room
+    while idx > 0 {
+        if flat.byte(idx) == ' ' {
+            let cut = idx
+            while cut > 0 && flat.byte(cut - 1) == ' ' { cut -= 1 }
+            if cut > 0 {
+                let out = std.text.with_capacity(cut + 3)
+                out.push(flat[0..cut])
+                out.push("…")
+                return out
+            }
+            break
+        }
+        idx -= 1
+    }
+    let end = room
+    while end > 0 && ui.utf8_is_cont(flat.byte(end)) { end -= 1 }
+    while end > 0 && flat.byte(end - 1) == ' ' { end -= 1 }
+    if end == 0 { return "…" }
+    let out = std.text.with_capacity(end + 3)
+    out.push(flat[0..end])
+    out.push("…")
+    out
+}
+
+/// A search's words made fit to keep: one line, every gap a single space. They find what they
+/// found (the service splits them at any space), and no control byte reaches the settings.
+pub fn find_clean_words(words: str) -> str { find_flatten(words) }
+
+/// A name typed for a saved search, made fit to keep: one line, at most `FIND_NAME_BYTES`
+/// bytes, "" when nothing is left of it.
+pub fn find_clean_name(name: str) -> str {
+    find_cut_bytes(find_flatten(name), FIND_NAME_BYTES)
+}

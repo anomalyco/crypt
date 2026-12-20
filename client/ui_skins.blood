@@ -1,0 +1,199 @@
+/// Pluggable UI layout registry: one file per desktop layout (`pane.blood` for Crypt/Zen,
+/// `ui_classic.blood` for Classic, `ui_mail.blood` for Wide), sharing 100% of `Shell`, `Act`,
+/// `reduce`, `wire`, compose, reader, palette, and Settings.
+namespace crypt
+
+/// Built-in desktop layout skins.
+@derive(Copy, Eq)
+pub enum UiKind {
+    /// Default Crypt layout: full-width list, centered pill tabs, floating ⌘K bar.
+    Zen
+    /// Classic 3-pane desktop mail: docked sidebar, message column, side-by-side reading pane, top toolbar.
+    Classic
+    /// Wide inbox (Gmail/Fastmail feel): docked sidebar with Compose button, top search bar, underline tabs, full-width list.
+    Mail
+}
+
+/// Metadata describing a built-in layout.
+pub struct UiSpec {
+    kind: UiKind
+    id: str
+    name: str
+    summary: str
+    keywords: str
+    preset: str
+}
+
+/// All built-in layouts, in the order Settings and the command menu offer them.
+pub const UI_SKINS: [UiKind; 3] = [UiKind.Zen, UiKind.Classic, UiKind.Mail]
+
+pub fn UiKind.id(k: UiKind) -> str { ui_spec(k).id }
+
+pub fn UiKind.name(k: UiKind) -> str { ui_spec(k).name }
+
+pub fn ui_spec(k: UiKind) -> UiSpec {
+    match k {
+        .Zen => UiSpec {
+            kind: .Zen
+            id: "zen"
+            name: "Crypt"
+            summary: "Full-width list, centered tabs, floating bar"
+            keywords: "layout ui skin default minimal zen floating"
+            preset: "splits"
+        }
+        .Classic => UiSpec {
+            kind: .Classic
+            id: "classic"
+            name: "Classic"
+            summary: "Three panes: folders, list, and reading pane"
+            keywords: "layout ui skin three pane split apple outlook"
+            preset: "splits"
+        }
+        .Mail => UiSpec {
+            kind: .Mail
+            id: "mail"
+            name: "Wide"
+            summary: "Sidebar, top search bar, and underline tabs"
+            keywords: "layout ui skin gmail fastmail underline"
+            preset: "splits"
+        }
+    }
+}
+
+pub fn ui_from_id(id: str) -> Option<UiKind> {
+    for k in UI_SKINS {
+        if ui_spec(k).id == id { return .Some(k) }
+    }
+    .None
+}
+
+/// Render the active layout skin.
+pub fn ui_draw(s: Shell, mut v: ui.slab.View<Act>) {
+    match s.prefs.layout {
+        .Zen => draw_root(s, mut v)
+        .Classic => ui_classic_draw(s, mut v)
+        .Mail => ui_mail_draw(s, mut v)
+    }
+}
+
+/// View preset sent on `View` wire requests for the active layout.
+pub fn ui_view_preset(s: Shell) -> str {
+    ui_spec(s.prefs.layout).preset
+}
+
+/// Whether the floating bottom dock renders in the active layout. Classic and Wide replace
+/// the resting ⌘K dock with top-bar search, keeping the dock only for bulk selection.
+pub fn ui_uses_dock(s: Shell) -> bool {
+    s.prefs.layout == UiKind.Zen || s.picking()
+}
+
+/// One cell of the Settings › View layout segmented control.
+fn ui_prefs_cell(s: Shell, k: Look, which: UiKind, mut v: ui.slab.View<Act>) {
+    let spec = ui_spec(which)
+    let chosen = s.prefs.layout == which
+    let weight = if chosen { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+    v.button_box(spec.id, spec.name, .Fill, .Fill, font_mid(PT_META, weight), Act.SetLayout { which })
+    let id = v.last_id()
+    if chosen {
+        let face = key_style(k, false, false, R_CELL)
+        v.style(ui.slab.Style { pad: insets(4.0, 5.0, 4.0, 5.0), focus_for: id, ..face })
+    } else {
+        v.style(ui.slab.Style {
+            fill_color: .Some(ui.Color.clear()), ink_color: .Some(if id == s.hover { k.text } else { k.muted })
+            pad: insets(4.0, 5.0, 4.0, 5.0), radius: R_CELL, focus_for: id
+        })
+    }
+    v.describe(if chosen { ui.slab.SELECTABLE | ui.slab.SELECTED } else { ui.slab.SELECTABLE }, "")
+}
+
+/// Settings › View's layout picker: Crypt, Classic, or Wide in a well of three cells.
+pub fn ui_prefs_row(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+    let row = v.aligned("layout", .Fill, .Fixed(PRF_ROW_H), 12.0, .Center)
+    label(mut v, "name", "Layout", font(PT_CONTROL, ui.FACE_REGULAR), k.text)
+    v.spacer("gap", .Fill, .Fixed(1.0))
+    let cells = v.row("cells", .Fixed(PRF_CELLS_W), .Fixed(34.0), 0.0)
+    let floor = well_style(k, k.well_sheet, R_WELL)
+    v.style(ui.slab.Style { pad: ui.slab.Insets.all(3.0), ..floor })
+    for which in UI_SKINS { ui_prefs_cell(s, k, which, mut v) }
+    v.end(move cells)
+    v.end(move row)
+}
+
+/// Command menu entries for switching between built-in layouts.
+pub fn ui_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    for which in UI_SKINS {
+        let spec = ui_spec(which)
+        let name = spec.name
+        let detail = if s.prefs.layout == which { "Current" } else { spec.summary }
+        pal_offer(mut table, mut hits, query, "Layout: ${name}", detail, "",
+            spec.keywords, Act.SetLayout { which })
+    }
+}
+
+/// Quiet unread count (and offline/account trouble status, if any) shared by Classic and Wide.
+pub fn ui_unread_summary(s: Shell, tabs: Vec<BandTab>, compact: bool) -> str {
+    let count = s.list.unread
+    for t in tabs { if t.on { count = t.unread; break } }
+    let summary = band_count(count, compact)
+    let issue = if s.net.down { "Offline" } else { "" }
+    if issue == "" {
+        for a in s.dir.accounts {
+            if a.trouble != "" { issue = sync_status(a); break }
+        }
+    }
+    if issue == "" { summary } else { "${summary} · ${issue}" }
+}
+
+/// Flat recessed search trigger button that opens the command palette (`⌘K`).
+pub fn ui_search_trigger(mut v: ui.slab.View<Act>, s: Shell, k: Look, key: str, hint: str,
+    wide: ui.slab.Len, height: f32, show_caps: bool) {
+    let box = v.stack(key, wide, .Fixed(height))
+    let held = v.last_id().child("go") == s.press
+    let rest = k.well_canvas
+    let hover = if held { k.key_press } else { k.key_hover }
+    let id = pane_hit(mut v, "go", hint, rest, hover, s.hover, R_WELL, Act.PaletteOpen)
+    v.style(ui.slab.Style {
+        fill_color: .Some(if id == s.hover { hover } else { rest })
+        border_w: 1.0, border_color: .Some(k.well_edge)
+        ink_color: .Some(ui.Color.clear()), radius: R_WELL
+    })
+    let row = v.aligned("row", .Fill, .Fill, 8.0, .Center)
+    v.decorative()
+    v.pad(insets(10.0, 0.0, 6.0, 0.0))
+    let tone = if id == s.hover { k.text } else { k.muted }
+    symbol(mut v, "glass", "magnifyingglass", 15.0, 13.0, tone)
+    line(mut v, "hint", hint, .Fill, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR), tone)
+    if show_caps {
+        let caps = v.aligned("caps", .Hug, .Fill, 4.0, .Center)
+        keycap(mut v, "mod", "⌘", k)
+        keycap(mut v, "k", "K", k)
+        v.end(move caps)
+    }
+    v.end(move row)
+    v.end(move box)
+}
+
+/// Compact flat icon-and-label button that starts a new message.
+pub fn ui_compose_button(mut v: ui.slab.View<Act>, s: Shell, k: Look, key: str, label_text: str,
+    height: f32, primary: bool) {
+    let box = v.stack(key, .Hug, .Fixed(height))
+    let held = v.last_id().child("go") == s.press
+    let rest = if primary { k.primary } else { k.key }
+    let hover = if primary { k.primary } else if held { k.key_press } else { k.key_hover }
+    let id = pane_hit(mut v, "go", "New message", rest, hover, s.hover, R_KEY, Act.Compose)
+    let edge = if primary && id == s.hover { k.muted } else { k.key_edge }
+    v.style(ui.slab.Style {
+        fill_color: .Some(if id == s.hover { hover } else { rest })
+        border_w: 1.0, border_color: .Some(edge)
+        ink_color: .Some(ui.Color.clear()), radius: R_KEY
+    })
+    let tone = if primary { k.on_primary } else { k.text }
+    let row = v.aligned("row", .Hug, .Fill, 6.0, .Center)
+    v.decorative()
+    v.pad(insets(10.0, 0.0, 11.0, 0.0))
+    symbol(mut v, "glyph", "square.and.pencil", 15.0, 13.0, tone)
+    line(mut v, "name", label_text, .Fixed(pane_guess_w(label_text, PT_META) + 2.0), PANE_META_LH,
+        font(PT_META, ui.FACE_MEDIUM), tone)
+    v.end(move row)
+    v.end(move box)
+}

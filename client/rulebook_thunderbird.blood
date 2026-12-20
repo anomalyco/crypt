@@ -1,0 +1,365 @@
+/// Read Thunderbird’s msgFilterRules.dat locally as data (`Work.Filters`, bridge.blood). Each
+/// filter translates in full or is listed with the reason it was skipped. Nothing in the file
+/// is run, opened or sent: a folder's address is read for its path alone, never connected to.
+///
+/// The file is at most 1 MB and 500 filters; an attribute at most 16384 bytes, a filter's name
+/// 256, a condition's words 1024, a folder's path 2048; a filter has at most 32 conditions and
+/// 16 actions. Anything past a bound, and any action or condition this does not know whole,
+/// skips its filter with the reason or refuses the file: nothing is cut down to fit.
+///
+/// The answer is `{"ok":{"Filters":{"filters":[…]}}}`, each filter `{"name","selected","when",
+/// "then"}` in the service's own rule JSON or `{"name","selected","skip"}`; or
+/// `{"ok":{"Filters":{"fault":"…"}}}` for a file that can't be used. The review reads it
+/// again, part by part (rulebook_import.blood).
+namespace crypt
+
+priv const TB_INVALID: str = "Choose Thunderbird’s msgFilterRules.dat file."
+priv const TB_UNREADABLE: str = "Couldn’t read this file. Choose it again."
+priv const TB_TOO_LARGE: str = "Choose a filter file smaller than 1 MB."
+priv const TB_BROKEN: str = "Incomplete filter"
+priv const TB_MAX_BYTES: u64 = 1048576
+
+/// One `key="value"` line, its value unescaped; `ok` is false for a line that is not one.
+@derive(Clone)
+priv struct TbAttr {
+    ok: bool = false
+    key: str = ""
+    value: str = ""
+}
+
+priv struct TbRule {
+    selected: bool = false
+    when: Vec<str> = []
+    then: Vec<str> = []
+}
+
+/// The file at `path`, read once and answered as above. The path is the one the person chose.
+pub fn rule_filters_file(path: str) -> str needs { std.sys.Fs } {
+    let bytes = std.bytes.Bytes.new()
+    let reason = tb_read(path, mut bytes)
+    if reason != "" { return tb_fault(reason) }
+    let .Some(text) = tb_utf8(bytes) else { return tb_fault(TB_INVALID) }
+    tb_parse(text)
+}
+
+priv fn tb_read(path: str, mut bytes: std.bytes.Bytes) -> str needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if !(st.kind is .File) { return TB_INVALID }
+        if st.len > TB_MAX_BYTES { return TB_TOO_LARGE }
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        while std.sys.Fs.read_some(fd, mut bytes)? > 0 {
+            if bytes.len() > TB_MAX_BYTES { return TB_TOO_LARGE }
+        }
+        ""
+    } catch { std.sys.IoError { .. } => TB_UNREADABLE }
+}
+
+priv fn tb_utf8(bytes: std.bytes.Bytes) -> Option<str> {
+    let text: str = try { std.text.from_utf8_slice(bytes.view_of())? } catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+priv fn tb_fault(reason: str) -> str {
+    "{\"ok\":{\"Filters\":{\"fault\":${std.json.encode(reason)}}}}"
+}
+
+priv fn tb_space(ch: std.text.Char) -> bool {
+    let c: u32 = ch
+    c == 32 || (c >= 9 && c <= 13) || c == 0x85 || c == 0xA0 || c == 0x1680 ||
+        (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F ||
+        c == 0x205F || c == 0x3000
+}
+
+priv fn tb_start(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if !tb_space(d.c) { break }
+        at += d.len
+    }
+    at
+}
+
+priv fn tb_trim(s: str) -> str {
+    let start = tb_start(s, 0)
+    let end = s.len()
+    while end > start {
+        let prev = std.text.char_start_before(s, end)
+        if !tb_space(std.text.decode_char(s, prev).c) { break }
+        end = prev
+    }
+    s[start..end].clone()
+}
+
+priv fn tb_control(s: str) -> bool {
+    for c in s.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { return true }
+    }
+    false
+}
+
+// The next nonblank line, or "" at the end of the file.
+priv fn tb_line(data: str, mut at: u64) -> str {
+    while at < data.len() {
+        let end = std.text.find_byte_in(data, at, data.len(), '\n')
+        let line = tb_trim(data[at..end])
+        at = end
+        if at < data.len() { at += 1 }
+        if line != "" { return line }
+    }
+    ""
+}
+
+priv fn tb_parse(data: str) -> str {
+    let at: u64 = 0
+    while at < data.len() && std.text.scalar_at(data, at) == 0xFEFF { at += 3 }
+    if tb_line(data, mut at) != "version=\"9\"" { return tb_fault(TB_INVALID) }
+    let line = tb_line(data, mut at)
+    if line == "logging=\"yes\"" || line == "logging=\"no\"" { line = tb_line(data, mut at) }
+
+    let filters: Vec<str> = []
+    while line != "" {
+        if filters.len() >= 500 { return tb_fault("Choose a file with at most 500 filters.") }
+        let name = tb_attribute(line)
+        if !name.ok || name.key != "name" || name.value == "" || name.value.len() > 256 { return tb_fault(TB_INVALID) }
+
+        // Consume the whole filter even when translation will stop at an earlier field.
+        let fields: Vec<TbAttr> = []
+        line = tb_line(data, mut at)
+        while line != "" && !line.starts_with("name=") {
+            fields.push(tb_attribute(line))
+            line = tb_line(data, mut at)
+        }
+        filters.push(tb_filter(name.value, fields))
+    }
+    if filters.len() == 0 { return tb_fault("This file has no filters.") }
+    let joined = std.text.join(filters, ",")
+    "{\"ok\":{\"Filters\":{\"filters\":[${joined}]}}}"
+}
+
+priv fn tb_attribute(line: str) -> TbAttr {
+    let n = line.len()
+    let eq: u64 = 0
+    while eq + 1 < n && !(line.byte(eq) == '=' && line.byte(eq + 1) == '"') { eq += 1 }
+    let start = eq + 2
+    if start >= n { return TbAttr {} }
+    let end = n - 1
+    if line.byte(end) != '"' || end - start > 16384 || tb_control(line[start..end]) { return TbAttr {} }
+    let .Some(value) = tb_unescape(line[start..end]) else { return TbAttr {} }
+    TbAttr { ok: true, key: line[0..eq].clone(), value: value.clone() }
+}
+
+// Quotes are escaped once by the attribute and again inside a condition's value.
+priv fn tb_unescape(s: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' { return .None }
+        if b == '\\' && i + 1 < s.len() && s.byte(i + 1) == '"' {
+            out.push_byte('"')
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    tb_utf8(out)
+}
+
+priv fn tb_filter(name: str, fields: Vec<TbAttr>) -> str {
+    let rule = TbRule {}
+    let reason = tb_translate(fields, mut rule)
+    let out = "{\"name\":${std.json.encode(name)},\"selected\":${rule.selected}"
+    if reason != "" {
+        out.push(",\"skip\":${std.json.encode(reason)}")
+    } else {
+        let conditions = std.text.join(rule.when, ",")
+        let actions = std.text.join(rule.then, ",")
+        out.push(",\"when\":[${conditions}],\"then\":[${actions}]")
+    }
+    out.push("}")
+    out
+}
+
+priv fn tb_translate(fields: Vec<TbAttr>, mut rule: TbRule) -> str {
+    let enabled = false
+    let incoming = false
+    let dest: str = ""
+    let i: u64 = 0
+    while i < fields.len() {
+        let item = fields[i]
+        if !item.ok { return TB_BROKEN }
+        i += 1
+        if item.key == "enabled" && (item.value == "yes" || item.value == "no") && !enabled {
+            enabled = true
+            rule.selected = item.value == "yes"
+        } else if item.key == "type" {
+            if incoming || (item.value != "1" && item.value != "17") {
+                return "Only incoming mail filters can be imported"
+            }
+            incoming = true
+        } else if item.key == "description" {
+            continue
+        } else if item.key == "condition" && rule.when.len() == 0 {
+            let reason = tb_conditions(item.value, mut rule.when)
+            if reason != "" { return reason }
+        } else if item.key == "action" {
+            match item.value {
+                "Mark read" => rule.then.push(rule_then_plain("read").raw.clone())
+                "Mark flagged" => rule.then.push(rule_then_plain("star").raw.clone())
+                "Move to folder" => {
+                    if dest != "" { return "Unsupported action" }
+                    if i >= fields.len() { return TB_BROKEN }
+                    let next = fields[i]
+                    i += 1
+                    if !next.ok || next.key != "actionValue" { return TB_BROKEN }
+                    let .Some(path) = tb_folder(next.value) else { return "Unsupported folder" }
+                    dest = path.clone()
+                }
+                "Forward" | "Reply" => return "Sends mail"
+                "Delete" | "Delete from Pop3 server" => return "Deletes mail"
+                "Stop execution" => return "Stops other filters"
+                _ => return "Unsupported action"
+            }
+        } else {
+            return TB_BROKEN
+        }
+        let moves: u64 = if dest == "" { 0 } else { 1 }
+        if rule.then.len() + moves > 16 { return "Too many actions" }
+    }
+    // Set the flags before moving the message out of the inbox.
+    if dest != "" { rule.then.push(rule_then_named("move", dest).raw.clone()) }
+    if !enabled || !incoming || rule.when.len() == 0 || rule.then.len() == 0 { return TB_BROKEN }
+    ""
+}
+
+priv fn tb_conditions(text: str, mut out: Vec<str>) -> str {
+    if text == "ALL" { return "Matches every message" }
+    let n = text.len()
+    let at: u64 = 0
+    while at < n {
+        let open = std.text.find_byte_in(text, at, n, '(')
+        if open == n { return TB_BROKEN }
+        let link = tb_trim(text[at..open])
+        if link == "OR" {
+            if out.len() != 0 { return "Uses OR between conditions" }
+        } else if link != "AND" { return TB_BROKEN }
+        let close = tb_term_end(text, open + 1)
+        if close == n { return TB_BROKEN }
+        let reason = tb_term(text[open + 1..close], mut out)
+        if reason != "" { return reason }
+        if out.len() > 32 { return "Too many conditions" }
+        at = tb_start(text, close + 1)
+    }
+    ""
+}
+
+priv fn tb_term_end(text: str, start: u64) -> u64 {
+    let i = start
+    let quoted = false
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '\\' && i + 1 < text.len() && text.byte(i + 1) == '"' {
+            i += 2
+            continue
+        }
+        if b == '"' { quoted = !quoted }
+        if b == ')' && !quoted { return i }
+        i += 1
+    }
+    text.len()
+}
+
+priv fn tb_term(term: str, mut out: Vec<str>) -> str {
+    let end = term.len()
+    let first = std.text.find_byte_in(term, 0, end, ',')
+    if first == end { return TB_BROKEN }
+    let second = std.text.find_byte_in(term, first + 1, end, ',')
+    if second == end { return TB_BROKEN }
+    let start = second + 1
+    if start < end && term.byte(start) == '"' {
+        start += 1
+        if start == end || term.byte(end - 1) != '"' { return TB_BROKEN }
+        end -= 1
+    }
+    if end - start > 1024 || tb_trim(term[start..end]) == "" { return TB_BROKEN }
+    let .Some(value) = tb_unescape(term[start..end]) else { return TB_BROKEN }
+    let about = term[0..first].clone()
+    let op = term[first + 1..second].clone()
+    if about == "has attachment status" && op == "is" && value == "true" {
+        out.push("{\"is\":\"attachment\"}")
+        return ""
+    }
+    let header: str = match about {
+        "from" => "from"
+        "subject" => "subject"
+        "to" => "to"
+        "cc" => "cc"
+        "to or cc" => "toOrCc"
+        _ => return "Unsupported message field"
+    }
+    let check: str = match op {
+        "is" => "is"
+        "contains" => "contains"
+        "begins with" => "begins"
+        "ends with" => "ends"
+        _ => return "Unsupported comparison"
+    }
+    out.push(rule_when_header(header, check, value).raw.clone())
+    ""
+}
+
+/// A folder's address as its path in whichever account is chosen: the server it names is
+/// never connected to. None for any address that is not plainly one folder's path.
+priv fn tb_folder(uri: str) -> Option<str> {
+    let host: u64 = if uri.starts_with("imap://") { 7 } else if uri.starts_with("mailbox://") { 10 } else { 0 }
+    if host == 0 { return .None }
+    let slash = std.text.find_byte_in(uri, host, uri.len(), '/')
+    if slash == host || slash == uri.len() { return .None }
+    let path = tb_decode_path(uri[slash + 1..uri.len()])?
+    if tb_control(path) { return .None }
+    let start: u64 = 0
+    loop {
+        let end = std.text.find_byte_in(path, start, path.len(), '/')
+        if end == start { return .None }
+        let part = path[start..end].clone()
+        if part == "." || part == ".." || tb_trim(part) != part { return .None }
+        if end == path.len() { break }
+        start = end + 1
+    }
+    .Some(path)
+}
+
+priv fn tb_decode_path(s: str) -> Option<str> {
+    if s.len() > 2048 { return .None }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '?' || b == '#' || b == '\\' { return .None }
+        if b == '%' {
+            if i + 2 >= s.len() { return .None }
+            let hi = tb_hex(s.byte(i + 1))
+            let lo = tb_hex(s.byte(i + 2))
+            if hi >= 16 || lo >= 16 { return .None }
+            let decoded: u8 = (hi << 4) | lo
+            if decoded == '/' || decoded == '\\' { return .None }
+            out.push_byte(decoded)
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    tb_utf8(out)
+}
+
+priv fn tb_hex(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10 }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10 }
+    255
+}

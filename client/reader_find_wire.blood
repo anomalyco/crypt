@@ -1,0 +1,84 @@
+/// The find's one request (reader_find.blood): `FindInConversation` for the conversation
+/// being read, asked as one phrase. wire.blood queues it, writes it, retires it and hands its
+/// answer here. Only one waits at a time, and it is written when it is sent, so however fast
+/// the words are typed the service is asked for what is typed by then; an answer for words
+/// since changed is late and is dropped.
+namespace crypt
+
+/// Messages of the service's answer kept at most.
+const RF_FOUND_MAX: u64 = 4096
+
+/// Asks the service for the needle as it is. `fresh`: the words are new, so what was found
+/// for the last ones goes at once; an ask for the same words (the page changed, a retry)
+/// keeps it until the new answer is here. Words the service can't be asked for (nothing but
+/// quotes, or longer than it reads) are looked for here alone.
+pub fn rf_ask(mut s: Shell, fresh: bool) {
+    if fresh { s.reader.find.found = Map.new() }
+    s.reader.find.fault = ""
+    s.reader.find.want += 1
+    if rf_phrase(s.reader.find.needle) == "" {
+        s.reader.find.found = Map.new()
+        s.reader.find.got = s.reader.find.want
+        return
+    }
+    let key = s.reader.key.clone()
+    request(mut s, .FindHere { key })
+}
+
+/// The find's command, written as it is sent: it asks for the needle as it is then, as one
+/// phrase (reader_find_text.blood `rf_phrase`).
+pub fn rf_command(s: Shell, key: Key) -> str {
+    let text = rf_phrase(s.reader.find.needle)
+    "{\"FindInConversation\":{\"key\":${wire_key_json(key)},\"text\":${std.json.encode(text)}}}"
+}
+
+/// The find's request is on its way: what it asks for, to tell its answer from a late one.
+pub fn rf_sent(mut s: Shell) {
+    s.reader.find.asked = s.reader.find.needle.clone()
+    s.reader.find.asked_want = s.reader.find.want
+}
+
+/// Whether a find's request, or its answer, is for nothing any more: the bar was put away,
+/// the conversation was left (each opening has its own epoch, so another conversation's or
+/// another account's answer never lands here), nothing newer is wanted, or the words can't
+/// be asked for.
+pub fn rf_stale(s: Shell, key: Key, epoch: u64) -> bool {
+    !s.reader.open || !s.reader.find.open || epoch != s.reader.epoch || !s.reader.key.same(key)
+        || s.reader.find.got == s.reader.find.want || rf_phrase(s.reader.find.needle) == ""
+}
+
+/// The service's answer: the messages it found the words in. An answer for words that
+/// changed while it was on its way is late: it is dropped, and the words as they are now are
+/// asked for. A message found by its sender's name alone has nothing in its text to step to,
+/// and is left out. True: the answer was the find's, whatever it held.
+pub fn rf_answer(mut s: Shell, key: Key, data: std.json.Value) -> bool {
+    if !s.reader.key.same(key) { return true }
+    if s.reader.find.asked != s.reader.find.needle {
+        let again = s.reader.key.clone()
+        request(mut s, .FindHere { key: again })
+        return true
+    }
+    let found: Map<str, bool> = Map.new()
+    for i in 0..length(data) {
+        if found.len() >= RF_FOUND_MAX { break }
+        let item = wire_at(data, i)
+        let id = word(item, "message")
+        if id == "" { continue }
+        let here = !(field(item, "loaded") is .Bool { value: false })
+        if here && length(field(item, "text")) == 0 { continue }
+        found.insert(id, true)
+    }
+    s.reader.find.found = move found
+    s.reader.find.got = s.reader.find.asked_want
+    s.reader.find.fault = ""
+    // Found above a long conversation's end: the earlier messages come until they are here
+    // (reader_history.blood).
+    rh_bring(mut s)
+    true
+}
+
+/// The service didn't answer: why, for the bar to say where the words were typed. What is
+/// found here stands; the next step, or ⌘F, asks again.
+pub fn rf_failed(mut s: Shell, words: str) {
+    s.reader.find.fault = words.clone()
+}

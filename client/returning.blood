@@ -1,0 +1,202 @@
+/// Remember only local identities and positions. Never store draft contents here or
+/// reopen the message that happens to occupy a previous row number.
+namespace crypt
+
+@derive(std.Json)
+pub struct WindowPlace {
+    at_ms: u64 = 0
+    mailbox: str = "@inboxes"
+    tab: str = ""
+    saved: str = ""
+    home: str = ""
+    account: str = ""
+    conversation: str = ""
+    reading: bool = false
+    scroll: i64 = 0
+    draft: str = ""
+    owner: str = ""
+    revision: i64 = 0
+    body: bool = false
+    caret: u64 = 0
+    win_x: i64 = 0
+    win_y: i64 = 0
+    win_w: i64 = 0
+    win_h: i64 = 0
+}
+
+pub struct Returning {
+    epoch: u64 = 0
+    pages: u64 = 0
+    draft: bool = false
+}
+
+fn place_json(p: WindowPlace) -> str {
+    if p.at_ms == 0 { return "" }
+    ",\"session\":${std.json.encode(p)}"
+}
+
+fn place_read(v: std.json.Value) -> WindowPlace {
+    let p = WindowPlace {
+        at_ms: wire_num(v, "at_ms"), mailbox: word(v, "mailbox"), tab: word(v, "tab"),
+        saved: word(v, "saved"), home: word(v, "home"),
+        account: word(v, "account"), conversation: word(v, "conversation"),
+        reading: wire_flag(v, "reading"), scroll: wire_signed(v, "scroll"),
+        draft: word(v, "draft"), owner: word(v, "owner"), revision: wire_signed(v, "revision"),
+        body: wire_flag(v, "body"), caret: wire_num(v, "caret"),
+        win_x: wire_signed(v, "win_x"), win_y: wire_signed(v, "win_y"),
+        win_w: wire_signed(v, "win_w"), win_h: wire_signed(v, "win_h"),
+    }
+    if p.at_ms == 0 || p.home.len() > 2048 || p.saved.len() > 32 || p.mailbox.len() > 2048 || p.account.len() > 512 || p.owner.len() > 512 ||
+        p.conversation.len() > 4096 || p.draft.len() > 512 { return WindowPlace {} }
+    if p.tab != "important" && p.tab != "feed" && p.tab != "other" { p.tab = "" }
+    p.scroll = std.num.max<i64>(0, std.num.min<i64>(p.scroll, 100_000_000))
+    if p.win_w < 320 || p.win_h < 240 || p.win_w > 16384 || p.win_h > 16384 ||
+        p.win_x < -32768 || p.win_x > 32768 || p.win_y < -32768 || p.win_y > 32768 {
+        p.win_x = 0
+        p.win_y = 0
+        p.win_w = 0
+        p.win_h = 0
+    }
+    p
+}
+
+/// A stale place (eight hours, like the desktop) gives way to today's inbox.
+/// An editable draft remains worth returning to, however long it has been.
+fn place_begin(mut s: Shell, now: u64) {
+    let at = s.prefs.session.at_ms
+    if at == 0 { return }
+    if now < at || now - at > 28_800_000 {
+        s.prefs.session.mailbox = "@inboxes"
+        s.prefs.session.tab = ""
+        s.prefs.session.saved = ""
+        s.prefs.session.home = ""
+        s.prefs.session.conversation = ""
+        s.prefs.session.scroll = 0
+    }
+    s.returning.epoch = s.list.epoch
+}
+
+fn place_directory(mut s: Shell) {
+    if s.returning.epoch == 0 || s.returning.epoch != s.list.epoch || s.returning.pages != 0 { return }
+    let scope = s.prefs.session.mailbox.clone()
+    let known = scope == "@inboxes" || scope == "@starred"
+    for place in s.dir.places {
+        if place.id == scope && place.role != "drafts" { known = true; break }
+    }
+    if !known { return }
+    // The first View is already queued after Directory. It is serialized only
+    // when popped; this is a local resume, not an explicit provider folder read.
+    s.list.scope = move scope
+    s.list.tab = s.prefs.session.tab.clone()
+    // A saved tab is only meaningful in its original inbox. A pin may
+    // return to its old inbox only if it still belongs to that inbox.
+    if tabs_inbox(s, s.list.scope) {
+        if find_saved_at(s, s.prefs.session.saved) is .Some(_) { s.list.own = s.prefs.session.saved.clone() }
+    } else if s.prefs.session.home != "" && tabs_pinned(s, s.list.scope) {
+        for i in tabs_pins(s, s.prefs.session.home) {
+            if s.dir.places[i].id == s.list.scope { s.tab_desk.home = s.prefs.session.home.clone(); break }
+        }
+    }
+}
+
+fn place_page(mut s: Shell) {
+    if s.returning.epoch == 0 || s.returning.draft { return }
+    if s.returning.epoch != s.list.epoch || s.covered() || s.search.open || s.reader.open {
+        s.returning = Returning {}
+        return
+    }
+    s.returning.pages += 1
+    if s.list.scope == s.prefs.session.mailbox && s.list.own == s.prefs.session.saved {
+        let key = Key { account: s.prefs.session.account.clone(), id: s.prefs.session.conversation.clone() }
+        // A conversation folded under its sender (the grouped Feed) is unfolded to be found.
+        let _ = feed_groups_show(mut s, key)
+        let row = s.row_of(key)
+        // Bound the cost of seeking a conversation which left this mailbox.
+        if !key.none() && row is .None && s.list.next != "" && s.returning.pages < 8 {
+            red_more(mut s)
+            return
+        }
+        if row is .Some(index) && !key.none() {
+            let _ = feed_point(mut s, index)
+            let _ = s.feed.index.scroll_to(s.prefs.session.scroll)
+            // A grouped Feed's rows stand elsewhere than the scroll kept: the row is shown.
+            if s.fgroups.on { let _ = feed_reveal(mut s) }
+            if s.prefs.session.reading {
+                red_open(mut s)
+                s.reader.restored = true
+            }
+        }
+    }
+    if s.prefs.session.draft != "" && red_can_draft(s, s.prefs.session.owner) {
+        s.returning.draft = true
+    } else { s.returning = Returning {} }
+}
+
+/// Resolve an open draft and read its current version in one SQLite snapshot.
+/// A held, discarded, sent or rehomed draft is never reopened by startup.
+fn place_draft(mut db: sqlite.Db, owner: str, id: str) -> str needs { sqlite.SqliteSys } {
+    try {
+        post.tr_begin(mut db, false)?
+        defer { post.rollback_quiet(mut db) }
+        if !post.has_row(mut db, "SELECT 1 FROM drafts WHERE id=?1 AND account=?2 AND state='open'",
+                [.Text(id.clone()), .Text(owner.clone())])? { return "" }
+        let out = post.Out.new()
+        post.dr_answer(mut db, id, mut out)?
+        out.finish()
+    } catch {
+        post.Fault { .. } => return ""
+        sqlite.SqliteError { .. } => return ""
+    }
+}
+
+fn place_received(mut s: Shell, result: str) {
+    let wanted = s.returning.draft && s.returning.epoch == s.list.epoch
+    s.returning = Returning {}
+    if !wanted || s.covered() || s.draft.busy || s.draft.dirty || s.search.open || result == "" { return }
+    let data = field(json_value(result), "Draft")
+    let id = word(data, "id")
+    if id == "" || id != s.prefs.session.draft || word(data, "account") != s.prefs.session.owner { return }
+    s.draft = Draft { open: true, last_id: id }
+    if !wire_adopt(mut s, data) { s.draft = Draft {}; return }
+    if s.prefs.session.body && s.draft.revision == s.prefs.session.revision {
+        let caret = s.prefs.session.caret
+        scribe.place(mut s.draft.body, caret, caret)
+        s.focus_next = fid_body()
+    }
+}
+
+/// Two seconds between checkpoints while navigating. During close, remember
+/// that the composer was open before its final save put it away.
+fn place_keep(mut s: Shell, now: u64, closing: bool, writing: bool, in_body: bool) -> bool {
+    if !s.dir.loaded || !s.list.loaded || s.returning.epoch != 0 || s.list.fault != "" { return false }
+    let p = WindowPlace {
+        at_ms: s.prefs.session.at_ms, mailbox: s.list.scope.clone(),
+        win_x: s.prefs.session.win_x, win_y: s.prefs.session.win_y,
+        win_w: s.prefs.session.win_w, win_h: s.prefs.session.win_h,
+    }
+    if !s.search.open && !shelf_showing(s) {
+        p.tab = s.list.tab.clone()
+        p.saved = s.list.own.clone()
+        if tabs_pinned(s, p.mailbox) { p.home = s.tab_desk.home.clone() }
+        // A launch reads the place from its top, never from a date the list was brought to:
+        // neither that list's scroll nor its conversation is kept (date_jump.blood).
+        let dated = date_jump_live(s)
+        p.scroll = if dated { 0 } else { s.feed.index.offset() }
+        if s.cursor_row() is .Some(i) && !dated {
+            p.account = s.rows[i].key.account.clone()
+            p.conversation = s.rows[i].key.id.clone()
+            p.reading = s.reader.open && s.reader.key.same(s.rows[i].key)
+        }
+    }
+    if writing && !s.draft.sending && s.draft.id != "" && (!s.draft.fresh || s.draft.touched) {
+        p.draft = s.draft.id.clone()
+        p.owner = s.draft.account.clone()
+        p.revision = s.draft.revision
+        p.body = in_body
+        p.caret = s.draft.body.sel.caret
+    }
+    if !closing && std.json.encode(p) == std.json.encode(s.prefs.session) { return false }
+    p.at_ms = now
+    s.prefs.session = move p
+    true
+}

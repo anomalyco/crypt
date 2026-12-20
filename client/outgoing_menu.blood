@@ -1,0 +1,942 @@
+/// The command menu as the outbox (docs/style.md, Command menu): what `palette_refresh` and
+/// `pal_rows` hand over while one of the outbox's four menus is up. The rows of each menu, the
+/// banner that says which message a menu is about, the one quiet line, the cursor that stays
+/// on its message and its action while the list changes under it, and every sentence the
+/// outbox says. A row offers only what `og_may` allows now and says what Return will do. A
+/// status, a failure and a refusal say only what the service said: what it did not say reads
+/// as unknown, never as sent.
+namespace crypt
+
+/// A small line (13 pt): the banner's second line, and each line it wraps to.
+const OM_NOTE_LH: f32 = 16.0
+/// The most lines the banner's second line wraps to: the longest failure's words are read
+/// whole in the narrowest window.
+const OM_NOTE_LINES: u64 = 6
+/// Over and under the banner's words, between the hairlines.
+const OM_ABOUT_PAD: f32 = 5.0
+/// The least room a message's subject keeps beside its status.
+const OM_SUBJECT_MIN: f32 = 96.0
+/// The least room a line's second part is worth showing in when it has to be cut: a line is
+/// cut at a word, and a lone "To" says nothing.
+const OM_PART_MIN: f32 = 72.0
+
+/// Said of a menu's message that has left the outbox, and of one a change of ours is asked for
+/// and not answered yet.
+const OM_GONE: str = "That message isn't in the outbox anymore."
+const OM_BUSY: str = "Waiting for Crypt's service…"
+/// A refusal the server gave no reason for.
+const OM_UNSAID: str = "The server didn't accept it and didn't say why, so nothing was sent."
+
+/// What the banner says: its first line's two parts, its second line and that line's tone.
+/// `verb`: the first line opens with what is being done ("Send later"), not with a subject.
+struct OmAbout {
+    head: str = ""
+    tail: str = ""
+    note: str = ""
+    mood: Mood = Mood.Quiet
+    verb: bool = false
+}
+
+// The commands.
+
+/// The outbox's two commands among the menu's own (`pal_commands`): the outbox, saying how
+/// many messages it holds and how they stand, and Send later while a message is being written.
+pub fn outbox_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let counted = om_counted(s.out.counts(s.clock.now_ms))
+    pal_offer(mut table, mut hits, query, "Outbox", counted, "", "scheduled send later queue unsent waiting failed sending",
+        Act.Out { act: OutAct.Open })
+    if !s.draft.open { return }
+    let detail = if !s.may_send(s.draft.account) { "This account can only save drafts" }
+        else if s.manual_delivery(s.draft.account) { "Queue for the next transfer after that time" }
+        else { "" }
+    pal_offer(mut table, mut hits, query, "Send later…", detail, "⇧ ⌘ L", "schedule delay tomorrow morning",
+        Act.Out { act: OutAct.LaterOpen })
+}
+
+/// How the outbox stands, for its own row: "2 scheduled · 1 waiting · 1 to look at"; nothing
+/// for an empty one.
+fn om_counted(n: OutCounts) -> str {
+    let parts: Vec<str> = []
+    if n.going > 0 { parts.push("${n.going} scheduled") }
+    if n.waiting > 0 { parts.push("${n.waiting} waiting") }
+    if n.trouble > 0 { parts.push("${n.trouble} to look at") }
+    std.text.join(parts, " · ")
+}
+
+/// What the menu's field says while nothing is typed (`pal_head`).
+pub fn outbox_hint(s: Shell) -> str {
+    match s.palette.mode {
+        .Outbox => "Search the outbox"
+        .OutboxItem => "Choose what to do"
+        .OutboxWhen => "Try: 8 am, fri 3pm, in 2 days"
+        .OutboxSure => if s.out.anyway { "Send anyway?" } else { "Send it again?" }
+        .OutboxRelease => "Send this message?"
+        .CheckFrom | .CheckTo | .CheckSure => cd_hint(s.palette.mode)
+        _ => ""
+    }
+}
+
+// The rows.
+
+/// Rebuilds `s.palette.items` for the outbox's four menus (`palette_refresh`): the only writer
+/// of the rows there. A rebuild the model asked for (`Outgoing.follow`) keeps the cursor on
+/// the row that runs what it was on; when that row is gone, a message's menu and its question
+/// put the cursor on the row that leaves the message alone, and the list and the times keep
+/// it where it was. A rebuild for the person's typing leaves the cursor where the caller put it.
+pub fn outbox_refresh(mut s: Shell) {
+    let query = std.text.trim(s.palette.query.value)
+    let mode = s.palette.mode
+    let held: Option<OutAct> = .None
+    let name = ""
+    if s.palette.cursor < s.palette.items.len() {
+        held = og_row_act(s.palette.items[s.palette.cursor])
+        // A time offered by name keeps its name while its minute turns.
+        if mode == PaletteMode.OutboxWhen && s.palette.items[s.palette.cursor].keys.len() > 0 {
+            name = s.palette.items[s.palette.cursor].title.clone()
+        }
+    }
+    let rows: Vec<PaletteItem> = []
+    match mode {
+        .Outbox => om_messages(s, query, mut rows)
+        .OutboxItem => om_actions(s, query, mut rows)
+        .OutboxWhen => om_times(s, query, mut rows)
+        .OutboxSure => om_sure(s, mut rows)
+        .OutboxRelease => om_release(s, mut rows)
+        .CheckFrom | .CheckTo | .CheckSure => cd_menu(s, query, mut rows)
+        _ => ()
+    }
+    s.palette.items = move rows
+    if s.out.follow {
+        let at = om_follow(s.palette, held, name)
+        s.palette.cursor = at
+    }
+    pal_clamp(mut s.palette)
+}
+
+/// Where the cursor goes after a rebuild the model asked for: to the row that runs what it
+/// was on, wherever that row stands now. With that row gone, a message's menu and its
+/// question give the row that leaves the message alone, a time offered by name the row of
+/// that name, and the list keeps the cursor's place.
+fn om_follow(p: Palette, held: Option<OutAct>, name: str) -> u64 {
+    if held is .Some(want) {
+        for i in 0..p.items.len() {
+            if og_row_act(p.items[i]) is .Some(act) && act == want { return i }
+        }
+    }
+    if p.mode == PaletteMode.OutboxItem || p.mode == PaletteMode.OutboxSure || p.mode == PaletteMode.OutboxRelease {
+        for i in 0..p.items.len() {
+            if og_row_act(p.items[i]) is .Some(act) && act == OutAct.Back { return i }
+        }
+    }
+    if name.len() > 0 {
+        for i in 0..p.items.len() {
+            if p.items[i].keys.len() > 0 && p.items[i].title == name { return i }
+        }
+    }
+    p.cursor
+}
+
+/// Whether `text` has every typed word in it, whatever its case; nothing typed finds
+/// everything. Letters merely in order are no match here: a row found this way keeps its
+/// place in its menu, so a faint match would stand above the row that was meant.
+fn om_found(query: str, text: str) -> bool {
+    let words = std.text.split_whitespace(std.text.lower(query))
+    let low = std.text.lower(text)
+    for word in words {
+        if !std.text.contains(low, word) { return false }
+    }
+    true
+}
+
+/// The rows the typed words found, best first, equal ranks in the table's order; the whole
+/// table when nothing is typed (`palette_refresh` ranks its own the same way).
+fn om_ranked(query: str, table: Vec<PaletteItem>, mut hits: Vec<PalHit>, mut rows: Vec<PaletteItem>) {
+    if query.len() == 0 {
+        for item in table { rows.push(item.clone()) }
+        return
+    }
+    pal_rank(mut hits)
+    for h in hits { rows.push(table[h.at].clone()) }
+}
+
+/// A subject as a row shows it.
+fn om_subject(text: str) -> str {
+    let subject = std.text.trim(text)
+    if subject.len() == 0 { return "(No subject)" }
+    subject
+}
+
+/// Who a message is to and, where the directory has several accounts, which one sends it.
+fn om_whom(s: Shell, it: OutItem) -> str {
+    let to = if it.to.len() > 0 { "To ${it.to}" } else { "" }
+    if s.dir.accounts.len() < 2 { return to }
+    let account = pal_account(s, it.account)
+    if account.len() == 0 { return to }
+    if to.len() == 0 { return account }
+    "${to} · ${account}"
+}
+
+/// The outbox: one row a message, in the order `out_order` gives, found by its subject, who
+/// it is to and how it stands. While an account's outbox could not be read, the way to read
+/// it again comes first and says why.
+fn om_messages(s: Shell, query: str, mut rows: Vec<PaletteItem>) {
+    if s.out.fault.len() > 0 && om_found(query, "Read the outbox again ${s.out.fault} retry try refresh") {
+        let again = Act.Out { act: OutAct.Open }
+        rows.push(PaletteItem { title: "Read the outbox again", detail: s.out.fault.clone(), act: again })
+    }
+    let table: Vec<PaletteItem> = []
+    let hits: Vec<PalHit> = []
+    let order = out_order(s.out, s.clock.now_ms)
+    for n in 0..order.len() {
+        let at = order[n]
+        if at >= s.out.items.len() { continue }
+        let it = s.out.items[at]
+        let status = om_status(s, it, false)
+        pal_offer(mut table, mut hits, query, om_subject(it.subject), om_whom(s, it), "", status,
+            Act.Out { act: OutAct.Pick { id: it.id } })
+    }
+    om_ranked(query, table, mut hits, mut rows)
+}
+
+/// Adds one of a message's actions when the typed words find it; the menu's own order stays.
+fn om_offer(mut rows: Vec<PaletteItem>, query: str, title: str, detail: str, also: str, act: OutAct) {
+    if !om_found(query, "${title} ${detail} ${also}") { return }
+    rows.push(PaletteItem { title: title.clone(), detail: detail.clone(), act: Act.Out { act } })
+}
+
+/// A message's menu: what `og_may` allows now, then the way back, which is always there. A
+/// message that is busy or no longer listed has only the way back.
+fn om_actions(s: Shell, query: str, mut rows: Vec<PaletteItem>) {
+    // A delivery test has its own actions (check_delivery_menu.blood).
+    if cd_actions(s, query, mut rows) { return }
+    let id = s.out.pick
+    let now = s.clock.now_ms
+    if s.out.at(id) is .Some(i) && out_listed(s.out.items[i], now) {
+        let it = s.out.items[i]
+        let manual = s.manual_delivery(it.account)
+        let send = s.may_send(it.account)
+        if manual && og_can_release(s, it) {
+            om_offer(mut rows, query, "Send this message…", "Only this message", "deliver transfer",
+                OutAct.Release { id, due: it.due_ms, confirm: false })
+        }
+        if send && !manual && og_may(it, now, OutDo.Drive) { om_offer(mut rows, query, "Try sending now", "", "retry", OutAct.Drive { id }) }
+        if send && og_composer_free(s) && og_may(it, now, OutDo.Anyway) {
+            om_offer(mut rows, query, "Send anyway…", "A similar message is in Sent", "duplicate queue", OutAct.Anyway { id, confirm: false })
+        }
+        if send && og_may(it, now, OutDo.Retry) {
+            om_offer(mut rows, query, "Send again…", "It may already have gone", "retry resend", OutAct.RetryAsk { id })
+        }
+        // A message taken back opens where one is written: while one is being written there,
+        // the row says so, and the hold's notice offers the outbox in Undo's place.
+        let free = og_composer_free(s)
+        let first = "Finish or close the message you're writing first"
+        if og_may(it, now, OutDo.OpenDraft) {
+            om_offer(mut rows, query, "Open the draft", if free { "Fix it, then send it again" } else { first }, "edit",
+                OutAct.OpenDraft { id })
+        }
+        if og_may(it, now, OutDo.Edit) {
+            om_offer(mut rows, query, "Edit message", if free { "Takes it out of the outbox and opens it" } else { first },
+                "undo change", OutAct.Edit { id })
+        }
+        if send && og_may(it, now, OutDo.SendNow) {
+            om_offer(mut rows, query, if manual { "Queue now" } else { "Send now" }, if manual { "Ready for the next transfer in 10 seconds" } else if free { "Goes in about 10 seconds, with Undo" } else { "Goes in about 10 seconds" }, "",
+                OutAct.SendNow { id })
+        }
+        if send && og_may(it, now, OutDo.Move) {
+            let when = when_words(it.due_ms, s.clock, s.out.zone)
+            om_offer(mut rows, query, "Reschedule…", when, "move time later", OutAct.MoveOpen { id })
+        }
+        if og_may(it, now, OutDo.Cancel) {
+            om_offer(mut rows, query, "Cancel send", "It won't be sent. It stays in Drafts.", "undo stop unschedule",
+                OutAct.Cancel { id })
+        }
+    }
+    rows.push(PaletteItem { title: "Back to outbox", keys: "⌫", act: Act.Out { act: OutAct.Back } })
+}
+
+/// Whether a time can be chosen now: for the message being written, while it is open; for a
+/// scheduled one, while it is listed and may still move.
+fn om_timed(s: Shell) -> bool {
+    let id = s.out.pick
+    if id == 0 { return s.draft.open }
+    let .Some(i) = s.out.at(id) else { return false }
+    s.may_send(s.out.items[i].account) && out_listed(s.out.items[i], s.clock.now_ms) && og_may(s.out.items[i], s.clock.now_ms, OutDo.Move)
+}
+
+/// What choosing a time does: Send later for the message being written (`id` 0), else the
+/// move of message `id`.
+fn om_time_act(id: i64, at_ms: i64) -> Act {
+    if id == 0 { Act.Out { act: OutAct.LaterAt { at_ms } } } else { Act.Out { act: OutAct.MoveTo { id, at_ms } } }
+}
+
+/// The instant a time's row is for; 0 for any other row.
+fn om_instant(item: PaletteItem) -> i64 {
+    if og_row_act(item) is .Some(act) {
+        if act is .LaterAt { at_ms } { return at_ms }
+        if act is .MoveTo { at_ms, .. } { return at_ms }
+    }
+    0
+}
+
+/// The times: every one offered, by name with when it is at the row's end. With words typed,
+/// first the time they read as, then the offered ones they find. No instant is listed twice:
+/// a typed time that is one of the found ones is that one's row, standing first.
+fn om_times(s: Shell, query: str, mut rows: Vec<PaletteItem>) {
+    if !om_timed(s) { return }
+    let id = s.out.pick
+    let table: Vec<PaletteItem> = []
+    let hits: Vec<PalHit> = []
+    let choices = when_choices(s.clock, s.out.zone)
+    for ch in choices {
+        pal_offer(mut table, mut hits, query, ch.label, "", when_words(ch.at_ms, s.clock, s.out.zone), "",
+            om_time_act(id, ch.at_ms))
+    }
+    if query.len() == 0 {
+        for item in table { rows.push(item.clone()) }
+        return
+    }
+    pal_rank(mut hits)
+    let same = hits.len()
+    if when_parse(query, s.clock, s.out.zone) is .Some(at) {
+        for n in 0..hits.len() {
+            if same == hits.len() && om_instant(table[hits[n].at]) == at { same = n }
+        }
+        if same < hits.len() {
+            rows.push(table[hits[same].at].clone())
+        } else {
+            rows.push(PaletteItem { title: when_words(at, s.clock, s.out.zone), act: om_time_act(id, at) })
+        }
+    }
+    for n in 0..hits.len() {
+        if n != same { rows.push(table[hits[n].at].clone()) }
+    }
+}
+
+/// The question before a message that may have gone is sent again. Not sending is first and
+/// always there; sending again only while the service takes it. What is typed changes nothing
+/// here: only the keys move the cursor off the row that sends nothing.
+fn om_release(s: Shell, mut rows: Vec<PaletteItem>) {
+    let id = s.out.pick
+    rows.push(PaletteItem { title: "Keep queued", act: Act.Out { act: OutAct.Back } })
+    let .Some(i) = s.out.at(id) else { return }
+    let it = s.out.items[i]
+    if !og_can_release(s, it) || it.due_ms != s.out.release_due { return }
+    let action = OutAct.Release { id, due: it.due_ms, confirm: true }
+    rows.push(PaletteItem { title: "Send this message", detail: "From ${it.sender}", act: Act.Out { act: action } })
+}
+
+fn om_sure(s: Shell, mut rows: Vec<PaletteItem>) {
+    let id = s.out.pick
+    let now = s.clock.now_ms
+    if s.out.anyway {
+        rows.push(PaletteItem { title: "Keep in Drafts", act: Act.Out { act: OutAct.Back } })
+        let .Some(i) = s.out.at(id) else { return }
+        let it = s.out.items[i]
+        if s.may_send(it.account) && og_composer_free(s) && out_listed(it, now) && og_may(it, now, OutDo.Anyway) {
+            let again = Act.Out { act: OutAct.Anyway { id, confirm: true } }
+            rows.push(PaletteItem { title: "Send anyway", detail: "Queue with 10 seconds to undo", act: again })
+        }
+        return
+    }
+    rows.push(PaletteItem { title: "Don't send again", act: Act.Out { act: OutAct.Back } })
+    if s.out.at(id) is .Some(i) && s.may_send(s.out.items[i].account) && out_listed(s.out.items[i], now) && og_may(s.out.items[i], now, OutDo.Retry) {
+        let again = Act.Out { act: OutAct.Retry { id } }
+        rows.push(PaletteItem { title: "Send it again", detail: "It may arrive twice if the first one went", act: again })
+    }
+}
+
+// The drawing.
+
+/// The rows' block of the sheet in the outbox's menus (`pal_rows`): the banner where the menu
+/// is about one message, then the same column of rows, with the same pads and the window that
+/// follows the cursor, or one quiet line. `room` is how many row slots fit; the rows get what
+/// the banner leaves, one at least.
+pub fn outbox_rows(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) {
+    let taken = om_banner(s, k, mut v)
+    let fit: u64 = if room > taken { room - taken } else { 1 }
+    let n = s.palette.items.len()
+    let list = v.col("rows", .Fill, .Hug, 0.0)
+    v.pad(insets(ROW_INSET, ROW_INSET, ROW_INSET, 6.0))
+    if n == 0 {
+        let cell = v.col("none", .Fill, .Fixed(PALETTE_ROW_H), 0.0)
+        v.pad(insets(PAL_WORDS_X, 13.5, PAL_WORDS_X, 0.0))
+        line(mut v, "why", om_quiet(s), .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.muted)
+        v.end(move cell)
+    } else {
+        let cursor = std.num.min<u64>(s.palette.cursor, n - 1)
+        let first = std.num.min<u64>(s.palette.first, cursor)
+        if cursor >= first + fit { first = cursor + 1 - fit }
+        let end = std.num.min<u64>(n, first + fit)
+        for i in first..end { om_row(s, k, s.palette.items[i], i, i == cursor, mut v) }
+    }
+    v.end(move list)
+}
+
+/// A standing's colour: the quiet one given, else the look's own for a problem that lasts and
+/// for what did not happen.
+fn om_ink(k: Look, mood: Mood, quiet: ui.Color) -> ui.Color {
+    match mood {
+        .Quiet => quiet
+        .Warn => k.warn
+        .Bad => k.bad
+    }
+}
+
+/// How wide a row's words and the banner's lines run: the sheet, less the rows' inset and the
+/// words' own pads.
+fn om_room(s: Shell) -> f32 {
+    let sheet = std.num.min<f32>(PALETTE_W, ui.nonneg_f32(s.vw - 48.0))
+    ui.nonneg_f32(sheet - 2.0 * ROW_INSET - PAL_WORDS_X - 12.0)
+}
+
+/// A cautious guess at how wide `text` sets at `pt` points. The toolkit measures text only at
+/// layout, and a row and the banner decide what they have room for as they are declared:
+/// capitals and wide letters count wide, spaces and thin letters narrow, anything outside
+/// ASCII a full em a scalar.
+fn om_wide(text: str, pt: f32) -> f32 {
+    let em: f32 = 0.0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let part: f32 = if b >= 192 { 1.0 }
+            else if b >= 128 { 0.0 }
+            else if b >= 'A' && b <= 'Z' { 0.7 }
+            else if b >= '0' && b <= '9' { 0.62 }
+            else if b == 'm' || b == 'w' || b == '@' { 0.88 }
+            else if b == ' ' || b == 'i' || b == 'j' || b == 'l' || b == 't' || b == 'f' { 0.32 }
+            else if b == '.' || b == ',' || b == ':' { 0.32 }
+            else { 0.56 }
+        em = em + part
+    }
+    em * pt
+}
+
+/// A line's second part where it has the room to say something: whole, or cut with
+/// `OM_PART_MIN` points at least; nothing in less.
+fn om_part(text: str, pt: f32, rest: f32) -> str {
+    if text.len() > 0 && (om_wide(text, pt) <= rest || rest >= OM_PART_MIN) { return text.clone() }
+    ""
+}
+
+/// A row's second part for where it does not fit whole: without the account's name after its
+/// last " · ", so a cut never ends on the dot between the two.
+fn om_shorter(text: str) -> str {
+    let at = text.rfind(" · ") ?? text.len()
+    if at >= text.len() { return text.clone() }
+    text[0..at].clone()
+}
+
+/// The message a row opens, where it stands in the outbox now.
+fn om_message(s: Shell, item: PaletteItem) -> Option<u64> {
+    if og_row_act(item) is .Some(act) {
+        if act is .Pick { id } { return s.out.at(id) }
+    }
+    .None
+}
+
+/// A row as a screen reader says it: its title, its detail, then how it stands or when it is.
+fn om_said(item: PaletteItem, status: str) -> str {
+    let said = std.text.with_capacity(96)
+    said.push(item.title)
+    if item.detail.len() > 0 {
+        said.push(", ")
+        said.push(item.detail)
+    }
+    if status.len() > 0 {
+        said.push(", ")
+        said.push(status)
+    } else if item.keys.len() > 0 && item.keys != "⌫" {
+        said.push(", ")
+        said.push(item.keys)
+    }
+    said
+}
+
+/// One row, as `pal_row` draws it: the whole of it the press that runs it, lifted under the
+/// keys or the pointer, its title, its detail a tone back. A message's row ends in how the
+/// message stands, in that standing's tone, read as it is painted since it counts down; the
+/// status keeps its whole width and the detail, then the subject, give way to it. Any other
+/// row ends in its keys: Backspace as a keycap, a time as a quiet date.
+fn om_row(s: Shell, k: Look, item: PaletteItem, index: u64, under: bool, mut v: ui.slab.View<Act>) {
+    let status = ""
+    let mood = Mood.Quiet
+    if om_message(s, item) is .Some(i) {
+        status = om_status(s, s.out.items[i], true)
+        mood = outbox_tone(s.out.items[i], s.clock.now_ms)
+    }
+    let f = font(PT_CONTROL, ui.FACE_REGULAR)
+    let tone = if under { k.text } else { k.muted }
+    let cell = v.col_ix(index, .Fill, .Fixed(PALETTE_ROW_H), 0.0)
+    let box = v.stack("row", .Fill, .Fill)
+    let _ = hit(mut v, "pick", om_said(item, status), if under { k.sheet_lift } else { ui.Color.clear() }, k.sheet_lift,
+        s.hover, R_SHEET_ROW, Act.PalettePick { index })
+    let words = v.aligned("words", .Fill, .Fill, 10.0, .Baseline)
+    v.decorative()
+    v.pad(insets(PAL_WORDS_X, 13.5, 12.0, 0.0))
+    if status.len() > 0 {
+        // The status is whole wherever it fits beside the least the subject keeps; only a
+        // longer one is cut. That choice leans wide, so a face that sets wider than guessed
+        // costs the subject none of its least. Who it is to shows in what the subject leaves.
+        let room = om_room(s)
+        let title_w = om_wide(item.title, PT_CONTROL)
+        let status_w = om_wide(status, PT_META)
+        let most = std.num.max<f32>(room / 2.0, room - std.num.min<f32>(OM_SUBJECT_MIN, title_w * 1.1 + 4.0) - 10.0)
+        let cut = status_w * 1.2 > most
+        let lead_w = room - 10.0 - (if cut { most } else { status_w })
+        let rest = lead_w - std.num.min<f32>(title_w, lead_w) - 10.0
+        let whole = om_wide(item.detail, PT_CONTROL) <= rest
+        let part = om_part(if whole { item.detail.clone() } else { om_shorter(item.detail) }, PT_CONTROL, rest)
+        let lead = v.aligned("lead", .Fill, .Hug, 10.0, .Baseline)
+        line(mut v, "title", item.title, .Hug, LH_CONTROL, f, tone)
+        if part.len() > 0 { line(mut v, "detail", part, .Fill, LH_CONTROL, f, k.faint) }
+        v.end(move lead)
+        // A small line's own height: what does not fit is cut whole, never shown from its top.
+        let wide: ui.slab.Len = if cut { .Fixed(most) } else { .Hug }
+        line(mut v, "status", status, wide, OM_NOTE_LH, font_end(PT_META, ui.FACE_REGULAR), om_ink(k, mood, k.faint))
+    } else {
+        line(mut v, "title", item.title, .Hug, LH_CONTROL, f, tone)
+        line(mut v, "detail", item.detail, .Fill, LH_CONTROL, f, k.faint)
+        if item.keys == "⌫" {
+            pal_caps(k, item.keys, mut v)
+        } else if item.keys.len() > 0 {
+            line(mut v, "when", item.keys, .Hug, OM_NOTE_LH, font_end(PT_META, ui.FACE_REGULAR), k.faint)
+        }
+    }
+    v.end(move words)
+    v.end(move box)
+    v.end(move cell)
+}
+
+/// Who the message being written is to, To then Cc, as typed.
+fn om_draft_to(d: Draft) -> str {
+    let who = split_addresses(d.to.value)
+    let cc = split_addresses(d.cc.value)
+    for a in cc { who.push(a.clone()) }
+    if who.len() == 0 { return if d.bcc.value != "" { "Bcc only" } else { "" } }
+    "To ${join_addresses(who)}"
+}
+
+/// What the banner says for the menu on screen: the message's subject and who it is to, then
+/// how it stands; for the times, what is being done to which message, then who it is to or
+/// when it is set for now.
+fn om_about(s: Shell) -> OmAbout {
+    // A delivery test's steps and its own menu say what a test is (check_delivery_menu.blood).
+    if cd_banner(s) { return cd_about(s) }
+    let id = s.out.pick
+    let now = s.clock.now_ms
+    let timing = s.palette.mode == PaletteMode.OutboxWhen
+    if timing && id == 0 {
+        if !s.draft.open { return OmAbout { head: "Send later", verb: true } }
+        let subject = om_subject(s.draft.subject.value)
+        let title = if s.manual_delivery(s.draft.account) { "Queue for later" } else { "Send later" }
+        return OmAbout { head: title, tail: subject, note: om_draft_to(s.draft), verb: true }
+    }
+    let .Some(i) = s.out.at(id) else {
+        if timing { return OmAbout { head: "Reschedule", verb: true } }
+        return OmAbout { note: OM_GONE }
+    }
+    let it = s.out.items[i]
+    let listed = out_listed(it, now)
+    if timing {
+        let when = when_words(it.due_ms, s.clock, s.out.zone)
+        let note = if listed && it.due_ms > 0 && when.len() > 0 { "Now set for ${og_mid(when)}" } else { "" }
+        return OmAbout { head: "Reschedule", tail: om_subject(it.subject), note, verb: true }
+    }
+    let head = om_subject(it.subject)
+    let tail = if it.to.len() > 0 { "to ${it.to}" } else { "" }
+    if !listed { return OmAbout { head, tail, note: OM_GONE } }
+    if it.busy { return OmAbout { head, tail, note: OM_BUSY } }
+    if s.palette.mode == PaletteMode.OutboxRelease {
+        let note = if it.due_ms == s.out.release_due && og_can_release(s, it) { "Other mail stays queued." } else { OM_GONE }
+        return OmAbout { head, tail, note }
+    }
+    if s.palette.mode == PaletteMode.OutboxSure && s.out.anyway {
+        return OmAbout { head, tail, note: "This message may have been sent elsewhere. Your recipients could get it twice.", mood: Mood.Warn }
+    }
+    if s.palette.mode == PaletteMode.OutboxSure && og_may(it, now, OutDo.Retry) {
+        return OmAbout { head, tail, note: "Not sure it was sent: it isn't in Sent.", mood: Mood.Warn }
+    }
+    OmAbout { head, tail, note: om_status(s, it, false), mood: outbox_tone(it, now) }
+}
+
+/// The banner as a screen reader says it, once.
+fn om_about_said(a: OmAbout) -> str {
+    let said = std.text.with_capacity(96)
+    said.push(a.head)
+    if a.tail.len() > 0 {
+        if said.len() > 0 { said.push(", ") }
+        said.push(a.tail)
+    }
+    if a.note.len() > 0 {
+        if said.len() > 0 { said.push(". ") }
+        said.push(a.note)
+    }
+    said
+}
+
+/// How many lines the banner's second line takes in `room` points: none when it says nothing.
+/// The guess leans wide, and wider again where it wraps, since a line breaks at a word: a
+/// line too many costs a little air, a line too few the end of the sentence.
+fn om_note_lines(note: str, room: f32) -> u64 {
+    if note.len() == 0 { return 0 }
+    let wide = om_wide(note, PT_META) * 1.1
+    if wide <= room || room <= 0.0 { return 1 }
+    std.num.min<u64>(OM_NOTE_LINES, (wide * 1.05 / room).to_u64() + 1)
+}
+
+/// The banner over a message's menu, its question and its times: which message the menu is
+/// about and how it stands, on the rows' text edge, with a hairline under it. It is no row:
+/// nothing in it is pressed, and a screen reader hears it once, as one sentence. Its second
+/// line wraps rather than cut a failure's words. Returns the row slots it takes: none in the
+/// outbox itself, one as a rule, more when its second line needs them.
+fn om_banner(s: Shell, k: Look, mut v: ui.slab.View<Act>) -> u64 {
+    if s.palette.mode == PaletteMode.Outbox { return 0 }
+    let a = om_about(s)
+    let room = om_room(s)
+    let lines = om_note_lines(a.note, room)
+    let head_h: f32 = if a.head.len() > 0 { LH_ROW } else { 0.0 }
+    // Wrapped lines stand a little further apart than one line's box is tall: no descender is cut.
+    let slack: f32 = if lines > 1 { 2.0 } else { 0.0 }
+    let note_h = lines.to_f32() * OM_NOTE_LH + slack
+    if head_h + note_h == 0.0 { return 0 }
+    let tall = std.num.max<f32>(PALETTE_ROW_H, head_h + note_h + 2.0 * OM_ABOUT_PAD)
+    let box = v.col("about", .Fill, .Fixed(tall), 0.0)
+    v.pad(insets(ROW_INSET + PAL_WORDS_X, (tall - head_h - note_h) / 2.0, ROW_INSET + 12.0, 0.0))
+    v.describe(0, om_about_said(a))
+    let words = v.col("words", .Fill, .Fill, 0.0)
+    v.decorative()
+    if a.head.len() > 0 {
+        let tail = om_part(a.tail, PT_CONTROL, room - std.num.min<f32>(om_wide(a.head, PT_CONTROL), room) - 10.0)
+        let first = v.aligned("first", .Fill, .Hug, 10.0, .Baseline)
+        line(mut v, "head", a.head, .Hug, LH_ROW, font(PT_CONTROL, ui.FACE_MEDIUM), k.text)
+        if tail.len() > 0 {
+            let tone = if a.verb { k.muted } else { k.faint }
+            line(mut v, "tail", tail, .Fill, LH_ROW, font(PT_CONTROL, ui.FACE_REGULAR), tone)
+        }
+        v.end(move first)
+    }
+    if lines > 0 {
+        line(mut v, "note", a.note, .Fill, note_h, font(PT_META, ui.FACE_REGULAR),
+            om_ink(k, a.mood, if a.verb { k.faint } else { k.muted }))
+    }
+    v.end(move words)
+    v.end(move box)
+    rule(mut v, "edge", k.hair)
+    if tall > 2.0 * PALETTE_ROW_H { 3 } else if tall > PALETTE_ROW_H { 2 } else { 1 }
+}
+
+/// The one quiet line in the rows' place, when a menu has no row.
+fn om_quiet(s: Shell) -> str {
+    if cd_owns(s.palette.mode) { return cd_quiet(s) }
+    let typed = std.text.trim(s.palette.query.value)
+    if s.palette.mode == PaletteMode.OutboxWhen { return om_no_time(s, typed) }
+    if s.palette.mode != PaletteMode.Outbox { return "No commands match" }
+    if s.out.loading { return "Reading the outbox…" }
+    if s.out.fault.len() > 0 { return s.out.fault.clone() }
+    if !s.dir.loaded { return "Crypt hasn't read your accounts yet." }
+    if s.dir.accounts.len() == 0 { return "Add an account to send mail." }
+    if typed.len() > 0 && out_order(s.out, s.clock.now_ms).len() > 0 { return "No messages match" }
+    "Nothing is waiting to be sent"
+}
+
+/// Why the times' menu has no row: no time can be chosen now, or what is typed is not one.
+fn om_no_time(s: Shell, typed: str) -> str {
+    let id = s.out.pick
+    if id == 0 {
+        if !s.draft.open { return "Write a message first, then choose Send later." }
+    } else {
+        let .Some(i) = s.out.at(id) else { return OM_GONE }
+        if !out_listed(s.out.items[i], s.clock.now_ms) { return OM_GONE }
+        if s.out.items[i].busy { return OM_BUSY }
+        if !og_may(s.out.items[i], s.clock.now_ms, OutDo.Move) { return "That message isn't scheduled anymore." }
+    }
+    if typed.len() == 0 { return "Type a time" }
+    if typed.len() <= 40 { return "“${typed}” isn't a time ahead that Crypt can read." }
+    let start = first_words(typed, 40)
+    "“${start}…” isn't a time ahead that Crypt can read."
+}
+
+// The words.
+
+/// How a message stands at the clock's time, in words: what the service last said of it, read
+/// against the clock. A state this client does not know is named as the service named it.
+/// Local accounts release queued mail only during an explicit transfer.
+/// Keep the requested time visible without promising delivery at that time.
+fn om_status(s: Shell, it: OutItem, brief: bool) -> str {
+    // A delivery test that went says how its delivery stands (check_delivery_menu.blood).
+    let went = cd_status(s, it, brief)
+    if went.len() > 0 { return went }
+    if !s.may_send(it.account) && (it.state == OutState.Held || it.state == OutState.Scheduled) {
+        return "Sending is off for this account"
+    }
+    if s.manual_delivery(it.account) {
+        match og_phase(it, s.clock.now_ms) {
+            .Scheduled => {
+                let when = when_words(it.due_ms, s.clock, s.out.zone)
+                return "Queued · after ${when}"
+            }
+            .Hold => return "Queued for the next transfer"
+            .Waiting => {
+                if it.why == OutWhy.Manual || it.why == OutWhy.Unsaid { return "Waiting for the next transfer" }
+            }
+            _ => ()
+        }
+    }
+    if brief { om_brief(it, s.clock, s.out.zone) }
+    else { outbox_status(it, s.clock, s.out.zone) }
+}
+
+pub fn outbox_status(it: OutItem, c: Clock, z: Vec<ZoneStep>) -> str {
+    let now = txt_clamp_now_ms(c.now_ms)
+    match og_phase(it, c.now_ms) {
+        .Scheduled => {
+            let when = when_words(it.due_ms, c, z)
+            if when.len() == 0 { "Scheduled" } else { "Scheduled · ${when}" }
+        }
+        .Hold => {
+            let left = om_seconds(it.due_ms, now)
+            "Sends in ${left} s"
+        }
+        .Waiting => om_waiting(it, now, c, z)
+        .Sending => {
+            if it.total_bytes == 0 { return "Sending…" }
+            let share = om_percent(it.sent_bytes, it.total_bytes)
+            "Sending… ${share}%"
+        }
+        .Checking => "Checking whether it went"
+        .Unsure => "Not sure it was sent: it isn't in Sent"
+        .Refused => {
+            let why = om_failure(it)
+            "Couldn't send · ${why}"
+        }
+        .Gone => if it.state_name == "accepted" { "Sent" } else { "Canceled" }
+        .Other => if om_plain(it.state_name) { "In the outbox (${it.state_name})" } else { "In the outbox (unknown)" }
+    }
+}
+
+/// How a message stands in the few words its row in the outbox has room for: the standing
+/// `outbox_status` says, with a refusal and a wait named rather than said in full. The
+/// message's own menu says them whole.
+fn om_brief(it: OutItem, c: Clock, z: Vec<ZoneStep>) -> str {
+    match og_phase(it, c.now_ms) {
+        .Scheduled => {
+            let when = when_brief(it.due_ms, c, z)
+            if when.len() == 0 { "Scheduled" } else { "Scheduled · ${when}" }
+        }
+        .Unsure => "Not sure it was sent"
+        .Refused => match it.refused {
+            .Recipient => "Couldn't send · recipient refused"
+            .TooLarge => "Couldn't send · too large"
+            .SignIn => "Couldn't send · sign in again"
+            .Sender => "Couldn't send · From refused"
+            .Disabled => "Couldn't send · sending disabled"
+            .RateLimited => "Couldn't send · asked to wait"
+            .ServerSaidNo => "Couldn't send · server refused it"
+            .SentElsewhere => "Already sent elsewhere"
+            .MaybeSent => "May already be sent"
+            .Other | .Nothing => "Couldn't send"
+        }
+        .Waiting => match it.why {
+            .Checking => "Checking whether it went"
+            .Offline => "Waiting to send · offline"
+            .SignIn => "Couldn't send · sign in again"
+            .Storage => "Couldn't send · no space left"
+            .Manual => "Waiting to send · won't go by itself"
+            .Refusing => "Waiting to send · server refused it"
+            .RateLimited => "Waiting to send · asked to slow down"
+            .Unavailable => "Waiting to send · server not answering"
+            _ => "Waiting to send"
+        }
+        _ => outbox_status(it, c, z)
+    }
+}
+
+/// The tone a message's standing is said in: what did not happen and what only the person can
+/// fix, a problem that lasts, or neither.
+pub fn outbox_tone(it: OutItem, now_ms: u64) -> Mood {
+    match og_phase(it, now_ms) {
+        .Refused => Mood.Bad
+        .Unsure => Mood.Warn
+        .Waiting => if it.why == OutWhy.SignIn || it.why == OutWhy.Storage { Mood.Bad } else { Mood.Warn }
+        _ => Mood.Quiet
+    }
+}
+
+/// Whole seconds from `now` to `due_ms`, rounded up, one at least.
+fn om_seconds(due_ms: i64, now: i64) -> i64 {
+    if due_ms <= now { return 1 }
+    (due_ms - now - 1) / 1000 + 1
+}
+
+/// How much of a message has been handed over, in whole percent; 100 only once all of it has.
+fn om_percent(sent: u64, total: u64) -> u64 {
+    if sent >= total { return 100 }
+    if total >= 1000000 { return std.num.min<u64>(99, sent / (total / 100)) }
+    sent * 100 / total
+}
+
+/// Whether a state's name is one plain word, safe to show as the service wrote it.
+fn om_plain(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > 32 { return false }
+    for i in 0..n {
+        let b = name.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') { return false }
+    }
+    true
+}
+
+/// A message past its time that has not gone: what it waits for, as the service said, and
+/// when the service tries again where it said so. "Couldn't send" only where the person has
+/// to fix something.
+fn om_waiting(it: OutItem, now: i64, c: Clock, z: Vec<ZoneStep>) -> str {
+    match it.why {
+        .Checking => "Checking whether it went"
+        .Offline => "Waiting to send · offline"
+        .SignIn => "Couldn't send · sign in to this account again"
+        .Storage => "Couldn't send · no space left on this Mac to keep it"
+        .Manual => "Waiting to send · it won't go by itself"
+        .Refusing => om_again("Waiting to send · the server refused it", it, now, c, z)
+        .RateLimited => om_again("Waiting to send · the server asked Crypt to slow down", it, now, c, z)
+        .Unavailable => om_again("Waiting to send · the server isn't answering", it, now, c, z)
+        _ => om_again("Waiting to send", it, now, c, z)
+    }
+}
+
+/// `words`, and when the service tries again by itself, while that time is ahead.
+fn om_again(words: str, it: OutItem, now: i64, c: Clock, z: Vec<ZoneStep>) -> str {
+    if it.next_try_ms <= now { return words.clone() }
+    let when = when_until(it.next_try_ms, c, z)
+    if when.len() == 0 { return words.clone() }
+    "${words} · trying again ${when}"
+}
+
+/// Why the server refused a message, in one sentence.
+fn om_failure(it: OutItem) -> str {
+    match it.refused {
+        .Recipient => "The server refused a recipient address."
+        .TooLarge => "The message is larger than the server allows."
+        .SignIn => "Sign in to this account again, then send it again."
+        .Sender => "The server doesn't let this account send from that address."
+        .Disabled => "The organization disabled sending for this mailbox."
+        .RateLimited => om_wait(it.refused_secs)
+        .ServerSaidNo => om_server_said(it.refused_text)
+        .SentElsewhere => "This was already sent from another device."
+        .MaybeSent => "This may have been sent elsewhere. Check Sent before sending it again."
+        .Other => "It wasn't sent from here, and this version of Crypt can't read why."
+        .Nothing => OM_UNSAID
+    }
+}
+
+/// The server asked to wait `secs` seconds (0: it gave no time): in whole minutes, one at least.
+fn om_wait(secs: u64) -> str {
+    let spare: u64 = if secs % 60 > 0 { 1 } else { 0 }
+    let minutes = secs / 60 + spare
+    if minutes <= 1 { return "The server asked Crypt to wait before sending more. Try again in a minute." }
+    "The server asked Crypt to wait before sending more. Try again in ${minutes} minutes."
+}
+
+/// Whether a word of the server's answer is part of its reply code ("550", "5.7.1", "250-"):
+/// digits and dots, with any dashes after them.
+fn om_code(word: str) -> bool {
+    let n = word.len()
+    while n > 0 && word.byte(n - 1) == '-' { n -= 1 }
+    for i in 0..n {
+        let b = word.byte(i)
+        if !(std.text.is_ascii_digit(b) || b == '.') { return false }
+    }
+    true
+}
+
+/// The server's own words for a refusal, on one line, without the reply code ahead of them;
+/// the sentence for a refusal with no reason when no words remain.
+fn om_server_said(text: str) -> str {
+    let words = std.text.split_whitespace(text)
+    let at: u64 = 0
+    while at < words.len() && om_code(words[at]) { at += 1 }
+    if at >= words.len() { return OM_UNSAID }
+    let said = std.text.with_capacity(text.len())
+    for i in at..words.len() {
+        if i > at { said.push(" ") }
+        said.push(words[i])
+    }
+    "The server refused the message: “${said}”."
+}
+
+/// What a refusal means whatever was asked; "" for one that depends on what was. A reading
+/// that failed saved nothing and has no outbox to send the person to, so it says its own. A
+/// change whose answer never came may or may not have been made: the sentence says so. Every
+/// sentence here is short enough for the notice's one line and the composer's foot.
+fn om_refused_any(kind: OutFault, reading: bool) -> str {
+    match kind {
+        .Closed => if reading { "Crypt's service stopped." } else { "No answer came. Check the outbox." }
+        .Busy => "Crypt is busy. Try again in a moment."
+        .Unread => if reading { "" } else { "Unreadable answer. Check the outbox." }
+        .Storage => if reading { "" } else { "Mail couldn't be saved on this Mac." }
+        _ => ""
+    }
+}
+
+/// Send later refused: the message is still a draft, and the sentence says what to change.
+fn om_refused_later(why: OutRefusal) -> str {
+    match why.kind {
+        .Stale => "The draft changed elsewhere. Try Send later again."
+        .ReadOnly => "This account can only save drafts."
+        .SignIn => "This account needs to be signed in again."
+        .Offline => "You're offline. The message is still a draft."
+        .Provider => {
+            if why.reason == "noRecipients" { "Add someone to send this to." }
+            else if why.reason == "invalidRecipient" { "Check the addresses, then try again." }
+            else if why.reason == "noSender" { "This account has no address to send from." }
+            else if why.reason == "fromNotVerified" { "This account can't send from that address yet." }
+            else { "Not scheduled. It's still a draft." }
+        }
+        _ => "Not scheduled. It's still a draft."
+    }
+}
+
+/// "Try sending now" refused: the message is where it was.
+fn om_refused_drive(why: OutRefusal) -> str {
+    match why.kind {
+        .Offline => "The mail server can't be reached."
+        .Stale | .Invalid => "It isn't waiting anymore."
+        .SignIn => "Sign in to this account again first."
+        .RateLimited => "The server asked Crypt to slow down."
+        .Provider => {
+            if why.reason == "ServerRefused" { "The server refused that." }
+            else if why.reason == "Certificate" { "The server's certificate isn't trusted." }
+            else { "Not sent now. It's still waiting." }
+        }
+        _ => "Check its status in the Outbox."
+    }
+}
+
+/// What the service refused, in one sentence: by what was asked, then by its fault. Nothing
+/// is said of a reading of one message that failed.
+pub fn outbox_refusal(ask: OutAsk, why: OutRefusal) -> str {
+    if ask is .Read { .. } { return "" }
+    let any = om_refused_any(why.kind, ask is .List { .. })
+    if any.len() > 0 { return any }
+    let kind = why.kind
+    match ask {
+        .List { .. } => if kind == OutFault.Offline { "You're offline." } else { "The outbox couldn't be read." }
+        .Later { .. } => om_refused_later(why)
+        // The time was looked at before it was asked for: a refusal as invalid is as likely a
+        // message that moved on, so nothing is said of the time. The message is read again.
+        .Move { .. } => {
+            if kind == OutFault.Stale { "It isn't scheduled anymore." }
+            else { "Not rescheduled. Its time is unchanged." }
+        }
+        .Undo { .. } => {
+            if kind == OutFault.Stale || kind == OutFault.Invalid { "It's too late to take it back." }
+            else { "It couldn't be taken back." }
+        }
+        .Drive { .. } => om_refused_drive(why)
+        .Retry { anyway, .. } => {
+            if anyway && (kind == OutFault.Stale || kind == OutFault.Invalid) { "This draft changed. Review it before sending." }
+            else if kind == OutFault.Stale || kind == OutFault.Invalid { "It can't be sent again from here." }
+            else if kind == OutFault.Offline { "Server unreachable. Nothing was sent." }
+            else { "Not sent again. Nothing was sent." }
+        }
+        .Read { .. } => ""
+    }
+}

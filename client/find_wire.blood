@@ -1,0 +1,164 @@
+/// What find.blood says to the service and reads back, as the Rust service's own JSON: the
+/// message search, a hit's lookup, the reader's window moved either way, a message's formatted
+/// text and the saved searches' counts. Then the saved searches as the settings keep them.
+namespace crypt
+
+/// SearchMessages over everything but spam and trash: one hit a message, none merged into
+/// conversations, nothing asked of the provider. `after` is the last hit already shown: the
+/// service's cursor is that message's date, account and id.
+pub fn find_messages_json(source: str, text: str, after: Option<FindHit>, limit: u64) -> str {
+    let scope = std.json.encode(source)
+    let cursor = "null"
+    if after is .Some(hit) {
+        cursor = "[${hit.date_ms},${std.json.encode(hit.key.account)},${std.json.encode(hit.message)}]"
+    }
+    "{\"SearchMessages\":{\"text\":${std.json.encode(text)},\"scope\":${scope},\"remote_hits\":[],\"after\":${cursor},\"limit\":${limit},\"conversations\":false,\"split\":null,\"saved\":[]}}"
+}
+
+/// LocateMail: the conversation's row wherever it is filed, answered only when `message` is
+/// in exactly that conversation of that account.
+pub fn find_locate_json(key: Key, message: str) -> str {
+    "{\"LocateMail\":{\"key\":${wire_key_json(key)},\"message\":${std.json.encode(message)}}}"
+}
+
+/// ReaderWithBodies for the page after the message `after` (the first page when it is ""),
+/// with the formatted text of the ones the reader unfolds by itself.
+pub fn find_later_json(key: Key, after: str) -> str {
+    "{\"ReaderWithBodies\":{\"key\":${wire_key_json(key)},\"after\":${wire_optional(after)},\"bodies\":null}}"
+}
+
+/// ReaderEarlier: the page before the message `before`.
+pub fn find_earlier_json(key: Key, before: str) -> str {
+    "{\"ReaderEarlier\":{\"key\":${wire_key_json(key)},\"before\":${std.json.encode(before)}}}"
+}
+
+/// ReaderTail: a conversation's newest messages, the end a long one is read from
+/// (reader_history.blood). It brings no formatted text.
+pub fn find_tail_json(key: Key) -> str {
+    "{\"ReaderTail\":{\"key\":${wire_key_json(key)}}}"
+}
+
+/// RichBody: one message's formatted text.
+pub fn find_body_json(key: Key, message: str) -> str {
+    "{\"RichBody\":{\"key\":${wire_key_json(key)},\"message\":${std.json.encode(message)}}}"
+}
+
+/// InboxSplits Counts over every account's inbox: its own splits, then each saved search.
+pub fn find_counts_json(inbox: str, saved: Vec<SavedSearch>) -> str {
+    let mailbox = std.json.encode(inbox)
+    let counts = std.json.encode("Counts")
+    "{\"InboxSplits\":{\"mailbox\":${mailbox},\"saved\":${find_saved_json(saved)},\"read\":${counts}}}"
+}
+
+/// The hits under `MessageHits`, in the service's order. One that does not name its account,
+/// its conversation and its message could not be opened, and is left out.
+pub fn find_read_hits(data: std.json.Value) -> Vec<FindHit> {
+    let messages = field(data, "messages")
+    let out: Vec<FindHit> = []
+    for i in 0..length(messages) {
+        let hit = wire_at(messages, i)
+        let account = word(hit, "account")
+        let id = word(hit, "conversation_id")
+        let message = word(hit, "message_id")
+        if account == "" || id == "" || message == "" { continue }
+        let from = field(hit, "from")
+        let address = word(from, "address")
+        let who = word(from, "name")
+        if who == "" { who = address.clone() }
+        out.push(FindHit {
+            key: Key { account, id }, message, who, address,
+            subject: word(hit, "subject"), snippet: word(hit, "snippet"),
+            date_ms: wire_signed(hit, "date_ms")
+        })
+    }
+    out
+}
+
+/// The counts under `SplitCounts`, the inbox's own splits and the saved searches alike.
+pub fn find_read_counts(data: std.json.Value) -> Vec<FindCount> {
+    let out: Vec<FindCount> = []
+    for i in 0..length(data) {
+        let count = wire_at(data, i)
+        let id = word(count, "id")
+        if id == "" { continue }
+        out.push(FindCount {
+            id, total: wire_num(count, "total"), unread: wire_num(count, "unread"),
+            more: wire_flag(count, "more"), unread_more: wire_flag(count, "unread_more")
+        })
+    }
+    out
+}
+
+/// The saved searches as a JSON array, the same for the service and for the settings.
+pub fn find_saved_json(saved: Vec<SavedSearch>) -> str {
+    let rows: Vec<str> = []
+    for item in saved {
+        let id = std.json.encode(item.id)
+        let name = std.json.encode(item.name)
+        let query = std.json.encode(item.query)
+        rows.push("{\"id\":${id},\"name\":${name},\"query\":${query}}")
+    }
+    let items = std.text.join(rows, ",")
+    "[${items}]"
+}
+
+/// The settings object `base` with the saved searches as its last member. With none to keep
+/// it is `base` as it was, so a profile that never saved one writes what it always wrote.
+pub fn find_prefs_json(base: str, saved: Vec<SavedSearch>) -> str {
+    if saved.len() == 0 || !base.trim().ends_with("}") { return base.clone() }
+    let close = base.len() - 1
+    while close > 0 && base.byte(close) != '}' { close -= 1 }
+    let out = base[0..close].clone()
+    if !out.trim().starts_with("{") { return base.clone() }
+    if out.trim() != "{" { out.push(",") }
+    out.push("\"searches\":")
+    out.push(find_saved_json(saved))
+    out.push(base[close..base.len()])
+    out
+}
+
+/// Whether `id` can be a saved search's: short, plain, and not one an earlier entry has.
+fn find_prefs_id_ok(id: str, kept: Vec<SavedSearch>) -> bool {
+    if id == "" || id.len() > 32 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if b >= 'a' && b <= 'z' { continue }
+        if b >= 'A' && b <= 'Z' { continue }
+        if b >= '0' && b <= '9' { continue }
+        if b != '-' && b != '_' { return false }
+    }
+    for earlier in kept {
+        if earlier.id == id { return false }
+    }
+    true
+}
+
+/// The saved searches in a settings file, in its order. The file may be written by hand, so
+/// only sound entries are kept: an id of its own, words the service would read, the same
+/// words once, and no more than a profile keeps.
+pub fn find_prefs_saved(json: str) -> Vec<SavedSearch> {
+    let root = std.json.decode_value_bytes(json, 16) ?? std.json.Value.Null
+    let searches = field(root, "searches")
+    let out: Vec<SavedSearch> = []
+    for i in 0..length(searches) {
+        if out.len() >= FIND_SAVED_MAX { break }
+        let entry = wire_at(searches, i)
+        if !(field(entry, "id") is .Str { .. }) || !(field(entry, "query") is .Str { .. }) { continue }
+        let id = word(entry, "id")
+        if !find_prefs_id_ok(id, out) { continue }
+        let query = find_clean_words(word(entry, "query"))
+        if query == "" || query.len() > FIND_QUERY_MAX { continue }
+        let duplicate = false
+        for earlier in out {
+            if find_same_words(query, earlier.query) {
+                duplicate = true
+                break
+            }
+        }
+        if duplicate { continue }
+        let name = find_clean_name(word(entry, "name"))
+        if name == "" { name = find_name_of(query) }
+        out.push(SavedSearch { id, name, query })
+    }
+    out
+}

@@ -1,0 +1,170 @@
+/// A provider's own draft continued here. The draft that continues it is an independent copy
+/// (its own fields, its own files) and a link says which provider draft it stands in for:
+/// a Drafts list then shows the one draft, never both, and the provider engine can tell
+/// which server copy goes once that draft is sent or discarded (continued_cleanup.blood).
+namespace post
+
+/// Over `messages m`: the message is its provider account's own draft. Three facts, all of
+/// them needed: the account is a provider's (Gmail or IMAP), the message is the person's own,
+/// and it shows in that same account's Drafts mailbox (so not in Trash or Spam). Mail that
+/// came in, a draft of another account and a local account's mail are never one.
+pub const CD_SERVER_DRAFT: str = "m.from_me = 1
+    AND EXISTS (SELECT 1 FROM accounts a WHERE a.id = m.account AND a.kind IN ('gmail', 'imap'))
+    AND EXISTS (SELECT 1 FROM shown p JOIN mailboxes b ON b.id = p.mailbox
+        WHERE p.rid = m.rid AND b.account = m.account AND b.role = 'drafts')"
+
+/// Over `draft_continues k`: the continuation still stands. Its draft is there (open,
+/// discarded or frozen in the outbox), or a send of it was not taken back. A link whose draft
+/// was deleted unsent (a held send discarded) stands for nothing: the provider's draft is
+/// listed again and can be continued anew.
+pub const CD_LIVE: str = "(EXISTS (SELECT 1 FROM drafts ld WHERE ld.id = k.draft)
+    OR EXISTS (SELECT 1 FROM outbox lo WHERE lo.draft = k.draft AND lo.state <> 'canceled'))"
+
+/// `entry` is the provider draft (`messages.id` of `account`) and `draft` the draft that
+/// continues it. Neither is a foreign key: the provider's message leaves when its server copy
+/// does and the draft's row may leave once it is sent, while the link stays until the
+/// provider engine says the copy is gone (`continued_finish`). `look` is how the provider
+/// draft looked then (`cd_look`), for a send's check against what the account already sent.
+pub fn init_continued(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec("CREATE TABLE IF NOT EXISTS draft_continues (
+        account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        entry TEXT NOT NULL,
+        draft TEXT NOT NULL UNIQUE,
+        look TEXT NOT NULL DEFAULT '',
+        made_ms INTEGER NOT NULL,
+        PRIMARY KEY (account, entry)
+    ) WITHOUT ROWID")?
+}
+
+/// The provider half of a Drafts list, in the columns of `dr_draft_rows`' own half and
+/// reading its `?1` (the account, or NULL for all): every provider draft no continuation
+/// stands in for. Only what the Drafts mailboxes hold is looked at, however much mail there is.
+pub fn cd_rows_sql() -> str {
+    "SELECT 0, m.account, m.id, 0, m.thread, m.recipients, m.cc, m.subject, m.preview, m.date
+        FROM messages m
+        WHERE m.rid IN (SELECT dp.rid FROM placements dp JOIN mailboxes dm ON dm.id = dp.mailbox
+                WHERE dm.role = 'drafts' AND (?1 IS NULL OR dm.account = ?1))
+            AND ${CD_SERVER_DRAFT}
+            AND NOT EXISTS (SELECT 1 FROM draft_continues k
+                WHERE k.account = m.account AND k.entry = m.id AND ${CD_LIVE})"
+}
+
+priv fn cd_line_names(line: str, mut shown: u64, mut out: Out) {
+    for p in people_of(line) {
+        if shown == 32 { return }
+        let name: str = p.best()
+        if name.len() == 0 { continue }
+        out.text(name)
+        shown += 1
+    }
+}
+
+/// Who a provider draft is to, for its row: To then Cc by their best names, as a local
+/// draft's row has them, 32 at most.
+pub fn cd_names(recipients: str, cc: str, mut out: Out) {
+    let shown: u64 = 0
+    cd_line_names(recipients, mut shown, mut out)
+    cd_line_names(cc, mut shown, mut out)
+}
+
+priv struct cd_Source {
+    rid: i64
+    thread: str
+    date: i64
+    /// The store's row has words (a text or an HTML body).
+    worded: bool
+    /// Its original bytes are kept here (`message_source`).
+    kept: bool
+}
+
+priv fn cd_source(mut db: sqlite.Db, account: str, entry: str) -> cd_Source needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let st = db.prepare("SELECT m.rid, m.thread, m.date, m.text <> '' OR m.html <> '', s.rid IS NOT NULL
+        FROM messages m LEFT JOIN message_source s ON s.rid = m.rid
+        WHERE m.account = ?1 AND m.id = ?2 AND ${CD_SERVER_DRAFT}")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Text(account.clone()), .Text(entry.clone())])?
+    if !st.step()? { fail invalid() }
+    cd_Source { rid: st.int(0)?, thread: st.text(1)?, date: st.int(2)?, worded: st.int(3)? != 0, kept: st.int(4)? != 0 }
+}
+
+/// From stays the address the draft was written from when this account may send as it;
+/// else it is the account's own choice, as for a new message.
+priv fn cd_sender(mut db: sqlite.Db, account: str, written: str) -> Option<str> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let from: str = lower(written)
+    if sender_allowed(mut db, account, from)? { return .Some(from) }
+    let own: Vec<str> = sender_addresses(mut db, account)?
+    if own.len() > 0 { .Some(own[0].clone()) } else { .None }
+}
+
+/// The store's id of the message a continued reply answers: the one of its conversation that
+/// carries the answered Message-ID, else the account's message of that id. None when it is
+/// not in the store; the reply still names it last in its References.
+priv fn cd_parent(mut db: sqlite.Db, account: str, src: cd_Source, mid: str) -> Option<str> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    find_text(mut db, "SELECT id FROM messages WHERE account = ?1 AND rid <> ?2 AND ((thread = ?3 AND mid = ?4) OR id = ?4)
+        ORDER BY thread = ?3 DESC, date DESC, rid DESC LIMIT 1",
+        [.Text(account.clone()), .Int(src.rid), .Text(src.thread.clone()), .Text(mid.clone())])?
+}
+
+/// `Command::ContinueDraft { account, entry }`: the provider's draft `entry` continued as a
+/// draft of this store, answered as `Draft`. Asked again it answers that same draft as it
+/// stands now (its newest revision, with what the person wrote since), so one provider draft
+/// is never two drafts here; Stale once that draft was discarded or is on its way out.
+/// Invalid for anything that is not the account's own provider draft or that a draft can't
+/// hold, and Rust's "hydrateOriginal" while its words are not on this machine.
+pub fn cd_continue_draft(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account: str = want_text(args, "account")?
+    let entry: str = want_text(args, "entry")?
+    if !account_exists(mut db, account)? { fail invalid() }
+    let rights = transfer_rights(mut db, account)?
+    if !rights.remote { fail invalid() }
+    if !rights.write { fail Fault { kind: .ReadOnly } }
+    let link: Vec<sqlite.Value> = [.Text(account.clone()), .Text(entry.clone())]
+    // A link left by a draft that was deleted unsent stands for nothing: continue it anew.
+    exec(mut db, "DELETE FROM draft_continues WHERE account = ?1 AND entry = ?2 AND entry IN (
+        SELECT k.entry FROM draft_continues k WHERE k.account = ?1 AND k.entry = ?2 AND NOT ${CD_LIVE})", link)?
+    let standing: Option<str> = find_text(mut db, "SELECT draft FROM draft_continues WHERE account = ?1 AND entry = ?2", link)?
+    if standing is .Some(draft) {
+        if !has_row(mut db, "SELECT 1 FROM drafts WHERE id = ?1 AND state = 'open'", [.Text(draft.clone())])? { fail stale() }
+        dr_answer(mut db, draft, mut out)?
+        return
+    }
+    let src: cd_Source = cd_source(mut db, account, entry)?
+    if !src.kept { fail bad_request("hydrateOriginal") }
+    let raw: Vec<u8> = source_bytes(mut db, src.rid)?
+    let .Some(mail) = letter.decode(raw) else { fail invalid() }
+    // What a limit cut short or encryption hides can't be continued whole: the provider's
+    // draft stays the only copy.
+    if mail.truncated || mail.encrypted { fail invalid() }
+    // The list shows words these bytes don't carry: an empty draft must never take their place.
+    if mail.text.len() == 0 && src.worded { fail bad_request("hydrateOriginal") }
+    let lists: cd_Lists = cd_normalize(cd_entries(mail.to), cd_entries(mail.cc), cd_entries(mail.bcc))
+    if !cd_fits(lists, mail.subject, mail.text) { fail invalid() }
+    let refs: Vec<str> = cd_refs(mail)
+    let answers: bool = refs.len() > 0
+    let parent: Option<str> = if answers { cd_parent(mut db, account, src, refs[refs.len() - 1])? } else { .None }
+    let look: str = cd_look(mail.subject, lists.to, src.date, mail.id)
+    let id: str = dr_new_id(mut db, account, now_ms)?
+    let cd_Lists { to, cc, bcc } = move lists
+    // A new message stays its own conversation's draft, as a reply stays its thread's.
+    let d: dr_Composition = dr_Composition {
+        id: id.clone(),
+        account: account.clone(),
+        mode: if answers { "Reply" } else { "New" },
+        sender: cd_sender(mut db, account, mail.address)?,
+        fields: dr_Fields { recipients: to, cc, bcc, subject: mail.subject.clone(), body: mail.text.clone() },
+        thread: .Some(src.thread.clone()),
+        parent,
+        refs,
+    }
+    dr_store(mut db, d, now_ms)?
+    exec(mut db, "INSERT INTO draft_continues (account, entry, draft, look, made_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+        [.Text(account.clone()), .Text(entry.clone()), .Text(id.clone()), .Text(look), .UInt(now_ms)])?
+    // The draft's own copies of the files: nothing it sends depends on the provider's draft.
+    for i in cd_files(mail) {
+        let data: Vec<u8> = []
+        std.mem.swap(mut data, mut mail.attachments[i].data)
+        let file: dr_Copy = dr_Copy { name: mail.attachments[i].name.clone(), mime: mail.attachments[i].mime.clone(), data }
+        let _ = dr_keep(mut db, id, file, now_ms)?
+    }
+    dr_answer(mut db, id, mut out)?
+}

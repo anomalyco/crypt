@@ -1,0 +1,138 @@
+namespace post
+
+/// Local conversation state has no effect on the provider's flags. Revisions
+/// must never repeat, including after a task was completed and later recreated.
+pub fn init_organizer(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec("CREATE TABLE IF NOT EXISTS mail_tasks(
+        revision INTEGER PRIMARY KEY AUTOINCREMENT,
+        account TEXT NOT NULL, thread TEXT NOT NULL, title TEXT NOT NULL, due TEXT NOT NULL,
+        UNIQUE(account,thread),
+        FOREIGN KEY(account,thread) REFERENCES threads(account,id) ON DELETE CASCADE);
+        CREATE INDEX IF NOT EXISTS tasks_page ON mail_tasks(account,revision);
+        CREATE TABLE IF NOT EXISTS watched(
+        account TEXT NOT NULL, thread TEXT NOT NULL, at_ms INTEGER NOT NULL,
+        PRIMARY KEY(account,thread),
+        FOREIGN KEY(account,thread) REFERENCES threads(account,id) ON DELETE CASCADE
+        ) WITHOUT ROWID;")?
+}
+
+pub struct MailTask {
+    revision: i64
+    title: str
+    due: str
+}
+
+pub fn write_task(mut out: Out, t: MailTask) {
+    out.obj()
+    out.field_int("revision", t.revision)
+    out.field_text("title", t.title)
+    out.field_text("due", t.due)
+    out.end_obj()
+}
+
+pub fn edit_task(mut db: sqlite.Db, args: std.json.Value, complete: bool, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let k = want_key(args, "key")?
+    let revision = opt_int(args, "revision")?
+    let params: Vec<sqlite.Value> = [.Text(k.account.clone()), .Text(k.id.clone())]
+    let active = has_row(mut db, "SELECT 1 FROM slots WHERE account=?1 AND thread=?2 AND mailbox=?1||':all'", params)?
+    if !active || (complete && revision is .None) { fail invalid() }
+    let current = get_int(mut db, "SELECT revision FROM mail_tasks WHERE account=?1 AND thread=?2", params)?
+    if revision is .Some(expected) {
+        if expected < 1 || current != expected { fail invalid() }
+    } else if current != 0 { fail invalid() }
+    out.obj()
+    out.key("Task")
+    if complete {
+        exec(mut db, "DELETE FROM mail_tasks WHERE account=?1 AND thread=?2", params)?
+        out.null()
+    } else {
+        let raw = want_text(args, "title")?
+        let title = raw.trim().clone()
+        let due = want_text(args, "due")?
+        if title == "" || due.starts_with("9999") || q_parse_local_midnight(mut db, due)? is .None { fail invalid() }
+        let n: u64 = 0
+        for c in title.chars() {
+            n += 1
+            if n > 240 || c < 32 || (c >= 127 && c <= 159) { fail invalid() }
+        }
+        let next = get_int(mut db, "INSERT INTO mail_tasks(account,thread,title,due) VALUES(?1,?2,?3,?4)
+            ON CONFLICT(account,thread) DO UPDATE SET revision=excluded.revision,title=excluded.title,due=excluded.due
+            RETURNING revision", [.Text(k.account.clone()), .Text(k.id.clone()), .Text(title.clone()), .Text(due.clone())])?
+        write_task(mut out, MailTask { revision: next, title, due })
+    }
+    out.end_obj()
+    let _ = bump(mut db)?
+}
+
+pub fn list_tasks(mut db: sqlite.Db, args: std.json.Value, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account = want_text(args, "account")?
+    let after = want_uint(args, "after")?
+    let limit = want_uint(args, "limit")?
+    if limit == 0 || limit > 200 { fail invalid() }
+    let st = db.prepare("SELECT t.thread,t.revision,t.title,t.due FROM mail_tasks t
+        JOIN slots s ON s.mailbox=t.account||':all' AND s.account=t.account AND s.thread=t.thread
+        WHERE t.account=?1 AND t.revision>?2 ORDER BY t.revision LIMIT ?3")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Text(account.clone()), .UInt(after), .UInt(limit)])?
+    out.obj()
+    out.key("Tasks")
+    out.list()
+    while st.step()? {
+        out.obj()
+        out.key("key")
+        out.key_value(account, st.text(0)?)
+        out.key("task")
+        write_task(mut out, MailTask { revision: st.int(1)?, title: st.text(2)?, due: st.text(3)? })
+        out.end_obj()
+    }
+    out.end_list()
+    out.end_obj()
+}
+
+pub fn watch_thread(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let k = want_key(args, "key")?
+    if want_bool(args, "on")? {
+        if !thread_exists(mut db, k.account, k.id)? { fail invalid() }
+        exec(mut db, "INSERT INTO watched(account,thread,at_ms) VALUES(?1,?2,?3)
+            ON CONFLICT(account,thread) DO NOTHING", [.Text(k.account.clone()), .Text(k.id.clone()), .UInt(now_ms)])?
+    } else {
+        exec(mut db, "DELETE FROM watched WHERE account=?1 AND thread=?2", [.Text(k.account.clone()), .Text(k.id.clone())])?
+    }
+    if get_int(mut db, "SELECT changes()", [])? > 0 { let _ = bump(mut db)? }
+    out.text("Configured")
+}
+
+pub fn list_watched(mut db: sqlite.Db, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT account,thread FROM watched ORDER BY at_ms DESC,account,thread")?
+    defer { let _ = try st.close() }
+    out.obj()
+    out.key("Watched")
+    out.list()
+    while st.step()? { out.key_value(st.text(0)?, st.text(1)?) }
+    out.end_list()
+    out.end_obj()
+}
+
+pub fn sent_counts(mut db: sqlite.Db, args: std.json.Value, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account = want_text(args, "account")?
+    if !account_exists(mut db, account)? { fail invalid() }
+    let st = db.prepare("SELECT lower(m.address),count(*) FROM placements p JOIN messages m ON p.rid=m.rid
+        WHERE p.mailbox=?1 AND m.address!='' GROUP BY 1 ORDER BY 2 DESC,1")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, mailbox_id(account, "sent"))?
+    out.obj()
+    out.key("SentCounts")
+    out.list()
+    while st.step()? {
+        out.list()
+        out.text(st.text(0)?)
+        out.int(st.int(1)?)
+        out.end_list()
+    }
+    out.end_list()
+    out.end_obj()
+}

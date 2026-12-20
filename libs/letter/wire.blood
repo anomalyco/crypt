@@ -1,0 +1,271 @@
+/// Header value writers. Columns count wire bytes since the last CRLF, including the field name.
+namespace letter
+
+/// Check the remaining line width before adding to a caller's column.
+fn wire_fits(col: u64, width: u64) -> bool {
+    col <= FOLD_AT && width <= FOLD_AT - col
+}
+
+/// A separating space, folded if the word that follows will not fit.
+pub fn wire_space(mut out: std.bytes.Bytes, col: u64, width: u64) -> u64 {
+    if !wire_fits(col, width + 1) {
+        out.push_str("\r\n ")
+        return 1
+    }
+    out.push_byte(' ')
+    col + 1
+}
+
+/// The next chunk of text that fits an encoded word, ending between scalars.
+fn wire_chunk(text: str, at: u64, limit: u64) -> u64 {
+    if text.len() - at <= limit { return text.len() }
+    text.floor_char_boundary(at + limit)
+}
+
+/// Size of `=?UTF-8?B?...?=` including the padded base64 payload.
+fn wire_word_size(bytes: u64) -> u64 {
+    12 + ((bytes + 2) / 3) * 4
+}
+
+/// Encode the whole value so the only whitespace between words is folding whitespace.
+fn wire_words(mut out: std.bytes.Bytes, col: u64, text: str, limit: u64) -> u64 {
+    let i: u64 = 0
+    let used = col
+    while i < text.len() {
+        // A shorter first word beats a fold right after the field name: `Subject:` followed by
+        // a line of its own leaves a blank some readers keep as part of the subject.
+        let room: u64 = if used < FOLD_AT { FOLD_AT - used } else { 0 }
+        let fit: u64 = if room >= 20 { ((room - 12) / 4) * 3 } else { 0 }
+        let reach = if i == 0 && fit >= 6 && fit < limit { fit } else { limit }
+        let stop = wire_chunk(text, i, reach)
+        let width = wire_word_size(stop - i)
+        if i > 0 || !wire_fits(used, width) {
+            out.push_str("\r\n ")
+            used = 1
+        }
+        out.push_str("=?UTF-8?B?")
+        b64_encode(text, i, stop, 0, mut out)
+        out.push_str("?=")
+        used += width
+        i = stop
+    }
+    used
+}
+
+/// A literal header must not look like an encoded word or need a split inside an atom.
+fn wire_literal(text: str, col: u64) -> bool {
+    let width = col
+    let spaced = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 32 || b > 126 { return false }
+        if b == '=' && i + 1 < text.len() && text.byte(i + 1) == '?' { return false }
+        if b == ' ' && !spaced {
+            width = 1
+        } else {
+            if width >= MAX_LINE { return false }
+            width += 1
+        }
+        spaced = b == ' '
+    }
+    true
+}
+
+/// Write an unstructured value. A literal fold goes before an existing space; unfolding
+/// therefore restores even a run of several spaces exactly.
+pub fn wire_text(mut out: std.bytes.Bytes, col: u64, text: str) -> u64 {
+    if !wire_literal(text, col) { return wire_words(mut out, col, text, 45) }
+    let used = col
+    // Whether the current line holds something visible: a fold after only blanks would leave a
+    // line of nothing but white space, which RFC 5322 3.2.2 no longer allows.
+    let solid = col > 0
+    let i: u64 = 0
+    while i < text.len() {
+        let stop = std.bytes.find_byte(text, i + 1, text.len(), ' ')
+        let width = stop - i
+        let blank = text.byte(i) == ' '
+        if blank && solid && !wire_fits(used, width) {
+            out.push_str("\r\n")
+            used = 0
+            solid = false
+        }
+        out.push_str(text[i..stop])
+        if !blank || width > 1 { solid = true }
+        used += width
+        i = stop
+    }
+    used
+}
+
+/// Write a display name as atoms, an escaped quoted string or RFC 2047 words.
+pub fn wire_phrase(mut out: std.bytes.Bytes, col: u64, name: str) -> u64 {
+    let bare = true
+    let width = name.len() + 2
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b > 126 { return wire_words(mut out, col, name, 45) }
+        if b == ' ' {
+            if i == 0 || i + 1 == name.len() || name.byte(i - 1) == ' ' { bare = false }
+        } else if !is_atext(b) {
+            // A dot too: `J. R. Smith` unquoted is only the obsolete phrase, never to be written.
+            bare = false
+        }
+        if b == '"' || b == '\\' { width += 1 }
+    }
+    if bare && name.len() > 0 { return wire_text(mut out, col, name) }
+    if name.len() > 64 || name.contains("=?") { return wire_words(mut out, col, name, 45) }
+    let used = col
+    if used > 1 && !wire_fits(used, width) {
+        out.push_str("\r\n ")
+        used = 1
+    }
+    out.push_byte('"')
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '"' || b == '\\' { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    out.push_byte('"')
+    used + width
+}
+
+/// One From mailbox or one address-list element. Keep an angle address together.
+pub fn wire_address(mut out: std.bytes.Bytes, col: u64, name: str, mailbox: str) -> u64 {
+    if name.len() == 0 || std.text.eq_ignore_ascii_case(name, mailbox) {
+        let used = col
+        if used > MAX_LINE || mailbox.len() > MAX_LINE - used {
+            out.push_str("\r\n ")
+            used = 1
+        }
+        out.push_str(mailbox)
+        return used + mailbox.len()
+    }
+    let used = wire_phrase(mut out, col, name)
+    let width = mailbox.len() + 2
+    used = wire_space(mut out, used, width)
+    out.push_byte('<')
+    out.push_str(mailbox)
+    out.push_byte('>')
+    used + width
+}
+
+/// Write a parsed address list. Measure each subsequent element at the start of a continuation
+/// so the comma stays with the preceding address when the element would overrun the line.
+pub fn wire_addresses(mut out: std.bytes.Bytes, col: u64, list: Vec<Address>) -> u64 {
+    let used = col
+    for i in 0..list.len() {
+        if i == 0 {
+            used = wire_address(mut out, used, list[i].name, list[i].mailbox)
+        } else {
+            let item = std.bytes.Bytes.new()
+            let last = wire_address(mut item, 1, list[i].name, list[i].mailbox)
+            if wire_fits(used, item.len() + 2) {
+                out.push_str(", ")
+                used += item.len() + 2
+            } else {
+                out.push_str(",\r\n ")
+                used = last
+            }
+            out.push_bytes(item)
+        }
+    }
+    used
+}
+
+/// Start a MIME parameter, folding after the semicolon when the parameter needs its own line.
+fn wire_parameter_start(mut out: std.bytes.Bytes, col: u64, width: u64) -> u64 {
+    if wire_fits(col, width + 2) {
+        out.push_str("; ")
+        return col + 2
+    }
+    out.push_str(";\r\n ")
+    1
+}
+
+/// A single token or quoted MIME parameter including its key.
+pub fn wire_parameter(mut out: std.bytes.Bytes, col: u64, param: str) -> u64 {
+    let start = wire_parameter_start(mut out, col, param.len())
+    out.push_str(param)
+    start + param.len()
+}
+
+/// Whether a file name can go between double quotes verbatim.
+fn wire_simple_name(name: str) -> bool {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b > 126 || b == '"' || b == '\\' { return false }
+    }
+    true
+}
+
+/// The legacy Content-Type name. Leave room for the quotes even on a full continuation line.
+pub fn wire_name(mut out: std.bytes.Bytes, col: u64, name: str) {
+    if wire_simple_name(name) {
+        let _end = wire_parameter(mut out, col, "name=\"${name}\"")
+        return
+    }
+    let first = wire_chunk(name, 0, 42)
+    let start = wire_parameter_start(mut out, col, 7 + wire_word_size(first))
+    out.push_str("name=\"")
+    let _end = wire_words(mut out, start + 6, name, 42)
+    out.push_byte('"')
+}
+
+/// Bytes permitted literally in an extended MIME parameter.
+fn wire_attr(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == '!' || b == '#' || b == '$' || b == '&' || b == '+' || b == '-'
+        || b == '.' || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+}
+
+/// Fill one RFC 2231 parameter up to 76 bytes, keeping each UTF-8 character's escapes together.
+fn wire_percent(mut param: std.bytes.Bytes, name: str, at: u64) -> u64 {
+    let i = at
+    while i < name.len() {
+        let b = name.byte(i)
+        if wire_attr(b) {
+            if param.len() >= 76 { break }
+            param.push_byte(b)
+            i += 1
+        } else {
+            let stop = i + std.text.scalar_len(b)
+            if param.len() + (stop - i) * 3 > 76 { break }
+            while i < stop {
+                let byte = name.byte(i)
+                param.push_byte('%')
+                param.push_byte(hex_upper(byte >> 4))
+                param.push_byte(hex_upper(byte))
+                i += 1
+            }
+        }
+    }
+    i
+}
+
+/// The Content-Disposition filename: a plain quoted name, a single extended parameter, or
+/// numbered extended parameters with one leading space and room for the next semicolon.
+pub fn wire_filename(mut out: std.bytes.Bytes, col: u64, name: str) {
+    if wire_simple_name(name) {
+        let _end = wire_parameter(mut out, col, "filename=\"${name}\"")
+        return
+    }
+    let single = std.bytes.Bytes.new()
+    single.push_str("filename*=UTF-8''")
+    if wire_percent(mut single, name, 0) == name.len() {
+        let _start = wire_parameter_start(mut out, col, single.len())
+        out.push_bytes(single)
+        return
+    }
+    let i: u64 = 0
+    let index: u64 = 0
+    while i < name.len() {
+        let piece = std.bytes.Bytes.new()
+        piece.push_str("filename*")
+        piece.push_u64(index)
+        piece.push_str("*=")
+        if index == 0 { piece.push_str("UTF-8''") }
+        i = wire_percent(mut piece, name, i)
+        out.push_str(";\r\n ")
+        out.push_bytes(piece)
+        index += 1
+    }
+}

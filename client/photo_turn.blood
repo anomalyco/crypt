@@ -1,0 +1,215 @@
+/// Fetch permission is checked on the window thread for every individual
+/// picture. No queue of download instructions survives a preference change.
+namespace crypt
+
+fn photo_limited(s: Shell) -> bool {
+    limited_downloads(s) || s.photos.route == "Metered" || s.photos.route == "Constrained"
+}
+
+fn photo_can_fetch(s: Shell) -> bool {
+    s.photos.local && s.dir.loaded && !s.photos.pending && !s.net.down && s.dir.network != "Offline"
+        && s.photos.route != "" && s.photos.route != "Offline" && (!photo_limited(s) || s.dir.download)
+}
+
+fn photo_warm(mut s: Shell, plans: Vec<PhotoPlan>) {
+    if !photo_can_fetch(s) || !s.dir.auto_images || photo_limited(s) { return }
+    for plan in plans {
+        if !photo_wants_warm(s, plan) { continue }
+        while s.photos.warm.len() >= 40 { let _ = try s.photos.warm.remove(0) }
+        s.photos.warm.push(plan.clone())
+    }
+}
+
+fn photo_find(p: Pictures, message: str, src: str) -> Option<u64> {
+    for i in 0..p.items.len() {
+        if p.items[i].url == src && p.items[i].message == message { return .Some(i) }
+    }
+    .None
+}
+
+/// Set the stable boxes before the first frame, even before an image request
+/// is sent. Hiding a loaded image takes its texture out of the document too.
+fn photo_boxes(local: bool, mut msg: Message) {
+    let allowed = local && photo_enabled(msg)
+    let end = photo_end(msg)
+    let changed = false
+    for img in mut msg.doc.images {
+        if !img.shown || img.tracker { continue }
+        if img.kind is .Part { img.reserve = true; continue }
+        if !(img.kind is .Remote) { continue }
+        let keep = allowed && img.end <= end && msg.sources.urls.contains(img.src)
+        if keep != img.reserve {
+            img.reserve = keep
+            changed = true
+        }
+        if !keep && img.tex != 0 {
+            img.tex = 0
+            img.px_w = 0
+            img.px_h = 0
+            img.plate = false
+            msg.nodes -= std.num.min<u64>(PIC_NODES, msg.nodes)
+            changed = true
+        }
+    }
+    if changed { msg.doc_rev += 1 }
+}
+
+fn photo_reply(mut s: Shell, move back: PhotoReply) {
+    s.photos.busy = false
+    let job = back.job
+    if job.warm {
+        if s.photos.warm.len() == 0 { return }
+        let plan = s.photos.warm[0]
+        if plan.account == job.account && plan.message == job.message {
+            s.photos.warm[0].left -= std.num.min<u64>(plan.left, back.size)
+        }
+        return
+    }
+    if job.generation != s.photos.generation || !s.reader.open || s.reader.epoch != job.epoch || s.reader.key.account != job.account ||
+        s.pictures.epoch != job.epoch || s.pictures.items.len() >= PIC_KEPT { return }
+    let .Some(i) = photo_target(s, job.epoch, job.message) else { return }
+    let m = s.reader.messages[i]
+    if job.version != m.image_version || !photo_enabled(m) || !photo_in_text(m, job.src) || photo_find(s.pictures, m.id, job.src) is .Some(_) { return }
+    let item = Picture { message: job.message.clone(), cid: "", version: job.version, url: job.src.clone(), cached_only: job.cached_only }
+    for img in m.doc.images {
+        if img.src == job.src && img.shown && img.reserve && !img.tracker {
+            item.box_w = img.w
+            item.box_h = img.h
+            break
+        }
+    }
+    if back.face is .Some(info) && back.bytes.len() > 0 && back.size <= job.room {
+        item.face = info
+        item.state = .Waiting
+        std.mem.swap(mut item.bytes, mut back.bytes)
+    }
+    s.pictures.items.push(move item)
+    s.reader.messages[i].image_bytes += std.num.min<u64>(job.room, back.size)
+    s.reader.messages[i].doc_rev += 1
+}
+
+fn photo_next(s: Shell) -> Option<PhotoJob> {
+    if !s.reader.open || s.pictures.epoch != s.reader.epoch || s.pictures.items.len() >= PIC_KEPT
+        || s.pictures.shown >= PIC_SHOWN { return .None }
+    for m in s.reader.messages {
+        if !pic_reads(m) || !photo_enabled(m) || m.image_bytes >= PHOTO_MAX_BYTES { continue }
+        let end = photo_end(m)
+        for i in 0..m.sources.urls.len() {
+            if m.sources.ends[i] > end { continue }
+            let url = m.sources.urls[i]
+            if photo_find(s.pictures, m.id, url) is .Some(_) { continue }
+            return .Some(PhotoJob { epoch: s.reader.epoch, version: m.image_version, generation: s.photos.generation, account: s.reader.key.account.clone(), message: m.id.clone(),
+                src: url.clone(), denied: m.sources.denied.clone(), room: PHOTO_MAX_BYTES - m.image_bytes })
+        }
+    }
+    .None
+}
+
+/// Once the conversation opens, only its visible, authorized text can
+/// request pictures. The arrival plan must never load a collapsed reply
+/// or bring back pictures hidden before the next job started.
+fn photo_wants_warm(s: Shell, p: PhotoPlan) -> bool {
+    !s.reader.open || s.reader.key.account != p.account || s.reader.key.id != p.thread
+}
+
+fn photo_cancel_warm(mut s: Shell, account: str, thread: str) {
+    let n = s.photos.warm.len()
+    while n > 0 {
+        n -= 1
+        let p = s.photos.warm[n]
+        if p.account == account && (thread == "" || p.thread == thread) {
+            let _ = try s.photos.warm.remove(n)
+        }
+    }
+}
+
+fn photo_prefetch(mut s: Shell) -> Option<PhotoJob> {
+    while s.photos.warm.len() > 0 {
+        let p = s.photos.warm[0]
+        if p.left == 0 || p.next >= p.sources.urls.len() || !photo_wants_warm(s, p) {
+            let _ = try s.photos.warm.remove(0)
+            continue
+        }
+        let job = PhotoJob { warm: true, account: p.account.clone(), message: p.message.clone(),
+            src: p.sources.urls[p.next].clone(), denied: p.sources.denied.clone(), room: p.left }
+        s.photos.warm[0].next += 1
+        return .Some(move job)
+    }
+    .None
+}
+
+fn photo_take(mut s: Shell, rx: std.sync.Channel<PhotoReply>) -> bool {
+    if !s.photos.busy { return false }
+    match rx.try_recv() {
+        .Ok(back) => { photo_reply(mut s, move back); true }
+        .Err(_) => false
+    }
+}
+
+/// A motion frame for the same document never scans a newsletter for
+/// pending URLs twice. New grants, retry and decoding invalidate its stamp.
+fn photo_turn(mut s: Shell, tx: std.sync.Sink<PhotoJob>) {
+    if s.photos.busy || !s.photos.local || !s.dir.loaded || s.photos.pending { return }
+    let online = !s.photos.capture && photo_can_fetch(s)
+    if online && !s.photos.can_download {
+        let i = s.pictures.items.len()
+        while i > 0 {
+            i -= 1
+            if s.pictures.items[i].cached_only && s.pictures.items[i].state == PicState.Refused {
+                let _ = try s.pictures.items.remove(i)
+            }
+        }
+        s.photos.checked = 0
+    }
+    s.photos.can_download = online
+    if !s.dir.auto_images || photo_limited(s) { s.photos.warm.clear() }
+    let next: Option<PhotoJob> = .None
+    if s.reader.open && s.photos.checked != s.pictures.stamp {
+        next = photo_next(s)
+        if next is .None { s.photos.checked = s.pictures.stamp }
+    }
+    if online && next is .None { next = photo_prefetch(mut s) }
+    if next is .Some(job) {
+        job.cached_only = !online
+        if tx.try_send(move job) is .Ok(_) { s.photos.busy = true }
+    }
+}
+
+/// Dropping the grant also drops the old texture, including an image owned
+/// by a folded message. No press on the previous document can restore it.
+fn photo_retire(mut s: Shell, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+    let i = s.pictures.items.len()
+    while i > 0 {
+        i -= 1
+        let pic = s.pictures.items[i]
+        if pic.url == "" { continue }
+        let keep = false
+        for m in s.reader.messages {
+            if m.id == pic.message && pic.version == m.image_version && photo_enabled(m) && m.sources.urls.contains(pic.url) {
+                keep = true
+                break
+            }
+        }
+        if keep { continue }
+        if pic.state == PicState.Shown {
+            sh.release_image(pic.tex)
+            s.pictures.shown -= 1
+            s.pictures.texels -= pic.texels
+        }
+        let _ = try s.pictures.items.remove(i)
+    }
+}
+
+/// A headless capture can show a picture already present in this profile.
+/// The worker also checks its own host handle and never opens a stream.
+fn photo_capture(mut s: Shell, mut sh: ui.WindowShell,
+    tx: std.sync.Sink<PhotoJob>, rx: std.sync.Channel<PhotoReply>) needs { ui.WindowHost, NativeDesktop } {
+    if !s.photos.local || !s.photos.capture || !s.reader.open { return }
+    for _i in 0..PIC_KEPT {
+        photo_turn(mut s, tx)
+        if !s.photos.busy { break }
+        let result = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
+        photo_reply(mut s, move result)
+        let _ = pictures_turn(mut s, mut sh)
+    }
+}

@@ -1,0 +1,243 @@
+/// The command menu as the label editor (docs/style.md, Command menu): what `palette_refresh`
+/// and `pal_rows` hand over while one of the lane's three menus is up (label_editor.blood).
+/// The labels that can be renamed or deleted, each with its account; the field a new name is
+/// typed in, with the one row that renames; and the question before a label goes, which
+/// says what the service counted and offers Delete only on that count. The sheet, its field
+/// and its rows are the command menu's own (palette.blood), the banner the outbox's
+/// (outgoing_menu.blood `om_banner`); a row offers only what Return can do now.
+namespace crypt
+
+/// The most of a label's name a row or the banner's first line shows, in bytes.
+const LE_NAME_MAX: u64 = 56
+
+/// What the banner says: the label and its account on its first line, then the question's
+/// answer and that line's tone.
+struct LeAbout {
+    head: str = ""
+    tail: str = ""
+    note: str = ""
+    mood: Mood = Mood.Quiet
+}
+
+/// A label's name as a row or the banner's first line shows it: whole, or its start and "…"
+/// where it would not fit a line.
+fn le_short(name: str) -> str {
+    if name.len() <= LE_NAME_MAX { return name.clone() }
+    let start = first_words(name, LE_NAME_MAX)
+    "${start}…"
+}
+
+// The commands.
+
+/// The lane's two commands among the menu's own (`pal_commands`). They are offered only
+/// where the store has a label the person can change, and never over a message being written.
+/// They go by no other verb: "remove" stays Take off this label's, "edit" the signature's.
+pub fn label_editor_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.draft.open || !le_any(s) { return }
+    pal_offer(mut table, mut hits, query, "Rename label…", "", "", "tag",
+        Act.LabelEdit { act: LabelAct.Choose { delete: false } })
+    pal_offer(mut table, mut hits, query, "Delete label…", "", "", "tag",
+        Act.LabelEdit { act: LabelAct.Choose { delete: true } })
+}
+
+/// What the menu's field says while nothing is typed (`pal_head`), and what the sheet is
+/// called (`draw_palette`).
+pub fn label_editor_hint(s: Shell) -> str {
+    if s.palette.mode == PaletteMode.LabelName { return "New name" }
+    if s.palette.mode == PaletteMode.LabelSure { return "Delete this label?" }
+    if s.label_desk.deleting { "Delete which label?" } else { "Rename which label?" }
+}
+
+// The rows.
+
+/// Rebuilds `s.palette.items` for the lane's three menus (`palette_refresh`): the only
+/// writer of the rows there. The cursor stays where the caller put it and is only kept on a
+/// row: in the question that is the row that keeps the label, until the person moves it.
+pub fn label_editor_refresh(mut s: Shell) {
+    let query = std.text.trim(s.palette.query.value)
+    let rows: Vec<PaletteItem> = []
+    if s.palette.mode == PaletteMode.LabelPick {
+        le_labels(s, query, mut rows)
+    } else if s.palette.mode == PaletteMode.LabelName {
+        le_name_rows(s, query, mut rows)
+    } else if s.palette.mode == PaletteMode.LabelSure {
+        le_sure_rows(s, mut rows)
+    }
+    s.palette.items = move rows
+    pal_clamp(mut s.palette)
+}
+
+/// The labels: one row a label the person can change, in the directory's order, with the
+/// account it is in; found by its name or its account's, best first.
+fn le_labels(s: Shell, query: str, mut rows: Vec<PaletteItem>) {
+    let table: Vec<PaletteItem> = []
+    let hits: Vec<PalHit> = []
+    let delete = s.label_desk.deleting
+    for p in s.dir.places {
+        if !le_can_edit(s, p) { continue }
+        let title = le_short(p.name)
+        // A name cut for its row is still found by the words that were cut.
+        let also = if title.len() < p.name.len() { p.name.clone() } else { "" }
+        pal_offer(mut table, mut hits, query, title, pane_account_name(s, p.account), "", also,
+            Act.LabelEdit { act: LabelAct.Pick { id: p.id.clone(), delete } })
+    }
+    if query.len() == 0 {
+        for item in table { rows.push(item.clone()) }
+        return
+    }
+    pal_rank(mut hits)
+    for h in hits { rows.push(table[h.at].clone()) }
+}
+
+/// The name's one row: Return renames the label to what is typed, when that can be its name
+/// (label_editor_words.blood `le_name_problem`). Otherwise there is no row, and the quiet
+/// line says why.
+fn le_name_rows(s: Shell, query: str, mut rows: Vec<PaletteItem>) {
+    let .Some(i) = le_chosen(s) else { return }
+    if le_name_problem(s.dir.places, s.dir.places[i].account, s.dir.places[i].id, query) != "" { return }
+    let shown = le_short(query)
+    rows.push(PaletteItem {
+        title: "Rename to “${shown}”", keys: "↩"
+        act: Act.LabelEdit { act: LabelAct.Rename { id: s.dir.places[i].id.clone(), name: query.clone() } }
+    })
+}
+
+/// The question's rows. Keeping the label is first and always there, so Return alone never
+/// deletes. Delete is offered only on a count that stands (`le_count_now`), names the label,
+/// and carries that count's number; a count that failed or no longer stands offers to count
+/// again. What is typed changes nothing here: only the keys move the cursor off the first row.
+fn le_sure_rows(s: Shell, mut rows: Vec<PaletteItem>) {
+    let .Some(i) = le_chosen(s) else { return }
+    rows.push(PaletteItem { title: "Keep label", act: Act.PaletteClose })
+    if le_count_now(s) is .Some(_) {
+        let shown = le_short(s.dir.places[i].name)
+        rows.push(PaletteItem {
+            title: "Delete label “${shown}”"
+            act: Act.LabelEdit { act: LabelAct.Delete { id: s.dir.places[i].id.clone(), asked: s.label_desk.asked } }
+        })
+    } else if !(s.label_desk.tally is .Counting) {
+        rows.push(PaletteItem {
+            title: "Count again"
+            act: Act.LabelEdit { act: LabelAct.Pick { id: s.dir.places[i].id.clone(), delete: true } }
+        })
+    }
+}
+
+// The drawing.
+
+/// The rows' block of the sheet in the lane's menus (`pal_rows`): the banner where the menu
+/// is about one label, then the menu's own column of rows (`pal_row`), with the same pads and
+/// the window that follows the cursor, or one quiet line. `room` is how many row slots fit;
+/// the rows get what the banner leaves, one at least.
+pub fn label_editor_rows(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) {
+    let taken = le_banner(s, k, mut v)
+    let fit: u64 = if room > taken { room - taken } else { 1 }
+    let n = s.palette.items.len()
+    let list = v.col("rows", .Fill, .Hug, 0.0)
+    v.pad(insets(ROW_INSET, ROW_INSET, ROW_INSET, 6.0))
+    if n == 0 {
+        let cell = v.col("none", .Fill, .Fixed(PALETTE_ROW_H), 0.0)
+        v.pad(insets(PAL_WORDS_X, 13.5, PAL_WORDS_X, 0.0))
+        line(mut v, "why", le_quiet(s), .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.muted)
+        v.end(move cell)
+    } else {
+        let cursor = std.num.min<u64>(s.palette.cursor, n - 1)
+        let first = std.num.min<u64>(s.palette.first, cursor)
+        if cursor >= first + fit { first = cursor + 1 - fit }
+        let end = std.num.min<u64>(n, first + fit)
+        for i in first..end { pal_row(s, k, s.palette.items[i], i, i == cursor, mut v) }
+    }
+    v.end(move list)
+}
+
+/// What the banner says for the menu on screen: nothing over the labels' list; else the
+/// label the menu is about and its account, and under the question (the field asks it) what
+/// the service counted, is counting, or could not count.
+fn le_about(s: Shell) -> LeAbout {
+    if s.palette.mode == PaletteMode.LabelPick { return LeAbout {} }
+    let .Some(i) = le_chosen(s) else { return LeAbout {} }
+    let a = LeAbout { head: le_short(s.dir.places[i].name), tail: pane_account_name(s, s.dir.places[i].account) }
+    if s.palette.mode == PaletteMode.LabelName { return a }
+    a.note = LE_COUNTING
+    if le_count_now(s) is .Some(count) {
+        a.note = le_question(count)
+    } else if s.label_desk.tally is .Failed { fault } {
+        a.note = le_count_failed(fault)
+        a.mood = Mood.Warn
+    } else if s.label_desk.tally is .Known { .. } {
+        a.note = LE_RECOUNT
+        a.mood = Mood.Warn
+    }
+    a
+}
+
+/// The banner as a screen reader says it, once.
+fn le_about_said(a: LeAbout) -> str {
+    let said = std.text.with_capacity(96)
+    said.push(a.head)
+    if a.tail.len() > 0 {
+        said.push(", ")
+        said.push(a.tail)
+    }
+    if a.note.len() > 0 {
+        said.push(". ")
+        said.push(a.note)
+    }
+    said
+}
+
+/// The banner over a label's name field and its question: which label the menu is about, in
+/// which account, and for the question what deleting it does, on the rows' text edge with a
+/// hairline under it. It is no row: nothing in it is pressed, and a screen reader hears it
+/// once, as one sentence. Its second line wraps rather than cut the count's words. Returns
+/// the row slots it takes: none over the labels' list, one as a rule, more when its second
+/// line needs them.
+fn le_banner(s: Shell, k: Look, mut v: ui.slab.View<Act>) -> u64 {
+    let a = le_about(s)
+    if a.head.len() == 0 { return 0 }
+    let room = om_room(s)
+    let lines = om_note_lines(a.note, room)
+    // Wrapped lines stand a little further apart than one line's box is tall: no descender is cut.
+    let slack: f32 = if lines > 1 { 2.0 } else { 0.0 }
+    let note_h = lines.to_f32() * OM_NOTE_LH + slack
+    let tall = std.num.max<f32>(PALETTE_ROW_H, LH_ROW + note_h + 2.0 * OM_ABOUT_PAD)
+    let box = v.col("about", .Fill, .Fixed(tall), 0.0)
+    v.pad(insets(ROW_INSET + PAL_WORDS_X, (tall - LH_ROW - note_h) / 2.0, ROW_INSET + 12.0, 0.0))
+    v.describe(0, le_about_said(a))
+    let words = v.col("words", .Fill, .Fill, 0.0)
+    v.decorative()
+    // In a narrow window the label's name keeps the line to itself, cut where it ends.
+    let head_w = om_wide(a.head, PT_CONTROL)
+    let whole = head_w <= room
+    let wide: ui.slab.Len = if whole { .Hug } else { .Fill }
+    let tail = if whole { om_part(a.tail, PT_CONTROL, room - head_w - 10.0) } else { "" }
+    let first = v.aligned("first", .Fill, .Hug, 10.0, .Baseline)
+    line(mut v, "head", a.head, wide, LH_ROW, font(PT_CONTROL, ui.FACE_MEDIUM), k.text)
+    if tail.len() > 0 { line(mut v, "tail", tail, .Fill, LH_ROW, font(PT_CONTROL, ui.FACE_REGULAR), k.faint) }
+    v.end(move first)
+    if lines > 0 {
+        line(mut v, "note", a.note, .Fill, note_h, font(PT_META, ui.FACE_REGULAR), om_ink(k, a.mood, k.muted))
+    }
+    v.end(move words)
+    v.end(move box)
+    rule(mut v, "edge", k.hair)
+    if tall > 2.0 * PALETTE_ROW_H { 3 } else if tall > PALETTE_ROW_H { 2 } else { 1 }
+}
+
+/// The one quiet line in the rows' place, when a menu has no row: why there is no label to
+/// choose, why the label chosen can't be acted on anymore, or why what is typed can't be
+/// its name.
+fn le_quiet(s: Shell) -> str {
+    if s.palette.mode == PaletteMode.LabelPick {
+        if le_any(s) { return LE_NO_MATCH }
+        for p in s.dir.places {
+            if p.label() { return LE_NONE_HERE }
+        }
+        return LE_NO_LABELS
+    }
+    let .Some(i) = le_chosen(s) else { return le_missing(s, s.label_desk.label) }
+    if s.palette.mode == PaletteMode.LabelName {
+        return le_name_problem(s.dir.places, s.dir.places[i].account, s.dir.places[i].id, s.palette.query.value)
+    }
+    ""
+}

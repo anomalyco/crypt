@@ -1,0 +1,249 @@
+/// The text size a person can choose, from the Rust app (its settings.rs `TextSize`): 90%,
+/// 100% as the app comes, 110% and 125%. A size is the window's own scale
+/// (`ui.WindowShell.set_ui_scale`), so everything in the window grows by it together: the
+/// type, the rows, the sheets, the fields, the message's editor and where the pointer is.
+/// Nothing here or anywhere else scales a font by itself. Here are the sizes' names and ids,
+/// the reducer, what the settings file keeps, and what a host does with a size: `text_size_turn`
+/// takes it for a window and `text_size_capture` for a headless frame, and the two measures the
+/// window's own layout does not reach are `text_size_scroll` (the wheel) and
+/// `text_size_controls_end` (the Mac's window buttons). The row in Settings, the command
+/// menu's rows and the keys are text_size_view.blood's.
+namespace crypt
+
+/// A size for everything in the window, as a share of the size the app comes at.
+@derive(Copy, Eq)
+pub enum TextSize {
+    /// 90%.
+    Smaller
+    /// 100%: the app as it comes.
+    Default
+    /// 110%.
+    Larger
+    /// 125%.
+    Largest
+}
+
+/// Every size, smallest first: the order of the row in Settings, of the command menu's rows
+/// and of the steps a key takes.
+pub const TEXT_SIZES: [TextSize; 4] = [TextSize.Smaller, TextSize.Default, TextSize.Larger, TextSize.Largest]
+
+/// The Mac's window buttons end this many of the screen's points from the window's edge at
+/// every size, and the band keeps this many of its own points beyond them (host.blood).
+const TS_BUTTONS_END: f32 = 79.0
+const TS_BUTTONS_GAP: f32 = 10.0
+
+pub fn TextSize.name(t: TextSize) -> str {
+    match t {
+        .Smaller => "90%"
+        .Default => "100%"
+        .Larger => "110%"
+        .Largest => "125%"
+    }
+}
+
+/// Its id in the settings file: the Rust app's own words for the four.
+pub fn TextSize.id(t: TextSize) -> str {
+    match t {
+        .Smaller => "smaller"
+        .Default => "default"
+        .Larger => "larger"
+        .Largest => "largest"
+    }
+}
+
+/// The window's scale for the size, in thousandths, as `set_ui_scale` takes it. Every host
+/// takes all four: the narrowest of them takes 750 to 1600.
+pub fn TextSize.milli(t: TextSize) -> u64 {
+    match t {
+        .Smaller => 900
+        .Default => 1000
+        .Larger => 1100
+        .Largest => 1250
+    }
+}
+
+pub fn text_size_from_id(id: str) -> Option<TextSize> {
+    for t in TEXT_SIZES {
+        if t.id() == id { return .Some(t) }
+    }
+    .None
+}
+
+/// The next size up or down. It stays at either end (settings.rs `bigger` and `smaller`).
+pub fn TextSize.step(t: TextSize, up: bool) -> TextSize {
+    match t {
+        .Smaller => if up { TextSize.Default } else { TextSize.Smaller }
+        .Default => if up { TextSize.Larger } else { TextSize.Smaller }
+        .Larger => if up { TextSize.Largest } else { TextSize.Default }
+        .Largest => if up { TextSize.Largest } else { TextSize.Larger }
+    }
+}
+
+/// The person's own choice of a size (Settings, the command menu, the keys).
+@derive(Clone)
+pub enum TextSizeAct {
+    /// This size.
+    Set { which: TextSize }
+    /// One size up, and one down: a key's step.
+    Bigger
+    Smaller
+    /// Back to 100%.
+    Actual
+}
+
+/// Only the choice changes here. The host takes it before the next frame (`text_size_turn`).
+pub fn text_size_reduce(mut s: Shell, act: TextSizeAct) {
+    let now = s.prefs.text_size
+    let next = match act {
+        .Set { which } => which
+        .Bigger => now.step(true)
+        .Smaller => now.step(false)
+        .Actual => TextSize.Default
+    }
+    s.prefs.text_size = next
+}
+
+/// What the settings file keeps, as `appearance_json` writes its part: only a size other than
+/// 100%, so a profile that never chose one writes what it always wrote.
+pub fn text_size_json(p: Prefs) -> str {
+    if p.text_size == TextSize.Default { return "" }
+    let id = p.text_size.id()
+    ",\"text_size\":\"${id}\""
+}
+
+/// A missing id, or one this client does not know, leaves the size as it stands.
+pub fn text_size_load(mut p: Prefs, v: std.json.Value) {
+    if text_size_from_id(word(v, "text_size")) is .Some(t) { p.text_size = t }
+}
+
+/// A wheel event as the page takes it at `scale`. Every host reports the wheel in the
+/// screen's points and divides only the pointer by the scale, so at 125% a turn of the wheel
+/// would carry a page a quarter further than the fingers went. The deltas are divided here
+/// once, before anything reads them (host.blood `route`), so the list, Files, the sheets and
+/// the three editors all take the same event. Any other event is passed as it came.
+pub fn text_size_scroll(ev: ui.HostEvent, scale: f32) -> ui.HostEvent {
+    if ev.kind != ui.EV_SCROLL || !(scale > 0.0) || scale == 1.0 { return ev }
+    ui.HostEvent { kind: ev.kind, mods: ev.mods, a: ts_delta(ev.a, scale), b: ts_delta(ev.b, scale), t_ns: ev.t_ns }
+}
+
+/// A delta in sixteenths of a point over `scale`, to the nearest sixteenth. One that moved
+/// still moves: the last ticks of a swipe are single sixteenths.
+fn ts_delta(d: i32, scale: f32) -> i32 {
+    if d == 0 { return 0 }
+    let size: f32 = if d < 0 { 0.0 - d.to_f32() } else { d.to_f32() }
+    let n = std.num.max<i32>(1, (size / scale + 0.5).to_i32())
+    if d < 0 { 0 - n } else { n }
+}
+
+/// Where the Mac's window buttons end in the app's points, with the room the band keeps
+/// beyond them. The buttons are the system's and keep their place on the screen, so in the
+/// app's points they end nearer the edge the larger the text is. At 100% this is the 89 the
+/// band has always kept.
+pub fn text_size_controls_end(scale: f32) -> f32 {
+    let by: f32 = if scale > 0.0 { scale } else { 1.0 }
+    TS_BUTTONS_END / by + TS_BUTTONS_GAP
+}
+
+/// The host's scale in thousandths, as the sizes count it. One that is no scale counts as 100%.
+fn ts_host_milli(sh: ui.WindowShell) -> u64 needs { ui.WindowHost } {
+    let scale = sh.ui_scale()
+    if !(scale >= 0.01) || scale > 100.0 { return 1000 }
+    (scale * 1000.0 + 0.5).to_u64()
+}
+
+/// A pointer's coordinate at the new scale, on the hosts' grid of sixteenths of a point. A
+/// negative one is no pointer at all.
+fn ts_point(at: f32, ratio: f32) -> f32 {
+    if at < 0.0 { return at }
+    std.f32.floor(at * ratio * 16.0 + 0.5) / 16.0
+}
+
+/// The window and the app at `width` by `height` points at once, so the next frame is laid
+/// out for the new scale, and the pointer where it now is in those points: a host divides the
+/// pointer by the scale and says nothing while it rests, so what was last seen of it is the
+/// old scale's. It is set, never sent: a move is the person's own.
+fn ts_reflow(mut s: Shell, mut w: ui.slab.Window<Act>, width: f32, height: f32, ratio: f32) {
+    resize(mut s, width, height)
+    w.input(mut s, .Resize { width, height })
+    s.pointer_x = ts_point(s.pointer_x, ratio)
+    s.pointer_y = ts_point(s.pointer_y, ratio)
+    w.eph.pointer_x = ts_point(w.eph.pointer_x, ratio)
+    w.eph.pointer_y = ts_point(w.eph.pointer_y, ratio)
+    // The message's editor keeps its own word of where the pointer was, for the wheel (scribe).
+    s.draft.body.pointer.last_x = ts_point(s.draft.body.pointer.last_x, ratio)
+    s.draft.body.pointer.last_y = ts_point(s.draft.body.pointer.last_y, ratio)
+    // Everything moved under a pointer at rest: the next paint picks what is under it again.
+    w.scroll_moved = true
+    w.invalidate()
+}
+
+/// A window's turn, before each frame (host.blood): the host takes the size the person chose
+/// when it is not the one in force, and the window zooms where it stands. The window keeps
+/// its place and its size on the screen, and holds fewer or more points. True when the scale
+/// changed. While the two agree nothing is asked of the host but its scale.
+///
+/// The Mac zooms a window in place by itself and says its new size in points with the next
+/// events; it leaves the window's smallest size as it was on the screen, so the size the new
+/// scale needs is asked for first, at the old scale, and a window under it grows before the
+/// zoom: what the host then says of its size is final. Windows and Linux keep the points and
+/// resize the window instead, telling nobody; given the points the old window holds at the
+/// new scale they put the window back, which is the same zoom in place. They count whole
+/// points and none under the smallest size, and scale that smallest size themselves.
+pub fn text_size_turn(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+    if !s.text_size_offered { return false }
+    let wanted = s.prefs.text_size.milli()
+    let prior = ts_host_milli(sh)
+    if wanted == prior { return false }
+    let (min_w, min_h) = sh.mode.min_size_pt()
+    let mac = std.os.macos()
+    let held = mac && (min_w > 0.0 || min_h > 0.0)
+    let grown: f32 = wanted.to_f32() / prior.to_f32()
+    if held { let _ = sh.set_min_size(min_w * grown, min_h * grown) }
+    let taken = sh.set_ui_scale(wanted)
+    if held { let _ = sh.set_min_size(min_w, min_h) }
+    // The scale the host has now. A host that would not take the size, or took another, is
+    // asked no more: nothing offers a size it would not take, and the person's choice stays
+    // as it was written.
+    let now = ts_host_milli(sh)
+    if !taken || now != wanted {
+        s.text_size_offered = false
+        w.invalidate()
+        if !taken || now == prior { return false }
+    }
+    let ratio: f32 = prior.to_f32() / now.to_f32()
+    let width = w.slab.v.vw * ratio
+    let height = w.slab.v.vh * ratio
+    if mac {
+        ts_reflow(mut s, mut w, std.num.max<f32>(width, min_w), std.num.max<f32>(height, min_h), ratio)
+        return true
+    }
+    let lw = std.num.max<f32>(std.f32.floor(width + 0.5), std.f32.ceil(min_w))
+    let lh = std.num.max<f32>(std.f32.floor(height + 0.5), std.f32.ceil(min_h))
+    sh.set_logical_size(lw.to_u32(), lh.to_u32())
+    ts_reflow(mut s, mut w, lw, lh, ratio)
+    true
+}
+
+/// A headless capture's turn, before each frame (host.blood `capture`): there is no window
+/// and no event, so the frame is given the points that keep its pixels, as a window zoomed
+/// in place keeps its own. `width` by `height` is the launch's size in points; at 100% they
+/// are the frame's again. A capture at 100% asks the host for nothing but its scale, and is
+/// the frame it always was.
+pub fn text_size_capture(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell, width: u64, height: u64) needs { ui.WindowHost } {
+    if !s.text_size_offered { return }
+    let wanted = s.prefs.text_size.milli()
+    let prior = ts_host_milli(sh)
+    if wanted == prior { return }
+    let taken = sh.set_ui_scale(wanted)
+    let now = ts_host_milli(sh)
+    if !taken || now != wanted {
+        s.text_size_offered = false
+        w.invalidate()
+        if !taken || now == prior { return }
+    }
+    // To the nearest point: 816 at 110% is 742, and a frame of 2519 by 1632 for 2520 by 1632.
+    let lw = (width * 1000 + now / 2) / now
+    let lh = (height * 1000 + now / 2) / now
+    sh.set_logical_size(lw.to_u32(), lh.to_u32())
+    ts_reflow(mut s, mut w, lw.to_f32(), lh.to_f32(), prior.to_f32() / now.to_f32())
+}

@@ -1,0 +1,235 @@
+/// Local service registration (`<profile_dir>/service.json`), matching Rust
+/// `crates/inbox-server/src/registration.rs`: atomic mode-0600 write, owner-only read check,
+/// PID liveness check, `/api/info` loopback probe, and clean shutdown removal.
+namespace crypt
+
+pub const SVC_FILE: str = "service.json"
+pub const SVC_URL_PREFIX: str = "http://127.0.0.1:"
+
+/// Contents of `<profile_dir>/service.json`.
+@derive(Clone)
+pub struct ServiceReg {
+    /// 32 lowercase hex characters, fresh at every start.
+    id: str = ""
+    /// Build version string (`depot.VERSION`).
+    version: str = ""
+    /// Wire protocol version (`1`).
+    protocol: u64 = 1
+    /// Loopback HTTP base URL, e.g. `"http://127.0.0.1:49731"`.
+    url: str = ""
+    /// OS process ID running the service.
+    pid: u32 = 0
+    /// 43 base64url characters of 32 random bytes.
+    secret: str = ""
+}
+
+/// Result of probing `GET /api/info` on a registered service.
+@derive(Clone)
+pub struct ServiceInfo {
+    version: str = ""
+    protocol: u64 = 0
+    local: bool = false
+    raw: str = ""
+}
+
+pub fn svc_path(profile_dir: str) -> str {
+    if profile_dir.len() == 0 { "" } else { "${profile_dir}/${SVC_FILE}" }
+}
+
+/// Generates a fresh 43-character base64url bearer secret from 32 random bytes.
+pub fn svc_new_secret() -> Option<str> needs { std.sys.Random } {
+    let raw = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => return .None }
+    if raw.len() != 32 { return .None }
+    let s = std.text.with_capacity(44)
+    std.enc.push_base64(mut s, raw.view_of(), 32, std.enc.Base64.UrlNoPad)
+    if !depot.grant_shaped(s) { return .None }
+    .Some(s)
+}
+
+priv fn svc_new_id() -> Option<str> needs { std.sys.Random } {
+    let raw = try { std.sys.Random.bytes(16)? } catch { std.os.Errno { .. } => return .None }
+    if raw.len() != 16 { return .None }
+    .Some(std.enc.hex_str(raw.view_of()))
+}
+
+/// Parses the port from `"http://127.0.0.1:<port>"` (1024..65535, no leading zero, no path).
+pub fn svc_url_port(url: str) -> Option<u16> {
+    if !url.starts_with(SVC_URL_PREFIX) { return .None }
+    let rest = url[SVC_URL_PREFIX.len()..url.len()]
+    if rest.len() == 0 || rest.len() > 5 || rest.byte(0) == '0' { return .None }
+    let port: u64 = 0
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b < '0' || b > '9' { return .None }
+        port = port * 10 + (b - '0').to_u64()
+    }
+    if port < 1024 || port > 65535 { return .None }
+    .Some(port.to_u16())
+}
+
+/// Converts `"http://127.0.0.1:<port>"` to `"ws://127.0.0.1:<port>/api/connect"` for `relay.connect`.
+pub fn svc_ws_endpoint(url: str) -> Option<str> {
+    let port = svc_url_port(url)?
+    .Some("ws://127.0.0.1:${port}/api/connect")
+}
+
+/// Writes `<profile_dir>/service.json` atomically with mode 0600 and returns the registration.
+pub fn svc_register(profile_dir: str, version: str, url: str, secret: str) -> Option<ServiceReg>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Process } {
+    if profile_dir.len() == 0 || svc_url_port(url) is .None || !depot.grant_shaped(secret) { return .None }
+    let id = svc_new_id()?
+    let reg = ServiceReg {
+        id,
+        version: version.clone(),
+        protocol: depot.PROTOCOL,
+        url: url.clone(),
+        pid: std.sys.Process.pid(),
+        secret: secret.clone(),
+    }
+    let out = post.Out.new()
+    out.obj()
+    out.field_text("id", reg.id)
+    out.field_text("version", reg.version)
+    out.field_uint("protocol", reg.protocol)
+    out.field_text("url", reg.url)
+    out.field_uint("pid", reg.pid.to_u64())
+    out.field_text("secret", reg.secret)
+    out.end_obj()
+    if !fs_write_atomic_0600(svc_path(profile_dir), out.finish()) { return .None }
+    .Some(reg)
+}
+
+/// Reads `<profile_dir>/service.json` if it is a regular owner-only file with valid fields.
+pub fn svc_read_file(profile_dir: str) -> Option<ServiceReg> needs { std.sys.Fs } {
+    let path = svc_path(profile_dir)
+    if path.len() == 0 { return .None }
+    let text = try {
+        let st = std.sys.Fs.lstat(path)?
+        if !(st.kind is .File) || st.len > 16_384 { return .None }
+        if !std.os.windows() && (st.mode & 63u16) != 0u16 { return .None }
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let root = std.json.decode_value_bytes(text, 16) ?? std.json.Value.Null
+    if !(root is .Object { .. }) { return .None }
+    let id = wire_string(field(root, "id"))
+    let version = wire_string(field(root, "version"))
+    let protocol = wire_num(root, "protocol")
+    let url = wire_string(field(root, "url"))
+    let pid64 = wire_num(root, "pid")
+    let secret = wire_string(field(root, "secret"))
+    if id.len() == 0 || url.len() == 0 || pid64 == 0 || pid64 > 2_147_483_647 { return .None }
+    if svc_url_port(url) is .None || !depot.grant_shaped(secret) { return .None }
+    .Some(ServiceReg { id, version, protocol, url, pid: pid64.to_u32(), secret })
+}
+
+/// Checks whether `pid` currently names a live process via `kill(pid, 0)`.
+pub fn svc_pid_alive(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0 { return false }
+    try {
+        std.sys.Process.kill(pid.to_u64(), 0)?
+        true
+    } catch {
+        std.os.Errno { code } => code == std.os.EPERM
+    }
+}
+
+/// Removes any leftover `service.json` (called once the service holds the profile lock).
+pub fn svc_remove_left(profile_dir: str) needs { std.sys.Fs } {
+    let path = svc_path(profile_dir)
+    if path.len() == 0 { return }
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// Removes `service.json` only if it still carries `reg.id`.
+pub fn svc_remove_if_ours(profile_dir: str, reg: ServiceReg) needs { std.sys.Fs } {
+    let .Some(current) = svc_read_file(profile_dir) else { return }
+    if current.id != reg.id { return }
+    let _ = try std.sys.Fs.remove(svc_path(profile_dir))
+}
+
+/// Sends `GET /api/info` to `reg` on loopback with its bearer secret.
+pub fn svc_info(reg: ServiceReg) -> Option<ServiceInfo> needs { std.sys.Net } {
+    let port = svc_url_port(reg.url)?
+    let timeout = std.os.Timespec { sec: 0, nsec: 400_000_000 }
+    let fd = try { std.sys.Net.connect(0x7f000001u32, port, .Some(timeout))? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let req = "GET /api/info HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${reg.secret}\r\nConnection: close\r\n\r\n"
+    let buf = std.bytes.Bytes.new()
+    let ok = try {
+        let req_bytes = std.text.to_bytes(req)
+        std.sys.Net.send(fd, req_bytes.view_of())?
+        loop {
+            if buf.len() >= 16_384 { break }
+            let n = std.sys.Net.recv_upto(fd, mut buf, 4096)?
+            if n == 0 { break }
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    try { std.sys.Net.close(move fd)? } catch { std.sys.IoError { .. } => () }
+    if !ok || buf.len() == 0 { return .None }
+    let text = try { std.text.from_utf8_slice(buf.view_of())? } catch { std.Malformed { .. } => return .None }
+    if !text.starts_with("HTTP/1.1 200") && !text.starts_with("HTTP/1.0 200") { return .None }
+    let sep = text.find("\r\n\r\n") ?? text.len()
+    if sep + 4 >= text.len() { return .None }
+    let body = text[sep + 4..text.len()].clone()
+    let v = std.json.decode_value_bytes(body, 16) ?? std.json.Value.Null
+    if !(v is .Object { .. }) { return .None }
+    .Some(ServiceInfo {
+        version: wire_string(field(v, "version")),
+        protocol: wire_num(v, "protocol"),
+        local: wire_flag(v, "local"),
+        raw: body,
+    })
+}
+
+/// Discovers a live, protocol-1 service registered in `profile_dir` (checking PID liveness
+/// and confirming `GET /api/info` answers `protocol == 1` and `local == true`).
+pub fn svc_discover(profile_dir: str) -> Option<ServiceReg> needs { std.sys.Fs, std.sys.Process, std.sys.Net } {
+    let reg = svc_read_file(profile_dir)?
+    if reg.protocol != depot.PROTOCOL || !svc_pid_alive(reg.pid) { return .None }
+    let info = svc_info(reg.clone())?
+    if info.protocol != depot.PROTOCOL || !info.local { return .None }
+    .Some(reg)
+}
+
+/// Whether `profile_dir` currently holds a registration for a living process.
+pub fn svc_read_live(profile_dir: str) -> Option<ServiceReg> needs { std.sys.Fs, std.sys.Process } {
+    let reg = svc_read_file(profile_dir)?
+    if !svc_pid_alive(reg.pid) { return .None }
+    .Some(reg)
+}
+
+/// Sends SIGTERM to a running registered service and waits up to ~5s for exit.
+/// Returns `true` if the process exited (or was already gone).
+pub fn svc_stop(profile_dir: str, reg: ServiceReg) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Sleep } {
+    if !svc_pid_alive(reg.pid) {
+        svc_remove_if_ours(profile_dir, reg)
+        return true
+    }
+    let signalled = try {
+        std.sys.Process.kill(reg.pid.to_u64(), std.os.SIGTERM)?
+        true
+    } catch {
+        std.os.Errno { code } => code == std.os.ESRCH
+    }
+    if !signalled { return false }
+    for _i in 0..100 {
+        let gone = !svc_pid_alive(reg.pid)
+        let unregistered = match svc_read_file(profile_dir) {
+            .None => true
+            .Some(cur) => cur.id != reg.id
+        }
+        if gone || unregistered {
+            if gone { svc_remove_if_ours(profile_dir, reg) }
+            return true
+        }
+        std.sys.Sleep.sleep(50_000_000)
+    }
+    false
+}

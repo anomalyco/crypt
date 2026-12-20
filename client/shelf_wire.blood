@@ -1,0 +1,107 @@
+/// The Files command and the page the service sends back. A file is known by its message
+/// and part, so it has one place in the listing even when two pages overlap.
+namespace crypt
+
+/// The filter as the service takes it, with one space between words. A long filter ends
+/// at a whole word when one fits.
+pub fn shelf_query(text: str) -> str {
+    let words = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let start = letter.skip_fws(text, i, text.len())
+        if start == text.len() { break }
+        i = start
+        while i < text.len() && !letter.is_fws(text.byte(i)) { i += 1 }
+        if words != "" { words.push(" ") }
+        words.push(text[start..i])
+        if words.len() > SHELF_QUERY_MAX {
+            let cut = first_words(words, SHELF_QUERY_MAX)
+            let end = letter.trim_end(cut, 0, cut.len())
+            if end < cut.len() { return cut[0..end].clone() }
+            return cut
+        }
+    }
+    words
+}
+
+/// Asks for a page of files in the active scope or one conversation. A conversation
+/// takes no filter, even if there were words in the field.
+pub fn shelf_ask(source: str, conversation: Key, text: str, after: str, limit: u64) -> str {
+    let all = conversation.none()
+    let query = if all { std.json.encode(text) } else { std.json.encode("") }
+    let scope = std.json.encode(source)
+    let key = if all { "null" } else { wire_key_json(conversation) }
+    let count = std.num.max<u64>(1, std.num.min<u64>(200, limit))
+    "{\"Files\":{\"text\":${query},\"scope\":${scope},\"conversation\":${key},\"after\":${wire_optional(after)},\"limit\":${count}}}"
+}
+
+/// Asks for a page of one sender's files in the active scope: the account their mail is in
+/// and their address, as a member of their own. They are never among the filter's words,
+/// which narrow the sender's files further.
+pub fn shelf_ask_from(source: str, sender: ShelfSender, text: str, after: str, limit: u64) -> str {
+    let query = std.json.encode(text)
+    let scope = std.json.encode(source)
+    let who = "{\"account\":${std.json.encode(sender.account)},\"address\":${std.json.encode(sender.address)}}"
+    let count = std.num.max<u64>(1, std.num.min<u64>(200, limit))
+    "{\"Files\":{\"text\":${query},\"scope\":${scope},\"conversation\":null,\"sender\":${who},\"after\":${wire_optional(after)},\"limit\":${count}}}"
+}
+
+/// Whether a page is one sender's files and nothing else, as it was asked: the service names
+/// the sender it listed for, and every file is of that account and from that address. A
+/// service that does not know the question lists every sender's files and names nobody: its
+/// page is refused whole, never shown as theirs.
+pub fn shelf_only(sender: ShelfSender, data: std.json.Value, files: Vec<ShelfFile>) -> bool {
+    let named = field(data, "sender")
+    if word(named, "account") != sender.account || word(named, "address") != sender.address { return false }
+    for f in files {
+        if f.key.account != sender.account || f.address != sender.address { return false }
+    }
+    true
+}
+
+/// Whether this part of this message is listed already. Names alone can be alike.
+fn shelf_has_part(files: Vec<ShelfFile>, key: Key, message: str, part: str) -> bool {
+    for f in files {
+        if f.key.same(key) && f.message == message && f.part == part { return true }
+    }
+    false
+}
+
+/// Reads a `FilePage` no longer than the page asked for. A file without the keys to
+/// open its conversation and save its contents is left out. The cursor is the service's own
+/// and is sent back as it came (a store's is an offset, an engine's a small JSON list), so
+/// one too long to be either is a page that can't be read, never a listing cut short.
+pub fn shelf_page(data: std.json.Value, limit: u64) -> Option<ShelfPage> {
+    if !(data is .Object { .. }) { return .None }
+    let entries = field(data, "files")
+    if !(entries is .List { .. }) || length(entries) > limit { return .None }
+    let next = word(data, "next")
+    if next.len() > SHELF_CURSOR_MAX { return .None }
+    let files: Vec<ShelfFile> = []
+    for i in 0..length(entries) {
+        let entry = wire_at(entries, i)
+        let key = wire_key(field(entry, "key"))
+        if key.none() || key.account == "" { continue }
+        let message = word(entry, "message")
+        let part = word(entry, "part")
+        if message == "" || part == "" || shelf_has_part(files, key, message, part) { continue }
+        files.push(ShelfFile {
+            key, message, part, name: word(entry, "name"), mime: word(entry, "mime"),
+            size: wire_num(entry, "size"), cached: wire_flag(entry, "cached"), date_ms: wire_signed(entry, "date_ms"),
+            from: word(entry, "from"), address: word(entry, "address"),
+            from_me: wire_flag(entry, "from_me"), subject: word(entry, "subject")
+        })
+    }
+    .Some(ShelfPage { files, next, total: wire_num(data, "total"), capped: wire_flag(data, "capped") })
+}
+
+/// Mail can arrive between pages. Keep the new files in the order they came, as many
+/// as the listing still has room for.
+pub fn shelf_fresh(listed: Vec<ShelfFile>, page: Vec<ShelfFile>, room: u64) -> Vec<ShelfFile> {
+    let fresh: Vec<ShelfFile> = []
+    for f in page {
+        if fresh.len() >= room { break }
+        if !shelf_has_part(listed, f.key, f.message, f.part) { fresh.push(f.clone()) }
+    }
+    fresh
+}

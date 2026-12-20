@@ -1,0 +1,135 @@
+/// One discarded message, for as long as Undo is offered. Keep the actual
+/// editor: the last typed words and the caret can be newer than the save.
+/// The store owns the saved revision, attachment bytes and provider linkage.
+namespace crypt
+
+const DISCARD_NOTICE_MS: u64 = 5000
+
+pub struct DiscardHold {
+    ticket: u64 = 0
+    at_ms: u64 = 0
+    editor: Draft = Draft {}
+    removed: bool = false
+    restoring: bool = false
+    from_list: bool = false
+}
+
+fn discard_clear(mut s: Shell) {
+    if s.notice.does == NoticeDo.UndoDiscard { s.notice.on = false }
+    if s.discard.restoring && !s.discard.from_list { s.draft.busy = false }
+    s.discard = DiscardHold {}
+}
+
+fn discard_expire(mut s: Shell) {
+    if s.discard.ticket == 0 || s.discard.restoring { return }
+    let now = s.clock.now_ms
+    if now < s.discard.at_ms || now - s.discard.at_ms >= DISCARD_NOTICE_MS { discard_clear(mut s) }
+}
+
+fn red_discard(mut s: Shell) {
+    if !s.draft.open || s.draft.locked() || s.draft.filing { return }
+    s.draft.open = false
+    s.draft.close_after_save = false
+    s.draft.send_after_save = false
+    s.draft.done_after_send = false
+    s.draft.follow_ms = 0
+    s.out.later_ms = 0
+    if s.draft.id == s.draft.last_id { s.draft.last_id = "" }
+    s.discard = DiscardHold { ticket: s.next_ticket, at_ms: s.clock.now_ms }
+    s.next_ticket += 1
+    // A Begin or Save already on the wire owns the editor until its answer.
+    // Undo before that answer simply puts the page back.
+    if s.draft.busy || s.draft.saving { s.draft.discarded = true }
+    else { wire_discard_now(mut s) }
+    red_blur(mut s)
+    s.say("Draft discarded", .Quiet, "Undo", .UndoDiscard, DISCARD_NOTICE_MS)
+    red_begin_next(mut s)
+}
+
+fn wire_discard_now(mut s: Shell) {
+    let id = s.draft.id.clone()
+    let revision = s.draft.revision
+    let last_id = if s.draft.last_id == id { "" } else { s.draft.last_id.clone() }
+    let quiet = s.discard.ticket == 0
+    if !quiet {
+        s.draft.discarded = false
+        s.draft.uploading = false
+        s.draft.open = false
+        std.mem.swap(mut s.discard.editor, mut s.draft)
+    }
+    s.draft = Draft { last_id }
+    if id != "" { request(mut s, .DiscardDraft { id, revision, quiet }) }
+}
+
+fn discard_focus(mut s: Shell) {
+    s.draft.open = true
+    s.draft.discarded = false
+    s.blur_next = false
+    s.focus_next = if s.draft.mode == Mode.New && s.draft.to.value == "" { fid_to() } else { fid_body() }
+    discard_clear(mut s)
+}
+
+fn discard_request(mut s: Shell) {
+    let id = s.discard.editor.id.clone()
+    let revision = s.discard.editor.revision
+    request(mut s, .UndoDiscard { id, revision })
+}
+
+fn discard_undo(mut s: Shell) {
+    discard_expire(mut s)
+    if s.discard.ticket == 0 || s.discard.restoring { return }
+    if s.draft.discarded {
+        discard_focus(mut s)
+        return
+    }
+    if s.discard.from_list {
+        s.discard.restoring = true
+        if s.notice.does == NoticeDo.UndoDiscard { s.notice.on = false }
+        if s.discard.removed { discard_request(mut s) }
+        return
+    }
+    if s.draft.open || red_composer_busy(s) || s.setup.open {
+        s.say("Close this message first.", .Quiet, "", .Nothing, 3000)
+        return
+    }
+    if s.discard.editor.id == "" {
+        // No mailbox began this draft. Its words exist only here.
+        std.mem.swap(mut s.draft, mut s.discard.editor)
+        discard_focus(mut s)
+        return
+    }
+    // Reserve the composer. Only a confirmed removal can be reversed, even
+    // if Undo was pressed before the service got to the discard.
+    s.draft.busy = true
+    s.discard.restoring = true
+    if s.notice.does == NoticeDo.UndoDiscard { s.notice.on = false }
+    if s.discard.removed { discard_request(mut s) }
+}
+
+fn discard_matches(s: Shell, id: str, revision: i64) -> bool {
+    s.discard.ticket != 0 && s.discard.editor.id == id && s.discard.editor.revision == revision
+}
+
+fn discard_restored(mut s: Shell, id: str, revision: i64, d: std.json.Value) -> bool {
+    if !s.discard.restoring || !discard_matches(s, id, revision) || word(d, "id") != id ||
+        word(d, "account") != s.discard.editor.account || wire_signed(d, "revision") != revision + 1 { return false }
+    if s.discard.from_list {
+        s.draft.last_id = id.clone()
+        discard_clear(mut s)
+        if s.palette.open && s.palette.mode == PaletteMode.Drafts {
+            request(mut s, .DraftRows { account: s.palette.draft_account.clone() })
+        } else {
+            s.say("Draft restored", .Quiet, "Reopen", .Reopen, 5000)
+        }
+        return true
+    }
+    std.mem.swap(mut s.draft, mut s.discard.editor)
+    s.draft.revision = wire_signed(d, "revision")
+    s.draft.files = wire_files(field(d, "attachments"))
+    s.draft.other_version = word(d, "other_version")
+    s.draft.status = if s.draft.dirty { "" } else { wire_status(field(d, "server")) }
+    s.draft.fresh = false
+    s.draft.fault = ""
+    discard_focus(mut s)
+    true
+}

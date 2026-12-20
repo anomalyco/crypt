@@ -1,0 +1,137 @@
+/// Hold the chosen send, including its scheduled time, until the person
+/// answers the missing-file question. Check again after a save, since
+/// the text may have changed while the worker was writing the draft.
+namespace crypt
+
+/// What the question's rows and keys ask (`Act.Unattached`).
+@derive(Copy, Eq)
+pub enum UnattachedGo {
+    /// Put the question away and choose a file to attach. Nothing is sent.
+    Attach
+    /// Send it as it is: the send the question holds goes on. `ticket` names the asking it
+    /// answers (`Unattached.ticket`); nothing is sent on any other.
+    Anyway { ticket: u64 }
+}
+
+/// The reminder's part of a draft (`Draft.unattached`). A draft begun, opened again or taken
+/// back from the outbox starts with none of it.
+pub struct Unattached {
+    /// The send the question holds while it is up: the very `Act` the person chose
+    /// (`Act.DraftSend`, or a Send later with its time). `ticket` numbers that asking; 0 when
+    /// no question is up.
+    held: Act = Act.Noop
+    ticket: u64 = 0
+    /// The person's own words, as a stamp (`ua_stamp`), when they chose to send them with no
+    /// file; 0 when they have not. Any other words are asked about again.
+    passed: u64 = 0
+}
+
+/// Whether the draft has a file, or one on its way to it (a forward's own files count).
+fn ua_has_files(d: Draft) -> bool {
+    d.files.len() > 0 || d.pending_files.len() > 0 || d.filing || d.pending_original is .Some(_)
+}
+
+/// The person's own words in the open draft: never its signature or quoted mail
+/// (unattached_words.blood). The quoted message under the page is not in the body at all.
+fn ua_own(s: Shell) -> str {
+    unattached_authored(s.draft.body.doc.text, s.draft.signature)
+}
+
+/// A stamp of the person's own words: the same words give the same stamp, and it is never 0.
+fn ua_stamp(own: str) -> u64 {
+    let h = std.hash.mix64(own.hash() ^ own.len())
+    if h == 0 { 1 } else { h }
+}
+
+fn ua_forget(mut s: Shell) {
+    s.draft.unattached.held = Act.Noop
+    s.draft.unattached.ticket = 0
+}
+
+/// Puts the question up, holding the send that was chosen. That send is the only one in
+/// question: one chosen earlier and still waiting for a save is let go, as a new press lets
+/// it go, so no other send arrives under the question.
+fn ua_ask(mut s: Shell, move act: Act) {
+    s.draft.send_after_save = false
+    s.out.later_ms = 0
+    s.draft.unattached.held = move act
+    s.draft.unattached.ticket = s.next_ticket
+    s.next_ticket += 1
+    red_palette(mut s, PaletteMode.Unattached)
+}
+
+/// Whether the send `act` of the open draft may go on now. False when the question was put up
+/// instead: the caller stops there, having sent nothing, and `act` is what the question holds.
+/// A draft with a file goes on, and so do words that speak of none and words the person
+/// already chose to send as they are. Call it once a send is otherwise ready to go, with the
+/// `Act` that would ask for the same send again.
+pub fn unattached_gate(mut s: Shell, move act: Act) -> bool {
+    if !s.draft.open { return true }
+    if ua_has_files(s.draft) {
+        // A file is there: what was chosen without one answers nothing anymore.
+        s.draft.unattached.passed = 0
+        return true
+    }
+    let own = ua_own(s)
+    if !unattached_mentions(own) { return true }
+    if s.draft.unattached.passed == ua_stamp(own) { return true }
+    ua_ask(mut s, move act)
+    false
+}
+
+/// Whether the question is on screen for the message being written.
+pub fn unattached_up(s: Shell) -> bool {
+    s.palette.open && s.palette.mode == PaletteMode.Unattached && s.draft.open && s.draft.unattached.ticket != 0
+}
+
+/// The time of the Send later the question holds (UTC milliseconds); 0 when it holds a send
+/// for now.
+pub fn unattached_later(s: Shell) -> i64 {
+    if s.draft.unattached.held is .Out { act } {
+        if act is .LaterAt { at_ms } { return at_ms }
+    }
+    0
+}
+
+/// Before every `Act` (`reduce`): a question put away by Escape, a press outside it or its
+/// last row holds nothing anymore. Only its own "send anyway" spends what it held.
+pub fn unattached_before(mut s: Shell, act: Act) {
+    if s.draft.unattached.ticket == 0 { return }
+    if act is .PaletteClose || act is .Back { ua_forget(mut s) }
+}
+
+/// "Attach a file…": the question goes, nothing is sent, and the file chooser opens as the
+/// page's own paperclip opens it.
+fn ua_attach(mut s: Shell) {
+    if s.draft.unattached.ticket == 0 || s.palette.mode != PaletteMode.Unattached { return }
+    ua_forget(mut s)
+    if s.palette.open { red_palette_close(mut s) }
+    if can_attach(s) { s.file = .Choose }
+}
+
+/// "Send anyway": the send the question held goes on, for the person's own words as they
+/// stand now. Nothing happens unless `ticket` is this draft's own latest asking, and nothing
+/// is sent from a draft that is put away, on its way out or taking a file just then. The send
+/// itself checks the recipients, the account and the revision again, as on every press.
+fn ua_anyway(mut s: Shell, ticket: u64) -> ui.Cmd<Act> {
+    if ticket == 0 || s.draft.unattached.ticket != ticket || s.palette.mode != PaletteMode.Unattached {
+        return ui.Cmd<Act>.None
+    }
+    let msg = s.draft.unattached.held.clone()
+    ua_forget(mut s)
+    if s.palette.open { red_palette_close(mut s) }
+    if !s.draft.open || s.draft.locked() || s.draft.filing { return ui.Cmd<Act>.None }
+    // What was chosen is these words, with no file: other words are asked about again.
+    let own = ua_own(s)
+    s.draft.unattached.passed = ua_stamp(own)
+    ui.Cmd<Act>.One { effect: ui.Effect<Act>.Send { msg } }
+}
+
+/// Every `UnattachedGo` (`reduce`).
+pub fn unattached_reduce(mut s: Shell, go: UnattachedGo) -> ui.Cmd<Act> {
+    match go {
+        .Attach => ua_attach(mut s)
+        .Anyway { ticket } => return ua_anyway(mut s, ticket)
+    }
+    ui.Cmd<Act>.None
+}

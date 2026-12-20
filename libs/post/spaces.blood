@@ -1,0 +1,82 @@
+/// A space names a group of inboxes on one device (the Rust service's `InboxSpace`). Its
+/// list id carries the group, `@space:{"name":"Work","accounts":["a","b"]}`, so the store
+/// needs no copy of the device's settings and is never told a space was made or removed.
+///
+/// As a `Scope` a space is the unified inbox narrowed to its members: role "inbox", no
+/// account of its own, and a predicate over the members' inbox mailboxes (`Scope.on`,
+/// core.blood). The membership is read from `Scope.id` every time, never kept beside it, so
+/// a `Scope` copied field by field is still the same space. It is never read as more than
+/// it says: an id that is not exactly a group is Invalid (`scope_of`), one that cannot be
+/// read matches no account (`space_members`), an account that is not a member is neither
+/// listed, counted, searched nor acted on (`Scope.covers`), and a member the store does
+/// not have simply has no mail. A space is no mailbox: nothing is filed to it (`ch_check_dest`
+/// knows only real mailboxes), and no provider is asked about one (`server_scope`).
+namespace post
+
+/// What comes before the group's JSON in a space id.
+pub const SPACE_SCOPE: str = "@space:"
+
+/// Whether `id` names a space, even one whose group cannot be read.
+pub fn space_scope(id: str) -> bool {
+    id.starts_with(SPACE_SCOPE)
+}
+
+/// A space's name as written and its account ids, each once in first-seen order.
+pub struct SpaceGroup {
+    name: str
+    accounts: Vec<str>
+}
+
+/// Reads `@space:{"name":"Work","accounts":["a","b"]}`. Invalid for a blank name, an
+/// empty group, an empty account id or anything but those two members.
+pub fn space_read(id: str) -> SpaceGroup fails { Fault } {
+    if !space_scope(id) || id.len() > 65536 { fail invalid() }
+    let json: str = id[SPACE_SCOPE.len()..id.len()]
+    let v: std.json.Value = std.json.decode_value_bytes(json, 4) ?? std.json.Value.Null
+    match v {
+        .Object { keys, values } => {
+            if keys.len() != 2 || values.len() != 2 { fail invalid() }
+        },
+        _ => fail invalid(),
+    }
+    let name: str = want_text(v, "name")?
+    if name.trim().len() == 0 { fail invalid() }
+    let items: std.json.Value = field(v, "accounts")
+    let count: u64 = list_len(items)
+    if count == 0 || count > 256 { fail invalid() }
+    let accounts: Vec<str> = []
+    for i in 0..count {
+        let account: str = as_text(list_at(items, i))?
+        if account.len() == 0 { fail invalid() }
+        if !accounts.contains(account) { accounts.push(account) }
+    }
+    SpaceGroup { name, accounts }
+}
+
+/// The accounts whose inboxes the space shows. An unreadable id matches none.
+pub fn space_members(id: str) -> Vec<str> {
+    try {
+        let group: SpaceGroup = space_read(id)?
+        let SpaceGroup { name, accounts } = move group
+        let _ = name
+        accounts
+    } catch {
+        Fault { .. } => [],
+    }
+}
+
+/// The space's account ids as the JSON array bound for `json_each`.
+pub fn space_members_json(id: str) -> str {
+    texts_json(space_members(id))
+}
+
+/// Whether this scope is a group of inboxes.
+pub fn Scope.spaced(s: Scope) -> bool {
+    space_scope(s.id)
+}
+
+/// Whether the scope shows mail of `account`.
+pub fn Scope.covers(s: Scope, account: str) -> bool {
+    if s.spaced() { return space_members(s.id).contains(account) }
+    s.unified() || s.account == account
+}

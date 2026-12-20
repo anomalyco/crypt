@@ -1,0 +1,360 @@
+/// Cleanup's Mark done: every conversation of one listed sender in their account's inbox,
+/// marked done together (the Rust app's mail/clean.rs `clean_done`, its E key). The screening
+/// menu lists Cleanup's senders and shows a sender's own page (screening.blood); that page
+/// asks here, a question says who, how many conversations and where, and only that
+/// question's second row marks anything done.
+///
+/// It is for the mailbox this process keeps itself (`Shell.answers.local`) and for nothing
+/// else: no row offers it and no step runs it for a service's mailbox. It acts on one thing
+/// only: the sender whose page is open, in the account the service listed them in, with the
+/// conversations the service's own list named for them. Never the rows on screen, a search,
+/// or a part of their mail: a sender whose conversations were not all kept (more than
+/// `CLEANUP_KEYS_MAX`, or a list that was not well made) is not marked done at all.
+///
+/// The question is bound to what it read out. Cleanup's list is read after the directory
+/// (`cleanup_before`), so the revision known when the list answers is no later than the one
+/// the list was read at. The command names that revision, and the service takes it only
+/// while the mailbox has not changed since (`Stale` otherwise): not since the list either.
+/// A list read again under the question makes the question again, and its answer is taken
+/// only for the same conversations, at the same revision, in the same scope as it read out.
+/// Anything else puts the question back, its cursor on the row that changes nothing. And it
+/// is taken only from the question on screen: the menu stays up while the row that asks and
+/// the answer run (`cleanup_keeps`), so a menu put away takes the question with it.
+///
+/// The change itself is the picks' own bulk Done (triage_acts.blood `triage_run`): one
+/// SubmitMailKeys Archive, shown at once by `batch_apply`, kept in `Shell.undo` under a
+/// ticket, said with the same notice and taken back by the same Z and the same Undo. Nothing
+/// else is asked: no choice is kept for the sender, nothing is unsubscribed, deleted, muted
+/// or blocked, and a mail server hears of it only as it hears of any Done.
+///
+/// cleanup_menu.blood makes the rows, the words and the banner; cleanup_rows.blood reads the
+/// list's conversations and has the pure checks.
+namespace crypt
+
+/// One sender's conversations marked done at once at most, and the conversations kept across
+/// one list of senders. A sender past either is never marked done in part.
+pub const CLEANUP_KEYS_MAX: u64 = 5000
+pub const CLEANUP_IDS_MAX: u64 = 50000
+
+/// One listed sender's conversations, as the service's list named them.
+@derive(Clone)
+pub struct CleanGroup {
+    account: str = ""
+    /// Their address as the service keys it (`ScreenSender.sender`).
+    sender: str = ""
+    /// Every conversation's id, in the list's order, each once.
+    ids: Vec<str> = []
+    /// Newest eligible mailto unsubscribe offer for this sender, when present.
+    unsub_msg: str = ""
+    unsub_thread: str = ""
+    unsub_to: str = ""
+}
+
+/// Where a sender's mail is marked done: the space on screen when it has their account, else
+/// their account's own inbox.
+@derive(Clone)
+pub struct CleanScope {
+    /// The scope the command names; "" when there is none to act in.
+    id: str = ""
+    /// Their account by name, where the directory has several.
+    label: str = ""
+    /// The space on screen by name; "" outside a space.
+    space: str = ""
+}
+
+/// The question on screen: who it is about, and once `ready` exactly what was read out, which
+/// is all its answer may do.
+@derive(Clone)
+pub struct CleanAsked {
+    account: str = ""
+    sender: str = ""
+    name: str = ""
+    /// There is something to ask: the fields below say what. Otherwise `why` says why not,
+    /// or is "" while Cleanup's list is being read again.
+    ready: bool = false
+    why: str = ""
+    /// How many conversations, and the mailbox revision that was read at.
+    count: u64 = 0
+    rev: u64 = 0
+    scope: CleanScope = CleanScope {}
+    /// The conversations themselves: the command names these and no others.
+    ids: Vec<str> = []
+    /// Whether the question also queues an unsubscribe email alongside marking done.
+    unsubscribe: bool = false
+    unsub_msg: str = ""
+    unsub_thread: str = ""
+    unsub_to: str = ""
+}
+
+/// Cleanup's own state (`Screening.clean`).
+pub struct Cleanup {
+    /// The mailbox revision known when Cleanup's list last answered. None: not known for it,
+    /// so nothing is marked done from it.
+    rev: Option<u64> = .None
+    /// The service said a change since the list was asked for: the revision on hand may be
+    /// newer than the list, so it is not taken for the list's.
+    moved: bool = false
+    /// The listed senders whose conversations were all kept.
+    groups: Vec<CleanGroup> = []
+    asked: CleanAsked = CleanAsked {}
+}
+
+pub const CLEANUP_CHECKING: str = "Checking their mail…"
+pub const CLEANUP_UNCHECKED: str = "Couldn't check their mail. Try again."
+pub const CLEANUP_TOO_MANY: str = "Too many conversations to mark done at once. Show their mail instead."
+pub const CLEANUP_UNKEPT: str = "Their mail can't be marked done from here. Show their mail instead."
+pub const CLEANUP_OUTSIDE: str = "Their account isn't part of this space."
+pub const CLEANUP_NO_INBOX: str = "Their account has no inbox here."
+/// Said when the question's answer is not taken. The notice is one line: 48 bytes at most.
+pub const CLEANUP_MOVED: str = "Nothing was marked done. Check the count again."
+
+/// Whether Cleanup may mark mail done at all: only in the mailbox this process keeps itself.
+pub fn cleanup_offered(s: Shell) -> bool { s.answers.local }
+
+/// The question before a sender's mail is marked done is the page on screen: its field takes
+/// no words (reduce.blood `red_palette_edit`) and its rows stand under what they are about
+/// (palette.blood `pal_rows`).
+pub fn cleanup_asking(s: Shell) -> bool { screening_live(s) && s.screening.page == ScreenPage.Sure }
+
+/// Whether running `act` from the menu leaves the menu up (reduce.blood `red_run`): the row
+/// that asks and the question's answer do, so the question is asked from the sender's page
+/// while it is on screen and answered only while the question itself is.
+pub fn cleanup_keeps(s: Shell, act: Act) -> bool {
+    if !screening_live(s) { return false }
+    if act is .ScreenDo { step } { return step is .Ask { .. } || step is .Done { .. } }
+    false
+}
+
+/// Before Cleanup's list is read (screening.blood `screening_read`): the directory, whose
+/// answer is the mailbox's revision as it stands. One request goes at a time, so the list is
+/// read after it.
+pub fn cleanup_before(mut s: Shell) {
+    if !cleanup_offered(s) { return }
+    s.screening.clean.moved = false
+    request(mut s, .Directory)
+}
+
+/// The service said the mailbox changed (screening.blood `screening_changed`): the revision
+/// on hand is no longer known to be that of the list on hand, nor of one on its way. The
+/// mailbox this process keeps says no such thing; a list is never bound to a revision that
+/// could be newer than it all the same.
+pub fn cleanup_changed(mut s: Shell) {
+    s.screening.clean.moved = true
+    s.screening.clean.rev = .None
+}
+
+/// Whether the list on hand is the mailbox as the client knows it now: read at this revision,
+/// not being read again, and nothing read since has failed.
+fn cleanup_fresh(s: Shell) -> bool {
+    if s.screening.asking || s.screening.fault != "" || s.dir.fault != "" { return false }
+    if s.screening.clean.rev is .Some(rev) { return rev == s.net.revision }
+    false
+}
+
+/// Where `account`'s mail would be marked done. In a space only the space itself, and only
+/// when it has the account: a space's actions keep to its members. Anywhere else the
+/// account's own inbox, as the directory lists it. A search on screen changes neither.
+pub fn cleanup_scope(s: Shell, account: str) -> CleanScope {
+    let inbox = cleanup_inbox(s.dir.places, account)
+    if inbox == "" { return CleanScope {} }
+    let label = screening_place(s, account)
+    if spaces_scope(s.list.scope) {
+        let .Some(name) = cleanup_space(s.prefs.spaces, s.list.scope, account) else { return CleanScope {} }
+        return CleanScope { id: s.list.scope.clone(), label, space: first_words(name, 28) }
+    }
+    CleanScope { id: inbox, label }
+}
+
+/// Why a listed sender's mail can't be marked done here; "" when it can: an account whose
+/// mail can't be marked done, no scope to act in, or conversations that were not all kept.
+fn cleanup_problem(s: Shell, account: str, sender: str, count: u64) -> str {
+    let refusal = edit_refusal(s, account, .Archive)
+    if refusal != "" { return refusal }
+    if cleanup_scope(s, account).id == "" {
+        if spaces_scope(s.list.scope) { return CLEANUP_OUTSIDE }
+        return CLEANUP_NO_INBOX
+    }
+    if cleanup_find(s.screening.clean.groups, account, sender) is .None {
+        if count > CLEANUP_KEYS_MAX { return CLEANUP_TOO_MANY }
+        return CLEANUP_UNKEPT
+    }
+    ""
+}
+
+/// A question with nothing to ask, and why.
+fn cleanup_cant(account: str, sender: str, name: str, why: str) -> CleanAsked {
+    CleanAsked { account: account.clone(), sender: sender.clone(), name: name.clone(), why: why.clone() }
+}
+
+/// The question as the list on hand has it: the sender as they wait there, every one of their
+/// conversations, where, and the revision the list was read at. The count read out is the
+/// number of conversations the command will name, or there is nothing to ask.
+fn cleanup_question(s: Shell, account: str, sender: str, name: str, unsubscribe: bool) -> CleanAsked {
+    if !cleanup_offered(s) || s.screening.list != ScreenPage.Groups {
+        return cleanup_cant(account, sender, name, CLEANUP_UNKEPT)
+    }
+    let standing = screening_standing(s, account, sender)
+    if standing == ScreenStanding.Away { return cleanup_cant(account, sender, name, SCREEN_NO_ACCOUNT) }
+    if standing != ScreenStanding.Waiting {
+        return cleanup_cant(account, sender, name, screening_gone_words(ScreenPage.Groups))
+    }
+    let .Some(at) = screening_find(s.screening.groups, account, sender) else {
+        return cleanup_cant(account, sender, name, screening_gone_words(ScreenPage.Groups))
+    }
+    let who = s.screening.groups[at].name.clone()
+    let listed = s.screening.groups[at].count
+    let .Some(rev) = s.screening.clean.rev else { return cleanup_cant(account, sender, who, CLEANUP_UNCHECKED) }
+    let problem = cleanup_problem(s, account, sender, listed)
+    if problem != "" { return cleanup_cant(account, sender, who, problem) }
+    let .Some(g) = cleanup_find(s.screening.clean.groups, account, sender) else {
+        return cleanup_cant(account, sender, who, CLEANUP_UNKEPT)
+    }
+    let ids = s.screening.clean.groups[g].ids.clone()
+    let count = ids.len()
+    if count == 0 || count != listed { return cleanup_cant(account, sender, who, CLEANUP_UNKEPT) }
+    let scope = cleanup_scope(s, account)
+    let unsub_msg = ""
+    let unsub_thread = ""
+    let unsub_to = ""
+    if unsubscribe {
+        if !s.may_send(account) { return cleanup_cant(account, sender, who, "This account can't send an unsubscribe email.") }
+        let grp = s.screening.clean.groups[g]
+        if grp.unsub_msg == "" || grp.unsub_thread == "" || grp.unsub_to == "" {
+            return cleanup_cant(account, sender, who, "No unsubscribe address is available for this sender.")
+        }
+        unsub_msg = grp.unsub_msg.clone()
+        unsub_thread = grp.unsub_thread.clone()
+        unsub_to = grp.unsub_to.clone()
+    }
+    CleanAsked { account: account.clone(), sender: sender.clone(), name: who, ready: true, count, rev, scope, ids, unsubscribe, unsub_msg, unsub_thread, unsub_to }
+}
+
+/// Puts the question for a sender on screen, its cursor on the row that changes nothing. It
+/// is made at once from a list that is the mailbox as the client knows it. Otherwise it
+/// waits while the list is read again, and `cleanup_follow` makes it when that answers. The
+/// menu is up before the list is asked for: a read for a menu put away is dropped
+/// (screening.blood `screening_retired`).
+fn cleanup_show(mut s: Shell, account: str, sender: str, name: str, unsubscribe: bool) {
+    let fresh = cleanup_fresh(s)
+    if fresh {
+        let asked = cleanup_question(s, account, sender, name, unsubscribe)
+        s.screening.clean.asked = move asked
+    } else {
+        s.screening.clean.asked = CleanAsked { account: account.clone(), sender: sender.clone(), name: name.clone(), unsubscribe }
+    }
+    screening_page(mut s, ScreenPage.Sure, 0)
+    // A read already asked for answers this question too.
+    if !fresh && !s.screening.asking { screening_read(mut s) }
+}
+
+/// Cleanup's list answered (screening.blood `screening_answer`, once its rows are kept): the
+/// conversations of its senders, and the revision known now. Nothing is kept for a service's
+/// mailbox, nor when the directory read before the list did not answer or a change was said
+/// since the list was asked for: the revision on hand is then not known to be the list's.
+pub fn cleanup_listed(mut s: Shell, list: std.json.Value) {
+    s.screening.clean.rev = .None
+    s.screening.clean.groups.clear()
+    if cleanup_offered(s) && !s.screening.clean.moved && s.dir.loaded && s.dir.fault == "" {
+        s.screening.clean.rev = .Some(s.net.revision)
+        s.screening.clean.groups = cleanup_groups(list)
+    }
+    cleanup_follow(mut s)
+}
+
+/// The list was read again under the question: the question is made again from it. One that
+/// asks the same of the same conversations stands as it was, now at the revision just read;
+/// any other comes back with the cursor on its first row, which changes nothing.
+fn cleanup_follow(mut s: Shell) {
+    if s.screening.page != ScreenPage.Sure || s.screening.clean.asked.account == "" { return }
+    let was = s.screening.clean.asked.clone()
+    let now = cleanup_question(s, was.account, was.sender, was.name, was.unsubscribe)
+    let same = was.ready && now.ready && was.unsubscribe == now.unsubscribe && was.unsub_to == now.unsub_to && now.scope.id == was.scope.id && cleanup_same_ids(now.ids, was.ids)
+    s.screening.clean.asked = move now
+    if !same {
+        s.palette.cursor = 0
+        s.palette.first = 0
+    }
+}
+
+/// "Mark done…" on a Cleanup sender's own page, while that page is on screen: the question,
+/// for that sender and no other. Nothing is marked done by it.
+pub fn cleanup_ask(mut s: Shell, account: str, sender: str, unsubscribe: bool) {
+    if !cleanup_offered(s) || !s.screening.loaded || s.screening.list != ScreenPage.Groups { return }
+    if !screening_live(s) || s.screening.page != ScreenPage.Sender { return }
+    if s.screening.target.account != account || s.screening.target.sender != sender { return }
+    let name = s.screening.target.name.clone()
+    cleanup_show(mut s, account, sender, name, unsubscribe)
+}
+
+/// The bulk Done itself, as the picks make it (triage_acts.blood `triage_run`): shown at
+/// once, kept for Z under a ticket, asked of the service at the revision the question read
+/// (a `Bulk` that names its revision is not asked again after `Stale`), and said with Undo.
+fn cleanup_run(mut s: Shell, scope: str, rev: u64, keys: Vec<Key>) {
+    let ticket = s.next_ticket
+    s.next_ticket += 1
+    let leaving = deed_leaves(s, .Archive)
+    // Only a conversation whose row leaves the list is read on from (reply_done.blood `rd_queued`).
+    let read_on = leaving && s.reader.open && s.row_of(s.reader.key) is .Some(_) && key_in(keys, s.reader.key)
+    let batch = batch_apply(mut s, .Archive, keys)
+    // Rows that left take their picks with them; the rest of a selection stands.
+    if batch.removed.len() > 0 { picks_prune(mut s) }
+    if s.undo.len() >= 50 { let _ = s.undo.remove(0) ?? UndoItem {} }
+    s.undo.push(UndoItem { ticket, batch: .Some(move batch) })
+    request(mut s, .Bulk { deed: .Archive, scope: scope.clone(), keys: keys.clone(), ticket, snapshot: .Some(rev) })
+    let words = deed_words(s, .Archive, keys.len())
+    s.say(words, .Quiet, "Undo", .Undo, 5000)
+    // The conversation being read leaves with its row: reading goes on, as after Done.
+    if read_on {
+        if s.cursor_row() is .Some(_) { red_open(mut s) } else { red_leave(mut s) }
+    }
+}
+
+/// The question's answer: only while that question is the page on screen, and only for what
+/// it read out (`count` conversations at revision `rev`). The list on hand must still be the
+/// mailbox as the client knows it, and the question made from it now must be the one that
+/// was read out; then the menu is put away and the sender's conversations are marked done as
+/// one action. Otherwise nothing is asked of the service, and the question comes back as it
+/// is now.
+pub fn cleanup_done(mut s: Shell, account: str, sender: str, count: u64, rev: u64, unsubscribe: bool) {
+    if !cleanup_offered(s) || !s.screening.loaded || s.screening.list != ScreenPage.Groups { return }
+    // A menu put away, by Escape or a press elsewhere, took the question with it.
+    if !cleanup_asking(s) { return }
+    let asked = s.screening.clean.asked.clone()
+    if !asked.ready || asked.account != account || asked.sender != sender || asked.count != count || asked.rev != rev || asked.unsubscribe != unsubscribe {
+        // Not the question on screen: it stands as it is, and nothing is asked.
+        screening_page(mut s, ScreenPage.Sure, 0)
+        return
+    }
+    if !cleanup_fresh(s) {
+        // The list is being read again, or the mailbox moved on since it was: it is read first.
+        s.say(CLEANUP_MOVED, .Quiet, "", .Nothing, 4000)
+        cleanup_show(mut s, account, sender, asked.name, unsubscribe)
+        return
+    }
+    let now = cleanup_question(s, account, sender, asked.name, unsubscribe)
+    let keys = cleanup_keys(account, asked.ids)
+    let same = now.ready && now.count == asked.count && now.rev == asked.rev && keys.len() == asked.count
+        && now.unsubscribe == asked.unsubscribe && now.unsub_to == asked.unsub_to
+        && now.scope.id == asked.scope.id && cleanup_same_ids(now.ids, asked.ids)
+    if !same {
+        s.screening.clean.asked = move now
+        s.say(CLEANUP_MOVED, .Quiet, "", .Nothing, 4000)
+        screening_page(mut s, ScreenPage.Sure, 0)
+        return
+    }
+    // The question is answered once: a second press finds no question to answer, and the list
+    // on hand is spent, since this changes the mailbox it was read from.
+    let scope = asked.scope.id.clone()
+    let unsub_msg = asked.unsub_msg.clone()
+    let unsub_thread = asked.unsub_thread.clone()
+    let n = keys.len()
+    s.screening.clean = Cleanup {}
+    s.screening.page = ScreenPage.Groups
+    red_palette_close(mut s)
+    cleanup_run(mut s, scope, rev, keys)
+    if unsubscribe && unsub_msg != "" && unsub_thread != "" {
+        let key = Key { account: account.clone(), id: unsub_thread }
+        extra_unsub_arm(mut s, key.clone(), unsub_msg.clone(), n)
+        request(mut s, .LeaveList { key, message: unsub_msg })
+    }
+}

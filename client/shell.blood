@@ -1,0 +1,580 @@
+/// The app's public face: what the host's event loop, transport and CLI call, and the
+/// `ui.slab.App` the window steps. Every function here is a thin seam over the package's files:
+/// wire.blood (requests and answers), reduce.blood (every `Act`), feed.blood (the virtual
+/// list), pane.blood (the frame).
+///
+/// One turn of the host's loop:
+///   1. each polled event: `if !host_input(mut s, mut w, mut sh, ev) { sh.route_event(ev, mut w, mut s) }`
+///   2. each frame from the service: a reply's `result` to `deliver`, any other frame whole to
+///      `notice`; then `w.invalidate()`
+///   3. `pop_request`: send what it gives (nothing while an answer is owed)
+///   4. `if clock(mut s, now_ms) { w.invalidate() }` (every turn: it is also the caret's blink)
+///   5. `prepare(mut s, mut w, mut sh)`, then `w.step_host(s, mut sh)`, present, and
+///      `after_present(mut s, mut sh)` after every present (a capture's too)
+///   6. `pop_url(mut s)`: what it gives is a web address the person chose to open
+///
+/// The message's editor (libs/scribe) is no control of the window. This file gives it the
+/// keys and takes them back, lays it out where the page draws it, and feeds it its events
+/// before the window sees them; what it leaves (Escape, Tab, the Command chords) goes on to
+/// the bindings.
+namespace crypt
+
+impl ui.slab.App<Act> for Shell {
+    fn draw(s: Shell, mut v: ui.slab.View<Act>) { ui_draw(s, mut v) }
+    fn on(mut s: Shell, msg: Act) -> ui.Cmd<Act> { reduce(mut s, msg) }
+}
+
+/// A new app with its first requests queued: the directory, then the inbox's first page.
+pub fn start() -> Shell {
+    let s = Shell {}
+    palette_refresh(mut s)
+    request(mut s, ReqKind.Directory)
+    list_load(mut s)
+    s
+}
+
+/// The next command for the service as serialized JSON (a Rust `Command`), or `None` while one
+/// is still waiting for its answer or nothing is queued. Answers are matched in order.
+pub fn pop_request(mut s: Shell) -> Option<str> { wire_pop(mut s) }
+
+/// The answer to the request last popped: `{"ok":<Answer>}` or `{"err":<Fault>}`. When the
+/// connection is lost with an answer owed (`s.outstanding()`), deliver `{"err":"Closed"}`.
+pub fn deliver(mut s: Shell, result: str) { wire_deliver(mut s, result) }
+
+/// A frame the service sent by itself, whole (`hello`, `ready`, `notice`, `refresh_required`,
+/// `outgoing`, `draft`, `stopped`, `startup_failed`; any other is ignored).
+pub fn notice(mut s: Shell, frame: str) { wire_notice(mut s, frame) }
+
+/// The wall clock in Unix milliseconds. True when what is on screen changed and the window
+/// should be invalidated (a notice is up or ran out, a draft's quiet moment came, the minute
+/// turned, the message's caret blinked).
+pub fn clock(mut s: Shell, now_ms: u64) -> bool {
+    let changed = clock_tick(mut s, now_ms)
+    if body_blink(mut s, now_ms) { changed = true }
+    changed
+}
+
+/// The window's size in points.
+pub fn resize(mut s: Shell, width: f32, height: f32) {
+    s.vw = ui.nonneg_f32(width)
+    s.vh = ui.nonneg_f32(height)
+    let m = metrics(s)
+    let _ = feed_resize(mut s, m.list.h, row_height(s))
+}
+
+/// A web address the person chose to open, oldest first, or `None`: the host opens it in the
+/// person's browser. Only a link card's own Open puts one here, after showing where it goes
+/// and what is odd about it; it is always http or https with a host, written for the system
+/// (rich.blood `url_for_open`). Nothing in the client opens anything by itself.
+pub fn pop_url(mut s: Shell) -> Option<str> {
+    if s.urls.len() == 0 { return .None }
+    let url = s.urls.remove(0) ?? ""
+    if url.len() == 0 { return .None }
+    .Some(url)
+}
+
+/// Whether the host adds message files on Command-O (true as a new `Shell` has it). A host
+/// with no such key says so, and a mailbox with nothing in it stops offering it.
+pub fn set_import(mut s: Shell, offered: bool) { s.import_offered = offered }
+
+/// Whether the mailbox is this process's own store (false as a new `Shell` has it). Only
+/// then are a question for the mail and the brief offered, queued or sent
+/// (local_answers.blood): a client of a service never asks one.
+pub fn set_local_mail(mut s: Shell, local: bool) { s.answers.local = local }
+
+/// The settings a host may keep between runs, as one JSON object, and the way back.
+/// The saved searches are kept in the same object (find.blood), so they are the profile's too.
+pub fn prefs_json(s: Shell) -> str { find_prefs_json(prefs_encode(s.prefs), s.find.saved) }
+
+pub fn apply_prefs(mut s: Shell, json: str) {
+    prefs_decode(mut s.prefs, json)
+    s.find.saved = find_prefs_saved(json)
+    let m = metrics(s)
+    let _ = feed_resize(mut s, m.list.h, row_height(s))
+}
+
+/// Whether the control with the keys is a text field of the frame on screen.
+fn field_has_keys(w: ui.slab.Window<Act>) -> bool {
+    if w.eph.focus.is_none() { return false }
+    for f in w.slab.v.fields { if f.id == w.eph.focus && !f.read_only { return true } }
+    false
+}
+
+/// The field of the window an input method has marked text in, if any (`Shell.marking`).
+fn field_marking(w: ui.slab.Window<Act>) -> ui.Id {
+    if w.eph.preedit is .Some(p) { return p.field }
+    ui.NO_KEY
+}
+
+/// Whether the list's rows are what the pointer at `(x, y)` is over and nothing covers them:
+/// a sheet, the folders, or search's suggestion floating over the first of them
+/// (natural_view.blood).
+pub fn list_under(s: Shell, m: Metrics, x: f32, y: f32) -> bool {
+    m.list_shown && !s.covered() && !s.folders_open && m.list.contains(x, y) && !natural_under(s, m, x, y) && !dock_under(s, m, x, y)
+        && !(pane_notice_up(s) && notice_rect(s, m).contains(x, y))
+}
+
+/// Gives the keys to the control `reduce` asked for. The frame on screen may predate what
+/// `reduce` just did (a control not declared yet, a field whose text and caret it rewrote), so
+/// the current model is committed first: the keys then land on the control as it is now, and a
+/// field's caret is placed from the model's own selection.
+/// The message's editor (`fid_body()`) is not the window's to focus: the window's own controls
+/// let go and the editor takes the keys instead.
+fn settle_focus(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell, before_key: bool) needs { ui.WindowHost } {
+    // Search's tips taking the keys from search's field: its caret is kept first (search_tips.blood).
+    search_tips_keep(mut s, w)
+    if s.blur_next {
+        s.blur_next = false
+        body_blur(mut s, mut sh)
+        w.input(mut s, ui.slab.Input.Focus { id: ui.Id.none() })
+    }
+    if s.focus_next.is_none() { return }
+    let id = s.focus_next
+    s.focus_next = ui.Id.none()
+    if id == fid_body() {
+        if s.draft.open {
+            w.input(mut s, ui.slab.Input.Focus { id: ui.Id.none() })
+            body_focus(mut s, mut sh)
+        }
+        w.invalidate()
+        return
+    }
+    body_blur(mut s, mut sh)
+    w.invalidate()
+    let _ = w.step_host(s, mut sh)
+    // The command sheet starts at the floating bar. For the first frame
+    // its field can still be outside the sheet's clip and have no route.
+    // Keep the focus request until the field appears. If typing beats it,
+    // finish just this move before the first key goes through the field.
+    if id == fid_palette() && s.palette.open && w.control(id) is .None &&
+        w.motion.has_track(palette_sheet_id(), ui.slab.Prop.Shared) {
+        if !before_key {
+            s.focus_next = id
+            w.invalidate()
+            return
+        }
+        w.motion.drop(palette_sheet_id(), ui.slab.Prop.Shared)
+        w.invalidate()
+        let _ = w.step_host(s, mut sh)
+    }
+    if w.control(id) is .Some(_) { w.input(mut s, ui.slab.Input.Focus { id }) }
+    w.invalidate()
+}
+
+// The message's editor.
+
+/// Whether the message's editor is what the pointer at `(x, y)` is over and nothing covers it:
+/// a sheet, the snippets it offers, or the notice that floats over the page's foot.
+fn body_under(s: Shell, m: Metrics, x: f32, y: f32) -> bool {
+    if !s.draft.open || s.palette.open || s.prefs_open || s.link.open || s.folders_open { return false }
+    if !cmp_body_rect(s, m).contains(x, y) { return false }
+    if snippets_offer_under(s, m, x, y) { return false }
+    !(s.notice.on && notice_rect(s, m).contains(x, y))
+}
+
+/// The editor takes the keys: its caret shows and the input method follows it.
+fn body_focus(mut s: Shell, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+    s.in_body = true
+    scribe.focus(mut s.draft.body, mut sh)
+}
+
+/// The editor lets the keys go. Text an input method was still composing is kept, as a press
+/// elsewhere keeps it in any Mac field: that is a change to the draft like any other.
+fn body_blur(mut s: Shell, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+    if !s.in_body { return }
+    s.in_body = false
+    // While it has the keys the editor's own place is the input method's. When the draft it
+    // belonged to was replaced meanwhile (dropped, another begun), the editor here is a new
+    // one that holds nothing in the host: the old one's place is taken down by hand, or
+    // every letter typed after would still go to an input method with nowhere to put it.
+    let held = s.draft.body.ime.live
+    let before = s.draft.body.doc.rev
+    scribe.blur(mut s.draft.body, mut sh)
+    if !held { let _ = sh.set_ime_cursor(ui.ImeCursor.inactive()) }
+    if s.draft.body.doc.rev != before { draft_edited(mut s) }
+}
+
+/// The longest two calls of `clock` may stand apart for the caret to go on blinking between them.
+const BLINK_GAP_MS: u64 = 320
+
+/// The caret's blink while the editor has the keys, by the host's clock (the events' ticks
+/// come only while something moves, and a caret left hidden by the last of them would stay
+/// hidden). True when the caret showed or hid. It hides only while the clock is seen to run:
+/// a call long after the last, or in a window without the keys, starts the blink again with
+/// the caret on, so a host that calls seldom has a caret that never leaves.
+fn body_blink(mut s: Shell, now_ms: u64) -> bool {
+    if !s.in_body || !s.draft.open {
+        s.blink_ms = 0
+        return false
+    }
+    let steady = !s.away && s.blink_ms != 0 && now_ms >= s.blink_ms && now_ms - s.blink_ms <= BLINK_GAP_MS
+    s.blink_ms = now_ms
+    if !steady { s.draft.body.blink_ns = 0 }
+    scribe.tick(mut s.draft.body, now_ms * 1000000)
+}
+
+/// Whether the editor must let the keys go: its page is no longer what the person is on (put
+/// away, or under a sheet), or a control of the window's own has them.
+fn body_yields(s: Shell, w: ui.slab.Window<Act>) -> bool {
+    s.in_body && (!s.draft.open || s.palette.open || s.prefs_open || s.link.open || !w.eph.focus.is_none())
+}
+
+/// Where the editor stands this frame and the type it is set in: the page's own body text.
+/// Cheap when nothing changed; while the editor has the keys it also keeps the input method's
+/// place on the caret.
+fn body_layout(mut s: Shell, m: Metrics, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+    let at = cmp_body_rect(s, m)
+    scribe.set_font(mut s.draft.body, PT_BODY, ui_face(ui.FACE_REGULAR), LH_BODY)
+    scribe.set_placeholder(mut s.draft.body, "Write your message")
+    scribe.layout(mut s.draft.body, mut sh, at.x, at.y, at.w, at.h)
+}
+
+/// One event to the editor. True when the editor used it. A change to its text is a change to
+/// the draft (the autosave's clock starts again), whichever key, paste or undo made it.
+fn body_feed(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell, ev: ui.HostEvent) -> bool needs { ui.WindowHost } {
+    let before = s.draft.body.doc.rev
+    let used = scribe.input(mut s.draft.body, mut sh, ev)
+    if s.draft.body.doc.rev != before { draft_edited(mut s) }
+    if used { w.invalidate() }
+    used
+}
+
+/// A press while a message is being written. In the message it gives the editor the keys and
+/// is the editor's (a caret, a word, a paragraph, the start of a drag); anywhere else the
+/// editor lets the keys go before the window sees the press. True when it was the editor's.
+fn body_press(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell, ev: ui.HostEvent) -> bool needs { ui.WindowHost } {
+    let x = ev.a.to_f32() / 16.0
+    let y = ev.b.to_f32() / 16.0
+    if !body_under(s, metrics(s), x, y) {
+        if s.in_body {
+            body_blur(mut s, mut sh)
+            w.invalidate()
+        }
+        return false
+    }
+    advance(mut s, mut w, ev.t_ns)
+    // The person's own press outranks keys the model was about to hand elsewhere.
+    s.focus_next = ui.NO_KEY
+    s.blur_next = false
+    s.draft.file_spot = .None
+    if !s.in_body {
+        w.input(mut s, ui.slab.Input.Focus { id: ui.Id.none() })
+        body_focus(mut s, mut sh)
+    }
+    let _ = body_feed(mut s, mut w, mut sh, ev)
+    w.invalidate()
+    true
+}
+
+/// The nodes the next frame may declare, from the model alone: the frame's own and the list's
+/// window, then every unfolded message's document. The window's reserve grows ahead of them,
+/// so a long message never lands in a frame too small for it.
+fn frame_nodes(s: Shell) -> u64 {
+    let n: u64 = 1536
+    if s.reader.open {
+        for msg in s.reader.messages {
+            // An unfolded message's files may each carry the key that looks at them (reader.blood).
+            if msg.open { n += msg.nodes + 96 + 6 * msg.files.len() } else { n += 24 }
+        }
+        n += rf_nodes(s)
+    }
+    // A look at a file, Files' or the reader's, declares a text's lines (shelf_look_view.blood).
+    n += shelf_look_nodes(s)
+    // The sidebar declares a row for each place it lists (leftnav.blood).
+    n += leftnav_nodes(s)
+    // Headroom for Classic and Wide top toolbars and tab strips.
+    if s.prefs.layout != UiKind.Zen { n += 96 }
+    // A draft's attachments each declare a row and its keys (compose.blood): a hundred fit.
+    if s.draft.open { n += s.draft.files.len() * 32 }
+    n
+}
+
+/// Before each step: the viewport, the list's geometry, the keys `reduce` asked to move, and
+/// the pointer and key state the frame draws from. Invalidates the window when any changed.
+pub fn prepare(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+    let dirty = false
+    // A reply's quoted history stays put away only while the conversation bears it out
+    // (quote.blood): settled first, since it changes what a message shows.
+    if quote_sync(mut s) { dirty = true }
+    // The find's hits and marks follow the model before anything reads the frame's size from it.
+    if rf_sync(mut s) { dirty = true }
+    // Each unfolded message's fact is read from what it holds now, once (glance.blood).
+    if glance_sync(mut s) { dirty = true }
+    // The suggestions menu's rows are the ones of the place on screen (suggest.blood).
+    if suggest_sync(mut s) { dirty = true }
+    // The Feed is folded by sender exactly while the option and the place say so (feed_groups.blood).
+    if feed_groups_sync(mut s) { dirty = true }
+    if s.vw != w.slab.v.vw || s.vh != w.slab.v.vh {
+        s.vw = w.slab.v.vw
+        s.vh = w.slab.v.vh
+        dirty = true
+    }
+    let m = metrics(s)
+    if feed_resize(mut s, m.list.h, row_height(s)) { dirty = true }
+    // What the toolkit draws itself (a field's selection, the keys' ring) follows the appearance.
+    sh.core.theme = if s.prefs.dark { ui.Theme.Dark } else { ui.Theme.Light }
+    // A long conversation declares many nodes: the window's reserve grows ahead of what the
+    // model says the next frame holds, and of what the last one did.
+    let nodes = w.slab.v.decl.len()
+    let room = w.slab.shown.ghost_cap
+    let need = std.num.min<u64>(NODE_CEILING, std.num.max<u64>(nodes + nodes / 2, frame_nodes(s)))
+    if need > room && room > 0 {
+        let cap = room * 2
+        while cap < need { cap = cap * 2 }
+        w.reserve(cap)
+    }
+    // Earlier messages put above the ones read leave what is read where it stood, before
+    // anything else lays the frame out (reader_history_view.blood).
+    if rh_settle(mut s, mut w, mut sh) { dirty = true }
+    // The editor keeps the keys only while its page is what the person is on, and never beside
+    // a control of the window's own.
+    if body_yields(s, w) {
+        body_blur(mut s, mut sh)
+        dirty = true
+    }
+    // The editor stands where the page draws it before anything gives it the keys, so the
+    // input method's place is right from the first.
+    if s.draft.open { body_layout(mut s, m, mut sh) }
+    // An attachment's row the model asked for is brought into sight and may take the keys
+    // (compose.blood): before the keys are settled, so its key is on screen to take them.
+    if files_follow(mut s, mut w) { dirty = true }
+    if s.blur_next || !s.focus_next.is_none() {
+        settle_focus(mut s, mut w, mut sh, false)
+        dirty = true
+    }
+    // The find's current match, brought into sight once the frame holds it.
+    if rf_reveal(mut s, mut w, mut sh) { dirty = true }
+    // The words selected in a message follow what the message shows (reader_selection.blood).
+    if rs_sync(mut s, mut w, mut sh) { dirty = true }
+    // A text a look shows, Files' or the reader's, moved as its keys asked (shelf_look.blood).
+    if shelf_look_scroll(mut s, mut w) { dirty = true }
+    // A draft adopted in the open page's place brought a new editor: the keys stay in the message.
+    if s.in_body && s.draft.open && !s.draft.body.focused {
+        body_focus(mut s, mut sh)
+        dirty = true
+    }
+    signature_prepare(mut s, mut sh)
+    snippets_prepare(mut s, mut w, mut sh)
+    let typing = s.signature.address != "" || field_has_keys(w) || s.in_body || s.snip.in_text
+    // Refresh cached sign-in code extraction for the active reader message.
+    if code_prepare(mut s) { dirty = true }
+    // A conversation opened for a found message is scrolled to that message.
+    if s.find.reveal && find_reveal(mut s, mut w, mut sh) { dirty = true }
+    // Bring the keyboard-focused message into view.
+    if s.reader.msg_reveal && rk_reveal(mut s, mut w, mut sh) { dirty = true }
+    let focus = if s.in_body { fid_body() } else { w.eph.focus }
+    if w.eph.hover != s.hover || w.eph.press != s.press || focus != s.focus || typing != s.typing {
+        s.hover = w.eph.hover
+        s.press = w.eph.press
+        s.focus = focus
+        s.typing = typing
+        dirty = true
+    }
+    // Marked text in a field is the window's alone: `reduce` reads where it stands from here.
+    s.marking = field_marking(w)
+    if dirty { w.invalidate() }
+}
+
+/// After every present (a capture's too): the editor's place is told to the host's input
+/// method again. The window pushes its own inactive cursor in the frame one of its fields
+/// loses the keys, which would leave the editor that just took them without one.
+pub fn after_present(mut s: Shell, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+    if s.signature.address != "" { scribe.relayout(mut s.signature.editor, mut sh) }
+    snippets_present(mut s, mut sh)
+    if s.draft.open { scribe.relayout(mut s.draft.body, mut sh) }
+}
+
+/// Brings the window's clock up to an event's time, as the standard route does.
+fn advance(mut s: Shell, mut w: ui.slab.Window<Act>, t_ns: u64) {
+    if t_ns <= w.now_ns { return }
+    if w.now_ns == 0 { w.rebase_clock(t_ns) }
+    w.input(mut s, ui.slab.Input.Tick { now_ns: t_ns })
+}
+
+/// The character a key event carries: a named key or a chord's base key (`EV_KEY`), or the
+/// typed character (`EV_TEXT`); 0 for any other event.
+fn key_code(ev: ui.HostEvent) -> i32 {
+    if ev.kind == ui.EV_KEY { ev.a } else if ev.kind == ui.EV_TEXT { ev.b } else { 0 }
+}
+
+/// Space pages what is read. In a conversation it scrolls a page, and at its end goes on to
+/// the next one; in the list it moves the cursor a page. Shift-Space pages back.
+fn page(mut s: Shell, mut w: ui.slab.Window<Act>, down: bool) {
+    if !s.reader.open {
+        ui.slab.dispatch(mut w, mut s, if down { Act.PageDown } else { Act.PageUp })
+        return
+    }
+    let m = metrics(s)
+    let x = m.reader.x + m.reader.w / 2.0
+    let y = m.reader.y + m.reader.h / 2.0
+    if w.scroll_range(x, y) is .Some(range) {
+        let id = ui.Id { bits: range.key }
+        let at = w.eph.scroll_at(id, w.now_ns).x
+        if !down || at < range.most - 1.0 {
+            let step = ui.nonneg_f32(m.reader.h - 64.0)
+            if w.eph.scroll_by(id, if down { step } else { 0.0 - step }, range.most, w.now_ns) {
+                w.scroll_moved = true
+                w.invalidate()
+            }
+            return
+        }
+    }
+    if down { ui.slab.dispatch(mut w, mut s, Act.CursorDown) }
+}
+
+/// One host event, before the standard route. True when it was consumed here.
+/// - Scroll: the host's deltas are turned the natural way round; over the list they move the
+///   virtual window, over the message being written its editor, elsewhere the scroll view
+///   under the pointer.
+/// - A real pointer move hands list shortcuts to the row it reaches. It never opens mail.
+/// - While a message is being written its editor is given its events first: a press in it (it
+///   takes the keys), the drag and release that follow, the wheel over it, and every key while
+///   it has the keys. What it leaves goes on to the window and its bindings.
+/// - A key that arrives before the field just asked for has the keys waits for it: the field
+///   is given them first, so the key is typing and never a command.
+/// - Space pages what is read.
+pub fn host_input(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell, ev: ui.HostEvent) -> bool needs { ui.WindowHost } {
+    // Whether the window has the keys: the message's caret blinks only while it does.
+    if ev.kind == ui.EV_FOCUS { s.away = false } else if ev.kind == ui.EV_BLUR { s.away = true }
+    if split_input(mut s, mut w, ev) { return true }
+    if s.signature.address != "" {
+        if ev.kind == ui.EV_TICK {
+            if scribe.tick(mut s.signature.editor, ev.t_ns) { w.invalidate() }
+            return false
+        }
+        if scribe.input(mut s.signature.editor, mut sh, ev) {
+            s.signature.warning = ""
+            w.invalidate()
+            return true
+        }
+        return ev.kind == ui.EV_SCROLL
+    }
+    // A snippet's card gives its own editor its events first (snippets.blood).
+    if snip_card(s) { return snippets_input(mut s, mut w, mut sh, ev) }
+    if ev.kind == ui.EV_BLUR {
+        // The window lost the keys: the editor keeps what was being composed and ends a drag.
+        if s.draft.open { let _ = body_feed(mut s, mut w, mut sh, ev) }
+        // A drag over a message's words ends where it is (reader_selection.blood).
+        rs_blur(mut s)
+        return false
+    }
+    if ev.kind == ui.EV_SCROLL {
+        advance(mut s, mut w, ev.t_ns)
+        let x = w.eph.pointer_x
+        let y = w.eph.pointer_y
+        let dy = 0.0 - ev.b.to_f32() / 16.0
+        let m = metrics(s)
+        // The pointer as this file last saw it: the editor keeps the moves that drag its selection.
+        if body_under(s, m, s.pointer_x, s.pointer_y) {
+            // The page behind the message doesn't scroll: the wheel is the editor's to its ends.
+            let _ = body_feed(mut s, mut w, mut sh, ev)
+            return true
+        }
+        if shelf_under(s, m, x, y) {
+            if shelf_wheel(mut s, dy) { w.invalidate() }
+            return true
+        }
+        if list_under(s, m, x, y) {
+            if feed_scroll(mut s, dy) {
+                if feed_wants_more(s) { ui.slab.dispatch(mut w, mut s, Act.LoadMore) }
+                w.invalidate()
+            }
+            return true
+        }
+        w.input(mut s, ui.slab.Input.Wheel { x, y, dy, dx: 0.0 - ev.a.to_f32() / 16.0 })
+        return true
+    }
+    if ev.kind == ui.EV_DOWN {
+        if s.draft.open { return body_press(mut s, mut w, mut sh, ev) }
+        // A press on a message's words begins a selection there, and one anywhere else lets the
+        // selection go (reader_selection.blood). The press is the window's as ever.
+        rs_press(mut s, mut w, mut sh, ev)
+        if pick_press(mut s, mut w, ev) { return true }
+        return false
+    }
+    if ev.kind == ui.EV_UP {
+        // The end of a drag that began in the editor is the editor's; any other release is the window's.
+        if s.draft.open { return body_feed(mut s, mut w, mut sh, ev) }
+        // The release that ends a drag over a message's words is the selection's: nothing under
+        // the pointer is pressed by it (reader_selection.blood).
+        return rs_lift(mut s)
+    }
+    if ev.kind == ui.EV_MOVE {
+        let x = ev.a.to_f32() / 16.0
+        let y = ev.b.to_f32() / 16.0
+        let moved = x != s.pointer_x || y != s.pointer_y
+        s.pointer_x = x
+        s.pointer_y = y
+        // The editor sees every move (it is how it knows the wheel is over it) and keeps the
+        // ones that drag its selection.
+        if s.draft.open && body_feed(mut s, mut w, mut sh, ev) { return true }
+        // A held press on a message's words drags its selection (reader_selection.blood).
+        if rs_drag(mut s, mut w, sh, ev) { return true }
+        if moved {
+            let m = metrics(s)
+            let was = s.feed.pointed
+            s.feed.pointed = false
+            if !split_hover(s, m) && list_under(s, m, x, y) {
+                let pinned = feed_at(s).sticky is .Some(_) && y - m.list.y < HEADING_H
+                if !pinned && feed_row_at(s, y - m.list.y) is .Some(i) && i < s.rows.len()
+                    && s.rows[i].kind != RowKind.Heading {
+                    // Point at the conversation for E, X and the other list keys. No controls
+                    // replace its date, and scrolling under a still pointer cannot retarget E.
+                    if feed_point(mut s, i) { w.invalidate() }
+                    s.feed.focused = false
+                    s.feed.pointed = true
+                }
+            }
+            if was != s.feed.pointed {
+                if !s.feed.pointed && s.reader.open && m.split && s.row_of(s.reader.key) is .Some(i) {
+                    // Crossing into the reading column or its toolbar returns the targets
+                    // to the open conversation, without scrolling the list.
+                    let _ = feed_point(mut s, i)
+                }
+                w.invalidate()
+            }
+        }
+        return false
+    }
+    let keys = ev.kind == ui.EV_KEY || ev.kind == ui.EV_TEXT || ev.kind == ui.EV_COMMIT || ev.kind == ui.EV_PREEDIT
+    if !keys { return false }
+    // An attachment's row asked for since the last frame takes the keys before this key is
+    // read, as a field does: the key is then that row's (compose.blood).
+    let _ = files_follow(mut s, mut w)
+    if s.blur_next || !s.focus_next.is_none() { settle_focus(mut s, mut w, mut sh, true) }
+    // A sheet opened over the page, or the page put away, since the last frame: the keys are
+    // no longer the editor's, in the same turn too.
+    if body_yields(s, w) { body_blur(mut s, mut sh) }
+    // The bindings on screen go with whoever had the keys when they were declared. A press or
+    // a command since may have moved the keys (into a field or the editor, or out of one):
+    // declare them again first, so a letter is never a command while something is being typed
+    // into, in the same turn too.
+    let typing = field_has_keys(w) || s.in_body
+    let focus = if s.in_body { fid_body() } else { w.eph.focus }
+    if focus != s.focus || typing != s.typing {
+        s.focus = focus
+        s.typing = typing
+        w.invalidate()
+        let _ = w.step_host(s, mut sh)
+    }
+    // An input method's marked text, as it stands when this key arrives: a chord that would
+    // rewrite the field under it, or take the keys from it, waits (draft_recipients.blood).
+    s.marking = field_marking(w)
+    if s.in_body {
+        // Every key is the editor's first. A draft that is on its way out, or not opened yet,
+        // takes none: nothing typed then could be kept. While the message offers snippets, Tab,
+        // the arrows and Escape are the offer's before they are the editor's.
+        if s.draft.open && !s.draft.locked() && snippets_key(mut s, mut w, ev) { return true }
+        if s.draft.open && !s.draft.locked() && body_feed(mut s, mut w, mut sh, ev) { return true }
+        return false
+    }
+    let code = key_code(ev)
+    let mods = ui.mac_mods(ev.mods)
+    let plain = !mods.cmd && !mods.ctrl && !mods.opt
+    if code == 32 && plain && !field_has_keys(w) && !s.covered() && !s.folders_open {
+        advance(mut s, mut w, ev.t_ns)
+        page(mut s, mut w, !mods.shift)
+        return true
+    }
+    false
+}

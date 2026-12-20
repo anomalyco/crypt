@@ -1,0 +1,147 @@
+/// Every sentence of the rename and delete label lane, and the rule that checks whether a
+/// typed name can be a label's. Pure words and checks over `Place` and the lane's own types.
+namespace crypt
+
+/// Fixed notices and empty-state lines of the rename and delete label menus.
+pub const LE_GONE: str = "That label isn't here anymore."
+pub const LE_NOT_HERE: str = "This account's labels can't be changed here."
+pub const LE_NO_LABELS: str = "No labels yet."
+pub const LE_NONE_HERE: str = "None of your labels can be renamed or deleted here."
+pub const LE_NO_MATCH: str = "No labels match"
+pub const LE_TYPE_NAME: str = "Type the label's new name."
+pub const LE_COUNTING: str = "Counting the conversations with this label…"
+pub const LE_RECOUNT: str = "The mailbox changed since this was counted."
+pub const LE_FAILED: str = "Couldn't change the label. Try again in a moment."
+/// Said while a label change is still on its way to the service: the next one waits for it.
+pub const LE_WORKING: str = "Crypt is still working on that label."
+
+/// The current name of label `label` in `account`, when the directory still lists it there.
+fn lo_current(places: Vec<Place>, account: str, label: str) -> Option<str> {
+    for p in places {
+        if !p.unified && p.account == account && p.id == label { return .Some(p.name.clone()) }
+    }
+    .None
+}
+
+/// Whether `p` is `label` itself or one of `account`'s nested labels that moves with it.
+fn lo_moves(p: Place, account: str, label: str, under: str) -> bool {
+    if p.unified || p.account != account { return false }
+    p.id == label || (p.role == "custom" && under.len() > 1 && p.name.starts_with(under))
+}
+
+/// Why `wanted` collides with a mailbox of `account` that stays put; "" when none has it.
+fn lo_duplicate(places: Vec<Place>, account: str, label: str, under: str, wanted: str) -> str {
+    for p in places {
+        if p.unified || p.account != account || lo_moves(p, account, label, under) { continue }
+        if p.name.eq_ignore_ascii_case(wanted) {
+            return if p.role == "custom" {
+                "There's a label called “${p.name}” already."
+            } else {
+                "“${p.name}” is already a mailbox in this account."
+            }
+        }
+    }
+    ""
+}
+
+/// Why `typed` can't be the new name of `label` in `account`; "" when it can.
+pub fn le_name_problem(places: Vec<Place>, account: str, label: str, typed: str) -> str {
+    let name = std.text.trim(typed)
+    let .Some(current) = lo_current(places, account, label) else { return LE_GONE }
+    if name.len() == 0 || name == current { return LE_TYPE_NAME }
+    if name.len() > 225 { return "Use a shorter name." }
+    if name.byte(0) == '/' || name.byte(name.len() - 1) == '/' {
+        return "A label's name can't start or end with “/”."
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32 || b == 127 { return "“${name}” can't be a label's name." }
+    }
+    let under = "${current}/"
+    let dup = lo_duplicate(places, account, label, under, name)
+    if dup != "" { return dup }
+    if current.len() > 0 {
+        for p in places {
+            if p.unified || p.account != account || p.id == label { continue }
+            if p.role != "custom" || !p.name.starts_with(under) { continue }
+            let rest = p.name[current.len()..p.name.len()].clone()
+            let moved = "${name}${rest}"
+            if moved.len() > 225 { return "Use a shorter name." }
+            let sub_dup = lo_duplicate(places, account, label, under, moved)
+            if sub_dup != "" { return sub_dup }
+        }
+    }
+    ""
+}
+
+/// What deleting a label does to the conversations carrying it, as the service counted it.
+pub fn le_question(count: LabelCount) -> str {
+    if count.conversations == 0 { return "No conversations have this label." }
+    let n = fmt_count(count.conversations)
+    if count.only_here == 0 {
+        return if count.conversations == 1 {
+            "1 conversation loses this label; none are deleted."
+        } else {
+            "${n} conversations lose this label; none are deleted."
+        }
+    }
+    if count.conversations == 1 {
+        return "1 conversation loses this label; none are deleted. It will then be only in All mail."
+    }
+    let only = fmt_count(count.only_here)
+    "${n} conversations lose this label; none are deleted. ${only} of them will then be only in All mail."
+}
+
+/// Said when a confirmed delete found the label's conversations counted differently just
+/// before it: nothing was deleted.
+pub fn le_changed_words(name: str) -> str {
+    "“${name}” changed since it was counted, so it wasn't deleted."
+}
+
+/// Why the conversations carrying a label could not be counted.
+pub fn le_count_failed(fault: LabelFault) -> str {
+    match fault {
+        .Offline => "You're offline, so its conversations couldn't be counted."
+        .Closed => "Crypt's service stopped, so its conversations couldn't be counted."
+        .Busy => "Crypt is busy. Count again in a moment."
+        .Stale | .Invalid => "That label is gone already."
+        .Unsupported => LE_NOT_HERE
+        .Exists | .ReadOnly | .Storage | .Other => "Its conversations couldn't be counted. Count again in a moment."
+    }
+}
+
+/// The notice shown when the service has renamed or deleted a label.
+pub fn le_done_words(done: LabelDone) -> str {
+    if done.deleted { "Deleted label “${done.from}”" } else { "Renamed “${done.from}” to “${done.name}”" }
+}
+
+/// The notice shown when Z has undone a label rename or delete.
+pub fn le_undone_words(done: LabelDone) -> str {
+    if done.deleted { "Label “${done.from}” is back" } else { "Renamed “${done.name}” back to “${done.from}”" }
+}
+
+/// Why the service refused or could not run one of the lane's commands.
+pub fn le_refusal_words(ask: LabelAsk, fault: LabelFault) -> str {
+    if ask is .Impact { .. } { return le_count_failed(fault) }
+    match fault {
+        .Offline => "You're offline, so the label wasn't changed."
+        // No answer is not a refusal: the change may or may not have been made.
+        .Closed => "No answer came. Check your labels."
+        .Busy => "Crypt is busy. Try again in a moment."
+        .Unsupported => LE_NOT_HERE
+        .ReadOnly => "This account is read-only."
+        .Storage => "Mail couldn't be saved on this Mac."
+        .Stale => if ask is .Undo { .. } { "That change can't be undone anymore." } else { "That label is gone already." }
+        .Invalid => if ask is .Rename { name, .. } { "“${name}” can't be a label's name." } else { LE_FAILED }
+        .Exists => {
+            if ask is .Rename { name, .. } {
+                "There's a label called “${name}” already."
+            } else if ask is .Undo { done } {
+                "There's a label called “${done.from}” already."
+            } else {
+                LE_FAILED
+            }
+        }
+        .Other => LE_FAILED
+    }
+}

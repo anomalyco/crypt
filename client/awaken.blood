@@ -1,0 +1,217 @@
+/// A profile's mailbox is opened by one copy of the app at a time: the copy that holds its
+/// lock (main.blood). A later plain launch of that profile neither opens a second window nor
+/// stops at "already open": it asks the copy that holds the profile to bring its window
+/// forward, hears from it that the window is on screen, and leaves before it opens the
+/// mailbox. A link the launch was started with (a `mailto:` or a Crypt link) goes along and is
+/// opened in that window as its own launch would have opened it: never sent, never over a draft.
+///
+/// Only plain windows take part, the one asked and the one asking alike. A window that read
+/// sign-ins (`--online`), a capture, a command-line run, an import and a service neither ask
+/// nor answer, so a launch never lands in another way of running: a profile such a copy holds
+/// is "already open" to every launch, as it was.
+///
+/// The two copies meet by the lock file itself: the device and file numbers of the descriptor
+/// each holds open name a rendezvous only this user can reach, and the system says who is on
+/// its other end (mac/awaken.m, linux/awaken.c, win/awaken.c). No process id is read from a
+/// file and nothing is signalled. A launch says it was handed on only once the open copy has
+/// answered that its window is up; anything else is "already open", as before.
+namespace crypt
+
+/// The window's title, as main.blood opens it. On X11 it also tells the window from a file
+/// panel's, which the same process owns.
+pub const WINDOW_TITLE: str = "Crypt"
+
+/// What the open copy answers a launch: its window is up, it is closing, or it won't.
+const AWAKEN_SHOWN: u64 = 1
+const AWAKEN_LEAVING: u64 = 2
+const AWAKEN_REFUSED: u64 = 3
+/// How many links wait at most for the mailbox to be uncovered, and how many launches one
+/// turn of the window's loop answers.
+const AWAKEN_HELD: u64 = 8
+/// The longest link a launch carries: a `mailto:`'s own limit (letter.mailto).
+const AWAKEN_LINK_MAX: u64 = 65536
+/// How long a launch waits for a copy that is closing to let its profile go: this many
+/// tries, this far apart.
+const AWAKEN_TURNS: u64 = 40
+const AWAKEN_PAUSE_NS: u64 = 100_000_000
+
+/// How a launch came by its profile.
+pub enum AwakenClaim {
+    /// The profile is this launch's own: it opens the mailbox.
+    Held
+    /// The copy that holds the profile brought its window forward: this launch leaves.
+    Handed
+    /// The profile is open elsewhere and was not handed on: this launch says so.
+    Busy
+}
+
+/// A profile's lock as two launches of it both know it and no other profile's launch does:
+/// the device and file numbers of the lock file each holds open.
+struct AwakenKey {
+    dev: u64 = 0
+    low: u64 = 0
+    high: u64 = 0
+}
+
+/// A launch that waits for the open copy's answer.
+struct AwakenAsk {
+    /// What the native side knows the launch by until it is answered.
+    serial: u64 = 0
+    /// The link it was started with; "" when it only wants the window.
+    link: str = ""
+    /// Whether what it sent reads as this build's own launch would have read it.
+    sound: bool = false
+}
+
+/// Whether a launch takes part: a window on a local profile that reads no sign-in.
+pub fn awaken_plain(l: Launch) -> bool {
+    l.mode is .Window && !l.online && !l.service
+}
+
+/// The desktops the native side is written for (native.blood).
+priv fn awaken_native() -> bool { std.os.macos() || std.os.linux() || std.os.windows() }
+
+priv fn awaken_key(l: Launch, lock: std.os.Fd) -> Option<AwakenKey> needs { std.sys.Fs } {
+    if !awaken_native() || !awaken_plain(l) { return .None }
+    let st = try { std.sys.Fs.stat_fd(lock)? } catch { std.sys.IoError { .. } => return .None }
+    // A file system that numbers no files gives two profiles nothing to be told apart by.
+    if st.inode == 0 && st.inode_hi == 0 { return .None }
+    .Some(AwakenKey { dev: st.dev, low: st.inode, high: st.inode_hi })
+}
+
+priv fn awaken_lock(lock: std.os.Fd) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Takes the profile behind `lock`, or hands this launch to the copy that holds it. Called
+/// before the mailbox is opened, so a launch that is handed on never touches it.
+pub fn awaken_claim(l: Launch, lock: std.os.Fd) -> AwakenClaim needs { NativeDesktop, std.sys.Fs, std.sys.Sleep } {
+    let .Some(key) = awaken_key(l, lock) else {
+        if awaken_lock(lock) { return .Held }
+        return .Busy
+    }
+    let kind: u64 = if l.mailto != "" { 1 } else if l.cite != "" { 2 } else { 0 }
+    let link = if l.mailto != "" { l.mailto.clone() } else { l.cite.clone() }
+    let waits: u64 = AWAKEN_TURNS
+    loop {
+        if awaken_lock(lock) {
+            // Listen before the mailbox is opened: a launch a moment behind this one finds
+            // the profile taken and must find someone to ask.
+            let _ = NativeDesktop.awaken_listen(key.dev, key.low, key.high)
+            return .Held
+        }
+        if waits == 0 { return .Busy }
+        waits -= 1
+        let verdict = NativeDesktop.awaken_ask(key.dev, key.low, key.high, kind, link)
+        if verdict == AWAKEN_SHOWN { return .Handed }
+        if verdict == AWAKEN_LEAVING {
+            // That copy is closing: the profile is this launch's once it lets go.
+            std.sys.Sleep.sleep(AWAKEN_PAUSE_NS)
+        } else {
+            // Not reached, or it would not. The copy that held the profile may have left
+            // meanwhile: the lock is tried once more before this launch says "already open".
+            waits = 0
+        }
+    }
+}
+
+/// The copy that held the profile is leaving. Launches still waiting are told so, and each
+/// then takes the profile itself; the rendezvous comes down before the lock is let go.
+pub fn awaken_release(l: Launch) needs { NativeDesktop } {
+    if !awaken_native() || !awaken_plain(l) { return }
+    let _ = NativeDesktop.awaken_close()
+}
+
+/// The window's loop is about to run: launches that asked while the window was opening, and
+/// every later one, wake it as the mail worker does (bridge.blood `emit_mail`).
+pub fn awaken_serve(l: Launch, host: u64) needs { NativeDesktop } {
+    if !awaken_native() || !awaken_plain(l) { return }
+    let _ = NativeDesktop.awaken_attach(host, ui.EV_TICK.to_u64())
+}
+
+/// The oldest launch not yet looked at. Its link is read as a launch's own argument is
+/// (launch.blood): by the same parsers, on the bytes as they were sent.
+priv fn awaken_next() -> Option<AwakenAsk> needs { NativeDesktop } {
+    let storage = std.buf.filled<u8>(AWAKEN_LINK_MAX, 0)
+    let taken = {
+        let target = std.buf.slice_mut<u8>(mut storage, 0, AWAKEN_LINK_MAX)
+        NativeDesktop.awaken_take(mut target)
+    }
+    if taken == 0 { return .None }
+    let serial = taken >> 32
+    let kind = (taken >> 24) & 255
+    let count = taken & 16777215
+    if count > storage.len() { return .Some(AwakenAsk { serial }) }
+    let bytes = storage.view_of()
+    let link = std.text.from_utf8_slice(bytes[0..count]) ?? ""
+    let sound = match kind {
+        0 => count == 0
+        1 => link.len() == count && paper.word_at(link, 0, "mailto:") && !(letter.mailto(link) is .None)
+        2 => link.len() == count && !(mail_link_parse(link) is .None)
+        _ => false
+    }
+    .Some(AwakenAsk { serial, link, sound })
+}
+
+/// A link a launch handed over waits until nothing covers the mailbox. Its arrival is the
+/// person's own act, as a key is: a place still being returned to gives way to it (host.blood
+/// `route`).
+priv fn awaken_keep(mut s: Shell, mut handed: Vec<str>, link: str) {
+    handed.push(link.clone())
+    s.returning = Returning {}
+    if paper.word_at(link, 0, "mailto:") {
+        // As for a link the system delivers while a draft is open (host.blood).
+        if s.draft.open { s.say("Close this draft to open the email link.", .Quiet, "", .Nothing, 5000) }
+    } else if s.covered() || s.picking() {
+        s.say(JUMP_RETURN, .Quiet, "", .Nothing, 5000)
+    }
+}
+
+/// One turn of the open window's loop: every launch that waits is answered. A launch hears
+/// that the window is up only after the system was asked to bring it forward and it is on
+/// screen; while this copy is closing, it hears that the profile will be its own. A link is
+/// kept only once its launch has heard: a launch that gave up says "already open", and its
+/// link stays its own to open. True when the window came forward or has something to say.
+pub fn awaken_turn(mut s: Shell, mut sh: ui.WindowShell, mut handed: Vec<str>, closing: bool) -> bool
+    needs { NativeDesktop, ui.WindowHost } {
+    if !awaken_native() || NativeDesktop.awaken_waiting() == 0 { return false }
+    let changed = false
+    for _i in 0..AWAKEN_HELD {
+        let .Some(ask) = awaken_next() else { break }
+        if closing {
+            let _ = NativeDesktop.awaken_answer(ask.serial, AWAKEN_LEAVING)
+            continue
+        }
+        if !ask.sound || (ask.link != "" && handed.len() >= AWAKEN_HELD) {
+            let _ = NativeDesktop.awaken_answer(ask.serial, AWAKEN_REFUSED)
+            continue
+        }
+        sh.set_visible(true)
+        if NativeDesktop.awaken_show(sh.host_handle(), WINDOW_TITLE) != 1 {
+            let _ = NativeDesktop.awaken_answer(ask.serial, AWAKEN_REFUSED)
+            continue
+        }
+        changed = true
+        if NativeDesktop.awaken_answer(ask.serial, AWAKEN_SHOWN) != 1 || ask.link == "" { continue }
+        awaken_keep(mut s, mut handed, ask.link)
+    }
+    changed
+}
+
+/// Whether the oldest link handed over can be opened now, the mailbox being uncovered. A
+/// Crypt link also waits while conversations are picked: followed then, it would only say to
+/// come back (mail_jump.blood).
+pub fn awaken_ready(s: Shell, handed: Vec<str>) -> bool {
+    handed.len() > 0 && (paper.word_at(handed[0], 0, "mailto:") || !s.picking())
+}
+
+/// Opens the oldest link handed over as this window's own launch would have (host.blood): a
+/// `mailto:` fills a new draft's fields, a Crypt link is looked up in this profile.
+pub fn awaken_open(mut s: Shell, mut handed: Vec<str>) {
+    let link = handed.remove(0) ?? ""
+    if link == "" { return }
+    if paper.word_at(link, 0, "mailto:") { compose_link(mut s, link) } else { jump_launch(mut s, link) }
+}

@@ -1,0 +1,310 @@
+/// Every key, in one place, so a letter is a command only while the mailbox has the keys.
+/// `draw_root` (pane.blood) calls `draw_keys` first, inside the root stack. A bound key is
+/// matched before a focused field sees it, so nothing here binds a letter while a field, the
+/// composer, settings, the folders, a link's card or the command menu has the keys ("Keys not
+/// acted on", docs/style.md). Space is the host's (shell.blood `host_input`): it pages what is
+/// read. While the message's editor has the keys it is given every key first (shell.blood
+/// `host_input`) and only what it leaves reaches these: Escape, Tab and the Command chords.
+///
+/// The mailbox's letter commands and their chords are the person's keymap's (keymap.blood): a
+/// preset's keys, or the ones they chose. They are declared only where the mailbox has the
+/// keys, after its fixed keys, so a key of the person's own acts nowhere a preset's would not.
+namespace crypt
+
+fn bare() -> ui.slab.Mods { ui.slab.Mods {} }
+fn chord() -> ui.slab.Mods { ui.slab.Mods { cmd: true } }
+fn shifted() -> ui.slab.Mods { ui.slab.Mods { shift: true } }
+fn option_chord() -> ui.slab.Mods { ui.slab.Mods { cmd: true, opt: true } }
+
+/// A letter command. Hosts differ on whether Shift is reported beside an already shifted
+/// character, so an upper-case letter or a symbol is bound both ways.
+fn letter(mut v: ui.slab.View<Act>, ch: u32, move msg: Act) {
+    v.key(.Char { ch }, shifted(), msg.clone())
+    v.key(.Char { ch }, bare(), move msg)
+}
+
+/// A fixed key of the mailbox: it has its pair of key and modifiers before any command's own
+/// key is declared (keymap_acts.blood `KeyBinder`), so no keymap can take it.
+fn fixed(mut b: KeyBinder, mut v: ui.slab.View<Act>, key: ui.slab.KeyIn, mods: ui.slab.Mods, move msg: Act) {
+    let _ = keymap_put(mut b, mut v, key, mods, move msg)
+}
+
+/// `letter` for a fixed key: the capital with Shift and without.
+fn fixed_letter(mut b: KeyBinder, mut v: ui.slab.View<Act>, ch: u32, move msg: Act) {
+    let _ = keymap_put(mut b, mut v, .Char { ch }, shifted(), msg.clone())
+    let _ = keymap_put(mut b, mut v, .Char { ch }, bare(), move msg)
+}
+
+pub fn draw_keys(s: Shell, mut v: ui.slab.View<Act>) {
+    if s.keys_open {
+        // The guide closes on Escape and on the keys that open it.
+        let guide = KeyBinder {}
+        fixed(mut guide, mut v, .Escape, bare(), .Shortcuts)
+        keymap_bind(s, mut guide, mut v, "shortcuts")
+        return
+    }
+    if s.signature.address != "" {
+        v.key(.Escape, bare(), .SignatureDone { keep: false })
+        v.key(.Char { ch: 's' }, chord(), .SignatureDone { keep: true })
+        return
+    }
+    // The command menu has the keys: its field types, its rows move.
+    if s.palette.open {
+        // A snippet's card stands in the menu's place with keys of its own (snippets.blood).
+        if snippets_card_keys(s, mut v) { return }
+        // The menu is recording a shortcut: every key a command could have is the recorder's,
+        // and its field has none, so nothing pressed is typed (keymap_acts.blood).
+        if keymap_recording(s) {
+            keymap_capture(s, mut v)
+            return
+        }
+        // The missing-file question keeps the message's own key for attaching (unattached_menu.blood).
+        unattached_keys(s, mut v)
+        // The text size's chords act under the menu too (text_size_view.blood).
+        text_size_keys(s, mut v)
+        v.key(.Escape, bare(), .PaletteClose)
+        v.key(.Char { ch: 'k' }, chord(), .PaletteClose)
+        // The key that lists search's tips puts them away too (search_tips.blood).
+        if s.palette.mode == PaletteMode.SearchTips {
+            v.key(.Char { ch: '/' }, chord(), .PaletteClose)
+            v.key(.Char { ch: '/' }, ui.slab.Mods { cmd: true, shift: true }, .PaletteClose)
+        }
+        // In a space's editor Return runs the row under the cursor (it ticks an inbox) and
+        // Command-Return keeps the space from any row, as its row's keycaps say (spaces.blood).
+        if spaces_editing(s) && !spaces_asking(s) { v.key(.Enter, chord(), .Space { act: SpaceAct.Save }) }
+        if s.palette.mode == PaletteMode.Drafts {
+            if rk_draft_focused(s) is .Some(di) {
+                v.key(.Backspace, chord(), .ReaderKey { act: RkAct.DraftDelete { index: di } })
+                v.key(.Delete, chord(), .ReaderKey { act: RkAct.DraftDelete { index: di } })
+            }
+        }
+        v.key(.Enter, bare(), .PaletteRun)
+        v.key(.Down, bare(), .PaletteDown)
+        v.key(.Up, bare(), .PaletteUp)
+        v.key(.Tab, bare(), .PaletteDown)
+        v.key(.Tab, shifted(), .PaletteUp)
+        return
+    }
+    // A link's card has the keys: Return is the person's own press to open it. Where Tab has
+    // put the keys on one of the card's other keys, Return presses that one, as the toolkit has it.
+    if s.link.open {
+        v.key(.Escape, bare(), .LinkClose)
+        if !(s.focus == fid_link_cancel() || s.focus == fid_link_copy()) { v.key(.Enter, bare(), .LinkOpen) }
+        v.key(.Char { ch: 'c' }, chord(), .LinkCopy)
+        return
+    }
+    // Add account's form has the keys: its fields type, Escape puts it away, and Return goes
+    // on unless one of its own keys has the keys (Return presses that one).
+    if s.setup.open {
+        v.key(.Escape, bare(), .SetupClose)
+        if s.typing || s.focus.is_none() { v.key(.Enter, bare(), .SetupNext) }
+        // The first account's form is over no mail: how the window looks is still the
+        // person's there, as in the Rust app (menu.rs `looks`; text_size_view.blood).
+        if s.dir.accounts.len() == 0 { text_size_keys(s, mut v) }
+        return
+    }
+    v.key(.Char { ch: 'k' }, chord(), .PaletteOpen)
+    if s.prefs_open {
+        v.key(.Escape, bare(), .PrefsClose)
+        v.key(.Char { ch: ',' }, chord(), .PrefsClose)
+        return
+    }
+    v.key(.Char { ch: ',' }, chord(), .PrefsOpen)
+    // The text size's chords, over the mail and over a message being written: wherever no
+    // sheet has the window (text_size_view.blood).
+    text_size_keys(s, mut v)
+    // The composer holds the keys: letters go into the message; only Escape and chords act.
+    if s.draft.open {
+        if !people_visible(s) { v.key(.Escape, bare(), .DraftClose) }
+        v.key(.Enter, chord(), .DraftSend)
+        // Shift-Command-Return in a reply: Send, and mark its conversation done. Where that
+        // can't be done nothing is sent, and the foot says so (reply_done.blood).
+        if rd_reply(s) { v.key(.Enter, ui.slab.Mods { cmd: true, shift: true }, .DraftSendDone) }
+        v.key(.Char { ch: 's' }, chord(), .DraftSave)
+        v.key(.Char { ch: 'a' }, ui.slab.Mods { cmd: true, shift: true }, .AttachFile)
+        // Option-Command-B shows the Bcc row, as in Mail.
+        v.key(.Char { ch: 'b' }, option_chord(), .BccToggle)
+        // Shift-Command-C adds Cc and Bcc, Shift-Command-O gives To the keys, and
+        // Shift-Command-I moves an introduction's To to Bcc (draft_recipients.blood). Hosts
+        // differ on the letter they name beside Shift, so each is bound both ways.
+        let both = ui.slab.Mods { cmd: true, shift: true }
+        v.key(.Char { ch: 'c' }, both, .AddCc)
+        v.key(.Char { ch: 'C' }, both, .AddCc)
+        v.key(.Char { ch: 'o' }, both, .FocusTo)
+        v.key(.Char { ch: 'O' }, both, .FocusTo)
+        v.key(.Char { ch: 'i' }, both, .MoveToBcc)
+        v.key(.Char { ch: 'I' }, both, .MoveToBcc)
+        v.key(.Char { ch: 'b' }, both, .ReaderKey { act: RkAct.FocusBcc })
+        v.key(.Char { ch: 'B' }, both, .ReaderKey { act: RkAct.FocusBcc })
+        v.key(.Char { ch: 's' }, both, .ReaderKey { act: RkAct.FocusSubject })
+        v.key(.Char { ch: 'S' }, both, .ReaderKey { act: RkAct.FocusSubject })
+        v.key(.Char { ch: 'm' }, both, .ReaderKey { act: RkAct.FocusBody })
+        v.key(.Char { ch: 'M' }, both, .ReaderKey { act: RkAct.FocusBody })
+        v.key(.Char { ch: 'f' }, both, .ReaderKey { act: RkAct.DraftFrom })
+        v.key(.Char { ch: 'F' }, both, .ReaderKey { act: RkAct.DraftFrom })
+        v.key(.Char { ch: 'f' }, option_chord(), .ReaderKey { act: RkAct.DraftFrom })
+        v.key(.Char { ch: 'l' }, both, .Out { act: OutAct.LaterOpen })
+        v.key(.Char { ch: 'L' }, both, .Out { act: OutAct.LaterOpen })
+        v.key(.Enter, option_chord(), .Out { act: OutAct.LaterOpen })
+        v.key(.Char { ch: 'h' }, both, .ReaderKey { act: RkAct.DraftFollowOpen })
+        v.key(.Char { ch: 'H' }, both, .ReaderKey { act: RkAct.DraftFollowOpen })
+        v.key(.Char { ch: ',' }, both, .DraftDiscard)
+        v.key(.Char { ch: '<' }, both, .DraftDiscard)
+        // Command-semicolon asks the command menu for the snippets.
+        v.key(.Char { ch: ';' }, chord(), .Snippet { act: SnipAct.Menu })
+        if people_visible(s) {
+            v.key(.Up, bare(), .PeoplePrev)
+            v.key(.Down, bare(), .PeopleNext)
+            v.key(.Escape, bare(), .PeopleDismiss)
+            v.key(.Enter, bare(), .PickPerson { index: s.draft.people.cursor })
+            return
+        }
+        if s.focus == fid_body() {
+            // The editor keeps Return and the arrows; Tab is the page's: on to Send, back to
+            // the subject.
+            v.key(.Tab, bare(), .DraftNext)
+            v.key(.Tab, shifted(), .DraftPrev)
+        } else if s.typing {
+            // Tab walks the fields in the page's order whatever stands between them, and
+            // Return goes on as Tab does.
+            v.key(.Enter, bare(), .DraftNext)
+            v.key(.Tab, bare(), .DraftNext)
+            v.key(.Tab, shifted(), .DraftPrev)
+        } else if s.focus == fid_send() {
+            // Back from Send is the message, which is no control of the window's own.
+            v.key(.Tab, shifted(), .DraftPrev)
+        } else if files_row(s) is .Some(row) {
+            // One of an attachment's moving keys has the keys (compose.blood): Option with an
+            // arrow moves its file a place, the arrows alone walk the rows, and Tab is the
+            // page's, on to Send and back to the message. Return presses the key itself, as
+            // the toolkit has it.
+            v.key(.Up, ui.slab.Mods { opt: true }, .MoveFile { index: row, later: false })
+            v.key(.Down, ui.slab.Mods { opt: true }, .MoveFile { index: row, later: true })
+            if row > 0 { v.key(.Up, bare(), .FileKeys { index: row - 1 }) }
+            v.key(.Down, bare(), .FileKeys { index: row + 1 })
+            v.key(.Tab, bare(), .DraftNext)
+            v.key(.Tab, shifted(), .DraftPrev)
+        }
+        return
+    }
+    // Message details/headers sheet closes on Escape or its own key.
+    if s.reader.open && s.reader.headers_open {
+        let hdr = KeyBinder {}
+        fixed(mut hdr, mut v, .Escape, bare(), .ReaderKey { act: RkAct.CloseHeaders })
+        keymap_bind(s, mut hdr, mut v, "message_details")
+        return
+    }
+    // The folders are over the list: Tab walks them and Return goes, as the toolkit has it.
+    if s.folders_open {
+        folder_shortcuts(s, mut v, s.look(), false)
+        v.key(.Escape, bare(), .ToggleFolders)
+        v.key(.Left, bare(), .ToggleFolders)
+        v.key(.Right, bare(), .ToggleFolders)
+        v.key(.Char { ch: 'g' }, bare(), .ToggleFolders)
+        return
+    }
+    // Files has the tray and the keys: its own, and none of the mailbox's (shelf_view.blood).
+    if shelf_showing(s) {
+        shelf_keys(s, mut v)
+        return
+    }
+    // The reader's look at a file has the tray and the keys: its own, and none of the
+    // mailbox's or the conversation's (reader_preview_view.blood).
+    if reader_preview_up(s) {
+        reader_preview_keys(mut v)
+        return
+    }
+    // Find in the conversation (reader_find_view.blood): while its field has the keys Return
+    // steps, Escape puts its bar away and nothing else is a command.
+    if rf_keys(s, mut v) { return }
+    // Search's field has the keys: Return takes them to the results, Escape leaves search.
+    // While a suggestion shows under the field (natural_view.blood) Tab takes it, and Escape
+    // puts it away before it leaves search. Return and Down search the words as they are typed.
+    if s.search.open && s.typing {
+        let offered = natural_showing(s)
+        v.key(.Escape, bare(), if offered { Act.SearchHush } else { Act.SearchClose })
+        if offered { v.key(.Tab, bare(), .SearchSuggest) }
+        v.key(.Enter, bare(), .SearchSubmit)
+        v.key(.Down, bare(), .SearchSubmit)
+        // Command-slash lists what the field reads (search_tips.blood). Hosts differ on
+        // whether Shift is reported beside a slash that takes it, so it is bound both ways.
+        v.key(.Char { ch: '/' }, chord(), .SearchTips)
+        v.key(.Char { ch: '/' }, ui.slab.Mods { cmd: true, shift: true }, .SearchTips)
+        return
+    }
+    // The welcome's address has the keys (welcome.blood): Return goes on, Escape lets them go.
+    if welcome_keys(s, mut v) { return }
+    // Escape lets a message's selected words go (reader_selection.blood), then puts the find's
+    // bar away, before it leaves the conversation they are in.
+    v.key(.Escape, bare(), if rs_escape(s) { Act.ReadSel { act: SelAct.Clear } } else if rf_escape(s) { Act.FindHereClose } else { Act.Back })
+    // Some other field has the keys: nothing but Escape.
+    if s.typing { return }
+
+    // The mailbox has the keys: its fixed keys first, then every command's own from the
+    // person's keymap. The toolkit names a binding by its key and modifiers, so a pair is
+    // declared once in a frame (`KeyBinder`): a fixed key keeps its pair whatever a keymap says.
+    let b = KeyBinder {}
+    // Declared above in this frame: the command menu's, Settings' and the text size's chords,
+    // Escape, and the find's steps while its bar is up (reader_find_view.blood `rf_keys`).
+    keymap_taken(mut b, .Char { ch: 'k' }, chord())
+    keymap_taken(mut b, .Char { ch: ',' }, chord())
+    text_size_taken(s, mut b)
+    keymap_taken(mut b, .Escape, bare())
+    keymap_taken(mut b, .Char { ch: 'g' }, chord())
+    keymap_taken(mut b, .Char { ch: 'g' }, ui.slab.Mods { cmd: true, shift: true })
+    keymap_taken(mut b, .Char { ch: 'G' }, ui.slab.Mods { cmd: true, shift: true })
+    fixed(mut b, mut v, .Tab, bare(), .TabNext)
+    fixed(mut b, mut v, .Tab, shifted(), .TabPrev)
+    fixed(mut b, mut v, .Down, bare(), .CursorDown)
+    fixed(mut b, mut v, .Up, bare(), .CursorUp)
+    fixed(mut b, mut v, .PageDown, bare(), .PageDown)
+    fixed(mut b, mut v, .PageUp, bare(), .PageUp)
+    fixed(mut b, mut v, .Home, bare(), .CursorFirst)
+    fixed(mut b, mut v, .End, bare(), .CursorLast)
+    fixed(mut b, mut v, .Up, chord(), .CursorFirst)
+    fixed(mut b, mut v, .Down, chord(), .CursorLast)
+    // On the welcome Return gives the address the keys (welcome.blood). It asks for the pair
+    // first, so the list's own Return below is not declared.
+    if welcome_showing(s) { fixed(mut b, mut v, .Enter, bare(), .Welcome { act: WelcomeAct.Start }) }
+    // Return opens from the list and replies to all while reading, as in the Rust app.
+    fixed(mut b, mut v, .Enter, bare(), if s.reader.open && !metrics(s).split { Act.ReplyAll } else { Act.Open })
+    // Picking (docs/style.md): Shift-J and Shift-K run a range, Cmd-A picks all. Escape (Back)
+    // lets the picks go. X, L, V and Y are the keymap's.
+    fixed_letter(mut b, mut v, 'J', .PickDown)
+    fixed(mut b, mut v, .Char { ch: 'j' }, shifted(), .PickDown)
+    fixed(mut b, mut v, .Down, shifted(), .PickDown)
+    fixed_letter(mut b, mut v, 'K', .PickUp)
+    fixed(mut b, mut v, .Char { ch: 'k' }, shifted(), .PickUp)
+    fixed(mut b, mut v, .Up, shifted(), .PickUp)
+    // While a message's text has the selection's keys (reader_selection.blood) Command-A selects
+    // all that message shows, and Command-C copies the words that are selected.
+    fixed(mut b, mut v, .Char { ch: 'a' }, chord(), if rs_focused(s) { Act.ReadSel { act: SelAct.All } } else { Act.PickAll })
+    if rs_has(s) { fixed(mut b, mut v, .Char { ch: 'c' }, chord(), .ReadSel { act: SelAct.Copy }) }
+    fixed(mut b, mut v, .Char { ch: 'a' }, ui.slab.Mods { cmd: true, shift: true }, .PickAll)
+    fixed(mut b, mut v, .Char { ch: 'A' }, ui.slab.Mods { cmd: true, shift: true }, .PickAll)
+    // The Mac's own chords for the same three: a new message, find, undo.
+    fixed(mut b, mut v, .Char { ch: 'n' }, chord(), .Compose)
+    // Command-F finds in the conversation being read, and searches the mailbox when none is.
+    fixed(mut b, mut v, .Char { ch: 'f' }, chord(), if s.reader.open { Act.FindHereOpen } else { Act.SearchOpen })
+    fixed(mut b, mut v, .Char { ch: 'z' }, chord(), .Undo)
+    // Print…, as the File menu has it, where there is a print panel to show. The chord is the
+    // menu's either way: no command is given it.
+    if print_offered() { fixed(mut b, mut v, .Char { ch: 'p' }, chord(), .Print) }
+    else { keymap_taken(mut b, .Char { ch: 'p' }, chord()) }
+    fixed(mut b, mut v, .Left, bare(), .ToggleFolders)
+    fixed(mut b, mut v, .Char { ch: 'g' }, bare(), .ToggleFolders)
+    // Backslash (92) flips split view.
+    fixed(mut b, mut v, .Char { ch: 92 }, bare(), .SetSplit { on: !s.prefs.split })
+    // Sign-in code strip shortcuts (outside compose only) and fixed reader navigation keys.
+    code_keys(s, mut b, mut v)
+    rk_keys(s, mut b, mut v)
+    // Every command's keys: the preset's, or the person's own (Settings › Keyboard).
+    keymap_bind_all(s, mut b, mut v)
+    extra_keys(s, mut b, mut v)
+    // Command-slash lists search's tips from its results as from its field. Here it is asked
+    // for last: a keymap that gave the key to a command of its own keeps it (search_tips.blood).
+    if s.search.open && search_tips_offered(s) {
+        let _ = keymap_put(mut b, mut v, .Char { ch: '/' }, chord(), .SearchTips)
+        let _ = keymap_put(mut b, mut v, .Char { ch: '/' }, ui.slab.Mods { cmd: true, shift: true }, .SearchTips)
+    }
+}

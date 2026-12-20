@@ -1,0 +1,760 @@
+// Serialization, isolated `CRYPT_SECRET_FILE` JSON map helpers, non-secret `saved_endpoints`
+// SQLite metadata, and strictly read-only legacy Rust `inbox.sqlite` handle lookup.
+// No secret, token, or password is ever written to SQLite or included in an error string.
+namespace crypt
+
+const KC_SERVICE_CRYPT: str = "ly.anoma.inbox.crypt"
+const KC_SERVICE_LEGACY_IMAP: str = "ly.anoma.inbox.imap"
+const KC_SERVICE_LEGACY_GOOGLE: str = "ly.anoma.inbox.google"
+const KC_SERVICE_LEGACY_MS: str = "ly.anoma.inbox.microsoft"
+
+const KC_OK: u32 = 0
+const KC_MISSING: u32 = 1
+const KC_LOCKED: u32 = 2
+const KC_DENIED: u32 = 3
+const KC_UNAVAILABLE: u32 = 4
+const KC_TOO_LARGE: u32 = 5
+
+const KC_MAX_SECRET: u64 = 262_144
+const KC_MAX_FILE: u64 = 4_194_304
+const KC_INIT_SECRET_BUF: u64 = 8_192
+const KC_INIT_FILE_BUF: u64 = 16_384
+
+@derive(Clone)
+pub struct EndpointMeta {
+    account: str = ""
+    kind: str = ""
+    address: str = ""
+    host: str = ""
+    port: u16 = 0
+    tls: str = "tls"
+    user: str = ""
+    smtp_host: str = ""
+    smtp_port: u16 = 0
+    smtp_tls: str = "tls"
+    smtp_user: str = ""
+    client_id: str = ""
+    tenant: str = ""
+    send: bool = false
+    write: bool = false
+    oauth: bool = false
+    signed_out: bool = false
+    needs_auth: bool = false
+    legacy_key: str = ""
+    legacy_smtp_key: str = ""
+    legacy_client_key: str = ""
+}
+
+priv fn kc_secret_file_path() -> str needs { NativeKeychain } {
+    let buf = std.bytes.Bytes.zeroed(4096)
+    defer buf.zeroize()
+    let n = {
+        let out = buf.slice_mut(0, 4096)
+        NativeKeychain.secret_file(mut out)
+    }
+    if n == 0 || n > 4096 { return "" }
+    std.text.from_utf8_slice(buf.view_range(0, n)) ?? ""
+}
+
+priv fn kc_encode_secret(item: StoredSecret) -> str {
+    let out = post.Out.new()
+    out.obj()
+    out.field_uint("v", 1)
+    out.field_text("kind", item.kind)
+    out.field_text("account", item.account)
+    out.field_text("secret", item.secret)
+    out.field_text("refresh", item.refresh)
+    out.field_uint("expires_ms", item.expires_ms)
+    out.field_text("host", item.host)
+    out.field_uint("port", item.port.to_u64())
+    out.field_text("tls", item.tls)
+    out.field_text("user", item.user)
+    out.field_text("smtp_host", item.smtp_host)
+    out.field_uint("smtp_port", item.smtp_port.to_u64())
+    out.field_text("smtp_tls", item.smtp_tls)
+    out.field_text("smtp_user", item.smtp_user)
+    out.field_text("smtp_secret", item.smtp_secret)
+    out.field_text("client_id", item.client_id)
+    out.field_text("client_secret", item.client_secret)
+    out.field_bool("send", item.send)
+    out.field_bool("write", item.write)
+    out.end_obj()
+    out.finish()
+}
+
+priv fn kc_jstr(v: std.json.Value, name: str) -> str {
+    let .Str { value } = field(v, name) else { return "" }
+    value.clone()
+}
+
+priv fn kc_ju64(v: std.json.Value, name: str) -> u64 {
+    match field(v, name) {
+        .Number { value } => std.num.parse_u64(value.text) ?? 0
+        .Str { value } => std.num.parse_u64(value) ?? 0
+        _ => 0
+    }
+}
+
+priv fn kc_jport(v: std.json.Value, name: str) -> u16 {
+    let n = kc_ju64(v, name)
+    if n > 65535 { 0 } else { n.to_u16() }
+}
+
+priv fn kc_decode_secret(raw: str, account: str, default_kind: str) -> Option<StoredSecret> {
+    let trimmed = raw.trim()
+    if !trimmed.starts_with("{") { return .None }
+    let bytes: [u8] = trimmed
+    let v = std.json.decode_value_bytes(bytes, 8) ?? return .None
+    if !(v is .Object { .. }) { return .None }
+    let kind = kc_jstr(v, "kind")
+    let acct = kc_jstr(v, "account")
+    .Some(StoredSecret {
+        kind: if kind != "" { kind } else { default_kind.clone() },
+        account: if acct != "" { acct } else { account.clone() },
+        secret: kc_jstr(v, "secret"),
+        refresh: kc_jstr(v, "refresh"),
+        expires_ms: kc_ju64(v, "expires_ms"),
+        host: kc_jstr(v, "host"),
+        port: kc_jport(v, "port"),
+        tls: kc_jstr(v, "tls"),
+        user: kc_jstr(v, "user"),
+        smtp_host: kc_jstr(v, "smtp_host"),
+        smtp_port: kc_jport(v, "smtp_port"),
+        smtp_tls: kc_jstr(v, "smtp_tls"),
+        smtp_user: kc_jstr(v, "smtp_user"),
+        smtp_secret: kc_jstr(v, "smtp_secret"),
+        client_id: kc_jstr(v, "client_id"),
+        client_secret: kc_jstr(v, "client_secret"),
+        send: wire_flag(v, "send"),
+        write: wire_flag(v, "write"),
+    })
+}
+
+priv fn kc_decode_legacy(raw: str, account: str, kind: str) -> StoredSecret {
+    if kc_decode_secret(raw, account, kind) is .Some(parsed) { return parsed }
+    let norm = std.text.ascii_lower_str(kind)
+    if norm == "gmail" || norm == "google" {
+        return StoredSecret {
+            kind: "gmail", account: account.clone(), refresh: raw.clone(),
+            host: "gmail.googleapis.com", port: 443, tls: "tls",
+        }
+    }
+    if norm == "microsoft" {
+        return StoredSecret {
+            kind: "microsoft", account: account.clone(), refresh: raw.clone(),
+            host: provider.MS_IMAP_HOST.clone(), port: provider.MS_IMAP_PORT, tls: "tls",
+        }
+    }
+    StoredSecret {
+        kind: if norm != "" { norm } else { "imap" },
+        account: account.clone(), secret: raw.clone(),
+    }
+}
+
+priv fn kc_status_state(status: u32) -> SecretState {
+    if status == KC_MISSING { return .Missing }
+    if status == KC_LOCKED { return .Locked }
+    if status == KC_DENIED { return .Denied }
+    if status == KC_UNAVAILABLE { return .Error { why: "keychainUnavailable" } }
+    if status == KC_TOO_LARGE { return .Error { why: "keychainTooLarge" } }
+    .Error { why: "keychainError" }
+}
+
+// ---- Isolated `CRYPT_SECRET_FILE` JSON map helpers ----
+// Format: {"v":1,"items":{"<service>":{"<account>":"<raw>"}}}
+
+priv fn kc_file_read_text(path: str) -> (u32, str) needs { NativeKeychain } {
+    let cap: u64 = KC_INIT_FILE_BUF
+    let tries: u64 = 0
+    while tries < 3 {
+        tries += 1
+        let buf = std.bytes.Bytes.zeroed(cap)
+        defer buf.zeroize()
+        let status: u32 = KC_OK
+        let n = {
+            let out = buf.slice_mut(0, cap)
+            NativeKeychain.file_read(path, mut out, mut status)
+        }
+        if status == KC_OK {
+            let text = std.text.from_utf8_slice(buf.view_range(0, n)) catch { _ => return (6u32, "") }
+            return (KC_OK, text)
+        }
+        if status == KC_TOO_LARGE && n > cap && n <= KC_MAX_FILE {
+            cap = n
+            continue
+        }
+        return (status, "")
+    }
+    (6u32, "")
+}
+
+@derive(Clone)
+priv struct KcEntry {
+    service: str
+    account: str
+    value: str
+}
+
+priv fn kc_file_load_entries(path: str) -> (u32, Vec<KcEntry>) needs { NativeKeychain } {
+    let entries: Vec<KcEntry> = []
+    let (status, text) = kc_file_read_text(path)
+    if status == KC_MISSING { return (KC_OK, entries) }
+    if status != KC_OK { return (status, entries) }
+    if text.trim() == "" { return (KC_OK, entries) }
+    let bytes: [u8] = text
+    let root = std.json.decode_value_bytes(bytes, 8) catch { _ => return (6u32, entries) }
+    let .Object { keys: svcs, values: maps } = field(root, "items") else { return (KC_OK, entries) }
+    for i in 0..svcs.len() {
+        let svc = svcs.get(i)
+        let .Object { keys: accts, values: vals } = maps.get(i) else { continue }
+        for j in 0..accts.len() {
+            if vals.get(j) is .Str { value } {
+                entries.push(KcEntry { service: svc.clone(), account: accts.get(j).clone(), value: value.clone() })
+            }
+        }
+    }
+    (KC_OK, entries)
+}
+
+priv fn kc_file_save_entries(path: str, entries: Vec<KcEntry>) -> bool needs { NativeKeychain } {
+    let svcs: Vec<str> = []
+    for e in entries {
+        if !svcs.contains(e.service) { svcs.push(e.service.clone()) }
+    }
+    let out = post.Out.new()
+    out.obj()
+    out.field_uint("v", 1)
+    out.key("items")
+    out.obj()
+    for svc in svcs {
+        out.key(svc)
+        out.obj()
+        for e in entries {
+            if e.service == svc { out.field_text(e.account, e.value) }
+        }
+        out.end_obj()
+    }
+    out.end_obj()
+    out.end_obj()
+    let json = out.finish()
+    NativeKeychain.file_write(path, json) == KC_OK
+}
+
+priv fn kc_raw_get(profile_dir: str, service: str, account: str, interactive: bool) -> (u32, str) needs { NativeKeychain } {
+    if service == "" || service.len() > 256 || account == "" || account.len() > 512 { return (6u32, "") }
+    let file = kc_secret_file_path()
+    if file != "" {
+        let (st, entries) = kc_file_load_entries(file)
+        if st != KC_OK { return (st, "") }
+        for e in entries {
+            if e.service == service && e.account == account { return (KC_OK, e.value.clone()) }
+        }
+        return (KC_MISSING, "")
+    }
+    let cap: u64 = KC_INIT_SECRET_BUF
+    let tries: u64 = 0
+    while tries < 3 {
+        tries += 1
+        let buf = std.bytes.Bytes.zeroed(cap)
+        defer buf.zeroize()
+        let status: u32 = KC_OK
+        let n = {
+            let out = buf.slice_mut(0, cap)
+            NativeKeychain.get(profile_dir, service, account, if interactive { 1 } else { 0 }, mut out, mut status)
+        }
+        if status == KC_OK {
+            let text = std.text.from_utf8_slice(buf.view_range(0, n)) catch { _ => return (6u32, "") }
+            return (KC_OK, text)
+        }
+        if status == KC_TOO_LARGE && n > cap && n <= KC_MAX_SECRET {
+            cap = n
+            continue
+        }
+        return (status, "")
+    }
+    (6u32, "")
+}
+
+priv fn kc_raw_put(profile_dir: str, service: str, account: str, value: str) -> bool needs { NativeKeychain } {
+    if service == "" || service.len() > 256 || account == "" || account.len() > 512 || value.len() > KC_MAX_SECRET {
+        return false
+    }
+    let file = kc_secret_file_path()
+    if file != "" {
+        let (st, entries) = kc_file_load_entries(file)
+        if st != KC_OK { return false }
+        let updated = false
+        for i in 0..entries.len() {
+            if entries[i].service == service && entries[i].account == account {
+                entries[i].value = value.clone()
+                updated = true
+                break
+            }
+        }
+        if !updated { entries.push(KcEntry { service: service.clone(), account: account.clone(), value: value.clone() }) }
+        return kc_file_save_entries(file, entries)
+    }
+    NativeKeychain.put(profile_dir, service, account, value) == KC_OK
+}
+
+priv fn kc_raw_del(profile_dir: str, service: str, account: str) -> bool needs { NativeKeychain } {
+    if service == "" || service.len() > 256 || account == "" || account.len() > 512 { return false }
+    let file = kc_secret_file_path()
+    if file != "" {
+        let (st, entries) = kc_file_load_entries(file)
+        if st != KC_OK { return false }
+        let kept: Vec<KcEntry> = []
+        for e in entries {
+            if !(e.service == service && e.account == account) { kept.push(e.clone()) }
+        }
+        if kept.len() == entries.len() { return true }
+        return kc_file_save_entries(file, kept)
+    }
+    let st = NativeKeychain.del(profile_dir, service, account)
+    st == KC_OK || st == KC_MISSING
+}
+
+// ---- Non-secret `saved_endpoints` SQLite metadata ----
+
+/// Creates the non-secret metadata table for persisted provider accounts.
+/// Never stores passwords, access tokens, refresh tokens, or client secrets.
+pub fn kc_meta_init(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec("CREATE TABLE IF NOT EXISTS saved_endpoints (
+        account TEXT PRIMARY KEY NOT NULL,
+        kind TEXT NOT NULL,
+        address TEXT NOT NULL DEFAULT '',
+        host TEXT NOT NULL DEFAULT '',
+        port INTEGER NOT NULL DEFAULT 0,
+        tls TEXT NOT NULL DEFAULT 'tls',
+        user_name TEXT NOT NULL DEFAULT '',
+        smtp_host TEXT NOT NULL DEFAULT '',
+        smtp_port INTEGER NOT NULL DEFAULT 0,
+        smtp_tls TEXT NOT NULL DEFAULT 'tls',
+        smtp_user TEXT NOT NULL DEFAULT '',
+        client_id TEXT NOT NULL DEFAULT '',
+        tenant TEXT NOT NULL DEFAULT '',
+        send INTEGER NOT NULL DEFAULT 0 CHECK (send IN (0, 1)),
+        write_mail INTEGER NOT NULL DEFAULT 0 CHECK (write_mail IN (0, 1)),
+        oauth INTEGER NOT NULL DEFAULT 0 CHECK (oauth IN (0, 1)),
+        signed_out INTEGER NOT NULL DEFAULT 0 CHECK (signed_out IN (0, 1)),
+        legacy_key TEXT NOT NULL DEFAULT '',
+        legacy_smtp_key TEXT NOT NULL DEFAULT '',
+        legacy_client_key TEXT NOT NULL DEFAULT '',
+        updated_ms INTEGER NOT NULL DEFAULT 0
+    ) WITHOUT ROWID;")?
+}
+
+priv fn kc_table_exists(mut db: sqlite.Db, name: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    post.has_row(mut db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1", [.Text(name.clone())])?
+}
+
+priv fn kc_col_exists(mut db: sqlite.Db, table: str, col: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    post.has_row(mut db, "SELECT 1 FROM pragma_table_info(?1) WHERE name=?2", [.Text(table.clone()), .Text(col.clone())])?
+}
+
+pub fn kc_meta_put(mut db: sqlite.Db, item: StoredSecret, address: str, tenant: str, now_ms: u64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    kc_meta_init(mut db)?
+    let oauth = item.kind == "gmail" || item.kind == "microsoft" || item.refresh != ""
+    let tls = if item.tls != "" { item.tls.clone() } else { "tls" }
+    let smtp_tls = if item.smtp_tls != "" { item.smtp_tls.clone() } else { "tls" }
+    let addr = if address != "" { address.clone() } else { item.user.clone() }
+    post.exec(mut db, "INSERT INTO saved_endpoints (
+            account, kind, address, host, port, tls, user_name,
+            smtp_host, smtp_port, smtp_tls, smtp_user,
+            client_id, tenant, send, write_mail, oauth, signed_out, updated_ms)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,0,?17)
+        ON CONFLICT(account) DO UPDATE SET
+            kind=excluded.kind,
+            address=CASE WHEN excluded.address<>'' THEN excluded.address ELSE saved_endpoints.address END,
+            host=excluded.host, port=excluded.port, tls=excluded.tls, user_name=excluded.user_name,
+            smtp_host=excluded.smtp_host, smtp_port=excluded.smtp_port, smtp_tls=excluded.smtp_tls, smtp_user=excluded.smtp_user,
+            client_id=CASE WHEN excluded.client_id<>'' THEN excluded.client_id ELSE saved_endpoints.client_id END,
+            tenant=CASE WHEN excluded.tenant<>'' THEN excluded.tenant ELSE saved_endpoints.tenant END,
+            send=excluded.send, write_mail=excluded.write_mail, oauth=excluded.oauth,
+            signed_out=0, updated_ms=excluded.updated_ms",
+        [.Text(item.account.clone()), .Text(item.kind.clone()), .Text(addr),
+         .Text(item.host.clone()), .UInt(item.port.to_u64()), .Text(tls), .Text(item.user.clone()),
+         .Text(item.smtp_host.clone()), .UInt(item.smtp_port.to_u64()), .Text(smtp_tls), .Text(item.smtp_user.clone()),
+         .Text(item.client_id.clone()), .Text(tenant.clone()),
+         .Bool(item.send), .Bool(item.write), .Bool(oauth), .UInt(now_ms)])?
+}
+
+pub fn kc_meta_set_write(mut db: sqlite.Db, account: str, send: bool, write: bool, now_ms: u64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !kc_table_exists(mut db, "saved_endpoints")? { return }
+    post.exec(mut db, "UPDATE saved_endpoints SET send=?2, write_mail=?3, updated_ms=?4 WHERE account=?1",
+        [.Text(account.clone()), .Bool(send), .Bool(write), .UInt(now_ms)])?
+}
+
+pub fn kc_meta_mark_signed_out(mut db: sqlite.Db, account: str, now_ms: u64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    kc_meta_init(mut db)?
+    post.exec(mut db, "INSERT INTO saved_endpoints (account, kind, signed_out, updated_ms) VALUES (?1, '', 1, ?2)
+        ON CONFLICT(account) DO UPDATE SET signed_out=1, updated_ms=excluded.updated_ms",
+        [.Text(account.clone()), .UInt(now_ms)])?
+}
+
+pub fn kc_meta_delete(mut db: sqlite.Db, account: str)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if kc_table_exists(mut db, "saved_endpoints")? {
+        post.exec(mut db, "DELETE FROM saved_endpoints WHERE account=?1", [.Text(account.clone())])?
+    }
+    if kc_table_exists(mut db, "migrated_providers")? {
+        post.exec(mut db, "DELETE FROM migrated_providers WHERE account=?1", [.Text(account.clone())])?
+    }
+}
+
+priv fn kc_meta_row(st: sqlite.Stmt) -> EndpointMeta needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    EndpointMeta {
+        account: st.text(0)?,
+        kind: st.text(1)?,
+        address: st.text(2)?,
+        host: st.text(3)?,
+        port: st.u64(4)?.to_u16(),
+        tls: st.text(5)?,
+        user: st.text(6)?,
+        smtp_host: st.text(7)?,
+        smtp_port: st.u64(8)?.to_u16(),
+        smtp_tls: st.text(9)?,
+        smtp_user: st.text(10)?,
+        client_id: st.text(11)?,
+        tenant: st.text(12)?,
+        send: st.int(13)? != 0,
+        write: st.int(14)? != 0,
+        oauth: st.int(15)? != 0,
+        signed_out: st.int(16)? != 0,
+        legacy_key: st.text(17)?,
+        legacy_smtp_key: st.text(18)?,
+        legacy_client_key: st.text(19)?,
+    }
+}
+
+priv const KC_META_COLS: str = "SELECT account, kind, address, host, port, tls, user_name,
+    smtp_host, smtp_port, smtp_tls, smtp_user, client_id, tenant,
+    send, write_mail, oauth, signed_out, legacy_key, legacy_smtp_key, legacy_client_key
+    FROM saved_endpoints"
+
+priv fn kc_meta_get(mut db: sqlite.Db, account: str) -> Option<EndpointMeta>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !kc_table_exists(mut db, "saved_endpoints")? { return .None }
+    let st = db.prepare("${KC_META_COLS} WHERE account=?1")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    if !st.step()? { return .None }
+    .Some(kc_meta_row(st)?)
+}
+
+priv fn kc_meta_list(mut db: sqlite.Db) -> Vec<EndpointMeta>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let rows: Vec<EndpointMeta> = []
+    if !kc_table_exists(mut db, "saved_endpoints")? { return rows }
+    let st = db.prepare("${KC_META_COLS} ORDER BY updated_ms DESC, account")?
+    defer { let _ = try st.close() }
+    while st.step()? { rows.push(kc_meta_row(st)?) }
+    rows
+}
+
+// ---- Non-secret `migrated_providers` / `migrated_clients` lookup ----
+// Reads preservation tables written by `libs/post/migrate_rust_org.blood` when present so
+// migrated profiles recover endpoint metadata, credential handles, and OAuth client IDs even
+// when `inbox.sqlite` is no longer alongside `mail.sqlite3`. Never modifies or deletes legacy
+// Rust Keychain items.
+
+priv const KC_MIG_COLS: str = "SELECT mp.account, coalesce(mp.provider,''), coalesce(mp.rust_kind,''),
+    coalesce(mp.credential,''), coalesce(mp.smtp_credential,''),
+    coalesce(mp.imap_host,''), coalesce(mp.imap_port,0), coalesce(mp.imap_tls,''), coalesce(mp.imap_user,''),
+    coalesce(mp.smtp_host,''), coalesce(mp.smtp_port,0), coalesce(mp.smtp_starttls,0), coalesce(mp.smtp_user,''),
+    coalesce(mp.config_path,''), coalesce(mp.needs_auth,0), coalesce(mp.oauth_json,''),
+    coalesce(mp.modify_grant,0), coalesce(mp.fixture_file,0),
+    coalesce(a.address,''), coalesce(t.write_mail,0)
+    FROM migrated_providers mp
+    LEFT JOIN accounts a ON a.id = mp.account
+    LEFT JOIN transfer_options t ON t.account = mp.account"
+
+priv fn kc_port_u16(n: i64) -> u16 {
+    if n <= 0 || n > 65535 { 0u16 } else { n.to_u64().to_u16() }
+}
+
+priv fn kc_lookup_migrated_client(mut db: sqlite.Db, kind: str, key: str) -> (str, str, str)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if key == "" || !kc_table_exists(mut db, "migrated_clients")? { return ("", "", "") }
+    let st = db.prepare("SELECT coalesce(credential,''), coalesce(client_id,''), coalesce(tenant,'')
+        FROM migrated_clients WHERE kind=?1 AND (id=?2 OR client_id=?2) LIMIT 1")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, kind)?
+    st.bind_text(2, key)?
+    if !st.step()? { return ("", "", "") }
+    (st.text(0)?, st.text(1)?, st.text(2)?)
+}
+
+priv fn kc_apply_migrated_oauth(mut db: sqlite.Db, oauth_json: str, mut meta: EndpointMeta)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let trimmed = oauth_json.trim()
+    if trimmed == "" || !trimmed.starts_with("{") { return }
+    let ob: [u8] = trimmed
+    let ov = std.json.decode_value_bytes(ob, 8) ?? std.json.Value.Null
+    if !(ov is .Object { .. }) { return }
+    let app = kc_jstr(ov, "app")
+    let cid = kc_jstr(ov, "client_id")
+    let tenant = kc_jstr(ov, "tenant")
+    let source = kc_jstr(ov, "source")
+    let prov = kc_jstr(ov, "provider")
+    let okind = kc_jstr(ov, "kind")
+    if app != "" {
+        let (mc_cred, mc_cid, mc_tenant) = kc_lookup_migrated_client(mut db, "microsoft", app)?
+        if meta.client_id == "" {
+            meta.client_id = if mc_cid != "" { mc_cid } else { app.clone() }
+        }
+        if tenant == "" && mc_tenant != "" { tenant = mc_tenant }
+        if meta.legacy_client_key == "" && mc_cred != "" { meta.legacy_client_key = mc_cred }
+    } else if cid != "" {
+        let (mc_cred, _, mc_tenant) = kc_lookup_migrated_client(mut db, "microsoft", cid)?
+        if meta.client_id == "" { meta.client_id = cid.clone() }
+        if tenant == "" && mc_tenant != "" { tenant = mc_tenant }
+        if meta.legacy_client_key == "" && mc_cred != "" { meta.legacy_client_key = mc_cred }
+    }
+    if (meta.client_id == "" || tenant == "") && (source.starts_with("reg:") || source.starts_with("client:")) {
+        let skip: u64 = if source.starts_with("reg:") { 4 } else { 7 }
+        let sid = source[skip..source.len()].clone()
+        let (mc_cred, mc_cid, mc_tenant) = kc_lookup_migrated_client(mut db, "microsoft", sid)?
+        if meta.client_id == "" && mc_cid != "" { meta.client_id = mc_cid }
+        if tenant == "" && mc_tenant != "" { tenant = mc_tenant }
+        if meta.legacy_client_key == "" && mc_cred != "" { meta.legacy_client_key = mc_cred }
+    }
+    if meta.tenant == "" && tenant != "" { meta.tenant = tenant }
+    if app != "" || cid != "" || meta.client_id != "" || meta.tenant != ""
+        || prov.eq_ignore_ascii_case("microsoft") || okind.eq_ignore_ascii_case("microsoft") {
+        meta.oauth = true
+        if meta.kind == "" || meta.kind == "imap" { meta.kind = "microsoft" }
+    }
+}
+
+priv fn kc_apply_migrated_row(mut db: sqlite.Db, st: sqlite.Stmt, mut meta: EndpointMeta, from_saved: bool)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let prov = std.text.ascii_lower_str(st.text(1)?)
+    let rk = std.text.ascii_lower_str(st.text(2)?)
+    let cred = st.text(3)?
+    let scred = st.text(4)?
+    let ihost = st.text(5)?
+    let iport = kc_port_u16(st.int(6)?)
+    let itls = st.text(7)?
+    let iuser = st.text(8)?
+    let shost = st.text(9)?
+    let sport = kc_port_u16(st.int(10)?)
+    let sstart = st.int(11)?
+    let suser = st.text(12)?
+    let cfg = st.text(13)?
+    let needs_auth = st.int(14)? != 0
+    let oauth_json = st.text(15)?
+    let modify_grant = st.int(16)? != 0
+    let addr = st.text(18)?
+    let write_mail = st.int(19)? != 0
+
+    let norm = if prov == "gmail" || prov == "google" || rk == "google" || rk == "gmail" { "gmail" }
+        else if prov == "microsoft" || rk == "microsoft" { "microsoft" }
+        else if prov == "imap" || rk == "imap" || ihost != "" { "imap" }
+        else { "" }
+    if norm != "" && (meta.kind == "" || (meta.kind == "imap" && norm == "microsoft")) {
+        meta.kind = norm.clone()
+    }
+    if meta.address == "" && addr != "" { meta.address = addr }
+    if meta.legacy_key == "" && cred != "" { meta.legacy_key = cred }
+    if meta.legacy_smtp_key == "" && scred != "" { meta.legacy_smtp_key = scred }
+
+    if meta.kind == "gmail" {
+        if meta.host == "" { meta.host = "gmail.googleapis.com" }
+        if meta.port == 0 { meta.port = 443 }
+        if meta.user == "" && meta.address != "" { meta.user = meta.address.clone() }
+        meta.oauth = true
+        if cfg.starts_with("client:") {
+            let cid = cfg[7..cfg.len()].clone()
+            let (gc_cred, gc_cid, _) = kc_lookup_migrated_client(mut db, "google", cid)?
+            if meta.legacy_client_key == "" && gc_cred != "" { meta.legacy_client_key = gc_cred }
+            if meta.client_id == "" && gc_cid != "" { meta.client_id = gc_cid }
+        }
+        if !from_saved && modify_grant {
+            if !meta.send { meta.send = true }
+            if !meta.write { meta.write = true }
+        }
+    } else {
+        if meta.host == "" && ihost != "" { meta.host = ihost }
+        if meta.port == 0 && iport != 0 { meta.port = iport }
+        if !from_saved && itls != "" { meta.tls = if itls.eq_ignore_ascii_case("starttls") { "starttls" } else { "tls" } }
+        if meta.user == "" && iuser != "" { meta.user = iuser }
+        if shost != "" {
+            let had_smtp = meta.smtp_host != ""
+            if !had_smtp { meta.smtp_host = shost }
+            if meta.smtp_port == 0 && sport != 0 { meta.smtp_port = sport }
+            if !from_saved { meta.smtp_tls = if sstart != 0 { "starttls" } else { "tls" } }
+            if meta.smtp_user == "" && suser != "" { meta.smtp_user = suser }
+            if !from_saved && !meta.send { meta.send = true }
+        }
+        if !from_saved && write_mail && !meta.write { meta.write = true }
+        if meta.kind == "microsoft" { meta.oauth = true }
+        kc_apply_migrated_oauth(mut db, oauth_json, mut meta)?
+    }
+    if needs_auth && !from_saved { meta.needs_auth = true }
+}
+
+priv fn kc_merge_migrated(mut db: sqlite.Db, mut metas: Vec<EndpointMeta>, saved: Vec<str>, disabled: Vec<str>)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !kc_table_exists(mut db, "migrated_providers")? { return }
+    if !kc_table_exists(mut db, "accounts")? || !kc_table_exists(mut db, "transfer_options")? { return }
+    let st = db.prepare("${KC_MIG_COLS} ORDER BY mp.account")?
+    defer { let _ = try st.close() }
+    while st.step()? {
+        let acct = st.text(0)?
+        if acct == "" || disabled.contains(acct) { continue }
+        let prov = std.text.ascii_lower_str(st.text(1)?)
+        let cred = st.text(3)?
+        let ihost = st.text(5)?
+        let fixture = st.int(17)? != 0
+        if fixture { continue }
+        if (prov == "" || prov == "local" || prov == "synthetic") && cred == "" && ihost == "" { continue }
+        let from_saved = saved.contains(acct)
+        let idx = metas.len()
+        for i in 0..metas.len() {
+            if metas[i].account == acct { idx = i; break }
+        }
+        if idx < metas.len() {
+            kc_apply_migrated_row(mut db, st, mut metas[idx], from_saved)?
+        } else {
+            let m = EndpointMeta { account: acct.clone() }
+            kc_apply_migrated_row(mut db, st, mut m, false)?
+            metas.push(move m)
+        }
+    }
+}
+
+priv fn kc_fill_from_migrated(mut db: sqlite.Db, mut meta: EndpointMeta, from_saved: bool) needs { sqlite.SqliteSys } {
+    if meta.account == "" { return }
+    let _ = try {
+        if !kc_table_exists(mut db, "migrated_providers")? { return }
+        if !kc_table_exists(mut db, "accounts")? || !kc_table_exists(mut db, "transfer_options")? { return }
+        let st = db.prepare("${KC_MIG_COLS} WHERE mp.account=?1 LIMIT 1")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, meta.account)?
+        if st.step()? {
+            kc_apply_migrated_row(mut db, st, mut meta, from_saved)?
+        }
+    } catch { sqlite.SqliteError { .. } => () }
+}
+
+// ---- Strictly read-only Rust `inbox.sqlite` handle lookup ----
+// Reads only non-secret UUID credential handles and endpoint rows from `profile_dir/inbox.sqlite`.
+// Never creates, modifies, or deletes `inbox.sqlite` or any legacy Keychain entry.
+
+priv fn kc_parse_kv_google_client(raw: str) -> (str, str) {
+    let cid = ""
+    let csec = ""
+    for line in raw.split("\n") {
+        let s: str = line.trim().clone()
+        if s == "" || s.starts_with("#") { continue }
+        if s.starts_with("export ") { s = s[7..s.len()].trim().clone() }
+        let eq = std.text.find_byte_in(s, 0, s.len(), '=')
+        if eq == 0 || eq >= s.len() { continue }
+        let k: str = s[0..eq].trim().clone()
+        let v: str = s[eq + 1..s.len()].trim().clone()
+        if v.len() >= 2 && ((v.starts_with("\"") && v.ends_with("\"")) || (v.starts_with("'") && v.ends_with("'"))) {
+            v = v[1..v.len() - 1].clone()
+        }
+        if k == "GOOGLE_CLIENT_ID" && cid == "" { cid = v.clone() }
+        else if k == "GOOGLE_CLIENT_SECRET" && csec == "" { csec = v.clone() }
+    }
+    (cid, csec)
+}
+
+priv fn kc_fill_from_rust_db(profile_dir: str, mut meta: EndpointMeta) needs { sqlite.SqliteSys } {
+    if profile_dir == "" || profile_dir == ":memory:" { return }
+    let rdb = sqlite.Db.open_readonly("${profile_dir}/inbox.sqlite") catch { _ => return }
+    defer { sqlite.Db.close(move rdb) ?? () }
+    let _ = try {
+        if meta.kind == "gmail" || meta.kind == "google" {
+            if kc_table_exists(mut rdb, "google_accounts")? && kc_table_exists(mut rdb, "accounts")? {
+                let st = rdb.prepare("SELECT g.a, coalesce(g.credential,''), coalesce(g.config_path,'')
+                    FROM google_accounts g LEFT JOIN accounts a ON a.id=g.a
+                    WHERE g.a=?1 OR (?2<>'' AND lower(coalesce(a.endpoint,''))=lower(?2))
+                    LIMIT 1")?
+                defer { let _ = try st.close() }
+                st.bind_text(1, meta.account)?
+                st.bind_text(2, meta.address)?
+                if st.step()? {
+                    let ra = st.text(0)?
+                    let cred = st.text(1)?
+                    let cfg = st.text(2)?
+                    if meta.legacy_key == "" { meta.legacy_key = cred }
+                    if cfg.starts_with("client:") && kc_table_exists(mut rdb, "google_clients")? {
+                        let cid = cfg[7..cfg.len()]
+                        let ckey = post.find_text(mut rdb, "SELECT coalesce(credential,'') FROM google_clients WHERE id=?1",
+                            [.Text(cid.clone())])? ?? ""
+                        if meta.legacy_client_key == "" { meta.legacy_client_key = ckey }
+                    }
+                    if kc_table_exists(mut rdb, "modify_grant")? && kc_col_exists(mut rdb, "modify_grant", "enabled")? {
+                        let en = post.find_int(mut rdb, "SELECT coalesce(enabled,0) FROM modify_grant WHERE a=?1",
+                            [.Text(ra.clone())])? ?? 0
+                        if en != 0 {
+                            meta.write = true
+                            meta.send = true
+                        }
+                    }
+                }
+            }
+        } else if kc_table_exists(mut rdb, "imap_accounts")? {
+            let has_oauth = kc_col_exists(mut rdb, "imap_accounts", "oauth")?
+            let sql = if has_oauth {
+                "SELECT a, coalesce(credential,''), coalesce(host,''), port, coalesce(tls,'tls'), coalesce(username,''), coalesce(oauth,'')
+                 FROM imap_accounts WHERE a=?1 OR (?2<>'' AND lower(username)=lower(?2) AND (?3='' OR lower(host)=lower(?3))) LIMIT 1"
+            } else {
+                "SELECT a, coalesce(credential,''), coalesce(host,''), port, coalesce(tls,'tls'), coalesce(username,''), ''
+                 FROM imap_accounts WHERE a=?1 OR (?2<>'' AND lower(username)=lower(?2) AND (?3='' OR lower(host)=lower(?3))) LIMIT 1"
+            }
+            let st = rdb.prepare(sql)?
+            defer { let _ = try st.close() }
+            st.bind_text(1, meta.account)?
+            st.bind_text(2, if meta.user != "" { meta.user.clone() } else { meta.address.clone() })?
+            st.bind_text(3, meta.host)?
+            if st.step()? {
+                let ra = st.text(0)?
+                if meta.legacy_key == "" { meta.legacy_key = st.text(1)? }
+                if meta.host == "" { meta.host = st.text(2)? }
+                if meta.port == 0 { meta.port = st.u64(3)?.to_u16() }
+                let tls = st.text(4)?
+                if tls != "" { meta.tls = if tls.eq_ignore_ascii_case("starttls") { "starttls" } else { "tls" } }
+                if meta.user == "" { meta.user = st.text(5)? }
+                let oauth_json = st.text(6)?
+                if oauth_json != "" {
+                    let ob: [u8] = oauth_json
+                    let ov = std.json.decode_value_bytes(ob, 4) ?? std.json.Value.Null
+                    if ov is .Object { .. } {
+                        let app = kc_jstr(ov, "app")
+                        let tenant = kc_jstr(ov, "tenant")
+                        if app != "" {
+                            meta.oauth = true
+                            meta.kind = "microsoft"
+                            if meta.client_id == "" { meta.client_id = app }
+                            if meta.tenant == "" { meta.tenant = tenant }
+                        }
+                    }
+                }
+                if kc_table_exists(mut rdb, "smtp_settings")? {
+                    let ss = rdb.prepare("SELECT coalesce(host,''), port, starttls, coalesce(username,''), coalesce(credential,'')
+                        FROM smtp_settings WHERE a=?1 LIMIT 1")?
+                    defer { let _ = try ss.close() }
+                    ss.bind_text(1, ra)?
+                    if ss.step()? {
+                        let sh = ss.text(0)?
+                        if sh != "" {
+                            if meta.smtp_host == "" { meta.smtp_host = sh }
+                            if meta.smtp_port == 0 { meta.smtp_port = ss.u64(1)?.to_u16() }
+                            meta.smtp_tls = if ss.int(2)? != 0 { "starttls" } else { "tls" }
+                            if meta.smtp_user == "" { meta.smtp_user = ss.text(3)? }
+                            if meta.legacy_smtp_key == "" { meta.legacy_smtp_key = ss.text(4)? }
+                            meta.send = true
+                        }
+                    }
+                }
+            }
+        }
+    } catch { sqlite.SqliteError { .. } => () }
+}

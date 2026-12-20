@@ -1,0 +1,365 @@
+/// MIME content headers, RFC 2231 parameter continuations and multipart boundaries.
+namespace letter
+
+/// A type and subtype, still in the wire buffer so the strict reader can check what follows.
+@derive(Copy, Eq)
+pub struct MimeMedia {
+    major: Cut
+    minor: Cut
+}
+
+/// Reads the two tokens of a media type, allowing comments around the slash.
+pub fn mime_media(raw: [u8], at: u64, end: u64) -> Option<MimeMedia> {
+    let a = skip_cfws(raw, at, end)
+    let b = token_end(raw, a, end)
+    if a == b { return .None }
+    let slash = skip_cfws(raw, b, end)
+    if slash >= end || raw[slash] != '/' { return .None }
+    let c = skip_cfws(raw, slash + 1, end)
+    let d = token_end(raw, c, end)
+    if c == d { return .None }
+    .Some(MimeMedia { major: Cut { at: a, end: b }, minor: Cut { at: c, end: d } })
+}
+
+/// Joins just the two media tokens, without their comments, blanks or parameters.
+pub fn mime_media_text(raw: [u8], media: MimeMedia) -> str {
+    let major = text_lossy(raw, media.major.at, media.major.end)
+    let minor = text_lossy(raw, media.minor.at, media.minor.end)
+    "${major}/${minor}"
+}
+
+/// The next semicolon outside comments and quoted strings, or the end of this field.
+pub fn mime_segment_end(raw: [u8], at: u64, end: u64) -> u64 {
+    let i = at
+    while i < end {
+        if raw[i] == ';' { break }
+        if raw[i] == '(' {
+            i = comment_end(raw, i, end)
+        } else if raw[i] == '"' {
+            i = quoted_end(raw, i, end)
+        } else {
+            i += 1
+        }
+    }
+    i
+}
+
+/// Keeps internal blanks in a bare filename but drops trailing blanks and comments.
+fn mime_value_end(raw: [u8], at: u64, end: u64) -> u64 {
+    if at < end && raw[at] == '"' { return quoted_end(raw, at, end) }
+    let i = at
+    let stop = at
+    while i < end {
+        if is_fws(raw[i]) {
+            i += 1
+        } else if raw[i] == '(' {
+            i = comment_end(raw, i, end)
+        } else {
+            i = if raw[i] == '"' { quoted_end(raw, i, end) } else { i + 1 }
+            stop = i
+        }
+    }
+    stop
+}
+
+/// Appends the wire bytes of one value, unescaping quoted pairs before percent decoding.
+pub fn mime_value_bytes(raw: [u8], value: Cut, mut out: std.bytes.Bytes) {
+    if value.at < value.end && raw[value.at] == '"' {
+        push_unquoted(mut out, raw, value.at, value.end)
+    } else {
+        out.push_bytes(raw[value.at..value.end])
+    }
+}
+
+/// Reads a continuation index in the range of the Rust reader's unsigned 32-bit number.
+pub fn mime_number(raw: [u8], at: u64, end: u64) -> Option<u64> {
+    if at >= end { return .None }
+    let n: u64 = 0
+    for i in at..end {
+        if !is_digit(raw[i]) { return .None }
+        n = n * 10 + (raw[i] - '0').to_u64()
+        if n > 4_294_967_295 { return .None }
+    }
+    .Some(n)
+}
+
+/// Appends percent-decoded bytes. A broken escape stays byte for byte as written.
+fn mime_percent(raw: [u8], at: u64, end: u64, mut out: std.bytes.Bytes) {
+    let i = at
+    while i < end {
+        if raw[i] == '%' && end - i >= 3 {
+            let h = hex_val(raw[i + 1])
+            let l = hex_val(raw[i + 2])
+            if h < 16 && l < 16 {
+                out.push_byte((h << 4) | l)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(raw[i])
+        i += 1
+    }
+}
+
+/// Appends one RFC 2231 piece. Only an encoded first piece can supply charset'language'.
+pub fn mime_append(raw: [u8], value: Cut, encoded: bool, first: bool, mut out: std.bytes.Bytes) -> str {
+    if !encoded {
+        mime_value_bytes(raw, value, mut out)
+        return ""
+    }
+    let bytes = std.bytes.Bytes.with_capacity(value.len())
+    mime_value_bytes(raw, value, mut bytes)
+    let n = bytes.len()
+    let start: u64 = 0
+    let charset: str = ""
+    if first {
+        let a = std.bytes.find_byte(bytes, 0, n, '\'')
+        if a < n {
+            let b = std.bytes.find_byte(bytes, a + 1, n, '\'')
+            if b < n {
+                charset = text_lossy(bytes, 0, a)
+                start = b + 1
+            }
+        }
+    }
+    mime_percent(bytes, start, n, mut out)
+    charset
+}
+
+/// A numbered piece of one parameter; the value still includes any enclosing quotes.
+@derive(Copy, Eq)
+struct MimePiece {
+    value: Cut
+    encoded: bool
+}
+
+/// Reads one parameter. An extended value wins over a contiguous run of pieces, then plain.
+/// Collect offsets first: a UTF-8 sequence can cross a boundary between two encoded pieces.
+fn mime_param(raw: [u8], at: u64, end: u64, key: str) -> Option<str> {
+    let plain: Option<Cut> = .None
+    let pieces: Vec<Option<MimePiece>> = []
+    let semi = mime_segment_end(raw, at, end)
+    while semi < end {
+        let start = semi + 1
+        semi = mime_segment_end(raw, start, end)
+        let a = skip_cfws(raw, start, semi)
+        let b = token_end(raw, a, semi)
+        if b - a < key.len() { continue }
+        let suffix = a + key.len()
+        if !std.bytes.eq_ignore_ascii_case(raw, a, suffix, key) { continue }
+        if suffix < b && raw[suffix] != '*' { continue }
+        let eq = skip_cfws(raw, b, semi)
+        if eq >= semi || raw[eq] != '=' { continue }
+        let v = skip_cfws(raw, eq + 1, semi)
+        if v >= semi { continue }
+        let value = Cut { at: v, end: mime_value_end(raw, v, semi) }
+        if suffix == b {
+            if plain is .None { plain = .Some(value) }
+            continue
+        }
+        if suffix + 1 == b {
+            let out = std.bytes.Bytes.new()
+            let label = mime_append(raw, value, true, true, mut out)
+            return .Some(charset_decode(out, label))
+        }
+        let encoded = raw[b - 1] == '*'
+        let stop = if encoded { b - 1 } else { b }
+        let digits = suffix + 1
+        if stop > digits + 1 && raw[digits] == '0' { continue }
+        let .Some(index) = mime_number(raw, digits, stop) else { continue }
+        if index >= 64 { continue }
+        while pieces.len() <= index { pieces.push(.None) }
+        if pieces[index] is .Some(old) && (old.encoded || !encoded) { continue }
+        pieces[index] = .Some(MimePiece { value, encoded })
+    }
+    let joined = std.bytes.Bytes.new()
+    let charset: str = ""
+    for i in 0..pieces.len() {
+        let .Some(piece) = pieces[i] else { break }
+        let label = mime_append(raw, piece.value, piece.encoded, i == 0, mut joined)
+        if i == 0 { charset = label }
+    }
+    if joined.len() > 0 { return .Some(charset_decode(joined, charset)) }
+    if plain is .Some(value) {
+        let bytes = std.bytes.Bytes.with_capacity(value.len())
+        mime_value_bytes(raw, value, mut bytes)
+        return .Some(words_decode(bytes, 0, bytes.len()))
+    }
+    .None
+}
+
+/// The boundary parameter's bytes as written, its quotes and quoted pairs undone and nothing
+/// else decoded: a delimiter line is compared with it byte for byte. Blanks at its end go (a
+/// boundary may not end in one, and a delimiter line may carry padding). RFC 2231's `boundary*`
+/// forms are read only when there is no plain `boundary=`.
+fn mime_boundary(raw: [u8], at: u64, end: u64) -> Vec<u8> {
+    let semi = mime_segment_end(raw, at, end)
+    while semi < end {
+        let start = semi + 1
+        semi = mime_segment_end(raw, start, end)
+        let a = skip_cfws(raw, start, semi)
+        let b = token_end(raw, a, semi)
+        if b - a != 8 || !std.bytes.eq_ignore_ascii_case(raw, a, b, "boundary") { continue }
+        let eq = skip_cfws(raw, b, semi)
+        if eq >= semi || raw[eq] != '=' { continue }
+        let v = skip_cfws(raw, eq + 1, semi)
+        if v >= semi { continue }
+        let out = std.bytes.Bytes.new()
+        mime_value_bytes(raw, Cut { at: v, end: mime_value_end(raw, v, semi) }, mut out)
+        let keep = out.len()
+        while keep > 0 && is_wsp(out.byte(keep - 1)) { keep -= 1 }
+        out.truncate(keep)
+        return out.into_vec()
+    }
+    std.bytes.of_str(mime_param(raw, at, end, "boundary") ?? "")
+}
+
+/// What the part asks the reader to do with it. Unknown dispositions mean attachment.
+@derive(Copy, Eq)
+pub enum MimeDisposition {
+    Missing
+    Inline
+    Attachment
+}
+
+/// How to undo a part's transfer encoding.
+@derive(Copy, Eq)
+pub enum MimeEncoding {
+    Identity
+    Base64
+    Quoted
+    Unknown
+}
+
+/// The headers that determine how to walk or display one entity.
+@derive(Eq, Clone)
+pub struct MimeHead {
+    kind: str = "text/plain"
+    charset: str = ""
+    boundary: Vec<u8> = []
+    name: str = ""
+    disposition: MimeDisposition = MimeDisposition.Missing
+    encoding: MimeEncoding = MimeEncoding.Identity
+    cid: str = ""
+    signed_data: bool = false
+}
+
+/// The first token of a field, folded to lowercase.
+pub fn mime_token_text(raw: [u8], value: Cut) -> str {
+    let at = skip_cfws(raw, value.at, value.end)
+    std.text.ascii_lower_str(text_lossy(raw, at, token_end(raw, at, value.end)))
+}
+
+/// A bare Content-ID, with one pair of brackets removed and no controls or white space.
+fn mime_cid(raw: [u8], value: Cut) -> str {
+    let a = skip_fws(raw, value.at, value.end)
+    let b = trim_end(raw, a, value.end)
+    if b - a >= 2 && raw[a] == '<' && raw[b - 1] == '>' {
+        a += 1
+        b -= 1
+    }
+    if a >= b || b - a > 256 || !std.bytes.is_valid_utf8(raw[a..b]) { return "" }
+    let cid = text_lossy(raw, a, b)
+    for c in cid.chars() {
+        if c <= 32 || c == '<' || c == '>' || (c >= 127 && c <= 160) || c == 0x1680
+            || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F
+            || c == 0x205F || c == 0x3000 {
+            return ""
+        }
+    }
+    cid
+}
+
+/// Reads the last occurrence of each content header. A missing type defaults to plain text.
+pub fn mime_head(raw: [u8], at: u64, end: u64) -> MimeHead {
+    let head = MimeHead {}
+    if field_last(raw, at, end, "Content-Type") is .Some(t) {
+        if mime_media(raw, t.at, t.end) is .Some(media) {
+            head.kind = mime_clean(mime_media_text(raw, media))
+        } else {
+            head.kind = "application/octet-stream"
+        }
+        let label = mime_param(raw, t.at, t.end, "charset") ?? ""
+        let charset = label.trim()
+        if charset.len() > 0 && charset.len() <= 80 { head.charset = charset }
+        head.boundary = mime_boundary(raw, t.at, t.end)
+        head.name = mime_param(raw, t.at, t.end, "name") ?? ""
+        let smime = mime_param(raw, t.at, t.end, "smime-type") ?? ""
+        head.signed_data = std.text.eq_ignore_ascii_case(smime, "signed-data")
+    }
+    if field_last(raw, at, end, "Content-Disposition") is .Some(d) {
+        let token = mime_token_text(raw, d)
+        if token == "inline" {
+            head.disposition = .Inline
+        } else if token.len() > 0 {
+            head.disposition = .Attachment
+        }
+        if mime_param(raw, d.at, d.end, "filename") is .Some(name) { head.name = name.clone() }
+    }
+    if field_last(raw, at, end, "Content-Transfer-Encoding") is .Some(e) {
+        let token = mime_token_text(raw, e)
+        head.encoding = match token {
+            "base64" => MimeEncoding.Base64
+            "quoted-printable" => MimeEncoding.Quoted
+            "7bit" => MimeEncoding.Identity
+            "8bit" => MimeEncoding.Identity
+            "binary" => MimeEncoding.Identity
+            _ => MimeEncoding.Unknown
+        }
+    }
+    if field_last(raw, at, end, "Content-ID") is .Some(c) { head.cid = mime_cid(raw, c) }
+    head
+}
+
+/// A whole delimiter line, including its line break. Only spaces and tabs may pad it.
+/// The answer is true for the closing delimiter and false for an ordinary one.
+pub fn mime_delimiter(raw: [u8], at: u64, end: u64, boundary: [u8]) -> Option<bool> {
+    let e = end
+    if e > at && raw[e - 1] == '\n' { e -= 1 }
+    if e > at && raw[e - 1] == '\r' { e -= 1 }
+    if e - at < 2 || raw[at] != '-' || raw[at + 1] != '-' { return .None }
+    let i = at + 2
+    if boundary.len() > e - i || !std.bytes.eq(raw[i..i + boundary.len()], boundary) { return .None }
+    i += boundary.len()
+    let close = e - i >= 2 && raw[i] == '-' && raw[i + 1] == '-'
+    if close { i += 2 }
+    if skip_wsp(raw, i, e) == e { .Some(close) } else { .None }
+}
+
+/// Splits a multipart, leaving the line break before each delimiter with the delimiter.
+/// With no closing delimiter the last part runs to the end of the body.
+pub fn mime_parts(raw: [u8], at: u64, end: u64, boundary: [u8], mut out: Vec<Cut>) -> bool {
+    let seen = false
+    let start = at
+    let i = at
+    while i < end {
+        let line = body_line(raw, i, end)
+        if mime_delimiter(raw, i, line.end, boundary) is .Some(close) {
+            if seen && out.len() < MAX_PARTS {
+                let stop = i
+                if stop > start && raw[stop - 1] == '\n' {
+                    stop -= 1
+                    if stop > start && raw[stop - 1] == '\r' { stop -= 1 }
+                }
+                out.push(Cut { at: start, end: stop })
+            }
+            if close || out.len() >= MAX_PARTS { return true }
+            seen = true
+            start = line.end
+        }
+        i = line.end
+    }
+    if seen && out.len() < MAX_PARTS { out.push(Cut { at: start, end }) }
+    seen
+}
+
+/// At the part limit distinguish a closing delimiter from the start of a skipped child.
+pub fn mime_more(raw: [u8], last: Cut, end: u64, boundary: [u8]) -> bool {
+    let i = last.end
+    if i < end && raw[i] == '\r' { i += 1 }
+    if i < end && raw[i] == '\n' { i += 1 }
+    if i >= end { return false }
+    let line = body_line(raw, i, end)
+    if mime_delimiter(raw, i, line.end, boundary) is .Some(close) { return !close }
+    false
+}

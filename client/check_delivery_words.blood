@@ -1,0 +1,139 @@
+/// A delivery test in words: how a test stands in its own menu, in the notice and in its row
+/// of the Outbox, why queueing or canceling one was refused, and what the notice says right
+/// after one is queued. Pure functions over what the service and the store answered: what the
+/// store did not prove reads as unknown, never as sent or delivered.
+namespace crypt
+
+/// What a proven test says: both copies are here, and for a reply they share the conversation
+/// of the message it answers.
+fn cdw_confirmed(reply: bool) -> str {
+    if reply {
+        return "Delivery confirmed: both copies are here, in the conversation of the message it answers."
+    }
+    "Delivery confirmed: its Sent copy and its Inbox copy are both here."
+}
+
+/// Why a check asked before the store saw the message accepted has nothing to confirm yet.
+fn cdw_unaccepted(phase: OutPhase) -> str {
+    match phase {
+        .Sending => "It's being handed over now. Check its delivery once it has gone."
+        .Checking | .Unsure => "Crypt isn't sure it was sent, so its delivery can't be confirmed yet."
+        _ => "Not sent yet, so there's nothing to confirm. Send this message first."
+    }
+}
+
+/// Why a test is not proven yet: either it has not been accepted, or a copy or conversation
+/// part is still missing from the mail on this device. A test an account sent to itself has one
+/// account to check for new mail in.
+fn cdw_waiting(it: OutItem, phase: OutPhase, r: CheckResult) -> str {
+    if !r.read { return cdw_unaccepted(phase) }
+    if !r.sent && !r.inbox {
+        if it.account == it.check_to { return "Sent, but neither copy is here yet. Check for new mail, then check again." }
+        return "Sent, but neither copy is here yet. Check for new mail in both accounts, then check again."
+    }
+    if r.sent && !r.inbox {
+        return "Its Sent copy is here; its Inbox copy isn't yet. Check for new mail, then check again."
+    }
+    if !r.sent && r.inbox {
+        return "Its Inbox copy is here; its Sent copy isn't yet. Check for new mail, then check again."
+    }
+    "Both copies are here, but not in one conversation with the message it answers."
+}
+
+/// Why the check itself could not be made, without claiming anything about the test.
+fn cdw_failed(fault: OutFault) -> str {
+    match fault {
+        .Busy => "Crypt is busy. Try the check again in a moment."
+        .Storage => "The check couldn't read the mail on this device."
+        .Closed => "No answer came. Try the check again."
+        _ => "The check couldn't be made. Try again."
+    }
+}
+
+/// What the store's last answer about test `it` says of its delivery.
+fn cdw_verdict(it: OutItem, phase: OutPhase, r: CheckResult) -> str {
+    match r.verdict {
+        .Asking => "Checking its delivery…"
+        .Confirmed => cdw_confirmed(it.reply)
+        .Waiting => cdw_waiting(it, phase, r)
+        .Ambiguous => {
+            "Can't be confirmed: more than one message could be this test's copy, or the receiving account's address changed."
+        }
+        .Refused => {
+            if it.state == OutState.Rejected { "The server refused this test, so nothing was delivered." }
+            else { "This test was taken back or changed elsewhere, so nothing is confirmed." }
+        }
+        .Failed => cdw_failed(r.fault)
+    }
+}
+
+/// How test `it` stands in full, for its own menu's banner and for the notice: what the store
+/// last proved or answered of it, or its standing in the Outbox before any check is asked.
+pub fn cd_words(it: OutItem, phase: OutPhase, result: Option<CheckResult>, ordinary: str) -> str {
+    if it.confirmed && phase == OutPhase.Gone { return cdw_confirmed(it.reply) }
+    if result is .Some(r) { return cdw_verdict(it, phase, r) }
+    if phase == OutPhase.Gone { return "Sent. Check for new mail, then check its delivery." }
+    if ordinary.len() == 0 { return "Delivery test" }
+    "Delivery test · ${ordinary}"
+}
+
+/// How a test that went stands in the few words a row of the Outbox has room for; `""` while
+/// it has not left yet, so the row keeps the ordinary Outbox words instead.
+pub fn cd_brief(it: OutItem, phase: OutPhase, result: Option<CheckResult>) -> str {
+    if phase != OutPhase.Gone { return "" }
+    if it.confirmed { return "Delivery confirmed" }
+    let .Some(r) = result else { return "Sent · delivery not checked" }
+    match r.verdict {
+        .Asking => "Checking delivery…"
+        .Confirmed => "Delivery confirmed"
+        .Waiting => "Sent · not confirmed yet"
+        .Ambiguous => "Sent · can't be confirmed"
+        .Refused => "Sent · nothing to confirm"
+        .Failed => "Sent · couldn't check"
+    }
+}
+
+/// Why `BeginSendCheck` refused a provider check, by the reason the store named.
+fn cdw_begin_provider(reason: str) -> str {
+    match reason {
+        "pendingMailActions" => {
+            "One of these accounts still has mail or a change waiting. Send or cancel it, then test again."
+        }
+        "fromNotVerified" => "This account can't send from its address yet, so nothing was queued."
+        "noSender" => "This account has no address to send from, so nothing was queued."
+        _ => "The test wasn't queued."
+    }
+}
+
+/// Why queueing a delivery test was refused (`BeginSendCheck`). Says that nothing was queued
+/// except where a lost or unreadable answer leaves that in doubt.
+pub fn cd_begin_refused(why: OutRefusal) -> str {
+    match why.kind {
+        .Provider => cdw_begin_provider(why.reason)
+        .Invalid => "These accounts can't be tested: one is gone, or they share an address."
+        .ReadOnly => "This account can't queue mail from here, so nothing was queued."
+        .Offline => "One of these accounts is switched off, so nothing was queued."
+        .Stale => "These accounts changed. Start the test again."
+        .Busy => "Crypt is busy. Try again in a moment."
+        .Storage => "Mail couldn't be saved on this device, so nothing was queued."
+        .Closed => "No answer came. Check the Outbox for the test."
+        .Unread => "Unreadable answer. Check the Outbox for the test."
+        _ => "The test wasn't queued."
+    }
+}
+
+/// Why a held delivery test could not be taken back (`DiscardHeldSend`).
+pub fn cd_discard_refused(why: OutRefusal) -> str {
+    match why.kind {
+        .Stale | .Invalid => "It's too late to take this test back."
+        .Busy => "Crypt is busy. Try again in a moment."
+        .Closed => "No answer came. Check the Outbox."
+        _ => "The test couldn't be taken back."
+    }
+}
+
+/// What the notice says right after a test is queued, beside its Undo button.
+pub fn cd_queued_words(it: OutItem) -> str {
+    if it.to.len() == 0 { return "Test queued. Send it from the Outbox." }
+    "Test queued for ${it.to}. Send it from the Outbox."
+}

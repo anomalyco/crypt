@@ -1,0 +1,195 @@
+/// The recipients of the message being written, as three of the Rust app's composer keys
+/// move them, or the keys among them: Add Cc and Bcc (Shift-Command-C, and the command
+/// menu's row), To (Shift-Command-O) and Move to Bcc (Shift-Command-I).
+///
+/// Move to Bcc is for an introduction: who was copied (the people introduced) becomes To, and
+/// who was in To (the introducer) is hidden in Bcc, beside whoever was hidden there already.
+/// Only the person's own Shift-Command-I asks it: no menu's row, link or answer of the
+/// service does. `rcp_move_plan` reads To, Cc and Bcc as they stand and gives the words the
+/// move would leave in To and in Bcc, or why there is no move to make. It changes nothing.
+///
+/// The move is whole or not made. Someone must be in Cc and someone in To, every entry of the
+/// three fields must be one whole address (text.blood `parse_recipients`, as Send asks), and
+/// nobody may be in both To and Cc, who could not be both shown and hidden. Otherwise the
+/// fields stay exactly as they are and the composer's foot says why. Entries move as they
+/// were typed. Nobody is listed twice in To or added twice to Bcc (addresses are compared
+/// with ASCII letter case apart), and Bcc keeps the entries it had, in their order, ahead of
+/// the ones that join it.
+///
+/// Only an open draft that can be typed in is changed, and only once the service's own draft
+/// is here: its recipients would fill a field the move had emptied (wire.blood `wire_adopt`).
+/// The change is an edit like a typed one (`draft_edited`): the quiet-moment save takes it at
+/// the draft's own revision, and nothing is sent. The notice says "Moved to Bcc" and names no
+/// one: who is hidden is read in the Bcc row, which shows.
+namespace crypt
+
+/// What Move to Bcc would do with To, Cc and Bcc as they stand (`rcp_move_plan`): the move,
+/// or why there is none to make.
+pub enum BccMove {
+    /// The move: To's new words (who was copied) and Bcc's (who was hidden there, then who was
+    /// in To). Cc is left with nothing.
+    Moved { to: str, bcc: str }
+    /// Nobody is in Cc: there is no one to become To.
+    NoCc
+    /// Nobody is in To: there is no one to hide.
+    NoTo
+    /// An entry that is not one whole address, as typed.
+    Check { raw: str }
+    /// An address that is in To and in Cc at once, as Cc has it.
+    Both { address: str }
+}
+
+/// Whether `address` is among `list`, ASCII letter case apart.
+fn rcp_has(list: Vec<str>, address: str) -> bool {
+    for a in list {
+        if a.eq_ignore_ascii_case(address) { return true }
+    }
+    false
+}
+
+/// Reads To, Cc and Bcc as they stand and plans Move to Bcc. Nothing is planned unless
+/// someone is in Cc and someone in To, every entry of the three fields is one whole address
+/// and nobody is in both To and Cc. Then To is who was copied, in Cc's order and once each,
+/// and Bcc is who it had, as it had them, followed by who was in To and not in Bcc already.
+/// Every entry is kept as it was typed. A Bcc nobody joins comes back as it was given, to the
+/// byte.
+pub fn rcp_move_plan(to: str, cc: str, bcc: str) -> BccMove {
+    let was_to = parse_recipients(to)
+    let was_cc = parse_recipients(cc)
+    let was_bcc = parse_recipients(bcc)
+    if was_cc.len() == 0 { return .NoCc }
+    if was_to.len() == 0 { return .NoTo }
+    for r in was_to { if !r.ok { return .Check { raw: r.raw.clone() } } }
+    for r in was_cc { if !r.ok { return .Check { raw: r.raw.clone() } } }
+    for r in was_bcc { if !r.ok { return .Check { raw: r.raw.clone() } } }
+    let leaving: Vec<str> = []
+    for r in was_to { leaving.push(r.address.clone()) }
+    for r in was_cc {
+        if rcp_has(leaving, r.address) { return .Both { address: r.address.clone() } }
+    }
+    let shown: Vec<str> = []
+    let entries: Vec<str> = []
+    for r in was_cc {
+        if rcp_has(shown, r.address) { continue }
+        shown.push(r.address.clone())
+        entries.push(r.raw.clone())
+    }
+    let hidden: Vec<str> = []
+    let blind: Vec<str> = []
+    for r in was_bcc {
+        hidden.push(r.address.clone())
+        blind.push(r.raw.clone())
+    }
+    let joined = false
+    for r in was_to {
+        if rcp_has(hidden, r.address) { continue }
+        hidden.push(r.address.clone())
+        blind.push(r.raw.clone())
+        joined = true
+    }
+    let to_now = join_addresses(entries)
+    let bcc_now = if joined { join_addresses(blind) } else { bcc.clone() }
+    .Moved { to: to_now, bcc: bcc_now }
+}
+
+/// An input method has marked text in the message or in one of the composer's fields. It is
+/// not the draft's own yet, and every key is the input method's until it commits, as in the
+/// Rust app: the keys here do nothing meanwhile (shell.blood keeps `Shell.marking`).
+fn rcp_composing(s: Shell) -> bool {
+    if s.in_body && scribe.composing(s.draft.body) { return true }
+    s.marking == fid_to() || s.marking == fid_cc() || s.marking == fid_bcc() || s.marking == fid_subject()
+}
+
+/// Whether a key may show the recipients' rows or change them now: the draft is open and
+/// takes typing, no sheet stands over it (the folders can) and nothing is being composed.
+fn rcp_ready(s: Shell) -> bool {
+    s.draft.open && !s.draft.locked() && !pane_sheet_up(s) && !rcp_composing(s)
+}
+
+/// Gives the field `id` the keys, unless it has them and nothing is about to take them: a
+/// field that keeps the keys keeps its caret where the person left it.
+fn rcp_keys_to(mut s: Shell, id: ui.Id) {
+    if s.focus == id && s.focus_next.is_none() && !s.blur_next { return }
+    s.focus_next = id
+}
+
+/// Add Cc and Bcc (Shift-Command-C, the command menu's row): the Bcc row shows beside Cc,
+/// which always shows here, and Cc takes the keys, as in the Rust app. No field's words
+/// change, so there is nothing to save.
+pub fn rcp_add_cc(mut s: Shell) {
+    if !rcp_ready(s) { return }
+    s.draft.bcc_open = true
+    rcp_keys_to(mut s, fid_cc())
+}
+
+/// Shift-Command-O: To takes the keys.
+pub fn rcp_focus_to(mut s: Shell) {
+    if !rcp_ready(s) { return }
+    rcp_keys_to(mut s, fid_to())
+}
+
+/// What the notice says once Move to Bcc has moved them. It names no one.
+const RCP_MOVED: str = "Moved to Bcc"
+
+/// Gives a field the words a move leaves it. The field is then a new document, as Undo has
+/// it: its own history starts again, so no field can take back its half of a move. A field
+/// whose words stay as they are keeps its selection, and its caret where the person left it.
+/// True when the words changed: the caret then stands after them.
+fn rcp_put(mut f: ui.TextField, words: str) -> bool {
+    if f.value == words {
+        let kept = f.selection
+        f.set(words)
+        f.select(kept.anchor, kept.caret)
+        return false
+    }
+    f.set(words)
+    true
+}
+
+/// The key held, or pressed again, straight after a move: the notice that says the move was
+/// made still stands, and the draft has not changed or been refused anything since.
+fn rcp_just_moved(s: Shell) -> bool {
+    s.notice.on && s.notice.text == RCP_MOVED && s.draft.edited_ms == s.notice.born_ms && s.draft.fault == ""
+}
+
+/// Move to Bcc (Shift-Command-I). A draft that Send, Send later or Escape is already taking
+/// away keeps the recipients the person pressed for, and one the service has not answered
+/// for yet keeps its fields and says so. Then the move is `rcp_move_plan`'s or none: a
+/// refusal changes no field, caret or key, and the composer's foot says why, an address to
+/// fix in the words Send's own check uses.
+pub fn rcp_move_to_bcc(mut s: Shell) {
+    if !rcp_ready(s) { return }
+    if s.draft.send_after_save || s.draft.close_after_save || s.out.later_ms != 0 { return }
+    if s.draft.busy {
+        s.draft.fault = "The draft is still opening."
+        return
+    }
+    if s.draft.id == "" {
+        s.draft.fault = "Save the draft first."
+        return
+    }
+    match rcp_move_plan(s.draft.to.value, s.draft.cc.value, s.draft.bcc.value) {
+        .Moved { to, bcc } => {
+            let in_to = rcp_put(mut s.draft.to, to)
+            let in_cc = rcp_put(mut s.draft.cc, "")
+            let in_bcc = rcp_put(mut s.draft.bcc, bcc)
+            s.draft.bcc_open = true
+            // People offered for a field's last words went with those words.
+            dismiss_people(mut s)
+            draft_edited(mut s)
+            // The field with the keys has new words: its caret is placed again, after them,
+            // unless the keys are already on their way elsewhere.
+            let keys_in = (in_to && s.focus == fid_to()) || (in_cc && s.focus == fid_cc())
+                || (in_bcc && s.focus == fid_bcc())
+            if keys_in && s.focus_next.is_none() { s.focus_next = s.focus }
+            s.say(RCP_MOVED, .Quiet, "", .Nothing, 3000)
+        }
+        // The key still held after a move finds nobody in Cc, and has nothing more to say.
+        .NoCc => {
+            if !rcp_just_moved(s) { s.draft.fault = "Move to Bcc needs someone in Cc." }
+        }
+        .NoTo => s.draft.fault = "Move to Bcc needs someone in To."
+        .Check { raw } => s.draft.fault = "Check the address: ${raw}"
+        .Both { address } => s.draft.fault = "In both To and Cc: ${address}"
+    }
+}

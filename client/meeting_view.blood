@@ -1,0 +1,133 @@
+/// A message's invitation in the reader (docs/style.md, Conversation): one calm block over the
+/// message's own text, in the open column and made of the reader's own parts. A calendar
+/// glyph, then the event's name, who sent it and who is asked, when it is on the person's own
+/// clock (and the organizer's where that reads differently), how often, where, and the
+/// person's answer: Accept, Maybe and Decline where they can answer, what they answered
+/// after, with the way to change it once its reply has gone (while it is held, the notice's
+/// Undo and Z take it back). No box, no fill, no rule: space parts it from the text.
+///
+/// A message with no invitation (or none read yet) declares nothing here. Every word is the
+/// sender's, cleaned when it was read (meeting_wire.blood), and none of it is a link. A key
+/// only sends `Act.Meet`: the reducer alone decides whether an answer leaves (meeting.blood).
+namespace crypt
+
+/// The glyph's box and the air between it and the words.
+const MV_GLYPH: f32 = 16.0
+const MV_GAP: f32 = 10.0
+/// From one line of the block to the next, over its answer, and under it before the text.
+const MV_PITCH: f32 = 3.0
+const MV_OVER_ANSWER: f32 = 7.0
+const MV_UNDER: f32 = 18.0
+/// The answers' keys, as tall as the keys that answer the conversation at its foot.
+const MV_KEY_H: f32 = 32.0
+
+/// The invitation `msg` carries, in the open column over its text.
+pub fn draw_meeting(s: Shell, k: Look, msg: Message, mut v: ui.slab.View<Act>) {
+    let .Some(at) = meet_shown(s, msg.id) else { return }
+    let inv = s.meet.cards[at.card].invites[at.invite]
+    let quiet = font(PT_META, ui.FACE_REGULAR)
+    let body = font(PT_BODY, ui.FACE_REGULAR)
+    let title = meet_title(inv)
+    let box = v.row("meeting", .Fill, .Hug, MV_GAP)
+    v.pad(insets(0.0, 0.0, 0.0, MV_UNDER))
+    v.describe(0, "Invitation: ${title}")
+    // The glyph sits on the name's first line.
+    let mark = v.col("mark", .Fixed(MV_GLYPH), .Hug, 0.0)
+    v.pad(insets(0.0, 3.0, 0.0, 0.0))
+    symbol(mut v, "glyph", "calendar", MV_GLYPH, 13.0, k.muted)
+    v.end(move mark)
+    let words = v.col("words", .Fill, .Hug, MV_PITCH)
+    v.text_box("title", title, .Fill, .Hug, font(PT_BODY, ui.FACE_SEMIBOLD))
+    ink(mut v, k.text)
+    let said = meet_said(s, inv)
+    if said.len() > 0 {
+        v.text_box("said", said, .Fill, .Hug, quiet)
+        ink(mut v, k.muted)
+    }
+    let when = meet_when_words(inv.start, inv.end, inv.all_day, s.clock, s.out.zone)
+    if when.len() > 0 {
+        v.text_box("when", when, .Fill, .Hug, body)
+        ink(mut v, k.body)
+    }
+    if inv.repeats {
+        let often = if inv.often.len() > 0 { inv.often } else { "Repeats" }
+        v.text_box("often", often, .Fill, .Hug, quiet)
+        ink(mut v, k.muted)
+    }
+    if inv.place.len() > 0 {
+        v.text_box("place", inv.place, .Fill, .Hug, body)
+        ink(mut v, k.body)
+    }
+    mv_answer(s, k, at, inv, title, mut v)
+    v.end(move words)
+    v.end(move box)
+}
+
+/// The person's answer, under the facts: what became of the event when nothing is left to
+/// answer; the answer given, with Change answer once its reply has gone; or the three
+/// answers, each a key. Someone who was not asked sees none of it.
+fn mv_answer(s: Shell, k: Look, at: MeetAt, inv: Invite, title: str, mut v: ui.slab.View<Act>) {
+    let quiet = font(PT_META, ui.FACE_REGULAR)
+    let message = s.meet.cards[at.card].message
+    let able = meet_answerable(s, inv)
+    let gone = meet_gone(s, message, inv)
+    if gone != MeetGone.No {
+        let words = meet_gone_words(gone, able)
+        if words.len() > 0 {
+            v.spacer("over_gone", .Fill, .Fixed(MV_OVER_ANSWER - MV_PITCH))
+            v.text_box("gone", words, .Fill, .Hug, quiet)
+            ink(mut v, k.muted)
+        }
+        return
+    }
+    if !able { return }
+    if meet_given(s, at) is .Some(answer) {
+        v.spacer("over_given", .Fill, .Fixed(MV_OVER_ANSWER - MV_PITCH))
+        let row = v.aligned("given", .Fill, .Fixed(MV_KEY_H), 12.0, .Center)
+        let reply = if s.meet.cards[at.card].sending is .Some(_) { "Queuing answer…" }
+            else if meet_held(s, inv) { match answer {
+                .Accepted => "Yes · Queued in Outbox"
+                .Tentative => "Maybe · Queued in Outbox"
+                .Declined => "No · Queued in Outbox"
+            } } else { meet_did(answer) }
+        label(mut v, "did", reply, quiet, k.muted)
+        if s.meet.cards[at.card].sending is .None {
+            if meet_held(s, inv) {
+                // The answer just given has its Undo in the notice and on Z. The block offers
+                // its own only for a reply found still held from before: an earlier run, or an
+                // answer followed since by another.
+                if s.meet.hold.op != inv.held && s.meet.taking != inv.held {
+                    let _ = key_button(mut v, "undo", "Undo", MV_KEY_H, s, Act.Meet { act: .TakeBack { op: inv.held } })
+                    rd_centre(MV_KEY_H, mut v)
+                    v.describe(0, "Take back your answer to ${title}")
+                }
+            } else {
+                let _ = key_button(mut v, "change", "Change answer", MV_KEY_H, s,
+                    Act.Meet { act: .Change { message: message.clone() } })
+                rd_centre(MV_KEY_H, mut v)
+                v.describe(0, title)
+            }
+        }
+        v.end(move row)
+        return
+    }
+    let lead = meet_lead(s, at)
+    if lead.len() > 0 {
+        v.spacer("over_lead", .Fill, .Fixed(MV_OVER_ANSWER - MV_PITCH))
+        v.text_box("lead", lead, .Fill, .Hug, quiet)
+        ink(mut v, k.muted)
+    }
+    v.spacer("over_keys", .Fill, .Fixed(MV_OVER_ANSWER - MV_PITCH))
+    let row = v.aligned("answers", .Fill, .Fixed(MV_KEY_H), 6.0, .Center)
+    mv_key(s, at, "accept", "Accept", Rsvp.Accepted, title, mut v)
+    mv_key(s, at, "maybe", "Maybe", Rsvp.Tentative, title, mut v)
+    mv_key(s, at, "decline", "Decline", Rsvp.Declined, title, mut v)
+    v.end(move row)
+}
+
+/// One answer: a key that says what it answers and, to a screen reader, which event.
+fn mv_key(s: Shell, at: MeetAt, key: str, words: str, answer: Rsvp, title: str, mut v: ui.slab.View<Act>) {
+    let _ = key_button(mut v, key, words, MV_KEY_H, s, Act.Meet { act: .Answer { ask: meet_ask(s, at, answer) } })
+    rd_centre(MV_KEY_H, mut v)
+    v.describe(0, title)
+}

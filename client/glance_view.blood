@@ -1,0 +1,249 @@
+/// A message's fact in the reader (docs/style.md, Conversation): one calm block over the
+/// message's own text, in the open column and made of the reader's own parts, set as the
+/// invitation's block is (meeting_view.blood). A glyph, then the fact in the body's type
+/// (what a receipt comes to, where a parcel is, a flight and its airports, what was booked),
+/// a line or two of detail and one quiet line: the carrier and the tracking number, the
+/// confirmation, the order. No box, no fill, no rule: space parts it from the text.
+///
+/// The block only says what the message says. Nothing in it is a link or a key: it opens
+/// nothing, copies nothing, pays nothing and answers nothing. A message with no fact (nearly
+/// all mail) declares nothing here; neither does the person's own mail, a message the
+/// impostor guard flags (a block would lend it the app's voice), or one whose invitation
+/// already stands in this place. Every word is the sender's, read as data and cleaned when
+/// it was read (glance.blood); a time reads as the sender wrote it, never moved to the
+/// person's own zone (a flight leaves at 9:30 at its airport).
+namespace crypt
+
+/// The glyph's box and the air between it and the words: the invitation block's.
+const GLV_GLYPH: f32 = 16.0
+const GLV_GAP: f32 = 10.0
+/// From one line of the block to the next, and under it before the message's text.
+const GLV_PITCH: f32 = 3.0
+const GLV_UNDER: f32 = 18.0
+
+/// What the block says: the fact, a line of detail, the place, one quiet line, and what a
+/// screen reader says for the whole block. A part that is "" isn't shown.
+pub struct GlanceSaid {
+    title: str = ""
+    detail: str = ""
+    place: str = ""
+    quiet: str = ""
+    label: str = ""
+}
+
+/// Whether message `msg` shows its fact: it has one, read from what it holds now, and
+/// nothing says it shouldn't speak in the app's voice.
+pub fn glance_shown(s: Shell, msg: Message) -> bool {
+    if msg.glance.kind == GlanceKind.Nothing || msg.glance.read == 0 { return false }
+    if msg.from_me || msg.state != TextState.Here { return false }
+    if msg.impostor is .Some(_) { return false }
+    if meet_shown(s, msg.id) is .Some(_) { return false }
+    true
+}
+
+/// The fact `msg` carries, in the open column over its text, `measure` wide.
+pub fn draw_glance(s: Shell, k: Look, msg: Message, measure: f32, mut v: ui.slab.View<Act>) {
+    if !glance_shown(s, msg) { return }
+    let room = ui.nonneg_f32(measure - GLV_GLYPH - GLV_GAP)
+    let said = glance_said(msg.glance, rd_sender(msg), s.clock, room)
+    if said.title.len() == 0 { return }
+    let box = v.row("glance", .Fill, .Hug, GLV_GAP)
+    v.pad(insets(0.0, 0.0, 0.0, GLV_UNDER))
+    v.describe(0, said.label)
+    // The glyph sits on the fact's first line.
+    let mark = v.col("mark", .Fixed(GLV_GLYPH), .Hug, 0.0)
+    v.pad(insets(0.0, 3.0, 0.0, 0.0))
+    symbol(mut v, "glyph", glv_glyph(msg.glance), GLV_GLYPH, 13.0, k.muted)
+    v.end(move mark)
+    let words = v.col("words", .Fill, .Hug, GLV_PITCH)
+    v.text_box("fact", said.title, .Fill, .Hug, font(PT_BODY, ui.FACE_SEMIBOLD))
+    ink(mut v, k.text)
+    if said.detail.len() > 0 {
+        v.text_box("detail", said.detail, .Fill, .Hug, font(PT_BODY, ui.FACE_REGULAR))
+        ink(mut v, k.body)
+    }
+    if said.place.len() > 0 {
+        v.text_box("place", said.place, .Fill, .Hug, font(PT_BODY, ui.FACE_REGULAR))
+        ink(mut v, k.body)
+    }
+    if said.quiet.len() > 0 {
+        v.text_box("quiet", said.quiet, .Fill, .Hug, font(PT_META, ui.FACE_REGULAR))
+        ink(mut v, k.muted)
+    }
+    v.end(move words)
+    v.end(move box)
+}
+
+/// The glyph a fact stands behind.
+fn glv_glyph(g: Glance) -> str {
+    match g.kind {
+        .Package => "shippingbox"
+        .Flight => "airplane"
+        .Booking => glv_booking_glyph(g.booking.kind)
+        .Total => "doc.text"
+        .Nothing => "circle"
+    }
+}
+
+fn glv_booking_glyph(kind: GlanceBookingKind) -> str {
+    match kind {
+        .Event => "ticket"
+        .Restaurant => "fork.knife"
+        .Hotel => "bed.double"
+    }
+}
+
+/// A clock that reads a wall time as it was written: no offset, with the person's own
+/// choice of a 12-hour clock, and "now" as their own wall clock has it, so a date in the
+/// year they are in leaves its year out.
+fn glv_clock(c: Clock) -> Clock {
+    let now = txt_clamp_now_ms(c.now_ms) + txt_clamp_offset_s(c.offset_s) * 1000
+    let shown: u64 = if now > 0 { now.to_u64() } else { 0 }
+    Clock { now_ms: shown, offset_s: 0, hour12: c.hour12, minute: c.minute }
+}
+
+/// A day as the block writes it: "Sat 5 Dec", with its year when that isn't this one.
+fn glv_date(ms: i64, wc: Clock) -> str {
+    let d = txt_civil(ms, 0)
+    let now = txt_civil(txt_clamp_now_ms(wc.now_ms), 0)
+    let wd = txt_weekday_short(d.weekday)
+    let mon = txt_month_short(d.month)
+    if d.year == now.year { "$wd ${d.day} $mon" } else { "$wd ${d.day} $mon ${d.year}" }
+}
+
+/// A wall time in words: its day alone when no time of day was given, else day and time.
+fn glv_when(w: GlanceWall, wc: Clock) -> str {
+    if w.date_only { return glv_date(w.ms, wc) }
+    fmt_full_date(w.ms, wc)
+}
+
+/// A second time after `first`: its time alone when it is on the first's day ("18:05"),
+/// else as `glv_when` has it.
+fn glv_then(first: GlanceWall, w: GlanceWall, wc: Clock) -> str {
+    if w.date_only { return glv_date(w.ms, wc) }
+    if txt_div_euclid(first.ms, 86400000) == txt_div_euclid(w.ms, 86400000) {
+        let d = txt_civil(w.ms, 0)
+        return txt_fmt_time(d.hour, d.minute, wc.hour12)
+    }
+    fmt_full_date(w.ms, wc)
+}
+
+/// One unbroken token (a tracking number, a confirmation, an order number, an amount) as a
+/// line `room` points wide can hold it at `pt`: whole when it fits, else its start and its
+/// end with the middle left out. A narrow reader never has to cut it mid-line.
+fn glv_fit(token: str, pt: f32, room: f32) -> str {
+    middle_fit(token, rd_width(token, pt), room)
+}
+
+/// What a parcel's stage reads as.
+fn glv_stage(stage: GlanceStage) -> str {
+    match stage {
+        .Preparing => "Preparing to ship"
+        .Shipped => "On its way"
+        .OutForDelivery => "Out for delivery"
+        .Delivered => "Delivered"
+        .Problem => "Delivery problem"
+        .Unknown => "Package"
+    }
+}
+
+/// A parcel: where it is (and by when it should arrive, until it has), then who carries it
+/// and its tracking number. With no carrier known, the sender's name stands in its place.
+fn glv_package(p: GlancePackage, sender: str, wc: Clock, room: f32) -> GlanceSaid {
+    let stage = glv_stage(p.stage)
+    let title: str = stage.clone()
+    if p.stage != GlanceStage.Delivered {
+        if p.arrives is .Some(a) { title = "${stage} · arrives by ${glv_when(a, wc)}" }
+    }
+    let who: str = if p.carrier.len() > 0 { p.carrier.clone() } else { gl_clean(sender, 40) }
+    let quiet: str = who.clone()
+    if p.number.len() > 0 {
+        let number = glv_fit(p.number, PT_META, room)
+        quiet = if who.len() > 0 { "${who} · ${number}" } else { number }
+    }
+    let label = "Package: ${title}"
+    GlanceSaid { title, quiet, label }
+}
+
+/// A flight: its number and its airports, when it leaves and arrives, then the airline and
+/// the booking's confirmation.
+fn glv_flight(f: GlanceFlight, wc: Clock, room: f32) -> GlanceSaid {
+    let title: str = if f.from.len() > 0 && f.to.len() > 0 { "${f.number} · ${f.from} to ${f.to}" }
+        else { "Flight ${f.number}" }
+    let detail: str = ""
+    if f.departs is .Some(d) {
+        detail = "Leaves ${glv_when(d, wc)}"
+        if f.arrives is .Some(a) { detail = "Leaves ${glv_when(d, wc)} · arrives ${glv_then(d, a, wc)}" }
+    } else if f.arrives is .Some(a) {
+        detail = "Arrives ${glv_when(a, wc)}"
+    }
+    let quiet: str = f.airline.clone()
+    if f.confirmation.len() > 0 {
+        let code = glv_fit(f.confirmation, PT_META, room)
+        quiet = if f.airline.len() > 0 { "${f.airline} · confirmation ${code}" } else { "Confirmation ${code}" }
+    }
+    let label = "Flight: ${title}"
+    GlanceSaid { title, detail, quiet, label }
+}
+
+/// What a booking is of.
+fn glv_booking_kind(kind: GlanceBookingKind) -> str {
+    match kind {
+        .Event => "Event booking"
+        .Restaurant => "Table booking"
+        .Hotel => "Hotel booking"
+    }
+}
+
+/// A booking: its name (what it is of, when it has none), when it is, where, then what kind
+/// it is and its confirmation.
+fn glv_booking(b: GlanceBooking, wc: Clock, room: f32) -> GlanceSaid {
+    let kind = glv_booking_kind(b.kind)
+    let named = b.name.len() > 0
+    let title: str = if named { b.name.clone() } else { kind.clone() }
+    let detail: str = ""
+    if b.starts is .Some(start) {
+        detail = glv_when(start, wc)
+        if b.ends is .Some(until) { detail = "${glv_when(start, wc)} to ${glv_then(start, until, wc)}" }
+    }
+    let quiet: str = if named { kind.clone() } else { "" }
+    if b.confirmation.len() > 0 {
+        let code = glv_fit(b.confirmation, PT_META, room)
+        quiet = if named { "${kind} · confirmation ${code}" } else { "Confirmation ${code}" }
+    }
+    let label = "${kind}: ${title}"
+    GlanceSaid { title, detail, place: b.place.clone(), quiet, label }
+}
+
+/// A total: the amount as the sender wrote it, then what it is (a receipt, an invoice, a
+/// refund), its order or invoice number and, for an invoice, the day it is due.
+fn glv_total(t: GlanceTotal, wc: Clock, room: f32) -> GlanceSaid {
+    let kind: str = match t.kind {
+        .Receipt => "Receipt"
+        .Invoice => "Invoice"
+        .Refund => "Refund"
+    }
+    let quiet: str = kind.clone()
+    if t.reference.len() > 0 {
+        let number = glv_fit(t.reference, PT_META, room)
+        quiet = if t.kind == GlanceTotalKind.Invoice { "Invoice ${number}" } else { "${kind} · order ${number}" }
+    }
+    if t.kind == GlanceTotalKind.Invoice {
+        if t.due is .Some(due) { quiet = "${quiet} · due ${glv_date(due.ms, wc)}" }
+    }
+    let label = "${kind}: ${t.amount}"
+    GlanceSaid { title: glv_fit(t.amount, PT_BODY, room), quiet, label }
+}
+
+/// What fact `g` says, for a column `room` points wide: `sender` is who the message is from
+/// as its line says it, `c` the person's clock.
+pub fn glance_said(g: Glance, sender: str, c: Clock, room: f32) -> GlanceSaid {
+    let wc = glv_clock(c)
+    match g.kind {
+        .Package => glv_package(g.package, sender, wc, room)
+        .Flight => glv_flight(g.flight, wc, room)
+        .Booking => glv_booking(g.booking, wc, room)
+        .Total => glv_total(g.total, wc, room)
+        .Nothing => GlanceSaid {}
+    }
+}

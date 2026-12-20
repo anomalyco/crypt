@@ -1,0 +1,94 @@
+/// The impostor guard's line in the reader (the store reads the signs: libs/post
+/// impostor.blood): one calm sentence under an open message's header that says who the
+/// message came from and what about that doesn't match. Never a banner, never red words: the
+/// glyph alone carries the warning's colour, as a link card's cautions do. The line offers
+/// nothing to press and changes nothing about the message.
+namespace crypt
+
+/// The air over the line, its glyph's box and the gap to its words: a link card's caution.
+const IMP_OVER: f32 = 6.0
+const IMP_GLYPH: f32 = 16.0
+const IMP_GAP: f32 = 6.0
+/// The longest address or domain a sign may carry (an address is at most 320 bytes).
+const IMP_MAX: u64 = 320
+
+/// Why a message looks like someone it isn't (`ReaderMessage.impostor`).
+@derive(Clone)
+pub enum Impostor {
+    /// The sender's name is someone the person writes to, at `usual`.
+    Name { usual: str }
+    /// The sender's `domain` looks like `like` without being it.
+    Lookalike { domain: str, like: str }
+}
+
+/// A sender's own words as the line may show them: control characters and the marks that
+/// turn text around are left out, so nothing a sender wrote can reorder the sentence. With
+/// `spaces` (a name) each run of spaces is one space and none stands at either end; without
+/// (an address, a domain) there are none.
+fn imp_plain(text: str, spaces: bool) -> str {
+    let out = std.text.with_capacity(text.len())
+    let gap = false
+    for c in text.chars() {
+        if (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) { continue }
+        if std.text.is_whitespace(c) || c < 32 || (c >= 127 && c <= 159) {
+            gap = spaces && out.len() > 0
+            continue
+        }
+        if gap { out.push(" ") }
+        gap = false
+        out.push_char(c)
+    }
+    out
+}
+
+/// A sign's address or domain as the line shows it; "" for none, and for one longer than an
+/// address can be.
+fn imp_text(data: std.json.Value, name: str) -> str {
+    let raw = word(data, name)
+    if raw.len() > IMP_MAX { return "" }
+    imp_plain(raw, false)
+}
+
+/// The sign the service sent with a message: none for null (nearly all mail), and for a sign
+/// this build has no words for.
+fn imp_of(data: std.json.Value) -> Option<Impostor> {
+    let named = field(data, "Name")
+    if !(named is .Null) {
+        let usual = imp_text(named, "usual")
+        if usual == "" { return .None }
+        return .Some(.Name { usual })
+    }
+    let alike = field(data, "Lookalike")
+    if !(alike is .Null) {
+        let domain = imp_text(alike, "domain")
+        let like = imp_text(alike, "like")
+        if domain == "" || like == "" { return .None }
+        return .Some(.Lookalike { domain, like })
+    }
+    .None
+}
+
+/// What the line says of message `m`: the address it came from, and what doesn't match. ""
+/// when the service found no sign.
+fn imp_words(m: Message) -> str {
+    let .Some(sign) = m.impostor else { return "" }
+    let from = imp_plain(m.from_address, false)
+    if from == "" { return "" }
+    match sign {
+        .Name { usual } => "You write to ${imp_plain(post.imp_shown(m.from_name), true)} at ${usual}; this came from ${from}."
+        .Lookalike { domain, like } => "This came from ${from}; ${domain} looks like ${like} but isn't."
+    }
+}
+
+/// The line under an open message's header, when the service found a sign: the caution's
+/// glyph, then the sentence on as many lines as it takes.
+fn draw_impostor(k: Look, m: Message, mut v: ui.slab.View<Act>) {
+    let said = imp_words(m)
+    if said == "" { return }
+    let row = v.row("impostor", .Fill, .Hug, IMP_GAP)
+    v.pad(insets(0.0, IMP_OVER, 0.0, 0.0))
+    symbol(mut v, "glyph", "exclamationmark.triangle", IMP_GLYPH, 13.0, k.bad)
+    v.text_box("words", said, .Fill, .Hug, font(PT_META, ui.FACE_REGULAR))
+    ink(mut v, k.text)
+    v.end(move row)
+}

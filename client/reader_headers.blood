@@ -1,0 +1,235 @@
+/// Compact, read-only message details and headers card, toggled with `i` or "Message details"
+/// in the command menu. Shows From, Reply-To, To, Cc, Date, Subject, Message-ID, Return-Path,
+/// authentication summary (SPF/DKIM/DMARC/domain when present), Delivered-To and size.
+namespace crypt
+
+/// Retained header fields parsed from one `ReaderMessage` payload for the details card.
+pub struct MsgHeaders {
+    message_id: str = ""
+    reply_to: str = ""
+    return_path: str = ""
+    delivered_to: str = ""
+    auth: str = ""
+    to_full: str = ""
+    cc_full: str = ""
+    arrived_at: str = ""
+    automated: str = ""
+}
+
+const RHDR_W: f32 = 560.0
+const RHDR_SIDE: f32 = 22.0
+const RHDR_LABEL_W: f32 = 104.0
+const RHDR_HEAD_H: f32 = 54.0
+const RHDR_MAX_VAL: u64 = 512
+
+fn rhdr_clip(s: str, max: u64) -> str {
+    let trimmed = std.text.trim(s)
+    if trimmed.len() <= max { return trimmed.clone() }
+    trimmed[0..trimmed.floor_char_boundary(max)].clone()
+}
+
+/// Formats a single JSON person object as "Name <addr>" or the bare address/name.
+fn rhdr_person_full(name: str, address: str) -> str {
+    let n = std.text.trim(name)
+    let a = std.text.trim(address)
+    if n.len() > 0 && a.len() > 0 && !n.eq_ignore_ascii_case(a) { return "${n} <${a}>" }
+    if a.len() > 0 { return a.clone() }
+    n.clone()
+}
+
+fn rhdr_people_full(people: std.json.Value) -> str {
+    let out: Vec<str> = []
+    for i in 0..length(people) {
+        let p = wire_at(people, i)
+        let entry = rhdr_person_full(word(p, "name"), word(p, "address"))
+        if entry.len() > 0 { out.push(entry) }
+    }
+    join_addresses(out)
+}
+
+fn rhdr_string_list(list: std.json.Value) -> str {
+    let out: Vec<str> = []
+    for i in 0..length(list) {
+        let v = std.text.trim(wire_string(wire_at(list, i)))
+        if v.len() > 0 { out.push(v.clone()) }
+    }
+    join_addresses(out)
+}
+
+fn rhdr_token_end(b: u8) -> bool {
+    b <= ' ' || b == ';' || b == ',' || b == ')' || b == '(' || b == '<' || b == '>' || b == '"'
+}
+
+fn rhdr_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+/// Extracts the result token after `key=` (e.g. `spf=pass`) from lowercased Authentication-Results.
+fn rhdr_auth_value(low: str, raw: str, key: str) -> str {
+    let needle = "${key}="
+    let m = needle.len()
+    let n = low.len()
+    let from: u64 = 0
+    while from < n {
+        let at = low.find_from(needle, from) ?? n
+        if at >= n { return "" }
+        let ok_before = at == 0 || !rhdr_alnum(low.byte(at - 1))
+        let start = at + m
+        if ok_before && start < n {
+            let end = start
+            while end < n && !rhdr_token_end(raw.byte(end)) { end += 1 }
+            if end > start { return rhdr_clip(raw[start..end].clone(), 32) }
+        }
+        from = start
+    }
+    ""
+}
+
+/// Summarizes `Authentication-Results` and optional `authenticated_domain` into one compact line.
+fn rhdr_auth_summary(raw_auth: str, domain: str) -> str {
+    let parts: Vec<str> = []
+    let trimmed = std.text.trim(raw_auth)
+    if trimmed.len() > 0 {
+        let low = std.text.ascii_lower_str(trimmed.clone())
+        let spf = rhdr_auth_value(low, trimmed, "spf")
+        let dkim = rhdr_auth_value(low, trimmed, "dkim")
+        let dmarc = rhdr_auth_value(low, trimmed, "dmarc")
+        if spf.len() > 0 { parts.push("SPF: ${spf}") }
+        if dkim.len() > 0 { parts.push("DKIM: ${dkim}") }
+        if dmarc.len() > 0 { parts.push("DMARC: ${dmarc}") }
+        if parts.len() == 0 { parts.push(rhdr_clip(trimmed.clone(), 200)) }
+    }
+    let dom = std.text.trim(domain)
+    if dom.len() > 0 { parts.push("signed by ${rhdr_clip(dom.clone(), 120)}") }
+    std.text.join(parts, " · ")
+}
+
+/// Parses `MsgHeaders` from one wire `ReaderMessage` JSON object.
+pub fn rhdr_parse_headers(data: std.json.Value) -> MsgHeaders {
+    let h = field(data, "header")
+    let hs = field(data, "headers")
+    let raw_auth = word(hs, "authentication_results")
+    if raw_auth.len() == 0 { raw_auth = word(hs, "auth_results") }
+    let domain = word(data, "authenticated_domain")
+    MsgHeaders {
+        message_id: rhdr_clip(word(hs, "message_id_header"), RHDR_MAX_VAL)
+        reply_to: rhdr_clip(rhdr_string_list(field(hs, "reply_to")), RHDR_MAX_VAL)
+        return_path: rhdr_clip(word(hs, "return_path"), RHDR_MAX_VAL)
+        delivered_to: rhdr_clip(rhdr_string_list(field(hs, "delivered_to")), RHDR_MAX_VAL)
+        auth: rhdr_auth_summary(raw_auth, domain)
+        to_full: rhdr_clip(rhdr_people_full(field(h, "to")), RHDR_MAX_VAL)
+        cc_full: rhdr_clip(rhdr_people_full(field(h, "cc")), RHDR_MAX_VAL)
+        arrived_at: rhdr_clip(word(h, "arrived_at"), 256)
+        automated: rhdr_clip(word(h, "automated"), 128)
+    }
+}
+
+struct RhdrRow {
+    key: str
+    label: str
+    value: str
+}
+
+fn rhdr_push(mut rows: Vec<RhdrRow>, key: str, label: str, value: str) {
+    let v = std.text.trim(value)
+    if v.len() > 0 { rows.push(RhdrRow { key: key.clone(), label: label.clone(), value: v.clone() }) }
+}
+
+fn rhdr_rows(s: Shell, msg: Message) -> Vec<RhdrRow> {
+    let rows: Vec<RhdrRow> = []
+    let from = rhdr_person_full(msg.from_name, msg.from_address)
+    if from.len() == 0 && msg.from_me { from = "Me" }
+    rhdr_push(mut rows, "from", "From", from)
+    rhdr_push(mut rows, "reply_to", "Reply-To", msg.headers.reply_to)
+    let to_val = if msg.headers.to_full.len() > 0 { msg.headers.to_full.clone() } else { msg.to.clone() }
+    let cc_val = if msg.headers.cc_full.len() > 0 { msg.headers.cc_full.clone() } else { msg.cc.clone() }
+    rhdr_push(mut rows, "to", "To", to_val)
+    rhdr_push(mut rows, "cc", "Cc", cc_val)
+    let when = if msg.date_ms != 0 { fmt_full_date(msg.date_ms, s.clock) } else { msg.when.clone() }
+    rhdr_push(mut rows, "date", "Date", when)
+    let subj = if s.reader.title.len() > 0 { s.reader.title.clone() } else { "(No subject)" }
+    rhdr_push(mut rows, "subject", "Subject", subj)
+    rhdr_push(mut rows, "mid", "Message-ID", msg.headers.message_id)
+    rhdr_push(mut rows, "ret", "Return-Path", msg.headers.return_path)
+    rhdr_push(mut rows, "auth", "Authentication", msg.headers.auth)
+    rhdr_push(mut rows, "deliv", "Delivered-To", msg.headers.delivered_to)
+    if msg.size > 0 { rhdr_push(mut rows, "size", "Size", fmt_size(msg.size)) }
+    rows
+}
+
+fn rhdr_draw_rows(rows: Vec<RhdrRow>, k: Look, mut v: ui.slab.View<Act>) {
+    for r in rows {
+        let row = v.row(r.key, .Fill, .Hug, 12.0)
+        v.pad(insets(0.0, 5.0, 0.0, 5.0))
+        v.text_box("label", r.label, .Fixed(RHDR_LABEL_W), .Hug, font(PT_META, ui.FACE_MEDIUM))
+        ink(mut v, k.faint)
+        v.text_box("value", r.value, .Fill, .Hug, font(PT_META, ui.FACE_REGULAR))
+        ink(mut v, k.text)
+        v.end(move row)
+    }
+}
+
+/// Read-only message details sheet, declared as a direct child of the root stack.
+pub fn draw_reader_headers(s: Shell, mut v: ui.slab.View<Act>) {
+    if !s.reader.open || !s.reader.headers_open || s.reader.messages.len() == 0 { return }
+    let idx = if s.reader.headers_index < s.reader.messages.len() { s.reader.headers_index } else { s.reader.messages.len() - 1 }
+    let msg = s.reader.messages[idx]
+    let rows = rhdr_rows(s, msg)
+    let k = s.look()
+    let width = std.num.min<f32>(RHDR_W, ui.nonneg_f32(s.vw - 48.0))
+    let side = ui.nonneg_f32((s.vw - width) * 0.5)
+    let room = ui.nonneg_f32(s.vh - 64.0)
+    // Conservative line-count estimate so tall header blocks scroll cleanly.
+    let inner_val = std.num.max<f32>(120.0, width - 2.0 * RHDR_SIDE - RHDR_LABEL_W - 12.0)
+    let est: f32 = RHDR_HEAD_H + 1.0 + 28.0
+    for r in rows {
+        let lines = std.num.max<f32>(1.0, (r.value.len().to_f32() * 7.2 / inner_val) + 1.0)
+        est += lines * 18.0 + 10.0
+    }
+    let tall = est > room
+    let high: ui.slab.Len = if tall { .Fixed(room) } else { .Hug }
+
+    let layer = sheet_layer(mut v, "msg_headers", k)
+    let _ = pane_hit(mut v, "close", "Close message details", ui.Color.clear(), ui.Color.clear(), s.hover, 0.0,
+        Act.ReaderKey { act: RkAct.CloseHeaders })
+    let pos = v.col("pos", .Fill, .Fill, 0.0)
+    v.pad(insets(side, 32.0, side, 32.0))
+    v.spacer("over", .Fill, .Fill)
+    let sheet = v.col("sheet", .Fill, high, 0.0)
+    v.style(sheet_style(k))
+    v.describe_dialog()
+    v.describe(0, "Message details")
+
+    let head = v.aligned("head", .Fill, .Fixed(RHDR_HEAD_H), 8.0, .Center)
+    v.pad(insets(RHDR_SIDE, 0.0, RHDR_SIDE, 0.0))
+    label(mut v, "title", "Message details", font(16.0, ui.FACE_SEMIBOLD), k.text)
+    v.spacer("gap", .Fill, .Fixed(1.0))
+    let close = v.stack("escape", .Fixed(42.0), .Fixed(32.0))
+    let _ = pane_hit(mut v, "button", "Close message details", ui.Color.clear(), k.sheet_lift, s.hover, R_SHEET_ROW,
+        Act.ReaderKey { act: RkAct.CloseHeaders })
+    let cap = v.aligned("key", .Fill, .Fill, 0.0, .Center)
+    v.decorative()
+    v.pad(insets(4.0, 0.0, 0.0, 0.0))
+    keycap(mut v, "esc", "Esc", k)
+    v.end(move cap)
+    v.end(move close)
+    v.end(move head)
+    rule(mut v, "sep", k.hair)
+
+    if tall {
+        let body = v.scroll("body", .Fill, .Fill, 0.0)
+        v.pad(insets(RHDR_SIDE, 12.0, RHDR_SIDE, 16.0))
+        rhdr_draw_rows(rows, k, mut v)
+        v.end(move body)
+    } else {
+        let body = v.col("body", .Fill, .Hug, 0.0)
+        v.pad(insets(RHDR_SIDE, 12.0, RHDR_SIDE, 16.0))
+        rhdr_draw_rows(rows, k, mut v)
+        v.end(move body)
+    }
+
+    v.end(move sheet)
+    v.spacer("under", .Fill, .Fill)
+    v.end(move pos)
+    v.end(move layer)
+}

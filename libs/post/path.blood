@@ -1,0 +1,43 @@
+namespace post
+
+/// Network policy is a property of the live worker, never of the profile.
+/// TEMP keeps it on the same SQLite owner as all connected reads.
+pub struct PathState {
+    path: str = "Unknown"
+    override_on: bool = false
+    active: bool = false
+}
+
+pub fn PathState.limited(p: PathState) -> bool {
+    !p.override_on && (p.path == "Metered" || p.path == "Constrained")
+}
+
+pub fn init_path(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec("CREATE TEMP TABLE IF NOT EXISTS mail_network(
+        id INTEGER PRIMARY KEY CHECK(id=1), path TEXT NOT NULL, override_on INTEGER NOT NULL, active INTEGER NOT NULL);
+        INSERT OR IGNORE INTO temp.mail_network VALUES (1,'Unknown',0,0);
+        CREATE TEMP TABLE IF NOT EXISTS mail_recent(account TEXT PRIMARY KEY,tried_ms INTEGER NOT NULL) WITHOUT ROWID")?
+}
+
+pub fn path_state(mut db: sqlite.Db) -> PathState needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT path,override_on,active FROM temp.mail_network WHERE id=1")?
+    defer { let _ = try st.close() }
+    if !st.step()? { return PathState {} }
+    PathState { path: st.text(0)?, override_on: st.int(1)? != 0, active: st.int(2)? != 0 }
+}
+
+pub fn path_change(mut db: sqlite.Db, name: str, value: std.json.Value, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if name == "NetworkChanged" {
+        let path = as_text(value)?
+        if path != "Unknown" && path != "Offline" && path != "Constrained" && path != "Metered" && path != "Unmetered" {
+            fail invalid()
+        }
+        exec(mut db, "UPDATE temp.mail_network SET path=?1", [.Text(path.clone())])?
+    } else if name == "SetForeground" {
+        exec(mut db, "UPDATE temp.mail_network SET active=?1", [.Int(if as_bool(value)? { 1 } else { 0 })])?
+    } else {
+        exec(mut db, "UPDATE temp.mail_network SET override_on=?1", [.Int(if want_bool(value, "on")? { 1 } else { 0 })])?
+    }
+    out.text("Configured")
+}

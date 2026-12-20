@@ -1,0 +1,481 @@
+/// Manage sign-in apps: the Google clients and Microsoft app registrations this window's own
+/// sign-ins went through, as its mail worker keeps them for this run (client_book.blood).
+/// "Manage sign-in apps…" turns the command menu into that list, read from the worker each
+/// time it is opened: every app by its name, whose it is (Google's or Microsoft's, with the
+/// organization or tenant where the worker knows one) and the accounts signed in with it
+/// now. An app's own page offers a new name for it and, only while no account signs in with
+/// it, the question before it is taken off the list.
+///
+/// Everything here is public metadata of this run. No client secret, token or password is
+/// read, shown, kept or sent; nothing is opened, signed in, signed out or asked of a
+/// provider; and taking an app off the list revokes nothing at Google or Microsoft, which
+/// the question says in so many words. The list lives in the worker's memory and goes with
+/// the window, as it always did: nothing of it is written anywhere.
+///
+/// The lane's requests are typed work for this process's own worker (`ReqKind.SignInApps`,
+/// sent as bridge.blood `Work.SignInApps`). They have no command to write, so no service's
+/// link, `--command`, `--stdio` or `--setup-stdio` line and no MCP tool can carry one, and
+/// the rights `--setup-stdio` has over a book of its own (client_book_command.blood) are not
+/// a window's. A rename names exactly one entry and the name it had. A removal names
+/// exactly one entry and the name its question showed, and the worker removes it only while
+/// both still hold and none of its own sessions signs in with it.
+///
+/// This file is the lane's types, its `SignInAppsAct` handlers and what the worker's
+/// answers and refusals do to the model. Lead-owned, like model.blood: the other
+/// signin_apps_*.blood files add functions over these types and never a field, a variant or
+/// a second definition.
+///   signin_apps_menu.blood   the menu's four steps: their rows, the banner, the quiet line
+///   signin_apps_words.blood  every sentence, and whether a typed name can be an app's
+///   signin_apps_wire.blood   the worker's answers, read strictly
+///       sia_read_list(tag: str, data: std.json.Value) -> Option<Vec<SignInApp>>
+///       sia_read_using(tag: str, data: std.json.Value) -> Option<Vec<str>>
+///   signin_apps_work.blood   the worker's side: the three typed requests against its book
+///       signin_apps_work(mut db: sqlite.Db, mut book: ClientBook, logins: Vec<SignIn>,
+///                        live: bool, ask: SignInAppsAsk) -> str
+namespace crypt
+
+/// "Reading this window's sign-in apps…" waits this long before it shows, so a list that
+/// comes at once never flashes it.
+pub const SIA_PAUSE_MS: u64 = 300
+/// Apps one list holds at most: the worker's book keeps 32 of each kind (`BOOK_LIMIT`).
+pub const SIA_LIST_MAX: u64 = 64
+
+/// One sign-in app as the worker listed it (a row of its `SignInClients` answer): public
+/// metadata only.
+@derive(Clone)
+pub struct SignInApp {
+    /// The entry's id in the worker's book: exactly what a rename or a removal names.
+    id: str = ""
+    /// The name the person sees, and can change.
+    name: str = ""
+    /// Google's (else Microsoft's).
+    google: bool = false
+    /// Microsoft's only: the tenant it signs in through ("common" takes any account).
+    tenant: str = ""
+    /// Google's only: a client for one organization alone, and that organization's domain
+    /// where the worker knows it ("" where it does not, and for a client open to any account).
+    internal: bool = false
+    domain: str = ""
+    /// The accounts signed in with it now, by the names the worker gave; none when it is unused.
+    accounts: Vec<str> = []
+}
+
+/// Where a reading of the list stands.
+@derive(Copy, Eq)
+pub enum SignInAppsLoad { Idle, Asked, Here, Failed }
+
+/// One typed request of this process's own mail worker (`ReqKind.SignInApps`). It is sent
+/// as `Work.SignInApps` and has no JSON form (wire.blood `wire_command` writes none).
+@derive(Clone)
+pub enum SignInAppsAsk {
+    /// The worker's `SignInClients` answer, for reading `round` of the list.
+    List { round: u64 }
+    /// Rename exactly entry `id`, and only while it is still called `from`. Answered
+    /// `Configured`.
+    Rename { id: str, from: str, name: str }
+    /// Remove exactly entry `id`, and only while it is still called `name` and none of the
+    /// worker's sessions signs in with it. Answered `Removed`, or `GoogleClientInUse` with
+    /// the accounts that do: then nothing was removed.
+    Remove { id: str, name: str }
+}
+
+/// Every workflow of the lane (`Act.SignInApps`). The command menu's rows send these, and a
+/// headless driver sends the same ones:
+/// `ui.slab.dispatch(mut w, mut s, Act.SignInApps { act: SignInAppsAct.Open })`.
+@derive(Clone)
+pub enum SignInAppsAct {
+    /// "Manage sign-in apps…": the command menu as this window's sign-in apps, read now.
+    Open
+    /// One app of that list (`id` is its entry's): its page.
+    Pick { id: str }
+    /// The field app `id`'s new name is typed in.
+    Name { id: str }
+    /// Rename app `id` to `name`: only the app the name's field was opened on.
+    Rename { id: str, name: str }
+    /// The question before app `id` leaves the list: asked only of an app the list shows no
+    /// account signing in with.
+    Ask { id: str }
+    /// Remove app `id`, confirmed: `round` names the reading of the list its question was
+    /// asked on (`SignInAppsDesk.asked`), and nothing is removed on any other.
+    Remove { id: str, round: u64 }
+}
+
+/// The lane's part of the model (`Shell.signin_apps`).
+pub struct SignInAppsDesk {
+    /// Counts readings of the list: an answer for an earlier one is dropped.
+    round: u64 = 0
+    load: SignInAppsLoad = SignInAppsLoad.Idle
+    asked_ms: u64 = 0
+    /// Why the list could not be read, in words for the person; "" when it was.
+    fault: str = ""
+    /// The list as the worker gave it, in its order: Google's clients as they were first
+    /// used, then Microsoft's registrations by name.
+    apps: Vec<SignInApp> = []
+    /// The app chosen from the list (its entry's id; "" when none is) and the name it had then.
+    entry: str = ""
+    name: str = ""
+    /// The reading of the list the question on screen was asked on; 0 when none is asked.
+    asked: u64 = 0
+}
+
+// What is on screen.
+
+/// Whether a mode of the command menu is one of the lane's four.
+pub fn sia_owns(mode: PaletteMode) -> bool { mode is .SignInApps | .SignInApp | .SignInAppName | .SignInAppSure }
+
+/// Whether this window may manage sign-in apps: it makes its own sign-ins (`Setup.offered`,
+/// which a service's window and the demo's never do), and no message is being written.
+pub fn sia_offered(s: Shell) -> bool { s.setup.offered && !s.draft.open }
+
+/// App `id` where the list as it was last read has it: its index in `SignInAppsDesk.apps`.
+pub fn sia_at(s: Shell, id: str) -> Option<u64> {
+    if id == "" || s.signin_apps.load != SignInAppsLoad.Here { return .None }
+    for i in 0..s.signin_apps.apps.len() {
+        if s.signin_apps.apps[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The app a page, the name's field or the question is about, where the list still has it
+/// under the name it was chosen by: its index in `SignInAppsDesk.apps`.
+pub fn sia_chosen(s: Shell) -> Option<u64> {
+    let .Some(i) = sia_at(s, s.signin_apps.entry) else { return .None }
+    if s.signin_apps.apps[i].name != s.signin_apps.name { return .None }
+    .Some(i)
+}
+
+/// Whether a request renames or removes an app: every one of the lane's but a reading of
+/// the list.
+fn sia_change(kind: ReqKind) -> bool {
+    if kind is .SignInApps { ask } { return !(ask is .List { .. }) }
+    false
+}
+
+/// Whether a rename or a removal is still on its way to the worker. Until it is answered
+/// the list may not say what the apps are called, so no other change is begun.
+fn sia_changing(s: Shell) -> bool {
+    if s.net.flying is .Some(r) && sia_change(r.kind) { return true }
+    for q in s.net.queue {
+        if sia_change(q.kind) { return true }
+    }
+    false
+}
+
+/// Nothing is chosen and no question is asked.
+fn sia_forget(mut d: SignInAppsDesk) {
+    d.entry = ""
+    d.name = ""
+    d.asked = 0
+}
+
+/// A rename or a removal is on its way: the list as it was read no longer says how the apps
+/// stand. Nothing of it is shown or acted on until it is read again.
+fn sia_unknown(mut d: SignInAppsDesk) {
+    sia_forget(mut d)
+    d.apps.clear()
+    d.load = SignInAppsLoad.Idle
+    d.fault = ""
+}
+
+/// The row of the list that picks app `id`, if it is listed.
+fn sia_row_of(s: Shell, id: str) -> Option<u64> {
+    for i in 0..s.palette.items.len() {
+        if s.palette.items[i].act is .SignInApps { act: .Pick { id: listed } } && listed == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The app the cursor is on in the list; "" in the lane's other menus.
+fn sia_under_cursor(s: Shell) -> str {
+    if s.palette.mode != PaletteMode.SignInApps || s.palette.cursor >= s.palette.items.len() { return "" }
+    if s.palette.items[s.palette.cursor].act is .SignInApps { act: .Pick { id } } { return id.clone() }
+    ""
+}
+
+/// The lane's rows again, for a change of the model and not for the person's typing: in the
+/// list the cursor stays on its app while that app is listed.
+fn sia_show(mut s: Shell) {
+    if !s.palette.open || !sia_owns(s.palette.mode) { return }
+    let held = sia_under_cursor(s)
+    palette_refresh(mut s)
+    if held == "" { return }
+    if sia_row_of(s, held) is .Some(i) {
+        s.palette.cursor = i
+        pal_clamp(mut s.palette)
+    }
+}
+
+/// Queues a rename or a removal, asked exactly once (`wire_failed` asks again only below
+/// two tries): no app is ever renamed or removed a second time by itself. The list read
+/// before it is put away with whatever was chosen, and so is the menu when a row did not
+/// already close it: the worker's answer is said in the notice, and the list is read anew
+/// the next time it is opened.
+fn sia_change_ask(mut s: Shell, move ask: SignInAppsAsk) {
+    sia_unknown(mut s.signin_apps)
+    if s.palette.open && sia_owns(s.palette.mode) { red_palette_close(mut s) }
+    s.net.queue.push(Req { kind: ReqKind.SignInApps { ask: move ask }, epoch: 0, tries: 2 })
+}
+
+// The menu's steps.
+
+/// "Manage sign-in apps…": the menu as the list, read from the worker now. Nothing of an
+/// earlier reading is shown while this one is on its way: what is listed is what the worker
+/// said last, and whatever was chosen or asked before is put away.
+fn sia_open(mut s: Shell) {
+    s.folders_open = false
+    s.prefs_open = false
+    sia_forget(mut s.signin_apps)
+    s.signin_apps.round += 1
+    s.signin_apps.load = SignInAppsLoad.Asked
+    s.signin_apps.asked_ms = s.clock.now_ms
+    s.signin_apps.fault = ""
+    s.signin_apps.apps.clear()
+    red_palette(mut s, PaletteMode.SignInApps)
+    request(mut s, .SignInApps { ask: .List { round: s.signin_apps.round } })
+}
+
+/// An app chosen from the list: its page. An app the list no longer has opens nothing and
+/// says so.
+fn sia_pick(mut s: Shell, id: str) {
+    let .Some(i) = sia_at(s, id) else {
+        s.say(SIA_GONE, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    let name = s.signin_apps.apps[i].name.clone()
+    sia_forget(mut s.signin_apps)
+    s.signin_apps.entry = id.clone()
+    s.signin_apps.name = name.clone()
+    red_palette(mut s, PaletteMode.SignInApp)
+}
+
+/// The field an app's new name is typed in, with the name it has selected: only for the app
+/// whose page is up.
+fn sia_name(mut s: Shell, id: str) {
+    if s.palette.mode != PaletteMode.SignInApp || s.signin_apps.entry != id { return }
+    let .Some(i) = sia_chosen(s) else {
+        s.say(SIA_GONE, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    if sia_changing(s) {
+        s.say(SIA_WORKING, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    let name = s.signin_apps.apps[i].name.clone()
+    s.signin_apps.asked = 0
+    red_palette(mut s, PaletteMode.SignInAppName)
+    s.palette.query.set(name)
+    s.palette.query.select(0, name.len())
+    palette_refresh(mut s)
+}
+
+/// Rename, on Return: only the app the field was opened on, and only to a name the list
+/// shows it can take. The worker has the last word (`sia_failed`).
+fn sia_rename(mut s: Shell, id: str, name: str) {
+    if s.palette.mode != PaletteMode.SignInAppName || s.signin_apps.entry != id { return }
+    if sia_changing(s) {
+        s.say(SIA_WORKING, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    let .Some(i) = sia_chosen(s) else {
+        s.say(SIA_GONE, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    let problem = sia_name_problem(s.signin_apps.apps, id, name)
+    if problem != "" {
+        s.say(problem, .Warn, "", .Nothing, 5000)
+        return
+    }
+    let from = s.signin_apps.apps[i].name.clone()
+    let to = std.text.trim(name)
+    sia_change_ask(mut s, SignInAppsAsk.Rename { id: id.clone(), from, name: to })
+}
+
+/// The question before an app leaves the list: only for the app whose page is up, only
+/// while the list shows no account signing in with it, and belonging to that reading of the
+/// list. Its cursor starts on the row that cancels.
+fn sia_ask(mut s: Shell, id: str) {
+    if s.palette.mode != PaletteMode.SignInApp || s.signin_apps.entry != id { return }
+    let .Some(i) = sia_chosen(s) else {
+        s.say(SIA_GONE, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    if s.signin_apps.apps[i].accounts.len() > 0 {
+        s.say(sia_in_use_words(s.signin_apps.apps[i].name, s.signin_apps.apps[i].accounts), .Quiet, "", .Nothing, 6000)
+        return
+    }
+    if sia_changing(s) {
+        s.say(SIA_WORKING, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    s.signin_apps.asked = s.signin_apps.round
+    red_palette(mut s, PaletteMode.SignInAppSure)
+}
+
+/// Remove, confirmed: only the app the question is about, only on the reading of the list
+/// that question was asked on (`round`), and only while that list shows no account signing
+/// in with it. Anything else removes nothing. The question is spent by its one answer,
+/// whatever comes of it: it confirms nothing a second time. What goes to the worker names
+/// the entry and the name the question showed, and the worker looks at its own sessions
+/// again before anything leaves its book.
+fn sia_remove(mut s: Shell, id: str, round: u64) {
+    let asked = s.signin_apps.asked
+    s.signin_apps.asked = 0
+    if s.palette.mode != PaletteMode.SignInAppSure || s.signin_apps.entry != id { return }
+    if round == 0 || asked != round || s.signin_apps.round != round { return }
+    if sia_changing(s) {
+        s.say(SIA_WORKING, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    let .Some(i) = sia_chosen(s) else {
+        s.say(SIA_GONE, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    if s.signin_apps.apps[i].accounts.len() > 0 { return }
+    let name = s.signin_apps.apps[i].name.clone()
+    sia_change_ask(mut s, SignInAppsAsk.Remove { id: id.clone(), name })
+}
+
+/// Every `SignInAppsAct` (`reduce`). None acts in a window that makes no sign-ins of its
+/// own, or through the composer: a message being written keeps the keys, and the menu does
+/// not offer the lane's command over it.
+pub fn sia_reduce(mut s: Shell, act: SignInAppsAct) {
+    if !sia_offered(s) { return }
+    match act {
+        .Open => sia_open(mut s)
+        .Pick { id } => sia_pick(mut s, id)
+        .Name { id } => sia_name(mut s, id)
+        .Rename { id, name } => sia_rename(mut s, id, name)
+        .Ask { id } => sia_ask(mut s, id)
+        .Remove { id, round } => sia_remove(mut s, id, round)
+    }
+}
+
+/// The menu closed (reduce.blood `red_palette_close`): the question goes with it. Put away
+/// by Escape, by a press outside the menu, by its own first row or by anything else that
+/// closes the menu, it confirms nothing later.
+pub fn sia_closed(mut s: Shell) { s.signin_apps.asked = 0 }
+
+/// The reading of the list the question confirms when `act` is the question's own Remove
+/// row, run while the question is up; 0 for every other row and every other time
+/// (reduce.blood `red_run`). A row's menu closes before its act is sent, and closing puts
+/// the question away (`sia_closed`): only this row takes it past that close, to be spent
+/// by `sia_remove`.
+pub fn sia_confirms(s: Shell, act: Act) -> u64 {
+    if !s.palette.open || s.palette.mode != PaletteMode.SignInAppSure || s.signin_apps.asked == 0 { return 0 }
+    if act is .SignInApps { act: .Remove { id, round } } && id == s.signin_apps.entry && round == s.signin_apps.asked {
+        return s.signin_apps.asked
+    }
+    0
+}
+
+/// One step back: from an app's name or its question to its page, from its page to the
+/// list as it was read, from the list to the commands.
+fn sia_back(mut s: Shell) {
+    if s.palette.mode == PaletteMode.SignInApps {
+        red_palette(mut s, PaletteMode.Commands)
+        return
+    }
+    if s.palette.mode == PaletteMode.SignInApp {
+        // Back in the list, the cursor is on the app the person came from.
+        let from = s.signin_apps.entry.clone()
+        sia_forget(mut s.signin_apps)
+        red_palette(mut s, PaletteMode.SignInApps)
+        if sia_row_of(s, from) is .Some(i) {
+            s.palette.cursor = i
+            pal_clamp(mut s.palette)
+        }
+        return
+    }
+    // A question left is no question: it confirms nothing later.
+    s.signin_apps.asked = 0
+    red_palette(mut s, PaletteMode.SignInApp)
+}
+
+/// What the menu's field takes in the lane's menus (`red_palette_edit`). Backspace in the
+/// empty field goes one step back (`sia_back`). The question takes no words: its field only
+/// asks it, and only the keys move the cursor off the row that cancels. True when the
+/// change was the lane's and is done with.
+pub fn sia_edit(mut s: Shell, change: ui.FieldChange) -> bool {
+    if !s.palette.open || !sia_owns(s.palette.mode) { return false }
+    let erase = change.operation is ui.FieldOperation.Backspace
+    if erase && s.palette.query.value.len() == 0 {
+        sia_back(mut s)
+        return true
+    }
+    s.palette.mode == PaletteMode.SignInAppSure
+}
+
+// The worker's answers.
+
+/// Whether a request is no longer anyone's (wire.blood `wire_retired`). A reading of the
+/// list is dropped unsent, or its answer unread, once the menu was closed or turned to
+/// something else, or another reading was asked since. A rename or a removal the person
+/// asked for is never dropped: its answer says what happened. Nothing of the lane leaves a
+/// window that makes no sign-ins of its own.
+pub fn sia_retired(s: Shell, ask: SignInAppsAsk) -> bool {
+    if !s.setup.offered { return true }
+    match ask {
+        .List { round } => {
+            !s.palette.open || !sia_owns(s.palette.mode) || round != s.signin_apps.round
+                || s.signin_apps.load != SignInAppsLoad.Asked
+        }
+        .Rename { .. } | .Remove { .. } => false
+    }
+}
+
+/// The worker's answer to one of the lane's requests (wire.blood `wire_answer`). False for
+/// what is not the answer its request has: the refusal's path then says so (`sia_failed`).
+/// A list is shown only when every row of it read whole.
+pub fn sia_answer(mut s: Shell, ask: SignInAppsAsk, tag: str, data: std.json.Value) -> bool {
+    match ask {
+        .List { .. } => {
+            let .Some(apps) = sia_read_list(tag, data) else { return false }
+            s.signin_apps.apps = move apps
+            s.signin_apps.load = SignInAppsLoad.Here
+            s.signin_apps.fault = ""
+            sia_show(mut s)
+        }
+        .Rename { from, name, .. } => {
+            if tag != "Configured" { return false }
+            s.say(sia_renamed_words(from, name), .Quiet, "", .Nothing, 5000)
+        }
+        .Remove { name, .. } => {
+            if tag == "Removed" {
+                s.say(sia_removed_words(name), .Quiet, "", .Nothing, 6000)
+                return true
+            }
+            // An account signs in with it after all: the worker removed nothing.
+            let .Some(using) = sia_read_using(tag, data) else { return false }
+            s.say(sia_in_use_words(name, using), .Warn, "", .Nothing, 7000)
+        }
+    }
+    true
+}
+
+/// One of the lane's requests refused, or answered with what is not its answer (wire.blood
+/// `wire_failed`; `fault` is the fault's name, "" for an answer that could not be read, and
+/// `words` what it means). A list that could not be read says so in the menu, where the
+/// list would be, with the way to read it again, and lists nothing. A rename's or a
+/// removal's refusal is said in the notice. True always: it is said here, so the notice
+/// says nothing a second time.
+pub fn sia_failed(mut s: Shell, ask: SignInAppsAsk, fault: str, words: str) -> bool {
+    match ask {
+        .List { .. } => {
+            s.signin_apps.apps.clear()
+            s.signin_apps.load = SignInAppsLoad.Failed
+            s.signin_apps.fault = sia_list_fault(fault, words)
+            sia_show(mut s)
+        }
+        .Rename { .. } | .Remove { .. } => {
+            let mood = if fault == "Closed" || fault == "Offline" { Mood.Warn } else { Mood.Bad }
+            s.say(sia_refusal_words(ask, fault), mood, "", .Nothing, 6000)
+        }
+    }
+    true
+}
+
+/// Whether the clock should paint again (reduce.blood `clock_tick`): "Reading this window's
+/// sign-in apps…" waits a moment before it shows.
+pub fn sia_waiting(s: Shell) -> bool {
+    s.palette.open && s.palette.mode == PaletteMode.SignInApps && s.signin_apps.load == SignInAppsLoad.Asked
+}

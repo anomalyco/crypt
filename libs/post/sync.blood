@@ -1,0 +1,950 @@
+/// Provider pull ingestion: registering an account's places, answering a stream's progress and
+/// known IMAP UIDs, and transactionally applying a pull batch with epoch resets and tombstones.
+namespace post
+
+priv struct sy_Thread {
+    account: str
+    thread: str
+}
+
+priv struct sy_Touched {
+    seen: Map<str, bool>
+    list: Vec<sy_Thread>
+}
+
+priv struct sy_BoxRow {
+    id: str
+    name: str
+    role: str
+}
+
+priv struct sy_PlaceRow {
+    key: str
+    remote: str
+    role: str
+    mailbox: str
+}
+
+priv struct sy_StreamRow {
+    found: bool
+    validity: u32
+    checkpoint: str
+    cursor: str
+    epoch: i64
+    resetting: bool
+}
+
+@derive(Copy)
+priv struct sy_CopyHead {
+    cid: i64
+    rid: i64
+    epoch: i64
+}
+
+priv fn sy_clone_strs(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in items {
+        out.push(s.clone())
+    }
+    out
+}
+
+priv fn sy_touched_new() -> sy_Touched {
+    sy_Touched { seen: Map.new(), list: [] }
+}
+
+priv fn sy_touch(mut t: sy_Touched, account: str, thread: str) {
+    if account.len() == 0 || thread.len() == 0 { return }
+    let member: str = "${account}\n${thread}"
+    if t.seen.contains(member) { return }
+    t.seen.insert(member, true)
+    t.list.push(sy_Thread { account: account.clone(), thread: thread.clone() })
+}
+
+priv fn sy_touch_rid(mut db: sqlite.Db, mut t: sy_Touched, rid: i64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let acct: str = ""
+    let thr: str = ""
+    let ok: bool = false
+    {
+        let st = db.prepare("SELECT account, thread FROM messages WHERE rid = ?1")?
+        defer { let _ = try st.close() }
+        st.bind_int(1, rid)?
+        if st.step()? {
+            acct = st.text(0)?
+            thr = st.text(1)?
+            ok = true
+        }
+    }
+    if ok {
+        sy_touch(mut t, acct, thr)
+    }
+}
+
+priv fn sy_refresh_all(mut db: sqlite.Db, t: sy_Touched) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    for item in t.list {
+        refresh_thread(mut db, item.account, item.thread)?
+    }
+}
+
+priv fn sy_place_exists(mut db: sqlite.Db, account: str, key: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    has_row(mut db, "SELECT 1 FROM places WHERE account = ?1 AND key = ?2", [.Text(account.clone()), .Text(key.clone())])?
+}
+
+/// Validates a `Place.key`: 1..=512 printable ASCII/UTF-8 bytes (no byte < 32 or 127).
+priv fn sy_place_key_ok(key: str) -> bool {
+    if key.len() == 0 || key.len() > 512 { return false }
+    for i in 0..key.len() {
+        let b: u8 = key.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+/// Validates a `SyncItem` key: 1..=1024 bytes with no control byte < 32.
+priv fn sy_item_key_ok(key: str) -> bool {
+    if key.len() == 0 || key.len() > 1024 { return false }
+    for i in 0..key.len() {
+        if key.byte(i) < 32 { return false }
+    }
+    true
+}
+
+/// Base label name for a custom place: `name.trim()` (or `remote.trim()` when `name` is ""),
+/// folded to one line and cut on a character boundary at 225 bytes.
+priv fn sy_custom_label_base(p: Place) -> str fails { Fault } {
+    let raw: str = if p.name.len() == 0 { p.remote.trim() } else { p.name.trim() }
+    let cleaned: str = clean_line(raw, 225)
+    if cleaned.len() == 0 { fail invalid() }
+    cleaned
+}
+
+priv fn sy_validate_places(places: Vec<Place>) fails { Fault } {
+    let seen: Map<str, bool> = Map.new()
+    for p in places {
+        if !sy_place_key_ok(p.key) { fail invalid() }
+        if p.remote.len() == 0 || p.remote.len() > 1024 { fail invalid() }
+        if seen.contains(p.key) { fail invalid() }
+        seen.insert(p.key.clone(), true)
+        if p.role == PlaceRole.Custom {
+            let _ = sy_custom_label_base(p)?
+        }
+    }
+}
+
+priv fn sy_load_boxes(mut db: sqlite.Db, account: str) -> Vec<sy_BoxRow> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let rows: Vec<sy_BoxRow> = []
+    let st = db.prepare("SELECT id, name, role FROM mailboxes WHERE account = ?1 ORDER BY id")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    while st.step()? {
+        rows.push(sy_BoxRow {
+            id: st.text(0)?,
+            name: st.text(1)?,
+            role: st.text(2)?,
+        })
+    }
+    rows
+}
+
+priv fn sy_box_taken_except(boxes: Vec<sy_BoxRow>, wanted: str, skip_id: str) -> bool {
+    let low: str = lower(wanted)
+    for b in boxes {
+        if skip_id.len() > 0 && b.id == skip_id { continue }
+        if lower(b.name) == low { return true }
+    }
+    false
+}
+
+priv fn sy_is_system_box_name(boxes: Vec<sy_BoxRow>, wanted: str) -> bool {
+    let low: str = lower(wanted)
+    for b in boxes {
+        if b.role != "custom" && lower(b.name) == low { return true }
+    }
+    false
+}
+
+priv fn sy_next_folder_name(boxes: Vec<sy_BoxRow>, base: str, skip_id: str) -> str {
+    let first: str = "${base} (folder)"
+    if !sy_box_taken_except(boxes, first, skip_id) { return first }
+    let limit: u64 = boxes.len() + 3
+    let n: u64 = 2
+    while n <= limit {
+        let candidate: str = "${base} (folder) ${n}"
+        if !sy_box_taken_except(boxes, candidate, skip_id) { return candidate }
+        n += 1
+    }
+    "${base} (folder) ${limit}"
+}
+
+priv fn sy_matches_folder_name(cur_name: str, base: str) -> bool {
+    let low_cur: str = lower(cur_name)
+    let stem: str = lower("${base} (folder)")
+    if low_cur == stem { return true }
+    let prefix: str = "${stem} "
+    if !low_cur.starts_with(prefix) || low_cur.len() <= prefix.len() { return false }
+    let first_digit: u8 = low_cur.byte(prefix.len())
+    if first_digit < '1' || first_digit > '9' { return false }
+    for i in prefix.len()..low_cur.len() {
+        let d: u8 = low_cur.byte(i)
+        if d < '0' || d > '9' { return false }
+    }
+    true
+}
+
+priv fn sy_create_custom_box(mut db: sqlite.Db, account: str, name: str) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let num: i64 = next_number(mut db, "label")?
+    let id: str = "${account}:label:${num}"
+    exec(mut db, "INSERT INTO mailboxes (id, account, name, role, ordinal) VALUES (?1, ?2, ?3, 'custom', 8)",
+        [.Text(id.clone()), .Text(account.clone()), .Text(name.clone())])?
+    id
+}
+
+/// Finds an existing custom mailbox of `base` (ASCII case-insensitive), or creates a new custom
+/// mailbox (disambiguating system mailbox collisions as `<base> (folder)`, `<base> (folder) 2`, …).
+priv fn sy_ensure_custom_box(mut db: sqlite.Db, account: str, base: str) -> (str, bool) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let boxes: Vec<sy_BoxRow> = sy_load_boxes(mut db, account)?
+    let low: str = lower(base)
+    for b in boxes {
+        if lower(b.name) == low {
+            if b.role == "custom" {
+                return (b.id.clone(), false)
+            }
+            let chosen: str = sy_next_folder_name(boxes, base, "")
+            let id: str = sy_create_custom_box(mut db, account, chosen)?
+            return (id, true)
+        }
+    }
+    let id: str = sy_create_custom_box(mut db, account, base)?
+    (id, true)
+}
+
+/// Maintains the custom label mailbox of an already-registered custom place, renaming it in
+/// place when its name changed and no other mailbox holds the new name.
+priv fn sy_known_custom_box(mut db: sqlite.Db, account: str, old_mb: str, old_remote: str, p: Place, base: str) -> (str, bool) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let boxes: Vec<sy_BoxRow> = sy_load_boxes(mut db, account)?
+    let cur_name: str = ""
+    let found: bool = false
+    for b in boxes {
+        if b.id == old_mb && b.role == "custom" {
+            cur_name = b.name.clone()
+            found = true
+            break
+        }
+    }
+    if !found {
+        return sy_ensure_custom_box(mut db, account, base)?
+    }
+    if sy_is_system_box_name(boxes, base) {
+        if sy_matches_folder_name(cur_name, base) {
+            return (old_mb.clone(), false)
+        }
+        let chosen: str = sy_next_folder_name(boxes, base, old_mb)
+        exec(mut db, "UPDATE mailboxes SET name = ?2 WHERE id = ?1", [.Text(old_mb.clone()), .Text(chosen)])?
+        return (old_mb.clone(), true)
+    }
+    if cur_name == base {
+        return (old_mb.clone(), false)
+    }
+    if lower(cur_name) == lower(base) {
+        if old_remote != p.remote {
+            exec(mut db, "UPDATE mailboxes SET name = ?2 WHERE id = ?1", [.Text(old_mb.clone()), .Text(base.clone())])?
+            return (old_mb.clone(), true)
+        }
+        return (old_mb.clone(), false)
+    }
+    if !sy_box_taken_except(boxes, base, old_mb) {
+        exec(mut db, "UPDATE mailboxes SET name = ?2 WHERE id = ?1", [.Text(old_mb.clone()), .Text(base.clone())])?
+        return (old_mb.clone(), true)
+    }
+    (old_mb.clone(), false)
+}
+
+priv fn sy_load_places(mut db: sqlite.Db, account: str) -> Vec<sy_PlaceRow> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let rows: Vec<sy_PlaceRow> = []
+    let st = db.prepare("SELECT key, remote, role, coalesce(mailbox, '') FROM places WHERE account = ?1 ORDER BY key")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    while st.step()? {
+        rows.push(sy_PlaceRow {
+            key: st.text(0)?,
+            remote: st.text(1)?,
+            role: st.text(2)?,
+            mailbox: st.text(3)?,
+        })
+    }
+    rows
+}
+
+priv fn sy_rids_in_place(mut db: sqlite.Db, kind: RemoteKind, account: str, place_key: str) -> Vec<i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let rids: Vec<i64> = []
+    let sql: str = if kind == RemoteKind.Gmail {
+        "SELECT DISTINCT c.rid FROM copies c, json_each(c.labels) l WHERE c.account = ?1 AND l.value = ?2 ORDER BY c.rid"
+    } else {
+        "SELECT DISTINCT rid FROM copies WHERE account = ?1 AND place = ?2 ORDER BY rid"
+    }
+    let st = db.prepare(sql)?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Text(account.clone()), .Text(place_key.clone())])?
+    while st.step()? {
+        rids.push(st.int(0)?)
+    }
+    rids
+}
+
+priv fn sy_gmail_label_rids(mut db: sqlite.Db, account: str, label_key: str) -> Vec<i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let rids: Vec<i64> = []
+    let st = db.prepare("SELECT DISTINCT c.rid FROM copies c, json_each(c.labels) l WHERE c.account = ?1 AND l.value = ?2 ORDER BY c.rid")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Text(account.clone()), .Text(label_key.clone())])?
+    while st.step()? {
+        rids.push(st.int(0)?)
+    }
+    rids
+}
+
+priv fn sy_place_copy_cids(mut db: sqlite.Db, account: str, place_key: str) -> Vec<i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let cids: Vec<i64> = []
+    let st = db.prepare("SELECT cid FROM copies WHERE account = ?1 AND place = ?2 ORDER BY cid")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Text(account.clone()), .Text(place_key.clone())])?
+    while st.step()? {
+        cids.push(st.int(0)?)
+    }
+    cids
+}
+
+priv fn sy_restate_msg(mut db: sqlite.Db, rid: i64, mut report: SyncReport, mut touched: sy_Touched) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !unresolved(mut db, rid)? && restate(mut db, rid)? {
+        report.changed += 1
+        sy_touch_rid(mut db, mut touched, rid)?
+    }
+}
+
+/// Drops one provider copy (`cid`): the provider no longer holds it there. A move of this
+/// store's own that was still unanswered is thereby done (`wi_removed`). A provider message
+/// lives while it has a copy: one left with none is removed (its destination's pull brings a
+/// moved message back under its new key); one with other copies becomes what they say.
+priv fn sy_drop_copy(mut db: sqlite.Db, cid: i64, now_ms: u64, mut report: SyncReport, mut touched: sy_Touched) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let .Some(rid) = find_int(mut db, "SELECT rid FROM copies WHERE cid = ?1", [.Int(cid)])? else { return }
+    let _ = wi_removed(mut db, cid, now_ms)?
+    exec(mut db, "DELETE FROM copies WHERE cid = ?1", [.Int(cid)])?
+    if has_row(mut db, "SELECT 1 FROM copies WHERE rid = ?1", [.Int(rid)])? {
+        sy_restate_msg(mut db, rid, mut report, mut touched)?
+        return
+    }
+    if has_row(mut db, "SELECT 1 FROM messages WHERE rid = ?1", [.Int(rid)])? {
+        forget_message(mut db, rid, now_ms)?
+        report.removed += 1
+    }
+}
+
+/// Writes one place's row: a new one, or a known one's server name, role and mailbox
+/// (`mailbox` "" is none).
+priv fn sy_place_put(mut db: sqlite.Db, account: str, p: Place, mailbox: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let filed: sqlite.Value = if mailbox.len() > 0 { .Text(mailbox.clone()) } else { .Null }
+    exec(mut db, "INSERT INTO places (account, key, remote, role, mailbox) VALUES (?1, ?2, ?3, ?4, ?5)
+        ON CONFLICT (account, key) DO UPDATE SET remote = excluded.remote, role = excluded.role, mailbox = excluded.mailbox",
+        [.Text(account.clone()), .Text(p.key.clone()), .Text(p.remote.clone()), .Text(p.role.word()), filed])?
+}
+
+/// Takes a retired place's stream and row away (its copies are dropped first, by the caller).
+priv fn sy_place_remove(mut db: sqlite.Db, account: str, key: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "DELETE FROM streams WHERE account = ?1 AND place = ?2", [.Text(account.clone()), .Text(key.clone())])?
+    exec(mut db, "DELETE FROM places WHERE account = ?1 AND key = ?2", [.Text(account.clone()), .Text(key.clone())])?
+}
+
+/// Deletes a retired custom place's label mailbox when nothing is filed in it any more and no
+/// other place maps to it. Answers whether it went.
+priv fn sy_box_retire(mut db: sqlite.Db, account: str, mailbox: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "DELETE FROM mailboxes WHERE id = ?1 AND account = ?2 AND role = 'custom'
+        AND NOT EXISTS (SELECT 1 FROM placements WHERE mailbox = ?1)
+        AND NOT EXISTS (SELECT 1 FROM places WHERE account = ?2 AND mailbox = ?1)",
+        [.Text(mailbox.clone()), .Text(account.clone())])?
+    db.changes() > 0
+}
+
+/// Registers or updates `account`'s provider places, retiring unlisted ones when `complete` is
+/// true, and answers how many places were newly inserted.
+pub fn sy_places(mut db: sqlite.Db, account: str, places: Vec<Place>, complete: bool, now_ms: u64) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let kind: RemoteKind = remote_gate(mut db, account)?
+    sy_validate_places(places)?
+    let existing: Vec<sy_PlaceRow> = sy_load_places(mut db, account)?
+    let existing_idx: Map<str, u64> = Map.new()
+    for i in 0..existing.len() {
+        existing_idx.insert(existing[i].key.clone(), i + 1)
+    }
+    let created: u64 = 0
+    let box_changed: bool = false
+    let msg_changed: bool = false
+    let remapped_keys: Vec<str> = []
+    let kept: Map<str, bool> = Map.new()
+    let touched: sy_Touched = sy_touched_new()
+
+    for p in places {
+        kept.insert(p.key.clone(), true)
+        let role_word: str = p.role.word()
+        let pos: u64 = existing_idx.lookup(p.key) ?? 0
+        if pos == 0 {
+            let new_mb: str = if p.role == PlaceRole.Custom {
+                let base: str = sy_custom_label_base(p)?
+                let (mb_id, made_box) = sy_ensure_custom_box(mut db, account, base)?
+                if made_box { box_changed = true }
+                mb_id
+            } else if p.role == PlaceRole.Archive {
+                ""
+            } else {
+                mailbox_id(account, role_word)
+            }
+            sy_place_put(mut db, account, p, new_mb)?
+            created += 1
+        } else {
+            let idx: u64 = pos - 1
+            let old_remote: str = existing[idx].remote.clone()
+            let old_role: str = existing[idx].role.clone()
+            let old_mb: str = existing[idx].mailbox.clone()
+            let new_mb: str = if p.role == PlaceRole.Custom {
+                let base: str = sy_custom_label_base(p)?
+                if old_role == "custom" && old_mb.len() > 0 {
+                    let (mb_id, renamed_box) = sy_known_custom_box(mut db, account, old_mb, old_remote, p, base)?
+                    if renamed_box { box_changed = true }
+                    mb_id
+                } else {
+                    let (mb_id, made_box) = sy_ensure_custom_box(mut db, account, base)?
+                    if made_box { box_changed = true }
+                    mb_id
+                }
+            } else if p.role == PlaceRole.Archive {
+                ""
+            } else {
+                mailbox_id(account, role_word)
+            }
+            if old_remote != p.remote || old_role != role_word || old_mb != new_mb {
+                sy_place_put(mut db, account, p, new_mb)?
+            }
+            if old_mb != new_mb {
+                remapped_keys.push(p.key.clone())
+            }
+        }
+    }
+
+    if remapped_keys.len() > 0 {
+        let seen_rids: Map<str, bool> = Map.new()
+        let rids: Vec<i64> = []
+        for rk in remapped_keys {
+            let place_rids: Vec<i64> = sy_rids_in_place(mut db, kind, account, rk)?
+            for rid in place_rids {
+                let tag: str = "${rid}"
+                if !seen_rids.contains(tag) {
+                    seen_rids.insert(tag, true)
+                    rids.push(rid)
+                }
+            }
+        }
+        for rid in rids {
+            if !unresolved(mut db, rid)? && restate(mut db, rid)? {
+                msg_changed = true
+                sy_touch_rid(mut db, mut touched, rid)?
+            }
+        }
+    }
+
+    if complete {
+        let retired: Vec<sy_PlaceRow> = []
+        for old in existing {
+            if !kept.contains(old.key) {
+                retired.push(sy_PlaceRow {
+                    key: old.key.clone(),
+                    remote: old.remote.clone(),
+                    role: old.role.clone(),
+                    mailbox: old.mailbox.clone(),
+                })
+            }
+        }
+        if retired.len() > 0 {
+            let drop_report: SyncReport = SyncReport {}
+            let gmail_seen: Map<str, bool> = Map.new()
+            let gmail_rids: Vec<i64> = []
+            for ret in retired {
+                let label_rids: Vec<i64> = sy_gmail_label_rids(mut db, account, ret.key)?
+                for rid in label_rids {
+                    let tag: str = "${rid}"
+                    if !gmail_seen.contains(tag) {
+                        gmail_seen.insert(tag, true)
+                        gmail_rids.push(rid)
+                    }
+                }
+                let copy_cids: Vec<i64> = sy_place_copy_cids(mut db, account, ret.key)?
+                for cid in copy_cids {
+                    sy_drop_copy(mut db, cid, now_ms, mut drop_report, mut touched)?
+                }
+                sy_place_remove(mut db, account, ret.key)?
+            }
+            if drop_report.removed > 0 || drop_report.changed > 0 {
+                msg_changed = true
+            }
+            for rid in gmail_rids {
+                if has_row(mut db, "SELECT 1 FROM messages WHERE rid = ?1", [.Int(rid)])? {
+                    if !unresolved(mut db, rid)? && restate(mut db, rid)? {
+                        msg_changed = true
+                        sy_touch_rid(mut db, mut touched, rid)?
+                    }
+                }
+            }
+            sy_refresh_all(mut db, touched)?
+            touched = sy_touched_new()
+            for ret in retired {
+                if ret.mailbox.len() > 0 && sy_box_retire(mut db, account, ret.mailbox)? { box_changed = true }
+            }
+        }
+    }
+
+    sy_refresh_all(mut db, touched)?
+    if box_changed || msg_changed {
+        let _ = bump(mut db)?
+    }
+    created
+}
+
+/// Every registered place of `account`, ordered by key, joined with its stream's progress.
+pub fn sy_place_list(mut db: sqlite.Db, account: str) -> Vec<PlaceState> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let _ = remote_gate(mut db, account)?
+    let rows: Vec<PlaceState> = []
+    let st = db.prepare("SELECT p.key, p.remote, p.role, coalesce(p.mailbox, ''),
+            coalesce(s.validity, 0), coalesce(s.checkpoint, ''), coalesce(s.cursor, ''), coalesce(s.resetting, 0)
+        FROM places p
+        LEFT JOIN streams s ON s.account = p.account AND s.place = p.key
+        WHERE p.account = ?1
+        ORDER BY p.key")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    while st.step()? {
+        let role_word: str = st.text(2)?
+        rows.push(PlaceState {
+            key: st.text(0)?,
+            remote: st.text(1)?,
+            role: place_role_of(role_word),
+            mailbox: st.text(3)?,
+            validity: st.u64(4)?.to_u32(),
+            checkpoint: st.text(5)?,
+            cursor: st.text(6)?,
+            resetting: st.int(7)? != 0,
+        })
+    }
+    rows
+}
+
+/// Durable pull progress of one stream (`place` "" for Gmail, a registered place key for IMAP).
+pub fn sy_progress(mut db: sqlite.Db, account: str, place: str) -> SyncProgress needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let kind: RemoteKind = remote_gate(mut db, account)?
+    if kind == RemoteKind.Gmail {
+        if place.len() != 0 { fail invalid() }
+    } else {
+        if place.len() == 0 || !sy_place_exists(mut db, account, place)? { fail invalid() }
+    }
+    let st = db.prepare("SELECT validity, checkpoint, cursor, resetting, coalesce(synced_ms, 0) FROM streams WHERE account = ?1 AND place = ?2")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Text(account.clone()), .Text(place.clone())])?
+    if !st.step()? { return SyncProgress {} }
+    SyncProgress {
+        validity: st.u64(0)?.to_u32(),
+        checkpoint: st.text(1)?,
+        cursor: st.text(2)?,
+        resetting: st.int(3)? != 0,
+        synced_ms: st.u64(4)?,
+    }
+}
+
+/// Known IMAP UIDs and provider flags for `place` under its current stream epoch, ascending by UID.
+pub fn sy_known(mut db: sqlite.Db, account: str, place: str) -> Vec<SyncSeen> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let kind: RemoteKind = remote_gate(mut db, account)?
+    if kind == RemoteKind.Gmail {
+        return []
+    }
+    if place.len() == 0 || !sy_place_exists(mut db, account, place)? {
+        fail invalid()
+    }
+    let cur_epoch: i64 = stream_epoch(mut db, account, place)?
+    let rows: Vec<SyncSeen> = []
+    if cur_epoch <= 0 { return rows }
+    let st = db.prepare("SELECT uid, unread, starred FROM copies WHERE account = ?1 AND place = ?2 AND epoch = ?3 AND uid > 0 ORDER BY uid")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Text(account.clone()), .Text(place.clone()), .Int(cur_epoch)])?
+    while st.step()? {
+        rows.push(SyncSeen {
+            uid: st.u64(0)?.to_u32(),
+            unread: st.int(1)? != 0,
+            starred: st.int(2)? != 0,
+        })
+    }
+    rows
+}
+
+priv fn sy_role_rank(role_word: str) -> i64 {
+    if role_word == "sent" { 1 }
+    else if role_word == "drafts" { 2 }
+    else if role_word == "trash" { 3 }
+    else if role_word == "junk" { 4 }
+    else if role_word == "inbox" { 5 }
+    else { 6 }
+}
+
+priv fn sy_rank_word(rank: i64) -> str {
+    if rank == 1 { "sent" }
+    else if rank == 2 { "drafts" }
+    else if rank == 3 { "trash" }
+    else if rank == 4 { "junk" }
+    else if rank == 5 { "inbox" }
+    else { "archive" }
+}
+
+priv fn sy_load_place_ranks(mut db: sqlite.Db, account: str) -> Map<str, i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let ranks: Map<str, i64> = Map.new()
+    let st = db.prepare("SELECT key, role FROM places WHERE account = ?1")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    while st.step()? {
+        let key: str = st.text(0)?
+        let role_word: str = st.text(1)?
+        ranks.insert(key, sy_role_rank(role_word))
+    }
+    ranks
+}
+
+priv fn sy_mail_box_word(kind: RemoteKind, batch_place: str, item_places: Vec<str>, place_ranks: Map<str, i64>) -> str {
+    if kind == RemoteKind.Imap {
+        let rank: i64 = place_ranks.lookup(batch_place) ?? 6
+        return sy_rank_word(rank)
+    }
+    let best: i64 = 6
+    for pk in item_places {
+        let rank: i64 = place_ranks.lookup(pk) ?? 7
+        if rank < best {
+            best = rank
+        }
+    }
+    sy_rank_word(best)
+}
+
+priv fn sy_validate_items(items: Vec<SyncItem>) fails { Fault } {
+    for item in items {
+        match item {
+            .Unreadable { key, .. } | .Present(key) => {
+                if !sy_item_key_ok(key) { fail invalid() }
+            },
+            .Mail(m) => {
+                if !sy_item_key_ok(m.key) || m.date < 0 || m.source.len() > 67_108_864 { fail invalid() }
+            },
+            .Flags { key, .. } => {
+                if !sy_item_key_ok(key) { fail invalid() }
+            },
+            .Placed { key, .. } => {
+                if !sy_item_key_ok(key) { fail invalid() }
+            },
+            .Removed(key) => {
+                if !sy_item_key_ok(key) { fail invalid() }
+            },
+        }
+    }
+}
+
+priv fn sy_load_stream(mut db: sqlite.Db, account: str, place: str) -> sy_StreamRow needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT validity, checkpoint, cursor, epoch, resetting FROM streams WHERE account = ?1 AND place = ?2")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Text(account.clone()), .Text(place.clone())])?
+    if !st.step()? {
+        return sy_StreamRow { found: false, validity: 0, checkpoint: "", cursor: "", epoch: 0, resetting: false }
+    }
+    sy_StreamRow {
+        found: true,
+        validity: st.u64(0)?.to_u32(),
+        checkpoint: st.text(1)?,
+        cursor: st.text(2)?,
+        epoch: st.int(3)?,
+        resetting: st.int(4)? != 0,
+    }
+}
+
+priv fn sy_find_copy(mut db: sqlite.Db, account: str, key: str) -> Option<sy_CopyHead> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT cid, rid, epoch FROM copies WHERE account = ?1 AND key = ?2")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Text(account.clone()), .Text(key.clone())])?
+    if !st.step()? { return .None }
+    .Some(sy_CopyHead {
+        cid: st.int(0)?,
+        rid: st.int(1)?,
+        epoch: st.int(2)?,
+    })
+}
+
+priv fn sy_push_missing(mut report: SyncReport, mut seen: Map<str, bool>, key: str) {
+    if seen.contains(key) { return }
+    seen.insert(key.clone(), true)
+    report.missing.push(key.clone())
+}
+
+/// The stored message a new copy is a copy of: one stored under this very key; else one with
+/// its Message-ID, sender and date (the same message in another mailbox, or under a new
+/// UIDVALIDITY); else, for a copy in the account's own Sent place (`in_sent`), the Sent copy
+/// this store filed for that send. Mail from elsewhere that merely repeats a Message-ID is a
+/// message of its own: it must never hide behind an existing one.
+priv fn sy_find_link_rid(mut db: sqlite.Db, account: str, m: SyncMail, in_sent: bool) -> Option<i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let by_key: Option<i64> = message_rid(mut db, account, m.key)?
+    if !(by_key is .None) { return by_key }
+    if m.mid.len() == 0 { return .None }
+    find_int(mut db, "SELECT m.rid FROM messages m WHERE m.account = ?1 AND m.mid = ?2
+        AND m.address = ?3 COLLATE NOCASE AND (m.date = ?4
+            OR (?5 = 1 AND EXISTS (SELECT 1 FROM outbox o WHERE o.account = m.account AND o.mid = m.mid AND o.filed = m.id)))
+        ORDER BY m.rid LIMIT 1",
+        [.Text(account.clone()), .Text(m.mid.clone()), .Text(lower(m.address)), .Int(m.date), .Bool(in_sent)])?
+}
+
+/// Whether `id` can name a conversation: 1..=512 bytes, none of them a control byte (a
+/// Message-ID is the sender's text; a line break in one must never become part of a name).
+priv fn sy_thread_ok(id: str) -> bool {
+    if id.len() == 0 || id.len() > 512 { return false }
+    for i in 0..id.len() {
+        if id.byte(i) < 32 { return false }
+    }
+    true
+}
+
+/// The conversation of the account's stored message with Message-ID `mid`; "" when it has none.
+priv fn sy_thread_of_mid(mut db: sqlite.Db, account: str, mid: str) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if mid.len() == 0 { return "" }
+    find_text(mut db, "SELECT thread FROM messages WHERE account = ?1 AND mid = ?2 ORDER BY rid LIMIT 1",
+        [.Text(account.clone()), .Text(mid.clone())])? ?? ""
+}
+
+/// The conversation a new message belongs to: the provider's own id for it; else that of a
+/// stored message it answers (its References from the newest back); else one named after the
+/// thread's first id, its own Message-ID, or its key.
+priv fn sy_resolve_thread(mut db: sqlite.Db, account: str, m: SyncMail) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if sy_thread_ok(m.thread) { return m.thread.clone() }
+    let n: u64 = m.refs.len()
+    let count: u64 = std.num.min<u64>(n, 64)
+    for k in 0..count {
+        let found: str = sy_thread_of_mid(mut db, account, m.refs[n - 1 - k])?
+        if found.len() > 0 { return found }
+    }
+    for r in m.refs {
+        if sy_thread_ok(r) { return r.clone() }
+    }
+    if sy_thread_ok(m.mid) { return m.mid.clone() }
+    m.key.clone()
+}
+
+priv fn sy_apply_mail(mut db: sqlite.Db, kind: RemoteKind, account: str, place: str, epoch: i64, arrival: bool, place_ranks: Map<str, i64>, m: SyncMail, now_ms: u64, mut report: SyncReport, mut touched: sy_Touched) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let existing_copy: Option<sy_CopyHead> = sy_find_copy(mut db, account, m.key)?
+    if existing_copy is .Some(cp) {
+        if kind == RemoteKind.Gmail {
+            exec(mut db, "UPDATE copies SET epoch = ?2, unread = ?3, starred = ?4, labels = ?5 WHERE cid = ?1",
+                [.Int(cp.cid), .Int(epoch), .Bool(m.unread), .Bool(m.starred), .Text(texts_json(m.places))])?
+        } else {
+            exec(mut db, "UPDATE copies SET epoch = ?2, unread = ?3, starred = ?4 WHERE cid = ?1",
+                [.Int(cp.cid), .Int(epoch), .Bool(m.unread), .Bool(m.starred)])?
+        }
+        sy_restate_msg(mut db, cp.rid, mut report, mut touched)?
+        return
+    }
+    // A matching Message-ID in incoming mail is not a delivery receipt.
+    let box_word: str = sy_mail_box_word(kind, place, m.places, place_ranks)
+    let sent = box_word == "sent" && m.mid.len() > 0
+    let linked_rid: Option<i64> = sy_find_link_rid(mut db, account, m, sent)?
+    if linked_rid is .Some(rid) {
+        let labels: Vec<str> = if kind == RemoteKind.Gmail { sy_clone_strs(m.places) } else { [] }
+        let _ = copy_add(mut db, account, m.key, rid, place, epoch, SyncSeen { uid: m.uid, unread: m.unread, starred: m.starred }, labels)?
+        report.linked += 1
+        sy_restate_msg(mut db, rid, mut report, mut touched)?
+        if sent {
+            let _ = dl_seen(mut db, account, m.mid, rid, m.key, now_ms)?
+        }
+        return
+    }
+    let thread: str = sy_resolve_thread(mut db, account, m)?
+    let copied_files: Vec<in_File> = []
+    for f in m.files {
+        copied_files.push(in_File {
+            name: f.name.clone(),
+            mime: f.mime.clone(),
+            data: f.data.clone(),
+        })
+    }
+    let mail: in_Mail = in_Mail {
+        account: account.clone(),
+        id: m.key.clone(),
+        thread: thread.clone(),
+        sender: m.sender.clone(),
+        address: m.address.clone(),
+        recipients: m.to.clone(),
+        cc: m.cc.clone(),
+        subject: m.subject.clone(),
+        date: m.date,
+        text: m.text.clone(),
+        html: m.html.clone(),
+        unread: m.unread,
+        starred: m.starred,
+        mailbox: box_word,
+        files: copied_files,
+    }
+    let added = in_store(mut db, mail, now_ms, arrival)?
+    if added && m.source.len() > 0 { retain_source(mut db, account, m.key, m.source)? }
+    let .Some(rid) = message_rid(mut db, account, m.key)? else {
+        fail Fault { kind: .Storage }
+    }
+    exec(mut db, "UPDATE messages SET mid = ?2, refs = ?3 WHERE rid = ?1",
+        [.Int(rid), .Text(m.mid.clone()), .Text(texts_json(m.refs))])?
+    let labels: Vec<str> = if kind == RemoteKind.Gmail { sy_clone_strs(m.places) } else { [] }
+    let _ = copy_add(mut db, account, m.key, rid, place, epoch, SyncSeen { uid: m.uid, unread: m.unread, starred: m.starred }, labels)?
+    if restate(mut db, rid)? {
+        sy_touch(mut touched, account, thread)
+    }
+    report.stored += 1
+    if added && arrival {
+        // Only process new arrivals, once the real provider copy exists.
+        // Historical scans and targeted reads must not run inbox actions.
+        org_arrived(mut db, account, m.key, now_ms)?
+    }
+    if sent {
+        let _ = dl_seen(mut db, account, m.mid, rid, m.key, now_ms)?
+    }
+}
+
+/// Transactionally applies one pull batch (items in order, then stream progress, epoch cleanup,
+/// conversation refreshes and one mail revision bump when mail changed).
+pub fn sy_apply(mut db: sqlite.Db, batch: SyncBatch, now_ms: u64) -> SyncReport needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let kind: RemoteKind = remote_gate(mut db, batch.account)?
+    let account: str = batch.account.clone()
+    let place: str = batch.place.clone()
+    let place_ranks: Map<str, i64> = sy_load_place_ranks(mut db, account)?
+    if kind == RemoteKind.Gmail {
+        if place.len() != 0 { fail invalid() }
+    } else {
+        if place.len() == 0 || batch.validity == 0 || !place_ranks.contains(place) {
+            fail invalid()
+        }
+    }
+    sy_validate_items(batch.items)?
+
+    let batch_validity: u32 = if kind == RemoteKind.Gmail { 0 } else { batch.validity }
+    let prev: sy_StreamRow = sy_load_stream(mut db, account, place)?
+    if batch.targeted && (batch.reset || !(batch.end is .Open) || prev.resetting ||
+            (prev.validity != 0 && batch_validity != prev.validity)) { fail stale() }
+    let begins: bool = batch.reset || (prev.found && prev.validity != 0 && batch_validity != prev.validity)
+    let epoch: i64 = if begins {
+        prev.epoch + 1
+    } else if !prev.found || prev.epoch < 1 {
+        1
+    } else {
+        prev.epoch
+    }
+    let resetting: bool = if begins { true } else if !prev.found { false } else { prev.resetting }
+    let stream_checkpoint: str = if begins || !prev.found { "" } else { prev.checkpoint.clone() }
+    let stream_cursor: str = if begins || !prev.found { "" } else { prev.cursor.clone() }
+    // A later check of Sent, Drafts or a personal IMAP folder is still
+    // history. Only Inbox changes can trigger arrival rules on IMAP.
+    let arrival: bool = !batch.targeted && prev.checkpoint.len() > 0 && !resetting &&
+        (kind != RemoteKind.Imap || place == "INBOX")
+
+    exec(mut db, "INSERT INTO streams (account, place, validity, checkpoint, cursor, epoch, resetting)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        ON CONFLICT (account, place) DO UPDATE SET
+            validity = excluded.validity,
+            checkpoint = excluded.checkpoint,
+            cursor = excluded.cursor,
+            epoch = excluded.epoch,
+            resetting = excluded.resetting",
+        [.Text(account.clone()), .Text(place.clone()), .UInt(batch_validity.to_u64()),
+         .Text(stream_checkpoint), .Text(stream_cursor), .Int(epoch), .Bool(resetting)])?
+
+    let before = revision(mut db)?
+    let report: SyncReport = SyncReport {}
+    let missing_seen: Map<str, bool> = Map.new()
+    let touched: sy_Touched = sy_touched_new()
+
+    for item in batch.items {
+        match item {
+            .Present(key) => {
+                let found: Option<sy_CopyHead> = sy_find_copy(mut db, account, key)?
+                match found {
+                    .Some(cp) => exec(mut db, "UPDATE copies SET epoch = ?2 WHERE cid = ?1", [.Int(cp.cid), .Int(epoch)])?,
+                    .None => sy_push_missing(mut report, mut missing_seen, key),
+                }
+            },
+            .Unreadable { key, large } => {
+                unreadable_record(mut db, account, place, key, epoch, large, now_ms)?
+                report.unreadable += 1
+            },
+            .Mail(mail) => {
+                sy_apply_mail(mut db, kind, account, place, epoch, arrival, place_ranks, mail, now_ms, mut report, mut touched)?
+                unreadable_clear(mut db, account, place, mail.key)?
+            },
+            .Flags { key, unread, starred } => {
+                let found: Option<sy_CopyHead> = sy_find_copy(mut db, account, key)?
+                match found {
+                    .Some(cp) => {
+                        exec(mut db, "UPDATE copies SET unread = ?2, starred = ?3, epoch = ?4 WHERE cid = ?1",
+                            [.Int(cp.cid), .Bool(unread), .Bool(starred), .Int(epoch)])?
+                        sy_restate_msg(mut db, cp.rid, mut report, mut touched)?
+                    },
+                    .None => sy_push_missing(mut report, mut missing_seen, key),
+                }
+            },
+            .Placed { key, places, unread, starred } => {
+                let found: Option<sy_CopyHead> = sy_find_copy(mut db, account, key)?
+                match found {
+                    .Some(cp) => {
+                        if kind == RemoteKind.Gmail {
+                            exec(mut db, "UPDATE copies SET labels = ?2, unread = ?3, starred = ?4, epoch = ?5 WHERE cid = ?1",
+                                [.Int(cp.cid), .Text(texts_json(places)), .Bool(unread), .Bool(starred), .Int(epoch)])?
+                        } else {
+                            exec(mut db, "UPDATE copies SET unread = ?2, starred = ?3, epoch = ?4 WHERE cid = ?1",
+                                [.Int(cp.cid), .Bool(unread), .Bool(starred), .Int(epoch)])?
+                        }
+                        sy_restate_msg(mut db, cp.rid, mut report, mut touched)?
+                    },
+                    .None => sy_push_missing(mut report, mut missing_seen, key),
+                }
+            },
+            .Removed(key) => {
+                unreadable_clear(mut db, account, place, key)?
+                let found: Option<sy_CopyHead> = sy_find_copy(mut db, account, key)?
+                if found is .Some(cp) {
+                    if !(resetting && cp.epoch < epoch) {
+                        sy_drop_copy(mut db, cp.cid, now_ms, mut report, mut touched)?
+                    }
+                }
+            },
+        }
+    }
+
+    match batch.end {
+        .Open => (),
+        .More(cursor) => exec(mut db, "UPDATE streams SET cursor = ?3 WHERE account = ?1 AND place = ?2",
+            [.Text(account.clone()), .Text(place.clone()), .Text(cursor.clone())])?,
+        .Complete(checkpoint) => {
+            if resetting {
+                exec(mut db, "DELETE FROM unreadable_mail WHERE account=?1 AND place=?2 AND epoch<?3",
+                    [.Text(account.clone()), .Text(place.clone()), .Int(epoch)])?
+                let stale_cids: Vec<i64> = []
+                {
+                    let st = db.prepare("SELECT cid FROM copies WHERE account = ?1 AND place = ?2 AND epoch < ?3 ORDER BY cid")?
+                    defer { let _ = try st.close() }
+                    bind(mut st, [.Text(account.clone()), .Text(place.clone()), .Int(epoch)])?
+                    while st.step()? {
+                        stale_cids.push(st.int(0)?)
+                    }
+                }
+                for cid in stale_cids {
+                    sy_drop_copy(mut db, cid, now_ms, mut report, mut touched)?
+                }
+            }
+            exec(mut db, "UPDATE streams SET resetting = 0, checkpoint = ?3, cursor = '', synced_ms = ?4 WHERE account = ?1 AND place = ?2",
+                [.Text(account.clone()), .Text(place.clone()), .Text(checkpoint.clone()), .UInt(now_ms)])?
+        },
+    }
+
+    sy_refresh_all(mut db, touched)?
+    let changed = report.stored + report.linked + report.changed + report.removed > 0
+    report.revision = org_settle(mut db, before, changed)?
+    report
+}

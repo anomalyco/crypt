@@ -1,0 +1,337 @@
+/// Release feed checker matching Rust `apps/desktop/src/native/update/feed.rs`.
+/// - Reads channel (`dev` or `stable`) from `<support>/update-bucket` (when it contains
+///   `"dev"` or `"stable"`), prefs (`update_channel`), or `CRYPT_RELEASE_CHANNEL`.
+///   When `<support>/update-bucket` contains an integer 0..99, uses it as the rollout bucket.
+/// - Fetches `<origin>/release/crypt/desktop/<channel>.json` over HTTPS (no redirects),
+///   verifies `update-json` + `update-sig` SHA-256 digests and (when a 64-hex Ed25519
+///   public key is provided) verifies the Ed25519 signature over `update-json`.
+/// - Compares `signed.build` against the running `CFBundleVersion` (strictly greater).
+/// - Never auto-replaces an unsigned/unbundled dev build.
+namespace crypt
+
+pub const APP_VERSION_DEFAULT: str = "0.2.0"
+pub const APP_BUILD_DEFAULT: u64 = 0
+
+const UP_ORIGIN_STABLE: str = "https://anoma.ly"
+const UP_ORIGIN_DEV: str = "https://anoma.ly"
+const UP_MANIFEST_MAX: u64 = 131_072
+const UP_SIGNED_MAX: u64 = 65_536
+const UP_SIG_LEN: u64 = 64
+const UP_ARCHIVE_MAX: u64 = 1_073_741_824
+
+@derive(Copy, Eq)
+pub enum UpdateStatus {
+    Idle
+    Checking
+    Current
+    Ready
+    ManualAvailable
+    Error
+}
+
+pub struct AppInfo {
+    bundled: bool = false
+    signed: bool = false
+    version: str = "0.2.0"
+    build: u64 = 0
+    arch: str = "arm64"
+    bundle_id: str = "ly.anoma.inbox"
+    bundle_path: str = ""
+}
+
+pub struct UpdateState {
+    status: UpdateStatus = UpdateStatus.Idle
+    available_version: str = ""
+    available_build: u64 = 0
+    download_url: str = ""
+    sha256: str = ""
+    message: str = ""
+    manual_pending: bool = false
+}
+
+pub struct UpdateResult {
+    status: UpdateStatus = UpdateStatus.Error
+    version: str = ""
+    build: u64 = 0
+    download_url: str = ""
+    sha256: str = ""
+    message: str = ""
+}
+
+struct UpTarget {
+    url: str = ""
+    sha256: str = ""
+    size: u64 = 0
+}
+
+pub fn read_app_info() -> AppInfo needs { NativeDesktop } {
+    let info = AppInfo {}
+    let buf = std.buf.filled<u8>(4096, 0)
+    let n = {
+        let into = std.buf.slice_mut<u8>(mut buf, 0, 4096)
+        NativeDesktop.app_info(mut into)
+    }
+    if n == 0 || n > 4096 { return info }
+    let view = buf.view_of()
+    let text = std.text.from_utf8_slice(view[0..n]) ?? ""
+    if text == "" { return info }
+    let v = std.json.decode_value_bytes(text, 8) ?? std.json.Value.Null
+    info.bundled = wire_flag(v, "bundled")
+    info.signed = wire_flag(v, "signed")
+    let ver = word(v, "version")
+    if ver != "" { info.version = ver }
+    let bld = wire_num(v, "build")
+    if bld > 0 { info.build = bld }
+    let arch = word(v, "arch")
+    if arch != "" { info.arch = arch }
+    let bid = word(v, "bundle_id")
+    if bid != "" { info.bundle_id = bid }
+    info.bundle_path = word(v, "bundle_path")
+    info
+}
+
+pub fn updater_target_name(info: AppInfo) -> str {
+    if std.os.macos() { "macos-${info.arch}" }
+    else if std.os.linux() { "linux-${info.arch}-appimage" }
+    else { "windows-${info.arch}-setup" }
+}
+
+priv fn up_read_bucket_file(support_dir: str) -> str needs { std.sys.Fs } {
+    if support_dir == "" { return "" }
+    try {
+        let p = "${support_dir}/update-bucket"
+        let st = std.sys.Fs.stat(p)?
+        if !(st.kind is .File) || st.len == 0 || st.len > 64 { return "" }
+        std.sys.Fs.read_text(p)?.trim().clone()
+    } catch { _ => "" }
+}
+
+/// Resolves the update channel (`dev` or `stable`) from `update-bucket`, prefs, or env.
+pub fn updater_channel(support_dir: str, pref_channel: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let raw = up_read_bucket_file(support_dir)
+    if raw == "dev" || raw == "stable" { return raw }
+    if pref_channel == "dev" || pref_channel == "stable" { return pref_channel.clone() }
+    let env_ch = std.sys.Env.var("CRYPT_RELEASE_CHANNEL") ?? ""
+    if env_ch == "dev" || env_ch == "stable" { return env_ch }
+    "stable"
+}
+
+/// Resolves or creates the persistent rollout bucket (0..99) in `<support_dir>/update-bucket`.
+priv fn up_rollout_bucket(support_dir: str) -> u64 needs { std.sys.Fs, std.sys.Random } {
+    let raw = up_read_bucket_file(support_dir)
+    if raw == "dev" || raw == "stable" { return 0 }
+    if raw != "" {
+        try { return std.num.parse_u64(raw)? % 100 } catch { _ => () }
+    }
+    let pick: u64 = 0
+    let raw: Vec<u8> = std.sys.Random.bytes(16) catch { _ => [] }
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b < 200 { pick = (b % 100).to_u64(); break }
+    }
+    if support_dir != "" {
+        try {
+            let p = "${support_dir}/update-bucket"
+            if !(std.sys.Fs.exists(p) ?? true) {
+                std.sys.Fs.write_atomic(p, "${pick}\n")?
+            }
+        } catch { _ => () }
+    }
+    pick
+}
+
+pub fn updater_origin(channel: str) -> str needs { std.sys.Env } {
+    let ov = std.sys.Env.var("CRYPT_UPDATE_ORIGIN") ?? ""
+    if ov.starts_with("https://") && !ov.ends_with("/") && ov.len() <= 256 { return ov }
+    if channel == "dev" { UP_ORIGIN_DEV.clone() } else { UP_ORIGIN_STABLE.clone() }
+}
+
+priv fn up_is_hex64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64u64 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn up_hex_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' }
+    else if b >= 'a' && b <= 'f' { 10 + (b - 'a') }
+    else { 10 + (b - 'A') }
+}
+
+priv fn up_decode_hex32(s: str) -> Option<[u8; 32]> {
+    if !up_is_hex64(s) { return .None }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 {
+        out[i] = (up_hex_val(s.byte(i * 2)) << 4) | up_hex_val(s.byte(i * 2 + 1))
+    }
+    .Some(out)
+}
+
+priv fn up_target_url(origin: str, t: UpTarget, cap: u64) -> Option<str> {
+    let digest = std.text.ascii_lower_str(t.sha256)
+    if !up_is_hex64(digest) || t.size == 0 || t.size > cap { return .None }
+    let prefix = "/release/crypt/files/${digest}/"
+    if !t.url.starts_with(prefix) || t.url.len() <= prefix.len() { return .None }
+    let name = t.url[prefix.len()..t.url.len()]
+    if name.starts_with(".") { return .None }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+                 (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+        if !ok { return .None }
+    }
+    .Some("${origin}${t.url}")
+}
+
+priv fn up_parse_target(targets: std.json.Value, key: str) -> Option<UpTarget> {
+    let entry = field(targets, key)
+    let url = word(entry, "url")
+    let sha256 = std.text.ascii_lower_str(word(entry, "sha256"))
+    let size = wire_num(entry, "size")
+    if url == "" || sha256 == "" || size == 0 { return .None }
+    .Some(UpTarget { url, sha256, size })
+}
+
+priv fn up_get(url: str, max_bytes: u64, channel: str, version: str, roots: tls.TrustStore) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, std.sys.Dns } {
+    let req = http.FetchRequest {
+        url: url.clone(),
+        headers: "Accept: application/json, application/octet-stream\r\nUser-Agent: crypt/${channel}/${version}\r\n",
+        max_bytes,
+        timeout_ms: 15_000,
+        max_redirects: 0,
+        allow_http: false,
+        allow_private_ips: false,
+    }
+    let reply = try {
+        provide { http.DnsLookup } { http.fetch(req, roots)? }
+    } catch { _ => return .None }
+    if reply.status != 200 || reply.body.len() > max_bytes { return .None }
+    .Some(reply.body)
+}
+
+priv fn up_get_verified(origin: str, t: UpTarget, cap: u64, channel: str, version: str, roots: tls.TrustStore) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, std.sys.Dns } {
+    let url = up_target_url(origin, t, cap)?
+    let bytes = up_get(url, cap, channel, version, roots)?
+    if bytes.len() != t.size { return .None }
+    if post.sha256_hex(bytes) != std.text.ascii_lower_str(t.sha256) { return .None }
+    .Some(bytes)
+}
+
+priv fn up_err(msg: str) -> UpdateResult {
+    UpdateResult { status: UpdateStatus.Error, message: msg.clone() }
+}
+
+/// Checks the remote Crypt release manifest on a background thread.
+/// Verifies manifest identity, SHA-256 of `update-json` and `update-sig`, Ed25519 signature
+/// (when `pubkey_hex` is supplied via `CRYPT_UPDATE_PUBLIC_KEY`), target SHA-256 binding,
+/// build monotonicity, and rollout percentage. Never auto-replaces an unsigned build.
+pub fn updater_check(support_dir: str, channel: str, origin: str, current_version: str, current_build: u64,
+                     target: str, signed_build: bool, pubkey_hex: str) -> UpdateResult
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs } {
+    let feed_url = "${origin}/release/crypt/desktop/${channel}.json"
+    let roots = try { tls.TrustStore.system()? } catch { _ => return up_err("Couldn’t load system TLS roots.") }
+    let .Some(feed_bytes) = up_get(feed_url, UP_MANIFEST_MAX, channel, current_version, roots) else {
+        return up_err("Couldn’t reach the update server.")
+    }
+    let feed = std.json.decode_value_bytes(feed_bytes, 16) ?? std.json.Value.Null
+    if wire_num(feed, "schema") != 1 || word(feed, "app") != "crypt" ||
+       word(feed, "artifact") != "desktop" || word(feed, "channel") != channel {
+        return up_err("Invalid update manifest.")
+    }
+    let release = field(feed, "release")
+    let rel_version = word(release, "version")
+    let rollout = wire_num(release, "rollout_percent")
+    let required = wire_flag(release, "required")
+    if rel_version == "" || rollout > 100 {
+        return up_err("Invalid release metadata.")
+    }
+    let targets = field(release, "targets")
+    let .Some(meta_t) = up_parse_target(targets, "update-json") else {
+        return up_err("Release manifest is missing signed metadata.")
+    }
+    let .Some(sig_t) = up_parse_target(targets, "update-sig") else {
+        return up_err("Release manifest is missing signature.")
+    }
+    let .Some(meta_bytes) = up_get_verified(origin, meta_t, UP_SIGNED_MAX, channel, current_version, roots) else {
+        return up_err("Release metadata checksum mismatch.")
+    }
+    let .Some(sig_bytes) = up_get_verified(origin, sig_t, UP_SIG_LEN, channel, current_version, roots) else {
+        return up_err("Release signature checksum mismatch.")
+    }
+    if sig_bytes.len() != UP_SIG_LEN {
+        return up_err("Invalid release signature length.")
+    }
+    if pubkey_hex != "" {
+        let .Some(key) = up_decode_hex32(pubkey_hex) else {
+            return up_err("Invalid update public key configuration.")
+        }
+        if !(std.crypto.ed25519_verify_bytes(key, meta_bytes, sig_bytes) is std.crypto.SignatureCheck.Valid) {
+            return up_err("Release signature verification failed.")
+        }
+    }
+    let signed_v = std.json.decode_value_bytes(meta_bytes, 16) ?? std.json.Value.Null
+    if word(signed_v, "app") != "crypt" || word(signed_v, "artifact") != "desktop" ||
+       word(signed_v, "channel") != channel || word(signed_v, "version") != rel_version {
+        return up_err("Signed release does not match manifest.")
+    }
+    let new_build = wire_num(signed_v, "build")
+    if new_build <= current_build {
+        return UpdateResult { status: UpdateStatus.Current, message: "Crypt is up to date." }
+    }
+    let .Some(file_t) = up_parse_target(targets, target) else {
+        return up_err("No update package for ${target}.")
+    }
+    let signed_targets = field(signed_v, "targets")
+    let signed_hash = std.text.ascii_lower_str(word(signed_targets, target))
+    if !up_is_hex64(signed_hash) || signed_hash != std.text.ascii_lower_str(file_t.sha256) {
+        return up_err("Release package checksum is unsigned.")
+    }
+    let .Some(dl_url) = up_target_url(origin, file_t, UP_ARCHIVE_MAX) else {
+        return up_err("Invalid release download URL.")
+    }
+    if !required {
+        let bucket = up_rollout_bucket(support_dir)
+        if bucket >= rollout {
+            return UpdateResult { status: UpdateStatus.Current, message: "Crypt is up to date." }
+        }
+    }
+    if !signed_build || pubkey_hex == "" {
+        let note = if !signed_build {
+            "Update ${rel_version} (${new_build}) available — download manually (unsigned build)."
+        } else {
+            "Update ${rel_version} (${new_build}) available — update key unset; download manually."
+        }
+        return UpdateResult {
+            status: UpdateStatus.ManualAvailable,
+            version: rel_version,
+            build: new_build,
+            download_url: dl_url,
+            sha256: signed_hash,
+            message: note,
+        }
+    }
+    UpdateResult {
+        status: UpdateStatus.Ready,
+        version: rel_version,
+        build: new_build,
+        download_url: dl_url,
+        sha256: signed_hash,
+        message: "Update available — Restart to install",
+    }
+}
+
+/// Applies a completed update check result to `UpdateState`.
+pub fn updater_apply(mut u: UpdateState, r: UpdateResult) {
+    u.status = r.status
+    u.available_version = r.version.clone()
+    u.available_build = r.build
+    u.download_url = r.download_url.clone()
+    u.sha256 = r.sha256.clone()
+    u.message = r.message.clone()
+}

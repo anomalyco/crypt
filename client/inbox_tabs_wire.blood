@@ -1,0 +1,68 @@
+/// What inbox_tabs.blood says to the service and reads back, as the service's own JSON:
+/// a page of a saved search's tab and the counts of the inbox's splits and saved searches.
+/// Then the pinned labels as the settings keep them.
+namespace crypt
+
+/// InboxSplits Page for one saved search in one inbox, after the cursor `after` or from
+/// the start when it is "".
+pub fn tabs_page_json(inbox: str, saved: Vec<SavedSearch>, split: str, limit: u64, after: str) -> str {
+    let mailbox = std.json.encode(inbox)
+    let page = "{\"Page\":{\"split\":${std.json.encode(split)},\"text\":\"\",\"unread_only\":false,\"limit\":${limit},\"after\":${wire_optional(after)}}}"
+    "{\"InboxSplits\":{\"mailbox\":${mailbox},\"saved\":${find_saved_json(saved)},\"read\":${page}}}"
+}
+
+/// Whether `data` is a `SplitPage`, with a cursor for the next page or null at the end.
+pub fn tabs_page_sound(data: std.json.Value) -> bool {
+    if !(data is .Object { .. }) { return false }
+    if !(field(data, "rows") is .List { .. }) { return false }
+    if !(field(data, "total") is .Number { .. }) { return false }
+    if !(field(data, "more") is .Bool { .. }) { return false }
+    let next = field(data, "next")
+    if next is .Str { value } { return value != "" }
+    next is .Null
+}
+
+/// The conversations under `rows` of a `SplitPage`, in the inbox's order.
+pub fn tabs_read_rows(data: std.json.Value, c: Clock) -> Vec<Row> {
+    let rows = field(data, "rows")
+    let page: Vec<Row> = []
+    for i in 0..length(rows) { wire_summary(mut page, wire_at(rows, i), c) }
+    page
+}
+
+/// The counts under `SplitCounts`, in the service's order. Each must name its tab:
+/// leaving one out would move the ones after it.
+pub fn tabs_read_counts(data: std.json.Value) -> Option<Vec<TabTally>> {
+    if !(data is .List { .. }) { return .None }
+    let out: Vec<TabTally> = []
+    for i in 0..length(data) {
+        let entry = wire_at(data, i)
+        if !(entry is .Object { .. }) || !(field(entry, "id") is .Str { .. }) { return .None }
+        let id = word(entry, "id")
+        if id == "" { return .None }
+        out.push(TabTally {
+            id, name: word(entry, "name"), total: wire_num(entry, "total"),
+            unread: wire_num(entry, "unread"), more: wire_flag(entry, "more")
+        })
+    }
+    .Some(out)
+}
+
+/// The `"pinned_labels"` member for the saved settings object, or `""` when none are pinned.
+pub fn tabs_pins_json(p: Prefs) -> str {
+    if p.pins.len() == 0 { return "" }
+    ",\"pinned_labels\":${std.json.encode(p.pins)}"
+}
+
+/// Reads the settings' "pinned_labels" into `p.pins`, keeping each sound id once, in file order.
+pub fn tabs_pins_load(mut p: Prefs, list: std.json.Value) {
+    p.pins.clear()
+    for i in 0..length(list) {
+        if p.pins.len() >= TABS_PINS_MAX { break }
+        let entry = wire_at(list, i)
+        if !(entry is .Str { .. }) { continue }
+        let id = wire_string(entry)
+        if id == "" || id.len() > TABS_PIN_ID_MAX || p.pins.contains(id) { continue }
+        p.pins.push(move id)
+    }
+}

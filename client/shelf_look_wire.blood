@@ -1,0 +1,298 @@
+/// What a file's name and type promise a look at it will show, and what its own bytes say
+/// when they come back. Only the answer's `data` can supply them. A picture must be whole
+/// and within the reader's bounds, and a text must be text even past the last line shown.
+namespace crypt
+
+/// The last extension of a trimmed name, in lowercase: one to ten ASCII letters or digits
+/// after a stem and a dot. A dot at the start alone gives no extension.
+fn slw_ext(name: str) -> str {
+    let dot = std.text.rfind(name, ".") ?? 0u64
+    if dot == 0 { return "" }
+    let from = dot + 1
+    let len = name.len() - from
+    if len == 0 || len > 10 { return "" }
+    for i in from..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) { return "" }
+    }
+    std.text.ascii_lower_str(name[from..name.len()].clone())
+}
+
+/// A page, saved message, shortcut or Outlook wrapper by either name or type has no look.
+fn slw_barred(name: str, ext: str, m: str) -> bool {
+    if name.eq_ignore_ascii_case("winmail.dat") || m.ends_with("+xml") { return true }
+    for prefix in ["text/html", "application/xhtml", "image/svg", "text/xml", "application/xml",
+                   "application/x-webarchive", "message/rfc822", "multipart/related", "application/x-mimearchive",
+                   "application/x-url", "text/x-url", "application/internet-shortcut", "application/x-mswinurl",
+                   "text/uri-list", "application/rss", "application/atom", "application/xslt",
+                   "wwwserver/redirection", "application/ms-tnef", "application/vnd.ms-tnef"] {
+        if m.starts_with(prefix) { return true }
+    }
+    match ext {
+        "html" | "htm" | "xhtml" | "xht" | "shtml" | "shtm" | "svg" | "svgz" => true
+        "xml" | "xsl" | "xslt" | "webarchive" | "mht" | "mhtml" | "eml" | "emlx" => true
+        "webloc" | "url" | "inetloc" | "fileloc" | "rss" | "atom" => true
+        _ => false
+    }
+}
+
+/// The name and the type must agree. A bare name needs a picture type or `text/plain`;
+/// a type that says nothing needs a known extension.
+pub fn slw_want(name: str, mime: str) -> SlWant {
+    let base = mime.trim()
+    let end = std.text.find(base, ";") ?? base.len()
+    let m = std.text.ascii_lower_str(base[0..end].trim())
+    let trimmed = name.trim()
+    let ext = slw_ext(trimmed)
+    if slw_barred(trimmed, ext, m) { return .Nothing }
+    let generic = m == "" || m == "application/octet-stream" || m == "binary/octet-stream"
+    let picture = m == "image/png" || m == "image/jpeg" || m == "image/jpg"
+        || m == "image/pjpeg" || m == "image/gif" || m == "image/webp"
+    let text = m == "text/plain" || m == "text/csv" || m == "text/markdown"
+        || m == "text/x-markdown" || m == "text/x-log" || m == "application/csv"
+    match ext {
+        "png" | "jpg" | "jpeg" | "gif" | "webp" => if picture || generic { .Picture } else { .Nothing }
+        "txt" | "text" | "log" | "md" | "csv" => if text || generic { .Text } else { .Nothing }
+        "" => if picture { .Picture } else if m == "text/plain" { .Text } else { .Nothing }
+        _ => .Nothing
+    }
+}
+
+/// The most bytes a look takes, the same when asking and when reading the answer.
+pub fn slw_limit(want: SlWant) -> u64 {
+    match want {
+        .Text => SL_TEXT_BYTES
+        .Picture => SL_PICTURE_BYTES
+        .Nothing => 0
+    }
+}
+
+/// Refuse a kind with no look, a file not here or one too large, in that order, before asking.
+pub fn slw_before(want: SlWant, size: u64, cached: bool) -> Option<SlWhy> {
+    if want == SlWant.Nothing { return .Some(SlWhy.Kind) }
+    if !cached { return .Some(SlWhy.Away) }
+    if size > slw_limit(want) { return .Some(SlWhy.Large) }
+    .None
+}
+
+/// Ask for this part of this message in the account and conversation the listing named.
+pub fn slw_ask(key: Key, message: str, part: str) -> str {
+    let id = std.json.encode(message)
+    "{\"Attachment\":{\"key\":${wire_key_json(key)},\"message\":${id},\"part\":${std.json.encode(part)}}}"
+}
+
+/// Read a name or type as a string. A null one says nothing; any other shape is a bad answer.
+fn slw_word(value: std.json.Cursor) -> str fails { std.json.Bad } {
+    if value.kind()? is .Null { return "" }
+    value.as_str()?
+}
+
+/// Mark a member seen and refuse it a second time: a later value must not replace one checked.
+fn slw_once(mut seen: u64, bit: u64) -> bool {
+    let mask: u64 = 1u64 << bit
+    if (seen & mask) != 0 { return false }
+    seen |= mask
+    true
+}
+
+/// Read the answer where it lies. Each count and each word is taken once, and the base64
+/// stays in the answer until the file's size and the length of its encoding agree.
+fn slw_read(answer: str, want: SlWant, limit: u64) -> SlPayload fails { std.json.Bad, std.Malformed } {
+    let whole = std.json.Cursor.new(answer)
+    whole.skip_value()?
+    if !whole.at_end() { return SlPayload { why: SlWhy.Damaged } }
+    let att = std.json.Cursor.new(answer).field("ok")?.field("Attachment")?
+    if !(att.kind()? is .Object) { return SlPayload { why: SlWhy.Damaged } }
+    let name: str = ""
+    let mime: str = ""
+    let detected: str = ""
+    let count: Option<u64> = .None
+    let supplied = false
+    let seen: u64 = 0
+    let it = att
+    while it.next_field()? is .Some(f) {
+        if f.key_eq("name") {
+            if !slw_once(mut seen, 0) { return SlPayload { why: SlWhy.Damaged } }
+            name = slw_word(f.value)?
+        } else if f.key_eq("mime") {
+            if !slw_once(mut seen, 1) { return SlPayload { why: SlWhy.Damaged } }
+            mime = slw_word(f.value)?
+        } else if f.key_eq("detected") {
+            if !slw_once(mut seen, 2) { return SlPayload { why: SlWhy.Damaged } }
+            detected = slw_word(f.value)?
+        } else if f.key_eq("bytes") {
+            if !slw_once(mut seen, 3) { return SlPayload { why: SlWhy.Damaged } }
+            count = .Some(f.value.as_u64()?)
+        } else if f.key_eq("data") {
+            if !slw_once(mut seen, 4) { return SlPayload { why: SlWhy.Damaged } }
+            if f.value.kind()? is .Str { supplied = true }
+        }
+    }
+    let .Some(expected) = count else { return SlPayload { why: SlWhy.Damaged } }
+    if !supplied { return SlPayload { why: SlWhy.NoBytes } }
+    let raw: [u8] = att.field("data")?.as_str_raw()?
+    if expected == 0 {
+        if raw.len() == 0 { return SlPayload { why: SlWhy.Empty } }
+        return SlPayload { why: SlWhy.Damaged }
+    }
+    if expected > limit { return SlPayload { why: SlWhy.Large } }
+    if raw.len() != (expected + 2) / 3 * 4 { return SlPayload { why: SlWhy.Damaged } }
+    let out: buf<u8> = std.buf.new<u8>()
+    let got: u64 = std.enc.base64_decode(raw, std.enc.Base64.Standard, mut out)?
+    if got != expected || out.len() != expected { return SlPayload { why: SlWhy.Damaged } }
+
+    if slw_want(name, mime) != want { return SlPayload { why: SlWhy.Kind } }
+    if detected != "" && slw_want(name, detected) != want { return SlPayload { why: SlWhy.Kind } }
+    if want == SlWant.Text { return slw_text(out.view_of()) }
+    let .Some(face) = pic_probe(out.view_of()) else { return SlPayload { why: SlWhy.NotPicture } }
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(got)
+    for i in 0..got { bytes.push(out.get(i)) }
+    SlPayload { holds: SlWant.Picture, face, bytes }
+}
+
+/// Bound the answer before reading any of it. A bad envelope or encoding gives no bytes.
+pub fn slw_payload(answer: str, want: SlWant) -> SlPayload {
+    let limit = slw_limit(want)
+    if want == SlWant.Nothing || limit == 0 { return SlPayload { why: SlWhy.Kind } }
+    if answer.len() > limit / 3 * 4 + 4096 { return SlPayload { why: SlWhy.Large } }
+    try { slw_read(answer, want, limit)? } catch {
+        std.json.Bad { .. } => SlPayload { why: SlWhy.Damaged }
+        std.Malformed { .. } => SlPayload { why: SlWhy.Damaged }
+    }
+}
+
+/// Whether the first kilobyte says this is a page, a drawing or a document, not plain text.
+/// Compare bytes: the last one in the window need not end a character.
+fn slw_head(data: [u8]) -> bool {
+    let n = std.num.min<u64>(1024, data.len())
+    let at: u64 = 0
+    while at < n && data[at] <= 32 { at += 1 }
+    for prefix in ["<!doctype html", "<?xml", "<head", "<body", "<!--", "<script", "<iframe",
+                   "<meta", "<link", "<img", "<style", "%pdf-", "{\\rtf", "%!ps"] {
+        let end = at + prefix.len()
+        if end <= n && std.bytes.eq_ignore_ascii_case(data, at, end, prefix) { return true }
+    }
+    // These two count anywhere in the head, including at its start.
+    for i in at..n {
+        if data[i] != '<' { continue }
+        if i + 5 <= n && std.bytes.eq_ignore_ascii_case(data, i, i + 5, "<html") { return true }
+        if i + 4 <= n && std.bytes.eq_ignore_ascii_case(data, i, i + 4, "<svg") { return true }
+    }
+    false
+}
+
+/// The end of the text shown, at the last whole LF line that fits, or a whole character
+/// when there is no such line. `data` starts after any byte order mark.
+fn slw_window(data: [u8]) -> u64 {
+    if data.len() <= SL_SHOWN_BYTES { return data.len() }
+    let end = SL_SHOWN_BYTES
+    while end > 0 && data[end - 1] != 10 { end -= 1 }
+    if end > 0 { return end }
+    end = SL_SHOWN_BYTES
+    while end > 0 && (data[end] & 0xC0) == 0x80 { end -= 1 }
+    end
+}
+
+/// One line without its break or trailing blanks. A tab takes four spaces and a form feed none.
+fn slw_line(text: str) -> str {
+    let end = text.len()
+    while end > 0 {
+        let b = text.byte(end - 1)
+        if b != 32 && b != 9 && b != 12 { break }
+        end -= 1
+    }
+    let out = std.text.with_capacity(end)
+    let from: u64 = 0
+    for i in 0..end {
+        let b = text.byte(i)
+        if b != 9 && b != 12 { continue }
+        if i > from { out.push(text[from..i]) }
+        if b == 9 { out.push("    ") }
+        from = i + 1
+    }
+    if from < end { out.push(text[from..end]) }
+    out
+}
+
+/// The end of the next piece of a long line. Keep the last space past the first quarter
+/// with the word before it, or take as many whole characters as fit.
+fn slw_piece(line: str, at: u64) -> u64 {
+    if line.len() - at <= SL_LINE_BYTES { return line.len() }
+    let end = at + SL_LINE_BYTES
+    let back = end
+    while back > at + SL_LINE_BYTES / 4 {
+        if line.byte(back - 1) == ' ' { return back }
+        back -= 1
+    }
+    while end > at && (line.byte(end) & 0xC0) == 0x80 { end -= 1 }
+    end
+}
+
+/// Add the line, even a blank one, in pieces that fit. False as soon as a piece has no room.
+fn slw_push(text: str, mut lines: Vec<str>) -> bool {
+    if lines.len() == SL_SHOWN_LINES { return false }
+    let line = slw_line(text)
+    if line.len() <= SL_LINE_BYTES {
+        lines.push(line)
+        return true
+    }
+    let at: u64 = 0
+    while at < line.len() {
+        if lines.len() == SL_SHOWN_LINES { return false }
+        let end = slw_piece(line, at)
+        lines.push(line[at..end].clone())
+        at = end
+    }
+    true
+}
+
+/// Whether anything but blanks and line breaks stands in `text` from `at` on.
+fn slw_inked(text: str, at: u64) -> bool {
+    for i in at..text.len() {
+        let b = text.byte(i)
+        if b != 10 && b != 13 && b != 32 && b != 9 && b != 12 { return true }
+    }
+    false
+}
+
+/// Check every byte before taking the lines shown. CR LF is one break; either alone is
+/// a break too. A last break adds no line, and blank lines at the end are left off: a file
+/// whose lines all fit is not cut for the blank ones after them.
+fn slw_text(data: [u8]) -> SlPayload {
+    let n = data.len()
+    let from: u64 = if n >= 3 && std.bytes.eq(data[0..3], b"\xEF\xBB\xBF") { 3 } else { 0 }
+    if n == from { return SlPayload { why: SlWhy.Empty } }
+    let body: [u8] = data[from..n]
+    if !std.bytes.is_valid_utf8(body) { return SlPayload { why: SlWhy.NotText } }
+    for i in 0..body.len() {
+        let b = body[i]
+        if b == 127 || (b < 32 && b != 9 && b != 10 && b != 12 && b != 13) {
+            return SlPayload { why: SlWhy.NotText }
+        }
+    }
+    if slw_head(body) { return SlPayload { why: SlWhy.Kind } }
+
+    let end = slw_window(body)
+    let cut = end < body.len()
+    let text = std.text.from_utf8_slice(body[0..end]) ?? ""
+    let lines: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        while at < text.len() && text.byte(at) != 10 && text.byte(at) != 13 { at += 1 }
+        if !slw_push(text[start..at], mut lines) {
+            if slw_inked(text, start) { cut = true }
+            break
+        }
+        if at < text.len() {
+            if text.byte(at) == 13 && at + 1 < text.len() && text.byte(at + 1) == 10 { at += 1 }
+            at += 1
+        }
+    }
+    while lines.len() > 0 && lines[lines.len() - 1] == "" {
+        let last = lines.len() - 1
+        let _ = lines.remove(last) ?? ""
+    }
+    if lines.len() == 0 { return SlPayload { why: SlWhy.Empty } }
+    SlPayload { holds: SlWant.Text, lines, cut }
+}

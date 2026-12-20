@@ -1,0 +1,61 @@
+/// The wire side of Add account's lookup (setup.blood): the one command that asks the service
+/// what it knows of an address, and what its answer offers the form. Only the address travels.
+namespace crypt
+
+/// What a lookup found for an address: the incoming server to offer in the form, for the
+/// person to check before anything is signed in to.
+pub struct SetupFound {
+    saved: bool = false
+    host: str = ""
+    port: u16 = 993
+    user: str = ""
+}
+
+/// The lookup's command for the service: `{"DiscoverAccount":{"address":…}}`.
+pub fn setup_discover_command(address: str) -> str {
+    "{\"DiscoverAccount\":{\"address\":${std.json.encode(address)}}}"
+}
+
+/// The user name a server's entry asks for: the address, the part before its last "@", or
+/// the entry's own words when a sign-in can carry them; the address in every other case.
+fn setup_wire_user(username: std.json.Value, address: str) -> str {
+    if username is .Str { value } && value == "LocalPart" {
+        let at: u64 = 0
+        for i in 0..address.len() {
+            if address.byte(i) == '@' { at = i }
+        }
+        if at > 0 { return address[0..at].clone() }
+    }
+    let literal = wire_string(field(username, "Literal"))
+    if literal.len() == 0 || literal.len() > 1024 { return address.clone() }
+    for i in 0..literal.len() {
+        let b = literal.byte(i)
+        if b < 32 || b == 127 { return address.clone() }
+    }
+    literal
+}
+
+/// Reads the value under an answer's "DiscoveredAccount" for the lookup of `address`: the
+/// first of its first eight IMAP servers that takes TLS from the first byte, on a name the
+/// transport can verify and a port that is one. `None` when the answer is for another
+/// address or offers no such server; an answer of any other shape is `None` too.
+pub fn setup_found(data: std.json.Value, address: str, smtp: bool) -> Option<SetupFound> {
+    let discovery = field(data, "discovery")
+    if !(discovery is .Object { .. }) { return .None }
+    let found = wire_string(field(discovery, "address"))
+    if found != "" && !found.eq_ignore_ascii_case(address) { return .None }
+    let servers = field(discovery, if smtp { "smtp" } else { "imap" })
+    for i in 0..length(servers) {
+        if i >= 8 { break }
+        let entry = wire_at(servers, i)
+        if wire_string(field(entry, "security")) != "Implicit" { continue }
+        let .Some(host) = provider.wire_host(wire_string(field(entry, "host"))) else { continue }
+        if !(field(entry, "port") is .Number { .. }) { continue }
+        let port = wire_num(entry, "port")
+        if port == 0 || port > 65535 || port == 143 { continue }
+        let user = setup_wire_user(field(entry, "username"), address)
+        if smtp && !sending_port(port.to_u16()) { continue }
+        return .Some(SetupFound { host, port: port.to_u16(), user, saved: wire_flag(data, "saved") })
+    }
+    .None
+}

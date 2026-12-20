@@ -1,0 +1,603 @@
+/// The organizer: what the person does about mail beyond reading and filing it. Pins, snoozes
+/// and follow-ups, mutes and blocks, and their own rules, kept in tables of this store's own
+/// (all named org_*) beside the mail. This file is what the organizer's parts share: its
+/// tables, the rule's types, the commands' routing, and the only two doors through which any
+/// part of it changes mail (`org_submit`, `org_submit_one`): both are the store's own
+/// (`ch_submit_mail`, `ch_submit_message`), so whatever a mail action must also do is done.
+namespace post
+
+/// A pin's op is this plus its row in `org_pin_ops`, so it can never be a mail op's id and
+/// `UndoMail(op)` takes back either.
+pub const ORG_PIN_BASE: i64 = 1000000000000
+/// The label a snoozed conversation waits in, made in its account when first needed.
+pub const ORG_SNOOZE_LABEL: str = "Snoozed by Inbox"
+/// The most conversations one `Pin` names.
+pub const ORG_KEYS_MAX: u64 = 500
+/// How many of the inboxes' newest conversations a dry run or a run now looks at.
+pub const ORG_SCAN: u64 = 2000
+/// How many matches a dry run names.
+pub const ORG_SHOWN: u64 = 50
+/// The most rules one import brings.
+pub const ORG_IMPORT_MAX: u64 = 500
+/// Rule runs kept, newest first; older ones go once a day old.
+pub const ORG_RUNS_KEPT: i64 = 500
+pub const ORG_DAY_MS: i64 = 86400000
+pub const ORG_MINUTE_MS: i64 = 60000
+/// The organizer's own tables as this build makes them (`meta.k = 'org'`).
+priv const ORG_VERSION: i64 = 2
+
+/// Every organizer table. All are additions: nothing of the mail store's own is redefined.
+/// A row about a conversation goes with the conversation (and so with its account).
+///
+/// org_pins: the pinned conversations; `at_ms` is when (newest first in a list).
+/// org_pin_ops / org_pin_items: what one `Pin` changed, for its undo. `was_ms` is when the
+///   conversation had been pinned before the op (NULL: it was not pinned).
+/// org_snoozes: `state` 'away' (out of the inbox in mailbox `label` until `until_ms`; `op` is
+///   the mail op that moved it) or 'returned' (back since `returned_ms`: kept so the
+///   conversation keeps its place at the top of the inbox; `label` '' when a follow-up, not a
+///   snooze, brought it back).
+/// org_followups: "remind me if no reply". A reply is someone else's message dated after
+///   `after_ms`. `state` 'waiting' or 'returned'.
+/// org_muted, org_blocked: muted conversations; blocked senders (`address` lowercase;
+///   `from_account`/`from_thread` the conversation it was done from, if one).
+/// org_rules: `body` is the rule as Crypt writes it (JSON); `deleted` 1 is a tombstone.
+/// org_rule_runs: one row for each conversation a rule acted on. `firing` is the run it
+///   belongs to (its first row's seq), `message` the message it matched, `did` the actions
+///   that changed something (JSON, as Crypt writes them), `ops` how each is undone.
+/// org_slot_lift: an inbox slot is dated by its conversation's newest message; one that came
+///   back (a snooze's time, a follow-up's) is dated when it came back while that is later, so
+///   it sorts and reads as the newest. The mail store rebuilds slots in `refresh_thread`; the
+///   trigger keeps the rule true however a slot is written.
+priv const ORG_DDL: str = "CREATE TABLE IF NOT EXISTS org_pins (
+    account TEXT NOT NULL,
+    thread TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    PRIMARY KEY (account, thread),
+    FOREIGN KEY (account, thread) REFERENCES threads (account, id) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS org_pin_ops (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at_ms INTEGER NOT NULL,
+    undone INTEGER NOT NULL DEFAULT 0 CHECK (undone IN (0, 1)),
+    undone_ms INTEGER
+);
+CREATE TABLE IF NOT EXISTS org_pin_items (
+    op INTEGER NOT NULL REFERENCES org_pin_ops(id) ON DELETE CASCADE,
+    account TEXT NOT NULL,
+    thread TEXT NOT NULL,
+    pinned INTEGER NOT NULL CHECK (pinned IN (0, 1)),
+    was_ms INTEGER,
+    PRIMARY KEY (op, account, thread)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS org_snoozes (
+    account TEXT NOT NULL,
+    thread TEXT NOT NULL,
+    until_ms INTEGER NOT NULL,
+    at_ms INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'away' CHECK (state IN ('away', 'returned')),
+    returned_ms INTEGER,
+    op INTEGER,
+    PRIMARY KEY (account, thread),
+    FOREIGN KEY (account, thread) REFERENCES threads (account, id) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS org_snoozes_due ON org_snoozes (state, until_ms);
+CREATE TABLE IF NOT EXISTS org_followups (
+    account TEXT NOT NULL,
+    thread TEXT NOT NULL,
+    after_ms INTEGER NOT NULL,
+    until_ms INTEGER NOT NULL,
+    at_ms INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'waiting' CHECK (state IN ('waiting', 'returned')),
+    returned_ms INTEGER,
+    PRIMARY KEY (account, thread),
+    FOREIGN KEY (account, thread) REFERENCES threads (account, id) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS org_followups_due ON org_followups (state, until_ms);
+CREATE TABLE IF NOT EXISTS org_muted (
+    account TEXT NOT NULL,
+    thread TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    PRIMARY KEY (account, thread),
+    FOREIGN KEY (account, thread) REFERENCES threads (account, id) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS org_blocked (
+    address TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    from_account TEXT,
+    from_thread TEXT
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS org_rules (
+    id TEXT PRIMARY KEY NOT NULL,
+    body TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    made_ms INTEGER NOT NULL,
+    changed_ms INTEGER NOT NULL,
+    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1))
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS org_rule_runs (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    firing INTEGER NOT NULL DEFAULT 0,
+    rule TEXT NOT NULL,
+    account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    thread TEXT NOT NULL,
+    message TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    did TEXT NOT NULL,
+    ops TEXT NOT NULL,
+    undone INTEGER NOT NULL DEFAULT 0 CHECK (undone IN (0, 1))
+);
+CREATE INDEX IF NOT EXISTS org_rule_runs_message ON org_rule_runs (rule, account, message);
+CREATE INDEX IF NOT EXISTS org_rule_runs_firing ON org_rule_runs (firing, seq);
+CREATE INDEX IF NOT EXISTS org_rule_runs_thread ON org_rule_runs (account, thread, seq);
+CREATE TRIGGER IF NOT EXISTS org_slot_lift AFTER INSERT ON slots
+WHEN NEW.mailbox = NEW.account || ':inbox'
+BEGIN
+    UPDATE slots SET date = (SELECT z.returned_ms FROM org_snoozes z WHERE z.account = NEW.account AND z.thread = NEW.thread)
+    WHERE mailbox = NEW.mailbox AND account = NEW.account AND thread = NEW.thread
+        AND EXISTS (SELECT 1 FROM org_snoozes z WHERE z.account = NEW.account AND z.thread = NEW.thread
+            AND z.state = 'returned' AND z.returned_ms > NEW.date);
+END;"
+
+/// Makes the organizer's tables in a database that is this store (`require_store` decides),
+/// unless they are there. Idempotent, one transaction: a failure or a crash part-way leaves
+/// none of them, and the next open makes them. `init` calls it; nothing else needs to.
+pub fn org_init(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    require_store(mut db)?
+    if get_int(mut db, "SELECT n FROM meta WHERE k = 'org'", [])? >= ORG_VERSION { return }
+    db.exec("BEGIN IMMEDIATE")?
+    try {
+        db.exec(ORG_DDL)?
+        // A derived date only: keep each message, placement and snooze.
+        db.exec("CREATE INDEX IF NOT EXISTS org_thread_dates ON threads(date, account, id);
+            UPDATE slots SET date = (SELECT t.date FROM threads t WHERE t.account = slots.account AND t.id = slots.thread)
+            WHERE mailbox = account || ':inbox' AND date < (
+                SELECT t.date FROM threads t WHERE t.account = slots.account AND t.id = slots.thread)")?
+        if db.changes() > 0 { let _ = bump(mut db)? }
+        exec(mut db, "INSERT INTO meta (k, n) VALUES ('org', ?1) ON CONFLICT (k) DO UPDATE SET n = max(n, excluded.n)", [.Int(ORG_VERSION)])?
+        db.exec("COMMIT")?
+    } catch {
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        }
+    }
+}
+
+/// One change to mail, in the words the store's own `SubmitMail` takes (`MailAction`).
+/// `mailbox` is a mailbox id. `Label` on the account's inbox, with `on`, brings mail back to it.
+pub enum org_Act {
+    Read { on: bool }
+    Star { on: bool }
+    Archive
+    Trash
+    Label { mailbox: str, on: bool }
+    Move { mailbox: str }
+}
+
+/// What kind of mail a conversation was filed as: the rule's word for `threads.category`.
+@derive(Copy, Eq)
+pub enum org_Kind {
+    Person
+    Receipt
+    Delivery
+    Newsletter
+    Notification
+    Promotion
+    Social
+}
+
+/// Which header a rule's `header` condition reads.
+@derive(Copy, Eq)
+pub enum org_Field {
+    From
+    To
+    Cc
+    ToOrCc
+    Subject
+}
+
+/// How a `header` condition compares.
+@derive(Copy, Eq)
+pub enum org_Test {
+    Contains
+    Is
+    Begins
+    Ends
+}
+
+/// One thing a message must be for a rule to act on it (Crypt's `rules::Condition`).
+@derive(Eq)
+pub enum org_Cond {
+    Header { field: org_Field, how: org_Test, value: str }
+    From { value: str }
+    To { value: str }
+    Subject { value: str }
+    Words { value: str }
+    Body { value: str }
+    Kind { kind: org_Kind }
+    List
+    Attachment
+    Outreach
+}
+
+/// One thing a rule does (Crypt's `rules::Action`).
+@derive(Eq)
+pub enum org_Do {
+    Label { name: str }
+    Move { path: str }
+    Done
+    Star
+    Read
+    Remind { words: str }
+    Important
+    Quiet
+    TrashExpired
+}
+
+/// A rule as kept (Crypt's `rules::Rule`).
+pub struct org_Rule {
+    id: str
+    name: str
+    message_only: bool
+    said: str
+    when: Vec<org_Cond>
+    then: Vec<org_Do>
+    /// Only this account's mail; None: every account's.
+    account: Option<str>
+    on: bool
+    revision: i64
+    changed_ms: i64
+}
+
+/// Why a rule can't be turned on (Crypt's `rules::RuleProblem`).
+@derive(Copy, Eq)
+pub enum org_Problem {
+    NoCondition
+    NoAction
+    SplitConflict
+    ConversationAction
+    Empty
+    NotATime
+}
+
+/// Someone a message went to. `cc`: on its Cc line, not its To line. `address` is lowercase.
+pub struct org_Recipient {
+    cc: bool
+    name: str
+    address: str
+}
+
+/// What a rule is matched against: one message, as it arrived (Crypt's `rules::Facts`).
+pub struct org_Facts {
+    from_name: str
+    /// Lowercase.
+    from_address: str
+    recipients: Vec<org_Recipient>
+    subject: str
+    kind: org_Kind
+    list: bool
+    attachment: bool
+    /// The start of its text, at most 2,000 bytes.
+    text: str
+    /// The cold-outreach verdict (`org_outreach`), worked out before matching.
+    outreach: bool
+}
+
+/// What the cold-outreach verdict reads (Crypt's `rules::OutreachSignals`, less the mail
+/// headers this store does not keep).
+pub struct org_Signals {
+    /// The person has written to this sender, or wrote in this conversation.
+    prior_reply: bool
+    /// The sender is at the account's own domain, and it is not a free mail domain.
+    same_org: bool
+    subject: str
+    text: str
+    /// The message's HTML carries a tracking picture (`org_tracks`).
+    pixel: bool
+}
+
+/// The person's local calendar at one instant, as the system's own rules give it.
+@derive(Copy)
+pub struct org_Clock {
+    now_ms: i64
+    /// The local date as days since 1970-01-01.
+    day: i64
+    year: i64
+    /// 1 to 12.
+    month: i64
+    /// 1 to 31.
+    mday: i64
+    /// 0 Monday to 6 Sunday.
+    weekday: i64
+    hour: i64
+    minute: i64
+}
+
+/// A time as words said it, before the local calendar turns it into an instant.
+@derive(Copy, Eq)
+pub enum org_Wall {
+    /// So long from now.
+    After { ms: i64 }
+    /// A local day (days since 1970-01-01) and a time of day. `day_said` false: the words
+    /// gave no day, so a time already past, or under a minute ahead, means tomorrow.
+    At { day: i64, hour: i64, minute: i64, day_said: bool }
+}
+
+/// A whole number as a JSON value.
+pub fn org_num(n: i64) -> std.json.Value {
+    std.json.Value.Number(std.json.Number { text: "${n}" })
+}
+
+/// A one-member object: how serde writes a variant that carries data.
+priv fn org_one(name: str, value: std.json.Value) -> std.json.Value {
+    let o: std.json.ObjectBuilder = std.json.object()
+    o.add(name, value)
+    o.finish()
+}
+
+/// The answer a store handler wrote, read back as a value.
+pub fn org_answer(move scratch: Out) -> std.json.Value {
+    let text: str = scratch.finish()
+    std.json.decode_value_bytes(text, 16) ?? std.json.Value.Null
+}
+
+priv fn org_act_json(act: org_Act) -> std.json.Value {
+    match act {
+        .Archive => std.json.Value.Str("Archive"),
+        .Trash => std.json.Value.Str("Trash"),
+        .Read { on } => org_one("Read", std.json.Value.Bool(on)),
+        .Star { on } => org_one("Star", std.json.Value.Bool(on)),
+        .Label { mailbox, on } => {
+            let inner: std.json.ObjectBuilder = std.json.object()
+            inner.add("collection", std.json.Value.Str(mailbox.clone()))
+            inner.add("apply", std.json.Value.Bool(on))
+            org_one("Label", inner.finish())
+        },
+        .Move { mailbox } => {
+            let inner: std.json.ObjectBuilder = std.json.object()
+            inner.add("collection", std.json.Value.Str(mailbox.clone()))
+            org_one("Move", inner.finish())
+        },
+    }
+}
+
+/// Does `act` to one conversation as `scope` shows it, by the store's own `SubmitMail`: the
+/// same scope and destination checks, the same per-message plan, undo record (`ops`,
+/// `op_items`), slot refresh and revision bump as when the person does it. `scope` picks the
+/// messages: "@inboxes" is the conversation's messages in its inbox, "@live" all of it outside
+/// Trash and Spam, a mailbox id the ones shown there. Answers the op (`UndoMail` takes it
+/// back), or None when nothing needed changing. Fails as SubmitMail does: Invalid for an
+/// unknown conversation, scope or mailbox; a typed refusal ("archiveInTrash").
+/// This is the organizer's only way to change a conversation's mail.
+pub fn org_submit(mut db: sqlite.Db, account: str, thread: str, scope: str, act: org_Act, now_ms: u64) -> Option<i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let key: std.json.ObjectBuilder = std.json.object()
+    key.add("account", std.json.Value.Str(account.clone()))
+    key.add("id", std.json.Value.Str(thread.clone()))
+    let args: std.json.ObjectBuilder = std.json.object()
+    args.add("revision", org_num(revision(mut db)?.to_i64()))
+    args.add("key", key.finish())
+    args.add("scope", std.json.Value.Str(scope.clone()))
+    args.add("action", org_act_json(act))
+    let scratch: Out = Out.new()
+    ch_submit_mail(mut db, args.finish(), now_ms, mut scratch)?
+    let answer: std.json.Value = org_answer(move scratch)
+    if answer is .Str { .. } { return .None }
+    .Some(want_int(answer, "Action")?)
+}
+
+/// Does `act` to one message alone (the account's message `message`), for what must never
+/// touch the rest of its conversation: a blocked sender's message to Trash, a muted reply out
+/// of the inbox, a rule that acts on the matching message only. By the store's own
+/// `ch_submit_message`: the conversation is planned as `SubmitMail` plans it (among all of
+/// it outside Trash and Spam), with its checks and refusals, and this message's part alone is
+/// done, as one undoable op like any other. Answers the op, or None when the message is
+/// already so (or is in Trash or Spam). Invalid for an unknown message or mailbox.
+/// This is the organizer's only way to change one message.
+pub fn org_submit_one(mut db: sqlite.Db, account: str, message: str, act: org_Act, now_ms: u64) -> Option<i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let found: Option<str> = find_text(mut db, "SELECT thread FROM messages WHERE account = ?1 AND id = ?2", [.Text(account.clone()), .Text(message.clone())])?
+    let .Some(thread) = found else { fail invalid() }
+    ch_submit_message(mut db, Key { account: account.clone(), id: thread.clone() }, message, "@live", org_act_json(act), now_ms)?
+}
+
+/// Takes a mail op back by the store's own `UndoMail`, whoever made it. True when it did.
+/// False when the store refuses (it was undone already, or nothing is as the op left it):
+/// nothing at all is changed then, not even the op's record.
+pub fn org_undo_op(mut db: sqlite.Db, op: i64, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    org_mark(mut db, "org_undo_op")?
+    let scratch: Out = Out.new()
+    let refused: bool = try {
+        ch_undo_mail(mut db, org_num(op), now_ms, mut scratch)?
+        false
+    } catch {
+        Fault { .. } => true,
+        _ => ?,
+    }
+    if refused { org_back(mut db, "org_undo_op")? } else { org_keep(mut db, "org_undo_op")? }
+    !refused
+}
+
+/// Opens a savepoint inside the command's transaction: what is written after it can be taken
+/// back alone (`org_back`) or kept (`org_keep`). `name` is a fixed word of the caller's own
+/// (letters and '_'), never data; savepoints nest, so use one name per place.
+/// The pattern for one step that may be refused without failing the command:
+///     org_mark(mut db, "org_x")?
+///     let refused: bool = try { step(mut db)?; false } catch { Fault { .. } => true, _ => ? }
+///     if refused { org_back(mut db, "org_x")? } else { org_keep(mut db, "org_x")? }
+pub fn org_mark(mut db: sqlite.Db, name: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec("SAVEPOINT ${name}")?
+}
+
+/// Keeps what was written since `org_mark(name)`.
+pub fn org_keep(mut db: sqlite.Db, name: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec("RELEASE ${name}")?
+}
+
+/// Takes back everything written since `org_mark(name)`.
+pub fn org_back(mut db: sqlite.Db, name: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec("ROLLBACK TO ${name}")?
+    db.exec("RELEASE ${name}")?
+}
+
+/// One command moves the mail revision once, however many store actions it ran (each of
+/// `org_submit`, `org_submit_one`, `org_undo_op` and `org_label_ensure` bumps it). Read
+/// `revision` before the first, call this after the last: more than one step becomes one;
+/// none becomes one when `changed` says a list or a row reads differently now (a pin, a
+/// conversation filed elsewhere, a snooze that ended). Answers the revision.
+pub fn org_settle(mut db: sqlite.Db, before: u64, changed: bool) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let now: u64 = revision(mut db)?
+    if now > before + 1 {
+        exec(mut db, "UPDATE meta SET n = ?1 WHERE k = 'revision'", [.UInt(before + 1)])?
+        return before + 1
+    }
+    if now == before && changed { return bump(mut db)? }
+    now
+}
+
+/// The account's label of exactly this name (its whole path, "Projects/Alpha"); None when it
+/// has none.
+pub fn org_label_named(mut db: sqlite.Db, account: str, name: str) -> Option<str> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    find_text(mut db, "SELECT id FROM mailboxes WHERE account = ?1 AND role = 'custom' AND name = ?2", [.Text(account.clone()), .Text(name.clone())])?
+}
+
+/// The account's label a rule's `label` action names: the one of exactly this name, else the
+/// one of this name in other letter case (the store takes "Receipts" and "receipts" for one
+/// name, so `org_label_ensure` would make no second), else the first (by name) whose last
+/// path part is it. None when there is none.
+pub fn org_label_for(mut db: sqlite.Db, account: str, name: str) -> Option<str> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let exact: Option<str> = org_label_named(mut db, account, name)?
+    if !(exact is .None) { return exact }
+    let folded: Option<str> = find_text(mut db, "SELECT id FROM mailboxes WHERE account = ?1 AND role = 'custom' AND name = ?2 COLLATE NOCASE ORDER BY id LIMIT 1", [.Text(account.clone()), .Text(name.clone())])?
+    if !(folded is .None) { return folded }
+    let st = db.prepare("SELECT id, name FROM mailboxes WHERE account = ?1 AND role = 'custom' ORDER BY name, id")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    let tail: str = "/${name}"
+    while st.step()? {
+        let whole: str = st.text(1)?
+        if whole.ends_with(tail) { return .Some(st.text(0)?) }
+    }
+    .None
+}
+
+/// The account's label named `name` (letters compared without case, as the store does when it
+/// refuses a second label of a name), made by the store's own `CreateLabel` when there is
+/// none. Fails as CreateLabel does (Invalid for an unknown account or a name it refuses).
+pub fn org_label_ensure(mut db: sqlite.Db, account: str, name: str, now_ms: u64) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let found: Option<str> = find_text(mut db, "SELECT id FROM mailboxes WHERE account = ?1 AND role = 'custom' AND name = ?2 COLLATE NOCASE ORDER BY id LIMIT 1", [.Text(account.clone()), .Text(name.clone())])?
+    if found is .Some(id) { return id.clone() }
+    let args: std.json.ObjectBuilder = std.json.object()
+    args.add("account", std.json.Value.Str(account.clone()))
+    args.add("name", std.json.Value.Str(name.clone()))
+    let scratch: Out = Out.new()
+    lb_create_label(mut db, args.finish(), now_ms, mut scratch)?
+    let answer: std.json.Value = org_answer(move scratch)
+    want_text(field(answer, "Label"), "label")?
+}
+
+/// Whether the conversation has a message shown in `mailbox` (a mailbox id): its row there.
+pub fn org_in_box(mut db: sqlite.Db, mailbox: str, account: str, thread: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    has_row(mut db, "SELECT 1 FROM slots WHERE mailbox = ?1 AND account = ?2 AND thread = ?3", [.Text(mailbox.clone()), .Text(account.clone()), .Text(thread.clone())])?
+}
+
+/// Whether the conversation is in its account's inbox.
+pub fn org_in_inbox(mut db: sqlite.Db, account: str, thread: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    org_in_box(mut db, mailbox_id(account, "inbox"), account, thread)?
+}
+
+/// How many of the conversation's messages its account's inbox shows.
+pub fn org_inbox_messages(mut db: sqlite.Db, account: str, thread: str) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    get_int(mut db, "SELECT messages FROM slots WHERE mailbox = ?1 AND account = ?2 AND thread = ?3", [.Text(mailbox_id(account, "inbox")), .Text(account.clone()), .Text(thread.clone())])?
+}
+
+/// Whether this one message is shown in its account's inbox.
+pub fn org_message_in_inbox(mut db: sqlite.Db, account: str, message: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    has_row(mut db, "SELECT 1 FROM messages m JOIN shown p ON p.rid = m.rid WHERE m.account = ?1 AND m.id = ?2 AND p.mailbox = ?3", [.Text(account.clone()), .Text(message.clone()), .Text(mailbox_id(account, "inbox"))])?
+}
+
+/// Dates the conversation's inbox row by its 'returned' record in `org_snoozes` now. Call it
+/// right after writing that record; from then on the `org_slot_lift` trigger keeps it so.
+pub fn org_lift(mut db: sqlite.Db, account: str, thread: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "UPDATE slots SET date = (SELECT z.returned_ms FROM org_snoozes z WHERE z.account = ?1 AND z.thread = ?2) WHERE mailbox = ?3 AND account = ?1 AND thread = ?2 AND EXISTS (SELECT 1 FROM org_snoozes z WHERE z.account = ?1 AND z.thread = ?2 AND z.state = 'returned' AND z.returned_ms > slots.date)",
+        [.Text(account.clone()), .Text(thread.clone()), .Text(mailbox_id(account, "inbox"))])?
+}
+
+/// The organizer's commands that change the store: each runs in a write transaction.
+pub fn org_writes(name: str) -> bool {
+    name == "Pin"
+        || name == "UndoPin"
+        || name == "Snooze"
+        || name == "Unsnooze"
+        || name == "LaterNow"
+        || name == "FollowUp"
+        || name == "Unfollow"
+        || name == "Mute"
+        || name == "Block"
+        || name == "PutRule"
+        || name == "ImportRules"
+        || name == "DeleteRule"
+        || name == "RunRule"
+        || name == "UndoRuleRun"
+}
+
+/// Answers an organizer command (Crypt's `Command` of that name) as the next value of `out`.
+/// False when `name` is not one of them: nothing was read or written.
+pub fn org_route(mut db: sqlite.Db, name: str, args: std.json.Value, now_ms: u64, mut out: Out) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if name == "Pin" { org_pin(mut db, args, now_ms, mut out)? }
+    else if name == "UndoPin" { org_pin_undo_cmd(mut db, args, now_ms, mut out)? }
+    else if name == "Pinned" { org_pinned(mut db, args, now_ms, mut out)? }
+    else if name == "Snooze" { org_snooze(mut db, args, now_ms, mut out)? }
+    else if name == "Unsnooze" { org_unsnooze(mut db, args, now_ms, mut out)? }
+    else if name == "Snoozes" { org_snoozes(mut db, args, now_ms, mut out)? }
+    else if name == "LaterNow" { org_later_now(mut db, args, now_ms, mut out)? }
+    else if name == "FollowUp" { org_follow_up(mut db, args, now_ms, mut out)? }
+    else if name == "Unfollow" { org_unfollow(mut db, args, now_ms, mut out)? }
+    else if name == "FollowUps" { org_follow_ups(mut db, args, now_ms, mut out)? }
+    else if name == "Mute" { org_mute(mut db, args, now_ms, mut out)? }
+    else if name == "Block" { org_block(mut db, args, now_ms, mut out)? }
+    else if name == "Quiet" { org_quiet(mut db, args, now_ms, mut out)? }
+    else if name == "Rules" { org_rules(mut db, args, now_ms, mut out)? }
+    else if name == "PutRule" { org_rule_put(mut db, args, now_ms, mut out)? }
+    else if name == "ImportRules" { org_rules_import(mut db, args, now_ms, mut out)? }
+    else if name == "DeleteRule" { org_rule_delete(mut db, args, now_ms, mut out)? }
+    else if name == "DryRunRule" { org_rule_dry_run(mut db, args, now_ms, mut out)? }
+    else if name == "RunRule" { org_rule_run(mut db, args, now_ms, mut out)? }
+    else if name == "UndoRuleRun" { org_rule_run_undo(mut db, args, now_ms, mut out)? }
+    else if name == "ReadRule" { phrasing_read_rule(args, mut out)? }
+    else { return false }
+    true
+}
+
+/// `UndoMail` and `Undo` (`local`): a pin's op is taken back by the pins (answers
+/// "Configured", as `UndoPin`); any other by the store's own undo of that name, and then
+/// what was made with that op goes with it: the snooze it began, a mute or a block made in
+/// the same moment.
+pub fn org_undo(mut db: sqlite.Db, args: std.json.Value, local: bool, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let op: i64 = as_int(args)?
+    if op >= ORG_PIN_BASE {
+        org_pin_undo(mut db, op, now_ms)?
+        out.text("Configured")
+        return
+    }
+    if local { ch_undo(mut db, args, now_ms, mut out)? } else { ch_undo_mail(mut db, args, now_ms, mut out)? }
+    org_snooze_undone(mut db, op)?
+    org_quiet_undone(mut db, op)?
+}
+
+/// A message has just come into the store: `in_store` answered true for the account's message
+/// `message`, in this same transaction. A block or a mute takes it first. A follow-up it
+/// answers ends wherever it went, and a snooze when it stayed in the inbox. If nothing took
+/// it, the person's rules that are on look at it. Nothing here can refuse the arrival: a
+/// step that cannot be done is left out whole. The caller settles the revision
+/// (`org_settle`) after it.
+pub fn org_arrived(mut db: sqlite.Db, account: str, message: str, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let taken: bool = org_quiet_arrived(mut db, account, message, now_ms)?
+    org_later_arrived(mut db, account, message, now_ms)?
+    if !taken {
+        org_rules_arrived(mut db, account, message, now_ms)?
+        ss_consider(mut db, account, message, now_ms)?
+    }
+}

@@ -1,0 +1,96 @@
+/// Keyboard presets and remapping: the Rust app's inbox-core/keybindings.rs and desktop
+/// keybindings.rs for this client. This lane's shared types. Lead-owned, like model.blood: the
+/// other keymap*.blood files add functions over these and never a field, a variant or a second
+/// definition.
+///
+///   keymap.blood       the data: every command a key can be given to, each preset's keys, the
+///                      portable key notation, a person's own keys over a preset, what a new key
+///                      may not be (reserved, or another command's), and the settings member
+///   keymap_acts.blood  `Act.Keymap`'s handlers, the bindings `draw_keys` declares from the
+///                      keymap, the recorder's keys, and the keys the command menu's rows show
+///   keymap_menu.blood  the command menu as the list of shortcuts and as one shortcut's recorder
+///   keymap_view.blood  Settings › Keyboard
+///
+/// A command keeps its preset's keys until the person gives it keys of their own (an
+/// override); an override with no keys turns the command's keys off. Only the mailbox's own
+/// letter commands and their chords are here: what a field, the composer, a sheet or the
+/// system's menu owns is fixed, and no command can be given one of those keys (`keymap_reserved`).
+namespace crypt
+
+/// The presets, as the Rust app has them: Crypt's own keys, Gmail's (B reminds, Shift-I and
+/// Shift-U mark read and unread, M mutes, U goes back) and Superhuman's (H reminds, Shift-M mutes).
+@derive(Copy, Eq)
+pub enum KeyPreset { Crypt, Gmail, Superhuman }
+
+/// Named keys' codes in a `KeyChord`: the host's own (`ui.mac_key` reads them back).
+pub const KEYMAP_TAB: u32 = 9
+pub const KEYMAP_ENTER: u32 = 13
+pub const KEYMAP_ESCAPE: u32 = 27
+pub const KEYMAP_BACKSPACE: u32 = 127
+pub const KEYMAP_UP: u32 = 63232
+pub const KEYMAP_DOWN: u32 = 63233
+pub const KEYMAP_LEFT: u32 = 63234
+pub const KEYMAP_RIGHT: u32 = 63235
+pub const KEYMAP_DELETE: u32 = 63272
+
+/// One key a command can have. `code` is a printable ASCII character (a letter always in lower
+/// case) or one of the `KEYMAP_*` named keys. `shift` is kept only for letters and named keys:
+/// a symbol is its own character ("#", "?"), however the layout types it. `cmd` is Command
+/// (Control on Linux and Windows, as the hosts report it).
+@derive(Copy, Eq)
+pub struct KeyChord {
+    code: u32 = 0
+    shift: bool = false
+    cmd: bool = false
+}
+
+/// A command's own keys in place of its preset's, in the portable notation ("e", "shift+u",
+/// "cmd+r", "#", "delete"). No keys: the command's shortcut is off.
+@derive(Clone)
+pub struct KeyOverride {
+    id: str = ""
+    keys: Vec<str> = []
+}
+
+/// The person's keys: a preset and what they changed over it. Kept in the settings file
+/// (`Prefs.keymap`, the "keys" member), so each profile has its own.
+@derive(Clone)
+pub struct Keymap {
+    preset: KeyPreset = KeyPreset.Crypt
+    /// At most one for a command, only for commands `keymap_known` knows.
+    overrides: Vec<KeyOverride> = []
+}
+
+/// Every workflow of the feature (`Act.Keymap`). Settings, the command menu and the keys send these.
+@derive(Clone)
+pub enum KeymapAct {
+    /// The command menu as the list of shortcuts (`PaletteMode.Shortcuts`).
+    Menu
+    /// Use this preset. `again`: asked from the list of shortcuts, which shows again after.
+    Preset { preset: KeyPreset, again: bool }
+    /// Every override dropped: the preset's keys alone.
+    Reset { again: bool }
+    /// A command chosen in the list: the menu records its next key (`PaletteMode.ShortcutKey`).
+    Record { id: str }
+    /// Escape or Cancel while recording: back to the list, nothing changed.
+    Cancel
+    /// A key pressed while recording: the command's one key from now on, when it is free.
+    Bind { key: KeyChord }
+    /// The recording command's keys turned off; `Restore`: its preset's keys again.
+    Disable
+    Restore
+    /// Gmail's two marks, whatever the conversation is now: read (Shift-I), unread (Shift-U).
+    Mark { read: bool }
+    /// Watch the conversation acted on, or stop watching it.
+    Watch
+}
+
+/// What the feature keeps between frames.
+pub struct KeyDesk {
+    /// The command whose key the menu is recording; "" while none is.
+    recording: str = ""
+    /// Why the last change was refused ("E is used by Mark done."); "" when it was not.
+    issue: str = ""
+    /// The keymap changed and the settings file has not been written since (host.blood).
+    changed: bool = false
+}

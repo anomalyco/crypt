@@ -1,0 +1,162 @@
+/// Folds the Feed by sender and keeps the way back from each row shown to the service's rows.
+namespace crypt
+
+/// A sender's place and name come from the first conversation listed, even when a pinned
+/// conversation puts an older one first.
+struct FgbBucket {
+    id: str
+    name: str
+    address: str
+    members: Vec<u64> = []
+    unread: u64 = 0
+}
+
+/// The sender's address with no space around it: the newest sender's, else that of the first
+/// person who wrote in the conversation. "" when the row names none.
+fn fgb_address(row: Row) -> str {
+    let address = std.text.trim(row.address).clone()
+    if address != "" { return address }
+    if row.senders.len() > 0 { return std.text.trim(row.senders[0].address).clone() }
+    ""
+}
+
+/// The address a conversation groups by, or the name when there is no address. An empty
+/// answer leaves the conversation on its own.
+pub fn fg_sender(row: Row) -> str {
+    if row.kind != RowKind.Thread { return "" }
+    let address = fgb_address(row)
+    if address != "" { return std.text.ascii_lower_str(address) }
+    let who = std.text.trim(row.who).clone()
+    std.text.ascii_lower_str(who)
+}
+
+/// Prefer the sender's own name to the list of people in the conversation. A sender with no
+/// name of their own is named by the address.
+fn fgb_name(row: Row, address: str) -> str {
+    let lower = std.text.ascii_lower_str(address)
+    if lower != "" {
+        for i in 0..row.senders.len() {
+            let theirs = std.text.trim(row.senders[i].address).clone()
+            if std.text.ascii_lower_str(theirs) != lower { continue }
+            let name = std.text.trim(row.senders[i].name).clone()
+            if name != "" { return name }
+            break
+        }
+    }
+    let who = std.text.trim(row.who).clone()
+    if who != "" { return who }
+    if address != "" { return address.clone() }
+    "Unknown sender"
+}
+
+/// Keep only the conversation's place in the service's list until it is shown.
+fn fgb_add(mut bucket: FgbBucket, f: u64, unread: bool) {
+    bucket.members.push(f)
+    if unread { bucket.unread += 1 }
+}
+
+/// The heading counts all conversations loaded, including the ones folded away.
+fn fgb_summary(senders: u64, loaded: u64, older: bool, total: u64) -> str {
+    let people = if senders == 1 { "sender" } else { "senders" }
+    let start = "${fmt_count(senders)} ${people} · ${fmt_count(loaded)}"
+    if older || total > loaded {
+        let whole = std.num.max<u64>(total, loaded)
+        return "${start} of ${fmt_count(whole)} loaded"
+    }
+    let noun = if loaded == 1 { "conversation" } else { "conversations" }
+    "${start} ${noun}"
+}
+
+/// Up to four other subjects, newest first, each shown once.
+fn fgb_preview(flat: Vec<Row>, members: Vec<u64>) -> str {
+    let newest = flat[members[0]].subject
+    let kept: Vec<str> = []
+    for i in 1..members.len() {
+        let subject = flat[members[i]].subject
+        if subject == "" || subject == newest || fg_has(kept, subject) { continue }
+        kept.push(subject.clone())
+        if kept.len() == 4 { break }
+    }
+    std.text.join(kept, " · ")
+}
+
+/// Keep the row, its group and its place in the service's list together.
+fn fgb_push(mut out: FgProjection, move row: Row, mark: u64, from: u64) {
+    let d = out.rows.len()
+    if from != FG_NONE { out.place[from] = d }
+    out.rows.push(move row)
+    out.marks.push(mark)
+    out.from.push(from)
+}
+
+/// Show each sender where first listed. Only a sender with more than one conversation gets
+/// a header, and only those in `expanded` show their conversations under it.
+pub fn fg_project(flat: Vec<Row>, expanded: Vec<str>, older: bool, total: u64) -> FgProjection {
+    let buckets: Vec<FgbBucket> = []
+    let by_id: Map<str, u64> = Map.new()
+    let loaded: u64 = 0
+    let place = Vec.with_capacity<u64>(flat.len())
+    for f in 0..flat.len() {
+        place.push(FG_NONE)
+        if flat[f].kind != RowKind.Thread { continue }
+        loaded += 1
+        let id = fg_sender(flat[f])
+        let i = FG_NONE
+        if id != "" { i = by_id.lookup(id) ?? FG_NONE }
+        if i == FG_NONE {
+            i = buckets.len()
+            if id != "" { by_id.insert(id.clone(), i) }
+            let address = fgb_address(flat[f])
+            let name = fgb_name(flat[f], address)
+            buckets.push(FgbBucket { id, name, address })
+        }
+        fgb_add(mut buckets[i], f, flat[f].unread)
+    }
+    if loaded == 0 { return FgProjection {} }
+
+    let out = FgProjection { place }
+    let label = fgb_summary(buckets.len(), loaded, older, total)
+    fgb_push(mut out, Row { kind: RowKind.Heading, label }, FG_NONE, FG_NONE)
+    for bi in 0..buckets.len() {
+        let count = buckets[bi].members.len()
+        if count == 1 {
+            let f = buckets[bi].members[0]
+            fgb_push(mut out, flat[f].clone(), FG_NONE, f)
+            continue
+        }
+
+        // A pin can put older mail first. For equal dates keep the service's order. The order
+        // is this row's own: the sender's conversations are copied out, and sorted here.
+        let members = buckets[bi].members.clone()
+        members.sort_by(|a: u64, b: u64| -> Ordering {
+            flat[b].date_ms.cmp(flat[a].date_ms).then(a.cmp(b))
+        })
+        let first = flat[members[0]]
+        let id = buckets[bi].id.clone()
+        let is_open = fg_has(expanded, id)
+        let g = out.groups.len()
+        let h = out.rows.len()
+        let header = Row {
+            kind: RowKind.Group, label: id.clone(), who: buckets[bi].name.clone(),
+            address: buckets[bi].address.clone(), subject: first.subject.clone(),
+            preview: fgb_preview(flat, members).clone(), date_ms: first.date_ms,
+            when: first.when.clone(), unread: buckets[bi].unread > 0, messages: count
+        }
+        fgb_push(mut out, move header, g, FG_NONE)
+        out.groups.push(FgGroup {
+            id, name: buckets[bi].name.clone(), address: buckets[bi].address.clone(),
+            total: count, unread: buckets[bi].unread, expanded: is_open, row: h, newest: first.key.clone()
+        })
+        for f in members {
+            if is_open {
+                fgb_push(mut out, flat[f].clone(), g, f)
+            } else {
+                out.place[f] = h
+            }
+        }
+    }
+    if older {
+        fgb_push(mut out, Row { kind: RowKind.More, label: "Load older conversations" }, FG_NONE, FG_NONE)
+    }
+    out
+}

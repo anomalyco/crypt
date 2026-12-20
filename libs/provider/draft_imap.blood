@@ -1,0 +1,359 @@
+/// The IMAP draft flows: sans-I/O state machines over one `ImapSession`, stepped like the flows
+/// of `flows.blood`. `ImapDraftProbe` says whether a copy is still the one the caller knew,
+/// `ImapDraftAppend` writes a new copy, and `ImapDraftExpunge` removes a copy that a probe on
+/// the same session found unchanged. `ImapLink` runs them in that order (`draft_drive.blood`).
+namespace provider
+
+/// Whether the session is free for a flow's first command. The results of earlier commands
+/// nobody collected are dropped.
+fn imapdf_free(mut s: ImapSession) -> bool fails { ProviderError } {
+    if s.state() is .Closed { fail .Offline }
+    if s.busy() { return false }
+    while s.poll() is .Some(_) {
+        ()
+    }
+    true
+}
+
+/// The result of the flow's command in flight, `.None` while it is still awaited.
+fn imapdf_wait(mut s: ImapSession) -> Option<ImapDone> fails { ProviderError } {
+    let done: Option<ImapDone> = s.poll()
+    if done is .None && !s.busy() {
+        if s.state() is .Closed { fail .Offline }
+        fail .Protocol
+    }
+    done
+}
+
+fn imapdf_epoch(place: ImapPlace) -> ImapEpoch {
+    ImapEpoch { mailbox: place.mailbox.clone(), validity: place.validity }
+}
+
+/// Whether the session has this mailbox epoch selected (read-write when `writable`).
+fn imapdf_selected(s: ImapSession, place: ImapPlace, writable: bool) -> bool {
+    let .Some(mailbox) = s.mailbox() else { return false }
+    mailbox.name == place.mailbox && mailbox.validity == place.validity && (!writable || !mailbox.read_only)
+}
+
+/// A SELECT's result: fails unless it entered this mailbox epoch.
+fn imapdf_entered(done: ImapDone, place: ImapPlace) -> ImapMailbox fails { ProviderError } {
+    done.check()?
+    let .Some(mailbox) = done.mailbox else { fail .Protocol }
+    if mailbox.validity != place.validity { fail .InvalidCheckpoint }
+    mailbox.clone()
+}
+
+/// Fails `.Unsupported` unless one message can be removed from `mailbox` for good: it is
+/// selected read-write, its UIDs persist and \Deleted is among its permanent flags.
+fn imapdf_removable(mailbox: ImapMailbox) fails { ProviderError } {
+    if !imap_can_store(mailbox, "\\Deleted") { fail .Unsupported }
+}
+
+/// A write's answer: true when the command left and no answer was read, false when the server
+/// said OK. Fails `.NotSent` when the write never left, else with the server's refusal
+/// (`.Gone` for TRYCREATE: the mailbox is not there).
+fn imapdf_lost(done: ImapDone) -> bool fails { ProviderError } {
+    if done.fault is .Some(e) {
+        if e == ProviderError.Uncertain { return true }
+        if e == ProviderError.NotSent { fail .NotSent }
+    }
+    // A completion was read. Its status is the server's word on the write, whatever an
+    // untagged NO said while the command ran.
+    if done.status is .Ok { return false }
+    if done.code is .TryCreate { fail .Gone }
+    if done.fault is .Some(e) { fail e.clone() }
+    fail imap_refusal(done.code, done.text)
+}
+
+@derive(Copy, Eq)
+enum ImapdfProbeStage {
+    Start
+    Selecting
+    Reading
+    Done
+}
+
+/// Whether a draft copy is still the one the caller knew: select its mailbox, compare the
+/// UIDVALIDITY, then read the message by UID in chunks and compare its length and SHA-256 with
+/// the snapshot. The message is never marked read (BODY.PEEK), no more than one chunk is kept,
+/// and the read stops at the first byte past the snapshot's length. The server's RFC822.SIZE
+/// is not trusted: only bytes read count.
+pub struct ImapDraftProbe {
+    copy: ImapDraftCopy
+    writable: bool
+    chunk: u64 = IMAP_READ_CHUNK
+    stage: ImapdfProbeStage = .Start
+    hash: std.crypto.Sha256
+    /// Bytes read and hashed so far.
+    read: u64 = 0
+}
+
+/// `writable`: the caller means to remove the copy next. The mailbox is then selected
+/// read-write and must allow the removal (UIDPLUS, \Deleted storable for good), else the probe
+/// fails `.Unsupported` before it reads the message. Otherwise the mailbox is only examined.
+pub fn ImapDraftProbe.new(copy: ImapDraftCopy, writable: bool) -> ImapDraftProbe {
+    ImapDraftProbe { copy: copy.clone(), writable, hash: std.crypto.Sha256.new() }
+}
+
+/// Read `bytes` at a time instead of `IMAP_READ_CHUNK`.
+pub fn ImapDraftProbe.set_chunk(mut f: ImapDraftProbe, bytes: u64) {
+    f.chunk = if bytes == 0 { 1 } else { bytes }
+}
+
+fn imapdf_probe_ask(mut f: ImapDraftProbe, mut s: ImapSession) fails { ProviderError } {
+    s.uid_fetch_raw(imapdf_epoch(f.copy.place), f.copy.uid, f.read, f.chunk)?
+    f.stage = .Reading
+}
+
+/// The message's end was reached: is what was read the snapshot?
+fn imapdf_probe_verdict(mut f: ImapDraftProbe) -> DraftState {
+    if f.read != f.copy.snapshot.size { return .Changed }
+    let digest: [u8; 32] = [0; 32]
+    f.hash.finish_into_wipe(mut digest)
+    if std.enc.hex_32(digest) == f.copy.snapshot.sha256 { .Same } else { .Changed }
+}
+
+/// Take one chunk's answer: the verdict once the message's end was reached or it proved not to
+/// be the snapshot, `.None` to read on.
+fn imapdf_probe_take(mut f: ImapDraftProbe, done: ImapDone) -> Option<DraftState> fails { ProviderError } {
+    let offset: u64 = f.read
+    let size: u64 = f.copy.snapshot.size
+    let found: bool = false
+    let listed: bool = false
+    let ranged: bool = false
+    let got: u64 = 0
+    for row in done.fetched {
+        if found || row.uid != .Some(f.copy.uid) { continue }
+        listed = true
+        for body in row.bodies {
+            if found || body.section != "" { continue }
+            // The same bytes in a now non-draft message are not ours to remove.
+            let .Some(flags) = row.flags else { return .Some(DraftState.Changed) }
+            if !imap_has_flag(flags, "\\Draft") || imap_has_flag(flags, "\\Deleted") { return .Some(DraftState.Changed) }
+            if body.origin is .Some(at) {
+                if at != offset { continue }
+                ranged = true
+            } else if offset != 0 {
+                continue
+            }
+            found = true
+            if body.data is .Some(data) {
+                got = data.len()
+                // More bytes than the snapshot has: another message, and no more of it is read.
+                if got > size - offset { return .Some(DraftState.Changed) }
+                f.hash.update(data)
+            }
+        }
+    }
+    if !found {
+        if offset == 0 && !listed && done.skipped == 0 { return .Some(DraftState.Gone) }
+        // A row that cannot be read, or bytes that stopped coming, would pass for a message
+        // that is gone or that ends here.
+        if offset == 0 || !listed || done.skipped > 0 {
+            fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]"))
+        }
+        // The message is there and nothing lies past what was read.
+        return .Some(imapdf_probe_verdict(mut f))
+    }
+    f.read = offset + got
+    if ranged {
+        if got < f.chunk { return .Some(imapdf_probe_verdict(mut f)) }
+        return .None
+    }
+    // No origin: the server sent the message whole. Exactly one chunk's worth cannot be told
+    // from an unlabelled part.
+    if got == f.chunk { fail .Protocol }
+    .Some(imapdf_probe_verdict(mut f))
+}
+
+pub fn ImapDraftProbe.step(mut f: ImapDraftProbe, mut s: ImapSession) -> Option<DraftState> fails { ProviderError } {
+    while true {
+        match f.stage {
+            .Start => {
+                // A copy that does not name one message is refused before anything is sent.
+                imap_draft_copy_ok(f.copy)?
+                if f.writable && !s.has_capability("UIDPLUS") { fail .Unsupported }
+                if !imapdf_free(mut s)? { return .None }
+                if imapdf_selected(s, f.copy.place, f.writable) {
+                    if f.writable {
+                        let .Some(mailbox) = s.mailbox() else { fail .Offline }
+                        imapdf_removable(mailbox)?
+                    }
+                    imapdf_probe_ask(mut f, mut s)?
+                } else {
+                    s.select(f.copy.place.mailbox, !f.writable)?
+                    f.stage = .Selecting
+                }
+            },
+            .Selecting => {
+                let .Some(done) = imapdf_wait(mut s)? else { return .None }
+                let mailbox: ImapMailbox = imapdf_entered(done, f.copy.place)?
+                if f.writable { imapdf_removable(mailbox)? }
+                imapdf_probe_ask(mut f, mut s)?
+            },
+            .Reading => {
+                let .Some(done) = imapdf_wait(mut s)? else { return .None }
+                done.check()?
+                if imapdf_probe_take(mut f, done)? is .Some(state) {
+                    f.stage = .Done
+                    return .Some(state)
+                }
+                imapdf_probe_ask(mut f, mut s)?
+            },
+            .Done => fail .Protocol,
+        }
+    }
+    .None
+}
+
+/// What became of one APPEND of a draft.
+@derive(Copy, Eq, Show)
+pub enum ImapAppended {
+    /// The message is in the mailbox under this UID of this UIDVALIDITY (APPENDUID).
+    Named { validity: u32, uid: u32 }
+    /// The server took the message without saying a UID that names it.
+    Unnamed
+    /// The literal left and no answer was read.
+    Uncertain
+}
+
+@derive(Copy, Eq)
+enum ImapdfAppendStage {
+    Start
+    Writing
+    Done
+}
+
+/// Write one draft into a mailbox: "APPEND mailbox (\Seen \Draft) {n}", the bytes once the
+/// server asks for them, then its APPENDUID. The server's NO, before or after the literal,
+/// fails the flow and nothing was stored: `.Gone` when it says the mailbox is not there
+/// (TRYCREATE), else what the refusal stands for. The flow never creates a mailbox and never
+/// sends the message twice.
+pub struct ImapDraftAppend {
+    mailbox: str
+    message: Vec<u8>
+    stage: ImapdfAppendStage = .Start
+}
+
+/// `mailbox` is the server's name of the drafts mailbox, `message` the whole RFC 822 message.
+pub fn ImapDraftAppend.new(mailbox: str, move message: Vec<u8>) -> ImapDraftAppend {
+    ImapDraftAppend { mailbox: mailbox.clone(), message: move message }
+}
+
+fn imapdf_appended(done: ImapDone) -> ImapAppended fails { ProviderError } {
+    if imapdf_lost(done)? { return .Uncertain }
+    match done.code {
+        // A UID that reads as "*" names no message.
+        .AppendUid { validity, uid } => if uid == IMAP_STAR { .Unnamed } else { .Named { validity, uid } },
+        _ => .Unnamed,
+    }
+}
+
+pub fn ImapDraftAppend.step(mut f: ImapDraftAppend, mut s: ImapSession) -> Option<ImapAppended> fails { ProviderError } {
+    while true {
+        match f.stage {
+            .Start => {
+                // What cannot be stored or named afterwards is refused before anything is sent.
+                imap_draft_fits(s.capabilities(), f.message)?
+                if !imapdf_free(mut s)? { return .None }
+                s.append_draft(f.mailbox, f.message)?
+                f.message = []
+                f.stage = .Writing
+            },
+            .Writing => {
+                let .Some(done) = imapdf_wait(mut s)? else { return .None }
+                f.stage = .Done
+                return .Some(imapdf_appended(done)?)
+            },
+            .Done => fail .Protocol,
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+enum ImapdfExpungeStage {
+    Start
+    Flagging
+    Expunging
+    Confirming
+    Done
+}
+
+/// Remove one draft copy for good: "UID STORE uid +FLAGS.SILENT (\Deleted)", "UID EXPUNGE uid",
+/// then "UID SEARCH UID uid" to see that it is gone. It starts only in the mailbox epoch still
+/// selected read-write, where an `ImapDraftProbe` on this session found the copy unchanged; it
+/// selects nothing itself and never sends a plain EXPUNGE. Yields `Removed` once the server no
+/// longer lists the UID, and `Uncertain` when a write left and its answer was lost or the last
+/// search could not be read. A refusal fails the flow and the message is still there: after a
+/// refused UID EXPUNGE, flagged \Deleted.
+pub struct ImapDraftExpunge {
+    place: ImapPlace
+    uid: u32
+    stage: ImapdfExpungeStage = .Start
+}
+
+pub fn ImapDraftExpunge.new(place: ImapPlace, uid: u32) -> ImapDraftExpunge {
+    ImapDraftExpunge { place: place.clone(), uid }
+}
+
+pub fn ImapDraftExpunge.step(mut f: ImapDraftExpunge, mut s: ImapSession) -> Option<DraftRemoval> fails { ProviderError } {
+    while true {
+        match f.stage {
+            .Start => {
+                if f.uid == 0 || f.uid == IMAP_STAR { fail .Protocol }
+                // Without UID EXPUNGE the flag alone would be left behind.
+                if !s.has_capability("UIDPLUS") { fail .Unsupported }
+                if !imapdf_free(mut s)? { return .None }
+                if !imapdf_selected(s, f.place, true) { fail .Protocol }
+                s.uid_store(imapdf_epoch(f.place), [ImapRange { lo: f.uid, hi: f.uid }], "\\Deleted", true)?
+                f.stage = .Flagging
+            },
+            .Flagging => {
+                let .Some(done) = imapdf_wait(mut s)? else { return .None }
+                if imapdf_lost(done)? {
+                    f.stage = .Done
+                    return .Some(DraftRemoval.Uncertain)
+                }
+                s.uid_expunge(imapdf_epoch(f.place), f.uid)?
+                f.stage = .Expunging
+            },
+            .Expunging => {
+                let .Some(done) = imapdf_wait(mut s)? else { return .None }
+                if imapdf_lost(done)? {
+                    f.stage = .Done
+                    return .Some(DraftRemoval.Uncertain)
+                }
+                // The expunge was acknowledged. From here the flow fails only when the server
+                // still lists the message; a search that cannot be asked or read leaves the
+                // removal unconfirmed.
+                let asked: bool = try {
+                    s.uid_search(imapdf_epoch(f.place), [ImapRange { lo: f.uid, hi: f.uid }])?
+                    true
+                } catch {
+                    _ => false,
+                }
+                if !asked {
+                    f.stage = .Done
+                    return .Some(DraftRemoval.Uncertain)
+                }
+                f.stage = .Confirming
+            },
+            .Confirming => {
+                let answer: Option<ImapDone> = s.poll()
+                if answer is .None && s.busy() { return .None }
+                f.stage = .Done
+                let .Some(done) = move answer else { return .Some(DraftRemoval.Uncertain) }
+                // A SEARCH line that cannot be read would pass for a message that is gone.
+                if done.fault is .Some(_) || !(done.status is .Ok) || done.skipped > 0 {
+                    return .Some(DraftRemoval.Uncertain)
+                }
+                // The server said OK twice and still lists the message.
+                if done.ids.contains(f.uid) { fail .Provider(ProviderFailure.reply("IMAP UID EXPUNGE", "EXPUNGE")) }
+                return .Some(DraftRemoval.Removed)
+            },
+            .Done => fail .Protocol,
+        }
+    }
+    .None
+}

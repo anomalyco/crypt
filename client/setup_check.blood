@@ -1,0 +1,123 @@
+/// What Add account's form checks in what was typed (setup.blood), in the Rust app's own
+/// sentences. Pure functions over text and bytes: nothing here keeps or copies what it reads.
+namespace crypt
+
+/// Whether a byte may stand inside a domain label of an email address.
+fn setup_check_domain_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b >= 128
+}
+
+/// Whether `a[start..end]` holds at least two non-empty dot-separated domain labels.
+fn setup_check_domain_ok(a: str, start: u64, end: u64) -> bool {
+    if start >= end || end > a.len() { return false }
+    let dots: u64 = 0
+    let label_len: u64 = 0
+    let prev: u8 = '.'
+    for i in start..end {
+        let b = a.byte(i)
+        if b == '.' {
+            if label_len == 0 || prev == '-' { return false }
+            dots += 1
+            label_len = 0
+        } else {
+            if !setup_check_domain_byte(b) { return false }
+            if label_len == 0 && b == '-' { return false }
+            label_len += 1
+            if label_len > 63 { return false }
+        }
+        prev = b
+    }
+    label_len > 0 && prev != '-' && dots >= 1
+}
+
+/// What is wrong with the address field's words, or `""` when they are one whole address.
+pub fn setup_address_problem(text: str) -> str {
+    let a = std.text.trim(text)
+    let n = a.len()
+    if n == 0 { return "Fill in your email address." }
+    let ats: u64 = 0
+    let at_pos: u64 = 0
+    let bad_byte = false
+    for i in 0..n {
+        let b = a.byte(i)
+        if b == '@' {
+            ats += 1
+            at_pos = i
+        }
+        if b < 33 || b == 127 {
+            bad_byte = true
+        }
+    }
+    if ats > 1 { return "That's more than one address. Enter one." }
+    if ats == 0 || n > 254 || bad_byte { return "That isn't a complete address." }
+    if at_pos == 0 || a.byte(0) == '.' || a.byte(at_pos - 1) == '.' {
+        return "That isn't a complete address."
+    }
+    if !setup_check_domain_ok(a, at_pos + 1, n) || !letter.mailbox_valid(a) {
+        return "That isn't a complete address."
+    }
+    ""
+}
+
+/// What is wrong with the server field's words, or `""` when they are a name the transport
+/// can dial and verify (`provider.wire_host`).
+pub fn setup_host_problem(text: str) -> str {
+    let h = std.text.trim(text)
+    if h.len() == 0 { return "Fill in the server." }
+    if provider.wire_host(h) is .None {
+        return "Enter the server's name, like imap.example.com."
+    }
+    ""
+}
+
+/// The port the field's words name: 1 to 65535, written as 1 to 5 digits and nothing else.
+pub fn setup_port(text: str) -> Option<u16> {
+    let p = std.text.trim(text)
+    let n = p.len()
+    if n == 0 || n > 5 { return .None }
+    for i in 0..n {
+        let b = p.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let v = std.num.parse_u64(p) ?? 0u64
+    if v == 0 || v > 65535 { return .None }
+    .Some(v.to_u16())
+}
+
+/// What is wrong with the port field's words, or `""` when they name a port that can take
+/// TLS from the first byte. 143 is IMAP's port without it.
+pub fn setup_port_problem(text: str) -> str {
+    let .Some(port) = setup_port(text) else {
+        return "The port is a number, like 993."
+    }
+    if port == 143 {
+        return "Port 143 doesn't start with TLS. Use the TLS port, usually 993."
+    }
+    ""
+}
+
+/// What is wrong with the user name field's words, or `""` when a sign-in can carry them:
+/// up to 512 bytes with no control byte among them.
+pub fn setup_user_problem(text: str) -> str {
+    let u = std.text.trim(text)
+    let n = u.len()
+    if n == 0 { return "Fill in the username." }
+    if n > 512 { return "That username can't be used." }
+    for i in 0..n {
+        let b = u.byte(i)
+        if b < 32 || b == 127 { return "That username can't be used." }
+    }
+    ""
+}
+
+/// Whether `bytes`, read where they lie, are a password a sign-in can carry: 1 to 1024 bytes
+/// of UTF-8 with no control byte among them.
+pub fn setup_secret_fits(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if n == 0 || n > 1024 { return false }
+    for i in 0..n {
+        let b = bytes[i]
+        if b < 32 || b == 127 { return false }
+    }
+    std.bytes.is_valid_utf8(bytes)
+}

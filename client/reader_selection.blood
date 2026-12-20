@@ -1,0 +1,657 @@
+/// Selecting a message's words and copying them (the Rust reader's `selection_group`,
+/// parts/thread/turns.rs). A press on an unfolded message's text and a drag select the words
+/// under the pointer; Command-C copies them, Command-A selects all the message shows, and
+/// Escape lets the selection go before it leaves the conversation.
+///
+/// The selection is a range of the message's document text (`paper.Document.text`). It is
+/// marked by rects painted in a group of their own over the document's memo (`rd_text`): the
+/// document is never declared again for a selection, so the words stay where the pointer
+/// found them. Where they stand is read from the frame (reader_selection_lay.blood), and the
+/// lines of a paragraph the host sets by itself are told by the host's own rule
+/// (reader_selection_wrap.blood). What is copied is `paper.Document.copy_text` of the words
+/// that are drawn and marked, and nothing else: never a folded message, what waits under
+/// "Show more", history that is put away, a picture's description, or text the frame
+/// doesn't hold. Only Command-C copies, and never in a capture, which is drawn offscreen and
+/// leaves the pasteboard alone.
+namespace crypt
+
+/// How far a held press moves before it is a drag.
+const RS_SLOP: f32 = 3.0
+/// The widest gap two marks on one line are joined over when only spaces part their words.
+const RS_JOIN: f32 = 32.0
+/// The most marks one selection paints.
+pub const RS_RECTS_MAX: u64 = 16384
+/// No line, no node.
+pub const RS_NONE: u32 = 4294967295
+
+/// How a drawn text's lines are known (`RsNode.kind`). `RS_ONE`: its box is one line.
+/// `RS_FRAME`: the host sets it as a paragraph in its box, and its lines are told when they
+/// are first asked for. `RS_WHOLE`: its lines can't be told, so it is selected whole or not
+/// at all.
+pub const RS_ONE: u8 = 0
+pub const RS_FRAME: u8 = 1
+pub const RS_WHOLE: u8 = 2
+
+/// What the person does with a selection in a message's text (`Act.ReadSel`).
+@derive(Copy, Eq)
+pub enum SelAct {
+    /// Escape: the selection goes, and the message lets its keys go.
+    Clear
+    /// Command-C: the selected words go to the pasteboard.
+    Copy
+    /// Command-A: all the message shows is selected.
+    All
+}
+
+/// One text node of a message's drawn document that holds words of `Document.text`.
+@derive(Copy)
+pub struct RsNode {
+    /// Its words: `doc.text[at .. at + len]`.
+    at: u32
+    len: u32
+    /// The part of the document it is drawn in (`rs_part_id`): 0 or 1.
+    part: u8
+    /// Its text box (inside the node's padding), from its part's corner.
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    /// Its type as layout and the host set it: points, scale, face, and its alignment (0 the
+    /// start, 1 the centre, 2 the end).
+    pt: f32
+    scale: f32
+    face: u8
+    align: u8
+    /// The lines its box is tall, at least 1, and its words' width set on one line.
+    rows: u32
+    line_w: f32
+    /// `RS_ONE`, `RS_FRAME` or `RS_WHOLE`.
+    kind: u8 = 0
+    /// Its lines once they are told: `RsLay.lines[first .. first + n]`; `n` is 0 before.
+    first: u32 = 4294967295
+    n: u32 = 0
+}
+
+/// One line of a drawn text: the words `doc.text[at..end]` (the spaces and the line end it
+/// breaks at are not in it), its box from its part's corner (`x` where its words start, `w`
+/// as wide as they are set), and the node it is a line of.
+@derive(Copy)
+pub struct RsLine {
+    at: u32
+    end: u32
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    node: u32
+}
+
+/// The carets of one line: `stops` are byte offsets from the line's first byte, one at each
+/// character's edge, and `xs` where each stands from the line's start. `line` is the line's
+/// place in `RsLay.lines`, `RS_NONE` while it holds none.
+pub struct RsCarets {
+    line: u32 = 4294967295
+    stops: Vec<u64> = []
+    xs: Vec<f32> = []
+}
+
+/// Where a message's words stand in the frame they were read from: its text nodes in reading
+/// order, the lines told so far, and the carets of the two lines last asked for (a drag asks
+/// for its anchor's and its focus's; `turn` says which is given up next). `bytes` and
+/// `starts` are scratch for the host's calls, and `line_pt`, `line_face` and `line_h` the
+/// line height last asked of the host.
+pub struct RsLay {
+    nodes: Vec<RsNode> = []
+    lines: Vec<RsLine> = []
+    near: RsCarets = RsCarets {}
+    far: RsCarets = RsCarets {}
+    turn: bool = false
+    bytes: Vec<u8> = []
+    starts: Vec<u32> = []
+    line_pt: f32 = 0.0
+    line_face: u8 = 0
+    line_h: f32 = 0.0
+}
+
+/// One mark of the selection: a rect from its part's corner, over the words
+/// `doc.text[from..to]` of one line.
+@derive(Copy)
+pub struct RsRect {
+    part: u8
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    from: u32
+    to: u32
+}
+
+/// The selection in the conversation being read (`Reader.sel`).
+pub struct ReaderSel {
+    /// A message's text has the selection's keys (Command-A selects all of it): which one, by
+    /// its place among the messages and its id, and what tells its text from another's.
+    on: bool = false
+    msg: u64 = 0
+    id: str = ""
+    text: u64 = 0
+    /// The selection: bytes `anchor`..`focus` of the message's document text, either way
+    /// round. Nothing is selected while they are equal.
+    anchor: u32 = 0
+    focus: u32 = 0
+    /// A press on the message's words is held, where it went down, and whether it has moved
+    /// far enough to drag. `drag` outlives the hold until the press is let go, so the release
+    /// that ends a drag is never a press on what is under it.
+    held: bool = false
+    drag: bool = false
+    px: f32 = 0.0
+    py: f32 = 0.0
+    /// What `lay` and `rects` were read from: the document's memo stamp (`rs_key`) and the
+    /// shell's fonts.
+    key: u64 = 0
+    fonts: u64 = 0
+    /// The range changed since `rects` were made.
+    stale: bool = false
+    /// The window is drawn offscreen for a capture, which leaves the pasteboard alone:
+    /// Command-C copies nothing there. `rs_sync` says so before every step.
+    quiet: bool = false
+    lay: RsLay = RsLay {}
+    rects: Vec<RsRect> = []
+}
+
+// ---- What can be selected ----
+
+/// Whether a message's words can be selected: it is unfolded and its document is here.
+fn rs_ready(msg: Message) -> bool {
+    msg.open && msg.doc_ready && msg.state == TextState.Here && msg.doc.blocks.len() > 0
+}
+
+/// Whether the selection still names a message whose words are drawn.
+fn rs_valid(s: Shell) -> bool {
+    let i = s.reader.sel.msg
+    s.reader.sel.on && s.reader.open && !s.draft.open && !reader_preview_up(s) && i < s.reader.messages.len()
+        && s.reader.messages[i].id == s.reader.sel.id && rs_ready(s.reader.messages[i])
+}
+
+/// Whether words are selected.
+pub fn rs_has(s: Shell) -> bool {
+    s.reader.open && !s.draft.open && !reader_preview_up(s) && s.reader.sel.on && s.reader.sel.anchor != s.reader.sel.focus
+}
+
+/// Whether a message's text has the selection's keys.
+pub fn rs_focused(s: Shell) -> bool {
+    s.reader.open && !s.draft.open && !reader_preview_up(s) && s.reader.sel.on
+}
+
+/// Whether Escape lets the selection go: there is one and the mailbox has the keys. It goes
+/// before the find's bar and before the conversation is left.
+pub fn rs_escape(s: Shell) -> bool {
+    !s.typing && rs_has(s)
+}
+
+/// Whether the conversation's words are what the pointer at `(x, y)` is over and nothing
+/// covers them (`list_under`'s rule, for the reading pane).
+fn rs_under(s: Shell, m: Metrics, x: f32, y: f32) -> bool {
+    s.reader.open && !s.covered() && !s.folders_open && m.reader.contains(x, y) && !natural_under(s, m, x, y) && !dock_under(s, m, x, y)
+        && !(pane_notice_up(s) && notice_rect(s, m).contains(x, y))
+}
+
+/// What tells one document's text from another's. The selection is a range of the text it
+/// was made in, and goes when another stands in the message's place.
+fn rs_print(text: str) -> u64 {
+    std.hash.mix64(text.hash() ^ text.len())
+}
+
+/// Lets the selection go. A drag under way keeps its release (`rs_lift`), and a capture
+/// stays one.
+fn rs_drop(mut s: Shell) {
+    let drag = s.reader.sel.drag
+    let quiet = s.reader.sel.quiet
+    s.reader.sel = ReaderSel {}
+    s.reader.sel.drag = drag
+    s.reader.sel.quiet = quiet
+}
+
+// ---- The document in the frame ----
+
+/// The group one part of message `index`'s document is declared in, its marks over it
+/// (`rd_text`): part 0 is the document, or what the person wrote while the quoted history is
+/// shown under it; part 1 is that history. `paper` keys the document's root and its blocks
+/// under this id (`paper.block_id`), and the marks' group is its child "sel".
+pub fn rs_part_id(s: Shell, m: Metrics, index: u64, part: u64) -> ui.Id {
+    let room = rd_message_id(s, m, index).child("rest").child("text")
+    if part == 0 { room.child("lay") } else { room.child("quoted").child("lay") }
+}
+
+/// Where a message's shown blocks part in two, as `rd_text` declares them: the first block of
+/// the quoted history while it is shown under what the person wrote (blocks before it are
+/// part 0, it and those after it part 1), else the blocks' count (the document is one part).
+pub fn rs_cut(msg: Message) -> u64 {
+    let n = msg.doc.blocks.len()
+    if !msg.quote.open { return n }
+    let cut = quote_first(msg.doc.blocks, msg.quote.at)
+    if cut == 0 || cut >= n { n } else { cut }
+}
+
+/// What message `index`'s document is declared from, exactly as `rd_text` stamps its memo:
+/// the selection's marks are good for that layout and no other.
+fn rs_key(s: Shell, m: Metrics, index: u64) -> u64 {
+    let slot: u64 = 0
+    for i in 0..index {
+        if s.reader.messages[i].open { slot += 1 }
+    }
+    rd_stamp(s.reader.messages[index], rd_measure(m), s.look().dark, slot) ^ rf_memo(s, rf_doc(s, s.reader.messages[index], index))
+}
+
+/// The node declared with `id` among the nodes `from..to` of the frame the window holds.
+pub fn rs_find(w: ui.slab.Window<Act>, from: u64, to: u64, id: ui.Id) -> Option<u64> {
+    let stop = std.num.min<u64>(to, w.slab.v.decl.len())
+    if from >= stop { return .None }
+    for i in from..stop {
+        if w.slab.v.decl.id[i] == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Where part `part` of message `index`'s document stands on screen now: the presented rect
+/// of its marks' group, whose corner is the corner the part's `RsNode`, `RsLine` and `RsRect`
+/// are measured from. None when the frame doesn't hold it (the message is folded, or its
+/// document is not drawn).
+pub fn rs_origin(s: Shell, w: ui.slab.Window<Act>, m: Metrics, index: u64, part: u64) -> Option<ui.Rect> {
+    let .Some(found) = w.slab.v.decl.find(rd_message_id(s, m, index)) else { return .None }
+    let box = found.to_u64()
+    if box >= w.slab.v.decl.end.len() { return .None }
+    let .Some(i) = rs_find(w, box + 1, w.slab.v.decl.end[box].to_u64(), rs_part_id(s, m, index, part).child("sel")) else { return .None }
+    if i >= w.slab.shown.presented.len() { return .None }
+    .Some(w.slab.shown.presented[i])
+}
+
+/// The unfolded message whose document the window point `(x, y)` is in, where the
+/// conversation's scroll view shows it; none when the point is over anything else.
+fn rs_at(s: Shell, w: ui.slab.Window<Act>, m: Metrics, x: f32, y: f32) -> Option<u64> {
+    let .Some(found) = w.slab.v.decl.find(rd_scroll_id(s, m)) else { return .None }
+    let view = found.to_u64()
+    let shown = w.slab.shown.presented.len()
+    if view >= shown || view >= w.slab.v.decl.end.len() || !w.slab.shown.presented[view].contains(x, y) { return .None }
+    let last = w.slab.v.decl.end[view].to_u64()
+    for i in 0..s.reader.messages.len() {
+        if !rs_ready(s.reader.messages[i]) { continue }
+        if rs_find(w, view + 1, last, rd_message_id(s, m, i)) is .Some(box) {
+            if box >= shown || !w.slab.shown.presented[box].contains(x, y) { continue }
+            let end = w.slab.v.decl.end[box].to_u64()
+            for part in 0..2u64 {
+                if rs_find(w, box + 1, end, rs_part_id(s, m, i, part).child("paper")) is .Some(root) {
+                    if root < shown && w.slab.shown.presented[root].contains(x, y) { return .Some(i) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+// ---- The pointer ----
+
+/// A press at the event's point (shell.blood `host_input`). On an unfolded message's text it
+/// gives that message the selection's keys and begins a selection there; nothing is selected
+/// until the pointer drags. With Shift held on the message that has them, the selection it
+/// has is carried to the point. Anywhere else the selection goes. The window is given the
+/// press either way: a link under it is pressed as ever, and opens if it is let go without a
+/// drag.
+pub fn rs_press(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell, ev: ui.HostEvent) needs { ui.WindowHost } {
+    let x = ev.a.to_f32() / 16.0
+    let y = ev.b.to_f32() / 16.0
+    let had = s.reader.sel.on
+    s.reader.sel.held = false
+    s.reader.sel.drag = false
+    advance(mut s, mut w, ev.t_ns)
+    let m = metrics(s)
+    let shift = ui.mac_mods(ev.mods).shift
+    let hit: Option<u32> = .None
+    let index: u64 = 0
+    let key: u64 = 0
+    let same = false
+    if rs_under(s, m, x, y) {
+        // The frame may predate the model or a scroll: the words are read where they stand now.
+        if !(w.pending is .Idle) {
+            let _ = w.step_host(s, mut sh)
+            w.invalidate()
+        }
+        if rs_at(s, w, m, x, y) is .Some(i) {
+            index = i
+            key = rs_key(s, m, i)
+            same = had && s.reader.sel.msg == i && s.reader.sel.id == s.reader.messages[i].id
+                && s.reader.sel.key == key && s.reader.sel.fonts == sh.fontset_rev
+            // A selection carried to the point stays pinned where it began.
+            let pin: Option<u32> = if same && shift { .Some(s.reader.sel.anchor) } else { .None }
+            let lay = RsLay {}
+            std.mem.swap(mut lay, mut s.reader.sel.lay)
+            if (same && lay.nodes.len() > 0) || rs_build(s, w, sh, m, i, mut lay) {
+                hit = rs_hit(s, w, sh, m, i, x, y, pin, mut lay)
+            }
+            std.mem.swap(mut lay, mut s.reader.sel.lay)
+        }
+    }
+    if hit is .Some(p) {
+        if !(same && shift) { s.reader.sel.anchor = p }
+        s.reader.sel.focus = p
+        if !same { s.reader.sel.text = rs_print(s.reader.messages[index].doc.text) }
+        s.reader.sel.on = true
+        s.reader.sel.msg = index
+        s.reader.sel.id = s.reader.messages[index].id.clone()
+        s.reader.sel.key = key
+        s.reader.sel.fonts = sh.fontset_rev
+        s.reader.sel.held = true
+        s.reader.sel.px = x
+        s.reader.sel.py = y
+        s.reader.sel.stale = true
+        w.invalidate()
+    } else if had {
+        rs_drop(mut s)
+        w.invalidate()
+    }
+}
+
+/// A move of the pointer while a press on a message's words is held. Past a few points from
+/// where it went down it is a drag: the window lets its own press go, so a link the drag
+/// began on or crosses is never followed, and the selection runs to the words under the
+/// pointer in the message it began in. True when the move was the selection's.
+pub fn rs_drag(mut s: Shell, mut w: ui.slab.Window<Act>, sh: ui.WindowShell, ev: ui.HostEvent) -> bool needs { ui.WindowHost } {
+    if !s.reader.sel.held { return false }
+    if !rs_valid(s) {
+        s.reader.sel.held = false
+        return s.reader.sel.drag
+    }
+    // (-1, -1) is the host's word for a pointer that left the window: the selection waits.
+    if ev.a == -16 && ev.b == -16 { return s.reader.sel.drag }
+    let x = ev.a.to_f32() / 16.0
+    let y = ev.b.to_f32() / 16.0
+    if !s.reader.sel.drag {
+        let dx = x - s.reader.sel.px
+        let dy = y - s.reader.sel.py
+        if dx * dx + dy * dy < RS_SLOP * RS_SLOP { return false }
+        s.reader.sel.drag = true
+        advance(mut s, mut w, ev.t_ns)
+        w.input(mut s, ui.slab.Input.Cancel)
+    }
+    let index = s.reader.sel.msg
+    let m = metrics(s)
+    let pin: Option<u32> = .Some(s.reader.sel.anchor)
+    let lay = RsLay {}
+    std.mem.swap(mut lay, mut s.reader.sel.lay)
+    let hit = rs_hit(s, w, sh, m, index, x, y, pin, mut lay)
+    std.mem.swap(mut lay, mut s.reader.sel.lay)
+    if hit is .Some(p) && p != s.reader.sel.focus {
+        s.reader.sel.focus = p
+        s.reader.sel.stale = true
+        w.invalidate()
+    }
+    true
+}
+
+/// The press is let go. True when it ends a drag: the release is the selection's, and
+/// nothing under the pointer is pressed by it.
+pub fn rs_lift(mut s: Shell) -> bool {
+    let dragged = s.reader.sel.drag
+    s.reader.sel.held = false
+    s.reader.sel.drag = false
+    dragged
+}
+
+/// The window lost the keys while a press was held: the drag ends where it is, and the
+/// release that follows it is still the selection's.
+pub fn rs_blur(mut s: Shell) {
+    s.reader.sel.held = false
+}
+
+// ---- The keys ----
+
+/// What parts two selected stretches of words, as it is copied: of `text[a..b]`, which no
+/// drawn word holds, its line ends, else one tab, else its spaces. What stands between them
+/// and is no word (a picture, a rule, a list's mark, a quotation's) is not copied: it leaves
+/// one empty line at most, or one space.
+fn rs_gap(text: str, a: u64, b: u64, mut out: std.bytes.Bytes) {
+    if b <= a || b > text.len() { return }
+    let lines: u64 = 0
+    let tabs: u64 = 0
+    let spaces: u64 = 0
+    let other = false
+    for i in a..b {
+        let c = text.byte(i)
+        if c == '\n' { lines += 1 } else if c == '\t' { tabs += 1 } else if c == ' ' { spaces += 1 } else { other = true }
+    }
+    if lines > 0 {
+        let n = if other && lines > 2 { 2 } else { lines }
+        for _i in 0..n { out.push_byte('\n') }
+    } else if tabs > 0 {
+        out.push_byte('\t')
+    } else if other {
+        if spaces > 0 { out.push_byte(' ') }
+    } else {
+        for _i in 0..spaces { out.push_byte(' ') }
+    }
+}
+
+/// The drawn words of `doc.text[lo..hi]`, as they are copied: each drawn text's stretch of
+/// the range (`nodes`, in reading order; `paper.Document.copy_text`), parted as the text
+/// parts them (`rs_gap`). A text whose lines are not told gives its words only when the
+/// range holds all of them, as it is marked (`rs_rects`).
+fn rs_words(doc: paper.Document, nodes: Vec<RsNode>, lo: u32, hi: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity((hi - lo).to_u64())
+    let last = lo
+    let any = false
+    for n in nodes {
+        let end = n.at + n.len
+        if end <= lo { continue }
+        if n.at >= hi { break }
+        let a = if n.at > lo { n.at } else { lo }
+        let b = if end < hi { end } else { hi }
+        if b <= a { continue }
+        // A text whose lines are not told is marked whole or not at all, and copied so.
+        if n.n == 0 && (a > n.at || b < end) { continue }
+        if any { rs_gap(doc.text, last.to_u64(), a.to_u64(), mut out) }
+        out.push_str(doc.copy_text(a, b))
+        last = b
+        any = true
+    }
+    out.to_str() ?? ""
+}
+
+/// The selected words as they are copied: the words of the selection that are drawn and
+/// marked (`rs_words`), without the word joiners and zero-width spaces a sender shapes lines
+/// with, as the Rust reader copies them. "" with nothing selected, and while the marks are
+/// not of the document as it is laid out now.
+fn rs_text(s: Shell) -> str {
+    if !rs_valid(s) || !rs_has(s) { return "" }
+    let i = s.reader.sel.msg
+    if rs_key(s, metrics(s), i) != s.reader.sel.key { return "" }
+    if rs_print(s.reader.messages[i].doc.text) != s.reader.sel.text { return "" }
+    let n = s.reader.sel.lay.nodes.len()
+    if n == 0 { return "" }
+    let first = s.reader.sel.lay.nodes[0].at
+    let last = s.reader.sel.lay.nodes[n - 1].at + s.reader.sel.lay.nodes[n - 1].len
+    let lo = if s.reader.sel.anchor < s.reader.sel.focus { s.reader.sel.anchor } else { s.reader.sel.focus }
+    let hi = if s.reader.sel.anchor < s.reader.sel.focus { s.reader.sel.focus } else { s.reader.sel.anchor }
+    if lo < first { lo = first }
+    if hi > last { hi = last }
+    if hi <= lo { return "" }
+    rs_words(s.reader.messages[i].doc, s.reader.sel.lay.nodes, lo, hi).replace("\u{2060}", "").replace("\u{200b}", "")
+}
+
+/// `Act.ReadSel`. Copy hands the words to `prepare`, which writes the pasteboard as it does a
+/// link's address; nothing else ever does, and a capture never does. All selects what the
+/// message with the keys shows: `rs_sync` keeps it to the words that are drawn and marks them.
+pub fn rs_reduce(mut s: Shell, what: SelAct) {
+    match what {
+        .Clear => rs_drop(mut s)
+        .Copy => {
+            // A capture leaves the pasteboard alone.
+            if s.reader.sel.quiet { return }
+            let text = rs_text(s)
+            if text != "" {
+                s.copy_next = move text
+                s.copy_notice = ""
+            }
+        }
+        .All => {
+            if !rs_valid(s) { return }
+            let i = s.reader.sel.msg
+            let n = s.reader.messages[i].doc.blocks.len()
+            s.reader.sel.anchor = s.reader.messages[i].doc.blocks[0].start
+            s.reader.sel.focus = s.reader.messages[i].doc.blocks[n - 1].end
+            s.reader.sel.stale = true
+        }
+    }
+}
+
+// ---- The marks ----
+
+/// Whether `text[a..b]` is spaces and nothing else.
+fn rs_spaces(text: str, a: u64, b: u64) -> bool {
+    if b < a || b > text.len() { return false }
+    for i in a..b {
+        if text.byte(i) != ' ' { return false }
+    }
+    true
+}
+
+/// Marks of one line whose words only spaces part are one mark. A link beside plain words is
+/// a box of its own with the space between them set as a gap, not as text: the first mark is
+/// carried to the second, so a selected line reads as one band.
+fn rs_join(text: str, mut rects: Vec<RsRect>) {
+    let n = rects.len()
+    if n < 2 { return }
+    for i in 0..(n - 1) {
+        let a = rects[i]
+        let b = rects[i + 1]
+        if a.part != b.part || b.from < a.to { continue }
+        // One line: the second mark's middle lies in the first's height.
+        let mid = b.y + b.h / 2.0
+        if mid < a.y || mid > a.y + a.h { continue }
+        let gap = b.x - (a.x + a.w)
+        if !(gap > 0.0) || gap > RS_JOIN { continue }
+        if !rs_spaces(text, a.to.to_u64(), b.from.to_u64()) { continue }
+        rects[i].w = b.x - a.x
+    }
+}
+
+/// Before each step (shell.blood `prepare`): the selection follows what its message shows.
+/// It goes with a message that is folded, gone or no longer drawn, and when another text
+/// stands in the message's place. Where the same text is laid out anew (a share more of it,
+/// its history shown or put away, the find's marks, the pane's width, the type) the model is
+/// laid out first and the words are read again where they stand; the selection is kept to
+/// the words that are drawn, and its marks are made again. True when the window is to be
+/// drawn again.
+pub fn rs_sync(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+    // A capture draws offscreen: nothing it is asked to copy reaches the pasteboard.
+    s.reader.sel.quiet = sh.mode is .Headless { .. }
+    if !s.reader.sel.on { return false }
+    if !rs_valid(s) {
+        rs_drop(mut s)
+        return true
+    }
+    let index = s.reader.sel.msg
+    let m = metrics(s)
+    let key = rs_key(s, m, index)
+    let fonts = sh.fontset_rev
+    let fresh = key != s.reader.sel.key || fonts != s.reader.sel.fonts
+    if fresh {
+        if rs_print(s.reader.messages[index].doc.text) != s.reader.sel.text {
+            rs_drop(mut s)
+            return true
+        }
+        // The frame on screen predates the layout: the model is laid out first.
+        w.invalidate()
+        let _ = w.step_host(s, mut sh)
+    }
+    if rs_origin(s, w, m, index, 0) is .None {
+        // The frame has no room for the document: nothing that isn't drawn stays selected.
+        rs_drop(mut s)
+        return true
+    }
+    if !fresh && !s.reader.sel.stale { return false }
+    let lay = RsLay {}
+    std.mem.swap(mut lay, mut s.reader.sel.lay)
+    if fresh { let _ = rs_build(s, w, sh, m, index, mut lay) }
+    let n = lay.nodes.len()
+    if n == 0 {
+        rs_drop(mut s)
+        return true
+    }
+    // Only words that are drawn are selected: the range is kept inside them.
+    let lo = lay.nodes[0].at
+    let hi = lay.nodes[n - 1].at + lay.nodes[n - 1].len
+    let anchor = s.reader.sel.anchor
+    let focus = s.reader.sel.focus
+    if anchor < lo { anchor = lo }
+    if anchor > hi { anchor = hi }
+    if focus < lo { focus = lo }
+    if focus > hi { focus = hi }
+    let rects: Vec<RsRect> = []
+    if anchor != focus {
+        let from = if anchor < focus { anchor } else { focus }
+        let to = if anchor < focus { focus } else { anchor }
+        rs_rects(s, sh, index, from, to, mut lay, mut rects)
+        if rects.len() >= RS_RECTS_MAX {
+            // No more marks than these are painted: nothing past the last of them is selected.
+            let end = rects[rects.len() - 1].to
+            if anchor < focus { focus = end } else { anchor = end }
+        }
+        rs_join(s.reader.messages[index].doc.text, mut rects)
+    }
+    std.mem.swap(mut lay, mut s.reader.sel.lay)
+    s.reader.sel.anchor = anchor
+    s.reader.sel.focus = focus
+    s.reader.sel.rects = move rects
+    s.reader.sel.key = key
+    s.reader.sel.fonts = fonts
+    s.reader.sel.stale = false
+    true
+}
+
+/// sRGB's transfer, to linear light.
+fn rs_linear(v: f32) -> f32 {
+    if v <= 0.04045 { v / 12.92 } else { std.f32.pow((v + 0.055) / 1.055, 2.4) }
+}
+
+/// A linear channel as its sRGB value, 0 to 1.
+fn rs_unit(v: f32) -> f32 { ui.linear_to_srgb_u8(v).to_f32() / 255.0 }
+
+/// The luminance of a linear colour.
+fn rs_luma(r: f32, g: f32, b: f32) -> f32 { 0.2126 * r + 0.7152 * g + 0.0722 * b }
+
+/// The selection's wash: the accent over the tray at the strength the composer's selection
+/// has, 22% in light and 30% in dark. A stylesheet blends sRGB values and the renderer
+/// blends in linear light, so the alpha is solved again, as the editor solves its own
+/// (libs/scribe/draw.blood `dr_wash`): the one whose linear blend over the tray has the
+/// stylesheet's luminance.
+fn rs_wash(k: Look) -> ui.Color {
+    let alpha: f32 = if k.dark { 0.30 } else { 0.22 }
+    let accent = k.accent
+    let ground = k.tray
+    let ink = ui.Color { a: alpha, ..accent }
+    let rest = 1.0 - alpha
+    let sr = rs_linear(alpha * rs_unit(accent.r) + rest * rs_unit(ground.r))
+    let sg = rs_linear(alpha * rs_unit(accent.g) + rest * rs_unit(ground.g))
+    let sb = rs_linear(alpha * rs_unit(accent.b) + rest * rs_unit(ground.b))
+    let under = rs_luma(ground.r, ground.g, ground.b)
+    let apart = rs_luma(accent.r, accent.g, accent.b) - under
+    if !(std.f32.abs(apart) > 0.0001) { return ink }
+    ui.Color { a: ui.clamp01((rs_luma(sr, sg, sb) - under) / apart), ..ink }
+}
+
+/// The marks' group over part `part` of message `index`'s document (`rd_text`): as large as
+/// the document and declared after it, so the marks lie over it as a wash its words show
+/// through. It is declared whether or not anything is selected, so the document's place in
+/// the frame never depends on a selection. The marks are painted only while they were made
+/// for the document as it is declared now: `stamp` is its memo's.
+pub fn rs_draw(s: Shell, k: Look, index: u64, part: u8, stamp: u64, mut v: ui.slab.View<Act>) {
+    let over = v.col("sel", .Fill, .Fill, 0.0)
+    if s.reader.sel.on && s.reader.sel.msg == index && index < s.reader.messages.len() && s.reader.messages[index].id == s.reader.sel.id && s.reader.sel.key == stamp && s.reader.sel.anchor != s.reader.sel.focus {
+        let fill = rs_wash(k)
+        for r in s.reader.sel.rects {
+            if r.part == part {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x, r.y, r.w, r.h), fill })
+            }
+        }
+    }
+    v.end(move over)
+}

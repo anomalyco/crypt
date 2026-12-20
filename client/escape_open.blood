@@ -1,0 +1,584 @@
+/// Safe file and browser escape hatches: "Open in browser" writes a sanitized, CSP-locked 0600
+/// temp `.html` file inside a private 0700 session temp directory; "Open file" writes attachment
+/// bytes to a uniquely named, traversal-free 0600 temp file inside that same directory. Both hand
+/// only our own generated path to `NativeDesktop.open_file` on the main UI thread and never open
+/// a raw pathname supplied by a message or reply.
+namespace crypt
+
+/// Maximum HTML size exported to the browser (16 MiB).
+const ESC_HTML_MAX: u64 = 16_777_216
+/// Number of reader attachment "Open attachment…" rows offered before anything is typed.
+const ESC_MENU_ROWS: u64 = 6
+
+@derive(Clone)
+pub struct EscHtml {
+    title: str = ""
+    html: str = ""
+}
+
+fn esc_hex_digit(v: u8) -> u8 {
+    if v < 10 { '0' + v } else { 'a' + (v - 10) }
+}
+
+fn esc_hex(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        out.push_byte(esc_hex_digit(b >> 4))
+        out.push_byte(esc_hex_digit(b & 15))
+    }
+    out.to_str() ?? ""
+}
+
+fn esc_rand_hex(n: u64) -> str needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(n) catch { _ => return "" }
+    if raw.len() != n { return "" }
+    esc_hex(raw.view_of())
+}
+
+fn esc_sep() -> str {
+    if std.os.windows() { "\\" } else { "/" }
+}
+
+fn esc_base_temp() -> str needs { std.sys.Env } {
+    if std.os.windows() {
+        let t = std.sys.Env.var("TEMP") ?? ""
+        if t == "" { t = std.sys.Env.var("TMP") ?? "" }
+        if t == "" {
+            let local = std.sys.Env.var("LOCALAPPDATA") ?? ""
+            if local != "" { t = "${local}\\Temp" }
+        }
+        while t.len() > 3 && (t.byte(t.len() - 1) == '\\' || t.byte(t.len() - 1) == '/') {
+            t = t[0..t.len() - 1].clone()
+        }
+        return t
+    }
+    let t = std.sys.Env.var("TMPDIR") ?? ""
+    if t == "" { t = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "" }
+    if t == "" { t = "/tmp" }
+    while t.len() > 1 && t.byte(t.len() - 1) == '/' {
+        t = t[0..t.len() - 1].clone()
+    }
+    t
+}
+
+/// Ensures `dir` names this session's private (0700) temp directory, creating it exclusively
+/// under the OS temp root with an unguessable random suffix.
+fn esc_ensure_dir(mut dir: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    if dir != "" {
+        let ok = try {
+            let st = std.sys.Fs.stat(dir)?
+            st.kind is .Dir
+        } catch { std.sys.IoError { .. } => false }
+        if ok { return true }
+        dir = ""
+    }
+    let base = esc_base_temp()
+    if base == "" { return false }
+    let sep = esc_sep()
+    for _ in 0..16u64 {
+        let token = esc_rand_hex(8)
+        if token == "" { return false }
+        let candidate = "${base}${sep}crypt-open-${token}"
+        let created = try {
+            std.sys.Fs.create_dir_mode(candidate, 448u32)?
+            true
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => false
+            std.sys.IoError { .. } => return false
+        }
+        if created {
+            dir = candidate
+            return true
+        }
+    }
+    false
+}
+
+/// Creates a brand-new owner-only (0600) file at `path` and writes all of `data`. Fails if the
+/// path already exists or cannot be written cleanly, removing any partial file on failure.
+pub fn esc_write_private(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    if path == "" { return false }
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 384u32)?)
+    } catch { std.sys.IoError { .. } => .None }
+    match move fd_opt {
+        .Some(fd) => {
+            let ok_w = try { std.sys.Fs.write_all(fd, data)?; true } catch { std.sys.IoError { .. } => false }
+            let ok_c = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+            if !ok_w || !ok_c {
+                let _ = try std.sys.Fs.remove(path)
+                return false
+            }
+            true
+        }
+        .None => false
+    }
+}
+
+/// Sanitizes an attachment filename against path traversal, separators, leading dots, control
+/// characters and Windows device names.
+fn esc_safe_filename(raw: str) -> str {
+    let base = letter.safe_name(raw)
+    if base == "" { return "attachment" }
+    let out = std.bytes.Bytes.with_capacity(base.len())
+    let prev_dot = false
+    for i in 0..base.len() {
+        let b = base.byte(i)
+        if b == '/' || b == '\\' || b == 0 {
+            out.push_byte('_')
+            prev_dot = false
+        } else if b == '.' && prev_dot {
+            out.push_byte('_')
+            prev_dot = false
+        } else {
+            out.push_byte(b)
+            prev_dot = b == '.'
+        }
+    }
+    let clean = out.to_str() ?? "attachment"
+    if clean == "" || clean == "." { "attachment" } else { clean }
+}
+
+fn esc_unique_path(mut dir: str, raw_name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    if !esc_ensure_dir(mut dir) { return "" }
+    let safe = esc_safe_filename(raw_name)
+    let token = esc_rand_hex(6)
+    if token == "" { return "" }
+    "${dir}${esc_sep()}${token}-${safe}"
+}
+
+// HTML sanitization for "Open in browser".
+
+fn esc_html_escape(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '&' { out.push_str("&amp;") }
+        else if b == '<' { out.push_str("&lt;") }
+        else if b == '>' { out.push_str("&gt;") }
+        else if b == '"' { out.push_str("&quot;") }
+        else if b == 39 { out.push_str("&#39;") }
+        else if b == 0 { () }
+        else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+fn esc_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+fn esc_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12
+}
+
+fn esc_is_name_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == ':'
+}
+
+fn esc_slice_lower(raw: str, lo: u64, hi: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(if hi > lo { hi - lo } else { 0 })
+    let i = lo
+    while i < hi {
+        out.push_byte(esc_ascii_lower(raw.byte(i)))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn esc_starts_ci(raw: str, at: u64, lit: str) -> bool {
+    let n = lit.len()
+    if at + n > raw.len() { return false }
+    for i in 0..n {
+        if esc_ascii_lower(raw.byte(at + i)) != esc_ascii_lower(lit.byte(i)) { return false }
+    }
+    true
+}
+
+/// Finds the `>` that closes the tag starting at `at` (which points just after `<`), respecting
+/// single- and double-quoted attribute values. Returns `raw.len()` if unclosed.
+fn esc_find_tag_end(raw: str, at: u64) -> u64 {
+    let i = at
+    let n = raw.len()
+    let quote: u8 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == '"' || b == 39 {
+            quote = b
+        } else if b == '>' {
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+fn esc_drop_with_body(tag: str) -> bool {
+    tag == "script" || tag == "iframe" || tag == "object" || tag == "applet"
+        || tag == "noscript" || tag == "title" || tag == "noembed" || tag == "template"
+}
+
+fn esc_drop_tag_only(tag: str) -> bool {
+    tag == "meta" || tag == "base" || tag == "link" || tag == "embed"
+        || tag == "html" || tag == "head" || tag == "body" || tag == "form"
+}
+
+fn esc_url_attr(name: str) -> bool {
+    name == "href" || name == "src" || name == "action" || name == "formaction"
+        || name == "xlink:href" || name == "poster" || name == "background" || name == "data"
+}
+
+/// Checks whether a URL attribute value (with leading whitespace/control chars ignored) carries
+/// an executable scheme. Remote URLs are additionally blocked by the strict CSP header.
+fn esc_bad_url(val: str) -> bool {
+    let cleaned = std.bytes.Bytes.with_capacity(val.len())
+    for i in 0..val.len() {
+        let b = val.byte(i)
+        if b <= 32 || b == 127 { continue }
+        cleaned.push_byte(esc_ascii_lower(b))
+    }
+    let s = cleaned.to_str() ?? ""
+    s.starts_with("javascript:") || s.starts_with("vbscript:") || s.starts_with("livescript:")
+        || s.starts_with("data:text/html") || s.starts_with("data:application/xhtml")
+        || s.starts_with("file:")
+}
+
+/// Copies an opening tag's attributes from `raw[at..end]` while dropping inline `on*` handlers,
+/// `srcdoc`, and executable URL schemes.
+fn esc_copy_attrs(raw: str, at: u64, end: u64, mut out: std.bytes.Bytes) {
+    let i = at
+    while i < end {
+        while i < end && (esc_is_space(raw.byte(i)) || raw.byte(i) == '/') { i += 1 }
+        if i >= end { break }
+        let name_lo = i
+        while i < end && esc_is_name_char(raw.byte(i)) { i += 1 }
+        let name_hi = i
+        if name_hi == name_lo {
+            i += 1
+            continue
+        }
+        let name = esc_slice_lower(raw, name_lo, name_hi)
+        while i < end && esc_is_space(raw.byte(i)) { i += 1 }
+        let val_lo = i
+        let val_hi = i
+        let has_val = false
+        let inner_lo = i
+        let inner_hi = i
+        if i < end && raw.byte(i) == '=' {
+            has_val = true
+            i += 1
+            while i < end && esc_is_space(raw.byte(i)) { i += 1 }
+            val_lo = i
+            if i < end && (raw.byte(i) == '"' || raw.byte(i) == 39) {
+                let q = raw.byte(i)
+                i += 1
+                inner_lo = i
+                while i < end && raw.byte(i) != q { i += 1 }
+                inner_hi = i
+                if i < end { i += 1 }
+                val_hi = i
+            } else {
+                inner_lo = i
+                while i < end && !esc_is_space(raw.byte(i)) { i += 1 }
+                inner_hi = i
+                val_hi = i
+            }
+        }
+        let drop = name.starts_with("on") || name == "srcdoc" || name == "srcset"
+        if !drop && has_val && esc_url_attr(name) {
+            if esc_bad_url(raw[inner_lo..inner_hi]) { drop = true }
+        }
+        if !drop {
+            out.push_byte(' ')
+            out.push_str(raw[name_lo..name_hi])
+            if has_val {
+                out.push_byte('=')
+                out.push_str(raw[val_lo..val_hi])
+            }
+        }
+    }
+}
+
+/// Strips active/dangerous tags, document wrappers (so our own `<head>` CSP meta tag is always
+/// sole and first), comments, `on*=` attributes, and dangerous URL schemes.
+fn esc_sanitize_html(raw: str) -> str {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if b == 0 {
+            i += 1
+            continue
+        }
+        if b != '<' {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if esc_starts_ci(raw, i, "<!--") {
+            let j = i + 4
+            while j + 2 < n && !(raw.byte(j) == '-' && raw.byte(j + 1) == '-' && raw.byte(j + 2) == '>') {
+                j += 1
+            }
+            i = if j + 2 < n { j + 3 } else { n }
+            continue
+        }
+        if i + 1 < n && (raw.byte(i + 1) == '!' || raw.byte(i + 1) == '?') {
+            let end = esc_find_tag_end(raw, i + 2)
+            i = if end < n { end + 1 } else { n }
+            continue
+        }
+        let j = i + 1
+        let closing = false
+        if j < n && raw.byte(j) == '/' {
+            closing = true
+            j += 1
+        }
+        let name_lo = j
+        while j < n && esc_is_name_char(raw.byte(j)) { j += 1 }
+        let name_hi = j
+        if name_hi == name_lo {
+            out.push_str("&lt;")
+            i += 1
+            continue
+        }
+        let tag = esc_slice_lower(raw, name_lo, name_hi)
+        let end = esc_find_tag_end(raw, name_hi)
+        let after = if end < n { end + 1 } else { n }
+        if !closing && esc_drop_with_body(tag) {
+            let needle = "</${tag}"
+            let k = after
+            while k < n {
+                if raw.byte(k) == '<' && esc_starts_ci(raw, k, needle) {
+                    let c_after = k + needle.len()
+                    if c_after >= n || esc_is_space(raw.byte(c_after)) || raw.byte(c_after) == '>' {
+                        let ce = esc_find_tag_end(raw, c_after)
+                        after = if ce < n { ce + 1 } else { n }
+                        break
+                    }
+                }
+                k += 1
+            }
+            if k >= n { after = n }
+            i = after
+            continue
+        }
+        if esc_drop_with_body(tag) || esc_drop_tag_only(tag) {
+            i = after
+            continue
+        }
+        if closing {
+            out.push_str("</")
+            out.push_str(tag)
+            out.push_byte('>')
+            i = after
+            continue
+        }
+        let self_close = end > name_hi && raw.byte(end - 1) == '/'
+        out.push_byte('<')
+        out.push_str(tag)
+        if tag == "style" {
+            out.push_byte('>')
+            let k = after
+            while k < n {
+                if raw.byte(k) == '<' && esc_starts_ci(raw, k, "</style") {
+                    let c_after = k + 7
+                    if c_after >= n || esc_is_space(raw.byte(c_after)) || raw.byte(c_after) == '>' {
+                        let ce = esc_find_tag_end(raw, c_after)
+                        out.push_str("</style>")
+                        after = if ce < n { ce + 1 } else { n }
+                        break
+                    }
+                }
+                if raw.byte(k) != 0 { out.push_byte(raw.byte(k)) }
+                k += 1
+            }
+            if k >= n {
+                out.push_str("</style>")
+                after = n
+            }
+            i = after
+            continue
+        }
+        esc_copy_attrs(raw, name_hi, if self_close { end - 1 } else { end }, mut out)
+        if self_close { out.push_str(" />") } else { out.push_byte('>') }
+        i = after
+    }
+    out.to_str() ?? ""
+}
+
+fn esc_wrap_html(title: str, raw_html: str) -> str {
+    let safe_title = esc_html_escape(if title.trim() == "" { "Message" } else { first_words(title, 120) })
+    let body = esc_sanitize_html(raw_html)
+    "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline';\">\n<meta name=\"referrer\" content=\"no-referrer\">\n<title>${safe_title}</title>\n</head>\n<body>\n${body}\n</body>\n</html>\n"
+}
+
+// Target selection & palette commands.
+
+/// The message in the open conversation to open in a browser: the targeted message if unfolded
+/// and carrying HTML, else the last unfolded message with HTML, else the newest message with HTML.
+pub fn esc_html_target(s: Shell) -> Option<u64> {
+    let n = s.reader.messages.len()
+    if !s.reader.open || n == 0 { return .None }
+    if s.find.target != "" && s.find.reading.same(s.reader.key) {
+        for i in 0..n {
+            if s.reader.messages[i].id == s.find.target && s.reader.messages[i].open
+                && s.reader.messages[i].html.len() > 0 {
+                return .Some(i)
+            }
+        }
+    }
+    let open_hit: Option<u64> = .None
+    let any_hit: Option<u64> = .None
+    for i in 0..n {
+        if s.reader.messages[i].html.len() > 0 {
+            any_hit = .Some(i)
+            if s.reader.messages[i].open { open_hit = .Some(i) }
+        }
+    }
+    if open_hit is .Some(_) { open_hit } else { any_hit }
+}
+
+/// Reader palette commands for opening HTML in the browser and opening attachments in their OS app.
+pub fn esc_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if !s.reader.open || s.draft.open || reader_preview_up(s) || shelf_showing(s) { return }
+    if esc_html_target(s) is .Some(_) {
+        pal_offer(mut table, mut hits, query, "Open in browser", "", "", "html web external view",
+            Act.Extra { act: .OpenInBrowser })
+    }
+    let n = s.reader.messages.len()
+    let listed: u64 = 0
+    for back in 0..n {
+        let msg = s.reader.messages[n - 1 - back]
+        for f in msg.files {
+            if f.id == "" { continue }
+            if query.len() == 0 && listed >= ESC_MENU_ROWS { return }
+            let full = if f.name.len() > 0 { f.name.clone() } else { "Attachment" }
+            let name = middle_fit(full, pane_guess_w(full, PT_CONTROL), 240.0)
+            let who = rd_sender(msg)
+            let detail = "${name} · ${who} · ${msg.when}"
+            pal_offer(mut table, mut hits, query, "Open attachment…", detail, "",
+                "open file external app launch ${full}",
+                Act.Extra { act: .OpenAttachment { message: msg.id.clone(), part: f.id.clone() } })
+            listed += 1
+        }
+    }
+}
+
+/// Reader preview palette command: open the currently previewed file in its default OS app.
+pub fn esc_preview_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if !reader_preview_up(s) { return }
+    pal_offer(mut table, mut hits, query, "Open file", first_words(reader_preview_name(s), 60), "",
+        "open external app launch attachment", Act.Extra { act: .OpenPreviewFile })
+}
+
+// Actions called from the reducer.
+
+pub fn esc_request_browser(mut s: Shell) {
+    if s.draft.open { return }
+    let .Some(i) = esc_html_target(s) else {
+        s.say("This message has no HTML view.", .Quiet, "", .Nothing, 3500)
+        return
+    }
+    let html = s.reader.messages[i].html.clone()
+    if html.len() > ESC_HTML_MAX {
+        s.say("This message is too large to open in a browser.", .Warn, "", .Nothing, 5000)
+        return
+    }
+    s.extra.open_html = .Some(EscHtml { title: s.reader.title.clone(), html })
+}
+
+pub fn esc_request_attachment(mut s: Shell, message: str, part: str) {
+    if !s.reader.open || s.draft.open || message == "" || part == "" { return }
+    if !(s.file is .Idle) {
+        s.say("Still working on the last file.", .Quiet, "", .Nothing, 3000)
+        return
+    }
+    let .Some((mi, pi)) = rp_find(s, message, part) else { return }
+    let m = s.reader.messages[mi]
+    let f = m.files[pi]
+    let name = esc_safe_filename(if f.name.len() > 0 { f.name.clone() } else { "attachment" })
+    s.file = .OpenTemp { key: s.reader.key.clone(), message: m.id.clone(), part: f.id.clone(), name }
+}
+
+pub fn esc_request_preview(mut s: Shell) {
+    if !reader_preview_up(s) { return }
+    esc_request_attachment(mut s, s.shelf_look.message.clone(), s.shelf_look.part.clone())
+}
+
+pub fn esc_request_shelf(mut s: Shell) {
+    if !shelf_showing(s) || s.shelf.busy { return }
+    if s.shelf.at >= s.shelf.files.len() { return }
+    if !(s.file is .Idle) {
+        s.say("Still working on the last file.", .Quiet, "", .Nothing, 3000)
+        return
+    }
+    let f = s.shelf.files[s.shelf.at]
+    if f.key.none() || f.message == "" || f.part == "" { return }
+    let name = esc_safe_filename(if f.name.len() > 0 { f.name.clone() } else { "attachment" })
+    s.file = .OpenTemp { key: f.key.clone(), message: f.message.clone(), part: f.part.clone(), name }
+}
+
+// Host-thread execution (called only in real window mode).
+
+/// Turns a pending `FileStep.OpenTemp` into a worker `FileJob.Save { ..., open: true }` targeting
+/// a fresh filename inside this session's private temp directory.
+pub fn esc_prepare(mut s: Shell, mut dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    if !(s.file is .OpenTemp { .. }) { return }
+    let step = move s.file
+    s.file = .Idle
+    let .OpenTemp { key, message, part, name } = step else { return }
+    let path = esc_unique_path(mut dir, name)
+    if path == "" {
+        s.say("Couldn’t create a temporary file.", .Warn, "", .Nothing, 5000)
+        return
+    }
+    s.file = .Transfer { job: .Save { key, message, part, path, open: true } }
+}
+
+fn esc_path_in_dir(path: str, dir: str) -> bool {
+    if path == "" || dir == "" { return false }
+    let prefix = "${dir}${esc_sep()}"
+    if !path.starts_with(prefix) { return false }
+    let rest = path[prefix.len()..path.len()]
+    if rest.len() == 0 { return false }
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '\\' || b == 0 { return false }
+    }
+    true
+}
+
+/// Writes any pending HTML message and hands completed temp files to the OS default handler.
+pub fn esc_open_pending(mut s: Shell, mut dir: str) -> bool
+    needs { NativeDesktop, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let changed = false
+    let html_opt = move s.extra.open_html
+    s.extra.open_html = .None
+    if html_opt is .Some(item) {
+        let path = esc_unique_path(mut dir, "message.html")
+        let doc = esc_wrap_html(item.title, item.html)
+        if path != "" && esc_write_private(path, doc) && NativeDesktop.open_file(path) == 1 {
+            ()
+        } else {
+            if path != "" { let _ = try std.sys.Fs.remove(path) }
+            s.say("Couldn’t open this message in a browser.", .Warn, "", .Nothing, 5000)
+        }
+        changed = true
+    }
+    if s.extra.open_path != "" {
+        let path = move s.extra.open_path
+        s.extra.open_path = ""
+        if esc_path_in_dir(path, dir) && NativeDesktop.open_file(path) == 1 {
+            ()
+        } else {
+            s.say("Couldn’t open this file.", .Warn, "", .Nothing, 5000)
+        }
+        changed = true
+    }
+    changed
+}

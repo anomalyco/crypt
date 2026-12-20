@@ -1,0 +1,296 @@
+/// Opt-in sender pictures: macOS Contacts (off by default) and Gravatar via SHA-256 of the
+/// trimmed lowercase email (off by default), backed by a bounded in-memory texture cache,
+/// with deterministic initials and color fallback.
+/// Lookups run only when `live` is true (never in `--capture` or `--demo`) and never prompt
+/// macOS Contacts at startup.
+namespace crypt
+
+pub const FACE_CACHE_MAX: u64 = 128
+pub const FACE_IMG_MAX: u64 = 262_144
+pub const FACE_NAME_MAX: u64 = 256
+pub const FACE_TEX_SIDE: u64 = 96
+
+/// 0 = pending, 1 = contacts, 2 = gravatar, 3 = miss.
+pub struct FaceEntry {
+    key: str = ""
+    name: str = ""
+    kind: u8 = 0
+    tex: ui.ImageId = ui.ImageId.none()
+    w: u32 = 0
+    h: u32 = 0
+    touched: u64 = 0
+}
+
+pub struct FaceResolved {
+    tex: ui.ImageId = ui.ImageId.none()
+    w: u32 = 0
+    h: u32 = 0
+    name: str = ""
+    initials: str = ""
+    color: ui.Color = ui.Color.clear()
+}
+
+pub struct Faces {
+    entries: Vec<FaceEntry> = []
+    pending: Vec<str> = []
+    spent: Vec<ui.ImageId> = []
+    tick: u64 = 0
+}
+
+/// Normalizes an email address for lookup and cache keying (trimmed, ASCII lowercase).
+pub fn face_key(email: str) -> str {
+    std.text.ascii_lower_str(email.trim())
+}
+
+/// Returns the Gravatar HTTPS URL for `email` using SHA-256 of the normalized address (`d=404`).
+pub fn face_gravatar_url(email: str) -> str {
+    let key = face_key(email)
+    if key == "" { return "" }
+    let hex = post.sha256_hex(key)
+    "https://gravatar.com/avatar/${hex}?s=80&d=404"
+}
+
+priv fn fc_upper_ascii(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32 } else { b }
+}
+
+priv fn fc_word_char(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+/// Computes 1 or 2 uppercase initials from a display name, falling back to the email local part.
+pub fn face_initials(name: str, email: str) -> str {
+    let src = name.trim().clone()
+    if src == "" {
+        let addr = email.trim()
+        let at = std.text.find(addr, "@") ?? addr.len()
+        src = addr[0..at].clone()
+    }
+    let first: u8 = 0
+    let second: u8 = 0
+    let in_word = false
+    for i in 0..src.len() {
+        let b = src.byte(i)
+        if fc_word_char(b) {
+            if !in_word {
+                let up = fc_upper_ascii(b)
+                if first == 0 { first = up }
+                else { second = up }
+                in_word = true
+            }
+        } else {
+            in_word = false
+        }
+    }
+    if first == 0 { return "?" }
+    let out: Vec<u8> = [first]
+    if second != 0 { out.push(second) }
+    std.text.from_utf8_slice(out) ?? "?"
+}
+
+/// Deterministic muted avatar background color keyed on `seed` (email or name).
+pub fn face_color(seed: str, dark: bool) -> ui.Color {
+    let key = face_key(seed)
+    let h: u64 = 14695981039346656037u64
+    for i in 0..key.len() {
+        h = (h ^ key.byte(i).to_u64()) * 1099511628211u64
+    }
+    let idx = h % 8
+    if dark {
+        match idx {
+            0 => rgb(0x3B5B8C)
+            1 => rgb(0x2F6F62)
+            2 => rgb(0x7A5438)
+            3 => rgb(0x6D4573)
+            4 => rgb(0x7C434E)
+            5 => rgb(0x3E6B48)
+            6 => rgb(0x52568A)
+            _ => rgb(0x6B6237)
+        }
+    } else {
+        match idx {
+            0 => rgb(0x4A72AD)
+            1 => rgb(0x3A8A79)
+            2 => rgb(0x9E6B43)
+            3 => rgb(0x8A5691)
+            4 => rgb(0xA15362)
+            5 => rgb(0x4B8758)
+            6 => rgb(0x6368A8)
+            _ => rgb(0x8A7E42)
+        }
+    }
+}
+
+priv fn fc_find(f: Faces, key: str) -> Option<u64> {
+    for i in 0..f.entries.len() {
+        if f.entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn fc_evict_if_full(mut f: Faces) {
+    while f.entries.len() >= FACE_CACHE_MAX {
+        let oldest: u64 = 0
+        let best = f.entries[0].touched
+        for i in 1..f.entries.len() {
+            if f.entries[i].touched < best {
+                best = f.entries[i].touched
+                oldest = i
+            }
+        }
+        let dropped = f.entries.remove(oldest) ?? FaceEntry {}
+        if !dropped.tex.is_none() { f.spent.push(dropped.tex) }
+    }
+}
+
+/// Clears cached face entries (for example when the person turns off Contact pictures or Gravatar).
+pub fn faces_clear(mut f: Faces) {
+    for i in 0..f.entries.len() {
+        if !f.entries[i].tex.is_none() { f.spent.push(f.entries[i].tex) }
+    }
+    f.entries.clear()
+    f.pending.clear()
+}
+
+/// Queues a lookup for `email` when `live` is true and at least one source is opted in.
+/// Returns the currently cached face (or initials/color fallback while pending or off).
+pub fn face_resolve(mut f: Faces, name: str, email: str, dark: bool, live: bool,
+                    want_contacts: bool, want_gravatar: bool) -> FaceResolved {
+    let key = face_key(email)
+    let fallback = FaceResolved {
+        initials: face_initials(name, email),
+        color: face_color(if key != "" { key.clone() } else { name.clone() }, dark),
+    }
+    if key == "" { return fallback }
+    if fc_find(f, key) is .Some(i) {
+        f.tick += 1
+        f.entries[i].touched = f.tick
+        if f.entries[i].name != "" { fallback.name = f.entries[i].name.clone() }
+        if !f.entries[i].tex.is_none() {
+            fallback.tex = f.entries[i].tex
+            fallback.w = f.entries[i].w
+            fallback.h = f.entries[i].h
+        }
+        return fallback
+    }
+    if live && (want_contacts || want_gravatar) && f.pending.len() < 32 {
+        if !f.pending.contains(key) {
+            f.tick += 1
+            fc_evict_if_full(mut f)
+            f.entries.push(FaceEntry { key: key.clone(), kind: 0, touched: f.tick })
+            f.pending.push(key)
+        }
+    }
+    fallback
+}
+
+/// Pops the next normalized email waiting for background lookup.
+pub fn face_pop_pending(mut f: Faces) -> Option<str> {
+    if f.pending.len() == 0 { return .None }
+    .Some(f.pending.remove(0) ?? "")
+}
+
+/// Applies a completed lookup on the UI thread, decoding safe image bytes into a GPU texture.
+pub fn face_apply(mut f: Faces, email: str, name: str, bytes: [u8], source: u8, mut sh: ui.WindowShell) -> bool
+    needs { ui.WindowHost, NativeDesktop } {
+    let key = face_key(email)
+    if key == "" { return false }
+    let tex = ui.ImageId.none()
+    let out_w: u32 = 0
+    let out_h: u32 = 0
+    if bytes.len() > 0 && bytes.len() <= FACE_IMG_MAX && picture_decoder() {
+        if pic_probe(bytes) is .Some(face) {
+            let room = (FACE_TEX_SIDE + 1) * (FACE_TEX_SIDE + 1) * 4
+            let storage = std.buf.filled<u8>(room, 0)
+            let (w, h) = {
+                let target = std.buf.slice_mut<u8>(mut storage, 0, room)
+                picture_texels(pic_code(face.kind), bytes, FACE_TEX_SIDE, mut target)
+            }
+            if w > 0 && h > 0 && w <= FACE_TEX_SIDE && h <= FACE_TEX_SIDE && w * h * 4 <= room {
+                let view = storage.view_of()
+                let uploaded = sh.upload_image(view[0..(w * h * 4)], w, h)
+                if !uploaded.is_none() {
+                    tex = uploaded
+                    out_w = w.to_u32()
+                    out_h = h.to_u32()
+                }
+            }
+        }
+    }
+    let kind: u8 = if !tex.is_none() { source } else if name != "" { source } else { 3 }
+    f.tick += 1
+    if fc_find(f, key) is .Some(i) {
+        if !f.entries[i].tex.is_none() { f.spent.push(f.entries[i].tex) }
+        f.entries[i].name = name.clone()
+        f.entries[i].kind = kind
+        f.entries[i].tex = tex
+        f.entries[i].w = out_w
+        f.entries[i].h = out_h
+        f.entries[i].touched = f.tick
+    } else {
+        fc_evict_if_full(mut f)
+        f.entries.push(FaceEntry { key, name: name.clone(), kind, tex, w: out_w, h: out_h, touched: f.tick })
+    }
+    true
+}
+
+/// Releases evicted textures on the UI thread.
+pub fn faces_flush_spent(mut f: Faces, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+    if f.spent.len() == 0 { return }
+    for tex in f.spent { sh.release_image(tex) }
+    f.spent.clear()
+}
+
+/// Reads display name and thumbnail PNG/JPEG bytes from macOS Contacts (never prompts).
+/// Safe to invoke from the background worker thread.
+pub fn face_lookup_contacts(email: str) -> (str, Vec<u8>) needs { NativeBg } {
+    let empty: Vec<u8> = []
+    if !std.os.macos() { return ("", empty) }
+    let key = face_key(email)
+    if key == "" || key.len() > 320 { return ("", empty) }
+    let name_buf = std.buf.filled<u8>(FACE_NAME_MAX, 0)
+    let img_buf = std.buf.filled<u8>(FACE_IMG_MAX, 0)
+    let packed = {
+        let nm = std.buf.slice_mut<u8>(mut name_buf, 0, FACE_NAME_MAX)
+        let im = std.buf.slice_mut<u8>(mut img_buf, 0, FACE_IMG_MAX)
+        NativeBg.contacts_lookup(key, mut nm, mut im)
+    }
+    if packed == 0 { return ("", empty) }
+    let nlen = packed >> 32
+    let ilen = packed & 4294967295u64
+    let name = if nlen > 0 && nlen <= FACE_NAME_MAX {
+        let nv = name_buf.view_of()
+        std.text.from_utf8_slice(nv[0..nlen]) ?? ""
+    } else { "" }
+    if ilen > 0 && ilen <= FACE_IMG_MAX {
+        let iv = img_buf.view_of()
+        let out: Vec<u8> = Vec.with_capacity(ilen)
+        out.push_bytes(iv[0..ilen])
+        return (name, out)
+    }
+    (name, empty)
+}
+
+/// Fetches a Gravatar image over HTTPS (no redirects, no private IPs, bounded to 256 KiB).
+/// Safe to call only when `prefs.gravatar == true` and never in `--capture` or `--demo`.
+pub fn face_fetch_gravatar(email: str) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Time, std.sys.Dns, std.sys.TlsRoots } {
+    let url = face_gravatar_url(email)
+    if url == "" { return .None }
+    let roots = try { tls.TrustStore.system()? } catch { _ => return .None }
+    let req = http.FetchRequest {
+        url,
+        headers: "Accept: image/png, image/jpeg, image/webp, image/gif\r\nUser-Agent: crypt/0.2.0\r\n",
+        max_bytes: FACE_IMG_MAX,
+        timeout_ms: 5000,
+        max_redirects: 0,
+        allow_http: false,
+        allow_private_ips: false,
+    }
+    let reply = try {
+        provide { http.DnsLookup } { http.fetch(req, roots)? }
+    } catch { _ => return .None }
+    if reply.status != 200 || reply.body.len() == 0 || reply.body.len() > FACE_IMG_MAX { return .None }
+    if pic_probe(reply.body) is .None { return .None }
+    .Some(reply.body)
+}

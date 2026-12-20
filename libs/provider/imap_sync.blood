@@ -1,0 +1,203 @@
+/// Pure IMAP UID synchronisation planning, reconciliation, change emission and flag-store
+/// partitioning over `imap_model` types. Deterministic and sans-I/O.
+namespace provider
+
+/// Parse durable mailbox progress `"validity:high:modseq"` (three decimal integers, `validity` and
+/// `high` fitting u32). Any other input fails `.InvalidCheckpoint`.
+pub fn ImapCheckpoint.parse(text: str) -> ImapCheckpoint fails { ProviderError } {
+    let n: u64 = text.len()
+    let c1: u64 = std.text.find_byte_in(text, 0, n, ':')
+    if c1 >= n { fail .InvalidCheckpoint }
+    let c2: u64 = std.text.find_byte_in(text, c1 + 1, n, ':')
+    if c2 >= n { fail .InvalidCheckpoint }
+    let .Some(validity) = scan_u32(text, 0, c1) else { fail .InvalidCheckpoint }
+    let .Some(high) = scan_u32(text, c1 + 1, c2) else { fail .InvalidCheckpoint }
+    let .Some(modseq) = scan_u64(text, c2 + 1, n) else { fail .InvalidCheckpoint }
+    ImapCheckpoint { validity, high, modseq }
+}
+
+/// Format durable mailbox progress as `"validity:high:modseq"`.
+pub fn ImapCheckpoint.token(c: ImapCheckpoint) -> str {
+    let out: str = ""
+    out.push_u64(c.validity.to_u64())
+    out.push(":")
+    out.push_u64(c.high.to_u64())
+    out.push(":")
+    out.push_u64(c.modseq)
+    out
+}
+
+/// Decide how to bring the caller's known UID set up to date against a selected `ImapMailbox`.
+pub fn imap_plan(checkpoint: Option<ImapCheckpoint>, mailbox: ImapMailbox, known: u64) -> ImapPlan {
+    let .Some(ck) = checkpoint else { return .Full }
+    if ck.validity != mailbox.validity { return .Reset }
+    if mailbox.uid_next is .Some(n) && n <= ck.high { return .Reset }
+    if mailbox.uid_not_sticky { return .Full }
+    if ck.modseq != 0 && mailbox.highest_modseq is .Some(m) {
+        if m == ck.modseq && mailbox.exists.to_u64() == known {
+            return .Unchanged
+        }
+        if m >= ck.modseq {
+            return .Incremental { high: ck.high, modseq: ck.modseq }
+        }
+        return .Full
+    }
+    .Full
+}
+
+/// Reconcile `known` mailbox state with `observed` server facts in one UIDVALIDITY epoch.
+/// Removals require positive evidence (`vanished`, `members`, `complete`, or `exists == 0`) and
+/// count consistency; additive arrivals and flag changes survive even when inconsistent.
+pub fn imap_reconcile(mailbox: ImapMailbox, known: Vec<ImapSeen>, observed: ImapObserved) -> ImapDelta {
+    let known_map: Map<u32, ImapSeen> = Map.new()
+    for k in known {
+        if k.uid != 0 {
+            known_map.insert(k.uid, k)
+        }
+    }
+    let known_uids: Vec<u32> = known_map.keys()
+    known_uids.sort()
+
+    let obs_map: Map<u32, ImapSeen> = Map.new()
+    for r in observed.rows {
+        if r.uid != 0 {
+            obs_map.insert(r.uid, r)
+        }
+    }
+    let obs_uids: Vec<u32> = obs_map.keys()
+    obs_uids.sort()
+
+    let arrived: Vec<ImapSeen> = []
+    let changed: Vec<ImapSeen> = []
+    for uid in obs_uids {
+        let .Some(obs_row) = obs_map.lookup(uid) else { continue }
+        match known_map.lookup(uid) {
+            .Some(prev) => {
+                if obs_row.unread != prev.unread || obs_row.starred != prev.starred {
+                    changed.push(obs_row)
+                }
+            },
+            .None => {
+                if !imap_set_has(observed.vanished, uid) {
+                    arrived.push(obs_row)
+                }
+            },
+        }
+    }
+
+    let has_members: bool = observed.members is .Some(_)
+    let member_map: Map<u32, bool> = Map.new()
+    if observed.members is .Some(list) {
+        for m in list {
+            if m != 0 {
+                member_map.insert(m, true)
+            }
+        }
+    }
+
+    let removed: Vec<u32> = []
+    for uid in known_uids {
+        let by_vanished: bool = imap_set_has(observed.vanished, uid)
+        let by_members: bool = has_members && !member_map.contains(uid)
+        let by_complete: bool = observed.complete && !obs_map.contains(uid)
+        let by_empty: bool = mailbox.exists == 0
+        if by_vanished || by_members || by_complete || by_empty {
+            removed.push(uid)
+        }
+    }
+
+    let k_len: u64 = known_uids.len()
+    let r_len: u64 = removed.len()
+    let rem_known: u64 = if k_len >= r_len { k_len - r_len } else { 0 }
+    let consistent: bool = k_len >= r_len && mailbox.exists.to_u64() == rem_known + arrived.len()
+    if !consistent {
+        removed.clear()
+    }
+
+    let high: u32 = 0
+    for uid in known_uids {
+        if uid > high { high = uid }
+    }
+    for item in arrived {
+        if item.uid > high { high = item.uid }
+    }
+    let checkpoint: ImapCheckpoint = ImapCheckpoint {
+        validity: mailbox.validity,
+        high,
+        modseq: mailbox.highest_modseq ?? 0,
+    }
+    ImapDelta { arrived, changed, removed, consistent, checkpoint }
+}
+
+/// Translate an `ImapDelta` into provider-scoped `Change` records using `imap_key`.
+pub fn imap_delta_changes(mailbox_key: str, validity: u32, delta: ImapDelta) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for item in delta.arrived {
+        let key: str = imap_key(mailbox_key, validity, item.uid)
+        out.push(Change.Present { key: key.clone(), thread: "" })
+        out.push(Change.Flags { key, unread: item.unread, starred: item.starred })
+    }
+    for item in delta.changed {
+        let key: str = imap_key(mailbox_key, validity, item.uid)
+        out.push(Change.Flags { key, unread: item.unread, starred: item.starred })
+    }
+    for uid in delta.removed {
+        let key: str = imap_key(mailbox_key, validity, uid)
+        out.push(Change.Removed(key))
+    }
+    out
+}
+
+/// Partition `targets` into `gone`, `unchanged` and merged `todo` UID ranges for `.SetRead` or
+/// `.SetStar`. Any other mutation fails `.Unsupported`.
+pub fn imap_flag_plan(targets: Vec<u32>, present: Vec<ImapSeen>, mutation: Mutation) -> ImapFlagPlan fails { ProviderError } {
+    let check_unread: bool = false
+    let wanted: bool = false
+    match mutation {
+        .SetRead(on) => {
+            check_unread = true
+            wanted = !on
+        },
+        .SetStar(on) => {
+            check_unread = false
+            wanted = on
+        },
+        _ => fail .Unsupported,
+    }
+
+    let pres_map: Map<u32, ImapSeen> = Map.new()
+    for row in present {
+        if row.uid != 0 {
+            pres_map.insert(row.uid, row)
+        }
+    }
+
+    let seen: Map<u32, bool> = Map.new()
+    let gone: Vec<u32> = []
+    let unchanged: Vec<u32> = []
+    let todo_uids: Vec<u32> = []
+    for uid in targets {
+        if seen.contains(uid) { continue }
+        seen.insert(uid, true)
+        if uid == 0 {
+            gone.push(uid)
+            continue
+        }
+        match pres_map.lookup(uid) {
+            .None => gone.push(uid),
+            .Some(row) => {
+                let current: bool = if check_unread { row.unread } else { row.starred }
+                if current == wanted {
+                    unchanged.push(uid)
+                } else {
+                    todo_uids.push(uid)
+                }
+            },
+        }
+    }
+    ImapFlagPlan {
+        gone,
+        unchanged,
+        todo: imap_ranges(todo_uids),
+    }
+}

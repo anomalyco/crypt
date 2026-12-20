@@ -1,0 +1,182 @@
+namespace post
+
+/// An IMAP folder's server role and user choice survive independently.
+pub fn init_filing(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec("CREATE TABLE IF NOT EXISTS imap_filing (
+        account TEXT NOT NULL REFERENCES remotes(account) ON DELETE CASCADE,
+        place TEXT NOT NULL,
+        advertised TEXT NOT NULL,
+        assigned TEXT,
+        custom_box TEXT,
+        PRIMARY KEY(account,place),
+        UNIQUE(account,assigned)
+    ) WITHOUT ROWID;
+    INSERT OR IGNORE INTO imap_filing(account,place,advertised,custom_box)
+        SELECT p.account,p.key,p.role,CASE WHEN p.role='custom' THEN p.mailbox END
+        FROM places p JOIN remotes r ON p.account=r.account WHERE r.provider='imap';")?
+}
+
+/// An explicit choice outranks a hint on any other folder, except Inbox.
+fn filing_apply(mut db: sqlite.Db, account: str, source: Vec<Place>) -> Vec<Place>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let selected: Map<str, str> = Map.new()
+    let occupied: Vec<str> = []
+    let st = db.prepare("SELECT place,assigned FROM imap_filing WHERE account=?1 AND assigned IS NOT NULL")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    while st.step()? {
+        let place = st.text(0)?
+        let role = st.text(1)?
+        for p in source {
+            if p.key == place && p.role != PlaceRole.Inbox {
+                selected.insert(place.clone(), role.clone())
+                occupied.push(role.clone())
+                break
+            }
+        }
+    }
+    let result: Vec<Place> = []
+    for p in source {
+        let role = p.role
+        if selected.lookup(p.key) is .Some(want) { role = place_role_of(want) }
+        else if occupied.contains(p.role.word()) { role = .Custom }
+        result.push(Place { key: p.key.clone(), remote: p.remote.clone(), name: p.name.clone(), role })
+    }
+    result
+}
+
+pub fn filing_sync(mut db: sqlite.Db, account: str, source: Vec<Place>, complete: bool, now_ms: u64) -> u64
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if remote_gate(mut db, account)? != RemoteKind.Imap { return sy_places(mut db, account, source, complete, now_ms)? }
+    let mapped = filing_apply(mut db, account, source)?
+    let made = sy_places(mut db, account, mapped, complete, now_ms)?
+    for p in source {
+        exec(mut db, "INSERT INTO imap_filing(account,place,advertised,custom_box)
+            SELECT account,key,?3,CASE WHEN role='custom' THEN mailbox END FROM places WHERE account=?1 AND key=?2
+            ON CONFLICT(account,place) DO UPDATE SET advertised=excluded.advertised,
+                custom_box=coalesce(excluded.custom_box,custom_box),
+                assigned=CASE WHEN excluded.advertised='inbox' THEN NULL ELSE assigned END
+            WHERE advertised!=excluded.advertised OR (excluded.custom_box IS NOT NULL AND custom_box IS NOT excluded.custom_box)",
+            [.Text(account.clone()), .Text(p.key.clone()), .Text(p.role.word())])?
+    }
+    if complete {
+        exec(mut db, "DELETE FROM imap_filing WHERE account=?1 AND place NOT IN (SELECT key FROM places WHERE account=?1)",
+            [.Text(account.clone())])?
+    }
+    made
+}
+
+fn filing_choose(mut db: sqlite.Db, account: str, role: str, mailbox: Option<str>)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if role != "sent" && role != "drafts" && role != "archive" && role != "trash" && role != "junk" { fail invalid() }
+    let target = ""
+    if mailbox is .Some(id) {
+        if id == "" { fail invalid() }
+        let st = db.prepare("SELECT p.key, p.role, f.advertised FROM places p JOIN imap_filing f
+            ON p.account=f.account AND p.key=f.place WHERE p.account=?1 AND (p.mailbox=?2 OR f.custom_box=?2) LIMIT 2")?
+        defer { let _ = try st.close() }
+        bind(mut st, [.Text(account.clone()), .Text(id.clone())])?
+        if !st.step()? || st.text(1)? == "inbox" || st.text(2)? == "inbox" { fail invalid() }
+        target = st.text(0)?
+        if st.step()? { fail invalid() }
+    }
+    exec(mut db, "UPDATE imap_filing SET assigned=NULL WHERE account=?1 AND assigned=?2 AND place!=?3",
+        [.Text(account.clone()), .Text(role.clone()), .Text(target.clone())])?
+    if target != "" {
+        exec(mut db, "UPDATE imap_filing SET assigned=?3 WHERE account=?1 AND place=?2 AND assigned IS NOT ?3",
+            [.Text(account.clone()), .Text(target), .Text(role.clone())])?
+    }
+}
+
+/// Remap existing copies through pull reconciliation, with no server moves.
+/// Never change the destination of a move still awaiting its receipt.
+pub fn filing_set(mut db: sqlite.Db, args: std.json.Value, pair: bool, now_ms: u64, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account = want_text(args, "account")?
+    if remote_gate(mut db, account)? != RemoteKind.Imap { fail invalid() }
+    if has_row(mut db, "SELECT 1 FROM intents WHERE account=?1 AND state IN ('queued','sending','uncertain')
+            AND verb NOT IN ('read','unread','star','unstar')", [.Text(account.clone())])? { fail stale() }
+    if pair {
+        let archive = opt_text(args, "archive")?
+        let trash = opt_text(args, "trash")?
+        if archive is .Some(a) && trash is .Some(t) && a == t { fail invalid() }
+        filing_choose(mut db, account, "archive", archive)?
+        filing_choose(mut db, account, "trash", trash)?
+    } else {
+        filing_choose(mut db, account, want_text(args, "role")?, opt_text(args, "mailbox")?)?
+    }
+    let rows: Vec<Place> = []
+    {
+        let st = db.prepare("SELECT p.key, p.remote, f.advertised FROM places p JOIN imap_filing f
+            ON p.account=f.account AND p.key=f.place WHERE p.account=?1 ORDER BY p.key")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, account)?
+        while st.step()? {
+            rows.push(Place { key: st.text(0)?, remote: st.text(1)?, role: place_role_of(st.text(2)?) })
+        }
+    }
+    let before = revision(mut db)?
+    let mapped = filing_apply(mut db, account, rows)?
+    let _ = sy_places(mut db, account, mapped, false, now_ms)?
+    if revision(mut db)? == before { let _ = bump(mut db)? }
+    out.text("Configured")
+}
+
+pub fn filing_assigned(mut db: sqlite.Db) -> Map<str, str> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let result: Map<str, str> = Map.new()
+    let st = db.prepare("SELECT p.mailbox,f.custom_box,f.assigned FROM places p JOIN imap_filing f
+        ON p.account=f.account AND p.key=f.place WHERE f.assigned IS NOT NULL")?
+    defer { let _ = try st.close() }
+    while st.step()? {
+        let role = st.text(2)?
+        if !st.is_null(0)? { result.insert(st.text(0)?, role.clone()) }
+        if !st.is_null(1)? { result.insert(st.text(1)?, role.clone()) }
+    }
+    result
+}
+
+
+/// The actual server folder is distinct from its presentation in the sidebar.
+/// Several server names can be folded into Sent; Archive has no system box.
+/// Only an unassigned custom mailbox is a valid new destination.
+pub fn filing_directory(mut db: sqlite.Db, account: str, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT p.remote, p.role, p.mailbox, f.assigned IS NOT NULL FROM places p
+        JOIN imap_filing f ON p.account=f.account AND p.key=f.place
+        WHERE p.account=?1 AND p.role!='inbox' ORDER BY p.remote COLLATE NOCASE, p.key")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    out.key("imap_folders")
+    out.list()
+    while st.step()? {
+        let role = st.text(1)?
+        let name = st.text(0)?
+        out.obj()
+        out.field_text("name", name)
+        out.field_text("role", role)
+        out.field_bool("assigned", st.int(3)? != 0)
+        if role == "custom" && !st.is_null(2)? {
+            out.field_text("mailbox", st.text(2)?)
+            out.field_opt_text("suggested_role", filing_hint(name))
+        }
+        out.end_obj()
+    }
+    out.end_list()
+}
+
+/// A suggestion based on the folder's leaf name never assigns a role.
+pub fn filing_hint(name: str) -> Option<str> {
+    let start: u64 = 0
+    for i in 0..name.len() {
+        if name.byte(i) == '/' || name.byte(i) == '.' { start = i + 1 }
+    }
+    let leaf = lower(name[start..name.len()].trim())
+    match leaf {
+        "sent" | "sent items" | "sent messages" | "sent mail" | "gesendet" | "gesendete elemente" | "gesendete objekte" | "envoyés" | "éléments envoyés" | "messages envoyés" | "enviados" | "elementos enviados" | "inviati" | "posta inviata" | "verzonden" | "verzonden items" | "skickat" | "sendt" | "lähetetyt" | "wysłane" | "отправленные" | "送信済み" | "已发送" | "보낸편지함" => .Some("sent")
+        "drafts" | "draft" | "entwürfe" | "brouillons" | "borradores" | "bozze" | "concepten" | "utkast" | "kladder" | "luonnokset" | "wersje robocze" | "черновики" | "下書き" | "草稿" | "임시보관함" => .Some("drafts")
+        "archive" | "archives" | "archiv" | "archivio" | "archivo" | "archief" | "arkiv" | "arkisto" | "archiwum" | "архив" | "アーカイブ" | "归档" | "보관함" => .Some("archive")
+        "trash" | "deleted items" | "deleted messages" | "deleted" | "bin" | "papierkorb" | "gelöschte elemente" | "gelöschte objekte" | "corbeille" | "éléments supprimés" | "papelera" | "elementos eliminados" | "cestino" | "posta eliminata" | "prullenbak" | "verwijderde items" | "papperskorgen" | "papirkurv" | "roskakori" | "kosz" | "корзина" | "ゴミ箱" | "已删除" | "휴지통" => .Some("trash")
+        "junk" | "spam" | "junk e-mail" | "junk email" | "junk mail" | "bulk mail" | "courrier indésirable" | "pourriel" | "correo no deseado" | "posta indesiderata" | "ongewenste e-mail" | "skräppost" | "uønsket e-post" | "roskaposti" | "спам" | "迷惑メール" | "垃圾邮件" | "스팸편지함" => .Some("junk")
+        _ => .None
+    }
+}

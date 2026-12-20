@@ -1,0 +1,345 @@
+/// The local agenda, read from the same calendar parts as Invitation. Resolve the versions
+/// before looking at dates: the latest message may have moved a meeting outside the window,
+/// or cancelled it without even naming a start.
+namespace post
+
+/// Milliseconds in a nominal day and the longest window the API admits.
+priv const cs_DAY: i64 = 86_400_000
+priv const cs_MAX_SPAN: i64 = 2_764_800_000
+/// Bound the work per account. One extra row tells us whether a full scan was cut short.
+priv const cs_MAX_FILES: u64 = 4000
+priv const cs_MAX_BYTES: u64 = 67_108_864
+priv const cs_MAX_EVENTS: u64 = 10_000
+/// Only the first page is returned; trim during expansion as well as at the end.
+priv const cs_LIMIT: u64 = 250
+
+/// One account's live events, with conversation titles for those that gave none.
+priv struct cs_Scan {
+    seen: Vec<cal_Seen>
+    subjects: Map<str, str>
+    truncated: bool
+}
+
+/// A guest's reply, counter-proposal or request for a refresh cannot move the meeting.
+priv fn cs_announces(method: cal_Method) -> bool {
+    method == cal_Method.Absent || method == cal_Method.Request || method == cal_Method.Publish
+        || method == cal_Method.Cancel || method == cal_Method.Add
+}
+
+/// One calendar file of a live message, before its bytes are read.
+priv struct cs_File {
+    rid: i64
+    thread: str
+    message: str
+    date: i64
+    sender: str
+    part: str
+    size: u64
+    subject: str
+}
+
+/// The account's calendar files, newest message first: those of live messages, archived mail
+/// included but neither Trash nor Spam. One more than the scan takes, to tell a cut from the end.
+priv fn cs_files(mut db: sqlite.Db, account: str) -> Vec<cs_File>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT m.rid, m.thread, m.id, m.date, m.address, a.part, a.size, t.subject
+        FROM messages m JOIN attachments a ON a.rid = m.rid
+        JOIN threads t ON t.account = m.account AND t.id = m.thread
+        WHERE m.account = ?1 AND m.files > 0 AND a.size <= 1048576
+        AND (lower(trim(substr(a.mime, 1, instr(a.mime || ';', ';') - 1)))
+                 IN ('text/calendar', 'application/ics')
+             OR lower(substr(a.name, -4)) = '.ics')
+        AND EXISTS (SELECT 1 FROM placements p WHERE p.rid = m.rid AND p.mailbox = ?2)
+        ORDER BY m.date DESC, m.rid DESC, CAST(a.part AS INTEGER) LIMIT 4001")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Text(account.clone()), .Text(mailbox_id(account, "all"))])?
+    let files: Vec<cs_File> = []
+    while st.step()? {
+        files.push(cs_File {
+            rid: st.int(0)?, thread: st.text(1)?, message: st.text(2)?, date: st.int(3)?,
+            sender: st.text(4)?, part: st.text(5)?, size: st.u64(6)?, subject: st.text(7)?,
+        })
+    }
+    files
+}
+
+/// Read the events those files announce, each file's bytes only as its turn comes, within the
+/// bounds on files, bytes and events. The part and ordinal always name the original file and
+/// event, even after filtering.
+priv fn cs_scan(mut db: sqlite.Db, account: str) -> cs_Scan
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let files: Vec<cs_File> = cs_files(mut db, account)?
+    let st = db.prepare("SELECT data FROM attachments WHERE rid = ?1 AND part = ?2")?
+    defer { let _ = try st.close() }
+    let seen: Vec<cal_Seen> = []
+    let subjects: Map<str, str> = Map.new()
+    let truncated: bool = false
+    let count: u64 = 0
+    let used: u64 = 0
+    for f in files {
+        if count >= cs_MAX_FILES || f.size > cs_MAX_BYTES - used || seen.len() >= cs_MAX_EVENTS {
+            truncated = true
+            break
+        }
+        count += 1
+        used += f.size
+        st.bind_int(1, f.rid)?
+        st.bind_text(2, f.part)?
+        let parsed: Vec<cal_Invitation> = []
+        if st.step()? { parsed = cal_parse(st.blob(0)?) }
+        st.reset()?
+        let ordinal: u64 = 0
+        for inv in parsed {
+            let index: u64 = ordinal
+            ordinal += 1
+            if !cs_announces(inv.method) { continue }
+            if inv.summary.len() == 0 && !subjects.contains(f.thread) {
+                subjects.insert(f.thread.clone(), f.subject.clone())
+            }
+            seen.push(cal_Seen {
+                thread: f.thread.clone(), message: f.message.clone(), date: f.date, part: f.part.clone(),
+                ordinal: index, organizer: cal_organizer_key(inv, f.sender),
+                instance: cal_instance(inv), cancelled: cal_cancelled(inv), inv: inv.clone(),
+            })
+        }
+    }
+    cs_Scan { seen, subjects, truncated }
+}
+
+/// One version of an event often comes more than once: as a calendar body and as an attached
+/// file of one message, or sent again in another. The tie-breaker keeps one copy; the others
+/// stand with it.
+priv fn cs_same_version(a: cal_Seen, b: cal_Seen) -> bool {
+    a.instance == b.instance && a.inv.sequence == b.inv.sequence && a.cancelled == b.cancelled
+}
+
+/// The reply handler must be able to find its event among the account's live mail (neither
+/// Trash nor Spam) and it must still be the version in force. A target beyond the scan limit
+/// cannot be established as current.
+pub fn cs_event_current(mut db: sqlite.Db, account: str, message: str, part: str, ordinal: u64) -> bool
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let scan: cs_Scan = cs_scan(mut db, account)?
+    let groups: Map<str, Vec<u64>> = cal_groups(scan.seen)
+    let current: Vec<bool> = cal_current(scan.seen, groups)
+    for i in 0..scan.seen.len() {
+        if scan.seen[i].message != message || scan.seen[i].part != part
+            || scan.seen[i].ordinal != ordinal { continue }
+        if current[i] { return true }
+        for j in groups.lookup(cal_group_key(scan.seen[i])) ?? [] {
+            if current[j] && cs_same_version(scan.seen[i], scan.seen[j]) { return true }
+        }
+        return false
+    }
+    false
+}
+
+/// A half-open interval of instants on the reader's clock.
+@derive(Copy)
+priv struct cs_Window {
+    start: i64
+    end: i64
+}
+
+/// One visible occurrence. Keep the original ticks as well as the placed times for dates.
+priv struct cs_Item {
+    account: str
+    thread: str
+    message: str
+    title: str
+    start_ms: i64
+    end_ms: Option<i64>
+    all_day: bool
+    calendar_id: str
+    tick: i64
+    end_tick: Option<i64>
+    location: str
+    recurring: bool
+    tentative: bool
+}
+
+/// The bounded page shared across the selected accounts.
+priv struct cs_Page {
+    items: Vec<cs_Item> = []
+    more: bool = false
+}
+
+/// A stable order across accounts, with whole days ahead of timed events at the same instant.
+priv fn cs_trim(mut page: cs_Page) {
+    page.items.sort_by(|a: cs_Item, b: cs_Item| -> std.Ordering {
+        let time: std.Ordering = a.start_ms.cmp(b.start_ms).then(b.all_day.cmp(a.all_day))
+        time.then(a.account.cmp(b.account)).then(a.thread.cmp(b.thread)).then(a.title.cmp(b.title))
+    })
+    if page.items.len() > cs_LIMIT {
+        page.more = true
+        page.items.truncate(cs_LIMIT)
+    }
+}
+
+/// Feed a field with its byte length, big-endian, so concatenation is unambiguous.
+priv fn cs_feed(mut bytes: std.bytes.Bytes, value: str) {
+    let n: u64 = value.len()
+    for i in 0..8u64 {
+        bytes.push_byte(((n >> (56u64 - i * 8u64)) & 255u64).to_u8())
+    }
+    bytes.push_str(value)
+}
+
+/// An opaque personal id. A moved exception and the occurrence it replaced share their
+/// original slot. Changing the date of a one-off or the title of any event preserves its id.
+priv fn cs_calendar_id(account: str, event: cal_Seen, tick: i64) -> str {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    if event.inv.uid.len() == 0 {
+        cs_feed(mut bytes, "part")
+        cs_feed(mut bytes, account)
+        cs_feed(mut bytes, event.message)
+        cs_feed(mut bytes, event.part)
+        cs_feed(mut bytes, "${event.ordinal}")
+    } else {
+        cs_feed(mut bytes, "event")
+        cs_feed(mut bytes, account)
+        cs_feed(mut bytes, event.organizer)
+        cs_feed(mut bytes, event.inv.uid)
+    }
+    if event.inv.recurrence is .None { cs_feed(mut bytes, event.instance) }
+    else { cs_feed(mut bytes, "${tick}") }
+    sha256_hex(bytes)
+}
+
+/// Place both ends independently: a local day across a clock change need not be 24 hours.
+/// Duration is zero for an absent or non-positive span, in which case there is no end.
+priv fn cs_add_tick(mut db: sqlite.Db, account: str, event: cal_Seen, title: str, tentative: bool,
+    window: cs_Window, tick: i64, duration: i64, mut page: cs_Page)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let .Some(start) = event.inv.start else { return }
+    let at: i64 = tick
+    if cal_nominal(start) { at = cal_resolve_wall(mut db, tick)? }
+    if at >= window.end { return }
+    let end_at: Option<i64> = .None
+    let end_tick: Option<i64> = .None
+    if duration > 0 {
+        let finish: i64 = tick + duration
+        end_tick = .Some(finish)
+        if event.inv.end is .Some(e) && cal_nominal(e) {
+            finish = cal_resolve_wall(mut db, finish)?
+        }
+        end_at = .Some(finish)
+    }
+    if at < window.start && (end_at ?? at) <= window.start { return }
+    page.items.push(cs_Item {
+        account: account.clone(), thread: event.thread.clone(), message: event.message.clone(),
+        title: title.clone(), start_ms: at, end_ms: end_at, all_day: event.inv.all_day,
+        calendar_id: cs_calendar_id(account, event, tick), tick, end_tick,
+        location: event.inv.location.clone(),
+        recurring: !(event.inv.recurrence is .None), tentative,
+    })
+    if page.items.len() > 2 * cs_LIMIT { cs_trim(mut page) }
+}
+
+/// Expand the current meetings of one account. Pad the window by a day for nominal times,
+/// and look back by the meeting's duration for occurrences already under way.
+priv fn cs_gather(mut db: sqlite.Db, account: str, window: cs_Window, mut page: cs_Page)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let scan: cs_Scan = cs_scan(mut db, account)?
+    if scan.truncated { page.more = true }
+    let groups: Map<str, Vec<u64>> = cal_groups(scan.seen)
+    let current: Vec<bool> = cal_current(scan.seen, groups)
+    let own: str = account_address(mut db, account)?
+    let from: i64 = window.start - cs_DAY
+    let to: i64 = window.end + cs_DAY
+    let index: u64 = 0
+    for event in scan.seen {
+        let i: u64 = index
+        index += 1
+        if !current[i] || event.cancelled { continue }
+        let .Some(start) = event.inv.start else { continue }
+        if start.frame == cal_Frame.Unplaced || start.utc_ms >= to { continue }
+        let end: i64 = start.utc_ms
+        if event.inv.end is .Some(e) { end = e.utc_ms }
+        let series: Option<cal_Series> = cal_series(event.inv)
+        if series is .None && end < from { continue }
+        let response: str = cs_effective(mut db, account, own, event.inv)?
+        if response == "DECLINED" { continue }
+        let tentative: bool = event.inv.status == "TENTATIVE" || response == "TENTATIVE"
+        let duration: i64 = std.num.max<i64>(0, end - start.utc_ms)
+        let ticks: Vec<i64> = []
+        let overridden: Vec<i64> = []
+        if series is .Some(s) {
+            let after: i64 = from - std.num.min<i64>(duration, cs_MAX_SPAN)
+            ticks = cal_series_starts(s, after, to)
+            overridden = cal_instances(scan.seen, groups, i)
+        } else { ticks.push(start.utc_ms) }
+        let title: str = event.inv.summary.clone()
+        if title.len() == 0 { title = scan.subjects.lookup(event.thread) ?? "" }
+        for tick in ticks {
+            if overridden.contains(tick) { continue }
+            cs_add_tick(mut db, account, event, title, tentative, window, tick, duration, mut page)?
+        }
+    }
+}
+
+/// The wire's AgendaItem, with the original date pair only for an all-day event.
+priv fn cs_write_item(mut out: Out, item: cs_Item) {
+    out.obj()
+    out.key("key")
+    out.key_value(item.account, item.thread)
+    out.field_text("message", item.message)
+    out.field_text("title", item.title)
+    out.field_int("start_ms", item.start_ms)
+    out.field_opt_int("end_ms", item.end_ms)
+    out.field_bool("all_day", item.all_day)
+    out.field_text("calendar_id", item.calendar_id)
+    if item.all_day {
+        out.key("dates")
+        out.list()
+        out.int(item.tick)
+        out.opt_int(item.end_tick)
+        out.end_list()
+    }
+    out.key("kind")
+    out.obj()
+    out.key("Event")
+    out.obj()
+    out.field_text("location", item.location)
+    out.field_bool("recurring", item.recurring)
+    out.field_bool("tentative", item.tentative)
+    out.end_obj()
+    out.end_obj()
+    out.end_obj()
+}
+
+/// A single page of local calendar events. Unknown or hidden accounts contribute nothing;
+/// every part here already has bytes, so there is no pending fetch.
+pub fn cal_agenda(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let accounts: Vec<str> = want_texts(args, "accounts")?
+    let start: i64 = want_int(args, "start_ms")?
+    let end: i64 = want_int(args, "end_ms")?
+    if start < cal_MIN_SECS * 1000 || start > cal_MAX_SECS * 1000 { fail invalid() }
+    if end < cal_MIN_SECS * 1000 || end > cal_MAX_SECS * 1000 { fail invalid() }
+    if end <= start || end - start > cs_MAX_SPAN { fail invalid() }
+    let window: cs_Window = cs_Window { start, end }
+    let page: cs_Page = cs_Page {}
+    let visited: Map<str, bool> = Map.new()
+    for account in accounts {
+        if visited.contains(account) { continue }
+        visited.insert(account.clone(), true)
+        if !has_row(mut db, "SELECT 1 FROM accounts WHERE id = ?1
+            AND (kind <> 'synthetic' OR NOT EXISTS (SELECT 1 FROM accounts WHERE kind <> 'synthetic'))",
+            [.Text(account.clone())])? { continue }
+        cs_gather(mut db, account, window, mut page)?
+    }
+    cs_trim(mut page)
+    out.obj()
+    out.key("Agenda")
+    out.obj()
+    out.key("items")
+    out.list()
+    for item in page.items { cs_write_item(mut out, item) }
+    out.end_list()
+    out.key("pending")
+    out.list()
+    out.end_list()
+    out.field_bool("more", page.more)
+    out.end_obj()
+    out.end_obj()
+}

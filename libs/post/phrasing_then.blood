@@ -1,0 +1,165 @@
+/// The then-part of a sentence read as a rule: what to do with the mail, as actions in the
+/// order it says them, with the phrases it did not understand (Crypt's `rules::actions`).
+/// A phrase that is none of the reader's own ("delete it", "forward it to Ana") is never
+/// read as something else: it comes back as typed.
+namespace post
+
+/// Whether a matched word is one of the alternatives in "a|b".
+priv fn phrasing_then_one_of(low: str, choices: str) -> bool {
+    for choice in choices.split("|") {
+        if low == choice { return true }
+    }
+    false
+}
+
+/// Whether the phrase is exactly these words, where "a|b" is either.
+priv fn phrasing_then_is_phrase(p: phrasing_Words, want: str) -> bool {
+    let i: u64 = 0
+    for one in want.split(" ") {
+        if i >= p.low.len() || !phrasing_then_one_of(p.low[i], one) { return false }
+        i += 1
+    }
+    i == p.low.len()
+}
+
+/// Whether the phrase is just its verb, perhaps with a pronoun.
+priv fn phrasing_then_alone(p: phrasing_Words) -> bool {
+    p.low.len() == 1 || (p.low.len() == 2 && phrasing_pronoun(p.low[1]))
+}
+
+/// Whether the words at `from` start with a span like "3 days" or "2 hours".
+priv fn phrasing_then_is_span(p: phrasing_Words, from: u64) -> bool {
+    if from + 1 >= p.low.len() { return false }
+    let count: str = p.low[from]
+    if count.len() == 0 { return false }
+    for i in 0..count.len() {
+        if !std.text.is_ascii_digit(count.byte(i)) { return false }
+    }
+    match p.low[from + 1] {
+        "day" | "days" | "hour" | "hours" | "week" | "weeks" => true,
+        _ => false,
+    }
+}
+
+/// The label after the verb, its optional pronoun and its optional connector.
+priv fn phrasing_then_label(p: phrasing_Words, connectors: str) -> Option<org_Do> {
+    let n: u64 = p.raw.len()
+    let at: u64 = 1
+    if at < n && phrasing_pronoun(p.low[at]) { at += 1 }
+    if at < n && phrasing_then_one_of(p.low[at], connectors) { at += 1 }
+    let name: str = phrasing_value_rest(p.raw, at, n)
+    if name.len() == 0 { return .None }
+    .Some(.Label(name))
+}
+
+/// What action a phrase names, if it names one.
+priv fn phrasing_then_action(p: phrasing_Words) -> Option<org_Do> {
+    let n: u64 = p.raw.len()
+    if n == 0 { return .None }
+    let verb: str = p.low[0]
+    if verb == "label" || verb == "tag" { return phrasing_then_label(p, "as|with") }
+    if verb == "file" { return phrasing_then_label(p, "under|in|into") }
+    if verb == "put" { return phrasing_then_label(p, "in|into") }
+    if (verb == "prioritize" || verb == "prioritise") && phrasing_then_alone(p) {
+        return .Some(.Important)
+    }
+    if verb == "move" && (phrasing_then_is_phrase(p, "move to important") || phrasing_then_is_phrase(p, "move it to important")) {
+        return .Some(.Important)
+    }
+    if verb == "quiet" && phrasing_then_alone(p) { return .Some(.Quiet) }
+    if verb == "move" && (phrasing_then_is_phrase(p, "move to other") || phrasing_then_is_phrase(p, "move it to other")) {
+        return .Some(.Quiet)
+    }
+    if verb == "move" { return phrasing_then_label(p, "to|into") }
+    if verb == "archive" && phrasing_then_alone(p) { return .Some(.Done) }
+    if (verb == "star" || verb == "flag") && phrasing_then_alone(p) { return .Some(.Star) }
+    if verb == "mark" {
+        let at: u64 = 1
+        if at < n && phrasing_pronoun(p.low[at]) { at += 1 }
+        if at < n && p.low[at] == "as" { at += 1 }
+        if n != at + 1 { return .None }
+        if p.low[at] == "important" { return .Some(.Important) }
+        if p.low[at] == "read" { return .Some(.Read) }
+        if p.low[at] == "done" { return .Some(.Done) }
+        return .None
+    }
+    if verb == "done" && phrasing_then_is_phrase(p, "done") { return .Some(.Done) }
+    if verb == "skip" && phrasing_then_is_phrase(p, "skip the inbox") { return .Some(.Done) }
+    if verb == "get" && phrasing_then_is_phrase(p, "get it out of my|the inbox") { return .Some(.Done) }
+    if verb == "remind" {
+        if n < 2 || p.low[1] != "me" { return .None }
+        let at: u64 = 2
+        if at < n && p.low[at] == "about" { at += 1 }
+        if at < n && phrasing_pronoun(p.low[at]) { at += 1 }
+        let when: str = phrasing_clean(phrasing_join(p.raw, at, n))
+        if when.len() == 0 { return .None }
+        return .Some(.Remind(when))
+    }
+    if verb == "snooze" {
+        let at: u64 = 1
+        if at < n && phrasing_pronoun(p.low[at]) { at += 1 }
+        if at >= n { return .None }
+        let cue: str = p.low[at]
+        let when: str = if cue == "until" || cue == "till" || cue == "to" {
+            phrasing_clean(phrasing_join(p.raw, at + 1, n))
+        } else if cue == "for" && phrasing_then_is_span(p, at + 1) {
+            "in ${phrasing_clean(phrasing_join(p.raw, at + 1, n))}"
+        } else {
+            return .None
+        }
+        if when.len() == 0 { return .None }
+        return .Some(.Remind(when))
+    }
+    .None
+}
+
+/// Keep an action only the first time it is said. Keep every phrase not understood.
+priv fn phrasing_then_record(p: phrasing_Words, mut out: Vec<org_Do>, mut unread: Vec<str>) {
+    let .Some(action) = phrasing_then_action(p) else {
+        unread.push(phrasing_join(p.raw, 0, p.raw.len()))
+        return
+    }
+    for i in 0..out.len() {
+        if out[i] == action { return }
+    }
+    out.push(action)
+}
+
+/// "and" and "then" end a phrase. Drop those and any leading "also" before the next one.
+priv fn phrasing_then_part(part: str, mut out: Vec<org_Do>, mut unread: Vec<str>) {
+    let words: phrasing_Words = phrasing_words(part)
+    let i: u64 = 0
+    while i < words.raw.len() {
+        let first: str = words.low[i]
+        if first == "and" || first == "then" || first == "also" {
+            i += 1
+            continue
+        }
+        let raw: Vec<str> = []
+        let low: Vec<str> = []
+        while i < words.raw.len() {
+            if words.low[i] == "and" || words.low[i] == "then" { break }
+            raw.push(words.raw[i].clone())
+            low.push(words.low[i].clone())
+            i += 1
+        }
+        phrasing_then_record(phrasing_Words { raw, low }, mut out, mut unread)
+    }
+}
+
+/// What a then-part does, in the order it says it, each action once. Its phrases are parted
+/// at a comma, a semicolon and "&", quoted or not. A phrase not understood is added to
+/// `unread`, as typed.
+pub fn phrasing_actions(then: str, mut unread: Vec<str>) -> Vec<org_Do> {
+    let out: Vec<org_Do> = []
+    let start: u64 = 0
+    for i in 0..then.len() {
+        let b: u8 = then.byte(i)
+        if b == ',' || b == ';' || b == '&' {
+            phrasing_then_part(then[start..i], mut out, mut unread)
+            start = i + 1
+        }
+    }
+    phrasing_then_part(then[start..then.len()], mut out, mut unread)
+    out
+}

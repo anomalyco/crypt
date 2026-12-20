@@ -1,0 +1,130 @@
+/// How a sender's name is read for the impostor guard (`impostor.blood`): whether it came
+/// through a list (`" via "`), its lower-case form without surrounding quotes, and whether
+/// it is specific enough to stand for a person rather than a company or mailbox. Pure text:
+/// no table is read and nothing is kept.
+namespace post
+
+/// Words that name a company, a team or a mailbox rather than a person.
+const IMP_NM_GENERIC: [str; 35] = [
+    "support", "team", "service", "services", "billing", "account", "accounts", "security",
+    "notifications", "notification", "info", "admin", "help", "desk", "customer", "sales",
+    "orders", "no", "reply", "noreply", "news", "newsletter", "alerts", "updates", "store",
+    "shop", "the", "from", "at", "via", "mail", "office", "hr", "payroll", "it",
+]
+
+/// Whether a sender name says it came through a list ("Ana via Example").
+pub fn imp_via(name: str) -> bool {
+    lower(name).contains(" via ")
+}
+
+/// Whether `b` is a straight double or single quote.
+fn imp_nm_quote(b: u8) -> bool {
+    b == '"' || b == '\''
+}
+
+/// The name as the guard reads it: lower case, no surrounding quotes, single spaces.
+pub fn imp_name_of(raw: str) -> str {
+    let low: str = std.text.lower(raw)
+    let first: u64 = low.len()
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < low.len() {
+        let d: std.text.Decoded = std.text.decode_char(low, i)
+        if !std.text.is_whitespace(d.c) {
+            if first == low.len() { first = i }
+            last = i + d.len
+        }
+        i += d.len
+    }
+    if first >= last { return "" }
+    let a: u64 = first
+    let b: u64 = last
+    while a < b && imp_nm_quote(low.byte(a)) {
+        a += 1
+    }
+    while b > a && imp_nm_quote(low.byte(b - 1)) {
+        b -= 1
+    }
+    if a >= b { return "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b - a)
+    let space: bool = false
+    let j: u64 = a
+    while j < b {
+        let d: std.text.Decoded = std.text.decode_char(low, j)
+        if std.text.is_whitespace(d.c) {
+            space = out.len() > 0
+        } else {
+            if space {
+                out.push_byte(' ')
+                space = false
+            }
+            for k in 0..d.len {
+                out.push_byte(low.byte(j + k))
+            }
+        }
+        j += d.len
+    }
+    out.to_str() ?? ""
+}
+
+/// Whether `ch` is a letter as far as a small table tells one (`std` has no alphabetic
+/// table): Latin, any letter with a case, and the blocks of the scripts without one. Signs,
+/// digits, spaces and symbols are not.
+fn imp_nm_letter(ch: std.text.Char) -> bool {
+    let c: u32 = ch
+    if c < 128 {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+    }
+    if c >= 0x00C0 && c <= 0x024F {
+        return c != 0x00D7 && c != 0x00F7
+    }
+    if std.text.is_whitespace(ch) { return false }
+    let low: u32 = std.text.lower_char(ch)
+    let up: u32 = std.text.upper_char(ch)
+    if low != c || up != c { return true }
+    (c >= 0x0590 && c <= 0x1FFF)
+        || (c >= 0x3040 && c <= 0x30FF)
+        || (c >= 0x3100 && c <= 0x312F)
+        || (c >= 0x3400 && c <= 0x4DBF)
+        || (c >= 0x4E00 && c <= 0x9FFF)
+        || (c >= 0xA000 && c <= 0xA4CF)
+        || (c >= 0xAC00 && c <= 0xD7AF)
+        || (c >= 0xF900 && c <= 0xFAFF)
+        || (c >= 0x20000 && c <= 0x3134F)
+}
+
+/// Whether `word` is one of the generic mailbox or company words.
+fn imp_nm_generic(word: str) -> bool {
+    for g in IMP_NM_GENERIC {
+        if g == word { return true }
+    }
+    false
+}
+
+/// Whether `word` has at least two letters and no ASCII digits.
+fn imp_nm_word_ok(word: str) -> bool {
+    let letters: u64 = 0
+    let i: u64 = 0
+    while i < word.len() {
+        let d: std.text.Decoded = std.text.decode_char(word, i)
+        let c: u32 = d.c
+        if c >= '0' && c <= '9' { return false }
+        if imp_nm_letter(d.c) { letters += 1 }
+        i += d.len
+    }
+    letters >= 2
+}
+
+/// Whether a normalized name is specific enough to stand for someone: at least two words and
+/// five scalars, no '@', at least two letters and no digits in each word, and no generic
+/// company or mailbox word.
+pub fn imp_counts(name: str) -> bool {
+    let words: Vec<str> = name.split(" ")
+    if words.len() < 2 { return false }
+    if std.text.char_count(name) < 5 { return false }
+    if name.contains("@") { return false }
+    for w in words {
+        if !imp_nm_word_ok(w) || imp_nm_generic(w) { return false }
+    }
+    true
+}

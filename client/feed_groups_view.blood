@@ -1,0 +1,294 @@
+/// The three rows only the grouped Feed has (feed_groups.blood), as the list draws them: a
+/// sender's header, a conversation under an unfolded one, and the row that asks for older
+/// mail. Each is made of the list's own parts (pane.blood, triage_view.blood, tokens.blood):
+/// the same fill for the cursor, the same dot for unread, the same columns, type and time,
+/// one line or split view's two. Nothing here keeps state or writes the model: every node is
+/// declared from `Shell`, every control sends an `Act`, and every colour is `Look`'s, flat.
+namespace crypt
+
+/// How far a conversation under its sender's header stands in from the rows' text column: on
+/// one line, and in split view's narrower column.
+const FGV_INDENT: f32 = 24.0
+const FGV_INDENT_TWO: f32 = 16.0
+/// The fold's glyph: its box, and its size in points.
+const FGV_FOLD: f32 = 14.0
+const FGV_FOLD_PT: f32 = 10.5
+
+/// Draws row `i` in the open group when it is one of the grouped Feed's own. False for every
+/// other row (a heading, a sender's only conversation), which pane.blood draws as it always has.
+pub fn feed_groups_row(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics, i: u64, h: f32, who_w: f32) -> bool {
+    if !s.fgroups.on || i >= s.rows.len() || i >= s.fgroups.marks.len() { return false }
+    let r = s.rows[i]
+    if r.kind == RowKind.More {
+        fgv_more(mut v, s, k, m, i, h)
+        return true
+    }
+    let g = s.fgroups.marks[i]
+    if g >= s.fgroups.groups.len() { return false }
+    if r.kind == RowKind.Group {
+        if two_line_rows(m) {
+            fgv_head_two(mut v, s, k, m, i, r, s.fgroups.groups[g], h)
+        } else {
+            fgv_head(mut v, s, k, m, i, r, s.fgroups.groups[g], h, who_w)
+        }
+        return true
+    }
+    if r.kind != RowKind.Thread { return false }
+    if two_line_rows(m) {
+        fgv_member_two(mut v, s, k, i, r, h)
+    } else {
+        fgv_member(mut v, s, k, m, i, r, h)
+    }
+    true
+}
+
+/// The fill of a row that is no conversation: the cursor's, or none. It is never picked and
+/// never the one being read.
+fn fgv_fill(s: Shell, k: Look, i: u64) -> ui.Color {
+    if (s.feed.focused || s.feed.pointed) && i == s.feed.cursor { k.lift } else { ui.Color.clear() }
+}
+
+/// A header's press target, the whole of its fill: a press unfolds the sender, or folds it
+/// again. Spoken once: who, how many conversations, how many unread, which way the fold
+/// stands, the newest subject and when.
+fn fgv_fold_hit(mut v: ui.slab.View<Act>, s: Shell, r: Row, g: FgGroup, fill: ui.Color) {
+    let state = if g.expanded { "expanded" } else { "collapsed" }
+    let said = std.text.with_capacity(128)
+    said.push(g.name)
+    said.push(", ")
+    said.push(fmt_count(g.total))
+    said.push(" conversations, ")
+    said.push(fmt_count(g.unread))
+    said.push(" unread, ")
+    said.push(state)
+    if r.subject.len() > 0 {
+        said.push(", newest ")
+        said.push(r.subject)
+    }
+    said.push(", ")
+    said.push(r.when)
+    let _ = pane_hit(mut v, "fold", said, fill, fill, s.hover, R_ROW,
+        Act.FeedGroups { act: FeedGroupsAct.Fold { id: g.id.clone() } })
+}
+
+/// A chevron pointing right, for a host with no symbols of its own (marks.blood draws the
+/// other three), in the same 20-unit em.
+fn fgv_right(m: DeskMark, mut c: ui.canvas.Ctx) -> ui.canvas.Ctx {
+    m.path(mut c, [7,2, 15,10, 7,18])
+    c
+}
+
+/// Which way a sender's fold stands: right while folded, down while unfolded.
+fn fgv_fold(mut v: ui.slab.View<Act>, unfolded: bool, color: ui.Color) {
+    if unfolded {
+        symbol(mut v, "fold", "chevron.down", FGV_FOLD, FGV_FOLD_PT, color)
+    } else if std.os.macos() {
+        symbol(mut v, "fold", "chevron.right", FGV_FOLD, FGV_FOLD_PT, color)
+    } else {
+        let stroke = ui.canvas.StrokeStyle { width: std.num.max<f32>(1.15, FGV_FOLD_PT * 0.092), ink: color }
+        let mark = DeskMark { name: "chevron.right", origin: (FGV_FOLD - FGV_FOLD_PT) * 0.5, scale: FGV_FOLD_PT / 20.0, stroke }
+        v.canvas("fold", ui.slab.Size { w: FGV_FOLD, h: FGV_FOLD }, mark, fgv_right)
+    }
+}
+
+/// Who a header is for, how many conversations fold under it and which way the fold stands,
+/// as a row says who it is with and how many messages it holds (pane.blood `pane_who`).
+/// `room` is the width the three have: a name too long for it is cut, so the count and the
+/// glyph are never pushed out of the column.
+fn fgv_sender(mut v: ui.slab.View<Act>, k: Look, g: FgGroup, w: ui.slab.Len, room: f32) {
+    let f = font(PT_ROW, if g.unread > 0 { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+    let count = fmt_count(g.total)
+    let rest = 6.0 + pane_guess_w(count, PT_META) + 6.0 + FGV_FOLD
+    let who = v.aligned("who", w, .Fill, 6.0, .Center)
+    if pane_guess_w(g.name, PT_ROW) + rest > room {
+        line(mut v, "name", g.name, .Fixed(ui.nonneg_f32(room - rest)), PANE_ROW_LH, f, k.text)
+    } else {
+        line(mut v, "name", g.name, .Hug, PANE_ROW_LH, f, k.text)
+    }
+    line(mut v, "count", count, .Hug, PANE_META_LH, font(PT_META, ui.FACE_REGULAR), k.faint)
+    fgv_fold(mut v, g.expanded, k.muted)
+    v.end(move who)
+}
+
+fn fgv_unread_words(g: FgGroup) -> str {
+    "${fmt_count(g.unread)} unread"
+}
+
+/// How many of a sender's conversations are unread, where a conversation's marks stand.
+/// Nothing when none is.
+fn fgv_unread(mut v: ui.slab.View<Act>, k: Look, g: FgGroup) {
+    if g.unread == 0 { return }
+    line(mut v, "unread", fgv_unread_words(g), .Hug, PANE_META_LH, font(PT_META, ui.FACE_REGULAR), k.muted)
+}
+
+/// The sender's address, for an unfolded header whose name doesn't already say it.
+fn fgv_about(g: FgGroup) -> str {
+    if g.address == "" || std.text.ascii_lower_str(g.address) == std.text.ascii_lower_str(g.name) { return "" }
+    g.address.clone()
+}
+
+/// A sender's header on one line, in a conversation's columns: the unread dot when any of
+/// its conversations is unread, who with the count and the fold, then the newest subject and
+/// the other subjects a tone back (unfolded, the address in their place: the subjects are
+/// the rows under it), how many are unread, and when the newest came.
+fn fgv_head(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics, i: u64, r: Row, g: FgGroup, h: f32, who_w: f32) {
+    let fill = fgv_fill(s, k, i)
+    let subject = if r.subject.len() == 0 { "(No subject)" } else { r.subject }
+    let unread_w: f32 = if g.unread > 0 { pane_guess_w(fgv_unread_words(g), PT_META) + PANE_GAP } else { 0.0 }
+    let room = m.list.w - TEXT_X - END_X - who_w - TIME_W - 2.0 * PANE_GAP - unread_w
+    let roomy = r.preview.len() > 0 && pane_guess_w(subject, PT_ROW) + PANE_GAP + PANE_PREVIEW <= room
+    let box = v.stack("row", .Fill, .Fixed(h))
+    v.pad(insets(ROW_INSET, 0.0, ROW_INSET, 0.0))
+    fgv_fold_hit(mut v, s, r, g, fill)
+    let c = v.aligned("c", .Fill, .Fill, PANE_GAP, .Center)
+    v.decorative()
+    v.pad(insets(TEXT_X - ROW_INSET, 0.0, END_X - ROW_INSET, 0.0))
+    if g.unread > 0 {
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(DOT_X - ROW_INSET - 3.5, 0.0, 7.0, 7.0), fill: k.accent, radius: 3.5, pin_y: .Center
+        })
+    }
+    fgv_sender(mut v, k, g, .Fixed(who_w), who_w)
+    if g.expanded {
+        line(mut v, "about", fgv_about(g), .Fill, PANE_ROW_LH, font(PT_ROW, ui.FACE_REGULAR), k.faint)
+    } else {
+        let f = font(PT_ROW, if g.unread > 0 { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+        if roomy {
+            line(mut v, "subject", subject, .Hug, PANE_ROW_LH, f, k.body)
+            line(mut v, "others", r.preview, .Fill, PANE_ROW_LH, font(PT_ROW, ui.FACE_REGULAR), k.muted)
+        } else {
+            line(mut v, "subject", subject, .Fill, PANE_ROW_LH, f, k.body)
+        }
+    }
+    fgv_unread(mut v, k, g)
+    line(mut v, "when", r.when, .Fixed(TIME_W), PANE_META_LH, font_end(PT_META, ui.FACE_REGULAR), k.muted)
+    v.end(move c)
+    v.end(move box)
+}
+
+/// A sender's header in split view's column, on a conversation's two lines: who with the
+/// count and the fold, how many are unread and when; then the newest subject (unfolded, the
+/// address). Its fill stands 2 pt in from the row's pitch, as a conversation's does.
+fn fgv_head_two(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics, i: u64, r: Row, g: FgGroup, h: f32) {
+    let fill = fgv_fill(s, k, i)
+    let subject = if r.subject.len() == 0 { "(No subject)" } else { r.subject }
+    let over = ui.nonneg_f32((h - 4.0 - 2.0 * PANE_ROW_LH - 3.0) / 2.0)
+    let unread_w: f32 = if g.unread > 0 { pane_guess_w(fgv_unread_words(g), PT_META) + 8.0 } else { 0.0 }
+    let room = ui.nonneg_f32(m.list.w - TEXT_X - END_X - pane_guess_w(r.when, PT_META) - 8.0 - unread_w)
+    let box = v.stack("row", .Fill, .Fixed(h))
+    v.pad(insets(ROW_INSET, 2.0, ROW_INSET, 2.0))
+    fgv_fold_hit(mut v, s, r, g, fill)
+    let c = v.col("c", .Fill, .Fill, 3.0)
+    v.decorative()
+    v.pad(insets(TEXT_X - ROW_INSET, over, END_X - ROW_INSET, 0.0))
+    if g.unread > 0 {
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(DOT_X - ROW_INSET - 3.5, over + (PANE_ROW_LH - 7.0) / 2.0, 7.0, 7.0), fill: k.accent, radius: 3.5
+        })
+    }
+    let top = v.aligned("top", .Fill, .Fixed(PANE_ROW_LH), 8.0, .Center)
+    fgv_sender(mut v, k, g, .Fill, room)
+    fgv_unread(mut v, k, g)
+    line(mut v, "when", r.when, .Hug, PANE_META_LH, font(PT_META, ui.FACE_REGULAR), k.muted)
+    v.end(move top)
+    if g.expanded {
+        line(mut v, "about", fgv_about(g), .Fill, PANE_ROW_LH, font(PT_ROW, ui.FACE_REGULAR), k.faint)
+    } else {
+        line(mut v, "subject", subject, .Fill, PANE_ROW_LH, font(PT_ROW, if g.unread > 0 { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }),
+            if g.unread > 0 { k.body } else { k.muted })
+    }
+    v.end(move c)
+    v.end(move box)
+}
+
+/// A conversation under its sender's header, on one line. It is a conversation in full: the
+/// same press, fill, picked band and check, unread dot, marks, time and press target
+/// (pane.blood `pane_thread`). Only who it is with is left to the header: the subject
+/// and the message's start take that column, a step in from it.
+fn fgv_member(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics, i: u64, r: Row, h: f32) {
+    let fill = triage_fill(s, k, i, r)
+    let subject = if r.subject.len() == 0 { "(No subject)" } else { r.subject }
+    let room = m.list.w - TEXT_X - FGV_INDENT - END_X - TIME_W - PANE_GAP - pane_marks_w(r)
+    let roomy = r.preview.len() > 0 && pane_guess_w(subject, PT_ROW) + PANE_GAP + PANE_PREVIEW <= room
+    let box = v.stack("row", .Fill, .Fixed(h))
+    v.pad(insets(ROW_INSET, 0.0, ROW_INSET, 0.0))
+    triage_band_join(mut v, s, k, i, h)
+    pane_row_hit(mut v, s, i, r, subject, fill)
+    let c = v.aligned("c", .Fill, .Fill, PANE_GAP, .Center)
+    v.decorative()
+    v.pad(insets(TEXT_X - ROW_INSET + FGV_INDENT, 0.0, END_X - ROW_INSET, 0.0))
+    // The dot keeps the rows' own column; a picked row's check stands in its place.
+    if r.unread && !s.picked(r.key) {
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(DOT_X - ROW_INSET - 3.5, 0.0, 7.0, 7.0), fill: k.accent, radius: 3.5, pin_y: .Center
+        })
+    }
+    let f = font(PT_ROW, if r.unread { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+    if roomy {
+        line(mut v, "subject", subject, .Hug, PANE_ROW_LH, f, k.body)
+        if r.preview.len() > 240 {
+            line(mut v, "preview", first_words(r.preview, 240), .Fill, PANE_ROW_LH, font(PT_ROW, ui.FACE_REGULAR), k.muted)
+        } else {
+            line(mut v, "preview", r.preview, .Fill, PANE_ROW_LH, font(PT_ROW, ui.FACE_REGULAR), k.muted)
+        }
+    } else {
+        line(mut v, "subject", subject, .Fill, PANE_ROW_LH, f, k.body)
+    }
+    pane_marks(mut v, k, r)
+    line(mut v, "when", r.when, .Fixed(TIME_W), PANE_META_LH, font_end(PT_META, ui.FACE_REGULAR), k.muted)
+    v.end(move c)
+    triage_check(mut v, s, k, i, r, h)
+    v.end(move box)
+}
+
+/// A conversation under its sender's header in split view's column, on two lines: the
+/// subject with the marks and the time, then the message's start. The same press, fill,
+/// picked band and check as any conversation there (pane.blood `pane_thread_two`).
+fn fgv_member_two(mut v: ui.slab.View<Act>, s: Shell, k: Look, i: u64, r: Row, h: f32) {
+    let fill = triage_fill(s, k, i, r)
+    let subject = if r.subject.len() == 0 { "(No subject)" } else { r.subject }
+    let over = ui.nonneg_f32((h - 4.0 - 2.0 * PANE_ROW_LH - 3.0) / 2.0)
+    let box = v.stack("row", .Fill, .Fixed(h))
+    v.pad(insets(ROW_INSET, 2.0, ROW_INSET, 2.0))
+    triage_band_join(mut v, s, k, i, h)
+    pane_row_hit(mut v, s, i, r, subject, fill)
+    let c = v.col("c", .Fill, .Fill, 3.0)
+    v.decorative()
+    v.pad(insets(TEXT_X - ROW_INSET + FGV_INDENT_TWO, over, END_X - ROW_INSET, 0.0))
+    if r.unread && !s.picked(r.key) {
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(DOT_X - ROW_INSET - 3.5, over + (PANE_ROW_LH - 7.0) / 2.0, 7.0, 7.0), fill: k.accent, radius: 3.5
+        })
+    }
+    let top = v.aligned("top", .Fill, .Fixed(PANE_ROW_LH), 8.0, .Center)
+    line(mut v, "subject", subject, .Fill, PANE_ROW_LH, font(PT_ROW, if r.unread { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }), k.body)
+    pane_marks(mut v, k, r)
+    line(mut v, "when", r.when, .Hug, PANE_META_LH, font(PT_META, ui.FACE_REGULAR), k.muted)
+    v.end(move top)
+    if r.preview.len() > 240 {
+        line(mut v, "preview", first_words(r.preview, 240), .Fill, PANE_ROW_LH, font(PT_ROW, ui.FACE_REGULAR), k.muted)
+    } else {
+        line(mut v, "preview", r.preview, .Fill, PANE_ROW_LH, font(PT_ROW, ui.FACE_REGULAR), k.muted)
+    }
+    v.end(move c)
+    triage_check(mut v, s, k, i, r, h)
+    v.end(move box)
+}
+
+/// The list's last row while more of the Feed waits on the service: a press, or Return on
+/// it, reads four pages more. Its words stand on the rows' text column, quiet; while they are
+/// on their way the list's own foot line says so (pane.blood `pane_foot`).
+fn fgv_more(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics, i: u64, h: f32) {
+    let fill = fgv_fill(s, k, i)
+    let air: f32 = if two_line_rows(m) { 2.0 } else { 0.0 }
+    let box = v.stack("row", .Fill, .Fixed(h))
+    v.pad(insets(ROW_INSET, air, ROW_INSET, air))
+    let _ = pane_hit(mut v, "older", "Load older conversations", fill, fill, s.hover, R_ROW,
+        Act.FeedGroups { act: FeedGroupsAct.Older })
+    let c = v.aligned("c", .Fill, .Fill, PANE_GAP, .Center)
+    v.decorative()
+    v.pad(insets(TEXT_X - ROW_INSET, 0.0, END_X - ROW_INSET, 0.0))
+    line(mut v, "words", "Load older conversations", .Fill, PANE_ROW_LH, font(PT_ROW, ui.FACE_MEDIUM), k.muted)
+    v.end(move c)
+    v.end(move box)
+}

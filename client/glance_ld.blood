@@ -1,0 +1,821 @@
+/// Structured facts in a message's HTML: schema.org JSON-LD (`<script type="application/ld+json">`)
+/// read for a flight, a booking (event, restaurant table or hotel), a parcel, or what an order or
+/// an invoice comes to. Called first by `glance_read` (glance.blood) before the plain-words reader.
+///
+/// Everything here is the sender's markup, taken strictly as data: no link (`TrackAction`,
+/// `trackingUrl`, `target`) is read, kept or followed, nothing is looked up, and every string kept
+/// is short, of a narrow form, cleaned and capped. Rare and right beats often: where a required
+/// piece is missing or out of form, there is no fact.
+///
+/// Bounds: scans at most the first 524288 bytes of `html`, inspects at most 8 `ld+json` script
+/// blocks, caps each block's body at 65536 bytes (a cut block fails to parse), decodes JSON up to
+/// nesting depth 12, and walks each block at most 10 levels deep, 64 entries wide per array or
+/// object, and 4096 values in total. Across blocks in document order, the first of each kind wins.
+namespace crypt
+
+/// Maximum bytes of a message's HTML scanned for JSON-LD script tags.
+const GLD_HTML_MAX: u64 = 524288
+/// Maximum `<script>` tags with an `ld+json` type inspected in one message.
+const GLD_BLOCKS_MAX: u64 = 8
+/// Maximum bytes of one JSON-LD script body passed to the JSON decoder.
+const GLD_BLOCK_MAX: u64 = 65536
+/// Maximum JSON container nesting accepted by `std.json.decode_value_bytes`.
+const GLD_JSON_DEPTH: u64 = 12
+/// Maximum recursion depth when walking a decoded JSON-LD value.
+const GLD_WALK_DEPTH: u64 = 10
+/// Maximum array elements or object members visited at one container node.
+const GLD_WALK_WIDTH: u64 = 64
+/// Maximum JSON values visited in total when walking one JSON-LD block.
+const GLD_WALK_VALUES: u64 = 4096
+/// Maximum entries read from an `@type` array on one JSON-LD object.
+const GLD_TYPES_MAX: u64 = 8
+/// Maximum nested array depth searched by `gld_text_at`.
+const GLD_TEXT_DEPTH: u64 = 4
+/// Largest total amount shown, in cents (`10,000,000.00`).
+const GLD_CENTS_MAX: u64 = 1000000000
+
+// ---- Bytes and HTML script blocks ----
+
+/// `b` with an ASCII capital folded to lower case.
+fn gld_fold(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// `b` with an ASCII lower-case letter raised to a capital.
+fn gld_raise(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32 } else { b }
+}
+
+/// `s` with its ASCII lower-case letters raised to capitals.
+fn gld_upper(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        out.push_byte(gld_raise(s.byte(i)))
+    }
+    out.to_str() ?? ""
+}
+
+/// Whether lower-case ASCII `needle_low` stands in `s` at `at` within `0..limit`, ignoring ASCII case.
+fn gld_at_ci(s: str, at: u64, limit: u64, needle_low: str) -> bool {
+    let cap = std.num.min<u64>(limit, s.len())
+    let m = needle_low.len()
+    if at > cap || m > cap - at { return false }
+    for i in 0..m {
+        if gld_fold(s.byte(at + i)) != needle_low.byte(i) { return false }
+    }
+    true
+}
+
+/// Whether `hay` holds lower-case ASCII `needle_low` anywhere, ignoring ASCII case.
+fn gld_contains_ci(hay: str, needle_low: str) -> bool {
+    let n = hay.len()
+    let m = needle_low.len()
+    if m == 0 { return true }
+    if m > n { return false }
+    let last = n - m
+    let i: u64 = 0
+    while i <= last {
+        if gld_at_ci(hay, i, n, needle_low) { return true }
+        i += 1
+    }
+    false
+}
+
+/// Whether `b` can follow `<script` or `</script` as the end of the tag's name.
+fn gld_tag_end_byte(b: u8) -> bool {
+    gl_space(b) || b == '>' || b == '/'
+}
+
+/// First byte position in `from..limit` where an opening `<script` tag begins; `limit` when none.
+fn gld_find_script_open(html: str, from: u64, limit: u64) -> u64 {
+    let cap = std.num.min<u64>(limit, html.len())
+    let i = from
+    while i < cap {
+        if html.byte(i) == '<' && gld_at_ci(html, i + 1, cap, "script") {
+            if i + 7 < cap && gld_tag_end_byte(html.byte(i + 7)) {
+                return i
+            }
+        }
+        i += 1
+    }
+    cap
+}
+
+/// First byte position in `from..limit` where a closing `</script` tag begins; `limit` when none.
+fn gld_find_script_close(html: str, from: u64, limit: u64) -> u64 {
+    let cap = std.num.min<u64>(limit, html.len())
+    let i = from
+    while i < cap {
+        if html.byte(i) == '<' && gld_at_ci(html, i + 1, cap, "/script") {
+            if i + 8 >= cap || gld_tag_end_byte(html.byte(i + 8)) {
+                return i
+            }
+        }
+        i += 1
+    }
+    cap
+}
+
+/// Value of the first attribute named `name_low` (lower-case ASCII, matched ignoring case) in
+/// `s[lo..hi]`; `.None` when the tag carries no such `name=value` attribute.
+fn gld_attr(s: str, lo: u64, hi: u64, name_low: str) -> Option<str> {
+    let cap = std.num.min<u64>(hi, s.len())
+    let i = lo
+    while i < cap {
+        let b = s.byte(i)
+        if gl_space(b) || b == '<' || b == '/' || b == '>' {
+            i += 1
+            continue
+        }
+        let key_start = i
+        while i < cap && !gl_space(s.byte(i)) && s.byte(i) != '=' && s.byte(i) != '>' && s.byte(i) != '/' {
+            i += 1
+        }
+        let key_end = i
+        let key_len = key_end - key_start
+        let hit = key_len == name_low.len() && gld_at_ci(s, key_start, key_end, name_low)
+        while i < cap && gl_space(s.byte(i)) { i += 1 }
+        if i >= cap || s.byte(i) != '=' { continue }
+        i += 1
+        while i < cap && gl_space(s.byte(i)) { i += 1 }
+        if i < cap && (s.byte(i) == 34 || s.byte(i) == 39) {
+            let quote = s.byte(i)
+            let val_start = i + 1
+            let val_end = val_start
+            while val_end < cap && s.byte(val_end) != quote { val_end += 1 }
+            if hit {
+                if s.is_char_boundary(val_start) && s.is_char_boundary(val_end) {
+                    return .Some(s[val_start..val_end].clone())
+                }
+                return .None
+            }
+            i = if val_end < cap { val_end + 1 } else { cap }
+        } else {
+            let val_start = i
+            while i < cap && !gl_space(s.byte(i)) && s.byte(i) != '>' { i += 1 }
+            if hit {
+                if s.is_char_boundary(val_start) && s.is_char_boundary(i) {
+                    return .Some(s[val_start..i].clone())
+                }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+/// Whether the attributes in `html[lo..hi]` carry a `type` value naming `ld+json`.
+fn gld_is_ld_json(html: str, lo: u64, hi: u64) -> bool {
+    let found = gld_attr(html, lo, hi, "type")
+    if found is .Some(val) {
+        return gld_contains_ci(val, "ld+json")
+    }
+    false
+}
+
+/// `text` trimmed, with one outer `<!--` … `-->` HTML comment wrapper taken off and trimmed again.
+fn gld_strip_comment(text: str) -> str {
+    let t = text.trim().clone()
+    let n = t.len()
+    if n >= 7 && t.starts_with("<!--") && t.ends_with("-->") {
+        let inner = t[4..n - 3].clone()
+        return inner.trim().clone()
+    }
+    t
+}
+
+/// `s` with the six HTML character references a sender escapes a JSON-LD block with decoded once.
+fn gld_decode(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == '&' {
+            if gl_at(s, i, "&quot;") {
+                out.push_byte(34)
+                i += 6
+            } else if gl_at(s, i, "&amp;") {
+                out.push_byte('&')
+                i += 5
+            } else if gl_at(s, i, "&lt;") {
+                out.push_byte('<')
+                i += 4
+            } else if gl_at(s, i, "&gt;") {
+                out.push_byte('>')
+                i += 4
+            } else if gl_at(s, i, "&#39;") {
+                out.push_byte(39)
+                i += 5
+            } else if gl_at(s, i, "&apos;") {
+                out.push_byte(39)
+                i += 6
+            } else {
+                out.push_byte('&')
+                i += 1
+            }
+        } else {
+            out.push_byte(s.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Decodes one JSON-LD script body: strips an outer HTML comment, parses with nesting up to
+/// `GLD_JSON_DEPTH`, and on failure when `'&'` is present decodes the six HTML entities once.
+fn gld_parse_block(raw: str) -> std.json.Value {
+    let text = gld_strip_comment(raw)
+    if text.len() == 0 { return std.json.Value.Null }
+    let bytes: [u8] = text
+    let parsed = std.json.decode_value_bytes(bytes, GLD_JSON_DEPTH) ?? std.json.Value.Null
+    if !(parsed is .Null) { return parsed }
+    if !text.contains("&") { return std.json.Value.Null }
+    let unescaped = gld_decode(text)
+    let ubytes: [u8] = unescaped
+    std.json.decode_value_bytes(ubytes, GLD_JSON_DEPTH) ?? std.json.Value.Null
+}
+
+// ---- JSON value readers ----
+
+/// `kind` without a leading schema.org prefix (`http://schema.org/`, `https://schema.org/`, `schema:`).
+fn gld_strip_schema(kind: str) -> str {
+    let n = kind.len()
+    if kind.starts_with("http://schema.org/") { return kind[18..n].clone() }
+    if kind.starts_with("https://schema.org/") { return kind[19..n].clone() }
+    if kind.starts_with("schema:") { return kind[7..n].clone() }
+    kind.clone()
+}
+
+/// An object's `@type` names (its string, or strings among the first 8 entries of its array),
+/// each with any leading schema.org prefix stripped.
+fn gld_types(obj: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let t = field(obj, "@type")
+    if t is .Str { value } {
+        out.push(gld_strip_schema(value))
+    } else if t is .List { items } {
+        let limit = std.num.min<u64>(items.len(), GLD_TYPES_MAX)
+        for i in 0..limit {
+            if items.get(i) is .Str { value } {
+                out.push(gld_strip_schema(value))
+            }
+        }
+    }
+    out
+}
+
+/// A value's text up to `GLD_TEXT_DEPTH` nested arrays deep: a string, a number as written, or
+/// the first non-empty one in an array (up to `GLD_WALK_WIDTH` items); `""` when there is none.
+fn gld_text_at(v: std.json.Value, depth: u64) -> str {
+    if depth > GLD_TEXT_DEPTH { return "" }
+    match v {
+        .Str { value } => value.clone()
+        .Number { value } => value.text.clone()
+        .List { items } => {
+            let limit = std.num.min<u64>(items.len(), GLD_WALK_WIDTH)
+            for i in 0..limit {
+                let got = gld_text_at(items.get(i), depth + 1)
+                if got.len() > 0 { return got }
+            }
+            ""
+        }
+        _ => ""
+    }
+}
+
+/// A JSON value's text: a string, a number as written, or the first in an array; `""` when none.
+fn gld_text(v: std.json.Value) -> str {
+    gld_text_at(v, 0)
+}
+
+/// A name-like value: its own text, or its `"name"` member's text; `""` when neither is there.
+fn gld_name_value(v: std.json.Value) -> str {
+    let direct = gld_text(v)
+    if direct.len() > 0 { return direct }
+    gld_text(field(v, "name"))
+}
+
+/// A status-like value: its own text, or its `"@id"` or `"name"` member's text; `""` when none.
+fn gld_label(v: std.json.Value) -> str {
+    let direct = gld_text(v)
+    if direct.len() > 0 { return direct }
+    let id = gld_text(field(v, "@id"))
+    if id.len() > 0 { return id }
+    gld_text(field(v, "name"))
+}
+
+/// `raw` trimmed and read as an ISO 8601 wall date or date-time; `.None` when empty or malformed.
+fn gld_wall(raw: str) -> Option<GlanceWall> {
+    let trimmed = raw.trim().clone()
+    if trimmed.len() == 0 { return .None }
+    gl_wall(trimmed)
+}
+
+// ---- Flights ----
+
+/// An airport's three-letter IATA code in capitals; `""` when absent or not three ASCII letters.
+fn gld_airport(v: std.json.Value) -> str {
+    if v is .Null { return "" }
+    let iata = field(v, "iataCode")
+    let raw = if iata is .Null { gld_text(v) } else { gld_text(iata) }
+    let trimmed = raw.trim().clone()
+    let n = trimmed.len()
+    if n != 3 { return "" }
+    for i in 0..n {
+        if !gl_alpha(trimmed.byte(i)) { return "" }
+    }
+    gld_upper(trimmed)
+}
+
+/// A flight's booking reference: 5 to 12 ASCII letters and digits, raised to capitals; `""` else.
+fn gld_flight_ref(s: str) -> str {
+    let trimmed = s.trim().clone()
+    let n = trimmed.len()
+    if n < 5 || n > 12 { return "" }
+    for i in 0..n {
+        if !gl_alnum(trimmed.byte(i)) { return "" }
+    }
+    gld_upper(trimmed)
+}
+
+/// A `FlightReservation` object read into a `GlanceFlight`; `.None` without a valid airline IATA
+/// code and 1 to 4 digit flight number.
+fn gld_flight(obj: std.json.Value) -> Option<GlanceFlight> {
+    let reservation = field(obj, "reservationFor")
+    if !(reservation is .Object { .. }) { return .None }
+    let airline_val = field(reservation, "airline")
+    let iata_raw = gld_text(field(airline_val, "iataCode"))
+    let iata_trim = iata_raw.trim().clone()
+    if iata_trim.len() != 2 { return .None }
+    let iata = gld_upper(iata_trim)
+    if !(gl_upper(iata.byte(0)) || gl_digit(iata.byte(0))) { return .None }
+    if !(gl_upper(iata.byte(1)) || gl_digit(iata.byte(1))) { return .None }
+    let written_raw = gld_text(field(reservation, "flightNumber"))
+    let written_trim = written_raw.trim().clone()
+    if written_trim.len() == 0 { return .None }
+    let written = gld_upper(written_trim)
+    let wlen = written.len()
+    let rest = if written.starts_with(iata) { written[2..wlen].clone() } else { written.clone() }
+    let digits = rest.trim().clone()
+    let dlen = digits.len()
+    if dlen < 1 || dlen > 4 { return .None }
+    for i in 0..dlen {
+        if !gl_digit(digits.byte(i)) { return .None }
+    }
+    let number = std.text.with_capacity(iata.len() + dlen + 1)
+    number.push(iata)
+    number.push(" ")
+    number.push(digits)
+    let airline = gl_clean(gld_text(field(airline_val, "name")), 40)
+    let from = gld_airport(field(reservation, "departureAirport"))
+    let to = gld_airport(field(reservation, "arrivalAirport"))
+    let departs = gld_wall(gld_text(field(reservation, "departureTime")))
+    let arrives = gld_wall(gld_text(field(reservation, "arrivalTime")))
+    let confirmation = gld_flight_ref(gld_text(field(obj, "reservationNumber")))
+    .Some(GlanceFlight { number, airline, from, to, departs, arrives, confirmation })
+}
+
+// ---- Bookings ----
+
+/// A booking's reference: 4 to 20 ASCII letters, digits and `'-'`, raised to capitals; `""` else.
+fn gld_booking_ref(s: str) -> str {
+    let trimmed = s.trim().clone()
+    let n = trimmed.len()
+    if n < 4 || n > 20 { return "" }
+    for i in 0..n {
+        let b = trimmed.byte(i)
+        if !gl_alnum(b) && b != '-' { return "" }
+    }
+    gld_upper(trimmed)
+}
+
+/// The text of `k` on `obj`, else on `reservation`; `""` when neither holds it.
+fn gld_pick1(obj: std.json.Value, reservation: std.json.Value, k: str) -> str {
+    let a = gld_text(field(obj, k))
+    if a.len() > 0 { return a }
+    gld_text(field(reservation, k))
+}
+
+/// The first non-empty text of `k1` or `k2` on `obj`, else of `k1` or `k2` on `reservation`.
+fn gld_pick2(obj: std.json.Value, reservation: std.json.Value, k1: str, k2: str) -> str {
+    let a1 = gld_text(field(obj, k1))
+    if a1.len() > 0 { return a1 }
+    let a2 = gld_text(field(obj, k2))
+    if a2.len() > 0 { return a2 }
+    let b1 = gld_text(field(reservation, k1))
+    if b1.len() > 0 { return b1 }
+    gld_text(field(reservation, k2))
+}
+
+/// A postal address written as a string, or an object's `streetAddress` and `addressLocality`.
+fn gld_address_place(address: std.json.Value) -> str {
+    if address is .Object { .. } {
+        let street = gld_text(field(address, "streetAddress"))
+        let city = gld_text(field(address, "addressLocality"))
+        if street.len() > 0 && city.len() > 0 {
+            let joined = std.text.with_capacity(street.len() + city.len() + 2)
+            joined.push(street)
+            joined.push(", ")
+            joined.push(city)
+            return gl_clean(joined, 80)
+        }
+        if street.len() > 0 { return gl_clean(street, 80) }
+        if city.len() > 0 { return gl_clean(city, 80) }
+        return ""
+    }
+    let raw = gld_text(address)
+    if raw.len() == 0 { return "" }
+    gl_clean(raw, 80)
+}
+
+/// A place as written: its own text, an object's `name`, or its `address` (`streetAddress`, `addressLocality`).
+fn gld_place_value(v: std.json.Value) -> str {
+    if v is .Null { return "" }
+    let direct = gld_text(v)
+    if direct.len() > 0 { return gl_clean(direct, 80) }
+    if !(v is .Object { .. }) { return "" }
+    let name_field = field(v, "name")
+    if !(name_field is .Null) {
+        let name = gld_text(name_field)
+        if name.len() > 0 { return gl_clean(name, 80) }
+        if name_field is .Str { .. } { return "" }
+    }
+    let addr = field(v, "address")
+    if addr is .Null { gld_address_place(v) } else { gld_address_place(addr) }
+}
+
+/// An event, restaurant table or hotel reservation read into a `GlanceBooking`; `.None` when
+/// neither a name nor a start time can be read.
+fn gld_booking(obj: std.json.Value, kind: GlanceBookingKind) -> Option<GlanceBooking> {
+    let reservation = field(obj, "reservationFor")
+    if !(reservation is .Object { .. }) { reservation = std.json.Value.Null }
+    let name = gl_clean(gld_name_value(field(reservation, "name")), 80)
+    let place = match kind {
+        .Event => gld_place_value(field(reservation, "location"))
+        .Restaurant | .Hotel => gld_place_value(field(reservation, "address"))
+    }
+    let start_raw = match kind {
+        .Event => gld_pick1(obj, reservation, "startDate")
+        .Restaurant => gld_pick1(obj, reservation, "startTime")
+        .Hotel => gld_pick2(obj, reservation, "checkinTime", "checkinDate")
+    }
+    let end_raw = match kind {
+        .Event => gld_pick1(obj, reservation, "endDate")
+        .Restaurant => ""
+        .Hotel => gld_pick2(obj, reservation, "checkoutTime", "checkoutDate")
+    }
+    let starts = gld_wall(start_raw)
+    let ends = gld_wall(end_raw)
+    if name.len() == 0 && (starts is .None) { return .None }
+    let confirmation = gld_booking_ref(gld_text(field(obj, "reservationNumber")))
+    .Some(GlanceBooking { kind, name, starts, ends, place, confirmation })
+}
+
+// ---- Parcels ----
+
+/// A parcel's tracking number: 8 to 34 ASCII letters and digits (at least 6 digits), in capitals; `""` else.
+fn gld_tracking_token(s: str) -> str {
+    let trimmed = s.trim().clone()
+    let n = trimmed.len()
+    if n < 8 || n > 34 { return "" }
+    let digits: u64 = 0
+    for i in 0..n {
+        let b = trimmed.byte(i)
+        if gl_digit(b) {
+            digits += 1
+        } else if !gl_alpha(b) {
+            return ""
+        }
+    }
+    if digits < 6 { return "" }
+    gld_upper(trimmed)
+}
+
+/// Where a parcel is, from a schema.org `deliveryStatus` value; `GlanceStage.Unknown` when none matches.
+fn gld_stage_of_status(status: str) -> GlanceStage {
+    if status.len() == 0 { return GlanceStage.Unknown }
+    let low = gl_low(status)
+    if low.contains("orderdelivered") { return GlanceStage.Delivered }
+    if low.contains("orderintransit") { return GlanceStage.Shipped }
+    if low.contains("outfordelivery") { return GlanceStage.OutForDelivery }
+    if low.contains("orderproblem") || low.contains("orderreturned") || low.contains("ordercancelled") {
+        return GlanceStage.Problem
+    }
+    if low.contains("orderprocessing") { return GlanceStage.Preparing }
+    GlanceStage.Unknown
+}
+
+/// A `ParcelDelivery` read directly into a `GlancePackage` (ignoring any `trackingUrl`); `.None`
+/// unless at least one of stage, carrier, tracking number or expected arrival says something.
+fn gld_parcel(obj: std.json.Value) -> Option<GlancePackage> {
+    let number = gld_tracking_token(gld_text(field(obj, "trackingNumber")))
+    let carrier_field = field(obj, "carrier")
+    let named = if carrier_field is .Null {
+        gld_name_value(field(obj, "provider"))
+    } else {
+        gld_name_value(carrier_field)
+    }
+    let carrier = gl_clean(named, 40)
+    let stage = gld_stage_of_status(gld_label(field(obj, "deliveryStatus")))
+    let arrives = gld_wall(gld_text(field(obj, "expectedArrivalUntil")))
+    if stage == GlanceStage.Unknown && carrier.len() == 0 && number.len() == 0 && (arrives is .None) {
+        return .None
+    }
+    .Some(GlancePackage { stage, carrier, number, arrives })
+}
+
+// ---- Money, orders and invoices ----
+
+/// An order or invoice number from markup: 3 to 24 ASCII letters, digits and `'-'`, with any
+/// leading `'#'` stripped; `""` otherwise.
+fn gld_reference_number(s: str) -> str {
+    let trimmed = s.trim().clone()
+    let n = trimmed.len()
+    let at: u64 = 0
+    while at < n && trimmed.byte(at) == '#' { at += 1 }
+    let len = n - at
+    if len < 3 || len > 24 { return "" }
+    for i in at..n {
+        let b = trimmed.byte(i)
+        if !gl_alnum(b) && b != '-' { return "" }
+    }
+    trimmed[at..n].clone()
+}
+
+/// Parses `raw` as total cents (`1..=GLD_CENTS_MAX`) without floating point; `0` when `raw` is not
+/// 1..=9 digits (or digits grouped by `','` in threes) with an optional `'.'` and 1..=2 fraction
+/// digits (extra fraction digits accepted only when all `'0'`), or lies outside `0.01..=10,000,000.00`.
+fn gld_parse_cents(raw: str) -> u64 {
+    let v = raw.trim().clone()
+    let n = v.len()
+    if n == 0 { return 0 }
+    let dot = n
+    let has_comma = false
+    for i in 0..n {
+        let b = v.byte(i)
+        if b == '.' {
+            if dot < n { return 0 }
+            dot = i
+        } else if b == ',' {
+            if dot < n { return 0 }
+            has_comma = true
+        } else if !gl_digit(b) {
+            return 0
+        }
+    }
+    if dot == 0 { return 0 }
+    let whole: u64 = 0
+    let digits: u64 = 0
+    if has_comma {
+        let group: u64 = 0
+        let first = true
+        for i in 0..dot {
+            let b = v.byte(i)
+            if b == ',' {
+                if first {
+                    if group < 1 || group > 3 { return 0 }
+                    first = false
+                } else if group != 3 {
+                    return 0
+                }
+                group = 0
+            } else {
+                if digits >= 9 { return 0 }
+                let d: u8 = b - '0'
+                whole = whole * 10 + d.to_u64()
+                digits += 1
+                group += 1
+            }
+        }
+        if first || group != 3 { return 0 }
+    } else {
+        if dot > 9 { return 0 }
+        for i in 0..dot {
+            let d: u8 = v.byte(i) - '0'
+            whole = whole * 10 + d.to_u64()
+        }
+        digits = dot
+    }
+    if digits == 0 || digits > 9 { return 0 }
+    let cents: u64 = 0
+    if dot < n {
+        let frac_start = dot + 1
+        let frac_len = n - frac_start
+        if frac_len == 0 { return 0 }
+        let d1: u8 = v.byte(frac_start) - '0'
+        if frac_len == 1 {
+            cents = d1.to_u64() * 10
+        } else {
+            let d2: u8 = v.byte(frac_start + 1) - '0'
+            cents = d1.to_u64() * 10 + d2.to_u64()
+            let tail = frac_start + 2
+            for k in tail..n {
+                if v.byte(k) != '0' { return 0 }
+            }
+        }
+    }
+    let total = whole * 100 + cents
+    if total == 0 || total > GLD_CENTS_MAX { return 0 }
+    total
+}
+
+/// Appends `whole` in decimal with `','` every three digits to `out`.
+fn gld_push_whole(mut out: std.bytes.Bytes, whole: u64) {
+    if whole == 0 {
+        out.push_byte('0')
+        return
+    }
+    let digits: Vec<u8> = []
+    let x = whole
+    while x > 0 {
+        let d: u8 = (x % 10).to_u8()
+        digits.push('0' + d)
+        x /= 10
+    }
+    let k = digits.len()
+    while k > 0 {
+        k -= 1
+        out.push_byte(digits[k])
+        if k > 0 && k % 3 == 0 {
+            out.push_byte(',')
+        }
+    }
+}
+
+/// Formats `value` and three-letter ISO `currency` without floating point (`"$1,204.00"`,
+/// `"€12.50"`, `"£0.99"`, `"¥1,204"`, `"42.18 CHF"`); `""` when either is out of form or range.
+pub fn gld_money(value: str, currency: str) -> str {
+    let cur_trim = currency.trim().clone()
+    let clen = cur_trim.len()
+    if clen != 3 { return "" }
+    for i in 0..clen {
+        if !gl_alpha(cur_trim.byte(i)) { return "" }
+    }
+    let total = gld_parse_cents(value)
+    if total == 0 { return "" }
+    let code = gld_upper(cur_trim)
+    let whole: u64 = total / 100
+    let cents: u64 = total % 100
+    let num_buf = std.bytes.Bytes.with_capacity(20)
+    if code == "JPY" {
+        let yen: u64 = if cents >= 50 { whole + 1 } else { whole }
+        if yen == 0 { return "" }
+        gld_push_whole(mut num_buf, yen)
+    } else {
+        gld_push_whole(mut num_buf, whole)
+        let c1: u8 = (cents / 10).to_u8()
+        let c2: u8 = (cents % 10).to_u8()
+        num_buf.push_byte('.')
+        num_buf.push_byte('0' + c1)
+        num_buf.push_byte('0' + c2)
+    }
+    let num = num_buf.to_str() ?? ""
+    if num.len() == 0 { return "" }
+    let out = std.text.with_capacity(num.len() + 4)
+    if code == "USD" {
+        out.push("$")
+        out.push(num)
+    } else if code == "EUR" {
+        out.push("€")
+        out.push(num)
+    } else if code == "GBP" {
+        out.push("£")
+        out.push(num)
+    } else if code == "JPY" {
+        out.push("¥")
+        out.push(num)
+    } else {
+        out.push(num)
+        out.push(" ")
+        out.push(code)
+    }
+    out
+}
+
+/// An amount written in markup: a `PriceSpecification`-like object (`price`/`value` and
+/// `priceCurrency`/`currency`), or a number/string paired with `fallback_currency`.
+fn gld_amount(v: std.json.Value, fallback_currency: str) -> str {
+    if v is .Object { .. } {
+        let price_field = field(v, "price")
+        let number = if price_field is .Null { gld_text(field(v, "value")) } else { gld_text(price_field) }
+        let cur_field = field(v, "priceCurrency")
+        let currency = if cur_field is .Null { gld_text(field(v, "currency")) } else { gld_text(cur_field) }
+        return gld_money(number, currency)
+    }
+    let number = gld_text(v)
+    if number.len() == 0 { return "" }
+    gld_money(number, fallback_currency)
+}
+
+/// An `Order` read into a receipt `GlanceTotal`; `.None` without a valid amount.
+fn gld_order(obj: std.json.Value) -> Option<GlanceTotal> {
+    let currency = gld_text(field(obj, "priceCurrency"))
+    let amount = gld_amount(field(obj, "price"), currency)
+    if amount.len() == 0 { amount = gld_amount(field(obj, "totalPrice"), currency) }
+    if amount.len() == 0 { return .None }
+    let reference = gld_reference_number(gld_text(field(obj, "orderNumber")))
+    .Some(GlanceTotal { kind: GlanceTotalKind.Receipt, amount, due: .None, reference })
+}
+
+/// An `Invoice` read into a `GlanceTotal` (a receipt when `paymentStatus` says `PaymentComplete`,
+/// an invoice otherwise); `.None` without a valid `totalPaymentDue` or `minimumPaymentDue`.
+fn gld_invoice(obj: std.json.Value) -> Option<GlanceTotal> {
+    let due_raw = gld_text(field(obj, "paymentDueDate"))
+    if due_raw.len() == 0 { due_raw = gld_text(field(obj, "paymentDue")) }
+    let due = gld_wall(due_raw)
+    let reference = gld_reference_number(gld_text(field(obj, "confirmationNumber")))
+    let amount = gld_amount(field(obj, "totalPaymentDue"), "")
+    if amount.len() == 0 { amount = gld_amount(field(obj, "minimumPaymentDue"), "") }
+    if amount.len() == 0 { return .None }
+    let status = gld_label(field(obj, "paymentStatus"))
+    let paid = gld_contains_ci(status, "paymentcomplete")
+    let kind = if paid { GlanceTotalKind.Receipt } else { GlanceTotalKind.Invoice }
+    .Some(GlanceTotal { kind, amount, due, reference })
+}
+
+// ---- Walk and entry point ----
+
+/// Inspects one JSON-LD object's `@type` entries, keeping the first valid fact of each kind.
+fn gld_object(obj: std.json.Value, mut ld: GlanceLd) {
+    for kind in gld_types(obj) {
+        if std.text.eq_ignore_ascii_case(kind, "FlightReservation") {
+            if ld.flight is .None { ld.flight = gld_flight(obj) }
+        } else if std.text.eq_ignore_ascii_case(kind, "EventReservation") {
+            if ld.booking is .None { ld.booking = gld_booking(obj, GlanceBookingKind.Event) }
+        } else if std.text.eq_ignore_ascii_case(kind, "FoodEstablishmentReservation") {
+            if ld.booking is .None { ld.booking = gld_booking(obj, GlanceBookingKind.Restaurant) }
+        } else if std.text.eq_ignore_ascii_case(kind, "LodgingReservation") {
+            if ld.booking is .None { ld.booking = gld_booking(obj, GlanceBookingKind.Hotel) }
+        } else if std.text.eq_ignore_ascii_case(kind, "ParcelDelivery") {
+            if ld.package is .None { ld.package = gld_parcel(obj) }
+        } else if std.text.eq_ignore_ascii_case(kind, "Order") {
+            if ld.total is .None { ld.total = gld_order(obj) }
+        } else if std.text.eq_ignore_ascii_case(kind, "Invoice") {
+            if ld.total is .None { ld.total = gld_invoice(obj) }
+        }
+    }
+}
+
+/// Walks `v` up to `GLD_WALK_DEPTH` levels deep, `GLD_WALK_WIDTH` entries wide, and `budget`
+/// values in total, keeping the first valid fact of each kind in `ld`.
+fn gld_walk(v: std.json.Value, depth: u64, mut budget: u64, mut ld: GlanceLd) {
+    if depth > GLD_WALK_DEPTH || budget == 0 { return }
+    budget -= 1
+    if v is .Object { .. } {
+        gld_object(v, mut ld)
+    }
+    if v is .List { items } {
+        let limit = std.num.min<u64>(items.len(), GLD_WALK_WIDTH)
+        for i in 0..limit {
+            if budget == 0 { return }
+            gld_walk(items.get(i), depth + 1, mut budget, mut ld)
+        }
+    } else if v is .Object { keys, values } {
+        let count = std.num.min<u64>(keys.len(), values.len())
+        let limit = std.num.min<u64>(count, GLD_WALK_WIDTH)
+        for i in 0..limit {
+            if budget == 0 { return }
+            gld_walk(values.get(i), depth + 1, mut budget, mut ld)
+        }
+    }
+}
+
+/// Reads the schema.org JSON-LD blocks of `html` and returns the first valid flight, booking,
+/// parcel and total found across them in document order.
+pub fn gld_read(html: str) -> GlanceLd {
+    let ld = GlanceLd {}
+    let n = gl_bound(html, GLD_HTML_MAX)
+    let from: u64 = 0
+    let blocks: u64 = 0
+    while from < n && blocks < GLD_BLOCKS_MAX {
+        let at = gld_find_script_open(html, from, n)
+        if at >= n { break }
+        let tag_end = at + 7
+        while tag_end < n && html.byte(tag_end) != '>' { tag_end += 1 }
+        if tag_end >= n { break }
+        from = tag_end + 1
+        if !gld_is_ld_json(html, at + 7, tag_end) { continue }
+        let close = gld_find_script_close(html, tag_end + 1, n)
+        if close >= n { break }
+        from = close + 8
+        blocks += 1
+        let body_start = tag_end + 1
+        if close > body_start {
+            let body_end = if close - body_start > GLD_BLOCK_MAX {
+                gl_bound(html, body_start + GLD_BLOCK_MAX)
+            } else {
+                close
+            }
+            if body_end > body_start {
+                let raw = html[body_start..body_end].clone()
+                let block = gld_parse_block(raw)
+                if !(block is .Null) {
+                    let budget: u64 = GLD_WALK_VALUES
+                    gld_walk(block, 0, mut budget, mut ld)
+                }
+            }
+        }
+    }
+    ld
+}

@@ -1,0 +1,505 @@
+/// A time as a person says it ("tomorrow 9", "in 3 days", "monday", "dec 3 14:00"), read
+/// against the local calendar: what a rule's reminder is set by.
+///
+/// Slash dates (`a/b` and `a/b/y`) are always read month-first (`month/day[/year]`), since this
+/// store carries no region format table.
+namespace post
+
+priv const ORG_WH_MONTHS: [str; 12] = [
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+]
+
+priv const ORG_WH_DAYS: [str; 7] = [
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+    "sunday",
+]
+
+@derive(Copy)
+priv struct org_WhCivil {
+    year: i64
+    month: i64
+    mday: i64
+}
+
+@derive(Copy)
+priv struct org_WhHm {
+    h: i64
+    m: i64
+}
+
+priv fn org_wh_div_euclid(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b
+    let r: i64 = a % b
+    if r < 0 { q - 1 } else { q }
+}
+
+priv fn org_wh_rem_euclid(a: i64, b: i64) -> i64 {
+    let r: i64 = a % b
+    if r < 0 { r + b } else { r }
+}
+
+/// Howard Hinnant's `days_from_civil`: days since 1970-01-01.
+priv fn org_wh_days_from_civil(year: i64, month: i64, mday: i64) -> i64 {
+    let y: i64 = if month <= 2 { year - 1 } else { year }
+    let era: i64 = org_wh_div_euclid(y, 400)
+    let yoe: i64 = y - era * 400
+    let mp: i64 = if month > 2 { month - 3 } else { month + 9 }
+    let doy: i64 = (153 * mp + 2) / 5 + mday - 1
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// Howard Hinnant's `civil_from_days`: proleptic Gregorian date from days since 1970-01-01.
+priv fn org_wh_civil_from_days(days: i64) -> org_WhCivil {
+    let z: i64 = days + 719468
+    let era: i64 = org_wh_div_euclid(z, 146097)
+    let doe: i64 = z - era * 146097
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y: i64 = yoe + era * 400
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let mday: i64 = doy - (153 * mp + 2) / 5 + 1
+    let month: i64 = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year: i64 = if month <= 2 { y + 1 } else { y }
+    org_WhCivil { year, month, mday }
+}
+
+priv fn org_wh_push_pad(mut out: std.bytes.Bytes, val: i64, width: u64) {
+    let n: u64 = if val < 0 { 0 } else { val.to_u64() }
+    let digits: u64 = std.text.decimal_len(n)
+    let pad: u64 = if digits < width { width - digits } else { 0 }
+    for _ in 0..pad { out.push_byte('0') }
+    out.push_u64(n)
+}
+
+priv fn org_wh_local_stamp(year: i64, month: i64, mday: i64, hour: i64, minute: i64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24)
+    if year < 0 { out.push_byte('-') }
+    let abs_y: i64 = if year < 0 { 0 - year } else { year }
+    org_wh_push_pad(mut out, abs_y, 4)
+    out.push_byte('-')
+    org_wh_push_pad(mut out, month, 2)
+    out.push_byte('-')
+    org_wh_push_pad(mut out, mday, 2)
+    out.push_byte(' ')
+    org_wh_push_pad(mut out, hour, 2)
+    out.push_byte(':')
+    org_wh_push_pad(mut out, minute, 2)
+    out.push_str(":00")
+    out.to_str() ?? "1970-01-01 00:00:00"
+}
+
+/// The local calendar at `now_ms`, by the system's own zone rules (SQLite's `localtime`).
+pub fn org_clock(mut db: sqlite.Db, now_ms: u64) -> org_Clock needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let now: i64 = now_ms.to_i64()
+    let sec: i64 = org_wh_div_euclid(now, 1000)
+    let st = db.prepare("SELECT CAST(strftime('%Y', ?1, 'unixepoch', 'localtime') AS INTEGER), CAST(strftime('%m', ?1, 'unixepoch', 'localtime') AS INTEGER), CAST(strftime('%d', ?1, 'unixepoch', 'localtime') AS INTEGER), CAST(strftime('%H', ?1, 'unixepoch', 'localtime') AS INTEGER), CAST(strftime('%M', ?1, 'unixepoch', 'localtime') AS INTEGER), CAST(strftime('%w', ?1, 'unixepoch', 'localtime') AS INTEGER)")?
+    defer { let _ = try st.close() }
+    st.bind_int(1, sec)?
+    let _ = st.step()?
+    let year: i64 = st.int(0)?
+    let month: i64 = st.int(1)?
+    let mday: i64 = st.int(2)?
+    let hour: i64 = st.int(3)?
+    let minute: i64 = st.int(4)?
+    let w: i64 = st.int(5)?
+    org_Clock {
+        now_ms: now,
+        day: org_wh_days_from_civil(year, month, mday),
+        year,
+        month,
+        mday,
+        weekday: (w + 6) % 7,
+        hour,
+        minute,
+    }
+}
+
+/// The instant (UTC ms) of a local day (days since 1970-01-01) at `hour`:`minute`, by the
+/// system's own zone rules.
+pub fn org_instant(mut db: sqlite.Db, day: i64, hour: i64, minute: i64) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let c: org_WhCivil = org_wh_civil_from_days(day)
+    let stamp: str = org_wh_local_stamp(c.year, c.month, c.mday, hour, minute)
+    match find_int(mut db, "SELECT CAST(strftime('%s', ?1, 'utc') AS INTEGER) * 1000", [.Text(stamp)])? {
+        .Some(ms) => ms,
+        .None => day * ORG_DAY_MS + hour * 3600000 + minute * ORG_MINUTE_MS,
+    }
+}
+
+priv fn org_wh_is_filler(w: str) -> bool {
+    w == "at" || w == "on" || w == "next" || w == "this" || w == "in" || w == "the" || w == "and" || w == "from" || w == "now"
+}
+
+priv fn org_wh_words(joined: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < joined.len() {
+        let b: u8 = joined.byte(i)
+        let sep_len: u64 = if b < 128 {
+            if b == ',' || b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12 { 1 } else { 0 }
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(joined, i)
+            if std.text.is_whitespace(d.c) { d.len } else { 0 }
+        }
+        if sep_len > 0 {
+            if i > start {
+                let w: str = joined[start..i]
+                if !org_wh_is_filler(w) { out.push(w.clone()) }
+            }
+            i += sep_len
+            start = i
+        } else if b < 128 {
+            i += 1
+        } else {
+            i += std.text.decode_char(joined, i).len
+        }
+    }
+    if joined.len() > start {
+        let w: str = joined[start..joined.len()]
+        if !org_wh_is_filler(w) { out.push(w.clone()) }
+    }
+    out
+}
+
+priv fn org_wh_parse_uint(s: str) -> Option<i64> {
+    if s.len() == 0 || s.len() > 9 { return .None }
+    let body: str = if s.byte(0) == '+' { s[1..s.len()] } else { s }
+    if body.len() == 0 { return .None }
+    for i in 0..body.len() {
+        if !std.text.is_ascii_digit(body.byte(i)) { return .None }
+    }
+    try {
+        .Some(std.num.parse_i64(body)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn org_wh_clock_time(w: str) -> Option<org_WhHm> {
+    let has_half: bool = false
+    let is_pm: bool = false
+    let body: str = if w.ends_with("am") {
+        has_half = true
+        is_pm = false
+        w[0..w.len() - 2]
+    } else if w.ends_with("pm") {
+        has_half = true
+        is_pm = true
+        w[0..w.len() - 2]
+    } else {
+        w
+    }
+    let sep: u64 = body.len()
+    for i in 0..body.len() {
+        let b: u8 = body.byte(i)
+        if b == ':' || b == '.' {
+            sep = i
+            break
+        }
+    }
+    let h: i64 = 0
+    let m: i64 = 0
+    if sep < body.len() {
+        h = match org_wh_parse_uint(body[0..sep]) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        m = match org_wh_parse_uint(body[sep + 1..body.len()]) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+    } else if has_half {
+        h = match org_wh_parse_uint(body) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+    } else {
+        return .None
+    }
+    if m > 59 { return .None }
+    if has_half {
+        if h < 1 || h > 12 { return .None }
+        let h24: i64 = (h % 12) + if is_pm { 12 } else { 0 }
+        return .Some(org_WhHm { h: h24, m })
+    }
+    if h <= 23 {
+        return .Some(org_WhHm { h, m })
+    }
+    .None
+}
+
+priv fn org_wh_spelt_halves(w: str) -> Option<i64> {
+    if w == "a" || w == "an" || w == "one" { return .Some(2) }
+    if w == "half" { return .Some(1) }
+    if w == "two" { return .Some(4) }
+    if w == "three" { return .Some(6) }
+    .None
+}
+
+priv fn org_wh_weekday(w: str) -> Option<i64> {
+    if w.len() < 3 { return .None }
+    for idx in 0..ORG_WH_DAYS.len() {
+        if ORG_WH_DAYS[idx].starts_with(w) { return .Some(idx.to_i64()) }
+    }
+    .None
+}
+
+priv fn org_wh_month(w: str) -> Option<i64> {
+    if w.len() < 3 { return .None }
+    for idx in 0..ORG_WH_MONTHS.len() {
+        if ORG_WH_MONTHS[idx].starts_with(w) { return .Some(idx.to_i64() + 1) }
+    }
+    .None
+}
+
+priv fn org_wh_strip_ordinal(w: str) -> str {
+    if w.ends_with("st") || w.ends_with("nd") || w.ends_with("rd") || w.ends_with("th") {
+        return w[0..w.len() - 2].clone()
+    }
+    w.clone()
+}
+
+/// The words read as a time (Crypt's `LocalClock::parse_when`, before its last step): None
+/// for words it doesn't read. Pure.
+pub fn org_when_read(text: str, clock: org_Clock) -> Option<org_Wall> {
+    let low: str = lower(text.trim())
+    if low.len() == 0 { return .None }
+    let joined: str = low.replace(" am", "am").replace(" pm", "pm").replace(" a.m.", "am").replace(" p.m.", "pm")
+    let words: Vec<str> = org_wh_words(joined)
+    if words.len() == 0 { return .None }
+    let today: i64 = clock.day
+    let day: Option<i64> = .None
+    let time: Option<org_WhHm> = .None
+    let month: Option<i64> = .None
+    let mday: Option<i64> = .None
+    let year: Option<i64> = .None
+    let numbers: Vec<i64> = []
+    let later_ms: i64 = 0
+    let i: u64 = 0
+    while i < words.len() {
+        let w: str = words[i].clone()
+        let digits: u64 = 0
+        while digits < w.len() && std.text.is_ascii_digit(w.byte(digits)) {
+            digits += 1
+        }
+        let spelt: Option<i64> = org_wh_spelt_halves(w)
+        let halves: Option<i64> = .None
+        let unit: str = ""
+        let has_unit: bool = false
+        let used: u64 = 0
+        if digits > 0 && digits < w.len() {
+            if org_wh_parse_uint(w[0..digits]) is .Some(n) {
+                halves = .Some(n * 2)
+            }
+            unit = w[digits..w.len()].clone()
+            has_unit = true
+            used = 1
+        } else if digits > 0 || !(spelt is .None) {
+            let article: u64 = if w == "half" && i + 1 < words.len() && (words[i + 1] == "a" || words[i + 1] == "an") { 1 } else { 0 }
+            halves = match spelt {
+                .Some(h) => .Some(h),
+                .None => match org_wh_parse_uint(w) {
+                    .Some(n) => .Some(n * 2),
+                    .None => .None,
+                },
+            }
+            if i + 1 + article < words.len() {
+                unit = words[i + 1 + article].clone()
+                has_unit = true
+            }
+            used = 2 + article
+        }
+        if halves is .Some(h2) && has_unit && h2 > 0 && h2 <= 20000 {
+            let whole: i64 = h2 / 2
+            let read: bool = if unit == "m" || unit == "min" || unit == "mins" || unit == "minute" || unit == "minutes" {
+                later_ms += h2 * 30000
+                true
+            } else if unit == "h" || unit == "hr" || unit == "hrs" || unit == "hour" || unit == "hours" {
+                later_ms += h2 * 1800000
+                true
+            } else if (unit == "d" || unit == "day" || unit == "days") && whole >= 1 {
+                day = .Some(today + whole)
+                true
+            } else if (unit == "w" || unit == "wk" || unit == "wks" || unit == "week" || unit == "weeks") && whole >= 1 {
+                day = .Some(today + 7 * whole)
+                true
+            } else if (unit == "mo" || unit == "month" || unit == "months") && whole >= 1 {
+                let months: i64 = clock.month - 1 + whole
+                let y: i64 = clock.year + org_wh_div_euclid(months, 12)
+                let m: i64 = org_wh_rem_euclid(months, 12) + 1
+                let next_y: i64 = if m == 12 { y + 1 } else { y }
+                let next_m: i64 = (m % 12) + 1
+                let last: i64 = org_wh_days_from_civil(next_y, next_m, 1) - org_wh_days_from_civil(y, m, 1)
+                day = .Some(org_wh_days_from_civil(y, m, std.num.min<i64>(clock.mday, last)))
+                true
+            } else if (unit == "y" || unit == "yr" || unit == "year" || unit == "years") && whole >= 1 && whole <= 10 {
+                day = .Some(org_wh_days_from_civil(clock.year + whole, clock.month, std.num.min<i64>(clock.mday, 28)))
+                true
+            } else {
+                false
+            }
+            if read {
+                i += used
+                continue
+            }
+        }
+        i += 1
+        if w == "today" {
+            day = .Some(today)
+        } else if w == "tonight" {
+            day = .Some(today)
+            if time is .None { time = .Some(org_WhHm { h: 18, m: 0 }) }
+        } else if w == "later" {
+            later_ms += 3 * 3600000
+        } else if w == "week" {
+            day = .Some(today + 7 - clock.weekday)
+        } else if w == "weekend" {
+            let ahead: i64 = org_wh_rem_euclid(5 - clock.weekday, 7)
+            day = .Some(today + if ahead == 0 { 7 } else { ahead })
+        } else if w == "midnight" {
+            time = .Some(org_WhHm { h: 0, m: 0 })
+        } else if w == "tomorrow" || w == "tmrw" || w == "tmr" {
+            day = .Some(today + 1)
+        } else if w == "noon" || w == "midday" {
+            time = .Some(org_WhHm { h: 12, m: 0 })
+        } else if w == "morning" {
+            if time is .None { time = .Some(org_WhHm { h: 8, m: 0 }) }
+        } else if w == "afternoon" {
+            if time is .None { time = .Some(org_WhHm { h: 13, m: 0 }) }
+        } else if w == "evening" {
+            if time is .None { time = .Some(org_WhHm { h: 18, m: 0 }) }
+        } else if org_wh_weekday(w) is .Some(wd) {
+            let ahead: i64 = org_wh_rem_euclid(wd - clock.weekday, 7)
+            day = .Some(today + if ahead == 0 { 7 } else { ahead })
+        } else if org_wh_month(w) is .Some(mo) {
+            month = .Some(mo)
+        } else if org_wh_clock_time(w) is .Some(hm) {
+            time = .Some(hm)
+        } else if w.len() == 10 && w.byte(4) == '-' {
+            let parts: Vec<str> = w.split("-")
+            if parts.len() != 3 { return .None }
+            let py: i64 = match org_wh_parse_uint(parts[0]) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let pm: i64 = match org_wh_parse_uint(parts[1]) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let pd: i64 = match org_wh_parse_uint(parts[2]) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            year = .Some(py)
+            month = .Some(pm)
+            mday = .Some(pd)
+        } else if w.contains("/") {
+            let parts: Vec<str> = w.split("/")
+            let nums: Vec<i64> = []
+            for part in parts {
+                if org_wh_parse_uint(part) is .Some(v) { nums.push(v) }
+            }
+            if nums.len() < 2 || nums.len() > 3 || nums.len() != parts.len() { return .None }
+            month = .Some(nums[0])
+            mday = .Some(nums[1])
+            if nums.len() == 3 {
+                let raw_y: i64 = nums[2]
+                year = .Some(if raw_y < 100 { 2000 + raw_y } else { raw_y })
+            } else {
+                year = .None
+            }
+        } else {
+            let stripped: str = org_wh_strip_ordinal(w)
+            match org_wh_parse_uint(stripped) {
+                .Some(n) => {
+                    if n >= 1000 && n <= 9999 {
+                        year = .Some(n)
+                    } else if n >= 1 && n <= 31 {
+                        numbers.push(n)
+                    } else {
+                        return .None
+                    }
+                },
+                .None => return .None,
+            }
+        }
+    }
+    let num_at: u64 = 0
+    if !(month is .None) && (mday is .None) && num_at < numbers.len() {
+        mday = .Some(numbers[num_at])
+        num_at += 1
+    }
+    if num_at < numbers.len() {
+        let h: i64 = numbers[num_at]
+        num_at += 1
+        if !(time is .None) || ((day is .None) && (mday is .None)) || h > 23 || num_at < numbers.len() {
+            return .None
+        }
+        let adj_h: i64 = if h >= 1 && h <= 6 { h + 12 } else { h }
+        time = .Some(org_WhHm { h: adj_h, m: 0 })
+    }
+    if later_ms > 0 {
+        let day_ok: bool = match day {
+            .Some(d) => d == today,
+            .None => true,
+        }
+        if day_ok && (time is .None) && (month is .None) && (mday is .None) && (year is .None) {
+            return .Some(.After { ms: later_ms })
+        }
+        return .None
+    }
+    if month is .Some(m) && mday is .Some(d) {
+        if m < 1 || m > 12 || d < 1 || d > 31 { return .None }
+        let y: i64 = year ?? clock.year
+        if y < 1 || y > 9999 { return .None }
+        let at: i64 = org_wh_days_from_civil(y, m, d)
+        if (year is .None) && at < today {
+            at = org_wh_days_from_civil(y + 1, m, d)
+        }
+        day = .Some(at)
+    } else if !(month is .None) || !(mday is .None) || !(year is .None) {
+        return .None
+    }
+    let hm: org_WhHm = time ?? org_WhHm { h: 8, m: 0 }
+    let day_said: bool = !(day is .None)
+    let target_day: i64 = day ?? today
+    .Some(.At { day: target_day, hour: hm.h, minute: hm.m, day_said })
+}
+
+/// The instant the words name, at least a minute after `now_ms`; None for words it doesn't
+/// read or a time not ahead.
+pub fn org_when(mut db: sqlite.Db, text: str, now_ms: u64) -> Option<i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let clock: org_Clock = org_clock(mut db, now_ms)?
+    let now: i64 = clock.now_ms
+    match org_when_read(text, clock) {
+        .None => .None,
+        .Some(wall) => match wall {
+            .After { ms } => if ms >= ORG_MINUTE_MS { .Some(now + ms) } else { .None },
+            .At { day, hour, minute, day_said } => {
+                let t: i64 = org_instant(mut db, day, hour, minute)?
+                if !day_said && t <= now + ORG_MINUTE_MS {
+                    t = org_instant(mut db, day + 1, hour, minute)?
+                }
+                if t > now + ORG_MINUTE_MS { .Some(t) } else { .None }
+            },
+        },
+    }
+}

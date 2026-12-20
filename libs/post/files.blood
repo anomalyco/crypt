@@ -1,0 +1,242 @@
+/// The attachment browser reads the stored message parts. Its cursor is an offset into
+/// the same ordered search, and only its first page counts matching files. A listing can be
+/// one sender's files alone: its answer then names that sender, and its cursor is that
+/// listing's own.
+namespace post
+
+priv struct fl_Filter {
+    sql: str
+    params: Vec<sqlite.Value> = []
+}
+
+/// Whose files alone are listed: one account's messages from one address, both exactly as
+/// the store keeps them. No address: every sender's files.
+priv struct fl_Sender {
+    account: str = ""
+    address: str = ""
+}
+
+priv fn fl_offset(after: Option<str>) -> u64 fails { Fault } {
+    let .Some(cursor) = after else { return 0 }
+    if !cursor.starts_with("files:") || cursor.len() <= 6 { fail invalid() }
+    for i in 6..cursor.len() {
+        let b: u8 = cursor.byte(i)
+        if b < '0' || b > '9' { fail invalid() }
+    }
+    let n: i64 = std.num.parse_i64(cursor[6..cursor.len()]) catch { _ => fail invalid() }
+    n.to_u64()
+}
+
+/// Whether `address` is written as `messages.address` keeps one: 3 to 320 bytes, ASCII
+/// letters lowered, no space and no control, one @ with something on each side of it. It is
+/// compared as it stands and never rewritten: what is not written so names no sender.
+priv fn fl_keyed(address: str) -> bool {
+    let n: u64 = address.len()
+    if n < 3 || n > 320 { return false }
+    let found: bool = false
+    for i in 0..n {
+        let b: u8 = address.byte(i)
+        if b <= 32 || b == 127 || (b >= 'A' && b <= 'Z') { return false }
+        if b == '@' {
+            if found || i == 0 || i + 1 == n { return false }
+            found = true
+        }
+    }
+    found
+}
+
+/// The `sender` a listing is asked for. Left out or null: none, and the listing is every
+/// sender's, as it always was. Otherwise it is exactly an account the store has and an address
+/// written as the store keeps one, with no conversation named: one conversation's files are
+/// never narrowed. Anything else is Invalid, never a wider listing.
+priv fn fl_sender(mut db: sqlite.Db, args: std.json.Value) -> fl_Sender needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let raw: std.json.Value = field(args, "sender")
+    if is_null(raw) { return fl_Sender {} }
+    if !(raw is .Object { .. }) { fail invalid() }
+    if raw is .Object { keys, values } && (keys.len() != 2 || values.len() != 2) { fail invalid() }
+    let who: fl_Sender = fl_Sender { account: want_text(raw, "account")?, address: want_text(raw, "address")? }
+    if !is_null(field(args, "conversation")) { fail invalid() }
+    if who.account.len() == 0 || !fl_keyed(who.address) { fail invalid() }
+    if !account_exists(mut db, who.account)? { fail invalid() }
+    who
+}
+
+/// The cursor of one sender's listing: the offset, then a mark of the listing it pages (its
+/// scope, its account and its address, the first two counted so no two listings read as the
+/// same text).
+priv fn fl_sender_cursor(offset: u64, scope: str, who: fl_Sender) -> str {
+    let range: str = "files:${offset}"
+    let mark: str = sha256_hex("${range}:${scope.len()}:${scope}:${who.account.len()}:${who.account}:${who.address}")
+    "${range}:${mark}"
+}
+
+/// Where a later page of one sender's listing starts. Its cursor is taken back only as that
+/// listing gave it: every sender's `files:<offset>`, another sender's, another account's or
+/// another scope's is Invalid, so a page never continues a listing it was not asked of.
+priv fn fl_sender_offset(after: Option<str>, scope: str, who: fl_Sender) -> u64 fails { Fault } {
+    let .Some(cursor) = after else { return 0 }
+    if cursor.len() > 128 { fail invalid() }
+    let parts = cursor.split(":")
+    if parts.len() != 3 || parts[0] != "files" { fail invalid() }
+    let offset: u64 = std.num.parse_u64(parts[1]) catch { _ => fail invalid() }
+    if offset == 0 || offset > 1000000000 { fail invalid() }
+    if fl_sender_cursor(offset, scope, who) != cursor { fail invalid() }
+    offset
+}
+
+/// A search word is literal, even when it contains LIKE's wildcard or escape characters.
+priv fn fl_literal(word: str) -> str {
+    let escaped: std.bytes.Bytes = std.bytes.Bytes.with_capacity(word.len())
+    for i in 0..word.len() {
+        let b: u8 = word.byte(i)
+        if b == '%' || b == '_' || b == '\\' { escaped.push_byte('\\') }
+        escaped.push_byte(b)
+    }
+    escaped.to_str() ?? ""
+}
+
+/// A mailbox may match a message more than once in a unified scope. Test membership
+/// with EXISTS so the result and the count both have exactly one row per part. One sender's
+/// files are that account's messages from that address, each compared whole: never as words
+/// to be found, which also match a name or an address that only reads alike.
+priv fn fl_filter(mut db: sqlite.Db, args: std.json.Value, who: fl_Sender) -> fl_Filter needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let text: str = want_text(args, "text")?
+    if text.len() > 1024 { fail invalid() }
+    let q: fl_Filter = fl_Filter {
+        sql: "FROM attachments a JOIN messages m ON m.rid = a.rid
+            JOIN threads t ON t.account = m.account AND t.id = m.thread WHERE "
+    }
+    let conversation: std.json.Value = field(args, "conversation")
+    if !is_null(conversation) {
+        let key: Key = as_key(conversation)?
+        if !thread_exists(mut db, key.account, key.id)? { fail invalid() }
+        q.sql.push("m.account = ?1 AND m.thread = ?2")
+        q.params.push(.Text(key.account.clone()))
+        q.params.push(.Text(key.id.clone()))
+        return q
+    }
+    let requested: str = want_text(args, "scope")?
+    if requested == "@everywhere" {
+        q.sql.push("1")
+    } else {
+        let place: Scope = scope_of(mut db, requested)?
+        let predicate: str = place.on("p.mailbox")
+        q.sql.push("EXISTS (SELECT 1 FROM shown p WHERE p.rid = m.rid AND ${predicate})")
+        q.params.push(place.param())
+    }
+    if who.address.len() > 0 {
+        q.params.push(.Text(who.account.clone()))
+        let account_n: u64 = q.params.len()
+        q.params.push(.Text(who.address.clone()))
+        let address_n: u64 = q.params.len()
+        q.sql.push(" AND m.account = ?${account_n} AND m.address = ?${address_n}")
+    }
+    for word in std.text.split_whitespace(text) {
+        q.params.push(.Text(fl_literal(word)))
+        let n: u64 = q.params.len()
+        let like: str = "LIKE '%' || ?${n} || '%' ESCAPE '\\'"
+        q.sql.push(" AND (a.name ${like} OR m.sender ${like} OR m.address ${like} OR t.subject ${like})")
+    }
+    q
+}
+
+priv fn fl_hit(st: sqlite.Stmt, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let sender: Person = Person { name: st.text(8)?, address: st.text(9)? }
+    out.obj()
+    out.key("key")
+    out.key_value(st.text(0)?, st.text(1)?)
+    out.field_text("message", st.text(2)?)
+    out.field_text("part", st.text(3)?)
+    out.field_text("name", st.text(4)?)
+    out.field_null("original_name")
+    out.field_text("mime", st.text(5)?)
+    out.field_null("detected")
+    out.field_int("size", st.int(6)?)
+    out.field_bool("size_estimated", false)
+    out.field_bool("cached", true)
+    out.field_int("date_ms", st.int(7)?)
+    out.field_text("from", sender.best())
+    if sender.address.len() == 0 { out.field_null("address") } else { out.field_text("address", sender.address) }
+    out.field_bool("from_me", st.int(10)? != 0)
+    out.field_text("subject", st.text(11)?)
+    out.end_obj()
+}
+
+pub fn fl_files(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let after: Option<str> = opt_text(args, "after")?
+    let who: fl_Sender = fl_sender(mut db, args)?
+    let narrowed: bool = who.address.len() > 0
+    // One sender's listing is marked with its scope in its cursor: the scope is read here too.
+    let scope: str = if narrowed { want_text(args, "scope")? } else { "" }
+    let offset: u64 = if narrowed { fl_sender_offset(after, scope, who)? } else { fl_offset(after)? }
+    let limit: u64 = std.num.max<u64>(1, std.num.min<u64>(200, want_uint(args, "limit")?))
+    let q: fl_Filter = fl_filter(mut db, args, who)?
+    let counted: i64 = 0
+    if after is .None {
+        counted = get_int(mut db, "SELECT count(*) FROM (SELECT 1 ${q.sql} LIMIT 5001)", q.params)?
+    }
+    let take: u64 = q.params.len() + 1
+    let skip: u64 = take + 1
+    q.params.push(.UInt(limit + 1))
+    q.params.push(.UInt(offset))
+    let st = db.prepare("SELECT m.account, m.thread, m.id, a.part, a.name, a.mime, a.size, m.date, m.sender, m.address, m.from_me, t.subject
+        ${q.sql} ORDER BY m.date DESC, m.rid DESC, CAST(a.part AS INTEGER), a.part LIMIT ?${take} OFFSET ?${skip}")?
+    defer { let _ = try st.close() }
+    bind(mut st, q.params)?
+    let n: u64 = 0
+    let next: Option<str> = .None
+    out.obj()
+    out.key("FilePage")
+    out.obj()
+    out.key("files")
+    out.list()
+    while st.step()? {
+        if n == limit {
+            let cursor: str = if narrowed { fl_sender_cursor(offset + n, scope, who) } else { "files:${offset + n}" }
+            next = .Some(cursor)
+            break
+        }
+        fl_hit(st, mut out)?
+        n += 1
+    }
+    out.end_list()
+    out.field_opt_text("next", next)
+    out.field_int("total", std.num.min<i64>(counted, 5000))
+    out.field_bool("capped", counted > 5000)
+    out.key("unlisted")
+    out.list()
+    out.end_list()
+    // Whose files these are, said back only when one sender's were asked for: an answer
+    // without it is every sender's, and is never taken for one's.
+    if narrowed {
+        out.key("sender")
+        out.obj()
+        out.field_text("account", who.account)
+        out.field_text("address", who.address)
+        out.end_obj()
+    }
+    out.end_obj()
+    out.end_obj()
+}
+
+/// Files live entirely in SQLite. The extra data member carries the exact stored bytes
+/// so a client can open them without depending on a path on the store's machine.
+pub fn fl_attachment(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let key: Key = want_key(args, "key")?
+    let message: str = want_text(args, "message")?
+    let part: str = want_text(args, "part")?
+    let file = stored_part(mut db, key, message, part)?
+    out.obj()
+    out.key("Attachment")
+    out.obj()
+    out.field_text("name", file.name)
+    out.field_text("mime", file.mime)
+    out.field_null("detected")
+    out.field_uint("bytes", file.data.len())
+    out.field_text("path", "")
+    out.field_null("saved_to")
+    out.key("data")
+    out.bytes(file.data)
+    out.end_obj()
+    out.end_obj()
+}

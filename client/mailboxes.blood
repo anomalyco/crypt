@@ -1,0 +1,167 @@
+namespace crypt
+
+@derive(Clone)
+pub struct ImapFolder {
+    name: str
+    role: str
+    box: str
+    suggested: str
+    assigned: bool
+}
+
+fn imap_folders(account: std.json.Value) -> Vec<ImapFolder> {
+    let data = field(account, "imap_folders")
+    let folders: Vec<ImapFolder> = []
+    for i in 0..length(data) {
+        let f = wire_at(data, i)
+        let name = word(f, "name")
+        let role = word(f, "role")
+        if name == "" || role == "inbox" { continue }
+        folders.push(ImapFolder { name, role, box: word(f, "mailbox"),
+            suggested: word(f, "suggested_role"), assigned: wire_flag(f, "assigned") })
+    }
+    folders
+}
+
+fn role_title(role: str) -> str {
+    match role {
+        "sent" => "Sent"
+        "drafts" => "Drafts"
+        "archive" => "Archive"
+        "trash" => "Trash"
+        "junk" => "Junk"
+        _ => ""
+    }
+}
+
+fn imap_choose(mut s: Shell, account: str, role: str, sender: bool) {
+    for a in s.dir.accounts {
+        if !a.imap || a.id != account { continue }
+        let name = a.owner.clone()
+        s.prefs_open = false
+        s.palette.naming = account.clone()
+        s.palette.filing = role.clone()
+        red_palette(mut s, if sender { .ImapSender } else { .ImapFolders })
+        if sender {
+            s.palette.query.set(name)
+            s.palette.query.select(0, name.len())
+            palette_refresh(mut s)
+        }
+        return
+    }
+}
+
+fn imap_name_ok(name: str) -> bool {
+    if name.len() > 256 { return false }
+    for c in name.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { return false }
+    }
+    true
+}
+
+/// Only the account whose login is held by this window can be checked. One
+/// sidebar mailbox can stand for several server folders; the picker names
+/// each of those separately, including Archive (which has no sidebar row).
+fn folder_bound(s: Shell, account: str) -> bool {
+    s.setup.signed.contains(account) || s.bound_imap.contains(account)
+}
+
+fn folder_visible(mut s: Shell, id: str) {
+    if id == "" || s.dir.network == "Offline" || (limited_downloads(s) && !s.dir.download) { return }
+    for place in s.dir.places {
+        if place.id != id || place.role == "inbox" { continue }
+        for a in s.dir.accounts {
+            if (!place.unified && a.id != place.account) || !a.imap || !folder_bound(s, a.id) { continue }
+            let name = ""
+            for f in a.imap_folders {
+                if f.box != id && (f.role == "custom" || f.role != place.role) { continue }
+                if name != "" { name = ""; break }
+                name = f.name.clone()
+            }
+            if name != "" {
+                request(mut s, .FolderRead { account: a.id.clone(), folder: name, scope: id.clone() })
+            }
+        }
+        return
+    }
+}
+
+fn folder_here(s: Shell, account: str, scope: str) -> bool {
+    if scope == "" { return true }
+    if s.palette.open && s.palette.mode is .Drafts && (s.palette.draft_account == "" || s.palette.draft_account == account) {
+        for place in s.dir.places {
+            if place.id == scope && place.role == "drafts" && (place.unified || place.account == account) { return true }
+        }
+    }
+    s.list.scope == scope && !s.search.open
+}
+
+fn folder_request(mut s: Shell, account: str, name: str) {
+    if !folder_bound(s, account) || s.draft.open { return }
+    if name == "" {
+        s.palette.naming = account.clone()
+        red_palette(mut s, .ReadFolder)
+        return
+    }
+    request(mut s, .FolderRead { account: account.clone(), folder: name.clone(), scope: "" })
+    s.say("Checking ${first_words(name, 48)}…", .Quiet, "", .Nothing, 4500)
+}
+
+fn folder_updated(mut s: Shell, account: str) {
+    red_refresh(mut s)
+    if s.palette.open && s.palette.mode is .Drafts && (s.palette.draft_account == "" || s.palette.draft_account == account) {
+        request(mut s, .DraftRows { account: s.palette.draft_account.clone() })
+    }
+}
+
+fn imap_menu(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    for a in s.dir.accounts {
+        if !a.imap || a.id != s.palette.naming { continue }
+        if s.palette.mode == PaletteMode.ReadFolder {
+            for f in a.imap_folders {
+                let role = role_title(f.role)
+                let detail = if role.eq_ignore_ascii_case(f.name) { "" } else { role.clone() }
+                pal_offer(mut table, mut hits, query, first_words(f.name, 72), detail, "", f.name,
+                    .ReadFolder { account: a.id.clone(), name: f.name.clone() })
+            }
+            return
+        }
+        if s.palette.mode == PaletteMode.ImapSender {
+            if imap_name_ok(query) && query != a.owner {
+                let title = if query == "" { "Use just the email address" } else { "Set sender name" }
+                pal_offer(mut table, mut hits, query, title, a.address, "↩", query,
+                    .ImapName { account: a.id.clone(), name: query.clone(), address: a.address.clone() })
+            }
+            return
+        }
+        let role = s.palette.filing
+        if role == "" {
+            let roles: Vec<str> = ["sent", "drafts", "archive", "trash", "junk"]
+            for use_as in roles {
+                let current = "Not assigned"
+                for f in a.imap_folders {
+                    if f.role == use_as { current = f.name.clone(); break }
+                }
+                pal_offer(mut table, mut hits, query, role_title(use_as), current, "", a.address,
+                    .ImapChoose { account: a.id.clone(), role: use_as.clone(), sender: false })
+            }
+            return
+        }
+        for f in a.imap_folders {
+            if f.role == role && f.assigned {
+                pal_offer(mut table, mut hits, query, "Use server default", f.name, "", "reset clear",
+                    .ImapRole { account: a.id.clone(), role: role.clone(), mailbox: "" })
+                break
+            }
+        }
+        for pass in 0..2 {
+            for f in a.imap_folders {
+                if f.role != "custom" || f.box == "" || ((pass == 0) != (f.suggested == role)) { continue }
+                let detail = if pass == 0 { "Suggested" } else { "" }
+                pal_offer(mut table, mut hits, query, first_words(f.name, 64), detail, "", f.name,
+                    .ImapRole { account: a.id.clone(), role: role.clone(), mailbox: f.box.clone() })
+            }
+        }
+        return
+    }
+}

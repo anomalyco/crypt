@@ -1,0 +1,764 @@
+/// Suggestions about senders, in the command menu: the Rust app's mail/suggest.rs on the
+/// service's Recommendations, SenderInsights, ApplyRecommendation and DismissRecommendation.
+/// The service learns on this device, from what the person does with one conversation at a
+/// time (a reply, a star, an archive or a delete of mail never opened), and offers to file a
+/// sender's mail elsewhere. One command opens the menu on those offers for the place on
+/// screen, read that moment: one account's, a space's accounts', or every account's from a
+/// unified place. A suggestion's own page says what the service counted; a question says what
+/// would change; only that question's second row changes anything.
+///
+/// Nothing here acts by itself. Nothing is read until the person opens the menu, no change is
+/// asked for a suggestion the service's last list does not hold or for an account the place on
+/// screen does not cover, a change on its way is not asked twice, and a change is said only
+/// once the service has kept it. What the service refuses is put back as it was and said.
+/// Unsubscribing is never asked from here: ApplyRecommendation refuses it, and the message
+/// that carries a list's offer asks for itself where it is read (unsubscribe.blood).
+///
+/// suggest_menu.blood makes the menu's rows, words and banner, suggest_wire.blood writes and
+/// reads the wire, suggest_rows.blood keeps the lists in step with the answers made here.
+namespace crypt
+
+/// Suggestions a list keeps at most (the service answers 100 at most for one read), and the
+/// changes on their way at once that are kept track of.
+pub const SUGGEST_MAX: u64 = 100
+pub const SUGGEST_GONE_MAX: u64 = 64
+
+/// A page of the menu: the suggestions for the place on screen, one suggestion's own page,
+/// and the question before a change.
+@derive(Copy, Eq)
+pub enum SuggestPage { List, One, Sure }
+
+/// What a suggestion proposes (the wire's `RecommendationKind`): the sender's mail to Feed, to
+/// Other or to Important, or leaving their list.
+@derive(Copy, Eq)
+pub enum SuggestKind { ToFeed, ToOther, ToImportant, Leave }
+
+/// What can be done about one (the wire's `RecommendationAction`). `Leave` is never asked of
+/// ApplyRecommendation, which refuses it.
+@derive(Copy, Eq)
+pub enum SuggestAction { Feed, Other, Important, Keep, Leave }
+
+/// A split of the inbox, as the service names where a sender's mail is filed.
+@derive(Copy, Eq)
+pub enum SuggestSplit { Important, Feed, Other }
+
+/// One suggestion as the service lists it (the wire's `Recommendation`).
+@derive(Clone)
+pub struct SuggestRec {
+    /// The service's own name for it: its kind, its account and its sender.
+    id: str = ""
+    account: str = ""
+    /// Their address as the service keys it.
+    sender: str = ""
+    /// The name on their newest message; their address when it has none.
+    name: str = ""
+    kind: SuggestKind = SuggestKind.ToOther
+    /// Where their mail is filed now.
+    current: SuggestSplit = SuggestSplit.Important
+    /// What the service will do about it, its own choice first.
+    actions: Vec<SuggestAction> = []
+    /// What the service counted: conversations opened, replied in and starred, and
+    /// conversations archived and deleted without being opened.
+    opened: u64 = 0
+    replied: u64 = 0
+    starred: u64 = 0
+    archived: u64 = 0
+    deleted: u64 = 0
+    /// Its score of the person's interest in their mail, and how sure it is of it, in
+    /// millionths (0 to 1,000,000).
+    engage: u64 = 0
+    confidence: u64 = 0
+    last_ms: i64 = 0
+    /// The conversation and the message that carry their list's unsubscribe offer; "" when
+    /// the service names none. `leave_mail`: that offer takes a request by mail.
+    leave_thread: str = ""
+    leave_message: str = ""
+    leave_mail: bool = false
+}
+
+/// What the service says it has learned about one sender (the wire's `SenderInsight`).
+@derive(Clone)
+pub struct SuggestInsight {
+    domain: str = ""
+    /// Its score in millionths, and whether other senders of the domain were weighed into it.
+    engage: u64 = 0
+    blended: bool = false
+    /// Times the person moved the sender between the inbox's splits.
+    moved: u64 = 0
+}
+
+/// How the reading of that stands for the suggestion whose page is open.
+@derive(Copy, Eq)
+pub enum SuggestLearned { Unasked, Asking, Here, Failed }
+
+/// A suggestion a change is on its way for: not listed until the service has kept the change
+/// or refused it, or its own list no longer has the suggestion.
+@derive(Clone)
+pub struct SuggestGone {
+    id: str = ""
+    account: str = ""
+}
+
+/// What a round of reads covers: the place it was begun for and that place's accounts.
+@derive(Clone)
+pub struct SuggestCover {
+    /// `MailList.scope` as it was.
+    scope: str = ""
+    /// The accounts whose suggestions are asked for, as the directory lists them. None for a
+    /// place the directory no longer lists: the menu is never widened to every account.
+    accounts: Vec<str> = []
+    /// A unified place: one read asks for every account's.
+    whole: bool = false
+}
+
+/// One request of the menu, and what its answer means.
+@derive(Clone)
+pub enum SuggestAsk {
+    /// Recommendations, for the round `round`. `account` is "" for every account's.
+    Read { round: u64, account: str }
+    /// SenderInsights about one sender, for the page opened `learn`.
+    Why { learn: u64, account: str, sender: str }
+    /// ApplyRecommendation. `name` is who it is about, for what is said once it is kept.
+    Apply { id: str, action: SuggestAction, name: str }
+    /// DismissRecommendation.
+    Dismiss { id: str, name: str }
+}
+
+/// One step of the menu. A step names its suggestion by the service's id, never by a row's
+/// number: the list can be read again between a row's drawing and its press.
+@derive(Clone)
+pub enum SuggestStep {
+    /// Open the menu on the suggestions for the place on screen, read anew.
+    Open
+    /// Back to the list, with what it already holds.
+    Back
+    /// One suggestion's own page.
+    Pick { id: str }
+    /// The question before `action` is applied to the suggestion whose page is open.
+    Ask { id: str, action: SuggestAction }
+    /// The question's answer: only while that question is the page on screen.
+    Apply { id: str, action: SuggestAction }
+    /// Dismiss the suggestion whose page is open.
+    Dismiss { id: str }
+    /// Their mail, as a search.
+    Show { sender: str }
+    /// Read the message that carries their list's unsubscribe offer.
+    Mail { id: str }
+}
+
+/// The menu's state. `items` is the service's own list as it last answered it; nothing is
+/// asked of the service for a suggestion it doesn't hold.
+pub struct Suggesting {
+    page: SuggestPage = SuggestPage.List
+    /// Counts the rounds of reads begun: an answer for an earlier round, or for a menu since
+    /// put away, is dropped.
+    round: u64 = 0
+    /// What the round being read, or the one last read, covers.
+    cover: SuggestCover = SuggestCover {}
+    /// The round's reads not answered yet (a space is read one account at a time), and what
+    /// the answered ones hold.
+    owed: u64 = 0
+    gathered: Vec<SuggestRec> = []
+    /// The round is asked for and not answered; `again`: something changed since, ask once more.
+    asking: bool = false
+    again: bool = false
+    /// The service answered a round since the menu opened; `fault` is why it could not.
+    loaded: bool = false
+    fault: str = ""
+    /// The suggestions as the service last answered them, in its own order.
+    items: Vec<SuggestRec> = []
+    /// The suggestion whose page is open, and the list's row it was opened from.
+    target: SuggestRec = SuggestRec {}
+    at: u64 = 0
+    /// The change the question asks about.
+    doing: SuggestAction = SuggestAction.Keep
+    /// Counts the pages opened: what the service learned is dropped when it answers for an
+    /// earlier one.
+    learn: u64 = 0
+    learned: SuggestLearned = SuggestLearned.Unasked
+    insight: SuggestInsight = SuggestInsight {}
+    /// The suggestions a change is on its way for, oldest first.
+    gone: Vec<SuggestGone> = []
+}
+
+/// How the suggestion whose page is open stands now: the place on screen no longer covers its
+/// account, the list holds it, a change for it is on its way, or the list no longer has it.
+@derive(Copy, Eq)
+pub enum SuggestStanding { Away, Open, Busy, Gone }
+
+pub const SUGGEST_GONE_WORDS: str = "That suggestion isn't offered anymore."
+/// Said when the service offers something else for the sender than the question asked about.
+const SUGGEST_CHANGED_WORDS: str = "That suggestion changed. Nothing was done."
+/// The notice is one line and what doesn't fit it is cut: a sentence longer than this many
+/// bytes is said a shorter way.
+const SUGGEST_NOTICE_FIT: u64 = 48
+
+/// The suggestions menu is up. Its list is read only then.
+pub fn suggest_live(s: Shell) -> bool { s.palette.open && s.palette.mode == PaletteMode.Suggest }
+
+/// The question before a change is the page on screen: its field takes no words
+/// (reduce.blood `red_palette_edit`), so its rows stand as they are.
+pub fn suggest_asking(s: Shell) -> bool { suggest_live(s) && s.suggest.page == SuggestPage.Sure }
+
+/// Whether running `act` from the menu leaves the menu up (reduce.blood `red_run`): its own
+/// steps do, so a change is only ever asked from the page that is on screen.
+pub fn suggest_keeps(s: Shell, act: Act) -> bool { suggest_live(s) && act is .SuggestDo { .. } }
+
+/// Whether `id` is an account the directory has now.
+fn suggest_has(s: Shell, id: str) -> bool {
+    if id == "" { return false }
+    for a in s.dir.accounts {
+        if a.id == id { return true }
+    }
+    false
+}
+
+/// What the place on screen covers: a space's accounts as far as the directory lists them,
+/// every account from a unified place, else the one account the place belongs to. A search
+/// on screen does not widen it, and a place the directory no longer lists covers none.
+pub fn suggest_cover(s: Shell) -> SuggestCover {
+    let scope = s.list.scope.clone()
+    let accounts: Vec<str> = []
+    if spaces_scope(scope) {
+        for group in s.prefs.spaces {
+            if spaces_id(group) != scope { continue }
+            for account in group.accounts {
+                if suggest_has(s, account) && !accounts.contains(account) { accounts.push(account.clone()) }
+            }
+            break
+        }
+        return SuggestCover { scope, accounts, whole: false }
+    }
+    let whole = scope.starts_with("@")
+    for p in s.dir.places {
+        if p.id != scope { continue }
+        if p.unified { whole = true } else if suggest_has(s, p.account) { accounts.push(p.account.clone()) }
+        break
+    }
+    if whole {
+        accounts.clear()
+        for a in s.dir.accounts { accounts.push(a.id.clone()) }
+    }
+    SuggestCover { scope, accounts, whole }
+}
+
+fn suggest_same_cover(a: SuggestCover, b: SuggestCover) -> bool {
+    a.scope == b.scope && a.whole == b.whole && suggest_same_strs(a.accounts, b.accounts)
+}
+
+/// The suggestions the menu lists: the service's, for the accounts the place on screen covers
+/// now, less the ones a change was asked for here.
+pub fn suggest_rows(s: Shell) -> Vec<SuggestRec> {
+    let cover = suggest_cover(s)
+    suggest_shown(s.suggest.items, s.suggest.gone, cover.accounts)
+}
+
+pub fn suggest_standing(s: Shell, id: str, account: str) -> SuggestStanding {
+    let cover = suggest_cover(s)
+    if !cover.accounts.contains(account) { return SuggestStanding.Away }
+    if suggest_gone_at(s.suggest.gone, id) is .Some(_) { return SuggestStanding.Busy }
+    if suggest_find(s.suggest.items, id) is .Some(_) { return SuggestStanding.Open }
+    SuggestStanding.Gone
+}
+
+/// A round of reads, begun for the place on screen as it is now. The reads of a round begun
+/// before are for nothing anymore (`suggest_retired`). A unified place is one read; any other
+/// is one read an account, so the service is never asked for a mailbox the place leaves out.
+fn suggest_begin(mut s: Shell) {
+    let cover = suggest_cover(s)
+    let accounts = cover.accounts.clone()
+    let whole = cover.whole
+    s.suggest.round += 1
+    s.suggest.cover = move cover
+    s.suggest.gathered.clear()
+    s.suggest.again = false
+    s.suggest.fault = ""
+    s.suggest.owed = 0
+    if accounts.len() == 0 {
+        // Nothing to ask: no account here yet, or a place that has none anymore.
+        s.suggest.asking = false
+        s.suggest.items.clear()
+        s.suggest.loaded = s.dir.loaded
+        return
+    }
+    s.suggest.asking = true
+    let round = s.suggest.round
+    if whole {
+        s.suggest.owed = 1
+        request(mut s, .Suggest { ask: .Read { round, account: "" } })
+        return
+    }
+    s.suggest.owed = accounts.len()
+    for account in accounts {
+        request(mut s, .Suggest { ask: .Read { round, account: account.clone() } })
+    }
+}
+
+/// Asks for the list again. One round is on its way at most: a change while it is asks once
+/// more when it has answered.
+fn suggest_read(mut s: Shell) {
+    if s.suggest.asking {
+        s.suggest.again = true
+        return
+    }
+    suggest_begin(mut s)
+}
+
+/// The menu on the suggestions for the place on screen, read anew: what an earlier menu held
+/// is not shown again.
+fn suggest_open(mut s: Shell) {
+    s.suggest.page = SuggestPage.List
+    s.suggest.loaded = false
+    s.suggest.items.clear()
+    s.suggest.target = SuggestRec {}
+    s.suggest.at = 0
+    s.suggest.learned = SuggestLearned.Unasked
+    s.suggest.insight = SuggestInsight {}
+    red_palette(mut s, .Suggest)
+    suggest_begin(mut s)
+    palette_refresh(mut s)
+}
+
+/// The menu on `page`, its cursor on the `at`-th row (the last one when there are fewer).
+fn suggest_page(mut s: Shell, page: SuggestPage, at: u64) {
+    s.suggest.page = page
+    red_palette(mut s, .Suggest)
+    s.palette.cursor = at
+    palette_refresh(mut s)
+}
+
+/// The place on screen covers other accounts than the round was begun for: what was read is
+/// theirs no longer. The menu goes back to its list, which is read for the place as it is now.
+fn suggest_restart(mut s: Shell) {
+    s.suggest.asking = false
+    s.suggest.loaded = false
+    s.suggest.items.clear()
+    s.suggest.target = SuggestRec {}
+    s.suggest.at = 0
+    suggest_begin(mut s)
+    if suggest_live(s) { suggest_page(mut s, SuggestPage.List, 0) }
+}
+
+/// What a row named is no longer so. Nothing is asked of the service for it: the menu comes
+/// back on its list, which is read again.
+fn suggest_stale(mut s: Shell, words: str) {
+    s.say(words, .Quiet, "", .Nothing, 4000)
+    suggest_page(mut s, SuggestPage.List, 0)
+    suggest_read(mut s)
+}
+
+/// Asks what the service has learned about the sender whose page is open.
+fn suggest_learn(mut s: Shell) {
+    s.suggest.learn += 1
+    s.suggest.insight = SuggestInsight {}
+    s.suggest.learned = SuggestLearned.Asking
+    let learn = s.suggest.learn
+    let account = s.suggest.target.account.clone()
+    let sender = s.suggest.target.sender.clone()
+    request(mut s, .Suggest { ask: .Why { learn, account, sender } })
+}
+
+/// One suggestion's own page, as the list has it now. Back from its question the page keeps
+/// what the service said of the sender; opened from the list it asks.
+fn suggest_pick(mut s: Shell, id: str) {
+    if !suggest_live(s) || !s.suggest.loaded { return }
+    let rows = suggest_rows(s)
+    let .Some(i) = suggest_find(rows, id) else {
+        suggest_stale(mut s, SUGGEST_GONE_WORDS)
+        return
+    }
+    let back = s.suggest.page != SuggestPage.List && s.suggest.target.id == id
+    if !back { s.suggest.at = i }
+    let who = rows[i].clone()
+    s.suggest.target = move who
+    if !back || s.suggest.learned == SuggestLearned.Unasked || s.suggest.learned == SuggestLearned.Failed {
+        suggest_learn(mut s)
+    }
+    suggest_page(mut s, SuggestPage.One, 0)
+}
+
+/// Back to the list, the cursor on the row of the suggestion whose page was open.
+fn suggest_back(mut s: Shell) {
+    if !suggest_live(s) { return }
+    let at = suggest_find(suggest_rows(s), s.suggest.target.id) ?? s.suggest.at
+    suggest_page(mut s, SuggestPage.List, at)
+}
+
+/// Whether the suggestion whose page is open is still one to act on, as the list has it now.
+/// One that isn't is said, and the menu goes back to its list, read again. One whose change
+/// is on its way is left alone.
+fn suggest_current(mut s: Shell, id: str) -> bool {
+    if !suggest_live(s) || !s.suggest.loaded || s.suggest.target.id != id { return false }
+    let account = s.suggest.target.account.clone()
+    let standing = suggest_standing(s, id, account)
+    if standing == SuggestStanding.Away {
+        suggest_stale(mut s, SCREEN_NO_ACCOUNT)
+        return false
+    }
+    if standing == SuggestStanding.Gone {
+        suggest_stale(mut s, SUGGEST_GONE_WORDS)
+        return false
+    }
+    if standing != SuggestStanding.Open { return false }
+    // The list may have been read again since the page opened: what it holds now is acted on.
+    if suggest_find(s.suggest.items, id) is .Some(i) {
+        let fresh = s.suggest.items[i].clone()
+        s.suggest.target = move fresh
+    }
+    true
+}
+
+/// The question before a change, asked from the suggestion's own page for a change the
+/// service offers for it. Leaving a list is no change made here, so it has no question.
+fn suggest_ask(mut s: Shell, id: str, action: SuggestAction) {
+    if s.suggest.page != SuggestPage.One || !suggest_current(mut s, id) { return }
+    if action == SuggestAction.Leave || !suggest_offers(s.suggest.target, action) { return }
+    s.suggest.doing = action
+    suggest_page(mut s, SuggestPage.Sure, 0)
+}
+
+/// After a change was asked: on to the next suggestion while there is one, the cursor on the
+/// row that took this one's place; the last one puts the menu away.
+fn suggest_next(mut s: Shell) {
+    let left = suggest_rows(s).len()
+    if left > 0 {
+        suggest_page(mut s, SuggestPage.List, std.num.min<u64>(s.suggest.at, left - 1))
+    } else if suggest_live(s) { red_palette_close(mut s) }
+}
+
+/// The question's answer: the change it asked about, for the suggestion it asked about, and
+/// only while that question is the page on screen. The suggestion leaves the list at once;
+/// what happened is said when the service answers (`suggest_applied`, `suggest_failed`).
+fn suggest_apply(mut s: Shell, id: str, action: SuggestAction) {
+    if s.suggest.page != SuggestPage.Sure || s.suggest.doing != action { return }
+    if !suggest_current(mut s, id) { return }
+    if action == SuggestAction.Leave || !suggest_offers(s.suggest.target, action) {
+        // The service offers something else for them now: the question is not answered.
+        suggest_stale(mut s, SUGGEST_CHANGED_WORDS)
+        return
+    }
+    let account = s.suggest.target.account.clone()
+    let name = s.suggest.target.name.clone()
+    suggest_note(mut s.suggest.gone, SuggestGone { id: id.clone(), account })
+    request(mut s, .Suggest { ask: .Apply { id: id.clone(), action, name } })
+    suggest_next(mut s)
+}
+
+/// Dismiss, from the suggestion's own page: the service won't offer it again for a while.
+fn suggest_dismiss(mut s: Shell, id: str) {
+    if s.suggest.page != SuggestPage.One || !suggest_current(mut s, id) { return }
+    let account = s.suggest.target.account.clone()
+    let name = s.suggest.target.name.clone()
+    suggest_note(mut s.suggest.gone, SuggestGone { id: id.clone(), account })
+    request(mut s, .Suggest { ask: .Dismiss { id: id.clone(), name } })
+    suggest_next(mut s)
+}
+
+/// A sender's mail as a search: what there is to read before deciding about them. Whatever
+/// would cover the search's rows gives way to it (reduce.blood `SearchWords`).
+fn suggest_show(mut s: Shell, sender: str) {
+    if !screening_sender_ok(sender) || s.shelf.open { return }
+    if suggest_live(s) { red_palette_close(mut s) }
+    s.folders_open = false
+    s.prefs_open = false
+    s.search.query.set("from:${sender}")
+    s.search.hushed = ""
+    red_search(mut s)
+}
+
+/// The message that carries their list's unsubscribe offer, read where conversations are
+/// read and unfolded there (find.blood `read_message`). Nothing is sent from here: the
+/// message's own Unsubscribe asks first (unsubscribe.blood).
+fn suggest_mail(mut s: Shell, id: str) {
+    if s.suggest.page != SuggestPage.One || !suggest_current(mut s, id) { return }
+    if s.suggest.target.leave_thread == "" { return }
+    let key = Key { account: s.suggest.target.account.clone(), id: s.suggest.target.leave_thread.clone() }
+    // Its subject is the list's when the list has it, else the service's once it answers.
+    let title = if s.row_of(key) is .Some(i) { s.rows[i].subject.clone() } else { "" }
+    let message = s.suggest.target.leave_message.clone()
+    red_palette_close(mut s)
+    if s.picking() { let _ = picks_clear(mut s) }
+    s.folders_open = false
+    s.prefs_open = false
+    // When it was sent is not told here: the reader looks for it from the page it reads first.
+    read_message(mut s, key, title, message, 0)
+}
+
+/// Every step of the menu. None acts through the composer.
+pub fn suggest_reduce(mut s: Shell, step: SuggestStep) {
+    if s.draft.open { return }
+    match step {
+        .Open => suggest_open(mut s)
+        .Back => suggest_back(mut s)
+        .Pick { id } => suggest_pick(mut s, id)
+        .Ask { id, action } => suggest_ask(mut s, id, action)
+        .Apply { id, action } => suggest_apply(mut s, id, action)
+        .Dismiss { id } => suggest_dismiss(mut s, id)
+        .Show { sender } => suggest_show(mut s, sender)
+        .Mail { id } => suggest_mail(mut s, id)
+    }
+}
+
+// The service's answers.
+
+/// Whether a request is for nobody anymore: a read of an earlier round or for a menu put
+/// away, what was learned for a page since left. A change is never retired.
+pub fn suggest_retired(mut s: Shell, ask: SuggestAsk) -> bool {
+    match ask {
+        .Read { round, .. } => {
+            if round != s.suggest.round { return true }
+            if suggest_live(s) { return false }
+            // The menu it was for no longer counts the round as asked: one opened again reads again.
+            s.suggest.asking = false
+            s.suggest.again = false
+            s.suggest.owed = 0
+            true
+        }
+        .Why { learn, .. } => {
+            if learn != s.suggest.learn { return true }
+            if suggest_live(s) && s.suggest.page != SuggestPage.List { return false }
+            s.suggest.learned = SuggestLearned.Unasked
+            true
+        }
+        .Apply { .. } => false
+        .Dismiss { .. } => false
+    }
+}
+
+/// The page that is open follows the list just read: the suggestion as the service has it
+/// now, its sender asked about again when what was counted changed. A question whose change
+/// is no longer offered goes back to the suggestion's page, its cursor on the first row. One
+/// the list no longer has keeps its page, which says so (suggest_menu.blood).
+fn suggest_follow(mut s: Shell) {
+    if s.suggest.page == SuggestPage.List { return }
+    let .Some(i) = suggest_find(s.suggest.items, s.suggest.target.id) else { return }
+    let fresh = s.suggest.items[i].clone()
+    let moved = fresh.engage != s.suggest.target.engage || fresh.last_ms != s.suggest.target.last_ms
+    if s.suggest.page == SuggestPage.Sure && !suggest_offers(fresh, s.suggest.doing) {
+        // The page comes back as it opens: the cursor on the row that changes nothing.
+        s.suggest.page = SuggestPage.One
+        s.palette.cursor = 0
+        s.palette.first = 0
+    }
+    s.suggest.target = move fresh
+    if moved { suggest_learn(mut s) }
+}
+
+/// One read of the round answered. From a read of one account only that account's
+/// suggestions are taken, and from any read only those of accounts the round covers. When
+/// the last read has answered the list is the service's own, in its own order.
+fn suggest_listed(mut s: Shell, account: str, recs: Vec<SuggestRec>) {
+    // The place on screen is no longer the one this round was begun for.
+    if !suggest_same_cover(suggest_cover(s), s.suggest.cover) {
+        suggest_restart(mut s)
+        return
+    }
+    for r in recs {
+        if account != "" && r.account != account { continue }
+        if !s.suggest.cover.accounts.contains(r.account) { continue }
+        if suggest_find(s.suggest.gathered, r.id) is .Some(_) { continue }
+        s.suggest.gathered.push(r.clone())
+    }
+    if s.suggest.owed > 0 { s.suggest.owed -= 1 }
+    if s.suggest.owed > 0 { return }
+    let items: Vec<SuggestRec> = []
+    std.mem.swap(mut items, mut s.suggest.gathered)
+    // One read is in the service's own order already; several accounts' reads are put in it.
+    if !s.suggest.cover.whole && s.suggest.cover.accounts.len() > 1 { suggest_rank(mut items) }
+    if items.len() > SUGGEST_MAX { items.truncate(SUGGEST_MAX) }
+    let covered = s.suggest.cover.accounts.clone()
+    suggest_keep_gone(mut s.suggest.gone, items, covered)
+    s.suggest.items = move items
+    s.suggest.asking = false
+    s.suggest.loaded = true
+    s.suggest.fault = ""
+    suggest_follow(mut s)
+    if s.suggest.again { suggest_begin(mut s) }
+    palette_refresh(mut s)
+}
+
+/// What the service has learned about the sender whose page is open. None: it keeps nothing
+/// about them that this page could read.
+fn suggest_taught(mut s: Shell, found: Option<SuggestInsight>) {
+    if found is .Some(insight) {
+        s.suggest.insight = insight.clone()
+        s.suggest.learned = SuggestLearned.Here
+    } else {
+        s.suggest.insight = SuggestInsight {}
+        s.suggest.learned = SuggestLearned.Failed
+    }
+    if suggest_live(s) { palette_refresh(mut s) }
+}
+
+/// What the notice says of a change the service kept: with the sender's name where the
+/// sentence still fits the notice's one line.
+fn suggest_said(action: SuggestAction, name: str) -> str {
+    let named = match action {
+        .Feed => "${name}'s mail goes to Feed now."
+        .Other => "${name}'s mail goes to Other now."
+        .Important => "${name}'s mail goes to Important now."
+        .Keep => "${name} stays in Important."
+        .Leave => ""
+    }
+    if named.len() <= SUGGEST_NOTICE_FIT { return named }
+    match action {
+        .Feed => "Their mail goes to Feed now."
+        .Other => "Their mail goes to Other now."
+        .Important => "Their mail goes to Important now."
+        .Keep => "They stay in Important."
+        .Leave => ""
+    }
+}
+
+/// The service kept what was asked for a suggestion: no change for it is on its way anymore,
+/// and it is not one the service's list holds.
+fn suggest_kept(mut s: Shell, id: str) {
+    suggest_settle(mut s.suggest.gone, id)
+    if suggest_find(s.suggest.items, id) is .Some(i) { let _ = s.suggest.items.remove(i) ?? SuggestRec {} }
+}
+
+/// The service kept a change: now it is said. It filed their conversations anew, so the
+/// folders' counts and the list on screen are read again, and the menu's own list with them.
+fn suggest_applied(mut s: Shell, id: str, action: SuggestAction, name: str) {
+    suggest_kept(mut s, id)
+    s.say(suggest_said(action, name), .Quiet, "", .Nothing, 4000)
+    request(mut s, .Directory)
+    list_refresh(mut s)
+    if suggest_live(s) {
+        suggest_read(mut s)
+        palette_refresh(mut s)
+    }
+}
+
+/// The service dismissed a suggestion. No mail changed.
+fn suggest_dismissed(mut s: Shell, id: str, name: str) {
+    suggest_kept(mut s, id)
+    let named = "Dismissed the suggestion for ${name}."
+    s.say(if named.len() <= SUGGEST_NOTICE_FIT { named } else { "Suggestion dismissed." }, .Quiet, "", .Nothing, 4000)
+    if suggest_live(s) {
+        suggest_read(mut s)
+        palette_refresh(mut s)
+    }
+}
+
+/// An answer to one of the menu's requests. False for one that is not shaped as its command
+/// answers: that is handled as a refusal.
+pub fn suggest_answer(mut s: Shell, ask: SuggestAsk, tag: str, data: std.json.Value) -> bool {
+    match ask {
+        .Read { account, .. } => {
+            if tag != "Recommendations" || !(data is .List { .. }) { return false }
+            suggest_listed(mut s, account, suggest_recs(data))
+        }
+        .Why { account, sender, .. } => {
+            if tag != "SenderInsights" || !(data is .List { .. }) { return false }
+            suggest_taught(mut s, suggest_insight(data, account, sender))
+        }
+        .Apply { id, action, name } => {
+            if tag != "Configured" { return false }
+            suggest_applied(mut s, id, action, name)
+        }
+        .Dismiss { id, name } => {
+            if tag != "Configured" { return false }
+            suggest_dismissed(mut s, id, name)
+        }
+    }
+    true
+}
+
+/// A list that could not be read: the menu's line says why, and the round's other reads are
+/// for nothing. Rows read before stay as they were, and where they stand in that line's
+/// place a service that is away is left to the wire to say (`wire_down`), as it is for the
+/// list of conversations.
+fn suggest_unread(mut s: Shell, why: str, away: bool) -> str {
+    s.suggest.round += 1
+    s.suggest.owed = 0
+    s.suggest.gathered.clear()
+    s.suggest.asking = false
+    s.suggest.again = false
+    s.suggest.fault = why.clone()
+    if !suggest_live(s) { return "" }
+    palette_refresh(mut s)
+    if away && s.palette.items.len() > 0 { why.clone() } else { "" }
+}
+
+/// What a refused change says. It is always said: where the service is away the wire says
+/// that once at most and nothing after, so the change's own words are said here and stand
+/// (as the outbox's do, outgoing.blood `og_failed`), and "" comes back.
+fn suggest_refusal(mut s: Shell, words: str, away: bool) -> str {
+    if !away { return words.clone() }
+    s.say(words, .Bad, "", .Nothing, 6000)
+    ""
+}
+
+/// A refused change is taken back: the suggestion is listed as before, and the list is read
+/// again unless the service is away.
+fn suggest_refused(mut s: Shell, id: str, name: str, away: bool) {
+    suggest_settle(mut s.suggest.gone, id)
+    // An account the service doesn't know: what it does know is read again.
+    if name == "Invalid" { request(mut s, .Directory) }
+    if suggest_live(s) {
+        if !away { suggest_read(mut s) }
+        palette_refresh(mut s)
+    }
+}
+
+/// A refused request. A read's failure is said in the menu itself, so "" comes back; a
+/// refused change is put back as it was and the notice's words come back: the service's own
+/// reason where it gave one the client has words for, else what could not be done (that too
+/// when the service is away: `suggest_refusal`). `Stale` is the service saying it no longer
+/// offers that suggestion.
+pub fn suggest_failed(mut s: Shell, ask: SuggestAsk, err: std.json.Value) -> str {
+    let why = fault_words(err)
+    let name = wire_string(err)
+    let away = name == "Closed" || name == "Offline"
+    let known = why != fault_words(std.json.Value.Null)
+    match ask {
+        .Read { .. } => suggest_unread(mut s, why, away)
+        .Why { .. } => {
+            s.suggest.learned = SuggestLearned.Failed
+            if suggest_live(s) { palette_refresh(mut s) }
+            // The page says it couldn't be read; a service that is away is said once, by the wire.
+            if away { why } else { "" }
+        }
+        .Apply { id, .. } => {
+            suggest_refused(mut s, id, name, away)
+            if name == "Stale" { return SUGGEST_CHANGED_WORDS }
+            if known && !away { return why }
+            suggest_refusal(mut s, "Couldn't apply that suggestion.", away)
+        }
+        .Dismiss { id, .. } => {
+            suggest_refused(mut s, id, name, away)
+            if name == "Stale" { return SUGGEST_GONE_WORDS }
+            if known && !away { return why }
+            suggest_refusal(mut s, "Couldn't dismiss that suggestion.", away)
+        }
+    }
+}
+
+/// The mailbox changed (a notice from the service): the menu's list is read again in its
+/// place, once the round on its way has answered, and after one that failed too.
+pub fn suggest_changed(mut s: Shell, list: bool) {
+    if !list || !suggest_live(s) { return }
+    if s.suggest.asking || s.suggest.loaded || s.suggest.fault != "" { suggest_read(mut s) }
+}
+
+/// Before every frame (shell.blood `prepare`): the menu follows the place on screen. The list
+/// can go elsewhere under the menu (a notification's inbox, a label deleted, a space removed);
+/// a place that covers other accounts than the menu's rows were read for is read anew, so the
+/// rows of a place that was left are never the ones on screen. True when it was.
+pub fn suggest_sync(mut s: Shell) -> bool {
+    if !suggest_live(s) || suggest_same_cover(suggest_cover(s), s.suggest.cover) { return false }
+    suggest_restart(mut s)
+    true
+}
+
+/// The directory was read (wire.blood): while the menu is up its rows follow the accounts as
+/// they stand now, and a place that covers other accounts than were read is read anew.
+pub fn suggest_directory(mut s: Shell) {
+    if !suggest_live(s) { return }
+    if suggest_same_cover(suggest_cover(s), s.suggest.cover) && (s.suggest.asking || s.suggest.loaded) {
+        palette_refresh(mut s)
+        return
+    }
+    suggest_restart(mut s)
+}

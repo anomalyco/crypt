@@ -1,0 +1,177 @@
+/// The rows, the words and the banner of Cleanup's Mark done (cleanup.blood has its state and
+/// steps): the row on a sender's own page, the question's rows, what the menu's field says,
+/// and the banner the question stands under, which says who it is about, how many
+/// conversations and where. The sheet, its field and its rows are the command menu's own
+/// (palette.blood), and the banner has the outbox's look (outgoing_menu.blood `om_banner`),
+/// as a suggestion's has (suggest_menu.blood).
+namespace crypt
+
+// The words.
+
+/// Where their mail is marked done: "Work's inbox", "your inbox", "Work's inbox in Clients".
+/// `first`: the words begin their line.
+fn cleanup_where(scope: CleanScope, first: bool) -> str {
+    let inbox = if scope.label != "" { "${scope.label}'s inbox" } else if first { "Your inbox" } else { "your inbox" }
+    if scope.space == "" { return inbox }
+    "${inbox} in ${scope.space}"
+}
+
+/// What the answer would do, said whole before it is asked of the service: how many of their
+/// conversations, and where.
+fn cleanup_change(q: CleanAsked) -> str {
+    let place = cleanup_where(q.scope, false)
+    if q.unsubscribe {
+        let to = first_words(q.unsub_to, 48)
+        if q.count == 1 { return "An unsubscribe email to ${to} will be queued, and their conversation in ${place} will be marked done." }
+        return "An unsubscribe email to ${to} will be queued, and all ${fmt_count(q.count)} of their conversations in ${place} will be marked done."
+    }
+    if q.count == 1 { return "Their conversation in ${place} will be marked done." }
+    "All ${fmt_count(q.count)} of their conversations in ${place} will be marked done."
+}
+
+/// What the menu's field says on the question, and the sheet's name for a screen reader: the
+/// question itself, or who it would be about while there is nothing to ask.
+pub fn cleanup_hint(s: Shell) -> str {
+    let q = s.screening.clean.asked
+    if q.ready && q.unsubscribe { return "Unsubscribe and mark ${screening_count(q.count)} done?" }
+    if q.ready { return "Mark ${screening_count(q.count)} done?" }
+    first_words(q.name, 56)
+}
+
+// The rows.
+
+/// The row on a Cleanup sender's own page, after their mail's own row: Return on a page just
+/// opened marks nothing done. It ends in "…" because it asks first. Only the mailbox this
+/// process keeps has it.
+pub fn cleanup_sender_row(s: Shell, query: str, account: str, sender: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if !cleanup_offered(s) { return }
+    let place = screening_place(s, account)
+    let detail = if place == "" { "All of their mail in the inbox" } else { "${place} · all of their mail in the inbox" }
+    pal_offer(mut table, mut hits, query, "Mark done…", detail, "", "archive clear sweep everything",
+        screening_do(.Ask { account: account.clone(), sender: sender.clone() }))
+    if s.may_send(account) {
+        if cleanup_find(s.screening.clean.groups, account, sender) is .Some(gi) {
+            let to = s.screening.clean.groups[gi].unsub_to
+            if to != "" {
+                pal_offer(mut table, mut hits, query, "Unsubscribe and mark all done…", first_words(to, 48), "",
+                    "unsubscribe list stop mailing archive clear sweep",
+                    screening_do(.Ask { account: account.clone(), sender: sender.clone(), unsubscribe: true }))
+            }
+        }
+    }
+}
+
+/// The question's rows: leaving their mail where it is first, so Return alone changes
+/// nothing, then the change itself, which names how many conversations and where. Its field
+/// takes no words (reduce.blood `red_palette_edit`), so nothing typed filters them. While
+/// there is nothing to ask (the list is being read again, or their mail can't be marked done
+/// here) the one row is the way back to their page, under the banner that says why.
+pub fn cleanup_sure_rows(s: Shell, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let q = s.screening.clean.asked
+    if !q.ready {
+        pal_offer(mut table, mut hits, "", "Back", "", "", "",
+            screening_do(.Pick { account: q.account.clone(), sender: q.sender.clone() }))
+        return
+    }
+    pal_offer(mut table, mut hits, "", "Leave them in the inbox", "", "", "",
+        screening_do(.Pick { account: q.account.clone(), sender: q.sender.clone() }))
+    if q.unsubscribe {
+        pal_offer(mut table, mut hits, "", "Unsubscribe and mark ${screening_count(q.count)} done",
+            first_words(q.unsub_to, 48), "", "",
+            screening_do(.Done { account: q.account.clone(), sender: q.sender.clone(), count: q.count, rev: q.rev, unsubscribe: true }))
+    } else {
+        pal_offer(mut table, mut hits, "", "Mark ${screening_count(q.count)} done", cleanup_where(q.scope, true), "", "",
+            screening_do(.Done { account: q.account.clone(), sender: q.sender.clone(), count: q.count, rev: q.rev }))
+    }
+}
+
+// The drawing.
+
+/// Who the question is about, after their name: their address where the name is not it, and
+/// their account where the directory has several.
+fn cleanup_tail(s: Shell, q: CleanAsked) -> str {
+    let place = screening_place(s, q.account)
+    if q.name == q.sender { return place }
+    if place == "" { return q.sender.clone() }
+    "${q.sender} · ${place}"
+}
+
+/// What the banner says over the question: who it is about, then what the answer would do,
+/// or why there is nothing to ask.
+fn cleanup_about(s: Shell) -> SuggestAbout {
+    let q = s.screening.clean.asked
+    if q.account == "" { return SuggestAbout {} }
+    let head = first_words(q.name, 48)
+    let tail = cleanup_tail(s, q)
+    if q.ready { return SuggestAbout { head, tail, note: cleanup_change(q) } }
+    if q.why != "" { return SuggestAbout { head, tail, note: q.why.clone(), mood: Mood.Warn } }
+    // Cleanup's list is being read again; one that could not be read says why.
+    if s.screening.asking { return SuggestAbout { head, tail, note: CLEANUP_CHECKING } }
+    let why = if s.screening.fault != "" { s.screening.fault.clone() } else { CLEANUP_UNCHECKED }
+    SuggestAbout { head, tail, note: why, mood: Mood.Warn }
+}
+
+/// The banner over the question, as a suggestion's question has it (suggest_menu.blood
+/// `suggest_banner`): who, then what the answer would do, on the rows' text edge with a
+/// hairline under it. It is no row: nothing in it is pressed, and a screen reader hears it
+/// once, as one sentence. Its second line wraps; in a short window it gives lines up so a
+/// row always has its place. Returns the row slots it takes of `room`.
+fn cleanup_banner(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) -> u64 {
+    let a = cleanup_about(s)
+    if a.head.len() == 0 { return 0 }
+    let wide = om_room(s)
+    let lines = om_note_lines(a.note, wide)
+    let most: u64 = if room > 1 { room - 1 } else { 1 }
+    let tall = suggest_banner_h(lines)
+    while lines > 1 && lav_slots(tall) > most {
+        lines -= 1
+        tall = suggest_banner_h(lines)
+    }
+    let note_h = lav_note_h(lines)
+    let box = v.col("about", .Fill, .Fixed(tall), 0.0)
+    v.pad(insets(ROW_INSET + PAL_WORDS_X, (tall - LH_ROW - note_h) / 2.0, ROW_INSET + 12.0, 0.0))
+    v.describe(0, suggest_about_said(a))
+    let words = v.col("words", .Fill, .Fill, 0.0)
+    v.decorative()
+    // In a narrow window the name keeps the line to itself, cut where it ends.
+    let head_w = om_wide(a.head, PT_CONTROL)
+    let whole = head_w <= wide
+    let head_len: ui.slab.Len = if whole { .Hug } else { .Fill }
+    let tail = if whole { om_part(a.tail, PT_CONTROL, wide - head_w - 10.0) } else { "" }
+    let first = v.aligned("first", .Fill, .Hug, 10.0, .Baseline)
+    line(mut v, "head", a.head, head_len, LH_ROW, font(PT_CONTROL, ui.FACE_MEDIUM), k.text)
+    if tail.len() > 0 { line(mut v, "tail", tail, .Fill, LH_ROW, font(PT_CONTROL, ui.FACE_REGULAR), k.faint) }
+    v.end(move first)
+    if lines > 0 {
+        line(mut v, "note", a.note, .Fill, note_h, font(PT_META, ui.FACE_REGULAR), om_ink(k, a.mood, k.muted))
+    }
+    v.end(move words)
+    v.end(move box)
+    rule(mut v, "edge", k.hair)
+    lav_slots(tall)
+}
+
+/// The rows' block of the sheet while the question is up (palette.blood `pal_rows`): the
+/// banner, then the menu's own column of rows (`pal_row`) with the same pads and the window
+/// that follows the cursor. `room` is how many row slots fit; the rows get what the banner
+/// leaves, one at least.
+pub fn cleanup_draw(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) {
+    let taken = cleanup_banner(s, k, room, mut v)
+    let fit: u64 = if room > taken { room - taken } else { 1 }
+    let n = s.palette.items.len()
+    let list = v.col("rows", .Fill, .Hug, 0.0)
+    v.pad(insets(ROW_INSET, ROW_INSET, ROW_INSET, 6.0))
+    if n == 0 {
+        let cell = v.col("none", .Fill, .Fixed(PALETTE_ROW_H), 0.0)
+        v.pad(insets(PAL_WORDS_X, 13.5, PAL_WORDS_X, 0.0))
+        line(mut v, "why", CLEANUP_CHECKING, .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.muted)
+        v.end(move cell)
+    } else {
+        let cursor = std.num.min<u64>(s.palette.cursor, n - 1)
+        let first = std.num.min<u64>(s.palette.first, cursor)
+        if cursor >= first + fit { first = cursor + 1 - fit }
+        let end = std.num.min<u64>(n, first + fit)
+        for i in first..end { pal_row(s, k, s.palette.items[i], i, i == cursor, mut v) }
+    }
+    v.end(move list)
+}

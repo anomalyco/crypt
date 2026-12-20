@@ -1,0 +1,333 @@
+/// The store's three entry points: `init` (schema.blood), `demo` and `run`. `run` reads one
+/// command (the service API's `Command`, as JSON), does it inside one transaction and answers
+/// `{"ok": <Answer>}` or `{"err": <Fault>}`. A refused command leaves nothing behind.
+namespace post
+
+/// The commands that change the store. Each runs in an immediate (write) transaction; every
+/// other command reads one consistent snapshot.
+priv fn writes(name: str) -> bool {
+    name == "SubmitMail"
+        || name == "DismissRepair"
+        || name == "StarGoogleMessage" || name == "DisableGoogleWrites"
+        || name == "SubmitMailKeys"
+        || name == "SubmitMailAll"
+        || name == "MarkAllRead"
+        || name == "UndoMail"
+        || name == "Act"
+        || name == "Undo"
+        || name == "CreateLabel"
+        || name == "RenameLabel"
+        || name == "DeleteLabel"
+        || name == "UndoLabel"
+        || name == "BeginDraft"
+        || name == "PutDraft"
+        || name == "ContinueDraft"
+        || name == "ResolveDraft"
+        || name == "SaveDraft"
+        || name == "SaveDraftParts"
+        || name == "DiscardDraft"
+        || name == "UndoDiscardDraft"
+        || name == "AttachBytes"
+        || name == "AttachPart"
+        || name == "RemoveAttachment"
+        || name == "ReorderAttachments"
+        || name == "SendDraft"
+        || name == "SendLater"
+        || name == "Reschedule"
+        || name == "UndoSend"
+        || name == "DiscardHeldSend"
+        || name == "CancelSend"
+        || name == "DriveOutgoing"
+        || name == "RetrySend" || name == "SendAnyway"
+        || name == "BeginSendCheck" || name == "ConfirmSendCheck"
+        || name == "Append"
+        || name == "WatchThread" || name == "SetTask" || name == "CompleteTask"
+        || name == "AllowImages" || name == "ForbidImages" || name == "SetAutoImages"
+        || name == "Unsubscribe" || name == "SetAutoArchiveSignin" || name == "SweepExpiredSignin"
+        || name == "RenameAccount"
+        || name == "SetImapIdentity"
+        || name == "NoteIdentityCheck"
+        || name == "SetMailboxRole" || name == "ConfigureImapWrites"
+        || name == "SetDefaultFrom"
+        || name == "AddSenderAlias" || name == "RemoveSenderAlias"
+        || name == "Remove"
+        || name == "Open"
+        || org_writes(name)
+        || name == "RespondInvitation"
+        || sender_writes(name)
+}
+
+/// Each handler reads its arguments from `args` (the value under the command's name; Null for
+/// a command with none) and writes the whole Answer as the next value of `out`.
+priv fn route(mut db: sqlite.Db, name: str, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if name == "Directory" { q_directory(mut db, args, now_ms, mut out)? }
+    else if name == "DismissRepair" {
+        if !(args is .Null) { fail invalid() }
+        db.exec("DELETE FROM meta WHERE k='search_repair'")?
+        if db.changes() != 0 { let _ = bump(mut db)? }
+        out.text("Configured")
+    }
+    else if name == "View" { q_view(mut db, args, now_ms, mut out)? }
+    else if name == "ConversationTriage" { conversation_triage(mut db, args, now_ms, mut out)? }
+    else if name == "SearchServer" {
+        let (_, scope, _) = search_request(mut db, args)?
+        searched_mail(mut db, scope, [], mut out)?
+    }
+    else if name == "CleanDrafts" || name == "TestSmtp" || name == "CheckStep" || name == "CompareGoogleStar" || name == "LookUpMessages"
+        || name == "Sync" || name == "SyncPages" || name == "CheckNew" || name == "RefreshIdentities"
+        || name == "ProviderFacts" { fail offline() }
+    else if name == "Probe" { evidence_unreachable(mut db, args)? }
+    else if name == "Summaries" { q_summaries(mut db, args, now_ms, mut out)? }
+    else if name == "WatchThread" { watch_thread(mut db, args, now_ms, mut out)? }
+    else if name == "WatchedThreads" { list_watched(mut db, mut out)? }
+    else if name == "SetTask" || name == "CompleteTask" { edit_task(mut db, args, name == "CompleteTask", mut out)? }
+    else if name == "Tasks" { list_tasks(mut db, args, mut out)? }
+    else if name == "SentCounts" { sent_counts(mut db, args, mut out)? }
+    else if name == "MonthCounts" { q_month_counts(mut db, args, now_ms, mut out)? }
+    else if name == "SearchMail" { q_search_mail(mut db, args, now_ms, mut out)? }
+    else if name == "Search" { q_search(mut db, args, now_ms, mut out)? }
+    else if name == "SearchSelection" { adv_search_selection(mut db, args, now_ms, mut out)? }
+    else if name == "StackPreview" { adv_stack_preview(mut db, args, now_ms, mut out)? }
+    else if name == "SearchMessages" { advm_search_messages(mut db, args, now_ms, mut out)? }
+    else if name == "InboxSplits" { advs_inbox_splits(mut db, args, now_ms, mut out)? }
+    else if name == "FindInConversation" { q_find_in_conversation(mut db, args, now_ms, mut out)? }
+    else if name == "Locate" { q_locate(mut db, args, now_ms, mut out)? }
+    else if name == "LocateMail" { q_locate_mail(mut db, args, now_ms, mut out)? }
+    else if name == "SubmitMail" { ch_submit_mail(mut db, args, now_ms, mut out)? }
+    else if name == "SubmitMailKeys" { ch_submit_mail_keys(mut db, args, now_ms, mut out)? }
+    else if name == "SubmitMailAll" { ch_submit_mail_all(mut db, args, now_ms, mut out)? }
+    else if name == "MarkAllRead" { ma_mark_all_read(mut db, args, now_ms, mut out)? }
+    else if name == "UndoMail" { org_undo(mut db, args, false, now_ms, mut out)? }
+    else if name == "Act" { ch_act(mut db, args, now_ms, mut out)? }
+    else if name == "Undo" { org_undo(mut db, args, true, now_ms, mut out)? }
+    else if name == "MailSummary" { ch_mail_summary(mut db, args, now_ms, mut out)? }
+    else if name == "MailReceipt" { ch_mail_receipt(mut db, args, now_ms, mut out)? }
+    else if name == "StarGoogleMessage" { activity_star_google(mut db, args, now_ms, mut out)? }
+    else if name == "DisableGoogleWrites" {
+        wi_disable_google(mut db, args, now_ms, mut out)?
+        // What its drafts had waiting for a flush goes with the right to change the account.
+        let _ = dj_withdraw(mut db, want_text(args, "account")?, now_ms)?
+    }
+    else if name == "SubmitMailBatch" { activity_submit_mail_batch(mut db, args, now_ms, mut out)? }
+    else if name == "BulkParts" { activity_bulk_parts(mut db, args, now_ms, mut out)? }
+    else if name == "TrashMessages" { activity_trash_messages(mut db, args, now_ms, mut out)? }
+    else if name == "WatchEvents" { activity_watch_events(mut db, args, now_ms, mut out)? }
+    else if name == "CreateLabel" { lb_create_label(mut db, args, now_ms, mut out)? }
+    else if name == "RenameLabel" { lb_rename_label(mut db, args, now_ms, mut out)? }
+    else if name == "DeleteLabel" { lb_delete_label(mut db, args, now_ms, mut out)? }
+    else if name == "LabelImpact" { lb_label_impact(mut db, args, now_ms, mut out)? }
+    else if name == "UndoLabel" { lb_undo_label(mut db, args, now_ms, mut out)? }
+    else if name == "BeginDraft" { dr_begin_draft(mut db, args, now_ms, mut out)? }
+    else if name == "PutDraft" { dr_put_draft(mut db, args, now_ms, mut out)? }
+    else if name == "ContinueDraft" { cd_continue_draft(mut db, args, now_ms, mut out)? }
+    else if name == "SaveDraft" { dr_save_draft(mut db, args, now_ms, mut out)? }
+    else if name == "SaveDraftParts" { dr_save_draft_parts(mut db, args, now_ms, mut out)? }
+    else if name == "GetDraft" { dr_read_draft(mut db, args, now_ms, mut out)? }
+    else if name == "ResolveDraft" { dj_resolve_draft(mut db, args, now_ms, mut out)? }
+    else if name == "ListDrafts" { dr_list_drafts(mut db, args, now_ms, mut out)? }
+    else if name == "DraftRows" { dr_draft_rows(mut db, args, now_ms, mut out)? }
+    else if name == "DiscardDraft" { dr_discard_draft(mut db, args, now_ms, mut out)? }
+    else if name == "UndoDiscardDraft" { dr_undo_discard_draft(mut db, args, now_ms, mut out)? }
+    else if name == "FlushDraft" { dr_flush_draft(mut db, args, now_ms, mut out)? }
+    else if name == "AttachBytes" { dr_attach_bytes(mut db, args, now_ms, mut out)? }
+    else if name == "AttachPart" { dr_attach_part(mut db, args, now_ms, mut out)? }
+    else if name == "RemoveAttachment" { dr_remove_attachment(mut db, args, now_ms, mut out)? }
+    else if name == "ReorderAttachments" { dr_reorder_attachments(mut db, args, now_ms, mut out)? }
+    else if name == "SendDraft" { ob_send_draft(mut db, args, now_ms, mut out)? }
+    else if name == "SendLater" { ob_send_later(mut db, args, now_ms, mut out)? }
+    else if name == "Reschedule" { ob_reschedule(mut db, args, now_ms, mut out)? }
+    else if name == "UndoSend" { ob_undo_send(mut db, args, now_ms, mut out)? }
+    else if name == "DiscardHeldSend" { ob_discard_held_send(mut db, args, now_ms, mut out)? }
+    else if name == "CancelSend" { ob_cancel_send(mut db, args, now_ms, mut out)? }
+    else if name == "DriveOutgoing" { ob_drive_outgoing(mut db, args, now_ms, mut out)? }
+    else if name == "RetrySend" { ob_retry_send(mut db, args, now_ms, mut out)? }
+    else if name == "SendAnyway" { ob_send_anyway(mut db, args, now_ms, mut out)? }
+    else if name == "BeginSendCheck" { send_check_begin(mut db, args, now_ms, mut out)? }
+    else if name == "ConfirmSendCheck" { send_check_confirm(mut db, args, now_ms, mut out)? }
+    else if name == "Outgoing" { ob_outgoing(mut db, args, now_ms, mut out)? }
+    else if name == "ListOutgoing" { ob_list_outgoing(mut db, args, now_ms, mut out)? }
+    else if name == "Append" { in_append(mut db, args, now_ms, mut out)? }
+    else if name == "NewMail" { in_new_mail(mut db, args, now_ms, mut out)? }
+    else if name == "People" { in_people(mut db, args, now_ms, mut out)? }
+    else if name == "SetImapIdentity" { sender_imap_name(mut db, args, mut out)? }
+    else if name == "NoteIdentityCheck" { sender_check(mut db, args, now_ms, mut out)? }
+    else if name == "Unreadable" || name == "RetryUnreadable" { unreadable_list(mut db, args, name == "RetryUnreadable", mut out)? }
+    else if name == "SetMailboxRole" || name == "ConfigureImapWrites" {
+        filing_set(mut db, args, name == "ConfigureImapWrites", now_ms, mut out)?
+    }
+    else if name == "SetDefaultFrom" { sender_select(mut db, args, mut out)? }
+    else if name == "AddSenderAlias" { sender_alias_add(mut db, args, mut out)? }
+    else if name == "RemoveSenderAlias" { sender_alias_remove(mut db, args, mut out)? }
+    else if name == "RenameAccount" { in_rename_account(mut db, args, now_ms, mut out)? }
+    else if name == "Remove" { in_remove(mut db, args, now_ms, mut out)? }
+    else if name == "Reader" { rd_reader(mut db, args, now_ms, mut out)? }
+    else if name == "ReaderWithBodies" { rd_reader_with_bodies(mut db, args, now_ms, mut out)? }
+    else if name == "ReaderTail" { rd_reader_tail(mut db, args, now_ms, mut out)? }
+    else if name == "ReaderEarlier" { rd_reader_earlier(mut db, args, now_ms, mut out)? }
+    else if name == "RichBody" { rd_rich_body(mut db, args, now_ms, mut out)? }
+    else if name == "Body" { rd_body(mut db, args, now_ms, mut out)? }
+    else if name == "Hydrate" { rd_hydrate(mut db, args, now_ms, mut out)? }
+    else if name == "Files" { fl_files(mut db, args, now_ms, mut out)? }
+    else if name == "Attachment" { fl_attachment(mut db, args, now_ms, mut out)? }
+    else if name == "ImageSenders" { detail_image_senders(mut db, args, now_ms, mut out)? }
+    else if name == "AllowImages" { detail_allow_images(mut db, args, now_ms, mut out)? }
+    else if name == "ForbidImages" { detail_forbid_images(mut db, args, now_ms, mut out)? }
+    else if name == "SetAutoImages" { detail_set_auto_images(mut db, args, now_ms, mut out)? }
+    else if name == "Unsubscribe" { detail_unsubscribe(mut db, args, now_ms, mut out)? }
+    else if name == "SetAutoArchiveSignin" { detail_set_auto_archive_signin(mut db, args, now_ms, mut out)? }
+    else if name == "SweepExpiredSignin" { detail_sweep_expired_signin(mut db, args, now_ms, mut out)? }
+    else if name == "Discover" { dc_discover(args, mut out)? }
+    else if name == "DiscoverAccount" { dc_discover_account(args, mut out)? }
+    else if name == "Open" { open(mut db, args, now_ms, mut out)? }
+    else if name == "Invitation" { cal_invitation(mut db, args, now_ms, mut out)? }
+    else if name == "RespondInvitation" { cal_respond_invitation(mut db, args, now_ms, mut out)? }
+    else if name == "Agenda" { cal_agenda(mut db, args, now_ms, mut out)? }
+    else if name == "Know" { know_route(mut db, args, now_ms, mut out)? }
+    else if name == "CloseReader" || name == "CloseReaderFor" { out.text("NoChange") }
+    else if name == "ListChanges" { changes_unkept(mut out) }
+    else if name == "SetForeground" || name == "NetworkChanged" || name == "DownloadAnyway" {
+        path_change(mut db, name, args, mut out)?
+    }
+    else if name == "VisibleScope" || name == "RowsInView" || name == "CheckNow" { out.text("Configured") }
+    else if org_route(mut db, name, args, now_ms, mut out)? { () }
+    else if sender_route(mut db, name, args, now_ms, mut out)? { () }
+    else { fail invalid() }
+}
+
+/// ListChanges: this store keeps no feed of row changes, which the contract answers with no
+/// feed at all: the client reads its list again.
+priv fn changes_unkept(mut out: Out) {
+    out.obj()
+    out.field_null("Changes")
+    out.end_obj()
+}
+
+/// Open: the conversation's unread messages are marked read (one undoable op), then its reader
+/// page is answered with that op. `view` and `revision` are not needed for that here.
+priv fn open(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let key: Key = want_key(args, "key")?
+    let undo: Option<i64> = ch_open(mut db, key.account, key.id, now_ms)?
+    sender_opened(mut db, key.account, key.id, now_ms)?
+    out.obj()
+    out.key("Opened")
+    out.obj()
+    out.key("reader")
+    rd_page(mut db, key.account, key.id, now_ms, mut out)?
+    out.field_opt_int("undo", undo)
+    out.end_obj()
+    out.end_obj()
+}
+
+/// Runs the command, turning a typed refusal into a value so the caller can roll back.
+priv fn attempt(mut db: sqlite.Db, name: str, args: std.json.Value, now_ms: u64, mut out: Out) -> Option<Fault> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    try {
+        route(mut db, name, args, now_ms, mut out)?
+        Option<Fault>.None
+    } catch {
+        Fault { kind, provider, reason, seconds } => .Some(Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }),
+        _ => ?,
+    }
+}
+
+/// Does one command. `command` is the JSON of a service `Command` ("Directory",
+/// {"View": {…}}) or of this store's own import, {"Append": {…}}; `now_ms` is the caller's
+/// clock (UTC ms). The answer is `{"ok": <Answer>}` or `{"err": <Fault>}`, as the service's
+/// reply frame carries them. A command is all or nothing: a fault or a database error rolls
+/// back everything it did. A database held by another connection answers `{"err":"Busy"}`;
+/// any other database error fails as itself, after the rollback. A database that is not this
+/// store (`init` was not called on it, or another program made it) fails before anything is read.
+///
+/// These commands are a person's: none of them hands mail to a server, takes its answer or
+/// settles a change at a provider. Those transitions belong to the typed transport API
+/// (remote.blood), which no client command reaches.
+pub fn run(mut db: sqlite.Db, command: str, now_ms: u64) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    require_current(mut db)?
+    let parsed: std.json.Value = std.json.decode_value_bytes(command, 64) ?? std.json.Value.Null
+    let asked: Variant = as_variant(parsed) catch { Fault { .. } => return err_text(invalid()) }
+    let name: str = asked.name.clone()
+    let args: std.json.Value = asked.value.clone()
+    if name.len() == 0 { return err_text(invalid()) }
+    try { run_once(mut db, name, args, now_ms)? } catch {
+        err => {
+            // SQLITE_CORRUPT_VTAB from a read-only full-text query. The
+            // transaction has rolled back; only this read may be tried again.
+            if err.extended == 267 && (name == "Search" || name == "SearchMail" || name == "SearchMessages" || name == "Know")
+                && recover_search(mut db, now_ms, true)? {
+                return run_once(mut db, name, args, now_ms)?
+            }
+            fail err
+        }
+    }
+}
+
+priv fn run_once(mut db: sqlite.Db, name: str, args: std.json.Value, now_ms: u64) -> str
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let begun: Option<sqlite.SqliteError> = try {
+        db.exec(if writes(name) || activity_writes(name, args) { "BEGIN IMMEDIATE" } else { "BEGIN" })?
+        Option<sqlite.SqliteError>.None
+    } catch {
+        err => .Some(err),
+    }
+    if begun is .Some(err) {
+        if is_busy(err) { return err_text(Fault { kind: .Busy }) }
+        fail sqlite.SqliteError { kind: err.kind, extended: err.extended, offset: err.offset, message: err.message.clone() }
+    }
+    let out: Out = Out.new()
+    out.obj()
+    out.key("ok")
+    let refused: Option<Fault> = try {
+        attempt(mut db, name, args, now_ms, mut out)?
+    } catch {
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    if refused is .Some(fault) {
+        rollback_quiet(mut db)
+        return err_text(fault)
+    }
+    try {
+        db.exec("COMMIT")?
+    } catch {
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    out.end_obj()
+    out.finish()
+}
+
+/// When the store next has something of its own to do: a snoozed conversation to bring back,
+/// a follow-up whose time comes (UTC ms; a time already past means now). None when nothing
+/// waits. The host's timer: at that time, and once at every start, send `run` the command
+/// `"LaterNow"`, then ask again. Ask again too after any command that answered `ok`, since
+/// a snooze or a follow-up set by it may be sooner. Right after a `"LaterNow"` the answer is
+/// always later than that command's `now_ms` (what it could not bring back is due again a
+/// minute on), so the timer never spins. Reads only.
+pub fn next_wake(mut db: sqlite.Db) -> Option<u64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    require_current(mut db)?
+    let .Some(at) = org_later_next(mut db)? else { return .None }
+    .Some(if at < 0 { 0 } else { at.to_u64() })
+}
+
+/// Fills an empty store with the built-in sample mailbox (fictional people at example.invalid),
+/// in one transaction. A store that already has an account is left exactly as it is, and a
+/// database that is not this store fails untouched. Only for the app's explicit "show me a
+/// sample" choice: nothing calls it by itself.
+pub fn demo(mut db: sqlite.Db, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    require_current(mut db)?
+    db.exec("BEGIN IMMEDIATE")?
+    try {
+        if get_int(mut db, "SELECT count(*) FROM accounts", [])? == 0 {
+            in_demo(mut db, now_ms)?
+        }
+        db.exec("COMMIT")?
+    } catch {
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+}

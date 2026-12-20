@@ -1,0 +1,406 @@
+/// What every part of the store shares: statement helpers, the mail revision, accounts and
+/// their mailboxes, list scopes, and `refresh_thread`, which keeps everything derived from a
+/// conversation's messages true.
+namespace post
+
+/// Binds `params` to `?1`, `?2`, … of a prepared statement.
+pub fn bind(mut st: sqlite.Stmt, params: Vec<sqlite.Value>) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    for i in 0..params.len() {
+        let at: u32 = (i + 1).to_u32()
+        match params[i] {
+            .Null => st.bind_null(at)?,
+            .Int { value } => st.bind_int(at, value)?,
+            .UInt { value } => st.bind_u64(at, value)?,
+            .Real { value } => st.bind_real(at, value)?,
+            .Bool { value } => st.bind_bool(at, value)?,
+            .Text { value } => st.bind_text(at, value)?,
+            .Blob { value } => st.bind_blob(at, value)?,
+        }
+    }
+}
+
+/// A text parameter, or NULL for `None`.
+pub fn text_or_null(value: Option<str>) -> sqlite.Value {
+    match value {
+        .Some(s) => .Text(s.clone()),
+        .None => .Null,
+    }
+}
+
+/// An integer parameter, or NULL for `None`.
+pub fn int_or_null(value: Option<i64>) -> sqlite.Value {
+    match value {
+        .Some(n) => .Int(n),
+        .None => .Null,
+    }
+}
+
+/// Runs one statement to its end with `params` bound.
+pub fn exec(mut db: sqlite.Db, sql: str, params: Vec<sqlite.Value>) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare(sql)?
+    defer { let _ = try st.close() }
+    bind(mut st, params)?
+    while st.step()? { () }
+}
+
+/// The first column of the first row as an integer; None when there is no row or it is NULL.
+pub fn find_int(mut db: sqlite.Db, sql: str, params: Vec<sqlite.Value>) -> Option<i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare(sql)?
+    defer { let _ = try st.close() }
+    bind(mut st, params)?
+    if !st.step()? { return .None }
+    if st.is_null(0)? { return .None }
+    .Some(st.int(0)?)
+}
+
+/// The first column of the first row as text; None when there is no row or it is NULL.
+pub fn find_text(mut db: sqlite.Db, sql: str, params: Vec<sqlite.Value>) -> Option<str> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare(sql)?
+    defer { let _ = try st.close() }
+    bind(mut st, params)?
+    if !st.step()? { return .None }
+    if st.is_null(0)? { return .None }
+    .Some(st.text(0)?)
+}
+
+/// A count or a sum: the first column of the first row, 0 when there is no row or it is NULL.
+pub fn get_int(mut db: sqlite.Db, sql: str, params: Vec<sqlite.Value>) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    find_int(mut db, sql, params)? ?? 0
+}
+
+/// Whether the query has a row.
+pub fn has_row(mut db: sqlite.Db, sql: str, params: Vec<sqlite.Value>) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare(sql)?
+    defer { let _ = try st.close() }
+    bind(mut st, params)?
+    st.step()?
+}
+
+/// Another connection holds the database: nothing was done, and asking again later can work.
+pub fn is_busy(err: sqlite.SqliteError) -> bool {
+    err.kind is sqlite.ErrorKind.Busy || err.kind is sqlite.ErrorKind.BusySnapshot || err.kind is sqlite.ErrorKind.Locked
+}
+
+/// Ends a failed transaction. A rollback that fails too leaves nothing more to do here: the
+/// failure that led to it is the one reported.
+pub fn rollback_quiet(mut db: sqlite.Db) needs { sqlite.SqliteSys } {
+    let _ = try db.exec("ROLLBACK")
+}
+
+/// The mail revision: what `Directory`, `View`, a reader and every action name. It changes
+/// whenever mail does (messages, flags, placements, mailboxes), never for drafts or the outbox.
+pub fn revision(mut db: sqlite.Db) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    get_int(mut db, "SELECT n FROM meta WHERE k = 'revision'", [])?.to_u64()
+}
+
+/// Moves the mail revision on and answers the new one. A command that changed mail calls it
+/// exactly once, after its last change.
+pub fn bump(mut db: sqlite.Db) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec("UPDATE meta SET n = n + 1 WHERE k = 'revision'")?
+    revision(mut db)?
+}
+
+/// The next number of a named counter kept in `meta` ("label"), from 1.
+pub fn next_number(mut db: sqlite.Db, counter: str) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "INSERT INTO meta (k, n) VALUES (?1, 1) ON CONFLICT (k) DO UPDATE SET n = n + 1", [.Text(counter.clone())])?
+    get_int(mut db, "SELECT n FROM meta WHERE k = ?1", [.Text(counter.clone())])?
+}
+
+/// The local zone's offset from UTC at `at_ms`, in seconds, as the system's own rules give it
+/// (SQLite's `localtime`). Day boundaries in SQL: `date(x / 1000, 'unixepoch', 'localtime')`.
+pub fn local_offset_s(mut db: sqlite.Db, at_ms: i64) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let seconds: i64 = at_ms / 1000
+    get_int(mut db, "SELECT CAST(strftime('%s', ?1, 'unixepoch', 'localtime') AS INTEGER) - ?1", [.Int(seconds)])?
+}
+
+/// ASCII letters lowered; every other byte as it is.
+pub fn lower(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+/// One clean line of `text`: runs of spaces, tabs and line breaks become one space, none at
+/// either end, cut at a character boundary to at most `max` bytes.
+pub fn clean_line(text: str, max: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(std.num.min<u64>(text.len(), max))
+    let gap: bool = false
+    let i: u64 = 0
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' {
+            gap = out.len() > 0
+        } else {
+            let starts: bool = (b & 192) != 128
+            let extra: u64 = if gap { 1 } else { 0 }
+            if starts && out.len() + extra + 4 > max { break }
+            if gap {
+                out.push_byte(' ')
+                gap = false
+            }
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// The id of an account's system mailbox: `<account>:<role>` for inbox, flagged, drafts, sent,
+/// all, junk and trash.
+pub fn mailbox_id(account: str, role: str) -> str {
+    "${account}:${role}"
+}
+
+/// Whether the account exists.
+pub fn account_exists(mut db: sqlite.Db, account: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    has_row(mut db, "SELECT 1 FROM accounts WHERE id = ?1", [.Text(account.clone())])?
+}
+
+/// The account's own address, lowercase; "" when the account is unknown or has none yet.
+pub fn account_address(mut db: sqlite.Db, account: str) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    find_text(mut db, "SELECT address FROM accounts WHERE id = ?1", [.Text(account.clone())])? ?? ""
+}
+
+/// Whether the account has this conversation.
+pub fn thread_exists(mut db: sqlite.Db, account: str, thread: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    has_row(mut db, "SELECT 1 FROM threads WHERE account = ?1 AND id = ?2", [.Text(account.clone()), .Text(thread.clone())])?
+}
+
+/// The `rid` of the account's message `id`; None when there is none.
+pub fn message_rid(mut db: sqlite.Db, account: str, id: str) -> Option<i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    find_int(mut db, "SELECT rid FROM messages WHERE account = ?1 AND id = ?2", [.Text(account.clone()), .Text(id.clone())])?
+}
+
+priv fn add_mailbox(mut db: sqlite.Db, account: str, role: str, name: str, ordinal: i64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "INSERT INTO mailboxes (id, account, name, role, ordinal) VALUES (?1, ?2, ?3, ?4, ?5)",
+        [.Text(mailbox_id(account, role)), .Text(account.clone()), .Text(name.clone()), .Text(role.clone()), .Int(ordinal)])?
+}
+
+/// Makes the account with its seven system mailboxes unless it is there already (then nothing
+/// changes, whatever is passed). `address` is the account's own address ('' when unknown).
+/// Answers whether it was made.
+pub fn ensure_account(mut db: sqlite.Db, id: str, name: str, kind: str, owner: str, address: str, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if account_exists(mut db, id)? { return false }
+    let ordinal: i64 = get_int(mut db, "SELECT count(*) FROM accounts", [])?
+    let hues: [i64; 6] = [220, 150, 30, 290, 90, 340]
+    let hue: i64 = hues[(ordinal % 6).to_u64()]
+    exec(mut db, "INSERT INTO accounts (id, name, kind, owner, address, hue, ordinal, created_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        [.Text(id.clone()), .Text(name.clone()), .Text(kind.clone()), .Text(owner.clone()), .Text(lower(address)), .Int(hue), .Int(ordinal), .UInt(now_ms)])?
+    add_mailbox(mut db, id, "inbox", "Inbox", 0)?
+    add_mailbox(mut db, id, "flagged", "Starred", 1)?
+    add_mailbox(mut db, id, "drafts", "Drafts", 2)?
+    add_mailbox(mut db, id, "sent", "Sent", 3)?
+    add_mailbox(mut db, id, "all", "All mail", 5)?
+    add_mailbox(mut db, id, "junk", "Spam", 6)?
+    add_mailbox(mut db, id, "trash", "Trash", 7)?
+    true
+}
+
+/// Which mail a list, a search or an action is about.
+pub struct Scope {
+    /// As asked: "@inboxes", "@space:" followed by a group, "work:inbox", "work:label:3".
+    id: str
+    /// The role of the mailboxes it covers: inbox, flagged, drafts, sent, all, junk, trash, custom.
+    role: str
+    /// Its one mailbox's account; "" for a unified scope (that role in every account) and for
+    /// a space (the inboxes of the accounts its id names, spaces.blood).
+    account: str
+    /// "Inbox", "All mail", a label's whole name.
+    name: str
+    /// Leave the pinned conversations out: the body of a list (over `slots s`) that shows them
+    /// in a group of their own. Only the View makes one (`org_pins_apart`).
+    unpinned: bool = false
+    /// Leave out what the on-screen inbox no longer shows (over `slots s`): the rows dated
+    /// before this time (ms) and the conversations whose newest message is. 0 for all of it:
+    /// only `list_scope` sets one, and only for an inbox.
+    since: i64 = 0
+}
+
+/// The scope `id` names: a unified scope (@inboxes, @starred, @drafts, @sent, @live, @junk,
+/// @trash), a group of inboxes (@space:) or one mailbox by its id. Invalid for anything else.
+pub fn scope_of(mut db: sqlite.Db, id: str) -> Scope needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if id == "@inboxes" { return Scope { id: id.clone(), role: "inbox", account: "", name: "Inbox" } }
+    if id == "@starred" { return Scope { id: id.clone(), role: "flagged", account: "", name: "Starred" } }
+    if id == "@drafts" { return Scope { id: id.clone(), role: "drafts", account: "", name: "Drafts" } }
+    if id == "@sent" { return Scope { id: id.clone(), role: "sent", account: "", name: "Sent" } }
+    if id == "@live" { return Scope { id: id.clone(), role: "all", account: "", name: "All mail" } }
+    if id == "@junk" { return Scope { id: id.clone(), role: "junk", account: "", name: "Spam" } }
+    if id == "@trash" { return Scope { id: id.clone(), role: "trash", account: "", name: "Trash" } }
+    if space_scope(id) {
+        let group: SpaceGroup = space_read(id)?
+        return Scope { id: id.clone(), role: "inbox", account: "", name: group.name.clone() }
+    }
+    let st = db.prepare("SELECT role, account, name FROM mailboxes WHERE id = ?1")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, id)?
+    if !st.step()? { fail invalid() }
+    Scope { id: id.clone(), role: st.text(0)?, account: st.text(1)?, name: st.text(2)? }
+}
+
+/// Whether the scope is no one mailbox's: a role in every account, or a space. Which
+/// accounts' mail it shows is `Scope.covers`: a space spans only its members.
+pub fn Scope.unified(s: Scope) -> bool {
+    s.account.len() == 0
+}
+
+/// The local inbox shows a conversation for 30 days after its newest message: the oldest
+/// time (ms) a list or a count made at `now_ms` still shows.
+pub fn inbox_cutoff(now_ms: u64) -> i64 {
+    now_ms.to_i64() - 30 * 86_400_000
+}
+
+/// First millisecond when the visible inbox loses a conversation. Read the
+/// actual last message, since a returned snooze can sort above that date.
+/// Walk from the cutoff, probing the mailbox key only for possible matches.
+pub fn inbox_expiry(mut db: sqlite.Db, now_ms: u64) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let result = find_int(mut db, "SELECT t.date FROM threads t
+        CROSS JOIN slots s ON s.account = t.account AND s.thread = t.id AND s.mailbox = t.account || ':inbox'
+        WHERE t.date >= ?1 ORDER BY t.date LIMIT 1", [.Int(inbox_cutoff(now_ms))])?
+    if result is .Some(ms) && ms >= 0 { return ms.to_u64() + 30 * 86_400_000 + 1 }
+    0
+}
+
+/// The scope `id` names (`scope_of`) as its list shows it at `now_ms`: an inbox (@inboxes, a
+/// space, one account's) no further back than `inbox_cutoff`, any other list whole. For a
+/// list, its counts, its rows and an action on everything in it. A search, All mail and an
+/// action on conversations named one by one read `scope_of`: older mail is still in the
+/// inbox, only not listed there.
+pub fn list_scope(mut db: sqlite.Db, id: str, now_ms: u64) -> Scope needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let scope: Scope = scope_of(mut db, id)?
+    if scope.role == "inbox" { scope.since = inbox_cutoff(now_ms) }
+    scope
+}
+
+/// What `Scope.on` adds for an inbox as its list shows it: the rows (`slots s`) dated since
+/// the cutoff, of conversations whose newest message is no older. A row a reminder brought
+/// back is dated when it came back, so its mail is asked too; the row's own date keeps the
+/// read on the list's index. "" for a scope with no cutoff. Constant SQL but for that number.
+pub fn Scope.recent(s: Scope) -> str {
+    if s.since <= 0 { return "" }
+    " AND s.date >= ${s.since} AND EXISTS (SELECT 1 FROM threads rt WHERE rt.account = s.account AND rt.id = s.thread AND rt.date >= ${s.since})"
+}
+
+/// A SQL predicate that holds for this scope's mailboxes: `column` is a mailbox-id column
+/// ("s.mailbox", "p.mailbox"). It reads one bound text parameter, always `?1`: bind
+/// `Scope.param` there. A space covers only its members' inboxes.
+pub fn Scope.on(s: Scope, column: str) -> str {
+    let place: str = if s.spaced() {
+        "${column} IN (SELECT id FROM mailboxes WHERE role = 'inbox' AND account IN (SELECT value FROM json_each(?1)))"
+    } else if s.unified() {
+        "${column} IN (SELECT id FROM mailboxes WHERE role = ?1)"
+    } else {
+        "${column} = ?1"
+    }
+    let recent: str = s.recent()
+    if s.unpinned { "${place}${recent}${org_unpinned_sql()}" } else { "${place}${recent}" }
+}
+
+/// What `Scope.on`'s `?1` is bound to: a space's account ids as JSON, a role or a mailbox id.
+pub fn Scope.param(s: Scope) -> sqlite.Value {
+    if s.spaced() { return .Text(space_members_json(s.id)) }
+    if s.unified() { .Text(s.role.clone()) } else { .Text(s.id.clone()) }
+}
+
+/// A message's written placements (never all or flagged): mailbox ids, sorted, joined by
+/// '\n'; "" when it is in none.
+pub fn boxes_of(mut db: sqlite.Db, rid: i64) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    find_text(mut db, "SELECT group_concat(mailbox, char(10)) FROM (SELECT p.mailbox AS mailbox FROM placements p JOIN mailboxes b ON b.id = p.mailbox WHERE p.rid = ?1 AND b.role NOT IN ('all', 'flagged') ORDER BY p.mailbox)", [.Int(rid)])? ?? ""
+}
+
+/// Makes a message's written placements exactly `boxes` (as `boxes_of` writes them). A mailbox
+/// that no longer exists is left out. Call `refresh_thread` for its conversation afterwards.
+pub fn set_boxes(mut db: sqlite.Db, rid: i64, boxes: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "DELETE FROM placements WHERE rid = ?1 AND mailbox IN (SELECT id FROM mailboxes WHERE role NOT IN ('all', 'flagged'))", [.Int(rid)])?
+    for id in boxes.split("\n") {
+        if id.len() > 0 {
+            exec(mut db, "INSERT OR IGNORE INTO placements (rid, mailbox) SELECT ?1, id FROM mailboxes WHERE id = ?2 AND role NOT IN ('all', 'flagged')", [.Int(rid), .Text(id.clone())])?
+        }
+    }
+}
+
+/// Rebuilds everything derived from one conversation's messages: their all and flagged
+/// placements, the conversation's slot in every mailbox that shows one of them, and the
+/// conversation's own count and date (the conversation goes with its last message). Call it
+/// once for each conversation whose messages, flags or placements a command changed.
+pub fn refresh_thread(mut db: sqlite.Db, account: str, thread: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "DELETE FROM placements WHERE rid IN (SELECT rid FROM messages WHERE account = ?1 AND thread = ?2) AND mailbox IN (SELECT id FROM mailboxes WHERE account = ?1 AND role IN ('all', 'flagged'))",
+        [.Text(account.clone()), .Text(thread.clone())])?
+    exec(mut db, "INSERT INTO placements (rid, mailbox) SELECT m.rid, b.id FROM messages m JOIN mailboxes b ON b.account = m.account AND (b.role = 'all' OR (b.role = 'flagged' AND m.starred = 1)) WHERE m.account = ?1 AND m.thread = ?2 AND NOT EXISTS (SELECT 1 FROM placements p JOIN mailboxes x ON x.id = p.mailbox WHERE p.rid = m.rid AND x.role IN ('trash', 'junk'))",
+        [.Text(account.clone()), .Text(thread.clone())])?
+    exec(mut db, "DELETE FROM slots WHERE account = ?1 AND thread = ?2", [.Text(account.clone()), .Text(thread.clone())])?
+    // An inbox conversation is active when anyone replies, including the
+    // person using this account. Other mailboxes keep their own chronology.
+    exec(mut db, "INSERT INTO slots (mailbox, account, thread, date, newest, messages, unread, starred, files)
+        SELECT p.mailbox, ?1, ?2, CASE WHEN p.mailbox = ?1 || ':inbox'
+            THEN (SELECT max(last.date) FROM messages last WHERE last.account = ?1 AND last.thread = ?2)
+            ELSE max(m.date) END, (SELECT m2.rid FROM messages m2 JOIN shown p2 ON p2.rid = m2.rid WHERE m2.account = ?1 AND m2.thread = ?2 AND p2.mailbox = p.mailbox ORDER BY m2.date DESC, m2.rid DESC LIMIT 1), count(*), sum(m.unread), sum(m.starred), sum(m.files) FROM messages m JOIN shown p ON p.rid = m.rid WHERE m.account = ?1 AND m.thread = ?2 GROUP BY p.mailbox",
+        [.Text(account.clone()), .Text(thread.clone())])?
+    exec(mut db, "UPDATE threads SET messages = (SELECT count(*) FROM messages WHERE account = ?1 AND thread = ?2), date = coalesce((SELECT max(date) FROM messages WHERE account = ?1 AND thread = ?2), 0) WHERE account = ?1 AND id = ?2",
+        [.Text(account.clone()), .Text(thread.clone())])?
+    exec(mut db, "DELETE FROM threads WHERE account = ?1 AND id = ?2 AND messages = 0", [.Text(account.clone()), .Text(thread.clone())])?
+}
+/// One person on a From, To or Cc line. `address` is lowercase, "" when the entry gave none.
+pub struct Person {
+    name: str
+    address: str
+}
+
+/// What to call them: the name they gave, else their address.
+pub fn Person.best(p: Person) -> str {
+    if p.name.len() > 0 { p.name.clone() } else { p.address.clone() }
+}
+
+/// As a draft's recipient field writes them: "Ada Vale <ada@example.invalid>", or the bare
+/// address when there is no name.
+pub fn Person.line(p: Person) -> str {
+    if p.name.len() > 0 && p.address.len() > 0 { "${p.name} <${p.address}>" } else { p.best() }
+}
+
+priv fn person_of(entry: str) -> Person {
+    let open: u64 = entry.find("<") ?? entry.len()
+    if open < entry.len() {
+        let close: u64 = entry.find_from(">", open) ?? entry.len()
+        let name: str = entry[0..open].trim()
+        if name.len() >= 2 && name.byte(0) == '"' && name.byte(name.len() - 1) == '"' {
+            name = name[1..name.len() - 1].trim()
+        }
+        return Person { name, address: lower(entry[open + 1..close].trim()) }
+    }
+    let bare: str = entry.trim()
+    if bare.contains("@") { Person { name: "", address: lower(bare) } } else { Person { name: bare, address: "" } }
+}
+
+/// The people a From, To or Cc line names, in order:
+/// "Ada Vale <ada@example.invalid>, ben@example.invalid". A comma inside quotes or angle
+/// brackets does not split; a name loses its quotes; empty entries are left out.
+pub fn people_of(line: str) -> Vec<Person> {
+    let out: Vec<Person> = []
+    let quoted: bool = false
+    let angle: bool = false
+    let from: u64 = 0
+    let i: u64 = 0
+    while i <= line.len() {
+        let end: bool = i == line.len()
+        let b: u8 = if end { ',' } else { line.byte(i) }
+        if b == '"' && !end { quoted = !quoted }
+        else if b == '<' && !quoted { angle = true }
+        else if b == '>' && !quoted { angle = false }
+        if end || ((b == ',' || b == ';') && !quoted && !angle) {
+            let entry: str = line[from..i].trim()
+            if entry.len() > 0 { out.push(person_of(entry)) }
+            from = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// A uuid-shaped id (8-4-4-4-12 lowercase hex) made from `seed`: the same seed gives the same
+/// id. Nothing in this store is random; a caller makes the seed unique (a counter, the clock).
+pub fn uuid_from(seed: str) -> str {
+    let h: str = sha256_hex(seed)
+    "${h[0..8]}-${h[8..12]}-4${h[13..16]}-8${h[17..20]}-${h[20..32]}"
+}

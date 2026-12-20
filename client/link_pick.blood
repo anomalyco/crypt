@@ -1,0 +1,279 @@
+/// The reader's links in the command menu (the Rust app's apps/desktop/src/mail/links.rs:
+/// "Copy link…" and "Open link"):
+///
+/// "Copy link…" and "Open link…" stand among the conversation's commands while the reader
+/// shows a link. Either makes the menu the list of those links, in reading order and each
+/// address once: a link's own words, then where it really goes. What is typed narrows the
+/// list, and the arrows and Return choose from it.
+///
+/// Only what a press in the reader takes is listed (link_pick_rows.blood `lpr_live`): a link
+/// that may open (libs/paper: a web address, a known redirector's already at the address it
+/// names, a mail address, a phone number) and that an unfolded message shows as one. Nothing
+/// of a folded message is, nothing that waits under "Show more" or is put away as quoted
+/// history, and nothing at all while a message is being written over the conversation.
+///
+/// Listing only reads the documents the reader already holds. A link chosen is read again
+/// where it stands, and then gets exactly what a press on it gets: its card (link.blood),
+/// which opens nothing until the person's own key. For "Copy link…" the card's own copy
+/// follows at once. Nothing here opens, writes, sends or asks the service for anything.
+namespace crypt
+
+/// The most links the menu lists: a newsletter's hundreds stay a list the keys can walk.
+const LINK_PICK_MOST: u64 = 200
+/// The other words the two commands are found by.
+const LINK_PICK_ALSO: str = "url address website web page href"
+const LINK_PICK_AWAY: str = "Return to the conversation to choose a link."
+const LINK_PICK_MOVED: str = "The conversation changed. Choose the link again."
+/// The share of a row's room a link's own words may take, and a host standing in their
+/// place: where the link goes keeps the rest.
+const LINK_PICK_WORDS: f32 = 0.46
+const LINK_PICK_HOST: f32 = 0.62
+/// Between a row's words and where the link goes (palette.blood `pal_row`).
+const LINK_PICK_GAP: f32 = 10.0
+/// The least room that says anything of an address.
+const LINK_PICK_LEAST: f32 = 48.0
+
+/// What the person does with the reader's links (`Act.LinkDo`).
+@derive(Clone)
+pub enum LinkStep {
+    /// "Copy link…" (`open` false) and "Open link…": the menu as the links the reader shows.
+    Menu { open: bool }
+    /// One chosen there: link `link` of message `message`'s document, which went to `href`
+    /// when it was listed, in conversation `key` as the reader then had it (`reader` is
+    /// `Reader.epoch`). All of it is read again before anything is shown or copied.
+    Choose { open: bool, key: Key, reader: u64, message: str, link: u32, href: str }
+}
+
+// The command menu.
+
+/// Whether the menu is the list of the reader's links (palette.blood).
+pub fn link_pick_mode(mode: PaletteMode) -> bool { mode is .LinksCopy | .LinksOpen }
+
+/// Whether the reader's links may be listed and chosen: a conversation is read and is what
+/// the keys act on. Never under a message being written (the conversation behind the editor
+/// is not there to choose from), while conversations are picked, or while the folders, a
+/// link's card, settings, the shortcuts, Add account or a signature has the window.
+priv fn link_pick_reading(s: Shell) -> bool {
+    s.reader.open && !s.draft.open && !s.picking() && !s.folders_open && !s.link.open && !s.prefs_open
+        && !s.keys_open && !s.setup.open && s.signature.address == ""
+}
+
+/// Whether the reader shows `msg`'s document: it is unfolded, its text is here and rendered.
+priv fn link_pick_shows(msg: Message) -> bool {
+    msg.open && msg.id != "" && msg.state == TextState.Here && msg.doc_ready
+}
+
+/// Whether the reader shows a link that can be chosen.
+priv fn link_pick_any(s: Shell) -> bool {
+    if !link_pick_reading(s) { return false }
+    let slot: u64 = 0
+    for i in 0..s.reader.messages.len() {
+        if !s.reader.messages[i].open { continue }
+        // A message past the link slots reads with links that take no press (reader.blood `rd_doc`).
+        if slot >= RICH_OPEN_MAX { break }
+        slot += 1
+        if link_pick_shows(s.reader.messages[i]) && lpr_live(s.reader.messages[i].doc, 1).len() > 0 { return true }
+    }
+    false
+}
+
+/// The command menu's two rows (palette.blood `pal_commands`), while the conversation read
+/// shows a link: each makes the menu the list of them.
+pub fn link_pick_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if !link_pick_any(s) { return }
+    pal_offer(mut table, mut hits, query, "Copy link…", "", "", LINK_PICK_ALSO,
+        Act.LinkDo { step: LinkStep.Menu { open: false } })
+    pal_offer(mut table, mut hits, query, "Open link…", "", "", LINK_PICK_ALSO,
+        Act.LinkDo { step: LinkStep.Menu { open: true } })
+}
+
+/// How wide a row's words run (palette.blood `draw_palette`, `pal_row`): the sheet, less the
+/// rows' inset and the words' own pads.
+priv fn link_pick_room(s: Shell) -> f32 {
+    let sheet = std.num.min<f32>(PALETTE_W, ui.nonneg_f32(s.vw - 48.0))
+    ui.nonneg_f32(sheet - 2.0 * ROW_INSET - PAL_WORDS_X - 12.0)
+}
+
+/// The menu's rows while it lists the reader's links (palette.blood `palette_refresh`): every
+/// link a press in the reader takes, in reading order and each address once, that holds every
+/// word typed (in its words, where it goes or its whole address). A row found keeps its place:
+/// what is typed narrows the list and never reorders it.
+pub fn link_pick_menu(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if !link_pick_reading(s) { return }
+    let open = s.palette.mode == PaletteMode.LinksOpen
+    let room = link_pick_room(s)
+    let typed = lpr_words(query)
+    let seen: Map<str, bool> = Map.new()
+    let slot: u64 = 0
+    for i in 0..s.reader.messages.len() {
+        if !s.reader.messages[i].open { continue }
+        // A message past the link slots reads with links that take no press (reader.blood `rd_doc`).
+        if slot >= RICH_OPEN_MAX { break }
+        slot += 1
+        if !link_pick_shows(s.reader.messages[i]) { continue }
+        for at in lpr_live(s.reader.messages[i].doc, paper.MAX_LINKS) {
+            if table.len() >= LINK_PICK_MOST { return }
+            let l = s.reader.messages[i].doc.links[at.to_u64()]
+            if seen.contains(l.href) { continue }
+            seen.insert(l.href.clone(), true)
+            // Its own words as its card would have them (reduce.blood `red_link`).
+            let words = lnk_flat(red_link_label(s.reader.messages[i].doc.text, l.start.to_u64(), l.end.to_u64()))
+            if !lpr_match(std.text.lower("${words} ${l.host} ${l.href}"), typed) { continue }
+            let (title, detail) = link_pick_says(l, words, room)
+            if query.len() > 0 { hits.push(PalHit { score: 0, at: table.len() }) }
+            let step = LinkStep.Choose { open, key: s.reader.key.clone(), reader: s.reader.epoch,
+                message: s.reader.messages[i].id.clone(), link: at, href: l.href.clone() }
+            table.push(PaletteItem { title, detail, act: Act.LinkDo { step } })
+        }
+    }
+}
+
+/// A row's two parts for link `l`, whose words in the message are `words`, in a row with
+/// `room` points for both: the words, then where the link goes.
+///
+/// Where it goes is said as its card says it (link.blood): a web link's host and what
+/// follows it in the address, a mail link's mailboxes and its subject, a phone link's
+/// number. Words that only say the address again, and the word a picture with no
+/// description stands in as, give their place to where it goes. A host is never cut at its
+/// end, where the site's own name stands.
+priv fn link_pick_says(l: paper.Link, words: str, room: f32) -> (str, str) {
+    let own = words != "" && words != "Image"
+        && !lnk_said(words, LinkCard { href: l.href.clone(), host: l.host.clone(), kind: l.kind })
+    let web = l.kind is .Web
+    let name = l.host.clone()
+    let rest = ""
+    if web {
+        rest = lpr_rest(l.href, l.host)
+        if rest == "/" { rest = "" }
+    } else if (l.kind is .Mail) && letter.mailto(l.href) is .Some(mail) {
+        let to = lnk_flat(mail.to)
+        if to != "" { name = to }
+        if mail.subject != "" { rest = "Subject: ${lnk_flat(mail.subject)}" }
+    }
+    let fits = room * LNK_TRUST
+    let title = if own { lnk_fit(words, PT_CONTROL, fits * LINK_PICK_WORDS) } else { link_pick_name(name, fits * LINK_PICK_HOST) }
+    let free = fits - LINK_PICK_GAP - lnk_wide(title, PT_CONTROL, false)
+    if free < LINK_PICK_LEAST { return (title, "") }
+    let detail = if own { link_pick_where(name, if web { "" } else { " · " }, rest, free) }
+        else if web { link_pick_middle(rest, free) }
+        else { lnk_fit(rest, PT_CONTROL, free) }
+    (title, detail)
+}
+
+/// `name` (a host, mailboxes, a number) on one line of the rows' type within `room` points:
+/// whole, or cut as the card cuts a host (link.blood `lnk_host`), its middle left out and
+/// never its end.
+priv fn link_pick_name(name: str, room: f32) -> str {
+    if lnk_wide(name, PT_CONTROL, false) <= room { return name.clone() }
+    // `lnk_host` fits the card's larger, heavier type: the same line at the rows' size.
+    lnk_host(name, room * PT_PALETTE / PT_CONTROL)
+}
+
+/// Where a link goes on one line within `room` points: `name`, then `rest` in the room that
+/// leaves. A web address's follows its host directly (`joint` is "") with its middle left
+/// out, so two links to one site are told apart by their ends; a subject follows the
+/// mailboxes after `joint`. A name that had to be cut is all the line says.
+priv fn link_pick_where(name: str, joint: str, rest: str, room: f32) -> str {
+    let first = link_pick_name(name, room)
+    if first.len() != name.len() || rest == "" { return first }
+    let left = room - lnk_wide(first, PT_CONTROL, false) - lnk_wide(joint, PT_CONTROL, false)
+    if left < LINK_PICK_LEAST { return first }
+    let more = if joint == "" { link_pick_middle(rest, left) } else { lnk_fit(rest, PT_CONTROL, left) }
+    if more == "" { return first }
+    "${first}${joint}${more}"
+}
+
+/// `text` on one line within `room` points with its middle left out ("/invoices/…?id=2291");
+/// whole when it fits, and none of it in a room too small to say anything.
+priv fn link_pick_middle(text: str, room: f32) -> str {
+    let wide = lnk_wide(text, PT_CONTROL, false)
+    if wide <= room { return text.clone() }
+    if room < LINK_PICK_LEAST { return "" }
+    // `middle_fit` goes by the text's average width: what it leaves is measured again.
+    let cut = middle_fit(text, wide, room * LNK_TRUST)
+    if cut.len() < text.len() && lnk_wide(cut, PT_CONTROL, false) <= room { return cut }
+    lnk_fit(text, PT_CONTROL, room)
+}
+
+/// What the menu is, to a screen reader (palette.blood `draw_palette`).
+pub fn link_pick_title(mode: PaletteMode) -> str {
+    if mode == PaletteMode.LinksOpen { "Open link" } else { "Copy link" }
+}
+
+/// What the menu's field says before anything is typed (palette.blood `pal_head`).
+pub fn link_pick_hint(mode: PaletteMode) -> str {
+    if mode == PaletteMode.LinksOpen { "Choose a link to open" } else { "Choose a link to copy" }
+}
+
+/// The menu's one quiet line when it lists no link (palette.blood `pal_empty`).
+pub fn link_pick_empty(s: Shell) -> str {
+    if std.text.trim(s.palette.query.value) != "" { "No links match" } else { "No links are shown in this conversation" }
+}
+
+/// A link's row as a screen reader says it: its words, then where it goes.
+pub fn link_pick_said(item: PaletteItem) -> str {
+    if item.detail != "" { "${item.title}, ${item.detail}" } else { item.title.clone() }
+}
+
+// The reducer.
+
+pub fn link_pick_reduce(mut s: Shell, step: LinkStep) {
+    match step {
+        .Menu { open } => {
+            if !link_pick_reading(s) {
+                s.say(LINK_PICK_AWAY, .Quiet, "", .Nothing, 4000)
+                return
+            }
+            red_palette(mut s, if open { PaletteMode.LinksOpen } else { PaletteMode.LinksCopy })
+        }
+        .Choose { open, key, reader, message, link, href } => link_pick_choose(mut s, open, key, reader, message, link, href)
+    }
+}
+
+/// A link chosen in the menu, read again where it stands (`link_pick_slot`). Then it gets
+/// what a press on it gets (reduce.blood `red_link`: its card, and nothing opens), and for
+/// "Copy link…" the card's own copy at once (`red_link_copy`). A link that is no longer the
+/// one listed says so, and nothing is shown or copied.
+priv fn link_pick_choose(mut s: Shell, open: bool, key: Key, reader: u64, message: str, link: u32, href: str) {
+    if !link_pick_reading(s) {
+        s.say(LINK_PICK_AWAY, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    let .Some(slot) = link_pick_slot(s, key, reader, message, link, href) else {
+        s.say(LINK_PICK_MOVED, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    red_link(mut s, slot, link.to_u64())
+    if !s.link.open { return }
+    // The card holds the address that was listed, or there is no card.
+    if s.link.href != href {
+        s.link = LinkCard {}
+        s.say(LINK_PICK_MOVED, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    if !open { red_link_copy(mut s) }
+}
+
+/// The slot of message `message` among the unfolded ones (`Shell.open_slot`) when its link
+/// `link` is still the one that was listed: the reader still has conversation `key` as it
+/// had it (`reader`), the message is still unfolded with its document shown, and the link at
+/// that place still goes to `href` and is still one a press takes. None for anything else.
+priv fn link_pick_slot(s: Shell, key: Key, reader: u64, message: str, link: u32, href: str) -> Option<u64> {
+    if message == "" || !s.reader.key.same(key) || s.reader.epoch != reader { return .None }
+    let slot: u64 = 0
+    for i in 0..s.reader.messages.len() {
+        if !s.reader.messages[i].open { continue }
+        if slot >= RICH_OPEN_MAX { return .None }
+        if s.reader.messages[i].id == message {
+            if !link_pick_shows(s.reader.messages[i]) { return .None }
+            let at = link.to_u64()
+            if at >= s.reader.messages[i].doc.links.len() || s.reader.messages[i].doc.links[at].href != href { return .None }
+            for live in lpr_live(s.reader.messages[i].doc, paper.MAX_LINKS) {
+                if live == link { return .Some(slot) }
+            }
+            return .None
+        }
+        slot += 1
+    }
+    .None
+}

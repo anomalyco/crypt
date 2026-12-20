@@ -1,0 +1,460 @@
+/// The local worker keeps sign-in clients for this run. The book never reads
+/// or writes the profile, opens a file, uses the Keychain or contacts a provider.
+/// The offline setup checks need only the public ID once the client is validated.
+namespace crypt
+
+/// Most Google clients, and most Microsoft registrations, one book holds.
+pub const BOOK_LIMIT: u64 = 32
+
+/// What can be told about a client without asking Google.
+pub enum BookProblem {
+    MalformedId
+    WrongType { found: str }
+    WrongSecret
+}
+
+/// A Google client the person registered or used to sign in at the window.
+pub struct BookClient {
+    /// The entry's UUID.
+    id: str
+    /// The name the person sees in the list.
+    name: str
+    /// The shortened client ID, such as "1234567890-abcd…wxyz".
+    hint: str
+    /// The Google Cloud project number.
+    project: str
+    /// The public client ID in full.
+    client_id: str
+    /// The organisation, "*" while unknown, or "" for an external client.
+    domain: str = ""
+    /// When the entry was added, in milliseconds since the epoch.
+    added_ms: u64
+    /// A registration has passed the offline checks. Window sign-ins supply only public IDs.
+    checked: bool
+}
+
+/// A Microsoft app registration. Both the application ID and tenant are public.
+pub struct BookApp {
+    /// The entry's ID, made from the application ID and tenant.
+    id: str
+    /// The name the person sees in the list.
+    name: str
+    /// The application (client) ID.
+    app: str
+    /// The tenant the app signs in through.
+    tenant: str
+    /// When the entry was added, in milliseconds since the epoch.
+    added_ms: u64
+}
+
+/// A session signed in with a particular entry, for as long as its ticket matches.
+pub struct BookUse {
+    /// The entry's ID in either list.
+    entry: str
+    /// The account ID in the worker's sessions.
+    account: str
+    /// The window ticket that issued the session.
+    ticket: u64
+}
+
+/// The worker's two lists and the sessions that use them.
+pub struct ClientBook {
+    /// Google's clients, including those seen only at sign-in.
+    google: Vec<BookClient> = []
+    /// Microsoft's app registrations.
+    apps: Vec<BookApp> = []
+    /// The last sign-in recorded for each account.
+    uses: Vec<BookUse> = []
+}
+
+/// The public part of a window sign-in, kept until the worker has its answer.
+pub struct BookMark {
+    /// The window ticket for this attempt.
+    ticket: u64
+    /// True for Google, false for Microsoft.
+    google: bool
+    /// The public client or application ID.
+    client: str
+}
+
+/// The place of a new registration, the name of an existing one, or no room.
+pub enum BookSaved {
+    Added { at: u64 }
+    Exists { name: str }
+    Full
+}
+
+/// The wire's Google client problem.
+fn BookProblem.json(p: BookProblem) -> str {
+    match p {
+        .MalformedId => "\"MalformedId\""
+        .WrongType { found } => "{\"WrongType\":{\"found\":${std.json.encode(found)}}}"
+        .WrongSecret => "\"WrongSecret\""
+    }
+}
+
+/// A name as it may be kept, up to a hundred characters.
+fn book_name(raw: str) -> Option<str> {
+    let name = raw.trim()
+    if name == "" || std.text.char_count(name) > 100 { return .None }
+    for i in 0..name.len() { if name.byte(i) < 32 || name.byte(i) == 127 { return .None } }
+    .Some(name)
+}
+
+/// The organisation as given, without any leading at signs.
+fn book_domain(raw: str) -> str {
+    let text = raw.trim()
+    let start: u64 = 0
+    while start < text.len() && text.byte(start) == '@' { start += 1 }
+    std.text.ascii_lower_str(text[start..text.len()].clone())
+}
+
+/// The project number before the first dash, or "" when there is none.
+fn book_project(client_id: str) -> str {
+    let dash = std.text.find_byte_in(client_id, 0, client_id.len(), '-')
+    if dash == 0 || dash == client_id.len() { return "" }
+    for i in 0..dash {
+        if !std.text.is_ascii_digit(client_id.byte(i)) { return "" }
+    }
+    client_id[0..dash].clone()
+}
+
+/// The first `limit` characters, or the whole string when shorter.
+priv fn book_prefix(text: str, limit: u64) -> str {
+    let count: u64 = 0
+    for i in 0..text.len() {
+        if !std.text.is_char_boundary(text, i) { continue }
+        if count == limit { return text[0..i].clone() }
+        count += 1
+    }
+    text.clone()
+}
+
+/// The project and the first and last four characters of the client's key.
+fn book_hint(client_id: str) -> str {
+    let suffix = ".apps.googleusercontent.com"
+    let end = if client_id.ends_with(suffix) { client_id.len() - suffix.len() } else { client_id.len() }
+    let dash = std.text.find_byte_in(client_id, 0, end, '-')
+    if dash == end { return "-…" }
+    let key = client_id[dash + 1..end].clone()
+    let last = key.len()
+    for _ in 0..4 {
+        if last == 0 { break }
+        last = std.text.char_start_before(key, last)
+    }
+    "${book_project(client_id)}-${book_prefix(key, 4)}…${key[last..key.len()]}"
+}
+
+/// A Microsoft tenant is a short name or ID made of letters, digits, dots and dashes.
+fn book_tenant_ok(tenant: str) -> bool {
+    if tenant.len() == 0 || tenant.len() > 128 { return false }
+    for i in 0..tenant.len() {
+        let c = tenant.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '.' { return false }
+    }
+    true
+}
+
+/// Only repeat recognised download types in an error.
+priv fn book_kind(kind: str) -> str {
+    if kind == "web" || kind == "service_account" { kind.clone() } else { "" }
+}
+
+/// A registration needs a secret even though a public sign-in record does not.
+priv fn book_secret_ok(secret: str) -> bool {
+    secret != "" && secret.len() <= 512 && provider.consent_visible(secret)
+}
+
+/// Read the first client's ID and type for the refusal, then apply the window's
+/// full checks. Only a Desktop client allows the port chosen at sign-in.
+fn book_download(text: str) -> provider.ConsentClient fails { BookProblem } {
+    if text.len() == 0 || text.len() > 65_536 { fail .MalformedId }
+    let raw: [u8] = text
+    let value = std.json.decode_value_bytes(raw, 6) catch { _ => fail .MalformedId }
+    let .Object { keys, values } = value else { fail .MalformedId }
+    if keys.len() == 0 || keys.len() != values.len() { fail .MalformedId }
+    let kind = keys.get(0)
+    let meta = values.get(0)
+    if !provider.consent_client_id_ok(login_str(meta, "client_id")) { fail .MalformedId }
+    if kind != "installed" { fail .WrongType { found: book_kind(kind) } }
+    if !book_secret_ok(login_str(meta, "client_secret")) { fail .WrongSecret }
+    let parsed = google_client(raw)
+    match move parsed {
+        .Some(client) => client
+        .None => fail .MalformedId
+    }
+}
+
+/// A client from the two fields the person pasted separately.
+fn book_parts(client_id: str, secret: str) -> provider.ConsentClient fails { BookProblem } {
+    let id = client_id.trim()
+    let key = secret.trim()
+    if !provider.consent_client_id_ok(id) { fail .MalformedId }
+    if !book_secret_ok(key) { fail .WrongSecret }
+    provider.consent_client(id, key) catch { _ => fail .MalformedId }
+}
+
+/// A Google client's place by entry ID or name.
+fn ClientBook.client_at(book: ClientBook, key: str) -> Option<u64> {
+    for i in 0..book.google.len() {
+        if book.google[i].id == key || book.google[i].name.eq_ignore_ascii_case(key) { return .Some(i) }
+    }
+    .None
+}
+
+/// A Microsoft registration's place by entry ID or name.
+fn ClientBook.app_at(book: ClientBook, key: str) -> Option<u64> {
+    for i in 0..book.apps.len() {
+        if book.apps[i].id == key || book.apps[i].name.eq_ignore_ascii_case(key) { return .Some(i) }
+    }
+    .None
+}
+
+/// Two Google clients count as one when the project and shortened ID agree.
+fn ClientBook.twin(book: ClientBook, client_id: str) -> Option<u64> {
+    let project = book_project(client_id)
+    let hint = book_hint(client_id)
+    for i in 0..book.google.len() {
+        if book.google[i].project == project && book.google[i].hint == hint { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether this name would still find only the same entry across both lists.
+fn ClientBook.name_free(book: ClientBook, id: str, name: str) -> bool {
+    if book.client_at(name) is .Some(i) && book.google[i].id != id { return false }
+    if book.app_at(name) is .Some(i) && book.apps[i].id != id { return false }
+    true
+}
+
+/// A new ticket for the same account ends the earlier use.
+priv fn book_live(logins: Vec<SignIn>, account: str, ticket: u64) -> bool {
+    if ticket == 0 { return false }
+    for s in logins {
+        if s.account == account && s.window_ticket == ticket { return true }
+    }
+    false
+}
+
+/// The accounts still signed in with this entry, once each in session order.
+fn ClientBook.users(book: ClientBook, logins: Vec<SignIn>, entry: str) -> Vec<str> {
+    let accounts: Vec<str> = []
+    for s in logins {
+        if s.window_ticket == 0 || accounts.contains(s.account) { continue }
+        for u in book.uses {
+            if u.entry == entry && u.account == s.account && u.ticket == s.window_ticket {
+                accounts.push(s.account.clone())
+                break
+            }
+        }
+    }
+    accounts
+}
+
+/// Forget ended sessions and replace this account's previous use.
+fn ClientBook.used(mut book: ClientBook, logins: Vec<SignIn>, entry: str, account: str, ticket: u64) {
+    book.uses.retain(|u: BookUse| -> bool { u.account != account && book_live(logins, u.account, u.ticket) })
+    book.uses.push(BookUse { entry: entry.clone(), account: account.clone(), ticket })
+}
+
+/// Only public metadata is needed for lists and discovery. Wipe the decoded
+/// secret immediately, including on a duplicate or a full book.
+priv fn book_entry(id: str, name: str, domain: str, now_ms: u64, checked: bool, client_id: str) -> BookClient {
+    BookClient {
+        id: id.clone(), name: name.clone(), hint: book_hint(client_id), project: book_project(client_id),
+        client_id: client_id.clone(), domain: domain.clone(), added_ms: now_ms, checked,
+    }
+}
+
+fn ClientBook.save(mut book: ClientBook, id: str, name: str, domain: str, move client: provider.ConsentClient,
+                   now_ms: u64) -> BookSaved {
+    let client_id = client.id()
+    client.wipe()
+    if book.twin(client_id) is .Some(i) { return .Exists { name: book.google[i].name.clone() } }
+    let at = book.google.len()
+    if at >= BOOK_LIMIT { return .Full }
+    book.google.push(book_entry(id, name, domain, now_ms, true, client_id))
+    .Added { at }
+}
+
+/// The automatic Microsoft name must differ from every name in either list.
+priv fn ClientBook.has_name(book: ClientBook, name: str) -> bool {
+    for a in book.apps { if a.name.eq_ignore_ascii_case(name) { return true } }
+    for c in book.google { if c.name.eq_ignore_ascii_case(name) { return true } }
+    false
+}
+
+/// Find the registration for this app and tenant, naming it on first use.
+fn ClientBook.app_for(mut book: ClientBook, app: str, tenant: str, now_ms: u64) -> Option<u64> {
+    let id = "ms-${std.text.ascii_lower_str(app)}-${std.text.ascii_lower_str(tenant)}"
+    for i in 0..book.apps.len() {
+        if book.apps[i].id == id { return .Some(i) }
+    }
+    let at = book.apps.len()
+    if at >= BOOK_LIMIT || book.has_name(id) { return .None }
+    let base = "Microsoft app ${book_prefix(app, 8)}"
+    if !tenant.eq_ignore_ascii_case("common") { base = "${base} (${tenant})" }
+    let name = base.clone()
+    let n: u64 = 2
+    while book.has_name(name) {
+        name = "${base} ${n}"
+        n += 1
+    }
+    book.apps.push(BookApp { id, name, app: app.clone(), tenant: tenant.clone(), added_ms: now_ms })
+    .Some(at)
+}
+
+/// Check a proposed name once the entry to rename is known.
+priv fn ClientBook.new_name(book: ClientBook, id: str, name: str) -> str fails { post.Fault } {
+    let .Some(n) = book_name(name) else { fail post.invalid() }
+    if !book.name_free(id, n) { fail post.invalid() }
+    n
+}
+
+/// Rename the Google client, or the Microsoft registration when no Google client matches.
+fn ClientBook.rename(mut book: ClientBook, key: str, name: str) fails { post.Fault } {
+    if book.client_at(key) is .Some(i) {
+        let n = book.new_name(book.google[i].id, name)?
+        book.google[i].name = n
+    } else {
+        let .Some(i) = book.app_at(key) else { fail post.stale() }
+        let n = book.new_name(book.apps[i].id, name)?
+        book.apps[i].name = n
+    }
+}
+
+/// Remove an unused entry, or give the accounts that still need it.
+fn ClientBook.remove(mut book: ClientBook, logins: Vec<SignIn>, key: str) -> Vec<str> fails { post.Fault } {
+    let id = if book.client_at(key) is .Some(i) {
+        let accounts = book.users(logins, book.google[i].id)
+        if accounts.len() != 0 { return accounts }
+        let gone = book.google.remove(i) catch { _ => fail post.stale() }
+        gone.id
+    } else {
+        let .Some(i) = book.app_at(key) else { fail post.stale() }
+        let accounts = book.users(logins, book.apps[i].id)
+        if accounts.len() != 0 { return accounts }
+        let gone = book.apps.remove(i) catch { _ => fail post.stale() }
+        gone.id
+    }
+    book.uses.retain(|u: BookUse| -> bool { u.entry != id })
+    []
+}
+
+/// Google clients in order of addition, with the ID breaking ties.
+fn ClientBook.client_order(book: ClientBook) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..book.google.len() { order.push(i) }
+    order.sort_by(|a: u64, b: u64| -> std.Ordering {
+        book.google[a].added_ms.cmp(book.google[b].added_ms).then(std.text.cmp(book.google[a].id, book.google[b].id))
+    })
+    order
+}
+
+/// Microsoft registrations in name order, ignoring ASCII case.
+fn ClientBook.app_order(book: ClientBook) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let names: Vec<str> = []
+    for i in 0..book.apps.len() {
+        order.push(i)
+        names.push(std.text.ascii_lower_str(book.apps[i].name))
+    }
+    order.sort_by(|a: u64, b: u64| -> std.Ordering { std.text.cmp(names[a], names[b]) })
+    order
+}
+
+/// Finish either wire row. An internal client can have no known domain yet.
+priv fn book_finish(domain: str, added_ms: u64, accounts: Vec<str>, mut o: post.Out) {
+    o.field_bool("internal", domain != "")
+    if domain == "" || domain == "*" { o.field_null("domain") } else { o.field_text("domain", domain) }
+    o.field_uint("added_ms", added_ms)
+    o.key("accounts")
+    o.list()
+    for account in accounts { o.text(account) }
+    o.end_list()
+    o.end_obj()
+}
+
+/// One GoogleClient in the Google list.
+fn BookClient.write(c: BookClient, accounts: Vec<str>, mut o: post.Out) {
+    o.obj()
+    o.field_text("id", c.id)
+    o.field_text("name", c.name)
+    o.field_text("client_hint", c.hint)
+    o.field_text("project", c.project)
+    o.field_text("client_id", c.client_id)
+    book_finish(c.domain, c.added_ms, accounts, mut o)
+}
+
+/// A Google client in the combined sign-in list.
+fn BookClient.write_sign_in(c: BookClient, accounts: Vec<str>, mut o: post.Out) {
+    o.obj()
+    o.field_text("id", c.id)
+    o.field_text("name", c.name)
+    o.field_text("provider", "google")
+    o.field_text("client_id", c.client_id)
+    o.field_null("tenant")
+    book_finish(c.domain, c.added_ms, accounts, mut o)
+}
+
+/// A Microsoft registration in the combined sign-in list.
+fn BookApp.write_sign_in(a: BookApp, accounts: Vec<str>, mut o: post.Out) {
+    o.obj()
+    o.field_text("id", a.id)
+    o.field_text("name", a.name)
+    o.field_text("provider", "microsoft")
+    o.field_text("client_id", a.app)
+    o.field_text("tenant", a.tenant)
+    book_finish("", a.added_ms, accounts, mut o)
+}
+
+/// Remember only the ticket and public ID before Google sign-in consumes the client.
+fn book_mark_google(entry: GoogleSignIn) -> BookMark {
+    BookMark { ticket: entry.ticket, google: true, client: entry.client.id() }
+}
+
+/// Remember the ticket and application ID before Microsoft sign-in consumes the entry.
+fn book_mark_microsoft(entry: MicrosoftSignIn) -> BookMark {
+    BookMark { ticket: entry.ticket, google: false, client: entry.app.clone() }
+}
+
+/// A client first seen at the window takes its project's name and a free number.
+priv fn ClientBook.project_name(book: ClientBook, client_id: str) -> str {
+    let base = "Google project ${book_project(client_id)}"
+    let name = base.clone()
+    let n: u64 = 2
+    while book.has_name(name) {
+        name = "${base} (${n})"
+        n += 1
+    }
+    name
+}
+
+/// Record a window sign-in only once its answer and the worker's session agree.
+/// A client first seen here leaves its public ID and no secret.
+fn ClientBook.signed_in(mut book: ClientBook, logins: Vec<SignIn>, mark: BookMark, answer: str)
+    needs { std.sys.Random, std.sys.Time } {
+    let result = json_value(answer)
+    if word(result, "ok") != "Configured" || mark.ticket == 0 { return }
+    let account = word(result, "reading")
+    if account == "" || !book_live(logins, account, mark.ticket) { return }
+    let entry = if mark.google {
+        if !provider.consent_client_id_ok(mark.client) { return }
+        if book.twin(mark.client) is .Some(i) {
+            book.google[i].id.clone()
+        } else {
+            if book.google.len() >= BOOK_LIMIT { return }
+            let random = std.sys.Random.bytes(32) catch { _ => return }
+            if random.len() != 32 { return }
+            let id = post.uuid_from(post.b64_encode(random.view_of()))
+            let name = book.project_name(mark.client)
+            book.google.push(book_entry(id, name, "", wall_ms(), false, mark.client))
+            id
+        }
+    } else {
+        if !provider.ms_client_id_ok(mark.client) { return }
+        let .Some(i) = book.app_for(mark.client, "common", wall_ms()) else { return }
+        book.apps[i].id.clone()
+    }
+    book.used(logins, entry, account, mark.ticket)
+}

@@ -1,0 +1,54 @@
+/// The reader's look at a file as the frame shows it (reader_preview.blood has its control):
+/// the band's row while the look has the tray, the look itself in the conversation's place,
+/// and its keys. The look is Files' own, drawn by the same code (shelf_look_view.blood
+/// `slv_look`): plain text in a centred column, a picture fitted to the pane, or the one
+/// quiet line a waiting or refused look says. It has the whole tray, in split view too, so a
+/// picture has the room it has in Files. Nothing here keeps state: every node is declared
+/// from `Shell`, every control sends an `Act`, and every colour and measure is the frame's own.
+namespace crypt
+
+/// The band while the reader's look has the tray: the way back to the conversation in the
+/// folders' place, the file's name in the tabs' room with its start and its end kept, and the
+/// key that asks where to save it.
+pub fn reader_preview_band(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
+    let full = reader_preview_name(s)
+    let room = ui.nonneg_f32(m.tray.w - m.band_extra - TEXT_X - END_X + 8.0 - 12.0 - PANE_KEY) * SLV_NAME_FIT
+    let name = middle_fit(full, pane_guess_w(full, PT_TAB), room)
+    let band = v.aligned("band", .Fill, .Fixed(BAND), 0.0, .Center)
+    v.pad(insets(m.tray.x + m.band_extra + DOT_X - PANE_KEY / 2.0, 0.0,
+        ui.nonneg_f32(m.width - (m.tray.x + m.tray.w - END_X + 8.0)), 0.0))
+    let _ = pane_key(mut v, s, k, "back", "chevron.left", 15.0, "Back to conversation",
+        Act.Preview { act: PreviewAct.Close })
+    v.spacer("lead", .Fixed(TEXT_X - DOT_X - PANE_KEY / 2.0), .Fill)
+    pane_where(mut v, k, name, k.text)
+    v.spacer("air", .Fixed(12.0), .Fill)
+    let keys = v.aligned("keys", .Hug, .Fill, 2.0, .Center)
+    let _ = pane_key(mut v, s, k, "save", "square.and.arrow.down", 14.0, "Save file…",
+        Act.Preview { act: PreviewAct.Save })
+    v.end(move keys)
+    v.end(move band)
+}
+
+/// The look in the tray, in the conversation's place: Files' own, named for the file as the
+/// conversation lists it.
+pub fn draw_reader_preview(s: Shell, m: Metrics, mut v: ui.slab.View<Act>) {
+    slv_look(s, m, reader_preview_name(s), mut v)
+}
+
+/// The look's keys while the reader holds it: Space or Escape puts it away; the page keys,
+/// Home and End move a long text; Return and Command-S ask where to save the file. None of
+/// the mailbox's letters and none of the conversation's keys act behind it.
+pub fn reader_preview_keys(mut v: ui.slab.View<Act>) {
+    letter(mut v, '?', .Shortcuts)
+    v.key(.Char { ch: '/' }, shifted(), .Shortcuts)
+    v.key(.Escape, bare(), .Back)
+    v.key(.Space, bare(), Act.Preview { act: PreviewAct.Close })
+    v.key(.PageDown, bare(), Act.Preview { act: PreviewAct.Scroll { to: SlMove.PageDown } })
+    v.key(.PageUp, bare(), Act.Preview { act: PreviewAct.Scroll { to: SlMove.PageUp } })
+    v.key(.Home, bare(), Act.Preview { act: PreviewAct.Scroll { to: SlMove.Top } })
+    v.key(.Up, chord(), Act.Preview { act: PreviewAct.Scroll { to: SlMove.Top } })
+    v.key(.End, bare(), Act.Preview { act: PreviewAct.Scroll { to: SlMove.End } })
+    v.key(.Down, chord(), Act.Preview { act: PreviewAct.Scroll { to: SlMove.End } })
+    v.key(.Enter, bare(), Act.Preview { act: PreviewAct.Save })
+    v.key(.Char { ch: 's' }, chord(), Act.Preview { act: PreviewAct.Save })
+}

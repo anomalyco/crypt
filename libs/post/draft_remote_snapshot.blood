@@ -1,0 +1,79 @@
+/// A provider save takes its message from one open revision of the local draft.
+/// The claim supplies the Message-ID and Date; the draft keeps its Bcc recipients.
+namespace post
+
+/// The message of draft `draft` as it stands at exactly `revision`, in a send's `Parcel`
+/// shape: From as a send would write it, the recipients as written (Bcc too), the body with
+/// its quote, the chain it answers and its files' bytes in order. `id` and `attempt` are 0,
+/// `mid` and `date_ms` are left for the claim to fill. None when the draft is not open at
+/// that revision, or names no one address to write it from. Reads only.
+pub fn dj_snapshot(mut db: sqlite.Db, draft: str, revision: i64) -> Option<Parcel> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let parcel: Parcel = Parcel {
+        id: 0, attempt: 0, account: "", mid: "", date_ms: 0, name: "", address: "",
+    }
+    {
+        // A provider that threads by id refuses a conversation that holds only drafts.
+        let st = db.prepare("SELECT d.account, a.owner, coalesce(nullif(trim(d.sender), ''), a.address),
+                d.recipients, d.cc, d.bcc, d.subject, d.body, d.quote, d.refs, d.receipt,
+                CASE WHEN d.thread IS NOT NULL AND EXISTS (SELECT 1 FROM messages m
+                    WHERE m.account = d.account AND m.thread = d.thread AND NOT (${CD_SERVER_DRAFT}))
+                    THEN d.thread ELSE '' END
+            FROM drafts d JOIN accounts a ON a.id = d.account
+            WHERE d.id = ?1 AND d.state = 'open' AND d.revision = ?2")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, draft)?
+        st.bind_int(2, revision)?
+        if !st.step()? { return .None }
+        let people: Vec<Person> = people_of(st.text(2)?)
+        if people.len() != 1 { return .None }
+        let address: str = people[0].address.clone()
+        let at: u64 = address.find("@") ?? address.len()
+        if at == 0 || at + 1 >= address.len() { return .None }
+        parcel.account = st.text(0)?
+        parcel.name = st.text(1)?
+        parcel.address = address
+        parcel.to = json_texts(st.text(3)?)
+        parcel.cc = json_texts(st.text(4)?)
+        parcel.bcc = json_texts(st.text(5)?)
+        parcel.subject = st.text(6)?
+        parcel.text = st.text(7)?
+        let quoted: str = st.text(8)?
+        if quoted.len() > 0 {
+            if parcel.text.len() > 0 { parcel.text.push("\n\n") }
+            parcel.text.push(quoted)
+        }
+        let refs: Vec<str> = json_texts(st.text(9)?)
+        if refs.len() > 0 { parcel.in_reply_to = refs[refs.len() - 1].clone() }
+        parcel.references = refs
+        parcel.receipt = st.int(10)? != 0
+        parcel.thread = st.text(11)?
+    }
+    let named = false
+    for s in sender_list(mut db, parcel.account)? {
+        if lower(s.address) == parcel.address && s.name.len() > 0 {
+            parcel.name = s.name.clone()
+            named = true
+            break
+        }
+    }
+    if !named {
+        let alias_name = sender_alias_name(mut db, parcel.account, parcel.address)?
+        if alias_name.len() > 0 { parcel.name = alias_name }
+    }
+    let st = db.prepare("SELECT name, mime, data FROM draft_files WHERE draft = ?1 ORDER BY ordinal, id")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, draft)?
+    while st.step()? {
+        parcel.files.push(in_File { name: st.text(0)?, mime: st.text(1)?, data: st.blob(2)? })
+    }
+    .Some(parcel)
+}
+
+/// The Message-ID a draft's copies are written with, without angle brackets: made once, at
+/// the domain of the address the first save is written from.
+pub fn dj_mid(draft: str, address: str, now_ms: u64) -> str {
+    let at: u64 = address.find("@") ?? address.len()
+    let domain: str = if at + 1 < address.len() { address[at + 1..address.len()].clone() } else { "localhost" }
+    let seed: str = "draft-mid:${draft}:${now_ms}"
+    "${uuid_from(seed)}@${domain}"
+}

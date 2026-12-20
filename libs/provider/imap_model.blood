@@ -1,0 +1,372 @@
+/// The IMAP data model shared by the wire decoder (`imap_wire.blood`), the sync algorithms
+/// (`imap_sync.blood`), the session (`imap.blood`) and the flows built on them. Plain data and
+/// the few classifications every one of them needs.
+namespace provider
+
+/// What a server may send before the decoder refuses it.
+@derive(Copy, Eq, Show)
+pub struct ImapLimits {
+    /// Longest single line, literals excluded.
+    max_line: u64 = 65536
+    /// Largest literal kept. A larger one is skipped byte for byte and its response is reported
+    /// as `ImapResponse.Skipped`, so the connection stays in step.
+    max_literal: u64 = 16777216
+    /// Largest whole response (its lines and kept literals together).
+    max_response: u64 = 20971520
+    /// Most rows (FETCH, LIST, SEARCH lines) one command may collect.
+    max_rows: u64 = 100000
+}
+
+@derive(Copy, Eq, Show)
+pub enum ImapStatus {
+    Ok
+    No
+    Bad
+    Bye
+    Preauth
+}
+
+/// An inclusive run of UIDs or sequence numbers, `lo <= hi`.
+@derive(Copy, Eq, Show)
+pub struct ImapRange {
+    lo: u32
+    hi: u32
+}
+
+/// As a range's `hi`: the largest UID or sequence number in the mailbox ("*" on the wire).
+pub const IMAP_STAR: u32 = 4294967295
+
+/// One message's UID before and after a COPY or MOVE (UIDPLUS COPYUID).
+@derive(Copy, Eq, Show)
+pub struct ImapMoved {
+    from: u32
+    to: u32
+}
+
+/// The bracketed response code of a status response.
+@derive(Eq, Show, Clone)
+pub enum ImapCode {
+    /// The status carried no code.
+    Absent
+    Alert
+    /// Capability names, uppercased.
+    Capability { caps: Vec<str> }
+    /// Flags as sent ("\\Seen", "\\*").
+    PermanentFlags { flags: Vec<str> }
+    ReadOnly
+    ReadWrite
+    TryCreate
+    UidNext { uid: u32 }
+    UidValidity { validity: u32 }
+    Unseen { seq: u32 }
+    HighestModSeq { modseq: u64 }
+    NoModSeq
+    UidNotSticky
+    AppendUid { validity: u32, uid: u32 }
+    /// UIDPLUS: the source UIDs and the UIDs they have in the destination, in step.
+    CopyUid { validity: u32, from: Vec<ImapRange>, to: Vec<ImapRange> }
+    Closed
+    /// Any other code: `name` uppercased ("THROTTLED", "AUTHENTICATIONFAILED"), `text` the rest.
+    Other { name: str, text: str }
+}
+
+/// One BODY[section]<origin> item of a FETCH response.
+@derive(Eq, Show, Clone)
+pub struct ImapBody {
+    /// The section between the brackets as sent, uppercased: "" is the whole message.
+    section: str = ""
+    /// The `<origin>` of a partial fetch.
+    origin: Option<u64> = .None
+    /// The bytes, exactly as sent; `.None` when the server said NIL.
+    data: Option<Vec<u8>> = .None
+}
+
+/// The items of one FETCH response this package reads. Items it does not know are skipped.
+@derive(Eq, Show, Clone)
+pub struct ImapFetch {
+    seq: u32 = 0
+    uid: Option<u32> = .None
+    /// FLAGS as sent; `.None` when the response carried no FLAGS item.
+    flags: Option<Vec<str>> = .None
+    modseq: Option<u64> = .None
+    /// RFC822.SIZE.
+    size: Option<u64> = .None
+    /// INTERNALDATE as sent ("17-Jul-1996 02:44:25 -0700"), "" when absent.
+    internal_date: str = ""
+    bodies: Vec<ImapBody> = []
+}
+
+/// One LIST row.
+@derive(Eq, Show, Clone)
+pub struct ImapFolder {
+    /// The mailbox as the server names it, for commands.
+    name: str = ""
+    /// The hierarchy delimiter, "" when NIL.
+    delimiter: str = ""
+    /// Name attributes, lowercased ("\\noselect", "\\trash").
+    attributes: Vec<str> = []
+}
+
+/// One complete server response.
+@derive(Eq, Show, Clone)
+pub enum ImapResponse {
+    /// "+ ...": the server waits for the rest of a command.
+    Continue { text: str }
+    /// A tagged completion ("A7 OK [READ-WRITE] done"). `text` is `safe_text`, 160 characters.
+    Tagged { tag: str, status: ImapStatus, code: ImapCode, text: str }
+    /// An untagged status ("* OK [UIDVALIDITY 3] ...", "* BYE ...").
+    Status { status: ImapStatus, code: ImapCode, text: str }
+    Capability { caps: Vec<str> }
+    Enabled { caps: Vec<str> }
+    Exists { count: u32 }
+    Recent { count: u32 }
+    Expunge { seq: u32 }
+    Flags { flags: Vec<str> }
+    List { folder: ImapFolder }
+    /// SEARCH numbers, or an ESEARCH "ALL" set expanded; in the order sent.
+    Search { ids: Vec<u32> }
+    Fetch { fetch: ImapFetch }
+    /// QRESYNC "* VANISHED [(EARLIER)] set".
+    Vanished { earlier: bool, uids: Vec<ImapRange> }
+    /// A well-framed response this package does not model or could not read. Never fatal: the
+    /// session counts it and the caller sees what is missing. `reason` is a fixed word
+    /// ("unknown", "oversized", "fetch", "search", "status").
+    Skipped { reason: str }
+}
+
+/// The selected mailbox as SELECT or EXAMINE described it.
+@derive(Eq, Show, Clone)
+pub struct ImapMailbox {
+    name: str = ""
+    validity: u32 = 0
+    exists: u32 = 0
+    uid_next: Option<u32> = .None
+    highest_modseq: Option<u64> = .None
+    /// EXAMINE, or the server said [READ-ONLY].
+    read_only: bool = true
+    /// [UIDNOTSTICKY]: UIDs here do not persist, so nothing may be addressed by UID later.
+    uid_not_sticky: bool = false
+    /// PERMANENTFLAGS as sent; holds "\\*" when new keywords may be created.
+    permanent_flags: Vec<str> = []
+}
+
+/// What a UID means: UIDs are only comparable inside one mailbox and one UIDVALIDITY.
+@derive(Eq, Show, Clone)
+pub struct ImapEpoch {
+    mailbox: str
+    validity: u32
+}
+
+/// The flags of one UID, as known or as observed.
+@derive(Copy, Eq, Show)
+pub struct ImapSeen {
+    uid: u32
+    unread: bool
+    starred: bool
+}
+
+/// Where an IMAP connection stands.
+@derive(Copy, Eq, Show)
+pub enum ImapState {
+    /// Nothing read yet: the server's greeting is awaited.
+    Greeting
+    NotAuthenticated
+    Authenticated
+    /// A mailbox is selected (SELECT or EXAMINE).
+    Selected
+    /// BYE, LOGOUT, a broken reply or the transport closing ended the session.
+    Closed
+}
+
+@derive(Copy, Eq, Show)
+pub enum ImapCommandKind {
+    Capability
+    StartTls
+    Authenticate
+    Enable
+    List
+    Select
+    Search
+    FetchFlags
+    FetchRaw
+    Store
+    Move
+    /// APPEND of a draft (`ImapSession.append_draft`).
+    Append
+    /// UID EXPUNGE of one UID (`ImapSession.uid_expunge`).
+    Expunge
+    Logout
+}
+
+/// What one finished command produced. The session fills only the fields its kind has.
+@derive(Eq, Show, Clone)
+pub struct ImapDone {
+    kind: ImapCommandKind
+    /// `.None`: the server answered with a tagged completion (`status`, `code`, `text`).
+    /// Otherwise why no completion was read: BYE, the transport closed, a broken reply.
+    fault: Option<ProviderError> = .None
+    status: ImapStatus = .Ok
+    code: ImapCode = .Absent
+    text: str = ""
+    /// Select: the mailbox as described.
+    mailbox: Option<ImapMailbox> = .None
+    /// Search: every number of every SEARCH line, ascending, without repeats.
+    ids: Vec<u32> = []
+    /// FETCH rows that arrived while the command ran, in order.
+    fetched: Vec<ImapFetch> = []
+    /// VANISHED sets that arrived while the command ran, "(EARLIER)" or live: UIDs that are no
+    /// longer in the mailbox.
+    vanished: Vec<ImapRange> = []
+    /// List: the rows.
+    folders: Vec<ImapFolder> = []
+    /// Untagged responses that arrived while the command ran and could not be read.
+    skipped: u64 = 0
+}
+
+/// The code's name when it is one this package does not model ("THROTTLED"), else "".
+fn imap_code_word(code: ImapCode) -> str {
+    match code {
+        .Other { name, .. } => name.clone(),
+        _ => "",
+    }
+}
+
+/// Whether a refusal means "slow down": a THROTTLED or LIMIT code, or the usual wordings of a
+/// connection or rate limit.
+pub fn imap_throttled(code: ImapCode, text: str) -> bool {
+    let word: str = imap_code_word(code)
+    let t: str = std.text.lower(text)
+    word == "THROTTLED" || word == "LIMIT"
+        || t.contains("too many connections")
+        || t.contains("too many simultaneous connections")
+        || t.contains("maximum number of connections")
+        || t.contains("connection limit")
+        || t.contains("rate limit")
+        || t.contains("throttl")
+        || (t.contains("exceeded") && (t.contains("connection") || t.contains("limit")))
+}
+
+/// Whether a refusal means the server cannot serve right now.
+pub fn imap_unavailable(code: ImapCode, text: str) -> bool {
+    let word: str = imap_code_word(code)
+    let t: str = std.text.lower(text)
+    word == "UNAVAILABLE" || word == "SERVERBUG" || word == "INUSE" || word == "TEMPORARY"
+        || t.contains("temporarily unavailable")
+        || t.contains("server unavailable")
+        || t.contains("service unavailable")
+        || t.contains("try again later")
+        || t.contains("server busy")
+        || t.contains("system error")
+        || t.contains("internal server error")
+}
+
+/// The failure a refusing status stands for: slow down, unavailable, or a plain refusal.
+pub fn imap_refusal(code: ImapCode, text: str) -> ProviderError {
+    if imap_throttled(code, text) {
+        .Provider(ProviderFailure.local(.RateLimited, "rateLimited"))
+    } else if imap_unavailable(code, text) {
+        .Provider(ProviderFailure.local(.Unavailable, "serverUnavailable"))
+    } else {
+        .Refused
+    }
+}
+
+/// Fails unless the command completed with OK: with its fault when no completion was read,
+/// else with what the refusal stands for.
+pub fn ImapDone.check(d: ImapDone) fails { ProviderError } {
+    if d.fault is .Some(e) { fail e.clone() }
+    if d.status is .Ok { return }
+    let refusal: ProviderError = imap_refusal(d.code, d.text)
+    if d.kind == .Authenticate && refusal == ProviderError.Refused { fail .Authorization }
+    fail refusal
+}
+
+/// Whether `flags` holds `flag`, ignoring ASCII case ("\\Seen").
+pub fn imap_has_flag(flags: Vec<str>, flag: str) -> bool {
+    for f in flags {
+        if f.eq_ignore_ascii_case(flag) { return true }
+    }
+    false
+}
+
+/// The UID and the two synced flags of a FETCH row; `.None` unless it carries both UID and
+/// FLAGS (an unsolicited row without a UID addresses nothing durable).
+pub fn imap_seen(fetch: ImapFetch) -> Option<ImapSeen> {
+    let .Some(uid) = fetch.uid else { return .None }
+    let .Some(flags) = fetch.flags else { return .None }
+    if uid == 0 { return .None }
+    .Some(ImapSeen { uid, unread: !imap_has_flag(flags, "\\Seen"), starred: imap_has_flag(flags, "\\Flagged") })
+}
+
+/// Whether `flag` may be stored for good in this mailbox: selected read-write, UIDs that
+/// persist, and the flag (or "\\*") among its PERMANENTFLAGS.
+pub fn imap_can_store(mailbox: ImapMailbox, flag: str) -> bool {
+    !mailbox.read_only && !mailbox.uid_not_sticky
+        && (imap_has_flag(mailbox.permanent_flags, flag) || imap_has_flag(mailbox.permanent_flags, "\\*"))
+}
+
+/// Durable IMAP progress for one mailbox, kept by the caller as the text "validity:high:modseq".
+/// `high` is the largest UID accounted for; `modseq` is the mailbox's HIGHESTMODSEQ then, 0 when
+/// the server has no CONDSTORE.
+@derive(Copy, Eq, Show)
+pub struct ImapCheckpoint {
+    validity: u32
+    high: u32
+    modseq: u64
+}
+
+/// How to bring the caller's copy of one mailbox up to date.
+@derive(Copy, Eq, Show)
+pub enum ImapPlan {
+    /// UIDVALIDITY changed: every UID the caller holds for this mailbox means nothing now.
+    /// Remove them all, then list the mailbox as if for the first time.
+    Reset
+    /// HIGHESTMODSEQ and the message count are as they were: nothing to read.
+    Unchanged
+    /// List every message's UID and flags.
+    Full
+    /// Read what is new above `high` and the flags changed since `modseq`.
+    Incremental { high: u32, modseq: u64 }
+}
+
+/// What was read from the server for one reconciliation, all in one epoch.
+@derive(Eq, Show, Clone)
+pub struct ImapObserved {
+    /// (UID FLAGS) rows: new messages and changed flags, in any order; a UID's last row wins.
+    rows: Vec<ImapSeen> = []
+    /// `rows` lists every message in the mailbox (a whole "1:*" listing, nothing skipped).
+    complete: bool = false
+    /// The UIDs a "UID SEARCH UID 1:high" returned, when one was asked: every known UID still
+    /// in the mailbox.
+    members: Option<Vec<u32>> = .None
+    /// QRESYNC VANISHED ranges: UIDs positively gone.
+    vanished: Vec<ImapRange> = []
+}
+
+/// The difference between what the caller knew and what the server has.
+@derive(Eq, Show, Clone)
+pub struct ImapDelta {
+    /// Messages the caller did not know, ascending by UID.
+    arrived: Vec<ImapSeen> = []
+    /// Known messages whose flags differ, ascending by UID, with the flags as observed.
+    changed: Vec<ImapSeen> = []
+    /// Known messages positively shown to be gone, ascending.
+    removed: Vec<u32> = []
+    /// EXISTS equals known - removed + arrived. When false the evidence does not add up (mail
+    /// moved meanwhile, or the server left rows out): `removed` is empty, and the caller keeps
+    /// its old checkpoint and lists the mailbox whole next time.
+    consistent: bool = false
+    /// The progress to keep when `consistent`.
+    checkpoint: ImapCheckpoint = ImapCheckpoint { validity: 0, high: 0, modseq: 0 }
+}
+
+/// A flag change split by what each target needs.
+@derive(Eq, Show, Clone)
+pub struct ImapFlagPlan {
+    /// Targets that are not in the mailbox now.
+    gone: Vec<u32> = []
+    /// Targets already in the wanted state.
+    unchanged: Vec<u32> = []
+    /// Targets to store, as a UID set.
+    todo: Vec<ImapRange> = []
+}

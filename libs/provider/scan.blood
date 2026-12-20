@@ -1,0 +1,275 @@
+/// Concrete primitives the protocol engines share: incremental line framing for byte streams,
+/// ASCII and number scanning, base64, people-safe server text, header lookup and lenient JSON
+/// field access. All pure.
+namespace provider
+
+/// Incremental framing for a CRLF byte stream (IMAP responses, SMTP replies). Bytes go in as the
+/// transport reads them, in pieces of any size; whole lines and counted literals come out.
+pub struct LineBuffer {
+    data: Vec<u8> = []
+    /// Where the unread bytes start in `data`.
+    at: u64 = 0
+    /// Longest line accepted, terminator excluded.
+    max_line: u64 = 65536
+}
+
+pub fn LineBuffer.new(max_line: u64) -> LineBuffer {
+    LineBuffer { max_line }
+}
+
+/// Append bytes read from the transport.
+pub fn LineBuffer.push(mut b: LineBuffer, bytes: [u8]) {
+    if b.at > 0 && b.at == b.data.len() {
+        b.data.clear()
+        b.at = 0
+    } else if b.at >= 65536 {
+        b.data.drop_front(b.at)
+        b.at = 0
+    }
+    b.data.push_bytes(bytes)
+}
+
+/// How many unread bytes are buffered.
+pub fn LineBuffer.buffered(b: LineBuffer) -> u64 {
+    b.data.len() - b.at
+}
+
+/// The next whole line without its terminator (CRLF, or a bare LF), or `.None` until one is
+/// complete. Fails `Limit` when no terminator arrives within `max_line` bytes.
+pub fn LineBuffer.next_line(mut b: LineBuffer) -> Option<Vec<u8>> fails { ProviderError } {
+    let n: u64 = b.data.len()
+    let nl: u64 = std.bytes.find_byte(b.data, b.at, n, '\n')
+    if nl == n {
+        // A trailing CR may be the first half of the terminator: it does not count yet.
+        let have: u64 = n - b.at
+        let held: u64 = if have > 0 && b.data[n - 1] == '\r' { have - 1 } else { have }
+        if held > b.max_line { fail .Limit }
+        return .None
+    }
+    let end: u64 = if nl > b.at && b.data[nl - 1] == '\r' { nl - 1 } else { nl }
+    if end - b.at > b.max_line { fail .Limit }
+    let line: Vec<u8> = []
+    line.push_bytes(b.data.view_of()[b.at..end])
+    b.at = nl + 1
+    .Some(line)
+}
+
+/// Exactly `count` bytes (a counted literal), or `.None` until all of them are buffered.
+pub fn LineBuffer.take(mut b: LineBuffer, count: u64) -> Option<Vec<u8>> {
+    if b.data.len() - b.at < count { return .None }
+    let out: Vec<u8> = []
+    out.push_bytes(b.data.view_of()[b.at..b.at + count])
+    b.at += count
+    .Some(out)
+}
+
+/// Drop up to `count` buffered bytes without keeping them (an oversized literal). Returns how
+/// many were dropped; call again with the remainder as more bytes arrive.
+pub fn LineBuffer.skip(mut b: LineBuffer, count: u64) -> u64 {
+    let have: u64 = b.data.len() - b.at
+    let n: u64 = if have < count { have } else { count }
+    b.at += n
+    n
+}
+
+/// Whether all of `bytes[from..to]` is `lit`, ignoring ASCII case.
+pub fn scan_is(bytes: [u8], from: u64, to: u64, lit: str) -> bool {
+    from <= to && to <= bytes.len() && std.bytes.eq_ignore_ascii_case(bytes, from, to, lit)
+}
+
+/// The first index in `from..to` that does not hold a space, or `to`.
+pub fn scan_spaces(bytes: [u8], from: u64, to: u64) -> u64 {
+    let i: u64 = from
+    while i < to && bytes[i] == ' ' {
+        i += 1
+    }
+    i
+}
+
+/// The decimal number all of `bytes[from..to]` spells, or `.None` when the range is empty,
+/// holds anything but digits, or does not fit a u64.
+pub fn scan_u64(bytes: [u8], from: u64, to: u64) -> Option<u64> {
+    if from >= to || to > bytes.len() || to - from > 20 { return .None }
+    let v: u64 = 0
+    for i in from..to {
+        let c: u8 = bytes[i]
+        if c < '0' || c > '9' { return .None }
+        let d: u64 = (c - '0').to_u64()
+        if v > (18446744073709551615 - d) / 10 { return .None }
+        v = v * 10 + d
+    }
+    .Some(v)
+}
+
+/// As `scan_u64`, for a number that must fit 32 bits (a UID, a UIDVALIDITY, a sequence number).
+pub fn scan_u32(bytes: [u8], from: u64, to: u64) -> Option<u32> {
+    match scan_u64(bytes, from, to) {
+        .Some(v) => if v <= 4294967295 { .Some(v.to_u32()) } else { .None },
+        .None => .None,
+    }
+}
+
+/// `bytes[from..to]` as owned text; bytes that are not UTF-8 read as U+FFFD.
+pub fn scan_text(bytes: [u8], from: u64, to: u64) -> str {
+    std.text.from_utf8_lossy(bytes[from..to])
+}
+
+/// `bytes[from..to]` as owned text with ASCII letters uppercased (protocol keywords).
+pub fn scan_upper(bytes: [u8], from: u64, to: u64) -> str {
+    std.text.upper(std.text.from_utf8_lossy(bytes[from..to]))
+}
+
+/// Server-written text made safe to show a person: decoded leniently, bidirectional controls
+/// dropped, every other control character turned into a space, trimmed, at most `cap`
+/// characters. The only form in which a server's own words leave this package.
+pub fn safe_text(raw: [u8], cap: u64) -> str {
+    let text: str = std.text.from_utf8_lossy(raw)
+    let out: str = ""
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < text.len() && count < cap {
+        let d: std.text.Decoded = std.text.decode_char(text, at)
+        at += d.len
+        let c: u32 = d.c
+        let bidi: bool = (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+        if !bidi {
+            if c < 0x20 || (c >= 0x7f && c < 0xa0) {
+                out.push(" ")
+            } else {
+                out.push_char(d.c)
+            }
+            count += 1
+        }
+    }
+    out.trim()
+}
+
+/// Standard base64 with padding (SASL initial responses).
+pub fn b64_encode(bytes: [u8]) -> str {
+    let out: str = ""
+    std.enc.push_base64(mut out, bytes, bytes.len(), std.enc.Base64.Standard)
+    out
+}
+
+/// URL-safe base64 without padding (the Gmail API's `raw` field).
+pub fn b64url_encode(bytes: [u8]) -> str {
+    let out: str = ""
+    std.enc.push_base64(mut out, bytes, bytes.len(), std.enc.Base64.UrlNoPad)
+    out
+}
+
+/// Decode URL-safe base64, with or without trailing padding. Fails `Protocol` on anything else.
+pub fn b64url_decode(text: str) -> Vec<u8> fails { ProviderError } {
+    let n: u64 = text.len()
+    while n > 0 && text.byte(n - 1) == '=' {
+        n -= 1
+    }
+    let raw: buf<u8> = std.buf.new<u8>()
+    try {
+        std.enc.base64_decode(text[0..n], std.enc.Base64.UrlNoPad, mut raw)?
+    } catch {
+        std.Malformed { .. } => fail .Protocol,
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(raw.view_of())
+    out
+}
+
+/// The first value of header `name` (ASCII case-insensitive) in a block of "Name: value" lines
+/// such as `http.FetchReply.headers`, trimmed.
+pub fn header_value(headers: str, name: str) -> Option<str> {
+    let n: u64 = headers.len()
+    loop (at: u64 = 0) {
+        if at >= n { break .None }
+        let nl: u64 = std.text.find_byte_in(headers, at, n, '\n')
+        let end: u64 = if nl > at && headers.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        let colon: u64 = std.text.find_byte_in(headers, at, end, ':')
+        if colon < end && std.text.trim(headers[at..colon]).eq_ignore_ascii_case(name) {
+            break .Some(std.text.trim(headers[colon + 1..end]))
+        }
+        if nl >= n { break .None }
+        continue(nl + 1)
+    }
+}
+
+/// Append one query field to a URL being built: "?" before the first field and "&" before the
+/// rest, the key and the value percent-encoded (a space is %20).
+pub fn url_query(mut url: str, key: str, value: str) {
+    url.push(if url.contains("?") { "&" } else { "?" })
+    std.url.encode_component(mut url, key)
+    url.push("=")
+    std.url.encode_component(mut url, value)
+}
+
+/// Parse a JSON answer. `call` names the API call for the failure ("messages.list"); the
+/// failure never carries a value from the answer.
+pub fn json_parse(bytes: [u8], call: str) -> std.json.Value fails { ProviderError } {
+    try {
+        std.json.decode_value_bytes(bytes, 64)?
+    } catch {
+        std.json.Bad { .. } => fail .Provider(ProviderFailure.shape("$call (the answer): not JSON")),
+    }
+}
+
+/// Member `key` of an object; `.None` when `v` is not an object, has no such member, or the
+/// member is null.
+pub fn json_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let found: std.json.Value = v.get(key) ?? std.json.Value.Null
+    if found is .Null { .None } else { .Some(found) }
+}
+
+/// Member `key` as text: a string as it is, a number as written; "" for anything else.
+pub fn json_str(v: std.json.Value, key: str) -> str {
+    match v.get(key) ?? std.json.Value.Null {
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        _ => "",
+    }
+}
+
+/// Member `key` as an unsigned number: a JSON number or a string of digits (Google writes
+/// 64-bit numbers as strings). `.None` for anything else.
+pub fn json_u64(v: std.json.Value, key: str) -> Option<u64> {
+    let text: str = json_str(v, key)
+    scan_u64(text, 0, text.len())
+}
+
+/// Member `key` when it is a boolean.
+pub fn json_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match v.get(key) ?? std.json.Value.Null {
+        .Bool { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+/// The elements of array member `key`; empty when it is absent or not an array.
+pub fn json_items(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match v.get(key) ?? std.json.Value.Null {
+        .List { items } => {
+            for i in 0..items.len() {
+                out.push(items.get(i).clone())
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+/// The string elements of array member `key`; anything that is not a string is left out.
+pub fn json_strings(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in json_items(v, key) {
+        if item is .Str { value } { out.push(value.clone()) }
+    }
+    out
+}
+
+/// A JSON array of strings, for a request body.
+pub fn json_string_list(items: Vec<str>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for item in items {
+        out.push(std.json.Value.Str { value: item.clone() })
+    }
+    std.json.Value.List { items: out }
+}

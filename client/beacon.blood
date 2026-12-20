@@ -1,0 +1,703 @@
+/// New mail outside the window: the Dock badge and, once the person turns them on, a banner for
+/// each conversation that gets new unread mail (the Rust app's native/prefs.rs, watch.rs and the
+/// badge of status.rs; no menu bar item and no global shortcut). The feature's shared types and
+/// its control. Lead-owned. The other beacon files add functions over these types and never add
+/// fields, variants or second definitions:
+///   beacon_feed.blood  the service's shapes, a look's folding, which mail alerts, a banner's
+///                      words, what is posted and what is taken back (pure)
+///   beacon_view.blood  Settings › Notifications and the command menu's rows
+///   beacon_host.blood  the host's turn: the only code here that reaches the system
+/// What is new comes from the service's arrivals feed (`NewMail`): unread mail that came into an
+/// inbox after its account was first caught up, never the person's own. The first look of a
+/// run, and the first after alerts are turned on, only learns where the feed is, so mail that
+/// was already here never alerts. Nothing reaches the system from a demo, a capture, a
+/// command-line run or a build that is not the packaged app, and the system asks the person
+/// about banners only on their own press of the switch.
+namespace crypt
+
+/// Arrivals asked for per page, and the pages one look reads at most.
+pub const BEACON_FEED: u64 = 200
+pub const BEACON_PAGES: u64 = 8
+/// Conversations one look weighs at most: the newest stay.
+pub const BEACON_NEWEST: u64 = 200
+/// Banners posted from one look; more become one summary.
+pub const BEACON_AT_ONCE: u64 = 3
+/// Banners remembered, and checked again, at most.
+pub const BEACON_POSTED: u64 = 40
+/// The summary's banner. Each conversation's own is `beacon_id` (beacon_feed.blood).
+pub const BEACON_SUMMARY: str = "crypt.more"
+/// The host event the system's side posts when a banner is pressed or its answer about
+/// banners changed (202 is a file drop, 203 a mail link).
+pub const BEACON_EVENT: u32 = 204
+
+/// Which new mail a banner is for, once alerts are on.
+@derive(Copy, Eq)
+pub enum BeaconFor {
+    /// Mail the splits call People.
+    People
+    /// Everything that lands in an inbox, except the bundles that never alert (`alert_bulk`).
+    All
+    /// Only conversations the person watches.
+    Watched
+}
+
+/// What the Dock badge counts.
+@derive(Copy, Eq)
+pub enum BeaconBadge {
+    /// Important's unread conversations, as its tab says it; every inbox's where there is no such split.
+    Important
+    /// Every inbox's unread conversations.
+    All
+    Off
+}
+
+/// What the system says about this app's banners, as the host last read it.
+@derive(Copy, Eq)
+pub enum BeaconConsent {
+    /// The system has no banners for this window: not the packaged app, or it refuses the build.
+    Unavailable
+    /// The person has not been asked.
+    Unasked
+    Allowed
+    Refused
+}
+
+/// Where the mail stood when something was last asked: a new Directory, or mail read here or
+/// elsewhere, moves it.
+@derive(Copy, Eq)
+pub struct BeaconStamp {
+    revision: u64 = 0
+    unread: u64 = 0
+}
+
+/// One arrival of the feed (`Arrival` in docs/api.md): a message that came into an inbox unread.
+@derive(Clone)
+pub struct BeaconArrival {
+    seq: i64 = 0
+    key: Key = Key {}
+    /// The sender's name, else their address.
+    from: str = ""
+    subject: str = ""
+    preview: str = ""
+    arrived_ms: i64 = 0
+    /// The conversation's bundle ("People", "Promotions", …).
+    category: str = ""
+    /// The service already says the conversation is watched (it may leave this out).
+    watched: bool = false
+}
+
+/// One page of the feed (`ArrivalPage`).
+pub struct BeaconPage {
+    items: Vec<BeaconArrival> = []
+    /// The newest seq there is, arrivals beyond this page included.
+    last: i64 = 0
+    /// A full page stopped early: the next is asked after this seq.
+    next: Option<i64> = Option.None
+}
+
+/// One look at the feed: every page up to the newest arrival there was when it began, folded
+/// to the newest arrival of each conversation.
+pub struct BeaconHaul {
+    /// The first look: it learns `last` and weighs nothing.
+    priming: bool = false
+    /// The seq the next page is asked after.
+    after: i64 = 0
+    /// The feed's newest seq when the look began; 0 until its first page.
+    last: i64 = 0
+    pages: u64 = 0
+    newest: Vec<BeaconArrival> = []
+}
+
+/// A conversation as a look's check answered it (`Summaries` over "@live").
+@derive(Clone)
+pub struct BeaconStanding {
+    key: Key = Key {}
+    unread: bool = false
+    watched: bool = false
+    /// It is in an inbox of its account.
+    inbox: bool = false
+}
+
+/// A banner posted and still up, newest last.
+@derive(Clone)
+pub struct BeaconPosted {
+    key: Key = Key {}
+    id: str = ""
+    subject: str = ""
+}
+
+/// A banner one look posts. The summary's `key` is none and its `id` is `BEACON_SUMMARY`.
+@derive(Clone)
+pub struct BeaconBanner {
+    key: Key = Key {}
+    id: str = ""
+    title: str = ""
+    body: str = ""
+    subject: str = ""
+}
+
+/// What the host hands the system, oldest first (`beacon_pop`).
+@derive(Clone)
+pub enum BeaconOp {
+    Post { id: str, title: str, body: str }
+    Retire { id: str }
+}
+
+/// What the beacon asks of the service. Readings only: nothing here changes mail.
+@derive(Clone)
+pub enum BeaconAsk {
+    /// Important’s unread, plus its first page when the menu bar needs titles.
+    Count { menu: bool }
+    /// A page of the arrivals feed after `after`.
+    Feed { after: i64, limit: u64 }
+    /// How these conversations stand now: the banners still up, and a look's newest.
+    Check { keys: Vec<Key> }
+}
+
+/// The person's own choices (Settings › Notifications, the command menu).
+@derive(Clone)
+pub enum BeaconAct {
+    Alerts { on: bool }
+    For { which: BeaconFor }
+    Badge { which: BeaconBadge }
+    Menu { on: bool }
+    /// System Settings › Notifications, where the person turned banners off.
+    Settings
+}
+
+/// The beacon's state. Its three choices are kept with the settings (`Prefs`).
+pub struct Beacon {
+    /// This window may reach the system: the packaged app's own window, not a demo. The host
+    /// says so once (beacon_host.blood); nothing below runs before it has.
+    live: bool = false
+    /// The host has given the system its delegate: once, when a real account is first listed.
+    started: bool = false
+    consent: BeaconConsent = BeaconConsent.Unavailable
+    /// The person's own press turned alerts on: the host asks the system, if it never was asked.
+    ask_next: bool = false
+    /// The person's own press on "Open System Settings".
+    settings_next: bool = false
+    /// The window was away at the host's last turn: coming back reads the system's answer again.
+    was_away: bool = false
+    /// The launch's first check for new mail is still owed, and was seen on its way: the feed
+    /// is first looked at once it has answered, so what it brings in is never news.
+    hold: bool = false
+    hold_seen: bool = false
+
+    /// As the mail was last tended: the window was away, and a change to mail the person
+    /// asked for was still owed. Leaving the window, and the last such change answering, read
+    /// the directory again (`beacon_tend`).
+    left: bool = false
+    changing: bool = false
+
+    /// Important's unread as last counted (None: the inbox has no such split), once `counted`.
+    important: Option<u64> = Option.None
+    counted: bool = false
+    counting: bool = false
+    count_at: Option<BeaconStamp> = Option.None
+    /// The badge as the host last set it.
+    shown: Option<u64> = Option.None
+    menu: MailStatus = MailStatus {}
+
+    /// A look is on its way: its feed's pages, then its check.
+    looking: bool = false
+    look_at: Option<BeaconStamp> = Option.None
+    haul: BeaconHaul = BeaconHaul {}
+    /// The feed's newest seq, once learnt.
+    last: Option<i64> = Option.None
+    posted: Vec<BeaconPosted> = []
+    /// What the host hands the system next, oldest first.
+    ops: Vec<BeaconOp> = []
+    /// A pressed banner's conversation: read once nothing is being written over the mailbox
+    /// (`press_said`: the notice that it waits was said). `inbox_next`: the summary was pressed.
+    press: Option<BeaconPosted> = Option.None
+    press_said: bool = false
+    inbox_next: bool = false
+}
+
+/// Whether the directory lists an account of the person's own: the built-in sample's mail
+/// never reaches the system, and a mailbox with only that has no badge and no banners.
+pub fn beacon_real(s: Shell) -> bool {
+    for a in s.dir.accounts {
+        if !a.demo { return true }
+    }
+    false
+}
+
+/// The three choices as the settings file keeps them, and the way back (`prefs_encode`,
+/// `prefs_decode`). A file without them, or with a word this client does not know, leaves the
+/// choice as it stands: banners off, the badge counting Important.
+pub fn beacon_json(p: Prefs) -> str {
+    let which = match p.alert_for {
+        .People => "people"
+        .All => "all"
+        .Watched => "watched"
+    }
+    let badge = match p.badge {
+        .Important => "important"
+        .All => "all"
+        .Off => "off"
+    }
+    ",\"alerts\":${p.alerts},\"alert_for\":\"${which}\",\"menu_bar\":${p.menu_bar},\"badge\":\"${badge}\""
+}
+
+pub fn beacon_load(mut p: Prefs, v: std.json.Value) {
+    if field(v, "alerts") is .Bool { value } { p.alerts = value }
+    if field(v, "menu_bar") is .Bool { value } { p.menu_bar = value }
+    let which = word(v, "alert_for")
+    if which == "people" { p.alert_for = .People }
+    else if which == "all" { p.alert_for = .All }
+    else if which == "watched" { p.alert_for = .Watched }
+    let badge = word(v, "badge")
+    if badge == "important" { p.badge = .Important }
+    else if badge == "all" { p.badge = .All }
+    else if badge == "off" { p.badge = .Off }
+}
+
+/// Queues something for the system. Only while the host is handing things on (`started`): a
+/// demo, a capture and a command-line run never queue anything.
+fn beacon_op(mut s: Shell, move op: BeaconOp) {
+    if !s.beacon.started { return }
+    // The host takes them every turn: a queue this long means it has stopped.
+    if s.beacon.ops.len() >= 128 { let _ = s.beacon.ops.remove(0) ?? BeaconOp.Retire { id: "" } }
+    s.beacon.ops.push(move op)
+}
+
+/// What the host hands the system next, oldest first, or `None` (`pop_url`'s shape).
+pub fn beacon_pop(mut s: Shell) -> Option<BeaconOp> {
+    if s.beacon.ops.len() == 0 { return .None }
+    let op = s.beacon.ops.remove(0) ?? BeaconOp.Retire { id: "" }
+    .Some(op)
+}
+
+/// Every banner still up is taken back, the summary with them.
+fn beacon_clear(mut s: Shell) {
+    for i in 0..s.beacon.posted.len() {
+        let id = s.beacon.posted[i].id.clone()
+        beacon_op(mut s, .Retire { id })
+    }
+    s.beacon.posted.clear()
+    beacon_op(mut s, .Retire { id: BEACON_SUMMARY })
+}
+
+/// The person's own choices. Turning alerts on is the one press the system's question about
+/// banners may follow; turning them off takes back every banner still up.
+pub fn beacon_reduce(mut s: Shell, act: BeaconAct) {
+    match act {
+        .Alerts { on } => {
+            if on {
+                if !s.prefs.alerts {
+                    s.prefs.alerts = true
+                    // Mail already here is never news: the next look only learns where the
+                    // feed is, and one already on its way weighs nothing either.
+                    s.beacon.last = .None
+                    s.beacon.look_at = .None
+                    s.beacon.haul.priming = true
+                    s.beacon.haul.newest.clear()
+                }
+                s.beacon.ask_next = s.beacon.live && s.beacon.consent == BeaconConsent.Unasked
+            } else if s.prefs.alerts {
+                s.prefs.alerts = false
+                s.beacon.ask_next = false
+                beacon_clear(mut s)
+            }
+        }
+        .For { which } => { s.prefs.alert_for = which }
+        .Menu { on } => {
+            s.prefs.menu_bar = on
+            s.beacon.count_at = .None
+            s.beacon.menu.rows.clear()
+        }
+        .Badge { which } => {
+            s.prefs.badge = which
+            // Important is counted again: its last count may be from before the badge was off.
+            s.beacon.count_at = .None
+        }
+        .Settings => { s.beacon.settings_next = s.beacon.live }
+    }
+}
+
+/// Where the mail stands now.
+fn beacon_stamp(s: Shell) -> BeaconStamp {
+    BeaconStamp { revision: s.net.revision, unread: s.dir.inbox_unread }
+}
+
+/// Whether the mail moved on since `at` was asked.
+fn beacon_moved(at: Option<BeaconStamp>, now: BeaconStamp) -> bool {
+    if at is .Some(then) { return then != now }
+    true
+}
+
+/// Whether a check for new mail waits its turn or is on its way.
+fn beacon_checking(s: Shell) -> bool {
+    if s.net.flying is .Some(r) && r.kind is .CheckMail { return true }
+    for q in s.net.queue {
+        if q.kind is .CheckMail { return true }
+    }
+    false
+}
+
+/// Whether a change to mail the person asked for (done, deleted, read, moved, or its undo)
+/// waits its turn or is on its way.
+fn beacon_changing(s: Shell) -> bool {
+    if s.net.flying is .Some(r) && beacon_changes(r.kind) { return true }
+    for q in s.net.queue {
+        if beacon_changes(q.kind) { return true }
+    }
+    false
+}
+
+fn beacon_changes(kind: ReqKind) -> bool {
+    kind is .Mail { .. } || kind is .UndoMail { .. } || kind is .Bulk { .. } || kind is .MakeLabel { .. } || kind is .UndoLabel { .. }
+        || kind is .ReplyDone { .. }
+}
+
+/// The service's command for an ask (`wire_command`): three readings.
+pub fn beacon_command(ask: BeaconAsk) -> str {
+    match ask {
+        .Count { menu } => {
+            let limit: u64 = if menu { 40 } else { 1 }
+            "{\"View\":{\"preset\":\"splits\",\"route\":{\"scope\":\"Inboxes\",\"stack\":null,\"all\":false,\"tab\":\"important\",\"more\":false,\"open\":[]},\"passive\":true,\"epoch\":0,\"after\":null,\"limit\":${limit},\"at_revision\":null}}"
+        }
+        .Feed { after, limit } => "{\"NewMail\":{\"after\":${after},\"limit\":${limit}}}"
+        .Check { keys } => {
+            let items: Vec<str> = []
+            for key in keys { items.push(wire_key_json(key)) }
+            let joined = std.text.join(items, ",")
+            "{\"Summaries\":{\"scope\":\"@live\",\"keys\":[${joined}]}}"
+        }
+    }
+}
+
+/// A look begins: the feed after the last one's end. The first only learns where the feed is,
+/// for which one row is enough.
+fn beacon_look(mut s: Shell, at: BeaconStamp) {
+    let priming = s.beacon.last is .None
+    let after = s.beacon.last ?? 0
+    s.beacon.haul = BeaconHaul { priming, after }
+    s.beacon.looking = true
+    s.beacon.look_at = .Some(at)
+    let limit: u64 = if priming { 1 } else { BEACON_FEED }
+    request(mut s, .Beacon { ask: .Feed { after, limit } })
+}
+
+/// A look ends: the next begins after the feed's newest arrival as this one found it.
+fn beacon_settle(mut s: Shell) {
+    if s.beacon.haul.pages > 0 { s.beacon.last = .Some(s.beacon.haul.last) }
+    s.beacon.haul = BeaconHaul {}
+    s.beacon.looking = false
+}
+
+/// Asks how the banners still up, and the look's newest, stand now. False when there is
+/// nobody to ask about.
+fn beacon_check(mut s: Shell) -> bool {
+    let keys: Vec<Key> = []
+    for p in s.beacon.posted { keys.push(p.key.clone()) }
+    for a in s.beacon.haul.newest {
+        let asked = false
+        for k in keys {
+            if k.same(a.key) { asked = true }
+        }
+        if !asked { keys.push(a.key.clone()) }
+    }
+    if keys.len() == 0 { return false }
+    request(mut s, .Beacon { ask: .Check { keys } })
+    true
+}
+
+/// Whether a look's newest may be posted now: alerts are on, the system allows banners, and
+/// the window is not in front.
+fn beacon_posting(s: Shell) -> bool {
+    s.prefs.alerts && s.away && s.beacon.consent == BeaconConsent.Allowed
+}
+
+/// A page of the feed. After the last, a look that weighs something goes on to its check;
+/// what arrived while nothing may be posted is not announced later either.
+fn beacon_fed(mut s: Shell, data: std.json.Value) {
+    let page = beacon_page(data)
+    if s.beacon.haul.push(page) {
+        let after = s.beacon.haul.after
+        request(mut s, .Beacon { ask: .Feed { after, limit: BEACON_FEED } })
+        return
+    }
+    if !beacon_posting(s) { s.beacon.haul.newest.clear() }
+    if s.beacon.haul.priming || !beacon_check(mut s) { beacon_settle(mut s) }
+}
+
+/// Hands one banner to the host and remembers its conversation. A newer message's banner
+/// replaces the older (the same id), so each conversation has one; past `BEACON_POSTED` the
+/// oldest is taken back, so no banner is up that nothing remembers.
+fn beacon_post(mut s: Shell, b: BeaconBanner) {
+    if !b.key.none() {
+        let i: u64 = 0
+        while i < s.beacon.posted.len() {
+            if s.beacon.posted[i].key.same(b.key) {
+                let _ = s.beacon.posted.remove(i) ?? BeaconPosted {}
+            } else { i += 1 }
+        }
+        s.beacon.posted.push(BeaconPosted { key: b.key.clone(), id: b.id.clone(), subject: b.subject.clone() })
+        if s.beacon.posted.len() > BEACON_POSTED {
+            let old = s.beacon.posted.remove(0) ?? BeaconPosted {}
+            beacon_op(mut s, .Retire { id: old.id.clone() })
+        }
+    }
+    beacon_op(mut s, .Post { id: b.id.clone(), title: b.title.clone(), body: b.body.clone() })
+}
+
+/// The system did not take a banner (the app came to the front meanwhile): it is not up.
+pub fn beacon_unposted(mut s: Shell, id: str) {
+    for i in 0..s.beacon.posted.len() {
+        if s.beacon.posted[i].id == id {
+            let _ = s.beacon.posted.remove(i) ?? BeaconPosted {}
+            return
+        }
+    }
+}
+
+/// How the conversations stand: banners whose mail was read or left the inbox are taken
+/// back, then the look's newest are posted. Nothing posts while the window is in front, while
+/// the system has not allowed banners, or once alerts were turned off.
+fn beacon_checked(mut s: Shell, rows: std.json.Value) {
+    let standing = beacon_standing(rows, s.dir.places)
+    let gone = beacon_retire(mut s.beacon.posted, standing)
+    for id in gone { beacon_op(mut s, .Retire { id: id.clone() }) }
+    if beacon_posting(s) {
+        let banners = beacon_plan(s.beacon.haul.newest, standing, s.prefs.alert_for, s.dir.accounts)
+        for b in banners { beacon_post(mut s, b) }
+    }
+    beacon_settle(mut s)
+}
+
+/// Important's unread, from the inbox's tabs.
+fn beacon_counted(mut s: Shell, data: std.json.Value) {
+    s.beacon.counting = false
+    s.beacon.counted = true
+    s.beacon.important = .None
+    let tabs = field(data, "tabs")
+    for i in 0..length(tabs) {
+        let tab = wire_at(tabs, i)
+        if word(tab, "id") == "important" {
+            s.beacon.important = .Some(wire_num(tab, "unread"))
+            break
+        }
+    }
+}
+
+/// The service's answer to an ask (`wire_answer`). False for one of another shape, which
+/// is a failure.
+pub fn beacon_answer(mut s: Shell, ask: BeaconAsk, tag: str, data: std.json.Value) -> bool {
+    match ask {
+        .Count { menu } => {
+            if tag != "View" || !(data is .Object { .. }) { return false }
+            beacon_counted(mut s, data)
+            if menu { status_rows(mut s, data) }
+        }
+        .Feed { .. } => {
+            if tag != "Arrivals" || !(data is .Object { .. }) { return false }
+            beacon_fed(mut s, data)
+        }
+        .Check { .. } => {
+            if tag != "Summaries" || !(data is .List { .. }) { return false }
+            beacon_checked(mut s, data)
+        }
+    }
+    true
+}
+
+/// A reading that failed is not an empty feed (`wire_failed`): nothing is said and nothing is
+/// asked again by itself. The look that follows the next change starts where this one did.
+pub fn beacon_failed(mut s: Shell, ask: BeaconAsk) {
+    match ask {
+        .Count { menu } => {
+            s.beacon.counting = false
+            if menu {
+                s.beacon.important = .None
+                s.beacon.menu.rows.clear()
+                s.beacon.menu.dirty = true
+            }
+        }
+        .Feed { .. } | .Check { .. } => {
+            s.beacon.haul = BeaconHaul {}
+            s.beacon.looking = false
+        }
+    }
+}
+
+/// What the Dock badge says: `None` while it is not known yet (the host leaves the badge as
+/// it is), 0 for no badge.
+pub fn beacon_badge(s: Shell) -> Option<u64> {
+    if !s.dir.loaded { return .None }
+    if !beacon_real(s) { return .Some(0) }
+    match s.prefs.badge {
+        .Off => .Some(0)
+        .All => .Some(s.dir.inbox_unread)
+        .Important => {
+            // Not before the first count: no badge flashes a second number.
+            if !s.beacon.counted { return .None }
+            .Some(s.beacon.important ?? s.dir.inbox_unread)
+        }
+    }
+}
+
+/// A banner was pressed (the host hands on its id). Only a banner this run posted and still
+/// remembers opens anything, and only its own conversation in this mailbox: nothing a message
+/// says is ever followed.
+pub fn beacon_pressed(mut s: Shell, id: str) {
+    if id == BEACON_SUMMARY {
+        s.beacon.inbox_next = true
+        return
+    }
+    for i in 0..s.beacon.posted.len() {
+        if s.beacon.posted[i].id == id {
+            let p = s.beacon.posted.remove(i) ?? BeaconPosted {}
+            s.beacon.press = .Some(move p)
+            s.beacon.press_said = false
+            s.beacon.inbox_next = false
+            return
+        }
+    }
+}
+
+/// A banner's inline action ("archive" or "read") was clicked. Only acts on a banner this
+/// run posted and still remembers, respecting account write rights.
+pub fn beacon_action(mut s: Shell, action: str, id: str) {
+    let verb = if action == "archive" { Verb.Archive }
+        else if action == "read" { Verb.Read { on: true } }
+        else { return }
+    let hit: Option<u64> = .None
+    for i in 0..s.beacon.posted.len() {
+        if s.beacon.posted[i].id == id { hit = .Some(i); break }
+    }
+    let .Some(idx) = hit else { return }
+    let p = s.beacon.posted.remove(idx) ?? BeaconPosted {}
+    let key = p.key.clone()
+    if key.none() || edit_refusal(s, key.account, mail_deed(verb)) != "" { return }
+    let ticket = s.next_ticket
+    s.next_ticket += 1
+    let removed = Removed {}
+    if s.row_of(key) is .Some(row_i) {
+        let unread = s.rows[row_i].unread
+        if verb == Verb.Archive && scope_role(s) == "inbox" {
+            let fold = feed_groups_unfold(mut s)
+            removed = rows_take(mut s, key)
+            if s.list.total > 0 { s.list.total -= 1 }
+            if unread { red_count(mut s, false) }
+            feed_groups_refold(mut s, move fold, FgHow.Stay)
+        } else if verb is .Read { .. } {
+            red_patch(mut s, key, verb)
+        }
+    }
+    if s.undo.len() >= 50 { let _ = s.undo.remove(0) ?? UndoItem {} }
+    s.undo.push(UndoItem { ticket, key: key.clone(), verb, removed })
+    request(mut s, .Mail { key, verb, ticket })
+}
+
+/// Reads a pressed banner's conversation: on its row when the list on screen has it, else
+/// over the list, which keeps its place.
+fn beacon_open(mut s: Shell, p: BeaconPosted) {
+    if s.row_of(p.key) is .Some(i) {
+        let _ = feed_goto(mut s, i)
+        red_open(mut s)
+        return
+    }
+    red_leave(mut s)
+    s.reader.open = true
+    s.reader.key = p.key.clone()
+    s.reader.title = p.subject.clone()
+    s.reader.loading = true
+    request(mut s, .Reader { key: p.key.clone() })
+}
+
+/// The summary's press: the inbox, where the new conversations are.
+fn beacon_inbox(mut s: Shell) {
+    if s.list.scope == "@inboxes" && !s.search.open {
+        // The reader's look at a file has the whole tray, beside the list too: it gives way.
+        if reader_preview_up(s) { reader_preview_close(mut s) }
+        if s.reader.open && !metrics(s).split { red_leave(mut s) }
+        return
+    }
+    for i in 0..s.dir.places.len() {
+        if s.dir.places[i].id == "@inboxes" {
+            red_place(mut s, i)
+            return
+        }
+    }
+}
+
+/// What a press asked for happens once nothing is being written over the mailbox: a draft and
+/// a signature keep their page (said once), any other sheet gives way. True when something
+/// on screen changed.
+fn beacon_follow(mut s: Shell) -> bool {
+    if s.beacon.press is .None && !s.beacon.inbox_next { return false }
+    let signing = s.signature.address != ""
+    if signing || s.draft.open {
+        // The summary only brought the window forward.
+        s.beacon.inbox_next = false
+        if s.beacon.press is .None || s.beacon.press_said { return false }
+        s.beacon.press_said = true
+        let words = if signing { "Close the signature to open the conversation." } else { "Close this draft to open the conversation." }
+        s.say(words, .Quiet, "", .Nothing, 5000)
+        return true
+    }
+    if s.palette.open { red_palette_close(mut s) }
+    if s.prefs_open || s.keys_open || s.link.open || s.folders_open {
+        s.prefs_open = false
+        s.keys_open = false
+        s.folders_open = false
+        s.link = LinkCard {}
+        red_blur(mut s)
+    }
+    let pressed: Option<BeaconPosted> = .None
+    std.mem.swap(mut pressed, mut s.beacon.press)
+    s.beacon.press_said = false
+    s.beacon.inbox_next = false
+    if pressed is .Some(p) { beacon_open(mut s, p) } else { beacon_inbox(mut s) }
+    true
+}
+
+/// A banner's conversation the person has open here is read: its banner goes at once.
+fn beacon_read(mut s: Shell) {
+    if !s.reader.open || s.reader.loading { return }
+    for i in 0..s.beacon.posted.len() {
+        if s.beacon.posted[i].key.same(s.reader.key) {
+            let p = s.beacon.posted.remove(i) ?? BeaconPosted {}
+            beacon_op(mut s, .Retire { id: p.id.clone() })
+            return
+        }
+    }
+}
+
+/// After any change (the host calls it every turn of a window that may reach the system, and
+/// nothing else does): the directory is read again after the person's own changes to mail and
+/// as the window is left, Important is counted for the badge when the mail moved on, and the
+/// feed is looked at when it did and alerts are on. True when a press changed what is on
+/// screen.
+pub fn beacon_tend(mut s: Shell) -> bool {
+    if !s.beacon.live { return false }
+    if s.beacon.hold {
+        if beacon_checking(s) { s.beacon.hold_seen = true }
+        else if s.beacon.hold_seen { s.beacon.hold = false }
+    }
+    if !s.dir.loaded { return false }
+    let shown = beacon_follow(mut s)
+    if s.net.down || !beacon_real(s) { return shown }
+    beacon_read(mut s)
+    // Mail read or filed here shows in the list at once, in the directory only when it is
+    // read again: read it once the last such change has answered, so the badge and the
+    // banners follow what the person just did. The same as the window is left, so the badge
+    // is right while Crypt is in the background.
+    let changing = beacon_changing(s)
+    if (s.beacon.changing && !changing) || (s.away && !s.beacon.left) { request(mut s, .Directory) }
+    s.beacon.changing = changing
+    s.beacon.left = s.away
+    let now = beacon_stamp(s)
+    if (s.prefs.badge == BeaconBadge.Important || s.prefs.menu_bar) && !s.beacon.counting && beacon_moved(s.beacon.count_at, now) {
+        s.beacon.counting = true
+        s.beacon.count_at = .Some(now)
+        request(mut s, .Beacon { ask: .Count { menu: s.prefs.menu_bar } })
+    }
+    if s.prefs.alerts && !s.beacon.hold && !s.beacon.looking && beacon_moved(s.beacon.look_at, now) {
+        beacon_look(mut s, now)
+    }
+    shown
+}

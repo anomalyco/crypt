@@ -1,0 +1,131 @@
+/// Find in a conversation: the words to look for here and the phrase to ask the service for.
+/// Matches name bytes of the original text, even when a letter changes length in lowercase.
+namespace crypt
+
+/// A stretch of a text: its bytes `start..end`.
+@derive(Copy, Eq, Ord)
+pub struct RfSpan {
+    start: u32 = 0
+    end: u32 = 0
+}
+
+/// The longest search text the service reads, in bytes (libs/post `ADV_TEXT_MAX`).
+pub const RF_ASK_MAX: u64 = 1024
+
+/// The words to look for, keeping the spaces between them just as they were typed.
+pub fn rf_needle(query: str) -> str {
+    std.text.trim(query)
+}
+
+/// One quoted phrase for the service, or nothing if it is empty or too long. A quote in
+/// the words becomes a space so it cannot close the phrase early.
+pub fn rf_phrase(needle: str) -> str {
+    let plain = std.bytes.Bytes.with_capacity(needle.len())
+    for i in 0..needle.len() {
+        let b = needle.byte(i)
+        if b == '"' { b = ' ' }
+        plain.push_byte(b)
+    }
+    let words = std.text.trim(plain.to_str() ?? "")
+    if words.len() == 0 || words.len() > RF_ASK_MAX - 2 { return "" }
+
+    let out = std.bytes.Bytes.with_capacity(words.len() + 2)
+    out.push_byte('"')
+    out.push_str(words)
+    out.push_byte('"')
+    out.to_str() ?? ""
+}
+
+/// The first `limit` matches in reading order, ignoring case. Each search resumes just
+/// past the last match, and only whole characters whose ends fit in a `RfSpan` count.
+/// Lengths are not compared up front: a letter can be shorter in one case than in the other.
+pub fn rf_spans(text: str, needle: str, limit: u64) -> Vec<RfSpan> {
+    if needle.len() == 0 || limit == 0 { return [] }
+    let stop = std.num.min<u64>(text.len(), 4294967295)
+    while stop > 0 && !text.is_char_boundary(stop) { stop -= 1 }
+    for i in 0..needle.len() {
+        if needle.byte(i) >= 128 { return rf_text_unicode(text[0..stop], needle, limit) }
+    }
+    rf_text_ascii(text[0..stop], needle, limit)
+}
+
+/// Finds an ASCII needle with the same case comparison the service uses.
+fn rf_text_ascii(text: str, needle: str, limit: u64) -> Vec<RfSpan> {
+    let spans: Vec<RfSpan> = []
+    let at: u64 = 0
+    while spans.len() < limit && at + needle.len() <= text.len() {
+        let found: Option<u64> = try {
+            .Some(text.find_fold_from(needle, at)?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        let .Some(pos) = found else { break }
+        at = pos + needle.len()
+        spans.push(RfSpan { start: pos.to_u32(), end: at.to_u32() })
+    }
+    spans
+}
+
+/// Reads the needle once, keeping one lowercase scalar for each character.
+fn rf_text_fold(needle: str) -> Vec<u32> {
+    let folded: Vec<u32> = []
+    let at: u64 = 0
+    while at < needle.len() {
+        let d = std.text.decode_char(needle, at)
+        let c: u32 = std.text.lower_char(d.c)
+        folded.push(c)
+        at += d.len
+    }
+    folded
+}
+
+/// Tries the lowercase scalars at each character. On a miss, `at` already points to
+/// the next character after the one we started with, however far ahead we read.
+fn rf_text_unicode(text: str, needle: str, limit: u64) -> Vec<RfSpan> {
+    let folded = rf_text_fold(needle)
+    let spans: Vec<RfSpan> = []
+    let at: u64 = 0
+    while at < text.len() && spans.len() < limit {
+        let start = at
+        let first = std.text.decode_char(text, at)
+        at += first.len
+        let initial: u32 = std.text.lower_char(first.c)
+        if initial != folded[0] { continue }
+
+        let end = at
+        let i: u64 = 1
+        while i < folded.len() && end < text.len() {
+            let d = std.text.decode_char(text, end)
+            let c: u32 = std.text.lower_char(d.c)
+            if c != folded[i] { break }
+            end += d.len
+            i += 1
+        }
+        if i == folded.len() {
+            spans.push(RfSpan { start: start.to_u32(), end: end.to_u32() })
+            at = end
+        }
+    }
+    spans
+}
+
+/// Whether any part of `text` matches `needle`, ignoring case.
+pub fn rf_has(text: str, needle: str) -> bool {
+    rf_spans(text, needle, 1).len() > 0
+}
+
+/// Keeps each match that lies wholly in one stretch. Both lists are in reading order
+/// without overlaps, so a stretch passed once cannot hold a later match.
+pub fn rf_within(spans: Vec<RfSpan>, stretches: Vec<RfSpan>) -> Vec<RfSpan> {
+    let kept: Vec<RfSpan> = []
+    let i: u64 = 0
+    for span in spans {
+        while i < stretches.len() && stretches[i].end <= span.start { i += 1 }
+        if i == stretches.len() { break }
+        let stretch = stretches[i]
+        if stretch.start <= span.start && span.end <= stretch.end {
+            kept.push(span)
+        }
+    }
+    kept
+}

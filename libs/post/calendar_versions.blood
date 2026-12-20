@@ -1,0 +1,147 @@
+/// Version resolution across calendar events seen in the store: which entries remain current
+/// after updates and cancellations (`cal_current`), and which recurrence slots of a series are
+/// overridden by per-instance entries (`cal_instances`).
+namespace post
+
+/// What names one organizer's event among an account's: its organizer and UID, the organizer's
+/// length in front so no two pairs read alike.
+pub fn cal_group_key(e: cal_Seen) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(e.organizer.len() + e.inv.uid.len() + 24)
+    out.push_u64(e.organizer.len())
+    out.push_byte(':')
+    out.push_str(e.organizer)
+    out.push_byte(':')
+    out.push_str(e.inv.uid)
+    out.to_str() ?? ""
+}
+
+/// The entries of each event that has a UID, by `cal_group_key`, in the order seen.
+pub fn cal_groups(seen: Vec<cal_Seen>) -> Map<str, Vec<u64>> {
+    let groups: Map<str, Vec<u64>> = Map.new()
+    for i in 0..seen.len() {
+        if seen[i].inv.uid.len() == 0 { continue }
+        groups.push_entry(cal_group_key(seen[i]), i)
+    }
+    groups
+}
+
+/// Whether `x` outranks `v` on `(inv.sequence, date, cancelled, message, part, ordinal)`, with
+/// `false` before `true` and `message` and `part` compared as text.
+priv fn ce_tuple_gt(x: cal_Seen, v: cal_Seen) -> bool {
+    if x.inv.sequence != v.inv.sequence { return x.inv.sequence > v.inv.sequence }
+    if x.date != v.date { return x.date > v.date }
+    if x.cancelled != v.cancelled { return x.cancelled }
+    if x.message != v.message {
+        return match x.message.cmp(v.message) {
+            std.Ordering.Greater => true,
+            _ => false,
+        }
+    }
+    if x.part != v.part {
+        return match x.part.cmp(v.part) {
+            std.Ordering.Greater => true,
+            _ => false,
+        }
+    }
+    x.ordinal > v.ordinal
+}
+
+/// Whether `x` replaces `v`, both of the same event (organizer and UID).
+priv fn ce_replaces(x: cal_Seen, v: cal_Seen) -> bool {
+    if x.instance == v.instance {
+        return ce_tuple_gt(x, v)
+    }
+    if v.instance.len() > 0 && x.instance.len() == 0 {
+        return x.inv.sequence > v.inv.sequence || (x.cancelled && x.inv.sequence == v.inv.sequence)
+    }
+    false
+}
+
+/// Marks the replaced entries of an event with many entries in linear time.
+priv fn ce_mark_large_group(seen: Vec<cal_Seen>, idxs: Vec<u64>, mut out: Vec<bool>) {
+    let has_whole: bool = false
+    let whole_seq: i64 = 0
+    let whole_cancelled: bool = false
+    let best_by_inst: Map<str, u64> = Map.new()
+    for k in 0..idxs.len() {
+        let idx: u64 = idxs[k]
+        if seen[idx].instance.len() == 0 {
+            let seq: i64 = seen[idx].inv.sequence
+            let canc: bool = seen[idx].cancelled
+            if !has_whole || seq > whole_seq || (seq == whole_seq && canc) {
+                has_whole = true
+                whole_seq = seq
+                whole_cancelled = canc
+            }
+        }
+        if best_by_inst.lookup(seen[idx].instance) is .Some(prev) {
+            if ce_tuple_gt(seen[idx], seen[prev]) {
+                best_by_inst.insert(seen[idx].instance.clone(), idx)
+            }
+        } else {
+            best_by_inst.insert(seen[idx].instance.clone(), idx)
+        }
+    }
+    for k in 0..idxs.len() {
+        let vi: u64 = idxs[k]
+        if best_by_inst.lookup(seen[vi].instance) is .Some(best) {
+            if best != vi && ce_tuple_gt(seen[best], seen[vi]) {
+                out[vi] = false
+                continue
+            }
+        }
+        if seen[vi].instance.len() > 0 && has_whole {
+            let vseq: i64 = seen[vi].inv.sequence
+            if whole_seq > vseq || (whole_cancelled && whole_seq == vseq) {
+                out[vi] = false
+            }
+        }
+    }
+}
+
+/// One boolean per entry of `seen` (one account's events, grouped by `cal_groups`): `true`
+/// when no other entry of the same organizer and UID replaces it. An entry with an empty UID is
+/// always current.
+pub fn cal_current(seen: Vec<cal_Seen>, groups: Map<str, Vec<u64>>) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for i in 0..seen.len() { out.push(true) }
+    for gkey in groups.keys() {
+        let idxs: Vec<u64> = groups.lookup(gkey) ?? []
+        if idxs.len() <= 1 { continue }
+        if idxs.len() <= 16 {
+            for a in 0..idxs.len() {
+                let vi: u64 = idxs[a]
+                for b in 0..idxs.len() {
+                    if a == b { continue }
+                    let xj: u64 = idxs[b]
+                    if ce_replaces(seen[xj], seen[vi]) {
+                        out[vi] = false
+                        break
+                    }
+                }
+            }
+        } else {
+            ce_mark_large_group(seen, idxs, mut out)
+        }
+    }
+    out
+}
+
+/// The instants of the series `seen[i]` that other entries stand in for: the RECURRENCE-ID of
+/// every entry of its event (`groups`) that is one instance and whose sequence is not below
+/// its own, sorted, each once. `[]` when `i` is out of range or `seen[i]` has no UID.
+pub fn cal_instances(seen: Vec<cal_Seen>, groups: Map<str, Vec<u64>>, i: u64) -> Vec<i64> {
+    if i >= seen.len() || seen[i].inv.uid.len() == 0 { return [] }
+    let all: Vec<i64> = []
+    for j in groups.lookup(cal_group_key(seen[i])) ?? [] {
+        if j == i || j >= seen.len() || seen[j].instance.len() == 0 { continue }
+        if seen[j].inv.sequence < seen[i].inv.sequence { continue }
+        if seen[j].inv.recurrence_id is .Some(rid) { all.push(rid.utc_ms) }
+    }
+    all.sort()
+    let out: Vec<i64> = []
+    for ms in all {
+        if out.len() == 0 || out[out.len() - 1] != ms { out.push(ms) }
+    }
+    out
+}

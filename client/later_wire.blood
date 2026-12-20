@@ -1,0 +1,101 @@
+/// Reminders on the wire (`Snooze`, `Unsnooze`, `Snoozes`, `Summaries`): the service commands
+/// this lane writes and the list and summary answers it reads.
+namespace crypt
+
+/// JSON list of the waiting reminders' keys, capped at `Summaries`'s 500-key limit.
+fn lw_keys(items: Vec<LaterItem>) -> str {
+    let parts: Vec<str> = []
+    let limit = std.num.min<u64>(items.len(), 500)
+    for i in 0..limit { parts.push(wire_key_json(items[i].key)) }
+    let joined = std.text.join(parts, ",")
+    "[${joined}]"
+}
+
+/// Whether `key` is already among `items`.
+fn lw_has(items: Vec<LaterItem>, key: Key) -> bool {
+    for item in items {
+        if item.key.same(key) { return true }
+    }
+    false
+}
+
+/// The `Show reminders` generation a read answers, or `None` when `kind` is not one.
+pub fn later_read(kind: ReqKind) -> Option<u64> {
+    if kind is .LaterPage { generation } { return .Some(generation) }
+    if kind is .LaterNames { generation } { return .Some(generation) }
+    .None
+}
+
+/// The service command for one reminder request, or `""` when `r` belongs to another lane.
+pub fn later_command(s: Shell, r: Req) -> str {
+    match r.kind {
+        .LaterSnooze { key, until_ms, .. } => "{\"Snooze\":{\"key\":${wire_key_json(key)},\"until_ms\":${until_ms}}}"
+        .LaterWake { key } => "{\"Unsnooze\":${wire_key_json(key)}}"
+        .LaterPage { .. } => "{\"Snoozes\":null}"
+        .LaterNames { .. } => "{\"Summaries\":{\"scope\":\"@live\",\"keys\":${lw_keys(s.later.items)}}}"
+        _ => ""
+    }
+}
+
+/// Reads `Answer::Snoozes` into the waiting reminders, soonest first, capped at 500.
+pub fn later_read_items(data: std.json.Value) -> Vec<LaterItem> {
+    let out: Vec<LaterItem> = []
+    let n = length(data)
+    for i in 0..n {
+        let entry = wire_at(data, i)
+        let account = word(entry, "a")
+        let id = word(entry, "conversation")
+        let until_ms = wire_signed(entry, "until_ms")
+        let state = field(entry, "state")
+        if account == "" || id == "" || until_ms <= 0 { continue }
+        if !(state is .Null) && wire_string(state) != "away" { continue }
+        let key = Key { account, id }
+        if lw_has(out, key) { continue }
+        out.push(LaterItem { key, until_ms })
+        if out.len() >= 500 { break }
+    }
+    out.sort_by(|a: LaterItem, b: LaterItem| -> Ordering {
+        if a.until_ms < b.until_ms { .Less }
+        else if a.until_ms > b.until_ms { .Greater }
+        else { a.key.account.cmp(b.key.account).then(a.key.id.cmp(b.key.id)) }
+    })
+    out
+}
+
+/// Fills the waiting reminders' `subject` and `who` from `Answer::Summaries`, and returns how
+/// many items were given a subject.
+pub fn later_read_names(mut items: Vec<LaterItem>, data: std.json.Value) -> u64 {
+    let n = length(data)
+    if items.len() == 0 || n == 0 { return 0 }
+    let hit: Vec<bool> = []
+    while hit.len() < items.len() { hit.push(false) }
+    let named: u64 = 0
+    for i in 0..n {
+        let row = wire_at(data, i)
+        let key = wire_key(field(row, "key"))
+        if key.none() { continue }
+        let facts = field(row, "facts")
+        let subject = word(facts, "subject")
+        if subject == "" { subject = "(No subject)" }
+        let who = word(row, "participants")
+        if who == "" { who = word(facts, "sender") }
+        for j in 0..items.len() {
+            if items[j].key.same(key) {
+                items[j].subject = subject.clone()
+                items[j].who = who.clone()
+                if !hit[j] {
+                    hit[j] = true
+                    named += 1
+                }
+            }
+        }
+    }
+    named
+}
+
+/// Why the service refused a reminder command, in words for the person.
+pub fn later_fault(err: std.json.Value) -> str {
+    let own = refusal_words(err, "")
+    if own != "" { return own }
+    fault_words(err)
+}

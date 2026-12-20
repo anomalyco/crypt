@@ -1,0 +1,888 @@
+/// Pure date, size, count, plain-text, email-address, fuzzy-matching and word-cutting algorithms.
+/// Byte scanning never splits a UTF-8 sequence; dates use exact integer civil calendar arithmetic.
+namespace crypt
+
+const TXT_MAX_EPOCH_MS: i64 = 315576000000000
+const TXT_MIN_EPOCH_MS: i64 = -315576000000000
+const TXT_MAX_OFFSET_S: i64 = 864000
+const TXT_MIN_OFFSET_S: i64 = -864000
+const TXT_DAY_S: i64 = 86400
+
+struct TxtCivil {
+    local_s: i64 = 0
+    days: i64 = 0
+    year: i64 = 1970
+    month: u64 = 1
+    day: u64 = 1
+    weekday: u64 = 3
+    hour: u64 = 0
+    minute: u64 = 0
+}
+
+fn txt_div_euclid(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0 { q - 1 } else { q }
+}
+
+fn txt_rem_euclid(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0 { r + b } else { r }
+}
+
+fn txt_clamp_ms(ms: i64) -> i64 {
+    if ms < TXT_MIN_EPOCH_MS { TXT_MIN_EPOCH_MS }
+    else if ms > TXT_MAX_EPOCH_MS { TXT_MAX_EPOCH_MS }
+    else { ms }
+}
+
+fn txt_clamp_now_ms(now_ms: u64) -> i64 {
+    let cap: u64 = 315576000000000u64
+    if now_ms > cap { TXT_MAX_EPOCH_MS } else { now_ms.to_i64() }
+}
+
+fn txt_clamp_offset_s(off: i64) -> i64 {
+    if off < TXT_MIN_OFFSET_S { TXT_MIN_OFFSET_S }
+    else if off > TXT_MAX_OFFSET_S { TXT_MAX_OFFSET_S }
+    else { off }
+}
+
+/// Howard Hinnant's `civil_from_days`, valid for negative and positive day numbers alike.
+fn txt_civil_from_days(days: i64) -> (i64, u64, u64) {
+    let z = days + 719468
+    let era = txt_div_euclid(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = (doy - (153 * mp + 2) / 5 + 1).to_u64()
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }).to_u64()
+    let year = if m <= 2 { y + 1 } else { y }
+    (year, m, d)
+}
+
+fn txt_civil(ms: i64, offset_s: i64) -> TxtCivil {
+    let sec = txt_div_euclid(txt_clamp_ms(ms), 1000)
+    let local_s = sec + txt_clamp_offset_s(offset_s)
+    let days = txt_div_euclid(local_s, TXT_DAY_S)
+    let sod = txt_rem_euclid(local_s, TXT_DAY_S)
+    let (year, month, day) = txt_civil_from_days(days)
+    let weekday = txt_rem_euclid(days + 3, 7).to_u64()
+    let hour = (sod / 3600).to_u64()
+    let minute = ((sod % 3600) / 60).to_u64()
+    TxtCivil { local_s, days, year, month, day, weekday, hour, minute }
+}
+
+fn txt_month_short(m: u64) -> str {
+    if m == 1 { "Jan" }
+    else if m == 2 { "Feb" }
+    else if m == 3 { "Mar" }
+    else if m == 4 { "Apr" }
+    else if m == 5 { "May" }
+    else if m == 6 { "Jun" }
+    else if m == 7 { "Jul" }
+    else if m == 8 { "Aug" }
+    else if m == 9 { "Sep" }
+    else if m == 10 { "Oct" }
+    else if m == 11 { "Nov" }
+    else { "Dec" }
+}
+
+fn txt_month_long(m: u64) -> str {
+    if m == 1 { "January" }
+    else if m == 2 { "February" }
+    else if m == 3 { "March" }
+    else if m == 4 { "April" }
+    else if m == 5 { "May" }
+    else if m == 6 { "June" }
+    else if m == 7 { "July" }
+    else if m == 8 { "August" }
+    else if m == 9 { "September" }
+    else if m == 10 { "October" }
+    else if m == 11 { "November" }
+    else { "December" }
+}
+
+fn txt_weekday_short(w: u64) -> str {
+    if w == 0 { "Mon" }
+    else if w == 1 { "Tue" }
+    else if w == 2 { "Wed" }
+    else if w == 3 { "Thu" }
+    else if w == 4 { "Fri" }
+    else if w == 5 { "Sat" }
+    else { "Sun" }
+}
+
+fn txt_weekday_long(w: u64) -> str {
+    if w == 0 { "Monday" }
+    else if w == 1 { "Tuesday" }
+    else if w == 2 { "Wednesday" }
+    else if w == 3 { "Thursday" }
+    else if w == 4 { "Friday" }
+    else if w == 5 { "Saturday" }
+    else { "Sunday" }
+}
+
+fn txt_fmt_time(hour: u64, minute: u64, hour12: bool) -> str {
+    let mm = if minute < 10 { "0$minute" } else { "$minute" }
+    if hour12 {
+        let h12: u64 = if hour % 12 == 0 { 12 } else { hour % 12 }
+        let half = if hour < 12 { "AM" } else { "PM" }
+        "$h12:$mm $half"
+    } else {
+        "$hour:$mm"
+    }
+}
+
+/// Short date for a conversation row: time today (or within a day ahead), 3-letter weekday in the
+/// previous 6 local days, `"25 Nov"` this year, `"25 Nov 2025"` otherwise.
+pub fn fmt_list_date(ms: i64, c: Clock) -> str {
+    let d = txt_civil(ms, c.offset_s)
+    let now = txt_civil(txt_clamp_now_ms(c.now_ms), c.offset_s)
+    if d.days == now.days {
+        return txt_fmt_time(d.hour, d.minute, c.hour12)
+    }
+    if d.local_s > now.local_s && d.local_s - now.local_s <= TXT_DAY_S {
+        return txt_fmt_time(d.hour, d.minute, c.hour12)
+    }
+    if d.days < now.days && d.days >= now.days - 6 {
+        return txt_weekday_short(d.weekday)
+    }
+    let mon = txt_month_short(d.month)
+    if d.year == now.year {
+        "${d.day} $mon"
+    } else {
+        "${d.day} $mon ${d.year}"
+    }
+}
+
+/// Reader message timestamp: `"Tue 25 Nov, 14:05"` (12-hour `"Tue 25 Nov, 2:05 PM"`), with year outside this year.
+pub fn fmt_full_date(ms: i64, c: Clock) -> str {
+    let d = txt_civil(ms, c.offset_s)
+    let now = txt_civil(txt_clamp_now_ms(c.now_ms), c.offset_s)
+    let wd = txt_weekday_short(d.weekday)
+    let mon = txt_month_short(d.month)
+    let tm = txt_fmt_time(d.hour, d.minute, c.hour12)
+    if d.year == now.year {
+        "$wd ${d.day} $mon, $tm"
+    } else {
+        "$wd ${d.day} $mon ${d.year}, $tm"
+    }
+}
+
+/// Full local weekday, day and month for `c`: `"Thursday 17 December"`.
+pub fn fmt_today(c: Clock) -> str {
+    let now = txt_civil(txt_clamp_now_ms(c.now_ms), c.offset_s)
+    let wd = txt_weekday_long(now.weekday)
+    let mon = txt_month_long(now.month)
+    "$wd ${now.day} $mon"
+}
+
+fn txt_fmt_scaled(bytes: u64, unit: u64, suffix: str) -> str {
+    let ten_units = unit * 10
+    if bytes < ten_units {
+        let tenths = (bytes * 10 + unit / 2) / unit
+        if tenths < 100 {
+            let whole = tenths / 10
+            let frac = tenths % 10
+            return "$whole.$frac $suffix"
+        }
+    }
+    let rem = bytes % unit
+    let whole = bytes / unit + (if rem >= unit / 2 { 1 } else { 0 })
+    "$whole $suffix"
+}
+
+/// Decimal file size: `"812 B"`, `"14 KB"`, `"1.2 MB"`, `"2.1 GB"`.
+pub fn fmt_size(bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes B" }
+    if bytes < 999500 { return txt_fmt_scaled(bytes, 1000, "KB") }
+    if bytes < 999500000 { return txt_fmt_scaled(bytes, 1000000, "MB") }
+    txt_fmt_scaled(bytes, 1000000000, "GB")
+}
+
+/// Formats `n` with comma thousands separators (`"1,204"`).
+pub fn fmt_count(n: u64) -> str {
+    let raw = "$n"
+    let blen = raw.len()
+    if blen <= 3 { return raw }
+    let out = std.text.with_capacity(blen + blen / 3)
+    let head: u64 = if blen % 3 == 0 { 3 } else { blen % 3 }
+    out.push(raw[0..head])
+    let at = head
+    while at < blen {
+        out.push(",")
+        out.push(raw[at..at + 3])
+        at += 3
+    }
+    out
+}
+
+fn txt_trim_range(s: str, from: u64, to: u64) -> str {
+    let lo = from
+    while lo < to && std.text.is_ascii_space(s.byte(lo)) { lo += 1 }
+    let hi = to
+    while hi > lo && std.text.is_ascii_space(s.byte(hi - 1)) { hi -= 1 }
+    if lo >= hi { "" } else { s[lo..hi].clone() }
+}
+
+/// Splits recipient entries on top-level commas, semicolons and line breaks outside quotes, `<>` and `()`.
+pub fn split_addresses(text: str) -> Vec<str> {
+    let n = text.len()
+    let out: Vec<str> = []
+    let quoted = false
+    let esc = false
+    let angle: u64 = 0
+    let paren: u64 = 0
+    let seg: u64 = 0
+
+    for i in 0..n {
+        let b = text.byte(i)
+        if quoted {
+            if esc {
+                esc = false
+            } else if b == '\\' {
+                esc = true
+            } else if b == '"' {
+                quoted = false
+            }
+        } else if b == '"' {
+            quoted = true
+        } else if b == '<' {
+            angle += 1
+        } else if b == '>' {
+            if angle > 0 { angle -= 1 }
+        } else if b == '(' {
+            paren += 1
+        } else if b == ')' {
+            if paren > 0 { paren -= 1 }
+        } else if angle == 0 && paren == 0 && (b == ',' || b == ';' || b == '\n' || b == '\r') {
+            let piece = txt_trim_range(text, seg, i)
+            if piece.len() > 0 { out.push(piece) }
+            seg = i + 1
+        }
+    }
+
+    let tail = txt_trim_range(text, seg, n)
+    if tail.len() > 0 { out.push(tail) }
+    out
+}
+
+/// Joins recipient entries with `", "`.
+pub fn join_addresses(list: Vec<str>) -> str {
+    std.text.join(list, ", ")
+}
+
+fn txt_bare_addr_ok(addr: str) -> bool {
+    let n = addr.len()
+    if n < 3 { return false }
+    let ats: u64 = 0
+    let at_pos: u64 = 0
+    for i in 0..n {
+        let b = addr.byte(i)
+        if b <= 32 || b == 127 || b == '<' || b == '>' || b == ',' || b == ';' || b == '"' {
+            return false
+        }
+        if b == '@' {
+            ats += 1
+            at_pos = i
+        }
+    }
+    if ats != 1 || at_pos == 0 || at_pos + 1 >= n { return false }
+    let dom_start = at_pos + 1
+    if addr.byte(dom_start) == '.' || addr.byte(n - 1) == '.' { return false }
+    let dots: u64 = 0
+    let prev_dot = false
+    for i in dom_start..n {
+        if addr.byte(i) == '.' {
+            if prev_dot { return false }
+            dots += 1
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+    }
+    dots >= 1
+}
+
+/// Validates a single recipient entry (`"a@b.io"` or `"Name <a@b.io>"`).
+pub fn address_ok(a: str) -> bool {
+    let s = std.text.trim(a)
+    let n = s.len()
+    if n == 0 { return false }
+
+    let quoted = false
+    let esc = false
+    let lts: u64 = 0
+    let gts: u64 = 0
+    let lt_pos: u64 = 0
+    let gt_pos: u64 = 0
+    for i in 0..n {
+        let b = s.byte(i)
+        if quoted {
+            if esc { esc = false }
+            else if b == '\\' { esc = true }
+            else if b == '"' { quoted = false }
+        } else if b == '"' {
+            quoted = true
+        } else if b == '<' {
+            lts += 1
+            lt_pos = i
+        } else if b == '>' {
+            gts += 1
+            gt_pos = i
+        }
+    }
+    if quoted { return false }
+    if lts == 0 && gts == 0 {
+        return txt_bare_addr_ok(s)
+    }
+    if lts != 1 || gts != 1 || gt_pos != n - 1 || lt_pos + 1 >= gt_pos {
+        return false
+    }
+    let inner = txt_trim_range(s, lt_pos + 1, gt_pos)
+    txt_bare_addr_ok(inner)
+}
+
+fn txt_char_at(s: str, at: u64) -> (u32, u64) {
+    let b0 = s.byte(at)
+    if b0 < 128 { return (b0.to_u32(), 1) }
+    let n: u64 = if b0 < 192 { 1 } else if b0 < 224 { 2 } else if b0 < 240 { 3 } else if b0 < 248 { 4 } else { 1 }
+    if n == 1 || at + n > s.len() { return (65533, 1) }
+    let c: u32 = if n == 2 { (b0 & 31).to_u32() } else if n == 3 { (b0 & 15).to_u32() } else { (b0 & 7).to_u32() }
+    for k in 1..n {
+        let bk = s.byte(at + k)
+        if !ui.utf8_is_cont(bk) { return (65533, 1) }
+        c = (c << 6) | (bk & 63).to_u32()
+    }
+    (c, n)
+}
+
+fn txt_addr_scalar_ok(c: u32) -> bool {
+    if c <= 160 || c == 173 || c == 5760 || c == 6158 { return false }
+    if c >= 8192 && c <= 8207 { return false }
+    if c >= 8232 && c <= 8239 { return false }
+    if c >= 8287 && c <= 8303 { return false }
+    if c == 12288 || c == 65279 || c == 65533 { return false }
+    true
+}
+
+fn txt_valid_mailbox(addr: str) -> bool {
+    let n = addr.len()
+    if n < 5 || n > 254 { return false }
+    let ats: u64 = 0
+    let at_pos: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = addr.byte(i)
+        if b < 128 {
+            if b <= 32 || b == 127 || b == '<' || b == '>' || b == ',' || b == ';' || b == ':' || b == '"' || b == '(' || b == ')' || b == '\\' {
+                return false
+            }
+            if b == '@' {
+                ats += 1
+                at_pos = i
+            }
+            i += 1
+        } else {
+            let (c, step) = txt_char_at(addr, i)
+            if !txt_addr_scalar_ok(c) { return false }
+            i += step
+        }
+    }
+    if ats != 1 || at_pos == 0 || at_pos + 1 >= n { return false }
+    let dom_start = at_pos + 1
+    if addr.byte(dom_start) == '.' || addr.byte(n - 1) == '.' { return false }
+    let dots: u64 = 0
+    let prev_dot = false
+    for k in dom_start..n {
+        if addr.byte(k) == '.' {
+            if prev_dot { return false }
+            dots += 1
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+    }
+    dots >= 1
+}
+
+fn txt_collapse_ws(src: std.bytes.Bytes) -> str {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let gap = false
+    for i in 0..src.len() {
+        let b = src.byte(i)
+        if std.text.is_ascii_space(b) {
+            if out.len() > 0 { gap = true }
+        } else {
+            if gap {
+                out.push_byte(' ')
+                gap = false
+            }
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn txt_parse_display_name(s: str, from: u64, to: u64) -> Option<str> {
+    let lo = from
+    while lo < to && std.text.is_ascii_space(s.byte(lo)) { lo += 1 }
+    let hi = to
+    while hi > lo && std.text.is_ascii_space(s.byte(hi - 1)) { hi -= 1 }
+    if lo >= hi { return .Some("") }
+    let buf = std.bytes.Bytes.with_capacity(hi - lo)
+    let in_q = false
+    let i = lo
+    while i < hi {
+        let b = s.byte(i)
+        if in_q {
+            if b == '\\' {
+                if i + 1 >= hi { return .None }
+                let step = txt_scalar_step(s, i + 1)
+                let adv = if step > 0 { step } else { 1 }
+                buf.push_str(s[i + 1..i + 1 + adv])
+                i += 1 + adv
+            } else if b == '"' {
+                in_q = false
+                i += 1
+            } else {
+                buf.push_byte(b)
+                i += 1
+            }
+        } else {
+            if b == '"' {
+                in_q = true
+                i += 1
+            } else if b == '@' || b == '\\' || b == '<' || b == '>' || b == ',' || b == ';' {
+                return .None
+            } else {
+                buf.push_byte(b)
+                i += 1
+            }
+        }
+    }
+    if in_q { return .None }
+    .Some(txt_collapse_ws(buf))
+}
+
+fn txt_parse_one_recipient(raw: str) -> Recipient {
+    let n = raw.len()
+    if n == 0 { return Recipient {} }
+    let quoted = false
+    let paren: u64 = 0
+    let lts: u64 = 0
+    let lt_pos: u64 = 0
+    let gts: u64 = 0
+    let gt_pos: u64 = 0
+    let parens_top: u64 = 0
+    let lp_pos: u64 = 0
+    let rp_pos: u64 = 0
+    let has_top_quote = false
+    let i: u64 = 0
+
+    while i < n {
+        let b = raw.byte(i)
+        if (b < 32 && !std.text.is_ascii_space(b)) || b == 127 {
+            return Recipient { raw: raw.clone(), ok: false }
+        }
+        if quoted {
+            if b == '\\' {
+                if i + 1 >= n { return Recipient { raw: raw.clone(), ok: false } }
+                let step = txt_scalar_step(raw, i + 1)
+                i += 1 + (if step > 0 { step } else { 1 })
+                continue
+            }
+            if b == '"' { quoted = false }
+            i += 1
+        } else if paren > 0 {
+            if b == '\\' {
+                if i + 1 >= n { return Recipient { raw: raw.clone(), ok: false } }
+                let step = txt_scalar_step(raw, i + 1)
+                i += 1 + (if step > 0 { step } else { 1 })
+                continue
+            }
+            if b == '(' {
+                paren += 1
+            } else if b == ')' {
+                paren -= 1
+                if paren == 0 { rp_pos = i }
+            }
+            i += 1
+        } else {
+            if b == '"' {
+                if lts > gts { return Recipient { raw: raw.clone(), ok: false } }
+                quoted = true
+                has_top_quote = true
+                i += 1
+            } else if b == '(' {
+                if lts > gts { return Recipient { raw: raw.clone(), ok: false } }
+                parens_top += 1
+                if parens_top == 1 { lp_pos = i }
+                paren = 1
+                i += 1
+            } else if b == ')' {
+                return Recipient { raw: raw.clone(), ok: false }
+            } else if b == '<' {
+                lts += 1
+                lt_pos = i
+                i += 1
+            } else if b == '>' {
+                gts += 1
+                gt_pos = i
+                i += 1
+            } else {
+                i += 1
+            }
+        }
+    }
+
+    if quoted || paren > 0 {
+        return Recipient { raw: raw.clone(), ok: false }
+    }
+
+    if lts > 0 || gts > 0 {
+        if lts != 1 || gts != 1 || lt_pos >= gt_pos || gt_pos != n - 1 {
+            return Recipient { raw: raw.clone(), ok: false }
+        }
+        let addr = txt_trim_range(raw, lt_pos + 1, gt_pos)
+        if !txt_valid_mailbox(addr) {
+            return Recipient { raw: raw.clone(), ok: false }
+        }
+        let .Some(name) = txt_parse_display_name(raw, 0, lt_pos) else {
+            return Recipient { raw: raw.clone(), ok: false }
+        }
+        return Recipient { name, address: addr, raw: raw.clone(), ok: true }
+    }
+
+    if has_top_quote {
+        return Recipient { raw: raw.clone(), ok: false }
+    }
+
+    if parens_top == 0 {
+        if !txt_valid_mailbox(raw) {
+            return Recipient { raw: raw.clone(), ok: false }
+        }
+        return Recipient { name: "", address: raw.clone(), raw: raw.clone(), ok: true }
+    }
+
+    if parens_top == 1 && rp_pos == n - 1 {
+        let addr = txt_trim_range(raw, 0, lp_pos)
+        if !txt_valid_mailbox(addr) {
+            return Recipient { raw: raw.clone(), ok: false }
+        }
+        let cbuf = std.bytes.Bytes.with_capacity(rp_pos - lp_pos)
+        let k = lp_pos + 1
+        while k < rp_pos {
+            let b = raw.byte(k)
+            if b == '\\' && k + 1 < rp_pos {
+                let step = txt_scalar_step(raw, k + 1)
+                let adv = if step > 0 { step } else { 1 }
+                cbuf.push_str(raw[k + 1..k + 1 + adv])
+                k += 1 + adv
+            } else {
+                cbuf.push_byte(b)
+                k += 1
+            }
+        }
+        let name = txt_collapse_ws(cbuf)
+        return Recipient { name, address: addr, raw: raw.clone(), ok: true }
+    }
+
+    Recipient { raw: raw.clone(), ok: false }
+}
+
+fn txt_push_recipient_range(text: str, from: u64, to: u64, mut out: Vec<Recipient>) {
+    let lo = from
+    while lo < to && std.text.is_ascii_space(text.byte(lo)) { lo += 1 }
+    let hi = to
+    while hi > lo && std.text.is_ascii_space(text.byte(hi - 1)) { hi -= 1 }
+    if lo >= hi { return }
+    out.push(txt_parse_one_recipient(text[lo..hi].clone()))
+}
+
+/// Reads what was typed into To, Cc or Bcc, entry by entry, separating only on top-level
+/// commas, semicolons and line breaks outside quotes, `<..>` and `(..)`.
+pub fn parse_recipients(text: str) -> Vec<Recipient> {
+    let n = text.len()
+    let out: Vec<Recipient> = []
+    let quoted = false
+    let angle: u64 = 0
+    let paren: u64 = 0
+    let seg: u64 = 0
+    let i: u64 = 0
+
+    while i < n {
+        let b = text.byte(i)
+        if quoted {
+            if b == '\\' {
+                if i + 1 < n {
+                    let step = txt_scalar_step(text, i + 1)
+                    i += 1 + (if step > 0 { step } else { 1 })
+                } else {
+                    i += 1
+                }
+                continue
+            }
+            if b == '"' { quoted = false }
+            i += 1
+        } else if paren > 0 {
+            if b == '\\' {
+                if i + 1 < n {
+                    let step = txt_scalar_step(text, i + 1)
+                    i += 1 + (if step > 0 { step } else { 1 })
+                } else {
+                    i += 1
+                }
+                continue
+            }
+            if b == '(' { paren += 1 }
+            else if b == ')' { paren -= 1 }
+            i += 1
+        } else if angle > 0 {
+            if b == '"' { quoted = true }
+            else if b == '<' { angle += 1 }
+            else if b == '>' { angle -= 1 }
+            i += 1
+        } else {
+            if b == '"' {
+                quoted = true
+            } else if b == '(' {
+                paren = 1
+            } else if b == '<' {
+                angle = 1
+            } else if b == ',' || b == ';' || b == '\n' || b == '\r' {
+                txt_push_recipient_range(text, seg, i, mut out)
+                seg = i + 1
+            }
+            i += 1
+        }
+    }
+
+    txt_push_recipient_range(text, seg, n, mut out)
+    out
+}
+
+fn txt_name_needs_quotes(name: str) -> bool {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']'
+            || b == ':' || b == ';' || b == '@' || b == '\\' || b == ',' || b == '.' || b == '"' {
+            return true
+        }
+    }
+    false
+}
+
+/// Formats one parsed recipient for the wire (`address`, `Name <address>` or `"Name" <address>`),
+/// returning `r.raw` unchanged when `!r.ok`.
+pub fn recipient_entry(r: Recipient) -> str {
+    if !r.ok { return r.raw.clone() }
+    if r.name.len() == 0 { return r.address.clone() }
+    if !txt_name_needs_quotes(r.name) {
+        return "${r.name} <${r.address}>"
+    }
+    let out = std.bytes.Bytes.with_capacity(r.name.len() + r.address.len() + 8)
+    out.push_byte('"')
+    for i in 0..r.name.len() {
+        let b = r.name.byte(i)
+        if b == '\\' || b == '"' { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    out.push_str("\" <")
+    out.push_str(r.address)
+    out.push_byte('>')
+    out.to_str() ?? r.raw.clone()
+}
+fn txt_scalar_step(s: str, at: u64) -> u64 {
+    let n = s.len()
+    if at >= n { return 0 }
+    let step: u64 = 1
+    while at + step < n && ui.utf8_is_cont(s.byte(at + step)) {
+        step += 1
+    }
+    step
+}
+
+fn txt_same_scalar(a: str, ai: u64, alen: u64, b: str, bi: u64, blen: u64) -> bool {
+    if alen != blen { return false }
+    for k in 0..alen {
+        if a.byte(ai + k) != b.byte(bi + k) { return false }
+    }
+    true
+}
+
+fn txt_is_word_start(t: str, i: u64) -> bool {
+    if i >= t.len() || ui.utf8_is_cont(t.byte(i)) { return false }
+    let b = t.byte(i)
+    if std.text.is_ascii_space(b) { return false }
+    if i == 0 { return true }
+    let prev = t.byte(i - 1)
+    if std.text.is_ascii_space(prev) { return true }
+    (b >= 128 || std.text.is_ascii_alnum(b)) && prev < 128 && !std.text.is_ascii_alnum(prev)
+}
+
+fn txt_find_word_prefix(q: str, t: str) -> Option<u64> {
+    if q.len() > t.len() { return .None }
+    let lim = t.len() - q.len() + 1
+    let i: u64 = 0
+    while i < lim {
+        if txt_is_word_start(t, i) && std.text.matches_at(t, i, q) {
+            return .Some(i)
+        }
+        let step = txt_scalar_step(t, i)
+        i += if step > 0 { step } else { 1 }
+    }
+    .None
+}
+
+fn txt_find_initials(q: str, t: str) -> Option<u64> {
+    let qn = q.len()
+    let tn = t.len()
+    if qn == 0 || tn == 0 { return .None }
+    let qi: u64 = 0
+    let ti: u64 = 0
+    let first_pos: u64 = 0
+    let matched_first = false
+
+    while qi < qn && ti < tn {
+        let qstep = txt_scalar_step(q, qi)
+        let tstep = txt_scalar_step(t, ti)
+        if txt_is_word_start(t, ti) && txt_same_scalar(q, qi, qstep, t, ti, tstep) {
+            if !matched_first {
+                first_pos = ti
+                matched_first = true
+            }
+            qi += qstep
+        }
+        ti += if tstep > 0 { tstep } else { 1 }
+    }
+    if qi >= qn { .Some(first_pos) } else { .None }
+}
+
+fn txt_find_subseq(q: str, t: str) -> Option<u64> {
+    let qn = q.len()
+    let tn = t.len()
+    if qn == 0 || tn == 0 { return .None }
+    let qi: u64 = 0
+    let ti: u64 = 0
+    let first_pos: u64 = 0
+    let matched_first = false
+
+    while qi < qn && ti < tn {
+        let qstep = txt_scalar_step(q, qi)
+        let tstep = txt_scalar_step(t, ti)
+        if txt_same_scalar(q, qi, qstep, t, ti, tstep) {
+            if !matched_first {
+                first_pos = ti
+                matched_first = true
+            }
+            qi += qstep
+        }
+        ti += if tstep > 0 { tstep } else { 1 }
+    }
+    if qi >= qn { .Some(first_pos) } else { .None }
+}
+
+fn txt_pack_score(rank: u64, tlen: u64, pos: u64) -> u64 {
+    let clamped_len = std.num.min<u64>(tlen, 999)
+    let clamped_pos = std.num.min<u64>(pos, 999999)
+    (rank + 1) * 1000000000 + clamped_len * 1000000 + clamped_pos
+}
+
+fn txt_one_fuzzy(q: str, tl: str) -> Option<u64> {
+    let tlen = tl.len()
+    if q.len() == 0 { return .Some(0) }
+    if tlen == 0 { return .None }
+    if tl == q { return .Some(txt_pack_score(0, tlen, 0)) }
+    if tl.starts_with(q) { return .Some(txt_pack_score(1, tlen, 0)) }
+    if txt_find_word_prefix(q, tl) is .Some(pos) {
+        return .Some(txt_pack_score(2, tlen, pos))
+    }
+    if txt_find_initials(q, tl) is .Some(pos) {
+        return .Some(txt_pack_score(3, tlen, pos))
+    }
+    let sub_pos = std.text.find(tl, q) ?? tlen
+    if sub_pos < tlen {
+        return .Some(txt_pack_score(4, tlen, sub_pos))
+    }
+    if txt_find_subseq(q, tl) is .Some(pos) {
+        return .Some(txt_pack_score(5, tlen, pos))
+    }
+    .None
+}
+
+/// Case-insensitive fuzzy match score (`None` on miss, lower is better:
+/// `equal < prefix < word starts < initials < substring < in-order letters`,
+/// ties broken by shorter text then earlier match; multi-word queries sum word scores).
+pub fn fuzzy_score(query: str, text: str) -> Option<u64> {
+    let ql = std.text.lower(query)
+    let parts = std.text.split_whitespace(ql)
+    if parts.len() == 0 { return .Some(0) }
+    let tl = std.text.lower(text)
+    if tl.len() == 0 { return .None }
+    let sum: u64 = 0
+    for i in 0..parts.len() {
+        let .Some(sc) = txt_one_fuzzy(parts[i], tl) else { return .None }
+        sum += sc
+    }
+    .Some(sum)
+}
+
+/// Cuts `text` at the last space at or before `max_bytes` (else at the last UTF-8 scalar boundary),
+/// with no ellipsis added.
+pub fn first_words(text: str, max_bytes: u64) -> str {
+    let n = text.len()
+    if n <= max_bytes { return text.clone() }
+    if max_bytes == 0 { return "" }
+    let k: u64 = 0
+    while k <= max_bytes {
+        let idx = max_bytes - k
+        if text.byte(idx) == ' ' {
+            let cut = idx
+            while cut > 0 && text.byte(cut - 1) == ' ' { cut -= 1 }
+            if cut > 0 { return text[0..cut].clone() }
+            break
+        }
+        k += 1
+    }
+    let end = max_bytes
+    while end > 0 && ui.utf8_is_cont(text.byte(end)) { end -= 1 }
+    text[0..end].clone()
+}
+
+/// `name`, about `wide` points across, with its middle left out to fit `room` points
+/// ("prices-dece…nal.xlsx"): its start and its end both stay, so a file still says what kind
+/// it is. A name that fits comes back whole.
+pub fn middle_fit(name: str, wide: f32, room: f32) -> str {
+    if wide <= room || room <= 0.0 { return name.clone() }
+    let n = name.len()
+    let total: u64 = 0
+    for i in 0..n {
+        if !ui.utf8_is_cont(name.byte(i)) { total += 1 }
+    }
+    // As many characters as the room holds at the name's own average width, the "…" one of them.
+    let keep = (total.to_f32() * room / wide).to_u64()
+    if keep < 5 || keep >= total { return name.clone() }
+    let tail = (keep - 1) / 3
+    let head = keep - 1 - tail
+    let lo: u64 = 0
+    let seen: u64 = 0
+    while lo < n && seen < head {
+        lo += txt_scalar_step(name, lo)
+        seen += 1
+    }
+    let hi = n
+    seen = 0
+    while hi > lo && seen < tail {
+        hi -= 1
+        while hi > lo && ui.utf8_is_cont(name.byte(hi)) { hi -= 1 }
+        seen += 1
+    }
+    let out = std.text.with_capacity(lo + 3 + (n - hi))
+    out.push(name[0..lo])
+    out.push("…")
+    out.push(name[hi..n])
+    out
+}

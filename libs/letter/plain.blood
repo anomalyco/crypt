@@ -1,0 +1,280 @@
+/// A bounded plain rendition of an HTML body, for messages without a text/plain part.
+namespace letter
+
+/// Layout waits for the next visible character, so there are no trailing spaces or empty lines.
+@derive(Copy, Eq)
+struct PlainLayout {
+    breaks: u64 = 0
+    space: bool = false
+    bullet: bool = false
+    pre: bool = false
+}
+
+/// The first byte after the tag. A quoted attribute may itself contain `>`.
+fn plain_tag_end(raw: [u8], at: u64) -> u64 {
+    let quote: u8 = 0
+    for i in at..raw.len() {
+        let b = raw[i]
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '>' {
+            return i + 1
+        }
+    }
+    raw.len()
+}
+
+/// The first byte past a comment, or the end for an unfinished one.
+fn plain_comment(raw: [u8], at: u64) -> u64 {
+    let stop = std.bytes.find(raw, at + 4, raw.len(), b"-->")
+    if stop == raw.len() { stop } else { stop + 3 }
+}
+
+/// Read only a tag name, including digits and any suffix, never an attribute or its value.
+fn plain_name(html: str, at: u64) -> str {
+    let i = at
+    while i < html.len() {
+        let b = html.byte(i)
+        if is_fws(b) || b == '/' || b == '>' { break }
+        i += 1
+        if i - at > 10 { return "" }
+    }
+    let name: str = html[at..i].clone()
+    std.text.ascii_lower_str(name)
+}
+
+/// Skip raw text up to its own end tag. A comparison like `a<b` in a script cannot eat that tag.
+fn plain_hidden(html: str, at: u64, name: str) -> u64 {
+    let n = html.len()
+    let i = at
+    let depth: u64 = 1
+    while i < n {
+        i = std.bytes.find_byte(html, i, n, '<')
+        if i + 1 >= n { return n }
+        let b = html.byte(i + 1)
+        if b == '/' && plain_name(html, i + 2) == name {
+            i = plain_tag_end(html, i + 2)
+            depth -= 1
+            if depth == 0 { return i }
+        } else if name == "head" && i + 4 <= n && std.bytes.eq_ignore_ascii_case(html, i, i + 4, "<!--") {
+            i = plain_comment(html, i)
+        } else if name == "head" && is_alpha(b) {
+            let tag = plain_name(html, i + 1)
+            i = plain_tag_end(html, i + 1)
+            if tag == "head" { depth += 1 }
+            if tag == "script" || tag == "style" || tag == "title" {
+                i = plain_hidden(html, i, tag)
+            }
+        } else {
+            i += 1
+        }
+    }
+    n
+}
+
+/// Accumulate at most two newlines, even through a long run of breaks.
+fn plain_break(mut layout: PlainLayout) {
+    if layout.breaks < 2 { layout.breaks += 1 }
+}
+
+/// Consume a tag and remember how it separates the text on its two sides.
+fn plain_tag(html: str, at: u64, mut layout: PlainLayout) -> u64 {
+    let n = html.len()
+    if at + 4 <= n && std.bytes.eq_ignore_ascii_case(html, at, at + 4, "<!--") {
+        return plain_comment(html, at)
+    }
+    let close = html.byte(at + 1) == '/'
+    let start = if close { at + 2 } else { at + 1 }
+    let tag = plain_name(html, start)
+    let next = plain_tag_end(html, start)
+    if !close && (tag == "head" || tag == "script" || tag == "style" || tag == "title") {
+        return plain_hidden(html, next, tag)
+    }
+    if tag == "br" {
+        plain_break(mut layout)
+    } else if tag == "div" || tag == "tr" || tag == "li" || tag == "ul" || tag == "ol"
+        || tag == "table" || tag == "section" || tag == "article" || tag == "header" || tag == "footer"
+        || tag == "hr" || tag == "dl" || tag == "dt" || tag == "dd" {
+        if layout.breaks == 0 { layout.breaks = 1 }
+        if tag == "li" && !close { layout.bullet = true }
+    } else if tag == "p" || tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4" || tag == "h5"
+        || tag == "h6" || tag == "blockquote" || tag == "pre" {
+        layout.breaks = 2
+        if tag == "pre" { layout.pre = !close }
+    } else if !close && (tag == "td" || tag == "th") {
+        layout.space = true
+    }
+    next
+}
+
+/// The named character references used in mail. Zero means the spelling must stay intact.
+fn plain_named(name: str) -> u32 {
+    match name {
+        "amp" => '&'
+        "lt" => '<'
+        "gt" => '>'
+        "quot" => '"'
+        "apos" => '\''
+        "nbsp" => ' '
+        "copy" => 0xA9
+        "reg" => 0xAE
+        "trade" => 0x2122
+        "mdash" => 0x2014
+        "ndash" => 0x2013
+        "hellip" => 0x2026
+        "lsquo" => 0x2018
+        "rsquo" => 0x2019
+        "ldquo" => 0x201C
+        "rdquo" => 0x201D
+        "bull" => 0x2022
+        "middot" => 0xB7
+        "laquo" => 0xAB
+        "raquo" => 0xBB
+        "euro" => 0x20AC
+        "pound" => 0xA3
+        "yen" => 0xA5
+        "cent" => 0xA2
+        "deg" => 0xB0
+        "times" => 0xD7
+        _ => 0
+    }
+}
+
+/// One entity and the offset after its semicolon. On a miss consume nothing, including the `&`.
+fn plain_entity(html: str, at: u64) -> (u32, u64) {
+    let n = html.len()
+    let i = at + 1
+    if i < n && html.byte(i) == '#' {
+        i += 1
+        let radix: u32 = 10
+        if i < n && lower(html.byte(i)) == 'x' {
+            radix = 16
+            i += 1
+        }
+        let first = i
+        let value: u32 = 0
+        while i < n && html.byte(i) != ';' {
+            let digit = hex_val(html.byte(i)).to_u32()
+            if digit >= radix { return (0, at) }
+            value = value * radix + digit
+            if value > 0x10FFFF { return (0, at) }
+            i += 1
+        }
+        if i > first && i < n {
+            // As HTML reads them: NUL and surrogates are U+FFFD; other controls end up as a blank.
+            if value == 0 || (value >= 0xD800 && value <= 0xDFFF) { return (0xFFFD, i + 1) }
+            if value < 32 || (value >= 127 && value <= 159) { return (' ', i + 1) }
+            return (value, i + 1)
+        }
+    } else {
+        while i < n && i - at <= 6 && is_alpha(html.byte(i)) { i += 1 }
+        if i < n && html.byte(i) == ';' {
+            let value = plain_named(html[at + 1..i])
+            if value != 0 { return (value, i + 1) }
+        }
+    }
+    (0, at)
+}
+
+/// Flush the pending layout immediately before visible text.
+fn plain_prefix(mut out: std.bytes.Bytes, mut layout: PlainLayout) {
+    if out.len() > 0 {
+        if layout.breaks > 0 {
+            out.push_byte('\n')
+            if layout.breaks == 2 { out.push_byte('\n') }
+        } else if layout.space {
+            out.push_byte(' ')
+        }
+    }
+    if layout.bullet { out.push_str("- ") }
+    layout.breaks = 0
+    layout.space = false
+    layout.bullet = false
+}
+
+/// A UTF-8 nonbreaking space starting at `at`.
+fn plain_nbsp(html: str, at: u64) -> bool {
+    html.byte(at) == 0xC2 && at + 1 < html.len() && html.byte(at + 1) == 0xA0
+}
+
+/// End of a visible run, including its first literal byte even if that byte is a stray `<` or `&`.
+fn plain_run(html: str, at: u64, room: u64) -> u64 {
+    let end = html.len()
+    if end - at > room { end = html.floor_char_boundary(at + room) }
+    if end == at { return at }
+    let i = at + 1
+    while i < end {
+        let b = html.byte(i)
+        if b == '<' || b == '&' || is_fws(b) || plain_nbsp(html, i) { break }
+        i += 1
+    }
+    i
+}
+
+/// Plain text for an HTML-only body. No markup or resources are loaded; the result has LF
+/// breaks, no outer blank lines and at most `MAX_TEXT` UTF-8 bytes.
+pub fn html_text(html: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let layout = PlainLayout {}
+    let i: u64 = 0
+    let n = html.len()
+    while i < n && out.len() < MAX_TEXT {
+        let b = html.byte(i)
+        if b == '<' && i + 1 < n {
+            let lead = html.byte(i + 1)
+            if is_alpha(lead) || lead == '/' || lead == '!' {
+                i = plain_tag(html, i, mut layout)
+                continue
+            }
+        }
+        let c = b.to_u32()
+        let next = i + 1
+        let decoded = false
+        if b == '&' {
+            let (value, after) = plain_entity(html, i)
+            if after > i {
+                c = value
+                next = after
+                decoded = true
+            }
+        } else if plain_nbsp(html, i) {
+            c = 0xA0
+            next += 1
+        }
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 0xA0 {
+            if layout.pre && (c == '\r' || c == '\n') {
+                plain_break(mut layout)
+            } else {
+                layout.space = true
+            }
+            if b == '\r' && next < n && html.byte(next) == '\n' { next += 1 }
+            i = next
+            continue
+        }
+        let mark = out.len()
+        plain_prefix(mut out, mut layout)
+        if out.len() >= MAX_TEXT {
+            out.truncate(mark)
+            break
+        }
+        if decoded {
+            let _width = out.push_scalar(c)
+            if out.len() > MAX_TEXT {
+                out.truncate(mark)
+                break
+            }
+            i = next
+        } else {
+            let stop = plain_run(html, i, MAX_TEXT - out.len())
+            if stop == i {
+                out.truncate(mark)
+                break
+            }
+            out.push_str(html[i..stop])
+            i = stop
+        }
+    }
+    out.to_str() ?? ""
+}

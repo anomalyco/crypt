@@ -1,0 +1,75 @@
+#!/bin/sh
+# Assemble a Linux AppDir around a Linux build of the executable.
+set -eu
+orig_pwd=$PWD
+CDPATH='' cd -- "$(dirname "$0")/.."
+
+APP_NAME=${CRYPT_APP_NAME:-Crypt}
+BUNDLE_ID=${CRYPT_BUNDLE_ID:-ly.anoma.inbox}
+EXEC_NAME=${CRYPT_EXEC_NAME:-inbox}
+
+case $#:${1-} in
+    0:)
+        if [ -f out/blood-crypt ]; then bin=out/blood-crypt
+        elif [ -f out/inbox ]; then bin=out/inbox
+        else bin=out/blood-crypt
+        fi
+        ;;
+    1:/*) bin=$1 ;;
+    1:?*) bin="$orig_pwd/$1" ;;
+    *) echo 'Usage: scripts/bundle-linux [BINARY]' >&2; exit 2 ;;
+esac
+[ -f "$bin" ] || { echo 'Run scripts/build on Linux first, or pass a Linux build of blood-crypt.' >&2; exit 1; }
+[ -f assets/Crypt.png ] || { echo 'Missing assets/Crypt.png.' >&2; exit 1; }
+
+# ELF identification, type and machine: a 64-bit little-endian System V or GNU/Linux
+# executable for x86-64 or AArch64. A macOS or Windows build stops here.
+case $(od -An -tx1 -N 20 "$bin" | tr -d ' \n') in
+    7f454c460201010[03]????????????????0[23]003e00 | 7f454c460201010[03]????????????????0[23]00b700) ;;
+    *) echo "$bin is not a Linux x86_64 or aarch64 executable." >&2; exit 1 ;;
+esac
+
+app="out/${APP_NAME}.AppDir"
+mkdir -p out
+stage=$(mktemp -d out/.bundle.XXXXXXXX)
+trap 'rm -rf "$stage"' EXIT
+trap 'exit 1' HUP INT TERM
+mkdir -p "$stage/AppDir/usr/bin" "$stage/AppDir/usr/share/applications" "$stage/AppDir/usr/share/icons/hicolor/512x512/apps"
+install -m 755 "$bin" "$stage/AppDir/usr/bin/${EXEC_NAME}"
+ln -s "$EXEC_NAME" "$stage/AppDir/usr/bin/inboxctl"
+ln -s "usr/bin/${EXEC_NAME}" "$stage/AppDir/AppRun"
+install -m 644 assets/Crypt.png "$stage/AppDir/${BUNDLE_ID}.png"
+install -m 644 assets/Crypt.png "$stage/AppDir/usr/share/icons/hicolor/512x512/apps/${BUNDLE_ID}.png"
+ln -s "${BUNDLE_ID}.png" "$stage/AppDir/.DirIcon"
+if [ -d assets/fonts ]; then
+    mkdir -p "$stage/AppDir/usr/share/fonts/inter"
+    install -m 644 assets/fonts/*.ttf "$stage/AppDir/usr/share/fonts/inter/"
+    [ -f assets/fonts/LICENSE.txt ] && install -m 644 assets/fonts/LICENSE.txt "$stage/AppDir/usr/share/fonts/inter/"
+fi
+if [ -f web/dist/index.html ]; then
+    mkdir -p "$stage/AppDir/usr/share/crypt/web"
+    cp -R web/dist/. "$stage/AppDir/usr/share/crypt/web/"
+fi
+
+desktop="$stage/AppDir/${BUNDLE_ID}.desktop"
+cat > "$desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=${APP_NAME}
+Exec=${EXEC_NAME} %u
+Icon=${BUNDLE_ID}
+Categories=Network;Email;
+MimeType=x-scheme-handler/mailto;x-scheme-handler/inbox;
+StartupWMClass=${BUNDLE_ID}
+DESKTOP
+install -m 644 "$desktop" "$stage/AppDir/usr/share/applications/${BUNDLE_ID}.desktop"
+
+if command -v desktop-file-validate >/dev/null 2>&1; then
+    desktop-file-validate "$desktop" >&2
+fi
+if [ -e "$app" ]; then
+    [ -f "$app/${BUNDLE_ID}.desktop" ] || { echo "Unexpected directory at $app." >&2; exit 1; }
+    mv "$app" "$stage/previous"
+fi
+mv "$stage/AppDir" "$app"
+printf '%s\n' "$app"

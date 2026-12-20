@@ -1,0 +1,402 @@
+/// A sentence read as a rule: "when a receipt arrives, label it Receipts and mark it done"
+/// as the conditions and actions it says and the words that were not understood. Crypt's
+/// `rules::read`, by its plain rules of English. Pure: nothing here reads the store, a
+/// clock or a model, and nothing is kept or run. The same sentence always reads the same.
+///
+/// This file is the sentence itself and what its parts share: how it is made plain, cut into
+/// words, split into its when-part and its then-part, and answered as `ReadRule`'s
+/// `RuleReading`. `phrasing_when.blood` reads the when-part, `phrasing_then.blood` the
+/// then-part. What is not understood is never guessed at: it comes back in `unread`, as typed.
+namespace post
+
+/// The longest sentence `ReadRule` reads, in bytes of UTF-8. A sentence is a line someone
+/// typed; a longer one is Invalid before any of it is read, so the work a reading can take
+/// is bounded whatever arrives.
+pub const PHRASING_MAX: u64 = 16384
+
+/// A sentence read as a rule (Crypt's `rules::Reading`).
+pub struct phrasing_Reading {
+    when: Vec<org_Cond>
+    then: Vec<org_Do>
+    /// Phrases of the sentence that were not understood, as typed ("delete it").
+    unread: Vec<str>
+}
+
+/// The words of a sentence or of a part of one. `low[i]` is `raw[i]` as it is matched
+/// (`phrasing_bare`), worked out once.
+pub struct phrasing_Words {
+    raw: Vec<str>
+    low: Vec<str>
+}
+
+/// The two parts of a sentence: the mail it is about and what to do with it.
+priv struct phrasing_Halves {
+    when: str
+    then: str
+}
+
+/// Where the when-part ends: the byte the separator starts at, and how long it is.
+@derive(Copy)
+priv struct phrasing_Cut {
+    at: u64
+    len: u64
+}
+
+/// The sentence as read: curly quotes made straight, any run of whitespace one space, none
+/// at either end. A curly quote takes the space before it, as Crypt's does. Bytes that are
+/// not UTF-8 are read as U+FFFD first, so every step below is on a whole character.
+priv fn phrasing_normalise(sentence: str) -> str {
+    let text: str = std.text.from_utf8_lossy(sentence)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    let space: bool = false
+    let i: u64 = 0
+    while i < text.len() {
+        let d: std.text.Decoded = std.text.decode_char(text, i)
+        let c: u32 = d.c
+        if c == 8220 || c == 8221 {
+            out.push_byte('"')
+            space = false
+        } else if c == 8216 || c == 8217 {
+            out.push_byte('\'')
+            space = false
+        } else if std.text.is_whitespace(d.c) {
+            space = out.len() > 0
+        } else {
+            if space { out.push_byte(' ') }
+            space = false
+            let k: u64 = 0
+            while k < d.len {
+                out.push_byte(text.byte(i + k))
+                k += 1
+            }
+        }
+        i += d.len
+    }
+    out.to_str() ?? ""
+}
+
+/// ASCII punctuation, as Rust's `char::is_ascii_punctuation`.
+priv fn phrasing_punct(b: u8) -> bool {
+    (b >= 33 && b <= 47) || (b >= 58 && b <= 64) || (b >= 91 && b <= 96) || (b >= 123 && b <= 126)
+}
+
+/// A word as matched: without the ASCII punctuation around it, in lower case. Only what can
+/// equal one of the reader's own words is lowered: ASCII letters, and the Kelvin sign
+/// (U+212A), the one other character whose lower case is an ASCII letter.
+pub fn phrasing_bare(word: str) -> str {
+    let a: u64 = 0
+    let b: u64 = word.len()
+    while a < b && phrasing_punct(word.byte(a)) {
+        a += 1
+    }
+    while b > a && phrasing_punct(word.byte(b - 1)) {
+        b -= 1
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b - a)
+    let i: u64 = a
+    while i < b {
+        let c: u8 = word.byte(i)
+        if c == 226 && i + 2 < b && word.byte(i + 1) == 132 && word.byte(i + 2) == 170 {
+            out.push_byte('k')
+            i += 3
+        } else {
+            out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// The words of `said`, a sentence as read or a part of one: what its spaces part (as read
+/// it holds no other whitespace).
+pub fn phrasing_words(said: str) -> phrasing_Words {
+    let raw: Vec<str> = []
+    let low: Vec<str> = []
+    let i: u64 = 0
+    while i < said.len() {
+        if said.byte(i) == ' ' {
+            i += 1
+            continue
+        }
+        let end: u64 = std.text.find_byte_in(said, i, said.len(), ' ')
+        raw.push(said[i..end].clone())
+        low.push(phrasing_bare(said[i..end]))
+        i = end
+    }
+    phrasing_Words { raw, low }
+}
+
+/// Words `from` up to `to` of `words` as one text, a space between each two.
+pub fn phrasing_join(words: Vec<str>, from: u64, to: u64) -> str {
+    let out: str = ""
+    let i: u64 = from
+    while i < to {
+        if i > from { out.push(" ") }
+        out.push(words[i])
+        i += 1
+    }
+    out
+}
+
+priv fn phrasing_quote(b: u8) -> bool {
+    b == '"' || b == '\''
+}
+
+priv fn phrasing_ender(b: u8) -> bool {
+    b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?'
+}
+
+/// A value as kept: no spaces or quotes around it, no punctuation after it.
+pub fn phrasing_clean(value: str) -> str {
+    let a: u64 = 0
+    let b: u64 = value.len()
+    while a < b && value.byte(a) == ' ' {
+        a += 1
+    }
+    while b > a && value.byte(b - 1) == ' ' {
+        b -= 1
+    }
+    while a < b && phrasing_quote(value.byte(a)) {
+        a += 1
+    }
+    while b > a && phrasing_quote(value.byte(b - 1)) {
+        b -= 1
+    }
+    loop {
+        let e: u64 = b
+        while e > a && phrasing_ender(value.byte(e - 1)) {
+            e -= 1
+        }
+        while e > a && phrasing_quote(value.byte(e - 1)) {
+            e -= 1
+        }
+        while e > a && value.byte(e - 1) == ' ' {
+            e -= 1
+        }
+        if e == b { break }
+        b = e
+    }
+    value[a..b].clone()
+}
+
+/// Words `from` up to `to` as one value: a quoted phrase, or all of them, without the quotes
+/// around it. A first word that is a whole quoted phrase ("Receipts") is the value alone.
+pub fn phrasing_value_rest(words: Vec<str>, from: u64, to: u64) -> str {
+    if from >= to { return "" }
+    let first: str = words[from]
+    if !first.starts_with("\"") { return phrasing_clean(phrasing_join(words, from, to)) }
+    if first.len() > 2 && first.byte(first.len() - 1) == '"' {
+        return phrasing_clean(first[1..first.len() - 1])
+    }
+    let value: str = first[1..first.len()].clone()
+    let i: u64 = from + 1
+    while i < to {
+        value.push(" ")
+        value.push(words[i])
+        i += 1
+    }
+    phrasing_clean(value)
+}
+
+/// How many of the words `from` up to `to` a quoted phrase at their start takes, its quotes
+/// included: all of them when it is never closed, or when they do not start with a quote.
+pub fn phrasing_quote_end(words: Vec<str>, from: u64, to: u64) -> u64 {
+    if from >= to { return 0 }
+    let first: str = words[from]
+    if first.starts_with("\"") {
+        if first.len() > 1 && first.ends_with("\"") { return 1 }
+        let i: u64 = from + 1
+        while i < to {
+            if words[i].ends_with("\"") { return i - from + 1 }
+            i += 1
+        }
+    }
+    to - from
+}
+
+/// Whether a word (as matched) stands in for the mail itself: "label it Receipts".
+pub fn phrasing_pronoun(low: str) -> bool {
+    low == "it" || low == "them" || low == "this" || low == "these"
+}
+
+/// Whether a word, exactly as typed, starts a reminder's time: "remind me about invoices
+/// tomorrow 9".
+priv fn phrasing_time_word(word: str) -> bool {
+    match word {
+        "tomorrow" | "today" | "tonight" | "noon" | "midnight" | "monday" | "tuesday" | "wednesday"
+            | "thursday" | "friday" | "saturday" | "sunday" | "in" | "at" | "next" | "this" | "weekend" => true,
+        _ => false,
+    }
+}
+
+/// Whether the last word of `said[start..at]` is a field's name, so the colon at `at` is the
+/// field's own ("subject: invoice") and not the end of the when-part.
+priv fn phrasing_after_field(said: str, start: u64, at: u64) -> bool {
+    let end: u64 = at
+    while end > start && said.byte(end - 1) == ' ' {
+        end -= 1
+    }
+    let begin: u64 = end
+    while begin > start && said.byte(begin - 1) != ' ' {
+        begin -= 1
+    }
+    if begin == end { return false }
+    let word: str = said[begin..end]
+    std.text.eq_ignore_ascii_case(word, "subject") || std.text.eq_ignore_ascii_case(word, "body")
+}
+
+/// Whether the word "then" stands at byte `at`: nothing but a space, or `start`, before it,
+/// and a space or the end after it.
+priv fn phrasing_then_at(said: str, start: u64, at: u64) -> bool {
+    if at + 4 > said.len() { return false }
+    if std.text.ascii_lower(said.byte(at)) != 't' || std.text.ascii_lower(said.byte(at + 1)) != 'h' { return false }
+    if std.text.ascii_lower(said.byte(at + 2)) != 'e' || std.text.ascii_lower(said.byte(at + 3)) != 'n' { return false }
+    if at > start && !std.text.is_ascii_space(said.byte(at - 1)) { return false }
+    at + 4 == said.len() || std.text.is_ascii_space(said.byte(at + 4))
+}
+
+/// What ends the when-part, looking from byte `start`: the first comma, semicolon, colon,
+/// arrow ("→", "->") or word "then" outside double quotes. A colon after a field's name is
+/// not one.
+priv fn phrasing_separator(said: str, start: u64) -> Option<phrasing_Cut> {
+    let quoted: bool = false
+    let at: u64 = start
+    while at < said.len() {
+        let c: u8 = said.byte(at)
+        if c == '"' { quoted = !quoted }
+        if !quoted {
+            if c == ',' || c == ';' { return .Some(phrasing_Cut { at, len: 1 }) }
+            if c == ':' && !phrasing_after_field(said, start, at) { return .Some(phrasing_Cut { at, len: 1 }) }
+            if c == 226 && at + 2 < said.len() && said.byte(at + 1) == 134 && said.byte(at + 2) == 146 {
+                return .Some(phrasing_Cut { at, len: 3 })
+            }
+            if c == '-' && at + 1 < said.len() && said.byte(at + 1) == '>' { return .Some(phrasing_Cut { at, len: 2 }) }
+            if phrasing_then_at(said, start, at) { return .Some(phrasing_Cut { at, len: 4 }) }
+        }
+        at += 1
+    }
+    .None
+}
+
+/// A sentence that starts with what to do ("archive promotions"): the mail it names, and
+/// the action as the then-part reads it. None when its first word is no such verb.
+priv fn phrasing_verb_first(ws: phrasing_Words) -> Option<phrasing_Halves> {
+    let n: u64 = ws.raw.len()
+    if n == 0 { return .None }
+    let verb: str = ws.low[0].clone()
+    if verb == "archive" || verb == "star" || verb == "quiet" || verb == "prioritize" || verb == "prioritise" {
+        return .Some(phrasing_Halves { when: phrasing_join(ws.raw, 1, n), then: verb })
+    }
+    if verb == "mark" {
+        if n < 2 { return .None }
+        let last: str = ws.low[n - 1]
+        if !(last == "read" || last == "done" || last == "important") { return .None }
+        let cut: u64 = n - 1
+        if cut > 1 && ws.low[cut - 1] == "as" { cut -= 1 }
+        return .Some(phrasing_Halves { when: phrasing_join(ws.raw, 1, cut), then: "mark ${phrasing_join(ws.raw, cut, n)}" })
+    }
+    if verb == "snooze" {
+        let cue: u64 = n
+        while cue > 0 {
+            let w: str = ws.low[cue - 1]
+            if w == "until" || w == "till" || w == "to" || w == "for" { break }
+            cue -= 1
+        }
+        if cue < 3 { return .None }
+        cue -= 1
+        return .Some(phrasing_Halves { when: phrasing_join(ws.raw, 1, cue), then: "snooze ${phrasing_join(ws.raw, cue, n)}" })
+    }
+    if verb == "remind" {
+        if n < 2 || ws.low[1] != "me" { return .None }
+        let at: u64 = 2
+        if at < n && ws.low[at] == "about" { at += 1 }
+        if at < n && phrasing_pronoun(ws.low[at]) { at += 1 }
+        if n - at < 2 { return .None }
+        let cut: u64 = n - 1
+        let k: u64 = at + 1
+        while k < n {
+            if phrasing_time_word(ws.raw[k]) {
+                cut = k
+                break
+            }
+            k += 1
+        }
+        return .Some(phrasing_Halves { when: phrasing_join(ws.raw, at, cut), then: "remind me ${phrasing_join(ws.raw, cut, n)}" })
+    }
+    if verb == "label" || verb == "tag" || verb == "file" || verb == "put" || verb == "move" {
+        let k: u64 = 1
+        while k < n {
+            let w: str = ws.low[k]
+            let joins: bool = if verb == "label" || verb == "tag" {
+                w == "as" || w == "with"
+            } else if verb == "file" {
+                w == "under" || w == "in" || w == "into"
+            } else if verb == "put" {
+                w == "in" || w == "into"
+            } else {
+                w == "to" || w == "into"
+            }
+            if joins { break }
+            k += 1
+        }
+        if k > 1 && k + 1 < n {
+            return .Some(phrasing_Halves { when: phrasing_join(ws.raw, 1, k), then: "${verb} ${phrasing_join(ws.raw, k, n)}" })
+        }
+        return .Some(phrasing_Halves { when: "", then: "${verb} ${phrasing_join(ws.raw, 1, n)}" })
+    }
+    .None
+}
+
+/// Where the when-part ends and the then-part begins. None when the sentence says nothing
+/// known: no "when", "whenever", "if" or "for" to open it, nothing that ends a when-part,
+/// and no verb at its start.
+priv fn phrasing_halves(said: str) -> Option<phrasing_Halves> {
+    let ws: phrasing_Words = phrasing_words(said)
+    if ws.raw.len() == 0 { return .None }
+    let first: str = ws.low[0]
+    let opening: bool = first == "when" || first == "whenever" || first == "if" || first == "for"
+    let start: u64 = if opening { ws.raw[0].len() } else { 0 }
+    if phrasing_separator(said, start) is .Some(cut) {
+        return .Some(phrasing_Halves { when: said[start..cut.at].trim(), then: said[cut.at + cut.len..said.len()].trim() })
+    }
+    if opening { return .Some(phrasing_Halves { when: said[start..said.len()].trim(), then: "" }) }
+    phrasing_verb_first(ws)
+}
+
+/// Reads a sentence as a rule (Crypt's `rules::read`). Nothing is understood from a sentence
+/// with no words; one that says nothing known comes back whole in `unread`.
+pub fn phrasing_read(sentence: str) -> phrasing_Reading {
+    let said: str = phrasing_normalise(sentence)
+    let unread: Vec<str> = []
+    if said.len() == 0 { return phrasing_Reading { when: [], then: [], unread } }
+    let .Some(halves) = phrasing_halves(said) else {
+        unread.push(said)
+        return phrasing_Reading { when: [], then: [], unread }
+    }
+    let when: Vec<org_Cond> = phrasing_conditions(halves.when, mut unread)
+    let then: Vec<org_Do> = phrasing_actions(halves.then, mut unread)
+    phrasing_Reading { when, then, unread }
+}
+
+/// `Command::ReadRule(String)`: the sentence read as a rule, changing and asking nothing:
+/// `{"RuleReading": {"when": [Condition, ...], "then": [Action, ...], "unread": [String, ...]}}`,
+/// conditions and actions as a rule keeps them (`org_rule_write`). Invalid when the value is
+/// not a string, or is longer than `PHRASING_MAX`.
+pub fn phrasing_read_rule(args: std.json.Value, mut out: Out) fails { Fault } {
+    let sentence: str = as_text(args)?
+    if sentence.len() > PHRASING_MAX { fail invalid() }
+    let reading: phrasing_Reading = phrasing_read(sentence)
+    out.obj()
+    out.key("RuleReading")
+    out.obj()
+    out.key("when")
+    org_conds_write(reading.when, mut out)
+    out.key("then")
+    org_dos_write(reading.then, mut out)
+    out.key("unread")
+    out.list()
+    for phrase in reading.unread { out.text(phrase) }
+    out.end_list()
+    out.end_obj()
+    out.end_obj()
+}

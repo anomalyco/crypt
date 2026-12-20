@@ -1,0 +1,175 @@
+/// The verified implicit-TLS SMTPS submission driver over `MailWire`.
+///
+/// Opens one connection per submission, authenticates with ephemeral sign-in data wiped as soon
+/// as sent, drives `SmtpSession` under one operation deadline, lets the session alone classify
+/// an interrupted body transfer as `Delivery.Uncertain`, leaves with a bounded `RSET` and `QUIT`
+/// while the connection still stands, and closes the connection once on every path.
+namespace provider
+
+const SMTPD_QUIT_MS: u64 = 2000
+
+/// What one SMTP submission attempt concluded, with per-recipient server replies when reached.
+@derive(Eq, Show, Clone)
+pub struct SmtpSent {
+    delivery: Delivery
+    /// What the server said about each recipient, in envelope order; empty when the submission ended before RCPT.
+    recipients: Vec<SmtpRecipient> = []
+}
+
+/// What a submission that could not sign in comes to: no mechanism or unusable sign-in data is
+/// the person's to fix, like a refusal.
+fn smtpd_no_sign_in(e: ProviderError) -> Delivery {
+    if e == ProviderError.Unsupported || e == ProviderError.Authorization {
+        return Delivery.Rejected(SendFailure.SignInNeeded)
+    }
+    undelivered(e, false)
+}
+
+/// The session's verdict, with a bare "not sent: offline" replaced by the transport's own word.
+/// `Uncertain`, `Rejected` and `Accepted` are never touched.
+fn smtpd_refine(move d: Delivery, e: ProviderError) -> Delivery {
+    if d is .NotSent(.Offline) {
+        return undelivered(e, false)
+    }
+    d
+}
+
+/// One transport turn: write what the session queued (wiped), read once, feed the session.
+/// `.None` is progress; otherwise why the turn failed, after telling the session of a loss.
+fn smtpd_turn(conn: u64, mut s: SmtpSession, wire: WireLimits, deadline_ns: u64) -> Option<ProviderError> needs { MailWire, std.sys.Clock } {
+    let out: Vec<u8> = s.take_output()
+    if out.len() > 0 {
+        try {
+            wire_send_wiped(conn, mut out, wire, deadline_ns)?
+        } catch {
+            f => {
+                s.transport_closed()
+                return .Some(wire_error(f))
+            },
+        }
+    }
+    if s.wants_tls() {
+        s.transport_closed()
+        return .Some(ProviderError.Tls)
+    }
+    if s.phase() is .Closed { return .Some(ProviderError.Offline) }
+    let bytes: Vec<u8> = try {
+        wire_recv(conn, wire, deadline_ns)?
+    } catch {
+        f => {
+            s.transport_closed()
+            return .Some(wire_error(f))
+        },
+    }
+    if bytes.len() == 0 {
+        s.transport_closed()
+        return .Some(ProviderError.Offline)
+    }
+    try {
+        s.receive(bytes)?
+    } catch {
+        e => return .Some(e),
+    }
+    if s.wants_tls() {
+        s.transport_closed()
+        return .Some(ProviderError.Tls)
+    }
+    .None
+}
+
+/// Greeting, EHLO and AUTH. `.None` once the session is signed in and ready, otherwise why not.
+fn smtpd_sign_in(conn: u64, mut s: SmtpSession, server: MailServer, sign_in: SignIn, wire: WireLimits, deadline_ns: u64) -> Option<ProviderError> needs { MailWire, std.sys.Clock } {
+    while !s.ready() {
+        if smtpd_turn(conn, mut s, wire, deadline_ns) is .Some(e) { return .Some(e) }
+    }
+    let start: SaslStart = try {
+        sasl_start(sign_in, s.auth_mechanisms(), server)?
+    } catch {
+        e => return .Some(e),
+    }
+    let SaslStart { mechanism, response } = move start
+    let asked: Result<(), ProviderError> = try {
+        .Ok(s.authenticate(mechanism, response)?)
+    } catch {
+        e => .Err(e),
+    }
+    wire_wipe(mut response)
+    if asked is .Err(e) { return .Some(e) }
+    while !s.ready() {
+        if smtpd_turn(conn, mut s, wire, deadline_ns) is .Some(e) { return .Some(e) }
+    }
+    if !s.authenticated() { return .Some(ProviderError.Authorization) }
+    .None
+}
+
+/// Sign in and submit. Only the session decides between accepted, rejected, not sent and
+/// uncertain for a transaction that began.
+fn smtpd_run(conn: u64, mut s: SmtpSession, server: MailServer, sign_in: SignIn, envelope: Envelope, message: [u8], wire: WireLimits, deadline_ns: u64) -> Delivery needs { MailWire, std.sys.Clock } {
+    if smtpd_sign_in(conn, mut s, server, sign_in, wire, deadline_ns) is .Some(e) {
+        return smtpd_no_sign_in(e)
+    }
+    try {
+        s.submit(envelope, message)?
+    } catch {
+        e => return undelivered(e, false),
+    }
+    loop {
+        if s.delivery() is .Some(d) { break d }
+        if smtpd_turn(conn, mut s, wire, deadline_ns) is .Some(e) {
+            if s.delivery() is .Some(d) {
+                break smtpd_refine(d, e)
+            }
+            break undelivered(e, false)
+        }
+    }
+}
+
+/// Leave in order once the outcome is fixed: let a refused transaction's RSET be answered, say
+/// QUIT and hear its reply, all within `SMTPD_QUIT_MS`. Nothing is written after a transport
+/// loss, and nothing here can change what was concluded.
+fn smtpd_quit(conn: u64, mut s: SmtpSession, wire: WireLimits) needs { MailWire, std.sys.Clock } {
+    let by: u64 = wire_deadline(std.sys.Clock.now(), SMTPD_QUIT_MS)
+    while s.phase() is .Reset {
+        if smtpd_turn(conn, mut s, wire, by) is .Some(_) { break }
+    }
+    if s.ready() {
+        s.quit()
+        while s.phase() is .Quit {
+            if smtpd_turn(conn, mut s, wire, by) is .Some(_) { break }
+        }
+    }
+    let rest: Vec<u8> = s.take_output()
+    wire_wipe(mut rest)
+}
+
+/// Submit `message` (RFC 822; a Bcc field is removed, lines are dot-stuffed) to `envelope` over a
+/// verified implicit-TLS connection to `server` (SMTPS, port 465), signing in with `sign_in`.
+/// Never fails: every outcome is a `Delivery`. `Uncertain` means the message body had been
+/// handed to the transport and no final answer was read: never send it again blindly.
+pub fn smtp_send(server: MailServer, sign_in: SignIn, envelope: Envelope, message: [u8], wire: WireLimits) -> SmtpSent needs { MailWire, std.sys.Clock } {
+    let conn: u64 = try {
+        wire_open(server, wire)?
+    } catch {
+        f => return SmtpSent { delivery: undelivered(wire_error(f), false) },
+    }
+    defer { MailWire.close(conn) }
+    let by: u64 = wire_deadline(std.sys.Clock.now(), wire.total_ms)
+    let s: SmtpSession = SmtpSession.new(SmtpConfig { secure: true })
+    let delivery: Delivery = smtpd_run(conn, mut s, server, sign_in, envelope, message, wire, by)
+    let recipients: Vec<SmtpRecipient> = s.recipients()
+    smtpd_quit(conn, mut s, wire)
+    SmtpSent { delivery, recipients }
+}
+
+/// Sign in to `server` and leave again without sending anything: whether a submission with
+/// `sign_in` can begin. Fails with why not: `.Authorization` (refused, or data that cannot be
+/// sent), `.Unsupported` (the server offers no mechanism for it), `.Tls`, `.Offline`, a refusal.
+pub fn smtp_check(server: MailServer, sign_in: SignIn, wire: WireLimits) needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let conn: u64 = try { wire_open(server, wire)? } catch { f => fail wire_error(f) }
+    defer { MailWire.close(conn) }
+    let by: u64 = wire_deadline(std.sys.Clock.now(), wire.total_ms)
+    let s: SmtpSession = SmtpSession.new(SmtpConfig { secure: true })
+    let refused: Option<ProviderError> = smtpd_sign_in(conn, mut s, server, sign_in, wire, by)
+    smtpd_quit(conn, mut s, wire)
+    if refused is .Some(e) { fail e }
+}

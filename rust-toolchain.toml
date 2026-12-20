@@ -1,4 +1,0 @@
-[toolchain]
-# The toolchain Rune and rune-desktop pin.
-channel = "1.99.1"
-components = ["clippy", "rustfmt"]

@@ -1,0 +1,237 @@
+namespace crypt
+
+/// The last look before a send leaves. A draft that has, or had, a copy on
+/// its account can already have been sent from another device. Every claimed
+/// try asks the account itself first, and an unfinished look is never a
+/// reason to send: it waits. Nothing here writes at the provider.
+const GUARD_IDS: u32 = 8
+const GUARD_LIKES: u32 = 24
+
+/// What the account said about the draft a claimed send was frozen from.
+enum SendGuard {
+    /// Nothing says it was sent.
+    Clear
+    /// A genuine copy lies in the account's own Sent place.
+    Sent { entry: str }
+    /// A sent message only resembles it. The person decides.
+    Maybe { entry: str }
+}
+
+/// What the look left of the claimed try.
+@derive(Copy, Eq)
+enum LastLook {
+    /// It may leave now.
+    Go
+    /// Refused as sent, or for the person to decide. Others may still go.
+    Refused
+    /// The look could not be finished. It waits, and so does this flush.
+    Waits
+}
+
+/// One spelling per Message-ID, without angle brackets. An id no provider
+/// can be asked for leaves the exact part of the look unfinished, so it fails.
+fn guard_ids(plan: post.SentPlan) -> Vec<str> fails { provider.ProviderError } {
+    let ids: Vec<str> = []
+    for mid in plan.mids {
+        let .Some(bare) = provider.mail_message_id(mid) else { fail provider.ProviderError.Unsupported }
+        if !ids.contains(bare) { ids.push(bare.clone()) }
+    }
+    ids
+}
+
+/// A message in Sent proves the send only when its own header carries exactly
+/// that Message-ID and is from one of the account's own addresses. Anyone can
+/// write an id into mail they send; a header that cannot be read proves nothing
+/// either way, so the look fails rather than guess.
+fn guard_genuine(own: Vec<str>, mid: str, head: [u8]) -> bool fails { provider.ProviderError } {
+    let .Some(m) = letter.decode(head) else { fail provider.ProviderError.Protocol }
+    if m.id == "" { fail provider.ProviderError.Protocol }
+    if m.id != mid || m.address == "" { return false }
+    for address in own {
+        if address.eq_ignore_ascii_case(m.address) { return true }
+    }
+    false
+}
+
+/// Exactly the look's subject and exactly its To mailboxes, sent no earlier
+/// than the copy it is compared with. A message the search matched but whose
+/// header cannot be read is not ruled out.
+fn guard_alike(look: post.SentLook, found: provider.SentHead) -> bool {
+    let .Some(m) = letter.decode(found.head) else { return true }
+    if m.subject.trim() != look.subject.trim() { return false }
+    let named: Vec<letter.Address> = []
+    let _ = letter.address_parse(m.to, 0, m.to.len(), mut named)
+    let theirs: Vec<str> = []
+    for a in named {
+        let who = std.text.ascii_lower_str(a.mailbox)
+        if who != "" && !theirs.contains(who) { theirs.push(who) }
+    }
+    let ours: Vec<str> = []
+    for entry in look.to {
+        let who = std.text.ascii_lower_str(entry)
+        if who != "" && !ours.contains(who) { ours.push(who) }
+    }
+    if ours.len() == 0 || ours.len() != theirs.len() { return false }
+    for who in ours {
+        if !theirs.contains(who) { return false }
+    }
+    let filed: i64 = found.internal_ms ?? 0
+    let when: i64 = if filed != 0 { filed } else { m.date_ms.to_i64() }
+    when == 0 || when + 60000 >= look.after_ms
+}
+
+/// Each linked copy by the mailbox, UIDVALIDITY and UID it was written
+/// under, then the account's own Sent mailbox. Every mailbox is examined,
+/// never selected.
+fn guard_imap(mut link: provider.ImapLink, plan: post.SentPlan, own: Vec<str>) -> SendGuard
+    needs { provider.MailWire, std.sys.Clock } fails { provider.ProviderError } {
+    for copy in plan.copies {
+        // A key that names no Drafts mailbox of this account identifies no
+        // message to ask about. It cannot show the draft is still there.
+        if copy.remote == "" || copy.uid == 0 || copy.validity == 0 { continue }
+        let place = provider.ImapPlace { mailbox: copy.remote.clone(), key: copy.place.clone(), validity: copy.validity }
+        let state = try { link.sent_copy(place, copy.uid)? } catch {
+            // Another UIDVALIDITY, or no such mailbox now: the name means nothing.
+            provider.ProviderError.InvalidCheckpoint => provider.SentCopyState.Gone
+            provider.ProviderError.Gone => provider.SentCopyState.Gone
+            _ => ?
+        }
+        // Still a draft where the account keeps it: nothing was sent.
+        if state is .Draft { return .Clear }
+    }
+    let ids = guard_ids(plan)?
+    if ids.len() == 0 && plan.looks.len() == 0 { return .Clear }
+    // Every linked copy is gone and Sent cannot be asked. Nothing here can
+    // show it was not sent, so it does not go.
+    if plan.sent_remote == "" || plan.sent_place == "" { fail provider.ProviderError.Unsupported }
+    for mid in ids {
+        let found = link.sent_by_id(plan.sent_remote, plan.sent_place, mid, GUARD_IDS)?
+        for hit in found.heads {
+            if guard_genuine(own, mid, hit.head)? { return .Sent { entry: hit.key.clone() } }
+        }
+        // More carry that id than were read: one of the unread could be it.
+        if found.truncated { fail provider.ProviderError.Limit }
+    }
+    for look in plan.looks {
+        let found = link.sent_like(plan.sent_remote, plan.sent_place, look.subject, look.to, look.after_ms, GUARD_LIKES)?
+        for hit in found.heads {
+            if guard_alike(look, hit) { return .Maybe { entry: hit.key.clone() } }
+        }
+        // Older ones were left unread, and none of them is ruled out.
+        if found.truncated { return .Maybe { entry: "" } }
+    }
+    .Clear
+}
+
+/// A connection of its own, signed in as the account that sends and closed
+/// when the look is over. A release without mailbox changes has no other.
+fn guard_imap_alone(login: SignIn, plan: post.SentPlan, own: Vec<str>) -> SendGuard
+    needs { provider.MailWire, std.sys.Clock } fails { provider.ProviderError } {
+    if login.kind != "imap" || plan.kind != post.RemoteKind.Imap || plan.account != login.account {
+        fail provider.ProviderError.Protocol
+    }
+    let server = provider.MailServer { host: login.host.clone(), port: login.port }
+    let auth = login_auth(login.username, login.secret, login.oauth)
+    let link = provider.imap_open(server, auth, provider.WireLimits {}, provider.ImapLimits {})?
+    defer provider.ImapLink.close(move link)
+    guard_imap(mut link, plan, own)?
+}
+
+/// The draft and its messages by their own Gmail IDs, then the SENT label.
+/// The link already answered for this account's address.
+fn guard_google(mut link: provider.GmailLink, login: SignIn, plan: post.SentPlan, own: Vec<str>) -> SendGuard
+    needs { provider.MailWire, std.sys.Clock } fails { provider.ProviderError } {
+    if login.kind != "gmail" || plan.kind != post.RemoteKind.Gmail || plan.account != login.account {
+        fail provider.ProviderError.Protocol
+    }
+    // The draft this profile wrote still exists, whatever it holds now.
+    // Sending a draft removes it.
+    if provider.gmail_entry_id(plan.gmail_draft) && link.sent_draft_alive(login.secret, plan.gmail_draft)? {
+        return .Clear
+    }
+    let sent = ""
+    let drafted = false
+    for copy in plan.copies {
+        if !provider.gmail_entry_id(copy.key) { continue }
+        match link.sent_copy(login.secret, copy.key)? {
+            .Draft => drafted = true
+            .Sent => if sent == "" { sent = copy.key.clone() }
+            .Gone => ()
+        }
+    }
+    // Gmail keeps a draft's message when it sends it: that very message is
+    // in Sent now.
+    if sent != "" { return .Sent { entry: sent } }
+    if drafted { return .Clear }
+    for mid in guard_ids(plan)? {
+        let found = link.sent_by_id(login.secret, mid, GUARD_IDS)?
+        for hit in found.heads {
+            if guard_genuine(own, mid, hit.head)? { return .Sent { entry: hit.key.clone() } }
+        }
+        if found.truncated { fail provider.ProviderError.Limit }
+    }
+    for look in plan.looks {
+        let found = link.sent_like(login.secret, look.to, look.after_ms, GUARD_LIKES)?
+        for hit in found.heads {
+            if guard_alike(look, hit) { return .Maybe { entry: hit.key.clone() } }
+        }
+        if found.truncated { return .Maybe { entry: "" } }
+    }
+    .Clear
+}
+
+/// The addresses a genuine copy can be from: the one this send is from and
+/// the account's own, as the profile holds them now.
+fn guard_own(mut db: sqlite.Db, plan: post.SentPlan) -> Vec<str>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let own: Vec<str> = post.sender_addresses(mut db, plan.account)?
+    if plan.sender != "" && !own.contains(plan.sender) { own.push(plan.sender.clone()) }
+    own
+}
+
+/// A verdict ends this try without anything leaving. The store decides what
+/// becomes of the draft: gone when it was sent, open again when it only may be.
+fn guard_settle(mut db: sqlite.Db, p: post.Parcel, found: SendGuard, mut result: Transfer) -> LastLook
+    needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    let verdict: post.SentVerdict = match found {
+        .Clear => return LastLook.Go
+        .Sent { entry } => .Sent { entry: entry.clone() }
+        .Maybe { entry } => .Maybe { entry: entry.clone() }
+    }
+    let _ = post.sent_check_settle(mut db, p.id, p.attempt, verdict, wall_ms())?
+    result.unresolved += 1
+    LastLook.Refused
+}
+
+/// A look that failed sent nothing: the try waits like any send that could
+/// not leave, for the reason the provider gave.
+fn guard_waits(mut db: sqlite.Db, p: post.Parcel, fault: provider.ProviderError, mut result: Transfer) -> LastLook
+    needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    let _ = record_delivery(mut db, p, .NotSent(fault.clone()), [], mut result)?
+    LastLook.Waits
+}
+
+/// SMTP sends for an IMAP account. Only a send whose draft has a copy on
+/// the account opens a connection for the look.
+fn before_send_imap(mut db: sqlite.Db, login: SignIn, p: post.Parcel, mut result: Transfer) -> LastLook
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Time, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
+    let plan = post.sent_check_plan(mut db, p.id, p.attempt)?
+    if !plan.guarded() { return LastLook.Go }
+    let own = guard_own(mut db, plan)?
+    let found = try { guard_imap_alone(login, plan, own)? } catch {
+        e => return guard_waits(mut db, p, e, mut result)?
+    }
+    guard_settle(mut db, p, found, mut result)?
+}
+
+/// Gmail sends ask on the link that submits, before it submits anything.
+fn before_send_google(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, p: post.Parcel, mut result: Transfer) -> LastLook
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Time, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
+    let plan = post.sent_check_plan(mut db, p.id, p.attempt)?
+    if !plan.guarded() { return LastLook.Go }
+    let own = guard_own(mut db, plan)?
+    let found = try { guard_google(mut link, login, plan, own)? } catch {
+        e => return guard_waits(mut db, p, e, mut result)?
+    }
+    guard_settle(mut db, p, found, mut result)?
+}

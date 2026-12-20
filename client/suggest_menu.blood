@@ -1,0 +1,388 @@
+/// The suggestions menu's rows, words and banner (suggest.blood has its state and steps): the
+/// one command that opens it, the list's rows, a suggestion's own page under what the service
+/// counted, the question before a change under what the change would do, and what the menu's
+/// field, its name and its one quiet line say. Every row runs a `SuggestStep`. The sheet, its
+/// field and its rows are the command menu's own (palette.blood), and the banner has the
+/// outbox's look (outgoing_menu.blood `om_banner`).
+namespace crypt
+
+/// What the banner says: who the suggestion is about on its first line, then what the service
+/// counted or what a change would do, and that line's tone.
+struct SuggestAbout {
+    head: str = ""
+    tail: str = ""
+    note: str = ""
+    mood: Mood = Mood.Quiet
+}
+
+fn suggest_do(move step: SuggestStep) -> Act { Act.SuggestDo { step: move step } }
+
+// The words.
+
+/// A split by the name of its inbox tab.
+fn suggest_split_words(split: SuggestSplit) -> str {
+    match split {
+        .Important => "Important"
+        .Feed => "Feed"
+        .Other => "Other"
+    }
+}
+
+/// What a suggestion proposes, for its row in the list.
+fn suggest_proposal(kind: SuggestKind) -> str {
+    match kind {
+        .ToFeed => "Move to Feed"
+        .ToOther => "Move to Other"
+        .ToImportant => "Move to Important"
+        .Leave => "Unsubscribe"
+    }
+}
+
+/// A change by the words of its row, and of the press that makes it.
+fn suggest_action_words(action: SuggestAction) -> str {
+    match action {
+        .Feed => "Move to Feed"
+        .Other => "Move to Other"
+        .Important => "Move to Important"
+        .Keep => "Keep in Important"
+        .Leave => "Unsubscribe"
+    }
+}
+
+/// The question before a change, by the sender's name.
+fn suggest_question(name: str, action: SuggestAction) -> str {
+    let who = first_words(name, 36)
+    match action {
+        .Feed => "Move ${who} to Feed?"
+        .Other => "Move ${who} to Other?"
+        .Important => "Move ${who} to Important?"
+        .Keep => "Keep ${who} in Important?"
+        .Leave => ""
+    }
+}
+
+/// "once", "twice", "5 times".
+fn suggest_times(n: u64) -> str {
+    if n == 1 { "once" } else if n == 2 { "twice" } else { "${fmt_count(n)} times" }
+}
+
+/// What the service counted, as sentences: only what it counted at least once. Mail marked
+/// done or deleted counts when it went unopened; a reply, a star and an open count for them.
+/// The service counts times, not conversations: one conversation counts again once new mail
+/// has come to it, so the sentences say how often and not how many.
+fn suggest_counted(t: SuggestRec) -> str {
+    let out = std.text.with_capacity(192)
+    if t.archived > 0 && t.deleted > 0 {
+        out.push("You marked their mail done ${suggest_times(t.archived)} and deleted it ${suggest_times(t.deleted)} without opening it.")
+    } else if t.archived > 0 {
+        out.push("You marked their mail done ${suggest_times(t.archived)} without opening it.")
+    } else if t.deleted > 0 {
+        out.push("You deleted their mail ${suggest_times(t.deleted)} without opening it.")
+    }
+    let did: Vec<str> = []
+    if t.replied > 0 { did.push("replied to them ${suggest_times(t.replied)}") }
+    if t.starred > 0 { did.push("starred their mail ${suggest_times(t.starred)}") }
+    if t.opened > 0 { did.push("opened their mail ${suggest_times(t.opened)}") }
+    if did.len() > 0 {
+        if out.len() > 0 { out.push(" ") }
+        out.push("You ${screening_names(did)}.")
+    }
+    out
+}
+
+/// The same in a few words, for a row of the list: what speaks for the suggestion first.
+fn suggest_brief(t: SuggestRec) -> str {
+    let against = if t.archived > 0 && t.deleted > 0 { "${fmt_count(t.archived)} marked done, ${fmt_count(t.deleted)} deleted unopened" }
+        else if t.archived > 0 { "${fmt_count(t.archived)} marked done unopened" }
+        else if t.deleted > 0 { "${fmt_count(t.deleted)} deleted unopened" }
+        else { "" }
+    let parts: Vec<str> = []
+    if t.replied > 0 { parts.push(if t.replied == 1 { "1 reply" } else { "${fmt_count(t.replied)} replies" }) }
+    if t.starred > 0 { parts.push("${fmt_count(t.starred)} starred") }
+    if t.opened > 0 { parts.push("${fmt_count(t.opened)} opened") }
+    let liked = std.text.join(parts, ", ")
+    if t.kind == SuggestKind.ToImportant {
+        if liked != "" { return liked }
+        return against
+    }
+    if against != "" { return against }
+    liked
+}
+
+/// Explain a suggestion with the actions behind it. A decayed score ranks
+/// suggestions; it cannot measure how interested a person is.
+fn suggest_evidence(s: Shell, t: SuggestRec) -> str {
+    let out = std.text.with_capacity(320)
+    let counted = suggest_counted(t)
+    if counted != "" {
+        out.push(counted)
+        out.push(" ")
+    }
+    let tab = suggest_split_words(t.current)
+    out.push("Their mail is in ${tab}.")
+    if s.suggest.learned == SuggestLearned.Here {
+        if s.suggest.insight.blended && s.suggest.insight.domain != "" {
+            out.push(" This also considers other mail from ${first_words(s.suggest.insight.domain, 60)}.")
+        }
+        if s.suggest.insight.moved > 0 {
+            out.push(" You chose a tab for their mail ${suggest_times(s.suggest.insight.moved)} before.")
+        }
+    } else if s.suggest.learned == SuggestLearned.Failed {
+        out.push(" More details couldn’t be loaded.")
+    }
+    out
+}
+
+/// What a change would do, said whole before it is asked of the service: where their mail is
+/// filed from now on, and what becomes of the conversations already here. The service files
+/// those anew with the choice (libs/post sender_groups.blood `sg_refile`), so the question
+/// says so.
+fn suggest_change(action: SuggestAction) -> str {
+    match action {
+        .Feed => "New mail from this sender goes to Feed. Existing conversations move there too, except those you’ve written in."
+        .Other => "New mail from this sender goes to Other. Existing conversations move there too, except those you’ve written in."
+        .Important => "New mail from this sender goes to Important. Existing conversations move there too."
+        .Keep => "File new and existing mail from this sender in Important and stop suggesting changes for them."
+        .Leave => ""
+    }
+}
+
+/// Whose suggestions the list holds, where that is fewer accounts than the directory has: the
+/// space's name, or the one account's.
+fn suggest_scope_words(s: Shell) -> str {
+    let cover = suggest_cover(s)
+    if cover.whole { return "" }
+    if spaces_scope(cover.scope) {
+        if s.place_of(cover.scope) is .Some(i) { return first_words(s.dir.places[i].name, 28) }
+        return ""
+    }
+    if s.dir.accounts.len() < 2 || cover.accounts.len() != 1 { return "" }
+    first_words(screening_label(s, cover.accounts[0]), 28)
+}
+
+/// What the menu's field says while nothing is typed: the list and whose it is, what a
+/// suggestion's page is for, or the question.
+pub fn suggest_hint(s: Shell) -> str {
+    match s.suggest.page {
+        .List => {
+            let whose = suggest_scope_words(s)
+            if whose == "" { "Search suggestions" } else { "Search suggestions for ${whose}" }
+        }
+        .One => "Choose what to do"
+        .Sure => suggest_question(s.suggest.target.name, s.suggest.doing)
+    }
+}
+
+/// The sheet's name for a screen reader.
+pub fn suggest_title(s: Shell) -> str {
+    match s.suggest.page {
+        .List => "Suggestions"
+        .One => s.suggest.target.name.clone()
+        .Sure => suggest_question(s.suggest.target.name, s.suggest.doing)
+    }
+}
+
+/// The one quiet line in the rows' place.
+pub fn suggest_empty(s: Shell) -> str {
+    if s.suggest.page != SuggestPage.List { return "No commands match" }
+    if !s.suggest.loaded || !s.dir.loaded {
+        if s.suggest.fault != "" { return s.suggest.fault.clone() }
+        return "Loading suggestions…"
+    }
+    if s.dir.accounts.len() == 0 { return "No accounts yet." }
+    if std.text.trim(s.palette.query.value) != "" && suggest_rows(s).len() > 0 { return "No suggestions match" }
+    // A list that could not be read again says so before it says it is empty.
+    if s.suggest.fault != "" { return s.suggest.fault.clone() }
+    "No suggestions right now."
+}
+
+// The rows.
+
+/// The one way in, in the main command menu. Nothing is read until it is run.
+pub fn suggest_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.draft.open { return }
+    pal_offer(mut table, mut hits, query, "Review suggestions", "", "", "senders recommendations learned",
+        suggest_do(.Open))
+}
+
+/// The rows of the page on screen. The list has none until the service has answered it.
+pub fn suggest_menu(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    match s.suggest.page {
+        .List => suggest_list_rows(s, query, mut table, mut hits)
+        .One => suggest_one_rows(s, query, mut table, mut hits)
+        .Sure => suggest_sure_rows(s, mut table, mut hits)
+    }
+}
+
+/// One row a suggestion: who it is about, then what is proposed and what speaks for it, after
+/// their account's name where the list holds several accounts'.
+fn suggest_list_rows(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if !s.suggest.loaded || !s.dir.loaded { return }
+    let several = suggest_cover(s).accounts.len() > 1
+    for r in suggest_rows(s) {
+        let brief = suggest_brief(r)
+        let about = if brief == "" { suggest_proposal(r.kind) } else { "${suggest_proposal(r.kind)} · ${brief}" }
+        let place = if several { screening_place(s, r.account) } else { "" }
+        let detail = if place == "" { about } else { "${place} · ${about}" }
+        pal_offer(mut table, mut hits, query, first_words(r.name, 40), detail, "", r.sender,
+            suggest_do(.Pick { id: r.id.clone() }))
+    }
+}
+
+/// A suggestion's own page. Their mail first: Return on a page just opened changes nothing.
+/// Then what the service offers for them, its own choice first; a row that ends in "…" asks
+/// before anything changes. Unsubscribing is no change made here: its row reads the message
+/// that carries the list's offer. A suggestion that is no longer one to act on has only the
+/// way back, under the banner that says why.
+fn suggest_one_rows(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let t = s.suggest.target
+    if suggest_standing(s, t.id, t.account) == SuggestStanding.Open {
+        pal_offer(mut table, mut hits, query, "Show their mail", "", "", "search read preview",
+            suggest_do(.Show { sender: t.sender.clone() }))
+        for i in 0..t.actions.len() {
+            let action = t.actions[i]
+            let chosen = if i == 0 { "Suggested" } else { "" }
+            if action == SuggestAction.Leave {
+                if t.leave_thread == "" { continue }
+                let how = if t.leave_mail && s.may_send(t.account) { "Unsubscribe…" } else { "" }
+                pal_offer(mut table, mut hits, query, "Open list message", how, "", "unsubscribe leave list stop mailing",
+                    suggest_do(.Mail { id: t.id.clone() }))
+            } else {
+                let detail = if action == SuggestAction.Keep { "Stop suggestions" } else { chosen }
+                pal_offer(mut table, mut hits, query, "${suggest_action_words(action)}…", detail, "", "",
+                    suggest_do(.Ask { id: t.id.clone(), action }))
+            }
+        }
+        pal_offer(mut table, mut hits, query, "Dismiss suggestion", "At least 90 days", "", "ignore hide skip",
+            suggest_do(.Dismiss { id: t.id.clone() }))
+    }
+    pal_offer(mut table, mut hits, query, "Back to suggestions", "", "", "", suggest_do(.Back))
+}
+
+/// The question's two rows: leaving things as they are first, so Return alone changes
+/// nothing, then the change itself. Its field takes no words (reduce.blood
+/// `red_palette_edit`), so nothing typed filters them. A question whose suggestion is no
+/// longer one to act on, or no longer offers that change, has only the way back.
+fn suggest_sure_rows(s: Shell, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let t = s.suggest.target
+    let action = s.suggest.doing
+    if suggest_standing(s, t.id, t.account) != SuggestStanding.Open || action == SuggestAction.Leave || !suggest_offers(t, action) {
+        pal_offer(mut table, mut hits, "", "Back to suggestions", "", "", "", suggest_do(.Back))
+        return
+    }
+    let stay = if action == SuggestAction.Keep { "Not now" } else { "Leave in ${suggest_split_words(t.current)}" }
+    pal_offer(mut table, mut hits, "", stay, "", "", "", suggest_do(.Pick { id: t.id.clone() }))
+    pal_offer(mut table, mut hits, "", suggest_action_words(action), "", "", "",
+        suggest_do(.Apply { id: t.id.clone(), action }))
+}
+
+// The drawing.
+
+/// Who a suggestion is about, after their name: their address where the name is not it, and
+/// their account where the directory has several.
+fn suggest_tail(s: Shell, t: SuggestRec) -> str {
+    let place = screening_place(s, t.account)
+    if t.name == t.sender { return place }
+    if place == "" { return t.sender.clone() }
+    "${t.sender} · ${place}"
+}
+
+/// What the banner says over a suggestion's page and over its question; nothing over the
+/// list. A suggestion that is no longer one to act on says why in what counted's place.
+fn suggest_about(s: Shell) -> SuggestAbout {
+    if s.suggest.page == SuggestPage.List || s.suggest.target.id == "" { return SuggestAbout {} }
+    let t = s.suggest.target
+    let head = first_words(t.name, 48)
+    let tail = suggest_tail(s, t)
+    let standing = suggest_standing(s, t.id, t.account)
+    if standing == SuggestStanding.Away { return SuggestAbout { head, tail, note: SCREEN_NO_ACCOUNT, mood: Mood.Warn } }
+    if standing == SuggestStanding.Gone { return SuggestAbout { head, tail, note: SUGGEST_GONE_WORDS, mood: Mood.Warn } }
+    if standing == SuggestStanding.Busy { return SuggestAbout { head, tail, note: OM_BUSY } }
+    if s.suggest.page == SuggestPage.Sure { return SuggestAbout { head, tail, note: suggest_change(s.suggest.doing) } }
+    SuggestAbout { head, tail, note: suggest_evidence(s, t) }
+}
+
+/// The banner as a screen reader says it, once.
+fn suggest_about_said(a: SuggestAbout) -> str {
+    let said = std.text.with_capacity(a.head.len() + a.tail.len() + a.note.len() + 4)
+    said.push(a.head)
+    if a.tail.len() > 0 {
+        said.push(", ")
+        said.push(a.tail)
+    }
+    if a.note.len() > 0 {
+        said.push(". ")
+        said.push(a.note)
+    }
+    said
+}
+
+/// How tall the banner stands with its second line wrapped to `lines`.
+fn suggest_banner_h(lines: u64) -> f32 {
+    std.num.max<f32>(PALETTE_ROW_H, LH_ROW + lav_note_h(lines) + 2.0 * OM_ABOUT_PAD)
+}
+
+/// The banner over a suggestion's page and its question: who it is about, then what the
+/// service counted or what the change would do, on the rows' text edge with a hairline under
+/// it. It is no row: nothing in it is pressed, and a screen reader hears it once, as one
+/// sentence. Its second line wraps; in a short window it gives lines up so a row always has
+/// its place. Returns the row slots it takes of `room`: none over the list.
+fn suggest_banner(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) -> u64 {
+    let a = suggest_about(s)
+    if a.head.len() == 0 { return 0 }
+    let wide = om_room(s)
+    let lines = om_note_lines(a.note, wide)
+    let most: u64 = if room > 1 { room - 1 } else { 1 }
+    let tall = suggest_banner_h(lines)
+    while lines > 1 && lav_slots(tall) > most {
+        lines -= 1
+        tall = suggest_banner_h(lines)
+    }
+    let note_h = lav_note_h(lines)
+    let box = v.col("about", .Fill, .Fixed(tall), 0.0)
+    v.pad(insets(ROW_INSET + PAL_WORDS_X, (tall - LH_ROW - note_h) / 2.0, ROW_INSET + 12.0, 0.0))
+    v.describe(0, suggest_about_said(a))
+    let words = v.col("words", .Fill, .Fill, 0.0)
+    v.decorative()
+    // In a narrow window the name keeps the line to itself, cut where it ends.
+    let head_w = om_wide(a.head, PT_CONTROL)
+    let whole = head_w <= wide
+    let head_len: ui.slab.Len = if whole { .Hug } else { .Fill }
+    let tail = if whole { om_part(a.tail, PT_CONTROL, wide - head_w - 10.0) } else { "" }
+    let first = v.aligned("first", .Fill, .Hug, 10.0, .Baseline)
+    line(mut v, "head", a.head, head_len, LH_ROW, font(PT_CONTROL, ui.FACE_MEDIUM), k.text)
+    if tail.len() > 0 { line(mut v, "tail", tail, .Fill, LH_ROW, font(PT_CONTROL, ui.FACE_REGULAR), k.faint) }
+    v.end(move first)
+    if lines > 0 {
+        line(mut v, "note", a.note, .Fill, note_h, font(PT_META, ui.FACE_REGULAR), om_ink(k, a.mood, k.muted))
+    }
+    v.end(move words)
+    v.end(move box)
+    rule(mut v, "edge", k.hair)
+    lav_slots(tall)
+}
+
+/// The rows' block of the sheet (`pal_rows`): over a suggestion's page and its question the
+/// banner, then the menu's own column of rows (`pal_row`) with the same pads and the window
+/// that follows the cursor, or one quiet line. `room` is how many row slots fit; the rows get
+/// what the banner leaves, one at least.
+pub fn suggest_draw(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) {
+    let taken = suggest_banner(s, k, room, mut v)
+    let fit: u64 = if room > taken { room - taken } else { 1 }
+    let n = s.palette.items.len()
+    let list = v.col("rows", .Fill, .Hug, 0.0)
+    v.pad(insets(ROW_INSET, ROW_INSET, ROW_INSET, 6.0))
+    if n == 0 {
+        let cell = v.col("none", .Fill, .Fixed(PALETTE_ROW_H), 0.0)
+        v.pad(insets(PAL_WORDS_X, 13.5, PAL_WORDS_X, 0.0))
+        line(mut v, "why", suggest_empty(s), .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.muted)
+        v.end(move cell)
+    } else {
+        let cursor = std.num.min<u64>(s.palette.cursor, n - 1)
+        let first = std.num.min<u64>(s.palette.first, cursor)
+        if cursor >= first + fit { first = cursor + 1 - fit }
+        let end = std.num.min<u64>(n, first + fit)
+        for i in first..end { pal_row(s, k, s.palette.items[i], i, i == cursor, mut v) }
+    }
+    v.end(move list)
+}

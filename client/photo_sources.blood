@@ -1,0 +1,83 @@
+/// The HTML renderer owns visibility. A URL hidden anywhere in this message
+/// must stay blocked even if a second rendering of it is large or linked.
+namespace crypt
+
+const PHOTO_MAX_URLS: u64 = 48
+const PHOTO_MAX_BYTES: u64 = 12_582_912
+
+@derive(Clone)
+pub struct PhotoSources {
+    urls: Vec<str> = []
+    ends: Vec<u32> = []
+    denied: Vec<str> = []
+}
+
+fn photo_sources(doc: paper.Document) -> PhotoSources {
+    let list = PhotoSources {}
+    if doc.truncated || doc.blocked_images == 0 { return list }
+    for img in doc.images {
+        if !(img.kind is .Remote) || !img.tracker { continue }
+        // Don't spend unbounded time comparing a message full of pixels.
+        if list.denied.len() >= 128 { return PhotoSources {} }
+        list.denied.push(letter.picture_key(img.src))
+    }
+    for img in doc.images {
+        if list.urls.len() >= PHOTO_MAX_URLS { break }
+        if !(img.kind is .Remote) || img.tracker || !img.shown || img.src.len() >= paper.MAX_ATTR ||
+            list.urls.contains(img.src) || !provider.picture_allowed(img.src) { continue }
+        if list.denied.len() > 0 && list.denied.contains(letter.picture_key(img.src)) { continue }
+        list.urls.push(img.src.clone())
+        list.ends.push(img.end)
+    }
+    list
+}
+
+/// Only the runs in a visible block can ask for pixels. Paper retains the
+/// complete image table when a quotation or a long tail is put away.
+fn photo_end(m: Message) -> u32 {
+    let n = m.doc.blocks.len()
+    if n == 0 { return 0 }
+    m.doc.blocks[n - 1].end
+}
+
+fn photo_present(m: Message) -> bool {
+    let end = photo_end(m)
+    for pos in m.sources.ends { if pos <= end { return true } }
+    false
+}
+
+fn photo_in_text(m: Message, src: str) -> bool {
+    let end = photo_end(m)
+    for i in 0..m.sources.urls.len() {
+        if m.sources.ends[i] <= end && m.sources.urls[i] == src { return true }
+    }
+    false
+}
+
+@derive(Clone)
+pub struct PhotoPlan {
+    account: str
+    message: str
+    thread: str
+    sources: PhotoSources
+    next: u64 = 0
+    left: u64 = PHOTO_MAX_BYTES
+}
+
+/// Never parse a newsletter on the window thread just to warm its images.
+fn photo_arrivals(mut db: sqlite.Db, mut seen: i64, tx: std.sync.Sink<MailEvent>, host: u64)
+    needs { sqlite.SqliteSys, std.sys.Time, MailWake } {
+    let upto = post.image_cursor(mut db) ?? -1
+    if upto <= seen { return }
+    let after = seen
+    seen = upto
+    if after < 0 { return }
+    let rows = post.image_arrivals(mut db, after, upto, wall_ms()) ?? []
+    let plans: Vec<PhotoPlan> = []
+    for row in rows {
+        let sources = photo_sources(paper.render(row.html))
+        if sources.urls.len() == 0 { continue }
+        plans.push(PhotoPlan { account: row.account.clone(), message: row.message.clone(), thread: row.thread.clone(), sources })
+    }
+    if plans.len() > 0 { let _ = emit_mail(tx, host, .WarmImages { plans }) }
+}

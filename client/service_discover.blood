@@ -1,0 +1,172 @@
+/// Service discovery for `--service` mode.
+/// Priority order:
+///   1. CRYPT_DEMO_ENDPOINT + CRYPT_DEMO_GRANT env vars (highest priority, preserved for tests).
+///   2. <profile>/service.json (matching Rust crates/inbox-server/src/registration.rs).
+///   3. <app_dir>/servers.json (matching Rust apps/desktop/src/servers/links.rs).
+/// Only loopback endpoints accepted by `relay.endpoint_port` and 43-char base64url grants
+/// accepted by `relay.grant_fits` are returned for `Backend.Service`. Remote `wss://` mesh
+/// entries from `servers.json` are parsed by `read_servers_json` for future TLS relay support.
+namespace crypt
+
+pub struct DiscoveredService {
+    endpoint: str
+    grant: str
+    source: str
+}
+
+/// One server entry parsed from Rust's `<app_dir>/servers.json` (`Kept.mesh.servers`).
+pub struct ServerEntry {
+    id: str
+    name: str
+    protocol: u64
+    state: str
+    url: str
+    via: str
+    trust: str
+}
+
+priv fn sd_read_file(path: str, limit: u64) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if !(st.kind is .File) || st.len == 0 || st.len > limit { return .None }
+        let text = std.sys.Fs.read_text(path)?
+        .Some(text)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+/// Converts a loopback registration URL (`http://127.0.0.1:<port>` or `ws://127.0.0.1:<port>`)
+/// into the canonical WebSocket endpoint `ws://127.0.0.1:<port>/api/connect` validated by `relay`.
+priv fn sd_normalize_loopback(raw: str) -> Option<str> {
+    let trimmed = raw.trim().clone()
+    while trimmed.ends_with("/") {
+        trimmed = trimmed[0..(trimmed.len() - 1)].clone()
+    }
+    let candidate = if trimmed.starts_with("http://") {
+        let rest = trimmed[7..trimmed.len()]
+        if rest.ends_with("/api/connect") { "ws://${rest}" } else { "ws://${rest}/api/connect" }
+    } else if trimmed.starts_with("ws://") {
+        if trimmed.ends_with("/api/connect") { trimmed.clone() } else { "${trimmed}/api/connect" }
+    } else {
+        return .None
+    }
+    if relay.endpoint_port(candidate) is .None { return .None }
+    .Some(candidate)
+}
+
+/// Reads `<profile_dir>/service.json` written by `inbox-server` / `service_reg.blood`.
+/// Expected shape: `{"id","version","protocol":1,"url":"http://127.0.0.1:<port>","pid":...,"secret":"..."}`.
+pub fn read_service_json(profile_dir: str) -> Option<DiscoveredService> needs { std.sys.Fs } {
+    if profile_dir == "" { return .None }
+    let text = sd_read_file("${profile_dir}/service.json", 65_536)?
+    let v = std.json.decode_value_bytes(text, 8) ?? std.json.Value.Null
+    let proto = wire_num(v, "protocol")
+    if proto != 1 { return .None }
+    let url = word(v, "url")
+    let secret = word(v, "secret")
+    let endpoint = sd_normalize_loopback(url)?
+    if !relay.grant_fits(secret) { return .None }
+    .Some(DiscoveredService { endpoint, grant: secret, source: "service.json" })
+}
+
+/// Reads known servers from `<app_dir>/servers.json` (Rust `servers/links.rs` `Kept` schema).
+pub fn read_servers_json(app_dir: str) -> Vec<ServerEntry> needs { std.sys.Fs } {
+    let out: Vec<ServerEntry> = []
+    if app_dir == "" { return out }
+    let .Some(text) = sd_read_file("${app_dir}/servers.json", 262_144) else { return out }
+    let v = std.json.decode_value_bytes(text, 16) ?? std.json.Value.Null
+    let mesh = field(v, "mesh")
+    let servers = field(mesh, "servers")
+    let good = field(v, "good")
+    let n = std.num.min<u64>(length(servers), 64)
+    for i in 0..n {
+        let s = wire_at(servers, i)
+        let id = word(s, "id")
+        if id == "" { continue }
+        let name = word(s, "name")
+        let protocol = wire_num(s, "protocol")
+        let state = word(s, "state")
+        let chosen_url = word(good, id)
+        let chosen_via = ""
+        let chosen_trust = ""
+        let addrs = field(s, "addresses")
+        let an = std.num.min<u64>(length(addrs), 16)
+        if chosen_url == "" {
+            for j in 0..an {
+                let a = wire_at(addrs, j)
+                let u = word(a, "url")
+                if u == "" { continue }
+                chosen_url = u.clone()
+                chosen_via = word(a, "via")
+                chosen_trust = word(a, "trust")
+                break
+            }
+        }
+        if chosen_url != "" {
+            out.push(ServerEntry { id, name, protocol, state, url: chosen_url, via: chosen_via, trust: chosen_trust })
+        }
+    }
+    out
+}
+
+/// Checks `<app_dir>/servers.json` for a direct loopback endpoint + grant entry (when present).
+priv fn sd_from_servers(app_dir: str) -> Option<DiscoveredService> needs { std.sys.Fs } {
+    if app_dir == "" { return .None }
+    let text = sd_read_file("${app_dir}/servers.json", 262_144)?
+    let v = std.json.decode_value_bytes(text, 16) ?? std.json.Value.Null
+    // Optional direct loopback fields alongside Rust's Kept schema.
+    let direct_url = word(v, "endpoint")
+    if direct_url == "" { direct_url = word(v, "url") }
+    let direct_grant = word(v, "grant")
+    if direct_grant == "" { direct_grant = word(v, "secret") }
+    if direct_url != "" && relay.grant_fits(direct_grant) {
+        if sd_normalize_loopback(direct_url) is .Some(endpoint) {
+            return .Some(DiscoveredService { endpoint, grant: direct_grant, source: "servers.json" })
+        }
+    }
+    // Otherwise check `mesh.servers` for a loopback address carrying a grant.
+    let own = word(v, "own")
+    let mesh = field(v, "mesh")
+    let servers = field(mesh, "servers")
+    let n = std.num.min<u64>(length(servers), 64)
+    for pass in 0..2u64 {
+        for i in 0..n {
+            let s = wire_at(servers, i)
+            let id = word(s, "id")
+            if pass == 0 && (own == "" || id != own) { continue }
+            if pass == 1 && own != "" && id == own { continue }
+            if word(s, "state") == "Removed" || wire_num(s, "protocol") != 1 { continue }
+            let secret = word(s, "secret")
+            if !relay.grant_fits(secret) { continue }
+            let addrs = field(s, "addresses")
+            let an = std.num.min<u64>(length(addrs), 16)
+            for j in 0..an {
+                let a = wire_at(addrs, j)
+                if sd_normalize_loopback(word(a, "url")) is .Some(endpoint) {
+                    return .Some(DiscoveredService { endpoint, grant: secret, source: "servers.json" })
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Resolves the service endpoint and grant for `--service`.
+/// Env vars `CRYPT_DEMO_ENDPOINT` and `CRYPT_DEMO_GRANT` always take precedence.
+/// If either env var is set, discovery does not fall back to disk files so tests stay isolated.
+pub fn discover_service(profile_override: str) -> Option<DiscoveredService> needs { std.sys.Env, std.sys.Fs } {
+    let env_ep = std.sys.Env.var("CRYPT_DEMO_ENDPOINT") ?? ""
+    let env_grant = std.sys.Env.var("CRYPT_DEMO_GRANT") ?? ""
+    if env_ep != "" || env_grant != "" {
+        if env_ep == "" || env_grant == "" { return .None }
+        if relay.endpoint_port(env_ep) is .None || !relay.grant_fits(env_grant) { return .None }
+        return .Some(DiscoveredService { endpoint: env_ep, grant: env_grant, source: "env" })
+    }
+    let profile_dir = if profile_override != "" { profile_override.clone() } else { default_home()? }
+    if read_service_json(profile_dir) is .Some(found) { return .Some(found) }
+    let app_dir = std.path.parent(profile_dir) ?? ""
+    if sd_from_servers(app_dir) is .Some(found) { return .Some(found) }
+    .None
+}

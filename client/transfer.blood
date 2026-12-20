@@ -1,0 +1,243 @@
+namespace crypt
+
+/// A foreground transfer owns one profile for its lifetime, just as the
+/// service does. No RPC command can supply a login or choose a mail server.
+pub struct Transfer {
+    change_limit: u64 = 0
+    pick: Option<post.DeliveryPick> = .None
+    pages: u64 = 0
+    complete: bool = false
+    labels: u64 = 0
+    max_commit_us: u64 = 0
+    stored: u64 = 0
+    updated: u64 = 0
+    removed: u64 = 0
+    skipped: u64 = 0
+    delivered: u64 = 0
+    drafts: u64 = 0
+    applied: u64 = 0
+    unresolved: u64 = 0
+}
+
+fn register_login(mut db: sqlite.Db, login: SignIn, pull: bool)
+    needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    let id = login.account.clone()
+    let imap = login.kind == "imap"
+    let remote = post.Remote {
+        account: id.clone(), kind: if imap { .Imap } else { .Gmail }, address: login.address.clone()
+    }
+    if imap {
+        remote.imap = post.Endpoint { host: login.host.clone(), port: login.port.to_u32(), user: login.username.clone() }
+        if login.send {
+            let smtp_sec = if login.smtp_port == provider.MS_SMTP_PORT { post.Security.StartTls } else { post.Security.Tls }
+            remote.smtp = post.Endpoint { host: login.smtp_host.clone(), port: login.smtp_port.to_u32(), security: smtp_sec, user: login.smtp_username.clone() }
+        }
+    }
+    if post.account_remote(mut db, id)? is .Some(old) {
+        if !old.enabled || old.kind != remote.kind || !old.address.eq_ignore_ascii_case(login.address) { fail post.invalid() }
+        // A flush cannot create an account or silently reroute queued mail.
+        if imap {
+            if !old.imap.host.eq_ignore_ascii_case(login.host) || old.imap.port != login.port.to_u32() ||
+                old.imap.user != login.username || !(old.imap.security is .Tls) { fail post.invalid() }
+            let want_sec = if login.smtp_port == provider.MS_SMTP_PORT { post.Security.StartTls } else { post.Security.Tls }
+            if login.send && (!pull || old.smtp.host != "") &&
+                (!old.smtp.host.eq_ignore_ascii_case(login.smtp_host) || old.smtp.port != login.smtp_port.to_u32() ||
+                 old.smtp.user != login.smtp_username || old.smtp.security != want_sec) { fail post.invalid() }
+            if !login.send || !pull || old.smtp.host != "" { return }
+            remote.owner = old.owner.clone()
+        } else { return }
+    } else if !pull { fail post.invalid() }
+    let _ = post.account_put(mut db, remote, wall_ms())?
+}
+
+/// A worker vanished in the middle of these operations. Their fate cannot be
+/// inferred from the absence of a reply. Recovery must precede any new claim.
+fn recover_work(mut db: sqlite.Db) needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError } {
+    try {
+        let now = wall_ms()
+        let _ = post.recover_search(mut db, now, false)?
+        post.finish_diagnostic(mut db, 0)?
+        let _ = post.delivery_recover(mut db, now)?
+        let _ = post.intents_recover(mut db, now)?
+        let _ = post.draft_jobs_recover(mut db, now)?
+    } catch {
+        post.Fault { .. } => fail sqlite.SqliteError { kind: sqlite.ErrorKind.Sql { primary: 1 }, extended: 1, offset: .None, message: "could not recover outstanding mail" }
+        _ => ?
+    }
+}
+
+/// Without the send-as grant the profile still verifies the primary, but
+/// no previously known alias may be used.
+fn google_senders(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let rows = try {
+        provider.gmail_senders(link.call(login.secret, .SendAs)?, login.address)?
+    } catch {
+        provider.ProviderError.Provider(reason) => {
+            if reason.kind != provider.FailureKind.Permission {
+                fail provider.ProviderError.Provider(reason.clone())
+            }
+            []
+        }
+        _ => ?
+    }
+    let verified: Vec<post.SenderAddress> = []
+    let pending: Vec<str> = []
+    for row in rows {
+        if !letter.mailbox_valid(row.address) { fail provider.ProviderError.Protocol }
+        if !row.verified { pending.push(row.address.clone()); continue }
+        for c in row.name.chars() {
+            if c < 32 || (c >= 127 && c <= 159) { fail provider.ProviderError.Protocol }
+        }
+        let signature = if row.signature == "" { "" } else { paper.render(row.signature).text.clone() }
+        verified.push(post.SenderAddress { address: row.address.clone(), name: row.name.clone(), primary: row.primary,
+            preferred: row.preferred, signature, html: row.signature.clone() })
+    }
+    post.refresh_senders(mut db, login.account, verified, pending, rows.len() != 0)?
+}
+
+priv fn transfer_account(path: str, login: SignIn, pull: bool) -> Transfer
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let db = sqlite.Db.open(path, .ReadWrite { create: pull })?
+    defer { sqlite.Db.close(move db) ?? () }
+    post.init(mut db)?
+    recover_work(mut db)?
+    transfer_mail(mut db, login, pull)?
+}
+
+fn prepare_pull(mut db: sqlite.Db, login: SignIn)
+    needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    register_login(mut db, login, true)?
+    // Revoke capabilities before incoming rules can use them. New permissions
+    // become available only once the pull itself has succeeded.
+    let prior = post.transfer_rights(mut db, login.account)?
+    if (prior.write && !login.write) || (prior.queue && !login.send) {
+        post.transfer_options(mut db, login.account, login.send && prior.queue, login.write && prior.write)?
+    }
+}
+
+fn transfer_mail(mut db: sqlite.Db, login: SignIn, pull: bool) -> Transfer
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    // A pull can span multiple page transactions. Report its outcome once,
+    // using a stable local reason rather than a server response.
+    if !pull { return exchange_mail(mut db, login, false, .None)? }
+    let reason = "Other"
+    errdefer { let _ = post.sync_outcome(mut db, login.account, reason, wall_ms()) ?? () }
+    let received = try {
+        exchange_mail(mut db, login, true, .None)?
+    } catch {
+        provider.ProviderError.Authorization => { reason = "SignIn"; fail provider.ProviderError.Authorization }
+        provider.ProviderError.Tls => { reason = "Certificate"; fail provider.ProviderError.Tls }
+        provider.ProviderError.Offline => { reason = "Offline"; fail provider.ProviderError.Offline }
+        provider.ProviderError.Refused => { reason = "ServerRefusing"; fail provider.ProviderError.Refused }
+        sqlite.SqliteError { kind, extended, offset, message } => {
+            reason = "Storage"
+            fail sqlite.SqliteError { kind, extended, offset, message: message.clone() }
+        }
+        _ => ?
+    }
+    post.sync_outcome(mut db, login.account, "", wall_ms())?
+    received
+}
+
+priv fn exchange_mail(mut db: sqlite.Db, login: SignIn, pull: bool, pick: Option<post.DeliveryPick>) -> Transfer
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let result = Transfer { pick: pick.clone() }
+    if !pull {
+        register_login(mut db, login, false)?
+        let rights = post.transfer_rights(mut db, login.account)?
+        if (login.write && !rights.write) || (login.send && !rights.queue) {
+            fail post.Fault { kind: .ReadOnly }
+        }
+    }
+    if login.kind == "gmail" {
+        let link = provider.gmail_open(provider.GMAIL_API, provider.WireLimits {})?
+        defer provider.GmailLink.close(move link)
+        let profile = link.profile(login.secret)?
+        if !profile.address.eq_ignore_ascii_case(login.address) { fail provider.ProviderError.Authorization }
+        if pull { prepare_pull(mut db, login)? }
+        if login.send { google_senders(mut db, mut link, login)? }
+        if pull { pull_google(mut db, mut link, login, mut result)? }
+        else {
+            if login.write { apply_google(mut db, mut link, login, mut result)? }
+            if login.send { deliver_google(mut db, mut link, login, mut result)? }
+            if login.write && result.unresolved == 0 { flush_google_drafts(mut db, mut link, login, mut result, .All)? }
+        }
+    } else {
+        if pull || login.write {
+            let server = provider.MailServer { host: login.host.clone(), port: login.port }
+            let auth = login_auth(login.username, login.secret, login.oauth)
+            let link = provider.imap_open(server, auth, provider.WireLimits {}, provider.ImapLimits {})?
+            defer provider.ImapLink.close(move link)
+            if pull {
+                prepare_pull(mut db, login)?
+                pull_imap(mut db, mut link, login, mut result)?
+            } else {
+                apply_imap(mut db, mut link, login, mut result)?
+                if login.send { deliver_smtp(mut db, login, mut result)? }
+                if result.unresolved == 0 { flush_imap_drafts(mut db, mut link, login, mut result, .All)? }
+            }
+        }
+        if !pull && !login.write && login.send { deliver_smtp(mut db, login, mut result)? }
+    }
+    if pull { post.transfer_options(mut db, login.account, login.send, login.write)? }
+    result
+}
+
+/// Only an explicit action in the local online window reaches this path.
+/// The account login and all provider I/O stay on the worker.
+fn send_picked(mut db: sqlite.Db, sessions: Vec<SignIn>, pick: post.DeliveryPick) -> str
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } {
+    for session in sessions {
+        if session.account != pick.account || !session.send { continue }
+        let login = session.clone()
+        login.write = false
+        try {
+            if post.path_state(mut db)?.path == "Offline" { fail post.offline() }
+            let _ = exchange_mail(mut db, login, false, .Some(pick.clone()))?
+        } catch {
+            post.Fault { kind, provider, reason, seconds } => return post.err_text(post.Fault {
+                kind, provider: provider.clone(), reason: reason.clone(), seconds })
+            sqlite.SqliteError { .. } => return "{\"err\":\"Storage\"}"
+            provider.ProviderError.Authorization => return post.err_text(post.refusal("Permission", "signInNeeded"))
+            provider.ProviderError.Tls => return post.err_text(post.refusal("Unavailable", "secureConnectionFailed"))
+            _ => return post.err_text(post.offline())
+        }
+        return local_command(mut db, "{\"Outgoing\":${pick.id}}")
+    }
+    post.err_text(post.refusal("Permission", "signInNeeded"))
+}
+
+/// Only status and counts reach the terminal. Even an untrusted server's
+/// refusal text can contain account data or echo part of the sign-in.
+pub fn provider_run(path: str, pull: bool, retry: bool) -> u8
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time, std.sys.Stdio } {
+    let .Some(login) = read_sign_in() else {
+        std.sys.Stdio.eprintln("Invalid provider settings.")
+        return 2
+    }
+    login.retry = retry
+    if !pull && !login.send && !login.write {
+        std.sys.Stdio.eprintln("Enable sending or mailbox changes for this transfer.")
+        return 2
+    }
+    let result = try { transfer_account(path, login, pull)? } catch {
+        sqlite.SqliteError { .. } => { std.sys.Stdio.eprintln("Could not open or update this mailbox."); return 1 }
+        post.Fault { .. } => { std.sys.Stdio.eprintln("The account or mailbox changed. Check its settings before continuing."); return 2 }
+        provider.ProviderError.Authorization => { std.sys.Stdio.eprintln("The mail server did not verify this account."); return 3 }
+        provider.ProviderError.Tls => { std.sys.Stdio.eprintln("Could not verify the mail server’s secure connection."); return 3 }
+        provider.ProviderError.Limit => { std.sys.Stdio.eprintln("A message exceeds this mailbox’s size limit."); return 3 }
+        _ => { std.sys.Stdio.eprintln("The mail transfer did not finish."); return 3 }
+    }
+    if pull {
+        std.sys.Stdio.eprintln("Received ${result.stored}, updated ${result.updated}, removed ${result.removed}, unreadable ${result.skipped}.")
+    } else {
+        if result.drafts > 0 { std.sys.Stdio.eprintln("Drafts updated: ${result.drafts}.") }
+        std.sys.Stdio.eprintln("Accepted ${result.delivered}, applied ${result.applied}, unresolved ${result.unresolved}.")
+    }
+    if result.unresolved == 0 { 0 } else { 3 }
+}

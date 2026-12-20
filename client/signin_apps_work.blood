@@ -1,0 +1,69 @@
+/// The worker's side of the sign-in apps lane (client/signin_apps.blood). Requests
+/// are typed, never JSON. They use none of --setup-stdio's rights: book_command
+/// runs only for the list, with manage == false. This lane touches only the book's
+/// public metadata and reads no field of a session. Removing an entry revokes
+/// nothing at a provider.
+namespace crypt
+
+/// The book looks up a key by ID or name, Google first. Check the very entry
+/// that lookup finds, even when another entry's name matches the requested ID.
+priv fn siw_holds(book: ClientBook, id: str, name: str) -> bool {
+    if id == "" { return false }
+    if book.client_at(id) is .Some(i) {
+        return book.google[i].id == id && book.google[i].name == name
+    }
+    if book.app_at(id) is .Some(i) {
+        return book.apps[i].id == id && book.apps[i].name == name
+    }
+    false
+}
+
+/// A window's own book. Removal checks the sessions again at the time of the request.
+priv fn siw_live(mut db: sqlite.Db, mut book: ClientBook, logins: Vec<SignIn>, ask: SignInAppsAsk) -> str
+    needs { sqlite.SqliteSys, std.sys.Time, std.sys.Random } fails { post.Fault, sqlite.SqliteError } {
+    match ask {
+        .List { .. } => {
+            book_command(mut db, mut book, logins, false, "\"SignInClients\"") ?? "{\"err\":\"Invalid\"}"
+        }
+        .Rename { id, from, name } => {
+            if !siw_holds(book, id, from) { return "{\"err\":\"Stale\"}" }
+            book.rename(id, name)?
+            "{\"ok\":\"Configured\"}"
+        }
+        .Remove { id, name } => {
+            if !siw_holds(book, id, name) { return "{\"err\":\"Stale\"}" }
+            let using = book.remove(logins, id)?
+            if using.len() == 0 { return "{\"ok\":\"Removed\"}" }
+            let names = bookc_names(mut db, logins, using)?
+            let o = post.Out.new()
+            o.obj()
+            o.key("ok")
+            o.obj()
+            o.key("GoogleClientInUse")
+            o.obj()
+            o.key("accounts")
+            o.list()
+            for account in names { o.text(account) }
+            o.end_list()
+            o.end_obj()
+            o.end_obj()
+            o.end_obj()
+            o.finish()
+        }
+    }
+}
+
+/// The demo, a capture and --setup-stdio have no window's book to offer here.
+fn signin_apps_work(mut db: sqlite.Db, mut book: ClientBook, logins: Vec<SignIn>, live: bool, ask: SignInAppsAsk) -> str
+    needs { sqlite.SqliteSys, std.sys.Time, std.sys.Random } {
+    if !live {
+        if ask is .List { .. } { return "{\"ok\":{\"SignInClients\":[]}}" }
+        return "{\"err\":\"Invalid\"}"
+    }
+    try {
+        siw_live(mut db, mut book, logins, ask)?
+    } catch {
+        post.Fault { kind, provider, reason, seconds } => post.err_text(post.Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds })
+        sqlite.SqliteError { .. } => "{\"err\":\"Storage\"}"
+    }
+}

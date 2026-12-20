@@ -1,0 +1,103 @@
+/// Which copies an IMAP move takes. A folder account holds one copy of a message per folder
+/// it lies in, and a move is asked in a list: this picks the copies that list means, and says
+/// which mailboxes the message is in once they lie in the destination.
+namespace post
+
+/// One copy an IMAP move takes and the place it lies in now.
+pub struct wf_Source {
+    cid: i64
+    place: str
+}
+
+/// The copies a move takes and the message's written placements afterwards, as `boxes_of`.
+pub struct wf_Move {
+    sources: Vec<wf_Source> = []
+    boxes: str = ""
+}
+
+/// One provider copy and what its place says about it; an unregistered place names no mailbox.
+struct wf_Copy {
+    cid: i64
+    place: str
+    role: str
+    mailbox: str
+}
+
+/// Whether any copy of message `rid` has a move the provider has yet to answer.
+pub fn wf_move_pending(mut db: sqlite.Db, rid: i64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    has_row(mut db, "SELECT 1 FROM intents WHERE rid = ?1 AND verb = 'move'
+        AND state IN ('queued', 'sending', 'uncertain')", [.Int(rid)])?
+}
+
+/// Every copy of `rid` in `account`, in the order the move takes them.
+fn wf_copies(mut db: sqlite.Db, account: str, rid: i64) -> Vec<wf_Copy>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let copies: Vec<wf_Copy> = []
+    let st = db.prepare("SELECT c.cid, c.place, coalesce(p.role, ''), coalesce(p.mailbox, '')
+        FROM copies c LEFT JOIN places p ON p.account = c.account AND p.key = c.place
+        WHERE c.rid = ?1 AND c.account = ?2 ORDER BY c.cid")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Int(rid), .Text(account.clone())])?
+    while st.step()? {
+        copies.push(wf_Copy {
+            cid: st.int(0)?,
+            place: st.text(1)?,
+            role: st.text(2)?,
+            mailbox: st.text(3)?,
+        })
+    }
+    copies
+}
+
+/// Whether a copy lies outside Trash and Junk.
+fn wf_live(role: str) -> bool {
+    role != "trash" && role != "junk"
+}
+
+/// The role a derived list takes copies from; none if already filed or the choice is unclear.
+fn wf_derived_role(copies: Vec<wf_Copy>, dest_place: str) -> Option<str> {
+    let inbox = false
+    let archive = false
+    let custom: Set<str> = []
+    for cp in copies {
+        if !wf_live(cp.role) { continue }
+        if cp.place == dest_place { return .None }
+        if cp.role == "inbox" { inbox = true }
+        if cp.role == "archive" { archive = true }
+        if cp.role == "custom" { custom.insert(cp.place.clone()) }
+    }
+    if inbox { return .Some("inbox") }
+    if archive { return .Some("archive") }
+    if custom.len() == 1 { return .Some("custom") }
+    .None
+}
+
+/// The copies to move out of `scope_box` and the mailboxes `rid` will then lie in.
+/// All mail and Starred name no source folder. Take the Inbox copies first, then Archive
+/// if there are none, so filing leaves the person's own folders alone whenever possible.
+/// Take custom copies only from a single folder. A live copy at the destination needs no
+/// move from a derived list.
+/// The destination gives the message a live copy, so as in `restate` a duplicate in Trash
+/// or Junk no longer counts. With no sources there is no placement change to write.
+pub fn wf_move(mut db: sqlite.Db, account: str, rid: i64, scope_box: str, derived: bool, dest_place: str, dest_box: str) -> wf_Move
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let copies = wf_copies(mut db, account, rid)?
+    let role: Option<str> = if derived { wf_derived_role(copies, dest_place) } else { .None }
+    let sources: Vec<wf_Source> = []
+    let boxes: Vec<str> = [dest_box.clone()]
+    for cp in copies {
+        let take = if derived {
+            role is .Some(want) && cp.role == want
+        } else {
+            scope_box != "" && cp.mailbox == scope_box && cp.place != dest_place
+        }
+        if take {
+            sources.push(wf_Source { cid: cp.cid, place: cp.place.clone() })
+        } else if wf_live(cp.role) && cp.mailbox != "" && !boxes.contains(cp.mailbox) {
+            boxes.push(cp.mailbox.clone())
+        }
+    }
+    if sources.len() == 0 { return wf_Move {} }
+    boxes.sort()
+    wf_Move { sources, boxes: std.text.join(boxes, "\n") }
+}

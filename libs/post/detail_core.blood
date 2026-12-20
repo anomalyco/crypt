@@ -1,0 +1,425 @@
+/// Message details read from the stored original. An import keeps the header block of the
+/// message it files (`message_head`), and what the reader says of List-Unsubscribe, Reply-To,
+/// Delivered-To, a requested receipt and automated mail is read from that block: never from
+/// anything a command supplies, and never by fetching. This file holds what the detail_ files
+/// share: the schema hook, the kept header block, the settings kept in `meta`, and the facts
+/// and types the parsers, the reader and the commands pass between them.
+namespace post
+
+/// The most of an original kept as its header block: letter's own limit for one (256 KiB) and
+/// room before it for a byte-order mark, blank lines and an mbox separator.
+pub const DETAIL_HEAD_MAX: u64 = 266_240
+
+/// The most of a List-Unsubscribe value kept, and of one Reply-To or Delivered-To entry, in
+/// bytes: a reader page carries them for every message.
+pub const DETAIL_VALUE_MAX: u64 = 16_384
+pub const DETAIL_ENTRY_MAX: u64 = 512
+
+/// The `meta` rows of the two settings: `n` is 0 or 1, and no row reads as off.
+pub const DETAIL_AUTO_IMAGES: str = "auto_images"
+pub const DETAIL_AUTO_SIGNIN: str = "auto_archive_signin"
+
+/// One mailto target of a List-Unsubscribe header, as `detail_unsubscribe_parse` cleaned it:
+/// `to` is one plain ASCII mailbox, `subject` one line with no control character, `body`
+/// plain text with LF line breaks. Whatever else a mailto asks for (cc, bcc, from, another
+/// to) was left out and is never honoured.
+@derive(Eq, Clone)
+pub struct detail_Mailto {
+    to: str
+    subject: str
+    body: str
+}
+
+/// What a message's List-Unsubscribe offers: the wire's `Unsubscribe` without its done facts.
+@derive(Eq, Clone)
+pub struct detail_Unsubscribe {
+    /// https targets in header order, as written. Nothing in this package opens one.
+    https: Vec<str>
+    /// mailto targets in header order.
+    mailto: Vec<detail_Mailto>
+    /// List-Unsubscribe-Post offers RFC 8058 one-click and there is an https target.
+    one_click: bool
+}
+
+/// A finished unsubscribe, kept for one sender's list: when, and how ("mail" or "oneClick").
+@derive(Eq, Clone)
+pub struct detail_Done {
+    at_ms: i64
+    how: str
+}
+
+/// What a stored original's header block says beyond what the message row keeps. Each value
+/// is as the message wrote it; nothing here was checked against a server.
+@derive(Eq, Clone)
+pub struct detail_Facts {
+    /// The Message-ID without angle brackets; "" when the block has none that reads as one.
+    message_id: str = ""
+    /// The first List-Unsubscribe field, unfolded onto one line, at most `DETAIL_VALUE_MAX`
+    /// bytes; "" for none.
+    list_unsubscribe: str = ""
+    /// A List-Unsubscribe-Post field says "List-Unsubscribe=One-Click".
+    one_click: bool = false
+    /// The Reply-To mailboxes in order, "Name <a@b>" or the bare address, at most 100.
+    reply_to: Vec<str> = []
+    /// Every Delivered-To value as written, in the order on the wire (latest hop first), at
+    /// most 100 of at most `DETAIL_ENTRY_MAX` bytes.
+    delivered_to: Vec<str> = []
+    /// The addresses the message was delivered to, bare and lowercase, each once, at most 100:
+    /// Delivered-To from the earliest hop to the latest, then X-Forwarded-For, X-Forwarded-To,
+    /// X-Original-To and Bcc. For telling which of the account's addresses it arrived at;
+    /// never recipients of a reply.
+    delivery: Vec<str> = []
+    /// One Disposition-Notification-To field names an address: a receipt was asked for.
+    /// Display only; the address is not kept.
+    receipt: bool = false
+    /// A List-Id field: it came through a mailing list.
+    via_list: bool = false
+    /// Auto-Submitted other than "no", or X-Auto-Response-Suppress: a program sent it.
+    auto_submitted: bool = false
+    /// Precedence: bulk, list or junk.
+    bulk: bool = false
+    /// First Return-Path header value, clipped to `DETAIL_ENTRY_MAX`; "" when absent.
+    return_path: str = ""
+    /// First Authentication-Results header value, clipped to `DETAIL_VALUE_MAX`; "" when absent.
+    auth_results: str = ""
+}
+
+/// What one reader page reads once and every message of it uses.
+@derive(Copy, Eq)
+pub struct detail_Page {
+    /// The person lets ordinary mail load remote images (SetAutoImages); off until set.
+    auto_images: bool
+    /// The store holds originals at all (`message_source` exists).
+    originals: bool
+}
+
+/// Adds the tables the detail_ files keep to a store `init` has already checked. Idempotent.
+/// `message_head`: an imported message's header block, with the message's own lifetime.
+/// `image_sender`: the "always show images" list: a lowercase address or "@domain", the
+/// account it was chosen in (NULL: for every account, and after that account is removed) and
+/// when. `list_requests`: which outbox submissions are unsubscribe mail, for which sender's
+/// list (`list`: the mailto address, else the https host) and from which message.
+/// `unsubscribed`: an unsubscribe a transport saw accepted. `signin_archived`: the sign-in
+/// mail the sweep archived and the op that did it, so an undone one is never archived again.
+pub fn init_detail(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec("CREATE TABLE IF NOT EXISTS message_head(
+        rid INTEGER PRIMARY KEY REFERENCES messages(rid) ON DELETE CASCADE,
+        head BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS image_sender(
+        sender TEXT PRIMARY KEY NOT NULL,
+        account TEXT REFERENCES accounts(id) ON DELETE SET NULL,
+        added_ms INTEGER NOT NULL) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS list_requests(
+        op INTEGER PRIMARY KEY REFERENCES outbox(id) ON DELETE CASCADE,
+        account TEXT NOT NULL, sender TEXT NOT NULL, list TEXT NOT NULL, message TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS list_requests_target ON list_requests(account, sender, list);
+        CREATE TABLE IF NOT EXISTS unsubscribed(
+        account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        sender TEXT NOT NULL, list TEXT NOT NULL, at_ms INTEGER NOT NULL, how TEXT NOT NULL,
+        PRIMARY KEY(account, sender, list)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS signin_archived(
+        account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        message TEXT NOT NULL, at_ms INTEGER NOT NULL, op INTEGER NOT NULL,
+        PRIMARY KEY(account, message)) WITHOUT ROWID;")?
+}
+
+/// Where the header block of `raw` stops, at most `DETAIL_HEAD_MAX` bytes in: the start of the
+/// first empty line after whatever stands before the first field (a byte-order mark, blank
+/// lines). A message with no empty line that near is header as far as is kept, and letter
+/// reads it back to a whole line.
+pub fn detail_head_cut(raw: [u8]) -> u64 {
+    let n: u64 = std.num.min<u64>(raw.len(), DETAIL_HEAD_MAX)
+    let i: u64 = 0
+    if n >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF { i = 3 }
+    while i < n && (raw[i] == '\r' || raw[i] == '\n') { i += 1 }
+    let split: letter.Cut = letter.head_split(raw, i, n)
+    let stop: u64 = split.at
+    if stop == n && n < raw.len() {
+        // The cap fell inside a line: keep whole lines only.
+        while stop > i && raw[stop - 1] != '\n' && raw[stop - 1] != '\r' { stop -= 1 }
+    }
+    stop
+}
+
+/// Keeps the header block of the original `data` beside the account's message `id`, and gives
+/// the row its Message-ID when it has none (a reply then names what it answers). An import
+/// calls it in its own transaction, for a message it has just stored; one already kept stays.
+pub fn detail_retain_head(mut db: sqlite.Db, account: str, id: str, data: [u8]) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let cut: u64 = detail_head_cut(data)
+    {
+        // An empty slice binds as NULL: the column takes an empty blob instead.
+        let st = db.prepare("INSERT INTO message_head (rid, head) SELECT rid, coalesce(?3, zeroblob(0)) FROM messages
+            WHERE account = ?1 AND id = ?2 ON CONFLICT (rid) DO NOTHING")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, account)?
+        st.bind_text(2, id)?
+        st.bind_blob(3, data[0..cut])?
+        let _ = st.step()?
+    }
+    let facts: detail_Facts = detail_facts(data[0..cut])
+    if facts.message_id.len() > 0 {
+        exec(mut db, "UPDATE messages SET mid = ?3 WHERE account = ?1 AND id = ?2 AND mid = ''",
+            [.Text(account.clone()), .Text(id.clone()), .Text(facts.message_id.clone())])?
+    }
+}
+
+/// The header block kept for message `rid`; None for a message that has no stored original
+/// (the sample mailbox, an Append). A message imported before header blocks were kept is read
+/// from the start of its original, which costs reading that original whole.
+pub fn detail_head(mut db: sqlite.Db, page: detail_Page, rid: i64) -> Option<Vec<u8>> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    {
+        let st = db.prepare("SELECT head FROM message_head WHERE rid = ?1")?
+        defer { let _ = try st.close() }
+        st.bind_int(1, rid)?
+        if st.step()? { return .Some(st.blob(0)?) }
+    }
+    if !page.originals { return .None }
+    let st = db.prepare("SELECT substr(raw, 1, ${DETAIL_HEAD_MAX}) FROM message_source WHERE rid = ?1")?
+    defer { let _ = try st.close() }
+    st.bind_int(1, rid)?
+    if !st.step()? { return .None }
+    let raw: Vec<u8> = st.blob(0)?
+    let cut: u64 = detail_head_cut(raw)
+    raw.truncate(cut)
+    .Some(raw)
+}
+
+/// The header facts of message `rid`, read from its stored original; None when it has none.
+/// `rid` is a row the caller found by account, conversation and message id: never one a
+/// command named.
+pub fn detail_message_facts(mut db: sqlite.Db, page: detail_Page, rid: i64) -> Option<detail_Facts> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let head: Option<Vec<u8>> = detail_head(mut db, page, rid)?
+    let .Some(bytes) = head else { return .None }
+    .Some(detail_facts(bytes))
+}
+
+/// What a reader page, or a command about one message, reads once.
+pub fn detail_page(mut db: sqlite.Db) -> detail_Page needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let auto_images: bool = detail_setting(mut db, DETAIL_AUTO_IMAGES)?
+    let originals: bool = has_row(mut db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'message_source'", [])?
+    detail_Page { auto_images, originals }
+}
+
+/// Whether the setting `key` (`DETAIL_AUTO_IMAGES`, `DETAIL_AUTO_SIGNIN`) is on.
+pub fn detail_setting(mut db: sqlite.Db, key: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    get_int(mut db, "SELECT n FROM meta WHERE k = ?1", [.Text(key.clone())])? != 0
+}
+
+/// Turns the setting `key` on or off and answers whether that changed it.
+pub fn detail_set_setting(mut db: sqlite.Db, key: str, on: bool) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if detail_setting(mut db, key)? == on { return false }
+    exec(mut db, "INSERT INTO meta (k, n) VALUES (?1, ?2) ON CONFLICT (k) DO UPDATE SET n = excluded.n",
+        [.Text(key.clone()), .Bool(on)])?
+    true
+}
+
+/// JSON text as the value a handler takes: how one handler asks another (`dr_begin_draft`,
+/// `ob_send_draft`, `ch_act`) inside the same transaction. Null when the text is not JSON.
+pub fn detail_args(json: str) -> std.json.Value {
+    std.json.decode_value_bytes(json, 16) ?? std.json.Value.Null
+}
+
+/// What another handler wrote into a scratch `Out`, read back as a value.
+pub fn detail_answer(move scratch: Out) -> std.json.Value {
+    detail_args(scratch.finish())
+}
+
+fn detail_address_break(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == ',' || b == ';' || b == '<' || b == '>' || b == '"'
+}
+
+/// A bracket, a parenthesis or an apostrophe around an address in a delivery header.
+fn detail_address_wrap(b: u8) -> bool {
+    b == '(' || b == ')' || b == '[' || b == ']' || b == 39
+}
+
+/// Appends the addresses a delivery header's value names to `out`, bare and lowercase, each
+/// once, until `out` holds 100: words of at most 254 bytes with exactly one '@' inside them.
+pub fn detail_bare_addresses(value: str, mut out: Vec<str>) {
+    let n: u64 = value.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && detail_address_break(value.byte(i)) { i += 1 }
+        let a: u64 = i
+        while i < n && !detail_address_break(value.byte(i)) { i += 1 }
+        let e: u64 = i
+        while a < e && detail_address_wrap(value.byte(a)) { a += 1 }
+        while e > a && detail_address_wrap(value.byte(e - 1)) { e -= 1 }
+        if e <= a || e - a > 254 { continue }
+        let signs: u64 = 0
+        for k in a..e {
+            if value.byte(k) == '@' { signs += 1 }
+        }
+        if signs != 1 || value.byte(a) == '@' || value.byte(e - 1) == '@' { continue }
+        let address: str = lower(value[a..e])
+        if out.len() < 100 && !out.contains(address) { out.push(address) }
+    }
+}
+
+/// A mailbox as a header list writes one for the wire: "Name <a@b>", or the bare address
+/// when it has no name of its own. The name loses its quotes and angle brackets.
+pub fn detail_mailbox_line(name: str, mailbox: str) -> str {
+    let kept: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        if b != '"' && b != '<' && b != '>' { kept.push_byte(b) }
+    }
+    let text: str = kept.to_str() ?? ""
+    let shown: str = text.trim()
+    if shown.len() == 0 || shown == mailbox { return mailbox.clone() }
+    "${shown} <${mailbox}>"
+}
+
+/// At most `max` bytes of `text`, cut at a character boundary.
+pub fn detail_clip(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    text[0..text.floor_char_boundary(max)].clone()
+}
+
+/// Reads the facts of one header block (a stored `message_head`, or the start of an
+/// original). Pure: the same bytes always give the same facts, and damaged input gives fewer.
+pub fn detail_facts(head: [u8]) -> detail_Facts {
+    let f: detail_Facts = detail_Facts {}
+    let delivered: Vec<str> = []
+    let x_delivered: Vec<str> = []
+    let envelope_to: Vec<str> = []
+    let forwarded_for: Vec<str> = []
+    let forwarded_to: Vec<str> = []
+    let original_to: Vec<str> = []
+    let blind: Vec<str> = []
+    let reply: str = ""
+    let id: str = ""
+    let unsubscribe_seen: bool = false
+    let asked: u64 = 0
+    let asked_by: str = ""
+    for item in letter.fields(head) {
+        let name: str = lower(item.name)
+        if name == "list-unsubscribe" {
+            // The first one stands, as the Rust sources read it.
+            if !unsubscribe_seen { f.list_unsubscribe = detail_clip(item.value, DETAIL_VALUE_MAX) }
+            unsubscribe_seen = true
+        } else if name == "list-unsubscribe-post" {
+            if lower(item.value).contains("list-unsubscribe=one-click") { f.one_click = true }
+        } else if name == "reply-to" {
+            reply = item.value.clone()
+        } else if name == "message-id" {
+            id = item.value.clone()
+        } else if name == "delivered-to" {
+            delivered.push(item.value.clone())
+        } else if name == "x-delivered-to" {
+            x_delivered.push(item.value.clone())
+        } else if name == "envelope-to" {
+            envelope_to.push(item.value.clone())
+        } else if name == "x-forwarded-for" {
+            forwarded_for.push(item.value.clone())
+        } else if name == "x-forwarded-to" {
+            forwarded_to.push(item.value.clone())
+        } else if name == "x-original-to" {
+            original_to.push(item.value.clone())
+        } else if name == "bcc" {
+            blind.push(item.value.clone())
+        } else if name == "disposition-notification-to" {
+            asked += 1
+            asked_by = item.value.clone()
+        } else if name == "list-id" {
+            if item.value.len() > 0 { f.via_list = true }
+        } else if name == "precedence" {
+            let kind: str = lower(item.value)
+            if kind == "bulk" || kind == "list" || kind == "junk" { f.bulk = true }
+        } else if name == "auto-submitted" {
+            let kind: str = lower(item.value)
+            if kind.len() > 0 && !kind.starts_with("no") { f.auto_submitted = true }
+        } else if name == "x-auto-response-suppress" {
+            if item.value.len() > 0 { f.auto_submitted = true }
+        } else if name == "return-path" {
+            if f.return_path.len() == 0 && item.value.len() > 0 { f.return_path = detail_clip(item.value, DETAIL_ENTRY_MAX) }
+        } else if name == "authentication-results" {
+            if f.auth_results.len() == 0 && item.value.len() > 0 { f.auth_results = detail_clip(item.value, DETAIL_VALUE_MAX) }
+        }
+    }
+    if id.len() > 0 {
+        let ids: Vec<str> = []
+        letter.id_list(id, 0, id.len(), 1, mut ids)
+        if ids.len() > 0 { f.message_id = ids[0].clone() }
+    }
+    if reply.len() > 0 {
+        let people: Vec<letter.Address> = []
+        let _ = letter.address_parse(reply, 0, reply.len(), mut people)
+        for p in people {
+            if f.reply_to.len() == 100 { break }
+            if p.mailbox.len() > DETAIL_ENTRY_MAX { continue }
+            let line: str = detail_mailbox_line(p.name, p.mailbox)
+            // A name too long to show leaves the address, which is what a reply needs.
+            if line.len() > DETAIL_ENTRY_MAX { f.reply_to.push(p.mailbox.clone()) } else { f.reply_to.push(line) }
+        }
+    }
+    // The earliest hop wrote the last Delivered-To: that is the address the mail was first
+    // delivered to, so it leads.
+    let hop: u64 = delivered.len()
+    while hop > 0 {
+        hop -= 1
+        detail_bare_addresses(delivered[hop], mut f.delivery)
+    }
+    for value in x_delivered { detail_bare_addresses(value, mut f.delivery) }
+    for value in envelope_to { detail_bare_addresses(value, mut f.delivery) }
+    for value in forwarded_for { detail_bare_addresses(value, mut f.delivery) }
+    for value in forwarded_to { detail_bare_addresses(value, mut f.delivery) }
+    for value in original_to { detail_bare_addresses(value, mut f.delivery) }
+    for value in blind { detail_bare_addresses(value, mut f.delivery) }
+    for value in delivered {
+        if f.delivered_to.len() == 100 { break }
+        f.delivered_to.push(detail_clip(value, DETAIL_ENTRY_MAX))
+    }
+    if asked == 1 && asked_by.len() <= 4096 {
+        let named: Vec<str> = []
+        detail_bare_addresses(asked_by, mut named)
+        f.receipt = named.len() > 0
+    }
+    f
+}
+
+/// The account's address a received message arrived at: `own` when To, Cc or a delivery
+/// header names it, else "" (a blind copy with no delivery header says nothing). This store
+/// keeps one address for an account, so there is no alias to tell from it.
+pub fn detail_arrived_at(own: str, facts: detail_Facts, recipients: str, cc: str) -> str {
+    if own.len() == 0 { return "" }
+    for p in people_of(recipients) {
+        if p.address == own { return own.clone() }
+    }
+    for p in people_of(cc) {
+        if p.address == own { return own.clone() }
+    }
+    if facts.delivery.contains(own) { return own.clone() }
+    ""
+}
+
+/// Whether `address` is one a program sends from: its local part (before any '+'), letters
+/// and digits only, is noreply…, donotreply, notification(s), mailerdaemon, bounce(s),
+/// automated or postmaster.
+pub fn detail_no_reply(address: str) -> bool {
+    let end: u64 = address.find("@") ?? address.len()
+    let squashed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        let b: u8 = address.byte(i)
+        if b == '+' { break }
+        if b >= 'A' && b <= 'Z' {
+            squashed.push_byte(b + 32)
+        } else if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            squashed.push_byte(b)
+        }
+    }
+    let name: str = squashed.to_str() ?? ""
+    name.starts_with("noreply") || name == "donotreply" || name == "notification" || name == "notifications"
+        || name == "mailerdaemon" || name == "bounce" || name == "bounces" || name == "automated" || name == "postmaster"
+}
+
+/// The evidence that a program sent a message, as the wire's `Header.automated` names it:
+/// "list", "autoSubmitted" or "bulk" from its headers, "noReply" from its sender, else "".
+/// `facts` is `detail_Facts {}` for a message with no stored original.
+pub fn detail_automated(facts: detail_Facts, address: str) -> str {
+    if facts.via_list { return "list" }
+    if facts.auto_submitted { return "autoSubmitted" }
+    if facts.bulk { return "bulk" }
+    if detail_no_reply(address) { return "noReply" }
+    ""
+}

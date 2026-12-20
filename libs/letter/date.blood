@@ -1,0 +1,246 @@
+/// RFC 5322 date parsing and formatting, including obsolete two- and three-digit years, named
+/// zones, leap-second clamping and exact UTC millisecond round-trips through 9999.
+namespace letter
+
+/// RFC 5322 weekday abbreviations starting at Thursday (1970-01-01).
+const DATE_WDAYS: [str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+
+/// RFC 5322 month abbreviations in calendar order (`1..=12`).
+const DATE_MONTHS: [str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+]
+
+/// One unsigned integer token scanned from `raw`: `val` caps at 6 digits so arithmetic cannot
+/// overflow, while `digits` records the full digit count.
+@derive(Copy, Eq)
+struct DateNum {
+    val: i64
+    digits: u64
+    next: u64
+}
+
+/// Floor division `floor(a / b)` for positive `b`.
+fn date_div_floor(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b
+    let r: i64 = a % b
+    if r != 0 && a < 0 { q - 1 } else { q }
+}
+
+/// Non-negative remainder `a mod b` matching `date_div_floor` for positive `b`.
+fn date_rem_floor(a: i64, b: i64) -> i64 {
+    let r: i64 = a % b
+    if r < 0 { r + b } else { r }
+}
+
+/// Scans a run of ASCII digits starting at `at` within `end`.
+fn date_num(raw: [u8], at: u64, end: u64) -> DateNum {
+    let i = at
+    let val: i64 = 0
+    let digits: u64 = 0
+    while i < end && is_digit(raw[i]) {
+        if digits < 6 {
+            val = val * 10 + (raw[i] - '0').to_i64()
+        }
+        digits += 1
+        i += 1
+    }
+    DateNum { val, digits, next: i }
+}
+
+/// Month number `1..=12` from the first three letters of `raw[at..end]`, or `0`.
+fn date_month(raw: [u8], at: u64, end: u64) -> i64 {
+    if at + 3 > end { return 0 }
+    for m in 0..12u64 {
+        if std.bytes.eq_ignore_ascii_case(raw, at, at + 3, DATE_MONTHS[m]) {
+            return (m + 1).to_i64()
+        }
+    }
+    0
+}
+
+/// Number of days in `month` (`1..=12`) of proleptic Gregorian `year`.
+fn date_month_days(year: i64, month: i64) -> i64 {
+    if month == 2 {
+        let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+        return if leap { 29 } else { 28 }
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 { return 30 }
+    31
+}
+
+/// Howard Hinnant's `days_from_civil`: days since 1970-01-01 for Gregorian `(y, m, d)`.
+fn date_days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yr: i64 = if m <= 2 { y - 1 } else { y }
+    let era = date_div_floor(yr, 400)
+    let yoe = yr - era * 400
+    let mp: i64 = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe - 719_468
+}
+
+/// Zone offset in minutes (east positive) at `raw[at..end]`. A zone that cannot be read (a
+/// missing one, `+5`, an hour past 23) is UTC: the date and time before it still stand.
+fn date_zone(raw: [u8], at: u64, end: u64) -> i64 {
+    let i = skip_cfws(raw, at, end)
+    if i >= end { return 0 }
+    let b = raw[i]
+    if b == '+' || b == '-' {
+        let neg = b == '-'
+        let j = i + 1
+        if j + 2 > end || !is_digit(raw[j]) || !is_digit(raw[j + 1]) { return 0 }
+        let hh: i64 = (raw[j] - '0').to_i64() * 10 + (raw[j + 1] - '0').to_i64()
+        j += 2
+        if j < end && raw[j] == ':' { j += 1 }
+        if j + 2 > end || !is_digit(raw[j]) || !is_digit(raw[j + 1]) { return 0 }
+        if j + 2 < end && is_digit(raw[j + 2]) { return 0 }
+        let mm: i64 = (raw[j] - '0').to_i64() * 10 + (raw[j + 1] - '0').to_i64()
+        if hh > 23 || mm > 59 { return 0 }
+        let mins: i64 = hh * 60 + mm
+        return if neg { -mins } else { mins }
+    }
+    if is_alpha(b) {
+        let j = i
+        while j < end && is_alpha(raw[j]) { j += 1 }
+        let len = j - i
+        if len == 3 {
+            if std.bytes.eq_ignore_ascii_case(raw, i, j, "est") { return -300 }
+            if std.bytes.eq_ignore_ascii_case(raw, i, j, "edt") { return -240 }
+            if std.bytes.eq_ignore_ascii_case(raw, i, j, "cst") { return -360 }
+            if std.bytes.eq_ignore_ascii_case(raw, i, j, "cdt") { return -300 }
+            if std.bytes.eq_ignore_ascii_case(raw, i, j, "mst") { return -420 }
+            if std.bytes.eq_ignore_ascii_case(raw, i, j, "mdt") { return -360 }
+            if std.bytes.eq_ignore_ascii_case(raw, i, j, "pst") { return -480 }
+            if std.bytes.eq_ignore_ascii_case(raw, i, j, "pdt") { return -420 }
+        }
+        return 0
+    }
+    0
+}
+
+/// Parses an RFC 5322 date-time (including obsolete forms) from `raw[at..end]` into UTC
+/// milliseconds and its zone offset in minutes. Dates before 1970 or past `MAX_DATE_MS` yield
+/// `.None`.
+pub fn date_parse(raw: [u8], at: u64, end: u64) -> Option<Stamp> {
+    let stop = if end <= raw.len() { end } else { raw.len() }
+    if at >= stop { return .None }
+    let i = skip_cfws(raw, at, stop)
+    if i >= stop { return .None }
+
+    if is_alpha(raw[i]) {
+        while i < stop && is_alpha(raw[i]) { i += 1 }
+        i = skip_cfws(raw, i, stop)
+        if i < stop && raw[i] == ',' { i = skip_cfws(raw, i + 1, stop) }
+    }
+
+    let d_tok = date_num(raw, i, stop)
+    if d_tok.digits == 0 || d_tok.digits > 2 { return .None }
+    let day = d_tok.val
+    i = skip_cfws(raw, d_tok.next, stop)
+
+    let m_start = i
+    while i < stop && is_alpha(raw[i]) { i += 1 }
+    if i - m_start < 3 { return .None }
+    let month = date_month(raw, m_start, i)
+    if month == 0 { return .None }
+    i = skip_cfws(raw, i, stop)
+
+    let y_tok = date_num(raw, i, stop)
+    let year: i64 = if y_tok.digits == 4 {
+        y_tok.val
+    } else if y_tok.digits == 2 {
+        if y_tok.val < 50 { 2000 + y_tok.val } else { 1900 + y_tok.val }
+    } else if y_tok.digits == 3 {
+        1900 + y_tok.val
+    } else {
+        return .None
+    }
+    if day < 1 || day > date_month_days(year, month) { return .None }
+    i = skip_cfws(raw, y_tok.next, stop)
+
+    let h_tok = date_num(raw, i, stop)
+    if h_tok.digits == 0 || h_tok.digits > 2 || h_tok.val > 23 { return .None }
+    let hour = h_tok.val
+    i = skip_cfws(raw, h_tok.next, stop)
+    if i >= stop || raw[i] != ':' { return .None }
+    i = skip_cfws(raw, i + 1, stop)
+
+    let min_tok = date_num(raw, i, stop)
+    if min_tok.digits == 0 || min_tok.digits > 2 || min_tok.val > 59 { return .None }
+    let minute = min_tok.val
+    i = skip_cfws(raw, min_tok.next, stop)
+
+    let second: i64 = 0
+    if i < stop && raw[i] == ':' {
+        i = skip_cfws(raw, i + 1, stop)
+        let s_tok = date_num(raw, i, stop)
+        if s_tok.digits == 0 || s_tok.digits > 2 || s_tok.val > 60 { return .None }
+        second = if s_tok.val == 60 { 59 } else { s_tok.val }
+        i = s_tok.next
+    }
+
+    let offset_min = date_zone(raw, i, stop)
+    let days = date_days_from_civil(year, month, day)
+    let local_secs = days * 86_400 + hour * 3600 + minute * 60 + second
+    let utc_secs = local_secs - offset_min * 60
+    if utc_secs < 0 { return .None }
+    let ms = (utc_secs * 1000).to_u64()
+    if ms > MAX_DATE_MS { return .None }
+    .Some(Stamp { ms, offset_min })
+}
+
+/// Appends `n` zero-padded on the left to at least `width` decimal digits (`2`..=`4`).
+fn date_push_pad(mut out: std.bytes.Bytes, n: u64, width: u64) {
+    if width >= 4 && n < 1000 { out.push_byte('0') }
+    if width >= 3 && n < 100 { out.push_byte('0') }
+    if width >= 2 && n < 10 { out.push_byte('0') }
+    out.push_u64(n)
+}
+
+/// Formats UTC timestamp `ms` at zone `offset_min` (minutes, east positive) as an RFC 5322
+/// `Date` header value (`Wed, 25 Nov 2026 22:30:03 -0500`).
+pub fn date_format(ms: u64, offset_min: i64) -> str {
+    let clamped = if ms > MAX_DATE_MS { MAX_DATE_MS } else { ms }
+    let off: i64 = if offset_min < -1439 || offset_min > 1439 { 0 } else { offset_min }
+    let utc_secs = (clamped / 1000).to_i64()
+    let local_secs = utc_secs + off * 60
+    let days = date_div_floor(local_secs, 86_400)
+    let secs = date_rem_floor(local_secs, 86_400)
+
+    let z = days + 719_468
+    let era = date_div_floor(z, 146_097)
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m: i64 = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+
+    let wd_idx = date_rem_floor(days, 7).to_u64()
+    let mon_idx = (m - 1).to_u64()
+    let hh = (secs / 3600).to_u64()
+    let mm = ((secs / 60) % 60).to_u64()
+    let ss = (secs % 60).to_u64()
+    let abs_off: u64 = (if off < 0 { -off } else { off }).to_u64()
+
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_str(DATE_WDAYS[wd_idx])
+    out.push_str(", ")
+    out.push_u64(d.to_u64())
+    out.push_byte(' ')
+    out.push_str(DATE_MONTHS[mon_idx])
+    out.push_byte(' ')
+    date_push_pad(mut out, y.to_u64(), 4)
+    out.push_byte(' ')
+    date_push_pad(mut out, hh, 2)
+    out.push_byte(':')
+    date_push_pad(mut out, mm, 2)
+    out.push_byte(':')
+    date_push_pad(mut out, ss, 2)
+    out.push_byte(' ')
+    out.push_byte(if off < 0 { '-' } else { '+' })
+    date_push_pad(mut out, abs_off / 60, 2)
+    date_push_pad(mut out, abs_off % 60, 2)
+    out.to_str() ?? ""
+}

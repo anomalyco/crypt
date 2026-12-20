@@ -1,0 +1,213 @@
+/// Periodic atomic backup of unsaved local draft edits to `<profile>/unsaved-draft.json`
+/// (mode 0600) in live, non-demo windows. Removed as soon as the draft is saved, sent,
+/// discarded, or closed cleanly; restored on startup if a previous run terminated mid-edit.
+namespace crypt
+
+const CRASH_DRAFT_MAX: u64 = 2_097_152
+const CRASH_DRAFT_EVERY_MS: u64 = 2000
+
+@derive(std.Json, Clone)
+pub struct CrashDraftData {
+    id: str = ""
+    account: str = ""
+    to: str = ""
+    cc: str = ""
+    bcc: str = ""
+    subject: str = ""
+    body: str = ""
+    at_ms: u64 = 0
+}
+
+pub struct CrashDraft {
+    /// `<profile>/unsaved-draft.json`, or "" when disabled (demo, capture, service, in-memory).
+    path: str = ""
+    /// Digest of the last snapshot written to disk (0 when no recovery file is expected).
+    flushed: u64 = 0
+    /// Earliest wall-clock ms for the next flush.
+    next_ms: u64 = 0
+    /// Recovery payload read at startup, awaiting directory load / session restore completion.
+    pending: Option<CrashDraftData> = Option.None
+}
+
+priv fn cd_remove(path: str) needs { std.sys.Fs } {
+    if path == "" { return }
+    let _ = try std.sys.Fs.remove(path)
+}
+
+priv fn cd_write_0600(path: str, content: str) -> bool needs { std.sys.Fs } {
+    if path == "" || content.len() > CRASH_DRAFT_MAX { return false }
+    let seed = std.sys.Fs.temp_seed("crypt-draft")
+    let tmp = "${path}.${seed.0}.${seed.1}.tmp"
+    let osp = std.path.OsPath.from_str(tmp)
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open_mode_os(osp, std.sys.OpenHow.CreateNew, 384u32)?)
+    } catch { std.sys.IoError { .. } => .None }
+    let .Some(fd) = move fd_opt else { return false }
+    let bytes = std.text.to_bytes(content)
+    let ok_w = try { std.sys.Fs.write_all(fd, bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    if !ok_w {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = try std.sys.Fs.remove(tmp)
+        return false
+    }
+    let ok_c = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok_c {
+        let _ = try std.sys.Fs.remove(tmp)
+        return false
+    }
+    let ok_r = try { std.sys.Fs.rename(tmp, path)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok_r { let _ = try std.sys.Fs.remove(tmp) }
+    ok_r
+}
+
+priv fn cd_hash_str(seed: u64, s: str) -> u64 {
+    let h = seed
+    h = std.hash.mix64(h ^ s.len())
+    let n = s.len()
+    let step: u64 = if n > 4096 { n / 1024 } else { 1 }
+    let i: u64 = 0
+    while i < n {
+        h = std.hash.mix64(h ^ (s.byte(i).to_u64() + i * 31u64))
+        i += step
+    }
+    h
+}
+
+priv fn cd_digest(d: Draft, body: str) -> u64 {
+    let h: u64 = 0x9e3779b97f4a7c15u64
+    h = cd_hash_str(h, d.id)
+    h = cd_hash_str(h, d.account)
+    h = cd_hash_str(h, d.to.value)
+    h = cd_hash_str(h, d.cc.value)
+    h = cd_hash_str(h, d.bcc.value)
+    h = cd_hash_str(h, d.subject.value)
+    h = cd_hash_str(h, body)
+    if h == 0 { 1 } else { h }
+}
+
+priv fn cd_has_content(d: CrashDraftData) -> bool {
+    d.to != "" || d.cc != "" || d.bcc != "" || d.subject != "" || d.body != ""
+}
+
+/// Checks for a leftover `unsaved-draft.json` beside `settings` on startup.
+pub fn crash_draft_open(settings: str, live: bool) -> CrashDraft needs { std.sys.Fs } {
+    if !live || settings == "" { return CrashDraft {} }
+    let dir = std.path.parent(settings) ?? ""
+    if dir == "" { return CrashDraft {} }
+    let path = "${dir}/unsaved-draft.json"
+    let cd = CrashDraft { path: path.clone() }
+    let raw_opt: Option<str> = try {
+        let st = std.sys.Fs.stat(path)?
+        if st.kind is .File && st.len > 0 && st.len <= CRASH_DRAFT_MAX {
+            .Some(std.sys.Fs.read_text(path)?)
+        } else {
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let .Some(raw) = move raw_opt else { return cd }
+    let v = std.json.decode_value_bytes(raw, 8) ?? std.json.Value.Null
+    let data = CrashDraftData {
+        id: word(v, "id"),
+        account: word(v, "account"),
+        to: word(v, "to"),
+        cc: word(v, "cc"),
+        bcc: word(v, "bcc"),
+        subject: word(v, "subject"),
+        body: word(v, "body"),
+        at_ms: wire_num(v, "at_ms"),
+    }
+    if cd_has_content(data) && data.id.len() <= 512 && data.account.len() <= 512 {
+        cd.pending = .Some(move data)
+        cd.flushed = 1
+    } else {
+        cd_remove(path)
+    }
+    cd
+}
+
+/// Restores a recovered draft once the directory and any session restore have settled.
+/// Returns true when the UI should repaint.
+pub fn crash_draft_restore(mut cd: CrashDraft, mut s: Shell) -> bool needs { std.sys.Fs } {
+    if cd.pending is .None { return false }
+    if !s.dir.loaded || s.returning.epoch != 0 || s.draft.busy || s.draft.saving || s.draft.sending {
+        return false
+    }
+    let taken: Option<CrashDraftData> = .None
+    std.mem.swap(mut taken, mut cd.pending)
+    let .Some(data) = move taken else { return false }
+    // If session restore already reopened the exact same draft, overlay the unsaved fields.
+    if s.draft.open && data.id != "" && s.draft.id == data.id && !s.draft.dirty {
+        s.draft.to.set(data.to.clone())
+        s.draft.cc.set(data.cc.clone())
+        s.draft.bcc.set(data.bcc.clone())
+        s.draft.bcc_open = data.bcc != ""
+        s.draft.subject.set(data.subject.clone())
+        scribe.set_text(mut s.draft.body, data.body.clone())
+        draft_edited(mut s)
+        s.say("Recovered unsaved draft edits.", .Quiet, "", .Nothing, 6000)
+        return true
+    }
+    // Wait until the workspace is uncovered if another sheet is up; do not clobber a new draft.
+    if s.draft.open || s.covered() {
+        cd.pending = .Some(move data)
+        return false
+    }
+    let account = if data.account != "" && red_can_draft(s, data.account) { data.account.clone() } else { red_account(s) }
+    if account == "" || !red_can_draft(s, account) {
+        cd_remove(cd.path)
+        cd.flushed = 0
+        return false
+    }
+    let mail = letter.Mailto {
+        to: data.to.clone(),
+        cc: data.cc.clone(),
+        bcc: data.bcc.clone(),
+        subject: data.subject.clone(),
+        body: data.body.clone(),
+    }
+    red_begin(mut s, ComposeAsk { mode: .New, account, mail: .Some(move mail) })
+    s.say("Recovered unsaved draft from your last session.", .Quiet, "", .Nothing, 6000)
+    true
+}
+
+/// Periodically flushes unsaved local edits and deletes the file once saved, sent, or closed.
+pub fn crash_draft_turn(mut cd: CrashDraft, s: Shell, now: u64, closing: bool) needs { std.sys.Fs } {
+    if cd.path == "" || closing || cd.pending is .Some(_) { return }
+    let unsaved = (s.draft.dirty || s.draft.saving) && !s.draft.sending && !s.draft.discarded && red_has_text(s.draft)
+    if !unsaved {
+        if cd.flushed != 0 {
+            cd_remove(cd.path)
+            cd.flushed = 0
+            cd.next_ms = 0
+        }
+        return
+    }
+    if now < cd.next_ms { return }
+    let body = scribe.text(s.draft.body)
+    let sig = cd_digest(s.draft, body)
+    if sig != cd.flushed {
+        let data = CrashDraftData {
+            id: s.draft.id.clone(),
+            account: s.draft.account.clone(),
+            to: s.draft.to.value.clone(),
+            cc: s.draft.cc.value.clone(),
+            bcc: s.draft.bcc.value.clone(),
+            subject: s.draft.subject.value.clone(),
+            body,
+            at_ms: now,
+        }
+        let encoded = std.json.encode(data)
+        if cd_write_0600(cd.path, encoded) { cd.flushed = sig }
+    }
+    cd.next_ms = now + CRASH_DRAFT_EVERY_MS
+}
+
+/// Removes the recovery file on a clean window shutdown (only called when no draft edits remain).
+pub fn crash_draft_clear(mut cd: CrashDraft) needs { std.sys.Fs } {
+    if cd.pending is .Some(_) { return }
+    cd_remove(cd.path)
+    cd.flushed = 0
+}

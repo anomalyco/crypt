@@ -1,0 +1,222 @@
+/// The find's bar, its keys and how its current match is brought into sight
+/// (reader_find.blood). The bar is the first thing in the conversation's column: a row of the
+/// page with the glass, the field, what the find says and three keys, over a hairline, as the
+/// Rust app's is (parts/thread.rs `find_bar`).
+namespace crypt
+
+/// The bar's row over its hairline, its keys and its field.
+pub const RF_BAR_H: f32 = 44.0
+const RF_KEY: f32 = 28.0
+const RF_FIELD_H: f32 = 32.0
+/// How far under the bar the reader stands a match it has to bring into sight.
+const RF_AT: f32 = 96.0
+
+/// The field's id: the group `draw_reader` opens for this opening of the conversation (under
+/// the tray, or under split view's reading column), then the bar and the field in it, as
+/// `draw_reader_find` declares them.
+pub fn fid_reader_find(s: Shell) -> ui.Id {
+    let pane = if metrics(s).split { tray_id().child("split").child("reading") } else { tray_id() }
+    pane.index(s.reader.epoch).child("find").child("q")
+}
+
+/// The find's keys, declared before the mailbox's (keys.blood `draw_keys`). ⌘G and ⇧⌘G step
+/// while the bar is up and its field or the mailbox has the keys; another field's keys (the
+/// mailbox's search) are left to it. While the find's field has the keys Return steps on,
+/// Shift-Return back, Escape puts the bar away, ⌘F selects what is typed and nothing else is
+/// a command. True when the field has the keys: nothing more is declared then, so no key is
+/// ever bound twice in one frame (the mailbox's Escape asks `rf_escape` what it does).
+pub fn rf_keys(s: Shell, mut v: ui.slab.View<Act>) -> bool {
+    if !s.reader.open || !s.reader.find.open { return false }
+    let field = s.focus == fid_reader_find(s)
+    if !field && s.typing { return false }
+    v.key(.Char { ch: 'g' }, chord(), .FindHereNext)
+    v.key(.Char { ch: 'g' }, ui.slab.Mods { cmd: true, shift: true }, .FindHerePrev)
+    v.key(.Char { ch: 'G' }, ui.slab.Mods { cmd: true, shift: true }, .FindHerePrev)
+    if !field { return false }
+    v.key(.Escape, bare(), .FindHereClose)
+    v.key(.Enter, bare(), .FindHereNext)
+    v.key(.Enter, shifted(), .FindHerePrev)
+    v.key(.Char { ch: 'f' }, chord(), .FindHereOpen)
+    // Tab is the mailbox's key and walks nothing here: each of the bar's keys has a key of its own.
+    v.key(.Tab, bare(), .Noop)
+    v.key(.Tab, shifted(), .Noop)
+    true
+}
+
+/// Whether Escape puts the find's bar away: it is up and the mailbox has the keys. Escape
+/// closes the innermost thing that is open, and the bar is inside its conversation.
+pub fn rf_escape(s: Shell) -> bool {
+    s.reader.open && s.reader.find.open && !s.typing
+}
+
+/// Whether the service still owes the find an answer.
+fn rf_waiting(s: Shell) -> bool {
+    s.reader.find.needle != "" && s.reader.find.got != s.reader.find.want && s.reader.find.fault == ""
+}
+
+/// Whether the bar says why the service didn't answer: nothing was found here, and there is
+/// mail this page couldn't look in by itself (text not here, or more messages than it holds).
+fn rf_failing(s: Shell) -> bool {
+    s.reader.find.hits.len() == 0 && s.reader.find.fault != ""
+        && (s.reader.find.blind > 0 || s.reader.total > s.reader.messages.len())
+}
+
+/// The messages the service found the words in that this page doesn't hold (a conversation
+/// longer than the reader lists), as the bar names them; "" when there are none.
+fn rf_beyond(s: Shell) -> str {
+    let outside = s.reader.find.outside
+    if outside == 0 { return "" }
+    if outside == 1 { return "1 message not shown" }
+    "${fmt_count(outside)} messages not shown"
+}
+
+/// What the bar says after the field: nothing until something is typed; that it is still
+/// looking (never "No matches" before the service has answered); which match of how many;
+/// that there are none; or why the conversation couldn't be looked through. After a count it
+/// says what the count leaves out: matches in messages not shown, and the messages that
+/// couldn't be looked in because the service didn't answer.
+fn rf_words(s: Shell) -> str {
+    if s.reader.find.needle == "" { return "" }
+    let n = s.reader.find.hits.len()
+    let beyond = rf_beyond(s)
+    if n == 0 {
+        if rf_waiting(s) || s.reader.loading { return "Searching…" }
+        if rf_failing(s) { return s.reader.find.fault.clone() }
+        if beyond != "" { return "Only in ${beyond}" }
+        return "No matches"
+    }
+    let at = if s.reader.find.at < n { s.reader.find.at + 1 } else { n }
+    let out = std.text.with_capacity(96)
+    out.push(fmt_count(at))
+    out.push(" of ")
+    out.push(fmt_count(n))
+    if s.reader.find.more { out.push("+") }
+    if beyond != "" {
+        out.push(" · also in ")
+        out.push(beyond)
+    }
+    if s.reader.find.fault != "" && s.reader.find.blind > 0 {
+        let blind = s.reader.find.blind
+        out.push(if blind == 1 { " · 1 message not searched" } else { " · ${fmt_count(blind)} messages not searched" })
+    }
+    out
+}
+
+/// A key of the bar: the band's key at a row's size. One with nothing to do stands quiet and
+/// takes no press.
+fn rf_key(mut v: ui.slab.View<Act>, s: Shell, k: Look, key: str, glyph: str, pt: f32, name: str, on: bool, move msg: Act) {
+    if on {
+        let _ = pane_key_sized(mut v, s, k, key, glyph, pt, RF_KEY, name, move msg)
+        return
+    }
+    let box = v.aligned(key, .Fixed(RF_KEY), .Fixed(RF_KEY), 0.0, .Center)
+    v.decorative()
+    v.spacer("lead", .Fill, .Fixed(1.0))
+    symbol(mut v, "glyph", glyph, pt + 3.0, pt, k.faint)
+    v.spacer("trail", .Fill, .Fixed(1.0))
+    v.end(move box)
+}
+
+/// The bar: the glass, the field as part of the page, what the find says, the keys for the
+/// match before and the next, and the way to put it away; then a hairline over the messages.
+/// `fid_reader_find` names the field declared here.
+pub fn draw_reader_find(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+    let stepping = s.reader.find.hits.len() > 0
+    let y = (RF_FIELD_H - LH_CONTROL) / 2.0
+    let bar = v.aligned("find", .Fill, .Fixed(RF_BAR_H), 8.0, .Center)
+    v.pad(insets(END_X, 0.0, END_X - 8.0, 0.0))
+    symbol(mut v, "glass", "magnifyingglass", 16.0, 13.0, k.faint)
+    v.field_in("q", "Find in conversation", .Fill, .Fixed(RF_FIELD_H), font(PT_CONTROL, ui.FACE_REGULAR),
+        s.reader.find.query, on_find_here_edit)
+    v.style(ui.slab.Style {
+        fill_color: .Some(ui.Color.clear())
+        ink_color: .Some(if s.reader.find.query.value.len() == 0 { k.faint } else { k.text })
+        pad: insets(CMP_INSET, y, 0.0, y)
+    })
+    let words = rf_words(s)
+    if words.len() > 0 {
+        label(mut v, "count", words, font(PT_META, ui.FACE_REGULAR), if rf_failing(s) { k.bad } else { k.faint })
+    }
+    let keys = v.aligned("keys", .Hug, .Fill, 2.0, .Center)
+    rf_key(mut v, s, k, "prev", "chevron.up", 12.0, "Previous match", stepping, Act.FindHerePrev)
+    rf_key(mut v, s, k, "next", "chevron.down", 12.0, "Next match", stepping, Act.FindHereNext)
+    rf_key(mut v, s, k, "close", "xmark", 11.0, "Close find", true, Act.FindHereClose)
+    v.end(move keys)
+    v.end(move bar)
+    rule(mut v, "rf_hair", k.hair)
+}
+
+/// The node of the frame that shows the current mark in the message whose box is node `box`:
+/// the one node under it filled with the current mark's tint (`paper` gives every marked
+/// stretch a box of its own in its run's fill). `None` when no mark is laid for it.
+fn rf_current_node(w: ui.slab.Window<Act>, box: u64, dark: bool) -> Option<u64> {
+    let n = std.num.min<u64>(w.slab.v.decl.len(), w.slab.laid.target.len())
+    let end: u64 = if box < w.slab.v.decl.end.len() { w.slab.v.decl.end[box].to_u64() } else { box + 1 }
+    let stop = std.num.min<u64>(end, n)
+    if stop <= box + 1 { return .None }
+    let strong = ui.Color.from_rgb(paper.rgb_of(rf_tint(dark, true)), 1.0)
+    for i in (box + 1)..stop {
+        if w.slab.v.decl.style_of(i).fill_color is .Some(c) && c == strong { return .Some(i) }
+    }
+    .None
+}
+
+/// How far down a message's shown text a hit's words stand, 0 to 1: where the reader looks
+/// for a match no mark is laid over (no room for one, or text a mark can't be laid over).
+/// A match still waiting under "Show more" is at the message's end, where that key is.
+fn rf_depth(msg: Message, hit: RfHit) -> f32 {
+    let n = msg.doc.blocks.len()
+    if n == 0 { return 0.0 }
+    let lo = msg.doc.blocks[0].start
+    let hi = msg.doc.blocks[n - 1].end
+    if hi <= lo || hit.start <= lo { return 0.0 }
+    if hit.start >= hi { return 1.0 }
+    (hit.start - lo).to_f32() / (hi - lo).to_f32()
+}
+
+/// Brings the current hit into sight after `rf_sync` went to it, in the frame that has its
+/// message unfolded and its marks laid (shell.blood `prepare`). The frame on screen may
+/// predate both, so the model as it is now is laid out first and the match is read where
+/// that frame stands it in the conversation's length: the current mark when one is laid,
+/// else about where its words stand in the message, and for a message that only steps its
+/// first line. What already stands in comfortable sight keeps its place. True when a frame
+/// was laid out, so the window is drawn again.
+pub fn rf_reveal(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost } {
+    if !s.reader.find.reveal { return false }
+    s.reader.find.reveal = false
+    if !s.reader.open || !s.reader.find.open || s.draft.open { return false }
+    let n = s.reader.find.hits.len()
+    if n == 0 || s.reader.find.at >= n { return false }
+    let hit = s.reader.find.hits[s.reader.find.at]
+    if hit.message >= s.reader.messages.len() { return false }
+    let m = metrics(s)
+    w.invalidate()
+    let _ = w.step_host(s, mut sh)
+    let pane = rd_scroll_id(s, m)
+    let .Some(view) = w.slab.v.decl.find(pane) else { return true }
+    let .Some(all) = w.slab.v.decl.find(pane.child("across")) else { return true }
+    let .Some(box) = w.slab.v.decl.find(rd_message_id(s, m, hit.message)) else { return true }
+    let laid = w.slab.laid.target.len()
+    if view.to_u64() >= laid || all.to_u64() >= laid || box.to_u64() >= laid { return true }
+    // Layout's own rects: the pane, the conversation's whole length in it, the message.
+    let port = w.slab.laid.target[view.to_u64()]
+    let whole = w.slab.laid.target[all.to_u64()]
+    let at = w.slab.laid.target[box.to_u64()]
+    let most = ui.nonneg_f32(whole.h - port.h)
+    let now = w.eph.scroll_of(pane)
+    // From the conversation's top: the pane shows `now .. now + port.h` of it. A message that
+    // only steps is brought by its first line, unless that already stands in the upper half.
+    let y = at.y - whole.y
+    let lead: f32 = 12.0
+    let seen = y >= now && y <= now + port.h / 2.0
+    if !hit.whole {
+        y = if rf_current_node(w, box.to_u64(), s.prefs.dark) is .Some(i) { w.slab.laid.target[i].y - whole.y }
+            else { at.y - whole.y + at.h * rf_depth(s.reader.messages[hit.message], hit) }
+        lead = RF_AT
+        seen = y >= now + 16.0 && y <= now + port.h - 56.0
+    }
+    if seen { return true }
+    let want = std.num.min<f32>(most, ui.nonneg_f32(y - lead))
+    if w.eph.scroll_by(pane, want - now, most, w.now_ns) { w.scroll_moved = true }
+    true
+}

@@ -1,0 +1,649 @@
+/// Local mail enters through one typed path. A caller supplies the account and transaction;
+/// the message, its searchable text, contacts, files and mailbox slots move together.
+namespace post
+
+/// Decoded file, in the sender's part order.
+pub struct in_File {
+    name: str
+    mime: str
+    data: Vec<u8>
+}
+
+/// Both an import and the sample mailbox supply the same message to `in_store`.
+pub struct in_Mail {
+    account: str
+    id: str
+    thread: str
+    sender: str
+    address: str
+    recipients: str
+    cc: str
+    subject: str
+    date: i64
+    text: str
+    html: str
+    unread: bool
+    starred: bool
+    mailbox: str
+    files: Vec<in_File>
+}
+
+priv fn in_id(args: std.json.Value, name: str) -> str fails { Fault } {
+    let value: str = want_text(args, name)?
+    if value.len() == 0 || value.len() > 512 { fail invalid() }
+    for i in 0..value.len() {
+        if value.byte(i) < 32 { fail invalid() }
+    }
+    value
+}
+
+priv fn in_mailbox(args: std.json.Value) -> str fails { Fault } {
+    let .Some(role) = opt_text(args, "mailbox")? else { return "" }
+    if role.len() == 0 { return "" }
+    if role == "inbox" || role == "sent" || role == "drafts" || role == "trash" || role == "junk" || role == "archive" {
+        return role
+    }
+    fail invalid()
+}
+
+priv fn in_data(encoded: str) -> Vec<u8> fails { Fault } {
+    if encoded.len() % 4 != 0 { fail invalid() }
+    // Count padding before allocating: 64 MiB and 64 MiB + 1 have the same encoded length.
+    let padding: u64 = if encoded.ends_with("==") { 2 } else if encoded.ends_with("=") { 1 } else { 0 }
+    if encoded.len() / 4 * 3 > padding + 67108864 {
+        // A malformed file is Invalid even if long. Check the alphabet without materialising
+        // an oversized file, leaving padding and the final unused bits to the standard decoder.
+        let tail: u64 = encoded.len() - 4
+        for i in 0..tail {
+            let c: u8 = encoded.byte(i)
+            if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' { continue }
+            fail invalid()
+        }
+        let _ = b64_decode(encoded[tail..encoded.len()])?
+        fail over_limit("attachmentTooLarge")
+    }
+    b64_decode(encoded)?
+}
+
+priv fn in_files(v: std.json.Value) -> Vec<in_File> fails { Fault } {
+    let files: Vec<in_File> = []
+    if is_null(v) { return files }
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                let name: str = want_text(items.get(i), "name")?
+                let mime: str = want_text(items.get(i), "mime")?
+                let data: Vec<u8> = match field(items.get(i), "data") {
+                    .Str { value } => in_data(value)?,
+                    _ => fail invalid(),
+                }
+                files.push(in_File { name, mime, data })
+            }
+        },
+        _ => fail invalid(),
+    }
+    files
+}
+
+/// A text member that is "" when left out or null; any other type is Invalid.
+priv fn in_text(args: std.json.Value, name: str) -> str fails { Fault } {
+    opt_text(args, name)? ?? ""
+}
+
+/// Validate the entire envelope, including every decoded attachment, before touching accounts.
+/// A message is its account, id, conversation and date; every other member may be left out
+/// (no text, not unread, no files), but none may have the wrong type.
+priv fn in_parse(args: std.json.Value) -> in_Mail fails { Fault } {
+    let account: str = in_id(args, "account")?
+    let id: str = in_id(args, "id")?
+    let thread: str = in_id(args, "thread")?
+    let date: i64 = want_int(args, "date")?
+    if date < 0 { fail invalid() }
+    in_Mail {
+        account, id, thread, date,
+        cc: in_text(args, "cc")?,
+        starred: flag(args, "starred")?,
+        sender: in_text(args, "sender")?,
+        address: in_text(args, "address")?,
+        recipients: in_text(args, "to")?,
+        subject: in_text(args, "subject")?,
+        text: in_text(args, "text")?,
+        html: in_text(args, "html")?,
+        unread: flag(args, "unread")?,
+        mailbox: in_mailbox(args)?,
+        files: in_files(field(args, "attachments"))?,
+    }
+}
+
+/// The first byte after this tag. An attribute may contain '>' in either kind of quote.
+priv fn in_tag_end(html: str, start: u64) -> u64 {
+    let delimiter: u8 = 0
+    for i in start..html.len() {
+        let c: u8 = html.byte(i)
+        if delimiter != 0 {
+            if c == delimiter { delimiter = 0 }
+        } else if c == '"' || c == 39 {
+            delimiter = c
+        } else if c == '>' {
+            return i + 1
+        }
+    }
+    html.len()
+}
+
+/// Match the whole end tag: a string containing `</scripture>` inside a script is still hidden.
+priv fn in_block_end(folded: str, tag: str, start: u64) -> u64 {
+    let marker: str = "</${tag}"
+    let pos: u64 = start
+    while pos < folded.len() {
+        let close: u64 = folded.find_from(marker, pos) ?? folded.len()
+        if close == folded.len() { break }
+        pos = close + marker.len()
+        if pos == folded.len() { break }
+        let b: u8 = folded.byte(pos)
+        if b <= 32 || b == '>' || b == '/' { return in_tag_end(folded, pos) }
+    }
+    folded.len()
+}
+
+/// What a named entity stands for; "" for one this reader doesn't know.
+priv fn in_named(name: str) -> str {
+    if name == "amp" { "&" }
+    else if name == "lt" { "<" }
+    else if name == "gt" { ">" }
+    else if name == "quot" { "\"" }
+    else if name == "apos" { "'" }
+    else if name == "nbsp" { " " }
+    else if name == "mdash" { "—" }
+    else if name == "ndash" { "–" }
+    else if name == "hellip" { "…" }
+    else if name == "lsquo" { "‘" }
+    else if name == "rsquo" { "’" }
+    else if name == "ldquo" { "“" }
+    else if name == "rdquo" { "”" }
+    else if name == "bull" { "•" }
+    else if name == "middot" { "·" }
+    else if name == "copy" { "©" }
+    else if name == "reg" { "®" }
+    else if name == "trade" { "™" }
+    else if name == "euro" { "€" }
+    else if name == "pound" { "£" }
+    else if name == "deg" { "°" }
+    else if name == "eacute" { "é" }
+    else if name == "egrave" { "è" }
+    else if name == "agrave" { "à" }
+    else if name == "uuml" { "ü" }
+    else if name == "ouml" { "ö" }
+    else if name == "auml" { "ä" }
+    else if name == "ccedil" { "ç" }
+    else if name == "ntilde" { "ñ" }
+    else { "" }
+}
+
+/// The code point of a numeric reference, "#39" or "#x27"; None when it is not one.
+priv fn in_code(name: str) -> Option<u64> {
+    let hex: bool = name.len() > 1 && (name.byte(1) == 'x' || name.byte(1) == 'X')
+    let from: u64 = if hex { 2 } else { 1 }
+    if from >= name.len() { return .None }
+    let value: u64 = 0
+    for i in from..name.len() {
+        let b: u8 = name.byte(i)
+        if b >= '0' && b <= '9' {
+            value = value * (if hex { 16 } else { 10 }) + (b - '0').to_u64()
+        } else if hex && b >= 'a' && b <= 'f' {
+            value = value * 16 + (b - 'a').to_u64() + 10
+        } else if hex && b >= 'A' && b <= 'F' {
+            value = value * 16 + (b - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+    }
+    .Some(value)
+}
+
+/// Appends code point `c` as UTF-8: a line break stays one, other spacing and controls become a
+/// space, and what is no character at all becomes U+FFFD.
+priv fn in_scalar(c: u64, mut body: std.bytes.Bytes) {
+    if c == 10 {
+        body.push_byte('\n')
+    } else if c < 32 || c == 127 || c == 160 {
+        body.push_byte(' ')
+    } else if c < 128 {
+        body.push_byte(c.to_u8())
+    } else if c < 2048 {
+        body.push_byte((192 + (c >> 6)).to_u8())
+        body.push_byte((128 + (c & 63)).to_u8())
+    } else if (c >= 55296 && c <= 57343) || c > 1114111 {
+        body.push_str("�")
+    } else if c < 65536 {
+        body.push_byte((224 + (c >> 12)).to_u8())
+        body.push_byte((128 + ((c >> 6) & 63)).to_u8())
+        body.push_byte((128 + (c & 63)).to_u8())
+    } else {
+        body.push_byte((240 + (c >> 18)).to_u8())
+        body.push_byte((128 + ((c >> 12) & 63)).to_u8())
+        body.push_byte((128 + ((c >> 6) & 63)).to_u8())
+        body.push_byte((128 + (c & 63)).to_u8())
+    }
+}
+
+/// Decodes the character reference `tail` begins with ('&' … ';') into `body` and answers the
+/// bytes it took. An unknown or unfinished one is a plain '&'.
+priv fn in_entity(tail: str, mut body: std.bytes.Bytes) -> u64 {
+    let end: u64 = 0
+    let at: u64 = 1
+    while at < tail.len() && at <= 10 {
+        if tail.byte(at) == ';' {
+            end = at
+            break
+        }
+        at += 1
+    }
+    if end < 2 {
+        body.push_byte('&')
+        return 1
+    }
+    let name: str = tail[1..end].clone()
+    if name.byte(0) == '#' {
+        let .Some(code) = in_code(name) else {
+            body.push_byte('&')
+            return 1
+        }
+        in_scalar(code, mut body)
+        return end + 1
+    }
+    let text: str = in_named(name)
+    if text.len() == 0 {
+        body.push_byte('&')
+        return 1
+    }
+    body.push_str(text)
+    end + 1
+}
+
+priv fn in_break(tag: str) -> bool {
+    tag == "br" || tag == "/p" || tag == "/div" || tag == "/li" || tag == "/tr"
+        || tag == "/h1" || tag == "/h2" || tag == "/h3" || tag == "/h4" || tag == "/h5" || tag == "/h6"
+}
+
+/// Plain-text fallback for HTML-only mail. Read tag names case-insensitively but keep the
+/// original bytes of every visible run. An entity is decoded once, never reparsed as markup.
+priv fn in_plain(html: str) -> str {
+    let folded: str = lower(html)
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(html.len())
+    let i: u64 = 0
+    while i < html.len() {
+        let c: u8 = html.byte(i)
+        if c == '&' {
+            i += in_entity(html[i..html.len()], mut body)
+            continue
+        }
+        if c == '<' && i + 1 < html.len() {
+            if html[i..html.len()].starts_with("<!--") {
+                let end: u64 = html.find_from("-->", i + 4) ?? html.len()
+                if end == html.len() { break }
+                i = end + 3
+                continue
+            }
+            let first: u8 = folded.byte(i + 1)
+            if (first >= 'a' && first <= 'z') || first == '/' || first == '!' || first == '?' {
+                let j: u64 = i + 2
+                while j < folded.len() {
+                    let b: u8 = folded.byte(j)
+                    if b <= 32 || b == '/' || b == '>' { break }
+                    j += 1
+                }
+                let tag: str = folded[i + 1..j].clone()
+                i = in_tag_end(html, j)
+                if tag == "script" || tag == "style" {
+                    i = in_block_end(folded, tag, i)
+                } else if in_break(tag) {
+                    body.push_byte('\n')
+                }
+                continue
+            }
+        }
+        body.push_byte(c)
+        i += 1
+    }
+    let text: str = body.to_str() ?? ""
+    text.trim()
+}
+
+pub fn in_category(address: str, from_me: bool) -> (str, str) {
+    if from_me { return ("People", "you wrote in it") }
+    let end: u64 = address.find("@") ?? address.len()
+    let local: str = address[0..end].clone()
+    if local.contains("newsletter") || local.contains("digest") || local == "news" {
+        return ("Newsletters", "a newsletter sender")
+    }
+    if local.contains("receipt") || local.contains("billing") || local.contains("invoice") || local.contains("order") || local.contains("payment") {
+        return ("Receipts", "a billing sender")
+    }
+    if local.contains("shipping") || local.contains("delivery") || local.contains("tracking") || local.contains("shipment") {
+        return ("Deliveries", "a delivery sender")
+    }
+    if local.contains("no-reply") || local.contains("noreply") || local.contains("donotreply") || local.contains("do-not-reply")
+        || local.contains("notification") || local.contains("alert") || local.contains("mailer-daemon") || local.contains("status") {
+        return ("Notifications", "a no-reply sender")
+    }
+    if local.contains("promo") || local.contains("offer") || local.contains("deals") || local.contains("marketing") {
+        return ("Promotions", "a marketing sender")
+    }
+    if local.contains("sales") { return ("Sales", "a sales sender") }
+    if local.contains("social") || local.contains("community") { return ("Social", "a community sender") }
+    ("People", "no sign it was sent in bulk")
+}
+
+/// The oldest subject wins even when history comes in backwards. A reply by the account
+/// owner keeps the entire conversation in People, whichever message arrived first.
+priv fn in_thread(mut db: sqlite.Db, mail: in_Mail, address: str, from_me: bool) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !thread_exists(mut db, mail.account, mail.thread)? {
+        let (category, basis) = in_category(address, from_me)
+        exec(mut db, "INSERT INTO threads (account, id, subject, category, basis) VALUES (?1, ?2, ?3, ?4, ?5)",
+            [.Text(mail.account.clone()), .Text(mail.thread.clone()), .Text(mail.subject.trim()), .Text(category), .Text(basis)])?
+        return
+    }
+    if from_me {
+        exec(mut db, "UPDATE threads SET category = 'People', basis = 'you wrote in it' WHERE account = ?1 AND id = ?2",
+            [.Text(mail.account.clone()), .Text(mail.thread.clone())])?
+    }
+    exec(mut db, "UPDATE threads SET subject = ?3 WHERE account = ?1 AND id = ?2
+        AND NOT EXISTS (SELECT 1 FROM messages WHERE account = ?1 AND thread = ?2 AND date <= ?4)",
+        [.Text(mail.account.clone()), .Text(mail.thread.clone()), .Text(mail.subject.trim()), .Int(mail.date)])?
+}
+
+priv fn in_message(mut db: sqlite.Db, mail: in_Mail, address: str, from_me: bool, text: str) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let size: u64 = text.len() + mail.html.len()
+    for f in mail.files { size += f.data.len() }
+    let st = db.prepare("INSERT INTO messages (account, id, thread, sender, address, recipients, cc, subject, date,
+        preview, text, html, unread, starred, from_me, files, mid, size)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, '', ?17)")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, mail.account)?
+    st.bind_text(2, mail.id)?
+    st.bind_text(3, mail.thread)?
+    st.bind_text(4, mail.sender)?
+    st.bind_text(5, address)?
+    st.bind_text(6, mail.recipients)?
+    st.bind_text(7, mail.cc)?
+    st.bind_text(8, mail.subject)?
+    st.bind_int(9, mail.date)?
+    st.bind_text(10, clean_line(text, 300))?
+    st.bind_text(11, text)?
+    st.bind_text(12, mail.html)?
+    st.bind_bool(13, mail.unread)?
+    st.bind_bool(14, mail.starred)?
+    st.bind_bool(15, from_me)?
+    st.bind_u64(16, mail.files.len())?
+    st.bind_u64(17, size)?
+    let _ = st.step()?
+    get_int(mut db, "SELECT last_insert_rowid()", [])?
+}
+
+priv fn in_parts(mut db: sqlite.Db, rid: i64, files: Vec<in_File>) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let names: Vec<str> = []
+    for f in files {
+        let n: u64 = names.len() + 1
+        let name: str = f.name.trim()
+        if name.len() == 0 { name = "attachment-${n}" }
+        let mime: str = if f.mime.len() == 0 { "application/octet-stream" } else { f.mime.clone() }
+        let st = db.prepare("INSERT INTO attachments (rid, part, name, mime, size, data)
+            VALUES (?1, ?2, ?3, ?4, ?5, coalesce(?6, zeroblob(0)))")?
+        defer { let _ = try st.close() }
+        st.bind_int(1, rid)?
+        st.bind_text(2, "${n}")?
+        st.bind_text(3, name)?
+        st.bind_text(4, mime)?
+        st.bind_u64(5, f.data.len())?
+        st.bind_blob(6, f.data)?
+        let _ = st.step()?
+        names.push(name)
+    }
+    std.text.join(names, " ")
+}
+
+/// To and Cc are independent headers. An unmatched quote in one mustn't swallow the other.
+priv fn in_recipients(recipients: str, cc: str) -> Vec<Person> {
+    let people: Vec<Person> = people_of(recipients)
+    for p in people_of(cc) { people.push(Person { name: p.name.clone(), address: p.address.clone() }) }
+    people
+}
+
+priv fn in_contacts(mut db: sqlite.Db, mail: in_Mail, address: str, from_me: bool) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !from_me {
+        if address.len() > 0 {
+            exec(mut db, "INSERT INTO people (address, name, seen, last_seen_ms) VALUES (?1, ?2, 1, ?3)
+                ON CONFLICT (address) DO UPDATE SET seen = seen + 1,
+                name = CASE WHEN excluded.name <> '' THEN excluded.name ELSE people.name END,
+                last_seen_ms = max(people.last_seen_ms, excluded.last_seen_ms)",
+                [.Text(address.clone()), .Text(mail.sender.clone()), .Int(mail.date)])?
+        }
+        return
+    }
+    for p in in_recipients(mail.recipients, mail.cc) {
+        if p.address.len() == 0 { continue }
+        exec(mut db, "INSERT INTO people (address, name, written, last_written_ms) VALUES (?1, ?2, 1, ?3)
+            ON CONFLICT (address) DO UPDATE SET written = written + 1,
+            name = CASE WHEN people.name = '' THEN excluded.name ELSE people.name END,
+            last_written_ms = max(people.last_written_ms, excluded.last_written_ms)",
+            [.Text(p.address.clone()), .Text(p.name.clone()), .Int(mail.date)])?
+    }
+}
+
+/// A repeat is a no-op even if its thread, attachments or flags have changed. The caller
+/// owns the revision: a batch of new messages advances it just once.
+pub fn in_store(mut db: sqlite.Db, mail: in_Mail, now_ms: u64, arrival: bool) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let prior: Option<i64> = message_rid(mut db, mail.account, mail.id)?
+    if !(prior is .None) { return false }
+    let own: str = account_address(mut db, mail.account)?
+    let address: str = lower(mail.address)
+    // Mail filed in Sent or Drafts is the person's own, whatever address it names (an alias);
+    // an account that has no address yet learns it from the first such message.
+    let filed_own: bool = mail.mailbox == "sent" || mail.mailbox == "drafts"
+    if filed_own && own.len() == 0 && address.len() > 0 {
+        exec(mut db, "UPDATE accounts SET address = ?2, owner = CASE WHEN owner = '' THEN ?3 ELSE owner END WHERE id = ?1",
+            [.Text(mail.account.clone()), .Text(address.clone()), .Text(mail.sender.clone())])?
+        own = address.clone()
+    }
+    let from_me: bool = filed_own || (address.len() > 0 && (address == own || sender_allowed(mut db, mail.account, address)?))
+    let text: str = if mail.text.len() == 0 && mail.html.len() > 0 { in_plain(mail.html) } else { mail.text.clone() }
+    in_thread(mut db, mail, address, from_me)?
+    let rid: i64 = in_message(mut db, mail, address, from_me, text)?
+    let role: str = if mail.mailbox.len() > 0 { mail.mailbox.clone() } else if from_me { "sent" } else { "inbox" }
+    if role != "archive" {
+        exec(mut db, "INSERT INTO placements (rid, mailbox) VALUES (?1, ?2)", [.Int(rid), .Text(mailbox_id(mail.account, role))])?
+    }
+    let names: str = in_parts(mut db, rid, mail.files)?
+    exec(mut db, "INSERT INTO search (rowid, subject, sender, recipients, body, files) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        [.Int(rid), .Text(mail.subject.clone()), .Text("${mail.sender} ${address}"), .Text("${mail.recipients} ${mail.cc}"), .Text(text), .Text(names)])?
+    in_contacts(mut db, mail, address, from_me)?
+    if arrival && mail.unread && !from_me && role == "inbox" {
+        exec(mut db, "INSERT INTO arrivals (rid, arrived_ms) VALUES (?1, ?2)", [.Int(rid), .UInt(now_ms)])?
+    }
+    if arrival && !from_me {
+        let _ = activity_note_arrival(mut db, mail.account, mail.id, mail.thread, now_ms)?
+    }
+    sender_arrived(mut db, mail.account, mail.thread)?
+    refresh_thread(mut db, mail.account, mail.thread)?
+    true
+}
+
+/// Import one local message. The account's address doubles as its id when one is supplied.
+pub fn in_append(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let mail: in_Mail = in_parse(args)?
+    // A provider account's mail comes from its provider (`sync_apply`), never from an import.
+    if !(remote_kind(mut db, mail.account)? is .None) { fail invalid() }
+    let address: str = if mail.account.contains("@") { mail.account.clone() } else { "" }
+    let _ = ensure_account(mut db, mail.account, mail.account, "local", "", address, now_ms)?
+    if in_store(mut db, mail, now_ms, true)? {
+        let before: u64 = revision(mut db)?
+        org_arrived(mut db, mail.account, mail.id, now_ms)?
+        let _ = org_settle(mut db, before, true)?
+    }
+    out.text("Configured")
+}
+
+/// Advance past every arrival. Show only unread messages that are still in the inbox
+/// or watched, and never expose spam or trash, even with a retained inbox placement.
+/// Ask for one extra qualifying row to distinguish an exactly full last page.
+pub fn in_new_mail(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let after: i64 = want_int(args, "after")?
+    let limit: u64 = std.num.max<i64>(1, std.num.min<i64>(want_int(args, "limit")?, 500)).to_u64()
+    let last: i64 = get_int(mut db, "SELECT max(seq) FROM arrivals", [])?
+    let st = db.prepare("SELECT a.seq, m.account, m.thread, m.id, m.sender, m.address,
+        m.subject, m.preview, a.arrived_ms, m.date, t.category, w.thread IS NOT NULL
+        FROM arrivals a JOIN messages m ON m.rid = a.rid
+        JOIN threads t ON t.account = m.account AND t.id = m.thread
+        LEFT JOIN watched w ON w.account = m.account AND w.thread = m.thread
+        WHERE a.seq > ?1 AND m.unread = 1 AND (w.thread IS NOT NULL OR EXISTS (
+            SELECT 1 FROM placements p JOIN mailboxes b ON b.id = p.mailbox
+            WHERE p.rid = m.rid AND b.role = 'inbox'))
+          AND NOT EXISTS (SELECT 1 FROM placements p JOIN mailboxes b ON b.id = p.mailbox
+            WHERE p.rid = m.rid AND b.role IN ('junk','trash'))
+        ORDER BY a.seq LIMIT ?2")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Int(after), .UInt(limit + 1)])?
+    let count: u64 = 0
+    let cursor: i64 = 0
+    let more: bool = false
+    out.obj()
+    out.key("Arrivals")
+    out.obj()
+    out.key("items")
+    out.list()
+    while st.step()? {
+        if count == limit {
+            more = true
+            break
+        }
+        cursor = st.int(0)?
+        let sender: str = st.text(4)?
+        let address: str = st.text(5)?
+        out.obj()
+        out.field_int("seq", cursor)
+        out.key("key")
+        out.key_value(st.text(1)?, st.text(2)?)
+        out.field_text("message", st.text(3)?)
+        if sender.len() > 0 { out.field_text("from", sender) } else { out.field_text("from", address) }
+        if address.len() > 0 { out.field_text("address", address) } else { out.field_null("address") }
+        out.field_text("subject", st.text(6)?)
+        out.field_text("preview", st.text(7)?)
+        out.field_int("arrived_ms", st.int(8)?)
+        out.field_int("date_ms", st.int(9)?)
+        out.field_text("category", st.text(10)?)
+        if st.int(11)? != 0 { out.field_bool("watched", true) }
+        out.end_obj()
+        count += 1
+    }
+    out.end_list()
+    out.field_int("last", last)
+    if more { out.field_int("next_after", cursor) }
+    out.end_obj()
+    out.end_obj()
+}
+
+/// Count a message only once even when the recipient also appears on Cc. Match the parsed
+/// address, so writing to cleo doesn't also count as writing to leo.
+priv fn in_recent(mut db: sqlite.Db, wanted: Vec<str>, now_ms: u64) -> Map<str, i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let counts: Map<str, i64> = Map.new()
+    if wanted.len() == 0 { return counts }
+    let since: i64 = now_ms.to_i64() - 7776000000
+    let st = db.prepare("SELECT recipients, cc FROM messages WHERE from_me = 1 AND date BETWEEN ?1 AND ?2")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Int(since), .UInt(now_ms)])?
+    while st.step()? {
+        let recipients: str = st.text(0)?
+        let cc: str = st.text(1)?
+        let counted: Vec<str> = []
+        for p in in_recipients(recipients, cc) {
+            if !wanted.contains(p.address) || counted.contains(p.address) { continue }
+            let n: i64 = counts.lookup(p.address) ?? 0
+            counts.insert(p.address.clone(), n + 1)
+            counted.push(p.address.clone())
+        }
+    }
+    counts
+}
+
+priv struct in_Hit {
+    name: str
+    address: str
+    written: bool
+    seen: i64
+}
+
+/// Completion is shared by the account owner's mailboxes; only a known account may ask.
+pub fn in_people(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account: Option<str> = opt_text(args, "account")?
+    if account is .Some(id) {
+        if !account_exists(mut db, id)? { fail invalid() }
+    }
+    let query: str = lower(want_text(args, "query")?)
+    let limit: u64 = std.num.max<i64>(1, std.num.min<i64>(want_int(args, "limit")?, 50)).to_u64()
+    let hits: Vec<in_Hit> = []
+    let wanted: Vec<str> = []
+    {
+        let st = db.prepare("SELECT name, address, written, max(last_seen_ms, last_written_ms) AS activity
+            FROM people WHERE instr(lower(name), ?1) > 0 OR instr(address, ?1) > 0
+            ORDER BY written DESC, activity DESC, address LIMIT ?2")?
+        defer { let _ = try st.close() }
+        bind(mut st, [.Text(query), .UInt(limit)])?
+        while st.step()? {
+            let address: str = st.text(1)?
+            let written: bool = st.int(2)? > 0
+            if written { wanted.push(address.clone()) }
+            hits.push(in_Hit { name: st.text(0)?, address, written, seen: st.int(3)? })
+        }
+    }
+    let counts: Map<str, i64> = in_recent(mut db, wanted, now_ms)?
+    out.obj()
+    out.key("People")
+    out.list()
+    for hit in hits {
+        out.obj()
+        out.field_text("name", hit.name)
+        out.field_text("address", hit.address)
+        out.field_bool("written_to", hit.written)
+        out.field_int("last_seen_ms", hit.seen)
+        out.field_int("written_recently", counts.lookup(hit.address) ?? 0)
+        out.end_obj()
+    }
+    out.end_list()
+    out.end_obj()
+}
+
+/// `Command::RenameAccount`: the name the person gives an account. Invalid when it is empty,
+/// padded, longer than 256 bytes, holds a control byte, or is another account's name or id.
+pub fn in_rename_account(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account: str = want_text(args, "account")?
+    let name: str = want_text(args, "name")?
+    if !account_exists(mut db, account)? { fail invalid() }
+    if name.len() == 0 || name.len() > 256 || name.trim() != name { fail invalid() }
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        if b < 32 || b == 127 { fail invalid() }
+    }
+    if has_row(mut db, "SELECT 1 FROM accounts WHERE id <> ?1 AND (name = ?2 COLLATE NOCASE OR id = ?2 COLLATE NOCASE)", [.Text(account.clone()), .Text(name.clone())])? { fail invalid() }
+    exec(mut db, "UPDATE accounts SET name = ?2 WHERE id = ?1", [.Text(account.clone()), .Text(name.clone())])?
+    let _ = bump(mut db)?
+    out.text("Configured")
+}
+
+/// `Command::Remove`: the account goes, with everything that is its own: its mailboxes, mail,
+/// files, search rows, drafts and outbox. What its actions kept for undo goes too (a later
+/// message may take a removed one's row, and an undo must never reach it); an op left with
+/// nothing is forgotten. What was learned about the people in its mail stays.
+pub fn in_remove(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account: str = as_text(args)?
+    if !account_exists(mut db, account)? { fail invalid() }
+    exec(mut db, "DELETE FROM search WHERE rowid IN (SELECT rid FROM messages WHERE account = ?1)", [.Text(account.clone())])?
+    exec(mut db, "DELETE FROM op_items WHERE account = ?1", [.Text(account.clone())])?
+    exec(mut db, "DELETE FROM op_label_members WHERE EXISTS (SELECT 1 FROM op_labels l WHERE l.op = op_label_members.op AND l.mailbox = op_label_members.mailbox AND l.account = ?1)", [.Text(account.clone())])?
+    exec(mut db, "DELETE FROM op_labels WHERE account = ?1", [.Text(account.clone())])?
+    exec(mut db, "DELETE FROM ops WHERE NOT EXISTS (SELECT 1 FROM op_items i WHERE i.op = ops.id) AND NOT EXISTS (SELECT 1 FROM op_labels l WHERE l.op = ops.id)", [])?
+    exec(mut db, "DELETE FROM temp.mail_recent WHERE account=?1", [.Text(account.clone())])?
+    exec(mut db, "DELETE FROM accounts WHERE id = ?1", [.Text(account.clone())])?
+    let _ = bump(mut db)?
+    out.text("Removed")
+}

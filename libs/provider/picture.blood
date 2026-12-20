@@ -1,0 +1,316 @@
+/// The remote pictures a message may have this app fetch: which address is allowed, where a
+/// redirect from one may lead, and whether the bytes that came back are a raster picture.
+///
+/// A message is hostile input, so an address is allowed only as HTTPS on port 443 (written
+/// "https://" or "//") to a whole DNS host name (`wire_host`) that has no local suffix. An
+/// address with credentials, another port, an IP literal, a backslash, white space, a control
+/// or an invisible mark is refused. So is an open-pixel tracker (`letter.tracking_picture`),
+/// judged both as the address is written and as it is asked for on the wire. A redirect is put
+/// to the same rule from the start. Only the first bytes of a PNG, a JPEG, a GIF or a WebP pass
+/// `picture_raster`: never SVG. Every function here is pure. Whether a name's addresses are
+/// public is the transport's to check (`NativeMail.open_picture`).
+namespace provider
+
+/// The most one picture may be: 5 MiB.
+pub const PICTURE_MAX_BYTES: u64 = 5242880
+
+/// Most bytes of a trimmed picture address this package considers.
+const PICTUREC_URL_MAX: u64 = 2048
+
+/// Local and private DNS suffixes a message must never make this app dial.
+const PICTUREC_LOCAL: [str; 7] = [
+    "localhost",
+    "local",
+    "internal",
+    "lan",
+    "home.arpa",
+    "intranet",
+    "corp",
+]
+
+/// A remote picture address that passed the syntax, host and tracker rules, split into the host
+/// the transport dials and the HTTP/1.1 request target sent on it.
+@derive(Eq, Show, Clone)
+pub struct PictureTarget {
+    /// The DNS name exactly as `wire_host` returns it: ASCII, lower case.
+    host: str
+    /// The request target: begins with "/", only bytes 0x21..0x7E, query included, never a
+    /// fragment.
+    target: str
+}
+
+/// Whether `text` holds no ASCII control or space, backslash, C1 control, non-breaking or Unicode
+/// space, invisible character or bidirectional mark.
+fn picturec_clean(text: str) -> bool {
+    let n: u64 = text.len()
+    let at: u64 = 0
+    while at < n {
+        let d: std.text.Decoded = std.text.decode_char(text, at)
+        if d.len == 0 { return false }
+        at += d.len
+        let c: u32 = d.c
+        if c <= 0x20 || c == 0x5c || (c >= 0x7f && c <= 0xa0) { return false }
+        if c == 0x061c || c == 0x1680 || c == 0x3000 || c == 0xfeff { return false }
+        if (c >= 0x2000 && c <= 0x200f) || (c >= 0x2028 && c <= 0x202f) { return false }
+        if c >= 0x205f && c <= 0x2069 { return false }
+    }
+    true
+}
+
+/// The index of the first "/", "?" or "#" in `text[from..to]`, or `to` when none occurs.
+fn picturec_stop(text: [u8], from: u64, to: u64) -> u64 {
+    let end: u64 = if to > text.len() { text.len() } else { to }
+    if from >= end { return end }
+    for i in from..end {
+        let c: u8 = text[i]
+        if c == '/' || c == '?' || c == '#' { return i }
+    }
+    end
+}
+
+/// The DNS host name in `text[from..to]`, after dropping one ":443" port suffix if present.
+/// Refuses credentials, other ports, IP literals, single labels and local suffixes.
+fn picturec_host(text: [u8], from: u64, to: u64) -> Option<str> {
+    if from >= to || to > text.len() { return .None }
+    let end: u64 = if to - from >= 4 && std.bytes.eq(text[to - 4..to], ":443") {
+        to - 4
+    } else {
+        to
+    }
+    if from >= end { return .None }
+    let host: str = wire_host(scan_text(text, from, end))?
+    for suffix in PICTUREC_LOCAL {
+        if http.host_matches_suffix(host, suffix) { return .None }
+    }
+    .Some(host)
+}
+
+/// How many dots `text[from..to]` spells when it holds only "." or "%2e" / "%2E" (1 or 2), else 0.
+fn picturec_dots(text: [u8], from: u64, to: u64) -> u64 {
+    if from >= to || to > text.len() { return 0 }
+    let count: u64 = 0
+    let at: u64 = from
+    while at < to {
+        let c: u8 = text[at]
+        if c == '.' {
+            count += 1
+            at += 1
+        } else if c == '%' && to - at >= 3 {
+            let two: u8 = text[at + 1]
+            let e: u8 = text[at + 2]
+            if two != '2' || (e != 'e' && e != 'E') { return 0 }
+            count += 1
+            at += 3
+        } else {
+            return 0
+        }
+        if count > 2 { return 0 }
+    }
+    count
+}
+
+/// Append `text[from..to]` to `out`, percent-escaping non-ASCII bytes and the WHATWG path-segment
+/// or special-query set in upper-case hexadecimal.
+fn picturec_escape(mut out: Vec<u8>, text: [u8], from: u64, to: u64, query: bool) {
+    let end: u64 = if to > text.len() { text.len() } else { to }
+    if from >= end { return }
+    for i in from..end {
+        let c: u8 = text[i]
+        let common: bool = c <= 0x20 || c >= 0x7f || c == '"' || c == '<' || c == '>'
+        let extra: bool = if query {
+            c == '\''
+        } else {
+            c == '`' || c == '{' || c == '}'
+        }
+        if common || extra {
+            out.push('%')
+            out.push(std.enc.hex_digit_upper(c.to_u64() >> 4))
+            out.push(std.enc.hex_digit_upper(c.to_u64() & 15))
+        } else {
+            out.push(c)
+        }
+    }
+}
+
+/// Write the WHATWG-normalised wire path of `text[from..to]` into `out`: dot segments ("." and
+/// "..", raw or "%2e" / "%2E") resolved, remaining segments percent-escaped, "/" when empty.
+fn picturec_path(mut out: Vec<u8>, text: [u8], from: u64, to: u64) {
+    let end: u64 = if to > text.len() { text.len() } else { to }
+    if from < end {
+        let at: u64 = if text[from] == '/' { from + 1 } else { from }
+        loop {
+            let slash: u64 = std.bytes.find_byte(text, at, end, '/')
+            let last: bool = slash == end
+            let dots: u64 = picturec_dots(text, at, slash)
+            if dots == 1 {
+                if last { out.push('/') }
+            } else if dots == 2 {
+                let cut: u64 = out.len()
+                while cut > 0 {
+                    cut -= 1
+                    if out[cut] == '/' {
+                        out.truncate(cut)
+                        break
+                    }
+                }
+                if last { out.push('/') }
+            } else {
+                out.push('/')
+                picturec_escape(mut out, text, at, slash, false)
+            }
+            if last { break }
+            at = slash + 1
+        }
+    }
+    if out.len() == 0 { out.push('/') }
+}
+
+/// The value 0..15 of an ASCII hexadecimal digit, or `.None`.
+fn picturec_hex(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+/// The RFC 3986 unreserved byte named by two hexadecimal digits, or `.None`.
+fn picturec_unreserved(hi: u8, lo: u8) -> Option<u8> {
+    let high: u8 = picturec_hex(hi)?
+    let low: u8 = picturec_hex(lo)?
+    let c: u8 = high * 16 + low
+    let plain: bool = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+        c == '-' || c == '.' || c == '_' || c == '~'
+    if plain { .Some(c) } else { .None }
+}
+
+/// The address `letter.tracking_picture` judges after normalisation: `https://` + `host` + `path`
+/// with every percent-escaped unreserved character decoded (RFC 3986 §6.2.2.2) and no query.
+fn picturec_key(host: str, path: [u8]) -> str {
+    let n: u64 = path.len()
+    let out: Vec<u8> = Vec.with_capacity(8 + host.len() + n)
+    out.push_bytes(b"https://")
+    out.push_bytes(host)
+    let at: u64 = 0
+    while at < n {
+        if path[at] == '%' && n - at >= 3 {
+            if picturec_unreserved(path[at + 1], path[at + 2]) is .Some(c) {
+                out.push(c)
+                at += 3
+                continue
+            }
+        }
+        out.push(path[at])
+        at += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Whether `url` is a remote picture address a message may make this app fetch.
+pub fn picture_allowed(url: str) -> bool {
+    picture_admit(url) is .Some(_)
+}
+
+/// The host to dial and the HTTP/1.1 request target for `url`. `.None` when the address is
+/// empty or over 2048 bytes once trimmed, is not HTTPS on port 443, holds a control, a space, a
+/// backslash or an invisible mark, names anything but a whole DNS host name or names a local
+/// one, or is an open-pixel tracker.
+pub fn picture_admit(url: str) -> Option<PictureTarget> {
+    let text: str = url.trim()
+    let n: u64 = text.len()
+    if n == 0 || n > PICTUREC_URL_MAX { return .None }
+    if !picturec_clean(text) { return .None }
+    let start: u64 = if scan_is(text, 0, 8, "https://") {
+        8
+    } else if text.starts_with("//") {
+        2
+    } else {
+        return .None
+    }
+    let auth_end: u64 = picturec_stop(text, start, n)
+    let host: str = picturec_host(text, start, auth_end)?
+    let hash: u64 = std.bytes.find_byte(text, auth_end, n, '#')
+    let q: u64 = std.bytes.find_byte(text, auth_end, hash, '?')
+    let out: Vec<u8> = Vec.with_capacity(hash - auth_end + 1)
+    picturec_path(mut out, text, auth_end, q)
+    let tracked_raw: bool = if start == 8 {
+        letter.tracking_picture(text) ?? true
+    } else {
+        letter.tracking_picture("https:$text") ?? true
+    }
+    if tracked_raw { return .None }
+    if letter.tracking_picture(picturec_key(host, out)) ?? true { return .None }
+    picturec_escape(mut out, text, q, hash, true)
+    .Some(PictureTarget { host, target: std.text.from_utf8_lossy(out) })
+}
+
+/// Whether `raw` (already trimmed) or its normalised `at` matches any `letter.picture_key`
+/// refusal key in `denied`.
+pub fn picture_denied(raw: str, at: PictureTarget, denied: Vec<str>) -> bool {
+    if denied.len() == 0 { return false }
+    let wire_key: str = letter.picture_key("https://${at.host}${at.target}")
+    if wire_key.len() > 0 && denied.contains(wire_key) { return true }
+    let raw_key: str = letter.picture_key(raw)
+    raw_key.len() > 0 && raw_key != wire_key && denied.contains(raw_key)
+}
+
+/// As `picture_admit`, also refusing an address whose `letter.picture_key` (as written or as sent
+/// on the wire) appears in `denied`.
+pub fn picture_admit_for(url: str, denied: Vec<str>) -> Option<PictureTarget> {
+    let raw: str = url.trim()
+    let at: PictureTarget = picture_admit(raw)?
+    if picture_denied(raw, at, denied) { return .None }
+    .Some(at)
+}
+
+/// The trimmed URL that a redirect `location` from `from` names, before policy checks.
+fn picturec_resolve(from: PictureTarget, location: str) -> Option<str> {
+    let loc: str = location.trim()
+    let n: u64 = loc.len()
+    if n == 0 || n > PICTUREC_URL_MAX || !from.target.starts_with("/") { return .None }
+    let stop: u64 = picturec_stop(loc, 0, n)
+    if loc.starts_with("//") || std.bytes.find_byte(loc, 0, stop, ':') < stop {
+        return .Some(loc)
+    }
+    if loc.starts_with("#") { return .None }
+    if from.host.len() == 0 || picturec_stop(from.host, 0, from.host.len()) < from.host.len() {
+        return .None
+    }
+    if loc.starts_with("/") {
+        return .Some("https://${from.host}${loc}")
+    }
+    let q: u64 = std.text.find_byte_in(from.target, 0, from.target.len(), '?')
+    if loc.starts_with("?") {
+        let base_path: str = scan_text(from.target, 0, q)
+        return .Some("https://${from.host}${base_path}${loc}")
+    }
+    let slash: u64 = q
+    while slash > 0 && from.target.byte(slash - 1) != '/' {
+        slash -= 1
+    }
+    let dir: str = scan_text(from.target, 0, slash)
+    .Some("https://${from.host}${dir}${loc}")
+}
+
+/// Where a redirect `location` from `from` leads, put through every check of `picture_admit`
+/// again. Refuses empty or fragment-only locations, non-HTTPS schemes and invalid base targets.
+pub fn picture_follow(from: PictureTarget, location: str) -> Option<PictureTarget> {
+    picture_admit(picturec_resolve(from, location)?)
+}
+
+/// As `picture_follow`, also refusing a redirect whose resolved URL (as written or as sent on the
+/// wire) matches any `letter.picture_key` in `denied`.
+pub fn picture_follow_for(from: PictureTarget, location: str, denied: Vec<str>) -> Option<PictureTarget> {
+    picture_admit_for(picturec_resolve(from, location)?, denied)
+}
+
+/// Whether `bytes` begin with the signature of a PNG, JPEG, GIF (87a or 89a) or WebP picture.
+/// Refuses SVG, XML, BMP, ICO, AVIF and anything shorter than the signature.
+pub fn picture_raster(bytes: [u8]) -> bool {
+    let n: u64 = bytes.len()
+    if n >= 8 && std.bytes.eq(bytes[0..8], b"\x89PNG\r\n\x1A\n") { return true }
+    if n >= 3 && std.bytes.eq(bytes[0..3], b"\xFF\xD8\xFF") { return true }
+    if n >= 6 && (std.bytes.eq(bytes[0..6], b"GIF87a") || std.bytes.eq(bytes[0..6], b"GIF89a")) {
+        return true
+    }
+    n >= 12 && std.bytes.eq(bytes[0..4], b"RIFF") && std.bytes.eq(bytes[8..12], b"WEBP")
+}

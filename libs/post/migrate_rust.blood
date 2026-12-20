@@ -1,0 +1,1631 @@
+/// Non-destructive migration from a Rust/Rune Crypt profile (`inbox.sqlite`) into a fresh Blood
+/// Crypt mail store (`mail.sqlite3`).
+///
+/// Safety guarantees:
+/// - Opens `src_dir/inbox.sqlite` strictly read-only via `sqlite.Db.open_readonly`.
+/// - Never creates, modifies, or deletes any file in `src_dir` (including WAL/SHM, blobs,
+///   attachments, prefs.json, keys.json, servers.json, or service.json).
+/// - Refuses to overwrite an existing `dst_db_path`.
+/// - Writes exclusively into `dst_db_path + ".migrating"`, verifies `PRAGMA integrity_check` and
+///   FTS integrity, checkpoints and exits WAL mode, closes the handle, and atomically renames
+///   into `dst_db_path`. On failure, cleans up `.migrating` (and its WAL/SHM) and returns an error.
+namespace post
+
+/// Summary of a profile migration (matches CONTRACT.md section 2).
+pub struct MigrateReport {
+    ok: bool = false
+    from_kind: str = ""
+    accounts: u64 = 0
+    mailboxes: u64 = 0
+    threads: u64 = 0
+    messages: u64 = 0
+    attachments: u64 = 0
+    drafts: u64 = 0
+    warnings: Vec<str> = []
+    error: str = ""
+}
+
+/// Serializes `r` as a single JSON object (never contains secrets or credentials).
+pub fn migrate_report_json(r: MigrateReport) -> str {
+    let o: Out = Out.new()
+    o.obj()
+    o.field_bool("ok", r.ok)
+    o.field_text("from_kind", r.from_kind)
+    o.field_uint("accounts", r.accounts)
+    o.field_uint("mailboxes", r.mailboxes)
+    o.field_uint("threads", r.threads)
+    o.field_uint("messages", r.messages)
+    o.field_uint("attachments", r.attachments)
+    o.field_uint("drafts", r.drafts)
+    o.key("warnings")
+    o.list()
+    for w in r.warnings { o.text(w) }
+    o.end_list()
+    o.field_text("error", r.error)
+    o.end_obj()
+    o.finish()
+}
+
+priv const MIG_FILE_LIMIT: u64 = 67_108_864
+
+priv fn mig_now_ms() -> u64 needs { std.sys.Time } {
+    let ns: i64 = std.sys.Time.now().ns
+    if ns < 0 { 0u64 } else { (ns / 1_000_000).to_u64() }
+}
+
+priv fn mig_remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// Streams a single regular non-symlink file from `src` to `dst` in 64 KiB chunks.
+/// Never writes to `src` or its parent directory.
+priv fn mig_copy_regular(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    mig_remove_quiet(dst)
+    try {
+        let st: std.sys.Stat = std.sys.Fs.lstat(src)?
+        if !(st.kind is .File) { return false }
+        let in_fd = std.sys.Fs.open(src, .Read)?
+        defer std.sys.Fs.close_quiet(move in_fd)
+        let out_fd = std.sys.Fs.open(dst, .CreateNew)?
+        errdefer { let _ = try std.sys.Fs.remove(dst) }
+        {
+            errdefer std.sys.Fs.close_quiet(move out_fd)
+            let buf = std.bytes.Bytes.with_capacity(65536)
+            while std.sys.Fs.read_some(in_fd, mut buf)? > 0 {
+                let view = buf.view_of()
+                std.sys.Fs.write_all(out_fd, view)?
+                buf.clear()
+            }
+        }
+        std.sys.Fs.close(move out_fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            mig_remove_quiet(dst)
+            false
+        }
+    }
+}
+
+/// Copies `src_db` and any sibling `-wal` / `-shm` files into `snap` strictly read-only so
+/// SQLite can open WAL-mode databases (and replay any uncheckpointed WAL) without ever opening
+/// the user's original Rust database writable or creating a `-shm` file in the source folder.
+priv fn mig_snapshot_source(src_db: str, snap: str) -> bool needs { std.sys.Fs } {
+    mig_remove_db_files(snap)
+    if !mig_copy_regular(src_db, snap) { return false }
+    let wal: str = "${src_db}-wal"
+    if std.sys.Fs.exists(wal) ?? false {
+        if !mig_copy_regular(wal, "${snap}-wal") { mig_remove_db_files(snap); return false }
+    }
+    let shm: str = "${src_db}-shm"
+    if std.sys.Fs.exists(shm) ?? false {
+        if !mig_copy_regular(shm, "${snap}-shm") { mig_remove_db_files(snap); return false }
+    }
+    let jrn: str = "${src_db}-journal"
+    if std.sys.Fs.exists(jrn) ?? false {
+        if !mig_copy_regular(jrn, "${snap}-journal") { mig_remove_db_files(snap); return false }
+    }
+    true
+}
+
+priv fn mig_remove_db_files(base: str) needs { std.sys.Fs } {
+    mig_remove_quiet("${base}-wal")
+    mig_remove_quiet("${base}-shm")
+    mig_remove_quiet("${base}-journal")
+    mig_remove_quiet(base)
+}
+
+priv fn mig_read_file_bounded(path: str, limit: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        if !(st.kind is .File) || st.len > limit { return .None }
+        let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+        while std.sys.Fs.read_some(fd, mut bytes)? > 0 {
+            if bytes.len() > limit { return .None }
+        }
+        .Some(move bytes)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn mig_bytes_to_vec(bytes: std.bytes.Bytes) -> Vec<u8> {
+    let n: u64 = bytes.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let view: [u8] = bytes.view_of()
+    for i in 0..n { out.push(view[i]) }
+    out
+}
+
+priv fn mig_format_person(name: str, address: str) -> str {
+    let n: str = name.trim()
+    let a: str = lower(address.trim())
+    if n.len() == 0 { return a }
+    if a.len() == 0 { return n }
+    let needs_quote: bool = n.contains(",") || n.contains(";") || n.contains("\"") || n.contains("<") || n.contains(">")
+    if !needs_quote { return "${n} <${a}>" }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n.len() + a.len() + 6)
+    buf.push_byte('"')
+    for i in 0..n.len() {
+        let b: u8 = n.byte(i)
+        if b == '"' || b == '\\' { buf.push_byte('\\') }
+        buf.push_byte(b)
+    }
+    buf.push_str("\" <")
+    buf.push_str(a)
+    buf.push_byte('>')
+    std.text.from_utf8_lossy(buf)
+}
+
+priv fn mig_parse_refs(raw: str) -> str {
+    let s: str = raw.trim()
+    if s.len() == 0 { return "[]" }
+    let items: Vec<str> = []
+    if s.starts_with("[") {
+        let v: std.json.Value = std.json.decode_value_bytes(s, 8) ?? std.json.Value.Null
+        for i in 0..list_len(v) {
+            if list_at(v, i) is .Str { value } {
+                let id: str = mig_bare_mid(value)
+                if id.len() > 0 && !items.contains(id) { items.push(id) }
+            }
+        }
+        return texts_json(items)
+    }
+    let from: u64 = 0
+    let n: u64 = s.len()
+    let i: u64 = 0
+    while i <= n {
+        let end: bool = i == n
+        let sep: bool = if end { true } else {
+            let b: u8 = s.byte(i)
+            b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == ','
+        }
+        if sep {
+            if i > from {
+                let id: str = mig_bare_mid(s[from..i])
+                if id.len() > 0 && !items.contains(id) { items.push(id) }
+            }
+            from = i + 1
+        }
+        i += 1
+    }
+    texts_json(items)
+}
+
+priv fn mig_strip_prefix(s: str, prefix: str) -> Option<str> {
+    if prefix.len() == 0 || !s.starts_with(prefix) { return .None }
+    .Some(s[prefix.len()..s.len()].clone())
+}
+
+priv fn mig_decode_body(bytes: Vec<u8>, charset: str, is_html: bool, is_gpart: bool) -> str {
+    if bytes.len() == 0 { return "" }
+    let view: [u8] = bytes.view_of()
+    if is_gpart {
+        // Gmail can return valid UTF-8 even when the MIME header carried a different charset.
+        if !(view.len >= 3 && view[0] == 0xEF && view[1] == 0xBB && view[2] == 0xBF) {
+            let has_non_ascii: bool = false
+            for i in 0..view.len {
+                if view[i] >= 0x80 { has_non_ascii = true; break }
+            }
+            if has_non_ascii {
+                let maybe: Option<str> = try { .Some(std.text.from_utf8_slice(view)?) } catch { std.Malformed { .. } => .None }
+                if maybe is .Some(value) { return value }
+            }
+        }
+    }
+    if is_html { letter.charset_html(view, charset) } else { letter.charset_decode(view, charset) }
+}
+
+priv fn mig_push_header_line(mut buf: std.bytes.Bytes, name: str, raw: str) {
+    let clean: str = raw.trim()
+    if clean.len() == 0 { return }
+    buf.push_str(name)
+    buf.push_str(": ")
+    for i in 0..clean.len() {
+        let b: u8 = clean.byte(i)
+        if b == '\r' || b == '\n' { buf.push_byte(' ') } else { buf.push_byte(b) }
+    }
+    buf.push_str("\r\n")
+}
+
+priv fn mig_copy_accounts(
+    mut src: sqlite.Db,
+    mut dst: sqlite.Db,
+    now_ms: u64,
+    mut own_addrs: Map<str, bool>,
+    mut acct_kind: Map<str, str>,
+) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !mig_has_table(mut src, "accounts")? { return }
+    let st = src.prepare("SELECT id, name, kind, identity_name, coalesce(endpoint, ''), CAST(round(coalesce(hue, 220)) AS INTEGER) FROM accounts ORDER BY rowid ASC")?
+    defer { let _ = try st.close() }
+    let ord: i64 = 0
+    while st.step()? {
+        let id: str = st.text(0)?
+        let name: str = mig_text0(st, 1)?
+        let rkind: str = mig_text0(st, 2)?
+        let owner: str = mig_text0(st, 3)?.trim()
+        let addr: str = lower(mig_text0(st, 4)?.trim())
+        let raw_hue: i64 = mig_int0(st, 5, 220)?
+        let hue: i64 = ((raw_hue % 360) + 360) % 360
+        let bkind: str = if rkind == "google" { "gmail" }
+            else if rkind == "imap" { "imap" }
+            else if rkind == "synthetic" { "synthetic" }
+            else { "local" }
+        let _ = ensure_account(mut dst, id, if name.len() > 0 { name } else { id.clone() }, bkind, owner, addr, now_ms)?
+        exec(mut dst, "UPDATE accounts SET hue = ?2, ordinal = ?3 WHERE id = ?1",
+            [.Text(id.clone()), .Int(hue), .Int(ord)])?
+        if addr.len() > 0 { own_addrs.insert("${id}\x1f${addr}", true) }
+        acct_kind.insert(id, bkind)
+        ord += 1
+    }
+}
+
+priv fn mig_unique_mailbox_name(mut dst: sqlite.Db, account: str, base: str) -> str
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let clean: str = base.trim()
+    if clean.len() == 0 { clean = "Label" }
+    if !has_row(mut dst, "SELECT 1 FROM mailboxes WHERE account = ?1 AND lower(name) = lower(?2)",
+        [.Text(account.clone()), .Text(clean.clone())])? {
+        return clean
+    }
+    let n: i64 = 2
+    loop {
+        let cand: str = "${clean} (${n})"
+        if !has_row(mut dst, "SELECT 1 FROM mailboxes WHERE account = ?1 AND lower(name) = lower(?2)",
+            [.Text(account.clone()), .Text(cand.clone())])? {
+            return cand
+        }
+        n += 1
+    }
+}
+
+priv fn mig_copy_collections(
+    mut src: sqlite.Db,
+    mut dst: sqlite.Db,
+    acct_kind: Map<str, str>,
+    mut box_map: Map<str, str>,
+    mut box_role: Map<str, str>,
+    mut flat_box_map: Map<str, str>,
+    mut place_key_map: Map<str, str>,
+) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !mig_has_table(mut src, "collections")? { return }
+    let claimed_sys: Map<str, bool> = Map.new()
+    let custom_ord: i64 = 8
+    let st = src.prepare("SELECT a, id, name, role FROM collections ORDER BY a ASC, role ASC, name ASC, id ASC")?
+    defer { let _ = try st.close() }
+    let ins_map = dst.prepare("INSERT OR REPLACE INTO migrated_mailbox_map (account, rust_id, mailbox_id, role) VALUES (?1, ?2, ?3, ?4)")?
+    defer { let _ = try ins_map.close() }
+    while st.step()? {
+        let a: str = st.text(0)?
+        let rid: str = st.text(1)?
+        if !account_exists(mut dst, a)? { continue }
+        let name: str = mig_text0(st, 2)?
+        let raw_role: str = lower(mig_text0(st, 3)?.trim())
+        let bk: str = mig_box_key(a, rid)
+        let norm: str = if raw_role == "spam" { "junk" }
+            else if raw_role == "starred" { "flagged" }
+            else { raw_role.clone() }
+        let mapped_id: str = ""
+        let mapped_role: str = ""
+        let place_role: str = ""
+        if norm == "inbox" || norm == "sent" || norm == "drafts" || norm == "trash" || norm == "junk" {
+            let sys_key: str = "${a}\x1f${norm}"
+            if !claimed_sys.contains(sys_key) {
+                claimed_sys.insert(sys_key, true)
+                mapped_id = mailbox_id(a, norm)
+                mapped_role = norm.clone()
+                place_role = norm.clone()
+            } else {
+                let num: i64 = next_number(mut dst, "label")?
+                let mid: str = "${a}:label:${num}"
+                let uname: str = mig_unique_mailbox_name(mut dst, a, if name.len() > 0 { name.clone() } else { rid.clone() })?
+                exec(mut dst, "INSERT INTO mailboxes (id, account, name, role, ordinal) VALUES (?1, ?2, ?3, 'custom', ?4)",
+                    [.Text(mid.clone()), .Text(a.clone()), .Text(uname), .Int(custom_ord)])?
+                custom_ord += 1
+                mapped_id = mid
+                mapped_role = "custom"
+                place_role = "custom"
+            }
+        } else if norm == "all" || norm == "flagged" {
+            mapped_id = mailbox_id(a, norm)
+            mapped_role = norm.clone()
+            place_role = if norm == "all" { "archive" } else { "" }
+        } else if norm == "archive" {
+            mapped_id = ""
+            mapped_role = "archive"
+            place_role = "archive"
+        } else if norm == "category" || norm == "system" || norm == "unread" || norm == "important" {
+            mapped_id = ""
+            mapped_role = "skip"
+            place_role = ""
+        } else {
+            let num: i64 = next_number(mut dst, "label")?
+            let mid: str = "${a}:label:${num}"
+            let uname: str = mig_unique_mailbox_name(mut dst, a, if name.len() > 0 { name.clone() } else { rid.clone() })?
+            exec(mut dst, "INSERT INTO mailboxes (id, account, name, role, ordinal) VALUES (?1, ?2, ?3, 'custom', ?4)",
+                [.Text(mid.clone()), .Text(a.clone()), .Text(uname), .Int(custom_ord)])?
+            custom_ord += 1
+            mapped_id = mid
+            mapped_role = "custom"
+            place_role = "custom"
+        }
+        box_map.insert(bk.clone(), mapped_id.clone())
+        box_role.insert(bk.clone(), mapped_role.clone())
+        if mapped_id.len() > 0 { flat_box_map.insert(rid.clone(), mapped_id.clone()) }
+        ins_map.bind_text(1, a)?
+        ins_map.bind_text(2, rid)?
+        ins_map.bind_text(3, mapped_id)?
+        ins_map.bind_text(4, mapped_role)?
+        let _ = ins_map.step()?
+        ins_map.reset()?
+        // Register provider place for gmail / imap accounts.
+        let bkind: str = acct_kind.lookup(a) ?? ""
+        if (bkind == "gmail" || bkind == "imap") && place_role.len() > 0 {
+            let pkey: str = if bkind == "gmail" {
+                mig_strip_prefix(rid, "${a}:g:l:") ?? rid.clone()
+            } else {
+                mig_strip_prefix(rid, "${a}:box:") ?? rid.clone()
+            }
+            if pkey.len() > 0 {
+                let remote_name: str = if name.len() > 0 { name } else { pkey.clone() }
+                let mb_opt: Option<str> = if place_role == "archive" || mapped_id.len() == 0 { .None } else { .Some(mapped_id) }
+                exec(mut dst, "INSERT OR IGNORE INTO places (account, key, remote, role, mailbox) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    [.Text(a), .Text(pkey.clone()), .Text(remote_name), .Text(place_role), text_or_null(mb_opt)])?
+                place_key_map.insert(bk, pkey)
+            }
+        }
+    }
+}
+
+priv fn mig_copy_conversations(mut src: sqlite.Db, mut dst: sqlite.Db)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !mig_has_table(mut src, "conversations")? { return }
+    let has_filing: bool = mig_has_table(mut src, "filing")?
+    let has_ov: bool = mig_has_table(mut src, "filing_override")?
+    let sql: str = if has_filing && has_ov {
+        "SELECT c.a, c.id, c.title, c.last_ms, c.category,
+            coalesce(fo.bundle, ''), coalesce(fo.at_ms, 0),
+            coalesce(f.bundle, ''), coalesce(f.basis, '')
+         FROM conversations c
+         LEFT JOIN filing_override fo ON fo.a = c.a AND fo.conversation = c.id
+         LEFT JOIN filing f ON f.a = c.a AND f.id = c.id"
+    } else if has_filing {
+        "SELECT c.a, c.id, c.title, c.last_ms, c.category, '', 0,
+            coalesce(f.bundle, ''), coalesce(f.basis, '')
+         FROM conversations c LEFT JOIN filing f ON f.a = c.a AND f.id = c.id"
+    } else if has_ov {
+        "SELECT c.a, c.id, c.title, c.last_ms, c.category,
+            coalesce(fo.bundle, ''), coalesce(fo.at_ms, 0), '', ''
+         FROM conversations c LEFT JOIN filing_override fo ON fo.a = c.a AND fo.conversation = c.id"
+    } else {
+        "SELECT a, id, title, last_ms, category, '', 0, '', '' FROM conversations"
+    }
+    let st = src.prepare(sql)?
+    defer { let _ = try st.close() }
+    let ins = dst.prepare("INSERT OR REPLACE INTO threads (account, id, subject, category, basis, messages, date)
+        VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)")?
+    defer { let _ = try ins.close() }
+    let ins_f = dst.prepare("INSERT OR REPLACE INTO migrated_filing (account, thread, bundle, basis, is_override, at_ms)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?
+    defer { let _ = try ins_f.close() }
+    while st.step()? {
+        let a: str = st.text(0)?
+        if !account_exists(mut dst, a)? { continue }
+        let id: str = st.text(1)?
+        let title: str = mig_text0(st, 2)?.trim()
+        let last_ms: i64 = mig_int0(st, 3, 0)?
+        let raw_cat: str = mig_text0(st, 4)?.trim()
+        let ov_b: str = mig_text0(st, 5)?.trim()
+        let ov_at: i64 = mig_int0(st, 6, 0)?
+        let f_b: str = mig_text0(st, 7)?.trim()
+        let f_basis: str = mig_text0(st, 8)?
+        let cat: str = if ov_b.len() > 0 { ov_b.clone() }
+            else if f_b.len() > 0 { f_b.clone() }
+            else if raw_cat.len() > 0 { raw_cat }
+            else { "People" }
+        let basis: str = if ov_b.len() > 0 { "you moved it" } else { f_basis.clone() }
+        ins.bind_text(1, a)?
+        ins.bind_text(2, id)?
+        ins.bind_text(3, title)?
+        ins.bind_text(4, cat)?
+        ins.bind_text(5, basis)?
+        ins.bind_int(6, last_ms)?
+        let _ = ins.step()?
+        ins.reset()?
+        if ov_b.len() > 0 {
+            ins_f.bind_text(1, a)?
+            ins_f.bind_text(2, id)?
+            ins_f.bind_text(3, ov_b)?
+            ins_f.bind_text(4, "")?
+            ins_f.bind_int(5, 1)?
+            ins_f.bind_int(6, ov_at)?
+            let _ = ins_f.step()?
+            ins_f.reset()?
+        }
+        if f_b.len() > 0 {
+            ins_f.bind_text(1, a)?
+            ins_f.bind_text(2, id)?
+            ins_f.bind_text(3, f_b)?
+            ins_f.bind_text(4, f_basis)?
+            ins_f.bind_int(5, 0)?
+            ins_f.bind_int(6, 0)?
+            let _ = ins_f.step()?
+            ins_f.reset()?
+        }
+    }
+}
+
+priv fn mig_copy_entries(
+    mut src: sqlite.Db,
+    mut dst: sqlite.Db,
+    own_addrs: Map<str, bool>,
+) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !mig_has_table(mut src, "entries")? { return }
+    let has_sz: bool = mig_has_col(mut src, "entries", "size_estimate")?
+    let has_qb: bool = mig_has_col(mut src, "entries", "quote_by")?
+    let has_qt: bool = mig_has_col(mut src, "entries", "quote_text")?
+    let has_ch: bool = mig_has_table(mut src, "compose_headers")?
+    let has_snip: bool = mig_has_table(mut src, "imap_snippet")?
+    let c_sz: str = if has_sz { "coalesce(e.size_estimate, 0)" } else { "0" }
+    let c_qb: str = if has_qb { "e.quote_by" } else { "NULL" }
+    let c_qt: str = if has_qt { "e.quote_text" } else { "NULL" }
+    let c_mid: str = if has_ch { "coalesce(h.mid, '')" } else { "''" }
+    let c_refs: str = if has_ch { "coalesce(h.refs, '')" } else { "''" }
+    let c_rto: str = if has_ch { "coalesce(h.reply_to, '')" } else { "''" }
+    let c_subj: str = if has_ch { "coalesce(h.subject, '')" } else { "''" }
+    let c_da: str = if has_ch && mig_has_col(mut src, "compose_headers", "delivery_addresses")? { "coalesce(h.delivery_addresses, '[]')" } else { "'[]'" }
+    let c_unsub: str = if has_ch && mig_has_col(mut src, "compose_headers", "unsub")? { "h.unsub" } else { "NULL" }
+    let c_upost: str = if has_ch && mig_has_col(mut src, "compose_headers", "unsub_post")? { "coalesce(h.unsub_post, 0)" } else { "0" }
+    let c_bcc: str = if has_ch && mig_has_col(mut src, "compose_headers", "bcc")? { "h.bcc" } else { "NULL" }
+    let c_dto: str = if has_ch && mig_has_col(mut src, "compose_headers", "delivered_to")? { "h.delivered_to" } else { "NULL" }
+    let c_rr: str = if has_ch && mig_has_col(mut src, "compose_headers", "read_receipt_requested")? { "coalesce(h.read_receipt_requested, 0)" } else { "0" }
+    let c_has_h: str = if has_ch { "h.entry IS NOT NULL" } else { "0" }
+    let c_snip: str = if has_snip { "coalesce(sn.text, '')" } else { "''" }
+    let j_ch: str = if has_ch { " LEFT JOIN compose_headers h ON h.a = e.a AND h.entry = e.id" } else { "" }
+    let j_sn: str = if has_snip { " LEFT JOIN imap_snippet sn ON sn.a = e.a AND sn.entry = e.id" } else { "" }
+    let sql: str = "SELECT e.row_id, e.a, e.id, e.conversation, e.author, coalesce(e.endpoint, ''),
+        e.date_ms, e.preview, e.unread, e.starred, ${c_qb}, ${c_qt}, ${c_sz},
+        coalesce(c.title, ''), ${c_mid}, ${c_refs}, ${c_rto}, ${c_subj},
+        ${c_da}, ${c_unsub}, ${c_upost}, ${c_bcc}, ${c_dto}, ${c_rr}, ${c_has_h}, ${c_snip}
+        FROM entries e LEFT JOIN conversations c ON c.a = e.a AND c.id = e.conversation${j_ch}${j_sn}
+        ORDER BY e.row_id ASC"
+    let st = src.prepare(sql)?
+    defer { let _ = try st.close() }
+    let ins = dst.prepare("INSERT OR REPLACE INTO messages
+        (rid, account, id, thread, sender, address, recipients, cc, subject, date, preview, text, html,
+         unread, starred, from_me, files, mid, size, refs)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', '', ?7, ?8, ?9, '', '', ?10, ?11, ?12, 0, ?13, ?14, ?15)")?
+    defer { let _ = try ins.close() }
+    let ins_t = dst.prepare("INSERT OR IGNORE INTO threads (account, id, subject, category, basis, messages, date)
+        VALUES (?1, ?2, ?3, 'People', '', 0, ?4)")?
+    defer { let _ = try ins_t.close() }
+    let ins_ch = dst.prepare("INSERT OR REPLACE INTO migrated_compose_headers
+        (rid, account, entry, mid, refs, reply_to, subject, delivery_addresses, unsub, unsub_post, bcc, delivered_to, read_receipt_requested)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)")?
+    defer { let _ = try ins_ch.close() }
+    let ins_q = dst.prepare("INSERT OR REPLACE INTO migrated_entry_quotes (rid, quote_by, quote_text) VALUES (?1, ?2, ?3)")?
+    defer { let _ = try ins_q.close() }
+    let ins_hd = dst.prepare("INSERT OR IGNORE INTO message_head (rid, head) VALUES (?1, ?2)")?
+    defer { let _ = try ins_hd.close() }
+    while st.step()? {
+        let rid: i64 = st.int(0)?
+        let a: str = st.text(1)?
+        if !account_exists(mut dst, a)? { continue }
+        let id: str = st.text(2)?
+        let conv: str = st.text(3)?
+        let author: str = mig_text0(st, 4)?
+        let addr: str = lower(mig_text0(st, 5)?.trim())
+        let date_ms: i64 = mig_int0(st, 6, 0)?
+        let prev_raw: str = mig_text0(st, 7)?
+        let unread: i64 = if mig_int0(st, 8, 0)? != 0 { 1 } else { 0 }
+        let starred: i64 = if mig_int0(st, 9, 0)? != 0 { 1 } else { 0 }
+        let qb: Option<str> = mig_opt_text(st, 10)?
+        let qt: Option<str> = mig_opt_text(st, 11)?
+        let sz: i64 = mig_int0(st, 12, 0)?
+        let ctitle: str = mig_text0(st, 13)?.trim()
+        let raw_mid: str = mig_text0(st, 14)?
+        let raw_refs: str = mig_text0(st, 15)?
+        let rto: str = mig_text0(st, 16)?
+        let hsubj: str = mig_text0(st, 17)?.trim()
+        let da: str = mig_text0(st, 18)?
+        let unsub: Option<str> = mig_opt_text(st, 19)?
+        let upost: i64 = mig_int0(st, 20, 0)?
+        let bcc: Option<str> = mig_opt_text(st, 21)?
+        let dto: Option<str> = mig_opt_text(st, 22)?
+        let rr: i64 = mig_int0(st, 23, 0)?
+        let got_h: bool = mig_int0(st, 24, 0)? != 0
+        let snip: str = mig_text0(st, 25)?
+        let subj: str = if hsubj.len() > 0 { hsubj.clone() } else { ctitle }
+        let preview: str = if prev_raw.trim().len() > 0 { clean_line(prev_raw, 400) }
+            else if snip.trim().len() > 0 { clean_line(snip, 400) }
+            else { "" }
+        let mid: str = mig_bare_mid(raw_mid)
+        let refs_json: str = mig_parse_refs(raw_refs)
+        let from_me: i64 = if addr.len() > 0 && own_addrs.contains("${a}\x1f${addr}") { 1 } else { 0 }
+        // Guarantee parent thread exists even if a Rust DB had a dangling entry.conversation.
+        ins_t.bind_text(1, a)?
+        ins_t.bind_text(2, conv)?
+        ins_t.bind_text(3, subj)?
+        ins_t.bind_int(4, date_ms)?
+        let _ = ins_t.step()?
+        ins_t.reset()?
+        ins.bind_int(1, rid)?
+        ins.bind_text(2, a)?
+        ins.bind_text(3, id)?
+        ins.bind_text(4, conv)?
+        ins.bind_text(5, author)?
+        ins.bind_text(6, addr)?
+        ins.bind_text(7, subj)?
+        ins.bind_int(8, date_ms)?
+        ins.bind_text(9, preview)?
+        ins.bind_int(10, unread)?
+        ins.bind_int(11, starred)?
+        ins.bind_int(12, from_me)?
+        ins.bind_text(13, mid)?
+        ins.bind_int(14, sz)?
+        ins.bind_text(15, refs_json)?
+        let _ = ins.step()?
+        ins.reset()?
+        if !(qb is .None) || !(qt is .None) {
+            ins_q.bind_int(1, rid)?
+            mig_bind_opt_text(mut ins_q, 2, qb)?
+            mig_bind_opt_text(mut ins_q, 3, qt)?
+            let _ = ins_q.step()?
+            ins_q.reset()?
+        }
+        if got_h {
+            ins_ch.bind_int(1, rid)?
+            ins_ch.bind_text(2, a)?
+            ins_ch.bind_text(3, id)?
+            ins_ch.bind_text(4, raw_mid)?
+            ins_ch.bind_text(5, raw_refs)?
+            ins_ch.bind_text(6, rto)?
+            ins_ch.bind_text(7, hsubj)?
+            ins_ch.bind_text(8, da)?
+            mig_bind_opt_text(mut ins_ch, 9, unsub.clone())?
+            ins_ch.bind_int(10, upost)?
+            mig_bind_opt_text(mut ins_ch, 11, bcc)?
+            mig_bind_opt_text(mut ins_ch, 12, dto.clone())?
+            ins_ch.bind_int(13, rr)?
+            let _ = ins_ch.step()?
+            ins_ch.reset()?
+            // Store minimal RFC 5322 header fields into `message_head` when present so Blood's
+            // detail_shown sees Reply-To / Delivered-To / List-Unsubscribe / read-receipt hints
+            // (overwritten if a real `message_source` original exists).
+            let hb: std.bytes.Bytes = std.bytes.Bytes.new()
+            if rto.trim().len() > 0 { mig_push_header_line(mut hb, "Reply-To", rto) }
+            if dto is .Some(dv) && dv.trim().len() > 0 { mig_push_header_line(mut hb, "Delivered-To", dv) }
+            if unsub is .Some(uv) && uv.trim().len() > 0 {
+                mig_push_header_line(mut hb, "List-Unsubscribe", uv)
+                if upost != 0 { mig_push_header_line(mut hb, "List-Unsubscribe-Post", "List-Unsubscribe=One-Click") }
+            }
+            if rr != 0 { mig_push_header_line(mut hb, "Disposition-Notification-To", addr) }
+            if hb.len() > 0 {
+                hb.push_str("\r\n")
+                ins_hd.bind_int(1, rid)?
+                ins_hd.bind_blob(2, hb.view_of())?
+                let _ = ins_hd.step()?
+                ins_hd.reset()?
+            }
+        }
+    }
+}
+
+priv fn mig_copy_recipients(mut src: sqlite.Db, mut dst: sqlite.Db)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !mig_has_table(mut src, "recipients")? || !mig_has_table(mut src, "entries")? { return }
+    let st = src.prepare("SELECT e.row_id, lower(r.role), r.name, coalesce(r.endpoint, '')
+        FROM recipients r JOIN entries e ON e.a = r.a AND e.id = r.entry
+        ORDER BY e.row_id ASC, r.role ASC, r.ordinal ASC")?
+    defer { let _ = try st.close() }
+    let upd = dst.prepare("UPDATE messages SET recipients = ?2, cc = ?3 WHERE rid = ?1")?
+    defer { let _ = try upd.close() }
+    let cur_rid: i64 = -1
+    let to_list: Vec<str> = []
+    let cc_list: Vec<str> = []
+    while st.step()? {
+        let rid: i64 = st.int(0)?
+        if cur_rid >= 0 && rid != cur_rid {
+            upd.bind_int(1, cur_rid)?
+            upd.bind_text(2, std.text.join(to_list, ", "))?
+            upd.bind_text(3, std.text.join(cc_list, ", "))?
+            let _ = upd.step()?
+            upd.reset()?
+            to_list.clear()
+            cc_list.clear()
+        }
+        cur_rid = rid
+        let role: str = mig_text0(st, 1)?
+        let formatted: str = mig_format_person(mig_text0(st, 2)?, mig_text0(st, 3)?)
+        if formatted.len() == 0 { continue }
+        if role == "to" { to_list.push(formatted) }
+        else if role == "cc" { cc_list.push(formatted) }
+    }
+    if cur_rid >= 0 {
+        upd.bind_int(1, cur_rid)?
+        upd.bind_text(2, std.text.join(to_list, ", "))?
+        upd.bind_text(3, std.text.join(cc_list, ", "))?
+        let _ = upd.step()?
+    }
+}
+
+priv fn mig_flush_msg_body(
+    mut upd: sqlite.Stmt,
+    rid: i64,
+    plain: str,
+    fallback_plain: str,
+    html: str,
+    files: i64,
+) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let text: str = if plain.len() > 0 { plain }
+        else if fallback_plain.len() > 0 { fallback_plain }
+        else if html.len() > 0 { letter.html_text(html).trim() }
+        else { "" }
+    let prev: str = clean_line(text, 400)
+    upd.bind_int(1, rid)?
+    upd.bind_text(2, text)?
+    upd.bind_text(3, html)?
+    upd.bind_int(4, files)?
+    upd.bind_text(5, prev)?
+    let _ = upd.step()?
+    upd.reset()?
+}
+
+priv fn mig_load_cached_part(src_dir: str, file_name: str, part_id: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if file_name.len() > 0 && mig_safe_leaf(file_name) {
+        if mig_read_file_bounded("${src_dir}/attachments/${file_name}", MIG_FILE_LIMIT) is .Some(b) {
+            return .Some(mig_bytes_to_vec(b))
+        }
+        if mig_read_file_bounded("${src_dir}/blobs/${file_name}", MIG_FILE_LIMIT) is .Some(b) {
+            return .Some(mig_bytes_to_vec(b))
+        }
+    }
+    if part_id.len() > 0 && mig_safe_leaf(part_id) {
+        if mig_read_file_bounded("${src_dir}/blobs/${part_id}", MIG_FILE_LIMIT) is .Some(b) {
+            return .Some(mig_bytes_to_vec(b))
+        }
+    }
+    .None
+}
+
+priv fn mig_copy_parts(
+    src_dir: str,
+    mut src: sqlite.Db,
+    mut dst: sqlite.Db,
+    mut warnings: Vec<str>,
+) needs { sqlite.SqliteSys, std.sys.Fs } fails { sqlite.SqliteError } {
+    if !mig_has_table(mut src, "parts")? || !mig_has_table(mut src, "entries")? { return }
+    let has_md: bool = mig_has_table(mut src, "mime_descriptor")?
+    let has_ac: bool = mig_has_table(mut src, "attachment_cache")?
+    let c_cs: str = if has_md { "coalesce(d.charset, '')" } else { "''" }
+    let c_cid: str = if has_md { "d.cid" } else { "NULL" }
+    let c_file: str = if has_ac { "coalesce(ac.file, '')" } else { "''" }
+    let c_det: str = if has_ac { "coalesce(ac.detected, '')" } else { "''" }
+    let j_md: str = if has_md { " LEFT JOIN mime_descriptor d ON d.a = p.a AND d.entry = p.entry AND d.part = p.id" } else { "" }
+    let j_ac: str = if has_ac { " LEFT JOIN attachment_cache ac ON ac.a = p.a AND ac.entry = p.entry AND ac.part = p.id" } else { "" }
+    let sql: str = "SELECT e.row_id, p.id, p.mime, p.filename, p.size, p.downloadable, p.original, p.readable,
+        ${c_cs}, ${c_cid}, ${c_file}, ${c_det}
+        FROM parts p JOIN entries e ON e.a = p.a AND e.id = p.entry${j_md}${j_ac}
+        ORDER BY e.row_id ASC, p.id ASC"
+    let st = src.prepare(sql)?
+    defer { let _ = try st.close() }
+    let upd_msg = dst.prepare("UPDATE messages SET text = ?2, html = ?3, files = ?4,
+        preview = CASE WHEN preview = '' THEN ?5 ELSE preview END WHERE rid = ?1")?
+    defer { let _ = try upd_msg.close() }
+    let ins_att = dst.prepare("INSERT OR REPLACE INTO attachments (rid, part, name, mime, size, data)
+        VALUES (?1, ?2, ?3, ?4, ?5, coalesce(?6, zeroblob(0)))")?
+    defer { let _ = try ins_att.close() }
+    let ins_src = dst.prepare("INSERT OR REPLACE INTO message_source (rid, raw) VALUES (?1, ?2)")?
+    defer { let _ = try ins_src.close() }
+    let ins_hd = dst.prepare("INSERT OR REPLACE INTO message_head (rid, head) VALUES (?1, ?2)")?
+    defer { let _ = try ins_hd.close() }
+    let ins_inl = dst.prepare("INSERT OR REPLACE INTO migrated_inline_parts (rid, part_id, cid, mime, name, size, data)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?
+    defer { let _ = try ins_inl.close() }
+    let ins_rem = dst.prepare("INSERT OR REPLACE INTO migrated_remote_parts (rid, part_id, mime, name, cid, size, downloadable)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?
+    defer { let _ = try ins_rem.close() }
+
+    let cur_rid: i64 = -1
+    let cur_exists: bool = false
+    let cur_plain: str = ""
+    let cur_fb_plain: str = ""
+    let cur_html: str = ""
+    let cur_files: i64 = 0
+    let remote_only: u64 = 0
+
+    while st.step()? {
+        let rid: i64 = st.int(0)?
+        if rid != cur_rid {
+            if cur_rid >= 0 && cur_exists {
+                mig_flush_msg_body(mut upd_msg, cur_rid, cur_plain, cur_fb_plain, cur_html, cur_files)?
+            }
+            cur_rid = rid
+            cur_exists = has_row(mut dst, "SELECT 1 FROM messages WHERE rid = ?1", [.Int(rid)])?
+            cur_plain = ""
+            cur_fb_plain = ""
+            cur_html = ""
+            cur_files = 0
+        }
+        if !cur_exists { continue }
+        let pid: str = st.text(1)?
+        let raw_mime: str = mig_text0(st, 2)?
+        let det_mime: str = mig_text0(st, 11)?
+        let mime_clean: str = letter.mime_clean(if raw_mime.len() > 0 { raw_mime } else { det_mime })
+        if mime_clean.len() == 0 { mime_clean = "application/octet-stream" }
+        let mime_low: str = lower(mime_clean)
+        let fname_opt: Option<str> = mig_opt_text(st, 3)?
+        let declared_size: i64 = mig_int0(st, 4, 0)?
+        let downloadable: i64 = mig_int0(st, 5, 1)?
+        let has_orig: bool = !st.is_null(6)?
+        let readable: str = mig_text0(st, 7)?
+        let charset: str = mig_text0(st, 8)?
+        let cid_opt: Option<str> = mig_opt_text(st, 9)?
+        let cache_file: str = mig_text0(st, 10)?
+        let has_fname: bool = match fname_opt { .Some(f) => f.trim().len() > 0, .None => false }
+        let has_cid: bool = match cid_opt { .Some(c) => c.trim().len() > 0, .None => false }
+        let is_gpart: bool = pid.starts_with("gpart:")
+        if charset.len() == 0 && is_gpart {
+            let segs: Vec<str> = pid.split(":")
+            if segs.len() >= 4 { charset = segs[3].clone() }
+        }
+
+        // 1. Raw RFC 822 message source (no filename, message/rfc822 or @original).
+        if (!has_fname && mime_low == "message/rfc822") || pid == "@original" {
+            let raw_opt: Option<Vec<u8>> = if has_orig {
+                let b: Vec<u8> = st.blob(6)?
+                if b.len() > 0 { .Some(b) } else { .None }
+            } else {
+                mig_load_cached_part(src_dir, cache_file, pid)
+            }
+            if raw_opt is .Some(raw) {
+                let rv: [u8] = raw.view_of()
+                ins_src.bind_int(1, rid)?
+                ins_src.bind_blob(2, rv)?
+                let _ = ins_src.step()?
+                ins_src.reset()?
+                let cut: u64 = detail_head_cut(rv)
+                if cut > 0 {
+                    ins_hd.bind_int(1, rid)?
+                    ins_hd.bind_blob(2, rv[0..cut])?
+                    let _ = ins_hd.step()?
+                    ins_hd.reset()?
+                }
+            }
+            continue
+        }
+
+        // 2. Plain text body.
+        if !has_fname && !has_cid && mime_low == "text/plain" {
+            if cur_plain.len() == 0 {
+                if readable.len() > 0 {
+                    cur_plain = readable
+                } else if has_orig {
+                    let b: Vec<u8> = st.blob(6)?
+                    cur_plain = mig_decode_body(b, charset, false, is_gpart)
+                }
+            }
+            continue
+        }
+
+        // 3. HTML body.
+        if !has_fname && !has_cid && mime_low == "text/html" {
+            if cur_html.len() == 0 && has_orig {
+                let b: Vec<u8> = st.blob(6)?
+                cur_html = mig_decode_body(b, charset, true, is_gpart)
+            }
+            if cur_fb_plain.len() == 0 && readable.len() > 0 {
+                cur_fb_plain = readable
+            }
+            continue
+        }
+
+        // 4. Calendar part, inline CID part, or regular attachment.
+        let is_cal: bool = mime_low == "text/calendar" || mime_low == "application/ics"
+        if !has_fname && !has_cid && !is_cal && !has_orig && cache_file.len() == 0 {
+            if readable.len() > 0 && cur_fb_plain.len() == 0 { cur_fb_plain = readable }
+            continue
+        }
+        let data_opt: Option<Vec<u8>> = if has_orig {
+            .Some(st.blob(6)?)
+        } else {
+            mig_load_cached_part(src_dir, cache_file, pid)
+        }
+        let raw_name: str = match fname_opt {
+            .Some(f) => if f.trim().len() > 0 { f } else if is_cal { "invite.ics" } else { "attachment" },
+            .None => if is_cal { "invite.ics" } else if cid_opt is .Some(c) && c.trim().len() > 0 { c.trim() } else { "attachment" },
+        }
+        let safe_name: str = letter.safe_name(raw_name)
+        if safe_name.len() == 0 { safe_name = if is_cal { "invite.ics" } else { "attachment" } }
+
+        if cid_opt is .Some(cid_val) && cid_val.trim().len() > 0 {
+            ins_inl.bind_int(1, rid)?
+            ins_inl.bind_text(2, pid)?
+            ins_inl.bind_text(3, cid_val.trim())?
+            ins_inl.bind_text(4, mime_clean)?
+            ins_inl.bind_text(5, safe_name)?
+            match data_opt.clone() {
+                .Some(b) => {
+                    ins_inl.bind_u64(6, b.len())?
+                    ins_inl.bind_blob(7, b.view_of())?
+                },
+                .None => {
+                    ins_inl.bind_int(6, declared_size)?
+                    ins_inl.bind_null(7)?
+                },
+            }
+            let _ = ins_inl.step()?
+            ins_inl.reset()?
+            // Inline-only CID images without a filename stay in `migrated_inline_parts` so
+            // signature icons/spacers don't inflate the attachment paperclip count.
+            if !has_fname && !is_cal { continue }
+        }
+
+        if data_opt is .Some(bytes) {
+            cur_files += 1
+            ins_att.bind_int(1, rid)?
+            ins_att.bind_text(2, "${cur_files}")?
+            ins_att.bind_text(3, safe_name)?
+            ins_att.bind_text(4, mime_clean)?
+            ins_att.bind_u64(5, bytes.len())?
+            ins_att.bind_blob(6, bytes.view_of())?
+            let _ = ins_att.step()?
+            ins_att.reset()?
+        } else if declared_size == 0 && (has_fname || is_cal) && readable.len() > 0 {
+            let rb: Vec<u8> = std.text.to_bytes(readable)
+            cur_files += 1
+            ins_att.bind_int(1, rid)?
+            ins_att.bind_text(2, "${cur_files}")?
+            ins_att.bind_text(3, safe_name)?
+            ins_att.bind_text(4, mime_clean)?
+            ins_att.bind_u64(5, rb.len())?
+            ins_att.bind_blob(6, rb.view_of())?
+            let _ = ins_att.step()?
+            ins_att.reset()?
+        } else {
+            // Uncached remote attachment: never fabricate a 0-byte cached row in `attachments`.
+            remote_only += 1
+            ins_rem.bind_int(1, rid)?
+            ins_rem.bind_text(2, pid)?
+            ins_rem.bind_text(3, mime_clean)?
+            ins_rem.bind_text(4, safe_name)?
+            mig_bind_opt_text(mut ins_rem, 5, cid_opt)?
+            ins_rem.bind_int(6, declared_size)?
+            ins_rem.bind_int(7, downloadable)?
+            let _ = ins_rem.step()?
+            ins_rem.reset()?
+        }
+    }
+    if cur_rid >= 0 && cur_exists {
+        mig_flush_msg_body(mut upd_msg, cur_rid, cur_plain, cur_fb_plain, cur_html, cur_files)?
+    }
+    if remote_only > 0 {
+        warnings.push("Recorded ${remote_only} uncached remote attachment(s) in migrated_remote_parts (bytes not yet downloaded locally).")
+    }
+}
+
+priv fn mig_apply_field_override(
+    mut dst: sqlite.Db,
+    box_map: Map<str, str>,
+    box_role: Map<str, str>,
+    rid: i64,
+    account: str,
+    fld: str,
+    desired: i64,
+) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if fld == "unread" {
+        exec(mut dst, "UPDATE messages SET unread = ?2 WHERE rid = ?1", [.Int(rid), .Int(if desired != 0 { 1 } else { 0 })])?
+    } else if fld == "starred" {
+        exec(mut dst, "UPDATE messages SET starred = ?2 WHERE rid = ?1", [.Int(rid), .Int(if desired != 0 { 1 } else { 0 })])?
+    } else if mig_strip_prefix(fld, "box:") is .Some(rbox) {
+        let bk: str = mig_box_key(account, rbox)
+        let role: str = box_role.lookup(bk) ?? ""
+        if role == "all" || role == "flagged" || role == "archive" || role == "skip" || role.len() == 0 { return }
+        let .Some(mb) = box_map.lookup(bk) else { return }
+        if mb.len() == 0 { return }
+        if desired != 0 {
+            exec(mut dst, "INSERT OR IGNORE INTO placements (rid, mailbox) SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM messages WHERE rid = ?1)", [.Int(rid), .Text(mb)])?
+        } else {
+            exec(mut dst, "DELETE FROM placements WHERE rid = ?1 AND mailbox = ?2", [.Int(rid), .Text(mb)])?
+        }
+    }
+}
+
+priv fn mig_copy_memberships(
+    mut src: sqlite.Db,
+    mut dst: sqlite.Db,
+    box_map: Map<str, str>,
+    box_role: Map<str, str>,
+) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !mig_has_table(mut src, "memberships")? || !mig_has_table(mut src, "entries")? { return }
+    let has_ops: bool = mig_has_table(mut src, "ops")? && mig_has_table(mut src, "patches")?
+    let sql: str = if has_ops {
+        "WITH pending AS (
+            SELECT p.a, p.entry, p.box, p.desired,
+                row_number() OVER (PARTITION BY p.a, p.entry, p.box ORDER BY p.op DESC) AS n
+            FROM patches p JOIN ops o ON o.a = p.a AND o.id = p.op WHERE o.state = 'queued'
+        ),
+        eff AS (
+            SELECT m.a, m.entry, m.box FROM memberships m
+            WHERE NOT EXISTS (SELECT 1 FROM pending p WHERE p.a = m.a AND p.entry = m.entry AND p.box = m.box)
+            UNION ALL
+            SELECT a, entry, box FROM pending WHERE n = 1 AND desired = 1
+        )
+        SELECT e.row_id, eff.a, eff.box FROM eff JOIN entries e ON e.a = eff.a AND e.id = eff.entry"
+    } else {
+        "SELECT e.row_id, m.a, m.box FROM memberships m JOIN entries e ON e.a = m.a AND e.id = m.entry"
+    }
+    let st = src.prepare(sql)?
+    defer { let _ = try st.close() }
+    let ins = dst.prepare("INSERT OR IGNORE INTO placements (rid, mailbox) SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM messages WHERE rid = ?1)")?
+    defer { let _ = try ins.close() }
+    while st.step()? {
+        let rid: i64 = st.int(0)?
+        let a: str = st.text(1)?
+        let rbox: str = st.text(2)?
+        let bk: str = mig_box_key(a, rbox)
+        let role: str = box_role.lookup(bk) ?? ""
+        if role == "all" || role == "flagged" || role == "archive" || role == "skip" || role.len() == 0 { continue }
+        let .Some(mb) = box_map.lookup(bk) else { continue }
+        if mb.len() == 0 { continue }
+        ins.bind_int(1, rid)?
+        ins.bind_text(2, mb)?
+        let _ = ins.step()?
+        ins.reset()?
+    }
+    // Apply non-undone local_fields (synthetic/local edits in Rust).
+    if mig_has_table(mut src, "local_actions")? && mig_has_table(mut src, "local_fields")? {
+        let lst = src.prepare("WITH latest AS (
+            SELECT f.a, f.entry, f.field, f.after_value,
+                row_number() OVER (PARTITION BY f.a, f.entry, f.field ORDER BY f.op DESC) AS n
+            FROM local_fields f JOIN local_actions a ON a.id = f.op WHERE a.undone = 0
+        )
+        SELECT e.row_id, l.a, l.field, l.after_value FROM latest l
+        JOIN entries e ON e.a = l.a AND e.id = l.entry WHERE l.n = 1")?
+        defer { let _ = try lst.close() }
+        while lst.step()? {
+            mig_apply_field_override(mut dst, box_map, box_role, lst.int(0)?, lst.text(1)?, lst.text(2)?, lst.int(3)?)?
+        }
+    }
+    // Apply unresolved provider write_patch overrides so visible state matches what Rust showed.
+    if mig_has_table(mut src, "write_group")? && mig_has_table(mut src, "write_job")? && mig_has_table(mut src, "write_patch")? {
+        let wst = src.prepare("WITH latest AS (
+            SELECT g.a, j.entry, wp.field, wp.desired,
+                row_number() OVER (PARTITION BY g.a, j.entry, wp.field ORDER BY j.j DESC) AS n
+            FROM write_group g
+            JOIN write_job j ON j.op = g.id
+            JOIN write_patch wp ON wp.j = j.j
+            WHERE j.state NOT IN ('applied', 'satisfied', 'conflict', 'rejected', 'gone', 'canceled')
+        )
+        SELECT e.row_id, l.a, l.field, l.desired FROM latest l
+        JOIN entries e ON e.a = l.a AND e.id = l.entry WHERE l.n = 1")?
+        defer { let _ = try wst.close() }
+        while wst.step()? {
+            mig_apply_field_override(mut dst, box_map, box_role, wst.int(0)?, wst.text(1)?, wst.text(2)?, wst.int(3)?)?
+        }
+    }
+    // Messages filed in Sent or Drafts are always from_me.
+    dst.exec("UPDATE messages SET from_me = 1 WHERE from_me = 0 AND EXISTS (
+        SELECT 1 FROM placements p JOIN mailboxes b ON b.id = p.mailbox
+        WHERE p.rid = messages.rid AND b.role IN ('sent', 'drafts'))")?
+}
+
+priv fn mig_copy_ops(
+    mut src: sqlite.Db,
+    mut dst: sqlite.Db,
+    box_map: Map<str, str>,
+    now_ms: u64,
+    mut warnings: Vec<str>,
+) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let pending_count: u64 = 0
+    // Legacy `ops` (archive/restore).
+    if mig_has_table(mut src, "ops")? {
+        let st = src.prepare("SELECT id, a, conversation, verb, state FROM ops ORDER BY id ASC")?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            let oid: i64 = st.int(0)?
+            let a: str = st.text(1)?
+            if !account_exists(mut dst, a)? { continue }
+            let conv: str = st.text(2)?
+            let verb: str = st.text(3)?
+            let state: str = st.text(4)?
+            let undone: i64 = if state == "canceled" { 1 } else { 0 }
+            exec(mut dst, "INSERT INTO ops (kind, verb, dest, scope, at_ms, conversations, undone)
+                VALUES ('mail', ?1, '', '', ?2, 1, ?3)",
+                [.Text(verb.clone()), .UInt(now_ms), .Int(undone)])?
+            if state == "queued" {
+                pending_count += 1
+                exec(mut dst, "INSERT INTO migrated_write_jobs (source, orig_id, op_id, account, entry, thread, verb, dest, state, created_ms)
+                    VALUES ('ops', ?1, ?1, ?2, '', ?3, ?4, '', 'queued', ?5)",
+                    [.Int(oid), .Text(a), .Text(conv), .Text(verb), .UInt(now_ms)])?
+            }
+        }
+    }
+    // Unresolved `write_job`s (recorded for inspection; never auto-replayed without matching `copies.cid`).
+    if mig_has_table(mut src, "write_group")? && mig_has_table(mut src, "write_job")? {
+        let c_reason: str = if mig_has_col(mut src, "write_job", "reason")? { "j.reason" } else { "NULL" }
+        let st = src.prepare("SELECT j.j, j.op, g.a, j.entry, j.thread, j.verb, j.dest, j.state, ${c_reason}, g.created
+            FROM write_job j JOIN write_group g ON g.id = j.op
+            WHERE j.state NOT IN ('applied', 'satisfied', 'conflict', 'rejected', 'gone', 'canceled')
+            ORDER BY j.j ASC")?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            let a: str = st.text(2)?
+            if !account_exists(mut dst, a)? { continue }
+            pending_count += 1
+            exec(mut dst, "INSERT INTO migrated_write_jobs
+                (source, orig_id, op_id, account, entry, thread, verb, dest, state, reason, created_ms)
+                VALUES ('write_job', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                [.Int(st.int(0)?), .Int(st.int(1)?), .Text(a), .Text(st.text(3)?), .Text(st.text(4)?),
+                 .Text(st.text(5)?), .Text(st.text(6)?), .Text(st.text(7)?), text_or_null(mig_opt_text(st, 8)?),
+                 .Int(st.int(9)?)])?
+        }
+    }
+    if pending_count > 0 {
+        warnings.push("Preserved ${pending_count} pending legacy write op(s) in migrated_write_jobs; visible placements reflect them, and initial sync will reconcile.")
+    }
+    // `label_undo` -> `ops` (kind='label') + `op_labels` + `op_label_members`.
+    if mig_has_table(mut src, "label_undo")? {
+        let st = src.prepare("SELECT id, grp, a, kind, label, before, after, members, at_ms, undone
+            FROM label_undo ORDER BY grp ASC, id ASC")?
+        defer { let _ = try st.close() }
+        let grp_op: Map<i64, i64> = Map.new()
+        let grp_ord: Map<i64, i64> = Map.new()
+        while st.step()? {
+            let grp: i64 = st.int(1)?
+            let a: str = st.text(2)?
+            if !account_exists(mut dst, a)? { continue }
+            let kind: str = lower(st.text(3)?.trim())
+            if kind != "create" && kind != "rename" && kind != "delete" { continue }
+            let raw_label: str = st.text(4)?
+            let mb: str = box_map.lookup(mig_box_key(a, raw_label)) ?? ""
+            let dest: str = if mb.len() > 0 { mb } else { raw_label }
+            let before: str = mig_text0(st, 5)?
+            let after: str = mig_text0(st, 6)?
+            let members_raw: str = mig_text0(st, 7)?
+            let at_ms: i64 = st.int(8)?
+            let undone: i64 = if mig_int0(st, 9, 0)? != 0 { 1 } else { 0 }
+            let op_id: i64 = match grp_op.lookup(grp) {
+                .Some(existing) => existing,
+                .None => {
+                    exec(mut dst, "INSERT INTO ops (kind, verb, dest, scope, at_ms, conversations, undone)
+                        VALUES ('label', ?1, ?2, '', ?3, 0, ?4)",
+                        [.Text(kind), .Text(dest.clone()), .Int(at_ms), .Int(undone)])?
+                    let nid: i64 = dst.last_insert_rowid()
+                    grp_op.insert(grp, nid)
+                    nid
+                },
+            }
+            let ord: i64 = grp_ord.lookup(grp) ?? 0
+            grp_ord.insert(grp, ord + 1)
+            exec(mut dst, "INSERT OR IGNORE INTO op_labels (op, mailbox, account, name_before, name_after, ordinal)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                [.Int(op_id), .Text(dest.clone()), .Text(a.clone()), .Text(before), .Text(after), .Int(ord)])?
+            for entry_id in json_texts(members_raw) {
+                if message_rid(mut dst, a, entry_id)? is .Some(rid) {
+                    exec(mut dst, "INSERT OR IGNORE INTO op_label_members (op, mailbox, rid) VALUES (?1, ?2, ?3)",
+                        [.Int(op_id), .Text(dest.clone()), .Int(rid)])?
+                }
+            }
+        }
+    }
+}
+
+priv fn mig_json_str_list(v: std.json.Value) -> str {
+    let items: Vec<str> = []
+    for i in 0..list_len(v) {
+        if list_at(v, i) is .Str { value } { items.push(value.clone()) }
+    }
+    texts_json(items)
+}
+
+priv fn mig_insert_draft_json(
+    src_dir: str,
+    mut dst: sqlite.Db,
+    id: str,
+    account: str,
+    revision: i64,
+    data: str,
+    state: str,
+    saved_ms: i64,
+    discarded_ms: Option<i64>,
+    mut warnings: Vec<str>,
+) needs { sqlite.SqliteSys, std.sys.Fs } fails { sqlite.SqliteError } {
+    let v: std.json.Value = std.json.decode_value_bytes(data, 24) ?? std.json.Value.Null
+    let raw_mode: str = match field(v, "mode") { .Str { value } => value.clone(), _ => "New" }
+    let mode: str = if raw_mode == "Reply" || raw_mode == "ReplyAll" || raw_mode == "Forward" { raw_mode } else { "New" }
+    let sender: Option<str> = match field(v, "from") { .Str { value } => if value.len() > 0 { .Some(value.clone()) } else { .None }, _ => .None }
+    let quote: str = match field(v, "quote") { .Str { value } => value.clone(), _ => "" }
+    let thread: Option<str> = match field(v, "thread") { .Str { value } => if value.len() > 0 { .Some(value.clone()) } else { .None }, _ => .None }
+    let parent: Option<str> = match field(v, "parent_id") { .Str { value } => if value.len() > 0 { .Some(value.clone()) } else { .None }, _ => .None }
+    let refs: str = mig_json_str_list(field(v, "refs"))
+    let f: std.json.Value = field(v, "fields")
+    let to_j: str = mig_json_str_list(field(f, "to"))
+    let cc_j: str = mig_json_str_list(field(f, "cc"))
+    let bcc_j: str = mig_json_str_list(field(f, "bcc"))
+    let receipt: i64 = match field(f, "request_read_receipt") { .Bool { value } => if value { 1 } else { 0 }, _ => 0 }
+    let subject: str = match field(f, "subject") { .Str { value } => value.clone(), _ => "" }
+    let body: str = match field(f, "body") { .Str { value } => value.clone(), _ => "" }
+    exec(mut dst, "INSERT OR IGNORE INTO drafts
+        (id, account, revision, mode, sender, recipients, cc, bcc, receipt, subject, body, quote,
+         thread, parent, refs, state, saved_ms, discarded_ms)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+        [.Text(id.clone()), .Text(account.clone()), .Int(revision), .Text(mode), text_or_null(sender),
+         .Text(to_j), .Text(cc_j), .Text(bcc_j), .Int(receipt), .Text(subject), .Text(body), .Text(quote),
+         text_or_null(thread), text_or_null(parent), .Text(refs), .Text(state.clone()), .Int(saved_ms),
+         int_or_null(discarded_ms)])?
+    // Copy draft attachments from `outgoing-blobs/<blob>` (or fallback `blobs/<blob>`).
+    let atts: std.json.Value = field(v, "attachments")
+    let ord: i64 = 0
+    for i in 0..list_len(atts) {
+        let a: std.json.Value = list_at(atts, i)
+        let aid: str = match field(a, "id") { .Str { value } => value.clone(), _ => "" }
+        let aname: str = match field(a, "name") { .Str { value } => value.clone(), _ => "attachment" }
+        let amime: str = match field(a, "mime") { .Str { value } => value.clone(), _ => "application/octet-stream" }
+        let blob_id: str = match field(a, "blob") { .Str { value } => value.clone(), _ => "" }
+        let sha: str = match field(a, "sha256") { .Str { value } => value.clone(), _ => "" }
+        let taken: i64 = match field(a, "taken_ms") { .Number { value } => std.num.parse_i64(value.text) ?? saved_ms, _ => saved_ms }
+        let src_msg: Option<str> = .None
+        let src_part: Option<str> = .None
+        let src_v: std.json.Value = field(a, "source")
+        if list_len(src_v) == 2 {
+            if list_at(src_v, 0) is .Str { value } { src_msg = .Some(value.clone()) }
+            if list_at(src_v, 1) is .Str { value } { src_part = .Some(value.clone()) }
+        }
+        if aid.len() == 0 || !mig_safe_leaf(blob_id) { continue }
+        let bytes_opt: Option<std.bytes.Bytes> = mig_read_file_bounded("${src_dir}/outgoing-blobs/${blob_id}", MIG_FILE_LIMIT)
+        if bytes_opt is .None {
+            bytes_opt = mig_read_file_bounded("${src_dir}/blobs/${blob_id}", MIG_FILE_LIMIT)
+        }
+        if bytes_opt is .Some(bytes) {
+            let bv: [u8] = bytes.view_of()
+            let digest: str = if sha.len() == 64 { sha } else { sha256_hex(bv) }
+            let st = dst.prepare("INSERT OR IGNORE INTO draft_files
+                (draft, id, ordinal, name, mime, size, sha256, taken_ms, source_message, source_part, data)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, coalesce(?11, zeroblob(0)))")?
+            defer { let _ = try st.close() }
+            st.bind_text(1, id)?
+            st.bind_text(2, aid)?
+            st.bind_int(3, ord)?
+            st.bind_text(4, letter.safe_name(aname))?
+            st.bind_text(5, if amime.len() > 0 { amime } else { "application/octet-stream" })?
+            st.bind_u64(6, bv.len)?
+            st.bind_text(7, digest)?
+            st.bind_int(8, taken)?
+            mig_bind_opt_text(mut st, 9, src_msg)?
+            mig_bind_opt_text(mut st, 10, src_part)?
+            st.bind_blob(11, bv)?
+            let _ = st.step()?
+            ord += 1
+        } else {
+            warnings.push("Missing outgoing blob for draft ${id} attachment ${aname}; skipped file bytes.")
+        }
+    }
+}
+
+priv fn mig_copy_drafts(
+    src_dir: str,
+    mut src: sqlite.Db,
+    mut dst: sqlite.Db,
+    now_ms: u64,
+    mut warnings: Vec<str>,
+) needs { sqlite.SqliteSys, std.sys.Fs } fails { sqlite.SqliteError } {
+    let saved_map: Map<str, i64> = Map.new()
+    if mig_has_table(mut src, "draft_saved")? {
+        let st = src.prepare("SELECT id, saved_ms FROM draft_saved")?
+        defer { let _ = try st.close() }
+        while st.step()? { saved_map.insert(st.text(0)?, st.int(1)?) }
+    }
+    if mig_has_table(mut src, "compose_draft")? {
+        let st = src.prepare("SELECT id, a, revision, data FROM compose_draft")?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            let id: str = st.text(0)?
+            let a: str = mig_text0(st, 1)?
+            if id.len() == 0 || !account_exists(mut dst, a)? { continue }
+            let rev: i64 = st.int(2)?
+            let data: str = st.text(3)?
+            let sms: i64 = saved_map.lookup(id) ?? now_ms.to_i64()
+            mig_insert_draft_json(src_dir, mut dst, id, a, rev, data, "open", sms, .None, mut warnings)?
+        }
+    }
+    if mig_has_table(mut src, "discarded_draft")? {
+        let st = src.prepare("SELECT id, a, until_ms, data FROM discarded_draft")?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            let id: str = st.text(0)?
+            let a: str = mig_text0(st, 1)?
+            if id.len() == 0 || !account_exists(mut dst, a)? { continue }
+            let data: str = st.text(3)?
+            let sms: i64 = saved_map.lookup(id) ?? now_ms.to_i64()
+            mig_insert_draft_json(src_dir, mut dst, id, a, 1, data, "discarded", sms, .Some(now_ms.to_i64()), mut warnings)?
+        }
+    }
+    if mig_has_table(mut src, "draft_continues")? {
+        let c_look: str = if mig_has_col(mut src, "draft_continues", "look")? { "coalesce(look, '')" } else { "''" }
+        let st = src.prepare("SELECT id, a, entry, ${c_look} FROM draft_continues")?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            let a: str = st.text(1)?
+            if !account_exists(mut dst, a)? { continue }
+            exec(mut dst, "INSERT OR IGNORE INTO draft_continues (account, entry, draft, look, made_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+                [.Text(a), .Text(st.text(2)?), .Text(st.text(0)?), .Text(mig_text0(st, 3)?), .UInt(now_ms)])?
+        }
+    }
+    if mig_has_table(mut src, "draft_remote")? {
+        let c_other: str = if mig_has_col(mut src, "draft_remote", "other")? { "coalesce(other, '')" } else { "''" }
+        let c_marker: str = if mig_has_col(mut src, "draft_remote", "marker")? { "coalesce(marker, '')" } else { "''" }
+        let st = src.prepare("SELECT id, a, coalesce(server, ''), coalesce(entry, ''), coalesce(mid, ''),
+            saved_rev, saved_ms, state, coalesce(remote_ms, 0), attempt, next_ms, coalesce(reason, ''), force,
+            ${c_other}, ${c_marker} FROM draft_remote")?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            let a: str = st.text(1)?
+            if !account_exists(mut dst, a)? { continue }
+            let saved_rev: i64 = mig_int0(st, 5, 0)?
+            let rs: str = mig_text0(st, 7)?
+            let bstate: str = if rs == "saved" || rs == "conflict" || rs == "deleted" || rs == "sent" || rs == "off" {
+                rs.clone()
+            } else if rs == "saving" || rs == "pending" || rs == "waiting" {
+                if saved_rev > 0 { "saved" } else { "local" }
+            } else { "local" }
+            let unc: i64 = if rs == "saving" { 1 } else { 0 }
+            let keep: i64 = if mig_int0(st, 12, 0)? != 0 { 1 } else { 0 }
+            exec(mut dst, "INSERT OR REPLACE INTO draft_remote
+                (draft, account, state, claim, uncertain, attempt, claimed_rev, mid, marker, server, entry,
+                 saved_rev, saved_ms, remote_ms, other, keep, reason, next_ms)
+                VALUES (?1, ?2, ?3, '', ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                [.Text(st.text(0)?), .Text(a), .Text(bstate), .Int(unc), .Int(mig_int0(st, 9, 0)?),
+                 .Text(mig_text0(st, 4)?), .Text(mig_text0(st, 14)?), .Text(mig_text0(st, 2)?), .Text(mig_text0(st, 3)?),
+                 .Int(saved_rev), int_or_null(mig_opt_int(st, 6)?), .Int(mig_int0(st, 8, 0)?),
+                 .Text(mig_text0(st, 13)?), .Int(keep), .Text(mig_text0(st, 11)?), int_or_null(mig_opt_int(st, 10)?)])?
+        }
+    }
+}
+
+priv fn mig_copy_outbox(
+    src_dir: str,
+    mut src: sqlite.Db,
+    mut dst: sqlite.Db,
+    now_ms: u64,
+    mut warnings: Vec<str>,
+) needs { sqlite.SqliteSys, std.sys.Fs } fails { sqlite.SqliteError } {
+    if !mig_has_table(mut src, "submission")? { return }
+    let c_fail: str = if mig_has_col(mut src, "submission", "failure")? { "failure" } else { "NULL" }
+    let c_any: str = if mig_has_col(mut src, "submission", "anyway")? { "coalesce(anyway, 0)" } else { "0" }
+    let c_us: str = if mig_has_col(mut src, "submission", "unsubscribe_sender")? { "unsubscribe_sender" } else { "NULL" }
+    let c_ul: str = if mig_has_col(mut src, "submission", "unsubscribe_list")? { "unsubscribe_list" } else { "NULL" }
+    let c_sched: str = if mig_has_col(mut src, "submission", "scheduled_ms")? { "scheduled_ms" } else { "NULL" }
+    let c_rel: str = if mig_has_col(mut src, "submission", "released_ms")? { "released_ms" } else { "NULL" }
+    let sql: str = "SELECT id, a, state, due, mid, draft, raw, envelope, sender, name, filing, check_to,
+        reply, confirmed, local_entry, remote_entry, thread, ${c_fail}, ${c_any}, ${c_us}, ${c_ul}, ${c_sched}, ${c_rel}
+        FROM submission ORDER BY id ASC"
+    let st = src.prepare(sql)?
+    defer { let _ = try st.close() }
+    let active_in_flight: u64 = 0
+    while st.step()? {
+        let sid: i64 = st.int(0)?
+        let a: str = mig_text0(st, 1)?
+        if !account_exists(mut dst, a)? { continue }
+        let rs: str = mig_text0(st, 2)?
+        let bstate: str = if rs == "held" || rs == "scheduled" || rs == "uncertain" || rs == "unconfirmed" ||
+            rs == "accepted" || rs == "rejected" || rs == "canceled" {
+            rs.clone()
+        } else {
+            // Never auto-replay an in-flight `submitting` or unknown submission.
+            if rs == "submitting" { active_in_flight += 1 }
+            "uncertain"
+        }
+        let due: i64 = mig_int0(st, 3, now_ms.to_i64())?
+        let mid: str = mig_bare_mid(mig_text0(st, 4)?)
+        if mid.len() == 0 || has_row(mut dst, "SELECT 1 FROM outbox WHERE mid = ?1", [.Text(mid.clone())])? {
+            mid = if mid.len() == 0 { "migrated-sub-${sid}" } else { "${mid}-mig-${sid}" }
+        }
+        let frozen: str = mig_text0(st, 5)?
+        let has_raw: bool = !st.is_null(6)?
+        let envelope: str = mig_text0(st, 7)?
+        let sender: str = mig_text0(st, 8)?
+        let name: str = mig_text0(st, 9)?
+        let rfiling: str = mig_text0(st, 10)?
+        let bfiling: str = if rfiling == "pending" || rfiling == "confirmed" { rfiling }
+            else if bstate == "accepted" && (rfiling == "deciding" || rfiling == "filing" || rfiling == "uncertain") { "pending" }
+            else { "none" }
+        let check_to: Option<str> = mig_opt_text(st, 11)?
+        let reply: i64 = if mig_int0(st, 12, 0)? != 0 { 1 } else { 0 }
+        let confirmed: i64 = mig_int0(st, 13, 0)?
+        let local_entry: Option<str> = mig_opt_text(st, 14)?
+        let remote_entry: Option<str> = mig_opt_text(st, 15)?
+        let thread: Option<str> = mig_opt_text(st, 16)?
+        let failure: Option<str> = mig_opt_text(st, 17)?
+        let anyway: i64 = mig_int0(st, 18, 0)?
+        let us: Option<str> = mig_opt_text(st, 19)?
+        let ul: Option<str> = mig_opt_text(st, 20)?
+        let sched: Option<i64> = mig_opt_int(st, 21)?
+        let rel: Option<i64> = mig_opt_int(st, 22)?
+        let fv: std.json.Value = std.json.decode_value_bytes(frozen, 24) ?? std.json.Value.Null
+        let draft_id: str = match field(fv, "id") { .Str { value } => if value.len() > 0 { value.clone() } else { "migrated-draft-${sid}" }, _ => "migrated-draft-${sid}" }
+        let filed: Option<str> = match local_entry { .Some(le) => .Some(le), .None => remote_entry.clone() }
+        let settled: Option<i64> = if bstate == "accepted" || bstate == "rejected" { .Some(due) } else { .None }
+        let created: i64 = sched ?? due
+        exec(mut dst, "INSERT OR IGNORE INTO outbox
+            (id, account, draft, frozen, sender, state, due_ms, scheduled_ms, released_ms, mid, conversation,
+             reply, created_ms, attempt, name, waiting, failure, remote, filing, filed, settled_ms)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?14, '', ?15, ?16, ?17, ?18, ?19)",
+            [.Int(sid), .Text(a.clone()), .Text(draft_id.clone()), .Text(frozen.clone()), .Text(sender),
+             .Text(bstate.clone()), .Int(due), int_or_null(sched), int_or_null(rel), .Text(mid),
+             text_or_null(thread), .Int(reply), .Int(created),
+             if name.len() > 0 { .Text(name) } else { .Null },
+             text_or_null(failure), text_or_null(remote_entry), .Text(bfiling),
+             text_or_null(filed), int_or_null(settled)])?
+        if dst.changes() == 0 { continue }
+        // Preserve raw RFC 5322 image for non-terminal submissions so nothing unsent is lost.
+        if has_raw && bstate != "accepted" && bstate != "canceled" {
+            let raw: Vec<u8> = st.blob(6)?
+            let ins_r = dst.prepare("INSERT OR REPLACE INTO migrated_submissions_raw (outbox_id, raw, envelope) VALUES (?1, coalesce(?2, zeroblob(0)), ?3)")?
+            defer { let _ = try ins_r.close() }
+            ins_r.bind_int(1, sid)?
+            ins_r.bind_blob(2, raw.view_of())?
+            ins_r.bind_text(3, envelope)?
+            let _ = ins_r.step()?
+        }
+        // Keep a matching `sending` draft row for active submissions if not already migrated.
+        if bstate == "held" || bstate == "scheduled" || bstate == "uncertain" || bstate == "unconfirmed" {
+            if !has_row(mut dst, "SELECT 1 FROM drafts WHERE id = ?1", [.Text(draft_id.clone())])? {
+                mig_insert_draft_json(src_dir, mut dst, draft_id, a.clone(), 1, frozen, "sending", created, .None, mut warnings)?
+            } else {
+                exec(mut dst, "UPDATE drafts SET state = 'sending' WHERE id = ?1 AND state = 'open'", [.Text(draft_id)])?
+            }
+        }
+        if anyway != 0 {
+            exec(mut dst, "INSERT OR IGNORE INTO sent_anyway (op, at_ms) VALUES (?1, ?2)", [.Int(sid), .UInt(now_ms)])?
+        }
+        if check_to is .Some(peer) && peer.len() > 0 {
+            let peer_addr: str = account_address(mut dst, peer)?
+            let conf_ms: Option<i64> = if confirmed != 0 { .Some(due) } else { .None }
+            exec(mut dst, "INSERT OR IGNORE INTO send_checks (op, peer, recipient, reply, confirmed_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+                [.Int(sid), .Text(peer), .Text(peer_addr), .Int(reply), int_or_null(conf_ms)])?
+        }
+        if us is .Some(s) && ul is .Some(l) {
+            let parent_id: str = match field(fv, "parent_id") { .Str { value } => value.clone(), _ => "" }
+            exec(mut dst, "INSERT OR IGNORE INTO list_requests (op, account, sender, list, message) VALUES (?1, ?2, ?3, ?4, ?5)",
+                [.Int(sid), .Text(a), .Text(s), .Text(l), .Text(parent_id)])?
+        }
+    }
+    if active_in_flight > 0 {
+        warnings.push("Marked ${active_in_flight} in-flight submission(s) as 'uncertain' so they will not be replayed automatically.")
+    }
+}
+
+priv fn mig_rebuild_derived(mut dst: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    // 1. Rebuild derived `all` and `flagged` placements (mirrors `core.blood:refresh_thread`).
+    dst.exec("DELETE FROM placements WHERE mailbox IN (SELECT id FROM mailboxes WHERE role IN ('all', 'flagged'));
+        INSERT INTO placements (rid, mailbox)
+        SELECT m.rid, b.id FROM messages m
+        JOIN mailboxes b ON b.account = m.account AND (b.role = 'all' OR (b.role = 'flagged' AND m.starred = 1))
+        WHERE NOT EXISTS (
+            SELECT 1 FROM placements p JOIN mailboxes x ON x.id = p.mailbox
+            WHERE p.rid = m.rid AND x.role IN ('trash', 'junk'));")?
+    // 2. Rebuild `slots` (trigger `org_slot_lift` lifts returned snooze dates on `:inbox`).
+    dst.exec("DELETE FROM slots;
+        INSERT INTO slots (mailbox, account, thread, date, newest, messages, unread, starred, files)
+        SELECT p.mailbox, m.account, m.thread,
+            CASE WHEN p.mailbox = m.account || ':inbox'
+                THEN (SELECT max(last.date) FROM messages last WHERE last.account = m.account AND last.thread = m.thread)
+                ELSE max(m.date) END,
+            (SELECT m2.rid FROM messages m2 JOIN shown p2 ON p2.rid = m2.rid
+             WHERE m2.account = m.account AND m2.thread = m.thread AND p2.mailbox = p.mailbox
+             ORDER BY m2.date DESC, m2.rid DESC LIMIT 1),
+            count(*), sum(m.unread), sum(m.starred), sum(m.files)
+        FROM messages m JOIN shown p ON p.rid = m.rid
+        GROUP BY p.mailbox, m.account, m.thread;")?
+    // 3. Recompute thread message counts and newest message timestamps (keep 0-message stubs losslessly).
+    dst.exec("UPDATE threads SET
+        messages = (SELECT count(*) FROM messages m WHERE m.account = threads.account AND m.thread = threads.id),
+        date = coalesce((SELECT max(m.date) FROM messages m WHERE m.account = threads.account AND m.thread = threads.id), threads.date);")?
+    // 4. Rebuild FTS search index and verify its integrity.
+    dst.exec("DELETE FROM search;
+        INSERT INTO search (rowid, subject, sender, recipients, body, files)
+        SELECT m.rid, m.subject, m.sender || ' ' || m.address, m.recipients || ' ' || m.cc, m.text,
+            coalesce((SELECT group_concat(name, ' ') FROM
+                (SELECT name FROM attachments a WHERE a.rid = m.rid ORDER BY CAST(part AS INTEGER))), '')
+        FROM messages m;
+        INSERT INTO search(search) VALUES('integrity-check');")?
+    // 5. Ensure ORG_VERSION = 2 and bump revision.
+    dst.exec("INSERT INTO meta (k, n) VALUES ('org', 2) ON CONFLICT (k) DO UPDATE SET n = max(n, 2);")?
+    let _ = bump(mut dst)?
+}
+
+priv fn mig_check_integrity(mut db: sqlite.Db) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("PRAGMA integrity_check")?
+    defer { let _ = try st.close() }
+    let first: str = ""
+    while st.step()? {
+        let line: str = st.text(0)?
+        if line != "ok" { return line }
+        first = line
+    }
+    if first == "ok" { "ok" } else { "integrity_check returned no rows" }
+}
+
+priv fn mig_copy_all(
+    src_dir: str,
+    mut src: sqlite.Db,
+    mut dst: sqlite.Db,
+    now_ms: u64,
+    mut rep: MigrateReport,
+) needs { sqlite.SqliteSys, std.sys.Fs } fails { sqlite.SqliteError } {
+    let src_ver: i64 = get_int(mut src, "PRAGMA user_version", [])?
+    init(mut dst)?
+    dst.exec("BEGIN IMMEDIATE")?
+    errdefer rollback_quiet(mut dst)
+    mig_init_aux_tables(mut dst)?
+    let own_addrs: Map<str, bool> = Map.new()
+    let acct_kind: Map<str, str> = Map.new()
+    let box_map: Map<str, str> = Map.new()
+    let box_role: Map<str, str> = Map.new()
+    let flat_box_map: Map<str, str> = Map.new()
+    let place_key_map: Map<str, str> = Map.new()
+
+    mig_copy_accounts(mut src, mut dst, now_ms, mut own_addrs, mut acct_kind)?
+    mig_copy_providers(mut src, mut dst, now_ms, mut own_addrs, mut rep.warnings)?
+    mig_copy_identities(mut src, mut dst, mut own_addrs)?
+    mig_copy_collections(mut src, mut dst, acct_kind, mut box_map, mut box_role, mut flat_box_map, mut place_key_map)?
+    mig_copy_box_extras(mut src, mut dst, box_map, place_key_map)?
+    mig_copy_conversations(mut src, mut dst)?
+    mig_copy_entries(mut src, mut dst, own_addrs)?
+    mig_copy_recipients(mut src, mut dst)?
+    mig_copy_parts(src_dir, mut src, mut dst, mut rep.warnings)?
+    mig_copy_memberships(mut src, mut dst, box_map, box_role)?
+    mig_copy_ops(mut src, mut dst, box_map, now_ms, mut rep.warnings)?
+    mig_copy_drafts(src_dir, mut src, mut dst, now_ms, mut rep.warnings)?
+    mig_copy_outbox(src_dir, mut src, mut dst, now_ms, mut rep.warnings)?
+    mig_copy_organizer(mut src, mut dst, box_map, mut rep.warnings)?
+    mig_copy_post_tables(mut src, mut dst, mut rep.warnings)?
+
+    // Apply DB-backed preferences from Rust's prefs.json inside the same atomic transaction.
+    let prefs: MigratedPrefs = migrate_prefs_read(src_dir, flat_box_map)
+    migrate_prefs_apply_db(mut dst, prefs, now_ms)?
+
+    // Rebuild all derived indexes/tables.
+    mig_rebuild_derived(mut dst)?
+
+    // Populate report counts from the migrated store.
+    rep.accounts = get_int(mut dst, "SELECT count(*) FROM accounts", [])?.to_u64()
+    rep.mailboxes = get_int(mut dst, "SELECT count(*) FROM mailboxes", [])?.to_u64()
+    rep.threads = get_int(mut dst, "SELECT count(*) FROM threads", [])?.to_u64()
+    rep.messages = get_int(mut dst, "SELECT count(*) FROM messages", [])?.to_u64()
+    rep.attachments = get_int(mut dst, "SELECT count(*) FROM attachments", [])?.to_u64()
+    rep.drafts = get_int(mut dst, "SELECT count(*) FROM drafts", [])?.to_u64()
+    rep.ok = true
+
+    // Record migration provenance in `meta`.
+    let summary_json: str = migrate_report_json(rep)
+    exec(mut dst, "INSERT OR REPLACE INTO meta (k, n, v) VALUES ('migrated_from_rust', 1, '1')", [])?
+    exec(mut dst, "INSERT OR REPLACE INTO meta (k, n, v) VALUES ('migrated_at_ms', ?1, ?2)", [.UInt(now_ms), .Text("${now_ms}")])?
+    exec(mut dst, "INSERT OR REPLACE INTO meta (k, n, v) VALUES ('migrated_source_version', ?1, ?2)", [.Int(src_ver), .Text("${src_ver}")])?
+    exec(mut dst, "INSERT OR REPLACE INTO meta (k, n, v) VALUES ('migrated_summary_json', 0, ?1)", [.Text(summary_json)])?
+
+    let check: str = mig_check_integrity(mut dst)?
+    if check != "ok" {
+        rep.ok = false
+        fail sqlite.SqliteError { kind: sqlite.ErrorKind.Corrupt, extended: 11u32, offset: .None, message: "integrity_check failed: ${check}" }
+    }
+    dst.exec("COMMIT")?
+    // Flush WAL completely into the main file before closing and renaming.
+    let _ = try dst.exec("PRAGMA wal_checkpoint(TRUNCATE)")
+    let jm: str = lower((find_text(mut dst, "PRAGMA journal_mode = DELETE", [])? ?? "").trim())
+    if jm != "delete" && jm != "truncate" && jm != "persist" && jm != "memory" && jm != "off" {
+        rep.ok = false
+        fail sqlite.SqliteError { kind: sqlite.ErrorKind.Sql { primary: 1u32 }, extended: 1u32, offset: .None, message: "could not exit WAL mode before rename (got ${jm})" }
+    }
+}
+
+/// Migrates `src_dir/inbox.sqlite` (opened strictly read-only) into `dst_db_path` via
+/// `dst_db_path + ".migrating"` and an atomic rename. Never modifies `src_dir` or overwrites an
+/// existing `dst_db_path`.
+pub fn migrate_rust_db(src_dir: str, dst_db_path: str) -> MigrateReport
+    needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Time } {
+    let rep: MigrateReport = MigrateReport { from_kind: "rust" }
+    let clean_src: str = mig_trim_slash(src_dir)
+    if clean_src.len() == 0 || dst_db_path.len() == 0 || dst_db_path == ":memory:" || dst_db_path.ends_with("/") {
+        rep.error = "invalid migration source or destination path"
+        return rep
+    }
+    let src_db: str = "${clean_src}/inbox.sqlite"
+    if !(std.sys.Fs.exists(src_db) ?? false) {
+        rep.error = "source inbox.sqlite does not exist"
+        return rep
+    }
+    if std.sys.Fs.exists(dst_db_path) ?? true {
+        rep.error = "destination database already exists"
+        return rep
+    }
+    let parent: str = std.path.parent(dst_db_path) ?? ""
+    if parent.len() > 0 && !(std.sys.Fs.exists(parent) ?? false) {
+        let mk_ok: bool = try {
+            let gp: str = std.path.parent(parent) ?? ""
+            if gp.len() > 0 { std.sys.Fs.make_dir_all(gp)? }
+            std.sys.Fs.create_dir_mode(parent, 448)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !mk_ok {
+            rep.error = "could not create destination directory"
+            return rep
+        }
+    }
+    let tmp: str = "${dst_db_path}.migrating"
+    let snap: str = "${dst_db_path}.src-snap"
+    // Clean any stale incomplete artifacts from a prior interrupted attempt.
+    mig_remove_db_files(tmp)
+    mig_remove_db_files(snap)
+    defer mig_remove_db_files(snap)
+    if !mig_snapshot_source(src_db, snap) {
+        rep.error = "could not snapshot source inbox.sqlite read-only"
+        return rep
+    }
+
+    let now_ms: u64 = mig_now_ms()
+    let run_err: str = ""
+    let close_err: bool = false
+    {
+        let src_res: Result<sqlite.Db, sqlite.SqliteError> = try {
+            Result.Ok { value: sqlite.Db.open(snap, .ReadWrite { create: false })? }
+        } catch {
+            e => Result.Err { error: e }
+        }
+        match move src_res {
+            .Err { error } => { run_err = "could not open source inbox.sqlite read-only: ${error.message}" },
+            .Ok { value: src } => {
+                defer { sqlite.Db.close(move src) ?? () }
+                let dst_res: Result<sqlite.Db, sqlite.SqliteError> = try {
+                    Result.Ok { value: sqlite.Db.open(tmp, .ReadWrite { create: true })? }
+                } catch {
+                    e => Result.Err { error: e }
+                }
+                match move dst_res {
+                    .Err { error } => { run_err = "could not create staging database: ${error.message}" },
+                    .Ok { value: dst } => {
+                        try {
+                            mig_copy_all(clean_src, mut src, mut dst, now_ms, mut rep)?
+                        } catch {
+                            e => {
+                                rep.ok = false
+                                run_err = "migration failed: ${e.message}"
+                            }
+                        }
+                        close_err = try { sqlite.Db.close(move dst)?; false } catch { sqlite.SqliteError { .. } => true }
+                    },
+                }
+            },
+        }
+    }
+    if run_err.len() > 0 || !rep.ok || close_err {
+        mig_remove_db_files(tmp)
+        rep.ok = false
+        rep.error = if run_err.len() > 0 { run_err }
+            else if close_err { "could not close staging database cleanly" }
+            else { "migration did not complete" }
+        return rep
+    }
+    // Remove any lingering sidecar files before atomically publishing the single-file DB.
+    mig_remove_quiet("${tmp}-wal")
+    mig_remove_quiet("${tmp}-shm")
+    mig_remove_quiet("${tmp}-journal")
+    let renamed: bool = try {
+        std.sys.Fs.rename(tmp, dst_db_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !renamed {
+        mig_remove_db_files(tmp)
+        rep.ok = false
+        rep.error = "could not atomically rename staging database into place"
+        return rep
+    }
+    rep
+}

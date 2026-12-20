@@ -1,0 +1,181 @@
+/// The Crypt v1 client transport (docs/api.md "The socket", inbox-api `wire.rs`): one WebSocket
+/// from this computer's app to this computer's service, over `libs/ws` on loopback alone. One
+/// `Link` is one connection. It never reconnects and never asks a command twice: a command whose
+/// reply did not come is the caller's to read again or ask again under its own key.
+///
+/// This file is the shared spine: the limits, the link's types and the primitives both halves
+/// use. `wire.blood` is the pure half (grammar, envelope, routing, the bounded queue) and
+/// `conn.blood` the socket half (connect, request, submit, poll, close).
+namespace relay
+
+/// The one protocol number this client speaks (`wire::PROTOCOL`): a hello with another is refused.
+pub const PROTOCOL: u64 = 1
+/// The largest frame either side takes (`wire::FRAME_LIMIT`, 32 MiB).
+pub const FRAME_LIMIT: u64 = 33554432
+/// The longest command text: the frame limit less room for the envelope around it (an id, an
+/// `at` and a `key` come to under 200 bytes).
+pub const COMMAND_LIMIT: u64 = 33554176
+/// The longest `at` or `key` (`wire::ENVELOPE_LIMIT`).
+pub const ENVELOPE_LIMIT: u64 = 64
+/// Requests one connection may have waiting (`inbox_api::MAX_REQUESTS`): one more is answered Full.
+pub const MAX_REQUESTS: u64 = 16
+/// A registration's Bearer secret: 43 base64url characters of 32 random bytes.
+pub const GRANT_LEN: u64 = 43
+/// The service listens on 49731 and up, or a port the system picks: never a privileged one.
+pub const PORT_MIN: u64 = 1024
+/// The only path the socket is at.
+pub const CONNECT_PATH: str = "/api/connect"
+/// The only origin a link goes to: plain `ws` on this computer's IPv4 loopback, by number.
+pub const LOOPBACK: str = "ws://127.0.0.1:"
+
+/// Frames the service sent by itself that are kept for `poll`, in count and in bytes. One more
+/// is counted, not kept, and said once as `refresh_required` (the service's own word for
+/// missed frames). Replies are never dropped: MAX_REQUESTS bounds them.
+pub const QUEUE_FRAMES: u64 = 1024
+pub const QUEUE_BYTES: u64 = 8388608
+
+/// How long the TCP connect and the upgrade may take, and then the hello.
+pub const CONNECT_MS: u64 = 5000
+pub const HELLO_MS: u64 = 5000
+/// How long the engine has to say `ready` after its hello.
+pub const READY_MS: u64 = 30000
+/// How long `request` waits for its reply before it gives the wait up (never the link): the
+/// reply, when it comes, is read through `poll` as its whole `reply` frame. Longer than the
+/// engine gives a mail server (90 s for a write), so the engine's own fault is heard first.
+pub const REPLY_MS: u64 = 120000
+/// The longest single read: waits are cut into slices so quiet time is counted as it passes.
+pub const SLICE_MS: u64 = 1000
+/// The service pings every 20 s. A read that still finds nothing after this long of reading
+/// with nothing heard: the link is lost.
+pub const SILENT_NS: u64 = 60000000000
+/// Half of that with nothing heard: this side pings once. A service that is only quiet
+/// answers, and one that closes clients it does not hear from has heard from this one.
+pub const PROBE_NS: u64 = 30000000000
+/// Reads further apart than this are the caller's absence (a sleep), not the service's silence.
+pub const AWAY_NS: u64 = 10000000000
+
+/// What a request the service is not asked, or one it stopped under, is answered with, in the
+/// service's own words: a command or key that is not one, too many waiting, the engine stopped.
+pub const INVALID: str = "{\"err\":\"Invalid\"}"
+pub const FULL: str = "{\"err\":\"Full\"}"
+pub const CLOSED: str = "{\"err\":\"Closed\"}"
+
+/// Commands this client never asks, whoever calls: the other-Macs list (asking it also subscribes
+/// the socket to `mesh` frames) and those that may delegate to a model. Blood Crypt has no built-in AI
+/// and no multi-device path.
+pub const BLOCKED: [str; 8] = [
+    "Mesh", "ConnectOpenCode", "DisconnectOpenCode", "OpenCodeStatus", "SetOpenCodeModel",
+    "WriteDraft", "SuggestReplies", "ReadRule"
+]
+/// And three that are a model's or an agent's only by what they carry: the command, the member
+/// of its data that says so ("" for the variant the data itself is) and what it says.
+pub const BLOCKED_INSIDE: [(str, str, str); 3] = [
+    ("Know", "", "Write"), ("Know", "", "Interpret"), ("Unsubscribe", "how", "Agent")
+]
+
+/// Where a link is in its life.
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    /// Upgraded: the first text frame must be `hello`.
+    Greeting
+    /// `hello` accepted: `ready` or `startup_failed` comes next.
+    Starting
+    /// `ready` heard: commands go out and replies come back.
+    Open
+    /// Over. The service stopped or closed, the socket failed, it fell silent, or a frame was not
+    /// this protocol's. Nothing is read or written again; the caller closes the link.
+    Ended
+}
+
+/// What `Session.ask` decides about one command.
+@derive(Eq)
+pub enum Asked {
+    /// Write exactly this frame, once: its reply is now awaited.
+    Frame { text: str }
+    /// Nothing is written and nothing changed: this is the request's result (INVALID or FULL).
+    Refused { result: str }
+}
+
+/// The pure half of a link: everything but the socket. `wire.blood` owns every transition.
+pub struct Session {
+    phase: Phase = .Greeting
+    /// The hello frame as it arrived, for the caller (`version`, `account_count`).
+    hello: str = ""
+    /// hello's `server`: named as `at` on every command. None from a service that has no id.
+    server: Option<str> = .None
+    /// This connection's key prefix: 16 Crockford base32 characters of 80 random bits.
+    nonce: str = ""
+    /// The last id given to a command. Ids count up from 1 and are never used twice.
+    serial: u64 = 0
+    /// The id whose reply `request` is waiting for, while it waits for one.
+    awaited: Option<u64> = .None
+    /// Ids written that no `request` waits for (it gave the wait up, or never waited), and the
+    /// replies to such that came and are not polled yet, each as its whole frame. Together they
+    /// are the replies this link is owed or holds: MAX_REQUESTS at most.
+    owed: Vec<u64> = []
+    replies: Vec<str> = []
+    /// Frames the service sent by itself that are not polled yet, oldest first, and their bytes.
+    queue: Vec<str> = []
+    queue_bytes: u64 = 0
+    /// Such frames dropped since the queue filled. While it is not 0 every further one is dropped
+    /// too, so what `poll` hears stays in order: the queue, then one `refresh_required`.
+    missed: u64 = 0
+    /// Nanoseconds of attentive reading since a frame was last heard, when the socket was last
+    /// read, and whether this side has pinged since.
+    quiet_ns: u64 = 0
+    read_ns: Option<u64> = .None
+    probed: bool = false
+}
+
+/// One connection to the service. Linear: every path ends in `close` (a caller writes
+/// `defer relay.close(move link)` once it has one).
+pub linear struct Link {
+    client: ws.WsClient
+    session: Session
+}
+
+/// The link is over and nothing more will come: what every later call fails with. `Timeout`
+/// is kept for a wait that ran out on a link that is still up.
+pub fn lost() -> ws.WsError {
+    ws.WsError.Closed { code: 1006, reason: "" }
+}
+
+/// `err` with nothing in it but its kind and numbers. Whatever text the socket layer or the
+/// service put in an error (a close reason, an errno's words) stays out of every caller's hands.
+pub fn sealed(err: ws.WsError) -> ws.WsError {
+    match err {
+        .BadUrl { .. } => ws.WsError.BadUrl { url: "<redacted>" }
+        .Dns { .. } => ws.WsError.Dns { why: "dns" }
+        .Connect { .. } => ws.WsError.Connect { why: "connect" }
+        .Tls { .. } => ws.WsError.Tls { why: "tls" }
+        .Handshake { status, .. } => ws.WsError.Handshake { status, why: "upgrade" }
+        .Protocol { .. } => ws.WsError.Protocol { why: "socket" }
+        .Closed { code, .. } => ws.WsError.Closed { code, reason: "" }
+        .FrameTooLarge { len, max } => ws.WsError.FrameTooLarge { len, max }
+        .Timeout => ws.WsError.Timeout
+        .Io { .. } => ws.WsError.Io { why: "io" }
+        .Unwired => ws.WsError.Unwired
+    }
+}
+
+/// What a read or write that failed on an open link is raised as: `sealed`, but a socket call
+/// that timed out is `lost()`. The link is over either way, and `Timeout` alone must mean it
+/// is not.
+pub fn broken(err: ws.WsError) -> ws.WsError {
+    if err is .Timeout { return lost() }
+    sealed(err)
+}
+
+/// The monotonic instant `ms` after `now_ns`, never wrapping.
+pub fn deadline_after(now_ns: u64, ms: u64) -> u64 {
+    let span: u64 = if ms > std.u64.MAX / 1000000 { std.u64.MAX } else { ms * 1000000 }
+    if span > std.u64.MAX - now_ns { std.u64.MAX } else { now_ns + span }
+}
+
+/// How long one read may wait before `deadline_ns`: at least a millisecond (the socket layer
+/// reads nothing in a wait of 0) and at most a slice. 0 once the deadline has passed.
+pub fn slice_ms(now_ns: u64, deadline_ns: u64) -> u64 {
+    if now_ns >= deadline_ns { return 0 }
+    let left: u64 = (deadline_ns - now_ns) / 1000000
+    if left == 0 { 1 } else if left > SLICE_MS { SLICE_MS } else { left }
+}

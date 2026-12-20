@@ -1,0 +1,203 @@
+/// Answers to draft jobs (draft_remote.blood): what a provider did with a claimed save or
+/// retire, written to the draft's record and its continuation link. A message the transport
+/// just replaced or deleted at the provider leaves the store with the answer.
+namespace post
+
+/// A provider key or id as an answer names it: 1..=1024 bytes, none a control byte.
+fn dj_key_ok(key: str) -> bool {
+    if key.len() == 0 || key.len() > 1024 { return false }
+    for i in 0..key.len() {
+        let b: u8 = key.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+/// Why a try did not go, in the wire's words; anything else is "other".
+fn dj_waiting(reason: str) -> str {
+    if reason == "offline" || reason == "signIn" || reason == "serverRefusing" || reason == "rateLimited" || reason == "unavailable" {
+        return reason.clone()
+    }
+    "other"
+}
+
+/// A refusal's word as it is kept: letters and digits, at most 32; anything else is "server".
+fn dj_why(why: str) -> str {
+    if why.len() == 0 || why.len() > 32 { return "server" }
+    for i in 0..why.len() {
+        let b: u8 = why.byte(i)
+        let plain: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !plain { return "server" }
+    }
+    why.clone()
+}
+
+/// Takes the account's provider draft `entry` out of the store: the transport just replaced
+/// or deleted it at the provider, so no pull has to say so first. Only a message that is its
+/// account's own draft is touched (`CD_SERVER_DRAFT`); its copies in the Drafts place go, and
+/// the message with its last copy. Answers whether mail changed: the caller moves the
+/// revision on once.
+fn dj_forget(mut db: sqlite.Db, account: str, entry: str, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if entry.len() == 0 { return false }
+    let found: Option<i64> = find_int(mut db, "SELECT m.rid FROM messages m WHERE m.account = ?1 AND m.id = ?2 AND ${CD_SERVER_DRAFT}",
+        [.Text(account.clone()), .Text(entry.clone())])?
+    let .Some(rid) = found else { return false }
+    // A Gmail message has one copy and no place of its own; an IMAP copy lies in its mailbox.
+    exec(mut db, "DELETE FROM copies WHERE rid = ?1 AND (place = ''
+            OR place IN (SELECT key FROM places WHERE account = ?2 AND role = 'drafts'))",
+        [.Int(rid), .Text(account.clone())])?
+    if !has_row(mut db, "SELECT 1 FROM copies WHERE rid = ?1", [.Int(rid)])? {
+        forget_message(mut db, rid, now_ms)?
+        return true
+    }
+    // The same message still lies elsewhere: it becomes what those copies say.
+    if !unresolved(mut db, rid)? && restate(mut db, rid)? {
+        let thread: str = find_text(mut db, "SELECT thread FROM messages WHERE rid = ?1", [.Int(rid)])? ?? ""
+        if thread.len() > 0 { refresh_thread(mut db, account, thread)? }
+    }
+    true
+}
+
+/// Makes `entry` the provider draft that `draft` stands for: its continuation link moves
+/// there (keeping the look of a provider draft it began as), or is made. A draft that was
+/// deleted unsent stands for nothing (`CD_LIVE`): no link, and its copy lists as the
+/// provider's own. Invalid when another draft that still stands is linked to that message:
+/// the answer named a copy that is not this draft's.
+fn dj_link(mut db: sqlite.Db, account: str, draft: str, entry: str, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !has_row(mut db, "SELECT 1 FROM drafts WHERE id = ?1 UNION ALL SELECT 1 FROM outbox WHERE draft = ?1 AND state <> 'canceled'",
+            [.Text(draft.clone())])? { return }
+    let holder: Option<str> = find_text(mut db, "SELECT draft FROM draft_continues WHERE account = ?1 AND entry = ?2",
+        [.Text(account.clone()), .Text(entry.clone())])?
+    if holder is .Some(other) {
+        if other == draft { return }
+        if has_row(mut db, "SELECT 1 FROM draft_continues k WHERE k.account = ?1 AND k.entry = ?2 AND ${CD_LIVE}",
+                [.Text(account.clone()), .Text(entry.clone())])? { fail invalid() }
+        exec(mut db, "DELETE FROM draft_continues WHERE account = ?1 AND entry = ?2", [.Text(account.clone()), .Text(entry.clone())])?
+    }
+    exec(mut db, "UPDATE draft_continues SET entry = ?3 WHERE draft = ?1 AND account = ?2",
+        [.Text(draft.clone()), .Text(account.clone()), .Text(entry.clone())])?
+    if db.changes() == 0 {
+        exec(mut db, "INSERT INTO draft_continues (account, entry, draft, look, made_ms) VALUES (?1, ?2, ?3, '', ?4)",
+            [.Text(account.clone()), .Text(entry.clone()), .Text(draft.clone()), .UInt(now_ms)])?
+    }
+}
+
+/// A save was answered: the account holds the claimed revision in the provider draft
+/// `server`, as the message `entry`. The link follows, and what the save replaced (the copy
+/// before it, the provider draft it continued, a version the person kept this one over)
+/// leaves the store. Answers whether mail changed.
+fn dj_saved(mut db: sqlite.Db, row: dj_Row, server: str, entry: str, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let linked: str = find_text(mut db, "SELECT entry FROM draft_continues WHERE draft = ?1 AND account = ?2",
+        [.Text(row.draft.clone()), .Text(row.account.clone())])? ?? ""
+    let overwritten: str = if row.state == "conflict" && row.keep { row.other.clone() } else { "" }
+    exec(mut db, "UPDATE draft_remote SET claim = '', uncertain = 0, target = '', state = 'saved', server = ?2, entry = ?3,
+            saved_rev = claimed_rev, saved_ms = ?4, keep = 0, other = '', remote_ms = 0, reason = '', next_ms = NULL, settled_ms = ?4
+        WHERE id = ?1", [.Int(row.id), .Text(server.clone()), .Text(entry.clone()), .UInt(now_ms)])?
+    dj_link(mut db, row.account, row.draft, entry, now_ms)?
+    let changed: bool = false
+    let replaced: Vec<str> = [linked, row.entry.clone(), overwritten]
+    for old in replaced {
+        if old.len() > 0 && old != entry && dj_forget(mut db, row.account, old, now_ms)? { changed = true }
+    }
+    changed
+}
+
+/// A retire ended: the copy was deleted, or was no longer there to delete. Its message leaves
+/// the store in the transaction that forgets the link (as `continued_finish` asks), and the
+/// record of the copy goes with it: a draft that an Undo brought back meanwhile is a draft
+/// the account has no copy of, saved anew at the person's next flush. Answers whether mail
+/// changed.
+fn dj_retired(mut db: sqlite.Db, row: dj_Row, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let changed: bool = dj_forget(mut db, row.account, row.target, now_ms)?
+    let _ = continued_finish(mut db, row.account, row.target)?
+    exec(mut db, "DELETE FROM draft_remote WHERE id = ?1", [.Int(row.id)])?
+    changed
+}
+
+/// Ends a save with what the provider said of the copy: 'deleted' or 'sent'. A "keep this
+/// one" is spent with it.
+fn dj_stop(mut db: sqlite.Db, id: i64, state: str, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "UPDATE draft_remote SET claim = '', uncertain = 0, target = '', state = ?2, keep = 0, reason = '',
+            next_ms = NULL, settled_ms = ?3 WHERE id = ?1", [.Int(id), .Text(state.clone()), .UInt(now_ms)])?
+}
+
+/// Where the draft's provider work stands now; "retired" when its record went.
+fn dj_state(mut db: sqlite.Db, was: dj_Row) -> DraftJobState needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let .Some(now) = dj_load(mut db, was.id)? else {
+        return DraftJobState { id: was.id, account: was.account.clone(), draft: was.draft.clone(), state: "retired", attempt: was.attempt }
+    }
+    DraftJobState {
+        id: now.id,
+        account: now.account.clone(),
+        draft: now.draft.clone(),
+        state: now.state.clone(),
+        claim: now.claim.clone(),
+        uncertain: now.uncertain,
+        attempt: now.attempt,
+    }
+}
+
+/// Records what became of try `attempt` of job `id`. An answer for another try settles
+/// nothing (Stale); an uncertain try takes its answer like one in flight. Whatever the draft
+/// did meanwhile (edited, discarded, brought back, sent) the answer is recorded as it is: it
+/// says what the provider holds, and the next claim derives the rest.
+pub fn dj_finish(mut db: sqlite.Db, id: i64, attempt: i64, outcome: DraftOutcome, now_ms: u64) -> DraftJobState needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if now_ms > 4611686018427387904 { fail invalid() }
+    let .Some(row) = dj_load(mut db, id)? else { fail invalid() }
+    if attempt < 1 || attempt != row.attempt || row.claim.len() == 0 { fail stale() }
+    let save: bool = row.claim == "save"
+    let changed: bool = false
+    match outcome {
+        .Saved { server, entry, remote, size, hash } => {
+            if !save || !dj_key_ok(entry) || (server.len() > 0 && !dj_key_ok(server)) { fail invalid() }
+            changed = dj_saved(mut db, row, server, entry, now_ms)?
+            exec(mut db, "UPDATE draft_remote SET saved_remote=?2, saved_size=?3, saved_hash=?4 WHERE id=?1",
+                [.Int(id), .Text(remote.clone()), .UInt(size), .Text(hash.clone())])?
+        },
+        .Conflict { remote_at_ms, other, server } => {
+            if !save || (server != "" && !dj_key_ok(server)) || (other.len() > 0 && !dj_key_ok(other)) { fail invalid() }
+            // A "keep this one" was over the version known then: this one is another.
+            let at: i64 = if remote_at_ms > 0 { remote_at_ms } else { 0 }
+            exec(mut db, "UPDATE draft_remote SET claim = '', uncertain = 0, target = '', state = 'conflict', remote_ms = ?2,
+                    other = ?3, keep = 0, reason = '', next_ms = NULL, settled_ms = ?4,
+                    server = CASE WHEN ?5 = '' THEN server ELSE ?5 END WHERE id = ?1",
+                [.Int(id), .Int(at), .Text(other.clone()), .UInt(now_ms), .Text(server.clone())])?
+        },
+        .Gone => {
+            if save { dj_stop(mut db, id, "deleted", now_ms)? } else { changed = dj_retired(mut db, row, now_ms)? }
+        },
+        .Sent => {
+            if !save { fail invalid() }
+            dj_stop(mut db, id, "sent", now_ms)?
+        },
+        .Retired => {
+            if save { fail invalid() }
+            changed = dj_retired(mut db, row, now_ms)?
+        },
+        .NotSent { reason, retry_ms } => {
+            // Not before the next flush: the one that could not write must not ask again.
+            let wait: u64 = std.num.min<u64>(std.num.max<u64>(now_ms + DJ_SHORTEST_WAIT_MS, retry_ms), now_ms + DJ_LONGEST_WAIT_MS)
+            // Only a save's wait is the draft's own to say; a retire's draft is gone or put away.
+            let said: str = if save { dj_waiting(reason) } else { "" }
+            exec(mut db, "UPDATE draft_remote SET claim = '', uncertain = 0, target = '', next_ms = ?3, settled_ms = ?4,
+                    reason = CASE WHEN state = 'off' THEN reason ELSE ?2 END
+                WHERE id = ?1", [.Int(id), .Text(said), .UInt(wait), .UInt(now_ms)])?
+        },
+        .Refused(why) => {
+            if save {
+                // Of this revision only: a changed draft is tried again. A conflict stays one.
+                exec(mut db, "UPDATE draft_remote SET claim = '', uncertain = 0, target = '', keep = 0, reason = ?2, next_ms = NULL,
+                        settled_ms = ?3, state = CASE WHEN state IN ('conflict', 'deleted') THEN state ELSE 'off' END
+                    WHERE id = ?1", [.Int(id), .Text(dj_why(why)), .UInt(now_ms)])?
+            } else {
+                // The copy stays for a later flush to ask again, never the same one.
+                exec(mut db, "UPDATE draft_remote SET claim = '', uncertain = 0, target = '', next_ms = ?2, settled_ms = ?3,
+                        reason = CASE WHEN state = 'off' THEN reason ELSE '' END
+                    WHERE id = ?1", [.Int(id), .UInt(now_ms + DJ_SHORTEST_WAIT_MS), .UInt(now_ms)])?
+            }
+        },
+        .Uncertain => exec(mut db, "UPDATE draft_remote SET uncertain = 1 WHERE id = ?1", [.Int(id)])?,
+    }
+    if changed { let _ = bump(mut db)? }
+    dj_state(mut db, row)?
+}

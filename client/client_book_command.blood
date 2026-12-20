@@ -1,0 +1,266 @@
+/// The local worker answers the sign-in client commands from its in-memory book,
+/// in the Rust service's shapes and without asking Google. Only --setup-stdio may
+/// add, check, rename or remove an entry. A window's worker only lists what its own
+/// sign-ins used. No secret leaves the book, and none of these commands reaches the
+/// store's command path or the service.
+namespace crypt
+
+/// The sign-in client command `command` names, or "" when another handler owns it.
+priv fn bookc_named(command: str) -> str {
+    if command == "\"ListGoogleClients\"" { return "ListGoogleClients" }
+    if command == "\"SignInClients\"" { return "SignInClients" }
+    let c = std.json.Cursor.new(command)
+    let .Some(f) = (c.next_field() ?? .None) else { return "" }
+    for name in ["AddGoogleClient", "CheckGoogleClient", "ListGoogleClients", "SignInClients",
+                 "RenameGoogleClient", "RemoveGoogleClient", "AddMicrosoftRegistration", "DiscoverAccount"] {
+        if f.key_eq(name) { return name.clone() }
+    }
+    ""
+}
+
+/// Refuse any non-object value, unknown member or repeated member name.
+priv fn bookc_fields(v: std.json.Value, allowed: Vec<str>) fails { post.Fault } {
+    let .Object { keys, values } = v else { fail post.invalid() }
+    if keys.len() > allowed.len() || keys.len() != values.len() { fail post.invalid() }
+    for i in 0..keys.len() {
+        if !allowed.contains(keys.get(i)) { fail post.invalid() }
+        for j in 0..i { if keys.get(j) == keys.get(i) { fail post.invalid() } }
+    }
+}
+
+/// Start `{"ok":{"<tag>":` on a fresh JSON writer.
+priv fn bookc_open(tag: str) -> post.Out {
+    let o = post.Out.new()
+    o.obj()
+    o.key("ok")
+    o.obj()
+    o.key(tag)
+    o
+}
+
+/// Close the two outer objects opened by `bookc_open` and finish the JSON line.
+priv fn bookc_close(move o: post.Out) -> str {
+    o.end_obj()
+    o.end_obj()
+    o.finish()
+}
+
+/// The sorted display names of the accounts in `ids`. A window's own removal names the
+/// accounts still using an entry the same way its list does (signin_apps_work.blood).
+fn bookc_names(mut db: sqlite.Db, logins: Vec<SignIn>, ids: Vec<str>) -> Vec<str>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let names: Vec<str> = []
+    for id in ids {
+        if post.account_remote(mut db, id)? is .Some(r) && r.name != "" {
+            names.push(r.name)
+            continue
+        }
+        let found = id.clone()
+        for s in logins {
+            if s.account == id && s.address != "" { found = s.address.clone(); break }
+        }
+        names.push(found)
+    }
+    names.sort()
+    names
+}
+
+/// Write a `GoogleClientChecked` answer with optional problem JSON and project.
+priv fn bookc_checked(problem: Option<str>, project: Option<str>) -> str {
+    let o = bookc_open("GoogleClientChecked")
+    o.obj()
+    match problem {
+        .Some(raw) => o.field_raw("problem", raw)
+        .None => o.field_null("problem")
+    }
+    o.field_opt_text("project", project)
+    o.field_bool("asked_google", false)
+    o.end_obj()
+    bookc_close(move o)
+}
+
+/// Parse a `GoogleClientSource` variant, failing `post.Fault` on bad JSON shape.
+priv fn bookc_source(v: std.json.Value) -> std.Result<provider.ConsentClient, str> fails { post.Fault } {
+    let src = post.as_variant(v)?
+    if src.name == "Download" {
+        let text = post.as_text(src.value)?
+        let client = book_download(text) catch { p => return .Err(bookc_checked(.Some(p.json()), .None)) }
+        return .Ok(move client)
+    }
+    if src.name == "Parts" {
+        bookc_fields(src.value, ["client_id", "secret"])?
+        let client_id = post.want_text(src.value, "client_id")?
+        let secret = post.want_text(src.value, "secret")?
+        let client = book_parts(client_id, secret) catch { p => return .Err(bookc_checked(.Some(p.json()), .None)) }
+        return .Ok(move client)
+    }
+    fail post.invalid()
+}
+
+/// Add a Google OAuth client after checking its shape offline.
+priv fn bookc_add_google(mut book: ClientBook, args: std.json.Value) -> str
+    needs { std.sys.Time, std.sys.Random } fails { post.Fault } {
+    bookc_fields(args, ["name", "source", "domain", "api_base"])?
+    if !(post.field(args, "api_base") is .Null) { fail post.invalid() }
+    let .Some(name) = book_name(post.want_text(args, "name")?) else { fail post.invalid() }
+    if !book.name_free("", name) { fail post.invalid() }
+    let domain = ""
+    if post.opt_text(args, "domain")? is .Some(raw) && raw.trim() != "" {
+        domain = book_domain(raw)
+        if domain != "*" {
+            let .Some(organization) = post.dc_address_domain("mail@${domain}") else { fail post.invalid() }
+            domain = organization
+        }
+    }
+    let random = std.sys.Random.bytes(32) catch { _ => fail post.invalid() }
+    if random.len() != 32 { fail post.invalid() }
+    let id = post.uuid_from(post.b64_encode(random.view_of()))
+    let parsed = bookc_source(post.field(args, "source"))?
+    let client = match move parsed { .Ok(c) => c, .Err(checked) => return checked }
+    match book.save(id, name, domain, move client, wall_ms()) {
+        .Added { at } => {
+            let o = bookc_open("GoogleClientAdded")
+            book.google[at].write([], mut o)
+            bookc_close(move o)
+        }
+        .Exists { name: existing } => {
+            let o = bookc_open("GoogleClientExists")
+            o.obj()
+            o.field_text("name", existing)
+            o.end_obj()
+            bookc_close(move o)
+        }
+        .Full => "{\"err\":\"Full\"}"
+    }
+}
+
+/// Check an already-added or candidate Google OAuth client offline.
+priv fn bookc_check_google(book: ClientBook, args: std.json.Value) -> str fails { post.Fault } {
+    bookc_fields(args, ["client", "api_base"])?
+    if !(post.field(args, "api_base") is .Null) { fail post.invalid() }
+    let which = post.as_variant(post.field(args, "client"))?
+    if which.name == "Added" {
+        let .Some(i) = book.client_at(post.as_text(which.value)?) else { fail post.stale() }
+        if !book.google[i].checked {
+            // Seen only at a window sign-in: the book has no secret of this client to check.
+            let missing: BookProblem = .WrongSecret
+            return bookc_checked(.Some(missing.json()), .Some(book.google[i].project.clone()))
+        }
+        return bookc_checked(.None, .Some(book.google[i].project.clone()))
+    }
+    if which.name == "New" {
+        let parsed = bookc_source(which.value)?
+        let client = match move parsed { .Ok(c) => c, .Err(checked) => return checked }
+        defer client.wipe()
+        return bookc_checked(.None, .Some(book_project(client.id())))
+    }
+    fail post.invalid()
+}
+
+/// Dispatch one decoded sign-in client command against the book.
+priv fn bookc_run(mut db: sqlite.Db, mut book: ClientBook, logins: Vec<SignIn>, manage: bool,
+                  name: str, args: std.json.Value) -> str
+    needs { sqlite.SqliteSys, std.sys.Time, std.sys.Random } fails { post.Fault, sqlite.SqliteError } {
+    if name == "ListGoogleClients" {
+        if !(args is .Null) { fail post.invalid() }
+        let o = bookc_open("GoogleClients")
+        o.list()
+        for i in book.client_order() {
+            book.google[i].write(bookc_names(mut db, logins, book.users(logins, book.google[i].id))?, mut o)
+        }
+        o.end_list()
+        return bookc_close(move o)
+    }
+    if name == "SignInClients" {
+        if !(args is .Null) { fail post.invalid() }
+        let o = bookc_open("SignInClients")
+        o.list()
+        for i in book.client_order() {
+            book.google[i].write_sign_in(bookc_names(mut db, logins, book.users(logins, book.google[i].id))?, mut o)
+        }
+        for i in book.app_order() {
+            book.apps[i].write_sign_in(bookc_names(mut db, logins, book.users(logins, book.apps[i].id))?, mut o)
+        }
+        o.end_list()
+        return bookc_close(move o)
+    }
+    if !manage { fail post.invalid() }
+    if name == "DiscoverAccount" {
+        bookc_fields(args, ["address"])?
+        let discovery = post.dc_discovery(post.want_text(args, "address")?)
+        let o = bookc_open("DiscoveredAccount")
+        o.obj()
+        o.key("discovery")
+        post.dc_write_discovery(mut o, discovery)
+        o.key("google_clients")
+        o.list()
+        if discovery.provider is .Google && post.dc_address_domain(discovery.address) is .Some(domain) {
+            // Known organisation clients come first. A client without a known
+            // organisation ("*") cannot match an unsigned-in account.
+            let order = book.client_order()
+            for internal in [true, false] {
+                for i in order {
+                    if book.google[i].domain != (if internal { domain.clone() } else { "" }) { continue }
+                    o.obj()
+                    o.key("client")
+                    book.google[i].write([], mut o)
+                    o.field_bool("internal", internal)
+                    o.end_obj()
+                }
+            }
+        }
+        o.end_list()
+        o.end_obj()
+        return bookc_close(move o)
+    }
+    if name == "AddGoogleClient" { return bookc_add_google(mut book, args)? }
+    if name == "CheckGoogleClient" { return bookc_check_google(book, args)? }
+    if name == "RenameGoogleClient" {
+        bookc_fields(args, ["client", "name"])?
+        book.rename(post.want_text(args, "client")?, post.want_text(args, "name")?)?
+        return "{\"ok\":\"Configured\"}"
+    }
+    if name == "RemoveGoogleClient" {
+        bookc_fields(args, ["client"])?
+        let using = book.remove(logins, post.want_text(args, "client")?)?
+        if using.len() == 0 { return "{\"ok\":\"Removed\"}" }
+        let names = bookc_names(mut db, logins, using)?
+        let o = bookc_open("GoogleClientInUse")
+        o.obj()
+        o.key("accounts")
+        o.list()
+        for account in names { o.text(account) }
+        o.end_list()
+        o.end_obj()
+        return bookc_close(move o)
+    }
+    if name == "AddMicrosoftRegistration" {
+        bookc_fields(args, ["app", "tenant"])?
+        let app = std.text.ascii_lower_str(post.want_text(args, "app")?)
+        let tenant = post.want_text(args, "tenant")?
+        if !provider.ms_client_id_ok(app) || !book_tenant_ok(tenant) {
+            fail post.refusal("InvalidRequest", "msClientInvalid")
+        }
+        if !tenant.eq_ignore_ascii_case("common") { fail post.invalid() }
+        if book.app_for(app, "common", wall_ms()) is .None { return "{\"err\":\"Full\"}" }
+        return "{\"ok\":\"Configured\"}"
+    }
+    fail post.invalid()
+}
+
+/// Answer a sign-in client command from the local worker's in-memory book, or
+/// `.None` when `command` is for another handler.
+fn book_command(mut db: sqlite.Db, mut book: ClientBook, logins: Vec<SignIn>, manage: bool, command: str) -> Option<str>
+    needs { sqlite.SqliteSys, std.sys.Time, std.sys.Random } {
+    let name = bookc_named(command)
+    if name == "" || (name == "DiscoverAccount" && (!manage || book.google.len() == 0)) { return .None }
+    if command.len() > 32_768 { return .Some("{\"err\":\"Invalid\"}") }
+    let result = try {
+        let v = post.as_variant(json_value(command))?
+        bookc_run(mut db, mut book, logins, manage, v.name, v.value)?
+    } catch {
+        post.Fault { kind, provider, reason, seconds } => post.err_text(post.Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds })
+        sqlite.SqliteError { .. } => "{\"err\":\"Storage\"}"
+    }
+    .Some(result)
+}

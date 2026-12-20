@@ -1,0 +1,101 @@
+/// Bundled UI typeface registration (official rsms/inter v4.1 static TTFs, non-Google).
+///
+/// macOS uses the system UI font (SF Pro via CoreText `kCTFontUIFontSystem`) unchanged and does
+/// not bundle Inter. On Linux and Windows, `fonts_install` loads the bundled Inter static weights
+/// into `ui.FACE_USER` slots 16–22 when the window opens, falling back to `sans-serif` (Linux) or
+/// `Segoe UI` (Windows) when the `fonts/` directory is absent (for example in an unpackaged dev
+/// binary). Keeping the slot map pure lets `tokens.blood` and `paper` stay effect-free.
+namespace crypt
+
+pub const FACE_INTER_REGULAR: u8 = 16u8
+pub const FACE_INTER_MEDIUM: u8 = 17u8
+pub const FACE_INTER_SEMIBOLD: u8 = 18u8
+pub const FACE_INTER_BOLD: u8 = 19u8
+pub const FACE_INTER_LIGHT: u8 = 20u8
+pub const FACE_INTER_ITALIC: u8 = 21u8
+pub const FACE_INTER_BOLD_ITALIC: u8 = 22u8
+
+/// Maps a built-in sans-serif face slot to the bundled Inter slot on Linux and Windows.
+/// macOS returns `face` unchanged (SF Pro). Monospace and user-registered slots stay untouched.
+pub fn ui_face(face: u8) -> u8 {
+    if std.os.macos() { return face }
+    match face {
+        0u8 => FACE_INTER_REGULAR
+        1u8 => FACE_INTER_MEDIUM
+        2u8 => FACE_INTER_SEMIBOLD
+        3u8 => FACE_INTER_BOLD
+        5u8 => FACE_INTER_LIGHT
+        _ => face
+    }
+}
+
+priv fn font_parent(path: str) -> str {
+    let n = path.len()
+    while n > 1 && (path.byte(n - 1) == '/' || path.byte(n - 1) == 92u8) { n -= 1 }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let b = path.byte(i)
+        if b == '/' || b == 92u8 {
+            return if i == 0 { path[0..1].clone() } else { path[0..i].clone() }
+        }
+    }
+    ""
+}
+
+priv fn font_has(dir: str, file: str) -> bool needs { std.sys.Fs } {
+    if dir.len() == 0 { return false }
+    let p = "${dir}/${file}"
+    try {
+        let st = std.sys.Fs.stat(p)?
+        st.kind is .File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Locates the directory holding `Inter-Regular.ttf` next to the executable (AppDir
+/// `usr/share/fonts/inter`, Windows portable `fonts`, or a local checkout's `assets/fonts`).
+priv fn font_dir() -> str needs { std.sys.Process, std.sys.Fs } {
+    let exe = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "" }
+    let bin = font_parent(exe)
+    let up = font_parent(bin)
+    let up2 = font_parent(up)
+    if bin.len() > 0 {
+        if font_has("${bin}/fonts", "Inter-Regular.ttf") { return "${bin}/fonts" }
+        if font_has("${bin}/assets/fonts", "Inter-Regular.ttf") { return "${bin}/assets/fonts" }
+    }
+    if up.len() > 0 {
+        if font_has("${up}/share/fonts/inter", "Inter-Regular.ttf") { return "${up}/share/fonts/inter" }
+        if font_has("${up}/fonts", "Inter-Regular.ttf") { return "${up}/fonts" }
+        if font_has("${up}/assets/fonts", "Inter-Regular.ttf") { return "${up}/assets/fonts" }
+    }
+    if up2.len() > 0 {
+        if font_has("${up2}/share/fonts/inter", "Inter-Regular.ttf") { return "${up2}/share/fonts/inter" }
+        if font_has("${up2}/assets/fonts", "Inter-Regular.ttf") { return "${up2}/assets/fonts" }
+    }
+    if font_has("assets/fonts", "Inter-Regular.ttf") { return "assets/fonts" }
+    ""
+}
+
+priv fn font_bind(mut sh: ui.WindowShell, slot: u8, dir: str, file: str, weight: u8, fallback: str) needs { ui.WindowHost, std.sys.Fs } {
+    if dir.len() > 0 && font_has(dir, file) {
+        if sh.font(slot, "${dir}/${file}", weight) { return }
+    }
+    let _ = sh.font(slot, fallback, weight)
+}
+
+/// Registers the bundled official Inter v4.1 static faces on Linux and Windows.
+/// No-op on macOS, where the toolkit renders with SF Pro natively.
+pub fn fonts_install(mut sh: ui.WindowShell) needs { ui.WindowHost, std.sys.Process, std.sys.Fs } {
+    if std.os.macos() || !sh.is_open() { return }
+    let dir = font_dir()
+    let fallback = if std.os.windows() { "Segoe UI" } else { "sans-serif" }
+    font_bind(mut sh, FACE_INTER_REGULAR, dir, "Inter-Regular.ttf", 0u8, fallback)
+    font_bind(mut sh, FACE_INTER_MEDIUM, dir, "Inter-Medium.ttf", 1u8, fallback)
+    font_bind(mut sh, FACE_INTER_SEMIBOLD, dir, "Inter-SemiBold.ttf", 2u8, fallback)
+    font_bind(mut sh, FACE_INTER_BOLD, dir, "Inter-Bold.ttf", 3u8, fallback)
+    font_bind(mut sh, FACE_INTER_LIGHT, dir, "Inter-Light.ttf", 0u8, fallback)
+    font_bind(mut sh, FACE_INTER_ITALIC, dir, "Inter-Italic.ttf", 0u8, fallback)
+    font_bind(mut sh, FACE_INTER_BOLD_ITALIC, dir, "Inter-BoldItalic.ttf", 3u8, fallback)
+}

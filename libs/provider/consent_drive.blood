@@ -1,0 +1,513 @@
+/// One Google sign-in from the address the browser opens to the tokens, and their renewal.
+///
+/// `ConsentAttempt` is the pending sign-in: it draws its state and code verifier from the
+/// system's random source, takes its one answer from the loopback callbacks the caller's
+/// listener shows it, and is consumed by `exchange`, which sends its code and verifier to
+/// Google's token endpoint once. `ConsentGrant.renew` trades a refresh token the same way.
+///
+/// Both requests go over `MailWire` (TLS 1.2 or newer, the certificate verified for the name)
+/// to `CONSENT_TOKEN_HOST` on port 443 and nowhere else: one POST on a connection of its own,
+/// one bounded reply, no redirect followed, nothing sent twice. Every buffer that carried a
+/// secret is overwritten whatever the outcome.
+namespace provider
+
+/// Most bytes read for one token reply: its head, its body and a chunked body's framing.
+const CONSENTD_REPLY_MAX: u64 = 81920
+
+/// The URL-safe base64 alphabet: 64 of the "unreserved" characters a code verifier may hold.
+const CONSENTD_ALPHABET: [u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+@derive(Copy, Eq)
+enum ConsentdStage {
+    Waiting
+    Answered
+    Refused
+    Cancelled
+    Expired
+}
+
+/// One sign-in on its way. It answers to one state and one code verifier, drawn for it from the
+/// system's random source, and to one redirect, `http://127.0.0.1:<port>` with `CONSENT_PATH`.
+/// It takes one answer, once, within `CONSENT_WAIT_MS`. Only `consent_begin` makes one.
+///
+/// Linear: it ends in `exchange` or `close`, and either overwrites the state, the verifier and
+/// any code it held.
+pub linear struct ConsentAttempt {
+    priv client: str
+    priv port: u16
+    priv access: ConsentAccess
+    priv lifetime: ConsentLifetime
+    priv hint: str
+    priv state: Vec<u8>
+    priv verifier: Vec<u8>
+    priv code: Vec<u8> = []
+    priv expires_ns: u64
+    priv stage: ConsentdStage = .Waiting
+}
+
+/// `CONSENT_SECRET_LEN` characters of the URL-safe base64 alphabet, each drawn on its own from
+/// the system's random source: 258 bits. Fails rather than fall back on anything weaker.
+fn consentd_secret() -> Vec<u8> needs { std.sys.Random } fails { ProviderError } {
+    let drawn: Vec<u8> = try {
+        std.sys.Random.bytes(CONSENT_SECRET_LEN)?
+    } catch {
+        std.os.Errno { .. } => fail .Provider(ProviderFailure.local(.Unavailable, "randomUnavailable")),
+    }
+    if drawn.len() != CONSENT_SECRET_LEN {
+        consent_wipe(mut drawn)
+        fail .Provider(ProviderFailure.local(.Unavailable, "randomUnavailable"))
+    }
+    // 256 is a multiple of 64, so the low six bits of a random byte pick a character evenly.
+    for b in mut drawn {
+        b = CONSENTD_ALPHABET[(b & 63).to_u64()]
+    }
+    drawn
+}
+
+/// A `login_hint` Google can be sent: an address of at most 254 bytes, none of them a space or a
+/// control byte.
+fn consentd_hint_ok(hint: str) -> bool {
+    let n: u64 = hint.len()
+    if n == 0 || n > 254 || !hint.contains("@") { return false }
+    for i in 0..n {
+        let c: u8 = hint.byte(i)
+        if c <= ' ' || c == 127 { return false }
+    }
+    true
+}
+
+/// Begin a sign-in with `client` for `access`, to be answered on a loopback listener the caller
+/// has bound to 127.0.0.1 on `port` (one the system chose: 1024 or above). `hint` is the address
+/// the person means, so Google's page opens on that account; one that cannot be sent is left
+/// out.
+///
+/// Draws the state and the code verifier and starts the clock. Fails `.Provider`
+/// (`InvalidRequest`, "invalidRedirect") for a port below 1024, (`InvalidRequest`,
+/// "clientMalformed") for a client that was wiped, and (`Unavailable`, "randomUnavailable")
+/// when the system's random source cannot answer.
+pub fn consent_begin(client: ConsentClient, access: ConsentAccess, lifetime: ConsentLifetime, port: u16, hint: str) -> ConsentAttempt needs { std.sys.Random, std.sys.Clock } fails { ProviderError } {
+    if port < 1024 { fail .Provider(ProviderFailure.local(.InvalidRequest, "invalidRedirect")) }
+    if !consent_client_id_ok(client.id) { fail .Provider(ProviderFailure.local(.InvalidRequest, "clientMalformed")) }
+    let state: Vec<u8> = consentd_secret()?
+    let verifier: Vec<u8> = try {
+        consentd_secret()?
+    } catch {
+        e => {
+            consent_wipe(mut state)
+            fail e
+        },
+    }
+    ConsentAttempt {
+        client: client.id.clone(),
+        port,
+        access,
+        lifetime,
+        hint: if consentd_hint_ok(hint) { hint.clone() } else { "" },
+        state,
+        verifier,
+        expires_ns: wire_deadline(std.sys.Clock.now(), CONSENT_WAIT_MS),
+    }
+}
+
+/// The attempt's redirect, as Google is told it.
+pub fn ConsentAttempt.redirect(a: ConsentAttempt) -> str {
+    consent_redirect(a.port)
+}
+
+/// The address to open in the person's browser, or `.None` once the attempt no longer waits.
+/// It asks for a code (`response_type=code`) for exactly the attempt's scope, with its state,
+/// its S256 challenge and its redirect, and for the consent screen every time
+/// (`prompt=consent`). It holds the state: hand it to the browser and nowhere else.
+pub fn ConsentAttempt.url(a: ConsentAttempt) -> Option<str> {
+    if !(a.stage is .Waiting) { return .None }
+    let url: str = CONSENT_AUTHORIZE.clone()
+    url_query(mut url, "client_id", a.client)
+    url_query(mut url, "redirect_uri", consent_redirect(a.port))
+    url_query(mut url, "response_type", "code")
+    url_query(mut url, "scope", a.access.scope())
+    url_query(mut url, "access_type", a.lifetime.word())
+    url_query(mut url, "prompt", "consent")
+    url_query(mut url, "state", std.text.from_utf8_lossy(a.state))
+    url_query(mut url, "code_challenge", consent_challenge(a.verifier))
+    url_query(mut url, "code_challenge_method", "S256")
+    if a.hint != "" { url_query(mut url, "login_hint", a.hint) }
+    .Some(url)
+}
+
+/// End the attempt at `stage`, overwriting all it held.
+fn consentd_end(mut a: ConsentAttempt, stage: ConsentdStage) {
+    consent_wipe(mut a.state)
+    consent_wipe(mut a.verifier)
+    consent_wipe(mut a.code)
+    a.stage = stage
+}
+
+/// Notice that the time is up: an attempt still waiting, or holding its code too long, expires.
+fn consentd_tick(mut a: ConsentAttempt) needs { std.sys.Clock } {
+    let live: bool = a.stage is .Waiting | .Answered
+    if live && std.sys.Clock.now() >= a.expires_ns { consentd_end(mut a, .Expired) }
+}
+
+fn consentd_over(a: ConsentAttempt) -> Option<ConsentOver> {
+    match a.stage {
+        .Waiting => .None,
+        .Answered => .Some(ConsentOver.Answered),
+        .Refused => .Some(ConsentOver.Refused),
+        .Cancelled => .Some(ConsentOver.Cancelled),
+        .Expired => .Some(ConsentOver.Expired),
+    }
+}
+
+/// How the attempt ended, or `.None` while it still waits for its answer: the listener goes on
+/// for as long as this is `.None`. Notices that the time is up.
+pub fn ConsentAttempt.over(mut a: ConsentAttempt) -> Option<ConsentOver> needs { std.sys.Clock } {
+    consentd_tick(mut a)
+    consentd_over(a)
+}
+
+/// How long the caller's listener may wait for the next callback: what is left of the attempt's
+/// time, at most `cap_ms` and at least 1; 0 once the attempt no longer waits.
+pub fn ConsentAttempt.wait_ms(mut a: ConsentAttempt, cap_ms: u64) -> u64 needs { std.sys.Clock } {
+    consentd_tick(mut a)
+    if !(a.stage is .Waiting) { return 0 }
+    wire_wait_ms(std.sys.Clock.now(), a.expires_ns, cap_ms)
+}
+
+/// Stop the attempt: the person closed the sign-in. Whatever it held is overwritten, a code
+/// included, and it takes no answer afterwards. An attempt that had already ended stays as it
+/// ended.
+pub fn ConsentAttempt.cancel(mut a: ConsentAttempt) {
+    if a.stage is .Waiting | .Answered { consentd_end(mut a, .Cancelled) }
+}
+
+/// Weigh what one callback held against the attempt.
+fn consentd_settle(mut a: ConsentAttempt, move read: Result<ConsentQuery, ConsentIgnored>) -> ConsentAnswer needs { std.sys.Clock } {
+    let q: ConsentQuery = match move read {
+        .Ok(found) => found,
+        .Err(why) => return .Ignored(why),
+    }
+    if consentd_over(a) is .Some(why) {
+        q.wipe()
+        return .Over(why)
+    }
+    // The lengths are public; the bytes are compared in time that depends on the lengths alone.
+    // A state that was overwritten matches nothing.
+    if a.state.len() != CONSENT_SECRET_LEN || !tls.ct_eq(q.state, a.state) {
+        q.wipe()
+        return .Ignored(ConsentIgnored.WrongState)
+    }
+    if q.error != "" {
+        let why: ConsentRefusal = consent_refusal(q.error)
+        q.wipe()
+        consentd_end(mut a, .Refused)
+        return .Refused(why)
+    }
+    if q.code.len() == 0 {
+        q.wipe()
+        return .Ignored(ConsentIgnored.NoAnswer)
+    }
+    // The state has done its work: nothing can match it again, so no second code is taken.
+    a.code = std.mem.replace(mut q.code, [])
+    q.wipe()
+    consent_wipe(mut a.state)
+    a.stage = .Answered
+    a.expires_ns = wire_deadline(std.sys.Clock.now(), CONSENT_REDEEM_MS)
+    .Granted
+}
+
+/// Show the attempt one callback: `head` is the request head the loopback listener read from
+/// one connection, through its blank line and no further, at most `CONSENT_HEAD_MAX` bytes.
+///
+/// `Granted` only for one whole `GET` of `CONSENT_PATH` addressed to `127.0.0.1:<port>` that
+/// carries this attempt's state once, a code once and no error, while the attempt waits and
+/// its time is not up. The attempt then holds the code and takes nothing more. A refusal with
+/// this attempt's state ends it. Anything else leaves it as it was. Never fails, and what it
+/// returns says nothing of what the request held.
+pub fn ConsentAttempt.receive(mut a: ConsentAttempt, head: [u8]) -> ConsentAnswer needs { std.sys.Clock } {
+    consentd_tick(mut a)
+    let read: Result<ConsentQuery, ConsentIgnored> = try {
+        .Ok(consent_callback_request(head, a.port)?)
+    } catch {
+        why => .Err(why),
+    }
+    consentd_settle(mut a, move read)
+}
+
+/// `receive` for the address the browser ended on, pasted by the person where the browser
+/// could not reach the listener: the whole redirect with its query, spaces around it ignored.
+pub fn ConsentAttempt.receive_address(mut a: ConsentAttempt, address: str) -> ConsentAnswer needs { std.sys.Clock } {
+    consentd_tick(mut a)
+    let read: Result<ConsentQuery, ConsentIgnored> = try {
+        .Ok(consent_callback_address(address, a.port)?)
+    } catch {
+        why => .Err(why),
+    }
+    consentd_settle(mut a, move read)
+}
+
+/// End the attempt and overwrite all it held. Every attempt that is not exchanged ends here.
+pub fn ConsentAttempt.close(move a: ConsentAttempt) {
+    let ConsentAttempt { state, verifier, code, .. } = move a
+    consent_wipe(mut state)
+    consent_wipe(mut verifier)
+    consent_wipe(mut code)
+}
+
+/// Why an attempt that holds no answer cannot be exchanged, as a fixed word.
+fn consentd_unanswered(stage: ConsentdStage) -> ProviderError {
+    match stage {
+        .Waiting | .Answered => .Provider(ProviderFailure.local(.InvalidRequest, "consentPending")),
+        .Refused => .Provider(ProviderFailure.local(.Permission, "consentDenied")),
+        .Cancelled => .Provider(ProviderFailure.local(.Refused, "consentCancelled")),
+        .Expired => .Provider(ProviderFailure.local(.Unavailable, "consentExpired")),
+    }
+}
+
+/// Append one field of an `application/x-www-form-urlencoded` body. Every byte of `value` but
+/// a letter, a digit, "-", ".", "_" and "~" is written as "%XX", straight into `out`: a secret
+/// is never held anywhere else on the way.
+fn consentd_field(mut out: Vec<u8>, name: str, value: [u8]) {
+    if out.len() > 0 { out.push('&') }
+    out.push_bytes(name)
+    out.push('=')
+    for i in 0..value.len() {
+        let c: u8 = value[i]
+        let plain: bool = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '.' || c == '_' || c == '~'
+        if plain {
+            out.push(c)
+        } else {
+            out.push('%')
+            out.push(std.enc.hex_digit_upper(c.to_u64() >> 4))
+            out.push(std.enc.hex_digit_upper(c.to_u64() & 15))
+        }
+    }
+}
+
+/// A token reply that is whole and is not a redirect.
+struct ConsentdReply {
+    status: u16
+    body: Vec<u8>
+}
+
+fn consentd_framing(err: http.FetchError) -> ProviderError {
+    if err is .TooLarge { .. } { return .Limit }
+    .Provider(ProviderFailure.reply("OAuth token", "framing"))
+}
+
+/// Whether the reply says its body is JSON.
+fn consentd_json(headers: str) -> bool {
+    let .Some(kind) = header_value(headers, "Content-Type") else { return false }
+    let word: str = "application/json"
+    let n: u64 = word.len()
+    if kind.len() < n || !scan_is(kind, 0, n, word) { return false }
+    kind.len() == n || kind.byte(n) == ';' || kind.byte(n) == ' '
+}
+
+/// Read one whole reply, never more than `CONSENTD_REPLY_MAX` bytes of it.
+fn consentd_read(conn: u64, mut reader: http.Reader, wire: WireLimits, by: u64) -> http.Reply needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    loop {
+        let chunk: Vec<u8> = try { wire_recv(conn, wire, by)? } catch { f => fail wire_error(f) }
+        if chunk.len() == 0 {
+            if reader.open_ended() { break }
+            fail .Offline
+        }
+        if reader.plain.len() + chunk.len() > CONSENTD_REPLY_MAX {
+            consent_wipe(mut chunk)
+            fail .Limit
+        }
+        reader.plain.push_bytes(chunk)
+        consent_wipe(mut chunk)
+        try { reader.process()? } catch { err => fail consentd_framing(err) }
+        if reader.whole() { break }
+    }
+    try { reader.reply()? } catch { err => fail consentd_framing(err) }
+}
+
+/// One POST of `form` to Google's token endpoint on a connection of its own, and its reply.
+/// The request is written once and never again, whatever becomes of it.
+fn consentd_trade(form: [u8], limits: WireLimits) -> ConsentdReply needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let wire: WireLimits = limits
+    if wire.total_ms > CONSENT_TOKEN_MS { wire.total_ms = CONSENT_TOKEN_MS }
+    let by: u64 = wire_deadline(std.sys.Clock.now(), wire.total_ms)
+    let url: http.Url = http.Url { scheme: http.Scheme.Https, host: CONSENT_TOKEN_HOST, port: 443, target: CONSENT_TOKEN_PATH }
+    let head: str = try {
+        http.format_request_head(http.Method.Post, url, "application/json", "Content-Type: application/x-www-form-urlencoded\r\n", form.len(), false)?
+    } catch {
+        http.BadUrl { .. } => fail .Protocol,
+    }
+    wire.connect_ms = wire_wait_ms(std.sys.Clock.now(), by, wire.connect_ms)
+    if wire.connect_ms == 0 { fail wire_error(WireFault.Timeout) }
+    let conn: u64 = try {
+        wire_open(MailServer { host: CONSENT_TOKEN_HOST, port: 443 }, wire)?
+    } catch {
+        f => fail wire_error(f),
+    }
+    defer { MailWire.close(conn) }
+    // Sized before anything is copied in, so no growth leaves an unwiped copy behind.
+    let out: Vec<u8> = Vec.with_capacity(head.len() + form.len())
+    out.push_bytes(head)
+    out.push_bytes(form)
+    let sent: Result<(), WireFault> = try { .Ok(wire_send(conn, out, wire, by)?) } catch { f => .Err(f) }
+    consent_wipe(mut out)
+    if sent is .Err(f) { fail wire_error(f) }
+    let reader: http.Reader = http.Reader.new(CONSENT_ANSWER_MAX, false)
+    reader.plain.reserve(CONSENTD_REPLY_MAX)
+    reader.body.reserve(CONSENT_ANSWER_MAX)
+    let read: Result<http.Reply, ProviderError> = try { .Ok(consentd_read(conn, mut reader, wire, by)?) } catch { e => .Err(e) }
+    reader.plain.zeroize()
+    reader.body.zeroize()
+    let reply: http.Reply = match move read {
+        .Ok(whole) => whole,
+        .Err(e) => fail e,
+    }
+    let http.Reply { status, headers, body, .. } = move reply
+    // The token endpoint answers where it is asked: a redirect is never followed.
+    if status >= 300 && status < 400 {
+        consent_wipe(mut body)
+        fail .Provider(ProviderFailure.reply("OAuth token", "redirect"))
+    }
+    // Tokens come with 200 and a JSON body (RFC 6749 §5.1): any other success is not an answer.
+    if status >= 200 && status < 300 && (status != 200 || !consentd_json(headers)) {
+        consent_wipe(mut body)
+        fail .Provider(ProviderFailure.reply("OAuth token", if status != 200 { "status" } else { "content type" }))
+    }
+    ConsentdReply { status, body }
+}
+
+/// `consentd_trade`, then overwrite `form` whatever the outcome.
+fn consentd_post(mut form: Vec<u8>, limits: WireLimits) -> ConsentdReply needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let traded: Result<ConsentdReply, ProviderError> = try { .Ok(consentd_trade(form, limits)?) } catch { e => .Err(e) }
+    consent_wipe(mut form)
+    match move traded {
+        .Ok(reply) => reply,
+        .Err(e) => fail e,
+    }
+}
+
+/// Read the token answer in `reply` and overwrite its bytes whatever it held.
+fn consentd_tokens(move reply: ConsentdReply, asked: ConsentAccess, renewing: bool) -> ConsentTokens fails { ProviderError } {
+    let ConsentdReply { status, body } = move reply
+    let read: Result<ConsentTokens, ProviderError> = try { .Ok(consent_tokens(status, body, asked, renewing)?) } catch { e => .Err(e) }
+    consent_wipe(mut body)
+    match move read {
+        .Ok(tokens) => tokens,
+        .Err(e) => fail e,
+    }
+}
+
+/// When an access token good for `lifetime_s` seconds from now stops being used: up to half a
+/// minute early, so a request never leaves with a token about to end.
+fn consentd_expiry(lifetime_s: u64) -> u64 needs { std.sys.Clock } {
+    let ttl: u64 = if lifetime_s > 86400 { 86400 } else { lifetime_s }
+    let margin: u64 = if ttl < 60 { ttl / 2 } else { 30 }
+    wire_deadline(std.sys.Clock.now(), (ttl - margin) * 1000)
+}
+
+/// The grant a first token answer makes for `client`. With `Online` a refresh token that came
+/// anyway (Google sends one to every installed client) is overwritten and never kept; with
+/// `Offline` an answer without one fails `.Authorization`.
+fn consentd_grant(move client: str, move tokens: ConsentTokens, lifetime: ConsentLifetime) -> ConsentGrant needs { std.sys.Clock } fails { ProviderError } {
+    let ConsentTokens { access: token, refresh, lifetime_s, granted } = move tokens
+    if lifetime is .Online {
+        consent_wipe(mut refresh)
+    } else if refresh.len() == 0 {
+        consent_wipe(mut token)
+        fail .Authorization
+    }
+    ConsentGrant { client, access: granted, token, renewal: refresh, expires_ns: consentd_expiry(lifetime_s) }
+}
+
+/// Trade the attempt's code for tokens at Google's token endpoint, once. `client` is the client
+/// the attempt began with. The attempt is consumed whatever the outcome, and its code and
+/// verifier are overwritten: a failed exchange is never tried again, the person signs in anew.
+///
+/// The grant allows what was asked, or reading alone when the person allowed only that. With
+/// `ConsentLifetime.Offline` it holds the refresh token the answer must carry; with `Online`
+/// one that came anyway is overwritten and never kept.
+///
+/// Fails `.Provider` with a fixed reason when the attempt holds no answer ("consentPending",
+/// "consentDenied", "consentCancelled", "consentExpired") or `client` is another client
+/// ("clientMismatch"), before anything is dialed; then as the transport fails (`wire_error`)
+/// and as `consent_tokens` reads the answer. `.Authorization` when offline access was asked and
+/// no refresh token came.
+pub fn ConsentAttempt.exchange(move a: ConsentAttempt, client: ConsentClient, limits: WireLimits) -> ConsentGrant needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    consentd_tick(mut a)
+    let ConsentAttempt { client: id, port, access, lifetime, state, verifier, code, stage, .. } = move a
+    consent_wipe(mut state)
+    let ready: bool = stage is .Answered && code.len() > 0 && verifier.len() > 0
+    if !ready || id != client.id {
+        consent_wipe(mut verifier)
+        consent_wipe(mut code)
+        if !ready { fail consentd_unanswered(stage) }
+        fail .Provider(ProviderFailure.local(.InvalidRequest, "clientMismatch"))
+    }
+    let redirect: str = consent_redirect(port)
+    // Room for every byte escaped, so the form is written once and never copied by growth.
+    let form: Vec<u8> = Vec.with_capacity(160 + 3 * (code.len() + verifier.len() + id.len() + client.secret.len() + redirect.len()))
+    consentd_field(mut form, "grant_type", "authorization_code")
+    consentd_field(mut form, "code", code)
+    consentd_field(mut form, "code_verifier", verifier)
+    consentd_field(mut form, "client_id", id)
+    if client.secret.len() > 0 { consentd_field(mut form, "client_secret", client.secret) }
+    consentd_field(mut form, "redirect_uri", redirect)
+    consent_wipe(mut verifier)
+    consent_wipe(mut code)
+    let reply: ConsentdReply = consentd_post(mut form, limits)?
+    let tokens: ConsentTokens = consentd_tokens(move reply, access, false)?
+    consentd_grant(move id, move tokens, lifetime)?
+}
+
+/// The monotonic cutoff including the same margin as `fresh`.
+pub fn ConsentGrant.deadline_ns(g: ConsentGrant) -> u64 { g.expires_ns }
+
+/// Whether the access token has time left on the monotonic clock. A token Google ended early
+/// still fails with `.Authorization` where it is used.
+pub fn ConsentGrant.fresh(g: ConsentGrant) -> bool needs { std.sys.Clock } {
+    g.token.len() > 0 && std.sys.Clock.now() < g.expires_ns
+}
+
+/// Trade the grant's refresh token for a new access token at Google's token endpoint. `client`
+/// is the client the grant was made with. On success the old access token is overwritten, a
+/// refresh token Google sent in its place is kept instead of the old one, and the grant allows
+/// what it did or less, never more. On failure the grant is as it was.
+///
+/// Fails `.Authorization` for a grant with no refresh token, `.Provider` (`InvalidRequest`,
+/// "clientMismatch") for another client, both before anything is dialed; `.Provider`
+/// (`Permission`, "grantEnded") when Google has ended the grant: wipe it and sign in anew.
+pub fn ConsentGrant.renew(mut g: ConsentGrant, client: ConsentClient, limits: WireLimits) needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if g.renewal.len() == 0 { fail .Authorization }
+    if g.client != client.id { fail .Provider(ProviderFailure.local(.InvalidRequest, "clientMismatch")) }
+    let form: Vec<u8> = Vec.with_capacity(160 + 3 * (g.renewal.len() + g.client.len() + client.secret.len()))
+    consentd_field(mut form, "grant_type", "refresh_token")
+    consentd_field(mut form, "refresh_token", g.renewal)
+    consentd_field(mut form, "client_id", g.client)
+    if client.secret.len() > 0 { consentd_field(mut form, "client_secret", client.secret) }
+    let reply: ConsentdReply = consentd_post(mut form, limits)?
+    let tokens: ConsentTokens = consentd_tokens(move reply, g.access, true)?
+    let ConsentTokens { access: token, refresh, lifetime_s, granted } = move tokens
+    consent_wipe(mut g.token)
+    g.token = token
+    if refresh.len() > 0 {
+        consent_wipe(mut g.renewal)
+        g.renewal = refresh
+    }
+    g.access = granted
+    g.expires_ns = consentd_expiry(lifetime_s)
+}
+
+/// Trade a stored Google refresh token for a fresh `ConsentGrant` without holding a prior grant.
+pub fn consent_refresh(client: ConsentClient, refresh_token: str, access: ConsentAccess, limits: WireLimits) -> ConsentGrant needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if refresh_token.len() == 0 || refresh_token.len() > CONSENT_REFRESH_MAX || !wire_token_ok(refresh_token) {
+        fail .Authorization
+    }
+    let form: Vec<u8> = Vec.with_capacity(160 + 3 * (refresh_token.len() + client.id.len() + client.secret.len()))
+    consentd_field(mut form, "grant_type", "refresh_token")
+    consentd_field(mut form, "refresh_token", refresh_token)
+    consentd_field(mut form, "client_id", client.id)
+    if client.secret.len() > 0 { consentd_field(mut form, "client_secret", client.secret) }
+    let reply: ConsentdReply = consentd_post(mut form, limits)?
+    let tokens: ConsentTokens = consentd_tokens(move reply, access, true)?
+    let ConsentTokens { access: token, refresh, lifetime_s, granted } = move tokens
+    ConsentGrant { client: client.id.clone(), access: granted, token, renewal: refresh, expires_ns: consentd_expiry(lifetime_s) }
+}

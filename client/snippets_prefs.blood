@@ -1,0 +1,139 @@
+/// How the person's snippets (snippets.blood) are kept in the settings file, beside the
+/// signatures: what a name and a snippet's text may hold, and the member `prefs_encode` writes
+/// and `prefs_decode` reads (reduce.blood).
+namespace crypt
+
+/// The most snippets kept, the most bytes of a name, and the most bytes of what one says.
+pub const SNIP_ROWS: u64 = 128
+pub const SNIP_NAME_MAX: u64 = 80
+pub const SNIP_TEXT_MAX: u64 = 16384
+
+/// `s` without the whitespace of any script at its ends (`end_only`: at its end alone).
+pub fn snip_trim(s: str, end_only: bool) -> str {
+    let lo: u64 = 0
+    if !end_only {
+        while lo < s.len() {
+            let d = std.text.decode_char(s, lo)
+            if !std.text.is_whitespace(d.c) { break }
+            lo += d.len
+        }
+    }
+    let hi = s.len()
+    while hi > lo {
+        let prev = std.text.char_start_before(s, hi)
+        if !std.text.is_whitespace(std.text.decode_char(s, prev).c) { break }
+        hi = prev
+    }
+    s[lo..hi].clone()
+}
+
+/// Whether `s` says nothing: it is empty, or whitespace alone.
+pub fn snip_blank(s: str) -> bool {
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if !std.text.is_whitespace(d.c) { return false }
+        at += d.len
+    }
+    true
+}
+
+/// Whether byte `i` of `bytes` begins something `snip_clean_text` rewrites or drops.
+fn sp_dirty_at(bytes: [u8], i: u64) -> bool {
+    let b = bytes[i]
+    if b == 127 { return true }
+    if b < 32 { return b != '\n' && b != '\t' }
+    if b == 0xc2 { return i + 1 < bytes.len && bytes[i + 1] == 0x85 }
+    if b == 0xe2 {
+        return i + 2 < bytes.len && bytes[i + 1] == 0x80
+            && (bytes[i + 2] == 0xa8 || bytes[i + 2] == 0xa9)
+    }
+    false
+}
+
+/// An entry's `key` as text: "" when it is absent or null, `None` when it is anything else.
+fn sp_member(row: std.json.Value, key: str) -> Option<str> {
+    let v = field(row, key)
+    match move v {
+        .Str { value } => .Some(value)
+        .Null => .Some("")
+        _ => .None
+    }
+}
+
+/// A snippet's name as it is kept: one line, no outer whitespace, at most `SNIP_NAME_MAX` bytes.
+pub fn snip_clean_name(name: str) -> str {
+    let clean = snip_trim(ui.field_single_line(name), false)
+    if clean.len() <= SNIP_NAME_MAX { return clean }
+    let bytes: [u8] = clean
+    let end = ui.edit_snap(bytes, 0, bytes.len, SNIP_NAME_MAX)
+    snip_trim(clean[0..end], true)
+}
+
+/// What a snippet says as it is kept, cleaned as the message's editor cleans what is pasted
+/// into it: every kind of line break is "\n", and no other control character but a tab stays.
+pub fn snip_clean_text(text: str) -> str {
+    let bytes: [u8] = text
+    let plain = true
+    for i in 0..bytes.len {
+        if sp_dirty_at(bytes, i) {
+            plain = false
+            break
+        }
+    }
+    if plain { return text.clone() }
+    let out = std.text.with_capacity(text.len())
+    let i: u64 = 0
+    while i < bytes.len {
+        let b = bytes[i]
+        if b == '\r' {
+            out.push("\n")
+            if i + 1 < bytes.len && bytes[i + 1] == '\n' { i += 1 }
+            i += 1
+        } else if (b < 32 && b != '\n' && b != '\t') || b == 127 {
+            i += 1
+        } else if b == 0xc2 && i + 1 < bytes.len && bytes[i + 1] == 0x85 {
+            out.push("\n")
+            i += 2
+        } else if b == 0xe2 && i + 2 < bytes.len && bytes[i + 1] == 0x80
+            && (bytes[i + 2] == 0xa8 || bytes[i + 2] == 0xa9) {
+            out.push("\n")
+            i += 3
+        } else {
+            let from = i
+            while i < bytes.len && !sp_dirty_at(bytes, i) { i += 1 }
+            out.push(text[from..i])
+        }
+    }
+    out
+}
+
+/// The `"snippets"` member for the saved settings object, or `""` when there are none.
+pub fn snippets_json(p: Prefs) -> str {
+    if p.snippets.len() == 0 { return "" }
+    let out = ",\"snippets\":["
+    for i in 0..p.snippets.len() {
+        let row = p.snippets[i]
+        if i > 0 { out.push(",") }
+        out.push("{\"name\":${std.json.encode(row.name)},\"text\":${std.json.encode(row.text)}}")
+    }
+    out.push("]")
+    out
+}
+
+/// Reads the settings' "snippets" into `p.snippets`, replacing what was there: in order, each
+/// name and text cleaned, at most `SNIP_ROWS` of them. An entry is left out when its name or
+/// text is no string, when its text is too long to keep, or when it says nothing and has no name.
+pub fn snippets_load(mut p: Prefs, list: std.json.Value) {
+    p.snippets.clear()
+    for i in 0..length(list) {
+        let row = wire_at(list, i)
+        let .Some(raw_name) = sp_member(row, "name") else { continue }
+        let .Some(raw_text) = sp_member(row, "text") else { continue }
+        let name = snip_clean_name(raw_name)
+        let text = snip_clean_text(raw_text)
+        if text.len() > SNIP_TEXT_MAX || (name == "" && snip_blank(text)) { continue }
+        p.snippets.push(Snippet { name, text })
+        if p.snippets.len() >= SNIP_ROWS { break }
+    }
+}

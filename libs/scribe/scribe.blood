@@ -1,0 +1,643 @@
+/// scribe: a native multiline plain-text editor for `ui.slab` apps (the Crypt composer).
+///
+/// The committed text is a `ui_doc.Document` (grapheme-safe splices and replayable history).
+/// Everything a text view adds lives here: the selection, IME marked text, undo steps that group
+/// typing runs, soft-wrapped visual lines with their caret stops, scrolling and pointer state.
+///
+/// This file is the shared contract: the `Editor` value, its invariants and the pure primitives
+/// every other file builds on. `layout.blood` measures and wraps, `input.blood` turns host events
+/// into edits, `draw.blood` declares the frame.
+namespace scribe
+
+/// Caret width in points.
+pub const CARET_W: f32 = 1.5
+/// Edits of one kind made within this long of each other join one undo step.
+pub const GROUP_NS: u64 = 750_000_000
+/// Two presses this close in time and place are a double (then triple) click.
+pub const CLICK_NS: u64 = 450_000_000
+pub const CLICK_SLOP: f32 = 4.0
+/// A line may be this much narrower than the column: a line that measured as fitting must
+/// never be cut by the renderer, which truncates a label wider than its box by a point.
+pub const WRAP_SLACK: f32 = 0.5
+/// Below this width the column is not usable and nothing soft-wraps.
+pub const MIN_WRAP_W: f32 = 8.0
+/// Document history kept for undo: splices, and the bytes they removed and inserted.
+pub const HISTORY_EDITS: u64 = 4096
+pub const HISTORY_BYTES: u64 = 8_388_608
+/// An insertion that would grow the document past this many bytes is refused.
+pub const MAX_BYTES: u64 = 4_194_304
+
+/// One visual line of `Editor.shown`.
+///
+/// It owns bytes `start..end`: `end` never includes the paragraph's `\n`, and a soft-wrapped line
+/// keeps the spaces it broke at, so consecutive lines of one paragraph meet (`next.start == end`)
+/// and the first line of the next paragraph starts at `end + 1`. Its glyphs are `start..vis`
+/// (the break spaces are not drawn). Its caret stops are `stops[at..at + n]`, byte offsets from
+/// `start` in increasing order (first `0`, last `end - start`), each at x `xs[at + k]` in points
+/// from the column's left edge. `last` marks the last line of its paragraph; `w` is the width of
+/// the drawn glyphs.
+@derive(Copy)
+pub struct Line { start: u64, end: u64, vis: u64, at: u64, n: u64, last: bool, w: f32 }
+
+/// One paragraph of the laid-out text and its run of lines, kept so the next layout can reuse
+/// the lines of paragraphs whose bytes did not change.
+@derive(Copy)
+pub struct Para { start: u64, end: u64, hash: u64, line_at: u64, line_n: u64 }
+
+/// What an edit is, for undo: consecutive `Typing` (or `Backspace`, or `Delete`) edits at a
+/// collapsed caret within `GROUP_NS` of each other undo as one step. `Separate` never joins.
+@derive(Copy, Eq)
+pub enum EditKind { Separate, Typing, Backspace, Delete }
+
+/// One undo step: `splices` consecutive entries of the document's history, and the selection
+/// to restore before and after them.
+@derive(Copy)
+pub struct Step { splices: u64, kind: EditKind, at_ns: u64, before: ui_doc.Selection, after: ui_doc.Selection }
+
+/// How a pointer drag extends the selection it started: not dragging, by grapheme, by word run,
+/// by paragraph.
+@derive(Copy, Eq)
+pub enum Grip { Idle, Glyph, Word, Block }
+
+/// The press in progress and the last one, in window points.
+@derive(Copy)
+pub struct Pointer {
+    grip: Grip = Grip.Idle
+    /// What the press selected (document bytes); a drag extends from it.
+    origin: ui_doc.Selection = ui_doc.Selection {}
+    clicks: u32 = 0
+    at_ns: u64 = 0
+    x: f32 = 0.0
+    y: f32 = 0.0
+    /// Where the pointer was last seen, for wheel routing; negative while unknown.
+    last_x: f32 = -1.0
+    last_y: f32 = -1.0
+}
+
+/// What the host's input method was last told. Only layout code writes it.
+@derive(Copy)
+pub struct ImeSent {
+    /// An active IME cursor of ours is installed in the host.
+    live: bool = false
+    /// Marked text was dropped here and not by the input method, which may still hold it: the
+    /// next `relayout` makes the host let go. The paths the input method drives clear it.
+    discard: bool = false
+    /// `lo16..hi16` are the selection's UTF-16 offsets for document revision `rev` and `sel`.
+    known: bool = false
+    rev: u64 = 0
+    sel: ui_doc.Selection = ui_doc.Selection {}
+    lo16: u32 = 0u32
+    hi16: u32 = 0u32
+}
+
+/// One editor. Store it in the app's model; nothing else keeps a copy of its text.
+///
+/// Offsets are UTF-8 bytes. `sel`, `undo` and `redo` are in document bytes; everything visual
+/// (`lines`, `stops`, the helpers that take a position) is in bytes of `shown`, the text on
+/// screen. The two are the same except while the IME holds marked text: map with `to_view`
+/// and `to_doc`.
+pub struct Editor {
+    // ---- The committed document. Change it only through `replace`, `undo`, `redo`, `set_text`. ----
+    doc: ui_doc.Document
+    /// The committed selection, both ends on grapheme boundaries. `anchor == caret` is a caret.
+    sel: ui_doc.Selection = ui_doc.Selection {}
+    undo: Vec<Step> = []
+    redo: Vec<Step> = []
+    // ---- IME marked text: shown in place of the selection, never part of `doc`. ----
+    marked: str = ""
+    /// The IME's caret or selected clause, in bytes of `marked`.
+    mark_sel: ui_doc.Selection = ui_doc.Selection {}
+    /// AppKit clears a composition just before it commits it: the commit that follows is composed.
+    ended_preedit: bool = false
+    // ---- What is on screen. ----
+    /// `doc`'s text with the selection replaced by `marked` while composing. Only `reshow` writes it.
+    shown: str = ""
+    /// Bumps whenever `shown` changes.
+    view_rev: u64 = 1
+    // ---- Type. ----
+    font_pt: f32 = 15.0
+    face: u8 = 0u8
+    line_h: f32 = 22.0
+    /// Shown, faint, while the text is empty; also the field's name for a screen reader.
+    placeholder: str = ""
+    // ---- Layout cache: valid for `shown` only while `laid(e)`. Only layout code writes it. ----
+    lines: Vec<Line> = []
+    stops: Vec<u64> = []
+    xs: Vec<f32> = []
+    paras: Vec<Para> = []
+    laid_rev: u64 = 0
+    /// The width, host and type the cache was wrapped with (`laid_host == 0`: hostless metrics).
+    laid_w: f32 = -1.0
+    laid_host: u64 = 0
+    laid_pt: f32 = 0.0
+    laid_face: u8 = 0u8
+    /// `WindowShell.fontset_rev` at the last wrap: a rebound face or a new UI scale re-measures.
+    laid_fonts: u64 = 0
+    /// How many paragraphs the last wrap measured (the rest kept their lines).
+    measured: u64 = 0
+    // ---- Viewport. ----
+    /// The text column in window points, as `layout` was last told.
+    view: ui.Rect = ui.Rect.zero()
+    /// The width lines wrap at (`view.w`).
+    wrap_w: f32 = 0.0
+    /// How far the text is scrolled up, `0.0..=max_scroll(e)`.
+    scroll_y: f32 = 0.0
+    /// Set by every caret move: the next `relayout` scrolls the caret into view and clears it.
+    reveal: bool = false
+    // ---- Caret. ----
+    /// A caret on a soft break is at the end of the upper line when set, else at the lower's start.
+    upstream: bool = false
+    /// The column Up and Down keep while they repeat; negative when unset.
+    goal_x: f32 = -1.0
+    /// The editor holds the keys: its IME cursor is the host's active one.
+    focused: bool = false
+    ime: ImeSent = ImeSent {}
+    blink_on: bool = true
+    /// When the current blink phase started; `0` restarts it on the next tick.
+    blink_ns: u64 = 0
+    pointer: Pointer = Pointer {}
+    /// The last text copied or cut here: what Paste uses when there is no host pasteboard.
+    clip: str = ""
+}
+
+// ---- Construction and the public value API ----
+
+/// `\r\n` and a lone `\r` become `\n`, and NUL bytes are dropped; nothing else changes.
+pub fn normalize(text: str) -> str {
+    let bytes: [u8] = text
+    let plain = true
+    for b in bytes { if b == '\r' || b == 0u8 { plain = false; break } }
+    if plain { return text.clone() }
+    let out = std.text.with_capacity(text.len())
+    let i: u64 = 0
+    while i < bytes.len {
+        let b = bytes[i]
+        if b == '\r' {
+            out.push("\n")
+            if i + 1 < bytes.len && bytes[i + 1] == '\n' { i += 1 }
+            i += 1
+        } else if b == 0u8 {
+            i += 1
+        } else {
+            let from = i
+            while i < bytes.len && bytes[i] != '\r' && bytes[i] != 0u8 { i += 1 }
+            out.push(text[from..i])
+        }
+    }
+    out
+}
+
+/// A new editor holding `text`, the caret at its end, laid out hostless until `layout` runs.
+pub fn new(text: str) -> Editor {
+    let clean = normalize(text)
+    let n = clean.len()
+    let e = Editor {
+        doc: ui_doc.Document.new(clean.clone(), ui_doc.HistoryLimit { edits: HISTORY_EDITS, bytes: HISTORY_BYTES })
+        sel: ui_doc.Selection { anchor: n, caret: n }
+        shown: clean
+    }
+    fallback_layout(mut e)
+    e
+}
+
+/// The committed text. Marked (IME) text is not part of it.
+pub fn text(e: Editor) -> str { e.doc.text.clone() }
+
+/// A new document: `text`, the caret at its end, no history, no composition, scrolled to the top.
+/// The layout is hostless until the next `layout` or `input`.
+pub fn set_text(mut e: Editor, text: str) {
+    let clean = normalize(text)
+    let n = clean.len()
+    e.doc = ui_doc.Document.new(clean, ui_doc.HistoryLimit { edits: HISTORY_EDITS, bytes: HISTORY_BYTES })
+    e.sel = ui_doc.Selection { anchor: n, caret: n }
+    e.undo.clear()
+    e.redo.clear()
+    // A new document starts at revision zero again: the cached UTF-16 offsets are another text's.
+    e.ime.known = false
+    if e.marked.len() > 0 { e.ime.discard = true }
+    e.marked = ""
+    e.mark_sel = ui_doc.Selection {}
+    e.ended_preedit = false
+    e.pointer = Pointer { last_x: e.pointer.last_x, last_y: e.pointer.last_y }
+    e.scroll_y = 0.0
+    reshow(mut e)
+    touch(mut e)
+    fallback_layout(mut e)
+}
+
+pub fn is_empty(e: Editor) -> bool { e.doc.text.len() == 0 }
+
+/// The selected committed text, `""` for a caret.
+pub fn selected(e: Editor) -> str { e.doc.text[sel_lo(e.sel)..sel_hi(e.sel)].clone() }
+
+/// Shown while the text is empty, and the field's name for a screen reader.
+pub fn set_placeholder(mut e: Editor, placeholder: str) {
+    if e.placeholder != placeholder { e.placeholder = placeholder.clone() }
+}
+
+/// The type the text is set in: a `ui.FACE_*` slot at `size_pt`, on lines `line_h` tall
+/// (at most twice the size: the renderer sets a run in a box taller than 2.2 times its size as
+/// a wrapped paragraph, and a line here is always one line).
+pub fn set_font(mut e: Editor, size_pt: f32, face: u8, line_h: f32) {
+    let pt = if size_pt > 0.0 { size_pt } else { 15.0 }
+    let tall = if line_h > pt { line_h } else { pt * 1.4 }
+    let high = if tall > pt * 2.0 { pt * 2.0 } else { tall }
+    // Setting the same type again (a caller may, every frame) keeps the measured lines.
+    if e.font_pt == pt && e.face == face && e.line_h == high { return }
+    e.font_pt = pt
+    e.face = face
+    e.line_h = high
+    fallback_layout(mut e)
+}
+
+/// The height all the text takes, at least one line: what a composer that grows with its text asks for.
+pub fn content_h(e: Editor) -> f32 {
+    let n = if e.lines.len() == 0 { 1u64 } else { e.lines.len() }
+    n.to_f32() * e.line_h
+}
+
+/// The furthest the text scrolls in its viewport.
+pub fn max_scroll(e: Editor) -> f32 { ui.nonneg_f32(content_h(e) - e.view.h) }
+
+/// The scroll offset the frame is drawn at: `scroll_y` on the nearest whole point, which is
+/// whole pixels at every scale the hosts run at (type resting between pixels is drawn soft).
+/// `scroll_y` itself keeps the fraction, so a slow wheel still adds up. Drawing, pointer hits
+/// and the IME's caret rect all read this one value.
+pub fn scroll_px(e: Editor) -> f32 {
+    if e.scroll_y > 0.0 && std.f32.is_finite(e.scroll_y) { std.f32.floor(e.scroll_y + 0.5) } else { 0.0 }
+}
+
+// ---- Selections and the document/display mapping ----
+
+pub fn sel_lo(s: ui_doc.Selection) -> u64 { if s.anchor < s.caret { s.anchor } else { s.caret } }
+
+pub fn sel_hi(s: ui_doc.Selection) -> u64 { if s.anchor < s.caret { s.caret } else { s.anchor } }
+
+/// Whether the IME holds marked text.
+pub fn composing(e: Editor) -> bool { e.marked.len() > 0 }
+
+/// The display offset of document offset `pos`.
+pub fn to_view(e: Editor, pos: u64) -> u64 {
+    let m = e.marked.len()
+    if m == 0 { return pos }
+    let lo = sel_lo(e.sel)
+    let hi = sel_hi(e.sel)
+    if pos <= lo { pos } else if pos >= hi { lo + m + (pos - hi) } else { lo }
+}
+
+/// The document offset of display offset `pos`; anywhere inside the marked run is the start of
+/// the selection it stands for.
+pub fn to_doc(e: Editor, pos: u64) -> u64 {
+    let m = e.marked.len()
+    if m == 0 { return pos }
+    let lo = sel_lo(e.sel)
+    let hi = sel_hi(e.sel)
+    if pos <= lo { pos } else if pos >= lo + m { hi + (pos - (lo + m)) } else { lo }
+}
+
+/// The caret and the highlighted range in display offsets: the IME's clause while composing,
+/// else the committed selection.
+pub fn view_sel(e: Editor) -> ui_doc.Selection {
+    if e.marked.len() == 0 { return e.sel }
+    let lo = sel_lo(e.sel)
+    ui_doc.Selection { anchor: lo + e.mark_sel.anchor, caret: lo + e.mark_sel.caret }
+}
+
+/// The marked run in display offsets; empty (`lo == hi`) when not composing.
+pub fn marked_range(e: Editor) -> (u64, u64) {
+    let lo = sel_lo(e.sel)
+    (lo, lo + e.marked.len())
+}
+
+/// `pos` clamped into the document and moved down to a grapheme boundary.
+pub fn snap(e: Editor, pos: u64) -> u64 {
+    let bytes: [u8] = e.doc.text
+    ui.edit_snap(bytes, 0, bytes.len, pos)
+}
+
+/// The first grapheme boundary of the document at or after `pos`: where the caret lands after
+/// a splice, which can join the clusters on either side of it. It looks at the clusters around
+/// `pos` alone (`ui_doc.boundary` walks the document from its start on every keystroke).
+pub fn snap_after(e: Editor, pos: u64) -> u64 {
+    let bytes: [u8] = e.doc.text
+    let down = ui.edit_snap(bytes, 0, bytes.len, pos)
+    if down >= pos || down >= bytes.len { down } else { ui.next_utf8_cluster(bytes, down, bytes.len) }
+}
+
+/// The caret moved or the selection changed: the column Up/Down keep is forgotten, the caret is
+/// downstream of a soft break, the blink restarts and the next `relayout` reveals the caret.
+/// A caller that wants `upstream` or `goal_x` sets them after.
+pub fn touch(mut e: Editor) {
+    e.goal_x = -1.0
+    e.upstream = false
+    e.reveal = true
+    e.blink_on = true
+    e.blink_ns = 0
+}
+
+/// Sets the committed selection (document bytes), snapped to grapheme boundaries, then `touch`.
+/// It does not end a composition: call `unmark` first when one must not survive the move.
+pub fn place(mut e: Editor, anchor: u64, caret: u64) {
+    e.sel = ui_doc.Selection { anchor: snap(e, anchor), caret: snap(e, caret) }
+    if e.marked.len() > 0 { reshow(mut e) }
+    touch(mut e)
+}
+
+// ---- Marked text ----
+
+/// Rebuilds `shown` from the document and the marked text. The layout cache is stale after it
+/// (`laid(e)` is false) until `relayout` or `fallback_layout` runs.
+pub fn reshow(mut e: Editor) {
+    if e.marked.len() == 0 {
+        e.shown = e.doc.text.clone()
+    } else {
+        let n = e.doc.text.len()
+        let lo = sel_lo(e.sel)
+        let hi = sel_hi(e.sel)
+        let out = std.text.with_capacity(n - (hi - lo) + e.marked.len())
+        out.push(e.doc.text[0..lo])
+        out.push(e.marked)
+        out.push(e.doc.text[hi..n])
+        e.shown = out
+    }
+    e.view_rev += 1
+}
+
+/// Shows `text` as the IME's marked run over the selection, with the IME's caret or clause at
+/// bytes `cursor` of it. An empty `text` ends the composition and leaves the document as it was.
+pub fn set_marked(mut e: Editor, text: str, cursor: ui_doc.Selection) {
+    if text.len() == 0 && e.marked.len() == 0 { return }
+    e.marked = text.clone()
+    let bytes: [u8] = text
+    e.mark_sel = ui_doc.Selection {
+        anchor: ui.edit_snap(bytes, 0, bytes.len, cursor.anchor)
+        caret: ui.edit_snap(bytes, 0, bytes.len, cursor.caret)
+    }
+    reshow(mut e)
+    touch(mut e)
+}
+
+/// Drops any marked text without committing it. Returns whether there was any.
+pub fn unmark(mut e: Editor) -> bool {
+    if e.marked.len() == 0 { return false }
+    e.marked = ""
+    e.mark_sel = ui_doc.Selection {}
+    e.ime.discard = true
+    reshow(mut e)
+    touch(mut e)
+    true
+}
+
+// ---- The one path that changes committed text ----
+
+/// Replaces document bytes `range` (either direction) with `text` as one history splice, leaves
+/// the caret after the inserted text and records the undo step, joining the previous step when
+/// `kind` says so. Any marked text is dropped first, whatever follows. Returns whether the
+/// committed text changed: not when the range is out of bounds, when the edit would grow the
+/// document past `MAX_BYTES`, or when `text` is what the range already holds (the caret still
+/// moves to the range's end then, as it does after typing over a selection).
+/// The layout cache is stale after a true return: follow with `relayout`.
+pub fn replace(mut e: Editor, range: ui_doc.Selection, text: str, kind: EditKind, now_ns: u64) -> bool {
+    let had_mark = unmark(mut e)
+    let n = e.doc.text.len()
+    let lo = sel_lo(range)
+    let hi = sel_hi(range)
+    if hi > n { return false }
+    let grown = n - (hi - lo) + text.len()
+    // A document that came in over the limit can still be cut down.
+    if grown > MAX_BYTES && grown > n { return false }
+    if hi > lo && e.doc.text[lo..hi] == text {
+        place(mut e, hi, hi)
+        return false
+    }
+    let before = e.sel
+    let rev = e.doc.rev
+    let applied = e.doc.apply(rev, ui_doc.Edit.Replace { selection: range, text: text.clone() })
+    let .Some(delta) = applied else { return false }
+    let caret = snap_after(e, delta.at + delta.inserted_len)
+    e.sel = ui_doc.Selection { anchor: caret, caret }
+    let count = e.undo.len()
+    let joined = false
+    if count > 0 && !had_mark && !(kind is .Separate) && before.anchor == before.caret {
+        let top = e.undo[count - 1]
+        if top.kind == kind && now_ns >= top.at_ns && now_ns - top.at_ns <= GROUP_NS
+            && top.after.anchor == before.caret && top.after.caret == before.caret {
+            e.undo[count - 1] = Step { splices: top.splices + 1, at_ns: now_ns, after: e.sel, ..top }
+            joined = true
+        }
+    }
+    if !joined {
+        if count >= HISTORY_EDITS { e.undo.drop_front(1) }
+        e.undo.push(Step { splices: 1, kind, at_ns: now_ns, before, after: e.sel })
+    }
+    e.redo.clear()
+    reshow(mut e)
+    touch(mut e)
+    true
+}
+
+/// `replace` over the committed selection: what typing, pasting and an IME commit do.
+pub fn insert(mut e: Editor, text: str, kind: EditKind, now_ns: u64) -> bool {
+    let range = e.sel
+    replace(mut e, range, text, kind, now_ns)
+}
+
+/// `s` clamped into the document and snapped to grapheme boundaries.
+fn clamp_sel(e: Editor, s: ui_doc.Selection) -> ui_doc.Selection {
+    ui_doc.Selection { anchor: snap(e, s.anchor), caret: snap(e, s.caret) }
+}
+
+/// Takes back the newest undo step and restores the selection it started from. Any marked text
+/// is dropped first. Returns whether the text changed; the layout cache is then stale.
+pub fn undo(mut e: Editor) -> bool {
+    let _ = unmark(mut e)
+    let count = e.undo.len()
+    if count == 0 { return false }
+    let step = e.undo[count - 1]
+    e.undo.truncate(count - 1)
+    let done: u64 = 0
+    for _i in 0..step.splices {
+        let rev = e.doc.rev
+        if e.doc.apply(rev, ui_doc.Edit.Undo) is .None { break }
+        done += 1
+    }
+    // The document's own history is bounded: what it has dropped can no longer be undone.
+    if done < step.splices { e.undo.clear() }
+    if done == 0 { return false }
+    e.redo.push(Step { splices: done, ..step })
+    e.sel = clamp_sel(e, step.before)
+    reshow(mut e)
+    touch(mut e)
+    true
+}
+
+/// Reapplies the newest undone step and restores the selection it ended with.
+pub fn redo(mut e: Editor) -> bool {
+    let _ = unmark(mut e)
+    let count = e.redo.len()
+    if count == 0 { return false }
+    let step = e.redo[count - 1]
+    e.redo.truncate(count - 1)
+    let done: u64 = 0
+    for _i in 0..step.splices {
+        let rev = e.doc.rev
+        if e.doc.apply(rev, ui_doc.Edit.Redo) is .None { break }
+        done += 1
+    }
+    if done < step.splices { e.redo.clear() }
+    if done == 0 { return false }
+    e.undo.push(Step { splices: done, ..step })
+    e.sel = clamp_sel(e, step.after)
+    reshow(mut e)
+    touch(mut e)
+    true
+}
+
+// ---- Reading the layout cache ----
+
+/// Whether `lines`, `stops` and `xs` describe `shown`. Every reader of the cache checks it (the
+/// helpers below do): a stale cache holds offsets into text that no longer exists.
+pub fn laid(e: Editor) -> bool { e.laid_rev == e.view_rev && e.lines.len() > 0 }
+
+/// The visual line showing display offset `pos`. An offset on a soft break belongs to the lower
+/// line unless `upstream`.
+pub fn line_of(e: Editor, pos: u64, upstream: bool) -> u64 {
+    if !laid(e) { return 0 }
+    let lo: u64 = 0
+    let hi = e.lines.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if e.lines[mid].start <= pos { lo = mid } else { hi = mid }
+    }
+    if upstream && lo > 0 && e.lines[lo].start == pos && !e.lines[lo - 1].last { return lo - 1 }
+    lo
+}
+
+/// The x of display offset `pos` on `line`, from its nearest caret stop at or before it.
+pub fn x_of(e: Editor, line: u64, pos: u64) -> f32 {
+    if !laid(e) || line >= e.lines.len() { return 0.0 }
+    let l = e.lines[line]
+    if l.n == 0 { return 0.0 }
+    let rel = if pos <= l.start { 0u64 } else if pos >= l.end { l.end - l.start } else { pos - l.start }
+    let lo = l.at
+    let hi = l.at + l.n
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if e.stops[mid] <= rel { lo = mid } else { hi = mid }
+    }
+    e.xs[lo]
+}
+
+/// The display offset of the caret stop on `line` nearest to `x`. Stops are compared by
+/// distance, so a right-to-left run, whose stops run backward, is hit just as well.
+pub fn pos_at(e: Editor, line: u64, x: f32) -> u64 {
+    if !laid(e) { return 0 }
+    if line >= e.lines.len() { return e.shown.len() }
+    let l = e.lines[line]
+    if l.n == 0 { return l.start }
+    let best = l.at
+    let dist = std.f32.abs(e.xs[l.at] - x)
+    for i in l.at..l.at + l.n {
+        let d = std.f32.abs(e.xs[i] - x)
+        if d < dist {
+            best = i
+            dist = d
+        }
+    }
+    l.start + e.stops[best]
+}
+
+/// The visual line at height `y` in points from the top of the text (scroll included), clamped
+/// to the first and last line.
+pub fn line_at_y(e: Editor, y: f32) -> u64 {
+    let n = e.lines.len()
+    if n == 0 || !(y > 0.0) || !(e.line_h > 0.0) { return 0 }
+    let i = std.f32.floor(y / e.line_h).to_u64()
+    if i >= n { n - 1 } else { i }
+}
+
+/// The visual line the caret is on.
+pub fn caret_line(e: Editor) -> u64 { line_of(e, view_sel(e).caret, e.upstream) }
+
+/// The caret's x in points from the column's left edge.
+pub fn caret_x(e: Editor) -> f32 { x_of(e, caret_line(e), view_sel(e).caret) }
+
+// ---- Hostless layout ----
+
+/// The advance of one scalar under the hostless metrics (`ui.HostText`'s fallback at this size).
+pub fn fallback_adv(e: Editor) -> f32 { 7.8 * e.font_pt / 13.0 }
+
+/// Appends the line `bytes[start..end]` (glyphs to `vis`) with one caret stop per grapheme
+/// boundary, each scalar `adv` wide.
+fn push_fallback_line(bytes: [u8], start: u64, end: u64, vis: u64, last: bool, adv: f32,
+    mut lines: Vec<Line>, mut stops: Vec<u64>, mut xs: Vec<f32>) {
+    let at = stops.len()
+    let scalars: u64 = 0
+    let w: f32 = 0.0
+    let p = start
+    stops.push(0)
+    xs.push(0.0)
+    while p < end {
+        let next = ui.next_utf8_cluster(bytes, p, end)
+        for i in p..next { if ui.utf8_is_lead(bytes[i]) { scalars += 1 } }
+        p = next
+        let x = scalars.to_f32() * adv
+        stops.push(p - start)
+        xs.push(x)
+        if p <= vis { w = x }
+    }
+    lines.push(Line { start, end, vis, at, n: stops.len() - at, last, w })
+}
+
+/// Wraps `shown` at `wrap_w` with every scalar `fallback_adv` wide and no host: at spaces, then
+/// inside a word too long for a line (`lay_break`, the rule the host layout breaks by). It is
+/// the layout a new editor has before its first `layout` and what a windowless shell gets.
+pub fn fallback_layout(mut e: Editor) {
+    let text = e.shown.clone()
+    let bytes: [u8] = text
+    let n = bytes.len
+    let adv = fallback_adv(e)
+    let wraps = e.wrap_w > MIN_WRAP_W && adv > 0.0
+    let cols: u64 = if wraps { std.num.max<u64>(1, std.f32.floor((e.wrap_w - WRAP_SLACK) / adv).to_u64()) } else { 0u64 }
+    let lines: Vec<Line> = Vec.with_capacity<Line>(e.lines.len() + 4)
+    let stops: Vec<u64> = Vec.with_capacity<u64>(n + 8)
+    let xs: Vec<f32> = Vec.with_capacity<f32>(n + 8)
+    let ps: u64 = 0
+    loop {
+        let pe = ps
+        while pe < n && bytes[pe] != '\n' { pe += 1 }
+        let start = ps
+        loop {
+            // The longest run of whole clusters from `start` that fits in `cols` scalars.
+            let fit = start
+            let used: u64 = 0
+            while fit < pe {
+                let next = ui.next_utf8_cluster(bytes, fit, pe)
+                let add: u64 = 0
+                for i in fit..next { if ui.utf8_is_lead(bytes[i]) { add += 1 } }
+                if wraps && used + add > cols && fit > start { break }
+                used += add
+                fit = next
+            }
+            // Where the line breaks is the host layout's rule too: one place decides it.
+            let (end, vis) = lay_break(bytes, start, fit, pe)
+            push_fallback_line(bytes, start, end, vis, end >= pe, adv, mut lines, mut stops, mut xs)
+            if end >= pe { break }
+            start = end
+        }
+        if pe >= n { break }
+        ps = pe + 1
+    }
+    e.lines = lines
+    e.stops = stops
+    e.xs = xs
+    e.paras.clear()
+    e.laid_rev = e.view_rev
+    e.laid_w = e.wrap_w
+    e.laid_host = 0
+    e.laid_pt = e.font_pt
+    e.laid_face = e.face
+    e.measured = e.lines.len()
+    let most = max_scroll(e)
+    if e.scroll_y > most { e.scroll_y = most }
+}

@@ -1,0 +1,249 @@
+/// The agenda (the Rust service's `Agenda` command): what has a date in the days ahead, across
+/// every account, as the command menu lists it. One window of `MEET_DAYS` days from today's
+/// local midnight, soonest first, each row with its day at its end; a row opens its own
+/// conversation with the invitation's message unfolded. Later and Earlier step the window.
+/// Invitations the service only has headers of are read only when the person asks for them
+/// ("Load N invitations"), as the reader reads one: nothing is marked read or answered.
+/// meeting.blood holds the requests and their answers; meeting_wire.blood reads the page.
+namespace crypt
+
+/// Days one window of the agenda covers (the service takes at most 32).
+pub const MEET_DAYS: i64 = 14
+pub const MEET_DAY_MS: i64 = 86400000
+/// The furthest window the agenda steps to: a year on.
+const MEET_STEPS: i64 = 26
+
+@derive(Copy, Eq)
+pub enum AgendaKind { Event, Reminder, FollowUp, Task }
+
+/// One row of the agenda (the service's `AgendaItem`).
+@derive(Clone)
+pub struct AgendaItem {
+    /// The conversation it opens.
+    key: Key = Key {}
+    /// The exact invitation's message; "" for a reminder, a follow-up or a task.
+    message: str = ""
+    title: str = ""
+    start_ms: i64 = 0
+    /// It has an end, and when.
+    ends: bool = false
+    end_ms: i64 = 0
+    all_day: bool = false
+    /// A whole day's own dates at UTC midnight (the service's `dates`): its first day, and the
+    /// day after its last when the file gave one. The reader may be in another zone than the
+    /// service that resolved `start_ms`, so a whole day is read from these.
+    dated: bool = false
+    date_ms: i64 = 0
+    date_ends: bool = false
+    date_end_ms: i64 = 0
+    kind: AgendaKind = AgendaKind.Event
+    /// An event's place, whether it repeats and whether it is only tentative.
+    place: str = ""
+    recurring: bool = false
+    tentative: bool = false
+    /// A task's revision and its due day ("2026-12-20").
+    task_revision: i64 = 0
+    due: str = ""
+}
+
+/// A message the agenda only has a header of: reading it is the person's own, separate ask.
+@derive(Clone)
+pub struct MeetRef {
+    key: Key = Key {}
+    message: str = ""
+}
+
+/// One answer of the service's `Agenda`.
+pub struct AgendaPage {
+    items: Vec<AgendaItem> = []
+    pending: Vec<MeetRef> = []
+    /// The service cut the list at its limit (250 rows).
+    more: bool = false
+}
+
+/// The agenda as the command menu lists it: one window of `MEET_DAYS` days. `Meetings.agenda`.
+pub struct AgendaMenu {
+    /// Counts every ask, so an answer for a window since left, or a menu since closed, is dropped.
+    generation: u64 = 0
+    /// Windows on from today's, and the local midnight this one starts at.
+    step: i64 = 0
+    from_ms: i64 = 0
+    loading: bool = false
+    /// Why the last ask failed, in words; "" when it did not.
+    fault: str = ""
+    items: Vec<AgendaItem> = []
+    pending: Vec<MeetRef> = []
+    more: bool = false
+    /// Invitations being read because the person asked, still out; whether one could not be.
+    reading: u64 = 0
+    unread: bool = false
+}
+
+fn meet_agenda_live(s: Shell) -> bool { s.palette.open && s.palette.mode == PaletteMode.Agenda }
+
+/// Asks for the window `step` windows on from today's. The menu is already the agenda's.
+/// `keep` leaves the rows on screen until the answer (the same window, read again).
+fn meet_agenda_ask(mut s: Shell, step: i64, keep: bool) {
+    let at: i64 = if step < 0 { 0 } else if step > MEET_STEPS { MEET_STEPS } else { step }
+    let generation = s.meet.agenda.generation + 1
+    let from_ms = meet_day_start(s.clock, s.out.zone, at * MEET_DAYS)
+    if keep && at == s.meet.agenda.step {
+        s.meet.agenda.generation = generation
+        s.meet.agenda.from_ms = from_ms
+        s.meet.agenda.loading = true
+        s.meet.agenda.fault = ""
+        s.meet.agenda.reading = 0
+    } else {
+        s.meet.agenda = AgendaMenu { generation, step: at, from_ms, loading: true }
+    }
+    palette_refresh(mut s)
+    request(mut s, .Meet { ask: .Agenda { generation, from_ms, to_ms: meet_day_start(s.clock, s.out.zone, (at + 1) * MEET_DAYS) } })
+}
+
+/// The command menu as the agenda.
+fn meet_agenda(mut s: Shell, step: i64) {
+    red_palette(mut s, .Agenda)
+    meet_agenda_ask(mut s, step, false)
+}
+
+fn meet_agenda_page(mut s: Shell, data: std.json.Value) {
+    let page = meet_read_agenda(data)
+    std.mem.swap(mut s.meet.agenda.items, mut page.items)
+    std.mem.swap(mut s.meet.agenda.pending, mut page.pending)
+    s.meet.agenda.more = page.more
+    s.meet.agenda.loading = false
+    s.meet.agenda.fault = ""
+    palette_refresh(mut s)
+}
+
+/// "Load N invitations": the person's own ask to read the ones the agenda only has headers
+/// of. Each is read as the reader reads one (nothing is marked read, nothing is answered).
+fn meet_agenda_load(mut s: Shell) {
+    // The row's run put the menu away: it is the agenda's again while they are read.
+    red_palette(mut s, .Agenda)
+    let n = s.meet.agenda.pending.len()
+    if n == 0 || s.meet.agenda.reading > 0 || s.meet.agenda.loading { return }
+    s.meet.agenda.reading = n
+    s.meet.agenda.unread = false
+    let generation = s.meet.agenda.generation
+    for i in 0..n {
+        let key = s.meet.agenda.pending[i].key.clone()
+        let message = s.meet.agenda.pending[i].message.clone()
+        request(mut s, .Meet { ask: .AgendaFacts { generation, key, message } })
+    }
+    palette_refresh(mut s)
+}
+
+/// One of the invitations asked for was read, or could not be: after the last, the window is
+/// read again with what the service learned.
+fn meet_agenda_read(mut s: Shell, ok: bool) {
+    if !ok { s.meet.agenda.unread = true }
+    if s.meet.agenda.reading > 0 { s.meet.agenda.reading -= 1 }
+    if s.meet.agenda.reading > 0 { return }
+    let step = s.meet.agenda.step
+    meet_agenda_ask(mut s, step, true)
+}
+
+/// Opens the conversation an agenda row is about, with the invitation's own message unfolded.
+/// The list's cursor goes to its row when the place on screen lists it.
+fn meet_agenda_open(mut s: Shell, index: u64) {
+    if index >= s.meet.agenda.items.len() || s.draft.open { return }
+    let key = s.meet.agenda.items[index].key.clone()
+    if key.none() { return }
+    let title = s.meet.agenda.items[index].title.clone()
+    let message = s.meet.agenda.items[index].message.clone()
+    let when = s.meet.agenda.items[index].start_ms
+    if s.picking() { let _ = picks_clear(mut s) }
+    read_message(mut s, key, title, message, when)
+}
+
+/// A row's detail: when in its day, then what it is and where, then whose it is.
+fn meet_row_detail(s: Shell, item: AgendaItem, several: bool) -> str {
+    let out = std.text.with_capacity(96)
+    out.push(meet_agenda_time(item, s.clock, s.out.zone, s.meet.agenda.from_ms))
+    match item.kind {
+        .Event => {
+            if item.tentative { out.push(" · Tentative") }
+            if item.recurring { out.push(" · Repeats") }
+            if item.place != "" {
+                out.push(" · ")
+                out.push(first_words(item.place, 80))
+            }
+        }
+        .Reminder => out.push(" · Reminder")
+        .FollowUp => out.push(" · Follow up if no reply")
+        .Task => ()
+    }
+    if several {
+        let name = pal_account(s, item.key.account)
+        if name != "" {
+            out.push(" · ")
+            out.push(name)
+        }
+    }
+    out
+}
+
+/// The agenda's rows (palette.blood `palette_refresh`): one a thing with a date in the window,
+/// soonest first, its day at its end; then the ways on: the invitations not read yet, the
+/// next window, the one before.
+pub fn meet_menu(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.meet.agenda.loading && s.meet.agenda.items.len() == 0 { return }
+    let several = s.dir.accounts.len() > 1
+    for i in 0..s.meet.agenda.items.len() {
+        let item = s.meet.agenda.items[i]
+        let title = if item.title == "" { "(No subject)" } else { first_words(item.title, 60) }
+        pal_offer(mut table, mut hits, q, title, meet_row_detail(s, item, several),
+            meet_agenda_day(item, s.clock, s.out.zone, s.meet.agenda.from_ms), item.place, Act.Meet { act: .AgendaOpen { index: i } })
+    }
+    if s.meet.agenda.fault != "" {
+        pal_offer(mut table, mut hits, q, "Try again", "", "", "reload agenda", Act.Meet { act: .AgendaStep { by: 0 } })
+        return
+    }
+    if s.meet.agenda.loading || s.meet.agenda.reading > 0 { return }
+    let n = s.meet.agenda.pending.len()
+    if n > 0 {
+        let words = if n == 1 { "Load 1 invitation" } else { "Load ${n} invitations" }
+        let why = if s.meet.agenda.unread { "Some couldn’t be read" } else { "Not read yet" }
+        pal_offer(mut table, mut hits, q, words, why, "", "fetch read pending", Act.Meet { act: .AgendaLoad })
+    }
+    if s.meet.agenda.step < MEET_STEPS {
+        let later = meet_range_words(meet_day_start(s.clock, s.out.zone, (s.meet.agenda.step + 1) * MEET_DAYS), MEET_DAYS, s.clock, s.out.zone)
+        let cut = if s.meet.agenda.more { "${later} · showing the first 250 here" } else { later.clone() }
+        pal_offer(mut table, mut hits, q, "Later", cut, "", "next weeks forward", Act.Meet { act: .AgendaStep { by: 1 } })
+    }
+    if s.meet.agenda.step > 0 {
+        pal_offer(mut table, mut hits, q, "Earlier", meet_range_words(meet_day_start(s.clock, s.out.zone, (s.meet.agenda.step - 1) * MEET_DAYS), MEET_DAYS, s.clock, s.out.zone), "",
+            "previous weeks back", Act.Meet { act: .AgendaStep { by: -1 } })
+    }
+}
+
+/// A row as a screen reader says it: what it is, its day, then when and where.
+pub fn meet_row_said(item: PaletteItem) -> str {
+    let out = std.text.with_capacity(item.title.len() + item.keys.len() + item.detail.len() + 4)
+    out.push(item.title)
+    if item.keys != "" {
+        out.push(", ")
+        out.push(item.keys)
+    }
+    if item.detail != "" {
+        out.push(", ")
+        out.push(item.detail)
+    }
+    out
+}
+
+/// What the menu's field says while nothing is typed: where to look, or that the window on
+/// screen holds nothing, or why it could not be read.
+pub fn meet_hint(s: Shell) -> str {
+    if s.meet.agenda.fault != "" { return "Couldn’t load the agenda" }
+    if s.meet.agenda.loading || s.meet.agenda.reading > 0 || s.meet.agenda.items.len() > 0 { return "Search agenda" }
+    "Nothing from ${meet_range_words(s.meet.agenda.from_ms, MEET_DAYS, s.clock, s.out.zone)}"
+}
+
+/// The one quiet line in the rows' place while the agenda has none to list.
+pub fn meet_empty(s: Shell) -> str {
+    if s.meet.agenda.reading > 0 { return "Loading invitations…" }
+    if s.meet.agenda.loading { return "Loading agenda…" }
+    "Nothing in the agenda matches"
+}

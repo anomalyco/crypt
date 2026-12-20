@@ -1,0 +1,188 @@
+/// The mail rules and the formatted reader use the same open-pixel policy.
+/// A missing result means this is not a remote picture address. Trust never
+/// changes the classification, and these checks perform no network I/O.
+namespace letter
+
+priv const TRACKING_HOSTS: [str; 22] = [
+    "mailtrack.io",
+    "mailfoogae.appspot.com",
+    "t.yesware.com",
+    "app.bananatag.com",
+    "t.sidekickopen01.com",
+    "t.signauxdeux.com",
+    "mailstat.us",
+    "t.hubspotemail.net",
+    "track.hubspot.com",
+    "pixel.wp.com",
+    "emltrk.com",
+    "open.convertkit-mail.com",
+    "trk.klclick.com",
+    "eotrx.substackcdn.com",
+    "ad.doubleclick.net",
+    "google-analytics.com",
+    "mixpanel.com",
+    "awstrack.me",
+    "t.e2ma.net",
+    "opens.responder.co.il",
+    "track.customer.io",
+    "tracking.tldrnewsletter.com",
+]
+
+priv const TRACKING_PATHS: [str; 11] = [
+    "/open",
+    "/open.php",
+    "/open.gif",
+    "/o.gif",
+    "/pixel",
+    "/pixel.gif",
+    "/pixel.png",
+    "/track/open",
+    "/tracking/open",
+    "/beacon",
+    "/beacon.gif",
+]
+
+pub fn tracking_picture(raw_url: str) -> Option<bool> {
+    let url: str = raw_url.trim()
+    let start: u64 = if url.len() >= 8 && std.text.eq_ignore_ascii_case(url[0..8], "https://") {
+        8
+    } else if url.len() >= 7 && std.text.eq_ignore_ascii_case(url[0..7], "http://") {
+        7
+    } else if url.starts_with("//") {
+        2
+    } else {
+        return .None
+    }
+    for k in 0..url.len() {
+        let b: u8 = url.byte(k)
+        if b <= 32 || b == 127 { return .None }
+    }
+    let rest: str = url[start..url.len()]
+    let end: u64 = rest.len()
+    for i in 0..rest.len() {
+        let b: u8 = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    let auth: str = rest[0..end]
+    let at_pos: u64 = auth.len()
+    let k: u64 = auth.len()
+    while k > 0 {
+        k -= 1
+        if auth.byte(k) == '@' {
+            at_pos = k
+            break
+        }
+    }
+    let host_port: str = if at_pos < auth.len() { auth[at_pos + 1..auth.len()] } else { auth }
+    let host_raw: str = if host_port.len() > 0 && host_port.byte(0) == '[' {
+        let close: u64 = std.text.find_byte_in(host_port, 1, host_port.len(), ']')
+        if close >= host_port.len() { return .None }
+        host_port[0..close + 1]
+    } else {
+        let colon: u64 = std.text.find_byte_in(host_port, 0, host_port.len(), ':')
+        host_port[0..colon]
+    }
+    if host_raw.len() == 0 { return .None }
+    let tail: str = rest[end..rest.len()]
+    let path_end: u64 = tail.len()
+    for i in 0..tail.len() {
+        let b: u8 = tail.byte(i)
+        if b == '?' || b == '#' {
+            path_end = i
+            break
+        }
+    }
+    let path_raw: str = tail[0..path_end]
+    let path = std.text.ascii_lower_str(tracking_path(path_raw.clone()))
+    let last = host_raw.len()
+    if host_raw.byte(last - 1) == '.' { last -= 1 }
+    if last == 0 { return .None }
+    let host = std.text.ascii_lower_str(host_raw[0..last].clone())
+    .Some(tracking_address(host, path))
+}
+
+priv fn tracking_under(host: str, domain: str) -> bool {
+    if host == domain { return true }
+    if host.len() <= domain.len() || !host.ends_with(domain) { return false }
+    host.byte(host.len() - domain.len() - 1) == '.'
+}
+
+priv fn tracking_address(host: str, path: str) -> bool {
+    for d in TRACKING_HOSTS {
+        if tracking_under(host, d) { return true }
+    }
+    if tracking_under(host, "list-manage.com") && path.contains("/track/open") { return true }
+    if tracking_under(host, "sendgrid.net") && (path.starts_with("/wf/open") || path.starts_with("/ls/open")) { return true }
+    if tracking_under(host, "mandrillapp.com") && path.contains("/track/open") { return true }
+    if tracking_under(host, "exct.net") { return true }
+    if path.ends_with("/open.aspx") { return true }
+    if tracking_under(host, "linkedin.com") && path.starts_with("/emimp/") { return true }
+    if tracking_under(host, "mailgun.org") { return true }
+    if (host.starts_with("email.") || host.starts_with("mg.")) && path.starts_with("/o/") { return true }
+    if tracking_under(host, "iterable.com") && path.starts_with("/e/eo") { return true }
+    for end in TRACKING_PATHS {
+        if path.ends_with(end) { return true }
+    }
+    path.contains("/e/o/") || path.contains("/wf/open")
+}
+
+/// For comparing a visible image or a redirect with pictures this same
+/// message hid. This is a refusal key, never an address sent on the wire.
+/// Treat protocol-relative, HTTP and HTTPS references alike. Drop the
+/// fragment and normalize host spelling, escapes and path segments.
+pub fn picture_key(src: str) -> str {
+    let start: u64 = if src.starts_with("//") { 2 }
+        else if src.len() >= 8 && std.text.eq_ignore_ascii_case(src[0..8], "https://") { 8 }
+        else if src.len() >= 7 && std.text.eq_ignore_ascii_case(src[0..7], "http://") { 7 }
+        else { return "" }
+    let i = start
+    while i < src.len() && src.byte(i) != '/' && src.byte(i) != '?' && src.byte(i) != '#' { i += 1 }
+    let host = std.text.ascii_lower_str(src[start..i].clone())
+    if host.ends_with(":443") { host = host[0..host.len() - 4].clone() }
+    if host.ends_with(":80") { host = host[0..host.len() - 3].clone() }
+    while host.ends_with(".") { host = host[0..host.len() - 1].clone() }
+    let end = i
+    while end < src.len() && src.byte(end) != '?' && src.byte(end) != '#' { end += 1 }
+    let finish = std.text.find_byte_in(src, end, src.len(), '#')
+    let out = std.text.with_capacity(src.len())
+    out.push(host)
+    // An empty path is sent as "/" in an HTTP request.
+    let path = tracking_path(src[i..end].clone())
+    out.push(if path.len() == 0 { "/" } else { path })
+    out.push(tracking_decode(src[end..finish].clone()))
+    out
+}
+
+priv fn tracking_path(path: str) -> str {
+    if !path.contains("%") && !path.contains("/.") && !path.contains("//") { return path.clone() }
+    let parts: Vec<str> = []
+    let text = tracking_decode(path)
+    for p in text.split("/") {
+        if p == ".." {
+            if parts.len() > 0 { let _ = try parts.remove(parts.len() - 1) }
+        } else if p != "" && p != "." { parts.push(p.clone()) }
+    }
+    let out = std.text.with_capacity(path.len())
+    for part in parts { out.push("/"); out.push(part) }
+    out
+}
+
+priv fn tracking_decode(value: str) -> str {
+    if !value.contains("%") { return value.clone() }
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == '%' && i + 2 < value.len() {
+            let a = hex_val(value.byte(i + 1))
+            let c = hex_val(value.byte(i + 2))
+            if a < 16 && c < 16 { b = (a << 4) | c; i += 2 }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}

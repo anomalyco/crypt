@@ -1,0 +1,120 @@
+/// The menu bar uses the badge's passive Important view. AppKit gets only
+/// titles and a generation number, never an account or conversation key.
+namespace crypt
+
+const MENU_EVENT: u32 = 205
+const MENU_COMPOSE: u32 = 205
+
+struct MenuMail {
+    key: Key
+    who: str
+    subject: str
+}
+
+struct MailStatus {
+    generation: u64 = 0
+    presented: bool = false
+    shortcut: bool = false
+    dirty: bool = false
+    rows: Vec<MenuMail> = []
+}
+
+fn status_rows(mut s: Shell, data: std.json.Value) {
+    s.beacon.menu.rows.clear()
+    s.beacon.menu.dirty = true
+    if !s.prefs.menu_bar || s.beacon.important is .None { return }
+    let rows = field(data, "rows")
+    for i in 0..length(rows) {
+        if s.beacon.menu.rows.len() == 5 { break }
+        let t = field(wire_at(rows, i), "Thread")
+        let facts = field(t, "facts")
+        if !wire_flag(facts, "unread") { continue }
+        let key = wire_key(field(t, "key"))
+        if key.none() { continue }
+        let who = meet_clean(word(t, "participants"), 24)
+        if who == "" { who = meet_clean(word(facts, "sender"), 24) }
+        let subject = meet_clean(word(facts, "subject"), 52)
+        if subject == "" { subject = "(No subject)" }
+        s.beacon.menu.rows.push(MenuMail { key, who, subject })
+    }
+}
+
+fn status_json(s: Shell) -> str {
+    let out = post.Out.new()
+    out.list()
+    for row in s.beacon.menu.rows {
+        out.obj()
+        out.field_text("who", row.who)
+        out.field_text("subject", row.subject)
+        out.end_obj()
+    }
+    out.end_list()
+    out.finish()
+}
+
+fn status_hide(mut s: Shell, mut sh: ui.WindowShell) needs { NativeDesktop, ui.WindowHost } {
+    if std.os.target_os() != 1u8 || !s.beacon.menu.presented { return }
+    if s.beacon.menu.shortcut { let _ = sh.unregister_hotkey(MENU_COMPOSE) }
+    let _ = NativeDesktop.status(0, 0, 0, 0, 0, "")
+    s.beacon.menu = MailStatus { generation: s.beacon.menu.generation }
+    s.beacon.count_at = .None
+}
+
+fn status_turn(mut s: Shell, mut sh: ui.WindowShell) needs { NativeDesktop, ui.WindowHost } {
+    if std.os.target_os() != 1u8 || !s.beacon.started { return }
+    if !s.prefs.menu_bar || s.net.down || !beacon_real(s) {
+        status_hide(mut s, mut sh)
+        return
+    }
+    if !s.beacon.menu.dirty || s.beacon.counting || beacon_moved(s.beacon.count_at, beacon_stamp(s)) { return }
+    // Carbon's virtual key for N. A busy chord leaves the menu's ordinary
+    // New Message item available without claiming a shortcut in its label.
+    if !s.beacon.menu.presented {
+        let mods = ui.slab.Mods { cmd: true, ctrl: true, opt: true }
+        s.beacon.menu.shortcut = sh.register_hotkey(MENU_COMPOSE, 45, mods)
+    }
+    let generation = s.beacon.menu.generation % 1000000000 + 1
+    let hot: u64 = if s.beacon.menu.shortcut { 1 } else { 0 }
+    let count = s.beacon.important ?? s.dir.inbox_unread
+    s.beacon.menu.generation = generation
+    s.beacon.menu.dirty = false
+    s.beacon.menu.presented = true
+    if NativeDesktop.status(sh.host_handle(), MENU_EVENT.to_u64(), generation, count, hot, status_json(s)) == 0 {
+        // A failed installation is tried at the next mailbox change, not
+        // on every frame of a disconnected or restricted desktop.
+        let tried = s.beacon.count_at
+        status_hide(mut s, mut sh)
+        s.beacon.count_at = tried
+    }
+}
+
+/// The sender identifies a row of the menu it was actually showing. A
+/// changed inbox must never turn that press into a different conversation.
+fn status_pick(mut s: Shell, item: i32, generation: i32) {
+    if !s.prefs.menu_bar || !s.beacon.menu.presented || item < 1 || generation < 1 ||
+        generation.to_u64() != s.beacon.menu.generation { return }
+    if s.setup.open || s.draft.open || s.signature.address != "" || s.draft.busy || s.draft.saving || s.draft.sending {
+        s.say("Finish editing before opening another message.", .Quiet, "", .Nothing, 4000)
+        return
+    }
+    if item >= 2 {
+        let i = item.to_u64() - 2
+        if s.net.down || s.beacon.menu.dirty || s.beacon.counting || i >= s.beacon.menu.rows.len() ||
+            beacon_moved(s.beacon.count_at, beacon_stamp(s)) {
+            s.say("The inbox changed. Choose the message again.", .Quiet, "", .Nothing, 4000)
+            return
+        }
+    }
+    if s.palette.open { red_palette_close(mut s) }
+    if s.palette.open { return }
+    s.prefs_open = false
+    s.keys_open = false
+    s.folders_open = false
+    s.link = LinkCard {}
+    red_blur(mut s)
+    if item == 1 { red_compose(mut s); return }
+    if s.shelf.open { shelf_drop(mut s) }
+    let row = s.beacon.menu.rows[item.to_u64() - 2]
+    let picked = BeaconPosted { key: row.key.clone(), subject: row.subject.clone() }
+    beacon_open(mut s, picked)
+}

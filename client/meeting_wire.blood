@@ -1,0 +1,313 @@
+/// The service's invitation, reply, undo and agenda commands, and the facts it sends back.
+/// A message's header tells us whether to ask for invitations at all. Keep the ids an answer
+/// has to name exactly as given, but take every word to be shown on one short line.
+namespace crypt
+
+/// Ask for the invitations in this message of the conversation.
+pub fn meet_cmd_invitation(key: Key, message: str) -> str {
+    "{\"Invitation\":{\"key\":${wire_key_json(key)},\"message\":${std.json.encode(message)}}}"
+}
+
+/// The service's name for the answer the person chose.
+pub fn meet_rsvp_name(answer: Rsvp) -> str {
+    match answer {
+        .Accepted => "Accepted"
+        .Tentative => "Tentative"
+        .Declined => "Declined"
+    }
+}
+
+/// Answer the invitation with this UID in this particular message.
+pub fn meet_cmd_respond(key: Key, message: str, uid: str, answer: Rsvp) -> str {
+    let id = std.json.encode(message)
+    let event = std.json.encode(uid)
+    let reply = std.json.encode(meet_rsvp_name(answer))
+    "{\"RespondInvitation\":{\"key\":${wire_key_json(key)},\"message\":${id},\"uid\":${event},\"answer\":${reply}}}"
+}
+
+/// Take back a reply while the service still holds it.
+pub fn meet_cmd_discard(op: i64) -> str {
+    "{\"DiscardHeldSend\":${op}}"
+}
+
+/// Ask for one window of the agenda across the given accounts.
+pub fn meet_cmd_agenda(accounts: Vec<str>, start_ms: i64, end_ms: i64) -> str {
+    "{\"Agenda\":{\"accounts\":${std.json.encode(accounts)},\"start_ms\":${start_ms},\"end_ms\":${end_ms}}}"
+}
+
+/// The media type alone names a calendar; parameters after the semicolon do not count.
+fn meet_wire_mime(mime: str) -> bool {
+    let end = std.text.find(mime, ";") ?? mime.len()
+    let kind = std.text.trim(mime[0..end])
+    kind.eq_ignore_ascii_case("text/calendar") || kind.eq_ignore_ascii_case("application/ics")
+}
+
+/// A calendar part, or an attachment whose type or file name says it is a calendar.
+pub fn meet_has_calendar(header: std.json.Value) -> bool {
+    let parts = field(header, "parts")
+    for i in 0..length(parts) {
+        if meet_wire_mime(word(wire_at(parts, i), "mime")) { return true }
+    }
+    let files = field(header, "attachments")
+    for i in 0..length(files) {
+        let file = wire_at(files, i)
+        if meet_wire_mime(word(file, "mime")) { return true }
+        let name = std.text.trim(word(file, "name"))
+        let n = name.len()
+        if n >= 4 && name.byte(n - 4) == '.' && name[n - 4..n].eq_ignore_ascii_case(".ics") { return true }
+    }
+    false
+}
+
+/// Direction marks a sender could use to turn the words around them.
+fn meet_wire_direction(c: u32) -> bool {
+    c == 0x061C || c == 0x200E || c == 0x200F
+        || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069)
+}
+
+/// Whitespace and controls: every run of them in a sender's words reads as one space.
+fn meet_wire_blank(c: u32) -> bool {
+    c <= 32 || (c >= 127 && c <= 160) || c == 0x1680 || (c >= 0x2000 && c <= 0x200A)
+        || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// One line of the sender's words. Count whole characters, keeping a byte offset for the
+/// last useful word break. A space waits for the next word so trailing blanks never cost a cut.
+pub fn meet_clean(text: str, max_chars: u64) -> str {
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(std.num.min<u64>(text.len(), max_chars))
+    let at: u64 = 0
+    let count: u64 = 0
+    let cut: u64 = 0
+    let gap = false
+    while at < text.len() {
+        let start = at
+        let (c, step) = txt_char_at(text, at)
+        at += step
+        // A malformed byte is dropped: only a whole U+FFFD takes three.
+        if c == 65533 && step == 1 { continue }
+        if meet_wire_direction(c) { continue }
+        if meet_wire_blank(c) {
+            gap = count > 0
+            continue
+        }
+        if gap && count < max_chars {
+            // A space at the very end of the allowance always comes off.
+            if count > max_chars / 2 || count + 1 == max_chars { cut = out.len() }
+            out.push_byte(' ')
+            count += 1
+            gap = false
+        }
+        if count == max_chars {
+            if cut > 0 { out.truncate(cut) }
+            out.push_str("…")
+            break
+        }
+        out.push_bytes(bytes[start..at])
+        count += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Put the nonempty lines of a place together, with a comma between them. A place is a few
+/// lines: past the sixteenth that says something, the rest is left out.
+pub fn meet_place(text: str) -> str {
+    let n = text.len()
+    let out = std.text.with_capacity(std.num.min<u64>(n, 256))
+    let lines: u64 = 0
+    let lo: u64 = 0
+    while lo < n && lines < 16 {
+        let hi = lo
+        while hi < n && text.byte(hi) != '\n' { hi += 1 }
+        let line = meet_clean(text[lo..hi], 200)
+        if line != "" {
+            if lines > 0 { out.push(", ") }
+            out.push(line)
+            lines += 1
+        }
+        lo = hi + 1
+    }
+    meet_clean(out, 200)
+}
+
+/// A display field, empty when the service gave no string.
+fn meet_wire_line(data: std.json.Value, name: str, max_chars: u64) -> str {
+    if field(data, name) is .Str { value } { return meet_clean(value, max_chars) }
+    ""
+}
+
+/// The kind of message the organizer or a guest sent.
+fn meet_wire_kind(name: str) -> MeetKind {
+    if name == "New" { return .New }
+    if name == "Update" { return .Update }
+    if name == "Cancellation" { return .Cancellation }
+    if name == "Reply" { return .Reply }
+    .Other
+}
+
+/// Keep the original wall time and the service's reading of it on the person's clock.
+fn meet_wire_time(data: std.json.Value, local: str) -> MeetTime {
+    if !(data is .Object { .. }) { return MeetTime {} }
+    MeetTime {
+        known: true, utc_ms: wire_signed(data, "utc_ms"),
+        zone: meet_wire_line(data, "zone", 48), wall: meet_wire_line(data, "wall", 32),
+        floating: wire_flag(data, "floating"), date_only: wire_flag(data, "date_only"),
+        local: meet_clean(local, 32)
+    }
+}
+
+/// A guest's answer as iCalendar writes it, including names the service did not recognize.
+fn meet_wire_partstat(data: std.json.Value) -> str {
+    let name = wire_string(data)
+    if name == "Accepted" { return "ACCEPTED" }
+    if name == "Tentative" { return "TENTATIVE" }
+    if name == "Declined" { return "DECLINED" }
+    if name == "Delegated" { return "DELEGATED" }
+    if field(data, "Other") is .Str { value } {
+        let clean = meet_clean(value, 32)
+        let out = std.bytes.Bytes.with_capacity(clean.len())
+        for i in 0..clean.len() {
+            let b = clean.byte(i)
+            out.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b })
+        }
+        return out.to_str() ?? ""
+    }
+    "NEEDS-ACTION"
+}
+
+/// An organizer has a name and address just as a guest does, but no answer.
+fn meet_wire_person(data: std.json.Value, move partstat: str) -> MeetGuest {
+    if !(data is .Object { .. }) { return MeetGuest {} }
+    MeetGuest {
+        name: meet_wire_line(data, "name", 80), address: meet_wire_line(data, "address", 254), partstat
+    }
+}
+
+/// The first 500 people asked, in the file's order.
+fn meet_wire_guests(data: std.json.Value) -> Vec<MeetGuest> {
+    let guests: Vec<MeetGuest> = []
+    for i in 0..std.num.min<u64>(length(data), 500) {
+        let person = wire_at(data, i)
+        if !(person is .Object { .. }) { continue }
+        guests.push(meet_wire_person(person, meet_wire_partstat(field(person, "partstat"))))
+    }
+    guests
+}
+
+/// Only a known answer carries a held reply or changes since the person answered.
+fn meet_wire_kept(mut invite: Invite, data: std.json.Value) {
+    if !(data is .Object { .. }) { return }
+    let name = word(data, "answer")
+    if name == "Accepted" { invite.answer = .Accepted }
+    else if name == "Tentative" { invite.answer = .Tentative }
+    else if name == "Declined" { invite.answer = .Declined }
+    else { return }
+    invite.answered = true
+    invite.held = wire_signed(data, "held")
+    invite.stands = wire_flag(data, "stands")
+    let changed = field(data, "changed")
+    for i in 0..length(changed) {
+        let part = wire_string(wire_at(changed, i))
+        if part == "time" { invite.time_changed = true }
+        if part == "place" { invite.place_changed = true }
+        if invite.time_changed && invite.place_changed { break }
+    }
+}
+
+/// One calendar entry together with the local times and answer the service kept for it.
+fn meet_wire_invite(data: std.json.Value, facts: std.json.Value) -> Invite {
+    let method = field(data, "method")
+    let kind = meet_wire_kind(word(data, "kind"))
+    let recurrence = field(data, "recurrence")
+    let occurrence = field(data, "recurrence_id")
+    let invite = Invite {
+        uid: wire_string(field(data, "uid")), sequence: wire_signed(data, "sequence"),
+        request: wire_string(method) == "Request", bare: method is .Null, kind,
+        title: meet_wire_line(data, "summary", 160), place: meet_place(wire_string(field(data, "location"))),
+        start: meet_wire_time(field(data, "start"), wire_string(field(facts, "local_start"))),
+        end: meet_wire_time(field(data, "end"), wire_string(field(facts, "local_end"))),
+        all_day: wire_flag(data, "all_day"),
+        organizer: meet_wire_person(field(data, "organizer"), ""),
+        guests: meet_wire_guests(field(data, "attendees")),
+        repeats: recurrence is .Object { .. }, often: meet_wire_line(recurrence, "words", 200),
+        instance: occurrence is .Object { .. }, instance_ms: wire_signed(occurrence, "utc_ms"),
+        cancelled: kind == MeetKind.Cancellation || word(data, "status").eq_ignore_ascii_case("CANCELLED")
+    }
+    meet_wire_kept(mut invite, field(facts, "answer"))
+    invite
+}
+
+/// The invitations in the first 64 entries of an Invitations answer.
+pub fn meet_read_invites(data: std.json.Value) -> Vec<Invite> {
+    let out: Vec<Invite> = []
+    if data is .List { items } {
+        for i in 0..std.num.min<u64>(items.len(), 64) {
+            let invitation = field(items.get(i), "invitation")
+            if !(invitation is .Object { .. }) { continue }
+            out.push(meet_wire_invite(invitation, items.get(i)))
+        }
+    }
+    out
+}
+
+/// An optional instant: zero is a real time, distinct from a missing number.
+fn meet_wire_instant(data: std.json.Value) -> (bool, i64) {
+    if data is .Number { value } {
+        let ms = std.num.parse_i64(value.text) ?? 0
+        return (true, ms)
+    }
+    (false, 0)
+}
+
+/// Keep a row only when we know both what it is and which conversation it opens.
+fn meet_wire_item(mut rows: Vec<AgendaItem>, data: std.json.Value) {
+    let key = wire_key(field(data, "key"))
+    if key.none() { return }
+    let (ends, end_ms) = meet_wire_instant(field(data, "end_ms"))
+    let dates = field(data, "dates")
+    let (dated, date_ms) = meet_wire_instant(wire_at(dates, 0))
+    let (date_ends, date_end_ms) = meet_wire_instant(wire_at(dates, 1))
+    let item = AgendaItem {
+        key, message: wire_string(field(data, "message")), title: meet_wire_line(data, "title", 160),
+        start_ms: wire_signed(data, "start_ms"), ends, end_ms, all_day: wire_flag(data, "all_day"),
+        dated, date_ms, date_ends, date_end_ms
+    }
+    let kind = field(data, "kind")
+    let name = wire_string(kind)
+    let event = field(kind, "Event")
+    let task = field(kind, "Task")
+    if name == "Reminder" { item.kind = .Reminder }
+    else if name == "FollowUp" { item.kind = .FollowUp }
+    else if event is .Object { .. } {
+        item.kind = .Event
+        item.place = meet_place(wire_string(field(event, "location")))
+        item.recurring = wire_flag(event, "recurring")
+        item.tentative = wire_flag(event, "tentative")
+    } else if task is .Object { .. } {
+        item.kind = .Task
+        item.task_revision = wire_signed(task, "revision")
+        item.due = meet_wire_line(task, "due", 10)
+    } else { return }
+    rows.push(move item)
+}
+
+/// One Agenda answer, including the messages whose calendars have yet to be read.
+pub fn meet_read_agenda(data: std.json.Value) -> AgendaPage {
+    let page = AgendaPage { more: wire_flag(data, "more") }
+    let items = field(data, "items")
+    for i in 0..std.num.min<u64>(length(items), 250) {
+        meet_wire_item(mut page.items, wire_at(items, i))
+    }
+    let pending = field(data, "pending")
+    for i in 0..std.num.min<u64>(length(pending), 12) {
+        let pair = wire_at(pending, i)
+        if length(pair) != 2 { continue }
+        let raw = wire_at(pair, 0)
+        if !(field(raw, "id") is .Str { .. }) { continue }
+        let key = wire_key(raw)
+        let message = wire_string(wire_at(pair, 1))
+        if key.none() || message == "" { continue }
+        page.pending.push(MeetRef { key, message })
+    }
+    page
+}

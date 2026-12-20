@@ -1,0 +1,143 @@
+/// Read-only evidence about known messages: what one mailbox epoch says, right now, about exact
+/// UIDs. EXAMINE, then UID FETCH of (UID FLAGS) for those UIDs only. No body is read, no flag is
+/// set and nothing is ever selected read-write; a UID the answer leaves out is not there now.
+namespace provider
+
+/// Most UIDs one `ImapPeek` asks about.
+pub const IMAP_PEEK_MAX: u64 = 1000
+
+/// Most UIDs one FETCH command of a peek names, so a command line stays short.
+pub const IMAP_PEEK_CHUNK: u64 = 64
+
+@derive(Copy, Eq)
+enum ImappStage {
+    Start
+    Selecting
+    Looking
+    Done
+}
+
+/// Ask one mailbox epoch for the flags of exact UIDs: EXAMINE the mailbox afresh (never a
+/// selection the session already holds), then UID FETCH (UID FLAGS) in short batches.
+pub struct ImapPeek {
+    place: ImapPlace
+    uids: Vec<u32>
+    found: Map<u32, ImapSeen>
+    stage: ImappStage = .Start
+    /// Index of the first UID not yet sent.
+    next: u64 = 0
+}
+
+/// Ask about each of `uids` in `place` once, in ascending order: at most `IMAP_PEEK_MAX`, none 0.
+/// `place.validity` is the UIDVALIDITY they belong to; another one fails `.InvalidCheckpoint`.
+pub fn ImapPeek.new(place: ImapPlace, uids: Vec<u32>) -> ImapPeek {
+    let targets: Vec<u32> = uids.clone()
+    targets.sort()
+    targets.dedup()
+    let found: Map<u32, ImapSeen> = Map.new()
+    ImapPeek { place: place.clone(), uids: targets, found }
+}
+
+fn imapp_free(mut s: ImapSession) -> bool fails { ProviderError } {
+    if s.state() is .Closed { fail .Offline }
+    if s.busy() { return false }
+    while s.poll() is .Some(_) {
+        ()
+    }
+    true
+}
+
+fn imapp_wait(mut s: ImapSession) -> Option<ImapDone> fails { ProviderError } {
+    let done: Option<ImapDone> = s.poll()
+    if done is .None && !s.busy() {
+        if s.state() is .Closed { fail .Offline }
+        fail .Protocol
+    }
+    done
+}
+
+fn imapp_ask(mut f: ImapPeek, mut s: ImapSession) fails { ProviderError } {
+    let chunk: Vec<u32> = []
+    let next: u64 = f.next
+    while next < f.uids.len() && chunk.len() < IMAP_PEEK_CHUNK {
+        chunk.push(f.uids[next])
+        next += 1
+    }
+    let epoch: ImapEpoch = ImapEpoch { mailbox: f.place.mailbox.clone(), validity: f.place.validity }
+    s.uid_fetch_flags(epoch, imap_ranges(chunk), 0)?
+    f.next = next
+    f.stage = .Looking
+}
+
+fn imapp_finish(mut f: ImapPeek) -> Vec<ImapSeen> {
+    let rows: Vec<ImapSeen> = []
+    for uid in f.uids {
+        if f.found.lookup(uid) is .Some(seen) { rows.push(seen) }
+    }
+    f.stage = .Done
+    rows
+}
+
+/// Advance the peek. Yield `.None` while awaiting the server and the result once: one row per
+/// target the mailbox holds, ascending by UID. A target it does not hold has no row.
+pub fn ImapPeek.step(mut f: ImapPeek, mut s: ImapSession) -> Option<Vec<ImapSeen>> fails { ProviderError } {
+    while true {
+        match f.stage {
+            .Start => {
+                if f.uids.len() > 0 && f.uids[0] == 0 { fail .Protocol }
+                if f.place.validity == 0 { fail .InvalidCheckpoint }
+                if f.uids.len() > IMAP_PEEK_MAX { fail .Limit }
+                if f.uids.len() == 0 { return .Some(imapp_finish(mut f)) }
+                if !imapp_free(mut s)? { return .None }
+                s.select(f.place.mailbox, true)?
+                f.stage = .Selecting
+            },
+            .Selecting => {
+                let .Some(done) = imapp_wait(mut s)? else { return .None }
+                done.check()?
+                let .Some(mailbox) = done.mailbox else { fail .Protocol }
+                if mailbox.validity != f.place.validity || mailbox.uid_not_sticky { fail .InvalidCheckpoint }
+                if mailbox.exists == 0 { return .Some(imapp_finish(mut f)) }
+                imapp_ask(mut f, mut s)?
+            },
+            .Looking => {
+                let .Some(done) = imapp_wait(mut s)? else { return .None }
+                done.check()?
+                // An unreadable row would pass for a message that is gone.
+                if done.skipped > 0 { fail .Provider(ProviderFailure.reply("IMAP FETCH", "FLAGS")) }
+                for row in done.fetched {
+                    // Unsolicited flags can update a target from an earlier batch.
+                    if imap_seen(row) is .Some(seen) && f.uids.contains(seen.uid) {
+                        f.found.insert(seen.uid, seen)
+                    }
+                }
+                if f.next == f.uids.len() { return .Some(imapp_finish(mut f)) }
+                imapp_ask(mut f, mut s)?
+            },
+            .Done => fail .Protocol,
+        }
+    }
+    .None
+}
+
+/// What `place` says now about `uids`: the unread and starred state of each one it still holds,
+/// ascending by UID, under one operation deadline. Read-only: EXAMINE and UID FETCH (UID FLAGS),
+/// never a body or a flag change. `place.mailbox` must be a selectable folder of the link's
+/// listing (`.Gone` otherwise); a mailbox in another UIDVALIDITY fails `.InvalidCheckpoint`.
+pub fn ImapLink.peek(mut l: ImapLink, place: ImapPlace, uids: Vec<u32>) -> Vec<ImapSeen> needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if !l.alive() { fail imapd_cause(l) }
+    if !imap_query_folder(l.folders, place.mailbox) { fail .Gone }
+    let by: u64 = wire_deadline(std.sys.Clock.now(), l.wire.total_ms)
+    let flow: ImapPeek = ImapPeek.new(place, uids)
+    loop {
+        let step: Option<Vec<ImapSeen>> = try {
+            flow.step(mut l.session)?
+        } catch {
+            e => fail imapd_refine(l, e),
+        }
+        match move step {
+            .Some(rows) => break rows,
+            .None => imapd_turn(mut l, by),
+        }
+    }
+}

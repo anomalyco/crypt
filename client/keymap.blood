@@ -1,0 +1,543 @@
+/// The mailbox's keyboard presets, a person's changes to them, and the "keys" member of
+/// the settings file. The guide, menu and recorder all name the same keys here.
+namespace crypt
+
+/// The preset's name in the settings file.
+pub fn keymap_preset_id(p: KeyPreset) -> str {
+    match p {
+        .Crypt => "crypt"
+        .Gmail => "gmail"
+        .Superhuman => "superhuman"
+    }
+}
+
+/// The preset a saved name stands for, when known.
+pub fn keymap_preset_named(id: str) -> Option<KeyPreset> {
+    let name = std.text.trim(id)
+    let presets = keymap_presets()
+    for p in presets {
+        if name.eq_ignore_ascii_case(keymap_preset_id(p)) { return .Some(p) }
+    }
+    .None
+}
+
+/// The preset's name in Settings.
+pub fn keymap_preset_name(p: KeyPreset) -> str {
+    match p {
+        .Crypt => "Crypt"
+        .Gmail => "Gmail"
+        .Superhuman => "Superhuman"
+    }
+}
+
+/// The presets in the order Settings offers them.
+pub fn keymap_presets() -> Vec<KeyPreset> {
+    let all: Vec<KeyPreset> = [KeyPreset.Crypt, KeyPreset.Gmail, KeyPreset.Superhuman]
+    all
+}
+
+/// Every command whose keys can change, in the guide's order.
+pub fn keymap_ids() -> Vec<str> {
+    let ids: Vec<str> = ["next", "previous", "open", "find", "back", "check_mail", "shortcuts",
+        "sidebar", "compose", "reply", "reply_all", "forward", "archive", "star", "read",
+        "delete", "remind", "undo", "pick", "label", "move", "remove_label",
+        "pin", "mute", "watch", "next_message", "previous_message", "fold_message",
+        "all_messages", "message_details", "quoted_text", "copy_sender"]
+    ids
+}
+
+/// Whether a command belongs to this client's keymap.
+pub fn keymap_known(id: str) -> bool {
+    keymap_label(id) != ""
+}
+
+/// A command's name in the guide, or "" for an unknown command.
+pub fn keymap_label(id: str) -> str {
+    match id {
+        "next" => "Next conversation"
+        "previous" => "Previous conversation"
+        "open" => "Open conversation"
+        "find" => "Search mail"
+        "back" => "Back to list"
+        "check_mail" => "Check for new mail"
+        "shortcuts" => "Keyboard shortcuts"
+        "sidebar" => "Show or hide sidebar"
+        "compose" => "New message"
+        "reply" => "Reply"
+        "reply_all" => "Reply all"
+        "forward" => "Forward"
+        "archive" => "Mark done"
+        "star" => "Star or unstar"
+        "read" => "Mark read or unread"
+        "delete" => "Delete"
+        "remind" => "Remind me"
+        "undo" => "Undo"
+        "pick" => "Select conversation"
+        "label" => "Label"
+        "move" => "Move"
+        "remove_label" => "Remove current label"
+        "pin" => "Pin or unpin"
+        "mute" => "Mute or unmute"
+        "watch" => "Watch or stop watching"
+        "next_message" => "Next message in thread"
+        "previous_message" => "Previous message in thread"
+        "fold_message" => "Expand / collapse message"
+        "all_messages" => "Expand / collapse all"
+        "message_details" => "Message details"
+        "quoted_text" => "Toggle quoted text"
+        "copy_sender" => "Copy sender address"
+        _ => ""
+    }
+}
+
+/// The keys a command keeps even when its other shortcuts are off.
+pub fn keymap_pinned(id: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    if id == "back" { keys.push("esc") }
+    keys
+}
+
+/// A command's keys under the preset before any changes.
+pub fn keymap_defaults(p: KeyPreset, id: str) -> Vec<str> {
+    let keys = keymap_pinned(id)
+    match id {
+        "next" => keys.push("j")
+        "previous" => keys.push("k")
+        "open" => keys.push("o")
+        "find" => keys.push("/")
+        "back" => {
+            if p == KeyPreset.Gmail { keys.push("u") }
+        }
+        "check_mail" => keys.push("cmd+r")
+        "shortcuts" => keys.push("?")
+        "sidebar" => keys.push("cmd+b")
+        "compose" => keys.push("c")
+        "reply" => keys.push("r")
+        "reply_all" => keys.push("a")
+        "forward" => keys.push("f")
+        "archive" => keys.push("e")
+        "star" => keys.push("s")
+        "read" => {
+            if p != KeyPreset.Gmail { keys.push("u") }
+            if p != KeyPreset.Superhuman { keys.push("shift+u") }
+            if p == KeyPreset.Gmail { keys.push("shift+i") }
+        }
+        "delete" => {
+            keys.push("#")
+            if p != KeyPreset.Gmail {
+                keys.push("delete")
+                keys.push("backspace")
+            }
+        }
+        "remind" => {
+            if p != KeyPreset.Gmail { keys.push("h") }
+            if p != KeyPreset.Superhuman { keys.push("b") }
+        }
+        "undo" => keys.push("z")
+        "pick" => keys.push("x")
+        "label" => keys.push("l")
+        "move" => keys.push("v")
+        "remove_label" => keys.push("y")
+        "pin" => keys.push("p")
+        "mute" => keys.push(if p == KeyPreset.Gmail { "m" } else { "shift+m" })
+        "watch" => keys.push("w")
+        "next_message" => keys.push("n")
+        "previous_message" => keys.push("shift+p")
+        "fold_message" => keys.push("o")
+        "all_messages" => keys.push("shift+o")
+        "message_details" => keys.push("i")
+        "quoted_text" => keys.push("q")
+        "copy_sender" => keys.push("shift+c")
+        _ => ()
+    }
+    keys
+}
+
+fn km_lower(code: u32) -> u32 {
+    if code >= 'A' && code <= 'Z' { code + 32 } else { code }
+}
+
+fn km_code(token: str) -> u32 {
+    if token.len() == 1 {
+        let code = token.byte(0).to_u32()
+        if code < 33 || code > 126 { return 0 }
+        return km_lower(code)
+    }
+    match token {
+        "enter" | "return" => KEYMAP_ENTER
+        "esc" | "escape" => KEYMAP_ESCAPE
+        "up" | "arrowup" => KEYMAP_UP
+        "down" | "arrowdown" => KEYMAP_DOWN
+        "left" | "arrowleft" => KEYMAP_LEFT
+        "right" | "arrowright" => KEYMAP_RIGHT
+        "del" | "delete" => KEYMAP_DELETE
+        "backspace" | "bksp" => KEYMAP_BACKSPACE
+        "tab" => KEYMAP_TAB
+        "plus" => '+'
+        _ => 0
+    }
+}
+
+/// One shortcut in portable notation, or none if it does not name exactly one key.
+pub fn keymap_parse(spec: str) -> Option<KeyChord> {
+    let text = std.text.trim(spec)
+    if text.len() == 0 { return .None }
+    // A lone "+" is the key itself.
+    if text.len() == 1 {
+        let code = km_code(text)
+        if code == 0 { return .None }
+        return .Some(KeyChord { code })
+    }
+    let parts = text.split("+")
+    let key = KeyChord {}
+    for i in 0..parts.len() {
+        let token = std.text.ascii_lower_str(std.text.trim(parts[i]).clone())
+        match token {
+            "" => ()
+            "cmd" | "command" | "ctrl" | "control" | "primary" | "meta" | "mod" => { key.cmd = true }
+            "shift" => { key.shift = true }
+            _ => {
+                if key.code != 0 { return .None }
+                key.code = km_code(token)
+                if key.code == 0 { return .None }
+            }
+        }
+    }
+    if key.code == 0 { return .None }
+    if (key.code < 'a' || key.code > 'z') && !keymap_is_named(key) { key.shift = false }
+    .Some(key)
+}
+
+fn km_named(code: u32) -> str {
+    if code == KEYMAP_ENTER { return "enter" }
+    if code == KEYMAP_ESCAPE { return "esc" }
+    if code == KEYMAP_UP { return "up" }
+    if code == KEYMAP_DOWN { return "down" }
+    if code == KEYMAP_LEFT { return "left" }
+    if code == KEYMAP_RIGHT { return "right" }
+    if code == KEYMAP_DELETE { return "delete" }
+    if code == KEYMAP_BACKSPACE { return "backspace" }
+    if code == KEYMAP_TAB { return "tab" }
+    ""
+}
+
+/// Whether the shortcut uses a named key rather than a character.
+pub fn keymap_is_named(c: KeyChord) -> bool {
+    km_named(c.code) != ""
+}
+
+/// The portable spelling of a shortcut for the settings file.
+pub fn keymap_format(c: KeyChord) -> str {
+    let out = ""
+    if c.cmd { out.push("cmd+") }
+    if c.shift { out.push("shift+") }
+    if c.code == '+' { out.push("plus") }
+    else if c.code >= 33 && c.code <= 126 { out.push(std.text.from_scalar(km_lower(c.code))) }
+    else { out.push(km_named(c.code)) }
+    out
+}
+
+fn km_cap(code: u32, spoken: bool) -> str {
+    if code >= 'a' && code <= 'z' { return std.text.from_scalar(code - 32) }
+    if code >= 33 && code <= 126 { return std.text.from_scalar(code) }
+    if code == KEYMAP_ENTER { return if spoken { "Return" } else { "↩" } }
+    if code == KEYMAP_ESCAPE { return if spoken { "Escape" } else { "Esc" } }
+    if code == KEYMAP_TAB { return "Tab" }
+    if code == KEYMAP_BACKSPACE { return if spoken { "Delete" } else { "⌫" } }
+    if code == KEYMAP_DELETE { return if spoken { "Forward Delete" } else { "⌦" } }
+    if code == KEYMAP_UP { return if spoken { "Up Arrow" } else { "↑" } }
+    if code == KEYMAP_DOWN { return if spoken { "Down Arrow" } else { "↓" } }
+    if code == KEYMAP_LEFT { return if spoken { "Left Arrow" } else { "←" } }
+    if code == KEYMAP_RIGHT { return if spoken { "Right Arrow" } else { "→" } }
+    ""
+}
+
+fn km_show(c: KeyChord, gap: str, spoken: bool) -> str {
+    let parts: Vec<str> = []
+    if c.shift { parts.push(if spoken { "Shift" } else { "⇧" }) }
+    if c.cmd { parts.push(if spoken { "Command" } else { "⌘" }) }
+    parts.push(km_cap(c.code, spoken))
+    std.text.join(parts, gap)
+}
+
+/// The shortcut as keycaps, one per word.
+pub fn keymap_caps(c: KeyChord) -> str {
+    km_show(c, " ", false)
+}
+
+/// The shortcut in a sentence, with its keycaps together.
+pub fn keymap_words(c: KeyChord) -> str {
+    km_show(c, "", false)
+}
+
+/// The shortcut as a screen reader says it.
+pub fn keymap_said(c: KeyChord) -> str {
+    km_show(c, " ", true)
+}
+
+/// Whether `code` is one of the ASCII characters of `set`.
+fn km_among(code: u32, set: str) -> bool {
+    for i in 0..set.len() {
+        if set.byte(i).to_u32() == code { return true }
+    }
+    false
+}
+
+/// Whether the mailbox, a system menu or text editing already owns this key. Delete and
+/// Backspace alone are a command's to have; every other named key is fixed. (92 is the
+/// backslash, which flips split view.)
+pub fn keymap_reserved(c: KeyChord) -> bool {
+    if c.code == KEYMAP_DELETE || c.code == KEYMAP_BACKSPACE { return c.cmd || c.shift }
+    if c.code < 33 || c.code > 126 { return true }
+    if c.cmd && c.shift { return km_among(c.code, "abcfghilmoswz") }
+    if c.cmd { return km_among(c.code, "acvxnqwpkjhmfgoz,;=+-0") || c.code == 92 }
+    if c.shift { return km_among(c.code, "jkln") }
+    km_among(c.code, "g123") || c.code == 92
+}
+
+fn km_at(m: Keymap, id: str) -> Option<u64> {
+    for i in 0..m.overrides.len() {
+        if m.overrides[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether the person chose their own keys for the command, including turning it off.
+pub fn keymap_overridden(m: Keymap, id: str) -> bool {
+    km_at(m, id) is .Some(_)
+}
+
+fn km_chords(specs: Vec<str>) -> Vec<KeyChord> {
+    let keys: Vec<KeyChord> = []
+    for spec in specs {
+        if keymap_parse(spec) is .Some(key) { keys.push(key) }
+    }
+    keys
+}
+
+/// The command's active shortcuts, in the order they are shown.
+pub fn keymap_keys(m: Keymap, id: str) -> Vec<KeyChord> {
+    let none: Vec<KeyChord> = []
+    if !keymap_known(id) { return none }
+    if km_at(m, id) is .Some(i) { return km_chords(m.overrides[i].keys) }
+    km_chords(keymap_defaults(m.preset, id))
+}
+
+fn km_has(specs: Vec<str>, c: KeyChord) -> bool {
+    for spec in specs {
+        if keymap_parse(spec) is .Some(key) && key == c { return true }
+    }
+    false
+}
+
+/// Whether this shortcut belongs to the command.
+pub fn keymap_matches(m: Keymap, id: str, c: KeyChord) -> bool {
+    if !keymap_known(id) { return false }
+    if km_at(m, id) is .Some(i) { return km_has(m.overrides[i].keys, c) }
+    km_has(keymap_defaults(m.preset, id), c)
+}
+
+fn km_same(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Gives a command its own keys. An unknown command or invalid shortcut changes nothing.
+pub fn keymap_set(mut m: Keymap, id: str, keys: Vec<str>) -> bool {
+    if !keymap_known(id) { return false }
+    let kept = keymap_pinned(id)
+    for spec in keys {
+        let .Some(key) = keymap_parse(spec) else { return false }
+        let name = keymap_format(key)
+        if !kept.contains(name) { kept.push(move name) }
+    }
+    if km_same(kept, keymap_defaults(m.preset, id)) { return keymap_restore(mut m, id) }
+    let row = KeyOverride { id: id.clone(), keys: kept }
+    if km_at(m, id) is .Some(i) { m.overrides[i] = move row }
+    else { m.overrides.push(move row) }
+    true
+}
+
+/// Gives a known command its preset's keys again.
+pub fn keymap_restore(mut m: Keymap, id: str) -> bool {
+    if !keymap_known(id) { return false }
+    if km_at(m, id) is .Some(i) { let _ = m.overrides.remove(i) ?? KeyOverride {} }
+    true
+}
+
+/// Why a new binding cannot take effect, or "" when the change is allowed.
+pub fn keymap_conflict(next: Keymap, previous: Keymap) -> str {
+    let ids = keymap_ids()
+    let others = keymap_ids()
+    for id in ids {
+        let keys = keymap_keys(next, id)
+        for key in keys {
+            if keymap_matches(previous, id, key) { continue }
+            if keymap_overridden(next, id) && keymap_reserved(key) && !km_has(keymap_defaults(next.preset, id), key) {
+                return "${keymap_words(key)} is reserved."
+            }
+            for other in others {
+                if other != id && !km_disjoint(id, other) && keymap_matches(next, other, key) {
+                    return "${keymap_words(key)} is used by ${keymap_label(other)}."
+                }
+            }
+        }
+    }
+    ""
+}
+
+/// The usable shortcuts from settings, including a file edited by hand. No key is left with
+/// two commands: what the person chose outranks another command's preset key, and of two
+/// commands they gave one key the earlier in the guide keeps it. A reserved key is never taken
+/// from a file.
+fn km_disjoint(a: str, b: str) -> bool {
+    (a == "open" && b == "fold_message") || (a == "fold_message" && b == "open")
+}
+
+fn km_taken(taken_id: Vec<str>, taken_key: Vec<str>, id: str, name: str) -> bool {
+    for i in 0..taken_key.len() {
+        if taken_key[i] == name && !km_disjoint(taken_id[i], id) { return true }
+    }
+    false
+}
+
+pub fn keymap_clean(m: Keymap) -> Keymap {
+    let clean = Keymap { preset: m.preset }
+    let ids = keymap_ids()
+    // First what the person chose, in the guide's order.
+    let taken_id: Vec<str> = []
+    let taken_key: Vec<str> = []
+    for id in ids {
+        if !keymap_overridden(m, id) { continue }
+        let defaults = keymap_defaults(m.preset, id)
+        let keys = keymap_keys(m, id)
+        let kept = keymap_pinned(id)
+        for key in keys {
+            if kept.len() >= 8 { break }
+            let name = keymap_format(key)
+            if kept.contains(name) || km_taken(taken_id, taken_key, id, name) { continue }
+            if keymap_reserved(key) && !defaults.contains(name) { continue }
+            kept.push(move name)
+        }
+        for name in kept { taken_id.push(id.clone()); taken_key.push(name.clone()) }
+        if !km_same(kept, defaults) {
+            clean.overrides.push(KeyOverride { id: id.clone(), keys: kept })
+        }
+    }
+    // Then a preset's key one of those took is given up by the command it came with.
+    for id in ids {
+        if keymap_overridden(m, id) { continue }
+        let defaults = keymap_defaults(m.preset, id)
+        let left: Vec<str> = []
+        for name in defaults {
+            if !km_taken(taken_id, taken_key, id, name) { left.push(name.clone()) }
+        }
+        if left.len() != defaults.len() {
+            clean.overrides.push(KeyOverride { id: id.clone(), keys: left })
+        }
+    }
+    clean
+}
+
+/// Whether Gmail's separate read and unread shortcuts still apply.
+pub fn keymap_gmail_read(m: Keymap) -> bool {
+    m.preset == KeyPreset.Gmail && !keymap_overridden(m, "read")
+}
+
+/// The first key other than a pinned one, or the end when none.
+fn km_hint_at(id: str, keys: Vec<KeyChord>) -> u64 {
+    let pinned = keymap_pinned(id)
+    for i in 0..keys.len() {
+        if !km_has(pinned, keys[i]) { return i }
+    }
+    keys.len()
+}
+
+/// The keycaps beside a command in the menu or guide.
+pub fn keymap_hint(m: Keymap, id: str) -> str {
+    if id == "read" && keymap_gmail_read(m) { return "⇧ I / U" }
+    let keys = keymap_keys(m, id)
+    let at = km_hint_at(id, keys)
+    if at == keys.len() { return "" }
+    keymap_caps(keys[at])
+}
+
+/// The command's other shortcuts beside its keycaps.
+pub fn keymap_more(m: Keymap, id: str) -> str {
+    if id == "read" && keymap_gmail_read(m) { return "" }
+    let keys = keymap_keys(m, id)
+    let at = km_hint_at(id, keys)
+    let others: Vec<str> = []
+    for i in 0..keys.len() {
+        if i != at { others.push(keymap_words(keys[i])) }
+    }
+    if others.len() == 0 { return "" }
+    let words = std.text.join(others, " or ")
+    if at == keys.len() { words } else { "or ${words}" }
+}
+
+fn km_summary(m: Keymap, id: str, spoken: bool) -> str {
+    if id == "read" && keymap_gmail_read(m) {
+        if spoken { return "Shift I to mark read or Shift U to mark unread" }
+        return "⇧I to read or ⇧U to unread"
+    }
+    let keys = keymap_keys(m, id)
+    if keys.len() == 0 { return if spoken { "off" } else { "Off" } }
+    let parts: Vec<str> = []
+    for key in keys {
+        parts.push(if spoken { keymap_said(key) } else { keymap_words(key) })
+    }
+    std.text.join(parts, " or ")
+}
+
+/// All of a command's shortcuts on one line in Settings.
+pub fn keymap_summary(m: Keymap, id: str) -> str {
+    km_summary(m, id, false)
+}
+
+/// All of a command's shortcuts as a screen reader says them.
+pub fn keymap_spoken(m: Keymap, id: str) -> str {
+    km_summary(m, id, true)
+}
+
+/// The settings object's "keys" member, omitted for Crypt's unchanged shortcuts.
+pub fn keymap_json(p: Prefs) -> str {
+    if p.keymap.preset == KeyPreset.Crypt && p.keymap.overrides.len() == 0 { return "" }
+    let preset = std.json.encode(keymap_preset_id(p.keymap.preset))
+    let parts: Vec<str> = []
+    let ids = keymap_ids()
+    for id in ids {
+        let .Some(i) = km_at(p.keymap, id) else { continue }
+        let keys: Vec<str> = []
+        for spec in p.keymap.overrides[i].keys { keys.push(std.json.encode(spec)) }
+        let list = std.text.join(keys, ",")
+        parts.push("${std.json.encode(id)}:[${list}]")
+    }
+    if parts.len() == 0 { return ",\"keys\":{\"preset\":${preset}}" }
+    let joined = std.text.join(parts, ",")
+    ",\"keys\":{\"preset\":${preset},\"overrides\":{${joined}}}"
+}
+
+/// Reads the settings object's "keys" member, leaving existing keys alone if absent.
+pub fn keymap_load(mut p: Prefs, v: std.json.Value) {
+    if !(v is .Object { .. }) { return }
+    let preset = keymap_preset_named(word(v, "preset")) ?? KeyPreset.Crypt
+    let saved = Keymap { preset }
+    let overrides = field(v, "overrides")
+    let ids = keymap_ids()
+    for id in ids {
+        let list = field(overrides, id)
+        if !(list is .List { .. }) { continue }
+        let keys: Vec<str> = []
+        for i in 0..length(list) {
+            let .Str { value } = wire_at(list, i) else { continue }
+            keys.push(value.clone())
+            if keys.len() >= 8 { break }
+        }
+        saved.overrides.push(KeyOverride { id: id.clone(), keys })
+    }
+    p.keymap = keymap_clean(saved)
+}

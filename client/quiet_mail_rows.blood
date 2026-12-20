@@ -1,0 +1,106 @@
+/// Pure list bookkeeping and sender names for mute and block: finding conversations and senders
+/// in the kept lists, laying local mute and block changes newest-first within the service's caps,
+/// and naming a sender in a row, notice or hint.
+namespace crypt
+
+/// A clock time as non-negative signed milliseconds.
+fn quiet_rows_at_ms(now_ms: u64) -> i64 {
+    std.num.min<u64>(now_ms, 9_223_372_036_854_775_807).to_i64()
+}
+
+/// The index of the first row in `muted` for `key`, or none when `key` is empty.
+pub fn quiet_muted_at(muted: Vec<QuietMuted>, key: Key) -> Option<u64> {
+    if key.none() { return .None }
+    for i in 0..muted.len() {
+        if muted[i].account == key.account && muted[i].conversation == key.id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The index of the first row in `blocked` with that `address`, or none when `address` is empty.
+pub fn quiet_blocked_at(blocked: Vec<QuietBlocked>, address: str) -> Option<u64> {
+    if address == "" { return .None }
+    for i in 0..blocked.len() {
+        if blocked[i].address == address { return .Some(i) }
+    }
+    .None
+}
+
+/// The index of the first sender in `senders` with that `address`, or none when `address` is empty.
+pub fn quiet_sender_at(senders: Vec<QuietSender>, address: str) -> Option<u64> {
+    if address == "" { return .None }
+    for i in 0..senders.len() {
+        if senders[i].address == address { return .Some(i) }
+    }
+    .None
+}
+
+/// Lays one mute or unmute over `muted` as the service keeps it: newest first, up to `QUIET_MUTED_MAX`.
+pub fn quiet_note_mute(mut muted: Vec<QuietMuted>, key: Key, on: bool, now_ms: u64) {
+    if key.none() { return }
+    let i: u64 = 0
+    while i < muted.len() {
+        let hit = muted[i].account == key.account && muted[i].conversation == key.id
+        if hit {
+            let _ = muted.remove(i) ?? QuietMuted {}
+        } else {
+            i += 1
+        }
+    }
+    if on {
+        let row = QuietMuted {
+            account: key.account.clone(),
+            conversation: key.id.clone(),
+            at_ms: quiet_rows_at_ms(now_ms)
+        }
+        try { muted.insert(0, move row)? } catch { std.NotFound { .. } => () }
+    }
+    while muted.len() > QUIET_MUTED_MAX {
+        let _ = muted.remove(muted.len() - 1) ?? QuietMuted {}
+    }
+}
+
+/// Lays one block or unblock over `blocked` as the service keeps it: newest first, up to
+/// `QUIET_BLOCKED_MAX`.
+pub fn quiet_note_block(mut blocked: Vec<QuietBlocked>, address: str, name: str, on: bool, now_ms: u64) {
+    if address == "" { return }
+    let i: u64 = 0
+    while i < blocked.len() {
+        let hit = blocked[i].address == address
+        if hit {
+            let _ = blocked.remove(i) ?? QuietBlocked {}
+        } else {
+            i += 1
+        }
+    }
+    if on {
+        let row = QuietBlocked {
+            address: address.clone(),
+            name: name.trim(),
+            at_ms: quiet_rows_at_ms(now_ms)
+        }
+        try { blocked.insert(0, move row)? } catch { std.NotFound { .. } => () }
+    }
+    while blocked.len() > QUIET_BLOCKED_MAX {
+        let _ = blocked.remove(blocked.len() - 1) ?? QuietBlocked {}
+    }
+}
+
+/// What a sender is called in a row's title or a notice: their trimmed name, or their address
+/// when blank.
+pub fn quiet_called(name: str, address: str) -> str {
+    let trimmed = name.trim()
+    if trimmed == "" { return address.clone() }
+    trimmed
+}
+
+/// A sender on one line as `"Name · address"`, or the address alone when the name adds nothing.
+pub fn quiet_shown(name: str, address: str) -> str {
+    let trimmed = name.trim()
+    if trimmed == "" || trimmed.eq_ignore_ascii_case(address) {
+        return address.clone()
+    }
+    "${trimmed} · ${address}"
+}

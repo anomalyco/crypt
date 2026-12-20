@@ -1,24 +1,17 @@
 {
-  "name": "inbox",
+  "name": "crypt-web",
+  "version": "0.2.0",
   "private": true,
-  "version": "0.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "typecheck": "tsc --noEmit -p tsconfig.json",
     "build": "vite build",
-    "preview": "vite preview"
-  },
-  "dependencies": {
-    "@tanstack/react-virtual": "^3.14.28",
-    "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
-    "@types/react": "^19.3.3",
-    "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.3.0",
-    "typescript": "^7.0.2",
-    "vite": "^8.3.8"
+    "@fontsource-variable/inter": "^5.2.0",
+    "typescript": "^5.8.0",
+    "vite": "^8.0.0"
   }
 }

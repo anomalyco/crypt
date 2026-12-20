@@ -1,0 +1,1228 @@
+/// Mail state changes (flags and written placements), single and bulk, local reader/list edits,
+/// exact state-checked undo, and per-op summaries and receipts.
+namespace post
+
+@derive(Copy, Eq)
+pub enum ch_ActKind {
+    Read
+    Unread
+    Star
+    Unstar
+    Archive
+    Trash
+    Spam
+    NotSpam
+    LabelAdd
+    LabelRem
+    Move
+}
+
+pub struct ch_Action {
+    kind: ch_ActKind
+    verb: str
+    dest: str
+}
+
+pub struct ch_DestBox {
+    account: str
+    role: str
+}
+
+priv struct ch_MsgHead {
+    rid: i64
+    id: str
+    unread: i64
+    starred: i64
+}
+
+pub struct ch_Target {
+    rid: i64
+    id: str
+    unread: i64
+    starred: i64
+    boxes: str
+}
+
+pub struct ch_Change {
+    rid: i64
+    account: str
+    thread: str
+    message: str
+    unread_before: i64
+    unread_after: i64
+    starred_before: i64
+    starred_after: i64
+    boxes_before: str
+    boxes_after: str
+}
+
+@derive(Copy)
+priv struct ch_Flags {
+    unread: i64
+    starred: i64
+}
+
+priv struct ch_UndoRow {
+    rid: i64
+    account: str
+    thread: str
+    message: str
+    unread_before: i64
+    unread_after: i64
+    starred_before: i64
+    starred_after: i64
+    boxes_before: str
+    boxes_after: str
+}
+
+priv struct ch_SumRow {
+    rid: i64
+    account: str
+    thread: str
+    outcome: str
+}
+
+priv struct ch_RecRow {
+    rid: i64
+    account: str
+    thread: str
+    message: str
+    outcome: str
+}
+
+/// Parses a `MailAction` JSON value into its internal kind, verb and destination mailbox id.
+pub fn ch_parse_action(raw: std.json.Value) -> ch_Action fails { Fault } {
+    let v: Variant = as_variant(raw)?
+    if v.name == "Archive" {
+        if !(raw is .Str { .. }) { fail invalid() }
+        return ch_Action { kind: .Archive, verb: "archive", dest: "" }
+    }
+    if v.name == "Trash" {
+        if !(raw is .Str { .. }) { fail invalid() }
+        return ch_Action { kind: .Trash, verb: "trash", dest: "" }
+    }
+    if !(raw is .Object { .. }) { fail invalid() }
+    if v.name == "Read" {
+        let on: bool = as_bool(v.value)?
+        return if on {
+            ch_Action { kind: .Read, verb: "read", dest: "" }
+        } else {
+            ch_Action { kind: .Unread, verb: "unread", dest: "" }
+        }
+    }
+    if v.name == "Star" {
+        let on: bool = as_bool(v.value)?
+        return if on {
+            ch_Action { kind: .Star, verb: "star", dest: "" }
+        } else {
+            ch_Action { kind: .Unstar, verb: "unstar", dest: "" }
+        }
+    }
+    if v.name == "Spam" {
+        let on: bool = as_bool(v.value)?
+        return if on {
+            ch_Action { kind: .Spam, verb: "spam", dest: "" }
+        } else {
+            ch_Action { kind: .NotSpam, verb: "notspam", dest: "" }
+        }
+    }
+    if v.name == "Label" {
+        let col: str = want_text(v.value, "collection")?
+        let apply: bool = want_bool(v.value, "apply")?
+        if col.len() == 0 { fail invalid() }
+        return if apply {
+            ch_Action { kind: .LabelAdd, verb: "label", dest: col }
+        } else {
+            ch_Action { kind: .LabelRem, verb: "unlabel", dest: col }
+        }
+    }
+    if v.name == "Move" {
+        let col: str = want_text(v.value, "collection")?
+        if col.len() == 0 { fail invalid() }
+        return ch_Action { kind: .Move, verb: "move", dest: col }
+    }
+    fail invalid()
+}
+
+/// Parses an `Edit` JSON value (`Act.edit`).
+priv fn ch_parse_edit(raw: std.json.Value) -> ch_Action fails { Fault } {
+    let v: Variant = as_variant(raw)?
+    if v.name == "Archive" {
+        if !(raw is .Str { .. }) { fail invalid() }
+        return ch_Action { kind: .Archive, verb: "archive", dest: "" }
+    }
+    if v.name == "Trash" {
+        if !(raw is .Str { .. }) { fail invalid() }
+        return ch_Action { kind: .Trash, verb: "trash", dest: "" }
+    }
+    if !(raw is .Object { .. }) { fail invalid() }
+    if v.name == "Read" {
+        let on: bool = as_bool(v.value)?
+        return if on {
+            ch_Action { kind: .Read, verb: "read", dest: "" }
+        } else {
+            ch_Action { kind: .Unread, verb: "unread", dest: "" }
+        }
+    }
+    if v.name == "Star" {
+        let on: bool = as_bool(v.value)?
+        return if on {
+            ch_Action { kind: .Star, verb: "star", dest: "" }
+        } else {
+            ch_Action { kind: .Unstar, verb: "unstar", dest: "" }
+        }
+    }
+    fail invalid()
+}
+
+/// Parses `Act.target`: returns the `Key` for `{"Thread": Key}` and fails `invalid()` otherwise.
+priv fn ch_parse_thread_target(raw: std.json.Value) -> Key fails { Fault } {
+    if !(raw is .Object { .. }) { fail invalid() }
+    let v: Variant = as_variant(raw)?
+    if v.name == "Thread" {
+        return as_key(v.value)?
+    }
+    fail invalid()
+}
+
+/// Reads `view.route.scope` (`Inboxes` -> `@inboxes`, `Starred` -> `@starred`, `{"Mailbox": id}` -> `id`).
+priv fn ch_parse_view_scope(view_val: std.json.Value) -> str fails { Fault } {
+    let route_val: std.json.Value = field(view_val, "route")
+    let raw: std.json.Value = field(route_val, "scope")
+    let v: Variant = as_variant(raw)?
+    if v.name == "Inboxes" {
+        if !(raw is .Str { .. }) { fail invalid() }
+        return "@inboxes"
+    }
+    if v.name == "Starred" {
+        if !(raw is .Str { .. }) { fail invalid() }
+        return "@starred"
+    }
+    if v.name == "Mailbox" {
+        if !(raw is .Object { .. }) { fail invalid() }
+        let id: str = as_text(v.value)?
+        if id.len() == 0 { fail invalid() }
+        return id
+    }
+    fail invalid()
+}
+
+/// Validates a `Label` or `Move` destination mailbox (`custom` or `inbox` only).
+pub fn ch_check_dest(mut db: sqlite.Db, act: ch_Action) -> Option<ch_DestBox> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if act.dest.len() == 0 { return .None }
+    let st = db.prepare("SELECT account, role FROM mailboxes WHERE id = ?1")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, act.dest)?
+    if !st.step()? { fail invalid() }
+    let acct: str = st.text(0)?
+    let role: str = st.text(1)?
+    if role != "custom" && role != "inbox" { fail invalid() }
+    .Some(ch_DestBox { account: acct, role })
+}
+
+/// One conversation as a set member: an account id and a conversation id never hold a line break.
+priv fn ch_member(account: str, id: str) -> str {
+    "${account}\n${id}"
+}
+
+/// Whether `boxes` (`\n`-separated mailbox ids) contains `box_id`.
+pub fn ch_has_box(boxes: str, box_id: str) -> bool {
+    if boxes.len() == 0 || box_id.len() == 0 { return false }
+    for part in boxes.split("\n") {
+        if part == box_id { return true }
+    }
+    false
+}
+
+/// Removes up to three mailbox ids from `boxes`, optionally adds `add`, and formats as `boxes_of`.
+pub fn ch_edit_boxes(boxes: str, rem_a: str, rem_b: str, rem_c: str, add: str) -> str {
+    let list: Vec<str> = []
+    let has_add: bool = false
+    if boxes.len() > 0 {
+        for part in boxes.split("\n") {
+            if part.len() == 0 { continue }
+            if rem_a.len() > 0 && part == rem_a { continue }
+            if rem_b.len() > 0 && part == rem_b { continue }
+            if rem_c.len() > 0 && part == rem_c { continue }
+            if add.len() > 0 && part == add { has_add = true }
+            list.push(part.clone())
+        }
+    }
+    if add.len() > 0 && !has_add {
+        list.push(add.clone())
+    }
+    list.sort()
+    std.text.join(list, "\n")
+}
+
+/// Loads a conversation's messages shown in `box_id`, ordered by `date, rid`, with written boxes.
+priv fn ch_load_targets(mut db: sqlite.Db, account: str, thread: str, box_id: str) -> Vec<ch_Target> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let heads: Vec<ch_MsgHead> = []
+    {
+        let st = db.prepare("SELECT m.rid, m.id, m.unread, m.starred FROM messages m JOIN shown p ON p.rid = m.rid WHERE m.account = ?1 AND m.thread = ?2 AND p.mailbox = ?3 ORDER BY m.date ASC, m.rid ASC")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, account)?
+        st.bind_text(2, thread)?
+        st.bind_text(3, box_id)?
+        while st.step()? {
+            heads.push(ch_MsgHead {
+                rid: st.int(0)?,
+                id: st.text(1)?,
+                unread: st.int(2)?,
+                starred: st.int(3)?,
+            })
+        }
+    }
+    let out: Vec<ch_Target> = []
+    for h in heads {
+        let boxes: str = boxes_of(mut db, h.rid)?
+        out.push(ch_Target {
+            rid: h.rid,
+            id: h.id.clone(),
+            unread: h.unread,
+            starred: h.starred,
+            boxes,
+        })
+    }
+    out
+}
+
+pub fn ch_push_change(mut out_changes: Vec<ch_Change>, account: str, thread: str, t: ch_Target, unread_after: i64, starred_after: i64, boxes_after: str) {
+    out_changes.push(ch_Change {
+        rid: t.rid,
+        account: account.clone(),
+        thread: thread.clone(),
+        message: t.id.clone(),
+        unread_before: t.unread,
+        unread_after,
+        starred_before: t.starred,
+        starred_after,
+        boxes_before: t.boxes.clone(),
+        boxes_after: boxes_after.clone(),
+    })
+}
+
+/// Plans a move of an IMAP conversation's messages shown in `sc` to the folder `dest` (a
+/// mailbox id; `place` is its place key). A copy lies in one folder and leaves it only by
+/// being moved, so each message is planned from its copies (`wf_move`): the ones in the
+/// list's folder go, and the message ends in the mailboxes of the copies left with the
+/// destination's. Nothing is taken out of Trash or Spam by a move, a draft stays a draft,
+/// and while the provider has not answered an earlier move of one of the messages the
+/// conversation waits for that answer: where that copy lies is not known until then.
+priv fn ch_plan_move(mut db: sqlite.Db, account: str, thread: str, sc: Scope, scope_box: str, targets: Vec<ch_Target>, dest: str, place: str, mut out_changes: Vec<ch_Change>) -> (Option<str>, bool) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let derived: bool = wf_derived(sc.role)
+    if !derived {
+        if scope_box == dest { return (Option<str>.None, false) }
+        if sc.role == "trash" { return (Option<str>.Some("moveInTrash"), false) }
+        if sc.role == "junk" { return (Option<str>.Some("moveInSpam"), false) }
+        if sc.role == "drafts" { return (Option<str>.Some("providerActionUnsupported"), false) }
+    }
+    let moves: Vec<wf_Move> = []
+    for t in targets {
+        if wf_move_pending(mut db, t.rid)? {
+            return (Option<str>.Some("providerChangePending"), false)
+        }
+        let mv: wf_Move = wf_move(mut db, account, t.rid, scope_box, derived, place, dest)?
+        moves.push(mv)
+    }
+    let before_len: u64 = out_changes.len()
+    for i in 0..targets.len() {
+        if moves[i].sources.len() == 0 || moves[i].boxes == targets[i].boxes { continue }
+        ch_push_change(mut out_changes, account, thread, targets[i], targets[i].unread, targets[i].starred, moves[i].boxes)
+    }
+    (Option<str>.None, out_changes.len() > before_len)
+}
+
+/// Plans `act` on one existing conversation in `sc`. Appends real per-message diffs onto
+/// `out_changes` and returns `(refusal_reason, changed_conversation)`.
+pub fn ch_plan_thread(mut db: sqlite.Db, account: str, thread: str, sc: Scope, act: ch_Action, dest_box: Option<ch_DestBox>, mut out_changes: Vec<ch_Change>) -> (Option<str>, bool) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !sc.covers(account) { fail invalid() }
+    let dest_is_inbox: bool = match dest_box {
+        .Some(d) => {
+            if d.account != account { fail invalid() }
+            d.role == "inbox"
+        },
+        .None => false,
+    }
+    let rights = transfer_rights(mut db, account)?
+    if rights.remote && !rights.write { fail Fault { kind: .ReadOnly } }
+    // A label or a move of a provider account's mail is checked against where it goes, below,
+    // once there is mail to change; every other action its provider lacks is refused here.
+    let filed: bool = rights.remote && (act.kind == ch_ActKind.LabelAdd || act.kind == ch_ActKind.LabelRem || act.kind == ch_ActKind.Move)
+    if !filed && wi_refuses(mut db, account, act.verb)? {
+        return (Option<str>.Some("providerActionUnsupported"), false)
+    }
+    // An IMAP account keeps mail in folders: trashing moves every copy to Trash, so the
+    // message ends in Trash alone, as the server will have it.
+    let folders: bool = match remote_kind(mut db, account)? {
+        .Some(kind) => kind == RemoteKind.Imap,
+        .None => false,
+    }
+    let scope_box: str = if sc.unified() { mailbox_id(account, sc.role) } else { sc.id.clone() }
+    let targets: Vec<ch_Target> = ch_load_targets(mut db, account, thread, scope_box)?
+    if targets.len() == 0 {
+        return (Option<str>.None, false)
+    }
+    let before_len: u64 = out_changes.len()
+    let inbox_id: str = mailbox_id(account, "inbox")
+    let trash_id: str = mailbox_id(account, "trash")
+    let junk_id: str = mailbox_id(account, "junk")
+
+    if filed {
+        // Refused before anything changes: a mailbox the provider did not list, and what its
+        // kind of account cannot do there.
+        let kind: RemoteKind = if rights.imap { RemoteKind.Imap } else { RemoteKind.Gmail }
+        let to: wf_Dest = wf_dest(mut db, account, kind, act.verb, act.dest, dest_is_inbox)?
+        if to.refused.len() > 0 {
+            return (Option<str>.Some(to.refused.clone()), false)
+        }
+        if rights.imap {
+            return ch_plan_move(mut db, account, thread, sc, scope_box, targets, act.dest, to.place, mut out_changes)?
+        }
+        // Gmail files by label, as the plans below do. A message the provider holds no copy
+        // of is left as it is, and nothing is taken out of Trash or Spam by a label or a
+        // move: that is the provider's untrash or not-spam, which no intent here asks for.
+        let leaves: bool = act.kind == ch_ActKind.Move || (act.kind == ch_ActKind.LabelAdd && dest_is_inbox)
+        let held: Vec<ch_Target> = []
+        for t in targets {
+            if !wf_has_copy(mut db, t.rid)? { continue }
+            if leaves && ch_has_box(t.boxes, trash_id) { return (Option<str>.Some("moveInTrash"), false) }
+            if leaves && ch_has_box(t.boxes, junk_id) { return (Option<str>.Some("moveInSpam"), false) }
+            held.push(ch_Target { rid: t.rid, id: t.id.clone(), unread: t.unread, starred: t.starred, boxes: t.boxes.clone() })
+        }
+        if held.len() == 0 {
+            return (Option<str>.None, false)
+        }
+        targets = held
+    }
+
+    if act.kind == ch_ActKind.Read {
+        for t in targets {
+            if t.unread != 0 {
+                ch_push_change(mut out_changes, account, thread, t, 0, t.starred, t.boxes)
+            }
+        }
+        return (Option<str>.None, out_changes.len() > before_len)
+    }
+
+    if act.kind == ch_ActKind.Unread {
+        let any_unread: bool = false
+        for t in targets {
+            if t.unread != 0 {
+                any_unread = true
+                break
+            }
+        }
+        if !any_unread {
+            let newest: u64 = targets.len() - 1
+            ch_push_change(mut out_changes, account, thread, targets[newest], 1, targets[newest].starred, targets[newest].boxes)
+        }
+        return (Option<str>.None, out_changes.len() > before_len)
+    }
+
+    if act.kind == ch_ActKind.Star {
+        let any_starred: bool = false
+        for t in targets {
+            if t.starred != 0 {
+                any_starred = true
+                break
+            }
+        }
+        if !any_starred {
+            let newest: u64 = targets.len() - 1
+            ch_push_change(mut out_changes, account, thread, targets[newest], targets[newest].unread, 1, targets[newest].boxes)
+        }
+        return (Option<str>.None, out_changes.len() > before_len)
+    }
+
+    if act.kind == ch_ActKind.Unstar {
+        for t in targets {
+            if t.starred != 0 {
+                ch_push_change(mut out_changes, account, thread, t, t.unread, 0, t.boxes)
+            }
+        }
+        return (Option<str>.None, out_changes.len() > before_len)
+    }
+
+    if act.kind == ch_ActKind.Archive || (act.kind == ch_ActKind.LabelRem && dest_is_inbox) {
+        let any_inbox: bool = false
+        let any_trash: bool = false
+        let any_junk: bool = false
+        for t in targets {
+            if ch_has_box(t.boxes, inbox_id) { any_inbox = true }
+            if ch_has_box(t.boxes, trash_id) { any_trash = true }
+            if ch_has_box(t.boxes, junk_id) { any_junk = true }
+        }
+        if !any_inbox {
+            if any_trash { return (Option<str>.Some("archiveInTrash"), false) }
+            if any_junk { return (Option<str>.Some("archiveInSpam"), false) }
+            return (Option<str>.None, false)
+        }
+        if folders {
+            // A copy still on its way into the inbox (a move back the server has not answered)
+            // is not there to be archived: asked now, nothing would reach the server, and the
+            // answer to that move would put the message back in the inbox.
+            let inbox_place: str = place_for_role(mut db, account, PlaceRole.Inbox)? ?? ""
+            for t in targets {
+                if ch_has_box(t.boxes, inbox_id) && wf_arriving(mut db, t.rid, inbox_place)? {
+                    return (Option<str>.Some("providerChangePending"), false)
+                }
+            }
+        }
+        for t in targets {
+            let next_boxes: str = ch_edit_boxes(t.boxes, inbox_id, "", "", "")
+            if next_boxes != t.boxes {
+                ch_push_change(mut out_changes, account, thread, t, t.unread, t.starred, next_boxes)
+            }
+        }
+        return (Option<str>.None, out_changes.len() > before_len)
+    }
+
+    if act.kind == ch_ActKind.Trash {
+        // Trash records the source folder for Undo. It cannot name that
+        // folder until a previous move has a definite answer.
+        if folders {
+            for t in targets {
+                if !ch_has_box(t.boxes, trash_id) && wf_move_pending(mut db, t.rid)? {
+                    return (Option<str>.Some("providerChangePending"), false)
+                }
+            }
+        }
+        let all_trash: bool = true
+        for t in targets {
+            if !ch_has_box(t.boxes, trash_id) {
+                all_trash = false
+                break
+            }
+        }
+        if all_trash {
+            return (Option<str>.Some("alreadyInTrash"), false)
+        }
+        for t in targets {
+            if !ch_has_box(t.boxes, trash_id) {
+                if folders {
+                    ch_push_change(mut out_changes, account, thread, t, t.unread, t.starred, trash_id)
+                } else {
+                    let next_boxes: str = ch_edit_boxes(t.boxes, inbox_id, junk_id, "", trash_id)
+                    if next_boxes != t.boxes {
+                        ch_push_change(mut out_changes, account, thread, t, t.unread, t.starred, next_boxes)
+                    }
+                }
+            }
+        }
+        return (Option<str>.None, out_changes.len() > before_len)
+    }
+
+    if act.kind == ch_ActKind.Spam {
+        for t in targets {
+            if !ch_has_box(t.boxes, junk_id) {
+                let next_boxes: str = ch_edit_boxes(t.boxes, inbox_id, trash_id, "", junk_id)
+                if next_boxes != t.boxes {
+                    ch_push_change(mut out_changes, account, thread, t, t.unread, t.starred, next_boxes)
+                }
+            }
+        }
+        return (Option<str>.None, out_changes.len() > before_len)
+    }
+
+    if act.kind == ch_ActKind.NotSpam {
+        for t in targets {
+            if ch_has_box(t.boxes, junk_id) || ch_has_box(t.boxes, trash_id) {
+                let next_boxes: str = ch_edit_boxes(t.boxes, junk_id, trash_id, "", inbox_id)
+                if next_boxes != t.boxes {
+                    ch_push_change(mut out_changes, account, thread, t, t.unread, t.starred, next_boxes)
+                }
+            }
+        }
+        return (Option<str>.None, out_changes.len() > before_len)
+    }
+
+    if (act.kind == ch_ActKind.LabelAdd || act.kind == ch_ActKind.Move) && dest_is_inbox {
+        for t in targets {
+            let next_boxes: str = ch_edit_boxes(t.boxes, trash_id, junk_id, "", inbox_id)
+            if next_boxes != t.boxes {
+                ch_push_change(mut out_changes, account, thread, t, t.unread, t.starred, next_boxes)
+            }
+        }
+        return (Option<str>.None, out_changes.len() > before_len)
+    }
+
+    if act.kind == ch_ActKind.LabelAdd {
+        for t in targets {
+            let next_boxes: str = ch_edit_boxes(t.boxes, "", "", "", act.dest)
+            if next_boxes != t.boxes {
+                ch_push_change(mut out_changes, account, thread, t, t.unread, t.starred, next_boxes)
+            }
+        }
+        return (Option<str>.None, out_changes.len() > before_len)
+    }
+
+    if act.kind == ch_ActKind.LabelRem {
+        for t in targets {
+            let next_boxes: str = ch_edit_boxes(t.boxes, act.dest, "", "", "")
+            if next_boxes != t.boxes {
+                ch_push_change(mut out_changes, account, thread, t, t.unread, t.starred, next_boxes)
+            }
+        }
+        return (Option<str>.None, out_changes.len() > before_len)
+    }
+
+    for t in targets {
+        let next_boxes: str = ch_edit_boxes(t.boxes, inbox_id, trash_id, junk_id, act.dest)
+        if next_boxes != t.boxes {
+            ch_push_change(mut out_changes, account, thread, t, t.unread, t.starred, next_boxes)
+        }
+    }
+    (Option<str>.None, out_changes.len() > before_len)
+}
+
+pub fn ch_insert_op(mut db: sqlite.Db, kind: str, verb: str, dest: str, scope_id: str, now_ms: u64, conversations: i64) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    {
+        let st = db.prepare("INSERT INTO ops (kind, verb, dest, scope, at_ms, conversations) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, kind)?
+        st.bind_text(2, verb)?
+        st.bind_text(3, dest)?
+        st.bind_text(4, scope_id)?
+        st.bind_u64(5, now_ms)?
+        st.bind_int(6, conversations)?
+        while st.step()? { () }
+    }
+    db.last_insert_rowid()
+}
+
+pub fn ch_apply_one(mut db: sqlite.Db, op: i64, c: ch_Change) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if c.unread_after != c.unread_before || c.starred_after != c.starred_before {
+        let st = db.prepare("UPDATE messages SET unread = ?1, starred = ?2 WHERE rid = ?3")?
+        defer { let _ = try st.close() }
+        st.bind_int(1, c.unread_after)?
+        st.bind_int(2, c.starred_after)?
+        st.bind_int(3, c.rid)?
+        while st.step()? { () }
+    }
+    if c.boxes_after != c.boxes_before {
+        set_boxes(mut db, c.rid, c.boxes_after)?
+    }
+    let st = db.prepare("INSERT INTO op_items (op, rid, account, thread, message, unread_before, unread_after, starred_before, starred_after, boxes_before, boxes_after, outcome) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'done')")?
+    defer { let _ = try st.close() }
+    st.bind_int(1, op)?
+    st.bind_int(2, c.rid)?
+    st.bind_text(3, c.account)?
+    st.bind_text(4, c.thread)?
+    st.bind_text(5, c.message)?
+    st.bind_int(6, c.unread_before)?
+    st.bind_int(7, c.unread_after)?
+    st.bind_int(8, c.starred_before)?
+    st.bind_int(9, c.starred_after)?
+    st.bind_text(10, c.boxes_before)?
+    st.bind_text(11, c.boxes_after)?
+    while st.step()? { () }
+}
+
+priv fn ch_apply_open_msg(mut db: sqlite.Db, op: i64, account: str, thread: str, h: ch_MsgHead) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let boxes: str = boxes_of(mut db, h.rid)?
+    {
+        let st = db.prepare("UPDATE messages SET unread = 0 WHERE rid = ?1")?
+        defer { let _ = try st.close() }
+        st.bind_int(1, h.rid)?
+        while st.step()? { () }
+    }
+    let st = db.prepare("INSERT INTO op_items (op, rid, account, thread, message, unread_before, unread_after, starred_before, starred_after, boxes_before, boxes_after, outcome) VALUES (?1, ?2, ?3, ?4, ?5, 1, 0, ?6, ?7, ?8, ?9, 'done')")?
+    defer { let _ = try st.close() }
+    st.bind_int(1, op)?
+    st.bind_int(2, h.rid)?
+    st.bind_text(3, account)?
+    st.bind_text(4, thread)?
+    st.bind_text(5, h.id)?
+    st.bind_int(6, h.starred)?
+    st.bind_int(7, h.starred)?
+    st.bind_text(8, boxes)?
+    st.bind_text(9, boxes)?
+    while st.step()? { () }
+}
+
+/// Runs a single-conversation action (`SubmitMail` with kind `'mail'`, `Act` with kind `'local'`).
+priv fn ch_run_single(mut db: sqlite.Db, key: Key, scope_id: str, act: ch_Action, op_kind: str, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let sc: Scope = scope_of(mut db, scope_id)?
+    if !sc.covers(key.account) { fail invalid() }
+    let dest_box: Option<ch_DestBox> = ch_check_dest(mut db, act)?
+    if dest_box is .Some(d) {
+        if d.account != key.account { fail invalid() }
+    }
+    if !thread_exists(mut db, key.account, key.id)? { fail invalid() }
+    let unopened: str = sender_unopened(mut db, key.account, key.id, act.verb)?
+    let changes: Vec<ch_Change> = []
+    let (refused, changed) = ch_plan_thread(mut db, key.account, key.id, sc, act, dest_box, mut changes)?
+    if refused is .Some(reason) {
+        fail bad_request(reason)
+    }
+    if !changed || changes.len() == 0 {
+        out.text("NoChange")
+        return
+    }
+    let op: i64 = ch_insert_op(mut db, op_kind, act.verb, act.dest, scope_id, now_ms, 1)?
+    for c in changes {
+        ch_apply_one(mut db, op, c)?
+    }
+    wi_note(mut db, op, now_ms)?
+    refresh_thread(mut db, key.account, key.id)?
+    let _ = bump(mut db)?
+    sender_acted(mut db, key.account, key.id, act.verb, unopened, now_ms)?
+    out.obj()
+    out.field_int("Action", op)
+    out.end_obj()
+}
+
+/// Runs a bundled multi-conversation action (`SubmitMailKeys`, `SubmitMailAll` and `MarkAllRead`).
+pub fn ch_run_bulk(mut db: sqlite.Db, keys: Vec<Key>, sc: Scope, scope_id: str, act: ch_Action, dest_box: Option<ch_DestBox>, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let seen: Map<str, bool> = Map.new()
+    let changes: Vec<ch_Change> = []
+    let touched: Vec<Key> = []
+    let first_refusal: Option<str> = .None
+    for k in keys {
+        let member: str = ch_member(k.account, k.id)
+        if seen.contains(member) { continue }
+        seen.insert(member, true)
+        if !sc.covers(k.account) { fail invalid() }
+        if dest_box is .Some(d) {
+            if d.account != k.account { fail invalid() }
+        }
+        if !thread_exists(mut db, k.account, k.id)? { continue }
+        let (refused, changed) = ch_plan_thread(mut db, k.account, k.id, sc, act, dest_box, mut changes)?
+        if refused is .Some(reason) {
+            if first_refusal is .None {
+                first_refusal = .Some(reason.clone())
+            }
+            continue
+        }
+        if changed {
+            touched.push(Key { account: k.account.clone(), id: k.id.clone() })
+        }
+    }
+    if touched.len() == 0 {
+        if first_refusal is .Some(reason) {
+            fail bad_request(reason)
+        }
+        out.text("NoChange")
+        return
+    }
+    let op: i64 = ch_insert_op(mut db, "mail", act.verb, act.dest, scope_id, now_ms, touched.len().to_i64())?
+    for c in changes {
+        ch_apply_one(mut db, op, c)?
+    }
+    wi_note(mut db, op, now_ms)?
+    for t in touched {
+        refresh_thread(mut db, t.account, t.id)?
+    }
+    let _ = bump(mut db)?
+    out.obj()
+    out.key("Bulk")
+    out.obj()
+    out.field_int("op", op)
+    out.field_uint("conversations", touched.len())
+    out.end_obj()
+    out.end_obj()
+}
+
+/// `SubmitMail`: one conversation action in `scope`, revision-checked first.
+pub fn ch_submit_mail(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let rev: u64 = want_uint(args, "revision")?
+    if rev != revision(mut db)? { fail stale() }
+    let key: Key = want_key(args, "key")?
+    let scope_id: str = want_text(args, "scope")?
+    let act: ch_Action = ch_parse_action(field(args, "action"))?
+    let opened = flag(args, "opened")?
+    if opened && !(act.kind is .Read) { fail invalid() }
+    ch_run_single(mut db, key, scope_id, act, "mail", now_ms, mut out)?
+    // A real reader can mark the thread read and record the same opening
+    // in one revision-checked transaction. Deduplication is per delivery.
+    if opened { sender_opened(mut db, key.account, key.id, now_ms)? }
+}
+
+/// `SubmitMailKeys`: one action across explicit conversation keys under one bundled op.
+pub fn ch_submit_mail_keys(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let rev: u64 = want_uint(args, "revision")?
+    if rev != revision(mut db)? { fail stale() }
+    let scope_id: str = want_text(args, "scope")?
+    let act: ch_Action = ch_parse_action(field(args, "action"))?
+    let keys: Vec<Key> = want_keys(args, "keys")?
+    let sc: Scope = scope_of(mut db, scope_id)?
+    let dest_box: Option<ch_DestBox> = ch_check_dest(mut db, act)?
+    if !sc.unified() {
+        if dest_box is .Some(d) {
+            if d.account != sc.account { fail invalid() }
+        }
+    }
+    ch_run_bulk(mut db, keys, sc, scope_id, act, dest_box, now_ms, mut out)?
+}
+
+/// `SubmitMailAll`: one action across every conversation currently in `scope`, except `except`.
+/// `scope` is read as its list shows it now (`list_scope`), so an inbox's mail before its cutoff
+/// is left alone.
+pub fn ch_submit_mail_all(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let rev: u64 = want_uint(args, "revision")?
+    if rev != revision(mut db)? { fail stale() }
+    let scope_id: str = want_text(args, "scope")?
+    let act: ch_Action = ch_parse_action(field(args, "action"))?
+    let except: Vec<Key> = want_keys(args, "except")?
+    let sc: Scope = list_scope(mut db, scope_id, now_ms)?
+    let dest_box: Option<ch_DestBox> = ch_check_dest(mut db, act)?
+    if !sc.unified() {
+        if dest_box is .Some(d) {
+            if d.account != sc.account { fail invalid() }
+        }
+    }
+    let filter: str = sc.on("s.mailbox")
+    let sql: str = "SELECT s.account, s.thread FROM slots s WHERE ${filter} GROUP BY s.account, s.thread ORDER BY max(s.date) DESC, s.account ASC, s.thread ASC"
+    let left_out: Map<str, bool> = Map.new()
+    for k in except { left_out.insert(ch_member(k.account, k.id), true) }
+    let keys: Vec<Key> = []
+    {
+        let st = db.prepare(sql)?
+        defer { let _ = try st.close() }
+        bind(mut st, [sc.param()])?
+        while st.step()? {
+            let acct: str = st.text(0)?
+            let thr: str = st.text(1)?
+            if !left_out.contains(ch_member(acct, thr)) {
+                keys.push(Key { account: acct, id: thr })
+            }
+        }
+    }
+    ch_run_bulk(mut db, keys, sc, scope_id, act, dest_box, now_ms, mut out)?
+}
+
+/// `Act`: local view-scoped edit (`Read`, `Star`, `Archive`, `Trash`) on a `Thread` target.
+pub fn ch_act(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let rev: u64 = want_uint(args, "revision")?
+    if rev != revision(mut db)? { fail stale() }
+    let key: Key = ch_parse_thread_target(field(args, "target"))?
+    let scope_id: str = ch_parse_view_scope(field(args, "view"))?
+    let act: ch_Action = ch_parse_edit(field(args, "edit"))?
+    ch_run_single(mut db, key, scope_id, act, "local", now_ms, mut out)?
+}
+
+/// Marks every unread message of `(account, thread)` read for `Open`, returning the undo op id.
+pub fn ch_open(mut db: sqlite.Db, account: str, thread: str, now_ms: u64) -> Option<i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !thread_exists(mut db, account, thread)? { fail invalid() }
+    // A passive or read-only session may read the body without scheduling a Seen write.
+    let rights = transfer_rights(mut db, account)?
+    if rights.remote && !rights.write { return .None }
+    let heads: Vec<ch_MsgHead> = []
+    {
+        let st = db.prepare("SELECT rid, id, unread, starred FROM messages WHERE account = ?1 AND thread = ?2 AND unread = 1 ORDER BY date ASC, rid ASC")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, account)?
+        st.bind_text(2, thread)?
+        while st.step()? {
+            heads.push(ch_MsgHead {
+                rid: st.int(0)?,
+                id: st.text(1)?,
+                unread: st.int(2)?,
+                starred: st.int(3)?,
+            })
+        }
+    }
+    if heads.len() == 0 {
+        return .None
+    }
+    let op: i64 = ch_insert_op(mut db, "local", "read", "", "", now_ms, 1)?
+    for h in heads {
+        ch_apply_open_msg(mut db, op, account, thread, h)?
+    }
+    wi_note(mut db, op, now_ms)?
+    refresh_thread(mut db, account, thread)?
+    let _ = bump(mut db)?
+    .Some(op)
+}
+
+/// The flags of the message an op item names; None when it is gone. A removed message's row
+/// may since be another message's, so the item's account and message id must still be its.
+priv fn ch_msg_flags(mut db: sqlite.Db, rid: i64, account: str, message: str) -> Option<ch_Flags> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT unread, starred FROM messages WHERE rid = ?1 AND account = ?2 AND id = ?3")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Int(rid), .Text(account.clone()), .Text(message.clone())])?
+    if !st.step()? { return .None }
+    .Some(ch_Flags { unread: st.int(0)?, starred: st.int(1)? })
+}
+
+priv fn ch_restore_msg(mut db: sqlite.Db, rid: i64, unread_val: i64, starred_val: i64, boxes_val: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    {
+        let st = db.prepare("UPDATE messages SET unread = ?1, starred = ?2 WHERE rid = ?3")?
+        defer { let _ = try st.close() }
+        st.bind_int(1, unread_val)?
+        st.bind_int(2, starred_val)?
+        st.bind_int(3, rid)?
+        while st.step()? { () }
+    }
+    set_boxes(mut db, rid, boxes_val)?
+}
+
+priv fn ch_set_outcome(mut db: sqlite.Db, op: i64, rid: i64, outcome: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("UPDATE op_items SET outcome = ?1 WHERE op = ?2 AND rid = ?3")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, outcome)?
+    st.bind_int(2, op)?
+    st.bind_int(3, rid)?
+    while st.step()? { () }
+}
+
+priv fn ch_undo_op(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let op: i64 = as_int(args)?
+    {
+        let st = db.prepare("SELECT kind, undone FROM ops WHERE id = ?1")?
+        defer { let _ = try st.close() }
+        st.bind_int(1, op)?
+        if !st.step()? { fail stale() }
+        let kind: str = st.text(0)?
+        let undone: i64 = st.int(1)?
+        if (kind != "mail" && kind != "local") || undone != 0 { fail stale() }
+    }
+    // Undo can cancel a queued change even after a read-only pull. Once it
+    // reached the wire we need permission to queue its inverse.
+    if has_row(mut db, "SELECT 1 FROM intents i LEFT JOIN transfer_options x ON i.account=x.account
+        WHERE i.op=?1 AND i.state IN ('sending','uncertain','done') AND coalesce(x.write_mail,0)=0",
+        [.Int(op)])? { fail Fault { kind: .ReadOnly } }
+    let items: Vec<ch_UndoRow> = []
+    {
+        let st = db.prepare("SELECT rid, account, thread, unread_before, unread_after, starred_before, starred_after, boxes_before, boxes_after, message FROM op_items WHERE op = ?1 ORDER BY rid ASC")?
+        defer { let _ = try st.close() }
+        st.bind_int(1, op)?
+        while st.step()? {
+            items.push(ch_UndoRow {
+                rid: st.int(0)?,
+                account: st.text(1)?,
+                thread: st.text(2)?,
+                unread_before: st.int(3)?,
+                unread_after: st.int(4)?,
+                starred_before: st.int(5)?,
+                starred_after: st.int(6)?,
+                boxes_before: st.text(7)?,
+                boxes_after: st.text(8)?,
+                message: st.text(9)?,
+            })
+        }
+    }
+    let restored: u64 = 0
+    let touched: Vec<Key> = []
+    let touched_set: Map<str, bool> = Map.new()
+    for it in items {
+        let cur: Option<ch_Flags> = ch_msg_flags(mut db, it.rid, it.account, it.message)?
+        match cur {
+            .None => ch_set_outcome(mut db, op, it.rid, "gone")?,
+            .Some(fl) => {
+                let cur_boxes: str = boxes_of(mut db, it.rid)?
+                if fl.unread == it.unread_after && fl.starred == it.starred_after && cur_boxes == it.boxes_after {
+                    ch_restore_msg(mut db, it.rid, it.unread_before, it.starred_before, it.boxes_before)?
+                    ch_set_outcome(mut db, op, it.rid, "undone")?
+                    restored += 1
+                    let member: str = ch_member(it.account, it.thread)
+                    if !touched_set.contains(member) {
+                        touched_set.insert(member, true)
+                        touched.push(Key { account: it.account.clone(), id: it.thread.clone() })
+                    }
+                } else {
+                    ch_set_outcome(mut db, op, it.rid, "changed")?
+                }
+            },
+        }
+    }
+    if restored == 0 {
+        fail stale()
+    }
+    {
+        let st = db.prepare("UPDATE ops SET undone = 1, undone_ms = ?1 WHERE id = ?2")?
+        defer { let _ = try st.close() }
+        st.bind_u64(1, now_ms)?
+        st.bind_int(2, op)?
+        while st.step()? { () }
+    }
+    wi_note_undo(mut db, op, now_ms)?
+    for k in touched {
+        refresh_thread(mut db, k.account, k.id)?
+    }
+    let _ = bump(mut db)?
+    out.text("Undone")
+}
+
+/// `UndoMail`: restores every item of `op` still in the state `op` left.
+pub fn ch_undo_mail(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    ch_undo_op(mut db, args, now_ms, mut out)?
+}
+
+/// `Undo`: restores every item of `op` still in the state `op` left.
+pub fn ch_undo(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    ch_undo_op(mut db, args, now_ms, mut out)?
+}
+
+/// `MailSummary`: item and conversation outcome counts for `op`.
+pub fn ch_mail_summary(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let _ = now_ms
+    let op: i64 = as_int(args)?
+    if !has_row(mut db, "SELECT 1 FROM ops WHERE id = ?1 AND kind IN ('mail', 'local')", [.Int(op)])? {
+        fail stale()
+    }
+    let rows = ch_summary_items(mut db, op)?
+    out.obj()
+    out.key("ActionSummary")
+    let _ = ch_totals(mut db, op, rows, 0, false, mut out)?
+    out.end_obj()
+}
+
+priv fn ch_summary_items(mut db: sqlite.Db, op: i64) -> Vec<ch_SumRow> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let rows: Vec<ch_SumRow> = []
+    {
+        let st = db.prepare("SELECT i.rid, i.account, i.thread, i.outcome
+            FROM op_items i LEFT JOIN accounts a ON a.id=i.account
+            WHERE i.op=?1 ORDER BY a.ordinal IS NULL, a.ordinal, i.account, i.thread, i.rid")?
+        defer { let _ = try st.close() }
+        st.bind_int(1, op)?
+        while st.step()? {
+            rows.push(ch_SumRow {
+                rid: st.int(0)?,
+                account: st.text(1)?,
+                thread: st.text(2)?,
+                outcome: st.text(3)?,
+            })
+        }
+    }
+    rows
+}
+
+/// Share the journal's pending/refused precedence for aggregate and per-account results.
+/// Return the next part's offset and the number of distinct conversations in this part.
+priv fn ch_totals(mut db: sqlite.Db, op: i64, rows: Vec<ch_SumRow>, first: u64, single: bool, mut out: Out) -> (u64, u64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let done: u64 = 0
+    let changed: u64 = 0
+    let refused: u64 = 0
+    let gone: u64 = 0
+    let pending: u64 = 0
+    let conv_done: u64 = 0
+    let conv_changed: u64 = 0
+    let conv_refused: u64 = 0
+    let conv_gone: u64 = 0
+    let conv_pending: u64 = 0
+    let i: u64 = first
+    while i < rows.len() && (!single || rows[i].account == rows[first].account) {
+        let c_pending: bool = false
+        let c_refused: bool = false
+        let c_changed: bool = false
+        let c_done: bool = false
+        let j: u64 = i
+        while j < rows.len() && rows[j].account == rows[i].account && rows[j].thread == rows[i].thread {
+            let item_rid: i64 = rows[j].rid
+            let item_outcome: str = rows[j].outcome.clone()
+            let ist: str = wi_op_state(mut db, op, item_rid, item_outcome == "undone")?
+            if ist == "queued" || ist == "sending" || ist == "uncertain" {
+                pending += 1
+                c_pending = true
+            } else if ist == "denied" || ist == "conflict" {
+                refused += 1
+                c_refused = true
+            } else if ist == "gone" {
+                gone += 1
+            } else if item_outcome == "changed" {
+                changed += 1
+                c_changed = true
+            } else if item_outcome == "gone" {
+                gone += 1
+            } else {
+                done += 1
+                c_done = true
+            }
+            j += 1
+        }
+        if c_pending { conv_pending += 1 }
+        else if c_refused { conv_refused += 1 }
+        else if c_changed { conv_changed += 1 }
+        else if c_done { conv_done += 1 }
+        else { conv_gone += 1 }
+        i = j
+    }
+    out.obj()
+    out.field_uint("done", done)
+    out.field_uint("changed_elsewhere", changed)
+    out.field_uint("refused", refused)
+    out.field_uint("gone", gone)
+    out.field_uint("pending", pending)
+    out.key("conversations")
+    out.obj()
+    out.field_uint("done", conv_done)
+    out.field_uint("changed_elsewhere", conv_changed)
+    out.field_uint("refused", conv_refused)
+    out.field_uint("gone", conv_gone)
+    out.field_uint("pending", conv_pending)
+    out.end_obj()
+    out.end_obj()
+    (i, conv_pending + conv_refused + conv_changed + conv_done + conv_gone)
+}
+
+/// `BulkParts`: one part per account in sidebar order. All parts name the same op:
+/// the store records and undoes the whole action together. An op with no mail in it (one
+/// that is not known, or a label's) has no parts, as the service answers it.
+pub fn activity_bulk_parts(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let _ = now_ms
+    let op: i64 = as_int(args)?
+    let rows = ch_summary_items(mut db, op)?
+    out.obj()
+    out.key("BulkParts")
+    out.list()
+    let i: u64 = 0
+    while i < rows.len() {
+        out.obj()
+        out.field_text("account", rows[i].account)
+        out.field_int("op", op)
+        out.key("summary")
+        let (end, count) = ch_totals(mut db, op, rows, i, true, mut out)?
+        out.field_uint("conversations", count)
+        out.end_obj()
+        i = end
+    }
+    out.end_list()
+    out.end_obj()
+}
+
+/// `MailReceipt`: per-message job receipts for `op`, ordered by `rid`.
+pub fn ch_mail_receipt(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let _ = now_ms
+    let op: i64 = as_int(args)?
+    let verb: str = ""
+    let dest: str = ""
+    let undo_req: bool = false
+    {
+        let st = db.prepare("SELECT verb, dest, undone FROM ops WHERE id = ?1 AND kind IN ('mail', 'local')")?
+        defer { let _ = try st.close() }
+        st.bind_int(1, op)?
+        if !st.step()? { fail stale() }
+        verb = st.text(0)?
+        dest = st.text(1)?
+        undo_req = st.int(2)? == 1
+    }
+    let rows: Vec<ch_RecRow> = []
+    {
+        let st = db.prepare("SELECT rid, account, thread, message, outcome FROM op_items WHERE op = ?1 ORDER BY rid ASC")?
+        defer { let _ = try st.close() }
+        st.bind_int(1, op)?
+        while st.step()? {
+            rows.push(ch_RecRow {
+                rid: st.int(0)?,
+                account: st.text(1)?,
+                thread: st.text(2)?,
+                message: st.text(3)?,
+                outcome: st.text(4)?,
+            })
+        }
+    }
+    out.obj()
+    out.key("MailReceipt")
+    out.list()
+    for r in rows {
+        let ist: str = wi_op_state(mut db, op, r.rid, r.outcome == "undone")?
+        let state_str: str = ""
+        let reason_opt: Option<str> = .None
+        if ist == "queued" || ist == "sending" || ist == "uncertain" || ist == "gone" {
+            state_str = ist.clone()
+        } else if ist == "denied" {
+            state_str = "rejected"
+            reason_opt = .Some("ServerRejected")
+        } else if ist == "conflict" {
+            state_str = "conflict"
+            reason_opt = .Some("StateConflict")
+        } else if r.outcome == "done" {
+            state_str = "applied"
+        } else if r.outcome == "undone" {
+            state_str = "undone"
+        } else if r.outcome == "changed" {
+            state_str = "conflict"
+            reason_opt = .Some("UndoConflict")
+        } else {
+            state_str = "gone"
+        }
+        out.obj()
+        out.field_opt_text("reason", reason_opt)
+        out.field_null("detail")
+        out.field_int("id", r.rid)
+        out.field_int("op", op)
+        out.field_text("a", r.account)
+        out.field_text("entry", r.message)
+        out.field_text("thread", r.thread)
+        out.field_text("verb", verb)
+        out.field_text("dest", dest)
+        out.field_text("state", state_str)
+        out.field_null("inverse")
+        out.field_null("witness")
+        out.field_bool("undo_requested", undo_req)
+        out.key("patches")
+        out.list()
+        out.end_list()
+        out.end_obj()
+    }
+    out.end_list()
+    out.end_obj()
+}
+
+/// One message of a conversation alone, for what must never touch the rest of it (the
+/// organizer: a blocked sender's message, a muted reply, a rule about the matching message
+/// only). `action` is a `MailAction` as `SubmitMail` takes it. The conversation is planned in
+/// `scope` exactly as SubmitMail plans it, with the same refusals and the same placements,
+/// and only this message's part of that plan is done. A flag is the message's own, whatever
+/// the rest of its conversation is: `Star(true)` stars this message, not the newest.
+/// One undoable op of kind 'mail' with one item, as any other: `UndoMail`, `MailSummary` and
+/// `MailReceipt` read it the same. Answers the op; None when the message is already so, or
+/// the scope does not show it. Invalid as SubmitMail is (an unknown conversation, scope or
+/// mailbox), and its typed refusals.
+pub fn ch_submit_message(mut db: sqlite.Db, key: Key, message: str, scope_id: str, action: std.json.Value, now_ms: u64) -> Option<i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let act: ch_Action = ch_parse_action(action)?
+    let sc: Scope = scope_of(mut db, scope_id)?
+    if !sc.covers(key.account) { fail invalid() }
+    let dest_box: Option<ch_DestBox> = ch_check_dest(mut db, act)?
+    if dest_box is .Some(d) {
+        if d.account != key.account { fail invalid() }
+    }
+    if !thread_exists(mut db, key.account, key.id)? { fail invalid() }
+    let planned: Vec<ch_Change> = []
+    let (refused, changed) = ch_plan_thread(mut db, key.account, key.id, sc, act, dest_box, mut planned)?
+    let _ = changed
+    if refused is .Some(reason) {
+        fail bad_request(reason)
+    }
+    let mine: Vec<ch_Change> = []
+    if act.kind == ch_ActKind.Read || act.kind == ch_ActKind.Unread || act.kind == ch_ActKind.Star || act.kind == ch_ActKind.Unstar {
+        let scope_box: str = if sc.unified() { mailbox_id(key.account, sc.role) } else { sc.id.clone() }
+        let targets: Vec<ch_Target> = ch_load_targets(mut db, key.account, key.id, scope_box)?
+        for t in targets {
+            if t.id != message { continue }
+            let unread: i64 = if act.kind == ch_ActKind.Read { 0 } else if act.kind == ch_ActKind.Unread { 1 } else { t.unread }
+            let starred: i64 = if act.kind == ch_ActKind.Star { 1 } else if act.kind == ch_ActKind.Unstar { 0 } else { t.starred }
+            if unread != t.unread || starred != t.starred {
+                ch_push_change(mut mine, key.account, key.id, t, unread, starred, t.boxes)
+            }
+        }
+    } else {
+        for c in planned {
+            if c.message != message { continue }
+            mine.push(ch_Change {
+                rid: c.rid,
+                account: c.account.clone(),
+                thread: c.thread.clone(),
+                message: c.message.clone(),
+                unread_before: c.unread_before,
+                unread_after: c.unread_after,
+                starred_before: c.starred_before,
+                starred_after: c.starred_after,
+                boxes_before: c.boxes_before.clone(),
+                boxes_after: c.boxes_after.clone(),
+            })
+        }
+    }
+    if mine.len() == 0 { return .None }
+    let op: i64 = ch_insert_op(mut db, "mail", act.verb, act.dest, scope_id, now_ms, 1)?
+    for c in mine {
+        ch_apply_one(mut db, op, c)?
+    }
+    wi_note(mut db, op, now_ms)?
+    refresh_thread(mut db, key.account, key.id)?
+    let _ = bump(mut db)?
+    .Some(op)
+}

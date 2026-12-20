@@ -1,0 +1,308 @@
+/// What the links do with a draft copy: check it, save it, remove it. A copy is written to or
+/// removed only after the same connection found it unchanged, and only in a mailbox the server
+/// marks \Drafts (IMAP) or as a draft (Gmail). A write whose answer was lost is reported as
+/// uncertain and never repeated.
+namespace provider
+
+/// The mailbox drafts are kept in: the first selectable folder of the link's listing that the
+/// server marks \Drafts (RFC 6154), if there is one.
+pub fn ImapLink.drafts_folder(l: ImapLink) -> Option<ImapFolder> {
+    for folder in l.folders {
+        if imap_folder_selectable(folder) && imap_folder_role(folder) is .Drafts {
+            return .Some(folder.clone())
+        }
+    }
+    .None
+}
+
+/// Fails unless `mailbox` is, byte for byte, a selectable folder of the link's listing that the
+/// server marks \Drafts: `.Gone` when it is not listed, `.Unsupported` when it is listed as
+/// something else. No draft operation reaches into any other mailbox.
+fn draftd_mailbox(l: ImapLink, mailbox: str) fails { ProviderError } {
+    for folder in l.folders {
+        if folder.name == mailbox && imap_folder_selectable(folder) {
+            if imap_folder_role(folder) is .Drafts { return }
+            fail .Unsupported
+        }
+    }
+    fail .Gone
+}
+
+fn draftd_probe(mut l: ImapLink, copy: ImapDraftCopy, writable: bool, by: u64) -> DraftState needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let flow: ImapDraftProbe = ImapDraftProbe.new(copy, writable)
+    loop {
+        let step: Option<DraftState> = try {
+            flow.step(mut l.session)?
+        } catch {
+            e => fail imapd_refine(l, e),
+        }
+        match step {
+            .Some(state) => break state,
+            .None => imapd_turn(mut l, by),
+        }
+    }
+}
+
+fn draftd_append(mut l: ImapLink, mailbox: str, move message: Vec<u8>, by: u64) -> ImapAppended needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let flow: ImapDraftAppend = ImapDraftAppend.new(mailbox, move message)
+    loop {
+        let step: Option<ImapAppended> = try {
+            flow.step(mut l.session)?
+        } catch {
+            e => fail imapd_refine(l, e),
+        }
+        match step {
+            .Some(appended) => break appended,
+            .None => imapd_turn(mut l, by),
+        }
+    }
+}
+
+fn draftd_expunge(mut l: ImapLink, place: ImapPlace, uid: u32, by: u64) -> DraftRemoval needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let flow: ImapDraftExpunge = ImapDraftExpunge.new(place, uid)
+    loop {
+        let step: Option<DraftRemoval> = try {
+            flow.step(mut l.session)?
+        } catch {
+            e => fail imapd_refine(l, e),
+        }
+        match step {
+            .Some(removal) => break removal,
+            .None => imapd_turn(mut l, by),
+        }
+    }
+}
+
+/// Remove the copy a save replaced, now that the new copy is stored. Never fails: the new
+/// copy stands whatever becomes of the old one.
+fn draftd_replace(mut l: ImapLink, previous: ImapDraftCopy, copy: ImapDraftCopy, by: u64) -> DraftReplaced needs { MailWire, std.sys.Clock } {
+    if previous.place.mailbox == copy.place.mailbox {
+        // The probe stood for one UIDVALIDITY, and the new copy's own UID is never removed.
+        if previous.place.validity != copy.place.validity { return .Kept(ProviderError.InvalidCheckpoint) }
+        if previous.uid == copy.uid { return .Kept(ProviderError.Protocol) }
+    }
+    let removal: DraftRemoval = try {
+        draftd_expunge(mut l, previous.place, previous.uid, by)?
+    } catch {
+        e => return .Kept(e),
+    }
+    match removal {
+        .Removed => .Removed,
+        .Uncertain => .Uncertain,
+        // The flow answers `Removed` or `Uncertain`, nothing else.
+        _ => .Kept(ProviderError.Protocol),
+    }
+}
+
+/// Whether `copy` is still in its drafts mailbox as the caller knew it. Read-only: the mailbox
+/// is examined, the message read with BODY.PEEK and nothing is changed.
+///
+///     C: A7 EXAMINE "Drafts"
+///     S: * 3 EXISTS
+///     S: * OK [UIDVALIDITY 9] ok
+///     S: A7 OK [READ-ONLY] done
+///     C: A8 UID FETCH 41 (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[]<0.1048576>)
+///     S: * 3 FETCH (UID 41 FLAGS (\Seen \Draft) BODY[]<0> {512}
+///     S: ...512 bytes...)
+///     S: A8 OK done
+///
+/// One UID FETCH is sent per `IMAP_READ_CHUNK` bytes, and one more when the message ends on a
+/// chunk boundary. `Same`: as many bytes as the snapshot with its SHA-256. `Changed`: other
+/// bytes under that UID. `Gone`: the UID is not in the mailbox. Fails `.InvalidCheckpoint`
+/// when the mailbox has another UIDVALIDITY, `.Gone` or `.Unsupported` when it is no drafts
+/// mailbox of this link, `.Protocol` for a copy that does not name one message.
+pub fn ImapLink.draft_check(mut l: ImapLink, copy: ImapDraftCopy) -> DraftState needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if !l.alive() { fail imapd_cause(l) }
+    draftd_mailbox(l, copy.place.mailbox)?
+    let by: u64 = wire_deadline(std.sys.Clock.now(), l.wire.total_ms)
+    draftd_probe(mut l, copy, false, by)?
+}
+
+/// Remove `copy` from its drafts mailbox for good, and nothing else. The mailbox is selected
+/// read-write and the copy checked as in `draft_check`; only an unchanged copy is flagged and
+/// expunged by its one UID, and a last search confirms that it is gone:
+///
+///     C: A7 SELECT "Drafts"
+///     S: * 3 EXISTS
+///     S: * OK [UIDVALIDITY 9] ok
+///     S: * OK [PERMANENTFLAGS (\Deleted \Seen \Draft \*)] ok
+///     S: A7 OK [READ-WRITE] done
+///     C: A8 UID FETCH 41 (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[]<0.1048576>)
+///     S: * 3 FETCH (UID 41 ... BODY[]<0> {512} ...)
+///     S: A8 OK done
+///     C: A9 UID STORE 41 +FLAGS.SILENT (\Deleted)
+///     S: A9 OK done
+///     C: A10 UID EXPUNGE 41
+///     S: * 3 EXPUNGE
+///     S: A10 OK done
+///     C: A11 UID SEARCH UID 41
+///     S: * SEARCH
+///     S: A11 OK done
+///
+/// `Removed`: the server no longer lists the UID. `Gone` and `Changed`: as `draft_check`, and
+/// nothing was written. `Uncertain`: the STORE or the UID EXPUNGE left and its answer was
+/// lost, or the last search could not be read. Fails before any write with `.Unsupported`
+/// when the server has no UIDPLUS or the mailbox is read-only, has UIDs that do not persist or
+/// cannot store \Deleted, and with `.InvalidCheckpoint` for another UIDVALIDITY. A refused
+/// write fails with what the refusal stands for and the copy is still there: after a refused
+/// UID EXPUNGE, flagged \Deleted.
+pub fn ImapLink.draft_remove(mut l: ImapLink, copy: ImapDraftCopy) -> DraftRemoval needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if !l.alive() { fail imapd_cause(l) }
+    draftd_mailbox(l, copy.place.mailbox)?
+    let by: u64 = wire_deadline(std.sys.Clock.now(), l.wire.total_ms)
+    match draftd_probe(mut l, copy, true, by)? {
+        .Gone => return .Gone,
+        .Changed => return .Changed,
+        .Same => (),
+    }
+    draftd_expunge(mut l, copy.place, copy.uid, by)?
+}
+
+/// Save `message` (a whole RFC 822 message) as a draft in `mailbox`, the server's name of a
+/// drafts mailbox the caller knows as `key`, replacing `previous` when there is one. The copy
+/// to replace is checked first as in `draft_remove`; only when it is unchanged is the new copy
+/// appended, and only once the server named the new copy is the old one removed:
+///
+///     (SELECT and UID FETCH of the copy to replace, as in `draft_remove`)
+///     C: A9 APPEND "Drafts" (\Seen \Draft) {1234}
+///     S: + Ready
+///     C: ...1234 bytes...
+///     S: * 4 EXISTS
+///     S: A9 OK [APPENDUID 9 42] done
+///     (UID STORE, UID EXPUNGE and UID SEARCH of the copy to replace, as in `draft_remove`)
+///
+/// Nothing is sent for a message that is empty, larger than `IMAP_DRAFT_MAX` or the server's
+/// APPENDLIMIT, or holds a NUL byte, nor without UIDPLUS (`imap_draft_fits`). The literal is
+/// sent only when the server asks for it, so a refusal before it costs nothing; a refusal
+/// fails with what it stands for (`.Gone` for TRYCREATE: this never creates a mailbox) and
+/// nothing was stored. `Saved` names the new copy and says what became of the old one: once
+/// the new copy is stored this no longer fails, so its name is never lost. `Gone` and
+/// `Changed`: the copy to replace is not there or is not that copy, and nothing was written.
+/// `Unnamed` and `Uncertain`: the new copy is, or may be, in the mailbox without a known UID;
+/// the old copy was left alone and nothing may be saved again before a pull showed which.
+pub fn ImapLink.draft_save(mut l: ImapLink, mailbox: str, key: str, message: [u8], previous: Option<ImapDraftCopy>) -> ImapDraftSaved needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if !l.alive() { fail imapd_cause(l) }
+    draftd_mailbox(l, mailbox)?
+    imap_draft_fits(l.session.capabilities(), message)?
+    let by: u64 = wire_deadline(std.sys.Clock.now(), l.wire.total_ms)
+    if previous is .Some(p) {
+        draftd_mailbox(l, p.place.mailbox)?
+        match draftd_probe(mut l, p, true, by)? {
+            .Gone => return .Gone,
+            .Changed => return .Changed,
+            .Same => (),
+        }
+    }
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(message)
+    let appended: ImapAppended = draftd_append(mut l, mailbox, move bytes, by)?
+    let copy: ImapDraftCopy = match appended {
+        .Uncertain => return .Uncertain,
+        .Unnamed => return .Unnamed,
+        .Named { validity, uid } => ImapDraftCopy {
+            place: ImapPlace { mailbox: mailbox.clone(), key: key.clone(), validity },
+            uid,
+            snapshot: draft_snapshot(message),
+        },
+    }
+    let replaced: DraftReplaced = match previous {
+        .Some(p) => draftd_replace(mut l, p, copy, by),
+        .None => .Nothing,
+    }
+    .Saved { copy, replaced }
+}
+
+/// The draft that holds message `message` now, if any: drafts.list, 500 drafts a page, until
+/// the message is found or the listing ends. `.None`: no draft holds it (it was sent or
+/// deleted). Fails `.Limit` when the account has more drafts than `GMAIL_DRAFT_PAGES` pages
+/// list, rather than answer `.None` for a draft it did not see.
+///
+///     GET drafts?maxResults=500&fields=drafts(id,message(id,threadId)),nextPageToken
+///     200 {"drafts":[{"id":"r1","message":{"id":"m1","threadId":"t1"}}],"nextPageToken":"p2"}
+pub fn GmailLink.draft_of(mut l: GmailLink, token: str, message: str) -> Option<GmailDraftCopy> needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if !gmail_entry_id(message) { fail .Protocol }
+    let page: str = ""
+    let asked: u32 = 0
+    while asked < GMAIL_DRAFT_PAGES {
+        asked += 1
+        let listing: GmailDraftListing = gmail_draft_listing(l.call(token, .DraftList(page.clone()))?)?
+        for draft in listing.drafts {
+            if draft.message == message { return .Some(draft.clone()) }
+        }
+        if listing.next_page == "" { return .None }
+        // A token that repeats would list the same page for ever.
+        if listing.next_page == page { fail .Provider(ProviderFailure.shape("drafts.list nextPageToken: repeated")) }
+        page = listing.next_page.clone()
+    }
+    fail .Limit
+}
+
+/// Whether draft `copy.draft` still holds `copy.message`. Read-only.
+///
+///     GET drafts/r1?format=minimal&fields=id,message(id,threadId)
+///     200 {"id":"r1","message":{"id":"m1","threadId":"t1"}}     Same (Changed for another message ID)
+///     404                                                        Gone
+pub fn GmailLink.draft_check(mut l: GmailLink, token: str, copy: GmailDraftCopy) -> DraftState needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if !gmail_entry_id(copy.draft) || !gmail_entry_id(copy.message) { fail .Protocol }
+    gmail_draft_state(copy, l.call(token, .DraftGet(copy.draft.clone()))?)?
+}
+
+/// Save `message` (a whole RFC 822 message) as a Gmail draft in conversation `thread` ("" for
+/// none): a new draft, or `previous` with a new message when it still holds the message the
+/// caller knew (`draft_check` first). The write goes once, on a fresh connection.
+///
+///     POST drafts?fields=id,message(id,threadId)       {"message":{"raw":"...","threadId":"t1"}}
+///     PUT drafts/r1?fields=id,message(id,threadId)     (the same body)
+///     200 {"id":"r1","message":{"id":"m2","threadId":"t1"}}
+///
+/// `Gone` and `Changed`: the draft to replace does not exist or was edited elsewhere, and
+/// nothing was written. `Uncertain`: the write left and no answer naming the draft was read
+/// (the answer was lost, Gmail said 408 or 5xx, or its 2xx names no draft). Fails `.Limit`
+/// past `GMAIL_DRAFT_MAX`, else with Gmail's refusal (nothing was written).
+pub fn GmailLink.draft_save(mut l: GmailLink, token: str, message: [u8], thread: str, previous: Option<GmailDraftCopy>) -> GmailDraftSaved needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if message.len() == 0 { fail .Protocol }
+    if message.len() > GMAIL_DRAFT_MAX { fail .Limit }
+    if thread != "" && !gmail_entry_id(thread) { fail .Protocol }
+    if previous is .Some(p) {
+        let reply = l.call(token, .DraftGet(p.draft.clone()))?
+        let .Some(current) = gmail_draft_current(p.draft, reply)? else { return .Gone }
+        if current.message != p.message { return .Changed { copy: current } }
+    }
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(message)
+    let call: GmailCall = match previous {
+        .Some(p) => .DraftUpdate { id: p.draft.clone(), message: move bytes, thread: thread.clone() },
+        .None => .DraftCreate { message: move bytes, thread: thread.clone() },
+    }
+    let reply: http.FetchReply = try {
+        l.call(token, call)?
+    } catch {
+        ProviderError.Uncertain => return .Uncertain,
+        _ => ?,
+    }
+    gmail_draft_saved(call, reply)?
+}
+
+/// Delete draft `copy.draft` for good when it still holds `copy.message` (`draft_check`
+/// first), and nothing else. The delete goes once, on a fresh connection.
+///
+///     DELETE drafts/r1
+///     204                                                        Removed (Gone for a 404)
+///
+/// `Gone` and `Changed`: the draft does not exist or was edited elsewhere, and nothing was
+/// deleted. `Uncertain`: the delete left and no answer was read, or Gmail said 408 or 5xx.
+/// Any other refusal fails and nothing was deleted.
+pub fn GmailLink.draft_remove(mut l: GmailLink, token: str, copy: GmailDraftCopy) -> DraftRemoval needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    match l.draft_check(token, copy)? {
+        .Gone => return .Gone,
+        .Changed => return .Changed,
+        .Same => (),
+    }
+    let reply: http.FetchReply = try {
+        l.call(token, .DraftDelete(copy.draft.clone()))?
+    } catch {
+        ProviderError.Uncertain => return .Uncertain,
+        _ => ?,
+    }
+    gmail_draft_removed(reply)?
+}

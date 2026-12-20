@@ -1,0 +1,59 @@
+namespace post
+
+/// Compare the visible inbox in the units used by the server. Pending
+/// mutations make the two views incomparable, so never publish a verdict
+/// until they have settled. No server statistic overwrites a local count.
+pub fn ready_to_compare(mut db: sqlite.Db, account: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let _ = remote_gate(mut db, account)?
+    if has_row(mut db, "SELECT 1 FROM intents WHERE account=?1 AND state IN ('queued','sending','uncertain')",
+        [.Text(account.clone())])? { fail stale() }
+}
+
+pub fn compare_inbox(mut db: sqlite.Db, account: str, conversations: bool, total: u64, unread: u64, now: u64) -> str
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if unread > total || total > 9223372036854775807 { fail invalid() }
+    let here: i64 = 0
+    let unseen: i64 = 0
+    let place = mailbox_id(account, "inbox")
+    db.exec("BEGIN IMMEDIATE")?
+    errdefer rollback_quiet(mut db)
+    ready_to_compare(mut db, account)?
+    {
+        let cols = if conversations {
+            "count(DISTINCT m.thread),count(DISTINCT CASE WHEN m.unread THEN m.thread END)"
+        } else { "count(*),coalesce(sum(m.unread),0)" }
+        let st = db.prepare("SELECT $cols FROM messages m JOIN placements p ON m.rid=p.rid
+            WHERE m.account=?1 AND p.mailbox=?2")?
+        defer { let _ = try st.close() }
+        bind(mut st, [.Text(account.clone()),.Text(place.clone())])?
+        if !st.step()? { fail stale() }
+        here = st.int(0)?
+        unseen = st.int(1)?
+    }
+    let ok = total.to_i64() == here && unread.to_i64() == unseen
+    let check = Out.new()
+    check.obj()
+    check.field_uint("at_ms", now)
+    check.field_bool("in_step", ok)
+    check.key("differences")
+    check.list()
+    if !ok {
+        check.obj()
+        check.field_text("place", find_text(mut db, "SELECT name FROM mailboxes WHERE id=?1", [.Text(place)])? ?? "Inbox")
+        check.field_text("unit", if conversations { "conversations" } else { "messages" })
+        check.key("provider")
+        check.count(total.to_i64(), unread.to_i64())
+        check.key("here")
+        check.count(here, unseen)
+        check.end_obj()
+    }
+    check.end_list()
+    check.end_obj()
+    let data = check.finish()
+    exec(mut db, "INSERT INTO inbox_checks(account,answer) VALUES(?1,?2)
+        ON CONFLICT(account) DO UPDATE SET answer=excluded.answer",
+        [.Text(account.clone()),.Text(data.clone())])?
+    let _ = bump(mut db)?
+    db.exec("COMMIT")?
+    "{\"ok\":{\"StepChecked\":${data}}}"
+}

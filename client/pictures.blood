@@ -1,0 +1,374 @@
+/// The pictures a message carries in itself, shown in place in the reader.
+///
+/// A message's HTML names such a picture by its Content-ID (`cid:…`); the document
+/// (libs/paper) holds a quiet chip with its description where it stands. For an unfolded
+/// message whose text names one, the message's own stored original is asked for once (the
+/// service's `Attachment` of part `@original`, named by account, conversation and message, and
+/// only while the message is small), the named parts are taken out of it (pictures_mime.blood),
+/// and each is shown only if its own bytes say it is a PNG, JPEG, GIF or static WebP within bounds
+/// (pictures_sniff.blood) and the system decodes it as exactly that (native.blood). Then its
+/// texels are uploaded and the document draws it where the chip was.
+///
+/// The separate photo worker supplies authorized remote pictures. This code
+/// only owns their display. A picture belongs to one message of
+/// one opening of a conversation (`Reader.epoch`): an answer for a message no longer read is
+/// dropped, and leaving the conversation frees every texture.
+namespace crypt
+
+/// A message's original is asked for only while the service's estimate of the whole message
+/// is at most this: with its files it is read on the interface's own thread.
+const PIC_MESSAGE_BYTES: u64 = 8_388_608
+/// Pictures one message's text may name; the rest keep their descriptions.
+const PIC_PER_MESSAGE: u64 = 32
+/// Pictures remembered for one conversation, shown or refused.
+const PIC_KEPT: u64 = 512
+/// Pictures shown at once for one conversation and the texels they hold together (the toolkit
+/// has 256 image slots; 128 MiB as RGBA).
+const PIC_SHOWN: u64 = 96
+const PIC_SHOWN_PIXELS: u64 = 33_554_432
+/// One picture's texture: its most pixels (16 MiB as RGBA) and its longest side.
+const PIC_TEX_PIXELS: u64 = 4_194_304
+const PIC_TEX_SIDE: u64 = 4096
+/// Pixels a point is given at most: a picture is decoded straight to the size it is set at.
+const PIC_SCALE: f32 = 2.0
+/// Pixels as sent that one turn of the host's loop decodes (one picture at least).
+const PIC_TURN_PIXELS: u64 = 8_388_608
+/// Nodes a message's reserve grows by for each picture set into it: the picture itself
+/// declares fewer than its chip, but the lines around it may break differently.
+const PIC_NODES: u64 = 16
+
+@derive(Copy, Eq)
+pub enum PicState {
+    /// Its bytes are here and their header is a picture's: the host's loop decodes it.
+    Waiting
+    /// Its texels are uploaded.
+    Shown
+    /// Not in the message, not a picture this reader takes, or past a bound: its chip stays.
+    Refused
+}
+
+/// One picture of one message of the conversation being read.
+pub struct Picture {
+    /// The message it came in and the key its text names it by (`pic_cid`).
+    message: str
+    cid: str
+    url: str = ""
+    version: u64 = 0
+    cached_only: bool = false
+    state: PicState = PicState.Refused
+    /// While it waits: its bytes as the message carries them, what their header says, and the
+    /// box in CSS pixels its text gives it (0 for a side it leaves open).
+    bytes: Vec<u8> = []
+    face: PicFace = PicFace { kind: PicKind.Png, w: 0, h: 0 }
+    box_w: u16 = 0
+    box_h: u16 = 0
+    /// Once shown: its texture and the texels it holds, its own size in pixels the right way
+    /// up, and whether its ink is dark on a clear ground.
+    tex: ui.ImageId = ui.ImageId.none()
+    texels: u64 = 0
+    px_w: u32 = 0
+    px_h: u32 = 0
+    plate: bool = false
+}
+
+pub struct Pictures {
+    /// The opening of a conversation (`Reader.epoch`) these belong to.
+    epoch: u64 = 0
+    /// What the conversation held when they were last gone through (`pic_stamp`).
+    stamp: u64 = 0
+    /// The messages whose original was asked for: each once.
+    asked: Vec<str> = []
+    items: Vec<Picture> = []
+    /// How many are shown, and the texels those hold.
+    shown: u64 = 0
+    texels: u64 = 0
+}
+
+/// A picture a document names: its key and the box its text gives it.
+struct PicWant {
+    cid: str
+    w: u16
+    h: u16
+}
+
+/// A loaded picture to set into `image` of `message`'s document.
+@derive(Copy)
+struct PicSet {
+    message: u64
+    image: u64
+    item: u64
+}
+
+/// Whether a picture of `doc` is one this file may show: a part of the message with a
+/// stand-in in the text. A remote picture, or one the sender marked as decoration, never is.
+fn pic_named(img: paper.Image) -> bool { img.kind is .Part && img.shown }
+
+/// The pictures `doc` names, each key once. One named at two sizes is decoded for the larger
+/// use: as it comes.
+fn pic_wants(doc: paper.Document) -> Vec<PicWant> {
+    let out: Vec<PicWant> = []
+    for img in doc.images {
+        if !pic_named(img) { continue }
+        let cid = pic_cid(img.src)
+        if cid == "" { continue }
+        let known = false
+        for want in mut out {
+            if want.cid == cid {
+                if want.w != img.w || want.h != img.h {
+                    want.w = 0
+                    want.h = 0
+                }
+                known = true
+            }
+        }
+        if !known && out.len() < PIC_PER_MESSAGE { out.push(PicWant { cid, w: img.w, h: img.h }) }
+    }
+    out
+}
+
+fn pic_find(p: Pictures, message: str, cid: str) -> Option<u64> {
+    for i in 0..p.items.len() {
+        if p.items[i].cid == cid && p.items[i].message == message { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether a message's text is read as a document that can name pictures: unfolded, here,
+/// and the sender's HTML.
+fn pic_reads(msg: Message) -> bool { msg.open && msg.rich && msg.state == TextState.Here }
+
+/// Whether a message's original may be asked for: the service keeps one, and the whole
+/// message is small.
+fn pic_askable(msg: Message) -> bool { msg.original && msg.size > 0 && msg.size <= PIC_MESSAGE_BYTES }
+
+/// What the conversation holds that pictures depend on: which messages are unfolded and what
+/// their documents show.
+fn pic_stamp(r: Reader) -> u64 {
+    let h = std.hash.mix64(r.epoch ^ (r.messages.len() << 32))
+    for msg in r.messages {
+        if msg.open || msg.sources.urls.len() > 0 {
+            h = std.hash.mix64(h ^ msg.id.hash() ^ msg.doc_rev)
+            if msg.open { h = std.hash.mix64(h ^ 1) }
+            if photo_enabled(msg) { h = std.hash.mix64(h ^ 5) }
+        }
+    }
+    h
+}
+
+fn pic_code(kind: PicKind) -> u64 {
+    match kind {
+        .Png => 1
+        .Jpeg => 2
+        .Gif => 3
+        .Webp => 4
+    }
+}
+
+/// The pixels a picture is decoded to: what it is set at where the reader is widest, at
+/// `PIC_SCALE` pixels a point, never more than it holds and within one texture's bounds.
+fn pic_target(face: PicFace, box_w: u16, box_h: u16) -> (u64, u64) {
+    let probe = paper.Image {
+        src: "", alt: "", kind: paper.ImageKind.Part, w: box_w, h: box_h, tex: 1, px_w: face.w, px_h: face.h
+    }
+    let (points, _) = paper.picture_points(probe, READER_MEASURE)
+    let own_w = face.w.to_u64()
+    let own_h = face.h.to_u64()
+    let w = std.num.max<u64>(1, std.num.min<u64>(own_w, (points * PIC_SCALE + 0.5).to_u64()))
+    let h = std.num.max<u64>(1, (own_h * w + own_w / 2) / own_w)
+    if h > PIC_TEX_SIDE {
+        w = std.num.max<u64>(1, w * PIC_TEX_SIDE / h)
+        h = PIC_TEX_SIDE
+    }
+    while w * h > PIC_TEX_PIXELS {
+        w = std.num.max<u64>(1, w * 7 / 8)
+        h = std.num.max<u64>(1, h * 7 / 8)
+    }
+    (w, h)
+}
+
+/// Whether a picture's ink is dark on a clear ground, as a mark drawn for a white page is: a
+/// quarter of it or more is clear and most of what shows is dark. Read from at most 64 by 64
+/// of its texels.
+fn pic_dark_ink(rgba: [u8], w: u64, h: u64) -> bool {
+    let step_x = std.num.max<u64>(1, w / 64)
+    let step_y = std.num.max<u64>(1, h / 64)
+    let all: u64 = 0
+    let clear: u64 = 0
+    let seen: u64 = 0
+    let dark: u64 = 0
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w {
+            let at = (y * w + x) * 4
+            let alpha = rgba[at + 3]
+            all += 1
+            if alpha < 32 {
+                clear += 1
+            } else if alpha >= 128 {
+                seen += 1
+                let luma = (rgba[at].to_u64() * 54 + rgba[at + 1].to_u64() * 183 + rgba[at + 2].to_u64() * 19) / 256
+                if luma < 96 { dark += 1 }
+            }
+            x += step_x
+        }
+        y += step_y
+    }
+    clear * 4 >= all && seen > 0 && dark * 5 >= seen * 3
+}
+
+/// Decodes the waiting picture `i`, uploads its texels and notes it shown. It is refused
+/// instead when the conversation already holds its fill, when this system has no decoder, or
+/// when the bytes are not the whole picture their header says.
+fn pic_show(mut p: Pictures, i: u64, mut sh: ui.WindowShell) needs { ui.WindowHost, NativeDesktop } {
+    let face = p.items[i].face
+    let (want_w, want_h) = pic_target(face, p.items[i].box_w, p.items[i].box_h)
+    let bytes: Vec<u8> = []
+    std.mem.swap(mut bytes, mut p.items[i].bytes)
+    p.items[i].state = PicState.Refused
+    if p.shown >= PIC_SHOWN || p.texels + want_w * want_h > PIC_SHOWN_PIXELS { return }
+    let side = std.num.max<u64>(want_w, want_h)
+    // The decoder rounds the shorter side its own way, and turns a picture kept on its side.
+    let room = (want_w + 1) * (want_h + 1) * 4
+    let storage = std.buf.filled<u8>(room, 0)
+    let (w, h) = {
+        let target = std.buf.slice_mut<u8>(mut storage, 0, room)
+        picture_texels(pic_code(face.kind), bytes, side, mut target)
+    }
+    if w == 0 || h == 0 || w > side || h > side || w * h * 4 > room { return }
+    let view = storage.view_of()
+    let texels = view[0..w * h * 4]
+    let tex = sh.upload_image(texels, w, h)
+    if tex.is_none() { return }
+    // Its own size the way it stands: the decoded shape, at the header's longer side.
+    let own = std.num.max<u64>(face.w.to_u64(), face.h.to_u64())
+    let got = std.num.max<u64>(w, h)
+    p.items[i].tex = tex
+    p.items[i].texels = w * h
+    p.items[i].px_w = std.num.max<u64>(1, (w * own + got / 2) / got).to_u32()
+    p.items[i].px_h = std.num.max<u64>(1, (h * own + got / 2) / got).to_u32()
+    p.items[i].plate = pic_dark_ink(texels, w, h)
+    p.items[i].state = PicState.Shown
+    p.shown += 1
+    p.texels += w * h
+}
+
+/// Decodes what waits, as far as one turn's share goes. True when anything was gone through.
+fn pic_load(mut p: Pictures, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost, NativeDesktop } {
+    let spent: u64 = 0
+    let any = false
+    for i in 0..p.items.len() {
+        if p.items[i].state != PicState.Waiting { continue }
+        let pixels = p.items[i].face.w.to_u64() * p.items[i].face.h.to_u64()
+        if any && spent + pixels > PIC_TURN_PIXELS { break }
+        spent += pixels
+        any = true
+        pic_show(mut p, i, mut sh)
+    }
+    any
+}
+
+/// The answer to a message's `Pictures` request: the parts its text names are kept to be
+/// decoded, each under this message and its key, and everything else in the original is
+/// dropped here. False when `result` is no answer at all (a refusal), which is the caller's
+/// to handle; an answer for a message no longer read is taken and dropped.
+pub fn pictures_deliver(mut s: Shell, message: str, result: str) -> bool {
+    if !result.starts_with("{\"ok\":") { return false }
+    if !s.reader.open || s.pictures.epoch != s.reader.epoch { return true }
+    // Folded since it was asked for or not: what it names is kept for when it is read.
+    let wants: Vec<PicWant> = []
+    for msg in s.reader.messages {
+        if msg.id == message { wants = pic_wants(msg.doc) }
+    }
+    let keys: Vec<str> = []
+    for want in wants {
+        if pic_find(s.pictures, message, want.cid) is .None { keys.push(want.cid.clone()) }
+    }
+    if keys.len() == 0 { return true }
+    let parts = pic_parts(result, keys)
+    for want in wants {
+        if !keys.contains(want.cid) { continue }
+        if s.pictures.items.len() >= PIC_KEPT { break }
+        let item = Picture { message: message.clone(), cid: want.cid.clone(), box_w: want.w, box_h: want.h }
+        for part in mut parts {
+            if part.cid != want.cid { continue }
+            if pic_probe(part.data) is .Some(face) {
+                item.state = PicState.Waiting
+                item.face = face
+                std.mem.swap(mut item.bytes, mut part.data)
+            }
+            break
+        }
+        s.pictures.items.push(move item)
+    }
+    true
+}
+
+/// One turn of the host's loop, before the frame: pictures of a conversation since left are
+/// freed, what arrived is decoded and uploaded, what is loaded is set into the documents that
+/// name it, and an unfolded message that names pictures not asked for yet has its original
+/// asked for. True when anything moved: the window is then invalid, and a request may wait
+/// to be sent. Cheap when nothing changed.
+pub fn pictures_turn(mut s: Shell, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost, NativeDesktop } {
+    if s.pictures.epoch != s.reader.epoch {
+        for item in s.pictures.items { sh.release_image(item.tex) }
+        s.pictures = Pictures { epoch: s.reader.epoch }
+    }
+    if !s.reader.open { return false }
+    let refresh = pic_stamp(s.reader) != s.pictures.stamp
+    if refresh && s.photos.local { photo_retire(mut s, mut sh) }
+    let loaded = pic_load(mut s.pictures, mut sh)
+    if !loaded && !refresh { return false }
+
+    for msg in mut s.reader.messages {
+        if msg.rich && msg.doc_ready { photo_boxes(s.photos.local, mut msg) }
+    }
+    let sets: Vec<PicSet> = []
+    let asks: Vec<str> = []
+    for m in 0..s.reader.messages.len() {
+        let msg = s.reader.messages[m]
+        if !pic_reads(msg) { continue }
+        let owed = false
+        for j in 0..msg.doc.images.len() {
+            let img = msg.doc.images[j]
+            if img.kind is .Remote && img.reserve && img.tex == 0 && !img.tracker && img.shown {
+                if photo_find(s.pictures, msg.id, img.src) is .Some(item) && s.pictures.items[item].state == PicState.Shown {
+                    sets.push(PicSet { message: m, image: j, item })
+                }
+                continue
+            }
+            if !pic_named(img) || img.tex != 0 { continue }
+            let cid = pic_cid(img.src)
+            if cid == "" { continue }
+            if pic_find(s.pictures, msg.id, cid) is .Some(item) {
+                if s.pictures.items[item].state == PicState.Shown { sets.push(PicSet { message: m, image: j, item }) }
+            } else {
+                owed = true
+            }
+        }
+        if owed && picture_decoder() && pic_askable(msg) && !s.pictures.asked.contains(msg.id) { asks.push(msg.id.clone()) }
+    }
+
+    let last = s.reader.messages.len()
+    for set in sets {
+        let tex = s.pictures.items[set.item].tex.raw
+        let px_w = s.pictures.items[set.item].px_w
+        let px_h = s.pictures.items[set.item].px_h
+        let plate = s.pictures.items[set.item].plate
+        s.reader.messages[set.message].doc.images[set.image].tex = tex
+        s.reader.messages[set.message].doc.images[set.image].px_w = px_w
+        s.reader.messages[set.message].doc.images[set.image].px_h = px_h
+        s.reader.messages[set.message].doc.images[set.image].plate = plate
+        s.reader.messages[set.message].nodes += PIC_NODES
+        // Once a message: what its document shows changed.
+        if set.message != last { s.reader.messages[set.message].doc_rev += 1 }
+        last = set.message
+    }
+    for id in asks {
+        let key = s.reader.key.clone()
+        s.pictures.asked.push(id.clone())
+        request(mut s, .Pictures { key, message: id.clone() })
+    }
+    s.pictures.stamp = pic_stamp(s.reader)
+    loaded || sets.len() > 0 || asks.len() > 0
+}

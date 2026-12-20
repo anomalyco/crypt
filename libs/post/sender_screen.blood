@@ -1,0 +1,238 @@
+/// The screener holds new mail from first-time senders out of the inbox. A hold belongs to
+/// one message, not its conversation: only that message, still where the screener left it,
+/// can be put back. Both moves use the ordinary mail undo log in the caller's transaction.
+namespace post
+
+/// The stream installs its real copy before organizer work. A search hit or a
+/// history page must never hold mail, and a rule or a block has first say.
+pub fn ss_consider(mut db: sqlite.Db, account: str, message: str, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !has_row(mut db, "SELECT 1 FROM screener", [])? { return }
+    let rid: i64 = 0
+    let thread: str = ""
+    let address: str = ""
+    {
+        let st = db.prepare("SELECT m.rid, m.thread, m.address FROM messages m
+            WHERE m.account=?1 AND m.id=?2 AND m.from_me=0 AND m.address<>''
+            AND NOT EXISTS (SELECT 1 FROM org_blocked WHERE address=trim(m.address))
+            AND NOT EXISTS (SELECT 1 FROM org_muted WHERE account=m.account AND thread=m.thread)
+            AND NOT EXISTS (SELECT 1 FROM org_rule_runs WHERE account=m.account AND message=m.id)")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, account)?
+        st.bind_text(2, message)?
+        if !st.step()? { return }
+        rid = st.int(0)?
+        thread = st.text(1)?
+        address = st.text(2)?
+    }
+    let rights = transfer_rights(mut db, account)?
+    if rights.remote && (!rights.write || !rights.archive || wi_refuses(mut db, account, "archive")?) { return }
+    if ss_arrival(mut db, account, thread, rid, address, now_ms)? {
+        refresh_thread(mut db, account, thread)?
+    }
+}
+
+priv fn ss_arrival(mut db: sqlite.Db, account: str, thread: str, rid: i64, address: str, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let .Some(since) = find_int(mut db, "SELECT since_ms FROM screener", [])? else { return false }
+    let inbox: str = mailbox_id(account, "inbox")
+    let hold: bool = has_row(mut db, "SELECT 1 FROM messages m
+        JOIN accounts a ON a.id = m.account
+        JOIN threads t ON t.account = m.account AND t.id = m.thread
+        WHERE m.rid = ?1 AND m.account = ?2 AND m.thread = ?3 AND m.address = ?4
+          AND a.kind <> 'synthetic' AND m.date >= ?5 AND t.category = 'People'
+          AND EXISTS (SELECT 1 FROM shown WHERE rid = ?1 AND mailbox = ?6)
+          AND NOT EXISTS (SELECT 1 FROM sender_choice WHERE account = ?2 AND sender = ?4 AND choice IN ('yes', 'important'))
+          AND NOT EXISTS (SELECT 1 FROM people WHERE address = ?4 AND written > 0)
+          AND NOT EXISTS (SELECT 1 FROM messages WHERE account = ?2 AND thread = ?3 AND from_me = 1)
+          AND NOT EXISTS (SELECT 1 FROM messages WHERE account = ?2 AND address = ?4 AND date < ?5)
+          AND NOT EXISTS (SELECT 1 FROM messages other WHERE other.account = ?2 AND other.thread = ?3 AND other.rid <> ?1
+              AND EXISTS (SELECT 1 FROM shown WHERE rid = other.rid AND mailbox = ?6))",
+        [.Int(rid), .Text(account.clone()), .Text(thread.clone()), .Text(address.clone()), .Int(since), .Text(inbox.clone())])?
+    if !hold { return false }
+
+    let before: str = boxes_of(mut db, rid)?
+    let after: str = sender_boxes_less(before, inbox)
+    let op: i64 = sender_log_op(mut db, "archive", "", inbox, now_ms, 1)?
+    sender_log_item(mut db, op, rid, before, after)?
+    set_boxes(mut db, rid, after)?
+    wi_note(mut db, op, now_ms)?
+    exec(mut db, "INSERT INTO screened (rid, account, thread, sender, boxes_before, boxes_after, op, at_ms)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        [.Int(rid), .Text(account.clone()), .Text(thread.clone()), .Text(address.clone()), .Text(before), .Text(after), .Int(op), .UInt(now_ms)])?
+    true
+}
+
+priv struct ss_Held {
+    op: i64
+    rid: i64
+    account: str
+    thread: str
+    boxes_before: str
+    boxes_after: str
+}
+
+/// Put back only intact messages matching `which` (one sender, or everyone except a no).
+/// Finish reading before the first move: `screened_back` deletes rows as they return.
+/// Flags don't decide whether a hold is intact and are never changed by a release.
+priv fn ss_release(mut db: sqlite.Db, which: str, params: Vec<sqlite.Value>, now_ms: u64) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let boxes: str = sender_boxes_sql("s.rid")
+    let rows: Vec<ss_Held> = []
+    {
+        let st = db.prepare("SELECT s.rid, s.account, s.thread, s.boxes_before, s.boxes_after, s.op
+            FROM screened s WHERE ${which} AND ${boxes} = s.boxes_after
+            ORDER BY s.account, s.thread, s.rid")?
+        defer { let _ = try st.close() }
+        bind(mut st, params)?
+        while st.step()? {
+            rows.push(ss_Held {
+                rid: st.int(0)?,
+                account: st.text(1)?,
+                thread: st.text(2)?,
+                boxes_before: st.text(3)?,
+                boxes_after: st.text(4)?,
+                op: st.int(5)?,
+            })
+        }
+    }
+
+    let count: u64 = 0
+    // Local restores use one op per account, counted by conversation.
+    let start: u64 = 0
+    while start < rows.len() {
+        let end: u64 = start + 1
+        let conversations: i64 = 1
+        while end < rows.len() && rows[end].account == rows[start].account {
+            if rows[end].thread != rows[end - 1].thread { conversations += 1 }
+            end += 1
+        }
+        let rights = transfer_rights(mut db, rows[start].account)?
+        if rights.remote {
+            // A hold has its own one-message archive. Undo the move itself:
+            // queued work cancels locally, accepted work gets its inverse.
+            // Never reapply the read/star flags recorded on arrival.
+            for i in start..end {
+                let item = rows[i]
+                if !rights.write && has_row(mut db, "SELECT 1 FROM intents WHERE op=?1
+                    AND state IN ('sending','uncertain','done')", [.Int(item.op)])? { continue }
+                set_boxes(mut db, item.rid, item.boxes_before)?
+                exec(mut db, "UPDATE op_items SET outcome='undone' WHERE op=?1 AND rid=?2",
+                    [.Int(item.op), .Int(item.rid)])?
+                exec(mut db, "UPDATE ops SET undone=1, undone_ms=?2 WHERE id=?1", [.Int(item.op), .UInt(now_ms)])?
+                wi_note_undo(mut db, item.op, now_ms)?
+                refresh_thread(mut db, item.account, item.thread)?
+                count += 1
+            }
+            start = end
+            continue
+        }
+        count += end - start
+        let inbox: str = mailbox_id(rows[start].account, "inbox")
+        let op: i64 = sender_log_op(mut db, "label", inbox, "@live", now_ms, conversations)?
+        for i in start..end {
+            set_boxes(mut db, rows[i].rid, rows[i].boxes_before)?
+            let restored: str = boxes_of(mut db, rows[i].rid)?
+            sender_log_item(mut db, op, rows[i].rid, rows[i].boxes_after, restored)?
+            if i + 1 == end || rows[i].thread != rows[i + 1].thread {
+                refresh_thread(mut db, rows[i].account, rows[i].thread)?
+            }
+        }
+        start = end
+    }
+    count
+}
+
+/// A yes puts back the sender's intact mail; a no leaves it out. Either decision ends all
+/// their current holds, including mail filed elsewhere since. `sender_decide` owns the bump.
+pub fn ss_decided(mut db: sqlite.Db, account: str, sender: str, yes: bool, now_ms: u64) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let params: Vec<sqlite.Value> = [.Text(account.clone()), .Text(sender.clone())]
+    let restored: u64 = 0
+    if yes {
+        restored = ss_release(mut db, "s.account = ?1 AND s.sender = ?2", params, now_ms)?
+    }
+    exec(mut db, "DELETE FROM screened WHERE account = ?1 AND sender = ?2", params)?
+    restored
+}
+
+/// A rule, mute or block has taken the conversation. No later release may put it back.
+pub fn ss_let_go(mut db: sqlite.Db, account: str, thread: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "DELETE FROM screened WHERE account = ?1 AND thread = ?2", [.Text(account.clone()), .Text(thread.clone())])?
+}
+
+/// Turning on twice keeps the first cutoff. Turning off ends every hold, leaving mail from
+/// senders the person said no to where it is.
+pub fn ss_screener(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if want_bool(args, "on")? {
+        exec(mut db, "INSERT OR IGNORE INTO screener (singleton, since_ms) VALUES (1, ?1)", [.UInt(now_ms)])?
+    } else {
+        let restored: u64 = ss_release(mut db, "NOT EXISTS (SELECT 1 FROM sender_choice c
+            WHERE c.account = s.account AND c.sender = s.sender AND c.choice = 'no')", [], now_ms)?
+        db.exec("DELETE FROM screened; DELETE FROM screener")?
+        if restored > 0 { let _ = bump(mut db)? }
+    }
+    out.text("Configured")
+}
+
+/// One row per held conversation and sender. The newest conversation gives the subject;
+/// the newest message *from that sender* among all their held conversations gives the name.
+priv fn ss_groups(mut db: sqlite.Db) -> Vec<sender_Group> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let boxes: str = sender_boxes_sql("s.rid")
+    let st = db.prepare("WITH held AS (
+        SELECT s.account, s.sender, s.thread FROM screened s
+        WHERE NOT EXISTS (SELECT 1 FROM sender_choice c
+            WHERE c.account = s.account AND c.sender = s.sender AND c.choice IN ('yes', 'no'))
+          AND ${boxes} = s.boxes_after
+        GROUP BY s.account, s.sender, s.thread
+    )
+    SELECT h.account, h.sender, h.thread, t.subject, t.date,
+        EXISTS (SELECT 1 FROM messages u WHERE u.account = h.account AND u.thread = h.thread AND u.unread = 1),
+        first_value(n.sender) OVER (PARTITION BY h.account, h.sender ORDER BY n.date DESC, n.rid DESC)
+    FROM held h JOIN threads t ON t.account = h.account AND t.id = h.thread
+    JOIN messages n ON n.rid = (SELECT m.rid FROM messages m
+        WHERE m.account = h.account AND m.thread = h.thread AND m.address = h.sender
+        ORDER BY m.date DESC, m.rid DESC LIMIT 1)
+    ORDER BY t.date DESC, t.id ASC")?
+    defer { let _ = try st.close() }
+    let groups: Vec<sender_Group> = []
+    let positions: Map<str, u64> = Map.new()
+    while st.step()? {
+        let account: str = st.text(0)?
+        let sender: str = st.text(1)?
+        let key: str = "${account}\n${sender}"
+        let i: u64 = positions.lookup(key) ?? groups.len()
+        if i == groups.len() {
+            positions.insert(key, i)
+            let name: str = st.text(6)?.trim()
+            if name.len() == 0 { name = sender.clone() }
+            groups.push(sender_Group {
+                account, sender, name,
+                conversations: [],
+                unread: 0,
+                latest_ms: st.int(4)?,
+                subject: st.text(3)?,
+            })
+        }
+        groups[i].conversations.push(st.text(2)?)
+        groups[i].unread = groups[i].unread + st.int(5)?
+    }
+    groups.sort_by(|a: sender_Group, b: sender_Group| -> std.Ordering {
+        b.latest_ms.cmp(a.latest_ms).then(a.account.cmp(b.account)).then(a.sender.cmp(b.sender))
+    })
+    groups
+}
+
+/// `ScreenedSenders`: a snapshot of the setting and the still-held, undecided senders.
+pub fn ss_screened_senders(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let _ = now_ms
+    if !is_null(args) { fail invalid() }
+    let on: bool = has_row(mut db, "SELECT 1 FROM screener", [])?
+    let groups: Vec<sender_Group> = ss_groups(mut db)?
+    out.obj()
+    out.key("Screened")
+    out.obj()
+    out.field_bool("on", on)
+    out.key("senders")
+    out.list()
+    for g in groups { sender_write_group(mut db, g, mut out)? }
+    out.end_list()
+    out.end_obj()
+    out.end_obj()
+}

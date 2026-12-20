@@ -1,0 +1,608 @@
+/// serve: the service's one loop. It owns the sockets (`net`), gives every connection's bytes to
+/// the front door (`gate`) or its WebSocket (`session`), and is the only place that speaks to
+/// the engine: one command at a time over the caller's two channels, `requests.send` and then
+/// `answers.recv`, so the engine never sees two commands at once.
+///
+/// One thread, every socket non-blocking. A peer that does not read costs its own buffer until
+/// its time is up, and never a turn of anyone else's. The only waits are the readiness queue's
+/// and the engine's answer.
+namespace depot
+
+/// Connections held at once (HTTP and WebSocket together); one more is closed as it is accepted.
+const MAX_PEERS: u64 = 96
+/// WebSockets open at once; one more is answered `503`.
+const MAX_SESSIONS: u64 = 64
+/// Bodies over `LARGE_BODY` arriving at once; one more is answered `503`.
+const LARGE_BODIES: u64 = 8
+/// The most one connection is read in one turn.
+const READ_BUDGET: u64 = 262_144
+/// A socket with more than this waiting to be written is not read, and none of its requests
+/// begins, until its client has taken some.
+const TX_HIGH: u64 = 262_144
+/// A socket's buffer drops what its client has taken once that is this much and most of it.
+const TX_TRIM: u64 = 65_536
+/// How long a socket's client may take to read what waits, and how much longer for each second
+/// of the slowest link it may be read through (bytes a second).
+const SEND_MS: u64 = 10_000
+const SLOWEST: u64 = 65_536
+/// How long a peer may take to close after our side ended.
+const LINGER_MS: u64 = 2_000
+/// How often an idle service looks whether its engine is gone.
+const STOP_CHECK_MS: u64 = 200
+/// The most connections taken from the listener in one turn.
+const ACCEPT_BURST: u64 = 64
+/// How long a stopping service gives its clients to read its last frames.
+const DRAIN_MS: u64 = 1_000
+
+/// What a connection speaks.
+@derive(Eq, Copy)
+enum Mode {
+    /// HTTP/1.1 requests (`gate`).
+    Http
+    /// WebSocket frames (`session`).
+    Socket
+    /// A WebSocket whose close frame is queued: it is written out, our side ends, and the peer's
+    /// end is awaited.
+    Leaving
+}
+
+/// One connection: slot `i` of `Sockets` is `peers[i]`.
+struct Peer {
+    live: bool
+    mode: Mode
+    /// The connection's two buffers and its HTTP phase; a socket stays `Upgraded`.
+    conn: http.Conn
+    intake: Intake
+    session: Session
+    /// When the bytes waiting in `conn.tx` of a socket must have moved again; 0 while none wait.
+    stall_ms: u64
+    /// Our side of the connection has ended.
+    shut: bool
+    refresh: bool = false
+    check_op: i64 = 0
+    check_id: u64 = 0
+    check_at: u64 = 0
+}
+
+pub struct CheckFrame {
+    op: i64
+    state: str
+    delay_ms: u64 = 0
+}
+
+/// Each committed change invalidates other clients' cached mailbox views.
+/// This bit travels beside the outcome, never in its wire JSON.
+pub struct Reply {
+    progress: Option<CheckFrame> = .None
+    stop_part: bool = false
+    /// The engine’s next UTC deadline; zero when no work is scheduled.
+    wake_at: u64 = 0
+    result: str
+    changed: bool = false
+}
+
+/// What the connections share.
+@derive(Copy)
+struct Hub {
+    abandoned: i64 = 0
+    /// Command bytes that may still join the sockets' queues.
+    room: u64
+    /// Free places for bodies over `LARGE_BODY`.
+    large_free: u64
+    /// WebSockets open.
+    sessions: u64
+    /// Accounts in the last `Directory` answer: what the next hello says.
+    accounts: u64
+    /// Where the search for the next waiting request begins, so the sockets take turns.
+    cursor: u64
+    /// Milliseconds spent waiting for the engine, in all (see `loop_now`).
+    away_ms: u64
+    /// The engine is gone: every client is told and the service returns.
+    stopping: bool
+    wake_at: u64 = 0
+    changed: bool = false
+}
+
+fn fresh_peer(now_ms: u64) -> Peer {
+    Peer { live: true, mode: .Http, conn: http.Conn.open(http_config(), now_ms), intake: Intake {}, session: Session.new(), stall_ms: 0, shut: false }
+}
+
+fn no_peer() -> Peer {
+    Peer { live: false, mode: .Http, conn: http.Conn.open(http_config(), 0), intake: Intake {}, session: Session.new(), stall_ms: 0, shut: false }
+}
+
+/// The key this process compares the grant under.
+fn fresh_key() -> [u8; 32] needs { std.sys.Random } fails { std.sys.IoError } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "random") }
+    if raw.len() != 32 { fail std.sys.io(std.sys.IoKind.Invalid, "random") }
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32u64 { key[i] = raw[i] }
+    key
+}
+
+/// Wall-clock milliseconds since the Unix epoch (0 if the clock reads before 1970).
+fn wall_now_ms() -> u64 needs { std.sys.Time } {
+    let ns = std.sys.Time.now().ns
+    if ns > 0 { (ns / 1_000_000).to_u64() } else { 0 }
+}
+
+/// The loop's clock: the monotonic clock less the time spent waiting for the engine. No client
+/// is timed while the service could neither hear it nor write to it, so a slow command costs
+/// nobody a deadline: not the client it answers, and not the others that waited behind it.
+fn loop_now(mut dates: http.DateCache, hub: Hub) -> http.Now needs { std.sys.Clock, std.sys.Time } {
+    let real: http.Now = dates.now()
+    http.Now { ms: if real.ms > hub.away_ms { real.ms - hub.away_ms } else { 0 }, date: real.date }
+}
+
+/// Whether the engine is gone for good: its side of `answers` is closed and nothing it said is
+/// left unread.
+fn engine_gone(answers: std.sync.Channel<Reply>) -> bool {
+    answers.is_closed() && answers.len() == 0
+}
+
+/// Bytes of `p` not yet written.
+fn backlog(p: Peer) -> u64 {
+    p.conn.tx.len() - p.conn.sent
+}
+
+/// The readiness `p` waits for. A socket is always read unless too much waits for its client;
+/// that is what keeps a client that only sends from filling its own buffer here.
+fn wanted(p: Peer) -> u8 {
+    let pending: u64 = backlog(p)
+    match p.mode {
+        .Http => if http.interest(p.conn) == .Write { std.sys.WRITABLE } else { std.sys.READABLE }
+        .Socket => if pending == 0 { std.sys.READABLE } else if pending > TX_HIGH { std.sys.WRITABLE } else { std.sys.READABLE | std.sys.WRITABLE }
+        .Leaving => if pending > 0 { std.sys.WRITABLE } else { std.sys.READABLE }
+    }
+}
+
+/// When the clock next matters to `p`.
+fn due(p: Peer) -> Option<u64> {
+    if !p.live { return .None }
+    if p.check_op != 0 && p.mode is .Http { return .None }
+    let phase: Option<u64> = p.conn.phase().deadline()
+    match p.mode {
+        .Http => phase
+        .Socket => {
+            let at: u64 = p.session.deadline()
+            .Some(if p.stall_ms != 0 && p.stall_ms < at { p.stall_ms } else { at })
+        }
+        .Leaving => if p.stall_ms != 0 { .Some(p.stall_ms) } else { phase }
+    }
+}
+
+/// Asks the engine one command and waits for its outcome. `None` once the engine is gone, which
+/// stops the service. A `Directory` answer says how many accounts the next hello names.
+fn ask(requests: std.sync.Sink<Ask>, answers: std.sync.Channel<Reply>, mut hub: Hub, move command: Ask) -> Option<Reply> needs { std.sys.Clock } {
+    if hub.stopping { return .None }
+    let directory: bool = command.command.trim() == "\"Directory\""
+    let began: u64 = std.sys.Clock.now()
+    if requests.send(move command) is .Err(_) {
+        hub.stopping = true
+        return .None
+    }
+    let answered: Option<Reply> = try { .Some(answers.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+    let ended: u64 = std.sys.Clock.now()
+    if ended > began { hub.away_ms += (ended - began) / 1_000_000 }
+    let .Some(reply) = move answered else {
+        hub.stopping = true
+        return .None
+    }
+    hub.wake_at = reply.wake_at
+    if reply.changed { hub.changed = true }
+    if directory && directory_accounts(reply.result) is .Some(n) { hub.accounts = n }
+    .Some(move reply)
+}
+
+/// Keep the caller's request open across a diagnostic's hold and subsequent
+/// evidence checks. Only the engine can issue a continuation. A timer carries
+/// its operation, never a command from the wire or permission to replay one.
+fn respond(mut p: Peer, id: u64, move reply: Reply, now: http.Now) {
+    if reply.progress is .Some(step) {
+        if step.state != "" && p.mode is .Socket {
+            let state = std.json.encode(step.state)
+            push_text(mut p.conn.tx, "{\"type\":\"check\",\"progress\":{\"request\":${id},\"action_id\":${step.op},\"state\":${state}}}")
+        }
+        if step.delay_ms > 0 {
+            p.check_op = step.op
+            p.check_id = id
+            p.check_at = now.ms + step.delay_ms
+            return
+        }
+    }
+    let outcome = sendable(move reply.result)
+    if p.mode is .Socket { p.session.answer(id, outcome, mut p.conn.tx) }
+    else { answer_command(mut p.conn, mut p.intake, outcome, now) }
+}
+
+/// Frames arrived on a socket.
+fn heard(mut p: Peer, mut hub: Hub, now: http.Now) {
+    if p.conn.rx.len() == 0 { return }
+    if p.session.receive(mut p.conn.rx, now.ms, mut hub.room, mut p.conn.tx) is .Closing { p.mode = .Leaving }
+}
+
+/// Forgets what an HTTP connection still sent: nothing after its last answer is read.
+fn deaf(mut p: Peer) {
+    p.conn.rx.clear()
+    p.conn.at = 0
+    p.conn.scan = 0
+}
+
+/// Bytes arrived on `p`, or its answers went out with requests still buffered behind them.
+fn took(mut p: Peer, mut hub: Hub, guard: Guard, web: WebOptions, mut web_sessions: BrowserSessions,
+    requests: std.sync.Sink<Ask>, answers: std.sync.Channel<Reply>, now: http.Now)
+    needs { std.sys.Clock, std.sys.Time, std.sys.Random, std.sys.Fs } {
+    match p.mode {
+        .Http => {
+            if hub.stopping { return }
+            // The outstanding request still owns this HTTP response. Retain a
+            // bounded pipelined tail and detect a hangup during the hold.
+            if p.check_op != 0 {
+                if p.conn.rx.len() > READ_BUDGET { p.conn.hung_up() }
+                return
+            }
+            // A closing connection is only waited on: what it still sends is dropped.
+            if p.conn.phase() is .Closing { .. } {
+                deaf(mut p)
+                return
+            }
+            let wall_ms: u64 = if web.web_dir.len() > 0 { wall_now_ms() } else { 0 }
+            match turn_web(mut p.conn, mut p.intake, guard, web, mut web_sessions, wall_ms, mut hub.large_free, MAX_SESSIONS - hub.sessions, now) {
+                .Wait => ()
+                .Command { command } => {
+                    let reply = ask(requests, answers, mut hub, move command) ?? Reply { result: Fault.Closed.outcome() }
+                    respond(mut p, 0, move reply, now)
+                }
+                .Upgraded => {
+                    p.mode = .Socket
+                    hub.sessions += 1
+                    p.session.begin(hub.accounts, now.ms, mut p.conn.tx)
+                    heard(mut p, mut hub, now)
+                }
+                .Login { keep, is_form, is_https, is_proxied } => {
+                    match mint_session_token() {
+                        .Some(tok) => {
+                            web_sessions.insert(guard, tok, wall_ms, is_proxied)
+                            answer_login(mut p.conn, keep, is_form, is_https, tok, now)
+                        }
+                        .None => refuse_internal(mut p.conn, now)
+                    }
+                }
+                .Stop => {
+                    hub.stopping = true
+                }
+                .Static { keep, head_only, full_path, content_type, is_immutable } => {
+                    match web_read_static(web.web_dir, full_path, head_only) {
+                        .Some(file) => {
+                            let body_view: [u8] = file.body.view_of()
+                            answer_static(mut p.conn, keep, head_only, content_type, is_immutable, file.len, body_view, now)
+                        }
+                        .None => refuse_not_found(mut p.conn, head_only, now)
+                    }
+                }
+            }
+        }
+        .Socket => heard(mut p, mut hub, now)
+        .Leaving => p.conn.rx.clear()
+    }
+}
+
+/// Closes `p` and gives back what it held.
+fn release(mut sockets: Sockets, slot: u64, mut p: Peer, mut hub: Hub) needs { std.sys.Net, std.sys.Poll } {
+    if !p.live { return }
+    if p.check_op != 0 { hub.abandoned = p.check_op }
+    sockets.release(slot)
+    if !(p.mode is .Http) { hub.sessions -= 1 }
+    p.session.forget(mut hub.room)
+    forget_intake(mut p.intake, mut hub.large_free)
+    p = no_peer()
+}
+
+/// Writes what `p` has to send, moves its phase on, and leaves it watched for what it waits for
+/// next. A connection with nothing left to say or hear is released.
+fn settle(mut sockets: Sockets, slot: u64, mut p: Peer, mut hub: Hub, guard: Guard, web: WebOptions, mut web_sessions: BrowserSessions,
+    requests: std.sync.Sink<Ask>, answers: std.sync.Channel<Reply>, now: http.Now)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Time, std.sys.Random, std.sys.Fs } {
+    if !p.live { return }
+    // Hung up on, or out of time: nothing more is said to it.
+    if p.conn.phase() is .Closed {
+        release(mut sockets, slot, mut p, mut hub)
+        return
+    }
+    let cfg: http.Config = http_config()
+    let moved: bool = false
+    while backlog(p) > 0 {
+        match sockets.write(slot, p.conn.tx, p.conn.sent) {
+            .Moved { n } => {
+                moved = true
+                http.wrote(mut p.conn, n, cfg, now.ms)
+                // The answers are out and whole requests wait behind them: no read will come to
+                // release those, so they are answered now.
+                if p.mode is .Http && p.conn.phase() is .Reading { .. } && p.conn.owed() {
+                    took(mut p, mut hub, guard, web, mut web_sessions, requests, answers, now)
+                }
+            }
+            .Blocked => break
+            .Ended => {
+                p.conn.hung_up()
+                break
+            }
+            .Failed => {
+                p.conn.hung_up()
+                break
+            }
+        }
+    }
+    // A socket's buffer empties only when its client is all caught up. One that never quite is
+    // would keep everything it was ever sent, so what it has taken goes once that is most of it.
+    if !(p.mode is .Http) && p.conn.sent >= TX_TRIM && p.conn.sent >= p.conn.tx.len() / 2 {
+        p.conn.tx.consume(p.conn.sent)
+        p.conn.sent = 0
+    }
+    let pending: u64 = backlog(p)
+    if pending == 0 {
+        p.stall_ms = 0
+    } else if moved || p.stall_ms == 0 {
+        p.stall_ms = now.ms + SEND_MS + pending * 1000 / SLOWEST
+    }
+    if p.mode is .Leaving && p.check_op != 0 {
+        hub.abandoned = p.check_op
+        p.check_op = 0
+    }
+    // A socket's close frame is out: our side ends and the peer's end is awaited.
+    if p.mode is .Leaving && pending == 0 && p.conn.phase() is .Upgraded {
+        p.conn.set_phase(.Closing { until_ms: now.ms + LINGER_MS })
+    }
+    let phase: http.Phase = p.conn.phase()
+    if phase is .Closed {
+        release(mut sockets, slot, mut p, mut hub)
+        return
+    }
+    if phase is .Closing { .. } && !p.shut {
+        sockets.shutdown(slot)
+        p.shut = true
+    }
+    if !sockets.watch(slot, wanted(p)) { release(mut sockets, slot, mut p, mut hub) }
+}
+
+/// A connection is ready: reads it when it is being read, then settles it.
+fn on_ready(mut sockets: Sockets, mut p: Peer, mut hub: Hub, guard: Guard, web: WebOptions, mut web_sessions: BrowserSessions,
+    requests: std.sync.Sink<Ask>, answers: std.sync.Channel<Reply>, now: http.Now, event: Ready)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Time, std.sys.Random, std.sys.Fs } {
+    let .Peer { slot, readable, writable: _, gone } = event else { return }
+    if !p.live { return }
+    if readable && (wanted(p) & std.sys.READABLE) != 0 {
+        match sockets.read(slot, mut p.conn.rx, READ_BUDGET) {
+            .Moved { .. } => took(mut p, mut hub, guard, web, mut web_sessions, requests, answers, now)
+            .Blocked => ()
+            .Ended => p.conn.hung_up()
+            .Failed => p.conn.hung_up()
+        }
+    } else if gone {
+        p.conn.hung_up()
+    }
+    settle(mut sockets, slot, mut p, mut hub, guard, web, mut web_sessions, requests, answers, now)
+}
+
+/// The clock moved: ends what ran out of time on `p`.
+fn on_time(mut sockets: Sockets, slot: u64, mut p: Peer, mut hub: Hub, guard: Guard, web: WebOptions, mut web_sessions: BrowserSessions,
+    requests: std.sync.Sink<Ask>, answers: std.sync.Channel<Reply>, now: http.Now)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Time, std.sys.Random, std.sys.Fs } {
+    let .Some(at) = due(p) else { return }
+    if now.ms < at { return }
+    if !(p.mode is .Http) && p.stall_ms != 0 && now.ms >= p.stall_ms {
+        // Its client stopped reading: let go, with no word it would not read either.
+        p.conn.hung_up()
+    } else if p.mode is .Socket {
+        if p.session.tick(now.ms, mut p.conn.tx) is .Closing {
+            p.mode = .Leaving
+            p.conn.rx.clear()
+        }
+    } else {
+        http.tick(mut p.conn, http_config(), now)
+    }
+    settle(mut sockets, slot, mut p, mut hub, guard, web, mut web_sessions, requests, answers, now)
+}
+
+/// Takes the connections waiting on the listener.
+fn welcome(mut sockets: Sockets, mut peers: Vec<Peer>, now: http.Now) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    for _i in 0..ACCEPT_BURST {
+        match sockets.accept(now.ms)? {
+            .Peer { slot } => {
+                while peers.len() <= slot { peers.push(no_peer()) }
+                peers[slot] = fresh_peer(now.ms)
+            }
+            .Empty => break
+        }
+    }
+}
+
+/// The socket whose request is next: the first after `from` with one waiting and a client that
+/// is reading its answers.
+fn pick(peers: Vec<Peer>, from: u64) -> Option<u64> {
+    let n: u64 = peers.len()
+    for k in 0..n {
+        let slot: u64 = (from + k) % n
+        if peers[slot].live && peers[slot].mode is .Socket && peers[slot].session.pending() > 0 && backlog(peers[slot]) <= TX_HIGH {
+            return .Some(slot)
+        }
+    }
+    .None
+}
+
+/// Asks the engine the oldest request waiting on `p` and queues its reply.
+fn serve_one(mut sockets: Sockets, slot: u64, mut p: Peer, mut hub: Hub, guard: Guard, web: WebOptions, mut web_sessions: BrowserSessions,
+    requests: std.sync.Sink<Ask>, answers: std.sync.Channel<Reply>, now: http.Now)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Time, std.sys.Random, std.sys.Fs } {
+    let .Some(next) = p.session.take(mut hub.room) else { return }
+    let id = next.id
+    let reply = ask(requests, answers, mut hub, move next) ?? Reply { result: Fault.Closed.outcome() }
+    if reply.stop_part { p.session.stop_part(mut hub.room, mut p.conn.tx) }
+    respond(mut p, id, move reply, now)
+    settle(mut sockets, slot, mut p, mut hub, guard, web, mut web_sessions, requests, answers, now)
+}
+
+/// When the loop must wake at the latest: at once while a request waits, else at the first
+/// deadline, and in any case in time to see the engine go.
+fn wake_at(peers: Vec<Peer>, hub: Hub, now_ms: u64) -> u64 {
+    if pick(peers, hub.cursor) is .Some(_) { return now_ms }
+    let at: u64 = now_ms + STOP_CHECK_MS
+    for p in peers {
+        if p.check_op != 0 && p.check_at < at { at = p.check_at }
+        if due(p) is .Some(d) && d < at { at = d }
+    }
+    at
+}
+
+/// One turn: what is ready, what ran out of time, then one waiting request.
+fn turn_once(mut sockets: Sockets, mut peers: Vec<Peer>, mut hub: Hub, guard: Guard, web: WebOptions, mut web_sessions: BrowserSessions,
+    requests: std.sync.Sink<Ask>, answers: std.sync.Channel<Reply>, now: http.Now, events: u64, accepting: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Time, std.sys.Random, std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..events {
+        let event: Ready = sockets.ready(i)
+        match event {
+            .Listener => if accepting && !hub.stopping { welcome(mut sockets, mut peers, now)? }
+            .Peer { slot, .. } => {
+                if slot < peers.len() {
+                    on_ready(mut sockets, mut peers[slot], mut hub, guard, web, mut web_sessions, requests, answers, now, event)
+                }
+            }
+            .Stale => ()
+        }
+    }
+    for slot in 0..peers.len() {
+        on_time(mut sockets, slot, mut peers[slot], mut hub, guard, web, mut web_sessions, requests, answers, now)
+    }
+    if accepting && !hub.stopping && pick(peers, hub.cursor) is .Some(slot) {
+        hub.cursor = slot + 1
+        serve_one(mut sockets, slot, mut peers[slot], mut hub, guard, web, mut web_sessions, requests, answers, now)
+    }
+    // A close, Undo, or permission change already read this turn precedes
+    // the deadline. The owner permits just one active diagnostic.
+    if accepting && !hub.stopping && hub.abandoned != 0 {
+        let op = hub.abandoned
+        let _ = ask(requests, answers, mut hub, Ask { command: "", resume: op, abandon: true })
+        hub.abandoned = 0
+    }
+    if accepting && !hub.stopping {
+        for slot in 0..peers.len() {
+            let op = peers[slot].check_op
+            if op == 0 || now.ms < peers[slot].check_at { continue }
+            let id = peers[slot].check_id
+            peers[slot].check_op = 0
+            let next = ask(requests, answers, mut hub, Ask { command: "", resume: op })
+                ?? Reply { result: Fault.Closed.outcome() }
+            respond(mut peers[slot], id, move next, now)
+            settle(mut sockets, slot, mut peers[slot], mut hub, guard, web, mut web_sessions, requests, answers, now)
+        }
+    }
+    // Coalesce changes during this turn into one small invalidation per subscriber.
+    // A slow reader retains just a bit until its next writable turn.
+    if accepting && !hub.stopping {
+        for slot in 0..peers.len() {
+            if !peers[slot].live || !(peers[slot].mode is .Socket) { continue }
+            if hub.changed { peers[slot].refresh = true }
+            if !peers[slot].refresh || backlog(peers[slot]) > TX_HIGH { continue }
+            peers[slot].refresh = false
+            push_text(mut peers[slot].conn.tx, "{\"type\":\"refresh_required\",\"missed\":1}")
+            settle(mut sockets, slot, mut peers[slot], mut hub, guard, web, mut web_sessions, requests, answers, now)
+        }
+        hub.changed = false
+    }
+    sockets.end_turn()
+}
+
+/// The service stops, and `p` is told so. A socket hears `Closed` for what it still waited for,
+/// then `stopped`, and is closed `1001`. An HTTP answer on its way goes out and is its
+/// connection's last; any other connection just ends.
+fn dismiss(mut p: Peer, mut hub: Hub) {
+    match p.mode {
+        .Socket => {
+            let _ = p.session.stop(mut hub.room, mut p.conn.tx)
+            p.mode = .Leaving
+            p.conn.rx.clear()
+        }
+        .Http => {
+            deaf(mut p)
+            if p.conn.phase() is .Writing { .. } {
+                p.conn.close_after_write()
+            } else if !(p.conn.phase() is .Closing { .. }) {
+                p.conn.hung_up()
+            }
+        }
+        .Leaving => ()
+    }
+}
+
+/// The engine is gone (or `POST /api/service/stop` arrived): every client is told (`dismiss`), and
+/// what is on its way to them gets a moment to go out.
+fn farewell(mut sockets: Sockets, mut peers: Vec<Peer>, mut hub: Hub, guard: Guard, web: WebOptions, mut web_sessions: BrowserSessions,
+    requests: std.sync.Sink<Ask>, answers: std.sync.Channel<Reply>, mut dates: http.DateCache)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Time, std.sys.Random, std.sys.Fs } fails { std.sys.IoError } {
+    hub.stopping = true
+    let now: http.Now = loop_now(mut dates, hub)
+    sockets.stop_listening()
+    for slot in 0..peers.len() {
+        if peers[slot].live {
+            dismiss(mut peers[slot], mut hub)
+            settle(mut sockets, slot, mut peers[slot], mut hub, guard, web, mut web_sessions, requests, answers, now)
+        }
+    }
+    sockets.end_turn()
+    let end: u64 = now.ms + DRAIN_MS
+    while sockets.count() > 0 && now.ms < end {
+        let events: u64 = sockets.wait(now.ms, .Some(end))?
+        now = loop_now(mut dates, hub)
+        turn_once(mut sockets, mut peers, mut hub, guard, web, mut web_sessions, requests, answers, now, events, false)?
+    }
+}
+
+/// Serves protocol 1 of Crypt's local service on `listener` in strict local-only mode.
+pub fn serve(listener: std.os.Fd, grant: str, account_count: u64, initial_wake: u64, requests: std.sync.Sink<Ask>, answers: std.sync.Channel<Reply>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Time, std.sys.Random, std.sys.Fs } fails { std.sys.IoError } {
+    serve_with_web(listener, grant, account_count, initial_wake, WebOptions {}, requests, answers)?
+}
+
+/// Serves protocol 1 of Crypt's local service on `listener` until the engine goes away (or
+/// `POST /api/service/stop` is received in web mode). When `web.web_dir` is non-empty, also serves
+/// the embedded browser static UI, cookie-based authentication (`/auth/login`, `/auth/logout`),
+/// `GET /api/health`, `POST /api/service/stop`, and same-origin reverse-proxy/browser access.
+///
+/// `listener` is the caller's: bound to 127.0.0.1, listening, and closed by the caller after
+/// this returns. `grant` is the local clients' bearer secret (43 base64url characters); it is
+/// kept only as a keyed digest and never written anywhere. `account_count` is what `hello` says
+/// until a `Directory` answer passes through.
+///
+/// Every command is sent to `requests` with its envelope key and its outcome (`{"ok":…}` or
+/// `{"err":…}`) and change bit awaited on `answers`, one at a time. The engine is gone when `requests` refuses
+/// a command or `answers` is closed with nothing left in it (looked at five times a second while
+/// idle): the clients are then told `stopped` and this returns.
+pub fn serve_with_web(listener: std.os.Fd, grant: str, account_count: u64, initial_wake: u64,
+    web: WebOptions, requests: std.sync.Sink<Ask>, answers: std.sync.Channel<Reply>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Time, std.sys.Random, std.sys.Fs }
+    fails { std.sys.IoError } {
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let key: [u8; 32] = fresh_key()?
+    let made: Option<Guard> = Guard.new(grant, port, key)
+    let .Some(guard) = made else { fail std.sys.io(std.sys.IoKind.Invalid, "grant") }
+    let sockets: Sockets = Sockets.open(listener, MAX_PEERS)?
+    defer sockets.close()
+    let peers: Vec<Peer> = []
+    let hub: Hub = Hub { room: QUEUE_ROOM, large_free: LARGE_BODIES, sessions: 0, accounts: account_count, wake_at: initial_wake, cursor: 0, away_ms: 0, stopping: false }
+    let web_sessions: BrowserSessions = BrowserSessions.new()
+    let dates: http.DateCache = http.DateCache.new()
+    while !hub.stopping && !engine_gone(answers) {
+        let now: http.Now = loop_now(mut dates, hub)
+        // Socket deadlines use the paused monotonic clock. Reminders use
+        // wall time, including the interval the computer was asleep.
+        if hub.wake_at != 0 {
+            if wall_now_ms() >= hub.wake_at {
+                let _ = ask(requests, answers, mut hub, Ask { command: "" })
+                if hub.stopping { break }
+            }
+        }
+        let events: u64 = sockets.wait(now.ms, .Some(wake_at(peers, hub, now.ms)))?
+        turn_once(mut sockets, mut peers, mut hub, guard, web, mut web_sessions, requests, answers, loop_now(mut dates, hub), events, true)?
+    }
+    farewell(mut sockets, mut peers, mut hub, guard, web, mut web_sessions, requests, answers, mut dates)?
+}

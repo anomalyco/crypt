@@ -1,0 +1,147 @@
+/// Where a `Draft` says its account's copy at the provider stands (`server` and
+/// `other_version`), and `ResolveDraft`, which records the person's choice to keep the local
+/// draft over a conflict the store knows.
+namespace post
+
+fn dj_server_unit(mut out: Out, word: str) {
+    out.field_text("server", word)
+    out.field_null("other_version")
+}
+
+fn dj_server_waiting(mut out: Out, reason: str, next_ms: Option<i64>) {
+    out.key("server")
+    out.obj()
+    out.key("Waiting")
+    out.obj()
+    out.field_text("reason", reason)
+    out.field_opt_int("next_try_ms", next_ms)
+    out.end_obj()
+    out.end_obj()
+    out.field_null("other_version")
+}
+
+/// Writes `server` and `other_version` into an open `Draft` object: a `Draft` answers where
+/// its account's copy stands at the provider, and a draft the store never asked a provider
+/// about (or a snapshot frozen with `live` false) says `"Local"` with `null` exactly as
+/// before. Reads only.
+pub fn dj_server(mut db: sqlite.Db, draft: str, live: bool, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !live {
+        dj_server_unit(mut out, "Local")
+        return
+    }
+    let st = db.prepare("SELECT r.state, r.claim, r.uncertain, r.keep, r.saved_rev, r.saved_ms, r.remote_ms, r.other,
+            r.reason, r.claimed_rev, r.next_ms, d.revision
+        FROM draft_remote r JOIN drafts d ON d.id = r.draft WHERE r.draft = ?1")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, draft)?
+    if !st.step()? {
+        dj_server_unit(mut out, "Local")
+        return
+    }
+    let state: str = st.text(0)?
+    let claim: str = st.text(1)?
+    let uncertain: i64 = st.int(2)?
+    let keep: i64 = st.int(3)?
+    let saved_rev: i64 = st.int(4)?
+    let saved_ms: i64 = if st.is_null(5)? { 0 } else { st.int(5)? }
+    let remote_ms: i64 = st.int(6)?
+    let other: str = st.text(7)?
+    let reason: str = st.text(8)?
+    let claimed_rev: i64 = st.int(9)?
+    let next_ms: Option<i64> = if st.is_null(10)? { .None } else { .Some(st.int(10)?) }
+    let revision: i64 = st.int(11)?
+    if claim == "save" && uncertain == 0 {
+        dj_server_unit(mut out, "Saving")
+    } else if claim == "save" && uncertain == 1 {
+        dj_server_waiting(mut out, "checking", .None)
+    } else if (state == "conflict" || state == "deleted") && keep == 1 {
+        dj_server_unit(mut out, "Pending")
+    } else if state == "conflict" {
+        out.key("server")
+        out.obj()
+        out.key("Conflict")
+        out.obj()
+        out.field_int("remote_at_ms", remote_ms)
+        out.end_obj()
+        out.end_obj()
+        if other.len() > 0 {
+            out.field_text("other_version", other)
+        } else {
+            out.field_null("other_version")
+        }
+    } else if state == "deleted" {
+        dj_server_unit(mut out, "DeletedElsewhere")
+    } else if state == "sent" {
+        dj_server_unit(mut out, "SentElsewhere")
+    } else if state == "off" && revision <= claimed_rev {
+        out.key("server")
+        out.obj()
+        out.key("Off")
+        out.obj()
+        if reason.len() > 0 {
+            out.field_text("why", reason)
+        } else {
+            out.field_text("why", "server")
+        }
+        out.end_obj()
+        out.end_obj()
+        out.field_null("other_version")
+    } else if state != "off" && reason.len() > 0 {
+        // A refusal's word is of the revision that was refused: a draft that has moved past
+        // it is unsaved local work, not a wait.
+        dj_server_waiting(mut out, reason, next_ms)
+    } else if state == "saved" && revision == saved_rev {
+        out.key("server")
+        out.obj()
+        out.key("Saved")
+        out.obj()
+        out.field_int("revision", saved_rev)
+        out.field_int("at_ms", saved_ms)
+        out.end_obj()
+        out.end_obj()
+        out.field_null("other_version")
+    } else {
+        dj_server_unit(mut out, "Local")
+    }
+}
+
+/// `ResolveDraft`: records the person's decision to keep the local draft (`keep` `"Local"`),
+/// pinned to the conflict or missing copy the store knows now. Only the decision is recorded
+/// here: the provider write happens at the person's next flush, and only over that same
+/// version. Invalid: malformed arguments, `keep` other than `"Local"`, or no such draft.
+/// Stale: the draft is not open, there is no known conflict to resolve, or a job for it is
+/// in flight. ReadOnly: local or sample mail, or an account without the right to change its
+/// mail. Offline: a provider account that is switched off.
+pub fn dj_resolve_draft(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let _ = now_ms
+    let id: str = want_text(args, "id")?
+    let keep: str = want_text(args, "keep")?
+    if keep != "Local" { fail invalid() }
+    let account: str = ""
+    {
+        let st = db.prepare("SELECT account, state FROM drafts WHERE id = ?1")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, id)?
+        if !st.step()? { fail invalid() }
+        if st.text(1)? != "open" { fail stale() }
+        account = st.text(0)?
+    }
+    // A native choice names the exact local and remote revisions it showed.
+    // Protocol 1 callers without these fields still choose the current conflict.
+    if opt_int(args, "revision")? is .Some(revision) {
+        let other = want_text(args, "other_version")?
+        if !has_row(mut db, "SELECT 1 FROM drafts d JOIN draft_remote r ON d.id=r.draft AND d.account=r.account
+            WHERE d.id=?1 AND d.revision=?2 AND ((?3='' AND r.state='deleted') OR
+            (?3<>'' AND r.state='conflict' AND r.other=?3))", [.Text(id.clone()), .Int(revision), .Text(other)])? { fail stale() }
+    }
+    let barred: Option<FaultKind> = dj_bar(mut db, account)?
+    if barred is .Some(kind) { fail Fault { kind } }
+    exec(mut db, "UPDATE draft_remote SET keep = 1, reason = '', next_ms = NULL
+        WHERE draft = ?1 AND account = ?2 AND claim = '' AND keep = 0 AND (state = 'deleted' OR (state = 'conflict' AND other <> '' AND server <> ''))",
+        [.Text(id.clone()), .Text(account.clone())])?
+    if db.changes() != 1 {
+        if !has_row(mut db, "SELECT 1 FROM draft_remote WHERE draft = ?1 AND account = ?2 AND claim = '' AND keep = 1 AND (state = 'deleted' OR (state = 'conflict' AND other <> '' AND server <> ''))",
+                [.Text(id), .Text(account)])? { fail stale() }
+    }
+    out.text("Configured")
+}

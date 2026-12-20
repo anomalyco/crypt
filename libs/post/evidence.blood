@@ -1,0 +1,279 @@
+/// Probe: the provider's own view of one conversation, for a session that can ask it.
+///
+/// The store never answers a probe from what it holds. `evidence_plan` names exactly the
+/// provider copies that say what the conversation is; the session's worker asks the provider
+/// about those copies and nothing else; `evidence_answer` turns what the provider said into the
+/// wire's `Probed` only when every one of those copies was confirmed and the plan still holds.
+/// A message the provider has not shown yet, a copy last named before a listing that is still
+/// under way, a copy whose key or place the store cannot vouch for, and evidence that leaves a
+/// copy out are all Stale: never a count made up from the store's own rows.
+///
+/// Nothing here opens a socket, reads a credential or writes a row. Neither function is
+/// reachable through `run`: there a probe has no session (`evidence_unreachable`).
+namespace post
+
+/// Most messages, and most provider copies, one probe covers.
+pub const EVIDENCE_MAX: u64 = 200
+
+/// One provider copy to ask about. `key` is the provider's own key for it (Gmail: the message
+/// ID; IMAP: "<place>:<UIDVALIDITY>:<UID>"). For IMAP, `place` is the key of the mailbox it lies
+/// in, `remote` the name the server knows that mailbox by, `validity` the UIDVALIDITY its UID
+/// belongs to and `uid` that UID. A Gmail copy leaves them empty.
+pub struct EvidenceCopy {
+    cid: i64
+    rid: i64
+    key: str
+    place: str = ""
+    remote: str = ""
+    validity: u32 = 0
+    uid: u32 = 0
+}
+
+/// What a probe of one conversation must ask, read in one snapshot. `address` is the account's
+/// own address and `imap` the server an IMAP account is registered at: the session that asks
+/// must be that account's, at that server. `members` are the conversation's messages, oldest
+/// first; `copies` every provider copy of them, each message at least one. `mark` is the
+/// snapshot's fingerprint: evidence gathered for a plan that no longer holds is refused.
+pub struct EvidencePlan {
+    account: str
+    thread: str
+    kind: RemoteKind
+    address: str
+    imap: Endpoint
+    members: Vec<i64>
+    copies: Vec<EvidenceCopy>
+    mark: str
+}
+
+/// What the provider said, just now, about one copy of a plan. `labels` are the label IDs a
+/// Gmail message carries; an IMAP copy leaves them empty (its mailbox is the plan's).
+pub struct EvidenceSeen {
+    cid: i64
+    unread: bool
+    starred: bool
+    labels: Vec<str> = []
+}
+
+/// The UIDVALIDITY an IMAP copy's key names, when the key is exactly "<place>:<validity>:<uid>"
+/// for the copy's own place and UID, both numbers in plain decimal. None for anything else:
+/// such a copy addresses nothing a server can be asked about.
+priv fn ev_validity(key: str, place: str, uid: u32) -> Option<u32> {
+    let head: str = "${place}:"
+    let tail: str = ":${uid}"
+    if uid == 0 || place.len() == 0 || !key.starts_with(head) || !key.ends_with(tail) { return .None }
+    if key.len() <= head.len() + tail.len() { return .None }
+    let from: u64 = head.len()
+    let to: u64 = key.len() - tail.len()
+    if to - from > 10 || key.byte(from) == '0' { return .None }
+    let validity: u64 = 0
+    for i in from..to {
+        let c: u8 = key.byte(i)
+        if c < '0' || c > '9' { return .None }
+        validity = validity * 10 + (c - '0').to_u64()
+    }
+    if validity > 4294967295 { return .None }
+    .Some(validity.to_u32())
+}
+
+/// Adds one value to the text a plan's fingerprint is made of, with its length: no two
+/// different snapshots write the same text.
+priv fn ev_note(mut text: str, value: str) {
+    text.push("${value.len()}:")
+    text.push(value)
+    text.push(";")
+}
+
+/// The plan, inside the caller's transaction. Invalid: no such account or conversation.
+/// ReadOnly: local or sample mail, which no provider holds. Offline: a provider account that
+/// is switched off. Limit: more than `EVIDENCE_MAX` messages or copies. Stale: a message with
+/// no provider copy, or a copy the store cannot vouch for as the provider's.
+priv fn ev_plan(mut db: sqlite.Db, account: str, thread: str) -> EvidencePlan needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let kind: RemoteKind = remote_gate(mut db, account)?
+    let .Some(registered) = account_remote(mut db, account)? else { fail invalid() }
+    if thread.len() == 0 || !thread_exists(mut db, account, thread)? { fail invalid() }
+    let gmail: bool = kind == RemoteKind.Gmail
+    let text: str = ""
+    ev_note(mut text, account)
+    ev_note(mut text, thread)
+    ev_note(mut text, kind.word())
+    ev_note(mut text, registered.address)
+    ev_note(mut text, "${registered.imap.host}\n${registered.imap.port}\n${registered.imap.user}")
+    let members: Vec<i64> = []
+    {
+        let st = db.prepare("SELECT rid FROM messages WHERE account = ?1 AND thread = ?2 ORDER BY date, rid LIMIT ?3")?
+        defer { let _ = try st.close() }
+        bind(mut st, [.Text(account.clone()), .Text(thread.clone()), .UInt(EVIDENCE_MAX + 1)])?
+        while st.step()? { members.push(st.int(0)?) }
+    }
+    if members.len() == 0 { fail invalid() }
+    if members.len() > EVIDENCE_MAX { fail over_limit("conversationTooLarge") }
+    for rid in members { ev_note(mut text, "${rid}") }
+    let copies: Vec<EvidenceCopy> = []
+    {
+        let st = db.prepare("SELECT c.cid, c.rid, c.account, c.key, c.place, c.uid, c.epoch,
+                p.key IS NOT NULL, coalesce(p.remote, ''),
+                s.place IS NOT NULL, coalesce(s.validity, 0), coalesce(s.epoch, 0), coalesce(s.resetting, 0)
+            FROM messages m JOIN copies c ON c.rid = m.rid
+            LEFT JOIN places p ON p.account = c.account AND p.key = c.place
+            LEFT JOIN streams s ON s.account = c.account AND s.place = c.place
+            WHERE m.account = ?1 AND m.thread = ?2 ORDER BY c.cid LIMIT ?3")?
+        defer { let _ = try st.close() }
+        bind(mut st, [.Text(account.clone()), .Text(thread.clone()), .UInt(EVIDENCE_MAX + 1)])?
+        while st.step()? {
+            if copies.len() == EVIDENCE_MAX { fail over_limit("conversationTooLarge") }
+            let owner: str = st.text(2)?
+            let key: str = st.text(3)?
+            let place: str = st.text(4)?
+            let uid: u64 = st.u64(5)?
+            let epoch: i64 = st.int(6)?
+            let placed: bool = st.int(7)? != 0
+            let remote: str = st.text(8)?
+            let pulled: bool = st.int(9)? != 0
+            let validity: u64 = st.u64(10)?
+            let current: i64 = st.int(11)?
+            let resetting: bool = st.int(12)? != 0
+            // Another account's copy is never this account's evidence.
+            if owner != account { fail stale() }
+            // A listing from nothing is under way, or this copy was last named before one: it
+            // is void until the provider names it again.
+            if pulled && (resetting || epoch != current) { fail stale() }
+            let copy: EvidenceCopy = EvidenceCopy { cid: st.int(0)?, rid: st.int(1)?, key: key.clone() }
+            if gmail {
+                // A Gmail copy belongs to the account's one change log: without it nothing
+                // vouches for the copy.
+                if place.len() != 0 || uid != 0 || !pulled { fail stale() }
+            } else {
+                // An IMAP copy is a UID of one mailbox epoch. The epoch is the one its key
+                // names; a mailbox never pulled has no other, and the server must agree.
+                if !placed || remote.len() == 0 || uid > 4294967295 { fail stale() }
+                let .Some(named) = ev_validity(key, place, uid.to_u32()) else { fail stale() }
+                if pulled && validity != named.to_u64() { fail stale() }
+                copy.place = place.clone()
+                copy.remote = remote.clone()
+                copy.validity = named
+                copy.uid = uid.to_u32()
+            }
+            ev_note(mut text, "${copy.cid}\n${copy.rid}\n${uid}\n${epoch}\n${placed}\n${pulled}\n${validity}\n${current}\n${resetting}")
+            ev_note(mut text, key)
+            ev_note(mut text, place)
+            ev_note(mut text, remote)
+            copies.push(move copy)
+        }
+    }
+    // A message with no provider copy (a sent copy the provider has not shown yet) leaves the
+    // conversation's provider view incomplete.
+    for rid in members {
+        let held: bool = false
+        for copy in copies {
+            if copy.rid == rid { held = true }
+        }
+        if !held { fail stale() }
+    }
+    EvidencePlan {
+        account: account.clone(),
+        thread: thread.clone(),
+        kind,
+        address: registered.address.clone(),
+        imap: Endpoint {
+            host: registered.imap.host.clone(), port: registered.imap.port,
+            security: registered.imap.security, user: registered.imap.user.clone()
+        },
+        members,
+        copies,
+        mark: sha256_hex(text),
+    }
+}
+
+/// The account's registered places, by key: how a provider's mailbox or label is named here.
+priv fn ev_places(mut db: sqlite.Db, account: str) -> Vec<EvidencePlace> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let rows: Vec<EvidencePlace> = []
+    let st = db.prepare("SELECT key, role, coalesce(mailbox, '') FROM places WHERE account = ?1 ORDER BY key")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    while st.step()? {
+        rows.push(EvidencePlace { key: st.text(0)?, role: st.text(1)?, mailbox: st.text(2)? })
+    }
+    rows
+}
+
+/// The answer, inside the caller's transaction: the plan read again must be the one the
+/// evidence was gathered for, and the evidence must name each of its copies exactly once.
+priv fn ev_answer(mut db: sqlite.Db, plan: EvidencePlan, seen: Vec<EvidenceSeen>) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let now: EvidencePlan = ev_plan(mut db, plan.account, plan.thread)?
+    if now.mark != plan.mark || seen.len() != now.copies.len() { fail stale() }
+    let facts: Vec<EvidenceFact> = []
+    for copy in now.copies {
+        let hits: u64 = 0
+        for one in seen {
+            if one.cid != copy.cid { continue }
+            hits += 1
+            // An IMAP copy lies where the plan says, never where the evidence says.
+            if now.kind == RemoteKind.Imap && one.labels.len() != 0 { fail stale() }
+            facts.push(EvidenceFact {
+                rid: copy.rid, place: copy.place.clone(), labels: one.labels.clone(),
+                unread: one.unread, starred: one.starred
+            })
+        }
+        if hits != 1 { fail stale() }
+    }
+    let places: Vec<EvidencePlace> = ev_places(mut db, now.account)?
+    let .Some(view) = evidence_view(now.members, facts, places) else { fail stale() }
+    evidence_text(view)
+}
+
+/// What a probe of the account's conversation `thread` must ask the provider about: read in one
+/// snapshot, nothing written. Invalid: no such account or conversation. ReadOnly: local or
+/// sample mail. Offline: a provider account that is switched off. Limit ("conversationTooLarge"):
+/// more than `EVIDENCE_MAX` messages or copies. Stale: the store cannot say which provider
+/// copies the conversation is (see the file's note); ask again after the next pull.
+pub fn evidence_plan(mut db: sqlite.Db, account: str, thread: str) -> EvidencePlan needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, false)?
+    let plan: EvidencePlan = try {
+        ev_plan(mut db, account, thread)?
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            rollback_quiet(mut db)
+            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+        },
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+    plan
+}
+
+/// The whole result of a probe, `{"ok":{"Probed":{…}}}`, from what the provider said about the
+/// copies of `plan`. `seen` must hold every copy of the plan exactly once, each as the provider
+/// just confirmed it: a copy the provider did not confirm is never passed here, the probe is
+/// Stale instead. Stale too when the conversation, its copies or their streams changed since
+/// the plan was read. Counts are per message, as `restate` makes a message from its copies;
+/// `boxes` names local mailboxes through the account's registered places. Nothing is written.
+pub fn evidence_answer(mut db: sqlite.Db, plan: EvidencePlan, seen: Vec<EvidenceSeen>) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, false)?
+    let answer: str = try {
+        ev_answer(mut db, plan, seen)?
+    } catch {
+        Fault { kind, provider, reason, seconds } => {
+            rollback_quiet(mut db)
+            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+        },
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
+    }
+    tr_commit(mut db)?
+    answer
+}
+
+/// `Probe` as `run` meets it: with no provider session. Its key is checked as a session's
+/// would be (Invalid, ReadOnly, Offline as `evidence_plan` says them); then nothing here can
+/// reach the provider, and the store's own rows are not an answer.
+pub fn evidence_unreachable(mut db: sqlite.Db, args: std.json.Value) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let key: Key = as_key(args)?
+    let _ = remote_gate(mut db, key.account)?
+    if !thread_exists(mut db, key.account, key.id)? { fail invalid() }
+    fail offline()
+}

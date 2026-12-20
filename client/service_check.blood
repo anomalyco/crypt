@@ -1,0 +1,170 @@
+/// RunSendCheck belongs to the authenticated local service. Its connection
+/// drives a single diagnostic, returning the owner to the command loop during
+/// each wait. A pull, a reminder or a restarted service cannot drive it.
+namespace crypt
+
+@derive(Copy, Eq)
+enum TestPhase { Held, Accepted, Syncing, Checking }
+
+struct ServiceCheck {
+    pick: post.DeliveryPick = post.DeliveryPick { id: 0, account: "", due_ms: 0 }
+    peer: str = ""
+    intent: str = ""
+    phase: TestPhase = TestPhase.Held
+    reads: u64 = 0
+    quota: QuotaRun = QuotaRun {}
+}
+
+fn check_login(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str, sending: bool) -> u64
+    needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    let _ = post.remote_gate(mut db, account)?
+    for i in 0..sessions.len() {
+        if sessions[i].account != account { continue }
+        if sending && (!sessions[i].send || !post.transfer_rights(mut db, account)?.queue) {
+            fail post.Fault { kind: .ReadOnly }
+        }
+        register_login(mut db, sessions[i], false)?
+        return i
+    }
+    fail post.refusal("Permission", "signInNeeded")
+}
+
+fn check_network(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, post.Fault } {
+    let path = post.path_state(mut db)?
+    if path.path == "Offline" { fail post.offline() }
+    if path.limited() { fail post.refusal("Unavailable", "limitedNetwork") }
+}
+
+fn check_pause(run: ServiceCheck, phase: str, delay: u64) -> depot.Reply {
+    depot.Reply { result: "", changed: phase == "held" || phase == "accepted",
+        progress: .Some(depot.CheckFrame { op: run.pick.id, state: phase.clone(), delay_ms: delay }) }
+}
+
+fn check_start(mut db: sqlite.Db, sessions: Vec<SignIn>, mut run: ServiceCheck, command: str, intent: str) -> depot.Reply
+    needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    if run.pick.id != 0 || run.quota.account != "" { fail post.Fault { kind: .Full } }
+    let c = post.as_variant(json_value(command))?
+    if c.name != "RunSendCheck" { fail post.invalid() }
+    let .Object { keys, .. } = c.value else { fail post.invalid() }
+    if keys.len() != 3 { fail post.invalid() }
+    let reply = post.want_bool(c.value, "reply")?
+    let sender = post.want_text(c.value, if reply { "to" } else { "from" })?
+    let peer = post.want_text(c.value, if reply { "from" } else { "to" })?
+    check_network(mut db)?
+    let _ = check_login(mut db, sessions, sender, true)?
+    let _ = check_login(mut db, sessions, peer, false)?
+    let now = wall_ms()
+    let pick = post.start_diagnostic(mut db, c.value, now)?
+    run = ServiceCheck { pick: move pick, peer: move peer, intent: intent.clone() }
+    check_pause(run, "held", run.pick.due_ms.to_u64() - now + 1)
+}
+
+/// One page for the specific stream. An IMAP Sent copy needs its own
+/// uniquely mapped folder. Never infer it from a local placeholder or from
+/// a folder whose provider mapping has changed.
+fn check_stream(mut db: sqlite.Db, session: SignIn, sent: bool) -> str
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let login = session.clone()
+    login.page_limit = 1
+    if login.kind == "imap" && sent {
+        let folder = post.find_text(mut db, "SELECT min(remote) FROM places
+            WHERE account=?1 AND role='sent' GROUP BY account HAVING count(*)=1",
+            [.Text(login.account.clone())])?
+        let .Some(name) = folder else { return "" }
+        let account = login.account.clone()
+        let result = read_folder(mut db, [move login], account, name)
+        return if result.starts_with("{\"ok\":") { "" } else { result.clone() }
+    }
+    if login.kind == "imap" { login.folder = "INBOX" }
+    let _ = transfer_mail(mut db, login, true)?
+    ""
+}
+
+fn check_not_proven() -> depot.Reply {
+    depot.Reply { result: post.err_text(post.refusal("Unavailable", "deliveryNotConfirmed")) }
+}
+
+fn check_step_run(mut db: sqlite.Db, sessions: Vec<SignIn>, mut run: ServiceCheck) -> depot.Reply
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let op = run.pick.id
+    let .Some(item) = post.sc_load(mut db, op)? else { fail post.stale() }
+    if item.account != run.pick.account || item.peer != run.peer { fail post.stale() }
+    let now = wall_ms()
+    let due = run.pick.due_ms.to_u64()
+    if now > due + 120_000 || now + 10000 < due { fail post.stale() }
+    check_network(mut db)?
+    let from = check_login(mut db, sessions, run.pick.account, run.phase == TestPhase.Held)?
+    let to = check_login(mut db, sessions, run.peer, false)?
+    if post.sc_mailbox(sessions[to].address) != item.recipient { fail post.stale() }
+    if run.phase == TestPhase.Held {
+        if item.state != "held" { fail post.stale() }
+        if now < due { return check_pause(run, "held", due - now + 1) }
+        // This is the only handoff. Even an uncertain result ends the run.
+        let result = send_picked(mut db, sessions, run.pick)
+        if !result.starts_with("{\"ok\":") { return depot.Reply { result: move result } }
+        let state = word(field(field(json_value(result), "ok"), "Submission"), "state")
+        if state == "rejected" { return depot.Reply { result: "{\"err\":\"ServerRefused\"}" } }
+        if state != "accepted" { return check_not_proven() }
+        run.phase = .Accepted
+        return check_pause(run, "accepted", 1)
+    }
+    if item.state != "accepted" { fail post.stale() }
+    if run.phase == TestPhase.Accepted {
+        run.phase = .Syncing
+        return check_pause(run, "syncing", 1)
+    }
+    if run.phase == TestPhase.Syncing {
+        let error = check_stream(mut db, sessions[from], true)?
+        if error != "" { return depot.Reply { result: move error } }
+        if from != to || sessions[to].kind == "imap" {
+            let _ = check_stream(mut db, sessions[to], false)?
+        }
+        run.phase = .Checking
+        return check_pause(run, "checking", 1)
+    }
+    let result = local_command(mut db, "{\"ConfirmSendCheck\":${op}}")
+    if !result.starts_with("{\"ok\":") { return depot.Reply { result: move result } }
+    let proof = field(field(json_value(result), "ok"), "SendCheck")
+    if wire_flag(proof, "sent") && wire_flag(proof, "inbox") && wire_flag(proof, "threads") {
+        return depot.Reply { result: move result, progress: .Some(depot.CheckFrame { op, state: "confirmed" }) }
+    }
+    let waits: [u64; 5] = [1000, 2000, 4000, 8000, 15000]
+    if run.reads >= 5 { return check_not_proven() }
+    let delay = waits[run.reads]
+    run.reads += 1
+    run.phase = .Syncing
+    check_pause(run, "checking", delay)
+}
+
+fn check_resume(mut db: sqlite.Db, sessions: Vec<SignIn>, mut run: ServiceCheck, mut probe: provider.GmailLink, ask: depot.Ask) -> depot.Reply
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError } {
+    let quota = run.quota.account != ""
+    if (quota && ask.resume != QUOTA_TIMER) || (!quota && (ask.resume != run.pick.id || ask.resume <= 0)) {
+        return depot.Reply { result: post.err_text(post.stale()) }
+    }
+    let reply = if ask.abandon { depot.Reply { result: post.err_text(post.stale()) } } else {
+        try {
+            if quota { quota_step(mut db, sessions, mut run.quota, mut probe)? }
+            else { check_step_run(mut db, sessions, mut run)? }
+        } catch {
+            post.Fault { kind, provider, reason, seconds } => depot.Reply {
+                result: post.err_text(post.Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }) }
+            provider.ProviderError.Authorization => depot.Reply { result: post.err_text(post.refusal("Permission", "signInNeeded")) }
+            provider.ProviderError.Tls => depot.Reply { result: post.err_text(post.refusal("Unavailable", "secureConnectionFailed")) }
+            sqlite.SqliteError { .. } => depot.Reply { result: "{\"err\":\"Storage\"}" }
+            _ => depot.Reply { result: post.err_text(post.offline()) }
+        }
+    }
+    if reply.result != "" {
+        if quota { probe.disconnect() } else { post.finish_diagnostic(mut db, ask.resume)? }
+        if run.intent != "" {
+            post.exec(mut db, "UPDATE service_requests SET answer=?2 WHERE intent=?1 AND answer IS NULL",
+                [.Text(run.intent.clone()), .Text(reply.result.clone())])?
+        }
+        reply.changed = !quota
+        run = ServiceCheck {}
+    }
+    reply
+}

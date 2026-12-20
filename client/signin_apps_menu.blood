@@ -1,0 +1,284 @@
+/// The command menu as this window's sign-in apps (docs/style.md, Command menu): what
+/// `palette_refresh` and `pal_rows` hand over while one of the lane's four menus is up
+/// (signin_apps.blood). The list: one row an app, with whose it is and who signs in with
+/// it now. An app's page: what it is and who uses it, over the row that renames it and,
+/// only while no account signs in with it, the row that asks before it is removed. The
+/// field a new name is typed in, with the one row that renames. And the question, whose
+/// first row cancels, so Return alone never removes. The sheet, its field and its rows are
+/// the command menu's own (palette.blood), the banner the outbox's and the local answers'
+/// (outgoing_menu.blood `om_banner`, local_answers_view.blood `lav_note_h`, `lav_slots`); a
+/// row offers only what Return can do now.
+namespace crypt
+
+/// The most of an app's name a row or the banner's first line shows, in bytes.
+const SIA_NAME_MAX: u64 = 56
+
+/// What the banner says: the app and whose it is on its first line, then what the menu on
+/// screen says of it and that line's tone. Over the list there is only the second line, and
+/// only when the list could not be read.
+struct SiaAbout {
+    head: str = ""
+    tail: str = ""
+    note: str = ""
+    mood: Mood = Mood.Quiet
+}
+
+/// An app's name as a row or the banner's first line shows it: whole, or its start and "…"
+/// where it would not fit a line.
+fn sia_short(name: str) -> str {
+    if name.len() <= SIA_NAME_MAX { return name.clone() }
+    let start = first_words(name, SIA_NAME_MAX)
+    "${start}…"
+}
+
+// The command.
+
+/// The lane's one command among the menu's own (`pal_commands`): offered only in a window
+/// that makes its own sign-ins, and never over a message being written.
+pub fn sia_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if !sia_offered(s) { return }
+    pal_offer(mut table, mut hits, query, "Manage sign-in apps…", "This session", "",
+        "google microsoft oauth client app registration rename remove", Act.SignInApps { act: SignInAppsAct.Open })
+}
+
+/// What the menu's field says while nothing is typed (`pal_head`).
+pub fn sia_hint(s: Shell) -> str {
+    if s.palette.mode == PaletteMode.SignInAppName { return "New name" }
+    if s.palette.mode == PaletteMode.SignInAppSure { return "Remove this app from the list?" }
+    if s.palette.mode == PaletteMode.SignInApp { return "Choose what to do" }
+    "Search sign-in apps"
+}
+
+/// What the sheet is called for a screen reader (`draw_palette`).
+pub fn sia_title(s: Shell) -> str {
+    if s.palette.mode == PaletteMode.SignInApps { "Sign-in apps" } else { sia_hint(s) }
+}
+
+// The rows.
+
+/// Rebuilds `s.palette.items` for the lane's four menus (`palette_refresh`): the only
+/// writer of the rows there. The cursor stays where the caller put it and is only kept on a
+/// row: in the question that is the row that cancels, until the person moves it.
+pub fn sia_refresh(mut s: Shell) {
+    let query = std.text.trim(s.palette.query.value)
+    let rows: Vec<PaletteItem> = []
+    if s.palette.mode == PaletteMode.SignInApps {
+        sia_list_rows(s, query, mut rows)
+    } else if s.palette.mode == PaletteMode.SignInApp {
+        sia_page_rows(s, query, mut rows)
+    } else if s.palette.mode == PaletteMode.SignInAppName {
+        sia_name_rows(s, query, mut rows)
+    } else if s.palette.mode == PaletteMode.SignInAppSure {
+        sia_sure_rows(s, mut rows)
+    }
+    s.palette.items = move rows
+    pal_clamp(mut s.palette)
+}
+
+/// A table's rows as a menu lists them: all of them in their order while nothing is typed,
+/// else the ones what is typed finds, best first.
+fn sia_found(query: str, table: Vec<PaletteItem>, mut hits: Vec<PalHit>, mut rows: Vec<PaletteItem>) {
+    if query.len() == 0 {
+        for item in table { rows.push(item.clone()) }
+        return
+    }
+    pal_rank(mut hits)
+    for h in hits { rows.push(table[h.at].clone()) }
+}
+
+/// The list: one row an app, in the worker's order, with whose it is and who signs in with
+/// it now; found by its name, its provider, an account's name or whether it is used. While
+/// the list is being read there is no row, and one that could not be read offers only to
+/// read it again.
+fn sia_list_rows(s: Shell, query: str, mut rows: Vec<PaletteItem>) {
+    if s.signin_apps.load == SignInAppsLoad.Failed {
+        rows.push(PaletteItem { title: "Try again", keys: "↩", act: Act.SignInApps { act: SignInAppsAct.Open } })
+        return
+    }
+    if s.signin_apps.load != SignInAppsLoad.Here { return }
+    let table: Vec<PaletteItem> = []
+    let hits: Vec<PalHit> = []
+    for app in s.signin_apps.apps {
+        let title = sia_short(app.name)
+        // A name cut for its row is still found by the words that were cut.
+        let also = if app.name.len() > SIA_NAME_MAX { "${app.name} ${sia_also(app)}" } else { sia_also(app) }
+        pal_offer(mut table, mut hits, query, title, sia_facts(app), "", also,
+            Act.SignInApps { act: SignInAppsAct.Pick { id: app.id.clone() } })
+    }
+    sia_found(query, table, mut hits, mut rows)
+}
+
+/// An app's page: the row that opens its name's field, and, only while the list shows no
+/// account signing in with it, the row that asks before it is removed.
+fn sia_page_rows(s: Shell, query: str, mut rows: Vec<PaletteItem>) {
+    let .Some(i) = sia_chosen(s) else { return }
+    let table: Vec<PaletteItem> = []
+    let hits: Vec<PalHit> = []
+    pal_offer(mut table, mut hits, query, "Rename…", "", "", "name call title",
+        Act.SignInApps { act: SignInAppsAct.Name { id: s.signin_apps.apps[i].id.clone() } })
+    if s.signin_apps.apps[i].accounts.len() == 0 {
+        pal_offer(mut table, mut hits, query, "Remove from this list…", "", "", "delete forget take off",
+            Act.SignInApps { act: SignInAppsAct.Ask { id: s.signin_apps.apps[i].id.clone() } })
+    }
+    sia_found(query, table, mut hits, mut rows)
+}
+
+/// The name's one row: Return renames the app to what is typed, when that can be its name
+/// (signin_apps_words.blood `sia_name_problem`). Otherwise there is no row, and the quiet
+/// line says why.
+fn sia_name_rows(s: Shell, query: str, mut rows: Vec<PaletteItem>) {
+    let .Some(i) = sia_chosen(s) else { return }
+    if sia_name_problem(s.signin_apps.apps, s.signin_apps.apps[i].id, query) != "" { return }
+    let shown = sia_short(query)
+    rows.push(PaletteItem {
+        title: "Rename to “${shown}”", keys: "↩"
+        act: Act.SignInApps { act: SignInAppsAct.Rename { id: s.signin_apps.apps[i].id.clone(), name: query.clone() } }
+    })
+}
+
+/// The question's rows. Cancel is first and always there, so Return alone never removes.
+/// Remove is offered only for the app the question was asked of, on the reading of the list
+/// it was asked on, while that list shows no account signing in with it; it names the app
+/// and carries that reading's number. What is typed changes nothing here: only the keys
+/// move the cursor off the first row.
+fn sia_sure_rows(s: Shell, mut rows: Vec<PaletteItem>) {
+    let .Some(i) = sia_chosen(s) else { return }
+    rows.push(PaletteItem { title: "Cancel", act: Act.PaletteClose })
+    if s.signin_apps.apps[i].accounts.len() > 0 { return }
+    if s.signin_apps.asked == 0 || s.signin_apps.asked != s.signin_apps.round { return }
+    let shown = sia_short(s.signin_apps.apps[i].name)
+    rows.push(PaletteItem {
+        title: "Remove “${shown}” from this list"
+        act: Act.SignInApps { act: SignInAppsAct.Remove { id: s.signin_apps.apps[i].id.clone(), round: s.signin_apps.asked } }
+    })
+}
+
+// The drawing.
+
+/// The rows' block of the sheet in the lane's menus (`pal_rows`): the banner where the menu
+/// has something to say over its rows, then the menu's own column of rows (`pal_row`), with
+/// the same pads and the window that follows the cursor, or one quiet line. `room` is how
+/// many row slots fit; the rows get what the banner leaves, one at least.
+pub fn sia_rows(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) {
+    let taken = sia_banner(s, k, room, mut v)
+    let fit: u64 = if room > taken { room - taken } else { 1 }
+    let n = s.palette.items.len()
+    let list = v.col("rows", .Fill, .Hug, 0.0)
+    v.pad(insets(ROW_INSET, ROW_INSET, ROW_INSET, 6.0))
+    if n == 0 {
+        let cell = v.col("none", .Fill, .Fixed(PALETTE_ROW_H), 0.0)
+        v.pad(insets(PAL_WORDS_X, 13.5, PAL_WORDS_X, 0.0))
+        line(mut v, "why", sia_quiet(s), .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.muted)
+        v.end(move cell)
+    } else {
+        let cursor = std.num.min<u64>(s.palette.cursor, n - 1)
+        let first = std.num.min<u64>(s.palette.first, cursor)
+        if cursor >= first + fit { first = cursor + 1 - fit }
+        let end = std.num.min<u64>(n, first + fit)
+        for i in first..end { pal_row(s, k, s.palette.items[i], i, i == cursor, mut v) }
+    }
+    v.end(move list)
+}
+
+/// What the banner says for the menu on screen. Over the list: nothing, or why it could not
+/// be read. Else the app the menu is about and whose it is, and under them who signs in
+/// with it (its page), what a name is (the name's field), or what removing does and does
+/// not do (the question).
+fn sia_about(s: Shell) -> SiaAbout {
+    if s.palette.mode == PaletteMode.SignInApps {
+        if s.signin_apps.load != SignInAppsLoad.Failed { return SiaAbout {} }
+        return SiaAbout { note: s.signin_apps.fault.clone(), mood: Mood.Warn }
+    }
+    let .Some(i) = sia_chosen(s) else { return SiaAbout {} }
+    let a = SiaAbout { head: sia_short(s.signin_apps.apps[i].name), tail: sia_whose(s.signin_apps.apps[i]) }
+    if s.palette.mode == PaletteMode.SignInAppName {
+        a.note = sia_name_note(s.signin_apps.apps[i])
+    } else if s.palette.mode == PaletteMode.SignInAppSure {
+        a.note = sia_question(s.signin_apps.apps[i])
+    } else {
+        a.note = sia_use_words(s.signin_apps.apps[i])
+    }
+    a
+}
+
+/// The banner as a screen reader says it, once.
+fn sia_about_said(a: SiaAbout) -> str {
+    let said = std.text.with_capacity(128)
+    said.push(a.head)
+    if a.tail.len() > 0 {
+        if said.len() > 0 { said.push(", ") }
+        said.push(a.tail)
+    }
+    if a.note.len() > 0 {
+        if said.len() > 0 { said.push(". ") }
+        said.push(a.note)
+    }
+    said
+}
+
+/// The banner over an app's page, its name's field and its question, and over a list that
+/// could not be read: which app the menu is about and whose it is, then what the menu says
+/// of it, on the rows' text edge with a hairline under it. It is no row: nothing in it is
+/// pressed, and a screen reader hears it once, as one sentence. Its second line wraps
+/// rather than cut what removing does, and gives up lines only where a short window would
+/// leave the rows no slot. Returns the row slots it takes: none over the list as a rule.
+fn sia_banner(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) -> u64 {
+    let a = sia_about(s)
+    if a.head.len() == 0 && a.note.len() == 0 { return 0 }
+    let room_w = om_room(s)
+    let most: u64 = if room > 1 { room - 1 } else { 1 }
+    let head_h: f32 = if a.head.len() > 0 { LH_ROW } else { 0.0 }
+    let lines = om_note_lines(a.note, room_w)
+    let note_h = lav_note_h(lines)
+    let tall = std.num.max<f32>(PALETTE_ROW_H, head_h + note_h + 2.0 * OM_ABOUT_PAD)
+    while lines > 1 && lav_slots(tall) > most {
+        lines -= 1
+        note_h = lav_note_h(lines)
+        tall = std.num.max<f32>(PALETTE_ROW_H, head_h + note_h + 2.0 * OM_ABOUT_PAD)
+    }
+    let box = v.col("about", .Fill, .Fixed(tall), 0.0)
+    v.pad(insets(ROW_INSET + PAL_WORDS_X, (tall - head_h - note_h) / 2.0, ROW_INSET + 12.0, 0.0))
+    v.describe(0, sia_about_said(a))
+    let words = v.col("words", .Fill, .Fill, 0.0)
+    v.decorative()
+    if a.head.len() > 0 {
+        // In a narrow window the app's name keeps the line to itself, cut where it ends.
+        let head_w = om_wide(a.head, PT_CONTROL)
+        let whole = head_w <= room_w
+        let wide: ui.slab.Len = if whole { .Hug } else { .Fill }
+        let tail = if whole { om_part(a.tail, PT_CONTROL, room_w - head_w - 10.0) } else { "" }
+        let first = v.aligned("first", .Fill, .Hug, 10.0, .Baseline)
+        line(mut v, "head", a.head, wide, LH_ROW, font(PT_CONTROL, ui.FACE_MEDIUM), k.text)
+        if tail.len() > 0 { line(mut v, "tail", tail, .Fill, LH_ROW, font(PT_CONTROL, ui.FACE_REGULAR), k.faint) }
+        v.end(move first)
+    }
+    if lines > 0 {
+        line(mut v, "note", a.note, .Fill, note_h, font(PT_META, ui.FACE_REGULAR), om_ink(k, a.mood, k.muted))
+    }
+    v.end(move words)
+    v.end(move box)
+    rule(mut v, "edge", k.hair)
+    lav_slots(tall)
+}
+
+/// The one quiet line in the rows' place, when a menu has no row: nothing while the list
+/// has only just been asked for, that it is being read, that it is empty or that nothing in
+/// it matches; why the app chosen can't be acted on anymore; or why what is typed can't be
+/// its name.
+fn sia_quiet(s: Shell) -> str {
+    if s.palette.mode == PaletteMode.SignInApps {
+        if s.signin_apps.load == SignInAppsLoad.Asked {
+            if s.clock.now_ms >= s.signin_apps.asked_ms + SIA_PAUSE_MS { return SIA_READING }
+            return ""
+        }
+        if s.signin_apps.load != SignInAppsLoad.Here { return "" }
+        if s.signin_apps.apps.len() == 0 { return SIA_NONE }
+        return SIA_NO_MATCH
+    }
+    let .Some(i) = sia_chosen(s) else { return SIA_GONE }
+    if s.palette.mode == PaletteMode.SignInAppName {
+        return sia_name_problem(s.signin_apps.apps, s.signin_apps.apps[i].id, s.palette.query.value)
+    }
+    if s.palette.mode == PaletteMode.SignInApp { return SIA_NO_ACTION }
+    ""
+}

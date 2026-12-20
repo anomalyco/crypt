@@ -1,0 +1,89 @@
+namespace crypt
+
+/// A list request is a regular held message. Keep the exact offer on the
+/// confirmation card, and send only the message's identity to the owner.
+@derive(Clone)
+pub struct ListOffer {
+    to: str = ""
+    subject: str = ""
+    body: str = ""
+    done: bool = false
+}
+
+@derive(Clone)
+pub struct ListRequest {
+    key: Key
+    message: str
+    offer: ListOffer
+}
+
+fn list_offer(header: std.json.Value) -> ListOffer {
+    let data = field(header, "unsubscribe")
+    let mail = wire_at(field(data, "mailto"), 0)
+    let to = word(mail, "to")
+    if to == "" || to.len() > 320 || !letter.mailbox_valid(to) { return ListOffer {} }
+    let subject = word(mail, "subject")
+    let body = word(mail, "body")
+    if subject.len() > 255 || body.len() > 2048 { return ListOffer {} }
+    ListOffer { to, subject, body, done: wire_num(data, "done_ms") != 0 }
+}
+
+fn list_target(s: Shell, m: Message) -> Option<ListRequest> {
+    if m.from_me || !m.open || m.list_offer.to == "" || m.list_offer.done || s.draft.open ||
+            !s.reader.open || !s.may_send(s.reader.key.account) { return .None }
+    .Some(ListRequest { key: s.reader.key.clone(), message: m.id.clone(), offer: m.list_offer.clone() })
+}
+
+fn list_current(s: Shell, item: ListRequest) -> bool {
+    if !s.reader.key.same(item.key) { return false }
+    for m in s.reader.messages {
+        if m.id == item.message && list_target(s, m) is .Some(now) {
+            return now.offer.to == item.offer.to && now.offer.subject == item.offer.subject && now.offer.body == item.offer.body
+        }
+    }
+    false
+}
+
+fn list_review(mut s: Shell, item: ListRequest) {
+    if !list_current(s, item) { return }
+    s.link = LinkCard { open: true, kind: .Mail, host: item.offer.to.clone(),
+        href: "mailto:${item.offer.to}", leave: .Some(item.clone()) }
+}
+
+fn list_confirm(mut s: Shell, item: ListRequest) {
+    s.link = LinkCard {}
+    if !list_current(s, item) {
+        s.say("That list changed. Open the message again.", .Warn, "", .Nothing, 4000)
+        return
+    }
+    request(mut s, .LeaveList { key: item.key.clone(), message: item.message.clone() })
+}
+
+fn list_plan(item: ListRequest, room: f32, inner: f32) -> LnkPlan {
+    let offer = item.offer
+    let host = middle_fit(offer.to, lnk_wide(offer.to, PT_PALETTE, true), room)
+    let lines: Vec<str> = []
+    if host != offer.to { lines = lnk_lines(offer.to, false, PT_META, room, 32) }
+    if offer.subject != "" {
+        for line in lnk_lines("Subject: ${offer.subject}", false, PT_META, room, 32) { lines.push(line.clone()) }
+    }
+    if offer.body != "" {
+        let text = post.clean_line(offer.body, 2048)
+        for line in lnk_lines(text, false, PT_META, room, 128) { lines.push(line.clone()) }
+    }
+    let height = lnk_height(lines.len(), false, [], inner)
+    LnkPlan { host, lines, height }
+}
+
+fn list_held(mut s: Shell, data: std.json.Value) -> bool {
+    let op = wire_signed(data, "id")
+    if op <= 0 || !wire_flag(data, "unsubscribe") { return false }
+    s.net.held_send = op
+    s.net.leaving = op
+    s.net.held_ticket = s.next_ticket
+    s.next_ticket += 1
+    let due = wire_num(data, "due_ms")
+    let hold = if due > s.clock.now_ms { due - s.clock.now_ms } else { 0u64 }
+    s.say("Unsubscribe request queued", .Quiet, "Undo", .UndoSend, std.num.min<u64>(10000, hold))
+    true
+}

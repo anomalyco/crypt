@@ -1,0 +1,641 @@
+/// The screener and Cleanup's senders, in the command menu: the Rust app's mail/screen.rs
+/// and mail/clean.rs on the service's ScreenedSenders, SenderGroups, SenderChoice and Screener.
+/// The screener holds a first-time sender's mail out of the inbox until the person says yes or
+/// no; Cleanup lists who sends the most. Three commands open the menu on a list read from the
+/// service that moment; a sender's own page shows who they are before anything is said about
+/// them; each answer is one sender's, in the account the service listed them in, pressed by
+/// the person.
+///
+/// Nothing here acts by itself. No answer is asked for a sender the service's last list does
+/// not hold or for an account the directory lacks, an answer on its way is not asked twice,
+/// and the screener is turned on or off only from its own page, which says which accounts
+/// that covers. What the service refuses is put back as it was and said.
+///
+/// screening_menu.blood makes the menu's rows and words, screening_wire.blood writes and
+/// reads the wire, screening_rows.blood keeps the lists in step with the answers made here,
+/// and cleanup.blood marks a Cleanup sender's mail done, after a question of its own.
+namespace crypt
+
+/// Senders a list keeps at most (the service answers 200 groups at most), and the answers
+/// made in one run that are kept to be changed or taken back.
+pub const SCREEN_SENDERS_MAX: u64 = 200
+pub const SCREEN_MARKS_MAX: u64 = 64
+
+/// A page of the screening menu: the senders the screener holds, Cleanup's senders, one
+/// sender's own page, the screener's switch, and the question before a Cleanup sender's
+/// mail is marked done (cleanup.blood).
+@derive(Copy, Eq)
+pub enum ScreenPage { Held, Groups, Sender, Switch, Sure }
+
+/// What the person says about a sender: the wire's `SenderChoiceKind`s this menu offers
+/// (yes and no are the screener's, keep is Cleanup's), and `Forget`, which takes a choice
+/// back (`choice: null`).
+@derive(Copy, Eq)
+pub enum ScreenChoice { Yes, No, Keep, Forget }
+
+/// One sender as the service lists it (the wire's `SenderGroup`), the screener's and Cleanup's.
+@derive(Clone)
+pub struct ScreenSender {
+    account: str = ""
+    /// Their address as the service keys it: no space around it, ASCII letters lowered.
+    sender: str = ""
+    /// The name on their newest message; their address when it has none.
+    name: str = ""
+    /// Their conversations: the ones the screener holds, or the ones in the inbox.
+    count: u64 = 0
+    /// How many of those have something unread.
+    unread: u64 = 0
+    latest_ms: i64 = 0
+    /// The newest conversation's subject.
+    subject: str = ""
+}
+
+/// An answer about a sender made in this run, on the list `page` (`Held` or `Groups`).
+@derive(Clone)
+pub struct ScreenMark {
+    who: ScreenSender = ScreenSender {}
+    choice: ScreenChoice = ScreenChoice.Yes
+    page: ScreenPage = ScreenPage.Held
+    /// The service kept it (`Configured`). Until then its request is on its way.
+    settled: bool = false
+    /// The answer the service last kept, while a change to it is on its way: what a refusal
+    /// puts back. `Forget` for a sender answered for the first time.
+    prior: ScreenChoice = ScreenChoice.Forget
+}
+
+/// The screener as the service says it (`Screened`).
+@derive(Clone)
+pub struct ScreenState {
+    on: bool = false
+    /// The service keeps the switch by account: it listed `accounts`, the ones it is on for.
+    by_account: bool = false
+    on_for: Vec<str> = []
+    senders: Vec<ScreenSender> = []
+}
+
+/// One request of the screening menu, and what its answer means.
+@derive(Clone)
+pub enum ScreenAsk {
+    /// ScreenedSenders, for the menu opened `gen`.
+    Held { gen: u64 }
+    /// SenderGroups, for the menu opened `gen`.
+    Groups { gen: u64 }
+    /// SenderChoice.
+    Choose { account: str, sender: str, choice: ScreenChoice }
+    /// Screener. `account` is "" for the service's one switch.
+    Switch { on: bool, account: str }
+}
+
+/// One step of the screening menu. A step names its sender by account and address, never by
+/// a row's number: the list can be read again between a row's drawing and its press.
+@derive(Clone)
+pub enum ScreenStep {
+    /// Open the menu on a list, read anew: the screener's senders, Cleanup's, or the switch.
+    Open { page: ScreenPage }
+    /// Another page of the menu that is open, with what it already holds.
+    Go { page: ScreenPage }
+    /// One sender's own page.
+    Pick { account: str, sender: str }
+    /// An answer about the sender whose page is open.
+    Choose { account: str, sender: str, choice: ScreenChoice }
+    /// The screener on or off. `account` is "" for the service's one switch.
+    Turn { on: bool, account: str }
+    /// A sender's mail, as a search.
+    Show { sender: str }
+    /// Ask before the mail of the Cleanup sender whose page is open is marked done.
+    Ask { account: str, sender: str, unsubscribe: bool = false }
+    /// That question's answer: mark done what it read out, `count` conversations at the
+    /// mailbox revision `rev`, and nothing else (cleanup.blood).
+    Done { account: str, sender: str, count: u64, rev: u64, unsubscribe: bool = false }
+}
+
+/// The screening menu's state. `held` and `groups` are the service's own lists as it last
+/// answered them; nothing is asked of the service for a sender they don't hold.
+pub struct Screening {
+    /// The page on screen, and the list it reads: `Held` (the switch's too) or `Groups`.
+    page: ScreenPage = ScreenPage.Held
+    list: ScreenPage = ScreenPage.Held
+    /// Counts opens: an answer for a menu since put away or opened again is dropped.
+    gen: u64 = 0
+    /// The list is asked for and not answered; `again`: it changed since, ask once more.
+    asking: bool = false
+    again: bool = false
+    /// The service answered the list since the menu opened; `fault` is why it could not.
+    loaded: bool = false
+    fault: str = ""
+    /// The screener as the service last said it (`ScreenState`).
+    on: bool = false
+    by_account: bool = false
+    on_for: Vec<str> = []
+    /// A change of the switch is on its way.
+    turning: bool = false
+    held: Vec<ScreenSender> = []
+    groups: Vec<ScreenSender> = []
+    /// The sender whose page is open, and the list's row it was opened from.
+    target: ScreenSender = ScreenSender {}
+    at: u64 = 0
+    /// The answers made in this run, oldest first, so one can be changed or taken back.
+    marks: Vec<ScreenMark> = []
+    /// Cleanup's Mark done: its senders' conversations and the question on screen (cleanup.blood).
+    clean: Cleanup = Cleanup {}
+}
+
+/// How the sender whose page is open stands now: their account is gone from the directory,
+/// they wait in the list, an answer about them was kept here, one is on its way, or the list
+/// no longer has them.
+@derive(Copy, Eq)
+pub enum ScreenStanding { Away, Waiting, Answered, Busy, Gone }
+
+pub const SCREEN_NO_ACCOUNT: str = "That account isn't here anymore."
+/// The notice is one line and what doesn't fit it is cut: a sentence longer than this many
+/// bytes is said a shorter way.
+const SCREEN_NOTICE_FIT: u64 = 48
+
+/// The screening menu is up. Its lists are read only then, and only then are their answers kept.
+fn screening_live(s: Shell) -> bool { s.palette.open && s.palette.mode == PaletteMode.Screening }
+
+/// Whether `id` is an account the directory has now.
+fn screening_has(s: Shell, id: str) -> bool {
+    for a in s.dir.accounts {
+        if a.id == id { return true }
+    }
+    false
+}
+
+/// An account by its name, or by its address when it has none.
+pub fn screening_label(s: Shell, id: str) -> str {
+    for a in s.dir.accounts {
+        if a.id == id { return if a.name == "" { a.address.clone() } else { a.name.clone() } }
+    }
+    ""
+}
+
+/// The senders of the list this menu reads that nobody answered here.
+pub fn screening_rows(s: Shell) -> Vec<ScreenSender> {
+    if s.screening.list == ScreenPage.Groups {
+        return screening_waiting(s.screening.groups, s.screening.marks, ScreenPage.Groups, s.dir.accounts)
+    }
+    screening_waiting(s.screening.held, s.screening.marks, ScreenPage.Held, s.dir.accounts)
+}
+
+/// Where a sender stands in the list this menu reads, as the service last answered it.
+fn screening_listed(s: Shell, account: str, sender: str) -> Option<u64> {
+    if s.screening.list == ScreenPage.Groups { return screening_find(s.screening.groups, account, sender) }
+    screening_find(s.screening.held, account, sender)
+}
+
+pub fn screening_standing(s: Shell, account: str, sender: str) -> ScreenStanding {
+    if !screening_has(s, account) { return ScreenStanding.Away }
+    if screening_mark(s.screening.marks, s.screening.list, account, sender) is .Some(i) {
+        if s.screening.marks[i].settled { return ScreenStanding.Answered }
+        return ScreenStanding.Busy
+    }
+    if screening_listed(s, account, sender) is .Some(_) { return ScreenStanding.Waiting }
+    ScreenStanding.Gone
+}
+
+/// The list's read is the request on its way, not one still waiting its turn.
+fn screening_reading(s: Shell) -> bool {
+    let .Some(r) = s.net.flying else { return false }
+    if r.kind is .Screening { ask } { return ask is .Held { .. } || ask is .Groups { .. } }
+    false
+}
+
+/// Asks for the list this menu reads. One read waits at most. A change while it is on its way
+/// asks once more when it answers; one still waiting its turn will read the change itself.
+fn screening_read(mut s: Shell) {
+    if s.screening.asking {
+        if screening_reading(s) { s.screening.again = true }
+        return
+    }
+    s.screening.asking = true
+    let gen = s.screening.gen
+    if s.screening.list == ScreenPage.Groups {
+        // The directory first: Cleanup's list is then no older than the mailbox revision on
+        // hand when it answers (cleanup.blood).
+        cleanup_before(mut s)
+        request(mut s, .Screening { ask: .Groups { gen } })
+    } else { request(mut s, .Screening { ask: .Held { gen } }) }
+}
+
+/// The menu on a list, read anew: what an earlier menu held is not shown again.
+fn screening_open(mut s: Shell, page: ScreenPage) {
+    if page == ScreenPage.Sender || page == ScreenPage.Sure { return }
+    s.screening.page = page
+    s.screening.list = if page == ScreenPage.Groups { ScreenPage.Groups } else { ScreenPage.Held }
+    s.screening.gen += 1
+    s.screening.asking = false
+    s.screening.again = false
+    s.screening.loaded = false
+    s.screening.fault = ""
+    s.screening.held.clear()
+    s.screening.groups.clear()
+    s.screening.target = ScreenSender {}
+    s.screening.clean = Cleanup {}
+    red_palette(mut s, .Screening)
+    screening_read(mut s)
+}
+
+/// The menu on `page`, its cursor on the `at`-th row (the last one when there are fewer).
+fn screening_page(mut s: Shell, page: ScreenPage, at: u64) {
+    s.screening.page = page
+    red_palette(mut s, .Screening)
+    s.palette.cursor = at
+    palette_refresh(mut s)
+}
+
+/// Where a sender's row stands on the list's page, as screening_menu.blood lists it: who
+/// waits first, then who was answered here.
+fn screening_row(s: Shell, account: str, sender: str) -> Option<u64> {
+    let waiting = screening_rows(s)
+    if screening_find(waiting, account, sender) is .Some(i) { return .Some(i) }
+    let answered = screening_answered(s.screening.marks, s.screening.list, s.dir.accounts)
+    for i in 0..answered.len() {
+        if answered[i].who.account == account && answered[i].who.sender == sender { return .Some(waiting.len() + i) }
+    }
+    .None
+}
+
+/// Another page of the open menu. The screener's senders and its switch share one list;
+/// Cleanup's senders are their own. Back from a sender's page the cursor is on their row.
+fn screening_go(mut s: Shell, page: ScreenPage) {
+    if !s.screening.loaded { return }
+    let fits = if s.screening.list == ScreenPage.Groups { page == ScreenPage.Groups }
+        else { page == ScreenPage.Held || page == ScreenPage.Switch }
+    if !fits { return }
+    let at: u64 = 0
+    if s.screening.page == ScreenPage.Sender && page == s.screening.list {
+        at = screening_row(s, s.screening.target.account, s.screening.target.sender) ?? s.screening.at
+    }
+    screening_page(mut s, page, at)
+}
+
+/// What a row named is no longer so. Nothing is asked of the service for it: the menu comes
+/// back on `page` and its list is read again.
+fn screening_stale(mut s: Shell, page: ScreenPage, words: str) {
+    s.say(words, .Quiet, "", .Nothing, 4000)
+    screening_page(mut s, page, 0)
+    screening_read(mut s)
+}
+
+pub fn screening_gone_words(list: ScreenPage) -> str {
+    if list == ScreenPage.Groups { "That sender isn't listed anymore." } else { "That sender isn't waiting anymore." }
+}
+
+fn screening_pick(mut s: Shell, account: str, sender: str) {
+    if !s.screening.loaded { return }
+    let list = s.screening.list
+    let who = ScreenSender {}
+    let found = false
+    if screening_has(s, account) {
+        if screening_mark(s.screening.marks, list, account, sender) is .Some(i) {
+            who = s.screening.marks[i].who.clone()
+            found = true
+        } else if screening_listed(s, account, sender) is .Some(i) {
+            who = if list == ScreenPage.Groups { s.screening.groups[i].clone() } else { s.screening.held[i].clone() }
+            found = true
+        }
+    }
+    if !found {
+        screening_stale(mut s, list, screening_gone_words(list))
+        return
+    }
+    s.screening.at = screening_row(s, account, sender) ?? 0
+    s.screening.target = move who
+    screening_page(mut s, ScreenPage.Sender, 0)
+}
+
+/// What the notice says of an answer just made: with the sender's name where the sentence
+/// still fits the notice's one line.
+fn screening_said(choice: ScreenChoice, name: str, list: ScreenPage) -> str {
+    let named = match choice {
+        .Yes => "${name}'s mail comes to your inbox now."
+        .No => "${name}'s mail won't reach your inbox."
+        .Keep => "${name} won't be listed here again."
+        .Forget => if list == ScreenPage.Groups { "Listed again." } else { "Crypt will ask about ${name} again." }
+    }
+    if named.len() <= SCREEN_NOTICE_FIT { return named }
+    match choice {
+        .Yes => "Their mail comes to your inbox now."
+        .No => "Their mail won't reach your inbox."
+        .Keep => "They won't be listed here again."
+        .Forget => "Crypt will ask about them again."
+    }
+}
+
+/// An answer about the sender whose page is open, as the service last listed them. It is shown
+/// at once and asked of the service after; a refusal puts it back (`screening_failed`).
+fn screening_choose(mut s: Shell, account: str, sender: str, choice: ScreenChoice) {
+    if !s.screening.loaded { return }
+    let list = s.screening.list
+    let who = s.screening.target.clone()
+    if who.account != account || who.sender != sender { return }
+    let standing = screening_standing(s, account, sender)
+    if standing == ScreenStanding.Away {
+        screening_stale(mut s, list, SCREEN_NO_ACCOUNT)
+        return
+    }
+    if standing == ScreenStanding.Gone {
+        screening_stale(mut s, list, screening_gone_words(list))
+        return
+    }
+    if standing == ScreenStanding.Busy { return }
+    if standing == ScreenStanding.Waiting {
+        // Yes and no are the screener's and keep is Cleanup's; nothing never said is taken back.
+        let fits = if list == ScreenPage.Groups { choice == ScreenChoice.Keep }
+            else { choice == ScreenChoice.Yes || choice == ScreenChoice.No }
+        if !fits { return }
+        screening_note(mut s.screening.marks, ScreenMark { who: who.clone(), choice, page: list })
+    } else {
+        let .Some(i) = screening_mark(s.screening.marks, list, account, sender) else { return }
+        let kept = s.screening.marks[i].choice
+        let fits = choice != kept && (choice == ScreenChoice.Forget
+            || (list == ScreenPage.Held && (choice == ScreenChoice.Yes || choice == ScreenChoice.No)))
+        if !fits { return }
+        s.screening.marks[i].prior = kept
+        s.screening.marks[i].choice = choice
+        s.screening.marks[i].settled = false
+    }
+    request(mut s, .Screening { ask: .Choose { account: account.clone(), sender: sender.clone(), choice } })
+    s.say(screening_said(choice, who.name, list), .Quiet, "", .Nothing, 4000)
+    // On to the next sender while anyone waits, the cursor on the row that took this one's
+    // place; the last answer puts the menu away.
+    let waiting = screening_rows(s).len()
+    if waiting > 0 {
+        let at = if standing == ScreenStanding.Waiting { std.num.min<u64>(s.screening.at, waiting - 1) } else { s.screening.at }
+        screening_page(mut s, list, at)
+    } else if screening_live(s) { red_palette_close(mut s) }
+}
+
+fn screening_already(on: bool) -> str {
+    if on { "The screener is already on." } else { "The screener is already off." }
+}
+
+/// The screener on or off, as the open menu's own row said it. A service with one switch for
+/// every account is never asked for one of them.
+fn screening_turn(mut s: Shell, on: bool, account: str) {
+    if !s.screening.loaded || s.screening.list != ScreenPage.Held || s.screening.turning { return }
+    if s.screening.by_account {
+        if account == "" { return }
+        if !screening_has(s, account) {
+            screening_stale(mut s, ScreenPage.Switch, SCREEN_NO_ACCOUNT)
+            return
+        }
+        if s.screening.on_for.contains(account) == on {
+            screening_stale(mut s, ScreenPage.Switch, screening_already(on))
+            return
+        }
+    } else {
+        if account != "" { return }
+        if s.screening.on == on {
+            screening_stale(mut s, ScreenPage.Switch, screening_already(on))
+            return
+        }
+    }
+    s.screening.turning = true
+    request(mut s, .Screening { ask: .Switch { on, account: account.clone() } })
+}
+
+/// A sender's mail as a search: what there is to read before answering for them.
+fn screening_show(mut s: Shell, sender: str) {
+    if !screening_sender_ok(sender) { return }
+    s.search.query.set("from:${sender}")
+    red_search(mut s)
+}
+
+/// Every step of the menu. None acts through the composer.
+pub fn screening_reduce(mut s: Shell, step: ScreenStep) {
+    if s.draft.open { return }
+    match step {
+        .Open { page } => screening_open(mut s, page)
+        .Go { page } => screening_go(mut s, page)
+        .Pick { account, sender } => screening_pick(mut s, account, sender)
+        .Choose { account, sender, choice } => screening_choose(mut s, account, sender, choice)
+        .Turn { on, account } => screening_turn(mut s, on, account)
+        .Show { sender } => screening_show(mut s, sender)
+        .Ask { account, sender, unsubscribe } => cleanup_ask(mut s, account, sender, unsubscribe)
+        .Done { account, sender, count, rev, unsubscribe } => cleanup_done(mut s, account, sender, count, rev, unsubscribe)
+    }
+}
+
+// The service's answers.
+
+/// Whether a request is for nobody anymore: a list's read for a menu put away or opened
+/// again. An answer or a switch is never retired.
+pub fn screening_retired(mut s: Shell, ask: ScreenAsk) -> bool {
+    match ask {
+        .Held { gen } => screening_unwanted(mut s, gen)
+        .Groups { gen } => screening_unwanted(mut s, gen)
+        .Choose { .. } => false
+        .Switch { .. } => false
+    }
+}
+
+/// A read of the menu opened `gen` that nobody waits for. The menu it was for no longer
+/// counts it as asked, so a list shown again can be read again.
+fn screening_unwanted(mut s: Shell, gen: u64) -> bool {
+    if gen != s.screening.gen { return true }
+    if screening_live(s) { return false }
+    s.screening.asking = false
+    s.screening.again = false
+    true
+}
+
+/// The list is here: asked again if it changed on the way, and the menu's rows made from it.
+fn screening_arrived(mut s: Shell) {
+    s.screening.asking = false
+    s.screening.loaded = true
+    s.screening.fault = ""
+    if s.screening.again {
+        s.screening.again = false
+        screening_read(mut s)
+    }
+    palette_refresh(mut s)
+}
+
+/// The service kept an answer. A yes puts their mail back in the inbox, so the folders'
+/// counts and the list on screen are read again.
+fn screening_kept(mut s: Shell, account: str, sender: str, choice: ScreenChoice) {
+    let i: u64 = 0
+    let found = false
+    while i < s.screening.marks.len() {
+        if s.screening.marks[i].who.account != account || s.screening.marks[i].who.sender != sender {
+            i += 1
+            continue
+        }
+        let settled = s.screening.marks[i].settled
+        if !settled && !found && s.screening.marks[i].choice == choice {
+            found = true
+            if choice != ScreenChoice.Forget {
+                s.screening.marks[i].settled = true
+                s.screening.marks[i].prior = ScreenChoice.Forget
+                i += 1
+                continue
+            }
+        }
+        // A choice taken back is no answer anymore; and the service keeps one choice a sender,
+        // so this one replaced what was kept for them on the other list.
+        if !settled && s.screening.marks[i].choice != choice {
+            i += 1
+            continue
+        }
+        let _ = s.screening.marks.remove(i) ?? ScreenMark {}
+    }
+    if choice == ScreenChoice.Yes {
+        request(mut s, .Directory)
+        list_refresh(mut s)
+    }
+    if screening_live(s) {
+        screening_read(mut s)
+        palette_refresh(mut s)
+    }
+}
+
+/// A refused answer is taken off again: a sender answered for the first time waits as
+/// before, a changed answer is the one the service last kept.
+fn screening_put_back(mut s: Shell, account: str, sender: str, choice: ScreenChoice) {
+    for i in 0..s.screening.marks.len() {
+        if s.screening.marks[i].settled || s.screening.marks[i].choice != choice { continue }
+        if s.screening.marks[i].who.account != account || s.screening.marks[i].who.sender != sender { continue }
+        let kept = s.screening.marks[i].prior
+        if kept != ScreenChoice.Forget {
+            s.screening.marks[i].choice = kept
+            s.screening.marks[i].settled = true
+            s.screening.marks[i].prior = ScreenChoice.Forget
+        } else {
+            let _ = s.screening.marks.remove(i) ?? ScreenMark {}
+        }
+        break
+    }
+}
+
+/// The service changed the switch. Off, what it held is back in the inbox: the folders'
+/// counts and the list on screen are read again.
+fn screening_switched(mut s: Shell, on: bool, account: str) {
+    s.screening.turning = false
+    let words = ""
+    if account == "" {
+        let held = screening_waiting(s.screening.held, s.screening.marks, ScreenPage.Held, s.dir.accounts).len() > 0
+        s.screening.on = on
+        if !on { s.screening.held.clear() }
+        words = if on { "The screener is on." } else if held { "The screener is off. Held mail is back." } else { "The screener is off." }
+    } else {
+        let at: Option<u64> = .None
+        for i in 0..s.screening.on_for.len() {
+            if s.screening.on_for[i] == account { at = .Some(i) }
+        }
+        if on && at is .None { s.screening.on_for.push(account.clone()) }
+        if !on {
+            if at is .Some(i) { let _ = s.screening.on_for.remove(i) ?? "" }
+        }
+        s.screening.on = s.screening.on_for.len() > 0
+        let label = screening_label(s, account)
+        words = if on { "The screener is on for ${label}." } else { "The screener is off for ${label}." }
+        if label == "" || words.len() > SCREEN_NOTICE_FIT {
+            words = if on { "The screener is on for that account." } else { "The screener is off for that account." }
+        }
+    }
+    s.say(words, .Quiet, "", .Nothing, 5000)
+    if !on {
+        request(mut s, .Directory)
+        list_refresh(mut s)
+    }
+    if screening_live(s) {
+        screening_read(mut s)
+        palette_refresh(mut s)
+    }
+}
+
+/// An answer to one of the menu's requests. False for one that is not shaped as its command
+/// answers: that is handled as a refusal.
+pub fn screening_answer(mut s: Shell, ask: ScreenAsk, tag: str, data: std.json.Value) -> bool {
+    match ask {
+        .Held { .. } => {
+            if tag != "Screened" { return false }
+            let .Some(state) = screening_state(data) else { return false }
+            s.screening.on = state.on
+            s.screening.by_account = state.by_account
+            s.screening.on_for = state.on_for.clone()
+            let senders = state.senders.clone()
+            screening_settle(mut s.screening.marks, senders, ScreenPage.Held)
+            s.screening.held = move senders
+            screening_arrived(mut s)
+        }
+        .Groups { .. } => {
+            if tag != "SenderGroups" || !(data is .List { .. }) { return false }
+            let senders = screening_senders(data)
+            screening_settle(mut s.screening.marks, senders, ScreenPage.Groups)
+            s.screening.groups = move senders
+            cleanup_listed(mut s, data)
+            screening_arrived(mut s)
+        }
+        .Choose { account, sender, choice } => {
+            if tag != "Configured" { return false }
+            screening_kept(mut s, account, sender, choice)
+        }
+        .Switch { on, account } => {
+            if tag != "Configured" { return false }
+            screening_switched(mut s, on, account)
+        }
+    }
+    true
+}
+
+/// A refused request. A list's failure is said in the menu's own line, so "" comes back; a
+/// refused answer is put back as it was and the notice's words come back: the service's own
+/// reason where it gave one the client has words for, else what could not be done.
+pub fn screening_failed(mut s: Shell, ask: ScreenAsk, err: std.json.Value) -> str {
+    let why = fault_words(err)
+    let name = wire_string(err)
+    let away = name == "Closed" || name == "Offline"
+    let known = why != fault_words(std.json.Value.Null)
+    match ask {
+        .Held { .. } => screening_unread(mut s, why)
+        .Groups { .. } => screening_unread(mut s, why)
+        .Choose { account, sender, choice } => {
+            screening_put_back(mut s, account, sender, choice)
+            // A sender or an account the service doesn't know: what it does know is read again.
+            if name == "Invalid" { request(mut s, .Directory) }
+            if screening_live(s) {
+                if !away { screening_read(mut s) }
+                palette_refresh(mut s)
+            }
+            if known { return why }
+            if choice == ScreenChoice.Keep { "Couldn't keep that sender." }
+            else if choice == ScreenChoice.Forget { "Couldn't take that answer back." }
+            else { "Couldn't answer for that sender." }
+        }
+        .Switch { .. } => {
+            s.screening.turning = false
+            if screening_live(s) { palette_refresh(mut s) }
+            if known { why } else { "Couldn't change the screener." }
+        }
+    }
+}
+
+/// A list that could not be read: the menu's line says why. Rows read before stay as they were.
+fn screening_unread(mut s: Shell, why: str) -> str {
+    s.screening.asking = false
+    s.screening.again = false
+    s.screening.fault = why.clone()
+    palette_refresh(mut s)
+    ""
+}
+
+/// The mailbox changed (a notice from the service): a list on screen is read again in its
+/// place. `all`: the service may have changed in ways this client wasn't told (a connection
+/// made again, notices it dropped), so the answers kept here are no longer known to be so.
+pub fn screening_changed(mut s: Shell, list: bool, all: bool) {
+    // The revision on hand may now be newer than Cleanup's list (cleanup.blood).
+    cleanup_changed(mut s)
+    if all {
+        let i: u64 = 0
+        while i < s.screening.marks.len() {
+            if s.screening.marks[i].settled {
+                let _ = s.screening.marks.remove(i) ?? ScreenMark {}
+            } else { i += 1 }
+        }
+        if screening_live(s) { palette_refresh(mut s) }
+    }
+    if list && screening_live(s) && s.screening.loaded { screening_read(mut s) }
+}

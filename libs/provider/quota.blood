@@ -1,0 +1,39 @@
+namespace provider
+
+/// Pick one Gmail message after verifying the account. Only its provider ID
+/// ever comes back; the diagnostic requests no mail content or addresses.
+pub fn GmailLink.quota_target(mut l: GmailLink, token: str, address: str) -> str
+    needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let profile = l.profile(token)?
+    if !profile.address.eq_ignore_ascii_case(address) { fail .Authorization }
+    let reply = l.call(token, .QuotaNewest)?
+    let obj = gmailc_object(.QuotaNewest, reply)?
+    let rows = gmailc_array(obj, "messages", "messages.list messages")?
+    if rows.len() == 0 { fail .Gone }
+    let id = gmailc_string(rows[0], "id") ?? ""
+    if rows.len() != 1 || !gmail_entry_id(id) { fail .Protocol }
+    id
+}
+
+pub struct QuotaSample {
+    status: u64
+    limited: bool = false
+    reason: str = ""
+}
+
+/// One metadata read. Only the bounded, known error symbols may reach a
+/// report, never a provider's free-form description or the message ID.
+pub fn GmailLink.quota_sample(mut l: GmailLink, token: str, id: str) -> QuotaSample
+    needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let call = GmailCall.QuotaRead(id.clone())
+    let reply = l.call(token, call)?
+    let status = reply.status.to_u64()
+    if reply.status == 200 {
+        let obj = gmailc_object(call, reply)?
+        if gmailc_string(obj, "id") != .Some(id.clone()) { fail .Protocol }
+        return QuotaSample { status }
+    }
+    let root = json_parse(reply.body, call.name()) ?? std.json.Value.Null
+    let detail = gmailc_issue(reply, root.get("error") ?? std.json.Value.Null)
+    QuotaSample { status, limited: detail.kind == .RateLimited, reason: detail.reason.clone() }
+}

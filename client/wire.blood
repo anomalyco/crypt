@@ -1,0 +1,2067 @@
+/// The request side of the service's command contract (docs/api.md of the Rust app): a FIFO of
+/// requests with one in flight, each command written as it is sent, each answer read into the
+/// model, and the service's own frames (`notice`, `outgoing`, `draft`, `stopped`…).
+/// The interface carries no request ids: one request owns the next answer. Navigation retires
+/// the reads of the place or conversation that was left, never a change or a draft's save.
+namespace crypt
+fn wire_epoch(s: Shell, kind: ReqKind) -> u64 {
+    match kind {
+        .View { .. } | .Search { .. } | .ServerQuery { .. } | .PickSearch { .. } => s.list.epoch
+        .People { .. } => s.draft.people.edit
+        .Reader { .. } | .Hydrate { .. } | .Pictures { .. } | .FindHere { .. } => s.reader.epoch
+        .Find { ask } => find_epoch(s, ask)
+        .Meet { ask } => meet_epoch(s, ask)
+        .Jump { ask } => jump_epoch(s, ask)
+        .DateJump { ask } => date_jump_epoch(s, ask)
+        _ => 0
+    }
+}
+
+fn wire_duplicate(a: ReqKind, b: ReqKind) -> bool {
+    match a {
+        .CheckMail => b is .CheckMail
+        .FolderRead { account, folder, scope } => {
+            if b is .FolderRead { account: other, folder: name, scope: place } {
+                return account == other && folder == name && scope == place
+            }
+            false
+        }
+        .InboxCheck { account, retry } => {
+            if b is .InboxCheck { account: other, retry: again } { return account == other && retry == again }
+            false
+        }
+        .Directory => b is .Directory
+        .View { more, .. } => {
+            if b is .View { more: other, .. } { return !more && !other }
+            false
+        }
+        .Search { more } => {
+            if b is .Search { more: other } { return !more && !other }
+            false
+        }
+        .Reader { key } => {
+            if b is .Reader { key: other } { return key.same(other) }
+            false
+        }
+        .Pictures { message, .. } => {
+            if b is .Pictures { message: other, .. } { return message == other }
+            false
+        }
+        .FindHere { key } => {
+            if b is .FindHere { key: other } { return key.same(other) }
+            false
+        }
+        .DraftRows { account } => b is .DraftRows { account: other } && account == other
+        .SaveDraft => b is .SaveDraft
+        .ContinueDraft { account, entry, .. } => {
+            if b is .ContinueDraft { account: other, entry: same, .. } { return account == other && entry == same }
+            false
+        }
+        _ => false
+    }
+}
+
+pub fn request(mut s: Shell, kind: ReqKind) {
+    let epoch = wire_epoch(s, kind)
+    if s.photos.warm.len() > 0 {
+        match kind {
+            .Reader { key } | .ReplyDone { key, .. } | .LaterSnooze { key, .. } =>
+                photo_cancel_warm(mut s, key.account, key.id)
+            .Mail { key, verb, .. } => {
+                if verb is .Trash | .Archive { photo_cancel_warm(mut s, key.account, key.id) }
+            }
+            // A whole selection or rule can change inbox membership beyond
+            // the keys loaded in this window.
+            .Bulk { .. } | .Quiet { .. } | .MakeLabel { .. } | .Rule { .. } | .Screening { .. } |
+            .Suggest { .. } | .ImapRole { .. } => s.photos.warm.clear()
+            _ => ()
+        }
+    }
+    for q in s.net.queue {
+        if q.epoch == epoch && wire_duplicate(kind, q.kind) { return }
+    }
+    // Count the first attempt, so a second Stale or Full is a visible failure.
+    s.net.queue.push(Req { kind: kind.clone(), epoch, tries: 1 })
+}
+
+/// Navigation: the place, tab or search on screen changed. Its rows go at once and its first
+/// page is asked for; whatever was asked of the place before is retired.
+pub fn list_load(mut s: Shell) {
+    s.feed.focused = false
+    s.feed.pointed = false
+    s.search.server_rows.clear()
+    s.search.server_label = ""
+    s.search.combined = false
+    s.search.partial = false
+    s.list.epoch += 1
+    s.list.next = ""
+    s.list.loading = true
+    s.list.asked_ms = s.clock.now_ms
+    s.list.paging = false
+    s.list.loaded = false
+    s.list.fault = ""
+    s.list.total = 0
+    s.list.unread = 0
+    rows_set(mut s, [], false)
+    if s.search.open && s.search.asked != "" {
+        request(mut s, .Search { more: false })
+    } else {
+        request(mut s, .View { more: false, keep: false })
+    }
+}
+
+/// The place on screen, read again: its rows stay as they are until the answer, which keeps
+/// the cursor on its conversation and the rows further down than it reaches. One refresh
+/// waits at most (`request` skips a second), and one already on its way is let land: a
+/// service that changes faster than it answers still shows every answer.
+pub fn list_refresh(mut s: Shell) {
+    if s.search.open && s.search.asked != "" { return }
+    request(mut s, .View { more: false, keep: true })
+}
+
+fn wire_optional(text: str) -> str {
+    if text == "" { "null" } else { std.json.encode(text) }
+}
+
+fn wire_key_json(key: Key) -> str {
+    "{\"account\":${std.json.encode(key.account)},\"id\":${std.json.encode(key.id)}}"
+}
+
+fn wire_scope(scope: str) -> str {
+    if scope == "@inboxes" { return "\"Inboxes\"" }
+    if scope == "@starred" { return "\"Starred\"" }
+    "{\"Mailbox\":${std.json.encode(scope)}}"
+}
+
+fn wire_verb(verb: Verb) -> str {
+    match verb {
+        .Archive => "\"Archive\""
+        .Trash => "\"Trash\""
+        .Read { on } => "{\"Read\":${on}}"
+        .Star { on } => "{\"Star\":${on}}"
+    }
+}
+
+fn wire_mode(mode: Mode) -> str {
+    match mode {
+        .New => "New"
+        .Reply => "Reply"
+        .ReplyAll => "ReplyAll"
+        .Forward => "Forward"
+    }
+}
+
+fn wire_after(s: Shell, more: bool) -> str {
+    if more { wire_optional(s.list.next) } else { "null" }
+}
+
+fn wire_view_json(s: Shell, epoch: u64, more: bool, keep: bool) -> str {
+    // A list brought to a date is read again from that date, never from its top (date_jump.blood).
+    let after = if more { wire_after(s, more) } else { date_jump_after(s) }
+    let limit = PAGE_ROWS
+    if keep {
+        let (_, count) = feed_position(s)
+        limit = std.num.min<u64>(100, std.num.max<u64>(PAGE_ROWS, count))
+    }
+    wire_view_from(s, epoch, after, limit)
+}
+
+/// The View of the list on screen (its place and tab) from `after`: a cursor as JSON, or
+/// `null` for the list's top.
+fn wire_view_from(s: Shell, epoch: u64, after: str, limit: u64) -> str {
+    let scope = wire_scope(s.list.scope)
+    let tab = wire_optional(s.list.tab)
+    let route = "{\"scope\":${scope},\"stack\":null,\"all\":false,\"tab\":${tab},\"more\":false,\"open\":[]}"
+    let preset = std.json.encode(ui_view_preset(s))
+    // The active layout chooses the server preset ("splits" by default: an inbox as its splits,
+    // any other place as one list, both newest first under their days).
+    "{\"View\":{\"preset\":${preset},\"route\":${route},\"epoch\":${epoch},\"after\":${after},\"limit\":${limit},\"at_revision\":null}}"
+}
+
+/// A draft can hold an address still being typed. Save that entry as it stands; only Send
+/// asks that every entry be a whole address.
+fn wire_recipients(value: str) -> str {
+    let entries: Vec<str> = []
+    for r in parse_recipients(value) {
+        entries.push(if r.ok { recipient_entry(r) } else { r.raw.clone() })
+    }
+    std.json.encode(entries)
+}
+
+fn wire_save_json(d: Draft, preserve: bool) -> str {
+    let to = wire_recipients(d.to.value)
+    let cc = wire_recipients(d.cc.value)
+    let bcc = wire_recipients(d.bcc.value)
+    let subject = std.json.encode(d.subject.value)
+    let body = std.json.encode(scribe.text(d.body))
+    let from = if d.chose_from { wire_optional(d.from) } else { "null" }
+    let fields = "{\"request_read_receipt\":${d.receipt},\"to\":${to},\"cc\":${cc},\"bcc\":${bcc},\"subject\":${subject},\"body\":${body}}"
+    let keep = ""
+    if preserve {
+        let ids: Vec<str> = []
+        for file in d.files { ids.push(file.id.clone()) }
+        keep = ",\"preserve\":{\"account\":${std.json.encode(d.account)},\"from\":${wire_optional(d.from)},\"files\":${std.json.encode(ids)},\"quote\":${std.json.encode(d.quote)}}"
+    }
+    "{\"SaveDraft\":{\"from\":${from},\"id\":${std.json.encode(d.id)},\"revision\":${d.revision},\"fields\":${fields}${keep}}}"
+}
+
+pub fn wire_command(s: Shell, r: Req) -> str {
+    match r.kind {
+        .FolderRead { .. } | .MailboxChanges { .. } | .UploadDraft { .. } => ""
+        .TaskPage { account, after, .. } => "{\"Tasks\":{\"account\":${std.json.encode(account)},\"after\":${after},\"limit\":100}}"
+        .FromDefault { account, address } => "{\"SetDefaultFrom\":{\"account\":${std.json.encode(account)},\"address\":${wire_optional(address)}}}"
+        .AliasAdd { account, pattern } => "{\"AddSenderAlias\":{\"account\":${std.json.encode(account)},\"pattern\":${std.json.encode(pattern)},\"name\":\"\"}}"
+        .AliasRemove { account, pattern } => "{\"RemoveSenderAlias\":{\"account\":${std.json.encode(account)},\"pattern\":${std.json.encode(pattern)}}}"
+        .ImapRole { account, role, mailbox } => "{\"SetMailboxRole\":{\"account\":${std.json.encode(account)},\"role\":${std.json.encode(role)},\"mailbox\":${wire_optional(mailbox)}}}"
+        .ImapName { account, name, address } => "{\"SetImapIdentity\":{\"account\":${std.json.encode(account)},\"identity\":{\"address\":${std.json.encode(address)},\"name\":${std.json.encode(name)}}}}"
+        .DismissRepair => "\"DismissRepair\""
+        .Photo { ask } => photo_command(ask)
+        .ArchiveCodes { on } => if on { "{\"SetAutoArchiveSignin\":true}" } else { "{\"SetAutoArchiveSignin\":false}" }
+        .RenameAccount { account, name } => "{\"RenameAccount\":{\"account\":${std.json.encode(account)},\"name\":${std.json.encode(name)}}}"
+        .PlanApply { edit } => plan_request(edit)
+        .Meet { ask } => meet_command(s, ask)
+        .People { query, .. } => "{\"People\":{\"account\":${wire_optional(s.draft.account)},\"query\":${std.json.encode(query)},\"limit\":5}}"
+        .InboxCheck { account, retry } => if retry {
+            "{\"RetryUnreadable\":${std.json.encode(account)}}"
+        } else {
+            "{\"CheckStep\":{\"account\":${std.json.encode(account)}}}"
+        }
+        .Network { path } => "{\"NetworkChanged\":${std.json.encode(path)}}"
+        .Download { on } => "{\"DownloadAnyway\":{\"on\":${on}}}"
+        .Foreground { on } => "{\"SetForeground\":${on}}"
+        .CheckMail => "{\"CheckNow\":null}"
+        .Directory => "\"Directory\""
+        .View { more, keep } => {
+            // A saved search's tab reads the service's page of exactly that saved search in
+            // exactly this inbox, never the inbox's own (inbox_tabs.blood).
+            if tabs_own(s) is .Some(at) { tabs_page_command(s, at, more, keep) } else { wire_view_json(s, r.epoch, more, keep) }
+        }
+        .ServerQuery { account, text } => {
+            let scope = std.json.encode("@live-account:${account}")
+            "{\"SearchServer\":{\"scope\":${scope},\"text\":${std.json.encode(text)},\"limit\":200}}"
+        }
+        .Search { more } => {
+            let text = std.json.encode(s.search.asked)
+            let scope = std.json.encode(triage_scope(s))
+            let after = wire_after(s, more)
+            "{\"SearchMail\":{\"text\":${text},\"scope\":${scope},\"limit\":${PAGE_ROWS},\"after\":${after}}}"
+        }
+        // A long conversation is read from its end (reader_history.blood); written as it is
+        // sent, so every read of it asked for meanwhile is of its end too.
+        .Reader { key } => if s.reader.tail && s.reader.key.same(key) {
+            find_tail_json(key)
+        } else {
+            "{\"ReaderWithBodies\":{\"key\":${wire_key_json(key)},\"after\":null,\"bodies\":null}}"
+        }
+        .FindHere { key } => rf_command(s, key)
+        .Hydrate { key, message } => "{\"Hydrate\":{\"key\":${wire_key_json(key)},\"message\":${std.json.encode(message)}}}"
+        // The message's own stored bytes, named by account, conversation and message: never a
+        // path, and nothing the network is asked for.
+        .Pictures { key, message } => "{\"Attachment\":{\"key\":${wire_key_json(key)},\"message\":${std.json.encode(message)},\"part\":\"@original\"}}"
+        .Mail { key, verb, ticket } => {
+            let scope = std.json.encode(triage_scope(s))
+            // Only the reader's automatic mark-read has ticket zero. A
+            // shortcut or a bulk mark-read is never evidence of opening.
+            let opened = if ticket == 0 && verb is .Read { on } && on { ",\"opened\":true" } else { "" }
+            "{\"SubmitMail\":{\"key\":${wire_key_json(key)},\"scope\":${scope},\"revision\":${s.net.revision},\"action\":${wire_verb(verb)}${opened}}}"
+        }
+        .UndoMail { op } => "{\"UndoMail\":${op}}"
+        .ReplyDone { key, .. } => rd_command(s, key)
+        .PickSearch { .. } | .Bulk { .. } | .MakeLabel { .. } | .UndoPin { .. } | .UndoLabel { .. } => triage_command(s, r)
+        .LaterSnooze { .. } | .LaterWake { .. } | .LaterPage { .. } | .LaterNames { .. } => later_command(s, r)
+        .BeginDraft { account, mode, parent } => {
+            let name = std.json.encode(wire_mode(mode))
+            // New message may have beaten the first Directory answer.
+            let sender = if account == "" && mode == Mode.New { std.json.encode(red_account(s)) } else { std.json.encode(account) }
+            "{\"BeginDraft\":{\"from\":null,\"account\":${sender},\"mode\":${name},\"parent\":${wire_optional(parent)}}}"
+        }
+        .GetDraft { id, .. } => "{\"GetDraft\":${std.json.encode(id)}}"
+        .KeepDraft { id, revision, other } =>
+            "{\"ResolveDraft\":{\"id\":${std.json.encode(id)},\"keep\":\"Local\",\"revision\":${revision},\"other_version\":${std.json.encode(other)}}}"
+        .SaveDraft => wire_save_json(s.draft, s.dir.keep_copy)
+        .SendDraft => "{\"SendDraft\":{\"id\":${std.json.encode(s.draft.id)},\"revision\":${s.draft.revision}}}"
+        .LeaveList { key, message } => "{\"Unsubscribe\":{\"key\":${wire_key_json(key)},\"message\":${std.json.encode(message)},\"how\":\"Mail\"}}"
+        .CancelLeave { op } => "{\"DiscardHeldSend\":${op}}"
+        .UndoSend { op } => "{\"UndoSend\":${op}}"
+        .DiscardDraft { id, revision, .. } => "{\"DiscardDraft\":{\"id\":${std.json.encode(id)},\"revision\":${revision}}}"
+        .UndoDiscard { id, revision } => "{\"UndoDiscardDraft\":{\"id\":${std.json.encode(id)},\"revision\":${revision}}}"
+        .DraftRows { account } => "{\"DraftRows\":{\"account\":${wire_optional(account)},\"limit\":500}}"
+        .Out { ask } => out_command(s, ask)
+        .Discover { address, .. } => setup_discover_command(address)
+        .ContinueDraft { account, entry, .. } => continue_command(account, entry)
+        .Find { ask } => find_command(s, ask)
+        .Screening { ask } => screening_command(ask)
+        .Suggest { ask } => suggest_command(ask)
+        .Rule { ask } => rule_command(ask)
+        .Files { more, .. } => shelf_command(s, more)
+        // The bytes of the one file Files is looking at, named as Save names it: never a path,
+        // and nothing the network is asked for (shelf_look_wire.blood).
+        .Look { key, message, part, .. } => slw_ask(key, message, part)
+        .Quiet { ask } => quiet_command(ask)
+        .Follow { ask } => follow_command(s, ask)
+        .LabelEdit { ask } => label_editor_command(ask)
+        .Beacon { ask } => beacon_command(ask)
+        .Check { ask } => cd_command(ask)
+        .Jump { ask } => jump_command(ask)
+        .DateJump { ask } => date_jump_command(s, ask)
+        // For this process's own store alone: the host sends it as typed work, never as a
+        // service's command (local_answers_wire.blood, bridge.blood).
+        .Know { ask } => la_command(ask)
+        // A window's sign-in apps have no command at all: the host sends typed work to this
+        // process's own worker, and nothing is written for a link (signin_apps.blood).
+        .SignInApps { .. } => ""
+        .Extra { ask } => extra_command(s, ask)
+    }
+}
+
+// A newer navigation may already own the same spinner. Only clear the old
+// request's flag if no request in the active epoch owns it now.
+fn wire_retired(mut s: Shell, r: Req) -> bool {
+    if r.kind is .MailboxChanges { ask } && ask.choice == ChangeChoice.Review {
+        return !s.palette.open || s.palette.mode != PaletteMode.MailboxChanges || ask.ticket != s.palette.changes.ticket
+    }
+    if r.kind is .FolderRead { account, scope, .. } { return !folder_here(s, account, scope) }
+    if r.kind is .DraftRows { account } {
+        return !s.palette.open || s.palette.mode != PaletteMode.Drafts || account != s.palette.draft_account
+    }
+    if r.kind is .TaskPage { generation, .. } { return !plan_live(s, generation) }
+    if r.kind is .Discover { address, account, smtp } {
+        return !setup_asked(s, address) || account != s.setup.rejoin || smtp != s.setup.smtp
+    }
+    if r.kind is .Screening { ask } { return screening_retired(mut s, ask) }
+    if r.kind is .Suggest { ask } { return suggest_retired(mut s, ask) }
+    if later_read(r.kind) is .Some(generation) { return !later_live(s, generation) }
+    if r.kind is .People { draft, edit, query } {
+        return !people_active(s) || edit != s.draft.people.edit || query != s.draft.people.query || draft != s.draft.id
+    }
+    if r.kind is .ServerQuery { text, .. } && (!server_query_ready(s) || s.search.asked != text) { return true }
+    if r.kind is .PickSearch { ticket, .. } && ticket != s.picks.pending { return true }
+    if r.kind is .Files { round, .. } { return shelf_retired(s, round) }
+    if r.kind is .Look { key, message, part, ask } { return shelf_look_retired(s, key, message, part, ask) }
+    // A question or a brief no longer asked: dropped unsent, or its answer unread.
+    if r.kind is .Know { ask } { return la_retired(s, ask) }
+    // A follow menu's list that is no longer the one asked for: dropped unsent, or its answer unread.
+    if r.kind is .Follow { ask } { return follow_retired(s, ask) }
+    // The same for a reading of the sign-in apps nobody waits for (signin_apps.blood).
+    if r.kind is .SignInApps { ask } { return sia_retired(s, ask) }
+    if r.kind is .FindHere { key } { return rf_stale(s, key, r.epoch) }
+    if r.epoch == wire_epoch(s, r.kind) { return false }
+    if r.kind is .PickSearch { .. } { s.picks = Picks {}; return true }
+    if r.kind is .View { .. } || r.kind is .Search { .. } {
+        let loading = false
+        let paging = false
+        for q in s.net.queue {
+            if q.epoch != s.list.epoch { continue }
+            if q.kind is .View { more, keep } {
+                if more { paging = true } else if !keep { loading = true }
+            }
+            if q.kind is .Search { more } {
+                if more { paging = true } else { loading = true }
+            }
+        }
+        s.list.loading = loading
+        s.list.paging = paging
+    }
+    if r.kind is .Reader { .. } {
+        for q in s.net.queue {
+            if q.epoch == s.reader.epoch && q.kind is .Reader { .. } { return true }
+        }
+        s.reader.loading = false
+    }
+    true
+}
+
+pub fn wire_pop(mut s: Shell) -> Option<str> {
+    if s.net.flying is .Some(_) { return .None }
+    while s.net.queue.len() > 0 {
+        let r = s.net.queue.remove(0) ?? Req {}
+        if wire_retired(mut s, r) { continue }
+        if r.kind is .UploadDraft { account, id, revision } {
+            if !s.draft.open || !s.draft.uploading || s.draft.account != account || s.draft.id != id ||
+                s.draft.revision != revision || s.draft.dirty || s.draft.filing || s.draft.saving || s.draft.sending {
+                if s.draft.id == id { s.draft.uploading = false }
+                continue
+            }
+        }
+        // A final edit (including text committed on blur) can land after Send was queued.
+        // The send always names a revision containing those words.
+        if r.kind is .Out { ask: .Later { at_ms } } && s.draft.dirty {
+            s.draft.sending = false
+            s.out.later_id = s.draft.id.clone()
+            s.out.later_ms = at_ms
+            red_save(mut s)
+            continue
+        }
+        if r.kind is .SendDraft && s.draft.dirty {
+            s.draft.sending = false
+            s.draft.send_after_save = true
+            red_save(mut s)
+            continue
+        }
+        // An invitation's answer (or read) whose conversation is no longer the one open never leaves.
+        if r.kind is .Meet { ask } && meet_stale(mut s, ask) { continue }
+        let command = wire_command(s, r)
+        if r.kind is .SaveDraft { s.draft.dirty = false }
+        if r.kind is .FindHere { .. } { rf_sent(mut s) }
+        if r.kind is .Mail { key, .. } { wire_expect(mut s, key) }
+        // A reply's own Done (reply_done.blood). Asked again after Stale or Full, its echo is
+        // expected already.
+        if r.kind is .ReplyDone { key, .. } && r.tries < 2 { wire_expect(mut s, key) }
+        s.net.flying = .Some(move r)
+        s.net.sent += 1
+        return .Some(move command)
+    }
+    .None
+}
+
+/// Our own change to `key` is on its way: the service will say so to every client, us included.
+fn wire_expect(mut s: Shell, key: Key) {
+    if s.net.echoes.len() >= 16 { let _ = s.net.echoes.remove(0) ?? Key {} }
+    s.net.echoes.push(key.clone())
+}
+
+/// Takes `key` off the echoes: true when it was one.
+fn wire_echoed(mut s: Shell, key: Key) -> bool {
+    for i in 0..s.net.echoes.len() {
+        if s.net.echoes[i].same(key) {
+            let _ = s.net.echoes.remove(i) ?? Key {}
+            return true
+        }
+    }
+    false
+}
+
+fn wire_string(v: std.json.Value) -> str {
+    if v is .Str { value } { return value.clone() }
+    ""
+}
+
+fn wire_flag(v: std.json.Value, name: str) -> bool {
+    field(v, name) is .Bool { value: true }
+}
+
+fn wire_num(v: std.json.Value, name: str) -> u64 { std.num.parse_u64(word(v, name)) ?? 0 }
+fn wire_signed(v: std.json.Value, name: str) -> i64 { std.num.parse_i64(word(v, name)) ?? 0 }
+
+fn wire_at(v: std.json.Value, i: u64) -> std.json.Value {
+    std.json.Value.at(v, i) ?? std.json.Value.Null
+}
+
+fn wire_key(v: std.json.Value) -> Key {
+    Key { account: word(v, "account"), id: word(v, "id") }
+}
+
+fn wire_revision(mut s: Shell, data: std.json.Value) {
+    let rev = wire_num(data, "revision")
+    if rev > s.net.revision {
+        s.net.revision = rev
+        // A label's question counted for the revision before is counted again.
+        label_editor_follow(mut s)
+    }
+}
+
+fn wire_places(mut d: Directory, places: std.json.Value, unified: bool) {
+    for i in 0..length(places) {
+        let place = wire_at(places, i)
+        if wire_flag(place, "hidden") { continue }
+        let id = word(place, "id")
+        if id == "" { continue }
+        let count = field(place, "count")
+        d.places.push(Place {
+            id, name: word(place, "name"), account: word(place, "account"), role: word(place, "role"),
+            depth: wire_num(place, "depth"), total: wire_num(count, "total"), unread: wire_num(count, "unread"), unified
+        })
+    }
+}
+
+fn wire_directory(mut s: Shell, data: std.json.Value) {
+    let inbox = field(data, "inbox")
+    let d = Directory { loaded: true, keep_copy: wire_flag(data, "keep_draft_copy"), inbox_total: wire_num(inbox, "total"), inbox_unread: wire_num(inbox, "unread") }
+    let repair = field(data, "repaired")
+    if word(repair, "kind") == "indexes" && !wire_flag(repair, "resync") && !wire_flag(repair, "precious_lost") {
+        d.repaired = wire_num(repair, "at_ms")
+    }
+    if d.repaired != s.dir.repaired {
+        if s.notice.does == NoticeDo.DismissRepair { s.notice.on = false }
+        if d.repaired != 0 && !s.notice.on { s.say("Search index rebuilt.", .Quiet, "", .DismissRepair, 9000) }
+    }
+    d.network = word(data, "network")
+    d.auto_images = wire_flag(data, "auto_images")
+    d.download = wire_flag(data, "download_anyway")
+    if field(data, "auto_archive_signin") is .Bool { value } { d.auto_signin = .Some(value) }
+    let accounts = field(data, "accounts")
+    for i in 0..length(accounts) {
+        let a = wire_at(accounts, i)
+        let info = field(a, "info")
+        let id = word(info, "id")
+        if id == "" { continue }
+        let rights = field(a, "rights")
+        d.accounts.push(Account {
+            can_mark: word(rights, "mark") != "Refused",
+            can_star: word(rights, "star") != "Refused",
+            can_archive: word(rights, "archive") != "Refused",
+            can_trash: word(rights, "trash") != "Refused",
+            remote_writes: wire_flag(rights, "remote_writes"),
+            can_file: word(rights, "mark") != "Refused" || wire_flag(rights, "remote_writes"),
+            can_make_label: !(field(rights, "can_make_label") is .Bool { value: false }),
+            google: word(info, "kind") == "google", skipped: wire_num(a, "unreadable_count"),
+            trouble: if word(field(a, "trouble"), "reason") == "keychainWouldAsk" { "Keychain" } else { word(field(a, "trouble"), "kind") },
+            imap: word(info, "kind") == "imap", owner: word(info, "owner"), imap_folders: imap_folders(a),
+            id, name: word(info, "name"), address: word(info, "address"),
+            senders: verified_addresses(a),
+            aliases: sender_aliases_of(a),
+            folders: word(info, "filing") == "folders",
+            demo: word(info, "kind") == "synthetic",
+            can_send: wire_flag(rights, "can_send"),
+            manual_delivery: wire_flag(rights, "manual_delivery"),
+            can_draft: wire_flag(rights, "can_send") || wire_flag(rights, "can_draft")
+        })
+    }
+    wire_places(mut d, field(data, "unified"), true)
+    wire_places(mut d, field(data, "boxes"), false)
+    // The profile's spaces stand beside All inboxes, counted from the inboxes just read (spaces.blood).
+    spaces_place(mut d, s.prefs.spaces)
+    if !s.list.loaded || s.list.title == "" {
+        for place in d.places {
+            if place.id == s.list.scope && place.name != "" { s.list.title = place.name.clone() }
+        }
+    }
+    s.dir = move d
+    if s.palette.open && (s.palette.mode is .ImapSender | .ImapFolders | .ReadFolder | .NameAccount | .FromDraft | .FromDefault | .SenderAliases | .Screening | .Rules) { palette_refresh(mut s) }
+    // A new Directory is also the revision baseline after a service restart.
+    if !(field(data, "revision") is .Null) { s.net.revision = wire_num(data, "revision") }
+    s.net.down = false
+    // A label's name field or its question follows the directory and the revision just read.
+    label_editor_follow(mut s)
+    // A space's editor lists the inboxes as they stand now.
+    spaces_follow(mut s)
+}
+
+fn wire_summary(mut page: Vec<Row>, data: std.json.Value, c: Clock) {
+    let key = wire_key(field(data, "key"))
+    if key.none() { return }
+    let facts = field(data, "facts")
+    let date_ms = wire_signed(facts, "date")
+    let who = word(data, "participants")
+    if who == "" { who = word(facts, "sender") }
+    let subject = word(facts, "subject")
+    if subject == "" { subject = "(No subject)" }
+    page.push(Row {
+        original: word(data, "original_entry"),
+        task: plan_task(key, field(data, "task")), watched: wire_flag(data, "watched"),
+        key, who, subject, date_ms, when: fmt_list_date(date_ms, c),
+        address: word(facts, "sender_address"), preview: word(facts, "preview"),
+        unread: wire_flag(facts, "unread"), starred: wire_flag(facts, "starred"),
+        attachment: wire_flag(facts, "attachment"), draft: wire_flag(facts, "draft"),
+        messages: wire_num(facts, "messages"),
+        boxes: wire_texts(field(data, "mailboxes")), pinned: wire_flag(data, "pinned"),
+        senders: quiet_people(field(data, "people")),
+        recipients: cor_recipients(field(data, "people"))
+    })
+}
+
+/// The strings of a JSON list (a summary's `mailboxes`); what is not a string is left out.
+fn wire_texts(list: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..length(list) {
+        let text = wire_string(wire_at(list, i))
+        if text != "" { out.push(move text) }
+    }
+    out
+}
+
+/// What the queue still owes the service is already shown here. A page read before those
+/// changes ran must not bring a row back, or flip a mark, for the moment until they do.
+fn wire_owed(s: Shell, mut page: Vec<Row>) {
+    for q in s.net.queue {
+        if q.kind is .Mail { key, verb, .. } {
+            let i: u64 = 0
+            while i < page.len() {
+                if page[i].kind == RowKind.Thread && page[i].key.same(key) {
+                    if verb == Verb.Archive || verb == Verb.Trash {
+                        let _ = page.remove(i) ?? Row {}
+                        continue
+                    }
+                    if verb is .Star { on } { page[i].starred = on }
+                    if verb is .Read { on } { page[i].unread = !on }
+                }
+                i += 1
+            }
+        }
+    }
+    // The same for the bulk actions still waiting (triage_rows.blood).
+    batch_owed(s, mut page)
+    // And for the reminders still waiting (later.blood).
+    later_owed(s, mut page)
+    // And for a reply's own Done still waiting (reply_done.blood).
+    rd_owed(s, mut page)
+    // A heading whose only rows went with them goes too.
+    let j: u64 = 0
+    while j < page.len() {
+        if page[j].kind == RowKind.Heading && (j + 1 >= page.len() || page[j + 1].kind == RowKind.Heading) {
+            let _ = page.remove(j) ?? Row {}
+        } else { j += 1 }
+    }
+}
+
+fn wire_listed(page: Vec<Row>, key: Key) -> bool {
+    for r in page {
+        if r.kind == RowKind.Thread && r.key.same(key) { return true }
+    }
+    false
+}
+
+/// A refresh answers only the list's first rows. The rows already read further down than it
+/// reaches stay under it (older than its last row, and not in it), so the list a person has
+/// paged through never shrinks under them; the next pages are walked again from its cursor.
+fn wire_keep_tail(s: Shell, mut page: Vec<Row>) {
+    let floor: i64 = 0
+    let any = false
+    let label = ""
+    for r in page {
+        if r.kind == RowKind.Heading { label = r.label.clone() }
+        else if !any || r.date_ms < floor {
+            floor = r.date_ms
+            any = true
+        }
+    }
+    if !any { return }
+    let held = false
+    let heading = Row {}
+    for i in 0..s.rows.len() {
+        if s.rows[i].kind == RowKind.Heading {
+            heading = s.rows[i].clone()
+            held = true
+        } else if s.rows[i].date_ms < floor && !wire_listed(page, s.rows[i].key) {
+            if held && heading.label != label {
+                label = heading.label.clone()
+                page.push(heading.clone())
+            }
+            held = false
+            page.push(s.rows[i].clone())
+        }
+    }
+}
+
+/// Whether the page's `sections` say the split `id` holds nothing.
+fn wire_hollow(sections: std.json.Value, id: str) -> bool {
+    for i in 0..length(sections) {
+        let section = wire_at(sections, i)
+        if word(section, "id") == id {
+            let count = field(section, "count")
+            return !(count is .Null) && wire_num(count, "total") == 0
+        }
+    }
+    false
+}
+
+fn wire_page(mut s: Shell, data: std.json.Value, move page: Vec<Row>, more: bool, keep: bool) {
+    let next = word(data, "next")
+    // The grouped Feed's rows are the service's while a page is read into them, and are folded
+    // again once the list knows whether more follows (feed_groups.blood).
+    let fold = feed_groups_unfold(mut s)
+    let before = s.rows.len()
+    wire_owed(s, mut page)
+    if more {
+        rows_append(mut s, move page)
+    } else {
+        if keep && next != "" { wire_keep_tail(s, mut page) }
+        rows_set(mut s, move page, keep)
+    }
+    let same = s.rows.len() == before
+    s.list.next = move next
+    if !keep { s.list.loading = false }
+    if more || !keep { s.list.paging = false }
+    s.list.loaded = true
+    s.list.fault = ""
+    wire_revision(mut s, data)
+    feed_groups_refold(mut s, move fold, FgHow.Stay)
+    // A page of rows already listed (the walk after a refresh) moves the cursor on and no more:
+    // ask for the next one while the list still wants rows.
+    if more && same && feed_wants_more(s) { red_more(mut s) }
+    // The grouped Feed asks by how much it holds, never by where it is scrolled.
+    feed_groups_topup(mut s)
+    // The place that is back after one person's mail has its cursor where it was (correspondent.blood).
+    cor_landed(mut s)
+}
+
+fn wire_view(mut s: Shell, data: std.json.Value, more: bool, keep: bool) {
+    let time = field(data, "clock")
+    if !(time is .Null) {
+        let offset = wire_signed(time, "offset_s")
+        if offset >= -86400 && offset <= 86400 { s.clock.offset_s = offset }
+        s.clock.hour12 = wire_flag(time, "hour12")
+        if s.clock.now_ms == 0 { s.clock.now_ms = wire_num(time, "now_ms") }
+    }
+    let rows = field(data, "rows")
+    let page: Vec<Row> = []
+    for i in 0..length(rows) {
+        let entry = wire_at(rows, i)
+        let heading = field(entry, "Heading")
+        if !(heading is .Null) {
+            page.push(Row { kind: RowKind.Heading, label: word(heading, "label") })
+            continue
+        }
+        let thread = field(entry, "Thread")
+        if !(thread is .Null) { wire_summary(mut page, thread, s.clock) }
+        else { wire_summary(mut page, field(field(entry, "Member"), "row"), s.clock) }
+    }
+    let title = word(data, "title")
+    if title != "" { s.list.title = move title }
+    else if !more {
+        for place in s.dir.places {
+            if place.id == s.list.scope && place.name != "" { s.list.title = place.name.clone() }
+        }
+    }
+    let count = field(data, "count")
+    s.list.total = wire_num(count, "total")
+    s.list.unread = wire_num(count, "unread")
+    let tabs = field(data, "tabs")
+    let active = word(data, "active_tab")
+    if !more || !(tabs is .Null) {
+        // A split with nothing in it hides unless it is the one on screen (the page's
+        // `sections` say what each holds; a service that sends none shows every tab).
+        let sections = field(data, "sections")
+        s.list.tabs.clear()
+        for i in 0..length(tabs) {
+            let tab = wire_at(tabs, i)
+            let id = word(tab, "id")
+            if id == "" || (id != active && id != s.list.tab && wire_hollow(sections, id)) { continue }
+            s.list.tabs.push(Tab { id, name: word(tab, "name"), unread: wire_num(tab, "unread") })
+        }
+    }
+    if s.list.tab == "" { s.list.tab = move active }
+    wire_page(mut s, data, move page, more, keep)
+}
+
+fn wire_search(mut s: Shell, data: std.json.Value, more: bool) {
+    let hits = field(data, "hits")
+    let page: Vec<Row> = []
+    if !more && length(hits) > 0 {
+        let label = if wire_flag(data, "ranked") { "Best matches" } else { "Results" }
+        page.push(Row { kind: RowKind.Heading, label })
+    }
+    for i in 0..length(hits) { wire_summary(mut page, field(wire_at(hits, i), "row"), s.clock) }
+    s.list.title = "Search"
+    s.list.tabs.clear()
+    let rev = wire_num(data, "revision")
+    if !more { s.search.selection_revision = .Some(rev) }
+    if s.search.selection_revision != .Some(rev) || wire_flag(data, "changed") ||
+            length(field(data, "rejected")) > 0 || wire_num(data, "indexing") > 0 {
+        s.search.selection_revision = .None
+        s.picks = Picks {}
+    }
+    s.search.total = wire_num(data, "total")
+    s.search.more = wire_flag(data, "more") || s.search.partial
+    server_query_merge(mut s, more, mut page)
+    // Of one person's mail only the rows that are theirs are listed, and its pages are walked
+    // until one of theirs comes (correspondent.blood).
+    cor_sift(mut s, data, more, mut page)
+    s.list.total = s.search.total
+    wire_page(mut s, data, move page, more, false)
+    cor_walk(mut s)
+    s.list.unread = 0
+    for row in s.rows {
+        if row.kind == RowKind.Thread && row.unread { s.list.unread += 1 }
+    }
+}
+
+fn wire_names(people: std.json.Value) -> str {
+    let names: Vec<str> = []
+    for i in 0..length(people) {
+        let person = wire_at(people, i)
+        let name = word(person, "name")
+        if name == "" { name = word(person, "address") }
+        if name != "" { names.push(move name) }
+    }
+    join_addresses(names)
+}
+
+fn wire_files(files: std.json.Value) -> Vec<FileMeta> {
+    let out: Vec<FileMeta> = []
+    for i in 0..length(files) {
+        let f = wire_at(files, i)
+        if wire_flag(f, "inline") { continue }
+        out.push(FileMeta {
+            id: word(f, "id"), name: word(f, "name"), mime: word(f, "mime"),
+            size: wire_num(f, "size"), cached: wire_flag(f, "cached")
+        })
+    }
+    out
+}
+
+fn wire_message(data: std.json.Value, c: Clock) -> Message {
+    let h = field(data, "header")
+    let from = field(h, "from")
+    let date_ms = wire_signed(h, "date")
+    let text = word(h, "text")
+    let kind = word(data, "text")
+    let state = if kind == "Here" || (kind == "" && text != "") { TextState.Here }
+        else if kind == "NoText" { TextState.NoText }
+        else { TextState.NotFetched }
+    Message {
+        images_allowed: wire_flag(h, "images_allowed"),
+        images_guarded: !(field(h, "images_guarded") is .Bool { value } && !value),
+        original: wire_flag(h, "original_available"),
+        list_offer: list_offer(h),
+        id: word(h, "id"), from_name: word(from, "name"), from_address: word(from, "address"),
+        to: wire_names(field(h, "to")), cc: wire_names(field(h, "cc")),
+        recipients: cor_addressees(field(h, "to"), field(h, "cc")),
+        date_ms, when: fmt_full_date(date_ms, c), preview: word(h, "preview"), text,
+        state, unread: wire_flag(h, "unread"), starred: wire_flag(h, "starred"),
+        from_me: wire_flag(data, "from_me"), files: wire_files(field(h, "attachments")),
+        size: wire_num(h, "size_estimate"), impostor: imp_of(field(data, "impostor")),
+        headers: rhdr_parse_headers(data)
+    }
+}
+
+/// Bodies are sparse pairs keyed by message id. Take only the HTML: cloning a whole
+/// HtmlBody would copy all its inline images. A null body still names its message.
+fn wire_pairs(mut html: Map<str, str>, bodies: std.json.Value) {
+    if bodies is .List { items } {
+        for i in 0..items.len() {
+            if items.get(i) is .List { items: pair } && pair.len() == 2 {
+                let id = wire_string(pair.get(0))
+                if id != "" { html.insert(id, word(pair.get(1), "html")) }
+            }
+        }
+    }
+}
+
+fn wire_bodies(packed: std.json.Value) -> Map<str, str> {
+    let html: Map<str, str> = Map.new()
+    if packed is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) == "bodies" && i < values.len() {
+                wire_pairs(mut html, values.get(i))
+                break
+            }
+        }
+    }
+    html
+}
+
+fn wire_reader(mut s: Shell, key: Key, page: std.json.Value, packed: std.json.Value) -> bool {
+    if !s.reader.open || !s.reader.key.same(key) { return false }
+    let named = wire_key(field(page, "key"))
+    if !named.none() && !named.same(key) { return false }
+    // The first page of a conversation longer than it is not read: its end is asked for, and
+    // that is what is read (reader_history.blood).
+    if rh_begins(mut s, key, page) { return true }
+    let data = field(page, "messages")
+    let messages: Vec<Message> = []
+    let unread = false
+    for i in 0..length(data) {
+        let msg = wire_message(wire_at(data, i), s.clock)
+        if msg.id == "" { continue }
+        if msg.unread {
+            unread = true
+            msg.open = true
+        }
+        messages.push(move msg)
+    }
+    messages.sort_by(|a: Message, b: Message| -> Ordering {
+        if a.date_ms < b.date_ms { .Less }
+        else if a.date_ms > b.date_ms { .Greater }
+        else { .Equal }
+    })
+    let bodies = wire_bodies(packed)
+    for msg in mut messages {
+        let supplied = bodies.contains(msg.id)
+        if supplied { msg.html = bodies.remove(msg.id) ?? "" }
+        for old in mut s.reader.messages {
+            if old.id != msg.id { continue }
+            // Hydrate and Changed both reread this page. Keep the fetch count so a missing
+            // body never starts a fetch loop. A message just marked read may have dropped
+            // out of the automatic set of bodies; omission is not an explicit null.
+            msg.fetch_tries = old.fetch_tries
+            msg.open = msg.open || old.open
+            if old.state == TextState.Failed && msg.state == TextState.NotFetched { msg.state = TextState.Failed }
+            if !supplied && old.text == msg.text { msg.html = old.html.clone() }
+            // The same words read the same: the document moves over and nothing is parsed.
+            // A changed one counts on from the old, so no frame replays the old one's memo.
+            msg.doc_rev = old.doc_rev
+            msg.plain_mode = old.plain_mode
+            if photo_keep(mut msg, old) { let _ = rich_keep(mut msg, mut old) }
+            // Its fact moves over with it, to be read again only if its words changed (glance.blood).
+            glance_keep(mut msg, mut old)
+            break
+        }
+        if msg.html != "" { msg.state = TextState.Here }
+    }
+    let title = word(page, "title")
+    if title != "" { s.reader.title = move title }
+    s.reader.total = wire_num(page, "total")
+    s.reader.loading = false
+    // A long conversation's end: the earlier messages already here stay above it, and unread
+    // mail its first page held counts as this opening's.
+    if rh_landed(mut s, mut messages, page) { unread = true }
+    s.reader.messages = move messages
+    let n = s.reader.messages.len()
+    if s.reader.msg_cursor >= n.to_i64() {
+        s.reader.msg_cursor = if n == 0 { -1 } else { (n - 1).to_i64() }
+    }
+    if s.reader.first_new < 0 {
+        for i in 0..n {
+            if s.reader.messages[i].unread { s.reader.first_new = i.to_i64(); break }
+        }
+    }
+    if n > 0 {
+        s.reader.messages[n - 1].open = true
+        red_fold(mut s.reader.messages, n - 1)
+    }
+    // Only what is unfolded is read: a folded message's document waits for its unfolding.
+    // Then the documents together keep to the frame's room, the newest first.
+    for msg in mut s.reader.messages {
+        if msg.open { rich_ready(mut msg) }
+    }
+    if n > 0 { red_fold(mut s.reader.messages, n - 1) }
+    let failure = field(page, "failure")
+    if !(failure is .Null) || n == 0 {
+        s.reader.fault = if failure is .Null { "This conversation has no messages." } else { fault_words(failure) }
+        s.reply_after_open = .None
+        return true
+    }
+    s.reader.fault = ""
+    if !s.reader.restored && s.reader.messages[n - 1].state == TextState.NotFetched && s.reader.messages[n - 1].fetch_tries == 0 {
+        red_fetch(mut s, n - 1)
+    }
+    if unread && !s.reader.restored && edit_refusal(s, key.account, .Read { on: true }) == "" {
+        let verb = Verb.Read { on: true }
+        red_patch(mut s, key, verb)
+        request(mut s, .Mail { key: key.clone(), verb, ticket: 0 })
+    }
+    if s.reply_after_open is .Some(mode) {
+        s.reply_after_open = .None
+        red_reply(mut s, mode)
+    }
+    // Opened for a found message: that message is shown, or the window moved toward it.
+    find_arrived(mut s, page)
+    meet_reader(mut s, data)
+    // A long conversation's end comes without formatted text: asked for, for what it unfolded.
+    rh_bodies(mut s, data)
+    true
+}
+
+fn wire_ticket(s: Shell, ticket: u64) -> Option<u64> {
+    if ticket != 0 {
+        for i in 0..s.undo.len() {
+            if s.undo[i].ticket == ticket { return .Some(i) }
+        }
+    }
+    .None
+}
+
+fn wire_action(mut s: Shell, ticket: u64, op: i64) {
+    let .Some(i) = wire_ticket(s, ticket) else { return }
+    if op == 0 || s.undo[i].wanted {
+        // A pin and a label made are taken back by their own commands (triage.blood).
+        s.undo[i].op = op
+        let back = undo_kind(s.undo[i])
+        let _ = s.undo.remove(i) ?? UndoItem {}
+        if op != 0 { request(mut s, back) }
+    } else { s.undo[i].op = op }
+}
+
+fn wire_rollback(mut s: Shell, key: Key, verb: Verb, ticket: u64) {
+    if ticket == 0 {
+        red_inverse(mut s, key, verb)
+        return
+    }
+    let .Some(i) = wire_ticket(s, ticket) else { return }
+    let item = s.undo.remove(i) ?? UndoItem {}
+    if !item.wanted { red_restore(mut s, item) }
+}
+
+fn wire_addresses(data: std.json.Value) -> str {
+    let names: Vec<str> = []
+    for i in 0..length(data) {
+        let a = wire_string(wire_at(data, i))
+        if a != "" { names.push(move a) }
+    }
+    join_addresses(names)
+}
+
+fn wire_status(server: std.json.Value) -> str {
+    let value = wire_string(server)
+    if value == "Pending" { return "Waiting to sync" }
+    if value == "Saving" { return "Saving…" }
+    if value == "DeletedElsewhere" { return "Deleted elsewhere" }
+    if value == "SentElsewhere" { return "Sent elsewhere" }
+    if !(field(server, "Saved") is .Null) { return "Saved on server" }
+    if !(field(server, "Off") is .Null) { return "Saved locally" }
+    if word(field(server, "Waiting"), "reason") == "checking" { return "Server save unconfirmed" }
+    if value == "Waiting" || !(field(server, "Waiting") is .Null) { return "Waiting to save" }
+    if value == "Conflict" || !(field(server, "Conflict") is .Null) { return "Changed elsewhere" }
+    "Saved"
+}
+
+fn wire_draft_mode(value: str, fallback: Mode) -> Mode {
+    if value == "New" { return .New }
+    if value == "Reply" { return .Reply }
+    if value == "ReplyAll" { return .ReplyAll }
+    if value == "Forward" { return .Forward }
+    fallback
+}
+
+/// Setting a field resets its selection and history. An empty answer has nothing to add.
+/// True when the field took the answer's words.
+fn wire_fill(mut f: ui.TextField, value: str) -> bool {
+    if f.value != "" || value == "" { return false }
+    f.set(value)
+    true
+}
+
+fn wire_adopt(mut s: Shell, d: std.json.Value) -> bool {
+    let id = word(d, "id")
+    if id == "" { return false }
+    s.draft.id = move id
+    s.draft.account = word(d, "account")
+    s.draft.from = word(d, "from")
+    s.draft.receipt = wire_flag(field(d, "fields"), "request_read_receipt")
+    s.draft.revision = wire_signed(d, "revision")
+    s.draft.files = wire_files(field(d, "attachments"))
+    s.draft.mode = wire_draft_mode(word(d, "mode"), s.draft.mode)
+    s.draft.quote = word(d, "quote")
+    s.draft.thread = word(d, "thread")
+    s.draft.other_version = word(d, "other_version")
+    s.draft.status = if s.draft.dirty { "" } else { wire_status(field(d, "server")) }
+    s.draft.busy = false
+    s.draft.opening = false
+    s.draft.fault = ""
+    // The person can start a reply before its addresses and subject arrive. Fill the
+    // untouched fields separately, leaving their own words, selection and undo history.
+    let fields = field(d, "fields")
+    let to = wire_fill(mut s.draft.to, wire_addresses(field(fields, "to")))
+    let cc = wire_fill(mut s.draft.cc, wire_addresses(field(fields, "cc")))
+    let bcc = wire_fill(mut s.draft.bcc, wire_addresses(field(fields, "bcc")))
+    if s.draft.bcc.value != "" { s.draft.bcc_open = true }
+    let subject = wire_fill(mut s.draft.subject, word(fields, "subject"))
+    if scribe.is_empty(s.draft.body) {
+        // Empty committed text can still have an input method's marked words.
+        let text = word(fields, "body")
+        if text != "" { scribe.set_text(mut s.draft.body, text) }
+    }
+    signature_match(mut s)
+    // A fast GetDraft can arrive before the window blurs the closed palette.
+    // Its field no longer owns the keyboard, even on this same frame.
+    let leaving_palette = s.focus == fid_palette() && !s.palette.open
+    if s.draft.open && (!s.typing || leaving_palette) && !s.draft.touched {
+        s.focus_next = if s.draft.mode == Mode.New || s.draft.mode == Mode.Forward { fid_to() } else { fid_body() }
+    } else if s.draft.open && ((to && s.focus == fid_to()) || (cc && s.focus == fid_cc())
+        || (bcc && s.focus == fid_bcc()) || (subject && s.focus == fid_subject())) {
+        // The field with the keys took the answer's words: its caret is placed again, after them.
+        s.focus_next = s.focus
+    }
+    if next_attachment(mut s) { return true }
+    if s.draft.send_after_save || s.draft.close_after_save {
+        if s.draft.dirty { red_save(mut s) }
+        else if s.draft.send_after_save { red_send(mut s) }
+        else { red_put_away(mut s, true) }
+    }
+    true
+}
+
+/// Copy-on-conflict is opt-in. Never interpret an ordinary reply with an
+/// unfamiliar id as the draft the person was editing.
+fn wire_saved_copy(mut s: Shell, data: std.json.Value) -> bool {
+    let d = field(data, "draft")
+    let id = word(d, "id")
+    if !s.dir.keep_copy || word(data, "source") != s.draft.id || id == "" || id == s.draft.id ||
+            word(d, "account") != s.draft.account || wire_signed(d, "revision") < 1 { return false }
+    let files = s.draft.files.len()
+    let discarded = s.draft.discarded
+    s.draft.id = move id
+    s.draft.last_id = ""
+    s.draft.send_after_save = false
+    s.draft.close_after_save = false
+    s.draft.open = true
+    s.draft.fresh = false
+    s.out.later_ms = 0
+    s.out.stale_id = ""
+    wire_saved(mut s, d)
+    if discarded { return true }
+    let message = if files == s.draft.files.len() { "Draft changed. Saved your edits as a copy." }
+        else { "Saved a copy without removed files." }
+    s.say(message, .Warn, "", .Nothing, 8000)
+    true
+}
+
+fn wire_saved(mut s: Shell, d: std.json.Value) {
+    s.draft.conflict = false
+    s.draft.revision = wire_signed(d, "revision")
+    s.draft.files = wire_files(field(d, "attachments"))
+    s.draft.other_version = word(d, "other_version")
+    s.draft.status = wire_status(field(d, "server"))
+    s.draft.saving = false
+    s.draft.fault = ""
+    s.draft.refused = 0
+    if s.draft.discarded {
+        wire_discard_now(mut s)
+        return
+    }
+    // An edit made while the save flew belongs to the *next* revision. Don't
+    // send an older snapshot or close over the person's unsaved last words.
+    if s.draft.dirty {
+        s.draft.status = ""
+        if s.draft.send_after_save || s.draft.close_after_save { red_save(mut s) }
+        return
+    }
+    if s.draft.send_after_save {
+        // An address, too, may have changed while saving. Validate the final revision.
+        red_send(mut s)
+    } else if s.draft.close_after_save {
+        red_put_away(mut s, true)
+    }
+}
+
+fn wire_local_only(s: Shell, account: str) -> bool {
+    for a in s.dir.accounts {
+        if a.id == account { return !a.can_send }
+    }
+    false
+}
+
+fn wire_submission(mut s: Shell, data: std.json.Value) -> bool {
+    let id = wire_signed(data, "id")
+    if id == 0 { return false }
+    // Send and mark done's ask is spent on this answer, whatever becomes of it (reply_done.blood).
+    let done = s.draft.done_after_send
+    s.draft.done_after_send = false
+    let follow_ms = s.draft.follow_ms
+    s.draft.follow_ms = 0
+    let account = word(data, "account")
+    if account == "" { account = s.draft.account.clone() }
+    let manual = word(field(data, "waiting"), "reason") == "manual"
+    s.draft.sending = false
+    red_put_away(mut s, false)
+    // It is the outbox's now: not the draft Reopen goes back to, until its send is undone.
+    s.net.held_draft = s.draft.id.clone()
+    if s.draft.last_id == s.net.held_draft { s.draft.last_id = "" }
+    s.net.held_send = id
+    s.net.held_ticket = s.next_ticket
+    s.next_ticket += 1
+    if manual || wire_local_only(s, account) {
+        s.say("Kept in the outbox. This mailbox can't send it.", .Warn, "Undo", .UndoSend, 8000)
+        return true
+    }
+    let due = wire_num(data, "due_ms")
+    let hold: u64 = if due > s.clock.now_ms { due - s.clock.now_ms } else { 0 }
+    let notice = if s.manual_delivery(account) {
+        te_hold_clear(mut s)
+        "Queued for the next transfer"
+    } else if hold > 0 {
+        te_hold_start(mut s, id, due)
+        te_sends_in(hold)
+    } else {
+        te_hold_clear(mut s)
+        "Sending…"
+    }
+    s.say(notice, .Quiet, "Undo", .UndoSend, std.num.min<u64>(15000, std.num.max<u64>(3000, hold)))
+    // The reply is in its ordinary hold: its own conversation may be marked done now.
+    if done { rd_queued(mut s, data) }
+    if follow_ms > 0 { rk_on_submission(mut s, data, follow_ms) }
+    true
+}
+
+fn wire_drafts(mut s: Shell, data: std.json.Value) {
+    s.palette.drafts.clear()
+    for i in 0..length(data) {
+        let d = wire_at(data, i)
+        if s.palette.draft_account != "" && word(d, "account") != s.palette.draft_account { continue }
+        let id = word(d, "id")
+        if id == "" { continue }
+        s.palette.drafts.push(DraftRow {
+            id, account: word(d, "account"), subject: word(d, "subject"), to: wire_addresses(field(d, "to")),
+            preview: word(d, "preview"), when: fmt_list_date(wire_signed(d, "date"), s.clock), local: wire_flag(d, "local"),
+            on_server: wire_flag(d, "on_server"), revision: wire_signed(d, "revision"), conversation: word(d, "conversation")
+        })
+    }
+    s.palette.loading = false
+    palette_refresh(mut s)
+}
+
+// The outer variant is matched against the request as well as the JSON tag.
+// A wrong-shaped success follows the same cleanup path as an Invalid fault.
+fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) -> bool {
+    let object = data is .Object { .. }
+    og_seen(mut s, kind, tag, data)
+    match kind {
+        .TaskPage { generation, account, after } => {
+            if tag != "Tasks" || !(data is .List { .. }) { return false }
+            plan_page(mut s, generation, account, after, data)
+        }
+        .FromDefault { .. } => {
+            if tag != "Configured" { return false }
+            request(mut s, .Directory)
+            s.say("Default sender updated", .Quiet, "", .Nothing, 2500)
+        }
+        .AliasAdd { .. } => {
+            if tag != "Configured" { return false }
+            if s.palette.open && s.palette.mode == PaletteMode.SenderAliases {
+                s.palette.query.set("")
+            }
+            request(mut s, .Directory)
+            s.say("Sender alias added", .Quiet, "", .Nothing, 2500)
+        }
+        .AliasRemove { .. } => {
+            if tag != "Configured" { return false }
+            request(mut s, .Directory)
+            s.say("Sender alias removed", .Quiet, "", .Nothing, 2500)
+        }
+        .ImapRole { role, mailbox, .. } => {
+            if tag != "Configured" { return false }
+            red_refresh(mut s)
+            let use_as = role_title(role)
+            s.say(if mailbox == "" { "$use_as reset" } else { "$use_as folder updated" }, .Quiet, "", .Nothing, 2800)
+        }
+        .ImapName { .. } => {
+            if tag != "Configured" { return false }
+            request(mut s, .Directory)
+            s.say("Sender name updated", .Quiet, "", .Nothing, 2500)
+        }
+        .DismissRepair => {
+            if tag != "Configured" { return false }
+            request(mut s, .Directory)
+        }
+        .Photo { ask } => return photo_answer(mut s, ask, tag, data)
+        .ArchiveCodes { on } => {
+            if tag != "Configured" { return false }
+            s.dir.auto_signin = .Some(on)
+            red_refresh(mut s)
+        }
+        .RenameAccount { .. } => {
+            if tag != "Configured" { return false }
+            request(mut s, .Directory)
+            s.say("Account renamed", .Quiet, "", .Nothing, 2500)
+        }
+        .PlanApply { edit } => return plan_done(mut s, edit, tag, data)
+        .Meet { ask } => return meet_answered(mut s, ask, tag, data)
+        .People { .. } => {
+            if tag != "People" || !(data is .List { .. }) { return false }
+            people_ready(mut s, data)
+        }
+        .MailboxChanges { ask } => {
+            if tag != "MailboxChanges" || !object { return false }
+            changes_answer(mut s, ask, data)
+        }
+        .InboxCheck { retry: false, .. } => {
+            if tag != "StepChecked" || !object { return false }
+            let .Bool { value: same } = field(data, "in_step") else { return false }
+            if same {
+                s.say("Inbox counts match", .Quiet, "", .Nothing, 3500)
+            } else {
+                let item = wire_at(field(data, "differences"), 0)
+                let here = field(item, "here")
+                let there = field(item, "provider")
+                if !(here is .Object { .. }) || !(there is .Object { .. }) { return false }
+                let local = fmt_count(wire_num(here, "total"))
+                let server = fmt_count(wire_num(there, "total"))
+                let unread = fmt_count(wire_num(here, "unread"))
+                let remote = fmt_count(wire_num(there, "unread"))
+                let unit = if word(item, "unit") == "conversations" { "Conversations" } else { "Messages" }
+                let words = if local == server { "Unread: ${unread} here, ${remote} on server" }
+                    else if unread == remote { "${unit}: ${local} here, ${server} on server" }
+                    else { "Here: ${local} (${unread} unread) · Server: ${server} (${remote} unread)" }
+                s.say(words, .Warn, "", .Nothing, 8000)
+            }
+            request(mut s, .Directory)
+        }
+        .InboxCheck { retry: true, .. } => {
+            if tag != "Count" { return false }
+            let .Number { value } = data else { return false }
+            let n = std.num.parse_u64(value.text) catch { _ => return false }
+            red_refresh(mut s)
+            if n == 0 { s.say("No skipped messages resolved", .Quiet, "", .Nothing, 3500) }
+            else if n == 1 { s.say("1 skipped message resolved", .Quiet, "", .Nothing, 3500) }
+            else { s.say("${fmt_count(n)} skipped messages resolved", .Quiet, "", .Nothing, 3500) }
+        }
+        .Network { .. } => {
+            if tag != "Configured" { return false }
+            red_refresh(mut s)
+        }
+        .Download { on } => {
+            if tag != "Configured" { return false }
+            s.dir.download = on
+            request(mut s, .Directory)
+            if on { request(mut s, .CheckMail) }
+        }
+        .Foreground { .. } => return tag == "Configured"
+        .FolderRead { account, folder, scope } => {
+            if tag != "Configured" { return false }
+            folder_updated(mut s, account)
+            if scope == "" { s.say("Checked ${first_words(folder, 48)}", .Quiet, "", .Nothing, 3000) }
+        }
+        .CheckMail => {
+            if tag != "Configured" { return false }
+            red_refresh(mut s)
+        }
+        .Directory => {
+            if tag != "Directory" || !object { return false }
+            wire_directory(mut s, data)
+            place_directory(mut s)
+            quiet_directory(mut s)
+            suggest_directory(mut s)
+            // The band's tabs follow the inboxes, the labels and the revision just read, once
+            // a remembered place is the one on screen (inbox_tabs.blood).
+            tabs_follow(mut s)
+        }
+        .View { more, keep } => {
+            // The list is a saved search's tab or the place's own, and takes the one answer
+            // that is its own: never the inbox's page under a saved search's name, nor a
+            // saved search's under the inbox's (inbox_tabs.blood).
+            if tabs_own(s) is .Some(_) {
+                if tag != "SplitPage" || !object || !tabs_page(mut s, data, more, keep) { return false }
+                // The saved tab that is back after one person's mail has its cursor where it was (correspondent.blood).
+                cor_landed(mut s)
+            } else {
+                if tag != "View" || !object { return false }
+                wire_view(mut s, data, more, keep)
+                // A list brought to a date keeps where it starts (date_jump.blood).
+                date_jump_viewed(mut s, data, more)
+            }
+            place_page(mut s)
+            tabs_landed(mut s)
+        }
+        .ServerQuery { account, text } => {
+            if tag != "ServerSearch" || !object { return false }
+            return server_query_answer(mut s, account, text, data)
+        }
+        .Search { more } => {
+            if tag != "SearchPage" || !object { return false }
+            wire_search(mut s, data, more)
+        }
+        .Reader { key } => {
+            if !object { return false }
+            if tag == "Reader" { return wire_reader(mut s, key, data, std.json.Value.Null) }
+            if tag != "ReaderWithBodies" { return false }
+            return wire_reader(mut s, key, field(data, "page"), data)
+        }
+        .FindHere { key } => {
+            if tag != "ConversationMatches" || !(data is .List { .. }) { return false }
+            return rf_answer(mut s, key, data)
+        }
+        .Hydrate { key, message } => {
+            if tag != "Hydrated" { return false }
+            request(mut s, .Reader { key: key.clone() })
+            // Above a long conversation's end, the end's own read does not bring its text.
+            rh_hydrated(mut s, key, message)
+        }
+        // `wire_deliver` reads this answer where it lies: it never comes here as a `Value`.
+        .Pictures { .. } => return false
+        .Mail { key, ticket, .. } => {
+            if tag == "NoChange" {
+                // Nothing changed, so nothing will be said of it.
+                let _ = wire_echoed(mut s, key)
+                wire_action(mut s, ticket, 0)
+            }
+            else if tag == "Action" && data is .Number { value } {
+                let op = std.num.parse_i64(value.text) ?? 0
+                if op == 0 { return false }
+                wire_action(mut s, ticket, op)
+            } else { return false }
+        }
+        // The engine answers an undo with "Undone", or the inverse operation's own id. A mute
+        // or a block made with the action went with it: their lists are read again.
+        .UndoMail { op } => {
+            quiet_changed(mut s, false)
+            extra_undone(mut s, op)
+        }
+        // The Done asked with a reply's send (reply_done.blood).
+        .ReplyDone { key, ticket, sent } => return rd_answer(mut s, key, ticket, sent, tag, data)
+        .PickSearch { .. } | .Bulk { .. } | .MakeLabel { .. } | .UndoPin { .. } | .UndoLabel { .. } => return triage_answer(mut s, kind, tag, data)
+        .LaterSnooze { .. } | .LaterWake { .. } | .LaterPage { .. } | .LaterNames { .. } => return later_answer(mut s, kind, tag, data)
+        .BeginDraft { .. } => {
+            if tag != "Draft" || !object { return false }
+            if !wire_adopt(mut s, data) { return false }
+            if s.draft.discarded { wire_discard_now(mut s); return true }
+            // Put away before it began, with nothing typed: it never was a draft.
+            if !s.draft.open && !s.draft.dirty && !s.draft.touched { red_drop(mut s) }
+        }
+        .UploadDraft { account, id, revision } => {
+            if tag != "Draft" || !object || word(data, "id") != id || wire_signed(data, "revision") != revision { return false }
+            if s.draft.id == id && s.draft.account == account {
+                s.draft.uploading = false
+                if s.draft.open && s.draft.revision == revision && !s.draft.dirty && !s.draft.saving {
+                    s.draft.status = wire_status(field(data, "server"))
+                    s.draft.other_version = word(data, "other_version")
+                }
+            }
+        }
+        .KeepDraft { id, revision, other } => {
+            if tag != "Configured" { return false }
+            if s.draft.open && s.draft.id == id && s.draft.revision == revision && s.draft.other_version == other {
+                s.draft.other_version = ""
+                if !s.draft.dirty && !s.draft.saving { s.draft.status = "Waiting to sync" }
+            }
+        }
+        .GetDraft { id } => {
+            if tag != "Draft" || !object { return false }
+            let named = word(data, "id")
+            if named != "" && named != id { return false }
+            return wire_adopt(mut s, data)
+        }
+        .SaveDraft => {
+            if tag == "SavedCopy" && object { return wire_saved_copy(mut s, data) }
+            if tag != "Draft" || !object { return false }
+            let named = word(data, "id")
+            if named != "" && named != s.draft.id { return false }
+            wire_saved(mut s, data)
+        }
+        .SendDraft => {
+            if tag != "Submission" || !object { return false }
+            return wire_submission(mut s, data)
+        }
+        .LeaveList { key, message } => {
+            if tag != "Submission" || !object { return false }
+            if !list_held(mut s, data) { return false }
+            extra_unsub_held(mut s, key, message)
+            return true
+        }
+        .CancelLeave { op } => {
+            if tag != "Undone" { return false }
+            if s.net.held_send == op {
+                s.net.held_send = 0
+                s.net.leaving = 0
+                s.say("Unsubscribe canceled", .Quiet, "", .Nothing, 3000)
+            }
+        }
+        .UndoSend { op } => {
+            let drafted = tag == "Draft" && object && word(data, "id") != ""
+            if tag != "Undone" && !drafted { return false }
+            // The message is a draft again: the one the answer carries, else the one it was held from.
+            let id = if drafted { word(data, "id") } else { "" }
+            if s.net.held_send == op {
+                if id == "" { id = s.net.held_draft.clone() }
+                s.net.held_send = 0
+                s.net.held_draft = ""
+                if s.notice.does == NoticeDo.UndoSend { s.notice.on = false }
+            }
+            if id == "" { return true }
+            // Another message has the composer: this one waits in Drafts, a press away.
+            if s.draft.open || s.draft.busy || s.draft.saving || s.draft.sending {
+                s.draft.last_id = move id
+                s.say("Not sent. It's back in Drafts.", .Quiet, "Reopen", .Reopen, 6000)
+                return true
+            }
+            if drafted {
+                s.draft = Draft { open: true, touched: true }
+                return wire_adopt(mut s, data)
+            }
+            red_get(mut s, id)
+        }
+        .DiscardDraft { id, revision, quiet } => {
+            if tag != "Removed" { return false }
+            if !quiet && discard_matches(s, id, revision) {
+                s.discard.removed = true
+                if s.discard.restoring { discard_request(mut s) }
+            }
+        }
+        .UndoDiscard { id, revision } => {
+            return tag == "Draft" && object && discard_restored(mut s, id, revision, data)
+        }
+        .DraftRows { .. } => {
+            if tag != "DraftRows" || !(data is .List { .. }) { return false }
+            wire_drafts(mut s, data)
+        }
+        .Out { ask } => return og_answer(mut s, ask, tag, data)
+        .Discover { address, smtp, .. } => {
+            if tag != "DiscoveredAccount" || !object { return false }
+            setup_looked(mut s, address, setup_found(data, address, smtp))
+        }
+        .ContinueDraft { account, conversation, subject, had_text, .. } => {
+            if tag != "Draft" || !object { return false }
+            return continued_answer(mut s, Key { account: account.clone(), id: conversation.clone() }, subject, had_text, data)
+        }
+        .Find { ask } => return find_answer(mut s, ask, tag, data)
+        .Screening { ask } => return screening_answer(mut s, ask, tag, data)
+        .Suggest { ask } => return suggest_answer(mut s, ask, tag, data)
+        .Rule { ask } => return rule_answer(mut s, ask, tag, data)
+        .Files { more, .. } => {
+            if tag != "FilePage" || !object { return false }
+            if !shelf_answer(mut s, more, data) { return false }
+        }
+        // `wire_deliver` reads this answer where it lies: it never comes here as a `Value`.
+        .Look { .. } => return false
+        .Quiet { ask } => return quiet_answer(mut s, ask, tag, data)
+        .Follow { ask } => return follow_answer(mut s, ask, tag, data)
+        .LabelEdit { ask } => return label_editor_answer(mut s, ask, tag, data)
+        .Beacon { ask } => return beacon_answer(mut s, ask, tag, data)
+        .Check { ask } => return cd_answer(mut s, ask, tag, data)
+        .Jump { ask } => return jump_answer(mut s, ask, tag, data)
+        .DateJump { ask } => return date_jump_answer(mut s, ask, tag, data)
+        .Know { ask } => return la_answered(mut s, ask, tag, data)
+        .SignInApps { ask } => return sia_answer(mut s, ask, tag, data)
+        .Extra { ask } => return extra_answer(mut s, ask, tag, data)
+    }
+    og_saved(mut s)
+    true
+}
+
+fn wire_ok(mut s: Shell, kind: ReqKind, ok: std.json.Value) -> bool {
+    if ok is .Str { value } { return wire_answer(mut s, kind, value, std.json.Value.Null) }
+    if ok is .Object { keys, values } && keys.len() == 1 && values.len() == 1 {
+        return wire_answer(mut s, kind, keys.get(0), values.get(0))
+    }
+    false
+}
+
+pub fn fault_words(err: std.json.Value) -> str {
+    let name = wire_string(err)
+    if name == "Offline" { return "You're offline. Mail comes in when you're back online." }
+    if name == "AuthRequired" || name == "Credentials" { return "This account needs to be signed in again." }
+    if name == "Certificate" { return "The server's certificate isn't trusted." }
+    let provider = field(err, "Provider")
+    if word(provider, "kind") == "InvalidRequest" && word(provider, "domain") == "client" {
+        let reason = word(provider, "reason")
+        if reason == "noRecipients" { return "Add someone to send this to." }
+        if reason == "invalidRecipient" { return "Check the addresses." }
+        if reason == "noSender" { return "This mailbox has no address to send from." }
+    }
+    if name == "ServerRefused" || !(provider is .Null) { return "The server refused that." }
+    if name == "ReadOnly" { return "This account is read-only." }
+    if name == "Stale" { return "The mailbox changed. Try again." }
+    if name == "Storage" { return "Mail couldn't be saved on this Mac." }
+    if name == "Full" || name == "Busy" { return "Crypt is busy. Try again in a moment." }
+    if name == "Closed" { return "Crypt's service stopped." }
+    if !(field(err, "RateLimited") is .Null) { return "The server asked Crypt to slow down." }
+    "That can't be done here."
+}
+
+fn wire_retry(mut s: Shell, r: Req, directory: bool) {
+    let again = r.clone()
+    again.tries += 1
+    try { s.net.queue.insert(0, move again)? } catch { std.NotFound { .. } => () }
+    if directory {
+        // Promote a directory read already owed rather than duplicating it.
+        request(mut s, .Directory)
+        for i in 0..s.net.queue.len() {
+            if s.net.queue[i].kind is .Directory {
+                let at = i
+                while at > 0 {
+                    s.net.queue.swap(at, at - 1)
+                    at -= 1
+                }
+                break
+            }
+        }
+    }
+}
+
+/// A save or a send the service refused: the composer keeps the person's words and says why.
+fn wire_draft_fault(mut s: Shell, words: str, unsaved: bool) {
+    s.draft.busy = false
+    s.draft.saving = false
+    s.draft.sending = false
+    // Discarded while this save was on its way: it was to go either way.
+    if s.draft.discarded {
+        if unsaved { s.draft.dirty = true }
+        wire_discard_now(mut s)
+        return
+    }
+    s.draft.send_after_save = false
+    s.draft.done_after_send = false
+    s.draft.close_after_save = false
+    s.draft.fault = words.clone()
+    if unsaved {
+        s.draft.dirty = true
+        s.draft.status = "Not saved"
+        s.draft.edited_ms = s.clock.now_ms
+        if s.draft.refused < 255 { s.draft.refused += 1 }
+    }
+    if s.draft.dirty { s.draft.open = true }
+}
+
+/// A draft that could not begin, or be opened again. With words already typed the composer
+/// stays and says why (Send or a save begins it again); with none it is put away and the
+/// notice says it.
+fn wire_begin_fault(mut s: Shell, words: str) {
+    s.draft.pending_original = .None
+    s.draft.pending_files.clear()
+    s.draft.filing = false
+    s.draft.busy = false
+    s.draft.opening = false
+    s.draft.saving = false
+    s.draft.sending = false
+    if s.draft.discarded { wire_discard_now(mut s); return }
+    if s.draft.dirty || s.draft.touched {
+        s.draft.send_after_save = false
+        s.draft.close_after_save = false
+        s.draft.open = true
+        s.draft.fault = words.clone()
+        return
+    }
+    let shown = s.draft.open
+    let last_id = s.draft.last_id.clone()
+    s.draft = Draft { last_id }
+    if shown {
+        red_blur(mut s)
+        s.say(words, .Bad, "", .Nothing, 6000)
+    }
+}
+
+fn wire_stale_draft(mut s: Shell, send: bool) {
+    s.out.later_ms = 0
+    if s.draft.discarded {
+        // Only the original revision was discarded. Leave a newer draft alone.
+        discard_clear(mut s)
+        let last_id = s.draft.last_id.clone()
+        s.draft = Draft { last_id }
+        s.say("The draft changed elsewhere. It’s still in Drafts.", .Warn, "", .Nothing, 6000)
+        return
+    }
+    wire_draft_fault(mut s, "Draft changed elsewhere. Check Drafts before sending.", true)
+    s.draft.conflict = true
+    if send && s.dir.keep_copy {
+        // Saving into the original revision is guarded. Any change to its
+        // fields or state creates a separate draft; neither one is sent.
+        red_save(mut s)
+    }
+}
+
+/// The service is away. Said once, in few words, with the way to try again; a list with
+/// nothing in it says the same itself, so nothing is said twice.
+fn wire_down(mut s: Shell, offline: bool, quiet: bool) {
+    if !s.net.down && !quiet {
+        s.say(if offline { "You're offline." } else { "Crypt's service stopped." }, .Warn, "Try again", .Retry, 6000)
+    }
+    s.net.down = true
+}
+
+fn wire_failed(mut s: Shell, r: Req, err: std.json.Value) {
+    if r.kind is .View { .. } || r.kind is .Directory { s.returning = Returning {} }
+    let name = wire_string(err)
+    if name == "Full" && r.tries < 2 {
+        wire_retry(mut s, r, false)
+        return
+    }
+    if name == "Stale" {
+        if (r.kind is .Mail { .. } || r.kind is .Bulk { snapshot: .None, .. } || r.kind is .ReplyDone { .. } || r.kind is .Extra { ask: ExtraAsk.MarkAllRead { .. } }) && r.tries < 2 {
+            wire_retry(mut s, r, true)
+            return
+        }
+        if r.kind is .SaveDraft || r.kind is .SendDraft {
+            wire_stale_draft(mut s, r.kind is .SendDraft)
+            return
+        }
+        // A later page's cursor belongs to the revision it was given at. The mailbox moved on:
+        // read the place again (its rows stay) and the pages are walked from the new cursor.
+        if r.kind is .View { more: true, .. } {
+            s.list.paging = false
+            s.list.next = ""
+            list_refresh(mut s)
+            return
+        }
+    }
+    og_draft_failed(mut s, r.kind)
+    let words = fault_words(err)
+    let away = name == "Closed" || name == "Offline"
+    let tell = false
+    let said = false
+    match r.kind {
+        .TaskPage { generation, account, after } => {
+            plan_page(mut s, generation, account, after, std.json.Value.Null)
+            tell = plan_live(s, generation)
+        }
+        .PlanApply { .. } => {
+            if name == "Invalid" || name == "Stale" { list_refresh(mut s) }
+            tell = true
+        }
+        .FromDefault { .. } => {
+            request(mut s, .Directory)
+            tell = true
+        }
+        .AliasAdd { .. } | .AliasRemove { .. } => {
+            request(mut s, .Directory)
+            tell = true
+        }
+        .ImapRole { .. } => {
+            if name == "Stale" { words = "Finish pending moves before changing folders." }
+            request(mut s, .Directory)
+            tell = true
+        }
+        .ImapName { .. } => {
+            if name == "Stale" { words = "Finish queued sends before changing the sender name." }
+            tell = true
+        }
+        .Photo { .. } => { photo_failed(mut s); tell = true }
+        .DismissRepair | .ArchiveCodes { .. } => { tell = true }
+        .RenameAccount { .. } => {
+            if name == "Invalid" { words = "That account name isn’t available." }
+            tell = true
+        }
+        .People { .. } => dismiss_people(mut s)
+        .MailboxChanges { ask } => {
+            if ask.choice == ChangeChoice.Review { red_palette_close(mut s) }
+            red_refresh(mut s)
+            if name == "Stale" { words = "This mailbox changed. Review the changes again." }
+            else if name == "Offline" { words = "Couldn’t reach the mail server." }
+            else if name == "SignInNeeded" || name == "ReadOnly" { words = "Sign in to this account to change its mail." }
+            s.say(words, .Warn, "", .Nothing, 5500)
+            return
+        }
+        .InboxCheck { retry, .. } => {
+            if name == "Stale" && !retry { words = "Finish pending mailbox changes before comparing counts." }
+            if name == "Offline" {
+                s.say("Couldn’t reach this account. Check your connection and sign-in.", .Warn, "", .Nothing, 5000)
+                return
+            }
+            tell = true
+        }
+        .Network { .. } | .Foreground { .. } => return
+        .FolderRead { account, .. } => {
+            folder_updated(mut s, account)
+            if name == "Limited" { words = "Older mail is paused on this network." }
+            if name == "Offline" && s.dir.network != "Offline" { words = "Couldn’t check this folder. Showing downloaded mail." }
+            s.say(words, .Warn, "", .Nothing, 5000)
+            return
+        }
+        .Download { .. } => { tell = true }
+        .CheckMail => {
+            red_refresh(mut s)
+            if name == "Offline" {
+                let message = if s.dir.network == "Offline" { "You’re offline." }
+                    else if limited_downloads(s) && !s.dir.download { "Older mail is paused on this network." }
+                    else { "Couldn’t check every account. See Settings for details." }
+                s.say(message, .Warn, "", .Nothing, 5500)
+                return
+            }
+            tell = true
+        }
+        .Meet { ask } => { said = meet_failed(mut s, ask, err) }
+        .Directory => {
+            s.dir.fault = words.clone()
+            said = !s.dir.loaded && s.rows.len() == 0
+        }
+        .ServerQuery { .. } => {
+            s.say("Couldn’t search this server. Showing downloaded mail.", .Warn, "", .Nothing, 5000)
+            return
+        }
+        .View { .. } | .Search { .. } => {
+            s.list.loading = false
+            s.list.paging = false
+            s.list.fault = tabs_fault(s, name, words)
+            said = s.rows.len() == 0
+        }
+        .Reader { .. } => {
+            s.reader.loading = false
+            s.reader.fault = words.clone()
+            s.reply_after_open = .None
+            said = s.reader.messages.len() == 0
+        }
+        .Hydrate { message, .. } => {
+            for msg in mut s.reader.messages {
+                if msg.id == message { msg.state = TextState.Failed }
+            }
+            said = true
+        }
+        // A message whose pictures can't be had keeps their descriptions: nothing to say.
+        .Pictures { .. } => { said = true }
+        // The find says it in its own bar, where the words were typed; what it found here stands.
+        .FindHere { .. } => rf_failed(mut s, words)
+        .Mail { key, verb, ticket } => {
+            let _ = wire_echoed(mut s, key)
+            wire_rollback(mut s, key, verb, ticket)
+            // Marking a conversation read as it opens is not something the person asked for.
+            tell = ticket != 0
+        }
+        .LeaveList { key, message } => {
+            extra_unsub_failed(mut s, key, message)
+            if name == "Busy" { words = "An unsubscribe request is already queued." }
+            tell = true
+        }
+        .CancelLeave { op } => {
+            if name == "Stale" && s.net.held_send == op { s.net.held_send = 0 }
+            tell = true
+        }
+        .UndoMail { .. } => { tell = true }
+        // A reply's own Done says its refusal itself, beside the Undo of the send it went
+        // with (reply_done.blood): the reply stays queued. A service that is away says so
+        // as always.
+        .ReplyDone { key, ticket, sent } => {
+            rd_failed(mut s, key, ticket, sent, away)
+            said = !away
+        }
+        .UndoSend { op } => {
+            // Too late to take back: Z goes on to what was done before it.
+            if name == "Stale" && s.net.held_send == op {
+                s.net.held_send = 0
+                s.net.held_draft = ""
+            }
+            tell = true
+        }
+        .PickSearch { .. } | .Bulk { .. } | .MakeLabel { .. } | .UndoPin { .. } | .UndoLabel { .. } => {
+            // What was shown is put back there; a refusal with words of its own says them.
+            let own = triage_failed(mut s, r, err)
+            if own != "" { words = move own }
+            tell = true
+        }
+        .LaterSnooze { .. } | .LaterWake { .. } | .LaterPage { .. } | .LaterNames { .. } => {
+            // A reminder says what didn't take itself, once all its commands have answered (later.blood).
+            let own = later_failed(mut s, r, err)
+            if own != "" {
+                words = move own
+                tell = true
+            }
+        }
+        .DiscardDraft { id, revision, quiet } => {
+            if !quiet && discard_matches(s, id, revision) { discard_clear(mut s) }
+            tell = !quiet
+        }
+        .UndoDiscard { .. } => {
+            discard_clear(mut s)
+            words = "Couldn’t restore this draft. Check Drafts."
+            tell = true
+        }
+        .BeginDraft { .. } => {
+            wire_begin_fault(mut s, words)
+            said = true
+        }
+        .UploadDraft { account, id, revision } => {
+            if s.draft.id == id && s.draft.account == account {
+                s.draft.uploading = false
+                if s.draft.open && s.draft.revision == revision && !s.draft.dirty {
+                    s.draft.fault = if name == "Stale" { "Couldn’t sync. Reopen this draft." } else { words.clone() }
+                    said = true
+                }
+            }
+            tell = !said
+        }
+        .KeepDraft { id, .. } => {
+            if s.draft.open && s.draft.id == id {
+                s.draft.fault = "Couldn’t keep this version. Reopen the draft."
+                s.draft.other_version = ""
+            }
+            said = true
+        }
+        .GetDraft { .. } => {
+            wire_begin_fault(mut s, words)
+            said = true
+        }
+        .SaveDraft => {
+            wire_draft_fault(mut s, words, true)
+            said = true
+        }
+        .SendDraft => {
+            wire_draft_fault(mut s, words, false)
+            said = true
+        }
+        .DraftRows { .. } => {
+            s.palette.loading = false
+            palette_refresh(mut s)
+            tell = true
+        }
+        .Out { ask } => {
+            og_failed(mut s, ask, err)
+            return
+        }
+        // A delivery test says its own refusals (check_delivery.blood).
+        .Check { ask } => {
+            cd_failed(mut s, ask, err)
+            return
+        }
+        // A lookup that found nothing, or a service that has none: the form is filled in by hand.
+        .Discover { address, .. } => setup_looked(mut s, address, .None)
+        .ContinueDraft { account, conversation, subject, .. } => {
+            continued_refused(mut s, Key { account: account.clone(), id: conversation.clone() }, subject, err)
+            said = true
+            tell = false
+        }
+        .Find { ask } => find_failed(mut s, ask, name, words)
+        .Screening { ask } => {
+            // A list's failure is said in the menu itself; a refused answer is put back and said here.
+            let own = screening_failed(mut s, ask, err)
+            if own == "" { said = true } else {
+                words = move own
+                tell = true
+            }
+        }
+        .Suggest { ask } => {
+            // A list's failure is said in the menu itself; a refused change is put back and said here.
+            let own = suggest_failed(mut s, ask, err)
+            if own == "" { said = true } else {
+                words = move own
+                tell = true
+            }
+        }
+        .Rule { ask } => {
+            // The rules menu says its own refusals where they belong; a change has words for the notice.
+            let own = rule_failed(mut s, ask, err)
+            if own != "" {
+                words = move own
+                tell = true
+            }
+        }
+        .Files { more, .. } => { said = shelf_failed(mut s, more, words, away) }
+        // A file that didn't come says so where it would have shown (shelf_look.blood).
+        .Look { ask, .. } => { said = shelf_look_failed(mut s, ask, words, away) }
+        .Quiet { ask } => {
+            // The lists' failure is said in the menu itself; a refused mute or block is put back and said here.
+            let own = quiet_failed(mut s, ask, err)
+            if own == "" { said = true } else {
+                words = move own
+                tell = true
+            }
+        }
+        .Follow { ask } => {
+            // A list's failure is said in the menu itself; a follow-up the service refused is said here.
+            let own = follow_failed(mut s, ask, err)
+            if own == "" { said = true } else {
+                words = move own
+                tell = true
+            }
+        }
+        .LabelEdit { ask } => {
+            label_editor_failed(mut s, ask, err)
+            return
+        }
+        .Beacon { ask } => {
+            beacon_failed(mut s, ask)
+            return
+        }
+        // A Crypt link lookup says its own refusal unless the service is away (mail_jump.blood).
+        .Jump { ask } => jump_failed(mut s, ask, name, words)
+        // A date gone to says its own refusal unless the service is away (date_jump.blood).
+        .DateJump { ask } => date_jump_failed(mut s, ask, name, words)
+        // The menu that asked says it where the answer would be (local_answers.blood).
+        .Know { ask } => { said = la_failed(mut s, ask, name, words) }
+        // The sign-in apps say their own refusals: the list's where it would be, a rename's
+        // or a removal's in the notice (signin_apps.blood).
+        .SignInApps { ask } => { said = sia_failed(mut s, ask, name, words) }
+        .Extra { ask } => {
+            words = extra_failed(mut s, ask, name, err)
+            tell = true
+        }
+    }
+    if away { wire_down(mut s, name == "Offline", said) }
+    else if tell { s.say(words, .Bad, "", .Nothing, 6000) }
+}
+
+pub fn wire_deliver(mut s: Shell, result: str) {
+    let .Some(pending) = s.net.flying else { return }
+    let r = pending.clone()
+    s.net.flying = .None
+    s.net.answered += 1
+    if wire_retired(mut s, r) { return }
+    // A message's original can be megabytes of base64: it is read where it lies, for the one
+    // message it was asked for. A refusal is small and goes the way every other does.
+    if r.kind is .Pictures { message, .. } && pictures_deliver(mut s, message, result) { return }
+    // The same for the file Files is looking at: megabytes of base64, read where they lie.
+    if r.kind is .Look { ask, .. } && shelf_look_deliver(mut s, ask, result) { return }
+    // A save, a quiet discard or a refusal may have freed the composer. Wait until the
+    // whole answer is handled, so its fields and notices always belong to the right draft.
+    defer { red_begin_next(mut s) }
+    let root = std.json.decode_value_bytes(result, 96) ?? std.json.Value.Null
+    if root is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if i >= values.len() { break }
+            if keys.get(i) == "err" {
+                wire_failed(mut s, r, values.get(i))
+                return
+            }
+            if keys.get(i) == "ok" {
+                if wire_ok(mut s, r.kind, values.get(i)) { return }
+                break
+            }
+        }
+    }
+    wire_failed(mut s, r, std.json.Value.Null)
+}
+
+fn wire_affects(threads: std.json.Value, key: Key) -> bool {
+    if length(threads) == 0 { return true }
+    for i in 0..length(threads) {
+        if wire_key(wire_at(threads, i)).same(key) { return true }
+    }
+    false
+}
+
+/// What a `Changed` notice asks to be read again. Our own change comes back as one too, naming
+/// the one conversation we changed: that one is already shown, so only the folders' counts
+/// are read; the list keeps its place.
+fn wire_changed(mut s: Shell, change: std.json.Value, all: bool) {
+    wire_revision(mut s, change)
+    screening_changed(mut s, all || wire_flag(change, "list"), all)
+    suggest_changed(mut s, all || wire_flag(change, "list"))
+    if all {
+        s.net.echoes.clear()
+    } else {
+        let threads = field(change, "threads")
+        if length(threads) == 1 && wire_echoed(mut s, wire_key(wire_at(threads, 0))) {
+            request(mut s, .Directory)
+            return
+        }
+    }
+    // A mute or a block may have been made elsewhere, or gone with an action taken back.
+    quiet_changed(mut s, all)
+    // Our own bulk action is said back too, naming its conversations before it answers: they
+    // are already shown, so only the folders' counts are read (triage_wire.blood).
+    let echo = !all && triage_echo(s, field(change, "threads"))
+    if all || echo || wire_flag(change, "directory") { request(mut s, .Directory) }
+    if all || (wire_flag(change, "list") && !echo) { list_refresh(mut s) }
+    if s.reader.open && (all || (wire_flag(change, "reader") && wire_affects(field(change, "threads"), s.reader.key))) {
+        let key = s.reader.key.clone()
+        request(mut s, .Reader { key })
+    }
+}
+
+fn wire_outgoing(mut s: Shell, change: std.json.Value) {
+    // An invitation's answer on its way is followed by its own block (meeting.blood).
+    if meet_outgoing(mut s, change) { return }
+    og_changed(mut s, change)
+    if s.net.held_send == 0 || s.net.held_send != wire_signed(change, "id") { return }
+    let state = word(change, "state")
+    if state == "accepted" {
+        if wire_local_only(s, word(change, "account")) { return }
+        s.net.held_send = 0
+        s.net.held_draft = ""
+        s.say("Sent", .Quiet, "", .Nothing, 3500)
+    } else if state == "rejected" {
+        // It is a draft again: the one Reopen goes back to, unless another is being written.
+        s.net.held_send = 0
+        if !s.draft.open && s.net.held_draft != "" { s.draft.last_id = s.net.held_draft.clone() }
+        s.net.held_draft = ""
+        s.say("Couldn't send that message.", .Bad, "Reopen", .Reopen, 8000)
+    } else if state == "canceled" {
+        s.net.held_send = 0
+        s.net.held_draft = ""
+        if s.notice.does == NoticeDo.UndoSend { s.notice.on = false }
+    }
+}
+
+pub fn wire_notice(mut s: Shell, frame: str) {
+    let root = std.json.decode_value_bytes(frame, 96) ?? std.json.Value.Null
+    let kind = word(root, "type")
+    if kind == "notice" {
+        let change = field(field(root, "notice"), "Changed")
+        if !(change is .Null) { wire_changed(mut s, change, false) }
+    } else if kind == "refresh_required" {
+        wire_changed(mut s, std.json.Value.Null, true)
+    } else if kind == "outgoing" {
+        wire_outgoing(mut s, field(root, "change"))
+    } else if kind == "draft" {
+        let change = field(root, "change")
+        if s.draft.id != "" && word(change, "id") == s.draft.id && !s.draft.dirty && !s.draft.saving {
+            s.draft.other_version = word(change, "other_version")
+            s.draft.status = wire_status(field(change, "server"))
+        }
+    } else if kind == "stopped" {
+        wire_down(mut s, false, false)
+    } else if kind == "ready" {
+        // A service that is back (or a connection made again) may have changed while we were
+        // away: read again what is shown. The first `ready` of a run finds nothing loaded yet.
+        let again = s.net.down || s.dir.loaded
+        s.net.down = false
+        if again { wire_changed(mut s, std.json.Value.Null, true) }
+    } else if kind == "hello" {
+        // Protocol 1 is the one this client speaks; another must be refused.
+        let protocol = word(root, "protocol")
+        if protocol != "" && protocol != "1" {
+            s.net.down = true
+            s.say("This Crypt service speaks a newer protocol. Update Crypt.", .Bad, "", .Nothing, 600000)
+        }
+    } else if kind == "startup_failed" {
+        s.net.down = true
+        s.say("Crypt's service couldn't start.", .Bad, "Try again", .Retry, 600000)
+    }
+}

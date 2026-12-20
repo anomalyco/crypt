@@ -1,0 +1,141 @@
+/// The host's side of the beacon (beacon.blood): the only code that reaches the system, through
+/// `NativeDesktop`'s beacon calls (mac/beacon.m). A window may reach it only as a Mac's own
+/// window on the person's mailbox in the packaged app: a demo, a capture, a command-line run
+/// and an unpackaged build never get past `beacon_install`, and the system is first touched
+/// when an account of the person's own is listed. The system asks the person about banners
+/// only from `beacon_turn`'s `ask_next`, which only their own press of the switch sets.
+namespace crypt
+
+// Each call branches on the target itself, so other platforms' builds never name a symbol
+// only mac/beacon.m defines (`std.os.macos`'s own note).
+
+fn bcn_state(refresh: bool) -> u64 needs { NativeDesktop } {
+    if std.os.target_os() != 1u8 { return 0 }
+    NativeDesktop.beacon_state(if refresh { 1 } else { 0 })
+}
+
+fn bcn_start(host: u64) -> u64 needs { NativeDesktop } {
+    if std.os.target_os() != 1u8 { return 0 }
+    NativeDesktop.beacon_start(host, BEACON_EVENT.to_u64())
+}
+
+fn bcn_ask() -> u64 needs { NativeDesktop } {
+    if std.os.target_os() != 1u8 { return 0 }
+    NativeDesktop.beacon_ask()
+}
+
+fn bcn_settings() -> u64 needs { NativeDesktop } {
+    if std.os.target_os() != 1u8 { return 0 }
+    NativeDesktop.beacon_settings()
+}
+
+fn bcn_set_badge(count: u64) -> u64 needs { NativeDesktop } {
+    if std.os.target_os() != 1u8 { return 0 }
+    NativeDesktop.beacon_badge(count)
+}
+
+fn bcn_post(id: str, title: str, body: str) -> u64 needs { NativeDesktop } {
+    if std.os.target_os() != 1u8 { return 0 }
+    NativeDesktop.beacon_post(id, title, body)
+}
+
+fn bcn_retire(id: str) -> u64 needs { NativeDesktop } {
+    if std.os.target_os() != 1u8 { return 0 }
+    NativeDesktop.beacon_retire(id)
+}
+
+/// The oldest pressed banner's id; "" when none waits.
+fn bcn_press() -> str needs { NativeDesktop } {
+    if std.os.target_os() != 1u8 { return "" }
+    let storage = std.buf.filled<u8>(256, 0)
+    let count = {
+        let target = std.buf.slice_mut<u8>(mut storage, 0, 256)
+        NativeDesktop.beacon_press(mut target)
+    }
+    if count == 0 || count > storage.len() { return "" }
+    let bytes = storage.view_of()
+    std.text.from_utf8_slice(bytes[0..count]) ?? ""
+}
+
+fn bcn_consent(code: u64) -> BeaconConsent {
+    match code {
+        1 => .Unasked
+        2 => .Allowed
+        3 => .Refused
+        _ => .Unavailable
+    }
+}
+
+/// Whether this window may reach the system at all, said once when the window is up (a
+/// capture never gets here): a Mac's window, not a demo, in the packaged app. Reading that
+/// touches nothing.
+pub fn beacon_install(mut s: Shell, l: Launch) needs { NativeDesktop } {
+    if !std.os.macos() || !(l.mode is .Window) || l.demo { return }
+    if bcn_state(false) == 0 { return }
+    s.beacon.live = true
+    // An online window checks for new mail as it opens: what that brings in is not news.
+    s.beacon.hold = l.online && !l.service
+}
+
+/// One turn of the host's loop: the mail is tended, then what it decided is handed to the
+/// system: its answer about banners read, the person's own press asked, banners posted and
+/// taken back, the badge set. True when what is on screen changed.
+pub fn beacon_turn(mut s: Shell, host: u64) -> bool needs { NativeDesktop } {
+    if !s.beacon.live { return false }
+    if !s.beacon.started && s.dir.loaded && beacon_real(s) {
+        s.beacon.started = true
+        let _ = bcn_start(host)
+    }
+    let shown = beacon_tend(mut s)
+    if !s.beacon.started { return shown }
+    // Back at the window: the person may have answered in System Settings meanwhile.
+    let back = s.beacon.was_away && !s.away
+    s.beacon.was_away = s.away
+    let consent = bcn_consent(bcn_state(back))
+    let changed = consent != s.beacon.consent
+    s.beacon.consent = consent
+    if s.beacon.ask_next {
+        s.beacon.ask_next = false
+        if consent == BeaconConsent.Unasked && !s.away { let _ = bcn_ask() }
+    }
+    if s.beacon.settings_next {
+        s.beacon.settings_next = false
+        if !s.away { let _ = bcn_settings() }
+    }
+    while beacon_pop(mut s) is .Some(op) {
+        match op {
+            .Post { id, title, body } => {
+                if bcn_post(id, title, body) == 0 { beacon_unposted(mut s, id) }
+            }
+            .Retire { id } => { let _ = bcn_retire(id) }
+        }
+    }
+    if beacon_badge(s) is .Some(count) {
+        // A window that never set a badge has none to clear.
+        let same = if s.beacon.shown is .Some(old) { old == count } else { count == 0 }
+        if !same { let _ = bcn_set_badge(count) }
+        s.beacon.shown = .Some(count)
+    }
+    changed || shown
+}
+
+/// The system's side woke the loop (`BEACON_EVENT`): a banner was pressed, or its answer
+/// about banners moved (the next turn reads that). True when a press came: the window comes
+/// forward for it.
+pub fn beacon_wake(mut s: Shell) -> bool needs { NativeDesktop } {
+    if !s.beacon.started { return false }
+    let any = false
+    for _i in 0..8u64 {
+        let id = bcn_press()
+        if id == "" { break }
+        if id.starts_with("archive\t") {
+            beacon_action(mut s, "archive", id[8..id.len()].clone())
+        } else if id.starts_with("read\t") {
+            beacon_action(mut s, "read", id[5..id.len()].clone())
+        } else {
+            beacon_pressed(mut s, id)
+            any = true
+        }
+    }
+    any
+}

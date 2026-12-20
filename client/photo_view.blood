@@ -1,0 +1,95 @@
+namespace crypt
+
+fn photo_toggle(s: Shell) -> Act { .Photos { step: .Auto { on: !s.dir.auto_images } } }
+
+fn photo_settings_h(s: Shell, inner: f32) -> f32 {
+    if !s.photos.local { return 0.0 }
+    HEADING_H + PRF_NOTE_Y + prf_note_h(inner) + 6.0 + PRF_ACCOUNT_H
+}
+
+fn photo_settings(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
+    if !s.photos.local { return }
+    prf_heading(k, "images", "Images", mut v)
+    prf_switch(s, k, "automatic-images", "Load images automatically", "Loading images can tell senders you opened their mail.",
+        prf_note_h(inner), s.dir.auto_images, photo_toggle(s), mut v)
+    let cell = v.col("image-senders", .Fill, .Fixed(PRF_ACCOUNT_H), 0.0)
+    let box = v.stack("row", .Fill, .Fill)
+    let id = hit(mut v, "senders", "Manage image senders", ui.Color.clear(), k.sheet_lift, s.hover, R_SHEET_ROW, .Photos { step: .Senders })
+    let row = v.aligned("words", .Fill, .Fill, 8.0, .Center)
+    v.decorative()
+    line(mut v, "label", "Manage image senders…", .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR),
+        if id == s.hover { k.text } else { k.muted })
+    v.end(move row)
+    v.end(move box)
+    v.end(move cell)
+}
+
+fn photo_once(s: Shell, m: Message) -> Act {
+    .Photos { step: .Once { epoch: s.reader.epoch, message: m.id.clone(), show: !photo_enabled(m) } }
+}
+
+fn photo_try(s: Shell, m: Message) -> Act {
+    .Photos { step: .Retry { epoch: s.reader.epoch, message: m.id.clone() } }
+}
+
+fn photo_always(s: Shell, m: Message, sender: str) -> Act {
+    .Photos { step: .Always { epoch: s.reader.epoch, message: m.id.clone(), sender: sender.clone() } }
+}
+
+fn photo_controls(s: Shell, k: Look, m: Message, room: f32, mut v: ui.slab.View<Act>) {
+    if !s.photos.local || !pic_reads(m) || !photo_present(m) { return }
+    let enabled = photo_enabled(m)
+    let sender = photo_sender(m)
+    let row = v.aligned("images", .Fill, .Fixed(36.0), 8.0, .Center)
+    let _ = key_button(mut v, "once", if enabled { "Hide images" } else { "Show images" }, 28.0, s, photo_once(s, m))
+    if photo_retryable(s, m) {
+        let _ = key_button(mut v, "retry", "Try again", 28.0, s, photo_try(s, m))
+        if room >= 378.0 {
+            line(mut v, "error", "Some images couldn’t load.", .Fill, LH_ROW, font(PT_META, ui.FACE_REGULAR), k.faint)
+        }
+    } else if sender != "" && room >= 312.0 {
+        let _ = key_button(mut v, "always", "Always show from this sender", 28.0, s, photo_always(s, m, sender))
+    } else if !enabled && room >= 360.0 {
+        line(mut v, "info", "The sender may see when you open this.", .Fill, LH_ROW, font(PT_META, ui.FACE_REGULAR), k.faint)
+    }
+    v.end(move row)
+}
+
+fn photo_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if !s.photos.local { return }
+    if s.reader.open {
+        let i = s.reader.messages.len()
+        while i > 0 {
+            i -= 1
+            let m = s.reader.messages[i]
+            if !pic_reads(m) || !photo_present(m) { continue }
+            let title = if photo_enabled(m) { "Hide images" } else { "Show images" }
+            pal_offer(mut table, mut hits, query, title, m.from_address, "", "pictures remote", photo_once(s, m))
+            if photo_retryable(s, m) {
+                pal_offer(mut table, mut hits, query, "Retry loading images", m.from_address, "", "try again", photo_try(s, m))
+            }
+            let sender = photo_sender(m)
+            if sender != "" {
+                pal_offer(mut table, mut hits, query, "Always show images from this sender", sender, "", "allow pictures", photo_always(s, m, sender))
+            }
+            break
+        }
+    }
+    let title = if s.dir.auto_images { "Stop loading images automatically" } else { "Load images automatically" }
+    pal_offer(mut table, mut hits, query, title, "Settings", "", "privacy pictures remote", photo_toggle(s))
+    pal_offer(mut table, mut hits, query, "Manage image senders", "Settings", "", "trusted senders pictures privacy", .Photos { step: .Senders })
+}
+
+fn photo_menu(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    for sender in s.photos.senders {
+        pal_offer(mut table, mut hits, query, sender, "Remove", "", "forget",
+            .Photos { step: .Forget { sender: sender.clone() } })
+    }
+}
+
+fn photo_empty(s: Shell) -> str {
+    if s.photos.pending { return "Loading senders…" }
+    if s.photos.failed { return "Couldn’t read image senders." }
+    if s.photos.senders.len() == 0 { return "No senders allowed yet." }
+    "No matching senders"
+}

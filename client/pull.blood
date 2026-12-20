@@ -1,0 +1,257 @@
+namespace crypt
+
+const RAW_LIMIT: u64 = 67_108_864
+
+/// Decode on the connection owner. The provider's opaque key identifies the
+/// copy; the RFC Message-ID and References identify replies across folders.
+fn received(key: str, uid: u32, thread: str, move bytes: Vec<u8>, date: i64, unread: bool, starred: bool,
+            places: Vec<str>) -> post.SyncItem {
+    let .Some(m) = letter.decode(bytes) else { return .Unreadable { key: key.clone(), large: false } }
+    let files: Vec<post.in_File> = []
+    for file in m.attachments {
+        files.push(post.in_File { name: file.name.clone(), mime: file.mime.clone(), data: file.data.clone() })
+    }
+    let text = if m.text == "" && m.html != "" { paper.render(m.html).text.clone() } else { m.text.clone() }
+    .Mail(post.SyncMail {
+        key: key.clone(), uid, thread: thread.clone(), mid: m.id.clone(), refs: m.references.clone(),
+        sender: m.sender.clone(), address: m.address.clone(), to: m.to.clone(), cc: m.cc.clone(),
+        subject: m.subject.clone(), date: if m.date_ms != 0 { m.date_ms.to_i64() } else { date },
+        text, html: m.html.clone(), unread, starred, places: places.clone(), files, source: move bytes
+    })
+}
+
+fn pull_items(mut db: sqlite.Db, batch: post.SyncBatch, mut result: Transfer)
+    needs { sqlite.SqliteSys, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    let then = std.sys.Clock.now()
+    let report = post.sync_apply(mut db, batch, wall_ms())?
+    let stop = std.sys.Clock.now()
+    if stop > then { result.max_commit_us = std.num.max<u64>(result.max_commit_us, (stop - then) / 1000) }
+    if !(batch.end is .Open) { result.pages += 1 }
+    result.complete = batch.end is .Complete { .. }
+    if report.missing.len() != 0 { fail post.stale() }
+    result.stored += report.stored
+    result.updated += report.changed + report.linked
+    result.removed += report.removed
+    result.skipped += report.unreadable
+}
+
+/// Commit a bounded working set. Open batches leave the last complete
+/// checkpoint in place: after a disconnect, fetching again is idempotent.
+fn pull_chunk(mut db: sqlite.Db, mut batch: post.SyncBatch, mut result: Transfer, mut size: u64)
+    needs { sqlite.SqliteSys, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    if batch.items.len() < 64 && size < 8_388_608 { return }
+    pull_items(mut db, batch, mut result)?
+    batch.reset = false
+    batch.items.clear()
+    size = 0
+}
+
+fn pull_end(end: provider.PageEnd) -> post.SyncEnd {
+    match end {
+        .More(cursor) => .More(cursor.clone())
+        .Complete(checkpoint) => .Complete(checkpoint.clone())
+    }
+}
+
+fn folder_role(folder: provider.ImapFolder) -> post.PlaceRole {
+    match provider.imap_folder_role(folder) {
+        .Inbox => .Inbox
+        .Sent => .Sent
+        .Trash => .Trash
+        .Drafts => .Drafts
+        .Junk => .Junk
+        .Archive | .All => .Archive
+        _ => .Custom
+    }
+}
+
+fn skip_visited(mut keys: Vec<str>, key: str) {
+    for i in 0..keys.len() {
+        if keys[i] == key { let _ = keys.remove(i) ?? ""; break }
+    }
+}
+
+/// A single broken message is not a failed page. Only malformed MIME and
+/// explicit size refusals are per-message. An interrupted session still
+/// fails the pull and keeps the previous complete checkpoint.
+fn imap_item(mut link: provider.ImapLink, place: provider.ImapPlace, key: str, mut size: u64)
+    -> post.SyncItem needs { provider.MailWire, std.sys.Clock } fails { provider.ProviderError } {
+    let .Some(parts) = provider.imap_key_parts(key) else { fail .Protocol }
+    if parts.validity != place.validity || parts.mailbox_key != place.key { fail .Protocol }
+    let raw = try { link.read(place, parts.uid, RAW_LIMIT)? } catch {
+        provider.ProviderError.Gone => return .Removed(key.clone())
+        provider.ProviderError.Limit => return .Unreadable { key: key.clone(), large: true }
+        _ => ?
+    }
+    size += raw.bytes.len()
+    received(key, parts.uid, "", move raw.bytes, raw.internal_ms ?? 0, raw.unread, raw.starred, [])
+}
+
+fn pull_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut result: Transfer)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let places: Vec<post.Place> = []
+    let selected = ""
+    let name = ""
+    for folder in link.folders() {
+        if !provider.imap_folder_selectable(folder) { continue }
+        let role = folder_role(folder)
+        let chosen = folder.name == login.folder || (role is .Inbox && login.folder.eq_ignore_ascii_case("INBOX"))
+        let key = if role is .Inbox { "INBOX" } else { post.sha256_hex(folder.name) }
+        if chosen { selected = key.clone(); name = folder.name.clone() }
+        places.push(post.Place { key, remote: folder.name.clone(), name: folder.name.clone(), role })
+    }
+    if selected == "" { fail provider.ProviderError.Gone }
+    result.labels = post.sync_places(mut db, login.account, places, false, wall_ms())?
+    let progress = post.sync_progress(mut db, login.account, selected)?
+    let known: Vec<provider.ImapSeen> = []
+    for row in post.sync_known(mut db, login.account, selected)? {
+        known.push(provider.ImapSeen { uid: row.uid, unread: row.unread, starred: row.starred })
+    }
+    for key in post.unreadable_known(mut db, login.account, selected)? {
+        if provider.imap_key_parts(key) is .Some(part) && part.validity == progress.validity && part.mailbox_key == selected {
+            known.push(provider.ImapSeen { uid: part.uid, unread: false, starred: false })
+        }
+    }
+    let checkpoint = if progress.resetting { "" } else { progress.checkpoint.clone() }
+    let pulled = link.sync(name, selected, checkpoint, known)?
+    if !pulled.consistent || pulled.validity == 0 { fail provider.ProviderError.Protocol }
+    if pulled.reset && login.head_only { fail provider.ProviderError.InvalidCheckpoint }
+    let place = provider.ImapPlace { key: selected.clone(), mailbox: name, validity: pulled.validity }
+    let batch = post.SyncBatch { account: login.account.clone(), place: selected, validity: pulled.validity, reset: pulled.reset }
+    let size: u64 = 0
+    let revisit: Vec<str> = if pulled.reset || login.head_only { [] } else { post.unreadable_due(mut db, login.account, place.key, wall_ms(), login.retry)? }
+    for change in pulled.page.changes {
+        match change {
+            .Present { key, .. } => {
+                let item = imap_item(mut link, place, key, mut size)?
+                batch.items.push(move item)
+                if revisit.len() > 0 { skip_visited(mut revisit, key) }
+            }
+            .Flags { key, unread, starred } => {
+                // Present and Flags arrive together for new UIDs. The body
+                // read above has fresher flags. No copy also means there
+                // is nowhere to apply flags for a still-unreadable UID.
+                if post.copy_cid(mut db, login.account, key)? is .Some(_) {
+                    batch.items.push(post.SyncItem.Flags { key: key.clone(), unread, starred })
+                }
+            }
+            .Removed(key) => {
+                if !pulled.reset { batch.items.push(post.SyncItem.Removed(key.clone())) }
+                if revisit.len() > 0 { skip_visited(mut revisit, key) }
+            }
+            _ => fail provider.ProviderError.Protocol
+        }
+        pull_chunk(mut db, mut batch, mut result, mut size)?
+    }
+    for key in revisit {
+        let item = imap_item(mut link, place, key, mut size)?
+        batch.items.push(move item)
+        pull_chunk(mut db, mut batch, mut result, mut size)?
+    }
+    batch.end = pull_end(pulled.page.end)
+    pull_items(mut db, batch, mut result)?
+}
+
+fn gmail_role(label: provider.GmailLabel) -> Option<post.PlaceRole> {
+    if !label.system { return .Some(.Custom) }
+    match label.id {
+        "INBOX" => .Some(.Inbox)
+        "DRAFT" => .Some(.Drafts)
+        "SENT" => .Some(.Sent)
+        "TRASH" => .Some(.Trash)
+        "SPAM" => .Some(.Junk)
+        _ => .None
+    }
+}
+
+/// A listing may overlap a deletion. Only an explicit disappearance removes
+/// the copy: authentication, quota and network failures stop the page.
+fn google_item(mut link: provider.GmailLink, token: str, key: str, known: bool, mut size: u64) -> post.SyncItem
+    needs { provider.MailWire, std.sys.Clock } fails { provider.ProviderError } {
+    let m = try {
+        if known { link.peek(token, key)? } else { link.read(token, key, RAW_LIMIT)? }
+    } catch {
+        provider.ProviderError.Gone => return .Removed(key.clone())
+        provider.ProviderError.Provider(f) => {
+            if f.kind == provider.FailureKind.NotFound && f.status == .Some(404) { return .Removed(key.clone()) }
+            fail provider.ProviderError.Provider(f.clone())
+        }
+        provider.ProviderError.Limit => {
+            if known { fail provider.ProviderError.Limit }
+            return .Unreadable { key: key.clone(), large: true }
+        }
+        _ => ?
+    }
+    if m.id != key { fail .Protocol }
+    let unread = m.labels.contains("UNREAD")
+    let starred = m.labels.contains("STARRED")
+    if known { return .Placed { key: key.clone(), places: m.labels.clone(), unread, starred } }
+    size += m.raw.len()
+    received(key, 0, m.thread, move m.raw, (m.internal_ms ?? 0).to_i64(), unread, starred, m.labels)
+}
+
+fn pull_google(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, mut result: Transfer)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let places: Vec<post.Place> = []
+    for label in link.labels(login.secret)? {
+        let .Some(role) = gmail_role(label) else { continue }
+        places.push(post.Place { key: label.id.clone(), remote: label.id.clone(), name: label.name.clone(), role })
+    }
+    result.labels = post.sync_places(mut db, login.account, places, false, wall_ms())?
+    let progress = post.sync_progress(mut db, login.account, "")?
+    let cursor = if progress.cursor != "" { progress.cursor.clone() } else { progress.checkpoint.clone() }
+    let revisit: Vec<str> = if login.head_only { [] } else { post.unreadable_due(mut db, login.account, "", wall_ms(), login.retry)? }
+    let restarted = false
+    loop {
+        let page = try { link.pull(login.secret, cursor, 100)? } catch {
+            provider.ProviderError.InvalidCheckpoint => {
+                if login.head_only || restarted || cursor == "" { fail provider.ProviderError.InvalidCheckpoint }
+                restarted = true
+                cursor = ""
+                continue
+            }
+            _ => ?
+        }
+        let batch = post.SyncBatch { account: login.account.clone(), reset: cursor == "" }
+        let size: u64 = 0
+        if cursor == "" { revisit.clear() }
+        for change in page.changes {
+            if revisit.len() > 0 {
+                match change {
+                    .Removed(key) | .Touched(key) | .Present { key, .. } | .Placements { key, .. } => skip_visited(mut revisit, key)
+                    _ => ()
+                }
+            }
+            let item: post.SyncItem = match change {
+                .Removed(key) => .Removed(key.clone())
+                .Present { key, .. } | .Touched(key) => {
+                    let known = post.copy_cid(mut db, login.account, key)? is .Some(_)
+                    google_item(mut link, login.secret, key, known, mut size)?
+                }
+                .Placements { key, places, unread, starred } => {
+                    if post.copy_cid(mut db, login.account, key)? is .None {
+                        google_item(mut link, login.secret, key, false, mut size)?
+                    } else { post.SyncItem.Placed { key: key.clone(), places: places.clone(), unread, starred } }
+                }
+                _ => fail provider.ProviderError.Protocol
+            }
+            batch.items.push(move item)
+            pull_chunk(mut db, mut batch, mut result, mut size)?
+        }
+        if page.end is .Complete(_) {
+            for key in revisit {
+                let item = google_item(mut link, login.secret, key, false, mut size)?
+                batch.items.push(move item)
+                pull_chunk(mut db, mut batch, mut result, mut size)?
+            }
+        }
+        batch.end = pull_end(page.end)
+        pull_items(mut db, batch, mut result)?
+        let .More(next) = page.end else { break }
+        if next == "" || next == cursor { fail provider.ProviderError.InvalidCheckpoint }
+        if login.page_limit != 0 && result.pages >= login.page_limit { break }
+        cursor = next.clone()
+    }
+}

@@ -1,0 +1,567 @@
+/// Deterministic, zero-AI sign-in code and magic-link strip for the reader header.
+/// Reuses `post.detail_signin_code` (`libs/post/detail_signin.blood`) for detection and mirrors
+/// Rust `crates/inbox-core/src/signin.rs` for extracting the code, same-domain HTTPS link, and
+/// service name. Impostor-flagged messages and messages sent by the user are never surfaced.
+namespace crypt
+
+const CS_TEXT_MAX: u64 = 16_384
+const CS_HTML_MAX: u64 = 262_144
+const CS_LINK_MAX: u64 = 2048
+const CS_BTN_H: f32 = 30.0
+
+/// Extracted sign-in action for one message.
+@derive(Clone, Eq)
+pub struct CodeInfo {
+    found: bool = false
+    code: str = ""
+    link: str = ""
+    service: str = ""
+}
+
+/// Per-reader cached extraction so `draw_keys` and `draw_code_strip` stay O(1) per frame.
+pub struct CodeCache {
+    msg_id: str = ""
+    doc_rev: u64 = 0
+    text_len: u64 = 0
+    html_len: u64 = 0
+    subject: str = ""
+    info: CodeInfo = CodeInfo {}
+}
+
+/// Actions for the sign-in code strip and its Settings toggle.
+@derive(Copy, Eq)
+pub enum CodeAct {
+    Copy
+    OpenLink
+    SetDoneOnCopy { on: bool }
+}
+
+fn cs_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+fn cs_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+fn cs_cut(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    s[0..s.floor_char_boundary(max)].clone()
+}
+
+fn cs_has_word(hay: str, needle: str) -> bool {
+    let m = needle.len()
+    if m == 0 { return true }
+    let n = hay.len()
+    let from: u64 = 0
+    while from <= n {
+        let at = hay.find_from(needle, from) ?? n
+        if at >= n { return false }
+        let before = at == 0 || !cs_alnum(hay.byte(at - 1))
+        let end = at + m
+        let after = end >= n || !cs_alnum(hay.byte(end))
+        if before && after { return true }
+        from = end
+    }
+    false
+}
+
+fn cs_device_sep(b: u8) -> bool {
+    cs_ws(b) || b == ',' || b == '.' || b == ':' || b == ';' || b == '(' || b == ')' || b == '"'
+}
+
+fn cs_device_code(subject: str, text: str) -> str {
+    let body = cs_cut(text, CS_TEXT_MAX)
+    let subj_low = std.text.ascii_lower_str(cs_cut(subject, 512))
+    let head_low = std.text.ascii_lower_str(cs_cut(body, 2048))
+    if !cs_has_word(subj_low, "device") && !cs_has_word(head_low, "device") { return "" }
+    let n = body.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && cs_device_sep(body.byte(i)) { i += 1 }
+        let a = i
+        while i < n && !cs_device_sep(body.byte(i)) { i += 1 }
+        let e = i
+        if e - a == 9 && body.byte(a + 4) == '-' {
+            let valid = true
+            let has_digit = false
+            for k in 0..9u64 {
+                if k == 4 { continue }
+                let c = body.byte(a + k)
+                let upper = c >= 'A' && c <= 'Z'
+                let digit = c >= '0' && c <= '9'
+                if digit { has_digit = true }
+                if !upper && !digit { valid = false }
+            }
+            if valid && has_digit { return body[a..e].clone() }
+        }
+    }
+    ""
+}
+
+fn cs_code_sep(b: u8) -> bool {
+    cs_ws(b) || b == ',' || b == '.' || b == ':' || b == ';'
+        || b == '(' || b == ')' || b == '"' || b == 39
+        || b == '<' || b == '>' || b == '[' || b == ']'
+}
+
+fn cs_trim_mark(b: u8) -> bool {
+    b == '-' || b == '#' || b == '*'
+}
+
+fn cs_all_digits(s: str, at: u64, end: u64) -> bool {
+    for k in at..end {
+        let b = s.byte(k)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+fn cs_four_digits(s: str, at: u64) -> u64 {
+    (s.byte(at) - '0').to_u64() * 1000
+        + (s.byte(at + 1) - '0').to_u64() * 100
+        + (s.byte(at + 2) - '0').to_u64() * 10
+        + (s.byte(at + 3) - '0').to_u64()
+}
+
+/// First standalone 4..=8 digit code (excluding 1990..=2099 years) or hyphenated 3-3 / 4-4 code.
+fn cs_numeric_code(s: str) -> str {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && cs_code_sep(s.byte(i)) { i += 1 }
+        let a = i
+        while i < n && !cs_code_sep(s.byte(i)) { i += 1 }
+        let e = i
+        while a < e && cs_trim_mark(s.byte(a)) { a += 1 }
+        while e > a && cs_trim_mark(s.byte(e - 1)) { e -= 1 }
+        if e <= a { continue }
+        let len = e - a
+        if len >= 4 && len <= 8 && cs_all_digits(s, a, e) {
+            if len == 4 {
+                let year = cs_four_digits(s, a)
+                if year >= 1990 && year <= 2099 { continue }
+            }
+            return s[a..e].clone()
+        }
+        if len == 7 && s.byte(a + 3) == '-' && cs_all_digits(s, a, a + 3) && cs_all_digits(s, a + 4, e) {
+            return s[a..e].clone()
+        }
+        if len == 9 && s.byte(a + 4) == '-' && cs_all_digits(s, a, a + 4) && cs_all_digits(s, a + 5, e) {
+            return s[a..e].clone()
+        }
+    }
+    ""
+}
+
+fn cs_registrable(domain: str) -> str {
+    let d = std.text.ascii_lower_str(std.text.trim(domain).clone())
+    while d.len() > 0 && d.byte(d.len() - 1) == '.' { d = d[0..d.len() - 1].clone() }
+    let raw = d.split(".")
+    let labels: Vec<str> = []
+    for part in raw {
+        if part.len() > 0 { labels.push(part.clone()) }
+    }
+    let n = labels.len()
+    if n == 0 { return "" }
+    let two_level = false
+    if n >= 3 && labels[n - 1].len() == 2 {
+        let sld = labels[n - 2]
+        if sld == "co" || sld == "com" || sld == "org" || sld == "net"
+            || sld == "ac" || sld == "gov" || sld == "ne" || sld == "or" {
+            two_level = true
+        }
+    }
+    let keep: u64 = if two_level { 3 } else { 2 }
+    let start: u64 = if n > keep { n - keep } else { 0 }
+    let out: Vec<str> = []
+    for i in start..n { out.push(labels[i].clone()) }
+    std.text.join(out, ".")
+}
+
+/// Host of an `https://` URL, rejecting userinfo or empty/dotless hosts.
+fn cs_https_host(url: str) -> str {
+    if url.len() <= 8 || !url.starts_with("https://") { return "" }
+    let end: u64 = 8
+    while end < url.len() {
+        let b = url.byte(end)
+        if b == '/' || b == '?' || b == '#' { break }
+        if b == '@' { return "" }
+        end += 1
+    }
+    let auth = url[8..end].clone()
+    let colon = auth.find_from(":", 0) ?? auth.len()
+    let host = auth[0..colon].clone()
+    if host.len() == 0 || !host.contains(".") { return "" }
+    host
+}
+
+fn cs_own_domain(url: str, from_address: str) -> bool {
+    let host = cs_https_host(url)
+    if host.len() == 0 { return false }
+    let at = from_address.find_from("@", 0) ?? from_address.len()
+    if at + 1 >= from_address.len() { return false }
+    let from_dom = from_address[at + 1..from_address.len()].clone()
+    let r_host = cs_registrable(host)
+    let r_from = cs_registrable(from_dom)
+    r_host.len() > 0 && r_host == r_from
+}
+
+fn cs_decode_entities(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == '&' {
+            let rest = s[i..n]
+            if rest.starts_with("&amp;") { out.push_byte('&'); i += 5; continue }
+            if rest.starts_with("&#38;") { out.push_byte('&'); i += 5; continue }
+            if rest.starts_with("&quot;") { out.push_byte('"'); i += 6; continue }
+            if rest.starts_with("&#39;") { out.push_byte(39); i += 5; continue }
+            if rest.starts_with("&nbsp;") { out.push_byte(' '); i += 6; continue }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn cs_strip_and_collapse(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let inside = false
+    let prev_ws = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '<' { inside = true; continue }
+        if b == '>' { inside = false; continue }
+        if inside { continue }
+        if cs_ws(b) {
+            if !prev_ws { out.push_byte(' '); prev_ws = true }
+        } else {
+            out.push_byte(b)
+            prev_ws = false
+        }
+    }
+    let text = out.to_str() ?? ""
+    if text.len() > 0 && text.byte(text.len() - 1) == ' ' {
+        return text[0..text.len() - 1].clone()
+    }
+    text
+}
+
+fn cs_is_button(words: str) -> bool {
+    words.starts_with("sign in") || words.starts_with("sign-in")
+        || words.starts_with("log in") || words.starts_with("log-in")
+        || words.starts_with("login") || words.starts_with("verify")
+        || words.starts_with("confirm") || words.starts_with("continue to")
+        || words.starts_with("continue signing in")
+        || words.starts_with("open magic link") || words.starts_with("magic link")
+}
+
+fn cs_has_link_lead(s: str) -> bool {
+    s.contains("sign in") || s.contains("signing in")
+        || s.contains("log in") || s.contains("login")
+        || s.contains("magic link") || s.contains("verify")
+        || s.contains("confirm")
+}
+
+fn cs_html_link(html: str, from_address: str) -> str {
+    if html.len() == 0 { return "" }
+    let slice = cs_cut(html, CS_HTML_MAX)
+    let low = std.text.ascii_lower_str(slice.clone())
+    let n = low.len()
+    let from_at: u64 = 0
+    while from_at < n {
+        let at = low.find_from("<a", from_at) ?? n
+        if at >= n { break }
+        from_at = at + 2
+        if from_at < n && !cs_ws(low.byte(from_at)) && low.byte(from_at) != '>' { continue }
+        let close = low.find_from(">", at) ?? n
+        if close >= n { break }
+        let h = low.find_from("href=", at + 2) ?? n
+        while h < close && h > 0 && !cs_ws(low.byte(h - 1)) {
+            h = low.find_from("href=", h + 5) ?? n
+        }
+        if h >= close { continue }
+        let val_start = h + 5
+        while val_start < close && cs_ws(slice.byte(val_start)) { val_start += 1 }
+        if val_start >= close { continue }
+        let q = slice.byte(val_start)
+        let href_raw = ""
+        if q == '"' || q == 39 {
+            let v0 = val_start + 1
+            let v1 = v0
+            while v1 < close && slice.byte(v1) != q { v1 += 1 }
+            href_raw = slice[v0..v1].clone()
+        } else {
+            let v1 = val_start
+            while v1 < close && !cs_ws(slice.byte(v1)) { v1 += 1 }
+            href_raw = slice[val_start..v1].clone()
+        }
+        let end = low.find_from("</a", close + 1) ?? n
+        if end >= n { continue }
+        let href = std.text.trim(cs_decode_entities(std.text.trim(href_raw).clone())).clone()
+        if href.len() == 0 || href.len() > CS_LINK_MAX || !cs_own_domain(href, from_address) { continue }
+        let inner = slice[close + 1..end].clone()
+        let words = std.text.ascii_lower_str(cs_strip_and_collapse(cs_decode_entities(inner)))
+        if cs_is_button(words) && url_for_open(href) is .Some(safe) { return safe }
+    }
+    ""
+}
+
+fn cs_url_stop(b: u8) -> bool {
+    cs_ws(b) || b == '<' || b == '>' || b == ')' || b == '"' || b == 39
+}
+
+fn cs_text_link(text: str, from_address: str) -> str {
+    if text.len() == 0 { return "" }
+    let slice = cs_cut(text, CS_TEXT_MAX)
+    let low = std.text.ascii_lower_str(slice.clone())
+    let n = low.len()
+    let at: u64 = 0
+    while at < n {
+        let i = low.find_from("https://", at) ?? n
+        if i >= n { break }
+        at = i + 8
+        let e = at
+        while e < n && !cs_url_stop(slice.byte(e)) { e += 1 }
+        while e > at {
+            let last = slice.byte(e - 1)
+            if last == ':' || last == '.' || last == ',' || last == ';' { e -= 1 } else { break }
+        }
+        let url = slice[i..e].clone()
+        if url.len() > CS_LINK_MAX || !cs_own_domain(url, from_address) { continue }
+        let b: u64 = if i > 160 { i - 160 } else { 0 }
+        b = low.floor_char_boundary(b)
+        if cs_has_link_lead(low[b..i].clone()) && url_for_open(url) is .Some(safe) { return safe }
+    }
+    ""
+}
+
+fn cs_clean_service(raw: str) -> str {
+    let t = std.text.trim(raw)
+    let e = t.len()
+    while e > 0 {
+        let b = t.byte(e - 1)
+        if b == '.' || b == '!' || b == ':' { e -= 1 } else { break }
+    }
+    let out = std.bytes.Bytes.with_capacity(40)
+    for i in 0..e {
+        let b = t.byte(i)
+        if out.len() >= 40 && !ui.utf8_is_cont(b) { break }
+        if b >= 32 && b != 127 { out.push_byte(b) }
+    }
+    std.text.trim(out.to_str() ?? "").clone()
+}
+
+fn cs_service(subject: str, sender: str) -> str {
+    let low = std.text.ascii_lower_str(cs_cut(subject, 512))
+    let leads: [str; 4] = ["sign in to ", "log in to ", "login to ", "signing in to "]
+    for lead in leads {
+        let m = lead.len()
+        let found: i64 = -1
+        let from: u64 = 0
+        while from < low.len() {
+            let at = low.find_from(lead, from) ?? low.len()
+            if at >= low.len() { break }
+            found = at.to_i64()
+            from = at + m
+        }
+        if found >= 0 {
+            let start = found.to_u64() + m
+            if start < subject.len() {
+                let name = cs_clean_service(subject[start..subject.len()].clone())
+                if name.len() > 0 { return name }
+            }
+        }
+    }
+    let fallback = cs_clean_service(sender)
+    if fallback.len() > 0 { fallback } else { "Sign-in" }
+}
+
+/// Deterministic extraction for one message, reusing `post.detail_signin_code`.
+pub fn code_extract_msg(subject: str, msg: Message) -> CodeInfo {
+    if msg.from_me || msg.state != TextState.Here || !(msg.impostor is .None) { return CodeInfo {} }
+    let body = if msg.text.len() > 0 { msg.text.clone() }
+        else if msg.doc_ready && msg.doc.text.len() > 0 { msg.doc.text.clone() }
+        else { msg.preview.clone() }
+    if !post.detail_signin_code(subject, body) { return CodeInfo {} }
+    let code = cs_device_code(subject, body)
+    if code.len() == 0 { code = cs_numeric_code(cs_cut(subject, 512)) }
+    if code.len() == 0 { code = cs_numeric_code(cs_cut(body, 2048)) }
+    let link = cs_html_link(msg.html, msg.from_address)
+    if link.len() == 0 { link = cs_text_link(body, msg.from_address) }
+    if code.len() == 0 && link.len() == 0 { return CodeInfo {} }
+    let sender = if msg.from_name.len() > 0 { msg.from_name } else { msg.from_address }
+    CodeInfo { found: true, code, link, service: cs_service(subject, sender) }
+}
+
+/// On-demand extraction for the active/focused message in the reader.
+pub fn code_extract_target(s: Shell) -> CodeInfo {
+    if !s.reader.open { return CodeInfo {} }
+    let .Some(i) = rk_target(s) else { return CodeInfo {} }
+    let msg = s.reader.messages[i]
+    let c = s.reader.code
+    if c.msg_id == msg.id && c.msg_id.len() > 0 && c.doc_rev == msg.doc_rev
+        && c.text_len == msg.text.len() && c.html_len == msg.html.len() && c.subject == s.reader.title {
+        return c.info.clone()
+    }
+    code_extract_msg(s.reader.title, msg)
+}
+
+/// Refreshes `s.reader.code` before drawing (`shell.blood` `prepare`). True when it changed.
+pub fn code_prepare(mut s: Shell) -> bool {
+    if !s.reader.open || s.reader.messages.len() == 0 {
+        if s.reader.code.info.found || s.reader.code.msg_id.len() > 0 {
+            s.reader.code = CodeCache {}
+            return true
+        }
+        return false
+    }
+    let .Some(i) = rk_target(s) else { return false }
+    let msg = s.reader.messages[i]
+    if s.reader.code.msg_id == msg.id && s.reader.code.doc_rev == msg.doc_rev
+        && s.reader.code.text_len == msg.text.len() && s.reader.code.html_len == msg.html.len()
+        && s.reader.code.subject == s.reader.title {
+        return false
+    }
+    let info = code_extract_msg(s.reader.title, msg)
+    let changed = info != s.reader.code.info
+    s.reader.code = CodeCache {
+        msg_id: msg.id.clone(), doc_rev: msg.doc_rev
+        text_len: msg.text.len(), html_len: msg.html.len()
+        subject: s.reader.title.clone(), info
+    }
+    changed
+}
+
+/// Cached sign-in info for the active reader message (O(1) during draw).
+pub fn code_current(s: Shell) -> CodeInfo {
+    if !s.reader.open || !s.reader.code.info.found { return CodeInfo {} }
+    s.reader.code.info.clone()
+}
+
+/// Quiet Rune-styled action strip under the reader subject when the active message holds a
+/// sign-in code or same-domain HTTPS sign-in link.
+pub fn draw_code_strip(s: Shell, k: Look, measure: f32, mut v: ui.slab.View<Act>) {
+    let info = code_current(s)
+    if !info.found { return }
+    let wrap = v.col("code_strip", .Fill, .Hug, 0.0)
+    v.pad(insets(RD_BLEED, 14.0, RD_BLEED, 0.0))
+    let bar = v.aligned("bar", .Fill, .Hug, 8.0, .Center)
+    let floor = well_style(k, k.well_tray, R_WELL)
+    v.style(ui.slab.Style { pad: insets(12.0, 8.0, 12.0, 8.0), ..floor })
+    symbol(mut v, "icon", if info.code.len() > 0 { "key" } else { "link" }, 14.0, 13.0, k.muted)
+    let both = info.code.len() > 0 && info.link.len() > 0
+    if info.service.len() > 0 && measure >= (if both { 540.0 } else { 380.0 }) {
+        line(mut v, "who", info.service, .Fill, LH_ROW, font(PT_META, ui.FACE_MEDIUM), k.muted)
+    } else {
+        v.spacer("gap", .Fill, .Fixed(1.0))
+    }
+    let show_caps = measure >= (if both { 580.0 } else { 420.0 })
+    if info.code.len() > 0 {
+        let _ = key_button(mut v, "copy_code", "Copy code ${info.code}", CS_BTN_H, s,
+            Act.Code { act: CodeAct.Copy })
+        rd_centre(CS_BTN_H, mut v)
+        if show_caps { pal_caps(k, "⇧ ⌘ C", mut v) }
+    }
+    if info.link.len() > 0 {
+        let _ = key_button(mut v, "open_link", "Open sign-in link", CS_BTN_H, s,
+            Act.Code { act: CodeAct.OpenLink })
+        rd_centre(CS_BTN_H, mut v)
+        if show_caps { pal_caps(k, "⇧ ⌘ O", mut v) }
+    }
+    v.end(move bar)
+    v.end(move wrap)
+}
+
+/// Shortcuts for the sign-in strip, strictly outside compose so `⇧⌘C` / `⇧⌘O` never collide
+/// with the composer's Add Cc and Focus To.
+pub fn code_keys(s: Shell, mut b: KeyBinder, mut v: ui.slab.View<Act>) {
+    if !s.reader.open || s.draft.open || s.covered() || s.typing || s.folders_open { return }
+    let info = code_current(s)
+    if !info.found { return }
+    let both = ui.slab.Mods { cmd: true, shift: true }
+    if info.code.len() > 0 {
+        fixed(mut b, mut v, .Char { ch: 'c' }, both, Act.Code { act: CodeAct.Copy })
+        fixed(mut b, mut v, .Char { ch: 'C' }, both, Act.Code { act: CodeAct.Copy })
+    }
+    if info.link.len() > 0 {
+        fixed(mut b, mut v, .Char { ch: 'o' }, both, Act.Code { act: CodeAct.OpenLink })
+        fixed(mut b, mut v, .Char { ch: 'O' }, both, Act.Code { act: CodeAct.OpenLink })
+    }
+}
+
+/// Command palette rows for the active message's sign-in code / link (outside compose only).
+pub fn code_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if !s.reader.open || s.draft.open { return }
+    let info = code_extract_target(s)
+    if !info.found { return }
+    if info.code.len() > 0 {
+        pal_offer(mut table, mut hits, query, "Copy code ${info.code}", info.service, "⇧ ⌘ C",
+            "otp 2fa verification sign-in login passcode", Act.Code { act: CodeAct.Copy })
+    }
+    if info.link.len() > 0 {
+        pal_offer(mut table, mut hits, query, "Open sign-in link", info.service, "⇧ ⌘ O",
+            "magic link sign-in login verify", Act.Code { act: CodeAct.OpenLink })
+    }
+}
+
+pub fn code_reduce(mut s: Shell, act: CodeAct) {
+    match act {
+        .SetDoneOnCopy { on } => { s.prefs.code_done_on_copy = on }
+        .Copy => {
+            if !s.reader.open || s.draft.open { return }
+            let info = code_extract_target(s)
+            if info.code.len() == 0 { return }
+            s.copy_next = info.code.clone()
+            s.copy_notice = "Copied ${info.code}"
+            if s.prefs.code_done_on_copy && !s.reader.key.none() {
+                s.copy_archive = s.reader.key.clone()
+            } else {
+                s.copy_archive = Key {}
+            }
+        }
+        .OpenLink => {
+            if !s.reader.open || s.draft.open { return }
+            let info = code_extract_target(s)
+            if info.link.len() == 0 { return }
+            if url_for_open(info.link) is .Some(url) {
+                if s.urls.len() < URLS_MAX { s.urls.push(url.clone()) }
+                else { s.say("Too many links are opening. Try again.", .Warn, "", .Nothing, 5000) }
+            } else {
+                s.say("That sign-in link can't be opened.", .Warn, "", .Nothing, 5000)
+            }
+        }
+    }
+}
+
+/// Called by the live window host (`host.blood`) immediately after `clipboard_write` succeeds.
+/// Archives the sign-in code's conversation with Undo when "Done once copied" is enabled.
+pub fn code_after_copy(mut s: Shell) {
+    if !s.prefs.code_done_on_copy || s.copy_archive.none() {
+        s.copy_archive = Key {}
+        return
+    }
+    let key = s.copy_archive.clone()
+    s.copy_archive = Key {}
+    if !deed_leaves(s, .Archive) { return }
+    if edit_refusal(s, key.account, mail_deed(.Archive)) != "" { return }
+    let .Some(i) = s.row_of(key) else { return }
+    let unread = s.rows[i].unread
+    let read_on = s.reader.open && s.reader.key.same(key)
+    let ticket = s.next_ticket
+    s.next_ticket += 1
+    let fold = feed_groups_unfold(mut s)
+    let removed = rows_take(mut s, key)
+    if s.list.total > 0 { s.list.total -= 1 }
+    if unread { red_count(mut s, false) }
+    feed_groups_refold(mut s, move fold, FgHow.Stay)
+    if s.undo.len() >= 50 { let _ = s.undo.remove(0) ?? UndoItem {} }
+    s.undo.push(UndoItem { ticket, key: key.clone(), verb: .Archive, removed })
+    request(mut s, .Mail { key, verb: .Archive, ticket })
+    s.say("Copied and marked done", .Quiet, "Undo", .Undo, 5000)
+    if read_on {
+        if s.cursor_row() is .Some(_) { red_open(mut s) } else { red_leave(mut s) }
+    }
+}

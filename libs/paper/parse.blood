@@ -1,0 +1,706 @@
+/// One pass over a bounded HTML buffer. Names and attribute values on the scanner and
+/// open-element stack are byte ranges in the input, never slices into a growing buffer.
+namespace paper
+
+@derive(Copy)
+priv struct prs_Attr {
+    name: Span
+    value: Span
+}
+
+@derive(Copy)
+priv struct prs_Token {
+    name: Span
+    stop: u64
+    closing: bool
+    single: bool
+}
+
+@derive(Copy, Eq)
+priv enum prs_Group { Plain, Head, Body, Foot }
+
+@derive(Copy)
+priv struct prs_Frame {
+    ix: u64
+    name: Span
+    shape: Tag = Tag.Block
+    /// The fill known to lie under this element's text, 0 when it cannot be known.
+    ground: u32 = 0
+    /// Its text colour is transparent.
+    gone: bool = false
+    group: prs_Group
+}
+
+/// What lies under an element's text and whether its ink is transparent: what its text nodes
+/// are judged by.
+@derive(Copy)
+priv struct prs_Under {
+    ground: u32 = 0
+    gone: bool = false
+}
+
+// Deferred matching also covers stylesheets that follow the elements they hide.
+// Only these attribute ranges are revisited; markup is never tokenized twice.
+@derive(Copy)
+priv struct prs_Target {
+    ix: u64
+    tag: Span
+    value: Span
+    id: bool
+}
+
+priv struct prs_Tree {
+    rules: css_Rules
+    targets: Vec<prs_Target>
+    /// Wrappers hidden only because their text has the colour of its inherited ground. They are
+    /// shown again when a style sheet turns out to paint backgrounds this parser does not apply.
+    suspects: Vec<u32>
+    dom: Dom
+    stack: Vec<prs_Frame>
+    out: std.bytes.Bytes
+    excess: u64 = 0
+}
+
+priv fn prs_span(a: u64, b: u64) -> Span { Span { at: a.to_u32(), len: (b - a).to_u32() } }
+
+priv fn prs_space(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && is_space(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn prs_after(s: str, at: u64, b: u8) -> u64 {
+    let i = std.bytes.find_byte(s, at, s.len(), b)
+    if i < s.len() { i + 1 } else { i }
+}
+
+// Start inside the comment. Also handles the short, abruptly closed forms.
+priv fn prs_comment(s: str, at: u64) -> u64 {
+    if word_at(s, at, ">") { return at + 1 }
+    if word_at(s, at, "->") { return at + 2 }
+    let i = at
+    while i < s.len() {
+        if s.byte(i) == '-' {
+            if word_at(s, i, "-->") { return i + 3 }
+            if word_at(s, i, "--!>") { return i + 4 }
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn prs_markup(s: str, at: u64) -> bool {
+    if at + 1 >= s.len() { return false }
+    let b = s.byte(at + 1)
+    is_alpha(b) || b == '!' || b == '?' || b == '/'
+}
+
+// Ignore unrelated attributes as they pass. This vector is bounded by the vocabulary,
+// even on a token with hundreds of thousands of duplicate or invented attributes.
+priv fn prs_attr(s: str, mut attrs: Vec<prs_Attr>, key: Span, value: Span) {
+    if key.len > 10 { return }
+    let a = key.at.to_u64()
+    let b = key.stop()
+    let wanted = word_is(s, a, b, "style") || word_is(s, a, b, "class") || word_is(s, a, b, "id")
+        || word_is(s, a, b, "background")
+        || word_is(s, a, b, "href") || word_is(s, a, b, "src") || word_is(s, a, b, "alt") || word_is(s, a, b, "title")
+        || word_is(s, a, b, "width") || word_is(s, a, b, "height") || word_is(s, a, b, "align")
+        || word_is(s, a, b, "bgcolor") || word_is(s, a, b, "color") || word_is(s, a, b, "text")
+        || word_is(s, a, b, "size") || word_is(s, a, b, "face") || word_is(s, a, b, "border")
+        || word_is(s, a, b, "colspan") || word_is(s, a, b, "start") || word_is(s, a, b, "value")
+        || word_is(s, a, b, "type") || word_is(s, a, b, "role") || word_is(s, a, b, "hidden")
+    if !wanted { return }
+    for attr in attrs {
+        let old = attr.name
+        if s[a..b].eq_ignore_ascii_case(s[old.at.to_u64()..old.stop()]) { return }
+    }
+    attrs.push(prs_Attr { name: key, value })
+}
+
+// A quote is special only immediately after an attribute's equals sign. Any unfinished
+// token consumes the remainder: the caller never restarts a search at an inner '<'.
+priv fn prs_token(s: str, at: u64, mut attrs: Vec<prs_Attr>) -> Option<prs_Token> {
+    attrs.clear()
+    let closing = s.byte(at + 1) == '/'
+    let start = at + if closing { 2 } else { 1 }
+    let i = start
+    while i < s.len() && !is_space(s.byte(i)) && s.byte(i) != '>' && s.byte(i) != '/' { i += 1 }
+    let name = prs_span(start, i)
+    while i < s.len() {
+        i = prs_space(s, i)
+        if i == s.len() { break }
+        let b = s.byte(i)
+        if b == '>' || (b == '/' && word_at(s, i, "/>")) {
+            let stop = i + if b == '>' { 1 } else { 2 }
+            return .Some(prs_Token { name, stop, closing, single: b == '/' })
+        }
+        if b == '/' || b == '=' {
+            i += 1
+            continue
+        }
+        let a = i
+        while i < s.len() {
+            let k = s.byte(i)
+            if is_space(k) || k == '=' || k == '>' || k == '/' { break }
+            i += 1
+        }
+        let key = prs_span(a, i)
+        i = prs_space(s, i)
+        let value = Span {}
+        if i < s.len() && s.byte(i) == '=' {
+            i = prs_space(s, i + 1)
+            if i == s.len() { break }
+            let q = s.byte(i)
+            if q == '"' || q == 39 {
+                let from = i + 1
+                i = std.bytes.find_byte(s, from, s.len(), q)
+                if i == s.len() { break }
+                value = prs_span(from, i)
+                i += 1
+            } else {
+                let from = i
+                while i < s.len() && !is_space(s.byte(i)) && s.byte(i) != '>' { i += 1 }
+                value = prs_span(from, i)
+            }
+        }
+        if !closing { prs_attr(s, mut attrs, key, value) }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+priv enum prs_Kind {
+    Flow
+    Skip
+    Void
+    Raw
+    Pass
+    Group
+    Body
+}
+
+priv fn prs_kind(name: str) -> prs_Kind {
+    match name {
+        "script" | "style" | "title" | "textarea" | "noembed" | "noframes" | "iframe" | "noscript" => .Raw
+        "meta" | "link" | "base" | "frame" | "embed" | "param" | "source" | "track" | "area" | "input" | "col" => .Void
+        "frameset" | "object" | "applet" | "template" | "svg" | "math" | "canvas" | "video" | "audio"
+        | "map" | "select" | "option" | "optgroup" | "datalist" | "progress" | "meter" | "colgroup" => .Skip
+        "html" | "head" | "picture" | "wbr" => .Pass
+        "body" => .Body
+        "thead" | "tbody" | "tfoot" => .Group
+        _ => .Flow
+    }
+}
+
+// Keep the semantic shape for scope searches even for orphan rows/cells, whose output
+// tag is Block. Unknown and namespaced elements carry style but add no layout of their own.
+priv fn prs_shape(name: str) -> Tag {
+    match name {
+        "div" | "section" | "article" | "aside" | "header" | "footer" | "main" | "nav" | "figure"
+        | "figcaption" | "hgroup" | "details" | "summary" | "dialog" | "form" | "fieldset" | "dl"
+        | "center" | "address" => .Block
+        "p" => .Para
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => .Heading
+        "pre" | "listing" | "plaintext" | "xmp" => .Pre
+        "blockquote" => .Quote
+        "ul" | "menu" | "dir" => .List
+        "ol" => .OList
+        "li" => .Item
+        "dt" => .Term
+        "dd" => .Desc
+        "table" => .Table
+        "tr" => .Row
+        "td" => .Cell
+        "th" => .HeadCell
+        "caption" => .Caption
+        "hr" => .Rule
+        "br" => .Break
+        "img" | "image" => .Image
+        "a" => .Link
+        _ => .Inline
+    }
+}
+
+priv fn prs_defaults(mut n: Node, name: str) {
+    match n.tag {
+        .Heading => {
+            n.n = (name.byte(1) - '0').to_u32()
+            n.ink.flags |= INK_BOLD
+        }
+        .Pre => n.ink.flags |= INK_MONO | INK_PRE
+        .OList => n.n = 1
+        .Cell | .HeadCell => {
+            n.n = 1
+            if n.tag is .HeadCell { n.ink.flags |= INK_BOLD }
+        }
+        _ => ()
+    }
+    match name {
+        "center" => n.ink.align = ALIGN_CENTER
+        "address" | "i" | "em" | "cite" | "dfn" | "var" => n.ink.flags |= INK_ITALIC
+        "b" | "strong" => n.ink.flags |= INK_BOLD
+        "u" | "ins" => n.ink.flags |= INK_UNDER
+        "s" | "strike" | "del" => n.ink.flags |= INK_STRIKE
+        "code" | "kbd" | "samp" | "tt" => n.ink.flags |= INK_MONO
+        "sub" | "sup" | "small" => {
+            if name == "sub" { n.ink.flags |= INK_SUB }
+            if name == "sup" { n.ink.flags |= INK_SUP }
+            n.ink.size = (n.ink.size * 5 + 3) / 6
+        }
+        "big" => {
+            n.ink.size = (n.ink.size * 6 + 2) / 5
+            if n.ink.size > 200 { n.ink.size = 200 }
+        }
+        "mark" => n.fill = rgb(255, 240, 130)
+        _ => ()
+    }
+}
+
+// Close index `depth` of the stack and everything deeper.
+priv fn prs_close(mut t: prs_Tree, depth: u64) {
+    let end = t.dom.nodes.len().to_u32()
+    for i in depth..t.stack.len() {
+        let ix = t.stack[i].ix
+        t.dom.nodes[ix].end = end
+    }
+    t.stack.truncate(depth)
+}
+
+priv fn prs_end(mut t: prs_Tree, s: str, name: str) {
+    if name == "hr" || name == "img" || name == "image" { return }
+    if t.excess > 0 {
+        t.excess -= 1
+        return
+    }
+    let table_end = name == "table" || name == "tr"
+    let i = t.stack.len()
+    while i > 1 {
+        i -= 1
+        let f = t.stack[i]
+        if (f.name.len == 0 && name == "tr") || s[f.name.at.to_u64()..f.name.stop()].eq_ignore_ascii_case(name) {
+            prs_close(mut t, i)
+            return
+        }
+        if f.shape is .Table { break }
+        if !table_end && (f.shape is .Cell | .HeadCell | .Caption) { break }
+    }
+}
+
+priv fn prs_imply(mut t: prs_Tree, target: Tag) {
+    let i = t.stack.len()
+    while i > 1 {
+        i -= 1
+        let tag = t.stack[i].shape
+        if tag is .Cell | .HeadCell | .Caption | .Table { break }
+        if target is .Item && (tag is .List | .OList) { break }
+        if tag == target || ((target is .Term | .Desc) && (tag is .Term | .Desc)) {
+            prs_close(mut t, i)
+            return
+        }
+    }
+}
+
+priv fn prs_table(t: prs_Tree) -> u64 {
+    let i = t.stack.len()
+    while i > 1 {
+        i -= 1
+        if t.stack[i].shape is .Table { return i }
+    }
+    0
+}
+
+priv fn prs_group(mut t: prs_Tree, name: str, closing: bool) {
+    let table = prs_table(t)
+    if table == 0 { return }
+    let group: prs_Group = match name {
+        "thead" => .Head
+        "tfoot" => .Foot
+        _ => .Body
+    }
+    if closing && t.stack[table].group != group { return }
+    prs_close(mut t, table + 1)
+    t.stack[table].group = if closing { .Plain } else { group }
+}
+
+/// Appends the text node `out[a..b]` under `parent`, joining it to the text just before it.
+priv fn prs_say(mut t: prs_Tree, parent: u64, a: u64, b: u64) {
+    if b <= a { return }
+    let ix = t.dom.nodes.len()
+    let prev = t.dom.nodes[ix - 1]
+    if prev.tag is .Text && prev.parent.to_u64() == parent && prev.text.stop() == a {
+        t.dom.nodes[ix - 1].text.len = prev.text.len + (b - a).to_u32()
+        return
+    }
+    if ix >= MAX_NODES {
+        t.dom.truncated = true
+        return
+    }
+    let ink = t.dom.nodes[parent].ink
+    t.dom.nodes.push(Node { tag: .Text, text: prs_span(a, b), parent: parent.to_u32(), ink, end: (ix + 1).to_u32() })
+}
+
+/// Appends `out[a..b]` as text nobody can see: inside a hidden wrapper of its own, so the
+/// composer leaves it out and counts it, and nothing beside it is touched.
+priv fn prs_veil(mut t: prs_Tree, parent: u64, a: u64, b: u64, suspect: bool) {
+    let ix = t.dom.nodes.len()
+    if ix + 2 > MAX_NODES {
+        t.dom.truncated = true
+        return
+    }
+    let ink = t.dom.nodes[parent].ink
+    let end = (ix + 2).to_u32()
+    t.dom.nodes.push(Node { tag: .Inline, parent: parent.to_u32(), ink, flags: BOX_HIDDEN, end })
+    t.dom.nodes.push(Node { tag: .Text, text: prs_span(a, b), parent: ix.to_u32(), ink, end })
+    if suspect { t.suspects.push(ix.to_u32()) }
+}
+
+/// Whether `out[a..b]` holds nothing to see: only spaces and no-break spaces.
+priv fn prs_blank(out: std.bytes.Bytes, a: u64, b: u64) -> bool {
+    let i = a
+    while i < b {
+        let c = out.byte(i)
+        if is_space(c) { i += 1 }
+        else if c == 194 && i + 1 < b && out.byte(i + 1) == 160 { i += 2 }
+        else { return false }
+    }
+    true
+}
+
+priv fn prs_text(mut t: prs_Tree, s: str, raw: bool) {
+    let a = t.out.len()
+    ent_write(mut t.out, s, if raw { .Raw } else { .Text })
+    let b = t.out.len()
+    if b == a { return }
+    let top = t.stack[t.stack.len() - 1]
+    let parent = top.ix
+    if t.dom.nodes[parent].tag is .Table | .Row {
+        let i = a
+        while i < b && is_space(t.out.byte(i)) { i += 1 }
+        if i == b {
+            t.out.truncate(a)
+            return
+        }
+    }
+    // Text is judged by its own ink, never its element: a cell set in a size of 0 to close the
+    // gaps between its pictures, or a link coloured like its page around a logo, hides its
+    // words and nothing else.
+    let ink = t.dom.nodes[parent].ink
+    if ink.size <= 1 {
+        if prs_blank(t.out, a, b) { t.out.truncate(a) }
+        else { prs_veil(mut t, parent, a, b, false) }
+        return
+    }
+    let faint = ink.color != 0 && top.ground != 0 && contrast(ink.color, top.ground) < 1.12
+    if (top.gone || faint) && !prs_blank(t.out, a, b) {
+        // The spaces around unseen words still part the words beside them.
+        let from = a
+        while from < b && is_space(t.out.byte(from)) { from += 1 }
+        let to = b
+        while to > from && is_space(t.out.byte(to - 1)) { to -= 1 }
+        prs_say(mut t, parent, a, from)
+        prs_veil(mut t, parent, from, to, !top.gone)
+        prs_say(mut t, parent, to, b)
+        return
+    }
+    prs_say(mut t, parent, a, b)
+}
+
+priv fn prs_add(mut t: prs_Tree, n: Node, shape: Tag, key: Span, leaf: bool, under: prs_Under) {
+    let ix = t.dom.nodes.len()
+    t.dom.nodes.push(Node { end: (ix + 1).to_u32(), ..n })
+    if !leaf { t.stack.push(prs_Frame { ix, name: key, shape, ground: under.ground, gone: under.gone, group: .Plain }) }
+}
+
+// Normalize the table spine while it is still open. A cell start first closes the
+// previous cell, and a section or row start closes the row. Nested tables have their own row group.
+priv fn prs_cell_parent(mut t: prs_Tree, shape: Tag, table: u64) {
+    let cell = shape is .Cell | .HeadCell
+    let i = t.stack.len()
+    while i > table + 1 {
+        i -= 1
+        let tag = t.stack[i].shape
+        if tag is .Row {
+            prs_close(mut t, if cell { i + 1 } else { i })
+            return
+        }
+        if table == 0 && (tag is .Cell | .HeadCell) {
+            prs_close(mut t, i)
+            if cell { return }
+        }
+    }
+    if table == 0 { return }
+    prs_close(mut t, table + 1)
+    if cell && t.stack.len() <= MAX_DEPTH {
+        let f = t.stack[table]
+        let row = Node { tag: .Row, parent: f.ix.to_u32(), ink: t.dom.nodes[f.ix].ink, flags: if f.group is .Head { BOX_HEAD } else { 0 } }
+        prs_add(mut t, row, .Row, Span {}, false, prs_Under { ground: f.ground, gone: f.gone })
+    }
+}
+
+priv fn prs_decoded(s: str, value: Span) -> str {
+    let out = std.bytes.Bytes.new()
+    ent_write(mut out, s[value.at.to_u64()..value.stop()], .Attribute)
+    out.to_str() ?? ""
+}
+
+priv fn prs_keep(mut t: prs_Tree, value: str, address: bool) -> Span {
+    let v = value.trim_view()
+    let start = t.out.len()
+    let limit: u64 = if address { MAX_ATTR } else { 512 }
+    let i: u64 = 0
+    let data = false
+    while i < v.len() {
+        let b = v.byte(i)
+        if address && (b == '\r' || b == '\n' || b == '\t') {
+            i += 1
+            continue
+        }
+        if data && b == ',' { break }
+        let size = char_len(b)
+        if t.out.len() - start + size > limit || i + size > v.len() {
+            t.dom.truncated = true
+            break
+        }
+        t.out.push_str_range(v, i, size)
+        i += size
+        if address && t.out.len() == start + 5 { data = std.bytes.eq_ignore_ascii_case(t.out, start, start + 5, "data:") }
+    }
+    prs_span(start, t.out.len())
+}
+
+// Labels and addresses are resolved only after attribute precedence is known. In
+// particular, alt="" overrides title, and no payload bytes from a data: URI enter the DOM.
+priv fn prs_store(mut t: prs_Tree, s: str, span: Span, address: bool) -> Span {
+    if span.len == 0 { return Span {} }
+    let v = s[span.at.to_u64()..span.stop()]
+    if address && word_at(v.trim_view(), 0, "data:") {
+        let comma = std.bytes.find_byte(v, 0, v.len(), ',')
+        return prs_keep(mut t, prs_decoded(v, prs_span(0, comma)), true)
+    }
+    prs_keep(mut t, prs_decoded(s, span), address)
+}
+
+priv fn prs_style(mut t: prs_Tree, s: str, name: str, key_span: Span, attrs: Vec<prs_Attr>, mut n: Node, base: u16, under: prs_Under) -> prs_Under {
+    let hints = css_Hints {}
+    let style = Span {}
+    let address = Span {}
+    let title = Span {}
+    let alt = Span {}
+    // A link does not take the colour of the text around it (a browser gives it its own): only
+    // a colour the sender set on the link itself is its colour.
+    let around = n.ink.color
+    let anchor = n.tag is .Link
+    if anchor { n.ink.color = 0 }
+    for attr in attrs {
+        let key = s[attr.name.at.to_u64()..attr.name.stop()].lower()
+        match key {
+            "style" => style = attr.value
+            "href" => if n.tag is .Link { address = attr.value }
+            "src" => if n.tag is .Image { address = attr.value }
+            "alt" => if n.tag is .Image {
+                n.flags |= BOX_ALT
+                alt = attr.value
+            }
+            "title" => title = attr.value
+            "class" | "id" => {
+                let ix: u64 = if name == "body" { 0 } else { t.dom.nodes.len() }
+                t.targets.push(prs_Target { ix, tag: key_span, value: attr.value, id: key == "id" })
+            }
+            _ => css_legacy(mut n, mut hints, name, key, prs_decoded(s, attr.value))
+        }
+    }
+    if n.tag is .Image | .Link {
+        n.href = prs_store(mut t, s, address, true)
+        if n.tag is .Link && n.href.len == 0 { n.tag = .Inline }
+        else { n.label = prs_store(mut t, s, if (n.flags & BOX_ALT) != 0 { alt } else { title }, false) }
+    }
+    if style.len > 0 { css_inline(mut n, mut hints, name, prs_decoded(s, style), base) }
+    let linked = n.tag is .Link
+    if anchor && !linked && !hints.color { n.ink.color = around }
+    let ground = css_finish(mut n, hints, under.ground)
+    let gone = if hints.color { n.ink.color == 0 } else if linked { false } else { under.gone }
+    prs_Under { ground, gone }
+}
+
+priv fn prs_open(mut t: prs_Tree, s: str, name: str, tok: prs_Token, attrs: Vec<prs_Attr>) {
+    let shape = prs_shape(name)
+    let leaf = tok.single || (shape is .Break | .Rule | .Image)
+    if t.excess == 0 {
+        if shape.blockish() && !(shape is .Row | .Cell | .HeadCell | .Caption) { prs_imply(mut t, .Para) }
+        if shape is .Item | .Term | .Desc | .Heading | .Link { prs_imply(mut t, shape) }
+    }
+    let tag = shape
+    let head = false
+    if t.excess == 0 && (shape is .Row | .Cell | .HeadCell | .Caption) {
+        let table = prs_table(t)
+        if table == 0 && !(shape is .Caption) { tag = .Block }
+        if table > 0 && shape is .Row { head = t.stack[table].group is .Head }
+        prs_cell_parent(mut t, shape, table)
+    }
+    if t.dom.nodes.len() >= MAX_NODES {
+        t.dom.truncated = true
+        return
+    }
+    if !leaf && t.stack.len() > MAX_DEPTH {
+        t.excess += 1
+        t.dom.truncated = true
+        return
+    }
+    let f = t.stack[t.stack.len() - 1]
+    let n = Node { tag, parent: f.ix.to_u32(), ink: t.dom.nodes[f.ix].ink }
+    if head { n.flags |= BOX_HEAD }
+    prs_defaults(mut n, name)
+    let base = t.dom.nodes[f.ix].ink.size
+    let under = prs_style(mut t, s, name, tok.name, attrs, mut n, base, prs_Under { ground: f.ground, gone: f.gone })
+    prs_add(mut t, n, shape, tok.name, leaf, under)
+}
+
+// Only a delimited matching end tag terminates raw text, even when it contains apparent
+// tags, unmatched quotes or comment markers. The returned pair bounds content and token.
+priv fn prs_raw(s: str, at: u64, name: str, mut attrs: Vec<prs_Attr>) -> (u64, u64) {
+    let i = at
+    while i < s.len() {
+        i = std.bytes.find_byte(s, i, s.len(), '<')
+        let j = i + 2 + name.len()
+        if j >= s.len() { break }
+        if s.byte(i + 1) == '/' && word_at(s, i + 2, name) && (is_space(s.byte(j)) || s.byte(j) == '>' || s.byte(j) == '/') {
+            let .Some(tok) = prs_token(s, i, mut attrs) else { return (i, s.len()) }
+            return (i, tok.stop)
+        }
+        i += 1
+    }
+    (s.len(), s.len())
+}
+
+priv fn prs_scan(mut t: prs_Tree, s: str) {
+    let attrs: Vec<prs_Attr> = []
+    let skipped = Span {}
+    let depth: u64 = 0
+    let colgroup = false
+    let body = false
+    let i: u64 = 0
+    while i < s.len() {
+        if t.dom.nodes.len() >= MAX_NODES {
+            t.dom.truncated = true
+            break
+        }
+        if s.byte(i) != '<' || !prs_markup(s, i) {
+            let start = i
+            i += 1
+            while i < s.len() {
+                i = std.bytes.find_byte(s, i, s.len(), '<')
+                if i == s.len() || prs_markup(s, i) { break }
+                i += 1
+            }
+            if depth == 0 { prs_text(mut t, s[start..i], false) }
+            continue
+        }
+        if word_at(s, i, "<!--") {
+            i = prs_comment(s, i + 4)
+            continue
+        }
+        let k = s.byte(i + 1)
+        if k == '!' || k == '?' || (k == '/' && (i + 2 >= s.len() || !is_alpha(s.byte(i + 2)))) {
+            i = prs_after(s, i + 2, '>')
+            continue
+        }
+        let .Some(tok) = prs_token(s, i, mut attrs) else { break }
+        i = tok.stop
+        let name = s[tok.name.at.to_u64()..tok.name.stop()].lower()
+        let kind = prs_kind(name)
+        if colgroup && (name == "tr" || name == "td" || name == "th" || name == "caption" || name == "table" || kind is .Group) {
+            depth = 0
+            colgroup = false
+        }
+        if tok.closing {
+            if depth > 0 {
+                if s[skipped.at.to_u64()..skipped.stop()].eq_ignore_ascii_case(name) {
+                    depth -= 1
+                    if depth == 0 { colgroup = false }
+                }
+            } else if kind is .Group {
+                prs_group(mut t, name, true)
+            } else if kind is .Flow {
+                if name == "br" { prs_open(mut t, s, name, tok, attrs) }
+                else { prs_end(mut t, s, name) }
+            }
+            continue
+        }
+        if kind is .Raw | .Skip | .Void { t.dom.dropped += 1 }
+        if (kind is .Raw) || name == "xmp" {
+            let keep = depth == 0 && name == "xmp"
+            if keep { prs_open(mut t, s, name, tok, attrs) }
+            let (content_end, next) = prs_raw(s, i, name, mut attrs)
+            if depth == 0 && name == "style" {
+                if content_end - i > MAX_STYLE - t.rules.used { t.dom.truncated = true }
+                css_collect(mut t.rules, s[i..content_end])
+            }
+            if keep {
+                prs_text(mut t, s[i..content_end], true)
+                if !tok.single { prs_end(mut t, s, name) }
+            }
+            i = next
+            continue
+        }
+        if kind is .Skip && !tok.single {
+            if depth == 0 {
+                skipped = tok.name
+                colgroup = name == "colgroup"
+                depth = 1
+            } else if s[skipped.at.to_u64()..skipped.stop()].eq_ignore_ascii_case(name) {
+                depth += 1
+            }
+        }
+        if depth == 0 {
+            if kind is .Body && !body {
+                body = true
+                let root = t.dom.nodes[0]
+                let under = prs_style(mut t, s, name, tok.name, attrs, mut root, CSS_BASE_PX, prs_Under {})
+                t.dom.nodes[0] = root
+                t.stack[0].ground = under.ground
+                t.stack[0].gone = under.gone
+                for k in 1..t.dom.nodes.len() {
+                    if t.dom.nodes[k].parent == 0 && t.dom.nodes[k].tag is .Text { t.dom.nodes[k].ink = root.ink }
+                }
+            }
+            else if kind is .Group { prs_group(mut t, name, false) }
+            else if kind is .Flow { prs_open(mut t, s, name, tok, attrs) }
+        }
+    }
+}
+
+/// Parse sender HTML without loading any resource or performing any action.
+pub fn parse(html: str) -> Dom {
+    let n = html.len()
+    if n > MAX_INPUT { n = MAX_INPUT }
+    // Inspect only bytes inside the limit, backing up if the final scalar was cut.
+    if n > 0 && html.byte(n - 1) >= 128 {
+        let lead = n - 1
+        while lead > 0 && (html.byte(lead) & 192) == 128 { lead -= 1 }
+        if lead + char_len(html.byte(lead)) > n { n = lead }
+    }
+    let t = prs_Tree {
+        dom: Dom.new(), stack: [prs_Frame { ix: 0, name: Span {}, group: .Plain }], out: std.bytes.Bytes.new()
+        rules: css_rules(), targets: [], suspects: []
+    }
+    t.dom.nodes.push(Node { tag: .Block })
+    t.dom.truncated = n < html.len()
+    prs_scan(mut t, html[0..n])
+    prs_close(mut t, 0)
+    if t.dom.nodes.len() == MAX_NODES { t.dom.truncated = true }
+    for target in t.targets {
+        let tag = html[target.tag.at.to_u64()..target.tag.stop()]
+        let flags = css_marks(t.rules, tag, prs_decoded(html, target.value), target.id)
+        let ix = target.ix
+        t.dom.nodes[ix].flags = t.dom.nodes[ix].flags | flags
+    }
+    if t.rules.paints {
+        for ix in t.suspects {
+            let at = ix.to_u64()
+            t.dom.nodes[at].flags = t.dom.nodes[at].flags & ~BOX_HIDDEN
+        }
+    }
+    t.dom.text = t.out.to_str() ?? ""
+    let prs_Tree { dom, .. } = move t
+    dom
+}

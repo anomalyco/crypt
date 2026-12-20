@@ -1,0 +1,207 @@
+namespace crypt
+
+/// A Microsoft sign-in for incoming mail, started by the person at the keyboard in this
+/// window's own form. It carries the Application (client) ID of their own app registration:
+/// a public value with no secret behind it. No mail, saved setting, service command or
+/// pasted URL can start one.
+pub struct MicrosoftSignIn {
+    ticket: u64
+    address: str
+    /// The account a sign-in again is for; "" for a new account.
+    account: str
+    app: str
+    tenant: str = ""
+}
+
+fn microsoft_error(reason: str) -> str { "{\"err\":${std.json.encode(reason)}}" }
+
+/// Whether an IMAP endpoint is Microsoft's own, signed in to as the address itself. Only an
+/// account saved on exactly this server is offered Microsoft's sign-in again.
+fn microsoft_endpoint(host: str, port: u16, user: str, address: str) -> bool {
+    host.eq_ignore_ascii_case(provider.MS_IMAP_HOST) && port == provider.MS_IMAP_PORT &&
+        user.eq_ignore_ascii_case(address)
+}
+
+fn microsoft_smtp_endpoint(host: str, port: u16) -> bool {
+    host.eq_ignore_ascii_case(provider.MS_SMTP_HOST) && port == provider.MS_SMTP_PORT
+}
+
+/// What the notice says once a session's grant has run out. Only Google's and Microsoft's
+/// sessions expire.
+fn expired_words(s: Shell, account: str) -> str {
+    for a in s.dir.accounts {
+        if a.id != account { continue }
+        if a.google { return "Google sign-in expired." }
+        return "Microsoft sign-in expired."
+    }
+    "Sign-in expired."
+}
+
+/// The form's word for one of the provider's fixed reasons. Nothing a server wrote is among
+/// them, and an unknown reason only says to try again.
+priv fn microsoft_word(reason: str) -> str {
+    match reason {
+        "Cancelled" | "consentCancelled" => "Cancelled"
+        "Expired" | "consentExpired" => "Expired"
+        "Loopback" => "Loopback"
+        "msDeclined" | "consentDenied" => "MsDeclined"
+        "msConsentNeedsAdmin" => "MsAdmin"
+        "msTenantBlocksApp" => "MsBlocked"
+        "msWrongAccountType" => "MsAccountType"
+        "msRedirectNotRegistered" => "MsRedirect"
+        "msNotPublicClient" => "MsPublic"
+        "msClientInvalid" => "MsApp"
+        "msScopeMissing" => "MsScope"
+        "unexpectedScope" => "MsBroad"
+        "msRefused" | "invalidResponse" | "invalidJsonShape" => "MsRefused"
+        _ => "MsRedeem"
+    }
+}
+
+priv fn microsoft_fault(e: provider.ProviderError) -> str {
+    match e {
+        .Provider(f) => microsoft_word(f.reason)
+        .Tls => "Tls"
+        .Offline => "Offline"
+        .Protocol | .Limit => "MsRefused"
+        _ => "MsRedeem"
+    }
+}
+
+/// Only the corresponding live form can proceed after a browser callback.
+/// Closing the form before that handoff prevents the code exchange.
+priv fn microsoft_browser(listener: std.os.Fd, mut attempt: provider.MsAttempt, ticket: u64,
+                          rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, MailWake } {
+    let .Some(url) = attempt.url() else { return "Invalid" }
+    if !emit_mail(tx, host, .MicrosoftVisit { ticket, url }) { return "Cancelled" }
+    let error = microsoft_wait(listener, mut attempt, rx) catch { _ => return "Loopback" }
+    if error != "" { return error }
+    if !emit_mail(tx, host, .MicrosoftConfirm { ticket }) { return "Cancelled" }
+    let answer = try { rx.recv()? } catch { std.sync.ChannelClosed {} => return "Cancelled" }
+    match move answer {
+        .MicrosoftDecision { ticket: t, accept } => if t == ticket && accept { "" } else { "Cancelled" }
+        _ => "Cancelled"
+    }
+}
+
+/// The grant is for reading this one mailbox over IMAP, online, for this run: no refresh
+/// token is asked for or kept, and nothing here sends mail or changes the mailbox. The
+/// address is never read from a token. Microsoft's own IMAP server must accept the grant
+/// for the requested address before an account is registered or a session replaced.
+fn microsoft_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, move entry: MicrosoftSignIn, profile_dir: str, demo: bool,
+                     rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64) -> str
+    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Net, std.sys.Poll, std.sys.Time, std.sys.Random, std.sys.Clock, MailWake } {
+    let address = entry.address.clone()
+    if demo || host == 0 || entry.ticket == 0 || !letter.mailbox_valid(address) || !login_part(address, 320) {
+        return microsoft_error("MsRedeem")
+    }
+    if !provider.ms_client_id_ok(entry.app) { return microsoft_error("MsApp") }
+    let path = post.path_state(mut db) catch { _ => return microsoft_error("Storage") }
+    if path.path == "Offline" { return microsoft_error("Offline") }
+    if path.limited() { return microsoft_error("Limited") }
+    let server: str = provider.MS_IMAP_HOST.clone()
+    let user = std.text.ascii_lower_str(address)
+    if entry.account != "" {
+        // A sign-in again keeps the saved account exactly as it is: same server, same user.
+        let saved = post.account_remote(mut db, entry.account) catch { _ => return microsoft_error("Storage") }
+        let .Some(a) = saved else { return microsoft_error("Stale") }
+        if !a.enabled || !(a.kind is .Imap) || !(a.imap.security is .Tls) || a.imap.port > 65535 ||
+            !a.address.eq_ignore_ascii_case(address) ||
+            !microsoft_endpoint(a.imap.host, a.imap.port.to_u16(), a.imap.user, address) {
+            return microsoft_error("Stale")
+        }
+        user = a.imap.user.clone()
+    }
+    let account = login_account("imap", server, provider.MS_IMAP_PORT, user, address)
+    if entry.account != "" {
+        if entry.account != account { return microsoft_error("Stale") }
+    } else {
+        let taken = post.account_remote(mut db, account) catch { _ => return microsoft_error("Storage") }
+        if taken is .Some(_) { return microsoft_error("Stale") }
+    }
+    let slot = logins.len()
+    for i in 0..logins.len() {
+        if logins[i].account != account { continue }
+        // A session this window did not issue is never replaced.
+        if logins[i].window_ticket == 0 { return microsoft_error("Active") }
+        slot = i
+        break
+    }
+    if slot >= LOGIN_LIMIT { return microsoft_error("Full") }
+    let listener = std.sys.Net.listen(0x7f000001, 0, 8) catch { _ => return microsoft_error("Loopback") }
+    let port = std.sys.Net.local_port(listener) catch { _ => 0u16 }
+    let tenant = if entry.tenant != "" { entry.tenant.clone() } else { "common" }
+    let attempt = provider.ms_begin_scoped(entry.app, tenant, port, address, true, profile_dir != "") catch {
+        _ => { std.sys.Net.close(move listener) ?? (); return microsoft_error("MsRedeem") }
+    }
+    let error = microsoft_browser(listener, mut attempt, entry.ticket, rx, tx, host)
+    std.sys.Net.close(move listener) ?? ()
+    if error != "" {
+        attempt.cancel()
+        provider.MsAttempt.close(move attempt)
+        return microsoft_error(microsoft_word(error))
+    }
+    let grant = provider.MsAttempt.exchange(move attempt, provider.WireLimits {}) catch {
+        e => return microsoft_error(microsoft_fault(e))
+    }
+    defer grant.wipe()
+    if !grant.fresh() { return microsoft_error("Expired") }
+    let deadline = grant.deadline_ns()
+    let left = provider.wire_wait_ms(std.sys.Clock.now(), deadline, 86_400_000)
+    if left == 0 { return microsoft_error("Expired") }
+    let expires_ms = wall_ms() + left
+    // XOAUTH2 as the requested address, and nothing else, says whose mailbox this is.
+    try {
+        provider.ms_imap_verify(user, grant, provider.WireLimits { total_ms: 30000 })?
+    } catch {
+        provider.ProviderError.Authorization | provider.ProviderError.Unsupported |
+        provider.ProviderError.Protocol => return microsoft_error("MsIdentity")
+        provider.ProviderError.Tls => return microsoft_error("Tls")
+        _ => return microsoft_error("Offline")
+    }
+    if !grant.fresh() || wall_ms() >= expires_ms { return microsoft_error("Expired") }
+    let can_send = grant.can_send()
+    let bearer = grant.bearer()
+    let login = SignIn {
+        expires_ns: deadline, expires_ms,
+        window_ticket: entry.ticket, kind: "imap", account: account.clone(), address: address.clone(),
+        host: server.clone(), port: provider.MS_IMAP_PORT, username: user.clone(), secret: bearer.clone(),
+        oauth: true, folder: "INBOX",
+        smtp_host: if can_send { provider.MS_SMTP_HOST.clone() } else { "" },
+        smtp_port: if can_send { provider.MS_SMTP_PORT } else { 465 },
+        smtp_username: if can_send { user.clone() } else { "" },
+        smtp_secret: if can_send { bearer.clone() } else { "" },
+        smtp_oauth: can_send,
+        send: can_send, write: true
+    }
+    // The pull signs in the same way before it registers this login. The existing session
+    // remains usable on a refusal or failed pull.
+    try {
+        let _ = transfer_mail(mut db, login, true)?
+    } catch {
+        provider.ProviderError.Authorization => return microsoft_error("MsIdentity")
+        provider.ProviderError.Tls => return microsoft_error("Tls")
+        sqlite.SqliteError { .. } => return microsoft_error("Storage")
+        post.Fault { .. } => return microsoft_error("Stale")
+        _ => return microsoft_error("Offline")
+    }
+    if profile_dir != "" {
+        let stored = StoredSecret {
+            kind: "microsoft", account: account.clone(), secret: login.secret.clone(),
+            refresh: grant.refresh_token(), expires_ms,
+            host: server.clone(), port: provider.MS_IMAP_PORT, tls: "tls", user: user.clone(),
+            smtp_host: if can_send { provider.MS_SMTP_HOST.clone() } else { "" },
+            smtp_port: if can_send { provider.MS_SMTP_PORT } else { 0 },
+            smtp_tls: if can_send { "StartTls" } else { "" },
+            smtp_user: if can_send { user.clone() } else { "" },
+            client_id: entry.app.clone(), send: can_send, write: true,
+        }
+        if kc_save(profile_dir, stored.clone()) {
+            let _ = kc_meta_put(mut db, stored, address, tenant, wall_ms()) catch { _ => () }
+        }
+    }
+    if slot == logins.len() { logins.push(move login) } else { logins[slot] = move login }
+    let sending = if can_send { account.clone() } else { "" }
+    "{\"ok\":\"Configured\",\"microsoft\":true,\"reading\":${std.json.encode(account)},\"sending\":${std.json.encode(sending)}}"
+}

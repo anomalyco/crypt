@@ -1,0 +1,231 @@
+/// The follow menu's rows and words (follow.blood has its state and steps): the ways in from
+/// the main command menu, the times a follow-up can be set for, the follow-ups waiting and
+/// back, the watched conversations, one listed conversation's own page, and what the menu's
+/// field, its name and its one quiet line say. Every row runs a `FollowStep`.
+namespace crypt
+
+/// The field's words on the times' page while nothing is typed.
+const FOLLOW_HINT: str = "Remind me if no reply: fri 3pm, in 2 days"
+
+fn fm_do(move step: FollowStep) -> Act { Act.Follow { step: move step } }
+
+/// A follow-up's row, in few words: when it comes back if nobody replies, or since when
+/// nobody has.
+fn fm_when(s: Shell, item: FollowItem) -> str {
+    if item.returned {
+        if item.after_ms <= 0 { return "No reply" }
+        return "No reply since ${fmt_list_date(item.after_ms, s.clock)}"
+    }
+    later_when(s.clock, s.out.zone, item.until_ms)
+}
+
+/// The same in full, on the row that changes it or lets it go: "Back at 8:00 AM tomorrow if
+/// no reply".
+fn fm_about(s: Shell, item: FollowItem) -> str {
+    if item.returned { return fm_when(s, item) }
+    let when = later_when(s.clock, s.out.zone, item.until_ms)
+    "Back at ${when} if no reply"
+}
+
+/// The ways in, in the main command menu: a follow-up for the conversation in sight where
+/// one fits it, the way out of the one it is known to have, then the two lists. A follow-up
+/// is known here once this menu has listed it or set it.
+pub fn follow_commands(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.draft.open { return }
+    if quiet_peek(s) is .Some(i) {
+        let key = s.rows[i].key.clone()
+        if !key.none() && follow_fit(s, s.rows[i]) == "" {
+            pal_offer(mut table, mut hits, q, "Remind me if no reply…", "", "", "follow up followup nudge waiting on",
+                fm_do(.Ask { key: key.clone() }))
+        }
+        // A reply from anyone else has ended it already: the row then names who wrote last.
+        if follow_at(s.follow.items, key) is .Some(j) && follow_own(s, s.rows[i]) {
+            pal_offer(mut table, mut hits, q, "Don't remind me if no reply", fm_about(s, s.follow.items[j]), "",
+                "follow up unfollow stop cancel", fm_do(.Stop { key: key.clone(), listed: false }))
+        }
+    }
+    pal_offer(mut table, mut hits, q, "Show follow-ups", "", "", "followups no reply waiting on", fm_do(.Review))
+    pal_offer(mut table, mut hits, q, "Show watched conversations", "", "", "watching watch list threads", fm_do(.Watched))
+}
+
+/// A row that keeps its place whatever is typed: the times stand soonest first, and the way
+/// out of a follow-up last, never by how well their words match.
+fn fm_row(mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>, title: str, detail: str, move act: Act) {
+    hits.push(PalHit { score: table.len(), at: table.len() })
+    table.push(PaletteItem { title: title.clone(), detail: detail.clone(), act: move act })
+}
+
+/// The times a follow-up is offered for, as the Rust app offers them: in two days, in three
+/// and in a week, at eight in the morning there.
+fn follow_choices(c: Clock, z: Vec<ZoneStep>) -> Vec<LaterChoice> {
+    let choices: Vec<LaterChoice> = []
+    if c.now_ms == 0 { return choices }
+    let now = txt_clamp_now_ms(c.now_ms)
+    let local = txt_civil(now, zone_offset(c, z, now))
+    let today = local.days
+    choices.push(LaterChoice { title: "In 2 days", at_ms: zone_instant(c, z, today + 2, 8, 0) })
+    choices.push(LaterChoice { title: "In 3 days", at_ms: zone_instant(c, z, today + 3, 8, 0) })
+    choices.push(LaterChoice { title: "In a week", at_ms: zone_instant(c, z, today + 7, 8, 0) })
+    choices
+}
+
+/// The times' page: the choices, narrowed to the ones whose words hold what is typed, and
+/// before them the time typed itself ("fri 3pm", "in 2 days", "2026-12-20 9:30") when it
+/// reads as one far enough ahead that no choice shown already is. Last, once the service has
+/// listed a follow-up for this conversation, the way out of it.
+fn fm_times(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let key = s.follow.target.key.clone()
+    if key.none() { return }
+    let typed = std.text.lower(q)
+    if s.clock.now_ms != 0 {
+        let shown: Vec<LaterChoice> = []
+        for c in follow_choices(s.clock, s.out.zone) {
+            if typed == "" || std.text.lower(c.title).contains(typed) { shown.push(c.clone()) }
+        }
+        if typed != "" {
+            if when_parse(typed, s.clock, s.out.zone) is .Some(at) {
+                let twice = false
+                for c in shown {
+                    if c.at_ms == at { twice = true }
+                }
+                if !twice && follow_ahead(s.clock, at) {
+                    fm_row(mut table, mut hits, later_day_words(s.clock, s.out.zone, at), later_typed_when(s.clock, s.out.zone, at),
+                        fm_do(.Set { key: key.clone(), until_ms: at }))
+                }
+            }
+        }
+        for c in shown {
+            fm_row(mut table, mut hits, c.title, later_row_when(s.clock, s.out.zone, c.at_ms),
+                fm_do(.Set { key: key.clone(), until_ms: c.at_ms }))
+        }
+    }
+    if !s.follow.fresh { return }
+    let .Some(i) = follow_at(s.follow.items, key) else { return }
+    let title = if s.follow.items[i].returned { "Remove from follow-ups" } else { "Don't remind me if no reply" }
+    if typed == "" || std.text.lower(title).contains(typed) {
+        fm_row(mut table, mut hits, title, fm_about(s, s.follow.items[i]),
+            fm_do(.Stop { key: key.clone(), listed: s.follow.listed }))
+    }
+}
+
+/// One row a follow-up, in the service's order: what came back first, then what waits,
+/// soonest first. Found by subject and by who; its account is named where the list is of
+/// several. A row opens the follow-up's own page and changes nothing.
+fn fm_waiting(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.follow.loading || s.follow.failed { return }
+    let several = s.follow.accounts.len() > 1
+    for item in s.follow.items {
+        // Only the accounts the list was asked of: what was set elsewhere is not shown here.
+        if !s.follow.accounts.contains(item.key.account) { continue }
+        let when = fm_when(s, item)
+        let account = pal_account(s, item.key.account)
+        let detail = if several && account != "" { "${when} · ${account}" } else { when.clone() }
+        pal_offer(mut table, mut hits, q, first_words(follow_name(item), 66), detail, "", "${item.who} ${item.subject}",
+            fm_do(.Pick { key: item.key.clone() }))
+    }
+}
+
+/// One row a watched conversation, newest watched first: its subject and who it is with.
+/// A row opens the conversation's own page and changes nothing.
+fn fm_watched(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.follow.loading || s.follow.failed { return }
+    let several = s.follow.accounts.len() > 1
+    for item in s.follow.watched {
+        if !s.follow.accounts.contains(item.key.account) { continue }
+        let who = first_words(item.who, 44)
+        let account = pal_account(s, item.key.account)
+        let detail = if !several || account == "" { who.clone() }
+            else if who == "" { account.clone() }
+            else { "${who} · ${account}" }
+        pal_offer(mut table, mut hits, q, first_words(follow_name(item), 66), detail, "", item.subject,
+            fm_do(.Pick { key: item.key.clone() }))
+    }
+}
+
+/// One follow-up's page. Reading it comes first: Return on a page just opened changes
+/// nothing. Then another time for it, and the way out of it.
+fn fm_item(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let item = s.follow.target.clone()
+    if item.key.none() { return }
+    let key = item.key.clone()
+    pal_offer(mut table, mut hits, q, "Open conversation", first_words(item.who, 44), "", "read", fm_do(.Open { key: key.clone() }))
+    if item.returned {
+        pal_offer(mut table, mut hits, q, "Remind me again…", fm_about(s, item), "", "follow up change time later",
+            fm_do(.Change { key: key.clone() }))
+        pal_offer(mut table, mut hits, q, "Remove from follow-ups", "", "", "unfollow stop don't remind",
+            fm_do(.Stop { key: key.clone(), listed: true }))
+    } else {
+        pal_offer(mut table, mut hits, q, "Change time…", fm_about(s, item), "", "follow up remind later",
+            fm_do(.Change { key: key.clone() }))
+        pal_offer(mut table, mut hits, q, "Don't remind me if no reply", "", "", "unfollow stop cancel remove",
+            fm_do(.Stop { key: key.clone(), listed: true }))
+    }
+}
+
+/// One watched conversation's page: reading it first, then the way to stop watching it.
+fn fm_watched_item(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let item = s.follow.target.clone()
+    if item.key.none() { return }
+    pal_offer(mut table, mut hits, q, "Open conversation", first_words(item.who, 44), "", "read",
+        fm_do(.Open { key: item.key.clone() }))
+    pal_offer(mut table, mut hits, q, "Stop watching conversation", "", "", "unwatch watched remove",
+        fm_do(.Unwatch { key: item.key.clone() }))
+}
+
+/// The rows of the page on screen.
+pub fn follow_menu(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    match s.follow.page {
+        .When => fm_times(s, q, mut table, mut hits)
+        .Waiting => fm_waiting(s, q, mut table, mut hits)
+        .Item => fm_item(s, q, mut table, mut hits)
+        .Watched => fm_watched(s, q, mut table, mut hits)
+        .WatchedItem => fm_watched_item(s, q, mut table, mut hits)
+    }
+}
+
+/// What the menu's field says while nothing is typed: the page, or the conversation it is about.
+pub fn follow_hint(s: Shell) -> str {
+    match s.follow.page {
+        .When => FOLLOW_HINT
+        .Waiting => "Search follow-ups"
+        .Watched => "Search watched conversations"
+        .Item | .WatchedItem => first_words(follow_name(s.follow.target), 46)
+    }
+}
+
+/// The sheet's name for a screen reader.
+pub fn follow_title(s: Shell) -> str {
+    match s.follow.page {
+        .When => "Remind me if no reply"
+        .Waiting => "Follow-ups"
+        .Watched => "Watched conversations"
+        .Item | .WatchedItem => first_words(follow_name(s.follow.target), 66)
+    }
+}
+
+/// The one quiet line in the rows' place.
+pub fn follow_empty(s: Shell) -> str {
+    let page = s.follow.page
+    if page == FollowPage.When {
+        let typed = first_words(std.text.trim(s.palette.query.value), 40)
+        if typed == "" || s.clock.now_ms == 0 { return "The time isn't known yet." }
+        // A time that reads, and is too soon for the service to keep.
+        if when_parse(std.text.lower(std.text.trim(s.palette.query.value)), s.clock, s.out.zone) is .Some(at) {
+            if !follow_ahead(s.clock, at) { return FOLLOW_SOON }
+        }
+        return "“${typed}” isn't a time ahead that Crypt can read."
+    }
+    if page == FollowPage.Waiting {
+        if s.follow.loading { return "Loading follow-ups…" }
+        if s.follow.failed { return "Couldn’t load follow-ups" }
+        if s.follow.items.len() == 0 { return "No follow-ups" }
+        return "No follow-ups match"
+    }
+    if page == FollowPage.Watched {
+        if s.follow.loading { return "Loading watched conversations…" }
+        if s.follow.failed { return "Couldn’t load watched conversations" }
+        if s.follow.watched.len() == 0 { return "No watched conversations" }
+        return "No watched conversations match"
+    }
+    "No commands match"
+}

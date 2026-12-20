@@ -1,0 +1,601 @@
+/// Non-destructive migration of Rust/Rune Crypt preferences (`prefs.json`, `desktop-preferences.json`,
+/// and `keys.json`) into Blood Crypt's `<dst_db_path>.json` and DB-backed `meta`/`image_sender`.
+/// Source files and `servers.json` are never modified or deleted.
+namespace post
+
+/// Result of reading Rust preference files prior to merging or storing DB-backed values.
+pub struct MigratedPrefs {
+    found: bool = false
+    has_auto_images: bool = false
+    auto_images: bool = true
+    has_auto_signin: bool = false
+    auto_signin: bool = false
+    trusted_senders: Vec<str> = []
+    /// Pre-mapped Blood prefs entries as `(key, raw_json_value)` pairs.
+    entries: Vec<(str, str)> = []
+    warnings: Vec<str> = []
+}
+
+priv fn mp_read_json(path: str, mut warnings: Vec<str>) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let exists: bool = std.sys.Fs.exists(path) ?? false
+    if !exists { return .None }
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        if !(st.kind is .File) || st.len == 0 || st.len > 8_388_608 { return .None }
+        let raw: str = std.sys.Fs.read_text(path)?
+        let v: std.json.Value = std.json.decode_value_bytes(raw, 24) ?? std.json.Value.Null
+        if v is .Object { .. } { .Some(v) } else {
+            warnings.push("Ignored ${path}: root JSON value is not a valid object.")
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } => {
+            warnings.push("Could not read ${path}.")
+            .None
+        }
+        std.Malformed { .. } => {
+            warnings.push("Ignored ${path}: invalid UTF-8.")
+            .None
+        }
+    }
+}
+
+priv fn mp_str(v: std.json.Value, key: str) -> Option<str> {
+    match field(v, key) {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn mp_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match field(v, key) {
+        .Bool { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn mp_int(v: std.json.Value, key: str) -> Option<i64> {
+    match field(v, key) {
+        .Number { value } => try { .Some(std.num.parse_i64(value.text)?) } catch { _ => .None },
+        _ => .None,
+    }
+}
+
+priv fn mp_or_str(a: Option<str>, b: Option<str>) -> Option<str> {
+    if a is .Some(v) { return .Some(v.clone()) }
+    match b { .Some(v) => .Some(v.clone()), .None => .None }
+}
+
+priv fn mp_or_bool(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    if a is .Some(v) { return .Some(v) }
+    b
+}
+
+priv fn mp_or_int(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    if a is .Some(v) { return .Some(v) }
+    b
+}
+
+priv fn mp_set(mut entries: Vec<(str, str)>, key: str, raw_json: str) {
+    for i in 0..entries.len() {
+        if entries[i].0 == key {
+            entries[i] = (key.clone(), raw_json.clone())
+            return
+        }
+    }
+    entries.push((key.clone(), raw_json.clone()))
+}
+
+priv fn mp_has(entries: Vec<(str, str)>, key: str) -> bool {
+    for e in entries {
+        if e.0 == key { return true }
+    }
+    false
+}
+
+priv fn mp_bool_json(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+priv fn mp_map_density(word: str) -> Option<i64> {
+    match lower(word.trim()) {
+        "compact" => .Some(0),
+        "default" => .Some(1),
+        "roomy" => .Some(2),
+        _ => .None,
+    }
+}
+
+priv fn mp_map_box_id(raw: str, box_map: Map<str, str>) -> str {
+    if box_map.lookup(raw) is .Some(mapped) && mapped.len() > 0 { return mapped }
+    raw.clone()
+}
+
+priv fn mp_encode_string_list(items: Vec<str>) -> str {
+    texts_json(items)
+}
+
+/// Parses Rust `prefs.json` (at `<src_dir>/../prefs.json` or `<src_dir>/prefs.json`),
+/// `<src_dir>/desktop-preferences.json`, and `<src_dir>/keys.json`, mapping them to Blood keys.
+/// `flat_box_map` maps `rust_collection_id -> blood_mailbox_id` (may be empty if not needed).
+pub fn migrate_prefs_read(src_dir: str, flat_box_map: Map<str, str>) -> MigratedPrefs needs { std.sys.Fs } {
+    let clean_dir: str = mig_trim_slash(src_dir)
+    let out: MigratedPrefs = MigratedPrefs {}
+    let parent: str = std.path.parent(clean_dir) ?? ""
+    let root_opt: Option<std.json.Value> = .None
+    if parent.len() > 0 {
+        root_opt = mp_read_json("${parent}/prefs.json", mut out.warnings)
+    }
+    if root_opt is .None {
+        root_opt = mp_read_json("${clean_dir}/prefs.json", mut out.warnings)
+    }
+    let desk_opt: Option<std.json.Value> = mp_read_json("${clean_dir}/desktop-preferences.json", mut out.warnings)
+    let keys_opt: Option<std.json.Value> = mp_read_json("${clean_dir}/keys.json", mut out.warnings)
+    if keys_opt is .None && parent.len() > 0 {
+        keys_opt = mp_read_json("${parent}/keys.json", mut out.warnings)
+    }
+    if root_opt is .None && desk_opt is .None && keys_opt is .None { return out }
+    out.found = true
+
+    let root: std.json.Value = root_opt ?? std.json.Value.Null
+    let settings_v: std.json.Value = match field(root, "settings") {
+        .Object { .. } => field(root, "settings"),
+        _ => if root is .Object { .. } { root.clone() } else { std.json.Value.Null },
+    }
+    let frame_v: std.json.Value = field(root, "frame")
+    let mac_v: std.json.Value = field(root, "mac")
+    let desk_vals: std.json.Value = match desk_opt {
+        .Some(dv) => match field(dv, "values") {
+            .Object { .. } => field(dv, "values"),
+            _ => dv,
+        },
+        .None => std.json.Value.Null,
+    }
+
+    // Appearance -> dark + preserved appearance string.
+    let appearance: str = mp_or_str(mp_str(settings_v, "appearance"), mp_str(desk_vals, "appearance")) ?? ""
+    if appearance.len() > 0 {
+        let low: str = lower(appearance.trim())
+        if low == "light" { mp_set(mut out.entries, "dark", "false") }
+        else if low == "dark" || low == "system" { mp_set(mut out.entries, "dark", "true") }
+        mp_set(mut out.entries, "appearance", std.json.encode(low))
+    }
+
+    // Theme & accent (honor Rust's adopt_themes: missing theme + indigo -> blue).
+    let raw_theme: Option<str> = mp_str(settings_v, "theme")
+    let had_theme: bool = !(raw_theme is .None)
+    let theme_word: str = raw_theme ?? mp_str(desk_vals, "theme") ?? ""
+    if theme_word.len() > 0 {
+        mp_set(mut out.entries, "theme", std.json.encode(lower(theme_word.trim())))
+    }
+    let accent_word: str = mp_or_str(mp_str(settings_v, "accent"), mp_str(desk_vals, "accent")) ?? ""
+    if accent_word.len() > 0 {
+        let low: str = lower(accent_word.trim())
+        if !had_theme && low == "indigo" { low = "blue" }
+        mp_set(mut out.entries, "accent", std.json.encode(low))
+    }
+
+    // Density: from settings.changes[preset].density or desktop-preferences.json.
+    let preset_id: str = lower((mp_str(settings_v, "preset") ?? "column").trim())
+    let changes_v: std.json.Value = field(settings_v, "changes")
+    let preset_changes: std.json.Value = field(changes_v, preset_id)
+    if (mp_or_str(mp_str(preset_changes, "density"), mp_str(desk_vals, "density"))) is .Some(d_str) {
+        if (mp_map_density(d_str)) is .Some(d_num) {
+            mp_set(mut out.entries, "density", "${d_num}")
+        }
+    }
+
+    // text_size
+    if (mp_or_str(mp_str(settings_v, "text_size"), mp_str(desk_vals, "text_size"))) is .Some(ts) {
+        mp_set(mut out.entries, "text_size", std.json.encode(lower(ts.trim())))
+    }
+
+    // spellcheck
+    if (mp_or_bool(mp_bool(settings_v, "spellcheck"), mp_bool(desk_vals, "spellcheck"))) is .Some(sc) {
+        mp_set(mut out.entries, "spellcheck", mp_bool_json(sc))
+    }
+
+    // signatures: Rust map { addr: { text, gmail_offered? } } -> Blood list [{ address, text }].
+    let sig_v: std.json.Value = field(settings_v, "signatures")
+    if sig_v is .Null { sig_v = field(desk_vals, "signatures") }
+    if sig_v is .Object { keys, values } {
+        let o: Out = Out.new()
+        o.list()
+        let count: u64 = 0
+        for i in 0..keys.len() {
+            let addr: str = lower(keys.get(i).trim())
+            if !letter.mailbox_valid(addr) { continue }
+            let val: std.json.Value = values.get(i)
+            let txt: str = match val {
+                .Str { value } => value.clone(),
+                .Object { .. } => mp_str(val, "text") ?? "",
+                _ => "",
+            }
+            if txt.trim().len() == 0 { continue }
+            o.obj()
+            o.field_text("address", addr)
+            o.field_text("text", txt)
+            o.end_obj()
+            count += 1
+        }
+        o.end_list()
+        if count > 0 { mp_set(mut out.entries, "signatures", o.finish()) }
+    } else if sig_v is .List { items } {
+        let o: Out = Out.new()
+        o.list()
+        let count: u64 = 0
+        for i in 0..items.len() {
+            let row: std.json.Value = items.get(i)
+            let addr: str = lower((mp_str(row, "address") ?? "").trim())
+            let txt: str = mp_str(row, "text") ?? ""
+            if !letter.mailbox_valid(addr) || txt.trim().len() == 0 { continue }
+            o.obj()
+            o.field_text("address", addr)
+            o.field_text("text", txt)
+            o.end_obj()
+            count += 1
+        }
+        o.end_list()
+        if count > 0 { mp_set(mut out.entries, "signatures", o.finish()) }
+    }
+
+    // snippets: Rust Vec<{ name, text }> -> Blood [{ name, text }].
+    let snip_v: std.json.Value = field(settings_v, "snippets")
+    if snip_v is .Null { snip_v = field(desk_vals, "snippets") }
+    if snip_v is .List { items } {
+        let o: Out = Out.new()
+        o.list()
+        let count: u64 = 0
+        for i in 0..items.len() {
+            let row: std.json.Value = items.get(i)
+            let name: str = mp_str(row, "name") ?? ""
+            let txt: str = mp_str(row, "text") ?? ""
+            if name.trim().len() == 0 && txt.trim().len() == 0 { continue }
+            o.obj()
+            o.field_text("name", name)
+            o.field_text("text", txt)
+            o.end_obj()
+            count += 1
+        }
+        o.end_list()
+        if count > 0 { mp_set(mut out.entries, "snippets", o.finish()) }
+    }
+
+    // auto_images (also applied to DB `meta` in `migrate_prefs_apply_db`).
+    if (mp_or_bool(mp_bool(settings_v, "auto_images"), mp_bool(desk_vals, "auto_images"))) is .Some(ai) {
+        out.has_auto_images = true
+        out.auto_images = ai
+        mp_set(mut out.entries, "auto_images", mp_bool_json(ai))
+    }
+
+    // trusted_senders (also applied to DB `image_sender` in `migrate_prefs_apply_db`).
+    let ts_v: std.json.Value = field(settings_v, "trusted_senders")
+    if ts_v is .Null { ts_v = field(desk_vals, "trusted_senders") }
+    if ts_v is .List { items } {
+        for i in 0..items.len() {
+            if items.get(i) is .Str { value } {
+                let addr: str = lower(value.trim())
+                if addr.len() > 0 && !out.trusted_senders.contains(addr) {
+                    out.trusted_senders.push(addr)
+                }
+            }
+        }
+        if out.trusted_senders.len() > 0 {
+            mp_set(mut out.entries, "trusted_senders", mp_encode_string_list(out.trusted_senders.clone()))
+        }
+    }
+
+    // Saved searches (`frame.labels.splits` or `desk_vals.splits` or `saved_searches`) -> Blood `"searches"`.
+    let labels_v: std.json.Value = field(frame_v, "labels")
+    let splits_v: std.json.Value = field(labels_v, "splits")
+    if !(splits_v is .List { .. }) { splits_v = field(desk_vals, "splits") }
+    if !(splits_v is .List { .. }) { splits_v = field(root, "saved_searches") }
+    if splits_v is .List { items } {
+        let o: Out = Out.new()
+        o.list()
+        let count: u64 = 0
+        for i in 0..items.len() {
+            let row: std.json.Value = items.get(i)
+            let id: str = mp_str(row, "id") ?? ""
+            let name: str = mp_str(row, "name") ?? ""
+            let query: str = mp_str(row, "query") ?? ""
+            if id.len() == 0 || query.trim().len() == 0 { continue }
+            o.obj()
+            o.field_text("id", id)
+            o.field_text("name", if name.len() > 0 { name } else { query })
+            o.field_text("query", query)
+            o.end_obj()
+            count += 1
+        }
+        o.end_list()
+        if count > 0 { mp_set(mut out.entries, "searches", o.finish()) }
+    }
+
+    // pinned_labels (`frame.labels.pinned` or `desk_vals.pinned_labels`), remapping collection IDs.
+    let pins_v: std.json.Value = field(labels_v, "pinned")
+    if !(pins_v is .List { .. }) { pins_v = field(desk_vals, "pinned_labels") }
+    if pins_v is .List { items } {
+        let mapped: Vec<str> = []
+        for i in 0..items.len() {
+            if items.get(i) is .Str { value } {
+                let id: str = mp_map_box_id(value, flat_box_map)
+                if id.len() > 0 && !mapped.contains(id) { mapped.push(id) }
+            }
+        }
+        if mapped.len() > 0 { mp_set(mut out.entries, "pinned_labels", mp_encode_string_list(mapped)) }
+    }
+
+    // spaces (`frame.spaces` is Vec<(profile_path, { name, accounts })>, or Vec<{ name, accounts }>).
+    let spaces_v: std.json.Value = field(frame_v, "spaces")
+    if spaces_v is .List { items } {
+        let matched_any: bool = false
+        for i in 0..items.len() {
+            let entry: std.json.Value = items.get(i)
+            if entry is .List { items: pair } && pair.len() == 2 {
+                if pair.get(0) is .Str { value: prof } && mig_trim_slash(prof) == clean_dir {
+                    matched_any = true
+                    break
+                }
+            }
+        }
+        let o: Out = Out.new()
+        o.list()
+        let seen_names: Vec<str> = []
+        let count: u64 = 0
+        for i in 0..items.len() {
+            let entry: std.json.Value = items.get(i)
+            let sp_obj: std.json.Value = std.json.Value.Null
+            if entry is .List { items: pair } && pair.len() == 2 {
+                if matched_any {
+                    let prof: str = match pair.get(0) { .Str { value } => mig_trim_slash(value), _ => "" }
+                    if prof != clean_dir { continue }
+                }
+                sp_obj = pair.get(1).clone()
+            } else if entry is .Object { .. } {
+                sp_obj = entry.clone()
+            }
+            let name: str = (mp_str(sp_obj, "name") ?? "").trim()
+            if name.len() == 0 || seen_names.contains(name) { continue }
+            let accts_v: std.json.Value = field(sp_obj, "accounts")
+            let accts: Vec<str> = []
+            if accts_v is .List { items: al } {
+                for j in 0..al.len() {
+                    if al.get(j) is .Str { value } && value.len() > 0 && !accts.contains(value) {
+                        accts.push(value.clone())
+                    }
+                }
+            }
+            if accts.len() < 2 { continue }
+            seen_names.push(name.clone())
+            o.obj()
+            o.field_text("name", name)
+            o.field_raw("accounts", mp_encode_string_list(accts))
+            o.end_obj()
+            count += 1
+        }
+        o.end_list()
+        if count > 0 { mp_set(mut out.entries, "spaces", o.finish()) }
+    }
+
+    // morning_brief, reader, contact_pictures, gravatar, open_motion
+    if (mp_or_bool(mp_bool(settings_v, "morning_brief"), mp_bool(desk_vals, "morning_brief"))) is .Some(mb) {
+        mp_set(mut out.entries, "morning_brief", mp_bool_json(mb))
+    }
+    if (mp_or_str(mp_str(settings_v, "reader"), mp_str(desk_vals, "reader"))) is .Some(rs) {
+        mp_set(mut out.entries, "reader", std.json.encode(lower(rs.trim())))
+    }
+    if (mp_or_bool(mp_bool(settings_v, "contact_pictures"), mp_bool(desk_vals, "contact_pictures"))) is .Some(cp) {
+        mp_set(mut out.entries, "contact_pictures", mp_bool_json(cp))
+    }
+    if (mp_or_bool(mp_bool(settings_v, "gravatar"), mp_bool(desk_vals, "gravatar"))) is .Some(gr) {
+        mp_set(mut out.entries, "gravatar", mp_bool_json(gr))
+    }
+    if (mp_or_str(mp_str(settings_v, "open_motion"), mp_str(desk_vals, "open_motion"))) is .Some(om) {
+        mp_set(mut out.entries, "open_motion", std.json.encode(lower(om.trim())))
+    }
+
+    // auto_archive_signin_codes (also applied to DB `meta`).
+    if (mp_or_bool(mp_bool(settings_v, "auto_archive_signin_codes"), mp_bool(desk_vals, "auto_archive_signin_codes"))) is .Some(aa) {
+        out.has_auto_signin = true
+        out.auto_signin = aa
+        mp_set(mut out.entries, "auto_archive_signin_codes", mp_bool_json(aa))
+    }
+
+    // view_layout -> split; split_width -> split_width.
+    if (mp_or_str(mp_str(settings_v, "view_layout"), mp_str(desk_vals, "view_layout"))) is .Some(vl) {
+        let low: str = lower(vl.trim())
+        if low == "split" { mp_set(mut out.entries, "split", "true") }
+        else if low == "zen" { mp_set(mut out.entries, "split", "false") }
+    } else if (mp_str(preset_changes, "reader")) is .Some(rp) {
+        let low: str = lower(rp.trim())
+        if low == "right" || low == "bottom" { mp_set(mut out.entries, "split", "true") }
+    }
+    if (mp_or_int(mp_int(settings_v, "split_width"), mp_int(desk_vals, "split_width"))) is .Some(sw) {
+        let clamped: i64 = std.num.max<i64>(240, std.num.min<i64>(640, sw))
+        mp_set(mut out.entries, "split_width", "${clamped}")
+    }
+
+    // group_feed, sidebar, sidebar_all, sidebar_open, bundles
+    if (mp_or_bool(mp_bool(frame_v, "group_feed"), mp_bool(desk_vals, "group_feed"))) is .Some(gf) {
+        mp_set(mut out.entries, "group_feed", mp_bool_json(gf))
+    }
+    if (mp_or_bool(mp_bool(frame_v, "left_sidebar"), mp_bool(desk_vals, "sidebar"))) is .Some(sb) {
+        mp_set(mut out.entries, "sidebar", mp_bool_json(sb))
+    }
+    if (mp_bool(labels_v, "all")) is .Some(sa) {
+        mp_set(mut out.entries, "sidebar_all", mp_bool_json(sa))
+    }
+    let open_v: std.json.Value = field(labels_v, "open")
+    if open_v is .List { items } {
+        let mapped: Vec<str> = []
+        for i in 0..items.len() {
+            if items.get(i) is .Str { value } {
+                let id: str = mp_map_box_id(value, flat_box_map)
+                if id.len() > 0 && !mapped.contains(id) { mapped.push(id) }
+            }
+        }
+        if mapped.len() > 0 { mp_set(mut out.entries, "sidebar_open", mp_encode_string_list(mapped)) }
+    }
+    if (mp_or_bool(mp_bool(frame_v, "bundles"), mp_bool(desk_vals, "bundles"))) is .Some(bd) {
+        mp_set(mut out.entries, "bundles", mp_bool_json(bd))
+    }
+
+    // mac: badge, notify, keep_running
+    if mac_v is .Object { .. } && (!(field(mac_v, "badge") is .Null) || !(field(mac_v, "badge_all") is .Null)) {
+        let enabled: bool = mp_bool(mac_v, "badge") ?? true
+        let all: bool = mp_bool(mac_v, "badge_all") ?? false
+        let word: str = if !enabled { "off" } else if all { "all" } else { "important" }
+        mp_set(mut out.entries, "badge", std.json.encode(word))
+    } else if (mp_str(desk_vals, "badge")) is .Some(b_str) {
+        let low: str = lower(b_str.trim())
+        let word: str = if low == "off" { "off" } else if low == "all" || low == "all_unread" { "all" } else { "important" }
+        mp_set(mut out.entries, "badge", std.json.encode(word))
+    } else if (mp_bool(desk_vals, "badge")) is .Some(b_on) {
+        mp_set(mut out.entries, "badge", if b_on { "\"important\"" } else { "\"off\"" })
+    }
+    if (mp_or_str(mp_str(mac_v, "notify"), mp_str(desk_vals, "notify"))) is .Some(n_str) {
+        let low: str = lower(n_str.trim())
+        if low == "off" {
+            mp_set(mut out.entries, "alerts", "false")
+            mp_set(mut out.entries, "alert_for", "\"people\"")
+        } else if low == "all" {
+            mp_set(mut out.entries, "alerts", "true")
+            mp_set(mut out.entries, "alert_for", "\"all\"")
+        } else if low == "watched" {
+            mp_set(mut out.entries, "alerts", "true")
+            mp_set(mut out.entries, "alert_for", "\"watched\"")
+        } else if low == "people" {
+            mp_set(mut out.entries, "alerts", "true")
+            mp_set(mut out.entries, "alert_for", "\"people\"")
+        }
+    }
+    if (mp_or_bool(mp_bool(mac_v, "keep_running"), mp_bool(desk_vals, "keep_running"))) is .Some(kr) {
+        mp_set(mut out.entries, "keep_running", mp_bool_json(kr))
+    }
+
+    // keybindings (`keys.json` preset + overrides, else `desk_vals.keybindings_preset`) -> Blood `"keys"`.
+    let kb_preset: str = ""
+    let kb_overrides: std.json.Value = std.json.Value.Null
+    if keys_opt is .Some(kv) {
+        kb_preset = lower((mp_str(kv, "preset") ?? "crypt").trim())
+        kb_overrides = field(kv, "overrides")
+    } else if (mp_str(desk_vals, "keybindings_preset")) is .Some(dp) {
+        kb_preset = lower(dp.trim())
+    }
+    if kb_preset.len() > 0 || (kb_overrides is .Object { .. }) {
+        if kb_preset != "gmail" && kb_preset != "superhuman" { kb_preset = "crypt" }
+        let o: Out = Out.new()
+        o.obj()
+        o.field_text("preset", kb_preset)
+        if kb_overrides is .Object { keys: ok, values: ov } && ok.len() > 0 {
+            o.key("overrides")
+            o.obj()
+            for i in 0..ok.len() {
+                let cmd_id: str = ok.get(i)
+                let list_v: std.json.Value = ov.get(i)
+                if !(list_v is .List { .. }) { continue }
+                let specs: Vec<str> = []
+                for j in 0..list_len(list_v) {
+                    if list_at(list_v, j) is .Str { value } { specs.push(value.clone()) }
+                }
+                o.field_raw(cmd_id, mp_encode_string_list(specs))
+            }
+            o.end_obj()
+        }
+        o.end_obj()
+        mp_set(mut out.entries, "keys", o.finish())
+    }
+
+    out
+}
+
+/// Applies DB-backed preferences (`auto_images`, `auto_archive_signin`, `trusted_senders` ->
+/// `image_sender`) and records a snapshot in `meta` (`migrated_prefs_json`) so extended keys
+/// survive Blood Desktop's `prefs_encode` rewrite.
+pub fn migrate_prefs_apply_db(mut db: sqlite.Db, prefs: MigratedPrefs, now_ms: u64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !prefs.found { return }
+    if prefs.has_auto_images {
+        let _ = detail_set_setting(mut db, DETAIL_AUTO_IMAGES, prefs.auto_images)?
+    }
+    if prefs.has_auto_signin {
+        let _ = detail_set_setting(mut db, DETAIL_AUTO_SIGNIN, prefs.auto_signin)?
+    }
+    for addr in prefs.trusted_senders {
+        if addr.len() > 0 {
+            exec(mut db, "INSERT OR IGNORE INTO image_sender (sender, account, added_ms) VALUES (?1, NULL, ?2)",
+                [.Text(addr.clone()), .UInt(now_ms)])?
+        }
+    }
+    if prefs.entries.len() > 0 {
+        let o: Out = Out.new()
+        o.obj()
+        for e in prefs.entries { o.field_raw(e.0, e.1) }
+        o.end_obj()
+        exec(mut db, "INSERT OR REPLACE INTO meta (k, n, v) VALUES ('migrated_prefs_json', 1, ?1)",
+            [.Text(o.finish())])?
+    }
+}
+
+/// Merges `prefs` into `<dst_db_path>.json` without clobbering any existing top-level key, and
+/// writes the result atomically. Never touches `src_dir` or `servers.json`.
+pub fn migrate_prefs_write(dst_db_path: str, prefs: MigratedPrefs) -> Vec<str> needs { std.sys.Fs } {
+    let warnings: Vec<str> = prefs.warnings.clone()
+    if !prefs.found || prefs.entries.len() == 0 { return warnings }
+    let dst_json: str = "${dst_db_path}.json"
+    let o: Out = Out.new()
+    o.obj()
+    let existing_keys: Map<str, bool> = Map.new()
+    if (std.sys.Fs.exists(dst_json) ?? false) {
+        let existing_opt: Option<std.json.Value> = mp_read_json(dst_json, mut warnings)
+        if existing_opt is .None {
+            warnings.push("Left existing ${dst_json} untouched because it could not be parsed.")
+            return warnings
+        }
+        if existing_opt is .Some(ev) { if ev is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let k: str = keys.get(i)
+                existing_keys.insert(k.clone(), true)
+                o.field_raw(k, std.json.encode(values.get(i)))
+            }
+        } }
+    }
+    let added: u64 = 0
+    for e in prefs.entries {
+        if existing_keys.contains(e.0) { continue }
+        o.field_raw(e.0, e.1)
+        added += 1
+    }
+    o.end_obj()
+    if added == 0 && (std.sys.Fs.exists(dst_json) ?? false) { return warnings }
+    let text: str = o.finish()
+    try {
+        std.sys.Fs.write_atomic(dst_json, text)?
+    } catch {
+        std.sys.IoError { .. } => warnings.push("Could not write migrated preferences to ${dst_json}.")
+    }
+    warnings
+}
+
+/// Loads `migrated_mailbox_map` read-only from `dst_db_path` (if present) and migrates Rust prefs
+/// from `src_dir` into `<dst_db_path>.json`.
+pub fn migrate_prefs(src_dir: str, dst_db_path: str) -> Vec<str> needs { sqlite.SqliteSys, std.sys.Fs } {
+    let flat_map: Map<str, str> = Map.new()
+    if (std.sys.Fs.exists(dst_db_path) ?? false) {
+        try {
+            let db: sqlite.Db = sqlite.Db.open_readonly(dst_db_path)?
+            defer { sqlite.Db.close(move db) ?? () }
+            if mig_has_table(mut db, "migrated_mailbox_map")? {
+                let st = db.prepare("SELECT rust_id, mailbox_id FROM migrated_mailbox_map WHERE mailbox_id <> ''")?
+                defer { let _ = try st.close() }
+                while st.step()? {
+                    flat_map.insert(st.text(0)?, st.text(1)?)
+                }
+            }
+        } catch {
+            sqlite.SqliteError { .. } => ()
+        }
+    }
+    let prefs: MigratedPrefs = migrate_prefs_read(src_dir, flat_map)
+    migrate_prefs_write(dst_db_path, prefs)
+}

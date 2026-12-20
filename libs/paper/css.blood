@@ -1,0 +1,814 @@
+/// Mail's small presentational vocabulary. Only declared properties are computed, not
+/// a browser cascade; no URL, font, stylesheet import or other resource is ever resolved.
+namespace paper
+
+// 0 is transparent and real colours carry COLOR_SET. A miss must not erase a previous value.
+priv const css_miss: u32 = 1
+
+priv fn css_named(s: str) -> u32 {
+    match s {
+        "aliceblue" => rgb(240, 248, 255)
+        "antiquewhite" => rgb(250, 235, 215)
+        "aqua" | "cyan" => rgb(0, 255, 255)
+        "aquamarine" => rgb(127, 255, 212)
+        "azure" => rgb(240, 255, 255)
+        "beige" => rgb(245, 245, 220)
+        "bisque" => rgb(255, 228, 196)
+        "black" => rgb(0, 0, 0)
+        "blanchedalmond" => rgb(255, 235, 205)
+        "blue" => rgb(0, 0, 255)
+        "blueviolet" => rgb(138, 43, 226)
+        "brown" => rgb(165, 42, 42)
+        "burlywood" => rgb(222, 184, 135)
+        "cadetblue" => rgb(95, 158, 160)
+        "chartreuse" => rgb(127, 255, 0)
+        "chocolate" => rgb(210, 105, 30)
+        "coral" => rgb(255, 127, 80)
+        "cornflowerblue" => rgb(100, 149, 237)
+        "cornsilk" => rgb(255, 248, 220)
+        "crimson" => rgb(220, 20, 60)
+        "darkblue" => rgb(0, 0, 139)
+        "darkcyan" => rgb(0, 139, 139)
+        "darkgoldenrod" => rgb(184, 134, 11)
+        "darkgray" | "darkgrey" => rgb(169, 169, 169)
+        "darkgreen" => rgb(0, 100, 0)
+        "darkkhaki" => rgb(189, 183, 107)
+        "darkmagenta" => rgb(139, 0, 139)
+        "darkolivegreen" => rgb(85, 107, 47)
+        "darkorange" => rgb(255, 140, 0)
+        "darkorchid" => rgb(153, 50, 204)
+        "darkred" => rgb(139, 0, 0)
+        "darksalmon" => rgb(233, 150, 122)
+        "darkseagreen" => rgb(143, 188, 143)
+        "darkslateblue" => rgb(72, 61, 139)
+        "darkslategray" | "darkslategrey" => rgb(47, 79, 79)
+        "darkturquoise" => rgb(0, 206, 209)
+        "darkviolet" => rgb(148, 0, 211)
+        "deeppink" => rgb(255, 20, 147)
+        "deepskyblue" => rgb(0, 191, 255)
+        "dimgray" | "dimgrey" => rgb(105, 105, 105)
+        "dodgerblue" => rgb(30, 144, 255)
+        "firebrick" => rgb(178, 34, 34)
+        "floralwhite" => rgb(255, 250, 240)
+        "forestgreen" => rgb(34, 139, 34)
+        "fuchsia" | "magenta" => rgb(255, 0, 255)
+        "gainsboro" => rgb(220, 220, 220)
+        "ghostwhite" => rgb(248, 248, 255)
+        "gold" => rgb(255, 215, 0)
+        "goldenrod" => rgb(218, 165, 32)
+        "gray" | "grey" => rgb(128, 128, 128)
+        "green" => rgb(0, 128, 0)
+        "greenyellow" => rgb(173, 255, 47)
+        "honeydew" => rgb(240, 255, 240)
+        "hotpink" => rgb(255, 105, 180)
+        "indianred" => rgb(205, 92, 92)
+        "indigo" => rgb(75, 0, 130)
+        "ivory" => rgb(255, 255, 240)
+        "khaki" => rgb(240, 230, 140)
+        "lavender" => rgb(230, 230, 250)
+        "lavenderblush" => rgb(255, 240, 245)
+        "lawngreen" => rgb(124, 252, 0)
+        "lemonchiffon" => rgb(255, 250, 205)
+        "lightblue" => rgb(173, 216, 230)
+        "lightcoral" => rgb(240, 128, 128)
+        "lightcyan" => rgb(224, 255, 255)
+        "lightgoldenrodyellow" => rgb(250, 250, 210)
+        "lightgray" | "lightgrey" => rgb(211, 211, 211)
+        "lightgreen" => rgb(144, 238, 144)
+        "lightpink" => rgb(255, 182, 193)
+        "lightsalmon" => rgb(255, 160, 122)
+        "lightseagreen" => rgb(32, 178, 170)
+        "lightskyblue" => rgb(135, 206, 250)
+        "lightslategray" | "lightslategrey" => rgb(119, 136, 153)
+        "lightsteelblue" => rgb(176, 196, 222)
+        "lightyellow" => rgb(255, 255, 224)
+        "lime" => rgb(0, 255, 0)
+        "limegreen" => rgb(50, 205, 50)
+        "linen" => rgb(250, 240, 230)
+        "maroon" => rgb(128, 0, 0)
+        "mediumaquamarine" => rgb(102, 205, 170)
+        "mediumblue" => rgb(0, 0, 205)
+        "mediumorchid" => rgb(186, 85, 211)
+        "mediumpurple" => rgb(147, 112, 219)
+        "mediumseagreen" => rgb(60, 179, 113)
+        "mediumslateblue" => rgb(123, 104, 238)
+        "mediumspringgreen" => rgb(0, 250, 154)
+        "mediumturquoise" => rgb(72, 209, 204)
+        "mediumvioletred" => rgb(199, 21, 133)
+        "midnightblue" => rgb(25, 25, 112)
+        "mintcream" => rgb(245, 255, 250)
+        "mistyrose" => rgb(255, 228, 225)
+        "moccasin" => rgb(255, 228, 181)
+        "navajowhite" => rgb(255, 222, 173)
+        "navy" => rgb(0, 0, 128)
+        "oldlace" => rgb(253, 245, 230)
+        "olive" => rgb(128, 128, 0)
+        "olivedrab" => rgb(107, 142, 35)
+        "orange" => rgb(255, 165, 0)
+        "orangered" => rgb(255, 69, 0)
+        "orchid" => rgb(218, 112, 214)
+        "palegoldenrod" => rgb(238, 232, 170)
+        "palegreen" => rgb(152, 251, 152)
+        "paleturquoise" => rgb(175, 238, 238)
+        "palevioletred" => rgb(219, 112, 147)
+        "papayawhip" => rgb(255, 239, 213)
+        "peachpuff" => rgb(255, 218, 185)
+        "peru" => rgb(205, 133, 63)
+        "pink" => rgb(255, 192, 203)
+        "plum" => rgb(221, 160, 221)
+        "powderblue" => rgb(176, 224, 230)
+        "purple" => rgb(128, 0, 128)
+        "rebeccapurple" => rgb(102, 51, 153)
+        "red" => rgb(255, 0, 0)
+        "rosybrown" => rgb(188, 143, 143)
+        "royalblue" => rgb(65, 105, 225)
+        "saddlebrown" => rgb(139, 69, 19)
+        "salmon" => rgb(250, 128, 114)
+        "sandybrown" => rgb(244, 164, 96)
+        "seagreen" => rgb(46, 139, 87)
+        "seashell" => rgb(255, 245, 238)
+        "sienna" => rgb(160, 82, 45)
+        "silver" => rgb(192, 192, 192)
+        "skyblue" => rgb(135, 206, 235)
+        "slateblue" => rgb(106, 90, 205)
+        "slategray" | "slategrey" => rgb(112, 128, 144)
+        "snow" => rgb(255, 250, 250)
+        "springgreen" => rgb(0, 255, 127)
+        "steelblue" => rgb(70, 130, 180)
+        "tan" => rgb(210, 180, 140)
+        "teal" => rgb(0, 128, 128)
+        "thistle" => rgb(216, 191, 216)
+        "tomato" => rgb(255, 99, 71)
+        "turquoise" => rgb(64, 224, 208)
+        "violet" => rgb(238, 130, 238)
+        "wheat" => rgb(245, 222, 179)
+        "white" => rgb(255, 255, 255)
+        "whitesmoke" => rgb(245, 245, 245)
+        "yellow" => rgb(255, 255, 0)
+        "yellowgreen" => rgb(154, 205, 50)
+        "transparent" => 0
+        _ => css_miss
+    }
+}
+
+priv fn css_hex(s: str) -> u32 {
+    let n = s.len()
+    if n != 3 && n != 4 && n != 6 && n != 8 { return css_miss }
+    let value: u32 = 0
+    for i in 0..n {
+        let b = s.byte(i)
+        let d: u32 = if is_digit(b) { (b - '0').to_u32() }
+            else if b >= 'a' && b <= 'f' { (b - 'a').to_u32() + 10 }
+            else { return css_miss }
+        if n <= 4 { value = (value << 8) | (d * 17) }
+        else { value = (value << 4) | d }
+    }
+    if n == 4 || n == 8 {
+        if (value & 255) == 0 { return 0 }
+        value >>= 8
+    }
+    rgb((value >> 16).to_u8(), ((value >> 8) & 255).to_u8(), (value & 255).to_u8())
+}
+
+// Saturate well beyond every supported size. The offset is unchanged on failure.
+priv fn css_number(s: str, at: u64) -> (f32, u64) {
+    let i = at
+    let minus = i < s.len() && s.byte(i) == '-'
+    if minus || (i < s.len() && s.byte(i) == '+') { i += 1 }
+    let value: f32 = 0.0
+    let any = false
+    while i < s.len() && is_digit(s.byte(i)) {
+        if value < 1000000.0 { value = value * 10.0 + (s.byte(i) - '0').to_f32() }
+        any = true
+        i += 1
+    }
+    if i < s.len() && s.byte(i) == '.' {
+        i += 1
+        let scale: f32 = 10.0
+        while i < s.len() && is_digit(s.byte(i)) {
+            if scale <= 1000000000.0 {
+                value += (s.byte(i) - '0').to_f32() / scale
+                scale *= 10.0
+            }
+            any = true
+            i += 1
+        }
+    }
+    if !any { return (0.0, at) }
+    (if minus { -value } else { value }, i)
+}
+
+priv fn css_spaces(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && is_space(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn css_rgb(s: str, at: u64) -> u32 {
+    let i = at
+    let channels: [u8; 3] = [0, 0, 0]
+    let clear = false
+    let count: u64 = 0
+    while count < 4 {
+        i = css_spaces(s, i)
+        let (part, end) = css_number(s, i)
+        if i == end { return css_miss }
+        i = end
+        let pct = i < s.len() && s.byte(i) == '%'
+        if pct { i += 1 }
+        if count < 3 {
+            let v = if pct { part * 255.0 / 100.0 } else { part }
+            channels[count] = if v <= 0.0 { 0 } else if v >= 255.0 { 255 } else { (v + 0.5).to_u8() }
+        } else { clear = part <= 0.0 }
+        count += 1
+        let next = css_spaces(s, i)
+        if next == s.len() { break }
+        let b = s.byte(next)
+        if b == ',' || (b == '/' && count == 3) { i = next + 1 }
+        else if next > i { i = next }
+        else { return css_miss }
+    }
+    if count < 3 || css_spaces(s, i) < s.len() { return css_miss }
+    if clear { return 0 }
+    rgb(channels[0], channels[1], channels[2])
+}
+
+priv fn css_color(s: str, legacy: bool) -> u32 {
+    let n = s.len()
+    if n == 0 { return css_miss }
+    if s.byte(0) == '#' { return css_hex(s[1..n]) }
+    if s.byte(n - 1) == ')' {
+        if word_at(s, 0, "rgb(") { return css_rgb(s[0..n - 1], 4) }
+        if word_at(s, 0, "rgba(") { return css_rgb(s[0..n - 1], 5) }
+    }
+    let v = css_named(s)
+    if legacy && v == css_miss && (n == 6 || n == 3) { return css_hex(s) }
+    v
+}
+
+priv fn css_pixels(s: str) -> Option<f32> {
+    let (v, k) = css_number(s, 0)
+    if k > 0 && (k == s.len() || s[k..s.len()] == "px") { .Some(v) } else { .None }
+}
+
+priv fn css_size(s: str, parent: u16) -> f32 {
+    let base = parent.to_f32()
+    match s {
+        "xx-small" => 9.0
+        "x-small" => 10.0
+        "small" => 13.0
+        "medium" => 16.0
+        "large" => 18.0
+        "x-large" => 24.0
+        "xx-large" => 32.0
+        "smaller" => base * 5.0 / 6.0
+        "larger" => base * 6.0 / 5.0
+        _ => {
+            let (v, end) = css_number(s, 0)
+            if end == 0 { return -1.0 }
+            match s[end..s.len()] {
+                "px" => v
+                "pt" => v * 4.0 / 3.0
+                "em" | "rem" => v * base
+                "%" => v * base / 100.0
+                _ => if v == 0.0 { 0.0 } else { -1.0 }
+            }
+        }
+    }
+}
+
+priv fn css_clamp(v: f32) -> u16 {
+    if v <= 0.0 { 0 } else if v >= 10000.0 { 10000 } else { (v + 0.5).to_u16() }
+}
+
+priv fn css_uint(v: str) -> u32 {
+    let n: u32 = 0
+    if v.len() == 0 { return 0 }
+    for i in 0..v.len() {
+        if !is_digit(v.byte(i)) { return 0 }
+        if n < 100000000 { n = n * 10 + (v.byte(i) - '0').to_u32() }
+    }
+    n
+}
+
+priv fn css_font_index(v: str) -> u16 {
+    let index: u32 = 3
+    if v.len() > 1 && v.byte(0) == '-' {
+        let shift = css_uint(v[1..v.len()])
+        index = if shift > 2 { 1 } else { 3 - shift }
+    } else if v.len() > 1 && v.byte(0) == '+' {
+        index = 3 + css_uint(v[1..v.len()])
+    } else { index = css_uint(v) }
+    match index {
+        1 => 10
+        2 => 13
+        3 => 16
+        4 => 18
+        5 => 24
+        6 => 32
+        0 => 0
+        _ => 48
+    }
+}
+
+priv fn css_align(mut n: Node, v: str) {
+    match v {
+        "left" | "start" | "justify" => n.ink.align = ALIGN_START
+        "center" => n.ink.align = ALIGN_CENTER
+        "right" | "end" => n.ink.align = ALIGN_END
+        _ => ()
+    }
+}
+
+priv fn css_family(mut n: Node, tag: str, v: str) {
+    if v.contains("mono") || v.contains("courier") || v.contains("consolas") || v.contains("menlo") || v.contains("monaco") {
+        n.ink.flags |= INK_MONO
+    } else if tag != "code" && tag != "kbd" && tag != "samp" && tag != "tt" && !(n.tag is .Pre) {
+        n.ink.flags &= ~INK_MONO
+    }
+}
+
+// Facts used together, after all declarations, so overriding a property really supersedes it.
+@derive(Copy)
+pub struct css_Hints {
+    /// The element set a text colour of its own (a transparent one leaves `ink.color` 0).
+    color: bool = false
+    /// It paints a picture or gradient: what lies under its text cannot be known.
+    unknown: bool = false
+    display: bool = false
+    invisible: bool = false
+    faded: bool = false
+    clipped: bool = false
+    indent: bool = false
+    positioned: bool = false
+    left: bool = false
+    top: bool = false
+    w: f32 = -1.0
+    h: f32 = -1.0
+    max_w: f32 = -1.0
+    max_h: f32 = -1.0
+    bar_width: bool = false
+    bar_style: bool = false
+    other_border: bool = false
+}
+
+pub fn css_legacy(mut n: Node, mut hints: css_Hints, tag: str, key: str, raw: str) {
+    let v = raw.trim_view().lower()
+    match key {
+        "align" => if !(n.tag is .Table) { css_align(mut n, v) }
+        "bgcolor" => {
+            let c = css_color(v, true)
+            if c != css_miss { n.fill = c }
+        }
+        "color" | "text" => {
+            let c = css_color(v, true)
+            if (key == "color" || tag == "body") && c != css_miss {
+                n.ink.color = c
+                hints.color = true
+            }
+        }
+        "face" => if tag == "font" { css_family(mut n, tag, v) }
+        "size" => if tag == "font" {
+            let px = css_font_index(v)
+            if px != 0 { n.ink.size = px }
+        }
+        "width" => hints.w = css_pixels(v) ?? -1.0
+        "height" => hints.h = css_pixels(v) ?? -1.0
+        // A background picture is never loaded, so the ground under this element is unknown.
+        "background" => if v.len() > 0 { hints.unknown = true }
+        "border" => if n.tag is .Table && (css_pixels(v) ?? 0.0) > 0.0 { n.flags |= BOX_BORDER }
+        "start" => if n.tag is .OList && (v == "0" || css_uint(v) > 0) { n.n = css_uint(v) }
+        "value" => if n.tag is .Item { n.n = css_uint(v) }
+        "colspan" => if n.tag is .Cell | .HeadCell {
+            let count = css_uint(v)
+            n.n = if count < 1 { 1 } else if count > 100 { 100 } else { count }
+        }
+        "type" => if v == "cite" && !(n.tag is .Quote) { n.flags |= BOX_QUOTE }
+        "role" => if n.tag is .Table && (v == "presentation" || v == "none") { n.flags |= BOX_PRESENTATION }
+        "hidden" => n.flags |= BOX_HIDDEN
+        _ => ()
+    }
+}
+
+// Walk strings as units. A delimiter inside a quoted URL or function is data, not a
+// declaration, selector or shorthand boundary.
+priv fn css_quoted(s: str, at: u64) -> u64 {
+    let q = s.byte(at)
+    let i = at + 1
+    while i < s.len() {
+        let b = s.byte(i)
+        i += 1
+        if b == q { break }
+        if b == 92 && i < s.len() { i += 1 }
+    }
+    i
+}
+
+priv fn css_clean(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 39 || b == '"' { i = css_quoted(s, i) }
+        else if b == '/' && word_at(s, i, "/*") {
+            out.push_str_range(s, start, i - start)
+            i += 2
+            while i < s.len() && !word_at(s, i, "*/") { i += 1 }
+            if i < s.len() { i += 2 }
+            start = i
+        } else { i += 1 }
+    }
+    out.push_str_range(s, start, s.len() - start)
+    out.to_str() ?? ""
+}
+
+priv fn css_stop(s: str, at: u64, delim: u8) -> u64 {
+    let i = at
+    let depth: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == 39 {
+            i = css_quoted(s, i)
+            continue
+        }
+        if depth == 0 && (b == delim || (delim == ' ' && is_space(b)) || (delim == '{' && b == ';')) { break }
+        if b == '(' || b == '[' || b == '{' { depth += 1 }
+        else if depth > 0 && (b == ')' || b == ']' || b == '}') { depth -= 1 }
+        i += 1
+    }
+    i
+}
+
+// A size of 1.5 px or less is stored as 1: text set that small is unseen (the parser leaves it
+// out), while pictures and children that set a size of their own are not.
+priv fn css_set_size(mut n: Node, px: f32) {
+    if px < 0.0 { return }
+    n.ink.size = if px <= 1.5 { 1 } else if px > 200.0 { 200 } else { (px + 0.5).to_u16() }
+}
+
+priv fn css_weight(mut n: Node, v: str) {
+    if v == "bold" || v == "bolder" || css_uint(v) >= 600 { n.ink.flags |= INK_BOLD }
+    else if v == "normal" || v == "lighter" || (css_uint(v) > 0 && css_uint(v) <= 500) { n.ink.flags &= ~INK_BOLD }
+}
+
+priv fn css_italic(mut n: Node, v: str) {
+    if v == "italic" || v == "oblique" { n.ink.flags |= INK_ITALIC }
+    else if v == "normal" { n.ink.flags &= ~INK_ITALIC }
+}
+
+priv fn css_font(mut n: Node, v: str, base: u16) {
+    let i: u64 = 0
+    while i < v.len() {
+        let end = css_stop(v, i, ' ')
+        let slash = std.bytes.find_byte(v, i, end, '/')
+        let part = v[i..slash]
+        let size = css_size(part, base)
+        if size >= 0.0 {
+            css_set_size(mut n, size)
+            break
+        }
+        css_weight(mut n, part)
+        css_italic(mut n, part)
+        i = css_spaces(v, end)
+    }
+}
+
+priv fn css_background(mut n: Node, mut hints: css_Hints, v: str) {
+    let i: u64 = 0
+    while i < v.len() {
+        let end = css_stop(v, i, ' ')
+        let c = css_color(v[i..end], false)
+        if c != css_miss {
+            n.fill = c
+            hints.unknown = false
+            return
+        }
+        i = css_spaces(v, end)
+    }
+    if v.contains("url(") || v.contains("gradient(") {
+        hints.unknown = true
+        n.fill = 0
+    }
+}
+
+priv fn css_border(mut hints: css_Hints, key: str, v: str) {
+    if key == "border-left" || key == "border-inline-start" {
+        hints.bar_width = false
+        hints.bar_style = false
+    }
+    let i: u64 = 0
+    while i < v.len() {
+        let stop = css_stop(v, i, ' ')
+        let part = v[i..stop]
+        match part {
+            "none" | "hidden" => hints.bar_style = false
+            "solid" | "dotted" | "dashed" | "double" | "groove" | "ridge" | "inset" | "outset" => hints.bar_style = true
+            "thin" | "medium" | "thick" => hints.bar_width = true
+            _ => {
+                // A width in any unit ("1.5pt" is Outlook's quote bar).
+                let (width, end) = css_number(part, 0)
+                if end > 0 { hints.bar_width = width > 0.0 }
+            }
+        }
+        i = css_spaces(v, stop)
+    }
+}
+
+/// Whether a border value draws anything: not "none", "hidden" or a width of 0.
+priv fn css_drawn(v: str) -> bool {
+    let i: u64 = 0
+    while i < v.len() {
+        let stop = css_stop(v, i, ' ')
+        let part = v[i..stop]
+        if part == "none" || part == "hidden" { return false }
+        let (width, end) = css_number(part, 0)
+        if end > 0 && width <= 0.0 { return false }
+        i = css_spaces(v, stop)
+    }
+    true
+}
+
+priv fn css_display(mut n: Node, mut hints: css_Hints, v: str) {
+    hints.display = v == "none"
+    n.flags &= ~(BOX_BLOCK | BOX_INLINE)
+    match v {
+        "block" | "flex" | "grid" | "table" | "list-item" | "flow-root" => {
+            if n.tag is .Inline | .Link | .Image { n.flags |= BOX_BLOCK }
+        }
+        "inline" => if n.tag.blockish() { n.flags |= BOX_INLINE }
+        _ => ()
+    }
+}
+
+// Percent or `auto` on a responsive picture keeps its attribute pixel size in place.
+priv fn css_extent(n: Node, known: f32, v: str) -> f32 {
+    let px = css_pixels(v) ?? -1.0
+    if px < 0.0 && n.tag is .Image { known } else { px }
+}
+
+priv fn css_declare(mut n: Node, mut h: css_Hints, tag: str, key: str, v: str, base: u16) {
+    match key {
+        "color" => {
+            let c = css_color(v, false)
+            if c != css_miss {
+                h.color = true
+                n.ink.color = c
+            }
+        }
+        "background-color" | "background" => css_background(mut n, mut h, v)
+        "background-image" => if v.contains("url(") || v.contains("gradient(") { h.unknown = true }
+        "font-weight" => css_weight(mut n, v)
+        "font-style" => css_italic(mut n, v)
+        "font-size" => css_set_size(mut n, css_size(v, base))
+        "font-family" => css_family(mut n, tag, v)
+        "font" => css_font(mut n, v, base)
+        "text-decoration" | "text-decoration-line" => {
+            n.ink.flags &= ~(INK_UNDER | INK_STRIKE)
+            if v.contains("underline") { n.ink.flags |= INK_UNDER }
+            if v.contains("line-through") { n.ink.flags |= INK_STRIKE }
+        }
+        "white-space" => match v {
+            "pre" | "pre-wrap" | "break-spaces" => n.ink.flags |= INK_PRE
+            "normal" | "nowrap" | "pre-line" => n.ink.flags &= ~INK_PRE
+            _ => ()
+        }
+        "text-align" => css_align(mut n, v)
+        "vertical-align" => {
+            if v == "super" || v == "sub" || v == "baseline" { n.ink.flags &= ~(INK_SUB | INK_SUP) }
+            if v == "super" { n.ink.flags |= INK_SUP }
+            if v == "sub" { n.ink.flags |= INK_SUB }
+        }
+        "text-transform" => match v {
+            "uppercase" => n.ink.flags |= INK_UPPER
+            "none" | "lowercase" | "capitalize" => n.ink.flags &= ~INK_UPPER
+            _ => ()
+        }
+        "display" => css_display(mut n, mut h, v)
+        "list-style" | "list-style-type" => {
+            n.flags &= ~BOX_NOMARK
+            if v == "none" || v.starts_with("none ") || v.ends_with(" none") { n.flags |= BOX_NOMARK }
+        }
+        "width" => h.w = css_extent(n, h.w, v)
+        "height" => h.h = css_extent(n, h.h, v)
+        "max-width" => h.max_w = css_pixels(v) ?? -1.0
+        "max-height" => h.max_h = css_pixels(v) ?? -1.0
+        "border-left" | "border-left-width" | "border-left-style" | "border-inline-start" => css_border(mut h, key, v)
+        // "border: none" before a left border is how Outlook writes a quotation's bar.
+        "border" => {
+            h.other_border = css_drawn(v)
+            h.bar_width = false
+            h.bar_style = false
+        }
+        "border-top" | "border-right" | "border-bottom" => if css_drawn(v) { h.other_border = true }
+        "visibility" => h.invisible = v == "hidden" || v == "collapse"
+        "opacity" => {
+            let (amount, end) = css_number(v, 0)
+            if end > 0 && end == v.len() { h.faded = amount <= 0.01 }
+            else if end > 0 && v[end..v.len()] == "%" { h.faded = amount <= 1.0 }
+        }
+        "overflow" => h.clipped = v == "hidden"
+        "text-indent" => h.indent = (css_pixels(v) ?? 0.0) <= -200.0
+        "position" => h.positioned = v == "absolute" || v == "fixed"
+        "left" => h.left = (css_pixels(v) ?? 0.0) <= -500.0
+        "top" => h.top = (css_pixels(v) ?? 0.0) <= -500.0
+        _ => ()
+    }
+}
+
+priv fn css_value(s: str) -> view str {
+    let start = css_spaces(s, 0)
+    let end = s.len()
+    while end > start && is_space(s.byte(end - 1)) { end -= 1 }
+    let bang = css_stop(s, start, '!')
+    if bang < end && word_is(s, css_spaces(s, bang + 1), end, "important") {
+        end = bang
+        while end > start && is_space(s.byte(end - 1)) { end -= 1 }
+    }
+    s[start..end]
+}
+
+pub fn css_inline(mut n: Node, mut h: css_Hints, tag: str, raw: str, base: u16) {
+    let s = css_clean(raw).lower()
+    let i: u64 = 0
+    while i < s.len() {
+        let end = css_stop(s, i, ';')
+        let colon = std.bytes.find_byte(s, i, end, ':')
+        if colon < end {
+            let key = s[i..colon].trim_view()
+            let tail = s[colon + 1..end]
+            let value = css_value(tail)
+            if value.len() > 0 { css_declare(mut n, mut h, tag, key, value, base) }
+        }
+        i = end + 1
+    }
+}
+
+priv fn css_limit(value: f32, maximum: f32) -> f32 {
+    if maximum >= 0.0 && (value < 0.0 || maximum < value) { maximum } else { value }
+}
+
+/// Return this frame's effective ground, separately from the fill that *it* painted.
+/// Guessing a white page would drop white ink authored for a dark host.
+///
+/// Only what takes the whole element out of sight hides it here. Text that cannot be seen for
+/// its own ink (a size under 1.5 px, a transparent colour, the colour of its ground) is left to
+/// the parser, text by text: the pictures and the restyled children beside it still show.
+/// `mso-hide` hides nothing: it speaks to Outlook alone, whose own copy we already drop.
+pub fn css_finish(mut n: Node, h: css_Hints, inherited: u32) -> u32 {
+    let w = css_limit(h.w, h.max_w)
+    let height = css_limit(h.h, h.max_h)
+    n.w = css_clamp(w)
+    n.h = css_clamp(height)
+    let ground: u32 = if h.unknown { 0 } else if n.fill != 0 { n.fill } else { inherited }
+    let clipped = h.clipped && ((w >= 0.0 && w <= 1.0) || (height >= 0.0 && height <= 1.0))
+    let hidden_image = n.tag is .Image && (w == 0.0 || height == 0.0)
+    if hidden_image || clipped || h.display || h.invisible || h.faded || h.indent || (h.positioned && (h.left || h.top)) {
+        n.flags |= BOX_HIDDEN
+    }
+    if h.bar_width && h.bar_style && !h.other_border && n.is_block() && !(n.tag is .Quote) { n.flags |= BOX_QUOTE }
+    ground
+}
+
+// A finite list of simple hiding rules, not a selector engine. Keep the optional tag
+// qualifier so `img.mobile` cannot suppress a paragraph that happens to use that class.
+priv struct css_Selector {
+    tag: str
+    name: str
+    id: bool
+}
+
+pub struct css_Rules {
+    used: u64 = 0
+    selectors: Vec<css_Selector>
+    /// Some style sheet paints a background (or was too long to read to its end). Its rules are
+    /// not applied, so no ground an element inherits can be taken as known.
+    paints: bool = false
+}
+
+pub fn css_rules() -> css_Rules { css_Rules { selectors: [] } }
+
+priv fn css_ident(b: u8) -> bool { is_alpha(b) || is_digit(b) || b == '-' || b == '_' || b >= 128 }
+
+priv fn css_remember(mut rules: css_Rules, raw: str, start: u64, end: u64) {
+    let token = raw[start..end]
+    let s = token.trim_view()
+    if s.len() == 0 || s.len() > 129 { return }
+    let i: u64 = 0
+    while i < s.len() && css_ident(s.byte(i)) { i += 1 }
+    if i > 64 || i + 1 >= s.len() || s.len() - i > 65 { return }
+    let id = s.byte(i) == '#'
+    if !id && s.byte(i) != '.' { return }
+    for j in i + 1..s.len() {
+        if !css_ident(s.byte(j)) { return }
+    }
+    let name = s[i + 1..s.len()]
+    let tag = s[0..i]
+    for rule in rules.selectors {
+        if rule.id == id && rule.name == name && rule.tag.eq_ignore_ascii_case(tag) { return }
+    }
+    rules.selectors.push(css_Selector { tag: tag.clone(), name: name.clone(), id })
+}
+
+priv fn css_hides(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let end = css_stop(s, i, ';')
+        let colon = std.bytes.find_byte(s, i, end, ':')
+        if colon < end {
+            let key = s[i..colon].trim_view()
+            let tail = s[colon + 1..end]
+            let v = css_value(tail)
+            if (key.eq_ignore_ascii_case("display") && v.eq_ignore_ascii_case("none"))
+                || (key.eq_ignore_ascii_case("visibility") && v.eq_ignore_ascii_case("hidden")) { return true }
+        }
+        i = end + 1
+    }
+    false
+}
+
+priv fn css_select(mut rules: css_Rules, s: str) {
+    let i: u64 = 0
+    while i < s.len() && rules.selectors.len() < 64 {
+        let end = css_stop(s, i, ',')
+        css_remember(mut rules, s, i, end)
+        i = end + 1
+    }
+}
+
+priv fn css_paints(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if lower(s.byte(i)) == 'b' && word_at(s, i, "background") { return true }
+        i += 1
+    }
+    false
+}
+
+/// Collect top-level rules only. Nested @media / @supports blocks are skipped as one
+/// unit, including quoted braces and further at-rules.
+pub fn css_collect(mut rules: css_Rules, raw: str) {
+    if rules.used >= MAX_STYLE {
+        if raw.len() > 0 { rules.paints = true }
+        return
+    }
+    let len = raw.len()
+    if len > MAX_STYLE - rules.used {
+        len = MAX_STYLE - rules.used
+        while len > 0 && (raw.byte(len) & 192) == 128 { len -= 1 }
+        rules.used = MAX_STYLE
+        rules.paints = true
+    } else { rules.used += len }
+    if !rules.paints && css_paints(raw[0..len]) { rules.paints = true }
+    if rules.selectors.len() >= 64 { return }
+    let s = css_clean(raw[0..len])
+    let i: u64 = 0
+    while i < s.len() && rules.selectors.len() < 64 {
+        i = css_spaces(s, i)
+        if word_at(s, i, "<!--") {
+            i += 4
+            continue
+        }
+        if word_at(s, i, "-->") {
+            i += 3
+            continue
+        }
+        let brace = css_stop(s, i, '{')
+        if brace == s.len() { break }
+        if s.byte(brace) == ';' {
+            i = brace + 1
+            continue
+        }
+        let end = css_stop(s, brace + 1, '}')
+        if s.byte(i) != '@' && css_hides(s[brace + 1..end]) { css_select(mut rules, s[i..brace].clone()) }
+        i = end + 1
+    }
+}
+
+pub fn css_marks(rules: css_Rules, tag: str, raw: str, id: bool) -> u16 {
+    let flags: u16 = 0
+    let v = raw.trim_view()
+    for k in 0..v.len() {
+        if lower(v.byte(k)) == 'p' && (word_at(v, k, "preheader") || word_at(v, k, "preview-text")
+            || word_at(v, k, "previewtext") || word_at(v, k, "preview_text")) {
+            flags |= BOX_PREHEADER
+            break
+        }
+    }
+    if rules.selectors.len() == 0 { return flags }
+    let i: u64 = 0
+    while i < v.len() {
+        let end = i
+        if id { end = v.len() }
+        else { while end < v.len() && !is_space(v.byte(end)) { end += 1 } }
+        if end - i <= 64 {
+            for rule in rules.selectors {
+                if rule.id == id && rule.name == v[i..end] && (rule.tag.len() == 0 || rule.tag.eq_ignore_ascii_case(tag)) {
+                    return flags | BOX_HIDDEN
+                }
+            }
+        }
+        i = css_spaces(v, end)
+    }
+    flags
+}

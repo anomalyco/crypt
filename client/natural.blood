@@ -1,0 +1,549 @@
+/// Search's words in plain language, read into the operators this mailbox's search already
+/// takes, so the field can offer them under what the person typed (natural_view.blood):
+/// "pdfs from Dana last month" is from:dana pdf has:attachment after:2026-10-01
+/// before:2026-11-01. A port of the Rust app's reader (its mail/natural.rs).
+///
+/// The rules are small and local on purpose: a file kind, a name, a place, a date, a flag.
+/// What they can't read stays a word, and words alone are no suggestion: the search looks for
+/// them as they are. Nothing here keeps state, reads a clock or asks anything of anyone: the
+/// words and the person's day go in, the search's own words come out.
+///
+/// Only what the local store's SearchMail reads is ever written (libs/post/search.blood
+/// `q_parse_search`): from:, to:, has:attachment, is:unread, is:starred, in:sent, in:drafts,
+/// in:archive, after:, before:, newer_than: and older_than:. So, where the Rust app differs:
+/// - A file kind is has:attachment and the kind as a plain word after the typed ones. The
+///   store has no filename:, but it indexes the names of a message's files and reads the last
+///   plain word of a search as a prefix, so "xls" there finds "budget.xlsx".
+/// - `OR`, and a place this search cannot look in ("in trash", "in spam": it reads All mail,
+///   which holds neither), make no suggestion at all rather than one that says something else.
+/// - A word in quotes is never a rule's word: it is the name after from or to, or a phrase
+///   kept as it was typed.
+/// - A year is 1900 to 9999 and an age's count 1 to 9999: the ones the store accepts.
+namespace crypt
+
+/// A day of the person's calendar: year, month 1-12, day 1-31.
+@derive(Copy, Eq)
+pub struct NatDay {
+    year: i64 = 1970
+    month: i64 = 1
+    day: i64 = 1
+}
+
+/// One word without its surrounding punctuation or quotes, as typed and in lowercase.
+@derive(Clone)
+struct NatWord {
+    text: str = ""
+    lower: str = ""
+    quoted: bool = false
+}
+
+/// What the words have asked for so far. A date and an age share the one place.
+struct NatFound {
+    from: str = ""
+    to: str = ""
+    attachment: bool = false
+    kind: str = ""
+    unread: bool = false
+    starred: bool = false
+    place: str = ""
+    after: Option<NatDay> = .None
+    before: Option<NatDay> = .None
+    age: str = ""
+    dated: bool = false
+    words: Vec<str> = []
+}
+
+/// The search's own operators for words typed in plain language, or None when no rule finds
+/// anything to turn into an operator (the words are then searched as they are). `today` is
+/// the person's local date.
+pub fn natural_read(text: str, today: NatDay) -> Option<str> {
+    let words = nat_tokenize(text)
+    if words.len() == 0 { return .None }
+    for i in 0..words.len() {
+        let w = words[i]
+        // A colon or a stray quote belongs to the person's own search syntax.
+        if std.text.contains(w.text, ":") || std.text.contains(w.text, "\"") { return .None }
+        if w.quoted { continue }
+        if w.text == "OR" { return .None }
+        // All mail holds neither trash nor spam.
+        if w.lower == "in" {
+            let place = nat_at(words, i + 1)
+            if place == "trash" || place == "spam" || place == "junk" { return .None }
+        }
+    }
+
+    // Keep an outlying clock out of the calendar arithmetic. Its relative dates still
+    // fall outside the search's years, without ruling out a year the person typed.
+    let local = today
+    if today.year < 1 || today.year > 10000 || today.month < 1 || today.month > 12 || today.day < 1 || today.day > 31 {
+        local = NatDay { year: 1 }
+    }
+    let found = NatFound {}
+    let i: u64 = 0
+    while i < words.len() {
+        let used = nat_take(mut found, words, i, local)
+        i += used
+    }
+    nat_search(found)
+}
+
+/// Punctuation at either end of a word that isn't part of the search.
+fn nat_punctuation(b: u8) -> bool {
+    b == ',' || b == '.' || b == '?' || b == '!' || b == ';'
+}
+
+/// The words between spaces, with a quoted phrase kept whole, including its own spaces.
+fn nat_tokenize(text: str) -> Vec<NatWord> {
+    let out: Vec<NatWord> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let first = std.text.decode_char(text, i)
+        if std.text.is_whitespace(first.c) {
+            i += first.len
+            continue
+        }
+        let lo = i
+        let inside = false
+        while i < n {
+            let d = std.text.decode_char(text, i)
+            if !inside && std.text.is_whitespace(d.c) { break }
+            if text.byte(i) == '"' { inside = !inside }
+            i += d.len
+        }
+        let hi = i
+        while lo < hi && nat_punctuation(text.byte(lo)) { lo += 1 }
+        while hi > lo && nat_punctuation(text.byte(hi - 1)) { hi -= 1 }
+        let quoted = lo + 1 < hi && text.byte(lo) == '"' && text.byte(hi - 1) == '"'
+        if quoted {
+            lo += 1
+            hi -= 1
+        }
+        if lo == hi { continue }
+        let run = text[lo..hi].clone()
+        let lower = std.text.lower(run)
+        out.push(NatWord { text: run, lower, quoted })
+    }
+    out
+}
+
+/// The rule word at `i`, or "" for a literal phrase or past the end.
+fn nat_at(words: Vec<NatWord>, i: u64) -> str {
+    if i >= words.len() || words[i].quoted { return "" }
+    words[i].lower.clone()
+}
+
+/// What the word at `i` and its neighbours ask for, and how many words that takes.
+fn nat_take(mut f: NatFound, words: Vec<NatWord>, i: u64, today: NatDay) -> u64 {
+    let word = nat_at(words, i)
+    let next = nat_at(words, i + 1)
+    let third = nat_at(words, i + 2)
+
+    // "From October" is a date before it can be a name.
+    let date = nat_date(mut f, word, next, third, today)
+    if date > 0 { return date }
+    let age = nat_age(mut f, words, i, word, next, third)
+    if age > 0 { return age }
+    let own = nat_own(word, next, third)
+    if own > 0 {
+        nat_place(mut f, "sent")
+        return own
+    }
+
+    if word == "sent" && (next == "by" || next == "to") {
+        let n = nat_person(mut f, words, i + 2, next == "to")
+        if n > 0 { return n + 2 }
+    }
+    if nat_name_lead(word) {
+        let n = nat_person(mut f, words, i + 1, word == "to")
+        if n > 0 { return n + 1 }
+    }
+
+    if word == "in" && (next == "sent" || next == "drafts" || next == "archive") {
+        nat_place(mut f, next)
+        return 2
+    }
+    if word == "sent" && (next == "mail" || next == "messages" || next == "emails") {
+        nat_place(mut f, "sent")
+        return 2
+    }
+    if word == "drafts" || word == "archived" {
+        let place = if word == "drafts" { "drafts" } else { "archive" }
+        nat_place(mut f, place)
+        return 1
+    }
+    if word == "unread" {
+        f.unread = true
+        return 1
+    }
+    if word == "starred" {
+        f.starred = true
+        return 1
+    }
+    if nat_file_kind(word) is .Some(kind) {
+        f.attachment = true
+        if f.kind == "" { f.kind = kind.clone() }
+        return 1
+    }
+
+    // A rule word without anything to take, or a word between rules.
+    if nat_name_lead(word) || nat_month_lead(word) || nat_filler(word) { return 1 }
+    let w = words[i]
+    if w.quoted {
+        f.words.push("\"${w.text}\"")
+    } else {
+        f.words.push(word)
+    }
+    1
+}
+
+/// The operators in the search's order. The first file kind follows all the typed words.
+fn nat_search(f: NatFound) -> Option<str> {
+    let parts: Vec<str> = []
+    if f.from != "" { parts.push(nat_op("from", f.from)) }
+    if f.to != "" { parts.push(nat_op("to", f.to)) }
+    for word in f.words { parts.push(word.clone()) }
+    if f.kind != "" { parts.push(f.kind.clone()) }
+    if f.attachment { parts.push("has:attachment") }
+    if f.unread { parts.push("is:unread") }
+    if f.starred { parts.push("is:starred") }
+    if f.place != "" { parts.push("in:${f.place}") }
+    if f.after is .Some(day) {
+        if day.year < 1900 || day.year > 9999 { return .None }
+        parts.push("after:${nat_stamp(day)}")
+    }
+    if f.before is .Some(day) {
+        if day.year < 1900 || day.year > 9999 { return .None }
+        parts.push("before:${nat_stamp(day)}")
+    }
+    if f.age != "" { parts.push(f.age.clone()) }
+    if parts.len() == f.words.len() { return .None }
+    let query = std.text.join(parts, " ")
+    .Some(query)
+}
+
+/// A sender or recipient, in quotes when the name holds whitespace.
+fn nat_op(op: str, name: str) -> str {
+    let at: u64 = 0
+    while at < name.len() {
+        let d = std.text.decode_char(name, at)
+        if std.text.is_whitespace(d.c) { return "${op}:\"${name}\"" }
+        at += d.len
+    }
+    "${op}:${name}"
+}
+
+/// How many words ask for the person's own sent mail, or zero for another search.
+fn nat_own(word: str, next: str, third: str) -> u64 {
+    if word == "sent" && next == "by" && third == "me" { return 3 }
+    if word == "that" && next == "i" && third == "sent" { return 3 }
+    if (word == "from" || word == "by") && next == "me" { return 2 }
+    if (word == "i" || word == "my") && next == "sent" { return 2 }
+    0
+}
+
+/// The first place named is the one to look in.
+fn nat_place(mut f: NatFound, place: str) {
+    if f.place == "" { f.place = place.clone() }
+}
+
+/// A word that can introduce a sender or recipient.
+fn nat_name_lead(word: str) -> bool {
+    word == "from" || word == "by" || word == "with" || word == "to"
+}
+
+/// One name after "from", "by", "with" or "to": a quoted name, two words that both
+/// start with a capital, or a single word. Only the first name on each side counts.
+fn nat_person(mut f: NatFound, words: Vec<NatWord>, i: u64, recipient: bool) -> u64 {
+    if i >= words.len() { return 0 }
+    let first = words[i]
+    if !first.quoted && nat_taken(first.lower) { return 0 }
+    let name = first.lower.clone()
+    let used: u64 = 1
+    if !first.quoted && i + 1 < words.len() && nat_capital(first.text) {
+        let second = words[i + 1]
+        if !second.quoted && nat_capital(second.text) && !nat_taken(second.lower) {
+            name = "${first.lower} ${second.lower}"
+            used = 2
+        }
+    }
+    if recipient {
+        if f.to == "" { f.to = name }
+    } else if f.from == "" {
+        f.from = name
+    }
+    used
+}
+
+/// Whether the first letter was typed as a capital.
+fn nat_capital(text: str) -> bool {
+    if text.len() == 0 { return false }
+    let first = std.text.decode_char(text, 0)
+    let c = first.c
+    std.text.lower_char(c) != c && std.text.upper_char(c) == c
+}
+
+/// A word already spoken for by a rule or a number can't be an unquoted name.
+fn nat_taken(word: str) -> bool {
+    if nat_filler(word) || nat_name_lead(word) || nat_month_lead(word) { return true }
+    if nat_file_kind(word) is .Some(_) { return true }
+    if nat_digits(word) || nat_count(word) > 0 || nat_month(word) > 0 { return true }
+    match word {
+        "than" | "older" | "newer" | "past" | "last" | "this" => true
+        "week" | "weeks" | "month" | "months" | "year" | "years" | "day" | "days" => true
+        "today" | "yesterday" | "unread" | "starred" => true
+        "sent" | "trash" | "spam" | "junk" | "drafts" | "archive" | "archived" => true
+        _ => false
+    }
+}
+
+/// The word for an attachment's kind, "" for any attachment, or None for another word.
+fn nat_file_kind(word: str) -> Option<str> {
+    match word {
+        "pdf" | "pdfs" => .Some("pdf")
+        "doc" | "docs" | "docx" | "word" | "document" | "documents" => .Some("doc")
+        "spreadsheet" | "spreadsheets" | "sheet" | "sheets" | "excel" | "xls" | "xlsx" => .Some("xls")
+        "csv" => .Some("csv")
+        "image" | "images" | "photo" | "photos" | "picture" | "pictures" | "pic" | "pics" | "jpg" | "jpeg" => .Some("jpg")
+        "png" => .Some("png")
+        "slides" | "deck" | "decks" | "presentation" | "presentations" | "ppt" | "pptx" | "keynote" => .Some("ppt")
+        "zip" | "zips" => .Some("zip")
+        "attachment" | "attachments" | "attached" | "file" | "files" => .Some("")
+        _ => .None
+    }
+}
+
+/// Words between rules that ask for nothing on their own.
+fn nat_filler(word: str) -> bool {
+    match word {
+        "email" | "emails" | "mail" | "mails" | "message" | "messages" => true
+        "show" | "me" | "find" | "all" | "my" | "the" | "a" | "an" | "any" | "some" => true
+        "that" | "which" | "about" | "regarding" | "re" | "of" | "for" | "with" => true
+        "please" | "search" | "look" | "looking" | "i" | "i'm" | "and" => true
+        _ => false
+    }
+}
+
+/// A word that lets a month stand for a date even without a year.
+fn nat_month_lead(word: str) -> bool {
+    word == "in" || word == "during" || word == "from" || word == "since" || word == "before" || word == "after"
+}
+
+/// The first date named counts. A later date still takes up its words.
+fn nat_span(mut f: NatFound, after: Option<NatDay>, before: Option<NatDay>) {
+    if f.dated { return }
+    f.dated = true
+    f.after = after
+    f.before = before
+}
+
+/// The dates named by these words and how many words they take. A month on its own
+/// is a plain word, as in "December book club".
+fn nat_date(mut f: NatFound, word: str, next: str, third: str, today: NatDay) -> u64 {
+    if word == "today" {
+        nat_span(mut f, .Some(today), .None)
+        return 1
+    }
+    if word == "yesterday" {
+        let yesterday = nat_civil(nat_days(today) - 1)
+        nat_span(mut f, .Some(yesterday), .Some(today))
+        return 1
+    }
+    if word == "this" || word == "last" {
+        let start = NatDay {}
+        let prior = NatDay {}
+        if next == "week" {
+            let monday = nat_monday(today)
+            start = nat_civil(monday)
+            prior = nat_civil(monday - 7)
+        } else if next == "month" {
+            start = NatDay { year: today.year, month: today.month }
+            prior = nat_previous_month(start)
+        } else if next == "year" {
+            start = NatDay { year: today.year }
+            prior = NatDay { year: today.year - 1 }
+        } else {
+            return 0
+        }
+        if word == "last" {
+            nat_span(mut f, .Some(prior), .Some(start))
+        } else {
+            nat_span(mut f, .Some(start), .None)
+        }
+        return 2
+    }
+
+    let lead = nat_month_lead(word)
+    let month = if lead { nat_month(next) } else { nat_month(word) }
+    if month == 0 { return 0 }
+    let year = if lead { nat_year(third) } else { nat_year(next) }
+    let used: u64 = if lead { 2 } else { 1 }
+    if year != 0 {
+        used += 1
+    } else {
+        if !lead { return 0 }
+        year = if month > today.month { today.year - 1 } else { today.year }
+    }
+    let start = NatDay { year, month }
+    let end = nat_next_month(start)
+    if word == "since" {
+        nat_span(mut f, .Some(start), .None)
+    } else if word == "before" {
+        nat_span(mut f, .None, .Some(start))
+    } else if word == "after" {
+        nat_span(mut f, .Some(end), .None)
+    } else {
+        nat_span(mut f, .Some(start), .Some(end))
+    }
+    used
+}
+
+/// How many words name an age, as in "in the last three days" or "older than two weeks".
+/// An age counts as a date too.
+fn nat_age(mut f: NatFound, words: Vec<NatWord>, i: u64, word: str, next: str, third: str) -> u64 {
+    let older = word == "older" && next == "than"
+    let k = i
+    if older {
+        k += 2
+    } else if word == "in" && next == "the" && (third == "last" || third == "past") {
+        k += 3
+    } else if word == "the" && next == "past" {
+        k += 2
+    } else if word == "last" || word == "past" {
+        k += 1
+    } else {
+        return 0
+    }
+    let count = nat_count(nat_at(words, k))
+    if count == 0 { return 0 }
+    let unit = nat_unit(nat_at(words, k + 1))
+    if unit == "" { return 0 }
+    if !f.dated {
+        let op = if older { "older_than" } else { "newer_than" }
+        f.age = "${op}:${count}${unit}"
+        f.dated = true
+    }
+    k + 2 - i
+}
+
+/// A number in ASCII digits, even one too long for a year or an age.
+fn nat_digits(word: str) -> bool {
+    if word.len() == 0 { return false }
+    for i in 0..word.len() {
+        if !std.text.is_ascii_digit(word.byte(i)) { return false }
+    }
+    true
+}
+
+/// A count of one to 9999, in up to four digits or in words up to twelve. Zero means none.
+fn nat_count(word: str) -> u64 {
+    if word.len() <= 4 && nat_digits(word) {
+        return std.num.parse_u64(word) ?? 0
+    }
+    match word {
+        "one" => 1
+        "two" => 2
+        "three" => 3
+        "four" => 4
+        "five" => 5
+        "six" => 6
+        "seven" => 7
+        "eight" => 8
+        "nine" => 9
+        "ten" => 10
+        "eleven" => 11
+        "twelve" => 12
+        _ => 0
+    }
+}
+
+/// The search's letter for the unit of an age, or "" for another word.
+fn nat_unit(word: str) -> str {
+    match word {
+        "day" | "days" => "d"
+        "week" | "weeks" => "w"
+        "month" | "months" => "m"
+        "year" | "years" => "y"
+        _ => ""
+    }
+}
+
+/// A month named in full or by its first three letters, or zero for another word.
+fn nat_month(word: str) -> i64 {
+    match word {
+        "january" | "jan" => 1
+        "february" | "feb" => 2
+        "march" | "mar" => 3
+        "april" | "apr" => 4
+        "may" => 5
+        "june" | "jun" => 6
+        "july" | "jul" => 7
+        "august" | "aug" => 8
+        "september" | "sep" => 9
+        "october" | "oct" => 10
+        "november" | "nov" => 11
+        "december" | "dec" => 12
+        _ => 0
+    }
+}
+
+/// A four-digit year the search accepts, or zero when the word isn't one.
+fn nat_year(word: str) -> i64 {
+    if word.len() != 4 || !nat_digits(word) { return 0 }
+    let year = std.num.parse_u64(word) ?? 0u64
+    if year < 1900 || year > 9999 { return 0 }
+    year.to_i64()
+}
+
+/// The first day of the month before this one.
+fn nat_previous_month(d: NatDay) -> NatDay {
+    if d.month == 1 { return NatDay { year: d.year - 1, month: 12 } }
+    NatDay { year: d.year, month: d.month - 1 }
+}
+
+/// The first day of the month after this one.
+fn nat_next_month(d: NatDay) -> NatDay {
+    if d.month == 12 { return NatDay { year: d.year + 1 } }
+    NatDay { year: d.year, month: d.month + 1 }
+}
+
+/// A day in the search's YYYY-MM-DD form, with its four-digit year already checked.
+fn nat_stamp(d: NatDay) -> str {
+    let mm = if d.month < 10 { "0${d.month}" } else { "${d.month}" }
+    let dd = if d.day < 10 { "0${d.day}" } else { "${d.day}" }
+    "${d.year}-$mm-$dd"
+}
+
+/// The Monday of this day's week, in days since 1970-01-01.
+fn nat_monday(d: NatDay) -> i64 {
+    let days = nat_days(d)
+    let weekday = (days + 3) % 7
+    if weekday < 0 { weekday += 7 }
+    days - weekday
+}
+
+/// Days since 1970-01-01 on Howard Hinnant's calendar.
+fn nat_days(d: NatDay) -> i64 {
+    let y = if d.month <= 2 { d.year - 1 } else { d.year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = (d.month + 9) % 12
+    let doy = (153 * mp + 2) / 5 + d.day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// The calendar day that many days after 1970-01-01, including days before it.
+fn nat_civil(days: i64) -> NatDay {
+    let z = days + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if month <= 2 { y + 1 } else { y }
+    NatDay { year, month, day }
+}

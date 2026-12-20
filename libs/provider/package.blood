@@ -1,0 +1,25 @@
+Package {
+    name: "provider"
+    ffi: .Some { value: Ffi {
+        symbols: ["blood_crypt_mail_*"]
+        windows: Link {
+            c_sources: ["native/mail_win.c"]
+            libs: ["ws2_32", "secur32"]
+        }
+        linux: Link {
+            c_sources: ["native/mail_linux.c"]
+            libs: ["ssl", "crypto", "pthread"]
+        }
+        macos: Link {
+            c_sources: ["native/mail_mac.m"]
+            c_flags: ["-fobjc-arc", "-Wall", "-Wextra", "-Werror"]
+            frameworks: ["Foundation", "Network", "Security"]
+        }
+    } }
+    deps: [
+        Dep { name: "letter" }
+        Dep { name: "http", allow_ffi: true }
+        Dep { name: "tls", allow_ffi: true }
+        Dep { name: "tlsio", allow_ffi: true }
+    ]
+}

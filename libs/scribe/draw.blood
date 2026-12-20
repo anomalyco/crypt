@@ -1,0 +1,314 @@
+/// The frame: visible lines, the selection, marked text, the caret and the screen reader's field.
+///
+/// `draw` declares the editor into the caller's column from `shown` and the layout cache alone:
+/// it has no host and changes nothing. It follows the geometry every file shares: the column is
+/// the view, line `i` sits `i * line_h - scroll_px(e)` below its top (the scroll offset on a
+/// whole point, which pointer hits and the IME rect use too), and only the lines in view are
+/// declared. Everything is flat: no gradient, glow, rule or ring, and the accent is the
+/// selection's alone.
+namespace scribe
+
+/// The caret shows for this long, then hides for as long (`ui.FieldBlink`'s period).
+const DR_BLINK_NS: u64 = 530_000_000
+/// The caret's height as a share of the type size; it is centred in its line.
+const DR_CARET_EM: f32 = 1.2
+/// How far a selected line break reaches past the end of its line, as a share of the type size.
+const DR_BREAK_EM: f32 = 0.4
+/// The marked run's underline: its thickness, and how far under the baseline its top lies as a
+/// share of the type size (just clear of the descenders).
+const DR_UNDER_H: f32 = 1.5
+const DR_UNDER_EM: f32 = 0.22
+/// The system face's ascent less its descent, per em. The renderer centres a line's ascent and
+/// descent in its box, so the baseline lies `(line_h + DR_RISE_EM * font_pt) / 2` below its top.
+const DR_RISE_EM: f32 = 0.756
+/// The scroll thumb: its width, its gap from the column's top, right and bottom, its least length.
+const DR_THUMB_W: f32 = 3.0
+const DR_THUMB_GAP: f32 = 2.0
+const DR_THUMB_MIN: f32 = 16.0
+/// A line's box is this much wider than its measured glyphs: the renderer ends a line wider than
+/// its box by a point with an ellipsis, and one that was measured to fit must never be cut.
+const DR_TEXT_SLACK: f32 = 2.0
+/// The page tone the editor's washes are solved over, as an sRGB grey: `#161616` and `#fcfcfc`.
+const DR_GROUND_DARK: u8 = 22u8
+const DR_GROUND_LIGHT: u8 = 252u8
+
+// ---- Colour ----
+
+/// The colours of one appearance, dark then light, from Crypt's palette (the style guide's
+/// "Words" and "Accent"): body `#e8e8e8` / `#161616`, faint `#a4a4a4` / `#626262` for the
+/// placeholder, the caret in the text ink `#f3f3f3` / `#161616`, the accent OpenCode Blue
+/// `#a2bcff` at 30% / `#2f5ae8` at 22%, and `quiet` white 14% / ink 12%. The accent is the
+/// selection's alone, and only while the editor has the keys; `quiet` is the selection without
+/// them, and the scroll thumb.
+@derive(Copy)
+struct DrInks { body: ui.Color, faint: ui.Color, caret: ui.Color, accent: ui.Color, quiet: ui.Color }
+
+/// The linear value of an sRGB channel in `0..=1`.
+fn dr_linear(s: f32) -> f32 {
+    if s <= 0.04045 { s / 12.92 } else { std.f32.pow((s + 0.055) / 1.055, 2.4) }
+}
+
+/// The luminance of a linear colour.
+fn dr_luma(r: f32, g: f32, b: f32) -> f32 { 0.2126 * r + 0.7152 * g + 0.0722 * b }
+
+/// sRGB `r g b` at `alpha` as the style guide means it ("white 14%"): as light as a stylesheet
+/// shows it over the grey `ground`. A stylesheet blends sRGB values and the renderer blends in
+/// linear light, where the same alpha floods a dark ground and barely tints a light one, so the
+/// alpha is solved again: the one whose linear blend has the stylesheet's luminance. A grey
+/// over a grey lands on the stylesheet's colour exactly.
+fn dr_wash(r: u8, g: u8, b: u8, alpha: f32, ground: u8) -> ui.Color {
+    let ink = ui.Color.srgb(r, g, b, alpha)
+    let under = ui.srgb_u8_to_linear(ground)
+    let rest = (1.0 - alpha) * ground.to_f32() / 255.0
+    let sr = dr_linear(alpha * r.to_f32() / 255.0 + rest)
+    let sg = dr_linear(alpha * g.to_f32() / 255.0 + rest)
+    let sb = dr_linear(alpha * b.to_f32() / 255.0 + rest)
+    let apart = dr_luma(ink.r, ink.g, ink.b) - under
+    if !(std.f32.abs(apart) > 0.0001) { return ink }
+    ui.Color { a: ui.clamp01((dr_luma(sr, sg, sb) - under) / apart), ..ink }
+}
+
+/// The inks of the dark or the light appearance.
+fn dr_inks(dark: bool) -> DrInks {
+    if dark {
+        DrInks {
+            body: ui.Color.srgb(232u8, 232u8, 232u8, 1.0)
+            faint: ui.Color.srgb(164u8, 164u8, 164u8, 1.0)
+            caret: ui.Color.srgb(243u8, 243u8, 243u8, 1.0)
+            accent: dr_wash(162u8, 188u8, 255u8, 0.30, DR_GROUND_DARK)
+            quiet: dr_wash(255u8, 255u8, 255u8, 0.14, DR_GROUND_DARK)
+        }
+    } else {
+        DrInks {
+            body: ui.Color.srgb(22u8, 22u8, 22u8, 1.0)
+            faint: ui.Color.srgb(98u8, 98u8, 98u8, 1.0)
+            caret: ui.Color.srgb(22u8, 22u8, 22u8, 1.0)
+            accent: dr_wash(47u8, 90u8, 232u8, 0.22, DR_GROUND_LIGHT)
+            quiet: dr_wash(22u8, 22u8, 22u8, 0.12, DR_GROUND_LIGHT)
+        }
+    }
+}
+
+// ---- Geometry ----
+
+/// The lines one frame declares, `first..last` of `Editor.lines`, and where the first sits
+/// against the column's top (`dy <= 0`: it is scrolled partly out).
+@derive(Copy)
+struct DrSpan { first: u64, last: u64, dy: f32 }
+
+/// `x` as a whole count no greater than `most`: zero for anything not above zero.
+fn dr_count(x: f32, most: u64) -> u64 {
+    if !(x > 0.0) { return 0 }
+    if x >= most.to_f32() { return most }
+    let n = x.to_u64()
+    if n > most { most } else { n }
+}
+
+/// `x` held in `lo..=hi`; `lo` when the range is empty or `x` is not a number.
+fn dr_clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if !(x > lo) { lo } else if x > hi { if hi > lo { hi } else { lo } } else { x }
+}
+
+/// The lines in view. With no viewport height (`layout` has not run, or the caller lets the
+/// editor grow) every line is in view and nothing is scrolled.
+fn dr_span(e: Editor) -> DrSpan {
+    let n = e.lines.len()
+    if n == 0 || !(e.view.h > 0.0) || !(e.line_h > 0.0) { return DrSpan { first: 0, last: n, dy: 0.0 } }
+    let scroll = scroll_px(e)
+    let first = dr_count(std.f32.floor(scroll / e.line_h), n - 1)
+    let below = dr_count(std.f32.ceil((scroll + e.view.h) / e.line_h), n)
+    DrSpan { first, last: if below > first { below } else { first + 1 }, dy: first.to_f32() * e.line_h - scroll }
+}
+
+/// Where line `i` starts below the top of the lines group.
+fn dr_top(e: Editor, span: DrSpan, i: u64) -> f32 { (i - span.first).to_f32() * e.line_h + span.dy }
+
+/// Whether `l` lies inside `shown` and its caret stops inside the cache: what `x_of` takes for
+/// granted of a line.
+fn dr_sound(e: Editor, l: Line) -> bool {
+    let stops = if e.stops.len() < e.xs.len() { e.stops.len() } else { e.xs.len() }
+    l.start <= l.vis && l.vis <= l.end && l.end <= e.shown.len() && l.n >= 1 && l.n <= stops && l.at <= stops - l.n
+}
+
+/// Whether a `str` may be cut at byte `at` of `bytes`: its end, or the start of a scalar.
+fn dr_cut(bytes: [u8], at: u64) -> bool { at == bytes.len || (at < bytes.len && ui.utf8_is_lead(bytes[at])) }
+
+/// The x range line `i` shows of display bytes `lo..hi`, left to right and held inside the
+/// column, or `.None` when it shows none of them. When the range runs on past the line break
+/// that ends the line, it reaches `nub` further, so a selected break (and a selected blank
+/// line) can be seen.
+fn dr_reach(e: Editor, i: u64, lo: u64, hi: u64, width: f32, nub: f32) -> Option<(f32, f32)> {
+    let l = e.lines[i]
+    if !dr_sound(e, l) { return .None }
+    let a = if lo > l.start { lo } else { l.start }
+    let b = if hi < l.end { hi } else { l.end }
+    let broken = nub > 0.0 && l.last && l.end < e.shown.len() && lo <= l.end && hi > l.end
+    if a >= b && !broken { return .None }
+    let xa = x_of(e, i, a)
+    let xb = x_of(e, i, b)
+    let left = dr_clamp(if xa < xb { xa } else { xb }, 0.0, width)
+    let right = dr_clamp((if xa < xb { xb } else { xa }) + (if broken { nub } else { 0.0 }), 0.0, width)
+    if right > left { .Some((left, right)) } else { .None }
+}
+
+/// The caret's left edge for a caret stop at `x`. The bar straddles the stop, so it stands in
+/// the gap between two glyphs instead of over the stem of the one after it, and it starts on a
+/// half point, a whole pixel at 2x, so it is the same three pixels wide wherever it stands. A
+/// caret after the spaces a line broke at can lie past the column, and one at a line's start
+/// would hang out of it: both are held inside.
+fn dr_caret_x(x: f32, width: f32) -> f32 {
+    dr_clamp(std.f32.floor((x - CARET_W / 2.0) * 2.0 + 0.5) / 2.0, 0.0, width - CARET_W)
+}
+
+/// The scroll thumb's place in the column, when the text is taller than its viewport: as long
+/// against its track as the viewport is against the text, and as far along as the text is scrolled.
+fn dr_thumb(e: Editor, width: f32) -> Option<ui.Rect> {
+    let most = max_scroll(e)
+    let track = e.view.h - 2.0 * DR_THUMB_GAP
+    if !(most > 0.0) || !(track > 0.0) || !(width >= DR_THUMB_W + 2.0 * DR_THUMB_GAP) { return .None }
+    let tall = dr_clamp(track * e.view.h / content_h(e), std.num.min<f32>(DR_THUMB_MIN, track), track)
+    let along = dr_clamp(scroll_px(e) / most, 0.0, 1.0)
+    .Some(ui.Rect.new(width - DR_THUMB_GAP - DR_THUMB_W, DR_THUMB_GAP + (track - tall) * along, DR_THUMB_W, tall))
+}
+
+// ---- Marks: painted on the lines group, behind its rows ----
+
+/// The selection (the IME's clause while composing): one rect a visible line, the line's full height.
+fn dr_selection<Msg>(mut v: ui.slab.View<Msg>, e: Editor, span: DrSpan, width: f32, fill: ui.Color) {
+    let sel = view_sel(e)
+    let lo = sel_lo(sel)
+    let hi = sel_hi(sel)
+    if lo == hi { return }
+    for i in span.first..span.last {
+        if dr_reach(e, i, lo, hi, width, DR_BREAK_EM * e.font_pt) is .Some((left, right)) {
+            let at = ui.Rect.new(left, dr_top(e, span, i), right - left, e.line_h)
+            let _ = v.paint_rect(ui.PaintRect { at, fill })
+        }
+    }
+}
+
+/// The underline of the marked (IME) run, a segment under each visible line it is on.
+fn dr_marked<Msg>(mut v: ui.slab.View<Msg>, e: Editor, span: DrSpan, width: f32, fill: ui.Color) {
+    let (lo, hi) = marked_range(e)
+    if lo == hi { return }
+    let y = dr_clamp((e.line_h + DR_RISE_EM * e.font_pt) / 2.0 + DR_UNDER_EM * e.font_pt, 0.0, e.line_h - DR_UNDER_H)
+    for i in span.first..span.last {
+        if dr_reach(e, i, lo, hi, width, 0.0) is .Some((left, right)) {
+            let at = ui.Rect.new(left, dr_top(e, span, i) + y, right - left, DR_UNDER_H)
+            let _ = v.paint_rect(ui.PaintRect { at, fill })
+        }
+    }
+}
+
+/// The caret, when the selection is one and its line is in view.
+fn dr_caret<Msg>(mut v: ui.slab.View<Msg>, e: Editor, span: DrSpan, width: f32, fill: ui.Color) {
+    let sel = view_sel(e)
+    if sel.anchor != sel.caret { return }
+    let line = caret_line(e)
+    if line < span.first || line >= span.last || !dr_sound(e, e.lines[line]) { return }
+    let tall = dr_clamp(DR_CARET_EM * e.font_pt, 0.0, e.line_h)
+    let at = ui.Rect.new(dr_caret_x(caret_x(e), width), dr_top(e, span, line) + (e.line_h - tall) / 2.0, CARET_W, tall)
+    let _ = v.paint_rect(ui.PaintRect { at, fill })
+}
+
+// ---- Declaration ----
+
+/// The root is the screen reader's text field: its name is the placeholder ("Message" when there
+/// is none) and its value the committed text, never text the IME still holds. The bytes go in
+/// the declaration's text and the mark right behind the root: marks are read in node order.
+fn dr_field<Msg>(mut v: ui.slab.View<Msg>, e: Editor) {
+    let n = v.decl.len()
+    if n == 0 { return }
+    let label_at = v.decl.bytes.len()
+    if e.placeholder.len() > 0 {
+        std.buf.push_str(mut v.decl.bytes.items, e.placeholder)
+    } else {
+        std.buf.push_str(mut v.decl.bytes.items, "Message")
+    }
+    let value_at = v.decl.bytes.len()
+    std.buf.push_str(mut v.decl.bytes.items, e.doc.text)
+    let end = v.decl.bytes.len()
+    // The declaration's offsets are 32 bits wide.
+    if end > 4294967295 { return }
+    v.decl.marks.push(ui.slab.Mark {
+        node: (n - 1).to_u32()
+        field_label: .Some((label_at.to_u32(), (value_at - label_at).to_u32()))
+        flags: 0u8
+        value_at: value_at.to_u32()
+        value_len: (end - value_at).to_u32()
+    })
+}
+
+/// One line of type on the open row, `wide` across and a line tall, moved up by the scroll's
+/// remainder `dy` (paint only: the row keeps its place and the root's clip cuts what leaves it).
+fn dr_type<Msg>(mut v: ui.slab.View<Msg>, key: str, words: str, wide: ui.slab.Len, e: Editor, ink: ui.Color, dy: f32) {
+    v.text_box(key, words, wide, .Fixed(e.line_h), ui.slab.Font.sized(e.font_pt, e.face))
+    v.style(ui.slab.Style { ink_color: .Some(ink) })
+    if dy != 0.0 { let _ = v.slide_text(0.0, dy, 0.0) }
+}
+
+/// The lines in view under one group, which a screen reader skips (the root says the text):
+/// first the marks, which a group paints behind its children and only takes before its first,
+/// then a row a line, keyed by the line's index. An empty editor's one row holds the
+/// placeholder, faint and on one line.
+fn dr_lines<Msg>(mut v: ui.slab.View<Msg>, e: Editor, width: f32, inks: DrInks, focused: bool) {
+    let span = dr_span(e)
+    let lines = v.col("lines", .Fill, .Fixed((span.last - span.first).to_f32() * e.line_h), 0.0)
+    v.decorative()
+    dr_selection(mut v, e, span, width, if focused { inks.accent } else { inks.quiet })
+    if composing(e) { dr_marked(mut v, e, span, width, inks.body) }
+    if focused && e.blink_on { dr_caret(mut v, e, span, width, inks.caret) }
+    if dr_thumb(e, width) is .Some(at) {
+        let _ = v.paint_rect(ui.PaintRect { at, fill: inks.quiet, radius: DR_THUMB_W / 2.0 })
+    }
+    let bytes: [u8] = e.shown
+    let hint = bytes.len == 0 && e.placeholder.len() > 0
+    for i in span.first..span.last {
+        let l = e.lines[i]
+        let row = v.col_ix(i, .Fill, .Fixed(e.line_h), 0.0)
+        if hint {
+            if i == 0 { dr_type(mut v, "hint", e.placeholder, .Fill, e, inks.faint, span.dy) }
+        } else if l.start < l.vis && dr_cut(bytes, l.start) && dr_cut(bytes, l.vis) {
+            dr_type(mut v, "t", e.shown[l.start..l.vis], .Fixed(ui.nonneg_f32(l.w) + DR_TEXT_SLACK), e, inks.body, span.dy)
+        }
+        v.end(move row)
+    }
+    v.end(move lines)
+}
+
+/// Declares the editor in the caller's bounded column: `width` points wide and as tall as
+/// `layout` was last told (the rest of the column before that). The root clips; the caller owns
+/// the well around it. `dark` picks the appearance; `focused` shows the caret and gives the
+/// selection the accent. It needs no host and never changes `e`: with a stale layout cache it
+/// declares the field alone (and an empty editor's placeholder) rather than read lines that
+/// describe other text.
+pub fn draw<Msg>(mut v: ui.slab.View<Msg>, e: Editor, width: f32, dark: bool, focused: bool) {
+    let column = ui.nonneg_f32(width)
+    let inks = dr_inks(dark)
+    let tall: ui.slab.Len = if e.view.h > 0.0 { .Fixed(e.view.h) } else { .Fill }
+    let root = v.col("scribe", .Fixed(column), tall, 0.0)
+    v.style(ui.slab.Style { clip_children: true })
+    dr_field(mut v, e)
+    if laid(e) {
+        dr_lines(mut v, e, column, inks, focused)
+    } else if e.shown.len() == 0 && e.placeholder.len() > 0 {
+        let lines = v.col("lines", .Fill, .Fixed(e.line_h), 0.0)
+        v.decorative()
+        let row = v.col_ix(0, .Fill, .Fixed(e.line_h), 0.0)
+        dr_type(mut v, "hint", e.placeholder, .Fill, e, inks.faint, 0.0)
+        v.end(move row)
+        v.end(move lines)
+    }
+    v.end(move root)
+}
+
+/// The caret's blink: on for `DR_BLINK_NS`, then off for as long, from the first tick after the
+/// caret last moved (`touch` restarts it, so the caret is solid while typing). Returns whether
+/// the caret's visibility changed, which is when the caller repaints.
+pub fn tick(mut e: Editor, now_ns: u64) -> bool {
+    if e.blink_ns == 0 || now_ns < e.blink_ns { e.blink_ns = now_ns }
+    let on = ((now_ns - e.blink_ns) / DR_BLINK_NS) % 2 == 0
+    let changed = on != e.blink_on
+    e.blink_on = on
+    changed
+}

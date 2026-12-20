@@ -1,9 +1,30 @@
-/* The anoma.ly look: black, Helvetica Neue, white type, hairline rules, small spaced capitals for labels. Flat: no
-   gradients, glows or shadows. The one accent is anoma.ly's own yellow, on hover and focus only. */
+/* The anoma.ly look: black, Inter Variable tracked -2% (-2.5% on display type), white type, hairline rules. Flat:
+   no gradients, glows or shadows. The one accent is anoma.ly's own yellow, on hover and focus only. Monospace (commands, code) keeps its
+   own spacing. The homepage film's styles load with the film (src/show/show.css), never with the page. */
+
+/* Latin only: every character on these pages is in it. "Inter Fallback" is the local sans resized to Inter's
+   metrics, so the swap to Inter moves nothing on the page. */
+@font-face {
+  font-family: "Inter Variable";
+  font-style: normal;
+  font-display: swap;
+  font-weight: 100 900;
+  src: url("@fontsource-variable/inter/files/inter-latin-wght-normal.woff2") format("woff2-variations");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+    U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "Inter Fallback";
+  src: local("Arial"), local("ArialMT"), local("Helvetica"), local("Liberation Sans"), local("Roboto");
+  size-adjust: 107%;
+  ascent-override: 90%;
+  descent-override: 22%;
+  line-gap-override: 0%;
+}
 
 :root {
   --bg: #000;
-  --raised: #0d0d0d;
   --ink: #fff;
   --ink-2: rgba(255, 255, 255, 0.78);
   --muted: rgba(255, 255, 255, 0.62);
@@ -11,7 +32,7 @@
   --line: rgba(255, 255, 255, 0.28);
   --line-2: rgba(255, 255, 255, 0.14);
   --accent: #e9ff4f;
-  --sans: "Helvetica Neue", Helvetica, Arial, sans-serif;
+  --sans: "Inter Variable", "Inter Fallback", system-ui, sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   --wide: min(100% - 48px, 1440px);
   --text: min(100% - 48px, 720px);
@@ -21,6 +42,8 @@
   background: var(--bg);
   color: var(--ink);
   font: 400 17px/1.55 var(--sans);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11", "ss01";
+  letter-spacing: -0.02em;
   font-synthesis: none;
   text-size-adjust: 100%;
   -webkit-font-smoothing: antialiased;
@@ -81,8 +104,11 @@ h3 {
   text-wrap: balance;
 }
 
-code {
+code,
+kbd {
   font: 0.88em/1 var(--mono);
+  font-feature-settings: normal;
+  letter-spacing: 0;
   overflow-wrap: anywhere;
 }
 
@@ -90,7 +116,7 @@ code {
   position: absolute;
   left: 8px;
   top: 8px;
-  z-index: 10;
+  z-index: 100;
   padding: 6px 10px;
   background: var(--ink);
   color: var(--bg);
@@ -127,7 +153,6 @@ code {
   align-items: center;
   gap: 10px;
   font-weight: 500;
-  letter-spacing: -0.01em;
   text-decoration: none;
 }
 
@@ -135,6 +160,17 @@ code {
   width: 28px;
   height: 28px;
   border-radius: 6px;
+}
+
+/* The film writes "1" and "666" here; at rest it is never seen. */
+.brand-icon {
+  position: relative;
+  display: inline-flex;
+}
+
+.unread-badge {
+  position: absolute;
+  visibility: hidden;
 }
 
 .top nav {
@@ -159,280 +195,643 @@ code {
   color: var(--ink);
 }
 
-/* Homepage */
+/* Homepage: a flyer. One sheet holds the top bar, the character, the name, two lines, two buttons, the downloads
+   and the legal links. Sizes follow the window's height as well as its width, so the whole sheet fits a desktop
+   window without scrolling. Nothing on it animates on its own; hover and press move only transform and colour. */
+
+html:has(#egg-trigger) {
+  scrollbar-gutter: stable;
+}
+
+.top-home {
+  width: min(100% - 48px, 1120px);
+  padding: 16px 0;
+}
+
+/* --u is one hundredth of the height the hero's flexible parts may share: the window, less the top bar, the
+   downloads, the footer and the hero's fixed lines (the facts and the buttons). The character, the name, the
+   tagline and the gaps between them are all set in it, so the sheet fills a tall window and still fits a short one. */
+.home-page {
+  --u: clamp(2.5px, (100svh - 390px) / 100, 7.2px);
+  display: flex;
+  flex-direction: column;
+  min-height: 100svh;
+}
+
+.home {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  width: min(100% - 48px, 1120px);
+  margin: 0 auto;
+}
 
 .hero {
-  width: var(--wide);
-  margin: 0 auto;
-  padding: clamp(56px, 10vw, 128px) 0 clamp(40px, 6vw, 72px);
-  border-top: 1px solid var(--line);
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: calc(var(--u) * 4) 0 calc(var(--u) * 7);
+  text-align: center;
 }
 
-.hero h1 {
-  margin: 18px 0 0;
-  font-size: clamp(4.5rem, 16vw, 12rem);
-  font-weight: 500;
-  letter-spacing: -0.06em;
-  line-height: 0.86;
+/* The film measures the button's own box to find his head, so the version badge sits beside it, not inside it. */
+.egg-wrap {
+  position: relative;
+  display: inline-flex;
 }
 
-.hero .tagline {
-  margin-top: clamp(28px, 4.5vw, 64px);
-  font-size: clamp(1.75rem, 4vw, 3rem);
-  font-weight: 500;
-  letter-spacing: -0.035em;
-  line-height: 1.05;
+.egg {
+  display: block;
+  padding: 0;
+  border: 0;
+  border-radius: 50% 50% 46% 46%;
+  background: none;
+  line-height: 0;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
 }
 
-.hero .intro {
-  max-width: 36em;
-  margin-top: 24px;
+.egg img {
+  width: auto;
+  height: max(64px, var(--u) * 25);
+  transition: transform 220ms var(--ease-out);
+}
+
+.egg:hover img,
+.egg:focus-visible img {
+  transform: translateY(-2px) scale(1.04);
+}
+
+.egg:active img {
+  transform: scale(0.97);
+  transition-duration: 120ms;
+}
+
+.egg:focus-visible {
+  outline-offset: 6px;
+}
+
+/* While the film's script loads after a press. */
+.egg[aria-busy="true"] img {
+  animation: egg-wait 0.9s ease-in-out infinite alternate;
+}
+
+@keyframes egg-wait {
+  to {
+    opacity: 0.55;
+  }
+}
+
+.ver {
+  position: absolute;
+  top: 9%;
+  left: 85%;
+  padding: 3px 5px;
+  border: 1px solid var(--line);
+  background: var(--bg);
   color: var(--ink-2);
-  font-size: 1.12rem;
+  font: 500 11px/1 var(--mono);
+  font-feature-settings: normal;
+  letter-spacing: 0;
+  text-decoration: none;
+  transition:
+    background-color 160ms ease,
+    border-color 160ms ease,
+    color 160ms ease;
+}
+
+/* A larger target than the badge is drawn, away from the character's side. */
+.ver::after {
+  content: "";
+  position: absolute;
+  inset: -12px -14px -12px -2px;
+}
+
+/* The line box is the capitals' height, with room below for the descenders of "y" and "p". */
+.hero h1 {
+  margin-top: calc(var(--u) * 2.5);
+  padding-bottom: 0.25em;
+  font-size: max(4.5rem, min(26vw, var(--u) * 38));
+  font-weight: 800;
+  letter-spacing: -0.025em;
+  line-height: 0.74;
+}
+
+.tagline {
+  margin-top: calc(var(--u) * 3.5);
+  color: var(--ink);
+  font-size: max(1.15rem, min(5.4vw, var(--u) * 5.6));
+  font-weight: 500;
+  letter-spacing: -0.025em;
+  line-height: 1.2;
+  text-wrap: balance;
+}
+
+.facts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  margin-top: max(6px, var(--u) * 2.4);
+  color: var(--muted);
+  font-size: 0.94rem;
+  line-height: 1.45;
+}
+
+.facts span {
+  white-space: nowrap;
+}
+
+.facts i {
+  margin: 0 0.6em;
+  color: var(--faint);
+  font-style: normal;
 }
 
 .actions {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  gap: 12px 24px;
-  margin-top: 36px;
+  justify-content: center;
+  gap: 12px;
+  margin-top: max(16px, var(--u) * 6.5);
 }
 
-.button {
+/* Buttons: flat and square. The main one is solid white; the other is a hairline. Yellow is for hover and focus. */
+.btn {
   display: inline-flex;
   align-items: center;
-  gap: 12px;
-  min-height: 48px;
-  padding: 0 22px;
+  justify-content: center;
+  gap: 10px;
+  min-height: 50px;
+  padding: 0 24px;
   border: 1px solid var(--ink);
-  background: var(--ink);
-  color: #000;
-  font-size: 0.78rem;
-  font-weight: 600;
-  letter-spacing: 0.12em;
+  border-radius: 0;
+  background: none;
+  color: var(--ink);
+  font: 600 1rem/1 var(--sans);
+  letter-spacing: -0.02em;
   text-decoration: none;
-  text-transform: uppercase;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
   transition:
-    background 180ms ease,
-    border-color 180ms ease;
+    background-color 160ms ease,
+    border-color 160ms ease,
+    color 160ms ease,
+    transform 160ms var(--ease-out);
 }
 
-.button:hover {
+.btn:active {
+  transform: scale(0.98);
+}
+
+.btn-primary {
+  background: var(--ink);
+  color: #000;
+}
+
+.btn-line {
+  border-color: var(--line);
+}
+
+.btn .arrow {
+  transition: transform 200ms var(--ease-out);
+}
+
+.btn .play {
+  flex: none;
+}
+
+.btn .dur {
+  color: var(--muted);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  transition: color 160ms ease;
+}
+
+.btn-primary:focus-visible {
   border-color: var(--accent);
   background: var(--accent);
 }
 
-.button:active {
-  transform: scale(0.98);
+.btn-line:focus-visible {
+  border-color: var(--accent);
 }
 
-.text-link {
-  font-size: 0.78rem;
-  font-weight: 600;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
+@media (hover: hover) {
+  .ver:hover {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: #000;
+  }
+
+  .btn-primary:hover {
+    border-color: var(--accent);
+    background: var(--accent);
+  }
+
+  .btn-primary:hover .arrow {
+    transform: translateY(2px);
+  }
+
+  .btn-line:hover,
+  .btn-line:hover .dur {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
 }
 
-.small {
-  margin-top: 18px;
-  color: var(--muted);
-  font-size: 0.9rem;
-}
-
-.shot {
-  overflow: hidden;
-  margin: 0;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: #111213;
-}
-
-.shot img {
-  width: 100%;
-}
-
-.hero-shot {
-  width: var(--wide);
-  margin: 0 auto;
-}
-
-.section {
-  width: var(--wide);
-  margin: clamp(80px, 11vw, 144px) auto 0;
-}
-
-.section-head {
-  display: flex;
-  align-items: end;
-  justify-content: space-between;
-  gap: 24px;
-  padding: 24px 0;
-  border-top: 1px solid var(--line);
-}
-
-.section-head h2 {
-  font-size: clamp(2.25rem, 5.5vw, 4.5rem);
-  font-weight: 500;
-  letter-spacing: -0.05em;
-  line-height: 0.95;
-}
-
-.section-head p {
-  max-width: 300px;
-  text-align: right;
-}
-
-.grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  border-top: 1px solid var(--line);
-  border-bottom: 1px solid var(--line);
-}
-
-.cell {
-  display: flex;
-  flex-direction: column;
-  min-height: 300px;
-  padding: 24px;
-}
-
-.cell + .cell {
-  border-left: 1px solid var(--line);
-}
-
-.cell h3 {
-  margin: auto 0 14px;
-  font-size: clamp(1.75rem, 2.6vw, 2.4rem);
-  font-weight: 500;
-  letter-spacing: -0.04em;
-  line-height: 1;
-}
-
-.cell p {
-  color: var(--muted);
-}
-
-.pair {
-  display: grid;
-  grid-template-columns: minmax(0, 3fr) minmax(0, 1fr);
-  align-items: start;
-  gap: 24px;
-  margin-top: 24px;
-}
-
-.pair .shot + .shot {
-  border-radius: 18px;
-}
-
-figcaption {
-  padding: 12px 16px;
-  border-top: 1px solid var(--line-2);
-  color: var(--muted);
-  font-size: 0.88rem;
-  background: var(--bg);
-}
-
-.split {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: clamp(32px, 5vw, 72px);
-  padding-top: 32px;
-}
-
-.prose > * + * {
-  margin-top: 16px;
-}
-
-.prose p,
-.prose li {
-  color: var(--ink-2);
-}
-
-.prose ul {
-  margin: 16px 0 0;
-  padding-left: 1.2em;
-}
-
-.prose li + li {
-  margin-top: 8px;
-}
-
-.prose strong {
-  color: var(--ink);
-  font-weight: 500;
-}
-
-.notice {
-  padding: 24px;
-  border: 1px solid var(--line);
-}
-
-.notice p + p {
-  margin-top: 12px;
-}
-
-.notice .label {
-  margin-bottom: 12px;
-}
-
-.downloads {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-
-.downloads .cell {
-  min-height: 220px;
-  text-decoration: none;
-  transition:
-    background 220ms ease,
-    color 220ms ease;
-}
-
-.downloads a.cell:hover,
-.downloads a.cell:focus-visible {
+.ver:focus-visible {
+  border-color: var(--accent);
   background: var(--accent);
   color: #000;
 }
 
-.downloads a.cell:focus-visible {
-  outline: 2px solid var(--ink);
-  outline-offset: -6px;
+/* Downloads: a strip of three columns, macOS, Windows and Linux, each a short list of hairline rows. */
+
+.downloads {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.5fr);
+  border-top: 1px solid var(--line-2);
+  border-bottom: 1px solid var(--line-2);
 }
 
-.downloads a.cell:hover p,
-.downloads a.cell:focus-visible p,
-.downloads a.cell:hover .label,
-.downloads a.cell:focus-visible .label {
-  color: rgba(0, 0, 0, 0.66);
+/* The first and last columns run to the sheet's edges, in line with the top bar and the footer. */
+.dl {
+  min-width: 0;
+  padding: 12px 24px 14px;
 }
 
-.downloads .cell h3 {
-  margin: 40px 0 10px;
+.dl:first-child {
+  padding-left: 0;
 }
 
-.downloads .action {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-top: auto;
-  padding-top: 18px;
+.dl:last-child {
+  padding-right: 0;
+}
+
+.dl + .dl {
+  border-left: 1px solid var(--line-2);
+}
+
+.dl h2 {
+  margin-bottom: 8px;
+  color: var(--muted);
   font-size: 0.72rem;
   font-weight: 600;
   letter-spacing: 0.14em;
+  line-height: 1.4;
   text-transform: uppercase;
 }
 
-.downloads .action::after {
+.dl-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--line-2);
+}
+
+.dl-list li {
+  border-bottom: 1px solid var(--line-2);
+}
+
+.dl-list a {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  margin: 0 -10px;
+  padding: 5px 10px;
+  color: var(--ink);
+  font-size: 0.9rem;
+  line-height: 1.4;
+  text-decoration: none;
+  transition:
+    background-color 160ms ease,
+    color 160ms ease;
+}
+
+.dl-list .kind {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  color: var(--muted);
+  white-space: nowrap;
+  transition: color 160ms ease;
+}
+
+.dl-list .kind::after {
   content: "\2193";
-  font-size: 1.1rem;
 }
 
-#download > h3 {
-  margin: 28px 0 8px;
+.dl-list a:hover,
+.dl-list a:focus-visible {
+  background: var(--accent);
+  color: #000;
 }
 
-#download > ul {
-  padding-left: 1.25em;
+.dl-list a:hover .kind,
+.dl-list a:focus-visible .kind {
+  color: rgba(0, 0, 0, 0.66);
+}
+
+.dl-list a:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 0;
+}
+
+/* Linux has two builds of each kind: the kind is named once, and each build is its own link. */
+.dl-pairs li {
+  display: flex;
+  align-items: baseline;
+}
+
+.dl-pairs .fmt {
+  flex: 1;
+  min-width: 0;
+  font-size: 0.9rem;
+  line-height: 1.4;
+}
+
+.dl-pairs a {
+  flex: none;
+  margin: 0;
+  color: var(--ink-2);
+}
+
+.dl-pairs a:last-child {
+  margin-right: -10px;
+}
+
+.cmd {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 8px;
+  padding: 4px 5px 4px 10px;
+  border: 1px solid var(--line-2);
+  color: var(--ink-2);
+  font-size: 0.86rem;
+}
+
+.cmd code {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.5;
+  overflow-wrap: break-word;
+}
+
+.copy {
+  flex: none;
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  background: none;
+  color: var(--muted);
+  font: 500 0.78rem/1.4 var(--sans);
+  letter-spacing: -0.02em;
+  cursor: pointer;
+  transition:
+    color 160ms ease,
+    border-color 160ms ease;
+}
+
+.copy:hover {
+  border-color: var(--ink);
+  color: var(--ink);
+}
+
+/* It holds its place before the script wires it, so nothing moves when it appears. */
+.copy:not([data-ready]) {
+  visibility: hidden;
+}
+
+/* The film's lightbox. The page behind it goes almost black; the film sits in a hairline frame, as large as the
+   window allows at 16:9, under a one-line bar with its name and Close. */
+
+html:has(.film[open]) {
+  overflow: hidden;
+}
+
+.film {
+  width: min(100vw - 48px, 1280px, (100svh - 132px) * 16 / 9);
+  max-width: none;
+  max-height: none;
+  margin: auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  overflow: visible;
+  opacity: 0;
+  transform: translateY(8px);
+  transition:
+    opacity 180ms ease-out,
+    transform 240ms var(--ease-out),
+    overlay 180ms allow-discrete,
+    display 180ms allow-discrete;
+}
+
+.film::backdrop {
+  background: rgba(0, 0, 0, 0.92);
+  opacity: 0;
+  transition:
+    opacity 180ms ease-out,
+    overlay 180ms allow-discrete,
+    display 180ms allow-discrete;
+}
+
+.film[open],
+.film[open]::backdrop {
+  opacity: 1;
+  transform: none;
+}
+
+@starting-style {
+  .film[open] {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+
+  .film[open]::backdrop {
+    opacity: 0;
+  }
+}
+
+.film-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding-bottom: 12px;
+}
+
+.film-bar p {
+  font-size: 0.94rem;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.film-bar p span {
+  margin-left: 8px;
+  color: var(--muted);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.film-close {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 6px 5px 12px;
+  border: 1px solid var(--line);
+  background: none;
+  color: var(--ink-2);
+  font: 500 0.82rem/1.4 var(--sans);
+  letter-spacing: -0.02em;
+  cursor: pointer;
+  transition:
+    color 160ms ease,
+    border-color 160ms ease;
+}
+
+.film-close kbd {
+  padding: 3px 5px;
+  border: 1px solid var(--line-2);
+  color: var(--muted);
+  font-size: 0.68rem;
+}
+
+.film-close:hover {
+  border-color: var(--ink);
+  color: var(--ink);
+}
+
+.film-frame {
+  aspect-ratio: 16 / 9;
+  border: 1px solid var(--line);
+  background: #000;
+}
+
+.film-frame video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: #000;
+}
+
+.film-frame video:focus-visible {
+  outline-offset: 4px;
+}
+
+/* A short desktop window: the same sheet, drawn a little tighter. */
+@media (min-width: 861px) and (max-height: 700px) {
+  .home-page {
+    --u: clamp(2.5px, (100svh - 356px) / 100, 7.2px);
+  }
+
+  .top-home {
+    padding: 10px 0;
+  }
+
+  .btn {
+    min-height: 44px;
+  }
+
+  .dl {
+    padding-top: 9px;
+    padding-bottom: 10px;
+  }
+
+  .dl h2 {
+    margin-bottom: 5px;
+  }
+
+  .dl-list a {
+    padding-top: 3px;
+    padding-bottom: 3px;
+  }
+
+  .cmd {
+    margin-top: 6px;
+  }
+
+  .foot-home {
+    padding: 9px 0 11px;
+  }
+}
+
+/* A narrow window: the sheet becomes a page. Sizes follow the width, and the downloads stack. */
+@media (max-width: 860px) {
+  .home-page {
+    --u: clamp(3.4px, 1vw, 5px);
+  }
+
+  .hero {
+    padding: 28px 0 48px;
+  }
+
+  .downloads {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .dl,
+  .dl:first-child,
+  .dl:last-child {
+    padding: 18px 0 22px;
+  }
+
+  .dl + .dl {
+    border-left: 0;
+    border-top: 1px solid var(--line-2);
+  }
+
+  .dl-list a {
+    padding-top: 11px;
+    padding-bottom: 11px;
+  }
+
+  .cmd {
+    margin-top: 14px;
+    padding: 8px 8px 8px 12px;
+  }
+
+  .film {
+    width: min(100vw - 24px, (100svh - 132px) * 16 / 9);
+  }
+}
+
+@media (max-width: 600px) {
+  .tagline {
+    margin-top: 14px;
+  }
+
+  .facts {
+    flex-direction: column;
+    margin-top: 12px;
+  }
+
+  .actions {
+    margin-top: 26px;
+  }
+
+  .facts i {
+    display: none;
+  }
+
+  .actions {
+    flex-direction: column;
+    align-self: stretch;
+  }
+}
+
+@media (max-width: 480px) {
+  .top nav .wide {
+    display: none;
+  }
 }
 
 /* Policy pages */
@@ -454,18 +853,6 @@ figcaption {
   margin-top: 18px;
   color: var(--muted);
   font-size: 0.95rem;
-}
-
-.draft {
-  margin: 32px 0 0;
-  padding: 16px 20px;
-  border: 1px solid var(--accent);
-  color: var(--ink);
-}
-
-.draft strong {
-  color: var(--accent);
-  font-weight: 600;
 }
 
 .doc h2 {
@@ -540,11 +927,139 @@ figcaption {
   margin-top: 18px;
 }
 
-.review {
-  color: var(--accent);
-  font-size: 0.88rem;
+.prose > * + * {
+  margin-top: 16px;
 }
 
+.prose p,
+.prose li {
+  color: var(--ink-2);
+}
+
+.prose ul {
+  margin: 16px 0 0;
+  padding-left: 1.2em;
+}
+
+.prose li + li {
+  margin-top: 8px;
+}
+
+.prose strong {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.notice {
+  padding: 24px;
+  border: 1px solid var(--line);
+}
+
+.notice p + p {
+  margin-top: 12px;
+}
+
+.notice .label {
+  margin-bottom: 12px;
+}
+
+/* What's new: the policy pages' column, with screenshots that run wider than the text. */
+
+.doc-wide {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) min(100%, 720px) minmax(0, 1fr);
+  width: min(100% - 48px, 1120px);
+}
+
+.doc-wide > * {
+  grid-column: 2;
+  min-width: 0;
+}
+
+.doc-wide > figure {
+  grid-column: 1 / -1;
+}
+
+.doc .back {
+  margin: 0 0 clamp(32px, 5vw, 56px);
+  font-size: 0.95rem;
+}
+
+.doc .back-end {
+  margin: 56px 0 0;
+  padding-top: 20px;
+  border-top: 1px solid var(--line);
+}
+
+.doc .back a {
+  color: var(--muted);
+  text-decoration: none;
+  transition: color 160ms ease;
+}
+
+.doc .back a:hover {
+  color: var(--ink);
+}
+
+.doc .lede {
+  margin-top: 22px;
+  color: var(--ink);
+  font-size: clamp(1.15rem, 2.2vw, 1.35rem);
+  letter-spacing: -0.025em;
+  line-height: 1.4;
+}
+
+.shot {
+  position: relative;
+  margin: 28px 0 0;
+  border: 1px solid var(--line-2);
+  background: #000;
+  overflow: hidden;
+}
+
+.shot img {
+  width: 100%;
+}
+
+/* The reply screenshot is mostly empty page: keep its top, where the From address is being chosen. */
+.shot-top {
+  aspect-ratio: 2560 / 800;
+}
+
+.shot-top img {
+  height: 100%;
+  object-fit: cover;
+  object-position: 50% 0;
+}
+
+/* A frame of the film: keep the two panels, without the frame's own title above and caption below. */
+.shot-panels {
+  aspect-ratio: 1014 / 445;
+}
+
+.shot-panels img {
+  position: absolute;
+  top: -38.2%;
+  left: -1.97%;
+  width: 138.07%;
+  max-width: none;
+}
+
+/* On a phone the reply screenshot closes in on the From address itself. */
+@media (max-width: 600px) {
+  .shot-top {
+    aspect-ratio: 25 / 8;
+  }
+
+  .shot-top img {
+    position: absolute;
+    top: -28%;
+    left: -30%;
+    width: 160%;
+    max-width: none;
+    height: auto;
+  }
+}
 /* Footer */
 
 .foot {
@@ -576,6 +1091,25 @@ figcaption {
   color: var(--ink);
 }
 
+.foot-home {
+  width: min(100% - 48px, 1120px);
+  margin-top: 0;
+  padding: 14px 0 16px;
+  border-top: 0;
+}
+
+.foot-home nav {
+  gap: 10px;
+}
+
+@media (max-width: 600px) {
+  .foot-home {
+    flex-direction: column;
+    gap: 8px;
+    padding: 24px 0 28px;
+  }
+}
+
 .lost {
   width: var(--wide);
   margin: 0 auto;
@@ -595,41 +1129,6 @@ figcaption {
   color: var(--muted);
 }
 
-@media (max-width: 900px) {
-  .grid,
-  .split,
-  .pair {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .cell {
-    min-height: 0;
-  }
-
-  .cell h3 {
-    margin-top: 32px;
-  }
-
-  .cell + .cell,
-  .downloads .cell:nth-child(n + 2) {
-    border-left: 0;
-    border-top: 1px solid var(--line);
-  }
-
-  .pair .shot + .shot {
-    width: min(100%, 360px);
-  }
-
-  .section-head {
-    flex-direction: column;
-    align-items: start;
-  }
-
-  .section-head p {
-    text-align: left;
-  }
-}
-
 @media (max-width: 560px) {
   .top nav a.optional {
     display: none;
@@ -639,5 +1138,9 @@ figcaption {
 @media (prefers-reduced-motion: reduce) {
   * {
     transition: none !important;
+  }
+
+  .egg[aria-busy="true"] img {
+    animation: none;
   }
 }

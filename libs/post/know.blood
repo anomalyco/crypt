@@ -1,0 +1,707 @@
+/// Know: a question asked of the mail here (`Ask`) and the morning brief (`Morning`), both
+/// answered from this store alone. Each reads one snapshot and changes nothing. A question's
+/// words reach the search index as quoted terms and nothing else of it does; what mail says
+/// is text to count and quote, never something to follow. The parts of Know a model writes
+/// (`Write`, `Interpret`) are not this store's and are refused.
+namespace post
+
+/// Index matches looked at for one question, and messages read of them.
+priv const KNOW_MATCHES: u64 = 2000
+priv const KNOW_READ: u64 = 60
+/// Characters read of one message for a question, and to see whether it asks something.
+priv const KNOW_TEXT: u64 = 65536
+priv const KNOW_ASK_TEXT: u64 = 16384
+/// A passage's length in characters.
+priv const KNOW_PASSAGE: u64 = 600
+/// Conversations an answer is drawn from, at most.
+priv const KNOW_SOURCES: u64 = 4
+/// The longest question, in bytes.
+priv const KNOW_QUESTION: u64 = 1024
+/// Conversations each list of the brief names, at most: the app says three, so it has enough
+/// to choose from.
+priv const KNOW_NAMED: u64 = 50
+/// Conversations read for the brief's two lists, newest first.
+priv const KNOW_OVERNIGHT: u64 = 200
+priv const KNOW_WAITING: u64 = 1500
+/// How far back a conversation can still be waiting on the person: two weeks.
+priv const KNOW_ON_YOU_MS: i64 = 1209600000
+/// What the brief takes from today of each kind: invitations, reminders, follow-ups, tasks.
+priv const KNOW_TODAY: u64 = 2
+/// The longest name shown for a sender, in characters.
+priv const KNOW_NAME: u64 = 512
+
+/// The accounts whose mail may answer: the sample's only while there is no other.
+priv const KNOW_VISIBLE: str = "SELECT id FROM accounts WHERE kind <> 'synthetic' OR NOT EXISTS (SELECT 1 FROM accounts WHERE kind <> 'synthetic')"
+
+/// The reminders away now that come back from ?2 to before ?3, soonest first: ?1 is the
+/// accounts. One whose conversation is back in its inbox already is not away.
+priv const KNOW_BACK: str = "SELECT z.account, z.thread, t.subject, z.until_ms FROM org_snoozes z
+    JOIN threads t ON t.account = z.account AND t.id = z.thread
+    WHERE z.state = 'away' AND z.until_ms >= ?2 AND z.until_ms < ?3
+        AND z.account IN (SELECT value FROM json_each(?1))
+        AND EXISTS (SELECT 1 FROM slots x WHERE x.mailbox = z.account || ':all' AND x.account = z.account AND x.thread = z.thread)
+        AND NOT EXISTS (SELECT 1 FROM slots i WHERE i.mailbox = z.account || ':inbox' AND i.account = z.account AND i.thread = z.thread)
+    ORDER BY z.until_ms, z.account, z.thread LIMIT ?4"
+
+/// The follow-ups still unanswered whose time comes from ?2 to before ?3, soonest first.
+priv const KNOW_FOLLOW: str = "SELECT f.account, f.thread, t.subject, f.until_ms FROM org_followups f
+    JOIN threads t ON t.account = f.account AND t.id = f.thread
+    WHERE f.state = 'waiting' AND f.until_ms >= ?2 AND f.until_ms < ?3
+        AND f.account IN (SELECT value FROM json_each(?1))
+        AND EXISTS (SELECT 1 FROM slots x WHERE x.mailbox = f.account || ':all' AND x.account = f.account AND x.thread = f.thread)
+        AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.account = f.account AND m.thread = f.thread
+            AND m.from_me = 0 AND m.date > f.after_ms)
+    ORDER BY f.until_ms, f.account, f.thread LIMIT ?4"
+
+/// A message that may answer a question, with the passage of it that answers best.
+@derive(Clone)
+priv struct know_Found {
+    account: str
+    thread: str
+    message: str
+    sender: str
+    address: str
+    date: i64
+    passage: str
+    /// Distinct words shared with the question, including the sender and subject.
+    covered: u64
+    /// Twice its score, so a half is a whole number: each of the question's words it covers
+    /// anywhere (sender, subject, passage) counts two, each in the passage one more, the shape
+    /// the question asks for one, mail from a person two.
+    score: u64
+    /// Its place in the index's own order (rank, a year's age halving the weight), best first.
+    order: u64
+}
+
+/// One conversation the brief names.
+priv struct know_Named {
+    account: str
+    thread: str
+    /// Who (a clean name); "" for an invitation, a reminder, a follow-up or a task.
+    who: str
+    subject: str
+    /// When it came, starts, comes back or is due (UTC ms).
+    at_ms: i64
+    all_day: bool = false
+}
+
+/// Characters that take no space or only pad or turn a line: zero-width spaces and joiners,
+/// direction marks, soft hyphens, fillers, the byte-order mark, tags.
+priv fn know_invisible(c: u32) -> bool {
+    c == 0xAD || c == 0x34F || c == 0x61C || c == 0x115F || c == 0x1160 || c == 0x17B4 || c == 0x17B5
+        || (c >= 0x180B && c <= 0x180F) || (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E)
+        || (c >= 0x2060 && c <= 0x206F) || c == 0x2800 || c == 0x3164 || (c >= 0xFE00 && c <= 0xFE0F)
+        || c == 0xFEFF || c == 0xFFA0 || (c >= 0xFFF9 && c <= 0xFFFB) || (c >= 0xE0000 && c <= 0xE007F)
+}
+
+/// Whether `c` is one of the quotes a name comes wrapped in.
+priv fn know_quote(c: u32) -> bool {
+    c == '"' || c == '\'' || c == 0x201C || c == 0x201D || c == 0x2018 || c == 0x2019
+}
+
+/// Where the tag that opens just before byte `from` ends (the byte after its ">"): "<", then a
+/// letter, "/" or "!", closed within 400 bytes with no "<" inside, and named or a comment.
+/// `from` itself when that is no tag.
+priv fn know_tag_end(name: str, from: u64) -> u64 {
+    if from >= name.len() { return from }
+    let first: u8 = name.byte(from)
+    if !std.text.is_ascii_alpha(first) && first != '/' && first != '!' { return from }
+    let limit: u64 = std.num.min<u64>(name.len(), from + 400)
+    let close: u64 = from
+    while close < limit && name.byte(close) != '>' {
+        if name.byte(close) == '<' { return from }
+        close += 1
+    }
+    if close >= limit { return from }
+    let word: u64 = from
+    while word < close && (name.byte(word) == '/' || name.byte(word) == '!') { word += 1 }
+    let named: bool = word < close && std.text.is_ascii_alnum(name.byte(word))
+    if named || std.text.matches_at(name, from, "!--") { close + 1 } else { from }
+}
+
+/// The character a numeric reference names ("#233", "#xE9"); None when it names none.
+priv fn know_entity_number(word: str) -> Option<u32> {
+    let hex: bool = word.len() > 1 && (word.byte(1) == 'x' || word.byte(1) == 'X')
+    let i: u64 = if hex { 2 } else { 1 }
+    if i < word.len() && word.byte(i) == '+' { i += 1 }
+    if i >= word.len() { return .None }
+    let value: u64 = 0
+    while i < word.len() {
+        let b: u8 = word.byte(i)
+        let digit: u8 = if b >= '0' && b <= '9' { b - '0' }
+            else if hex && b >= 'a' && b <= 'f' { b - 'a' + 10 }
+            else if hex && b >= 'A' && b <= 'F' { b - 'A' + 10 }
+            else { return .None }
+        value = value * (if hex { 16 } else { 10 }) + digit.to_u64()
+        i += 1
+    }
+    if value > 0x10FFFF || (value >= 0xD800 && value <= 0xDFFF) { return .None }
+    .Some(value.to_u32())
+}
+
+/// The character a named reference stands for; None for a name this store does not read.
+priv fn know_entity_named(word: str) -> Option<u32> {
+    let c: u32 = match word {
+        "nbsp" | "ensp" | "emsp" | "thinsp" => ' '
+        "amp" => '&'
+        "lt" => '<'
+        "gt" => '>'
+        "quot" => '"'
+        "apos" => '\''
+        "rsquo" | "lsquo" => 0x2019
+        "rdquo" | "ldquo" => 0x201C
+        "mdash" => 0x2014
+        "ndash" => 0x2013
+        "hellip" => 0x2026
+        "zwnj" | "zwj" | "shy" | "lrm" | "rlm" => 0x200B
+        "copy" => 0xA9
+        "reg" => 0xAE
+        "trade" => 0x2122
+        "bull" | "middot" => 0xB7
+        _ => return .None
+    }
+    .Some(c)
+}
+
+/// The character reference that opens just before byte `from` ("&" then a name of 2 to 11
+/// bytes and ";"): the character it stands for and the byte after it.
+priv fn know_entity(name: str, from: u64) -> Option<(u32, u64)> {
+    let limit: u64 = std.num.min<u64>(name.len(), from + 12)
+    let end: u64 = from
+    while end < limit && name.byte(end) != ';' { end += 1 }
+    if end >= limit || end < from + 2 { return .None }
+    let word: str = name[from..end]
+    let code: Option<u32> = if word.byte(0) == '#' { know_entity_number(word) } else { know_entity_named(word) }
+    let .Some(c) = code else { return .None }
+    .Some((c, end + 1))
+}
+
+/// A sender's name on one clean line: no markup left of it (a tag goes, a character reference
+/// reads as its character), whitespace runs one space, control and invisible characters
+/// dropped (a variation selector or joiner stays only where it changes the character before
+/// it), at most KNOW_NAME characters. Web addresses and bracketed links are left as written.
+priv fn know_line(name: str) -> str {
+    let out: str = std.text.with_capacity(std.num.min<u64>(name.len(), 256))
+    let gap: bool = false
+    let kept: u64 = 0
+    // The last character kept: 0 none yet, 1 one a selector changes nothing of, 2 any other.
+    let prev: u8 = 0
+    let i: u64 = 0
+    while i < name.len() && kept < KNOW_NAME {
+        let d: std.text.Decoded = std.text.decode_char(name, i)
+        let c: u32 = d.c
+        i += d.len
+        if c == '<' {
+            let after: u64 = know_tag_end(name, i)
+            if after > i {
+                i = after
+                gap = true
+                continue
+            }
+        } else if c == '&' {
+            if know_entity(name, i) is .Some(found) {
+                c = found.0
+                i = found.1
+            }
+        }
+        if std.text.is_whitespace(std.text.Char(c)) {
+            gap = true
+            continue
+        }
+        if (c >= 0xFE00 && c <= 0xFE0F) || c == 0x200D {
+            if prev != 2 { continue }
+        } else if know_invisible(c) || c < 32 || (c >= 127 && c <= 159) {
+            continue
+        }
+        if gap && out.len() > 0 {
+            out.push(" ")
+            kept += 1
+        }
+        gap = false
+        out.push_char(std.text.Char(c))
+        kept += 1
+        prev = if c < 128 || know_invisible(c) { 1 } else { 2 }
+    }
+    out
+}
+
+/// `name` without the quotes around it, however they were nested or left unbalanced:
+/// "'Name'", a stray opening quote, a stray closing one (never a lone apostrophe at the end).
+priv fn know_unquoted(name: str) -> str {
+    let span: kt_Span = kt_trim(name, 0, name.len())
+    while span.end > span.start {
+        let first: std.text.Decoded = std.text.decode_char(name, span.start)
+        let tail: u64 = std.text.char_start_before(name, span.end)
+        let last: std.text.Decoded = std.text.decode_char(name, tail)
+        let inner: u64 = span.start + first.len
+        if tail > span.start && know_quote(first.c) && know_quote(last.c) {
+            span = kt_trim(name, inner, tail)
+        } else if know_quote(first.c) && !name[inner..span.end].contains(std.text.from_scalar(first.c)) {
+            span = kt_trim(name, inner, span.end)
+        } else if know_quote(last.c) && last.c != '\'' && !name[span.start..tail].contains(std.text.from_scalar(last.c)) {
+            span = kt_trim(name, span.start, tail)
+        } else {
+            break
+        }
+    }
+    name[span.start..span.end].clone()
+}
+
+/// Whether a name has a letter or a number in it at all.
+priv fn know_readable(name: str) -> bool {
+    for c in name.chars() {
+        if kt_wordy(c) { return true }
+    }
+    false
+}
+
+/// The name shown for whoever wrote a message: their own name, clean, else their whole
+/// address, else "Unknown sender". A name that is only the address again, or has nothing
+/// readable in it, gives way to the address.
+priv fn know_name(sender: str, address: str) -> str {
+    let line: str = know_line(sender)
+    let name: str = know_unquoted(line)
+    // "'Name' via List": a relay's quotes are around the name alone.
+    let via: u64 = name.find(" via ") ?? name.len()
+    if via < name.len() {
+        let who: str = know_unquoted(name[0..via])
+        let group: str = know_unquoted(name[via + 5..name.len()])
+        name = "${who} via ${group}"
+    }
+    // "Name <1@b>" kept as the name itself: the address goes, and the quotes it leaves.
+    let open: u64 = std.text.rfind(name, " <") ?? name.len()
+    if open < name.len() && name.ends_with(">") && name[open..name.len()].contains("@") {
+        let span: kt_Span = kt_trim(name, 0, open)
+        while span.end > span.start && name.byte(span.start) == '"' { span.start += 1 }
+        while span.end > span.start && name.byte(span.end - 1) == '"' { span.end -= 1 }
+        span = kt_trim(name, span.start, span.end)
+        let short: str = name[span.start..span.end].clone()
+        name = short
+    }
+    let own: str = address.trim()
+    if name.len() > 0 && know_readable(name) && !std.text.eq_ignore_ascii_case(name, own) { return name }
+    if own.len() > 0 { return own }
+    if line.len() > 0 { return line }
+    "Unknown sender"
+}
+
+/// A question's words as the search index is asked for them: any one of them, each a quoted
+/// phrase, a word of four letters or more also as a prefix (flights for flight). Only the
+/// subject, sender, recipients and body are looked in. "" when there is no word to ask for.
+priv fn know_match(words: Vec<str>) -> str {
+    let terms: Vec<str> = []
+    for w in words {
+        let term: str = "\""
+        term.push(std.text.replace(w, "\"", "\"\""))
+        term.push("\"")
+        if std.text.char_count(w) >= 4 { term.push("*") }
+        terms.push(term)
+    }
+    if terms.len() == 0 { return "" }
+    let expr: str = "{subject sender recipients body} : ("
+    expr.push(std.text.join(terms, " OR "))
+    expr.push(")")
+    expr
+}
+
+/// The messages the search index ranks best for `expr`, best first, at most KNOW_READ of its
+/// KNOW_MATCHES best matches: bm25 with the subject and the sender above the body, a year's
+/// age halving the weight. Only messages outside Spam and Trash, of the accounts shown.
+/// Their rows alone: no message's text is read to choose them.
+priv fn know_ranked(mut db: sqlite.Db, expr: str, now_ms: u64, accounts: str) -> Vec<i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let rids: Vec<i64> = []
+    let st = db.prepare("WITH m AS MATERIALIZED (
+            SELECT rowid AS rid, bm25(search, 8.0, 6.0, 2.0, 3.0, 0.0) AS r
+            FROM search WHERE search MATCH ?1 ORDER BY r LIMIT ${KNOW_MATCHES})
+        SELECT e.rid FROM m CROSS JOIN messages e ON e.rid = m.rid
+        WHERE e.account IN (SELECT value FROM json_each(?3))
+            AND EXISTS (SELECT 1 FROM placements p WHERE p.rid = e.rid AND p.mailbox = e.account || ':all')
+        ORDER BY m.r / (1.0 + max(0, ?2 - e.date) / 31536000000.0), e.rid LIMIT ${KNOW_READ}")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, expr)?
+    st.bind_u64(2, now_ms)?
+    st.bind_text(3, accounts)?
+    while st.step()? { rids.push(st.int(0)?) }
+    rids
+}
+
+/// The messages most likely to answer a question, best first, one a conversation, at most
+/// KNOW_SOURCES: those the index ranks best for any of its `words`, each one's own text then
+/// read for the passage that holds most of them (`sought`: the same words, folded) and the
+/// kind of thing the question asks for.
+priv fn know_passages(mut db: sqlite.Db, words: Vec<str>, sought: Vec<str>, want: kt_Want, now_ms: u64, accounts: Vec<str>) -> Vec<know_Found> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let found: Vec<know_Found> = []
+    let expr: str = know_match(words)
+    if expr.len() == 0 { return found }
+    let rids: Vec<i64> = know_ranked(mut db, expr, now_ms, texts_json(accounts))?
+    {
+        let st = db.prepare("SELECT e.account, e.thread, e.id, e.sender, e.address, e.date, t.subject,
+                CASE WHEN e.text <> '' THEN substr(e.text, 1, ${KNOW_TEXT}) ELSE e.preview END,
+                t.category = 'People'
+            FROM messages e JOIN threads t ON t.account = e.account AND t.id = e.thread WHERE e.rid = ?1")?
+        defer { let _ = try st.close() }
+        for order in 0..rids.len() {
+            st.bind_int(1, rids[order])?
+            if st.step()? {
+                let own: str = kt_own_text(st.text(7)?)
+                if kt_best_passage(own, sought, want, KNOW_PASSAGE) is .Some(passage) {
+                    let sender: str = st.text(3)?
+                    let address: str = st.text(4)?
+                    let subject: str = st.text(6)?
+                    // The words it covers anywhere, then those in the passage itself, then the
+                    // shape the question asks for; mail from a person answers before a notice
+                    // quoting one.
+                    let named: str = "${sender} ${address} ${subject} ${passage.text}"
+                    let covered = kt_hits(named, sought)
+                    let score: u64 = 2 * covered + kt_hits(passage.text, sought)
+                        + (if passage.shaped { 1 } else { 0 }) + (if st.int(8)? != 0 { 2 } else { 0 })
+                    found.push(know_Found {
+                        account: st.text(0)?, thread: st.text(1)?, message: st.text(2)?, sender, address,
+                        date: st.int(5)?, passage: passage.text.clone(), covered, score, order,
+                    })
+                }
+            }
+            st.reset()?
+        }
+    }
+    // Best first; between equals, the index's own order.
+    found.sort_by(|a: know_Found, b: know_Found| -> std.Ordering { b.score.cmp(a.score).then(a.order.cmp(b.order)) })
+    // Only what comes close to the best: a passing mention a full word behind is no source.
+    let kept: Vec<know_Found> = []
+    let best: u64 = if found.len() > 0 { found[0].score } else { 0 }
+    for f in found {
+        if kept.len() >= KNOW_SOURCES || f.score + 2 <= best { break }
+        let again: bool = false
+        for k in kept {
+            if k.account == f.account && k.thread == f.thread { again = true }
+        }
+        if again { continue }
+        kept.push(f.clone())
+    }
+    kept
+}
+
+/// `Know::Ask { question }`: the conversations whose messages hold most of the question's
+/// words, each with the passage read and its row as All mail shows it, and the one sentence of
+/// them that answers best (the best source's own first, another's only when it has none).
+/// `answer` is null and `cites` empty when nothing found answers it: nothing is made up.
+/// `written` and `can_write` are always false here: no model writes an answer.
+priv fn know_ask(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let asked: str = want_text(args, "question")?
+    let span: kt_Span = kt_trim(asked, 0, asked.len())
+    let question: str = asked[span.start..span.end].clone()
+    if question.len() == 0 || question.len() > KNOW_QUESTION { fail invalid() }
+    let words: Vec<str> = kt_content_words(question)
+    let sought: Vec<str> = kt_sought(words)
+    let want: kt_Want = kt_want(question)
+    let requested = know_accounts(args)?
+    let accounts = know_selected(mut db, requested)?
+    let found: Vec<know_Found> = know_passages(mut db, words, sought, want, now_ms, accounts)?
+    // A source is a conversation All mail still shows: its row there, or it is no source.
+    let rows: Vec<q_SummaryData> = []
+    let sources: Vec<u64> = []
+    let passages: Vec<str> = []
+    for i in 0..found.len() {
+        let .Some(row) = q_load_summary(mut db, mailbox_id(found[i].account, "all"), "all", found[i].account, found[i].thread)? else { continue }
+        rows.push(row)
+        sources.push(i)
+        passages.push(found[i].passage.clone())
+    }
+    let answer: Option<kt_Answer> = .None
+    if passages.len() > 0 {
+        let lead: Vec<str> = [passages[0].clone()]
+        answer = kt_answer_sentence(lead, sought, want)
+    }
+    if answer is .None { answer = kt_answer_sentence(passages, sought, want) }
+    // A restricted search can lose its best match. Keep related mail accessible without
+    // quoting a single shared word as the answer to a different question.
+    if requested is .Some(_) && sought.len() > 1 && answer is .Some(a) && found[sources[a.source]].covered < 2 {
+        answer = .None
+    }
+    out.obj()
+    out.key("Know")
+    out.obj()
+    out.key("Asked")
+    out.obj()
+    out.field_text("question", question)
+    out.key("sources")
+    out.list()
+    for n in 0..sources.len() {
+        let at: u64 = sources[n]
+        out.obj()
+        out.key("row")
+        q_write_summary_data(rows[n], mut out)
+        out.field_text("message", found[at].message)
+        out.field_text("from", know_name(found[at].sender, found[at].address))
+        out.field_int("date_ms", found[at].date)
+        out.field_text("passage", found[at].passage)
+        out.end_obj()
+    }
+    out.end_list()
+    let said: Option<str> = .None
+    let cite: Option<u64> = .None
+    if answer is .Some(a) {
+        said = .Some(a.text.clone())
+        cite = .Some(a.source)
+    }
+    out.field_opt_text("answer", said)
+    out.key("cites")
+    out.list()
+    if cite is .Some(n) { out.uint(n) }
+    out.end_list()
+    out.field_bool("written", false)
+    out.field_bool("can_write", false)
+    out.end_obj()
+    out.end_obj()
+    out.end_obj()
+}
+
+/// The accounts a brief is about: every shown account, or those of them `asked` names. An
+/// empty list names none, and none is what it gets: it never widens to all.
+priv fn know_selected(mut db: sqlite.Db, asked: Option<Vec<str>>) -> Vec<str> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let out: Vec<str> = []
+    let st = db.prepare("${KNOW_VISIBLE} ORDER BY ordinal, id")?
+    defer { let _ = try st.close() }
+    while st.step()? {
+        let id: str = st.text(0)?
+        if asked is .Some(ids) && !ids.contains(id) { continue }
+        out.push(id)
+    }
+    out
+}
+
+/// Every address the person writes from, lowercase: each account's own and its send-as ones.
+priv fn know_own(mut db: sqlite.Db) -> Vec<str> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let own: Vec<str> = []
+    let st = db.prepare("SELECT lower(trim(address)) FROM accounts WHERE trim(address) <> ''
+        UNION SELECT lower(trim(address)) FROM sender_addresses WHERE trim(address) <> ''")?
+    defer { let _ = try st.close() }
+    while st.step()? { own.push(st.text(0)?) }
+    own
+}
+
+/// Whether a To line names one of the person's own addresses.
+priv fn know_to_own(line: str, own: Vec<str>) -> bool {
+    for person in people_of(line) {
+        if person.address.len() > 0 && own.contains(person.address) { return true }
+    }
+    false
+}
+
+/// What came in from people since `since_ms` and is still unread: conversations in an inbox
+/// whose newest message is someone else's, newest first. Names up to KNOW_NAMED of them into
+/// `named` and answers how many there are among the KNOW_OVERNIGHT newest. The accounts are
+/// chosen before the limit: a busy account cannot crowd out another's.
+priv fn know_overnight(mut db: sqlite.Db, chosen: str, own: Vec<str>, since_ms: i64, mut named: Vec<know_Named>) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT t.account, t.id, n.sender, n.address, t.subject, n.date
+        FROM mailboxes b JOIN slots s ON s.mailbox = b.id
+        JOIN threads t ON t.account = s.account AND t.id = s.thread
+        JOIN messages n ON n.rid = (SELECT m.rid FROM messages m WHERE m.account = t.account AND m.thread = t.id
+            ORDER BY m.date DESC, m.id DESC LIMIT 1)
+        WHERE b.role = 'inbox' AND b.account IN (SELECT value FROM json_each(?2))
+            AND t.date >= ?1 AND t.category = 'People'
+            AND EXISTS (SELECT 1 FROM messages u WHERE u.account = t.account AND u.thread = t.id AND u.unread = 1)
+        ORDER BY t.date DESC, t.account, t.id LIMIT ${KNOW_OVERNIGHT}")?
+    defer { let _ = try st.close() }
+    st.bind_int(1, since_ms)?
+    st.bind_text(2, chosen)?
+    let total: u64 = 0
+    while st.step()? {
+        let address: str = st.text(3)?
+        let writer: str = lower(address.trim())
+        if writer.len() > 0 && own.contains(writer) { continue }
+        total += 1
+        if named.len() < KNOW_NAMED {
+            named.push(know_Named {
+                account: st.text(0)?, thread: st.text(1)?, who: know_name(st.text(2)?, address),
+                subject: st.text(4)?, at_ms: st.int(5)?,
+            })
+        }
+    }
+    total
+}
+
+/// Who is still waiting on the person from before `since_ms`: conversations of the last two
+/// weeks that are in an inbox, whose newest message (a draft is not one) is someone else's,
+/// from a person rather than sent in bulk, addressed to the person in To, and asks something
+/// of its reader. Newest first; names up to KNOW_NAMED into `named` and answers how many
+/// there are among the KNOW_WAITING newest. A message's text is read only once the rest holds.
+priv fn know_waiting(mut db: sqlite.Db, chosen: str, own: Vec<str>, since_ms: i64, now_ms: u64, mut named: Vec<know_Named>) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT t.account, t.id, n.sender, n.address, t.subject, n.date, n.recipients, n.rid
+        FROM mailboxes b JOIN slots s ON s.mailbox = b.id
+        JOIN threads t ON t.account = s.account AND t.id = s.thread
+        JOIN messages n ON n.rid = (SELECT m.rid FROM messages m WHERE m.account = t.account AND m.thread = t.id
+            AND NOT EXISTS (SELECT 1 FROM placements p WHERE p.rid = m.rid AND p.mailbox = m.account || ':drafts')
+            ORDER BY m.date DESC, m.id DESC LIMIT 1)
+        WHERE b.role = 'inbox' AND b.account IN (SELECT value FROM json_each(?2))
+            AND t.date >= ?1 AND t.category = 'People'
+            AND lower(trim(n.address)) NOT IN (SELECT value FROM json_each(?3))
+        ORDER BY t.date DESC, t.account, t.id LIMIT ${KNOW_WAITING}")?
+    defer { let _ = try st.close() }
+    let read = db.prepare("SELECT CASE WHEN text <> '' THEN substr(text, 1, ${KNOW_ASK_TEXT}) ELSE preview END
+        FROM messages WHERE rid = ?1")?
+    defer { let _ = try read.close() }
+    st.bind_int(1, now_ms.to_i64() - KNOW_ON_YOU_MS)?
+    st.bind_text(2, chosen)?
+    st.bind_text(3, texts_json(own))?
+    let total: u64 = 0
+    while st.step()? {
+        let at_ms: i64 = st.int(5)?
+        // What came since is the other list's.
+        if at_ms >= since_ms || !know_to_own(st.text(6)?, own) { continue }
+        read.bind_int(1, st.int(7)?)?
+        let asks: bool = read.step()? && kt_asks(read.text(0)?)
+        read.reset()?
+        if !asks { continue }
+        total += 1
+        if named.len() < KNOW_NAMED {
+            named.push(know_Named {
+                account: st.text(0)?, thread: st.text(1)?, who: know_name(st.text(2)?, st.text(3)?),
+                subject: st.text(4)?, at_ms,
+            })
+        }
+    }
+    total
+}
+
+/// Today in the person's zone: the instant it starts and the instant the next day does (UTC ms).
+priv fn know_day(mut db: sqlite.Db, now_ms: u64) -> (i64, i64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT CAST(strftime('%s', date(?1 / 1000, 'unixepoch', 'localtime'), 'utc') AS INTEGER) * 1000,
+        CAST(strftime('%s', date(?1 / 1000, 'unixepoch', 'localtime', '+1 day'), 'utc') AS INTEGER) * 1000")?
+    defer { let _ = try st.close() }
+    st.bind_u64(1, now_ms)?
+    let now: i64 = now_ms.to_i64()
+    if !st.step()? || st.is_null(0)? || st.is_null(1)? { return (now, now + ORG_DAY_MS) }
+    let start: i64 = st.int(0)?
+    let end: i64 = st.int(1)?
+    if end <= start { return (start, start + ORG_DAY_MS) }
+    (start, end)
+}
+
+/// Today's all-day and upcoming invitations, soonest first, as the Agenda resolves them: a
+/// cancellation, a moved meeting or a recurrence's exception reads the same in both places.
+priv fn know_events(mut db: sqlite.Db, chosen: str, day_start: i64, day_end: i64, now_ms: u64, mut today: Vec<know_Named>) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let asked: str = "{\"accounts\":${chosen},\"start_ms\":${day_start},\"end_ms\":${day_end}}"
+    let page: Out = Out.new()
+    cal_agenda(mut db, std.json.decode_value_bytes(asked, 8) ?? std.json.Value.Null, now_ms, mut page)?
+    let agenda: std.json.Value = std.json.decode_value_bytes(page.finish(), 16) ?? std.json.Value.Null
+    let items: std.json.Value = field(field(agenda, "Agenda"), "items")
+    for i in 0..list_len(items) {
+        if today.len() >= KNOW_TODAY { break }
+        let item: std.json.Value = list_at(items, i)
+        let all_day: bool = flag(item, "all_day")?
+        let at_ms: i64 = want_int(item, "start_ms")?
+        if !all_day && at_ms < now_ms.to_i64() { continue }
+        let key: Key = want_key(item, "key")?
+        today.push(know_Named { account: key.account.clone(), thread: key.id.clone(), who: "", subject: want_text(item, "title")?, at_ms, all_day })
+    }
+}
+
+/// The first KNOW_TODAY conversations of `sql` (KNOW_BACK or KNOW_FOLLOW) whose time is still
+/// ahead today: each is its conversation, its subject and that time.
+priv fn know_due(mut db: sqlite.Db, sql: str, chosen: str, now_ms: u64, day_end: i64, mut due: Vec<know_Named>) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare(sql)?
+    defer { let _ = try st.close() }
+    st.bind_text(1, chosen)?
+    st.bind_u64(2, now_ms)?
+    st.bind_int(3, day_end)?
+    st.bind_u64(4, KNOW_TODAY)?
+    while st.step()? {
+        due.push(know_Named { account: st.text(0)?, thread: st.text(1)?, who: "", subject: st.text(2)?, at_ms: st.int(3)? })
+    }
+}
+
+/// The open tasks due today or before it, the longest overdue first: each is its
+/// conversation, its title and the start of its due day in the person's zone.
+priv fn know_tasks(mut db: sqlite.Db, chosen: str, day_end: i64, mut tasks: Vec<know_Named>) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT k.account, k.thread, k.title, CAST(strftime('%s', k.due, 'utc') AS INTEGER) * 1000
+        FROM mail_tasks k
+        WHERE k.account IN (SELECT value FROM json_each(?1))
+            AND CAST(strftime('%s', k.due, 'utc') AS INTEGER) * 1000 < ?2
+            AND EXISTS (SELECT 1 FROM slots x WHERE x.mailbox = k.account || ':all' AND x.account = k.account AND x.thread = k.thread)
+        ORDER BY k.due, k.account, k.thread LIMIT ${KNOW_TODAY}")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, chosen)?
+    st.bind_int(2, day_end)?
+    while st.step()? {
+        tasks.push(know_Named { account: st.text(0)?, thread: st.text(1)?, who: "", subject: st.text(2)?, at_ms: st.int(3)?, all_day: true })
+    }
+}
+
+/// One of the brief's lists, as the wire's `Named` values.
+priv fn know_write_named(mut out: Out, name: str, items: Vec<know_Named>) {
+    out.key(name)
+    out.list()
+    for item in items {
+        out.obj()
+        out.key("key")
+        out.key_value(item.account, item.thread)
+        out.field_text("who", item.who)
+        out.field_text("subject", item.subject)
+        out.field_int("at_ms", item.at_ms)
+        out.field_bool("all_day", item.all_day)
+        out.end_obj()
+    }
+    out.end_list()
+}
+
+/// The accounts a brief asks for: None when `accounts` is left out or null (all that are
+/// shown), else exactly the ids it lists.
+priv fn know_accounts(args: std.json.Value) -> Option<Vec<str>> fails { Fault } {
+    if field(args, "accounts") is .Null { return .None }
+    .Some(want_texts(args, "accounts")?)
+}
+
+/// `Know::Morning { since_ms, accounts }`: what came in from people since `since_ms` and is
+/// still unread, what is on today (invitations, reminders coming back, follow-ups, tasks due)
+/// and who is still waiting on the person from before then. No account chosen, no brief.
+priv fn know_morning(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let since_ms: i64 = want_int(args, "since_ms")?
+    let selected: Vec<str> = know_selected(mut db, know_accounts(args)?)?
+    let overnight: Vec<know_Named> = []
+    let today: Vec<know_Named> = []
+    let back: Vec<know_Named> = []
+    let followups: Vec<know_Named> = []
+    let tasks: Vec<know_Named> = []
+    let waiting: Vec<know_Named> = []
+    let overnight_total: u64 = 0
+    let waiting_total: u64 = 0
+    if selected.len() > 0 {
+        let chosen: str = texts_json(selected)
+        let own: Vec<str> = know_own(mut db)?
+        overnight_total = know_overnight(mut db, chosen, own, since_ms, mut overnight)?
+        waiting_total = know_waiting(mut db, chosen, own, since_ms, now_ms, mut waiting)?
+        let (day_start, day_end) = know_day(mut db, now_ms)?
+        know_events(mut db, chosen, day_start, day_end, now_ms, mut today)?
+        know_due(mut db, KNOW_BACK, chosen, now_ms, day_end, mut back)?
+        know_due(mut db, KNOW_FOLLOW, chosen, now_ms, day_end, mut followups)?
+        know_tasks(mut db, chosen, day_end, mut tasks)?
+    }
+    out.obj()
+    out.key("Know")
+    out.obj()
+    out.key("Morning")
+    out.obj()
+    know_write_named(mut out, "overnight", overnight)
+    out.field_uint("overnight_total", overnight_total)
+    know_write_named(mut out, "today", today)
+    know_write_named(mut out, "back", back)
+    know_write_named(mut out, "followups", followups)
+    know_write_named(mut out, "tasks", tasks)
+    know_write_named(mut out, "waiting", waiting)
+    out.field_uint("waiting_total", waiting_total)
+    out.end_obj()
+    out.end_obj()
+    out.end_obj()
+}
+
+/// `Command::Know`: `{"Know": {"Ask": {"question": …}}}` answers `{"Know": {"Asked": …}}`,
+/// `{"Know": {"Morning": {"since_ms": …, "accounts": [ids] or null}}}` answers
+/// `{"Know": {"Morning": …}}`. Both only read. Anything else of Know is Invalid here.
+pub fn know_route(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let asked: Variant = as_variant(args)?
+    if !(asked.value is .Object { .. }) { fail invalid() }
+    if asked.name == "Ask" { know_ask(mut db, asked.value, now_ms, mut out)? }
+    else if asked.name == "Morning" { know_morning(mut db, asked.value, now_ms, mut out)? }
+    else { fail invalid() }
+}

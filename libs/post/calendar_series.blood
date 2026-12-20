@@ -1,0 +1,599 @@
+/// Recurrence rules in plain English (`cal_words`) and exact occurrence expansion (`cal_Series`,
+/// `cal_series`, `cal_series_starts`) in the event's own time zone, jumping directly to the
+/// requested window without walking from the start of the series.
+namespace post
+
+/// Largest window `cal_series_starts` expands (72 days in milliseconds).
+priv const cz_MAX_WINDOW_MS: i64 = 6_220_800_000
+/// Largest period step accepted (`7 * 4_294_967_295` days).
+priv const cz_MAX_STEP: i64 = 30_064_771_065
+/// Day-shift ceiling covering all dates between year 1 and year 9999 without overflow.
+priv const cz_MAX_DAY_SHIFT: i64 = 4_000_000
+
+/// Result of parsing an optional single signed integer rule part (`BYMONTHDAY`, `BYMONTH`, `BYSETPOS`).
+@derive(Copy, Eq)
+priv enum cz_OptInt {
+    Absent
+    Val { n: i64 }
+    Bad
+}
+
+/// An expandable daily or weekly recurrence series in the invitation's own time zone.
+@derive(Eq, Clone)
+pub struct cal_Series {
+    wall: i64
+    zoned: bool
+    zones: cal_Zones
+    tz_prop: cal_Prop
+    step: i64
+    offsets: Vec<i64>
+    count: Option<i64>
+    until_ms: Option<i64>
+    excluded: Vec<i64>
+}
+
+/// English name of weekday `wd` (Monday 0 .. Sunday 6).
+priv fn cz_day_name(wd: i64) -> str {
+    match wd {
+        0 => "Monday",
+        1 => "Tuesday",
+        2 => "Wednesday",
+        3 => "Thursday",
+        4 => "Friday",
+        5 => "Saturday",
+        6 => "Sunday",
+        _ => "day",
+    }
+}
+
+/// English name of month `m` (1 .. 12).
+priv fn cz_month_name(m: i64) -> Option<str> {
+    match m {
+        1 => .Some("January"),
+        2 => .Some("February"),
+        3 => .Some("March"),
+        4 => .Some("April"),
+        5 => .Some("May"),
+        6 => .Some("June"),
+        7 => .Some("July"),
+        8 => .Some("August"),
+        9 => .Some("September"),
+        10 => .Some("October"),
+        11 => .Some("November"),
+        12 => .Some("December"),
+        _ => .None,
+    }
+}
+
+/// English ordinal word for `1..=5` or `-1` (`last`).
+priv fn cz_ordinal(n: i64) -> Option<str> {
+    match n {
+        1 => .Some("first"),
+        2 => .Some("second"),
+        3 => .Some("third"),
+        4 => .Some("fourth"),
+        5 => .Some("fifth"),
+        -1 => .Some("last"),
+        _ => .None,
+    }
+}
+
+/// Joins day names as `"Monday"`, `"Monday and Wednesday"`, or `"Monday, Wednesday and Friday"`.
+priv fn cz_join_and(names: Vec<str>) -> str {
+    let n: u64 = names.len()
+    if n == 0 { return "" }
+    if n == 1 { return names[0].clone() }
+    let head: Vec<str> = []
+    for i in 0..(n - 1) {
+        head.push(names[i].clone())
+    }
+    let prefix: str = std.text.join(head, ", ")
+    "$prefix and ${names[n - 1]}"
+}
+
+/// Parses a comma-separated list of plain weekdays (`MO,WE`), unique and sorted from Monday.
+priv fn cz_plain_days(raw: str) -> Option<Vec<i64>> {
+    let out: Vec<i64> = []
+    let items: Vec<str> = raw.split(",")
+    for i in 0..items.len() {
+        let .Some(bd) = cz_byday(items[i]) else { return .None }
+        match bd {
+            .Plain { wd } => {
+                if !out.contains(wd) { out.push(wd) }
+            },
+            .Nth { n: _, wd: _ } => return .None,
+        }
+    }
+    if out.len() == 0 { return .None }
+    out.sort()
+    .Some(out)
+}
+
+/// Whether sorted unique weekday list `days` is Monday through Friday (`0..=4`).
+priv fn cz_is_weekdays(days: Vec<i64>) -> bool {
+    if days.len() != 5 { return false }
+    days[0] == 0 && days[1] == 1 && days[2] == 2 && days[3] == 3 && days[4] == 4
+}
+
+/// Parses an optional rule part holding a single signed 32-bit integer.
+priv fn cz_single_int(opt: Option<str>) -> cz_OptInt {
+    match opt {
+        .None => .Absent,
+        .Some(v) => match cz_signed_int(v.trim()) {
+            .Some(n) => .Val { n },
+            .None => .Bad,
+        },
+    }
+}
+
+/// Formats `"Every <unit>"` or `"Every <interval> <unit>s"`.
+priv fn cz_every(interval: i64, unit: str) -> str {
+    if interval == 1 { "Every $unit" } else { "Every $interval ${unit}s" }
+}
+
+/// English base phrase for a `DAILY` rule.
+priv fn cz_words_daily(interval: i64, by_day: Option<str>) -> Option<str> {
+    match by_day {
+        .None => .Some(cz_every(interval, "day")),
+        .Some(d_text) => {
+            let .Some(days) = cz_plain_days(d_text) else { return .None }
+            if interval == 1 && cz_is_weekdays(days) { .Some("Every weekday") } else { .None }
+        },
+    }
+}
+
+/// English base phrase for a `WEEKLY` rule.
+priv fn cz_words_weekly(
+    interval: i64,
+    by_day: Option<str>,
+    start: Option<cal_Civil>,
+) -> Option<str> {
+    let days: Vec<i64> = match by_day {
+        .Some(d_text) => {
+            let .Some(ds) = cz_plain_days(d_text) else { return .None }
+            ds
+        },
+        .None => {
+            let .Some(st) = start else { return .None }
+            [cal_weekday_of(st)]
+        },
+    }
+    if interval == 1 && cz_is_weekdays(days) {
+        return .Some("Every weekday")
+    }
+    let names: Vec<str> = []
+    for wd in days {
+        names.push(cz_day_name(wd))
+    }
+    let prefix: str = cz_every(interval, "week")
+    let joined: str = cz_join_and(names)
+    .Some("$prefix on $joined")
+}
+
+/// English base phrase for a `MONTHLY` rule.
+priv fn cz_words_monthly(
+    interval: i64,
+    by_day: Option<str>,
+    monthday: cz_OptInt,
+    setpos: cz_OptInt,
+    start: Option<cal_Civil>,
+) -> Option<str> {
+    let prefix: str = cz_every(interval, "month")
+    match by_day {
+        .None => {
+            if setpos != cz_OptInt.Absent { return .None }
+            match monthday {
+                .Absent => {
+                    let .Some(st) = start else { return .None }
+                    .Some("$prefix on day ${st.d}")
+                },
+                .Val { n } => {
+                    if n >= 1 && n <= 31 { return .Some("$prefix on day $n") }
+                    if n == -1 { return .Some("$prefix on the last day") }
+                    .None
+                },
+                .Bad => .None,
+            }
+        },
+        .Some(d_text) => {
+            if monthday != cz_OptInt.Absent { return .None }
+            let .Some(bd) = cz_byday(d_text) else { return .None }
+            let ord_n: i64 = 0
+            let wd: i64 = 0
+            match bd {
+                .Nth { n, wd: w } => {
+                    if setpos != cz_OptInt.Absent { return .None }
+                    ord_n = n
+                    wd = w
+                },
+                .Plain { wd: w } => match setpos {
+                    .Val { n: p } => {
+                        ord_n = p
+                        wd = w
+                    },
+                    _ => return .None,
+                },
+            }
+            let .Some(ord_word) = cz_ordinal(ord_n) else { return .None }
+            let day_str: str = cz_day_name(wd)
+            .Some("$prefix on the $ord_word $day_str")
+        },
+    }
+}
+
+/// English base phrase for a `YEARLY` rule.
+priv fn cz_words_yearly(
+    interval: i64,
+    by_day: Option<str>,
+    month: cz_OptInt,
+    monthday: cz_OptInt,
+) -> Option<str> {
+    let prefix: str = cz_every(interval, "year")
+    match by_day {
+        .None => {
+            match month {
+                .Val { n: m } => {
+                    if m < 1 || m > 12 { return .None }
+                },
+                .Bad => return .None,
+                .Absent => (),
+            }
+            match monthday {
+                .Val { n: d } => {
+                    if d < 1 || d > 31 { return .None }
+                },
+                .Bad => return .None,
+                .Absent => (),
+            }
+            .Some(prefix)
+        },
+        .Some(d_text) => {
+            if monthday != cz_OptInt.Absent { return .None }
+            let .Some(bd) = cz_byday(d_text) else { return .None }
+            let ord_n: i64 = 0
+            let wd: i64 = 0
+            match bd {
+                .Nth { n, wd: w } => {
+                    ord_n = n
+                    wd = w
+                },
+                .Plain { wd: _ } => return .None,
+            }
+            let m_num: i64 = match month {
+                .Val { n: m } => m,
+                _ => return .None,
+            }
+            let .Some(ord_word) = cz_ordinal(ord_n) else { return .None }
+            let .Some(m_name) = cz_month_name(m_num) else { return .None }
+            let day_str: str = cz_day_name(wd)
+            .Some("$prefix on the $ord_word $day_str of $m_name")
+        },
+    }
+}
+
+/// Short English description of common `RRULE` values; `""` when the rule has no words.
+pub fn cal_words(rule: str, start: Option<cal_Civil>) -> str {
+    let freq: Option<str> = .None
+    let interval_raw: Option<str> = .None
+    let count_raw: Option<str> = .None
+    let until_raw: Option<str> = .None
+    let by_day: Option<str> = .None
+    let by_monthday: Option<str> = .None
+    let by_month: Option<str> = .None
+    let by_setpos: Option<str> = .None
+    let parts: Vec<str> = rule.split(";")
+    for i in 0..parts.len() {
+        let part: str = parts[i].clone()
+        if part.trim().len() == 0 { continue }
+        let eq: u64 = cal_find_any(part, 0, '=', '=', '=')
+        if eq >= part.len() { return "" }
+        let k_slice: str = part[0..eq].clone()
+        let key: str = cal_upper(k_slice.trim())
+        let v_slice: str = part[eq + 1..part.len()].clone()
+        let val: str = v_slice.trim()
+        match key {
+            "FREQ" => {
+                if freq is .Some(_) { return "" }
+                freq = .Some(val)
+            },
+            "INTERVAL" => {
+                if interval_raw is .Some(_) { return "" }
+                interval_raw = .Some(val)
+            },
+            "COUNT" => {
+                if count_raw is .Some(_) { return "" }
+                count_raw = .Some(val)
+            },
+            "UNTIL" => {
+                if until_raw is .Some(_) { return "" }
+                until_raw = .Some(val)
+            },
+            "BYDAY" => {
+                if by_day is .Some(_) { return "" }
+                by_day = .Some(val)
+            },
+            "BYMONTHDAY" => {
+                if by_monthday is .Some(_) { return "" }
+                by_monthday = .Some(val)
+            },
+            "BYMONTH" => {
+                if by_month is .Some(_) { return "" }
+                by_month = .Some(val)
+            },
+            "BYSETPOS" => {
+                if by_setpos is .Some(_) { return "" }
+                by_setpos = .Some(val)
+            },
+            "WKST" => (),
+            _ => return "",
+        }
+    }
+    let interval: i64 = match interval_raw {
+        .None => 1,
+        .Some(iv) => {
+            let .Some(n) = cal_digits(iv) else { return "" }
+            if n < 1 { return "" }
+            n
+        },
+    }
+    let .Some(freq_val) = freq else { return "" }
+    let freq_up: str = cal_upper(freq_val)
+    let monthday: cz_OptInt = cz_single_int(by_monthday)
+    let month: cz_OptInt = cz_single_int(by_month)
+    let setpos: cz_OptInt = cz_single_int(by_setpos)
+    if monthday == cz_OptInt.Bad || month == cz_OptInt.Bad || setpos == cz_OptInt.Bad { return "" }
+    let base_opt: Option<str> = match freq_up {
+        "DAILY" => {
+            if monthday != cz_OptInt.Absent || month != cz_OptInt.Absent || setpos != cz_OptInt.Absent {
+                .None
+            } else {
+                cz_words_daily(interval, by_day)
+            }
+        },
+        "WEEKLY" => {
+            if monthday != cz_OptInt.Absent || month != cz_OptInt.Absent || setpos != cz_OptInt.Absent {
+                .None
+            } else {
+                cz_words_weekly(interval, by_day, start)
+            }
+        },
+        "MONTHLY" => {
+            if month != cz_OptInt.Absent {
+                .None
+            } else {
+                cz_words_monthly(interval, by_day, monthday, setpos, start)
+            }
+        },
+        "YEARLY" => {
+            if setpos != cz_OptInt.Absent {
+                .None
+            } else {
+                cz_words_yearly(interval, by_day, month, monthday)
+            }
+        },
+        _ => .None,
+    }
+    let .Some(base) = base_opt else { return "" }
+    if count_raw is .Some(_) {
+        if until_raw is .Some(_) { return "" }
+    }
+    if count_raw is .Some(c_text) {
+        let .Some(n) = cal_digits(c_text) else { return "" }
+        if n == 0 { return "" }
+        let suffix: str = if n == 1 { ", once" } else { ", $n times" }
+        return "$base$suffix"
+    }
+    if until_raw is .Some(u_text) {
+        let .Some(st) = cal_parse_civil(cz_strip_z(u_text)) else { return "" }
+        let until_date: str = cal_wall(st.civil, true)
+        return "$base, until $until_date"
+    }
+    base
+}
+
+/// Rebuilds a `cal_Zones` holding only the `vtimezones` block for `tzid`, when one is kept.
+priv fn cz_series_zones(vtimezones: Vec<str>, tzid: str) -> cal_Zones {
+    let lim: u64 = std.num.min<u64>(vtimezones.len(), cal_MAX_ZONES)
+    let ci_match: Option<cal_RawZone> = .None
+    for i in 0..lim {
+        let .Some(rz) = cal_zone_of_block(vtimezones[i]) else { continue }
+        if rz.tzid == tzid {
+            return cal_zones_new([rz])
+        }
+        if ci_match is .None && std.text.eq_ignore_ascii_case(rz.tzid, tzid) {
+            ci_match = .Some(rz)
+        }
+    }
+    if ci_match is .Some(found) {
+        return cal_zones_new([found.clone()])
+    }
+    cal_zones_new([])
+}
+
+/// Builds an exact recurrence expander for `inv`, or `None` when the rule cannot be expanded verbatim.
+pub fn cal_series(inv: cal_Invitation) -> Option<cal_Series> {
+    let .Some(start) = inv.start else { return .None }
+    let .Some(rec) = inv.recurrence else { return .None }
+    if inv.recurrence_id is .Some(_) { return .None }
+    if rec.exceptions != rec.excluded_ms.len() || rec.words.len() == 0 { return .None }
+    if start.frame == cal_Frame.Unplaced { return .None }
+    let interval: i64 = 1
+    let count: Option<i64> = .None
+    let until_ms: Option<i64> = .None
+    let days: Option<Vec<i64>> = .None
+    let weekly: bool = false
+    let week_start: i64 = 0
+    let seen_freq: bool = false
+    let seen_interval: bool = false
+    let seen_byday: bool = false
+    let seen_wkst: bool = false
+    let seen_count: bool = false
+    let seen_until: bool = false
+    let parts: Vec<str> = rec.rule.split(";")
+    for i in 0..parts.len() {
+        let part: str = parts[i].clone()
+        if part.trim().len() == 0 { continue }
+        let eq: u64 = cal_find_any(part, 0, '=', '=', '=')
+        if eq >= part.len() { return .None }
+        let k_slice: str = part[0..eq].clone()
+        let key: str = cal_upper(k_slice.trim())
+        let v_slice: str = part[eq + 1..part.len()].clone()
+        let val: str = v_slice.trim()
+        match key {
+            "FREQ" => {
+                if seen_freq { return .None }
+                seen_freq = true
+                if std.text.eq_ignore_ascii_case(val, "WEEKLY") {
+                    weekly = true
+                } else if std.text.eq_ignore_ascii_case(val, "DAILY") {
+                    weekly = false
+                } else {
+                    return .None
+                }
+            },
+            "INTERVAL" => {
+                if seen_interval { return .None }
+                seen_interval = true
+                let .Some(n) = cal_digits(val) else { return .None }
+                if n <= 0 { return .None }
+                interval = n
+            },
+            "BYDAY" => {
+                if seen_byday { return .None }
+                seen_byday = true
+                let .Some(ds) = cz_plain_days(val) else { return .None }
+                days = .Some(ds)
+            },
+            "WKST" => {
+                if seen_wkst { return .None }
+                seen_wkst = true
+                let .Some(ws) = cz_weekday_code(val) else { return .None }
+                week_start = ws
+            },
+            "COUNT" => {
+                if seen_count { return .None }
+                seen_count = true
+                let .Some(c) = cal_digits(val) else { return .None }
+                if c <= 0 { return .None }
+                count = .Some(c)
+            },
+            "UNTIL" => {
+                if seen_until { return .None }
+                seen_until = true
+                let ends_z: bool = cz_ends_z(val)
+                let .Some(st) = cal_parse_civil(cz_strip_z(val)) else { return .None }
+                let start_is_date: bool = start.frame == cal_Frame.Date
+                let start_is_zoned: bool = start.frame == cal_Frame.Utc || start.frame == cal_Frame.Zone
+                if st.date != start_is_date || ends_z != start_is_zoned { return .None }
+                until_ms = .Some(cal_secs(st.civil) * 1000)
+            },
+            _ => return .None,
+        }
+    }
+    if !seen_freq || (seen_count && seen_until) { return .None }
+    let .Some(civil) = cal_parse_wall(start.wall) else { return .None }
+    let zoned: bool = start.frame == cal_Frame.Zone
+    let zones: cal_Zones = if zoned {
+        cz_series_zones(inv.vtimezones, start.zone)
+    } else {
+        cal_zones_new([])
+    }
+    let tz_prop: cal_Prop = cal_Prop {
+        name: "DTSTART",
+        params: if zoned { [cal_Param { name: "TZID", value: start.zone.clone() }] } else { [] },
+        value: "",
+    }
+    if zoned {
+        if start.zone.len() == 0 { return .None }
+        let .Some(placed) = cal_time_value(mut zones, tz_prop, cal_compact(civil, false)) else { return .None }
+        if placed.at.frame != cal_Frame.Zone || placed.at.utc_ms != start.utc_ms { return .None }
+    }
+    let step: i64 = interval
+    let offsets: Vec<i64> = [0]
+    if weekly || days is .Some(_) {
+        if !weekly && interval != 1 { return .None }
+        let start_wd: i64 = cal_weekday_of(civil)
+        let chosen_days: Vec<i64> = match days {
+            .Some(ds) => ds.clone(),
+            .None => [start_wd],
+        }
+        let span: i64 = 7 * interval
+        let built: Vec<i64> = []
+        let base_pos: i64 = (start_wd + 7 - week_start) % 7
+        for wd in chosen_days {
+            let distance: i64 = (wd + 7 - week_start) % 7 - base_pos
+            built.push(cal_mod(distance, span))
+        }
+        built.sort()
+        if built.len() == 0 || built[0] != 0 { return .None }
+        step = span
+        offsets = built
+    }
+    .Some(cal_Series {
+        wall: cal_secs(civil),
+        zoned,
+        zones,
+        tz_prop,
+        step,
+        offsets,
+        count,
+        until_ms,
+        excluded: rec.excluded_ms.clone(),
+    })
+}
+
+/// Occurrence starts of `s` in `[from_ms, to_ms)` (up to 72 days), excluding `EXDATE` matches, ascending.
+pub fn cal_series_starts(s: cal_Series, from_ms: i64, to_ms: i64) -> Vec<i64> {
+    let starts: Vec<i64> = []
+    let min_ms: i64 = cal_MIN_SECS * 1000
+    let max_ms: i64 = cal_MAX_SECS * 1000
+    if from_ms < min_ms || from_ms >= to_ms || to_ms > max_ms { return starts }
+    if to_ms - from_ms > cz_MAX_WINDOW_MS { return starts }
+    if s.step < 1 || s.step > cz_MAX_STEP { return starts }
+    let off_len: u64 = s.offsets.len()
+    if off_len == 0 || off_len > 7 { return starts }
+    if s.wall < cal_MIN_SECS || s.wall > cal_MAX_SECS { return starts }
+    let d_from: i64 = cal_div(cal_div(from_ms, 1000) - s.wall, 86400)
+    let d_to: i64 = cal_div(cal_div(to_ms, 1000) - s.wall, 86400)
+    let first: i64 = std.num.max<i64>(0, cal_div(d_from - 1, s.step))
+    let last: i64 = cal_div(d_to + 1, s.step)
+    if first > last { return starts }
+    let off_count: i64 = off_len.to_i64()
+    let zones: cal_Zones = s.zones.clone()
+    for period in first..(last + 1) {
+        for n in 0..off_len {
+            let offset: i64 = s.offsets[n]
+            if offset < 0 || offset >= s.step { continue }
+            let index: i64 = period * off_count + n.to_i64()
+            if s.count is .Some(cap) {
+                if index >= cap {
+                    starts.sort()
+                    return starts
+                }
+            }
+            let day: i64 = period * s.step + offset
+            if day < 0 - cz_MAX_DAY_SHIFT || day > cz_MAX_DAY_SHIFT { continue }
+            let wall_secs: i64 = s.wall + day * 86400
+            if wall_secs < cal_MIN_SECS || wall_secs > cal_MAX_SECS { continue }
+            let ms: i64 = if s.zoned {
+                let .Some(c) = cal_civil_of_secs(wall_secs) else { continue }
+                let .Some(timed) = cal_time_value(mut zones, s.tz_prop, cal_compact(c, false)) else { continue }
+                if timed.at.frame != cal_Frame.Zone { continue }
+                timed.at.utc_ms
+            } else {
+                wall_secs * 1000
+            }
+            if s.until_ms is .Some(end_ms) {
+                if ms > end_ms {
+                    starts.sort()
+                    return starts
+                }
+            }
+            if ms >= from_ms && ms < to_ms && !s.excluded.contains(ms) {
+                starts.push(ms)
+            }
+        }
+    }
+    starts.sort()
+    starts
+}

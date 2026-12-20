@@ -1,0 +1,193 @@
+/// Send and mark done (the Rust app's ⇧⌘↩): a reply is sent as Send sends it, and once the
+/// service has queued it the reply's own conversation is marked done. What it is called, when
+/// it is offered and every word it says are reply_done_words.blood's.
+///
+/// The ask rides on the one send it was pressed for (`Draft.done_after_send`): only `rd_begin`
+/// sets it, and only where the Done is the reply's to ask; a plain Send, a Send its own check
+/// stops, a refused save or send, Escape and the service's `Submission` clear it. So a Done is
+/// asked only from the answer to this client's own SendDraft, and only when that answer is a
+/// reply of the person's own writing in the ordinary hold. A refused, stale, unreadable or
+/// lost answer, Send later, the outbox's own sends, an invitation's answer, an unsubscribe
+/// request and a delivery test never mark anything done.
+///
+/// The conversation is the one the service's `Submission` names (its account and its
+/// `conversation`), and only when the draft frozen with the reply and the draft as the
+/// composer had it name the same one: never the cursor's row, nor what the reader shows. It
+/// leaves its own account's inbox by SubmitMail's Archive in the unified scope, whatever list
+/// is on screen, and only where the account lets its mail be changed (a provider account's
+/// mailbox changes are their own opt-in, apart from sending).
+///
+/// The Done is an action of its own in `Shell.undo`, one ticket after the send's hold, with
+/// the exact way back for its row. A refusal puts the row back and leaves the reply queued,
+/// its own Undo in reach. Z, or the notice's Undo, takes the Done back (UndoMail) and, while
+/// the reply is still held, the reply with it (UndoSend); once the reply has gone, only the
+/// Done comes back. The hold's own Undo (UndoSend alone, the outbox's Edit and Cancel) never
+/// touches a Done.
+namespace crypt
+
+/// Shift-Command-Return in a reply, or the command menu's row. Send's own question is asked
+/// first: a press it refuses (an address to fix, files still being added, a draft already on
+/// its way) says Send's own words and leaves a send already under way exactly as it was. Then
+/// the Done must be this reply's to ask: where it is not, nothing is sent, and the foot says
+/// how to send the reply as it is.
+pub fn rd_begin(mut s: Shell) {
+    if !rd_reply(s) { return }
+    if !red_sendable(mut s) { return }
+    if !rd_askable(s) {
+        let words = rd_cant_words(s, s.draft.account)
+        s.draft.fault = move words
+        return
+    }
+    s.draft.done_after_send = true
+    red_send(mut s)
+}
+
+/// The service queued the send Send and mark done was asked of (wire.blood `wire_submission`,
+/// which has said the hold's own notice and armed its Undo). The Done is asked only when the
+/// service's own record of this very submission ties it to one conversation; anything less
+/// leaves the reply queued as Send queues it.
+pub fn rd_queued(mut s: Shell, data: std.json.Value) {
+    let op = wire_signed(data, "id")
+    let key = Key { account: word(data, "account"), id: word(data, "conversation") }
+    let frozen = field(data, "draft")
+    let mode = word(frozen, "mode")
+    // The send whose hold was just armed, in the ordinary hold, and the person's own writing:
+    // a list request and a delivery test are the service's.
+    if op <= 0 || s.net.held_send != op || s.net.leaving == op || word(data, "state") != "held" { return }
+    if wire_flag(data, "unsubscribe") || word(data, "check_to") != "" { return }
+    // A reply (Reply or Reply all), frozen from the very draft that was sent.
+    if mode != "Reply" && mode != "ReplyAll" { return }
+    if s.net.held_draft == "" || word(frozen, "id") != s.net.held_draft { return }
+    // One conversation, named alike by the submission, by the draft frozen with it and by the
+    // draft as the composer had it, in that draft's own account.
+    if key.none() || key.id != word(frozen, "thread") || key.id != s.draft.thread { return }
+    if key.account == "" || key.account != word(frozen, "account") || key.account != s.draft.account { return }
+    // Mailbox changes are the account's own opt-in, apart from sending.
+    if !rd_may_done(s, key.account) { return }
+
+    let due = wire_num(data, "due_ms")
+    let hold: u64 = if due > s.clock.now_ms { due - s.clock.now_ms } else { 0 }
+    let ticket = s.next_ticket
+    s.next_ticket += 1
+    let read_on = deed_leaves(s, .Archive) && s.row_of(key) is .Some(_) && s.reader.open && s.reader.key.same(key)
+    // The row leaves only an inbox's list, with its exact way back (triage_rows.blood).
+    let one: Vec<Key> = [key.clone()]
+    let batch = batch_apply(mut s, .Archive, one)
+    if batch.removed.len() > 0 { picks_prune(mut s) }
+    if s.undo.len() >= 50 { let _ = s.undo.remove(0) ?? UndoItem {} }
+    s.undo.push(UndoItem { ticket, sent: op, batch: .Some(move batch) })
+    request(mut s, .ReplyDone { key: key.clone(), ticket, sent: op })
+
+    // One notice says both for as long as the hold's own, and its Undo (and Z) takes both back.
+    let words = rd_both_words(s, key.account)
+    s.say(words, .Quiet, "Undo", .Undo, std.num.min<u64>(15000, std.num.max<u64>(3000, hold)))
+    // The conversation being read leaves with its row: reading goes on, as after Done.
+    if read_on {
+        if s.cursor_row() is .Some(_) { red_open(mut s) } else { red_leave(mut s) }
+    }
+}
+
+/// The Done's command: this conversation out of its own account's inbox, whatever list is on
+/// screen.
+pub fn rd_command(s: Shell, key: Key) -> str {
+    "{\"SubmitMail\":{\"key\":${wire_key_json(key)},\"scope\":\"@inboxes\",\"revision\":${s.net.revision},\"action\":${wire_verb(.Archive)}}}"
+}
+
+/// The Done's answer (wire.blood `wire_answer`). False for any other shape, which wire.blood
+/// then treats as a refusal (`rd_failed`).
+pub fn rd_answer(mut s: Shell, key: Key, ticket: u64, sent: i64, tag: str, data: std.json.Value) -> bool {
+    if tag == "Action" && data is .Number { value } {
+        let op = std.num.parse_i64(value.text) ?? 0
+        if op == 0 { return false }
+        // Z took this Done back before the service answered: UndoMail goes now, and the list
+        // is read again after it, so the conversation is back in whatever inbox is on screen.
+        let undone = wire_ticket(s, ticket) is .Some(i) && s.undo[i].wanted
+        wire_action(mut s, ticket, op)
+        if undone { list_refresh(mut s) }
+        return true
+    }
+    if tag != "NoChange" { return false }
+
+    // Out of its inbox already: nothing changed, so nothing will be said of it and nothing of
+    // it is left to take back. A list that still showed it there is read again.
+    let _ = wire_echoed(mut s, key)
+    let ours = notice_of(s, ticket)
+    let took = wire_ticket(s, ticket) is .Some(i) && s.undo[i].took()
+    if took {
+        wire_rollback(mut s, Key {}, Verb.Archive, ticket)
+        list_refresh(mut s)
+    } else { wire_action(mut s, ticket, 0) }
+    if ours { rd_restate(mut s, sent, key.account) }
+    true
+}
+
+/// There was nothing to mark done: the notice that said both is the hold's own again, for the
+/// time it has left and with the send's Undo; it goes when the reply is no longer the held
+/// one. A newer notice with an Undo of its own is left as it is.
+fn rd_restate(mut s: Shell, sent: i64, account: str) {
+    if s.notice.text != rd_both_words(s, account) { return }
+    if sent == 0 || s.net.held_send != sent { s.notice.on = false; return }
+    let words = rd_hold_words(s, account)
+    s.notice.text = move words
+    s.notice.does = NoticeDo.UndoSend
+}
+
+/// The Done was refused, or its answer could not be read (wire.blood `wire_failed`): what it
+/// showed is put back, and the reply stays queued. `away`: the service stopped before it
+/// answered, so whether the Done was made is not known: nothing is said of it here (wire.blood
+/// says the service stopped), and everything on screen is read again when it is back.
+pub fn rd_failed(mut s: Shell, key: Key, ticket: u64, sent: i64, away: bool) {
+    let _ = wire_echoed(mut s, key)
+    // Z took this Done back before the service answered (and asked for the reply back with
+    // it): what it showed is back already, and "Undone" stands.
+    let undone = wire_ticket(s, ticket) is .Some(i) && s.undo[i].wanted
+    wire_rollback(mut s, Key {}, Verb.Archive, ticket)
+    if away { return }
+    // A row that left a list no longer on screen, or that a page read meanwhile left out,
+    // comes back with the list's own reading.
+    list_refresh(mut s)
+    if undone { return }
+    if sent == 0 || s.net.held_send != sent {
+        s.say(RD_NOT_DONE, .Warn, "", .Nothing, 6000)
+        return
+    }
+    // The reply is queued all the same: its Undo stays in reach, as after a plain Send. Over a
+    // message being written it is left out, since its answer would open in that place
+    // (outgoing.blood `og_held`).
+    let words = rd_kept_words(s, key.account)
+    if og_composer_free(s) { s.say(words, .Warn, "Undo", .UndoSend, 8000) }
+    else { s.say(words, .Warn, "Outbox", .Outbox, 8000) }
+}
+
+/// Z, or the notice's Undo, took back a Done asked with a reply's send (reduce.blood
+/// `red_undo`, which has put its row back and, once the Done was answered, asked UndoMail).
+/// `sent` is that send; `answered` whether the service had answered the Done.
+pub fn rd_undone(mut s: Shell, sent: i64, answered: bool) {
+    // The Done was asked for its conversation wherever the list was: the list on screen is
+    // read again after UndoMail, so the conversation is back in whatever inbox is shown by
+    // now. (Not answered yet, `rd_answer` reads it when it is.)
+    if answered { list_refresh(mut s) }
+    // The reply goes back with its Done only while it is still the held one and the outbox
+    // still has it in its hold. One that has gone, or was released, stays as it is: only the
+    // Done comes back.
+    if s.net.held_send != sent { return }
+    if s.out.at(sent) is .Some(i) && s.out.items[i].state == OutState.Held { red_undo_send(mut s) }
+}
+
+/// A Done still waiting to be asked of the service is already shown: a page read before it
+/// ran must not bring its row back into an inbox's list (wire.blood `wire_owed`). One that Z
+/// has taken back already keeps its row: it is undone as soon as it answers.
+pub fn rd_owed(s: Shell, mut page: Vec<Row>) {
+    if page.len() == 0 || !deed_leaves(s, .Archive) { return }
+    for q in s.net.queue {
+        if q.kind is .ReplyDone { key, ticket, .. } {
+            if wire_ticket(s, ticket) is .Some(u) && s.undo[u].wanted { continue }
+            let i: u64 = 0
+            while i < page.len() {
+                if page[i].kind == RowKind.Thread && page[i].key.same(key) {
+                    let _ = page.remove(i) ?? Row {}
+                } else { i += 1 }
+            }
+        }
+    }
+}

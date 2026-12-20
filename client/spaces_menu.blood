@@ -1,0 +1,196 @@
+/// The command menu as a space's editor, and the folders' "New space…" (docs/style.md, Command
+/// menu; spaces.blood): what `pal_commands`, `palette_refresh`, `pal_rows` and `pane_folders`
+/// hand over for named groups of inboxes. The field holds the space's name and never narrows
+/// the rows: each inbox the directory lists can be ticked in or out, then the row that keeps
+/// the space while its name and membership stand, and Remove for one the settings already keep.
+/// Removing asks first, with Keep space on the first row so Return alone never removes one.
+namespace crypt
+
+/// The most of a space's name a row shows, in bytes.
+const SPM_NAME_MAX: u64 = 56
+
+/// A space's name as a row shows it: whole, or its start and "…" where it would not fit a line.
+fn spm_short(name: str) -> str {
+    if name.len() <= SPM_NAME_MAX { return name.clone() }
+    let start = first_words(name, SPM_NAME_MAX)
+    "${start}…"
+}
+
+/// An account's name for its inbox row: its name, else its address, else its id.
+fn spm_account_title(a: Account) -> str {
+    if a.name.len() > 0 { return a.name.clone() }
+    if a.address.len() > 0 { return a.address.clone() }
+    a.id.clone()
+}
+
+// The commands.
+
+/// The lane's rows among the command menu's own (`pal_commands`): "New space…" when two inboxes
+/// at least can be grouped, and each kept space's "Edit space: …" once words are typed, never
+/// over a message being written.
+pub fn spaces_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.draft.open { return }
+    if spaces_offered(s) {
+        pal_offer(mut table, mut hits, query, "New space…", "", "", "group inboxes accounts together",
+            Act.Space { act: SpaceAct.New })
+    }
+    if query.len() == 0 { return }
+    for space in s.prefs.spaces {
+        let title = if space.name.len() <= SPM_NAME_MAX { "Edit space: ${space.name}…" }
+            else { "Edit space: ${first_words(space.name, SPM_NAME_MAX)}…" }
+        pal_offer(mut table, mut hits, query, title, "", "",
+            "rename remove delete change inboxes ${space.name}",
+            Act.Space { act: SpaceAct.Edit { name: space.name.clone() } })
+    }
+}
+
+/// What the menu's field says while nothing is typed (`pal_head`).
+pub fn spaces_hint() -> str {
+    "Space name"
+}
+
+/// What the sheet is called for a screen reader (`draw_palette`).
+pub fn spaces_title(s: Shell) -> str {
+    if s.space_desk.removing { return "Remove this space?" }
+    if s.space_desk.original != "" { "Edit space" } else { "New space" }
+}
+
+// The rows.
+
+/// Rebuilds `s.palette.items` for `PaletteMode.Space` (`palette_refresh`): the only writer of
+/// the rows there. What is typed is the space's name and never filters the rows; the cursor
+/// stays where the caller put it and is clamped onto a row.
+pub fn spaces_refresh(mut s: Shell) {
+    let rows: Vec<PaletteItem> = []
+    if s.space_desk.removing {
+        let shown = spm_short(s.space_desk.original)
+        rows.push(PaletteItem { title: "Keep space", act: Act.Space { act: SpaceAct.Cancel } })
+        rows.push(PaletteItem { title: "Remove space “${shown}”", act: Act.Space { act: SpaceAct.Confirm } })
+    } else {
+        for a in s.dir.accounts {
+            if !spaces_inbox(s, a.id) { continue }
+            let title = spm_account_title(a)
+            let detail = if a.address.len() > 0 && !a.address.eq_ignore_ascii_case(title) { a.address.clone() } else { "" }
+            rows.push(PaletteItem {
+                title, detail
+                act: Act.Space { act: SpaceAct.Toggle { account: a.id.clone() } }
+            })
+        }
+        if spaces_problem(s) == "" {
+            let keep = if s.space_desk.original != "" { "Save changes" } else { "Create space" }
+            rows.push(PaletteItem {
+                title: keep, keys: "⌘ ↩"
+                act: Act.Space { act: SpaceAct.Save }
+            })
+        }
+        if s.space_desk.original != "" {
+            rows.push(PaletteItem {
+                title: "Remove space…"
+                act: Act.Space { act: SpaceAct.Remove }
+            })
+        }
+    }
+    s.palette.items = move rows
+    pal_clamp(mut s.palette)
+}
+
+// The drawing.
+
+/// What the quiet heading over the space editor's rows says.
+fn spm_heading_words(s: Shell) -> str {
+    if s.space_desk.removing { return "Remove this space? Its mail stays in its inboxes." }
+    let problem = spaces_problem(s)
+    if problem != "" { return problem }
+    "Inboxes"
+}
+
+/// The quiet group heading over the space editor's rows, spoken once and taking one row slot.
+fn spm_heading(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+    let text = spm_heading_words(s)
+    let box = v.col("heading", .Fill, .Fixed(HEADING_H - ROW_INSET), 0.0)
+    v.pad(insets(ROW_INSET + PAL_WORDS_X, 16.0, ROW_INSET + 12.0, 0.0))
+    v.describe(0, text)
+    let words = v.col("words", .Fill, .Fill, 0.0)
+    v.decorative()
+    line(mut v, "title", text, .Fill, 16.0, font(PT_DAY, ui.FACE_SEMIBOLD), k.faint)
+    v.end(move words)
+    v.end(move box)
+}
+
+/// The rows' block of the sheet in `PaletteMode.Space` (`pal_rows`): the quiet heading line,
+/// then the menu's own column of rows with the window that follows the cursor, or one quiet
+/// line when there are no inboxes to group.
+pub fn spaces_rows(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) {
+    spm_heading(s, k, mut v)
+    let fit: u64 = if room > 1 { room - 1 } else { 1 }
+    let n = s.palette.items.len()
+    let list = v.col("rows", .Fill, .Hug, 0.0)
+    v.pad(insets(ROW_INSET, ROW_INSET, ROW_INSET, 6.0))
+    if n == 0 {
+        let cell = v.col("none", .Fill, .Fixed(PALETTE_ROW_H), 0.0)
+        v.pad(insets(PAL_WORDS_X, 13.5, PAL_WORDS_X, 0.0))
+        line(mut v, "why", "No inboxes to group yet.", .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.muted)
+        v.end(move cell)
+    } else {
+        let cursor = std.num.min<u64>(s.palette.cursor, n - 1)
+        let first = std.num.min<u64>(s.palette.first, cursor)
+        if cursor >= first + fit { first = cursor + 1 - fit }
+        let end = std.num.min<u64>(n, first + fit)
+        for i in first..end { spm_draw_row(s, k, s.palette.items[i], i, i == cursor, mut v) }
+    }
+    v.end(move list)
+}
+
+/// Draws one row of the space editor: an inbox toggle row with its switch state and check mark,
+/// or a command row as `pal_row` draws it.
+fn spm_draw_row(s: Shell, k: Look, item: PaletteItem, index: u64, under: bool, mut v: ui.slab.View<Act>) {
+    if item.act is .Space { act: .Toggle { account } } {
+        spm_row(s, k, item, account, index, under, mut v)
+    } else {
+        pal_row(s, k, item, index, under, mut v)
+    }
+}
+
+/// An account's inbox row in the space editor: `pal_row`'s layout with switch semantics and a
+/// check mark at its end while ticked. The mark keeps the box the reader's marks have in a
+/// line of words (reader.blood `rd_folded`): it stands on the words' baseline and never
+/// moves it, so a row's words stay where they are as it is ticked.
+fn spm_row(s: Shell, k: Look, item: PaletteItem, account: str, index: u64, under: bool, mut v: ui.slab.View<Act>) {
+    let ticked = spaces_ticked(s, account)
+    let said = if item.detail.len() > 0 { "${item.title}, ${item.detail}" } else { item.title.clone() }
+    let cell = v.col_ix(index, .Fill, .Fixed(PALETTE_ROW_H), 0.0)
+    let box = v.stack("row", .Fill, .Fill)
+    let _ = hit(mut v, "pick", said, if under { k.sheet_lift } else { ui.Color.clear() }, k.sheet_lift, s.hover,
+        R_SHEET_ROW, Act.PalettePick { index })
+    v.describe_switch(ticked)
+    let words = v.aligned("words", .Fill, .Fill, 10.0, .Baseline)
+    v.decorative()
+    v.pad(insets(PAL_WORDS_X, 13.5, 12.0, 0.0))
+    line(mut v, "title", item.title, .Hug, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR),
+        if under || ticked { k.text } else { k.muted })
+    line(mut v, "detail", item.detail, .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.faint)
+    if ticked { symbol(mut v, "tick", "checkmark", 12.0, 11.0, k.muted) }
+    v.end(move words)
+    v.end(move box)
+    v.end(move cell)
+}
+
+// The folders.
+
+/// "New space…" as one quiet row under All inboxes and the spaces in the folders sheet
+/// (`pane_folders`), offered while `spaces_offered` holds.
+pub fn spaces_folders_row(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
+    let cell = v.col("new_space", .Fill, .Fixed(32.0), 0.0)
+    let box = v.stack("row", .Fill, .Fill)
+    let id = pane_hit(mut v, "open", "New space", ui.Color.clear(), k.sheet_lift, s.hover,
+        R_SHEET_ROW, Act.Space { act: SpaceAct.New })
+    let c = v.aligned("c", .Fill, .Fill, 8.0, .Center)
+    v.decorative()
+    v.pad(insets(12.0, 0.0, 12.0, 0.0))
+    let tone = if id == s.hover { k.text } else { k.muted }
+    symbol(mut v, "glyph", "plus", 16.0, 13.0, tone)
+    line(mut v, "words", "New space…", .Fill, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR), tone)
+    v.end(move c)
+    v.end(move box)
+    v.end(move cell)
+}

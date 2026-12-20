@@ -1,0 +1,624 @@
+/// What message search, search selection, the inbox's saved splits and stack previews share: a
+/// saved split as a command carries it, one compiled search over messages `m`, the conversations
+/// it matches (in SearchMail's order or the inbox's own), and the inbox's tabs. Every search here
+/// is built by SearchMail's own parser and SQL builder and every count by View's own section
+/// rules, so these commands list what those two already do. Nothing here writes.
+namespace post
+
+/// The conversations one selection, one tab or one tab-scoped search holds at most. More than
+/// this is never passed off as all of them: the command refuses, or says `more`.
+pub const ADV_KEYS_MAX: u64 = 100000
+/// Where a counted total stops, as SearchMail's does ("more than 1,000").
+pub const ADV_TALLY_MAX: u64 = 1000
+/// The saved splits one command may carry.
+pub const ADV_SAVED_MAX: u64 = 256
+/// A search text's longest, in bytes (SearchMail's).
+pub const ADV_TEXT_MAX: u64 = 1024
+
+/// Whether the index can be asked for `text` at all. It reads its query as a C string, so a
+/// NUL byte would end the query inside a quoted word, and the command would fail in the
+/// database instead of being refused.
+pub fn adv_searchable(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) == 0 { return false }
+    }
+    true
+}
+
+/// A split of the person's own, the wire's `SavedSplit`: its name on the tab and the search it saves.
+pub struct adv_Saved {
+    id: str
+    name: str
+    query: str
+}
+
+/// The required member `name` as a list of `SavedSplit`s. Invalid when it is not a list, holds
+/// more than ADV_SAVED_MAX, or an item lacks a string `id`, `name` or `query`.
+pub fn adv_saved_list(args: std.json.Value, name: str) -> Vec<adv_Saved> fails { Fault } {
+    let m: std.json.Value = field(args, name)
+    if !(m is .List { .. }) { fail invalid() }
+    if list_len(m) > ADV_SAVED_MAX { fail invalid() }
+    let out: Vec<adv_Saved> = []
+    for i in 0..list_len(m) {
+        let item: std.json.Value = list_at(m, i)
+        out.push(adv_Saved { id: want_text(item, "id")?, name: want_text(item, "name")?, query: want_text(item, "query")? })
+    }
+    out
+}
+
+/// Which way a message search runs through time: newest first unless the query says `sort:oldest`.
+@derive(Copy, Eq)
+pub enum adv_Order {
+    Newest
+    Oldest
+}
+
+/// A filter of the query language that the store's own search words do not have. Each narrows
+/// the messages a search matches; `adv_search` turns it into SQL.
+pub enum adv_Extra {
+    /// `from:me`: the person's own mail.
+    FromMe
+    /// `to:me`: one of the person's addresses is on the To line.
+    ToMe
+    /// `cc:me`: one of the person's addresses is on the Cc line.
+    CcMe
+    /// `filename:VALUE`: a file whose name holds `needle` (compared in lower case).
+    Filename { needle: str }
+    /// `is:sales`: the conversation is filed under Sales and is in neither Trash nor Spam.
+    Sales
+    /// Dated at or after `ms` (UTC ms): `newer_than:` in a unit the store's words lack.
+    After { ms: i64 }
+    /// Dated before `ms` (UTC ms): `older_than:` in a unit the store's words lack.
+    Before { ms: i64 }
+}
+
+/// A query read in the whole language (`advt_lower`): what is left for the store's own parser,
+/// and what was taken out of it first.
+pub struct adv_Lowered {
+    /// The query in the store's own search words, once per way its ORs can go: a message
+    /// matches when it matches any one of them. Never empty; one text when there is no OR.
+    /// The texts differ only in their words, phrases, from:, to: and subject: parts.
+    variants: Vec<str>
+    extras: Vec<adv_Extra>
+    order: adv_Order
+    /// `sort:` was written: the query fixes its own order.
+    ordered: bool
+    /// The query can match nothing (a `sort:` or `category:` value that is not one, or a
+    /// category, mark, task or file text this store keeps none of): it must not fall back to
+    /// matching everything.
+    never: bool
+    /// Operators taken out and refused, with the wire's reason ("unknownSort",
+    /// "unknownCategory", "unknownIs", "orNeedsText", "badAge").
+    rejected: Vec<q_Rejected>
+}
+
+/// One compiled search: where it looks and which messages `m` it asks for. Read it with
+/// "SELECT … FROM ${s.from_sql} WHERE ${s.where_sql}" and `s.params` bound first; add your own
+/// values with `adv_bind` and your own conditions with `adv_narrow`.
+pub struct adv_Search {
+    /// Where it looks. A message qualifies by its own placement there (`shown`), as in SearchMail.
+    ss: q_SearchScope
+    /// The qualifying messages: `messages m`, joined to the index when the query has words.
+    from_sql: str
+    /// Conditions on `m`: the scope's (unless everywhere), then the query's.
+    where_sql: str
+    /// What `from_sql` and `where_sql` name as ?1, ?2, …; ?1 is the scope's when it is not everywhere.
+    params: Vec<sqlite.Value>
+    order: adv_Order
+    ordered: bool
+    /// The query orders itself (`sort:`) or asks for what this store keeps none of
+    /// (`category:`, a pin, a task): messages a provider found by its own search are not
+    /// merged into it.
+    local_only: bool
+    /// Tokens the search could not use and why. A command that must not act on a search other
+    /// than the one asked for (a selection, a page inside a tab) refuses when this is not empty.
+    rejected: Vec<q_Rejected>
+}
+
+priv fn adv_copy_rejected(list: Vec<q_Rejected>) -> Vec<q_Rejected> {
+    let out: Vec<q_Rejected> = []
+    for r in list { out.push(q_Rejected { token: r.token.clone(), reason: r.reason.clone() }) }
+    out
+}
+
+priv fn adv_copy_scope(s: Scope) -> Scope {
+    Scope { id: s.id.clone(), role: s.role.clone(), account: s.account.clone(), name: s.name.clone() }
+}
+
+/// Every message of every mailbox, Trash and Spam included (the search scope "@everywhere").
+pub fn adv_anywhere() -> q_SearchScope {
+    q_SearchScope { everywhere: true, scope: Scope { id: "@everywhere", role: "all", account: "", name: "Everywhere" } }
+}
+
+/// The list `scope` as a search scope: a message qualifies by its own placement in it.
+/// Whatever the list itself leaves out (its pinned group apart, an inbox's mail before its
+/// cutoff) is searched all the same.
+pub fn adv_in_scope(scope: Scope) -> q_SearchScope {
+    q_SearchScope { everywhere: false, scope: adv_copy_scope(scope) }
+}
+
+/// The condition on message `m` that it is placed in the search's scope, exactly as a compiled
+/// search writes it (it reads ?1, the scope's parameter); "1 = 1" for everywhere.
+pub fn adv_scope_sql(ss: q_SearchScope) -> str {
+    if ss.everywhere { return "1 = 1" }
+    let sp: str = ss.scope.on("p.mailbox")
+    "EXISTS (SELECT 1 FROM shown p WHERE p.rid = m.rid AND ${sp})"
+}
+
+/// Adds a bound value to the search and answers its number N: write it `?N` in a condition.
+pub fn adv_bind(mut s: adv_Search, move value: sqlite.Value) -> u64 {
+    s.params.push(value)
+    s.params.len()
+}
+
+/// Adds one more condition on message `m`: constant SQL, or SQL naming a value `adv_bind` numbered.
+pub fn adv_narrow(mut s: adv_Search, cond: str) {
+    let both: str = "${s.where_sql} AND ${cond}"
+    s.where_sql = both
+}
+
+priv fn adv_built(move ss: q_SearchScope, parsed: q_ParsedSearch, order: adv_Order, ordered: bool, local_only: bool) -> adv_Search {
+    let (from_sql, where_sql, params) = q_build_search_sql(ss, parsed)
+    adv_Search { ss, from_sql, where_sql, params, order, ordered, local_only: local_only || parsed.marks.len() > 0, rejected: adv_copy_rejected(parsed.rejected) }
+}
+
+/// SearchMail's own search of `text` in `scope`, step for step: the same parser, the same SQL.
+/// What a command that continues a SearchMail search (SearchSelection) must run.
+pub fn adv_mail_search(mut db: sqlite.Db, scope: str, text: str, now_ms: u64) -> adv_Search needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let ss: q_SearchScope = q_resolve_search_scope(mut db, scope)?
+    let parsed: q_ParsedSearch = q_parse_search(mut db, text, now_ms)?
+    adv_built(move ss, parsed, .Newest, false, false)
+}
+
+/// The person's own addresses (each account's, lower case), in sidebar order: what `me` names.
+pub fn adv_own_addresses(mut db: sqlite.Db) -> Vec<str> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let out: Vec<str> = []
+    let st = db.prepare("SELECT address FROM accounts WHERE address != '' ORDER BY ordinal, id")?
+    defer { let _ = try st.close() }
+    while st.step()? {
+        let address: str = st.text(0)?
+        if !out.contains(address) { out.push(address) }
+    }
+    out
+}
+
+/// Whether one of the person's own addresses stands on a To or Cc line (`column`): the line's
+/// addresses stand alone once its brackets, commas, semicolons and quotes are spaces.
+priv fn adv_me_sql(column: str) -> str {
+    "EXISTS (SELECT 1 FROM accounts o WHERE o.address != '' AND instr(' ' || replace(replace(replace(replace(replace(lower(${column}), '<', ' '), '>', ' '), ',', ' '), ';', ' '), '\"', ' ') || ' ', ' ' || o.address || ' ') > 0)"
+}
+
+priv fn adv_extra(mut s: adv_Search, e: adv_Extra) {
+    match e {
+        .FromMe => adv_narrow(mut s, "m.from_me = 1"),
+        .ToMe => adv_narrow(mut s, adv_me_sql("m.recipients")),
+        .CcMe => adv_narrow(mut s, adv_me_sql("m.cc")),
+        .Filename { needle } => {
+            let at: u64 = adv_bind(mut s, .Text(lower(needle)))
+            adv_narrow(mut s, "EXISTS (SELECT 1 FROM attachments f WHERE f.rid = m.rid AND instr(lower(f.name), ?${at}) > 0)")
+        },
+        .Sales => adv_narrow(mut s, "EXISTS (SELECT 1 FROM slots ks JOIN threads kt ON kt.account = ks.account AND kt.id = ks.thread WHERE ks.mailbox = m.account || ':all' AND ks.account = m.account AND ks.thread = m.thread AND kt.category = 'Sales')"),
+        .After { ms } => {
+            let at: u64 = adv_bind(mut s, .Int(ms))
+            adv_narrow(mut s, "m.date >= ?${at}")
+        },
+        .Before { ms } => {
+            let at: u64 = adv_bind(mut s, .Int(ms))
+            adv_narrow(mut s, "m.date < ?${at}")
+        },
+    }
+}
+
+/// The search `text` asks for in `ss`, read in the whole query language: `advt_lower` takes out
+/// what the store's own words lack (OR, sort:, me, filename:, …), SearchMail's parser reads the
+/// rest, and the two are put together. A text with none of that compiles exactly as
+/// `adv_mail_search` does. `text` is at most ADV_TEXT_MAX bytes (the caller checks).
+pub fn adv_search(mut db: sqlite.Db, move ss: q_SearchScope, text: str, now_ms: u64) -> adv_Search needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let own: Vec<str> = adv_own_addresses(mut db)?
+    let low: adv_Lowered = advt_lower(text, now_ms, own)
+    let first: str = if low.variants.len() > 0 { low.variants[0].clone() } else { "" }
+    let parsed: q_ParsedSearch = q_parse_search(mut db, first, now_ms)?
+    if low.variants.len() > 1 {
+        // The ways differ only in what the index is asked, so they share every other filter:
+        // one MATCH that takes any of them. A way that asks the index nothing (its alternative
+        // was an empty phrase) is nothing typed: it is left out, never read as "everything".
+        let ways: Vec<str> = []
+        if parsed.match_expr.len() > 0 { ways.push("(${parsed.match_expr})") }
+        for i in 1..low.variants.len() {
+            let other: q_ParsedSearch = q_parse_search(mut db, low.variants[i], now_ms)?
+            if other.match_expr.len() > 0 { ways.push("(${other.match_expr})") }
+        }
+        parsed.match_expr = std.text.join(ways, " OR ")
+    }
+    let s: adv_Search = adv_built(move ss, parsed, low.order, low.ordered, low.ordered || low.never)
+    for r in low.rejected { s.rejected.push(q_Rejected { token: r.token.clone(), reason: r.reason.clone() }) }
+    for e in low.extras { adv_extra(mut s, e) }
+    if low.never { adv_narrow(mut s, "0") }
+    s
+}
+
+/// Conversations a search matches. `rid` is the message that stands for each one.
+pub struct adv_Keys {
+    rows: Vec<q_HitRow>
+    /// The search matches others after these.
+    more: bool
+}
+
+/// The conversations the search matches in SearchMail's own order (the newest matching message
+/// of each, newest first, then account, then conversation), from `offset`, at most `cap`.
+/// `rid` is that newest matching message.
+pub fn adv_keys(mut db: sqlite.Db, s: adv_Search, offset: u64, cap: u64) -> adv_Keys needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let rows: Vec<q_HitRow> = q_query_hits(mut db, s.from_sql, s.where_sql, s.params, offset, cap + 1)?
+    let more: bool = rows.len() > cap
+    if more { rows.truncate(cap) }
+    adv_Keys { rows, more }
+}
+
+/// The conversations an inbox search matches in the inbox's own order, as View lists them (the
+/// date of the conversation there, newest first; oldest first when the search says
+/// `sort:oldest`; then account, then conversation), from `offset`, at most `cap`. The search's
+/// scope must be an inbox (`adv_inbox`). `rid` is one matching message.
+pub fn adv_inbox_keys(mut db: sqlite.Db, s: adv_Search, offset: u64, cap: u64) -> adv_Keys needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let lim_at: u64 = s.params.len() + 1
+    let off_at: u64 = s.params.len() + 2
+    let way: str = if s.order == adv_Order.Oldest { "ASC" } else { "DESC" }
+    let sql: str = "SELECT h.account, h.thread, h.rid FROM (SELECT m.account AS account, m.thread AS thread, max(m.rid) AS rid FROM ${s.from_sql} WHERE ${s.where_sql} GROUP BY m.account, m.thread) h JOIN slots s ON s.mailbox = h.account || ':inbox' AND s.account = h.account AND s.thread = h.thread ORDER BY s.date ${way}, h.account ASC, h.thread ASC LIMIT ?${lim_at} OFFSET ?${off_at}"
+    let st = db.prepare(sql)?
+    defer { let _ = try st.close() }
+    bind(mut st, s.params)?
+    st.bind_u64(lim_at.to_u32(), cap + 1)?
+    st.bind_u64(off_at.to_u32(), offset)?
+    let rows: Vec<q_HitRow> = []
+    let more: bool = false
+    while st.step()? {
+        if rows.len() == cap {
+            more = true
+            break
+        }
+        rows.push(q_HitRow { account: st.text(0)?, thread: st.text(1)?, rid: st.int(2)? })
+    }
+    adv_Keys { rows, more }
+}
+
+/// How many conversations a search matches, counted no further than its cap.
+@derive(Copy)
+pub struct adv_Tally {
+    total: u64
+    /// More than `total` match.
+    more: bool
+}
+
+/// How many conversations the search matches, counted to `cap` (SearchMail counts to
+/// ADV_TALLY_MAX the same way).
+pub fn adv_tally(mut db: sqlite.Db, s: adv_Search, cap: u64) -> adv_Tally needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let stop: u64 = cap + 1
+    let sql: str = "SELECT count(*) FROM (SELECT 1 FROM ${s.from_sql} WHERE ${s.where_sql} GROUP BY m.account, m.thread LIMIT ${stop})"
+    let counted: u64 = get_int(mut db, sql, s.params)?.to_u64()
+    if counted > cap { adv_Tally { total: cap, more: true } } else { adv_Tally { total: counted, more: false } }
+}
+
+/// The inbox a split command names, as its list shows it at `now_ms` (`list_scope`):
+/// "@inboxes", a space of inboxes or one account's inbox. Any other list is Invalid.
+pub fn adv_inbox(mut db: sqlite.Db, mailbox: str, now_ms: u64) -> Scope needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let scope: Scope = list_scope(mut db, mailbox, now_ms)?
+    if scope.role != "inbox" { fail invalid() }
+    scope
+}
+
+/// The sections of `preset` over `scope` with their counts, exactly as View answers them in
+/// `sections` (Sent and Drafts never count as unread).
+pub fn adv_sections(mut db: sqlite.Db, scope: Scope, preset: q_Preset) -> Vec<q_Section> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let quiet: bool = scope.role == "sent" || scope.role == "drafts"
+    let sections: Vec<q_Section> = q_init_sections(preset)
+    let pred: str = scope.on("s.mailbox")
+    let sql: str = "SELECT t.category, CASE WHEN s.unread > 0 THEN 1 ELSE 0 END AS u, count(*) FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread WHERE ${pred} GROUP BY t.category, u"
+    let st = db.prepare(sql)?
+    defer { let _ = try st.close() }
+    q_bind_scope(mut st, scope)?
+    while st.step()? {
+        let category: str = st.text(0)?
+        let unread: bool = st.int(1)? != 0 && !quiet
+        let n: i64 = st.int(2)?
+        if q_section_index(preset, category, unread) is .Some(at) {
+            let prior: q_Count = sections[at].count
+            sections[at].count = q_Count { total: prior.total + n, unread: if unread { prior.unread + n } else { prior.unread } }
+        }
+    }
+    sections
+}
+
+/// One of an inbox's tabs as a command names it.
+@derive(Copy)
+pub enum adv_Tab {
+    /// A saved split: its place in the command's `saved` list.
+    Saved { at: u64 }
+    /// One of the inbox's own ("important", "feed", "other"): the rule View lists it by.
+    Builtin { filter: q_Filter }
+}
+
+/// The tab `split` names: a saved split first (by id), else one of the inbox's own. None when
+/// it names neither.
+pub fn adv_find_tab(saved: Vec<adv_Saved>, split: str) -> Option<adv_Tab> {
+    for i in 0..saved.len() {
+        if saved[i].id == split { return .Some(.Saved { at: i }) }
+    }
+    let own: Vec<q_Section> = q_init_sections(.Splits)
+    for sec in own {
+        if sec.id == split { return .Some(.Builtin { filter: sec.filter }) }
+    }
+    .None
+}
+
+/// Which of the inbox's own tabs holds a conversation of `category` that is (`unread`) or is
+/// not unread there: "important", "feed" or "other", by View's own rule.
+pub fn adv_tab_of(category: str, unread: bool) -> str {
+    let own: Vec<q_Section> = q_init_sections(.Splits)
+    match q_section_index(.Splits, category, unread) {
+        .Some(at) => own[at].id.clone(),
+        .None => "other",
+    }
+}
+
+/// Narrows an inbox search to the conversations the inbox's list shows now (`list_scope`): a
+/// tab holds no more than its inbox does. The whole conversation is asked, not the matching
+/// message: an old message of a conversation with newer mail still finds it. Adds nothing
+/// for an inbox with no cutoff.
+pub fn adv_listed(mut s: adv_Search, inbox: Scope) {
+    let recent: str = inbox.recent()
+    if recent.len() == 0 { return }
+    adv_narrow(mut s, "EXISTS (SELECT 1 FROM slots s WHERE s.mailbox = m.account || ':inbox' AND s.account = m.account AND s.thread = m.thread${recent})")
+}
+
+/// The search a saved split keeps, over its inbox: its query as the search field would send it
+/// (`advt_engine_text`), or with `unread` the search that tallies its unread mail
+/// (`advt_unread_text`). None when the tab holds nothing: there is nothing to search for (the
+/// text is empty, longer than ADV_TEXT_MAX or not searchable, or `unread` is asked of a split
+/// that keeps read mail), or the query has an operator the store cannot use. A tab has no way
+/// to say which operator it left out, so it never shows the mail that operator was meant to
+/// narrow.
+pub fn adv_tab_search(mut db: sqlite.Db, inbox: Scope, tab: adv_Saved, unread: bool, now_ms: u64) -> Option<adv_Search> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let text: str = advt_engine_text(tab.query)
+    if !advt_readable(text) || !adv_searchable(text) { return .None }
+    if unread {
+        let .Some(tally) = advt_unread_text(tab.query, text) else { return .None }
+        text = tally
+    }
+    let s: adv_Search = adv_search(mut db, adv_in_scope(inbox), text, now_ms)?
+    if s.rejected.len() > 0 { return .None }
+    adv_listed(mut s, inbox)
+    .Some(s)
+}
+
+/// Every conversation of a saved split (or with `unread` its unread ones) in the inbox's own
+/// order, up to ADV_KEYS_MAX; `more` when it holds more than that.
+pub fn adv_tab_keys(mut db: sqlite.Db, inbox: Scope, tab: adv_Saved, unread: bool, now_ms: u64) -> adv_Keys needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let .Some(s) = adv_tab_search(mut db, inbox, tab, unread, now_ms)? else {
+        return adv_Keys { rows: [], more: false }
+    }
+    adv_inbox_keys(mut db, s, 0, ADV_KEYS_MAX)?
+}
+
+/// How many conversations a saved split holds (or with `unread` how many unread ones), counted
+/// to ADV_TALLY_MAX: SearchMail's own total for the same search in that inbox.
+pub fn adv_tab_tally(mut db: sqlite.Db, inbox: Scope, tab: adv_Saved, unread: bool, now_ms: u64) -> adv_Tally needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let .Some(s) = adv_tab_search(mut db, inbox, tab, unread, now_ms)? else {
+        return adv_Tally { total: 0, more: false }
+    }
+    adv_tally(mut db, s, ADV_TALLY_MAX)?
+}
+
+/// Keys as the JSON text `adv_pairs_in` reads: `[["account","id"],…]`.
+pub fn adv_pairs_json(keys: Vec<Key>) -> str {
+    let list: Out = Out.new()
+    list.list()
+    for k in keys {
+        list.list()
+        list.text(k.account)
+        list.text(k.id)
+        list.end_list()
+    }
+    list.end_list()
+    list.finish()
+}
+
+/// The condition that the two columns `left` ("m.account, m.thread": a conversation;
+/// "m.account, m.id": a message) are one of the pairs bound as parameter `at` (the text
+/// `adv_pairs_json` makes). SQLite reads the list once, however many rows are tested.
+pub fn adv_pairs_in(left: str, at: u64) -> str {
+    "(${left}) IN (SELECT json_extract(k.value, '$[0]'), json_extract(k.value, '$[1]') FROM json_each(?${at}) k)"
+}
+
+/// The condition on message `m` that it belongs to a conversation of one inbox tab and is in
+/// neither Trash nor Spam. A tab holds whole conversations, so a message of one counts wherever
+/// else it is filed. The values the condition names are bound into `s` (compile `s` with
+/// `adv_anywhere()`: the tab is the scope); the caller adds the condition where it needs it
+/// (`adv_narrow`). Refused (Limit, "splitTooLarge") for a saved split of more than ADV_KEYS_MAX
+/// conversations.
+pub fn adv_tab_sql(mut db: sqlite.Db, mut s: adv_Search, inbox: Scope, tab: adv_Tab, saved: Vec<adv_Saved>, now_ms: u64) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let live: str = "EXISTS (SELECT 1 FROM placements lp JOIN mailboxes lb ON lb.id = lp.mailbox WHERE lp.rid = m.rid AND lb.role = 'all')"
+    let one: str = ""
+    if inbox.spaced() {
+        let at: u64 = adv_bind(mut s, .Text(space_members_json(inbox.id)))
+        one = " AND m.account IN (SELECT value FROM json_each(?${at}))"
+    } else if !inbox.unified() {
+        let at: u64 = adv_bind(mut s, .Text(inbox.account.clone()))
+        one = " AND m.account = ?${at}"
+    }
+    match tab {
+        .Builtin { filter } => {
+            let rule: str = q_filter_sql(filter)
+            let recent: str = inbox.recent()
+            "${live}${one} AND EXISTS (SELECT 1 FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread WHERE s.mailbox = m.account || ':inbox' AND s.account = m.account AND s.thread = m.thread${rule}${recent})"
+        },
+        .Saved { at } => {
+            let keys: adv_Keys = adv_tab_keys(mut db, inbox, saved[at], false, now_ms)?
+            if keys.more { fail over_limit("splitTooLarge") }
+            let pairs: Vec<Key> = []
+            for k in keys.rows { pairs.push(Key { account: k.account.clone(), id: k.thread.clone() }) }
+            let members: str = adv_pairs_in("m.account, m.thread", adv_bind(mut s, .Text(adv_pairs_json(pairs))))
+            "${live}${one} AND ${members}"
+        },
+    }
+}
+
+/// A stable number for a page cursor's epoch: the same parts give the same number in every
+/// process (the first 60 bits of their SHA-256). Each part is counted first, so no two lists
+/// of parts read as the same text.
+pub fn adv_digest(parts: Vec<str>) -> u64 {
+    let text: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    for p in parts {
+        text.push_u64(p.len())
+        text.push_byte(':')
+        text.push_str(p)
+    }
+    let hex: str = sha256_hex(text)
+    let n: u64 = 0
+    for i in 0..15u64 {
+        let b: u8 = hex.byte(i)
+        let digit: u64 = if b >= 'a' { (b - 'a').to_u64() + 10 } else { (b - '0').to_u64() }
+        n = n * 16 + digit
+    }
+    n
+}
+
+/// A `Person` as the reader writes one: the name (the address when there is none) and the
+/// address or null.
+pub fn adv_person(mut out: Out, name: str, address: str) {
+    out.obj()
+    if name.len() > 0 { out.field_text("name", name) } else { out.field_text("name", address) }
+    if address.len() > 0 { out.field_text("address", address) } else { out.field_null("address") }
+    out.end_obj()
+}
+
+/// The people of a To or Cc line as a list of `Person`.
+pub fn adv_people(mut out: Out, line: str) {
+    out.list()
+    for p in people_of(line) { adv_person(mut out, p.name, p.address) }
+    out.end_list()
+}
+
+/// The mailbox of `account` a search's own scope reads rows from; "" when it has none there
+/// (everywhere, or another account's mailbox).
+priv fn adv_scope_box(ss: q_SearchScope, account: str) -> str {
+    if ss.everywhere { return "" }
+    if !ss.scope.covers(account) { return "" }
+    if ss.scope.unified() { return mailbox_id(account, ss.scope.role) }
+    if ss.scope.account == account { ss.scope.id.clone() } else { "" }
+}
+
+/// Writes `[Key, unread, starred]` for each conversation: the two flags its SearchMail row
+/// shows, read from the same place that row is (the scope's own mailbox, else All mail, else
+/// Trash, else Spam; Sent and Drafts never read as unread). A conversation with no row any
+/// more is Stale.
+priv fn adv_selection_rows(mut db: sqlite.Db, s: adv_Search, rows: Vec<q_HitRow>, filing: bool, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let quiet: bool = s.ss.scope.role == "sent" || s.ss.scope.role == "drafts"
+    let labels = db.prepare("SELECT s.mailbox FROM slots s JOIN mailboxes b ON b.id=s.mailbox
+        WHERE s.account=?1 AND s.thread=?2 AND b.role='custom'")?
+    defer { let _ = try labels.close() }
+    let st = db.prepare("SELECT s.unread, s.starred, s.mailbox = ?3 FROM slots s JOIN mailboxes b ON b.id = s.mailbox WHERE s.account = ?1 AND s.thread = ?2 AND (s.mailbox = ?3 OR b.role IN ('all', 'trash', 'junk')) ORDER BY CASE WHEN s.mailbox = ?3 THEN 0 WHEN b.role = 'all' THEN 1 WHEN b.role = 'trash' THEN 2 ELSE 3 END LIMIT 1")?
+    defer { let _ = try st.close() }
+    for h in rows {
+        st.reset()?
+        st.bind_text(1, h.account)?
+        st.bind_text(2, h.thread)?
+        st.bind_text(3, adv_scope_box(s.ss, h.account))?
+        if !st.step()? { fail stale() }
+        let unread: bool = st.int(0)? > 0 && !(quiet && st.int(2)? != 0)
+        let starred: bool = st.int(1)? > 0
+        out.list()
+        out.key_value(h.account, h.thread)
+        out.bool(unread)
+        out.bool(starred)
+        if filing {
+            out.bool(org_is_pinned(mut db, h.account, h.thread)?)
+            labels.reset()?
+            labels.bind_text(1, h.account)?
+            labels.bind_text(2, h.thread)?
+            out.list()
+            while labels.step()? { out.text(labels.text(0)?) }
+            out.end_list()
+        }
+        out.end_list()
+    }
+}
+
+/// `Command::SearchSelection`: every conversation of a SearchMail search with the unread and
+/// starred flags its row shows, in the search's own order: what Select All acts on. `after` is
+/// a cursor that search answered (`SearchPage.next`); `text` and `scope` are the search's own.
+/// The search is run again as SearchMail runs it, whole. Stale when mail changed since the
+/// cursor's page; Invalid when the cursor is not one of this search's, the search has rejected
+/// operators, or it matches more than ADV_KEYS_MAX conversations: a part of a selection is
+/// never answered as all of it.
+pub fn adv_search_selection(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !(args is .Object { .. }) { fail invalid() }
+    let text: str = want_text(args, "text")?
+    if text.len() > ADV_TEXT_MAX || !adv_searchable(text) { fail invalid() }
+    let scope: str = want_text(args, "scope")?
+    let after: str = want_text(args, "after")?
+    let cursor = q_parse_search_cursor(.Some(after), revision(mut db)?, now_ms, text, scope)?
+    if cursor.changed { fail stale() }
+    let s = adv_mail_search(mut db, scope, text, cursor.clock)?
+    if s.rejected.len() > 0 { fail invalid() }
+    let found: adv_Keys = adv_keys(mut db, s, 0, ADV_KEYS_MAX)?
+    if found.more { fail invalid() }
+    if cursor.offset >= found.rows.len() { fail stale() }
+    out.obj()
+    out.key("SearchSelection")
+    out.list()
+    adv_selection_rows(mut db, s, found.rows, flag(args, "filing")?, mut out)?
+    out.end_list()
+    out.end_obj()
+}
+
+/// `Command::StackPreview`: the newest conversations of one stack of a list (at most 12) as
+/// View rows, and how many the stack holds: View's own count for that section. `view` is the
+/// ViewQuery of the list the stack is shown in. An inbox's stack is counted and shown as its
+/// list shows it (`list_scope`). Stale when `view.at_revision` is not the mail revision;
+/// Invalid when `stack` is not a stack of the view's preset.
+pub fn adv_stack_preview(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !(args is .Object { .. }) { fail invalid() }
+    let view: std.json.Value = field(args, "view")
+    if !(view is .Object { .. }) { fail invalid() }
+    let stack: str = want_text(args, "stack")?
+    let take: u64 = std.num.min<u64>(want_uint(args, "limit")?, 12)
+    let preset: q_Preset = q_parse_preset(want_text(view, "preset")?)?
+    let route: std.json.Value = field(view, "route")
+    if !(route is .Object { .. }) { fail invalid() }
+    let scope: Scope = list_scope(mut db, q_parse_route_scope(field(route, "scope"))?, now_ms)?
+    let _ = opt_text(route, "stack")?
+    let _ = flag(route, "all")?
+    let _ = opt_text(route, "tab")?
+    let _ = flag(route, "more")?
+    let _ = flag(view, "unread_only")?
+    let _ = flag(view, "passive")?
+    let _ = want_uint(view, "epoch")?
+    let _ = opt_text(view, "after")?
+    let _ = want_uint(view, "limit")?
+    if q_opt_uint(view, "at_revision")? is .Some(at_rev) {
+        if at_rev != revision(mut db)? { fail stale() }
+    }
+    let total: i64 = 0
+    let rule: Option<q_Filter> = .None
+    for sec in adv_sections(mut db, scope, preset)? {
+        if sec.is_stack && sec.id == stack {
+            total = sec.count.total
+            rule = .Some(sec.filter)
+        }
+    }
+    let .Some(filter) = rule else { fail invalid() }
+    let keys: Vec<q_SlotKey> = []
+    q_fetch_slot_keys(mut db, scope, filter, 0, take, mut keys)?
+    out.obj()
+    out.key("StackMembers")
+    out.obj()
+    out.field_int("total", total)
+    out.key("members")
+    out.list()
+    for k in keys {
+        let .Some(row) = q_load_summary(mut db, k.mailbox, scope.role, k.account, k.thread)? else { fail stale() }
+        q_write_summary_data(row, mut out)
+    }
+    out.end_list()
+    out.end_obj()
+    out.end_obj()
+}

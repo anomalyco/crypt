@@ -1,0 +1,369 @@
+/// Find in the conversation being read, as the Rust app has it (⌘F with a conversation open,
+/// "Find in conversation" in the command menu; parts/thread.rs `find_bar`): a bar over the
+/// messages with what is typed, how many places it stands in and which one the reader is on,
+/// and the keys that step through them. Return steps on, Shift-Return back, Escape puts the
+/// bar away and the mailbox has the keys again.
+///
+/// The words are looked for here, in what the reader holds: every rendered message's document,
+/// where each place is a step with its words marked (the current one stronger), and the plain
+/// text of a folded message never unfolded, which is one step that unfolds it. The service is
+/// asked too (`FindInConversation`, reader_find_wire.blood), for the messages whose text is
+/// not here and for the ones this page does not hold: its answer only adds to what is found
+/// here. Nothing is fetched, nothing is marked read and the mailbox's own search is not
+/// touched: a step unfolds a message as a press on it would (`red_fold` keeps the frame's
+/// room), and marks are laid only while the frame has room for them (reader_find_lay.blood).
+///
+/// What is derived (`hits`, `marked`) is made again by `rf_sync`, which `prepare` calls
+/// before every frame, whenever what it is made from changed. The bar, its keys and the way
+/// the current match is brought into sight are in reader_find_view.blood.
+namespace crypt
+
+/// Steps kept at most: past them the count ends in "+".
+const RF_HITS_MAX: u64 = 2000
+
+/// One place the words stand, a step of the find: a stretch of a message's document
+/// (`start..end` of its `doc.text`), or (`whole`) a message that has them where they can't be
+/// marked yet: folded and never rendered, or its text not here.
+@derive(Copy)
+pub struct RfHit {
+    /// The message's place in `Reader.messages`.
+    message: u64 = 0
+    start: u32 = 0
+    end: u32 = 0
+    whole: bool = false
+}
+
+/// An unfolded message's document with the find's marks laid in it (reader_find_marks.blood
+/// `rf_marked`): what the reader declares in the document's place while the find is up.
+pub struct RfMarked {
+    /// The message it stands for: its place, its id and the `doc_rev` it was made from.
+    message: u64 = 0
+    id: str = ""
+    doc_rev: u64 = 0
+    doc: paper.Document = paper.Document.new()
+    /// How many marks it holds, and the nodes it declares over the message's own.
+    marks: u64 = 0
+    extra: u64 = 0
+    /// What its marks are, for the frame's memo of the message. Never 0.
+    stamp: u64 = 0
+}
+
+/// The find of the conversation being read. It is the `Reader`'s, so it goes with the
+/// conversation: leaving one, or opening the next, starts with no find.
+pub struct ReaderFind {
+    open: bool = false
+    /// What is typed, and the words looked for (reader_find_text.blood `rf_needle`).
+    query: ui.TextField = ui.TextField {}
+    needle: str = ""
+    /// Every place the needle stands, in reading order; `more` when there are more than these.
+    hits: Vec<RfHit> = []
+    more: bool = false
+    /// The current hit, and whether it was brought into sight since it became the current one.
+    at: u64 = 0
+    seen: bool = false
+    /// `rf_sync` goes to the current hit: its message unfolded, the reader brought to it.
+    go: bool = false
+    /// The current hit's message and where it starts, so it stays the current one when the
+    /// hits are made again (a message unfolded, an answer, the conversation read again).
+    anchor: str = ""
+    anchor_start: u32 = 0
+    /// Asks made, and the ask the last answer taken was for: an answer is owed while they
+    /// differ. `asked` and `asked_want` are the needle and the ask of the request on its way.
+    want: u64 = 0
+    got: u64 = 0
+    asked: str = ""
+    asked_want: u64 = 0
+    /// The messages the service found the needle in, by id.
+    found: Map<str, bool> = Map.new()
+    /// Of those, how many this page doesn't hold; and the messages here with no text to look in.
+    outside: u64 = 0
+    blind: u64 = 0
+    /// Why the service didn't answer, in words for the person; "" when it did.
+    fault: str = ""
+    /// What the hits and the marks were made from (`rf_hits_stamp`, `rf_lay_stamp`), and
+    /// the page's messages as the service was last asked about them.
+    hits_stamp: u64 = 0
+    lay_stamp: u64 = 0
+    ids: u64 = 0
+    /// The unfolded messages' marked documents, and the nodes they add together.
+    marked: Vec<RfMarked> = []
+    extra: u64 = 0
+    /// `prepare` brings the current hit into sight once the frame holds it (`rf_reveal`).
+    reveal: bool = false
+}
+
+// What the person does.
+
+/// ⌘F with a conversation open, or the command menu's "Find in conversation": the bar comes
+/// up with the keys in its field. Pressed again it takes the keys back with what was typed
+/// selected, so typing starts a new find.
+pub fn rf_open(mut s: Shell) {
+    if !s.reader.open || s.draft.open { return }
+    s.reader.find.open = true
+    s.reader.find.query.select_all()
+    s.focus_next = fid_reader_find(s)
+    // A find the service didn't answer is asked again.
+    if s.reader.find.fault != "" { rf_ask(mut s, false) }
+}
+
+/// What is typed changed. New words start the find over from the conversation's first match:
+/// the service is asked, and `rf_sync` goes to the first place found here.
+pub fn rf_edit(mut s: Shell, change: ui.FieldChange) {
+    if !s.reader.find.open { return }
+    let _ = s.reader.find.query.apply_change(change)
+    let needle = rf_needle(s.reader.find.query.value)
+    if needle == s.reader.find.needle { return }
+    s.reader.find.needle = move needle
+    s.reader.find.at = 0
+    s.reader.find.anchor = ""
+    s.reader.find.anchor_start = 0
+    s.reader.find.seen = false
+    s.reader.find.go = true
+    rf_ask(mut s, true)
+}
+
+/// Return and Shift-Return, the bar's two keys, ⌘G and ⇧⌘G: the next match or the one before,
+/// round the ends. The first step after typing goes to the match the count names when that
+/// one was never brought into sight. The keys stay in the field (or go back to it), so a
+/// letter typed after a press on one of the bar's keys is typing and never a command.
+pub fn rf_step(mut s: Shell, forward: bool) {
+    if !s.reader.open || !s.reader.find.open { return }
+    s.focus_next = fid_reader_find(s)
+    if s.reader.find.fault != "" { rf_ask(mut s, false) }
+    let n = s.reader.find.hits.len()
+    if n == 0 { return }
+    let at = if s.reader.find.at < n { s.reader.find.at } else { n - 1 }
+    if s.reader.find.seen {
+        at = if forward { (at + 1) % n } else if at == 0 { n - 1 } else { at - 1 }
+    } else if !forward {
+        at = n - 1
+    }
+    s.reader.find.at = at
+    // The anchor moves with the step: hits made again before `rf_sync` goes there keep it.
+    let hit = s.reader.find.hits[at]
+    if hit.message < s.reader.messages.len() {
+        s.reader.find.anchor = s.reader.messages[hit.message].id.clone()
+        s.reader.find.anchor_start = hit.start
+    }
+    s.reader.find.go = true
+}
+
+/// Escape, or the bar's last key: the bar goes with its marks, and the mailbox has the keys.
+pub fn rf_close(mut s: Shell) {
+    if !s.reader.find.open { return }
+    s.reader.find = ReaderFind {}
+    red_blur(mut s)
+}
+
+// What is derived.
+
+/// Brings the find in step with the model: the hits when the words, the messages or the
+/// service's answer changed; the current hit gone to when a step or new words asked for it;
+/// the marks when the hits, the current one, the appearance or the frame's room changed.
+/// `prepare` calls it before every frame. True when anything was made again.
+pub fn rf_sync(mut s: Shell) -> bool {
+    if !s.reader.open || !s.reader.find.open { return false }
+    let changed = rf_refresh(mut s)
+    if s.reader.find.go {
+        s.reader.find.go = false
+        // Going there may unfold a message or show more of one: its places are read again.
+        if rf_go(mut s) { let _ = rf_refresh(mut s) }
+        changed = true
+    }
+    let stamp = rf_lay_stamp(s)
+    if stamp != s.reader.find.lay_stamp {
+        s.reader.find.lay_stamp = stamp
+        rf_lay(mut s)
+        changed = true
+    }
+    changed
+}
+
+/// Collects the hits again when what they are made from changed. True when it did.
+fn rf_refresh(mut s: Shell) -> bool {
+    let stamp = rf_hits_stamp(s)
+    if stamp == s.reader.find.hits_stamp { return false }
+    s.reader.find.hits_stamp = stamp
+    rf_collect(mut s)
+    true
+}
+
+/// Everything the hits are made from: the words, the service's answer, and of each message
+/// its id, what its document shows and whether its text is here.
+fn rf_hits_stamp(s: Shell) -> u64 {
+    let h = std.hash.mix64(s.reader.find.needle.hash() ^ s.reader.find.got)
+    h = std.hash.mix64(h ^ s.reader.messages.len())
+    for msg in s.reader.messages {
+        let kind: u64 = if msg.doc_ready { 1 } else if msg.state == TextState.NoText { 2 } else { 3 }
+        h = std.hash.mix64(h ^ msg.id.hash())
+        h = std.hash.mix64(h ^ msg.doc_rev)
+        h = std.hash.mix64(h ^ msg.text.len())
+        h = std.hash.mix64(h ^ kind)
+    }
+    h
+}
+
+/// Where the needle stands in a rendered message: the places in its document's text that its
+/// blocks draw as words, shown, still waiting under "Show more" or put away as quoted
+/// history. A quote's "> " and a list's marker are text no run draws, so nothing is found
+/// in them.
+fn rf_places(msg: Message, needle: str, limit: u64) -> Vec<RfSpan> {
+    let spans = rf_spans(msg.doc.text, needle, limit)
+    if spans.len() == 0 { return spans }
+    let drawn = rf_stretches(msg.doc, msg.doc.blocks, false)
+    let waiting = rf_stretches(msg.doc, msg.rest, false)
+    for w in waiting { drawn.push(w) }
+    // A reply's quoted history is looked in while it is put away (quote.blood): a place
+    // there is a step that shows it.
+    let folded = rf_stretches(msg.doc, msg.quote.blocks, false)
+    for w in folded { drawn.push(w) }
+    drawn.sort()
+    rf_within(spans, drawn)
+}
+
+/// The hits, oldest message first. A rendered message gives every place in its document; one
+/// never rendered gives one step when its plain text has the words or the service found them
+/// in it; one with no text here counts as not looked in and steps only by the service's word.
+/// Then the current hit is found again by its anchor, and a page whose messages changed is
+/// asked about again.
+fn rf_collect(mut s: Shell) {
+    let hits: Vec<RfHit> = []
+    let more = false
+    let blind: u64 = 0
+    let inside: u64 = 0
+    let ids = std.hash.mix64(s.reader.messages.len())
+    ids = std.hash.mix64(ids ^ s.reader.total)
+    for i in 0..s.reader.messages.len() {
+        ids = std.hash.mix64(ids ^ s.reader.messages[i].id.hash())
+        if s.reader.find.needle == "" { continue }
+        let known = s.reader.find.found.contains(s.reader.messages[i].id)
+        if known { inside += 1 }
+        if s.reader.messages[i].doc_ready {
+            if hits.len() >= RF_HITS_MAX {
+                more = true
+                continue
+            }
+            let spans = rf_places(s.reader.messages[i], s.reader.find.needle, RF_HITS_MAX - hits.len() + 1)
+            for sp in spans {
+                if hits.len() >= RF_HITS_MAX {
+                    more = true
+                    break
+                }
+                hits.push(RfHit { message: i, start: sp.start, end: sp.end })
+            }
+        } else {
+            let local = s.reader.messages[i].text.len() > 0
+            if !local && s.reader.messages[i].state != TextState.NoText { blind += 1 }
+            if known || (local && rf_has(s.reader.messages[i].text, s.reader.find.needle)) {
+                if hits.len() >= RF_HITS_MAX { more = true } else { hits.push(RfHit { message: i, whole: true }) }
+            }
+        }
+    }
+    let found = s.reader.find.found.len()
+    let outside: u64 = if found > inside { found - inside } else { 0 }
+
+    // The current hit where it was: the same place, else its message's first match, else the
+    // first one after that message (which then waits for a step to be shown).
+    let n = hits.len()
+    let at = s.reader.find.at
+    if n == 0 {
+        at = 0
+    } else {
+        let home = s.reader.messages.len()
+        if s.reader.find.anchor != "" {
+            for i in 0..s.reader.messages.len() {
+                if s.reader.messages[i].id == s.reader.find.anchor {
+                    home = i
+                    break
+                }
+            }
+        }
+        if home < s.reader.messages.len() {
+            let exact = n
+            let first = n
+            let after = n
+            for j in 0..n {
+                if hits[j].message == home {
+                    if first == n { first = j }
+                    if exact == n && hits[j].start == s.reader.find.anchor_start { exact = j }
+                } else if hits[j].message > home && after == n {
+                    after = j
+                }
+            }
+            if exact < n {
+                at = exact
+            } else if first < n {
+                at = first
+            } else {
+                at = if after < n { after } else { n - 1 }
+                s.reader.find.seen = false
+            }
+        } else if at >= n {
+            at = n - 1
+        }
+    }
+    s.reader.find.hits = move hits
+    s.reader.find.more = more
+    s.reader.find.blind = blind
+    s.reader.find.outside = outside
+    s.reader.find.at = at
+    if ids != s.reader.find.ids {
+        let first = s.reader.find.ids == 0
+        s.reader.find.ids = ids
+        if !first && s.reader.find.needle != "" { rf_ask(mut s, false) }
+    }
+}
+
+/// Whether the hit's words are in a block the message shows, not one waiting under "Show more".
+fn rf_shown(msg: Message, hit: RfHit) -> bool {
+    for b in msg.doc.blocks {
+        if b.start > hit.start { return false }
+        if hit.end <= b.end { return true }
+    }
+    false
+}
+
+/// Goes to the current hit: it becomes the anchor, its message is unfolded as a press on it
+/// would unfold it (the earliest others fold when the frame is full, `red_fold`), and a match
+/// in the part of a long message not shown yet brings that message's next shares while the
+/// frame has room for them (`red_show_more`'s rule). A match in quoted history that is put
+/// away shows it as its three dots would, once all the person wrote is shown (`quote_show`),
+/// and then its shares. Nothing is fetched: a message whose text is not here unfolds to its
+/// own "Load message". True when a message changed.
+fn rf_go(mut s: Shell) -> bool {
+    let n = s.reader.find.hits.len()
+    if n == 0 { return false }
+    if s.reader.find.at >= n { s.reader.find.at = n - 1 }
+    let hit = s.reader.find.hits[s.reader.find.at]
+    let i = hit.message
+    if i >= s.reader.messages.len() { return false }
+    s.reader.find.anchor = s.reader.messages[i].id.clone()
+    s.reader.find.anchor_start = hit.start
+    s.reader.find.seen = true
+    s.reader.find.reveal = true
+    let changed = false
+    if !s.reader.messages[i].open {
+        s.reader.messages[i].open = true
+        rich_ready(mut s.reader.messages[i])
+        red_fold(mut s.reader.messages, i)
+        // Its quoted history is held against the conversation before a step looks in it.
+        let _ = quote_sync(mut s)
+        changed = true
+    }
+    if !hit.whole {
+        let more = false
+        while !rf_shown(s.reader.messages[i], hit) && s.reader.messages[i].nodes + RICH_SHARE <= RICH_FRAME_MAX {
+            if s.reader.messages[i].rest.len() > 0 {
+                if !rich_show_more(mut s.reader.messages[i]) { break }
+            } else if !quote_show(mut s.reader.messages[i]) {
+                break
+            }
+            more = true
+        }
+        if more {
+            red_fold(mut s.reader.messages, i)
+            changed = true
+        }
+    }
+    changed
+}

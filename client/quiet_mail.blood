@@ -1,0 +1,563 @@
+/// Mute and block, in the command menu: the Rust app's mail/quiet.rs and parts/quiet.rs on the
+/// service's Mute, Block and Quiet. A muted conversation's later replies stay out of the inbox
+/// unless they are to the person alone; a blocked sender's new mail goes to Trash. The service
+/// does both to mail as it arrives. This file asks for them, one conversation and one sender
+/// at a time, and keeps the service's two lists so each choice can be reviewed and taken back.
+///
+/// Nothing here acts by itself, and nothing here unsubscribes or sends. A step names its
+/// conversation by key and its sender by address, never by a row's number, and is carried out
+/// only while that conversation is still the one acted on (docs/style.md, "What's seen is
+/// what's acted on"). Conversations picked with X are never muted or blocked together. A
+/// sender is blocked or unblocked only from their own page, whose first row (the one Return
+/// finds on a page just opened) shows their mail and changes nothing.
+///
+/// Mute marks the conversation done as E does, and Block deletes it as # does, where the
+/// directory says the account may: each then has that action's Undo, and the service takes
+/// the mute or the block made with the action back with it. The service keeps a block by
+/// address for every account; the menu says so where there are several.
+///
+/// quiet_mail_menu.blood makes the menu's rows and words, quiet_mail_wire.blood writes and
+/// reads the wire, quiet_mail_rows.blood keeps the two lists in step with what is asked here.
+namespace crypt
+
+/// Muted conversations and blocked senders kept at most, and the senders one conversation
+/// offers (the service names eight at most).
+pub const QUIET_MUTED_MAX: u64 = 2000
+pub const QUIET_BLOCKED_MAX: u64 = 500
+pub const QUIET_SENDERS_MAX: u64 = 8
+
+pub const QUIET_MUTED: str = "Muted"
+pub const QUIET_UNMUTED: str = "Unmuted"
+pub const QUIET_FAILED: str = "Couldn't change that. Try again."
+pub const QUIET_ONE: str = "Mute or block one conversation at a time."
+pub const QUIET_LEFT: str = "That conversation isn't here anymore."
+pub const QUIET_NOBODY: str = "This conversation has no sender to block."
+pub const QUIET_UNLISTED: str = "That sender isn't listed anymore."
+pub const QUIET_NO_ACCOUNT: str = "That account isn't here anymore."
+pub const QUIET_WAIT: str = "Still loading. Try again in a moment."
+
+/// Someone a conversation's mail is from, as its row names them (a summary's `people`): who
+/// Block can be about.
+@derive(Clone)
+pub struct QuietSender {
+    /// Their address as the service keys a block: no space around it, ASCII letters lowered.
+    address: str = ""
+    /// As their mail names them; their address when it gave no name.
+    name: str = ""
+}
+
+/// A muted conversation as the service lists it (the wire's `Muted`).
+@derive(Clone)
+pub struct QuietMuted {
+    account: str = ""
+    conversation: str = ""
+    at_ms: i64 = 0
+}
+
+/// A blocked sender as the service lists them (the wire's `Blocked`).
+@derive(Clone)
+pub struct QuietBlocked {
+    /// Lowercase, as the service keys it.
+    address: str = ""
+    /// As their mail named them when they were blocked; "" when it gave none.
+    name: str = ""
+    at_ms: i64 = 0
+}
+
+/// The service's `Quiet` answer: both lists, newest first.
+@derive(Clone)
+pub struct QuietLists {
+    muted: Vec<QuietMuted> = []
+    blocked: Vec<QuietBlocked> = []
+}
+
+/// One request, and what its answer means.
+@derive(Clone)
+pub enum QuietAsk {
+    /// Quiet: both lists.
+    Lists
+    /// Mute: the conversation `key`, or not anymore.
+    Mute { key: Key, on: bool }
+    /// Block: the sender `address`, or not anymore. `from` is the conversation it was asked
+    /// from; none (`Key {}`) for a sender unblocked from the blocked senders' own list.
+    Block { address: str, name: str, on: bool, from: Key }
+}
+
+/// A page of the quiet menu: the blocked senders with the way to the muted conversations,
+/// the senders of the conversation the menu was opened on, and one sender's own page.
+@derive(Copy, Eq)
+pub enum QuietPage { Review, Senders, Sender }
+
+/// One step. A step names its conversation by key and its sender by address, never by a
+/// row's number: the list can be read again between a row's drawing and its press.
+@derive(Clone)
+pub enum QuietStep {
+    /// A key's press: mute the conversation acted on, or unmute it when it is muted.
+    Mute
+    /// The command menu's own row: this conversation, muted (`on`) or not anymore.
+    MuteSet { key: Key, on: bool }
+    /// Open the menu on who wrote in this conversation: its one sender's page, or its senders.
+    Senders { key: Key }
+    /// Open the menu on the blocked senders, read anew.
+    Review
+    /// One sender's own page, from the list on screen. Opening it changes nothing.
+    Pick { address: str }
+    /// From a sender's page, back to the list it was opened from.
+    Back
+    /// Block the sender whose page is open (`on`), or unblock them.
+    Block { address: str, on: bool }
+    /// A sender's mail, as a search.
+    Show { address: str }
+    /// The muted conversations, as a search.
+    ShowMuted
+}
+
+/// What is muted and blocked, and the quiet menu's state.
+pub struct QuietMail {
+    /// The service's lists as it last answered them, newest first, with what was asked here
+    /// since laid over them (quiet_mail_rows.blood).
+    muted: Vec<QuietMuted> = []
+    blocked: Vec<QuietBlocked> = []
+    /// The service answered the lists at least once; `fault` is why the last read could not.
+    loaded: bool = false
+    fault: str = ""
+    /// The lists are asked for and not answered; `again`: they changed since, ask once more.
+    asking: bool = false
+    again: bool = false
+    /// The page on screen, and the list a sender's page goes back to (`Sender`: none, the
+    /// page was opened on a conversation's one sender).
+    page: QuietPage = QuietPage.Review
+    from: QuietPage = QuietPage.Review
+    /// The conversation the menu was opened on (none from the blocked senders) and who wrote
+    /// in it, as its row said then.
+    key: Key = Key {}
+    senders: Vec<QuietSender> = []
+    /// The sender whose page is open, and the row of the list they were opened from.
+    target: QuietSender = QuietSender {}
+    at: u64 = 0
+}
+
+/// The quiet menu is up.
+pub fn quiet_live(s: Shell) -> bool { s.palette.open && s.palette.mode == PaletteMode.Quiet }
+
+/// Whether the conversation is muted, and whether the sender is blocked, as far as is known.
+pub fn quiet_is_muted(s: Shell, key: Key) -> bool { quiet_muted_at(s.quiet.muted, key) is .Some(_) }
+pub fn quiet_is_blocked(s: Shell, address: str) -> bool { quiet_blocked_at(s.quiet.blocked, address) is .Some(_) }
+
+/// The conversation the menu's rows are about, without moving the cursor or saying anything:
+/// the one read in the list's place, else the cursor's. None while conversations are picked
+/// (they are never muted or blocked together) or a message is being written.
+pub fn quiet_peek(s: Shell) -> Option<u64> {
+    if s.draft.open || s.picking() { return .None }
+    if s.reader.open && !metrics(s).split { return s.row_of(s.reader.key) }
+    s.cursor_row()
+}
+
+/// Why this account's mail can't be changed this way, in words; "" when it can. The rights
+/// are the directory's, as the service gave them: an account it doesn't list has none.
+pub fn quiet_refusal(s: Shell, account: str, deed: Deed) -> str {
+    if !s.dir.loaded { return QUIET_WAIT }
+    for a in s.dir.accounts {
+        if a.id == account { return edit_refusal(s, account, deed) }
+    }
+    QUIET_NO_ACCOUNT
+}
+
+/// Whether `address` is one of the person's own: an account's, or one it sends from.
+fn quiet_own(s: Shell, address: str) -> bool {
+    for a in s.dir.accounts {
+        if a.address.eq_ignore_ascii_case(address) { return true }
+        for from in a.senders {
+            if from.address.eq_ignore_ascii_case(address) { return true }
+        }
+    }
+    false
+}
+
+/// Who Block can be about in a conversation: who its row says wrote in it, in that order,
+/// never the person themself under any of their addresses.
+pub fn quiet_senders(s: Shell, row: Row) -> Vec<QuietSender> {
+    let out: Vec<QuietSender> = []
+    for who in row.senders {
+        if !quiet_own(s, who.address) { out.push(who.clone()) }
+    }
+    out
+}
+
+/// Whether the conversation is in its account's inbox, as its row says.
+fn quiet_in_inbox(s: Shell, row: Row) -> bool {
+    for p in s.dir.places {
+        if !p.unified && p.role == "inbox" && p.account == row.key.account && row.boxes.contains(p.id) { return true }
+    }
+    false
+}
+
+/// Whether the conversation is in Trash already: the list on screen is one, or every mailbox
+/// its row names is.
+pub fn quiet_binned(s: Shell, row: Row) -> bool {
+    if scope_role(s) == "trash" { return true }
+    if row.boxes.len() == 0 { return false }
+    for id in row.boxes {
+        let trash = false
+        for p in s.dir.places {
+            if p.id == id && p.role == "trash" { trash = true }
+        }
+        if !trash { return false }
+    }
+    true
+}
+
+/// The row a step acts on, when it is still the conversation the step names. Otherwise
+/// nothing is done and the notice says why.
+fn quiet_row(mut s: Shell, key: Key) -> Option<u64> {
+    if s.picking() {
+        s.say(QUIET_ONE, .Quiet, "", .Nothing, 4000)
+        return .None
+    }
+    let .Some(i) = red_target(mut s) else { return .None }
+    if !s.rows[i].key.same(key) {
+        s.say(QUIET_LEFT, .Quiet, "", .Nothing, 4000)
+        return .None
+    }
+    .Some(i)
+}
+
+/// The lists' read is the request on its way, not one still waiting its turn.
+fn quiet_reading(s: Shell) -> bool {
+    let .Some(r) = s.net.flying else { return false }
+    if r.kind is .Quiet { ask } { return ask is .Lists }
+    false
+}
+
+/// Asks for both lists. One read waits at most. A change while it is on its way asks once
+/// more when it answers; one still waiting its turn will read the change itself.
+fn quiet_read(mut s: Shell) {
+    if s.quiet.asking {
+        if quiet_reading(s) { s.quiet.again = true }
+        return
+    }
+    s.quiet.asking = true
+    s.quiet.fault = ""
+    request(mut s, .Quiet { ask: .Lists })
+}
+
+/// What is muted and blocked isn't known yet: it is asked for, and the person is told.
+fn quiet_wait(mut s: Shell) {
+    quiet_read(mut s)
+    s.say(QUIET_WAIT, .Quiet, "", .Nothing, 3000)
+}
+
+/// The menu's rows again, while it is this menu. When the row under the cursor is no longer
+/// the one that was there, the cursor goes back to the first row: a row that blocks or
+/// unblocks never arrives under a cursor that rested on another.
+fn quiet_refresh(mut s: Shell) {
+    if !quiet_live(s) { return }
+    let at = s.palette.cursor
+    let was = if at < s.palette.items.len() { s.palette.items[at].title.clone() } else { "" }
+    palette_refresh(mut s)
+    let now = if at < s.palette.items.len() { s.palette.items[at].title.clone() } else { "" }
+    if was != now {
+        s.palette.cursor = 0
+        s.palette.first = 0
+    }
+}
+
+/// The menu on `page`, its cursor on the `at`-th row (the last one when there are fewer).
+fn quiet_page(mut s: Shell, page: QuietPage, at: u64) {
+    s.quiet.page = page
+    red_palette(mut s, .Quiet)
+    s.palette.cursor = at
+    palette_refresh(mut s)
+}
+
+/// A key's press: the conversation acted on is muted, or unmuted when it is.
+fn quiet_toggle(mut s: Shell) {
+    if s.picking() {
+        s.say(QUIET_ONE, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    let .Some(i) = red_target(mut s) else { return }
+    if !s.quiet.loaded {
+        quiet_wait(mut s)
+        return
+    }
+    let key = s.rows[i].key.clone()
+    let on = !quiet_is_muted(s, key)
+    quiet_mute(mut s, key, on)
+}
+
+/// Mutes the conversation `key`, or not anymore. Muted in its inbox it is marked done as E
+/// does, and that action's Undo unmutes it too; unmuted it stays where it is.
+fn quiet_mute(mut s: Shell, key: Key, on: bool) {
+    let .Some(i) = quiet_row(mut s, key) else { return }
+    if !s.quiet.loaded {
+        quiet_wait(mut s)
+        return
+    }
+    if quiet_is_muted(s, key) == on {
+        let words = if on { "That conversation is already muted." } else { "That conversation isn't muted." }
+        s.say(words, .Quiet, "", .Nothing, 3000)
+        return
+    }
+    if on {
+        // Its later replies are kept out of the inbox by marking them done: the account must allow that.
+        let refusal = quiet_refusal(s, key.account, .Archive)
+        if refusal != "" {
+            s.say(refusal, .Quiet, "", .Nothing, 4000)
+            return
+        }
+    }
+    quiet_note_mute(mut s.quiet.muted, key, on, s.clock.now_ms)
+    let moved = false
+    if on && quiet_in_inbox(s, s.rows[i]) {
+        let ticket = s.next_ticket
+        red_mail(mut s, .Archive)
+        moved = s.next_ticket != ticket
+        // The move's own notice says what was done instead, and keeps its Undo.
+        if moved { s.notice.text = QUIET_MUTED }
+    }
+    if !moved { s.say(if on { QUIET_MUTED } else { QUIET_UNMUTED }, .Quiet, "", .Nothing, 4000) }
+    request(mut s, .Quiet { ask: .Mute { key: key.clone(), on } })
+}
+
+/// The menu on who wrote in the conversation `key`: its one sender's own page, or the list
+/// of its senders. Opening it changes nothing: only the lists are read again.
+fn quiet_open_senders(mut s: Shell, key: Key) {
+    let .Some(i) = quiet_row(mut s, key) else { return }
+    let senders = quiet_senders(s, s.rows[i])
+    if senders.len() == 0 {
+        s.say(QUIET_NOBODY, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    let alone = senders.len() == 1
+    s.quiet.key = key.clone()
+    s.quiet.target = if alone { senders[0].clone() } else { QuietSender {} }
+    s.quiet.from = if alone { QuietPage.Sender } else { QuietPage.Senders }
+    s.quiet.senders = move senders
+    s.quiet.at = 0
+    // Who is blocked already, as the service has it now.
+    quiet_read(mut s)
+    quiet_page(mut s, if alone { QuietPage.Sender } else { QuietPage.Senders }, 0)
+}
+
+/// The menu on the blocked senders, read anew.
+fn quiet_open_review(mut s: Shell) {
+    s.quiet.key = Key {}
+    s.quiet.senders.clear()
+    s.quiet.target = QuietSender {}
+    s.quiet.from = QuietPage.Review
+    s.quiet.at = 0
+    quiet_read(mut s)
+    quiet_page(mut s, QuietPage.Review, 0)
+}
+
+/// One sender's own page, from the list on screen: a sender of the conversation the menu was
+/// opened on, or a blocked sender. Someone the list no longer holds is said, and the list
+/// comes back.
+fn quiet_pick(mut s: Shell, address: str) {
+    let from = s.quiet.page
+    if from == QuietPage.Sender { return }
+    let who = QuietSender {}
+    let at: u64 = 0
+    let found = false
+    if from == QuietPage.Senders {
+        if quiet_sender_at(s.quiet.senders, address) is .Some(i) {
+            who = s.quiet.senders[i].clone()
+            at = i
+            found = true
+        }
+    } else if quiet_blocked_at(s.quiet.blocked, address) is .Some(i) {
+        who = QuietSender { address: s.quiet.blocked[i].address.clone(), name: s.quiet.blocked[i].name.clone() }
+        at = i
+        found = true
+    }
+    if !found {
+        s.say(QUIET_UNLISTED, .Quiet, "", .Nothing, 4000)
+        quiet_page(mut s, from, 0)
+        return
+    }
+    s.quiet.target = move who
+    s.quiet.from = from
+    s.quiet.at = at
+    quiet_page(mut s, QuietPage.Sender, 0)
+}
+
+/// From a sender's page, back to the list it was opened from, the cursor on their row.
+fn quiet_back(mut s: Shell) {
+    if s.quiet.page != QuietPage.Sender || s.quiet.from == QuietPage.Sender { return }
+    let page = s.quiet.from
+    let at = s.quiet.at
+    quiet_page(mut s, page, at)
+}
+
+/// Blocks the sender whose page is open, or unblocks them: the person's own press on that
+/// row, about that sender and no other. A block is made from the one conversation the page
+/// was opened on, which is deleted as # does where it isn't in Trash already: that action's
+/// Undo takes the block back too. An unblock moves nothing.
+fn quiet_block(mut s: Shell, address: str, on: bool) {
+    if s.quiet.page != QuietPage.Sender || s.quiet.target.address != address || !quiet_address_ok(address) { return }
+    if !s.quiet.loaded {
+        quiet_wait(mut s)
+        return
+    }
+    if quiet_is_blocked(s, address) == on {
+        let words = if on { "That sender is already blocked." } else { "That sender isn't blocked." }
+        s.say(words, .Quiet, "", .Nothing, 3000)
+        return
+    }
+    let name = s.quiet.target.name.clone()
+    let words = quiet_said(on, quiet_called(name, address))
+    let key = s.quiet.key.clone()
+    if !on {
+        quiet_note_block(mut s.quiet.blocked, address, name, false, s.clock.now_ms)
+        request(mut s, .Quiet { ask: .Block { address: address.clone(), name, on: false, from: key } })
+        s.say(words, .Quiet, "", .Nothing, 4000)
+        // Back among the blocked senders, where the next one can be looked at.
+        if s.quiet.from == QuietPage.Review {
+            let at = s.quiet.at
+            quiet_page(mut s, QuietPage.Review, at)
+        }
+        return
+    }
+    if key.none() { return }
+    let .Some(i) = quiet_row(mut s, key) else { return }
+    if quiet_sender_at(quiet_senders(s, s.rows[i]), address) is .None {
+        s.say(QUIET_UNLISTED, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    // Their new mail goes to Trash: the account must allow that.
+    let refusal = quiet_refusal(s, key.account, .Trash)
+    if refusal != "" {
+        s.say(refusal, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    quiet_note_block(mut s.quiet.blocked, address, name, true, s.clock.now_ms)
+    let moved = false
+    if !quiet_binned(s, s.rows[i]) {
+        let ticket = s.next_ticket
+        red_mail(mut s, .Trash)
+        moved = s.next_ticket != ticket
+        // The move's own notice says what was done instead, and keeps its Undo.
+        if moved { s.notice.text = words.clone() }
+    }
+    if !moved { s.say(words, .Quiet, "", .Nothing, 4000) }
+    request(mut s, .Quiet { ask: .Block { address: address.clone(), name, on: true, from: key } })
+}
+
+/// A sender's mail as a search: what there is to read before anything is said about them.
+fn quiet_show(mut s: Shell, address: str) {
+    if !quiet_address_ok(address) { return }
+    s.search.query.set("from:${address}")
+    red_search(mut s)
+}
+
+/// The muted conversations as a search: each can be opened there, and unmuted.
+fn quiet_show_muted(mut s: Shell) {
+    s.search.query.set("is:muted")
+    red_search(mut s)
+}
+
+/// Every step. None acts through the composer: a new message covers the list.
+pub fn quiet_reduce(mut s: Shell, step: QuietStep) {
+    if s.draft.open { return }
+    match step {
+        .Mute => quiet_toggle(mut s)
+        .MuteSet { key, on } => quiet_mute(mut s, key, on)
+        .Senders { key } => quiet_open_senders(mut s, key)
+        .Review => quiet_open_review(mut s)
+        .Pick { address } => quiet_pick(mut s, address)
+        .Back => quiet_back(mut s)
+        .Block { address, on } => quiet_block(mut s, address, on)
+        .Show { address } => quiet_show(mut s, address)
+        .ShowMuted => quiet_show_muted(mut s)
+    }
+}
+
+// The service's answers.
+
+/// What the queue still owes the service is already shown here: lists read before those
+/// changes ran must not take them back for the moment until they do.
+fn quiet_owed(mut s: Shell) {
+    let owed: Vec<QuietAsk> = []
+    for q in s.net.queue {
+        if q.kind is .Quiet { ask } { owed.push(ask.clone()) }
+    }
+    let now = s.clock.now_ms
+    for ask in owed {
+        match ask {
+            .Lists => ()
+            .Mute { key, on } => quiet_note_mute(mut s.quiet.muted, key, on, now)
+            .Block { address, name, on, .. } => quiet_note_block(mut s.quiet.blocked, address, name, on, now)
+        }
+    }
+}
+
+/// An answer to one of this file's requests. False for one that is not shaped as its command
+/// answers: that is handled as a refusal.
+pub fn quiet_answer(mut s: Shell, ask: QuietAsk, tag: str, data: std.json.Value) -> bool {
+    match ask {
+        .Lists => {
+            if tag != "Quiet" { return false }
+            let .Some(lists) = quiet_lists(data) else { return false }
+            s.quiet.muted = lists.muted.clone()
+            s.quiet.blocked = lists.blocked.clone()
+            quiet_owed(mut s)
+            s.quiet.asking = false
+            s.quiet.loaded = true
+            s.quiet.fault = ""
+            if s.quiet.again {
+                s.quiet.again = false
+                quiet_read(mut s)
+            }
+            quiet_refresh(mut s)
+        }
+        .Mute { .. } | .Block { .. } => {
+            if tag != "Configured" { return false }
+            // The lists as the service keeps them now, with when it kept this.
+            quiet_read(mut s)
+        }
+    }
+    true
+}
+
+/// A refused request. The lists' failure is said in the menu's own line, so "" comes back. A
+/// refused mute or block is taken off again and the notice's words come back: the service's
+/// own reason where it gave one the client has words for, else that nothing changed. What
+/// went with it (the conversation marked done, or deleted) keeps its own answer and its Undo.
+pub fn quiet_failed(mut s: Shell, ask: QuietAsk, err: std.json.Value) -> str {
+    let why = fault_words(err)
+    let fault = wire_string(err)
+    let away = fault == "Closed" || fault == "Offline"
+    let known = why != fault_words(std.json.Value.Null)
+    let now = s.clock.now_ms
+    match ask {
+        .Lists => {
+            s.quiet.asking = false
+            s.quiet.again = false
+            s.quiet.fault = why.clone()
+            quiet_refresh(mut s)
+            return ""
+        }
+        .Mute { key, on } => quiet_note_mute(mut s.quiet.muted, key, !on, now)
+        .Block { address, name, on, .. } => quiet_note_block(mut s.quiet.blocked, address, name, !on, now)
+    }
+    // What the service does keep is read again, unless it is away.
+    if !away { quiet_read(mut s) }
+    quiet_refresh(mut s)
+    if known { why } else { QUIET_FAILED }
+}
+
+/// The mail changed (a notice from the service, or an undo it answered): a mute or a block
+/// may have gone with an action taken back, or been made elsewhere, so lists read before are
+/// read again. `all`: the service may have changed in ways this client wasn't told, so a
+/// read that failed before is tried again too.
+pub fn quiet_changed(mut s: Shell, all: bool) {
+    if s.quiet.loaded || all { quiet_read(mut s) }
+}
+
+/// The directory was answered: the lists are read for the first time once the service is
+/// there to ask, and a page on screen follows the accounts' names and rights.
+pub fn quiet_directory(mut s: Shell) {
+    if !s.quiet.loaded && !s.quiet.asking && s.quiet.fault == "" { quiet_read(mut s) }
+    quiet_refresh(mut s)
+}

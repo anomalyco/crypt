@@ -1,0 +1,2376 @@
+/// Compose stage (`cmp_`): turns a parsed `Dom` into a flat, bounded `Document` and its exact
+/// readable fallback `text`. Pure (`std` and `model.blood` only): one size pre-pass and one
+/// iterative walk with an explicit context stack.
+namespace paper
+
+@derive(Copy)
+priv struct cmp_Frame {
+    node_ix: u32 = 0
+    end_ix: u32 = 0
+    blocks_at_entry: u32 = 0
+    is_dl: bool = false
+    list_in_item: bool = false
+    quote: u8 = 0
+    indent: u8 = 0
+    list_slot: u32 = 4294967295
+    list_ordered: bool = false
+    list_nomark: bool = false
+    list_counter: u32 = 1
+    item_slot: u32 = 4294967295
+    item_marker: Marker = Marker.None
+    align: u8 = 0
+    block_fill: u32 = 0
+    inline_fill: u32 = 0
+    link: u32 = 0
+    link_fill: u32 = 0
+    link_node: u32 = 4294967295
+    in_pre: bool = false
+    heading_level: u8 = 0
+    heading_unstyled_px: u16 = 0
+}
+
+@derive(Copy)
+priv struct cmp_Side {
+    before: u32
+    block: Block
+}
+
+priv struct cmp_State {
+    doc: Document
+    buf: std.bytes.Bytes
+    link_first_run: Vec<u32>
+    link_bare: Vec<bool>
+    side: Vec<cmp_Side>
+    denom: u32 = 16
+    pending_gap: u8 = 0
+    stopped: bool = false
+    reserve_bytes: u64 = 0
+    blk_open: bool = false
+    blk_in_cell: bool = false
+    blk_saved_buf: u64 = 0
+    blk_body_start: u64 = 0
+    blk_run_at: u32 = 0
+    blk_kind: BlockKind = BlockKind.Para
+    blk_quote: u8 = 0
+    blk_indent: u8 = 0
+    blk_marker: Marker = Marker.None
+    blk_align: u8 = 0
+    blk_gap: u8 = 0
+    blk_fill: u32 = 0
+    blk_item_slot: u32 = 4294967295
+    pre_drop_lf: bool = false
+    pend_space: bool = false
+    after_standin: bool = false
+    force_new_run: bool = false
+}
+
+priv fn cmp_u32_clamped(x: u64) -> u32 {
+    if x > 4294967295 { 4294967295 } else { x.to_u32() }
+}
+
+priv fn cmp_keep_fill(c: u32) -> u32 {
+    if has_color(c) && !page_tone(c) { c } else { 0 }
+}
+
+priv fn cmp_raise_gap(has_blocks: bool, mut gap: u8, g: u8) {
+    if has_blocks && g > gap { gap = g }
+}
+
+priv fn cmp_node_end(dom: Dom, ix: u64, limit: u64) -> u64 {
+    let hi = if limit > dom.nodes.len() { dom.nodes.len() } else { limit }
+    let lo = if ix + 1 > hi { hi } else { ix + 1 }
+    let raw = dom.nodes[ix].end.to_u64()
+    if raw < lo { lo } else if raw > hi { hi } else { raw }
+}
+
+priv fn cmp_slice(text: str, sp: Span) -> (u64, u64) {
+    let n = text.len()
+    let a = if sp.at.to_u64() > n { n } else { sp.at.to_u64() }
+    let raw_b = a + sp.len.to_u64()
+    let b = if raw_b > n { n } else { raw_b }
+    while a > 0 && a < n && (text.byte(a) & 192) == 128 { a -= 1 }
+    while b > a && b < n && (text.byte(b) & 192) == 128 { b -= 1 }
+    (a, b)
+}
+
+priv fn cmp_is_ctrl(c: u32) -> bool {
+    c <= 31 || c == 127 || (c >= 128 && c <= 159)
+}
+
+/// A picture that came with the message itself (a part shown in place, or one written into the
+/// HTML): content even when it has no description, so it stands in as "Image".
+priv fn cmp_local(kind: ImageKind) -> bool {
+    kind is .Part | .Data
+}
+
+/// The same decision must govern measuring a table, choosing a link label and
+/// emitting a run. A known beacon gets neither a box nor its sender's alt text.
+priv fn cmp_tracker(kind: ImageKind, src: str, n: Node) -> bool {
+    kind is .Remote && (((n.w > 0 || n.h > 0) && n.w <= 3 && n.h <= 3)
+        || (letter.tracking_picture(src) ?? false))
+}
+
+priv fn cmp_trim_buf_spaces(mut out: std.bytes.Bytes, trim_nbsp: bool) {
+    while out.len() > 0 {
+        let n = out.len()
+        if out.byte(n - 1) == ' ' {
+            out.truncate(n - 1)
+        } else if trim_nbsp && n >= 2 && out.byte(n - 2) == 194 && out.byte(n - 1) == 160 {
+            out.truncate(n - 2)
+        } else {
+            break
+        }
+    }
+}
+
+priv fn cmp_clean_href(text: str, sp: Span, cut_data: bool) -> str {
+    let (a0, b0) = cmp_slice(text, sp)
+    let a = a0
+    let b = b0
+    while a < b && (text.byte(a) <= 32 || text.byte(a) == 127) { a += 1 }
+    while b > a && (text.byte(b - 1) <= 32 || text.byte(b - 1) == 127) { b -= 1 }
+    let is_data = cut_data && word_at(text, a, "data:")
+    let out = std.bytes.Bytes.new()
+    let i = a
+    let started = false
+    while i < b {
+        let (c, n) = char_at(text, i)
+        let step = if i + n > b { b - i } else { n }
+        if !cmp_is_ctrl(c) && !unseen(c) {
+            if !started && c == 32 {
+                i += step
+                continue
+            }
+            if out.len() + step > MAX_ATTR { break }
+            out.push_str_range(text, i, step)
+            started = true
+            if is_data && c == 44 { break }
+        }
+        i += step
+    }
+    cmp_trim_buf_spaces(mut out, false)
+    out.to_str() ?? ""
+}
+
+priv fn cmp_clean_label(text: str, sp: Span, max_bytes: u64) -> str {
+    let (a, b) = cmp_slice(text, sp)
+    let out = std.bytes.Bytes.new()
+    let i = a
+    let pend = false
+    while i < b {
+        let (c, n) = char_at(text, i)
+        let step = if i + n > b { b - i } else { n }
+        if unseen(c) {
+            i += step
+            continue
+        }
+        if c < 128 && is_space(c.to_u8()) {
+            if out.len() > 0 { pend = true }
+            i += step
+            continue
+        }
+        if cmp_is_ctrl(c) {
+            i += step
+            continue
+        }
+        if c == 160 && out.len() == 0 {
+            i += step
+            continue
+        }
+        let sp_need: u64 = if pend && out.len() > 0 { 1 } else { 0 }
+        if out.len() + sp_need + step > max_bytes { break }
+        if sp_need == 1 { out.push_byte(' ') }
+        pend = false
+        out.push_str_range(text, i, step)
+        i += step
+    }
+    cmp_trim_buf_spaces(mut out, true)
+    out.to_str() ?? ""
+}
+
+priv fn cmp_is_dl(dom: Dom, ix: u64, end_ix: u64) -> bool {
+    let c = ix + 1
+    while c < end_ix {
+        let n = dom.nodes[c]
+        if (n.flags & BOX_HIDDEN) == 0 && (n.tag is .Term | .Desc) { return true }
+        c = cmp_node_end(dom, c, end_ix)
+    }
+    false
+}
+
+priv fn cmp_is_suppressed_preheader(dom: Dom, ix: u64, end_ix: u64) -> bool {
+    let bytes: u64 = 0
+    let pend = false
+    let j = ix
+    while j < end_ix {
+        let n = dom.nodes[j]
+        let je = cmp_node_end(dom, j, end_ix)
+        if n.tag is .Link | .Image { return false }
+        if j > ix && (n.flags & BOX_HIDDEN) != 0 {
+            j = je
+            continue
+        }
+        if j > ix && n.is_block() { pend = bytes > 0 }
+        if n.tag is .Text {
+            let (a, b) = cmp_slice(dom.text, n.text)
+            let k = a
+            while k < b {
+                let (ch, cn) = char_at(dom.text, k)
+                let step = if k + cn > b { b - k } else { cn }
+                if !unseen(ch) {
+                    if (ch < 128 && is_space(ch.to_u8())) || ch == 160 {
+                        if bytes > 0 { pend = true }
+                    } else if !cmp_is_ctrl(ch) {
+                        if pend {
+                            bytes += 1
+                            pend = false
+                        }
+                        bytes += step
+                        if bytes > 300 { return false }
+                    }
+                }
+                k += step
+            }
+        }
+        j += 1
+    }
+    bytes <= 300
+}
+
+priv fn cmp_size_denom(dom: Dom) -> u32 {
+    let n_nodes = dom.nodes.len()
+    if n_nodes == 0 { return 16 }
+    let weights: Vec<u64> = []
+    for _ in 0..257u64 { weights.push(0) }
+    let i: u64 = 0
+    let heading_end: u64 = 0
+    let seen_content = false
+    while i < n_nodes {
+        if heading_end > 0 && i >= heading_end { heading_end = 0 }
+        let node = dom.nodes[i]
+        let end_i = cmp_node_end(dom, i, n_nodes)
+        if (node.flags & BOX_HIDDEN) != 0 {
+            i = end_i
+            continue
+        }
+        if !seen_content && (node.flags & BOX_PREHEADER) != 0 && cmp_is_suppressed_preheader(dom, i, end_i) {
+            i = end_i
+            continue
+        }
+        if heading_end == 0 && (node.tag is .Heading) { heading_end = end_i }
+        if node.tag is .Rule { seen_content = true }
+        if node.tag is .Text {
+            let (a, b) = cmp_slice(dom.text, node.text)
+            let k = a
+            let w_bytes: u64 = 0
+            while k < b {
+                let (c, cn) = char_at(dom.text, k)
+                let step = if k + cn > b { b - k } else { cn }
+                if !unseen(c) && c != 160 && !(c < 128 && is_space(c.to_u8())) && !cmp_is_ctrl(c) {
+                    w_bytes += step
+                }
+                k += step
+            }
+            if w_bytes > 0 {
+                seen_content = true
+                if heading_end == 0 {
+                    let px = if node.ink.size == 0 { CSS_BASE_PX } else { node.ink.size }
+                    let bucket: u64 = if px > 256 { 256 } else { px.to_u64() }
+                    weights[bucket] += w_bytes
+                }
+            }
+        }
+        i += 1
+    }
+    let best_sz: u64 = 0
+    let best_w: u64 = 0
+    for sz in 1..257u64 {
+        let w = weights[sz]
+        if w > 0 && w >= best_w {
+            best_w = w
+            best_sz = sz
+        }
+    }
+    if best_sz >= 9 && best_sz <= 26 { best_sz.to_u32() } else { 16 }
+}
+
+priv fn cmp_run_size(ink: Ink, denom: u32, heading_level: u8, heading_unstyled_px: u16) -> u8 {
+    let px = if ink.size == 0 { CSS_BASE_PX } else { ink.size }
+    if heading_level > 0 && heading_unstyled_px > 0 && px == heading_unstyled_px { return 0 }
+    let raw_pt: u32 = (px.to_u32() * (BODY_SIZE.to_u32() * 2) + denom) / (denom * 2)
+    let pt: u8 = if raw_pt < 9 { 9 } else if raw_pt > 30 { 30 } else { raw_pt.to_u8() }
+    if pt == BODY_SIZE { 0 } else { pt }
+}
+
+priv fn cmp_digits_len(n: u32) -> u64 {
+    let x = n.to_u64()
+    let d: u64 = 1
+    while x >= 10 {
+        x /= 10
+        d += 1
+    }
+    d
+}
+
+priv fn cmp_prefix_len(quote: u8, indent: u8, marker: Marker) -> u64 {
+    let len: u64 = quote.to_u64() * 2
+    if indent > 0 {
+        len += (indent.to_u64() - 1) * 2
+    }
+    match marker {
+        .Bullet => len += 4
+        .Number { n } => len += cmp_digits_len(n) + 2
+        .None => if indent > 0 { len += 2 }
+    }
+    len
+}
+
+priv fn cmp_push_prefix(mut buf: std.bytes.Bytes, quote: u8, indent: u8, marker: Marker) {
+    let q: u8 = 0
+    while q < quote {
+        buf.push_str("> ")
+        q += 1
+    }
+    if indent > 1 {
+        let k: u8 = 1
+        while k < indent {
+            buf.push_str("  ")
+            k += 1
+        }
+    }
+    match marker {
+        .Bullet => buf.push_str("\u{2022} ")
+        .Number { n } => {
+            buf.push_u64(n.to_u64())
+            buf.push_str(". ")
+        }
+        .None => if indent > 0 { buf.push_str("  ") }
+    }
+}
+
+priv fn cmp_note_link_run(mut st: cmp_State, link_id: u32, run_ix: u32) {
+    if link_id == 0 { return }
+    let idx = (link_id - 1).to_u64()
+    if idx < st.link_first_run.len() && st.link_first_run[idx] == NO_NODE {
+        st.link_first_run[idx] = run_ix
+    }
+}
+
+priv fn cmp_link_is_open(stack: Vec<cmp_Frame>, link_id: u32, extra_open_link: u32) -> bool {
+    if link_id == 0 { return false }
+    if extra_open_link == link_id { return true }
+    let i = stack.len()
+    while i > 0 {
+        i -= 1
+        if stack[i].link == link_id { return true }
+    }
+    false
+}
+
+priv fn cmp_pop_last_link(mut st: cmp_State, popped_id: u32) {
+    if st.doc.links.len() == 0 { return }
+    let next_len = st.doc.links.len() - 1
+    st.doc.links.truncate(next_len)
+    if st.link_first_run.len() > next_len { st.link_first_run.truncate(next_len) }
+    if st.link_bare.len() > next_len { st.link_bare.truncate(next_len) }
+    let j = st.doc.images.len()
+    while j > 0 {
+        j -= 1
+        if st.doc.images[j].link == popped_id { st.doc.images[j].link = 0 }
+    }
+}
+
+priv fn cmp_cleanup_orphan_links(mut st: cmp_State, stack: Vec<cmp_Frame>, extra_open_link: u32) {
+    let runs_n = st.doc.runs.len()
+    let i: u64 = 0
+    while i < st.link_first_run.len() {
+        let fr = st.link_first_run[i]
+        if fr != NO_NODE && fr.to_u64() >= runs_n {
+            st.link_first_run[i] = NO_NODE
+        }
+        i += 1
+    }
+    while st.doc.links.len() > 0 {
+        let lid = st.doc.links.len().to_u32()
+        let lix = (lid - 1).to_u64()
+        if st.link_first_run[lix] == NO_NODE && !st.link_bare[lix] && !cmp_link_is_open(stack, lid, extra_open_link) {
+            cmp_pop_last_link(mut st, lid)
+        } else {
+            break
+        }
+    }
+}
+
+priv fn cmp_finalize_links(mut st: cmp_State) {
+    let n_links = st.doc.links.len()
+    if n_links == 0 { return }
+    let has_run: Vec<bool> = []
+    for _ in 0..n_links { has_run.push(false) }
+    for ri in 0..st.doc.runs.len() {
+        let lid = st.doc.runs[ri].link
+        if lid > 0 && (lid - 1).to_u64() < n_links {
+            has_run[(lid - 1).to_u64()] = true
+        }
+    }
+    let any_dead = false
+    for li in 0..n_links {
+        if !has_run[li] {
+            any_dead = true
+            break
+        }
+    }
+    if any_dead {
+        let remap: Vec<u32> = []
+        let kept: Vec<Link> = []
+        for li in 0..n_links {
+            if has_run[li] {
+                kept.push(Link {
+                    href: st.doc.links[li].href.clone(),
+                    kind: st.doc.links[li].kind,
+                    host: st.doc.links[li].host.clone(),
+                    flags: st.doc.links[li].flags,
+                    start: 0,
+                    end: 0,
+                })
+                remap.push(kept.len().to_u32())
+            } else {
+                remap.push(0)
+            }
+        }
+        st.doc.links = move kept
+        for ri in 0..st.doc.runs.len() {
+            let lid = st.doc.runs[ri].link
+            if lid > 0 {
+                let lix = (lid - 1).to_u64()
+                st.doc.runs[ri].link = if lix < remap.len() { remap[lix] } else { 0 }
+            }
+        }
+        for ii in 0..st.doc.images.len() {
+            let lid = st.doc.images[ii].link
+            if lid > 0 {
+                let lix = (lid - 1).to_u64()
+                st.doc.images[ii].link = if lix < remap.len() { remap[lix] } else { 0 }
+            }
+        }
+    }
+    let final_n = st.doc.links.len()
+    let seen: Vec<bool> = []
+    for _ in 0..final_n { seen.push(false) }
+    for ri in 0..st.doc.runs.len() {
+        let r = st.doc.runs[ri]
+        if r.link > 0 {
+            let lix = (r.link - 1).to_u64()
+            if lix < final_n {
+                if !seen[lix] {
+                    st.doc.links[lix].start = r.start
+                    seen[lix] = true
+                }
+                st.doc.links[lix].end = r.end
+            }
+        }
+    }
+}
+priv fn cmp_max_buf(st: cmp_State) -> u64 {
+    if st.reserve_bytes >= MAX_TEXT { 0 } else { MAX_TEXT - st.reserve_bytes }
+}
+
+priv fn cmp_open_block(mut st: cmp_State, stack: Vec<cmp_Frame>) -> bool {
+    if st.stopped { return false }
+    if st.blk_open { return true }
+    if st.doc.blocks.len() >= MAX_BLOCKS {
+        st.doc.truncated = true
+        st.stopped = true
+        return false
+    }
+    let top = stack[stack.len() - 1]
+    let kind: BlockKind = if top.in_pre {
+        .Pre
+    } else if top.heading_level > 0 {
+        .Heading { level: top.heading_level }
+    } else {
+        .Para
+    }
+    let marker: Marker = if top.item_slot != NO_NODE && top.item_slot.to_u64() < stack.len() {
+        stack[top.item_slot.to_u64()].item_marker
+    } else {
+        .None
+    }
+    let gap: u8 = if st.doc.blocks.len() == 0 { GAP_NONE } else { st.pending_gap }
+    let sep_len: u64 = if st.buf.len() == 0 {
+        0
+    } else if st.doc.blocks.len() == 0 || gap == GAP_PARA || gap == GAP_SECTION {
+        2
+    } else {
+        1
+    }
+    let pref_len = cmp_prefix_len(top.quote, top.indent, marker)
+    let limit = cmp_max_buf(st)
+    if st.buf.len() + sep_len + pref_len >= limit {
+        st.doc.truncated = true
+        st.stopped = true
+        return false
+    }
+    st.blk_open = true
+    st.blk_in_cell = false
+    st.blk_saved_buf = st.buf.len()
+    st.blk_run_at = st.doc.runs.len().to_u32()
+    st.blk_kind = kind
+    st.blk_quote = top.quote
+    st.blk_indent = top.indent
+    st.blk_marker = marker
+    st.blk_align = top.align
+    st.blk_gap = gap
+    st.blk_fill = top.block_fill
+    st.blk_item_slot = top.item_slot
+    st.pend_space = false
+    st.after_standin = false
+    st.force_new_run = false
+    if sep_len == 2 {
+        st.buf.push_str("\n\n")
+    } else if sep_len == 1 {
+        st.buf.push_byte('\n')
+    }
+    cmp_push_prefix(mut st.buf, top.quote, top.indent, marker)
+    st.blk_body_start = st.buf.len()
+    true
+}
+
+priv fn cmp_all_blank_bytes(buf: std.bytes.Bytes, from: u64, to: u64) -> bool {
+    let i = from
+    while i < to {
+        let b = buf.byte(i)
+        if is_space(b) {
+            i += 1
+        } else if b == 194 && i + 1 < to && buf.byte(i + 1) == 160 {
+            i += 2
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cmp_trim_current_runs(mut st: cmp_State, stack: Vec<cmp_Frame>, is_pre: bool, extra_open_link: u32) -> u64 {
+    let new_end = st.buf.len()
+    let run_base = st.blk_run_at.to_u64()
+    if is_pre {
+        while new_end > st.blk_body_start && is_space(st.buf.byte(new_end - 1)) {
+            new_end -= 1
+        }
+    } else {
+        let has_standin = false
+        let ri = run_base
+        while ri < st.doc.runs.len() {
+            if st.doc.runs[ri].image > 0 {
+                has_standin = true
+                break
+            }
+            ri += 1
+        }
+        if !has_standin && cmp_all_blank_bytes(st.buf, st.blk_body_start, new_end) {
+            new_end = st.blk_body_start
+        } else {
+            let cur_runs = st.doc.runs.len()
+            while new_end > st.blk_body_start && cur_runs > run_base {
+                let lr = st.doc.runs[cur_runs - 1]
+                if lr.image > 0 || lr.end.to_u64() < new_end { break }
+                if (lr.flags & INK_PRE) != 0 { break }
+                if st.buf.byte(new_end - 1) == ' ' {
+                    new_end -= 1
+                    while cur_runs > run_base && st.doc.runs[cur_runs - 1].start.to_u64() >= new_end {
+                        cur_runs -= 1
+                    }
+                } else if new_end >= st.blk_body_start + 2 && st.buf.byte(new_end - 2) == 194 && st.buf.byte(new_end - 1) == 160 {
+                    if lr.start.to_u64() <= new_end - 2 {
+                        new_end -= 2
+                        while cur_runs > run_base && st.doc.runs[cur_runs - 1].start.to_u64() >= new_end {
+                            cur_runs -= 1
+                        }
+                    } else {
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    st.buf.truncate(new_end)
+    while st.doc.runs.len() > run_base && st.doc.runs[st.doc.runs.len() - 1].start.to_u64() >= new_end {
+        let next_r = st.doc.runs.len() - 1
+        st.doc.runs.truncate(next_r)
+    }
+    if st.doc.runs.len() > run_base {
+        let last_ix = st.doc.runs.len() - 1
+        if st.doc.runs[last_ix].end.to_u64() > new_end {
+            st.doc.runs[last_ix].end = new_end.to_u32()
+        }
+    }
+    cmp_cleanup_orphan_links(mut st, stack, extra_open_link)
+    new_end
+}
+
+priv fn cmp_bare_run(st: cmp_State, r: Run) -> bool {
+    r.image > 0 && st.doc.images[(r.image - 1).to_u64()].bare
+}
+
+priv fn cmp_has_real_run(st: cmp_State, from_run: u64) -> bool {
+    for ri in from_run..st.doc.runs.len() {
+        let r = st.doc.runs[ri]
+        if cmp_bare_run(st, r) { continue }
+        if r.image != 0 || !cmp_all_blank_bytes(st.buf, r.start.to_u64(), r.end.to_u64()) { return true }
+    }
+    false
+}
+
+// Keep these out of the block count until all gap, marker and button decisions are done.
+priv fn cmp_record_side(mut st: cmp_State, blk: Block) {
+    let before = st.doc.blocks.len().to_u32()
+    let gap: u8 = if before == 0 && st.side.len() == 0 { GAP_NONE } else { GAP_PARA }
+    st.side.push(cmp_Side {
+        before,
+        block: Block { kind: .Para, marker: .None, gap, ..blk },
+    })
+}
+
+priv fn cmp_close_block(mut st: cmp_State, mut stack: Vec<cmp_Frame>) -> bool {
+    st.pend_space = false
+    st.after_standin = false
+    st.force_new_run = false
+    if !st.blk_open || st.blk_in_cell { return false }
+    st.blk_open = false
+    let is_pre = st.blk_kind is .Pre
+    let new_end = cmp_trim_current_runs(mut st, stack, is_pre, 0)
+    let run_base = st.blk_run_at.to_u64()
+    if st.doc.runs.len() <= run_base {
+        st.buf.truncate(st.blk_saved_buf)
+        return false
+    }
+    let run_n = (st.doc.runs.len() - run_base).to_u32()
+    let blk = Block {
+        kind: st.blk_kind,
+        start: st.blk_body_start.to_u32(),
+        end: new_end.to_u32(),
+        run_at: st.blk_run_at,
+        run_n,
+        quote: st.blk_quote,
+        indent: st.blk_indent,
+        marker: st.blk_marker,
+        align: st.blk_align,
+        gap: st.blk_gap,
+        fill: st.blk_fill,
+    }
+    if !is_pre && !cmp_has_real_run(st, run_base) {
+        cmp_record_side(mut st, blk)
+        return false
+    }
+    if st.blk_item_slot != NO_NODE && st.blk_item_slot.to_u64() < stack.len() {
+        stack[st.blk_item_slot.to_u64()].item_marker = Marker.None
+    }
+    st.pending_gap = GAP_NONE
+    st.doc.blocks.push(blk)
+    true
+}
+
+priv fn cmp_abort_on_limit(mut st: cmp_State, mut stack: Vec<cmp_Frame>) {
+    st.doc.truncated = true
+    st.stopped = true
+    if st.blk_open && !st.blk_in_cell {
+        let _ = cmp_close_block(mut st, mut stack)
+    }
+}
+
+priv fn cmp_write_styled_bytes(
+    mut st: cmp_State,
+    mut stack: Vec<cmp_Frame>,
+    src: str,
+    from: u64,
+    count: u64,
+    r_flags: u16,
+    r_size: u8,
+    r_color: u32,
+    r_fill: u32,
+    r_link: u32
+) -> bool {
+    if st.stopped || count == 0 { return false }
+    if !st.blk_open {
+        if !cmp_open_block(mut st, stack) { return false }
+    }
+    let run_base = st.blk_run_at.to_u64()
+    let has_runs = st.doc.runs.len() > run_base
+    let write_sp = st.pend_space && has_runs
+    st.pend_space = false
+    let sp_bytes: u64 = if write_sp { 1 } else { 0 }
+    let limit = cmp_max_buf(st)
+    if st.buf.len() + sp_bytes + count > limit {
+        cmp_abort_on_limit(mut st, mut stack)
+        return false
+    }
+    if write_sp {
+        if !st.after_standin {
+            let last_ix = st.doc.runs.len() - 1
+            st.buf.push_byte(' ')
+            st.doc.runs[last_ix].end += 1
+        } else {
+            if st.doc.runs.len() >= MAX_RUNS {
+                cmp_abort_on_limit(mut st, mut stack)
+                return false
+            }
+            let sp_start = st.buf.len().to_u32()
+            st.buf.push_byte(' ')
+            let r_ix = st.doc.runs.len().to_u32()
+            st.doc.runs.push(Run {
+                start: sp_start,
+                end: st.buf.len().to_u32(),
+                flags: r_flags,
+                size: r_size,
+                color: r_color,
+                fill: r_fill,
+                link: r_link,
+                image: 0,
+            })
+            cmp_note_link_run(mut st, r_link, r_ix)
+            st.after_standin = false
+            st.force_new_run = false
+        }
+    }
+    let can_extend = false
+    if st.doc.runs.len() > run_base && !st.after_standin && !st.force_new_run {
+        let lr = st.doc.runs[st.doc.runs.len() - 1]
+        if lr.image == 0 && lr.end.to_u64() == st.buf.len()
+            && lr.flags == r_flags && lr.size == r_size
+            && lr.color == r_color && lr.fill == r_fill && lr.link == r_link {
+            can_extend = true
+        }
+    }
+    if can_extend {
+        st.buf.push_str_range(src, from, count)
+        let last_ix = st.doc.runs.len() - 1
+        st.doc.runs[last_ix].end = st.buf.len().to_u32()
+    } else {
+        if st.doc.runs.len() >= MAX_RUNS {
+            cmp_abort_on_limit(mut st, mut stack)
+            return false
+        }
+        let r_start = st.buf.len().to_u32()
+        st.buf.push_str_range(src, from, count)
+        let r_ix = st.doc.runs.len().to_u32()
+        st.doc.runs.push(Run {
+            start: r_start,
+            end: st.buf.len().to_u32(),
+            flags: r_flags,
+            size: r_size,
+            color: r_color,
+            fill: r_fill,
+            link: r_link,
+            image: 0,
+        })
+        cmp_note_link_run(mut st, r_link, r_ix)
+        st.after_standin = false
+        st.force_new_run = false
+    }
+    true
+}
+
+priv fn cmp_push_standin(
+    mut st: cmp_State,
+    mut stack: Vec<cmp_Frame>,
+    label: str,
+    img_id: u32,
+    r_link: u32
+) -> bool {
+    if st.stopped || label.len() == 0 { return false }
+    if !st.blk_open {
+        if !cmp_open_block(mut st, stack) { return false }
+    }
+    let run_base = st.blk_run_at.to_u64()
+    let has_runs = st.doc.runs.len() > run_base
+    let write_sp = st.pend_space && has_runs
+    st.pend_space = false
+    let sp_bytes: u64 = if write_sp { 1 } else { 0 }
+    let extra_runs: u64 = if write_sp && st.after_standin { 2 } else { 1 }
+    let limit = cmp_max_buf(st)
+    if st.buf.len() + sp_bytes + 2 + label.len() > limit || st.doc.runs.len() + extra_runs > MAX_RUNS {
+        cmp_abort_on_limit(mut st, mut stack)
+        return false
+    }
+    if write_sp {
+        if !st.after_standin {
+            let last_ix = st.doc.runs.len() - 1
+            st.buf.push_byte(' ')
+            st.doc.runs[last_ix].end += 1
+        } else {
+            let sp_start = st.buf.len().to_u32()
+            st.buf.push_byte(' ')
+            let sp_ix = st.doc.runs.len().to_u32()
+            st.doc.runs.push(Run {
+                start: sp_start,
+                end: st.buf.len().to_u32(),
+                flags: 0,
+                size: 0,
+                color: 0,
+                fill: 0,
+                link: r_link,
+                image: 0,
+            })
+            cmp_note_link_run(mut st, r_link, sp_ix)
+        }
+    }
+    st.buf.push_byte('[')
+    let r_start = st.buf.len().to_u32()
+    st.buf.push_str(label)
+    let r_end = st.buf.len().to_u32()
+    st.buf.push_byte(']')
+    let r_ix = st.doc.runs.len().to_u32()
+    st.doc.runs.push(Run {
+        start: r_start,
+        end: r_end,
+        flags: 0,
+        size: 0,
+        color: 0,
+        fill: 0,
+        link: r_link,
+        image: img_id,
+    })
+    cmp_note_link_run(mut st, r_link, r_ix)
+    let img_ix = (img_id - 1).to_u64()
+    if img_ix < st.doc.images.len() {
+        st.doc.images[img_ix].shown = true
+        st.doc.images[img_ix].start = r_start
+        st.doc.images[img_ix].end = r_end
+    }
+    st.pre_drop_lf = false
+    st.after_standin = true
+    st.force_new_run = false
+    true
+}
+
+priv fn cmp_push_bare(mut st: cmp_State, stack: Vec<cmp_Frame>, img_id: u32, r_link: u32) {
+    if st.doc.runs.len() >= MAX_RUNS { return }
+    let top = stack[stack.len() - 1]
+    let sep_len: u64 = if st.blk_open || st.buf.len() == 0 { 0 } else { 2 }
+    let pref_len: u64 = if st.blk_open { 0 } else { cmp_prefix_len(top.quote, top.indent, Marker.None) }
+    if st.buf.len() + sep_len + pref_len + 7 > cmp_max_buf(st) { return }
+    if !st.blk_open {
+        if sep_len == 2 { st.buf.push_str("\n\n") }
+        cmp_push_prefix(mut st.buf, top.quote, top.indent, Marker.None)
+    }
+
+    let start = st.buf.len().to_u32()
+    st.buf.push_str("[Image]")
+    let end = st.buf.len().to_u32()
+    let r_start = start + 1
+    let r_end = end - 1
+    let run_at = st.doc.runs.len().to_u32()
+    st.doc.runs.push(Run {
+        start: r_start,
+        end: r_end,
+        flags: 0,
+        size: 0,
+        color: 0,
+        fill: 0,
+        link: r_link,
+        image: img_id,
+    })
+    let img_ix = (img_id - 1).to_u64()
+    st.doc.images[img_ix].shown = true
+    st.doc.images[img_ix].bare = true
+    st.doc.images[img_ix].start = r_start
+    st.doc.images[img_ix].end = r_end
+    if r_link > 0 && (r_link - 1).to_u64() < st.link_bare.len() { st.link_bare[(r_link - 1).to_u64()] = true }
+
+    if st.blk_open {
+        st.after_standin = true
+        st.force_new_run = false
+    } else {
+        cmp_record_side(mut st, Block {
+            kind: .Para,
+            start,
+            end,
+            run_at,
+            run_n: 1,
+            quote: top.quote,
+            indent: top.indent,
+            align: top.align,
+            fill: top.block_fill,
+        })
+    }
+}
+
+priv fn cmp_upper_byte(b: u8) -> str {
+    match b {
+        'a' => "A", 'b' => "B", 'c' => "C", 'd' => "D", 'e' => "E", 'f' => "F",
+        'g' => "G", 'h' => "H", 'i' => "I", 'j' => "J", 'k' => "K", 'l' => "L",
+        'm' => "M", 'n' => "N", 'o' => "O", 'p' => "P", 'q' => "Q", 'r' => "R",
+        's' => "S", 't' => "T", 'u' => "U", 'v' => "V", 'w' => "W", 'x' => "X",
+        'y' => "Y", 'z' => "Z",
+        _ => ""
+    }
+}
+
+priv fn cmp_handle_text(
+    dom: Dom,
+    mut st: cmp_State,
+    mut stack: Vec<cmp_Frame>,
+    node: Node,
+    in_pre_mode: bool,
+    inline_fill: u32,
+    link_id: u32,
+    link_fill: u32,
+    heading_level: u8,
+    heading_unstyled_px: u16
+) {
+    if st.stopped { return }
+    let (a, b) = cmp_slice(dom.text, node.text)
+    if a >= b { return }
+    let base_flags = if st.blk_in_cell { node.ink.flags & (65535 - INK_PRE) } else { node.ink.flags }
+    let r_fill = if link_id > 0 && link_fill != 0 { link_fill } else { inline_fill }
+    let r_flags = if link_id > 0 && link_fill != 0 { base_flags | RUN_BUTTON } else { base_flags }
+    let r_size = cmp_run_size(node.ink, st.denom, heading_level, heading_unstyled_px)
+    let r_color = node.ink.color
+    let is_upper = (base_flags & INK_UPPER) != 0
+    let is_ink_pre = !st.blk_in_cell && (node.ink.flags & INK_PRE) != 0
+
+    if in_pre_mode {
+        let i = a
+        while i < b && !st.stopped {
+            let (c, cn) = char_at(dom.text, i)
+            let step = if i + cn > b { b - i } else { cn }
+            if unseen(c) {
+                i += step
+                continue
+            }
+            if st.pre_drop_lf {
+                st.pre_drop_lf = false
+                if c == 10 {
+                    i += step
+                    continue
+                }
+                if c == 13 {
+                    if i + 1 < b && dom.text.byte(i + 1) == '\n' { i += 2 } else { i += 1 }
+                    continue
+                }
+            }
+            if c == 9 {
+                let _ = cmp_write_styled_bytes(mut st, mut stack, "    ", 0, 4, r_flags, r_size, r_color, r_fill, link_id)
+                i += step
+            } else if c == 13 {
+                let _ = cmp_write_styled_bytes(mut st, mut stack, "\n", 0, 1, r_flags, r_size, r_color, r_fill, link_id)
+                if i + 1 < b && dom.text.byte(i + 1) == '\n' { i += 2 } else { i += 1 }
+            } else if c == 12 {
+                let _ = cmp_write_styled_bytes(mut st, mut stack, " ", 0, 1, r_flags, r_size, r_color, r_fill, link_id)
+                i += step
+            } else if c < 32 && c != 10 {
+                i += step
+            } else if is_upper && c >= 97 && c <= 122 {
+                let up = cmp_upper_byte(c.to_u8())
+                let _ = cmp_write_styled_bytes(mut st, mut stack, up, 0, 1, r_flags, r_size, r_color, r_fill, link_id)
+                i += step
+            } else {
+                let _ = cmp_write_styled_bytes(mut st, mut stack, dom.text, i, step, r_flags, r_size, r_color, r_fill, link_id)
+                i += step
+            }
+        }
+        return
+    }
+
+    if is_ink_pre {
+        let i = a
+        while i < b && !st.stopped {
+            let (c, cn) = char_at(dom.text, i)
+            let step = if i + cn > b { b - i } else { cn }
+            if unseen(c) {
+                i += step
+                continue
+            }
+            if c == 10 || c == 13 {
+                if st.blk_in_cell {
+                    st.pend_space = true
+                } else {
+                    let had = cmp_close_block(mut st, mut stack)
+                    if !had {
+                        cmp_raise_gap(st.doc.blocks.len() > 0, mut st.pending_gap, GAP_PARA)
+                    }
+                }
+                if c == 13 && i + 1 < b && dom.text.byte(i + 1) == '\n' { i += 2 } else { i += step }
+            } else if c == 9 {
+                let _ = cmp_write_styled_bytes(mut st, mut stack, "    ", 0, 4, r_flags, r_size, r_color, r_fill, link_id)
+                i += step
+            } else if c == 12 {
+                let _ = cmp_write_styled_bytes(mut st, mut stack, " ", 0, 1, r_flags, r_size, r_color, r_fill, link_id)
+                i += step
+            } else if c < 32 {
+                i += step
+            } else if is_upper && c >= 97 && c <= 122 {
+                let up = cmp_upper_byte(c.to_u8())
+                let _ = cmp_write_styled_bytes(mut st, mut stack, up, 0, 1, r_flags, r_size, r_color, r_fill, link_id)
+                i += step
+            } else {
+                let _ = cmp_write_styled_bytes(mut st, mut stack, dom.text, i, step, r_flags, r_size, r_color, r_fill, link_id)
+                i += step
+            }
+        }
+        return
+    }
+
+    let i = a
+    while i < b && !st.stopped {
+        let b0 = dom.text.byte(i)
+        if b0 < 128 {
+            if is_space(b0) {
+                st.pend_space = true
+                i += 1
+            } else if b0 < 32 || b0 == 127 {
+                i += 1
+            } else if is_upper && b0 >= 'a' && b0 <= 'z' {
+                let up = cmp_upper_byte(b0)
+                let _ = cmp_write_styled_bytes(mut st, mut stack, up, 0, 1, r_flags, r_size, r_color, r_fill, link_id)
+                i += 1
+            } else {
+                let run_start = i
+                i += 1
+                while i < b {
+                    let bn = dom.text.byte(i)
+                    if bn >= 128 || is_space(bn) || bn < 32 || bn == 127 || (is_upper && bn >= 'a' && bn <= 'z') {
+                        break
+                    }
+                    i += 1
+                }
+                let _ = cmp_write_styled_bytes(mut st, mut stack, dom.text, run_start, i - run_start, r_flags, r_size, r_color, r_fill, link_id)
+            }
+        } else {
+            let (c, cn) = char_at(dom.text, i)
+            let step = if i + cn > b { b - i } else { cn }
+            if !unseen(c) && !cmp_is_ctrl(c) {
+                let _ = cmp_write_styled_bytes(mut st, mut stack, dom.text, i, step, r_flags, r_size, r_color, r_fill, link_id)
+            }
+            i += step
+        }
+    }
+}
+
+priv fn cmp_emit_rule(mut st: cmp_State, stack: Vec<cmp_Frame>) {
+    if st.stopped { return }
+    if st.doc.blocks.len() >= MAX_BLOCKS {
+        st.doc.truncated = true
+        st.stopped = true
+        return
+    }
+    let top = stack[stack.len() - 1]
+    let gap: u8 = if st.doc.blocks.len() == 0 { GAP_NONE } else {
+        if st.pending_gap > GAP_PARA { st.pending_gap } else { GAP_PARA }
+    }
+    let sep_len: u64 = if st.buf.len() == 0 { 0 } else { 2 }
+    let pref_len = cmp_prefix_len(top.quote, top.indent, Marker.None)
+    let limit = cmp_max_buf(st)
+    if st.buf.len() + sep_len + pref_len + 3 > limit {
+        st.doc.truncated = true
+        st.stopped = true
+        return
+    }
+    if sep_len == 2 { st.buf.push_str("\n\n") }
+    cmp_push_prefix(mut st.buf, top.quote, top.indent, Marker.None)
+    let pos = st.buf.len().to_u32()
+    st.buf.push_str("---")
+    let run_at = st.doc.runs.len().to_u32()
+    st.doc.blocks.push(Block {
+        kind: .Rule,
+        start: pos,
+        end: pos,
+        run_at,
+        run_n: 0,
+        quote: top.quote,
+        indent: top.indent,
+        marker: .None,
+        align: ALIGN_START,
+        gap,
+        fill: 0,
+    })
+    st.pending_gap = GAP_PARA
+}
+
+priv fn cmp_record_hidden_images(dom: Dom, mut st: cmp_State, from_ix: u64, end_ix: u64) {
+    let j = from_ix
+    while j < end_ix {
+        let n = dom.nodes[j]
+        if n.tag is .Image {
+            let src = cmp_clean_href(dom.text, n.href, true)
+            let alt = cmp_clean_label(dom.text, n.label, 200)
+            let kind = image_kind(src)
+            let is_tracker = kind is .Remote
+            if is_tracker { st.doc.trackers += 1 }
+            if st.doc.images.len() < MAX_IMAGES {
+                st.doc.images.push(Image {
+                    src,
+                    alt,
+                    kind,
+                    w: n.w,
+                    h: n.h,
+                    tracker: is_tracker,
+                    shown: false,
+                    link: 0,
+                    start: 0,
+                    end: 0,
+                })
+            } else {
+                st.doc.truncated = true
+            }
+        }
+        j += 1
+    }
+}
+
+priv fn cmp_link_has_later_run(dom: Dom, after_ix: u64, link_end: u64) -> bool {
+    let j = after_ix
+    while j < link_end {
+        let n = dom.nodes[j]
+        let je = cmp_node_end(dom, j, link_end)
+        if (n.flags & BOX_HIDDEN) != 0 {
+            j = je
+            continue
+        }
+        if n.tag is .Text {
+            let (a, b) = cmp_slice(dom.text, n.text)
+            let k = a
+            while k < b {
+                let (c, cn) = char_at(dom.text, k)
+                let step = if k + cn > b { b - k } else { cn }
+                if !unseen(c) && !cmp_is_ctrl(c) && c != 160 && !(c < 128 && is_space(c.to_u8())) {
+                    return true
+                }
+                k += step
+            }
+        } else if n.tag is .Image {
+            let src = cmp_clean_href(dom.text, n.href, true)
+            let alt = cmp_clean_label(dom.text, n.label, 200)
+            let kind = image_kind(src)
+            let is_i2 = cmp_tracker(kind, src, n)
+            let is_i3 = ((n.flags & BOX_ALT) != 0 && alt.len() == 0)
+                || (n.w > 0 && n.h > 0 && n.w <= 36 && n.h <= 36 && alt.len() == 0)
+                || (n.w > 0 && n.w <= 2) || (n.h > 0 && n.h <= 2)
+            if !is_i2 && !is_i3 && (alt.len() > 0 || cmp_local(kind)) { return true }
+        }
+        j += 1
+    }
+    false
+}
+
+priv fn cmp_handle_image(
+    dom: Dom,
+    mut st: cmp_State,
+    mut stack: Vec<cmp_Frame>,
+    img_ix: u64,
+    link_id: u32,
+    link_node: u32,
+    in_cell: bool
+) {
+    let n = dom.nodes[img_ix]
+    let src = cmp_clean_href(dom.text, n.href, true)
+    let alt = cmp_clean_label(dom.text, n.label, 200)
+    let kind = image_kind(src)
+    let is_i2 = cmp_tracker(kind, src, n)
+    if is_i2 {
+        st.doc.trackers += 1
+    } else if kind is .Remote {
+        st.doc.blocked_images += 1
+    }
+    let stored = st.doc.images.len() < MAX_IMAGES
+    let img_id: u32 = if stored { (st.doc.images.len() + 1).to_u32() } else { 0 }
+    if stored {
+        st.doc.images.push(Image {
+            src,
+            alt: alt.clone(),
+            kind,
+            w: n.w,
+            h: n.h,
+            tracker: is_i2,
+            shown: false,
+            link: link_id,
+            start: 0,
+            end: 0,
+        })
+    } else {
+        st.doc.truncated = true
+    }
+    if is_i2 || !stored || st.stopped { return }
+    let bare = kind is .Remote && alt.len() == 0 && !stack[stack.len() - 1].in_pre
+        && (n.w > 0 || n.h > 0)
+        && !(n.w > 0 && n.w <= 36) && !(n.h > 0 && n.h <= 36)
+    let is_i3 = ((n.flags & BOX_ALT) != 0 && alt.len() == 0)
+        || (n.w > 0 && n.h > 0 && n.w <= 36 && n.h <= 36 && alt.len() == 0)
+        || (n.w > 0 && n.w <= 2) || (n.h > 0 && n.h <= 2)
+    if !is_i3 {
+        let standin_label = ""
+        if alt.len() > 0 {
+            standin_label = alt
+        } else if link_id > 0 && link_node != NO_NODE && link_node.to_u64() < dom.nodes.len() {
+            let lix = (link_id - 1).to_u64()
+            let already_has_run = lix < st.link_first_run.len() && st.link_first_run[lix] != NO_NODE
+            if !already_has_run {
+                let lend = cmp_node_end(dom, link_node.to_u64(), dom.nodes.len())
+                if !cmp_link_has_later_run(dom, img_ix + 1, lend) {
+                    let ltitle = cmp_clean_label(dom.text, dom.nodes[link_node.to_u64()].label, 200)
+                    standin_label = if ltitle.len() > 0 { ltitle } else { "Image" }
+                }
+            }
+        }
+        if standin_label.len() == 0 && cmp_local(kind) { standin_label = "Image" }
+        if standin_label.len() > 0 {
+            let own_block = !in_cell && !stack[stack.len() - 1].in_pre && n.is_block()
+            if own_block {
+                let _ = cmp_close_block(mut st, mut stack)
+            }
+            let _ = cmp_push_standin(mut st, mut stack, standin_label, img_id, link_id)
+            if own_block {
+                let _ = cmp_close_block(mut st, mut stack)
+            }
+            return
+        }
+    }
+    if bare { cmp_push_bare(mut st, stack, img_id, link_id) }
+}
+
+priv fn cmp_open_link(dom: Dom, mut st: cmp_State, node_ix: u64) -> u32 {
+    let n = dom.nodes[node_ix]
+    let href = cmp_clean_href(dom.text, n.href, false)
+    if href.len() == 0 { return 0 }
+    if st.doc.links.len() >= MAX_LINKS {
+        st.doc.truncated = true
+        return 0
+    }
+    let kind = link_kind(href)
+    let host = link_host(href)
+    st.doc.links.push(Link {
+        href,
+        kind,
+        host,
+        flags: 0,
+        start: 0,
+        end: 0,
+    })
+    st.link_first_run.push(NO_NODE)
+    st.link_bare.push(false)
+    st.doc.links.len().to_u32()
+}
+
+priv fn cmp_close_link(mut st: cmp_State, link_id: u32) {
+    if link_id == 0 { return }
+    let lix = (link_id - 1).to_u64()
+    if lix >= st.doc.links.len() || st.link_bare[lix] { return }
+    let fr = st.link_first_run[lix]
+    if fr == NO_NODE || fr.to_u64() >= st.doc.runs.len() {
+        if link_id.to_u64() == st.doc.links.len() {
+            cmp_pop_last_link(mut st, link_id)
+        }
+    }
+}
+
+priv fn cmp_apply_t2_button(mut st: cmp_State, node: Node, node_ix: u64, blocks_at_entry: u32) {
+    if node_ix == 0 { return }
+    if !(node.tag is .Cell | .HeadCell | .Block) { return }
+    let c_fill = cmp_keep_fill(node.fill)
+    if c_fill == 0 { return }
+    if st.doc.blocks.len() != blocks_at_entry.to_u64() + 1 { return }
+    let b_ix = blocks_at_entry.to_u64()
+    let blk = st.doc.blocks[b_ix]
+    if !(blk.kind is .Para) || blk.fill != c_fill || blk.run_n == 0 { return }
+    let r0 = blk.run_at.to_u64()
+    let r1 = r0 + blk.run_n.to_u64()
+    if r1 > st.doc.runs.len() { return }
+    let lid: u32 = 0
+    for ri in r0..r1 {
+        let r = st.doc.runs[ri]
+        if cmp_bare_run(st, r) { continue }
+        if r.link == 0 || r.image != 0 { return }
+        if lid == 0 { lid = r.link } else if r.link != lid { return }
+    }
+    if lid == 0 { return }
+    let lix = (lid - 1).to_u64()
+    if lix < st.link_first_run.len() && st.link_first_run[lix].to_u64() < r0 { return }
+    for k in r0..r1 {
+        if cmp_bare_run(st, st.doc.runs[k]) { continue }
+        st.doc.runs[k].flags = st.doc.runs[k].flags | RUN_BUTTON
+        if st.doc.runs[k].fill == 0 { st.doc.runs[k].fill = c_fill }
+    }
+    st.doc.blocks[b_ix].fill = 0
+}
+
+// ---- Table Classification & Emission (Rule T, T1) ----
+
+@derive(Copy)
+priv struct cmp_TablePlan {
+    is_data: bool = false
+    cols: u32 = 0
+    rows: u32 = 0
+    head: u32 = 0
+    ruled: bool = false
+}
+
+priv fn cmp_measure_cell_for_table(dom: Dom, cell_ix: u64, cell_end: u64) -> (bool, u64) {
+    let bytes: u64 = 0
+    let pend = false
+    let j = cell_ix + 1
+    while j < cell_end {
+        let n = dom.nodes[j]
+        let je = cmp_node_end(dom, j, cell_end)
+        if (n.flags & BOX_HIDDEN) != 0 {
+            j = je
+            continue
+        }
+        if n.tag is .Table | .List | .OList | .Heading | .Pre | .Quote | .Rule {
+            return (false, 0)
+        }
+        if n.is_block() || (n.tag is .Break) {
+            if bytes > 0 { pend = true }
+        }
+        if n.tag is .Text {
+            let (a, b) = cmp_slice(dom.text, n.text)
+            let k = a
+            while k < b {
+                let (c, cn) = char_at(dom.text, k)
+                let step = if k + cn > b { b - k } else { cn }
+                if !unseen(c) {
+                    if c < 128 && is_space(c.to_u8()) {
+                        if bytes > 0 { pend = true }
+                    } else if !cmp_is_ctrl(c) {
+                        if pend {
+                            bytes += 1
+                            pend = false
+                        }
+                        bytes += step
+                        if bytes > 600 { return (false, bytes) }
+                    }
+                }
+                k += step
+            }
+        } else if n.tag is .Image {
+            let src = cmp_clean_href(dom.text, n.href, true)
+            let alt = cmp_clean_label(dom.text, n.label, 200)
+            let kind = image_kind(src)
+            let is_i2 = cmp_tracker(kind, src, n)
+            let is_i3 = ((n.flags & BOX_ALT) != 0 && alt.len() == 0)
+                || (n.w > 0 && n.h > 0 && n.w <= 36 && n.h <= 36 && alt.len() == 0)
+                || (n.w > 0 && n.w <= 2) || (n.h > 0 && n.h <= 2)
+            let label_len: u64 = if alt.len() > 0 { alt.len() } else if cmp_local(kind) { 5 } else { 0 }
+            if !is_i2 && !is_i3 && label_len > 0 {
+                if pend && bytes > 0 {
+                    bytes += 1
+                    pend = false
+                }
+                bytes += label_len
+                if bytes > 600 { return (false, bytes) }
+            }
+        }
+        j += 1
+    }
+    if bytes == 0 {
+        return (true, 0)
+    }
+    // Check if cell text was only U+00A0
+    let has_non_nbsp = false
+    let m = cell_ix + 1
+    while m < cell_end && !has_non_nbsp {
+        let mn = dom.nodes[m]
+        let me = cmp_node_end(dom, m, cell_end)
+        if (mn.flags & BOX_HIDDEN) != 0 {
+            m = me
+            continue
+        }
+        if mn.tag is .Image {
+            has_non_nbsp = true
+        } else if mn.tag is .Text {
+            let (a, b) = cmp_slice(dom.text, mn.text)
+            let k = a
+            while k < b {
+                let (c, cn) = char_at(dom.text, k)
+                let step = if k + cn > b { b - k } else { cn }
+                if !unseen(c) && !cmp_is_ctrl(c) && c != 160 && !(c < 128 && is_space(c.to_u8())) {
+                    has_non_nbsp = true
+                    break
+                }
+                k += step
+            }
+        }
+        m += 1
+    }
+    if !has_non_nbsp { (true, 0) } else { (true, bytes) }
+}
+
+priv fn cmp_classify_table(dom: Dom, tbl_ix: u64, tbl_end: u64, cur_tables: u64) -> cmp_TablePlan {
+    let plan = cmp_TablePlan {}
+    if cur_tables >= MAX_TABLES { return plan }
+    let tbl = dom.nodes[tbl_ix]
+    if (tbl.flags & BOX_PRESENTATION) != 0 { return plan }
+
+    let has_caption = false
+    let has_th = false
+    let has_box_head = false
+    let has_border = (tbl.flags & BOX_BORDER) != 0
+    let rows: u64 = 0
+    let max_cols: u64 = 0
+    let min_cols: u64 = 4294967295
+    let total_cells: u64 = 0
+    let non_empty_cells: u64 = 0
+    let max_cell_bytes: u64 = 0
+    let head_rows: u64 = 0
+    let counting_head = true
+
+    let c = tbl_ix + 1
+    while c < tbl_end {
+        let cn = dom.nodes[c]
+        let ce = cmp_node_end(dom, c, tbl_end)
+        if (cn.flags & BOX_HIDDEN) != 0 {
+            c = ce
+            continue
+        }
+        if cn.tag is .Caption {
+            has_caption = true
+            let d = c + 1
+            while d < ce {
+                let dn = dom.nodes[d]
+                let de = cmp_node_end(dom, d, ce)
+                if (dn.flags & BOX_HIDDEN) != 0 {
+                    d = de
+                    continue
+                }
+                if dn.tag is .Table { return plan }
+                d += 1
+            }
+        } else if cn.tag is .Row {
+            let row_cols: u64 = 0
+            let row_cells: u64 = 0
+            let all_th = true
+            let rc = c + 1
+            while rc < ce {
+                let rcn = dom.nodes[rc]
+                let rce = cmp_node_end(dom, rc, ce)
+                if (rcn.flags & BOX_HIDDEN) != 0 {
+                    rc = rce
+                    continue
+                }
+                if !(rcn.tag is .Cell | .HeadCell) { return plan }
+                let span: u64 = if rcn.n == 0 { 1 } else { rcn.n.to_u64() }
+                row_cols += span
+                if row_cols > MAX_TABLE_COLS { return plan }
+                row_cells += 1
+                if rcn.tag is .HeadCell {
+                    has_th = true
+                } else {
+                    all_th = false
+                }
+                let (ok_cell, cbytes) = cmp_measure_cell_for_table(dom, rc, rce)
+                if !ok_cell { return plan }
+                total_cells += 1
+                if cbytes > 0 { non_empty_cells += 1 }
+                if cbytes > max_cell_bytes { max_cell_bytes = cbytes }
+                rc = rce
+            }
+            if row_cells > 0 {
+                rows += 1
+                if rows > MAX_TABLE_ROWS { return plan }
+                if row_cols > max_cols { max_cols = row_cols }
+                if row_cols < min_cols { min_cols = row_cols }
+                let row_is_head = (cn.flags & BOX_HEAD) != 0 || all_th
+                if (cn.flags & BOX_HEAD) != 0 { has_box_head = true }
+                if counting_head {
+                    if row_is_head { head_rows += 1 } else { counting_head = false }
+                }
+            }
+        } else {
+            return plan
+        }
+        c = ce
+    }
+
+    if rows < 2 || max_cols < 2 || max_cols > MAX_TABLE_COLS || non_empty_cells == 0 {
+        return plan
+    }
+    let grid_evidence = rows >= 3 && min_cols == max_cols
+        && non_empty_cells * 3 >= total_cells * 2 && max_cell_bytes <= 80
+    if !(has_th || has_caption || has_box_head || has_border || grid_evidence) {
+        return plan
+    }
+    cmp_TablePlan {
+        is_data: true,
+        cols: max_cols.to_u32(),
+        rows: rows.to_u32(),
+        head: head_rows.to_u32(),
+        ruled: has_border,
+    }
+}
+
+@derive(Copy)
+priv struct cmp_CellFrame {
+    end_ix: u32 = 0
+    inline_fill: u32 = 0
+    link: u32 = 0
+    link_fill: u32 = 0
+    link_node: u32 = 4294967295
+}
+
+priv fn cmp_fill_inline_subtree(
+    dom: Dom,
+    mut st: cmp_State,
+    mut outer_stack: Vec<cmp_Frame>,
+    root_ix: u64,
+    root_end: u64
+) {
+    let cstack: Vec<cmp_CellFrame> = []
+    cstack.push(cmp_CellFrame {
+        end_ix: root_end.to_u32(),
+        inline_fill: 0,
+        link: 0,
+        link_fill: 0,
+        link_node: NO_NODE,
+    })
+    let j = root_ix + 1
+    while j < root_end {
+        while cstack.len() > 1 && j >= cstack[cstack.len() - 1].end_ix.to_u64() {
+            let popped = cstack[cstack.len() - 1]
+            cstack.truncate(cstack.len() - 1)
+            if popped.link > 0 && popped.link != cstack[cstack.len() - 1].link {
+                cmp_close_link(mut st, popped.link)
+            }
+        }
+        let n = dom.nodes[j]
+        let je = cmp_node_end(dom, j, cstack[cstack.len() - 1].end_ix.to_u64())
+        if (n.flags & BOX_HIDDEN) != 0 {
+            st.doc.hidden += 1
+            cmp_record_hidden_images(dom, mut st, j, je)
+            j = je
+            continue
+        }
+        if st.stopped {
+            // Still record images/hidden counts? Rule X says stop cleanly and emit nothing more.
+            break
+        }
+        let cur = cstack[cstack.len() - 1]
+        if n.tag is .Text {
+            cmp_handle_text(dom, mut st, mut outer_stack, n, false, cur.inline_fill, cur.link, cur.link_fill, 0, 0)
+            j += 1
+        } else if n.tag is .Break {
+            st.pend_space = true
+            j += 1
+        } else if n.tag is .Rule {
+            st.pend_space = true
+            j += 1
+        } else if n.tag is .Image {
+            if n.is_block() { st.pend_space = true }
+            cmp_handle_image(dom, mut st, mut outer_stack, j, cur.link, cur.link_node, true)
+            if n.is_block() { st.pend_space = true }
+            j += 1
+        } else {
+            if n.is_block() { st.pend_space = true }
+            let next_link = cur.link
+            let next_link_node = cur.link_node
+            let next_inline_fill = cur.inline_fill
+            let next_link_fill = cur.link_fill
+            let own_fill = cmp_keep_fill(n.fill)
+            if n.tag is .Link {
+                let opened = cmp_open_link(dom, mut st, j)
+                if opened > 0 {
+                    next_link = opened
+                    next_link_node = j.to_u32()
+                    next_link_fill = own_fill
+                    if own_fill != 0 { next_inline_fill = own_fill }
+                }
+            } else if n.is_block() {
+                next_inline_fill = 0
+                if next_link == 0 { next_link_fill = 0 }
+            } else if own_fill != 0 {
+                next_inline_fill = own_fill
+                if next_link > 0 { next_link_fill = own_fill }
+            }
+            cstack.push(cmp_CellFrame {
+                end_ix: je.to_u32(),
+                inline_fill: next_inline_fill,
+                link: next_link,
+                link_fill: next_link_fill,
+                link_node: next_link_node,
+            })
+            j += 1
+        }
+    }
+    while cstack.len() > 1 {
+        let popped = cstack[cstack.len() - 1]
+        cstack.truncate(cstack.len() - 1)
+        if popped.link > 0 && popped.link != cstack[cstack.len() - 1].link {
+            cmp_close_link(mut st, popped.link)
+        }
+    }
+}
+
+priv fn cmp_emit_data_table(
+    dom: Dom,
+    mut st: cmp_State,
+    mut stack: Vec<cmp_Frame>,
+    tbl_ix: u64,
+    tbl_end: u64,
+    plan: cmp_TablePlan
+) {
+    // 1. Emit any visible Caption children before the table as Para blocks; process hidden direct children too.
+    let c = tbl_ix + 1
+    while c < tbl_end && !st.stopped {
+        let cn = dom.nodes[c]
+        let ce = cmp_node_end(dom, c, tbl_end)
+        if (cn.flags & BOX_HIDDEN) != 0 {
+            st.doc.hidden += 1
+            cmp_record_hidden_images(dom, mut st, c, ce)
+            c = ce
+            continue
+        }
+        if cn.tag is .Caption {
+            cmp_raise_gap(st.doc.blocks.len() > 0, mut st.pending_gap, GAP_PARA)
+            if !cmp_open_block(mut st, stack) { return }
+            st.blk_align = cn.ink.align
+            cmp_fill_inline_subtree(dom, mut st, mut stack, c, ce)
+            let emitted = cmp_close_block(mut st, mut stack)
+            if emitted {
+                cmp_raise_gap(st.doc.blocks.len() > 0, mut st.pending_gap, GAP_PARA)
+            }
+        }
+        c = ce
+    }
+    if st.stopped { return }
+    if st.doc.blocks.len() >= MAX_BLOCKS {
+        st.doc.truncated = true
+        st.stopped = true
+        return
+    }
+
+    let top = stack[stack.len() - 1]
+    let gap: u8 = if st.doc.blocks.len() == 0 {
+        GAP_NONE
+    } else if st.pending_gap > GAP_PARA {
+        st.pending_gap
+    } else {
+        GAP_PARA
+    }
+    let sep_len: u64 = if st.buf.len() == 0 { 0 } else { 2 }
+    let pref_len = cmp_prefix_len(top.quote, top.indent, Marker.None)
+    let rows_u64 = plan.rows.to_u64()
+    let cols_u64 = plan.cols.to_u64()
+    // Skeleton bytes needed: sep + first prefix + (rows - 1) * (1 + pref_len) + rows * (cols - 1) tabs.
+    let tabs_total = rows_u64 * (cols_u64 - 1)
+    let nl_pref_total = (rows_u64 - 1) * (1 + pref_len)
+    let total_skeleton = sep_len + pref_len + nl_pref_total + tabs_total
+    if st.buf.len() + total_skeleton > MAX_TEXT {
+        st.doc.truncated = true
+        st.stopped = true
+        return
+    }
+
+    if sep_len == 2 { st.buf.push_str("\n\n") }
+    let rem_skel = nl_pref_total + tabs_total
+    let cell_at = st.doc.cells.len().to_u32()
+    let row_written: u64 = 0
+
+    let rc = tbl_ix + 1
+    while rc < tbl_end {
+        let rn = dom.nodes[rc]
+        let re = cmp_node_end(dom, rc, tbl_end)
+        if (rn.flags & BOX_HIDDEN) != 0 {
+            rc = re
+            continue
+        }
+        if rn.tag is .Row {
+            // Check if row has at least 1 visible cell.
+            let has_vis_cell = false
+            let chk = rc + 1
+            while chk < re {
+                if (dom.nodes[chk].flags & BOX_HIDDEN) == 0 {
+                    has_vis_cell = true
+                    break
+                }
+                chk = cmp_node_end(dom, chk, re)
+            }
+            if !has_vis_cell {
+                // Still process any hidden children of this empty row!
+                let hk = rc + 1
+                while hk < re {
+                    let hke = cmp_node_end(dom, hk, re)
+                    if (dom.nodes[hk].flags & BOX_HIDDEN) != 0 {
+                        st.doc.hidden += 1
+                        cmp_record_hidden_images(dom, mut st, hk, hke)
+                    }
+                    hk = hke
+                }
+                rc = re
+                continue
+            }
+
+            if row_written > 0 {
+                st.buf.push_byte('\n')
+                cmp_push_prefix(mut st.buf, top.quote, top.indent, Marker.None)
+                rem_skel -= 1 + pref_len
+            } else {
+                cmp_push_prefix(mut st.buf, top.quote, top.indent, Marker.None)
+            }
+
+            let col_idx: u64 = 0
+            let cc = rc + 1
+            while cc < re {
+                let cell_n = dom.nodes[cc]
+                let cell_e = cmp_node_end(dom, cc, re)
+                if (cell_n.flags & BOX_HIDDEN) != 0 {
+                    st.doc.hidden += 1
+                    cmp_record_hidden_images(dom, mut st, cc, cell_e)
+                    cc = cell_e
+                    continue
+                }
+                if col_idx < cols_u64 {
+                    if col_idx > 0 {
+                        st.buf.push_byte('\t')
+                        rem_skel -= 1
+                    }
+                    let c_start = st.buf.len()
+                    let c_run_at = st.doc.runs.len().to_u32()
+                    if !st.stopped {
+                        st.blk_open = true
+                        st.blk_in_cell = true
+                        st.blk_saved_buf = c_start
+                        st.blk_body_start = c_start
+                        st.blk_run_at = c_run_at
+                        st.pend_space = false
+                        st.after_standin = false
+                        st.force_new_run = false
+                        st.reserve_bytes = rem_skel
+                        cmp_fill_inline_subtree(dom, mut st, mut stack, cc, cell_e)
+                        st.reserve_bytes = 0
+                        let _ = cmp_trim_current_runs(mut st, stack, false, 0)
+                        st.blk_open = false
+                        st.blk_in_cell = false
+                        st.pend_space = false
+                        st.after_standin = false
+                    }
+                    let c_end = st.buf.len()
+                    let c_run_n = (st.doc.runs.len() - c_run_at.to_u64()).to_u32()
+                    st.doc.cells.push(Cell {
+                        start: c_start.to_u32(),
+                        end: c_end.to_u32(),
+                        run_at: c_run_at,
+                        run_n: c_run_n,
+                        head: cell_n.tag is .HeadCell,
+                        align: cell_n.ink.align,
+                    })
+                    col_idx += 1
+                    let span: u64 = if cell_n.n == 0 { 1 } else { cell_n.n.to_u64() }
+                    let extra: u64 = 1
+                    while extra < span && col_idx < cols_u64 {
+                        st.buf.push_byte('\t')
+                        rem_skel -= 1
+                        let pos = st.buf.len().to_u32()
+                        st.doc.cells.push(Cell {
+                            start: pos,
+                            end: pos,
+                            run_at: st.doc.runs.len().to_u32(),
+                            run_n: 0,
+                            head: false,
+                            align: ALIGN_START,
+                        })
+                        col_idx += 1
+                        extra += 1
+                    }
+                }
+                cc = cell_e
+            }
+            while col_idx < cols_u64 {
+                if col_idx > 0 {
+                    st.buf.push_byte('\t')
+                    rem_skel -= 1
+                }
+                let pos = st.buf.len().to_u32()
+                st.doc.cells.push(Cell {
+                    start: pos,
+                    end: pos,
+                    run_at: st.doc.runs.len().to_u32(),
+                    run_n: 0,
+                    head: false,
+                    align: ALIGN_START,
+                })
+                col_idx += 1
+            }
+            row_written += 1
+        }
+        rc = re
+    }
+
+    let tbl_id = st.doc.tables.len().to_u32()
+    st.doc.tables.push(Table {
+        cols: plan.cols,
+        rows: plan.rows,
+        cell_at,
+        head: plan.head,
+        ruled: plan.ruled,
+    })
+    let total_grid = (rows_u64 * cols_u64)
+    let b_start = st.doc.cells[cell_at.to_u64()].start
+    let b_end = st.doc.cells[cell_at.to_u64() + total_grid - 1].end
+    st.doc.blocks.push(Block {
+        kind: .Table { table: tbl_id },
+        start: b_start,
+        end: b_end,
+        run_at: st.doc.runs.len().to_u32(),
+        run_n: 0,
+        quote: top.quote,
+        indent: top.indent,
+        marker: .None,
+        align: ALIGN_START,
+        gap,
+        fill: 0,
+    })
+    st.pending_gap = GAP_PARA
+}
+
+priv fn cmp_check_t1_cell(dom: Dom, cell_ix: u64, cell_end: u64) -> (bool, u64) {
+    if cmp_keep_fill(dom.nodes[cell_ix].fill) != 0 { return (false, 0) }
+    if (dom.nodes[cell_ix].flags & BOX_PREHEADER) != 0 { return (false, 0) }
+    let bytes: u64 = 0
+    let pend = false
+    let has_real = false
+    let in_link = false
+    let link_end: u64 = 0
+    let j = cell_ix + 1
+    while j < cell_end {
+        if in_link && j >= link_end { in_link = false }
+        let n = dom.nodes[j]
+        let je = cmp_node_end(dom, j, cell_end)
+        if (n.flags & BOX_HIDDEN) != 0 {
+            j = je
+            continue
+        }
+        if (n.flags & BOX_PREHEADER) != 0 { return (false, 0) }
+        if n.is_block() || (n.tag is .Break | .Rule) { return (false, 0) }
+        if n.tag is .Link {
+            in_link = true
+            link_end = je
+        }
+        if n.tag is .Image {
+            let src = cmp_clean_href(dom.text, n.href, true)
+            let alt = cmp_clean_label(dom.text, n.label, 200)
+            let kind = image_kind(src)
+            let is_i2 = cmp_tracker(kind, src, n)
+            let is_i3 = ((n.flags & BOX_ALT) != 0 && alt.len() == 0)
+                || (n.w > 0 && n.h > 0 && n.w <= 36 && n.h <= 36 && alt.len() == 0)
+                || (n.w > 0 && n.w <= 2) || (n.h > 0 && n.h <= 2)
+            if !is_i2 && !is_i3 && (alt.len() > 0 || in_link || cmp_local(kind)) {
+                return (false, 0)
+            }
+        } else if n.tag is .Text {
+            let (a, b) = cmp_slice(dom.text, n.text)
+            let is_pre = (n.ink.flags & INK_PRE) != 0
+            let k = a
+            while k < b {
+                let (c, cn) = char_at(dom.text, k)
+                let step = if k + cn > b { b - k } else { cn }
+                if is_pre && (c == 10 || c == 13) { return (false, 0) }
+                if !unseen(c) && !cmp_is_ctrl(c) {
+                    if c < 128 && is_space(c.to_u8()) {
+                        if bytes > 0 { pend = true }
+                    } else {
+                        if c != 160 { has_real = true }
+                        if pend {
+                            bytes += 1
+                            pend = false
+                        }
+                        bytes += step
+                        if bytes > 120 { return (false, bytes) }
+                    }
+                }
+                k += step
+            }
+        }
+        j += 1
+    }
+    if !has_real { (true, 0) } else { (true, bytes) }
+}
+
+priv fn cmp_is_t1_row(dom: Dom, row_ix: u64, row_end: u64) -> bool {
+    let row_n = dom.nodes[row_ix]
+    if !row_n.is_block() { return false }
+    let vis_cells: u64 = 0
+    let total_bytes: u64 = 0
+    let c = row_ix + 1
+    while c < row_end {
+        let cn = dom.nodes[c]
+        let ce = cmp_node_end(dom, c, row_end)
+        if (cn.flags & BOX_HIDDEN) != 0 {
+            c = ce
+            continue
+        }
+        if !(cn.tag is .Cell | .HeadCell) { return false }
+        vis_cells += 1
+        if vis_cells > 6 { return false }
+        let (ok, cb) = cmp_check_t1_cell(dom, c, ce)
+        if !ok { return false }
+        total_bytes += cb
+        if total_bytes > 120 { return false }
+        c = ce
+    }
+    vis_cells >= 2 && vis_cells <= 6
+}
+
+priv fn cmp_emit_t1_row(
+    dom: Dom,
+    mut st: cmp_State,
+    mut stack: Vec<cmp_Frame>,
+    row_ix: u64,
+    row_end: u64
+) {
+    let row_n = dom.nodes[row_ix]
+    let top = stack[stack.len() - 1]
+    let row_fill = cmp_keep_fill(row_n.fill)
+    let eff_fill = if row_fill != 0 { row_fill } else { top.block_fill }
+    let wrote_any_cell = false
+
+    let c = row_ix + 1
+    while c < row_end && !st.stopped {
+        let cn = dom.nodes[c]
+        let ce = cmp_node_end(dom, c, row_end)
+        if (cn.flags & BOX_HIDDEN) != 0 {
+            st.doc.hidden += 1
+            cmp_record_hidden_images(dom, mut st, c, ce)
+            c = ce
+            continue
+        }
+        let (_, cb) = cmp_check_t1_cell(dom, c, ce)
+        if cb > 0 {
+            if !st.blk_open {
+                if !cmp_open_block(mut st, stack) { break }
+                st.blk_fill = eff_fill
+                st.blk_align = row_n.ink.align
+            }
+            if wrote_any_cell {
+                let _ = cmp_trim_current_runs(mut st, stack, false, 0)
+                st.pend_space = false
+                st.after_standin = false
+                st.force_new_run = true
+                // Two U+2003 EM SPACE characters (6 UTF-8 bytes), flags 0, no link.
+                let _ = cmp_write_styled_bytes(mut st, mut stack, "\u{2003}\u{2003}", 0, 6, 0, 0, 0, 0, 0)
+                st.force_new_run = true
+            }
+            st.pend_space = false
+            cmp_fill_inline_subtree(dom, mut st, mut stack, c, ce)
+            let _ = cmp_trim_current_runs(mut st, stack, false, 0)
+            st.pend_space = false
+            wrote_any_cell = st.doc.runs.len() > st.blk_run_at.to_u64()
+        } else {
+            // Still walk empty cell for hidden nodes and unshown images!
+            cmp_fill_inline_subtree(dom, mut st, mut stack, c, ce)
+        }
+        c = ce
+    }
+
+    if st.blk_open {
+        let emitted = cmp_close_block(mut st, mut stack)
+        if !emitted {
+            cmp_raise_gap(st.doc.blocks.len() > 0, mut st.pending_gap, GAP_PARA)
+        }
+    } else if !wrote_any_cell {
+        cmp_raise_gap(st.doc.blocks.len() > 0, mut st.pending_gap, GAP_PARA)
+    }
+}
+
+// ---- Frame Entry & Exit ----
+
+priv fn cmp_block_margin_before(tag: Tag, is_dl: bool, list_in_item: bool) -> u8 {
+    match tag {
+        .Heading => GAP_SECTION
+        .Para | .Quote | .Pre | .Caption | .Rule => GAP_PARA
+        .List | .OList => if list_in_item { GAP_NONE } else { GAP_PARA }
+        .Block => if is_dl { GAP_PARA } else { GAP_NONE }
+        _ => GAP_NONE
+    }
+}
+
+priv fn cmp_block_margin_after(tag: Tag, is_dl: bool, list_in_item: bool) -> u8 {
+    match tag {
+        .Heading | .Para | .Quote | .Pre | .Caption | .Rule => GAP_PARA
+        .List | .OList => if list_in_item { GAP_NONE } else { GAP_PARA }
+        .Block => if is_dl { GAP_PARA } else { GAP_NONE }
+        _ => GAP_NONE
+    }
+}
+
+priv fn cmp_pop_frame(dom: Dom, mut st: cmp_State, mut stack: Vec<cmp_Frame>) {
+    let top_ix = stack.len() - 1
+    let frame = stack[top_ix]
+    let node = dom.nodes[frame.node_ix.to_u64()]
+    let parent_in_pre = top_ix > 0 && stack[top_ix - 1].in_pre
+    let leaving_pre = frame.in_pre && !parent_in_pre
+    let is_blk = (!parent_in_pre && node.is_block()) || leaving_pre
+    if is_blk {
+        let _ = cmp_close_block(mut st, mut stack)
+    }
+    if leaving_pre {
+        st.pre_drop_lf = false
+    }
+    stack.truncate(top_ix)
+    let parent_link: u32 = if stack.len() > 0 { stack[stack.len() - 1].link } else { 0 }
+    if frame.link > 0 && frame.link != parent_link {
+        cmp_close_link(mut st, frame.link)
+    }
+    if is_blk && frame.node_ix > 0 {
+        cmp_apply_t2_button(mut st, node, frame.node_ix.to_u64(), frame.blocks_at_entry)
+        if st.doc.blocks.len() == frame.blocks_at_entry.to_u64() {
+            cmp_raise_gap(st.doc.blocks.len() > 0, mut st.pending_gap, GAP_PARA)
+        } else {
+            let after_g = cmp_block_margin_after(node.tag, frame.is_dl, frame.list_in_item)
+            cmp_raise_gap(st.doc.blocks.len() > 0, mut st.pending_gap, after_g)
+        }
+    }
+}
+
+priv fn cmp_merge_side_blocks(mut st: cmp_State) {
+    if st.side.len() == 0 { return }
+    let real = st.doc.blocks.len()
+    let room = MAX_BLOCKS - real
+    let merged: Vec<Block> = []
+    let si: u64 = 0
+    for bi in 0..real + 1 {
+        while si < st.side.len() && si < room && st.side[si].before.to_u64() == bi {
+            merged.push(st.side[si].block)
+            si += 1
+        }
+        if bi < real { merged.push(st.doc.blocks[bi]) }
+    }
+    st.doc.blocks = move merged
+
+    if si == st.side.len() { return }
+    st.doc.truncated = true
+    for j in si..st.side.len() {
+        let blk = st.side[j].block
+        let r0 = blk.run_at.to_u64()
+        for ri in r0..r0 + blk.run_n.to_u64() {
+            let img_id = st.doc.runs[ri].image
+            st.doc.runs[ri].image = 0
+            st.doc.runs[ri].link = 0
+            if img_id > 0 {
+                let img_ix = (img_id - 1).to_u64()
+                st.doc.images[img_ix].shown = false
+                st.doc.images[img_ix].bare = false
+                st.doc.images[img_ix].start = 0
+                st.doc.images[img_ix].end = 0
+            }
+        }
+    }
+}
+
+/// Turn a parsed `Dom` into a flat, drawable `Document` and its exact fallback `text`.
+pub fn compose(dom: Dom) -> Document {
+    let st = cmp_State {
+        doc: Document.new(),
+        buf: std.bytes.Bytes.new(),
+        link_first_run: [],
+        link_bare: [],
+        side: [],
+        denom: cmp_size_denom(dom),
+    }
+    st.doc.dropped = dom.dropped
+    st.doc.truncated = dom.truncated
+
+    let n_nodes = dom.nodes.len()
+    if n_nodes == 0 { return st.doc }
+
+    let root = dom.nodes[0]
+    let root_end = cmp_node_end(dom, 0, n_nodes)
+    if (root.flags & BOX_HIDDEN) != 0 {
+        st.doc.hidden += 1
+        cmp_record_hidden_images(dom, mut st, 0, root_end)
+        return st.doc
+    }
+
+    let stack: Vec<cmp_Frame> = []
+    let root_quote: u8 = if (root.tag is .Quote) || (root.flags & BOX_QUOTE) != 0 { 1 } else { 0 }
+    stack.push(cmp_Frame {
+        node_ix: 0,
+        end_ix: cmp_u32_clamped(root_end),
+        blocks_at_entry: 0,
+        is_dl: cmp_is_dl(dom, 0, root_end),
+        list_in_item: false,
+        quote: root_quote,
+        indent: 0,
+        list_slot: NO_NODE,
+        list_ordered: false,
+        list_nomark: false,
+        list_counter: 1,
+        item_slot: NO_NODE,
+        item_marker: .None,
+        align: root.ink.align,
+        block_fill: cmp_keep_fill(root.fill),
+        inline_fill: 0,
+        link: 0,
+        link_fill: 0,
+        link_node: NO_NODE,
+        in_pre: root.tag is .Pre,
+        heading_level: 0,
+        heading_unstyled_px: 0,
+    })
+    if root.tag is .Pre { st.pre_drop_lf = true }
+
+    let i: u64 = 1
+    while i < root_end {
+        while stack.len() > 1 && i >= stack[stack.len() - 1].end_ix.to_u64() {
+            cmp_pop_frame(dom, mut st, mut stack)
+        }
+        if st.stopped { break }
+
+        let parent = stack[stack.len() - 1]
+        let node = dom.nodes[i]
+        let end_i = cmp_node_end(dom, i, parent.end_ix.to_u64())
+
+        // Rule H: hidden elements and suppressed top preheaders.
+        if (node.flags & BOX_HIDDEN) != 0 {
+            st.doc.hidden += 1
+            cmp_record_hidden_images(dom, mut st, i, end_i)
+            i = end_i
+            continue
+        }
+        let no_content_yet = st.doc.blocks.len() == 0 && (!st.blk_open || st.doc.runs.len() == st.blk_run_at.to_u64())
+        if no_content_yet && (node.flags & BOX_PREHEADER) != 0 && cmp_is_suppressed_preheader(dom, i, end_i) {
+            st.doc.hidden += 1
+            i = end_i
+            continue
+        }
+
+        // Leaf tags: Text, Break, Rule, Image.
+        if node.tag is .Text {
+            cmp_handle_text(
+                dom, mut st, mut stack, node,
+                parent.in_pre, parent.inline_fill, parent.link, parent.link_fill,
+                parent.heading_level, parent.heading_unstyled_px
+            )
+            i += 1
+            continue
+        }
+        if node.tag is .Break {
+            if parent.in_pre {
+                st.pre_drop_lf = false
+                let r_fill = if parent.link > 0 && parent.link_fill != 0 { parent.link_fill } else { parent.inline_fill }
+                let r_flags = if parent.link > 0 && parent.link_fill != 0 { node.ink.flags | RUN_BUTTON } else { node.ink.flags }
+                let r_size = cmp_run_size(node.ink, st.denom, parent.heading_level, parent.heading_unstyled_px)
+                let _ = cmp_write_styled_bytes(mut st, mut stack, "\n", 0, 1, r_flags, r_size, node.ink.color, r_fill, parent.link)
+            } else {
+                let had = cmp_close_block(mut st, mut stack)
+                if !had {
+                    cmp_raise_gap(st.doc.blocks.len() > 0, mut st.pending_gap, GAP_PARA)
+                }
+            }
+            i += 1
+            continue
+        }
+        if node.tag is .Rule {
+            if parent.in_pre {
+                let _ = cmp_close_block(mut st, mut stack)
+            } else {
+                let _ = cmp_close_block(mut st, mut stack)
+            }
+            cmp_emit_rule(mut st, stack)
+            i += 1
+            continue
+        }
+        if node.tag is .Image {
+            cmp_handle_image(dom, mut st, mut stack, i, parent.link, parent.link_node, false)
+            i += 1
+            continue
+        }
+
+        // Rule T: Data table check (outside Pre).
+        if !parent.in_pre && (node.tag is .Table) && node.is_block() {
+            let plan = cmp_classify_table(dom, i, end_i, st.doc.tables.len())
+            if plan.is_data {
+                let _ = cmp_close_block(mut st, mut stack)
+                cmp_emit_data_table(dom, mut st, mut stack, i, end_i, plan)
+                i = end_i
+                continue
+            }
+        }
+
+        // Rule T1: Inline layout row merging (outside Pre).
+        if !parent.in_pre && (node.tag is .Row) && cmp_is_t1_row(dom, i, end_i) {
+            let _ = cmp_close_block(mut st, mut stack)
+            cmp_emit_t1_row(dom, mut st, mut stack, i, end_i)
+            i = end_i
+            continue
+        }
+
+        // Inside Pre: one Pre block per Pre node (nested elements carry inline style/links only).
+        if parent.in_pre {
+            let own_fill = cmp_keep_fill(node.fill)
+            let next_link = parent.link
+            let next_link_node = parent.link_node
+            let next_inline_fill = parent.inline_fill
+            let next_link_fill = parent.link_fill
+            if node.tag is .Link {
+                let opened = cmp_open_link(dom, mut st, i)
+                if opened > 0 {
+                    next_link = opened
+                    next_link_node = cmp_u32_clamped(i)
+                    next_link_fill = own_fill
+                    if own_fill != 0 { next_inline_fill = own_fill }
+                }
+            } else if own_fill != 0 {
+                next_inline_fill = own_fill
+                if next_link > 0 { next_link_fill = own_fill }
+            }
+            stack.push(cmp_Frame {
+                node_ix: cmp_u32_clamped(i),
+                end_ix: cmp_u32_clamped(end_i),
+                blocks_at_entry: cmp_u32_clamped(st.doc.blocks.len()),
+                in_pre: true,
+                inline_fill: next_inline_fill,
+                link: next_link,
+                link_fill: next_link_fill,
+                link_node: next_link_node,
+                ..parent
+            })
+            i += 1
+            continue
+        }
+
+        // Normal container node entry.
+        let is_blk = node.is_block()
+        let is_dl = (node.tag is .Block) && cmp_is_dl(dom, i, end_i)
+        let parent_node = dom.nodes[parent.node_ix.to_u64()]
+        let list_in_item = (node.tag is .List | .OList) && (parent_node.tag is .Item)
+        if is_blk {
+            let _ = cmp_close_block(mut st, mut stack)
+            let before_g = cmp_block_margin_before(node.tag, is_dl, list_in_item)
+            cmp_raise_gap(st.doc.blocks.len() > 0, mut st.pending_gap, before_g)
+        }
+
+        let new_slot = cmp_u32_clamped(stack.len())
+        let next_quote = if (node.tag is .Quote) || (node.flags & BOX_QUOTE) != 0 {
+            if parent.quote < MAX_QUOTE { parent.quote + 1 } else { MAX_QUOTE }
+        } else {
+            parent.quote
+        }
+
+        let next_indent = parent.indent
+        let next_list_slot = parent.list_slot
+        let next_list_ordered = parent.list_ordered
+        let next_list_nomark = parent.list_nomark
+        let next_list_counter: u32 = 1
+        let next_item_slot = parent.item_slot
+        let next_item_marker = Marker.None
+
+        if node.tag is .List | .OList {
+            if parent.item_slot != NO_NODE && parent.item_slot.to_u64() < stack.len() {
+                stack[parent.item_slot.to_u64()].item_marker = Marker.None
+            }
+            next_indent = if parent.indent < MAX_INDENT { parent.indent + 1 } else { MAX_INDENT }
+            next_list_slot = new_slot
+            next_list_ordered = node.tag is .OList
+            next_list_nomark = (node.flags & BOX_NOMARK) != 0
+            next_list_counter = if node.tag is .OList {
+                if node.n > 0 { node.n } else { 1 }
+            } else {
+                0
+            }
+            next_item_slot = NO_NODE
+        } else if node.tag is .Item {
+            if parent.list_slot != NO_NODE && parent.list_slot.to_u64() < stack.len() {
+                let ls = parent.list_slot.to_u64()
+                let allow_mark = !stack[ls].list_nomark && (node.flags & BOX_NOMARK) == 0 && is_blk
+                if stack[ls].list_ordered {
+                    if node.n > 0 { stack[ls].list_counter = node.n }
+                    let num = stack[ls].list_counter
+                    if stack[ls].list_counter < 4294967295 { stack[ls].list_counter += 1 }
+                    next_item_marker = if allow_mark { .Number { n: num } } else { .None }
+                } else {
+                    next_item_marker = if allow_mark { .Bullet } else { .None }
+                }
+            } else {
+                next_indent = if parent.indent < MAX_INDENT { parent.indent + 1 } else { MAX_INDENT }
+                let allow_mark = (node.flags & BOX_NOMARK) == 0 && is_blk
+                next_item_marker = if allow_mark { .Bullet } else { .None }
+            }
+            next_item_slot = new_slot
+        } else if node.tag is .Desc {
+            next_indent = if parent.indent < MAX_INDENT { parent.indent + 1 } else { MAX_INDENT }
+            next_item_slot = NO_NODE
+        }
+
+        let own_fill = cmp_keep_fill(node.fill)
+        let next_block_fill = parent.block_fill
+        let next_inline_fill = parent.inline_fill
+        let next_link = parent.link
+        let next_link_fill = parent.link_fill
+        let next_link_node = parent.link_node
+
+        if node.tag is .Link {
+            let opened = cmp_open_link(dom, mut st, i)
+            if opened > 0 {
+                next_link = opened
+                next_link_node = cmp_u32_clamped(i)
+                next_link_fill = own_fill
+                if own_fill != 0 {
+                    next_inline_fill = own_fill
+                } else if is_blk {
+                    next_inline_fill = 0
+                }
+            } else if is_blk {
+                if own_fill != 0 { next_block_fill = own_fill }
+                next_inline_fill = 0
+            }
+        } else if is_blk {
+            if own_fill != 0 { next_block_fill = own_fill }
+            next_inline_fill = 0
+            if next_link == 0 { next_link_fill = 0 }
+        } else if own_fill != 0 {
+            next_inline_fill = own_fill
+            if next_link > 0 { next_link_fill = own_fill }
+        }
+
+        let next_align = if is_blk { node.ink.align } else { parent.align }
+        let next_in_pre = node.tag is .Pre
+        if next_in_pre { st.pre_drop_lf = true }
+
+        let next_h_lvl = parent.heading_level
+        let next_h_px = parent.heading_unstyled_px
+        if node.tag is .Heading {
+            let lvl: u8 = if node.n < 1 { 1 } else if node.n > 6 { 6 } else { node.n.to_u8() }
+            next_h_lvl = lvl
+            let p_px = if parent_node.ink.size == 0 { CSS_BASE_PX } else { parent_node.ink.size }
+            let h_px = if node.ink.size == 0 { CSS_BASE_PX } else { node.ink.size }
+            next_h_px = if h_px == p_px { h_px } else { 0 }
+        }
+
+        stack.push(cmp_Frame {
+            node_ix: cmp_u32_clamped(i),
+            end_ix: cmp_u32_clamped(end_i),
+            blocks_at_entry: cmp_u32_clamped(st.doc.blocks.len()),
+            is_dl,
+            list_in_item,
+            quote: next_quote,
+            indent: next_indent,
+            list_slot: next_list_slot,
+            list_ordered: next_list_ordered,
+            list_nomark: next_list_nomark,
+            list_counter: next_list_counter,
+            item_slot: next_item_slot,
+            item_marker: next_item_marker,
+            align: next_align,
+            block_fill: next_block_fill,
+            inline_fill: next_inline_fill,
+            link: next_link,
+            link_fill: next_link_fill,
+            link_node: next_link_node,
+            in_pre: next_in_pre,
+            heading_level: next_h_lvl,
+            heading_unstyled_px: next_h_px,
+        })
+        i += 1
+    }
+
+    while stack.len() > 0 {
+        cmp_pop_frame(dom, mut st, mut stack)
+    }
+
+    cmp_merge_side_blocks(mut st)
+    let empty_stack: Vec<cmp_Frame> = []
+    cmp_cleanup_orphan_links(mut st, empty_stack, 0)
+    cmp_finalize_links(mut st)
+    st.doc.text = st.buf.to_str() ?? ""
+    st.doc
+}

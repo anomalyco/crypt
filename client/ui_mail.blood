@@ -1,0 +1,182 @@
+/// Wide inbox layout (Gmail/Fastmail feel): docked sidebar with a prominent flat Compose
+/// button, full-width top header band with a wide search bar, a dedicated 36 px underline tab
+/// strip directly beneath it, and a full-width list (`split = false`).
+namespace crypt
+
+/// Height of the underline category tab strip directly beneath `BAND` in the Wide layout.
+pub const MAIL_TABS_H: f32 = 36.0
+const MAIL_TAB_MAX: f32 = 168.0
+const MAIL_SEARCH_H: f32 = 34.0
+const MAIL_SEARCH_MAX: f32 = 560.0
+
+/// Whether the Wide layout's header band and 36 px underline tab strip are active. When composing,
+/// searching, viewing Files, previewing an attachment, or reading a message, the standard band
+/// takes over and the tray starts directly at `BAND`.
+pub fn mail_tabs_visible(s: Shell) -> bool {
+    !s.draft.open && !s.search.open && !shelf_showing(s) && !reader_preview_up(s) && !s.reader.open
+}
+
+pub fn ui_mail_draw(s: Shell, mut v: ui.slab.View<Act>) {
+    let k = s.look()
+    let m = metrics(s)
+    let root = v.stack("root", .Fill, .Fill)
+    v.style(ui.slab.Style { fill_color: .Some(k.canvas) })
+    draw_keys(s, mut v)
+    let frame = v.col("frame", .Fill, .Fill, 0.0)
+    if mail_tabs_visible(s) {
+        ui_mail_band(mut v, s, k, m)
+        ui_mail_tabs(mut v, s, k, m)
+    } else {
+        pane_band(mut v, s, k, m)
+    }
+    let body = v.row("body", .Fill, .Fill, 0.0)
+    v.spacer("lead", .Fixed(m.tray.x), .Fill)
+    let tray = v.stack("tray", .Fixed(m.tray.w), .Fixed(m.tray.h))
+    v.style(ui.slab.Style {
+        fill_color: .Some(k.tray), border_w: 1.0, border_color: .Some(k.tray_edge)
+        radius: R_KEY, clip_children: true
+    })
+    pane_tray_body(s, k, m, mut v)
+    v.end(move tray)
+    v.spacer("trail", .Fixed(GUTTER), .Fill)
+    v.end(move body)
+    v.spacer("foot", .Fill, .Fixed(GUTTER))
+    v.end(move frame)
+    if m.nav > 0.0 { draw_leftnav(s, m, k, mut v) }
+    pane_overlays(s, k, m, mut v)
+    v.end(move root)
+}
+
+/// Top-pinned header band holding the brand wordmark (or folders key when narrow), the wide
+/// flat `Search mail…  ⌘K` bar centered over the inbox, a Compose button when the sidebar is
+/// collapsed, and Settings on the right.
+fn ui_mail_band(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
+    let band = v.aligned("band", .Fill, .Fixed(BAND), 0.0, .Center)
+    if m.nav > 0.0 {
+        let lead_pad = std.num.max<f32>(GUTTER + 14.0, s.controls_end + 8.0)
+        let brand_w = ui.nonneg_f32(m.tray.x - lead_pad - 8.0)
+        let right_pad = GUTTER + 10.0
+        v.pad(insets(lead_pad, 0.0, right_pad, 0.0))
+        let brand = v.aligned("brand", .Fixed(brand_w), .Fill, 0.0, .Center)
+        if brand_w >= 48.0 {
+            line(mut v, "name", "Crypt", .Fill, PANE_TAB_LH, font(PT_TAB, ui.FACE_SEMIBOLD), k.text)
+        }
+        v.end(move brand)
+        v.spacer("brand_gap", .Fixed(8.0), .Fill)
+
+        let over_tray = ui.nonneg_f32(m.tray.w - 10.0)
+        let search_w = std.num.min<f32>(MAIL_SEARCH_MAX, ui.nonneg_f32(over_tray - PANE_KEY - 32.0))
+        let side = ui.nonneg_f32((over_tray - search_w) * 0.5)
+        let trail_need = PANE_KEY + 12.0
+        let lead_w = if side < trail_need { ui.nonneg_f32(over_tray - search_w - trail_need) } else { side }
+        v.spacer("search_lead", .Fixed(lead_w), .Fill)
+        let hint = if search_w >= 180.0 { "Search mail…" } else { "Search" }
+        ui_search_trigger(mut v, s, k, "search", hint, .Fixed(search_w), MAIL_SEARCH_H, search_w >= 240.0)
+        v.spacer("search_trail", .Fill, .Fixed(1.0))
+        let _ = pane_key(mut v, s, k, "prefs", "gearshape", 15.0, "Settings", Act.PrefsOpen)
+    } else {
+        let lead_pad = std.num.max<f32>(GUTTER + 6.0, s.controls_end + 8.0)
+        let right_pad = GUTTER + 10.0
+        let usable = ui.nonneg_f32(m.width - lead_pad - right_pad)
+        let can_compose = nav_writes(s)
+        let show_compose_text = can_compose && usable >= 480.0
+        let compose_w: f32 = if !can_compose { 0.0 } else if show_compose_text { 108.0 + 8.0 } else { PANE_KEY + 8.0 }
+        let search_room = ui.nonneg_f32(usable - PANE_KEY - 8.0 - compose_w - PANE_KEY - 8.0)
+        let search_w = std.num.min<f32>(MAIL_SEARCH_MAX, search_room)
+        v.pad(insets(lead_pad, 0.0, right_pad, 0.0))
+
+        let count_s = fmt_count(s.dir.inbox_unread)
+        let said = if s.dir.inbox_unread > 0 { "Folders, ${count_s} unread in the inbox" } else { "Folders" }
+        let _ = pane_key(mut v, s, k, "folders", "line.3.horizontal", 15.0, said, Act.ToggleFolders)
+        v.spacer("f_gap", .Fixed(8.0), .Fill)
+        v.spacer("search_lead", .Fill, .Fixed(1.0))
+        if search_w >= 96.0 {
+            let hint = if search_w >= 180.0 { "Search mail…" } else { "Search" }
+            ui_search_trigger(mut v, s, k, "search", hint, .Fixed(search_w), MAIL_SEARCH_H, search_w >= 240.0)
+        } else {
+            let _ = pane_key(mut v, s, k, "search", "magnifyingglass", 14.0, "Search or run a command", Act.PaletteOpen)
+        }
+        v.spacer("search_trail", .Fill, .Fixed(1.0))
+        if can_compose {
+            v.spacer("c_lead", .Fixed(8.0), .Fill)
+            if show_compose_text {
+                ui_compose_button(mut v, s, k, "compose", "Compose", MAIL_SEARCH_H, true)
+            } else {
+                let _ = pane_key(mut v, s, k, "compose", "square.and.pencil", 15.0, "New message", Act.Compose)
+            }
+        }
+        v.spacer("p_gap", .Fixed(8.0), .Fill)
+        let _ = pane_key(mut v, s, k, "prefs", "gearshape", 15.0, "Settings", Act.PrefsOpen)
+    }
+    v.end(move band)
+}
+
+fn mail_tab_width(name: str) -> f32 {
+    std.num.min<f32>(MAIL_TAB_MAX, std.num.max<f32>(64.0, pane_guess_w(name, PT_CONTROL) + 28.0))
+}
+
+/// 36 px strip directly beneath `BAND`, aligned with the tray: left-aligned flat underline
+/// category tabs (2 px `k.accent` bottom rule on the active tab, regular-weight label) and a
+/// quiet right-aligned unread count.
+fn ui_mail_tabs(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
+    let inset: f32 = 12.0
+    let inner_w = ui.nonneg_f32(m.tray.w - 2.0 * inset)
+    let tabs = tabs_list(s)
+    let n = tabs.len()
+    let track_w: f32 = 0.0
+    for t in tabs { track_w = track_w + mail_tab_width(t.name) }
+
+    let unread = ui_unread_summary(s, tabs, inner_w < 540.0)
+    let show_unread = inner_w >= 320.0
+    let unread_w: f32 = if show_unread { std.num.min<f32>(180.0, pane_guess_w(unread, PT_META) + 16.0) } else { 0.0 }
+    let tabs_room = ui.nonneg_f32(inner_w - unread_w)
+
+    let bar = v.aligned("tabbar", .Fill, .Fixed(MAIL_TABS_H), 0.0, .Center)
+    v.pad(insets(m.tray.x + inset, 0.0, GUTTER + inset, 0.0))
+
+    if n == 0 {
+        let raw_title = if s.list.title != "" { s.list.title.clone() } else { "Inbox" }
+        let title = date_jump_place(s, raw_title, true, tabs_room)
+        let w = std.num.min<f32>(tabs_room, pane_guess_w(title, PT_CONTROL) + 12.0)
+        let fitted = middle_fit(title, pane_guess_w(title, PT_CONTROL), w)
+        line(mut v, "place", fitted, .Fixed(w), PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_MEDIUM), k.text)
+    } else if track_w <= tabs_room {
+        let strip = v.aligned("tabs", .Fixed(track_w), .Fill, 0.0, .Center)
+        for i in 0..n {
+            let t = tabs[i]
+            let current = t.on
+            let w = mail_tab_width(t.name)
+            let cell = v.col_ix(i, .Fixed(w), .Fill, 0.0)
+            let box = v.stack("tab", .Fill, .Fill)
+            if current {
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(10.0, 0.0, ui.nonneg_f32(w - 20.0), 2.0)
+                    fill: k.accent, pin_y: .End
+                })
+            }
+            let count = if t.unread > 0 { ", ${fmt_count(t.unread)} unread" } else { "" }
+            let active = if current { ", selected" } else { "" }
+            let id = pane_hit(mut v, "pick", "${t.name}${band_tab_kind(t)}${count}${active}",
+                ui.Color.clear(), ui.Color.clear(), s.hover, 0.0, Act.TabPick { index: i })
+            let words = v.aligned("words", .Fill, .Fill, 0.0, .Center)
+            v.decorative()
+            let name = middle_fit(t.name, pane_guess_w(t.name, PT_CONTROL), ui.nonneg_f32(w - 24.0))
+            line(mut v, "name", name, .Fill, PANE_WORDS_LH, font_mid(PT_CONTROL, ui.FACE_REGULAR),
+                if current || id == s.hover { k.text } else { k.muted })
+            v.end(move words)
+            v.end(move box)
+            v.end(move cell)
+        }
+        v.end(move strip)
+    } else {
+        band_picker(s, k, tabs, tabs_room, mut v)
+    }
+
+    v.spacer("gap", .Fill, .Fixed(1.0))
+
+    if show_unread {
+        let fitted_u = middle_fit(unread, pane_guess_w(unread, PT_META), unread_w)
+        label(mut v, "count", fitted_u, font(PT_META, ui.FACE_REGULAR), k.muted)
+    }
+    v.end(move bar)
+}

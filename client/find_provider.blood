@@ -1,0 +1,241 @@
+namespace crypt
+
+/// A background transfer may use a long timeout. An explicit search must
+/// give the foreground back promptly between fetches, even on a large folder.
+priv fn search_limits() -> provider.WireLimits {
+    provider.WireLimits { connect_ms: 10000, write_ms: 10000, idle_ms: 10000, total_ms: 20000 }
+}
+
+priv fn search_account(mut db: sqlite.Db, login: SignIn, scope: post.Scope, text: str, limit: u64, by: u64,
+                       mut found: post.ServerMatches)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let kind = post.remote_gate(mut db, login.account)?
+    if (kind == post.RemoteKind.Gmail) != (login.kind == "gmail") { fail post.invalid() }
+    if !provider_terms(text, login.kind == "imap") { fail .Unsupported }
+    let places = query_places(mut db, login.account, scope)?
+    if places.len() == 0 && (login.kind == "imap" || (scope.role != "all" && scope.role != "flagged")) {
+        found.skipped = "noMatchingMailbox"
+        return
+    }
+    if login.kind == "gmail" {
+        query_google(mut db, login, text, scope, places, limit, by, mut found)?
+    } else {
+        let terms = post.q_parse_search(mut db, text, wall_ms())?
+        query_imap(mut db, login, terms, scope, places, limit, by, mut found)?
+    }
+}
+
+fn provider_search(mut db: sqlite.Db, sessions: Vec<SignIn>, args: std.json.Value) -> str
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    fails { sqlite.SqliteError, post.Fault } {
+    let (text, scope, limit) = post.search_request(mut db, args)?
+    let by = provider.wire_deadline(std.sys.Clock.now(), 30000)
+    let matches: Vec<post.ServerMatches> = []
+    for login in sessions {
+        if scope.account != "" && scope.account != login.account { continue }
+        if !post.account_exists(mut db, login.account)? { continue }
+        let found = post.ServerMatches { account: login.account.clone() }
+        if std.sys.Clock.now() >= by {
+            found.skipped = "searchDeadline"
+        } else {
+            try {
+                search_account(mut db, login, scope, text, limit, by, mut found)?
+            } catch {
+                provider.ProviderError.Unsupported => found.skipped = "filterNotOnServer"
+                provider.ProviderError.Gone => found.skipped = "noMatchingMailbox"
+                provider.ProviderError.Authorization => found.skipped = "signInNeeded"
+                provider.ProviderError.Tls => found.skipped = "secureConnectionFailed"
+                provider.ProviderError.InvalidCheckpoint => fail post.stale()
+                post.Fault { kind, provider, reason, seconds } => fail post.Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
+                sqlite.SqliteError { kind, extended, offset, message } => fail sqlite.SqliteError { kind, extended, offset, message: message.clone() }
+                _ => found.skipped = "offline"
+            }
+        }
+        matches.push(move found)
+    }
+    let out = post.Out.new()
+    out.obj()
+    out.key("ok")
+    post.searched_mail(mut db, scope, matches, mut out)?
+    out.end_obj()
+    out.finish()
+}
+
+fn read_search_hits(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, keys: Vec<str>,
+                    reread: bool, by: u64, mut found: post.ServerMatches)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let result = Transfer {}
+    let size: u64 = 0
+    let batch = post.SyncBatch { account: login.account.clone(), targeted: true }
+    for key in keys {
+        if std.sys.Clock.now() >= by { found.partial = true; break }
+        let known = post.copy_cid(mut db, login.account, key)? is .Some(_)
+        if known && !reread { found.keys.push(key.clone()); continue }
+        let item = google_item(mut link, login.secret, key, known, mut size)?
+        if item is .Mail(_) | .Placed { .. } { found.keys.push(key.clone()) }
+        if item is .Unreadable { .. } { found.partial = true }
+        batch.items.push(move item)
+        pull_chunk(mut db, mut batch, mut result, mut size)?
+    }
+    if batch.items.len() != 0 { pull_items(mut db, batch, mut result)? }
+}
+
+fn read_folder_hits(mut db: sqlite.Db, mut link: provider.ImapLink, account: str, folder: post.PlaceState,
+                    validity: u32, uids: Vec<u32>, limit: u64, by: u64, mut found: post.ServerMatches)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    if folder.resetting || (folder.validity != 0 && folder.validity != validity) { fail post.stale() }
+    let place = provider.ImapPlace { mailbox: folder.remote.clone(), key: folder.key.clone(), validity }
+    let batch = post.SyncBatch { account: account.clone(), place: folder.key.clone(), validity, targeted: true }
+    let result = Transfer {}
+    let size: u64 = 0
+    for uid in uids {
+        if std.sys.Clock.now() >= by { found.partial = true; break }
+        if found.keys.len() >= limit { found.partial = true; break }
+        let key = provider.imap_key(folder.key, validity, uid)
+        if post.copy_cid(mut db, account, key)? is .Some(_) { found.keys.push(key); continue }
+        let item = imap_item(mut link, place, key, mut size)?
+        if item is .Mail(_) { found.keys.push(key) }
+        if item is .Unreadable { .. } { found.partial = true }
+        batch.items.push(move item)
+        pull_chunk(mut db, mut batch, mut result, mut size)?
+    }
+    if batch.items.len() != 0 { pull_items(mut db, batch, mut result)? }
+}
+
+fn query_places(mut db: sqlite.Db, account: str, scope: post.Scope) -> Vec<post.PlaceState>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, post.Fault } {
+    let chosen: Vec<post.PlaceState> = []
+    for box in post.sync_place_list(mut db, account)? {
+        if scope.id == "@everywhere" || ((scope.role == "all" || scope.role == "flagged") &&
+                !(box.role is .Trash | .Junk)) ||
+                (scope.role == "custom" && scope.id == box.mailbox) ||
+                (scope.role != "custom" && box.role.word() == scope.role) {
+            chosen.push(post.PlaceState { key: box.key.clone(), remote: box.remote.clone(), role: box.role,
+                mailbox: box.mailbox.clone(), validity: box.validity, resetting: box.resetting })
+        }
+    }
+    chosen
+}
+
+priv fn google_profile(mut link: provider.GmailLink, login: SignIn)
+    needs { provider.MailWire, std.sys.Clock } fails { provider.ProviderError } {
+    let profile = link.profile(login.secret)?
+    if !profile.address.eq_ignore_ascii_case(login.address) { fail .Authorization }
+}
+
+/// Validate a named Gmail entry before opening the profile. A Message-ID
+/// and an entry list may overlap, but each copy is refreshed at most once.
+fn lookup_google(mut db: sqlite.Db, login: SignIn, args: std.json.Value) -> str
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    if login.kind != "gmail" { fail post.bad_request("lookUpGmailOnly") }
+    if post.remote_gate(mut db, login.account)? != post.RemoteKind.Gmail { fail post.invalid() }
+    let mid = post.opt_text(args, "mid")?
+    if mid is .Some(value) && provider.mail_message_id(value) is .None { fail post.invalid() }
+    if post.list_len(post.field(args, "entries")) > 200 { fail post.invalid() }
+    let keys: Vec<str> = []
+    for key in post.want_texts(args, "entries")? {
+        if !provider.gmail_entry_id(key) { fail post.invalid() }
+        if !keys.contains(key) { keys.push(key.clone()) }
+    }
+    if mid is .None && keys.len() == 0 { return "{\"ok\":{\"Count\":0}}" }
+    let by = provider.wire_deadline(std.sys.Clock.now(), 30000)
+    let link = provider.gmail_open(provider.GMAIL_API, search_limits())?
+    defer provider.GmailLink.close(move link)
+    google_profile(mut link, login)?
+    if mid is .Some(value) {
+        let matched = link.look_up(login.secret, value)?
+        for key in matched.ids { if !keys.contains(key) { keys.push(key.clone()) } }
+        if matched.truncated { fail post.over_limit("messageIdMatches") }
+    }
+    let found = post.ServerMatches { account: login.account.clone() }
+    read_search_hits(mut db, mut link, login, keys, true, by, mut found)?
+    if found.partial { fail post.offline() }
+    let n = found.keys.len()
+    "{\"ok\":{\"Count\":${n}}}"
+}
+
+priv fn query_google(mut db: sqlite.Db, login: SignIn, text: str, scope: post.Scope, places: Vec<post.PlaceState>,
+                     limit: u64, by: u64, mut found: post.ServerMatches)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let label = if scope.role == "flagged" { "STARRED" }
+        else if scope.role == "all" { "" }
+        else { places[0].remote.clone() }
+    let request = provider.GmailQuery {
+        text: text.clone(), label, limit: limit.to_u32(),
+        spam_trash: scope.id == "@everywhere" || scope.role == "junk" || scope.role == "trash" || scope.role == "custom"
+    }
+    let link = provider.gmail_open(provider.GMAIL_API, search_limits())?
+    defer provider.GmailLink.close(move link)
+    google_profile(mut link, login)?
+    let matches = link.search(login.secret, request)?
+    found.partial = matches.truncated
+    read_search_hits(mut db, mut link, login, matches.ids, false, by, mut found)?
+}
+
+priv fn query_imap(mut db: sqlite.Db, login: SignIn, terms: post.q_ParsedSearch, scope: post.Scope,
+                   places: Vec<post.PlaceState>, limit: u64, by: u64, mut found: post.ServerMatches)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    if terms.rejected.len() != 0 || terms.has_attachment || terms.in_roles.len() != 0 ||
+            terms.in_labels.len() != 0 || (terms.require_read && terms.require_unread) ||
+            (terms.require_unstarred && (terms.require_starred || scope.role == "flagged")) { fail .Unsupported }
+    let query = provider.ImapQuery { text: terms.free_terms.clone(), from: terms.from_terms.clone(),
+        subject: terms.subject_terms.clone(), to: terms.to_terms.clone() }
+    if terms.require_read || terms.require_unread { query.unread = .Some(terms.require_unread) }
+    if terms.require_starred || terms.require_unstarred || scope.role == "flagged" {
+        query.starred = .Some(!terms.require_unstarred)
+    }
+    for ms in terms.after_ms {
+        if query.after_ms is .Some(prev) && prev >= ms { continue }
+        query.after_ms = .Some(ms)
+    }
+    for ms in terms.before_ms {
+        if query.before_ms is .Some(prev) && prev <= ms { continue }
+        query.before_ms = .Some(ms)
+    }
+    let _ = provider.imap_search_text(query)?
+    let server = provider.MailServer { host: login.host.clone(), port: login.port }
+    let auth = login_auth(login.username, login.secret, login.oauth)
+    let link = provider.imap_open(server, auth, search_limits(), provider.ImapLimits {})?
+    defer provider.ImapLink.close(move link)
+    for i in 0..places.len() {
+        if i >= 64 || found.keys.len() >= limit || std.sys.Clock.now() >= by {
+            found.partial = true
+            break
+        }
+        let folder = places[i]
+        if folder.resetting { fail post.stale() }
+        let room = limit - found.keys.len()
+        let matches = try { link.search(folder.remote, query, room.to_u32())? } catch {
+            provider.ProviderError.Gone => { found.partial = true; continue }
+            _ => ?
+        }
+        if matches.truncated { found.partial = true }
+        read_folder_hits(mut db, mut link, login.account, folder, matches.validity, matches.uids, limit, by, mut found)?
+    }
+}
+
+/// Never transmit local organizer or attachment-content queries. IMAP
+/// separately refuses terms that its SEARCH grammar cannot express.
+priv fn provider_terms(text: str, imap: bool) -> bool {
+    for token in post.q_tokenize(text) {
+        if token.quoted { continue }
+        let lower = std.text.ascii_lower_str(token.raw)
+        if imap && (lower == "or" || lower.starts_with("-")) { return false }
+        let colon = lower.find(":") ?? lower.len()
+        if colon == lower.len() { continue }
+        let op = if lower.starts_with("-") && colon > 0 { lower[1..colon] } else { lower[0..colon] }
+        if op == "task" || op == "due" || op == "attachment" || op == "sort" || op == "split" { return false }
+        if op == "is" && lower != "is:read" && lower != "is:unread" && lower != "is:starred" && lower != "is:unstarred" {
+            return false
+        }
+        if imap && op != "from" && op != "to" && op != "subject" && op != "is" &&
+            op != "after" && op != "before" && op != "newer_than" && op != "older_than" { return false }
+    }
+    true
+}

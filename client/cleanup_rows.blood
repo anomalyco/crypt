@@ -1,0 +1,107 @@
+/// Cleanup's conversations, in the order the service listed them for each sender, and the
+/// checks that bind Mark done to those conversations and their inbox or space.
+namespace crypt
+
+/// All of one row's ids, each once, when they fit both the command and the room left in the list.
+fn cr_ids(list: std.json.Value, room: u64) -> Option<Vec<str>> {
+    if !(list is .List { .. }) { return .None }
+    let n = length(list)
+    if n == 0 || n > CLEANUP_KEYS_MAX || n > room { return .None }
+    let ids: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..n {
+        let id = wire_string(wire_at(list, i))
+        if id == "" || seen.contains(id) { return .None }
+        seen.insert(id.clone(), true)
+        ids.push(move id)
+    }
+    .Some(ids)
+}
+
+/// The rows of `screening_senders` whose conversations can all be kept. Every row counts
+/// towards the limit and claims its (account, sender), even when its ids can't be kept:
+/// a later entry for the same sender must never supply the conversations of an earlier row.
+pub fn cleanup_groups(list: std.json.Value) -> Vec<CleanGroup> {
+    let groups: Vec<CleanGroup> = []
+    let seen: Map<str, bool> = Map.new()
+    let rows: u64 = 0
+    let room = CLEANUP_IDS_MAX
+    for i in 0..length(list) {
+        let e = wire_at(list, i)
+        let account = word(e, "account")
+        let sender = std.text.ascii_lower_str(word(e, "sender").trim())
+        if account == "" || !screening_sender_ok(sender) { continue }
+        // The length marks where the account ends, whatever the two strings hold.
+        let key = "${account.len()}:${account}${sender}"
+        if seen.contains(key) { continue }
+        let conversations = field(e, "conversations")
+        if screening_conversations(conversations) == 0 { continue }
+        seen.insert(key, true)
+        rows += 1
+        if cr_ids(conversations, room) is .Some(ids) {
+            room -= ids.len()
+            let unsub_msg = ""
+            let unsub_thread = ""
+            let unsub_to = ""
+            let u = field(e, "unsubscribe")
+            if u is .List { .. } && length(u) == 3 {
+                let um = wire_string(wire_at(u, 0))
+                let ut = wire_string(wire_at(u, 1))
+                let offer = wire_at(u, 2)
+                let mail = wire_at(field(offer, "mailto"), 0)
+                let to = word(mail, "to")
+                if um != "" && ut != "" && to != "" && to.len() <= 320 && letter.mailbox_valid(to) && wire_num(offer, "done_ms") == 0 {
+                    unsub_msg = um
+                    unsub_thread = ut
+                    unsub_to = to
+                }
+            }
+            groups.push(CleanGroup { account, sender, ids: move ids, unsub_msg, unsub_thread, unsub_to })
+        }
+        if rows == SCREEN_SENDERS_MAX { break }
+    }
+    groups
+}
+
+/// The index of the first group with that account and sender.
+pub fn cleanup_find(groups: Vec<CleanGroup>, account: str, sender: str) -> Option<u64> {
+    for i in 0..groups.len() {
+        if groups[i].account == account && groups[i].sender == sender { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether the list still names exactly the conversations the question named, in order.
+pub fn cleanup_same_ids(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// The keys for one bulk Done, in the question's order.
+pub fn cleanup_keys(account: str, ids: Vec<str>) -> Vec<Key> {
+    let keys: Vec<Key> = []
+    for id in ids {
+        keys.push(Key { account: account.clone(), id: id.clone() })
+    }
+    keys
+}
+
+/// The id of the account's own inbox, or "" when the directory lists none.
+pub fn cleanup_inbox(places: Vec<Place>, account: str) -> str {
+    if account == "" { return "" }
+    for p in places {
+        if !p.unified && p.role == "inbox" && p.account == account { return p.id.clone() }
+    }
+    ""
+}
+
+/// The name of the space on screen when it groups this account's inbox.
+pub fn cleanup_space(spaces: Vec<Space>, scope: str, account: str) -> Option<str> {
+    for space in spaces {
+        if spaces_id(space) == scope && space.accounts.contains(account) { return .Some(space.name.clone()) }
+    }
+    .None
+}

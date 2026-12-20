@@ -1,0 +1,697 @@
+/// The Feed grouped by sender: an option, off until it is asked for (the command menu's
+/// "Group Feed by sender", or Settings › View). While it is on and the list on screen is the
+/// Feed tab's own, every sender with two or more conversations loaded folds under one row that
+/// says who, how many, how many unread, the newest subject and when. A header unfolds and
+/// folds again (a press, Return; Escape folds). It is never a conversation: no list command
+/// opens it, picks it, marks it or takes it out of the list.
+///
+/// `Shell.rows` stays the one list everything works on: the cursor, the picks, the virtual
+/// list, the pointer and the drawing. While the Feed is folded `Shell.rows` holds the rows
+/// shown and the service's rows wait in `Shell.fgroups.flat`. Whatever changes the rows (a
+/// page, a refresh, Done, Undo, a mark) does so between `feed_groups_unfold` and
+/// `feed_groups_refold`: the rows are the service's for the change, and are folded again
+/// after it with the cursor on what it was on. feed_groups_build.blood folds the rows;
+/// feed_groups_view.blood draws the three rows only the grouped Feed has.
+namespace crypt
+
+/// How many conversations the grouped Feed keeps read, and how many more its last row asks
+/// for: four pages. A screen of senders can stand for hundreds of rows, so where the list is
+/// scrolled says nothing of when to read on.
+const FG_CHUNK: u64 = 4 * PAGE_ROWS
+/// The most pages asked for in one run, on the list's own account, before a person asks again.
+const FG_ASKS: u64 = 40
+/// In `marks`, `from` and `place`: no sender's group, or no conversation.
+pub const FG_NONE: u64 = 18446744073709551615u64
+
+/// How the cursor follows a change to the rows; of the changes made together, the last named
+/// here wins.
+/// - `Stay`: on the row it was on, by what that row is; when that row is gone, on the next
+///   one still shown.
+/// - `Reveal`: the same, and brought into sight.
+/// - `Follow`: on the conversation the change put it on (a row put back), whose sender is
+///   unfolded so that it is shown.
+/// - `Top`: on the first row of rows that are new.
+@derive(Copy, Eq)
+pub enum FgHow { Stay, Reveal, Follow, Top }
+
+/// Every workflow of the feature (`Act.FeedGroups`).
+@derive(Clone)
+pub enum FeedGroupsAct {
+    /// The option, turned on or off.
+    Turn { on: bool }
+    /// A sender's header pressed: unfolded, or folded again.
+    Fold { id: str }
+    /// The list's last row pressed: older mail is asked for.
+    Older
+}
+
+/// One sender with two or more conversations loaded.
+@derive(Clone)
+pub struct FgGroup {
+    /// What its fold is kept by: the sender's address in lower case, else the name.
+    id: str = ""
+    name: str = ""
+    address: str = ""
+    /// Conversations loaded, and how many of them are unread.
+    total: u64 = 0
+    unread: u64 = 0
+    expanded: bool = false
+    /// Its header's row among the rows shown.
+    row: u64 = 0
+    /// Its newest conversation: where the cursor goes when the Feed is flat again.
+    newest: Key = Key {}
+}
+
+/// The service's rows folded (feed_groups_build.blood `fg_project`). All empty when no
+/// conversation is loaded.
+pub struct FgProjection {
+    /// The rows shown: a heading that sums the Feed up, then each sender in the order its
+    /// first conversation is listed (a header and, unfolded, its conversations newest first;
+    /// or its one conversation), then the row for older mail when more waits.
+    rows: Vec<Row> = []
+    /// For each row shown, its sender's place in `groups` (a header and the conversations
+    /// under it), else FG_NONE.
+    marks: Vec<u64> = []
+    /// For each row shown that is a conversation, its place among the service's rows, else
+    /// FG_NONE.
+    from: Vec<u64> = []
+    /// For each of the service's rows that is a conversation, the row it is shown on, or its
+    /// sender's header while it is folded away; FG_NONE for a day's heading.
+    place: Vec<u64> = []
+    groups: Vec<FgGroup> = []
+}
+
+/// The grouped Feed's state. Only the option itself is kept (`Prefs.group_feed`).
+pub struct FeedGroups {
+    /// `Shell.rows` holds the Feed folded, and `flat` the rows as the service lists them.
+    on: bool = false
+    /// A change to the rows is under way (between `feed_groups_unfold` and `feed_groups_refold`).
+    open: bool = false
+    /// How the cursor follows the change under way.
+    how: FgHow = FgHow.Stay
+    flat: Vec<Row> = []
+    marks: Vec<u64> = []
+    from: Vec<u64> = []
+    place: Vec<u64> = []
+    groups: Vec<FgGroup> = []
+    /// Conversations loaded, folded away or not.
+    count: u64 = 0
+    /// The senders unfolded, by id. They are this view's: gone with the place, never kept.
+    expanded: Vec<str> = []
+    /// The list's epoch `expanded` belongs to.
+    epoch: u64 = 0
+    /// How many conversations the list keeps read, and the pages asked for to get there.
+    want: u64 = FG_CHUNK
+    asks: u64 = 0
+    /// The row for older mail was pressed where the cursor is: the mail that comes in takes
+    /// the cursor.
+    landing: bool = false
+    /// The conversation being read that was last looked for among the rows shown.
+    seen: Key = Key {}
+}
+
+/// A row of the grouped Feed by what it is, so it is found again once the rows changed: a
+/// conversation by its key, a sender's header by the sender, the row for older mail by its
+/// kind. `Heading` stands for no row.
+@derive(Clone)
+pub struct FgSpot {
+    kind: RowKind = RowKind.Heading
+    key: Key = Key {}
+    id: str = ""
+}
+
+/// What `feed_groups_unfold` hands to `feed_groups_refold`.
+pub struct FgFold {
+    /// This call began the change; one made inside another is the outer one's.
+    outer: bool = false
+    /// The Feed was folded when the change began.
+    was: bool = false
+    /// The rows shown then, in their order, with the cursor's row and what it was.
+    rows: Vec<Row> = []
+    cursor: u64 = 0
+    spot: FgSpot = FgSpot {}
+    /// The first row in sight then, how far under the list's top it stood, and the scroll.
+    anchor: FgSpot = FgSpot {}
+    delta: i64 = 0
+    off: i64 = 0
+}
+
+fn fg_rank(how: FgHow) -> u8 {
+    match how {
+        .Stay => 0
+        .Reveal => 1
+        .Follow => 2
+        .Top => 3
+    }
+}
+
+fn fg_has(ids: Vec<str>, id: str) -> bool {
+    for one in ids {
+        if one == id { return true }
+    }
+    false
+}
+
+/// The list on screen is the Feed's own: the Feed tab of a place that has tabs, with an
+/// account to read, and not a search's results.
+fn fg_on_feed(s: Shell) -> bool {
+    if s.list.tab != "feed" || s.list.own != "" || s.dir.accounts.len() == 0 { return false }
+    if s.search.open && s.search.asked != "" { return false }
+    for tab in s.list.tabs {
+        if tab.id == "feed" { return true }
+    }
+    false
+}
+
+/// Whether the list on screen is to be shown folded.
+pub fn feed_groups_wanted(s: Shell) -> bool {
+    s.prefs.group_feed && fg_on_feed(s)
+}
+
+fn fg_spot(rows: Vec<Row>, i: u64) -> FgSpot {
+    if i >= rows.len() { return FgSpot {} }
+    if rows[i].kind == RowKind.Thread { return FgSpot { kind: RowKind.Thread, key: rows[i].key.clone() } }
+    if rows[i].kind == RowKind.Group { return FgSpot { kind: RowKind.Group, id: rows[i].label.clone() } }
+    if rows[i].kind == RowKind.More { return FgSpot { kind: RowKind.More } }
+    FgSpot {}
+}
+
+/// The conversation a row shown stands for among the service's rows: its own, or for a
+/// sender's header the sender's newest. None for any other row.
+fn fg_key_of(s: Shell, row: u64) -> Key {
+    if row >= s.rows.len() { return Key {} }
+    if s.rows[row].kind == RowKind.Thread { return s.rows[row].key.clone() }
+    if s.rows[row].kind == RowKind.Group && row < s.fgroups.marks.len() {
+        let g = s.fgroups.marks[row]
+        if g < s.fgroups.groups.len() { return s.fgroups.groups[g].newest.clone() }
+    }
+    Key {}
+}
+
+/// The first row in sight that can be found again, and how far under the list's top it
+/// stands. Returns that row, or FG_NONE.
+fn fg_capture(s: Shell, mut fold: FgFold) -> u64 {
+    fold.off = s.feed.index.offset()
+    let lim = std.num.min<u64>(s.rows.len(), s.feed.index.len())
+    if lim == 0 { return FG_NONE }
+    let from = std.num.min<u64>(s.feed.index.anchor.row, lim - 1)
+    if s.rows[from].kind == RowKind.Group {
+        // A sender's header at the list's top keeps its place, cut off by the top or not: what
+        // folds and unfolds is under it.
+        fold.anchor = fg_spot(s.rows, from)
+        fold.delta = s.feed.index.rows.top(from) - fold.off
+        return from
+    }
+    for i in from..lim {
+        if s.rows[i].kind != RowKind.Heading {
+            let top = s.feed.index.rows.top(i)
+            if top >= fold.off {
+                fold.anchor = fg_spot(s.rows, i)
+                fold.delta = top - fold.off
+                return i
+            }
+        }
+    }
+    FG_NONE
+}
+
+/// What was changed on a row shown (a mark, a label) is the service's row's too.
+fn fg_commit(mut s: Shell) {
+    for i in 0..s.rows.len() {
+        let f = s.fgroups.from[i]
+        if f < s.fgroups.flat.len() && s.rows[i].kind == RowKind.Thread && s.fgroups.flat[f].key.same(s.rows[i].key) {
+            let row = s.rows[i].clone()
+            s.fgroups.flat[f] = move row
+        }
+    }
+}
+
+fn fg_forget(mut s: Shell) {
+    s.fgroups.flat.clear()
+    s.fgroups.marks.clear()
+    s.fgroups.from.clear()
+    s.fgroups.place.clear()
+    s.fgroups.groups.clear()
+    s.fgroups.count = 0
+}
+
+/// Begins a change to the rows. A folded Feed's rows are the service's from here to
+/// `feed_groups_refold`, with the cursor on the conversation it was on (a header's newest)
+/// and the same row at the list's top; nothing else is touched, and nothing at all when the
+/// list is not folded. Every path out of the change ends with `feed_groups_refold`.
+pub fn feed_groups_unfold(mut s: Shell) -> FgFold {
+    let fold = FgFold {}
+    if s.fgroups.open { return fold }
+    s.fgroups.open = true
+    s.fgroups.how = FgHow.Stay
+    fold.outer = true
+    if !s.fgroups.on { return fold }
+    s.fgroups.on = false
+    if s.fgroups.from.len() != s.rows.len() || s.fgroups.marks.len() != s.rows.len() {
+        // The rows were replaced whole since they were folded: they are the service's.
+        fg_forget(mut s)
+        return fold
+    }
+    fold.was = true
+    fold.cursor = s.feed.cursor
+    fold.spot = fg_spot(s.rows, s.feed.cursor)
+    if fold.spot.kind != RowKind.More { s.fgroups.landing = false }
+    let top = fg_capture(s, mut fold)
+    let cursor_key = fg_key_of(s, s.feed.cursor)
+    let top_key = fg_key_of(s, top)
+    fg_commit(mut s)
+    let rows: Vec<Row> = []
+    std.mem.swap(mut rows, mut s.fgroups.flat)
+    std.mem.swap(mut rows, mut s.rows)
+    fold.rows = move rows
+    fg_forget(mut s)
+    s.feed.cursor = s.rows.len()
+    s.feed.cursor_key = cursor_key
+    let has_key = !top_key.none()
+    fd_rebuild_with(mut s, true, FdAnchor { has_key, key: top_key, delta: fold.delta, old_off: fold.off })
+    fold
+}
+
+/// Ends a change to the rows: where the Feed is to be shown folded they are folded (again,
+/// or for the first time), and the cursor follows as `how` says.
+pub fn feed_groups_refold(mut s: Shell, move fold: FgFold, how: FgHow) {
+    if fg_rank(how) > fg_rank(s.fgroups.how) { s.fgroups.how = how }
+    if !fold.outer { return }
+    let mode = s.fgroups.how
+    s.fgroups.how = FgHow.Stay
+    s.fgroups.open = false
+    if s.fgroups.epoch != s.list.epoch {
+        // Another place, tab or search: nothing is unfolded in it yet.
+        s.fgroups.epoch = s.list.epoch
+        s.fgroups.expanded.clear()
+        s.fgroups.want = FG_CHUNK
+        s.fgroups.asks = 0
+        s.fgroups.landing = false
+        s.fgroups.seen = Key {}
+    }
+    if !feed_groups_wanted(s) { return }
+    fg_regroup(mut s, fold, mode)
+}
+
+/// The row a spot is on among the rows shown now. A conversation folded away is found on its
+/// sender's header.
+fn fg_find(s: Shell, spot: FgSpot, mut at: Map<str, u64>, mut heads: Map<str, u64>) -> Option<u64> {
+    let n = s.rows.len()
+    if spot.kind == RowKind.Thread {
+        if spot.key.none() { return .None }
+        let member = bt_member(spot.key)
+        if !at.contains(member) { return .None }
+        let row = at.lookup(member) ?? FG_NONE
+        if row < n { return .Some(row) }
+        return .None
+    }
+    if spot.kind == RowKind.Group {
+        if !heads.contains(spot.id) { return .None }
+        let row = heads.lookup(spot.id) ?? FG_NONE
+        if row < n { return .Some(row) }
+        return .None
+    }
+    if spot.kind == RowKind.More && n > 0 && s.rows[n - 1].kind == RowKind.More { return .Some(n - 1) }
+    .None
+}
+
+/// Where the cursor stays: on the row it was on, by what that row is. When that row is gone,
+/// on the first row after it that is still shown, else on the last before it. `headers` is
+/// whether a sender's header may take it (feed.blood `fd_headers_stop`).
+fn fg_stay(s: Shell, fold: FgFold, mut at: Map<str, u64>, mut heads: Map<str, u64>, headers: bool) -> Option<u64> {
+    if fg_find(s, fold.spot, mut at, mut heads) is .Some(row) {
+        if fd_stop_kind(s.rows[row].kind, headers) { return .Some(row) }
+    }
+    let n = fold.rows.len()
+    let i = fold.cursor + 1
+    while i < n {
+        if fd_stop_kind(fold.rows[i].kind, headers) {
+            if fg_find(s, fg_spot(fold.rows, i), mut at, mut heads) is .Some(row) {
+                if fd_stop_kind(s.rows[row].kind, headers) { return .Some(row) }
+            }
+        }
+        i += 1
+    }
+    let k = std.num.min<u64>(fold.cursor, n)
+    while k > 0 {
+        k -= 1
+        if fd_stop_kind(fold.rows[k].kind, headers) {
+            if fg_find(s, fg_spot(fold.rows, k), mut at, mut heads) is .Some(row) {
+                if fd_stop_kind(s.rows[row].kind, headers) { return .Some(row) }
+            }
+        }
+    }
+    .None
+}
+
+/// Marks the sender of `key`'s conversation unfolded, so the rows folded next show it.
+/// `s.rows` holds the service's rows here.
+fn fg_unfold_for(mut s: Shell, key: Key) {
+    if key.none() { return }
+    let .Some(f) = s.row_of(key) else { return }
+    let id = fg_sender(s.rows[f]).clone()
+    if id != "" && !fg_has(s.fgroups.expanded, id) { s.fgroups.expanded.push(id) }
+}
+
+/// Folds the service's rows, which `s.rows` holds here, and shows that: the scroll keeps the
+/// row that was at the list's top where it was, and the cursor follows as `mode` says.
+fn fg_regroup(mut s: Shell, fold: FgFold, mode: FgHow) {
+    let flat_key = s.feed.cursor_key.clone()
+    // A conversation read in the list's place is acted on by its row: its sender stays unfolded.
+    if s.reader.open && !metrics(s).split && !s.reader.key.none() {
+        let read = s.reader.key.clone()
+        fg_unfold_for(mut s, read)
+    }
+    // A conversation put back is shown, under the cursor: its sender is unfolded.
+    if mode == FgHow.Follow { fg_unfold_for(mut s, flat_key) }
+    let p = fg_project(s.rows, s.fgroups.expanded, s.list.next != "", s.list.total)
+    // No conversation is loaded: there is nothing to fold, and the rows stay as they are.
+    if p.rows.len() == 0 { return }
+    let flat_top = fd_capture(s)
+    let at: Map<str, u64> = Map.new()
+    let count: u64 = 0
+    for f in 0..s.rows.len() {
+        if s.rows[f].kind == RowKind.Thread {
+            count += 1
+            if f < p.place.len() && p.place[f] < p.rows.len() {
+                at.insert(bt_member(s.rows[f].key), p.place[f])
+            }
+        }
+    }
+    let heads: Map<str, u64> = Map.new()
+    for g in p.groups { heads.insert(g.id.clone(), g.row) }
+    if fold.was {
+        // A sender left with one conversation has no header: that conversation stands where
+        // its header did.
+        for i in 0..p.rows.len() {
+            if p.rows[i].kind == RowKind.Thread && i < p.marks.len() && p.marks[i] == FG_NONE {
+                let id = fg_sender(p.rows[i]).clone()
+                if id != "" && !heads.contains(id) { heads.insert(id, i) }
+            }
+        }
+    }
+
+    // From here the rows shown are the folded ones, and the service's wait in `flat`.
+    std.mem.swap(mut s.rows, mut p.rows)
+    std.mem.swap(mut s.fgroups.flat, mut p.rows)
+    std.mem.swap(mut s.fgroups.marks, mut p.marks)
+    std.mem.swap(mut s.fgroups.from, mut p.from)
+    std.mem.swap(mut s.fgroups.place, mut p.place)
+    std.mem.swap(mut s.fgroups.groups, mut p.groups)
+    s.fgroups.count = count
+    s.fgroups.on = true
+    // A conversation being read is looked for again among rows folded for the first time.
+    if !fold.was { s.fgroups.seen = Key {} }
+    fd_rebuild_with(mut s, true, FdAnchor { old_off: fold.off })
+
+    if mode == FgHow.Top {
+        let _ = s.feed.index.scroll_to(0)
+    } else if fold.was {
+        if fg_find(s, fold.anchor, mut at, mut heads) is .Some(row) {
+            let y = s.feed.index.rows.top(row) - fold.delta
+            let _ = s.feed.index.scroll_to(y)
+        } else {
+            let _ = s.feed.index.scroll_to(fold.off)
+        }
+    } else {
+        let member = bt_member(flat_top.key)
+        if flat_top.has_key && at.contains(member) {
+            let row = at.lookup(member) ?? 0
+            let y = s.feed.index.rows.top(row) - flat_top.delta
+            let _ = s.feed.index.scroll_to(y)
+        } else {
+            let _ = s.feed.index.scroll_to(0)
+        }
+    }
+
+    let headers = fd_headers_stop(s)
+    let target: Option<u64> = .None
+    if mode == FgHow.Top {
+        target = fd_first_stop(s.rows, 0, headers)
+    } else {
+        if (mode == FgHow.Follow || !fold.was) && !flat_key.none() {
+            // The change put the cursor on a conversation, or the rows were not folded before.
+            let member = bt_member(flat_key)
+            if at.contains(member) {
+                let row = at.lookup(member) ?? FG_NONE
+                if row < s.rows.len() && fd_stop_kind(s.rows[row].kind, headers) { target = .Some(row) }
+            }
+        }
+        if target is .None && fold.was && s.fgroups.landing && fold.spot.kind == RowKind.More && fold.cursor < s.rows.len() {
+            // Older mail came in where its row stood: the cursor is on the first of it.
+            let kind = s.rows[fold.cursor].kind
+            if kind != RowKind.More && fd_stop_kind(kind, headers) {
+                target = .Some(fold.cursor)
+                s.fgroups.landing = false
+            }
+        }
+        if target is .None && fold.was { target = fg_stay(s, fold, mut at, mut heads, headers) }
+        // No conversation is left in sight to read on to: the nearest row, a header too.
+        if target is .None && fold.was && !headers { target = fg_stay(s, fold, mut at, mut heads, true) }
+        if target is .None { target = fd_first_stop(s.rows, 0, headers) }
+    }
+    if target is .None { target = fd_first_stop(s.rows, 0, true) }
+    if target is .Some(row) {
+        let key = s.rows[row].key.clone()
+        s.feed.cursor = row
+        s.feed.cursor_key = key
+    } else {
+        s.feed.cursor = 0
+        s.feed.cursor_key = Key {}
+    }
+    // Picks are of the conversations shown: one folded away is let go.
+    picks_prune(mut s)
+    if mode == FgHow.Reveal || mode == FgHow.Follow { let _ = feed_reveal(mut s) }
+}
+
+/// Unfolds the sender `key`'s conversation is folded under, so its row is one of the rows
+/// shown. True when it did; the cursor stays where it was.
+pub fn feed_groups_show(mut s: Shell, key: Key) -> bool {
+    if !s.fgroups.on || s.fgroups.open || key.none() { return false }
+    if s.row_of(key) is .Some(_) { return false }
+    let id = ""
+    for f in 0..s.fgroups.flat.len() {
+        if s.fgroups.flat[f].kind == RowKind.Thread && s.fgroups.flat[f].key.same(key) {
+            id = fg_sender(s.fgroups.flat[f]).clone()
+            break
+        }
+    }
+    if id == "" || fg_has(s.fgroups.expanded, id) { return false }
+    s.fgroups.expanded.push(id.clone())
+    let fold = feed_groups_unfold(mut s)
+    feed_groups_refold(mut s, move fold, FgHow.Stay)
+    s.row_of(key) is .Some(_)
+}
+
+/// Before each frame (shell.blood `prepare`): the rows are folded exactly while the option
+/// and the place say so, and a conversation that began to be read from somewhere else (a
+/// notification, a reminder, a found message) is one of the rows shown, under the cursor.
+/// While it reads in the list's place its row is what the keys act on, so it stays shown.
+pub fn feed_groups_sync(mut s: Shell) -> bool {
+    // No change to the rows is ever left open from one frame to the next.
+    s.fgroups.open = false
+    let changed = false
+    // With no conversation listed there is nothing to fold: the rows wait as they are.
+    if feed_groups_wanted(s) != s.fgroups.on && (s.fgroups.on || fd_first_thread_from(s.rows, 0) is .Some(_)) {
+        let was = s.fgroups.on
+        let fold = feed_groups_unfold(mut s)
+        feed_groups_refold(mut s, move fold, FgHow.Stay)
+        if s.fgroups.on != was {
+            changed = true
+            feed_groups_topup(mut s)
+        }
+    }
+    if !s.fgroups.on || !s.reader.open {
+        if !s.fgroups.seen.none() { s.fgroups.seen = Key {} }
+        return changed
+    }
+    let key = s.reader.key.clone()
+    if key.none() { return changed }
+    let fresh = !key.same(s.fgroups.seen)
+    if fresh { s.fgroups.seen = key.clone() }
+    if fresh || !metrics(s).split {
+        if feed_groups_show(mut s, key) {
+            if s.row_of(key) is .Some(i) { let _ = feed_goto(mut s, i) }
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Asks for the next page while the grouped Feed holds fewer conversations than it keeps
+/// read. Called once the rows are folded again after a page, and when the option turns on.
+pub fn feed_groups_topup(mut s: Shell) {
+    if !s.fgroups.on { return }
+    if s.fgroups.count >= s.fgroups.want || s.list.next == "" {
+        // At rest: FG_ASKS bounds one run of pages, not the place's whole life.
+        s.fgroups.asks = 0
+        return
+    }
+    if s.fgroups.asks >= FG_ASKS || s.list.paging || s.list.loading { return }
+    s.fgroups.asks += 1
+    red_more(mut s)
+}
+
+fn fg_turn(mut s: Shell, on: bool) {
+    if s.prefs.group_feed == on { return }
+    s.prefs.group_feed = on
+    s.fgroups.want = FG_CHUNK
+    s.fgroups.asks = 0
+    // Anywhere but on the Feed's own list the choice is kept and nothing on screen moves.
+    if !fg_on_feed(s) { return }
+    // The groups are the whole Feed's: a list brought to a date is read from its top (date_jump.blood).
+    if on { date_jump_whole(mut s) }
+    let fold = feed_groups_unfold(mut s)
+    feed_groups_refold(mut s, move fold, FgHow.Reveal)
+    // Flat again: the conversation the cursor went back to is in sight.
+    if !s.fgroups.on { let _ = feed_reveal(mut s) }
+    feed_groups_topup(mut s)
+}
+
+/// Unfolds the sender `id`, or folds it again. The cursor rests on its header, in sight.
+fn fg_toggle(mut s: Shell, id: str) {
+    if !s.fgroups.on || id == "" { return }
+    let known = false
+    for g in s.fgroups.groups {
+        if g.id == id { known = true; break }
+    }
+    if !known { return }
+    let at = s.fgroups.expanded.len()
+    for i in 0..s.fgroups.expanded.len() {
+        if s.fgroups.expanded[i] == id { at = i; break }
+    }
+    if at < s.fgroups.expanded.len() {
+        let _ = s.fgroups.expanded.remove(at) ?? ""
+    } else {
+        s.fgroups.expanded.push(id.clone())
+    }
+    let fold = feed_groups_unfold(mut s)
+    feed_groups_refold(mut s, move fold, FgHow.Stay)
+    let row = FG_NONE
+    for g in s.fgroups.groups {
+        if g.id == id { row = g.row; break }
+    }
+    if row < s.rows.len() { let _ = feed_goto(mut s, row) }
+}
+
+/// The list's last row pressed: four pages more than are loaded are read.
+fn fg_older(mut s: Shell) {
+    if !s.fgroups.on { return }
+    s.fgroups.want = s.fgroups.count + FG_CHUNK
+    s.fgroups.asks = 0
+    s.fgroups.landing = s.feed.cursor < s.rows.len() && s.rows[s.feed.cursor].kind == RowKind.More
+    feed_groups_topup(mut s)
+}
+
+pub fn feed_groups_reduce(mut s: Shell, act: FeedGroupsAct) {
+    match act {
+        .Turn { on } => fg_turn(mut s, on)
+        .Fold { id } => fg_toggle(mut s, id)
+        .Older => fg_older(mut s)
+    }
+}
+
+/// Return on one of the grouped Feed's own rows: a sender's header unfolds or folds, the last
+/// row asks for older mail. False on any other row, which Return opens as it always has.
+pub fn feed_groups_open(mut s: Shell) -> bool {
+    // While a conversation reads in the list's place the keys are that conversation's.
+    if !s.fgroups.on || !fd_headers_stop(s) || s.feed.cursor >= s.rows.len() { return false }
+    let kind = s.rows[s.feed.cursor].kind
+    if kind != RowKind.Group && kind != RowKind.More { return false }
+    // "Try again" under a conversation that did not come asks as Return does (reader.blood
+    // `rd_fault`): it is that conversation's, never the fold's.
+    if s.reader.open && s.reader.fault != "" && !s.reader.key.none() {
+        let key = s.reader.key.clone()
+        let title = s.reader.title.clone()
+        red_read(mut s, key, title)
+        return true
+    }
+    s.feed.focused = true
+    s.feed.pointed = false
+    // A key never acts on a row scrolled out of sight: it brings it back, and the next press acts.
+    if !feed_cursor_visible(s) {
+        let _ = feed_reveal(mut s)
+        return true
+    }
+    if kind == RowKind.Group {
+        let id = s.rows[s.feed.cursor].label.clone()
+        fg_toggle(mut s, id)
+    } else {
+        fg_older(mut s)
+    }
+    true
+}
+
+/// Escape with the cursor on an unfolded sender's header, or on a conversation under it:
+/// the sender is folded and the cursor rests on its header. False when there is none to fold.
+pub fn feed_groups_back(mut s: Shell) -> bool {
+    if !s.fgroups.on || s.feed.cursor >= s.fgroups.marks.len() || !feed_cursor_visible(s) { return false }
+    let g = s.fgroups.marks[s.feed.cursor]
+    if g >= s.fgroups.groups.len() || !s.fgroups.groups[g].expanded { return false }
+    let id = s.fgroups.groups[g].id.clone()
+    fg_toggle(mut s, id)
+    true
+}
+
+/// `feed_position` for the grouped Feed: where the cursor's conversation is among the
+/// conversations as the service lists them, and how many of them are loaded, folded away or
+/// not. On a header the cursor is on no conversation.
+pub fn feed_groups_position(s: Shell) -> (u64, u64) {
+    let total = s.fgroups.count
+    if total == 0 { return (0, 0) }
+    let cur = s.feed.cursor
+    if cur >= s.rows.len() || cur >= s.fgroups.from.len() || s.rows[cur].kind != RowKind.Thread { return (0, total) }
+    let f = s.fgroups.from[cur]
+    if f >= s.fgroups.flat.len() { return (0, total) }
+    let ord: u64 = 0
+    for i in 0..f + 1 {
+        if s.fgroups.flat[i].kind == RowKind.Thread { ord += 1 }
+    }
+    (ord, total)
+}
+
+/// The list's height or its rows' changed (feed.blood `feed_resize`): the row at the list's
+/// top stays there. A header is found by no conversation's key, and the rows are the same ones
+/// as before, so it is kept by its place.
+pub fn feed_groups_resize(mut s: Shell) {
+    let fold = FgFold {}
+    let top = fg_capture(s, mut fold)
+    feed_rebuild(mut s, true)
+    if top < s.rows.len() && top < s.feed.index.len() {
+        let y = s.feed.index.rows.top(top) - fold.delta
+        let _ = s.feed.index.scroll_to(y)
+    }
+}
+
+/// The minute turned (reduce.blood `clock_tick`): the conversations folded away, and each
+/// sender's header, say when again as the rows shown do.
+pub fn feed_groups_tick(mut s: Shell) {
+    if !s.fgroups.on { return }
+    let c = s.clock
+    for row in mut s.fgroups.flat {
+        if row.kind == RowKind.Thread { row.when = fmt_list_date(row.date_ms, c) }
+    }
+    for row in mut s.rows {
+        if row.kind == RowKind.Group { row.when = fmt_list_date(row.date_ms, c) }
+    }
+}
+
+/// The command menu's rows, on the Feed's own list: what Return does on the cursor's header
+/// or on the row for older mail, and the option, which says what a press does.
+pub fn feed_groups_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if !fg_on_feed(s) { return }
+    if s.fgroups.on && fd_headers_stop(s) && s.feed.cursor < s.rows.len() {
+        let r = s.rows[s.feed.cursor]
+        if r.kind == RowKind.Group {
+            let title = if fg_has(s.fgroups.expanded, r.label) { "Collapse ${r.who}" } else { "Expand ${r.who}" }
+            pal_offer(mut table, mut hits, query, title, "", "↩", "sender group fold unfold",
+                Act.FeedGroups { act: FeedGroupsAct.Fold { id: r.label.clone() } })
+        } else if r.kind == RowKind.More {
+            pal_offer(mut table, mut hits, query, "Load older conversations", "", "↩", "more feed earlier",
+                Act.FeedGroups { act: FeedGroupsAct.Older })
+        }
+    }
+    let title = if s.prefs.group_feed { "Show Feed as flat list" } else { "Group Feed by sender" }
+    pal_offer(mut table, mut hits, query, title, "", "", "senders newsletters fold ungroup collapse",
+        Act.FeedGroups { act: FeedGroupsAct.Turn { on: !s.prefs.group_feed } })
+}

@@ -1,0 +1,128 @@
+/// The command menu as the shortcut editor (keymap.blood, keymap_acts.blood): every customizable
+/// command with its keys, the three presets and Reset (`PaletteMode.Shortcuts`), one command's
+/// key recorder (`PaletteMode.ShortcutKey`), how each row is spoken, and the rows added to the
+/// main command menu. Every row sends `Act.Keymap`.
+namespace crypt
+
+fn kmm_act(move act: KeymapAct) -> Act {
+    Act.Keymap { act: move act }
+}
+
+/// A command's quiet detail in the shortcut list: its other keys, whether it has none, and
+/// whether the person changed it.
+fn kmm_detail(m: Keymap, id: str) -> str {
+    let parts: Vec<str> = []
+    let more = keymap_more(m, id)
+    if more != "" { parts.push(more) }
+    if keymap_summary(m, id) == "Off" { parts.push("Off") }
+    if keymap_overridden(m, id) { parts.push("Changed") }
+    std.text.join(parts, " · ")
+}
+
+/// The three presets' rows, with "Current" on the one in force.
+fn kmm_presets(s: Shell, query: str, again: bool, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let presets = keymap_presets()
+    for preset in presets {
+        let name = keymap_preset_name(preset)
+        let detail = if preset == s.prefs.keymap.preset { "Current" } else { "" }
+        pal_offer(mut table, mut hits, query, "Use ${name} shortcuts", detail, "",
+            "preset keymap keyboard switch", kmm_act(KeymapAct.Preset { preset, again }))
+    }
+}
+
+/// Adds a recorder row that stays on screen whatever is typed, in the order added.
+fn kmm_keep(mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>, query: str, title: str, detail: str, caps: str,
+    move act: Act) {
+    if query.len() > 0 {
+        hits.push(PalHit { score: 0, at: table.len() })
+    }
+    table.push(PaletteItem { title: title.clone(), detail: detail.clone(), keys: caps.clone(), act: move act })
+}
+
+/// The recorder's rows (`PaletteMode.ShortcutKey`): Cancel first under the cursor so Return
+/// changes nothing, then Turn off while the command shows a keycap, then Reset while overridden.
+fn kmm_record(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let id = s.keydesk.recording
+    let name = keymap_label(id)
+    if id == "" || name == "" {
+        kmm_keep(mut table, mut hits, query, "Cancel", "", "Esc", kmm_act(KeymapAct.Cancel))
+        return
+    }
+    let summary = keymap_summary(s.prefs.keymap, id)
+    let keep = if summary == "Off" { "Keep it off" } else { "Keep ${summary}" }
+    kmm_keep(mut table, mut hits, query, "Cancel", keep, "Esc", kmm_act(KeymapAct.Cancel))
+    if keymap_hint(s.prefs.keymap, id) != "" {
+        kmm_keep(mut table, mut hits, query, "Turn off", "No key for ${name}", "", kmm_act(KeymapAct.Disable))
+    }
+    if keymap_overridden(s.prefs.keymap, id) {
+        let base = keymap_summary(Keymap { preset: s.prefs.keymap.preset }, id)
+        kmm_keep(mut table, mut hits, query, "Reset", "Back to ${base}", "", kmm_act(KeymapAct.Restore))
+    }
+}
+
+/// The sheet's name for a screen reader.
+pub fn keymap_menu_title() -> str {
+    "Keyboard shortcuts"
+}
+
+/// What the menu's field says while nothing is typed: why a key or a preset was refused, which
+/// command waits for a key, or how to filter the list.
+pub fn keymap_menu_hint(s: Shell) -> str {
+    if s.keydesk.issue != "" { return s.keydesk.issue.clone() }
+    if s.palette.mode == PaletteMode.ShortcutKey {
+        let name = keymap_label(s.keydesk.recording)
+        if name == "" { return "Press a key" }
+        return "Press a key for ${name}"
+    }
+    "Search shortcuts"
+}
+
+/// The one quiet line in the rows' place when none match.
+pub fn keymap_menu_empty() -> str {
+    "No shortcuts match"
+}
+
+/// A row of the shortcut editor as a screen reader says it.
+pub fn keymap_row_said(s: Shell, item: PaletteItem) -> str {
+    if item.act is .Keymap { act: .Record { id } } {
+        let tail = if keymap_overridden(s.prefs.keymap, id) { " (changed)" } else { "" }
+        return "Change shortcut for ${keymap_label(id)}, now ${keymap_spoken(s.prefs.keymap, id)}${tail}"
+    }
+    if item.detail != "" { "${item.title}, ${item.detail}" } else { item.title.clone() }
+}
+
+/// The shortcut editor's rows (`palette_refresh`): the customizable commands, presets and Reset
+/// in `PaletteMode.Shortcuts`, or one command's recorder rows in `PaletteMode.ShortcutKey`.
+pub fn keymap_menu(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.palette.mode == PaletteMode.ShortcutKey {
+        kmm_record(s, query, mut table, mut hits)
+        return
+    }
+    let ids = keymap_ids()
+    for id in ids {
+        pal_offer(mut table, mut hits, query, keymap_label(id), kmm_detail(s.prefs.keymap, id),
+            keymap_hint(s.prefs.keymap, id), "shortcut key keyboard change remap ${id}",
+            kmm_act(KeymapAct.Record { id: id.clone() }))
+    }
+    kmm_presets(s, query, true, mut table, mut hits)
+    if s.prefs.keymap.overrides.len() > 0 {
+        let name = keymap_preset_name(s.prefs.keymap.preset)
+        pal_offer(mut table, mut hits, query, "Reset all shortcuts", "Back to the ${name} preset", "",
+            "restore defaults clear custom changed", kmm_act(KeymapAct.Reset { again: true }))
+    }
+}
+
+/// The main command menu's rows (`pal_commands`): the way to the shortcut editor, the three
+/// presets, and Reset while any command is changed.
+pub fn keymap_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let name = keymap_preset_name(s.prefs.keymap.preset)
+    let n = s.prefs.keymap.overrides.len()
+    let detail = if n > 0 { "${name}, ${n} changed" } else { name.clone() }
+    pal_offer(mut table, mut hits, query, "Customize shortcuts", detail, "",
+        "keyboard keys remap rebind hotkeys bindings keymap", kmm_act(KeymapAct.Menu))
+    kmm_presets(s, query, false, mut table, mut hits)
+    if n > 0 {
+        pal_offer(mut table, mut hits, query, "Reset shortcuts", "Back to the ${name} preset", "",
+            "keyboard restore defaults clear custom", kmm_act(KeymapAct.Reset { again: false }))
+    }
+}

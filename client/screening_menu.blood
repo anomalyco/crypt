@@ -1,0 +1,239 @@
+/// The screening menu's rows and words (screening.blood has its state and steps): the three
+/// commands that open it, a list's rows, one sender's page, the switch, and what the menu's
+/// field, its name and its one quiet line say. Every row runs a `ScreenStep`.
+namespace crypt
+
+/// What the screener does, for the switch's rows; the second for after the accounts' names.
+const SCREEN_EXPLAIN: str = "New senders' mail waits for your yes or no"
+const SCREEN_EXPLAIN_AFTER: str = "new senders' mail waits for your yes or no"
+
+fn screening_do(move step: ScreenStep) -> Act { Act.ScreenDo { step: move step } }
+
+/// "1 conversation", "412 conversations".
+fn screening_count(n: u64) -> str {
+    if n == 1 { "1 conversation" } else { "${fmt_count(n)} conversations" }
+}
+
+/// What turning the screener off does with the senders who wait. `after`: it stands after
+/// other words in its row.
+fn screening_back(n: u64, after: bool) -> str {
+    if n == 0 && after { return "nobody new is waiting" }
+    if n == 0 { return "Nobody new is waiting" }
+    if n == 1 { return "1 sender's mail goes back to the inbox" }
+    "${fmt_count(n)} senders' mail goes back to the inbox"
+}
+
+/// Every account by its name, as one phrase ("Work and Personal").
+fn screening_everyone(s: Shell) -> str {
+    let labels: Vec<str> = []
+    for a in s.dir.accounts { labels.push(if a.name == "" { a.address.clone() } else { a.name.clone() }) }
+    screening_names(labels)
+}
+
+/// A row's detail on the switch that covers every account: which accounts first, then what the
+/// press does while both fit the row. With one account there is nothing to name.
+fn screening_covers(s: Shell, alone: str, after: str) -> str {
+    if s.dir.accounts.len() == 1 { return alone.clone() }
+    let names = screening_everyone(s)
+    if names.len() <= 28 { "${names} · ${after}" } else { names }
+}
+
+fn screening_mark_words(choice: ScreenChoice) -> str {
+    match choice {
+        .Yes => "Let in"
+        .No => "Kept out"
+        .Keep => "Kept"
+        .Forget => ""
+    }
+}
+
+/// The three ways in, in the main command menu.
+pub fn screening_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.draft.open { return }
+    pal_offer(mut table, mut hits, query, "Review new senders", "", "", "screener waiting held",
+        screening_do(.Open { page: ScreenPage.Held }))
+    pal_offer(mut table, mut hits, query, "Clean up inbox", "", "", "cleanup tidy senders who sends the most",
+        screening_do(.Open { page: ScreenPage.Groups }))
+    pal_offer(mut table, mut hits, query, "Screen new senders…", "", "", "screener stop screening off",
+        screening_do(.Open { page: ScreenPage.Switch }))
+}
+
+/// The rows of the page on screen. None until the service has answered its list.
+pub fn screening_menu(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if !s.screening.loaded || !s.dir.loaded { return }
+    match s.screening.page {
+        .Held => screening_list_rows(s, query, mut table, mut hits)
+        .Groups => screening_list_rows(s, query, mut table, mut hits)
+        .Sender => screening_sender_rows(s, query, mut table, mut hits)
+        .Switch => screening_switch_rows(s, query, mut table, mut hits)
+        .Sure => cleanup_sure_rows(s, mut table, mut hits)
+    }
+}
+
+/// An account's name before a row's detail, where several accounts have senders.
+fn screening_place(s: Shell, account: str) -> str {
+    if s.dir.accounts.len() > 1 { first_words(screening_label(s, account), 28) } else { "" }
+}
+
+/// One row a sender who waits (who, how many conversations, the newest subject, its date),
+/// then the ones answered here with the answer, then the way to the switch while it is off.
+fn screening_list_rows(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let list = s.screening.list
+    for g in screening_rows(s) {
+        let place = screening_place(s, g.account)
+        let about = "${screening_count(g.count)} · ${first_words(g.subject, 56)}"
+        let detail = if place == "" { about } else { "${place} · ${about}" }
+        let when = if g.latest_ms > 0 { fmt_list_date(g.latest_ms, s.clock) } else { "" }
+        pal_offer(mut table, mut hits, query, first_words(g.name, 40), detail, when, g.sender,
+            screening_do(.Pick { account: g.account.clone(), sender: g.sender.clone() }))
+    }
+    for m in screening_answered(s.screening.marks, list, s.dir.accounts) {
+        let place = screening_place(s, m.who.account)
+        let answer = screening_mark_words(m.choice)
+        let detail = if place == "" { answer } else { "${place} · ${answer}" }
+        pal_offer(mut table, mut hits, query, first_words(m.who.name, 40), detail, "", m.who.sender,
+            screening_do(.Pick { account: m.who.account.clone(), sender: m.who.sender.clone() }))
+    }
+    if list == ScreenPage.Held && !s.screening.on {
+        pal_offer(mut table, mut hits, query, "Screen new senders…", "Off", "", "screener turn on",
+            screening_do(.Go { page: ScreenPage.Switch }))
+    }
+}
+
+/// One sender's page. Their mail first: Return on a page just opened answers nothing.
+fn screening_sender_rows(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let list = s.screening.list
+    let account = s.screening.target.account.clone()
+    let sender = s.screening.target.sender.clone()
+    let standing = screening_standing(s, account, sender)
+    if standing == ScreenStanding.Away || standing == ScreenStanding.Gone { return }
+    let place = screening_place(s, account)
+    let kept = if screening_mark(s.screening.marks, list, account, sender) is .Some(i) { s.screening.marks[i].choice } else { ScreenChoice.Forget }
+    let about = if standing == ScreenStanding.Waiting {
+        let unread = if s.screening.target.unread > 0 { ", ${fmt_count(s.screening.target.unread)} unread" } else { "" }
+        "${screening_count(s.screening.target.count)}${unread} · ${first_words(s.screening.target.subject, 64)}"
+    } else { screening_mark_words(kept) }
+    pal_offer(mut table, mut hits, query, "Show their mail", about, "", "search read preview", screening_do(.Show { sender: sender.clone() }))
+    if standing == ScreenStanding.Waiting {
+        if list == ScreenPage.Groups {
+            cleanup_sender_row(s, query, account, sender, mut table, mut hits)
+            let detail = if place == "" { "They won't be listed here again" } else { "${place} · they won't be listed here again" }
+            pal_offer(mut table, mut hits, query, "Keep", detail, "", "stays leave",
+                screening_do(.Choose { account: account.clone(), sender: sender.clone(), choice: ScreenChoice.Keep }))
+        } else {
+            pal_offer(mut table, mut hits, query, "Let into the inbox", place, "", "yes allow approve release accept",
+                screening_do(.Choose { account: account.clone(), sender: sender.clone(), choice: ScreenChoice.Yes }))
+            pal_offer(mut table, mut hits, query, "Keep out of the inbox", place, "", "no decline refuse",
+                screening_do(.Choose { account: account.clone(), sender: sender.clone(), choice: ScreenChoice.No }))
+        }
+    } else if standing == ScreenStanding.Answered {
+        if kept == ScreenChoice.Yes {
+            pal_offer(mut table, mut hits, query, "Keep out of the inbox", place, "", "no decline refuse",
+                screening_do(.Choose { account: account.clone(), sender: sender.clone(), choice: ScreenChoice.No }))
+        }
+        if kept == ScreenChoice.No {
+            pal_offer(mut table, mut hits, query, "Let into the inbox", place, "", "yes allow approve release accept",
+                screening_do(.Choose { account: account.clone(), sender: sender.clone(), choice: ScreenChoice.Yes }))
+        }
+        let again = if kept == ScreenChoice.Keep { "List them again" } else { "Ask again next time" }
+        pal_offer(mut table, mut hits, query, again, place, "", "take back undo forget",
+            screening_do(.Choose { account: account.clone(), sender: sender.clone(), choice: ScreenChoice.Forget }))
+    }
+    let back = if list == ScreenPage.Groups { "Back to Clean up" } else { "Back to new senders" }
+    pal_offer(mut table, mut hits, query, back, "", "", "", screening_do(.Go { page: list }))
+}
+
+/// The switch, said in full: what it covers, and what turning it off does with who waits. A
+/// service with one switch names every account it covers; one that keeps it by account has a
+/// row for each.
+fn screening_switch_rows(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let n = s.dir.accounts.len()
+    // While a change is on its way there is nothing to press: the rows are back when it answers.
+    if n == 0 || s.screening.turning { return }
+    let waiting = screening_rows(s)
+    if s.screening.by_account {
+        for a in s.dir.accounts {
+            let label = first_words(if a.name == "" { a.address.clone() } else { a.name.clone() }, 40)
+            if s.screening.on_for.contains(a.id) {
+                let held: u64 = 0
+                for g in waiting {
+                    if g.account == a.id { held += 1 }
+                }
+                pal_offer(mut table, mut hits, query, "Turn off for ${label}", screening_back(held, false), "", "stop screening ${a.address}",
+                    screening_do(.Turn { on: false, account: a.id.clone() }))
+            } else {
+                pal_offer(mut table, mut hits, query, "Turn on for ${label}", SCREEN_EXPLAIN, "", "start screening ${a.address}",
+                    screening_do(.Turn { on: true, account: a.id.clone() }))
+            }
+        }
+    } else if s.screening.on {
+        let title = if n > 1 { "Turn off for every account" } else { "Turn off" }
+        let detail = screening_covers(s, screening_back(waiting.len(), false), screening_back(waiting.len(), true))
+        pal_offer(mut table, mut hits, query, title, detail, "", "stop screening",
+            screening_do(.Turn { on: false, account: "" }))
+    } else {
+        let title = if n > 1 { "Turn on for every account" } else { "Turn on" }
+        pal_offer(mut table, mut hits, query, title, screening_covers(s, SCREEN_EXPLAIN, SCREEN_EXPLAIN_AFTER), "", "start screening",
+            screening_do(.Turn { on: true, account: "" }))
+    }
+    if waiting.len() > 0 {
+        pal_offer(mut table, mut hits, query, "Review new senders", "${fmt_count(waiting.len())} waiting", "", "",
+            screening_do(.Go { page: ScreenPage.Held }))
+    }
+}
+
+/// What the menu's field says while nothing is typed: the page, or the sender it is about.
+pub fn screening_hint(s: Shell) -> str {
+    match s.screening.page {
+        .Held => "Search new senders"
+        .Groups => "Search senders"
+        .Switch => "Screen new senders"
+        .Sender => {
+            // Who they say they are and the address it came from; the address when both don't fit.
+            let both = "${s.screening.target.name} · ${s.screening.target.sender}"
+            if s.screening.target.name == s.screening.target.sender || both.len() > 56 { first_words(s.screening.target.sender, 56) }
+            else { both }
+        }
+        .Sure => cleanup_hint(s)
+    }
+}
+
+/// The sheet's name for a screen reader.
+pub fn screening_title(s: Shell) -> str {
+    match s.screening.page {
+        .Held => "New senders"
+        .Groups => "Clean up"
+        .Switch => "Screen new senders"
+        .Sender => s.screening.target.name.clone()
+        .Sure => cleanup_hint(s)
+    }
+}
+
+/// A sender's row ends in the date of their newest mail, not in keys.
+pub fn screening_dated(s: Shell) -> bool {
+    s.palette.mode == PaletteMode.Screening && (s.screening.page == ScreenPage.Held || s.screening.page == ScreenPage.Groups)
+}
+
+/// The one quiet line in the rows' place.
+pub fn screening_empty(s: Shell) -> str {
+    let page = s.screening.page
+    if !s.screening.loaded || !s.dir.loaded {
+        if s.screening.fault != "" { return s.screening.fault.clone() }
+        if page == ScreenPage.Groups { return "Loading senders…" }
+        if page == ScreenPage.Switch { return "Checking the screener…" }
+        return "Loading new senders…"
+    }
+    if page == ScreenPage.Sender {
+        let standing = screening_standing(s, s.screening.target.account, s.screening.target.sender)
+        if standing == ScreenStanding.Away { return SCREEN_NO_ACCOUNT }
+        if standing == ScreenStanding.Gone { return screening_gone_words(s.screening.list) }
+        return "No commands match"
+    }
+    if page == ScreenPage.Switch {
+        if s.dir.accounts.len() == 0 { return "No accounts yet." }
+        if s.screening.turning { return "Changing the screener…" }
+        return "No commands match"
+    }
+    if std.text.trim(s.palette.query.value) != "" { return "No senders match" }
+    if page == ScreenPage.Groups { "Nothing to clean up." } else { "Nobody new is waiting." }
+}

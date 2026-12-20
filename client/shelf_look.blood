@@ -1,0 +1,462 @@
+/// A look at a file in Files: Space on the cursor's file shows it in the tray's own place,
+/// where its rows were, and Space or Escape puts it away with the files as they were, the
+/// cursor on the file that was looked at. Plain text is read as text, and a PNG, JPEG, GIF
+/// or static WebP is shown as a picture; any other file says in one quiet line that it has no
+/// look. While it is up the arrows (and J and K) go on to the next file and the one before, as
+/// they do in the rows, the page keys move a long text, Return still asks where to save the
+/// file and O still opens its conversation.
+///
+/// This file holds the look's types and its control. The other look files add functions over
+/// these types and never add fields, variants or second definitions:
+///   shelf_look_wire.blood  what a name and a type promise, the asking, the answer's bytes checked
+///   shelf_look_view.blood  the band, the look in the tray, its keys
+///
+/// Nothing here opens a file, follows a path, writes anything or asks the network for
+/// anything. A file's bytes are asked of the service with the one `Attachment` command Save
+/// uses, only when the person asks to look, only for a file the listing says is already here
+/// and small enough, and they stay in memory. What comes back is believed for nothing: its
+/// counts must agree, a text must be text in every byte, and a picture is decoded only as
+/// what its own header says it is, within the bounds the reader's pictures keep
+/// (pictures_sniff.blood). An asking belongs to one file of one listing (`Shelf.round`, the
+/// account, the conversation, the message and the part, and `ask`): its answer is dropped
+/// once the look is of another file, was put away, or Files no longer shows that listing.
+///
+/// The conversation being read may hold the look in Files' place (reader_preview.blood): the
+/// same state, the same asking and the same checks, of a file that conversation lists, with
+/// no listing of Files' behind it (`round` 0, which is none of Files' rounds). Its answer is
+/// dropped the same way once the reader no longer shows it (`sl_held`).
+namespace crypt
+
+/// The most bytes a picture's file may hold for a look at it to be asked for, and a text's.
+pub const SL_PICTURE_BYTES: u64 = 8_388_608
+pub const SL_TEXT_BYTES: u64 = 1_048_576
+/// What a text's look shows at most: this much of the file from its start, in this many
+/// lines, none longer than `SL_LINE_BYTES` (a longer one is broken where a word ends).
+pub const SL_SHOWN_BYTES: u64 = 65_536
+pub const SL_SHOWN_LINES: u64 = 600
+pub const SL_LINE_BYTES: u64 = 4096
+/// The longest side a picture is decoded to for a look: one texture, 16 MiB of texels at most.
+pub const SL_TEX_SIDE: u64 = 2048
+/// "Loading…" waits this long before it shows, so a file that answers at once never flashes it.
+pub const SL_QUIET_MS: u64 = 300
+
+/// What a file's name and declared type say a look at it would show, before anything is asked.
+@derive(Copy, Eq)
+pub enum SlWant { Nothing, Text, Picture }
+
+/// Why a file has no look.
+@derive(Copy, Eq)
+pub enum SlWhy {
+    /// Not a kind that is shown: a page, a PDF, an archive, anything but plain text and the
+    /// three pictures.
+    Kind
+    /// Larger than a look takes.
+    Large
+    /// Not here: the listing says its bytes are still the provider's, and a look fetches nothing.
+    Away
+    /// It holds nothing.
+    Empty
+    /// Its bytes are not what its type says: not plain text, or not a whole picture within bounds.
+    NotText
+    NotPicture
+    /// The service answered without the bytes (one that keeps its files by path).
+    NoBytes
+    /// The answer is not one a look can stand behind: its counts disagree.
+    Damaged
+}
+
+/// What an `Attachment` answer held, once its bytes were checked (shelf_look_wire.blood
+/// `slw_payload`).
+pub struct SlPayload {
+    /// Text, a picture, or (`Nothing`) neither, for the reason `why`.
+    holds: SlWant = SlWant.Nothing
+    why: SlWhy = SlWhy.Damaged
+    /// Text: the lines shown, and whether the file goes on past them.
+    lines: Vec<str> = []
+    cut: bool = false
+    /// A picture: what its own header says, and its bytes as they came.
+    face: PicFace = PicFace { kind: PicKind.Png, w: 0, h: 0 }
+    bytes: Vec<u8> = []
+}
+
+@derive(Copy, Eq)
+pub enum SlPhase {
+    /// Nothing is looked at.
+    Closed
+    /// The file's bytes are asked for and not here yet (since `asked_ms`).
+    Asking
+    /// A picture's bytes are here and their header is a picture's: the host's loop decodes it.
+    Decoding
+    /// Its lines are shown; its texels are uploaded and shown.
+    Text
+    Picture
+    /// No look: `words` says why.
+    Refused
+}
+
+/// Where the keys move a text that is longer than the tray: a page each way, its top, its end.
+/// The arrows are the files' own, as in the rows: they go on to the next file and the one before.
+@derive(Copy, Eq)
+pub enum SlMove { PageDown, PageUp, Top, End }
+
+/// The look while it is up. `Shell.shelf_look` is the one value; a closed one keeps only `ask`
+/// and the textures still to be let go.
+pub struct ShelfLook {
+    phase: SlPhase = SlPhase.Closed
+    /// Counts lookings: each has its own, so an answer for an earlier one is never taken for
+    /// this one, and a text's place in its scroll is never an earlier text's.
+    ask: u64 = 0
+    /// The file it is of: Files' listing when it was asked (`Shelf.round`), and what
+    /// `Attachment` takes: the account and conversation, the message, the part.
+    round: u64 = 0
+    key: Key = Key {}
+    message: str = ""
+    part: str = ""
+    /// What its name and type promised: the answer's bytes must be that.
+    want: SlWant = SlWant.Nothing
+    asked_ms: u64 = 0
+    /// Refused: why, in words for the person. `again`: asking again may help (the asking failed).
+    words: str = ""
+    again: bool = false
+    /// Text: the lines shown, and whether the file goes on past them.
+    lines: Vec<str> = []
+    cut: bool = false
+    /// A picture while it waits to be decoded: what its header says, and its bytes.
+    face: PicFace = PicFace { kind: PicKind.Png, w: 0, h: 0 }
+    bytes: Vec<u8> = []
+    /// Once shown: its texture, its own size in pixels the right way up, and whether its ink
+    /// is dark on a clear ground.
+    tex: ui.ImageId = ui.ImageId.none()
+    px_w: u32 = 0
+    px_h: u32 = 0
+    plate: bool = false
+    /// Textures no longer shown: the host's loop lets them go on its next turn.
+    spent: Vec<ui.ImageId> = []
+    /// Where the keys asked a text to move: `prepare` moves it in the frame that holds it.
+    scroll: Option<SlMove> = .None
+}
+
+/// Whether the look is of file `f`: the same account, conversation, message and part.
+fn sl_of(l: ShelfLook, f: ShelfFile) -> bool {
+    l.key.same(f.key) && l.message == f.message && l.part == f.part
+}
+
+/// The look is what the tray shows and what the keys act on: up, of the file under Files'
+/// cursor, in the listing it was asked in, with Files showing.
+pub fn shelf_look_up(s: Shell) -> bool {
+    if s.shelf_look.phase == SlPhase.Closed || !shelf_showing(s) { return false }
+    if s.shelf_look.round != s.shelf.round || s.shelf.at >= s.shelf.files.len() { return false }
+    sl_of(s.shelf_look, s.shelf.files[s.shelf.at])
+}
+
+/// Whether someone shows the look: Files, or the conversation being read
+/// (reader_preview.blood). A look nobody shows is let go, and its asking is no one's.
+fn sl_held(s: Shell) -> bool { shelf_look_up(s) || reader_preview_up(s) }
+
+/// Whether the clock should paint again (`clock_tick`): "Loading…" waits a moment before it shows.
+pub fn shelf_look_waiting(s: Shell) -> bool {
+    (s.shelf_look.phase == SlPhase.Asking || s.shelf_look.phase == SlPhase.Decoding) && shelf_look_up(s)
+}
+
+/// Why there is no look, as the place's one quiet line.
+fn sl_words(why: SlWhy) -> str {
+    match why {
+        .Kind => "No preview for this kind of file."
+        .Large => "This file is too large to preview."
+        .Away => "This file isn’t downloaded, so there’s no preview."
+        .Empty => "This file is empty."
+        .NotText => "This file isn’t plain text, so there’s no preview."
+        .NotPicture => "This picture can’t be shown."
+        .NoBytes => "Previews aren’t available with this mail service."
+        .Damaged => "Couldn’t read this file."
+    }
+}
+
+/// Takes every look's asking still waiting off the queue: the look moved on or was put away.
+/// The one already on its way is dropped when it answers (`shelf_look_retired`).
+fn sl_unqueue(mut s: Shell) {
+    let i: u64 = 0
+    while i < s.net.queue.len() {
+        if s.net.queue[i].kind is .Look { .. } {
+            let _ = s.net.queue.remove(i) ?? Req {}
+        } else { i += 1 }
+    }
+}
+
+/// Lets go of everything a look holds: its lines, its bytes, and its texture, which the
+/// host's loop frees on its next turn. `ask` stays, so no later looking is taken for this one.
+fn sl_clear(mut s: Shell) {
+    if !s.shelf_look.tex.is_none() { s.shelf_look.spent.push(s.shelf_look.tex) }
+    let ask = s.shelf_look.ask
+    let spent: Vec<ui.ImageId> = []
+    std.mem.swap(mut spent, mut s.shelf_look.spent)
+    s.shelf_look = ShelfLook { ask, spent }
+}
+
+/// The look has nothing to show: it keeps nothing of the file and says why in one line.
+fn sl_refuse(mut s: Shell, why: SlWhy) {
+    s.shelf_look.lines.clear()
+    s.shelf_look.bytes.clear()
+    s.shelf_look.words = sl_words(why)
+    s.shelf_look.again = false
+    s.shelf_look.phase = SlPhase.Refused
+}
+
+/// A looking begins, in place of any other, for whoever shows it: Files (`sl_open`), or the
+/// conversation being read (reader_preview.blood), which has no listing and gives `round` 0.
+/// What the file's name and type promise is decided first, from its listing alone: a file
+/// that is not plain text or one of the three pictures, is too large, or is not here says so
+/// and nothing is asked. Else its bytes are asked for, bound to this file and this looking.
+fn sl_begin(mut s: Shell, round: u64, key: Key, message: str, part: str, want: SlWant, size: u64, here: bool) {
+    sl_unqueue(mut s)
+    sl_clear(mut s)
+    s.shelf_look.ask += 1
+    let ask = s.shelf_look.ask
+    s.shelf_look.round = round
+    s.shelf_look.key = key.clone()
+    s.shelf_look.message = message.clone()
+    s.shelf_look.part = part.clone()
+    s.shelf_look.want = want
+    s.shelf_look.asked_ms = s.clock.now_ms
+    if key.none() || key.account == "" || message == "" || part == "" {
+        sl_refuse(mut s, SlWhy.Damaged)
+        return
+    }
+    // A picture is only ever decoded by the system's own decoder: where there is none wired,
+    // it is a kind with no look.
+    if want == SlWant.Picture && !picture_decoder() {
+        sl_refuse(mut s, SlWhy.Kind)
+        return
+    }
+    if slw_before(want, size, here) is .Some(why) {
+        if why == SlWhy.Kind && ql_shelf_ready(s) {
+            sl_clear(mut s)
+            ql_request_shelf(mut s)
+            return
+        }
+        sl_refuse(mut s, why)
+        return
+    }
+    s.shelf_look.phase = SlPhase.Asking
+    request(mut s, .Look { key: key.clone(), message: message.clone(), part: part.clone(), ask })
+}
+
+/// The look at file `index` of the listing, in place of any other (`sl_begin`), bound to the
+/// listing it is asked in.
+fn sl_open(mut s: Shell, index: u64) {
+    if !shelf_showing(s) || index >= s.shelf.files.len() { return }
+    let round = s.shelf.round
+    let key = s.shelf.files[index].key.clone()
+    let message = s.shelf.files[index].message.clone()
+    let part = s.shelf.files[index].part.clone()
+    let size = s.shelf.files[index].size
+    let here = s.shelf.files[index].cached
+    let want = slw_want(s.shelf.files[index].name, s.shelf.files[index].mime)
+    sl_begin(mut s, round, key, message, part, want, size, here)
+}
+
+/// Space: the look at the cursor's file, or, while one is up, that look put away. A key never
+/// acts on a file out of sight: it brings it back, and the next press looks.
+pub fn shelf_look_toggle(mut s: Shell) {
+    if shelf_look_up(s) {
+        let _ = shelf_look_close(mut s)
+        return
+    }
+    if shelf_target(mut s) is .Some(i) { sl_open(mut s, i) }
+}
+
+/// The look is put away: the files are back as they were, the cursor on the file that was
+/// looked at, and what the look held is let go. True when it was on screen, so Escape closes
+/// it and not Files under it.
+pub fn shelf_look_close(mut s: Shell) -> bool {
+    if s.shelf_look.phase == SlPhase.Closed { return false }
+    let up = shelf_look_up(s)
+    sl_unqueue(mut s)
+    sl_clear(mut s)
+    up
+}
+
+/// The asking failed: ask again, for the same file, as a new looking. The key under the line
+/// that says so is the same one wherever the look is held.
+pub fn shelf_look_again(mut s: Shell) {
+    if s.shelf_look.phase != SlPhase.Refused || !s.shelf_look.again { return }
+    // The reader's look asks again for its own file (reader_preview.blood).
+    if reader_preview_up(s) {
+        reader_preview_again(mut s)
+        return
+    }
+    if !shelf_look_up(s) { return }
+    let at = s.shelf.at
+    sl_open(mut s, at)
+}
+
+/// The keys' move of a text: kept for `prepare`, which has the frame the text stands in.
+pub fn shelf_look_move(mut s: Shell, to: SlMove) {
+    if s.shelf_look.phase == SlPhase.Text && sl_held(s) { s.shelf_look.scroll = .Some(to) }
+}
+
+/// After every `ShelfAct` (`shelf_reduce`): a look follows Files' cursor to the file it moved
+/// to, as the person's own key for the next file or the one before asks, and goes when Files
+/// no longer shows the listing it was asked in (another filter, a conversation opened over
+/// it, Files put away).
+pub fn shelf_look_follow(mut s: Shell) {
+    // A look the conversation being read holds is not Files' to move or to put away.
+    if s.shelf_look.phase == SlPhase.Closed || sl_held(s) { return }
+    if shelf_showing(s) && s.shelf_look.round == s.shelf.round && s.shelf.at < s.shelf.files.len() {
+        let at = s.shelf.at
+        sl_open(mut s, at)
+        return
+    }
+    sl_unqueue(mut s)
+    sl_clear(mut s)
+}
+
+/// Whether a look's asking is no longer anyone's (`wire_retired`): the look was put away,
+/// went on to another file or asked again since, or nobody shows it any longer (Files moved
+/// on from the listing it was asked in, the conversation that held it was left). Only the
+/// asking of the file on screen, in this looking, is sent or answered.
+pub fn shelf_look_retired(s: Shell, key: Key, message: str, part: str, ask: u64) -> bool {
+    if s.shelf_look.phase != SlPhase.Asking || ask != s.shelf_look.ask || !sl_held(s) { return true }
+    !(s.shelf_look.key.same(key) && s.shelf_look.message == message && s.shelf_look.part == part)
+}
+
+/// The answer to the look's asking (`wire_deliver`), read where it lies: megabytes of base64
+/// are never made a `Value`. Its bytes are checked against what the file's name and type
+/// promised (shelf_look_wire.blood) and kept only as that: a text's lines, or a picture's
+/// bytes for the host's loop to decode. False when `result` is no answer at all (a refusal),
+/// which is the caller's to handle.
+pub fn shelf_look_deliver(mut s: Shell, ask: u64, result: str) -> bool {
+    if !result.starts_with("{\"ok\":") { return false }
+    if s.shelf_look.phase != SlPhase.Asking || ask != s.shelf_look.ask { return true }
+    let want = s.shelf_look.want
+    let got = slw_payload(result, want)
+    if got.holds == SlWant.Nothing {
+        sl_refuse(mut s, got.why)
+    } else if got.holds != want {
+        sl_refuse(mut s, SlWhy.Damaged)
+    } else if want == SlWant.Text {
+        if got.lines.len() == 0 || got.lines.len() > SL_SHOWN_LINES {
+            sl_refuse(mut s, if got.lines.len() == 0 { SlWhy.Empty } else { SlWhy.Damaged })
+        } else {
+            std.mem.swap(mut s.shelf_look.lines, mut got.lines)
+            s.shelf_look.cut = got.cut
+            s.shelf_look.phase = SlPhase.Text
+        }
+    } else if got.bytes.len() == 0 || got.bytes.len() > SL_PICTURE_BYTES {
+        sl_refuse(mut s, SlWhy.NotPicture)
+    } else {
+        std.mem.swap(mut s.shelf_look.bytes, mut got.bytes)
+        s.shelf_look.face = got.face
+        s.shelf_look.phase = SlPhase.Decoding
+    }
+    true
+}
+
+/// The look's asking failed (`wire_failed`): the place says so, with the way to ask again.
+/// True always: the place says it, so the notice does not.
+pub fn shelf_look_failed(mut s: Shell, ask: u64, words: str, away: bool) -> bool {
+    if s.shelf_look.phase != SlPhase.Asking || ask != s.shelf_look.ask { return true }
+    // The service being away is said as everywhere; any other refusal is just this.
+    s.shelf_look.words = if away { words.clone() } else { "Couldn’t load this file." }
+    s.shelf_look.again = true
+    s.shelf_look.phase = SlPhase.Refused
+    true
+}
+
+/// The pixels a picture is decoded to for a look: its own, or the most one texture of
+/// `SL_TEX_SIDE` a side holds of it. The tray sets it smaller when it has less room.
+fn sl_target(face: PicFace) -> (u64, u64) {
+    let own_w = face.w.to_u64()
+    let own_h = face.h.to_u64()
+    let longest = std.num.max<u64>(own_w, own_h)
+    if longest <= SL_TEX_SIDE { return (own_w, own_h) }
+    (std.num.max<u64>(1, own_w * SL_TEX_SIDE / longest), std.num.max<u64>(1, own_h * SL_TEX_SIDE / longest))
+}
+
+/// Decodes the picture that waits, uploads its texels and shows it. It is refused instead
+/// when the system's decoder refuses the bytes: they are not the whole picture their header
+/// says. They are decoded as that kind, in memory, and as nothing else (native.blood).
+fn sl_show(mut s: Shell, mut sh: ui.WindowShell) needs { ui.WindowHost, NativeDesktop } {
+    let face = s.shelf_look.face
+    let bytes: Vec<u8> = []
+    std.mem.swap(mut bytes, mut s.shelf_look.bytes)
+    sl_refuse(mut s, SlWhy.NotPicture)
+    let (want_w, want_h) = sl_target(face)
+    let side = std.num.max<u64>(want_w, want_h)
+    // The decoder rounds the shorter side its own way, and turns a picture kept on its side.
+    let room = (want_w + 1) * (want_h + 1) * 4
+    let storage = std.buf.filled<u8>(room, 0)
+    let (w, h) = {
+        let target = std.buf.slice_mut<u8>(mut storage, 0, room)
+        picture_texels(pic_code(face.kind), bytes, side, mut target)
+    }
+    if w == 0 || h == 0 || w > side || h > side || w * h * 4 > room { return }
+    let view = storage.view_of()
+    let texels = view[0..w * h * 4]
+    let tex = sh.upload_image(texels, w, h)
+    if tex.is_none() { return }
+    // Its own size the way it stands: the decoded shape, at the header's longer side.
+    let own = std.num.max<u64>(face.w.to_u64(), face.h.to_u64())
+    let got = std.num.max<u64>(w, h)
+    s.shelf_look.tex = tex
+    s.shelf_look.px_w = std.num.max<u64>(1, (w * own + got / 2) / got).to_u32()
+    s.shelf_look.px_h = std.num.max<u64>(1, (h * own + got / 2) / got).to_u32()
+    s.shelf_look.plate = pic_dark_ink(texels, w, h)
+    s.shelf_look.words = ""
+    s.shelf_look.phase = SlPhase.Picture
+}
+
+/// One turn of the host's loop, before the frame: textures no longer shown are freed, a look
+/// nobody shows any longer is let go whole, and a picture that arrived is decoded and uploaded.
+/// True when anything moved: the window is then invalid. Cheap when nothing changed.
+pub fn shelf_look_turn(mut s: Shell, mut sh: ui.WindowShell) -> bool needs { ui.WindowHost, NativeDesktop } {
+    let moved = s.shelf_look.spent.len() > 0
+    if s.shelf_look.phase != SlPhase.Closed && !sl_held(s) {
+        sl_unqueue(mut s)
+        sl_clear(mut s)
+        moved = true
+    }
+    if s.shelf_look.spent.len() > 0 {
+        for tex in s.shelf_look.spent { sh.release_image(tex) }
+        s.shelf_look.spent.clear()
+    }
+    if s.shelf_look.phase == SlPhase.Decoding {
+        sl_show(mut s, mut sh)
+        moved = true
+    }
+    moved
+}
+
+/// The keys' move of a text, in the frame that holds it (shell.blood `prepare`): the scroll
+/// view the look's text stands in is the one under the tray's middle. True when the text moved.
+pub fn shelf_look_scroll(mut s: Shell, mut w: ui.slab.Window<Act>) -> bool {
+    let .Some(how) = s.shelf_look.scroll else { return false }
+    s.shelf_look.scroll = .None
+    if s.shelf_look.phase != SlPhase.Text || !sl_held(s) || pane_sheet_up(s) { return false }
+    let m = metrics(s)
+    let .Some(range) = w.scroll_range(m.tray.x + m.tray.w / 2.0, m.tray.y + m.tray.h / 2.0) else { return false }
+    // A page, less a little so the eye keeps its place.
+    let page = ui.nonneg_f32(range.height - 64.0)
+    let dy: f32 = match how {
+        .PageDown => page
+        .PageUp => 0.0 - page
+        .Top => 0.0 - range.most
+        .End => range.most
+    }
+    if !w.eph.scroll_by(ui.Id { bits: range.key }, dy, range.most, w.now_ns) { return false }
+    w.scroll_moved = true
+    true
+}
+
+/// The look's own commands in the menu, while Files has the keys (shelf.blood `shelf_commands`).
+pub fn shelf_look_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if shelf_look_up(s) {
+        pal_offer(mut table, mut hits, query, "Close preview", "", "Space", "quick look", Act.Shelf { act: ShelfAct.LookClose })
+        return
+    }
+    let listed = if shelf_stale(s) { 0 } else { s.shelf.files.len() }
+    if s.shelf.at < listed {
+        pal_offer(mut table, mut hits, query, "Preview file", first_words(s.shelf.files[s.shelf.at].name, 60), "Space",
+            "quick look show view", Act.Shelf { act: ShelfAct.Look })
+    }
+}

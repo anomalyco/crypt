@@ -1,0 +1,106 @@
+/// Undoable move to Trash for exact message ids.
+namespace post
+
+priv struct activity_pt_Message {
+    rid: i64
+    account: str
+    thread: str
+    unread: i64
+    starred: i64
+}
+
+/// Finds a message only in the named account, regardless of where it is filed.
+priv fn activity_pt_find(mut db: sqlite.Db, account: str, entry: str) -> Option<activity_pt_Message> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT rid, account, thread, unread, starred FROM messages WHERE account = ?1 AND id = ?2")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    st.bind_text(2, entry)?
+    if !st.step()? { return .None }
+    .Some(activity_pt_Message {
+        rid: st.int(0)?,
+        account: st.text(1)?,
+        thread: st.text(2)?,
+        unread: st.int(3)?,
+        starred: st.int(4)?,
+    })
+}
+
+/// `TrashMessages`: count every entry found here, including repeats and mail already
+/// in Trash. Only the named messages can change, and each gets at most one undo item.
+pub fn activity_trash_messages(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account: str = want_text(args, "account")?
+    let entries: Vec<str> = want_texts(args, "entries")?
+    if !account_exists(mut db, account)? { fail invalid() }
+    let rights = transfer_rights(mut db, account)?
+    if rights.remote && !rights.write { fail Fault { kind: .ReadOnly } }
+    if wi_refuses(mut db, account, "trash")? { fail bad_request("providerActionUnsupported") }
+    let inbox_id: str = mailbox_id(account, "inbox")
+    let junk_id: str = mailbox_id(account, "junk")
+    let trash_id: str = mailbox_id(account, "trash")
+    let seen: Map<str, bool> = Map.new()
+    let touched_set: Map<str, bool> = Map.new()
+    let changes: Vec<ch_Change> = []
+    let touched: Vec<Key> = []
+    let n: u64 = 0
+    for entry in entries {
+        let prior: Option<bool> = seen.lookup(entry)
+        if prior is .Some(found) {
+            if found { n += 1 }
+            continue
+        }
+        let row: Option<activity_pt_Message> = activity_pt_find(mut db, account, entry)?
+        let .Some(m) = row else {
+            seen.insert(entry.clone(), false)
+            continue
+        }
+        seen.insert(entry.clone(), true)
+        n += 1
+        let boxes: str = boxes_of(mut db, m.rid)?
+        if ch_has_box(boxes, trash_id) { continue }
+        let next_boxes = if rights.imap { trash_id.clone() } else { ch_edit_boxes(boxes, inbox_id, junk_id, "", trash_id) }
+        let t: ch_Target = ch_Target {
+            rid: m.rid,
+            id: entry.clone(),
+            unread: m.unread,
+            starred: m.starred,
+            boxes,
+        }
+        ch_push_change(mut changes, account, m.thread, t, t.unread, t.starred, next_boxes)
+        if !touched_set.contains(m.thread) {
+            touched_set.insert(m.thread.clone(), true)
+            touched.push(Key { account: m.account.clone(), id: m.thread.clone() })
+        }
+    }
+    if changes.len() > 0 {
+        let _ = activity_commit(mut db, "trash", "", "", changes, touched, now_ms)?
+    }
+    out.obj()
+    out.field_uint("Count", n)
+    out.end_obj()
+}
+
+/// Diagnostics name a single provider message, not the newest entry in
+/// its conversation. Queue the same durable intent as a normal Star.
+pub fn activity_star_google(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account = want_text(args, "account")?
+    let message = want_text(args, "message")?
+    if remote_gate(mut db, account)? != RemoteKind.Gmail { fail invalid() }
+    let rights = transfer_rights(mut db, account)?
+    if !rights.write { fail Fault { kind: .ReadOnly } }
+    if wi_pending_count(mut db, account)? != 0 { fail bad_request("pendingMailActions") }
+    let .Some(entry) = find_text(mut db, "SELECT m.id FROM messages m JOIN copies c ON m.account=c.account AND m.rid=c.rid
+        WHERE m.account=?1 AND (m.id=?2 OR c.key=?2) ORDER BY m.id=?2 DESC LIMIT 1",
+        [.Text(account.clone()), .Text(message.clone())])? else { fail invalid() }
+    let .Some(item) = activity_pt_find(mut db, account, entry)? else { fail invalid() }
+    if item.starred != 0 { out.text("NoChange"); return }
+    let boxes = boxes_of(mut db, item.rid)?
+    let before = ch_Target { rid: item.rid, id: entry.clone(), unread: item.unread, starred: item.starred, boxes: boxes.clone() }
+    let changes: Vec<ch_Change> = []
+    ch_push_change(mut changes, account, item.thread, before, item.unread, 1, boxes)
+    let keys: Vec<Key> = [Key { account: account.clone(), id: item.thread.clone() }]
+    let op = activity_commit(mut db, "star", "", "", changes, keys, now_ms)?
+    out.obj()
+    out.field_int("Action", op)
+    out.end_obj()
+}

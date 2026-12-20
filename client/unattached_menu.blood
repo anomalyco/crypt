@@ -1,0 +1,172 @@
+/// The command menu as the missing-attachment question (docs/style.md, Command menu): what
+/// `palette_refresh`, `pal_rows` and `draw_keys` hand over while a send waits because the
+/// person's own words speak of a file and the draft has none (unattached.blood). The sheet,
+/// its field and its rows are the command menu's own (palette.blood), and the banner has the
+/// outbox's look (outgoing_menu.blood `om_banner`), naming the message and why it stopped.
+/// Attaching a file is the first row and keeps its composer key, so Return alone never sends.
+namespace crypt
+
+const UAM_NOTE: str = "You mention an attachment, but nothing is attached."
+
+/// What the banner says: the message's subject and who it is to on its first line, then why
+/// the send stopped and that line's tone.
+struct UamAbout {
+    head: str = ""
+    tail: str = ""
+    note: str = ""
+    mood: Mood = Mood.Quiet
+}
+
+/// What the menu's field says while nothing is typed (`pal_head`), and what the sheet is
+/// called (`draw_palette`).
+pub fn unattached_hint(s: Shell) -> str {
+    if s.manual_delivery(s.draft.account) { "Queue without a file?" } else { "Send without a file?" }
+}
+
+// The rows.
+
+/// Rebuilds `s.palette.items` for the question (`palette_refresh`): the only writer of the
+/// rows there. Attaching a file stands first so Return alone never sends, and what is typed in
+/// the field changes nothing here.
+pub fn unattached_refresh(mut s: Shell) {
+    let rows: Vec<PaletteItem> = []
+    uam_rows(s, mut rows)
+    s.palette.items = move rows
+    pal_clamp(mut s.palette)
+}
+
+/// The question's rows: attaching a file first, then the held send when the draft can still
+/// go, and keeping on writing last.
+fn uam_rows(s: Shell, mut rows: Vec<PaletteItem>) {
+    if s.draft.open && s.draft.unattached.ticket != 0 {
+        rows.push(PaletteItem {
+            title: "Attach a file…", keys: "⇧ ⌘ A"
+            act: Act.Unattached { go: UnattachedGo.Attach }
+        })
+        if s.may_send(s.draft.account) && !s.draft.locked() {
+            let manual = s.manual_delivery(s.draft.account)
+            let later = unattached_later(s)
+            let title = if later == 0 {
+                if manual { "Queue anyway" } else { "Send anyway" }
+            } else {
+                if manual { "Queue for later anyway" } else { "Send later anyway" }
+            }
+            let detail = if later == 0 { "" } else { when_words(later, s.clock, s.out.zone) }
+            let anyway = Act.Unattached { go: UnattachedGo.Anyway { ticket: s.draft.unattached.ticket } }
+            rows.push(PaletteItem { title, detail, act: anyway })
+        }
+    }
+    rows.push(PaletteItem { title: "Keep writing", act: Act.PaletteClose })
+}
+
+// The drawing.
+
+/// The rows' block of the sheet (`pal_rows`): the banner over the draft in question, then the
+/// menu's own column of rows (`pal_row`), with the same pads and the window that follows the
+/// cursor, or one quiet line. `room` is how many row slots fit; the rows get what the banner
+/// leaves, one at least.
+pub fn unattached_rows(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) {
+    let taken = uam_banner(s, k, mut v)
+    let fit: u64 = if room > taken { room - taken } else { 1 }
+    let n = s.palette.items.len()
+    let list = v.col("rows", .Fill, .Hug, 0.0)
+    v.pad(insets(ROW_INSET, ROW_INSET, ROW_INSET, 6.0))
+    if n == 0 {
+        let cell = v.col("none", .Fill, .Fixed(PALETTE_ROW_H), 0.0)
+        v.pad(insets(PAL_WORDS_X, 13.5, PAL_WORDS_X, 0.0))
+        line(mut v, "why", "Nothing to send", .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.muted)
+        v.end(move cell)
+    } else {
+        let cursor = std.num.min<u64>(s.palette.cursor, n - 1)
+        let first = std.num.min<u64>(s.palette.first, cursor)
+        if cursor >= first + fit { first = cursor + 1 - fit }
+        let end = std.num.min<u64>(n, first + fit)
+        for i in first..end { pal_row(s, k, s.palette.items[i], i, i == cursor, mut v) }
+    }
+    v.end(move list)
+}
+
+/// Who the message being written is to, To then Cc, as typed, for the banner's first line.
+fn uam_draft_to(d: Draft) -> str {
+    let who = split_addresses(d.to.value)
+    let cc = split_addresses(d.cc.value)
+    for a in cc { who.push(a.clone()) }
+    if who.len() == 0 {
+        let bcc = split_addresses(d.bcc.value)
+        return if bcc.len() > 0 { "Bcc only" } else { "" }
+    }
+    "to ${join_addresses(who)}"
+}
+
+/// What the banner says while the question stands for the open draft: its subject, who it is
+/// to, and why the send stopped; nothing once the draft is put away or the asking is gone.
+fn uam_about(s: Shell) -> UamAbout {
+    if !s.draft.open || s.draft.unattached.ticket == 0 { return UamAbout {} }
+    UamAbout {
+        head: om_subject(s.draft.subject.value)
+        tail: uam_draft_to(s.draft)
+        note: UAM_NOTE
+        mood: Mood.Warn
+    }
+}
+
+/// The banner as a screen reader says it, once.
+fn uam_about_said(a: UamAbout) -> str {
+    let said = std.text.with_capacity(96)
+    said.push(a.head)
+    if a.tail.len() > 0 {
+        said.push(", ")
+        said.push(a.tail)
+    }
+    if a.note.len() > 0 {
+        said.push(". ")
+        said.push(a.note)
+    }
+    said
+}
+
+/// The banner over the question: which draft it is about, who it is to, and that nothing is
+/// attached, on the rows' text edge with a hairline under it. It is no row: nothing in it is
+/// pressed, and a screen reader hears it once, as one sentence. Returns the row slots it
+/// takes: none when no asking stands, one as a rule, more when its second line wraps.
+fn uam_banner(s: Shell, k: Look, mut v: ui.slab.View<Act>) -> u64 {
+    let a = uam_about(s)
+    if a.head.len() == 0 { return 0 }
+    let room = om_room(s)
+    let lines = om_note_lines(a.note, room)
+    // Wrapped lines stand a little further apart than one line's box is tall: no descender is cut.
+    let slack: f32 = if lines > 1 { 2.0 } else { 0.0 }
+    let note_h = lines.to_f32() * OM_NOTE_LH + slack
+    let tall = std.num.max<f32>(PALETTE_ROW_H, LH_ROW + note_h + 2.0 * OM_ABOUT_PAD)
+    let box = v.col("about", .Fill, .Fixed(tall), 0.0)
+    v.pad(insets(ROW_INSET + PAL_WORDS_X, (tall - LH_ROW - note_h) / 2.0, ROW_INSET + 12.0, 0.0))
+    v.describe(0, uam_about_said(a))
+    let words = v.col("words", .Fill, .Fill, 0.0)
+    v.decorative()
+    // In a narrow window the subject keeps the line to itself, cut where it ends.
+    let head_w = om_wide(a.head, PT_CONTROL)
+    let whole = head_w <= room
+    let wide: ui.slab.Len = if whole { .Hug } else { .Fill }
+    let tail = if whole { om_part(a.tail, PT_CONTROL, room - head_w - 10.0) } else { "" }
+    let first = v.aligned("first", .Fill, .Hug, 10.0, .Baseline)
+    line(mut v, "head", a.head, wide, LH_ROW, font(PT_CONTROL, ui.FACE_MEDIUM), k.text)
+    if tail.len() > 0 { line(mut v, "tail", tail, .Fill, LH_ROW, font(PT_CONTROL, ui.FACE_REGULAR), k.faint) }
+    v.end(move first)
+    if lines > 0 {
+        line(mut v, "note", a.note, .Fill, note_h, font(PT_META, ui.FACE_REGULAR), om_ink(k, a.mood, k.muted))
+    }
+    v.end(move words)
+    v.end(move box)
+    rule(mut v, "edge", k.hair)
+    if tall > 2.0 * PALETTE_ROW_H { 3 } else if tall > PALETTE_ROW_H { 2 } else { 1 }
+}
+
+// The keys.
+
+/// The question's own key while the command menu is up (`draw_keys`): the composer's attach
+/// chord still attaches a file. Escape, Return, the arrows and Tab stay the menu's own, and
+/// Command-Return is left out so a held send chord never answers the question.
+pub fn unattached_keys(s: Shell, mut v: ui.slab.View<Act>) {
+    if !unattached_up(s) { return }
+    v.key(.Char { ch: 'a' }, ui.slab.Mods { cmd: true, shift: true }, .Unattached { go: UnattachedGo.Attach })
+}

@@ -1,0 +1,982 @@
+/// SearchMail, Search, search-query parsing, FTS5 expression builder, and match byte ranges.
+namespace post
+
+@derive(Copy, Eq, Ord)
+priv struct q_Span {
+    start: u64
+    end: u64
+}
+
+@derive(Copy)
+pub struct q_SearchCursor {
+    revision: u64
+    clock: u64
+    offset: u64
+    changed: bool
+}
+
+pub struct q_SearchScope {
+    everywhere: bool
+    scope: Scope
+}
+
+pub struct q_RawToken {
+    raw: str
+    quoted: bool
+}
+
+pub struct q_Rejected {
+    token: str
+    reason: str
+}
+
+pub enum q_Mark {
+    Pinned
+    Muted
+    Watched
+    Task
+    Title { text: str }
+    Due { day: str, before: bool }
+    Invalid
+}
+
+pub struct q_ParsedSearch {
+    marks: Vec<q_Mark>
+    match_expr: str
+    free_terms: Vec<str>
+    from_terms: Vec<str>
+    to_terms: Vec<str>
+    subject_terms: Vec<str>
+    has_attachment: bool
+    require_unread: bool
+    require_read: bool
+    require_starred: bool
+    require_unstarred: bool
+    in_roles: Vec<str>
+    in_labels: Vec<str>
+    before_ms: Vec<i64>
+    after_ms: Vec<i64>
+    rejected: Vec<q_Rejected>
+}
+
+pub struct q_HitRow {
+    account: str
+    thread: str
+    rid: i64
+}
+
+priv struct q_AddrMatch {
+    name: str
+    address: str
+    ranges: Vec<q_Span>
+}
+
+priv struct q_Excerpt {
+    text: str
+    ranges: Vec<q_Span>
+}
+
+priv fn q_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12
+}
+
+/// Quotes one term for an FTS5 `MATCH` parameter, doubling any inner double quotes.
+priv fn q_fts_quote(term: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(term.len() + 4)
+    out.push_byte('"')
+    for i in 0..term.len() {
+        let b: u8 = term.byte(i)
+        if b == '"' {
+            out.push_byte('"')
+            out.push_byte('"')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+/// Splits `text` on ASCII whitespace outside double quotes, keeping each token's exact raw spelling.
+pub fn q_tokenize(text: str) -> Vec<q_RawToken> {
+    let out: Vec<q_RawToken> = []
+    let n: u64 = text.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && q_is_ws(text.byte(i)) {
+            i += 1
+        }
+        if i >= n { break }
+        let start: u64 = i
+        let starts_quoted: bool = text.byte(i) == '"'
+        let in_quote: bool = false
+        while i < n {
+            let b: u8 = text.byte(i)
+            if b == '"' {
+                in_quote = !in_quote
+                i += 1
+            } else if !in_quote && q_is_ws(b) {
+                break
+            } else {
+                i += 1
+            }
+        }
+        out.push(q_RawToken { raw: text[start..i].clone(), quoted: starts_quoted })
+    }
+    out
+}
+
+/// Whether `op` (already ASCII-lowercased) is one of the search language's operators.
+priv fn q_is_known_op(op: str) -> bool {
+    op == "from"
+        || op == "to"
+        || op == "subject"
+        || op == "has"
+        || op == "is"
+        || op == "task"
+        || op == "due"
+        || op == "in"
+        || op == "before"
+        || op == "after"
+        || op == "older_than"
+        || op == "newer_than"
+}
+
+/// Strips one pair of surrounding double quotes from a quoted phrase or operator value.
+priv fn q_unquote(raw: str) -> str {
+    let n: u64 = raw.len()
+    if n >= 2 && raw.byte(0) == '"' && raw.byte(n - 1) == '"' {
+        return raw[1..n - 1].clone()
+    }
+    if n >= 1 && raw.byte(0) == '"' {
+        return raw[1..n].clone()
+    }
+    raw.clone()
+}
+
+priv fn q_days_in_month(yr: i64, mo: i64) -> i64 {
+    if mo == 1 || mo == 3 || mo == 5 || mo == 7 || mo == 8 || mo == 10 || mo == 12 { return 31 }
+    if mo == 4 || mo == 6 || mo == 9 || mo == 11 { return 30 }
+    if (yr % 4 == 0 && yr % 100 != 0) || (yr % 400 == 0) { 29 } else { 28 }
+}
+
+priv fn q_all_digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// Parses `YYYY-MM-DD` to the UTC milliseconds of local midnight starting that calendar day.
+fn q_parse_local_midnight(mut db: sqlite.Db, val: str) -> Option<i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if val.len() != 10 || val.byte(4) != '-' || val.byte(7) != '-' { return .None }
+    if !q_all_digits(val[0..4]) || !q_all_digits(val[5..7]) || !q_all_digits(val[8..10]) { return .None }
+    let yr: i64 = std.num.parse_i64(val[0..4]) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    let mo: i64 = std.num.parse_i64(val[5..7]) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    let dy: i64 = std.num.parse_i64(val[8..10]) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if yr < 1900 || yr > 9999 || mo < 1 || mo > 12 { return .None }
+    if dy < 1 || dy > q_days_in_month(yr, mo) { return .None }
+    let .Some(sec) = find_int(mut db, "SELECT CAST(strftime('%s', ?1, 'utc') AS INTEGER)", [.Text(val.clone())])? else {
+        return .None
+    }
+    let utc_ms: i64 = sec.checked_mul(1000) catch {
+        std.Overflow { .. } => return .None,
+    }
+    .Some(utc_ms)
+}
+
+/// Parses `N(d|w|m|y)` relative to `now_ms` (`d=1, w=7, m=30, y=365` days).
+priv fn q_parse_age_cutoff(val: str, now_ms: u64) -> Option<i64> {
+    if val.len() < 2 { return .None }
+    let unit: u8 = std.text.ascii_lower(val.byte(val.len() - 1))
+    let mult: i64 = if unit == 'd' {
+        1
+    } else if unit == 'w' {
+        7
+    } else if unit == 'm' {
+        30
+    } else if unit == 'y' {
+        365
+    } else {
+        return .None
+    }
+    if !q_all_digits(val[0..val.len() - 1]) { return .None }
+    let n: i64 = std.num.parse_i64(val[0..val.len() - 1]) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if n < 0 { return .None }
+    let days: i64 = n.checked_mul(mult) catch {
+        std.Overflow { .. } => return .None,
+    }
+    let age_ms: i64 = days.checked_mul(86400000) catch {
+        std.Overflow { .. } => return .None,
+    }
+    let cutoff: i64 = now_ms.to_i64().checked_sub(age_ms) catch {
+        std.Overflow { .. } => return .None,
+    }
+    .Some(cutoff)
+}
+
+/// Role name for `in:NAME` when `lo` is one of the role words; `""` otherwise.
+priv fn q_in_role_word(lo: str) -> str {
+    if lo == "inbox" { return "inbox" }
+    if lo == "sent" { return "sent" }
+    if lo == "drafts" { return "drafts" }
+    if lo == "trash" { return "trash" }
+    if lo == "spam" || lo == "junk" { return "junk" }
+    if lo == "starred" { return "flagged" }
+    if lo == "all" || lo == "archive" { return "all" }
+    ""
+}
+
+/// Parses search `text` into an FTS5 `MATCH` expression, message filters, highlight terms, and rejected tokens.
+pub fn q_parse_search(mut db: sqlite.Db, text: str, now_ms: u64) -> q_ParsedSearch needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let tokens: Vec<q_RawToken> = q_tokenize(text)
+    let last_plain: Option<u64> = .None
+    for i in 0..tokens.len() {
+        let tk = tokens[i]
+        if tk.quoted { continue }
+        let colon: u64 = tk.raw.find(":") ?? tk.raw.len()
+        if colon < tk.raw.len() && q_is_known_op(lower(tk.raw[0..colon])) {
+            continue
+        }
+        last_plain = .Some(i)
+    }
+
+    let match_parts: Vec<str> = []
+    let free_terms: Vec<str> = []
+    let from_terms: Vec<str> = []
+    let to_terms: Vec<str> = []
+    let subject_terms: Vec<str> = []
+    let has_attachment: bool = false
+    let require_unread: bool = false
+    let require_read: bool = false
+    let require_starred: bool = false
+    let require_unstarred: bool = false
+    let marks: Vec<q_Mark> = []
+    let in_roles: Vec<str> = []
+    let in_labels: Vec<str> = []
+    let before_ms: Vec<i64> = []
+    let after_ms: Vec<i64> = []
+    let rejected: Vec<q_Rejected> = []
+
+    for i in 0..tokens.len() {
+        let tk = tokens[i]
+        if tk.quoted {
+            let phrase: str = q_unquote(tk.raw)
+            if phrase.len() > 0 {
+                match_parts.push(q_fts_quote(phrase))
+                free_terms.push(phrase)
+            }
+            continue
+        }
+        let colon: u64 = tk.raw.find(":") ?? tk.raw.len()
+        if colon < tk.raw.len() {
+            let op: str = lower(tk.raw[0..colon])
+            if q_is_known_op(op) {
+                let rest: str = tk.raw[colon + 1..tk.raw.len()].clone()
+                let val: str = q_unquote(rest)
+                if op == "from" {
+                    if val.len() > 0 {
+                        let qv: str = q_fts_quote(val)
+                        match_parts.push("sender : ${qv}*")
+                        from_terms.push(val)
+                    }
+                } else if op == "to" {
+                    if val.len() > 0 {
+                        let qv: str = q_fts_quote(val)
+                        match_parts.push("recipients : ${qv}*")
+                        to_terms.push(val)
+                    }
+                } else if op == "subject" {
+                    if val.len() > 0 {
+                        let qv: str = q_fts_quote(val)
+                        match_parts.push("subject : ${qv}*")
+                        subject_terms.push(val)
+                    }
+                } else if op == "has" {
+                    if lower(val) == "attachment" {
+                        has_attachment = true
+                    } else {
+                        rejected.push(q_Rejected { token: tk.raw.clone(), reason: "unknownHas" })
+                    }
+                } else if op == "task" {
+                    marks.push(.Title { text: lower(val) })
+                } else if op == "due" || (op == "is" && lower(val) == "overdue") {
+                    let lv = lower(val)
+                    if lv == "today" || lv == "tomorrow" || lv == "overdue" {
+                        let shift = if lv == "tomorrow" { "+1 day" } else { "+0 days" }
+                        let day = find_text(mut db, "SELECT date(?1/1000, 'unixepoch', 'localtime', ?2)",
+                            [.Int(now_ms.to_i64()), .Text(shift)])? ?? ""
+                        marks.push(.Due { day, before: lv == "overdue" })
+                    } else if q_parse_local_midnight(mut db, val)? is .Some(_) {
+                        marks.push(.Due { day: val.clone(), before: false })
+                    } else {
+                        rejected.push(q_Rejected { token: tk.raw.clone(), reason: "badDate" })
+                        marks.push(.Invalid)
+                    }
+                } else if op == "is" {
+                    let lv: str = lower(val)
+                    if lv == "unread" {
+                        require_unread = true
+                    } else if lv == "read" {
+                        require_read = true
+                    } else if lv == "starred" {
+                        require_starred = true
+                    } else if lv == "unstarred" {
+                        require_unstarred = true
+                    } else if lv == "task" {
+                        marks.push(.Task)
+                    } else if lv == "pinned" {
+                        marks.push(.Pinned)
+                    } else if lv == "muted" {
+                        marks.push(.Muted)
+                    } else if lv == "watched" {
+                        marks.push(.Watched)
+                    } else {
+                        rejected.push(q_Rejected { token: tk.raw.clone(), reason: "unknownIs" })
+                    }
+                } else if op == "in" {
+                    let lv: str = lower(val)
+                    let role_word: str = q_in_role_word(lv)
+                    if role_word.len() > 0 {
+                        in_roles.push(role_word)
+                    } else if lv.len() > 0 && has_row(mut db, "SELECT 1 FROM mailboxes WHERE role = 'custom' AND lower(name) = ?1", [.Text(lv.clone())])? {
+                        in_labels.push(lv)
+                    } else {
+                        rejected.push(q_Rejected { token: tk.raw.clone(), reason: "noSuchMailbox" })
+                    }
+                } else if op == "before" {
+                    if q_parse_local_midnight(mut db, val)? is .Some(ms) {
+                        before_ms.push(ms)
+                    } else {
+                        rejected.push(q_Rejected { token: tk.raw.clone(), reason: "badDate" })
+                    }
+                } else if op == "after" {
+                    if q_parse_local_midnight(mut db, val)? is .Some(ms) {
+                        after_ms.push(ms)
+                    } else {
+                        rejected.push(q_Rejected { token: tk.raw.clone(), reason: "badDate" })
+                    }
+                } else if op == "older_than" {
+                    if q_parse_age_cutoff(val, now_ms) is .Some(ms) {
+                        before_ms.push(ms)
+                    } else {
+                        rejected.push(q_Rejected { token: tk.raw.clone(), reason: "badAge" })
+                    }
+                } else if op == "newer_than" {
+                    if q_parse_age_cutoff(val, now_ms) is .Some(ms) {
+                        after_ms.push(ms)
+                    } else {
+                        rejected.push(q_Rejected { token: tk.raw.clone(), reason: "badAge" })
+                    }
+                }
+                continue
+            }
+        }
+        let word: str = tk.raw.clone()
+        if word.len() > 0 {
+            let qw: str = q_fts_quote(word)
+            let is_prefix: bool = match last_plain {
+                .Some(li) => li == i,
+                .None => false,
+            }
+            if is_prefix {
+                match_parts.push("${qw}*")
+            } else {
+                match_parts.push(qw)
+            }
+            free_terms.push(word)
+        }
+    }
+
+    q_ParsedSearch {
+        match_expr: std.text.join(match_parts, " "),
+        free_terms,
+        from_terms,
+        to_terms,
+        subject_terms,
+        has_attachment,
+        require_unread,
+        require_read,
+        require_starred,
+        require_unstarred,
+        marks,
+        in_roles,
+        in_labels,
+        before_ms,
+        after_ms,
+        rejected,
+    }
+}
+
+/// Resolves a search scope string (`"@everywhere"`, `"@live-account:<account>"`, or `scope_of`).
+pub fn q_resolve_search_scope(mut db: sqlite.Db, scope_str: str) -> q_SearchScope needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if scope_str == "@everywhere" {
+        return q_SearchScope {
+            everywhere: true,
+            scope: Scope { id: "@everywhere", role: "all", account: "", name: "Everywhere" },
+        }
+    }
+    if scope_str.starts_with("@live-account:") {
+        let acct: str = scope_str[14..scope_str.len()].clone()
+        if acct.len() == 0 { fail invalid() }
+        let sc: Scope = scope_of(mut db, mailbox_id(acct, "all"))?
+        return q_SearchScope { everywhere: false, scope: sc }
+    }
+    let sc: Scope = scope_of(mut db, scope_str)?
+    q_SearchScope { everywhere: false, scope: sc }
+}
+
+/// Bind paging and Select All to the original query. Relative dates are
+/// resolved once, even if a page is read after midnight. Keep the revision
+/// of page one, so paging through a changed list cannot validate a selection.
+priv fn q_cursor_text(c: q_SearchCursor, offset: u64, text: str, scope: str) -> str {
+    let range = "search:${c.revision}:${offset}:${c.clock}"
+    let tag = sha256_hex("${range}:${scope.len()}:${scope}:${text}")
+    "${range}:${tag}"
+}
+
+pub fn q_parse_search_cursor(after: Option<str>, current_rev: u64, now_ms: u64, text: str, scope: str) -> q_SearchCursor fails { Fault } {
+    let .Some(cur) = after else {
+        return q_SearchCursor { offset: 0, changed: false, revision: current_rev, clock: now_ms }
+    }
+    if cur.len() > 160 { fail invalid() }
+    let parts = cur.split(":")
+    if parts.len() != 5 || parts[0] != "search" { fail invalid() }
+    let rev = std.num.parse_u64(parts[1]) catch { _ => fail invalid() }
+    let offset = std.num.parse_u64(parts[2]) catch { _ => fail invalid() }
+    let clock = std.num.parse_u64(parts[3]) catch { _ => fail invalid() }
+    if offset == 0 || offset > 1000000000 || clock > 9223372036854775807 { fail invalid() }
+    let cursor = q_SearchCursor { offset, changed: rev != current_rev, revision: rev, clock }
+    if q_cursor_text(cursor, offset, text, scope) != cur { fail invalid() }
+    cursor
+}
+
+/// Builds `(from_sql, where_sql, params)` for qualifying messages `m`.
+/// When `!ss.everywhere`, `ss.scope.param()` is always bound at `?1` as `Scope.on` requires.
+pub fn q_build_search_sql(ss: q_SearchScope, p: q_ParsedSearch) -> (str, str, Vec<sqlite.Value>) {
+    let params: Vec<sqlite.Value> = []
+    let conds: Vec<str> = []
+
+    if !ss.everywhere {
+        params.push(ss.scope.param())
+        let sp: str = ss.scope.on("p.mailbox")
+        conds.push("EXISTS (SELECT 1 FROM shown p WHERE p.rid = m.rid AND ${sp})")
+    }
+
+    let from_sql: str = if p.match_expr.len() > 0 {
+        params.push(.Text(p.match_expr.clone()))
+        let idx: u64 = params.len()
+        "(SELECT rowid AS rid FROM search WHERE search MATCH ?${idx}) fts JOIN messages m ON m.rid = fts.rid"
+    } else {
+        "messages m"
+    }
+
+    if p.has_attachment {
+        conds.push("m.files > 0")
+    }
+    if p.require_unread {
+        conds.push("m.unread = 1")
+    }
+    if p.require_read {
+        conds.push("m.unread = 0")
+    }
+    if p.require_starred {
+        conds.push("m.starred = 1")
+    }
+    if p.require_unstarred {
+        conds.push("m.starred = 0")
+    }
+    for mark in p.marks {
+        let owner = "o.account=m.account AND o.thread=m.thread"
+        match mark {
+            .Pinned => conds.push("EXISTS (SELECT 1 FROM org_pins o WHERE ${owner})")
+            .Muted => conds.push("EXISTS (SELECT 1 FROM org_muted o WHERE ${owner})")
+            .Watched => conds.push("EXISTS (SELECT 1 FROM watched o WHERE ${owner})")
+            .Task => conds.push("EXISTS (SELECT 1 FROM mail_tasks o WHERE ${owner})")
+            .Title { text } => {
+                params.push(.Text(text.clone()))
+                let idx = params.len()
+                conds.push("EXISTS (SELECT 1 FROM mail_tasks o WHERE ${owner} AND instr(lower(o.title), ?${idx}) > 0)")
+            }
+            .Due { day, before } => {
+                params.push(.Text(day.clone()))
+                let idx = params.len()
+                let op = if before { "<" } else { "=" }
+                conds.push("EXISTS (SELECT 1 FROM mail_tasks o WHERE ${owner} AND o.due ${op} ?${idx})")
+            }
+            .Invalid => conds.push("0")
+        }
+    }
+    for r in p.in_roles {
+        params.push(.Text(r.clone()))
+        let idx: u64 = params.len()
+        conds.push("EXISTS (SELECT 1 FROM shown pr JOIN mailboxes br ON br.id = pr.mailbox WHERE pr.rid = m.rid AND br.role = ?${idx})")
+    }
+    for lb in p.in_labels {
+        params.push(.Text(lb.clone()))
+        let idx: u64 = params.len()
+        conds.push("EXISTS (SELECT 1 FROM shown pl JOIN mailboxes bl ON bl.id = pl.mailbox WHERE pl.rid = m.rid AND bl.role = 'custom' AND lower(bl.name) = ?${idx})")
+    }
+    for bm in p.before_ms {
+        params.push(.Int(bm))
+        let idx: u64 = params.len()
+        conds.push("m.date < ?${idx}")
+    }
+    for am in p.after_ms {
+        params.push(.Int(am))
+        let idx: u64 = params.len()
+        conds.push("m.date >= ?${idx}")
+    }
+
+    let where_sql: str = if conds.len() > 0 {
+        std.text.join(conds, " AND ")
+    } else {
+        "1 = 1"
+    }
+    (from_sql, where_sql, params)
+}
+
+/// Executes the hit-conversation page query (`LIMIT fetch_limit OFFSET offset`).
+pub fn q_query_hits(mut db: sqlite.Db, from_sql: str, where_sql: str, base_params: Vec<sqlite.Value>, offset: u64, fetch_limit: u64) -> Vec<q_HitRow> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let lim_idx: u64 = base_params.len() + 1
+    let off_idx: u64 = base_params.len() + 2
+    let sql: str = "SELECT account, thread, rid FROM (SELECT m.account AS account, m.thread AS thread, m.date AS dt, m.rid AS rid, row_number() OVER (PARTITION BY m.account, m.thread ORDER BY m.date DESC, m.rid DESC) AS rn FROM ${from_sql} WHERE ${where_sql}) WHERE rn = 1 ORDER BY dt DESC, account ASC, thread ASC LIMIT ?${lim_idx} OFFSET ?${off_idx}"
+    let st = db.prepare(sql)?
+    defer { let _ = try st.close() }
+    bind(mut st, base_params)?
+    st.bind_u64(lim_idx.to_u32(), fetch_limit)?
+    st.bind_u64(off_idx.to_u32(), offset)?
+    let out: Vec<q_HitRow> = []
+    while st.step()? {
+        out.push(q_HitRow {
+            account: st.text(0)?,
+            thread: st.text(1)?,
+            rid: st.int(2)?,
+        })
+    }
+    out
+}
+
+/// Loads `Summary` for a search hit as the scope's mailbox shows it, falling back to `all`, `trash`, then `junk`.
+pub fn q_load_hit_summary(mut db: sqlite.Db, ss: q_SearchScope, account: str, thread: str) -> Option<q_SummaryData> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !ss.everywhere {
+        if ss.scope.spaced() && !ss.scope.covers(account) { return .None }
+        if ss.scope.unified() {
+            let box_id: str = mailbox_id(account, ss.scope.role)
+            if q_load_summary(mut db, box_id, ss.scope.role, account, thread)? is .Some(s) {
+                return .Some(s)
+            }
+        } else if ss.scope.account == account {
+            if q_load_summary(mut db, ss.scope.id, ss.scope.role, account, thread)? is .Some(s) {
+                return .Some(s)
+            }
+        }
+    }
+    let all_box: str = mailbox_id(account, "all")
+    if q_load_summary(mut db, all_box, "all", account, thread)? is .Some(s) {
+        return .Some(s)
+    }
+    let trash_box: str = mailbox_id(account, "trash")
+    if q_load_summary(mut db, trash_box, "trash", account, thread)? is .Some(s) {
+        return .Some(s)
+    }
+    let junk_box: str = mailbox_id(account, "junk")
+    q_load_summary(mut db, junk_box, "junk", account, thread)?
+}
+
+/// Ascending, non-overlapping UTF-8 byte ranges where any term in `terms` occurs in `haystack` (ASCII case-insensitive).
+priv fn q_ranges(haystack: str, terms: Vec<str>) -> Vec<q_Span> {
+    if haystack.len() == 0 || terms.len() == 0 { return [] }
+    let raw: Vec<q_Span> = []
+    for term in terms {
+        let m: u64 = term.len()
+        if m == 0 || m > haystack.len() { continue }
+        let at: u64 = 0
+        while at + m <= haystack.len() {
+            let found: Option<u64> = try {
+                .Some(haystack.find_fold_from(term, at)?)
+            } catch {
+                std.NotFound { .. } => .None,
+            }
+            let .Some(pos) = found else { break }
+            raw.push(q_Span { start: pos, end: pos + m })
+            at = pos + 1
+        }
+    }
+    if raw.len() == 0 { return [] }
+    raw.sort()
+    let merged: Vec<q_Span> = []
+    for sp in raw {
+        let n: u64 = merged.len()
+        if n > 0 && sp.start <= merged[n - 1].end {
+            if sp.end > merged[n - 1].end {
+                merged[n - 1].end = sp.end
+            }
+        } else {
+            merged.push(sp)
+        }
+    }
+    merged
+}
+
+/// Writes `Vec<q_Span>` as `[[start, end], ...]`.
+priv fn q_write_ranges(spans: Vec<q_Span>, mut out: Out) {
+    out.list()
+    for sp in spans {
+        out.list()
+        out.uint(sp.start)
+        out.uint(sp.end)
+        out.end_list()
+    }
+    out.end_list()
+}
+
+/// Collapses runs of ASCII whitespace into single spaces, trimmed at both ends.
+priv fn q_collapse_ws(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    let gap: bool = false
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if q_is_ws(b) {
+            gap = out.len() > 0
+        } else {
+            if gap {
+                out.push_byte(' ')
+                gap = false
+            }
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Distinct senders of `(account, thread)` (up to 8) whose address matches `terms` while their name does not.
+priv fn q_address_matches(mut db: sqlite.Db, account: str, thread: str, terms: Vec<str>) -> Vec<q_AddrMatch> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if terms.len() == 0 { return [] }
+    let st = db.prepare("SELECT m.sender, m.address FROM messages m WHERE m.account = ?1 AND m.thread = ?2 AND m.address != '' ORDER BY m.date ASC, m.rid ASC")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    st.bind_text(2, thread)?
+    let seen_addrs: Vec<str> = []
+    let out: Vec<q_AddrMatch> = []
+    while st.step()? {
+        let s_name: str = st.text(0)?
+        let s_addr: str = st.text(1)?
+        let fold_addr: str = lower(s_addr)
+        if seen_addrs.contains(fold_addr) { continue }
+        seen_addrs.push(fold_addr)
+        let addr_r: Vec<q_Span> = q_ranges(s_addr, terms)
+        if addr_r.len() > 0 && q_ranges(s_name, terms).len() == 0 {
+            out.push(q_AddrMatch { name: s_name, address: s_addr, ranges: addr_r })
+            if out.len() >= 8 { break }
+        }
+    }
+    out
+}
+
+/// Excerpt of the newest qualifying message's text (~60 B before, ~120 B after) around the first
+/// place a free term occurs in it. The caller asks only when the row's own preview shows no match.
+priv fn q_body_excerpt(mut db: sqlite.Db, rid: i64, free_terms: Vec<str>) -> Option<q_Excerpt> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if free_terms.len() == 0 { return .None }
+    let msg_text: str = find_text(mut db, "SELECT text FROM messages WHERE rid = ?1", [.Int(rid)])? ?? ""
+    let collapsed: str = q_collapse_ws(msg_text)
+    if collapsed.len() == 0 { return .None }
+    let hits: Vec<q_Span> = q_ranges(collapsed, free_terms)
+    if hits.len() == 0 { return .None }
+    let first: q_Span = hits[0]
+
+    let cut_start: u64 = if first.start > 60 { first.start - 60 } else { 0 }
+    while cut_start < first.start && !collapsed.is_char_boundary(cut_start) {
+        cut_start += 1
+    }
+    if cut_start > 0 {
+        let scan: u64 = cut_start
+        while scan < first.start && scan - cut_start <= 20 {
+            if collapsed.byte(scan) == ' ' && scan + 1 <= first.start {
+                cut_start = scan + 1
+                break
+            }
+            scan += 1
+        }
+    }
+
+    let raw_end: u64 = std.num.min<u64>(first.end + 120, collapsed.len())
+    let cut_end: u64 = collapsed.floor_char_boundary(raw_end)
+    if cut_end < first.end { cut_end = first.end }
+    if cut_end < collapsed.len() {
+        let scan: u64 = cut_end
+        while scan > first.end && cut_end - scan <= 20 {
+            scan -= 1
+            if collapsed.byte(scan) == ' ' && scan >= first.end {
+                cut_end = scan
+                break
+            }
+        }
+    }
+
+    let prefix: str = if cut_start > 0 { "…" } else { "" }
+    let suffix: str = if cut_end < collapsed.len() { "…" } else { "" }
+    let middle: str = collapsed[cut_start..cut_end].clone()
+    let excerpt_text: str = "${prefix}${middle}${suffix}"
+    let excerpt_ranges: Vec<q_Span> = q_ranges(excerpt_text, free_terms)
+    .Some(q_Excerpt { text: excerpt_text, ranges: excerpt_ranges })
+}
+
+/// `Command::SearchMail`: FTS5 + operator search over a scope with paging and match ranges.
+pub fn q_search_mail(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !(args is .Object { .. }) { fail invalid() }
+    let text: str = want_text(args, "text")?
+    if text.len() > ADV_TEXT_MAX || !adv_searchable(text) { fail invalid() }
+    let scope_str: str = want_text(args, "scope")?
+    let raw_limit: u64 = want_uint(args, "limit")?
+    let limit: u64 = std.num.min<u64>(std.num.max<u64>(raw_limit, 1), 100)
+    let after: Option<str> = opt_text(args, "after")?
+
+    let ss: q_SearchScope = q_resolve_search_scope(mut db, scope_str)?
+    let rev: u64 = revision(mut db)?
+    let cursor: q_SearchCursor = q_parse_search_cursor(after, rev, now_ms, text, scope_str)?
+    let parsed: q_ParsedSearch = q_parse_search(mut db, text, cursor.clock)?
+    let (from_sql, where_sql, base_params) = q_build_search_sql(ss, parsed)
+
+    let count_sql: str = "SELECT count(*) FROM (SELECT 1 FROM ${from_sql} WHERE ${where_sql} GROUP BY m.account, m.thread LIMIT 1001)"
+    let counted: i64 = get_int(mut db, count_sql, base_params)?
+    let more: bool = counted > 1000
+    let total: i64 = if counted > 1000 { 1000 } else { counted }
+
+    let fetched: Vec<q_HitRow> = q_query_hits(mut db, from_sql, where_sql, base_params, cursor.offset, limit + 1)?
+    let has_next: bool = fetched.len() > limit
+    let take: u64 = std.num.min<u64>(fetched.len(), limit)
+
+    let subject_words: Vec<str> = []
+    for w in parsed.free_terms { subject_words.push(w.clone()) }
+    for w in parsed.subject_terms { subject_words.push(w.clone()) }
+
+    let sender_words: Vec<str> = []
+    for w in parsed.free_terms { sender_words.push(w.clone()) }
+    for w in parsed.from_terms { sender_words.push(w.clone()) }
+
+    out.obj()
+    out.key("SearchPage")
+    out.obj()
+    out.field_uint("revision", rev)
+    out.field_int("top", 0)
+
+    out.key("hits")
+    out.list()
+    for i in 0..take {
+        let h = fetched[i]
+        let .Some(summary) = q_load_hit_summary(mut db, ss, h.account, h.thread)? else {
+            continue
+        }
+        let r_subj: Vec<q_Span> = q_ranges(summary.subject, subject_words)
+        let r_send: Vec<q_Span> = q_ranges(summary.sender, sender_words)
+        let r_part: Vec<q_Span> = q_ranges(summary.participants, parsed.free_terms)
+        let r_prev: Vec<q_Span> = q_ranges(summary.preview, parsed.free_terms)
+        let addrs: Vec<q_AddrMatch> = q_address_matches(mut db, h.account, h.thread, sender_words)?
+        let body_opt: Option<q_Excerpt> = if r_prev.len() > 0 { .None } else { q_body_excerpt(mut db, h.rid, parsed.free_terms)? }
+
+        out.obj()
+        out.key("row")
+        q_write_summary_data(summary, mut out)
+
+        out.key("matches")
+        out.obj()
+        out.key("subject")
+        q_write_ranges(r_subj, mut out)
+        out.key("sender")
+        q_write_ranges(r_send, mut out)
+        out.key("participants")
+        q_write_ranges(r_part, mut out)
+        out.key("preview")
+        q_write_ranges(r_prev, mut out)
+
+        out.key("addresses")
+        out.list()
+        for am in addrs {
+            out.obj()
+            out.field_text("name", am.name)
+            out.field_text("address", am.address)
+            out.key("ranges")
+            q_write_ranges(am.ranges, mut out)
+            out.field_bool("sender", true)
+            out.end_obj()
+        }
+        out.end_list()
+
+        out.key("body")
+        match body_opt {
+            .Some(ex) => {
+                out.obj()
+                out.field_text("text", ex.text)
+                out.key("ranges")
+                q_write_ranges(ex.ranges, mut out)
+                out.end_obj()
+            },
+            .None => out.null(),
+        }
+        out.end_obj()
+
+        out.field_bool("server", false)
+        out.end_obj()
+    }
+    out.end_list()
+
+    let next_cursor: Option<str> = if has_next {
+        .Some(q_cursor_text(cursor, cursor.offset + take, text, scope_str))
+    } else {
+        .None
+    }
+
+    out.field_int("total", total)
+    out.field_bool("more", more)
+    out.field_opt_text("next", next_cursor)
+    out.field_int("indexing", 0)
+    out.field_bool("changed", cursor.changed)
+
+    out.key("rejected")
+    out.list()
+    for rej in parsed.rejected {
+        out.obj()
+        out.field_text("token", rej.token)
+        out.field_text("reason", rej.reason)
+        out.end_obj()
+    }
+    out.end_list()
+
+    out.key("entities")
+    out.list()
+    out.end_list()
+    out.field_bool("ranked", false)
+    out.end_obj()
+    out.end_obj()
+}
+
+/// `Command::Search`: first 6 search hits in `"@live"` as `{"Search": [SUMMARY…]}`.
+pub fn q_search(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let text: str = as_text(args)?
+    if text.len() > ADV_TEXT_MAX || !adv_searchable(text) { fail invalid() }
+    let ss: q_SearchScope = q_resolve_search_scope(mut db, "@live")?
+    let parsed: q_ParsedSearch = q_parse_search(mut db, text, now_ms)?
+    let (from_sql, where_sql, base_params) = q_build_search_sql(ss, parsed)
+    let fetched: Vec<q_HitRow> = q_query_hits(mut db, from_sql, where_sql, base_params, 0, 6)?
+
+    out.obj()
+    out.key("Search")
+    out.list()
+    for h in fetched {
+        if q_load_hit_summary(mut db, ss, h.account, h.thread)? is .Some(summary) {
+            q_write_summary_data(summary, mut out)
+        }
+    }
+    out.end_list()
+    out.end_obj()
+}
+priv struct q_FindRow {
+    id: str
+    sender: str
+    address: str
+    text: str
+}
+
+/// `Command::FindInConversation`: the conversation's messages in which a word or a "phrase" of
+/// `text` occurs (ASCII case-insensitively) in the sender's name or the message's text, oldest
+/// first, with the byte ranges of every occurrence. A `from:` word names the sender only.
+pub fn q_find_in_conversation(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let key: Key = want_key(args, "key")?
+    let text: str = want_text(args, "text")?
+    if text.trim().len() == 0 || text.len() > ADV_TEXT_MAX || !adv_searchable(text) { fail invalid() }
+    if !thread_exists(mut db, key.account, key.id)? { fail invalid() }
+    let words: Vec<str> = []
+    let senders: Vec<str> = []
+    for tk in q_tokenize(text) {
+        if tk.quoted {
+            let phrase: str = q_unquote(tk.raw)
+            if phrase.len() > 0 { words.push(phrase) }
+        } else if lower(tk.raw).starts_with("from:") {
+            let rest: str = tk.raw[5..tk.raw.len()].clone()
+            let name: str = q_unquote(rest)
+            if name.len() > 0 { senders.push(name) }
+        } else {
+            words.push(tk.raw.clone())
+        }
+    }
+    let rows: Vec<q_FindRow> = []
+    {
+        let st = db.prepare("SELECT id, sender, address, text FROM messages WHERE account = ?1 AND thread = ?2 ORDER BY date, rid")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, key.account)?
+        st.bind_text(2, key.id)?
+        while st.step()? {
+            rows.push(q_FindRow { id: st.text(0)?, sender: st.text(1)?, address: st.text(2)?, text: st.text(3)? })
+        }
+    }
+    let named: Vec<str> = []
+    for w in words { named.push(w.clone()) }
+    for s in senders { named.push(s.clone()) }
+    out.obj()
+    out.key("ConversationMatches")
+    out.list()
+    for row in rows {
+        let shown_name: str = if row.sender.len() > 0 { row.sender.clone() } else { row.address.clone() }
+        let in_sender: Vec<q_Span> = q_ranges(shown_name, named)
+        let in_text: Vec<q_Span> = q_ranges(row.text, words)
+        if senders.len() > 0 && q_ranges(shown_name, senders).len() == 0 && q_ranges(row.address, senders).len() == 0 { continue }
+        if words.len() > 0 && in_text.len() == 0 && q_ranges(shown_name, words).len() == 0 { continue }
+        out.obj()
+        out.field_text("message", row.id)
+        out.key("sender")
+        q_write_ranges(in_sender, mut out)
+        out.key("text")
+        q_write_ranges(in_text, mut out)
+        out.field_bool("loaded", true)
+        out.end_obj()
+    }
+    out.end_list()
+    out.end_obj()
+}
+
+/// The scope a row is read in when no list is asked about: All mail, else Trash, else Spam.
+priv fn q_anywhere() -> q_SearchScope {
+    q_SearchScope { everywhere: true, scope: Scope { id: "@everywhere", role: "all", account: "", name: "Everywhere" } }
+}
+
+/// `Command::Locate`: which account has the conversation `id` (the first, in sidebar order).
+pub fn q_locate(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let id: str = as_text(args)?
+    let owner: Option<str> = find_text(mut db, "SELECT t.account FROM threads t JOIN accounts a ON a.id = t.account WHERE t.id = ?1 ORDER BY a.ordinal LIMIT 1", [.Text(id.clone())])?
+    let .Some(account) = owner else { fail invalid() }
+    out.obj()
+    out.key("Located")
+    out.key_value(account, id)
+    out.end_obj()
+}
+
+/// `Command::LocateMail`: the conversation's row wherever it is (archived, in Trash), for
+/// following a link to it. A `message` that is not in that conversation is Invalid.
+pub fn q_locate_mail(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let key: Key = want_key(args, "key")?
+    if opt_text(args, "message")? is .Some(message) {
+        if !has_row(mut db, "SELECT 1 FROM messages WHERE account = ?1 AND thread = ?2 AND id = ?3", [.Text(key.account.clone()), .Text(key.id.clone()), .Text(message.clone())])? { fail invalid() }
+    }
+    let .Some(row) = q_load_hit_summary(mut db, q_anywhere(), key.account, key.id)? else { fail invalid() }
+    out.obj()
+    out.key("Summaries")
+    out.list()
+    q_write_summary_data(row, mut out)
+    out.end_list()
+    out.end_obj()
+}

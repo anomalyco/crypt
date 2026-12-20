@@ -1,0 +1,60 @@
+namespace crypt
+
+/// Decode once on the worker. Files go straight from the MIME decoder to
+/// SQLite, without a base64/JSON round trip and without losing the source.
+pub fn import_file(mut db: sqlite.Db, path: str) -> str needs { std.sys.Fs, std.sys.Time, sqlite.SqliteSys } {
+    let invalid = "{\"err\":\"Invalid\"}"
+    let .Some(raw) = read_bounded(path, MAX_COMMAND) else { return invalid }
+    let .Some(m) = letter.decode(raw.view_of()) else { return invalid }
+    let now = wall_ms()
+    let id = if m.id != "" && m.id.len() <= 512 { m.id.clone() } else { post.sha256_hex(raw.view_of()) }
+    let thread = if m.thread != "" && m.thread.len() <= 512 { m.thread.clone() } else { id.clone() }
+    let files: Vec<post.in_File> = []
+    for file in m.attachments {
+        files.push(post.in_File { name: file.name.clone(), mime: file.mime.clone(), data: file.data.clone() })
+    }
+    let text = if m.text == "" && m.html != "" { paper.render(m.html).text.clone() } else { m.text.clone() }
+    let mail = post.in_Mail {
+        account: "local", id, thread, sender: m.sender.clone(), address: m.address.clone(),
+        recipients: m.to.clone(), cc: m.cc.clone(), subject: m.subject.clone(),
+        date: if m.date_ms > 0 { m.date_ms.to_i64() } else { now.to_i64() },
+        text, html: m.html.clone(), unread: true, starred: false, mailbox: "", files
+    }
+    try {
+        post.import_original(mut db, mail, raw.view_of(), m.id, m.references, now)?
+        "{\"ok\":\"Configured\"}"
+    } catch {
+        post.Fault { .. } => invalid
+        sqlite.SqliteError { .. } => "{\"err\":\"Storage\"}"
+    }
+}
+
+pub fn read_bounded(path: str, limit: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if !(st.kind is .File) || st.len > limit { return .None }
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let bytes = std.bytes.Bytes.new()
+        while std.sys.Fs.read_some(fd, mut bytes)? > 0 {
+            if bytes.len() > limit { return .None }
+        }
+        .Some(move bytes)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+pub fn import_messages(paths: Vec<str>, tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>) -> u8
+    needs { std.sys.Stdio } {
+    let accepted: u64 = 0
+    for path in paths {
+        let .Some(result) = exchange(tx, rx, .Import { path: path.clone() }) else { return 1 }
+        if word(json_value(result), "ok") == "Configured" {
+            accepted += 1
+            continue
+        }
+        std.sys.Stdio.eprintln("Could not import message ${accepted + 1}.")
+        return 2
+    }
+    std.sys.Stdio.eprintln("Imported ${accepted} of ${paths.len()} messages.")
+    0
+}

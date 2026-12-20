@@ -1,0 +1,92 @@
+/// The text size where a person meets it (the Rust app's settings.rs, commands.rs and
+/// menu.rs): its row in Settings › Appearance, a well of one cell a size after Density; the
+/// command menu's "Text size: 110%" rows, the one in force saying so; the chords every app
+/// has for it; and their lines in the guide. Nothing here keeps state: every control sends
+/// `Act.TextSize`, and the size itself is the window's own scale (text_size.blood). A host
+/// that cannot scale its window is offered none of this (`Shell.text_size_offered`).
+namespace crypt
+
+/// How much taller Settings stands for the row (prefs.blood `prf_height`).
+pub fn text_size_prefs_height(s: Shell) -> f32 {
+    if s.text_size_offered { PRF_ROW_H } else { 0.0 }
+}
+
+/// One size of the well: a key's face while it is the one in force, else quiet words on the
+/// well's floor (the density's cell, prefs.blood `prf_cell`, with a message of its own).
+fn tsv_cell(s: Shell, k: Look, t: TextSize, mut v: ui.slab.View<Act>) {
+    let chosen = s.prefs.text_size == t
+    let weight = if chosen { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+    v.button_box(t.id(), t.name(), .Fill, .Fill, font_mid(PT_META, weight), Act.TextSize { act: .Set { which: t } })
+    let id = v.last_id()
+    if chosen {
+        let face = key_style(k, false, false, R_CELL)
+        v.style(ui.slab.Style { pad: insets(4.0, 5.0, 4.0, 5.0), focus_for: id, ..face })
+    } else {
+        v.style(ui.slab.Style {
+            fill_color: .Some(ui.Color.clear()), ink_color: .Some(if id == s.hover { k.text } else { k.muted })
+            pad: insets(4.0, 5.0, 4.0, 5.0), radius: R_CELL, focus_for: id
+        })
+    }
+    v.describe(if chosen { ui.slab.SELECTABLE | ui.slab.SELECTED } else { ui.slab.SELECTABLE }, "")
+}
+
+/// The text size, after Density and before the way back (prefs.blood `prf_content`): a well
+/// of one cell a size, the one in force a key, as wide and as tall as the wells over it.
+pub fn text_size_prefs(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+    if !s.text_size_offered { return }
+    let row = v.aligned("text_size", .Fill, .Fixed(PRF_ROW_H), 12.0, .Center)
+    label(mut v, "name", "Text size", font(PT_CONTROL, ui.FACE_REGULAR), k.text)
+    v.spacer("gap", .Fill, .Fixed(1.0))
+    let cells = v.row("cells", .Fixed(PRF_CELLS_W), .Fixed(APV_WELL_H), 0.0)
+    let floor = well_style(k, k.well_sheet, R_WELL)
+    v.style(ui.slab.Style { pad: ui.slab.Insets.all(3.0), ..floor })
+    for t in TEXT_SIZES { tsv_cell(s, k, t, mut v) }
+    v.end(move cells)
+    v.end(move row)
+}
+
+/// The command menu's rows: every size, the one in force saying so (appearance_view.blood
+/// `appearance_commands`, after the accents). They are found by what a person calls them.
+pub fn text_size_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if !s.text_size_offered { return }
+    for t in TEXT_SIZES {
+        let name = t.name()
+        apv_offer(mut table, mut hits, query, "Text size: $name", s.prefs.text_size == t, "font zoom bigger smaller larger",
+            Act.TextSize { act: .Set { which: t } })
+    }
+}
+
+/// The chords, as the Rust app's menu.rs has them: Command with = or + is one size bigger,
+/// with or without Shift; with - one smaller; with 0 the size the app comes at. A host names
+/// a key by what it types or by what its key types alone, so = and + are each bound both
+/// ways: every keyboard's plus is among them. They act where menu.rs `looks` has them act
+/// (keys.blood `draw_keys`): over the mail, a message being written and the command menu,
+/// and not while a sheet has the window, but for the first account's form, which is over no
+/// mail. No command of the person's own can have these keys (keymap.blood `keymap_reserved`).
+pub fn text_size_keys(s: Shell, mut v: ui.slab.View<Act>) {
+    if !s.text_size_offered { return }
+    v.key(.Char { ch: '=' }, chord(), .TextSize { act: TextSizeAct.Bigger })
+    v.key(.Char { ch: '=' }, ui.slab.Mods { cmd: true, shift: true }, .TextSize { act: TextSizeAct.Bigger })
+    v.key(.Char { ch: '+' }, chord(), .TextSize { act: TextSizeAct.Bigger })
+    v.key(.Char { ch: '+' }, ui.slab.Mods { cmd: true, shift: true }, .TextSize { act: TextSizeAct.Bigger })
+    v.key(.Char { ch: '-' }, chord(), .TextSize { act: TextSizeAct.Smaller })
+    v.key(.Char { ch: '0' }, chord(), .TextSize { act: TextSizeAct.Actual })
+}
+
+/// The same pairs, marked as declared for the mailbox's own keys (keys.blood `KeyBinder`).
+pub fn text_size_taken(s: Shell, mut b: KeyBinder) {
+    if !s.text_size_offered { return }
+    keymap_taken(mut b, .Char { ch: '=' }, chord())
+    keymap_taken(mut b, .Char { ch: '=' }, ui.slab.Mods { cmd: true, shift: true })
+    keymap_taken(mut b, .Char { ch: '+' }, chord())
+    keymap_taken(mut b, .Char { ch: '+' }, ui.slab.Mods { cmd: true, shift: true })
+    keymap_taken(mut b, .Char { ch: '-' }, chord())
+    keymap_taken(mut b, .Char { ch: '0' }, chord())
+}
+
+/// Their lines in the guide, after Settings (shortcuts.blood `guide_left`).
+pub fn text_size_guide(s: Shell, mut v: ui.slab.View<Act>, k: Look) {
+    if !s.text_size_offered { return }
+    guide_line(mut v, k, "Bigger or smaller text", "⌘ + / −")
+    guide_line(mut v, k, "Actual size", "⌘ 0")
+}

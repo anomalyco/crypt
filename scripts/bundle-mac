@@ -1,0 +1,139 @@
+#!/bin/sh
+# Assemble a macOS .app bundle for Crypt alongside the built executable.
+set -eu
+CDPATH='' cd -- "$(dirname "$0")/.."
+[ "$(uname -s)" = Darwin ] || { echo 'This bundle requires macOS.' >&2; exit 1; }
+
+APP_NAME=${CRYPT_APP_NAME:-Crypt}
+BUNDLE_ID=${CRYPT_BUNDLE_ID:-ly.anoma.inbox}
+EXEC_NAME=${CRYPT_EXEC_NAME:-inbox}
+VERSION=${CRYPT_VERSION:-0.2.0}
+BUILD=${CRYPT_BUILD:-2200}
+
+if [ -n "${CRYPT_BIN:-}" ]; then
+    bin=$CRYPT_BIN
+elif [ -x out/blood-crypt ]; then
+    bin=out/blood-crypt
+elif [ -x out/inbox ]; then
+    bin=out/inbox
+else
+    bin=out/blood-crypt
+fi
+[ -x "$bin" ] || { echo "Run scripts/build first (missing executable: $bin)." >&2; exit 1; }
+[ -f assets/Crypt.png ] || { echo 'Missing assets/Crypt.png.' >&2; exit 1; }
+
+# Reject path separators or empty values in bundle metadata.
+case "$APP_NAME" in ''|*/*) echo "Invalid CRYPT_APP_NAME: $APP_NAME" >&2; exit 1 ;; esac
+case "$EXEC_NAME" in ''|*/*) echo "Invalid CRYPT_EXEC_NAME: $EXEC_NAME" >&2; exit 1 ;; esac
+case "$BUNDLE_ID" in ''|*[!A-Za-z0-9.-]*) echo "Invalid CRYPT_BUNDLE_ID: $BUNDLE_ID" >&2; exit 1 ;; esac
+case "$BUILD" in ''|*[!0-9]*) echo "Invalid CRYPT_BUILD: $BUILD" >&2; exit 1 ;; esac
+
+xml_esc() {
+    printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
+}
+
+app="out/${APP_NAME}.app"
+mkdir -p out
+stage=$(mktemp -d out/.bundle.XXXXXXXX)
+trap 'rm -rf "$stage"' EXIT
+trap 'exit 1' HUP INT TERM
+
+setdir="$stage/Crypt.iconset"
+mkdir -p "$stage/Contents/MacOS" "$stage/Contents/Helpers" "$stage/Contents/Resources" "$setdir"
+install -m 755 "$bin" "$stage/Contents/MacOS/${EXEC_NAME}"
+ln -s "../MacOS/${EXEC_NAME}" "$stage/Contents/Helpers/inboxctl"
+
+for size in 16 32 128 256 512; do
+    sips -z "$size" "$size" assets/Crypt.png --out "$setdir/icon_${size}x${size}.png" >/dev/null
+    dbl=$((size * 2))
+    sips -z "$dbl" "$dbl" assets/Crypt.png --out "$setdir/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$setdir" -o "$stage/Contents/Resources/Crypt.icns"
+if [ -f web/dist/index.html ]; then
+    mkdir -p "$stage/Contents/Resources/web"
+    cp -R web/dist/. "$stage/Contents/Resources/web/"
+fi
+
+commit=''
+if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    commit=$(git rev-parse --verify HEAD 2>/dev/null || true)
+    if [ -n "$commit" ] && [ -n "$(git status --porcelain=v1 2>/dev/null || true)" ]; then
+        commit="${commit}-dirty"
+    fi
+fi
+commit_xml=''
+if [ -n "$commit" ]; then
+    commit_xml="  <key>InboxGitCommit</key><string>$(xml_esc "$commit")</string>"
+fi
+
+esc_name=$(xml_esc "$APP_NAME")
+esc_exec=$(xml_esc "$EXEC_NAME")
+esc_id=$(xml_esc "$BUNDLE_ID")
+esc_ver=$(xml_esc "$VERSION")
+esc_build=$(xml_esc "$BUILD")
+
+cat > "$stage/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleDisplayName</key><string>${esc_name}</string>
+  <key>CFBundleName</key><string>${esc_name}</string>
+  <key>CFBundleExecutable</key><string>${esc_exec}</string>
+  <key>CFBundleIdentifier</key><string>${esc_id}</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key><string>${esc_id}.mailto</string>
+      <key>CFBundleTypeRole</key><string>Editor</string>
+      <key>LSHandlerRank</key><string>Alternate</string>
+      <key>CFBundleURLSchemes</key><array><string>mailto</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleURLName</key><string>${esc_id}.inbox</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>LSHandlerRank</key><string>Default</string>
+      <key>CFBundleURLSchemes</key><array><string>inbox</string></array>
+    </dict>
+  </array>
+  <key>CFBundleIconFile</key><string>Crypt</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>${esc_ver}</string>
+  <key>CFBundleVersion</key><string>${esc_build}</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+  <key>LSMinimumSystemVersion</key><string>15.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>Crypt connects to mail servers on your local network when one of your accounts uses one.</string>
+  <key>NSContactsUsageDescription</key><string>Crypt shows the pictures you have set for people in Contacts beside their messages.</string>
+  <key>LSEnvironment</key>
+  <dict>
+    <key>MallocLargeCache</key><string>0</string>
+  </dict>
+${commit_xml}
+</dict>
+</plist>
+PLIST
+
+plutil -lint "$stage/Contents/Info.plist" >/dev/null
+got_id=$(plutil -extract CFBundleIdentifier raw "$stage/Contents/Info.plist")
+got_exec=$(plutil -extract CFBundleExecutable raw "$stage/Contents/Info.plist")
+[ "$got_id" = "$BUNDLE_ID" ] || { echo "Info.plist CFBundleIdentifier mismatch: $got_id" >&2; exit 1; }
+[ "$got_exec" = "$EXEC_NAME" ] || { echo "Info.plist CFBundleExecutable mismatch: $got_exec" >&2; exit 1; }
+
+mkdir -p "$app"
+if [ -e "$app/Contents" ]; then
+    existing_id=''
+    if [ -f "$app/Contents/Info.plist" ]; then
+        existing_id=$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist" 2>/dev/null || true)
+    fi
+    if [ "$existing_id" != "$BUNDLE_ID" ]; then
+        echo "Unexpected app at $app (CFBundleIdentifier='${existing_id:-<missing>}', expected '$BUNDLE_ID')." >&2
+        exit 1
+    fi
+    mv "$app/Contents" "$stage/previous"
+fi
+mv "$stage/Contents" "$app/Contents"
+printf '%s\n' "$app"

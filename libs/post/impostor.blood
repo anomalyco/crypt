@@ -1,0 +1,258 @@
+/// The impostor guard: a message that looks like someone it isn't gets one calm line in the
+/// reader (`ReaderMessage.impostor`, which the client words). Two signs, each rare on purpose,
+/// since a false alarm on honest mail teaches people to ignore the line:
+/// - the sender's name is someone the person writes to, at an address they have never written
+///   to;
+/// - the sender's domain looks like one the person writes to, one of their own, or a
+///   well-known one, without being it ("paypa1.com", "rnicrosoft.com", "paypal-billing.com").
+/// Read as the reader answers, from what this store already keeps (`people`, the accounts'
+/// own addresses): nothing is kept, nothing leaves this device, and a sign changes nothing about
+/// the message: where it is filed, who it is from, what may be done with it. The service's
+/// third sign (mail nothing authenticated that asks for money or a password) needs what
+/// authenticated a message, which this store does not keep, so it is never said here.
+/// impostor_name.blood reads the names and impostor_like.blood the domains.
+namespace post
+
+/// The most people the person has written to that one page holds a sender against, the most
+/// recently written to first, and the most of one name.
+const IMP_KNOWN_MAX: u64 = 20000
+const IMP_NAMESAKES: u64 = 8
+
+/// Why a message looks like someone it isn't: the wire's `Impostor`.
+@derive(Clone)
+pub enum imp_Sign {
+    /// The sender's name is someone the person writes to; `usual` is the address they last
+    /// wrote to them at.
+    Name { usual: str }
+    /// The sender's registrable `domain` looks like `like` (a domain the person writes to, one
+    /// of their own, or a well-known one) without being it.
+    Lookalike { domain: str, like: str }
+}
+
+/// Someone the person has written to: their address, and their name as the guard reads one
+/// (`imp_shown`, then `imp_name_of`).
+struct imp_Known {
+    address: str
+    name: str
+}
+
+/// A sender one page was already asked about, by its address and its name as given, and the
+/// answer: a conversation names the same few senders again and again.
+struct imp_Seen {
+    address: str
+    sender: str
+    sign: Option<imp_Sign>
+}
+
+/// What the guard reads for one reader page: nothing until a message of it is from an
+/// address the person has never written to, then once. Nearly every conversation is with
+/// people they write to, and costs one indexed look per sender.
+pub struct imp_Page {
+    loaded: bool = false
+    /// The person's own addresses, lower case: every account's, and the ones they send from.
+    owners: Vec<str> = []
+    /// The people they have written to, the most recent first.
+    known: Vec<imp_Known> = []
+    /// What a sender's domain is held against, each once: the person's own domains, then the
+    /// ones they write to, then the well-known ones. The first `familiar` are the person's.
+    refs: Vec<imp_Shape> = []
+    familiar: u64 = 0
+    seen: Vec<imp_Seen> = []
+}
+
+/// How many bytes of `text` at `at` are a quotation mark, straight or curly, single or
+/// double: 0 when none starts there.
+fn imp_quote(text: str, at: u64) -> u64 {
+    let n: u64 = text.len()
+    if at >= n { return 0 }
+    let b: u8 = text.byte(at)
+    if b == '"' || b == '\'' { return 1 }
+    // U+2018, U+2019, U+201C and U+201D: E2 80 98, 99, 9C and 9D.
+    if b == 0xE2 && at + 2 < n && text.byte(at + 1) == 0x80 {
+        let last: u8 = text.byte(at + 2)
+        if last == 0x98 || last == 0x99 || last == 0x9C || last == 0x9D { return 3 }
+    }
+    0
+}
+
+/// `text` without the spaces and the quotation marks around it, however they are nested.
+fn imp_bare(text: str) -> str {
+    let from: u64 = 0
+    let to: u64 = text.len()
+    let changed: bool = true
+    while changed {
+        changed = false
+        while from < to && std.text.is_ascii_space(text.byte(from)) { from += 1 }
+        while to > from && std.text.is_ascii_space(text.byte(to - 1)) { to -= 1 }
+        let lead: u64 = imp_quote(text, from)
+        if lead > 0 && from + lead <= to {
+            from += lead
+            changed = true
+        }
+        if to > from && imp_quote(text, to - 1) == 1 {
+            to -= 1
+            changed = true
+        } else if to >= from + 3 && imp_quote(text, to - 3) == 3 {
+            to -= 3
+            changed = true
+        }
+    }
+    text[from..to].clone()
+}
+
+/// A sender's name as the service cleans one before the guard reads it: no quotation marks
+/// around it, and no address written into it ("Ana Ruiz <ana@ruiz.example>" given as a name
+/// is "Ana Ruiz"). The address in a name is not the sender's, and is just what an impostor
+/// writes there.
+pub fn imp_shown(sender: str) -> str {
+    let name: str = imp_bare(sender)
+    let n: u64 = name.len()
+    if n < 2 || name.byte(n - 1) != '>' { return name }
+    let open: u64 = n
+    let i: u64 = n - 1
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == ' ' && name.byte(i + 1) == '<' {
+            open = i
+            break
+        }
+    }
+    if open == n || !name[open..n].contains("@") { return name }
+    imp_bare(name[0..open])
+}
+
+/// Reads what a page is held against: the person's own addresses, the people they have
+/// written to (the most recent `IMP_KNOWN_MAX`) and the domains of both. `people` is one
+/// table for every account, so the addresses of every account are the person's own here.
+fn imp_load(mut db: sqlite.Db, mut page: imp_Page) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let owners: Vec<str> = []
+    let known: Vec<imp_Known> = []
+    let refs: Vec<imp_Shape> = []
+    let have: Map<str, bool> = Map.new()
+    {
+        let st = db.prepare("SELECT address FROM accounts WHERE address <> ''
+            UNION SELECT address FROM sender_addresses ORDER BY 1")?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            let address: str = lower(st.text(0)?.trim())
+            if address.len() == 0 || owners.contains(address) { continue }
+            let domain: str = imp_registrable(imp_domain_of(address))
+            if domain.len() > 0 && !have.contains(domain) {
+                have.insert(domain.clone(), true)
+                refs.push(imp_reference_shape(domain))
+            }
+            owners.push(address)
+        }
+    }
+    {
+        let st = db.prepare("SELECT address, name FROM people WHERE written > 0
+            ORDER BY last_written_ms DESC, address LIMIT ${IMP_KNOWN_MAX}")?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            let address: str = st.text(0)?
+            let domain: str = imp_registrable(imp_domain_of(address))
+            if domain.len() > 0 && !have.contains(domain) {
+                have.insert(domain.clone(), true)
+                refs.push(imp_reference_shape(domain))
+            }
+            known.push(imp_Known { address, name: imp_name_of(imp_shown(st.text(1)?)) })
+        }
+    }
+    let familiar: u64 = refs.len()
+    for brand in IMP_BRANDS {
+        if !have.contains(brand) { refs.push(imp_reference_shape(brand)) }
+    }
+    page.owners = move owners
+    page.known = move known
+    page.refs = move refs
+    page.familiar = familiar
+    page.loaded = true
+}
+
+/// The sign of a sender the person has not written to, or None: `sender` is the name as the
+/// message gave it, `addr` its address in lower case.
+fn imp_read(mut db: sqlite.Db, mut page: imp_Page, sender: str, addr: str) -> Option<imp_Sign> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if has_row(mut db, "SELECT 1 FROM people WHERE address = ?1 AND written > 0", [.Text(addr.clone())])? { return .None }
+    if !page.loaded { imp_load(mut db, mut page)? }
+    if page.owners.contains(addr) { return .None }
+    let domain: str = imp_domain_of(addr)
+    let reg: str = imp_registrable(domain)
+    // 1. A name the person writes to, at an address they have never written to. Another
+    // address at that person's own domain is theirs; at a mailbox provider's it is anyone's.
+    let name: str = imp_name_of(imp_shown(sender))
+    if imp_counts(name) {
+        let namesakes: u64 = 0
+        for k in page.known {
+            if k.name != name { continue }
+            if namesakes == IMP_NAMESAKES { break }
+            namesakes += 1
+            if k.address == addr || page.owners.contains(k.address) { continue }
+            let theirs: str = imp_registrable(imp_domain_of(k.address))
+            if theirs != reg || imp_free_mail(reg) { return .Some(.Name { usual: k.address.clone() }) }
+        }
+    }
+    // 2. A domain that looks like one they know: theirs, one they write to, or a brand's.
+    // A domain that is one of the person's looks like nothing.
+    for i in 0..page.familiar {
+        if page.refs[i].domain == reg { return .None }
+    }
+    let shape: imp_Shape = imp_sender_shape(domain, reg)
+    for r in page.refs {
+        if r.domain != reg && imp_alike(shape, r) {
+            return .Some(.Lookalike { domain: reg.clone(), like: r.domain.clone() })
+        }
+    }
+    .None
+}
+
+/// Why the message from `sender` at `address` looks like someone it isn't, or None (nearly
+/// always). `sender` is the name exactly as the message gave it. Never said of the person's
+/// own mail (`from_me`), of mail whose List-Unsubscribe the reader offers (`listed`), or of a
+/// name that says it came through a list ("Ana via Example"): a list is what it says.
+fn imp_check(mut db: sqlite.Db, mut page: imp_Page, sender: str, address: str, from_me: bool, listed: bool) -> Option<imp_Sign> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if from_me || listed || imp_via(sender) { return .None }
+    let addr: str = lower(address.trim())
+    if addr.len() == 0 || !addr.contains("@") { return .None }
+    for s in page.seen {
+        if s.address == addr && s.sender == sender { return s.sign.clone() }
+    }
+    let sign: Option<imp_Sign> = imp_read(mut db, mut page, sender, addr)?
+    page.seen.push(imp_Seen { address: addr, sender: sender.clone(), sign: sign.clone() })
+    sign
+}
+
+/// A sign as the wire writes it: `{"Name":{"usual":…}}` or `{"Lookalike":{"domain":…,"like":…}}`.
+fn imp_put(mut out: Out, sign: imp_Sign) {
+    out.obj()
+    match sign {
+        .Name { usual } => {
+            out.key("Name")
+            out.obj()
+            out.field_text("usual", usual)
+            out.end_obj()
+        },
+        .Lookalike { domain, like } => {
+            out.key("Lookalike")
+            out.obj()
+            out.field_text("domain", domain)
+            out.field_text("like", like)
+            out.end_obj()
+        },
+    }
+    out.end_obj()
+}
+
+/// `ReaderMessage.impostor` of one message of a reader page, as the next value of `out`: its
+/// sign, or null. `page` is the reader page's own, made once for all of its messages. A read
+/// that fails says nothing: the reader never fails for the guard.
+pub fn imp_write(mut db: sqlite.Db, mut page: imp_Page, sender: str, address: str, from_me: bool, listed: bool, mut out: Out) needs { sqlite.SqliteSys } {
+    let sign: Option<imp_Sign> = try {
+        imp_check(mut db, mut page, sender, address, from_me, listed)?
+    } catch {
+        sqlite.SqliteError { .. } => Option<imp_Sign>.None,
+    }
+    match sign {
+        .Some(why) => imp_put(mut out, why),
+        .None => out.null(),
+    }
+}

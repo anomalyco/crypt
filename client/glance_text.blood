@@ -1,0 +1,999 @@
+/// Reads a parcel, total, flight or hotel stay from one message's own words. The sender's
+/// text is data: nothing in it is followed, opened or run. The reader supplies at most
+/// GL_TEXT_MAX bytes of text and GL_SUBJECT_MAX of subject. Labels, short windows around
+/// them and the shape of each token decide what is sure enough to keep.
+namespace crypt
+
+/// Whether `at` is at a word's left edge.
+fn glt_left(s: str, at: u64) -> bool {
+    if at > s.len() { return false }
+    at == 0 || !gl_alnum(s.byte(at - 1))
+}
+
+/// Whether a phrase already found here stands clear. A final mark takes its token at once.
+fn glt_phrase_at(low: str, at: u64, phrase: str) -> bool {
+    let n = phrase.len()
+    if n == 0 { return false }
+    if gl_alnum(phrase.byte(n - 1)) { return gl_word_at(low, at, n) }
+    glt_left(low, at)
+}
+
+/// A space on the same line, including the gap between table cells.
+fn glt_gap(b: u8) -> bool { b == ' ' || b == '\t' }
+
+/// Whether the same `len` bytes are written at `a` and at `b`.
+fn glt_same(s: str, a: u64, b: u64, len: u64) -> bool {
+    let n = s.len()
+    if a > n || b > n || len > n - a || len > n - b { return false }
+    for k in 0..len {
+        if s.byte(a + k) != s.byte(b + k) { return false }
+    }
+    true
+}
+
+/// Whether the sender wrote a capital or a digit.
+fn glt_cap(b: u8) -> bool { gl_upper(b) || gl_digit(b) }
+
+/// Two short tokens as written, either together or with one space between them.
+fn glt_pair(a: str, b: str, gap: bool) -> str {
+    let out = std.text.with_capacity(a.len() + b.len() + 1)
+    out.push(a)
+    if gap { out.push(" ") }
+    out.push(b)
+    out
+}
+
+// ---- Parcels ----
+
+/// The words a parcel is spoken of with, and what a tracking number is written after.
+const GLT_GATE: [str; 8] = ["order", "package", "parcel", "shipment", "delivery", "item", "items", "purchase"]
+const GLT_ASKS: [str; 6] = ["tracking number", "tracking no", "tracking #", "tracking id", "tracking code", "tracking:"]
+/// A parcel's stage, the strongest reading first: a problem, a delivery (said outright, or as
+/// an arrival), today, on its way, not with the carrier yet.
+const GLT_PROBLEM: [str; 8] = [
+    "delivery exception", "delivery attempt", "attempted delivery", "couldn't deliver",
+    "could not deliver", "unable to deliver", "delivery failed", "returned to sender"
+]
+const GLT_DELIVERED: [str; 5] = [
+    "was delivered", "has been delivered", "have been delivered", "been delivered", "has delivered"
+]
+const GLT_ARRIVED: [str; 3] = ["was left", "has arrived", "have arrived"]
+const GLT_TODAY: [str; 4] = ["out for delivery", "arriving today", "arrives today", "will arrive today"]
+const GLT_SHIPPED: [str; 9] = [
+    "has shipped", "have shipped", "shipped:", "is on its way", "are on their way",
+    "on the way", "in transit", "has been dispatched", "has been shipped"
+]
+const GLT_PREPARING: [str; 3] = ["label created", "preparing your order", "preparing to ship"]
+/// What a mail server's notice that a message didn't arrive is written with.
+const GLT_BOUNCE: [str; 14] = [
+    "mailer-daemon", "postmaster", "undeliverable", "undelivered", "delivery status notification",
+    "smtp", "mailbox", "your message", "your email", "your e-mail", "your mail", "the message",
+    "this message", "email address"
+]
+
+/// Whether the head reads as a mail server's notice that a message didn't arrive: its
+/// "delivery failed" and "returned to sender" are no parcel's.
+fn glt_bounce(low: str, from: str) -> bool {
+    let sender = gl_low(from)
+    if sender.starts_with("mailer-daemon@") || sender.starts_with("postmaster@") { return true }
+    for phrase in GLT_BOUNCE {
+        if low.contains(phrase) { return true }
+    }
+    false
+}
+
+/// Whether a sentence ends at byte `i`: at a line break, a '!' or a '?', or at a '.' with
+/// white space or nothing after it ("Amazon.com" goes on). The text's end ends one too.
+fn glt_stop_at(low: str, i: u64) -> bool {
+    let n = low.len()
+    if i >= n { return true }
+    let b = low.byte(i)
+    if b == '\n' || b == '!' || b == '?' { return true }
+    b == '.' && (i + 1 >= n || gl_space(low.byte(i + 1)))
+}
+
+/// Whether the sentence around `low[at..end]` speaks of a parcel: one of the gate's words
+/// stands in it (`before`: in the part of it before `at`). The subject is a sentence of its
+/// own, since a line break parts it from the words.
+fn glt_parcel_sentence(low: str, at: u64, end: u64, before: bool) -> bool {
+    let n = low.len()
+    if at > end || end > n { return false }
+    let start = at
+    while start > 0 && !glt_stop_at(low, start - 1) { start -= 1 }
+    let stop = end
+    if before {
+        stop = at
+    } else {
+        while stop < n && !glt_stop_at(low, stop) { stop += 1 }
+    }
+    for word in GLT_GATE {
+        let from = start
+        while from < stop {
+            let hit = gl_find(low, word, from)
+            if hit >= stop || hit + word.len() > stop { break }
+            if gl_word_at(low, hit, word.len()) { return true }
+            from = hit + word.len()
+        }
+    }
+    false
+}
+
+/// Whether one of a stage's phrases stands in the head in a sentence that speaks of a
+/// parcel. At most eight places are looked at for each phrase.
+fn glt_stage_said(low: str, phrases: [str], before: bool) -> bool {
+    for phrase in phrases {
+        let from: u64 = 0
+        let tries: u64 = 0
+        while from < low.len() && tries < 8 {
+            let at = gl_find(low, phrase, from)
+            if at >= low.len() { break }
+            from = at + phrase.len()
+            tries += 1
+            if glt_parcel_sentence(low, at, from, before) { return true }
+        }
+    }
+    false
+}
+
+/// The strongest stage the lower-cased head gives a parcel. A stage's phrase counts only in
+/// a sentence that names the parcel ("Your order has shipped", never "Version 2 has
+/// shipped"), an arrival only after it ("Your package has arrived", never "Spring has
+/// arrived. Order now"), "Delivered:" only at the very start of the subject, and a problem
+/// never in a mail server's notice (`bounce`).
+fn glt_stage(low: str, bounce: bool) -> GlanceStage {
+    if !bounce && glt_stage_said(low, GLT_PROBLEM, false) { return GlanceStage.Problem }
+    if low.starts_with("delivered:") && glt_parcel_sentence(low, 0, 10, false) { return GlanceStage.Delivered }
+    if glt_stage_said(low, GLT_DELIVERED, false) || glt_stage_said(low, GLT_ARRIVED, true) {
+        return GlanceStage.Delivered
+    }
+    if glt_stage_said(low, GLT_TODAY, false) { return GlanceStage.OutForDelivery }
+    if glt_stage_said(low, GLT_SHIPPED, false) { return GlanceStage.Shipped }
+    if glt_stage_said(low, GLT_PREPARING, false) { return GlanceStage.Preparing }
+    GlanceStage.Unknown
+}
+
+/// A tracking token starting in the window: eight to 34 capitals and digits, six digits
+/// or more, standing alone. Read to the token's end even when the window ends in the middle
+/// of it. The number a label leads straight to ("Tracking #1Z…", "Tracking number:P…", with
+/// only spaces, ':' and '#' between) is the label's own: it need only stand clear on its right.
+fn glt_tracking_token(s: str, from: u64, to: u64) -> str {
+    if from > to || to > s.len() { return "" }
+    let i = from
+    let direct = true
+    while i < to {
+        let b = s.byte(i)
+        if !glt_cap(b) {
+            if !glt_gap(b) && b != ':' && b != '#' { direct = false }
+            i += 1
+            continue
+        }
+        let start = i
+        let digits: u64 = 0
+        while i < s.len() && glt_cap(s.byte(i)) {
+            if gl_digit(s.byte(i)) { digits += 1 }
+            i += 1
+        }
+        if i >= start + 8 && i <= start + 34 && digits >= 6 {
+            if direct && gl_ends(s, i) { return s[start..i].clone() }
+            if gl_stands(s, start, i) { return s[start..i].clone() }
+        }
+        direct = false
+    }
+    ""
+}
+
+/// A UPS number anywhere: "1Z" followed by sixteen digits or capitals.
+fn glt_ups_number(s: str) -> str {
+    let from: u64 = 0
+    while from < s.len() {
+        let at = gl_find(s, "1Z", from)
+        let end = at + 18
+        if end > s.len() { break }
+        from = at + 2
+        let i = from
+        while i < end && glt_cap(s.byte(i)) { i += 1 }
+        if i == end && gl_stands(s, at, end) { return s[at..end].clone() }
+    }
+    ""
+}
+
+/// The first number a tracking phrase leads to, or a UPS number when none does.
+fn glt_tracking_number(s: str) -> str {
+    let low = gl_low(s)
+    for ask in GLT_ASKS {
+        let from: u64 = 0
+        while from < s.len() {
+            let at = gl_find(low, ask, from)
+            if at >= s.len() { break }
+            from = at + ask.len()
+            if !glt_phrase_at(low, at, ask) { continue }
+            let number = glt_tracking_token(s, from, gl_bound(s, from + 40))
+            if number != "" { return number }
+        }
+    }
+    glt_ups_number(s)
+}
+
+/// A parcel read from the words: its stage from the subject and the start of the text, its
+/// tracking number from either, its carrier when this app knows it. A stage counts only
+/// where a sentence says it of a parcel; a number can stand on its own.
+pub fn glt_package(subject: str, from: str, text: str) -> Option<GlancePackage> {
+    let head = gl_head(subject, text)
+    let low = gl_low(head)
+    let stage = glt_stage(low, glt_bounce(low, from))
+    let number = glt_tracking_number(subject)
+    if number == "" { number = glt_tracking_number(text) }
+    if stage == GlanceStage.Unknown && number == "" { return .None }
+    let carrier = gl_carrier(from, head, number, "")
+    .Some(GlancePackage { stage, carrier, number, arrives: .None })
+}
+
+// ---- Dates ----
+
+const GLT_MONTHS: [str; 12] = [
+    "january", "february", "march", "april", "may", "june",
+    "july", "august", "september", "october", "november", "december"
+]
+const GLT_MONTHS_SHORT: [str; 12] = [
+    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"
+]
+
+/// A month as a word, in full or as its first three letters. Returns its number and the
+/// position after it, or zero and the original position.
+fn glt_month_at(low: str, at: u64) -> (i64, u64) {
+    for m in 0..12u64 {
+        let size = GLT_MONTHS[m].len()
+        if gl_at(low, at, GLT_MONTHS[m]) && gl_word_at(low, at, size) { return ((m + 1).to_i64(), at + size) }
+        if gl_at(low, at, GLT_MONTHS_SHORT[m]) && gl_word_at(low, at, 3) { return ((m + 1).to_i64(), at + 3) }
+    }
+    (0, at)
+}
+
+/// A day as one or two digits, never the start of a longer number.
+fn glt_small_number(s: str, at: u64) -> (i64, u64) {
+    if at >= s.len() || !gl_digit(s.byte(at)) { return (0, at) }
+    let end = at + 1
+    if end < s.len() && gl_digit(s.byte(end)) {
+        end += 1
+        if end < s.len() && gl_digit(s.byte(end)) { return (0, at) }
+        let day = gl_digits(s, at, 2) ?? 0
+        return (day, end)
+    }
+    let day = gl_digits(s, at, 1) ?? 0
+    (day, end)
+}
+
+/// Four digits for a year beside a month's name, or zero when there is no year.
+fn glt_year_of(s: str, at: u64) -> i64 {
+    let year = gl_digits(s, at, 4) ?? 0
+    if year < 1000 || (at + 4 < s.len() && gl_digit(s.byte(at + 4))) { return 0 }
+    year
+}
+
+/// A real date, keeping the position after it in case a flight time follows.
+fn glt_date_end(year: i64, month: i64, day: i64, end: u64) -> Option<(GlanceWall, u64)> {
+    let .Some(wall) = gl_civil(year, month, day) else { return .None }
+    .Some((wall, end))
+}
+
+/// A date written year first, with dashes.
+fn glt_iso_date(s: str, at: u64) -> Option<(GlanceWall, u64)> {
+    if at + 10 > s.len() || s.byte(at + 4) != '-' || s.byte(at + 7) != '-' { return .None }
+    let .Some(year) = gl_digits(s, at, 4) else { return .None }
+    let .Some(month) = gl_digits(s, at + 5, 2) else { return .None }
+    let .Some(day) = gl_digits(s, at + 8, 2) else { return .None }
+    glt_date_end(year, month, day, at + 10)
+}
+
+/// A month followed by the day, an optional ordinal ending and an optional comma and year.
+fn glt_month_date(low: str, at: u64, date_ms: i64) -> Option<(GlanceWall, u64)> {
+    let (month, after) = glt_month_at(low, at)
+    if month == 0 { return .None }
+    let start = gl_skip_spaces(low, after)
+    if start == after { return .None }
+    let (day, end) = glt_small_number(low, start)
+    if day == 0 || day > 31 { return .None }
+    let next = end
+    for suffix in ["st", "nd", "rd", "th"] {
+        if gl_at(low, end, suffix) && (end + 2 >= low.len() || !gl_alnum(low.byte(end + 2))) {
+            next = end + 2
+            break
+        }
+    }
+    let year_at = gl_skip_spaces(low, next)
+    if year_at < low.len() && low.byte(year_at) == ',' { year_at = gl_skip_spaces(low, year_at + 1) }
+    let year = glt_year_of(low, year_at)
+    if year != 0 { return glt_date_end(year, month, day, year_at + 4) }
+    glt_date_end(gl_year_for(month, day, date_ms), month, day, next)
+}
+
+/// A day followed by the month and a written year.
+fn glt_day_month_date(low: str, at: u64) -> Option<(GlanceWall, u64)> {
+    let (day, end) = glt_small_number(low, at)
+    if day == 0 || day > 31 { return .None }
+    let start = gl_skip_spaces(low, end)
+    if start == end { return .None }
+    let (month, after) = glt_month_at(low, start)
+    if month == 0 { return .None }
+    let year_at = gl_skip_spaces(low, after)
+    if year_at == after { return .None }
+    let year = glt_year_of(low, year_at)
+    if year == 0 { return .None }
+    glt_date_end(year, month, day, year_at + 4)
+}
+
+/// The first date in the window. The ISO form takes ten bytes; a date with a month's
+/// name need only start here. All three forms start with an ASCII byte.
+fn glt_date_in(low: str, from: u64, to: u64, date_ms: i64) -> Option<(GlanceWall, u64)> {
+    if from > to || to > low.len() { return .None }
+    for i in from..to {
+        let b = low.byte(i)
+        if gl_digit(b) {
+            // A date begins a number: never in the middle of a longer one.
+            if i > 0 && gl_digit(low.byte(i - 1)) { continue }
+            if i + 10 <= to {
+                let iso = glt_iso_date(low, i)
+                if iso is .Some(found) { return .Some((found.0, found.1)) }
+            }
+            let numeric = glt_day_month_date(low, i)
+            if numeric is .Some(found) { return .Some((found.0, found.1)) }
+        } else if gl_lower(b) && glt_left(low, i) {
+            let named = glt_month_date(low, i, date_ms)
+            if named is .Some(found) { return .Some((found.0, found.1)) }
+        }
+    }
+    .None
+}
+
+const GLT_FILLERS: [str; 23] = [
+    "date", "day", "on", "by", "is", "before", "monday", "tuesday", "wednesday", "thursday", "friday",
+    "saturday", "sunday", "mon", "tue", "tues", "wed", "thu", "thur", "thurs", "fri", "sat", "sun"
+]
+
+/// Whether the word `low[at..end]` may stand between a label and its date.
+fn glt_filler(low: str, at: u64, end: u64) -> bool {
+    if end <= at { return false }
+    let size = end - at
+    for word in GLT_FILLERS {
+        if size == word.len() && gl_at(low, at, word) { return true }
+    }
+    false
+}
+
+/// The date a label leads straight to ("Due date: December 5, 2026", "Check-in: Fri, Dec 11"):
+/// between the two only white space, marks and the few small words a label is written with
+/// ("date", "on", "by", a weekday). Any other word or number first, and the date belongs to
+/// something else ("check out our offers before December 24", "due to the holidays, Dec 25").
+fn glt_label_date(low: str, from: u64, to: u64, date_ms: i64) -> Option<(GlanceWall, u64)> {
+    let n = low.len()
+    if from > to || to > n { return .None }
+    let i = from
+    while i < to {
+        let b = low.byte(i)
+        if gl_space(b) || b == ':' || b == ',' || b == '.' || b == '-' || b == '(' || b == ')' || b == '*' || b == '|' {
+            i += 1
+            continue
+        }
+        // A no-break space or a middle dot (C2 A0, C2 B7), an en or an em dash.
+        if b == 194 && i + 1 < n && (low.byte(i + 1) == 160 || low.byte(i + 1) == 183) {
+            i += 2
+            continue
+        }
+        if gl_at(low, i, "–") || gl_at(low, i, "—") {
+            i += 3
+            continue
+        }
+        if gl_digit(b) {
+            let iso = glt_iso_date(low, i)
+            if iso is .Some(found) { return .Some((found.0, found.1)) }
+            let numeric = glt_day_month_date(low, i)
+            if numeric is .Some(found) { return .Some((found.0, found.1)) }
+            return .None
+        }
+        if !gl_lower(b) { return .None }
+        let named = glt_month_date(low, i, date_ms)
+        if named is .Some(found) { return .Some((found.0, found.1)) }
+        let end = i
+        while end < n && gl_lower(low.byte(end)) { end += 1 }
+        if !glt_filler(low, i, end) { return .None }
+        i = end
+    }
+    .None
+}
+
+/// The date the word "due" leads straight to, beginning within 40 bytes after it.
+fn glt_due_date(low: str, date_ms: i64) -> Option<GlanceWall> {
+    let from: u64 = 0
+    while from < low.len() {
+        let at = gl_find(low, "due", from)
+        if at >= low.len() { break }
+        from = at + 3
+        if !gl_word_at(low, at, 3) { continue }
+        let date = glt_label_date(low, from, gl_bound(low, from + 40), date_ms)
+        if date is .Some(found) { return .Some(found.0) }
+    }
+    .None
+}
+
+// ---- Totals ----
+
+const GLT_GRAND: [str; 1] = ["grand total"]
+const GLT_TOTALS: [str; 13] = [
+    "order total", "total charged", "total paid", "amount paid", "amount charged", "you paid", "total due",
+    "amount due", "balance due", "new balance", "payment of", "refund of", "refunded"
+]
+const GLT_BARE: [str; 1] = ["total"]
+const GLT_OTHER_TOTALS: [str; 20] = [
+    "savings", "saved", "saving", "discount", "discounts", "tax", "taxes", "vat", "gst", "points",
+    "rewards", "before", "excluding", "excl", "without", "weight", "quantity", "qty", "value", "worth"
+]
+const GLT_CODES: [str; 8] = ["usd", "eur", "gbp", "cad", "aud", "jpy", "chf", "inr"]
+
+/// What the subject or the local part of the sender's address says the mail is.
+fn glt_total_kind(title: str, from: str) -> Option<GlanceTotalKind> {
+    if gl_has_word(title, "refund") || gl_has_word(title, "refunded") { return .Some(GlanceTotalKind.Refund) }
+    let at = gl_find(from, "@", 0)
+    let name = from[0..at].clone()
+    let local = gl_low(name)
+    for word in ["invoice", "bill", "statement", "payment due", "amount due", "balance due"] {
+        if gl_has_word(title, word) { return .Some(GlanceTotalKind.Invoice) }
+    }
+    if local == "billing" || local == "invoice" || local == "invoices" { return .Some(GlanceTotalKind.Invoice) }
+    for word in ["receipt", "order", "purchase", "payment received", "payment confirmation", "you paid", "paid"] {
+        if gl_has_word(title, word) { return .Some(GlanceTotalKind.Receipt) }
+    }
+    if local == "receipts" || local == "receipt" || local == "orders" || local == "payments" {
+        return .Some(GlanceTotalKind.Receipt)
+    }
+    .None
+}
+
+/// The end of one number, and whether it is worth reading. Count every whole digit but
+/// accumulate at most eight. An out-of-range number's tail is never another amount.
+fn glt_number_at(s: str, at: u64) -> (u64, bool) {
+    let n = s.len()
+    if at >= n || !gl_digit(s.byte(at)) || !glt_left(s, at) { return (at, false) }
+    let end = at
+    let count: u64 = 0
+    let whole: i64 = 0
+    while end < n {
+        let b = s.byte(end)
+        if !gl_digit(b) { break }
+        if count < 8 {
+            let d: u8 = b - '0'
+            whole = whole * 10 + d.to_u64().to_i64()
+        }
+        count += 1
+        end += 1
+    }
+    let fraction: i64 = 0
+    while end < n {
+        let sep = s.byte(end)
+        // A tab parts two cells of a table: it never joins the groups of one number.
+        if sep != ',' && sep != '.' && sep != ' ' { break }
+        let start = end + 1
+        let next = start
+        while next < n && next < start + 4 && gl_digit(s.byte(next)) { next += 1 }
+        if next == start + 3 {
+            if count <= 5 {
+                let group = gl_digits(s, start, 3) ?? 0
+                whole = whole * 1000 + group
+            }
+            count += 3
+            end = next
+            continue
+        }
+        if next == start + 2 && (sep == ',' || sep == '.') {
+            fraction = gl_digits(s, start, 2) ?? 0
+            end = next
+        }
+        break
+    }
+    if end < n && gl_alnum(s.byte(end)) { return (end, false) }
+    if end + 1 < n && (s.byte(end) == '.' || s.byte(end) == ',') && gl_digit(s.byte(end + 1)) {
+        return (end, false)
+    }
+    let positive = whole > 0 || fraction > 0
+    let fits = whole < 10000000 || (whole == 10000000 && fraction == 0)
+    (end, count <= 8 && positive && fits)
+}
+
+/// The length of a currency sign, longest first, or zero.
+fn glt_sign(low: str, at: u64) -> u64 {
+    let n = low.len()
+    if at >= n { return 0 }
+    if at + 2 < n && low.byte(at + 2) == '$' && (gl_at(low, at, "us") || gl_at(low, at, "ca")) { return 3 }
+    if at + 1 < n && low.byte(at + 1) == '$' && (low.byte(at) == 'a' || low.byte(at) == 'c') { return 2 }
+    if low.byte(at) == '$' { return 1 }
+    for sign in ["€", "£", "¥", "₹"] {
+        if gl_at(low, at, sign) { return sign.len() }
+    }
+    0
+}
+
+/// Whether a known three-letter currency code is written here.
+fn glt_code(low: str, at: u64) -> bool {
+    for code in GLT_CODES {
+        if gl_at(low, at, code) { return true }
+    }
+    false
+}
+
+/// The next position to read, and an amount when the token has a currency and is in range.
+/// Keep the spelling of both parts, closing the gap after a sign and spacing a code once.
+fn glt_money_at(s: str, low: str, at: u64) -> (u64, str) {
+    let n = s.len()
+    if !glt_left(s, at) { return (at + 1, "") }
+    let sign = glt_sign(low, at)
+    if sign > 0 {
+        let start = gl_skip_spaces(s, at + sign)
+        let (end, worth) = glt_number_at(s, start)
+        if end == start { return (at + sign, "") }
+        if !worth { return (end, "") }
+        let mark = s[at..at + sign].clone()
+        let number = s[start..end].clone()
+        return (end, glt_pair(mark, number, false))
+    }
+    if at + 3 < n && glt_gap(s.byte(at + 3)) && glt_code(low, at) {
+        let start = at + 4
+        let (end, worth) = glt_number_at(s, start)
+        if end == start { return (at + 3, "") }
+        if !worth { return (end, "") }
+        let code = s[at..at + 3].clone()
+        let number = s[start..end].clone()
+        return (end, glt_pair(code, number, true))
+    }
+    let (end, worth) = glt_number_at(s, at)
+    if end == at { return (at + 1, "") }
+    if worth && end < n && glt_gap(s.byte(end)) {
+        let start = end + 1
+        if glt_code(low, start) && gl_word_at(low, start, 3) {
+            let number = s[at..end].clone()
+            let code = s[start..start + 3].clone()
+            return (start + 3, glt_pair(number, code, true))
+        }
+    }
+    (end, "")
+}
+
+/// The first amount starting in the window. Quantities and numbers too large to count
+/// still take up their whole token.
+fn glt_money_in(s: str, low: str, from: u64, to: u64) -> str {
+    let i = from
+    while i < to {
+        let (next, amount) = glt_money_at(s, low, i)
+        if amount != "" { return amount }
+        i = next
+    }
+    ""
+}
+
+/// The first amount on the next line, passing over empty lines.
+fn glt_money_next(s: str, low: str, line_end: u64) -> str {
+    let start = line_end + 1
+    while start < s.len() && s.byte(start) == '\n' { start += 1 }
+    if start >= s.len() { return "" }
+    glt_money_in(s, low, start, gl_find(low, "\n", start))
+}
+
+/// Whether a bare "total" names a subtotal, tax, savings or another lesser figure.
+fn glt_other_total(low: str, at: u64) -> bool {
+    if at >= 3 && gl_at(low, at - 3, "sub") { return true }
+    if at >= 4 && gl_at(low, at - 4, "sub-") { return true }
+    let i = at + 5
+    while i < low.len() && (glt_gap(low.byte(i)) || low.byte(i) == ':') { i += 1 }
+    for word in GLT_OTHER_TOTALS {
+        if gl_at(low, i, word) && gl_word_at(low, i, word.len()) { return true }
+    }
+    false
+}
+
+/// The last phrase of this strength with money after it: within 50 bytes on its line,
+/// then on the next nonempty line. Repeated labels on a line share that second search.
+fn glt_group_amount(s: str, low: str, phrases: [str]) -> str {
+    let best: str = ""
+    let last: u64 = 0
+    for phrase in phrases {
+        let from: u64 = 0
+        let line_end: u64 = 0
+        let read_next = false
+        let following: str = ""
+        while from < s.len() {
+            let at = gl_find(low, phrase, from)
+            if at >= s.len() { break }
+            from = at + phrase.len()
+            if at < last || !gl_word_at(low, at, phrase.len()) { continue }
+            if phrase == "total" && glt_other_total(low, at) { continue }
+            if from > line_end {
+                line_end = gl_find(low, "\n", from)
+                read_next = false
+            }
+            let to = gl_bound(s, std.num.min<u64>(from + 50, line_end))
+            let amount = glt_money_in(s, low, from, to)
+            if amount == "" {
+                if !read_next {
+                    following = glt_money_next(s, low, line_end)
+                    read_next = true
+                }
+                amount = following.clone()
+            }
+            if amount != "" {
+                last = at
+                best = amount
+            }
+        }
+    }
+    best
+}
+
+/// An amount after the strongest group of phrases that has one.
+fn glt_total_amount(s: str, low: str) -> str {
+    let grand = glt_group_amount(s, low, GLT_GRAND)
+    if grand != "" { return grand }
+    let named = glt_group_amount(s, low, GLT_TOTALS)
+    if named != "" { return named }
+    glt_group_amount(s, low, GLT_BARE)
+}
+
+/// The reference after "order" or "invoice": three to 24 letters, digits or dashes. An
+/// order needs at least three digits, an invoice at least one.
+fn glt_reference_after(s: str, low: str, at: u64, order: bool) -> str {
+    let start = gl_skip_spaces(s, at)
+    if start < s.len() && s.byte(start) == '#' {
+        start = gl_skip_spaces(s, start + 1)
+    } else {
+        for word in ["number", "no."] {
+            if gl_at(low, start, word) && glt_phrase_at(low, start, word) {
+                start = gl_skip_spaces(s, start + word.len())
+                break
+            }
+        }
+        if start < s.len() && s.byte(start) == ':' { start = gl_skip_spaces(s, start + 1) }
+    }
+    let digits: u64 = 0
+    let end = start
+    while end < s.len() && end < start + 25 {
+        let b = s.byte(end)
+        if !gl_alnum(b) && b != '-' { break }
+        if gl_digit(b) { digits += 1 }
+        end += 1
+    }
+    if end < start + 3 || end > start + 24 || digits == 0 || (order && digits < 3) { return "" }
+    s[start..end].clone()
+}
+
+/// The first order or invoice number in these words.
+fn glt_reference_in(s: str, low: str) -> str {
+    for at in 0..low.len() {
+        let order = gl_at(low, at, "order")
+        if !order && !gl_at(low, at, "invoice") { continue }
+        let size: u64 = if order { 5 } else { 7 }
+        if !gl_word_at(low, at, size) { continue }
+        let number = glt_reference_after(s, low, at + size, order)
+        if number != "" { return number }
+    }
+    ""
+}
+
+/// A receipt, refund or invoice must name an amount in the message's words. Its reference
+/// and an invoice's due date are read in the subject first.
+pub fn glt_total(subject: str, from: str, text: str, date_ms: i64) -> Option<GlanceTotal> {
+    let title = gl_low(subject)
+    let .Some(kind) = glt_total_kind(title, from) else { return .None }
+    let low = gl_low(text)
+    let amount = glt_total_amount(text, low)
+    if amount == "" { return .None }
+    let due: Option<GlanceWall> = .None
+    if kind == GlanceTotalKind.Invoice {
+        due = glt_due_date(title, date_ms)
+        if due is .None { due = glt_due_date(low, date_ms) }
+    }
+    let reference = glt_reference_in(subject, title)
+    if reference == "" {
+        let head = gl_head(subject, text)
+        reference = glt_reference_in(head, gl_low(head))
+    }
+    .Some(GlanceTotal { kind, amount, due, reference })
+}
+
+// ---- Booking references ----
+
+const GLT_CONFIRM: [str; 13] = [
+    "confirmation number", "confirmation code", "confirmation no", "confirmation #", "confirmation:",
+    "booking reference", "booking ref", "booking number", "booking code", "reservation number",
+    "reservation code", "record locator", "pnr"
+]
+
+/// The reference after a label on this line. A hotel's token may have internal dashes.
+/// Without a digit the only reading is a six-letter locator.
+fn glt_confirmation_at(s: str, low: str, at: u64, hotel: bool) -> str {
+    let n = s.len()
+    let start = at
+    if start < n && glt_gap(s.byte(start)) && gl_at(low, start + 1, "is") && gl_word_at(low, start + 1, 2) {
+        start += 3
+    }
+    while start < n && start < at + 8 {
+        let b = s.byte(start)
+        if !glt_gap(b) && b != ':' && b != '#' && b != '.' { break }
+        start += 1
+    }
+    if start >= n || !glt_cap(s.byte(start)) { return "" }
+    let least: u64 = if hotel { 4 } else { 5 }
+    let most: u64 = if hotel { 20 } else { 12 }
+    let end = start
+    let digit = false
+    let dash = false
+    while end < n && end <= start + most {
+        let b = s.byte(end)
+        if gl_digit(b) { digit = true }
+        else if hotel && b == '-' { dash = true }
+        else if !gl_upper(b) { break }
+        end += 1
+    }
+    if end < start + least || end > start + most { return "" }
+    if !digit && (dash || end != start + 6) { return "" }
+    // The label leads straight to it, so only its right side has to stand clear.
+    if end <= start || !glt_cap(s.byte(end - 1)) || !glt_left(s, start) || !gl_ends(s, end) { return "" }
+    s[start..end].clone()
+}
+
+/// The first label in the message's own text that has a reference.
+fn glt_confirmation(s: str, low: str, hotel: bool) -> str {
+    for at in 0..low.len() {
+        let b = low.byte(at)
+        if b != 'c' && b != 'b' && b != 'r' && b != 'p' { continue }
+        if !glt_left(low, at) { continue }
+        for phrase in GLT_CONFIRM {
+            if !gl_at(low, at, phrase) { continue }
+            let found = glt_confirmation_at(s, low, at + phrase.len(), hotel)
+            if found != "" { return found }
+        }
+    }
+    ""
+}
+
+// ---- Flights ----
+
+const GLT_WORD_CODES: [str; 22] = [
+    "AT", "TO", "ON", "IN", "IS", "OF", "BY", "NO", "OR", "AS", "IT",
+    "IF", "AN", "BE", "DO", "GO", "ME", "MY", "SO", "UP", "US", "WE"
+]
+const GLT_NOT_AIRPORTS: [str; 46] = [
+    "USD", "EUR", "GBP", "CAD", "AUD", "JPY", "CHF", "INR", "NZD", "SEK", "NOK", "DKK", "MXN",
+    "UTC", "GMT", "EST", "EDT", "CST", "CDT", "MST", "MDT", "PST", "PDT", "CET", "BST", "IST",
+    "VAT", "GST", "TAX", "PDF", "FAQ", "USA", "ETA", "ETD", "PNR", "TBA", "TBD", "TSA", "VIP",
+    "THE", "AND", "FOR", "YOU", "NOT", "ALL", "NEW"
+]
+
+/// The end of a run of spaces and tabs before the flight number, never beyond the limit.
+fn glt_gap_end(s: str, at: u64, limit: u64) -> u64 {
+    let i = at
+    while i < limit && i < s.len() && glt_gap(s.byte(i)) { i += 1 }
+    i
+}
+
+/// The designator and digits after "flight", with one space between, and the position
+/// after the token as written. An English word needs the digits right up against it.
+fn glt_flight_number(s: str, low: str, at: u64) -> (str, u64) {
+    let n = s.len()
+    let limit = at + 12
+    let i = glt_gap_end(s, at, limit)
+    for word in ["number", "no.", "no"] {
+        if gl_at(low, i, word) && glt_phrase_at(low, i, word) {
+            i = glt_gap_end(s, i + word.len(), limit)
+            break
+        }
+    }
+    if i < n && s.byte(i) == '#' { i = glt_gap_end(s, i + 1, limit) }
+    if i < n && s.byte(i) == ':' { i = glt_gap_end(s, i + 1, limit) }
+    if i > limit || i + 2 > n { return ("", at) }
+    let first = s.byte(i)
+    let second = s.byte(i + 1)
+    if !glt_cap(first) || !glt_cap(second) || (gl_digit(first) && gl_digit(second)) { return ("", at) }
+    let start = i + 2
+    if start < n && glt_gap(s.byte(start)) {
+        for word in GLT_WORD_CODES {
+            if gl_at(s, i, word) { return ("", at) }
+        }
+        start += 1
+    }
+    let end = start
+    while end < n && end < start + 4 && gl_digit(s.byte(end)) { end += 1 }
+    if end == start || (end < n && gl_alnum(s.byte(end))) { return ("", at) }
+    let code = s[i..i + 2].clone()
+    let digits = s[start..end].clone()
+    (glt_pair(code, digits, true), end)
+}
+
+/// Three capitals standing as a word, excluding currencies, time zones and common labels.
+fn glt_airport(s: str, at: u64, to: u64) -> bool {
+    if to > s.len() || at + 3 > to || !gl_word_at(s, at, 3) { return false }
+    if !gl_upper(s.byte(at)) || !gl_upper(s.byte(at + 1)) || !gl_upper(s.byte(at + 2)) { return false }
+    for word in GLT_NOT_AIRPORTS {
+        if gl_at(s, at, word) { return false }
+    }
+    true
+}
+
+/// The first pair of different airport codes joined by a route mark or each in parentheses.
+fn glt_route(s: str, from: u64, to: u64) -> (str, str) {
+    if from > to || to > s.len() { return ("", "") }
+    for i in from..to {
+        if !glt_airport(s, i, to) { continue }
+        for mark in [" to ", " → ", " - ", " – ", " — ", "-", "–", "→"] {
+            if !gl_at(s, i + 3, mark) { continue }
+            let j = i + 3 + mark.len()
+            if glt_airport(s, j, to) && !glt_same(s, i, j, 3) {
+                return (s[i..i + 3].clone(), s[j..j + 3].clone())
+            }
+        }
+        if i <= from || s.byte(i - 1) != '(' || i + 3 >= to || s.byte(i + 3) != ')' { continue }
+        let first = i + 4
+        let stop = std.num.min<u64>(to, i + 204)
+        for pos in first..stop {
+            if s.byte(pos) != '(' { continue }
+            let j = pos + 1
+            if j + 3 >= to || s.byte(j + 3) != ')' { continue }
+            if glt_airport(s, j, to) && !glt_same(s, i, j, 3) {
+                return (s[i..i + 3].clone(), s[j..j + 3].clone())
+            }
+        }
+    }
+    ("", "")
+}
+
+/// Adds a local H:MM or HH:MM to a departure day only when it reads as a real clock time.
+fn glt_with_time(low: str, at: u64, to: u64, day: GlanceWall) -> GlanceWall {
+    if to > low.len() { return day }
+    let i = at
+    while i < to && i < at + 12 {
+        let b = low.byte(i)
+        if glt_gap(b) || b == ',' || b == '-' || b == '@' {
+            i += 1
+        } else if gl_at(low, i, "at") || gl_at(low, i, "·") {
+            i += 2
+        } else {
+            break
+        }
+    }
+    if i > at + 12 || i + 4 > to || !gl_digit(low.byte(i)) { return day }
+    let size: u64 = if gl_digit(low.byte(i + 1)) { 2 } else { 1 }
+    let colon = i + size
+    let end = colon + 3
+    if end > to || low.byte(colon) != ':' { return day }
+    let .Some(hour) = gl_digits(low, i, size) else { return day }
+    let .Some(minute) = gl_digits(low, colon + 1, 2) else { return day }
+    if minute > 59 { return day }
+    let suffix = end
+    if suffix < to && glt_gap(low.byte(suffix)) { suffix += 1 }
+    let pm = gl_at(low, suffix, "pm")
+    let h = hour
+    if pm || gl_at(low, suffix, "am") {
+        if suffix + 2 > to || hour < 1 || hour > 12 { return day }
+        if suffix + 2 < low.len() && gl_alnum(low.byte(suffix + 2)) { return day }
+        h = hour % 12
+        if pm { h += 12 }
+    } else {
+        if hour > 23 || (end < low.len() && (gl_alnum(low.byte(end)) || low.byte(end) == ':')) { return day }
+    }
+    GlanceWall { ms: day.ms + h * 3600000 + minute * 60000, date_only: false }
+}
+
+/// Whether the word `low[at..end]` is one a departure's day is written after.
+fn glt_departs_word(low: str, at: u64, end: u64) -> bool {
+    if end <= at { return false }
+    let size = end - at
+    for word in ["depart", "departs", "departure", "departing", "departed", "leaves"] {
+        if size == word.len() && gl_at(low, at, word) { return true }
+    }
+    false
+}
+
+/// The first departure word after the flight number that has a date close behind it: within
+/// 60 bytes, and before any word of the arrival, whose day is not the departure's.
+fn glt_departure(low: str, from: u64, to: u64, date_ms: i64) -> Option<GlanceWall> {
+    if from > to || to > low.len() { return .None }
+    for i in from..to {
+        let b = low.byte(i)
+        if (b != 'd' && b != 'l') || !glt_left(low, i) { continue }
+        let after = i
+        while after < to && gl_lower(low.byte(after)) { after += 1 }
+        if !glt_departs_word(low, i, after) { continue }
+        let stop = gl_bound(low, std.num.min<u64>(to, after + 60))
+        let arrival = gl_find(low, "arriv", after)
+        if arrival < stop { stop = arrival }
+        let date = glt_date_in(low, after, stop, date_ms)
+        if date is .Some(found) {
+            if found.1 > to { continue }
+            return .Some(glt_with_time(low, found.1, to, found.0))
+        }
+    }
+    .None
+}
+
+/// A flight in one source, with at most 64 flight words examined across both sources.
+/// A number alone is no flight; a departure day or a confirmation must bear it out.
+fn glt_flight_in(s: str, low: str, date_ms: i64, confirmation: str, mut seen: u64) -> Option<GlanceFlight> {
+    let cursor: u64 = 0
+    while cursor < s.len() && seen < 64 {
+        let at = gl_find(low, "flight", cursor)
+        if at >= s.len() { break }
+        cursor = at + 6
+        if !gl_word_at(low, at, 6) { continue }
+        seen += 1
+        let (number, end) = glt_flight_number(s, low, cursor)
+        if number == "" { continue }
+        let stop = gl_bound(s, end + 400)
+        let departs = glt_departure(low, end, stop, date_ms)
+        if confirmation == "" && (departs is .None) { continue }
+        let before: u64 = if at >= 200 { at - 200 } else { 0 }
+        let (from, to) = glt_route(s, gl_bound(s, before), stop)
+        return .Some(GlanceFlight {
+            number, from, to, departs, confirmation: confirmation.clone(), airline: "", arrives: .None
+        })
+    }
+    .None
+}
+
+/// A flight number in the body first, then the subject. Only the body supplies a locator.
+pub fn glt_flight(subject: str, text: str, date_ms: i64) -> Option<GlanceFlight> {
+    let low = gl_low(text)
+    let title = gl_low(subject)
+    if !low.contains("flight") && !title.contains("flight") { return .None }
+    let confirmation = glt_confirmation(text, low, false)
+    let seen: u64 = 0
+    let flight = glt_flight_in(text, low, date_ms, confirmation, mut seen)
+    if flight is .Some(found) { return .Some(found.clone()) }
+    glt_flight_in(subject, title, date_ms, confirmation, mut seen)
+}
+
+// ---- Hotel stays ----
+
+const GLT_IN: [str; 3] = ["check-in", "check in", "checkin"]
+const GLT_OUT: [str; 3] = ["check-out", "check out", "checkout"]
+
+/// The first of up to sixteen check-in or check-out labels, each a whole word, that leads
+/// straight to a date (`glt_label_date`): "Check out our offers before December 24" is no stay.
+fn glt_stay_date(low: str, labels: [str], date_ms: i64, mut seen: u64) -> Option<(GlanceWall, u64)> {
+    let cursor: u64 = 0
+    while cursor < low.len() && seen < 16 {
+        let at = gl_find(low, "check", cursor)
+        if at >= low.len() { break }
+        cursor = at + 5
+        if !glt_left(low, at) { continue }
+        for label in labels {
+            if !gl_at(low, at, label) || !gl_word_at(low, at, label.len()) { continue }
+            seen += 1
+            let after = at + label.len()
+            let date = glt_label_date(low, after, gl_bound(low, after + 60), date_ms)
+            if date is .Some(found) { return .Some((found.0, found.1)) }
+            break
+        }
+    }
+    .None
+}
+
+/// A stay needs two written dates, in order and no more than 90 days apart. The same day
+/// may be written twice, but a single date following both labels is not two dates.
+pub fn glt_stay(subject: str, text: str, date_ms: i64) -> Option<GlanceBooking> {
+    let low = gl_low(text)
+    let title = gl_low(subject)
+    let in_seen: u64 = 0
+    let out_seen: u64 = 0
+    let checkin = glt_stay_date(low, GLT_IN, date_ms, mut in_seen)
+    let checkout = glt_stay_date(low, GLT_OUT, date_ms, mut out_seen)
+    let in_body = !(checkin is .None)
+    let out_body = !(checkout is .None)
+    if !in_body { checkin = glt_stay_date(title, GLT_IN, date_ms, mut in_seen) }
+    if !out_body { checkout = glt_stay_date(title, GLT_OUT, date_ms, mut out_seen) }
+    let .Some(first) = checkin else { return .None }
+    let .Some(last) = checkout else { return .None }
+    let (start, start_end) = first
+    let (finish, finish_end) = last
+    if in_body == out_body && start_end == finish_end { return .None }
+    if finish.ms < start.ms || finish.ms > start.ms + 7776000000 { return .None }
+    let confirmation = glt_confirmation(text, low, true)
+    .Some(GlanceBooking {
+        kind: GlanceBookingKind.Hotel, starts: .Some(start), ends: .Some(finish), confirmation, name: "", place: ""
+    })
+}

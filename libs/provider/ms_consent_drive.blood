@@ -1,0 +1,326 @@
+/// One Microsoft sign-in from the address the browser opens to a single access token. The
+/// public client proves the code with S256. The code and verifier go to the fixed token
+/// endpoint once, on a verified TLS connection of their own, with no retry or redirect.
+namespace provider
+
+@derive(Copy, Eq)
+enum MsdStage {
+    Waiting
+    Answered
+    Refused
+    Cancelled
+    Expired
+}
+
+/// One pending sign-in, made only by `ms_begin`. Linear: it ends in `exchange` or `close`,
+/// either of which overwrites the state, verifier and any code it held.
+pub linear struct MsAttempt {
+    priv client: str
+    priv tenant: str = "common"
+    priv send: bool = false
+    priv offline: bool = false
+    priv port: u16
+    priv hint: str
+    priv state: Vec<u8>
+    priv verifier: Vec<u8>
+    priv code: Vec<u8> = []
+    priv expires_ns: u64
+    priv stage: MsdStage = .Waiting
+}
+
+fn msd_begin_inner(client_id: str, tenant: str, port: u16, hint: str, send: bool, offline: bool) -> MsAttempt needs { std.sys.Random, std.sys.Clock } fails { ProviderError } {
+    if port < 1024 { fail .Provider(ProviderFailure.local(.InvalidRequest, "invalidRedirect")) }
+    if !ms_client_id_ok(client_id) { fail .Provider(ProviderFailure.local(.InvalidRequest, "msClientInvalid")) }
+    let seg: str = if tenant == "" { "common" } else { tenant.clone() }
+    if !ms_tenant_ok(seg) { fail .Provider(ProviderFailure.local(.InvalidRequest, "msClientInvalid")) }
+    let state: Vec<u8> = consentd_secret()?
+    let verifier: Vec<u8> = try {
+        consentd_secret()?
+    } catch {
+        e => {
+            consent_wipe(mut state)
+            fail e
+        },
+    }
+    MsAttempt {
+        client: client_id.clone(),
+        tenant: seg,
+        send,
+        offline,
+        port,
+        hint: if consentd_hint_ok(hint) { hint.clone() } else { "" },
+        state,
+        verifier,
+        expires_ns: wire_deadline(std.sys.Clock.now(), MS_WAIT_MS),
+    }
+}
+
+/// Begin a sign-in for a canonical public client ID. The caller has bound its IPv4 loopback
+/// listener to the chosen port. Draw a fresh state and verifier and start the five-minute wait.
+pub fn ms_begin(client_id: str, port: u16, hint: str) -> MsAttempt needs { std.sys.Random, std.sys.Clock } fails { ProviderError } {
+    msd_begin_inner(client_id, "common", port, hint, false, false)?
+}
+
+/// Begin an offline-capable sign-in (`offline_access`) for `client_id` and `tenant`
+/// (defaults to `"common"` when empty).
+pub fn ms_begin_offline(client_id: str, tenant: str, port: u16, hint: str) -> MsAttempt needs { std.sys.Random, std.sys.Clock } fails { ProviderError } {
+    msd_begin_inner(client_id, tenant, port, hint, false, true)?
+}
+
+/// Begin a sign-in for `client_id` and `tenant` (defaults to `"common"` when empty) with optional
+/// `SMTP.Send` and `offline_access` scopes.
+pub fn ms_begin_scoped(client_id: str, tenant: str, port: u16, hint: str, send: bool, offline: bool) -> MsAttempt needs { std.sys.Random, std.sys.Clock } fails { ProviderError } {
+    msd_begin_inner(client_id, tenant, port, hint, send, offline)?
+}
+
+/// The attempt's redirect, as Microsoft is told it.
+pub fn MsAttempt.redirect(a: MsAttempt) -> str {
+    ms_redirect(a.port)
+}
+
+/// The address for the person's browser, or `.None` once the attempt no longer waits. It holds
+/// the state: hand it to the browser and nowhere else.
+pub fn MsAttempt.url(a: MsAttempt) -> Option<str> {
+    if !(a.stage is .Waiting) { return .None }
+    let url: str = "https://${MS_TOKEN_HOST}/${a.tenant}/oauth2/v2.0/authorize"
+    let scope: str = ms_scopes(a.send, a.offline)
+    url_query(mut url, "client_id", a.client)
+    url_query(mut url, "response_type", "code")
+    url_query(mut url, "redirect_uri", ms_redirect(a.port))
+    url_query(mut url, "response_mode", "query")
+    url_query(mut url, "scope", scope)
+    url_query(mut url, "state", std.text.from_utf8_lossy(a.state))
+    url_query(mut url, "code_challenge", consent_challenge(a.verifier))
+    url_query(mut url, "code_challenge_method", "S256")
+    url_query(mut url, "prompt", "select_account")
+    if a.hint != "" { url_query(mut url, "login_hint", a.hint) }
+    .Some(url)
+}
+
+priv fn msd_end(mut a: MsAttempt, stage: MsdStage) {
+    consent_wipe(mut a.state)
+    consent_wipe(mut a.verifier)
+    consent_wipe(mut a.code)
+    a.stage = stage
+}
+
+fn msd_tick(mut a: MsAttempt) needs { std.sys.Clock } {
+    let live: bool = a.stage is .Waiting | .Answered
+    if live && std.sys.Clock.now() >= a.expires_ns { msd_end(mut a, .Expired) }
+}
+
+fn msd_over(a: MsAttempt) -> Option<ConsentOver> {
+    match a.stage {
+        .Waiting => .None,
+        .Answered => .Some(ConsentOver.Answered),
+        .Refused => .Some(ConsentOver.Refused),
+        .Cancelled => .Some(ConsentOver.Cancelled),
+        .Expired => .Some(ConsentOver.Expired),
+    }
+}
+
+/// How the attempt ended, or `.None` while it still waits for its answer.
+pub fn MsAttempt.over(mut a: MsAttempt) -> Option<ConsentOver> needs { std.sys.Clock } {
+    msd_tick(mut a)
+    msd_over(a)
+}
+
+/// How long the listener may wait for the next callback, or 0 once the attempt no longer waits.
+pub fn MsAttempt.wait_ms(mut a: MsAttempt, cap_ms: u64) -> u64 needs { std.sys.Clock } {
+    msd_tick(mut a)
+    if !(a.stage is .Waiting) { return 0 }
+    wire_wait_ms(std.sys.Clock.now(), a.expires_ns, cap_ms)
+}
+
+/// Stop a waiting or answered attempt, overwriting even a code it already received.
+pub fn MsAttempt.cancel(mut a: MsAttempt) {
+    if a.stage is .Waiting | .Answered { msd_end(mut a, .Cancelled) }
+}
+
+fn msd_settle(mut a: MsAttempt, move read: Result<MsQuery, ConsentIgnored>) -> MsAnswer needs { std.sys.Clock } {
+    let q: MsQuery = match move read {
+        .Ok(found) => found,
+        .Err(why) => return .Ignored(why),
+    }
+    if msd_over(a) is .Some(why) {
+        q.wipe()
+        return .Over(why)
+    }
+    if a.state.len() != CONSENT_SECRET_LEN || q.state.len() != a.state.len() || !tls.ct_eq(q.state, a.state) {
+        q.wipe()
+        return .Ignored(ConsentIgnored.WrongState)
+    }
+    if q.error != "" {
+        let why: MsRefusal = ms_refusal(q.error, q.aadsts)
+        q.wipe()
+        msd_end(mut a, .Refused)
+        return .Refused(why)
+    }
+    if q.code.len() == 0 {
+        q.wipe()
+        return .Ignored(ConsentIgnored.NoAnswer)
+    }
+    // Take the code once. Nothing, even a second copy of this callback, can match again.
+    a.code = std.mem.replace(mut q.code, [])
+    q.wipe()
+    consent_wipe(mut a.state)
+    a.stage = .Answered
+    a.expires_ns = wire_deadline(std.sys.Clock.now(), MS_REDEEM_MS)
+    .Granted
+}
+
+/// Show the attempt a whole callback head. Only its own state can settle it, with a code or a
+/// refusal. An ignored request leaves it waiting; nothing of the request is returned.
+pub fn MsAttempt.receive(mut a: MsAttempt, head: [u8]) -> MsAnswer needs { std.sys.Clock } {
+    msd_tick(mut a)
+    let read: Result<MsQuery, ConsentIgnored> = try {
+        .Ok(ms_callback_request(head, a.port)?)
+    } catch {
+        why => .Err(why),
+    }
+    msd_settle(mut a, move read)
+}
+
+/// End the attempt and overwrite all it held. Every attempt not exchanged ends here.
+pub fn MsAttempt.close(move a: MsAttempt) {
+    let MsAttempt { state, verifier, code, .. } = move a
+    consent_wipe(mut state)
+    consent_wipe(mut verifier)
+    consent_wipe(mut code)
+}
+
+priv fn msd_unanswered(stage: MsdStage) -> ProviderError {
+    match stage {
+        .Waiting | .Answered => .Provider(ProviderFailure.local(.InvalidRequest, "consentPending")),
+        .Refused => .Provider(ProviderFailure.local(.Permission, "consentDenied")),
+        .Cancelled => .Provider(ProviderFailure.local(.Refused, "consentCancelled")),
+        .Expired => .Provider(ProviderFailure.local(.Unavailable, "consentExpired")),
+    }
+}
+
+fn msd_trade(token_path: str, form: [u8], limits: WireLimits) -> ConsentdReply needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let wire: WireLimits = limits
+    if wire.total_ms > MS_TOKEN_MS { wire.total_ms = MS_TOKEN_MS }
+    let by: u64 = wire_deadline(std.sys.Clock.now(), wire.total_ms)
+    let url: http.Url = http.Url { scheme: http.Scheme.Https, host: MS_TOKEN_HOST, port: 443, target: token_path.clone() }
+    let head: str = try {
+        http.format_request_head(http.Method.Post, url, "application/json", "Content-Type: application/x-www-form-urlencoded\r\n", form.len(), false)?
+    } catch {
+        http.BadUrl { .. } => fail .Protocol,
+    }
+    wire.connect_ms = wire_wait_ms(std.sys.Clock.now(), by, wire.connect_ms)
+    if wire.connect_ms == 0 { fail wire_error(WireFault.Timeout) }
+    let conn: u64 = try {
+        wire_open(MailServer { host: MS_TOKEN_HOST, port: 443 }, wire)?
+    } catch {
+        f => fail wire_error(f),
+    }
+    defer { MailWire.close(conn) }
+    let out: Vec<u8> = Vec.with_capacity(head.len() + form.len())
+    out.push_bytes(head)
+    out.push_bytes(form)
+    let sent: Result<(), WireFault> = try { .Ok(wire_send(conn, out, wire, by)?) } catch { f => .Err(f) }
+    consent_wipe(mut out)
+    if sent is .Err(f) { fail wire_error(f) }
+
+    let reader: http.Reader = http.Reader.new(MS_ANSWER_MAX, false)
+    reader.plain.reserve(CONSENTD_REPLY_MAX)
+    reader.body.reserve(MS_ANSWER_MAX)
+    let read: Result<http.Reply, ProviderError> = try { .Ok(consentd_read(conn, mut reader, wire, by)?) } catch { e => .Err(e) }
+    reader.plain.zeroize()
+    reader.body.zeroize()
+    let reply: http.Reply = match move read {
+        .Ok(whole) => whole,
+        .Err(e) => fail e,
+    }
+    let http.Reply { status, headers, body, .. } = move reply
+    if status >= 300 && status < 400 {
+        consent_wipe(mut body)
+        fail .Provider(ProviderFailure.reply("OAuth token", "redirect"))
+    }
+    if status >= 200 && status < 300 && (status != 200 || !consentd_json(headers)) {
+        consent_wipe(mut body)
+        fail .Provider(ProviderFailure.reply("OAuth token", if status != 200 { "status" } else { "content type" }))
+    }
+    ConsentdReply { status, body }
+}
+
+fn msd_post(token_path: str, mut form: Vec<u8>, limits: WireLimits) -> ConsentdReply needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let traded: Result<ConsentdReply, ProviderError> = try { .Ok(msd_trade(token_path, form, limits)?) } catch { e => .Err(e) }
+    consent_wipe(mut form)
+    match move traded {
+        .Ok(reply) => reply,
+        .Err(e) => fail e,
+    }
+}
+
+fn msd_tokens(move reply: ConsentdReply, send: bool, offline: bool, renewing: bool) -> MsTokens fails { ProviderError } {
+    let ConsentdReply { status, body } = move reply
+    let read: Result<MsTokens, ProviderError> = try {
+        .Ok(ms_tokens_for(status, body, send, offline, renewing)?)
+    } catch { e => .Err(e) }
+    consent_wipe(mut body)
+    match move read {
+        .Ok(tokens) => tokens,
+        .Err(e) => fail e,
+    }
+}
+
+fn msd_grant(move tokens: MsTokens) -> MsGrant needs { std.sys.Clock } {
+    let MsTokens { access: token, refresh: renewal, lifetime_s, can_send } = move tokens
+    MsGrant { token, renewal, expires_ns: consentd_expiry(lifetime_s), can_send }
+}
+
+/// Trade the attempt's code for tokens. The attempt is consumed even on failure.
+/// An unanswered or expired attempt fails before dialing. A failed exchange is never retried.
+pub fn MsAttempt.exchange(move a: MsAttempt, limits: WireLimits) -> MsGrant needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    msd_tick(mut a)
+    let MsAttempt { client, tenant, send, offline, port, state, verifier, code, stage, .. } = move a
+    consent_wipe(mut state)
+    let ready: bool = stage is .Answered && code.len() > 0 && verifier.len() > 0
+    if !ready {
+        consent_wipe(mut verifier)
+        consent_wipe(mut code)
+        fail msd_unanswered(stage)
+    }
+    let redirect: str = ms_redirect(port)
+    let scope: str = ms_scopes(send, offline)
+    let token_path: str = "/${tenant}/oauth2/v2.0/token"
+    // Allow three bytes per value byte so even a fully escaped code never forces growth.
+    let form: Vec<u8> = Vec.with_capacity(160 + 3 * (client.len() + code.len() + redirect.len() + verifier.len() + scope.len()))
+    consentd_field(mut form, "grant_type", "authorization_code")
+    consentd_field(mut form, "client_id", client)
+    consentd_field(mut form, "code", code)
+    consentd_field(mut form, "redirect_uri", redirect)
+    consentd_field(mut form, "code_verifier", verifier)
+    consentd_field(mut form, "scope", scope)
+    consent_wipe(mut verifier)
+    consent_wipe(mut code)
+    let reply: ConsentdReply = msd_post(token_path, mut form, limits)?
+    let tokens: MsTokens = msd_tokens(move reply, send, offline, false)?
+    msd_grant(move tokens)
+}
+
+/// Trade a Microsoft refresh token for a fresh access token (and optional rotated refresh token)
+/// with optional `SMTP.Send` scope.
+pub fn ms_refresh_scoped(client_id: str, tenant: str, refresh: str, send: bool, limits: WireLimits) -> MsGrant needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if !ms_client_id_ok(client_id) { fail .Provider(ProviderFailure.local(.InvalidRequest, "msClientInvalid")) }
+    let seg: str = if tenant == "" { "common" } else { tenant.clone() }
+    if !ms_tenant_ok(seg) { fail .Provider(ProviderFailure.local(.InvalidRequest, "msClientInvalid")) }
+    if refresh.len() == 0 || refresh.len() > 8192 || !consent_visible(refresh) { fail .Authorization }
+    let scope: str = ms_scopes(send, true)
+    let token_path: str = "/${seg}/oauth2/v2.0/token"
+    let form: Vec<u8> = Vec.with_capacity(160 + 3 * (client_id.len() + refresh.len() + scope.len()))
+    consentd_field(mut form, "grant_type", "refresh_token")
+    consentd_field(mut form, "client_id", client_id)
+    consentd_field(mut form, "refresh_token", refresh)
+    consentd_field(mut form, "scope", scope)
+    let reply: ConsentdReply = msd_post(token_path, mut form, limits)?
+    let tokens: MsTokens = msd_tokens(move reply, send, true, true)?
+    msd_grant(move tokens)
+}
+
+/// Trade a Microsoft refresh token for a fresh IMAP access token (and optional rotated refresh token).
+pub fn ms_refresh(client_id: str, tenant: str, refresh: str, limits: WireLimits) -> MsGrant needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    ms_refresh_scoped(client_id, tenant, refresh, false, limits)?
+}

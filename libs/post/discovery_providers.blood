@@ -1,0 +1,335 @@
+/// The provider catalog read: who gives out an address, how its mail is added and its servers,
+/// from the generated rows of `discovery_catalog.blood` (the service's `inbox_api::providers`).
+/// Nothing is looked up or fetched: a provider's own address domain names it (`dc_by_domain`),
+/// and an MX host a caller already holds names one by its longest claimed suffix (`dc_by_mx`).
+namespace post
+
+/// How a provider's mail is added.
+@derive(Copy, Eq)
+pub enum dc_Kind {
+    /// Google's sign-in (Gmail, Google Workspace).
+    Google
+    /// Microsoft's sign-in (Outlook.com, Microsoft 365).
+    Microsoft
+    /// IMAP and SMTP with a password.
+    Imap
+    /// Only through the provider's own bridge app on the computer (Proton Mail Bridge).
+    Bridge
+    /// No IMAP at all.
+    Unsupported
+}
+
+/// Which secret its IMAP and SMTP take.
+@derive(Copy, Eq)
+pub enum dc_Password {
+    Account
+    AppPassword
+    AppPasswordIf2fa
+    OauthOnly
+}
+
+/// What its servers take as the user name.
+@derive(Copy, Eq)
+pub enum dc_Username {
+    Address
+    LocalPart
+    /// One the provider issues per account (an account ID, a line's user name): the person types it.
+    Other
+}
+
+/// Whether its servers can be answered as they are.
+@derive(Copy, Eq)
+pub enum dc_Trust {
+    /// They accepted a connection when the catalog was checked, from a high or medium source.
+    Checked
+    /// Not reached, from a low source, or a pattern: to be looked up live first, these the fallback.
+    Unchecked
+}
+
+/// How a server's connection is secured: TLS from the first byte, or STARTTLS.
+@derive(Copy, Eq)
+pub enum dc_Security {
+    Implicit
+    Starttls
+}
+
+/// A server's host name.
+pub enum dc_Host {
+    Fixed { name: str }
+    /// `before`, the address's domain, `after` (`mail.<domain>` is before "mail.", after "").
+    OnDomain { before: str, after: str }
+    /// The account's own, from its control panel: never filled in, guessed or shown.
+    PerAccount
+}
+
+pub struct dc_Server {
+    host: dc_Host
+    port: u16
+    security: dc_Security
+}
+
+/// Whether IMAP works as the account comes.
+pub enum dc_EnableImap {
+    NotNeeded
+    /// Off until the person turns it on in the provider's settings, at `page` where one is known.
+    Needed { page: Option<str> }
+}
+
+/// One provider as the catalog has it. Its address domains and the MX suffixes that name it are
+/// the rows of `dc_DOMAINS` and `dc_MX` that carry its id.
+pub struct dc_Provider {
+    id: str
+    name: str
+    kind: dc_Kind
+    imap: Option<dc_Server>
+    smtp: Option<dc_Server>
+    username: dc_Username
+    password: dc_Password
+    /// The page where an app password is made.
+    app_password_url: Option<str>
+    enable_imap: dc_EnableImap
+    /// The one thing a person must know that the rest doesn't say. Plain text, one line.
+    note: Option<str>
+    /// "#RRGGBB".
+    brand_color: Option<str>
+    trust: dc_Trust
+}
+
+/// What an MX host names.
+pub enum dc_MxPick {
+    Provider { provider: dc_Provider }
+    /// Its servers only, under no name: several records claim the suffix and agree on them.
+    Servers { provider: dc_Provider }
+}
+
+/// A row's field as a value there may be none of: "" is none.
+priv fn dc_some(text: str) -> Option<str> {
+    if text.len() == 0 { .None } else { .Some(text.clone()) }
+}
+
+/// A row's host: `*` is the account's own, a name with `<domain>` a pattern, any other fixed.
+priv fn dc_row_host(text: str) -> dc_Host {
+    if text == "*" { return .PerAccount }
+    let at: u64 = text.find("<domain>") ?? text.len()
+    if at < text.len() {
+        return .OnDomain { before: text[0..at].clone(), after: text[at + 8..text.len()].clone() }
+    }
+    .Fixed(text.clone())
+}
+
+/// A row's server, `host:port:security`; None when the field is not one.
+priv fn dc_row_server(text: str) -> Option<dc_Server> {
+    let parts: Vec<str> = text.split(":")
+    if parts.len() != 3 || parts[0].len() == 0 { return .None }
+    let port: u64 = std.num.parse_u64(parts[1]) ?? 0
+    if port == 0 || port > 65535 { return .None }
+    let security: dc_Security = match parts[2] {
+        "implicit" => .Implicit
+        "starttls" => .Starttls
+        _ => return .None
+    }
+    .Some(dc_Server { host: dc_row_host(parts[0]), port: port.to_u16(), security })
+}
+
+/// The provider a row of `dc_PROVIDERS` describes; None for a row that is not whole.
+priv fn dc_row_provider(row: str) -> Option<dc_Provider> {
+    let f: Vec<str> = row.split("\t")
+    if f.len() != 12 || f[0].len() == 0 || f[1].len() == 0 { return .None }
+    let kind: dc_Kind = match f[2] {
+        "google" => .Google
+        "microsoft" => .Microsoft
+        "imap" => .Imap
+        "bridge" => .Bridge
+        "unsupported" => .Unsupported
+        _ => return .None
+    }
+    let imap: Option<dc_Server> = if f[3].len() > 0 { .Some(dc_row_server(f[3])?) } else { .None }
+    let smtp: Option<dc_Server> = if f[4].len() > 0 { .Some(dc_row_server(f[4])?) } else { .None }
+    let username: dc_Username = match f[5] {
+        "address" => .Address
+        "local-part" => .LocalPart
+        "other" => .Other
+        _ => return .None
+    }
+    let password: dc_Password = match f[6] {
+        "account" => .Account
+        "app-password" => .AppPassword
+        "app-password-if-2fa" => .AppPasswordIf2fa
+        "oauth-only" => .OauthOnly
+        _ => return .None
+    }
+    let enable_imap: dc_EnableImap = if f[8].len() == 0 {
+        .NotNeeded
+    } else if f[8] == "required" {
+        .Needed(.None)
+    } else {
+        .Needed(.Some(f[8].clone()))
+    }
+    let trust: dc_Trust = match f[11] {
+        "checked" => .Checked
+        "unchecked" => .Unchecked
+        _ => return .None
+    }
+    .Some(dc_Provider {
+        id: f[0].clone(),
+        name: f[1].clone(),
+        kind,
+        imap,
+        smtp,
+        username,
+        password,
+        app_password_url: dc_some(f[7]),
+        enable_imap,
+        note: dc_some(f[9]),
+        brand_color: dc_some(f[10]),
+        trust
+    })
+}
+
+/// Where the last byte `b` of `text` is; None when it has none.
+pub fn dc_last(text: str, b: u8) -> Option<u64> {
+    let at: u64 = text.len()
+    while at > 0 {
+        at -= 1
+        if text.byte(at) == b { return .Some(at) }
+    }
+    .None
+}
+
+/// How a row's first field orders against `key`, byte by byte.
+priv fn dc_row_order(row: str, key: str) -> std.Ordering {
+    let end: u64 = row.find("\t") ?? row.len()
+    std.text.cmp(row[0..end], key)
+}
+
+/// A row's field `n`, counted from 0; "" when it has none.
+priv fn dc_row_field(row: str, n: u64) -> str {
+    let f: Vec<str> = row.split("\t")
+    if n < f.len() { f[n].clone() } else { "" }
+}
+
+/// The provider with this id. The rows are in byte order of their id, so it is found by halving.
+pub fn dc_by_id(id: str) -> Option<dc_Provider> {
+    let lo: u64 = 0
+    let hi: u64 = dc_PROVIDERS.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let order: std.Ordering = dc_row_order(dc_PROVIDERS[mid], id)
+        if order is .Equal { return dc_row_provider(dc_PROVIDERS[mid]) }
+        if order is .Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// The provider that gives out addresses at this domain: its own domains only, matched whole,
+/// never a part of one. Any case, with white space around it or dots after it.
+pub fn dc_by_domain(domain: str) -> Option<dc_Provider> {
+    let d: str = lower(dc_undotted(dc_trim(domain)))
+    let lo: u64 = 0
+    let hi: u64 = dc_DOMAINS.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let order: std.Ordering = dc_row_order(dc_DOMAINS[mid], d)
+        if order is .Equal { return dc_by_id(dc_row_field(dc_DOMAINS[mid], 1)) }
+        if order is .Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// The provider of an address's own domain, as it is typed: what follows its last "@".
+pub fn dc_of_address(address: str) -> Option<dc_Provider> {
+    let a: str = dc_trim(address)
+    let at: u64 = dc_last(a, '@')?
+    dc_by_domain(a[at + 1..a.len()])
+}
+
+/// Which row of `dc_MX` is for exactly this suffix.
+priv fn dc_mx_row(suffix: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = dc_MX.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let order: std.Ordering = dc_row_order(dc_MX[mid], suffix)
+        if order is .Equal { return .Some(mid) }
+        if order is .Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// What an MX host names: its longest suffix in `dc_MX`, the host itself first, then without
+/// its first label, and so on. None when no record claims it, or several do and disagree.
+pub fn dc_by_mx(host: str) -> Option<dc_MxPick> {
+    let h: str = lower(dc_undotted(dc_trim(host)))
+    let at: u64 = 0
+    while at < h.len() {
+        if dc_mx_row(h[at..h.len()]) is .Some(row) {
+            let pick: str = dc_row_field(dc_MX[row], 1)
+            if pick == "provider" { return .Some(.Provider(dc_by_id(dc_row_field(dc_MX[row], 2))?)) }
+            if pick == "servers" { return .Some(.Servers(dc_by_id(dc_row_field(dc_MX[row], 2))?)) }
+            return .None
+        }
+        let dot: u64 = h.find_from(".", at) ?? h.len()
+        at = dot + 1
+    }
+    .None
+}
+
+/// A host name: 253 bytes at most, two labels or more of lower-case letters, digits and hyphens,
+/// none empty, over 63 bytes, or with a hyphen at either end.
+priv fn dc_host_fits(host: str) -> bool {
+    if host.len() == 0 || host.len() > 253 { return false }
+    let labels: Vec<str> = host.split(".")
+    if labels.len() < 2 { return false }
+    for label in labels {
+        let n: u64 = label.len()
+        if n == 0 || n > 63 || label.byte(0) == '-' || label.byte(n - 1) == '-' { return false }
+        for i in 0..n {
+            let b: u8 = label.byte(i)
+            if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false }
+        }
+    }
+    true
+}
+
+/// Whether a host's last label reads as a number, as the service's URL parser reads one: all
+/// digits, or `0x` and hexadecimal digits. Such a name is an IP address or nothing.
+priv fn dc_ends_in_number(host: str) -> bool {
+    let from: u64 = if dc_last(host, '.') is .Some(dot) { dot + 1 } else { 0 }
+    let hex: bool = host.len() >= from + 2 && host.byte(from) == '0' && host.byte(from + 1) == 'x'
+    let at: u64 = if hex { from + 2 } else { from }
+    if at == host.len() { return hex }
+    for i in at..host.len() {
+        let b: u8 = host.byte(i)
+        if !((b >= '0' && b <= '9') || (hex && b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// A record's host for an address at `domain` (lower case, no dot after it): a fixed name as it
+/// is; a pattern filled in with the domain when that makes a host name; None for the account's
+/// own, which is never filled in, guessed or shown. A pattern is filled only with a plain ASCII
+/// domain: an internationalised one would have to be put in its ASCII form first (the service's
+/// URL parser does that), which nothing here can do.
+pub fn dc_host_on(host: dc_Host, domain: str) -> Option<str> {
+    match host {
+        .Fixed(name) => .Some(name.clone())
+        .OnDomain { before, after } => {
+            let name: str = "${before}${domain}${after}"
+            if !dc_host_fits(name) || dc_ends_in_number(name) { return .None }
+            .Some(name)
+        }
+        .PerAccount => .None
+    }
+}

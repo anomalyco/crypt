@@ -1,0 +1,307 @@
+/// A long conversation, read from its end as the Rust app reads one (mail/mod.rs
+/// `accept_reader`, `answer_tail`, `answer_earlier`). The service gives a conversation's first
+/// page oldest first, two hundred messages of it. One that page holds whole is read as it
+/// always was. One longer than it is read from the other end instead: its newest messages
+/// (`ReaderTail`, fifty of them), so it opens on its latest mail, and the ones before them a
+/// page at a time (`ReaderEarlier`, two hundred) when they are asked for: by the line over
+/// the first message (reader_history_view.blood), by the command menu, by a message opened
+/// from a search, a link or a reminder (find.blood `find_reach`), or by a find in the
+/// conversation the service answered with messages not here yet.
+///
+/// No message is left out silently: while there are messages before the first one here,
+/// `Reader.earlier` is their cursor and the line says how many they are. A page joins above
+/// what is read in the order the service gave it (the order the messages were sent, ties as
+/// the service breaks them); the messages already here keep their place, their fold, their
+/// documents and their quoted history's state, and the new ones come folded. No page marks
+/// anything read: only the end's own read does, as a conversation's one page does (wire.blood
+/// `wire_reader`).
+///
+/// The requests are the reader's and find's own: the end is `ReqKind.Reader` (written as
+/// `ReaderTail` once `Reader.tail` is set, wire.blood `wire_command`), a page before is
+/// `FindAsk.Step` with its `before` (find.blood), a formatted text is `FindAsk.Body`. Each
+/// keeps `Reader.epoch`, so an answer for a conversation since left is dropped.
+namespace crypt
+
+/// Whether the line over the first message is drawn: a long conversation with messages
+/// before the first one here.
+pub fn rh_shows(s: Shell) -> bool {
+    s.reader.open && s.reader.tail && s.reader.earlier != ""
+}
+
+/// Whether a press would ask for the page before now: there is one, and none is on its way.
+pub fn rh_offers(s: Shell) -> bool {
+    rh_shows(s) && s.reader.asked == ""
+}
+
+/// How many of the conversation's messages are not here, as the service last counted it; 0
+/// when its count is no more than what is here.
+pub fn rh_hidden(s: Shell) -> u64 {
+    let n = s.reader.messages.len()
+    if s.reader.total > n { s.reader.total - n } else { 0 }
+}
+
+/// wire.blood `wire_reader`, before it reads a page: true when the page is not to be read.
+/// That is a first page the conversation goes on after (it names a `next`): the conversation
+/// is long from then on, and its end is asked for. Unread mail in the page is remembered for
+/// that read. The end's own page names no `next`, and neither does the one page that holds
+/// a conversation whole: both are read.
+pub fn rh_begins(mut s: Shell, key: Key, page: std.json.Value) -> bool {
+    if word(page, "next") == "" { return false }
+    s.reader.tail = true
+    let data = field(page, "messages")
+    for i in 0..length(data) {
+        if wire_flag(field(wire_at(data, i), "header"), "unread") {
+            s.reader.had_unread = true
+            break
+        }
+    }
+    request(mut s, .Reader { key: key.clone() })
+    true
+}
+
+/// wire.blood `wire_reader`, with the page's messages made and before they take the reader's
+/// place. In a long conversation the page is its end. Read again, the messages here before
+/// the end's first stay above it as they are (their text, their fold, their documents), and
+/// so does their cursor; the first time, or when more came than the end holds and nothing
+/// here joins it, the end stands alone and the cursor is the one it came with. True once per
+/// opening when the first page held unread mail, so opening it counts as reading it.
+pub fn rh_landed(mut s: Shell, mut messages: Vec<Message>, page: std.json.Value) -> bool {
+    if !s.reader.tail { return false }
+    let unread = s.reader.had_unread
+    s.reader.had_unread = false
+    let at: u64 = 0
+    let joins = false
+    if messages.len() > 0 {
+        for i in 0..s.reader.messages.len() {
+            if s.reader.messages[i].id == messages[0].id {
+                at = i
+                joins = true
+                break
+            }
+        }
+    }
+    // Nothing here stays: what `prepare` was to hold still went with it.
+    if !joins { s.reader.shift = 0 }
+    if at == 0 {
+        s.reader.earlier = word(page, "earlier")
+        return unread
+    }
+    let end: Vec<Message> = []
+    std.mem.swap(mut end, mut messages)
+    std.mem.swap(mut messages, mut s.reader.messages)
+    messages.truncate(at)
+    while end.len() > 0 {
+        let msg = end.remove(0) ?? Message {}
+        messages.push(move msg)
+    }
+    // A cursor lost on the way is the oldest message's here, while the conversation has more.
+    if s.reader.earlier == "" && messages.len() < wire_num(page, "total") {
+        s.reader.earlier = messages[0].id.clone()
+    }
+    unread
+}
+
+/// wire.blood `wire_reader`, with the end's page read: the end comes without formatted text
+/// (a first page brings it, `ReaderWithBodies`). It is asked for message by message
+/// (`RichBody`; find.blood `find_body` reads the answer), for what the first page would have
+/// brought: the unread messages and the newest, when they are unfolded, were sent as HTML and
+/// have none here yet. At most `RICH_OPEN_MAX` are unfolded, so no more than that are asked for.
+pub fn rh_bodies(mut s: Shell, data: std.json.Value) {
+    if !s.reader.tail { return }
+    let n = length(data)
+    for i in 0..n {
+        let header = field(wire_at(data, i), "header")
+        if i + 1 != n && !wire_flag(header, "unread") { continue }
+        if word(header, "mime") != "text/html" { continue }
+        let id = word(header, "id")
+        let .Some(j) = find_message(s, id) else { continue }
+        if !s.reader.messages[j].open || s.reader.messages[j].html != "" || rh_body_asked(s, id) { continue }
+        let key = s.reader.key.clone()
+        request(mut s, .Find { ask: .Body { key, message: id } })
+    }
+}
+
+/// Whether a message's formatted text is already waiting to be asked for.
+fn rh_body_asked(s: Shell, message: str) -> bool {
+    for q in s.net.queue {
+        if q.epoch != s.reader.epoch { continue }
+        if q.kind is .Find { ask: .Body { message: other, .. } } && other == message { return true }
+    }
+    false
+}
+
+/// A message's text was downloaded (wire.blood, `Hydrated`). The end is read again as every
+/// conversation is, but that read brings nothing above the end: the page that ends before
+/// the next message is read again, and `rh_page` gives the messages here their new copies.
+/// The newest message has no next one, and is the end's own.
+pub fn rh_hydrated(mut s: Shell, key: Key, message: str) {
+    if !s.reader.open || !s.reader.key.same(key) || !s.reader.tail { return }
+    let .Some(i) = find_message(s, message) else { return }
+    if i + 1 >= s.reader.messages.len() { return }
+    let before = s.reader.messages[i + 1].id.clone()
+    request(mut s, .Find { ask: .Step { key: key.clone(), after: "", before } })
+}
+
+/// Asks for the page before the first message here, once: the line's press and the command
+/// menu's row (`Act.MessagesEarlier`), a hit not reached yet (find.blood `find_reach`) and
+/// the find in the conversation (`rh_bring`) all ask here, and a page already on its way is
+/// not asked for again.
+pub fn rh_ask(mut s: Shell) {
+    if !rh_offers(s) { return }
+    let key = s.reader.key.clone()
+    let before = s.reader.earlier.clone()
+    s.reader.asked = before.clone()
+    request(mut s, .Find { ask: .Step { key, after: "", before } })
+}
+
+/// The find in the conversation was answered with messages that are not here (they are above
+/// a long conversation's end): the earlier messages come, a page at a time, until they are,
+/// as in the Rust app (`bring_found`). `FIND_STEPS` pages at most come by themselves in one
+/// opening; past them the bar goes on saying how many messages are not shown, and the line
+/// over the first message still brings them.
+pub fn rh_bring(mut s: Shell) {
+    if !s.reader.find.open || s.reader.brought >= FIND_STEPS || !rh_offers(s) || !rh_missing(s) { return }
+    s.reader.brought += 1
+    rh_ask(mut s)
+}
+
+/// Whether the service found the find's words in a message that is not here.
+fn rh_missing(s: Shell) -> bool {
+    let found = s.reader.find.found.len()
+    if found == 0 { return false }
+    let here: u64 = 0
+    for msg in s.reader.messages {
+        if s.reader.find.found.contains(msg.id) { here += 1 }
+    }
+    found > here
+}
+
+/// find.blood `find_window`: the page before `before` answered, for a long conversation.
+/// False when it names another conversation, which is no answer.
+///
+/// The page asked for (`Reader.asked`) goes above the messages here when it still ends where
+/// they begin: its messages in the service's order, each once, folded, their documents not
+/// made, nothing marked read. `Reader.shift` counts them for `rh_settle`, the conversation's
+/// count only grows, and the cursor moves to the page's own (none: the conversation's first
+/// message is here). A page that no longer ends where the messages begin (the conversation
+/// was read again meanwhile) is dropped; whoever still wants it asks again. Any other page
+/// is one read again for a message's text (`rh_hydrated`).
+pub fn rh_page(mut s: Shell, key: Key, page: std.json.Value, before: str) -> bool {
+    if !s.reader.open || !s.reader.key.same(key) || !s.reader.tail { return true }
+    let named = wire_key(field(page, "key"))
+    if !named.none() && !named.same(key) { return false }
+    let data = field(page, "messages")
+    if before != s.reader.asked {
+        rh_refresh(mut s, data)
+        return true
+    }
+    s.reader.asked = ""
+    if before == s.reader.earlier {
+        let fresh: u64 = 0
+        for i in 0..length(data) {
+            let msg = wire_message(wire_at(data, i), s.clock)
+            if msg.id == "" || find_message(s, msg.id) is .Some(_) { continue }
+            s.reader.messages.push(move msg)
+            fresh += 1
+        }
+        // They were added after the messages here: turned round, they stand before them.
+        let n = s.reader.messages.len()
+        if fresh > 0 && fresh < n {
+            rh_reverse(mut s.reader.messages, 0, n)
+            rh_reverse(mut s.reader.messages, 0, fresh)
+            rh_reverse(mut s.reader.messages, fresh, n)
+        }
+        s.reader.shift += fresh
+        if fresh > 0 {
+            if s.reader.msg_cursor >= 0 { s.reader.msg_cursor += fresh.to_i64() }
+            if s.reader.first_new >= 0 { s.reader.first_new += fresh.to_i64() }
+        }
+        s.reader.total = std.num.max<u64>(s.reader.total, wire_num(page, "total"))
+        // A cursor that did not move ends the earlier messages: it would only be asked again.
+        let earlier = word(page, "earlier")
+        s.reader.earlier = if earlier == before { "" } else { earlier }
+        meet_reader(mut s, data)
+    }
+    rh_bring(mut s)
+    true
+}
+
+/// Turns `v[from..to]` round, in place.
+fn rh_reverse(mut v: Vec<Message>, from: u64, to: u64) {
+    let i = from
+    let j = to
+    while i + 1 < j {
+        j -= 1
+        v.swap(i, j)
+        i += 1
+    }
+}
+
+/// A page read again for a message's text (`rh_hydrated`): each message here takes what the
+/// page says of its text now, as a conversation read again does (wire.blood `wire_reader`).
+/// One whose words changed is read anew: unfolded, its document is made again within the
+/// frame's room (`red_fold`); folded, when it is next unfolded. None is added, none moves,
+/// and the cursor stays.
+fn rh_refresh(mut s: Shell, data: std.json.Value) {
+    for i in 0..length(data) {
+        let msg = wire_message(wire_at(data, i), s.clock)
+        let .Some(j) = find_message(s, msg.id) else { continue }
+        let changed = s.reader.messages[j].text != msg.text
+        if changed {
+            s.reader.messages[j].text = msg.text.clone()
+            s.reader.messages[j].preview = msg.preview.clone()
+            s.reader.messages[j].html = ""
+            s.reader.messages[j].doc_ready = false
+        }
+        // What reads as its sender set it is here, whatever its plain text; what could not
+        // be had and still is not here stays as it says.
+        if s.reader.messages[j].html != "" {
+            s.reader.messages[j].state = TextState.Here
+        } else if !(s.reader.messages[j].state == TextState.Failed && msg.state == TextState.NotFetched) {
+            s.reader.messages[j].state = msg.state
+        }
+        if changed && s.reader.messages[j].open {
+            rich_ready(mut s.reader.messages[j])
+            red_fold(mut s.reader.messages, j)
+        }
+    }
+}
+
+/// find.blood `find_failed`: the page before `before` was refused (`name` the fault's,
+/// `words` what it means). True when a hit's walk is to hear of it too (find.blood
+/// `find_lost`): one that has not reached its message yet, or any page that is not a long
+/// conversation's.
+///
+/// The page asked for is no longer on its way. A cursor from before the conversation changed
+/// (`Stale`) names a message that is no longer in it: that message goes, the next one is
+/// where the earlier ones end, and the end is read again. The person is told why nothing
+/// came, unless a hit's walk or the service being away says so itself, or the find in the
+/// conversation asked (its bar goes on saying what is not shown).
+pub fn rh_lost(mut s: Shell, key: Key, before: str, name: str, words: str) -> bool {
+    if before == "" || !s.reader.open || !s.reader.key.same(key) || !s.reader.tail { return true }
+    if before != s.reader.asked {
+        // A page read again for a message's text: that message says it couldn't be loaded.
+        if find_message(s, before) is .Some(j) && j > 0 && s.reader.messages[j - 1].state == TextState.Fetching {
+            s.reader.messages[j - 1].state = TextState.Failed
+        }
+        return false
+    }
+    s.reader.asked = ""
+    if name == "Stale" {
+        if s.reader.messages.len() > 1 && s.reader.messages[0].id == before {
+            let _ = s.reader.messages.remove(0) ?? Message {}
+            // One of the messages `prepare` was to hold what is read still for, if any were.
+            if s.reader.shift > 0 { s.reader.shift -= 1 }
+            s.reader.earlier = s.reader.messages[0].id.clone()
+        } else {
+            s.reader.earlier = ""
+        }
+        request(mut s, .Reader { key: key.clone() })
+    }
+    // A hit already shown keeps its name (find.blood): only one still walked to is a walk.
+    let walking = s.find.target != "" && !s.find.landed && s.find.reading.same(key)
+    let away = name == "Closed" || name == "Offline"
+    let finding = s.reader.find.open && rh_missing(s)
+    if !walking && !away && !finding { s.say(words, .Quiet, "", .Nothing, 5000) }
+    walking
+}

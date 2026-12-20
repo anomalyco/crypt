@@ -1,0 +1,67 @@
+/// The public data of the SMTP submission engine (`smtp.blood`).
+namespace provider
+
+/// How a submission session is set up.
+@derive(Eq, Show, Clone)
+pub struct SmtpConfig {
+    /// The EHLO argument: this client's domain, or an address literal.
+    client_name: str = "[127.0.0.1]"
+    /// The transport is already verified TLS (implicit TLS, port 465). When false the session
+    /// insists on STARTTLS before anything else: no sign-in and no mail ever crosses in clear.
+    secure: bool = false
+    /// Longest reply line accepted, terminator excluded.
+    max_line: u64 = 4096
+    /// Most lines one reply may have.
+    max_reply_lines: u64 = 128
+}
+
+/// Where an SMTP session stands.
+@derive(Copy, Eq, Show)
+pub enum SmtpPhase {
+    /// The server's 220 greeting is awaited.
+    Greeting
+    /// EHLO was sent.
+    Hello
+    /// STARTTLS was sent.
+    StartTls
+    /// The server agreed to TLS: the transport must upgrade, then call `tls_established`.
+    TlsHandoff
+    /// AUTH was sent.
+    Auth
+    /// Set up: `authenticate` or `submit` may be called.
+    Ready
+    /// MAIL FROM was sent.
+    Mail
+    /// RCPT TO commands are being answered.
+    Rcpt
+    /// DATA was sent.
+    Data
+    /// The message and its end mark were queued; the final reply is awaited.
+    Body
+    /// RSET was sent after a refused transaction.
+    Reset
+    /// QUIT was sent.
+    Quit
+    Closed
+}
+
+/// One whole server reply.
+@derive(Eq, Show, Clone)
+pub struct SmtpReply {
+    code: u16
+    /// The enhanced status code of the first line ("5.7.139"), "" when there is none.
+    enhanced: str = ""
+    /// Every line's text joined by single spaces, made safe to show (`safe_text`, 160 characters).
+    text: str = ""
+}
+
+/// What the server said about one recipient of the current or last submission.
+@derive(Eq, Show, Clone)
+pub struct SmtpRecipient {
+    address: str
+    /// The server took the recipient (250 or 251).
+    accepted: bool = false
+    /// The reply code to its RCPT TO; 0 while it has not been answered.
+    code: u16 = 0
+    enhanced: str = ""
+}

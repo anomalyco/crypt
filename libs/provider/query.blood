@@ -1,0 +1,89 @@
+/// Read-only server search: what a caller asks a provider's own search, and what it answers.
+/// Plain data shared by the IMAP search flow (`query_imap.blood`), the translations
+/// (`query_text.blood`) and the Gmail search calls (`query_gmail.blood`). Nothing here performs
+/// I/O, and no search reads a body, marks a message or changes a flag.
+namespace provider
+
+/// Most UIDs one IMAP folder search returns.
+pub const IMAP_QUERY_MAX: u32 = 1000
+
+/// Most UID windows one IMAP folder search asks before it reports what it has as truncated.
+pub const IMAP_QUERY_WINDOWS: u32 = 64
+
+/// Bytes of the session's `ImapLimits.max_line` a search window leaves unused, so mail that
+/// arrives while the window is searched cannot push its SEARCH line past the limit.
+pub const IMAP_QUERY_SLACK: u64 = 1024
+
+/// Longest SEARCH criteria this package sends, in bytes.
+pub const IMAP_QUERY_TEXT_MAX: u64 = 8000
+
+/// Most message IDs one Gmail search returns: one messages.list page.
+pub const GMAIL_QUERY_MAX: u32 = 500
+
+/// Longest Gmail search text, in bytes.
+pub const GMAIL_QUERY_TEXT_MAX: u64 = 2048
+
+/// Most message IDs a Message-ID lookup returns.
+pub const GMAIL_LOOKUP_MAX: u32 = 20
+
+/// One search an IMAP server runs itself in one folder. Every part must hold: they are ANDed.
+/// The caller fills it from what the person typed and must not ask at all when that holds
+/// something this cannot say (an attachment filter, a label, an OR): leaving a part out would
+/// find more than was asked.
+@derive(Eq, Show, Clone)
+pub struct ImapQuery {
+    /// Words and phrases anywhere in the message (SEARCH TEXT).
+    text: Vec<str> = []
+    /// Parts of the sender (SEARCH FROM).
+    from: Vec<str> = []
+    /// Parts of a recipient (SEARCH TO).
+    to: Vec<str> = []
+    /// Parts of the subject (SEARCH SUBJECT).
+    subject: Vec<str> = []
+    /// Only mail whose Message-ID header holds this id (SEARCH HEADER Message-ID): the bare id
+    /// without angle brackets exactly as `mail_message_id` returns it. "" asks nothing.
+    message_id: str = ""
+    /// Only mail the server dates before the UTC day this instant falls on, in milliseconds
+    /// since 1970. SEARCH BEFORE compares whole days as the server keeps them.
+    before_ms: Option<i64> = .None
+    /// Only mail the server dates on or after the UTC day this instant falls on (SEARCH SINCE).
+    after_ms: Option<i64> = .None
+    /// `.Some(true)`: only unread mail. `.Some(false)`: only read mail.
+    unread: Option<bool> = .None
+    /// `.Some(true)`: only starred mail. `.Some(false)`: only mail without a star.
+    starred: Option<bool> = .None
+}
+
+/// What one folder's search found.
+@derive(Eq, Show, Clone)
+pub struct ImapFound {
+    /// The folder's UIDVALIDITY as examined: the epoch every UID here belongs to.
+    validity: u32
+    /// Matching UIDs, highest (newest) first, without repeats, at most the limit asked.
+    uids: Vec<u32> = []
+    /// The folder may hold matches `uids` leaves out: more matched than the limit, or the
+    /// search stopped before it had asked about the folder's oldest mail.
+    truncated: bool = false
+}
+
+/// One search Gmail runs in its own query language.
+@derive(Eq, Show, Clone)
+pub struct GmailQuery {
+    /// The search as the person typed it: Gmail's `q`.
+    text: str
+    /// The ID of the one label to search in, "" for the whole mailbox.
+    label: str = ""
+    /// Search Spam and Trash too.
+    spam_trash: bool = false
+    /// Most message IDs wanted, 1 to `GMAIL_QUERY_MAX`.
+    limit: u32 = 100
+}
+
+/// What a Gmail search or Message-ID lookup found.
+@derive(Eq, Show, Clone)
+pub struct GmailFound {
+    /// Gmail message IDs in the order Gmail listed them, without repeats.
+    ids: Vec<str> = []
+    /// Gmail has more matches than `ids` holds.
+    truncated: bool = false
+}

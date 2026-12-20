@@ -1,0 +1,234 @@
+/// A look at a file of the conversation being read, in the tray's own place: the look Files
+/// has (shelf_look.blood), held here by the reader. The command menu offers it for each file
+/// that has one ("Preview attachment…"), and so does the quiet key beside such a file's chip.
+/// Space, Escape or the band's way back puts it away, and the conversation is as it was left:
+/// the same place in its scroll, the same folds, the same mail. Return and Command-S ask
+/// where to save the file, as a press on its chip does.
+///
+/// This file holds the reader's part of the look and its control; reader_preview_view.blood
+/// draws it. There is one look (`Shell.shelf_look`) and one asking (`ReqKind.Look`, the
+/// service's `Attachment`, the command Save uses): the reader only says which file the look
+/// is of and that it is the one showing it. A file is named by its message's id and its
+/// part's id as the service gave them, never by its place in a list or by its name, and only
+/// a file the conversation still lists under them is looked at or saved.
+///
+/// What has a look is decided as Files decides it, from the listing alone
+/// (shelf_look_wire.blood): plain text or a picture by its name and its type together, its
+/// bytes with the service already, within the size a look takes. Nothing else is asked for.
+/// Nothing here opens a file, follows a path, writes anything or asks the network for
+/// anything, no message is marked read, and what comes back is checked and kept in memory
+/// exactly as Files' look checks and keeps it. A look goes with its conversation: an answer
+/// for one since left, put away or replaced is dropped (`shelf_look_retired`).
+namespace crypt
+
+/// Files the command menu lists before anything is typed, the newest message's first: a
+/// conversation can carry dozens, and typing finds any of them by its name or its sender.
+const RP_MENU_ROWS: u64 = 6
+/// The room a file's name has in a row of the command menu, in points at `PT_CONTROL`.
+const RP_MENU_NAME: f32 = 260.0
+
+/// The reader's hold on the look. It is the `Reader`'s, so it goes with the conversation:
+/// leaving one, or opening the next, starts with none.
+pub struct ReaderPreview {
+    on: bool = false
+    /// The looking it holds (`ShelfLook.ask`): any later looking is not this one.
+    ask: u64 = 0
+}
+
+/// What the reader's look does. Escape is `Act.Back`.
+@derive(Clone)
+pub enum PreviewAct {
+    /// Look at the file of the conversation being read that the service names by this
+    /// message's id and this part's id.
+    Open { message: str, part: str }
+    /// Put the look away: the conversation is back as it was left.
+    Close
+    /// The keys' move of a text longer than the tray.
+    Scroll { to: SlMove }
+    /// Ask where to save the file looked at (files.blood `pick_attachment`).
+    Save
+}
+
+/// Where the file with these ids stands in the conversation being read: its message's place
+/// in `Reader.messages` and its own among that message's files. By id alone: two files of
+/// one name are two files, and a file the conversation no longer lists is nowhere.
+fn rp_find(s: Shell, message: str, part: str) -> Option<(u64, u64)> {
+    if message == "" || part == "" { return .None }
+    for i in 0..s.reader.messages.len() {
+        if s.reader.messages[i].id != message { continue }
+        for j in 0..s.reader.messages[i].files.len() {
+            if s.reader.messages[i].files[j].id == part { return .Some((i, j)) }
+        }
+        return .None
+    }
+    .None
+}
+
+/// Whether a file of a conversation has a look, from its listing alone, exactly as the look
+/// decides before it asks (shelf_look.blood `sl_begin`): its name and its type together
+/// promise plain text or a picture, a picture has a decoder on this system, its bytes are
+/// with the service already and it is within the size a look takes. Only such a file is
+/// offered one, so nothing is ever asked for a file that has none.
+pub fn reader_preview_offered(f: FileMeta) -> bool {
+    if f.id == "" { return false }
+    let want = slw_want(f.name, f.mime)
+    if want == SlWant.Picture && !picture_decoder() { return false }
+    slw_before(want, f.size, f.cached) is .None
+}
+
+/// The reader's look is what the tray shows and what the keys act on: the reader holds the
+/// looking that is up, it is of a file the conversation being read still lists, and no
+/// message is being written over it.
+pub fn reader_preview_up(s: Shell) -> bool {
+    if !s.reader.preview.on || !s.reader.open || s.draft.open { return false }
+    if s.shelf_look.phase == SlPhase.Closed || s.reader.preview.ask != s.shelf_look.ask { return false }
+    if !s.shelf_look.key.same(s.reader.key) { return false }
+    !(rp_find(s, s.shelf_look.message, s.shelf_look.part) is .None)
+}
+
+/// Whether the clock should paint again (`clock_tick`): "Loading preview…" waits a moment
+/// before it shows, as it does in Files.
+pub fn reader_preview_waiting(s: Shell) -> bool {
+    (s.shelf_look.phase == SlPhase.Asking || s.shelf_look.phase == SlPhase.Decoding) && reader_preview_up(s)
+}
+
+/// What the file looked at is called, for the band and for a screen reader: its name as the
+/// conversation lists it, or "Attachment" for one with none, as its chip says.
+pub fn reader_preview_name(s: Shell) -> str {
+    if rp_find(s, s.shelf_look.message, s.shelf_look.part) is .Some((i, j)) {
+        if s.reader.messages[i].files[j].name.len() > 0 { return s.reader.messages[i].files[j].name.clone() }
+    }
+    "Attachment"
+}
+
+/// The look at this file of the conversation being read, in place of any other. Only a file
+/// the conversation lists under these ids, and only one that has a look: anything else is
+/// left as it is and nothing is asked. The keys leave whatever had them (the find's field, a
+/// key the pointer pressed): they are the look's until it is put away.
+fn rp_open(mut s: Shell, message: str, part: str) {
+    if !s.reader.open || s.draft.open || s.reader.key.none() { return }
+    let .Some((i, j)) = rp_find(s, message, part) else { return }
+    if !reader_preview_offered(s.reader.messages[i].files[j]) { return }
+    let key = s.reader.key.clone()
+    let want = slw_want(s.reader.messages[i].files[j].name, s.reader.messages[i].files[j].mime)
+    let size = s.reader.messages[i].files[j].size
+    let here = s.reader.messages[i].files[j].cached
+    // Asked from the menu over Settings, the look is what shows: the sheet gives way, as it
+    // does to Files.
+    s.prefs_open = false
+    s.folders_open = false
+    red_blur(mut s)
+    // No listing of Files' is behind this looking: round 0 is none of its rounds.
+    sl_begin(mut s, 0, key, message, part, want, size, here)
+    s.reader.preview = ReaderPreview { on: true, ask: s.shelf_look.ask }
+}
+
+/// The reader's hold ends, and with it the looking it held: what the look kept is let go and
+/// an asking still on its way is no one's. A later looking is never this hold's to end.
+fn rp_let_go(mut s: Shell) {
+    let mine = s.reader.preview.ask == s.shelf_look.ask
+    s.reader.preview = ReaderPreview {}
+    if mine { let _ = shelf_look_close(mut s) }
+}
+
+/// The look is put away and the conversation is back as it was left: nothing of it was
+/// touched while the look stood in its place, so it is declared again where it was scrolled
+/// to, with the same messages unfolded. What the look held is let go, and an asking still on
+/// its way is no one's. The keys leave the key that was pressed, which goes with the look.
+pub fn reader_preview_close(mut s: Shell) {
+    if !s.reader.preview.on { return }
+    let up = reader_preview_up(s)
+    rp_let_go(mut s)
+    if up { red_blur(mut s) }
+}
+
+/// The asking failed: ask again for the same file of the conversation, as a new looking
+/// (shelf_look.blood `shelf_look_again`, the key under the line that says it failed).
+pub fn reader_preview_again(mut s: Shell) {
+    if !reader_preview_up(s) { return }
+    let message = s.shelf_look.message.clone()
+    let part = s.shelf_look.part.clone()
+    rp_open(mut s, message, part)
+}
+
+/// Asks where to save the file looked at, as a press on its chip does: the reader's one
+/// `FileStep.Destination` (files.blood `pick_attachment`), for the file as the conversation
+/// lists it now. Its contents are asked of the service only once a place is chosen.
+fn rp_save(mut s: Shell) {
+    if !reader_preview_up(s) { return }
+    if !(s.file is .Idle) {
+        s.say("Still saving the last file.", .Quiet, "", .Nothing, 3000)
+        return
+    }
+    let .Some((i, j)) = rp_find(s, s.shelf_look.message, s.shelf_look.part) else { return }
+    pick_attachment(mut s, i, j)
+}
+
+/// Every `PreviewAct` (`reduce`).
+pub fn reader_preview_reduce(mut s: Shell, act: PreviewAct) {
+    match act {
+        .Open { message, part } => rp_open(mut s, message, part)
+        .Close => reader_preview_close(mut s)
+        .Scroll { to } => {
+            if reader_preview_up(s) { shelf_look_move(mut s, to) }
+        }
+        .Save => rp_save(mut s)
+    }
+}
+
+/// Before every `Act` (`reduce`). A hold on a looking that is no longer up is let go: a
+/// message begun over the look, or the conversation read again without the file, ends it,
+/// and it does not come back when the message is put away. And what is asked for in the
+/// band's own row or in the conversation's column puts the look away first, since neither
+/// shows while the look has the tray: the mailbox's search field, the find's bar.
+pub fn reader_preview_before(mut s: Shell, act: Act) {
+    if !s.reader.preview.on { return }
+    if !reader_preview_up(s) {
+        rp_let_go(mut s)
+        return
+    }
+    if act is .SearchOpen || act is .FindHereOpen { reader_preview_close(mut s) }
+}
+
+/// Whether a command of the menu may run while the look covers the conversation
+/// (shelf.blood `shelf_cover`): the look's own, and the ones Files lets through because they
+/// act on no conversation. What is seen is what is acted on, so nothing is done to the
+/// conversation out of sight behind the look.
+pub fn reader_preview_allows(act: Act) -> bool {
+    act is .Preview { .. } || shelf_allows(act)
+}
+
+/// The look's own commands, first in the menu while it has the tray (palette.blood
+/// `pal_commands`): Save, as Return does, and the way back to the conversation.
+pub fn reader_preview_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if !reader_preview_up(s) { return }
+    pal_offer(mut table, mut hits, query, "Save attachment…", first_words(reader_preview_name(s), 60), "↩",
+        "download file export", Act.Preview { act: PreviewAct.Save })
+    esc_preview_commands(s, query, mut table, mut hits)
+    pal_offer(mut table, mut hits, query, "Close preview", "", "Space", "quick look back conversation",
+        Act.Preview { act: PreviewAct.Close })
+}
+
+/// The ways into the look the command menu offers while a conversation is read: a row for
+/// each of its files that has a look, the newest message's first, bound to the file's own
+/// ids. A row's detail says which file it is and whose message carries it, so two files of
+/// one name are told apart. A file with no look has no row.
+pub fn reader_preview_entries(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if !s.reader.open || s.draft.open || reader_preview_up(s) { return }
+    let n = s.reader.messages.len()
+    let listed: u64 = 0
+    for back in 0..n {
+        let msg = s.reader.messages[n - 1 - back]
+        for f in msg.files {
+            if !reader_preview_offered(f) { continue }
+            if query.len() == 0 && listed >= RP_MENU_ROWS { return }
+            let full = if f.name.len() > 0 { f.name.clone() } else { "Attachment" }
+            let name = middle_fit(full, pane_guess_w(full, PT_CONTROL), RP_MENU_NAME)
+            let who = rd_sender(msg)
+            let detail = "${name} · ${who} · ${msg.when}"
+            pal_offer(mut table, mut hits, query, "Preview attachment…", detail, "", "quick look show view file picture text",
+                Act.Preview { act: PreviewAct.Open { message: msg.id.clone(), part: f.id.clone() } })
+            listed += 1
+        }
+    }
+}

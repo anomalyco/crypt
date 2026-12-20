@@ -1,0 +1,476 @@
+/// Keyboard presets and remapping, the routing (keymap_model.blood has the lane's map):
+/// the bindings `draw_keys` declares from the person's keymap, the recorder's keys while the
+/// command menu records one, the keys the command menu's rows show, and `Act.Keymap`'s handlers.
+///
+/// A command's keys are declared only where the mailbox has the keys (keys.blood): never while
+/// a field, the composer, a sheet or the command menu has them, so a key the person chose can
+/// no more act behind something being typed than a preset's can. The recorder is the one other
+/// place: while the menu records a key its field has no keys, and every key a command could
+/// have is the recorder's until one is taken or Escape lets it go.
+namespace crypt
+
+/// The command menu is the shortcut editor: the list of shortcuts, or one shortcut's recorder.
+pub fn keymap_mode(mode: PaletteMode) -> bool {
+    mode == PaletteMode.Shortcuts || mode == PaletteMode.ShortcutKey
+}
+
+/// The command menu is recording a key for `s.keydesk.recording`.
+pub fn keymap_recording(s: Shell) -> bool {
+    s.palette.open && s.palette.mode == PaletteMode.ShortcutKey && s.keydesk.recording != ""
+}
+
+// The bindings.
+
+/// The pairs of key and modifiers declared so far in one frame. The toolkit names a binding by
+/// its pair, so a pair is declared once: whoever asks first has it, and `draw_keys` asks for the
+/// fixed keys first.
+pub struct KeyBinder {
+    seen: Vec<u64> = []
+}
+
+/// A pair's own number.
+fn kma_pair(key: ui.slab.KeyIn, mods: ui.slab.Mods) -> u64 {
+    let code: u64 = match key {
+        .Tab => 1
+        .Enter => 2
+        .Escape => 3
+        .Backspace => 4
+        .Space => 5
+        .Delete => 6
+        .Home => 7
+        .End => 8
+        .PageUp => 9
+        .PageDown => 10
+        .Left => 11
+        .Right => 12
+        .Up => 13
+        .Down => 14
+        .Char { ch } => 256 + ch.to_u64()
+        .Hotkey { id } => 4294967296 + id.to_u64()
+    }
+    code * 16 + ui.mac_mod_bits(mods).to_u64()
+}
+
+/// Declares `key` with `mods` for `msg` unless the pair is taken in this frame. True when it
+/// was declared.
+pub fn keymap_put(mut b: KeyBinder, mut v: ui.slab.View<Act>, key: ui.slab.KeyIn, mods: ui.slab.Mods, move msg: Act) -> bool {
+    let pair = kma_pair(key, mods)
+    if b.seen.contains(pair) { return false }
+    b.seen.push(pair)
+    v.key(key, mods, move msg)
+    true
+}
+
+/// Marks a pair as taken that another part of the frame declares (the command menu's chord,
+/// the find's keys).
+pub fn keymap_taken(mut b: KeyBinder, key: ui.slab.KeyIn, mods: ui.slab.Mods) {
+    let pair = kma_pair(key, mods)
+    if !b.seen.contains(pair) { b.seen.push(pair) }
+}
+
+/// A symbol typed with Shift on the keyboards that have it on a digit's or a mark's key:
+/// ! " # $ % & ( ) * + : < > ? @ ^ _ { | } ~
+fn kma_shifted_symbol(ch: u32) -> bool {
+    (ch >= 33 && ch <= 38) || (ch >= 40 && ch <= 43) || ch == 58 || ch == 60 || ch == 62 || ch == 63
+        || ch == 64 || ch == 94 || ch == 95 || (ch >= 123 && ch <= 126)
+}
+
+/// Declares one key of a command as the hosts send it. Hosts differ on whether Shift is
+/// reported beside an already shifted character, so a shifted letter is bound as its capital
+/// both ways and as its small letter with Shift, and a symbol with and without Shift where
+/// Shift types it. "?" is also "/" with Shift, as the guide's own key has always been.
+fn kma_put_chord(mut b: KeyBinder, mut v: ui.slab.View<Act>, c: KeyChord, msg: Act) {
+    if keymap_is_named(c) {
+        let _ = keymap_put(mut b, mut v, ui.mac_key(c.code.to_i32()), ui.slab.Mods { cmd: c.cmd, shift: c.shift }, msg.clone())
+        return
+    }
+    let ch = c.code
+    if ch >= 'a' && ch <= 'z' {
+        let capital = ch - 32
+        if c.cmd && c.shift {
+            let both = ui.slab.Mods { cmd: true, shift: true }
+            let _ = keymap_put(mut b, mut v, .Char { ch }, both, msg.clone())
+            let _ = keymap_put(mut b, mut v, .Char { ch: capital }, both, msg.clone())
+        } else if c.cmd {
+            let _ = keymap_put(mut b, mut v, .Char { ch }, chord(), msg.clone())
+        } else if c.shift {
+            let _ = keymap_put(mut b, mut v, .Char { ch: capital }, shifted(), msg.clone())
+            let _ = keymap_put(mut b, mut v, .Char { ch: capital }, bare(), msg.clone())
+            let _ = keymap_put(mut b, mut v, .Char { ch }, shifted(), msg.clone())
+        } else {
+            let _ = keymap_put(mut b, mut v, .Char { ch }, bare(), msg.clone())
+        }
+        return
+    }
+    // A digit or a symbol is its own character, however the layout types it.
+    if c.cmd {
+        let _ = keymap_put(mut b, mut v, .Char { ch }, chord(), msg.clone())
+        return
+    }
+    let _ = keymap_put(mut b, mut v, .Char { ch }, bare(), msg.clone())
+    if kma_shifted_symbol(ch) { let _ = keymap_put(mut b, mut v, .Char { ch }, shifted(), msg.clone()) }
+    if ch == '?' { let _ = keymap_put(mut b, mut v, .Char { ch: '/' }, shifted(), msg.clone()) }
+}
+
+/// What a command's key sends. Escape's own branch is the mailbox's: a key that goes back puts
+/// the find's bar away first, as Escape does.
+fn kma_act(s: Shell, id: str) -> Act {
+    match id {
+        "next" => Act.CursorDown
+        "previous" => Act.CursorUp
+        "open" => Act.Open
+        "find" => Act.SearchOpen
+        "back" => if rf_escape(s) { Act.FindHereClose } else { Act.Back }
+        "check_mail" => Act.CheckMail
+        "shortcuts" => Act.Shortcuts
+        "sidebar" => Act.Nav { act: NavAct.Toggle }
+        "compose" => Act.Compose
+        "reply" => Act.Reply
+        "reply_all" => Act.ReplyAll
+        "forward" => Act.Forward
+        "archive" => Act.Done
+        "star" => Act.ToggleStar
+        "read" => Act.ToggleRead
+        "delete" => Act.Trash
+        "remind" => Act.LaterMenu
+        "undo" => Act.Undo
+        "pick" => Act.PickToggle
+        "label" => Act.LabelMenu
+        "move" => Act.MoveMenu
+        "remove_label" => Act.LabelOff
+        "pin" => Act.PinToggle
+        "mute" => Act.QuietDo { step: QuietStep.Mute }
+        "watch" => Act.Keymap { act: KeymapAct.Watch }
+        "next_message" => Act.ReaderKey { act: RkAct.Next }
+        "previous_message" => Act.ReaderKey { act: RkAct.Prev }
+        "fold_message" => Act.ReaderKey { act: RkAct.ToggleFold }
+        "all_messages" => Act.ReaderKey { act: RkAct.ToggleAll }
+        "message_details" => Act.ReaderKey { act: RkAct.ToggleHeaders }
+        "quoted_text" => Act.ReaderKey { act: RkAct.ToggleQuote }
+        "copy_sender" => Act.ReaderKey { act: RkAct.CopySender }
+        _ => Act.Noop
+    }
+}
+
+/// Whether `c` is one of the keys the preset itself gives the command.
+fn kma_own(m: Keymap, id: str, c: KeyChord) -> bool {
+    let own = keymap_defaults(m.preset, id)
+    for spec in own {
+        if keymap_parse(spec) is .Some(d) && d == c { return true }
+    }
+    false
+}
+
+/// Declares the keys the keymap gives one command. Escape is never declared here: it is every
+/// surface's own key and `draw_keys` has it. A reserved key the preset did not give the command
+/// is left out too, whatever a settings file says. Under Gmail's keys Mark read or unread is
+/// two marks: Shift-U unread, Shift-I read (`keymap_gmail_read`).
+pub fn keymap_bind(s: Shell, mut b: KeyBinder, mut v: ui.slab.View<Act>, id: str) {
+    let keys = keymap_keys(s.prefs.keymap, id)
+    let marks = id == "read" && keymap_gmail_read(s.prefs.keymap)
+    for i in 0..keys.len() {
+        let c = keys[i]
+        if c.code == KEYMAP_ESCAPE { continue }
+        if keymap_reserved(c) && !kma_own(s.prefs.keymap, id, c) { continue }
+        let msg = if marks { Act.Keymap { act: KeymapAct.Mark { read: i == 1 } } } else { kma_act(s, id) }
+        kma_put_chord(mut b, mut v, c, msg)
+    }
+}
+
+/// Declares every command's keys, in the table's order, after the mailbox's fixed keys.
+pub fn keymap_bind_all(s: Shell, mut b: KeyBinder, mut v: ui.slab.View<Act>) {
+    let ids = keymap_ids()
+    let in_reader = rk_in_reader(s)
+    let has_msgs = s.reader.open && s.reader.messages.len() > 0
+    for id in ids {
+        if id == "open" && in_reader { continue }
+        if id == "fold_message" && !in_reader { continue }
+        if rk_is_reader_cmd(id) && !has_msgs { continue }
+        keymap_bind(s, mut b, mut v, id)
+    }
+}
+
+/// One key the recorder listens for.
+fn kma_offer(mut b: KeyBinder, mut v: ui.slab.View<Act>, c: KeyChord) {
+    kma_put_chord(mut b, mut v, c, Act.Keymap { act: KeymapAct.Bind { key: c } })
+}
+
+/// The keys while the command menu records a shortcut (keys.blood `draw_keys`): Escape lets go,
+/// the arrows and Tab are still the menu's rows', and every key a command could be given
+/// (a letter, a digit or a symbol, alone, with Shift or with Command; Delete and Backspace) is
+/// the recorder's, the reserved ones too, so it can say so. Return runs a row only once the
+/// cursor has left the first one: that row is Cancel, which Escape already is, and the Return
+/// that opened the recorder may still be down and repeating.
+pub fn keymap_capture(s: Shell, mut v: ui.slab.View<Act>) {
+    let b = KeyBinder {}
+    let _ = keymap_put(mut b, mut v, .Escape, bare(), Act.Keymap { act: KeymapAct.Cancel })
+    let _ = keymap_put(mut b, mut v, .Enter, bare(), if s.palette.cursor > 0 { Act.PaletteRun } else { Act.Noop })
+    let _ = keymap_put(mut b, mut v, .Down, bare(), Act.PaletteDown)
+    let _ = keymap_put(mut b, mut v, .Up, bare(), Act.PaletteUp)
+    let _ = keymap_put(mut b, mut v, .Tab, bare(), Act.PaletteDown)
+    let _ = keymap_put(mut b, mut v, .Tab, shifted(), Act.PaletteUp)
+    let ch: u32 = 'a'
+    while ch <= 'z' {
+        kma_offer(mut b, mut v, KeyChord { code: ch })
+        kma_offer(mut b, mut v, KeyChord { code: ch, shift: true })
+        kma_offer(mut b, mut v, KeyChord { code: ch, cmd: true })
+        kma_offer(mut b, mut v, KeyChord { code: ch, shift: true, cmd: true })
+        ch += 1
+    }
+    let at: u32 = 33
+    while at <= 126 {
+        let alpha = (at >= 'a' && at <= 'z') || (at >= 'A' && at <= 'Z')
+        if !alpha {
+            kma_offer(mut b, mut v, KeyChord { code: at })
+            if !kma_shifted_symbol(at) { kma_offer(mut b, mut v, KeyChord { code: at, cmd: true }) }
+        }
+        at += 1
+    }
+    kma_offer(mut b, mut v, KeyChord { code: KEYMAP_DELETE })
+    kma_offer(mut b, mut v, KeyChord { code: KEYMAP_BACKSPACE })
+}
+
+// The command menu.
+
+/// The command a row of the main command menu runs, when the keymap has its keys; "" for
+/// every other row.
+fn kma_row_id(act: Act) -> str {
+    match act {
+        .CursorDown => "next"
+        .CursorUp => "previous"
+        .Open => "open"
+        .SearchOpen => "find"
+        .CheckMail => "check_mail"
+        .Shortcuts => "shortcuts"
+        .Compose => "compose"
+        .Reply => "reply"
+        .ReplyAll => "reply_all"
+        .Forward => "forward"
+        .Done => "archive"
+        .ToggleStar => "star"
+        .ToggleRead => "read"
+        .Trash => "delete"
+        .LaterMenu => "remind"
+        .Undo => "undo"
+        .PickToggle => "pick"
+        .LabelMenu => "label"
+        .MoveMenu => "move"
+        .LabelOff => "remove_label"
+        .PinToggle => "pin"
+        .QuietDo { step } => if step is .Mute || step is .MuteSet { .. } { "mute" } else { "" }
+        .PlanApply { edit } => if edit is .Watch { .. } { "watch" } else { "" }
+        .Nav { act: what } => if what is .Toggle { "sidebar" } else { "" }
+        .ReaderKey { act: what } => match what {
+            .Next => "next_message"
+            .Prev => "previous_message"
+            .ToggleFold => "fold_message"
+            .ToggleAll => "all_messages"
+            .ToggleHeaders => "message_details"
+            .ToggleQuote => "quoted_text"
+            .CopySender => "copy_sender"
+            _ => ""
+        }
+        _ => ""
+    }
+}
+
+/// The main command menu's rows show the key the keymap gives their command, whichever file
+/// offered them (palette.blood `palette_refresh`): a command with no key shows none.
+pub fn keymap_hints(m: Keymap, mut table: Vec<PaletteItem>) {
+    for row in mut table {
+        let id = kma_row_id(row.act)
+        if id != "" { row.keys = keymap_hint(m, id) }
+    }
+}
+
+/// The command a row of the list of shortcuts records a key for; "" for any other row.
+pub fn keymap_row_command(act: Act) -> str {
+    match act {
+        .Keymap { act: what } => match what {
+            .Record { id } => id.clone()
+            _ => ""
+        }
+        _ => ""
+    }
+}
+
+/// The menu as the list of shortcuts, the cursor on `id`'s row when it has one.
+fn kma_list(mut s: Shell, id: str) {
+    s.keydesk.recording = ""
+    s.folders_open = false
+    red_palette(mut s, .Shortcuts)
+    if id == "" { return }
+    for i in 0..s.palette.items.len() {
+        if keymap_row_command(s.palette.items[i].act) == id {
+            s.palette.cursor = i
+            pal_clamp(mut s.palette)
+            return
+        }
+    }
+}
+
+/// The menu as one shortcut's recorder. Its field has no keys: what is pressed is a key to
+/// record, never something typed (keys.blood declares `keymap_capture` for it).
+fn kma_record(mut s: Shell, id: str) {
+    s.keydesk.recording = id.clone()
+    s.folders_open = false
+    s.link = LinkCard {}
+    s.palette.open = true
+    s.palette.mode = PaletteMode.ShortcutKey
+    s.palette.query.set("")
+    s.palette.cursor = 0
+    s.palette.first = 0
+    s.palette.loading = false
+    palette_refresh(mut s)
+    red_blur(mut s)
+}
+
+/// A press in the recorder's field gave it the keys. They go back, and what was typed with
+/// them is dropped (reduce.blood `red_palette_edit`). True while the menu is recording.
+pub fn keymap_no_typing(mut s: Shell) -> bool {
+    if !keymap_recording(s) { return false }
+    red_blur(mut s)
+    true
+}
+
+/// The menu was put away (reduce.blood `red_palette_close`): a refusal it was showing is not
+/// carried into Settings.
+pub fn keymap_closed(mut s: Shell) {
+    if keymap_mode(s.palette.mode) { s.keydesk.issue = "" }
+}
+
+/// Settings opens with no refusal left from the last time (reduce.blood, `Act.PrefsOpen`).
+pub fn keymap_rest(mut s: Shell) {
+    s.keydesk.issue = ""
+}
+
+// The changes.
+
+/// Puts `next` in force when every new key in it is free (`keymap_conflict`); else keeps the
+/// keymap as it is and says why in `KeyDesk.issue`. A change is written to the settings file
+/// by the host as soon as it is made (`KeyDesk.changed`).
+fn kma_commit(mut s: Shell, move next: Keymap) -> bool {
+    let why = keymap_conflict(next, s.prefs.keymap)
+    if why != "" {
+        s.keydesk.issue = move why
+        return false
+    }
+    s.prefs.keymap = move next
+    s.keydesk.issue = ""
+    s.keydesk.changed = true
+    true
+}
+
+/// After a preset was chosen or the keys were reset. From the list of shortcuts the list shows
+/// again (its field says a refusal); from Settings or the main menu the notice says what
+/// happened, where no sheet covers it, and Settings' own line says a refusal.
+fn kma_after(mut s: Shell, ok: bool, again: bool, done: str) {
+    if again {
+        kma_list(mut s, "")
+        return
+    }
+    if ok {
+        s.say(done, .Quiet, "", .Nothing, 3000)
+        return
+    }
+    let why = s.keydesk.issue.clone()
+    s.say(why, .Warn, "", .Nothing, 6000)
+}
+
+/// A key pressed while recording. One the command already has changes nothing. Any other
+/// becomes its one key (after the keys it always keeps), unless it is reserved or another
+/// command's: then the recorder says so and goes on listening.
+fn kma_bind(mut s: Shell, key: KeyChord) {
+    if !keymap_recording(s) { return }
+    let id = s.keydesk.recording.clone()
+    if keymap_matches(s.prefs.keymap, id, key) {
+        s.keydesk.issue = ""
+        kma_list(mut s, id)
+        return
+    }
+    let next = s.prefs.keymap.clone()
+    let one: Vec<str> = [keymap_format(key)]
+    if !keymap_set(mut next, id, one) {
+        s.keydesk.issue = "Try a letter, number or symbol."
+        return
+    }
+    if kma_commit(mut s, move next) { kma_list(mut s, id) }
+}
+
+/// Turn off, or Reset, for the command being recorded. The menu's row closed the menu as it
+/// ran, so the list shows again after, or the recorder with why not.
+fn kma_edit(mut s: Shell, restore: bool) {
+    let id = s.keydesk.recording.clone()
+    if !keymap_known(id) { return }
+    let next = s.prefs.keymap.clone()
+    let none: Vec<str> = []
+    let ok = if restore { keymap_restore(mut next, id) } else { keymap_set(mut next, id, none) }
+    if !ok {
+        kma_record(mut s, id)
+        return
+    }
+    if kma_commit(mut s, move next) { kma_list(mut s, id) } else { kma_record(mut s, id) }
+}
+
+/// Gmail's two marks. Each says what it does and does only that: a conversation that is
+/// already so is left alone, so its Undo never marks it the other way. Picked conversations
+/// are all marked, as one action.
+fn kma_mark(mut s: Shell, read: bool) {
+    if !s.picking() {
+        let .Some(i) = red_target(mut s) else { return }
+        if s.rows[i].unread != read {
+            s.say(if read { "Already read" } else { "Already unread" }, .Quiet, "", .Nothing, 2500)
+            return
+        }
+    }
+    red_mail(mut s, .Read { on: read })
+}
+
+/// Watch the conversation acted on, or stop watching it: the command menu's own row
+/// (tasks.blood `plan_commands`) by a key, on what is seen (`red_target`).
+fn kma_watch(mut s: Shell) {
+    if s.draft.open { return }
+    if s.picking() {
+        s.say("Watch one conversation at a time.", .Quiet, "", .Nothing, 4000)
+        return
+    }
+    let .Some(i) = red_target(mut s) else { return }
+    let key = s.rows[i].key.clone()
+    let on = !s.rows[i].watched
+    request(mut s, .PlanApply { edit: PlanEdit.Watch { key, on } })
+}
+
+/// Every `Act.Keymap` (reduce.blood).
+pub fn keymap_reduce(mut s: Shell, act: KeymapAct) {
+    match act {
+        .Menu => {
+            s.keydesk.issue = ""
+            kma_list(mut s, "")
+        }
+        .Preset { preset, again } => {
+            let next = s.prefs.keymap.clone()
+            next.preset = preset
+            let ok = kma_commit(mut s, move next)
+            kma_after(mut s, ok, again, "Using ${keymap_preset_name(preset)} shortcuts")
+        }
+        .Reset { again } => {
+            let next = Keymap { preset: s.prefs.keymap.preset }
+            let ok = kma_commit(mut s, move next)
+            kma_after(mut s, ok, again, "Shortcuts reset")
+        }
+        .Record { id } => {
+            s.keydesk.issue = ""
+            if keymap_known(id) { kma_record(mut s, id) }
+        }
+        .Cancel => {
+            let id = s.keydesk.recording.clone()
+            s.keydesk.issue = ""
+            kma_list(mut s, id)
+        }
+        .Bind { key } => kma_bind(mut s, key)
+        .Disable => kma_edit(mut s, false)
+        .Restore => kma_edit(mut s, true)
+        .Mark { read } => kma_mark(mut s, read)
+        .Watch => kma_watch(mut s)
+    }
+}

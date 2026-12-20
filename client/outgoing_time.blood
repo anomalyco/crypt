@@ -1,0 +1,868 @@
+/// Local zone offsets across clock changes, preset Send-later times, a forgiving typed-time
+/// reader, and human date/time words evaluated at the offset in force at the instant shown.
+/// Pure over `(Clock, Vec<ZoneStep>)`, except `zone_probe` which samples `std.sys.Zone`.
+namespace crypt
+
+const WN_MIN_MS: i64 = 60000
+const WN_HOUR_MS: i64 = 3600000
+const WN_DAY_MS: i64 = 86400000
+const WN_UNTIL_SECS_MS: i64 = 90000
+const WN_ZONE_LIMIT_S: i64 = 86400
+const WN_MAX_DAY: i64 = 3652500
+const WN_TS_MAX_MS: i64 = 9223372036854
+const WN_PROBE_CAP_MS: u64 = 9188812036854u64
+const WN_PROBE_DAYS: u64 = 401
+const WN_STEP_CAP: u64 = 64
+
+@derive(Copy)
+struct WnNum {
+    val: u64 = 0
+    ordinal: bool = false
+}
+
+@derive(Copy)
+struct WnTime {
+    hour: u64 = 0
+    minute: u64 = 0
+}
+
+@derive(Copy)
+struct WnSlash {
+    first: u64 = 0
+    second: u64 = 0
+    year: i64 = 0
+    has_year: bool = false
+}
+
+fn wn_clamp_zone_s(off: i64) -> i64 {
+    if off < -WN_ZONE_LIMIT_S { -WN_ZONE_LIMIT_S }
+    else if off > WN_ZONE_LIMIT_S { WN_ZONE_LIMIT_S }
+    else { off }
+}
+
+fn wn_wall_ms(day: i64, hour: u64, minute: u64) -> i64 {
+    let d = if day < -WN_MAX_DAY { -WN_MAX_DAY } else if day > WN_MAX_DAY { WN_MAX_DAY } else { day }
+    let h_cap: u64 = 87600000u64
+    let m_cap: u64 = 5256000000u64
+    let h = (if hour > h_cap { h_cap } else { hour }).to_i64()
+    let m = (if minute > m_cap { m_cap } else { minute }).to_i64()
+    d * WN_DAY_MS + h * WN_HOUR_MS + m * WN_MIN_MS
+}
+
+fn wn_norm_steps(z: Vec<ZoneStep>) -> Vec<ZoneStep> {
+    let out: Vec<ZoneStep> = []
+    for st in z {
+        let clamped = ZoneStep { from_ms: st.from_ms, offset_s: wn_clamp_zone_s(st.offset_s) }
+        let placed = false
+        for i in 0..out.len() {
+            if out[i].from_ms == clamped.from_ms {
+                out[i] = clamped
+                placed = true
+                break
+            }
+        }
+        if !placed {
+            out.push(clamped)
+            let at = out.len() - 1
+            while at > 0 && out[at - 1].from_ms > out[at].from_ms {
+                out.swap(at, at - 1)
+                at -= 1
+            }
+        }
+    }
+    out
+}
+
+/// Howard Hinnant's `days_from_civil`, inverse of `txt_civil_from_days`.
+fn wn_days_from_civil(year: i64, month: u64, day: u64) -> i64 {
+    let m = month.to_i64()
+    let d = day.to_i64()
+    let y = if m <= 2 { year - 1 } else { year }
+    let era = txt_div_euclid(y, 400)
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+fn wn_leap_year(year: i64) -> bool {
+    (txt_rem_euclid(year, 4) == 0 && txt_rem_euclid(year, 100) != 0) || txt_rem_euclid(year, 400) == 0
+}
+
+fn wn_days_in_month(year: i64, month: u64) -> u64 {
+    if month == 2 {
+        if wn_leap_year(year) { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+fn wn_valid_ymd(year: i64, month: u64, day: u64) -> bool {
+    year >= 1000 && year <= 9999 && month >= 1 && month <= 12 && day >= 1 && day <= wn_days_in_month(year, month)
+}
+
+fn wn_sys_offset(ms: i64) -> Option<i64> needs { std.sys.Zone } {
+    if ms < -WN_TS_MAX_MS || ms > WN_TS_MAX_MS { return .None }
+    let off = std.sys.Zone.offset(std.time.Timestamp { ns: ms * 1000000 }) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    .Some(wn_clamp_zone_s(off))
+}
+
+/// Local offset in seconds east of UTC at `utc_ms`: the last step with `from_ms <= utc_ms`,
+/// or `c.offset_s` when none applies, clamped to `-86400..86400`.
+pub fn zone_offset(c: Clock, z: Vec<ZoneStep>, utc_ms: i64) -> i64 {
+    let chosen = c.offset_s
+    let found = false
+    let best_from: i64 = 0
+    for st in z {
+        if st.from_ms <= utc_ms && (!found || st.from_ms >= best_from) {
+            chosen = st.offset_s
+            best_from = st.from_ms
+            found = true
+        }
+    }
+    wn_clamp_zone_s(chosen)
+}
+
+/// UTC milliseconds of `hour:minute` on local calendar `day` (days since 1970-01-01).
+/// An ambiguous fall-back wall time picks the earlier instant; a skipped spring-forward wall
+/// time resolves at the offset in force before the jump (`02:30` reads as `03:30`).
+pub fn zone_instant(c: Clock, z: Vec<ZoneStep>, day: i64, hour: u64, minute: u64) -> i64 {
+    let wall = wn_wall_ms(day, hour, minute)
+    let base_off = wn_clamp_zone_s(c.offset_s)
+    if z.len() == 0 {
+        return wall - base_off * 1000
+    }
+    let steps = wn_norm_steps(z)
+    let n = steps.len()
+    let u_base = wall - base_off * 1000
+    if u_base < steps[0].from_ms {
+        return u_base
+    }
+    for i in 0..n {
+        let u = wall - steps[i].offset_s * 1000
+        let after_start = u >= steps[i].from_ms
+        let before_next = if i + 1 < n { u < steps[i + 1].from_ms } else { true }
+        if after_start && before_next {
+            return u
+        }
+    }
+    for i in 0..n {
+        let prev_off = if i == 0 { base_off } else { steps[i - 1].offset_s }
+        let cur_off = steps[i].offset_s
+        if cur_off > prev_off {
+            let u_prev = wall - prev_off * 1000
+            let u_cur = wall - cur_off * 1000
+            if u_prev >= steps[i].from_ms && u_cur < steps[i].from_ms {
+                return u_prev
+            }
+        }
+    }
+    u_base
+}
+
+/// Local calendar day number (days since 1970-01-01) at `utc_ms`, using the offset in force then.
+pub fn zone_day(c: Clock, z: Vec<ZoneStep>, utc_ms: i64) -> i64 {
+    txt_civil(utc_ms, zone_offset(c, z, utc_ms)).days
+}
+
+/// Probes the system time zone from one day before `now_ms` to 400 days ahead, sampling daily
+/// and bisecting each offset change to the minute (at most 64 steps; `[]` if the zone fails).
+pub fn zone_probe(now_ms: u64) -> Vec<ZoneStep> needs { std.sys.Zone } {
+    if now_ms > WN_PROBE_CAP_MS { return [] }
+    let now = now_ms.to_i64()
+    let start_ms = now - WN_DAY_MS
+    let .Some(first_off) = wn_sys_offset(start_ms) else { return [] }
+    let steps: Vec<ZoneStep> = [ZoneStep { from_ms: start_ms, offset_s: first_off }]
+    let prev_off = first_off
+    for d in 1u64..=WN_PROBE_DAYS {
+        if steps.len() >= WN_STEP_CAP { break }
+        let t_lo = start_ms + (d - 1).to_i64() * WN_DAY_MS
+        let t_hi = start_ms + d.to_i64() * WN_DAY_MS
+        let .Some(hi_off) = wn_sys_offset(t_hi) else { return [] }
+        if hi_off != prev_off {
+            let m_first = txt_div_euclid(t_lo, WN_MIN_MS) + 1
+            let m_last = txt_div_euclid(t_hi, WN_MIN_MS)
+            let cur_lo = m_first
+            let cur_off = prev_off
+            let .Some(first_min_off) = wn_sys_offset(m_first * WN_MIN_MS) else { return [] }
+            if first_min_off != cur_off {
+                steps.push(ZoneStep { from_ms: m_first * WN_MIN_MS, offset_s: first_min_off })
+                cur_off = first_min_off
+            }
+            let last_min_off = if m_last * WN_MIN_MS == t_hi {
+                hi_off
+            } else {
+                let .Some(v) = wn_sys_offset(m_last * WN_MIN_MS) else { return [] }
+                v
+            }
+            while cur_off != last_min_off && steps.len() < WN_STEP_CAP && cur_lo < m_last {
+                let lo_m = cur_lo
+                let hi_m = m_last
+                let cand_off = last_min_off
+                while hi_m - lo_m > 1 {
+                    let mid_m = lo_m + (hi_m - lo_m) / 2
+                    let .Some(mid_off) = wn_sys_offset(mid_m * WN_MIN_MS) else { return [] }
+                    if mid_off == cur_off {
+                        lo_m = mid_m
+                    } else {
+                        hi_m = mid_m
+                        cand_off = mid_off
+                    }
+                }
+                steps.push(ZoneStep { from_ms: hi_m * WN_MIN_MS, offset_s: cand_off })
+                cur_lo = hi_m
+                cur_off = cand_off
+            }
+            if cur_off != hi_off && steps.len() < WN_STEP_CAP {
+                steps.push(ZoneStep { from_ms: t_hi, offset_s: hi_off })
+            }
+            prev_off = hi_off
+        }
+    }
+    steps
+}
+
+/// Whether `at_ms` is between `OUT_SOONEST_MS` and `OUT_FARTHEST_MS` ahead of `now_ms`.
+pub fn when_ok(at_ms: i64, now_ms: u64) -> bool {
+    let now = txt_clamp_now_ms(now_ms)
+    at_ms >= now + OUT_SOONEST_MS && at_ms <= now + OUT_FARTHEST_MS
+}
+
+fn wn_push_choice(mut raw: Vec<WhenChoice>, label: str, at_ms: i64, now_ms: u64) {
+    if !when_ok(at_ms, now_ms) { return }
+    raw.push(WhenChoice { label: label.clone(), at_ms })
+}
+
+/// Offered Send-later and Reschedule presets for `(c, z)`, soonest first, deduplicated by instant.
+pub fn when_choices(c: Clock, z: Vec<ZoneStep>) -> Vec<WhenChoice> {
+    let now = txt_clamp_now_ms(c.now_ms)
+    let now_cv = txt_civil(now, zone_offset(c, z, now))
+    let today = now_cv.days
+    let raw: Vec<WhenChoice> = []
+
+    let plus_three = now + 3 * WN_HOUR_MS
+    let plus_off = zone_offset(c, z, plus_three)
+    let later = txt_div_euclid(plus_three + plus_off * 1000, WN_MIN_MS) * WN_MIN_MS - plus_off * 1000
+    if later < zone_instant(c, z, today, 20, 0) {
+        wn_push_choice(mut raw, "Later today", later, c.now_ms)
+    }
+    if now < zone_instant(c, z, today, 17, 0) {
+        wn_push_choice(mut raw, "This evening", zone_instant(c, z, today, 18, 0), c.now_ms)
+    }
+    wn_push_choice(mut raw, "Tomorrow morning", zone_instant(c, z, today + 1, 8, 0), c.now_ms)
+    wn_push_choice(mut raw, "Tomorrow afternoon", zone_instant(c, z, today + 1, 13, 0), c.now_ms)
+    let to_monday: u64 = 7 - now_cv.weekday
+    if to_monday > 1 {
+        wn_push_choice(mut raw, "Monday morning", zone_instant(c, z, today + to_monday.to_i64(), 8, 0), c.now_ms)
+    }
+    wn_push_choice(mut raw, "In a week", zone_instant(c, z, today + 7, 8, 0), c.now_ms)
+
+    for i in 1..raw.len() {
+        let j = i
+        while j > 0 && raw[j - 1].at_ms > raw[j].at_ms {
+            raw.swap(j, j - 1)
+            j -= 1
+        }
+    }
+    let out: Vec<WhenChoice> = []
+    for ch in raw {
+        if out.len() == 0 || out[out.len() - 1].at_ms != ch.at_ms {
+            out.push(ch.clone())
+        }
+    }
+    out
+}
+
+fn wn_ends_digit(s: str) -> bool {
+    s.len() > 0 && std.text.is_ascii_digit(s.byte(s.len() - 1))
+}
+
+fn wn_all_alpha(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_alpha(s.byte(i)) { return false }
+    }
+    true
+}
+
+fn wn_all_digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+fn wn_parse_digits(s: str, max_val: u64) -> Option<u64> {
+    let n = s.len()
+    if n == 0 { return .None }
+    let acc: u64 = 0
+    for i in 0..n {
+        let b = s.byte(i)
+        if !std.text.is_ascii_digit(b) { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (max_val - d) / 10 { return .None }
+        acc = acc * 10 + d
+    }
+    .Some(acc)
+}
+
+fn wn_stop_word(w: str) -> bool {
+    w == "at" || w == "on" || w == "next" || w == "this" || w == "in"
+        || w == "the" || w == "and" || w == "from" || w == "now"
+}
+
+fn wn_norm_ampm_word(move w: str) -> str {
+    let n = w.len()
+    if n >= 5 && std.text.ends_with(w, "a.m.") && std.text.is_ascii_digit(w.byte(n - 5)) {
+        let stem = w[0..n - 4].clone()
+        return "${stem}am"
+    }
+    if n >= 5 && std.text.ends_with(w, "p.m.") && std.text.is_ascii_digit(w.byte(n - 5)) {
+        let stem = w[0..n - 4].clone()
+        return "${stem}pm"
+    }
+    w
+}
+
+fn wn_tokens(lower: str) -> Vec<str> {
+    let raw: Vec<str> = []
+    let n = lower.len()
+    let at: u64 = 0
+    let saw_comma = false
+    while at < n {
+        while at < n {
+            let b = lower.byte(at)
+            if b == ',' {
+                saw_comma = true
+                at += 1
+            } else if std.text.is_ascii_space(b) {
+                at += 1
+            } else {
+                break
+            }
+        }
+        let start = at
+        while at < n && !std.text.is_ascii_space(lower.byte(at)) && lower.byte(at) != ',' {
+            at += 1
+        }
+        if at > start {
+            let tok = wn_norm_ampm_word(lower[start..at].clone())
+            let is_am = tok == "am" || tok == "a.m."
+            let is_pm = tok == "pm" || tok == "p.m."
+            if (is_am || is_pm) && !saw_comma && raw.len() > 0 && wn_ends_digit(raw[raw.len() - 1]) {
+                let last_idx = raw.len() - 1
+                let prev_tok = raw[last_idx].clone()
+                let suffix = if is_am { "am" } else { "pm" }
+                raw[last_idx] = "${prev_tok}${suffix}"
+            } else {
+                raw.push(move tok)
+            }
+            saw_comma = false
+        }
+    }
+    let out: Vec<str> = []
+    for w in raw {
+        if !wn_stop_word(w) { out.push(w.clone()) }
+    }
+    out
+}
+
+fn wn_add_capped(base: i64, delta: i64) -> i64 {
+    let cap = OUT_FARTHEST_MS + WN_DAY_MS * 2
+    if base >= cap || delta >= cap - base { cap } else { base + delta }
+}
+
+fn wn_spelt_half(w: str) -> Option<i64> {
+    if w == "a" || w == "an" || w == "one" { .Some(2) }
+    else if w == "half" { .Some(1) }
+    else if w == "two" { .Some(4) }
+    else if w == "three" { .Some(6) }
+    else { .None }
+}
+
+fn wn_weekday_index(w: str, min_len: u64) -> Option<u64> {
+    if w.len() < min_len || !wn_all_alpha(w) { return .None }
+    let names: [str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+    for i in 0u64..7u64 {
+        if std.text.starts_with(names[i], w) { return .Some(i) }
+    }
+    .None
+}
+
+fn wn_weekday_name(w: str, min_len: u64) -> Option<str> {
+    let .Some(i) = wn_weekday_index(w, min_len) else { return .None }
+    let names: [str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+    .Some(names[i].clone())
+}
+
+fn wn_month_prefix(w: str) -> Option<u64> {
+    if w.len() < 3 || !wn_all_alpha(w) { return .None }
+    let names: [str; 12] = [
+        "january", "february", "march", "april", "may", "june",
+        "july", "august", "september", "october", "november", "december",
+    ]
+    for i in 0u64..12u64 {
+        if std.text.starts_with(names[i], w) { return .Some(i + 1) }
+    }
+    .None
+}
+
+fn wn_clock_time(w: str) -> Option<WnTime> {
+    let has_half = false
+    let is_pm = false
+    let body = if std.text.ends_with(w, "am") {
+        has_half = true
+        w[0..w.len() - 2].clone()
+    } else if std.text.ends_with(w, "pm") {
+        has_half = true
+        is_pm = true
+        w[0..w.len() - 2].clone()
+    } else {
+        w.clone()
+    }
+    if body.len() == 0 { return .None }
+
+    let sep_pos: Option<u64> = .None
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if b == ':' || b == '.' {
+            if sep_pos is .Some(_) { return .None }
+            sep_pos = .Some(i)
+        }
+    }
+
+    let h: u64 = 0
+    let m: u64 = 0
+    if sep_pos is .Some(pos) {
+        let h_part = body[0..pos].clone()
+        let m_part = body[pos + 1..body.len()].clone()
+        if h_part.len() == 0 || h_part.len() > 2 || m_part.len() != 2 { return .None }
+        let .Some(hv) = wn_parse_digits(h_part, 23) else { return .None }
+        let .Some(mv) = wn_parse_digits(m_part, 59) else { return .None }
+        h = hv
+        m = mv
+    } else if has_half {
+        if body.len() > 2 { return .None }
+        let .Some(hv) = wn_parse_digits(body, 12) else { return .None }
+        h = hv
+    } else {
+        return .None
+    }
+
+    if has_half {
+        if h < 1 || h > 12 { return .None }
+        let h24: u64 = (h % 12) + (if is_pm { 12 } else { 0 })
+        .Some(WnTime { hour: h24, minute: m })
+    } else if h <= 23 {
+        .Some(WnTime { hour: h, minute: m })
+    } else {
+        .None
+    }
+}
+
+fn wn_iso_date(w: str) -> Option<(i64, u64, u64)> {
+    if w.len() != 10 || w.byte(4) != '-' || w.byte(7) != '-' { return .None }
+    let .Some(y) = wn_parse_digits(w[0..4].clone(), 9999) else { return .None }
+    let .Some(m) = wn_parse_digits(w[5..7].clone(), 12) else { return .None }
+    let .Some(d) = wn_parse_digits(w[8..10].clone(), 31) else { return .None }
+    let yr = y.to_i64()
+    if !wn_valid_ymd(yr, m, d) { return .None }
+    .Some((yr, m, d))
+}
+
+fn wn_slash_date(w: str) -> Option<WnSlash> {
+    let parts = std.text.split(w, "/")
+    if parts.len() != 2 && parts.len() != 3 { return .None }
+    let .Some(a) = wn_parse_digits(parts[0], 31) else { return .None }
+    let .Some(b) = wn_parse_digits(parts[1], 31) else { return .None }
+    if a == 0 || b == 0 { return .None }
+    if parts.len() == 2 {
+        return .Some(WnSlash { first: a, second: b, year: 0, has_year: false })
+    }
+    let y_str = parts[2].clone()
+    let .Some(raw_y) = wn_parse_digits(y_str, 9999) else { return .None }
+    if y_str.len() == 2 {
+        .Some(WnSlash { first: a, second: b, year: 2000 + raw_y.to_i64(), has_year: true })
+    } else if raw_y >= 1000 {
+        .Some(WnSlash { first: a, second: b, year: raw_y.to_i64(), has_year: true })
+    } else {
+        .None
+    }
+}
+
+fn wn_lone_token(w: str) -> Option<(u64, bool)> {
+    if wn_parse_digits(w, 9999) is .Some(n) {
+        return .Some((n, false))
+    }
+    if w.len() >= 3 {
+        let suf = w[w.len() - 2..w.len()].clone()
+        if suf == "st" || suf == "nd" || suf == "rd" || suf == "th" {
+            let stem = w[0..w.len() - 2].clone()
+            if wn_parse_digits(stem, 31) is .Some(n) {
+                if n >= 1 && n <= 31 { return .Some((n, true)) }
+            }
+        }
+    }
+    .None
+}
+
+fn wn_resolve_md(month: u64, day: u64, year: Option<i64>, now_year: i64, today: i64) -> Option<i64> {
+    if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    if year is .Some(y) {
+        if !wn_valid_ymd(y, month, day) { return .None }
+        return .Some(wn_days_from_civil(y, month, day))
+    }
+    if wn_valid_ymd(now_year, month, day) {
+        let this_yr = wn_days_from_civil(now_year, month, day)
+        if this_yr >= today { return .Some(this_yr) }
+    } else if !(month == 2 && day == 29 && wn_days_from_civil(now_year, 2, 28) < today) {
+        return .None
+    }
+    if !wn_valid_ymd(now_year + 1, month, day) { return .None }
+    .Some(wn_days_from_civil(now_year + 1, month, day))
+}
+
+fn wn_parse_strict(lower: str, c: Clock, z: Vec<ZoneStep>) -> Option<i64> {
+    let words = wn_tokens(lower)
+    if words.len() == 0 { return .None }
+
+    let now = txt_clamp_now_ms(c.now_ms)
+    let now_cv = txt_civil(now, zone_offset(c, z, now))
+    let today = now_cv.days
+
+    let day: Option<i64> = .None
+    let hard_time: Option<WnTime> = .None
+    let soft_time: Option<WnTime> = .None
+    let month: Option<u64> = .None
+    let mday: Option<u64> = .None
+    let year: Option<i64> = .None
+    let slash: Option<WnSlash> = .None
+    let has_iso = false
+    let numbers: Vec<WnNum> = []
+    let later_ms: i64 = 0
+    let has_offset = false
+
+    let i: u64 = 0
+    while i < words.len() {
+        let w = words[i].clone()
+        let digits: u64 = 0
+        while digits < w.len() && std.text.is_ascii_digit(w.byte(digits)) {
+            digits += 1
+        }
+        let half_opt: Option<i64> = .None
+        let unit_word = ""
+        let used: u64 = 0
+
+        if digits > 0 && digits < w.len() {
+            if wn_parse_digits(w[0..digits].clone(), 10000) is .Some(v) {
+                if v >= 1 {
+                    half_opt = .Some((v * 2).to_i64())
+                    unit_word = w[digits..w.len()].clone()
+                    used = 1
+                }
+            }
+        } else if digits == w.len() && digits > 0 {
+            if i + 1 < words.len() {
+                if wn_parse_digits(w, 10000) is .Some(v) {
+                    if v >= 1 {
+                        half_opt = .Some((v * 2).to_i64())
+                        unit_word = words[i + 1].clone()
+                        used = 2
+                    }
+                }
+            }
+        } else if wn_spelt_half(w) is .Some(sh) {
+            let article: u64 = if w == "half" && i + 1 < words.len() && (words[i + 1] == "a" || words[i + 1] == "an") { 1 } else { 0 }
+            if i + 1 + article < words.len() {
+                half_opt = .Some(sh)
+                unit_word = words[i + 1 + article].clone()
+                used = 2 + article
+            }
+        }
+
+        if half_opt is .Some(hn) {
+            let whole = hn / 2
+            let even = hn % 2 == 0
+            let matched = false
+            if unit_word == "m" || unit_word == "min" || unit_word == "mins" || unit_word == "minute" || unit_word == "minutes" {
+                later_ms = wn_add_capped(later_ms, hn * 30000)
+                has_offset = true
+                matched = true
+            } else if unit_word == "h" || unit_word == "hr" || unit_word == "hrs" || unit_word == "hour" || unit_word == "hours" {
+                later_ms = wn_add_capped(later_ms, hn * 1800000)
+                has_offset = true
+                matched = true
+            } else if even && whole >= 1 && (unit_word == "d" || unit_word == "day" || unit_word == "days") {
+                day = .Some(today + whole)
+                matched = true
+            } else if even && whole >= 1 && (unit_word == "w" || unit_word == "wk" || unit_word == "wks" || unit_word == "week" || unit_word == "weeks") {
+                day = .Some(today + 7 * whole)
+                matched = true
+            } else if even && whole >= 1 && (unit_word == "mo" || unit_word == "month" || unit_word == "months") {
+                let months = now_cv.month.to_i64() - 1 + whole
+                let y = now_cv.year + txt_div_euclid(months, 12)
+                let m = (txt_rem_euclid(months, 12) + 1).to_u64()
+                let d = std.num.min<u64>(now_cv.day, wn_days_in_month(y, m))
+                day = .Some(wn_days_from_civil(y, m, d))
+                matched = true
+            } else if even && whole >= 1 && whole <= 10 && (unit_word == "y" || unit_word == "yr" || unit_word == "year" || unit_word == "years") {
+                let y = now_cv.year + whole
+                let d = std.num.min<u64>(now_cv.day, 28)
+                day = .Some(wn_days_from_civil(y, now_cv.month, d))
+                matched = true
+            }
+            if matched {
+                i += used
+                continue
+            }
+        }
+
+        i += 1
+        if w == "today" {
+            day = .Some(today)
+        } else if w == "tonight" {
+            day = .Some(today)
+            if soft_time is .None { soft_time = .Some(WnTime { hour: 18, minute: 0 }) }
+        } else if w == "tomorrow" || w == "tmrw" || w == "tmr" {
+            day = .Some(today + 1)
+        } else if w == "later" {
+            later_ms = wn_add_capped(later_ms, 3 * WN_HOUR_MS)
+            has_offset = true
+        } else if w == "week" {
+            day = .Some(today + 7 - now_cv.weekday.to_i64())
+        } else if w == "weekend" {
+            let ahead = txt_rem_euclid(5 - now_cv.weekday.to_i64(), 7)
+            day = .Some(today + (if ahead == 0 { 7 } else { ahead }))
+        } else if w == "midnight" {
+            if hard_time is .Some(_) { return .None }
+            hard_time = .Some(WnTime { hour: 0, minute: 0 })
+        } else if w == "noon" || w == "midday" {
+            if hard_time is .Some(_) { return .None }
+            hard_time = .Some(WnTime { hour: 12, minute: 0 })
+        } else if w == "morning" {
+            if soft_time is .None { soft_time = .Some(WnTime { hour: 8, minute: 0 }) }
+        } else if w == "afternoon" {
+            if soft_time is .None { soft_time = .Some(WnTime { hour: 13, minute: 0 }) }
+        } else if w == "evening" {
+            if soft_time is .None { soft_time = .Some(WnTime { hour: 18, minute: 0 }) }
+        } else if wn_weekday_index(w, 3) is .Some(wd) {
+            let ahead = txt_rem_euclid(wd.to_i64() - now_cv.weekday.to_i64(), 7)
+            day = .Some(today + (if ahead == 0 { 7 } else { ahead }))
+        } else if wn_month_prefix(w) is .Some(m) {
+            if month is .Some(_) { return .None }
+            month = .Some(m)
+        } else if wn_clock_time(w) is .Some(tm) {
+            if hard_time is .Some(_) { return .None }
+            hard_time = .Some(tm)
+        } else if std.text.contains(w, "-") {
+            let .Some((y, m, d)) = wn_iso_date(w) else { return .None }
+            if slash is .Some(_) || has_iso || month is .Some(_) || mday is .Some(_) || year is .Some(_) { return .None }
+            year = .Some(y)
+            month = .Some(m)
+            mday = .Some(d)
+            has_iso = true
+        } else if std.text.contains(w, "/") {
+            let .Some(sl) = wn_slash_date(w) else { return .None }
+            if slash is .Some(_) || has_iso || (sl.has_year && year is .Some(_)) { return .None }
+            if sl.has_year { year = .Some(sl.year) }
+            slash = .Some(sl)
+        } else if wn_lone_token(w) is .Some((n, ord)) {
+            if !ord && n >= 1000 {
+                if year is .Some(_) { return .None }
+                year = .Some(n.to_i64())
+            } else if n >= 1 && n <= 31 {
+                numbers.push(WnNum { val: n, ordinal: ord })
+            } else {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    }
+
+    let time: Option<WnTime> = if hard_time is .Some(t) { .Some(t) } else { soft_time }
+    let num_idx: u64 = 0
+    if month is .Some(_) && mday is .None && num_idx < numbers.len() {
+        mday = .Some(numbers[num_idx].val)
+        num_idx += 1
+    }
+    if num_idx < numbers.len() {
+        let rem = numbers[num_idx]
+        num_idx += 1
+        let has_day_or_date = day is .Some(_) || mday is .Some(_) || slash is .Some(_)
+        if rem.ordinal || time is .Some(_) || !has_day_or_date || rem.val > 23 || num_idx < numbers.len() {
+            return .None
+        }
+        let h: u64 = if rem.val >= 1 && rem.val <= 6 { rem.val + 12 } else { rem.val }
+        time = .Some(WnTime { hour: h, minute: 0 })
+    }
+
+    if has_offset {
+        let today_only = match day {
+            .None => true
+            .Some(d) => d == today
+        }
+        let no_date = month is .None && mday is .None && year is .None && slash is .None
+        if !today_only || !no_date || time is .Some(_) { return .None }
+        let target = now + later_ms
+        if when_ok(target, c.now_ms) { return .Some(target) }
+        return .None
+    }
+
+    if slash is .Some(sl) {
+        if month is .Some(_) || mday is .Some(_) { return .None }
+        let resolved: Option<i64> = match wn_resolve_md(sl.second, sl.first, year, now_cv.year, today) {
+            .Some(d) => .Some(d)
+            .None => wn_resolve_md(sl.first, sl.second, year, now_cv.year, today)
+        }
+        let .Some(d) = resolved else { return .None }
+        day = .Some(d)
+    } else if month is .Some(m) && mday is .Some(d) {
+        let .Some(resolved) = wn_resolve_md(m, d, year, now_cv.year, today) else { return .None }
+        day = .Some(resolved)
+    } else if month is .Some(_) || mday is .Some(_) || year is .Some(_) {
+        return .None
+    }
+
+    let tm = time ?? WnTime { hour: 8, minute: 0 }
+    let chosen_day = day ?? today
+    let at = zone_instant(c, z, chosen_day, tm.hour, tm.minute)
+    if day is .None && at < now + OUT_SOONEST_MS {
+        at = zone_instant(c, z, today + 1, tm.hour, tm.minute)
+    }
+    if when_ok(at, c.now_ms) { .Some(at) } else { .None }
+}
+
+fn wn_split_last(clean: str) -> (str, str) {
+    let n = clean.len()
+    let split_at: Option<u64> = .None
+    let i = n
+    while i > 0 {
+        i -= 1
+        if std.text.is_ascii_space(clean.byte(i)) {
+            split_at = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = split_at else { return ("", clean.clone()) }
+    let head = std.text.trim_end(clean[0..pos].clone())
+    let last = clean[pos + 1..n].clone()
+    (head, last)
+}
+
+fn wn_ends_qty(head: str) -> bool {
+    let (_, word) = wn_split_last(head)
+    if word.len() == 0 { return false }
+    if wn_all_digits(word) { return true }
+    wn_spelt_half(word) is .Some(_)
+}
+
+/// Parses a human-typed time phrase in `(c, z)` with trailing-word leniency while typing.
+/// Returns `.None` for unreadable phrases and for instants that fail `when_ok`.
+pub fn when_parse(text: str, c: Clock, z: Vec<ZoneStep>) -> Option<i64> {
+    let clean = std.text.trim(std.text.ascii_lower_str(text))
+    if clean.len() == 0 { return .None }
+    if wn_parse_strict(clean, c, z) is .Some(at) { return .Some(at) }
+
+    let (head, last) = wn_split_last(clean)
+    if last.len() >= 2 {
+        let tail = last.byte(last.len() - 1)
+        let prev = last.byte(last.len() - 2)
+        if (tail == 'a' || tail == 'p') && std.text.is_ascii_digit(prev) {
+            return wn_parse_strict("${clean}m", c, z)
+        }
+    }
+    if (last == "a" || last == "p") && wn_ends_digit(head) {
+        return wn_parse_strict("${head}${last}m", c, z)
+    }
+    if head.len() > 0 && last.len() > 0 && wn_all_alpha(last) && wn_ends_qty(head) {
+        let units: [str; 4] = ["minutes", "hours", "days", "weeks"]
+        for u in units {
+            if std.text.starts_with(u, last) {
+                if wn_parse_strict("${head} ${u}", c, z) is .Some(at) {
+                    return .Some(at)
+                }
+            }
+        }
+    }
+    if last.len() > 0 && wn_all_alpha(last) {
+        if wn_weekday_name(last, 1) is .Some(day_word) {
+            let phrase = if head.len() == 0 { day_word } else { "${head} ${day_word}" }
+            return wn_parse_strict(phrase, c, z)
+        }
+    }
+    .None
+}
+
+/// Full human phrase for `at_ms` at the offset then in force: `"Today at 5:00 PM"`,
+/// `"Tomorrow at 8:00 AM"`, `"Fri 25 Dec, 8:00 AM"`, or `"Fri 25 Dec 2027, 8:00 AM"`.
+pub fn when_words(at_ms: i64, c: Clock, z: Vec<ZoneStep>) -> str {
+    let now = txt_clamp_now_ms(c.now_ms)
+    let now_cv = txt_civil(now, zone_offset(c, z, now))
+    let at_cv = txt_civil(at_ms, zone_offset(c, z, at_ms))
+    let tm = txt_fmt_time(at_cv.hour, at_cv.minute, c.hour12)
+    if at_cv.days == now_cv.days {
+        return "Today at $tm"
+    }
+    if at_cv.days == now_cv.days + 1 {
+        return "Tomorrow at $tm"
+    }
+    let wd = txt_weekday_short(at_cv.weekday)
+    let mon = txt_month_short(at_cv.month)
+    if at_cv.year == now_cv.year {
+        "$wd ${at_cv.day} $mon, $tm"
+    } else {
+        "$wd ${at_cv.day} $mon ${at_cv.year}, $tm"
+    }
+}
+
+/// Compact row timestamp for `at_ms`: `"5:00 PM"`, `"Tomorrow 8:00 AM"`, `"Sat 8:00 AM"`
+/// (2..6 days ahead), `"25 Dec"`, or `"25 Dec 2027"` (and dated form before today).
+pub fn when_brief(at_ms: i64, c: Clock, z: Vec<ZoneStep>) -> str {
+    let now = txt_clamp_now_ms(c.now_ms)
+    let now_cv = txt_civil(now, zone_offset(c, z, now))
+    let at_cv = txt_civil(at_ms, zone_offset(c, z, at_ms))
+    let tm = txt_fmt_time(at_cv.hour, at_cv.minute, c.hour12)
+    if at_cv.days == now_cv.days {
+        return tm
+    }
+    if at_cv.days == now_cv.days + 1 {
+        return "Tomorrow $tm"
+    }
+    if at_cv.days >= now_cv.days + 2 && at_cv.days <= now_cv.days + 6 {
+        let wd = txt_weekday_short(at_cv.weekday)
+        return "$wd $tm"
+    }
+    let mon = txt_month_short(at_cv.month)
+    if at_cv.year == now_cv.year {
+        "${at_cv.day} $mon"
+    } else {
+        "${at_cv.day} $mon ${at_cv.year}"
+    }
+}
+
+/// Retry countdown for `at_ms`: `"now"`, `"in N s"` up to 90 s ahead, `"at 9:52 PM"` later
+/// today, or `when_brief` after today.
+pub fn when_until(at_ms: i64, c: Clock, z: Vec<ZoneStep>) -> str {
+    let now = txt_clamp_now_ms(c.now_ms)
+    if at_ms <= now {
+        return "now"
+    }
+    if at_ms <= now + WN_UNTIL_SECS_MS {
+        let secs = (at_ms - now + 999) / 1000
+        return "in $secs s"
+    }
+    let now_cv = txt_civil(now, zone_offset(c, z, now))
+    let at_cv = txt_civil(at_ms, zone_offset(c, z, at_ms))
+    if at_cv.days == now_cv.days {
+        let tm = txt_fmt_time(at_cv.hour, at_cv.minute, c.hour12)
+        return "at $tm"
+    }
+    when_brief(at_ms, c, z)
+}

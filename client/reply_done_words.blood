@@ -1,0 +1,68 @@
+/// Send and mark done's words and the tests of when it is offered (reply_done.blood); it asks
+/// nothing of the service and changes nothing.
+namespace crypt
+
+/// Whether a reply or reply-all is open in the composer: a new message and a forward are
+/// never offered Send and mark done.
+pub fn rd_reply(s: Shell) -> bool {
+    s.draft.open && (s.draft.mode == Mode.Reply || s.draft.mode == Mode.ReplyAll)
+}
+
+/// Whether `account` may mark conversations done: mailbox changes are the account's own
+/// opt-in, apart from sending, and an unknown account is never assumed writable.
+pub fn rd_may_done(s: Shell, account: str) -> bool {
+    for a in s.dir.accounts { if a.id == account { return a.can_archive } }
+    false
+}
+
+/// Whether the open reply's Done can be asked with its send: the service keeps the reply in a
+/// conversation (or the draft is still on its way from the service, and says so when it is
+/// here) and its account's mail may be marked done.
+pub fn rd_askable(s: Shell) -> bool {
+    (s.draft.thread != "" || s.draft.busy) && rd_may_done(s, s.draft.account)
+}
+
+/// Whether the command menu offers Send and mark done now: an open reply with its draft id
+/// and its conversation, free to send, on an account that may both send and mark
+/// conversations done. Never under Settings, where its notice and Z would be out of reach.
+pub fn rd_offered(s: Shell) -> bool {
+    if !rd_reply(s) || s.prefs_open || s.draft.id == "" || s.draft.thread == "" { return false }
+    if s.draft.busy || s.draft.filing || s.draft.locked() { return false }
+    s.may_send(s.draft.account) && rd_may_done(s, s.draft.account)
+}
+
+/// The command menu's row for the open reply: Queue where the account holds mail for the
+/// person's own transfer, as the composer's solid key says it, else Send.
+pub fn rd_title(s: Shell) -> str {
+    if s.manual_delivery(s.draft.account) { "Queue and mark done" } else { "Send and mark done" }
+}
+
+/// Said at the composer's foot when Shift-Command-Return is pressed in a reply whose
+/// conversation can't be marked done (the account's mailbox changes are off, it has no
+/// Archive folder, or the reply is in no conversation): nothing was sent.
+pub fn rd_cant_words(s: Shell, account: str) -> str {
+    if s.manual_delivery(account) { "This reply can't be marked done. ⌘↩ queues it." }
+    else { "This reply can't be marked done. ⌘↩ sends it." }
+}
+
+/// Said in the notice while the reply is held in the outbox and marking its conversation done
+/// has been asked, beside Undo.
+pub fn rd_both_words(s: Shell, account: str) -> str {
+    if s.manual_delivery(account) { "Queued, marked done" } else { "Sending, marked done" }
+}
+
+/// Said in the notice when the conversation was out of the inbox already (`NoChange`), putting
+/// the hold's plain Send words back.
+pub fn rd_hold_words(s: Shell, account: str) -> str {
+    if s.manual_delivery(account) { "Queued for the next transfer" } else { "Sending…" }
+}
+
+/// Said in the notice when marking the conversation done is refused while the reply is still
+/// held in the outbox, beside Undo for the send.
+pub fn rd_kept_words(s: Shell, account: str) -> str {
+    if s.manual_delivery(account) { "Queued. Not marked done." } else { "Sending. Not marked done." }
+}
+
+/// Said in the notice when marking the conversation done is refused and the reply is no
+/// longer the held one.
+pub const RD_NOT_DONE: str = "That conversation wasn't marked done."

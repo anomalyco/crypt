@@ -1,0 +1,649 @@
+/// Native desktop parity state, background worker, `agents.json` persistence, Quick Look
+/// attachment staging, and Settings UI sections (General, Pictures, Agents, Updates).
+/// Kept in its own file so shared files (`model.blood`, `reduce.blood`, `prefs.blood`,
+/// `host.blood`, `main.blood`, `palette.blood`) stay minimal.
+namespace crypt
+
+pub const CLOSE_HIDE_EVENT: u32 = 207
+pub const REOPEN_EVENT: u32 = 208
+pub const CONTACTS_EVENT: u32 = 209
+
+const QL_MAX_BYTES: u64 = 134_217_728
+
+/// Thread-safe native calls safe to run on the background worker thread.
+pub shareable extern service NativeBg {
+    fn login_status() -> u64 = "blood_crypt_login_status"
+    fn login_set(enabled: u64) -> u64 = "blood_crypt_login_set"
+    fn contacts_lookup(email: [u8], mut name: [u8], mut img: [u8]) -> u64 = "blood_crypt_contacts_lookup"
+}
+
+@derive(Clone)
+pub enum NativeAct {
+    LoginToggle
+    LoginOpenSettings
+    KeepRunning { on: bool }
+    AutoSync { on: bool }
+    ContactPictures { on: bool }
+    Gravatar { on: bool }
+    AgentAllowSend { on: bool }
+    AgentAllowManage { on: bool }
+    UpdatePress
+    QuickLookShelf
+}
+
+pub enum NativeJob {
+    LoginRead
+    LoginSet { enabled: bool }
+    UpdateCheck {
+        support_dir: str
+        channel: str
+        origin: str
+        version: str
+        build: u64
+        target: str
+        signed: bool
+        pubkey_hex: str
+    }
+    FaceLookup {
+        email: str
+        use_contacts: bool
+        use_gravatar: bool
+    }
+}
+
+pub enum NativeReply {
+    LoginStatus { status: u64 }
+    LoginSet { code: u64, status: u64 }
+    Update { result: UpdateResult }
+    Face { email: str, name: str, bytes: Vec<u8>, source: u8 }
+}
+
+pub struct NativeState {
+    live: bool = false
+    profile_dir: str = ""
+    support_dir: str = ""
+    info: AppInfo = AppInfo {}
+    /// SMAppServiceStatus: 0 not_registered, 1 enabled, 2 requires_approval, 3 not_found.
+    login_status: u64 = 3
+    login_busy: bool = false
+    login_note: str = ""
+    login_refresh_next: bool = false
+    login_set_next: Option<bool> = .None
+    login_open_next: bool = false
+    /// CNAuthorizationStatus: 0 not_determined, 1 restricted, 2 denied, 3 authorized, 4 limited.
+    contacts_status: u64 = 0
+    contacts_ask_next: bool = false
+    keep_running_synced: bool = false
+    keep_running_last: bool = false
+    agents: AgentPolicy = AgentPolicy {}
+    agents_dirty: bool = false
+    agents_reload_next: bool = false
+    prefs_dirty: bool = false
+    update: UpdateState = UpdateState {}
+    update_check_next: bool = false
+    faces: Faces = Faces {}
+    /// Native Quick Look staging for attachment preview on macOS.
+    ql_temp_path: str = ""
+    ql_old_temp_path: str = ""
+    ql_pending_path: str = ""
+    ql_key: str = ""
+    ql_open_next: bool = false
+    ql_seq: u64 = 0
+}
+
+/// Initializes native state once when a window or capture starts. Never prompts the OS.
+pub fn native_init(mut s: Shell, l: Launch, settings_path: str) needs { NativeDesktop, std.sys.Fs } {
+    s.native.live = (l.mode is .Window) && !l.demo
+    if settings_path != "" {
+        let dir = std.path.parent(settings_path) ?? ""
+        s.native.profile_dir = dir.clone()
+        s.native.support_dir = std.path.parent(dir) ?? ""
+    }
+    if l.mode is .Window {
+        s.native.info = read_app_info()
+        if std.os.macos() {
+            s.native.contacts_status = NativeDesktop.contacts_status()
+        }
+        native_agents_load(mut s)
+    }
+    if s.online && s.prefs.auto_sync && (l.mode is .Window) {
+        s.automatic = true
+    }
+}
+
+/// Called on `.PrefsOpen`: refreshes login item status and `agents.json` without blocking UI.
+pub fn native_prefs_opened(mut s: Shell) {
+    if !s.native.live { return }
+    s.native.agents_reload_next = true
+    if std.os.macos() { s.native.login_refresh_next = true }
+}
+
+/// Serializes non-default native preferences into `prefs_encode` (matching `appearance_json`).
+pub fn native_prefs_json(p: Prefs) -> str {
+    let out = ""
+    if p.keep_running { out.push(",\"keep_running\":true") }
+    if !p.auto_sync { out.push(",\"auto_sync\":false") }
+    if p.contact_pictures { out.push(",\"contact_pictures\":true") }
+    if p.gravatar { out.push(",\"gravatar\":true") }
+    if p.update_channel == "dev" { out.push(",\"update_channel\":\"dev\"") }
+    out
+}
+
+/// Restores native preferences from `prefs_decode`. Unknown/missing values keep defaults.
+pub fn native_prefs_load(mut p: Prefs, v: std.json.Value) {
+    if field(v, "keep_running") is .Bool { value } { p.keep_running = value }
+    if field(v, "auto_sync") is .Bool { value } { p.auto_sync = value }
+    if field(v, "contact_pictures") is .Bool { value } { p.contact_pictures = value }
+    if field(v, "gravatar") is .Bool { value } { p.gravatar = value }
+    let ch = word(v, "update_channel")
+    if ch == "dev" || ch == "stable" { p.update_channel = ch }
+}
+
+/// Detects a legacy flat `{"allow_send":...}` `agents.json` (including one written before mode-0600
+/// enforcement, provided it is not group/world-writable) and optionally rewrites it to the unified
+/// `{"clients":[{"id":"default",...}]}` schema with mode 0600. Never creates a missing file.
+priv fn native_agents_migrate_legacy(profile_dir: str, persist: bool) -> Option<AgentPolicy> needs { std.sys.Fs } {
+    let path = agents_path(profile_dir)
+    if path.len() == 0 { return .None }
+    let text = try {
+        let st = std.sys.Fs.lstat(path)?
+        if !(st.kind is .File) || st.len == 0 || st.len > 65_536 { return .None }
+        if !std.os.windows() && (st.mode & 18u16) != 0u16 { return .None }
+        std.sys.Fs.read_text(path)?
+    } catch { _ => return .None }
+    let root = std.json.decode_value_bytes(text, 16) ?? std.json.Value.Null
+    let pol = agent_parse_legacy_flat(root)?
+    if persist {
+        let _ = agents_save(profile_dir, [pol.clone()])
+    }
+    .Some(pol)
+}
+
+/// Reads the `"default"` client entry from `<profile_dir>/agents.json` via `mcp_policy.blood`,
+/// gracefully migrating a legacy flat file when present. Never creates a missing file on read.
+pub fn native_agents_load(mut s: Shell) needs { std.sys.Fs } {
+    if s.native.profile_dir == "" { return }
+    if native_agents_migrate_legacy(s.native.profile_dir, s.native.live) is .Some(migrated) {
+        s.native.agents = migrated
+        return
+    }
+    s.native.agents = agent_get(s.native.profile_dir, "default")
+}
+
+/// Updates only the `"default"` client's send/manage toggles in `<profile_dir>/agents.json` via
+/// `mcp_policy.blood`, preserving all other clients, scope, timestamps, and mode 0600.
+pub fn native_agents_save(s: Shell) -> bool needs { std.sys.Fs } {
+    if s.native.profile_dir == "" { return true }
+    let cur = native_agents_migrate_legacy(s.native.profile_dir, false)
+        ?? agent_get(s.native.profile_dir, "default")
+    cur.allow_send = s.native.agents.allow_send
+    cur.allow_manage = s.native.agents.allow_manage
+    if cur.send_hold_ms < AGENT_HOLD_MIN_MS { cur.send_hold_ms = AGENT_HOLD_DEFAULT_MS }
+    agent_upsert(s.native.profile_dir, move cur)
+}
+
+/// Returns true if `name` has an extension Quick Look draws safely without web views.
+pub fn ql_safe_ext(name: str) -> bool {
+    let dot = std.text.rfind(name, ".") ?? 0u64
+    if dot == 0 || dot + 1 >= name.len() { return false }
+    let ext = std.text.ascii_lower_str(name[(dot + 1)..name.len()].trim())
+    match ext {
+        "pdf" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "heif" => true
+        "tif" | "tiff" | "bmp" | "txt" | "text" | "log" | "md" | "csv" => true
+        "mp3" | "m4a" | "aac" | "wav" | "mp4" | "mov" | "m4v" | "aiff" => true
+        _ => false
+    }
+}
+
+/// True when the currently highlighted file in Files can be opened with macOS Quick Look.
+pub fn ql_shelf_ready(s: Shell) -> bool {
+    if !std.os.macos() || !s.native.live || !shelf_showing(s) || shelf_stale(s) { return false }
+    if s.shelf.at >= s.shelf.files.len() { return false }
+    let f = s.shelf.files[s.shelf.at]
+    f.cached && f.size > 0 && f.size <= QL_MAX_BYTES && ql_safe_ext(f.name)
+}
+
+/// Requests Quick Look for the highlighted file in Files (stages bytes via `Work.File.Save`).
+pub fn ql_request_shelf(mut s: Shell) {
+    if !ql_shelf_ready(s) { return }
+    let f = s.shelf.files[s.shelf.at]
+    let identity = "${f.key.account}\n${f.key.id}\n${f.message}\n${f.part}"
+    if s.native.ql_temp_path != "" && s.native.ql_key == identity {
+        s.native.ql_open_next = true
+        return
+    }
+    if !(s.file is .Idle) {
+        s.say("Finish the current file transfer first.", .Quiet, "", .Nothing, 3000)
+        return
+    }
+    let safe = letter.safe_name(f.name)
+    if safe == "" { safe = "attachment" }
+    s.native.ql_seq += 1
+    s.native.ql_key = identity
+    let base = if s.native.profile_dir != "" { "${s.native.profile_dir}/.ql" } else { "/tmp/ly.anoma.inbox-ql" }
+    let dest = "${base}/${s.native.ql_seq}-${safe}"
+    s.native.ql_pending_path = dest.clone()
+    s.file = .Transfer {
+        job: .Save { key: f.key.clone(), message: f.message.clone(), part: f.part.clone(), path: dest },
+    }
+}
+
+/// Intercepts `file_finished` for a Quick Look staging write. Returns true when handled.
+pub fn ql_file_done(mut s: Shell, path: str, ok: bool) -> bool {
+    if s.native.ql_pending_path == "" || s.native.ql_pending_path != path { return false }
+    s.native.ql_pending_path = ""
+    if !ok {
+        s.native.ql_key = ""
+        s.say("Couldn’t prepare this file for Quick Look.", .Warn, "", .Nothing, 4000)
+        return true
+    }
+    if s.native.ql_temp_path != "" && s.native.ql_temp_path != path {
+        s.native.ql_old_temp_path = s.native.ql_temp_path.clone()
+    }
+    s.native.ql_open_next = true
+    s.native.ql_temp_path = path.clone()
+    true
+}
+
+/// Cleans up Quick Look panel and temporary preview file before window exit.
+pub fn native_shutdown(mut s: Shell, mut sh: ui.WindowShell) needs { NativeDesktop, ui.WindowHost, std.sys.Fs } {
+    if std.os.macos() {
+        let _ = NativeDesktop.quicklook_close()
+    }
+    if s.native.ql_old_temp_path != "" {
+        let _ = try std.sys.Fs.remove(s.native.ql_old_temp_path)
+        s.native.ql_old_temp_path = ""
+    }
+    if s.native.ql_temp_path != "" {
+        let _ = try std.sys.Fs.remove(s.native.ql_temp_path)
+        s.native.ql_temp_path = ""
+    }
+    faces_flush_spent(mut s.native.faces, mut sh)
+}
+
+/// Handles `Act.Native` inside `reduce`.
+pub fn native_reduce(mut s: Shell, act: NativeAct) {
+    match act {
+        .LoginToggle => {
+            if !std.os.macos() || s.native.login_busy { return }
+            let want = s.native.login_status != 1
+            s.native.login_busy = true
+            s.native.login_note = ""
+            s.native.login_set_next = .Some(want)
+        }
+        .LoginOpenSettings => {
+            if std.os.macos() { s.native.login_open_next = true }
+        }
+        .KeepRunning { on } => {
+            s.prefs.keep_running = on
+            s.native.prefs_dirty = true
+        }
+        .AutoSync { on } => {
+            s.prefs.auto_sync = on
+            s.automatic = on && (s.online || s.setup.signed.len() != 0)
+            s.next_incoming = 0
+            s.native.prefs_dirty = true
+        }
+        .ContactPictures { on } => {
+            s.prefs.contact_pictures = on
+            s.native.prefs_dirty = true
+            faces_clear(mut s.native.faces)
+            if on && std.os.macos() && s.native.contacts_status == 0 {
+                s.native.contacts_ask_next = true
+            }
+        }
+        .Gravatar { on } => {
+            s.prefs.gravatar = on
+            s.native.prefs_dirty = true
+            faces_clear(mut s.native.faces)
+        }
+        .AgentAllowSend { on } => {
+            s.native.agents.allow_send = on
+            if on && s.native.agents.send_hold_ms < AGENT_HOLD_MIN_MS {
+                s.native.agents.send_hold_ms = AGENT_HOLD_DEFAULT_MS
+            }
+            s.native.agents_dirty = true
+        }
+        .AgentAllowManage { on } => {
+            s.native.agents.allow_manage = on
+            s.native.agents_dirty = true
+        }
+        .UpdatePress => {
+            if s.native.update.status == UpdateStatus.Checking { return }
+            if s.native.update.status == UpdateStatus.Ready {
+                if !s.native.info.signed {
+                    s.say("Unsigned builds can’t auto-update. Download manually.", .Warn, "", .Nothing, 6000)
+                    return
+                }
+                if s.native.update.download_url != "" {
+                    s.urls.push(s.native.update.download_url.clone())
+                }
+                s.say("Opened verified update package. Replace Crypt.app and reopen.", .Quiet, "", .Nothing, 6000)
+                return
+            }
+            if s.native.update.status == UpdateStatus.ManualAvailable {
+                if s.native.update.download_url != "" {
+                    s.urls.push(s.native.update.download_url.clone())
+                }
+                return
+            }
+            s.native.update.status = UpdateStatus.Checking
+            s.native.update.message = ""
+            s.native.update_check_next = true
+        }
+        .QuickLookShelf => ql_request_shelf(mut s)
+    }
+}
+
+/// Ensures the Quick Look staging directory exists before a save transfer executes.
+pub fn ql_prepare_dir(s: Shell) needs { std.sys.Fs } {
+    if s.native.ql_pending_path == "" { return }
+    let parent = std.path.parent(s.native.ql_pending_path) ?? ""
+    if parent == "" { return }
+    try {
+        if !(std.sys.Fs.exists(parent) ?? true) {
+            std.sys.Fs.create_dir_mode(parent, 448)?
+        }
+    } catch { _ => () }
+}
+
+/// One UI-thread turn of native parity work: syncs `keep_running`, saves `agents.json`,
+/// triggers Contacts permission prompt when opted in, shows Quick Look for staged files,
+/// pushes queued jobs to the background worker, and drains replies.
+pub fn native_turn(mut s: Shell, mut sh: ui.WindowShell, ntx: std.sync.Sink<NativeJob>,
+                   nrx: std.sync.Channel<NativeReply>) -> bool
+    needs { NativeDesktop, NativeKeychain, ui.WindowHost, std.sys.Fs, std.sys.Env } {
+    let changed = false
+    if std.os.macos() && (!s.native.keep_running_synced || s.native.keep_running_last != s.prefs.keep_running) {
+        let _ = NativeDesktop.set_keep_running(if s.prefs.keep_running { 1 } else { 0 })
+        s.native.keep_running_synced = true
+        s.native.keep_running_last = s.prefs.keep_running
+    }
+    if s.native.agents_reload_next {
+        s.native.agents_reload_next = false
+        native_agents_load(mut s)
+        changed = true
+    }
+    if s.native.agents_dirty {
+        s.native.agents_dirty = false
+        if !native_agents_save(s) {
+            s.say("Couldn’t save agent permissions.", .Warn, "", .Nothing, 6000)
+            changed = true
+        }
+    }
+    if s.native.login_open_next {
+        s.native.login_open_next = false
+        let _ = NativeDesktop.login_open_settings()
+    }
+    if s.native.contacts_ask_next {
+        s.native.contacts_ask_next = false
+        if std.os.macos() {
+            let started = NativeDesktop.contacts_ask(sh.host_handle(), CONTACTS_EVENT.to_u64())
+            if started == 0 {
+                s.native.contacts_status = NativeDesktop.contacts_status()
+                changed = true
+            }
+        }
+    }
+    ql_prepare_dir(s)
+    if s.native.ql_old_temp_path != "" {
+        let _ = try std.sys.Fs.remove(s.native.ql_old_temp_path)
+        s.native.ql_old_temp_path = ""
+    }
+    if s.native.ql_open_next {
+        s.native.ql_open_next = false
+        let path = s.native.ql_temp_path.clone()
+        if path != "" && std.os.macos() {
+            let res = NativeDesktop.quicklook_show(path)
+            if res == 2 {
+                s.say("Quick Look can’t preview this kind of file safely.", .Quiet, "", .Nothing, 4500)
+                let _ = try std.sys.Fs.remove(path)
+                s.native.ql_temp_path = ""
+                s.native.ql_key = ""
+            } else if res == 3 {
+                let _ = try std.sys.Fs.remove(path)
+                s.native.ql_temp_path = ""
+                s.native.ql_key = ""
+            } else if res == 0 {
+                s.say("Quick Look is unavailable for this file.", .Quiet, "", .Nothing, 4000)
+            }
+            changed = true
+        }
+    }
+    if s.native.login_refresh_next {
+        s.native.login_refresh_next = false
+        let _ = ntx.try_send(NativeJob.LoginRead)
+    }
+    if s.native.login_set_next is .Some(enabled) {
+        s.native.login_set_next = .None
+        if ntx.try_send(NativeJob.LoginSet { enabled }) is .Err(_) {
+            s.native.login_busy = false
+            s.native.login_note = "Couldn’t update login item."
+            changed = true
+        }
+    }
+    if s.native.update_check_next {
+        s.native.update_check_next = false
+        let ch = updater_channel(s.native.support_dir, s.prefs.update_channel)
+        let origin = updater_origin(ch)
+        let target = updater_target_name(s.native.info)
+        let env_pk = std.sys.Env.var("CRYPT_UPDATE_PUBLIC_KEY") ?? ""
+        let pubkey = if env_pk != "" { env_pk } else { kc_bundled_update_pubkey() }
+        let job = NativeJob.UpdateCheck {
+            support_dir: s.native.support_dir.clone(),
+            channel: ch,
+            origin,
+            version: s.native.info.version.clone(),
+            build: s.native.info.build,
+            target,
+            signed: s.native.info.signed,
+            pubkey_hex: pubkey,
+        }
+        if ntx.try_send(move job) is .Err(_) {
+            updater_apply(mut s.native.update, UpdateResult { status: .Error, message: "Update worker is busy." })
+            changed = true
+        }
+    }
+    if s.native.live && (s.prefs.contact_pictures || s.prefs.gravatar) {
+        let want_c = std.os.macos() && s.prefs.contact_pictures &&
+            (s.native.contacts_status == 3 || s.native.contacts_status == 4)
+        let want_g = s.prefs.gravatar
+        if want_c || want_g {
+            for _i in 0..4u64 {
+                let .Some(email) = face_pop_pending(mut s.native.faces) else { break }
+                if email == "" { continue }
+                let _ = ntx.try_send(NativeJob.FaceLookup { email, use_contacts: want_c, use_gravatar: want_g })
+            }
+        }
+    }
+    faces_flush_spent(mut s.native.faces, mut sh)
+    for _i in 0..16u64 {
+        match nrx.try_recv() {
+            .Ok(reply) => {
+                match move reply {
+                    .LoginStatus { status } => {
+                        s.native.login_status = status
+                        s.native.login_busy = false
+                    }
+                    .LoginSet { code, status } => {
+                        s.native.login_status = status
+                        s.native.login_busy = false
+                        if code == 2 { s.native.login_note = "Approve Crypt in System Settings › Login Items." }
+                        else if code == 0 { s.native.login_note = if s.native.info.bundled { "macOS didn’t allow changing the login item." } else { "Requires Crypt.app." } }
+                        else { s.native.login_note = "" }
+                    }
+                    .Update { result } => updater_apply(mut s.native.update, result)
+                    .Face { email, name, bytes, source } => {
+                        let _ = face_apply(mut s.native.faces, email, name, bytes, source, mut sh)
+                    }
+                }
+                changed = true
+            }
+            _ => break
+        }
+    }
+    changed
+}
+
+/// Handles `CONTACTS_EVENT` when the macOS Contacts permission prompt finishes.
+pub fn native_contacts_updated(mut s: Shell) needs { NativeDesktop } {
+    if !std.os.macos() { return }
+    s.native.contacts_status = NativeDesktop.contacts_status()
+    faces_clear(mut s.native.faces)
+}
+
+/// Background worker loop for blocking native operations (SMAppService XPC, Contacts lookups,
+/// Gravatar fetches, and update feed checks). Never touches `WindowHost` directly.
+pub fn native_worker(rx: std.sync.Channel<NativeJob>, tx: std.sync.Sink<NativeReply>, host: u64)
+    needs { NativeBg, MailWake, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+            std.sys.Time, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs } {
+    loop {
+        let job = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
+        let reply = match move job {
+            .LoginRead => NativeReply.LoginStatus { status: NativeBg.login_status() }
+            .LoginSet { enabled } => {
+                let code = NativeBg.login_set(if enabled { 1 } else { 0 })
+                let status = NativeBg.login_status()
+                NativeReply.LoginSet { code, status }
+            }
+            .UpdateCheck { support_dir, channel, origin, version, build, target, signed, pubkey_hex } => {
+                let result = updater_check(support_dir, channel, origin, version, build, target, signed, pubkey_hex)
+                NativeReply.Update { result }
+            }
+            .FaceLookup { email, use_contacts, use_gravatar } => {
+                let found_name = ""
+                let found_bytes: Vec<u8> = []
+                let source: u8 = 3
+                if use_contacts {
+                    let (cname, cimg) = face_lookup_contacts(email)
+                    found_name = cname
+                    if cimg.len() > 0 {
+                        found_bytes = move cimg
+                        source = 1
+                    } else if found_name != "" {
+                        source = 1
+                    }
+                }
+                if found_bytes.len() == 0 && use_gravatar {
+                    if face_fetch_gravatar(email) is .Some(gimg) {
+                        found_bytes = move gimg
+                        source = 2
+                    }
+                }
+                NativeReply.Face { email, name: found_name, bytes: move found_bytes, source }
+            }
+        }
+        if tx.send(move reply) is .Err(_) { break }
+        if host != 0 { let _ = MailWake.post(host, ui.EV_TICK.to_u64(), 0, 0, 0) }
+    }
+}
+
+/// Settings › General, Pictures, Agents, and Updates (called from `prefs.blood`).
+fn ns_login_note(s: Shell) -> str {
+    if s.native.login_note != "" { return s.native.login_note.clone() }
+    if s.native.login_status == 2 { return "Approve Crypt in System Settings › Login Items." }
+    if !s.native.info.bundled { return "Requires Crypt.app." }
+    ""
+}
+
+fn ns_contacts_note(s: Shell) -> str {
+    if !s.prefs.contact_pictures { return "Off by default. Reads local Contacts only after you allow it." }
+    match s.native.contacts_status {
+        0 => {
+            if s.native.info.bundled { "macOS asks before Crypt can read Contacts." }
+            else { "Requires Crypt.app with Contacts usage permission." }
+        }
+        1 => "Contacts access is restricted on this Mac."
+        2 => "Contacts access is off in System Settings."
+        3 | 4 => "Shows pictures saved for people in Contacts."
+        _ => ""
+    }
+}
+
+fn ns_row_h(note: str, inner: f32) -> f32 {
+    if note == "" { PRF_ROW_H } else { PRF_NOTE_Y + prf_note_h(inner) + 6.0 }
+}
+
+pub fn native_prefs_height(s: Shell, inner: f32) -> f32 {
+    let h: f32 = 0.0
+    // General
+    h += HEADING_H
+    if std.os.macos() {
+        h += ns_row_h(ns_login_note(s), inner)
+        if s.native.login_status == 2 { h += 38.0 }
+        h += ns_row_h("Hide to the Dock and menu bar instead of quitting. Command-Q still quits.", inner)
+    }
+    h += ns_row_h("Checks signed-in accounts in the background while online.", inner)
+    // Pictures
+    h += HEADING_H
+    if std.os.macos() {
+        h += ns_row_h(ns_contacts_note(s), inner)
+    }
+    h += ns_row_h("Off by default. Fetches sender pictures by hashed email address.", inner)
+    // Agents
+    h += HEADING_H
+    h += ns_row_h("Off by default. Holds agent-sent mail for 10 seconds before sending.", inner)
+    h += ns_row_h("Off by default. Lets connected agents change settings and accounts.", inner)
+    // Updates
+    h += updater_prefs_height(s)
+    h
+}
+
+pub fn native_prefs(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
+    prf_heading(k, "general", "General", mut v)
+    system_general_prefs(s, k, mut v)
+    if std.os.macos() {
+        let lnote = ns_login_note(s)
+        let lnh: f32 = if lnote == "" { 0.0 } else { prf_note_h(inner) }
+        prf_switch(s, k, "login-item", "Launch at login", lnote, lnh,
+            s.native.login_status == 1, Act.Native { act: NativeAct.LoginToggle }, mut v)
+        if s.native.login_status == 2 {
+            let open = v.aligned("login-open", .Fill, .Fixed(38.0), 0.0, .Center)
+            let _ = key_button(mut v, "settings", "Open Login Items", 28.0, s, Act.Native { act: NativeAct.LoginOpenSettings })
+            v.end(move open)
+        }
+        prf_switch(s, k, "keep-running", "Keep running when window closes",
+            "Hide to the Dock and menu bar instead of quitting. Command-Q still quits.",
+            prf_note_h(inner), s.prefs.keep_running,
+            Act.Native { act: NativeAct.KeepRunning { on: !s.prefs.keep_running } }, mut v)
+    }
+    prf_switch(s, k, "auto-sync", "Automatic background sync",
+        "Checks signed-in accounts in the background while online.",
+        prf_note_h(inner), s.prefs.auto_sync,
+        Act.Native { act: NativeAct.AutoSync { on: !s.prefs.auto_sync } }, mut v)
+
+    prf_heading(k, "pictures", "Pictures", mut v)
+    if std.os.macos() {
+        let cnote = ns_contacts_note(s)
+        prf_switch(s, k, "contact-pictures", "Contact pictures", cnote, prf_note_h(inner),
+            s.prefs.contact_pictures,
+            Act.Native { act: NativeAct.ContactPictures { on: !s.prefs.contact_pictures } }, mut v)
+    }
+    prf_switch(s, k, "gravatar", "Gravatar",
+        "Off by default. Fetches sender pictures by hashed email address.",
+        prf_note_h(inner), s.prefs.gravatar,
+        Act.Native { act: NativeAct.Gravatar { on: !s.prefs.gravatar } }, mut v)
+
+    prf_heading(k, "agents", "Agents", mut v)
+    prf_switch(s, k, "agent-send", "Allow agents to send mail",
+        "Off by default. Holds agent-sent mail for 10 seconds before sending.",
+        prf_note_h(inner), s.native.agents.allow_send,
+        Act.Native { act: NativeAct.AgentAllowSend { on: !s.native.agents.allow_send } }, mut v)
+    prf_switch(s, k, "agent-manage", "Allow agents to manage settings and accounts",
+        "Off by default. Lets connected agents change settings and accounts.",
+        prf_note_h(inner), s.native.agents.allow_manage,
+        Act.Native { act: NativeAct.AgentAllowManage { on: !s.native.agents.allow_manage } }, mut v)
+
+    updater_prefs(s, k, mut v)
+}
+
+/// Command palette entries for native features.
+pub fn native_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if ql_shelf_ready(s) {
+        let f = s.shelf.files[s.shelf.at]
+        pal_offer(mut table, mut hits, query, "Quick Look file", first_words(f.name, 60), "",
+            "preview space attachment quicklook", Act.Native { act: NativeAct.QuickLookShelf })
+    }
+    pal_offer(mut table, mut hits, query, "Check for updates", "", "",
+        "version upgrade release", Act.Native { act: NativeAct.UpdatePress })
+}

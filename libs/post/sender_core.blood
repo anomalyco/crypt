@@ -1,0 +1,466 @@
+/// Senders: what the person chose about one (Cleanup's keep, the screener's yes and no, the
+/// split its mail is filed in), the mail the screener holds out of the inbox, and what the store
+/// has learned from how the person treats a sender's mail. This file is what those parts share
+/// and the only door the rest of the store uses: the tables (`init_senders`), the choice, the
+/// wire's `SenderGroup`, the log of mail the screener moves, the `SenderChoice` command and the
+/// hooks `post.blood`, `ingest.blood` and `changes.blood` call. Cleanup's groups and filing are
+/// in `sender_groups.blood`, the screener in `sender_screen.blood`, the learned signals in
+/// `sender_adaptive.blood`. Every answer is a function of the store and the caller's clock:
+/// nothing here asks a network or a model.
+namespace post
+
+/// `sender_choice`: one choice per (account, sender). `sender` is folded (`sender_fold`);
+/// `choice` is keep, yes, no, important, feed or other.
+///
+/// `screener`: its one row is there while the screener is on, with when it was turned on. Mail
+/// dated before `since_ms` is never held, and a sender with such mail is no first-time sender.
+///
+/// `screened`: one row per message the screener holds out of the inbox. `boxes_before` and
+/// `boxes_after` are the message's written placements (as `boxes_of` writes them) when it was
+/// taken and as it was left; `op` is the op that logged the move. A row is the screener's only
+/// while the message is exactly as it was left. `screened_back` forgets a message the moment
+/// anything puts it back in an inbox: from then on it is the person's, whatever is done next.
+///
+/// `messages_sender` finds one sender's mail in an account without reading the account.
+///
+/// `sender_signal`: what the person did with a sender's mail, counted, with the weights for and
+/// against engaging (`pos_weight`, `neg_weight`) as they stood at `last_event_ms`.
+///
+/// `thread_viewed`: when a conversation last counted as opened, replied to or starred, so one
+/// state of a conversation counts once.
+///
+/// `sender_dismissal`: a recommendation the person dismissed (`kind` as the wire names it),
+/// until when it stays away, and how many events the sender had then.
+priv const DDL_SENDERS: str = "CREATE TABLE IF NOT EXISTS sender_choice (
+    account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    sender TEXT NOT NULL,
+    choice TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    PRIMARY KEY (account, sender)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS screener (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    since_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS screened (
+    rid INTEGER PRIMARY KEY REFERENCES messages(rid) ON DELETE CASCADE,
+    account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    thread TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    boxes_before TEXT NOT NULL,
+    boxes_after TEXT NOT NULL,
+    op INTEGER NOT NULL,
+    at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS screened_sender ON screened (account, sender, thread);
+CREATE TRIGGER IF NOT EXISTS screened_back AFTER INSERT ON placements
+WHEN EXISTS (SELECT 1 FROM screened WHERE rid = NEW.rid)
+    AND EXISTS (SELECT 1 FROM mailboxes WHERE id = NEW.mailbox AND role = 'inbox')
+BEGIN
+    DELETE FROM screened WHERE rid = NEW.rid;
+END;
+CREATE INDEX IF NOT EXISTS messages_sender ON messages (account, address, date DESC, rid DESC);
+CREATE TABLE IF NOT EXISTS sender_signal (
+    account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    sender TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    opened INTEGER NOT NULL DEFAULT 0,
+    replied INTEGER NOT NULL DEFAULT 0,
+    archived_unopened INTEGER NOT NULL DEFAULT 0,
+    deleted_unopened INTEGER NOT NULL DEFAULT 0,
+    starred_or_pinned INTEGER NOT NULL DEFAULT 0,
+    moved_split INTEGER NOT NULL DEFAULT 0,
+    pos_weight REAL NOT NULL DEFAULT 0.0,
+    neg_weight REAL NOT NULL DEFAULT 0.0,
+    last_event_ms INTEGER NOT NULL DEFAULT 0,
+    first_event_ms INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (account, sender)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS sender_signal_domain ON sender_signal (account, domain);
+CREATE TABLE IF NOT EXISTS thread_viewed (
+    account TEXT NOT NULL,
+    thread TEXT NOT NULL,
+    opened_ms INTEGER NOT NULL DEFAULT 0,
+    replied_ms INTEGER,
+    starred_ms INTEGER,
+    PRIMARY KEY (account, thread),
+    FOREIGN KEY (account, thread) REFERENCES threads(account, id) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sender_dismissal (
+    account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    sender TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    dismissed_ms INTEGER NOT NULL,
+    until_ms INTEGER NOT NULL,
+    events_at_dismiss INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (account, sender, kind)
+) WITHOUT ROWID;"
+
+/// Makes the sender tables in a store that lacks them. Idempotent. `init` calls it after the
+/// store's own checks, so it never touches a database that is not this store.
+pub fn init_senders(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec(DDL_SENDERS)?
+}
+
+/// What the person chose about a sender (the wire's `SenderChoiceKind`): Keep, Cleanup leaves
+/// them out; Yes and No, the screener lets their mail into the inbox or keeps it out; Important,
+/// Feed and Other, the split their mail is filed in.
+@derive(Copy, Eq)
+pub enum sender_Choice {
+    Keep
+    Yes
+    No
+    Important
+    Feed
+    Other
+}
+
+/// The choice as the wire and the `sender_choice` table name it.
+pub fn sender_choice_name(c: sender_Choice) -> str {
+    match c {
+        .Keep => "keep",
+        .Yes => "yes",
+        .No => "no",
+        .Important => "important",
+        .Feed => "feed",
+        .Other => "other",
+    }
+}
+
+/// The choice `name` names; None for a name this build doesn't know.
+pub fn sender_choice_parse(name: str) -> Option<sender_Choice> {
+    if name == "keep" { .Some(sender_Choice.Keep) }
+    else if name == "yes" { .Some(sender_Choice.Yes) }
+    else if name == "no" { .Some(sender_Choice.No) }
+    else if name == "important" { .Some(sender_Choice.Important) }
+    else if name == "feed" { .Some(sender_Choice.Feed) }
+    else if name == "other" { .Some(sender_Choice.Other) }
+    else { .None }
+}
+
+/// Whether the choice files the sender's mail in a split (Important, Feed or Other).
+pub fn sender_choice_splits(c: sender_Choice) -> bool {
+    c == sender_Choice.Important || c == sender_Choice.Feed || c == sender_Choice.Other
+}
+
+/// A sender as every table here keys it: the address without the space around it, ASCII
+/// letters lowered. A stored `messages.address` is lowered as it was given, so it is this key
+/// whenever the envelope gave the bare address.
+pub fn sender_fold(address: str) -> str {
+    lower(address.trim())
+}
+
+/// Whether a folded sender can be kept: 1 to 320 bytes, none a space or a control.
+pub fn sender_valid(sender: str) -> bool {
+    if sender.len() == 0 || sender.len() > 320 { return false }
+    for i in 0..sender.len() {
+        let b: u8 = sender.byte(i)
+        if b <= 32 || b == 127 { return false }
+    }
+    true
+}
+
+/// What the person chose about `sender` (folded) in `account`; None for no choice, and for a
+/// kept choice this build doesn't know.
+pub fn sender_choice(mut db: sqlite.Db, account: str, sender: str) -> Option<sender_Choice> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let .Some(name) = find_text(mut db, "SELECT choice FROM sender_choice WHERE account = ?1 AND sender = ?2", [.Text(account.clone()), .Text(sender.clone())])? else { return .None }
+    sender_choice_parse(name)
+}
+
+/// Keeps the choice about `sender` (folded), or forgets it for None. Only the row: what a choice
+/// does to mail is `sender_decide`.
+pub fn sender_set_choice(mut db: sqlite.Db, account: str, sender: str, choice: Option<sender_Choice>, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    match choice {
+        .Some(c) => exec(mut db, "INSERT INTO sender_choice (account, sender, choice, at_ms) VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT (account, sender) DO UPDATE SET choice = excluded.choice, at_ms = excluded.at_ms",
+            [.Text(account.clone()), .Text(sender.clone()), .Text(sender_choice_name(c)), .UInt(now_ms)])?,
+        .None => exec(mut db, "DELETE FROM sender_choice WHERE account = ?1 AND sender = ?2", [.Text(account.clone()), .Text(sender.clone())])?,
+    }
+}
+
+/// The split a conversation of `category` is listed in: "important" (People), "feed"
+/// (Newsletters) or "other".
+pub fn sender_split(category: str) -> str {
+    if category == "People" { "important" } else if category == "Newsletters" { "feed" } else { "other" }
+}
+
+/// Who a conversation is from: the name and address on its newest message that the person did
+/// not write and that has an address. None when it has no such message.
+pub fn sender_of_thread(mut db: sqlite.Db, account: str, thread: str) -> Option<Person> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT sender, address FROM messages WHERE account = ?1 AND thread = ?2 AND from_me = 0 AND address <> '' ORDER BY date DESC, rid DESC LIMIT 1")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    st.bind_text(2, thread)?
+    if !st.step()? { return .None }
+    .Some(Person { name: st.text(0)?, address: st.text(1)? })
+}
+
+/// One sender's conversations in an account: the wire's `SenderGroup`, for Cleanup and for the
+/// screener's list. `conversations` is newest first; `unread` counts those with something
+/// unread; `latest_ms` and `subject` are the newest one's.
+pub struct sender_Group {
+    account: str
+    sender: str
+    name: str
+    conversations: Vec<str>
+    unread: i64
+    latest_ms: i64
+    subject: str
+}
+
+/// Keep the message and conversation beside the offer. Acting on it still
+/// goes through the reader's confirmation and held-submission path.
+pub struct sender_List {
+    id: str
+    thread: str
+    offer: detail_Unsubscribe
+}
+
+pub fn sender_list_offer(mut db: sqlite.Db, account: str, sender: str) -> Option<sender_List>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT m.rid, m.id, m.thread FROM messages m
+        WHERE account=?1 AND address=?2 AND from_me=0
+          AND EXISTS(SELECT 1 FROM slots s WHERE s.mailbox=?3 AND s.account=m.account AND s.thread=m.thread)
+          AND NOT EXISTS(SELECT 1 FROM placements p JOIN mailboxes b ON b.id=p.mailbox
+              WHERE p.rid=m.rid AND b.role IN ('trash','junk','sent','drafts'))
+        ORDER BY m.date DESC, m.rid DESC LIMIT 10")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    st.bind_text(2, sender)?
+    st.bind_text(3, mailbox_id(account, "all"))?
+    let page = detail_page(mut db)?
+    while st.step()? {
+        let .Some(facts) = detail_message_facts(mut db, page, st.int(0)?)? else { continue }
+        let .Some(offer) = detail_unsubscribe_parse(facts.list_unsubscribe, facts.one_click) else { continue }
+        let list = detail_list_key(offer)
+        // Do not fall through to a different list from the same address.
+        if detail_unsubscribe_pending(mut db, account, sender, list)? ||
+            detail_unsubscribe_done(mut db, account, sender, list)? is .Some(_) { return .None }
+        return .Some(sender_List { id: st.text(1)?, thread: st.text(2)?, offer })
+    }
+    .None
+}
+
+pub fn sender_write_list(list: Option<sender_List>, mut out: Out) {
+    let .Some(item) = list else { out.field_null("unsubscribe"); return }
+    out.key("unsubscribe")
+    out.list()
+    out.text(item.id)
+    out.text(item.thread)
+    detail_write_unsubscribe(mut out, item.offer, .None)
+    out.end_list()
+}
+
+/// Writes one SenderGroup and the newest eligible list action, if any.
+pub fn sender_write_group(mut db: sqlite.Db, g: sender_Group, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    out.obj()
+    out.field_text("account", g.account)
+    out.field_text("sender", g.sender)
+    out.field_text("name", g.name)
+    out.key("conversations")
+    out.list()
+    for id in g.conversations {
+        out.text(id)
+    }
+    out.end_list()
+    out.field_int("unread", g.unread)
+    out.field_int("latest_ms", g.latest_ms)
+    out.field_text("subject", g.subject)
+    sender_write_list(sender_list_offer(mut db, g.account, g.sender)?, mut out)
+    out.end_obj()
+}
+
+/// `"name": value` for a real number, with six decimals and no exponent. What is no number, or
+/// is too large to be a score, is written as 0, so the answer stays JSON.
+pub fn sender_field_real(mut out: Out, name: str, value: f64) {
+    let finite: bool = value == value && value < 1000000000.0 && value > -1000000000.0
+    let size: f64 = if !finite { 0.0 } else if value < 0.0 { 0.0 - value } else { value }
+    let millionths: i64 = (size * 1000000.0 + 0.5).to_i64()
+    let whole: i64 = millionths / 1000000
+    let part: i64 = millionths % 1000000
+    let text: str = if finite && value < 0.0 && millionths > 0 { "-${whole}." } else { "${whole}." }
+    let digits: str = "${part}"
+    let width: u64 = digits.len()
+    while width < 6 {
+        text.push("0")
+        width += 1
+    }
+    text.push(digits)
+    out.field_raw(name, text)
+}
+
+/// SQL for a message's written placements exactly as `boxes_of` gives them, for comparing with a
+/// kept `boxes_after` inside a query. `rid` is the SQL expression of the message's rid
+/// ("s.rid").
+pub fn sender_boxes_sql(rid: str) -> str {
+    "coalesce((SELECT group_concat(mailbox, char(10)) FROM (SELECT p.mailbox AS mailbox FROM placements p JOIN mailboxes b ON b.id = p.mailbox WHERE p.rid = ${rid} AND b.role NOT IN ('all', 'flagged') ORDER BY p.mailbox)), '')"
+}
+
+/// `boxes` (as `boxes_of` writes them) without mailbox `id`.
+pub fn sender_boxes_less(boxes: str, id: str) -> str {
+    let kept: Vec<str> = []
+    for part in boxes.split("\n") {
+        if part.len() > 0 && part != id { kept.push(part.clone()) }
+    }
+    std.text.join(kept, "\n")
+}
+
+/// Logs a mail change the screener makes as the op a person's own change would be (`kind`
+/// 'mail'), so the ops log, an undo and an account's removal treat it as any other. `verb` is
+/// 'archive' for mail taken out of an inbox and 'label' (with `dest` the inbox) for mail put
+/// back; `scope` is the list it was taken from. Answers the op.
+pub fn sender_log_op(mut db: sqlite.Db, verb: str, dest: str, scope: str, now_ms: u64, conversations: i64) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "INSERT INTO ops (kind, verb, dest, scope, at_ms, conversations) VALUES ('mail', ?1, ?2, ?3, ?4, ?5)",
+        [.Text(verb.clone()), .Text(dest.clone()), .Text(scope.clone()), .UInt(now_ms), .Int(conversations)])?
+    db.last_insert_rowid()
+}
+
+/// One message of a logged op: its written placements before and after. Its flags are logged
+/// as they are, unchanged: the screener never touches a flag.
+pub fn sender_log_item(mut db: sqlite.Db, op: i64, rid: i64, boxes_before: str, boxes_after: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "INSERT INTO op_items (op, rid, account, thread, message, unread_before, unread_after, starred_before, starred_after, boxes_before, boxes_after, outcome)
+        SELECT ?1, rid, account, thread, id, unread, unread, starred, starred, ?3, ?4, 'done' FROM messages WHERE rid = ?2",
+        [.Int(op), .Int(rid), .Text(boxes_before.clone()), .Text(boxes_after.clone())])?
+}
+
+/// Does what a choice means, in the caller's transaction: keeps it (or forgets it for None); a
+/// yes puts back in the inbox what the screener still holds of the sender's, and a no lets the
+/// screener's list go of it; a split choice, made or taken back, files the sender's
+/// conversations again. `sender` is folded. The mail revision moves once, and only when mail or
+/// a list changed.
+pub fn sender_decide(mut db: sqlite.Db, account: str, sender: str, choice: Option<sender_Choice>, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let prior: Option<sender_Choice> = sender_choice(mut db, account, sender)?
+    sender_set_choice(mut db, account, sender, choice, now_ms)?
+    let changed: u64 = 0
+    let refile: bool = false
+    if prior is .Some(p) {
+        refile = sender_choice_splits(p)
+    }
+    if choice is .Some(c) {
+        if c == sender_Choice.Yes {
+            changed += ss_decided(mut db, account, sender, true, now_ms)?
+        } else if c == sender_Choice.No {
+            changed += ss_decided(mut db, account, sender, false, now_ms)?
+        }
+        if sender_choice_splits(c) {
+            sa_split_moved(mut db, account, sender, c, now_ms)?
+            refile = true
+        }
+    }
+    if refile {
+        changed += sg_refile(mut db, account, sender)?
+    }
+    if changed > 0 {
+        let _ = bump(mut db)?
+    }
+}
+
+/// `SenderChoice`: `{account, sender, choice}` with `choice` keep, yes, no, important, feed,
+/// other, or null to take the choice back. Invalid for an unknown account, a sender that is no
+/// address, and a choice this build doesn't know. Answers `Configured`.
+pub fn sender_choose(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account: str = want_text(args, "account")?
+    let sender: str = sender_fold(want_text(args, "sender")?)
+    if !account_exists(mut db, account)? || !sender_valid(sender) { fail invalid() }
+    let choice: Option<sender_Choice> = .None
+    if opt_text(args, "choice")? is .Some(name) {
+        let .Some(c) = sender_choice_parse(name) else { fail invalid() }
+        choice = .Some(c)
+    }
+    sender_decide(mut db, account, sender, choice, now_ms)?
+    out.text("Configured")
+}
+
+/// The sender commands that change the store (`post.writes`).
+pub fn sender_writes(name: str) -> bool {
+    name == "SenderChoice" || name == "Screener" || name == "ApplyRecommendation" || name == "DismissRecommendation"
+}
+
+/// Does the sender command `name` and answers true; false for a command that is not one
+/// (`post.route` asks before it refuses a name).
+pub fn sender_route(mut db: sqlite.Db, name: str, args: std.json.Value, now_ms: u64, mut out: Out) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if name == "SenderGroups" {
+        sg_sender_groups(mut db, args, now_ms, mut out)?
+        return true
+    }
+    if name == "SenderChoice" {
+        sender_choose(mut db, args, now_ms, mut out)?
+        return true
+    }
+    if name == "Screener" {
+        ss_screener(mut db, args, now_ms, mut out)?
+        return true
+    }
+    if name == "ScreenedSenders" {
+        ss_screened_senders(mut db, args, now_ms, mut out)?
+        return true
+    }
+    if name == "Recommendations" {
+        sa_recommendations(mut db, args, now_ms, mut out)?
+        return true
+    }
+    if name == "SenderInsights" {
+        sa_sender_insights(mut db, args, now_ms, mut out)?
+        return true
+    }
+    if name == "ApplyRecommendation" {
+        sa_apply_recommendation(mut db, args, now_ms, mut out)?
+        return true
+    }
+    if name == "DismissRecommendation" {
+        sa_dismiss_recommendation(mut db, args, now_ms, mut out)?
+        return true
+    }
+    false
+}
+
+/// `in_store` calls this for every message it stores, after the message, its placement and its
+/// contacts are written and before `refresh_thread`. The conversation is filed where the
+/// person's split choice for its sender says (only an account with such a choice pays for the
+/// look). Screening runs separately, after provider placement and inbox rules.
+pub fn sender_arrived(mut db: sqlite.Db, account: str, thread: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if has_row(mut db, "SELECT 1 FROM sender_choice WHERE account = ?1 AND choice IN ('important', 'feed', 'other')", [.Text(account.clone())])? {
+        let _ = sg_file_thread(mut db, account, thread)?
+    }
+}
+
+/// `Open` calls this once the conversation is open: the person opened mail from its sender.
+pub fn sender_opened(mut db: sqlite.Db, account: str, thread: str, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    sa_opened(mut db, account, thread, now_ms)?
+}
+
+/// Only accepted replies count. A scheduled, undone or rejected message
+/// has not been sent. The owning worker calls this before retiring its draft.
+pub fn sender_sent(mut db: sqlite.Db, op: i64, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let account: str = ""
+    let thread: str = ""
+    {
+        let st = db.prepare("SELECT account, thread FROM drafts WHERE id = (SELECT draft FROM outbox WHERE id=?1) AND mode IN ('Reply', 'ReplyAll') AND thread IS NOT NULL")?
+        defer { let _ = try st.close() }
+        st.bind_int(1, op)?
+        if !st.step()? { return }
+        account = st.text(0)?
+        thread = st.text(1)?
+    }
+    sa_replied(mut db, account, thread, now_ms)?
+}
+
+/// A single-conversation action calls this before it changes anything: the sender to charge
+/// if `verb` (an op's verb) archives or trashes a conversation the person has not opened as it
+/// now is; "" for any other verb and any other conversation.
+pub fn sender_unopened(mut db: sqlite.Db, account: str, thread: str, verb: str) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if verb != "archive" && verb != "trash" { return "" }
+    sa_unopened(mut db, account, thread)?
+}
+
+/// A single-conversation action calls this once it has changed mail: an archive or a trash of
+/// unopened mail counts against `unopened` (what `sender_unopened` answered), a star counts for
+/// the conversation's sender.
+pub fn sender_acted(mut db: sqlite.Db, account: str, thread: str, verb: str, unopened: str, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if verb == "star" {
+        sa_starred(mut db, account, thread, now_ms)?
+    } else if unopened.len() > 0 && (verb == "archive" || verb == "trash") {
+        sa_dismissed_unopened(mut db, account, unopened, verb == "trash", now_ms)?
+    }
+}

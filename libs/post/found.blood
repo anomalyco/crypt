@@ -1,0 +1,124 @@
+namespace post
+
+/// A search knows only the provider's copy IDs. After reading the missing
+/// messages, resolve them to local keys in one snapshot. No read transaction
+/// is held while waiting for a provider.
+pub struct ServerMatches {
+    account: str
+    keys: Vec<str> = []
+    partial: bool = false
+    skipped: str = ""
+}
+
+pub fn searched_mail(mut db: sqlite.Db, scope: Scope, sources: Vec<ServerMatches>, mut out: Out)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let ran = false
+    let requested = Out.new()
+    requested.list()
+    for one in sources {
+        if one.skipped != "" { continue }
+        ran = true
+        for key in one.keys { requested.key_value(one.account, key) }
+    }
+    requested.end_list()
+    let messages: Vec<Key> = []
+    let threads: Vec<Key> = []
+    let seen: Map<str, bool> = Map.new()
+    let incomplete: Map<str, bool> = Map.new()
+    if ran {
+        let st = db.prepare("SELECT DISTINCT m.account,m.id,m.thread,t.date FROM json_each(?1) k
+            JOIN copies c ON c.account=json_extract(k.value,'$.account') AND c.key=json_extract(k.value,'$.id')
+            JOIN messages m ON m.account=c.account AND m.rid=c.rid
+            JOIN threads t ON t.account=m.account AND t.id=m.thread
+            ORDER BY t.date DESC,m.account,m.thread,m.id")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, requested.finish())?
+        while st.step()? {
+            let account = st.text(0)?
+            let thread = st.text(2)?
+            let k = "${account.len()}:${account}:${thread}"
+            messages.push(Key { account: account.clone(), id: st.text(1)? })
+            if !seen.contains(k) {
+                seen.insert(k, true)
+                threads.push(Key { account, id: thread })
+            }
+        }
+    }
+    out.obj()
+    out.key("ServerSearch")
+    out.obj()
+    out.field_bool("ran", ran)
+    out.key("messages")
+    out.list()
+    for msg in messages { out.key_value(msg.account, msg.id) }
+    out.end_list()
+    out.key("hits")
+    out.list()
+    for key in threads {
+        let account = key.account
+        let row = q_load_summary(mut db, mailbox_id(account, "all"), "all", account, key.id)?
+        if row is .None { row = q_load_summary(mut db, mailbox_id(account, "junk"), "junk", account, key.id)? }
+        if row is .None { row = q_load_summary(mut db, mailbox_id(account, "trash"), "trash", account, key.id)? }
+        let .Some(summary) = row else { incomplete.insert(account.clone(), true); continue }
+        out.obj()
+        out.key("row")
+        q_write_summary_data(summary, mut out)
+        out.field_raw("matches", "{\"subject\":[],\"sender\":[],\"participants\":[],\"preview\":[],\"addresses\":[],\"body\":null}")
+        out.field_bool("server", true)
+        out.end_obj()
+    }
+    out.end_list()
+    out.key("searched")
+    out.list()
+    for one in sources { if one.skipped == "" { out.text(one.account) } }
+    out.end_list()
+    out.key("partial")
+    out.list()
+    for one in sources {
+        if one.skipped == "" && (one.partial || incomplete.contains(one.account)) { out.text(one.account) }
+    }
+    out.end_list()
+    out.key("not_searched")
+    out.list()
+    let st = db.prepare("SELECT id,kind FROM accounts WHERE ?1='' OR id=?1 ORDER BY ordinal,id")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, scope.account)?
+    while st.step()? {
+        let account = st.text(0)?
+        let kind = st.text(1)?
+        let reason = if kind == "gmail" || kind == "imap" { "offline" } else { "noProviderSearch" }
+        for one in sources { if one.account == account { reason = one.skipped.clone(); break } }
+        if reason == "" { continue }
+        out.list()
+        out.text(account)
+        out.text(reason)
+        out.end_list()
+    }
+    out.end_list()
+    out.end_obj()
+    out.end_obj()
+}
+
+/// `@live-account:` is a filter on the unified live search, not a mailbox.
+pub fn server_scope(mut db: sqlite.Db, id: str) -> Scope needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if id == "@everywhere" { return Scope { id: id.clone(), role: "all", account: "", name: "Everywhere" } }
+    if id == "@spam" { return scope_of(mut db, "@junk")? }
+    if id == "@inbox" { return scope_of(mut db, "@inboxes")? }
+    if id.starts_with("@live-account:") {
+        if id.len() == 14 { fail invalid() }
+        return scope_of(mut db, mailbox_id(id[14..id.len()], "all"))?
+    }
+    // Spaces are local: a provider search would include accounts outside the group.
+    if space_scope(id) { fail invalid() }
+    scope_of(mut db, id)?
+}
+
+pub fn search_request(mut db: sqlite.Db, args: std.json.Value) -> (str, Scope, u64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let text = want_text(args, "text")?
+    if text.len() > 2048 || text.trim() == "" { fail invalid() }
+    for i in 0..text.len() { if text.byte(i) < 32 || text.byte(i) == 127 { fail invalid() } }
+    let count = want_uint(args, "limit")?
+    let scope = server_scope(mut db, want_text(args, "scope")?)?
+    (text.clone(), move scope, std.num.max<u64>(1, std.num.min<u64>(count, 200)))
+}

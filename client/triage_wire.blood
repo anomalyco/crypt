@@ -1,0 +1,245 @@
+/// Picked conversations go to the service together. Each answer belongs to one undo ticket,
+/// even if the person has since moved on or pressed Z.
+namespace crypt
+
+/// The conversations in the order they were picked from the list.
+fn tw_keys(keys: Vec<Key>) -> str {
+    let items: Vec<str> = []
+    for key in keys { items.push(wire_key_json(key)) }
+    let joined = std.text.join(items, ",")
+    "[${joined}]"
+}
+
+/// The change to every conversation. A pin has its own command; a label made is only an undo.
+fn tw_action(deed: Deed) -> str {
+    match deed {
+        .Archive => wire_verb(.Archive)
+        .Trash => wire_verb(.Trash)
+        .Spam { on } => "{\"Spam\":${on}}"
+        .Read { on } => wire_verb(.Read { on })
+        .Star { on } => wire_verb(.Star { on })
+        .Label { id, on } => "{\"Label\":{\"collection\":${std.json.encode(id)},\"apply\":${on}}}"
+        .Move { id } => "{\"Move\":{\"collection\":${std.json.encode(id)}}}"
+        .Pin { .. } | .Made { .. } => ""
+    }
+}
+
+/// A retry still acts where the conversations were chosen, at the newest known revision.
+pub fn triage_command(s: Shell, r: Req) -> str {
+    match r.kind {
+        .PickSearch { text, after, .. } => "{\"SearchSelection\":{\"filing\":true,\"text\":${std.json.encode(text)},\"scope\":${std.json.encode(triage_scope(s))},\"after\":${std.json.encode(after)}}}"
+        .Bulk { deed, scope, keys, snapshot, .. } => {
+            let revision = snapshot ?? s.net.revision
+            if deed is .Pin { on } { return "{\"Pin\":{\"revision\":${revision},\"keys\":${tw_keys(keys)},\"on\":${on}}}" }
+            let action = tw_action(deed)
+            if action == "" { return "" }
+            "{\"SubmitMailKeys\":{\"scope\":${std.json.encode(scope)},\"revision\":${revision},\"action\":${action},\"keys\":${tw_keys(keys)}}}"
+        }
+        .MakeLabel { account, name, snapshot, .. } => {
+            let bound = if snapshot is .Some(rev) { ",\"revision\":${rev}" } else { "" }
+            "{\"CreateLabel\":{\"account\":${std.json.encode(account)},\"name\":${std.json.encode(name)}${bound}}}"
+        }
+        .UndoPin { op } => "{\"UndoPin\":${op}}"
+        .UndoLabel { op } => "{\"UndoLabel\":${op}}"
+        _ => ""
+    }
+}
+
+/// Whether a `Changed` notice is the echo of our own bulk action: the service says a change to
+/// every client before it answers the command that made it, so the action is the request in
+/// flight, and the notice names none but its conversations. Those are already shown.
+pub fn triage_echo(s: Shell, threads: std.json.Value) -> bool {
+    let n = length(threads)
+    if n == 0 { return false }
+    let .Some(r) = s.net.flying else { return false }
+    if r.kind is .Bulk { keys, .. } {
+        for i in 0..n {
+            if !key_in(keys, wire_key(wire_at(threads, i))) { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// Keep the action for Z, or put the rows back if they didn't leave. Only reword its own notice.
+fn tw_bulk(mut s: Shell, deed: Deed, count: u64, ticket: u64, tag: str, data: std.json.Value) -> bool {
+    let took = wire_ticket(s, ticket) is .Some(i) && s.undo[i].took()
+    let ours = notice_of(s, ticket)
+    if tag == "NoChange" {
+        if took {
+            wire_rollback(mut s, Key {}, Verb.Archive, ticket)
+            list_refresh(mut s)
+        } else {
+            // An in-place mark was already as asked. Leave it that way, with nothing to undo.
+            wire_action(mut s, ticket, 0)
+        }
+        if ours {
+            let words = deed_partial(s, deed, 0, count)
+            s.say(words, .Quiet, "", .Nothing, 4000)
+        }
+        return true
+    }
+    if deed is .Pin { .. } {
+        if tag == "Action" && data is .Number { value } {
+            let op = std.num.parse_i64(value.text) ?? 0
+            if op == 0 { return false }
+            wire_action(mut s, ticket, op)
+            // Pinned rows lead the inbox: the list is read again, and the cursor's row shown.
+            s.feed.reveal_next = true
+            list_refresh(mut s)
+            return true
+        }
+        return false
+    }
+    if tag != "Bulk" || !(data is .Object { .. }) { return false }
+    let op = wire_signed(data, "op")
+    let done = wire_num(data, "conversations")
+    if op == 0 { return false }
+    wire_action(mut s, ticket, op)
+    if took && done < count {
+        list_refresh(mut s)
+        if ours {
+            let words = deed_partial(s, deed, done, count)
+            s.say(words, .Quiet, "Undo", .Undo, 5000)
+        }
+    }
+    true
+}
+
+/// Name the new label at once. Making it and putting it on mail are two steps Z can take back.
+fn tw_made(mut s: Shell, id: str, name: str, account: str, op: i64) {
+    s.dir.places.push(Place { id: id.clone(), name: name.clone(), account: account.clone(), role: "custom" })
+    request(mut s, .Directory)
+    if op == 0 { return }
+    let ticket = s.next_ticket
+    s.next_ticket += 1
+    let batch = Batch { deed: .Made { id: id.clone(), name: name.clone() } }
+    if s.undo.len() >= 50 { let _ = s.undo.remove(0) ?? UndoItem {} }
+    s.undo.push(UndoItem { ticket, op, batch: .Some(move batch) })
+}
+
+/// Finish the command that was asked, or let the ordinary refusal path handle an unexpected reply.
+pub fn triage_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) -> bool {
+    match kind {
+        .PickSearch { ticket, revision, text, .. } => return picks_search_answer(mut s, ticket, revision, text, tag, data)
+        .Bulk { deed, keys, ticket, .. } => return tw_bulk(mut s, deed, keys.len(), ticket, tag, data)
+        .MakeLabel { account, name, scope, keys, move_to, snapshot } => {
+            if tag != "Label" || !(data is .Object { .. }) { return false }
+            let id = wire_string(field(data, "label"))
+            if id == "" { return false }
+            tw_made(mut s, id, name, account, wire_signed(data, "undo"))
+            if snapshot is .Some(prior) {
+                // Creating the label consumes exactly one revision. Only continue
+                // on that transition, and only for the still-active selection.
+                let next = wire_num(data, "revision")
+                let current = s.picks.whole == snapshot && s.picks.keys.len() == keys.len()
+                if current {
+                    for i in 0..keys.len() {
+                        if !s.picks.keys[i].same(keys[i]) { current = false; break }
+                    }
+                }
+                if !current || next != prior + 1 || s.net.revision > next {
+                    s.say("Label created. Select the messages again to apply it.", .Quiet, "Undo", .Undo, 5000)
+                    return true
+                }
+                s.net.revision = next
+                s.picks.whole = .Some(next)
+            }
+            if keys.len() > 0 {
+                let deed: Deed = if move_to { .Move { id } } else { .Label { id, on: true } }
+                triage_run(mut s, deed, scope, keys)
+            } else {
+                let words = deed_said(s, .Made { id, name: name.clone() })
+                s.say(words, .Quiet, "Undo", .Undo, 5000)
+            }
+        }
+        .UndoPin { .. } => {
+            if tag != "Configured" && tag != "Undone" { return false }
+            s.feed.reveal_next = true
+            list_refresh(mut s)
+        }
+        .UndoLabel { name, .. } => {
+            if tag != "Label" { return false }
+            request(mut s, .Directory)
+            s.say("Removed label “${name}”", .Quiet, "", .Nothing, 3500)
+        }
+        _ => return false
+    }
+    true
+}
+
+/// A refused change goes back once. A refused undo needs the service's list and labels again.
+pub fn triage_failed(mut s: Shell, r: Req, err: std.json.Value) -> str {
+    match r.kind {
+        .PickSearch { ticket, .. } => {
+            if s.picks.pending == ticket { s.picks = Picks {} }
+            "Couldn’t select every result. Search again."
+        }
+        .Bulk { ticket, .. } => {
+            wire_rollback(mut s, Key {}, Verb.Archive, ticket)
+            refusal_words(err, "")
+        }
+        .MakeLabel { name, .. } => refusal_words(err, name)
+        .UndoPin { .. } | .UndoLabel { .. } => {
+            list_refresh(mut s)
+            request(mut s, .Directory)
+            if r.kind is .UndoLabel { name, .. } { return refusal_words(err, name) }
+            refusal_words(err, "")
+        }
+        _ => ""
+    }
+}
+
+/// A late answer must not select rows after the person has pressed Escape,
+/// changed the query, or picked one of the rows by hand.
+fn picks_search_answer(mut s: Shell, ticket: u64, revision: u64, query: str,
+                       tag: str, data: std.json.Value) -> bool {
+    if s.picks.pending != ticket { return true }
+    if !triage_searching(s) || s.search.asked != query || revision != s.net.revision {
+        s.picks = Picks {}
+        s.say("Search results changed. Select again.", .Quiet, "", .Nothing, 3500)
+        return true
+    }
+    if tag != "SearchSelection" || !(data is .List { .. }) { return false }
+    let count = length(data)
+    if count == 0 || count > 100000 || (!s.search.more && count != s.search.total) ||
+            (s.search.more && count <= s.search.total) { return false }
+    let selected = Picks { whole: .Some(revision) }
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..count {
+        let entry = wire_at(data, i)
+        if length(entry) != 3 && length(entry) != 5 { return false }
+        let key = wire_key(wire_at(entry, 0))
+        if key.none() || key.account == "" || key.id == "" { return false }
+        let .Bool { value: unread } = wire_at(entry, 1) else { return false }
+        let .Bool { value: star } = wire_at(entry, 2) else { return false }
+        let member = pk_member(key)
+        if seen.contains(member) { return false }
+        seen.insert(member, true)
+        if unread { selected.unread += 1 }
+        if !star { selected.unstarred += 1 }
+        if length(entry) == 5 {
+            let .Bool { value: pin } = wire_at(entry, 3) else { return false }
+            if !pin { selected.unpinned += 1 }
+            let labels = wire_at(entry, 4)
+            if !(labels is .List { .. }) { return false }
+            for j in 0..length(labels) {
+                let id = wire_string(wire_at(labels, j))
+                if id == "" { return false }
+                let before = selected.labels.lookup(id) ?? 0
+                selected.labels.insert(id, before + 1)
+            }
+        } else {
+            // Older services return just read and star flags. Adding a pin or
+            // label is safe when the state of an off-page row is unknown.
+            selected.unpinned += 1
+        }
+        selected.keys.push(move key)
+    }
+    for row in s.rows {
+        if row.kind == RowKind.Thread && !seen.contains(pk_member(row.key)) { return false }
+    }
+    s.picks = move selected
+    s.say("${fmt_count(count)} selected", .Quiet, "", .Nothing, 3000)
+    true
+}

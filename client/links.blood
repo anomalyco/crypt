@@ -1,0 +1,30 @@
+namespace crypt
+
+/// A mail link can fill in editable fields, never a sender, file or send action.
+/// The same parser handles a reader click and a URL delivered by the system.
+fn compose_link(mut s: Shell, url: str) {
+    let .Some(mail) = letter.mailto(url) else {
+        s.say("This email address isn’t valid.", .Warn, "", .Nothing, 4000)
+        return
+    }
+    if s.draft.open { return }
+    let account = red_account(s)
+    red_begin(mut s, ComposeAsk { mode: .New, account, mail: .Some(mail.clone()) })
+}
+
+fn fill_link(mut s: Shell, mail: letter.Mailto) {
+    s.draft.to.set(mail.to)
+    s.draft.cc.set(mail.cc)
+    s.draft.bcc.set(mail.bcc)
+    s.draft.bcc_open = mail.bcc != ""
+    s.draft.subject.set(mail.subject)
+    scribe.set_text(mut s.draft.body, mail.body)
+    if red_has_text(s.draft) { draft_edited(mut s) }
+    s.focus_next = if mail.to == "" { fid_to() } else if mail.subject == "" { fid_subject() } else { fid_body() }
+}
+
+/// Only a person's explicit Open in the reader can reach the browser.
+fn follow_link(mut s: Shell, url: str, headless: bool) needs { NativeDesktop } {
+    if paper.openable_web(url) && (headless || NativeDesktop.open_link(url) == 1) { return }
+    s.say("Couldn’t open this link.", .Warn, "", .Nothing, 4000)
+}

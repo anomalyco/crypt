@@ -1,0 +1,516 @@
+/// File › Print…: the conversation being read, on light paper, as the reader shows it (the
+/// Rust app's native/print.rs and print.rs). Its subject once at the top. Each unfolded
+/// message prints with its header (From, To, Cc, Date) over its text and its files' names;
+/// each folded one prints as one line: who, when, how it starts. Nothing is fetched to print
+/// and nothing loads: a message whose text is not here prints its start and says so.
+///
+/// A message's text is the document the reader already holds (`Message.doc`, libs/paper): its
+/// blocks and runs set again in the page's own type, the ones the reader shows and the ones
+/// past its node budget alike. Quotations keep their bars, lists their markers, tables their
+/// cells; a web link's address is printed after its words, since paper takes no press.
+///
+/// `print_plan` makes the whole printout as plain data (printing_wire.blood) and reads
+/// nothing but the model. The Mac's print view (mac/printing.m) lays that out, breaks it into
+/// pages and draws it. `print_conversation` shows the system's print panel, on the person's
+/// own Print… in a real window and nowhere else; `print_rehearse` is what a capture does in
+/// its place: the same pages laid out, no panel and no print job.
+namespace crypt
+
+/// Reader points to points on paper: the reader's 15 pt text is set at 10.5 pt.
+const PR_SCALE: f32 = 0.7
+/// The page's own type: a header's rows, a folded line, a note; the subject over them.
+const PR_BODY: f32 = 10.5
+const PR_TITLE: f32 = 15.0
+/// A files line, and the address printed after a link's words.
+const PR_FINE: f32 = 9.5
+const PR_NOTE: f32 = 8.5
+/// Extra space between the lines of running text, and between tighter ones.
+const PR_LEAD: f32 = 2.5
+const PR_LEAD_TIGHT: f32 = 1.5
+/// Where a header row's value starts, past its key.
+const PR_KEY_W: f32 = 38.0
+/// One quotation's step, and a list level's marker column at least.
+const PR_QUOTE: f32 = 9.0
+const PR_LIST: f32 = 15.0
+/// A band's room beside its words, and over and under them; preformatted text's.
+const PR_BAND_X: f32 = 8.0
+const PR_BAND_Y: f32 = 4.0
+const PR_WELL_Y: f32 = 5.0
+/// The printout's own ink (0xRRGGBB): its words, a header's keys and the notes, a folded
+/// line and a files line, the rule between messages and the one over a folded line.
+const PR_TEXT: u32 = 0x1d1d1f
+const PR_QUIET: u32 = 0x6e6e73
+const PR_SOFT: u32 = 0x424245
+const PR_RULE: u32 = 0xd2d2d7
+const PR_HAIR: u32 = 0xe5e5ea
+/// The paper a capture rehearses on: US Letter, in points.
+const PR_LETTER_W: u64 = 612
+const PR_LETTER_H: u64 = 792
+
+/// What the builder carries from one paragraph to the next.
+struct PrState {
+    plan: PrintPlan
+    /// The room the band above keeps under its words: the next paragraph stands that much lower.
+    under: f32 = 0.0
+    /// The band the last paragraph stands in (0: none) and how deep it is quoted: a neighbour
+    /// in the same band may join it.
+    band: u32 = 0
+    band_quote: u8 = 0
+    /// Tables begun so far, and the one still open: the cell after its last, its columns and
+    /// its rows already set. A table the reader split at its node budget prints as one.
+    tables: u16 = 0
+    table_end: u64 = 0
+    table_cols: u64 = 0
+    table_rows: u64 = 0
+    table_live: bool = false
+}
+
+/// Opens a paragraph `gap` points under the one before it; false when the plan is full. A
+/// paragraph in a band keeps the band's room over and under its words. One that asks to join
+/// (`PW_JOIN`) and stands under the same band, as deep in quotations, is one sheet with it:
+/// it keeps no room against it, and the print view paints the space between the two.
+fn pr_open(mut st: PrState, a: PrintPara, gap: f32) -> bool {
+    let banded = a.kind == PW_KIND_TEXT && a.fill != 0
+    let joined = banded && (a.flags & PW_JOIN) != 0 && a.fill == st.band && a.quote == st.band_quote
+    let before = if joined { gap } else if banded { gap + st.under + a.pad } else { gap + st.under }
+    st.under = if banded { a.pad } else { 0.0 }
+    st.band = if banded { a.fill } else { 0 }
+    st.band_quote = a.quote
+    if a.kind != PW_KIND_CELL { st.table_live = false }
+    st.plan.para(PrintPara { before, flags: if joined { a.flags } else { a.flags & ~PW_JOIN }, ..a })
+}
+
+/// The printout's own words: the page's regular face in one ink.
+fn pr_plain(size: f32, color: u32) -> PrintInk { PrintInk { size, color } }
+
+/// A size in reader points as points on paper, within what reads.
+fn pr_size(reader_pt: f32) -> f32 {
+    let pt = reader_pt * PR_SCALE
+    if pt < 6.0 { 6.0 } else if pt > 30.0 { 30.0 } else { pt }
+}
+
+/// The space over a block: the reader's own steps, in the page's measure.
+fn pr_gap(gap: u8) -> f32 {
+    match gap {
+        0 => 0.0
+        1 => 3.5
+        2 => 7.5
+        3 => 14.0
+        _ => 7.5
+    }
+}
+
+/// One quiet line under what it is about.
+fn pr_note(mut st: PrState, text: str, gap: f32) {
+    if pr_open(mut st, PrintPara { lead: PR_LEAD_TIGHT }, gap) { st.plan.words(pr_plain(PR_BODY, PR_QUIET), text) }
+}
+
+/// How a run of a document is set on paper: the reader's own choices (libs/paper's drawing
+/// stage) on a light page. A sender's colour stays wherever it reads on what is under it
+/// (`ground`); a link is in the link's ink and underlined, since it cannot be pressed; a
+/// picture's description is quiet; a table's heading cell (`head`) is semibold.
+fn pr_ink(doc: paper.Document, r: paper.Run, kind: paper.BlockKind, quoted: bool, head: bool, ground: u32, pal: paper.Palette) -> PrintInk {
+    let live = r.link > 0 && (r.link - 1).to_u64() < doc.links.len() && doc.links[(r.link - 1).to_u64()].kind.opens()
+    let picture = r.image > 0
+    let mono = (r.flags & paper.INK_MONO) != 0
+    let bold = (r.flags & paper.INK_BOLD) != 0
+    let marked = !picture && paper.has_color(r.fill)
+    let button = marked && live && (r.flags & paper.RUN_BUTTON) != 0
+    let under = if marked { r.fill } else { ground }
+    let want: u32 = if picture { pal.faint }
+        else if button { if paper.has_color(r.color) { r.color } else { paper.rgb(255, 255, 255) } }
+        else if paper.has_color(r.color) { r.color }
+        else if live { pal.link }
+        else if head || quoted { pal.muted }
+        else { pal.text }
+    let face: u8 = if mono { if bold { PW_FACE_MONO_BOLD } else { PW_FACE_MONO } }
+        else if head { PW_FACE_SEMIBOLD }
+        else if bold { if kind is .Heading { level: _ } { PW_FACE_SEMIBOLD } else { PW_FACE_BOLD } }
+        else { PW_FACE_REGULAR }
+    let flags: u8 = 0
+    if (r.flags & paper.INK_ITALIC) != 0 { flags |= PW_ITALIC }
+    if !picture && ((r.flags & paper.INK_UNDER) != 0 || (live && !button)) { flags |= PW_UNDER }
+    if (r.flags & paper.INK_STRIKE) != 0 { flags |= PW_STRIKE }
+    if (r.flags & paper.INK_SUP) != 0 { flags |= PW_RAISED } else if (r.flags & paper.INK_SUB) != 0 { flags |= PW_LOWERED }
+    let pt = pr_size(paper.run_points(r, kind))
+    PrintInk {
+        face, flags
+        // Raised and lowered text is set four fifths the size, as in the reader.
+        size: if (flags & (PW_RAISED | PW_LOWERED)) != 0 { pt * 0.8 } else { pt }
+        color: paper.rgb_of(paper.readable(want, under, 4.5))
+        fill: if marked { r.fill } else { 0 }
+    }
+}
+
+/// Sets `count` runs of the message's document from `lo` into the open paragraph: each in
+/// its own ink, a picture's description in its brackets, and where a web link goes after its
+/// last word, unless its words already say so.
+fn pr_runs(mut st: PrState, m: Message, lo: u64, count: u64, kind: paper.BlockKind, quoted: bool, head: bool, ground: u32, pal: paper.Palette) {
+    let hi = lo + count
+    if hi > m.doc.runs.len() { return }
+    for k in lo..hi {
+        let r = m.doc.runs[k]
+        let a = r.start.to_u64()
+        let b = r.end.to_u64()
+        if a >= b || b > m.doc.text.len() { continue }
+        let ink = pr_ink(m.doc, r, kind, quoted, head, ground, pal)
+        if r.image > 0 {
+            st.plan.words(ink, "[")
+            st.plan.run(ink, m.doc.text, a, b)
+            st.plan.words(ink, "]")
+        } else {
+            st.plan.run(ink, m.doc.text, a, b)
+        }
+        if r.link == 0 || (k + 1 < hi && m.doc.runs[k + 1].link == r.link) { continue }
+        let at = (r.link - 1).to_u64()
+        if at >= m.doc.links.len() || !(m.doc.links[at].kind is .Web) { continue }
+        let from = m.doc.links[at].start.to_u64()
+        let to = m.doc.links[at].end.to_u64()
+        if from > to || to > m.doc.text.len() || !m.doc.text.is_char_boundary(from) || !m.doc.text.is_char_boundary(to) { continue }
+        let note = print_link_note(m.doc.text[from..to], m.doc.links[at].href)
+        if note != "" { st.plan.words(pr_plain(PR_NOTE, PR_QUIET), " (${note})") }
+    }
+}
+
+/// Preformatted text, as the reader sets it: one ink in the fixed-width face, its line
+/// breaks kept (the print view breaks the line at each inside the one paragraph).
+fn pr_pre(mut st: PrState, m: Message, b: paper.Block, quoted: bool, pal: paper.Palette) {
+    let a = b.start.to_u64()
+    let e = b.end.to_u64()
+    if e <= a || !m.doc.text.is_char_boundary(a) || !m.doc.text.is_char_boundary(e) { return }
+    // A line end that closes the block would only leave an empty line in its well.
+    while e > a + 1 && m.doc.text.byte(e - 1) == '\n' { e -= 1 }
+    let pt: f32 = paper.CODE_SIZE.to_f32()
+    let want: u32 = if quoted { pal.muted } else { pal.text }
+    if b.run_n > 0 && b.run_at.to_u64() < m.doc.runs.len() {
+        let r = m.doc.runs[b.run_at.to_u64()]
+        if r.size != 0 { pt = r.size.to_f32() }
+        if paper.has_color(r.color) { want = r.color }
+    }
+    let ink = PrintInk { face: PW_FACE_MONO, size: pr_size(pt), color: paper.rgb_of(paper.readable(want, pal.well, 4.5)) }
+    st.plan.run(ink, m.doc.text, a, e)
+}
+
+/// A data table: a cell a paragraph, row by row, for the print view to stand in columns. One
+/// the reader split in two goes on as the same table.
+fn pr_table(mut st: PrState, m: Message, index: u64, gap: f32, pal: paper.Palette) {
+    if index >= m.doc.tables.len() { return }
+    let t = m.doc.tables[index]
+    let cols = t.cols.to_u64()
+    let rows = t.rows.to_u64()
+    let at = t.cell_at.to_u64()
+    if cols == 0 || cols > 255 || rows == 0 || at + rows * cols > m.doc.cells.len() { return }
+    let goes_on = st.table_live && st.table_cols == cols && st.table_end == at
+    if !goes_on {
+        if st.tables == 65535 { return }
+        st.tables += 1
+        st.table_rows = 0
+    }
+    let head = t.head.to_u64()
+    for r in 0..rows {
+        if st.table_rows + r > 65535 { break }
+        for c in 0..cols {
+            let cell = m.doc.cells[at + r * cols + c]
+            let heading = r < head || cell.head
+            let a = PrintPara {
+                kind: PW_KIND_CELL, align: if cell.align > paper.ALIGN_END { paper.ALIGN_START } else { cell.align }
+                lead: PR_LEAD_TIGHT, table: st.tables, row: (st.table_rows + r).to_u16(), col: c.to_u8(), cols: cols.to_u8()
+                fill: if heading { pal.well } else { 0 }
+            }
+            if !pr_open(mut st, a, if r == 0 && c == 0 && !goes_on { gap } else { 0.0 }) { return }
+            if cell.start <= cell.end && cell.end.to_u64() <= m.doc.text.len() {
+                pr_runs(mut st, m, cell.run_at.to_u64(), cell.run_n.to_u64(), paper.BlockKind.Para, false, heading,
+                    if heading { pal.well } else { pal.page }, pal)
+            }
+        }
+    }
+    st.table_end = at + rows * cols
+    st.table_cols = cols
+    st.table_rows += rows
+    st.table_live = true
+}
+
+/// Block `i` of everything the reader holds of a message: what it shows, then what waits
+/// past its node budget ("Show more"), then the quoted history it has put away (quote.blood),
+/// in reading order. Paper gets the whole message, whatever the reader has folded.
+fn pr_block(m: Message, i: u64) -> paper.Block {
+    let shown = m.doc.blocks.len()
+    if i < shown { return m.doc.blocks[i] }
+    let waiting = m.rest.len()
+    if i < shown + waiting { m.rest[i - shown] } else { m.quote.blocks[i - shown - waiting] }
+}
+
+/// The marker column of list level `level` for the list block `i` starts: the usual step, or
+/// what its longest number needs, so every item of one list starts on one edge.
+fn pr_list_w(m: Message, i: u64, count: u64, level: u64) -> f32 {
+    let quote = pr_block(m, i).quote
+    let need = PR_LIST
+    let j = i
+    while j < count {
+        let b = pr_block(m, j)
+        if b.quote != quote || b.indent.to_u64() < level { break }
+        if b.indent.to_u64() == level {
+            if b.marker is .Number { n } {
+                let digits: f32 = 1.0
+                let rest = n / 10
+                while rest > 0 {
+                    digits += 1.0
+                    rest = rest / 10
+                }
+                let w = (digits * 0.62 + 0.3) * PR_BODY + 5.0
+                if w > need { need = w }
+            }
+        }
+        j += 1
+    }
+    need
+}
+
+/// A list item's marker at the head of the open paragraph: its bullet or its number, then
+/// the tab that takes its words to their own edge.
+fn pr_marker(mut st: PrState, marker: paper.Marker, ground: u32, pal: paper.Palette) {
+    let ink = pr_plain(PR_BODY, paper.rgb_of(paper.readable(pal.faint, ground, 4.5)))
+    if marker is .Number { n } { st.plan.words(ink, "${n}.\t") } else { st.plan.words(ink, "\u{2022}\t") }
+}
+
+/// A message's document, block by block, its first `top` points under what stands over it.
+fn pr_document(mut st: PrState, m: Message, top: f32, pal: paper.Palette) {
+    let count = m.doc.blocks.len() + m.rest.len() + m.quote.blocks.len()
+    let widths: [f32; 9] = [0.0; 9]
+    for i in 0..count {
+        let b = pr_block(m, i)
+        if b.start > b.end || b.end.to_u64() > m.doc.text.len() { continue }
+        let quote: u8 = if b.quote > paper.MAX_QUOTE { paper.MAX_QUOTE } else { b.quote }
+        let depth: u64 = if b.indent > paper.MAX_INDENT { paper.MAX_INDENT.to_u64() } else { b.indent.to_u64() }
+        let ind: f32 = 0.0
+        for level in 1..depth + 1 {
+            // A list's column is measured once, where the list starts.
+            let runs_on = i > 0 && pr_block(m, i - 1).quote == b.quote && pr_block(m, i - 1).indent.to_u64() >= level
+            if !runs_on { widths[level] = pr_list_w(m, i, count, level) }
+            ind += widths[level]
+        }
+        let gap = if i == 0 { top } else { pr_gap(b.gap) }
+        let inset = quote.to_f32() * PR_QUOTE + ind
+        let quoted = quote > 0
+        // An item's marker stands in its level's column, left of its words; a band takes it in.
+        let hang: f32 = if depth > 0 && !(b.marker is .None) { widths[depth] } else { 0.0 }
+        match b.kind {
+            .Rule => {
+                let _ = pr_open(mut st, PrintPara { kind: PW_KIND_RULE, quote, indent: inset, fill: pal.rule }, gap)
+            }
+            .Table { table } => pr_table(mut st, m, table.to_u64(), gap, pal)
+            .Pre => {
+                // Text the reader cut in two at its node budget stays in one well; two blocks do not.
+                let a = PrintPara {
+                    flags: if gap == 0.0 { PW_JOIN } else { 0 }
+                    quote, indent: inset + PR_BAND_X, hang, tail: PR_BAND_X, lead: PR_LEAD_TIGHT, fill: pal.well, pad: PR_WELL_Y
+                }
+                if pr_open(mut st, a, gap) {
+                    if hang > 0.0 { pr_marker(mut st, b.marker, pal.well, pal) }
+                    pr_pre(mut st, m, b, quoted, pal)
+                }
+            }
+            .Para | .Heading { .. } => {
+                let filled = paper.has_color(b.fill)
+                let side: f32 = if filled { PR_BAND_X } else { 0.0 }
+                let heading = b.kind is .Heading { level: _ }
+                let a = PrintPara {
+                    // A list is set from the start edge whatever it inherited, so each marker stays beside its words.
+                    align: if depth > 0 || b.align > paper.ALIGN_END { paper.ALIGN_START } else { b.align }
+                    // A heading stays with what it is over; neighbours of one band are one sheet, as in the reader.
+                    flags: (if heading { PW_KEEP } else { 0 }) | (if filled { PW_JOIN } else { 0 })
+                    quote, indent: inset + side, hang, tail: side
+                    lead: if heading { 2.0 } else { PR_LEAD }
+                    fill: if filled { b.fill } else { 0 }, pad: if filled { PR_BAND_Y } else { 0.0 }
+                }
+                if pr_open(mut st, a, gap) {
+                    let ground = if filled { b.fill } else { pal.page }
+                    if hang > 0.0 { pr_marker(mut st, b.marker, ground, pal) }
+                    pr_runs(mut st, m, b.run_at.to_u64(), b.run_n.to_u64(), b.kind, quoted, false, ground, pal)
+                }
+            }
+        }
+    }
+}
+
+/// Plain words whose document was never made: a line a paragraph, as written.
+fn pr_lines(mut st: PrState, text: str, top: f32) {
+    let lines = std.text.lines(text)
+    for i in 0..lines.len() {
+        if !pr_open(mut st, PrintPara { lead: PR_LEAD }, if i == 0 { top } else { 0.0 }) { return }
+        st.plan.words(pr_plain(PR_BODY, PR_TEXT), lines[i])
+    }
+}
+
+/// A message's text, by its state as the reader has it: its document and what was left out
+/// of it; else its start, and why that is all there is (the Rust printout's own words).
+fn pr_text(mut st: PrState, m: Message, top: f32, pal: paper.Palette) {
+    let here = m.state == TextState.Here
+    if here && m.doc_ready && m.doc.blocks.len() + m.rest.len() > 0 {
+        pr_document(mut st, m, top, pal)
+        if m.doc.truncated { pr_note(mut st, "This message is too large to print whole.", 6.0) }
+        let left = if m.rich { print_pictures(m.doc.blocked_images.to_u64()) } else { "" }
+        if left != "" { pr_note(mut st, left, 6.0) }
+        return
+    }
+    if here && !m.doc_ready && m.text != "" {
+        pr_lines(mut st, m.text, top)
+        return
+    }
+    let start = print_one_line(m.preview, 2000)
+    if start == "" && (here || m.state == TextState.NoText) {
+        pr_note(mut st, "This message has no text.", top)
+        return
+    }
+    if start != "" {
+        if pr_open(mut st, PrintPara { lead: PR_LEAD }, top) { st.plan.words(pr_plain(PR_BODY, PR_TEXT), start) }
+    }
+    if !here { pr_note(mut st, "Only the start of this message could be downloaded.", if start == "" { top } else { 6.0 }) }
+}
+
+/// One row of a message's header: its key in the quiet ink, what it says on the values' own
+/// edge. A row with nothing to say is left out; true when it was set.
+fn pr_row(mut st: PrState, key: str, value: str, gap: f32) -> bool {
+    if std.text.trim(value).len() == 0 { return false }
+    if !pr_open(mut st, PrintPara { flags: PW_KEEP, indent: PR_KEY_W, hang: PR_KEY_W, lead: PR_LEAD_TIGHT }, gap) { return false }
+    st.plan.words(pr_plain(PR_BODY, PR_QUIET), "${key}\t")
+    st.plan.words(pr_plain(PR_BODY, PR_TEXT), value)
+    true
+}
+
+/// A message the reader shows in full: a rule over all but the first thing printed, its
+/// header kept with what follows it, its text, then its files' names and sizes.
+fn pr_message(mut st: PrState, m: Message, c: Clock, first: bool, after_folded: bool, pal: paper.Palette) {
+    if !first {
+        let _ = pr_open(mut st, PrintPara { kind: PW_KIND_RULE, flags: PW_KEEP, fill: paper.COLOR_SET | PR_RULE }, if after_folded { 4.5 } else { 15.0 })
+    }
+    let from = print_person(m.from_name, m.from_address)
+    let set = pr_row(mut st, "From", if from == "" && m.from_me { "Me" } else { from }, 10.5)
+    if pr_row(mut st, "To", m.to, if set { 1.0 } else { 10.5 }) { set = true }
+    if pr_row(mut st, "Cc", m.cc, if set { 1.0 } else { 10.5 }) { set = true }
+    if m.date_ms != 0 && pr_row(mut st, "Date", print_date(m.date_ms, c), if set { 1.0 } else { 10.5 }) { set = true }
+    pr_text(mut st, m, if set { 9.0 } else { 10.5 }, pal)
+    let files = print_files(m.files)
+    if files != "" {
+        if pr_open(mut st, PrintPara { lead: PR_LEAD_TIGHT }, 7.5) { st.plan.words(pr_plain(PR_FINE, PR_SOFT), files) }
+    }
+}
+
+/// A folded message, as it stands in the reader: one line under a hairline, `gap` points
+/// under what stands over it. Who it is from, when, and how it starts; the print view cuts
+/// what does not fit the line.
+fn pr_folded(mut st: PrState, m: Message, c: Clock, gap: f32) {
+    let _ = pr_open(mut st, PrintPara { kind: PW_KIND_RULE, flags: PW_KEEP, fill: paper.COLOR_SET | PR_HAIR }, gap)
+    if !pr_open(mut st, PrintPara { flags: PW_ONE_LINE }, 4.5) { return }
+    let who = if m.from_name.len() > 0 { print_one_line(m.from_name, 200) }
+        else if m.from_address.len() > 0 { print_one_line(m.from_address, 200) }
+        else if m.from_me { "Me" }
+        else { "" }
+    if who != "" { st.plan.words(PrintInk { face: PW_FACE_SEMIBOLD, size: PR_BODY, color: PR_SOFT }, who) }
+    let rest = std.text.with_capacity(256)
+    if m.date_ms != 0 {
+        if who != "" { rest.push(" · ") }
+        rest.push(print_date(m.date_ms, c))
+    }
+    let start = print_one_line(m.preview, 400)
+    if start != "" {
+        if who != "" || rest.len() > 0 { rest.push(" · ") }
+        rest.push(start)
+    }
+    st.plan.words(pr_plain(PR_BODY, PR_SOFT), rest)
+}
+
+/// The printout of the conversation being read, as plain data for the print view: its
+/// subject, then every message the reader holds, oldest first, in full where the reader
+/// shows it in full and as one line where it is folded. Reads only the model.
+pub fn print_plan(s: Shell) -> PrintPlan { print_plan_all(s, false) }
+
+pub fn print_plan_all(s: Shell, all: bool) -> PrintPlan {
+    let pal = paper.palette(false)
+    let title = if s.reader.title.len() == 0 { "(No subject)" } else { s.reader.title }
+    let st = PrState { plan: PrintPlan.new(title, PR_QUOTE, paper.rgb_of(pal.bar), PR_RULE) }
+    if pr_open(mut st, PrintPara { flags: PW_KEEP, lead: 2.0 }, 0.0) {
+        st.plan.words(PrintInk { face: PW_FACE_SEMIBOLD, size: PR_TITLE, color: PR_TEXT }, title)
+    }
+    let count = s.reader.messages.len()
+    let scope = print_scope(count, s.reader.total)
+    if scope != "" { pr_note(mut st, scope, 6.0) }
+    // What stood last: nothing yet (0), a message in full (1), a folded line (2).
+    let last: u8 = 0
+    for i in 0..count {
+        if all || s.reader.messages[i].open {
+            pr_message(mut st, s.reader.messages[i], s.clock, last == 0, last == 2, pal)
+            last = 1
+        } else {
+            pr_folded(mut st, s.reader.messages[i], s.clock, if last == 0 { 10.5 } else if last == 1 { 15.0 } else { 4.5 })
+            last = 2
+        }
+    }
+    st.plan.seal()
+    let PrState { plan, .. } = move st
+    plan
+}
+
+/// Whether Print… is offered at all: only the Mac has a print view.
+pub fn print_offered() -> bool { std.os.macos() }
+
+/// Whether there is a conversation to print: one is being read, its messages are here, and
+/// no message is being written over it.
+pub fn print_ready(s: Shell) -> bool {
+    print_offered() && s.reader.open && s.reader.messages.len() > 0 && !s.draft.open
+}
+
+fn print_failed(mut s: Shell) {
+    s.say("Couldn’t print this conversation.", .Warn, "", .Nothing, 6000)
+}
+
+/// How many pages `plan` makes on paper `w` by `h` points, as the print view breaks them; 0
+/// when it could not be laid out. No panel and no print job: the pages are only counted.
+pub fn print_pages(plan: PrintPlan, w: u64, h: u64) -> u64 needs { NativeDesktop } {
+    if std.os.macos() {
+        let storage = std.buf.filled<u8>(16, 0)
+        let first = std.buf.slice_mut<u8>(mut storage, 0, 16)
+        return NativeDesktop.print_pages(plan.bytes, w, h, mut first)
+    }
+    0
+}
+
+/// The person's own Print… in a real window (`host`: its handle): the system's print panel
+/// over it, for the conversation being read. Only a window's own loop calls this, and the
+/// print view refuses any host that is not a window the person is in. What is printed,
+/// saved or put away there is the panel's business; the notice speaks only when it could
+/// not be shown.
+pub fn print_conversation(mut s: Shell, host: u64) needs { NativeDesktop } {
+    if !print_ready(s) { return }
+    let plan = print_plan(s)
+    if std.os.macos() {
+        if NativeDesktop.print_panel(host, plan.bytes) == 0 { print_failed(mut s) }
+        else if plan.full { s.say("This conversation is too long to print whole.", .Warn, "", .Nothing, 6000) }
+    }
+}
+
+/// What a capture does in the panel's place: the same pages laid out on US Letter, and
+/// nothing shown or printed. The notice speaks only when they could not be made.
+pub fn print_rehearse(mut s: Shell) needs { NativeDesktop } {
+    if !print_ready(s) { return }
+    let plan = print_plan(s)
+    if print_pages(plan, PR_LETTER_W, PR_LETTER_H) == 0 { print_failed(mut s) }
+}
+
+/// Prints every loaded message unfolded (including folded quoted text).
+pub fn print_all_conversation(mut s: Shell, host: u64) needs { NativeDesktop } {
+    if !print_ready(s) { return }
+    for msg in mut s.reader.messages { rich_ready(mut msg) }
+    let plan = print_plan_all(s, true)
+    if std.os.macos() {
+        if NativeDesktop.print_panel(host, plan.bytes) == 0 { print_failed(mut s) }
+        else if plan.full { s.say("This conversation is too long to print whole.", .Warn, "", .Nothing, 6000) }
+    }
+}
+
+pub fn print_rehearse_all(mut s: Shell) needs { NativeDesktop } {
+    if !print_ready(s) { return }
+    for msg in mut s.reader.messages { rich_ready(mut msg) }
+    let plan = print_plan_all(s, true)
+    if print_pages(plan, PR_LETTER_W, PR_LETTER_H) == 0 { print_failed(mut s) }
+}

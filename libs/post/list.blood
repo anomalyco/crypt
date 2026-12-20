@@ -1,0 +1,2056 @@
+/// Directory, View, Summaries, MonthCounts, and the shared conversation Summary writer.
+namespace post
+
+/// One person on a conversation list row (`Summary.people`).
+pub struct q_Participant {
+    name: str
+    address: str
+    me: bool
+    sender: bool
+}
+
+/// Everything a `Summary` writes, kept as typed fields so `SearchMail` can match against the
+/// row's own strings (`subject`, `sender`, `participants`, `preview`) before writing the JSON.
+pub struct q_SummaryData {
+    account: str
+    id: str
+    subject: str
+    date: i64
+    category: str
+    unread: bool
+    starred: bool
+    attachment: bool
+    messages: i64
+    sender: str
+    preview: str
+    sender_address: str
+    unread_count: i64
+    draft: bool
+    basis: str
+    arrived_at: str
+    participants: str
+    people: Vec<q_Participant>
+    lead: str
+    mailboxes: Vec<str>
+    fresh: bool
+    watched: bool
+    original: str = ""
+    task: Option<MailTask>
+    /// The person pinned it (`Pin`).
+    pinned: bool
+}
+
+@derive(Copy)
+pub struct q_Count {
+    total: i64
+    unread: i64
+}
+
+priv struct q_AccountRow {
+    id: str
+    name: str
+    kind: str
+    owner: str
+    address: str
+    hue: i64
+    /// Only an IMAP account has a server name in the directory.
+    server: str = ""
+    /// Its pulls: how many streams it has, how many of them a complete pull has caught up, and
+    /// when one last completed.
+    streams: i64 = 0
+    caught_up: i64 = 0
+    synced_ms: Option<i64> = .None
+}
+
+priv struct q_RawBox {
+    id: str
+    account: str
+    name: str
+    fold_name: str
+    role: str
+    ordinal: i64
+}
+
+priv struct q_OutBox {
+    assigned: bool = false
+    suggested: Option<str> = .None
+    account: str
+    id: str
+    name: str
+    role: str
+    count: q_Count
+    parent: str
+    leaf: str
+    depth: i64
+}
+
+@derive(Copy, Eq)
+pub enum q_Preset {
+    Column
+    Runway
+    Editorial
+    Shelf
+    Splits
+}
+
+@derive(Copy, Eq)
+pub enum q_Filter {
+    All
+    UnreadOnly
+    People
+    Receipts
+    Deliveries
+    Newsletters
+    Notifications
+    Promotions
+    Social
+    Sales
+    ReceiptsDeliveries
+    RunwayOther
+    SplitsFeed
+    SplitsOther
+    PeopleUnread
+    PeopleRead
+    None
+}
+
+@derive(Copy)
+priv enum q_Cursor {
+    Start
+    Page { n: u64 }
+    Offset { n: u64 }
+    Date { ms: i64 }
+}
+
+pub struct q_Section {
+    id: str
+    name: str
+    is_stack: bool
+    filter: q_Filter
+    count: q_Count
+}
+
+priv struct q_StackInfo {
+    id: str
+    name: str
+    filter: q_Filter
+    count: q_Count
+    senders: Vec<str>
+    newest: i64
+    newest_ymd: str
+    archivable: bool
+}
+
+priv struct q_DayCtx {
+    today_ymd: str
+    yesterday_ymd: str
+    week_monday_ymd: str
+    month_first_ymd: str
+    now_year: i64
+}
+
+priv struct q_DayCount {
+    ymd: str
+    count: u64
+}
+
+priv struct q_DayBucket {
+    newest_ymd: str
+    label: str
+    people_n: u64
+    stacks: Vec<q_StackInfo>
+}
+
+@derive(Copy, Eq)
+priv enum q_SegKind {
+    Heading
+    StackRow
+    MoreRow
+    Run
+}
+
+priv struct q_Seg {
+    kind: q_SegKind
+    key: str = ""
+    label: str = ""
+    count: u64 = 0
+    stack_id: str = ""
+    stack_name: str = ""
+    stack_count: q_Count = q_Count { total: 0, unread: 0 }
+    stack_senders: Vec<str> = []
+    stack_newest: i64 = 0
+    stack_archivable: bool = false
+    more_section: str = ""
+    more_hidden: q_Count = q_Count { total: 0, unread: 0 }
+    filter: q_Filter = .All
+    base_offset: u64 = 0
+    run_len: u64 = 0
+    member_stack: str = ""
+    member_total: u64 = 0
+    /// A Run of the "Pinned" group: its rows are the pinned conversations, in pin order.
+    pinned: bool = false
+}
+
+@derive(Copy)
+priv struct q_PagePiece {
+    seg_idx: u64
+    is_run: bool
+    filter: q_Filter
+    stream_offset: u64
+    take: u64
+    key_start: u64
+}
+
+pub struct q_SlotKey {
+    mailbox: str
+    account: str
+    thread: str
+}
+
+/// ASCII whitespace bytes.
+priv fn q_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12
+}
+
+/// The first word of `name` for a multi-person `participants` string; a name containing `@` stays whole.
+priv fn q_first_word(name: str) -> str {
+    if name.contains("@") { return name.clone() }
+    let n: u64 = name.len()
+    let start: u64 = 0
+    while start < n && q_is_space(name.byte(start)) {
+        start += 1
+    }
+    if start >= n { return name.clone() }
+    let end: u64 = start
+    while end < n && !q_is_space(name.byte(end)) {
+        end += 1
+    }
+    name[start..end].clone()
+}
+
+/// Whether `people` already holds this person: by lowercased address when present, else by name.
+priv fn q_has_person(people: Vec<q_Participant>, name: str, addr: str) -> bool {
+    if addr.len() > 0 {
+        let fold: str = lower(addr)
+        for p in people {
+            if p.address.len() > 0 && lower(p.address) == fold { return true }
+        }
+        return false
+    }
+    for p in people {
+        if p.address.len() == 0 && p.name == name { return true }
+    }
+    false
+}
+
+/// The people a To and a Cc line name, as row participants: never the account's own address
+/// (`own`, lowercase), each address once, at most eight.
+priv fn q_recipients(recipients: str, cc: str, own: str) -> Vec<q_Participant> {
+    let out: Vec<q_Participant> = []
+    let lines: Vec<str> = [recipients.clone(), cc.clone()]
+    for line in lines {
+        for rp in people_of(line) {
+            if own.len() > 0 && rp.address == own { continue }
+            let best: str = rp.best()
+            if best.len() == 0 { continue }
+            if out.len() < 8 && !q_has_person(out, best, rp.address) {
+                out.push(q_Participant { name: best, address: rp.address.clone(), me: false, sender: false })
+            }
+        }
+    }
+    out
+}
+
+/// Loads one conversation's `Summary` as `mailbox` (with `role`) shows it; `None` when it has no slot there.
+/// The row's date, unread and starred facts are the mailbox's own (they order and count the list).
+/// Who wrote in it, how many messages it has, its files and its newest message are the whole
+/// conversation's, less what is in Trash or Spam; in Trash and Spam themselves, what is there.
+/// In Sent and Drafts the row names who the newest message there went to, and is never unread.
+pub fn q_load_summary(mut db: sqlite.Db, mailbox: str, role: str, account: str, thread: str) -> Option<q_SummaryData> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let subject: str = ""
+    let date: i64 = 0
+    let category: str = ""
+    let raw_unread: i64 = 0
+    let raw_starred: i64 = 0
+    let raw_files: i64 = 0
+    let msg_total: i64 = 0
+    let newest_sender: str = ""
+    let newest_addr: str = ""
+    let preview: str = ""
+    let newest_recipients: str = ""
+    let newest_from_me: bool = false
+    let basis: str = ""
+    let acct_addr: str = ""
+    let acct_owner: str = ""
+    let has_draft: bool = false
+    let here_recipients: str = ""
+    let watched = false
+    let original = ""
+    let task: Option<MailTask> = .None
+    let here_cc: str = ""
+    let live_box: str = if role == "trash" || role == "junk" { mailbox.clone() } else { mailbox_id(account, "all") }
+    let people_box: str = mailbox.clone()
+    {
+        let st = db.prepare("SELECT t.subject, s.date, t.category, s.unread, s.starred, coalesce(v.files, s.files), coalesce(v.messages, s.messages), m.sender, m.address, m.preview, m.recipients, m.from_me, t.basis, a.address, a.owner, CASE WHEN EXISTS (SELECT 1 FROM drafts d WHERE d.account = s.account AND d.thread = s.thread AND d.state = 'open') THEN 1 ELSE 0 END, v.newest IS NOT NULL, mine.recipients, mine.cc,
+            w.thread IS NOT NULL, mt.revision, mt.title, mt.due,
+            CASE WHEN EXISTS(SELECT 1 FROM message_source src WHERE src.rid=m.rid) THEN m.id ELSE '' END FROM slots s
+            LEFT JOIN watched w ON w.account=s.account AND w.thread=s.thread
+            LEFT JOIN mail_tasks mt ON mt.account=s.account AND mt.thread=s.thread
+                AND EXISTS(SELECT 1 FROM slots z WHERE z.mailbox=s.account||':all' AND z.account=s.account AND z.thread=s.thread)
+            JOIN threads t ON t.account = s.account AND t.id = s.thread LEFT JOIN slots v ON v.mailbox = ?4 AND v.account = s.account AND v.thread = s.thread JOIN messages m ON m.rid = coalesce(v.newest, s.newest) JOIN messages mine ON mine.rid = s.newest JOIN accounts a ON a.id = s.account WHERE s.mailbox = ?1 AND s.account = ?2 AND s.thread = ?3")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, mailbox)?
+        st.bind_text(2, account)?
+        st.bind_text(3, thread)?
+        st.bind_text(4, live_box)?
+        if !st.step()? { return .None }
+        subject = st.text(0)?
+        date = st.int(1)?
+        category = st.text(2)?
+        raw_unread = st.int(3)?
+        raw_starred = st.int(4)?
+        raw_files = st.int(5)?
+        msg_total = st.int(6)?
+        newest_sender = st.text(7)?
+        newest_addr = st.text(8)?
+        preview = st.text(9)?
+        newest_recipients = st.text(10)?
+        newest_from_me = st.int(11)? != 0
+        basis = st.text(12)?
+        acct_addr = st.text(13)?
+        acct_owner = st.text(14)?
+        has_draft = st.int(15)? != 0
+        if st.int(16)? != 0 { people_box = live_box.clone() }
+        here_recipients = st.text(17)?
+        here_cc = st.text(18)?
+        watched = st.int(19)? != 0
+        original = st.text(23)?
+        if !st.is_null(20)? {
+            task = .Some(MailTask { revision: st.int(20)?, title: st.text(21)?, due: st.text(22)? })
+        }
+    }
+
+    let hide_unread: bool = role == "sent" || role == "drafts"
+    let unread_count: i64 = if hide_unread { 0 } else { raw_unread }
+    let unread: bool = unread_count > 0
+    let fresh: bool = raw_unread > 0 && !hide_unread
+    let card_sender: str = if newest_sender.len() > 0 { newest_sender } else { newest_addr.clone() }
+    let own_fold: str = lower(acct_addr)
+    let arrived_at: str = if !newest_from_me && acct_addr.len() > 0 { acct_addr.clone() } else { "" }
+
+    let senders: Vec<q_Participant> = []
+    let all_from_me: bool = true
+    let seen_msgs: u64 = 0
+    let first_me_name: str = ""
+    let first_me_addr: str = ""
+    {
+        let st = db.prepare("SELECT m.sender, m.address, m.from_me FROM messages m JOIN shown p ON p.rid = m.rid WHERE m.account = ?1 AND m.thread = ?2 AND p.mailbox = ?3 ORDER BY m.date ASC, m.rid ASC")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, account)?
+        st.bind_text(2, thread)?
+        st.bind_text(3, people_box)?
+        while st.step()? {
+            let s_name: str = st.text(0)?
+            let s_addr: str = st.text(1)?
+            let s_me: bool = st.int(2)? != 0
+            let disp: str = if s_name.len() > 0 { s_name } else { s_addr.clone() }
+            if seen_msgs == 0 {
+                first_me_name = disp.clone()
+                first_me_addr = s_addr.clone()
+            }
+            seen_msgs += 1
+            if !s_me { all_from_me = false }
+            if senders.len() < 8 && !q_has_person(senders, disp, s_addr) {
+                senders.push(q_Participant { name: disp, address: s_addr, me: s_me, sender: true })
+            }
+        }
+    }
+
+    let to_list: Vec<Person> = people_of(newest_recipients)
+    let sent_to: Vec<q_Participant> = if hide_unread { q_recipients(here_recipients, here_cc, own_fold) } else { [] }
+    let people: Vec<q_Participant> = if sent_to.len() > 0 {
+        sent_to
+    } else if seen_msgs > 0 && all_from_me {
+        let recips: Vec<q_Participant> = q_recipients(newest_recipients, "", own_fold)
+        if recips.len() == 0 {
+            let me_name: str = if first_me_name.len() > 0 {
+                first_me_name
+            } else if acct_owner.len() > 0 {
+                acct_owner
+            } else {
+                acct_addr.clone()
+            }
+            let me_addr: str = if first_me_addr.len() > 0 { first_me_addr } else { acct_addr }
+            recips.push(q_Participant { name: me_name, address: me_addr, me: true, sender: true })
+        }
+        recips
+    } else {
+        senders
+    }
+
+    let several: bool = people.len() > 1
+    let part_names: Vec<str> = []
+    for p in people {
+        if p.me {
+            part_names.push("me")
+        } else if several {
+            part_names.push(q_first_word(p.name))
+        } else {
+            part_names.push(p.name.clone())
+        }
+    }
+    let participants: str = std.text.join(part_names, ", ")
+
+    let lead: str = ""
+    let found_lead: bool = false
+    for p in people {
+        if !p.me {
+            lead = p.name.clone()
+            found_lead = true
+            break
+        }
+    }
+    if !found_lead && to_list.len() > 0 {
+        lead = to_list[0].best()
+    }
+
+    let mailboxes: Vec<str> = []
+    {
+        let st = db.prepare("SELECT b.id FROM slots s JOIN mailboxes b ON b.id = s.mailbox WHERE s.account = ?1 AND s.thread = ?2 ORDER BY b.ordinal ASC, b.id ASC")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, account)?
+        st.bind_text(2, thread)?
+        while st.step()? {
+            mailboxes.push(st.text(0)?)
+        }
+    }
+
+    .Some(q_SummaryData {
+        account: account.clone(),
+        id: thread.clone(),
+        subject,
+        date,
+        category,
+        unread,
+        starred: raw_starred > 0,
+        attachment: raw_files > 0,
+        messages: msg_total,
+        sender: card_sender,
+        preview,
+        sender_address: newest_addr,
+        unread_count,
+        draft: has_draft,
+        basis,
+        arrived_at,
+        participants,
+        people,
+        lead,
+        mailboxes,
+        fresh, watched, task, original,
+        pinned: org_is_pinned(mut db, account, thread)?,
+    })
+}
+
+/// Writes one `q_SummaryData` as the wire's `Summary` JSON object.
+pub fn q_write_summary_data(s: q_SummaryData, mut out: Out) {
+    out.obj()
+    out.key("key")
+    out.key_value(s.account, s.id)
+    out.key("facts")
+    out.obj()
+    out.field_text("account", s.account)
+    out.field_text("id", s.id)
+    out.field_text("subject", s.subject)
+    out.field_int("date", s.date)
+    out.field_text("category", s.category)
+    out.field_bool("team", false)
+    out.field_bool("unread", s.unread)
+    out.field_bool("starred", s.starred)
+    out.field_bool("attachment", s.attachment)
+    out.field_bool("invite", false)
+    out.field_int("messages", s.messages)
+    out.field_text("sender", s.sender)
+    out.field_text("preview", s.preview)
+    if s.sender_address.len() > 0 {
+        out.field_text("sender_address", s.sender_address)
+    } else {
+        out.field_null("sender_address")
+    }
+    out.field_int("unread_count", s.unread_count)
+    out.field_bool("draft", s.draft)
+    out.field_text("basis", s.basis)
+    if s.arrived_at.len() > 0 {
+        out.field_text("arrived_at", s.arrived_at)
+    } else {
+        out.field_null("arrived_at")
+    }
+    out.end_obj()
+    out.field_text("participants", s.participants)
+    out.key("people")
+    out.list()
+    for p in s.people {
+        out.obj()
+        out.field_text("name", p.name)
+        if p.address.len() > 0 {
+            out.field_text("address", p.address)
+        } else {
+            out.field_null("address")
+        }
+        out.field_bool("me", p.me)
+        out.field_bool("sender", p.sender)
+        out.end_obj()
+    }
+    out.end_list()
+    out.field_text("lead", s.lead)
+    out.key("mailboxes")
+    out.list()
+    for mb in s.mailboxes {
+        out.text(mb)
+    }
+    out.end_list()
+    out.field_bool("fresh", s.fresh)
+    if s.original != "" { out.field_text("original_entry", s.original) }
+    if s.watched { out.field_bool("watched", true) }
+    if s.task is .Some(t) { out.key("task"); write_task(mut out, t) }
+    out.field_null("impostor")
+    out.field_null("signin")
+    if s.pinned { out.field_bool("pinned", true) }
+    out.end_obj()
+}
+
+/// Writes one `BoxInfo` JSON object.
+priv fn q_write_box(b: q_OutBox, mut out: Out) {
+    out.obj()
+    out.field_text("account", b.account)
+    out.field_text("id", b.id)
+    out.field_text("name", b.name)
+    out.field_text("role", b.role)
+    out.key("count")
+    out.count(b.count.total, b.count.unread)
+    if b.parent.len() > 0 {
+        out.field_text("parent", b.parent)
+    } else {
+        out.field_null("parent")
+    }
+    out.field_text("leaf", b.leaf)
+    out.field_int("depth", b.depth)
+    out.field_bool("hidden", false)
+    out.field_text("backfill", "Complete")
+    out.field_bool("assigned", b.assigned)
+    out.field_opt_text("suggested_role", b.suggested)
+    out.field_null("color")
+    out.field_null("provider")
+    out.field_null("provider_unit")
+    out.end_obj()
+}
+
+/// `Command::Directory`: accounts, per-account boxes with label nesting, and unified scopes.
+/// Each account's inbox and the unified inbox count what their lists show (`list_scope`);
+/// every other mailbox counts all its mail.
+pub fn q_directory(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !is_null(args) { fail invalid() }
+    let rev: u64 = revision(mut db)?
+
+    let accounts: Vec<q_AccountRow> = []
+    {
+        let st = db.prepare("SELECT a.id, a.name, a.kind, a.owner, a.address, a.hue,
+                coalesce(r.imap_host, ''),
+                (SELECT count(*) FROM streams s WHERE s.account = a.id),
+                (SELECT count(*) FROM streams s WHERE s.account = a.id AND s.checkpoint <> '' AND s.resetting = 0),
+                (SELECT max(s.synced_ms) FROM streams s WHERE s.account = a.id)
+            FROM accounts a LEFT JOIN remotes r ON r.account = a.id ORDER BY a.ordinal ASC, a.id ASC")?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            accounts.push(q_AccountRow {
+                id: st.text(0)?,
+                name: st.text(1)?,
+                kind: st.text(2)?,
+                owner: st.text(3)?,
+                address: st.text(4)?,
+                hue: st.int(5)?,
+                server: st.text(6)?,
+                streams: st.int(7)?,
+                caught_up: st.int(8)?,
+                synced_ms: if st.is_null(9)? { .None } else { .Some(st.int(9)?) },
+            })
+        }
+    }
+
+    let msg_counts: Map<str, i64> = Map.new()
+    {
+        let st = db.prepare("SELECT account, count(*) FROM messages GROUP BY account")?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            msg_counts.insert(st.text(0)?, st.int(1)?)
+        }
+    }
+
+    let draft_counts: Map<str, i64> = Map.new()
+    {
+        let st = db.prepare("SELECT account, count(*) FROM drafts WHERE state = 'open'
+            AND NOT EXISTS (SELECT 1 FROM draft_continues k JOIN messages m ON m.account=k.account AND m.id=k.entry
+                WHERE k.draft=drafts.id AND ${CD_SERVER_DRAFT}) GROUP BY account")?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            draft_counts.insert(st.text(0)?, st.int(1)?)
+        }
+    }
+
+    let box_totals: Map<str, i64> = Map.new()
+    let box_unreads: Map<str, i64> = Map.new()
+    {
+        let st = db.prepare("SELECT mailbox, count(*), coalesce(sum(CASE WHEN unread > 0 THEN 1 ELSE 0 END), 0) FROM slots GROUP BY mailbox")?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            let mb: str = st.text(0)?
+            let tot: i64 = st.int(1)?
+            let unr: i64 = st.int(2)?
+            box_totals.insert(mb.clone(), tot)
+            box_unreads.insert(mb, unr)
+        }
+    }
+
+    // An inbox counts what its list shows: its mail since the cutoff (`list_scope`).
+    let inbox_totals: Map<str, i64> = Map.new()
+    let inbox_unreads: Map<str, i64> = Map.new()
+    {
+        let inboxes: Scope = list_scope(mut db, "@inboxes", now_ms)?
+        let pred: str = inboxes.on("s.mailbox")
+        let st = db.prepare("SELECT s.mailbox, count(*), coalesce(sum(CASE WHEN s.unread > 0 THEN 1 ELSE 0 END), 0) FROM slots s WHERE ${pred} GROUP BY s.mailbox")?
+        defer { let _ = try st.close() }
+        q_bind_scope(mut st, inboxes)?
+        while st.step()? {
+            let mb: str = st.text(0)?
+            let tot: i64 = st.int(1)?
+            let unr: i64 = st.int(2)?
+            inbox_totals.insert(mb.clone(), tot)
+            inbox_unreads.insert(mb, unr)
+        }
+    }
+
+    let raw_boxes: Vec<q_RawBox> = []
+    {
+        let st = db.prepare("SELECT id, account, name, role, ordinal FROM mailboxes ORDER BY ordinal ASC, id ASC")?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            let nm: str = st.text(2)?
+            let fnm: str = lower(nm)
+            raw_boxes.push(q_RawBox {
+                id: st.text(0)?,
+                account: st.text(1)?,
+                name: nm,
+                fold_name: fnm,
+                role: st.text(3)?,
+                ordinal: st.int(4)?,
+            })
+        }
+    }
+
+    let u_inbox: q_Count = q_Count { total: 0, unread: 0 }
+    let u_starred: q_Count = q_Count { total: 0, unread: 0 }
+    let u_drafts: q_Count = q_Count { total: 0, unread: 0 }
+    let u_sent: q_Count = q_Count { total: 0, unread: 0 }
+    let u_all: q_Count = q_Count { total: 0, unread: 0 }
+    let u_junk: q_Count = q_Count { total: 0, unread: 0 }
+    let u_trash: q_Count = q_Count { total: 0, unread: 0 }
+
+    let boxes: Vec<q_OutBox> = []
+    let acct_labels: Vec<Vec<str>> = []
+    let assigned = filing_assigned(mut db)?
+    let imap_accounts: Map<str, bool> = Map.new()
+
+    for a in accounts {
+        let sys_boxes: Vec<q_RawBox> = []
+        let custom_boxes: Vec<q_RawBox> = []
+        for rb in raw_boxes {
+            if rb.account != a.id { continue }
+            if rb.role == "custom" && assigned.contains(rb.id) && (box_totals.lookup(rb.id) ?? 0) == 0 && assigned.lookup(rb.id) != .Some("archive") { continue }
+            let item: q_RawBox = q_RawBox {
+                id: rb.id.clone(),
+                account: rb.account.clone(),
+                name: rb.name.clone(),
+                fold_name: rb.fold_name.clone(),
+                role: rb.role.clone(),
+                ordinal: rb.ordinal,
+            }
+            if rb.role == "custom" {
+                custom_boxes.push(item)
+            } else {
+                sys_boxes.push(item)
+            }
+        }
+        custom_boxes.sort_by(|x: q_RawBox, y: q_RawBox| -> std.Ordering {
+            x.fold_name.cmp(y.fold_name).then(x.name.cmp(y.name)).then(x.id.cmp(y.id))
+        })
+
+        let label_by_name: Map<str, str> = Map.new()
+        let label_ids: Vec<str> = []
+        for cb in custom_boxes {
+            label_by_name.insert(cb.name.clone(), cb.id.clone())
+            label_ids.push(cb.id.clone())
+        }
+        acct_labels.push(label_ids)
+
+        let open_drafts: i64 = draft_counts.lookup(a.id) ?? 0
+        for sb in sys_boxes {
+            let slot_tot: i64 = if sb.role == "inbox" { inbox_totals.lookup(sb.id) ?? 0 } else { box_totals.lookup(sb.id) ?? 0 }
+            let slot_unr: i64 = if sb.role == "inbox" { inbox_unreads.lookup(sb.id) ?? 0 } else { box_unreads.lookup(sb.id) ?? 0 }
+            let tot: i64 = if sb.role == "drafts" { slot_tot + open_drafts } else { slot_tot }
+            let unr: i64 = if sb.role == "sent" || sb.role == "drafts" { 0 } else { slot_unr }
+            let cnt: q_Count = q_Count { total: tot, unread: unr }
+            if sb.role == "inbox" {
+                u_inbox = q_Count { total: u_inbox.total + tot, unread: u_inbox.unread + unr }
+            } else if sb.role == "flagged" {
+                u_starred = q_Count { total: u_starred.total + tot, unread: u_starred.unread + unr }
+            } else if sb.role == "drafts" {
+                u_drafts = q_Count { total: u_drafts.total + tot, unread: 0 }
+            } else if sb.role == "sent" {
+                u_sent = q_Count { total: u_sent.total + tot, unread: 0 }
+            } else if sb.role == "all" {
+                u_all = q_Count { total: u_all.total + tot, unread: u_all.unread + unr }
+            } else if sb.role == "junk" {
+                u_junk = q_Count { total: u_junk.total + tot, unread: u_junk.unread + unr }
+            } else if sb.role == "trash" {
+                u_trash = q_Count { total: u_trash.total + tot, unread: u_trash.unread + unr }
+            }
+            boxes.push(q_OutBox {
+                account: sb.account.clone(),
+                id: sb.id.clone(),
+                name: sb.name.clone(),
+                role: sb.role.clone(),
+                count: cnt,
+                parent: "",
+                leaf: sb.name.clone(),
+                depth: 0,
+            })
+        }
+
+        for cb in custom_boxes {
+            let tot: i64 = box_totals.lookup(cb.id) ?? 0
+            let unr: i64 = box_unreads.lookup(cb.id) ?? 0
+            let parent_id: str = ""
+            let parent_slash: u64 = 0
+            let depth: i64 = 0
+            let pos: u64 = 1
+            while pos < cb.name.len() {
+                if cb.name.byte(pos) == '/' {
+                    let prefix: str = cb.name[0..pos].clone()
+                    if label_by_name.lookup(prefix) is .Some(anc_id) {
+                        parent_id = anc_id
+                        parent_slash = pos
+                        depth += 1
+                    }
+                }
+                pos += 1
+            }
+            let leaf: str = if depth > 0 {
+                cb.name[parent_slash + 1..cb.name.len()].clone()
+            } else {
+                cb.name.clone()
+            }
+            boxes.push(q_OutBox {
+                account: cb.account.clone(),
+                id: cb.id.clone(),
+                name: cb.name.clone(),
+                role: "custom",
+                count: q_Count { total: tot, unread: unr },
+                parent: parent_id,
+                leaf,
+                depth,
+            })
+        }
+    }
+
+    out.obj()
+    out.key("Directory")
+    out.obj()
+    out.field_bool("keep_draft_copy", true)
+    out.field_bool("repairing", false)
+    let live = path_state(mut db)?
+    out.field_text("network", live.path)
+    out.field_bool("download_anyway", live.override_on)
+    out.field_bool("auto_images", detail_setting(mut db, DETAIL_AUTO_IMAGES)?)
+    out.field_bool("disk_full", false)
+    out.field_bool("damaged", false)
+    search_report(mut db, mut out)?
+    out.field_null("failed_sign_in")
+    out.field_uint("revision", rev)
+
+    if has_row(mut db, "SELECT 1 FROM accounts WHERE kind IN ('local', 'synthetic')", [])? {
+        out.field_bool("auto_archive_signin", detail_setting(mut db, DETAIL_AUTO_SIGNIN)?)
+    }
+    out.key("accounts")
+    out.list()
+    for idx in 0..accounts.len() {
+        let a = accounts[idx]
+        let n_msgs: i64 = msg_counts.lookup(a.id) ?? 0
+        let options = transfer_rights(mut db, a.id)?
+        if options.imap { imap_accounts.insert(a.id.clone(), true) }
+        out.obj()
+        let checked = find_text(mut db, "SELECT answer FROM inbox_checks WHERE account=?1", [.Text(a.id.clone())])?
+        out.field_raw("step_check", checked ?? "null")
+        if options.remote {
+            let skipped = get_int(mut db, "SELECT count(*) FROM unreadable_mail WHERE account=?1", [.Text(a.id.clone())])?
+            out.field_int("unreadable_count", skipped)
+        }
+        out.field_null("send_limit")
+        directory_trouble(mut db, a.id, mut out)?
+        out.field_null("google_client")
+        out.field_bool("google_built_in", false)
+        out.field_null("microsoft_registration")
+        if a.server.len() > 0 { out.field_text("server", a.server) } else { out.field_null("server") }
+        out.field_null("client_adoption")
+        out.field_null("old_grant")
+
+        out.key("inventory")
+        out.obj()
+        out.field_null("activity")
+        out.field_int("messages", n_msgs)
+        out.field_int("of_about", n_msgs)
+        out.field_null("eta")
+        if options.remote && live.limited() && (a.caught_up == 0 || a.caught_up < a.streams) {
+            out.field_text("paused", if live.path == "Constrained" { "lowDataMode" } else { "meteredNetwork" })
+        } else { out.field_null("paused") }
+        out.field_null("missing_since")
+        out.end_obj()
+
+        out.key("repair")
+        out.obj()
+        out.field_int("pending", 0)
+        out.field_bool("active", false)
+        out.end_obj()
+
+        out.key("identities")
+        sender_directory(mut db, a.id, mut out)?
+
+        out.key("identity_facts")
+        sender_facts(mut db, a.id, mut out)?
+
+        out.key("sender_aliases")
+        sender_alias_directory(mut db, a.id, mut out)?
+
+        out.key("write_rights")
+        out.obj()
+        out.field_bool("read", !options.remote || options.write)
+        out.field_bool("star", !options.remote || options.write)
+        out.key("flag_folders")
+        out.list()
+        out.end_list()
+        let archive: Option<str> = if options.imap { find_text(mut db, "SELECT f.custom_box FROM imap_filing f
+            JOIN places p ON f.account=p.account AND f.place=p.key
+            WHERE p.account=?1 AND p.role='archive' AND f.custom_box IS NOT NULL ORDER BY f.assigned IS NULL,p.key LIMIT 1", [.Text(a.id.clone())])? } else { .None }
+        out.field_opt_text("archive", archive)
+        if options.imap && !options.trash { out.field_null("trash") } else { out.field_text("trash", mailbox_id(a.id, "trash")) }
+        out.key("labels")
+        out.list()
+        if !options.imap { for lid in acct_labels[idx] { out.text(lid) } }
+        out.end_list()
+        out.key("folders")
+        out.list()
+        if options.imap { for lid in acct_labels[idx] { out.text(lid) } }
+        out.end_list()
+        out.field_bool("upgrade", false)
+        out.field_text("archive_from", mailbox_id(a.id, "inbox"))
+        out.end_obj()
+
+        // A provider account is caught up once every one of its streams has completed a pull.
+        let backfill: str = if !options.remote { "Local" } else if a.caught_up == 0 { "NotStarted" } else if a.caught_up < a.streams { "Partial" } else { "Complete" }
+        out.field_text("backfill", backfill)
+        out.field_opt_int("last_checked_ms", a.synced_ms)
+
+        if options.imap { filing_directory(mut db, a.id, mut out)? }
+        out.key("info")
+        out.obj()
+        out.field_text("id", a.id)
+        out.field_text("name", a.name)
+        out.field_text("kind", if a.kind == "gmail" { "google" } else { a.kind })
+        out.field_text("owner", a.owner)
+        if a.address.len() > 0 {
+            out.field_text("address", a.address)
+        } else {
+            out.field_null("address")
+        }
+        out.field_raw("hue", "${a.hue}.0")
+        out.field_text("filing", if options.imap { "folders" } else { "labels" })
+        out.end_obj()
+
+        out.key("rights")
+        out.obj()
+        out.field_bool("can_draft", true)
+        out.field_bool("can_send", options.queue)
+        if options.queue { out.field_bool("manual_delivery", true) }
+        out.field_bool("open", true)
+        let flags = if !options.remote { "LocalOnly" } else if options.write { "Remote" } else { "Refused" }
+        out.field_text("mark", flags)
+        out.field_text("star", flags)
+        out.field_text("archive", if options.remote && !options.archive { "Refused" } else { flags })
+        out.field_text("trash", if options.remote && !options.trash { "Refused" } else { flags })
+        out.field_bool("remote_writes", options.write)
+        out.field_bool("can_make_label", !options.remote)
+        out.key("server")
+        out.list()
+        out.end_list()
+        out.end_obj()
+
+        out.field_text("sync", "Idle")
+        out.field_opt_int("last_synced_ms", a.synced_ms)
+
+        out.key("prefetch")
+        out.obj()
+        out.field_text("path", if live.override_on && (live.path == "Metered" || live.path == "Constrained") { "Unmetered" } else { live.path })
+        out.field_int("targets", 0)
+        out.field_int("ready", 0)
+        out.field_int("messages", 0)
+        out.field_int("bytes", 0)
+        out.field_bool("active", false)
+        out.field_bool("capped", false)
+        out.end_obj()
+
+        let pending: i64 = if options.remote { wi_pending_count(mut db, a.id)? } else { 0 }
+        out.field_int("pending_changes", pending)
+        out.end_obj()
+    }
+    out.end_list()
+
+    out.key("boxes")
+    out.list()
+    for b in mut boxes {
+        b.assigned = assigned.contains(b.id)
+        if !b.assigned && b.role == "custom" && imap_accounts.contains(b.account) { b.suggested = filing_hint(b.name) }
+        q_write_box(b, mut out)
+    }
+    out.end_list()
+
+    out.key("unified")
+    out.list()
+    if accounts.len() > 0 {
+        q_write_box(q_OutBox { account: "", id: "@inboxes", name: "Inbox", role: "inbox", count: u_inbox, parent: "", leaf: "Inbox", depth: 0 }, mut out)
+        q_write_box(q_OutBox { account: "", id: "@starred", name: "Starred", role: "flagged", count: u_starred, parent: "", leaf: "Starred", depth: 0 }, mut out)
+        q_write_box(q_OutBox { account: "", id: "@drafts", name: "Drafts", role: "drafts", count: u_drafts, parent: "", leaf: "Drafts", depth: 0 }, mut out)
+        q_write_box(q_OutBox { account: "", id: "@sent", name: "Sent", role: "sent", count: u_sent, parent: "", leaf: "Sent", depth: 0 }, mut out)
+        q_write_box(q_OutBox { account: "", id: "@live", name: "All mail", role: "all", count: u_all, parent: "", leaf: "All mail", depth: 0 }, mut out)
+        q_write_box(q_OutBox { account: "", id: "@junk", name: "Spam", role: "junk", count: u_junk, parent: "", leaf: "Spam", depth: 0 }, mut out)
+        q_write_box(q_OutBox { account: "", id: "@trash", name: "Trash", role: "trash", count: u_trash, parent: "", leaf: "Trash", depth: 0 }, mut out)
+    }
+    out.end_list()
+
+    out.key("inbox")
+    out.count(u_inbox.total, u_inbox.unread)
+    out.field_null("provider_inbox")
+    out.field_null("provider_starred")
+    out.key("starred")
+    out.count(u_starred.total, u_starred.unread)
+    out.end_obj()
+    out.end_obj()
+}
+
+/// Optional unsigned integer member on a JSON object (`None` when missing or null).
+pub fn q_opt_uint(v: std.json.Value, name: str) -> Option<u64> fails { Fault } {
+    let m: std.json.Value = field(v, name)
+    if m is .Null { return .None }
+    let n: i64 = as_int(m)?
+    if n < 0 { fail invalid() }
+    .Some(n.to_u64())
+}
+
+/// Optional list of strings on a JSON object (`[]` when missing or null).
+priv fn q_opt_texts(v: std.json.Value, name: str) -> Vec<str> fails { Fault } {
+    let m: std.json.Value = field(v, name)
+    if m is .Null { return [] }
+    if !(m is .List { .. }) { fail invalid() }
+    let out: Vec<str> = []
+    for i in 0..list_len(m) {
+        out.push(as_text(list_at(m, i))?)
+    }
+    out
+}
+
+/// Parses `ViewQuery.preset`.
+pub fn q_parse_preset(text: str) -> q_Preset fails { Fault } {
+    if text == "column" || text == "calm" { return .Column }
+    if text == "runway" { return .Runway }
+    if text == "editorial" { return .Editorial }
+    if text == "shelf" { return .Shelf }
+    if text == "splits" { return .Splits }
+    fail invalid()
+}
+
+/// Parses `Route.scope` (`"Inboxes"`, `"Starred"` or `{"Mailbox": id}`).
+pub fn q_parse_route_scope(v: std.json.Value) -> str fails { Fault } {
+    let vr: Variant = as_variant(v)?
+    if vr.name == "Inboxes" {
+        if !is_null(vr.value) { fail invalid() }
+        return "@inboxes"
+    }
+    if vr.name == "Starred" {
+        if !is_null(vr.value) { fail invalid() }
+        return "@starred"
+    }
+    if vr.name == "Mailbox" {
+        return as_text(vr.value)?
+    }
+    fail invalid()
+}
+
+/// Parses `ViewQuery.after` cursor, validating `page:<rev>:<epoch>:<n>` against `rev` and `epoch`.
+priv fn q_parse_view_cursor(after: Option<str>, rev: u64, epoch: u64) -> q_Cursor fails { Fault } {
+    let .Some(cur) = after else { return .Start }
+    if cur.starts_with("page:") {
+        let parts: Vec<str> = cur.split(":")
+        if parts.len() != 4 { fail invalid() }
+        let c_rev: u64 = std.num.parse_u64(parts[1]) catch { _ => fail invalid() }
+        let c_epoch: u64 = std.num.parse_u64(parts[2]) catch { _ => fail invalid() }
+        let c_n: u64 = std.num.parse_u64(parts[3]) catch { _ => fail invalid() }
+        if c_rev != rev || c_epoch != epoch { fail stale() }
+        return .Page { n: c_n }
+    }
+    if cur.starts_with("offset:") {
+        let n: u64 = std.num.parse_u64(cur[7..cur.len()]) catch { _ => fail invalid() }
+        return .Offset { n }
+    }
+    if cur.starts_with("date:") {
+        let ms: i64 = std.num.parse_i64(cur[5..cur.len()]) catch { _ => fail invalid() }
+        return .Date { ms }
+    }
+    fail invalid()
+}
+
+/// SQL fragment narrowing `(s, t)` beyond `scope.on("s.mailbox")`. Constant SQL only.
+pub fn q_filter_sql(f: q_Filter) -> str {
+    match f {
+        .All => "",
+        .UnreadOnly => " AND s.unread > 0",
+        .People => " AND t.category = 'People'",
+        .Receipts => " AND t.category = 'Receipts'",
+        .Deliveries => " AND t.category = 'Deliveries'",
+        .Newsletters => " AND t.category = 'Newsletters'",
+        .Notifications => " AND t.category = 'Notifications'",
+        .Promotions => " AND t.category = 'Promotions'",
+        .Social => " AND t.category = 'Social'",
+        .Sales => " AND t.category = 'Sales'",
+        .ReceiptsDeliveries => " AND t.category IN ('Receipts', 'Deliveries')",
+        .RunwayOther => " AND t.category NOT IN ('People', 'Notifications', 'Receipts', 'Deliveries', 'Newsletters')",
+        .SplitsFeed => " AND t.category = 'Newsletters' AND s.unread > 0",
+        .SplitsOther => " AND t.category != 'People' AND NOT (t.category = 'Newsletters' AND s.unread > 0)",
+        .PeopleUnread => " AND t.category = 'People' AND s.unread > 0",
+        .PeopleRead => " AND t.category = 'People' AND s.unread = 0",
+        .None => " AND 0",
+    }
+}
+
+/// Binds `scope.param()` to `?1` without cloning `scope`.
+pub fn q_bind_scope(mut st: sqlite.Stmt, scope: Scope) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if scope.spaced() {
+        st.bind_text(1, space_members_json(scope.id))?
+    } else if scope.unified() {
+        st.bind_text(1, scope.role)?
+    } else {
+        st.bind_text(1, scope.id)?
+    }
+}
+
+/// Empty section templates for `preset`, in presentation order.
+pub fn q_init_sections(preset: q_Preset) -> Vec<q_Section> {
+    let z: q_Count = q_Count { total: 0, unread: 0 }
+    match preset {
+        .Runway => [
+            q_Section { id: "important", name: "Important", is_stack: false, filter: .People, count: z },
+            q_Section { id: "calendar", name: "Calendar", is_stack: false, filter: .None, count: z },
+            q_Section { id: "updates", name: "Updates", is_stack: false, filter: .Notifications, count: z },
+            q_Section { id: "receipts", name: "Receipts", is_stack: false, filter: .ReceiptsDeliveries, count: z },
+            q_Section { id: "news", name: "News", is_stack: false, filter: .Newsletters, count: z },
+            q_Section { id: "other", name: "Other", is_stack: false, filter: .RunwayOther, count: z },
+        ],
+        .Splits => [
+            q_Section { id: "important", name: "Important", is_stack: false, filter: .People, count: z },
+            q_Section { id: "feed", name: "Feed", is_stack: false, filter: .SplitsFeed, count: z },
+            q_Section { id: "other", name: "Other", is_stack: false, filter: .SplitsOther, count: z },
+        ],
+        .Column | .Shelf => [
+            q_Section { id: "attention", name: "Needs your attention", is_stack: false, filter: .People, count: z },
+            q_Section { id: "receipts", name: "Receipts", is_stack: true, filter: .Receipts, count: z },
+            q_Section { id: "deliveries", name: "Deliveries", is_stack: true, filter: .Deliveries, count: z },
+            q_Section { id: "newsletters", name: "Newsletters", is_stack: true, filter: .Newsletters, count: z },
+            q_Section { id: "notifications", name: "Notifications", is_stack: true, filter: .Notifications, count: z },
+            q_Section { id: "promotions", name: "Promotions", is_stack: true, filter: .Promotions, count: z },
+            q_Section { id: "social", name: "Social", is_stack: true, filter: .Social, count: z },
+            q_Section { id: "sales", name: "Sales", is_stack: true, filter: .Sales, count: z },
+        ],
+        .Editorial => [
+            q_Section { id: "new", name: "New for you", is_stack: false, filter: .PeopleUnread, count: z },
+            q_Section { id: "receipts", name: "Receipts", is_stack: true, filter: .Receipts, count: z },
+            q_Section { id: "deliveries", name: "Deliveries", is_stack: true, filter: .Deliveries, count: z },
+            q_Section { id: "newsletters", name: "Newsletters", is_stack: true, filter: .Newsletters, count: z },
+            q_Section { id: "notifications", name: "Notifications", is_stack: true, filter: .Notifications, count: z },
+            q_Section { id: "promotions", name: "Promotions", is_stack: true, filter: .Promotions, count: z },
+            q_Section { id: "social", name: "Social", is_stack: true, filter: .Social, count: z },
+            q_Section { id: "sales", name: "Sales", is_stack: true, filter: .Sales, count: z },
+            q_Section { id: "seen", name: "Previously seen", is_stack: false, filter: .PeopleRead, count: z },
+        ],
+    }
+}
+
+/// Which section index in `preset` takes a conversation of `(category, is_unread)`.
+pub fn q_section_index(preset: q_Preset, category: str, is_unread: bool) -> Option<u64> {
+    match preset {
+        .Runway => {
+            if category == "People" { .Some(0) }
+            else if category == "Notifications" { .Some(2) }
+            else if category == "Receipts" || category == "Deliveries" { .Some(3) }
+            else if category == "Newsletters" { .Some(4) }
+            else { .Some(5) }
+        },
+        .Splits => {
+            if category == "People" { .Some(0) }
+            else if category == "Newsletters" && is_unread { .Some(1) }
+            else { .Some(2) }
+        },
+        .Column | .Shelf => {
+            if category == "People" { .Some(0) }
+            else if category == "Receipts" { .Some(1) }
+            else if category == "Deliveries" { .Some(2) }
+            else if category == "Newsletters" { .Some(3) }
+            else if category == "Notifications" { .Some(4) }
+            else if category == "Promotions" { .Some(5) }
+            else if category == "Social" { .Some(6) }
+            else if category == "Sales" { .Some(7) }
+            else { .None }
+        },
+        .Editorial => {
+            if category == "People" {
+                if is_unread { .Some(0) } else { .Some(8) }
+            }
+            else if category == "Receipts" { .Some(1) }
+            else if category == "Deliveries" { .Some(2) }
+            else if category == "Newsletters" { .Some(3) }
+            else if category == "Notifications" { .Some(4) }
+            else if category == "Promotions" { .Some(5) }
+            else if category == "Social" { .Some(6) }
+            else if category == "Sales" { .Some(7) }
+            else { .None }
+        },
+    }
+}
+
+/// English month name for `1..=12`.
+priv fn q_english_month(m: i64) -> str {
+    if m == 1 { "January" }
+    else if m == 2 { "February" }
+    else if m == 3 { "March" }
+    else if m == 4 { "April" }
+    else if m == 5 { "May" }
+    else if m == 6 { "June" }
+    else if m == 7 { "July" }
+    else if m == 8 { "August" }
+    else if m == 9 { "September" }
+    else if m == 10 { "October" }
+    else if m == 11 { "November" }
+    else { "December" }
+}
+
+/// Month heading label for `'YYYY-MM-DD'`: `"November"` in `now_year`, else `"November 2025"`.
+priv fn q_month_label(ymd: str, now_year: i64) -> str {
+    if ymd.len() < 7 { return ymd.clone() }
+    let yr: i64 = std.num.parse_i64(ymd[0..4]) ?? now_year
+    let mo: i64 = std.num.parse_i64(ymd[5..7]) ?? 1
+    let name: str = q_english_month(mo)
+    if yr == now_year { name } else { "${name} ${yr}" }
+}
+
+/// Day heading label for `'YYYY-MM-DD'` relative to `ctx`.
+priv fn q_day_label(ymd: str, ctx: q_DayCtx) -> str {
+    if ymd.cmp(ctx.today_ymd) is .Greater { return q_month_label(ymd, ctx.now_year) }
+    if ymd == ctx.today_ymd { return "Today" }
+    if ymd == ctx.yesterday_ymd { return "Yesterday" }
+    if !(ymd.cmp(ctx.week_monday_ymd) is .Less) { return "Earlier this week" }
+    if !(ymd.cmp(ctx.month_first_ymd) is .Less) { return "Earlier this month" }
+    q_month_label(ymd, ctx.now_year)
+}
+
+/// Local calendar anchors for `now_ms`.
+priv fn q_load_day_ctx(mut db: sqlite.Db, now_ms: u64) -> q_DayCtx needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let sec: i64 = now_ms.to_i64() / 1000
+    let st = db.prepare("SELECT date(?1, 'unixepoch', 'localtime'), date(?1, 'unixepoch', 'localtime', '-1 day'), date(?1, 'unixepoch', 'localtime', '-' || ((CAST(strftime('%w', ?1, 'unixepoch', 'localtime') AS INTEGER) + 6) % 7) || ' days'), date(?1, 'unixepoch', 'localtime', 'start of month'), CAST(strftime('%Y', ?1, 'unixepoch', 'localtime') AS INTEGER)")?
+    defer { let _ = try st.close() }
+    st.bind_int(1, sec)?
+    let _ = st.step()?
+    q_DayCtx {
+        today_ymd: st.text(0)?,
+        yesterday_ymd: st.text(1)?,
+        week_monday_ymd: st.text(2)?,
+        month_first_ymd: st.text(3)?,
+        now_year: st.int(4)?,
+    }
+}
+
+/// UTC milliseconds at which local calendar day `ymd` (`'YYYY-MM-DD'`) ends.
+priv fn q_day_end_ms(mut db: sqlite.Db, ymd: str) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    get_int(mut db, "SELECT CAST(strftime('%s', ?1, '+1 day', 'utc') AS INTEGER) * 1000", [.Text(ymd.clone())])?
+}
+
+/// Per-local-day conversation histogram for `(scope, filter)`, newest day first.
+priv fn q_day_histogram(mut db: sqlite.Db, scope: Scope, filter: q_Filter) -> Vec<q_DayCount> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let pred: str = scope.on("s.mailbox")
+    let fsql: str = q_filter_sql(filter)
+    let sql: str = "SELECT date(s.date / 1000, 'unixepoch', 'localtime') AS d, count(*) FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread WHERE ${pred}${fsql} GROUP BY d ORDER BY d DESC"
+    let st = db.prepare(sql)?
+    defer { let _ = try st.close() }
+    q_bind_scope(mut st, scope)?
+    let out: Vec<q_DayCount> = []
+    while st.step()? {
+        out.push(q_DayCount { ymd: st.text(0)?, count: st.int(1)?.to_u64() })
+    }
+    out
+}
+
+/// Appends day-bucketed Heading + Run segments for `(scope, filter)` onto `segs`.
+priv fn q_push_dated_runs(mut db: sqlite.Db, scope: Scope, filter: q_Filter, ctx: q_DayCtx, mut segs: Vec<q_Seg>) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let days: Vec<q_DayCount> = q_day_histogram(mut db, scope, filter)?
+    let buckets_ymd: Vec<str> = []
+    let buckets_label: Vec<str> = []
+    let buckets_n: Vec<u64> = []
+    for dc in days {
+        let lbl: str = q_day_label(dc.ymd, ctx)
+        let b_len: u64 = buckets_label.len()
+        if b_len > 0 && buckets_label[b_len - 1] == lbl {
+            buckets_n[b_len - 1] = buckets_n[b_len - 1] + dc.count
+        } else {
+            buckets_ymd.push(dc.ymd.clone())
+            buckets_label.push(lbl)
+            buckets_n.push(dc.count)
+        }
+    }
+    let off: u64 = 0
+    for i in 0..buckets_label.len() {
+        let end_ms: i64 = q_day_end_ms(mut db, buckets_ymd[i])?
+        let n: u64 = buckets_n[i]
+        segs.push(q_Seg {
+            kind: .Heading,
+            key: "h:${end_ms}",
+            label: buckets_label[i].clone(),
+            count: n,
+        })
+        segs.push(q_Seg {
+            kind: .Run,
+            filter,
+            base_offset: off,
+            run_len: n,
+        })
+        off += n
+    }
+}
+
+/// Loads `Stack` display info (`newest`, `newest_ymd`, up to 6 distinct sender names) for a non-empty stack section.
+/// The names are those of its newest 24 conversations: a stack with one busy sender never reads the whole mailbox.
+priv fn q_load_stack_info(mut db: sqlite.Db, scope: Scope, sec: q_Section, archivable: bool) -> q_StackInfo needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let pred: str = scope.on("s.mailbox")
+    let fsql: str = q_filter_sql(sec.filter)
+    let sql: str = "SELECT s.date, date(s.date / 1000, 'unixepoch', 'localtime'), m.sender, m.address FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread JOIN messages m ON m.rid = s.newest WHERE ${pred}${fsql} ORDER BY s.date DESC, s.account ASC, s.thread ASC LIMIT 24"
+    let st = db.prepare(sql)?
+    defer { let _ = try st.close() }
+    q_bind_scope(mut st, scope)?
+    let senders: Vec<str> = []
+    let newest: i64 = 0
+    let newest_ymd: str = ""
+    let first: bool = true
+    while st.step()? {
+        if first {
+            newest = st.int(0)?
+            newest_ymd = st.text(1)?
+            first = false
+        }
+        let s_name: str = st.text(2)?
+        let s_addr: str = st.text(3)?
+        let disp: str = if s_name.len() > 0 { s_name } else { s_addr }
+        if disp.len() > 0 && !senders.contains(disp) {
+            senders.push(disp)
+            if senders.len() >= 6 { break }
+        }
+    }
+    q_StackInfo {
+        id: sec.id.clone(),
+        name: sec.name.clone(),
+        filter: sec.filter,
+        count: sec.count,
+        senders,
+        newest,
+        newest_ymd,
+        archivable,
+    }
+}
+
+/// Counts unread conversations among the first `take` rows of `(scope, filter)`.
+priv fn q_unread_in_prefix(mut db: sqlite.Db, scope: Scope, filter: q_Filter, take: u64) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let pred: str = scope.on("s.mailbox")
+    let fsql: str = q_filter_sql(filter)
+    let sql: str = "SELECT coalesce(sum(CASE WHEN unread > 0 THEN 1 ELSE 0 END), 0) FROM (SELECT s.unread AS unread FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread WHERE ${pred}${fsql} ORDER BY s.date DESC, s.account ASC, s.thread ASC LIMIT ?2)"
+    let st = db.prepare(sql)?
+    defer { let _ = try st.close() }
+    q_bind_scope(mut st, scope)?
+    st.bind_u64(2, take)?
+    if !st.step()? { return 0 }
+    st.int(0)?
+}
+
+/// Scope display title before mode-specific overrides.
+priv fn q_scope_title(mut db: sqlite.Db, scope: Scope) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if scope.id == "@inboxes" { return "All inboxes" }
+    if scope.unified() { return scope.name.clone() }
+    if scope.role == "inbox" {
+        let acct_name: str = find_text(mut db, "SELECT name FROM accounts WHERE id = ?1", [.Text(scope.account.clone())])? ?? scope.account.clone()
+        return "${acct_name} inbox"
+    }
+    scope.name.clone()
+}
+
+/// Number of conversations in `(scope, filter)` with `s.date >= cutoff_ms`.
+priv fn q_count_newer(mut db: sqlite.Db, scope: Scope, filter: q_Filter, cutoff_ms: i64) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let pred: str = scope.on("s.mailbox")
+    let fsql: str = q_filter_sql(filter)
+    let sql: str = "SELECT count(*) FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread WHERE ${pred}${fsql} AND s.date >= ?2"
+    let st = db.prepare(sql)?
+    defer { let _ = try st.close() }
+    q_bind_scope(mut st, scope)?
+    st.bind_int(2, cutoff_ms)?
+    if !st.step()? { return 0 }
+    st.int(0)?.to_u64()
+}
+
+/// Resolves `"date:<ms>"` onto `segs`: first conversation `< end of local day(ms)`, or its directly preceding heading.
+priv fn q_resolve_date_cursor(mut db: sqlite.Db, scope: Scope, segs: Vec<q_Seg>, rows_total: u64, ms: i64) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let end_sec_opt: Option<i64> = find_int(mut db, "SELECT CAST(strftime('%s', date(?1 / 1000, 'unixepoch', 'localtime'), '+1 day', 'utc') AS INTEGER)", [.Int(ms)])?
+    let .Some(end_sec) = end_sec_opt else { fail invalid() }
+    let cutoff_ms: i64 = end_sec.checked_mul(1000) catch { std.Overflow { .. } => fail invalid() }
+    if rows_total == 0 { return 0 }
+
+    let at: u64 = 0
+    for i in 0..segs.len() {
+        let s = segs[i]
+        if s.pinned {
+            // The Pinned group is in pin order, not by date: a date is looked for below it.
+            at += s.run_len
+            continue
+        }
+        if s.kind == q_SegKind.Run {
+            let newer: u64 = q_count_newer(mut db, scope, s.filter, cutoff_ms)?
+            if newer < s.base_offset + s.run_len {
+                let k: u64 = if newer > s.base_offset { newer - s.base_offset } else { 0 }
+                if k == 0 && i > 0 && segs[i - 1].kind == q_SegKind.Heading {
+                    return at - 1
+                }
+                return at + k
+            }
+            at += s.run_len
+        } else {
+            at += 1
+        }
+    }
+    rows_total - 1
+}
+
+/// Fetches `take` slot keys from `(scope, filter)` at `offset` in newest-first order.
+pub fn q_fetch_slot_keys(mut db: sqlite.Db, scope: Scope, filter: q_Filter, offset: u64, take: u64, mut dest: Vec<q_SlotKey>) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if take == 0 { return }
+    let pred: str = scope.on("s.mailbox")
+    let fsql: str = q_filter_sql(filter)
+    let sql: str = "SELECT s.mailbox, s.account, s.thread FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread WHERE ${pred}${fsql} ORDER BY s.date DESC, s.account ASC, s.thread ASC LIMIT ?2 OFFSET ?3"
+    let st = db.prepare(sql)?
+    defer { let _ = try st.close() }
+    q_bind_scope(mut st, scope)?
+    st.bind_u64(2, take)?
+    st.bind_u64(3, offset)?
+    while st.step()? {
+        dest.push(q_SlotKey {
+            mailbox: st.text(0)?,
+            account: st.text(1)?,
+            thread: st.text(2)?,
+        })
+    }
+}
+
+/// Opens an inbox list with its "Pinned" group: a heading, then the pinned conversations
+/// `filter` keeps, most recently pinned first. Answers how many there are; 0 pushes nothing.
+/// The rows after it are then read without them (`org_pins_apart`), so none shows twice.
+priv fn q_push_pinned(mut db: sqlite.Db, scope: Scope, filter: q_Filter, mut segs: Vec<q_Seg>) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let n: u64 = org_pinned_count(mut db, scope, q_filter_sql(filter))?
+    if n == 0 { return 0 }
+    segs.push(q_Seg {
+        kind: .Heading,
+        key: "h:Pinned",
+        label: "Pinned",
+        count: n,
+    })
+    segs.push(q_Seg {
+        kind: .Run,
+        filter,
+        base_offset: 0,
+        run_len: n,
+        pinned: true,
+    })
+    n
+}
+
+/// `Command::View`: sectioned, tabbed, stacked, shelf, and plain paged conversation views.
+/// An inbox is read as `list_scope` gives it, so every count, group and page stops at its cutoff.
+pub fn q_view(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !(args is .Object { .. }) { fail invalid() }
+    let preset: q_Preset = q_parse_preset(want_text(args, "preset")?)?
+    let route: std.json.Value = field(args, "route")
+    if !(route is .Object { .. }) { fail invalid() }
+    let scope_str: str = q_parse_route_scope(field(route, "scope"))?
+    let scope: Scope = list_scope(mut db, scope_str, now_ms)?
+    let route_stack: Option<str> = opt_text(route, "stack")?
+    let route_all: bool = flag(route, "all")?
+    let route_tab: Option<str> = opt_text(route, "tab")?
+    let route_more: bool = flag(route, "more")?
+    let route_open: Vec<str> = q_opt_texts(route, "open")?
+    let unread_only: bool = flag(args, "unread_only")?
+    let _ = flag(args, "passive")?
+    let epoch: u64 = want_uint(args, "epoch")?
+    let after: Option<str> = opt_text(args, "after")?
+    let raw_limit: u64 = want_uint(args, "limit")?
+    let limit: u64 = std.num.min<u64>(std.num.max<u64>(raw_limit, 1), 100)
+
+    let rev: u64 = revision(mut db)?
+    if q_opt_uint(args, "at_revision")? is .Some(at_rev) {
+        if at_rev != rev { fail stale() }
+    }
+    let cursor: q_Cursor = q_parse_view_cursor(after, rev, epoch)?
+
+    let hide_unread: bool = scope.role == "sent" || scope.role == "drafts"
+    let sections: Vec<q_Section> = q_init_sections(preset)
+    let scope_total: i64 = 0
+    let scope_unread: i64 = 0
+    {
+        let pred: str = scope.on("s.mailbox")
+        let sql: str = "SELECT t.category, CASE WHEN s.unread > 0 THEN 1 ELSE 0 END AS u, count(*) FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread WHERE ${pred} GROUP BY t.category, u"
+        let st = db.prepare(sql)?
+        defer { let _ = try st.close() }
+        q_bind_scope(mut st, scope)?
+        while st.step()? {
+            let cat: str = st.text(0)?
+            let raw_u: bool = st.int(1)? != 0
+            let cnt: i64 = st.int(2)?
+            let eff_u: bool = raw_u && !hide_unread
+            scope_total += cnt
+            if eff_u { scope_unread += cnt }
+            if q_section_index(preset, cat, eff_u) is .Some(si) {
+                let prior: q_Count = sections[si].count
+                sections[si].count = q_Count { total: prior.total + cnt, unread: if eff_u { prior.unread + cnt } else { prior.unread } }
+            }
+        }
+    }
+    let scope_count: q_Count = q_Count { total: scope_total, unread: scope_unread }
+    let title: str = q_scope_title(mut db, scope)?
+    let is_inbox: bool = scope.role == "inbox"
+
+    let segs: Vec<q_Seg> = []
+    let tabs: Vec<q_Section> = []
+    let active_tab: Option<str> = .None
+    let list_count: q_Count = scope_count
+    // The list opens with a "Pinned" group: the rows under it are read without those.
+    let apart: bool = false
+
+    if !is_inbox || route_all || unread_only {
+        // PLAIN mode.
+        if route_all && is_inbox && (preset == q_Preset.Column || preset == q_Preset.Editorial) {
+            title = "All"
+        }
+        if unread_only {
+            let u_cnt: i64 = if hide_unread { 0 } else { scope_count.unread }
+            list_count = q_Count { total: u_cnt, unread: u_cnt }
+            if u_cnt > 0 {
+                segs.push(q_Seg {
+                    kind: .Run,
+                    filter: .UnreadOnly,
+                    base_offset: 0,
+                    run_len: u_cnt.to_u64(),
+                })
+            }
+        } else if preset == q_Preset.Runway {
+            let pins: u64 = if is_inbox { q_push_pinned(mut db, scope, .All, mut segs)? } else { 0 }
+            apart = pins > 0
+            if scope_count.total.to_u64() > pins {
+                segs.push(q_Seg {
+                    kind: .Run,
+                    filter: .All,
+                    base_offset: 0,
+                    run_len: scope_count.total.to_u64() - pins,
+                })
+            }
+        } else if scope_count.total > 0 {
+            let ctx: q_DayCtx = q_load_day_ctx(mut db, now_ms)?
+            apart = is_inbox && q_push_pinned(mut db, scope, .All, mut segs)? > 0
+            let rows: Scope = org_pins_apart(scope, apart)
+            q_push_dated_runs(mut db, rows, .All, ctx, mut segs)?
+        }
+    } else if preset == q_Preset.Runway || preset == q_Preset.Splits {
+        // TABS mode.
+        for s in sections {
+            tabs.push(q_Section {
+                id: s.id.clone(),
+                name: s.name.clone(),
+                is_stack: s.is_stack,
+                filter: s.filter,
+                count: s.count,
+            })
+        }
+        let chosen: Option<u64> = .None
+        if route_tab is .Some(want_tab) {
+            for i in 0..sections.len() {
+                if sections[i].id == want_tab {
+                    chosen = .Some(i)
+                    break
+                }
+            }
+        }
+        if chosen is .None && preset == q_Preset.Splits {
+            for i in 0..sections.len() {
+                if sections[i].count.total > 0 {
+                    chosen = .Some(i)
+                    break
+                }
+            }
+        }
+        let active_idx: u64 = chosen ?? 0
+        let act_sec = sections[active_idx]
+        active_tab = .Some(act_sec.id.clone())
+        list_count = act_sec.count
+        if act_sec.count.total > 0 {
+            let pins: u64 = q_push_pinned(mut db, scope, act_sec.filter, mut segs)?
+            apart = pins > 0
+            if preset == q_Preset.Splits {
+                let ctx: q_DayCtx = q_load_day_ctx(mut db, now_ms)?
+                let rows: Scope = org_pins_apart(scope, apart)
+                q_push_dated_runs(mut db, rows, act_sec.filter, ctx, mut segs)?
+            } else if act_sec.count.total.to_u64() > pins {
+                segs.push(q_Seg {
+                    kind: .Run,
+                    filter: act_sec.filter,
+                    base_offset: 0,
+                    run_len: act_sec.count.total.to_u64() - pins,
+                })
+            }
+        }
+    } else if preset == q_Preset.Column || preset == q_Preset.Editorial {
+        // STACKED mode.
+        let chosen_stack: Option<u64> = .None
+        if route_stack is .Some(want_st) {
+            for i in 0..sections.len() {
+                if sections[i].id == want_st {
+                    chosen_stack = .Some(i)
+                    break
+                }
+            }
+        }
+        if chosen_stack is .Some(si) {
+            let st_sec = sections[si]
+            list_count = st_sec.count
+            title = st_sec.name.clone()
+            if st_sec.count.total > 0 {
+                let ctx: q_DayCtx = q_load_day_ctx(mut db, now_ms)?
+                apart = q_push_pinned(mut db, scope, st_sec.filter, mut segs)? > 0
+                let rows: Scope = org_pins_apart(scope, apart)
+                q_push_dated_runs(mut db, rows, st_sec.filter, ctx, mut segs)?
+            }
+        } else {
+            if scope.id == "@inboxes" { title = "Inbox" }
+            let archivable: bool = get_int(mut db, "SELECT count(*) FROM accounts WHERE kind != 'synthetic'", [])? == 0
+            let last_stacks_heading: Option<u64> = .None
+            for i in 0..sections.len() {
+                let sec = sections[i]
+                if sec.count.total == 0 { continue }
+                if sec.is_stack {
+                    if last_stacks_heading is .Some(hi) {
+                        segs[hi].count = segs[hi].count + 1
+                    } else {
+                        let hi: u64 = segs.len()
+                        segs.push(q_Seg {
+                            kind: .Heading,
+                            key: "h:Stacks",
+                            label: "Stacks",
+                            count: 1,
+                        })
+                        last_stacks_heading = .Some(hi)
+                    }
+                    let info: q_StackInfo = q_load_stack_info(mut db, scope, sec, archivable)?
+                    segs.push(q_Seg {
+                        kind: .StackRow,
+                        stack_id: info.id,
+                        stack_name: info.name,
+                        stack_count: info.count,
+                        stack_senders: info.senders,
+                        stack_newest: info.newest,
+                        stack_archivable: info.archivable,
+                    })
+                } else {
+                    last_stacks_heading = .None
+                    let sec_tot_u: u64 = sec.count.total.to_u64()
+                    segs.push(q_Seg {
+                        kind: .Heading,
+                        key: "h:${sec.name}",
+                        label: sec.name.clone(),
+                        count: sec_tot_u,
+                    })
+                    if preset == q_Preset.Column && !route_more && sec.count.total > 9 {
+                        let vis_unread: i64 = q_unread_in_prefix(mut db, scope, sec.filter, 8)?
+                        segs.push(q_Seg {
+                            kind: .Run,
+                            filter: sec.filter,
+                            base_offset: 0,
+                            run_len: 8,
+                        })
+                        segs.push(q_Seg {
+                            kind: .MoreRow,
+                            more_section: sec.id.clone(),
+                            more_hidden: q_Count {
+                                total: sec.count.total - 8,
+                                unread: if sec.count.unread > vis_unread { sec.count.unread - vis_unread } else { 0 },
+                            },
+                        })
+                    } else {
+                        segs.push(q_Seg {
+                            kind: .Run,
+                            filter: sec.filter,
+                            base_offset: 0,
+                            run_len: sec_tot_u,
+                        })
+                    }
+                }
+            }
+        }
+    } else {
+        // SHELF mode (`preset == q_Preset.Shelf` in an inbox scope).
+        let ctx: q_DayCtx = q_load_day_ctx(mut db, now_ms)?
+        let archivable: bool = get_int(mut db, "SELECT count(*) FROM accounts WHERE kind != 'synthetic'", [])? == 0
+        let people_days: Vec<q_DayCount> = q_day_histogram(mut db, scope, .People)?
+        let stacks: Vec<q_StackInfo> = []
+        for i in 0..sections.len() {
+            let sec = sections[i]
+            if sec.is_stack && sec.count.total > 0 {
+                stacks.push(q_load_stack_info(mut db, scope, sec, archivable)?)
+            }
+        }
+        stacks.sort_by(|a: q_StackInfo, b: q_StackInfo| -> std.Ordering {
+            b.newest_ymd.cmp(a.newest_ymd).then(b.newest.cmp(a.newest))
+        })
+
+        let buckets: Vec<q_DayBucket> = []
+        let pi: u64 = 0
+        let si: u64 = 0
+        while pi < people_days.len() || si < stacks.len() {
+            let take_people_day: bool = if pi < people_days.len() && si < stacks.len() {
+                !(people_days[pi].ymd.cmp(stacks[si].newest_ymd) is .Less)
+            } else {
+                pi < people_days.len()
+            }
+            let day_ymd: str = if take_people_day {
+                people_days[pi].ymd.clone()
+            } else {
+                stacks[si].newest_ymd.clone()
+            }
+            let p_count: u64 = 0
+            if pi < people_days.len() && people_days[pi].ymd == day_ymd {
+                p_count = people_days[pi].count
+                pi += 1
+            }
+            let day_stacks: Vec<q_StackInfo> = []
+            while si < stacks.len() && stacks[si].newest_ymd == day_ymd {
+                let st_item = stacks[si]
+                day_stacks.push(q_StackInfo {
+                    id: st_item.id.clone(),
+                    name: st_item.name.clone(),
+                    filter: st_item.filter,
+                    count: st_item.count,
+                    senders: st_item.senders.clone(),
+                    newest: st_item.newest,
+                    newest_ymd: st_item.newest_ymd.clone(),
+                    archivable: st_item.archivable,
+                })
+                si += 1
+            }
+            let lbl: str = q_day_label(day_ymd, ctx)
+            let b_len: u64 = buckets.len()
+            if b_len > 0 && buckets[b_len - 1].label == lbl {
+                buckets[b_len - 1].people_n = buckets[b_len - 1].people_n + p_count
+                for ds in day_stacks {
+                    buckets[b_len - 1].stacks.push(q_StackInfo {
+                        id: ds.id.clone(),
+                        name: ds.name.clone(),
+                        filter: ds.filter,
+                        count: ds.count,
+                        senders: ds.senders.clone(),
+                        newest: ds.newest,
+                        newest_ymd: ds.newest_ymd.clone(),
+                        archivable: ds.archivable,
+                    })
+                }
+            } else {
+                buckets.push(q_DayBucket {
+                    newest_ymd: day_ymd,
+                    label: lbl,
+                    people_n: p_count,
+                    stacks: day_stacks,
+                })
+            }
+        }
+
+        let people_off: u64 = 0
+        for b in buckets {
+            let end_ms: i64 = q_day_end_ms(mut db, b.newest_ymd)?
+            segs.push(q_Seg {
+                kind: .Heading,
+                key: "h:${end_ms}",
+                label: b.label.clone(),
+                count: b.people_n + b.stacks.len(),
+            })
+            if b.people_n > 0 {
+                segs.push(q_Seg {
+                    kind: .Run,
+                    filter: .People,
+                    base_offset: people_off,
+                    run_len: b.people_n,
+                })
+                people_off += b.people_n
+            }
+            for st_info in b.stacks {
+                segs.push(q_Seg {
+                    kind: .StackRow,
+                    stack_id: st_info.id.clone(),
+                    stack_name: st_info.name.clone(),
+                    stack_count: st_info.count,
+                    stack_senders: st_info.senders.clone(),
+                    stack_newest: st_info.newest,
+                    stack_archivable: st_info.archivable,
+                })
+                if route_open.contains(st_info.id) && st_info.count.total > 0 {
+                    let st_tot: u64 = st_info.count.total.to_u64()
+                    segs.push(q_Seg {
+                        kind: .Run,
+                        filter: st_info.filter,
+                        base_offset: 0,
+                        run_len: st_tot,
+                        member_stack: st_info.id.clone(),
+                        member_total: st_tot,
+                    })
+                }
+            }
+        }
+    }
+
+    let body: Scope = org_pins_apart(scope, apart)
+    let rows_total: u64 = 0
+    for s in segs {
+        rows_total += if s.kind == q_SegKind.Run { s.run_len } else { 1 }
+    }
+
+    let start: u64 = match cursor {
+        .Start => 0,
+        .Page { n } => {
+            if n > rows_total { fail stale() }
+            n
+        },
+        .Offset { n } => {
+            if rows_total == 0 {
+                0
+            } else if n >= rows_total {
+                if rows_total > limit { rows_total - limit } else { 0 }
+            } else {
+                n
+            }
+        },
+        .Date { ms } => q_resolve_date_cursor(mut db, body, segs, rows_total, ms)?,
+    }
+
+    let end: u64 = std.num.min<u64>(start + limit, rows_total)
+    let first_conversation: u64 = 0
+    {
+        let at: u64 = 0
+        for s in segs {
+            if at >= start { break }
+            let slen: u64 = if s.kind == q_SegKind.Run { s.run_len } else { 1 }
+            let above: u64 = std.num.min<u64>(start - at, slen)
+            if s.kind == q_SegKind.Run {
+                first_conversation += above
+            }
+            at += slen
+        }
+    }
+
+    // Plan the visible page window and batch contiguous conversation slices sharing a filter.
+    let pieces: Vec<q_PagePiece> = []
+    {
+        let at: u64 = 0
+        for i in 0..segs.len() {
+            let s = segs[i]
+            let slen: u64 = if s.kind == q_SegKind.Run { s.run_len } else { 1 }
+            if at < end && at + slen > start {
+                if s.kind == q_SegKind.Run {
+                    let skip: u64 = if start > at { start - at } else { 0 }
+                    let stop: u64 = std.num.min<u64>(end - at, slen)
+                    let take: u64 = stop - skip
+                    pieces.push(q_PagePiece {
+                        seg_idx: i,
+                        is_run: true,
+                        filter: s.filter,
+                        stream_offset: s.base_offset + skip,
+                        take,
+                        key_start: 0,
+                    })
+                } else {
+                    pieces.push(q_PagePiece {
+                        seg_idx: i,
+                        is_run: false,
+                        filter: .None,
+                        stream_offset: 0,
+                        take: 0,
+                        key_start: 0,
+                    })
+                }
+            }
+            at += slen
+        }
+    }
+
+    let fetched: Vec<q_SlotKey> = []
+    let p_idx: u64 = 0
+    while p_idx < pieces.len() {
+        if !pieces[p_idx].is_run {
+            p_idx += 1
+            continue
+        }
+        if segs[pieces[p_idx].seg_idx].pinned {
+            pieces[p_idx].key_start = fetched.len()
+            let pins: Vec<org_PinSlot> = org_pinned_slots(mut db, scope, q_filter_sql(pieces[p_idx].filter), pieces[p_idx].stream_offset, pieces[p_idx].take)?
+            for pin in pins {
+                fetched.push(q_SlotKey { mailbox: pin.mailbox.clone(), account: pin.account.clone(), thread: pin.thread.clone() })
+            }
+            p_idx += 1
+            continue
+        }
+        let batch_filter: q_Filter = pieces[p_idx].filter
+        let batch_offset: u64 = pieces[p_idx].stream_offset
+        let batch_take: u64 = pieces[p_idx].take
+        let base_key_idx: u64 = fetched.len()
+        pieces[p_idx].key_start = base_key_idx
+
+        let look: u64 = p_idx + 1
+        while look < pieces.len() {
+            let cand: q_PagePiece = pieces[look]
+            if !cand.is_run {
+                if segs[cand.seg_idx].kind == q_SegKind.Heading {
+                    look += 1
+                    continue
+                }
+                break
+            }
+            if cand.filter == batch_filter && cand.stream_offset == batch_offset + batch_take {
+                pieces[look].key_start = base_key_idx + batch_take
+                batch_take += cand.take
+                look += 1
+            } else {
+                break
+            }
+        }
+        q_fetch_slot_keys(mut db, body, batch_filter, batch_offset, batch_take, mut fetched)?
+        p_idx = look
+    }
+
+    let offset_s: i64 = local_offset_s(mut db, now_ms.to_i64())?
+    let emitted: u64 = if end > start { end - start } else { 0 }
+    let next_cursor: Option<str> = if start + emitted < rows_total {
+        .Some("page:${rev}:${epoch}:${start + emitted}")
+    } else {
+        .None
+    }
+
+    out.obj()
+    out.key("View")
+    out.obj()
+    out.field_uint("first_ordinal", start)
+    out.field_uint("first_conversation", first_conversation)
+    out.field_uint("revision", rev)
+    out.field_uint("epoch", epoch)
+
+    out.key("clock")
+    out.obj()
+    out.field_uint("now_ms", now_ms)
+    out.field_int("offset_s", offset_s)
+    out.field_text("zone", "System")
+    out.field_bool("hour12", false)
+    out.end_obj()
+
+    out.field_text("title", title)
+    out.field_uint("rows_total", rows_total)
+    out.key("count")
+    out.count(list_count.total, list_count.unread)
+
+    out.key("rows")
+    out.list()
+    for piece in pieces {
+        let seg = segs[piece.seg_idx]
+        if seg.kind == q_SegKind.Heading {
+            out.obj()
+            out.key("Heading")
+            out.obj()
+            out.field_text("key", seg.key)
+            out.field_text("label", seg.label)
+            out.field_uint("count", seg.count)
+            out.end_obj()
+            out.end_obj()
+        } else if seg.kind == q_SegKind.StackRow {
+            out.obj()
+            out.key("Stack")
+            out.obj()
+            out.field_text("id", seg.stack_id)
+            out.field_text("name", seg.stack_name)
+            out.key("count")
+            out.count(seg.stack_count.total, seg.stack_count.unread)
+            out.key("senders")
+            out.list()
+            for sn in seg.stack_senders {
+                out.text(sn)
+            }
+            out.end_list()
+            out.field_int("newest", seg.stack_newest)
+            out.field_bool("archivable", seg.stack_archivable)
+            out.end_obj()
+            out.end_obj()
+        } else if seg.kind == q_SegKind.MoreRow {
+            out.obj()
+            out.key("More")
+            out.obj()
+            out.field_text("section", seg.more_section)
+            out.key("hidden")
+            out.count(seg.more_hidden.total, seg.more_hidden.unread)
+            out.end_obj()
+            out.end_obj()
+        } else {
+            for k in 0..piece.take {
+                let ki: u64 = piece.key_start + k
+                if ki >= fetched.len() { fail stale() }
+                let sk = fetched[ki]
+                let .Some(summary) = q_load_summary(mut db, sk.mailbox, scope.role, sk.account, sk.thread)? else {
+                    fail stale()
+                }
+                if seg.member_stack.len() > 0 {
+                    let ord_in_member: u64 = (piece.stream_offset - seg.base_offset) + k
+                    out.obj()
+                    out.key("Member")
+                    out.obj()
+                    out.key("row")
+                    q_write_summary_data(summary, mut out)
+                    out.field_text("stack", seg.member_stack)
+                    out.field_bool("last", ord_in_member + 1 == seg.member_total)
+                    out.end_obj()
+                    out.end_obj()
+                } else {
+                    out.obj()
+                    out.key("Thread")
+                    q_write_summary_data(summary, mut out)
+                    out.end_obj()
+                }
+            }
+        }
+    }
+    out.end_list()
+
+    out.field_opt_text("next", next_cursor)
+
+    out.key("sections")
+    out.list()
+    for sec in sections {
+        out.obj()
+        out.field_text("id", sec.id)
+        out.field_text("name", sec.name)
+        out.key("count")
+        out.count(sec.count.total, sec.count.unread)
+        out.end_obj()
+    }
+    out.end_list()
+
+    out.key("tabs")
+    out.list()
+    for tb in tabs {
+        out.obj()
+        out.field_text("id", tb.id)
+        out.field_text("name", tb.name)
+        out.field_int("unread", tb.count.unread)
+        out.end_obj()
+    }
+    out.end_list()
+
+    out.field_opt_text("active_tab", active_tab)
+    out.end_obj()
+    out.end_obj()
+}
+
+/// Whether the list `scope` shows the conversation's row in `mailbox`, one of its own: an
+/// inbox lists no row its cutoff leaves out (`Scope.recent`); any other list shows them all.
+priv fn q_listed(mut db: sqlite.Db, scope: Scope, mailbox: str, account: str, thread: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let recent: str = scope.recent()
+    if recent.len() == 0 { return true }
+    has_row(mut db, "SELECT 1 FROM slots s WHERE s.mailbox = ?1 AND s.account = ?2 AND s.thread = ?3${recent}", [.Text(mailbox.clone()), .Text(account.clone()), .Text(thread.clone())])?
+}
+
+/// `Command::Summaries`: up to 500 conversations as `scope` shows them, in asked order.
+/// An inbox answers only for conversations its list shows (`list_scope`).
+pub fn q_summaries(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !(args is .Object { .. }) { fail invalid() }
+    let scope_str: str = want_text(args, "scope")?
+    let keys: Vec<Key> = want_keys(args, "keys")?
+    if keys.len() > 500 { fail invalid() }
+    let scope: Scope = list_scope(mut db, scope_str, now_ms)?
+
+    out.obj()
+    out.key("Summaries")
+    out.list()
+    for k in keys {
+        if !scope.covers(k.account) { continue }
+        if scope.unified() {
+            let box_id: str = mailbox_id(k.account, scope.role)
+            if !q_listed(mut db, scope, box_id, k.account, k.id)? { continue }
+            if q_load_summary(mut db, box_id, scope.role, k.account, k.id)? is .Some(row) {
+                q_write_summary_data(row, mut out)
+            }
+        } else if k.account == scope.account {
+            if !q_listed(mut db, scope, scope.id, k.account, k.id)? { continue }
+            if q_load_summary(mut db, scope.id, scope.role, k.account, k.id)? is .Some(row) {
+                q_write_summary_data(row, mut out)
+            }
+        }
+    }
+    out.end_list()
+    out.end_obj()
+}
+
+/// `Command::MonthCounts`: `[year, month 1..12, conversations]` by local month of `s.date`, newest first.
+/// An inbox counts only conversations its list shows (`list_scope`).
+pub fn q_month_counts(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !(args is .Object { .. }) { fail invalid() }
+    let scope_str: str = want_text(args, "scope")?
+    let scope: Scope = list_scope(mut db, scope_str, now_ms)?
+    let pred: str = scope.on("s.mailbox")
+    let sql: str = "SELECT CAST(strftime('%Y', s.date / 1000, 'unixepoch', 'localtime') AS INTEGER) AS yr, CAST(strftime('%m', s.date / 1000, 'unixepoch', 'localtime') AS INTEGER) AS mo, count(*) FROM slots s WHERE ${pred} GROUP BY yr, mo ORDER BY yr DESC, mo DESC"
+
+    out.obj()
+    out.key("MonthCounts")
+    out.list()
+    {
+        let st = db.prepare(sql)?
+        defer { let _ = try st.close() }
+        q_bind_scope(mut st, scope)?
+        while st.step()? {
+            let yr: i64 = st.int(0)?
+            let mo: i64 = st.int(1)?
+            let cnt: i64 = st.int(2)?
+            out.list()
+            out.int(yr)
+            out.int(mo)
+            out.int(cnt)
+            out.end_list()
+        }
+    }
+    out.end_list()
+    out.end_obj()
+}

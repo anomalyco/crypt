@@ -1,0 +1,474 @@
+namespace crypt
+
+pub extern service NativeDesktop {
+    fn google_json(mut bytes: [u8]) -> u64 = "blood_crypt_google_json"
+    fn divider(show: u64) -> u64 = "blood_crypt_divider"
+    fn network() -> u64 = "blood_crypt_network"
+    fn menu(host: u64, key_event: u64, local: u64, pick_event: u64) -> u64 = "blood_crypt_menu"
+    // What each of the menu bar's commands may do now (mac/desktop.m): a Mac's alone, and called
+    // only from `menu_sync`, behind the target's own check.
+    fn menu_state(enabled: u64, checked: u64, alternate: u64) -> u64 = "blood_crypt_menu_state"
+    fn open_link(url: [u8]) -> u64 = "blood_crypt_open_link"
+    fn open_file(path: [u8]) -> u8 = "blood_crypt_open_file"
+    fn reduce_motion() -> u64 = "blood_crypt_reduce_motion"
+    fn panel(kind: u64, name: [u8], mut bytes: [u8]) -> u64 = "blood_crypt_panel"
+    fn secret(host: [u8], user: [u8], port: u64, mut bytes: [u8]) -> u64 = "blood_crypt_secret"
+    fn picture(kind: u64, data: [u8], side: u64, mut rgba: [u8]) -> u64 = "blood_crypt_picture"
+    // The Dock badge and new mail's banners (mac/beacon.m): a Mac's alone, and called only
+    // from beacon_host.blood, each behind the target's own check.
+    fn beacon_state(refresh: u64) -> u64 = "blood_crypt_beacon_state"
+    fn beacon_start(host: u64, event: u64) -> u64 = "blood_crypt_beacon_start"
+    fn beacon_ask() -> u64 = "blood_crypt_beacon_ask"
+    fn beacon_badge(count: u64) -> u64 = "blood_crypt_beacon_badge"
+    fn status(host: u64, event: u64, generation: u64, count: u64, hotkey: u64, rows: [u8]) -> u64 = "blood_crypt_status"
+    fn beacon_post(id: [u8], title: [u8], body: [u8]) -> u64 = "blood_crypt_beacon_post"
+    fn beacon_retire(id: [u8]) -> u64 = "blood_crypt_beacon_retire"
+    fn beacon_press(mut bytes: [u8]) -> u64 = "blood_crypt_beacon_press"
+    fn beacon_settings() -> u64 = "blood_crypt_beacon_settings"
+    fn print_panel(host: u64, plan: [u8]) -> u64 = "blood_crypt_print"
+    fn print_pages(plan: [u8], paper_w: u64, paper_h: u64, mut pages: [u8]) -> u64 = "blood_crypt_print_pages"
+    // A profile's open window and a later launch of that profile (awaken.blood), on every
+    // desktop: mac/awaken.m, linux/awaken.c, win/awaken.c. `listen`, `attach`, `waiting`,
+    // `take`, `show`, `answer` and `close` are the open copy's; `ask` is the launch's.
+    fn awaken_listen(dev: u64, inode: u64, inode_hi: u64) -> u64 = "blood_crypt_awaken_listen"
+    fn awaken_attach(host: u64, event: u64) -> u64 = "blood_crypt_awaken_attach"
+    fn awaken_waiting() -> u64 = "blood_crypt_awaken_waiting"
+    fn awaken_take(mut bytes: [u8]) -> u64 = "blood_crypt_awaken_take"
+    fn awaken_show(host: u64, title: [u8]) -> u64 = "blood_crypt_awaken_show"
+    fn awaken_answer(serial: u64, verdict: u64) -> u64 = "blood_crypt_awaken_answer"
+    fn awaken_ask(dev: u64, inode: u64, inode_hi: u64, kind: u64, link: [u8]) -> u64 = "blood_crypt_awaken_ask"
+    fn awaken_close() -> u64 = "blood_crypt_awaken_close"
+    fn set_keep_running(on: u64) -> u64 = "blood_crypt_set_keep_running"
+    fn login_open_settings() -> u64 = "blood_crypt_login_open_settings"
+    fn app_info(mut bytes: [u8]) -> u64 = "blood_crypt_app_info"
+    fn contacts_status() -> u64 = "blood_crypt_contacts_status"
+    fn contacts_ask(host: u64, event: u64) -> u64 = "blood_crypt_contacts_ask"
+    fn quicklook_show(path: [u8]) -> u64 = "blood_crypt_quicklook_show"
+    fn quicklook_close() -> u64 = "blood_crypt_quicklook_close"
+    fn quicklook_visible() -> u64 = "blood_crypt_quicklook_visible"
+    fn spell_check(text: [u8], offset: u64) -> u64 = "blood_crypt_spell_check"
+    fn spell_guesses(word: [u8], mut out: [u8]) -> u64 = "blood_crypt_spell_guesses"
+    // Desktop polish (mac/polish.m, linux/polish.c, win/polish.c).
+    fn install_first_click(top_band_pt: f64) -> u64 = "blood_crypt_install_first_click"
+    fn system_dark() -> u8 = "blood_crypt_system_dark"
+    fn watch_appearance(host: u64) -> u64 = "blood_crypt_watch_appearance"
+    fn default_mail_status() -> u8 = "blood_crypt_default_mail_status"
+    fn request_default_mail() -> u8 = "blood_crypt_request_default_mail"
+    fn refresh_cursor() -> u64 = "blood_crypt_refresh_cursor"
+    fn install_wake_monitor(host: u64) -> u64 = "blood_crypt_install_wake_monitor"
+    fn window_frame_get(mut out4: [f64]) -> u64 = "blood_crypt_window_frame_get"
+    fn window_frame_set(x: f64, y: f64, w: f64, h: f64) -> u64 = "blood_crypt_window_frame_set"
+    fn install_crash_log(dir: [u8]) -> u64 = "blood_crypt_install_crash_log"
+}
+
+/// Thread-safe OS credential storage and build-time bundled OAuth metadata
+/// (mac/secrets.m, linux/secrets.c, win/secrets.c, oauth_bundle.c).
+pub shareable extern service NativeKeychain {
+    fn set_policy(policy: u64) = "blood_crypt_kc_set_policy"
+    fn policy() -> u64 = "blood_crypt_kc_policy"
+    fn set_file(path: [u8]) -> u64 = "blood_crypt_kc_set_file"
+    fn secret_file(mut out: [u8]) -> u64 = "blood_crypt_kc_secret_file"
+    fn file_read(path: [u8], mut out: [u8], mut status: u32) -> u64 = "blood_crypt_kc_file_read"
+    fn file_write(path: [u8], data: [u8]) -> u32 = "blood_crypt_kc_file_write"
+    fn get(profile: [u8], service: [u8], account: [u8], interactive: u64, mut out: [u8], mut status: u32) -> u64 = "blood_crypt_kc_get"
+    fn put(profile: [u8], service: [u8], account: [u8], data: [u8]) -> u32 = "blood_crypt_kc_put"
+    fn del(profile: [u8], service: [u8], account: [u8]) -> u32 = "blood_crypt_kc_del"
+    fn bundle_oauth(which: u64, mut out: [u8]) -> u64 = "blood_crypt_bundle_oauth"
+}
+
+pub fn install_native(sh: ui.WindowShell, local: bool) -> bool needs { NativeDesktop } {
+    if std.os.macos() {
+        let _ = NativeDesktop.menu(sh.host_handle(), ui.EV_KEY.to_u64(), if local { 1 } else { 0 }, MBAR_EVENT.to_u64())
+    }
+    NativeDesktop.reduce_motion() == 1
+}
+
+pub fn panel_path(kind: u64, name: str) -> str needs { NativeDesktop } {
+    if std.os.macos() || std.os.linux() || std.os.windows() {
+        let cap: u64 = if std.os.windows() { 131_072 } else if kind == 6 { 65_536 } else { 4096 }
+        let storage = std.buf.filled<u8>(cap, 0)
+        let count = {
+            let target = std.buf.slice_mut<u8>(mut storage, 0, cap)
+            NativeDesktop.panel(kind, name, mut target)
+        }
+        if count == 0 || count > storage.len() { return "" }
+        let bytes = storage.view_of()
+        return std.text.from_utf8_slice(bytes[0..count]) ?? ""
+    }
+    ""
+}
+
+/// Whether this host has a secure field of its own to take a password in: AppKit's on the
+/// Mac, GTK's on Linux, the system's edit control on Windows. Where there is none, nothing
+/// offers adding an account. Answering loads nothing: on Linux, whether GTK 3 is installed
+/// is only found out when the password is asked for.
+pub fn secure_input() -> bool { std.os.macos() || std.os.linux() || std.os.windows() }
+
+/// Asks the person for the password of `user` at `host`:`port` in the host's own secure
+/// field, in a panel of the host's that shows that server, its port and the user name as
+/// they are and waits for Sign In or Cancel. What they typed is written into `bytes` and
+/// nowhere else. Answers how many bytes that was: 0 when they cancelled or the host could
+/// show no panel (on Linux that takes GTK 3), more than `bytes` holds when it was too long
+/// to take (nothing is written).
+/// Call it on the window's own thread, and only after the person asked to sign in.
+pub fn secure_prompt(host: str, user: str, port: u16, mut bytes: [u8]) -> u64 needs { NativeDesktop } {
+    if std.os.macos() || std.os.linux() || std.os.windows() {
+        return NativeDesktop.secret(host, user, port.to_u64(), mut bytes)
+    }
+    0
+}
+
+/// Whether this system has a picture decoder wired (`picture_texels`): ImageIO on the Mac, WIC
+/// on Windows, GdkPixbuf on Linux. Where it has none, a message's pictures are not asked for
+/// at all. Answering loads nothing: on Linux, whether GdkPixbuf is installed is only found out
+/// when a picture is decoded, and without it every picture stays its description.
+pub fn picture_decoder() -> bool { std.os.macos() || std.os.windows() || std.os.linux() }
+
+/// The first frame of the picture in `data` as straight-alpha sRGB RGBA8 rows at the front of
+/// `rgba`, its longer side at most `side` pixels: its width and height, or `(0, 0)` where the
+/// system has no decoder wired (or, on Linux, installed) or it refuses the bytes. `kind` is
+/// what the caller read in the bytes' own header (1 PNG, 2 JPEG, 3 GIF, 4 static WebP): they are decoded as
+/// that in memory and as nothing else. Nothing in them is opened, fetched or run.
+pub fn picture_texels(kind: u64, data: [u8], side: u64, mut rgba: [u8]) -> (u64, u64) needs { NativeDesktop } {
+    if std.os.macos() || std.os.windows() || std.os.linux() {
+        let size = NativeDesktop.picture(kind, data, side, mut rgba)
+        return (size >> 32, size & 4294967295)
+    }
+    (0, 0)
+}
+
+// The Mac's menu bar (mac/desktop.m).
+//
+// Each command in it has a number: its item's tag there, its bit in the masks `menu_sync` sends,
+// and what a pick sends back as `MBAR_EVENT`. A command's own chord pressed on the keyboard
+// never comes this way: the bar passes it on as the key it is, so a field, the editor, the
+// shortcut recorder and the person's keymap have it exactly as they did without the bar.
+
+/// A pick in the menu bar: `a` is the command's number.
+const MBAR_EVENT: u32 = 206
+
+const MBAR_SETTINGS: u64 = 1
+const MBAR_COMPOSE: u64 = 2
+const MBAR_ATTACH: u64 = 3
+const MBAR_IMPORT: u64 = 4
+const MBAR_PRINT: u64 = 5
+const MBAR_UNDO: u64 = 6
+const MBAR_REDO: u64 = 7
+const MBAR_CUT: u64 = 8
+const MBAR_COPY: u64 = 9
+const MBAR_PASTE: u64 = 10
+const MBAR_SELECT_ALL: u64 = 11
+const MBAR_FIND: u64 = 12
+const MBAR_FIND_NEXT: u64 = 13
+const MBAR_FIND_PREV: u64 = 14
+const MBAR_COMMANDS: u64 = 15
+const MBAR_FOLDERS: u64 = 16
+const MBAR_SPLIT: u64 = 17
+const MBAR_DARK: u64 = 18
+const MBAR_CHECK: u64 = 19
+const MBAR_REPLY: u64 = 20
+const MBAR_REPLY_ALL: u64 = 21
+const MBAR_FORWARD: u64 = 22
+const MBAR_DONE: u64 = 23
+const MBAR_TRASH: u64 = 24
+const MBAR_STAR: u64 = 25
+const MBAR_READ: u64 = 26
+/// Go's places: this number and the six after it, in `mbar_roles`' order.
+const MBAR_GO: u64 = 27
+const MBAR_SIDEBAR: u64 = 34
+const MBAR_GROUP_FEED: u64 = 35
+const MBAR_LAST: u64 = MBAR_GROUP_FEED
+
+/// What the bar is told, bit `1 << n` for command `n`: which commands act now (`on`), which
+/// are ticked, and which are in their other state (`other`). For Show Folders, Star and Mark
+/// as Read that is the other title (Hide Folders, Unstar, Mark as Unread); for New Message,
+/// Print…, Sidebar and Check for New Mail it means the item shows its chord. `told` once the bar has
+/// been told anything: until then its items are as they were made.
+pub struct BarMasks {
+    on: u64 = 0
+    ticked: u64 = 0
+    other: u64 = 0
+    told: bool = false
+}
+
+/// What has the keys, as `draw_keys` asks (keys.blood): the first of these that is up.
+@derive(Copy, Eq)
+enum BarStage {
+    Guide
+    Signature
+    Palette
+    Link
+    Setup
+    Prefs
+    Draft
+    Folders
+    Files
+    Preview
+    Mail
+}
+
+fn mbar_bit(id: u64) -> u64 { 1u64 << id }
+
+fn mbar_stage(s: Shell) -> BarStage {
+    if s.keys_open { return BarStage.Guide }
+    if s.signature.address != "" { return BarStage.Signature }
+    if s.palette.open { return BarStage.Palette }
+    if s.link.open { return BarStage.Link }
+    if s.setup.open { return BarStage.Setup }
+    if s.prefs_open { return BarStage.Prefs }
+    if s.draft.open { return BarStage.Draft }
+    if s.folders_open { return BarStage.Folders }
+    if shelf_showing(s) { return BarStage.Files }
+    if reader_preview_up(s) { return BarStage.Preview }
+    BarStage.Mail
+}
+
+/// Whether words that may be changed have the keys: a field's, the message's, a signature's or
+/// a snippet's. Not while a shortcut is being recorded: every key is the recorder's then.
+fn mbar_text(s: Shell) -> bool {
+    s.typing && !keymap_recording(s) && !(s.in_body && (!s.draft.open || s.draft.locked()))
+}
+
+/// Whether Z has something to take back, as `red_undo` looks for it (reduce.blood).
+fn mbar_can_undo(s: Shell) -> bool {
+    if s.discard.ticket != 0 && !s.discard.restoring && s.clock.now_ms >= s.discard.at_ms &&
+        s.clock.now_ms - s.discard.at_ms < DISCARD_NOTICE_MS { return true }
+    if s.find.removed.on || s.net.held_send != 0 || s.label_desk.done.len() > 0 || le_pending(s) != 0 { return true }
+    if s.meet.hold.op != 0 && (s.meet.hold.until_ms == 0 || s.clock.now_ms < s.meet.hold.until_ms) { return true }
+    for i in 0..s.undo.len() {
+        if !s.undo[i].wanted { return true }
+    }
+    false
+}
+
+/// The account a reply would be written from, found as `red_reply` finds its message
+/// (reduce.blood); "" when there is nothing here to answer.
+fn mbar_reply_account(s: Shell) -> str {
+    let n = s.reader.messages.len()
+    if s.reader.open && !metrics(s).split {
+        if n > 0 && s.reader.messages[n - 1].id != "" { return s.reader.key.account.clone() }
+        if n == 0 && s.reader.loading { return s.reader.key.account.clone() }
+        return ""
+    }
+    let .Some(i) = s.cursor_row() else {
+        if s.fgroups.on && s.reader.open && n > 0 && s.reader.messages[n - 1].id != "" { return s.reader.key.account.clone() }
+        return ""
+    }
+    // A row that names no conversation opens nothing to answer.
+    if s.rows[i].key.none() { return "" }
+    if s.reader.open && s.reader.key.same(s.rows[i].key) && n > 0 && s.reader.messages[n - 1].id == "" { return "" }
+    s.rows[i].key.account.clone()
+}
+
+/// The one conversation a mail command acts on while none is picked: the one being read where
+/// it has the list's place, else the cursor's (triage_acts.blood `triage_peek`).
+fn mbar_row(s: Shell) -> Option<u64> {
+    if s.reader.open && !metrics(s).split { return s.row_of(s.reader.key) }
+    s.cursor_row()
+}
+
+/// The roles of the places Go names, in the menu's order.
+fn mbar_roles() -> Vec<str> {
+    let roles: Vec<str> = ["inbox", "flagged", "drafts", "sent", "all", "junk", "trash"]
+    roles
+}
+
+/// The unified place of `role`, as the folders list has it. A space's inbox is not it.
+fn mbar_place(s: Shell, role: str) -> Option<u64> {
+    for i in 0..s.dir.places.len() {
+        if !s.dir.places[i].unified { break }
+        if s.dir.places[i].role == role && !spaces_scope(s.dir.places[i].id) { return .Some(i) }
+    }
+    .None
+}
+
+/// The bar for the state on screen. A command acts where the command menu or its own key
+/// would run it, and nowhere else. Under the guide, a signature, the command menu, a link's
+/// card or Add account that leaves only the keys of the words being edited, the card's own
+/// Copy and the host's Import. A command for the conversation under the cursor acts only
+/// while the mailbox has the keys, as its letter does (keys.blood): not under a message being
+/// written, the folders or Files, and not while one of the mailbox's fields is typed in.
+fn mbar_masks(s: Shell) -> BarMasks {
+    let m = BarMasks {}
+    let at = mbar_stage(s)
+    let mail = at == BarStage.Mail
+    // The mailbox has the keys: where `draw_keys` declares its letters and its own chords.
+    let desk = mail && !s.typing
+    // The list, or the folders, Files or the reader's attachment preview standing over it: a new
+    // message and another place are still offered there.
+    let base = mail || at == BarStage.Folders || at == BarStage.Files || at == BarStage.Preview
+    // The same, or a message being written.
+    let page = base || at == BarStage.Draft
+
+    // Under Settings itself Command-Comma puts them away: Settings… is not offered there.
+    if page { m.on |= mbar_bit(MBAR_SETTINGS) }
+    if page || at == BarStage.Prefs { m.on |= mbar_bit(MBAR_COMMANDS) }
+    if base && red_can_draft(s, red_account(s)) { m.on |= mbar_bit(MBAR_COMPOSE) }
+    if at == BarStage.Draft && can_attach(s) { m.on |= mbar_bit(MBAR_ATTACH) }
+    // Command-O is the host's own key wherever these two are not up (host.blood).
+    if s.import_offered && !s.setup.open && s.signature.address == "" { m.on |= mbar_bit(MBAR_IMPORT) }
+    if mail && print_ready(s) { m.on |= mbar_bit(MBAR_PRINT) }
+
+    if mbar_text(s) {
+        m.on |= mbar_bit(MBAR_UNDO) | mbar_bit(MBAR_REDO) | mbar_bit(MBAR_CUT)
+        m.on |= mbar_bit(MBAR_COPY) | mbar_bit(MBAR_PASTE) | mbar_bit(MBAR_SELECT_ALL)
+    }
+    // A link's card copies its address on the same chord.
+    if at == BarStage.Link { m.on |= mbar_bit(MBAR_COPY) }
+    if desk {
+        // There Command-Z is the mailbox's own Undo, Command-C copies selected reader text, and
+        // Command-A selects the focused message's text or picks the list's conversations.
+        if mbar_can_undo(s) { m.on |= mbar_bit(MBAR_UNDO) }
+        if rs_has(s) { m.on |= mbar_bit(MBAR_COPY) }
+        if rs_focused(s) || (!(s.reader.open && !metrics(s).split) && s.rows.len() > 0) { m.on |= mbar_bit(MBAR_SELECT_ALL) }
+    }
+    let finding = s.reader.open && s.reader.find.open
+    let in_find = finding && s.focus == fid_reader_find(s)
+    if mail && (!s.typing || in_find) { m.on |= mbar_bit(MBAR_FIND) }
+    if at == BarStage.Files && !s.typing && !shelf_look_up(s) && s.shelf.conversation.none() { m.on |= mbar_bit(MBAR_FIND) }
+    if mail && finding && (in_find || !s.typing) { m.on |= mbar_bit(MBAR_FIND_NEXT) | mbar_bit(MBAR_FIND_PREV) }
+
+    if base {
+        m.on |= mbar_bit(MBAR_FOLDERS) | mbar_bit(MBAR_SPLIT) | mbar_bit(MBAR_SIDEBAR) | mbar_bit(MBAR_GROUP_FEED)
+    }
+    if s.prefs.sidebar { m.ticked |= mbar_bit(MBAR_SIDEBAR) }
+    if s.prefs.group_feed { m.ticked |= mbar_bit(MBAR_GROUP_FEED) }
+    if s.folders_open { m.other |= mbar_bit(MBAR_FOLDERS) }
+    if s.prefs.split { m.ticked |= mbar_bit(MBAR_SPLIT) }
+    if page { m.on |= mbar_bit(MBAR_DARK) }
+    if s.prefs.dark { m.ticked |= mbar_bit(MBAR_DARK) }
+    if page && s.dir.accounts.len() > 0 { m.on |= mbar_bit(MBAR_CHECK) }
+    // New Message, Print… and Check for New Mail are picked wherever they act, but their
+    // chords are keys only where `draw_keys` declares them. The item shows its chord just
+    // there, so the bar never offers a chord that would do nothing. Check for New Mail's is
+    // the keymap's to give.
+    if desk {
+        m.other |= mbar_bit(MBAR_COMPOSE) | mbar_bit(MBAR_PRINT)
+        if keymap_matches(s.prefs.keymap, "sidebar", KeyChord { code: 'b', cmd: true }) { m.other |= mbar_bit(MBAR_SIDEBAR) }
+        if keymap_matches(s.prefs.keymap, "check_mail", KeyChord { code: 'r', cmd: true }) { m.other |= mbar_bit(MBAR_CHECK) }
+    }
+
+    // The feed keeps a resting cursor even with no highlight. A menu pick must
+    // never file, delete or reply to that invisible first row.
+    if desk && (s.picking() || s.reader.open || s.feed.focused || s.feed.pointed) {
+        if !s.picking() && red_can_draft(s, mbar_reply_account(s)) {
+            m.on |= mbar_bit(MBAR_REPLY) | mbar_bit(MBAR_REPLY_ALL) | mbar_bit(MBAR_FORWARD)
+        }
+        // Mark Done, Delete, Star and Mark as Read act on the picks together, else on the one
+        // conversation in sight (triage_acts.blood), where its account takes each. As on the
+        // picks' own bar (triage_view.blood) only what is true of the place is offered: no
+        // Mark Done in Trash or Spam, no Delete in Trash, and Star and Mark as Read are named
+        // for what they would do now.
+        let role = scope_role(s)
+        let done = role != "trash" && role != "junk"
+        let trash = role != "trash"
+        if s.picking() {
+            if s.picks.keys.len() > 0 && (s.rows.len() > 0 || s.picks.whole is .Some(_)) {
+                let star_on = keys_star_on(s, s.picks.keys)
+                let read_on = keys_read_on(s, s.picks.keys)
+                if done && selection_refusal(s, s.picks.keys, .Archive) == "" { m.on |= mbar_bit(MBAR_DONE) }
+                if trash && selection_refusal(s, s.picks.keys, .Trash) == "" { m.on |= mbar_bit(MBAR_TRASH) }
+                if selection_refusal(s, s.picks.keys, .Star { on: star_on }) == "" { m.on |= mbar_bit(MBAR_STAR) }
+                if selection_refusal(s, s.picks.keys, .Read { on: read_on }) == "" { m.on |= mbar_bit(MBAR_READ) }
+                if !star_on { m.other |= mbar_bit(MBAR_STAR) }
+                if !read_on { m.other |= mbar_bit(MBAR_READ) }
+            }
+        } else if mbar_row(s) is .Some(i) {
+            if !s.rows[i].key.none() {
+                if done && edit_refusal(s, s.rows[i].key.account, .Archive) == "" { m.on |= mbar_bit(MBAR_DONE) }
+                if trash && edit_refusal(s, s.rows[i].key.account, .Trash) == "" { m.on |= mbar_bit(MBAR_TRASH) }
+                if edit_refusal(s, s.rows[i].key.account, .Star { on: !s.rows[i].starred }) == "" { m.on |= mbar_bit(MBAR_STAR) }
+                if edit_refusal(s, s.rows[i].key.account, .Read { on: s.rows[i].unread }) == "" { m.on |= mbar_bit(MBAR_READ) }
+                if s.rows[i].starred { m.other |= mbar_bit(MBAR_STAR) }
+                if !s.rows[i].unread { m.other |= mbar_bit(MBAR_READ) }
+            }
+        }
+    }
+
+    let roles = mbar_roles()
+    for n in 0..roles.len() {
+        if mbar_place(s, roles[n]) is .Some(i) {
+            if base { m.on |= mbar_bit(MBAR_GO + n) }
+            // Ticked while its list is the one on screen: not a search's, and not under Files.
+            if s.list.scope == s.dir.places[i].id && !triage_searching(s) && !s.shelf.open { m.ticked |= mbar_bit(MBAR_GO + n) }
+        }
+    }
+    m
+}
+
+/// Whether command `id` acts now. A pick is asked this before it is run: the bar may have
+/// shown an older state.
+fn mbar_allows(s: Shell, id: u64) -> bool {
+    id >= 1 && id <= MBAR_LAST && (mbar_masks(s).on & mbar_bit(id)) != 0
+}
+
+/// The key a picked Edit command stands for (and Import Message…, the host's own Command-O),
+/// as the keyboard sends it: the pick then goes the key's own way, to the field, the editor or
+/// the binding that has that chord now. Kind 0 for a command that is no key's.
+fn mbar_key(id: u64, t_ns: u64) -> ui.HostEvent {
+    // The letter each chord names: o, z, x, c, v, a, f, g.
+    let code: i32 = 0
+    if id == MBAR_IMPORT { code = 111 }
+    if id == MBAR_UNDO || id == MBAR_REDO { code = 122 }
+    if id == MBAR_CUT { code = 120 }
+    if id == MBAR_COPY { code = 99 }
+    if id == MBAR_PASTE { code = 118 }
+    if id == MBAR_SELECT_ALL { code = 97 }
+    if id == MBAR_FIND { code = 102 }
+    if id == MBAR_FIND_NEXT || id == MBAR_FIND_PREV { code = 103 }
+    if code == 0 { return ui.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns } }
+    // Command, and Shift with it for Redo and Find Previous.
+    let mods: u32 = if id == MBAR_REDO || id == MBAR_FIND_PREV { 3 } else { 1 }
+    ui.HostEvent { kind: ui.EV_KEY, mods, a: code, b: 0, t_ns }
+}
+
+/// The act a picked command stands for, once `mbar_allows` has said it acts now. `.None` for
+/// a command that is a key's (`mbar_key`). Where a command has a chord of its own and is
+/// offered, this is what that chord does too.
+fn mbar_act(mut s: Shell, id: u64) -> Option<Act> {
+    if id == MBAR_SETTINGS { return .Some(Act.PrefsOpen) }
+    if id == MBAR_COMPOSE {
+        // The message takes the folders' place.
+        s.folders_open = false
+        return .Some(Act.Compose)
+    }
+    if id == MBAR_ATTACH { return .Some(Act.AttachFile) }
+    if id == MBAR_PRINT { return .Some(Act.Print) }
+    if id == MBAR_COMMANDS { return .Some(Act.PaletteOpen) }
+    if id == MBAR_FOLDERS {
+        // The folders' letters are commands: no field keeps the keys under them.
+        if !s.folders_open { red_blur(mut s) }
+        return .Some(Act.ToggleFolders)
+    }
+    if id == MBAR_SIDEBAR { return .Some(Act.Nav { act: NavAct.Toggle }) }
+    if id == MBAR_GROUP_FEED { return .Some(Act.FeedGroups { act: FeedGroupsAct.Turn { on: !s.prefs.group_feed } }) }
+    if id == MBAR_SPLIT { return .Some(Act.SetSplit { on: !s.prefs.split }) }
+    if id == MBAR_DARK { return .Some(Act.SetDark { on: !s.prefs.dark }) }
+    if id == MBAR_CHECK { return .Some(Act.CheckMail) }
+    if id == MBAR_REPLY { return .Some(Act.Reply) }
+    if id == MBAR_REPLY_ALL { return .Some(Act.ReplyAll) }
+    if id == MBAR_FORWARD { return .Some(Act.Forward) }
+    if id == MBAR_DONE { return .Some(Act.Done) }
+    if id == MBAR_TRASH { return .Some(Act.Trash) }
+    if id == MBAR_STAR { return .Some(Act.ToggleStar) }
+    if id == MBAR_READ { return .Some(Act.ToggleRead) }
+    if id >= MBAR_GO && id < MBAR_SIDEBAR {
+        let roles = mbar_roles()
+        if mbar_place(s, roles[id - MBAR_GO]) is .Some(i) { return .Some(Act.PlacePick { index: i }) }
+    }
+    .None
+}
+
+/// Tells the bar what each command may do in the state on screen, when that has changed
+/// since it was last told (`sent`). A Mac's alone.
+pub fn menu_sync(s: Shell, mut sent: BarMasks) needs { NativeDesktop } {
+    if !std.os.macos() { return }
+    let now = mbar_masks(s)
+    if sent.told && now.on == sent.on && now.ticked == sent.ticked && now.other == sent.other { return }
+    if NativeDesktop.menu_state(now.on, now.ticked, now.other) == 1 {
+        sent.on = now.on
+        sent.ticked = now.ticked
+        sent.other = now.other
+        sent.told = true
+    }
+}

@@ -1,0 +1,129 @@
+/// The first run's welcome: what a mailbox with no account holds where adding one is offered.
+/// The address is typed in the list's place (welcome_view.blood), and Continue hands it to Add
+/// account's form, which goes on from its server (setup.blood). Nothing here takes the keys,
+/// looks anything up or connects by itself: Return or a press gives the address the keys, what
+/// is said of an address comes from the offline guide (setup_guide.blood), and every sign-in is
+/// the form's own.
+namespace crypt
+
+/// What the welcome holds between frames.
+pub struct Welcome {
+    /// The address being typed. It is the welcome's own, not the form's: the form's is emptied
+    /// whenever it opens or is put away (`setup_reset`), and this one stays, so a form put away
+    /// returns to the welcome with the address as it was typed.
+    address: ui.TextField = ui.TextField {}
+    /// What is wrong with the address, said when Continue could not go on; "" otherwise.
+    problem: str = ""
+    /// What the offline guide knows of the address as it stands (`welcome_seen`); "" for nothing.
+    seen: str = ""
+}
+
+/// The welcome's actions (`Act.Welcome`). Its field, Return and Continue send these, and a
+/// headless driver sends the same ones:
+/// `ui.slab.dispatch(mut w, mut s, Act.Welcome { act: WelcomeAct.Go })`.
+@derive(Clone)
+pub enum WelcomeAct {
+    /// The address's typing.
+    Edit { change: ui.FieldChange }
+    /// Return on the mailbox: the keys go to the address, with whatever is typed in it.
+    Start
+    /// Return in the address, or Continue: on with it, or what is wrong with it.
+    Go
+    /// Escape in the address: the keys go back to the mailbox.
+    Leave
+}
+
+pub fn on_welcome_address(move change: ui.FieldChange) -> Act { Act.Welcome { act: WelcomeAct.Edit { change: move change } } }
+
+/// The welcome is what the list's place shows (pane.blood `pane_no_mail`): adding an account is
+/// offered, the folders are known and hold no account, and the list is on screen with nothing
+/// in it, nothing on its way, no fault and no search.
+pub fn welcome_showing(s: Shell) -> bool {
+    s.setup.offered && s.dir.loaded && s.dir.accounts.len() == 0 && s.rows.len() == 0 && s.list.fault.len() == 0
+        && !s.list.loading && s.list.loaded && !s.search.open && !s.draft.open && !shelf_showing(s)
+        && metrics(s).list_shown
+}
+
+/// The welcome's address has the keys.
+pub fn welcome_typing(s: Shell) -> bool { s.typing && s.focus == fid_welcome(s) }
+
+/// The welcome shows and nothing has taken the keys from the mailbox.
+fn welcome_live(s: Shell) -> bool { welcome_showing(s) && !s.covered() && !s.folders_open }
+
+/// The line under the address: what is wrong with it, else what the guide knows of it.
+pub fn welcome_status(s: Shell) -> str {
+    if s.welcome.problem != "" { return s.welcome.problem.clone() }
+    s.welcome.seen.clone()
+}
+
+/// What the offline guide knows of `text` once it is one whole address of a provider the
+/// catalog names; "" until then. Where that provider's mail can't be added as it is, the form's
+/// own sentence says so before Continue (setup_guide.blood `setup_advice`). For any other the
+/// form shows the way in, and the line says only that. Nothing is looked up.
+fn welcome_seen(text: str) -> str {
+    let address = std.text.trim(text)
+    if setup_address_problem(address) != "" { return "" }
+    let guide = setup_guide(address, false)
+    if guide.name == "" { return "" }
+    let method = guide.method
+    // Named, with no server the form can fill in: it would have nothing to show for the name.
+    if method is .Manual && guide.host == "" { return "" }
+    let name = guide.name
+    match method {
+        .Bridge => "${name} needs a local bridge, which Crypt can’t connect to."
+        .Unavailable => "${name} doesn’t offer IMAP. Try another address."
+        .PerAccount => "Find your own mail server in ${name}’s account settings."
+        _ => "Continue shows how to sign in to ${name}."
+    }
+}
+
+/// The welcome's keys while its address has them, declared before the mailbox's (keys.blood
+/// `draw_keys`): Return goes on, Escape gives the keys back to the mailbox, and Tab, the
+/// mailbox's key, walks nothing. True when the address has the keys: nothing more is declared
+/// then, so no key is bound twice in one frame.
+pub fn welcome_keys(s: Shell, mut v: ui.slab.View<Act>) -> bool {
+    if !welcome_showing(s) || !welcome_typing(s) { return false }
+    v.key(.Escape, bare(), .Welcome { act: WelcomeAct.Leave })
+    v.key(.Enter, bare(), .Welcome { act: WelcomeAct.Go })
+    v.key(.Tab, bare(), .Noop)
+    v.key(.Tab, shifted(), .Noop)
+    true
+}
+
+/// Every `WelcomeAct` (`reduce`).
+pub fn welcome_reduce(mut s: Shell, act: WelcomeAct) {
+    match act {
+        .Edit { change } => {
+            // Typed while a sheet is over the mailbox: the address stays as it was.
+            if !welcome_live(s) { return }
+            let changed = s.welcome.address.apply_change(change) is .Changed
+            if !changed { return }
+            let seen = welcome_seen(s.welcome.address.value)
+            s.welcome.seen = move seen
+            s.welcome.problem = ""
+        }
+        .Start => { if welcome_live(s) { s.focus_next = fid_welcome(s) } }
+        .Go => welcome_go(mut s)
+        .Leave => { if welcome_live(s) { red_blur(mut s) } }
+    }
+}
+
+/// Return in the address, or Continue. Words that are not one whole address are told why, as
+/// the form tells them, and the address has the keys. Else Add account's form opens holding
+/// the address and goes on to its server (`setup_next`): from there every step is the form's own.
+fn welcome_go(mut s: Shell) {
+    if !welcome_live(s) { return }
+    let address = std.text.trim(s.welcome.address.value).clone()
+    let why = setup_address_problem(address)
+    if why != "" {
+        s.welcome.problem = move why
+        s.focus_next = fid_welcome(s)
+        return
+    }
+    setup_open(mut s)
+    // The form waits for something else to be put away, and has said so.
+    if !s.setup.open { return }
+    s.setup.address.set(address)
+    setup_next(mut s)
+    s.welcome.problem = ""
+}

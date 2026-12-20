@@ -1,0 +1,341 @@
+/// Settings: a tier-3 sheet with every control live (docs/style.md, Appearance). A switch is a
+/// short well whose key stands at one end, the density a well of three cells, and the accounts
+/// are listed as the directory has them. Nothing here is for show: each control changes the
+/// app as it is pressed.
+namespace crypt
+
+const PRF_W: f32 = 520.0
+const PRF_PAD: f32 = 20.0
+const PRF_TITLE_H: f32 = 28.0
+/// A setting's row, and an account's.
+const PRF_ROW_H: f32 = 42.0
+const PRF_ACCOUNT_H: f32 = 36.0
+/// A switch's well, and how far under a row's top its one quiet sentence starts.
+const PRF_TRACK_W: f32 = 38.0
+const PRF_TRACK_H: f32 = 22.0
+const PRF_NOTE_Y: f32 = 32.0
+/// The density's well: three cells and its 3 pt of padding.
+const PRF_CELLS_W: f32 = 246.0
+
+/// Settings, a sheet layer directly under the root stack: a press outside the sheet closes it.
+pub fn draw_prefs(s: Shell, mut v: ui.slab.View<Act>) {
+    // One sheet at a time: the renderer sets every word of the overlay layer over every fill on
+    // it, so Settings waits under the command menu and is back when the menu closes.
+    if s.palette.open { return }
+    let k = s.look()
+    let width = std.num.min<f32>(PRF_W, ui.nonneg_f32(s.vw - 48.0))
+    let side = ui.nonneg_f32((s.vw - width) / 2.0)
+    let inner = ui.nonneg_f32(width - 2.0 * PRF_PAD)
+    // A window too short for the sheet scrolls what it holds.
+    let room = ui.nonneg_f32(s.vh - 48.0)
+    let tall = prf_height(s, inner) > room
+    let high: ui.slab.Len = if tall { .Fixed(room) } else { .Hug }
+    let layer = sheet_layer(mut v, "prefs", k)
+    // The whole layer closes the sheet. It is no part of the sheet, so the keys draw no ring on it.
+    v.button_box("close", "", .Fill, .Fill, ui.slab.Font.body(), Act.PrefsClose)
+    v.style(ui.slab.Style { fill_color: .Some(ui.Color.clear()), ink_color: .Some(ui.Color.clear()) })
+    v.describe(0, "Close settings")
+    let place = v.col("place", .Fill, .Fill, 0.0)
+    v.pad(insets(side, 24.0, side, 24.0))
+    v.spacer("over", .Fill, .Fill)
+    let sheet = v.col("sheet", .Fill, high, 0.0)
+    v.style(sheet_style(k))
+    v.describe_dialog()
+    v.describe(0, "Settings")
+    if tall {
+        let body = v.scroll("all", .Fill, .Fill, 0.0)
+        v.pad(ui.slab.Insets.all(PRF_PAD))
+        prf_content(s, k, inner, mut v)
+        v.end(move body)
+    } else {
+        let body = v.col("all", .Fill, .Hug, 0.0)
+        v.pad(ui.slab.Insets.all(PRF_PAD))
+        prf_content(s, k, inner, mut v)
+        v.end(move body)
+    }
+    v.end(move sheet)
+    v.spacer("under", .Fill, .Fill)
+    v.end(move place)
+    v.end(move layer)
+}
+
+/// How tall the sheet's content is, every row of it a fixed height.
+fn limited_downloads(s: Shell) -> bool {
+    s.dir.network == "Metered" || s.dir.network == "Constrained"
+}
+
+fn prf_height(s: Shell, inner: f32) -> f32 {
+    let automatic = if s.online || s.setup.signed.len() != 0 { PRF_NOTE_Y + prf_note_h(inner) + 6.0 } else { 0.0 }
+    let network = if s.dir.download || limited_downloads(s) { HEADING_H + PRF_NOTE_Y + prf_note_h(inner) + 6.0 } else { 0.0 }
+    let accounts = std.num.max<u64>(1, s.dir.accounts.len())
+    let count = prf_senders(s).len()
+    let signatures: f32 = if count > 0 { HEADING_H + count.to_f32() * PRF_ACCOUNT_H } else { 0.0 }
+    let code_row = PRF_NOTE_Y + prf_note_h(inner) + 6.0
+    let codes = HEADING_H + code_row + (if s.dir.auto_signin is .Some(_) { code_row } else { 0.0 })
+    let adding: f32 = if s.setup.offered { PRF_ACCOUNT_H } else { 0.0 }
+    // Split view's row and the sidebar's each carry a sentence; the other five are plain rows (including layout).
+    automatic + network + codes + photo_settings_h(s, inner) + signatures + snippets_settings_h(s) + 2.0 * PRF_PAD + PRF_TITLE_H + 3.0 * HEADING_H + 5.0 * PRF_ROW_H
+        + 2.0 * (PRF_NOTE_Y + prf_note_h(inner) + 6.0)
+        + accounts.to_f32() * PRF_ACCOUNT_H + adding + beacon_prefs_height(s, inner) + native_prefs_height(s, inner) + system_general_height(s) + appearance_prefs_height(s) + text_size_prefs_height(s)
+        + keymap_prefs_height(s)
+}
+
+/// The height of Split view's sentence: one line, two where the sheet is narrow.
+fn prf_note_h(inner: f32) -> f32 {
+    if inner >= 470.0 { 18.0 } else { 34.0 }
+}
+
+fn prf_content(s: Shell, k: Look, inner: f32, mut v: ui.slab.View<Act>) {
+    let title = v.aligned("title", .Fill, .Fixed(PRF_TITLE_H), 8.0, .Center)
+    label(mut v, "name", "Settings", font(17.0, ui.FACE_SEMIBOLD), k.text)
+    v.spacer("gap", .Fill, .Fixed(1.0))
+    keycap(mut v, "esc", "Esc", k)
+    v.end(move title)
+
+    prf_heading(k, "appearance", "Appearance", mut v)
+    appearance_mode_row(s, k, mut v)
+    // The theme and the accent, then the way back once something differs (appearance_view.blood).
+    appearance_prefs(s, k, inner, mut v)
+    prf_density(s, k, mut v)
+    // The text size, where the window can take one (text_size_view.blood).
+    text_size_prefs(s, k, mut v)
+    appearance_reset_row(s, k, mut v)
+
+    prf_heading(k, "view", "View", mut v)
+    ui_prefs_row(s, k, mut v)
+    let split_note = match s.prefs.layout {
+        .Zen => "Show the conversation beside the list when there’s room for both."
+        .Classic => "Always on in Classic when wide enough; saved for Crypt."
+        .Mail => "Off in Wide; saved for Crypt."
+    }
+    let sidebar_note = if s.prefs.layout == UiKind.Zen {
+        "Folders beside the mail, in windows 880 points wide or more."
+    } else {
+        "Always shown in this layout, in windows 880 points wide or more."
+    }
+    prf_switch(s, k, "split", "Split view", split_note,
+        prf_note_h(inner), s.prefs.split, Act.SetSplit { on: !s.prefs.split }, mut v)
+    prf_switch(s, k, "group_feed", "Group Feed by sender", "", 0.0, s.prefs.group_feed,
+        Act.FeedGroups { act: FeedGroupsAct.Turn { on: !s.prefs.group_feed } }, mut v)
+    prf_switch(s, k, "sidebar", "Sidebar", sidebar_note,
+        prf_note_h(inner), s.prefs.sidebar, Act.Nav { act: NavAct.Show { on: !s.prefs.sidebar } }, mut v)
+    beacon_prefs(s, k, inner, mut v)
+    native_prefs(s, k, inner, mut v)
+
+    prf_heading(k, "inbox", "Inbox", mut v)
+    prf_switch(s, k, "code_done", "Done once copied", "Archive a sign-in code conversation after copying its code.",
+        prf_note_h(inner), s.prefs.code_done_on_copy, Act.Code { act: CodeAct.SetDoneOnCopy { on: !s.prefs.code_done_on_copy } }, mut v)
+    if s.dir.auto_signin is .Some(on) {
+        prf_switch(s, k, "codes", "Archive expired sign-in codes", "Only for unread codes in local mail, after 15 minutes.",
+            prf_note_h(inner), on, Act.ArchiveCodes { on: !on }, mut v)
+    }
+    photo_settings(s, k, inner, mut v)
+    keymap_prefs(s, k, inner, mut v)
+    if s.dir.download || limited_downloads(s) {
+        prf_heading(k, "network", "Network", mut v)
+        prf_switch(s, k, "download", "Download older mail", "Uses metered data until you quit or switch it off.",
+            prf_note_h(inner), s.dir.download, Act.Download { on: !s.dir.download }, mut v)
+    }
+    prf_heading(k, "accounts", "Accounts", mut v)
+    if s.online || s.setup.signed.len() != 0 {
+        prf_switch(s, k, "automatic", "Check mail automatically", "Checks signed-in accounts every minute.",
+            prf_note_h(inner), s.automatic, Act.Automatic { on: !s.automatic }, mut v)
+    }
+    if s.dir.accounts.len() == 0 {
+        let nobody = v.col("nobody", .Fill, .Fixed(PRF_ACCOUNT_H), 0.0)
+        v.pad(insets(0.0, 9.5, 0.0, 0.0))
+        label(mut v, "words", "No accounts yet.", font(PT_CONTROL, ui.FACE_REGULAR), k.faint)
+        v.end(move nobody)
+    }
+    for i in 0..s.dir.accounts.len() { prf_account(s, k, s.dir.accounts[i], i, mut v) }
+    if s.setup.offered { setup_entry_row(s, k, mut v) }
+    prf_signatures(s, k, mut v)
+    snippets_settings(s, k, mut v)
+}
+
+/// A group's name: small heavy quiet words with a day heading's air over them.
+fn prf_heading(k: Look, key: str, words: str, mut v: ui.slab.View<Act>) {
+    let box = v.col(key, .Fill, .Fixed(HEADING_H), 0.0)
+    v.pad(insets(0.0, 20.0, 0.0, 0.0))
+    label(mut v, "words", words, font(PT_DAY, ui.FACE_SEMIBOLD), k.faint)
+    v.end(move box)
+}
+
+/// A setting that is on or off: its words, and a short well whose key stands at one end, the
+/// accent laid in the well while it is on. The whole row is the press target. `note`, when
+/// there is one, is one quiet sentence under the words, `note_h` tall.
+fn prf_switch(s: Shell, k: Look, key: str, words: str, note: str, note_h: f32, on: bool, move msg: Act,
+    mut v: ui.slab.View<Act>) {
+    let high: f32 = if note.len() > 0 { PRF_NOTE_Y + note_h + 6.0 } else { PRF_ROW_H }
+    let row = v.stack(key, .Fill, .Fixed(high))
+    v.button_box("action", words, .Fill, .Fill, font(PT_CONTROL, ui.FACE_REGULAR), move msg)
+    let id = v.last_id()
+    // The words keep one line's height at the row's first line, clear of the switch.
+    v.style(ui.slab.Style {
+        fill_color: .Some(ui.Color.clear()), ink_color: .Some(k.text)
+        pad: insets(0.0, 11.0, PRF_TRACK_W + 16.0, ui.nonneg_f32(high - 31.0))
+    })
+    v.describe_switch(on)
+
+    let art = v.aligned("art", .Fill, .Fixed(PRF_ROW_H), 0.0, .Center)
+    v.decorative()
+    v.spacer("lead", .Fill, .Fixed(1.0))
+    let track = v.stack("track", .Fixed(PRF_TRACK_W), .Fixed(PRF_TRACK_H))
+    let floor = well_style(k, k.well_sheet, PRF_TRACK_H / 2.0)
+    v.style(ui.slab.Style { corners: .Capsule, focus_for: id, ..floor })
+    let tint = v.col("tint", .Fill, .Fill, 0.0)
+    v.style(ui.slab.Style {
+        corners: .Capsule, fill_color: .Some(k.accent), opacity: if on { 1.0 } else { 0.0 }
+        transition: .Some(ui.motion.Spring { duration: 0.12, bounce: 0.0 })
+    })
+    v.end(move tint)
+    let knob: f32 = PRF_TRACK_H - 4.0
+    let x: f32 = if on { PRF_TRACK_W - knob - 2.0 } else { 2.0 }
+    let rail = v.col("rail", .Fill, .Fill, 0.0)
+    v.pad(insets(x, 2.0, PRF_TRACK_W - knob - x, 2.0))
+    let thumb = v.col("thumb", .Fixed(knob), .Fixed(knob), 0.0)
+    let face = key_style(k, id == s.hover, id == s.press, knob / 2.0)
+    v.style(ui.slab.Style { corners: .Capsule, ..face })
+    v.end(move thumb)
+    v.end(move rail)
+    v.end(move track)
+    v.end(move art)
+
+    if note.len() > 0 {
+        let under = v.col("note", .Fill, .Fill, 0.0)
+        v.decorative()
+        v.pad(insets(0.0, PRF_NOTE_Y, 0.0, 0.0))
+        let cell = v.col("cell", .Fill, .Fixed(note_h), 0.0)
+        v.style(ui.slab.Style { clip_children: true })
+        v.text_box("words", note, .Fill, .Hug, font(PT_META, ui.FACE_REGULAR))
+        ink(mut v, k.faint)
+        v.end(move cell)
+        v.end(move under)
+    }
+    v.end(move row)
+}
+
+/// The density: a well of three cells, the chosen one a key.
+fn prf_density(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+    let row = v.aligned("density", .Fill, .Fixed(PRF_ROW_H), 12.0, .Center)
+    label(mut v, "name", "Density", font(PT_CONTROL, ui.FACE_REGULAR), k.text)
+    v.spacer("gap", .Fill, .Fixed(1.0))
+    let cells = v.row("cells", .Fixed(PRF_CELLS_W), .Fixed(34.0), 0.0)
+    let floor = well_style(k, k.well_sheet, R_WELL)
+    v.style(ui.slab.Style { pad: ui.slab.Insets.all(3.0), ..floor })
+    prf_cell(s, k, "compact", "Compact", 0, mut v)
+    prf_cell(s, k, "default", "Default", 1, mut v)
+    prf_cell(s, k, "roomy", "Roomy", 2, mut v)
+    v.end(move cells)
+    v.end(move row)
+}
+
+/// One density: a key's face while it is the one in force, else quiet words on the well's floor.
+fn prf_cell(s: Shell, k: Look, key: str, words: str, level: u8, mut v: ui.slab.View<Act>) {
+    let chosen = s.prefs.density == level
+    let weight = if chosen { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+    v.button_box(key, words, .Fill, .Fill, font_mid(PT_META, weight), Act.SetDensity { level })
+    let id = v.last_id()
+    if chosen {
+        let face = key_style(k, false, false, R_CELL)
+        v.style(ui.slab.Style { pad: insets(4.0, 5.0, 4.0, 5.0), focus_for: id, ..face })
+    } else {
+        v.style(ui.slab.Style {
+            fill_color: .Some(ui.Color.clear()), ink_color: .Some(if id == s.hover { k.text } else { k.muted })
+            pad: insets(4.0, 5.0, 4.0, 5.0), radius: R_CELL, focus_for: id
+        })
+    }
+    v.describe(if chosen { ui.slab.SELECTABLE | ui.slab.SELECTED } else { ui.slab.SELECTABLE }, "")
+}
+
+fn sync_status(a: Account) -> str {
+    match a.trouble {
+        "SignIn" => "Sign in again"
+        "Certificate" => "Certificate error"
+        "ServerRefusing" => "Server refused"
+        "Storage" => "Couldn’t save"
+        "Offline" => "Offline"
+        "Keychain" => "Keychain locked"
+        "" => ""
+        _ => "Couldn’t check mail"
+    }
+}
+
+/// An account as the directory has it: its name, its address, and whether it can't send.
+fn prf_account(s: Shell, k: Look, a: Account, index: u64, mut v: ui.slab.View<Act>) {
+    let named = a.name.len() > 0
+    let cell = v.col_ix(index, .Fill, .Fixed(PRF_ACCOUNT_H), 0.0)
+    let actions = v.aligned("actions", .Fill, .Fill, 6.0, .Center)
+    let box = v.stack("account", .Fill, .Fill)
+    let issue = sync_status(a)
+    let rejoin = s.setup.offered && !s.draft.open && !s.setup.signed.contains(a.id) && a.trouble == "SignIn"
+    let hint = if issue == "" { "Rename ${a.name}" } else { "Rename ${a.name}. ${issue}" }
+    let edit = hit(mut v, "edit", hint, ui.Color.clear(), k.sheet_lift,
+        s.hover, R_SHEET_ROW, .NameAccount { account: a.id.clone() })
+    let row = v.aligned("row", .Fill, .Fill, 10.0, .Baseline)
+    v.decorative()
+    v.pad(insets(0.0, 9.5, 0.0, 0.0))
+    let show = named && a.name != a.address && a.address != "" && s.vw > 508.0
+    line(mut v, "name", if named { a.name } else { a.address }, if show { .Hug } else { .Fill }, LH_CONTROL, font(PT_CONTROL, ui.FACE_MEDIUM), k.text)
+    if show { line(mut v, "address", a.address, .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.muted) }
+    if edit == s.hover { label(mut v, "rename", "Rename", font(PT_META, ui.FACE_MEDIUM), k.muted) }
+    else if issue != "" {
+        if !rejoin { label(mut v, "issue", issue, font(PT_META, ui.FACE_MEDIUM), k.text) }
+    }
+    else if !a.can_send { label(mut v, "limit", if a.can_draft { "Local drafts" } else { "Read only" }, font(PT_META, ui.FACE_REGULAR), k.faint) }
+    v.end(move row)
+    v.end(move box)
+    if s.setup.offered && !s.draft.open && secure_input() && a.google && (!s.setup.signed.contains(a.id) || !a.can_send) {
+        setup_link(s, k, "google", if rejoin || s.setup.signed.contains(a.id) { "Sign in again" } else { "Sign in" },
+            "Sign in with Google for ${a.address}", .SetupRejoin { account: a.id.clone() }, mut v)
+    } else if s.setup.offered && !s.draft.open && a.imap && !s.out.online_send.contains(a.id) {
+        if s.setup.signed.contains(a.id) {
+            setup_link(s, k, "sending", "Set up sending", "Set up sending for ${a.address}", .SetupSending { account: a.id.clone() }, mut v)
+        } else {
+            setup_link(s, k, "connect", if rejoin { "Sign in again" } else { "Sign in" }, "Sign in to ${a.address}", .SetupRejoin { account: a.id.clone() }, mut v)
+        }
+    }
+    if s.setup.offered && !s.draft.open && s.setup.signed.contains(a.id) {
+        setup_link(s, k, "signout", "Sign out…", "Sign out of ${a.address}", .SignOut { account: a.id.clone() }, mut v)
+    }
+    if !s.draft.open { extra_prefs_account(s, k, a, mut v) }
+    v.end(move actions)
+    v.end(move cell)
+}
+
+/// A saved setting is keyed by address, including aliases. Only advertise
+/// addresses that the current account is permitted to compose from.
+fn prf_senders(s: Shell) -> Vec<str> {
+    let addresses: Vec<str> = []
+    if s.draft.open { return addresses }
+    for account in s.dir.accounts {
+        if !account.can_draft { continue }
+        for from in account.senders {
+            if !addresses.contains(from.address) { addresses.push(from.address.clone()) }
+        }
+    }
+    addresses
+}
+
+fn prf_signatures(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
+    let addresses = prf_senders(s)
+    if addresses.len() == 0 { return }
+    prf_heading(k, "signatures", "Signatures", mut v)
+    let rows = v.col("senders", .Fill, .Hug, 0.0)
+    for i in 0..addresses.len() {
+        let address = addresses[i]
+        let row = v.col_ix(i, .Fill, .Fixed(PRF_ACCOUNT_H), 0.0)
+        let box = v.stack("signature", .Fill, .Fill)
+        let edit = hit(mut v, "edit", "Edit signature for $address", ui.Color.clear(), k.sheet_lift,
+            s.hover, R_SHEET_ROW, .SignatureOpen { address: address.clone() })
+        let words = v.aligned("words", .Fill, .Fill, 10.0, .Center)
+        v.decorative()
+        line(mut v, "address", address, .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_MEDIUM), k.text)
+        let configured = (signature_for(s.prefs, address) ?? "").trim() != ""
+        label(mut v, "change", if edit == s.hover || configured { "Edit" } else { "Add" }, font(PT_META, ui.FACE_MEDIUM), k.muted)
+        v.end(move words)
+        v.end(move box)
+        v.end(move row)
+    }
+    v.end(move rows)
+}

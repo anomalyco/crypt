@@ -1,0 +1,384 @@
+/// "Go to date…" (the Rust app's `parse_month` and `date_matches` in
+/// apps/desktop/src/mail/commands.rs, and `Event::GoToDate`, `Probe` and `go_to_row` in
+/// apps/desktop/src/mail/mod.rs): the list on screen, brought to a day, a month or a year.
+///
+/// The command menu becomes the date's field (`PaletteMode.GoToDate`): what is typed is read
+/// as a date (date_jump_parse.blood) and gets the one row that goes there. Going is a read
+/// first. The service is asked for the very list on screen (its place or space, its tab) from
+/// the first conversation no newer than the date (`View` after `"date:<ms>"`,
+/// libs/post/list.blood), and only that page takes the list's rows: nothing between is read,
+/// no other mailbox or tab is ever shown in its place, and nothing is opened or marked. An
+/// inbox lists its last 30 days and no further, and says so instead of asking.
+///
+/// The rows then start at the date, not at the place's newest mail. Older mail follows by the
+/// list's own pages, a refresh reads from the date again, and the band says where the list is.
+/// Escape, "Go to newest mail" or going anywhere else reads the place from its top. An answer
+/// is the person's only while they are where they asked: another place, tab, search or date
+/// retires it unread.
+namespace crypt
+
+priv const DJ_ALSO: str = "jump day month year when older"
+priv const DJ_NEWEST_ALSO: str = "latest top recent today leave date"
+priv const DJ_HOW: str = "Type a month or a day, like March 2019 or 14 March 2019."
+priv const DJ_UNKNOWN: str = "That isn’t a date Crypt understands."
+/// How long an inbox lists a conversation after its newest message (libs/post/core.blood
+/// `inbox_cutoff`), and a day.
+priv const DJ_INBOX_MS: i64 = 2_592_000_000
+priv const DJ_DAY_MS: i64 = 86_400_000
+
+/// What the person does with "Go to date…" (`Act.DateJump`).
+@derive(Clone)
+pub enum DateStep {
+    /// "Go to date…": the command menu becomes the date's field.
+    Menu
+    /// The row a typed date gets: the list on screen, from `span`.
+    Go { span: DateSpan }
+    /// "Go to newest mail": the list from its top again, and a date still being gone to let go.
+    Newest
+}
+
+/// What a date asks of the service (`ReqKind.DateJump`).
+@derive(Clone)
+pub enum DateAsk {
+    /// View after `"date:<ms>"`: the page of the list on screen that starts at `span`. `list`
+    /// is `MailList.epoch` as it was asked: an answer that finds the person somewhere else is
+    /// never read.
+    Page { span: DateSpan, list: u64 }
+}
+
+/// The date being gone to, and the one the list was brought to (`Shell.dates`).
+pub struct DateJump {
+    /// Counts asks: a newer date, or Escape, retires one still on its way (wire.blood
+    /// `wire_retired`, by `date_jump_epoch`).
+    round: u64 = 1
+    /// The ask on its way: its `round` (0 when none is), the list's epoch it was asked in,
+    /// and how its date is said.
+    asked: u64 = 0
+    asked_list: u64 = 0
+    asked_label: str = ""
+    /// `MailList.epoch` of the list brought to a date: the rows are that list's only while
+    /// the two are equal (0 when no list was).
+    epoch: u64 = 0
+    /// The date its rows start at.
+    span: DateSpan = DateSpan {}
+    /// How many of the place's conversations stand above its first row (the page's
+    /// `first_conversation`).
+    above: u64 = 0
+}
+
+// Where the list is.
+
+/// Whether the place's own list is what the person is looking at: no search, Files, settings
+/// or setup over it, no message being written, no conversation read in its place and no
+/// conversations picked in it.
+priv fn dj_on_screen(s: Shell) -> bool {
+    if s.search.open || s.shelf.open || s.prefs_open || s.setup.open { return false }
+    if s.draft.open || s.picking() { return false }
+    !(s.reader.open && !metrics(s).split)
+}
+
+/// Whether that list can be brought to a date: its rows are the service's own `View`, so
+/// never a saved search's tab (`MailList.own`, inbox_tabs.blood, which reads `SplitPage`) or
+/// the Feed grouped by sender (feed_groups.blood), which the Rust app leaves out too.
+priv fn dj_listed(s: Shell) -> bool {
+    dj_on_screen(s) && s.list.own == "" && !feed_groups_wanted(s)
+}
+
+/// Whether "Go to date…" is offered: the list is read and holds mail.
+priv fn dj_offered(s: Shell) -> bool {
+    dj_listed(s) && s.list.loaded && s.list.total > 0
+}
+
+/// Whether the list on screen is one brought to a date: its rows start there, not at the
+/// place's newest mail. Going anywhere (wire.blood `list_load`) ends it.
+pub fn date_jump_live(s: Shell) -> bool {
+    s.list.own == "" && s.dates.epoch != 0 && s.dates.epoch == s.list.epoch
+}
+
+/// Whether a date is being gone to: asked of the list still on screen, and not answered.
+priv fn dj_going(s: Shell) -> bool {
+    s.list.own == "" && s.dates.asked != 0 && s.dates.asked == s.dates.round && s.dates.asked_list == s.list.epoch
+}
+
+/// Whether the list keeps its pinned conversations apart, above its dates (an inbox, or a
+/// space of inboxes): the service never lands a date among them.
+priv fn dj_apart(s: Shell) -> bool {
+    scope_role(s) == "inbox" || spaces_scope(s.list.scope)
+}
+
+/// The cursor a list is read from at `ms`, as View's `after` takes it.
+priv fn dj_cursor(ms: i64) -> str {
+    "\"date:${ms}\""
+}
+
+/// Where a date goes, beside its row: the place on screen and its tab, never another.
+priv fn dj_where(s: Shell) -> str {
+    for t in s.list.tabs {
+        if t.id == s.list.tab && t.name != "" {
+            return if s.list.title != "" { "${s.list.title} · ${t.name}" } else { t.name.clone() }
+        }
+    }
+    s.list.title.clone()
+}
+
+// The command menu.
+
+/// The command menu's rows (palette.blood `pal_commands`): "Go to date…" where the list can
+/// be brought to one, and the way back to its newest mail while it is.
+pub fn date_jump_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if date_jump_live(s) && dj_on_screen(s) {
+        // Escape does the same from the list, but for the grouped Feed, where it folds a sender.
+        pal_offer(mut table, mut hits, query, "Go to newest mail", "", if s.fgroups.on { "" } else { "Esc" },
+            DJ_NEWEST_ALSO, Act.DateJump { step: DateStep.Newest })
+    }
+    if dj_offered(s) {
+        pal_offer(mut table, mut hits, query, "Go to date…", "", "", DJ_ALSO, Act.DateJump { step: DateStep.Menu })
+    }
+}
+
+/// What the menu's field says while nothing is typed (palette.blood `pal_head`).
+pub fn date_jump_hint() -> str {
+    "Go to date"
+}
+
+/// The menu's rows as the date's field (palette.blood `palette_refresh`): the one place what
+/// is typed would go, or none while it is no date yet.
+pub fn date_jump_menu(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if !dj_offered(s) { return }
+    if date_jump_read(query, s.clock.offset_s) is .Span { span } {
+        hits.push(PalHit { score: 0, at: table.len() })
+        table.push(PaletteItem { title: "Go to ${span.label}", detail: dj_where(s), keys: "↩",
+            act: Act.DateJump { step: DateStep.Go { span: span.clone() } } })
+    }
+}
+
+/// The menu's one quiet line while it has no row (palette.blood `pal_empty`): how a date is
+/// typed, or that what is typed is none.
+pub fn date_jump_empty(s: Shell) -> str {
+    if date_jump_read(std.text.trim(s.palette.query.value), s.clock.offset_s) is .Unknown { return DJ_UNKNOWN }
+    DJ_HOW
+}
+
+// The reducer.
+
+pub fn date_jump_reduce(mut s: Shell, step: DateStep) {
+    match step {
+        .Menu => {
+            if dj_offered(s) { red_palette(mut s, .GoToDate) }
+        }
+        .Go { span } => dj_go(mut s, span)
+        .Newest => {
+            // As any other way to another list does, it leaves the conversation read beside it.
+            if date_jump_live(s) && s.reader.open { red_leave(mut s) }
+            dj_newest(mut s)
+        }
+    }
+}
+
+/// Asks for the list on screen from `span`. Its rows stay as they are until the answer.
+priv fn dj_go(mut s: Shell, span: DateSpan) {
+    if !dj_offered(s) { return }
+    // An inbox lists the last 30 days and no further back: a date before them is not asked
+    // for, and no other mailbox is shown in the inbox's place. The last day of the 30 is left
+    // to the service, whose clock and whose daylight time that edge is.
+    let now = txt_clamp_now_ms(s.clock.now_ms)
+    if scope_role(s) == "inbox" && now > DJ_INBOX_MS && span.before_ms <= now - DJ_INBOX_MS - DJ_DAY_MS {
+        s.say("No mail from ${span.label} or before. The inbox lists the last 30 days.", .Quiet, "", .Nothing, 6000)
+        return
+    }
+    s.dates.round += 1
+    s.dates.asked = s.dates.round
+    s.dates.asked_list = s.list.epoch
+    s.dates.asked_label = span.label.clone()
+    request(mut s, .DateJump { ask: .Page { span: span.clone(), list: s.list.epoch } })
+}
+
+/// The list from its newest mail again: a date still being gone to is let go, and a list
+/// brought to one is read from its top, as a search closed reads the place again.
+priv fn dj_newest(mut s: Shell) {
+    let live = date_jump_live(s)
+    s.dates.round += 1
+    s.dates.asked = 0
+    if !live { return }
+    s.dates.epoch = 0
+    list_load(mut s)
+}
+
+/// Whether Escape on the list has a date to let go of (reduce.blood `red_back`): one being
+/// gone to, or the one the list was brought to. Never in the grouped Feed, where Escape folds
+/// a sender: "Go to newest mail" is the way back there.
+pub fn date_jump_held(s: Shell) -> bool {
+    !s.fgroups.on && (dj_going(s) || date_jump_live(s))
+}
+
+/// Escape on such a list (reduce.blood `red_back`): the date being gone to is let go and the
+/// rows stay; with none on its way, the list goes back to its newest mail.
+pub fn date_jump_back(mut s: Shell) {
+    if dj_going(s) {
+        s.dates.round += 1
+        s.dates.asked = 0
+        return
+    }
+    dj_newest(mut s)
+}
+
+/// The Feed is about to be grouped by sender (feed_groups.blood `fg_turn`). Its groups are
+/// the whole Feed's, never a part of it: a list brought to a date is read from its top first.
+pub fn date_jump_whole(mut s: Shell) {
+    if date_jump_live(s) { dj_newest(mut s) }
+}
+
+// Requests.
+
+/// What retires an ask (wire.blood `wire_epoch`): a newer date was asked or Escape let it go
+/// (the count moved on), or the list is no longer the one it was asked of.
+pub fn date_jump_epoch(s: Shell, ask: DateAsk) -> u64 {
+    if s.list.own != "" { return 0 }
+    match ask {
+        .Page { list, .. } => if list == s.list.epoch { s.dates.round } else { 0 }
+    }
+}
+
+/// The command an ask is (wire.blood `wire_command`): the View the list on screen is read
+/// with, from the date instead of from its top. Its `epoch` is the one the list takes when
+/// the page lands, so the page's cursor is that list's own.
+pub fn date_jump_command(s: Shell, ask: DateAsk) -> str {
+    match ask {
+        .Page { span, list } => wire_view_from(s, list + 1, dj_cursor(span.at_ms), PAGE_ROWS)
+    }
+}
+
+/// The cursor a refresh of the list on screen is read from (wire.blood `wire_view_json`): the
+/// date a list was brought to, so its rows are read again where they start, and `null` (its
+/// top) for any other list.
+pub fn date_jump_after(s: Shell) -> str {
+    if date_jump_live(s) { dj_cursor(s.dates.span.at_ms) } else { "null" }
+}
+
+/// An ask's answer (wire.blood `wire_answer`). False when it is not the answer an ask has.
+pub fn date_jump_answer(mut s: Shell, ask: DateAsk, tag: str, data: std.json.Value) -> bool {
+    match ask {
+        .Page { span, list } => {
+            if tag != "View" || !(data is .Object { .. }) { return false }
+            dj_landed(mut s, span, list, data)
+            true
+        }
+    }
+}
+
+/// Whether a page read from a date says nothing in the list is that old: the list is empty,
+/// or the service landed on its last row alone (libs/post/list.blood `q_resolve_date_cursor`
+/// falls back to it) and that row is newer than the date, or is pinned where pins stand apart.
+priv fn dj_nothing(s: Shell, data: std.json.Value, before_ms: i64) -> bool {
+    let rows = field(data, "rows")
+    if length(rows) == 0 { return true }
+    if wire_num(data, "first_ordinal") + 1 < wire_num(data, "rows_total") { return false }
+    for i in 0..length(rows) {
+        let entry = wire_at(rows, i)
+        let row = field(entry, "Thread")
+        if row is .Null { row = field(field(entry, "Member"), "row") }
+        if row is .Null { continue }
+        if wire_flag(row, "pinned") && dj_apart(s) { return true }
+        return wire_signed(field(row, "facts"), "date") >= before_ms
+    }
+    // No conversation at the list's end: nothing reaches the date (the Rust app's `at_end`).
+    true
+}
+
+/// The page at the date is here. It takes the list's rows only when the person is still
+/// where they asked and the list holds mail that old. The cursor goes to its first
+/// conversation and nothing is opened, so nothing is marked read.
+priv fn dj_landed(mut s: Shell, span: DateSpan, list: u64, data: std.json.Value) {
+    s.dates.asked = 0
+    if s.list.epoch != list || !dj_listed(s) { return }
+    if dj_nothing(s, data, span.before_ms) {
+        s.say("No mail from ${span.label} or before.", .Quiet, "", .Nothing, 5000)
+        return
+    }
+    // A refresh still waiting was asked of the rows this page replaces: it is asked again
+    // of the rows that take their place.
+    let again = false
+    for q in s.net.queue {
+        if q.epoch == list && q.kind is .View { more, .. } && !more { again = true }
+    }
+    // A conversation read beside the list was one of the rows that go: it is left, as it is
+    // on the way to any other list, and none is opened in its place.
+    if s.reader.open { red_leave(mut s) }
+    // A launch still finding its way back was returning to those rows (returning.blood).
+    s.returning = Returning {}
+    // From here the page is a list of its own, as a found conversation's is (find.blood
+    // `find_take`): what was asked of the rows before is retired, and rows a bulk action took
+    // out of them come back by reading, never by their old index (triage.blood `UndoItem.away`).
+    s.list.epoch = list + 1
+    // A date no older than the place's newest mail is the list from its top: nothing to go
+    // back from, and nothing above it to count.
+    s.dates.epoch = if wire_num(data, "first_ordinal") > 0 { s.list.epoch } else { 0 }
+    s.dates.span = span.clone()
+    s.dates.above = wire_num(data, "first_conversation")
+    wire_view(mut s, data, false, false)
+    tabs_landed(mut s)
+    s.feed.focused = true
+    s.feed.pointed = false
+    if again { list_refresh(mut s) }
+}
+
+/// A View page of the list on screen was read (wire.blood `wire_answer`). A list brought to
+/// a date keeps count of the conversations above it. When a refresh finds the date at the
+/// list's top it is the whole list again, and when it finds nothing left that old (all of it
+/// done with or deleted since) the place is read from its top.
+pub fn date_jump_viewed(mut s: Shell, data: std.json.Value, more: bool) {
+    if more || !date_jump_live(s) { return }
+    if wire_num(data, "first_ordinal") == 0 {
+        s.dates.epoch = 0
+        return
+    }
+    if dj_nothing(s, data, s.dates.span.before_ms) {
+        s.dates.epoch = 0
+        list_load(mut s)
+        return
+    }
+    s.dates.above = wire_num(data, "first_conversation")
+}
+
+/// An ask the service refused (wire.blood `wire_failed`): `name` is the fault's, `words` what
+/// it means. An away service is said once by the caller, and a refusal that finds the person
+/// somewhere else is no longer theirs to hear.
+pub fn date_jump_failed(mut s: Shell, ask: DateAsk, name: str, words: str) {
+    s.dates.asked = 0
+    if name == "Closed" || name == "Offline" { return }
+    match ask {
+        .Page { span, list } => {
+            if s.list.epoch != list { return }
+            // A date the service cannot read as a day (the far end of the calendar).
+            if name == "Invalid" {
+                s.say("Crypt can’t go to ${span.label}.", .Quiet, "", .Nothing, 5000)
+                return
+            }
+        }
+    }
+    s.say(words, .Bad, "", .Nothing, 6000)
+}
+
+// What the window says.
+
+/// What the band says in the place's words while a date is being gone to, or the list was
+/// brought to one (inbox_band.blood `band_lead`); `place` itself for any other list. `titled`
+/// is whether `place` is the place's name (the unread summary gives way instead), `room` the
+/// width the words have.
+pub fn date_jump_place(s: Shell, place: str, titled: bool, room: f32) -> str {
+    if dj_going(s) { return "Going to ${s.dates.asked_label}…" }
+    if !date_jump_live(s) { return place.clone() }
+    let words = "${s.dates.span.label} and before"
+    if titled {
+        let both = "${place} · ${words}"
+        if pane_guess_w(both, PT_CONTROL) + 25.0 <= room { return both }
+    }
+    if pane_guess_w(words, PT_CONTROL) + 25.0 <= room { return words }
+    s.dates.span.label.clone()
+}
+
+/// How many of the place's conversations stand above the list's first row (pane.blood
+/// `pane_band_words`): 0 for a list read from its top.
+pub fn date_jump_above(s: Shell) -> u64 {
+    if date_jump_live(s) { s.dates.above } else { 0 }
+}

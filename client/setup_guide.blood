@@ -1,0 +1,100 @@
+/// Sign-in help comes only from the offline provider catalog. It follows
+/// the address and the exact server the person can see and edit, including
+/// when an old account has a different saved endpoint. A service response
+/// can fill the server fields; it cannot supply a URL or ask us to visit it.
+namespace crypt
+
+@derive(Copy, Eq)
+pub enum SetupMethod { Manual, AppPassword, TwoStep, Gmail, Browser, Bridge, Unavailable, PerAccount }
+
+pub struct SetupGuide {
+    method: SetupMethod = SetupMethod.Manual
+    name: str = ""
+    host: str = ""
+    port: u16 = 0
+    page: str = ""
+}
+
+fn setup_guide(address: str, smtp: bool) -> SetupGuide {
+    let found = post.dc_discovery(address)
+    let hint = SetupGuide { name: found.provider_name ?? "" }
+    if hint.name == "" { return hint }
+    let why = found.reason ?? ""
+    if why == "bridgeRequired" { hint.method = .Bridge; return hint }
+    if why == "noImap" { hint.method = .Unavailable; return hint }
+    if why == "accountServer" { hint.method = .PerAccount; return hint }
+    if found.sign_in is .Microsoft { hint.method = .Browser; return hint }
+    let servers = if smtp { found.smtp } else { found.imap }
+    for server in servers {
+        if !(server.security is .Implicit) { continue }
+        hint.host = server.host.clone()
+        hint.port = server.port
+        break
+    }
+    if hint.host == "" { return hint }
+    if found.sign_in is .Google {
+        hint.method = .Gmail
+        hint.page = "https://myaccount.google.com/apppasswords"
+    } else if found.sign_in is .Password { app_password } && app_password is .Some(app) {
+        hint.method = if app.needs_two_factor { .TwoStep } else { .AppPassword }
+        if app.page.starts_with("https://") && paper.openable_web(app.page) { hint.page = app.page.clone() }
+    }
+    hint
+}
+
+fn setup_method(form: Setup) -> SetupMethod {
+    let g = form.guide
+    let host = form.host.value.trim()
+    if g.host == "" {
+        if host == "" { return g.method }
+    } else if g.host.eq_ignore_ascii_case(host) && setup_port(form.port.value) is .Some(p) && g.port == p {
+        return g.method
+    }
+    .Manual
+}
+
+fn setup_help(s: Shell) -> str {
+    if !s.setup.open || !(s.setup.step is .Server) || s.setup.microsoft.active ||
+        s.setup.google.active || s.setup.problem != "" || s.setup.guide.page == "" { return "" }
+    let method = setup_method(s.setup)
+    if method is .AppPassword | .Gmail | .TwoStep { return s.setup.guide.page.clone() }
+    ""
+}
+
+/// A press is tied to the guide that drew the control. Recheck after any
+/// edits, and use only the catalog's own HTTPS page, without user data.
+fn setup_visit(mut s: Shell, address: str) {
+    if s.setup.address.value != address || s.urls.len() >= URLS_MAX { return }
+    let page = setup_help(s)
+    if page != "" { s.urls.push(move page) }
+}
+
+fn setup_advice(s: Shell) -> str {
+    let name = s.setup.guide.name
+    match setup_method(s.setup) {
+        .Gmail => "Google requires 2-Step Verification. Use a 16-character app password; saved in your system keychain."
+        .AppPassword => "Use an app password from ${name}. Saved in your system keychain."
+        .TwoStep => "If you use two-step verification at ${name}, create an app password."
+        .Browser => "Use Microsoft sign-in for ${name}. Enter a server only for a different provider."
+        .Bridge => "${name} needs a local bridge, which Crypt can’t connect to."
+        .Unavailable => "${name} doesn’t offer IMAP. Try another address."
+        .PerAccount => "Find your own mail server in ${name}’s account settings."
+        .Manual => ""
+    }
+}
+
+/// Google groups a generated code in fours. Only a known Google endpoint
+/// takes this form; every other password is used byte for byte.
+fn setup_google_code(mut bytes: [u8]) -> u64 {
+    let count: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == ' ' { continue }
+        if count >= 16 || b < '!' || b > '~' { return 0 }
+        bytes[count] = b
+        count += 1
+    }
+    if count != 16 { return 0 }
+    for i in count..bytes.len() { bytes[i] = 0 }
+    count
+}

@@ -1,0 +1,315 @@
+/// Window measurements, paragraph reuse, viewport and host text services.
+namespace scribe
+
+/// The text column in window points. Moving it or changing its height needs no new shaping.
+pub fn layout(mut e: Editor, mut sh: ui.WindowShell, x: f32, y: f32, width: f32, height: f32) needs { ui.WindowHost } {
+    let left = if std.f32.is_finite(x) { x } else { 0.0 }
+    let top = if std.f32.is_finite(y) { y } else { 0.0 }
+    e.view = ui.Rect.new(left, top, ui.nonneg_f32(width), ui.nonneg_f32(height))
+    e.wrap_w = e.view.w
+    relayout(mut e, mut sh)
+}
+
+fn lay_clamp(value: f32, limit: f32) -> f32 {
+    if !(value > 0.0) { 0.0 } else if value > limit { limit } else { value }
+}
+
+/// Brings the cache, the viewport and the host's input method in line with the editor: wraps
+/// again when the text, width, host or type changed, keeps the scroll offset in range, shows
+/// the caret's line when a caret move asked for it, and updates the IME cursor. It is cheap
+/// when nothing changed, so every handled event and every frame can end with it.
+/// Only a caret move asks to reveal a line. A wheel scroll survives subsequent frames.
+pub fn relayout(mut e: Editor, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+    // Marked text was dropped behind the input method's back (a new document, a host-free edit):
+    // the host lets go of its copy, and whatever it sent in the meantime goes with it.
+    if e.ime.discard {
+        ime_reset(mut e, mut sh)
+        let _ = unmark(mut e)
+        e.ime.discard = false
+    }
+    let host = sh.host_handle()
+    let same = e.laid_w == e.wrap_w && e.laid_host == host && e.laid_pt == e.font_pt
+        && e.laid_face == e.face && e.laid_fonts == sh.fontset_rev
+    if !laid(e) || !same {
+        if host == 0 {
+            fallback_layout(mut e)
+            e.laid_fonts = sh.fontset_rev
+        } else {
+            lay_wrap(mut e, sh, same)
+        }
+    }
+
+    let most = if e.view.h > 0.0 { max_scroll(e) } else { 0.0 }
+    e.scroll_y = lay_clamp(e.scroll_y, most)
+    if e.reveal {
+        e.reveal = false
+        let top = caret_line(e).to_f32() * e.line_h
+        if top < e.scroll_y || e.view.h < e.line_h {
+            e.scroll_y = top
+        } else if top + e.line_h > e.scroll_y + e.view.h {
+            e.scroll_y = top + e.line_h - e.view.h
+        }
+        e.scroll_y = lay_clamp(e.scroll_y, most)
+    }
+    ime_sync(mut e, mut sh)
+}
+
+/// Scrolls the text by `dy` points (down is positive), kept inside `0..=max_scroll`. Returns
+/// whether it moved, so a wheel at either end can pass to what lies behind. It never asks to
+/// reveal the caret.
+pub fn scroll_by(mut e: Editor, dy: f32) -> bool {
+    if !std.f32.is_finite(dy) { return false }
+    let next = lay_clamp(e.scroll_y + dy, max_scroll(e))
+    if next == e.scroll_y { return false }
+    e.scroll_y = next
+    true
+}
+
+/// These vectors are built together while the old layout remains readable.
+struct LayRows {
+    lines: Vec<Line>
+    stops: Vec<u64>
+    xs: Vec<f32>
+}
+
+/// Scratch space reused by every host call for a single line.
+struct LayRun {
+    bytes: Vec<u8> = []
+    stops: Vec<u64> = []
+    xs: Vec<f32> = []
+}
+
+fn lay_paras(shown: str, capacity: u64) -> Vec<Para> {
+    let ps = Vec.with_capacity<Para>(capacity)
+    let bytes: [u8] = shown
+    let start: u64 = 0
+    loop {
+        let end = start
+        while end < bytes.len && bytes[end] != '\n' { end += 1 }
+        ps.push(Para { start, end, hash: shown[start..end].hash(), line_at: 0, line_n: 0 })
+        if end == bytes.len { break }
+        start = end + 1
+    }
+    ps
+}
+
+fn lay_same(a: Para, b: Para) -> bool {
+    a.end - a.start == b.end - b.start && a.hash == b.hash
+}
+
+/// Old and new paragraph indices need not agree at the tail: a splice can add or drop newlines.
+fn lay_kept(old: Vec<Para>, fresh: Vec<Para>) -> (u64, u64) {
+    let count = std.num.min<u64>(old.len(), fresh.len())
+    let head: u64 = 0
+    let tail: u64 = 0
+    while head < count && lay_same(old[head], fresh[head]) { head += 1 }
+    while tail < count - head && lay_same(old[old.len() - 1 - tail], fresh[fresh.len() - 1 - tail]) {
+        tail += 1
+    }
+    (head, tail)
+}
+
+/// Only absolute byte and vector offsets move. Grapheme stops are relative to their own line.
+fn lay_copy(e: Editor, old: Para, start: u64, mut rows: LayRows) {
+    for i in old.line_at..old.line_at + old.line_n {
+        let l = e.lines[i]
+        let at = rows.stops.len()
+        for k in l.at..l.at + l.n {
+            rows.stops.push(e.stops[k])
+            rows.xs.push(e.xs[k])
+        }
+        rows.lines.push(Line {
+            start: start + (l.start - old.start)
+            end: start + (l.end - old.start)
+            vis: start + (l.vis - old.start)
+            at
+            ..l
+        })
+    }
+}
+
+fn lay_wrap(mut e: Editor, sh: ui.WindowShell, reuse: bool) needs { ui.WindowHost } {
+    let shown = e.shown.clone()
+    let bytes: [u8] = shown
+    let ps = lay_paras(shown, e.paras.len() + 1)
+    let (head, tail) = if reuse { lay_kept(e.paras, ps) } else { (0u64, 0u64) }
+    let count = ps.len()
+    let rows = LayRows {
+        lines: Vec.with_capacity<Line>(e.lines.len() + 4)
+        stops: Vec.with_capacity<u64>(bytes.len + 8)
+        xs: Vec.with_capacity<f32>(bytes.len + 8)
+    }
+    let run = LayRun {}
+    for i in 0..count {
+        let p = ps[i]
+        let line_at = rows.lines.len()
+        if i < head || i >= count - tail {
+            let old = if i < head { i } else { e.paras.len() - (count - i) }
+            lay_copy(e, e.paras[old], p.start, mut rows)
+        } else {
+            lay_paragraph(e, sh, bytes, p, mut rows, mut run)
+        }
+        ps[i] = Para { line_at, line_n: rows.lines.len() - line_at, ..p }
+    }
+    let LayRows { lines, stops, xs } = move rows
+    e.lines = lines
+    e.stops = stops
+    e.xs = xs
+    e.paras = ps
+    e.measured = count - head - tail
+    e.laid_rev = e.view_rev
+    e.laid_w = e.wrap_w
+    e.laid_host = sh.host_handle()
+    e.laid_pt = e.font_pt
+    e.laid_face = e.face
+    e.laid_fonts = sh.fontset_rev
+}
+
+fn lay_width(e: Editor, sh: ui.WindowShell, bytes: [u8]) -> f32 needs { ui.WindowHost } {
+    if bytes.len == 0 { return 0.0 }
+    sh.measure_bytes(bytes, e.font_pt, e.face, bytes[0..0])
+}
+
+/// Bracket a line with bounded, doubling probes. Never shape the whole remaining paragraph
+/// just to find a short prefix. A cluster wider than the column gets a line to itself.
+fn lay_fit(e: Editor, sh: ui.WindowShell, bytes: [u8], start: u64, end: u64) -> u64 needs { ui.WindowHost } {
+    if start == end || e.wrap_w <= MIN_WRAP_W { return end }
+    let width = e.wrap_w - WRAP_SLACK
+    let lo = start
+    let hi = start + std.num.min<u64>(end - start, 96)
+    loop {
+        if hi < end { hi = ui.snap_utf8_cluster(bytes, lo, end, hi) }
+        if hi == lo { hi = ui.next_utf8_cluster(bytes, lo, end) }
+        if lay_width(e, sh, bytes[start..hi]) > width { break }
+        if hi == end { return end }
+        lo = hi
+        hi = start + std.num.min<u64>(end - start, (hi - start) * 2)
+    }
+    while lo + 1 < hi {
+        let mid = ui.snap_utf8_cluster(bytes, lo, hi, lo + (hi - lo) / 2)
+        // The midpoint can lie inside a long first cluster even with more clusters after it.
+        if mid == lo { mid = ui.next_utf8_cluster(bytes, lo, hi) }
+        if mid == hi { break }
+        if lay_width(e, sh, bytes[start..mid]) <= width { lo = mid } else { hi = mid }
+    }
+    if lo == start { ui.next_utf8_cluster(bytes, start, end) } else { lo }
+}
+
+/// A space carrying a combining mark is a visible cluster, not a byte we can trim.
+fn lay_space(bytes: [u8], at: u64, end: u64) -> bool {
+    std.text.is_ascii_space(bytes[at]) && ui.next_utf8_cluster(bytes, at, end) == at + 1
+}
+
+/// Where a line that fits up to `fit` breaks, as `(end, vis)`: at the last space before a
+/// partial word (inside the word when the line has no space). The spaces a line breaks at
+/// belong to it for selection and hit testing, but only `start..vis` is painted. The hostless
+/// layout breaks by this rule too.
+fn lay_break(bytes: [u8], start: u64, fit: u64, limit: u64) -> (u64, u64) {
+    let cut = fit
+    if fit < limit && !lay_space(bytes, fit, limit) {
+        while cut > start {
+            let prev = ui.prev_utf8_cluster(bytes, start, cut)
+            if prev + 1 == cut && std.text.is_ascii_space(bytes[prev]) { break }
+            cut = prev
+        }
+        if cut == start { cut = fit }
+    }
+    let end = cut
+    while end < limit && lay_space(bytes, end, limit) { end += 1 }
+    let vis = cut
+    while vis > start && std.text.is_ascii_space(bytes[vis - 1]) && ui.prev_utf8_cluster(bytes, start, vis) == vis - 1 {
+        vis -= 1
+    }
+    (end, vis)
+}
+
+fn lay_paragraph(e: Editor, sh: ui.WindowShell, bytes: [u8], p: Para, mut rows: LayRows,
+    mut run: LayRun) needs { ui.WindowHost } {
+    let start = p.start
+    loop {
+        let fit = lay_fit(e, sh, bytes, start, p.end)
+        let (end, vis) = lay_break(bytes, start, fit, p.end)
+        let at = rows.stops.len()
+        let w = lay_width(e, sh, bytes[start..vis])
+        lay_shape(e, sh, bytes[start..end], mut run)
+        rows.stops.append_copy(run.stops)
+        rows.xs.append_copy(run.xs)
+        rows.lines.push(Line { start, end, vis, at, n: run.stops.len(), last: end == p.end, w })
+        if end == p.end { break }
+        start = end
+    }
+}
+
+/// Keep offsets in logical order even when the host's x coordinates run backwards.
+fn lay_shape(e: Editor, sh: ui.WindowShell, bytes: [u8], mut run: LayRun) needs { ui.WindowHost } {
+    run.stops.clear()
+    run.stops.push(0)
+    let pos: u64 = 0
+    while pos < bytes.len {
+        pos = ui.next_utf8_cluster(bytes, pos, bytes.len)
+        run.stops.push(pos)
+    }
+    run.bytes.clear()
+    run.bytes.push_bytes(bytes)
+    let n = run.stops.len()
+    if ui.host_field_offsets(sh.host_handle(), run.bytes, e.font_pt, e.face.to_u64(), run.stops, mut run.xs) == n {
+        return
+    }
+    run.xs.clear()
+    run.xs.push(0.0)
+    for k in 1..n {
+        let w = lay_width(e, sh, bytes[0..run.stops[k]])
+        run.xs.push(if w > 0.0 { w } else { k.to_f32() * fallback_adv(e) })
+    }
+}
+
+/// The host replaces committed UTF-16 units, but its candidate panel follows the displayed
+/// caret, including marked text. Reuse the conversion across scrolling and blink frames.
+pub fn ime_sync(mut e: Editor, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+    if !e.focused {
+        ime_reset(mut e, mut sh)
+        return
+    }
+    if !e.ime.known || e.ime.rev != e.doc.rev || e.ime.sel != e.sel {
+        let bytes: [u8] = e.doc.text
+        let lo = sel_lo(e.sel)
+        let hi = sel_hi(e.sel)
+        let lo16 = ui.edit_utf16(bytes, 0, bytes.len, lo)
+        let hi16 = lo16 + ui.edit_utf16(bytes, lo, hi - lo, hi - lo)
+        let was = e.ime
+        e.ime = ImeSent { known: true, rev: e.doc.rev, sel: e.sel, lo16, hi16, ..was }
+    }
+    let x = lay_clamp(caret_x(e), ui.nonneg_f32(e.view.w - CARET_W))
+    // A caret scrolled out of view keeps the candidate panel at the nearest edge of the column.
+    let top = caret_line(e).to_f32() * e.line_h - scroll_px(e)
+    let y = if e.view.h > 0.0 { lay_clamp(top, ui.nonneg_f32(e.view.h - e.line_h)) } else { top }
+    let rect = ui.Rect.new(e.view.x + x, e.view.y + y, CARET_W, e.line_h)
+    let _ = sh.set_ime_cursor(ui.ImeCursor.at(rect, e.ime.lo16, e.ime.hi16))
+    e.ime.live = true
+}
+
+/// Release the IME only if this editor held it; another field may already be using it. The
+/// host discards its marked text as the cursor goes down, so nothing is left to let go of.
+pub fn ime_reset(mut e: Editor, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+    if e.ime.live {
+        let _ = sh.set_ime_cursor(ui.ImeCursor.inactive())
+        e.ime.live = false
+    }
+    e.ime.discard = false
+}
+
+/// Puts `text` on the pasteboard and keeps a copy, which is all a windowless shell has.
+/// Returns whether it was written: a cut deletes only then. Empty text writes nothing.
+pub fn clip_write(mut e: Editor, sh: ui.WindowShell, text: str) -> bool needs { ui.WindowHost } {
+    if text.len() == 0 { return false }
+    e.clip = text.clone()
+    if sh.host_handle() == 0 { return true }
+    sh.clipboard_write(text)
+}
+
+/// The pasteboard's text, `""` when it holds none: never the kept copy while a host has the
+/// real pasteboard, which another app may have changed.
+pub fn clip_read(e: Editor, sh: ui.WindowShell) -> str needs { ui.WindowHost } {
+    if sh.host_handle() == 0 { return e.clip.clone() }
+    sh.clipboard_read() ?? ""
+}

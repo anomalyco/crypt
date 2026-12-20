@@ -1,0 +1,1425 @@
+/// Crypt desktop model: every shared type of the native client, the `Act` vocabulary and the
+/// constructors. Lead-owned: other files add functions over these types and never add fields,
+/// variants or second definitions. One `Shell` value is the whole app; `Shell.draw` reads it and
+/// `reduce` (reduce.blood) is the only writer besides `deliver`, `notice`, `clock`, `prepare`
+/// and `host_input` (shell.blood), which alone feeds the message's editor its events.
+namespace crypt
+
+/// Nodes the coordinator should open the window with (`ui.slab.Window.open<Act>(NODE_CAP, ..)`).
+pub const NODE_CAP: u64 = 4096
+/// Conversations asked for per list or search page (the service clamps to 1..100).
+pub const PAGE_ROWS: u64 = 50
+/// Nodes of one message's document the reader declares before it offers the rest ("Show more"
+/// adds the same share again). A message's blocks past it wait in `Message.rest`.
+pub const RICH_SHARE: u64 = 2400
+/// Messages of one conversation unfolded at once: opening one more folds the earliest. It is
+/// also how many link slots the reader has (`Act.LinkPick.slot`).
+pub const RICH_OPEN_MAX: u64 = 16
+/// Nodes the unfolded messages' documents may declare together. Unfolding one more, or showing
+/// more of one, folds the earliest others first, and one message alone stops at this much.
+pub const RICH_FRAME_MAX: u64 = 9600
+/// The most nodes the window is ever asked to hold: its reserve grows ahead of the frame and
+/// never past this, and the reader declines a document that would cross it.
+pub const NODE_CEILING: u64 = 32768
+/// Addresses waiting for the host's `pop_url`: a press past this many is refused, never queued.
+pub const URLS_MAX: u64 = 8
+
+/// A conversation's identity on the service: `{"account":"alpha","id":"alpha:g:t:…"}`.
+@derive(Clone)
+pub struct Key {
+    account: str = ""
+    id: str = ""
+}
+
+pub fn Key.same(a: Key, b: Key) -> bool { a.id == b.id && a.account == b.account }
+pub fn Key.none(k: Key) -> bool { k.id.len() == 0 }
+
+/// `Group` and `More` are rows only the grouped Feed has (feed_groups.blood): a sender's
+/// header, and the row that loads older mail. The cursor may rest on them, and they are never
+/// a conversation: every mail command asks for a `Thread`.
+@derive(Copy, Eq)
+pub enum RowKind { Heading, Thread, Group, More }
+
+/// One row of the list as the service answered it. A `Heading` carries only `label`; a `Thread`
+/// is a conversation (`Row::Thread` and `Row::Member` of a View page, a search hit's `row`).
+@derive(Clone)
+pub struct Row {
+    original: str = ""
+    watched: bool = false
+    task: ToDo = ToDo {}
+    kind: RowKind = RowKind.Thread
+    key: Key = Key {}
+    /// A heading's words ("Today", "Best matches").
+    label: str = ""
+    /// Who the row is with (`participants`, else `facts.sender`).
+    who: str = ""
+    /// The newest sender's address (`facts.sender_address`).
+    address: str = ""
+    subject: str = ""
+    preview: str = ""
+    date_ms: i64 = 0
+    /// `date_ms` in the list's form (text.blood `fmt_list_date`), set when the row is read.
+    when: str = ""
+    unread: bool = false
+    starred: bool = false
+    attachment: bool = false
+    draft: bool = false
+    messages: u64 = 0
+    /// The mailboxes its messages are in (`mailboxes`): the inbox, labels, folders, by `Place.id`.
+    boxes: Vec<str> = []
+    /// Pinned to the top of its inbox (`pinned`; the service leaves it out when false).
+    pinned: bool = false
+    /// Who its mail is from, the person aside (`people`): who Block can be about (quiet_mail.blood).
+    senders: Vec<QuietSender> = []
+    /// Who it went to, where the service's row names them instead (`people` that are not
+    /// `sender`): a conversation only the person wrote in, or one listed as Sent
+    /// (correspondent.blood).
+    recipients: Vec<QuietSender> = []
+}
+
+/// A split of the inbox as the View page lists it.
+@derive(Clone)
+pub struct Tab {
+    id: str = ""
+    name: str = ""
+    unread: u64 = 0
+}
+
+/// The list in view: where it is, its paging cursor and its load state. Its rows are `Shell.rows`.
+pub struct MailList {
+    /// The place shown: a unified id ("@inboxes", "@starred", …) or a mailbox id.
+    scope: str = "@inboxes"
+    title: str = "Inbox"
+    /// The tab asked for ("" lets the service choose) and the tabs it answered.
+    tab: str = ""
+    tabs: Vec<Tab> = []
+    /// The saved search whose conversations of this inbox have the list, in the splits' place
+    /// (inbox_tabs.blood); "" for the place's own list.
+    own: str = ""
+    /// The client's navigation counter: an answer for an older epoch is dropped.
+    epoch: u64 = 1
+    /// The next page's cursor; "" at the end of the list.
+    next: str = ""
+    total: u64 = 0
+    unread: u64 = 0
+    /// A first page is asked for and not here yet (since `asked_ms`); `paging` the same for a
+    /// later page. A refresh of the place on screen sets neither: its rows stay as they are.
+    loading: bool = false
+    paging: bool = false
+    asked_ms: u64 = 0
+    /// At least one page of this epoch arrived.
+    loaded: bool = false
+    /// Why the last load failed, in words for the person; "" when it did not.
+    fault: str = ""
+}
+
+@derive(Clone)
+pub struct Account {
+    google: bool = false
+    skipped: u64 = 0
+    trouble: str = ""
+    imap: bool = false
+    owner: str = ""
+    imap_folders: Vec<ImapFolder> = []
+    can_mark: bool = true
+    can_star: bool = true
+    can_archive: bool = true
+    can_trash: bool = true
+    remote_writes: bool = false
+    can_file: bool = true
+    can_make_label: bool = true
+    id: str = ""
+    name: str = ""
+    address: str = ""
+    can_draft: bool = false
+    can_send: bool = false
+    manual_delivery: bool = false
+    senders: Vec<FromAddress> = []
+    aliases: Vec<str> = []
+    /// Its own mailboxes are folders (`info.filing` "folders": IMAP, Microsoft), not labels:
+    /// mail is moved to one, never labeled.
+    folders: bool = false
+    /// The built-in sample's (`info.kind` "synthetic"): its mail never reaches the system
+    /// (beacon.blood).
+    demo: bool = false
+}
+
+/// A place the folders list offers: a unified scope or one account's mailbox.
+@derive(Clone)
+pub struct Place {
+    id: str = ""
+    name: str = ""
+    account: str = ""
+    role: str = ""
+    depth: u64 = 0
+    total: u64 = 0
+    unread: u64 = 0
+    unified: bool = false
+}
+
+pub struct Directory {
+    repaired: u64 = 0
+    network: str = ""
+    download: bool = false
+    keep_copy: bool = false
+    auto_images: bool = false
+    auto_signin: Option<bool> = .None
+    loaded: bool = false
+    accounts: Vec<Account> = []
+    /// Unified places first, then every account's visible mailboxes in the service's order.
+    places: Vec<Place> = []
+    inbox_total: u64 = 0
+    inbox_unread: u64 = 0
+    fault: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum TextState { Here, NotFetched, Fetching, NoText, Failed }
+
+/// A file a message carries (`header.attachments[]`): metadata only, nothing is opened or run.
+@derive(Clone)
+pub struct FileMeta {
+    id: str = ""
+    name: str = ""
+    mime: str = ""
+    size: u64 = 0
+    cached: bool = false
+}
+
+/// A row of the draft's attachments the composer's next frame sees to (compose.blood
+/// `files_follow`): it is brought into sight and its moving key given the keys. `moved` is a
+/// file an answered order just put there from row `left`: it takes the keys only when they were
+/// on the row it left and the keyboard put them there.
+@derive(Copy)
+pub struct FileSpot {
+    row: u64
+    left: u64
+    moved: bool
+}
+
+pub struct Message {
+    sources: PhotoSources = PhotoSources {}
+    image_bytes: u64 = 0
+    image_version: u64 = 0
+    images: PhotoChoice = PhotoChoice.Ask
+    images_allowed: bool = false
+    images_guarded: bool = true
+    list_offer: ListOffer = ListOffer {}
+    original: bool = false
+    id: str = ""
+    from_name: str = ""
+    from_address: str = ""
+    /// To and Cc as display lines ("Ana, me").
+    to: str = ""
+    cc: str = ""
+    /// Who it went to, To then Cc, each address once as the service keys it (correspondent.blood).
+    recipients: Vec<QuietSender> = []
+    date_ms: i64 = 0
+    when: str = ""
+    preview: str = ""
+    /// The message's plain text as the service gave it, line breaks kept.
+    text: str = ""
+    /// The sender's HTML when the service sent it: read through `doc`, never shown raw.
+    html: str = ""
+    /// What is read (rich.blood `rich_render`): `html` as native content, else `text` set the
+    /// same way (its quotations, its addresses as links). Rendered once, when the message is
+    /// first unfolded with its text here (`doc_ready`), and kept across re-reads of the
+    /// conversation; `doc.blocks` holds only what is shown.
+    doc: paper.Document = paper.Document.new()
+    /// `doc` is this text's document. A folded message's waits until it is unfolded.
+    doc_ready: bool = false
+    /// `doc` came from the sender's HTML (false: from the plain text, or nothing yet).
+    rich: bool = false
+    /// The blocks of `doc` past the node budget, in reading order ("Show more" brings the next
+    /// share back, rich.blood `rich_more`), and the nodes the shown ones declare.
+    rest: Vec<paper.Block> = []
+    nodes: u64 = 0
+    /// Counts changes to what `doc` shows, so the frame's memo of this message is taken again.
+    doc_rev: u64 = 0
+    state: TextState = TextState.NotFetched
+    /// Times its text was asked for (Hydrate): once by itself, again only when the person asks.
+    fetch_tries: u8 = 0
+    unread: bool = false
+    starred: bool = false
+    from_me: bool = false
+    /// Unfolded in the reader.
+    open: bool = false
+    files: Vec<FileMeta> = []
+    /// The whole message's size in bytes as the service estimates it (`header.size_estimate`);
+    /// 0 when it gave none. Its original is asked for its pictures only while this is small.
+    size: u64 = 0
+    /// Why it looks like someone it isn't, as the service found (impostor.blood); none for
+    /// nearly all mail.
+    impostor: Option<Impostor> = .None
+    /// The one fact the message carries, read on this computer from its own document and
+    /// HTML (glance.blood): a parcel, a flight, a booking, or what a receipt or an invoice
+    /// comes to. Of kind `Nothing` for nearly all mail.
+    glance: Glance = Glance {}
+    /// The quoted history a reply ends in, put away under one quiet key (quote.blood): where
+    /// it starts in `doc`, whether the person has it shown, and its blocks while it is put
+    /// away. A message that ends in none keeps this as it is made.
+    quote: QuoteFold = QuoteFold {}
+    /// Render this message's plain text instead of its HTML (reader_keys.blood).
+    plain_mode: bool = false
+    /// Retained header details for the read-only details card (reader_headers.blood).
+    headers: MsgHeaders = MsgHeaders {}
+}
+
+pub struct Reader {
+    restored: bool = false
+    /// Find in this conversation (reader_find.blood). It goes when the conversation does.
+    find: ReaderFind = ReaderFind {}
+    /// The words selected in one of its messages (reader_selection.blood). They go with it too.
+    sel: ReaderSel = ReaderSel {}
+    open: bool = false
+    key: Key = Key {}
+    title: str = ""
+    loading: bool = false
+    fault: str = ""
+    total: u64 = 0
+    messages: Vec<Message> = []
+    /// Counts opens, so an answer for a conversation since left is dropped.
+    epoch: u64 = 0
+    /// A conversation longer than the first page the service gives (reader_history.blood): it
+    /// is read from its end, the newest messages, and the ones before them come a page at a
+    /// time when they are asked for. False for every conversation one page holds.
+    tail: bool = false
+    /// The cursor of the page before the first message here, "" when nothing is before it;
+    /// and the cursor of the page of them on its way, "" when none is.
+    earlier: str = ""
+    asked: str = ""
+    /// Messages put above the ones shown since the last frame: `prepare` keeps what is read
+    /// where it stood (reader_history_view.blood `rh_settle`).
+    shift: u64 = 0
+    /// Pages the find in this conversation brought by itself, `FIND_STEPS` at most.
+    brought: u8 = 0
+    /// The first page of this opening held unread mail: said once, when the end is here.
+    had_unread: bool = false
+    /// The reader's hold on the look at one of this conversation's files, while it is up
+    /// (reader_preview.blood). It goes when the conversation does.
+    preview: ReaderPreview = ReaderPreview {}
+    /// Keyboard message cursor (-1 until the user presses n/p/Shift-N/Shift-L).
+    msg_cursor: i64 = -1
+    /// First unread message index seen when opening (before auto-mark-read); -1 if none.
+    first_new: i64 = -1
+    /// Scroll `msg_cursor` into view on the next `prepare`.
+    msg_reveal: bool = false
+    /// Read-only message details/headers card state (reader_headers.blood).
+    headers_open: bool = false
+    headers_index: u64 = 0
+    /// Cached sign-in code / link extraction for the active message (code_strip.blood).
+    code: CodeCache = CodeCache {}
+}
+
+/// One recipient as the person typed it into To, Cc or Bcc (text.blood `parse_recipients`).
+@derive(Clone)
+pub struct Recipient {
+    /// The display name, unquoted and unescaped; "" when only an address was typed.
+    name: str = ""
+    /// The address itself (`mira@north-quay.example`); "" when the entry has none.
+    address: str = ""
+    /// The entry as typed, trimmed: what a notice quotes when it is not an address.
+    raw: str = ""
+    /// `address` is one mail can go to.
+    ok: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Mode { New, Reply, ReplyAll, Forward }
+
+pub struct Draft {
+    people: Completion = Completion {}
+    pending_original: Option<Original> = .None
+    open: bool = false
+    /// The service's draft id and the revision the next save must name; "" before BeginDraft answers.
+    id: str = ""
+    account: str = ""
+    from: str = ""
+    chose_from: bool = false
+    signature: str = ""
+    receipt: bool = false
+    mode: Mode = Mode.New
+    revision: i64 = 0
+    /// The message replied to or forwarded ("" for a new message) and the quoted text kept with it.
+    parent: str = ""
+    quote: str = ""
+    /// The conversation the service keeps the draft in (its `thread`); "" for a new message,
+    /// and until the service's draft is here.
+    thread: str = ""
+    files: Vec<FileMeta> = []
+    filing: bool = false
+    pending_files: Vec<str> = []
+    /// The attachment row to bring into sight, and perhaps give the keys, in the next frame.
+    file_spot: Option<FileSpot> = .None
+    to: ui.TextField = ui.TextField {}
+    cc: ui.TextField = ui.TextField {}
+    bcc: ui.TextField = ui.TextField {}
+    /// The Bcc row shows: asked for (the Cc row's key, Option-Command-B) or the draft has some.
+    bcc_open: bool = false
+    subject: ui.TextField = ui.TextField {}
+    /// The message: a native multiline editor (libs/scribe). Its committed text is the text of
+    /// record (`scribe.text`); only shell.blood feeds it events, and `scribe.set_text` replaces
+    /// it when a draft's fields are adopted.
+    body: scribe.Editor = scribe.new("")
+    /// Fields changed since the last save that was answered; `edited_ms` is when (clock ms).
+    dirty: bool = false
+    edited_ms: u64 = 0
+    /// BeginDraft or GetDraft is on its way: the draft has no id, or no revision, to save by yet.
+    busy: bool = false
+    /// A saved draft is being opened: its own words are about to take the fields, so nothing
+    /// typed meanwhile could be kept (`locked`).
+    opening: bool = false
+    saving: bool = false
+    other_version: str = ""
+    uploading: bool = false
+    conflict: bool = false
+    sending: bool = false
+    /// Send was asked while a save was needed: send as soon as that save answers.
+    send_after_save: bool = false
+    /// Send and mark done was asked of the send on its way (reply_done.blood): only
+    /// `Act.DraftSendDone` sets it. A plain Send, a Send its own check stops, a refused save or
+    /// send, Escape and the service's `Submission` clear it.
+    done_after_send: bool = false
+    /// Close was asked while a save was needed: put the composer away once it answers.
+    close_after_save: bool = false
+    /// Discarded while its last save was still on its way: it is deleted as soon as that
+    /// answers, with the revision the save left it at.
+    discarded: bool = false
+    /// Saves the service refused in a row. The quiet-moment save gives up after three, until
+    /// something is typed again: a draft that can't be saved is never asked for in a loop.
+    refused: u8 = 0
+    /// Begun in this composer (not reopened), and whether anything was typed into it since: a
+    /// fresh draft nobody touched is deleted quietly when it is put away.
+    fresh: bool = false
+    touched: bool = false
+    /// "Saved", "Saving…", "Not saved" as the composer's foot says it.
+    status: str = ""
+    fault: str = ""
+    /// The draft last put away, for Reopen.
+    last_id: str = ""
+    /// The missing attachment reminder: the send its question holds, and the words the person
+    /// chose to send with no file (unattached.blood).
+    unattached: Unattached = Unattached {}
+    /// Optional follow-up reminder time (UTC ms) selected while composing (0 = none).
+    follow_ms: i64 = 0
+}
+
+/// A message asked for while the composer's one draft could not make room yet (its last
+/// words were still being saved): it begins as soon as that answer is here. Also how a mail
+/// link’s fields reach a new message.
+@derive(Clone)
+pub struct ComposeAsk {
+    mode: Mode = Mode.New
+    account: str = ""
+    /// The message replied to or forwarded; "" for a new one.
+    parent: str = ""
+    /// A link’s fields stay together while a previous draft finishes saving.
+    mail: Option<letter.Mailto> = Option.None
+}
+
+/// A draft in the Drafts list (`DraftRows`): this app's own (`local`), or the provider's,
+/// whose `id` is its message on the account.
+@derive(Clone)
+pub struct DraftRow {
+    on_server: bool = false
+    id: str = ""
+    account: str = ""
+    subject: str = ""
+    to: str = ""
+    preview: str = ""
+    when: str = ""
+    local: bool = true
+    revision: i64 = 0
+    /// The conversation it belongs to; "" when it has none yet.
+    conversation: str = ""
+}
+
+pub struct Search {
+    /// The search place is up: the band shows its field and the list its results.
+    open: bool = false
+    query: ui.TextField = ui.TextField {}
+    /// The words the results on screen answer ("" before the first search).
+    asked: str = ""
+    total: u64 = 0
+    more: bool = false
+    selection_revision: Option<u64> = .None
+    server_rows: Vec<Row> = []
+    server_label: str = ""
+    combined: bool = false
+    partial: bool = false
+    /// The words whose suggestion Escape put away (natural_view.blood). It stays away until
+    /// the words in the field are other words; "" when none was put away.
+    hushed: str = ""
+    /// The results are one person's mail, every row checked against their account and address
+    /// (correspondent.blood). It goes when search goes, or is asked by anything but itself.
+    lens: CorLens = CorLens {}
+    /// Search's tips were asked for from the field itself: put away, they give the keys back
+    /// to it (search_tips.blood).
+    tips_field: bool = false
+}
+
+/// `Labels` and `Moves`: the menu as the labels of the acted-on conversations' account, to put
+/// one on them (or take it off) and to move them to one (triage_acts.blood). `Screening`: the
+/// menu as the screener's senders, Cleanup's, one sender or the switch (screening.blood).
+/// `Rules`: the menu as the rules for new mail (rulebook_menu.blood).
+/// `LaterWhen`, `LaterList` and `LaterActions`: the menu as the times a reminder can be set
+/// for, the reminders waiting, and one of them's actions (later.blood).
+/// `Quiet`: conversations and senders with notifications or incoming mail turned off.
+/// `LabelPick`, `LabelName` and `LabelSure`: choose, rename or remove a label.
+/// `CheckFrom`, `CheckTo`, `CheckSure`: the menu as a delivery test's three steps: the account
+/// that sends it, the account that receives it, and the question before it is queued
+/// (check_delivery.blood).
+/// `Unattached`: the menu as the question before a message that speaks of a file goes with
+/// none (unattached.blood).
+/// `Space`: the menu as a space's editor: its name in the field, the inboxes it groups as
+/// rows, and the question before it is removed (spaces.blood).
+/// `Ask` and `Brief`: the menu as a question asked of the mail kept here and as the brief
+/// of it, both read from this process's own store alone (local_answers.blood).
+/// `Shortcuts` and `ShortcutKey`: the menu as the list of keyboard shortcuts, and as the
+/// recorder of one command's next key (keymap_menu.blood).
+/// `Suggest`: the menu as the suggestions about senders for the place on screen, one of
+/// them's own page, and the question before a change (suggest.blood).
+/// `Follow`: the menu as the times a follow-up ("remind me if no reply") can be set for, the
+/// follow-ups waiting and back, the watched conversations, and one listed conversation's own
+/// actions (follow.blood `FollowPage`).
+/// `LinksCopy` and `LinksOpen`: the menu as the links the reader shows of the conversation
+/// being read, to copy one's address or to open one by hand (link_pick.blood).
+/// `SignInApps`, `SignInApp`, `SignInAppName` and `SignInAppSure`: the menu as this
+/// window's sign-in apps, one of them's page, the field its new name is typed in, and the
+/// question before it is taken off the list (signin_apps.blood).
+/// `GoToDate`: the menu as the field a date is typed into, and the one row that brings the
+/// list on screen to it (date_jump.blood).
+/// `SearchTips`: the menu as the list of what search's field reads, an example a row
+/// (search_tips.blood).
+@derive(Copy, Eq)
+pub enum PaletteMode { Commands, PhotoSenders, MailboxChanges, ReadFolder, ImapFolders, ImapSender, NameAccount, FromDraft, FromDefault, SenderAliases, TaskList, TaskTitle, TaskDate, TaskActions, Drafts, Labels, Moves, LabelPick, LabelName, LabelSure, Outbox, OutboxItem, OutboxWhen, OutboxSure, OutboxRelease, CheckFrom, CheckTo, CheckSure, Messages, Saved, SavedName, Screening, Rules, Quiet, LaterWhen, LaterList, LaterActions, Agenda, Snippet, Unattached, Space, Ask, Brief, Shortcuts, ShortcutKey, Tabs, Suggest, Follow, LinksCopy, LinksOpen, SignInApps, SignInApp, SignInAppName, SignInAppSure, GoToDate, SearchTips, FollowDraft, ExtraConfirm, ExtraLabels }
+
+/// One row of the command menu: its words, its keys as keycaps ("E", "⇧ U", "⌘ K") and what it does.
+@derive(Clone)
+pub struct PaletteItem {
+    title: str = ""
+    detail: str = ""
+    keys: str = ""
+    act: Act = Act.Noop
+}
+
+pub struct Palette {
+    changes: ChangeRequest = ChangeRequest {}
+    open: bool = false
+    mode: PaletteMode = PaletteMode.Commands
+    naming: str = ""
+    filing: str = ""
+    query: ui.TextField = ui.TextField {}
+    /// What matches `query`, best first (palette.blood `palette_refresh`).
+    items: Vec<PaletteItem> = []
+    cursor: u64 = 0
+    /// The first row on screen: the menu shows a window of its rows that follows the cursor.
+    first: u64 = 0
+    draft_account: str = ""
+    drafts: Vec<DraftRow> = []
+    draft_focus: u64 = 0
+    loading: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Mood { Quiet, Warn, Bad }
+
+/// What a notice's one button does. `RuleUndo` takes back the run a rule just made
+/// (rulebook_acts.blood).
+/// `UndoLabel` returns the exact rename or deletion named by the notice.
+@derive(Copy, Eq)
+pub enum NoticeDo { Nothing, Undo, UndoDiscard, UndoSend, Retry, Reopen, Outbox, SetupSending, SetupAgain, DismissRepair, RuleUndo, UndoLabel }
+
+/// The one notice: a short sentence, at most one button, gone after `life_ms`.
+pub struct Notice {
+    on: bool = false
+    text: str = ""
+    mood: Mood = Mood.Quiet
+    button: str = ""
+    does: NoticeDo = NoticeDo.Nothing
+    account: str = ""
+    born_ms: u64 = 0
+    life_ms: u64 = 4000
+}
+
+@derive(Copy, Eq)
+pub enum Verb {
+    Archive
+    Trash
+    Read { on: bool }
+    Star { on: bool }
+}
+
+/// Rows taken out of the list by an action, with where they were, so undo puts them back.
+pub struct Removed {
+    at: u64 = 0
+    rows: Vec<Row> = []
+}
+
+/// One action Z can take back, newest last in `Shell.undo`.
+pub struct UndoItem {
+    /// The client's own number for it; `op` is the service's operation id, 0 until answered.
+    ticket: u64 = 0
+    op: i64 = 0
+    /// The reply queued with this Done (Send and mark done, reply_done.blood): its submission's
+    /// operation id. Z takes it back too while it is still held. 0 for every other action.
+    sent: i64 = 0
+    key: Key = Key {}
+    verb: Verb = Verb.Archive
+    removed: Removed = Removed {}
+    /// Undo was pressed before the service answered with `op`: undo as soon as it does.
+    wanted: bool = false
+    /// A bulk action's own record (triage.blood). When set, `key`, `verb` and `removed` above
+    /// are unused: `red_restore` puts back what `batch` holds.
+    batch: Option<Batch> = Option.None
+}
+
+/// What a queued request is, and what its answer means. The command's JSON is written when the
+/// request is popped, so it always names the newest revision.
+@derive(Clone)
+pub enum ReqKind {
+    Photo { ask: PhotoAsk }
+    FolderRead { account: str, folder: str, scope: str }
+    MailboxChanges { ask: ChangeRequest }
+    Foreground { on: bool }
+    Network { path: str }
+    ArchiveCodes { on: bool }
+    DismissRepair
+    Download { on: bool }
+    CheckMail
+    InboxCheck { account: str, retry: bool }
+    FromDefault { account: str, address: str }
+    AliasAdd { account: str, pattern: str }
+    AliasRemove { account: str, pattern: str }
+    ImapRole { account: str, role: str, mailbox: str }
+    ImapName { account: str, name: str, address: str }
+    RenameAccount { account: str, name: str }
+    People { draft: str, edit: u64, query: str }
+    TaskPage { generation: u64, account: str, after: i64 }
+    PlanApply { edit: PlanEdit }
+    /// A message's invitations, the person's answer to one, the agenda (meeting.blood).
+    Meet { ask: MeetReq }
+    Directory
+    /// The list's first page, or (`more`) the page after `MailList.next`. `keep`: a refresh of
+    /// the place on screen, whose answer replaces the rows and keeps the cursor on its conversation.
+    View { more: bool, keep: bool }
+    Search { more: bool }
+    ServerQuery { account: str, text: str }
+    Reader { key: Key }
+    /// FindInConversation for the conversation being read (reader_find_wire.blood). The words
+    /// are read when it is sent, so one waiting request always asks for what is typed by then.
+    FindHere { key: Key }
+    Hydrate { key: Key, message: str }
+    /// The stored original of `message`, for the pictures its text names (pictures.blood).
+    Pictures { key: Key, message: str }
+    Mail { key: Key, verb: Verb, ticket: u64 }
+    UndoMail { op: i64 }
+    /// Send and mark done's own Done (reply_done.blood): SubmitMail's Archive of the reply's
+    /// conversation `key`, out of its account's inbox whatever list is on screen. `ticket` is
+    /// its `UndoItem`'s, `sent` the submission it was queued with.
+    ReplyDone { key: Key, ticket: u64, sent: i64 }
+    /// One action on picked conversations: SubmitMailKeys, or Pin for `Deed.Pin`. `scope` is the
+    /// list they were picked in (triage.blood `triage_scope`, taken when the action was made);
+    /// `ticket` is its `UndoItem`'s. triage_wire.blood writes and reads it.
+    PickSearch { ticket: u64, text: str, after: str, revision: u64 }
+    Bulk { deed: Deed, scope: str, keys: Vec<Key>, ticket: u64, snapshot: Option<u64> }
+    /// CreateLabel in `account`. Its answer puts the label on `keys`, shown in `scope`
+    /// (`move_to`: moves them to it).
+    MakeLabel { account: str, name: str, scope: str, keys: Vec<Key>, move_to: bool, snapshot: Option<u64> = .None }
+    UndoPin { op: i64 }
+    /// UndoLabel: takes back the making of the label `name`.
+    UndoLabel { op: i64, name: str }
+    BeginDraft { account: str, mode: Mode, parent: str }
+    GetDraft { id: str }
+    KeepDraft { id: str, revision: i64, other: str }
+    UploadDraft { account: str, id: str, revision: i64 }
+    SaveDraft
+    SendDraft
+    UndoSend { op: i64 }
+    LeaveList { key: Key, message: str }
+    CancelLeave { op: i64 }
+    /// `quiet`: an untouched draft put away; nothing is said about it either way.
+    DiscardDraft { id: str, revision: i64, quiet: bool }
+    UndoDiscard { id: str, revision: i64 }
+    DraftRows { account: str }
+    /// The outbox and Send later (outgoing.blood): one ask, written by `out_command`.
+    Out { ask: OutAsk }
+    /// DiscoverAccount for the address being added (setup.blood). Only the address travels.
+    Discover { address: str, account: str, smtp: bool }
+    /// A provider's draft (a `DraftRow` that is not `local`) continued as this app's own: the
+    /// answer is the draft to write in. The rest is its row's: the conversation it reads in
+    /// when it can't be continued, that conversation's title, and whether the row showed words.
+    ContinueDraft { account: str, entry: str, conversation: str, subject: str, had_text: bool }
+    /// A message search, a hit's lookup, the reader's window moved toward a hit, or the saved
+    /// searches' counts (find.blood writes the command and reads the answer).
+    Find { ask: FindAsk }
+    /// A request of the screening menu: screening.blood writes it and reads its answer.
+    Screening { ask: ScreenAsk }
+    /// A request of the suggestions menu: suggest.blood writes it and reads its answer.
+    Suggest { ask: SuggestAsk }
+    /// A request about the rules for new mail. rulebook_acts.blood writes and reads it.
+    Rule { ask: RuleAsk }
+    /// Reminders (later.blood, later_wire.blood). Snooze: `key` leaves the inbox until
+    /// `until_ms`; `ticket` is its `UndoItem`'s. It is asked once: a lost answer is never asked again.
+    LaterSnooze { key: Key, until_ms: i64, ticket: u64 }
+    /// Unsnooze: back to the inbox now.
+    LaterWake { key: Key }
+    /// Snoozes, then Summaries for their rows: the reads behind "Show reminders". An answer
+    /// for an older `generation`, or for a menu since closed, is dropped.
+    LaterPage { generation: u64 }
+    LaterNames { generation: u64 }
+    /// A page of the listing Files has on screen (shelf.blood). `round` is `Shelf.round` as it
+    /// was asked: an asking of an earlier round is retired. `more`: the page after `Shelf.next`.
+    Files { round: u64, more: bool }
+    /// The bytes of the file Files is looking at (shelf_look.blood): the service's `Attachment`,
+    /// named by account, conversation, message and part. `ask` is `ShelfLook.ask` as it was
+    /// asked: an asking of another looking, or of a file no longer the one on screen, is retired.
+    Look { key: Key, message: str, part: str, ask: u64 }
+    /// Mute, Block, or the lists of both: quiet_mail.blood writes it and reads its answer.
+    Quiet { ask: QuietAsk }
+    /// A label renamed, deleted, counted or brought back (label_editor.blood): one ask, written
+    /// by `label_editor_command`.
+    LabelEdit { ask: LabelAsk }
+    /// The badge's count and the banners' feed (beacon.blood): one reading, written by
+    /// `beacon_command`.
+    Beacon { ask: BeaconAsk }
+    /// A request about a delivery test: check_delivery.blood writes it and reads its answer.
+    Check { ask: CheckAsk }
+    /// LocateMail for a Crypt link the person asked to open (mail_jump.blood writes it and
+    /// reads its answer): nothing is read before the service names exactly that conversation.
+    Jump { ask: JumpAsk }
+    /// The list on screen read from a date the person asked to go to (date_jump.blood writes
+    /// it and reads its answer): the list's own View, after `"date:<ms>"`.
+    DateJump { ask: DateAsk }
+    /// A question or a brief for this process's own store (local_answers.blood). It is sent
+    /// as typed work and never written to a service's link (bridge.blood `Work.LocalAnswer`).
+    Know { ask: KnowAsk }
+    /// A follow-up ("remind me if no reply") set or let go, the follow-ups, the watched
+    /// conversations, or their rows' summaries (follow.blood): one ask, written by
+    /// `follow_command` (follow_wire.blood).
+    Follow { ask: FollowAsk }
+    /// A reading of this window's sign-in apps, or one of them renamed or taken off the list
+    /// (signin_apps.blood). Typed work for this process's own worker: it has no command to
+    /// write and is never sent to a service's link (bridge.blood `Work.SignInApps`).
+    SignInApps { ask: SignInAppsAsk }
+    Extra { ask: ExtraAsk }
+}
+
+@derive(Clone)
+pub struct Req {
+    /// A confirmed, local-only release. Never serialized onto the service link.
+    release: Option<post.DeliveryPick> = .None
+    kind: ReqKind = ReqKind.Directory
+    /// `MailList.epoch` (View, Search) or `Reader.epoch` (Reader, Hydrate, Pictures) when it was queued.
+    epoch: u64 = 0
+    /// Times it was asked again after `Stale` or `Full`.
+    tries: u8 = 0
+}
+
+/// The request side: a FIFO and the one request in flight. wire.blood owns the behaviour.
+pub struct Net {
+    queue: Vec<Req> = []
+    flying: Option<Req> = Option.None
+    /// The store version the last Directory, View or notice named: SubmitMail's `revision`.
+    revision: u64 = 0
+    sent: u64 = 0
+    answered: u64 = 0
+    /// The held message's operation id while its Undo can still be asked; 0 otherwise. Its
+    /// ticket orders it among the mail actions Z takes back, newest first. `held_draft` is the
+    /// draft it was made from: while it is held that draft can't be opened or changed, and it
+    /// is the one to reopen when the service says the message didn't go.
+    held_send: i64 = 0
+    held_ticket: u64 = 0
+    leaving: i64 = 0
+    held_draft: str = ""
+    /// Conversations whose change we asked for and whose `Changed` notice is still to come: that
+    /// notice is our own echo, already shown, and asks for no reload of the list.
+    echoes: Vec<Key> = []
+    /// The service said `stopped`, or the last answer was `Closed` or `Offline`.
+    down: bool = false
+}
+
+/// The virtual list: row heights and the scroll anchor (`index`), the cursor, the viewport.
+/// feed.blood owns the behaviour; rows are never realized outside `feed_at`'s window.
+pub struct Feed {
+    index: ui.slab.VList = ui.slab.VList.from(1, 0, [], [], 0.0, 0.0)
+    /// Rows the index covers: equal to `Shell.rows.len()` whenever the feed is in step.
+    count: u64 = 0
+    /// J or K reveals the cursor. A stationary inbox has no highlighted row.
+    focused: bool = false
+    pointed: bool = false
+    /// The row under the cursor: a `Thread` while the list has one, or one of the grouped
+    /// Feed's own rows (feed_groups.blood).
+    cursor: u64 = 0
+    /// The cursor's conversation, so a refreshed list keeps the cursor on it.
+    cursor_key: Key = Key {}
+    view_h: f32 = 0.0
+    row_h: f32 = 36.0
+    /// The next read of the list brings the cursor's row into sight: a pin, or its undo, moved it.
+    reveal_next: bool = false
+}
+
+pub struct Prefs {
+    session: WindowPlace = WindowPlace {}
+    /// Named groups of inboxes, in the order they were made (spaces.blood). They are this
+    /// profile's own: kept in its settings, never sent to a provider or another device.
+    spaces: Vec<Space> = []
+    /// The labels pinned to the inboxes' tabs, by mailbox id, in the order they were pinned
+    /// (inbox_tabs.blood). This profile's own, like the spaces.
+    pins: Vec<str> = []
+    /// Saved replies, in the person's order (snippets.blood).
+    snippets: Vec<Snippet> = []
+    signatures: Vec<Signature> = []
+    dark: bool = true
+    appearance: AppearanceMode = AppearanceMode.System
+    /// The built-in theme and the accent (appearance.blood): OpenCode with its own blue, as
+    /// the app has always drawn.
+    theme: Theme = Theme.OpenCode
+    accent: Accent = Accent.Blue
+    /// 0 compact (32), 1 default (36), 2 roomy (42).
+    density: u8 = 1
+    /// The size of everything in the window, as a share of the size the app comes at
+    /// (text_size.blood).
+    text_size: TextSize = TextSize.Default
+    /// Active desktop layout skin (ui_skins.blood): Zen (Crypt default), Classic, or Mail (Wide).
+    layout: UiKind = UiKind.Zen
+    /// Split view: the list beside the conversation (from 960 pt of window).
+    split: bool = false
+    split_width: u64 = SPLIT_LIST_W
+    /// The Feed tab folds each sender's conversations under one row (feed_groups.blood). Off
+    /// until the person turns it on; only this choice is kept, never who was unfolded.
+    group_feed: bool = false
+    /// The sidebar at the window's start (from 880 pt of window), the labels opened in it, by
+    /// id, and whether it shows every label (leftnav.blood).
+    sidebar: bool = false
+    sidebar_open: Vec<str> = []
+    sidebar_all: bool = false
+    /// New mail outside the window (beacon.blood): banners are off until the person turns them
+    /// on, then for `alert_for`; what the Dock badge counts.
+    alerts: bool = false
+    alert_for: BeaconFor = BeaconFor.People
+    badge: BeaconBadge = BeaconBadge.Important
+    menu_bar: bool = false
+    /// The keyboard preset and the person's own keys over it (keymap_model.blood).
+    keymap: Keymap = Keymap {}
+    /// Native desktop and opt-in parity preferences (native_settings.blood).
+    keep_running: bool = false
+    auto_sync: bool = true
+    contact_pictures: bool = false
+    gravatar: bool = false
+    update_channel: str = "stable"
+    /// Archive a sign-in code conversation once its code is copied (code_strip.blood).
+    code_done_on_copy: bool = false
+}
+
+@derive(Copy)
+pub struct Clock {
+    now_ms: u64 = 0
+    /// Seconds east of UTC, from the service's `clock.offset_s`; `hour12` its 12-hour setting.
+    offset_s: i64 = 0
+    hour12: bool = false
+    /// The local minute `when` strings were last written for; they are written again when it turns.
+    minute: u64 = 0
+}
+
+/// The whole app. Implements `ui.slab.App<Act>` (shell.blood).
+pub struct Shell {
+    returning: Returning = Returning {}
+    sys: SystemDesk = SystemDesk {}
+    /// The snippet being written and the message's snippet offer (snippets.blood).
+    snip: SnipDesk = SnipDesk {}
+    signature: SignaturePanel = SignaturePanel {}
+    /// Adding an account: its form, and a sign-in waiting for the mail worker (setup.blood).
+    setup: Setup = Setup {}
+    /// The first run's welcome: the address typed on a mailbox with no account (welcome.blood).
+    welcome: Welcome = Welcome {}
+    plan: Planner = Planner {}
+    /// The message search and the saved searches (find.blood).
+    find: Finder = Finder {}
+    screening: Screening = Screening {}
+    /// Suggestions about senders, read when their menu is opened (suggest.blood).
+    suggest: Suggesting = Suggesting {}
+    /// Reminders: what the Remind me menu was opened on, and the reminders waiting (later.blood).
+    later: Later = Later {}
+    /// The invitations of the conversation being read, a held answer, the agenda (meeting.blood).
+    meet: Meetings = Meetings {}
+    /// What is muted and blocked, and the menu's pages on them (quiet_mail.blood).
+    quiet: QuietMail = QuietMail {}
+    /// Follow-ups and the watched conversations: the menu's pages on them (follow.blood).
+    follow: FollowDesk = FollowDesk {}
+    vw: f32 = 1280.0
+    vh: f32 = 800.0
+    prefs: Prefs = Prefs {}
+    clock: Clock = Clock {}
+    net: Net = Net {}
+    dir: Directory = Directory {}
+    list: MailList = MailList {}
+    rows: Vec<Row> = []
+    feed: Feed = Feed {}
+    /// The Feed grouped by sender: the service's rows while `rows` shows them folded
+    /// (feed_groups.blood).
+    fgroups: FeedGroups = FeedGroups {}
+    reader: Reader = Reader {}
+    search: Search = Search {}
+    draft: Draft = Draft {}
+    discard: DiscardHold = DiscardHold {}
+    file: FileStep = .Idle
+    palette: Palette = Palette {}
+    notice: Notice = Notice {}
+    /// Scheduled mail and the outbox (outgoing.blood).
+    out: Outgoing = Outgoing {}
+    /// Files, the attachment browser, while it is open (shelf.blood).
+    shelf: Shelf = Shelf {}
+    /// The look at one of Files' files, while it is up (shelf_look.blood).
+    shelf_look: ShelfLook = ShelfLook {}
+    /// The label being renamed or deleted, and the label changes Z takes back (label_editor.blood).
+    label_desk: LabelDesk = LabelDesk {}
+    /// The Dock badge and new mail's banners (beacon.blood).
+    beacon: Beacon = Beacon {}
+    /// Native macOS parity state, agent policy, updates, and sender faces (native_settings.blood).
+    native: NativeState = NativeState {}
+    /// Delivery tests between the person's own accounts (check_delivery.blood).
+    check: DeliveryCheck = DeliveryCheck {}
+    /// The space being made, changed or removed in the command menu (spaces.blood).
+    space_desk: SpaceDesk = SpaceDesk {}
+    /// The sidebar's own state that is not a setting (leftnav.blood).
+    nav: LeftNav = LeftNav {}
+    /// The inbox's tabs beyond its own splits: the saved searches and the pinned labels
+    /// (inbox_tabs.blood).
+    tab_desk: TabDesk = TabDesk {}
+    /// Crypt links: the lookup one the person asked to open is waiting on (mail_jump.blood).
+    jump: MailJump = MailJump {}
+    /// "Go to date…": the date being gone to, and the one the list was brought to (date_jump.blood).
+    dates: DateJump = DateJump {}
+    /// A question asked of the mail kept here, its answer, and the brief (local_answers.blood).
+    answers: LocalAnswers = LocalAnswers {}
+    /// This window's sign-in apps as its worker last listed them, and the one chosen (signin_apps.blood).
+    signin_apps: SignInAppsDesk = SignInAppsDesk {}
+    /// The shortcut being recorded and why a key was refused (keymap_model.blood).
+    keydesk: KeyDesk = KeyDesk {}
+    /// The shortcut tips: the lesson in the list's floating bar while "Learn shortcuts" has
+    /// them on (coach.blood). Never kept: a launch starts without them.
+    coach: Coach = Coach {}
+    /// The conversation highlighted when a menu was opened, the one its rows about a person
+    /// stand for; and where the list goes back to after one person's mail (correspondent.blood).
+    cor: CorSeen = CorSeen {}
+    undo: Vec<UndoItem> = []
+    next_ticket: u64 = 1
+    /// The conversations picked with X in the list on screen (triage.blood).
+    picks: Picks = Picks {}
+    extra: ExtraState = ExtraState {}
+    keys_open: bool = false
+    /// The rules for new mail as last answered, and the menu's page on them (rulebook.blood).
+    rulebook: Rulebook = Rulebook {}
+    folders_open: bool = false
+    prefs_open: bool = false
+    /// R, A or F pressed on a row whose conversation is not read yet: begin once it is.
+    reply_after_open: Option<Mode> = Option.None
+    /// A message asked for while the last draft was still on its way to the service: it
+    /// begins when the composer is free (reduce.blood). At most one waits: a later ask replaces it.
+    compose_next: Option<ComposeAsk> = Option.None
+    /// Mirrors of the window's pointer and key state, set by `prepare` before each frame: the
+    /// control under the pointer, the one pressed, the one with the keys, and whether that one
+    /// is a text field (letters are then typing, never commands).
+    hover: ui.Id = ui.NO_KEY
+    press: ui.Id = ui.NO_KEY
+    focus: ui.Id = ui.NO_KEY
+    typing: bool = false
+    /// A control `reduce` wants the keys on; `prepare` gives them once it is on screen.
+    /// `blur_next` asks it to take the keys off every control instead.
+    focus_next: ui.Id = ui.NO_KEY
+    blur_next: bool = false
+    /// Left edge available to Blood controls beside the native window buttons.
+    controls_end: f32 = 0.0
+    /// The host can scale its window, so a text size is offered: its row in Settings, its
+    /// commands and its keys (text_size_view.blood). The host says so once its window is open
+    /// (host.blood); a host that cannot is shown no control for a size it would not take.
+    text_size_offered: bool = false
+    divider: Divider = Divider {}
+    /// Pointer coordinates for split resizing, editor scrolling and drag feedback.
+    pointer_x: f32 = -1.0
+    pointer_y: f32 = -1.0
+    /// The message's editor has the keys. It is no control of the window: shell.blood gives it
+    /// the keys (`focus_next = fid_body()`, or a press in it) and takes them back, and while it
+    /// has them `focus` reads `fid_body()` and `typing` is true.
+    in_body: bool = false
+    /// The field of the window an input method has marked text in, `ui.NO_KEY` when none. The
+    /// marked text is not the field's own words yet. shell.blood keeps this as it keeps
+    /// `focus`, so a key that would rewrite a field or move the keys can wait for the input
+    /// method (draft_recipients.blood).
+    marking: ui.Id = ui.NO_KEY
+    /// The window is not the one with the keys (the host's EV_BLUR, until its EV_FOCUS), and
+    /// the clock at the message caret's last blink step, 0 while the editor is without the
+    /// keys. The caret blinks by `clock`, and only while the window has the keys.
+    away: bool = false
+    blink_ms: u64 = 0
+    /// The link the person pressed, shown with where it goes until they open it or put it away.
+    link: LinkCard = LinkCard {}
+    /// The pictures the conversation being read carries in its own messages, as far as they are
+    /// loaded (pictures.blood): the host's loop is their only writer besides their answers.
+    photos: Photos = Photos {}
+    pictures: Pictures = Pictures {}
+    /// Web addresses the person chose to open, oldest first: the host takes them with `pop_url`
+    /// and opens them itself. Only `LinkOpen` adds one, only http and https, at most `URLS_MAX`.
+    urls: Vec<str> = []
+    /// Only the living window writes to the system clipboard. The host
+    /// reports success after the write and clears both strings.
+    copy_next: str = ""
+    copy_notice: str = ""
+    copy_archive: Key = Key {}
+    /// The person asked to print the conversation being read: the host shows the print panel
+    /// and clears this. Only `Act.Print` sets it, and only a real window ever shows a panel.
+    print_next: bool = false
+    print_all: bool = false
+    /// The host adds message files on Command-O (a mailbox kept on this Mac), so a mailbox with
+    /// nothing in it says so. A host with no such key sets it false (`set_import`).
+    import_offered: bool = true
+    bound_imap: Vec<str> = []
+    bound_write: Vec<str> = []
+    online: bool = false
+    automatic: bool = false
+    next_incoming: u64 = 0
+}
+
+/// A pressed link, before anything opens: what it says, where it goes and what is odd about
+/// that. Nothing here opens by itself: `LinkOpen` is the person's own press.
+pub struct LinkCard {
+    leave: Option<ListRequest> = .None
+    open: bool = false
+    /// The address as the sender wrote it (paper's `Link.href`).
+    href: str = ""
+    /// Where it goes, for showing: a web link's host, a mail link's address, a number.
+    host: str = ""
+    kind: paper.LinkKind = paper.LinkKind.Blocked
+    /// paper's `LINK_*` warnings.
+    flags: u8 = 0
+    /// The link's own words in the message.
+    label: str = ""
+}
+
+/// Every interactive workflow. Keys (keys.blood), buttons and the command menu send these, and
+/// a headless driver sends the same ones with `ui.slab.dispatch(mut w, mut s, Act.X)`.
+@derive(Clone)
+pub enum Act {
+    Photos { step: PhotoStep }
+    ShowChanges { account: str }
+    SignOut { account: str }
+    ChooseChanges { ask: ChangeRequest }
+    /// Snippets (snippets.blood `SnipAct`).
+    Snippet { act: SnipAct }
+    ArchiveCodes { on: bool }
+    Download { on: bool }
+    SignatureOpen { address: str }
+    SignatureDone { keep: bool }
+    PeopleNext
+    PeoplePrev
+    PeopleDismiss
+    PickPerson { index: u64 }
+    Noop
+
+    // The list.
+    CursorDown
+    CursorUp
+    PageDown
+    PageUp
+    CursorFirst
+    CursorLast
+    /// Open the cursor's conversation; `OpenRow` a pressed row's.
+    Open
+    OpenRow { row: u64 }
+    /// Escape: closes the innermost thing that is open (menu, settings, composer, folders,
+    /// conversation, search), else takes the notice down.
+    Back
+    Refresh
+    CheckMail
+    InboxCheck { account: str, retry: bool }
+    LoadMore
+    TabMenu
+    TabChoose { id: str }
+    TabPick { index: u64 }
+    TabNext
+    TabPrev
+    /// The label `id` is pinned to the inboxes' tabs, or taken off them (inbox_tabs.blood).
+    TabPin { id: str }
+    ToggleFolders
+    Shortcuts
+    PlacePick { index: u64 }
+
+    // Mail, on the conversation under the cursor (the open one while reading).
+    Done
+    Trash
+    ToggleStar
+    ToggleRead
+    Undo
+
+    // Picking (docs/style.md "Picking"). While conversations are picked and the list shows,
+    // Done, Trash, ToggleStar and ToggleRead above act on all of them as one action.
+    /// X: the cursor's conversation in or out. `PickRow`: a pressed row's.
+    PickToggle
+    PickRow { row: u64 }
+    /// Shift-J, Shift-K: the cursor moves and the picks run from where picking began to it.
+    PickDown
+    PickUp
+    /// Cmd-A: every conversation the list holds.
+    PickAll
+    /// Escape, or the band's key: nothing picked.
+    PickClear
+
+    // Labels and pins, on the picked conversations, else the cursor's (the open one while reading).
+    /// L, V: the command menu as the labels of their account, to label them or to move them.
+    LabelMenu
+    MoveMenu
+    /// Put label `id` (a `Place.id`) on them, or take it off.
+    LabelSet { id: str, on: bool }
+    /// Move them out of the inbox to label `id`.
+    LabelMove { id: str }
+    /// Make the label `name` in their account, then put it on them (`move_to`: move them to it).
+    LabelCreate { name: str, move_to: bool }
+    /// Y: take off the label in view.
+    LabelOff
+    /// Pin them to the top of the inbox, or let them go when all are pinned.
+    PinToggle
+
+    // Reminders (later.blood): the service's Snooze, Unsnooze and Snoozes.
+    /// H, B: the command menu as the times a reminder can be set for, on the picked
+    /// conversations, else the cursor's (the open one while reading).
+    LaterMenu
+    /// A time chosen there (UTC ms): the conversations the menu was opened on leave the inbox until then.
+    LaterSet { until_ms: i64 }
+    /// The command menu as the reminders waiting; `LaterActions` as one of them's actions.
+    LaterList
+    LaterActions { item: LaterItem }
+    /// Read a waiting conversation; move one back to the inbox now.
+    LaterOpen { key: Key }
+    LaterWake { key: Key }
+
+    // The conversation.
+    MessageToggle { index: u64 }
+    MessageFetch { index: u64 }
+    /// The next share of a long message's blocks.
+    MessageMore { index: u64 }
+    /// The three dots under a reply: its quoted history shown, or put away again (quote.blood).
+    MessageQuote { index: u64 }
+    /// "Show earlier messages" over a long conversation: the page before the first message
+    /// here (reader_history.blood).
+    MessagesEarlier
+    /// A link was pressed in the `slot`-th unfolded message (counted from the conversation's
+    /// first, `Shell.open_slot`): `link` of its `doc.links`. Shows the card; opens nothing.
+    LinkPick { slot: u8, link: u32 }
+    /// The card's own keys: open what it shows (the one way anything opens), copy its address,
+    /// put it away.
+    ReviewLeave { item: ListRequest }
+    LinkOpen
+    LinkCopy
+    LinkClose
+    /// "Copy link…" and "Open link…": the command menu as the links the reader shows, and the
+    /// one chosen there (link_pick.blood `LinkStep`). A link chosen is read again where it
+    /// stands, then gets the card a press on it gets, or the card's own copy: nothing opens here.
+    LinkDo { step: LinkStep }
+    /// File › Print…, ⌘P and the command menu: the conversation being read, on paper
+    /// (printing.blood). The host shows the system's print panel; only the Mac has one.
+    Print
+
+    // Find in the conversation (reader_find.blood): the bar with the keys in its field, what
+    // is typed there, the match after the current one and the one before, the bar put away.
+    FindHereOpen
+    FindHereEdit { change: ui.FieldChange }
+    FindHereNext
+    FindHerePrev
+    FindHereClose
+
+    // The words selected in a message's text (reader_selection.blood `SelAct`): let go, copied,
+    // or all the message shows.
+    ReadSel { act: SelAct }
+
+    // Search.
+    SearchOpen
+    SearchEdit { change: ui.FieldChange }
+    SearchSubmit
+    SearchWords { words: str }
+    SearchAccount { account: str }
+    SearchClose
+    /// Search's words in plain language (natural.blood). `SearchSuggest` (Tab, or a press on
+    /// the suggestion under the field) writes the suggestion's operators into the field in the
+    /// words' place, where Return searches them as it searches any words. `SearchHush` (Escape
+    /// while the suggestion shows) puts the suggestion away and leaves the words. Neither searches.
+    SearchSuggest
+    SearchHush
+    /// Search's tips (search_tips.blood). `SearchTips` (the command menu's row, or Command-slash
+    /// while search's place is up) lists what the field reads, in the command menu.
+    /// `SearchTip` (a row chosen there) writes that tip into the field after the words already
+    /// there and leaves the keys in it. Neither searches.
+    SearchTips
+    SearchTip { index: u64 }
+    /// The message search and the saved searches (find.blood `find_reduce`).
+    Find { op: FindOp }
+
+    // The command menu.
+    TaskList
+    TaskName { task: ToDo }
+    TaskDate { task: ToDo }
+    TaskActions { task: ToDo }
+    PlanApply { edit: PlanEdit }
+    /// A step of the screening menu (screening.blood).
+    ScreenDo { step: ScreenStep }
+    /// A step of the suggestions menu (suggest.blood).
+    SuggestDo { step: SuggestStep }
+    /// Meetings: answer an invitation (only ever the person's own press), the agenda and its
+    /// rows (meeting.blood `MeetAct`).
+    Meet { act: MeetAct }
+    /// Mute, unmute, and every step of the quiet menu (quiet_mail.blood).
+    QuietDo { step: QuietStep }
+    PaletteOpen
+    PaletteEdit { change: ui.FieldChange }
+    PaletteDown
+    PaletteUp
+    PaletteRun
+    PalettePick { index: u64 }
+    PaletteClose
+
+    // Writing.
+    Compose
+    Reply
+    ReplyAll
+    Forward
+    DraftTo { change: ui.FieldChange }
+    DraftCc { change: ui.FieldChange }
+    DraftBcc { change: ui.FieldChange }
+    DraftSubject { change: ui.FieldChange }
+    Original { item: Original, forward: bool }
+    AttachFile
+    RemoveFile { index: u64 }
+    /// Move the draft's attachment `index` one place earlier in its list, or one later
+    /// (files.blood `move_file`). `FileKeys` gives the keys to attachment `index`'s moving key
+    /// and brings its row into sight: the arrows' walk through the list, and the command
+    /// menu's way into it.
+    MoveFile { index: u64, later: bool }
+    FileKeys { index: u64 }
+    SaveFile { message: u64, part: u64 }
+    /// Show the Bcc row and give it the keys; put an empty one away again.
+    FromMenu { account: str, draft: bool }
+    FromPick { draft: str, address: str }
+    FromDefault { account: str, address: str }
+    AliasesOpen { account: str }
+    AliasAdd { account: str, pattern: str }
+    AliasRemove { account: str, pattern: str }
+    ReceiptToggle
+    BccToggle
+    /// Add Cc and Bcc (Shift-Command-C, the command menu): the Bcc row shows and the keys go
+    /// to Cc. `FocusTo` is Shift-Command-O: the keys go to To (draft_recipients.blood).
+    AddCc
+    FocusTo
+    /// Shift-Command-I, for an introduction: who was copied becomes To, and who was in To is
+    /// hidden in Bcc beside who was there already (draft_recipients.blood).
+    MoveToBcc
+    /// Tab, and Return in To, Cc, Bcc or Subject: the keys go on (To, Cc, Bcc when it shows,
+    /// Subject, the message, Send). `DraftPrev` is Shift-Tab: the same way back.
+    DraftNext
+    DraftPrev
+    KeepDraft { id: str, revision: i64, other: str }
+    UploadDraft { account: str, id: str, revision: i64 }
+    DraftSave
+    DraftSend
+    /// Shift-Command-Return in a reply, or the command menu's row: Send, and once the service
+    /// has queued the reply, mark its own conversation done (reply_done.blood).
+    DraftSendDone
+    /// Escape in the composer: save what changed and put it away.
+    DraftClose
+    DraftDiscard
+    /// Open the draft last put away again; `DraftOpen` the one at `index` of `Palette.drafts`.
+    DraftReopen
+    DraftOpen { index: u64 }
+    /// The command menu as the list of drafts; picking one opens it.
+    DraftsList
+    UndoSend
+
+    // Settings.
+    ComposeFrom { account: str }
+    ReadFolder { account: str, name: str }
+    ImapChoose { account: str, role: str, sender: bool }
+    NameAccount { account: str }
+    ImapRole { account: str, role: str, mailbox: str }
+    ImapName { account: str, name: str, address: str }
+    RenameAccount { account: str, name: str }
+    PrefsOpen
+    PrefsClose
+    SetDark { on: bool }
+    SetDensity { level: u8 }
+    SetSplit { on: bool }
+    SetLayout { which: UiKind }
+    Automatic { on: bool }
+    /// The theme, the accent, and the way back to how the appearance came (appearance.blood
+    /// `AppearanceAct`).
+    Appearance { act: AppearanceAct }
+    /// The text size: one of the four, a step bigger or smaller, or back to 100%
+    /// (text_size.blood `TextSizeAct`).
+    TextSize { act: TextSizeAct }
+
+    // Adding an account (setup.blood).
+    GoogleMode
+    MicrosoftMode
+    MicrosoftEdit { change: ui.FieldChange }
+    SetupOpen
+    SetupRejoin { account: str }
+    SetupSending { account: str }
+    SetupEdit { field: SetupField, change: ui.FieldChange }
+    /// Return, or the form's solid button: on to the next step.
+    SetupHelp { address: str }
+    SetupNext
+    /// Change, or Cancel while a sign-in waits: one step back.
+    SetupBack
+    /// Escape, or Cancel: the form is put away and nothing is added.
+    SetupClose
+
+    // Rules for new mail: every step of the rules menu (rulebook.blood).
+    Rule { go: RuleGo }
+
+    // The notice: press its button, take it down.
+    NoticeGo
+    NoticeClose
+
+    // The outbox and Send later (outgoing.blood `OutAct`).
+    Out { act: OutAct }
+
+    // Files, the attachment browser (shelf.blood `ShelfAct`).
+    Shelf { act: ShelfAct }
+
+    // The look at a file of the conversation being read (reader_preview.blood `PreviewAct`).
+    Preview { act: PreviewAct }
+
+    // Renaming and deleting labels (label_editor.blood `LabelAct`).
+    LabelEdit { act: LabelAct }
+
+    // The Dock badge and new mail's banners (beacon.blood `BeaconAct`).
+    Beacon { act: BeaconAct }
+    // Native macOS parity, agent policy, updates, and Quick Look (native_settings.blood).
+    Native { act: NativeAct }
+
+    // A delivery test between the person's own accounts (check_delivery.blood `CheckStep`).
+    Check { step: CheckStep }
+
+    // The missing attachment reminder's question (unattached.blood `UnattachedGo`).
+    Unattached { go: UnattachedGo }
+
+    // Named groups of inboxes: made, changed and removed in the command menu (spaces.blood `SpaceAct`).
+    Space { act: SpaceAct }
+
+    // Crypt links (mail_jump.blood `JumpStep`): copy the conversation's or a message's, and
+    // open one the person pasted into the command menu.
+    Jump { step: JumpStep }
+
+    // "Go to date…" (date_jump.blood `DateStep`): the date's field, the list brought to the
+    // date typed, and the way back to its newest mail.
+    DateJump { step: DateStep }
+
+    // A question asked of the mail kept here, and the brief of it (local_answers.blood `KnowAct`).
+    Know { act: KnowAct }
+
+    // Keyboard presets and the person's own keys (keymap_model.blood `KeymapAct`).
+    Keymap { act: KeymapAct }
+
+    // The Feed grouped by sender: the option, a sender folded or unfolded, older mail asked
+    // for (feed_groups.blood `FeedGroupsAct`).
+    FeedGroups { act: FeedGroupsAct }
+
+    // The sidebar: shown, hidden, and its labels' folds (leftnav.blood `NavAct`).
+    Nav { act: NavAct }
+
+    // The shortcut tips: "Learn shortcuts" in the command menu, and the way out (coach.blood `CoachAct`).
+    Coach { act: CoachAct }
+
+    // Follow-ups ("remind me if no reply") and the list of watched conversations, in the
+    // command menu (follow.blood `FollowStep`).
+    Follow { step: FollowStep }
+
+    // This window's sign-in apps: listed, renamed, taken off the list (signin_apps.blood `SignInAppsAct`).
+    SignInApps { act: SignInAppsAct }
+
+    // One person's files and mail, from the command menu (correspondent.blood `CorStep`).
+    Correspondent { step: CorStep }
+
+    // The first run's welcome on a mailbox with no account (welcome.blood `WelcomeAct`).
+    Welcome { act: WelcomeAct }
+    System { act: SystemAct }
+
+    // Reader navigation, composer focus/follow-up and draft deletion (reader_keys.blood).
+    ReaderKey { act: RkAct }
+
+    // Sign-in code strip actions and Settings toggle (code_strip.blood).
+    Code { act: CodeAct }
+    Extra { act: ExtraAct }
+}
+
+pub fn on_search_edit(move change: ui.FieldChange) -> Act { Act.SearchEdit { change: move change } }
+pub fn on_palette_edit(move change: ui.FieldChange) -> Act { Act.PaletteEdit { change: move change } }
+pub fn on_find_here_edit(move change: ui.FieldChange) -> Act { Act.FindHereEdit { change: move change } }
+pub fn on_draft_to(move change: ui.FieldChange) -> Act { Act.DraftTo { change: move change } }
+pub fn on_draft_cc(move change: ui.FieldChange) -> Act { Act.DraftCc { change: move change } }
+pub fn on_draft_bcc(move change: ui.FieldChange) -> Act { Act.DraftBcc { change: move change } }
+pub fn on_draft_subject(move change: ui.FieldChange) -> Act { Act.DraftSubject { change: move change } }
+
+/// The row a mail command acts on: the cursor's, when it is a conversation.
+pub fn Shell.cursor_row(s: Shell) -> Option<u64> {
+    if s.feed.cursor < s.rows.len() && s.rows[s.feed.cursor].kind == RowKind.Thread { .Some(s.feed.cursor) } else { .None }
+}
+
+/// The index of `key`'s row in the list, if it is there.
+pub fn Shell.row_of(s: Shell, key: Key) -> Option<u64> {
+    for i in 0..s.rows.len() {
+        if s.rows[i].kind == RowKind.Thread && s.rows[i].key.same(key) { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether something that takes the keys from the mailbox is up: letters are then never commands.
+pub fn Shell.covered(s: Shell) -> bool {
+    s.keys_open || s.signature.address != "" || s.setup.open || s.palette.open || s.prefs_open || s.draft.open || s.link.open || shelf_showing(s)
+        || reader_preview_up(s) || (s.reader.open && s.reader.headers_open)
+}
+
+/// The index of the `slot`-th unfolded message of the conversation being read, counted from
+/// its first: how a link's press names its message (the reader gives each unfolded message its
+/// slot in the same order as it draws them).
+pub fn Shell.open_slot(s: Shell, slot: u64) -> Option<u64> {
+    let seen: u64 = 0
+    for i in 0..s.reader.messages.len() {
+        if s.reader.messages[i].open {
+            if seen == slot { return .Some(i) }
+            seen += 1
+        }
+    }
+    .None
+}
+
+/// Whether nothing may be typed into the draft just now: it is on its way out (what is typed
+/// after Send could not go with it), or it is a saved draft still being opened (its own words
+/// are about to take the fields). A draft just begun is the person's from the first key, and
+/// so is one whose revision is only being read again.
+pub fn Draft.locked(d: Draft) -> bool { d.sending || d.opening }
+
+/// Whether a request is out and its answer still owed. When the transport loses its connection
+/// the host answers it itself with `deliver(mut s, "{\"err\":\"Closed\"}")`, so the queue moves on.
+pub fn Shell.outstanding(s: Shell) -> bool { s.net.flying is .Some(_) }
+
+/// Delivery is stricter than saving a local draft.
+pub fn Shell.manual_delivery(s: Shell, account: str) -> bool {
+    for a in s.dir.accounts { if a.id == account { return a.manual_delivery } }
+    false
+}
+
+pub fn Shell.may_send(s: Shell, account: str) -> bool {
+    for a in s.dir.accounts { if a.id == account { return a.can_send } }
+    false
+}
+
+/// The account a new message is written from: the cursor row's, else the first writable one.
+pub fn Shell.writing_account(s: Shell) -> str {
+    if s.cursor_row() is .Some(i) && s.rows[i].key.account.len() > 0 { return s.rows[i].key.account.clone() }
+    for a in s.dir.accounts { if a.can_draft { return a.id.clone() } }
+    ""
+}
+
+/// Say `text` in the notice, replacing the one that is up.
+pub fn Shell.say(mut s: Shell, text: str, mood: Mood, button: str, does: NoticeDo, life_ms: u64) {
+    s.notice = Notice { on: true, text: text.clone(), mood, button: button.clone(), does, born_ms: s.clock.now_ms, life_ms }
+}

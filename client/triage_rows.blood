@@ -1,0 +1,486 @@
+/// Optimistic bulk changes to `Shell.rows` and their exact restoration: rows taken out with their
+/// day headings, flags and labels flipped in place, pending changes re-applied to incoming pages,
+/// and collective flag queries across a set of conversation keys.
+namespace crypt
+
+/// A conversation's map key (`account`, a newline, `id`).
+fn bt_member(k: Key) -> str {
+    "${k.account}\n${k.id}"
+}
+
+/// Builds a membership table for `keys`, skipping empty keys.
+fn bt_wanted(keys: Vec<Key>) -> Map<str, bool> {
+    let out: Map<str, bool> = Map.new()
+    for k in keys {
+        if !k.none() {
+            out.insert(bt_member(k), true)
+        }
+    }
+    out
+}
+
+/// Whether `boxes` holds mailbox `id`.
+fn bt_has_box(boxes: Vec<str>, id: str) -> bool {
+    for b in boxes {
+        if b == id { return true }
+    }
+    false
+}
+
+/// A copy of `boxes` with `id` appended when missing; `None` when already there.
+fn bt_box_added(boxes: Vec<str>, id: str) -> Option<Vec<str>> {
+    if bt_has_box(boxes, id) { return .None }
+    let next = boxes.clone()
+    next.push(id.clone())
+    .Some(next)
+}
+
+/// A copy of `boxes` without `id` when present; `None` when already absent.
+fn bt_box_removed(boxes: Vec<str>, id: str) -> Option<Vec<str>> {
+    if !bt_has_box(boxes, id) { return .None }
+    let next: Vec<str> = []
+    for b in boxes {
+        if b != id { next.push(b.clone()) }
+    }
+    .Some(next)
+}
+
+/// Whether `deed` changes a row's marks or boxes when it stays in the list.
+fn bt_in_place(deed: Deed) -> bool {
+    match deed {
+        .Archive | .Trash | .Spam { .. } | .Made { .. } => false
+        .Read { .. } | .Star { .. } | .Label { .. } | .Move { .. } | .Pin { .. } => true
+    }
+}
+
+/// Changes one listed row at `i` in place for `deed` (or its inverse), returning whether it changed.
+fn bt_flip_one(mut s: Shell, i: u64, key: Key, deed: Deed, inverse: bool) -> bool {
+    if i >= s.rows.len() { return false }
+    match deed {
+        .Read { on } => {
+            let want = if inverse { !on } else { on }
+            if inverse && want && s.reader.open && s.reader.key.same(key) {
+                for msg in mut s.reader.messages { msg.unread = false }
+            }
+            if s.rows[i].unread != want { return false }
+            if !inverse && want && s.reader.open && s.reader.key.same(key) {
+                for msg in mut s.reader.messages { msg.unread = false }
+            }
+            red_count(mut s, !want)
+            s.rows[i].unread = !want
+            true
+        }
+        .Star { on } => {
+            let want = if inverse { !on } else { on }
+            if s.rows[i].starred == want { return false }
+            s.rows[i].starred = want
+            true
+        }
+        .Label { id, on } => {
+            let add = if inverse { !on } else { on }
+            if add {
+                if bt_box_added(s.rows[i].boxes, id) is .Some(next) {
+                    s.rows[i].boxes = move next
+                    return true
+                }
+            } else {
+                if bt_box_removed(s.rows[i].boxes, id) is .Some(next) {
+                    s.rows[i].boxes = move next
+                    return true
+                }
+            }
+            false
+        }
+        .Move { id } => {
+            if !inverse {
+                if bt_box_added(s.rows[i].boxes, id) is .Some(next) {
+                    s.rows[i].boxes = move next
+                    return true
+                }
+            } else {
+                if bt_box_removed(s.rows[i].boxes, id) is .Some(next) {
+                    s.rows[i].boxes = move next
+                    return true
+                }
+            }
+            false
+        }
+        .Pin { on } => {
+            let want = if inverse { !on } else { on }
+            if s.rows[i].pinned == want { return false }
+            s.rows[i].pinned = want
+            true
+        }
+        .Archive | .Trash | .Spam { .. } | .Made { .. } => false
+    }
+}
+
+/// The conversation key inside a `Removed` slice.
+fn bt_removed_key(rem: Removed) -> Option<Key> {
+    for r in rem.rows {
+        if r.kind == RowKind.Thread && !r.key.none() {
+            return .Some(r.key.clone())
+        }
+    }
+    .None
+}
+
+/// Collapses adjacent equal headings (keeping the first) and removes empty headings.
+fn bt_clean_headings(mut s: Shell) {
+    let j: u64 = 0
+    while j < s.rows.len() {
+        if s.rows[j].kind != RowKind.Heading {
+            j += 1
+        } else if j + 1 >= s.rows.len() {
+            let _ = s.rows.remove(j) ?? Row {}
+        } else if s.rows[j + 1].kind == RowKind.Heading {
+            if s.rows[j].label == s.rows[j + 1].label {
+                let _ = s.rows.remove(j + 1) ?? Row {}
+            } else {
+                let _ = s.rows.remove(j) ?? Row {}
+            }
+        } else {
+            j += 1
+        }
+    }
+}
+
+/// Applies `deed` to `keys` in `s.rows` at once and returns the `Batch` needed to put it back.
+pub fn batch_apply(mut s: Shell, deed: Deed, keys: Vec<Key>) -> Batch {
+    // The grouped Feed's rows are the service's while they change, and are folded again after
+    // (feed_groups.blood): the same in `batch_restore`.
+    let fold = feed_groups_unfold(mut s)
+    let batch = bt_apply(mut s, deed, keys)
+    feed_groups_refold(mut s, move fold, if batch.removed.len() > 0 { FgHow.Reveal } else { FgHow.Stay })
+    batch
+}
+
+fn bt_apply(mut s: Shell, deed: Deed, keys: Vec<Key>) -> Batch {
+    let batch_keys: Vec<Key> = []
+    let wanted: Map<str, bool> = Map.new()
+    for k in keys {
+        if !k.none() {
+            let m = bt_member(k)
+            if !wanted.contains(m) {
+                wanted.insert(m, true)
+                batch_keys.push(k.clone())
+            }
+        }
+    }
+    let epoch = s.list.epoch
+    if batch_keys.len() == 0 {
+        if s.feed.count != s.rows.len() { feed_rebuild(mut s, true) }
+        return Batch { deed: deed.clone(), epoch }
+    }
+
+    if deed_leaves(s, deed) {
+        let saved = fd_capture(s)
+        let removed: Vec<Removed> = []
+        let done: Map<str, bool> = Map.new()
+        let had_cur = s.cursor_row() is .Some(_)
+        let cur_idx = s.feed.cursor
+        let cur_taken = false
+
+        let i: u64 = 0
+        while i < s.rows.len() {
+            let is_thread = s.rows[i].kind == RowKind.Thread && !s.rows[i].key.none()
+            if !is_thread {
+                i += 1
+                continue
+            }
+            let m = bt_member(s.rows[i].key)
+            if !wanted.contains(m) || done.contains(m) {
+                i += 1
+                continue
+            }
+            done.insert(m, true)
+            let was_unread = s.rows[i].unread
+            let n = s.rows.len()
+            let take_head = i > 0 && s.rows[i - 1].kind == RowKind.Heading
+                && (i + 1 >= n || s.rows[i + 1].kind == RowKind.Heading)
+            let at: u64 = if take_head { i - 1 } else { i }
+            let count: u64 = if take_head { 2 } else { 1 }
+            let out: Vec<Row> = []
+            for _k in 0..count {
+                if at < s.rows.len() {
+                    if had_cur && !cur_taken && at == cur_idx {
+                        cur_taken = true
+                    } else if at < cur_idx {
+                        cur_idx -= 1
+                    }
+                    let r = s.rows.remove(at) ?? Row {}
+                    out.push(move r)
+                }
+            }
+            removed.push(Removed { at, rows: move out })
+            if s.list.total > 0 { s.list.total -= 1 }
+            if was_unread { red_count(mut s, false) }
+            i = at
+        }
+
+        if cur_taken {
+            s.feed.cursor = cur_idx
+            s.feed.cursor_key = Key {}
+        }
+        if removed.len() > 0 {
+            fd_rebuild_with(mut s, true, saved)
+            let _ = feed_reveal(mut s)
+        } else if s.feed.count != s.rows.len() {
+            fd_rebuild_with(mut s, true, saved)
+        }
+        return Batch { deed: deed.clone(), keys: batch_keys, removed, epoch }
+    }
+
+    let flipped: Vec<Key> = []
+    if bt_in_place(deed) {
+        let done: Map<str, bool> = Map.new()
+        for i in 0..s.rows.len() {
+            let is_thread = s.rows[i].kind == RowKind.Thread && !s.rows[i].key.none()
+            if is_thread {
+                let m = bt_member(s.rows[i].key)
+                if wanted.contains(m) && !done.contains(m) {
+                    done.insert(m, true)
+                    let row_key = s.rows[i].key.clone()
+                    if bt_flip_one(mut s, i, row_key, deed, false) {
+                        flipped.push(move row_key)
+                    }
+                }
+            }
+        }
+    }
+    if s.feed.count != s.rows.len() { feed_rebuild(mut s, true) }
+    Batch { deed: deed.clone(), keys: batch_keys, flipped, epoch }
+}
+
+/// Puts back everything `b` changed in `s.rows`, restoring removed rows last first and inverting
+/// in-place flips.
+pub fn batch_restore(mut s: Shell, b: Batch) {
+    let fold = feed_groups_unfold(mut s)
+    // The cursor is on the first row put back: in the grouped Feed its sender is unfolded to show it.
+    let placed = bt_restore(mut s, b)
+    feed_groups_refold(mut s, move fold, if placed { FgHow.Follow } else { FgHow.Stay })
+}
+
+/// Whether it put the cursor on a row it restored.
+fn bt_restore(mut s: Shell, b: Batch) -> bool {
+    let placed = false
+    // Rows go back only into the list they left; another place's list never takes them.
+    if b.removed.len() > 0 && b.epoch == s.list.epoch {
+        let saved = fd_capture(s)
+        let listed: Map<str, bool> = Map.new()
+        for i in 0..s.rows.len() {
+            if s.rows[i].kind == RowKind.Thread && !s.rows[i].key.none() {
+                listed.insert(bt_member(s.rows[i].key), true)
+            }
+        }
+        let restored: Map<str, bool> = Map.new()
+        let skipped: Map<str, bool> = Map.new()
+        let did_insert = false
+        let total_rem = b.removed.len()
+        for step in 0..total_rem {
+            let ri = total_rem - 1 - step
+            if bt_removed_key(b.removed[ri]) is .Some(key) {
+                let m = bt_member(key)
+                if listed.contains(m) {
+                    skipped.insert(m, true)
+                } else {
+                    listed.insert(m.clone(), true)
+                    restored.insert(m, true)
+                    let pos = std.num.min<u64>(b.removed[ri].at, s.rows.len())
+                    let ins = pos
+                    for j in 0..b.removed[ri].rows.len() {
+                        let r = b.removed[ri].rows[j].clone()
+                        let is_thread = r.kind == RowKind.Thread
+                        let is_unread = r.unread
+                        try {
+                            s.rows.insert(ins, move r)?
+                            ins += 1
+                            did_insert = true
+                            if is_thread {
+                                s.list.total += 1
+                                if is_unread { red_count(mut s, true) }
+                            }
+                        } catch {
+                            std.NotFound { .. } => ()
+                        }
+                    }
+                }
+            }
+        }
+
+        if did_insert {
+            bt_clean_headings(mut s)
+        }
+
+        let top_idx: Option<u64> = .None
+        for i in 0..s.rows.len() {
+            if s.rows[i].kind == RowKind.Thread && !s.rows[i].key.none() {
+                let m = bt_member(s.rows[i].key)
+                if restored.contains(m) {
+                    top_idx = .Some(i)
+                    break
+                }
+            }
+        }
+        if top_idx is .None {
+            for i in 0..s.rows.len() {
+                if s.rows[i].kind == RowKind.Thread && !s.rows[i].key.none() {
+                    let m = bt_member(s.rows[i].key)
+                    if skipped.contains(m) {
+                        top_idx = .Some(i)
+                        break
+                    }
+                }
+            }
+        }
+
+        if top_idx is .Some(ci) {
+            let ck = s.rows[ci].key.clone()
+            s.feed.cursor = ci
+            s.feed.cursor_key = ck
+            placed = true
+        }
+        fd_rebuild_with(mut s, true, saved)
+        let _ = feed_reveal(mut s)
+    }
+
+    if b.flipped.len() > 0 && bt_in_place(b.deed) {
+        let wanted = bt_wanted(b.flipped)
+        let done: Map<str, bool> = Map.new()
+        for i in 0..s.rows.len() {
+            let is_thread = s.rows[i].kind == RowKind.Thread && !s.rows[i].key.none()
+            if is_thread {
+                let m = bt_member(s.rows[i].key)
+                if wanted.contains(m) && !done.contains(m) {
+                    done.insert(m, true)
+                    let row_key = s.rows[i].key.clone()
+                    let _ = bt_flip_one(mut s, i, row_key, b.deed, true)
+                }
+            }
+        }
+    }
+
+    if s.feed.count != s.rows.len() { feed_rebuild(mut s, true) }
+    placed
+}
+
+/// Applies one queued bulk `deed` to a `Thread` row of an incoming `page` in place.
+fn bt_owed_row(mut page: Vec<Row>, i: u64, deed: Deed) {
+    if i >= page.len() { return }
+    match deed {
+        .Read { on } => { page[i].unread = !on }
+        .Star { on } => { page[i].starred = on }
+        .Label { id, on } => {
+            if on {
+                if bt_box_added(page[i].boxes, id) is .Some(next) { page[i].boxes = move next }
+            } else {
+                if bt_box_removed(page[i].boxes, id) is .Some(next) { page[i].boxes = move next }
+            }
+        }
+        .Move { id } => {
+            if bt_box_added(page[i].boxes, id) is .Some(next) { page[i].boxes = move next }
+        }
+        .Pin { on } => { page[i].pinned = on }
+        .Archive | .Trash | .Spam { .. } | .Made { .. } => ()
+    }
+}
+
+/// Re-applies bulk actions still waiting in `s.net.queue` to a `page` read before they ran.
+pub fn batch_owed(s: Shell, mut page: Vec<Row>) {
+    if page.len() == 0 || s.net.queue.len() == 0 { return }
+    for q in s.net.queue {
+        if q.kind is .Bulk { deed, keys, .. } {
+            if keys.len() > 0 && page.len() > 0 {
+                let wanted = bt_wanted(keys)
+                if deed_leaves(s, deed) {
+                    let i: u64 = 0
+                    while i < page.len() {
+                        let hit = page[i].kind == RowKind.Thread && !page[i].key.none()
+                            && wanted.contains(bt_member(page[i].key))
+                        if hit {
+                            let _ = page.remove(i) ?? Row {}
+                        } else {
+                            i += 1
+                        }
+                    }
+                } else if bt_in_place(deed) {
+                    for i in 0..page.len() {
+                        let hit = page[i].kind == RowKind.Thread && !page[i].key.none()
+                            && wanted.contains(bt_member(page[i].key))
+                        if hit {
+                            bt_owed_row(mut page, i, deed)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether pressing Star on `keys` should star them (`true` when any is unstarred, or none is listed).
+pub fn keys_star_on(s: Shell, keys: Vec<Key>) -> bool {
+    if s.picks.whole is .Some(_) { return s.picks.unstarred > 0 }
+    if keys.len() == 0 || s.rows.len() == 0 { return true }
+    let wanted = bt_wanted(keys)
+    let found = false
+    for i in 0..s.rows.len() {
+        if s.rows[i].kind == RowKind.Thread && !s.rows[i].key.none() {
+            if wanted.contains(bt_member(s.rows[i].key)) {
+                found = true
+                if !s.rows[i].starred { return true }
+            }
+        }
+    }
+    !found
+}
+
+/// Whether pressing Read on `keys` should mark them read (`true` when any listed row is unread).
+pub fn keys_read_on(s: Shell, keys: Vec<Key>) -> bool {
+    if s.picks.whole is .Some(_) { return s.picks.unread > 0 }
+    if keys.len() == 0 || s.rows.len() == 0 { return false }
+    let wanted = bt_wanted(keys)
+    for i in 0..s.rows.len() {
+        if s.rows[i].kind == RowKind.Thread && !s.rows[i].key.none() {
+            if wanted.contains(bt_member(s.rows[i].key)) && s.rows[i].unread {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether Pin on `keys` should pin them (`true` when any is unpinned, or none is listed).
+pub fn keys_pin_on(s: Shell, keys: Vec<Key>) -> bool {
+    if s.picks.whole is .Some(_) { return s.picks.unpinned > 0 }
+    if keys.len() == 0 || s.rows.len() == 0 { return true }
+    let wanted = bt_wanted(keys)
+    let found = false
+    for i in 0..s.rows.len() {
+        if s.rows[i].kind == RowKind.Thread && !s.rows[i].key.none() {
+            if wanted.contains(bt_member(s.rows[i].key)) {
+                found = true
+                if !s.rows[i].pinned { return true }
+            }
+        }
+    }
+    !found
+}
+
+/// How many listed conversations among `keys` carry mailbox `id` in their `boxes`.
+pub fn keys_with_label(s: Shell, keys: Vec<Key>, id: str) -> u64 {
+    if s.picks.whole is .Some(_) { return s.picks.labels.lookup(id) ?? 0 }
+    if keys.len() == 0 || s.rows.len() == 0 { return 0 }
+    let wanted = bt_wanted(keys)
+    let seen: Map<str, bool> = Map.new()
+    let count: u64 = 0
+    for i in 0..s.rows.len() {
+        if s.rows[i].kind == RowKind.Thread && !s.rows[i].key.none() {
+            let m = bt_member(s.rows[i].key)
+            if wanted.contains(m) && !seen.contains(m) {
+                seen.insert(m, true)
+                if bt_has_box(s.rows[i].boxes, id) { count += 1 }
+            }
+        }
+    }
+    count
+}

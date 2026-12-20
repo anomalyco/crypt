@@ -1,0 +1,657 @@
+/// Renaming and deleting an account's own labels from the command menu (docs/style.md, Command
+/// menu; the Rust app's "Rename label…" and "Delete label…"). This file is the lane's types,
+/// its `LabelAct` handlers, what the answers and refusals of its commands do to the model, and
+/// Undo. Lead-owned, like model.blood: the other label_editor_*.blood files add functions over
+/// these types and never a field, a variant or a second definition.
+///
+///   label_editor_menu.blood   the menu's three steps: the labels, the name's field, the question
+///   label_editor_wire.blood   the commands as JSON, their answers read, a fault told apart
+///   label_editor_words.blood  every sentence, and whether a typed name can be a label's
+///
+/// Only labels the store itself keeps are offered (`le_can_edit`): a provider's labels and
+/// folders are read here and never changed. Nothing is shown ahead of the service: a rename or
+/// a delete changes the directory when its `Label` answer is here, and that answer carries the
+/// operation Z takes back (UndoLabel). A label is deleted only after the service has counted
+/// what that does (LabelImpact), only for the label and the count the person confirmed
+/// (`le_delete`), and only while the service still counts the same (`LabelAsk.Recount`).
+namespace crypt
+
+/// Label changes Z can still take back: older ones leave the history.
+const LE_UNDO_MAX: u64 = 50
+
+/// What deleting a label would do, as the service counted it (`LabelImpact`): the label comes
+/// off `messages` messages in `conversations` conversations, `only_here` of which would then
+/// be in no mailbox but All mail.
+@derive(Copy, Eq)
+pub struct LabelCount {
+    conversations: u64 = 0
+    messages: u64 = 0
+    only_here: u64 = 0
+}
+
+/// A `Label` answer: the operation UndoLabel takes back and the label's id (a deleted label
+/// that was brought back has a new one).
+pub struct LabelMade {
+    undo: i64 = 0
+    label: str = ""
+}
+
+/// Why the service did not do one of the lane's commands, as far as the lane tells refusals
+/// apart (label_editor_wire.blood `le_fault`).
+@derive(Copy, Eq)
+pub enum LabelFault {
+    /// Nothing could be asked: the Mac is offline, or Crypt's service stopped.
+    Offline
+    Closed
+    /// The service is busy or full: the same thing can be asked again in a moment.
+    Busy
+    /// The label, or the operation an undo names, is not there anymore.
+    Stale
+    /// The name, the account or the command itself is not one.
+    Invalid
+    /// A mailbox of that name is there already.
+    Exists
+    /// This account's labels are not the store's to change.
+    Unsupported
+    /// The account takes no changes.
+    ReadOnly
+    /// The mail on this Mac could not be written.
+    Storage
+    /// Anything else, an answer that could not be read included.
+    Other
+}
+
+/// Where the question before a label goes stands.
+pub enum LabelTally {
+    /// Asked of the service and not answered yet.
+    Counting
+    /// What the service counted for exactly this label.
+    Known { count: LabelCount }
+    /// The count could not be had.
+    Failed { fault: LabelFault }
+}
+
+/// A label change the service made, kept so Z can take it back.
+@derive(Clone)
+pub struct LabelDone {
+    /// Orders it among everything Z takes back (`Shell.next_ticket`, taken when the person
+    /// asked for the change).
+    ticket: u64 = 0
+    /// The service's operation id: what UndoLabel names.
+    op: i64 = 0
+    /// A label deleted (else renamed).
+    deleted: bool = false
+    account: str = ""
+    /// The label's id; a deleted label's is the one it had.
+    label: str = ""
+    /// Its name before the change: a deleted label's name.
+    from: str = ""
+    /// Its name after a rename; "" for a delete.
+    name: str = ""
+}
+
+/// One request of the service about a label (`ReqKind.LabelEdit`). The command's JSON is
+/// written when it is sent (label_editor_wire.blood `label_editor_command`). `ticket` is a
+/// change's place among what Z takes back.
+@derive(Clone)
+pub enum LabelAsk {
+    /// `{"LabelImpact":{"account":…,"label":…}}`, answered
+    /// `{"LabelImpact":{"conversations":…,"messages":…,"only_here":…}}`. `asked` is the
+    /// question it counts for (`LabelDesk.asked`).
+    Impact { account: str, label: str, asked: u64 }
+    /// `{"RenameLabel":{"account":…,"label":…,"name":…}}`, answered
+    /// `{"Label":{"undo":…,"label":…}}`. `from` is the name it had.
+    Rename { account: str, label: str, name: str, from: str, ticket: u64 }
+    /// The same `LabelImpact` once more, just before a confirmed label goes. Only an answer
+    /// equal to `count`, what the person confirmed, lets `Delete` follow it; `name` is the
+    /// name the label had.
+    Recount { account: str, label: str, name: str, count: LabelCount, ticket: u64 }
+    /// `{"DeleteLabel":{"account":…,"label":…}}`, answered `Label`. Asked only by a
+    /// `Recount`'s answer, as the very next command.
+    Delete { account: str, label: str, name: str, ticket: u64 }
+    /// `{"UndoLabel":<op>}`, answered `Label` (a deleted label comes back under a new id).
+    Undo { done: LabelDone }
+}
+
+/// Every workflow of the lane (`Act.LabelEdit`). The command menu's rows send these, and a
+/// headless driver sends the same ones:
+/// `ui.slab.dispatch(mut w, mut s, Act.LabelEdit { act: LabelAct.Choose { delete: false } })`.
+@derive(Clone)
+pub enum LabelAct {
+    /// The command menu as the labels that can be renamed, or (`delete`) deleted.
+    Choose { delete: bool }
+    /// One label of that list (`id` is its `Place.id`): the field its new name is typed in, or
+    /// the question before it goes, counted by the service first.
+    Pick { id: str, delete: bool }
+    /// Rename label `id` to `name`: only the label the name's field was opened on.
+    Rename { id: str, name: str }
+    /// Delete label `id`, confirmed: `asked` names the count the question showed
+    /// (`LabelDesk.asked`), and nothing is deleted on any other.
+    Delete { id: str, asked: u64 }
+}
+
+/// The lane's part of the model (`Shell.label_desk`). The chosen label's account is the
+/// menu's own account scope, `Palette.naming`, as for an account being renamed.
+pub struct LabelDesk {
+    /// The list, the field or the question on screen is Delete's (else Rename's).
+    deleting: bool = false
+    /// The label chosen from the list (its `Place.id`; "" when none is) and the name it had
+    /// when it was chosen or last counted.
+    label: str = ""
+    name: str = ""
+    /// The question's count, the number of the ask it answers (0: none is asked) and the store
+    /// revision the client knew when it was counted: a count for another revision is not
+    /// one to confirm.
+    tally: LabelTally = LabelTally.Counting
+    asked: u64 = 0
+    counted_rev: u64 = 0
+    /// What Z takes back, oldest first.
+    done: Vec<LabelDone> = []
+    /// The change whose notice offers Undo (its `op`); 0 when none does.
+    noticed: i64 = 0
+}
+
+/// Whether a mode of the command menu is one of the lane's three.
+pub fn le_owns(mode: PaletteMode) -> bool {
+    mode == PaletteMode.LabelPick || mode == PaletteMode.LabelName || mode == PaletteMode.LabelSure
+}
+
+/// Whether a place is a label the person can rename or delete here: one of an account's own
+/// labels, in an account whose labels are the store's to change (what CreateLabel takes,
+/// triage_acts.blood `can_make_label`). Never a unified place, a system mailbox, a folder
+/// account's folder or a provider's label.
+pub fn le_can_edit(s: Shell, p: Place) -> bool {
+    p.label() && p.id != "" && can_make_label(s, p.account)
+}
+
+/// Whether any label can be renamed or deleted: the command menu offers to only then.
+pub fn le_any(s: Shell) -> bool {
+    for p in s.dir.places {
+        if le_can_edit(s, p) { return true }
+    }
+    false
+}
+
+/// The label the name's field or the question is about, where the directory still lists it
+/// in the same account as one that can be changed: its index in `s.dir.places`.
+pub fn le_chosen(s: Shell) -> Option<u64> {
+    if s.label_desk.label == "" { return .None }
+    let .Some(i) = s.place_of(s.label_desk.label) else { return .None }
+    if s.dir.places[i].account != s.palette.naming || !le_can_edit(s, s.dir.places[i]) { return .None }
+    .Some(i)
+}
+
+/// The count the question shows and Delete confirms: the service's own, while the mailbox is
+/// as the client knew it when it was counted and the label still has the name it was counted
+/// under. None while it is being counted, could not be, or no longer stands.
+pub fn le_count_now(s: Shell) -> Option<LabelCount> {
+    let .Some(i) = le_chosen(s) else { return .None }
+    if s.label_desk.counted_rev != s.net.revision || s.dir.places[i].name != s.label_desk.name { return .None }
+    if s.label_desk.tally is .Known { count } { return .Some(count) }
+    .None
+}
+
+/// Why label `id` can't be acted on: the directory no longer lists it, or lists it as one
+/// that is not the person's to change here.
+pub fn le_missing(s: Shell, id: str) -> str {
+    if s.place_of(id) is .Some(_) { LE_NOT_HERE } else { LE_GONE }
+}
+
+/// The ticket of the label change a request asks for: a rename, or a delete and the count
+/// before it. 0 for every other request, a label's count and an undo included.
+fn le_ticket_of(kind: ReqKind) -> u64 {
+    let .LabelEdit { ask } = kind else { return 0 }
+    match ask {
+        .Rename { ticket, .. } => ticket
+        .Recount { ticket, .. } => ticket
+        .Delete { ticket, .. } => ticket
+        .Impact { .. } | .Undo { .. } => 0
+    }
+}
+
+/// Whether a request changes a label: every one of the lane's but a count for the question.
+fn le_change(kind: ReqKind) -> bool {
+    if kind is .LabelEdit { ask } { return !(ask is .Impact { .. }) }
+    false
+}
+
+/// The newest label change still on its way to the service: its ticket; 0 when none is.
+fn le_pending(s: Shell) -> u64 {
+    let newest: u64 = 0
+    if s.net.flying is .Some(r) { newest = le_ticket_of(r.kind) }
+    for q in s.net.queue {
+        let ticket = le_ticket_of(q.kind)
+        if ticket > newest { newest = ticket }
+    }
+    newest
+}
+
+/// Whether a label change, an undo included, is still on its way. Until it is answered the
+/// directory may not say what the labels are called, so no other change is begun.
+fn le_changing(s: Shell) -> bool {
+    if s.net.flying is .Some(r) && le_change(r.kind) { return true }
+    for q in s.net.queue {
+        if le_change(q.kind) { return true }
+    }
+    false
+}
+
+/// Nothing is chosen and nothing is counted.
+fn le_forget(mut d: LabelDesk) {
+    d.label = ""
+    d.name = ""
+    d.tally = LabelTally.Counting
+    d.asked = 0
+    d.counted_rev = 0
+}
+
+/// The row of the labels' list that picks label `id`, if it is listed.
+fn le_row_of(s: Shell, id: str) -> Option<u64> {
+    for i in 0..s.palette.items.len() {
+        if s.palette.items[i].act is .LabelEdit { act: .Pick { id: listed, .. } } && listed == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The label the cursor is on in the labels' list; "" in the lane's other menus.
+fn le_under_cursor(s: Shell) -> str {
+    if s.palette.mode != PaletteMode.LabelPick || s.palette.cursor >= s.palette.items.len() { return "" }
+    if s.palette.items[s.palette.cursor].act is .LabelEdit { act: .Pick { id, .. } } { return id.clone() }
+    ""
+}
+
+/// The lane's rows again, for a change of the model and not for the person's typing: in the
+/// labels' list the cursor stays on its label while that label is listed.
+fn le_show(mut s: Shell) {
+    if !s.palette.open || !le_owns(s.palette.mode) { return }
+    let held = le_under_cursor(s)
+    palette_refresh(mut s)
+    if held == "" { return }
+    if le_row_of(s, held) is .Some(i) {
+        s.palette.cursor = i
+        pal_clamp(mut s.palette)
+    }
+}
+
+/// Queues one of the lane's commands. A count, the one before a delete too, may be asked
+/// once more when the service is full; a change is asked exactly once (`wire_failed` asks
+/// again only below two tries), so no label is ever renamed, deleted or brought back a second
+/// time by itself.
+fn le_ask(mut s: Shell, move ask: LabelAsk) {
+    let tries: u8 = if ask is .Impact { .. } || ask is .Recount { .. } { 1 } else { 2 }
+    s.net.queue.push(Req { kind: ReqKind.LabelEdit { ask: move ask }, epoch: 0, tries })
+}
+
+/// After a label changed: the directory and the list on screen are read again, and a menu
+/// that is up lists the places as they stand (its rows name them by where they stand).
+fn le_changed(mut s: Shell) {
+    request(mut s, ReqKind.Directory)
+    list_refresh(mut s)
+    if !s.palette.open { return }
+    if le_owns(s.palette.mode) { le_show(mut s) } else { palette_refresh(mut s) }
+}
+
+/// The command menu as the labels that can be renamed or deleted. The label on screen is the
+/// one most likely meant: the cursor starts on it.
+fn le_choose(mut s: Shell, delete: bool) {
+    s.folders_open = false
+    s.prefs_open = false
+    le_forget(mut s.label_desk)
+    s.label_desk.deleting = delete
+    red_palette(mut s, PaletteMode.LabelPick)
+    if triage_searching(s) { return }
+    if le_row_of(s, s.list.scope) is .Some(i) {
+        s.palette.cursor = i
+        pal_clamp(mut s.palette)
+    }
+}
+
+/// Asks the service what deleting the chosen label would do. `reread`: the directory is read
+/// first, so the count stands for the mailbox as it is and for a label that is still there.
+/// A count asked anew puts the question's cursor back on the row that keeps the label.
+fn le_count(mut s: Shell, reread: bool) {
+    let account = s.palette.naming.clone()
+    let label = s.label_desk.label.clone()
+    let asked = s.next_ticket
+    s.next_ticket += 1
+    s.label_desk.asked = asked
+    s.label_desk.tally = LabelTally.Counting
+    if s.palette.mode == PaletteMode.LabelSure {
+        s.palette.cursor = 0
+        s.palette.first = 0
+    }
+    if reread { request(mut s, ReqKind.Directory) }
+    le_ask(mut s, LabelAsk.Impact { account, label, asked })
+}
+
+/// A label chosen: the field its new name is typed in, with the name it has selected, or the
+/// question before it goes, which the service counts first. A label the directory no longer
+/// lists, or lists as not the person's to change, opens nothing and says so.
+fn le_pick(mut s: Shell, id: str, delete: bool) {
+    if le_changing(s) {
+        s.say(LE_WORKING, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    let .Some(i) = s.place_of(id) else {
+        s.say(LE_GONE, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    if !le_can_edit(s, s.dir.places[i]) {
+        s.say(LE_NOT_HERE, .Quiet, "", .Nothing, 5000)
+        return
+    }
+    let name = s.dir.places[i].name.clone()
+    s.palette.naming = s.dir.places[i].account.clone()
+    le_forget(mut s.label_desk)
+    s.label_desk.deleting = delete
+    s.label_desk.label = id.clone()
+    s.label_desk.name = name.clone()
+    if delete {
+        red_palette(mut s, PaletteMode.LabelSure)
+        le_count(mut s, true)
+        return
+    }
+    red_palette(mut s, PaletteMode.LabelName)
+    s.palette.query.set(name)
+    s.palette.query.select(0, name.len())
+    palette_refresh(mut s)
+}
+
+/// Rename, on Return: only the label the field was opened on, and only to a name the
+/// directory shows it can take. The service has the last word (`label_editor_failed`).
+fn le_rename(mut s: Shell, id: str, name: str) {
+    if s.palette.mode != PaletteMode.LabelName || s.label_desk.deleting || s.label_desk.label != id { return }
+    if le_changing(s) {
+        s.say(LE_WORKING, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    let .Some(i) = le_chosen(s) else {
+        s.say(le_missing(s, id), .Quiet, "", .Nothing, 4000)
+        return
+    }
+    let account = s.dir.places[i].account.clone()
+    let from = s.dir.places[i].name.clone()
+    let problem = le_name_problem(s.dir.places, account, id, name)
+    if problem != "" {
+        s.say(problem, .Warn, "", .Nothing, 5000)
+        return
+    }
+    let to = std.text.trim(name)
+    let ticket = s.next_ticket
+    s.next_ticket += 1
+    le_forget(mut s.label_desk)
+    le_ask(mut s, LabelAsk.Rename { account, label: id.clone(), name: to, from, ticket })
+}
+
+/// Delete, confirmed: only the label the question is about, only on the count that question
+/// showed (`asked`), and only while that count still stands (`le_count_now`). Anything else
+/// asks the question again, counted anew, and deletes nothing. What goes to the service is
+/// the count once more: the label is deleted when the service still counts the same.
+fn le_delete(mut s: Shell, id: str, asked: u64) {
+    if s.palette.mode != PaletteMode.LabelSure || !s.label_desk.deleting || s.label_desk.label != id { return }
+    if le_changing(s) {
+        s.say(LE_WORKING, .Quiet, "", .Nothing, 4000)
+        return
+    }
+    let .Some(i) = le_chosen(s) else {
+        s.say(le_missing(s, id), .Quiet, "", .Nothing, 4000)
+        return
+    }
+    let stands: Option<LabelCount> = if asked != 0 && s.label_desk.asked == asked { le_count_now(s) } else { .None }
+    let .Some(count) = stands else {
+        le_pick(mut s, id, true)
+        return
+    }
+    let account = s.dir.places[i].account.clone()
+    let name = s.dir.places[i].name.clone()
+    let ticket = s.next_ticket
+    s.next_ticket += 1
+    // The question is answered: its count confirms nothing a second time.
+    le_forget(mut s.label_desk)
+    le_ask(mut s, LabelAsk.Recount { account, label: id.clone(), name, count, ticket })
+}
+
+/// Every `LabelAct` (`reduce`). None acts through the composer: a message being written keeps
+/// the keys, and the menu does not offer the lane's commands over it.
+pub fn label_editor_reduce(mut s: Shell, act: LabelAct) {
+    if s.draft.open { return }
+    match act {
+        .Choose { delete } => le_choose(mut s, delete)
+        .Pick { id, delete } => le_pick(mut s, id, delete)
+        .Rename { id, name } => le_rename(mut s, id, name)
+        .Delete { id, asked } => le_delete(mut s, id, asked)
+    }
+}
+
+/// Backspace in the menu's empty field goes one step back (`red_palette_edit`): from a
+/// label's name or its question to the labels, from the labels to the commands. True when it did.
+pub fn label_editor_backspace(mut s: Shell, change: ui.FieldChange) -> bool {
+    if !s.palette.open || !le_owns(s.palette.mode) || s.palette.query.value.len() > 0 { return false }
+    if !(change.operation is ui.FieldOperation.Backspace) { return false }
+    if s.palette.mode == PaletteMode.LabelPick {
+        red_palette(mut s, PaletteMode.Commands)
+    } else {
+        // Back in the list, the cursor is on the label the person came from.
+        let delete = s.label_desk.deleting
+        let from = s.label_desk.label.clone()
+        le_choose(mut s, delete)
+        if le_row_of(s, from) is .Some(i) {
+            s.palette.cursor = i
+            pal_clamp(mut s.palette)
+        }
+    }
+    true
+}
+
+/// The directory was read, or the store's revision moved on (`wire_directory`,
+/// `wire_revision`): the lane's menu follows. A label renamed elsewhere shows under its new
+/// name and one that is gone says so; and a question whose count was taken for another
+/// revision of the mailbox, or under another name, is counted again, so what can be
+/// confirmed is always what the service last said of the label as it is.
+pub fn label_editor_follow(mut s: Shell) {
+    if !s.palette.open || !le_owns(s.palette.mode) { return }
+    if s.palette.mode == PaletteMode.LabelSure && le_chosen(s) is .Some(i) {
+        let renamed = s.dir.places[i].name != s.label_desk.name
+        let moved = s.label_desk.tally is .Known { .. } && s.label_desk.counted_rev != s.net.revision
+        if renamed { s.label_desk.name = s.dir.places[i].name.clone() }
+        if renamed || moved { le_count(mut s, false) }
+    }
+    le_show(mut s)
+}
+
+/// The directory as a rename leaves it, before it is read again: the label and every label
+/// nested under it carry the new name, and so does the list's title when one of them is the
+/// place on screen (search's results keep their own).
+fn le_renamed(mut s: Shell, account: str, label: str, from: str, to: str) {
+    let under = "${from}/"
+    for i in 0..s.dir.places.len() {
+        if s.dir.places[i].unified || s.dir.places[i].account != account || s.dir.places[i].role != "custom" { continue }
+        let name = s.dir.places[i].name.clone()
+        let next = ""
+        if s.dir.places[i].id == label {
+            next = to.clone()
+        } else if from.len() > 0 && name.starts_with(under) {
+            let rest = name[from.len()..name.len()].clone()
+            next = "${to}${rest}"
+        }
+        if next == "" { continue }
+        if s.dir.places[i].id == s.list.scope && !triage_searching(s) { s.list.title = next.clone() }
+        s.dir.places[i].name = move next
+    }
+}
+
+/// The inbox a deleted label's list gives way to: its account's own, else every inbox.
+fn le_inbox(s: Shell, account: str) -> Option<u64> {
+    for i in 0..s.dir.places.len() {
+        if !s.dir.places[i].unified && s.dir.places[i].account == account && s.dir.places[i].role == "inbox" { return .Some(i) }
+    }
+    s.place_of("@inboxes")
+}
+
+/// A label the service just deleted. Where its list is the place on screen, that list is of
+/// nothing now: its account's inbox takes its place (as the Rust app goes), and a
+/// conversation read from it is put away. Search's results list all mail and stay as they
+/// are, over that inbox. The answer comes when it comes, so nothing here moves the keys from
+/// where the person has them. A refused delete moves nobody. Then the label leaves the
+/// directory, before it is read again.
+fn le_removed(mut s: Shell, account: str, label: str) {
+    if s.list.scope == label {
+        let home = le_inbox(s, account)
+        s.list.scope = if home is .Some(i) { s.dir.places[i].id.clone() } else { "@inboxes" }
+        s.list.tab = ""
+        s.list.own = ""
+        if !triage_searching(s) {
+            s.list.title = if home is .Some(i) { s.dir.places[i].name.clone() } else { "Inbox" }
+            s.list.tabs.clear()
+            red_leave(mut s)
+            list_load(mut s)
+        }
+    }
+    if s.place_of(label) is .Some(i) { let _ = s.dir.places.remove(i) ?? Place {} }
+    // A pin of it goes with it (inbox_tabs.blood).
+    tabs_label_removed(mut s, label)
+}
+
+/// A change the service made: kept for Z, newest last, and said with its own Undo.
+fn le_done(mut s: Shell, op: i64, ticket: u64, deleted: bool, account: str, label: str, from: str, name: str) {
+    let done = LabelDone { ticket, op, deleted, account: account.clone(), label: label.clone(), from: from.clone(), name: name.clone() }
+    let words = le_done_words(done)
+    if s.label_desk.done.len() >= LE_UNDO_MAX { let _ = s.label_desk.done.remove(0) ?? LabelDone {} }
+    s.label_desk.done.push(move done)
+    s.label_desk.noticed = op
+    s.say(words, .Quiet, "Undo", .UndoLabel, 5000)
+}
+
+/// The answer to one of the lane's commands (`wire_answer`). False for what is not the
+/// answer its command has: the refusal's path then cleans up (`label_editor_failed`).
+pub fn label_editor_answer(mut s: Shell, ask: LabelAsk, tag: str, data: std.json.Value) -> bool {
+    match ask {
+        .Impact { label, asked, .. } => {
+            let .Some(count) = le_read_count(tag, data) else { return false }
+            // A count for a question since put away, or asked again, is nobody's.
+            if s.label_desk.asked != asked || s.label_desk.label != label { return true }
+            s.label_desk.tally = LabelTally.Known { count }
+            s.label_desk.counted_rev = s.net.revision
+            le_show(mut s)
+        }
+        .Rename { account, label, name, from, ticket } => {
+            let .Some(made) = le_read_made(tag, data) else { return false }
+            le_renamed(mut s, account, label, from, name)
+            le_done(mut s, made.undo, ticket, false, account, label, from, name)
+            le_changed(mut s)
+        }
+        .Recount { account, label, name, count, ticket } => {
+            let .Some(now) = le_read_count(tag, data) else { return false }
+            if now != count {
+                // Not what was confirmed: nothing is deleted, and the folders are read again.
+                s.say(le_changed_words(name), .Warn, "", .Nothing, 6000)
+                request(mut s, ReqKind.Directory)
+                return true
+            }
+            // Exactly what was confirmed: the label goes as the very next command, ahead of
+            // anything asked since.
+            let ask_delete = LabelAsk.Delete { account: account.clone(), label: label.clone(), name: name.clone(), ticket }
+            let next = Req { kind: ReqKind.LabelEdit { ask: move ask_delete }, epoch: 0, tries: 2 }
+            try { s.net.queue.insert(0, move next)? } catch { std.NotFound { .. } => () }
+        }
+        .Delete { account, label, name, ticket } => {
+            let .Some(made) = le_read_made(tag, data) else { return false }
+            le_removed(mut s, account, label)
+            le_done(mut s, made.undo, ticket, true, account, label, name, "")
+            le_changed(mut s)
+        }
+        .Undo { done } => {
+            if le_read_made(tag, data) is .None { return false }
+            // A deleted label is back under a new id: the directory read next lists it.
+            if !done.deleted { le_renamed(mut s, done.account, done.label, done.name, done.from) }
+            s.say(le_undone_words(done), .Quiet, "", .Nothing, 3500)
+            le_changed(mut s)
+        }
+    }
+    true
+}
+
+/// An Undo the service could not be asked for goes back where it stood among what Z takes back.
+fn le_put_back(mut s: Shell, done: LabelDone) {
+    let at: u64 = 0
+    while at < s.label_desk.done.len() && s.label_desk.done[at].ticket < done.ticket { at += 1 }
+    try { s.label_desk.done.insert(at, done.clone())? } catch { std.NotFound { .. } => () }
+}
+
+/// One of the lane's commands refused, or answered with what is not its answer (`err` is
+/// then `Null`) (`wire_failed`). Nothing was shown ahead of the answer, so nothing is put
+/// back: the refusal is said in the lane's own words, at the question for a count, and what
+/// the service has now is read again.
+pub fn label_editor_failed(mut s: Shell, ask: LabelAsk, err: std.json.Value) {
+    let fault = le_fault(err)
+    let away = fault == LabelFault.Offline || fault == LabelFault.Closed
+    // The service is away: the lane's own sentence says so, once.
+    if away { wire_down(mut s, fault == LabelFault.Offline, true) }
+    let mood = if away { Mood.Warn } else { Mood.Bad }
+    match ask {
+        .Impact { label, asked, .. } => {
+            if s.label_desk.asked != asked || s.label_desk.label != label { return }
+            s.label_desk.tally = LabelTally.Failed { fault }
+            // A label the service no longer has leaves the directory once that is read.
+            if fault == LabelFault.Stale || fault == LabelFault.Invalid { request(mut s, ReqKind.Directory) }
+            le_show(mut s)
+        }
+        .Rename { .. } | .Recount { .. } | .Delete { .. } => {
+            s.say(le_refusal_words(ask, fault), mood, "", .Nothing, 6000)
+            if !away { le_changed(mut s) }
+        }
+        .Undo { done } => {
+            // Nothing was taken back. Where the service only could not be asked, Z asks again.
+            if away || fault == LabelFault.Busy { le_put_back(mut s, done) }
+            s.say(le_refusal_words(ask, fault), mood, "", .Nothing, 6000)
+            if !away { le_changed(mut s) }
+        }
+    }
+}
+
+/// Takes back the change at `i` of the history: asked of the service, whose answer says what
+/// came back. Until then nothing claims it did.
+fn le_take_back(mut s: Shell, i: u64) {
+    let done = s.label_desk.done.remove(i) ?? LabelDone {}
+    if done.op == 0 { return }
+    s.label_desk.noticed = 0
+    if s.notice.does == NoticeDo.UndoLabel { s.notice.on = false }
+    le_ask(mut s, LabelAsk.Undo { done })
+}
+
+/// Z (`red_undo`): the newest label change, when it is newer than the newest mail action Z
+/// could take back (`floor`, its ticket; 0 when there is none) and than a message still in
+/// its hold. A change still on its way to the service is the newest of all: it can be taken
+/// back once it is made, and nothing older is taken back ahead of it. True when Z was the
+/// lane's.
+pub fn label_editor_undo(mut s: Shell, floor: u64) -> bool {
+    let pending = le_pending(s)
+    if pending > floor && (s.net.held_send == 0 || pending > s.net.held_ticket) {
+        s.say(LE_WORKING, .Quiet, "", .Nothing, 3000)
+        return true
+    }
+    let n = s.label_desk.done.len()
+    if n == 0 { return false }
+    let ticket = s.label_desk.done[n - 1].ticket
+    if ticket < floor { return false }
+    if s.net.held_send != 0 && ticket < s.net.held_ticket { return false }
+    le_take_back(mut s, n - 1)
+    true
+}
+
+/// The notice's Undo (`red_notice`): the change that notice told of, wherever it stands in
+/// the history by now.
+pub fn label_editor_notice_undo(mut s: Shell) {
+    let op = s.label_desk.noticed
+    if op == 0 { return }
+    if le_pending(s) != 0 {
+        s.say(LE_WORKING, .Quiet, "", .Nothing, 3000)
+        return
+    }
+    for i in 0..s.label_desk.done.len() {
+        if s.label_desk.done[i].op == op {
+            le_take_back(mut s, i)
+            return
+        }
+    }
+}

@@ -1,0 +1,284 @@
+/// net: the service's sockets. One readiness queue over the caller's listener and every accepted
+/// connection, each held by descriptor number in a slot. This is the only file that touches the
+/// kernel: it moves bytes and reports readiness, and knows nothing of HTTP or WebSocket.
+namespace depot
+
+const NET_ACCEPT_TRIES: u64 = 64
+const NET_RETRY_MS: u64 = 100
+const NET_READ: u64 = 16_384
+
+/// What one ready event is about.
+@derive(Eq, Show, Copy)
+pub enum Ready {
+    /// Connections wait on the listener: call `accept` until it answers `Empty`.
+    Listener
+    /// Connection `slot` can be read (`readable`), can take bytes (`writable`), or its peer hung
+    /// up or the queue lost it (`gone`).
+    Peer { slot: u64, readable: bool, writable: bool, gone: bool }
+    /// Nothing to do: a slot released earlier this turn, or a wake that names no descriptor.
+    Stale
+}
+
+/// One answer of `accept`.
+@derive(Eq, Show, Copy)
+pub enum Accepted {
+    /// A new connection in `slot`, non-blocking and watched for reading.
+    Peer { slot: u64 }
+    /// Nothing more to take this turn.
+    Empty
+}
+
+pub struct Sockets {
+    priv poll: std.sys.Poller
+    /// The caller's listener, by number: watched, never closed here. `-1` once stopped.
+    priv listener: i32
+    /// Each slot's descriptor, `-1` while the slot is free.
+    priv fds: Vec<i32>
+    /// The readiness each slot is watched for (`std.sys.READABLE | std.sys.WRITABLE`).
+    priv watching: Vec<u8>
+    priv free: Vec<u64>
+    /// Slots released this turn: reusable only after `end_turn`.
+    priv closed: Vec<u64>
+    priv ready: Vec<std.sys.PollEvent>
+    /// One bounded read buffer shared by all connections (see `net_recv`).
+    priv scratch: std.bytes.Bytes
+    priv open: u64
+    priv max: u64
+    /// When the listener may be watched again after the kernel refused a descriptor; 0: no pause.
+    priv resume_ms: u64
+}
+
+fn net_live(s: Sockets, slot: u64) -> bool {
+    slot < s.fds.len() && s.fds[slot] >= 0
+}
+
+/// Watches `listener` (switched to non-blocking) on a new queue. At most `max` connections are
+/// held; one accepted past that is closed at once.
+pub fn Sockets.open(listener: std.os.Fd, max: u64) -> Sockets needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poll: std.sys.Poller = std.sys.Poll.open()?
+    try {
+        std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.interest(std.sys.READABLE))?
+    } catch {
+        err => {
+            std.sys.Poll.close(mut poll) ?? ()
+            fail err
+        }
+    }
+    Sockets {
+        poll, listener: listener.borrow().raw_fd(), fds: [], watching: [], free: [], closed: [],
+        ready: Vec.with_capacity(std.sys.POLL_BATCH), scratch: std.bytes.Bytes.with_capacity(NET_READ),
+        open: 0, max, resume_ms: 0,
+    }
+}
+
+/// Closes every connection still held and the queue. The listener stays open and the caller's.
+pub fn Sockets.close(mut s: Sockets) needs { std.sys.Net, std.sys.Poll } {
+    for slot in 0..s.fds.len() { s.release(slot) }
+    s.stop_listening()
+    s.ready.clear()
+    std.sys.Poll.close(mut s.poll) ?? ()
+}
+
+/// Waits until a descriptor is ready or the monotonic clock reads `until_ms` (`None`: until one
+/// is), and answers how many events `ready` can now name. A paused listener's resume time ends
+/// the wait as well, and the listener is watched again once it has passed.
+pub fn Sockets.wait(mut s: Sockets, now_ms: u64, until_ms: Option<u64>) -> u64 needs { std.sys.Poll } fails { std.sys.IoError } {
+    let delay: Option<u64> = if until_ms is .Some(at) { .Some(at.saturating_sub(now_ms)) } else { .None }
+    if s.resume_ms != 0 && now_ms >= s.resume_ms {
+        s.resume_ms = try {
+            std.sys.Poll.register(mut s.poll, s.listener, std.sys.Token { raw: 0 }, std.sys.interest(std.sys.READABLE))?
+            0
+        } catch {
+            std.sys.IoError { .. } => now_ms.checked_add(NET_RETRY_MS) ?? std.u64.MAX
+        }
+    }
+    if s.resume_ms != 0 {
+        let left: u64 = if s.resume_ms > now_ms { s.resume_ms - now_ms } else { NET_RETRY_MS }
+        delay = .Some(std.num.min(left, delay ?? std.u64.MAX))
+    }
+    let timeout: Option<u64> = if delay is .Some(ms) { .Some(ms.checked_mul(1_000_000) ?? std.u64.MAX) } else { .None }
+    std.sys.Poll.wait(mut s.poll, mut s.ready, timeout)?
+}
+
+/// Event `i` of the last `wait`.
+pub fn Sockets.ready(s: Sockets, i: u64) -> Ready {
+    if i >= s.ready.len() { return .Stale }
+    let ev: std.sys.PollEvent = s.ready[i]
+    if ev.token.raw == 0 { return .Listener }
+    if ev.token == std.sys.WAKE_TOKEN { return .Stale }
+    let slot: u64 = ev.token.raw - 1
+    if !net_live(s, slot) { return .Stale }
+    .Peer { slot, readable: ev.readable, writable: ev.writable, gone: ev.hangup || ev.error }
+}
+
+/// Lend the listener for one call. Only the new descriptor changes hands.
+fn net_accept(listener: i32) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let f: std.os.Fd = std.os.from_raw(listener)
+    defer { let _ = std.os.into_raw(move f) }
+    let peer: std.os.Fd = std.sys.Net.accept_nonblocking(f)?
+    std.os.into_raw(move peer)
+}
+
+/// Takes the next waiting connection into a slot. Past `max` it is closed at once and the next
+/// one is tried. A kernel out of descriptors pauses the listener for a moment and answers `Empty`.
+/// Fails only when the listener itself is broken.
+pub fn Sockets.accept(mut s: Sockets, now_ms: u64) -> Accepted needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    if s.listener < 0 || s.resume_ms != 0 { return .Empty }
+    for _i in 0..NET_ACCEPT_TRIES {
+        let raw: i32 = try { net_accept(s.listener)? } catch {
+            err => {
+                let code: i32 = http.errno_of(err)
+                if code == std.os.EAGAIN { return .Empty }
+                if code == std.os.EINTR || code == std.os.ECONNABORTED || code == std.os.EPROTO || code == std.os.ECONNRESET || code == std.os.EINVAL {
+                    continue
+                }
+                if code == std.os.EMFILE || code == std.os.ENFILE || code == std.os.ENOBUFS || code == std.os.ENOMEM {
+                    // A level-triggered listener must be off the queue throughout the pause.
+                    std.sys.Poll.deregister(mut s.poll, s.listener)?
+                    s.resume_ms = now_ms.checked_add(NET_RETRY_MS) ?? std.u64.MAX
+                    return .Empty
+                }
+                fail std.sys.io_of(code, "listener")
+            }
+        }
+        if s.open >= s.max {
+            std.sys.Net.close(move std.os.from_raw(raw)) ?? ()
+            continue
+        }
+        let slot: u64 = if s.free.len() > 0 { s.free[s.free.len() - 1] } else { s.fds.len() }
+        try {
+            std.sys.Poll.register(mut s.poll, raw, std.sys.Token { raw: slot + 1 }, std.sys.interest(std.sys.READABLE))?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close(move std.os.from_raw(raw)) ?? ()
+                continue
+            }
+        }
+        // Only a watched socket consumes a slot.
+        if slot == s.fds.len() {
+            s.fds.push(raw)
+            s.watching.push(std.sys.READABLE)
+        } else {
+            s.free.truncate(s.free.len() - 1)
+            s.fds[slot] = raw
+            s.watching[slot] = std.sys.READABLE
+        }
+        s.open += 1
+        return .Peer { slot }
+    }
+    .Empty
+}
+
+/// Stops watching the listener for good: no connection is taken after this.
+pub fn Sockets.stop_listening(mut s: Sockets) needs { std.sys.Poll } {
+    if s.listener < 0 { return }
+    std.sys.Poll.deregister(mut s.poll, s.listener) ?? ()
+    s.listener = -1
+    s.resume_ms = 0
+}
+
+/// `recv_upto` reserves a minimum: the host may fill the entire spare tail. Read directly when
+/// that fits this turn, otherwise offer only `chunk` spare bytes, even for a short last read.
+fn net_recv(f: std.os.Fd, mut rx: std.bytes.Bytes, mut scratch: std.bytes.Bytes, left: u64) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let chunk: u64 = std.num.min(left, NET_READ)
+    let spare: u64 = rx.cap() - rx.len()
+    if spare >= chunk && spare <= left { return std.sys.Net.recv_upto(f, mut rx, chunk)? }
+    let start: u64 = scratch.cap() - chunk
+    scratch.resize(start, 0)
+    let n: u64 = std.sys.Net.recv_upto(f, mut scratch, chunk)?
+    rx.push_bytes(scratch.view_range(start, start + n))
+    scratch.truncate_zeroize(start)
+    n
+}
+
+/// A short transfer still counts. A pending end or error is reported again by the queue.
+fn net_progress(n: u64, otherwise: http.Flow) -> http.Flow {
+    if n > 0 { .Moved { n } } else { otherwise }
+}
+
+fn net_error(err: std.sys.IoError) -> http.Flow {
+    let code: i32 = http.errno_of(err)
+    if code == std.os.EAGAIN || code == std.os.EINTR { .Blocked } else { .Failed }
+}
+
+/// Reads from `slot` onto the end of `rx` until `budget` bytes arrived or the socket has no more
+/// now. `Moved` says how many, `Blocked` none yet, `Ended` the peer's clean end with nothing
+/// read, `Failed` a broken socket.
+pub fn Sockets.read(mut s: Sockets, slot: u64, mut rx: std.bytes.Bytes, budget: u64) -> http.Flow needs { std.sys.Net } {
+    if !net_live(s, slot) { return .Failed }
+    let f: std.os.Fd = std.os.from_raw(s.fds[slot])
+    defer { let _ = std.os.into_raw(move f) }
+    let total: u64 = 0
+    while total < budget {
+        let n: u64 = try { net_recv(f, mut rx, mut s.scratch, budget - total)? } catch {
+            err => return net_progress(total, net_error(err))
+        }
+        if n == 0 { return net_progress(total, .Ended) }
+        total += n
+    }
+    net_progress(total, .Blocked)
+}
+
+/// Writes `tx[from..]` to `slot` until it is out or the socket is full. `Moved` says how many
+/// bytes it took, `Blocked` none, `Failed` (or `Ended`) a broken socket.
+pub fn Sockets.write(mut s: Sockets, slot: u64, tx: std.bytes.Bytes, from: u64) -> http.Flow needs { std.sys.Net } {
+    if !net_live(s, slot) || from > tx.len() { return .Failed }
+    let f: std.os.Fd = std.os.from_raw(s.fds[slot])
+    defer { let _ = std.os.into_raw(move f) }
+    let at: u64 = from
+    while at < tx.len() {
+        let n: u64 = try { std.sys.Net.send_from(f, tx, at)? } catch {
+            err => return net_progress(at - from, net_error(err))
+        }
+        if n == 0 { return net_progress(at - from, .Ended) }
+        at += n
+    }
+    net_progress(at - from, .Blocked)
+}
+
+/// Watches `slot` for `bits` (`std.sys.READABLE`, `std.sys.WRITABLE` or both), asking the queue
+/// only when that changed. False when the queue refuses: the caller releases the slot.
+pub fn Sockets.watch(mut s: Sockets, slot: u64, bits: u8) -> bool needs { std.sys.Poll } {
+    if !net_live(s, slot) || bits == 0 || (bits & (std.sys.READABLE | std.sys.WRITABLE)) != bits { return false }
+    if s.watching[slot] == bits { return true }
+    try {
+        std.sys.Poll.modify(mut s.poll, s.fds[slot], std.sys.Token { raw: slot + 1 }, std.sys.interest(bits))?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    s.watching[slot] = bits
+    true
+}
+
+/// Ends our side of `slot`: the peer reads what was written, then a clean end.
+pub fn Sockets.shutdown(mut s: Sockets, slot: u64) needs { std.sys.Net } {
+    if !net_live(s, slot) { return }
+    let f: std.os.Fd = std.os.from_raw(s.fds[slot])
+    defer { let _ = std.os.into_raw(move f) }
+    std.sys.Net.shutdown_write(f) ?? ()
+}
+
+/// Closes `slot`'s descriptor and forgets it. The slot is handed out again only after `end_turn`,
+/// so a later event of this turn cannot reach a connection accepted into it meanwhile.
+pub fn Sockets.release(mut s: Sockets, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !net_live(s, slot) { return }
+    let raw: i32 = s.fds[slot]
+    std.sys.Poll.deregister(mut s.poll, raw) ?? ()
+    std.sys.Net.close(move std.os.from_raw(raw)) ?? ()
+    s.fds[slot] = -1
+    s.watching[slot] = 0
+    s.closed.push(slot)
+    s.open -= 1
+}
+
+/// Ends a turn: the slots released during it may be used again.
+pub fn Sockets.end_turn(mut s: Sockets) {
+    for slot in s.closed { s.free.push(slot) }
+    s.closed.clear()
+}
+
+/// Connections held now.
+pub fn Sockets.count(s: Sockets) -> u64 {
+    s.open
+}

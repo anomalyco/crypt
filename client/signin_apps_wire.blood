@@ -1,0 +1,73 @@
+/// The worker's sign-in app list and the accounts still using an app. Both
+/// answers are read strictly, all or nothing. Client IDs are never read.
+namespace crypt
+
+/// An unused app has an empty list. A refusal to remove one must name someone.
+priv fn sir_accounts(row: std.json.Value, least: u64) -> Option<Vec<str>> {
+    let .List { items } = field(row, "accounts") else { return .None }
+    if items.len() < least || items.len() > 64 { return .None }
+    let names: Vec<str> = []
+    for i in 0..items.len() {
+        let .Str { value } = items.get(i) else { return .None }
+        if value == "" || value.len() > 512 { return .None }
+        names.push(value.clone())
+    }
+    .Some(move names)
+}
+
+/// Read one entry, checking its ID against all earlier rows.
+priv fn sir_row(row: std.json.Value, kept: Vec<SignInApp>) -> Option<SignInApp> {
+    if !(row is .Object { .. }) { return .None }
+    let .Str { value: id } = field(row, "id") else { return .None }
+    if id == "" || id.len() > 256 { return .None }
+    for app in kept { if app.id == id { return .None } }
+    let .Str { value: name } = field(row, "name") else { return .None }
+    if name == "" || name.len() > 400 { return .None }
+    let .Str { value: kind } = field(row, "provider") else { return .None }
+    if kind != "google" && kind != "microsoft" { return .None }
+    let google = kind == "google"
+    let .Bool { value: internal } = field(row, "internal") else { return .None }
+    if !google && internal { return .None }
+
+    // Both members must be present even when the worker wrote null.
+    let raw_tenant = std.json.Value.get(row, "tenant") ?? return .None
+    let tenant = ""
+    if google {
+        if !(raw_tenant is .Null) { return .None }
+    } else {
+        let .Str { value } = raw_tenant else { return .None }
+        if value == "" || value.len() > 128 { return .None }
+        tenant = value.clone()
+    }
+    let raw_domain = std.json.Value.get(row, "domain") ?? return .None
+    let domain = ""
+    // The worker names an organization only for a client that is one's alone, and never as "" or "*".
+    if raw_domain is .Str { value } {
+        if !internal || value == "" || value == "*" || value.len() > 255 { return .None }
+        domain = value.clone()
+    } else if !(raw_domain is .Null) { return .None }
+
+    let .Some(accounts) = sir_accounts(row, 0) else { return .None }
+    .Some(SignInApp {
+        id: id.clone(), name: name.clone(), google, tenant, internal, domain, accounts: move accounts
+    })
+}
+
+/// Keep the worker's order, including an empty list when it has no entries.
+pub fn sia_read_list(tag: str, data: std.json.Value) -> Option<Vec<SignInApp>> {
+    if tag != "SignInClients" { return .None }
+    let .List { items } = data else { return .None }
+    if items.len() > SIA_LIST_MAX { return .None }
+    let apps: Vec<SignInApp> = []
+    for i in 0..items.len() {
+        let .Some(app) = sir_row(items.get(i), apps) else { return .None }
+        apps.push(move app)
+    }
+    .Some(move apps)
+}
+
+/// A removal left the entry in place because these accounts still use it.
+pub fn sia_read_using(tag: str, data: std.json.Value) -> Option<Vec<str>> {
+    if tag != "GoogleClientInUse" || !(data is .Object { .. }) { return .None }
+    sir_accounts(data, 1)
+}

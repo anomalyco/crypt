@@ -1,0 +1,245 @@
+/// Activity: the durable event feed `WatchEvents` reads, and what the grouped mail actions over
+/// located conversations and exact messages share (`SubmitMailBatch`, `BulkParts`,
+/// `TrashMessages`). An event is a fact this store saw happen; nothing here invents a mail
+/// server's answer. The handlers are in activity_events.blood, activity_batch.blood and
+/// activity_parts.blood.
+namespace post
+
+/// The feed's kinds, as the wire names them (`WatchEvent.type`): mail that came in, a send the
+/// account's server took, a send it refused, and an account's trouble beginning or ending.
+pub const ACTIVITY_NEW: str = "message.new"
+pub const ACTIVITY_SENT: str = "message.sent"
+pub const ACTIVITY_SEND_FAILED: str = "send.failed"
+pub const ACTIVITY_TROUBLE: str = "account.trouble"
+
+/// The `account.trouble` detail that says the trouble is over. An account with no such event
+/// yet counts as recovered.
+pub const ACTIVITY_RECOVERED: str = "recovered"
+
+/// The most events one `WatchEvents` answers.
+pub const ACTIVITY_PAGE_MAX: u64 = 100
+
+/// The most conversations one `SubmitMailBatch` names.
+pub const ACTIVITY_BATCH_MAX: u64 = 500
+
+/// The most rows a `SubmitMailBatch` preview describes.
+pub const ACTIVITY_PREVIEW_ROWS: u64 = 10
+
+/// The columns of an event row, in the order `activity_read_event` reads them.
+pub const ACTIVITY_COLUMNS: str = "seq, kind, account, at_ms, message, thread, operation, detail"
+
+/// The feed. `seq` orders it and is never given out twice (AUTOINCREMENT keeps the newest in
+/// `sqlite_sequence`), so removing an account takes its events with it and the high-water mark
+/// still never goes back. `kind` is the wire's type. `message` and `thread` are the message and
+/// conversation an event is about, `operation` the outbox row of a send, `detail` why a send
+/// failed or what troubles an account. A message is new once: `activity_record` looks before
+/// it tells one, and the unique index holds it to that.
+priv const DDL_ACTIVITY: str = "CREATE TABLE IF NOT EXISTS watch_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    at_ms INTEGER NOT NULL,
+    message TEXT,
+    thread TEXT,
+    operation INTEGER,
+    detail TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS watch_events_new ON watch_events (account, message) WHERE kind = 'message.new';
+CREATE INDEX IF NOT EXISTS watch_events_kind ON watch_events (account, kind, seq);
+CREATE TRIGGER IF NOT EXISTS watch_submission AFTER UPDATE OF state ON outbox
+WHEN old.state != new.state AND new.state IN ('accepted','rejected') BEGIN
+    INSERT INTO watch_events(account, kind, at_ms, message, thread, operation, detail)
+    VALUES(new.account, CASE new.state WHEN 'accepted' THEN 'message.sent' ELSE 'send.failed' END,
+        coalesce(new.settled_ms, new.due_ms), coalesce(new.remote, new.filed), new.conversation, new.id, new.failure);
+END;"
+
+/// Backfill once, not on every open: even an ignored AUTOINCREMENT insert
+/// would advance the cursor of an otherwise idle account.
+pub fn init_activity(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec("BEGIN IMMEDIATE")?
+    errdefer rollback_quiet(mut db)
+    let existing = has_row(mut db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='watch_events'", [])?
+    db.exec(DDL_ACTIVITY)?
+    db.exec("CREATE TABLE IF NOT EXISTS inbox_trouble (
+        account TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL, since_ms INTEGER NOT NULL, attempts INTEGER NOT NULL
+    ) WITHOUT ROWID")?
+    if !existing {
+        db.exec("INSERT OR IGNORE INTO watch_events(account,kind,at_ms,message,thread)
+            SELECT m.account,'message.new',a.arrived_ms,m.id,m.thread
+            FROM arrivals a JOIN messages m ON m.rid=a.rid WHERE NOT m.from_me ORDER BY a.seq;
+            INSERT INTO watch_events(account,kind,at_ms,message,thread,operation,detail)
+            SELECT account, CASE state WHEN 'accepted' THEN 'message.sent' ELSE 'send.failed' END,
+                coalesce(settled_ms,due_ms),coalesce(remote,filed),conversation,id,failure
+            FROM outbox WHERE state IN ('accepted','rejected') ORDER BY id;")?
+    }
+    db.exec("COMMIT")?
+}
+
+/// Whether this command changes the store: `TrashMessages` always, `SubmitMailBatch` unless it
+/// is a preview, which only reads. `run` asks before it opens the command's transaction.
+pub fn activity_writes(name: str, args: std.json.Value) -> bool {
+    if name == "TrashMessages" { return true }
+    if name != "SubmitMailBatch" { return false }
+    match field(args, "preview") {
+        .Bool { value } => !value,
+        _ => true,
+    }
+}
+
+/// One event of the feed: the wire's `WatchEvent`.
+pub struct activity_Event {
+    seq: i64
+    kind: str
+    account: str
+    at_ms: i64
+    message: Option<str>
+    thread: Option<str>
+    operation: Option<i64>
+    detail: Option<str>
+}
+
+/// A text column of the statement's row; None when it is NULL.
+pub fn activity_col_text(st: sqlite.Stmt, col: u32) -> Option<str> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if st.is_null(col)? { return .None }
+    .Some(st.text(col)?)
+}
+
+/// An integer column of the statement's row; None when it is NULL.
+pub fn activity_col_int(st: sqlite.Stmt, col: u32) -> Option<i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if st.is_null(col)? { return .None }
+    .Some(st.int(col)?)
+}
+
+/// The event in the statement's row, selected as `ACTIVITY_COLUMNS`.
+pub fn activity_read_event(st: sqlite.Stmt) -> activity_Event needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    activity_Event {
+        seq: st.int(0)?,
+        kind: st.text(1)?,
+        account: st.text(2)?,
+        at_ms: st.int(3)?,
+        message: activity_col_text(st, 4)?,
+        thread: activity_col_text(st, 5)?,
+        operation: activity_col_int(st, 6)?,
+        detail: activity_col_text(st, 7)?,
+    }
+}
+
+/// Writes one event as the wire's `WatchEvent` object.
+pub fn activity_write_event(e: activity_Event, mut out: Out) {
+    out.obj()
+    out.field_int("seq", e.seq)
+    out.field_text("type", e.kind)
+    out.field_text("account", e.account)
+    out.field_int("at_ms", e.at_ms)
+    out.field_opt_text("message_id", e.message)
+    out.field_opt_text("conversation_id", e.thread)
+    out.field_opt_int("operation", e.operation)
+    out.field_opt_text("detail", e.detail)
+    out.end_obj()
+}
+
+/// The feed's high-water mark: the newest `seq` ever given out, 0 before the first event. A
+/// subscriber that starts here misses nothing that comes after.
+pub fn activity_watermark(mut db: sqlite.Db) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    get_int(mut db, "SELECT seq FROM sqlite_sequence WHERE name = 'watch_events'", [])?
+}
+
+/// Appends one event inside the caller's transaction and answers whether a row was written.
+/// Nothing is written for an account that does not exist. A `message.new` is written only for
+/// a message that account has in the store, and only once. What is not written takes no `seq`
+/// either (the row is never offered to the unique index), so the high-water mark moves only
+/// with a real event. An event is not mail: the mail revision stays where it is.
+pub fn activity_record(mut db: sqlite.Db, kind: str, account: str, at_ms: u64, message: Option<str>, thread: Option<str>, operation: Option<i64>, detail: Option<str>) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "INSERT INTO watch_events (account, kind, at_ms, message, thread, operation, detail)
+        SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE EXISTS (SELECT 1 FROM accounts WHERE id = ?1)
+        AND (?2 <> 'message.new' OR (
+            EXISTS (SELECT 1 FROM messages WHERE account = ?1 AND id = ?4)
+            AND NOT EXISTS (SELECT 1 FROM watch_events WHERE account = ?1 AND message = ?4 AND kind = 'message.new')))",
+        [.Text(account.clone()), .Text(kind.clone()), .UInt(at_ms), text_or_null(message), text_or_null(thread), int_or_null(operation), text_or_null(detail)])?
+    db.changes() > 0
+}
+
+/// Mail came in: `message.new`, once per message however often it is told, and only for a
+/// message the account has in the store. `in_store` tells it for every message it files as an
+/// arrival that is not the person's own, read or unread and wherever it was filed, so a watcher
+/// still hears of mail that is read or moved before it asks.
+pub fn activity_note_arrival(mut db: sqlite.Db, account: str, message: str, thread: str, at_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    activity_record(mut db, ACTIVITY_NEW, account, at_ms, .Some(message.clone()), .Some(thread.clone()), .None, .None)?
+}
+
+/// How one conversation of a `SubmitMailBatch` went: the wire's `MailBatchOutcome`. Every
+/// `Done` of one batch is under the batch's one op.
+pub enum activity_Outcome {
+    Done
+    Unchanged
+    NotFound
+    NoInbox
+    Failed { fault: Fault }
+}
+
+/// Writes one outcome; `op` is the batch's op, which a `Done` names.
+pub fn activity_write_outcome(o: activity_Outcome, op: i64, mut out: Out) {
+    match o {
+        .Done => {
+            out.obj()
+            out.field_int("Done", op)
+            out.end_obj()
+        },
+        .Unchanged => out.text("Unchanged"),
+        .NotFound => out.text("NotFound"),
+        .NoInbox => out.text("NoInbox"),
+        .Failed { fault } => {
+            out.obj()
+            out.key("Failed")
+            out.fault(fault)
+            out.end_obj()
+        },
+    }
+}
+
+/// The account that has the conversation `thread`: the first in sidebar order, as `Locate`
+/// answers. None when no account has it. The accounts are walked and each asked by its own
+/// key (CROSS JOIN keeps that order), so a batch of ids never scans every conversation.
+pub fn activity_owner(mut db: sqlite.Db, thread: str) -> Option<str> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    find_text(mut db, "SELECT a.id FROM accounts a CROSS JOIN threads t WHERE t.account = a.id AND t.id = ?1 ORDER BY a.ordinal, a.id LIMIT 1", [.Text(thread.clone())])?
+}
+
+/// The account's inbox; None when it has none (a return to the inbox then answers `NoInbox`).
+pub fn activity_inbox(mut db: sqlite.Db, account: str) -> Option<str> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    find_text(mut db, "SELECT id FROM mailboxes WHERE account = ?1 AND role = 'inbox' ORDER BY id LIMIT 1", [.Text(account.clone())])?
+}
+
+/// The conversation's list row wherever it is now: as All mail shows it, else Spam, else
+/// Trash (the order the service reads a hit's row in).
+pub fn activity_hit_row(mut db: sqlite.Db, account: str, thread: str) -> Option<q_SummaryData> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let all_box: str = mailbox_id(account, "all")
+    if q_load_summary(mut db, all_box, "all", account, thread)? is .Some(row) {
+        return .Some(row)
+    }
+    let junk_box: str = mailbox_id(account, "junk")
+    if q_load_summary(mut db, junk_box, "junk", account, thread)? is .Some(row) {
+        return .Some(row)
+    }
+    let trash_box: str = mailbox_id(account, "trash")
+    q_load_summary(mut db, trash_box, "trash", account, thread)?
+}
+
+/// Makes planned changes one undoable op, the way every bulk mail action does: the `ops` row
+/// (kind 'mail'), each change applied and kept with the message's state before and after, each
+/// touched conversation refreshed once, and the mail revision moved on once. `changes` holds
+/// at least one change, at most one per message, each a real difference from the message's
+/// state now (as `ch_plan_thread` and `ch_push_change` make them); `touched` is the distinct
+/// conversations they are in. Answers the op, which `UndoMail` takes back whole.
+pub fn activity_commit(mut db: sqlite.Db, verb: str, dest: str, scope_id: str, changes: Vec<ch_Change>, touched: Vec<Key>, now_ms: u64) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let op: i64 = ch_insert_op(mut db, "mail", verb, dest, scope_id, now_ms, touched.len().to_i64())?
+    for c in changes {
+        ch_apply_one(mut db, op, c)?
+    }
+    wi_note(mut db, op, now_ms)?
+    for k in touched {
+        refresh_thread(mut db, k.account, k.id)?
+    }
+    let _ = bump(mut db)?
+    op
+}

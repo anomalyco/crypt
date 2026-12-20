@@ -1,0 +1,1617 @@
+/// Messages as native reader documents: plain text set through the same Paper renderer as HTML,
+/// node-budget fitting and splitting across every block kind without losing text or link runs,
+/// and web/mail link safety checks before anything opens.
+namespace crypt
+
+const RICH_PLAIN_CAP: u64 = 1048576
+const RICH_URL_CAP: u64 = 4096
+const RICH_URL_INPUT_CAP: u64 = 12288
+
+fn rich_noop_press(_link: u32) -> Option<Act> {
+    .Some(Act.Noop)
+}
+
+fn rich_cut_utf8(text: str, max_bytes: u64) -> u64 {
+    if text.len() <= max_bytes { return text.len() }
+    let end = max_bytes
+    while end > 0 && (text.byte(end) & 192) == 128 { end -= 1 }
+    end
+}
+
+fn rich_push_escaped(mut out: std.bytes.Bytes, text: str, from: u64, to: u64) {
+    let i = from
+    while i < to {
+        let start = i
+        while i < to {
+            let b = text.byte(i)
+            if b == '&' || b == '<' || b == '>' || b == '"' { break }
+            i += 1
+        }
+        if i > start {
+            out.push_str(text[start..i])
+        }
+        if i < to {
+            let b = text.byte(i)
+            if b == '&' { out.push_str("&amp;") }
+            else if b == '<' { out.push_str("&lt;") }
+            else if b == '>' { out.push_str("&gt;") }
+            else { out.push_str("&quot;") }
+            i += 1
+        }
+    }
+}
+
+fn rich_count_byte(text: str, from: u64, to: u64, target: u8) -> u64 {
+    let count: u64 = 0
+    for i in from..to {
+        if text.byte(i) == target { count += 1 }
+    }
+    count
+}
+
+fn rich_is_word_prev(b: u8) -> bool {
+    paper.is_alpha(b) || paper.is_digit(b) || b == '_'
+}
+
+fn rich_scan_url(text: str, start: u64, limit: u64) -> u64 {
+    // What follows the scheme has to begin a host. It is looked at before the scan, so a line
+    // made of bare schemes costs nothing for each of them.
+    let scheme_len: u64 = if paper.word_at(text, start, "https://") { 8 } else { 7 }
+    if start + scheme_len >= limit { return start }
+    let first_host = text.byte(start + scheme_len)
+    if first_host == '/' || first_host == '?' || first_host == '#' || first_host == '@' || first_host == ':' {
+        return start
+    }
+    let end = start
+    while end < limit {
+        let b = text.byte(end)
+        if b <= 32 || b == 127 || b == '<' || b == '>' || b == '"' { break }
+        if b == 194 && end + 1 < limit && text.byte(end + 1) == 160 { break }
+        end += 1
+    }
+    // Trailing punctuation stays outside, and so does a closing bracket with no opening one
+    // inside. The brackets are counted once: only a closing one is ever taken off the end.
+    let round = rich_count_byte(text, start, end, '(')
+    let round_closed = rich_count_byte(text, start, end, ')')
+    let square = rich_count_byte(text, start, end, '[')
+    let square_closed = rich_count_byte(text, start, end, ']')
+    let curly = rich_count_byte(text, start, end, '{')
+    let curly_closed = rich_count_byte(text, start, end, '}')
+    while end > start {
+        let last = text.byte(end - 1)
+        if last == '.' || last == ',' || last == ';' || last == ':' || last == '!' || last == '?' {
+            end -= 1
+        } else if last == ')' && round < round_closed {
+            end -= 1
+            round_closed -= 1
+        } else if last == ']' && square < square_closed {
+            end -= 1
+            square_closed -= 1
+        } else if last == '}' && curly < curly_closed {
+            end -= 1
+            curly_closed -= 1
+        } else {
+            break
+        }
+    }
+    if end <= start + scheme_len { return start }
+    end
+}
+
+fn rich_is_mail_local(b: u8) -> bool {
+    paper.is_alpha(b) || paper.is_digit(b) || b == '.' || b == '_' || b == '%' || b == '+' || b == '-'
+}
+
+fn rich_scan_mail(text: str, start: u64, limit: u64) -> u64 {
+    if start >= limit || text.byte(start) == '.' { return start }
+    let j = start
+    let prev_dot = false
+    while j < limit && rich_is_mail_local(text.byte(j)) {
+        if text.byte(j) == '.' {
+            if prev_dot { return start }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+        j += 1
+    }
+    if j <= start || prev_dot || j >= limit || text.byte(j) != '@' { return start }
+    let dom_start = j + 1
+    if dom_start >= limit { return start }
+    let z = dom_start
+    while z < limit {
+        let b = text.byte(z)
+        if !(paper.is_alpha(b) || paper.is_digit(b) || b == '-' || b == '.') { break }
+        z += 1
+    }
+    while z > dom_start && (text.byte(z - 1) == '.' || text.byte(z - 1) == '-') { z -= 1 }
+    if z <= dom_start || z - start > 254 { return start }
+    if z < limit && text.byte(z) == '@' { return start }
+    if text.byte(dom_start) == '.' || text.byte(dom_start) == '-' { return start }
+
+    let dots: u64 = 0
+    let last_dot = dom_start
+    let label_start = dom_start
+    for k in dom_start..z {
+        let b = text.byte(k)
+        if b == '.' {
+            if k == label_start || text.byte(k - 1) == '-' { return start }
+            if k + 1 < z && text.byte(k + 1) == '-' { return start }
+            dots += 1
+            last_dot = k
+            label_start = k + 1
+        }
+    }
+    if dots == 0 || last_dot + 3 > z { return start }
+    for k in (last_dot + 1)..z {
+        if !paper.is_alpha(text.byte(k)) { return start }
+    }
+    z
+}
+
+fn rich_plain_line(mut out: std.bytes.Bytes, text: str, from: u64, to: u64) {
+    let i = from
+    let at_start = true
+    while i < to {
+        let b = text.byte(i)
+        if b == ' ' || b == '\t' {
+            let spaces: u64 = 0
+            while i < to && (text.byte(i) == ' ' || text.byte(i) == '\t') {
+                spaces += if text.byte(i) == '\t' { 4 } else { 1 }
+                i += 1
+            }
+            if i < to {
+                if at_start || spaces >= 2 {
+                    for _k in 0..spaces { out.push_str("&nbsp;") }
+                } else {
+                    out.push_byte(' ')
+                }
+            }
+            continue
+        }
+        at_start = false
+
+        if (i == from || !rich_is_word_prev(text.byte(i - 1)))
+            && (paper.word_at(text, i, "https://") || paper.word_at(text, i, "http://")) {
+            let url_end = rich_scan_url(text, i, to)
+            if url_end > i {
+                out.push_str("<a href=\"")
+                rich_push_escaped(mut out, text, i, url_end)
+                out.push_str("\">")
+                rich_push_escaped(mut out, text, i, url_end)
+                out.push_str("</a>")
+                i = url_end
+                continue
+            }
+        }
+
+        if rich_is_mail_local(b)
+            && (i == from || (!rich_is_mail_local(text.byte(i - 1)) && text.byte(i - 1) != '@' && text.byte(i - 1) != '/')) {
+            let mail_end = rich_scan_mail(text, i, to)
+            if mail_end > i {
+                out.push_str("<a href=\"mailto:")
+                rich_push_escaped(mut out, text, i, mail_end)
+                out.push_str("\">")
+                rich_push_escaped(mut out, text, i, mail_end)
+                out.push_str("</a>")
+                i = mail_end
+                continue
+            }
+        }
+
+        if b == '&' {
+            out.push_str("&amp;")
+            i += 1
+        } else if b == '<' {
+            out.push_str("&lt;")
+            i += 1
+        } else if b == '>' {
+            out.push_str("&gt;")
+            i += 1
+        } else if b == '"' {
+            out.push_str("&quot;")
+            i += 1
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+}
+
+/// Plain text as the HTML `paper.render` reads: paragraphs at blank lines, line breaks at single
+/// line ends, nested `blockquote`s for leading `>` markers, and linked web and mail addresses.
+pub fn plain_html(text: str) -> str {
+    let limit = rich_cut_utf8(text, RICH_PLAIN_CAP)
+    if limit == 0 { return "" }
+    let out = std.bytes.Bytes.with_capacity(limit + 64)
+    let cur_quote: u8 = 0
+    let in_para = false
+    let at: u64 = 0
+
+    while at < limit {
+        let line_end = at
+        while line_end < limit && text.byte(line_end) != '\n' && text.byte(line_end) != '\r' {
+            line_end += 1
+        }
+        let next_at: u64 = if line_end >= limit {
+            limit
+        } else if text.byte(line_end) == '\r' && line_end + 1 < limit && text.byte(line_end + 1) == '\n' {
+            line_end + 2
+        } else {
+            line_end + 1
+        }
+
+        let pos = at
+        let depth: u8 = 0
+        while pos < line_end && text.byte(pos) == '>' && depth < paper.MAX_QUOTE {
+            depth += 1
+            pos += 1
+            if pos < line_end && text.byte(pos) == ' ' { pos += 1 }
+        }
+
+        let content_end = line_end
+        while content_end > pos && (text.byte(content_end - 1) == ' ' || text.byte(content_end - 1) == '\t') {
+            content_end -= 1
+        }
+
+        if content_end == pos {
+            if in_para {
+                out.push_str("</p>")
+                in_para = false
+            }
+            while cur_quote > depth {
+                out.push_str("</blockquote>")
+                cur_quote -= 1
+            }
+        } else {
+            if depth != cur_quote {
+                if in_para {
+                    out.push_str("</p>")
+                    in_para = false
+                }
+                while cur_quote > depth {
+                    out.push_str("</blockquote>")
+                    cur_quote -= 1
+                }
+                while cur_quote < depth {
+                    out.push_str("<blockquote>")
+                    cur_quote += 1
+                }
+            }
+            if !in_para {
+                out.push_str("<p>")
+                in_para = true
+            } else {
+                out.push_str("<br>")
+            }
+            rich_plain_line(mut out, text, pos, content_end)
+        }
+        at = next_at
+    }
+
+    if in_para { out.push_str("</p>") }
+    while cur_quote > 0 {
+        out.push_str("</blockquote>")
+        cur_quote -= 1
+    }
+    out.to_str() ?? ""
+}
+
+/// What a message reads as: its HTML through `paper.render` when that yields blocks, else its
+/// plain text set through `plain_html` and `paper.render` (marked `truncated` when cut at 1 MiB).
+pub fn rich_render(html: str, text: str) -> (paper.Document, bool) {
+    if html.len() > 0 {
+        let doc = paper.render(html)
+        if doc.blocks.len() > 0 { return (doc, true) }
+    }
+    let cut = text.len() > RICH_PLAIN_CAP
+    let doc = paper.render(plain_html(text))
+    if cut { doc.truncated = true }
+    (doc, false)
+}
+
+fn rich_mark_pt(doc: paper.Document, b: paper.Block) -> f32 {
+    let pt: f32 = paper.BODY_SIZE.to_f32()
+    if b.run_n > 0 && b.run_at.to_u64() < doc.runs.len() {
+        let size = paper.run_points(doc.runs[b.run_at.to_u64()], b.kind)
+        pt = if size < 11.0 { 11.0 } else if size > 17.0 { 17.0 } else { size }
+    }
+    pt
+}
+
+fn rich_num_mark_w(doc: paper.Document, b: paper.Block, n: u32) -> f32 {
+    let digits: f32 = 1.0
+    let rem = n / 10
+    while rem > 0 {
+        digits += 1.0
+        rem = rem / 10
+    }
+    let w = (digits * 0.63 + 0.29) * rich_mark_pt(doc, b) + 8.0
+    if w > 22.0 { w } else { 22.0 }
+}
+
+fn rich_extra_list_ind(doc: paper.Document, block: u64) -> f32 {
+    if block >= doc.blocks.len() { return 0.0 }
+    let b = doc.blocks[block]
+    let depth: u64 = if b.indent > paper.MAX_INDENT { paper.MAX_INDENT.to_u64() } else { b.indent.to_u64() }
+    if depth == 0 { return 0.0 }
+    let full_ind: f32 = 0.0
+    let solo_ind: f32 = 0.0
+    for level in 1..depth + 1 {
+        let solo_w: f32 = if b.indent.to_u64() == level {
+            if b.marker is .Number { n } { rich_num_mark_w(doc, b, n) } else { 22.0 }
+        } else {
+            22.0
+        }
+        solo_ind += solo_w
+
+        let start = block
+        while start > 0 && doc.blocks[start - 1].quote == b.quote && doc.blocks[start - 1].indent.to_u64() >= level {
+            start -= 1
+        }
+        let need: f32 = 22.0
+        let j = start
+        while j < doc.blocks.len() {
+            let bj = doc.blocks[j]
+            if bj.quote != b.quote || bj.indent.to_u64() < level { break }
+            if bj.indent.to_u64() == level {
+                if bj.marker is .Number { n } {
+                    let w = rich_num_mark_w(doc, bj, n)
+                    if w > need { need = w }
+                }
+            }
+            j += 1
+        }
+        full_ind += need
+    }
+    if full_ind > solo_ind { full_ind - solo_ind } else { 0.0 }
+}
+
+@derive(Copy)
+struct RichRunFacts {
+    need_link: bool = false
+    need_img: bool = false
+    has_tint: bool = false
+}
+
+fn rich_copy_runs(
+    doc: paper.Document,
+    mut out_runs: Vec<paper.Run>,
+    lo: u64,
+    hi: u64,
+    base: u32,
+    span_len: u32,
+    last_run_end_override: u32,
+    mut facts: RichRunFacts
+) {
+    for k in lo..hi {
+        if k >= doc.runs.len() { break }
+        let r = doc.runs[k]
+        let rs: u32 = if r.start <= base { 0 } else if r.start - base > span_len { span_len } else { r.start - base }
+        let raw_end: u32 = if last_run_end_override > 0 && k + 1 == hi && last_run_end_override < r.end {
+            last_run_end_override
+        } else {
+            r.end
+        }
+        let re: u32 = if raw_end <= base { 0 } else if raw_end - base > span_len { span_len } else { raw_end - base }
+        let live = r.link > 0 && (r.link - 1).to_u64() < doc.links.len() && doc.links[(r.link - 1).to_u64()].kind.opens()
+        let img = r.image > 0 && (r.image - 1).to_u64() < doc.images.len()
+        if live { facts.need_link = true }
+        if img { facts.need_img = true }
+        if r.color != 0 || r.fill != 0 { facts.has_tint = true }
+        out_runs.push(paper.Run {
+            start: rs,
+            end: re,
+            flags: r.flags,
+            size: r.size,
+            color: r.color,
+            fill: r.fill,
+            link: if live { 1 } else { 0 },
+            image: if img { 1 } else { 0 }
+        })
+    }
+}
+
+fn rich_block_cost_in(
+    mut v: ui.slab.View<Act>,
+    doc: paper.Document,
+    b: paper.Block,
+    extra_ind: f32,
+    last_run_end_override: u32,
+    table_rows_override: u32
+) -> u64 {
+    if b.start > b.end || b.end.to_u64() > doc.text.len() { return 3 }
+    let base = b.start
+    let span_len = b.end - base
+    let gap: u8 = if b.gap == 0 && (b.quote > 0 || paper.has_color(b.fill)) { paper.GAP_HALF } else { b.gap }
+    let scratch = paper.Document.new()
+    scratch.text = doc.text[b.start.to_u64()..b.end.to_u64()].clone()
+    let facts = RichRunFacts { has_tint: paper.has_color(b.fill) }
+
+    match b.kind {
+        .Rule => {
+            scratch.blocks.push(paper.Block { start: 0, end: 0, run_at: 0, run_n: 0, gap, ..b })
+        }
+        .Table { table } => {
+            let t_ix = table.to_u64()
+            if t_ix < doc.tables.len() {
+                let t = doc.tables[t_ix]
+                let rows_u32: u32 = if table_rows_override > 0 && table_rows_override <= t.rows {
+                    table_rows_override
+                } else {
+                    t.rows
+                }
+                let total_cells = rows_u32.to_u64() * t.cols.to_u64()
+                let c_at = t.cell_at.to_u64()
+                if t.cols > 0 && rows_u32 > 0 && c_at + total_cells <= doc.cells.len() {
+                    for ci in 0..total_cells {
+                        let cell = doc.cells[c_at + ci]
+                        let cs: u32 = if cell.start <= base { 0 } else if cell.start - base > span_len { span_len } else { cell.start - base }
+                        let ce: u32 = if cell.end <= base { 0 } else if cell.end - base > span_len { span_len } else { cell.end - base }
+                        let cr_at = scratch.runs.len().to_u32()
+                        let clo = cell.run_at.to_u64()
+                        rich_copy_runs(
+                            doc, mut scratch.runs, clo, clo + cell.run_n.to_u64(),
+                            base, span_len, 0, mut facts
+                        )
+                        let cr_n = (scratch.runs.len() - cr_at.to_u64()).to_u32()
+                        scratch.cells.push(paper.Cell {
+                            start: cs,
+                            end: ce,
+                            run_at: cr_at,
+                            run_n: cr_n,
+                            head: cell.head,
+                            align: cell.align
+                        })
+                    }
+                    let head_clamped: u32 = if t.head > rows_u32 { rows_u32 } else { t.head }
+                    scratch.tables.push(paper.Table {
+                        cols: t.cols,
+                        rows: rows_u32,
+                        cell_at: 0,
+                        head: head_clamped,
+                        ruled: t.ruled
+                    })
+                }
+            }
+            scratch.blocks.push(paper.Block {
+                kind: paper.BlockKind.Table { table: 0 },
+                start: 0,
+                end: span_len,
+                run_at: 0,
+                run_n: 0,
+                gap,
+                ..b
+            })
+        }
+        _ => {
+            let rlo = b.run_at.to_u64()
+            rich_copy_runs(
+                doc, mut scratch.runs, rlo, rlo + b.run_n.to_u64(),
+                base, span_len, last_run_end_override, mut facts
+            )
+            let rn = scratch.runs.len().to_u32()
+            scratch.blocks.push(paper.Block {
+                start: 0,
+                end: span_len,
+                run_at: 0,
+                run_n: rn,
+                gap,
+                ..b
+            })
+        }
+    }
+
+    if facts.need_link {
+        scratch.links.push(paper.Link { href: "https://x.ab", kind: paper.LinkKind.Web, host: "x.ab" })
+    }
+    if facts.need_img {
+        scratch.images.push(paper.Image { src: "cid:x", alt: "x", kind: paper.ImageKind.Part, shown: true })
+    }
+
+    let w_lo = std.num.max<f32>(160.0, 320.0 - extra_ind)
+    let w_hi = std.num.max<f32>(160.0, 720.0 - extra_ind)
+    v.begin()
+    paper.draw_links(mut v, scratch, w_lo, true, rich_noop_press)
+    let best = v.decl.len()
+    v.begin()
+    paper.draw_links(mut v, scratch, w_hi, true, rich_noop_press)
+    if v.decl.len() > best { best = v.decl.len() }
+    if facts.has_tint && scratch.runs.len() > 1 {
+        v.begin()
+        paper.draw_links(mut v, scratch, w_lo, false, rich_noop_press)
+        if v.decl.len() > best { best = v.decl.len() }
+        v.begin()
+        paper.draw_links(mut v, scratch, w_hi, false, rich_noop_press)
+        if v.decl.len() > best { best = v.decl.len() }
+    }
+    best + 1
+}
+
+/// The nodes block `block` of `doc` declares when drawn by `paper.draw_links`, never under.
+pub fn rich_cost(doc: paper.Document, block: u64) -> u64 {
+    if block >= doc.blocks.len() { return 0 }
+    let extra = rich_extra_list_ind(doc, block)
+    let v = ui.slab.View.new<Act>(256, 320.0, 600.0)
+    rich_block_cost_in(mut v, doc, doc.blocks[block], extra, 0, 0)
+}
+
+@derive(Copy)
+struct RichSplit {
+    head: paper.Block
+    head_cost: u64
+    tail: paper.Block
+}
+
+fn rich_insert_run_and_shift(
+    mut doc: paper.Document,
+    mut rest: Vec<paper.Block>,
+    skip_rest_idx: u64,
+    insert_at: u64,
+    run: paper.Run
+) {
+    let n = doc.runs.len()
+    doc.runs.push(run)
+    let j = n
+    while j > insert_at {
+        doc.runs[j] = doc.runs[j - 1]
+        j -= 1
+    }
+    doc.runs[insert_at] = run
+
+    let ins = insert_at.to_u32()
+    for blk in mut doc.blocks {
+        if blk.run_at >= ins { blk.run_at += 1 }
+    }
+    for ri in 0..rest.len() {
+        if ri != skip_rest_idx && rest[ri].run_at >= ins {
+            rest[ri].run_at += 1
+        }
+    }
+    for cell in mut doc.cells {
+        if cell.run_at >= ins { cell.run_at += 1 }
+    }
+}
+
+fn rich_remove_run_and_shift(
+    mut doc: paper.Document,
+    mut rest: Vec<paper.Block>,
+    skip_rest_idx: u64,
+    remove_at: u64
+) {
+    let n = doc.runs.len()
+    if remove_at >= n { return }
+    for j in remove_at..(n - 1) {
+        doc.runs[j] = doc.runs[j + 1]
+    }
+    doc.runs.truncate(n - 1)
+
+    let rem = remove_at.to_u32()
+    for blk in mut doc.blocks {
+        if blk.run_at > rem { blk.run_at -= 1 }
+    }
+    for ri in 0..rest.len() {
+        if ri != skip_rest_idx && rest[ri].run_at > rem {
+            rest[ri].run_at -= 1
+        }
+    }
+    for cell in mut doc.cells {
+        if cell.run_at > rem { cell.run_at -= 1 }
+    }
+}
+
+fn rich_run_boundary_cut(doc: paper.Document, b: paper.Block, keep_runs: u64) -> u32 {
+    let r_lo = b.run_at.to_u64()
+    let last_head = doc.runs[r_lo + keep_runs - 1]
+    let first_tail = doc.runs[r_lo + keep_runs]
+    if last_head.image > 0 && last_head.end < first_tail.start {
+        return last_head.end + 1
+    }
+    if first_tail.image > 0 && last_head.end < first_tail.start {
+        return first_tail.start - 1
+    }
+    last_head.end
+}
+
+fn rich_snap_cut(text: str, lo: u64, hi: u64, raw: u64) -> u64 {
+    if lo >= hi { return 0 }
+    let first = std.text.next_grapheme(text, lo)
+    if first >= hi { return 0 }
+    let p = if raw <= first { first } else if raw >= hi { hi - 1 } else { raw }
+    while p > lo && (text.byte(p) & 192) == 128 { p -= 1 }
+    if p <= lo { p = first }
+    if p >= hi { return 0 }
+
+    // Align to a grapheme boundary when adjacent to multibyte scalars.
+    if p > lo && (text.byte(p - 1) >= 128 || text.byte(p) >= 128) {
+        let g_back = if p > lo + 16 { p - 16 } else { lo }
+        while g_back > lo && (text.byte(g_back) & 192) == 128 { g_back -= 1 }
+        let g = g_back
+        while g < hi {
+            let nx = std.text.next_grapheme(text, g)
+            if nx >= p {
+                p = if nx < hi { nx } else { g }
+                break
+            }
+            g = nx
+        }
+        if p <= lo || p >= hi { p = first }
+    }
+
+    let back = p
+    let back_lim = if p > lo + 48 { p - 48 } else { lo }
+    while back > back_lim {
+        if text.byte(back - 1) == ' ' && text.byte(back) != ' ' {
+            return back
+        }
+        back -= 1
+    }
+    let fwd = p
+    while fwd < hi && text.byte(fwd) == ' ' { fwd += 1 }
+    if fwd < hi && fwd <= p + 32 { return fwd }
+    p
+}
+
+fn rich_split_inside_run(
+    mut v: ui.slab.View<Act>,
+    mut doc: paper.Document,
+    mut rest: Vec<paper.Block>,
+    skip_rest_idx: u64,
+    b: paper.Block,
+    keep_runs: u64,
+    rem_budget: u64,
+    must_advance: bool
+) -> Option<RichSplit> {
+    let r_idx = b.run_at.to_u64() + keep_runs
+    if r_idx >= doc.runs.len() { return .None }
+    let r = doc.runs[r_idx]
+    if r.image > 0 || r.start >= r.end { return .None }
+    let lo = r.start.to_u64()
+    let hi = r.end.to_u64()
+    let min_cut = rich_snap_cut(doc.text, lo, hi, lo + 1)
+    if min_cut == 0 { return .None }
+
+    let try_min = paper.Block { end: min_cut.to_u32(), run_n: (keep_runs + 1).to_u32(), ..b }
+    let min_cost = rich_block_cost_in(mut v, doc, try_min, 0.0, min_cut.to_u32(), 0)
+    if min_cost > rem_budget {
+        if !must_advance || keep_runs > 0 { return .None }
+        let old_end = r.end
+        doc.runs[r_idx].end = min_cut.to_u32()
+        let tail_run = paper.Run { start: min_cut.to_u32(), end: old_end, ..r }
+        rich_insert_run_and_shift(mut doc, mut rest, skip_rest_idx, r_idx + 1, tail_run)
+        let head_blk = paper.Block { end: min_cut.to_u32(), run_n: (keep_runs + 1).to_u32(), ..b }
+        let tail_blk = paper.Block {
+            kind: b.kind,
+            start: min_cut.to_u32(),
+            end: b.end,
+            run_at: (r_idx + 1).to_u32(),
+            run_n: b.run_n - keep_runs.to_u32(),
+            quote: b.quote,
+            indent: b.indent,
+            marker: paper.Marker.None,
+            align: b.align,
+            gap: paper.GAP_NONE,
+            fill: b.fill
+        }
+        return .Some(RichSplit { head: head_blk, head_cost: min_cost, tail: tail_blk })
+    }
+
+    let best_cut = min_cut
+    let best_cost = min_cost
+    let step: u64 = 64
+    let over_raw = hi
+    while lo + step < hi {
+        let cand = rich_snap_cut(doc.text, lo, hi, lo + step)
+        if cand > best_cut {
+            let try_b = paper.Block { end: cand.to_u32(), run_n: (keep_runs + 1).to_u32(), ..b }
+            let c = rich_block_cost_in(mut v, doc, try_b, 0.0, cand.to_u32(), 0)
+            if c <= rem_budget {
+                best_cut = cand
+                best_cost = c
+            } else {
+                over_raw = cand
+                break
+            }
+        }
+        step = step * 2
+    }
+
+    let s_lo = best_cut
+    let s_hi = over_raw
+    for _iter in 0..10u64 {
+        if s_lo + 64 >= s_hi || best_cost + 32 >= rem_budget { break }
+        let mid_raw = s_lo + (s_hi - s_lo) / 2
+        let cand = rich_snap_cut(doc.text, lo, hi, mid_raw)
+        if cand <= s_lo || cand >= s_hi { break }
+        let try_b = paper.Block { end: cand.to_u32(), run_n: (keep_runs + 1).to_u32(), ..b }
+        let c = rich_block_cost_in(mut v, doc, try_b, 0.0, cand.to_u32(), 0)
+        if c <= rem_budget {
+            best_cut = cand
+            best_cost = c
+            s_lo = cand
+        } else {
+            s_hi = cand
+        }
+    }
+
+    let old_end = r.end
+    doc.runs[r_idx].end = best_cut.to_u32()
+    let tail_run = paper.Run { start: best_cut.to_u32(), end: old_end, ..r }
+    rich_insert_run_and_shift(mut doc, mut rest, skip_rest_idx, r_idx + 1, tail_run)
+    let head_blk = paper.Block { end: best_cut.to_u32(), run_n: (keep_runs + 1).to_u32(), ..b }
+    let tail_blk = paper.Block {
+        kind: b.kind,
+        start: best_cut.to_u32(),
+        end: b.end,
+        run_at: (r_idx + 1).to_u32(),
+        run_n: b.run_n - keep_runs.to_u32(),
+        quote: b.quote,
+        indent: b.indent,
+        marker: paper.Marker.None,
+        align: b.align,
+        gap: paper.GAP_NONE,
+        fill: b.fill
+    }
+    .Some(RichSplit { head: head_blk, head_cost: best_cost, tail: tail_blk })
+}
+
+fn rich_split_inline(
+    mut v: ui.slab.View<Act>,
+    mut doc: paper.Document,
+    mut rest: Vec<paper.Block>,
+    skip_rest_idx: u64,
+    b: paper.Block,
+    rem_budget: u64,
+    must_advance: bool
+) -> Option<RichSplit> {
+    let total_runs = b.run_n.to_u64()
+    if total_runs == 0 { return .None }
+    if total_runs == 1 {
+        return rich_split_inside_run(mut v, mut doc, mut rest, skip_rest_idx, b, 0, rem_budget, must_advance)
+    }
+
+    let cut1 = rich_run_boundary_cut(doc, b, 1)
+    let try1 = paper.Block { end: cut1, run_n: 1, ..b }
+    let cost1 = rich_block_cost_in(mut v, doc, try1, 0.0, 0, 0)
+    if cost1 > rem_budget {
+        if rich_split_inside_run(mut v, mut doc, mut rest, skip_rest_idx, b, 0, rem_budget, must_advance) is .Some(sp) {
+            return .Some(sp)
+        }
+        if !must_advance { return .None }
+        let tail_blk = paper.Block {
+            kind: b.kind,
+            start: cut1,
+            end: b.end,
+            run_at: b.run_at + 1,
+            run_n: b.run_n - 1,
+            quote: b.quote,
+            indent: b.indent,
+            marker: paper.Marker.None,
+            align: b.align,
+            gap: paper.GAP_NONE,
+            fill: b.fill
+        }
+        return .Some(RichSplit { head: try1, head_cost: cost1, tail: tail_blk })
+    }
+
+    let best_m: u64 = 1
+    let best_cost = cost1
+    let step: u64 = 2
+    let over_m = total_runs
+    while step < total_runs {
+        let cut_m = rich_run_boundary_cut(doc, b, step)
+        let try_m = paper.Block { end: cut_m, run_n: step.to_u32(), ..b }
+        let c = rich_block_cost_in(mut v, doc, try_m, 0.0, 0, 0)
+        if c <= rem_budget {
+            best_m = step
+            best_cost = c
+        } else {
+            over_m = step
+            break
+        }
+        step = step * 2
+    }
+
+    let m_lo = best_m
+    let m_hi = over_m
+    while m_lo + 1 < m_hi {
+        let mid = m_lo + (m_hi - m_lo) / 2
+        let cut_m = rich_run_boundary_cut(doc, b, mid)
+        let try_m = paper.Block { end: cut_m, run_n: mid.to_u32(), ..b }
+        let c = rich_block_cost_in(mut v, doc, try_m, 0.0, 0, 0)
+        if c <= rem_budget {
+            best_m = mid
+            best_cost = c
+            m_lo = mid
+        } else {
+            m_hi = mid
+        }
+    }
+
+    // If the next run itself is over-long and plenty of budget remains, split inside it.
+    let next_r = doc.runs[b.run_at.to_u64() + best_m]
+    if best_cost + 64 < rem_budget && next_r.image == 0 && next_r.end > next_r.start + 256 {
+        if rich_split_inside_run(mut v, mut doc, mut rest, skip_rest_idx, b, best_m, rem_budget, false) is .Some(sp) {
+            return .Some(sp)
+        }
+    }
+
+    let final_cut = rich_run_boundary_cut(doc, b, best_m)
+    let head_blk = paper.Block { end: final_cut, run_n: best_m.to_u32(), ..b }
+    let tail_blk = paper.Block {
+        kind: b.kind,
+        start: final_cut,
+        end: b.end,
+        run_at: b.run_at + best_m.to_u32(),
+        run_n: b.run_n - best_m.to_u32(),
+        quote: b.quote,
+        indent: b.indent,
+        marker: paper.Marker.None,
+        align: b.align,
+        gap: paper.GAP_NONE,
+        fill: b.fill
+    }
+    .Some(RichSplit { head: head_blk, head_cost: best_cost, tail: tail_blk })
+}
+
+fn rich_link_has_other_run(doc: paper.Document, link_id: u32, except_idx: u64) -> bool {
+    if link_id == 0 { return true }
+    for i in 0..doc.runs.len() {
+        if i != except_idx && doc.runs[i].link == link_id { return true }
+    }
+    false
+}
+
+fn rich_pre_nl_valid(doc: paper.Document, b: paper.Block, nl: u32) -> bool {
+    if b.run_n == 0 { return false }
+    let r_lo = b.run_at.to_u64()
+    let r_hi = r_lo + b.run_n.to_u64()
+    if r_hi > doc.runs.len() { return false }
+    if doc.runs[r_lo].start >= nl { return false }
+    if doc.runs[r_hi - 1].end <= nl + 1 { return false }
+    for m in r_lo..r_hi {
+        let r = doc.runs[m]
+        if r.start == nl && r.end == nl + 1 {
+            if r.image > 0 || !rich_link_has_other_run(doc, r.link, m) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn rich_split_pre(
+    mut v: ui.slab.View<Act>,
+    mut doc: paper.Document,
+    mut rest: Vec<paper.Block>,
+    skip_rest_idx: u64,
+    b: paper.Block,
+    rem_budget: u64,
+    must_advance: bool
+) -> Option<RichSplit> {
+    if b.start + 2 >= b.end || b.end.to_u64() > doc.text.len() { return .None }
+    let nls: Vec<u32> = []
+    for pos in (b.start.to_u64() + 1)..(b.end.to_u64() - 1) {
+        if doc.text.byte(pos) == '\n' && rich_pre_nl_valid(doc, b, pos.to_u32()) {
+            nls.push(pos.to_u32())
+        }
+    }
+    if nls.len() == 0 { return .None }
+
+    let nl0 = nls[0]
+    let try0 = paper.Block { end: nl0, ..b }
+    let cost0 = rich_block_cost_in(mut v, doc, try0, 0.0, nl0, 0)
+    if cost0 > rem_budget && !must_advance { return .None }
+
+    let best_k: u64 = 0
+    if cost0 <= rem_budget {
+        let step: u64 = 1
+        let over_k = nls.len()
+        while step < nls.len() {
+            let nl = nls[step]
+            let c = rich_block_cost_in(mut v, doc, paper.Block { end: nl, ..b }, 0.0, nl, 0)
+            if c <= rem_budget {
+                best_k = step
+            } else {
+                over_k = step
+                break
+            }
+            step = step * 2
+        }
+        let k_lo = best_k
+        let k_hi = over_k
+        while k_lo + 1 < k_hi {
+            let mid = k_lo + (k_hi - k_lo) / 2
+            let nl = nls[mid]
+            let c = rich_block_cost_in(mut v, doc, paper.Block { end: nl, ..b }, 0.0, nl, 0)
+            if c <= rem_budget {
+                best_k = mid
+                k_lo = mid
+            } else {
+                k_hi = mid
+            }
+        }
+    }
+
+    let nl = nls[best_k]
+    let r_lo = b.run_at.to_u64()
+    let r_hi = r_lo + b.run_n.to_u64()
+    let m = r_lo
+    while m < r_hi && doc.runs[m].end <= nl { m += 1 }
+
+    let head_run_n: u32 = 0
+    let tail_run_at: u32 = 0
+    let tail_run_n: u32 = 0
+
+    if m < r_hi && doc.runs[m].start < nl + 1 && doc.runs[m].end > nl {
+        let r_mid = doc.runs[m]
+        if r_mid.start < nl && r_mid.end > nl + 1 {
+            let old_end = r_mid.end
+            doc.runs[m].end = nl
+            let tail_run = paper.Run { start: nl + 1, end: old_end, ..r_mid }
+            rich_insert_run_and_shift(mut doc, mut rest, skip_rest_idx, m + 1, tail_run)
+            head_run_n = (m + 1 - r_lo).to_u32()
+            tail_run_at = (m + 1).to_u32()
+            tail_run_n = (r_hi - m).to_u32()
+        } else if r_mid.start == nl && r_mid.end > nl + 1 {
+            doc.runs[m].start = nl + 1
+            if r_mid.link > 0 && (r_mid.link - 1).to_u64() < doc.links.len() {
+                let lix = (r_mid.link - 1).to_u64()
+                if doc.links[lix].start == nl { doc.links[lix].start = nl + 1 }
+            }
+            head_run_n = (m - r_lo).to_u32()
+            tail_run_at = m.to_u32()
+            tail_run_n = (r_hi - m).to_u32()
+        } else if r_mid.start < nl && r_mid.end == nl + 1 {
+            doc.runs[m].end = nl
+            if r_mid.link > 0 && (r_mid.link - 1).to_u64() < doc.links.len() {
+                let lix = (r_mid.link - 1).to_u64()
+                if doc.links[lix].end == nl + 1 { doc.links[lix].end = nl }
+            }
+            head_run_n = (m + 1 - r_lo).to_u32()
+            tail_run_at = (m + 1).to_u32()
+            tail_run_n = (r_hi - (m + 1)).to_u32()
+        } else {
+            rich_remove_run_and_shift(mut doc, mut rest, skip_rest_idx, m)
+            head_run_n = (m - r_lo).to_u32()
+            tail_run_at = m.to_u32()
+            tail_run_n = (r_hi - 1 - m).to_u32()
+        }
+    } else {
+        head_run_n = (m - r_lo).to_u32()
+        tail_run_at = m.to_u32()
+        tail_run_n = (r_hi - m).to_u32()
+    }
+
+    let head_blk = paper.Block { end: nl, run_n: head_run_n, ..b }
+    let tail_blk = paper.Block {
+        kind: b.kind,
+        start: nl + 1,
+        end: b.end,
+        run_at: tail_run_at,
+        run_n: tail_run_n,
+        quote: b.quote,
+        indent: b.indent,
+        marker: paper.Marker.None,
+        align: b.align,
+        gap: paper.GAP_NONE,
+        fill: b.fill
+    }
+    let exact_cost = rich_block_cost_in(mut v, doc, head_blk, 0.0, 0, 0)
+    .Some(RichSplit { head: head_blk, head_cost: exact_cost, tail: tail_blk })
+}
+
+fn rich_split_table(
+    mut v: ui.slab.View<Act>,
+    mut doc: paper.Document,
+    b: paper.Block,
+    table: u32,
+    rem_budget: u64,
+    must_advance: bool
+) -> Option<RichSplit> {
+    let t_ix = table.to_u64()
+    if t_ix >= doc.tables.len() { return .None }
+    let t = doc.tables[t_ix]
+    let total_rows = t.rows.to_u64()
+    let cols = t.cols.to_u64()
+    if total_rows <= 1 || cols == 0 || t.cell_at.to_u64() + total_rows * cols > doc.cells.len() {
+        return .None
+    }
+
+    let end1 = doc.cells[t.cell_at.to_u64() + cols - 1].end
+    let cost1 = rich_block_cost_in(mut v, doc, paper.Block { end: end1, ..b }, 0.0, 0, 1)
+    if cost1 > rem_budget && !must_advance { return .None }
+
+    let best_rows: u64 = 1
+    let best_cost = cost1
+    if cost1 <= rem_budget {
+        let step: u64 = 2
+        let over_rows = total_rows
+        while step < total_rows {
+            let end_r = doc.cells[t.cell_at.to_u64() + step * cols - 1].end
+            let c = rich_block_cost_in(mut v, doc, paper.Block { end: end_r, ..b }, 0.0, 0, step.to_u32())
+            if c <= rem_budget {
+                best_rows = step
+                best_cost = c
+            } else {
+                over_rows = step
+                break
+            }
+            step = step * 2
+        }
+        let r_lo = best_rows
+        let r_hi = over_rows
+        while r_lo + 1 < r_hi {
+            let mid = r_lo + (r_hi - r_lo) / 2
+            let end_r = doc.cells[t.cell_at.to_u64() + mid * cols - 1].end
+            let c = rich_block_cost_in(mut v, doc, paper.Block { end: end_r, ..b }, 0.0, 0, mid.to_u32())
+            if c <= rem_budget {
+                best_rows = mid
+                best_cost = c
+                r_lo = mid
+            } else {
+                r_hi = mid
+            }
+        }
+    }
+
+    let kr = best_rows.to_u32()
+    let tail_cell_at = t.cell_at + kr * t.cols
+    let tail_rows = t.rows - kr
+    doc.tables[t_ix].rows = kr
+    if doc.tables[t_ix].head > kr { doc.tables[t_ix].head = kr }
+    let tail_tbl_id = doc.tables.len().to_u32()
+    doc.tables.push(paper.Table {
+        cols: t.cols,
+        rows: tail_rows,
+        cell_at: tail_cell_at,
+        head: 0,
+        ruled: t.ruled
+    })
+    let last_head_cell = doc.cells[(tail_cell_at - 1).to_u64()]
+    let head_blk = paper.Block {
+        end: last_head_cell.end,
+        run_at: last_head_cell.run_at + last_head_cell.run_n,
+        run_n: 0,
+        ..b
+    }
+    let tail_blk = paper.Block {
+        kind: paper.BlockKind.Table { table: tail_tbl_id },
+        start: doc.cells[tail_cell_at.to_u64()].start,
+        end: b.end,
+        run_at: b.run_at,
+        run_n: 0,
+        quote: b.quote,
+        indent: b.indent,
+        marker: paper.Marker.None,
+        align: b.align,
+        gap: paper.GAP_NONE,
+        fill: b.fill
+    }
+    .Some(RichSplit { head: head_blk, head_cost: best_cost, tail: tail_blk })
+}
+
+fn rich_split_block(
+    mut v: ui.slab.View<Act>,
+    mut doc: paper.Document,
+    mut rest: Vec<paper.Block>,
+    skip_rest_idx: u64,
+    b: paper.Block,
+    rem_budget: u64,
+    must_advance: bool
+) -> Option<RichSplit> {
+    match b.kind {
+        .Para | .Heading { level: _ } => rich_split_inline(mut v, mut doc, mut rest, skip_rest_idx, b, rem_budget, must_advance)
+        .Pre => rich_split_pre(mut v, mut doc, mut rest, skip_rest_idx, b, rem_budget, must_advance)
+        .Table { table } => rich_split_table(mut v, mut doc, b, table, rem_budget, must_advance)
+        .Rule => .None
+    }
+}
+
+fn rich_exceeds_budget(mut v: ui.slab.View<Act>, doc: paper.Document, b: paper.Block, budget: u64) -> bool {
+    if b.start >= b.end || b.end.to_u64() > doc.text.len() { return false }
+    match b.kind {
+        .Pre => {
+            let nls: u64 = 0
+            for i in b.start.to_u64()..b.end.to_u64() {
+                if doc.text.byte(i) == '\n' {
+                    nls += 1
+                    if nls >= budget { return true }
+                }
+            }
+            false
+        }
+        .Table { table } => {
+            let tix = table.to_u64()
+            if tix >= doc.tables.len() { return false }
+            let t = doc.tables[tix]
+            t.rows.to_u64() * (1 + t.cols.to_u64()) > budget
+        }
+        .Para | .Heading { level: _ } => {
+            let margin = if budget > 32 { budget + 32 } else { 64 }
+            if b.run_n.to_u64() > 640 {
+                let cut_m = rich_run_boundary_cut(doc, b, 640)
+                let try_m = paper.Block { end: cut_m, run_n: 640, ..b }
+                if rich_block_cost_in(mut v, doc, try_m, 0.0, 0, 0) > margin { return true }
+            }
+            if b.end - b.start > 8192 && b.run_n > 0 {
+                let probe_raw = b.start.to_u64() + 8192
+                while probe_raw < b.end.to_u64() && (doc.text.byte(probe_raw) & 192) == 128 {
+                    probe_raw += 1
+                }
+                if probe_raw < b.end.to_u64() {
+                    let r_lo = b.run_at.to_u64()
+                    let r_hi = r_lo + b.run_n.to_u64()
+                    let k = r_lo
+                    while k + 1 < r_hi && doc.runs[k].end.to_u64() < probe_raw { k += 1 }
+                    let try_p = paper.Block {
+                        end: probe_raw.to_u32(),
+                        run_n: (k - r_lo + 1).to_u32(),
+                        ..b
+                    }
+                    if rich_block_cost_in(mut v, doc, try_p, 0.0, probe_raw.to_u32(), 0) > margin {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+        .Rule => false
+    }
+}
+
+/// Moves the next `budget` nodes' worth of `rest` back onto `doc.blocks`, splitting an oversize
+/// boundary block so what is shown fits the budget. Returns the nodes added.
+pub fn rich_more(mut doc: paper.Document, mut rest: Vec<paper.Block>, budget: u64) -> u64 {
+    let own = rest.len()
+    let (added, _taken) = rich_take(mut doc, mut rest, own, budget)
+    added
+}
+
+/// `rich_more` over the first `own` blocks of `rest` alone. The blocks past them are never
+/// shown from here: they stay in `rest` behind what is left, and a block cut in two moves
+/// their runs as it moves everyone's (a reply's quoted history rides there while it is put
+/// away, quote.blood). Returns the nodes added and how many whole blocks left `rest`.
+fn rich_take(mut doc: paper.Document, mut rest: Vec<paper.Block>, own: u64, budget: u64) -> (u64, u64) {
+    let stop = std.num.min<u64>(own, rest.len())
+    if stop == 0 { return (0, 0) }
+    let v = ui.slab.View.new<Act>(512, 320.0, 600.0)
+    let added: u64 = 0
+    let idx: u64 = 0
+
+    while idx < stop {
+        let b = rest[idx]
+        if rich_exceeds_budget(mut v, doc, b, budget) {
+            let rem: u64 = if budget > added { budget - added } else { 0 }
+            let must_advance = idx == 0
+            if rich_split_block(mut v, mut doc, mut rest, idx, b, rem, must_advance) is .Some(sp) {
+                doc.blocks.push(sp.head)
+                added += sp.head_cost
+                rest[idx] = sp.tail
+                break
+            }
+            if !must_advance { break }
+        }
+        let cost = rich_block_cost_in(mut v, doc, b, 0.0, 0, 0)
+        if added + cost <= budget {
+            doc.blocks.push(b)
+            added += cost
+            idx += 1
+        } else if cost <= budget {
+            // Fits a full share on its own (`added > 0` here); keep it whole for the next share.
+            break
+        } else {
+            let rem: u64 = if budget > added { budget - added } else { 0 }
+            let must_advance = idx == 0
+            if rich_split_block(mut v, mut doc, mut rest, idx, b, rem, must_advance) is .Some(sp) {
+                doc.blocks.push(sp.head)
+                added += sp.head_cost
+                rest[idx] = sp.tail
+            } else if must_advance {
+                doc.blocks.push(b)
+                added += cost
+                idx += 1
+            }
+            break
+        }
+    }
+
+    if idx > 0 {
+        let rem_len = rest.len() - idx
+        for k in 0..rem_len {
+            rest[k] = rest[idx + k]
+        }
+        rest.truncate(rem_len)
+    }
+    (added, idx)
+}
+
+/// Cuts `doc.blocks` to the leading blocks that fit `budget` nodes (splitting an oversize block
+/// so what stays fits): returns the remaining blocks in reading order, the nodes kept and how
+/// many whole blocks were kept. Only the first `own` blocks are fitted: the ones past them
+/// come back at the end of the remainder, never shown here.
+pub fn rich_fit(mut doc: paper.Document, own: u64, budget: u64) -> (Vec<paper.Block>, u64, u64) {
+    let rest: Vec<paper.Block> = []
+    std.mem.swap(mut doc.blocks, mut rest)
+    let (used, taken) = rich_take(mut doc, mut rest, own, budget)
+    (rest, used, taken)
+}
+
+/// Renders `msg.doc` from its HTML (or its plain text) under `RICH_SHARE`. The quoted history
+/// a reply ends in is put away first (quote.blood): the share is of what the person wrote.
+pub fn rich_set(mut msg: Message) {
+    let (doc, rich) = if msg.plain_mode { rich_render("", msg.text) } else { rich_render(msg.html, msg.text) }
+    msg.doc = move doc
+    msg.rich = rich
+    if rich { msg.sources = photo_sources(msg.doc) }
+    let cut = quote_cut(msg.doc)
+    let n = msg.doc.blocks.len()
+    let found = cut.at < n
+    let at: u32 = if found { msg.doc.blocks[cut.at].start } else { 0 }
+    let own = if found { cut.at } else { n }
+    let (rest, nodes, taken) = rich_fit(mut msg.doc, own, RICH_SHARE)
+    msg.rest = move rest
+    // What is left of the person's own waits in `rest`; the history after it is the fold's.
+    let hidden = quote_tail(mut msg.rest, own - taken)
+    msg.quote = QuoteFold { found, at, heads: if found { cut.heads } else { 0 }, blocks: move hidden }
+    msg.nodes = nodes
+    msg.doc_rev += 1
+    msg.doc_ready = true
+}
+
+/// The document of a message that is being unfolded, or arrives unfolded: rendered now if it
+/// has not been, and only when its text is here. A folded message costs nothing until then.
+pub fn rich_ready(mut msg: Message) {
+    if msg.state == TextState.Here && !msg.doc_ready { rich_set(mut msg) }
+}
+
+/// When `old` holds the same HTML and plain text as `msg`, moves its document over without parsing.
+pub fn rich_keep(mut msg: Message, mut old: Message) -> bool {
+    if !old.doc_ready || old.html != msg.html || old.text != msg.text { return false }
+    std.mem.swap(mut msg.doc, mut old.doc)
+    std.mem.swap(mut msg.sources, mut old.sources)
+    std.mem.swap(mut msg.rest, mut old.rest)
+    // Its quoted history stays as the person left it, shown or put away (quote.blood).
+    std.mem.swap(mut msg.quote, mut old.quote)
+    msg.nodes = old.nodes
+    msg.rich = old.rich
+    msg.plain_mode = old.plain_mode
+    msg.doc_rev = old.doc_rev
+    msg.doc_ready = true
+    true
+}
+
+/// Adds the next `RICH_SHARE` of `msg.rest` onto `msg.doc`. False when nothing waited. Quoted
+/// history that is put away rides behind what waits, so a block cut in two moves its runs
+/// too, and is put away again; shown, the share is its own and counts as its nodes.
+pub fn rich_show_more(mut msg: Message) -> bool {
+    let own = msg.rest.len()
+    if own == 0 { return false }
+    let hidden: Vec<paper.Block> = []
+    std.mem.swap(mut hidden, mut msg.quote.blocks)
+    for b in hidden { msg.rest.push(b) }
+    let (added, taken) = rich_take(mut msg.doc, mut msg.rest, own, RICH_SHARE)
+    msg.quote.blocks = quote_tail(mut msg.rest, own - taken)
+    msg.nodes += added
+    if msg.quote.open { msg.quote.nodes += added }
+    msg.doc_rev += 1
+    true
+}
+
+fn rich_hex_val(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10 }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10 }
+    255
+}
+
+fn rich_hex_upper(nibble: u8) -> u8 {
+    if nibble < 10 { '0' + nibble } else { 'A' + (nibble - 10) }
+}
+
+fn rich_push_pct(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte('%')
+    out.push_byte(rich_hex_upper(b >> 4))
+    out.push_byte(rich_hex_upper(b & 15))
+}
+
+fn rich_lower_scalar(c: u32) -> u32 {
+    if c >= 65 && c <= 90 { return c + 32 }
+    if (c >= 0x00C0 && c <= 0x00D6) || (c >= 0x00D8 && c <= 0x00DE) { return c + 32 }
+    if c >= 0x0100 && c <= 0x012E && (c & 1) == 0 { return c + 1 }
+    if c >= 0x0132 && c <= 0x0136 && (c & 1) == 0 { return c + 1 }
+    if c >= 0x0139 && c <= 0x0147 && (c & 1) == 1 { return c + 1 }
+    if c >= 0x014A && c <= 0x0176 && (c & 1) == 0 { return c + 1 }
+    if c == 0x0178 { return 0x00FF }
+    if c >= 0x0179 && c <= 0x017D && (c & 1) == 1 { return c + 1 }
+    if (c >= 0x0391 && c <= 0x03A1) || (c >= 0x03A3 && c <= 0x03AB) { return c + 32 }
+    if c >= 0x0410 && c <= 0x042F { return c + 32 }
+    if c == 0x0401 { return 0x0451 }
+    c
+}
+
+fn rich_host_scalar_ok(c: u32) -> bool {
+    if c < 128 {
+        let b = c.to_u8()
+        return paper.is_alpha(b) || paper.is_digit(b) || b == '-' || b == '_'
+    }
+    if c <= 160 || paper.unseen(c) || c == 0x1680 || c == 0x180E { return false }
+    if (c >= 0x2000 && c <= 0x200F) || (c >= 0x2028 && c <= 0x202F) || (c >= 0x205F && c <= 0x206F) { return false }
+    if c == 0x3000 || c == 0xFEFF || (c >= 0xFFF9 && c <= 0xFFFD) { return false }
+    true
+}
+
+fn rich_puny_adapt(delta0: u64, numpoints: u64, firsttime: bool) -> u64 {
+    let d = if firsttime { delta0 / 700 } else { delta0 / 2 }
+    d += d / numpoints
+    let k: u64 = 0
+    while d > 455 {
+        d = d / 35
+        k += 36
+    }
+    k + (36 * d) / (d + 38)
+}
+
+fn rich_encode_host_label(href: str, from: u64, to: u64, mut out: std.bytes.Bytes) -> bool {
+    if from >= to { return false }
+    let has_non_ascii = false
+    for i in from..to {
+        if href.byte(i) >= 128 {
+            has_non_ascii = true
+            break
+        }
+    }
+    if !has_non_ascii {
+        if to - from > 63 { return false }
+        for i in from..to {
+            let b = paper.lower(href.byte(i))
+            if !(paper.is_alpha(b) || paper.is_digit(b) || b == '-' || b == '_') { return false }
+            out.push_byte(b)
+        }
+        return true
+    }
+
+    let cps: Vec<u32> = []
+    let i = from
+    while i < to {
+        let (c0, step) = paper.char_at(href, i)
+        if !rich_host_scalar_ok(c0) { return false }
+        cps.push(rich_lower_scalar(c0))
+        i += step
+    }
+
+    let label_out = std.bytes.Bytes.with_capacity(64)
+    label_out.push_str("xn--")
+    let b_count: u64 = 0
+    for c in cps {
+        if c < 128 {
+            label_out.push_byte(c.to_u8())
+            b_count += 1
+        }
+    }
+    if b_count > 0 { label_out.push_byte('-') }
+
+    let n: u64 = 128
+    let delta: u64 = 0
+    let bias: u64 = 72
+    let h = b_count
+    let total = cps.len()
+
+    while h < total {
+        let m: u64 = 0x110000
+        for c in cps {
+            let cu = c.to_u64()
+            if cu >= n && cu < m { m = cu }
+        }
+        delta += (m - n) * (h + 1)
+        n = m
+
+        for c in cps {
+            let cu = c.to_u64()
+            if cu < n {
+                delta += 1
+            } else if cu == n {
+                let q = delta
+                let k: u64 = 36
+                loop {
+                    let t: u64 = if k <= bias { 1 } else if k >= bias + 26 { 26 } else { k - bias }
+                    if q < t { break }
+                    let rem = t + (q - t) % (36 - t)
+                    let dig: u8 = if rem < 26 { 'a' + rem.to_u8() } else { '0' + (rem - 26).to_u8() }
+                    label_out.push_byte(dig)
+                    q = (q - t) / (36 - t)
+                    k += 36
+                }
+                let final_dig: u8 = if q < 26 { 'a' + q.to_u8() } else { '0' + (q - 26).to_u8() }
+                label_out.push_byte(final_dig)
+                bias = rich_puny_adapt(delta, h + 1, h == b_count)
+                delta = 0
+                h += 1
+            }
+        }
+        delta += 1
+        n += 1
+    }
+
+    if label_out.len() > 63 { return false }
+    let encoded = label_out.to_str() ?? ""
+    if encoded.len() == 0 { return false }
+    out.push_str(encoded)
+    true
+}
+
+fn rich_encode_host(href: str, from: u64, to: u64, mut out: std.bytes.Bytes) -> bool {
+    if from >= to { return false }
+    if href.byte(from) == '[' {
+        if href.byte(to - 1) != ']' || to - from < 4 { return false }
+        out.push_byte('[')
+        let colons: u64 = 0
+        for i in (from + 1)..(to - 1) {
+            let b = paper.lower(href.byte(i))
+            if b == ':' {
+                colons += 1
+                out.push_byte(':')
+            } else if b == '.' || paper.is_digit(b) || (b >= 'a' && b <= 'f') {
+                out.push_byte(b)
+            } else {
+                return false
+            }
+        }
+        if colons == 0 { return false }
+        out.push_byte(']')
+        return true
+    }
+
+    let end = to
+    let trailing_dot = href.byte(end - 1) == '.'
+    if trailing_dot {
+        end -= 1
+        if end <= from { return false }
+    }
+    let seg = from
+    for i in from..(end + 1) {
+        if i == end || href.byte(i) == '.' {
+            if i == seg { return false }
+            if seg > from { out.push_byte('.') }
+            if !rich_encode_host_label(href, seg, i, mut out) { return false }
+            seg = i + 1
+        }
+    }
+    if trailing_dot { out.push_byte('.') }
+    true
+}
+
+fn rich_port_ok(href: str, from: u64, to: u64) -> bool {
+    let plen = to - from
+    if plen == 0 || plen > 5 { return false }
+    let val: u64 = 0
+    for i in from..to {
+        let b = href.byte(i)
+        if !paper.is_digit(b) { return false }
+        val = val * 10 + (b - '0').to_u64()
+    }
+    val >= 1 && val <= 65535
+}
+
+fn rich_path_needs_pct(b: u8) -> bool {
+    if b <= 32 || b >= 127 { return true }
+    b == '"' || b == '<' || b == '>' || b == '\\' || b == '^' || b == '`' || b == '{' || b == '|' || b == '}'
+}
+
+/// Normalizes a web link (`http` or `https`) to a safe ASCII URL of at most 4096 bytes for the
+/// host to open, or returns `None` for any other scheme or malformed authority.
+pub fn url_for_open(href: str) -> Option<str> {
+    if href.len() > RICH_URL_INPUT_CAP { return .None }
+    if !(paper.link_kind(href) is .Web) { return .None }
+
+    let colon: u64 = if paper.word_at(href, 0, "https://") {
+        5
+    } else if paper.word_at(href, 0, "http://") {
+        4
+    } else {
+        return .None
+    }
+
+    let auth_start = colon + 3
+    let auth_end = auth_start
+    while auth_end < href.len() {
+        let b = href.byte(auth_end)
+        if b == '/' || b == '?' || b == '#' { break }
+        if b == '\\' || b <= 32 || b == 127 { return .None }
+        auth_end += 1
+    }
+    if auth_start >= auth_end { return .None }
+
+    let out = std.bytes.Bytes.with_capacity(href.len() + 16)
+    if colon == 5 { out.push_str("https://") } else { out.push_str("http://") }
+
+    let host_start = auth_start
+    for i in auth_start..auth_end {
+        if href.byte(i) == '@' || href.byte(i) == '%' { return .None }
+    }
+
+    let host_end = auth_end
+    let port_colon: u64 = auth_end
+    if href.byte(host_start) == '[' {
+        let close_b = host_start + 1
+        while close_b < auth_end && href.byte(close_b) != ']' { close_b += 1 }
+        if close_b >= auth_end { return .None }
+        host_end = close_b + 1
+        if host_end < auth_end {
+            if href.byte(host_end) != ':' { return .None }
+            port_colon = host_end
+        }
+    } else {
+        for i in host_start..auth_end {
+            if href.byte(i) == ':' {
+                if port_colon < auth_end { return .None }
+                port_colon = i
+                host_end = i
+            }
+        }
+    }
+
+    if !rich_encode_host(href, host_start, host_end, mut out) { return .None }
+
+    if port_colon < auth_end {
+        if !rich_port_ok(href, port_colon + 1, auth_end) { return .None }
+        out.push_byte(':')
+        out.push_str(href[port_colon + 1..auth_end])
+    }
+
+    let p = auth_end
+    while p < href.len() {
+        let b = href.byte(p)
+        if b == '%' && p + 2 < href.len() && rich_hex_val(href.byte(p + 1)) < 16 && rich_hex_val(href.byte(p + 2)) < 16 {
+            out.push_byte('%')
+            out.push_byte(href.byte(p + 1))
+            out.push_byte(href.byte(p + 2))
+            p += 3
+        } else if rich_path_needs_pct(b) {
+            rich_push_pct(mut out, b)
+            p += 1
+        } else {
+            out.push_byte(b)
+            p += 1
+        }
+        if out.len() > RICH_URL_CAP { return .None }
+    }
+
+    if out.len() > RICH_URL_CAP { return .None }
+    let res = out.to_str() ?? ""
+    if res.len() == 0 { .None } else { .Some(res) }
+}
+
+/// Copy only the addressed mailboxes; the other fields are for composing.
+pub fn mail_address(href: str) -> str {
+    let .Some(mail) = letter.mailto(href) else { return "" }
+    mail.to.clone()
+}
+
+/// One short caution sentence per suspicious link attribute, in display priority order.
+pub fn link_cautions(kind: paper.LinkKind, flags: u8, href: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if (flags & paper.LINK_MISMATCH) != 0 {
+        if kind is .Mail {
+            out.push("Its words name a different address than the one it writes to.")
+        } else if kind is .Web {
+            out.push("Its words name a different site than the one it opens.")
+        }
+    }
+    if (flags & paper.LINK_CREDENTIALS) != 0 {
+        out.push("The address starts with a sign-in name, which can hide where it really goes.")
+    }
+    if (flags & paper.LINK_IP) != 0 {
+        out.push("It goes to a numbered address instead of a named site.")
+    }
+    if (flags & paper.LINK_PUNY) != 0 {
+        out.push("The site's name is written in another script, which can imitate a familiar name.")
+    }
+    if (flags & paper.LINK_PORT) != 0 {
+        out.push("It uses an unusual port.")
+    }
+    if (kind is .Web) && paper.word_at(href, 0, "http://") {
+        out.push("The connection is not encrypted.")
+    }
+    out
+}

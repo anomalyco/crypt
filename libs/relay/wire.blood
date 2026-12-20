@@ -1,0 +1,555 @@
+/// The pure half of the transport: the endpoint and grant grammar, the command envelope, the
+/// routing of every frame the service sends, the bounded queue `poll` reads and the count of
+/// quiet time (docs/api.md "The socket", inbox-api `wire.rs`). Nothing here touches a socket, a
+/// clock or a random source: `conn.blood` feeds bytes and instants in and acts on what `Session`
+/// answers.
+namespace relay
+
+/// Crockford base32, for a connection's key prefix.
+const RW_CROCKFORD: [u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+/// The frames the service sends by itself, and the member each must carry
+/// (`wire::ServerMessage`).
+const RW_EVENTS: [(str, str); 10] = [
+    ("notice", "notice"),
+    ("refresh_required", "missed"),
+    ("authorization", "authorization"),
+    ("outgoing", "change"),
+    ("check", "progress"),
+    ("transfer", "progress"),
+    ("sign_in", "progress"),
+    ("draft", "change"),
+    ("repair", "progress"),
+    ("mesh", "mesh")
+]
+
+/// The members those frames carry, each once. A frame's scan keeps one bit for each that came
+/// with a value: any but null, and a count for `missed`.
+const RW_MEMBERS: [str; 6] = ["notice", "missed", "authorization", "change", "progress", "mesh"]
+const RW_MISSED: u64 = 1
+
+/// What a frame from the service is, once one pass has read it. Its values are owned: no view
+/// of the frame outlives the scan.
+enum RwFrame {
+    /// All four members a hello must carry came, well typed, and neither optional one badly.
+    Hello { protocol: u64, local: bool, server: Option<str> }
+    Ready
+    StartupFailed
+    /// `result`: one object whose only member is `ok` or `err`, as written, when the scan was
+    /// asked to keep it.
+    Reply { id: u64, result: str }
+    Stopped
+    /// One the service sends by itself, carrying its member. `stood_for`: the frames a
+    /// `refresh_required` says were missed.
+    Event { stood_for: u64 }
+    /// Not a frame of this protocol, and the word for why: "frame", or "reply" for a result
+    /// that is not one.
+    Refused { why: str }
+}
+
+/// `raw` as owned text. The socket layer and the JSON scan have both checked it is UTF-8.
+fn rw_text(raw: [u8]) -> str {
+    std.bytes.to_str_view(raw) ?? ""
+}
+
+/// The unsigned integer at `value`, when it is one.
+fn rw_u64(value: std.json.Cursor) -> Option<u64> {
+    try { .Some(value.as_u64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Whether `raw` names a command this client asks: a Rust variant's name as written (a capital,
+/// then letters and digits, 64 at most, so no escape) that is not one of BLOCKED.
+fn rw_variant_fits(raw: [u8]) -> bool {
+    let n: u64 = raw.len()
+    if n == 0 || n > 64 { return false }
+    for i in 0..n {
+        let ok: bool = match raw[i] {
+            'A'..='Z' => true
+            'a'..='z' | '0'..='9' => i > 0
+            _ => false
+        }
+        if !ok { return false }
+    }
+    for name in BLOCKED {
+        if std.bytes.eq(raw, name) { return false }
+    }
+    true
+}
+
+/// The name of the variant at `at`, as serde reads one: the string itself, or an object's first
+/// key. "" for anything else.
+fn rw_variant_at(at: std.json.Cursor) -> str fails { std.json.Bad } {
+    match at.kind()? {
+        .Str => at.as_str()?
+        .Object => {
+            let it: std.json.Cursor = at
+            if it.next_field()? is .Some(f) { f.key_str()? } else { "" }
+        }
+        .Null | .Bool | .Number | .Array => ""
+    }
+}
+
+/// What `data` says at `member` ("" for the variant the data itself is). Fails when it has no
+/// such member to read: that is no command, and the service would say so too.
+fn rw_says(data: std.json.Cursor, member: str) -> str fails { std.json.Bad } {
+    if member.len() == 0 { return rw_variant_at(data)? }
+    rw_variant_at(data.field(member)?)?
+}
+
+/// Whether command `name` is one of BLOCKED_INSIDE by what its `data` carries.
+fn rw_blocked_inside(name: [u8], data: std.json.Cursor) -> bool fails { std.json.Bad } {
+    for rule in BLOCKED_INSIDE {
+        if std.bytes.eq(name, rule.0) && rw_says(data, rule.1)? == rule.2 { return true }
+    }
+    false
+}
+
+/// Whether `command` is one JSON value shaped as serde writes a Command: a string (a variant
+/// with no fields) or an object with one member (a variant and its data).
+fn rw_command_scan(command: [u8]) -> bool fails { std.json.Bad } {
+    if command.len() == 0 || command.len() > COMMAND_LIMIT { return false }
+    let c: std.json.Cursor = std.json.Cursor.new(command)
+    match c.kind()? {
+        .Str => {
+            let rest: std.json.Cursor = c
+            rest.skip_value()?
+            if !rest.at_end() { return false }
+            rw_variant_fits(c.as_str_raw()?)
+        }
+        .Object => {
+            let it: std.json.Cursor = c
+            let .Some(only) = it.next_field()? else { return false }
+            if !rw_variant_fits(only.key_raw) { return false }
+            if rw_blocked_inside(only.key_raw, only.value)? { return false }
+            if !(it.next_field()? is .None) { return false }
+            it.at_end()
+        }
+        .Null | .Bool | .Number | .Array => false
+    }
+}
+
+/// Notes member `bit` in `seen`. False when the object already carried it: serde refuses a
+/// member twice, and the second must never replace what the first was checked as.
+fn rw_once(mut seen: u64, bit: u64) -> bool {
+    let mask: u64 = 1u64 << bit
+    if (seen & mask) != 0 { return false }
+    seen |= mask
+    true
+}
+
+/// Whether the frame carried `member` with a value.
+fn rw_carried(member: str, live: u64) -> bool {
+    for i in 0..RW_MEMBERS.len() {
+        if RW_MEMBERS[i] == member { return (live & (1u64 << i)) != 0 }
+    }
+    false
+}
+
+/// Reads one frame in one pass. Fails for anything that is not one JSON object; `Refused` for
+/// an object that is no frame: no `type`, a member twice, bytes after it, or a member its type
+/// needs that is missing or of another kind. Members this client does not route on are
+/// skipped, as serde skips them.
+fn rw_frame(frame: [u8], want_result: bool) -> RwFrame fails { std.json.Bad } {
+    let seen: u64 = 0
+    let kind: str = ""
+    let hello_members: u64 = 0
+    let hello_bad: bool = false
+    let protocol: u64 = 0
+    let local: bool = false
+    let server: Option<str> = .None
+    let id: Option<u64> = .None
+    let result_seen: bool = false
+    let result: Option<str> = .None
+    let live: u64 = 0
+    let missed: u64 = 0
+    let it: std.json.Cursor = std.json.Cursor.new(frame)
+    while it.next_field()? is .Some(f) {
+        if f.key_eq("type") {
+            if !rw_once(mut seen, 0) { return .Refused { why: "frame" } }
+            kind = f.value.as_str()?
+        } else if f.key_eq("protocol") {
+            if !rw_once(mut seen, 1) { return .Refused { why: "frame" } }
+            if rw_u64(f.value) is .Some(n) {
+                protocol = n
+                hello_members += 1
+            } else {
+                hello_bad = true
+            }
+        } else if f.key_eq("version") {
+            if !rw_once(mut seen, 2) { return .Refused { why: "frame" } }
+            if f.value.kind()? is .Str { hello_members += 1 } else { hello_bad = true }
+        } else if f.key_eq("account_count") {
+            if !rw_once(mut seen, 3) { return .Refused { why: "frame" } }
+            if rw_u64(f.value) is .None { hello_bad = true } else { hello_members += 1 }
+        } else if f.key_eq("local") {
+            if !rw_once(mut seen, 4) { return .Refused { why: "frame" } }
+            if f.value.kind()? is .Bool {
+                local = f.value.as_bool()?
+                hello_members += 1
+            } else {
+                hello_bad = true
+            }
+        } else if f.key_eq("server") {
+            if !rw_once(mut seen, 5) { return .Refused { why: "frame" } }
+            match f.value.kind()? {
+                .Null => ()
+                .Str => { server = .Some(f.value.as_str()?) }
+                .Bool | .Number | .Array | .Object => { hello_bad = true }
+            }
+        } else if f.key_eq("mesh_revision") {
+            if !rw_once(mut seen, 6) { return .Refused { why: "frame" } }
+            if !(f.value.kind()? is .Null) && rw_u64(f.value) is .None { hello_bad = true }
+        } else if f.key_eq("id") {
+            if !rw_once(mut seen, 7) { return .Refused { why: "frame" } }
+            id = rw_u64(f.value)
+        } else if f.key_eq("result") {
+            if !rw_once(mut seen, 8) { return .Refused { why: "frame" } }
+            result_seen = true
+            if f.value.kind()? is .Object {
+                let sub: std.json.Cursor = f.value
+                if sub.next_field()? is .Some(only) {
+                    if (only.key_eq("ok") || only.key_eq("err")) && (sub.next_field()? is .None) {
+                        result = .Some(if want_result { rw_text(f.value.raw()?) } else { "" })
+                    }
+                }
+            }
+        } else {
+            for i in 0..RW_MEMBERS.len() {
+                if f.key_eq(RW_MEMBERS[i]) {
+                    if !rw_once(mut seen, 9 + i) { return .Refused { why: "frame" } }
+                    if i == RW_MISSED {
+                        if rw_u64(f.value) is .Some(n) {
+                            missed = n
+                            live |= 1u64 << i
+                        }
+                    } else if !(f.value.kind()? is .Null) {
+                        live |= 1u64 << i
+                    }
+                    break
+                }
+            }
+        }
+    }
+    if (seen & 1) == 0 || !it.at_end() { return .Refused { why: "frame" } }
+    match kind {
+        "hello" => {
+            if hello_members != 4 || hello_bad { return .Refused { why: "frame" } }
+            .Hello { protocol, local, server }
+        }
+        "ready" => .Ready
+        "startup_failed" => .StartupFailed
+        "stopped" => .Stopped
+        "reply" => {
+            let .Some(n) = id else { return .Refused { why: "frame" } }
+            if !result_seen { return .Refused { why: "frame" } }
+            let .Some(text) = move result else { return .Refused { why: "reply" } }
+            .Reply { id: n, result: text }
+        }
+        _ => {
+            for event in RW_EVENTS {
+                if event.0 == kind {
+                    if !rw_carried(event.1, live) { return .Refused { why: "frame" } }
+                    return .Event { stood_for: if kind == "refresh_required" { missed } else { 0 } }
+                }
+            }
+            .Refused { why: "frame" }
+        }
+    }
+}
+
+/// Keeps a frame the service sent by itself for `poll`, or counts it when the queue is full or
+/// already dropped one: what `poll` hears stays in order, the queue and then one
+/// `refresh_required`. A dropped `refresh_required` adds the frames it stood for (`stood_for`).
+fn rw_enqueue(mut s: Session, frame: [u8], stood_for: u64) {
+    let len: u64 = frame.len()
+    let no_room: bool = s.queue_bytes > QUEUE_BYTES || len > QUEUE_BYTES - s.queue_bytes
+    if s.missed > 0 || s.queue.len() >= QUEUE_FRAMES || no_room {
+        let by: u64 = if stood_for > 1 { stood_for } else { 1 }
+        if by > std.u64.MAX - s.missed { s.missed = std.u64.MAX } else { s.missed += by }
+        return
+    }
+    s.queue.push(rw_text(frame))
+    s.queue_bytes += len
+}
+
+/// The port of `endpoint` when it is exactly `ws://127.0.0.1:<port>/api/connect`, the port 1 to
+/// 5 digits with no leading zero, PORT_MIN to 65535. Nothing else is ever dialed: no name, no
+/// other address, no TLS, no userinfo, query or fragment.
+pub fn endpoint_port(endpoint: str) -> Option<u16> {
+    if !endpoint.starts_with(LOOPBACK) || !endpoint.ends_with(CONNECT_PATH) { return .None }
+    let from: u64 = LOOPBACK.len()
+    let fixed: u64 = from + CONNECT_PATH.len()
+    if endpoint.len() <= fixed || endpoint.len() > fixed + 5 { return .None }
+    if endpoint.byte(from) == '0' { return .None }
+    let port: u64 = 0
+    for i in from..(endpoint.len() - CONNECT_PATH.len()) {
+        let b: u8 = endpoint.byte(i)
+        let digit: bool = match b {
+            '0'..='9' => true
+            _ => false
+        }
+        if !digit { return .None }
+        port = port * 10 + (b - '0').to_u64()
+    }
+    if port < PORT_MIN || port > 65535 { return .None }
+    .Some(port.to_u16())
+}
+
+/// Whether `grant` has the shape of a registration's secret: GRANT_LEN base64url characters.
+/// A session token or a password has another shape, and is never sent.
+pub fn grant_fits(grant: str) -> bool {
+    if grant.len() != GRANT_LEN { return false }
+    for i in 0..GRANT_LEN {
+        let ok: bool = match grant.byte(i) {
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' => true
+            _ => false
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Whether `value` is an `at` or `key` (`wire::envelope_fits`: printable ASCII, 1 to
+/// ENVELOPE_LIMIT bytes) that is written between quotes as it is: no quote and no backslash.
+pub fn envelope_fits(value: str) -> bool {
+    let n: u64 = value.len()
+    if n == 0 || n > ENVELOPE_LIMIT { return false }
+    for i in 0..n {
+        let b: u8 = value.byte(i)
+        if b < '!' || b > '~' || b == '"' || b == '\\' { return false }
+    }
+    true
+}
+
+/// Whether `command` is one this client asks: one JSON value, COMMAND_LIMIT bytes at most,
+/// shaped as a Command and neither in BLOCKED nor in BLOCKED_INSIDE. What the command means is
+/// the service's to say.
+pub fn command_fits(command: str) -> bool {
+    try { rw_command_scan(command)? } catch { std.json.Bad { .. } => false }
+}
+
+/// `entropy` in Crockford base32, the first bits first, a character for each whole 5 bits.
+pub fn nonce_of(entropy: [u8]) -> str {
+    let out: str = std.text.with_capacity(16)
+    let acc: u64 = 0
+    let bits: u64 = 0
+    for i in 0..entropy.len() {
+        acc = (acc << 8) | entropy[i].to_u64()
+        bits += 8
+        while bits >= 5 {
+            bits -= 5
+            out.push_byte(RW_CROCKFORD[(acc >> bits) & 31] & 127)
+        }
+        acc = acc & ((1u64 << bits) - 1)
+    }
+    out
+}
+
+/// One request frame (`wire::ClientMessage`): `at` is left out for a service that has no id.
+/// Only writes: `Session.ask` has checked each part.
+pub fn envelope(id: u64, at: Option<str>, key: str, command: str) -> str {
+    let out: str = std.text.with_capacity(command.len() + 192)
+    out.push("{\"id\":")
+    out.push_u64(id)
+    if at is .Some(server) {
+        out.push(",\"at\":\"")
+        out.push(server)
+        out.push("\"")
+    }
+    out.push(",\"key\":\"")
+    out.push(key)
+    out.push("\",\"command\":")
+    out.push(command)
+    out.push("}")
+    out
+}
+
+/// A session waiting for its hello, whose keys begin with `entropy` (10 random bytes).
+pub fn Session.new(entropy: [u8]) -> Session {
+    Session { nonce: nonce_of(entropy) }
+}
+
+/// Checks and numbers one command. A command or key that is not one is answered INVALID, and
+/// MAX_REQUESTS replies owed or not yet polled FULL, as the service answers them, with nothing
+/// changed. Fails `lost()` unless the link is open, and "busy" while a reply is awaited.
+pub fn Session.ask(mut s: Session, command: str, key: Option<str>) -> Asked fails { ws.WsError } {
+    if s.phase != .Open { fail lost() }
+    if s.awaited is .Some(_) { fail .Protocol { why: "busy" } }
+    if key is .Some(given) {
+        if !envelope_fits(given) { return .Refused { result: INVALID.clone() } }
+    }
+    if !command_fits(command) { return .Refused { result: INVALID.clone() } }
+    if s.owed.len() + s.replies.len() >= MAX_REQUESTS { return .Refused { result: FULL.clone() } }
+    s.serial += 1
+    s.awaited = .Some(s.serial)
+    if key is .Some(given) {
+        return .Frame { text: envelope(s.serial, s.server, given, command) }
+    }
+    .Frame { text: envelope(s.serial, s.server, "${s.nonce}.${s.serial}", command) }
+}
+
+/// Whether a hello's `server` can be named as `at`: one that has no id names none.
+fn rw_server_fits(server: Option<str>) -> bool {
+    if server is .Some(name) { envelope_fits(name) } else { true }
+}
+
+/// The first frame: a hello of this protocol, said to a client of this computer, or the link
+/// ends. A client that sees another protocol number refuses the connection, and one the
+/// service does not hold to be local may not ask what this client asks.
+fn Session.greet(mut s: Session, frame: [u8], move read: RwFrame) fails { ws.WsError } {
+    let why: str = match move read {
+        .Hello { protocol, local, server } => {
+            if protocol != PROTOCOL {
+                "protocol"
+            } else if !local {
+                "local"
+            } else if !rw_server_fits(server) {
+                "server"
+            } else {
+                s.hello = rw_text(frame)
+                s.server = move server
+                s.phase = .Starting
+                return
+            }
+        }
+        .Refused { why } => why.clone()
+        .Ready | .StartupFailed | .Stopped => "hello"
+        .Reply { .. } => "hello"
+        .Event { .. } => "hello"
+    }
+    s.end()
+    fail .Protocol { why }
+}
+
+/// Routes one text frame from the service. `Some` is the awaited request's result: its reply's
+/// `result` as written, or CLOSED when the service stopped under it. `None`: nothing for
+/// `request` (the hello or ready taken, a frame kept for `poll`). A frame that is not this
+/// protocol's ends the session before it fails.
+pub fn Session.take(mut s: Session, frame: [u8]) -> Option<str> fails { ws.WsError } {
+    if s.phase == .Ended { fail lost() }
+    if frame.len() > FRAME_LIMIT {
+        s.end()
+        fail .FrameTooLarge { len: frame.len(), max: FRAME_LIMIT }
+    }
+    let read: RwFrame = try { rw_frame(frame, s.awaited is .Some(_))? } catch {
+        std.json.Bad { .. } => RwFrame.Refused { why: "frame" }
+    }
+    if s.phase == .Greeting {
+        s.greet(frame, move read)?
+        return .None
+    }
+    match move read {
+        .Refused { why } => {
+            s.end()
+            fail .Protocol { why: why.clone() }
+        }
+        .Hello { .. } => {
+            s.end()
+            fail .Protocol { why: "hello" }
+        }
+        .StartupFailed => {
+            s.end()
+            fail .Protocol { why: "startup" }
+        }
+        .Ready => {
+            if s.phase == .Starting { s.phase = .Open }
+            .None
+        }
+        .Reply { id, result } => {
+            if s.awaited == .Some(id) {
+                s.awaited = .None
+                return .Some(move result)
+            }
+            // A reply nobody waits for is never the next request's: it is kept for `poll`, whole.
+            let at: u64 = s.owed.index_of(id) ?? s.owed.len()
+            if at == s.owed.len() {
+                s.end()
+                fail .Protocol { why: "reply" }
+            }
+            let _gone: u64 = s.owed.remove(at) ?? 0
+            s.replies.push(rw_text(frame))
+            .None
+        }
+        .Stopped => {
+            // Every waiting request is answered Closed: this one need not wait for its own.
+            let waiting: bool = s.awaited is .Some(_)
+            rw_enqueue(mut s, frame, 0)
+            s.end()
+            if waiting { .Some(CLOSED.clone()) } else { .None }
+        }
+        .Event { stood_for } => {
+            rw_enqueue(mut s, frame, stood_for)
+            .None
+        }
+    }
+}
+
+/// Nobody waits for the awaited reply (any more): it is owed, and goes to `poll` when it comes.
+pub fn Session.detach(mut s: Session) {
+    if s.awaited is .Some(id) { s.owed.push(id) }
+    s.awaited = .None
+}
+
+/// The next frame kept for `poll`: a reply first (an answer goes before a notice, as the
+/// engine gives them), then the oldest of the service's own, then, once, the `refresh_required`
+/// owed for those that were dropped.
+pub fn Session.event(mut s: Session) -> Option<str> {
+    if s.replies.len() > 0 { return .Some(s.replies.remove(0) ?? "") }
+    if s.queue.len() > 0 {
+        let text: str = s.queue.remove(0) ?? ""
+        s.queue_bytes = if text.len() > s.queue_bytes { 0 } else { s.queue_bytes - text.len() }
+        return .Some(text)
+    }
+    if s.missed > 0 {
+        let n: u64 = s.missed
+        s.missed = 0
+        return .Some("{\"type\":\"refresh_required\",\"missed\":${n}}")
+    }
+    .None
+}
+
+/// Called before each read, at `now_ns`: counts the time since the last one as quiet, unless
+/// the caller was away longer than AWAY_NS (asleep, or not reading: that is not the service's
+/// silence).
+pub fn Session.attend(mut s: Session, now_ns: u64) {
+    if s.read_ns is .Some(last) {
+        if now_ns > last && now_ns - last <= AWAY_NS {
+            let gap: u64 = now_ns - last
+            if gap > std.u64.MAX - s.quiet_ns { s.quiet_ns = std.u64.MAX } else { s.quiet_ns += gap }
+        }
+    }
+    s.read_ns = .Some(now_ns)
+}
+
+/// Asked when a read found nothing: whether SILENT_NS passed with nothing heard.
+pub fn Session.silent(s: Session) -> bool {
+    s.quiet_ns >= SILENT_NS
+}
+
+/// Whether to ping now: once, when PROBE_NS passed with nothing heard.
+pub fn Session.probe(mut s: Session) -> bool {
+    if s.probed || s.quiet_ns < PROBE_NS { return false }
+    s.probed = true
+    true
+}
+
+/// A frame came, of any kind: the service is there.
+pub fn Session.heard(mut s: Session) {
+    s.quiet_ns = 0
+    s.probed = false
+}
+
+/// The link is over: no reply is awaited or owed any more. What was kept for `poll` stays.
+pub fn Session.end(mut s: Session) {
+    s.phase = .Ended
+    s.awaited = .None
+    s.owed.clear()
+}
+
+/// Extract only the result of a submitted request. A notice is delivered
+/// separately, even while the engine is working on a long command.
+pub fn result_for(frame: str, expected: u64) -> Option<str> {
+    let decoded = try { rw_frame(frame, true)? } catch { std.json.Bad { .. } => return .None }
+    if decoded is .Reply { id, result } && id == expected { return .Some(result.clone()) }
+    .None
+}

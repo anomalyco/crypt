@@ -1,0 +1,121 @@
+/// What is waiting for a provider engine to delete the server's copy of a continued draft,
+/// derived from the continuation link, its local draft and the outbox. Nothing here reaches a
+/// server, removes mail from the store, or forgets a link on its own.
+namespace post
+
+/// How long a discarded continuation waits for an undo before its server copy may go (ms).
+pub const CONTINUED_GRACE_MS: u64 = 10000
+
+/// One continued provider draft whose server copy is waiting to be removed.
+@derive(Clone, Eq)
+pub struct DraftCleanup {
+    account: str
+    entry: str
+    draft: str
+    /// The outbox op whose acceptance lets the copy go; 0 when the draft was discarded.
+    after_op: i64
+    /// That op's `outbox.state` as it stands ("" when `after_op` is 0).
+    op_state: str
+    /// Discarded: when its undo window ends (UTC ms). 0 when `after_op` is set.
+    due_ms: u64
+    /// The provider's message is still in the store as its account's draft.
+    present: bool
+    look: str
+}
+
+/// When a discarded draft's undo window ends (`discarded_ms + CONTINUED_GRACE_MS`), clamped to 0.
+priv fn cd_due_ms(discarded_ms: i64) -> u64 {
+    if discarded_ms >= 0 {
+        return discarded_ms.to_u64() + CONTINUED_GRACE_MS
+    }
+    let sum: i64 = discarded_ms + CONTINUED_GRACE_MS.to_i64()
+    if sum <= 0 { 0 } else { sum.to_u64() }
+}
+
+/// Whether a discarded draft's undo window has ended at `now_ms` (or the clock moved back).
+pub fn cd_discard_due(due_ms: u64, now_ms: u64) -> bool {
+    due_ms <= now_ms || due_ms - now_ms > CONTINUED_GRACE_MS
+}
+
+/// Every continued draft of `account` whose server copy is waiting to go, ordered by `entry`.
+pub fn continued_cleanup(mut db: sqlite.Db, account: str) -> Vec<DraftCleanup>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT k.entry, k.draft, k.look, d.state, d.discarded_ms, op.id, op.state,
+            EXISTS (SELECT 1 FROM messages m WHERE m.account = k.account AND m.id = k.entry AND (${CD_SERVER_DRAFT}))
+        FROM draft_continues k
+        LEFT JOIN drafts d ON d.id = k.draft
+        LEFT JOIN outbox op ON op.id = (
+            SELECT max(u.id) FROM outbox u WHERE u.draft = k.draft AND u.state <> 'canceled')
+        WHERE k.account = ?1 AND (${CD_LIVE})
+        ORDER BY k.entry")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    let out: Vec<DraftCleanup> = []
+    while st.step()? {
+        let state: str = if st.is_null(3)? { "" } else { st.text(3)? }
+        if state == "discarded" {
+            let discarded_ms: i64 = if st.is_null(4)? { 0 } else { st.int(4)? }
+            out.push(DraftCleanup {
+                account: account.clone(), entry: st.text(0)?, draft: st.text(1)?,
+                after_op: 0, op_state: "", due_ms: cd_due_ms(discarded_ms),
+                present: st.int(7)? != 0, look: st.text(2)?,
+            })
+        } else if state != "open" && !st.is_null(5)? {
+            // Frozen in the outbox, or gone from Drafts with its send: the copy waits for that
+            // send. An open draft waits for nothing, whatever earlier sends of it say.
+            out.push(DraftCleanup {
+                account: account.clone(), entry: st.text(0)?, draft: st.text(1)?,
+                after_op: st.int(5)?, op_state: st.text(6)?, due_ms: 0,
+                present: st.int(7)? != 0, look: st.text(2)?,
+            })
+        }
+    }
+    out
+}
+
+/// The entries of `continued_cleanup` whose server copy can go at `now_ms`, ordered by `entry`
+/// (at most 50): discarded past the undo window (or across a clock step back), or sent and accepted.
+pub fn continued_due(mut db: sqlite.Db, account: str, now_ms: u64) -> Vec<str>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let out: Vec<str> = []
+    for item in continued_cleanup(mut db, account)? {
+        let ready: bool = if item.after_op == 0 {
+            cd_discard_due(item.due_ms, now_ms)
+        } else {
+            item.op_state == "accepted"
+        }
+        if ready {
+            out.push(item.entry.clone())
+            if out.len() == 50 { break }
+        }
+    }
+    out
+}
+
+/// The earliest `due_ms` among `account`'s discarded continuations not yet due at `now_ms`, so a
+/// timer can wake for it; `None` when nothing discarded is waiting out its undo window.
+pub fn continued_next(mut db: sqlite.Db, account: str, now_ms: u64) -> Option<u64>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let earliest: Option<u64> = .None
+    for item in continued_cleanup(mut db, account)? {
+        if item.after_op == 0 && !cd_discard_due(item.due_ms, now_ms) {
+            earliest = match earliest {
+                .Some(prev) => .Some(std.num.min<u64>(prev, item.due_ms)),
+                .None => .Some(item.due_ms),
+            }
+        }
+    }
+    earliest
+}
+
+/// Forgets the continuation link for `(account, entry)` once the provider confirms its copy is
+/// gone (deleted, or not found), answering whether a link was there. Opens no transaction of its
+/// own: the caller runs it in the transaction that removes the provider's message from the store,
+/// because forgetting the link while that message is still in Drafts would show it as the
+/// provider's draft again.
+pub fn continued_finish(mut db: sqlite.Db, account: str, entry: str) -> bool
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "DELETE FROM draft_continues WHERE account = ?1 AND entry = ?2",
+        [.Text(account.clone()), .Text(entry.clone())])?
+    db.changes() != 0
+}

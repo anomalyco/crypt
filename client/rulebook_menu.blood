@@ -1,0 +1,394 @@
+/// The command menu's pages while it shows rules (`PaletteMode.Rules`): the rules kept, one
+/// rule's own page, the question before a deletion, the runs that can still be undone, and a
+/// new rule's steps up to its review: built a step at a time, or described in a sentence that
+/// the store's reader reads when its row says so. Every row runs a `RuleGo`
+/// (rulebook_acts.blood); nothing here changes a rule, and a row that would turn one on or
+/// apply it says where it will act.
+namespace crypt
+
+/// The main command menu's rows for rules. Not while a message is being written. A rule is
+/// described only on a mailbox kept here (`rule_reads_here`). Thunderbird's filters are read
+/// from a file the person chooses (rulebook_import.blood).
+pub fn rule_commands(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if s.draft.open { return }
+    pal_offer(mut table, mut hits, q, "Rules", "", "", "filters autopilot automation", .Rule { go: .List })
+    pal_offer(mut table, mut hits, q, "New rule…", "", "", "filter sender subject", .Rule { go: .New })
+    if rule_reads_here(s) {
+        pal_offer(mut table, mut hits, q, "Describe a rule…", "", "", "new filter sentence words write say", .Rule { go: .Describe })
+    }
+    pal_offer(mut table, mut hits, q, "Import Thunderbird filters…", "", "", "rules msgFilterRules file", .Rule { go: .Import })
+}
+
+/// The rows of the page on screen.
+pub fn rule_menu(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    match s.rulebook.page {
+        .List => rbm_list(s, q, mut table, mut hits)
+        .Detail => rbm_detail(s, q, mut table, mut hits)
+        .Delete => rbm_delete(s, q, mut table, mut hits)
+        .Runs => rbm_runs(s, q, mut table, mut hits)
+        .About => rbm_about(s, q, mut table, mut hits)
+        .Sender | .Subject => rbm_value(s, q, mut table, mut hits)
+        .Account => rbm_accounts(s, q, mut table, mut hits)
+        .Action => rbm_actions(s, q, mut table, mut hits)
+        .Label => rbm_labels(s, q, mut table, mut hits)
+        .Review => rbm_review(s, q, mut table, mut hits)
+        .Describe => rbm_describe(s, q, mut table, mut hits)
+        .Import | .ImportAccount | .ImportConfirm => rule_import_menu(s, q, mut table, mut hits)
+    }
+}
+
+/// What the menu's field says before anything is typed: the page's question, or the rule itself.
+pub fn rule_menu_hint(s: Shell) -> str {
+    match s.rulebook.page {
+        .List => "Search rules"
+        .Detail => if s.rule_of(s.rulebook.open) is .Some(i) { rbm_fit(s, rule_summary(s.rulebook.rules[i])) } else { "Rule" }
+        .Delete => "Delete this rule?"
+        .Runs => "Undo a rule run"
+        .About => "New rule for mail…"
+        .Sender => "Sender’s address"
+        .Subject => "Words in the subject"
+        .Account => "For mail in…"
+        .Action => "Then…"
+        .Label => if s.folder_account(s.rulebook.draft.account) { "Move to…" } else { "Label as…" }
+        .Review => "Review rule"
+        .Describe => "Describe a rule"
+        .Import | .ImportAccount | .ImportConfirm => rule_import_hint(s)
+    }
+}
+
+/// `text` as the menu's field says it: whole where it sets within the field at the menu's
+/// type, else its words up to the last that fits and "…" (libs/paper's own measure).
+fn rbm_fit(s: Shell, text: str) -> str {
+    let room = std.num.min<f32>(PALETTE_W, ui.nonneg_f32(s.vw - 48.0)) - 104.0
+    if paper.advance(text, 0, text.len(), PT_PALETTE, 0) <= room { return text.clone() }
+    let most = text.len()
+    while most > 1 {
+        let part = first_words(text, most - 1)
+        if part.len() == 0 { break }
+        let shown = "${part}…"
+        if paper.advance(shown, 0, shown.len(), PT_PALETTE, 0) <= room { return shown }
+        most = part.len()
+    }
+    text.clone()
+}
+
+/// The one quiet line in the rows' place.
+pub fn rule_menu_empty(s: Shell) -> str {
+    let typed = std.text.trim(s.palette.query.value) != ""
+    match s.rulebook.page {
+        .List => {
+            if s.rulebook.loading { return "Loading rules…" }
+            if !s.rulebook.loaded { return if s.rulebook.fault != "" { s.rulebook.fault.clone() } else { "Rules couldn’t be read." } }
+            "No rules match"
+        }
+        .Detail | .Delete => if s.rule_of(s.rulebook.open) is .Some(_) { "No commands match" } else { RULE_GONE }
+        .Runs => if typed { "No rule runs match" } else { "No rule runs to undo" }
+        .Sender => "Enter the sender’s complete address"
+        .Subject => "Enter at least three characters of the subject"
+        .Account => if typed { "No account matches" } else { "No accounts yet" }
+        .Label => {
+            if typed { return if s.folder_account(s.rulebook.draft.account) { NO_FOLDER_MATCH } else { "No label matches that." } }
+            if s.folder_account(s.rulebook.draft.account) { NO_FOLDERS } else { "This account has no labels yet." }
+        }
+        .About | .Action | .Review => "No commands match"
+        .Describe => {
+            if !rule_reads_here(s) || !s.rulebook.draft.described { return "No commands match" }
+            if typed { return "Use a shorter sentence" }
+            "For example: when a receipt arrives, label it Receipts and mark it done"
+        }
+        .Import | .ImportAccount | .ImportConfirm => rule_import_empty(s, typed)
+    }
+}
+
+/// The rules and the runs end their rows with a word (On, Off, a time), never with keys.
+pub fn rule_menu_plain(s: Shell) -> bool {
+    s.palette.mode == PaletteMode.Rules && (s.rulebook.page == RulePage.List || s.rulebook.page == RulePage.Runs)
+}
+
+/// An account as a rule's rows name it: its name, else its address.
+pub fn rule_account_name(s: Shell, id: str) -> str {
+    for a in s.dir.accounts {
+        if a.id == id { return if a.name != "" { a.name.clone() } else { a.address.clone() } }
+    }
+    ""
+}
+
+/// Whose mail a rule is for, where that needs saying: nothing while there is one account and
+/// the rule is its own.
+fn rbm_scope(s: Shell, r: RuleItem) -> str {
+    if r.account == "" { return if s.dir.accounts.len() > 1 { "Every account" } else { "" } }
+    let name = rule_account_name(s, r.account)
+    if name == "" { return "Account not here" }
+    if s.dir.accounts.len() > 1 { name } else { "" }
+}
+
+/// Two parts of a row's detail, a dot between them when both are there.
+fn rbm_pair(a: str, b: str) -> str {
+    if a == "" { return b.clone() }
+    if b == "" { return a.clone() }
+    "${a} · ${b}"
+}
+
+/// Where a rule acts, for the row that turns it on, and where it stops, for the one that
+/// turns it off.
+fn rbm_reach(s: Shell, r: RuleItem, on: bool) -> str {
+    let does = if on { "Acts on" } else { "Stops acting on" }
+    if r.account == "" { return "${does} new mail in every account" }
+    let name = rule_account_name(s, r.account)
+    if name == "" { return "${does} new mail" }
+    "${does} new mail in ${name}"
+}
+
+/// Every rule kept, oldest first, each with what it does and whether it is on; then the ways
+/// to make one, to bring in Thunderbird's and to undo what one did.
+fn rbm_list(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if !s.rulebook.loaded { return }
+    for r in s.rulebook.rules {
+        let when = rule_when_line(r.when)
+        let then = rule_then_line(r.then)
+        let whose = rbm_scope(s, r)
+        let title = if r.name != "" { first_words(r.name, 56) } else { first_words(when, 56) }
+        let does = if r.name != "" { "${when} → ${then}" } else { then.clone() }
+        pal_offer(mut table, mut hits, q, title, rbm_pair(does, whose), if r.on { "On" } else { "Off" },
+            "${when} ${then} rule", .Rule { go: .Pick { id: r.id.clone() } })
+    }
+    pal_offer(mut table, mut hits, q, "New rule…", "", "", "add create filter", .Rule { go: .New })
+    if rule_reads_here(s) {
+        pal_offer(mut table, mut hits, q, "Describe a rule…", "", "", "add create filter sentence words write say", .Rule { go: .Describe })
+    }
+    pal_offer(mut table, mut hits, q, "Import Thunderbird filters…", "", "", "add rules msgFilterRules file", .Rule { go: .Import })
+    let undoable: u64 = 0
+    for run in s.rulebook.runs {
+        if run.undoable && !run.undone { undoable += 1 }
+    }
+    if undoable > 0 {
+        pal_offer(mut table, mut hits, q, "Undo a rule run…", "", "", "recently did", .Rule { go: .Runs })
+    }
+}
+
+/// One rule: a test that changes nothing first (the keys rest there), the application that
+/// test makes room for, on or off, and its deletion. What the test matched in the list on
+/// screen follows.
+fn rbm_detail(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let .Some(i) = s.rule_of(s.rulebook.open) else { return }
+    let r = s.rulebook.rules[i]
+    let why = rule_unready(s, r)
+    if rule_testable(r) {
+        pal_offer(mut table, mut hits, q, "Test on inbox", rule_test_words(s, r.raw), "", "dry run preview matches try",
+            .Rule { go: .Test { id: r.id.clone() } })
+        let found = rule_test_total(s, r.raw)
+        if found > 0 && why == "" {
+            pal_offer(mut table, mut hits, q, "Apply to matching mail now", rbm_pair(rule_then_line(r.then), rule_count_words(found)), "",
+                "run existing", .Rule { go: .Apply { id: r.id.clone() } })
+        }
+    }
+    if r.on {
+        pal_offer(mut table, mut hits, q, "Turn off", rbm_reach(s, r, false), "", "disable pause stop",
+            .Rule { go: .Toggle { id: r.id.clone(), on: false } })
+    } else {
+        pal_offer(mut table, mut hits, q, "Turn on", if why == "" { rbm_reach(s, r, true) } else { why.clone() }, "", "enable start",
+            .Rule { go: .Toggle { id: r.id.clone(), on: true } })
+    }
+    pal_offer(mut table, mut hits, q, "Delete rule…", "", "", "remove", .Rule { go: .DeleteAsk { id: r.id.clone() } })
+    rbm_matched(s, q, r.raw, mut table, mut hits)
+    pal_offer(mut table, mut hits, q, "All rules", "", "", "back list", .Rule { go: .List })
+}
+
+/// The conversations a test matched that the list on screen holds, newest first.
+fn rbm_matched(s: Shell, q: str, raw: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if !rule_test_here(s, raw) { return }
+    let shown: u64 = 0
+    for key in s.rulebook.trial.found.keys {
+        if shown >= RULE_SHOWN { break }
+        let .Some(i) = s.row_of(key) else { continue }
+        shown += 1
+        pal_offer(mut table, mut hits, q, first_words(s.rows[i].subject, 56), rbm_pair("Matched", s.rows[i].who), "", "conversation",
+            .Rule { go: .Peek { key: key.clone() } })
+    }
+}
+
+/// The question before a deletion. The row under the keys keeps the rule.
+fn rbm_delete(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let .Some(i) = s.rule_of(s.rulebook.open) else { return }
+    let r = s.rulebook.rules[i]
+    pal_offer(mut table, mut hits, q, "Keep rule", "", "", "cancel back no", .Rule { go: .Pick { id: r.id.clone() } })
+    pal_offer(mut table, mut hits, q, "Delete rule", first_words(rule_summary(r), 64), "", "remove yes",
+        .Rule { go: .Delete { id: r.id.clone() } })
+}
+
+/// The runs that can still be undone, newest first: what each did, to what, and when.
+fn rbm_runs(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    for run in s.rulebook.runs {
+        if !run.undoable || run.undone { continue }
+        let did = rule_did_line(run.did)
+        let title = if did == "" { "Rule run" } else { first_words(did, 56) }
+        let about = if run.conversations > 1 { rbm_pair(rule_count_words(run.conversations), run.subject) } else { rbm_pair(run.subject, run.from) }
+        pal_offer(mut table, mut hits, q, title, about, fmt_list_date(run.at_ms, s.clock), "undo", .Rule { go: .Undo { seq: run.seq } })
+    }
+}
+
+/// What a new rule is about, with what the conversation in sight would start it with.
+fn rbm_about(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    pal_offer(mut table, mut hits, q, "From a sender", rule_seed_sender(s), "", "address from", .Rule { go: .About { sender: true } })
+    pal_offer(mut table, mut hits, q, "With words in the subject", first_words(rule_seed_subject(s), 48), "", "title",
+        .Rule { go: .About { sender: false } })
+}
+
+/// The one row that takes what is typed: a complete address, or the subject's words, as they are.
+fn rbm_value(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let sender = s.rulebook.page == RulePage.Sender
+    let ok = if sender { rule_sender_ok(q) } else { rule_subject_ok(q) }
+    if !ok { return }
+    let term = if sender { rule_when_header("from", "is", q) } else { rule_when_header("subject", "contains", q) }
+    pal_offer(mut table, mut hits, q, first_words(rule_when_words(term), 72), "Continue", "↩", q, .Rule { go: .Value { text: q.clone() } })
+}
+
+fn rbm_accounts(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    for a in s.dir.accounts {
+        let title = if a.name != "" { a.name.clone() } else { a.address.clone() }
+        let address = if a.name != "" { a.address.clone() } else { "" }
+        let detail = if a.id == s.rulebook.draft.account { rbm_pair(address, "Chosen") } else { address.clone() }
+        pal_offer(mut table, mut hits, q, title, detail, "", a.address, .Rule { go: .Account { id: a.id.clone() } })
+    }
+}
+
+/// What a new rule can do in its account: a label (a folder, where mail is filed in folders),
+/// done, a star.
+fn rbm_actions(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let account = s.rulebook.draft.account.clone()
+    if s.folder_account(account) {
+        pal_offer(mut table, mut hits, q, "Move to folder…", "Out of the inbox, into a folder", "", "file", .Rule { go: .Labels })
+    } else {
+        pal_offer(mut table, mut hits, q, "Label…", "Stays in the inbox, labeled", "", "tag", .Rule { go: .Labels })
+    }
+    if rule_can_done(s, account) {
+        pal_offer(mut table, mut hits, q, "Mark done", "Out of the inbox as it arrives", "", "archive", .Rule { go: .Action { tag: "done" } })
+    }
+    pal_offer(mut table, mut hits, q, "Star", "Stays in the inbox, starred", "", "flag", .Rule { go: .Action { tag: "star" } })
+}
+
+/// The account's own labels, each by its whole name. One whose name another shares is left
+/// out: a rule names its label by name, and that name must mean one place.
+fn rbm_labels(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let account = s.rulebook.draft.account.clone()
+    for place in s.dir.places {
+        if !place.label() || place.account != account { continue }
+        if rule_places(s, account, place.name) != 1 { continue }
+        pal_offer(mut table, mut hits, q, place.name, if place.name == s.rulebook.draft.target { "Chosen" } else { "" }, "", "",
+            .Rule { go: .Label { id: place.id.clone() } })
+    }
+}
+
+/// The whole rule before anything is kept: its condition, its account and its action, each
+/// the way back to its own step; then the test, and the two rows that keep it. A described
+/// rule shows its sentence and everything read from it instead (`rbm_review_read`).
+fn rbm_review(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let rule = rule_draft_item(s, false)
+    let why = rule_draft_problem(s)
+    if s.rulebook.draft.described {
+        rbm_review_read(q, rule, mut table, mut hits)
+        rbm_review_account(s, q, rule.account, mut table, mut hits)
+    } else {
+        let then = rule_then_line(rule.then)
+        pal_offer(mut table, mut hits, q, first_words(rule_when_line(rule.when), 64), "Change", "", "when condition sender subject",
+            .Rule { go: .About { sender: s.rulebook.draft.sender } })
+        rbm_review_account(s, q, rule.account, mut table, mut hits)
+        pal_offer(mut table, mut hits, q, if then == "" { "Choose what to do" } else { first_words(then, 64) }, "Change", "", "then action",
+            .Rule { go: .Actions })
+    }
+    let json = rule_json(rule)
+    pal_offer(mut table, mut hits, q, "Test on inbox", if why == "" { rule_test_words(s, json) } else { why.clone() }, "",
+        "dry run preview matches try", .Rule { go: .TestDraft })
+    pal_offer(mut table, mut hits, q, "Turn on", if why == "" { "Acts on new mail from now on" } else { why.clone() }, "",
+        "enable keep start", .Rule { go: .Keep { on: true } })
+    pal_offer(mut table, mut hits, q, "Save turned off", rule_draft_off_problem(s), "", "keep later disabled", .Rule { go: .Keep { on: false } })
+    rbm_matched(s, q, json, mut table, mut hits)
+}
+
+/// The account the draft is for, and the way to choose another.
+fn rbm_review_account(s: Shell, q: str, account: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let other = if s.dir.accounts.len() > 1 { "Change" } else { "" }
+    pal_offer(mut table, mut hits, q, "In ${rule_account_name(s, account)}", rbm_pair(rbm_address(s, account), other), "",
+        "account mailbox", .Rule { go: .Accounts })
+}
+
+/// A described rule on its review: the sentence it was read from, then every condition and
+/// every action read from it, a row each, in the sentence's order. Each is the way back to
+/// the sentence: they change only by changing it and having it read again.
+fn rbm_review_read(q: str, rule: RuleItem, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let said = rule.said.clone()
+    pal_offer(mut table, mut hits, q, rbm_cut("“${said}”", 64), "Change", "", "sentence words describe edit",
+        .Rule { go: .Reword { text: said.clone() } })
+    for t in rule.when {
+        pal_offer(mut table, mut hits, q, rbm_cut(rule_when_words(t), 72), "When", "", "condition", .Rule { go: .Reword { text: said.clone() } })
+    }
+    for t in rule.then {
+        pal_offer(mut table, mut hits, q, rbm_cut(rule_then_words(t), 72), "Then", "", "action", .Rule { go: .Reword { text: said.clone() } })
+    }
+}
+
+/// The review's row the keys rest on: its test, never a row that keeps anything. A described
+/// rule's test stands after its sentence, its conditions, its actions and its account; where
+/// that is past the rows on screen the keys rest on the first row, so the rule shows from
+/// its start.
+pub fn rule_review_rest(s: Shell) -> u64 {
+    if !s.rulebook.draft.described { return 3 }
+    let at = s.rulebook.draft.when.len() + s.rulebook.draft.then.len() + 2
+    if at < PAL_ROWS { at } else { 0 }
+}
+
+/// `text` whole when it is at most `max` bytes, else its first words and "…": a row never
+/// shows a cut value as if it were all of it.
+fn rbm_cut(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    "${first_words(text, max)}…"
+}
+
+/// A row that stands whatever is typed. On the sentence's step the field holds the rule's own
+/// words, never a search: its rows are not looked for by them, and keep the order given here.
+fn rbm_stand(mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>, q: str, title: str, detail: str, caps: str, move act: Act) {
+    if q.len() > 0 { hits.push(PalHit { score: 0, at: table.len() }) }
+    table.push(PaletteItem { title: title.clone(), detail: detail.clone(), keys: caps.clone(), act: move act })
+}
+
+/// The step that takes a rule as a sentence. While a sentence is typed there is one row, the
+/// one that has it read: nothing reads it before that row is run. Once the reader has
+/// answered for exactly the sentence in the field, the rows are that answer and nothing
+/// else: every condition and every action it understood, in the sentence's order; every
+/// phrase it did not understand, as typed; and what a rule still lacks. The way on to the
+/// review is there only when nothing was left over and nothing is lacking. Every other row
+/// stays on this step, the sentence as it is.
+fn rbm_describe(s: Shell, q: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if !rule_reads_here(s) || !s.rulebook.draft.described || !rule_said_ok(q) { return }
+    if !rule_reading_here(s, q) {
+        rbm_stand(mut table, mut hits, q, "Read as a rule", rule_reading_words(s, q), "↩", .Rule { go: .Read { text: q.clone() } })
+        return
+    }
+    let found = s.rulebook.reading.found
+    for t in found.when {
+        rbm_stand(mut table, mut hits, q, rbm_cut(rule_when_words(t), 72), "When", "", .Rule { go: .Reword { text: q.clone() } })
+    }
+    for t in found.then {
+        rbm_stand(mut table, mut hits, q, rbm_cut(rule_then_words(t), 72), "Then", "", .Rule { go: .Reword { text: q.clone() } })
+    }
+    // Where nothing at all was understood there is nothing to take a phrase out of.
+    let left = if found.when.len() + found.then.len() == 0 { "Not understood" } else { "Not understood · take it out to go on" }
+    for phrase in found.unread {
+        rbm_stand(mut table, mut hits, q, rbm_cut("“${phrase}”", 56), left, "", .Rule { go: .Reword { text: q.clone() } })
+    }
+    let gaps = rule_terms_gaps(found.when, found.then)
+    for gap in gaps {
+        rbm_stand(mut table, mut hits, q, gap, "", "", .Rule { go: .Reword { text: q.clone() } })
+    }
+    if rule_reading_whole(s, q) {
+        rbm_stand(mut table, mut hits, q, "Review this rule", "Nothing is kept yet", "", .Rule { go: .Take { text: q.clone() } })
+    }
+}
+
+/// An account's address beside its name; nothing when the name is the address.
+fn rbm_address(s: Shell, id: str) -> str {
+    for a in s.dir.accounts {
+        if a.id == id { return if a.name != "" { a.address.clone() } else { "" } }
+    }
+    ""
+}

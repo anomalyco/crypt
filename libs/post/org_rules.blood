@@ -1,0 +1,985 @@
+/// The person's rules at work: kept, looked at when a message arrives, run by hand, dry run,
+/// and each time one acted logged so it can be undone whole. What a rule is (its JSON, what
+/// is wrong with it, whether a message is one it describes) is org_match.blood's; this file
+/// keeps the rules and does what they say, through the organizer's doors to the mail.
+///
+/// Where this differs from Crypt's own engine, on purpose:
+/// - Nothing here reads a sentence, so a rule's `said` is kept as it came and never checked.
+/// - There is no expired-offers rule: this store keeps no offer deadlines, so that rule's id
+///   and its `trashExpired` action are refused wherever a rule comes in.
+/// - Stored headers identify list and automated mail. Text-only imports have a body fallback.
+/// - The rules look at an arriving message one after another, and a later rule does not act
+///   on a conversation an earlier one took out of the inbox in that same pass.
+/// - Only new mail counts as arriving: unread, in the inbox, from someone else. Mail that
+///   comes in already read (old mail imported) is reached by `RunRule` alone.
+/// - Letters are matched without case for ASCII only.
+namespace post
+
+/// Crypt's built-in rule that trashes expired offers: never kept, run or dry run here.
+priv const ORG_RU_EXPIRED: str = "builtin-expired-offers"
+/// Crypt's built-in cold-sales rule: an import may not take its id.
+priv const ORG_RU_COLD_SALES: str = "builtin-quiet-cold-sales"
+/// Why a conversation a rule filed is where it is (`threads.basis`).
+priv const ORG_RU_BASIS: str = "a rule of yours filed it"
+/// How much of a message's text `words` and the outreach verdict read, in bytes.
+priv const ORG_RU_TEXT: u64 = 2000
+/// How much of a message's text a `body` condition reads, in bytes.
+priv const ORG_RU_BODY: u64 = 128000
+/// What `org_ru_read` reads of message `m` and its conversation `t`. `?2` is how many
+/// characters of the text to read from its start (0: none; a character is at least a byte,
+/// so `ORG_RU_TEXT` of them hold the first that many bytes). A message with no subject of
+/// its own goes by its conversation's.
+priv const ORG_RU_COLUMNS: str = "m.rid, m.account, m.thread, m.id, m.sender, m.address, m.recipients, m.cc, CASE WHEN trim(m.subject) = '' THEN t.subject ELSE m.subject END, t.category, m.files, substr(m.text, 1, ?2)"
+
+/// One message as a rule sees it, with where it is.
+priv struct org_RuMail {
+    rid: i64
+    account: str
+    thread: str
+    /// The message's id.
+    message: str
+    sender: str
+    address: str
+    recipients: str
+    cc: str
+    subject: str
+    category: str
+    files: i64
+    /// The start of its text; "" when no rule looking at it reads that.
+    text: str
+}
+
+/// What of a message the rules about to look at it read beyond its row.
+@derive(Copy)
+priv struct org_RuNeeds {
+    /// The start of its text (`words`, the outreach verdict).
+    text: bool
+    list: bool
+    outreach: bool
+}
+
+/// What a rule's conditions find in the inboxes now.
+priv struct org_RuScan {
+    /// The conversations looked at, newest first, each as the message its facts are of.
+    mails: Vec<org_RuMail>
+    /// Which of them the conditions describe (indexes into `mails`), in that order.
+    hits: Vec<u64>
+}
+
+/// How one thing a rule did is undone.
+priv enum org_RuOp {
+    /// A change to mail: the store's own undo of this op.
+    Mail { op: i64 }
+    /// A reminder set: ending the snooze brings the conversation back.
+    Snooze
+    /// A conversation filed under `filed`: it was under `was`, for the reason `basis`.
+    Filing { filed: str, was: str, basis: str }
+}
+
+/// One conversation of a run, as its undo reads it.
+priv struct org_RuRun {
+    seq: i64
+    account: str
+    thread: str
+    ops: str
+}
+
+priv fn org_ru_has_list(when: Vec<org_Cond>) -> bool {
+    for c in when {
+        if c is .List { return true }
+    }
+    false
+}
+
+priv fn org_ru_has_outreach(when: Vec<org_Cond>) -> bool {
+    for c in when {
+        if c is .Outreach { return true }
+    }
+    false
+}
+
+/// Whether the actions hold the expired-offers one, which nothing here does.
+priv fn org_ru_trashes(acts: Vec<org_Do>) -> bool {
+    for act in acts {
+        if act is .TrashExpired { return true }
+    }
+    false
+}
+
+/// Whether the actions hold one that is about a whole conversation (its split, a reminder):
+/// a rule for the matching message only does none of them.
+priv fn org_ru_whole(acts: Vec<org_Do>) -> bool {
+    for act in acts {
+        if act is .Important { return true }
+        if act is .Quiet { return true }
+        if act is .Remind { .. } { return true }
+    }
+    false
+}
+
+/// Whether the rule is about this account's mail.
+priv fn org_ru_covers(rule: org_Rule, account: str) -> bool {
+    match rule.account {
+        .Some(only) => only == account,
+        .None => true,
+    }
+}
+
+/// Whether the rule is this account's alone.
+priv fn org_ru_owned(rule: org_Rule, account: str) -> bool {
+    match rule.account {
+        .Some(only) => only == account,
+        .None => false,
+    }
+}
+
+/// `needs`, and what these conditions read too.
+priv fn org_ru_needing(needs: org_RuNeeds, when: Vec<org_Cond>) -> org_RuNeeds {
+    let outreach: bool = needs.outreach || org_ru_has_outreach(when)
+    org_RuNeeds {
+        text: needs.text || outreach || org_rule_needs_text(when),
+        list: needs.list || org_ru_has_list(when),
+        outreach,
+    }
+}
+
+/// `text`, or its first `max` bytes when it is longer, cut where a character ends.
+priv fn org_ru_cut(move text: str, max: u64) -> str {
+    if text.len() <= max { return text }
+    text[0..std.text.floor_char_boundary(text, max)].clone()
+}
+
+/// The row a statement selecting `ORG_RU_COLUMNS` stands on.
+priv fn org_ru_read(st: sqlite.Stmt) -> org_RuMail needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let start: str = st.text(11)?
+    org_RuMail {
+        rid: st.int(0)?,
+        account: st.text(1)?,
+        thread: st.text(2)?,
+        message: st.text(3)?,
+        sender: st.text(4)?,
+        address: st.text(5)?,
+        recipients: st.text(6)?,
+        cc: st.text(7)?,
+        subject: st.text(8)?,
+        category: st.text(9)?,
+        files: st.int(10)?,
+        text: org_ru_cut(move start, ORG_RU_TEXT),
+    }
+}
+
+/// The account's message `message` as a rule sees it; None when there is none.
+priv fn org_ru_message(mut db: sqlite.Db, account: str, message: str, text: bool) -> Option<org_RuMail> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT ${ORG_RU_COLUMNS} FROM messages m JOIN threads t ON t.account = m.account AND t.id = m.thread WHERE m.account = ?1 AND m.id = ?3")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    st.bind_u64(2, if text { ORG_RU_TEXT } else { 0 })?
+    st.bind_text(3, message)?
+    if !st.step()? { return .None }
+    .Some(org_ru_read(st)?)
+}
+
+/// The conversations in an inbox now (one account's, or every account's), newest first, at
+/// most `ORG_SCAN`, each as its newest message from someone else (its newest when all of it
+/// is the person's own). The inner query takes the newest rows off the list's own index
+/// before a single message is read.
+priv fn org_ru_candidates(mut db: sqlite.Db, account: Option<str>, text: bool) -> Vec<org_RuMail> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let place: str = "s.mailbox IN (SELECT id FROM mailboxes WHERE role = ?1)"
+    let param: str = "inbox"
+    if account is .Some(only) {
+        place = "s.mailbox = ?1"
+        param = mailbox_id(only, "inbox")
+    }
+    let st = db.prepare("SELECT ${ORG_RU_COLUMNS} FROM (SELECT s.account AS account, s.thread AS thread, s.date AS date FROM slots s WHERE ${place} ORDER BY s.date DESC, s.account, s.thread LIMIT ?3) c
+        JOIN threads t ON t.account = c.account AND t.id = c.thread
+        JOIN messages m ON m.rid = (SELECT n.rid FROM messages n WHERE n.account = c.account AND n.thread = c.thread ORDER BY n.from_me, n.date DESC, n.rid DESC LIMIT 1)
+        ORDER BY c.date DESC, c.account, c.thread")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, param)?
+    st.bind_u64(2, if text { ORG_RU_TEXT } else { 0 })?
+    st.bind_u64(3, ORG_SCAN)?
+    let mails: Vec<org_RuMail> = []
+    while st.step()? { mails.push(org_ru_read(st)?) }
+    mails
+}
+
+/// For mail without a retained header, look for a list footer.
+priv fn org_ru_listed(mut db: sqlite.Db, rid: i64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT text, html FROM messages WHERE rid = ?1")?
+    defer { let _ = try st.close() }
+    st.bind_int(1, rid)?
+    if !st.step()? { return false }
+    let text: str = st.text(0)?
+    let html: str = st.text(1)?
+    org_lists(text, html)
+}
+
+/// What follows the last '@' of an address; "" when it has none.
+priv fn org_ru_domain(address: str) -> str {
+    let at: u64 = address.rfind("@") ?? address.len()
+    if at >= address.len() { return "" }
+    address[at + 1..address.len()].clone()
+}
+
+/// The mail services anyone has an address at: sharing one says nothing about working
+/// together (the list Crypt's store keeps for the same test).
+priv fn org_ru_freemail(domain: str) -> bool {
+    domain == "gmail.com" || domain == "googlemail.com" || domain == "outlook.com" || domain == "hotmail.com"
+        || domain == "live.com" || domain == "msn.com" || domain == "icloud.com" || domain == "me.com"
+        || domain == "mac.com" || domain == "yahoo.com" || domain == "ymail.com" || domain == "aol.com"
+        || domain == "proton.me" || domain == "protonmail.com" || domain == "pm.me" || domain == "fastmail.com"
+        || domain == "hey.com"
+}
+
+/// The cold-outreach verdict on a message. Never for a receipt, a delivery or a sender with
+/// no address. The person having written to the sender, or in this conversation, counts as a
+/// reply; a sender at the account's own domain as a colleague. The HTML is read for a
+/// tracking picture only when neither is so: the verdict is no for both, whatever it holds.
+priv fn org_ru_outreach(mut db: sqlite.Db, mail: org_RuMail, kind: org_Kind) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if kind == org_Kind.Receipt || kind == org_Kind.Delivery { return false }
+    let address: str = mail.address.trim()
+    if !address.contains("@") { return false }
+    let prior: bool = has_row(mut db, "SELECT 1 FROM people WHERE address = ?1 AND written > 0", [.Text(address.clone())])?
+        || has_row(mut db, "SELECT 1 FROM messages WHERE account = ?1 AND thread = ?2 AND from_me = 1 LIMIT 1", [.Text(mail.account.clone()), .Text(mail.thread.clone())])?
+    let domain: str = org_ru_domain(address)
+    let own: str = account_address(mut db, mail.account)?
+    let same: bool = domain.len() > 0 && !org_ru_freemail(domain) && domain == org_ru_domain(own)
+    let pixel: bool = false
+    if !prior && !same {
+        let html: str = find_text(mut db, "SELECT html FROM messages WHERE rid = ?1", [.Int(mail.rid)])? ?? ""
+        pixel = org_tracks(html)
+    }
+    org_outreach(org_Signals { prior_reply: prior, same_org: same, subject: mail.subject.clone(), text: mail.text.clone(), pixel })
+}
+
+/// The facts of one message, with as much as `needs` says the rules read.
+priv fn org_ru_facts(mut db: sqlite.Db, mail: org_RuMail, needs: org_RuNeeds) -> org_Facts needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let kind: org_Kind = org_kind_of(mail.category)
+    let list: bool = false
+    let outreach: bool = false
+    if needs.list || needs.outreach {
+        let page = detail_Page { auto_images: false, originals: true }
+        let broadcast = false
+        if detail_message_facts(mut db, page, mail.rid)? is .Some(headers) {
+            list = headers.via_list || headers.list_unsubscribe != ""
+            broadcast = headers.via_list || headers.bulk || headers.auto_submitted
+        } else if needs.list { list = org_ru_listed(mut db, mail.rid)? }
+        if needs.outreach && !broadcast { outreach = org_ru_outreach(mut db, mail, kind)? }
+    }
+    org_Facts {
+        from_name: mail.sender.clone(),
+        from_address: mail.address.clone(),
+        recipients: org_recipients(mail.recipients, mail.cc),
+        subject: mail.subject.clone(),
+        kind,
+        list,
+        attachment: mail.files > 0,
+        text: mail.text.clone(),
+        outreach,
+    }
+}
+
+/// Whether the message is one the rule describes. Its whole text is read only for a rule
+/// with a `body` condition.
+priv fn org_ru_match(mut db: sqlite.Db, rule: org_Rule, mail: org_RuMail, facts: org_Facts) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !org_rule_needs_body(rule.when) { return org_rule_matches(rule.when, facts, "") }
+    let whole: str = find_text(mut db, "SELECT substr(text, 1, ?2) FROM messages WHERE rid = ?1", [.Int(mail.rid), .UInt(ORG_RU_BODY)])? ?? ""
+    let body: str = org_ru_cut(move whole, ORG_RU_BODY)
+    org_rule_matches(rule.when, facts, body)
+}
+
+/// The rules kept and not deleted, oldest first. A body that does not read as a rule is left
+/// out. `acting`: only the rules that may be on. A rule that is off is written with the
+/// member `"on":false`, and no rule that is on holds that text (inside a string its quotes
+/// are escaped), so those bodies are not read at all: an arrival does not parse every
+/// imported filter that was never turned on. The rule as read still says whether it is on.
+priv fn org_ru_kept(mut db: sqlite.Db, acting: bool) -> Vec<org_Rule> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let rules: Vec<org_Rule> = []
+    let live: str = if acting { " AND instr(body, '\"on\":false') = 0" } else { "" }
+    let st = db.prepare("SELECT body FROM org_rules WHERE deleted = 0${live} ORDER BY made_ms, id")?
+    defer { let _ = try st.close() }
+    while st.step()? {
+        let body: str = st.text(0)?
+        let .Some(rule) = org_rule_parse(body) else { continue }
+        rules.push(rule)
+    }
+    rules
+}
+
+/// Writes `{"Autopilot": {"rules": [...], "runs": [...]}}`, what every rule command but the
+/// dry run answers. A run is the rows of one firing: named by it, shown by its newest row,
+/// undoable while any row is (not undone, under a day old at `now_ms`), undone once all are.
+/// The newest `ORG_RUNS_KEPT` runs are named: each arriving message a rule acts on is a run
+/// of its own, and a day of busy mail must not ride along with every answer.
+priv fn org_ru_autopilot(mut db: sqlite.Db, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let rules: Vec<org_Rule> = org_ru_kept(mut db, false)?
+    out.obj()
+    out.key("Autopilot")
+    out.obj()
+    out.key("rules")
+    out.list()
+    for rule in rules { org_rule_write(rule, mut out) }
+    out.end_list()
+    out.key("runs")
+    out.list()
+    {
+        let st = db.prepare("SELECT g.firing, r.rule, r.account, r.thread, r.subject, r.sender, r.at_ms, r.did, g.all_undone, g.any_undoable, g.conversations
+            FROM (SELECT firing, max(seq) AS newest, min(undone) AS all_undone,
+                    max(undone = 0 AND ?1 - at_ms < ?2) AS any_undoable,
+                    count(DISTINCT account || char(10) || thread) AS conversations
+                FROM org_rule_runs GROUP BY firing) g
+            JOIN org_rule_runs r ON r.seq = g.newest
+            ORDER BY g.newest DESC LIMIT ?3")?
+        defer { let _ = try st.close() }
+        bind(mut st, [.UInt(now_ms), .Int(ORG_DAY_MS), .Int(ORG_RUNS_KEPT)])?
+        while st.step()? {
+            out.obj()
+            out.field_int("seq", st.int(0)?)
+            out.field_text("rule", st.text(1)?)
+            out.key("key")
+            out.key_value(st.text(2)?, st.text(3)?)
+            out.field_text("subject", st.text(4)?)
+            out.field_text("from", st.text(5)?)
+            out.field_int("at_ms", st.int(6)?)
+            out.field_raw("did", st.text(7)?)
+            out.field_bool("undone", st.int(8)? != 0)
+            out.field_bool("undoable", st.int(9)? != 0)
+            out.field_int("conversations", st.int(10)?)
+            out.end_obj()
+        }
+    }
+    out.end_list()
+    out.end_obj()
+    out.end_obj()
+}
+
+/// Whether every reminder among the actions names a time ahead of `now_ms`.
+priv fn org_ru_timed(mut db: sqlite.Db, acts: Vec<org_Do>, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    for act in acts {
+        if act is .Remind(words) {
+            if org_when(mut db, words, now_ms)? is .None { return false }
+        }
+    }
+    true
+}
+
+/// Whether the rule may act: nothing is wrong with it and its reminders name times.
+priv fn org_ru_sound(mut db: sqlite.Db, rule: org_Rule, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !(org_rule_problem(rule) is .None) { return false }
+    org_ru_timed(mut db, rule.then, now_ms)?
+}
+
+/// Makes the labels a rule just turned on names, in each account it covers that has none of
+/// that name. A label the store refuses to make (a name it does not take) is left out: the
+/// rule's `label` then does nothing there.
+priv fn org_ru_labels(mut db: sqlite.Db, rule: org_Rule, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let names: Vec<str> = []
+    for act in rule.then {
+        if act is .Label(name) {
+            if !names.contains(name) { names.push(name.clone()) }
+        }
+    }
+    if names.len() == 0 { return }
+    let accounts: Vec<str> = []
+    {
+        let st = db.prepare("SELECT id FROM accounts ORDER BY ordinal, id")?
+        defer { let _ = try st.close() }
+        while st.step()? { accounts.push(st.text(0)?) }
+    }
+    for account in accounts {
+        if !org_ru_covers(rule, account) { continue }
+        for name in names {
+            let have: Option<str> = org_label_for(mut db, account, name)?
+            if !(have is .None) { continue }
+            org_mark(mut db, "org_ru_label")?
+            let refused: bool = try {
+                let _ = org_label_ensure(mut db, account, name, now_ms)?
+                false
+            } catch {
+                Fault { .. } => true,
+                _ => ?,
+            }
+            if refused { org_back(mut db, "org_ru_label")? } else { org_keep(mut db, "org_ru_label")? }
+        }
+    }
+}
+
+/// `Command::Rules`: `{"Autopilot": {"rules": [Rule, ...], "runs": [RuleRun, ...]}}`: the
+/// rules kept and not deleted, oldest first; what they did lately, newest first.
+pub fn org_rules(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if !is_null(args) { fail invalid() }
+    org_ru_autopilot(mut db, now_ms, mut out)?
+}
+
+/// `Command::PutRule(Rule)`: keeps a rule. Answers Autopilot; Invalid when it is on and has a
+/// problem. A rule with no id, the expired-offers rule and one about an account there is not
+/// are Invalid too. It is made when new and replaced when its revision is not older than the
+/// kept one's (a deleted rule's tombstone counts); an older revision writes nothing. A rule
+/// written and on gets its labels made where they are missing.
+pub fn org_rule_put(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let rule: org_Rule = org_rule_decode(args)?
+    if rule.id.len() == 0 || rule.id == ORG_RU_EXPIRED || org_ru_trashes(rule.then) { fail invalid() }
+    if rule.account is .Some(only) {
+        if !account_exists(mut db, only)? { fail invalid() }
+    }
+    if rule.on {
+        if !org_ru_sound(mut db, rule, now_ms)? { fail invalid() }
+    }
+    let before: u64 = revision(mut db)?
+    rule.changed_ms = now_ms.to_i64()
+    let body: str = org_rule_json(rule)
+    let kept: Option<i64> = find_int(mut db, "SELECT revision FROM org_rules WHERE id = ?1", [.Text(rule.id.clone())])?
+    let written: bool = false
+    if kept is .Some(had) {
+        if rule.revision >= had {
+            exec(mut db, "UPDATE org_rules SET body = ?2, revision = ?3, changed_ms = ?4, deleted = 0 WHERE id = ?1",
+                [.Text(rule.id.clone()), .Text(body), .Int(rule.revision), .UInt(now_ms)])?
+            written = true
+        }
+    } else {
+        exec(mut db, "INSERT INTO org_rules (id, body, revision, made_ms, changed_ms, deleted) VALUES (?1, ?2, ?3, ?4, ?4, 0)",
+            [.Text(rule.id.clone()), .Text(body), .Int(rule.revision), .UInt(now_ms)])?
+        written = true
+    }
+    if written && rule.on { org_ru_labels(mut db, rule, now_ms)? }
+    let _ = org_settle(mut db, before, false)?
+    org_ru_autopilot(mut db, now_ms, mut out)?
+}
+
+/// Whether an import may bring this rule to `account`: the account's own, off, for the
+/// matching message only, at its first revision, built by hand, with an id that is no
+/// built-in's, no reminder and nothing wrong with it.
+priv fn org_ru_importable(rule: org_Rule, account: str) -> bool {
+    if !org_ru_owned(rule, account) || rule.on || !rule.message_only || rule.revision != 1 || rule.said.len() > 0 { return false }
+    if rule.id.len() == 0 || rule.id == ORG_RU_COLD_SALES || rule.id == ORG_RU_EXPIRED { return false }
+    for act in rule.then {
+        if act is .TrashExpired { return false }
+        if act is .Remind { .. } { return false }
+    }
+    org_rule_problem(rule) is .None
+}
+
+/// Whether rule `i` of an import is a filter `account` has already: one of its kept rules,
+/// or one this import took before it.
+priv fn org_ru_present(rules: Vec<org_Rule>, i: u64, kept: Vec<org_Rule>, taken: Vec<u64>, account: str) -> bool {
+    for have in kept {
+        if org_ru_owned(have, account) && org_rule_same(have, rules[i]) { return true }
+    }
+    for k in 0..taken.len() {
+        if org_rule_same(rules[taken[k]], rules[i]) { return true }
+    }
+    false
+}
+
+/// `Command::ImportRules { account: String, rules: Vec<Rule> }`: adds switched-off rules to
+/// one account, all or none. Answers Autopilot. Every rule must be one an import may bring
+/// (`org_ru_importable`), 1 to `ORG_IMPORT_MAX` of them. A rule the account has already, and
+/// an id that has a row (kept or deleted), is left out, so asking twice adds nothing and
+/// never writes over a rule or a tombstone.
+pub fn org_rules_import(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let account: str = want_text(args, "account")?
+    if !account_exists(mut db, account)? { fail invalid() }
+    let list: std.json.Value = field(args, "rules")
+    if !(list is .List { .. }) { fail invalid() }
+    let n: u64 = list_len(list)
+    if n == 0 || n > ORG_IMPORT_MAX { fail invalid() }
+    let rules: Vec<org_Rule> = []
+    for i in 0..n {
+        let rule: org_Rule = org_rule_decode(list_at(list, i))?
+        if !org_ru_importable(rule, account) { fail invalid() }
+        rule.changed_ms = now_ms.to_i64()
+        rules.push(rule)
+    }
+    let kept: Vec<org_Rule> = org_ru_kept(mut db, false)?
+    let taken: Vec<u64> = []
+    for i in 0..n {
+        if org_ru_present(rules, i, kept, taken, account) { continue }
+        if has_row(mut db, "SELECT 1 FROM org_rules WHERE id = ?1", [.Text(rules[i].id.clone())])? { continue }
+        exec(mut db, "INSERT INTO org_rules (id, body, revision, made_ms, changed_ms, deleted) VALUES (?1, ?2, 1, ?3, ?3, 0)",
+            [.Text(rules[i].id.clone()), .Text(org_rule_json(rules[i])), .UInt(now_ms)])?
+        taken.push(i)
+    }
+    org_ru_autopilot(mut db, now_ms, mut out)?
+}
+
+/// `Command::DeleteRule(String)`: forgets a rule (what it did stays undoable). Answers
+/// Autopilot, whether or not there was one. Its row stays as a tombstone, so an older put
+/// cannot bring it back.
+pub fn org_rule_delete(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let id: str = as_text(args)?
+    exec(mut db, "UPDATE org_rules SET deleted = 1, changed_ms = ?2 WHERE id = ?1 AND deleted = 0", [.Text(id), .UInt(now_ms)])?
+    org_ru_autopilot(mut db, now_ms, mut out)?
+}
+
+/// A run's undo steps as text (`org_rule_runs.ops`): a JSON list of one-member objects,
+/// `{"mail": op}`, `{"snooze": null}`, `{"filing": {"filed", "was", "basis"}}`.
+priv fn org_ru_ops_json(ops: Vec<org_RuOp>) -> str {
+    let o: Out = Out.new()
+    o.list()
+    for op in ops {
+        o.obj()
+        match op {
+            .Mail { op: id } => o.field_int("mail", id),
+            .Snooze => o.field_null("snooze"),
+            .Filing { filed, was, basis } => {
+                o.key("filing")
+                o.obj()
+                o.field_text("filed", filed)
+                o.field_text("was", was)
+                o.field_text("basis", basis)
+                o.end_obj()
+            },
+        }
+        o.end_obj()
+    }
+    o.end_list()
+    o.finish()
+}
+
+/// The steps `org_ru_ops_json` wrote; Invalid when the text is not that.
+priv fn org_ru_ops_parse(json: str) -> Vec<org_RuOp> fails { Fault } {
+    let v: std.json.Value = std.json.decode_value_bytes(json, 8) ?? std.json.Value.Null
+    if !(v is .List { .. }) { fail invalid() }
+    let ops: Vec<org_RuOp> = []
+    for i in 0..list_len(v) {
+        let step: Variant = as_variant(list_at(v, i))?
+        if step.name == "mail" {
+            ops.push(.Mail(as_int(step.value)?))
+        } else if step.name == "snooze" {
+            ops.push(.Snooze)
+        } else if step.name == "filing" {
+            ops.push(.Filing { filed: want_text(step.value, "filed")?, was: want_text(step.value, "was")?, basis: want_text(step.value, "basis")? })
+        } else {
+            fail invalid()
+        }
+    }
+    ops
+}
+
+/// One change to the mail by the right door: the conversation's messages in its inbox, or
+/// for a rule about the matching message only that message alone. In a savepoint of its
+/// own: a refusal leaves nothing behind and answers None, as an action that found nothing
+/// to change does.
+priv fn org_ru_mail(mut db: sqlite.Db, mail: org_RuMail, one: bool, act: org_Act, now_ms: u64) -> Option<i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    org_mark(mut db, "org_ru_step")?
+    let op: Option<i64> = try {
+        if one {
+            org_submit_one(mut db, mail.account, mail.message, act, now_ms)?
+        } else {
+            org_submit(mut db, mail.account, mail.thread, "@inboxes", act, now_ms)?
+        }
+    } catch {
+        Fault { .. } => Option<i64>.None,
+        _ => ?,
+    }
+    if op is .None { org_back(mut db, "org_ru_step")? } else { org_keep(mut db, "org_ru_step")? }
+    op
+}
+
+/// Sets the reminder a rule's `remind` asks for: the conversation leaves the inbox until the
+/// time its words name now. Only while it is still in the inbox (an action before this one
+/// may have taken it out, and a reminder would bring it back). True when it was set.
+priv fn org_ru_remind(mut db: sqlite.Db, mail: org_RuMail, words: str, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !org_in_inbox(mut db, mail.account, mail.thread)? { return false }
+    let .Some(until) = org_when(mut db, words, now_ms)? else { return false }
+    org_mark(mut db, "org_ru_remind")?
+    let op: Option<i64> = try {
+        org_snooze_set(mut db, mail.account, mail.thread, until, now_ms)?
+    } catch {
+        Fault { .. } => Option<i64>.None,
+        _ => ?,
+    }
+    if op is .None {
+        org_back(mut db, "org_ru_remind")?
+        return false
+    }
+    org_keep(mut db, "org_ru_remind")?
+    true
+}
+
+/// Files the conversation under `split` (a category) for the reason that a rule did, unless
+/// it is there already. True when it was filed: how to put it back is then the next of
+/// `ops`. This is the one thing of the mail store's own the rules write themselves.
+priv fn org_ru_file(mut db: sqlite.Db, account: str, thread: str, split: str, mut ops: Vec<org_RuOp>) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let was: str = ""
+    let basis: str = ""
+    {
+        let st = db.prepare("SELECT category, basis FROM threads WHERE account = ?1 AND id = ?2")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, account)?
+        st.bind_text(2, thread)?
+        if !st.step()? { return false }
+        was = st.text(0)?
+        basis = st.text(1)?
+    }
+    if was == split { return false }
+    exec(mut db, "UPDATE threads SET category = ?3, basis = ?4 WHERE account = ?1 AND id = ?2",
+        [.Text(account.clone()), .Text(thread.clone()), .Text(split.clone()), .Text(ORG_RU_BASIS)])?
+    ops.push(.Filing { filed: split.clone(), was, basis })
+    true
+}
+
+/// Drops the oldest rows of the log: those past the newest `ORG_RUNS_KEPT` that are a day
+/// old. Rows come in the clock's order, so while the oldest is under a day old none can go
+/// and the log is not walked.
+priv fn org_ru_trim(mut db: sqlite.Db, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let cutoff: i64 = now_ms.to_i64() - ORG_DAY_MS
+    if !has_row(mut db, "SELECT 1 FROM org_rule_runs WHERE seq = (SELECT min(seq) FROM org_rule_runs) AND at_ms < ?1", [.Int(cutoff)])? { return }
+    exec(mut db, "DELETE FROM org_rule_runs WHERE seq <= (SELECT seq FROM org_rule_runs ORDER BY seq DESC LIMIT 1 OFFSET ?1) AND at_ms < ?2",
+        [.Int(ORG_RUNS_KEPT), .Int(cutoff)])?
+}
+
+/// Does a rule's actions to the message's conversation, in their order, and logs what was
+/// done. Each action is its own step: one that is refused, or finds nothing to change, is
+/// left out and the rest go on. `done` comes after a move only when the move did nothing;
+/// the split (`important`, `quiet`: the first of them) is set last. Answers the row logged,
+/// 0 when nothing was done (then nothing is logged).
+priv fn org_ru_fire(mut db: sqlite.Db, rule: org_Rule, mail: org_RuMail, firing: i64, now_ms: u64) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let one: bool = rule.message_only
+    let did: Vec<org_Do> = []
+    let ops: Vec<org_RuOp> = []
+    let moved: bool = false
+    let split: str = ""
+    let important: bool = false
+    for act in rule.then {
+        match act {
+            .Done => {
+                if !moved {
+                    if org_ru_mail(mut db, mail, one, .Archive, now_ms)? is .Some(op) {
+                        did.push(.Done)
+                        ops.push(.Mail(op))
+                    }
+                }
+            },
+            .Star => {
+                if org_ru_mail(mut db, mail, one, .Star(true), now_ms)? is .Some(op) {
+                    did.push(.Star)
+                    ops.push(.Mail(op))
+                }
+            },
+            .Read => {
+                if org_ru_mail(mut db, mail, one, .Read(true), now_ms)? is .Some(op) {
+                    did.push(.Read)
+                    ops.push(.Mail(op))
+                }
+            },
+            .Label(name) => {
+                let dest: Option<str> = org_label_for(mut db, mail.account, name)?
+                if dest is .Some(id) {
+                    if org_ru_mail(mut db, mail, one, .Label { mailbox: id.clone(), on: true }, now_ms)? is .Some(op) {
+                        did.push(.Label(name.clone()))
+                        ops.push(.Mail(op))
+                    }
+                }
+            },
+            .Move(path) => {
+                let dest: Option<str> = org_label_named(mut db, mail.account, path)?
+                if dest is .Some(id) {
+                    if org_ru_mail(mut db, mail, one, .Move(id.clone()), now_ms)? is .Some(op) {
+                        moved = true
+                        did.push(.Move(path.clone()))
+                        ops.push(.Mail(op))
+                    }
+                }
+            },
+            .Remind(words) => {
+                if org_ru_remind(mut db, mail, words, now_ms)? {
+                    did.push(.Remind(words.clone()))
+                    ops.push(.Snooze)
+                }
+            },
+            .Important => {
+                if split.len() == 0 {
+                    split = "People"
+                    important = true
+                }
+            },
+            .Quiet => {
+                if split.len() == 0 {
+                    split = if org_ru_has_outreach(rule.when) { "Sales" } else { "Promotions" }
+                }
+            },
+            .TrashExpired => (),
+        }
+    }
+    if split.len() > 0 {
+        if org_ru_file(mut db, mail.account, mail.thread, split, mut ops)? {
+            if important { did.push(.Important) } else { did.push(.Quiet) }
+        }
+    }
+    if did.len() == 0 { return 0 }
+    ss_let_go(mut db, mail.account, mail.thread)?
+    let sender: str = if mail.sender.len() > 0 { mail.sender.clone() } else { mail.address.clone() }
+    exec(mut db, "INSERT INTO org_rule_runs (firing, rule, account, thread, message, subject, sender, at_ms, did, ops) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        [.Int(firing), .Text(rule.id.clone()), .Text(mail.account.clone()), .Text(mail.thread.clone()), .Text(mail.message.clone()), .Text(mail.subject.clone()), .Text(sender), .UInt(now_ms), .Text(org_dos_json(did)), .Text(org_ru_ops_json(ops))])?
+    let seq: i64 = db.last_insert_rowid()
+    if firing == 0 { exec(mut db, "UPDATE org_rule_runs SET firing = seq WHERE seq = ?1", [.Int(seq)])? }
+    org_ru_trim(mut db, now_ms)?
+    seq
+}
+
+/// One rule acting on one message's conversation: what an arrival and a run by hand share.
+/// `firing` is the run the row logged belongs to (0: it starts one). Nothing is done unless
+/// the rule covers the account, is not the expired-offers kind, still has something in the
+/// inbox to act on (the message itself for a rule about the matching message only, which
+/// also does nothing about a whole conversation), and every `move` has its destination: a
+/// label that is gone stops the whole rule, as in Crypt. The firing is one savepoint, so a
+/// database error part-way leaves none of it. Never refuses: answers the row logged, 0 when
+/// nothing was done.
+priv fn org_ru_act(mut db: sqlite.Db, rule: org_Rule, mail: org_RuMail, firing: i64, now_ms: u64) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !org_ru_covers(rule, mail.account) || org_ru_trashes(rule.then) { return 0 }
+    if rule.message_only {
+        if org_ru_whole(rule.then) { return 0 }
+        if !org_message_in_inbox(mut db, mail.account, mail.message)? { return 0 }
+    } else if !org_in_inbox(mut db, mail.account, mail.thread)? {
+        return 0
+    }
+    for act in rule.then {
+        if act is .Move(path) {
+            if org_label_named(mut db, mail.account, path)? is .None { return 0 }
+        }
+    }
+    org_mark(mut db, "org_ru_firing")?
+    let seq: i64 = try {
+        org_ru_fire(mut db, rule, mail, firing, now_ms)?
+    } catch {
+        err => {
+            let _ = try org_back(mut db, "org_ru_firing")
+            fail err
+        },
+    }
+    org_keep(mut db, "org_ru_firing")?
+    seq
+}
+
+/// Whether this rule acted on this message already.
+priv fn org_ru_ran(mut db: sqlite.Db, rule: str, account: str, message: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    has_row(mut db, "SELECT 1 FROM org_rule_runs WHERE rule = ?1 AND account = ?2 AND message = ?3 LIMIT 1",
+        [.Text(rule.clone()), .Text(account.clone()), .Text(message.clone())])?
+}
+
+/// What the rule's conditions describe among the conversations in the inboxes it covers.
+priv fn org_ru_scan(mut db: sqlite.Db, rule: org_Rule) -> org_RuScan needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let needs: org_RuNeeds = org_ru_needing(org_RuNeeds { text: false, list: false, outreach: false }, rule.when)
+    let mails: Vec<org_RuMail> = org_ru_candidates(mut db, rule.account, needs.text)?
+    let hits: Vec<u64> = []
+    for i in 0..mails.len() {
+        let facts: org_Facts = org_ru_facts(mut db, mails[i], needs)?
+        if org_ru_match(mut db, rule, mails[i], facts)? { hits.push(i) }
+    }
+    org_RuScan { mails, hits }
+}
+
+/// `Command::DryRunRule(Rule)`: what the rule's conditions match in the inboxes now, changing
+/// nothing: `{"RuleMatches": {"keys": [Key, ...], "total": n, "scanned": n}}`. `keys` are the
+/// first `ORG_SHOWN` matches, newest first. Invalid for the expired-offers rule and for a
+/// rule about an account there is not.
+pub fn org_rule_dry_run(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let _ = now_ms
+    let rule: org_Rule = org_rule_decode(args)?
+    if rule.id == ORG_RU_EXPIRED || org_ru_trashes(rule.then) { fail invalid() }
+    if rule.account is .Some(only) {
+        if !account_exists(mut db, only)? { fail invalid() }
+    }
+    let found: org_RuScan = org_ru_scan(mut db, rule)?
+    out.obj()
+    out.key("RuleMatches")
+    out.obj()
+    out.key("keys")
+    out.list()
+    for k in 0..found.hits.len() {
+        if k == ORG_SHOWN { break }
+        let i: u64 = found.hits[k]
+        out.key_value(found.mails[i].account, found.mails[i].thread)
+    }
+    out.end_list()
+    out.field_uint("total", found.hits.len())
+    out.field_uint("scanned", found.mails.len())
+    out.end_obj()
+    out.end_obj()
+}
+
+/// `Command::RunRule(String)`: does a kept rule's actions now to the conversations it matches
+/// in the inboxes, as one logged, undoable run. Answers Autopilot. Invalid when no kept rule
+/// has the id, or the rule could not be turned on as it is; it need not be on: running one
+/// by hand is the person's choice. One revision step when anything was done.
+pub fn org_rule_run(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let id: str = as_text(args)?
+    let .Some(body) = find_text(mut db, "SELECT body FROM org_rules WHERE id = ?1 AND deleted = 0", [.Text(id)])? else { fail invalid() }
+    let .Some(rule) = org_rule_parse(body) else { fail invalid() }
+    if rule.id == ORG_RU_EXPIRED || org_ru_trashes(rule.then) { fail invalid() }
+    if !org_ru_sound(mut db, rule, now_ms)? { fail invalid() }
+    let before: u64 = revision(mut db)?
+    let found: org_RuScan = org_ru_scan(mut db, rule)?
+    let firing: i64 = 0
+    for k in 0..found.hits.len() {
+        let seq: i64 = org_ru_act(mut db, rule, found.mails[found.hits[k]], firing, now_ms)?
+        if firing == 0 { firing = seq }
+    }
+    let _ = org_settle(mut db, before, firing != 0)?
+    org_ru_autopilot(mut db, now_ms, mut out)?
+}
+
+/// Adds `op` to `next` as it is, unless it is a filing that found its conversation under
+/// `filed` by a rule's doing: that one is added as having found it under `was`, for the
+/// reason `basis`. True when it was that one.
+priv fn org_ru_respliced(op: org_RuOp, filed: str, was: str, basis: str, mut next: Vec<org_RuOp>) -> bool {
+    match op {
+        .Mail { op: id } => {
+            next.push(.Mail(id))
+            false
+        },
+        .Snooze => {
+            next.push(.Snooze)
+            false
+        },
+        .Filing { filed: under, was: before, basis: why } => {
+            if before == filed && why == ORG_RU_BASIS {
+                next.push(.Filing { filed: under.clone(), was: was.clone(), basis: basis.clone() })
+                true
+            } else {
+                next.push(.Filing { filed: under.clone(), was: before.clone(), basis: why.clone() })
+                false
+            }
+        },
+    }
+}
+
+/// Whether a rule has filed this row's conversation again after it, in a run that still
+/// stands: the conversation is then where that later filing (or something after it) put it,
+/// and undoing this row's filing must move nothing. When that later filing found the
+/// conversation where this row's rule had put it, it is made to remember what was there
+/// before this one instead, so undoing the two out of order never brings an undone filing
+/// back (Crypt splices them the same way).
+priv fn org_ru_refiled(mut db: sqlite.Db, row: org_RuRun, filed: str, was: str, basis: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let seq: i64 = 0
+    let text: str = ""
+    {
+        let st = db.prepare("SELECT seq, ops FROM org_rule_runs WHERE account = ?1 AND thread = ?2 AND seq > ?3 AND undone = 0 AND instr(ops, '\"filing\"') > 0 ORDER BY seq LIMIT 1")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, row.account)?
+        st.bind_text(2, row.thread)?
+        st.bind_int(3, row.seq)?
+        if !st.step()? { return false }
+        seq = st.int(0)?
+        text = st.text(1)?
+    }
+    let ops: Vec<org_RuOp> = org_ru_ops_parse(text) catch { Fault { .. } => return false }
+    let next: Vec<org_RuOp> = []
+    let spliced: bool = false
+    for op in ops {
+        if org_ru_respliced(op, filed, was, basis, mut next) { spliced = true }
+    }
+    if spliced {
+        exec(mut db, "UPDATE org_rule_runs SET ops = ?2 WHERE seq = ?1", [.Int(seq), .Text(org_ru_ops_json(next))])?
+    }
+    true
+}
+
+/// Takes back a filing: the row's conversation, filed under `filed`, goes back under `was`
+/// for the reason it had. Only when no later rule's filing of it stands (`org_ru_refiled`)
+/// and it is still where this rule put it: a later choice of the person's stays.
+priv fn org_ru_refile(mut db: sqlite.Db, row: org_RuRun, filed: str, was: str, basis: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if org_ru_refiled(mut db, row, filed, was, basis)? { return }
+    exec(mut db, "UPDATE threads SET category = ?3, basis = ?4 WHERE account = ?1 AND id = ?2 AND category = ?5",
+        [.Text(row.account.clone()), .Text(row.thread.clone()), .Text(was.clone()), .Text(basis.clone()), .Text(filed.clone())])?
+}
+
+/// Takes back what one row of a run did, last step first: a mail op by the store's own undo,
+/// a reminder by ending the snooze (already ended is fine), a filing by `org_ru_refile`.
+/// False when a mail op cannot be taken back: the caller then leaves the whole row as it
+/// was. Fails as ending a snooze does, which the caller takes the same way.
+priv fn org_ru_unrow(mut db: sqlite.Db, row: org_RuRun, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let ops: Vec<org_RuOp> = org_ru_ops_parse(row.ops)?
+    let i: u64 = ops.len()
+    while i > 0 {
+        i -= 1
+        match ops[i] {
+            .Mail { op } => {
+                if !org_undo_op(mut db, op, now_ms)? { return false }
+            },
+            .Snooze => {
+                let _ = org_snooze_end(mut db, row.account, row.thread, now_ms)?
+            },
+            .Filing { filed, was, basis } => org_ru_refile(mut db, row, filed, was, basis)?,
+        }
+    }
+    true
+}
+
+/// Undoes one row of a run in a savepoint of its own: all of what it did, or (when a step is
+/// refused) none. True when the row is undone.
+priv fn org_ru_undo(mut db: sqlite.Db, row: org_RuRun, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    org_mark(mut db, "org_ru_undo")?
+    let undone: bool = try {
+        org_ru_unrow(mut db, row, now_ms)?
+    } catch {
+        Fault { .. } => false,
+        _ => ?,
+    }
+    if !undone {
+        org_back(mut db, "org_ru_undo")?
+        return false
+    }
+    exec(mut db, "UPDATE org_rule_runs SET undone = 1 WHERE seq = ?1", [.Int(row.seq)])?
+    org_keep(mut db, "org_ru_undo")?
+    true
+}
+
+/// `Command::UndoRuleRun(i64)`: undoes one run (`RuleRun.seq`), every conversation it touched
+/// that can still be undone. Answers Autopilot; Stale when none can. A row can be undone
+/// while it is not undone and under a day old; one whose mail the person has changed since
+/// is left exactly as it is and the others still go. One revision step.
+pub fn org_rule_run_undo(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let firing: i64 = as_int(args)?
+    let rows: Vec<org_RuRun> = []
+    {
+        let st = db.prepare("SELECT seq, account, thread, ops FROM org_rule_runs WHERE firing = ?1 AND undone = 0 AND ?2 - at_ms < ?3 ORDER BY seq DESC")?
+        defer { let _ = try st.close() }
+        bind(mut st, [.Int(firing), .UInt(now_ms), .Int(ORG_DAY_MS)])?
+        while st.step()? {
+            rows.push(org_RuRun { seq: st.int(0)?, account: st.text(1)?, thread: st.text(2)?, ops: st.text(3)? })
+        }
+    }
+    if rows.len() == 0 { fail stale() }
+    let before: u64 = revision(mut db)?
+    let undone: u64 = 0
+    for row in rows {
+        if org_ru_undo(mut db, row, now_ms)? { undone += 1 }
+    }
+    if undone == 0 { fail stale() }
+    let _ = org_settle(mut db, before, true)?
+    org_ru_autopilot(mut db, now_ms, mut out)?
+}
+
+/// The account's message `message` has just arrived and nothing took it: every rule that is
+/// on and covers its account looks at it, oldest rule first, and each that matches acts.
+/// Never fails on a refusal: a rule that cannot act on it changes nothing.
+/// With no rule kept this is one query. Only new mail is looked at: a message from someone
+/// else, unread, in the inbox, which is what the store itself counts as an arrival. Mail that
+/// comes in already read is history (an import of old mail): a rule reaches that only when
+/// the person runs it (`RunRule`). Its facts are read once, as it arrived; each rule that
+/// acts is a run of its own, and a rule acts on a message once. The caller settles the revision.
+pub fn org_rules_arrived(mut db: sqlite.Db, account: str, message: str, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !has_row(mut db, "SELECT 1 FROM org_rules WHERE deleted = 0 LIMIT 1", [])? { return }
+    if !has_row(mut db, "SELECT 1 FROM messages m JOIN shown p ON p.rid = m.rid WHERE m.account = ?1 AND m.id = ?2 AND m.from_me = 0 AND m.unread = 1 AND p.mailbox = ?3",
+        [.Text(account.clone()), .Text(message.clone()), .Text(mailbox_id(account, "inbox"))])? { return }
+    let rules: Vec<org_Rule> = org_ru_kept(mut db, true)?
+    let needs: org_RuNeeds = org_RuNeeds { text: false, list: false, outreach: false }
+    let looking: bool = false
+    for rule in rules {
+        if rule.on && org_ru_covers(rule, account) {
+            needs = org_ru_needing(needs, rule.when)
+            looking = true
+        }
+    }
+    if !looking { return }
+    let .Some(mail) = org_ru_message(mut db, account, message, needs.text)? else { return }
+    let facts: org_Facts = org_ru_facts(mut db, mail, needs)?
+    for rule in rules {
+        if !rule.on || !org_ru_covers(rule, account) { continue }
+        if org_ru_ran(mut db, rule.id, account, message)? { continue }
+        if !org_ru_match(mut db, rule, mail, facts)? { continue }
+        let _ = org_ru_act(mut db, rule, mail, 0, now_ms)?
+    }
+}

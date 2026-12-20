@@ -1,13 +1,19 @@
-# Inbox
+# Crypt
 
-A universal inbox client on synthetic mail: a native desktop app built with [Rune](https://github.com/anomalyco/rune) for macOS, Linux and Windows (only macOS has been built and run so far). `crates/inbox-core` holds the mail model, the seeded mailbox, the four layout presets and the actions; `apps/desktop` is the Rune app over it. `web/` is the earlier web prototype.
+A fast, private, standalone desktop and browser email client written in [Blood](https://github.com/anomalyco/blood) — zero built-in AI, deterministic local storage, and ready for OpenCode and MCP.
 
+## Layout
+- `client/` — Native desktop app (Metal on macOS, wgpu-native/Vulkan on Linux, D3D12 on Windows), `inboxctl` CLI, MCP server, and pluggable UI layouts (`Crypt`, `Classic`, `Wide`).
+- `libs/` — Local mail store and lossless `0.1.0` migration (`post`), embedded HTTP/WS server (`depot`), sync/transport (`provider`, `relay`), MIME/HTML (`letter`, `paper`, `scribe`).
+- `web/` — Lightweight zero-framework TypeScript + Vite browser web UI bundled into `Contents/Resources/web` (macOS), `/usr/share/crypt/web` (Linux), and `web/` (Windows).
+- `site/` — Static marketing site for [anoma.ly/crypt](https://anoma.ly/crypt).
+
+## Building (macOS arm64)
 ```sh
-cargo run -p inbox-desktop                 # the app
-cargo run -p inbox-desktop -- --large      # about 4,000 conversations
-cargo run -p inbox-desktop --example list  # the message list on its own (also: thread)
+bash scripts/install-toolchain.sh
+(cd web && bun install --frozen-lockfile && bun run build)
+./scripts/build --release
+./scripts/bundle-mac
 ```
 
-Keys: J and K (or the arrows) move, Return opens, E archives, # deletes, S stars, Shift-U marks unread, R replies, Z undoes, Escape goes back, Cmd-K (Ctrl-K on Linux and Windows) opens the command menu and Cmd-, settings. Settings are saved in the platform's config folder (`ly.anoma.inbox/prefs.json`).
-
-Stills come from Rune's headless renderer, with no window: `target/debug/inbox --snap out.png --scene classic --theme dark --size 1180x760` (`--list-scenes` names the rest). `docs/progress` holds stills and short recordings made this way (`--script` with `--video`), with a log of what each shows. Notes on Rune are in `docs/rune-notes.md`.
+Run `./out/Crypt.app/Contents/MacOS/inbox --demo` to open a sandboxed sample mailbox, or `--demo --serve` to serve the browser web UI on `127.0.0.1`.

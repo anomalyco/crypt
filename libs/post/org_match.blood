@@ -1,0 +1,1077 @@
+/// A rule as data: reading and writing Crypt's rule JSON, checking a rule, and deciding
+/// whether a message is one a rule describes. Pure: nothing here reads the store or a clock.
+///
+/// Case folding throughout matching (`org_rule_matches`, `org_lists`, `org_tracks`,
+/// `org_outreach`) is ASCII-only via `core.blood`'s `lower`.
+///
+/// `org_tracks` ports `in_message` / `picture` / `is_tracker` / `pixel_attributes` from
+/// `crates/inbox-mail/src/trackers.rs` over the first mebibyte of HTML (`<img>` and `<image>`
+/// tags, HTML entity decoding on `src`/`href`/`xlink:href`, the 22 tracking hosts, host+path
+/// rules, 11 tracking path suffixes, `<= 3px` width+height, and hidden `style` declarations).
+/// Left out from `trackers.rs`: link redirector unwrapping and service counting (`<a>`, `unwrap`,
+/// `registrable`, deduplicated 64-item `Found` lists), `extract_remote_images` (the `html5ever`
+/// tokenizer pass for CSS `background-image`, table `background` attributes, ancestor hidden
+/// stacks, raw-text element skipping, `<= 2px` rule bars, `data-src`, and `//` URLs), and full
+/// WHATWG `url::Url` normalization (IDNA punycoding, backslash rewriting, dot-segment collapsing).
+namespace post
+
+priv const ORG_MT_FIRST_MIB: u64 = 1048576
+
+priv const ORG_MT_OUTREACH_OPT_OUT: [str; 11] = [
+    "opt out of future emails",
+    "opt-out of future emails",
+    "stop receiving emails from me",
+    "let me know if you'd rather not hear",
+    "let me know if you prefer not to hear",
+    "if you'd rather not hear from me",
+    "if you don't want to hear from me",
+    "reply stop",
+    "reply \"stop\"",
+    "reply 'stop'",
+    "prefer not to be contacted",
+]
+
+priv const ORG_MT_GENERIC_OPT_OUT: [str; 5] = [
+    "opt out of receiving",
+    "stop receiving",
+    "unsubscribe from future emails",
+    "no longer want to receive",
+    "click here to opt out",
+]
+
+priv const ORG_MT_COLD_PITCH_CUES: [str; 13] = [
+    "quick question",
+    "15 minutes",
+    "15-minute",
+    "quick call",
+    "quick chat",
+    "book a demo",
+    "schedule a quick",
+    "bumping this",
+    "circling back",
+    "just following up",
+    "reaching out because",
+    "worth a quick",
+    "open to a brief",
+]
+
+priv const ORG_MT_SIGNIN_INTENT: [str; 17] = [
+    "sign in",
+    "sign-in",
+    "signin",
+    "signing in",
+    "log in",
+    "log-in",
+    "login",
+    "magic link",
+    "verify your email",
+    "confirm your email",
+    "verify your account",
+    "confirm your account",
+    "verification code",
+    "security code",
+    "one-time",
+    "passcode",
+    "device code",
+]
+
+priv const ORG_MT_SIGNIN_NOT: [str; 9] = [
+    "newsletter",
+    "digest",
+    "receipt",
+    "invoice",
+    "order",
+    "unsubscribe",
+    "webinar",
+    "sale",
+    "statement",
+]
+
+/// Looks up an object member without collapsing absence into JSON `null`.
+priv fn org_mt_get(v: std.json.Value, name: str) -> Option<std.json.Value> {
+    try {
+        .Some(std.json.Value.get(v, name)?)
+    } catch {
+        std.NotFound => .None,
+    }
+}
+
+priv fn org_mt_req_val(v: std.json.Value, name: str) -> std.json.Value fails { Fault } {
+    match org_mt_get(v, name) {
+        .Some(m) => m,
+        .None => fail invalid(),
+    }
+}
+
+priv fn org_mt_req_text(v: std.json.Value, name: str) -> str fails { Fault } {
+    as_text(org_mt_req_val(v, name)?)?
+}
+
+priv fn org_mt_req_bool(v: std.json.Value, name: str) -> bool fails { Fault } {
+    as_bool(org_mt_req_val(v, name)?)?
+}
+
+priv fn org_mt_req_int(v: std.json.Value, name: str) -> i64 fails { Fault } {
+    as_int(org_mt_req_val(v, name)?)?
+}
+
+priv fn org_mt_def_text(v: std.json.Value, name: str) -> str fails { Fault } {
+    match org_mt_get(v, name) {
+        .Some(m) => as_text(m)?,
+        .None => "",
+    }
+}
+
+priv fn org_mt_def_bool(v: std.json.Value, name: str) -> bool fails { Fault } {
+    match org_mt_get(v, name) {
+        .Some(m) => as_bool(m)?,
+        .None => false,
+    }
+}
+
+priv fn org_mt_def_int(v: std.json.Value, name: str) -> i64 fails { Fault } {
+    match org_mt_get(v, name) {
+        .Some(m) => as_int(m)?,
+        .None => 0,
+    }
+}
+
+priv fn org_mt_no_val(v: std.json.Value) fails { Fault } {
+    if org_mt_get(v, "value") is .Some(m) {
+        if !(m is .Null) { fail invalid() }
+    }
+}
+
+priv fn org_mt_field_of(s: str) -> org_Field fails { Fault } {
+    if s == "from" { return .From }
+    if s == "to" { return .To }
+    if s == "cc" { return .Cc }
+    if s == "toOrCc" { return .ToOrCc }
+    if s == "subject" { return .Subject }
+    fail invalid()
+}
+
+priv fn org_mt_field_name(f: org_Field) -> str {
+    match f {
+        .From => "from",
+        .To => "to",
+        .Cc => "cc",
+        .ToOrCc => "toOrCc",
+        .Subject => "subject",
+    }
+}
+
+priv fn org_mt_test_of(s: str) -> org_Test fails { Fault } {
+    if s == "contains" { return .Contains }
+    if s == "is" { return .Is }
+    if s == "begins" { return .Begins }
+    if s == "ends" { return .Ends }
+    fail invalid()
+}
+
+priv fn org_mt_test_name(t: org_Test) -> str {
+    match t {
+        .Contains => "contains",
+        .Is => "is",
+        .Begins => "begins",
+        .Ends => "ends",
+    }
+}
+
+priv fn org_mt_kind_decode(s: str) -> org_Kind fails { Fault } {
+    if s == "person" { return .Person }
+    if s == "receipt" { return .Receipt }
+    if s == "delivery" { return .Delivery }
+    if s == "newsletter" { return .Newsletter }
+    if s == "notification" { return .Notification }
+    if s == "promotion" { return .Promotion }
+    if s == "social" { return .Social }
+    fail invalid()
+}
+
+priv fn org_mt_kind_name(k: org_Kind) -> str {
+    match k {
+        .Person => "person",
+        .Receipt => "receipt",
+        .Delivery => "delivery",
+        .Newsletter => "newsletter",
+        .Notification => "notification",
+        .Promotion => "promotion",
+        .Social => "social",
+    }
+}
+
+priv fn org_mt_cond_decode(v: std.json.Value) -> org_Cond fails { Fault } {
+    if !(v is .Object { .. }) { fail invalid() }
+    let tag: str = org_mt_req_text(v, "is")?
+    if tag == "header" {
+        let inner: std.json.Value = org_mt_req_val(v, "value")?
+        if !(inner is .Object { .. }) { fail invalid() }
+        let field: org_Field = org_mt_field_of(org_mt_req_text(inner, "field")?)?
+        let how: org_Test = org_mt_test_of(org_mt_req_text(inner, "test")?)?
+        let value: str = org_mt_req_text(inner, "value")?
+        return .Header { field, how, value }
+    }
+    if tag == "from" { return .From(org_mt_req_text(v, "value")?) }
+    if tag == "to" { return .To(org_mt_req_text(v, "value")?) }
+    if tag == "subject" { return .Subject(org_mt_req_text(v, "value")?) }
+    if tag == "words" { return .Words(org_mt_req_text(v, "value")?) }
+    if tag == "body" { return .Body(org_mt_req_text(v, "value")?) }
+    if tag == "kind" { return .Kind(org_mt_kind_decode(org_mt_req_text(v, "value")?)?) }
+    if tag == "list" {
+        org_mt_no_val(v)?
+        return .List
+    }
+    if tag == "attachment" {
+        org_mt_no_val(v)?
+        return .Attachment
+    }
+    if tag == "outreach" {
+        org_mt_no_val(v)?
+        return .Outreach
+    }
+    fail invalid()
+}
+
+priv fn org_mt_do_decode(v: std.json.Value) -> org_Do fails { Fault } {
+    if !(v is .Object { .. }) { fail invalid() }
+    let tag: str = org_mt_req_text(v, "do")?
+    if tag == "label" { return .Label(org_mt_req_text(v, "value")?) }
+    if tag == "move" { return .Move(org_mt_req_text(v, "value")?) }
+    if tag == "remind" { return .Remind(org_mt_req_text(v, "value")?) }
+    if tag == "done" {
+        org_mt_no_val(v)?
+        return .Done
+    }
+    if tag == "star" {
+        org_mt_no_val(v)?
+        return .Star
+    }
+    if tag == "read" {
+        org_mt_no_val(v)?
+        return .Read
+    }
+    if tag == "important" {
+        org_mt_no_val(v)?
+        return .Important
+    }
+    if tag == "quiet" {
+        org_mt_no_val(v)?
+        return .Quiet
+    }
+    if tag == "trashExpired" {
+        org_mt_no_val(v)?
+        return .TrashExpired
+    }
+    fail invalid()
+}
+
+priv fn org_mt_conds_decode(v: std.json.Value) -> Vec<org_Cond> fails { Fault } {
+    if !(v is .List { .. }) { fail invalid() }
+    let out: Vec<org_Cond> = []
+    for i in 0..list_len(v) {
+        out.push(org_mt_cond_decode(list_at(v, i))?)
+    }
+    out
+}
+
+priv fn org_mt_dos_decode(v: std.json.Value) -> Vec<org_Do> fails { Fault } {
+    if !(v is .List { .. }) { fail invalid() }
+    let out: Vec<org_Do> = []
+    for i in 0..list_len(v) {
+        out.push(org_mt_do_decode(list_at(v, i))?)
+    }
+    out
+}
+
+priv fn org_mt_tagged_text(mut out: Out, tag_key: str, tag_val: str, content: str) {
+    out.obj()
+    out.field_text(tag_key, tag_val)
+    out.field_text("value", content)
+    out.end_obj()
+}
+
+priv fn org_mt_tagged_unit(mut out: Out, tag_key: str, tag_val: str) {
+    out.obj()
+    out.field_text(tag_key, tag_val)
+    out.end_obj()
+}
+
+priv fn org_mt_cond_write(c: org_Cond, mut out: Out) {
+    match c {
+        .Header { field, how, value } => {
+            out.obj()
+            out.field_text("is", "header")
+            out.key("value")
+            out.obj()
+            out.field_text("field", org_mt_field_name(field))
+            out.field_text("test", org_mt_test_name(how))
+            out.field_text("value", value)
+            out.end_obj()
+            out.end_obj()
+        },
+        .From { value } => org_mt_tagged_text(mut out, "is", "from", value),
+        .To { value } => org_mt_tagged_text(mut out, "is", "to", value),
+        .Subject { value } => org_mt_tagged_text(mut out, "is", "subject", value),
+        .Words { value } => org_mt_tagged_text(mut out, "is", "words", value),
+        .Body { value } => org_mt_tagged_text(mut out, "is", "body", value),
+        .Kind { kind } => org_mt_tagged_text(mut out, "is", "kind", org_mt_kind_name(kind)),
+        .List => org_mt_tagged_unit(mut out, "is", "list"),
+        .Attachment => org_mt_tagged_unit(mut out, "is", "attachment"),
+        .Outreach => org_mt_tagged_unit(mut out, "is", "outreach"),
+    }
+}
+
+priv fn org_mt_do_write(a: org_Do, mut out: Out) {
+    match a {
+        .Label { name } => org_mt_tagged_text(mut out, "do", "label", name),
+        .Move { path } => org_mt_tagged_text(mut out, "do", "move", path),
+        .Done => org_mt_tagged_unit(mut out, "do", "done"),
+        .Star => org_mt_tagged_unit(mut out, "do", "star"),
+        .Read => org_mt_tagged_unit(mut out, "do", "read"),
+        .Remind { words } => org_mt_tagged_text(mut out, "do", "remind", words),
+        .Important => org_mt_tagged_unit(mut out, "do", "important"),
+        .Quiet => org_mt_tagged_unit(mut out, "do", "quiet"),
+        .TrashExpired => org_mt_tagged_unit(mut out, "do", "trashExpired"),
+    }
+}
+
+/// A rule read from a command's value, in the shape Crypt's serde writes (`rules::Rule`, with
+/// its `Condition`s tagged "is"/"value" and its `Action`s tagged "do"/"value"). Invalid when
+/// it is not one.
+pub fn org_rule_decode(v: std.json.Value) -> org_Rule fails { Fault } {
+    if !(v is .Object { .. }) { fail invalid() }
+    let id: str = org_mt_req_text(v, "id")?
+    let name: str = org_mt_def_text(v, "name")?
+    let message_only: bool = org_mt_def_bool(v, "message_only")?
+    let said: str = org_mt_def_text(v, "said")?
+    let when: Vec<org_Cond> = org_mt_conds_decode(org_mt_req_val(v, "when")?)?
+    let then: Vec<org_Do> = org_mt_dos_decode(org_mt_req_val(v, "then")?)?
+    let account: Option<str> = opt_text(v, "account")?
+    let on: bool = org_mt_req_bool(v, "on")?
+    let revision: i64 = org_mt_req_int(v, "revision")?
+    let changed_ms: i64 = org_mt_def_int(v, "changed_ms")?
+    org_Rule {
+        id,
+        name,
+        message_only,
+        said,
+        when,
+        then,
+        account,
+        on,
+        revision,
+        changed_ms,
+    }
+}
+
+/// A rule read back from its kept body (`org_rules.body`); None when the text is not a rule.
+pub fn org_rule_parse(json: str) -> Option<org_Rule> {
+    let v: std.json.Value = try {
+        std.json.decode_value_bytes(json, 16)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    try {
+        .Some(org_rule_decode(v)?)
+    } catch {
+        Fault { .. } => .None,
+    }
+}
+
+/// Writes a rule as the next value of `out`, member for member as Crypt's serde does.
+pub fn org_rule_write(rule: org_Rule, mut out: Out) {
+    out.obj()
+    out.field_text("id", rule.id)
+    if rule.name.len() > 0 { out.field_text("name", rule.name) }
+    if rule.message_only { out.field_bool("message_only", true) }
+    out.field_text("said", rule.said)
+    out.key("when")
+    out.list()
+    for c in rule.when { org_mt_cond_write(c, mut out) }
+    out.end_list()
+    out.key("then")
+    out.list()
+    for a in rule.then { org_mt_do_write(a, mut out) }
+    out.end_list()
+    out.field_opt_text("account", rule.account)
+    out.field_bool("on", rule.on)
+    out.field_int("revision", rule.revision)
+    out.field_int("changed_ms", rule.changed_ms)
+    out.end_obj()
+}
+
+/// A rule as JSON text: what `org_rules.body` keeps.
+pub fn org_rule_json(rule: org_Rule) -> str {
+    let o: Out = Out.new()
+    org_rule_write(rule, mut o)
+    o.finish()
+}
+
+/// Writes conditions as a JSON list, each as Crypt's serde does (`Reading.when`).
+pub fn org_conds_write(when: Vec<org_Cond>, mut out: Out) {
+    out.list()
+    for c in when { org_mt_cond_write(c, mut out) }
+    out.end_list()
+}
+
+/// Writes actions as a JSON list, each as Crypt's serde does (`RuleRun.did`).
+pub fn org_dos_write(acts: Vec<org_Do>, mut out: Out) {
+    out.list()
+    for a in acts { org_mt_do_write(a, mut out) }
+    out.end_list()
+}
+
+/// Actions as JSON text: what `org_rule_runs.did` keeps.
+pub fn org_dos_json(acts: Vec<org_Do>) -> str {
+    let o: Out = Out.new()
+    org_dos_write(acts, mut o)
+    o.finish()
+}
+
+/// The actions `org_dos_json` wrote; none when the text is not that.
+pub fn org_dos_parse(json: str) -> Vec<org_Do> {
+    let v: std.json.Value = try {
+        std.json.decode_value_bytes(json, 16)?
+    } catch {
+        std.json.Bad { .. } => return [],
+    }
+    try {
+        org_mt_dos_decode(v)?
+    } catch {
+        Fault { .. } => [],
+    }
+}
+
+priv fn org_mt_blank(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b < 128 {
+            if b != ' ' && b != '\t' && b != '\n' && b != '\r' && b != 11 && b != 12 {
+                return false
+            }
+            i += 1
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(s, i)
+            if !std.text.is_whitespace(d.c) { return false }
+            i += d.len
+        }
+    }
+    true
+}
+
+/// Why the rule can't be turned on, as Crypt's `rules::problem` finds it, in its order; all
+/// but `NotATime`, which needs a clock (the caller asks `org_when` of each reminder's words).
+pub fn org_rule_problem(rule: org_Rule) -> Option<org_Problem> {
+    if rule.when.len() == 0 { return .Some(.NoCondition) }
+    if rule.then.len() == 0 { return .Some(.NoAction) }
+    let has_imp: bool = false
+    let has_quiet: bool = false
+    let has_conv: bool = false
+    for a in rule.then {
+        match a {
+            .Important => {
+                has_imp = true
+                has_conv = true
+            },
+            .Quiet => {
+                has_quiet = true
+                has_conv = true
+            },
+            .Remind { .. } => { has_conv = true },
+            _ => (),
+        }
+    }
+    if has_imp && has_quiet { return .Some(.SplitConflict) }
+    if rule.message_only && has_conv { return .Some(.ConversationAction) }
+    for c in rule.when {
+        match c {
+            .Header { value, .. } => if org_mt_blank(value) { return .Some(.Empty) },
+            .From { value } => if org_mt_blank(value) { return .Some(.Empty) },
+            .To { value } => if org_mt_blank(value) { return .Some(.Empty) },
+            .Subject { value } => if org_mt_blank(value) { return .Some(.Empty) },
+            .Words { value } => if org_mt_blank(value) { return .Some(.Empty) },
+            .Body { value } => if org_mt_blank(value) { return .Some(.Empty) },
+            _ => (),
+        }
+    }
+    for a in rule.then {
+        match a {
+            .Move { path } => if org_mt_blank(path) { return .Some(.Empty) },
+            .Label { name } => if org_mt_blank(name) { return .Some(.Empty) },
+            .Remind { words } => if org_mt_blank(words) { return .Some(.Empty) },
+            _ => (),
+        }
+    }
+    .None
+}
+
+/// Whether two rules are the same filter: equal `message_only`, conditions and actions, in
+/// order (an import leaves out a rule the account already has).
+pub fn org_rule_same(a: org_Rule, b: org_Rule) -> bool {
+    if a.message_only != b.message_only || a.when.len() != b.when.len() || a.then.len() != b.then.len() {
+        return false
+    }
+    for i in 0..a.when.len() {
+        if a.when[i] != b.when[i] { return false }
+    }
+    for i in 0..a.then.len() {
+        if a.then[i] != b.then[i] { return false }
+    }
+    true
+}
+
+/// Whether the conditions read the whole body (a `body` condition): the caller then passes
+/// it to `org_rule_matches`.
+pub fn org_rule_needs_body(when: Vec<org_Cond>) -> bool {
+    for c in when {
+        if c is .Body { .. } { return true }
+    }
+    false
+}
+
+/// Whether the conditions read the start of the text (`words`, `outreach`): the caller then
+/// fills `org_Facts.text`.
+pub fn org_rule_needs_text(when: Vec<org_Cond>) -> bool {
+    for c in when {
+        match c {
+            .Words { .. } | .Outreach => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn org_mt_has(hay: str, needle: str) -> bool {
+    let t: str = needle.trim()
+    let at: u64 = 0
+    while at < t.len() && t.byte(at) == '@' {
+        at += 1
+    }
+    if at >= t.len() { return false }
+    let n: str = lower(t[at..t.len()])
+    n.len() > 0 && lower(hay).contains(n)
+}
+
+priv fn org_mt_cmp(how: org_Test, hay: str, needle: str) -> bool {
+    let s: str = lower(hay)
+    match how {
+        .Contains => s.contains(needle),
+        .Is => s == needle,
+        .Begins => s.starts_with(needle),
+        .Ends => s.ends_with(needle),
+    }
+}
+
+priv fn org_mt_header_matches(field: org_Field, how: org_Test, value: str, facts: org_Facts) -> bool {
+    if org_mt_blank(value) { return false }
+    let needle: str = lower(value)
+    match field {
+        .Subject => org_mt_cmp(how, facts.subject, needle),
+        .From => org_mt_cmp(how, facts.from_address, needle) || org_mt_cmp(how, facts.from_name, needle),
+        .To => {
+            for r in facts.recipients {
+                if !r.cc && (org_mt_cmp(how, r.address, needle) || org_mt_cmp(how, r.name, needle)) {
+                    return true
+                }
+            }
+            false
+        },
+        .Cc => {
+            for r in facts.recipients {
+                if r.cc && (org_mt_cmp(how, r.address, needle) || org_mt_cmp(how, r.name, needle)) {
+                    return true
+                }
+            }
+            false
+        },
+        .ToOrCc => {
+            for r in facts.recipients {
+                if org_mt_cmp(how, r.address, needle) || org_mt_cmp(how, r.name, needle) {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
+/// Whether a message is one the conditions describe: there is at least one and every one
+/// holds (Crypt's `rules::matches`). `body` is the message's whole text, read only when
+/// `org_rule_needs_body`; "" otherwise.
+pub fn org_rule_matches(when: Vec<org_Cond>, facts: org_Facts, body: str) -> bool {
+    if when.len() == 0 { return false }
+    for c in when {
+        let ok: bool = match c {
+            .Header { field, how, value } => org_mt_header_matches(field, how, value, facts),
+            .From { value } => org_mt_has(facts.from_address, value) || org_mt_has(facts.from_name, value),
+            .To { value } => {
+                let hit: bool = false
+                for r in facts.recipients {
+                    if org_mt_has(r.address, value) {
+                        hit = true
+                        break
+                    }
+                }
+                hit
+            },
+            .Subject { value } => org_mt_has(facts.subject, value),
+            .Words { value } => org_mt_has(facts.subject, value) || org_mt_has(facts.text, value),
+            .Body { .. } => true,
+            .Kind { kind } => facts.kind == kind,
+            .List => facts.list,
+            .Attachment => facts.attachment,
+            .Outreach => facts.outreach,
+        }
+        if !ok { return false }
+    }
+    if !org_rule_needs_body(when) { return true }
+    let low_body: str = lower(body)
+    for c in when {
+        if c is .Body { value } {
+            let trimmed: str = value.trim()
+            if trimmed.len() == 0 || !low_body.contains(lower(trimmed)) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// The kind a conversation's category names ("Receipts" is Receipt, "Sales" is Promotion;
+/// anything unknown is mail from a person).
+pub fn org_kind_of(category: str) -> org_Kind {
+    if category == "Receipts" { return .Receipt }
+    if category == "Deliveries" { return .Delivery }
+    if category == "Newsletters" { return .Newsletter }
+    if category == "Notifications" { return .Notification }
+    if category == "Promotions" || category == "Sales" { return .Promotion }
+    if category == "Social" { return .Social }
+    .Person
+}
+
+/// The category a kind is kept as ("People", "Receipts", ...).
+pub fn org_kind_bundle(kind: org_Kind) -> str {
+    match kind {
+        .Person => "People",
+        .Receipt => "Receipts",
+        .Delivery => "Deliveries",
+        .Newsletter => "Newsletters",
+        .Notification => "Notifications",
+        .Promotion => "Promotions",
+        .Social => "Social",
+    }
+}
+
+/// The people a message went to, from its To and Cc lines as the store keeps them
+/// (`messages.recipients`, `messages.cc`), To first.
+pub fn org_recipients(to: str, cc: str) -> Vec<org_Recipient> {
+    let out: Vec<org_Recipient> = []
+    for p in people_of(to) {
+        out.push(org_Recipient { cc: false, name: p.name.clone(), address: p.address.clone() })
+    }
+    for p in people_of(cc) {
+        out.push(org_Recipient { cc: true, name: p.name.clone(), address: p.address.clone() })
+    }
+    out
+}
+
+/// For messages without original headers, find an unsubscribe offer in the text or HTML.
+pub fn org_lists(text: str, html: str) -> bool {
+    let in_text: bool = try {
+        let _ = std.text.find_fold_from(text, "unsubscribe", 0)?
+        true
+    } catch {
+        std.NotFound => false,
+    }
+    if in_text { return true }
+    try {
+        let _ = std.text.find_fold_from(html, "unsubscribe", 0)?
+        true
+    } catch {
+        std.NotFound => false,
+    }
+}
+
+priv fn org_mt_html_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12
+}
+
+priv fn org_mt_tag_after(slice: str, at: u64, name: str) -> Option<u64> {
+    let n: u64 = name.len()
+    if at + n > slice.len() { return .None }
+    if !std.text.eq_ignore_ascii_case(slice[at..at + n], name) { return .None }
+    if at + n == slice.len() { return .None }
+    let next: u8 = slice.byte(at + n)
+    if org_mt_html_space(next) || next == '/' || next == '>' {
+        return .Some(at + n)
+    }
+    .None
+}
+
+priv fn org_mt_decoded(value: str) -> str {
+    if std.text.find_byte_in(value, 0, value.len(), '&') >= value.len() {
+        return value.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(value.len())
+    let at: u64 = 0
+    while at < value.len() {
+        if value.byte(at) == '&' {
+            let rest: str = value[at..value.len()]
+            if rest.starts_with("&amp;") {
+                out.push_byte('&')
+                at += 5
+                continue
+            }
+            if rest.starts_with("&quot;") {
+                out.push_byte('"')
+                at += 6
+                continue
+            }
+            if rest.starts_with("&#39;") {
+                out.push_byte('\'')
+                at += 5
+                continue
+            }
+            if rest.starts_with("&apos;") {
+                out.push_byte('\'')
+                at += 6
+                continue
+            }
+            if rest.starts_with("&lt;") {
+                out.push_byte('<')
+                at += 4
+                continue
+            }
+            if rest.starts_with("&gt;") {
+                out.push_byte('>')
+                at += 4
+                continue
+            }
+            if rest.len() >= 4 && rest.byte(1) == '#' {
+                let hex: bool = rest.byte(2) == 'x' || rest.byte(2) == 'X'
+                let d_start: u64 = if hex { 3 } else { 2 }
+                let j: u64 = d_start
+                while j < rest.len() && j - d_start <= 8 {
+                    let c: u8 = rest.byte(j)
+                    let ok: bool = if hex {
+                        std.text.is_ascii_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+                    } else {
+                        std.text.is_ascii_digit(c)
+                    }
+                    if !ok { break }
+                    j += 1
+                }
+                if j > d_start && j < rest.len() && rest.byte(j) == ';' {
+                    let radix: u8 = if hex { 16 } else { 10 }
+                    let code: u64 = std.num.parse_u64_radix(rest[d_start..j], radix) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+                    if code > 0 && code <= 1114111 && (code < 55296 || code > 57343) {
+                        out.push_str(std.text.from_scalar(code.to_u32()))
+                        at += j + 1
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(value.byte(at))
+        at += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn org_mt_px_len(value: str) -> Option<u64> {
+    let t: str = value.trim()
+    let body: str = if t.len() >= 2 && std.text.eq_ignore_ascii_case(t[t.len() - 2..t.len()], "px") {
+        t[0..t.len() - 2].trim()
+    } else {
+        t
+    }
+    if body.len() == 0 { return .None }
+    let digits: str = if body.byte(0) == '+' { body[1..body.len()].clone() } else { body }
+    if digits.len() == 0 || digits.len() > 9 { return .None }
+    for i in 0..digits.len() {
+        if !std.text.is_ascii_digit(digits.byte(i)) { return .None }
+    }
+    try {
+        .Some(std.num.parse_u64(digits)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn org_mt_small(value: str) -> bool {
+    match org_mt_px_len(value) {
+        .Some(n) => n <= 3,
+        .None => false,
+    }
+}
+
+priv fn org_mt_zero_opacity(val: str) -> bool {
+    if val.len() == 0 { return false }
+    let f: f64 = std.num.parse_f64(val) catch { std.Malformed { .. } => return false }
+    f == 0.0
+}
+
+priv fn org_mt_hidden_style(style: str) -> bool {
+    if style.len() == 0 { return false }
+    let has_w: bool = false
+    let has_h: bool = false
+    for decl in style.split(";") {
+        let colon: u64 = std.text.find_byte_in(decl, 0, decl.len(), ':')
+        if colon >= decl.len() { continue }
+        let name: str = lower(decl[0..colon].trim())
+        let val: str = lower(decl[colon + 1..decl.len()].trim())
+        if name == "display" && val == "none" { return true }
+        if name == "visibility" && val == "hidden" { return true }
+        if name == "opacity" && org_mt_zero_opacity(val) { return true }
+        if name == "max-height" && org_mt_px_len(val) == Option<u64>.Some(0) { return true }
+        if name == "width" && org_mt_small(val) { has_w = true }
+        if name == "height" && org_mt_small(val) { has_h = true }
+    }
+    has_w && has_h
+}
+
+priv fn org_mt_pic_tracked(tag_body: str) -> bool {
+    let has_src: bool = false
+    let src_val: str = ""
+    let has_href: bool = false
+    let href_val: str = ""
+    let has_xhref: bool = false
+    let xhref_val: str = ""
+    let has_w: bool = false
+    let w_val: str = ""
+    let has_h: bool = false
+    let h_val: str = ""
+    let has_style: bool = false
+    let style_val: str = ""
+    let k: u64 = 0
+    while k < tag_body.len() {
+        let iter_start: u64 = k
+        while k < tag_body.len() && org_mt_html_space(tag_body.byte(k)) { k += 1 }
+        if k < tag_body.len() && tag_body.byte(k) == '/' { k += 1 }
+        if k >= tag_body.len() || tag_body.byte(k) == '>' { break }
+        let name_start: u64 = k
+        while k < tag_body.len() {
+            let b: u8 = tag_body.byte(k)
+            if org_mt_html_space(b) || b == '=' || b == '/' || b == '>' { break }
+            k += 1
+        }
+        let attr_name: str = tag_body[name_start..k]
+        while k < tag_body.len() && org_mt_html_space(tag_body.byte(k)) { k += 1 }
+        let attr_val: str = ""
+        if k < tag_body.len() && tag_body.byte(k) == '=' {
+            k += 1
+            while k < tag_body.len() && org_mt_html_space(tag_body.byte(k)) { k += 1 }
+            if k < tag_body.len() && (tag_body.byte(k) == '"' || tag_body.byte(k) == '\'') {
+                let q: u8 = tag_body.byte(k)
+                k += 1
+                let v_start: u64 = k
+                let q_end: u64 = std.text.find_byte_in(tag_body, k, tag_body.len(), q)
+                attr_val = tag_body[v_start..q_end]
+                k = if q_end < tag_body.len() { q_end + 1 } else { tag_body.len() }
+            } else {
+                let v_start: u64 = k
+                while k < tag_body.len() && !org_mt_html_space(tag_body.byte(k)) && tag_body.byte(k) != '>' {
+                    k += 1
+                }
+                attr_val = tag_body[v_start..k]
+            }
+        }
+        if attr_name.len() > 0 {
+            if !has_src && std.text.eq_ignore_ascii_case(attr_name, "src") {
+                has_src = true
+                src_val = attr_val.clone()
+            } else if !has_href && std.text.eq_ignore_ascii_case(attr_name, "href") {
+                has_href = true
+                href_val = attr_val.clone()
+            } else if !has_xhref && std.text.eq_ignore_ascii_case(attr_name, "xlink:href") {
+                has_xhref = true
+                xhref_val = attr_val.clone()
+            } else if !has_w && std.text.eq_ignore_ascii_case(attr_name, "width") {
+                has_w = true
+                w_val = attr_val.clone()
+            } else if !has_h && std.text.eq_ignore_ascii_case(attr_name, "height") {
+                has_h = true
+                h_val = attr_val.clone()
+            } else if !has_style && std.text.eq_ignore_ascii_case(attr_name, "style") {
+                has_style = true
+                style_val = attr_val.clone()
+            }
+        }
+        if k == iter_start { k += 1 }
+    }
+    let raw_src: str = if has_src {
+        src_val
+    } else if has_href {
+        href_val
+    } else if has_xhref {
+        xhref_val
+    } else {
+        return false
+    }
+    let decoded_src: str = org_mt_decoded(raw_src)
+    let .Some(tracked) = letter.tracking_picture(decoded_src) else { return false }
+    tracked || (org_mt_small(w_val) && org_mt_small(h_val)) || org_mt_hidden_style(style_val)
+}
+
+/// Whether a message's HTML carries a tracking picture.
+pub fn org_tracks(html: str) -> bool {
+    let cap: u64 = if html.len() > ORG_MT_FIRST_MIB {
+        std.text.floor_char_boundary(html, ORG_MT_FIRST_MIB)
+    } else {
+        html.len()
+    }
+    let slice: str = html[0..cap]
+    let at: u64 = 0
+    while at < slice.len() {
+        let lt: u64 = std.text.find_byte_in(slice, at, slice.len(), '<')
+        if lt >= slice.len() { break }
+        at = lt + 1
+        let after: Option<u64> = match org_mt_tag_after(slice, at, "image") {
+            .Some(pos) => .Some(pos),
+            .None => org_mt_tag_after(slice, at, "img"),
+        }
+        if after is .Some(body_start) {
+            let quote: u8 = 0
+            let j: u64 = body_start
+            while j < slice.len() {
+                let b: u8 = slice.byte(j)
+                if b == '<' { break }
+                if quote == 0 && b == '>' { break }
+                if quote == 0 && (b == '"' || b == '\'') { quote = b }
+                else if quote != 0 && b == quote { quote = 0 }
+                j += 1
+            }
+            if org_mt_pic_tracked(slice[body_start..j]) { return true }
+            at = if j < slice.len() && slice.byte(j) == '>' { j + 1 } else { j }
+        }
+    }
+    false
+}
+
+priv fn org_mt_cut_lower(s: str, max: u64) -> str {
+    let end: u64 = if s.len() > max { std.text.floor_char_boundary(s, max) } else { s.len() }
+    lower(s[0..end])
+}
+
+priv fn org_mt_ascii_word(hay: str, needle: str) -> bool {
+    let from: u64 = 0
+    while from + needle.len() <= hay.len() {
+        let at: u64 = match std.text.find_sub_in(hay, from, hay.len(), needle) {
+            .Some(pos) => pos,
+            .None => return false,
+        }
+        let before_ok: bool = at == 0 || !std.text.is_ascii_alnum(hay.byte(at - 1))
+        let end: u64 = at + needle.len()
+        let after_ok: bool = end >= hay.len() || !std.text.is_ascii_alnum(hay.byte(end))
+        if before_ok && after_ok { return true }
+        from = at + 1
+    }
+    false
+}
+
+priv fn org_mt_signin_intent(subject: str, text: str) -> bool {
+    let subj: str = org_mt_cut_lower(subject, 512)
+    for w in ORG_MT_SIGNIN_NOT {
+        if org_mt_ascii_word(subj, w) { return false }
+    }
+    let start: str = org_mt_cut_lower(text, 600)
+    for w in ORG_MT_SIGNIN_INTENT {
+        if org_mt_ascii_word(subj, w) || org_mt_ascii_word(start, w) { return true }
+    }
+    false
+}
+
+priv fn org_mt_is_word_char(ch: std.text.Char) -> bool {
+    let code: u32 = ch
+    if code < 128 { return std.text.is_ascii_alnum(code.to_u8()) }
+    if std.text.is_whitespace(ch) { return false }
+    if code >= 160 && code <= 191 { return code == 170 || code == 178 || code == 179 || code == 185 || code == 186 }
+    if (code >= 8192 && code <= 8303) || (code >= 8592 && code <= 11263) || (code >= 12288 && code <= 12351) {
+        return false
+    }
+    if (code >= 65280 && code <= 65295) || (code >= 65306 && code <= 65312) || (code >= 65339 && code <= 65344) || (code >= 65371 && code <= 65381) {
+        return false
+    }
+    true
+}
+
+priv fn org_mt_phrase(text: str, needle: str) -> bool {
+    let from: u64 = 0
+    while from + needle.len() <= text.len() {
+        let at: u64 = match std.text.find_sub_in(text, from, text.len(), needle) {
+            .Some(pos) => pos,
+            .None => return false,
+        }
+        let before_ok: bool = if at == 0 {
+            true
+        } else if text.byte(at - 1) < 128 {
+            !std.text.is_ascii_alnum(text.byte(at - 1))
+        } else {
+            let p: u64 = std.text.char_start_before(text, at)
+            !org_mt_is_word_char(std.text.decode_char(text, p).c)
+        }
+        let end: u64 = at + needle.len()
+        let after_ok: bool = if end >= text.len() {
+            true
+        } else if text.byte(end) < 128 {
+            !std.text.is_ascii_alnum(text.byte(end))
+        } else {
+            !org_mt_is_word_char(std.text.decode_char(text, end).c)
+        }
+        if before_ok && after_ok { return true }
+        from = at + 1
+    }
+    false
+}
+
+priv fn org_mt_straight_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 226 && i + 2 < s.len() && s.byte(i + 1) == 128 {
+            let b2: u8 = s.byte(i + 2)
+            if b2 == 152 || b2 == 153 {
+                out.push_byte('\'')
+                i += 3
+                continue
+            }
+            if b2 == 156 || b2 == 157 {
+                out.push_byte('"')
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// The cold-outreach verdict (Crypt's `rules::is_cold_outreach`), from what this store keeps.
+pub fn org_outreach(s: org_Signals) -> bool {
+    if s.prior_reply || s.same_org || org_mt_signin_intent(s.subject, s.text) {
+        return false
+    }
+    let subject: str = lower(s.subject)
+    let text: str = org_mt_straight_lower(s.text)
+    for p in ORG_MT_OUTREACH_OPT_OUT {
+        if org_mt_phrase(text, p) { return true }
+    }
+    let pitch: bool = false
+    for cue in ORG_MT_COLD_PITCH_CUES {
+        if subject.contains(cue) || text.contains(cue) {
+            pitch = true
+            break
+        }
+    }
+    if !pitch { return false }
+    if s.pixel { return true }
+    for p in ORG_MT_GENERIC_OPT_OUT {
+        if org_mt_phrase(text, p) { return true }
+    }
+    false
+}

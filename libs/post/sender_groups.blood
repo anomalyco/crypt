@@ -1,0 +1,143 @@
+/// Cleanup groups inbox conversations by their newest correspondent. A sender's split choice
+/// files the whole conversation, including mail outside the inbox.
+namespace post
+
+/// The first row for a sender is their newest conversation in this inbox.
+priv fn sg_group(account: str, sender: str, author: str, latest_ms: i64, move subject: str) -> sender_Group {
+    let name: str = author.trim()
+    if name.len() == 0 { name = sender.clone() }
+    sender_Group {
+        account: account.clone(), sender: sender.clone(), name, conversations: [],
+        unread: 0, latest_ms, subject,
+    }
+}
+
+/// Both the kept senders and the index into `groups` belong to this account alone.
+priv fn sg_inbox(mut db: sqlite.Db, account: str, mut groups: Vec<sender_Group>) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let kept: Map<str, bool> = Map.new()
+    {
+        let st = db.prepare("SELECT sender FROM sender_choice WHERE account = ?1 AND choice = 'keep'")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, account)?
+        while st.step()? { kept.insert(st.text(0)?, true) }
+    }
+
+    let found: Map<str, u64> = Map.new()
+    let st = db.prepare("SELECT s.thread, s.unread, s.date, m.address, m.sender, t.subject
+        FROM slots s
+        JOIN threads t ON t.account = s.account AND t.id = s.thread
+        JOIN messages m ON m.rid = (
+            SELECT m2.rid FROM messages m2 WHERE m2.account = s.account AND m2.thread = s.thread
+                AND m2.from_me = 0 AND m2.address <> ''
+            ORDER BY m2.date DESC, m2.rid DESC LIMIT 1)
+        WHERE s.account = ?1 AND s.mailbox = ?2
+        ORDER BY s.date DESC, s.thread ASC")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    st.bind_text(2, mailbox_id(account, "inbox"))?
+    while st.step()? {
+        let sender: str = st.text(3)?
+        if kept.contains(sender) { continue }
+        let at: u64 = found.lookup(sender) ?? groups.len()
+        if at == groups.len() {
+            groups.push(sg_group(account, sender, st.text(4)?, st.int(2)?, st.text(5)?))
+            found.insert(sender, at)
+        }
+        groups[at].conversations.push(st.text(0)?)
+        if st.int(1)? > 0 { groups[at].unread = groups[at].unread + 1 }
+    }
+}
+
+/// `SenderGroups`: the 200 largest groups of at least two inbox conversations. Sample
+/// accounts participate only while there is no real account.
+pub fn sg_sender_groups(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let _ = now_ms
+    if !is_null(args) { fail invalid() }
+    let accounts: Vec<str> = []
+    {
+        let st = db.prepare("SELECT id FROM accounts WHERE kind <> 'synthetic'
+            OR NOT EXISTS (SELECT 1 FROM accounts WHERE kind <> 'synthetic')
+            ORDER BY ordinal ASC, id ASC")?
+        defer { let _ = try st.close() }
+        while st.step()? { accounts.push(st.text(0)?) }
+    }
+    let groups: Vec<sender_Group> = []
+    for account in accounts { sg_inbox(mut db, account, mut groups)? }
+    groups.retain(|g: sender_Group| -> bool { g.conversations.len() >= 2 })
+    groups.sort_by(|a: sender_Group, b: sender_Group| -> std.Ordering {
+        b.conversations.len().cmp(a.conversations.len()).then(b.latest_ms.cmp(a.latest_ms)).then(a.sender.cmp(b.sender))
+    })
+    if groups.len() > 200 { groups.truncate(200) }
+    out.obj()
+    out.key("SenderGroups")
+    out.list()
+    for group in groups { sender_write_group(mut db, group, mut out)? }
+    out.end_list()
+    out.end_obj()
+}
+
+priv const sg_IMPORTANT: str = "you moved this sender to Important"
+priv const sg_FEED: str = "you moved this sender to Feed"
+priv const sg_OTHER: str = "you moved this sender to Other"
+
+priv fn sg_set(mut db: sqlite.Db, account: str, thread: str, category: str, basis: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "UPDATE threads SET category = ?3, basis = ?4
+        WHERE account = ?1 AND id = ?2 AND (category <> ?3 OR basis <> ?4)",
+        [.Text(account.clone()), .Text(thread.clone()), .Text(category.clone()), .Text(basis.clone())])?
+    get_int(mut db, "SELECT changes()", [])? > 0
+}
+
+/// File by the current correspondent's choice. A reply of the person's takes precedence
+/// over Feed and Other. Only the caller advances the revision when filing changed.
+pub fn sg_file_thread(mut db: sqlite.Db, account: str, thread: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let from: Option<Person> = sender_of_thread(mut db, account, thread)?
+    let previous: str = ""
+    let yours: bool = false
+    {
+        let st = db.prepare("SELECT basis, EXISTS (
+            SELECT 1 FROM messages WHERE account = ?1 AND thread = ?2 AND from_me = 1)
+            FROM threads WHERE account = ?1 AND id = ?2")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, account)?
+        st.bind_text(2, thread)?
+        if !st.step()? { return false }
+        previous = st.text(0)?
+        yours = st.int(1)? > 0
+    }
+    if from is .Some(person) {
+        if sender_choice(mut db, account, person.address)? is .Some(c) {
+            if c == sender_Choice.Important { return sg_set(mut db, account, thread, "People", sg_IMPORTANT)? }
+            if !yours && c == sender_Choice.Feed { return sg_set(mut db, account, thread, "Newsletters", sg_FEED)? }
+            if !yours && c == sender_Choice.Other { return sg_set(mut db, account, thread, "Notifications", sg_OTHER)? }
+        }
+    }
+
+    // Only undo our own filing. Ingest chose the first message stored, not the earliest
+    // by date: bringing in older history must not change the place we restore.
+    if previous != sg_IMPORTANT && previous != sg_FEED && previous != sg_OTHER { return false }
+    let address: str = ""
+    if !yours {
+        address = find_text(mut db, "SELECT address FROM messages WHERE account = ?1 AND thread = ?2 ORDER BY rid ASC LIMIT 1",
+            [.Text(account.clone()), .Text(thread.clone())])? ?? ""
+    }
+    let (category, basis) = in_category(address, yours)
+    sg_set(mut db, account, thread, category, basis)?
+}
+
+/// A sender may appear in many messages of one conversation, or no longer be its newest
+/// correspondent. Reconsider each conversation once and count only changes to its filing.
+pub fn sg_refile(mut db: sqlite.Db, account: str, sender: str) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let threads: Vec<str> = []
+    {
+        let st = db.prepare("SELECT DISTINCT thread FROM messages WHERE account = ?1 AND address = ?2")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, account)?
+        st.bind_text(2, sender)?
+        while st.step()? { threads.push(st.text(0)?) }
+    }
+    let changed: u64 = 0
+    for thread in threads {
+        if sg_file_thread(mut db, account, thread)? { changed += 1 }
+    }
+    changed
+}

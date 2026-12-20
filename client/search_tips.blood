@@ -1,0 +1,269 @@
+/// Search's tips: what the mailbox's search field reads, an example a row, in the command
+/// menu (`PaletteMode.SearchTips`). The Rust app lists them in its right column while search's
+/// field has the keys (its parts/tips.rs). This window has no such column, so the tips are a
+/// list the person asks for: "Search tips" in the command menu, or Command-slash while search's
+/// place is up, from its field or its results (keys.blood).
+///
+/// The list is the command menu's own. Its field filters the rows, the arrows and Tab move
+/// through them, Return or a press takes the one under the cursor, and Escape puts the list
+/// away: asked for from search's field, it gives the keys back to the field, its caret where
+/// it stood.
+///
+/// A tip taken is written into search's field after the words already there, and the keys are
+/// the field's. An example's own value (the `ana` of from:ana) is selected, to type over; a
+/// filter that is whole (is:unread) has a space after it, to go on typing. It is one step of
+/// the field's undo, so Command-Z takes it out again. Nothing is searched and nothing is asked
+/// of the service: Return in the field does that, as for any words. The place on screen, its
+/// account and its space stay as they are.
+///
+/// Only what the local store's SearchMail reads is listed (libs/post/search.blood
+/// `q_parse_search`), each row saying what that reader does with it. So the Rust app's from:me,
+/// filename:, attachment:, category:, is:expired, is:sales and sort: have no row here: this
+/// search reads none of them, and a filter it cannot read is left out of a search without a
+/// word. In a space the search reads the space's inboxes alone, so in:sent has no row there.
+namespace crypt
+
+/// The column a tip's example keeps in the menu, so what each finds starts on one edge.
+const TIPS_TYPED_W: f32 = 152.0
+
+/// One tip: what is typed, what it finds, and the other words the menu's field finds it by.
+/// `lo..hi` are the bytes of `typed` that are the example's own value, selected once the tip
+/// is written; they are both its length for a filter that is whole as it stands. `outside`:
+/// it names a place outside a space's inboxes, so it is no tip while a space is searched.
+@derive(Clone)
+struct SearchTip {
+    typed: str = ""
+    finds: str = ""
+    also: str = ""
+    lo: u64 = 0
+    hi: u64 = 0
+    outside: bool = false
+}
+
+/// Adds a filter that is whole as it stands (is:unread).
+fn stip_whole(mut all: Vec<SearchTip>, typed: str, finds: str, also: str, outside: bool) {
+    let n = typed.len()
+    all.push(SearchTip { typed: typed.clone(), finds: finds.clone(), also: also.clone(), lo: n, hi: n, outside })
+}
+
+/// Adds an example whose value is the person's to change (from:ana): what follows the
+/// operator's colon, inside its quotes when it has them.
+fn stip_example(mut all: Vec<SearchTip>, typed: str, finds: str, also: str) {
+    let lo: u64 = 0
+    let hi = typed.len()
+    for i in 0..typed.len() {
+        if typed.byte(i) == ':' {
+            lo = i + 1
+            break
+        }
+    }
+    if hi >= lo + 2 && typed.byte(lo) == '"' && typed.byte(hi - 1) == '"' {
+        lo += 1
+        hi -= 1
+    }
+    all.push(SearchTip { typed: typed.clone(), finds: finds.clone(), also: also.clone(), lo, hi })
+}
+
+/// The day the two date tips show: the first of the person's month, in the search's own
+/// YYYY-MM-DD form. Before the clock is known, or with one outside the years the search reads,
+/// it is a day that always reads.
+fn stip_day(s: Shell) -> str {
+    if s.clock.now_ms == 0 { return "2026-01-01" }
+    let today = natural_today(s)
+    if today.year < 1900 || today.year > 9999 || today.month < 1 || today.month > 12 { return "2026-01-01" }
+    nat_stamp(NatDay { year: today.year, month: today.month })
+}
+
+/// Every tip, in the list's order: who, which words, files, where, how it is marked, its task,
+/// then when. `Act.SearchTip` names a tip by its place here, so the list is as long whatever
+/// the day and the place on screen are.
+fn stip_all(s: Shell) -> Vec<SearchTip> {
+    let all: Vec<SearchTip> = []
+    stip_example(mut all, "from:ana", "From Ana, by name or address", "sender person wrote")
+    stip_example(mut all, "to:ana", "Ana in To or Cc", "recipient person sent")
+    stip_example(mut all, "\"exact words\"", "Those words together", "phrase quotes quoted")
+    stip_example(mut all, "subject:lunch", "Lunch in the subject", "title")
+    stip_whole(mut all, "has:attachment", "With attachments", "files attached documents", false)
+    stip_whole(mut all, "in:sent", "In Sent", "folder mailbox place", true)
+    stip_whole(mut all, "is:unread", "Unread mail", "new", false)
+    stip_whole(mut all, "is:starred", "Starred mail", "flagged", false)
+    stip_whole(mut all, "is:pinned", "Pinned conversations", "", false)
+    stip_whole(mut all, "is:watched", "Watched conversations", "watching replies", false)
+    stip_whole(mut all, "is:muted", "Muted conversations", "quiet", false)
+    stip_whole(mut all, "is:task", "Conversations with a task", "todo open", false)
+    stip_example(mut all, "task:\"send quote\"", "“Send quote” in a task’s name", "todo title")
+    stip_whole(mut all, "due:today", "With a task due today", "deadline", false)
+    stip_example(mut all, "newer_than:7d", "From the last 7 days", "recent age date days weeks months years")
+    stip_example(mut all, "older_than:1y", "More than a year old", "age date days weeks months years")
+    let day = stip_day(s)
+    stip_example(mut all, "after:${day}", "On or after that day", "since date")
+    stip_example(mut all, "before:${day}", "Before that day", "until date")
+    all
+}
+
+/// Whether the tips have a field to write into: the mailbox's search. A message being written,
+/// Settings and Files each stand over it, and Files has a search of its own.
+pub fn search_tips_offered(s: Shell) -> bool {
+    !s.draft.open && !s.prefs_open && !s.shelf.open && !reader_preview_up(s)
+}
+
+/// Whether a tip has a row for the place on screen: one that names a place outside a space's
+/// inboxes has none while the search reads a space (spaces.blood `space_or`).
+fn stip_fits(s: Shell, tip: SearchTip) -> bool {
+    !(tip.outside && spaces_scope(s.list.scope))
+}
+
+/// The main command menu's row (palette.blood `pal_commands`), under "Search mail". Its keys
+/// show while search's place is up, which is where Command-slash is the list's key (keys.blood).
+pub fn search_tips_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if !search_tips_offered(s) { return }
+    pal_offer(mut table, mut hits, query, "Search tips", "", if s.search.open { "⌘ /" } else { "" },
+        "operators filters examples syntax help advanced query", Act.SearchTips)
+}
+
+/// The list's rows (palette.blood `palette_refresh`): a tip a row, its example and what it
+/// finds, found by either or by the other words it goes by.
+pub fn search_tips_menu(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let tips = stip_all(s)
+    for i in 0..tips.len() {
+        if !stip_fits(s, tips[i]) { continue }
+        pal_offer(mut table, mut hits, query, tips[i].typed, tips[i].finds, "", tips[i].also, Act.SearchTip { index: i })
+    }
+}
+
+/// The sheet's name for a screen reader.
+pub fn search_tips_title() -> str {
+    "Search tips"
+}
+
+/// What the menu's field says while nothing is typed.
+pub fn search_tips_hint() -> str {
+    "Search tips"
+}
+
+/// The one quiet line in the rows' place when none match.
+pub fn search_tips_empty() -> str {
+    "No tips match"
+}
+
+/// A tip's row as a screen reader says it: the example, then what it finds.
+pub fn search_tips_said(item: PaletteItem) -> str {
+    "${item.title}, ${item.detail}"
+}
+
+/// How wide a row's first words are set (palette.blood `pal_row`): a tip's example keeps a
+/// column of its own. Any other menu's are the message search's to say (find.blood).
+pub fn search_tips_title_w(mode: PaletteMode) -> ui.slab.Len {
+    if mode == PaletteMode.SearchTips { .Fixed(TIPS_TYPED_W) } else { find_title_w(mode) }
+}
+
+/// "Search tips", or Command-slash while search's place is up: the command menu as the list
+/// of tips. The words in search's field stay as they are while it is up. Where the keys were
+/// is kept: asked for from the field, the list gives them back to it when it is put away.
+pub fn search_tips_open(mut s: Shell) {
+    if !search_tips_offered(s) { return }
+    let from_field = s.search.open && s.typing && s.focus == fid_search()
+    s.folders_open = false
+    red_palette(mut s, .SearchTips)
+    s.search.tips_field = from_field
+}
+
+/// Whether the list on screen is the tips asked for from search's field.
+fn stip_from_field(s: Shell) -> bool {
+    s.palette.open && s.palette.mode == PaletteMode.SearchTips && s.search.tips_field
+}
+
+/// Before the keys leave search's field for the list asked for from it (shell.blood
+/// `settle_focus`). Where the caret stands in a field, and what is selected there, is the
+/// window's alone until something is typed: it is written into the field's own model here, so
+/// the field has it again when the list is put away with no tip taken.
+pub fn search_tips_keep(mut s: Shell, w: ui.slab.Window<Act>) {
+    if !stip_from_field(s) || w.eph.focus != fid_search() { return }
+    if w.eph.selection is .Some(sel) && sel.field == fid_search() {
+        s.search.query.select(sel.anchor.to_u64(), sel.head.to_u64())
+    } else if w.eph.caret is .Some(caret) && caret.field == fid_search() {
+        s.search.query.select(caret.at.to_u64(), caret.at.to_u64())
+    }
+}
+
+/// Whether the menu being put away is the tips asked for from search's field (reduce.blood
+/// `red_palette_close`): the keys then go back to the field, where the person was typing.
+/// Asked for from the command menu or from search's results, the tips leave the keys as that
+/// menu does.
+pub fn search_tips_back(s: Shell) -> bool {
+    stip_from_field(s) && s.search.open && search_tips_offered(s)
+}
+
+/// Whether the words end inside a phrase: a double quote opened and not closed. The search
+/// would read whatever followed as more of that phrase (libs/post/search.blood `q_tokenize`).
+fn stip_inside(words: str) -> bool {
+    let inside = false
+    for i in 0..words.len() {
+        if words.byte(i) == '"' { inside = !inside }
+    }
+    inside
+}
+
+/// Where `typed` already stands among the words, as the search splits them: at the spaces
+/// outside a phrase, in either case. None when it is not one of them.
+fn stip_among(words: str, typed: str) -> Option<u64> {
+    let n = words.len()
+    let i: u64 = 0
+    while i < n {
+        if words.byte(i) == ' ' {
+            i += 1
+            continue
+        }
+        let start = i
+        let quoted = false
+        while i < n && (quoted || words.byte(i) != ' ') {
+            if words.byte(i) == '"' { quoted = !quoted }
+            i += 1
+        }
+        let word = words[start..i].clone()
+        if word.eq_ignore_ascii_case(typed) { return .Some(start) }
+    }
+    .None
+}
+
+/// A tip taken from the list: it is written into search's field after the words already there
+/// and the keys are the field's, with an example's own value selected or a space after a whole
+/// filter. One step of the field's undo. Nothing is searched: Return does that, as for any
+/// words. A row of a list since outdated names no tip, or one with no row here, and does nothing.
+pub fn search_tips_take(mut s: Shell, index: u64) {
+    if !search_tips_offered(s) { return }
+    let tips = stip_all(s)
+    if index >= tips.len() { return }
+    if !stip_fits(s, tips[index]) { return }
+    let typed = tips[index].typed.clone()
+    let lo = tips[index].lo
+    let hi = tips[index].hi
+    // Search's place comes up as its own key brings it: the band shows the field and the keys
+    // are the field's. The list under it stays what it was.
+    s.search.open = true
+    s.focus_next = fid_search()
+    let words = s.search.query.value.clone()
+    let n = words.len()
+    // A tip already among the words is not written twice: an example's value is selected
+    // where it stands, and a whole filter leaves the caret after the words.
+    if stip_among(words, typed) is .Some(found) {
+        if lo < hi { s.search.query.select(found + lo, found + hi) } else { s.search.query.select(n, n) }
+        return
+    }
+    // A phrase left open is closed first, so the search reads the tip outside it. Then one
+    // space, unless the words end in one or there are none.
+    let closing = if stip_inside(words) { "\"" } else { "" }
+    let gap = if closing != "" || (n > 0 && words.byte(n - 1) != ' ') { " " } else { "" }
+    let tail = if lo == hi { " " } else { "" }
+    // The service reads no search longer than this: the field is left as it is.
+    if n + closing.len() + gap.len() + typed.len() > FIND_QUERY_MAX {
+        s.say("The search is too long to add a tip.", .Quiet, "", .Nothing, 3500)
+        return
+    }
+    s.search.query.select(n, n)
+    let _ = s.search.query.paste("${closing}${gap}${typed}${tail}")
+    if lo < hi {
+        let at = n + closing.len() + gap.len()
+        s.search.query.select(at + lo, at + hi)
+    }
+}

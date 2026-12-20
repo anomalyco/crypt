@@ -1,0 +1,951 @@
+/// Extra triage, bulk read, filtering, account removal, cleanup unsubscribe, Go chords and
+/// live Undo-send countdown support. Kept out of the shared client files so edits to model,
+/// palette, keys, reduce, wire and pane remain minimal.
+namespace crypt
+
+/// Confirmation shown by `PaletteMode.ExtraConfirm` (always cancel-first: row 0 is Cancel).
+@derive(Clone)
+pub enum ExtraConfirm {
+    None
+    MarkAll { scope: str, tab: str, place: str, unread: u64 }
+    RemoveAccount { account: str, label: str, address: str }
+}
+
+/// Persistent state owned by this lane (`Shell.extra`).
+pub struct ExtraState {
+    confirm: ExtraConfirm = ExtraConfirm.None
+    confirm_ticket: u64 = 0
+    /// Most recent `MarkAllRead` / `SubmitMailAll` op id, so Undo refreshes counts & off-page rows.
+    mark_all_op: i64 = 0
+    /// Active held-send submission for the live "Sends in N s" countdown notice.
+    hold_send_id: i64 = 0
+    hold_due_ms: u64 = 0
+    /// In-flight Cleanup "Unsubscribe and mark all done" pairing so Undo cancels the held request too.
+    unsub_key: Key = Key {}
+    unsub_msg: str = ""
+    unsub_count: u64 = 0
+    unsub_leaving_op: i64 = 0
+    /// Pending host-side escape-hatch opens (escape_open.blood).
+    open_html: Option<EscHtml> = .None
+    open_path: str = ""
+}
+
+/// Actions dispatched through `Act.Extra`.
+@derive(Clone)
+pub enum ExtraAct {
+    Spam
+    Unarchive
+    MarkRead { on: bool }
+    MarkAllAsk
+    MarkAllRun { scope: str, tab: str, ticket: u64 }
+    Filter { token: str }
+    RemoveAsk { account: str }
+    RemoveRun { account: str, ticket: u64 }
+    OpenInBrowser
+    OpenAttachment { message: str, part: str }
+    OpenPreviewFile
+    OpenShelfFile
+    GoReminders
+    GoAgenda
+    GoFiles
+    GoSnippets
+    GoOther
+    GoLabels
+}
+
+/// Wire requests dispatched through `ReqKind.Extra`.
+@derive(Clone)
+pub enum ExtraAsk {
+    MarkAllRead { scope: str, tab: str, ticket: u64 }
+    RemoveAccount { account: str, label: str }
+}
+
+/// Unread threshold above which "Mark all as read" asks for confirmation first.
+const EXTRA_MARK_ALL_CONFIRM: u64 = 10
+
+// Helpers for inbox / role membership on RowKind.Thread keys.
+
+fn te_inbox_id(s: Shell, account: str) -> Option<str> {
+    if account == "" { return .None }
+    for p in s.dir.places {
+        if !p.unified && p.role == "inbox" && p.account == account {
+            return .Some(p.id.clone())
+        }
+    }
+    .None
+}
+
+fn te_role_box_id(s: Shell, account: str, role: str) -> str {
+    if account == "" { return "" }
+    for p in s.dir.places {
+        if !p.unified && p.role == role && p.account == account { return p.id.clone() }
+    }
+    ""
+}
+
+fn te_row_has_box(r: Row, id: str) -> bool {
+    if id == "" { return false }
+    for b in r.boxes {
+        if b == id { return true }
+    }
+    false
+}
+
+fn te_all_in_role(s: Shell, keys: Vec<Key>, role: str) -> bool {
+    if keys.len() == 0 { return false }
+    for k in keys {
+        if k.none() { return false }
+        let .Some(ri) = s.row_of(k) else { return false }
+        let box_id = te_role_box_id(s, k.account, role)
+        if !te_row_has_box(s.rows[ri], box_id) { return false }
+    }
+    true
+}
+
+fn te_all_in_inbox(s: Shell, keys: Vec<Key>) -> bool {
+    te_all_in_role(s, keys, "inbox")
+}
+
+fn te_thread_targets(mut s: Shell) -> Vec<Key> {
+    if s.picking() {
+        let raw = picks_ordered(s)
+        let out: Vec<Key> = []
+        for k in raw {
+            if !k.none() { out.push(k.clone()) }
+        }
+        return out
+    }
+    let .Some(i) = red_target(mut s) else { return [] }
+    if i >= s.rows.len() || s.rows[i].kind != RowKind.Thread || s.rows[i].key.none() {
+        return []
+    }
+    let out: Vec<Key> = [s.rows[i].key.clone()]
+    out
+}
+
+fn te_account_label(s: Shell, account: str) -> str {
+    for a in s.dir.accounts {
+        if a.id == account {
+            return if a.name != "" { a.name.clone() } else if a.address != "" { a.address.clone() } else { a.id.clone() }
+        }
+    }
+    account.clone()
+}
+
+fn te_account_address(s: Shell, account: str) -> str {
+    for a in s.dir.accounts {
+        if a.id == account { return a.address.clone() }
+    }
+    ""
+}
+
+// 1. Spam / Not spam, Unarchive / Move to inbox, Mixed read/unread selection.
+
+pub fn te_mixed_read(s: Shell, keys: Vec<Key>) -> bool {
+    if !s.picking() || keys.len() < 2 { return false }
+    if s.picks.whole is .Some(_) {
+        return s.picks.unread > 0 && s.picks.unread < keys.len()
+    }
+    let has_read = false
+    let has_unread = false
+    for i in 0..s.rows.len() {
+        let r = s.rows[i]
+        if r.kind != RowKind.Thread || r.key.none() { continue }
+        if !key_in(keys, r.key) { continue }
+        if r.unread { has_unread = true } else { has_read = true }
+        if has_read && has_unread { return true }
+    }
+    false
+}
+
+fn te_can_unarchive(s: Shell, keys: Vec<Key>) -> bool {
+    if keys.len() == 0 { return false }
+    let role = scope_role(s)
+    if role == "drafts" { return false }
+    if role == "inbox" && !triage_searching(s) { return false }
+    if role == "junk" || role == "trash" { return true }
+    !te_all_in_inbox(s, keys)
+}
+
+fn te_spam(mut s: Shell) {
+    if s.draft.open { return }
+    let keys = te_thread_targets(mut s)
+    if keys.len() == 0 { return }
+    let in_spam = scope_role(s) == "junk" || te_all_in_role(s, keys, "junk")
+    triage_run(mut s, .Spam { on: !in_spam }, triage_scope(s), keys)
+}
+
+fn te_unarchive(mut s: Shell) {
+    if s.draft.open { return }
+    let keys = te_thread_targets(mut s)
+    if keys.len() == 0 { return }
+    let role = scope_role(s)
+    if role == "drafts" { return }
+    if role == "inbox" && !triage_searching(s) {
+        s.say("Already in Inbox", .Quiet, "", .Nothing, 2500)
+        return
+    }
+    let scope = triage_scope(s)
+    if role == "junk" || te_all_in_role(s, keys, "junk") {
+        triage_run(mut s, .Spam { on: false }, scope, keys)
+        return
+    }
+    if role == "trash" {
+        if keys_account(keys) is .Some(account) && s.folder_account(account) {
+            if te_inbox_id(s, account) is .Some(inbox) {
+                triage_run(mut s, .Move { id: inbox }, scope, keys)
+                return
+            }
+        }
+        triage_run(mut s, .Spam { on: false }, scope, keys)
+        return
+    }
+    if te_all_in_inbox(s, keys) {
+        s.say("Already in Inbox", .Quiet, "", .Nothing, 2500)
+        return
+    }
+    let .Some(account) = keys_account(keys) else {
+        s.say("Select conversations from one account to move them to Inbox.", .Warn, "", .Nothing, 4500)
+        return
+    }
+    let .Some(inbox) = te_inbox_id(s, account) else {
+        s.say("This account has no Inbox.", .Quiet, "", .Nothing, 3500)
+        return
+    }
+    triage_run(mut s, .Move { id: inbox }, scope, keys)
+}
+
+fn te_mark_read(mut s: Shell, on: bool) {
+    if s.draft.open { return }
+    let keys = te_thread_targets(mut s)
+    if keys.len() == 0 { return }
+    triage_run(mut s, .Read { on }, triage_scope(s), keys)
+}
+
+// 2. Mark all read / Mark split read & Filter unread / Filter starred.
+
+fn te_mark_all_tab(s: Shell) -> str {
+    if scope_role(s) != "inbox" || s.list.tabs.len() <= 1 || s.list.own != "" { return "" }
+    let tab = s.list.tab.clone()
+    if tab == "important" || tab == "feed" || tab == "other" { tab } else { "" }
+}
+
+fn te_mark_all_place(s: Shell, tab: str) -> str {
+    if tab != "" {
+        for t in s.list.tabs {
+            if t.id == tab && t.name != "" { return t.name.clone() }
+        }
+    }
+    if s.list.title != "" { return s.list.title.clone() }
+    "this mailbox"
+}
+
+fn te_mark_all_unread(s: Shell) -> u64 {
+    if s.draft.open || triage_searching(s) || tabs_own(s) is .Some(_) { return 0 }
+    let role = scope_role(s)
+    if role == "sent" || role == "drafts" { return 0 }
+    let tab = te_mark_all_tab(s)
+    if tab != "" {
+        for t in s.list.tabs {
+            if t.id == tab { return t.unread }
+        }
+    }
+    if s.list.unread > 0 { return s.list.unread }
+    if !s.list.loaded {
+        if s.place_of(s.list.scope) is .Some(i) { return s.dir.places[i].unread }
+    }
+    0
+}
+
+fn te_mark_all_ask(mut s: Shell) {
+    let unread = te_mark_all_unread(s)
+    if unread == 0 { return }
+    let scope = s.list.scope.clone()
+    let tab = te_mark_all_tab(s)
+    if unread > EXTRA_MARK_ALL_CONFIRM {
+        let place = te_mark_all_place(s, tab)
+        s.extra.confirm_ticket += 1
+        s.extra.confirm = .MarkAll { scope, tab, place, unread }
+        s.prefs_open = false
+        red_palette(mut s, .ExtraConfirm)
+        return
+    }
+    te_mark_all_send(mut s, scope, tab)
+}
+
+fn te_mark_all_run(mut s: Shell, scope: str, tab: str, ticket: u64) {
+    if !extra_asking(s) || ticket == 0 || ticket != s.extra.confirm_ticket { return }
+    let ok = match s.extra.confirm {
+        .MarkAll { scope: cs, tab: ct, .. } => cs == scope && ct == tab
+        _ => false
+    }
+    if !ok { return }
+    extra_closed(mut s)
+    red_palette_close(mut s)
+    te_mark_all_send(mut s, scope, tab)
+}
+
+fn te_mark_all_send(mut s: Shell, scope: str, tab: str) {
+    if scope == "" { return }
+    let ticket = s.next_ticket
+    s.next_ticket += 1
+    request(mut s, .Extra { ask: .MarkAllRead { scope: scope.clone(), tab: tab.clone(), ticket } })
+}
+
+fn te_mark_all_answer(mut s: Shell, scope: str, tab: str, ticket: u64, tag: str, data: std.json.Value) -> bool {
+    if tag == "NoChange" {
+        s.say("Already read", .Quiet, "", .Nothing, 3000)
+        return true
+    }
+    if tag != "Bulk" || !(data is .Object { .. }) { return false }
+    let op = wire_signed(data, "op")
+    let done = wire_num(data, "conversations")
+    if op == 0 { return false }
+    let flipped: Vec<Key> = []
+    if !triage_searching(s) && s.list.scope == scope && (tab == "" || s.list.tab == tab) {
+        for i in 0..s.rows.len() {
+            if s.rows[i].kind == RowKind.Thread && !s.rows[i].key.none() && s.rows[i].unread {
+                s.rows[i].unread = false
+                red_count(mut s, false)
+                flipped.push(s.rows[i].key.clone())
+            }
+        }
+    }
+    let batch = Batch { deed: .Read { on: true }, flipped, epoch: s.list.epoch }
+    if s.undo.len() >= 50 { let _ = s.undo.remove(0) ?? UndoItem {} }
+    s.undo.push(UndoItem { ticket, op, batch: .Some(move batch) })
+    s.extra.mark_all_op = op
+    request(mut s, .Directory)
+    list_refresh(mut s)
+    let words = if done <= 1 { "Marked read" } else { "Marked read: ${fmt_count(done)}" }
+    s.say(words, .Quiet, "Undo", .Undo, 5000)
+    true
+}
+
+fn te_filter_tokens(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (text.byte(i) == ' ' || text.byte(i) == '\t' || text.byte(i) == '\n' || text.byte(i) == '\r') {
+            i += 1
+        }
+        let lo = i
+        while i < n && !(text.byte(i) == ' ' || text.byte(i) == '\t' || text.byte(i) == '\n' || text.byte(i) == '\r') {
+            i += 1
+        }
+        if i > lo { out.push(text[lo..i].clone()) }
+    }
+    out
+}
+
+pub fn te_has_filter(s: Shell, token: str) -> bool {
+    if !s.search.open || s.search.asked == "" { return false }
+    let tokens = te_filter_tokens(s.search.asked)
+    for t in tokens {
+        if t.eq_ignore_ascii_case(token) { return true }
+    }
+    false
+}
+
+fn te_filter_toggle(mut s: Shell, token: str) {
+    if s.draft.open || token == "" { return }
+    let current = if s.search.open { s.search.query.value.clone() } else { "" }
+    let tokens = te_filter_tokens(current)
+    let kept: Vec<str> = []
+    let found = false
+    for t in tokens {
+        if t.eq_ignore_ascii_case(token) {
+            found = true
+        } else {
+            kept.push(t.clone())
+        }
+    }
+    if !found { kept.push(token.clone()) }
+    if kept.len() == 0 {
+        if s.search.open { red_search_close(mut s) }
+        return
+    }
+    let next = std.text.join(kept, " ")
+    s.search.query.set(next)
+    s.search.hushed = ""
+    red_search(mut s)
+}
+
+// 3. Remove account UI (cancel-first confirmation; never touches provider servers).
+
+pub fn extra_prefs_account(s: Shell, k: Look, a: Account, mut v: ui.slab.View<Act>) {
+    let label = if a.name != "" { a.name.clone() } else if a.address != "" { a.address.clone() } else { a.id.clone() }
+    setup_link(s, k, "remove", "Remove…", "Remove ${label}",
+        Act.Extra { act: .RemoveAsk { account: a.id.clone() } }, mut v)
+}
+
+fn te_remove_ask(mut s: Shell, account: str) {
+    if s.draft.open || account == "" { return }
+    let exists = false
+    for a in s.dir.accounts {
+        if a.id == account { exists = true; break }
+    }
+    if !exists { return }
+    let label = te_account_label(s, account)
+    let address = te_account_address(s, account)
+    s.extra.confirm_ticket += 1
+    s.extra.confirm = .RemoveAccount { account: account.clone(), label, address }
+    s.prefs_open = false
+    s.folders_open = false
+    red_palette(mut s, .ExtraConfirm)
+}
+
+fn te_remove_run(mut s: Shell, account: str, ticket: u64) {
+    if !extra_asking(s) || ticket == 0 || ticket != s.extra.confirm_ticket { return }
+    let label = match s.extra.confirm {
+        .RemoveAccount { account: ca, label: cl, .. } => {
+            if ca != account { return }
+            cl.clone()
+        }
+        _ => return
+    }
+    extra_closed(mut s)
+    red_palette_close(mut s)
+    request(mut s, .Extra { ask: .RemoveAccount { account: account.clone(), label } })
+}
+
+fn te_drop_str(mut list: Vec<str>, target: str) {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i] == target {
+            let _ = list.remove(i) ?? ""
+        } else {
+            i += 1
+        }
+    }
+}
+
+fn te_remove_answer(mut s: Shell, account: str, label: str) {
+    setup_signed_out(mut s, account)
+    te_drop_str(mut s.bound_imap, account)
+    te_drop_str(mut s.bound_write, account)
+    // Drop undo entries belonging to the removed account (its op_items were deleted in SQLite).
+    let i: u64 = 0
+    while i < s.undo.len() {
+        let drop = s.undo[i].key.account == account
+        if !drop {
+            if s.undo[i].batch is .Some(b) {
+                let src = if b.keys.len() > 0 { b.keys } else { b.flipped }
+                if src.len() > 0 {
+                    let all_gone = true
+                    for k in src {
+                        if k.account != account { all_gone = false; break }
+                    }
+                    if all_gone { drop = true }
+                }
+            }
+        }
+        if drop { let _ = s.undo.remove(i) ?? UndoItem {} } else { i += 1 }
+    }
+    let _ = picks_clear(mut s)
+    if s.reader.open && s.reader.key.account == account { red_leave(mut s) }
+    let leave_scope = false
+    if s.place_of(s.list.scope) is .Some(pi) {
+        if !s.dir.places[pi].unified && s.dir.places[pi].account == account { leave_scope = true }
+    }
+    if leave_scope {
+        s.list.scope = "@inboxes"
+        s.list.title = "Inbox"
+        s.list.tab = ""
+        s.list.own = ""
+        s.list.tabs.clear()
+    }
+    // Keychain cleanup (`kc_delete` on `ly.anoma.inbox.crypt`, never legacy `ly.anoma.inbox.imap`)
+    // plus `saved_endpoints` / `migrated_providers` removal runs on the worker/service thread in
+    // `kc_on_command_done` (`client/bridge.blood`, `client/serve.blood`) once `{"ok":"Removed"}` commits.
+    request(mut s, .Directory)
+    list_load(mut s)
+    let name = if label != "" { first_words(label, 40) } else { "account" }
+    s.say("Removed ${name}", .Quiet, "", .Nothing, 4000)
+}
+
+// 5. Cleanup "Unsubscribe and mark all done" Undo pairing.
+
+pub fn extra_unsub_arm(mut s: Shell, key: Key, message: str, count: u64) {
+    s.extra.unsub_key = key.clone()
+    s.extra.unsub_msg = message.clone()
+    s.extra.unsub_count = count
+    s.extra.unsub_leaving_op = 0
+}
+
+pub fn extra_unsub_held(mut s: Shell, key: Key, message: str) {
+    if s.extra.unsub_msg == "" || !s.extra.unsub_key.same(key) || s.extra.unsub_msg != message { return }
+    let count = s.extra.unsub_count
+    s.extra.unsub_key = Key {}
+    s.extra.unsub_msg = ""
+    s.extra.unsub_count = 0
+    if s.net.leaving != 0 {
+        s.extra.unsub_leaving_op = s.net.leaving
+    }
+    let words = if count <= 1 { "Unsubscribe queued · marked done" } else { "Unsubscribe queued · marked ${fmt_count(count)} done" }
+    let life = s.notice.life_ms
+    s.say(words, .Quiet, "Undo", .Undo, if life > 0 { life } else { 10000 })
+}
+
+pub fn extra_unsub_failed(mut s: Shell, key: Key, message: str) {
+    if s.extra.unsub_msg != "" && s.extra.unsub_key.same(key) && s.extra.unsub_msg == message {
+        s.extra.unsub_key = Key {}
+        s.extra.unsub_msg = ""
+        s.extra.unsub_count = 0
+        s.extra.unsub_leaving_op = 0
+    }
+}
+
+/// If the newest held unsubscribe was paired with Cleanup's mark-done, cancels the held send
+/// and returns without short-circuiting `red_undo`, so the bulk Archive is undone together.
+pub fn extra_undo_cleanup_unsub(mut s: Shell) {
+    let op = s.extra.unsub_leaving_op
+    if op == 0 { return }
+    s.extra.unsub_leaving_op = 0
+    if s.net.held_send == op && s.net.leaving == op {
+        request(mut s, .CancelLeave { op })
+        s.net.held_send = 0
+        s.net.leaving = 0
+    }
+}
+
+// 6. Undo send live tabular countdown ("Sends in 9 s", "Sends in 8 s", ...).
+
+pub fn te_sends_in(left_ms: u64) -> str {
+    if left_ms == 0 { return "Sending…" }
+    let secs = (left_ms + 999) / 1000
+    "Sends in ${secs} s"
+}
+
+pub fn te_hold_start(mut s: Shell, id: i64, due_ms: u64) {
+    if id != 0 && due_ms > s.clock.now_ms {
+        s.extra.hold_send_id = id
+        s.extra.hold_due_ms = due_ms
+    } else {
+        s.extra.hold_send_id = 0
+        s.extra.hold_due_ms = 0
+    }
+}
+
+pub fn te_hold_clear(mut s: Shell) {
+    s.extra.hold_send_id = 0
+    s.extra.hold_due_ms = 0
+}
+
+fn te_hold_active(s: Shell) -> bool {
+    s.notice.on && s.notice.does == NoticeDo.UndoSend && s.net.held_send != 0
+        && s.net.held_send == s.extra.hold_send_id && s.extra.hold_due_ms > 0
+        && s.net.held_send != s.net.leaving
+}
+
+pub fn te_notice_text(s: Shell) -> (str, bool) {
+    if te_hold_active(s) {
+        let left = if s.extra.hold_due_ms > s.clock.now_ms { s.extra.hold_due_ms - s.clock.now_ms } else { 0u64 }
+        if left > 0 { return (te_sends_in(left), true) }
+        return ("Sending…", false)
+    }
+    (s.notice.text.clone(), false)
+}
+
+pub fn te_hold_tick(mut s: Shell) -> bool {
+    if !te_hold_active(s) { return false }
+    let (next, _) = te_notice_text(s)
+    if next != s.notice.text {
+        s.notice.text = next
+        return true
+    }
+    false
+}
+
+// 7. Missing Go chords (G O, G H, G C, G F, G ;, G L) + mailbox keys + shortcut guide.
+
+pub fn extra_keys(s: Shell, mut b: KeyBinder, mut v: ui.slab.View<Act>) {
+    let _ = s
+    // ! (and Shift-1 on hosts reporting the unshifted digit with Shift) -> Spam / Not spam.
+    let _ = keymap_put(mut b, mut v, .Char { ch: '!' }, bare(), Act.Extra { act: .Spam })
+    let _ = keymap_put(mut b, mut v, .Char { ch: '!' }, shifted(), Act.Extra { act: .Spam })
+    let _ = keymap_put(mut b, mut v, .Char { ch: '1' }, shifted(), Act.Extra { act: .Spam })
+    // Shift-E -> Unarchive / Move to inbox.
+    let _ = keymap_put(mut b, mut v, .Char { ch: 'E' }, shifted(), Act.Extra { act: .Unarchive })
+    let _ = keymap_put(mut b, mut v, .Char { ch: 'E' }, bare(), Act.Extra { act: .Unarchive })
+    let _ = keymap_put(mut b, mut v, .Char { ch: 'e' }, shifted(), Act.Extra { act: .Unarchive })
+}
+
+pub fn extra_guide_mail(mut v: ui.slab.View<Act>, k: Look) {
+    guide_line(mut v, k, "Move to inbox", "⇧ E")
+    guide_line(mut v, k, "Mark as spam", "!")
+}
+
+pub fn extra_go_shortcuts(s: Shell, mut v: ui.slab.View<Act>, k: Look, show: bool) {
+    let _ = s
+    if show {
+        guide_line(mut v, k, "Other", "G O")
+        guide_line(mut v, k, "Reminders", "G H")
+        guide_line(mut v, k, "Agenda", "G C")
+        guide_line(mut v, k, "Files", "G F")
+        guide_line(mut v, k, "Snippets", "G ;")
+        guide_line(mut v, k, "Labels", "G L")
+        return
+    }
+    v.key(.Char { ch: 'o' }, bare(), Act.Extra { act: .GoOther })
+    v.key(.Char { ch: 'h' }, bare(), Act.Extra { act: .GoReminders })
+    v.key(.Char { ch: 'c' }, bare(), Act.Extra { act: .GoAgenda })
+    v.key(.Char { ch: 'f' }, bare(), Act.Extra { act: .GoFiles })
+    v.key(.Char { ch: ';' }, bare(), Act.Extra { act: .GoSnippets })
+    v.key(.Char { ch: 'l' }, bare(), Act.Extra { act: .GoLabels })
+}
+
+fn te_close_overlays(mut s: Shell) {
+    s.folders_open = false
+    if s.shelf.open { s.shelf.open = false }
+    if reader_preview_up(s) { reader_preview_close(mut s) }
+}
+
+fn te_go_other(mut s: Shell) {
+    if s.draft.open { return }
+    te_close_overlays(mut s)
+    if scope_role(s) == "inbox" && !triage_searching(s) {
+        let has_tab = false
+        for t in s.list.tabs {
+            if t.id == "other" { has_tab = true; break }
+        }
+        if has_tab {
+            tabs_choose(mut s, "split:other")
+        } else {
+            s.list.own = ""
+            s.list.tab = "other"
+            red_leave(mut s)
+            list_load(mut s)
+        }
+        return
+    }
+    let target: Option<u64> = .None
+    for i in 0..s.dir.places.len() {
+        let p = s.dir.places[i]
+        if p.unified && p.role == "inbox" && !spaces_scope(p.id) {
+            target = .Some(i)
+            break
+        }
+    }
+    if target is .None {
+        for i in 0..s.dir.places.len() {
+            if s.dir.places[i].role == "inbox" {
+                target = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(i) = target else { return }
+    leftnav_going(mut s, i)
+    s.list.scope = s.dir.places[i].id.clone()
+    s.list.title = s.dir.places[i].name.clone()
+    s.list.tab = "other"
+    s.list.own = ""
+    s.list.tabs.clear()
+    s.search = Search {}
+    red_leave(mut s)
+    red_blur(mut s)
+    list_load(mut s)
+}
+
+fn te_go_labels(mut s: Shell) {
+    if s.draft.open { return }
+    te_close_overlays(mut s)
+    let any = false
+    for p in s.dir.places {
+        if p.label() { any = true; break }
+    }
+    if !any {
+        s.say(NO_LABELS, .Quiet, "", .Nothing, 3000)
+        return
+    }
+    red_palette(mut s, .ExtraLabels)
+}
+
+// Palette integration (ExtraConfirm, ExtraLabels, main commands).
+
+pub fn extra_asking(s: Shell) -> bool {
+    s.palette.open && s.palette.mode == PaletteMode.ExtraConfirm
+}
+
+pub fn extra_closed(mut s: Shell) {
+    if s.palette.mode == PaletteMode.ExtraConfirm {
+        s.extra.confirm = .None
+    }
+}
+
+pub fn extra_keeps(s: Shell, act: Act) -> bool {
+    if !extra_asking(s) { return false }
+    if act is .Extra { act: what } {
+        return what is .MarkAllRun { .. } || what is .RemoveRun { .. }
+    }
+    false
+}
+
+pub fn extra_allows_shelf(act: Act) -> bool {
+    if act is .Extra { act: what } {
+        return what is .OpenShelfFile || what is .OpenPreviewFile || what is .OpenAttachment { .. }
+            || what is .GoReminders || what is .GoAgenda || what is .GoFiles
+            || what is .GoSnippets || what is .GoOther || what is .GoLabels
+            || what is .RemoveAsk { .. } || what is .RemoveRun { .. }
+    }
+    false
+}
+
+pub fn extra_confirm_menu(s: Shell, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let ticket = s.extra.confirm_ticket
+    match s.extra.confirm {
+        .MarkAll { scope, tab, place, unread } => {
+            pal_offer(mut table, mut hits, "", "Cancel", "Leave messages unread", "", "", Act.Noop)
+            pal_offer(mut table, mut hits, "", "Mark ${fmt_count(unread)} as read", "In ${place}", "", "",
+                Act.Extra { act: .MarkAllRun { scope: scope.clone(), tab: tab.clone(), ticket } })
+        }
+        .RemoveAccount { account, label, .. } => {
+            let short = first_words(label, 36)
+            pal_offer(mut table, mut hits, "", "Cancel", "Keep ${short} and its local mail", "", "", Act.Noop)
+            pal_offer(mut table, mut hits, "", "Remove ${short}", "Removes local mail only · server untouched", "", "",
+                Act.Extra { act: .RemoveRun { account: account.clone(), ticket } })
+        }
+        .None => ()
+    }
+}
+
+pub fn extra_confirm_hint(s: Shell) -> str {
+    match s.extra.confirm {
+        .MarkAll { unread, .. } => "Mark ${fmt_count(unread)} as read?"
+        .RemoveAccount { label, .. } => "Remove ${first_words(label, 40)}?"
+        .None => "Confirm"
+    }
+}
+
+pub fn extra_confirm_title(s: Shell) -> str {
+    extra_confirm_hint(s)
+}
+
+pub fn extra_confirm_draw(s: Shell, k: Look, room: u64, mut v: ui.slab.View<Act>) {
+    let head = ""
+    let tail = ""
+    let note = ""
+    let mood = Mood.Quiet
+    match s.extra.confirm {
+        .MarkAll { place, unread, .. } => {
+            head = first_words(place, 48)
+            note = "All ${fmt_count(unread)} unread conversations in ${place} will be marked as read."
+        }
+        .RemoveAccount { label, address, .. } => {
+            head = first_words(label, 48)
+            tail = if address != "" && address != label { address.clone() } else { "" }
+            note = "All local mail for ${head} will be removed from this device. Mail on your provider’s servers is never touched."
+            mood = Mood.Warn
+        }
+        .None => ()
+    }
+    let taken: u64 = 0
+    if head.len() > 0 {
+        let a = SuggestAbout { head, tail, note, mood }
+        let wide = om_room(s)
+        let lines = om_note_lines(a.note, wide)
+        let most: u64 = if room > 1 { room - 1 } else { 1 }
+        let tall = suggest_banner_h(lines)
+        while lines > 1 && lav_slots(tall) > most {
+            lines -= 1
+            tall = suggest_banner_h(lines)
+        }
+        let note_h = lav_note_h(lines)
+        let box = v.col("about", .Fill, .Fixed(tall), 0.0)
+        v.pad(insets(ROW_INSET + PAL_WORDS_X, (tall - LH_ROW - note_h) / 2.0, ROW_INSET + 12.0, 0.0))
+        v.describe(0, suggest_about_said(a))
+        let words = v.col("words", .Fill, .Fill, 0.0)
+        v.decorative()
+        let head_w = om_wide(a.head, PT_CONTROL)
+        let whole = head_w <= wide
+        let head_len: ui.slab.Len = if whole { .Hug } else { .Fill }
+        let shown_tail = if whole { om_part(a.tail, PT_CONTROL, wide - head_w - 10.0) } else { "" }
+        let first = v.aligned("first", .Fill, .Hug, 10.0, .Baseline)
+        line(mut v, "head", a.head, head_len, LH_ROW, font(PT_CONTROL, ui.FACE_MEDIUM), k.text)
+        if shown_tail.len() > 0 { line(mut v, "tail", shown_tail, .Fill, LH_ROW, font(PT_CONTROL, ui.FACE_REGULAR), k.faint) }
+        v.end(move first)
+        if lines > 0 {
+            line(mut v, "note", a.note, .Fill, note_h, font(PT_META, ui.FACE_REGULAR), om_ink(k, a.mood, k.muted))
+        }
+        v.end(move words)
+        v.end(move box)
+        rule(mut v, "edge", k.hair)
+        taken = lav_slots(tall)
+    }
+    let fit: u64 = if room > taken { room - taken } else { 1 }
+    let n = s.palette.items.len()
+    let list = v.col("rows", .Fill, .Hug, 0.0)
+    v.pad(insets(ROW_INSET, ROW_INSET, ROW_INSET, 6.0))
+    if n > 0 {
+        let cursor = std.num.min<u64>(s.palette.cursor, n - 1)
+        let first = std.num.min<u64>(s.palette.first, cursor)
+        if cursor >= first + fit { first = cursor + 1 - fit }
+        let end = std.num.min<u64>(n, first + fit)
+        for i in first..end { pal_row(s, k, s.palette.items[i], i, i == cursor, mut v) }
+    }
+    v.end(move list)
+}
+
+pub fn extra_labels_menu(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    let several = s.dir.accounts.len() > 1
+    for i in 0..s.dir.places.len() {
+        let p = s.dir.places[i]
+        if !p.label() { continue }
+        let detail = if several { pal_account(s, p.account) } else { "" }
+        if p.unread > 0 {
+            let u = "${fmt_count(p.unread)} unread"
+            detail = if detail == "" { u } else { "${detail} · ${u}" }
+        }
+        pal_offer(mut table, mut hits, query, p.name, detail, "", "label folder go to", Act.PlacePick { index: i })
+    }
+}
+
+pub fn extra_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
+    if !s.draft.open && !shelf_showing(s) && !reader_preview_up(s) {
+        let peek = triage_peek(s)
+        if peek.len() > 0 {
+            let in_spam = scope_role(s) == "junk" || te_all_in_role(s, peek, "junk")
+            if in_spam {
+                pal_offer(mut table, mut hits, query, "Not spam", "", "!", "unspam ham junk inbox",
+                    Act.Extra { act: .Spam })
+            } else {
+                pal_offer(mut table, mut hits, query, "Mark as spam", "", "!", "junk spam report phishing",
+                    Act.Extra { act: .Spam })
+            }
+            if te_can_unarchive(s, peek) {
+                pal_offer(mut table, mut hits, query, "Move to inbox", "", "⇧ E", "unarchive restore put back inbox",
+                    Act.Extra { act: .Unarchive })
+            }
+            if te_mixed_read(s, peek) {
+                pal_offer(mut table, mut hits, query, "Mark as read", "", "", "seen read",
+                    Act.Extra { act: .MarkRead { on: true } })
+                pal_offer(mut table, mut hits, query, "Mark as unread", "", "", "unseen unread",
+                    Act.Extra { act: .MarkRead { on: false } })
+            }
+        }
+        let unread = te_mark_all_unread(s)
+        if unread > 0 {
+            let tab = te_mark_all_tab(s)
+            let place = te_mark_all_place(s, tab)
+            let title = if unread > EXTRA_MARK_ALL_CONFIRM { "Mark all as read…" } else { "Mark all as read" }
+            let detail = if tab != "" { "${place} · ${fmt_count(unread)} unread" } else { "${fmt_count(unread)} unread" }
+            pal_offer(mut table, mut hits, query, title, detail, "", "mark split read seen clear unread",
+                Act.Extra { act: .MarkAllAsk })
+        }
+        if !(s.reader.open && !metrics(s).split) {
+            let u_on = te_has_filter(s, "is:unread")
+            let s_on = te_has_filter(s, "is:starred")
+            pal_offer(mut table, mut hits, query, "Filter: Unread", if u_on { "On" } else { "" }, "",
+                "filter unread unseen only", Act.Extra { act: .Filter { token: "is:unread" } })
+            pal_offer(mut table, mut hits, query, "Filter: Starred", if s_on { "On" } else { "" }, "",
+                "filter starred flagged only", Act.Extra { act: .Filter { token: "is:starred" } })
+        }
+        esc_commands(s, query, mut table, mut hits)
+    }
+    if !s.draft.open {
+        for a in s.dir.accounts {
+            let label = if a.name != "" { a.name.clone() } else { a.address.clone() }
+            let detail = if a.address != "" && a.address != label { "${label} · ${a.address}" } else { label.clone() }
+            pal_offer(mut table, mut hits, query, "Remove account…", detail, "",
+                "delete remove disconnect account local ${a.name} ${a.address}",
+                Act.Extra { act: .RemoveAsk { account: a.id.clone() } })
+        }
+    }
+}
+
+// Reducer & wire dispatch.
+
+pub fn extra_reduce(mut s: Shell, act: ExtraAct) -> ui.Cmd<Act> {
+    match act {
+        .Spam => te_spam(mut s)
+        .Unarchive => te_unarchive(mut s)
+        .MarkRead { on } => te_mark_read(mut s, on)
+        .MarkAllAsk => te_mark_all_ask(mut s)
+        .MarkAllRun { scope, tab, ticket } => te_mark_all_run(mut s, scope, tab, ticket)
+        .Filter { token } => te_filter_toggle(mut s, token)
+        .RemoveAsk { account } => te_remove_ask(mut s, account)
+        .RemoveRun { account, ticket } => te_remove_run(mut s, account, ticket)
+        .OpenInBrowser => esc_request_browser(mut s)
+        .OpenAttachment { message, part } => esc_request_attachment(mut s, message, part)
+        .OpenPreviewFile => esc_request_preview(mut s)
+        .OpenShelfFile => esc_request_shelf(mut s)
+        .GoReminders => {
+            if !s.draft.open {
+                te_close_overlays(mut s)
+                later_reduce(mut s, Act.LaterList)
+            }
+        }
+        .GoAgenda => {
+            if !s.draft.open {
+                te_close_overlays(mut s)
+                meet_act(mut s, MeetAct.Agenda)
+            }
+        }
+        .GoFiles => {
+            if !s.draft.open {
+                s.folders_open = false
+                if reader_preview_up(s) { reader_preview_close(mut s) }
+                return shelf_reduce(mut s, ShelfAct.Open)
+            }
+        }
+        .GoSnippets => {
+            if !s.draft.open {
+                te_close_overlays(mut s)
+                s.link = LinkCard {}
+                s.prefs_open = true
+                keymap_rest(mut s)
+            }
+        }
+        .GoOther => te_go_other(mut s)
+        .GoLabels => te_go_labels(mut s)
+    }
+    ui.Cmd<Act>.None
+}
+
+pub fn extra_command(s: Shell, ask: ExtraAsk) -> str {
+    match ask {
+        .MarkAllRead { scope, tab, .. } => {
+            if tab == "" {
+                "{\"SubmitMailAll\":{\"scope\":${std.json.encode(scope)},\"revision\":${s.net.revision},\"action\":{\"Read\":true},\"except\":[]}}"
+            } else {
+                "{\"MarkAllRead\":{\"scope\":${std.json.encode(scope)},\"tab\":${std.json.encode(tab)},\"revision\":${s.net.revision}}}"
+            }
+        }
+        .RemoveAccount { account, .. } => "{\"Remove\":${std.json.encode(account)}}"
+    }
+}
+
+pub fn extra_answer(mut s: Shell, ask: ExtraAsk, tag: str, data: std.json.Value) -> bool {
+    match ask {
+        .MarkAllRead { scope, tab, ticket } => te_mark_all_answer(mut s, scope, tab, ticket, tag, data)
+        .RemoveAccount { account, label } => {
+            if tag != "Removed" { return false }
+            te_remove_answer(mut s, account, label)
+            true
+        }
+    }
+}
+
+pub fn extra_failed(mut s: Shell, ask: ExtraAsk, name: str, err: std.json.Value) -> str {
+    let _ = s
+    match ask {
+        .MarkAllRead { .. } => {
+            let own = refusal_words(err, "")
+            if own != "" { own } else { "Couldn’t mark all as read." }
+        }
+        .RemoveAccount { .. } => {
+            if name == "Invalid" { return "This account was already removed." }
+            "Couldn’t remove this account."
+        }
+    }
+}
+
+pub fn extra_undone(mut s: Shell, op: i64) {
+    if op != 0 && op == s.extra.mark_all_op {
+        s.extra.mark_all_op = 0
+        request(mut s, .Directory)
+        list_refresh(mut s)
+    }
+}

@@ -1,0 +1,147 @@
+/// The missing attachment reminder's reading of a message (unattached.blood): what the person
+/// wrote themselves, and whether those words speak of a file. The words are the Rust app's
+/// (`ATTACH_WORDS`, apps/desktop/src/compose.rs), in the languages the app meets, matched as
+/// they stand whatever their case; nothing here guesses at a language or a meaning. The
+/// person's own words are the body without the signature at its end, without quoted lines and
+/// the line that introduces them, and without anything under a mail program's own divider.
+/// It reads the text it is given and nothing else: no file, no folder, no quoted message.
+namespace crypt
+
+/// How much of a draft's beginning the reminder reads, in bytes.
+const UAW_READ_MAX: u64 = 262144
+
+/// Words that mean a file is meant to go with the message (`ATTACH_WORDS` in the Rust app's
+/// compose.rs, in its order): English, French, German, Spanish, Italian, Portuguese, Dutch,
+/// the Nordic languages, Polish, Russian, Japanese, Chinese and Korean.
+const UAW_WORDS: [str; 31] = [
+    "attach", "enclosed", "pièce jointe", "pièces jointes", "ci-joint", "en pièce",
+    "anhang", "angehängt", "anbei", "im anhang", "adjunto", "adjunta", "adjuntos",
+    "allegato", "allegati", "in allegato", "anexo", "anexado", "em anexo", "bijlage",
+    "bijgevoegd", "bilaga", "bifogad", "vedlagt", "vedlegg", "załącznik", "вложени",
+    "приложени", "添付", "附件", "첨부"
+]
+
+/// One line of a text: its words are the bytes `first..last` (no space, tab or return at
+/// either end), and the line itself runs to `end`, its newline or the end of the text.
+@derive(Copy)
+struct UawLine {
+    first: u64
+    last: u64
+    end: u64
+}
+
+fn uaw_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r'
+}
+
+/// The line that starts at `start`.
+fn uaw_line(text: str, start: u64) -> UawLine {
+    let first = start
+    while first < text.len() && uaw_space(text.byte(first)) { first += 1 }
+    let end = first
+    while end < text.len() && text.byte(end) != '\n' { end += 1 }
+    let last = end
+    while last > first && uaw_space(text.byte(last - 1)) { last -= 1 }
+    UawLine { first, last, end }
+}
+
+/// Whether one of the four lines after the line ending at `end` gives a date: what follows
+/// "From: " where a mail program quoted a message without marking its lines.
+fn uaw_header_ahead(text: str, end: u64) -> bool {
+    let at = end
+    let count: u64 = 0
+    while at < text.len() && count < 4 {
+        let line = uaw_line(text, at + 1)
+        let t = text[line.first..line.last]
+        if t.starts_with("Sent: ") || t.starts_with("Date: ") { return true }
+        at = line.end
+        count += 1
+    }
+    false
+}
+
+/// Whether the next line with words on it, after the line ending at `end`, is a quoted one.
+fn uaw_quote_ahead(text: str, end: u64) -> bool {
+    let at = end
+    while at < text.len() {
+        let line = uaw_line(text, at + 1)
+        if line.first < line.last { return text.byte(line.first) == '>' }
+        at = line.end
+    }
+    false
+}
+
+/// Whether every byte of `text` is `mark`.
+fn uaw_all(text: str, mark: u8) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) != mark { return false }
+    }
+    true
+}
+
+/// Whether a line gives a date or an address: a digit or an "@" is in it. A mail program's
+/// line over what it quotes does ("On Tue, 5 Jan 2027, Mira Okafor wrote:"); the person's own
+/// line over a quote ("Attached, as you asked:") gives neither.
+fn uaw_dated(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '@' || (b >= '0' && b <= '9') { return true }
+    }
+    false
+}
+
+/// What the person wrote themselves in a message's `body`, each kept line as they typed it.
+/// `signature` is the block the composer put at the body's end ("" when it put none): it is
+/// not read. Reading ends at a signature's "-- " line, at a mail program's divider
+/// ("-----Original Message-----", "---------- Forwarded message ---------", a rule of
+/// underscores) and at the headers of a message quoted without marks ("From: " then "Sent: "
+/// or "Date: "). A quoted line (">") is left out, and so is the mail program's line over
+/// quoted lines ("On Tue, 5 Jan 2027, Mira Okafor wrote:", in any language: it ends with a
+/// colon and gives a date or an address). At most `UAW_READ_MAX` bytes are read.
+pub fn unattached_authored(body: str, signature: str) -> str {
+    let stop = body.len()
+    if signature.len() > 0 && body.ends_with(signature) { stop -= signature.len() }
+    if stop > UAW_READ_MAX { stop = UAW_READ_MAX }
+    while stop > 0 && !body.is_char_boundary(stop) { stop -= 1 }
+
+    let text = body[0..stop]
+    let out = std.text.with_capacity(stop)
+    let kept = false
+    let prev_blank = true
+    let start: u64 = 0
+    while start < text.len() {
+        let line = uaw_line(text, start)
+        let t = text[line.first..line.last]
+        // A signature's own mark stands at the line's start: "-- ", with or without its space.
+        if t == "--" && line.first == start { break }
+        // A mail program's divider has words between its hyphens; a rule of hyphens alone is
+        // the person's own.
+        if t.len() >= 12 && t.starts_with("-----") && t.ends_with("-----") && !uaw_all(t, '-') { break }
+        if t.len() >= 10 && uaw_all(t, '_') { break }
+        if prev_blank && t.starts_with("From: ") && uaw_header_ahead(text, line.end) { break }
+
+        if !t.starts_with(">") {
+            // "On …, … wrote:" over quoted lines is the mail program's line, whoever it names.
+            let colon = t.ends_with(":") || t.ends_with("：")
+            if !colon || !uaw_dated(t) || !uaw_quote_ahead(text, line.end) {
+                if kept { out.push("\n") }
+                out.push(text[start..line.end])
+                kept = true
+            }
+        }
+        prev_blank = t.len() == 0
+        start = line.end + 1
+    }
+    out
+}
+
+/// Whether the person's own words (`unattached_authored`) speak of a file that goes with the
+/// message: one of `UAW_WORDS` is in them, whatever its case. The list is literal, as in the
+/// Rust app: "no strings attached" speaks of one too.
+pub fn unattached_mentions(own: str) -> bool {
+    if own.len() == 0 { return false }
+    for term in UAW_WORDS {
+        if rf_has(own, term) { return true }
+    }
+    false
+}

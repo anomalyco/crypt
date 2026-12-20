@@ -1,0 +1,148 @@
+/// The first run's welcome (welcome.blood), in the place where a mailbox with no account
+/// otherwise says "No mail yet" (pane.blood `pane_no_mail`): Crypt's name, the sentence Add
+/// account's form opens with, the address in a well cut into the tray, one line whose room is
+/// kept for what the offline guide knows of the address or for what is wrong with it, and one
+/// solid action the column's whole width. Continue hands the address to Add account's form,
+/// which goes on from its server (setup_view.blood). Under them, where the host has the key,
+/// the way to add a message file. The parts are the form's own on the tray's ground, and none
+/// takes the keys by itself: Return or a press gives them to the well.
+namespace crypt
+
+/// The column's most width, and where the address starts in its well, past the envelope.
+const WEL_W: f32 = 380.0
+const WEL_FIELD_X: f32 = 36.0
+/// The air under the name and over the message file's lines; the file's sentence with its
+/// keycaps, and the air under it.
+const WEL_UNDER_NAME: f32 = 4.0
+const WEL_OVER_FILE: f32 = 24.0
+const WEL_FILE_H: f32 = 22.0
+const WEL_UNDER_FILE: f32 = 6.0
+
+const WEL_NAME: str = "Crypt"
+/// As Add account's form says it over its address (setup_view.blood `setup_sentence`).
+const WEL_ABOUT: str = "Mail is kept on this device. There’s no Crypt account."
+const WEL_FILE_THEN: str = "to add a message file (.eml)."
+const WEL_FILE_WHAT: str = "It is added, unread, to a mailbox kept on this device. Nothing is fetched or sent."
+
+/// The address's field: the tray (split view's row first, where that is in force) > `list` >
+/// `state` (pane.blood `pane_state`), then `welcome` > `column` > `address` > `q` as
+/// `welcome_draw` declares them.
+pub fn fid_welcome(s: Shell) -> ui.Id {
+    let tray = if metrics(s).split { tray_id().child("split") } else { tray_id() }
+    tray.child("list").child("state").child("welcome").child("column").child("address").child("q")
+}
+
+/// The column's width: its own measure, or what the list's open column has inside its margins.
+fn welcome_width(m: Metrics) -> f32 { std.num.min<f32>(WEL_W, ui.nonneg_f32(m.list.w - 48.0)) }
+
+/// The width a sentence's lines are counted by (setup_view.blood `setup_words_h`). The count is
+/// from widths measured for the Mac's own face, and another desktop's may set a little wider:
+/// a sentence within a tenth of the column's end is given the next line's room, not cut.
+fn welcome_measure(w: f32) -> f32 { w * 0.9 }
+
+/// Whether the file's sentence, with the key's caps in it, fits on one line of a column `w` wide.
+fn welcome_file_fits(w: f32) -> bool {
+    let caps = lnk_cap("⌘") + lnk_cap("O")
+    // The row's three gaps, and room to spare for a face that sets wider than the one measured.
+    lnk_wide("Press", PT_CONTROL, false) + caps + lnk_wide(WEL_FILE_THEN, PT_CONTROL, false) + 38.0 <= w
+}
+
+/// The same sentence as words alone, for a column too narrow for the caps: there it wraps.
+fn welcome_file_words() -> str {
+    let keys = if std.os.macos() { "⌘O" } else { "Ctrl+O" }
+    "Press ${keys} ${WEL_FILE_THEN}"
+}
+
+fn welcome_file_h(w: f32) -> f32 {
+    if welcome_file_fits(w) { WEL_FILE_H } else { setup_words_h(welcome_file_words(), welcome_measure(w)) }
+}
+
+/// The welcome, centred across the list's open column, which stands it a little above the
+/// middle (pane.blood `pane_state`). What a short window has no room for is left out, the last
+/// first: what adding a file does, the file's sentence, the form's sentence, then the name.
+/// The address and its button stay.
+pub fn welcome_draw(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
+    let m = metrics(s)
+    let w = welcome_width(m)
+    let fit = welcome_measure(w)
+    let status = welcome_status(s)
+    let form = SETUP_FIELD_H + SETUP_OVER_STATUS + setup_words_h(status, fit) + SETUP_OVER_KEY + SETUP_KEY_H
+    let room = ui.nonneg_f32(m.tray.h - m.list.h * 0.12) - form
+    let named = room >= LH_TITLE + SETUP_OVER_FIELDS
+    if named { room -= LH_TITLE + SETUP_OVER_FIELDS }
+    let told = named && room >= WEL_UNDER_NAME + setup_words_h(WEL_ABOUT, fit)
+    if told { room -= WEL_UNDER_NAME + setup_words_h(WEL_ABOUT, fit) }
+    let filed = s.import_offered && room >= WEL_OVER_FILE + welcome_file_h(w)
+    if filed { room -= WEL_OVER_FILE + welcome_file_h(w) }
+    let explained = filed && room >= WEL_UNDER_FILE + setup_words_h(WEL_FILE_WHAT, fit)
+
+    let across = v.row("welcome", .Fill, .Hug, 0.0)
+    v.spacer("lead", .Fill, .Fixed(1.0))
+    let column = v.col("column", .Fixed(w), .Hug, 0.0)
+    if named {
+        v.text_box("name", WEL_NAME, .Fill, .Hug, font(PT_TITLE, ui.FACE_SEMIBOLD))
+        ink(mut v, k.text)
+        if told {
+            v.spacer("under_name", .Fill, .Fixed(WEL_UNDER_NAME))
+            setup_words(mut v, "about", WEL_ABOUT, fit, k.muted)
+        }
+        v.spacer("over_fields", .Fill, .Fixed(SETUP_OVER_FIELDS))
+    }
+    welcome_address(mut v, s, k)
+    v.spacer("over_status", .Fill, .Fixed(SETUP_OVER_STATUS))
+    setup_words(mut v, "status", status, fit, if s.welcome.problem != "" { k.bad } else { k.muted })
+    v.spacer("over_go", .Fill, .Fixed(SETUP_OVER_KEY))
+    let _ = setup_solid(mut v, "go", "Continue", .Fill, SETUP_KEY_H, s, k, Act.Welcome { act: WelcomeAct.Go })
+    if filed {
+        v.spacer("over_file", .Fill, .Fixed(WEL_OVER_FILE))
+        welcome_file(mut v, k, w, explained)
+    }
+    v.end(move column)
+    v.spacer("trail", .Fill, .Fixed(1.0))
+    v.end(move across)
+}
+
+/// The address, in a well cut into the tray: the field is the whole well, so a press anywhere
+/// in it types and the keys' ring follows the well's own corners. Drawn over it, the envelope
+/// at its start and, while it is empty and nothing types in it, the key that gives it the keys.
+fn welcome_address(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
+    let empty = s.welcome.address.value.len() == 0
+    let well = v.stack("address", .Fill, .Fixed(SETUP_FIELD_H))
+    v.style(well_style(k, k.well_tray, R_KEY))
+    v.field_in("q", "Email address", .Fill, .Fill, font(PT_CONTROL, ui.FACE_REGULAR), s.welcome.address, on_welcome_address)
+    let fid = v.last_id()
+    let y = (SETUP_FIELD_H - LH_CONTROL) / 2.0
+    v.style(ui.slab.Style {
+        fill_color: .Some(ui.Color.clear())
+        ink_color: .Some(if empty { k.faint } else { k.text })
+        pad: insets(WEL_FIELD_X, y, 12.0, y), radius: R_KEY, focus_for: fid
+    })
+    let ends = v.aligned("ends", .Fill, .Fill, 0.0, .Center)
+    v.decorative()
+    v.pad(insets(12.0, 0.0, 8.0, 0.0))
+    symbol(mut v, "glyph", "envelope", 16.0, 13.0, k.muted)
+    v.spacer("gap", .Fill, .Fixed(1.0))
+    if empty && !welcome_typing(s) { keycap(mut v, "return", "↩", k) }
+    v.end(move ends)
+    v.end(move well)
+}
+
+/// The way to add a message file. Command-O is the host's key: it asks for a message file and
+/// adds that message, unread, to a mailbox kept on this device; nothing is fetched and nothing
+/// is sent. The key's caps stand in the sentence where it fits on one line.
+fn welcome_file(mut v: ui.slab.View<Act>, k: Look, w: f32, explained: bool) {
+    if welcome_file_fits(w) {
+        let how = v.aligned("how", .Fill, .Fixed(WEL_FILE_H), 6.0, .Center)
+        label(mut v, "press", "Press", font(PT_CONTROL, ui.FACE_REGULAR), k.muted)
+        keycap(mut v, "command", "⌘", k)
+        keycap(mut v, "o", "O", k)
+        label(mut v, "then", WEL_FILE_THEN, font(PT_CONTROL, ui.FACE_REGULAR), k.muted)
+        v.end(move how)
+    } else {
+        setup_words(mut v, "how", welcome_file_words(), welcome_measure(w), k.muted)
+    }
+    if explained {
+        v.spacer("under_file", .Fill, .Fixed(WEL_UNDER_FILE))
+        setup_words(mut v, "what", WEL_FILE_WHAT, welcome_measure(w), k.faint)
+    }
+}

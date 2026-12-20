@@ -1,0 +1,77 @@
+namespace letter
+
+/// RFC 6068: unlike forms, a plus sign in a mailbox or subject stays a plus.
+/// A broken escape stays as it was written, including in a plain-text body.
+priv fn uri_decode(s: str) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() {
+            let hi = hex_val(s.byte(i + 1))
+            let lo = hex_val(s.byte(i + 2))
+            if hi < 16 && lo < 16 {
+                bytes.push_byte((hi << 4) | lo)
+                i += 3
+                continue
+            }
+        }
+        bytes.push_byte(s.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+@derive(Clone)
+pub struct Mailto {
+    to: str = ""
+    cc: str = ""
+    bcc: str = ""
+    subject: str = ""
+    body: str = ""
+}
+
+priv fn uri_recipients(mut dest: str, value: str) -> bool {
+    if has_ctl(value) { return false }
+    for item in value.split(",") {
+        let address = item.trim()
+        if address == "" { continue }
+        if !mailbox_valid(address) { return false }
+        if dest != "" { dest.push(", ") }
+        dest.push(address)
+    }
+    true
+}
+
+/// Only a draft can come from a link. No URL field may set an identity,
+/// attach a local file, name a delivery server or request a send.
+pub fn mailto(url: str) -> Option<Mailto> {
+    if url.len() < 7 || url.len() > 65536 || url.byte(6) != ':' || !url[0..7].eq_ignore_ascii_case("mailto:") { return .None }
+    let limit = std.text.find_byte_in(url, 7, url.len(), '#')
+    let sep = std.text.find_byte_in(url, 7, limit, '?')
+    let m = Mailto {}
+    if !uri_recipients(mut m.to, uri_decode(url[7..sep])) { return .None }
+    if sep == limit { return .Some(m) }
+    for pair in url[sep + 1..limit].clone().split("&") {
+        let eq = std.text.find_byte_in(pair, 0, pair.len(), '=')
+        if eq == pair.len() { continue }
+        let name = std.text.ascii_lower_str(uri_decode(pair[0..eq]))
+        let value = uri_decode(pair[eq + 1..pair.len()])
+        if value.contains("\x00") { return .None }
+        match name {
+            "to" => if !uri_recipients(mut m.to, value) { return .None }
+            "cc" => if !uri_recipients(mut m.cc, value) { return .None }
+            "bcc" => if !uri_recipients(mut m.bcc, value) { return .None }
+            "subject" => if m.subject == "" {
+                for line in value.replace("\r", "\n").split("\n") {
+                    if line == "" { continue }
+                    if has_ctl(line) { return .None }
+                    if m.subject != "" { m.subject.push(" ") }
+                    m.subject.push(line)
+                }
+            }
+            "body" => if m.body == "" { m.body = value.replace("\r\n", "\n").replace("\r", "\n") }
+            _ => ()
+        }
+    }
+    .Some(m)
+}
