@@ -1,7 +1,5 @@
 name: CI
 on:
-  push:
-    branches-ignore: [dev, production]
   pull_request:
   workflow_call:
     inputs:
