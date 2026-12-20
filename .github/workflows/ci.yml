@@ -177,7 +177,7 @@ jobs:
     if: ${{ !inputs.skip-platform-links }}
     needs: native
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 20
     defaults:
       run:
         shell: pwsh

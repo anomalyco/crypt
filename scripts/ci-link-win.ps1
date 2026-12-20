@@ -83,7 +83,7 @@ try {
                 "-DCRYPT_UPDATE_PUBLIC_KEY=`"$ePk`""
             )
         }
-        & clang.exe -c -O2 -std=c23 -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DUNICODE -D_UNICODE -DCOBJMACROS `
+        & clang.exe -c -O2 -std=c23 -Wno-macro-redefined -D_CRT_SECURE_NO_WARNINGS -DWIN32_LEAN_AND_MEAN -DNOMINMAX -DUNICODE -D_UNICODE -DCOBJMACROS `
             -march=x86-64-v3 -fms-runtime-lib=dll --target=x86_64-pc-windows-msvc `
             @incFlags @defs $in -o $out
         if ($LASTEXITCODE -ne 0) { throw "clang failed on native source $rel ($LASTEXITCODE)" }
@@ -132,21 +132,30 @@ try {
     # Smoke-test --version & --help in isolated sandbox
     $sandbox = Join-Path $objDir 'sandbox'
     New-Item -ItemType Directory -Force -Path $sandbox | Out-Null
-    function Run-Iso([string]$Exe, [string[]]$Args) {
+    function Run-Iso([string]$Exe, [string[]]$ArgList) {
+        $joined = ($ArgList -join ' ')
+        Write-Host ("Smoke: {0} {1}" -f (Split-Path -Leaf $Exe), $joined)
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $Exe
-        $psi.Arguments = ($Args -join ' ')
+        $psi.Arguments = $joined
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
+        $psi.RedirectStandardInput = $true
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
         $psi.EnvironmentVariables['USERPROFILE'] = $sandbox
         $psi.EnvironmentVariables['APPDATA'] = $sandbox
         $psi.EnvironmentVariables['LOCALAPPDATA'] = $sandbox
         $p = [System.Diagnostics.Process]::Start($psi)
-        $o = $p.StandardOutput.ReadToEnd() + $p.StandardError.ReadToEnd()
-        $p.WaitForExit()
-        return @{ Code = $p.ExitCode; Out = $o.Trim() }
+        $p.StandardInput.Close()
+        $outTask = $p.StandardOutput.ReadToEndAsync()
+        $errTask = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit(15000)) {
+            try { $p.Kill($true) } catch {}
+            throw "Timed out after 15s running $(Split-Path -Leaf $Exe) $joined"
+        }
+        $o = ($outTask.GetAwaiter().GetResult() + $errTask.GetAwaiter().GetResult()).Trim()
+        return @{ Code = $p.ExitCode; Out = $o }
     }
     $wantVer = "Crypt $rVer ($rBld)"
     $rv = Run-Iso $guiExe @('--version')
