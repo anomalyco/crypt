@@ -391,6 +391,9 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                 svc_rev = latest
                 reply.changed = changed
                 reply.wake_at = due
+                if host != 0 && due != 0 {
+                    let _ = emit_mail(tx, host, .WakeAt { at: sign_in_wake(logins, due, end_path.path == "Offline") })
+                }
                 if changed && host != 0 {
                     let _ = emit_mail(tx, host, .Notice { frame: "{\"type\":\"refresh_required\"}" })
                 }
