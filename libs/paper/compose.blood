@@ -103,6 +103,18 @@ priv fn cmp_local(kind: ImageKind) -> bool {
     kind is .Part | .Data
 }
 
+/// A 1–2 px declared side: spacer or hairline pixel.
+priv fn cmp_sliver(n: Node) -> bool {
+    (n.w > 0 && n.w <= 2) || (n.h > 0 && n.h <= 2)
+}
+
+/// Marked decorative (`alt=""`), an unlabelled icon (`<= 36×36`), or a 1–2 px sliver.
+priv fn cmp_decorative(n: Node, alt: str) -> bool {
+    ((n.flags & BOX_ALT) != 0 && alt.len() == 0)
+        || (n.w > 0 && n.h > 0 && n.w <= 36 && n.h <= 36 && alt.len() == 0)
+        || cmp_sliver(n)
+}
+
 /// The same decision must govern measuring a table, choosing a link label and
 /// emitting a run. A known beacon gets neither a box nor its sender's alt text.
 priv fn cmp_tracker(kind: ImageKind, src: str, n: Node) -> bool {
@@ -1151,9 +1163,7 @@ priv fn cmp_link_has_later_run(dom: Dom, after_ix: u64, link_end: u64) -> bool {
             let alt = cmp_clean_label(dom.text, n.label, 200)
             let kind = image_kind(src)
             let is_i2 = cmp_tracker(kind, src, n)
-            let is_i3 = ((n.flags & BOX_ALT) != 0 && alt.len() == 0)
-                || (n.w > 0 && n.h > 0 && n.w <= 36 && n.h <= 36 && alt.len() == 0)
-                || (n.w > 0 && n.w <= 2) || (n.h > 0 && n.h <= 2)
+            let is_i3 = cmp_decorative(n, alt)
             if !is_i2 && !is_i3 && (alt.len() > 0 || cmp_local(kind)) { return true }
         }
         j += 1
@@ -1199,12 +1209,15 @@ priv fn cmp_handle_image(
         st.doc.truncated = true
     }
     if is_i2 || !stored || st.stopped { return }
-    let bare = kind is .Remote && alt.len() == 0 && !stack[stack.len() - 1].in_pre
+    let is_i3 = cmp_decorative(n, alt)
+    let bare_remote = !is_i3 && kind is .Remote && alt.len() == 0 && !stack[stack.len() - 1].in_pre
         && (n.w > 0 || n.h > 0)
         && !(n.w > 0 && n.w <= 36) && !(n.h > 0 && n.h <= 36)
-    let is_i3 = ((n.flags & BOX_ALT) != 0 && alt.len() == 0)
-        || (n.w > 0 && n.h > 0 && n.w <= 36 && n.h <= 36 && alt.len() == 0)
-        || (n.w > 0 && n.w <= 2) || (n.h > 0 && n.h <= 2)
+    // Inline MIME parts (`cid:`) carry no network tracker: keep a bare slot even when marked
+    // `alt=""` or `<= 36×36` (such as signature logos) so they draw once decoded while staying
+    // invisible if the message source is absent.
+    let bare_part = is_i3 && kind is .Part && alt.len() == 0 && !stack[stack.len() - 1].in_pre
+        && !cmp_sliver(n)
     if !is_i3 {
         let standin_label = ""
         if alt.len() > 0 {
@@ -1233,7 +1246,7 @@ priv fn cmp_handle_image(
             return
         }
     }
-    if bare && !is_i3 { cmp_push_bare(mut st, mut stack, img_id, link_id) }
+    if bare_remote || bare_part { cmp_push_bare(mut st, mut stack, img_id, link_id) }
 }
 
 priv fn cmp_open_link(dom: Dom, mut st: cmp_State, node_ix: u64) -> u32 {
@@ -1354,9 +1367,7 @@ priv fn cmp_measure_cell_for_table(dom: Dom, cell_ix: u64, cell_end: u64) -> (bo
             let alt = cmp_clean_label(dom.text, n.label, 200)
             let kind = image_kind(src)
             let is_i2 = cmp_tracker(kind, src, n)
-            let is_i3 = ((n.flags & BOX_ALT) != 0 && alt.len() == 0)
-                || (n.w > 0 && n.h > 0 && n.w <= 36 && n.h <= 36 && alt.len() == 0)
-                || (n.w > 0 && n.w <= 2) || (n.h > 0 && n.h <= 2)
+            let is_i3 = cmp_decorative(n, alt)
             let label_len: u64 = if alt.len() > 0 { alt.len() } else if cmp_local(kind) { 5 } else { 0 }
             if !is_i2 && !is_i3 && label_len > 0 {
                 if pend && bytes > 0 {
@@ -1856,9 +1867,7 @@ priv fn cmp_check_t1_cell(dom: Dom, cell_ix: u64, cell_end: u64) -> (bool, u64) 
             let alt = cmp_clean_label(dom.text, n.label, 200)
             let kind = image_kind(src)
             let is_i2 = cmp_tracker(kind, src, n)
-            let is_i3 = ((n.flags & BOX_ALT) != 0 && alt.len() == 0)
-                || (n.w > 0 && n.h > 0 && n.w <= 36 && n.h <= 36 && alt.len() == 0)
-                || (n.w > 0 && n.w <= 2) || (n.h > 0 && n.h <= 2)
+            let is_i3 = cmp_decorative(n, alt)
             if !is_i2 && !is_i3 && (alt.len() > 0 || in_link || cmp_local(kind)) {
                 return (false, 0)
             }

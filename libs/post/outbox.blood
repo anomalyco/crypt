@@ -2,7 +2,7 @@
 /// transport worker can claim one and report what happened to it.
 namespace post
 
-priv const ob_COLUMNS: str = "SELECT id, account, frozen, sender, state, due_ms, scheduled_ms, mid, conversation, reply,
+priv const ob_COLUMNS: str = "SELECT id, account, CASE WHEN json_valid(frozen) THEN json_remove(frozen, '$.signature_image') ELSE frozen END, sender, state, due_ms, scheduled_ms, mid, conversation, reply,
     waiting, released_ms, remote, failure, filing,
     EXISTS (SELECT 1 FROM remotes r WHERE r.account = outbox.account AND r.enabled = 1),
     EXISTS (SELECT 1 FROM list_requests q WHERE q.op = outbox.id),
@@ -152,6 +152,42 @@ priv fn ob_mid(mut db: sqlite.Db, id: str, rev: i64, now_ms: u64, sender: str) -
     mid
 }
 
+pub const SIGNATURE_IMAGE_MAX: u64 = 131072
+pub const SIGNATURE_B64_MAX: u64 = (SIGNATURE_IMAGE_MAX + 2) / 3 * 4
+
+/// Check both the command and preferences by content, including the image
+/// bounds. A file extension or a MIME type supplied by a client is not enough.
+pub fn signature_picture(image: str) -> Option<(Vec<u8>, letter.PicFace)> {
+    if image == "" || image.len() > SIGNATURE_B64_MAX { return .None }
+    let data = try { b64_decode(image)? } catch { Fault { .. } => return .None }
+    if data.len() > SIGNATURE_IMAGE_MAX { return .None }
+    let face = letter.pic_probe(data)?
+    if face.kind != letter.PicKind.Png && face.kind != letter.PicKind.Jpeg { return .None }
+    .Some((move data, face))
+}
+
+/// Freeze the bytes with the submission, independently of preferences and
+/// draft attachments. Retries and Send Later must produce the same MIME.
+priv fn ob_signature(mut db: sqlite.Db, op: i64, image: std.json.Value)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    if is_null(image) { return }
+    let address = want_text(image, "address")?
+    let footer = want_text(image, "footer")?
+    let data = want_text(image, "data")?
+    if !footer.starts_with("\n\n-- \n") || footer.len() <= 6 || footer.len() > 8198
+        || signature_picture(data) is .None { fail invalid() }
+    let st = db.prepare("SELECT o.sender, d.body FROM outbox o JOIN drafts d ON d.id = o.draft AND d.account = o.account WHERE o.id = ?1")?
+    defer { let _ = try st.close() }
+    st.bind_int(1, op)?
+    if !st.step()? { fail invalid() }
+    let people = people_of(st.text(0)?)
+    if people.len() != 1 || !people[0].address.eq_ignore_ascii_case(address) || !st.text(1)?.ends_with(footer) {
+        fail stale()
+    }
+    exec(mut db, "UPDATE outbox SET frozen = json_set(frozen, '$.signature_image', json_object('footer', ?2, 'data', ?3)) WHERE id = ?1",
+        [.Int(op), .Text(footer), .Text(data)])?
+}
+
 priv fn ob_send(mut db: sqlite.Db, args: std.json.Value, later: bool, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     let id: str = want_text(args, "id")?
     let rev: i64 = want_int(args, "revision")?
@@ -176,6 +212,7 @@ priv fn ob_send(mut db: sqlite.Db, args: std.json.Value, later: bool, now_ms: u6
             mode IN ('Reply', 'ReplyAll'), ?8 FROM drafts WHERE id = ?1",
         [.Text(id.clone()), .Text(snapshot.finish()), .Text(sender), .Text(state), .Int(due), int_or_null(scheduled), .Text(mid), .UInt(now_ms)])?
     let op: i64 = get_int(mut db, "SELECT last_insert_rowid()", [])?
+    ob_signature(mut db, op, field(args, "signature_image"))?
     exec(mut db, "UPDATE drafts SET state = 'sending' WHERE id = ?1", [.Text(id)])?
     ob_submission(mut db, op, now_ms, false, mut out)?
 }

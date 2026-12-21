@@ -1,0 +1,254 @@
+namespace crypt
+
+// A single opaque pixel. No filesystem, provider or network is involved.
+const SIG_TEST_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+fn sig_test_shell() -> Shell {
+    let s = Shell {}
+    s.prefs.signatures.push(Signature { address: "mira@example.invalid", text: "Mira & Co.\n<Studio>", image: SIG_TEST_PNG.clone() })
+    s.draft.from = "mira@example.invalid"
+    s.draft.open = true
+    s.draft.fresh = true
+    scribe.set_text(mut s.draft.body, "Hi <b>there</b>")
+    signature_match(mut s)
+    s
+}
+
+test "signature image settings and exact composer suffix" {
+    let s = sig_test_shell()
+    let prefs = Prefs {}
+    prefs_decode(mut prefs, prefs_encode(s.prefs))
+    assert signature_image(prefs, "MIRA@example.invalid") == SIG_TEST_PNG
+    assert signature_attached(s)
+    assert wire_command(s, Req { kind: .SendDraft }).contains(SIG_TEST_PNG)
+    assert out_command(s, .Later { at_ms: 50000 }).contains(SIG_TEST_PNG)
+    s.draft.from = "alias@example.invalid"
+    assert signature_send(s) == ""
+    signature_match(mut s)
+    assert s.draft.body.doc.text == "Hi <b>there</b>"
+    s.draft.from = "mira@example.invalid"
+    signature_match(mut s)
+    assert cmp_status(s) == "Signature image on send"
+    scribe.set_text(mut s.draft.body, "Edited")
+    assert cmp_status(s) == "Signature image omitted"
+    assert signature_send(s) == ""
+    assert post.signature_picture("not base64") is .None
+    assert post.signature_picture("SGVsbG8=") is .None
+    assert signature_size(600, 200) == (144, 48)
+    assert signature_size(40, 60) == (32, 48)
+}
+
+test "signature image is related to HTML only and preserves text, quotes, files and Bcc semantics" {
+    let s = sig_test_shell()
+    let authored = s.draft.body.doc.text
+    let p = post.Parcel {
+        id: 1, attempt: 1, account: "personal", mid: "test@example.invalid", date_ms: 1700000000000,
+        name: "Mira", address: s.draft.from.clone(), to: ["to@example.invalid"], bcc: ["hidden@example.invalid"],
+        text: "${authored}\n\n> quoted", signature_footer: s.draft.signature.clone(), authored_len: authored.len(),
+        files: [post.in_File { name: "notes.txt", mime: "text/plain", data: [65, 66] }]
+    }
+    let plain = parcel_mail(p)
+    assert plain.html == "" && plain.attachments.len() == 1
+    p.signature_image = SIG_TEST_PNG.clone()
+    let mail = parcel_mail(p)
+    assert mail.text == p.text
+    assert mail.html.contains("&lt;b&gt;there&lt;/b&gt;")
+    assert mail.html.contains("Mira &amp; Co.<br>&lt;Studio&gt;")
+    assert mail.html.contains("</table><div style=\"white-space:pre-wrap\"><br><br>&gt; quoted</div>")
+    assert mail.attachments.len() == 2 && !mail.attachments[0].inline
+    let .Some(wire) = letter.encode(mail) else { assert false; return }
+    let .Some(sent) = letter.decode(wire) else { assert false; return }
+    assert sent.bcc == "" && sent.attachments.len() == 2
+    let cid = sent.attachments[0].cid
+    assert sent.attachments[0].inline && cid.starts_with("signature-")
+    assert sent.html.contains("cid:${cid}")
+    assert post.b64_encode(sent.attachments[0].data) == SIG_TEST_PNG
+    assert sent.attachments[1].name == "notes.txt"
+    let .Some(gmail) = letter.encode_with_bcc(mail) else { assert false; return }
+    let .Some(copy) = letter.decode(gmail) else { assert false; return }
+    assert copy.bcc.contains("hidden@example.invalid") && copy.html == sent.html
+}
+
+test "signature image is frozen on Send Later, with the same sender and revision" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let now: u64 = 1700000000000
+        post.init(mut db)?
+        post.demo(mut db, now)?
+        let begin = post.run(mut db, "{\"BeginDraft\":{\"account\":\"personal\",\"mode\":\"New\"}}", now)?
+        let draft = field(field(json_value(begin), "ok"), "Draft")
+        let id = word(draft, "id")
+        assert id != ""
+        let s = sig_test_shell()
+        let body = std.json.encode(s.draft.body.doc.text)
+        let save = post.run(mut db, "{\"SaveDraft\":{\"id\":\"${id}\",\"revision\":1,\"fields\":{\"to\":[\"to@example.invalid\"],\"cc\":[],\"bcc\":[],\"subject\":\"Test\",\"body\":${body}}}}", now)?
+        assert save.contains("\"Draft\"")
+        s.draft.id = id.clone()
+        s.draft.revision = 2
+        let command = out_command(s, .Later { at_ms: now.to_i64() + 60000 })
+        let wrong = command.replace("mira@example.invalid", "other@example.invalid")
+        assert post.run(mut db, wrong, now)?.contains("\"err\"")
+        let malformed = command.replace(SIG_TEST_PNG, "bm90IGFuIGltYWdl")
+        assert post.run(mut db, malformed, now)?.contains("\"err\"")
+        let queued = post.run(mut db, command, now)?
+        assert queued.contains("\"Submission\"") && !queued.contains(SIG_TEST_PNG)
+        let op = wire_signed(field(field(json_value(queued), "ok"), "Submission"), "id")
+        s.prefs.signatures.clear()
+        db.exec("INSERT INTO remotes(account,provider,registered_ms,updated_ms) VALUES('personal','imap',1,1)")?
+        let p = post.dl_claim(mut db, op, now + 61000)?
+        assert p.signature_image == SIG_TEST_PNG && p.text == s.draft.body.doc.text
+        let mail = parcel_mail(p)
+        assert mail.html.contains("cid:signature-")
+        let .Some(source) = letter.encode(mail) else { assert false; return }
+        let accepted = post.Delivered.Accepted { remote: "", thread: "", source }
+        let state = post.dl_settle(mut db, op, p.attempt, accepted, now + 62000)?
+        assert state.state == "accepted"
+        let sent = post.find_text(mut db, "SELECT html FROM messages WHERE mid = ?1", [.Text(p.mid.clone())])?
+        assert (sent ?? "").contains("cid:signature-")
+        // Malformed frozen JSON in outbox does not throw SQLite json_remove error.
+        db.exec("INSERT INTO outbox (account, draft, frozen, sender, state, due_ms, mid, conversation, reply, created_ms) VALUES ('personal', 'bad', '{not-json', 'mira@example.invalid', 'canceled', 0, 'bad@example.invalid', '', 0, 1)")?
+        let listed = post.run(mut db, "{\"ListOutgoing\":\"personal\"}", now)?
+        assert listed.contains("\"OutgoingList\"")
+        let one = post.run(mut db, "{\"Outgoing\":${op}}", now)?
+        assert one.contains("\"Submission\"") && !one.contains(SIG_TEST_PNG)
+        // Stored Sent copy has message_source so Crypt's reader can decode the inline CID part.
+        let src_cnt = post.get_int(mut db, "SELECT count(*) FROM message_source s JOIN messages m ON m.rid = s.rid WHERE m.mid = ?1", [.Text(p.mid.clone())])?
+        assert src_cnt == 1
+    }
+}
+
+test "signature image renders in Crypt paper reader without being hidden or folded as a quote" {
+    // 24x24 solid PNG (above the 2px tracker cutoff, below the 36px unlabelled-alt cutoff).
+    let png24 = "iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAAAJUlEQVR4nGMQibrzn5aYYdSCUQtGLRi1YNSCUQtGLRi1YGhYAACPOiSMFPyBfQAAAABJRU5ErkJggg=="
+    let s = sig_test_shell()
+    s.prefs.signatures[0].image = png24.clone()
+    let authored = s.draft.body.doc.text
+    let p = post.Parcel {
+        id: 2, attempt: 1, account: "personal", mid: "paper@example.invalid", date_ms: 1700000000000,
+        name: "Mira", address: s.draft.from.clone(), to: ["to@example.invalid"],
+        text: authored.clone(), signature_footer: s.draft.signature.clone(), authored_len: authored.len(),
+        signature_image: png24.clone(),
+    }
+    let mail = parcel_mail(p)
+    assert mail.html.starts_with("<!doctype html>")
+    assert !mail.html.contains("border-left")
+    let doc = paper.render(mail.html)
+    assert doc.images.len() == 1
+    assert doc.images[0].shown
+    assert doc.images[0].kind is .Part
+    assert doc.images[0].w == 24 && doc.images[0].h == 24
+    assert pic_wants(doc).len() == 1
+    for blk in doc.blocks {
+        assert blk.quote == 0
+    }
+    let msg = Message {
+        id: "m1", text: mail.text.clone(), html: mail.html.clone(),
+        open: true, state: TextState.Here, original: true, size: 1024,
+    }
+    rich_set(mut msg)
+    assert msg.rich
+    assert !msg.quote.found
+    assert pic_wants(msg.doc).len() == 1
+    // Empty lead body omits stray leading blank lines.
+    p.text = s.draft.signature.clone()
+    p.authored_len = p.text.len()
+    let empty_lead = parcel_mail(p)
+    assert !empty_lead.html.contains("<body><div") && !empty_lead.html.contains("<body><br>")
+    // signature_size guards zero dimensions.
+    assert signature_size(0, 0) == (0, 0)
+    // signature_restore keeps image only for an exact matching footer.
+    let footer = s.draft.signature.clone()
+    s.draft.signature = ""
+    signature_restore(mut s, footer.clone())
+    assert signature_attached(s)
+    s.draft.signature = ""
+    signature_restore(mut s, "\n\n-- \nOther")
+    assert !signature_attached(s)
+    scribe.set_text(mut s.draft.body, "Edited body")
+    signature_restore(mut s, footer)
+    assert !signature_attached(s)
+}
+
+test "signature image survives UndoSend and encodes JPEG with signature.jpg" {
+    let s = sig_test_shell()
+    s.draft.id = "d-undo"
+    s.draft.account = "personal"
+    s.draft.revision = 2
+    assert signature_attached(s)
+    let sub = json_value("{\"id\":42,\"account\":\"personal\",\"waiting\":{\"reason\":\"held\"},\"due_ms\":1700000010000}")
+    assert wire_submission(mut s, sub)
+    assert s.net.held_send == 42 && s.net.held_signature == s.draft.signature
+    let body_json = std.json.encode(s.draft.body.doc.text)
+    let draft_json = json_value("{\"id\":\"d-undo\",\"account\":\"personal\",\"from\":\"mira@example.invalid\",\"revision\":2,\"mode\":\"New\",\"quote\":\"\",\"thread\":\"\",\"server\":\"Local\",\"attachments\":[],\"fields\":{\"to\":[\"to@example.invalid\"],\"cc\":[],\"bcc\":[],\"subject\":\"Hi\",\"body\":${body_json}}}")
+    // Directly invoke wire_ok for UndoSend with Draft tag + object.
+    let wrapped = json_value("{\"Draft\":{\"id\":\"d-undo\",\"account\":\"personal\",\"from\":\"mira@example.invalid\",\"revision\":2,\"mode\":\"New\",\"quote\":\"\",\"thread\":\"\",\"server\":\"Local\",\"attachments\":[],\"fields\":{\"to\":[\"to@example.invalid\"],\"cc\":[],\"bcc\":[],\"subject\":\"Hi\",\"body\":${body_json}}}}")
+    s.draft = Draft {}
+    assert wire_ok(mut s, .UndoSend { op: 42 }, wrapped)
+    assert signature_attached(s)
+    assert s.net.held_signature == ""
+    // Re-check via og_taken (edit: true) with the actual Draft value object.
+    s.net.held_send = 43
+    s.net.held_draft = "d-undo"
+    s.net.held_signature = signature_block(s.prefs, "mira@example.invalid")
+    s.draft = Draft {}
+    assert og_taken(mut s, 43, true, draft_json)
+    assert signature_attached(s)
+    assert s.net.held_signature == ""
+    // Different op (e.g. an older scheduled item) does not attach the held signature.
+    s.net.held_send = 44
+    s.net.held_signature = signature_block(s.prefs, "mira@example.invalid")
+    s.draft = Draft {}
+    assert og_taken(mut s, 99, true, draft_json)
+    assert !signature_attached(s)
+    // JPEG encodes as image/jpeg with signature.jpg filename.
+    let jpg = "/9j/4AAQSkZJRgABAQAASABIAAD/4QBMRXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAEKADAAQAAAABAAAAEAAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZjwCyBOmACZjs+EJ+/8AAEQgAEAAQAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/bAEMAAgICAgICAwICAwUDAwMFBgUFBQUGCAYGBgYGCAoICAgICAgKCgoKCgoKCgwMDAwMDA4ODg4ODw8PDw8PDw8PD//bAEMBAgICBAQEBwQEBxALCQsQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEP/dAAQAAf/aAAwDAQACEQMRAD8A+X6KKK/Ez/UA/9k="
+    let authored = "Hello\n\n-- \nMira & Co.\n<Studio>"
+    let p = post.Parcel {
+        id: 3, attempt: 1, account: "personal", mid: "jpg@example.invalid", date_ms: 1700000000000,
+        name: "Mira", address: "mira@example.invalid", to: ["to@example.invalid"],
+        text: authored.clone(), signature_footer: "\n\n-- \nMira & Co.\n<Studio>", authored_len: authored.len(),
+        signature_image: jpg,
+    }
+    let mail = parcel_mail(p)
+    assert mail.attachments.len() == 1
+    assert mail.attachments[0].name == "signature.jpg"
+    assert mail.attachments[0].mime == "image/jpeg"
+    assert mail.attachments[0].inline
+}
+test "paper shows external inline cid images with empty alt and ignores table-cell border-left quotes" {
+    // External signature HTML (alt="" on cid: logo and border-left divider on <td>).
+    let ext = "<html><body><div>Hello</div><table role=\"presentation\"><tr><td><img src=\"cid:logo@ext\" alt=\"\" width=\"144\" height=\"48\"></td><td style=\"border-left:1px solid #999;padding-left:14px\">Alex<br>Acme</td><th style=\"border-left:2px solid #333\">Note</th></tr></table></body></html>"
+    let doc = paper.render(ext)
+    assert doc.images.len() == 1
+    assert doc.images[0].shown && doc.images[0].bare && (doc.images[0].kind is .Part)
+    assert pic_wants(doc).len() == 1
+    for blk in doc.blocks {
+        assert blk.quote == 0
+    }
+    // Small 24x24 unlabelled cid: mark gets a bare slot; 1x1 and 600x2 slivers stay hidden.
+    let sizes = "<img src=\"cid:s@ext\" width=\"24\" height=\"24\"><img src=\"cid:p1@ext\" alt=\"\" width=\"1\" height=\"1\"><img src=\"cid:p2@ext\" alt=\"\" width=\"600\" height=\"2\"><img src=\"https://example.invalid/x.png\" alt=\"\" width=\"120\" height=\"40\"><img src=\"data:image/png;base64,AA==\" alt=\"\" width=\"120\" height=\"40\">"
+    let sdoc = paper.render(sizes)
+    assert sdoc.images.len() == 5
+    assert sdoc.images[0].shown && sdoc.images[0].bare
+    assert !sdoc.images[1].shown && !sdoc.images[2].shown
+    assert !sdoc.images[3].shown && !sdoc.images[4].shown
+    // Outlook div border-left and blockquote still read as quoted mail.
+    let reply = "<div>Thanks</div><div style=\"border:none;border-left:solid #ccc 1.5pt\">Old</div><blockquote>Older</blockquote>"
+    let rdoc = paper.render(reply)
+    let quoted: u64 = 0
+    for blk in rdoc.blocks {
+        if blk.quote == 1 { quoted += 1 }
+    }
+    assert quoted == 2
+    // photo_boxes leaves bare .Part unreserved and reserves labelled .Part only when original is present.
+    let bare_msg = Message { id: "b1", doc: paper.render("<img src=\"cid:a@ext\" alt=\"\" width=\"80\" height=\"40\">"), open: true, rich: true, doc_ready: true, original: true, size: 512 }
+    photo_boxes(true, mut bare_msg)
+    assert !bare_msg.doc.images[0].reserve
+    let no_orig = Message { id: "b2", doc: paper.render("<img src=\"cid:a@ext\" alt=\"Logo\" width=\"80\" height=\"40\">"), open: true, rich: true, doc_ready: true, original: false, size: 512 }
+    photo_boxes(true, mut no_orig)
+    assert !no_orig.doc.images[0].reserve
+    let with_orig = Message { id: "b3", doc: paper.render("<img src=\"cid:a@ext\" alt=\"Logo\" width=\"80\" height=\"40\">"), open: true, rich: true, doc_ready: true, original: true, size: 512 }
+    photo_boxes(true, mut with_orig)
+    assert with_orig.doc.images[0].reserve == picture_decoder()
+}

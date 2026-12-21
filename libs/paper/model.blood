@@ -261,7 +261,7 @@ pub const BOX_HIDDEN: u16 = 1
 pub const BOX_BLOCK: u16 = 2
 /// `display: inline` on an element that is a block by default.
 pub const BOX_INLINE: u16 = 4
-/// Reads as quoted mail without being a blockquote: `type="cite"`, or a left border and no other.
+/// Reads as quoted mail without being a blockquote: `type="cite"`, or a left border and no other (except table cells).
 pub const BOX_QUOTE: u16 = 8
 /// Its class or id names it a preheader or preview text.
 pub const BOX_PREHEADER: u16 = 16
@@ -544,8 +544,9 @@ pub struct Image {
     /// Its ink is dark on a clear ground (a mark drawn for a white page): on a dark page it
     /// is set on a light plate. Set with `tex`.
     plate: bool = false
-    /// A remote picture with no description: its stand-in reads "Image", which tells a reader
-    /// nothing, so `draw` sets nothing for it until it is reserved or loaded. Set by the composer.
+    /// A picture with no description (remote, or an inline `cid:` part marked decorative/small):
+    /// its stand-in reads "Image", which tells a reader nothing, so `draw` sets nothing for it
+    /// until it is reserved or loaded. Set by the composer.
     bare: bool = false
     /// The host may load this picture. `draw` then holds a box of one size for it
     /// (`picture_box`) from the first frame, a quiet placeholder until its texels arrive (`tex`)

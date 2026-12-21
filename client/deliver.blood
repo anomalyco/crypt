@@ -7,9 +7,10 @@ fn parcel_mail(p: post.Parcel) -> letter.Mail {
     for file in p.files {
         files.push(letter.Attachment { name: file.name.clone(), mime: file.mime.clone(), data: file.data.clone() })
     }
+    let html = signature_html(p, mut files)
     letter.Mail {
         sender: p.name.clone(), address: p.address.clone(), id: p.mid.clone(), date_ms: p.date_ms,
-        subject: p.subject.clone(), text: p.text.clone(), html: "", attachments: files,
+        subject: p.subject.clone(), text: p.text.clone(), html, attachments: files,
         to: join_addresses(p.to), cc: join_addresses(p.cc), bcc: join_addresses(p.bcc),
         thread: "", in_reply_to: p.in_reply_to.clone(), references: p.references.clone(), receipt: p.receipt
     }

@@ -9,7 +9,7 @@ pub fn out_command(s: Shell, ask: OutAsk) -> str {
         .Read { op } => "{\"Outgoing\":${op}}"
         .Later { at_ms } => {
             let id = std.json.encode(s.draft.id)
-            "{\"SendLater\":{\"id\":${id},\"revision\":${s.draft.revision},\"at_ms\":${at_ms}}}"
+            "{\"SendLater\":{\"id\":${id},\"revision\":${s.draft.revision},\"at_ms\":${at_ms}${signature_send(s)}}}"
         }
         .Move { op, at_ms, soon } => {
             let at = if soon { txt_clamp_now_ms(s.clock.now_ms) + OUT_SOON_MS } else { at_ms }

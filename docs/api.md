@@ -598,6 +598,14 @@ The operation's real outcome arrives as a `notice` and later as mail receipts; `
 
 The message is held about ten seconds, then sent by itself. `state` goes `held` → `accepted` (or `rejected` or `canceled`); `Outgoing(6)` reads it again, and `outgoing` frames announce changes. `UndoSend(6)` during the hold turns it back into a draft; `SendLater` schedules it; `CancelSend` stops a large upload.
 
+#### Optional inline signature image
+
+The desktop composer can include a `signature_image` object in `SendDraft` or `SendLater`. Its `address` must match the saved sender. Its `footer` must exactly match the end of the saved body, including the `\n\n-- \n` separator. Its `data` is standard padded base64 for one PNG or JPEG (at most 128 KiB before encoding). Omit the object for plain text.
+
+The outbox freezes these bytes when queuing the send. They are separate from the draft's regular attachments and omitted from the draft returned with the submission. The message keeps its plain-text body. Its HTML alternative references the image by Content-ID before any quoted history. No URL is fetched.
+
+In the desktop app, choose **Settings → Signatures**, select a sender, enter the text fallback, and choose **Add image…**. The image fits within 160 × 48 pixels. The original file, including any metadata, goes to recipients. Use an export suitable for sharing. Editing or deleting the inserted footer drops the image; immediately undoing a held or just-scheduled send preserves it while reopening other saved drafts does not automatically attach a picture.
+
 ### 9. NewMail
 
 Ask once for a baseline, keep `last`, then ask again with it. Only unread messages in an inbox, arrived after the account's first catch-up, and not the person's own, are reported; `after` is the last `seq` you have seen.

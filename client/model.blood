@@ -750,6 +750,7 @@ pub struct Net {
     held_ticket: u64 = 0
     leaving: i64 = 0
     held_draft: str = ""
+    held_signature: str = ""
     /// Conversations whose change we asked for and whose `Changed` notice is still to come: that
     /// notice is our own echo, already shown, and asks for no reload of the list.
     echoes: Vec<Key> = []
@@ -1035,6 +1036,7 @@ pub enum Act {
     ArchiveCodes { on: bool }
     Download { on: bool }
     SignatureOpen { address: str }
+    SignatureImage { remove: bool }
     SignatureDone { keep: bool }
     PeopleNext
     PeoplePrev

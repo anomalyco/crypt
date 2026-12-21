@@ -1,0 +1,186 @@
+namespace crypt
+
+/// Keep the selected bytes, never a path to read at send time. The profile
+/// reader caps settings at 8 MiB. Reserve most of that for other settings.
+const SIG_IMAGE_TOTAL: u64 = 2_097_152
+
+fn signature_image(p: Prefs, address: str) -> str {
+    for row in p.signatures {
+        if row.address.eq_ignore_ascii_case(address) { return row.image.clone() }
+    }
+    ""
+}
+
+/// Bound both axes without enlarging small images. The preview and HTML
+/// share the same box, including for portraits and very wide wordmarks.
+fn signature_size(w: u64, h: u64) -> (u64, u64) {
+    if w == 0 || h == 0 { return (0, 0) }
+    let width = std.num.min<u64>(w, 160)
+    let height = std.num.max<u64>(1, (h * width + w / 2) / w)
+    if height > 48 { return (std.num.max<u64>(1, (w * 48 + h / 2) / h), 48) }
+    (width, height)
+}
+
+fn signature_image_panel(mut s: Shell, mut sh: ui.WindowShell) needs { NativeDesktop, std.sys.Fs, ui.WindowHost } {
+    if !s.signature.choose { signature_preview(mut s, mut sh, ""); return }
+    s.signature.choose = false
+    match desktop_one_file() {
+        .Cancelled => ()
+        .File { path } => signature_preview(mut s, mut sh, path)
+        .Several => s.signature.warning = "Choose one image."
+        .Failed => s.signature.warning = "File picker unavailable."
+    }
+}
+
+fn signature_preview_clear(mut s: Shell, mut sh: ui.WindowShell) needs { ui.WindowHost } {
+    if !s.signature.preview.is_none() { sh.release_image(s.signature.preview) }
+    s.signature.preview = ui.ImageId.none()
+    s.signature.width = 0.0
+    s.signature.height = 0.0
+    s.signature.plate = false
+}
+
+fn signature_preview(mut s: Shell, mut sh: ui.WindowShell, path: str) needs { NativeDesktop, std.sys.Fs, ui.WindowHost } {
+    s.signature.refresh = false
+    let image = s.signature.image.clone()
+    if path != "" {
+        let .Some(raw) = read_bounded(path, post.SIGNATURE_IMAGE_MAX) else {
+            s.signature.warning = "Choose a file up to 128 KB."
+            return
+        }
+        image = post.b64_encode(raw.view_of())
+        let total = image.len()
+        for row in s.prefs.signatures {
+            if !row.address.eq_ignore_ascii_case(s.signature.address) { total += row.image.len() }
+        }
+        if total > SIG_IMAGE_TOTAL { s.signature.warning = "Signature images full."; return }
+    } else if image == "" {
+        signature_preview_clear(mut s, mut sh)
+        return
+    }
+    s.signature.warning = "Choose one PNG or JPEG up to 128 KB."
+    let .Some((bytes, face)) = post.signature_picture(image) else {
+        if path == "" { signature_preview_clear(mut s, mut sh) }
+        return
+    }
+    if !picture_decoder() {
+        signature_preview_clear(mut s, mut sh)
+        s.signature.image = move image
+        s.signature.warning = ""
+        return
+    }
+    let storage = std.buf.filled<u8>(320 * 320 * 4, 0)
+    let (w, h) = {
+        let target = std.buf.slice_mut<u8>(mut storage, 0, 320 * 320 * 4)
+        picture_texels(pic_code(face.kind), bytes, 320, mut target)
+    }
+    if w == 0 || h == 0 || w > 320 || h > 320 { return }
+    let view = storage.view_of()
+    let texels = view[0..w * h * 4]
+    let tex = sh.upload_image(texels, w, h)
+    if tex.is_none() { return }
+    if !s.signature.preview.is_none() { sh.release_image(s.signature.preview) }
+    // Use the decoded shape at the header's longer side so EXIF-rotated JPEGs stay upright.
+    let own = std.num.max<u64>(face.w.to_u64(), face.h.to_u64())
+    let got = std.num.max<u64>(w, h)
+    let px_w = std.num.max<u64>(1, (w * own + got / 2) / got)
+    let px_h = std.num.max<u64>(1, (h * own + got / 2) / got)
+    let (width, height) = signature_size(px_w, px_h)
+    s.signature.preview = tex
+    s.signature.width = width.to_f32()
+    s.signature.height = height.to_f32()
+    s.signature.plate = pic_dark_ink(texels, w, h)
+    s.signature.image = move image
+    s.signature.warning = ""
+}
+
+fn signature_image_row(s: Shell, mut v: ui.slab.View<Act>) {
+    let k = s.look()
+    let panel = s.signature
+    let row = v.aligned("image", .Fill, .Fixed(68.0), 8.0, .Center)
+    if panel.image == "" {
+        let _ = key_button(mut v, "choose", "Add image…", 30.0, s, .SignatureImage { remove: false })
+        line(mut v, "hint", "PNG or JPEG up to 128 KB", .Fill, LH_CONTROL, font(PT_META, ui.FACE_REGULAR), k.muted)
+    } else {
+        if !panel.preview.is_none() {
+            let pad: f32 = if panel.plate && k.dark { SLV_PLATE_PAD } else { 0.0 }
+            let box = v.col("preview_box", .Fixed(panel.width + 2.0 * pad), .Fixed(panel.height + 2.0 * pad), 0.0)
+            if pad > 0.0 {
+                v.style(ui.slab.Style {
+                    fill_color: .Some(rgb(0xececec)), radius: SLV_PLATE_R, pad: ui.slab.Insets.all(pad)
+                })
+            }
+            v.image("preview", ui.slab.Size { w: panel.width, h: panel.height }, panel.preview)
+            v.describe(0, "Signature image")
+            v.end(move box)
+        }
+        v.spacer("space", .Fill, .Fixed(1.0))
+        let _ = key_button(mut v, "replace", "Replace…", 30.0, s, .SignatureImage { remove: false })
+        let _ = key_button(mut v, "remove", "Remove", 30.0, s, .SignatureImage { remove: true })
+    }
+    v.end(move row)
+}
+
+/// Only decorate the exact footer inserted by this composer. A matching
+/// phrase in a quote or restored draft must never attach a local file.
+fn signature_attached(s: Shell) -> bool {
+    let block = s.draft.signature
+    if block == "" || !s.draft.body.doc.text.ends_with(block) { return false }
+    for row in s.prefs.signatures {
+        if row.address.eq_ignore_ascii_case(s.draft.from) {
+            return row.image != "" && signature_block(s.prefs, s.draft.from) == block
+        }
+    }
+    false
+}
+
+/// Keep the signature image when UndoSend immediately reopens the same held draft,
+/// provided the sender's saved footer still matches the end of the body.
+fn signature_restore(mut s: Shell, footer: str) {
+    if footer == "" || !s.draft.body.doc.text.ends_with(footer) { return }
+    if signature_block(s.prefs, s.draft.from) == footer && signature_image(s.prefs, s.draft.from) != "" {
+        s.draft.signature = footer.clone()
+    }
+}
+
+fn signature_send(s: Shell) -> str {
+    if !signature_attached(s) { return "" }
+    let image = signature_image(s.prefs, s.draft.from)
+    ",\"signature_image\":{\"address\":${std.json.encode(s.draft.from)},\"footer\":${std.json.encode(s.draft.signature)},\"data\":${std.json.encode(image)}}"
+}
+
+fn signature_lines(text: str) -> str {
+    esc_html_escape(text).replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br>")
+}
+
+/// The authored body ends before any quoted history. Only the trusted
+/// layout is markup. The plain rendition, recipients and files stay intact.
+fn signature_html(p: post.Parcel, mut files: Vec<letter.Attachment>) -> str {
+    if p.signature_image == "" || p.authored_len > p.text.len() { return "" }
+    let block = p.signature_footer
+    if !block.starts_with("\n\n-- \n") || block.len() <= 6 { return "" }
+    let authored = p.text[0..p.authored_len]
+    if !authored.ends_with(block) { return "" }
+    let .Some((data, face)) = post.signature_picture(p.signature_image) else { return "" }
+    let (w, h) = signature_size(face.w.to_u64(), face.h.to_u64())
+    let is_png = face.kind == letter.PicKind.Png
+    let name = if is_png { "signature.png" } else { "signature.jpg" }
+    let mime = if is_png { "image/png" } else { "image/jpeg" }
+    let cid = "signature-${post.sha256_hex(p.mid)}@inline.invalid"
+    let lead = authored[0..authored.len() - block.len()]
+    let footer = signature_lines(block[6..block.len()])
+    files.push(letter.Attachment { name, mime, data, inline: true, cid: cid.clone() })
+    let html = "<!doctype html><html><body>"
+    if lead != "" {
+        html.push("<div style=\"white-space:pre-wrap\">${signature_lines(lead)}</div><br><br>")
+    }
+    html.push("<table role=\"presentation\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\"><tr><td valign=\"middle\" style=\"padding-right:14px\">")
+    html.push("<img src=\"cid:${esc_html_escape(cid)}\" alt=\"Logo\" width=\"${w}\" height=\"${h}\" style=\"display:block;border:0;max-width:160px;max-height:48px;width:auto;height:auto\"></td>")
+    html.push("<td valign=\"middle\" style=\"font-size:13px;line-height:1.5\">${footer}</td></tr></table>")
+    if p.authored_len < p.text.len() {
+        let quote = signature_lines(p.text[p.authored_len..p.text.len()])
+        html.push("<div style=\"white-space:pre-wrap\">${quote}</div>")
+    }
+    html.push("</body></html>")
+    html
+}

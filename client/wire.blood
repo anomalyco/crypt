@@ -322,7 +322,7 @@ pub fn wire_command(s: Shell, r: Req) -> str {
         .KeepDraft { id, revision, other } =>
             "{\"ResolveDraft\":{\"id\":${std.json.encode(id)},\"keep\":\"Local\",\"revision\":${revision},\"other_version\":${std.json.encode(other)}}}"
         .SaveDraft => wire_save_json(s.draft, s.dir.keep_copy)
-        .SendDraft => "{\"SendDraft\":{\"id\":${std.json.encode(s.draft.id)},\"revision\":${s.draft.revision}}}"
+        .SendDraft => "{\"SendDraft\":{\"id\":${std.json.encode(s.draft.id)},\"revision\":${s.draft.revision}${signature_send(s)}}}"
         .LeaveList { key, message } => "{\"Unsubscribe\":{\"key\":${wire_key_json(key)},\"message\":${std.json.encode(message)},\"how\":\"Mail\"}}"
         .CancelLeave { op } => "{\"DiscardHeldSend\":${op}}"
         .UndoSend { op } => "{\"UndoSend\":${op}}"
@@ -1197,6 +1197,7 @@ fn wire_submission(mut s: Shell, data: std.json.Value) -> bool {
     red_put_away(mut s, false)
     // It is the outbox's now: not the draft Reopen goes back to, until its send is undone.
     s.net.held_draft = s.draft.id.clone()
+    s.net.held_signature = if signature_attached(s) { s.draft.signature.clone() } else { "" }
     if s.draft.last_id == s.net.held_draft { s.draft.last_id = "" }
     s.net.held_send = id
     s.net.held_ticket = s.next_ticket
@@ -1515,10 +1516,13 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) -> b
             if tag != "Undone" && !drafted { return false }
             // The message is a draft again: the one the answer carries, else the one it was held from.
             let id = if drafted { word(data, "id") } else { "" }
+            let held_sig = ""
             if s.net.held_send == op {
                 if id == "" { id = s.net.held_draft.clone() }
+                held_sig = s.net.held_signature.clone()
                 s.net.held_send = 0
                 s.net.held_draft = ""
+                s.net.held_signature = ""
                 if s.notice.does == NoticeDo.UndoSend { s.notice.on = false }
             }
             if id == "" { return true }
@@ -1530,7 +1534,9 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) -> b
             }
             if drafted {
                 s.draft = Draft { open: true, touched: true }
-                return wire_adopt(mut s, data)
+                let ok = wire_adopt(mut s, data)
+                if ok && s.draft.open { signature_restore(mut s, held_sig) }
+                return ok
             }
             red_get(mut s, id)
         }
@@ -1903,6 +1909,7 @@ fn wire_failed(mut s: Shell, r: Req, err: std.json.Value) {
             if name == "Stale" && s.net.held_send == op {
                 s.net.held_send = 0
                 s.net.held_draft = ""
+                s.net.held_signature = ""
             }
             tell = true
         }
@@ -2131,16 +2138,19 @@ fn wire_outgoing(mut s: Shell, change: std.json.Value) {
         if wire_local_only(s, word(change, "account")) { return }
         s.net.held_send = 0
         s.net.held_draft = ""
+        s.net.held_signature = ""
         s.say("Sent", .Quiet, "", .Nothing, 3500)
     } else if state == "rejected" {
         // It is a draft again: the one Reopen goes back to, unless another is being written.
         s.net.held_send = 0
         if !s.draft.open && s.net.held_draft != "" { s.draft.last_id = s.net.held_draft.clone() }
         s.net.held_draft = ""
+        s.net.held_signature = ""
         s.say("Couldn't send that message.", .Bad, "Reopen", .Reopen, 8000)
     } else if state == "canceled" {
         s.net.held_send = 0
         s.net.held_draft = ""
+        s.net.held_signature = ""
         if s.notice.does == NoticeDo.UndoSend { s.notice.on = false }
     }
 }

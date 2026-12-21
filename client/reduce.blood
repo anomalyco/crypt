@@ -1326,6 +1326,15 @@ pub fn reduce(mut s: Shell, act: Act) -> ui.Cmd<Act> {
         .RenameAccount { account, name } => request(mut s, .RenameAccount { account: account.clone(), name: name.clone() })
         .UnlockKeychain { account } => red_unlock_keychain(mut s, account)
         .SignatureOpen { address } => signature_open(mut s, address)
+        .SignatureImage { remove } => {
+            if s.signature.address != "" {
+                s.signature.warning = ""
+                if remove {
+                    s.signature.image = ""
+                    s.signature.refresh = true
+                } else { s.signature.choose = true }
+            }
+        }
         .SignatureDone { keep } => signature_done(mut s, keep)
         .PrefsOpen => {
             s.folders_open = false
