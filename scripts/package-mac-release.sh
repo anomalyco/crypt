@@ -6,8 +6,8 @@
 #   CRYPT_APP_NAME        Default: Crypt
 #   CRYPT_BUNDLE_ID       Default: ly.anoma.inbox
 #   CRYPT_EXEC_NAME       Default: inbox
-#   CRYPT_VERSION         Default: 0.2.6
-#   CRYPT_BUILD           Default: 2600
+#   CRYPT_VERSION         Default: 0.2.7
+#   CRYPT_BUILD           Default: 2700
 #   CRYPT_SIGN_IDENTITY   Developer ID Application identity (empty => unsigned)
 #   CRYPT_NOTARIZE        Set to 1 to submit to Apple notarization (requires CRYPT_SIGN_IDENTITY)
 #   CRYPT_NOTARY_PROFILE  Keychain profile for notarytool (default: isocast-notary)
@@ -24,8 +24,8 @@ die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 APP_NAME=${CRYPT_APP_NAME:-Crypt}
 BUNDLE_ID=${CRYPT_BUNDLE_ID:-ly.anoma.inbox}
 EXEC_NAME=${CRYPT_EXEC_NAME:-inbox}
-VERSION=${CRYPT_VERSION:-0.2.6}
-BUILD=${CRYPT_BUILD:-2600}
+VERSION=${CRYPT_VERSION:-0.2.7}
+BUILD=${CRYPT_BUILD:-2700}
 SIGN_IDENTITY=${CRYPT_SIGN_IDENTITY:-}
 NOTARIZE=${CRYPT_NOTARIZE:-0}
 NOTARY_PROFILE=${CRYPT_NOTARY_PROFILE:-isocast-notary}

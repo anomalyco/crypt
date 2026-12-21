@@ -2,7 +2,7 @@ namespace crypt
 
 /// One request is in flight at a time. A reply always belongs to the request
 /// the shell popped, even if a view changed or an event arrived in between.
-priv struct Pump {
+struct Pump {
     wake_at: u64 = 0
     ready: bool = false
     ro_open: bool = true
@@ -125,7 +125,7 @@ priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { Native
     }
 }
 
-priv fn pump(mut p: Pump, mut s: Shell, mut w: ui.slab.Window<Act>, tx: std.sync.Sink<Work>,
+fn pump(mut p: Pump, mut s: Shell, mut w: ui.slab.Window<Act>, tx: std.sync.Sink<Work>,
              ro_tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, blocking: bool) -> bool needs { NativeDesktop, NativeKeychain } {
     if p.fault == "Offline" && !p.waiting && s.net.queue.len() > 0 && !blocking {
         if tx.try_send(Work.Reconnect) is .Ok(_) {
@@ -211,7 +211,19 @@ priv fn pump(mut p: Pump, mut s: Shell, mut w: ui.slab.Window<Act>, tx: std.sync
                 p.import_path = ""
                 Work.Import { path }
             } else {
-                let .Some(json) = pop_request(mut s) else { return true }
+                let .Some(json) = pop_request(mut s) else {
+                    // Dispatch background autosync here (before returning idle) without setting
+                    // `p.waiting`, so user commands stay decoupled from periodic checks.
+                    if !blocking && !p.checking && p.fault == "" && s.automatic &&
+                        s.clock.now_ms >= s.next_incoming && !s.draft.dirty && !s.setup.open &&
+                        !s.net.down && s.dir.network != "Offline" {
+                        if tx.try_send(Work.CheckIncoming) is .Ok(_) {
+                            s.next_incoming = s.clock.now_ms + AUTOSYNC_INTERVAL_MS
+                            p.checking = true
+                        }
+                    }
+                    return true
+                }
                 if s.net.flying is .Some(r) && r.kind is .FolderRead { account, folder, .. } {
                     Work.FolderRead { account: account.clone(), folder: folder.clone() }
                 } else if s.net.flying is .Some(r) && r.kind is .UploadDraft { account, id, revision } {
@@ -262,16 +274,6 @@ priv fn pump(mut p: Pump, mut s: Shell, mut w: ui.slab.Window<Act>, tx: std.sync
                         }
                     }
                 }
-            }
-        }
-        // Dispatch background autosync independently of `p.waiting` so user commands never stall
-        // behind a periodic check.
-        if !blocking && !p.checking && !p.waiting && p.fault == "" && s.automatic &&
-            s.clock.now_ms >= s.next_incoming && !s.draft.dirty && !s.setup.open &&
-            s.net.queue.len() == 0 && !s.net.down && s.dir.network != "Offline" {
-            if tx.try_send(Work.CheckIncoming) is .Ok(_) {
-                s.next_incoming = s.clock.now_ms + AUTOSYNC_INTERVAL_MS
-                p.checking = true
             }
         }
         if p.fault.len() > 0 {
