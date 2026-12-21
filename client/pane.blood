@@ -791,9 +791,8 @@ fn pane_notice(mut v: ui.slab.View<Act>, s: Shell, k: Look, m: Metrics) {
     }
     v.end(move words)
     if s.notice.button.len() > 0 {
-        if s.notice.does == NoticeDo.Undo { keycap(mut v, "z", "Z", k) }
-        let _ = key_button(mut v, "go", s.notice.button, 30.0, s, Act.NoticeGo)
-        pane_key_words(mut v, 30.0)
+        let cap = if s.notice.does == NoticeDo.Undo { "Z" } else { "" }
+        let _ = key_button_caps(mut v, "go", s.notice.button, 30.0, 12.0, cap, s, Act.NoticeGo)
     }
     let _ = pane_key(mut v, s, k, "close", "xmark", 10.0, "Dismiss", Act.NoticeClose)
     v.end(move box)

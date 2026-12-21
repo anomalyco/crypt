@@ -4,6 +4,8 @@ namespace crypt
 /// the shell popped, even if a view changed or an event arrived in between.
 priv struct Pump {
     wake_at: u64 = 0
+    ready: bool = false
+    ro_open: bool = true
     resuming: bool = false
     checking: bool = false
     waiting: bool = false
@@ -77,6 +79,7 @@ priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { Native
             if s.automatic { s.next_incoming = 1 }
         }
         .Ready => {
+            p.ready = true
             if p.reconnecting {
                 p.reconnecting = false
                 notice(mut s, "{\"type\":\"ready\"}")
@@ -123,7 +126,7 @@ priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { Native
 }
 
 priv fn pump(mut p: Pump, mut s: Shell, mut w: ui.slab.Window<Act>, tx: std.sync.Sink<Work>,
-             rx: std.sync.Channel<MailEvent>, blocking: bool) -> bool needs { NativeDesktop, NativeKeychain } {
+             ro_tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, blocking: bool) -> bool needs { NativeDesktop, NativeKeychain } {
     if p.fault == "Offline" && !p.waiting && s.net.queue.len() > 0 && !blocking {
         if tx.try_send(Work.Reconnect) is .Ok(_) {
             p.fault = ""
@@ -233,13 +236,30 @@ priv fn pump(mut p: Pump, mut s: Shell, mut w: ui.slab.Window<Act>, tx: std.sync
             }
             p.waiting = true
             if p.fault.len() == 0 {
-                match tx.try_send(command) {
-                    .Ok(_) => ()
-                    .Err(.Closed) => p.fault = "Closed"
-                    .Err(.Full) => {
-                        receive_mail(mut p, mut s, .Answer { result: "{\"err\":\"Busy\"}" })
-                        w.invalidate()
-                        return !blocking
+                let sent_ro = false
+                let use_ro = p.ready && p.ro_open && !blocking && match s.net.flying {
+                    .Some(r) => match r.kind {
+                        .Reader { .. } | .FindHere { .. } | .View { .. } => true
+                        _ => false
+                    }
+                    .None => false
+                }
+                if use_ro && command is .Command { json: ro_json } {
+                    match ro_tx.try_send(Work.Command { json: ro_json.clone() }) {
+                        .Ok(_) => sent_ro = true
+                        .Err(.Closed) => p.ro_open = false
+                        .Err(.Full) => ()
+                    }
+                }
+                if !sent_ro {
+                    match tx.try_send(command) {
+                        .Ok(_) => ()
+                        .Err(.Closed) => p.fault = "Closed"
+                        .Err(.Full) => {
+                            receive_mail(mut p, mut s, .Answer { result: "{\"err\":\"Busy\"}" })
+                            w.invalidate()
+                            return !blocking
+                        }
                     }
                 }
             }
@@ -276,7 +296,10 @@ priv fn route(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell, 
         ev.kind == ui.EV_COMMIT || ev.kind == ui.EV_PREEDIT { s.returning = Returning {} }
     if (ev.kind == ui.EV_FOCUS || ev.kind == ui.EV_BLUR) && s.dir.loaded {
         request(mut s, .Foreground { on: ev.kind == ui.EV_FOCUS })
-        if ev.kind == ui.EV_FOCUS { ui.slab.dispatch(mut w, mut s, Act.Refresh) }
+        if ev.kind == ui.EV_FOCUS {
+            if s.automatic { s.next_incoming = 1 }
+            ui.slab.dispatch(mut w, mut s, Act.Refresh)
+        }
     }
     if ev.kind == ui.EV_RESIZE {
         resize(mut s, ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
@@ -339,7 +362,7 @@ priv fn capture_input(mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.Windo
 }
 
 priv fn capture(l: Launch, mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.WindowShell,
-                tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+                tx: std.sync.Sink<Work>, ro_tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
                 fetch: std.sync.Sink<PhotoJob>, loaded: std.sync.Channel<PhotoReply>) -> u8
     needs { ui.WindowHost, NativeDesktop, NativeKeychain, std.sys.Time, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     w.prefer(.Instant)
@@ -363,11 +386,11 @@ priv fn capture(l: Launch, mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.
             ns += dt * 1_000_000
             w.input(mut s, .Tick { now_ns: ns })
             let _ = clock(mut s, now)
-            if !pump(mut p, mut s, mut w, tx, rx, true) { return 1 }
+            if !pump(mut p, mut s, mut w, tx, ro_tx, rx, true) { return 1 }
             // The pictures the open messages carry are asked for, read and set before the
             // frame is taken.
             while pictures_turn(mut s, mut sh) {
-                if !pump(mut p, mut s, mut w, tx, rx, true) { return 1 }
+                if !pump(mut p, mut s, mut w, tx, ro_tx, rx, true) { return 1 }
             }
             photo_capture(mut s, mut sh, fetch, loaded)
             // A look at one of Files' files: its picture is decoded before the frame is taken.
@@ -558,7 +581,7 @@ priv fn crypt_poll_live(live_box: u64, wait_ms: u64, mut into: [ui.HostEvent], b
 }
 
 pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str>, writable: Vec<str>, mut sh: ui.WindowShell,
-    tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, fetch: std.sync.Sink<PhotoJob>, loaded: std.sync.Channel<PhotoReply>, ntx: std.sync.Sink<NativeJob>, nrx: std.sync.Channel<NativeReply>)
+    tx: std.sync.Sink<Work>, ro_tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, fetch: std.sync.Sink<PhotoJob>, loaded: std.sync.Channel<PhotoReply>, ntx: std.sync.Sink<NativeJob>, nrx: std.sync.Channel<NativeReply>)
     -> u8 needs { ui.WindowHost, NativeDesktop, NativeKeychain, provider.NativeMail, std.sys.Time, std.sys.Zone, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random } {
     let s = start()
     s.setup.google.bundled = kc_bundled_google_id() != "" && kc_bundled_google_secret() != ""
@@ -604,7 +627,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
     s.text_size_offered = sh.has_cap(ui.CAP_UI_SCALE)
     if l.mode is .Capture {
         s.photos.capture = true
-        let code = capture(l, mut s, mut w, mut sh, tx, rx, fetch, loaded)
+        let code = capture(l, mut s, mut w, mut sh, tx, ro_tx, rx, fetch, loaded)
         if remember && code == 0 { let _ = place_keep(mut s, wall_ms(), true, s.draft.open, s.in_body) }
         return code
     }
@@ -722,13 +745,13 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
             else { s.say("Couldn’t save settings.", .Warn, "", .Nothing, 6000); w.invalidate() }
         }
         if awaken_turn(mut s, mut sh, mut handed, closing) { w.invalidate() }
-        let _ = pump(mut p, mut s, mut w, tx, rx, false)
+        let _ = pump(mut p, mut s, mut w, tx, ro_tx, rx, false)
         if !closing && photo_take(mut s, loaded) { w.invalidate() }
         // A message's own pictures: what arrived is decoded and set into its text, and what
         // an unfolded message still names is asked for at once.
         if pictures_turn(mut s, mut sh) {
             w.invalidate()
-            let _ = pump(mut p, mut s, mut w, tx, rx, false)
+            let _ = pump(mut p, mut s, mut w, tx, ro_tx, rx, false)
         }
         if !closing { photo_turn(mut s, fetch) }
         if system_turn(mut s, sh, closing) { w.invalidate() }

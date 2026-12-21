@@ -367,14 +367,120 @@ pub fn keycap(mut v: ui.slab.View<Act>, key: str, text: str, k: Look) {
 }
 
 /// A labelled key the pointer presses (band and sheet buttons): `label` on a key face, `height`
-/// tall, hugging its words. Returns its id.
+/// tall, hugging its words and vertically centred on one line. Returns its id.
 pub fn key_button(mut v: ui.slab.View<Act>, key: str, text: str, height: f32, s: Shell, move msg: Act) -> ui.Id {
     let k = s.look()
     v.button_box(key, text, .Hug, .Fixed(height), font_mid(PT_CONTROL, ui.FACE_MEDIUM), move msg)
     let id = v.last_id()
+    let y = ui.nonneg_f32((height - LH_CONTROL) / 2.0)
     let st = key_style(k, id == s.hover, id == s.press, R_KEY)
-    v.style(ui.slab.Style { pad: ui.slab.Insets.xy(12.0, 0.0), focus_for: id, ..st })
+    v.style(ui.slab.Style { pad: ui.slab.Insets.xy(12.0, y), focus_for: id, ..st })
     id
+}
+
+fn keycap_in_key(ix: u64) -> str {
+    match ix {
+        0 => "c0"
+        1 => "c1"
+        2 => "c2"
+        _ => "c3"
+    }
+}
+
+/// A compact keycap nested inside a button's face, using flat opaque surface tokens.
+fn keycap_in(mut v: ui.slab.View<Act>, key: str, text: str, k: Look, primary: bool) {
+    let fill = if primary {
+        if k.dark { k.key } else { rgb(0x2c2c2c) }
+    } else if k.dark {
+        k.sheet
+    } else {
+        k.well_tray
+    }
+    let edge = if primary {
+        if k.dark { k.key_edge } else { rgb(0x464646) }
+    } else {
+        k.key_edge
+    }
+    let fg = if primary {
+        if k.dark { k.muted } else { rgb(0xd4d4d4) }
+    } else {
+        k.muted
+    }
+    let cap = v.aligned(key, .Hug, .Fixed(18.0), 0.0, .Center)
+    v.style(ui.slab.Style {
+        fill_color: .Some(fill), border_w: 1.0, border_color: .Some(edge), radius: 4.0
+        pad: ui.slab.Insets.xy(5.0, 0.0)
+    })
+    v.text_box("t", cap_title(text), .Hug, .Hug, font(11.0, ui.FACE_MEDIUM))
+    ink(mut v, fg)
+    v.end(move cap)
+}
+
+fn keycaps_inline(mut v: ui.slab.View<Act>, caps: str, k: Look, primary: bool) {
+    let n = caps.len()
+    if n == 0 { return }
+    let row = v.aligned("caps", .Hug, .Fixed(18.0), 3.0, .Center)
+    let lo: u64 = 0
+    let made: u64 = 0
+    for i in 0..n + 1 {
+        if i == n || caps.byte(i) == ' ' {
+            if i > lo && made < 4 {
+                keycap_in(mut v, keycap_in_key(made), caps[lo..i], k, primary)
+                made += 1
+            }
+            lo = i + 1
+        }
+    }
+    v.end(move row)
+}
+
+fn cap_button(mut v: ui.slab.View<Act>, key: str, text: str, height: f32, pad_x: f32, caps: str, primary: bool, s: Shell, move msg: Act) -> ui.Id {
+    let k = s.look()
+    let box = v.stack(key, .Hug, .Fixed(height))
+    v.button_box("hit", "", .Fill, .Fill, ui.slab.Font.body(), move msg)
+    let id = v.last_id()
+    let st = if primary { primary_style(k, id == s.hover, R_KEY) } else { key_style(k, id == s.hover, id == s.press, R_KEY) }
+    v.style(ui.slab.Style { ink_color: .Some(ui.Color.clear()), focus_for: id, ..st })
+    v.describe(0, text)
+    let row = v.aligned("row", .Hug, .Fill, 8.0, .Center)
+    v.decorative()
+    let right = if pad_x > 4.0 { pad_x - 4.0 } else { pad_x }
+    v.pad(insets(pad_x, 0.0, right, 0.0))
+    let weight = if primary { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+    let fg = if primary { k.on_primary } else { k.text }
+    v.text_box("label", text, .Hug, .Fixed(LH_ROW), font(PT_CONTROL, weight))
+    v.style(ui.slab.Style { ink_color: .Some(fg), pad: insets(0.0, 0.0, 0.5, 0.0) })
+    keycaps_inline(mut v, caps, k, primary)
+    v.end(move row)
+    v.end(move box)
+    id
+}
+
+/// A secondary key with optional space-separated shortcut caps nested inside its right edge.
+pub fn key_button_caps(mut v: ui.slab.View<Act>, key: str, text: str, height: f32, pad_x: f32, caps: str, s: Shell, move msg: Act) -> ui.Id {
+    if caps.len() == 0 {
+        let id = key_button(mut v, key, text, height, s, move msg)
+        if pad_x != 12.0 {
+            let y = ui.nonneg_f32((height - LH_CONTROL) / 2.0)
+            v.pad(ui.slab.Insets.xy(pad_x, y))
+        }
+        return id
+    }
+    cap_button(mut v, key, text, height, pad_x, caps, false, s, move msg)
+}
+
+/// A primary solid button with optional space-separated shortcut caps nested inside its right edge.
+pub fn primary_button_caps(mut v: ui.slab.View<Act>, key: str, text: str, height: f32, pad_x: f32, caps: str, s: Shell, move msg: Act) -> ui.Id {
+    if caps.len() == 0 {
+        let k = s.look()
+        v.button_box(key, text, .Hug, .Fixed(height), font_mid(PT_CONTROL, ui.FACE_SEMIBOLD), move msg)
+        let id = v.last_id()
+        let y = ui.nonneg_f32((height - LH_CONTROL) / 2.0)
+        let solid = primary_style(k, id == s.hover, R_KEY)
+        v.style(ui.slab.Style { pad: insets(pad_x, y, pad_x, y), focus_for: id, ..solid })
+        return id
+    }
+    cap_button(mut v, key, text, height, pad_x, caps, true, s, move msg)
 }
 
 /// A narrow list needs the second line for its subject, even when no reader is beside it.

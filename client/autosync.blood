@@ -200,6 +200,31 @@ pub fn autosync_note_command(mut sched: AutoSync, command: str) {
     autosync_reset_backoff(mut sched, account)
 }
 
+/// Bring any healthy, un-backed-off account due for a preemptible background poll once it has
+/// been at least `min_age_ms` since its last sync (used on window focus and reconnect).
+pub fn autosync_nudge_ready(mut sched: AutoSync, logins: Vec<SignIn>, now_ms: u64, min_age_ms: u64) {
+    for login in logins {
+        let idx = pace_index(mut sched, login.account)
+        if sched.paces[idx].failures > 0 { continue }
+        let last = sched.paces[idx].last_sync_ms
+        if last == 0 || last + min_age_ms <= now_ms {
+            if sched.paces[idx].next_sync_ms == 0 || sched.paces[idx].next_sync_ms > now_ms {
+                sched.paces[idx].next_sync_ms = now_ms
+            }
+        }
+    }
+}
+
+/// Whether any other logged-in account is currently due (or nudged) for a sync turn.
+pub fn autosync_other_due(logins: Vec<SignIn>, sched: AutoSync, current: str, now_ms: u64) -> bool {
+    for login in logins {
+        if login.account == current { continue }
+        if pace_find(sched, login.account) is .Some(p) && p.nudged { return true }
+        if sync_due_at(sched, login.account) <= now_ms { return true }
+    }
+    false
+}
+
 /// Construct a `SignIn` from a `StoredSecret` and its registered `post.Remote`.
 /// Returns `.None` if the secret or endpoint is incomplete/invalid.
 pub fn autosync_sign_in_from_secret(stored: StoredSecret, remote: post.Remote) -> Option<SignIn> {

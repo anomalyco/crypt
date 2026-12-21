@@ -468,16 +468,12 @@ pub fn draw_code_strip(s: Shell, k: Look, measure: f32, mut v: ui.slab.View<Act>
     }
     let show_caps = measure >= (if both { 580.0 } else { 420.0 })
     if info.code.len() > 0 {
-        let _ = key_button(mut v, "copy_code", "Copy code ${info.code}", CS_BTN_H, s,
-            Act.Code { act: CodeAct.Copy })
-        rd_centre(CS_BTN_H, mut v)
-        if show_caps { pal_caps(k, "⇧ ⌘ C", mut v) }
+        let _ = key_button_caps(mut v, "copy_code", "Copy code ${info.code}", CS_BTN_H, 12.0,
+            if show_caps { "⇧ ⌘ C" } else { "" }, s, Act.Code { act: CodeAct.Copy })
     }
     if info.link.len() > 0 {
-        let _ = key_button(mut v, "open_link", "Open sign-in link", CS_BTN_H, s,
-            Act.Code { act: CodeAct.OpenLink })
-        rd_centre(CS_BTN_H, mut v)
-        if show_caps { pal_caps(k, "⇧ ⌘ O", mut v) }
+        let _ = key_button_caps(mut v, "open_link", "Open sign-in link", CS_BTN_H, 12.0,
+            if show_caps { "⇧ ⌘ O" } else { "" }, s, Act.Code { act: CodeAct.OpenLink })
     }
     v.end(move bar)
     v.end(move wrap)

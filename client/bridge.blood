@@ -250,7 +250,9 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
     defer active_pull_flush_close(mut db, move active)
     loop {
         if !(active is .None) && rx.len() == 0 && !rx.is_closed() {
-            let step = active_pull_step(mut db, mut active, mut sched, wall_ms(), rx)?
+            let step_now = wall_ms()
+            let other_due = autosync_other_due(logins, sched, active_pull_account(active), step_now)
+            let step = active_pull_step(mut db, mut active, mut sched, step_now, rx, other_due)?
             if step.committed {
                 svc_rev = post.revision(mut db)?
                 if host != 0 && !emit_mail(tx, host, .Notice { frame: "{\"type\":\"refresh_required\"}" }) { break }
@@ -336,6 +338,10 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                             connected_request(mut db, mut logins, json) ?? first.clone()
                         } else { first }
                     }
+                if answer == "{\"ok\":\"Configured\"}" && (json.contains("\"SetForeground\":true") || json.contains("\"NetworkChanged\"")) {
+                    let min_age: u64 = if json.contains("\"NetworkChanged\"") { 0 } else { 15_000 }
+                    autosync_nudge_ready(mut sched, logins, wall_ms(), min_age)
+                }
                 kc_on_command_done(mut db, profile_dir, json, answer)
                 answer
             }
@@ -480,6 +486,41 @@ priv fn read_mail(path: str, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailE
         let .Command { json } = move work else { break }
         let result = local_command(mut db, json)
         if !emit_mail(tx, 0, .Answer { result }) { break }
+    }
+}
+
+/// Serves pure read-only snapshot commands (`Reader`, `ReaderWithBodies`, `FindHere`, `View`) on
+/// a separate read-only WAL connection so opening a conversation never waits behind background
+/// IMAP/Gmail network I/O on `local_loop`. Opens lazily after `local_loop` emits `.Ready`, and
+/// forwards to `fallback` if the read-only handle cannot be opened.
+pub fn serve_read_snapshot(path: str, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>,
+                           fallback: std.sync.Sink<Work>, host: u64)
+    needs { sqlite.SqliteSys, std.sys.Time, MailWake } {
+    let first = try { rx.recv()? } catch { std.sync.ChannelClosed {} => return }
+    let .Command { json: first_json } = move first else { return }
+    let opened: Option<sqlite.Db> = try {
+        let d = sqlite.Db.open_readonly(path)?
+        errdefer { sqlite.Db.close(move d) ?? () }
+        post.require_current(mut d)?
+        post.init_path(mut d)?
+        .Some(move d)
+    } catch { _ => .None }
+    let .Some(db) = move opened else {
+        let _ = fallback.send(Work.Command { json: move first_json })
+        loop {
+            let w = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
+            if fallback.send(move w) is .Err(_) { break }
+        }
+        return
+    }
+    defer { sqlite.Db.close(move db) ?? () }
+    let first_res = local_command(mut db, first_json)
+    if !emit_mail(tx, host, .Answer { result: first_res }) { return }
+    loop {
+        let work = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
+        let .Command { json } = move work else { break }
+        let result = local_command(mut db, json)
+        if !emit_mail(tx, host, .Answer { result }) { break }
     }
 }
 

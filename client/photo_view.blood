@@ -40,7 +40,8 @@ fn photo_controls(s: Shell, k: Look, m: Message, room: f32, mut v: ui.slab.View<
     if !s.photos.local || !pic_reads(m) || !photo_present(m) { return }
     let enabled = photo_enabled(m)
     let sender = photo_sender(m)
-    let row = v.aligned("images", .Fill, .Fixed(36.0), 8.0, .Center)
+    let row = v.aligned("images", .Fill, .Fixed(40.0), 8.0, .Center)
+    v.pad(insets(0.0, 4.0, 0.0, 0.0))
     let _ = key_button(mut v, "once", if enabled { "Hide images" } else { "Show images" }, 28.0, s, photo_once(s, m))
     if photo_retryable(s, m) {
         let _ = key_button(mut v, "retry", "Try again", 28.0, s, photo_try(s, m))

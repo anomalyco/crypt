@@ -252,3 +252,91 @@ test "paper shows external inline cid images with empty alt and ignores table-ce
     photo_boxes(true, mut with_orig)
     assert with_orig.doc.images[0].reserve == picture_decoder()
 }
+
+test "paper resets legacy align on nested tables while preserving CSS text-align" {
+    let legacy = "<!DOCTYPE html><table><tr><td align=\"center\"><table width=\"600\"><tr><td><h2>Title</h2><p>Body</p></td></tr></table></td></tr></table>"
+    let ldoc = paper.render(legacy)
+    assert ldoc.blocks.len() == 2
+    assert ldoc.blocks[0].align == paper.ALIGN_START
+    assert ldoc.blocks[1].align == paper.ALIGN_START
+    // <center> also resets at nested <table>, while <center><p> stays centered.
+    let ctr = "<center><p>Keep</p><table><tr><td>Reset</td></tr></table></center>"
+    let cdoc = paper.render(ctr)
+    assert cdoc.blocks.len() == 2
+    assert cdoc.blocks[0].align == paper.ALIGN_CENTER
+    assert cdoc.blocks[1].align == paper.ALIGN_START
+    // Explicit CSS text-align: center inherits through nested <table> in standards mode.
+    let css = "<!DOCTYPE html><table><tr><td style=\"text-align:center\"><table><tr><td>Stay</td></tr></table></td></tr></table>"
+    let sdoc = paper.render(css)
+    assert sdoc.blocks.len() == 1
+    assert sdoc.blocks[0].align == paper.ALIGN_CENTER
+}
+
+test "paper merges spacer-separated header rows, colored navbars, and cleans data tables" {
+    // Breadcrumb row with display:block 32px logo and empty width spacer tds stays on one block.
+    let hdr = "<table><tr><td><a href=\"https://example.com\"><img width=\"32\" height=\"32\" alt=\"Logo\" src=\"https://example.com/l.png\" style=\"display:block\"></a></td><td width=\"12\"></td><td>org</td><td width=\"8\"></td><td>/</td><td width=\"8\"></td><td>repo</td></tr></table>"
+    let hdoc = paper.render(hdr)
+    assert hdoc.blocks.len() == 1
+    // First non-empty cell's align wins over inherited row align in t1 rows.
+    let row = "<table style=\"text-align:center\"><tr><td align=\"left\">Left</td><td width=\"8\"></td><td align=\"right\">Right</td></tr></table>"
+    let rdoc = paper.render(row)
+    assert rdoc.blocks.len() == 1
+    assert rdoc.blocks[0].align == paper.ALIGN_START
+    // 3+ short cells sharing the same background fill merge into one horizontal navbar block.
+    let nav = "<table><tr><td bgcolor=\"#004c97\">New</td><td bgcolor=\"#004c97\">Photo</td><td bgcolor=\"#004c97\">Video</td><td bgcolor=\"#004c97\">Deals</td></tr></table>"
+    let ndoc = paper.render(nav)
+    assert ndoc.blocks.len() == 1
+    assert paper.has_color(ndoc.blocks[0].fill)
+    // Data table with nested 1-row progress bar table stays a table and drops 100%-empty gutter columns.
+    let tbl = "<table><thead><tr><th width=\"16\"></th><th>Day</th><th>CPU</th><th width=\"16\"></th></tr></thead><tbody><tr><td></td><td>Mon</td><td><table><tr><td width=\"20%\" bgcolor=\"#144eb6\"></td><td width=\"80%\"></td><td>20%</td></tr></table></td><td></td></tr><tr><td></td><td>Tue</td><td><table><tr><td width=\"30%\" bgcolor=\"#144eb6\"></td><td width=\"70%\"></td><td>30%</td></tr></table></td><td></td></tr></tbody></table>"
+    let tdoc = paper.render(tbl)
+    assert tdoc.tables.len() == 1
+    assert tdoc.tables[0].cols == 2
+    assert tdoc.tables[0].rows == 3
+    // Tiny font sizes are floored at 11 pt, and tall empty spacer rows raise to GAP_SECTION.
+    let tiny = "<p style=\"font-size:8px\">Fine print</p>"
+    let pdoc = paper.render(tiny)
+    assert pdoc.runs.len() == 1 && pdoc.runs[0].size == 11
+    let sp = "<table><tr><td>One</td></tr><tr><td height=\"32\"></td></tr><tr><td>Two</td></tr></table>"
+    let spdoc = paper.render(sp)
+    assert spdoc.blocks.len() == 2 && spdoc.blocks[1].gap == paper.GAP_SECTION
+}
+
+test "wire_pop prioritizes interactive reader past background refreshes without bypassing writes" {
+    let s = Shell {}
+    let k = Key { account: "a", id: "t1" }
+    s.net.queue.push(Req { kind: .Directory })
+    s.net.queue.push(Req { kind: .View { more: false, keep: true } })
+    s.net.queue.push(Req { kind: .Reader { key: k.clone() } })
+    let first = wire_pop(mut s) ?? ""
+    assert first.contains("ReaderWithBodies")
+    // A pending Mail mutation ahead of Reader must not be bypassed.
+    let s2 = Shell {}
+    s2.net.queue.push(Req { kind: .Directory })
+    s2.net.queue.push(Req { kind: .Mail { key: k.clone(), verb: .Archive, ticket: 1 } })
+    s2.net.queue.push(Req { kind: .Reader { key: k.clone() } })
+    let next = wire_pop(mut s2) ?? ""
+    assert next == "\"Directory\""
+}
+
+test "autosync_nudge_ready and autosync_other_due respect age, failures, and active account" {
+    let sched = AutoSync { enabled: true, interval_ms: 60_000, started_ms: 1_000 }
+    let base = SignIn {
+        kind: "gmail", account: "a", address: "a@example.invalid", username: "", secret: "",
+        smtp_oauth: false, smtp_secret: "", smtp_username: "", oauth: true,
+        host: "gmail.googleapis.com", port: 443, smtp_host: "", smtp_port: 0,
+        send: true, write: true, folder: "INBOX",
+    }
+    let a = base.clone()
+    let b = SignIn { account: "b", ..base }
+    let logins: Vec<SignIn> = [a.clone(), b.clone()]
+    sched.paces.push(AccountPace { account: "a", last_sync_ms: 100_000, next_sync_ms: 160_000, failures: 0 })
+    sched.paces.push(AccountPace { account: "b", last_sync_ms: 100_000, next_sync_ms: 160_000, failures: 1 })
+    assert !autosync_other_due(logins, sched, "b", 120_000)
+    autosync_nudge_ready(mut sched, logins, 120_000, 15_000)
+    // Healthy account "a" (>= 15s old) is nudged; backed-off account "b" stays deferred.
+    assert sched.paces[0].next_sync_ms == 120_000
+    assert sched.paces[1].next_sync_ms == 160_000
+    assert autosync_other_due(logins, sched, "b", 120_000)
+    assert !autosync_other_due(logins, sched, "a", 120_000)
+}

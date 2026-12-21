@@ -301,9 +301,17 @@ pub fn active_pull_begin(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: 
     }
 }
 
+pub fn active_pull_account(active: ActivePull) -> str {
+    match active {
+        .None => ""
+        .Imap { account, .. } => account.clone()
+        .Gmail { account, .. } => account.clone()
+    }
+}
+
 /// Execute at most one message-body network fetch (or up to 32 pure-metadata items) on `active`.
 pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: AutoSync,
-                        now_ms: u64, rx: std.sync.Channel<Work>) -> PullStep
+                        now_ms: u64, rx: std.sync.Channel<Work>, other_due: bool) -> PullStep
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
     fails { sqlite.SqliteError } {
     if rx.is_closed() {
@@ -394,6 +402,33 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                 return PullStep { committed, done: true }
             }
             let finished = !paused && idx >= changes.len() && ridx >= revisit.len()
+            if paused && !other_due {
+                let flush_ok = try {
+                    if batch.items.len() > 0 {
+                        pull_items(mut db, batch, mut result)?
+                        batch.reset = false
+                        batch.items.clear()
+                        size = 0
+                        committed = true
+                    }
+                    true
+                } catch {
+                    sqlite.SqliteError { kind: k, extended, offset, message } => {
+                        provider.ImapLink.close(move link)
+                        fail sqlite.SqliteError { kind: k, extended, offset, message: message.clone() }
+                    }
+                    _ => false
+                }
+                if !flush_ok {
+                    provider.ImapLink.close(move link)
+                    let _ = try { post.sync_outcome(mut db, account.clone(), "Other", now_ms)?; () } catch { _ => () }
+                    pull_record_err(mut sched, account, now_ms)
+                    return PullStep { committed, done: true }
+                }
+                fetched = 0
+                active_pull_replace(mut active, ActivePull.Imap { account, login, link, place, reset, batch, size, changes, idx, revisit, ridx, end, result, fetched })
+                return PullStep { committed, done: false }
+            }
             if finished || paused {
                 let save_ok = try {
                     if finished {

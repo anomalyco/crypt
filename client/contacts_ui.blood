@@ -348,15 +348,11 @@ pub fn draw_contact_card(s: Shell, mut v: ui.slab.View<Act>) {
     }
 
     v.spacer("over_keys", .Fill, .Fixed(18.0))
-    let y = ui.nonneg_f32((LNK_KEY_H - LH_CONTROL) / 2.0)
-    let keys = v.aligned("keys", .Fill, .Fixed(LNK_KEY_H), 6.0, .Center)
+    let keys = v.aligned("keys", .Fill, .Fixed(LNK_KEY_H), 8.0, .Center)
     let label = if s.contact_card.busy { "Saving…" } else { "Save contact" }
-    let _ = setup_solid(mut v, "save", label, .Hug, LNK_KEY_H, s, k, Act.Contact { act: .Submit })
-    keycap(mut v, "return", "↩", k)
+    let _ = primary_button_caps(mut v, "save", label, LNK_KEY_H, 14.0, "↩", s, Act.Contact { act: .Submit })
     v.spacer("gap", .Fill, .Fixed(1.0))
-    let _ = key_button(mut v, "cancel", "Cancel", LNK_KEY_H, s, Act.Contact { act: .Close })
-    v.pad(insets(12.0, y, 12.0, y))
-    keycap(mut v, "esc_k", "Esc", k)
+    let _ = key_button_caps(mut v, "cancel", "Cancel", LNK_KEY_H, 12.0, "Esc", s, Act.Contact { act: .Close })
     v.end(move keys)
 
     v.end(move all)
