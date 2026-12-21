@@ -671,7 +671,8 @@ pub fn css_finish(mut n: Node, h: css_Hints, inherited: u32) -> u32 {
     if hidden_image || clipped || h.display || h.invisible || h.faded || h.indent || (h.positioned && (h.left || h.top)) {
         n.flags |= BOX_HIDDEN
     }
-    if h.bar_width && h.bar_style && !h.other_border && n.is_block() && !(n.tag is .Quote) { n.flags |= BOX_QUOTE }
+    // Table cells use a single left border as a column divider (e.g. signatures), not a quote bar.
+    if h.bar_width && h.bar_style && !h.other_border && n.is_block() && !(n.tag is .Quote | .Cell | .HeadCell) { n.flags |= BOX_QUOTE }
     ground
 }
 

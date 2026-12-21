@@ -59,7 +59,7 @@ pub struct Picture {
     /// While it waits: its bytes as the message carries them, what their header says, and the
     /// box in CSS pixels its text gives it (0 for a side it leaves open).
     bytes: Vec<u8> = []
-    face: PicFace = PicFace { kind: PicKind.Png, w: 0, h: 0 }
+    face: letter.PicFace = letter.PicFace { kind: letter.PicKind.Png, w: 0, h: 0 }
     box_w: u16 = 0
     box_h: u16 = 0
     /// Once shown: its texture and the texels it holds, its own size in pixels the right way
@@ -155,7 +155,7 @@ fn pic_stamp(r: Reader) -> u64 {
     h
 }
 
-fn pic_code(kind: PicKind) -> u64 {
+fn pic_code(kind: letter.PicKind) -> u64 {
     match kind {
         .Png => 1
         .Jpeg => 2
@@ -166,7 +166,7 @@ fn pic_code(kind: PicKind) -> u64 {
 
 /// The pixels a picture is decoded to: what it is set at where the reader is widest, at
 /// `PIC_SCALE` pixels a point, never more than it holds and within one texture's bounds.
-fn pic_target(face: PicFace, box_w: u16, box_h: u16) -> (u64, u64) {
+fn pic_target(face: letter.PicFace, box_w: u16, box_h: u16) -> (u64, u64) {
     let probe = paper.Image {
         src: "", alt: "", kind: paper.ImageKind.Part, w: box_w, h: box_h, tex: 1, px_w: face.w, px_h: face.h
     }
@@ -292,7 +292,7 @@ pub fn pictures_deliver(mut s: Shell, message: str, result: str) -> bool {
         let item = Picture { message: message.clone(), cid: want.cid.clone(), box_w: want.w, box_h: want.h }
         for part in mut parts {
             if part.cid != want.cid { continue }
-            if pic_probe(part.data) is .Some(face) {
+            if letter.pic_probe(part.data) is .Some(face) {
                 item.state = PicState.Waiting
                 item.face = face
                 std.mem.swap(mut item.bytes, mut part.data)

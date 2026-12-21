@@ -367,6 +367,8 @@ fn cmp_status(s: Shell) -> str {
     if s.draft.status == "Changed elsewhere" || s.draft.status == "Sent elsewhere" || s.draft.status == "Deleted elsewhere" { return s.draft.status.clone() }
     if s.draft.follow_ms > 0 { return rk_status_follow(s) }
     if s.draft.receipt { return "Read receipt requested" }
+    if signature_attached(s) { return "Signature image on send" }
+    if s.draft.signature != "" && signature_image(s.prefs, s.draft.from) != "" { return "Signature image omitted" }
     s.draft.status.clone()
 }
 

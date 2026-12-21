@@ -3,7 +3,7 @@
 /// chunk carries its check and the last is the end chunk, a JPEG's scans run to its end
 /// marker, a GIF's first image runs to its last block, and WebP dimensions agree. No byte
 /// is read before its place is checked, and every walk is bounded.
-namespace crypt
+namespace letter
 
 /// What a picture's own bytes say it is. Only these formats are ever decoded.
 @derive(Copy, Eq)

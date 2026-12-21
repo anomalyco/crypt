@@ -334,7 +334,13 @@ priv fn capture(l: Launch, mut s: Shell, mut w: ui.slab.Window<Act>, mut sh: ui.
     let ns = std.sys.Clock.now()
     w.rebase_clock(ns)
     for i in 0..(l.inputs.len() + 1) {
-        if i != 0 && !capture_input(mut s, mut w, mut sh, l.inputs[i - 1], ns) { return 4 }
+        if i != 0 {
+            if s.signature.choose && l.inputs[i - 1] is .File { path } {
+                s.signature.choose = false
+                signature_preview(mut s, mut sh, path)
+            } else if !capture_input(mut s, mut w, mut sh, l.inputs[i - 1], ns) { return 4 }
+        }
+        if s.signature.refresh { signature_preview(mut s, mut sh, "") }
         // Settle the search debounce, focus transfers and any follow-up reads.
         for dt in [0u64, 450, 32] {
             now += dt
@@ -639,6 +645,10 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
         }
         if !closing && l.mode is .Window { esc_prepare(mut s, mut esc_dir) }
         file_panel(mut s)
+        if s.signature.choose || s.signature.refresh {
+            signature_image_panel(mut s, mut sh)
+            w.invalidate()
+        }
         if s.signature.changed {
             s.signature.changed = false
             if save_settings(s, settings, initial) { initial = prefs_json(s) }

@@ -19,13 +19,13 @@ pub struct PhotoJob {
 pub struct PhotoReply {
     job: PhotoJob
     size: u64
-    face: Option<PicFace>
+    face: Option<letter.PicFace>
     bytes: Vec<u8>
 }
 
-fn photo_face(body: [u8], room: u64) -> Option<PicFace> {
+fn photo_face(body: [u8], room: u64) -> Option<letter.PicFace> {
     if body.len() == 0 || body.len() > room || body.len() > 5_242_880 { return .None }
-    let info = pic_probe(body)?
+    let info = letter.pic_probe(body)?
     if info.w <= 3 && info.h <= 3 { return .None }
     .Some(info)
 }

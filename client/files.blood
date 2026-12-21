@@ -204,6 +204,48 @@ fn desktop_attachments(kind: u64) -> Option<Vec<str>> needs { NativeDesktop } {
     .Some(move paths)
 }
 
+/// What the system's file panel answered.
+enum DesktopFileChoice {
+    Cancelled
+    Failed
+    Several
+    File { path: str }
+}
+
+/// One file, chosen by the person in the system's own panel. On the Mac and on Windows that
+/// is the panel a draft's files are chosen in, the one there that lists every file; it can
+/// take several, and more than one is refused whole. On Linux it is the single-file panel.
+fn desktop_one_file() -> DesktopFileChoice needs { NativeDesktop } {
+    if std.os.macos() {
+        let path = panel_path(1, "")
+        if path == "" { return .Cancelled }
+        // The rest of a multiple selection is taken off the panel's list and never used.
+        let more: u64 = 0
+        while more < 100 && panel_path(4, "") != "" { more += 1 }
+        if more > 0 { return .Several }
+        return .File { path }
+    }
+    if std.os.linux() {
+        let cap: u64 = 4096
+        let storage = std.buf.filled<u8>(cap, 0)
+        let count = {
+            let target = std.buf.slice_mut<u8>(mut storage, 0, cap)
+            NativeDesktop.panel(0, "", mut target)
+        }
+        if count == 0 { return .Cancelled }
+        // GTK is not installed, or the path is longer than a path can be.
+        if count > cap { return .Failed }
+        let bytes = storage.view_of()
+        let path = std.text.from_utf8_slice(bytes[0..count]) ?? ""
+        if path == "" { return .Failed }
+        return .File { path }
+    }
+    let .Some(group) = desktop_attachments(1) else { return .Several }
+    if group.len() == 0 { return .Cancelled }
+    if group.len() > 1 { return .Several }
+    .File { path: group[0].clone() }
+}
+
 /// Picker kind 3 drains a drop; 4 continues a multiple selection or paste;
 /// 5 looks for actual file URLs on the pasteboard, never plain text paths.
 fn native_files(mut s: Shell, kind: u64) -> bool needs { NativeDesktop } {

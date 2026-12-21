@@ -263,6 +263,9 @@ pub struct SyncReport {
 /// answers; `thread` the conversation it belongs to ("" for a new one), for a provider that
 /// threads by id; `files` its attachments' bytes in order.
 pub struct Parcel {
+    signature_image: str = ""
+    signature_footer: str = ""
+    authored_len: u64 = 0
     id: i64
     attempt: i64
     account: str

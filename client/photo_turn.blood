@@ -31,11 +31,19 @@ fn photo_find(p: Pictures, message: str, src: str) -> Option<u64> {
 /// is sent. Hiding a loaded image takes its texture out of the document too.
 fn photo_boxes(local: bool, mut msg: Message) {
     let allowed = local && photo_enabled(msg)
+    let can_part = picture_decoder() && pic_askable(msg)
     let end = photo_end(msg)
     let changed = false
     for img in mut msg.doc.images {
         if !img.shown || img.tracker { continue }
-        if img.kind is .Part { img.reserve = true; continue }
+        if img.kind is .Part {
+            let keep = !img.bare && can_part
+            if keep != img.reserve {
+                img.reserve = keep
+                changed = true
+            }
+            continue
+        }
         if !(img.kind is .Remote) { continue }
         let keep = allowed && img.end <= end && msg.sources.urls.contains(img.src)
         if keep != img.reserve {

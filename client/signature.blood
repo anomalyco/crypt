@@ -1,10 +1,11 @@
 namespace crypt
 
-/// One plain-text footer per From in this profile. An explicitly empty
-/// signature suppresses the provider suggestion on later visits too.
+/// A plain-text footer and optional image per From in this profile. An
+/// explicitly empty signature suppresses the provider suggestion too.
 pub struct Signature {
     address: str
     text: str
+    image: str = ""
 }
 
 pub struct SignaturePanel {
@@ -12,6 +13,13 @@ pub struct SignaturePanel {
     editor: scribe.Editor = scribe.new("")
     warning: str = ""
     changed: bool = false
+    image: str = ""
+    choose: bool = false
+    preview: ui.ImageId = ui.ImageId.none()
+    width: f32 = 0.0
+    height: f32 = 0.0
+    plate: bool = false
+    refresh: bool = false
 }
 
 const SIGNATURE_MAX: u64 = 8192
@@ -30,7 +38,9 @@ fn signature_json(p: Prefs) -> str {
     for i in 0..p.signatures.len() {
         let row = p.signatures[i]
         if i > 0 { out.push(",") }
-        out.push("{\"address\":${std.json.encode(row.address)},\"text\":${std.json.encode(row.text)}}")
+        out.push("{\"address\":${std.json.encode(row.address)},\"text\":${std.json.encode(row.text)}")
+        if row.image != "" { out.push(",\"image\":${std.json.encode(row.image)}") }
+        out.push("}")
     }
     out.push("]")
     out
@@ -38,12 +48,18 @@ fn signature_json(p: Prefs) -> str {
 
 fn signature_load(mut p: Prefs, list: std.json.Value) {
     p.signatures.clear()
+    let total: u64 = 0
     for i in 0..std.num.min<u64>(length(list), SIGNATURE_ROWS) {
         let row = wire_at(list, i)
         let address = word(row, "address")
         let .Str { value } = field(row, "text") else { continue }
         if !letter.mailbox_valid(address) || value.len() > SIGNATURE_MAX || signature_for(p, address) is .Some(_) { continue }
-        p.signatures.push(Signature { address, text: value.clone() })
+        let image = word(row, "image")
+        if value.trim() == "" || total + image.len() > SIG_IMAGE_TOTAL || post.signature_picture(image) is .None {
+            image = ""
+        }
+        total += image.len()
+        p.signatures.push(Signature { address, text: value.clone(), image })
     }
 }
 
@@ -55,6 +71,8 @@ fn signature_open(mut s: Shell, address: str) {
             let text = signature_for(s.prefs, address) ?? sender.suggestion.clone()
             s.signature.editor = scribe.new(text)
             s.signature.address = address.clone()
+            s.signature.image = signature_image(s.prefs, address)
+            s.signature.refresh = true
             s.signature.warning = ""
             red_blur(mut s)
             return
@@ -68,21 +86,29 @@ fn signature_done(mut s: Shell, keep: bool) {
         let _ = scribe.unmark(mut s.signature.editor)
         let text = scribe.text(s.signature.editor)
         if text.len() > SIGNATURE_MAX { s.signature.warning = "Shorten this signature."; return }
+        if s.signature.image != "" && text.trim() == "" {
+            s.signature.warning = "Add text for plain-text readers."
+            return
+        }
         let found = false
         for row in mut s.prefs.signatures {
             if row.address.eq_ignore_ascii_case(s.signature.address) {
                 row.text = text.clone()
+                row.image = s.signature.image.clone()
                 found = true
                 break
             }
         }
         if !found {
             if s.prefs.signatures.len() >= SIGNATURE_ROWS { s.signature.warning = "Signature list full."; return }
-            s.prefs.signatures.push(Signature { address: s.signature.address.clone(), text })
+            s.prefs.signatures.push(Signature { address: s.signature.address.clone(), text, image: s.signature.image.clone() })
         }
         s.signature.changed = true
     }
     s.signature.address = ""
+    s.signature.image = ""
+    s.signature.choose = false
+    s.signature.refresh = true
     red_blur(mut s)
 }
 
@@ -126,8 +152,8 @@ fn signature_match(mut s: Shell) {
 
 fn signature_field(s: Shell) -> ui.Rect {
     let w = ui.nonneg_f32(std.num.min<f32>(s.vw - 48.0, PRF_W) - 40.0)
-    let h = ui.nonneg_f32(std.num.min<f32>(s.vh - 48.0, 312.0) - 132.0)
-    ui.Rect { x: (s.vw - w) / 2.0, y: (s.vh - h) / 2.0 + 4.0, w, h }
+    let h = ui.nonneg_f32(std.num.min<f32>(s.vh - 48.0, 380.0) - 200.0)
+    ui.Rect { x: (s.vw - w) / 2.0, y: (s.vh - h) / 2.0 - 30.0, w, h }
 }
 
 fn signature_prepare(mut s: Shell, mut sh: ui.WindowShell) needs { ui.WindowHost } {
@@ -148,7 +174,7 @@ fn signature_draw(s: Shell, mut v: ui.slab.View<Act>) {
     let layer = sheet_layer(mut v, "signature", k)
     let pos = v.col("center", .Fill, .Fill, 0.0)
     v.pad(insets(box.x - 20.0, box.y - 70.0, box.x - 20.0, 0.0))
-    let sheet = v.col("sheet", .Fill, .Fixed(box.h + 132.0), 0.0)
+    let sheet = v.col("sheet", .Fill, .Fixed(box.h + 200.0), 0.0)
     v.style(sheet_style(k))
     v.pad(ui.slab.Insets.all(20.0))
     v.describe_dialog()
@@ -157,6 +183,7 @@ fn signature_draw(s: Shell, mut v: ui.slab.View<Act>) {
     line(mut v, "address", s.signature.address, .Fill, 18.0, font(PT_META, ui.FACE_REGULAR), k.muted)
     v.spacer("gap", .Fill, .Fixed(8.0))
     scribe.draw(mut v, s.signature.editor, box.w, k.dark, true)
+    signature_image_row(s, mut v)
     v.spacer("bottom", .Fill, .Fixed(12.0))
     let actions = v.aligned("actions", .Fill, .Fixed(30.0), 8.0, .Center)
     line(mut v, "warning", s.signature.warning, .Fill, LH_CONTROL, font(PT_META, ui.FACE_REGULAR), k.bad)

@@ -378,6 +378,7 @@ fn cd_disarm(mut s: Shell, op: i64) {
     if s.net.held_send == op {
         s.net.held_send = 0
         s.net.held_draft = ""
+        s.net.held_signature = ""
         if s.notice.does == NoticeDo.UndoSend { s.notice.on = false }
     }
 }

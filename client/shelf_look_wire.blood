@@ -144,7 +144,7 @@ fn slw_read(answer: str, want: SlWant, limit: u64) -> SlPayload fails { std.json
     if slw_want(name, mime) != want { return SlPayload { why: SlWhy.Kind } }
     if detected != "" && slw_want(name, detected) != want { return SlPayload { why: SlWhy.Kind } }
     if want == SlWant.Text { return slw_text(out.view_of()) }
-    let .Some(face) = pic_probe(out.view_of()) else { return SlPayload { why: SlWhy.NotPicture } }
+    let .Some(face) = letter.pic_probe(out.view_of()) else { return SlPayload { why: SlWhy.NotPicture } }
     let bytes: Vec<u8> = Vec.with_capacity<u8>(got)
     for i in 0..got { bytes.push(out.get(i)) }
     SlPayload { holds: SlWant.Picture, face, bytes }

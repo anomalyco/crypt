@@ -43,7 +43,9 @@ priv const dl_DUE: str = "((state = 'held' AND (due_ms <= ?2 OR (waiting = '' AN
 /// of this draft with the same digest, and the draft must have exactly that many files.
 priv fn dl_envelope(mut db: sqlite.Db, id: i64, now_ms: u64) -> Parcel needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     let st = db.prepare("SELECT o.account, o.mid, o.date_ms, o.attempt, coalesce(o.name, a.owner), o.sender, coalesce(o.conversation, ''),
-            d.recipients, d.cc, d.bcc, d.subject, d.body, d.quote, d.refs, d.receipt
+            d.recipients, d.cc, d.bcc, d.subject, d.body, d.quote, d.refs, d.receipt,
+            CASE WHEN json_valid(o.frozen) THEN coalesce(json_extract(o.frozen, '$.signature_image.data'), '') ELSE '' END,
+            CASE WHEN json_valid(o.frozen) THEN coalesce(json_extract(o.frozen, '$.signature_image.footer'), '') ELSE '' END
         FROM outbox o JOIN accounts a ON a.id = o.account JOIN drafts d ON d.id = o.draft AND d.account = o.account
         WHERE o.id = ?1 AND d.state = 'sending' AND o.attempt >= 0 AND (o.attempt = 0 OR o.date_ms IS NOT NULL)
         AND CASE WHEN json_valid(o.frozen) THEN
@@ -61,6 +63,7 @@ priv fn dl_envelope(mut db: sqlite.Db, id: i64, now_ms: u64) -> Parcel needs { s
     if people.len() != 1 || !people[0].address.contains("@") { fail Fault { kind: .Storage } }
     let date_ms: u64 = if st.is_null(2)? { now_ms / 1000 * 1000 } else { st.u64(2)? }
     let body: str = st.text(11)?
+    let authored = body.len()
     let quoted: str = st.text(12)?
     if quoted.len() > 0 {
         if body.len() > 0 { body.push("\n\n") }
@@ -85,6 +88,9 @@ priv fn dl_envelope(mut db: sqlite.Db, id: i64, now_ms: u64) -> Parcel needs { s
         references: refs,
         thread: st.text(6)?,
         receipt: st.int(14)? != 0,
+        signature_image: st.text(15)?,
+        signature_footer: st.text(16)?,
+        authored_len: authored,
     }
 }
 
@@ -216,6 +222,10 @@ priv fn dl_accept(mut db: sqlite.Db, id: i64, remote: str, thread: str, source: 
         } else if p.thread.len() > 0 && thread_exists(mut db, p.account, p.thread)? {
             conversation = p.thread.clone()
         }
+        let html = ""
+        if p.signature_image != "" && source.len() > 0 {
+            if letter.decode(source) is .Some(sent) { html = sent.html.clone() }
+        }
         let mail: in_Mail = in_Mail {
             account: p.account.clone(),
             id: entry.clone(),
@@ -227,7 +237,7 @@ priv fn dl_accept(mut db: sqlite.Db, id: i64, remote: str, thread: str, source: 
             subject: p.subject.clone(),
             date: p.date_ms.to_i64(),
             text: p.text.clone(),
-            html: "",
+            html,
             unread: false,
             starred: false,
             mailbox: "sent",

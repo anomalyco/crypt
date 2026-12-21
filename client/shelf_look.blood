@@ -75,7 +75,7 @@ pub struct SlPayload {
     lines: Vec<str> = []
     cut: bool = false
     /// A picture: what its own header says, and its bytes as they came.
-    face: PicFace = PicFace { kind: PicKind.Png, w: 0, h: 0 }
+    face: letter.PicFace = letter.PicFace { kind: letter.PicKind.Png, w: 0, h: 0 }
     bytes: Vec<u8> = []
 }
 
@@ -122,7 +122,7 @@ pub struct ShelfLook {
     lines: Vec<str> = []
     cut: bool = false
     /// A picture while it waits to be decoded: what its header says, and its bytes.
-    face: PicFace = PicFace { kind: PicKind.Png, w: 0, h: 0 }
+    face: letter.PicFace = letter.PicFace { kind: letter.PicKind.Png, w: 0, h: 0 }
     bytes: Vec<u8> = []
     /// Once shown: its texture, its own size in pixels the right way up, and whether its ink
     /// is dark on a clear ground.
@@ -365,7 +365,7 @@ pub fn shelf_look_failed(mut s: Shell, ask: u64, words: str, away: bool) -> bool
 
 /// The pixels a picture is decoded to for a look: its own, or the most one texture of
 /// `SL_TEX_SIDE` a side holds of it. The tray sets it smaller when it has less room.
-fn sl_target(face: PicFace) -> (u64, u64) {
+fn sl_target(face: letter.PicFace) -> (u64, u64) {
     let own_w = face.w.to_u64()
     let own_h = face.h.to_u64()
     let longest = std.num.max<u64>(own_w, own_h)

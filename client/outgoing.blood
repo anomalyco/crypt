@@ -578,6 +578,7 @@ fn og_held(mut s: Shell, it: OutItem) {
 fn og_offer_undo(mut s: Shell, id: i64, draft: str, for_ms: u64) {
     s.net.held_send = id
     s.net.held_draft = draft.clone()
+    s.net.held_signature = ""
     s.net.held_ticket = s.next_ticket
     s.next_ticket += 1
     s.out.undo_id = id
@@ -635,9 +636,12 @@ fn og_told(mut s: Shell, it: OutItem, moved: bool) {
 /// stays in Drafts and the notice says so.
 fn og_taken(mut s: Shell, op: i64, edit: bool, data: std.json.Value) -> bool {
     s.out.forget(op)
+    let held_sig = ""
     if s.net.held_send == op {
+        held_sig = s.net.held_signature.clone()
         s.net.held_send = 0
         s.net.held_draft = ""
+        s.net.held_signature = ""
         if s.notice.does == NoticeDo.UndoSend { s.notice.on = false }
     }
     let draft = word(data, "id")
@@ -653,6 +657,7 @@ fn og_taken(mut s: Shell, op: i64, edit: bool, data: std.json.Value) -> bool {
         s.draft = Draft { open: true, touched: true }
         let ok = wire_adopt(mut s, data)
         if ok && s.draft.open {
+            signature_restore(mut s, held_sig)
             s.focus_next = if s.draft.mode == Mode.New || s.draft.mode == Mode.Forward { fid_to() } else { fid_body() }
         }
         return ok
@@ -689,12 +694,14 @@ pub fn og_answer(mut s: Shell, ask: OutAsk, tag: str, data: std.json.Value) -> b
             if tag != "Submission" { return false }
             let .Some(it) = out_item(data) else { return false }
             if it.draft != s.draft.id { return false }
+            let held_sig = if signature_attached(s) { s.draft.signature.clone() } else { "" }
             s.draft.sending = false
             red_put_away(mut s, false)
             // It is the outbox's now, not a draft to reopen.
             s.draft.last_id = ""
             s.out.stale_id = ""
             og_told(mut s, it, false)
+            if s.net.held_send == it.id { s.net.held_signature = held_sig }
             s.out.put(move it, now)
         }
         .Move { op, .. } => {
@@ -876,6 +883,7 @@ pub fn og_changed(mut s: Shell, change: std.json.Value) {
         if id == s.net.held_send {
             s.net.held_send = 0
             s.net.held_draft = ""
+            s.net.held_signature = ""
         }
         s.say("Crypt isn't sure a message was sent.", .Warn, "Outbox", .Outbox, 8000)
     } else if id != s.net.held_send && state == OutState.Rejected {
@@ -906,7 +914,7 @@ fn og_phase_code(p: OutPhase) -> u64 {
 pub fn og_tick(mut s: Shell, now_ms: u64) -> bool {
     // An Undo a notice offered ends: Z no longer reaches that message.
     if s.out.undo_id != 0 && now_ms >= s.out.undo_until_ms {
-        if s.net.held_send == s.out.undo_id { s.net.held_send = 0; s.net.held_draft = "" }
+        if s.net.held_send == s.out.undo_id { s.net.held_send = 0; s.net.held_draft = ""; s.net.held_signature = "" }
         s.out.undo_id = 0
     }
     if !s.palette.open || !og_owns(s.palette.mode) { return false }
