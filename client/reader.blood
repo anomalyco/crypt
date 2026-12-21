@@ -15,12 +15,12 @@ const RD_SIDE: f32 = 28.0
 const RD_BLEED: f32 = 10.0
 /// A folded message's line, an open message's first line, and where their words start in it.
 const RD_FOLD_H: f32 = 36.0
-const RD_TOP_H: f32 = 30.0
+const RD_TOP_H: f32 = 32.0
 const RD_WORDS_Y: f32 = 9.5
 const RD_WHO_W: f32 = 160.0
 const RD_WHEN_W: f32 = 150.0
 /// Over what stands under a message's text: the key that shows more of it, its quiet lines.
-const RD_UNDER: f32 = 12.0
+const RD_UNDER: f32 = 16.0
 /// The key between a reply and the history quoted under it: its box, the space over it and
 /// under it, and each of its three dots (as far apart as they are wide).
 const RD_QUOTE_W: f32 = 32.0
@@ -239,7 +239,7 @@ fn rd_bars(k: Look, width: f32, mut v: ui.slab.View<Act>) {
 
 fn rd_bar(k: Look, key: str, width: f32, mut v: ui.slab.View<Act>) {
     v.spacer(key, .Fixed(width), .Fixed(8.0))
-    v.style(ui.slab.Style { fill_color: .Some(k.hair), radius: 4.0 })
+    v.style(ui.slab.Style { fill_color: .Some(if k.dark { k.lift } else { k.hair }), radius: 4.0 })
 }
 
 /// One message. Folded ones stand close as a list; 18 pt parts an open one from its neighbours.
@@ -248,7 +248,7 @@ fn rd_message(s: Shell, k: Look, msg: Message, index: u64, slot: u64, after_open
     mut v: ui.slab.View<Act>) {
     let box = v.col_ix(index, .Fill, .Hug, 0.0)
     if index > 0 {
-        let air: f32 = if msg.open || after_open { 18.0 } else { 2.0 }
+        let air: f32 = if msg.open || after_open { 24.0 } else { 2.0 }
         v.pad(insets(0.0, air, 0.0, 0.0))
     }
     if msg.open { rd_open(s, k, msg, index, slot, measure, mut v) } else { rd_folded(s, k, msg, index, measure, mut v) }
@@ -327,16 +327,23 @@ fn rd_open(s: Shell, k: Look, msg: Message, index: u64, slot: u64, measure: f32,
     v.pad(insets(RD_BLEED, 0.0, RD_BLEED, 0.0))
     if stacked { line(mut v, "address", address, .Fill, LH_ROW, quiet, k.muted) }
     if list_target(s, msg) is .Some(item) {
-        let row = v.aligned("list", .Fill, .Fixed(RD_KEY_H), 8.0, .Center)
+        v.spacer("list_air", .Fill, .Fixed(6.0))
+        let row = v.aligned("list", .Fill, .Fixed(28.0), 8.0, .Center)
         if msg.to.len() > 0 { line(mut v, "to", "to ${msg.to}", .Fill, LH_ROW, quiet, k.muted) }
         else { v.spacer("gap", .Fill, .Fixed(1.0)) }
-        let _ = key_button(mut v, "leave", "Unsubscribe…", RD_KEY_H, s, Act.ReviewLeave { item })
+        let _ = key_button(mut v, "leave", "Unsubscribe…", 28.0, s, Act.ReviewLeave { item })
         v.end(move row)
-    } else if msg.to.len() > 0 { line(mut v, "to", "to ${msg.to}", .Fill, LH_ROW, quiet, k.muted) }
-    if msg.cc.len() > 0 { line(mut v, "cc", "cc ${msg.cc}", .Fill, LH_ROW, quiet, k.muted) }
+    } else if msg.to.len() > 0 {
+        v.spacer("to_air", .Fill, .Fixed(2.0))
+        line(mut v, "to", "to ${msg.to}", .Fill, LH_ROW, quiet, k.muted)
+    }
+    if msg.cc.len() > 0 {
+        v.spacer("cc_air", .Fill, .Fixed(2.0))
+        line(mut v, "cc", "cc ${msg.cc}", .Fill, LH_ROW, quiet, k.muted)
+    }
     draw_impostor(k, msg, mut v)
     photo_controls(s, k, msg, measure, mut v)
-    v.spacer("air", .Fill, .Fixed(10.0))
+    v.spacer("air", .Fill, .Fixed(18.0))
     // An invitation the message carries stands over its text (meeting_view.blood).
     draw_meeting(s, k, msg, mut v)
     // So does the one fact it carries: a parcel, a flight, a booking, a total (glance_view.blood).
@@ -713,22 +720,13 @@ fn rd_width(text: str, pt: f32) -> f32 {
     em * pt
 }
 
-/// The keys that answer, each with its letter: shown once the conversation has messages.
-fn rd_foot(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
-    v.spacer("foot_air", .Fill, .Fixed(18.0))
-    let row = v.aligned("answer", .Fill, .Fixed(RD_KEY_H), 6.0, .Center)
+/// The keys that answer, each carrying its shortcut inside its button.
+fn rd_foot(s: Shell, _k: Look, mut v: ui.slab.View<Act>) {
+    v.spacer("foot_air", .Fill, .Fixed(24.0))
+    let row = v.aligned("answer", .Fill, .Fixed(RD_KEY_H), 8.0, .Center)
     v.pad(insets(RD_BLEED, 0.0, RD_BLEED, 0.0))
-    rd_key(s, k, "reply", "Reply", "reply_key", "R", Act.Reply, mut v)
-    v.spacer("then_all", .Fixed(8.0), .Fixed(1.0))
-    rd_key(s, k, "all", "Reply all", "all_key", "A", Act.ReplyAll, mut v)
-    v.spacer("then_forward", .Fixed(8.0), .Fixed(1.0))
-    rd_key(s, k, "forward", "Forward", "forward_key", "F", Act.Forward, mut v)
+    let _ = key_button_caps(mut v, "reply", "Reply", RD_KEY_H, 12.0, "R", s, Act.Reply)
+    let _ = key_button_caps(mut v, "all", "Reply all", RD_KEY_H, 12.0, "A", s, Act.ReplyAll)
+    let _ = key_button_caps(mut v, "forward", "Forward", RD_KEY_H, 12.0, "F", s, Act.Forward)
     v.end(move row)
-}
-
-/// A key and, after it, the letter that does the same.
-fn rd_key(s: Shell, k: Look, key: str, words: str, cap_key: str, cap: str, move msg: Act, mut v: ui.slab.View<Act>) {
-    let _ = key_button(mut v, key, words, RD_KEY_H, s, move msg)
-    rd_centre(RD_KEY_H, mut v)
-    keycap(mut v, cap_key, cap, k)
 }

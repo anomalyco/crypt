@@ -229,6 +229,12 @@ priv fn prs_defaults(mut n: Node, name: str) {
         }
         .Pre => n.ink.flags |= INK_MONO | INK_PRE
         .OList => n.n = 1
+        .Table => {
+            if (n.ink.flags & INK_ALIGN_LEGACY) != 0 {
+                n.ink.align = ALIGN_START
+                n.ink.flags &= ~INK_ALIGN_LEGACY
+            }
+        }
         .Cell | .HeadCell => {
             n.n = 1
             if n.tag is .HeadCell { n.ink.flags |= INK_BOLD }
@@ -236,7 +242,10 @@ priv fn prs_defaults(mut n: Node, name: str) {
         _ => ()
     }
     match name {
-        "center" => n.ink.align = ALIGN_CENTER
+        "center" => {
+            n.ink.align = ALIGN_CENTER
+            n.ink.flags |= INK_ALIGN_LEGACY
+        }
         "address" | "i" | "em" | "cite" | "dfn" | "var" => n.ink.flags |= INK_ITALIC
         "b" | "strong" => n.ink.flags |= INK_BOLD
         "u" | "ins" => n.ink.flags |= INK_UNDER

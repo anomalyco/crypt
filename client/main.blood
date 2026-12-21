@@ -18,6 +18,7 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
     let fetch = photos.sink()
     let delivered = loaded.sink()
     let commands = std.sync.Channel.new<Work>(16)
+    let ro_commands = std.sync.Channel.new<Work>(4)
     let events = std.sync.Channel.new<MailEvent>(32)
     let njobs = std.sync.Channel.new<NativeJob>(16)
     let nreplies = std.sync.Channel.new<NativeReply>(32)
@@ -28,6 +29,9 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
     let svc_ans_ch = std.sync.Channel.new<depot.Reply>(1)
     let tx = commands.sink()
     let svc_cmd_tx = commands.sink()
+    let ro_tx = ro_commands.sink()
+    let ro_fb_tx = commands.sink()
+    let ro_mail_tx = events.sink()
     let replies = events.sink()
     let idle_mail_tx = events.sink()
     let ntx = njobs.sink()
@@ -52,8 +56,18 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
     let svc_web_dir = l.web_dir.clone()
     let svc_no_web = l.no_web
     let svc_allow = l.allow_hosts.clone()
+    let ro_path = match b {
+        .Local { path, demo } => if (l.mode is .Window) && !demo && !l.read_only && path != ":memory:" { path.clone() } else { "" }
+        _ => ""
+    }
+    if ro_path.len() == 0 { ro_tx.close() }
     let cache = if l.mode is .Window | .Capture { photo_file(b) } else { "" }
-    let code: u8 = scope(max_concurrency = 7) {
+    let code: u8 = scope(max_concurrency = 8) {
+        let reader_worker = fork {
+            if ro_path.len() > 0 {
+                serve_read_snapshot(ro_path, ro_commands, ro_mail_tx, ro_fb_tx, host)
+            }
+        }
         let pictures = fork {
             provide { provider.NativeMailWire } { photo_worker(photos, delivered, host, cache) }
         }
@@ -87,7 +101,7 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
             }
         }
         let result = if l.mode is .Window | .Capture {
-            desktop(l, preferences_for(l.profile.clone(), b), authorized, incoming, writable, mut sh, tx, events, fetch, loaded, ntx, nreplies)
+            desktop(l, preferences_for(l.profile.clone(), b), authorized, incoming, writable, mut sh, tx, ro_tx, events, fetch, loaded, ntx, nreplies)
         } else {
             let initial = try { events.recv()? } catch { std.sync.ChannelClosed {} => MailEvent.Stopped { fault: "Closed" } }
             if initial is .Ready { control(l, tx, events) } else {
@@ -101,6 +115,7 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
         idle_ctl_tx.close()
         idle_ev_ch.close()
         idle_nudge_ch.close()
+        ro_tx.close()
         tx.close()
         events.close()
         fetch.close()
@@ -108,6 +123,7 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
         ntx.close()
         nreplies.close()
         provider.NativeMail.cancel_all()
+        let _ = reader_worker.join()
         let _ = worker.join()
         let _ = svc_fwd.join()
         let _ = svc_task.join()
@@ -120,6 +136,9 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
     delivered.release()
     let _ = std.sync.Channel.into_vec(move photos)
     let _ = std.sync.Channel.into_vec(move loaded)
+    ro_tx.release()
+    ro_fb_tx.release()
+    ro_mail_tx.release()
     tx.release()
     svc_cmd_tx.release()
     replies.release()
@@ -137,6 +156,7 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
     let _ = std.sync.Channel.into_vec(move idle_ctl_ch)
     let _ = std.sync.Channel.into_vec(move idle_ev_ch)
     let _ = std.sync.Channel.into_vec(move idle_nudge_ch)
+    let _ = std.sync.Channel.into_vec(move ro_commands)
     let _ = std.sync.Channel.into_vec(move commands)
     let _ = std.sync.Channel.into_vec(move events)
     let _ = std.sync.Channel.into_vec(move njobs)

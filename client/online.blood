@@ -233,15 +233,9 @@ pub fn connected_request(mut db: sqlite.Db, mut sessions: Vec<SignIn>, command: 
     let scan = std.json.Cursor.new(command)
     let .Some(f) = (scan.next_field() ?? .None) else { return .None }
     if f.key_eq("NetworkChanged") || f.key_eq("SetForeground") {
-        let before = post.path_state(mut db) catch { _ => return .Some("{\"err\":\"Storage\"}") }
-        let result = local_command(mut db, command)
-        if result == "{\"ok\":\"Configured\"}" {
-            let after = post.path_state(mut db) catch { _ => return .Some("{\"err\":\"Storage\"}") }
-            if after.path != "Offline" && (before.path == "Offline" || (!before.active && after.active)) {
-                let _ = freshen_bound(mut db, sessions) ?? ()
-            }
-        }
-        return .Some(move result)
+        // Never block foreground/network transitions on a synchronous transfer_mail call;
+        // autosync picks up the nudge via preemptible ActivePull.
+        return .Some(local_command(mut db, command))
     }
     if f.key_eq("Remove") || f.key_eq("DisableGoogleWrites") {
         // Apply the change to the active session only after SQLite commits.

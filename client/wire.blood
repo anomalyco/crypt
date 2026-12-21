@@ -439,10 +439,23 @@ pub fn wire_drop_reads(mut s: Shell) {
     s.net.queue = move keep
 }
 
+fn wire_pick_index(queue: Vec<Req>) -> u64 {
+    let i: u64 = 0
+    while i < queue.len() {
+        match queue[i].kind {
+            .Reader { .. } | .FindHere { .. } | .Hydrate { .. } => return i
+            .Directory | .View { keep: true, .. } | .CheckMail => i += 1
+            _ => return 0
+        }
+    }
+    0
+}
+
 pub fn wire_pop(mut s: Shell) -> Option<str> {
     if s.net.flying is .Some(_) { return .None }
     while s.net.queue.len() > 0 {
-        let r = s.net.queue.remove(0) ?? Req {}
+        let pick = wire_pick_index(s.net.queue)
+        let r = s.net.queue.remove(pick) ?? Req {}
         if wire_retired(mut s, r) { continue }
         if r.kind is .UploadDraft { account, id, revision } {
             if !s.draft.open || !s.draft.uploading || s.draft.account != account || s.draft.id != id ||

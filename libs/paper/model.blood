@@ -54,6 +54,9 @@ pub const INK_SUB: u16 = 128
 pub const INK_UPPER: u16 = 256
 /// Only on a `Run`: a link the sender drew as a filled button (`Run.fill` is its colour).
 pub const RUN_BUTTON: u16 = 512
+/// Internal to parsing: `Ink.align` came from a legacy HTML `align` attribute or `<center>`,
+/// which browsers reset back to `ALIGN_START` on a nested `<table>`.
+pub const INK_ALIGN_LEGACY: u16 = 1024
 
 pub const ALIGN_START: u8 = 0
 pub const ALIGN_CENTER: u8 = 1

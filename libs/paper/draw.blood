@@ -37,11 +37,11 @@ priv const DRW_MARK_GAP: f32 = 7.0
 priv const DRW_BAND_X: f32 = 12.0
 priv const DRW_BAND_Y: f32 = 6.0
 priv const DRW_BAND_R: f32 = 8.0
-priv const DRW_PRE_X: f32 = 12.0
-priv const DRW_PRE_Y: f32 = 10.0
+priv const DRW_PRE_X: f32 = 14.0
+priv const DRW_PRE_Y: f32 = 12.0
 priv const DRW_PRE_R: f32 = 8.0
-priv const DRW_CODE_X: f32 = 4.0
-priv const DRW_CODE_Y: f32 = 0.0
+priv const DRW_CODE_X: f32 = 3.5
+priv const DRW_CODE_Y: f32 = 1.0
 priv const DRW_CODE_R: f32 = 4.0
 priv const DRW_BUTTON_X: f32 = 14.0
 priv const DRW_BUTTON_Y: f32 = 6.0
@@ -74,10 +74,10 @@ priv const DRW_BOX_LINE: f32 = 20.0
 /// The air a reserved picture's room keeps from words it follows with no space between.
 priv const DRW_BOX_GAP: f32 = 4.0
 priv const DRW_MARK_R: f32 = 3.0
-priv const DRW_CELL_X: f32 = 10.0
+priv const DRW_CELL_X: f32 = 12.0
 /// Cell padding in a table too narrow for the usual one.
 priv const DRW_CELL_TIGHT: f32 = 4.0
-priv const DRW_CELL_Y: f32 = 7.0
+priv const DRW_CELL_Y: f32 = 8.0
 priv const DRW_TABLE_R: f32 = 8.0
 /// Room a box sized from the estimate keeps over it, so its text never wraps by a hair.
 priv const DRW_SLACK: f32 = 1.5
@@ -229,10 +229,36 @@ priv fn drw_align(a: u8) -> ui.TextAlign {
 priv fn drw_gap(g: u8) -> f32 {
     match g {
         0 => 0.0
-        1 => 5.0
-        2 => 11.0
-        3 => 20.0
-        _ => 11.0
+        1 => 6.0
+        2 => 15.0
+        3 => 24.0
+        _ => 15.0
+    }
+}
+
+/// Extra vertical gap between lines of a block so 1.0x font metrics read at ~1.48x leading for
+/// prose/code and ~1.34x for headings.
+priv fn drw_line_gap(pt: f32, kind: BlockKind) -> f32 {
+    match kind {
+        .Heading { level: _ } => {
+            let g = pt * 0.16
+            if g < 2.0 { 2.0 } else if g > 5.0 { 5.0 } else { g }
+        }
+        .Pre => pt * 0.30
+        .Para => pt * 0.28
+        _ => 0.0
+    }
+}
+
+priv fn drw_block_pt(doc: Document, b: Block) -> f32 {
+    let k = b.run_at.to_u64()
+    let hi = k + b.run_n.to_u64()
+    while k < hi && k < doc.runs.len() && !drw_run_ok(doc, doc.runs[k]) { k += 1 }
+    if k < hi && k < doc.runs.len() { return drw_points(doc.runs[k], b.kind) }
+    match b.kind {
+        .Heading { level } => heading_size(level).to_f32()
+        .Pre => CODE_SIZE.to_f32()
+        _ => BODY_SIZE.to_f32()
     }
 }
 
@@ -692,7 +718,7 @@ priv fn drw_unit(doc: Document, hi: u64, k0: u64, at0: u64, f: DrwFlow) -> DrwUn
                 }
                 if s.mode == DRW_CODE || s.mode == DRW_CHIP {
                     let b = drw_trim(doc.text, i, end)
-                    let pad: f32 = if s.mode == DRW_CODE { 2.0 * DRW_CODE_X } else { 2.0 * DRW_CHIP_X + DRW_ICON + DRW_ICON_GAP }
+                    let pad: f32 = if s.mode == DRW_CODE { 2.0 * DRW_CODE_X + 2.0 } else { 2.0 * DRW_CHIP_X + DRW_ICON + DRW_ICON_GAP }
                     return DrwUnit { ok: true, k, k_end: k + 1, a: i, b, w: drw_adv(doc.text, i, b, s.pt, s.est) + pad + DRW_SLACK, sp, solid: true, gap: false }
                 }
                 // A word is read no further than would fill the column several times over, so a
@@ -806,7 +832,8 @@ priv fn drw_one(doc: Document, lo: u64, hi: u64, f: DrwFlow, c: DrwCtx) -> DrwOn
         }
         if b <= a { return DrwOne { ok: false, a, b, look } }
     }
-    DrwOne { ok: drw_fits(doc.text, a, b, look.pt, look.est, f.w), a, b, look }
+    let single = drw_adv(doc.text, a, b, look.pt, look.est) <= f.w - DRW_EDGE
+    DrwOne { ok: single && drw_fits(doc.text, a, b, look.pt, look.est, f.w), a, b, look }
 }
 
 // ---- Segments ----
@@ -827,6 +854,23 @@ priv fn drw_press<Msg>(mut v: ui.slab.View<Msg>, name: str, radius: f32, move ms
 priv fn drw_space<Msg>(mut v: ui.slab.View<Msg>, at: u64, w: f32) {
     let s = v.col_ix(DRW_SPACER + at, .Fixed(w), .Fixed(0.0), 0.0)
     v.end(move s)
+}
+
+/// A space between two segments of the same underlined link, keeping its underline unbroken.
+/// The leading zero-height spacer anchors the stack's baseline to y = 0 so the rule sits at
+/// the exact same offset below the baseline as `drw_words`.
+priv fn drw_space_under<Msg>(mut v: ui.slab.View<Msg>, at: u64, w: f32, pt: f32, ink: u32) {
+    let drop = pt * 0.11
+    let wrap = v.col_ix(DRW_SPACER + at, .Fixed(w), .Hug, 0.0)
+    let s = v.stack("s", .Fill, .Fixed(drop + 1.0))
+    v.spacer("r", .Fixed(w), .Fixed(0.0))
+    let hold = v.col("u", .Fill, .Fill, 0.0)
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect.new(0.0, drop, w, 1.0), pin_y: .Start, fill: drw_color(ink)
+    })
+    v.end(move hold)
+    v.end(move s)
+    v.end(move wrap)
 }
 
 /// The last hugging child of a line. The engine hands hugging children their widths out of a
@@ -891,7 +935,8 @@ priv fn drw_code<Msg>(mut v: ui.slab.View<Msg>, doc: Document, look: DrwLook, k:
     let text = doc.text[a..b]
     let font = ui.slab.Font.aligned(look.pt, look.face, .Center)
     let pill = ui.slab.Style {
-        fill_color: .Some(drw_color(look.fill)), radius: DRW_CODE_R, pad: ui.slab.Insets.xy(DRW_CODE_X, DRW_CODE_Y)
+        fill_color: .Some(drw_color(look.fill)), border_w: 1.0, border_color: .Some(drw_color(c.pal.rule))
+        radius: DRW_CODE_R, pad: ui.slab.Insets.xy(DRW_CODE_X, DRW_CODE_Y)
     }
     if wide {
         let box = v.col_ix(a, .Fill, .Hug, 0.0)
@@ -1177,14 +1222,22 @@ priv fn drw_line<Msg>(mut v: ui.slab.View<Msg>, doc: Document, hi: u64, k0: u64,
                     seg_end = nx.k + 1
                     seg_b = nx.b
                 } else {
-                    let keep_tail = drw_keeps(look) && !seg_solid
+                    let same_under = look.link > 0 && look.link == nl.link && look.under && nl.under
+                    let keep_tail = (drw_keeps(look) || same_under) && !seg_solid
                     let tail = if keep_tail { drw_tail(doc.text, seg_b, last.end.to_u64()) } else { seg_b }
                     let tail_w: f32 = if keep_tail { drw_adv(doc.text, seg_b, tail, look.pt, look.est) } else { 0.0 }
                     drw_seg(mut v, doc, look, seg_k, seg_end, seg_a, tail, seg_w, false, f, c, press)
-                    let keep_head = drw_keeps(nl) && !nx.solid
+                    let keep_head = (drw_keeps(nl) || same_under) && !nx.solid
                     let head = if keep_head { drw_lead(doc.text, doc.runs[nx.k].start.to_u64(), nx.a) } else { nx.a }
                     let head_w: f32 = if keep_head { drw_adv(doc.text, head, nx.a, nl.pt, nl.est) } else { 0.0 }
-                    if nx.sp - tail_w - head_w > 0.05 { drw_space(mut v, nx.a, nx.sp - tail_w - head_w) }
+                    let gap_s = nx.sp - tail_w - head_w
+                    if gap_s > 0.05 {
+                        if same_under {
+                            drw_space_under(mut v, nx.a, gap_s, look.pt, look.ink)
+                        } else {
+                            drw_space(mut v, nx.a, gap_s)
+                        }
+                    }
                     look = nl
                     seg_k = nx.k
                     seg_end = nx.k_end
@@ -1246,7 +1299,7 @@ priv fn drw_pre<Msg>(mut v: ui.slab.View<Msg>, doc: Document, b: Block, f: DrwFl
     let ink = readable(want, c.pal.well, 4.5)
     let font = ui.slab.Font.sized(pt, ui.FACE_MONO)
     let room = ui.nonneg_f32(f.w - 2.0 * DRW_PRE_X - DRW_EDGE)
-    let box = v.col("x", .Fill, .Hug, 0.0)
+    let box = v.col("x", .Fill, .Hug, drw_line_gap(pt, .Pre))
     v.style(ui.slab.Style {
         fill_color: .Some(drw_color(c.pal.well)), radius: DRW_PRE_R, pad: ui.slab.Insets.xy(DRW_PRE_X, DRW_PRE_Y)
     })
@@ -1435,7 +1488,7 @@ priv fn drw_table<Msg>(mut v: ui.slab.View<Msg>, doc: Document, t_ix: u64, f: Dr
                 else if sum_nat <= inner { (nat[n] + pad) * inner / sum_nat }
                 else if sum_least <= inner { least[n] + pad + wide[n] }
                 else { (least[n] + pad) * inner / sum_least }
-            let slot = v.col_ix(n, .Fixed(w), .Fill, 0.0)
+            let slot = v.col_ix(n, .Fixed(w), .Fill, 3.0)
             v.style(ui.slab.Style {
                 pad: ui.slab.Insets.xy(side, DRW_CELL_Y)
                 fill_color: if cell.head && r >= head { .Some(well) } else { .None }
@@ -1477,6 +1530,25 @@ priv fn drw_stands(doc: Document, b: Block) -> bool {
         .Heading { level: _ } => drw_figure(doc, b.run_at.to_u64(), b.run_at.to_u64() + b.run_n.to_u64())
         _ => false
     }
+}
+
+/// Whether a block holds only a button link or blocked-image chip, so consecutive ones stacked
+/// by a layout table keep a few points of air instead of touching border-to-border.
+priv fn drw_pill_block(doc: Document, b: Block) -> bool {
+    if !(b.kind is .Para) { return false }
+    let lo = b.run_at.to_u64()
+    let hi = lo + b.run_n.to_u64()
+    if hi > doc.runs.len() { return false }
+    let any = false
+    for k in lo..hi {
+        let r = doc.runs[k]
+        if !drw_run_ok(doc, r) { continue }
+        let is_btn = (r.flags & RUN_BUTTON) != 0 && has_color(r.fill) && drw_live(doc, r.link)
+        let is_img = r.image > 0 && (r.image - 1).to_u64() < doc.images.len()
+        if !is_btn && !is_img { return false }
+        any = true
+    }
+    any
 }
 
 /// The nearest block above block `i` that sets something: `i` itself where there is none.
@@ -1582,12 +1654,14 @@ priv fn drw_marked<Msg>(mut v: ui.slab.View<Msg>, doc: Document, b: Block, inden
             v.decorative()
         }
         v.end(move lane)
-        let body = v.col("c", .Fill, .Hug, 0.0)
+        let lg = drw_line_gap(drw_block_pt(doc, b), b.kind)
+        let body = v.col("c", .Fill, .Hug, lg)
         drw_body(mut v, doc, b, f, c, press)
         v.end(move body)
         v.end(move row)
     } else {
-        let body = v.col("c", .Fill, .Hug, 0.0)
+        let lg = drw_line_gap(drw_block_pt(doc, b), b.kind)
+        let body = v.col("c", .Fill, .Hug, lg)
         if indent > 0.0 || top > 0.0 { v.pad(ui.slab.Insets { left: indent, top, right: 0.0, bottom: 0.0 }) }
         drw_body(mut v, doc, b, f, c, press)
         v.end(move body)
@@ -1642,7 +1716,12 @@ priv fn drw_block<Msg>(mut v: ui.slab.View<Msg>, doc: Document, i: u64, mut list
         if !runs_on { lists.w[level] = drw_list_w(doc, i, level) }
         ind += lists.w[level]
     }
-    let g = v.col_ix(i, .Fill, .Hug, 0.0)
+    let flat_lg: f32 = if drw_block_ok(doc, b) && b.quote == 0 && b.indent == 0 && !has_color(b.fill) {
+        drw_line_gap(drw_block_pt(doc, b), b.kind)
+    } else {
+        0.0
+    }
+    let g = v.col_ix(i, .Fill, .Hug, flat_lg)
     if drw_block_ok(doc, b) {
         let filled = has_color(b.fill)
         let side: f32 = if filled { 2.0 * DRW_BAND_X } else { 0.0 }
@@ -1659,7 +1738,8 @@ priv fn drw_block<Msg>(mut v: ui.slab.View<Msg>, doc: Document, i: u64, mut list
         // the words under them from the pictures.
         let figure = drw_stands(doc, b)
         let airy = p < i && (figure || drw_stands(doc, doc.blocks[p]))
-        let least: f32 = if airy { DRW_BOX_AIR } else if edge { DRW_BAND_Y } else { 0.0 }
+        let pill_air = p < i && drw_pill_block(doc, b) && drw_pill_block(doc, doc.blocks[p])
+        let least: f32 = if airy { DRW_BOX_AIR } else if edge || pill_air { DRW_BAND_Y } else { 0.0 }
         let gap: f32 = if drw_gap(b.gap) < least { least } else { drw_gap(b.gap) }
         let f = DrwFlow {
             w: c.width - quote.to_f32() * step - indent - side

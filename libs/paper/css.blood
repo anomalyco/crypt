@@ -311,13 +311,14 @@ priv fn css_font_index(v: str) -> u16 {
     }
 }
 
-priv fn css_align(mut n: Node, v: str) {
+priv fn css_align(mut n: Node, v: str, legacy: bool) {
     match v {
         "left" | "start" | "justify" => n.ink.align = ALIGN_START
         "center" => n.ink.align = ALIGN_CENTER
         "right" | "end" => n.ink.align = ALIGN_END
-        _ => ()
+        _ => return
     }
+    if legacy { n.ink.flags |= INK_ALIGN_LEGACY } else { n.ink.flags &= ~INK_ALIGN_LEGACY }
 }
 
 priv fn css_family(mut n: Node, tag: str, v: str) {
@@ -355,7 +356,7 @@ pub struct css_Hints {
 pub fn css_legacy(mut n: Node, mut hints: css_Hints, tag: str, key: str, raw: str) {
     let v = raw.trim_view().lower()
     match key {
-        "align" => if !(n.tag is .Table) { css_align(mut n, v) }
+        "align" => if !(n.tag is .Table) { css_align(mut n, v, true) }
         "bgcolor" => {
             let c = css_color(v, true)
             if c != css_miss { n.fill = c }
@@ -578,7 +579,7 @@ priv fn css_declare(mut n: Node, mut h: css_Hints, tag: str, key: str, v: str, b
             "normal" | "nowrap" | "pre-line" => n.ink.flags &= ~INK_PRE
             _ => ()
         }
-        "text-align" => css_align(mut n, v)
+        "text-align" => css_align(mut n, v, false)
         "vertical-align" => {
             if v == "super" || v == "sub" || v == "baseline" { n.ink.flags &= ~(INK_SUB | INK_SUP) }
             if v == "super" { n.ink.flags |= INK_SUP }

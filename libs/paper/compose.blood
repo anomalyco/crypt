@@ -310,7 +310,7 @@ priv fn cmp_run_size(ink: Ink, denom: u32, heading_level: u8, heading_unstyled_p
     let px = if ink.size == 0 { CSS_BASE_PX } else { ink.size }
     if heading_level > 0 && heading_unstyled_px > 0 && px == heading_unstyled_px { return 0 }
     let raw_pt: u32 = (px.to_u32() * (BODY_SIZE.to_u32() * 2) + denom) / (denom * 2)
-    let pt: u8 = if raw_pt < 9 { 9 } else if raw_pt > 30 { 30 } else { raw_pt.to_u8() }
+    let pt: u8 = if raw_pt < 11 { 11 } else if raw_pt > 30 { 30 } else { raw_pt.to_u8() }
     if pt == BODY_SIZE { 0 } else { pt }
 }
 
@@ -941,7 +941,8 @@ priv fn cmp_handle_text(
     if st.stopped { return }
     let (a, b) = cmp_slice(dom.text, node.text)
     if a >= b { return }
-    let base_flags = if st.blk_in_cell { node.ink.flags & (65535 - INK_PRE) } else { node.ink.flags }
+    let clean_flags = node.ink.flags & (65535 - INK_ALIGN_LEGACY)
+    let base_flags = if st.blk_in_cell { clean_flags & (65535 - INK_PRE) } else { clean_flags }
     let r_fill = if link_id > 0 && link_fill != 0 { link_fill } else { inline_fill }
     let r_flags = if link_id > 0 && link_fill != 0 { base_flags | RUN_BUTTON } else { base_flags }
     let r_size = cmp_run_size(node.ink, st.denom, heading_level, heading_unstyled_px)
@@ -1320,9 +1321,35 @@ priv fn cmp_apply_t2_button(mut st: cmp_State, node: Node, node_ix: u64, blocks_
 priv struct cmp_TablePlan {
     is_data: bool = false
     cols: u32 = 0
+    raw_cols: u32 = 0
     rows: u32 = 0
     head: u32 = 0
     ruled: bool = false
+    col_keep: [bool; 12] = [false; 12]
+}
+
+/// Whether a nested `<table>` inside a data-table cell is just a single inline row (such as an
+/// HTML progress bar + percentage or an icon beside text) with no deeper tables or heavy blocks.
+priv fn cmp_is_tiny_inline_table(dom: Dom, tbl_ix: u64, tbl_end: u64) -> bool {
+    let rows: u64 = 0
+    let j = tbl_ix + 1
+    while j < tbl_end {
+        let n = dom.nodes[j]
+        let je = cmp_node_end(dom, j, tbl_end)
+        if (n.flags & BOX_HIDDEN) != 0 {
+            j = je
+            continue
+        }
+        if n.tag is .Table | .List | .OList | .Heading | .Pre | .Quote | .Rule | .Caption {
+            return false
+        }
+        if n.tag is .Row {
+            rows += 1
+            if rows > 1 { return false }
+        }
+        j += 1
+    }
+    rows <= 1
 }
 
 priv fn cmp_measure_cell_for_table(dom: Dom, cell_ix: u64, cell_end: u64) -> (bool, u64) {
@@ -1336,7 +1363,12 @@ priv fn cmp_measure_cell_for_table(dom: Dom, cell_ix: u64, cell_end: u64) -> (bo
             j = je
             continue
         }
-        if n.tag is .Table | .List | .OList | .Heading | .Pre | .Quote | .Rule {
+        if n.tag is .Table {
+            if !cmp_is_tiny_inline_table(dom, j, je) { return (false, 0) }
+            j += 1
+            continue
+        }
+        if n.tag is .List | .OList | .Heading | .Pre | .Quote | .Rule {
             return (false, 0)
         }
         if n.is_block() || (n.tag is .Break) {
@@ -1431,6 +1463,7 @@ priv fn cmp_classify_table(dom: Dom, tbl_ix: u64, tbl_end: u64, cur_tables: u64)
     let max_cell_bytes: u64 = 0
     let head_rows: u64 = 0
     let counting_head = true
+    let col_keep: [bool; 12] = [false; 12]
 
     let c = tbl_ix + 1
     while c < tbl_end {
@@ -1478,7 +1511,13 @@ priv fn cmp_classify_table(dom: Dom, tbl_ix: u64, tbl_end: u64, cur_tables: u64)
                 let (ok_cell, cbytes) = cmp_measure_cell_for_table(dom, rc, rce)
                 if !ok_cell { return plan }
                 total_cells += 1
-                if cbytes > 0 { non_empty_cells += 1 }
+                if cbytes > 0 {
+                    non_empty_cells += 1
+                    let col_start = row_cols - span
+                    for s in 0..span {
+                        if col_start + s < MAX_TABLE_COLS { col_keep[col_start + s] = true }
+                    }
+                }
                 if cbytes > max_cell_bytes { max_cell_bytes = cbytes }
                 rc = rce
             }
@@ -1507,12 +1546,19 @@ priv fn cmp_classify_table(dom: Dom, tbl_ix: u64, tbl_end: u64, cur_tables: u64)
     if !(has_th || has_caption || has_box_head || has_border || grid_evidence) {
         return plan
     }
+    let kept_cols: u64 = 0
+    for ci in 0..max_cols {
+        if col_keep[ci] { kept_cols += 1 }
+    }
+    if kept_cols < 2 { return plan }
     cmp_TablePlan {
         is_data: true,
-        cols: max_cols.to_u32(),
+        cols: kept_cols.to_u32(),
+        raw_cols: max_cols.to_u32(),
         rows: rows.to_u32(),
         head: head_rows.to_u32(),
         ruled: has_border,
+        col_keep,
     }
 }
 
@@ -1724,6 +1770,8 @@ priv fn cmp_emit_data_table(
                 cmp_push_prefix(mut st.buf, top.quote, top.indent, Marker.None)
             }
 
+            let raw_cols_u64 = plan.raw_cols.to_u64()
+            let raw_col: u64 = 0
             let col_idx: u64 = 0
             let cc = rc + 1
             while cc < re {
@@ -1735,7 +1783,9 @@ priv fn cmp_emit_data_table(
                     cc = cell_e
                     continue
                 }
-                if col_idx < cols_u64 {
+                let span: u64 = if cell_n.n == 0 { 1 } else { cell_n.n.to_u64() }
+                let kept_here = raw_col < raw_cols_u64 && raw_col < MAX_TABLE_COLS && plan.col_keep[raw_col]
+                if kept_here && col_idx < cols_u64 {
                     if col_idx > 0 {
                         st.buf.push_byte('\t')
                         rem_skel -= 1
@@ -1771,11 +1821,17 @@ priv fn cmp_emit_data_table(
                         align: cell_n.ink.align,
                     })
                     col_idx += 1
-                    let span: u64 = if cell_n.n == 0 { 1 } else { cell_n.n.to_u64() }
-                    let extra: u64 = 1
-                    while extra < span && col_idx < cols_u64 {
-                        st.buf.push_byte('\t')
-                        rem_skel -= 1
+                } else {
+                    cmp_record_hidden_images(dom, mut st, cc, cell_e)
+                }
+                let extra: u64 = 1
+                while extra < span {
+                    let rc_at = raw_col + extra
+                    if rc_at < raw_cols_u64 && rc_at < MAX_TABLE_COLS && plan.col_keep[rc_at] && col_idx < cols_u64 {
+                        if col_idx > 0 {
+                            st.buf.push_byte('\t')
+                            rem_skel -= 1
+                        }
                         let pos = st.buf.len().to_u32()
                         st.doc.cells.push(Cell {
                             start: pos,
@@ -1786,9 +1842,10 @@ priv fn cmp_emit_data_table(
                             align: ALIGN_START,
                         })
                         col_idx += 1
-                        extra += 1
                     }
+                    extra += 1
                 }
+                raw_col += span
                 cc = cell_e
             }
             while col_idx < cols_u64 {
@@ -1840,7 +1897,11 @@ priv fn cmp_emit_data_table(
 }
 
 priv fn cmp_check_t1_cell(dom: Dom, cell_ix: u64, cell_end: u64) -> (bool, u64) {
-    if cmp_keep_fill(dom.nodes[cell_ix].fill) != 0 { return (false, 0) }
+    cmp_check_t1_cell_fill(dom, cell_ix, cell_end, false)
+}
+
+priv fn cmp_check_t1_cell_fill(dom: Dom, cell_ix: u64, cell_end: u64, allow_fill: bool) -> (bool, u64) {
+    if !allow_fill && cmp_keep_fill(dom.nodes[cell_ix].fill) != 0 { return (false, 0) }
     if (dom.nodes[cell_ix].flags & BOX_PREHEADER) != 0 { return (false, 0) }
     let bytes: u64 = 0
     let pend = false
@@ -1857,7 +1918,7 @@ priv fn cmp_check_t1_cell(dom: Dom, cell_ix: u64, cell_end: u64) -> (bool, u64) 
             continue
         }
         if (n.flags & BOX_PREHEADER) != 0 { return (false, 0) }
-        if n.is_block() || (n.tag is .Break | .Rule) { return (false, 0) }
+        if (n.is_block() && !(n.tag is .Image)) || (n.tag is .Break | .Rule) { return (false, 0) }
         if n.tag is .Link {
             in_link = true
             link_end = je
@@ -1869,7 +1930,12 @@ priv fn cmp_check_t1_cell(dom: Dom, cell_ix: u64, cell_end: u64) -> (bool, u64) 
             let is_i2 = cmp_tracker(kind, src, n)
             let is_i3 = cmp_decorative(n, alt)
             if !is_i2 && !is_i3 && (alt.len() > 0 || in_link || cmp_local(kind)) {
-                return (false, 0)
+                let small_icon = (n.w > 0 && n.w <= 36 && n.h <= 36) || (n.h > 0 && n.h <= 36 && n.w == 0)
+                if !small_icon { return (false, 0) }
+                let add = if alt.len() > 0 { alt.len() } else { 4 }
+                if bytes + add > 120 { return (false, bytes + add) }
+                bytes += add
+                has_real = true
             }
         } else if n.tag is .Text {
             let (a, b) = cmp_slice(dom.text, n.text)
@@ -1900,11 +1966,34 @@ priv fn cmp_check_t1_cell(dom: Dom, cell_ix: u64, cell_end: u64) -> (bool, u64) 
     if !has_real { (true, 0) } else { (true, bytes) }
 }
 
+priv fn cmp_cell_has_text(dom: Dom, cell_ix: u64, cell_end: u64) -> bool {
+    let j = cell_ix + 1
+    while j < cell_end {
+        let n = dom.nodes[j]
+        let je = cmp_node_end(dom, j, cell_end)
+        if (n.flags & BOX_HIDDEN) != 0 { j = je; continue }
+        if n.tag is .Text {
+            let (a, b) = cmp_slice(dom.text, n.text)
+            let k = a
+            while k < b {
+                let ch = dom.text.byte(k)
+                if ch > 32 && !(ch == 194 && k + 1 < b && dom.text.byte(k + 1) == 160) { return true }
+                k += 1
+            }
+        }
+        j += 1
+    }
+    false
+}
+
 priv fn cmp_is_t1_row(dom: Dom, row_ix: u64, row_end: u64) -> bool {
     let row_n = dom.nodes[row_ix]
     if !row_n.is_block() { return false }
     let vis_cells: u64 = 0
+    let non_empty: u64 = 0
+    let has_text = false
     let total_bytes: u64 = 0
+    let shared_fill: u32 = 0
     let c = row_ix + 1
     while c < row_end {
         let cn = dom.nodes[c]
@@ -1915,14 +2004,29 @@ priv fn cmp_is_t1_row(dom: Dom, row_ix: u64, row_end: u64) -> bool {
         }
         if !(cn.tag is .Cell | .HeadCell) { return false }
         vis_cells += 1
-        if vis_cells > 6 { return false }
-        let (ok, cb) = cmp_check_t1_cell(dom, c, ce)
+        if vis_cells > 16 { return false }
+        let (ok, cb) = cmp_check_t1_cell_fill(dom, c, ce, true)
         if !ok { return false }
+        let cf = cmp_keep_fill(cn.fill)
+        if cb > 0 {
+            if non_empty == 0 {
+                shared_fill = cf
+            } else if cf != shared_fill {
+                return false
+            }
+            non_empty += 1
+            if non_empty > 6 { return false }
+            if !has_text && cmp_cell_has_text(dom, c, ce) { has_text = true }
+        } else if cf != 0 && shared_fill != 0 && cf != shared_fill {
+            return false
+        }
         total_bytes += cb
         if total_bytes > 120 { return false }
         c = ce
     }
-    vis_cells >= 2 && vis_cells <= 6
+    // A colored navbar row needs at least 3 short cells so 2-column CTA/card rows stay intact.
+    if shared_fill != 0 && (non_empty < 3 || total_bytes > 80) { return false }
+    non_empty >= 2 && non_empty <= 6 && has_text
 }
 
 priv fn cmp_emit_t1_row(
@@ -1937,6 +2041,8 @@ priv fn cmp_emit_t1_row(
     let row_fill = cmp_keep_fill(row_n.fill)
     let eff_fill = if row_fill != 0 { row_fill } else { top.block_fill }
     let wrote_any_cell = false
+    let gap_w: u16 = 0
+    let prev_cb: u64 = 0
 
     let c = row_ix + 1
     while c < row_end && !st.stopped {
@@ -1948,28 +2054,37 @@ priv fn cmp_emit_t1_row(
             c = ce
             continue
         }
-        let (_, cb) = cmp_check_t1_cell(dom, c, ce)
+        let (_, cb) = cmp_check_t1_cell_fill(dom, c, ce, true)
         if cb > 0 {
             if !st.blk_open {
                 if !cmp_open_block(mut st, stack) { break }
-                st.blk_fill = eff_fill
-                st.blk_align = row_n.ink.align
+                let cf = cmp_keep_fill(cn.fill)
+                st.blk_fill = if cf != 0 { cf } else { eff_fill }
+                st.blk_align = cn.ink.align
             }
             if wrote_any_cell {
                 let _ = cmp_trim_current_runs(mut st, stack, false, 0)
                 st.pend_space = false
                 st.after_standin = false
                 st.force_new_run = true
-                // Two U+2003 EM SPACE characters (6 UTF-8 bytes), flags 0, no link.
-                let _ = cmp_write_styled_bytes(mut st, mut stack, "\u{2003}\u{2003}", 0, 6, 0, 0, 0, 0, 0)
+                // Tight breadcrumb/icon rows (e.g. logo + org / repo with <=12 px spacers) get a
+                // single space or en space instead of a wide double em-space.
+                if prev_cb <= 2 || cb <= 2 || (gap_w > 0 && gap_w <= 12 && prev_cb <= 20 && cb <= 20) {
+                    let _ = cmp_write_styled_bytes(mut st, mut stack, "\u{2002}", 0, 3, 0, 0, 0, 0, 0)
+                } else {
+                    let _ = cmp_write_styled_bytes(mut st, mut stack, "\u{2003}\u{2003}", 0, 6, 0, 0, 0, 0, 0)
+                }
                 st.force_new_run = true
             }
+            gap_w = 0
+            prev_cb = cb
             st.pend_space = false
             cmp_fill_inline_subtree(dom, mut st, mut stack, c, ce)
             let _ = cmp_trim_current_runs(mut st, stack, false, 0)
             st.pend_space = false
             wrote_any_cell = st.doc.runs.len() > st.blk_run_at.to_u64()
         } else {
+            if wrote_any_cell && cn.w > gap_w { gap_w = cn.w }
             // Still walk empty cell for hidden nodes and unshown images!
             cmp_fill_inline_subtree(dom, mut st, mut stack, c, ce)
         }
@@ -2028,7 +2143,8 @@ priv fn cmp_pop_frame(dom: Dom, mut st: cmp_State, mut stack: Vec<cmp_Frame>) {
     if is_blk && frame.node_ix > 0 {
         cmp_apply_t2_button(mut st, node, frame.node_ix.to_u64(), frame.blocks_at_entry)
         if st.doc.blocks.len() == frame.blocks_at_entry.to_u64() {
-            cmp_raise_gap(st.doc.blocks.len() > 0, mut st.pending_gap, GAP_PARA)
+            let eg: u8 = if node.h >= 24 { GAP_SECTION } else { GAP_PARA }
+            cmp_raise_gap(st.doc.blocks.len() > 0, mut st.pending_gap, eg)
         } else {
             let after_g = cmp_block_margin_after(node.tag, frame.is_dl, frame.list_in_item)
             cmp_raise_gap(st.doc.blocks.len() > 0, mut st.pending_gap, after_g)
@@ -2163,7 +2279,8 @@ pub fn compose(dom: Dom) -> Document {
             if parent.in_pre {
                 st.pre_drop_lf = false
                 let r_fill = if parent.link > 0 && parent.link_fill != 0 { parent.link_fill } else { parent.inline_fill }
-                let r_flags = if parent.link > 0 && parent.link_fill != 0 { node.ink.flags | RUN_BUTTON } else { node.ink.flags }
+                let clean_f = node.ink.flags & (65535 - INK_ALIGN_LEGACY)
+                let r_flags = if parent.link > 0 && parent.link_fill != 0 { clean_f | RUN_BUTTON } else { clean_f }
                 let r_size = cmp_run_size(node.ink, st.denom, parent.heading_level, parent.heading_unstyled_px)
                 let _ = cmp_write_styled_bytes(mut st, mut stack, "\n", 0, 1, r_flags, r_size, node.ink.color, r_fill, parent.link)
             } else {

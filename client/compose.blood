@@ -379,15 +379,9 @@ fn cmp_foot(s: Shell, k: Look, mut v: ui.slab.View<Act>) {
     v.pad(insets(CMP_INSET, 0.0, 0.0, 0.0))
     let sending = s.may_send(s.draft.account)
     let title = if !sending { "Save draft" } else if s.manual_delivery(s.draft.account) { "Queue" } else { "Send" }
-    v.button_box("send", title, .Hug, .Fixed(CMP_SEND_H),
-        font_mid(PT_CONTROL, ui.FACE_SEMIBOLD), if sending { Act.DraftSend } else { Act.DraftSave })
-    let send = v.last_id()
-    let solid = primary_style(k, send == s.hover, R_KEY)
-    v.style(ui.slab.Style { pad: insets(18.0, 7.0, 18.0, 7.0), focus_for: send, ..solid })
-    if s.vw >= 550.0 {
-        keycap(mut v, "command", "⌘", k)
-        keycap(mut v, "return", if sending { "↩" } else { "S" }, k)
-    }
+    let send_caps = if s.vw >= 550.0 { if sending { "⌘ ↩" } else { "⌘ S" } } else { "" }
+    let _ = primary_button_caps(mut v, "send", title, CMP_SEND_H, if send_caps.len() > 0 { 14.0 } else { 18.0 }, send_caps, s,
+        if sending { Act.DraftSend } else { Act.DraftSave })
     let _ = pane_key(mut v, s, k, "attach", "paperclip", 15.0, "Attach file", Act.AttachFile)
     v.spacer("then", .Fixed(10.0), .Fixed(1.0))
     let _ = key_button(mut v, "discard", "Discard", CMP_SEND_H, s, Act.DraftDiscard)
