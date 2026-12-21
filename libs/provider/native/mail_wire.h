@@ -115,4 +115,7 @@ uint64_t blood_crypt_mail_read(uint64_t conn, uint8_t *out, uint64_t cap, uint64
 // Close the connection and forget its number. An unknown number is ignored.
 void blood_crypt_mail_close(uint64_t conn);
 
+// Abort all currently blocking or open mail connections (used on shutdown and preemption).
+void blood_crypt_mail_cancel_all(void);
+
 #endif

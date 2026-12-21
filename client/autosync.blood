@@ -108,7 +108,7 @@ pub fn autosync_start(db_path: str, now_ms: u64) -> AutoSync needs { std.sys.Fs 
     }
 }
 
-priv fn pace_index(mut sched: AutoSync, account: str) -> u64 {
+fn pace_index(mut sched: AutoSync, account: str) -> u64 {
     for i in 0..sched.paces.len() {
         if sched.paces[i].account == account { return i }
     }
@@ -165,7 +165,7 @@ pub fn autosync_set_idle_active(mut sched: AutoSync, account: str, active: bool,
     }
 }
 
-priv fn autosync_interval_for(sched: AutoSync, kind: str, idle_active: bool) -> u64 {
+fn autosync_interval_for(sched: AutoSync, kind: str, idle_active: bool) -> u64 {
     if kind == "gmail" { return AUTOSYNC_GMAIL_INTERVAL_MS }
     if kind == "imap" && idle_active { return AUTOSYNC_IDLE_FALLBACK_MS }
     sched.interval_ms
@@ -539,11 +539,11 @@ priv fn sync_due_at(sched: AutoSync, account: str) -> u64 {
     if sched.started_ms != 0 { sched.started_ms + AUTOSYNC_INITIAL_MS } else { 0 }
 }
 
-priv fn autosync_pull_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
-                          profile_dir: str, now_ms: u64) -> (bool, bool)
+pub fn autosync_pick_pull(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
+                          profile_dir: str, now_ms: u64) -> Option<SignIn>
     needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
     fails { sqlite.SqliteError } {
-    if logins.len() == 0 { return (false, false) }
+    if logins.len() == 0 { return .None }
     // Pass 0 prioritizes accounts nudged by IMAP IDLE; pass 1 runs round-robin polling.
     for pass in 0..2u64 {
         let want_nudge = pass == 0
@@ -569,7 +569,7 @@ priv fn autosync_pull_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
                 let idx = pace_index(mut sched, account)
                 sched.paces[idx].failures += 1
                 sched.paces[idx].next_sync_ms = now_ms + autosync_backoff_ms(sched.paces[idx].failures)
-                return (true, false)
+                return .None
             }
             let place = login_place(logins[i])
             let has_cp = post.has_row(mut db, "SELECT 1 FROM streams WHERE account=?1 AND place=?2 AND checkpoint<>'' AND resetting=0",
@@ -577,35 +577,44 @@ priv fn autosync_pull_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
             let last_meta = sched.paces[pre_idx].last_meta_ms
             let login = logins[i].clone()
             login.page_limit = 1
+            login.item_limit = AUTOSYNC_PULL_ITEMS
+            login.background = true
             login.head_only = has_cp
             login.skip_meta = login.kind == "gmail" && has_cp && last_meta != 0 &&
                 now_ms < last_meta + AUTOSYNC_META_INTERVAL_MS
-            let rev = post.revision(mut db)?
-            let ok = try {
-                let _ = transfer_mail(mut db, login, true)?
-                true
-            } catch {
-                sqlite.SqliteError { kind, extended, offset, message } =>
-                    fail sqlite.SqliteError { kind, extended, offset, message: message.clone() }
-                _ => false
-            }
-            let idx = pace_index(mut sched, account)
-            if ok {
-                sched.paces[idx].failures = 0
-                sched.paces[idx].last_sync_ms = now_ms
-                if !login.skip_meta { sched.paces[idx].last_meta_ms = now_ms }
-                if !sched.paces[idx].nudged {
-                    let step = autosync_interval_for(sched, login.kind, sched.paces[idx].idle_active)
-                    sched.paces[idx].next_sync_ms = now_ms + step
-                }
-            } else {
-                sched.paces[idx].failures += 1
-                sched.paces[idx].next_sync_ms = now_ms + autosync_backoff_ms(sched.paces[idx].failures)
-            }
-            return (true, post.revision(mut db)? != rev || !ok)
+            return .Some(move login)
         }
     }
-    (false, false)
+    .None
+}
+
+priv fn autosync_pull_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
+                          profile_dir: str, now_ms: u64) -> (bool, bool)
+    needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    fails { sqlite.SqliteError } {
+    let .Some(login) = autosync_pick_pull(mut db, mut logins, mut sched, profile_dir, now_ms)? else {
+        return (false, false)
+    }
+    let account = login.account.clone()
+    let kind = login.kind.clone()
+    let skip_meta = login.skip_meta
+    let rev = post.revision(mut db)?
+    let complete = false
+    let ok = try {
+        let res = transfer_mail(mut db, login, true)?
+        complete = res.complete
+        true
+    } catch {
+        sqlite.SqliteError { kind: k, extended, offset, message } =>
+            fail sqlite.SqliteError { kind: k, extended, offset, message: message.clone() }
+        _ => false
+    }
+    if ok {
+        pull_record_ok(mut sched, account, kind, skip_meta, !complete, now_ms)
+    } else {
+        pull_record_err(mut sched, account, now_ms)
+    }
+    (true, post.revision(mut db)? != rev || !ok)
 }
 
 /// Compute the next UTC millisecond timestamp when `autosync_tick` has work to run, combined
@@ -682,6 +691,37 @@ pub fn autosync_tick(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: Auto
     if f_chg { changed = true }
     if !limited {
         let (p_try, p_chg) = autosync_pull_one(mut db, mut logins, mut sched, profile_dir, now_ms)?
+        if p_try { attempted = true }
+        if p_chg { changed = true }
+    }
+    let next_ms = autosync_next_wake(mut db, logins, sched, 0)?
+    AutoTurn { changed, attempted, next_ms }
+}
+
+/// Like `autosync_tick`, but opens a preemptible `ActivePull` instead of fetching all bodies
+/// synchronously so the desktop worker can interleave UI and service commands between messages.
+pub fn autosync_tick_interactive(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
+                                 profile_dir: str, now_ms: u64, mut active: ActivePull, rx: std.sync.Channel<Work>) -> AutoTurn
+    needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    fails { sqlite.SqliteError } {
+    if !sched.enabled || logins.len() == 0 || rx.is_closed() {
+        return AutoTurn { next_ms: now_ms + sched.interval_ms }
+    }
+    let path = post.path_state(mut db)?
+    if path.path == "Offline" {
+        return AutoTurn { next_ms: now_ms + sched.interval_ms }
+    }
+    let limited = path.limited()
+    let attempted = false
+    let changed = false
+    let (s_try, s_chg) = autosync_send_one(mut db, mut logins, mut sched, profile_dir, now_ms)?
+    if s_try { attempted = true }
+    if s_chg { changed = true }
+    let (f_try, f_chg) = autosync_flush_one(mut db, mut logins, mut sched, profile_dir, limited, now_ms)?
+    if f_try { attempted = true }
+    if f_chg { changed = true }
+    if !limited && active is .None {
+        let (p_try, p_chg) = active_pull_begin(mut db, mut logins, mut sched, profile_dir, now_ms, mut active, rx)?
         if p_try { attempted = true }
         if p_chg { changed = true }
     }

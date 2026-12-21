@@ -1,0 +1,594 @@
+/// Preemptible background IMAP/Gmail pull driven one message RTT at a time by `local_loop`
+/// whenever the UI/service command channel is empty. Keeps the provider connection open across
+/// intervening UI reads/writes and `ServiceAsk` requests while capping each session to
+/// `AUTOSYNC_PULL_ITEMS` so other accounts get fair round-robin turns.
+namespace crypt
+
+@derive(Copy)
+pub struct PullStep {
+    committed: bool = false
+    done: bool = false
+}
+
+pub enum ActivePull {
+    None
+    Imap {
+        account: str
+        login: SignIn
+        link: provider.ImapLink
+        place: provider.ImapPlace
+        reset: bool
+        batch: post.SyncBatch
+        size: u64
+        changes: Vec<provider.Change>
+        idx: u64
+        revisit: Vec<str>
+        ridx: u64
+        end: post.SyncEnd
+        result: Transfer
+        fetched: u64
+    }
+    Gmail {
+        account: str
+        login: SignIn
+        link: provider.GmailLink
+        batch: post.SyncBatch
+        size: u64
+        changes: Vec<provider.Change>
+        idx: u64
+        revisit: Vec<str>
+        ridx: u64
+        end: post.SyncEnd
+        result: Transfer
+        fetched: u64
+        has_more: bool
+    }
+}
+
+pub fn active_pull_close(move cur: ActivePull) needs { provider.MailWire, std.sys.Clock } {
+    match move cur {
+        .None => ()
+        .Imap { link, .. } => provider.ImapLink.close(move link)
+        .Gmail { link, .. } => provider.GmailLink.close(move link)
+    }
+}
+
+pub fn active_pull_replace(mut active: ActivePull, move next: ActivePull) needs { provider.MailWire, std.sys.Clock } {
+    std.mem.swap(mut next, mut active)
+    active_pull_close(move next)
+}
+
+pub fn active_pull_drop(mut active: ActivePull) needs { provider.MailWire, std.sys.Clock } {
+    active_pull_replace(mut active, ActivePull.None)
+}
+
+/// Persist any already-fetched open chunk before dropping the pull (leaving the stream
+/// checkpoint untouched so resuming is idempotent).
+pub fn active_pull_flush_close(mut db: sqlite.Db, move cur: ActivePull)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } {
+    match move cur {
+        .None => ()
+        .Imap { link, batch, result, .. } => {
+            if batch.items.len() > 0 {
+                let _ = try { let _ = pull_items(mut db, batch, mut result)?; () } catch { _ => () }
+            }
+            provider.ImapLink.close(move link)
+        }
+        .Gmail { link, batch, result, .. } => {
+            if batch.items.len() > 0 {
+                let _ = try { let _ = pull_items(mut db, batch, mut result)?; () } catch { _ => () }
+            }
+            provider.GmailLink.close(move link)
+        }
+    }
+}
+
+pub fn active_pull_flush_and_drop(mut db: sqlite.Db, mut active: ActivePull)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } {
+    let cur = ActivePull.None
+    std.mem.swap(mut cur, mut active)
+    active_pull_flush_close(mut db, move cur)
+}
+
+/// Return true if `work` could conflict with an open background pull (account/session/network
+/// changes). Normal UI reads, triage writes, draft edits, and `ServiceAsk` never conflict.
+pub fn active_pull_conflicts(active: ActivePull, work: Work) -> bool {
+    if active is .None { return false }
+    match work {
+        .SignInImap { .. } | .SignInGoogle { .. } | .SignInMicrosoft { .. }
+        | .MailboxChanges { .. } | .FolderRead { .. } | .Release { .. }
+        | .UploadDraft { .. } | .Import { .. } => true
+        .Command { json } => json.contains("\"RemoveAccount\"") || json.contains("\"SignOut\"")
+            || json.contains("\"CheckNow\"") || json.contains("\"Sync\"")
+            || json.contains("\"NetworkChanged\"")
+        _ => false
+    }
+}
+
+priv fn pull_err_reason(e: provider.ProviderError) -> str {
+    match e {
+        .Authorization => "SignIn"
+        .Tls => "Certificate"
+        .Offline => "Offline"
+        .Refused => "ServerRefusing"
+        _ => "Other"
+    }
+}
+
+fn pull_record_ok(mut sched: AutoSync, account: str, kind: str, skip_meta: bool, has_more: bool, now_ms: u64) {
+    let idx = pace_index(mut sched, account)
+    sched.paces[idx].failures = 0
+    sched.paces[idx].last_sync_ms = now_ms
+    if !skip_meta { sched.paces[idx].last_meta_ms = now_ms }
+    if has_more {
+        sched.paces[idx].next_sync_ms = now_ms + AUTOSYNC_RESUME_MS
+    } else if !sched.paces[idx].nudged {
+        sched.paces[idx].next_sync_ms = now_ms + autosync_interval_for(sched, kind, sched.paces[idx].idle_active)
+    }
+}
+
+priv fn pull_record_paused(mut sched: AutoSync, account: str, now_ms: u64) {
+    let idx = pace_index(mut sched, account)
+    sched.paces[idx].failures = 0
+    sched.paces[idx].next_sync_ms = now_ms + AUTOSYNC_RESUME_MS
+}
+
+fn pull_record_err(mut sched: AutoSync, account: str, now_ms: u64) {
+    let idx = pace_index(mut sched, account)
+    sched.paces[idx].failures += 1
+    sched.paces[idx].next_sync_ms = now_ms + autosync_backoff_ms(sched.paces[idx].failures)
+}
+
+/// Flush an open chunk at the smaller interactive threshold (`AUTOSYNC_PULL_CHUNK`).
+priv fn pull_step_chunk(mut db: sqlite.Db, mut batch: post.SyncBatch, mut result: Transfer, mut size: u64) -> bool
+    needs { sqlite.SqliteSys, std.sys.Clock, std.sys.Time } fails { sqlite.SqliteError, post.Fault } {
+    if batch.items.len() < AUTOSYNC_PULL_CHUNK && size < AUTOSYNC_PULL_CHUNK_BYTES { return false }
+    pull_items(mut db, batch, mut result)?
+    batch.reset = false
+    batch.items.clear()
+    size = 0
+    true
+}
+
+priv fn active_open_imap(mut db: sqlite.Db, login: SignIn) -> (bool, ActivePull)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let server = provider.MailServer { host: login.host.clone(), port: login.port }
+    let auth = login_auth(login.username, login.secret, login.oauth)
+    let link = provider.imap_open(server, auth, autosync_wire_limits(), provider.ImapLimits {})?
+    errdefer provider.ImapLink.close(move link)
+    prepare_pull(mut db, login)?
+    let result = Transfer {}
+    let places: Vec<post.Place> = []
+    let selected = ""
+    let name = ""
+    for folder in link.folders() {
+        if !provider.imap_folder_selectable(folder) { continue }
+        let role = folder_role(folder)
+        let chosen = folder.name == login.folder || (role is .Inbox && login.folder.eq_ignore_ascii_case("INBOX"))
+        let key = if role is .Inbox { "INBOX" } else { post.sha256_hex(folder.name) }
+        if chosen { selected = key.clone(); name = folder.name.clone() }
+        places.push(post.Place { key, remote: folder.name.clone(), name: folder.name.clone(), role })
+    }
+    if selected == "" { fail provider.ProviderError.Gone }
+    result.labels = post.sync_places(mut db, login.account, places, false, wall_ms())?
+    let progress = post.sync_progress(mut db, login.account, selected)?
+    let known: Vec<provider.ImapSeen> = []
+    for row in post.sync_known(mut db, login.account, selected)? {
+        known.push(provider.ImapSeen { uid: row.uid, unread: row.unread, starred: row.starred })
+    }
+    for key in post.unreadable_known(mut db, login.account, selected)? {
+        if provider.imap_key_parts(key) is .Some(part) && part.validity == progress.validity && part.mailbox_key == selected {
+            known.push(provider.ImapSeen { uid: part.uid, unread: false, starred: false })
+        }
+    }
+    let checkpoint = if progress.resetting { "" } else { progress.checkpoint.clone() }
+    let pulled = link.sync(name, selected, checkpoint, known)?
+    if pulled.validity == 0 { fail provider.ProviderError.Protocol }
+    if pulled.reset && login.head_only { fail provider.ProviderError.InvalidCheckpoint }
+    let place = provider.ImapPlace { key: selected.clone(), mailbox: name, validity: pulled.validity }
+    let batch = post.SyncBatch { account: login.account.clone(), place: selected, validity: pulled.validity, reset: pulled.reset }
+    let revisit: Vec<str> = if pulled.reset || login.head_only { [] } else { post.unreadable_due(mut db, login.account, place.key, wall_ms(), login.retry)? }
+    let end = pull_end(pulled.page.end)
+    if pulled.page.changes.len() == 0 && revisit.len() == 0 {
+        batch.end = move end
+        pull_items(mut db, batch, mut result)?
+        post.transfer_options(mut db, login.account, login.send, login.write)?
+        post.sync_outcome(mut db, login.account, "", wall_ms())?
+        provider.ImapLink.close(move link)
+        return (false, .None)
+    }
+    let changes = pull_imap_newest_first(pulled.page.changes)
+    (false, .Imap {
+        account: login.account.clone(), login: login.clone(), link, place, reset: pulled.reset,
+        batch, size: 0, changes, idx: 0, revisit, ridx: 0, end, result, fetched: 0,
+    })
+}
+
+priv fn active_open_gmail(mut db: sqlite.Db, login: SignIn) -> (bool, ActivePull)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let link = provider.gmail_open(provider.GMAIL_API, autosync_wire_limits())?
+    errdefer provider.GmailLink.close(move link)
+    let profile = link.profile(login.secret)?
+    if !profile.address.eq_ignore_ascii_case(login.address) { fail provider.ProviderError.Authorization }
+    prepare_pull(mut db, login)?
+    if login.send && !login.skip_meta { google_senders(mut db, mut link, login)? }
+    let result = Transfer {}
+    if !login.skip_meta {
+        let places: Vec<post.Place> = []
+        for label in link.labels(login.secret)? {
+            let .Some(role) = gmail_role(label) else { continue }
+            places.push(post.Place { key: label.id.clone(), remote: label.id.clone(), name: label.name.clone(), role })
+        }
+        result.labels = post.sync_places(mut db, login.account, places, false, wall_ms())?
+    }
+    let progress = post.sync_progress(mut db, login.account, "")?
+    let cursor = if progress.cursor != "" { progress.cursor.clone() } else { progress.checkpoint.clone() }
+    let revisit: Vec<str> = if login.head_only { [] } else { post.unreadable_due(mut db, login.account, "", wall_ms(), login.retry)? }
+    if login.skip_meta && progress.cursor == "" && cursor != "" && profile.history_id != "" &&
+        cursor == profile.history_id && revisit.len() == 0 {
+        let batch = post.SyncBatch { account: login.account.clone(), reset: false, end: .Complete(cursor) }
+        pull_items(mut db, batch, mut result)?
+        post.transfer_options(mut db, login.account, login.send, login.write)?
+        post.sync_outcome(mut db, login.account, "", wall_ms())?
+        provider.GmailLink.close(move link)
+        return (false, .None)
+    }
+    let page = link.pull(login.secret, cursor, 100)?
+    let batch = post.SyncBatch { account: login.account.clone(), reset: cursor == "" }
+    if cursor == "" { revisit.clear() }
+    if !(page.end is .Complete(_)) { revisit.clear() }
+    let has_more = page.end is .More(_)
+    let end = pull_end(page.end)
+    if page.changes.len() == 0 && revisit.len() == 0 {
+        batch.end = move end
+        pull_items(mut db, batch, mut result)?
+        post.transfer_options(mut db, login.account, login.send, login.write)?
+        post.sync_outcome(mut db, login.account, "", wall_ms())?
+        provider.GmailLink.close(move link)
+        return (has_more, .None)
+    }
+    (has_more, .Gmail {
+        account: login.account.clone(), login: login.clone(), link,
+        batch, size: 0, changes: move page.changes, idx: 0, revisit, ridx: 0, end, result, fetched: 0, has_more,
+    })
+}
+
+/// Start one preemptible background pull for the next eligible account when `active` is `.None`.
+/// Returns `(attempted, changed)`.
+pub fn active_pull_begin(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
+                         profile_dir: str, now_ms: u64, mut active: ActivePull, rx: std.sync.Channel<Work>) -> (bool, bool)
+    needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    fails { sqlite.SqliteError } {
+    if !(active is .None) || rx.is_closed() { return (false, false) }
+    let .Some(login) = autosync_pick_pull(mut db, mut logins, mut sched, profile_dir, now_ms)? else {
+        return (false, false)
+    }
+    let account = login.account.clone()
+    let kind = login.kind.clone()
+    let skip_meta = login.skip_meta
+    let rev = post.revision(mut db)?
+    let opened: Result<(bool, ActivePull), str> = try {
+        let pair = if kind == "gmail" { active_open_gmail(mut db, login)? } else { active_open_imap(mut db, login)? }
+        .Ok(move pair)
+    } catch {
+        sqlite.SqliteError { kind: k, extended, offset, message } =>
+            fail sqlite.SqliteError { kind: k, extended, offset, message: message.clone() }
+        provider.ProviderError.Authorization => .Err("SignIn")
+        provider.ProviderError.Tls => .Err("Certificate")
+        provider.ProviderError.Offline => .Err("Offline")
+        provider.ProviderError.Refused => .Err("ServerRefusing")
+        _ => .Err("Other")
+    }
+    match move opened {
+        .Ok((has_more, next_active)) => {
+            let done_now = next_active is .None
+            active_pull_replace(mut active, move next_active)
+            if done_now {
+                pull_record_ok(mut sched, account, kind, skip_meta, has_more, wall_ms())
+            }
+            (true, post.revision(mut db)? != rev)
+        }
+        .Err(reason) => {
+            let gone = rx.is_closed()
+            if !gone {
+                let _ = try { post.sync_outcome(mut db, account.clone(), reason, wall_ms())?; () } catch { _ => () }
+                pull_record_err(mut sched, account, wall_ms())
+            }
+            (true, !gone)
+        }
+    }
+}
+
+/// Execute at most one message-body network fetch (or up to 32 pure-metadata items) on `active`.
+pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: AutoSync,
+                        now_ms: u64, rx: std.sync.Channel<Work>) -> PullStep
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
+    fails { sqlite.SqliteError } {
+    if rx.is_closed() {
+        active_pull_flush_and_drop(mut db, mut active)
+        return PullStep { done: true }
+    }
+    let cur = ActivePull.None
+    std.mem.swap(mut cur, mut active)
+    match move cur {
+        .None => PullStep {}
+        .Imap { account, login, link, place, reset, batch, size, changes, idx, revisit, ridx, end, result, fetched } => {
+            let committed = false
+            let meta: u64 = 0
+            let paused = false
+            let err_reason: Option<str> = .None
+            while err_reason is .None && idx < changes.len() {
+                if fetched >= AUTOSYNC_PULL_ITEMS { paused = true; break }
+                let ch = changes[idx].clone()
+                idx += 1
+                match ch {
+                    .Present { key, .. } => {
+                        let got: Result<post.SyncItem, str> = try {
+                            let item = imap_item(mut link, place, key, mut size)?
+                            .Ok(move item)
+                        } catch {
+                            e => .Err(pull_err_reason(e))
+                        }
+                        match move got {
+                            .Ok(item) => {
+                                fetched += 1
+                                batch.items.push(move item)
+                                if revisit.len() > 0 { skip_visited(mut revisit, key) }
+                            }
+                            .Err(r) => { err_reason = .Some(r); break }
+                        }
+                        break
+                    }
+                    .Flags { key, unread, starred } => {
+                        try {
+                            if post.copy_cid(mut db, account, key)? is .Some(_) {
+                                batch.items.push(post.SyncItem.Flags { key: key.clone(), unread, starred })
+                            }
+                        } catch {
+                            sqlite.SqliteError { kind: k, extended, offset, message } => {
+                                provider.ImapLink.close(move link)
+                                fail sqlite.SqliteError { kind: k, extended, offset, message: message.clone() }
+                            }
+                        }
+                        meta += 1
+                        if meta >= 32 { break }
+                    }
+                    .Removed { key } => {
+                        if !reset { batch.items.push(post.SyncItem.Removed(key.clone())) }
+                        if revisit.len() > 0 { skip_visited(mut revisit, key) }
+                        meta += 1
+                        if meta >= 32 { break }
+                    }
+                    _ => { err_reason = .Some("Other"); break }
+                }
+            }
+            if err_reason is .None && !paused && idx >= changes.len() && ridx < revisit.len() {
+                if fetched >= AUTOSYNC_PULL_ITEMS {
+                    paused = true
+                } else {
+                    let key = revisit[ridx].clone()
+                    ridx += 1
+                    let got: Result<post.SyncItem, str> = try {
+                        let item = imap_item(mut link, place, key, mut size)?
+                        .Ok(move item)
+                    } catch {
+                        e => .Err(pull_err_reason(e))
+                    }
+                    match move got {
+                        .Ok(item) => { fetched += 1; batch.items.push(move item) }
+                        .Err(r) => { err_reason = .Some(r) }
+                    }
+                }
+            }
+            if err_reason is .Some(reason) {
+                if batch.items.len() > 0 {
+                    let _ = try { let _ = pull_items(mut db, batch, mut result)?; () } catch { _ => () }
+                }
+                provider.ImapLink.close(move link)
+                if !rx.is_closed() {
+                    let _ = try { post.sync_outcome(mut db, account.clone(), reason, now_ms)?; () } catch { _ => () }
+                    pull_record_err(mut sched, account, now_ms)
+                }
+                return PullStep { committed, done: true }
+            }
+            let finished = !paused && idx >= changes.len() && ridx >= revisit.len()
+            if finished || paused {
+                let save_ok = try {
+                    if finished {
+                        batch.end = move end
+                        pull_items(mut db, batch, mut result)?
+                        post.transfer_options(mut db, account.clone(), login.send, login.write)?
+                        post.sync_outcome(mut db, account.clone(), "", now_ms)?
+                        committed = true
+                    } else if batch.items.len() > 0 {
+                        pull_items(mut db, batch, mut result)?
+                        committed = true
+                    }
+                    true
+                } catch {
+                    sqlite.SqliteError { kind: k, extended, offset, message } => {
+                        provider.ImapLink.close(move link)
+                        fail sqlite.SqliteError { kind: k, extended, offset, message: message.clone() }
+                    }
+                    _ => false
+                }
+                provider.ImapLink.close(move link)
+                if !save_ok {
+                    let _ = try { post.sync_outcome(mut db, account.clone(), "Other", now_ms)?; () } catch { _ => () }
+                    pull_record_err(mut sched, account, now_ms)
+                } else if finished {
+                    pull_record_ok(mut sched, account, login.kind, login.skip_meta, false, now_ms)
+                } else {
+                    pull_record_paused(mut sched, account, now_ms)
+                }
+                return PullStep { committed, done: true }
+            }
+            let chunk_ok = try {
+                if pull_step_chunk(mut db, mut batch, mut result, mut size)? { committed = true }
+                true
+            } catch {
+                sqlite.SqliteError { kind: k, extended, offset, message } => {
+                    provider.ImapLink.close(move link)
+                    fail sqlite.SqliteError { kind: k, extended, offset, message: message.clone() }
+                }
+                _ => false
+            }
+            if !chunk_ok {
+                provider.ImapLink.close(move link)
+                pull_record_err(mut sched, account, now_ms)
+                return PullStep { committed, done: true }
+            }
+            active_pull_replace(mut active, ActivePull.Imap { account, login, link, place, reset, batch, size, changes, idx, revisit, ridx, end, result, fetched })
+            PullStep { committed, done: false }
+        }
+        .Gmail { account, login, link, batch, size, changes, idx, revisit, ridx, end, result, fetched, has_more } => {
+            let committed = false
+            let meta: u64 = 0
+            let paused = false
+            let err_reason: Option<str> = .None
+            while err_reason is .None && idx < changes.len() {
+                if fetched >= AUTOSYNC_PULL_ITEMS { paused = true; break }
+                let ch = changes[idx].clone()
+                idx += 1
+                if revisit.len() > 0 {
+                    match ch {
+                        .Removed { key } | .Touched { key } | .Present { key, .. } | .Placements { key, .. } => skip_visited(mut revisit, key)
+                        _ => ()
+                    }
+                }
+                match ch {
+                    .Removed { key } => {
+                        batch.items.push(post.SyncItem.Removed(key.clone()))
+                        meta += 1
+                        if meta >= 32 { break }
+                    }
+                    .Present { key, .. } | .Touched { key } => {
+                        let known = try { post.copy_cid(mut db, account, key)? is .Some(_) } catch {
+                            sqlite.SqliteError { kind: k, extended, offset, message } => {
+                                provider.GmailLink.close(move link)
+                                fail sqlite.SqliteError { kind: k, extended, offset, message: message.clone() }
+                            }
+                        }
+                        let got: Result<post.SyncItem, str> = try {
+                            let item = google_item(mut link, login.secret, key, known, mut size)?
+                            .Ok(move item)
+                        } catch {
+                            e => .Err(pull_err_reason(e))
+                        }
+                        match move got {
+                            .Ok(item) => { fetched += 1; batch.items.push(move item) }
+                            .Err(r) => { err_reason = .Some(r); break }
+                        }
+                        break
+                    }
+                    .Placements { key, places, unread, starred } => {
+                        let known = try { post.copy_cid(mut db, account, key)? is .Some(_) } catch {
+                            sqlite.SqliteError { kind: k, extended, offset, message } => {
+                                provider.GmailLink.close(move link)
+                                fail sqlite.SqliteError { kind: k, extended, offset, message: message.clone() }
+                            }
+                        }
+                        if known {
+                            batch.items.push(post.SyncItem.Placed { key: key.clone(), places: places.clone(), unread, starred })
+                            meta += 1
+                            if meta >= 32 { break }
+                        } else {
+                            let got: Result<post.SyncItem, str> = try {
+                                let item = google_item(mut link, login.secret, key, false, mut size)?
+                                .Ok(move item)
+                            } catch {
+                                e => .Err(pull_err_reason(e))
+                            }
+                            match move got {
+                                .Ok(item) => { fetched += 1; batch.items.push(move item) }
+                                .Err(r) => { err_reason = .Some(r); break }
+                            }
+                            break
+                        }
+                    }
+                    _ => { err_reason = .Some("Other"); break }
+                }
+            }
+            if err_reason is .None && !paused && idx >= changes.len() && ridx < revisit.len() {
+                if fetched >= AUTOSYNC_PULL_ITEMS {
+                    paused = true
+                } else {
+                    let key = revisit[ridx].clone()
+                    ridx += 1
+                    let got: Result<post.SyncItem, str> = try {
+                        let item = google_item(mut link, login.secret, key, false, mut size)?
+                        .Ok(move item)
+                    } catch {
+                        e => .Err(pull_err_reason(e))
+                    }
+                    match move got {
+                        .Ok(item) => { fetched += 1; batch.items.push(move item) }
+                        .Err(r) => { err_reason = .Some(r) }
+                    }
+                }
+            }
+            if err_reason is .Some(reason) {
+                if batch.items.len() > 0 {
+                    let _ = try { let _ = pull_items(mut db, batch, mut result)?; () } catch { _ => () }
+                }
+                provider.GmailLink.close(move link)
+                if !rx.is_closed() {
+                    let _ = try { post.sync_outcome(mut db, account.clone(), reason, now_ms)?; () } catch { _ => () }
+                    pull_record_err(mut sched, account, now_ms)
+                }
+                return PullStep { committed, done: true }
+            }
+            let finished = !paused && idx >= changes.len() && ridx >= revisit.len()
+            if finished || paused {
+                let save_ok = try {
+                    if finished {
+                        batch.end = move end
+                        pull_items(mut db, batch, mut result)?
+                        post.transfer_options(mut db, account.clone(), login.send, login.write)?
+                        post.sync_outcome(mut db, account.clone(), "", now_ms)?
+                        committed = true
+                    } else if batch.items.len() > 0 {
+                        pull_items(mut db, batch, mut result)?
+                        committed = true
+                    }
+                    true
+                } catch {
+                    sqlite.SqliteError { kind: k, extended, offset, message } => {
+                        provider.GmailLink.close(move link)
+                        fail sqlite.SqliteError { kind: k, extended, offset, message: message.clone() }
+                    }
+                    _ => false
+                }
+                provider.GmailLink.close(move link)
+                if !save_ok {
+                    let _ = try { post.sync_outcome(mut db, account.clone(), "Other", now_ms)?; () } catch { _ => () }
+                    pull_record_err(mut sched, account, now_ms)
+                } else if finished {
+                    pull_record_ok(mut sched, account, login.kind, login.skip_meta, has_more, now_ms)
+                } else {
+                    pull_record_paused(mut sched, account, now_ms)
+                }
+                return PullStep { committed, done: true }
+            }
+            let chunk_ok = try {
+                if pull_step_chunk(mut db, mut batch, mut result, mut size)? { committed = true }
+                true
+            } catch {
+                sqlite.SqliteError { kind: k, extended, offset, message } => {
+                    provider.GmailLink.close(move link)
+                    fail sqlite.SqliteError { kind: k, extended, offset, message: message.clone() }
+                }
+                _ => false
+            }
+            if !chunk_ok {
+                provider.GmailLink.close(move link)
+                pull_record_err(mut sched, account, now_ms)
+                return PullStep { committed, done: true }
+            }
+            active_pull_replace(mut active, ActivePull.Gmail { account, login, link, batch, size, changes, idx, revisit, ridx, end, result, fetched, has_more })
+            PullStep { committed, done: false }
+        }
+    }
+}

@@ -154,8 +154,9 @@ priv fn exchange_mail(mut db: sqlite.Db, login: SignIn, pull: bool, pick: Option
             fail post.Fault { kind: .ReadOnly }
         }
     }
+    let limits = if login.background { autosync_wire_limits() } else { provider.WireLimits {} }
     if login.kind == "gmail" {
-        let link = provider.gmail_open(provider.GMAIL_API, provider.WireLimits {})?
+        let link = provider.gmail_open(provider.GMAIL_API, limits)?
         defer provider.GmailLink.close(move link)
         let profile = link.profile(login.secret)?
         if !profile.address.eq_ignore_ascii_case(login.address) { fail provider.ProviderError.Authorization }
@@ -171,7 +172,7 @@ priv fn exchange_mail(mut db: sqlite.Db, login: SignIn, pull: bool, pick: Option
         if pull || login.write {
             let server = provider.MailServer { host: login.host.clone(), port: login.port }
             let auth = login_auth(login.username, login.secret, login.oauth)
-            let link = provider.imap_open(server, auth, provider.WireLimits {}, provider.ImapLimits {})?
+            let link = provider.imap_open(server, auth, limits, provider.ImapLimits {})?
             defer provider.ImapLink.close(move link)
             if pull {
                 prepare_pull(mut db, login)?

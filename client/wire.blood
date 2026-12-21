@@ -414,6 +414,31 @@ fn wire_retired(mut s: Shell, r: Req) -> bool {
     true
 }
 
+/// Pure read/background requests safe to discard immediately when quitting.
+pub fn wire_is_read(kind: ReqKind) -> bool {
+    match kind {
+        .Directory | .View { .. } | .Search { .. } | .ServerQuery { .. } | .Reader { .. }
+        | .FindHere { .. } | .Hydrate { .. } | .Pictures { .. } | .CheckMail
+        | .InboxCheck { .. } | .Foreground { .. } | .Network { .. } | .People { .. }
+        | .TaskPage { .. } | .FolderRead { .. } | .DraftRows { .. } | .Discover { .. }
+        | .LaterPage { .. } | .LaterNames { .. } | .Files { .. } | .Look { .. }
+        | .Beacon { .. } | .Jump { .. } | .DateJump { .. } | .Know { .. }
+        | .ExportVcard | .PickSearch { .. } | .Find { .. } | .GetDraft { .. }
+        | .ContinueDraft { .. } => true
+        _ => false
+    }
+}
+
+/// Remove queued read-only requests during shutdown while keeping user mutations and draft saves.
+pub fn wire_drop_reads(mut s: Shell) {
+    let keep: Vec<Req> = []
+    for r in s.net.queue {
+        let drop_begin = !s.draft.dirty && (r.kind is .BeginDraft { .. })
+        if !drop_begin && !wire_is_read(r.kind) { keep.push(r.clone()) }
+    }
+    s.net.queue = move keep
+}
+
 pub fn wire_pop(mut s: Shell) -> Option<str> {
     if s.net.flying is .Some(_) { return .None }
     while s.net.queue.len() > 0 {

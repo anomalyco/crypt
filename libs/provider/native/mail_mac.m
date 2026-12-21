@@ -14,6 +14,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <time.h>
@@ -79,6 +80,7 @@ typedef struct {
 static pthread_mutex_t g_registry_lock = PTHREAD_MUTEX_INITIALIZER;
 static MailSlot g_slots[MAIL_SLOTS];
 static uint64_t g_next = 1;
+static _Atomic uint64_t g_cancel_gen = 0;
 
 static MailSlot *mail_reserve(void) {
     MailSlot *slot = NULL;
@@ -224,10 +226,16 @@ static uint64_t mail_deadline(uint64_t ms) {
 // All predicates and completion flags are inspected under the stream lock. A wakeup
 // (including a timed wait racing with a callback) always rechecks the predicate.
 static uint32_t mail_wait_locked(BloodCryptMailStream *s, uint64_t deadline, bool (^pending)(void)) {
+    uint64_t gen = atomic_load_explicit(&g_cancel_gen, memory_order_acquire);
     while (!s->fault && pending()) {
+        if (atomic_load_explicit(&g_cancel_gen, memory_order_acquire) != gen) {
+            return BLOOD_CRYPT_MAIL_CLOSED;
+        }
         uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         if (now >= deadline) return BLOOD_CRYPT_MAIL_TIMEOUT;
         uint64_t left = deadline - now;
+        uint64_t slice = 250ULL * NSEC_PER_MSEC;
+        if (left > slice) left = slice;
         struct timespec delay = { (time_t)(left / NSEC_PER_SEC), (long)(left % NSEC_PER_SEC) };
         int rc = pthread_cond_timedwait_relative_np(&s->changed, &s->lock, &delay);
         if (rc && rc != ETIMEDOUT && rc != EINTR) return BLOOD_CRYPT_MAIL_FAILED;
@@ -833,5 +841,27 @@ void blood_crypt_mail_close(uint64_t conn) {
         mail_fail_locked(s, BLOOD_CRYPT_MAIL_CLOSED);
         pthread_cond_broadcast(&s->changed);
         pthread_mutex_unlock(&s->lock);
+    }
+}
+
+void blood_crypt_mail_cancel_all(void) {
+    atomic_fetch_add_explicit(&g_cancel_gen, 1, memory_order_acq_rel);
+    @autoreleasepool {
+        BloodCryptMailStream * __strong snap[MAIL_SLOTS];
+        size_t count = 0;
+        pthread_mutex_lock(&g_registry_lock);
+        for (size_t i = 0; i < MAIL_SLOTS; i++) {
+            if (g_slots[i].stream) {
+                snap[count++] = g_slots[i].stream;
+            }
+        }
+        pthread_mutex_unlock(&g_registry_lock);
+        for (size_t i = 0; i < count; i++) {
+            BloodCryptMailStream *s = snap[i];
+            pthread_mutex_lock(&s->lock);
+            mail_fail_locked(s, BLOOD_CRYPT_MAIL_CLOSED);
+            pthread_cond_broadcast(&s->changed);
+            pthread_mutex_unlock(&s->lock);
+        }
     }
 }

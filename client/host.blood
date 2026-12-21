@@ -82,19 +82,20 @@ priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { Native
                 notice(mut s, "{\"type\":\"ready\"}")
             }
         }
+        .Checked { result } => {
+            p.checking = false
+            let v = json_value(result)
+            let next = wire_num(v, "next")
+            if next != 0 { s.next_incoming = next }
+            let ok = word(v, "ok")
+            if ok == "Changed" { red_refresh(mut s) }
+            else if ok == "NoChange" { request(mut s, .Directory) }
+        }
         .Answer { result } => {
             p.waiting = false
             if p.resuming {
                 p.resuming = false
                 place_received(mut s, result)
-            } else if p.checking {
-                p.checking = false
-                let v = json_value(result)
-                let next = wire_num(v, "next")
-                if next != 0 { s.next_incoming = next }
-                let ok = word(v, "ok")
-                if ok == "Changed" { red_refresh(mut s) }
-                else if ok == "NoChange" { request(mut s, .Directory) }
             } else if p.setup_ticket != 0 {
                 let ticket = p.setup_ticket
                 p.setup_ticket = 0
@@ -115,6 +116,7 @@ priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { Native
         .Stopped { fault } => {
             p.fault = fault.clone()
             p.reconnecting = false
+            p.checking = false
             if !p.waiting && s.net.queue.len() == 0 { notice(mut s, "{\"type\":\"stopped\"}") }
         }
     }
@@ -140,7 +142,7 @@ priv fn pump(mut p: Pump, mut s: Shell, mut w: ui.slab.Window<Act>, tx: std.sync
                     w.invalidate()
                     continue
                 }
-                .Err(.Closed) => p.fault = "Closed"
+                .Err(.Closed) => { p.fault = "Closed"; p.checking = false }
                 .Err(.Empty) => ()
             }
         }
@@ -205,12 +207,6 @@ priv fn pump(mut p: Pump, mut s: Shell, mut w: ui.slab.Window<Act>, tx: std.sync
                 let path = move p.import_path
                 p.import_path = ""
                 Work.Import { path }
-            } else if !blocking && p.fault == "" && s.automatic && s.clock.now_ms >= s.next_incoming &&
-                !s.draft.dirty && !s.setup.open && s.net.queue.len() == 0 && !s.net.down &&
-                s.dir.network != "Offline" {
-                s.next_incoming = s.clock.now_ms + AUTOSYNC_INTERVAL_MS
-                p.checking = true
-                Work.CheckIncoming
             } else {
                 let .Some(json) = pop_request(mut s) else { return true }
                 if s.net.flying is .Some(r) && r.kind is .FolderRead { account, folder, .. } {
@@ -236,7 +232,27 @@ priv fn pump(mut p: Pump, mut s: Shell, mut w: ui.slab.Window<Act>, tx: std.sync
                 } else { Work.Command { json } }
             }
             p.waiting = true
-            if p.fault.len() == 0 && tx.try_send(command) is .Err(_) { p.fault = "Closed" }
+            if p.fault.len() == 0 {
+                match tx.try_send(command) {
+                    .Ok(_) => ()
+                    .Err(.Closed) => p.fault = "Closed"
+                    .Err(.Full) => {
+                        receive_mail(mut p, mut s, .Answer { result: "{\"err\":\"Busy\"}" })
+                        w.invalidate()
+                        return !blocking
+                    }
+                }
+            }
+        }
+        // Dispatch background autosync independently of `p.waiting` so user commands never stall
+        // behind a periodic check.
+        if !blocking && !p.checking && !p.waiting && p.fault == "" && s.automatic &&
+            s.clock.now_ms >= s.next_incoming && !s.draft.dirty && !s.setup.open &&
+            s.net.queue.len() == 0 && !s.net.down && s.dir.network != "Offline" {
+            if tx.try_send(Work.CheckIncoming) is .Ok(_) {
+                s.next_incoming = s.clock.now_ms + AUTOSYNC_INTERVAL_MS
+                p.checking = true
+            }
         }
         if p.fault.len() > 0 {
             let result = "{\"err\":${std.json.encode(p.fault)}}"
@@ -543,7 +559,7 @@ priv fn crypt_poll_live(live_box: u64, wait_ms: u64, mut into: [ui.HostEvent], b
 
 pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str>, writable: Vec<str>, mut sh: ui.WindowShell,
     tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, fetch: std.sync.Sink<PhotoJob>, loaded: std.sync.Channel<PhotoReply>, ntx: std.sync.Sink<NativeJob>, nrx: std.sync.Channel<NativeReply>)
-    -> u8 needs { ui.WindowHost, NativeDesktop, NativeKeychain, std.sys.Time, std.sys.Zone, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random } {
+    -> u8 needs { ui.WindowHost, NativeDesktop, NativeKeychain, provider.NativeMail, std.sys.Time, std.sys.Zone, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random } {
     let s = start()
     s.setup.google.bundled = kc_bundled_google_id() != "" && kc_bundled_google_secret() != ""
     s.setup.microsoft.bundled = kc_bundled_ms_id() != ""
@@ -616,6 +632,8 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
     let launch_cite = l.cite != ""
     let incoming_mail = std.os.macos()
     let closing = false
+    let closing_at: u64 = 0
+    let quit_presses: u64 = 0
     let writing = false
     let in_body = false
     let keep_at = today + 2000
@@ -796,24 +814,45 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
             w.invalidate()
         }
         if !closing && l.mode is .Window && esc_open_pending(mut s, mut esc_dir) { w.invalidate() }
-        if closing && !p.waiting && !p.reconnecting && s.net.queue.len() == 0 {
-            if !s.draft.dirty && !s.draft.saving && !s.draft.filing {
-                crash_draft_clear(mut crash_draft)
+        if closing {
+            wire_drop_reads(mut s)
+            let flying_read = match s.net.flying {
+                .Some(r) => wire_is_read(r.kind)
+                .None => true
+            }
+            let must_finish = s.draft.dirty || s.draft.saving || s.draft.filing || p.file_active
+                || p.importing || (p.waiting && !p.resuming && !flying_read) || s.net.queue.len() > 0
+            let timed_out = closing_at != 0 && now >= closing_at + 2000
+            if !must_finish || quit_presses >= 2 || timed_out {
+                if s.draft.dirty || s.draft.saving || s.draft.filing {
+                    crash_draft.next_ms = 0
+                    crash_draft_turn(mut crash_draft, s, now, false)
+                } else {
+                    crash_draft_clear(mut crash_draft)
+                }
+                sh.set_visible(false)
                 if remember {
                     let _ = system_capture_frame(mut s, now)
                     let _ = place_keep(mut s, now, true, writing, in_body)
                 }
+                let _ = save_settings(s, settings, initial)
+                tx.close()
+                provider.NativeMail.cancel_all()
                 return 0
             }
-            // A save failed. Bring back the same composer, including the last
-            // keystroke, even when the native close button already hid it.
-            closing = false
-            s.automatic = s.prefs.auto_sync && (s.online || s.setup.signed.len() != 0)
-            s.draft.open = true
-            s.draft.close_after_save = false
-            s.draft.fault = "Couldn’t save this draft. Try again before closing."
-            sh.set_visible(true)
-            w.invalidate()
+            if !p.waiting && !p.reconnecting && s.net.queue.len() == 0 {
+                // A save failed. Bring back the same composer, including the last
+                // keystroke, even when the native close button already hid it.
+                closing = false
+                closing_at = 0
+                quit_presses = 0
+                s.automatic = s.prefs.auto_sync && (s.online || s.setup.signed.len() != 0)
+                s.draft.open = true
+                s.draft.close_after_save = false
+                s.draft.fault = "Couldn’t save this draft. Try again before closing."
+                sh.set_visible(true)
+                w.invalidate()
+            }
         }
         // The text size the person chose is the window's own scale, taken before the frame is
         // laid out (text_size.blood). The Mac's window buttons keep their place on the screen,
@@ -845,7 +884,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
         // An import's filter file is chosen in the system's panel once the menu has gone.
         if !closing && rule_import_panel(mut s) { w.invalidate(); continue }
         if !closing && contact_panel(mut s, ntx) { w.invalidate(); continue }
-        let wait: u64 = if animating { 8 } else { 200 }
+        let wait: u64 = if animating { 8 } else if closing { 50 } else { 200 }
         let n = {
             let into = std.buf.slice_mut<ui.HostEvent>(mut ev, 0, 64)
             crypt_poll_live(live_box, wait, mut into, wall_ms(), mut s, mut w, mut sh)
@@ -933,16 +972,30 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
                 continue
             }
             if !route(mut s, mut w, mut sh, e) {
-                // Finish accepted work asynchronously: neither a slow service
-                // nor a final save may block the window's event loop.
+                // Finish pending writes briefly without blocking Cmd+Q on reads or background sync.
+                quit_presses += 1
                 w.quit = false
                 if s.setup.open { setup_close(mut s) }
-                if !closing { writing = s.draft.open && !s.draft.sending; in_body = s.in_body }
-                if !closing && s.draft.open && !s.draft.sending {
-                    ui.slab.dispatch(mut w, mut s, Act.DraftClose)
+                if !closing {
+                    writing = s.draft.open && !s.draft.sending
+                    in_body = s.in_body
+                    if s.draft.open && !s.draft.sending {
+                        ui.slab.dispatch(mut w, mut s, Act.DraftClose)
+                    }
+                    s.automatic = false
+                    closing = true
+                    closing_at = wall_ms()
+                    wire_drop_reads(mut s)
+                    let dirty_close = s.draft.dirty || s.draft.saving || s.draft.filing || p.file_active
+                    if dirty_close {
+                        provider.NativeMail.cancel_all()
+                    } else {
+                        sh.set_visible(false)
+                    }
+                } else if quit_presses >= 2 {
+                    provider.NativeMail.cancel_all()
+                    sh.set_visible(false)
                 }
-                s.automatic = false
-                closing = true
                 break
             }
         }

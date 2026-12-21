@@ -48,6 +48,7 @@ pub enum MailEvent {
     Ready
     Sessions { online: bool, authorized: Vec<str>, incoming: Vec<str>, writable: Vec<str>, signed: Vec<str>, blocked: Vec<str> }
     Answer { result: str }
+    Checked { result: str }
     Notice { frame: str }
     GoogleVisit { ticket: u64, url: str }
     GoogleConfirm { ticket: u64 }
@@ -245,8 +246,27 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
             svc_open = true
         }
     }
+    let active = ActivePull.None
+    defer active_pull_flush_close(mut db, move active)
     loop {
+        if !(active is .None) && rx.len() == 0 && !rx.is_closed() {
+            let step = active_pull_step(mut db, mut active, mut sched, wall_ms(), rx)?
+            if step.committed {
+                svc_rev = post.revision(mut db)?
+                if host != 0 && !emit_mail(tx, host, .Notice { frame: "{\"type\":\"refresh_required\"}" }) { break }
+            }
+            if step.done {
+                let end_path = post.path_state(mut db)?
+                due = autosync_next_wake(mut db, logins, sched, next_mail(mut db, mut age)?)?
+                if host != 0 && tx.send(.WakeAt { at: sign_in_wake(logins, due, end_path.path == "Offline") }) is .Err(_) { break }
+            }
+            continue
+        }
         let work = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
+        if active_pull_conflicts(active, work) {
+            active_pull_flush_and_drop(mut db, mut active)
+            svc_rev = post.revision(mut db)?
+        }
         let _ = idle_drain(idle_ev, mut sched, wall_ms())
         advance_mail(mut db, mut age, due)?
         if !expire_sign_ins(mut db, profile_dir, mut logins, tx, host)? { return }
@@ -255,11 +275,20 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
             .Reconnect => continue
             .ResumeDraft { owner, id } => place_draft(mut db, owner, id)
             .CheckIncoming => {
-                if demo { "{\"ok\":\"Idle\",\"next\":0}" }
+                let checked = if demo { "{\"ok\":\"Idle\",\"next\":0}" }
                 else {
                     sched.enabled = true
-                    autosync_turn_json(autosync_tick(mut db, mut logins, mut sched, profile_dir, wall_ms())?)
+                    autosync_turn_json(autosync_tick_interactive(mut db, mut logins, mut sched, profile_dir, wall_ms(), mut active, rx)?)
                 }
+                let _ = idle_drain(idle_ev, mut sched, wall_ms())
+                let end_path = post.path_state(mut db)?
+                idle_reconcile(mut idle_state, idle_ctl, logins, sched.enabled && !demo && !setup && host != 0 && end_path.path != "Offline" && !end_path.limited())
+                due = autosync_next_wake(mut db, logins, sched, next_mail(mut db, mut age)?)?
+                svc_rev = post.revision(mut db)?
+                if host != 0 && tx.send(.WakeAt { at: sign_in_wake(logins, due, end_path.path == "Offline") }) is .Err(_) { break }
+                if !emit_mail(tx, host, .Checked { result: checked }) { break }
+                if images { photo_arrivals(mut db, mut seen, tx, host) }
+                continue
             }
             .FolderRead { account, folder } => if demo { "{\"err\":\"Invalid\"}" } else {
                 let answer = read_folder(mut db, logins, account, folder)
@@ -410,7 +439,10 @@ priv fn service_loop(endpoint: str, grant: str, rx: std.sync.Channel<Work>, tx: 
                 } else { "{\"err\":\"Invalid\"}" }
                 if !emit_mail(tx, host, .Answer { result }) { break }
             }
-            .Ok(.LocalAnswer { .. }) | .Ok(.SignInApps { .. }) | .Ok(.ResumeDraft { .. }) | .Ok(.CheckIncoming) | .Ok(.FolderRead { .. }) | .Ok(.MailboxChanges { .. }) | .Ok(.UploadDraft { .. }) | .Ok(.Release { .. }) | .Ok(.ImapSettings { .. }) | .Ok(.SignInMicrosoft { .. }) | .Ok(.MicrosoftDecision { .. }) | .Ok(.SignInGoogle { .. }) | .Ok(.GoogleDecision { .. }) | .Ok(.SignInImap { .. }) | .Ok(.Import { .. }) => {
+            .Ok(.CheckIncoming) => {
+                if !emit_mail(tx, host, .Checked { result: "{\"ok\":\"Idle\",\"next\":0}" }) { break }
+            }
+            .Ok(.LocalAnswer { .. }) | .Ok(.SignInApps { .. }) | .Ok(.ResumeDraft { .. }) | .Ok(.FolderRead { .. }) | .Ok(.MailboxChanges { .. }) | .Ok(.UploadDraft { .. }) | .Ok(.Release { .. }) | .Ok(.ImapSettings { .. }) | .Ok(.SignInMicrosoft { .. }) | .Ok(.MicrosoftDecision { .. }) | .Ok(.SignInGoogle { .. }) | .Ok(.GoogleDecision { .. }) | .Ok(.SignInImap { .. }) | .Ok(.Import { .. }) => {
                 if !emit_mail(tx, host, .Answer { result: "{\"err\":\"Invalid\"}" }) { break }
             }
             .Ok(.Command { json: cmd }) => {
