@@ -25,6 +25,8 @@ pub struct SignIn {
     skip_meta: bool = false
     retry: bool = false
     page_limit: u64 = 0
+    item_limit: u64 = 0
+    background: bool = false
     send: bool
     write: bool
     folder: str

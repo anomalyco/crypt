@@ -278,17 +278,24 @@ static uint32_t resolve(const WCHAR *name, uint16_t port, uint64_t deadline, ADD
     return status;
 }
 
+static volatile LONG64 g_cancel_gen = 0;
+
 enum SocketWait { ForConnect, ForRead, ForWrite };
 
 static uint32_t wait_socket(SOCKET sock, enum SocketWait operation, uint64_t deadline) {
     // select shows a reset or closed peer only as readable. A blocked writer watches for
     // that too, or it would sit out its whole timeout on a dead connection.
     BOOL watch_peer = operation == ForWrite;
+    LONG64 gen = InterlockedCompareExchange64(&g_cancel_gen, 0, 0);
     for (;;) {
+        if (InterlockedCompareExchange64(&g_cancel_gen, 0, 0) != gen) {
+            return BLOOD_CRYPT_MAIL_CLOSED;
+        }
         fd_set ready = {1, {sock}};
         fd_set other = {1, {sock}};
         DWORD left = wait_ms(deadline);
         if (!left) return BLOOD_CRYPT_MAIL_TIMEOUT;
+        if (left > 250u) left = 250u;
         TIMEVAL timeout = {(long)(left / 1000u), (long)((left % 1000u) * 1000u)};
         int count;
         if (operation == ForRead) {
@@ -675,7 +682,6 @@ typedef struct {
 static SRWLOCK table_lock = SRWLOCK_INIT;
 static Slot table[ConnectionLimit];
 static uint64_t last_number;
-
 static Slot *reserve_slot(void) {
     Slot *slot = NULL;
     AcquireSRWLockExclusive(&table_lock);
@@ -959,4 +965,8 @@ void blood_crypt_mail_close(uint64_t conn) {
     }
     ReleaseSRWLockExclusive(&table_lock);
     if (slot) retire(slot, slot->stream);
+}
+
+void blood_crypt_mail_cancel_all(void) {
+    InterlockedIncrement64(&g_cancel_gen);
 }

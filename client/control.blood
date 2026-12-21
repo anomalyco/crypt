@@ -40,7 +40,7 @@ pub fn exchange(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, move c
             .Answer { result } => return .Some(result)
             .Stopped { .. } => return .None
             .GoogleVisit { .. } | .GoogleConfirm { .. } | .MicrosoftVisit { .. } | .MicrosoftConfirm { .. } |
-            .WarmImages { .. } | .Sessions { .. } | .Expired { .. } | .WakeAt { .. } | .IdleNudge | .Notice { .. } | .Ready => ()
+            .WarmImages { .. } | .Sessions { .. } | .Expired { .. } | .WakeAt { .. } | .IdleNudge | .Checked { .. } | .Notice { .. } | .Ready => ()
         }
     }
 }

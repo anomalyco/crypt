@@ -13,6 +13,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -83,6 +84,7 @@ static SSL_CTX *g_ssl_ctx = NULL;
 static pthread_mutex_t g_table_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct table_slot g_table[MAIL_MAX_CONNS];
 static uint64_t g_next_conn_id = 1;
+static _Atomic uint64_t g_cancel_gen = 0;
 
 static pthread_mutex_t g_lookup_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_active_lookups = 0;
@@ -423,7 +425,12 @@ static uint32_t map_ssl_failure(const struct mail_conn *c) {
 
 static int wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revents,
                    uint32_t *out_status) {
+    uint64_t gen = atomic_load_explicit(&g_cancel_gen, memory_order_acquire);
     for (;;) {
+        if (atomic_load_explicit(&g_cancel_gen, memory_order_acquire) != gen) {
+            *out_status = (uint32_t)BLOOD_CRYPT_MAIL_CLOSED;
+            return 0;
+        }
         uint64_t now = 0;
         if (!monotonic_now_ns(&now)) {
             *out_status = (uint32_t)BLOOD_CRYPT_MAIL_FAILED;
@@ -437,7 +444,7 @@ static int wait_fd(int fd, short events, uint64_t deadline_ns, short *out_revent
         if (rem_ms == 0) {
             rem_ms = 1;
         }
-        int timeout = (rem_ms > (uint64_t)INT_MAX) ? INT_MAX : (int)rem_ms;
+        int timeout = (rem_ms > 250ULL) ? 250 : (int)rem_ms;
 
         struct pollfd pfd;
         pfd.fd = fd;
@@ -1385,4 +1392,8 @@ void blood_crypt_mail_close(uint64_t conn) {
     if (to_close != NULL) {
         close_and_free_conn(to_close);
     }
+}
+
+void blood_crypt_mail_cancel_all(void) {
+    atomic_fetch_add_explicit(&g_cancel_gen, 1, memory_order_acq_rel);
 }

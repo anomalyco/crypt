@@ -1,6 +1,33 @@
 namespace crypt
 
 const RAW_LIMIT: u64 = 67_108_864
+pub const AUTOSYNC_PULL_ITEMS: u64 = 32
+pub const AUTOSYNC_PULL_CHUNK: u64 = 16
+pub const AUTOSYNC_PULL_CHUNK_BYTES: u64 = 4_194_304
+pub const AUTOSYNC_RESUME_MS: u64 = 2_000
+
+pub fn autosync_wire_limits() -> provider.WireLimits {
+    provider.WireLimits { connect_ms: 15_000, write_ms: 20_000, idle_ms: 30_000, total_ms: 45_000 }
+}
+
+/// Reorder IMAP changes so `.Present` entries are fetched newest-first (highest UID first),
+/// preserving `.Flags` and `.Removed` (disjoint UID sets from `imap_reconcile`).
+fn pull_imap_newest_first(changes: Vec<provider.Change>) -> Vec<provider.Change> {
+    let presents: Vec<provider.Change> = []
+    let others: Vec<provider.Change> = []
+    for ch in changes {
+        if ch is .Present { .. } { presents.push(ch.clone()) }
+        else { others.push(ch.clone()) }
+    }
+    let out: Vec<provider.Change> = Vec.with_capacity<provider.Change>(presents.len() + others.len())
+    let i = presents.len()
+    while i > 0 {
+        i -= 1
+        out.push(presents[i].clone())
+    }
+    for ch in others { out.push(ch.clone()) }
+    out
+}
 
 /// Decode on the connection owner. The provider's opaque key identifies the
 /// copy; the RFC Message-ID and References identify replies across folders.
@@ -121,10 +148,15 @@ fn pull_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut 
     let batch = post.SyncBatch { account: login.account.clone(), place: selected, validity: pulled.validity, reset: pulled.reset }
     let size: u64 = 0
     let revisit: Vec<str> = if pulled.reset || login.head_only { [] } else { post.unreadable_due(mut db, login.account, place.key, wall_ms(), login.retry)? }
-    for change in pulled.page.changes {
+    let changes = if login.item_limit != 0 { pull_imap_newest_first(pulled.page.changes) } else { pulled.page.changes.clone() }
+    let fetched: u64 = 0
+    let paused = false
+    for change in changes {
         match change {
             .Present { key, .. } => {
+                if login.item_limit != 0 && fetched >= login.item_limit { paused = true; break }
                 let item = imap_item(mut link, place, key, mut size)?
+                fetched += 1
                 batch.items.push(move item)
                 if revisit.len() > 0 { skip_visited(mut revisit, key) }
             }
@@ -144,10 +176,19 @@ fn pull_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut 
         }
         pull_chunk(mut db, mut batch, mut result, mut size)?
     }
-    for key in revisit {
-        let item = imap_item(mut link, place, key, mut size)?
-        batch.items.push(move item)
-        pull_chunk(mut db, mut batch, mut result, mut size)?
+    if !paused {
+        for key in revisit {
+            if login.item_limit != 0 && fetched >= login.item_limit { paused = true; break }
+            let item = imap_item(mut link, place, key, mut size)?
+            fetched += 1
+            batch.items.push(move item)
+            pull_chunk(mut db, mut batch, mut result, mut size)?
+        }
+    }
+    if paused {
+        if batch.items.len() > 0 { pull_items(mut db, batch, mut result)? }
+        result.complete = false
+        return
     }
     batch.end = pull_end(pulled.page.end)
     pull_items(mut db, batch, mut result)?

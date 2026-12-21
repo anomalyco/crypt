@@ -191,6 +191,7 @@ pub shareable extern service NativeMail {
     /// `status` `WIRE_OK` is the end of the stream.
     fn read(conn: u64, mut out: [u8], want: u64, timeout_ms: u64, mut status: u32) -> u64 = "blood_crypt_mail_read"
     fn close(conn: u64) = "blood_crypt_mail_close"
+    fn cancel_all() = "blood_crypt_mail_cancel_all"
 }
 
 /// `MailWire` over the operating system's TLS and trust evaluation.
