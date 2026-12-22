@@ -729,14 +729,19 @@ priv fn pnt_text<Msg>(mut v: ui.slab.View<Msg>, key: str, text: str, x: f32, top
     let mid = side >= 0.5 && s.size >= 6.0
     let left = (if mid { x - side } else { greater(0.0, x) }) + 0.02
     let wide = set + (if mid { 2.0 * side } else { PNT_AIR })
-    let style = ui.slab.Style { ink_color: .Some(ink), pad: ui.slab.Insets { left, top: y, right: wet.w - left - wide, bottom: wet.h - y - h } }
-    v.text_box(key, text, .Fill, .Fill, ui.slab.Font.aligned(size, s.slot, if mid { .Center } else { .Left }))
+    // Its box is its own and no more, moved there by a group: whoever has the page read to them, or presses it by a
+    // place on the screen, is told of the box, and one as large as the page would lie over every link.
+    let g = v.stack("$key@", .Fill, .Fill)
+    v.pad(ui.slab.Insets { left, top: y, right: 0.0, bottom: 0.0 })
+    let style = ui.slab.Style { ink_color: .Some(ink) }
+    v.text_box("t", text, .Fixed(wide), .Fixed(h), ui.slab.Font.aligned(size, s.slot, if mid { .Center } else { .Left }))
     v.style(style)
     if ink.a > 0.0 && pnt_faint(s) {
-        v.text_box("$key+", text, .Fill, .Fill, ui.slab.Font.aligned(size, s.slot, if mid { .Center } else { .Left }))
+        v.text_box("t+", text, .Fixed(wide), .Fixed(h), ui.slab.Font.aligned(size, s.slot, if mid { .Center } else { .Left }))
         v.style(style)
         v.decorative()
     }
+    v.end(move g)
 }
 
 /// Whether text in look `s` is set twice in one place. The toolkit does not thicken letters as Chrome does on a Mac, and of light
@@ -942,8 +947,8 @@ pub fn Page.mark_nodes(p: Page, m: Mark) -> u64 {
     }
 }
 
-/// The same for a stretch of text, which may be set twice (`pnt_faint`).
-pub fn Frag.nodes(f: Frag) -> u64 { (if f.dots { 1 } else { 0 }) + 2 + (if f.chips.n > 0 { 2 * f.chips.n.to_u64() } else { 0 }) }
+/// The same for a stretch of text: each one set is a group and its text, which may be set twice (`pnt_faint`).
+pub fn Frag.nodes(f: Frag) -> u64 { (if f.dots { 2 } else { 0 }) + 3 + (if f.chips.n > 0 { 1 + 3 * f.chips.n.to_u64() } else { 0 }) }
 
 /// The most nodes `draw` declares for this page and band. The toolkit stops the app when a frame has more than the
 /// window was given room for, so the host asks this before it declares a page and reserves as many.
