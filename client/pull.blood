@@ -5,13 +5,18 @@ pub const AUTOSYNC_PULL_ITEMS: u64 = 32
 pub const AUTOSYNC_PULL_CHUNK: u64 = 16
 pub const AUTOSYNC_PULL_CHUNK_BYTES: u64 = 4_194_304
 pub const AUTOSYNC_RESUME_MS: u64 = 2_000
+/// How long one listing of an IMAP mailbox serves, and how long it serves at least when new mail is announced.
+pub const PULL_LISTING_MS: u64 = 900_000
+pub const PULL_LISTING_MIN_MS: u64 = 120_000
 
 pub fn autosync_wire_limits() -> provider.WireLimits {
     provider.WireLimits { connect_ms: 15_000, write_ms: 20_000, idle_ms: 30_000, total_ms: 45_000 }
 }
 
 /// Reorder IMAP changes so `.Present` entries are fetched newest-first (highest UID first),
-/// preserving `.Flags` and `.Removed` (disjoint UID sets from `imap_reconcile`).
+/// after `.Flags` and `.Removed` (disjoint UID sets from `imap_reconcile`): those need no network, and a long
+/// listing must not put back, an hour later, what was read or starred since. Flags of a new UID have no copy yet
+/// and come with its body.
 fn pull_imap_newest_first(changes: Vec<provider.Change>) -> Vec<provider.Change> {
     let presents: Vec<provider.Change> = []
     let others: Vec<provider.Change> = []
@@ -20,12 +25,12 @@ fn pull_imap_newest_first(changes: Vec<provider.Change>) -> Vec<provider.Change>
         else { others.push(ch.clone()) }
     }
     let out: Vec<provider.Change> = Vec.with_capacity<provider.Change>(presents.len() + others.len())
+    for ch in others { out.push(ch.clone()) }
     let i = presents.len()
     while i > 0 {
         i -= 1
         out.push(presents[i].clone())
     }
-    for ch in others { out.push(ch.clone()) }
     out
 }
 
