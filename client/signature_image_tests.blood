@@ -147,6 +147,9 @@ test "signature image renders in Crypt paper reader without being hidden or fold
         open: true, state: TextState.Here, original: true, size: 1024,
     }
     rich_set(mut msg)
+    // A page's pictures are known once it is laid out.
+    let widths = page.Widths.new()
+    assert page_lay(mut msg, page.Pane { w: 720.0, pal: paper.palette(false) }, page.Faces {}, mut widths, page.TableMeasure {})
     assert msg.rich
     assert !msg.quote.found
     assert pic_wants(msg.doc).len() == 1
