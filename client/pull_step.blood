@@ -182,8 +182,7 @@ priv fn active_open_imap(mut db: sqlite.Db, login: SignIn) -> (bool, ActivePull)
             known.push(provider.ImapSeen { uid: part.uid, unread: false, starred: false })
         }
     }
-    let checkpoint = if progress.resetting { "" } else { progress.checkpoint.clone() }
-    let pulled = link.sync(name, selected, checkpoint, known)?
+    let pulled = link.sync(name, selected, imap_resume(progress), known)?
     if pulled.validity == 0 { fail provider.ProviderError.Protocol }
     if pulled.reset && login.head_only { fail provider.ProviderError.InvalidCheckpoint }
     let place = provider.ImapPlace { key: selected.clone(), mailbox: name, validity: pulled.validity }
@@ -513,7 +512,12 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                             e => .Err(pull_err_reason(e))
                         }
                         match move got {
-                            .Ok(item) => { fetched += 1; batch.items.push(move item) }
+                            .Ok(item) => {
+                                // A paused page is listed again from its start: only newly stored
+                                // mail counts, or it would stop at the same message every time.
+                                if item is .Mail(_) { fetched += 1 }
+                                batch.items.push(move item)
+                            }
                             .Err(r) => { err_reason = .Some(r); break }
                         }
                         break
