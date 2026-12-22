@@ -114,6 +114,12 @@ fn imap_item(mut link: provider.ImapLink, place: provider.ImapPlace, key: str, m
     received(key, parts.uid, "", move raw.bytes, raw.internal_ms ?? 0, raw.unread, raw.starred, [])
 }
 
+/// The checkpoint to sync from. An unfinished first listing has none yet: name its UIDVALIDITY
+/// alone, so what it already stored counts as known and only the rest is fetched.
+fn imap_resume(progress: post.SyncProgress) -> str {
+    if progress.resetting { "${progress.validity}:0:0" } else { progress.checkpoint.clone() }
+}
+
 fn pull_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut result: Transfer)
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
@@ -140,8 +146,7 @@ fn pull_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut 
             known.push(provider.ImapSeen { uid: part.uid, unread: false, starred: false })
         }
     }
-    let checkpoint = if progress.resetting { "" } else { progress.checkpoint.clone() }
-    let pulled = link.sync(name, selected, checkpoint, known)?
+    let pulled = link.sync(name, selected, imap_resume(progress), known)?
     if pulled.validity == 0 { fail provider.ProviderError.Protocol }
     if pulled.reset && login.head_only { fail provider.ProviderError.InvalidCheckpoint }
     let place = provider.ImapPlace { key: selected.clone(), mailbox: name, validity: pulled.validity }
