@@ -168,6 +168,7 @@ fn local_changes(mut db: sqlite.Db, mut logins: Vec<SignIn>, ask: ChangeRequest)
             return "{\"ok\":{\"MailboxChanges\":{\"applied\":${result.applied},\"incomplete\":${incomplete}}}}"
         } catch {
             sqlite.SqliteError { .. } => return "{\"err\":\"Storage\"}"
+            post.Fault { kind: .Busy, .. } => return "{\"err\":\"Busy\"}"
             post.Fault { .. } => return "{\"err\":\"Stale\"}"
             provider.ProviderError.Authorization => return "{\"err\":\"SignInNeeded\"}"
             _ => return "{\"err\":\"Offline\"}"

@@ -442,14 +442,16 @@ pub fn tr_begin(mut db: sqlite.Db, write: bool) needs { sqlite.SqliteSys } fails
     }
 }
 
-/// Ends a transport call's transaction; a commit that fails is rolled back and fails as itself.
-pub fn tr_commit(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+/// Ends a transport call's transaction; a commit that fails is rolled back, mapping lock
+/// contention to Busy and failing any other error as itself.
+pub fn tr_commit(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     try {
         db.exec("COMMIT")?
     } catch {
         err => {
             rollback_quiet(mut db)
-            fail err
+            if is_busy(err) { fail Fault { kind: .Busy } }
+            fail sqlite.SqliteError { kind: err.kind, extended: err.extended, offset: err.offset, message: err.message.clone() }
         },
     }
 }
@@ -589,6 +591,7 @@ pub fn forget_message(mut db: sqlite.Db, rid: i64, now_ms: u64) needs { sqlite.S
         thread = st.text(1)?
     }
     exec(mut db, "UPDATE intents SET state = 'gone', settled_ms = ?2 WHERE rid = ?1 AND state IN ('queued', 'sending', 'uncertain')", [.Int(rid), .UInt(now_ms)])?
+    exec(mut db, "DELETE FROM op_label_members WHERE rid = ?1", [.Int(rid)])?
     exec(mut db, "DELETE FROM search WHERE rowid = ?1", [.Int(rid)])?
     exec(mut db, "DELETE FROM messages WHERE rid = ?1", [.Int(rid)])?
     refresh_thread(mut db, account, thread)?

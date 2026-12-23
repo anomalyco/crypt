@@ -24,6 +24,7 @@ pub fn import_file(mut db: sqlite.Db, path: str) -> str needs { std.sys.Fs, std.
         post.import_original(mut db, mail, raw.view_of(), m.id, m.references, now)?
         "{\"ok\":\"Configured\"}"
     } catch {
+        post.Fault { kind: .Busy, .. } => "{\"err\":\"Busy\"}"
         post.Fault { .. } => invalid
         sqlite.SqliteError { .. } => "{\"err\":\"Storage\"}"
     }

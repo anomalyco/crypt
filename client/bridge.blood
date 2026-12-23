@@ -171,13 +171,16 @@ fn expire_sign_ins(mut db: sqlite.Db, profile_dir: str, mut logins: Vec<SignIn>,
             continue
         }
         let account = logins[i].account.clone()
-        let _ = try logins.remove(i)
-        try {
+        let busy = try {
             post.transfer_options(mut db, account, false, false)?
+            false
         } catch {
-            post.Fault { .. } => ()
+            post.Fault { kind: .Busy, .. } => true
+            post.Fault { .. } => false
             _ => ?
         }
+        if busy { i += 1; continue }
+        let _ = try logins.remove(i)
         post.sync_outcome(mut db, account, "SignIn", now)?
         if !emit_mail(tx, host, .Expired { account }) { return false }
     }

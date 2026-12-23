@@ -249,7 +249,7 @@ pub fn sender_allowed(mut db: sqlite.Db, account: str, address: str) -> bool
 pub fn refresh_senders(mut db: sqlite.Db, account: str, senders: Vec<SenderAddress>, pending: Vec<str>, listed: bool)
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     if senders.len() + pending.len() > 256 || (!listed && senders.len() + pending.len() != 0) { fail invalid() }
-    db.exec("BEGIN IMMEDIATE")?
+    tr_begin(mut db, true)?
     errdefer rollback_quiet(mut db)
     let .Some(own) = find_text(mut db, "SELECT address FROM accounts WHERE id=?1 AND kind='gmail'", [.Text(account.clone())])? else { fail invalid() }
     let chosen = false
@@ -299,7 +299,7 @@ pub fn refresh_senders(mut db: sqlite.Db, account: str, senders: Vec<SenderAddre
             AND address NOT IN (SELECT address FROM sender_addresses WHERE account=?1)", [.Text(account.clone()), .Text(own.clone())])?
         let _ = bump(mut db)?
     }
-    db.exec("COMMIT")?
+    tr_commit(mut db)?
 }
 
 /// A check records an observation about a known address. It can neither

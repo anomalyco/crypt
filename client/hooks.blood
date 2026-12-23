@@ -513,6 +513,7 @@ priv fn hooks_ingest_raw(mut db: sqlite.Db, cfg: HookConfig, raw: [u8], fallback
     try {
         .Ok(post.import_account_original(mut db, acct_name, cfg.address, mail, raw, m.id, m.references, now_ms)?)
     } catch {
+        post.Fault { kind: .Busy, .. } => .Err(503)
         post.Fault { .. } => .Err(400)
         sqlite.SqliteError { .. } => .Err(500)
     }
@@ -561,6 +562,7 @@ priv fn hooks_ingest_structured(mut db: sqlite.Db, cfg: HookConfig, id_in: str, 
     try {
         .Ok(post.import_account_original(mut db, acct_name, cfg.address, mail, empty_raw, mid, refs, now_ms)?)
     } catch {
+        post.Fault { kind: .Busy, .. } => .Err(503)
         post.Fault { .. } => .Err(400)
         sqlite.SqliteError { .. } => .Err(500)
     }
@@ -621,7 +623,7 @@ priv fn hooks_handle_resend(mut db: sqlite.Db, cfg: HookConfig, api_key: str,
                         let rv: [u8] = raw_bytes.view_of()
                         match hooks_ingest_raw(mut db, cfg, rv, "resend:${email_id}", word(detail, "from"), hooks_join_str_list(field(detail, "to")), "", now_ms) {
                             .Ok(stored) => return (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
-                            .Err(_) => ()
+                            .Err(code) => if code >= 500 { return (code, "{\"error\":\"store_failed\"}", false) }
                         }
                     }
                 }
@@ -730,7 +732,7 @@ priv fn hooks_handle_nightmail(mut db: sqlite.Db, cfg: HookConfig, api_key: str,
             let rb: [u8] = raw_str
             match hooks_ingest_raw(mut db, cfg, rb, fb_id, word(field(email, "from"), "text"), word(email, "recipient"), mailbox, now_ms) {
                 .Ok(stored) => return (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
-                .Err(_) => ()
+                .Err(code) => if code >= 500 { return (code, "{\"error\":\"store_failed\"}", false) }
             }
         }
         let raw_url = word(parsed, "rawUrl")
@@ -739,7 +741,7 @@ priv fn hooks_handle_nightmail(mut db: sqlite.Db, cfg: HookConfig, api_key: str,
                 let rv: [u8] = raw_bytes.view_of()
                 match hooks_ingest_raw(mut db, cfg, rv, fb_id, word(field(email, "from"), "text"), word(email, "recipient"), mailbox, now_ms) {
                     .Ok(stored) => return (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
-                    .Err(_) => ()
+                    .Err(code) => if code >= 500 { return (code, "{\"error\":\"store_failed\"}", false) }
                 }
             }
             .Err(_) => ()
@@ -776,7 +778,7 @@ priv fn hooks_handle_nightmail(mut db: sqlite.Db, cfg: HookConfig, api_key: str,
         let rb: [u8] = raw_str
         match hooks_ingest_raw(mut db, cfg, rb, fb_id, "", hooks_join_str_list(field(data, "recipients")), mailbox, now_ms) {
             .Ok(stored) => return (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
-            .Err(_) => ()
+            .Err(code) => if code >= 500 { return (code, "{\"error\":\"store_failed\"}", false) }
         }
     }
     let raw_url = word(data, "rawUrl")
@@ -791,7 +793,7 @@ priv fn hooks_handle_nightmail(mut db: sqlite.Db, cfg: HookConfig, api_key: str,
             let rv: [u8] = raw_bytes.view_of()
             match hooks_ingest_raw(mut db, cfg, rv, fb_id, "", hooks_join_str_list(field(data, "recipients")), mailbox, now_ms) {
                 .Ok(stored) => return (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
-                .Err(_) => ()
+                .Err(code) => if code >= 500 { return (code, "{\"error\":\"store_failed\"}", false) }
             }
         }
         .Err(transient) => if transient {
@@ -840,7 +842,7 @@ priv fn hooks_handle_cloudflare(mut db: sqlite.Db, cfg: HookConfig, req: depot.H
             let rb: [u8] = raw_str
             return match hooks_ingest_raw(mut db, cfg, rb, fb_id, env_from, env_to, "", now_ms) {
                 .Ok(stored) => (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
-                .Err(code) => (code, "{\"error\":\"invalid_mime\"}", false)
+                .Err(code) => (code, if code >= 500 { "{\"error\":\"store_failed\"}" } else { "{\"error\":\"invalid_mime\"}" }, false)
             }
         }
         let raw_b64 = word(root, "raw_base64")
@@ -853,7 +855,7 @@ priv fn hooks_handle_cloudflare(mut db: sqlite.Db, cfg: HookConfig, req: depot.H
             let ds: [u8] = std.buf.slice<u8>(dec, 0, dn)
             return match hooks_ingest_raw(mut db, cfg, ds, fb_id, env_from, env_to, "", now_ms) {
                 .Ok(stored) => (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
-                .Err(code) => (code, "{\"error\":\"invalid_mime\"}", false)
+                .Err(code) => (code, if code >= 500 { "{\"error\":\"store_failed\"}" } else { "{\"error\":\"invalid_mime\"}" }, false)
             }
         }
         let (sender, addr) = hooks_split_mailbox(env_from)
@@ -869,7 +871,7 @@ priv fn hooks_handle_cloudflare(mut db: sqlite.Db, cfg: HookConfig, req: depot.H
     }
     match hooks_ingest_raw(mut db, cfg, body_bytes, delivery_id, req.crypt_from, req.crypt_to, "", now_ms) {
         .Ok(stored) => (200, if stored { "{\"ok\":true,\"stored\":true}" } else { "{\"ok\":true,\"duplicate\":true}" }, stored)
-        .Err(code) => (code, "{\"error\":\"invalid_mime\"}", false)
+        .Err(code) => (code, if code >= 500 { "{\"error\":\"store_failed\"}" } else { "{\"error\":\"invalid_mime\"}" }, false)
     }
 }
 
