@@ -403,8 +403,7 @@ pub struct Draft {
     /// fresh draft nobody touched is deleted quietly when it is put away.
     fresh: bool = false
     touched: bool = false
-    /// "Saved", "Saving…", "Not saved" as the composer's foot says it.
-    status: str = ""
+    status: DraftStatus = .Empty
     fault: str = ""
     /// The draft last put away, for Reopen.
     last_id: str = ""
@@ -1449,6 +1448,9 @@ pub fn Shell.open_slot(s: Shell, slot: u64) -> Option<u64> {
 /// are about to take the fields). A draft just begun is the person's from the first key, and
 /// so is one whose revision is only being read again.
 pub fn Draft.locked(d: Draft) -> bool { d.sending || d.opening }
+
+/// Whether any draft lifecycle operation is currently in flight.
+pub fn Draft.busy_any(d: Draft) -> bool { d.filing || d.busy || d.saving || d.sending || d.uploading }
 
 /// Whether a request is out and its answer still owed. When the transport loses its connection
 /// the host answers it itself with `deliver(mut s, "{\"err\":\"Closed\"}")`, so the queue moves on.

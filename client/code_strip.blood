@@ -581,8 +581,7 @@ pub fn code_after_copy(mut s: Shell) {
     if s.list.total > 0 { s.list.total -= 1 }
     if unread { red_count(mut s, false) }
     feed_groups_refold(mut s, move fold, FgHow.Stay)
-    if s.undo.len() >= 50 { let _ = s.undo.remove(0) ?? UndoItem {} }
-    s.undo.push(UndoItem { ticket, key: key.clone(), verb: .Archive, removed, epoch: s.list.epoch })
+    push_undo(mut s, UndoItem { ticket, key: key.clone(), verb: .Archive, removed, epoch: s.list.epoch })
     request(mut s, .Mail { key, verb: .Archive, ticket })
     s.say("Copied and marked done", .Quiet, "Undo", .Undo, 5000)
     if read_on {

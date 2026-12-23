@@ -312,8 +312,7 @@ fn te_mark_all_answer(mut s: Shell, scope: str, tab: str, ticket: u64, tag: str,
         }
     }
     let batch = Batch { deed: .Read { on: true }, flipped, epoch: s.list.epoch }
-    if s.undo.len() >= 50 { let _ = s.undo.remove(0) ?? UndoItem {} }
-    s.undo.push(UndoItem { ticket, op, batch: .Some(move batch) })
+    push_undo(mut s, UndoItem { ticket, op, batch: .Some(move batch) })
     s.extra.mark_all_op = op
     request(mut s, .Directory)
     list_refresh(mut s)
@@ -505,8 +504,7 @@ pub fn extra_undo_cleanup_unsub(mut s: Shell) {
     s.extra.unsub_leaving_op = 0
     if s.net.held_send == op && s.net.leaving == op {
         request(mut s, .CancelLeave { op })
-        s.net.held_send = 0
-        s.net.leaving = 0
+        clear_held_send(mut s, op, false)
     }
 }
 

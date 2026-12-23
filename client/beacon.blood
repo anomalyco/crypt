@@ -587,8 +587,7 @@ pub fn beacon_action(mut s: Shell, action: str, id: str) {
             red_patch(mut s, key, verb)
         }
     }
-    if s.undo.len() >= 50 { let _ = s.undo.remove(0) ?? UndoItem {} }
-    s.undo.push(UndoItem { ticket, key: key.clone(), verb, removed, epoch: s.list.epoch })
+    push_undo(mut s, UndoItem { ticket, key: key.clone(), verb, removed, epoch: s.list.epoch })
     request(mut s, .Mail { key, verb, ticket })
 }
 

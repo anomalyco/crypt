@@ -35,7 +35,7 @@ fn changes_choose(mut s: Shell, ask: ChangeRequest) {
     if ask.choice == ChangeChoice.Review || !s.setup.offered || !s.setup.signed.contains(ask.account) ||
         ask.ticket != s.palette.changes.ticket || ask.account != s.palette.changes.account ||
         ask.login == 0 || ask.login != s.palette.changes.login || (ask.choice == ChangeChoice.SignOut) != s.palette.changes.leaving { return }
-    s.net.queue.push(Req { kind: .MailboxChanges { ask: ask.clone() }, tries: 2 })
+    request_once(mut s, .MailboxChanges { ask: ask.clone() })
 }
 
 fn changes_menu(mut s: Shell) {

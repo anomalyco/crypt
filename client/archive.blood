@@ -36,7 +36,7 @@ fn original_action(mut s: Shell, item: Original, forward: bool) {
         s.file = .Destination { key: item.key.clone(), message: item.message.clone(), part: "@original", name: original_name(item) }
         return
     }
-    if s.draft.busy || s.draft.saving || s.draft.sending || s.draft.filing { return }
+    if s.draft.busy_any() { return }
     red_begin(mut s, ComposeAsk { mode: .New, account: item.key.account.clone() })
     if !s.draft.open { return }
     let lower = std.text.ascii_lower_str(item.title)

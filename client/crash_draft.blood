@@ -131,7 +131,7 @@ pub fn crash_draft_open(settings: str, live: bool) -> CrashDraft needs { std.sys
 /// Returns true when the UI should repaint.
 pub fn crash_draft_restore(mut cd: CrashDraft, mut s: Shell) -> bool needs { std.sys.Fs } {
     if cd.pending is .None { return false }
-    if !s.dir.loaded || s.returning.epoch != 0 || s.draft.busy || s.draft.saving || s.draft.sending {
+    if !s.dir.loaded || s.returning.epoch != 0 || s.draft.busy_any() {
         return false
     }
     let taken: Option<CrashDraftData> = .None

@@ -213,7 +213,7 @@ fn sia_show(mut s: Shell) {
 fn sia_change_ask(mut s: Shell, move ask: SignInAppsAsk) {
     sia_unknown(mut s.signin_apps)
     if s.palette.open && sia_owns(s.palette.mode) { red_palette_close(mut s) }
-    s.net.queue.push(Req { kind: ReqKind.SignInApps { ask: move ask }, epoch: 0, tries: 2 })
+    request_once(mut s, ReqKind.SignInApps { ask: move ask })
 }
 
 // The menu's steps.

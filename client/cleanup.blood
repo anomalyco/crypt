@@ -298,8 +298,7 @@ fn cleanup_run(mut s: Shell, scope: str, rev: u64, keys: Vec<Key>) {
     let batch = batch_apply(mut s, .Archive, keys)
     // Rows that left take their picks with them; the rest of a selection stands.
     if batch.removed.len() > 0 { picks_prune(mut s) }
-    if s.undo.len() >= 50 { let _ = s.undo.remove(0) ?? UndoItem {} }
-    s.undo.push(UndoItem { ticket, batch: .Some(move batch) })
+    push_undo(mut s, UndoItem { ticket, batch: .Some(move batch) })
     request(mut s, .Bulk { deed: .Archive, scope: scope.clone(), keys: keys.clone(), ticket, snapshot: .Some(rev) })
     let words = deed_words(s, .Archive, keys.len())
     s.say(words, .Quiet, "Undo", .Undo, 5000)

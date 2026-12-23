@@ -70,17 +70,6 @@ pub fn autosync_backoff_ms(failures: u32) -> u64 {
     }
 }
 
-/// Serialize `Prefs.auto_sync` as an inline JSON fragment (matching `native_prefs_json`,
-/// omitting the default `true` so settings JSON stays minimal and never duplicates keys).
-pub fn autosync_prefs_json(p: Prefs) -> str {
-    if !p.auto_sync { ",\"auto_sync\":false" } else { "" }
-}
-
-/// Load `Prefs.auto_sync` from a decoded settings object (defaults to `true` when absent).
-pub fn autosync_prefs_load(mut p: Prefs, v: std.json.Value) {
-    if field(v, "auto_sync") is .Bool { value } { p.auto_sync = value }
-}
-
 /// Read `auto_sync` directly from the profile's settings file (`<db_path>.json`).
 /// Returns `true` when absent, unreadable, or in-memory.
 pub fn autosync_enabled_for_path(db_path: str) -> bool needs { std.sys.Fs } {
