@@ -2,7 +2,7 @@ namespace crypt
 
 priv fn service_command(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync, mut compat: ApiCompat,
                         profile_dir: str, demo: bool, mut run: ServiceCheck, ask: depot.Ask, intent: str) -> depot.Reply
-    needs { NativeKeychain, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError } {
+    needs { NativeKeychain, provider.MailWire, std.sys.Clock, sqlite.SqliteSys } fails { sqlite.SqliteError } {
     // A repeated cancellation may replay its receipt, but cannot stop a
     // newer read which happens to have the same socket-local request id.
     if ask.part is .Stop { key } {
@@ -44,7 +44,7 @@ priv fn service_command(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: A
 /// but before recording its reply must return Stale rather than run it again.
 fn service_result(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync, mut compat: ApiCompat,
                        profile_dir: str, demo: bool, mut run: ServiceCheck, mut probe: provider.GmailLink, ask: depot.Ask) -> depot.Reply
-    needs { NativeKeychain, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError } {
+    needs { NativeKeychain, provider.MailWire, std.sys.Clock, sqlite.SqliteSys } fails { sqlite.SqliteError } {
     if ask.resume != 0 { return check_resume(mut db, logins, mut run, mut probe, ask)? }
     if ask.command == "" { return depot.Reply { result: "" } }
     if ask.key == "" { return service_command(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, ask, "")? }
@@ -94,7 +94,7 @@ priv fn draft_change(command: str, result: str) -> bool {
 priv fn server_owner(path: str, demo: bool, auto_online: bool, offline: bool, initial: Vec<SignIn>,
                      hooks_dir: str, commands: std.sync.Channel<depot.Ask>, replies: std.sync.Sink<depot.Reply>,
                      idle_ctl: std.sync.Sink<IdleCtl>, idle_ev: std.sync.Channel<IdleEvent>)
-    needs { NativeKeychain, provider.NativeMail, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Time, std.sys.Fs } fails { sqlite.SqliteError } {
+    needs { NativeKeychain, provider.NativeMail, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Fs } fails { sqlite.SqliteError } {
     defer commands.close()
     defer replies.close()
     let db = sqlite.Db.open(path, .ReadWrite { create: true })?
@@ -237,24 +237,24 @@ priv const SVC_PORT_SPAN: u16 = 20
 /// 32768–60999 and IANA/macOS/Windows 49152–65535 ephemeral ranges, and clear of OpenCode's
 /// 28894/49374 ports), skipping `skip` when nonzero, and falls back to ephemeral port 0.
 fn svc_listen_loopback(port: u16, base: u16, skip: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
-    if port != 0 { return std.sys.Net.listen(0x7f000001, port, 32)? }
+    if port != 0 { return std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 32 })? }
     for offset: u16 in 0..SVC_PORT_SPAN {
         let cand: u16 = base + offset
         if skip != 0 && cand == skip { continue }
         let tried: Option<std.os.Fd> = try {
-            .Some(std.sys.Net.listen(0x7f000001, cand, 32)?)
+            .Some(std.sys.Net.listen(std.sys.SocketAddr.localhost(cand), std.sys.ListenOptions { backlog: 32 })?)
         } catch {
             std.sys.IoError { .. } => .None
         }
         if move tried is .Some(fd) { return move fd }
     }
-    std.sys.Net.listen(0x7f000001, 0, 32)?
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 32 })?
 }
 
 priv fn bind_mail(profile_dir: str, grant: str, port: u16, hooks_port: u16, want_hooks_listener: bool,
                   ot_bin: str, ot_profile: str, mut web: depot.WebOptions, nudge: std.sync.Channel<u8>,
                   requests: std.sync.Sink<depot.Ask>, answers: std.sync.Channel<depot.Reply>) -> u8
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Stdio, std.sys.Fs, std.sys.Process }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Process }
     fails { std.sys.IoError } {
     let directory = try { answers.recv()? } catch { std.sync.ChannelClosed {} => return 1 }
     let accounts = field(field(field(json_value(directory.result), "ok"), "Directory"), "accounts")
@@ -367,7 +367,7 @@ priv fn bind_mail(profile_dir: str, grant: str, port: u16, hooks_port: u16, want
 /// through `<profile_dir>/service.json`. Exits cleanly when `answers` closes.
 pub fn bind_embedded_service(profile_dir: str, port: u16, web_dir: str, no_web: bool, allow_hosts: Vec<str>,
                              requests: std.sync.Sink<depot.Ask>, answers: std.sync.Channel<depot.Reply>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     defer requests.close()
     defer answers.close()
     let resolved_web = resolve_web_dir(web_dir, no_web)
@@ -393,8 +393,7 @@ pub fn bind_embedded_service(profile_dir: str, port: u16, web_dir: str, no_web: 
 pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool, offline: bool, port: u16,
                   web_dir: str, no_web: bool, allow_hosts: Vec<str>,
                   hooks: bool, hooks_port: u16, tunnel: bool, tunnel_profile: str) -> u8
-    needs { NativeKeychain, provider.NativeMail, MailWake, std.sys.Env, std.sys.Fs, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Stdio, std.sys.Process, std.sys.Sleep, std.sys.Signals } {
+    needs { NativeKeychain, provider.NativeMail, MailWake, std.sys.Env, std.sys.Fs, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Signals } {
     let resolved_web = resolve_web_dir(web_dir, no_web)
     if !no_web && web_dir.len() > 0 && resolved_web.len() == 0 {
         std.sys.Stdio.eprintln("Web UI directory is missing index.html: ${web_dir}")

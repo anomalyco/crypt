@@ -27,7 +27,7 @@ const IDLE_STEADY_NS: u64 = 60_000_000_000
 /// Extra backoff when a server reports throttling or a connection limit.
 const IDLE_THROTTLE_MS: u64 = 300_000
 
-@derive(Clone, Eq)
+@derive(Eq)
 pub struct IdleSpec {
     account: str
     host: str
@@ -47,7 +47,6 @@ pub enum IdleEvent {
     Active { account: str, active: bool }
 }
 
-@derive(Clone)
 priv enum IdleCmd {
     Watch { spec: IdleSpec }
     Stop
@@ -131,7 +130,7 @@ priv fn idle_backoff_ms(attempt: u32) -> u64 {
 }
 
 priv fn idle_sleep_check(cmd_rx: std.sync.Channel<IdleCmd>, total_ms: u64, mut pending: Option<IdleCmd>) -> bool
-    needs { std.sys.Sleep } {
+    needs { std.sys.Clock } {
     let slept: u64 = 0
     while slept < total_ms {
         if pending is .Some(_) { return false }
@@ -141,7 +140,7 @@ priv fn idle_sleep_check(cmd_rx: std.sync.Channel<IdleCmd>, total_ms: u64, mut p
             .Err(.Empty) => ()
         }
         let step: u64 = if total_ms - slept > IDLE_SLICE_MS { IDLE_SLICE_MS } else { total_ms - slept }
-        std.sys.Sleep.sleep(step * 1_000_000)
+        std.sys.Clock.sleep(std.time.Duration { ns: (step * 1_000_000).to_i64() })
         slept += step
     }
     true
@@ -163,7 +162,7 @@ priv fn idle_notify_changed(account: str, ev_tx: std.sync.Sink<IdleEvent>,
     let _ = nudge_tx.try_send(1u8)
     if host != 0 {
         let _ = mail_tx.try_send(.IdleNudge)
-        let _ = MailWake.post(host, ui.EV_TICK.to_u64(), 0, 0, 0)
+        let _ = MailWake.post(host, ui.engine.EV_TICK.to_u64(), 0, 0, 0)
     }
 }
 
@@ -200,7 +199,7 @@ priv fn idle_stop_for(err: provider.ProviderError) -> IdleStop {
 priv fn idle_run_once(spec: IdleSpec, cmd_rx: std.sync.Channel<IdleCmd>, mut pending: Option<IdleCmd>,
                       ev_tx: std.sync.Sink<IdleEvent>, mail_tx: std.sync.Sink<MailEvent>,
                       nudge_tx: std.sync.Sink<u8>, host: u64, mut steady: bool) -> IdleStop
-    needs { provider.MailWire, MailWake, std.sys.Clock, std.sys.Sleep } {
+    needs { provider.MailWire, MailWake, std.sys.Clock } {
     let server = provider.MailServer { host: spec.host.clone(), port: spec.port }
     let auth = login_auth(spec.username, spec.secret, spec.oauth)
     let wire = provider.WireLimits { connect_ms: 10_000, write_ms: 15_000, idle_ms: 20_000, total_ms: 40_000 }
@@ -272,7 +271,7 @@ priv fn idle_run_once(spec: IdleSpec, cmd_rx: std.sync.Channel<IdleCmd>, mut pen
                         if announced { let _ = ev_tx.try_send(.Active { account: spec.account.clone(), active: false }) }
                         return .Retry
                     }
-                    std.sys.Sleep.sleep(IDLE_COALESCE_NS)
+                    std.sys.Clock.sleep(std.time.Duration { ns: IDLE_COALESCE_NS.to_i64() })
                     break .Retry
                 }
             }
@@ -294,7 +293,7 @@ priv fn idle_run_once(spec: IdleSpec, cmd_rx: std.sync.Channel<IdleCmd>, mut pen
 
 priv fn idle_slot_worker(cmd_rx: std.sync.Channel<IdleCmd>, ev_tx: std.sync.Sink<IdleEvent>,
                          mail_tx: std.sync.Sink<MailEvent>, nudge_tx: std.sync.Sink<u8>, host: u64)
-    needs { provider.NativeMail, MailWake, std.sys.Clock, std.sys.Sleep } {
+    needs { provider.NativeMail, MailWake, std.sys.Clock } {
     provide { provider.NativeMailWire } {
         let current: Option<IdleSpec> = .None
         let parked = false
@@ -367,7 +366,7 @@ priv fn idle_send_slot(s0: std.sync.Sink<IdleCmd>, s1: std.sync.Sink<IdleCmd>, s
 /// Exits cleanly once `ctl` is closed.
 pub fn idle_supervisor(ctl: std.sync.Channel<IdleCtl>, ev_tx: std.sync.Sink<IdleEvent>,
                        mail_tx: std.sync.Sink<MailEvent>, nudge_tx: std.sync.Sink<u8>, host: u64)
-    needs { provider.NativeMail, MailWake, std.tasks.Tasks, std.sys.Clock, std.sys.Sleep } {
+    needs { provider.NativeMail, MailWake, std.tasks.Tasks, std.sys.Clock } {
     let c0 = std.sync.Channel.new<IdleCmd>(16); let s0 = c0.sink()
     let c1 = std.sync.Channel.new<IdleCmd>(16); let s1 = c1.sink()
     let c2 = std.sync.Channel.new<IdleCmd>(16); let s2 = c2.sink()

@@ -500,7 +500,7 @@ priv fn mcpc_filter_read_result(name: str, policy: AgentPolicy, unified: bool, j
 /// Dispatches any MCP tool by name with policy, read-only, and scope enforcement.
 pub fn mcp_catalog_call(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     cfg: McpConfig, name: str, args: std.json.Value) -> McpCall
-    needs { NativeKeychain, std.sys.Fs, std.sys.Time, std.sys.Zone, std.sys.Env, std.sys.Random } {
+    needs { NativeKeychain, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } {
     let .Some(tier) = mcp_tool_tier(name) else { return .Unknown }
     let policy = agent_get(cfg.profile_dir, cfg.client_id)
     let denied = agent_check_tier(cfg, policy, tier)

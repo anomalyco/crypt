@@ -343,7 +343,7 @@ pub fn org_num(n: i64) -> std.json.Value {
 /// A one-member object: how serde writes a variant that carries data.
 priv fn org_one(name: str, value: std.json.Value) -> std.json.Value {
     let o: std.json.ObjectBuilder = std.json.object()
-    o.add(name, value)
+    o.push(name, value)
     o.finish()
 }
 
@@ -361,13 +361,13 @@ priv fn org_act_json(act: org_Act) -> std.json.Value {
         .Star { on } => org_one("Star", std.json.Value.Bool(on)),
         .Label { mailbox, on } => {
             let inner: std.json.ObjectBuilder = std.json.object()
-            inner.add("collection", std.json.Value.Str(mailbox.clone()))
-            inner.add("apply", std.json.Value.Bool(on))
+            inner.push("collection", std.json.Value.Str(mailbox.clone()))
+            inner.push("apply", std.json.Value.Bool(on))
             org_one("Label", inner.finish())
         },
         .Move { mailbox } => {
             let inner: std.json.ObjectBuilder = std.json.object()
-            inner.add("collection", std.json.Value.Str(mailbox.clone()))
+            inner.push("collection", std.json.Value.Str(mailbox.clone()))
             org_one("Move", inner.finish())
         },
     }
@@ -383,13 +383,13 @@ priv fn org_act_json(act: org_Act) -> std.json.Value {
 /// This is the organizer's only way to change a conversation's mail.
 pub fn org_submit(mut db: sqlite.Db, account: str, thread: str, scope: str, act: org_Act, now_ms: u64) -> Option<i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     let key: std.json.ObjectBuilder = std.json.object()
-    key.add("account", std.json.Value.Str(account.clone()))
-    key.add("id", std.json.Value.Str(thread.clone()))
+    key.push("account", std.json.Value.Str(account.clone()))
+    key.push("id", std.json.Value.Str(thread.clone()))
     let args: std.json.ObjectBuilder = std.json.object()
-    args.add("revision", org_num(revision(mut db)?.to_i64()))
-    args.add("key", key.finish())
-    args.add("scope", std.json.Value.Str(scope.clone()))
-    args.add("action", org_act_json(act))
+    args.push("revision", org_num(revision(mut db)?.to_i64()))
+    args.push("key", key.finish())
+    args.push("scope", std.json.Value.Str(scope.clone()))
+    args.push("action", org_act_json(act))
     let scratch: Out = Out.new()
     ch_submit_mail(mut db, args.finish(), now_ms, mut scratch)?
     let answer: std.json.Value = org_answer(move scratch)
@@ -498,8 +498,8 @@ pub fn org_label_ensure(mut db: sqlite.Db, account: str, name: str, now_ms: u64)
     let found: Option<str> = find_text(mut db, "SELECT id FROM mailboxes WHERE account = ?1 AND role = 'custom' AND name = ?2 COLLATE NOCASE ORDER BY id LIMIT 1", [.Text(account.clone()), .Text(name.clone())])?
     if found is .Some(id) { return id.clone() }
     let args: std.json.ObjectBuilder = std.json.object()
-    args.add("account", std.json.Value.Str(account.clone()))
-    args.add("name", std.json.Value.Str(name.clone()))
+    args.push("account", std.json.Value.Str(account.clone()))
+    args.push("name", std.json.Value.Str(name.clone()))
     let scratch: Out = Out.new()
     lb_create_label(mut db, args.finish(), now_ms, mut scratch)?
     let answer: std.json.Value = org_answer(move scratch)

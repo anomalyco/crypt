@@ -85,7 +85,7 @@ priv fn stream_box_close(move commands: std.sync.Channel<Work>, move events: std
 }
 
 test "event stream coalesces bursts and carries ids only" {
-    provide { std.sys.Host, sqlite.SqliteSys, std.tasks.Tasks = std.tasks.BlockingTasks } {
+    provide { std.sys.Host, sqlite.SqliteSys, std.tasks.Tasks = std.tasks.PoolTasks } {
         let commands = std.sync.Channel.new<Work>(2); let events = std.sync.Channel.new<MailEvent>(32); let tx = commands.sink(); let replies = events.sink()
         scope(max_concurrency = 1) {
             let mailbox = fork { stream_test_mailbox(commands, replies) }
@@ -127,7 +127,7 @@ test "event stream coalesces bursts and carries ids only" {
 }
 
 test "event stream heartbeats, handles clock rollback, and stops on cancel" {
-    provide { std.sys.Host, sqlite.SqliteSys, std.tasks.Tasks = std.tasks.BlockingTasks } {
+    provide { std.sys.Host, sqlite.SqliteSys, std.tasks.Tasks = std.tasks.PoolTasks } {
         let commands = std.sync.Channel.new<Work>(2); let events = std.sync.Channel.new<MailEvent>(32); let tx = commands.sink(); let replies = events.sink()
         scope(max_concurrency = 1) {
             let all = AgentPolicy {}
@@ -153,7 +153,7 @@ test "event stream heartbeats, handles clock rollback, and stops on cancel" {
 }
 
 test "event stream replays from cursor and reports maxAgeMs or unknown-cursor gaps" {
-    provide { std.sys.Host, sqlite.SqliteSys, std.tasks.Tasks = std.tasks.BlockingTasks } {
+    provide { std.sys.Host, sqlite.SqliteSys, std.tasks.Tasks = std.tasks.PoolTasks } {
         let commands = std.sync.Channel.new<Work>(2); let events = std.sync.Channel.new<MailEvent>(32); let tx = commands.sink(); let replies = events.sink()
         scope(max_concurrency = 1) {
             let all = AgentPolicy {}
@@ -200,7 +200,7 @@ test "event stream replays from cursor and reports maxAgeMs or unknown-cursor ga
 }
 
 test "event stream formats each event type and enforces account scope" {
-    provide { std.sys.Host, sqlite.SqliteSys, std.tasks.Tasks = std.tasks.BlockingTasks } {
+    provide { std.sys.Host, sqlite.SqliteSys, std.tasks.Tasks = std.tasks.PoolTasks } {
         let commands = std.sync.Channel.new<Work>(2); let events = std.sync.Channel.new<MailEvent>(32); let tx = commands.sink(); let replies = events.sink()
         scope(max_concurrency = 1) {
             let all = AgentPolicy {}
@@ -252,7 +252,7 @@ test "event stream formats each event type and enforces account scope" {
 }
 
 test "event stream pages by 20, caps each turn at 1000 rows, and resets on mailbox replacement" {
-    provide { std.sys.Host, sqlite.SqliteSys, std.tasks.Tasks = std.tasks.BlockingTasks } {
+    provide { std.sys.Host, sqlite.SqliteSys, std.tasks.Tasks = std.tasks.PoolTasks } {
         let commands = std.sync.Channel.new<Work>(2); let events = std.sync.Channel.new<MailEvent>(32); let tx = commands.sink(); let replies = events.sink()
         scope(max_concurrency = 1) {
             let all = AgentPolicy {}
@@ -287,7 +287,7 @@ test "event stream pages by 20, caps each turn at 1000 rows, and resets on mailb
 }
 
 test "event stream rejects bad params and enforces duplicate-id replacement and max count" {
-    provide { std.sys.Host, sqlite.SqliteSys, std.tasks.Tasks = std.tasks.BlockingTasks } {
+    provide { std.sys.Host, sqlite.SqliteSys, std.tasks.Tasks = std.tasks.PoolTasks } {
         let commands = std.sync.Channel.new<Work>(2); let events = std.sync.Channel.new<MailEvent>(32); let tx = commands.sink(); let replies = events.sink()
         scope(max_concurrency = 1) {
             let all = AgentPolicy {}
@@ -338,7 +338,7 @@ test "the event catalog offers four pushed events" {
 }
 
 test "mcp_result and mcp_dispatch separate 2026-07-28 and legacy revisions" {
-    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, std.tasks.Tasks = std.tasks.BlockingTasks } {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, std.tasks.Tasks = std.tasks.PoolTasks } {
         assert mcp_result(.V2026, "1", "{}") == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"complete\"}}"
         assert mcp_result(.V2026, "1", "{\"a\":1}") == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"complete\",\"a\":1}}"
         assert mcp_result(.Legacy, "1", "{\"a\":1}") == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"a\":1}}"
@@ -373,7 +373,7 @@ test "mcp_result and mcp_dispatch separate 2026-07-28 and legacy revisions" {
             let opened = mcp_dispatch(tx, events, cfg, .V2026, true, "7", "events/stream", json_value("{\"name\":\"mail.message.received\"}"), mut w, mut lost)
             assert match opened { .Lines { .. } => true, _ => false }
             assert w.streams.len() == 1
-            let cancel_bytes = std.text.to_bytes("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":7}}")
+            let cancel_bytes = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":7}}")
             let cancel_vec: Vec<u8> = []
             for i in 0..cancel_bytes.len() { cancel_vec.push(cancel_bytes.view_of()[i]) }
             assert mcp_line(tx, events, cfg, true, mut w, mut lost, McpLine { text: move cancel_vec, over: false })

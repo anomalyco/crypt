@@ -116,7 +116,7 @@ test "agents.json fails closed on corrupt JSON or loose permissions without over
         if !std.os.windows() {
             let _ = try std.sys.Fs.remove(path)
             let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 420u32)?
-            let payload = std.text.to_bytes("{\"clients\":[{\"id\":\"opencode\",\"scope\":\"all\"}]}")
+            let payload = std.bytes.of_str("{\"clients\":[{\"id\":\"opencode\",\"scope\":\"all\"}]}")
             let _ = try std.sys.Fs.write_all(fd, payload.view_of())
             let _ = try std.sys.Fs.close(move fd)
             let loose = agent_get(dir, "opencode")

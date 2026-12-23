@@ -108,7 +108,6 @@ pub enum OutFail {
 
 /// One message in the outbox, as the service last answered it (`Outgoing` in docs/api.md), and
 /// what this client has asked of it since.
-@derive(Clone)
 pub struct OutItem {
     /// The service's submission id: what every outbox command names.
     id: i64 = 0
@@ -203,7 +202,6 @@ pub enum OutDo {
 
 /// One request of the service about the outbox (`ReqKind.Out`). The command's JSON is written
 /// when it is sent (`out_command`).
-@derive(Clone)
 pub enum OutAsk {
     /// `{"ListOutgoing":"<account>"}`, answered `{"OutgoingList":[…]}`.
     List { account: str }
@@ -235,7 +233,7 @@ pub fn OutAsk.op(a: OutAsk) -> i64 {
 }
 
 /// Every workflow of the feature (`Act.Out`). The command menu's rows send these, and a headless
-/// driver sends the same ones: `ui.slab.dispatch(mut w, mut s, Act.Out { act: OutAct.Open })`.
+/// driver sends the same ones: `ui.dispatch(mut w, mut s, Act.Out { act: OutAct.Open })`.
 @derive(Copy, Eq)
 pub enum OutAct {
     /// The command menu as the outbox, read again from the service.
@@ -278,7 +276,6 @@ pub struct ZoneStep {
 }
 
 /// One time the menu offers: its words ("Tomorrow morning") and the instant, UTC milliseconds.
-@derive(Clone)
 pub struct WhenChoice {
     label: str = ""
     at_ms: i64 = 0
@@ -329,7 +326,6 @@ pub struct OutChange {
 }
 
 /// One account's last reading of its outbox.
-@derive(Clone)
 pub struct OutListed {
     account: str = ""
     /// When (clock ms) it was last asked and last answered; 0 before.
@@ -1173,7 +1169,7 @@ fn og_later(mut s: Shell, at_ms: i64) {
 }
 
 /// Every `OutAct` (`reduce`).
-pub fn og_reduce(mut s: Shell, act: OutAct) -> ui.Cmd<Act> {
+pub fn og_reduce(mut s: Shell, act: OutAct) -> Cmd<Act> {
     match act {
         .Open => og_open(mut s)
         .Pick { id } => og_pick(mut s, id)
@@ -1194,5 +1190,5 @@ pub fn og_reduce(mut s: Shell, act: OutAct) -> ui.Cmd<Act> {
         .CheckTest { id } => cd_confirm(mut s, id)
         .CancelTest { id } => cd_cancel(mut s, id)
     }
-    ui.Cmd<Act>.None
+    Cmd<Act>.None
 }

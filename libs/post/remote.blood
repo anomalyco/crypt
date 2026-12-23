@@ -808,7 +808,6 @@ pub fn delivery_claim_next(mut db: sqlite.Db, account: str, now_ms: u64) -> Opti
 
 /// A local window may release only the frozen message it confirmed. The
 /// normal CLI flush has no selection and continues to drain the account.
-@derive(Clone)
 pub struct DeliveryPick {
     diagnostic: bool = false
     account: str

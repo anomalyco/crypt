@@ -65,7 +65,6 @@ pub struct CheckResult {
 
 /// One request of the service about a test (`ReqKind.Check`). The command's JSON is written
 /// when it is sent (`cd_command`).
-@derive(Clone)
 pub enum CheckAsk {
     /// `{"BeginSendCheck":{"from":…,"to":…,"reply":false}}`, answered `{"Submission":{…}}`:
     /// a first message from account `from` to account `to`'s own address, held.
@@ -82,7 +81,6 @@ pub enum CheckAsk {
 /// number: the directory can be read again between a row's drawing and its press. What is
 /// done with a test once it is in the outbox is the outbox's own (`OutAct.CheckTest`,
 /// `OutAct.CancelTest`, and its "Send this message…").
-@derive(Clone)
 pub enum CheckStep {
     /// The command menu as the accounts a test can be sent from.
     Open

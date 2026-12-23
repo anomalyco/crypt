@@ -75,7 +75,7 @@ pub fn backend(l: Launch) -> Option<Backend> needs { std.sys.Env, std.sys.Fs } {
 fn emit_mail(tx: std.sync.Sink<MailEvent>, host: u64, move event: MailEvent) -> bool needs { MailWake } {
     if tx.send(move event) is .Err(_) { return false }
     if host != 0 {
-        let _ = MailWake.post(host, ui.EV_TICK.to_u64(), 0, 0, 0)
+        let _ = MailWake.post(host, ui.engine.EV_TICK.to_u64(), 0, 0, 0)
     }
     true
 }
@@ -123,7 +123,7 @@ fn bridge_after_step(
     mut idle_state: IdleState, idle_ctl: std.sync.Sink<IdleCtl>, idle_ev: std.sync.Channel<IdleEvent>,
     demo: bool, setup: bool, host: u64, tx: std.sync.Sink<MailEvent>,
     mut due: u64, mut svc_rev: u64, update_rev: bool, wake_always: bool
-) -> BridgeStep needs { sqlite.SqliteSys, std.sys.Time, MailWake } fails { sqlite.SqliteError } {
+) -> BridgeStep needs { sqlite.SqliteSys, std.sys.Clock, MailWake } fails { sqlite.SqliteError } {
     let _ = idle_drain(idle_ev, mut sched, wall_ms())
     let hit_busy = false
     let offline = try {
@@ -146,7 +146,7 @@ fn bridge_after_step(
     if hit_busy { .Busy } else { .Ok }
 }
 
-pub fn local_command(mut db: sqlite.Db, cmd: str) -> str needs { sqlite.SqliteSys, std.sys.Time } {
+pub fn local_command(mut db: sqlite.Db, cmd: str) -> str needs { sqlite.SqliteSys, std.sys.Clock } {
     try { post.run(mut db, cmd, wall_ms())? } catch {
         sqlite.SqliteError { kind, .. } => if bridge_is_busy(kind) { "{\"err\":\"Busy\"}" } else { "{\"err\":\"Storage\"}" }
     }
@@ -155,7 +155,7 @@ pub fn local_command(mut db: sqlite.Db, cmd: str) -> str needs { sqlite.SqliteSy
 /// A question or a brief, answered by this process's own store and by nothing else: no
 /// session, no provider, no file, no link. What is not exactly one of the two read-only
 /// commands (local_answers_wire.blood `la_guard`) is refused unrun.
-fn local_answer(mut db: sqlite.Db, json: str) -> str needs { sqlite.SqliteSys, std.sys.Time } {
+fn local_answer(mut db: sqlite.Db, json: str) -> str needs { sqlite.SqliteSys, std.sys.Clock } {
     if !la_guard(json) { return "{\"err\":\"Invalid\"}" }
     local_command(mut db, json)
 }
@@ -185,7 +185,7 @@ fn advance_age(mut db: sqlite.Db, mut age: InboxAge, now: u64) needs { sqlite.Sq
 
 /// Keep the cached deadline in the event loop: an idle client doesn't have to
 /// wake the database. A code reaches expiry after fifteen minutes.
-fn advance_mail(mut db: sqlite.Db, mut age: InboxAge, due: u64) needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError } {
+fn advance_mail(mut db: sqlite.Db, mut age: InboxAge, due: u64) needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError } {
     let now = wall_ms()
     advance_age(mut db, mut age, now)?
     if age.pruned_at == 0 || now < age.pruned_at || now - age.pruned_at >= post.PRUNE_INTERVAL_MS {
@@ -201,7 +201,7 @@ fn advance_mail(mut db: sqlite.Db, mut age: InboxAge, due: u64) needs { sqlite.S
     }
 }
 
-fn next_mail(mut db: sqlite.Db, mut age: InboxAge) -> u64 needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError } {
+fn next_mail(mut db: sqlite.Db, mut age: InboxAge) -> u64 needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError } {
     let now = wall_ms()
     let at = post.next_wake(mut db)? ?? 0
     let revision = post.revision(mut db)?
@@ -222,7 +222,7 @@ fn next_mail(mut db: sqlite.Db, mut age: InboxAge) -> u64 needs { sqlite.SqliteS
 /// the worker can start another action. Check elapsed time and calendar time:
 /// sleep and a clock change must not give a grant a second lifetime.
 fn expire_sign_ins(mut db: sqlite.Db, profile_dir: str, mut logins: Vec<SignIn>, tx: std.sync.Sink<MailEvent>, host: u64) -> bool
-    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock, std.sys.Time, MailWake } fails { sqlite.SqliteError } {
+    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock, MailWake } fails { sqlite.SqliteError } {
     let now = wall_ms()
     let ticks = std.sys.Clock.now()
     let offline = post.path_state(mut db)?.path == "Offline"
@@ -280,7 +280,7 @@ fn expire_sign_ins(mut db: sqlite.Db, profile_dir: str, mut logins: Vec<SignIn>,
     true
 }
 
-fn sign_in_wake(sessions: Vec<SignIn>, next: u64, offline: bool) -> u64 needs { std.sys.Time } {
+fn sign_in_wake(sessions: Vec<SignIn>, next: u64, offline: bool) -> u64 needs { std.sys.Clock } {
     let at = next
     let now = wall_ms()
     for login in sessions {
@@ -296,7 +296,7 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                    rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64,
                    idle_ctl: std.sync.Sink<IdleCtl>, idle_ev: std.sync.Channel<IdleEvent>,
                    embed_svc: bool, svc_replies: std.sync.Sink<depot.Reply>)
-    needs { NativeKeychain, provider.NativeMail, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Time, std.sys.Fs, MailWake, std.sys.Net, std.sys.Poll, std.sys.Random } fails { sqlite.SqliteError } {
+    needs { NativeKeychain, provider.NativeMail, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Fs, MailWake, std.sys.Net, std.sys.Poll, std.sys.Random } fails { sqlite.SqliteError } {
     defer svc_replies.close()
     let db = sqlite.Db.open(path, .ReadWrite { create: true })?
     defer { sqlite.Db.close(move db) ?? () }
@@ -563,7 +563,7 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
 /// engine may already have committed it. Keep forwarding notices while waiting.
 priv fn remote_answer(mut link: relay.Link, cmd: str, rx: std.sync.Channel<Work>,
                       tx: std.sync.Sink<MailEvent>, host: u64) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, MailWake } fails { ws.WsError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, MailWake } fails { relay.WsError } {
     let submitted = relay.submit(mut link, cmd)?
     let id = match move submitted {
         .Ok(n) => n
@@ -579,8 +579,8 @@ priv fn remote_answer(mut link: relay.Link, cmd: str, rx: std.sync.Channel<Work>
 }
 
 priv fn service_loop(endpoint: str, grant: str, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64)
-    needs { NativeKeychain, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Dns, std.sys.Fs, MailWake }
-    fails { ws.WsError } {
+    needs { NativeKeychain, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, MailWake }
+    fails { relay.WsError } {
     let link = relay.connect(endpoint, grant)?
     defer relay.close(move link)
     if !emit_mail(tx, host, .Ready) { return }
@@ -626,7 +626,7 @@ priv fn service_loop(endpoint: str, grant: str, rx: std.sync.Channel<Work>, tx: 
 /// must not run migrations, recover queued work, or advance scheduled mail.
 /// SQLite enforces the same read-only boundary as the bridge's tool list.
 priv fn read_mail(path: str, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>)
-    needs { sqlite.SqliteSys, std.sys.Time, MailWake } fails { sqlite.SqliteError } {
+    needs { sqlite.SqliteSys, std.sys.Clock, MailWake } fails { sqlite.SqliteError } {
     let db = sqlite.Db.open_readonly(path)?
     defer { sqlite.Db.close(move db) ?? () }
     post.require_current(mut db)?
@@ -647,7 +647,7 @@ priv fn read_mail(path: str, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailE
 /// forwards to `fallback` if the read-only handle cannot be opened.
 pub fn serve_read_snapshot(path: str, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>,
                            fallback: std.sync.Sink<Work>, host: u64)
-    needs { sqlite.SqliteSys, std.sys.Time, MailWake } {
+    needs { sqlite.SqliteSys, std.sys.Clock, MailWake } {
     let first = try { rx.recv()? } catch { std.sync.ChannelClosed {} => return }
     let .Command { json: first_json } = move first else { return }
     let opened: Option<sqlite.Db> = try {
@@ -677,7 +677,7 @@ pub fn serve_read_snapshot(path: str, rx: std.sync.Channel<Work>, tx: std.sync.S
 }
 
 pub fn serve_mail(b: Backend, logins: Vec<SignIn>, auto_online: bool, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64, mode: RunMode, read_only: bool)
-    needs { NativeKeychain, provider.NativeMail, provider.MailWire, sqlite.SqliteSys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Dns, MailWake } {
+    needs { NativeKeychain, provider.NativeMail, provider.MailWire, sqlite.SqliteSys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, MailWake } {
     let dummy_ctl = std.sync.Channel.new<IdleCtl>(1)
     let dummy_ev = std.sync.Channel.new<IdleEvent>(1)
     let dummy_svc = std.sync.Channel.new<depot.Reply>(1)
@@ -697,7 +697,7 @@ pub fn serve_mail(b: Backend, logins: Vec<SignIn>, auto_online: bool, rx: std.sy
 pub fn serve_mail_with_idle(b: Backend, logins: Vec<SignIn>, auto_online: bool, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64, mode: RunMode, read_only: bool,
                             idle_ctl: std.sync.Sink<IdleCtl>, idle_ev: std.sync.Channel<IdleEvent>,
                             embed_svc: bool, svc_replies: std.sync.Sink<depot.Reply>)
-    needs { NativeKeychain, provider.NativeMail, provider.MailWire, sqlite.SqliteSys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Dns, MailWake } {
+    needs { NativeKeychain, provider.NativeMail, provider.MailWire, sqlite.SqliteSys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, MailWake } {
     defer tx.close()
     defer rx.close()
     defer svc_replies.close()
@@ -713,7 +713,7 @@ pub fn serve_mail_with_idle(b: Backend, logins: Vec<SignIn>, auto_online: bool, 
                 service_loop(endpoint, grant, rx, tx, host)?
                 break
             } catch {
-                ws.WsError.Handshake { status: 401, .. } | ws.WsError.Handshake { status: 403, .. } => "AuthRequired"
+                relay.WsError.Handshake { status: 401, .. } | relay.WsError.Handshake { status: 403, .. } => "AuthRequired"
                 _ => "Offline"
             }
             if !emit_mail(tx, host, .Stopped { fault: fault.clone() }) || host == 0 || fault != "Offline" { break }

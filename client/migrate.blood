@@ -21,7 +21,7 @@ priv fn cm_remove_db_files(base: str) needs { std.sys.Fs } {
 }
 
 priv fn cm_write_stdout(line: str) -> bool needs { std.sys.Stdio } {
-    let b = std.text.to_bytes("${line}\n")
+    let b = std.bytes.of_str("${line}\n")
     try {
         std.sys.Stdio.write_out(b.view_of())?
         true
@@ -212,7 +212,7 @@ pub fn migrate_drop_empty(bak_base: str, moved: Vec<str>) needs { std.sys.Fs } {
 /// Migrates a Rust/Rune Crypt profile's database and preferences non-destructively into
 /// `dst_db_path` (and `<dst_db_path>.json`). Never modifies `src_dir`.
 pub fn migrate_rust_profile(src_dir: str, dst_db_path: str) -> post.MigrateReport
-    needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Time } {
+    needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Clock } {
     let rep: post.MigrateReport = post.migrate_rust_db(src_dir, dst_db_path)
     if !rep.ok { return rep }
     let pref_warnings: Vec<str> = post.migrate_prefs(src_dir, dst_db_path)
@@ -223,7 +223,7 @@ pub fn migrate_rust_profile(src_dir: str, dst_db_path: str) -> post.MigrateRepor
 /// Copies an earlier Blood Crypt preview profile (`mail.sqlite3`, `mail.sqlite3.json`,
 /// `mail.sqlite3.pictures`) non-destructively into `dst_dir` via `.migrating` staging files.
 pub fn migrate_blood_preview(src_dir: str, dst_dir: str) -> post.MigrateReport
-    needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Time } {
+    needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Clock } {
     let rep: post.MigrateReport = post.MigrateReport { from_kind: "blood-preview" }
     let sdir: str = cm_trim_slash(src_dir)
     let ddir: str = cm_trim_slash(dst_dir)
@@ -372,7 +372,7 @@ pub fn migrate_cli_error(msg: str) -> u8 needs { std.sys.Stdio } {
 /// Blood preview (`mail.sqlite3`), printing the JSON `MigrateReport` to stdout and returning
 /// 0 on success or 1 on failure.
 pub fn migrate_cli(src_dir: str, dst_db_path: str) -> u8
-    needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Time, std.sys.Stdio } {
+    needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let sdir: str = cm_trim_slash(src_dir)
     let dst_dir: str = std.path.parent(dst_db_path) ?? "."
     if sdir.len() == 0 || dst_dir.len() == 0 {
