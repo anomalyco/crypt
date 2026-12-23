@@ -3,8 +3,8 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <title>Crypt: your mail, on your machines</title>
-    <meta name="description" content="Crypt is a mail app for Gmail and IMAP that keeps your mail on your own computer. The desktop app, a browser and your phone read it from there." />
+    <title>Crypt 0.3.2: a fast, private email app for everyone</title>
+    <meta name="description" content="Crypt is a fast, private email app for Mac, Windows, Linux and your browser. It works with Gmail, Outlook, iCloud, Fastmail and any other email, with no Crypt account and zero built-in AI." />
     <meta name="color-scheme" content="dark" />
     <meta name="theme-color" content="#000000" />
     <style>html{background:#000;color:#fff;color-scheme:dark}</style>
@@ -20,29 +20,32 @@
     <meta property="og:site_name" content="Crypt" />
     <meta property="og:locale" content="en_US" />
     <meta property="og:url" content="%VITE_SITE_URL%/" />
-    <meta property="og:title" content="Crypt: your mail, on your machines" />
-    <meta property="og:description" content="A mail app that keeps your Gmail and IMAP mail on your own computer. Your desktop, browser and phone read it from there. No Crypt account." />
+    <meta property="og:title" content="Crypt 0.3.2: a fast, private email app for everyone" />
+    <meta property="og:description" content="A fast, private email app for Mac, Windows, Linux and your browser. Works with the email you already have. No Crypt account, zero built-in AI." />
     <meta property="og:image" content="%VITE_SITE_URL%/og.png" />
     <meta property="og:image:type" content="image/png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
-    <meta property="og:image:alt" content="The word Crypt and the line “Your mail, on your machines.” on black, beside Crypt’s inbox showing demo mail." />
+    <meta property="og:image:alt" content="The word Crypt and the line “A fast, private email app for everyone.” on black, beside Crypt’s inbox showing demo mail." />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:site" content="@anomalyco" />
-    <meta name="twitter:title" content="Crypt: your mail, on your machines" />
-    <meta name="twitter:description" content="A mail app that keeps your Gmail and IMAP mail on your own computer. Your desktop, browser and phone read it from there. No Crypt account." />
+    <meta name="twitter:title" content="Crypt 0.3.2: a fast, private email app for everyone" />
+    <meta name="twitter:description" content="A fast, private email app for Mac, Windows, Linux and your browser. Works with the email you already have. No Crypt account, zero built-in AI." />
     <meta name="twitter:image" content="%VITE_SITE_URL%/og.png" />
-    <meta name="twitter:image:alt" content="The word Crypt and the line “Your mail, on your machines.” on black, beside Crypt’s inbox showing demo mail." />
+    <meta name="twitter:image:alt" content="The word Crypt and the line “A fast, private email app for everyone.” on black, beside Crypt’s inbox showing demo mail." />
 
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
         "@type": "SoftwareApplication",
         "name": "Crypt",
+        "softwareVersion": "0.3.2",
         "url": "%VITE_SITE_URL%/",
-        "description": "A mail app for Gmail and IMAP that keeps your mail on your own computer.",
+        "description": "A fast, private email app for Mac, Windows, Linux and your browser. Works with Gmail, Outlook, iCloud, Fastmail and any other email.",
         "applicationCategory": "CommunicationApplication",
         "operatingSystem": "macOS, Windows, Linux",
+        "downloadUrl": "%VITE_SITE_URL%/#download",
+        "releaseNotes": "%VITE_SITE_URL%/whats-new/",
         "codeRepository": "https://github.com/anomalyco/crypt",
         "publisher": { "@type": "Organization", "name": "Anomaly", "url": "https://anoma.ly" }
       }
@@ -55,51 +58,120 @@
         ><span class="brand-icon"><img src="/icon-56.webp" width="28" height="28" alt="" /><span class="unread-badge" id="badge" aria-hidden="true"></span></span
         >Crypt</a
       >
+      <nav aria-label="Site">
+        <a href="whats-new/">What’s new<span class="wide"> in 0.3.2</span></a>
+        <a href="https://github.com/anomalyco/crypt">GitHub</a>
+      </nav>
     </header>
 
     <main id="main" class="home">
       <section class="hero" aria-labelledby="title">
-        <button class="egg" id="egg-trigger" type="button" aria-label="Watch me clear my inbox">
-          <img src="/head-idle.webp" width="96" height="106" alt="" decoding="async" fetchpriority="high" />
-        </button>
+        <div class="egg-wrap">
+          <button class="egg" id="egg-trigger" type="button" aria-label="Watch me clear my inbox">
+            <img src="/head-idle.webp" width="110" height="121" alt="" decoding="async" fetchpriority="high" />
+          </button>
+          <a class="ver" href="whats-new/" aria-label="What’s new in Crypt 0.3.2">0.3</a>
+        </div>
         <h1 id="title">Crypt</h1>
-        <p class="tagline">Your mail, on your machines.</p>
+        <p class="tagline">A fast, private email app for everyone.</p>
+        <p class="facts">
+          <span>Mac, Windows, Linux &amp; browser</span><i aria-hidden="true">·</i><span>Zero built-in AI</span><i aria-hidden="true">·</i
+          ><span>Ready for OpenCode</span>
+        </p>
+        <div class="actions">
+          <a class="btn btn-primary" id="dl-primary" href="https://anoma.ly/release/crypt/desktop/stable/macos-arm64-dmg"
+            ><span id="dl-label">Download for Mac</span><span class="arrow" aria-hidden="true">↓</span></a
+          >
+          <button class="btn btn-line" id="film-open" type="button" aria-haspopup="dialog" aria-controls="film">
+            <svg class="play" viewBox="0 0 10 12" width="10" height="12" aria-hidden="true"><path d="M0 0l10 6-10 6z" fill="currentColor" /></svg
+            >Watch the film <span class="dur">(1:12)</span>
+          </button>
+        </div>
       </section>
 
-      <section class="downloads" id="download" aria-label="Download">
+      <section class="downloads" id="download" aria-label="All downloads">
         <div class="dl">
           <h2>macOS</h2>
           <ul class="dl-list">
-            <li><a href="https://anoma.ly/release/crypt/desktop/dev/macos-arm64-dmg"><span>Apple silicon</span><span class="kind">DMG</span></a></li>
-            <li><a href="https://anoma.ly/release/crypt/desktop/dev/macos-x64-dmg"><span>Intel</span><span class="kind">DMG</span></a></li>
+            <li><a data-dl="mac-arm64" href="https://anoma.ly/release/crypt/desktop/stable/macos-arm64-dmg"><span>Apple silicon</span><span class="kind">DMG</span></a></li>
+            <li><a data-dl="mac-x64" href="https://anoma.ly/release/crypt/desktop/stable/macos-x64-dmg"><span>Intel</span><span class="kind">DMG</span></a></li>
           </ul>
         </div>
         <div class="dl">
           <h2>Windows</h2>
           <ul class="dl-list">
-            <li><a href="https://anoma.ly/release/crypt/desktop/dev/windows-x64-setup"><span>x64</span><span class="kind">Installer</span></a></li>
+            <li><a data-dl="windows-x64" href="https://anoma.ly/release/crypt/desktop/stable/windows-x64-setup"><span>x64</span><span class="kind">Installer</span></a></li>
           </ul>
         </div>
         <div class="dl">
           <h2>Linux</h2>
-          <ul class="dl-list">
-            <li><a href="https://anoma.ly/release/crypt/desktop/dev/linux-x64-appimage"><span>x64</span><span class="kind">AppImage</span></a></li>
-            <li><a href="https://anoma.ly/release/crypt/desktop/dev/linux-arm64-appimage"><span>arm64</span><span class="kind">AppImage</span></a></li>
-            <li><a href="https://anoma.ly/release/crypt/desktop/dev/linux-x64-deb"><span>x64</span><span class="kind">.deb</span></a></li>
-            <li><a href="https://anoma.ly/release/crypt/desktop/dev/linux-arm64-deb"><span>arm64</span><span class="kind">.deb</span></a></li>
-            <li><a href="https://anoma.ly/release/crypt/desktop/dev/linux-install"><span>install-crypt.sh</span><span class="kind">Script</span></a></li>
+          <ul class="dl-list dl-pairs">
+            <li>
+              <span class="fmt">AppImage</span
+              ><a class="kind" data-dl="linux-x64" href="https://anoma.ly/release/crypt/desktop/stable/linux-x64-appimage" aria-label="Linux x64 AppImage">x64</a
+              ><a class="kind" data-dl="linux-arm64" href="https://anoma.ly/release/crypt/desktop/stable/linux-arm64-appimage" aria-label="Linux arm64 AppImage">arm64</a>
+            </li>
+            <li>
+              <span class="fmt">.deb</span
+              ><a class="kind" href="https://anoma.ly/release/crypt/desktop/stable/linux-x64-deb" aria-label="Linux x64 .deb package">x64</a
+              ><a class="kind" href="https://anoma.ly/release/crypt/desktop/stable/linux-arm64-deb" aria-label="Linux arm64 .deb package">arm64</a>
+            </li>
+            <li>
+              <span class="fmt">Script</span
+              ><a class="kind" href="https://anoma.ly/release/crypt/desktop/stable/linux-install" aria-label="Linux install script, install-crypt.sh">install-crypt.sh</a>
+            </li>
           </ul>
           <p class="cmd">
-            <code>CRYPT_CHANNEL=dev bash install-crypt.sh</code
-            ><button class="copy" type="button" data-copy="CRYPT_CHANNEL=dev bash install-crypt.sh">Copy</button>
+            <code>bash install-crypt.sh</code
+            ><button class="copy" type="button" data-copy="bash install-crypt.sh">Copy</button>
           </p>
         </div>
       </section>
+      <script>
+        // The main button names the visitor's own system and takes its link from the list above, before first paint.
+        ;(function () {
+          var button = document.getElementById("dl-primary")
+          var label = document.getElementById("dl-label")
+          var data = navigator.userAgentData
+          var ua = (data && data.platform ? data.platform + " " : "") + navigator.userAgent
+          function point(key, name) {
+            var link = document.querySelector('[data-dl="' + key + '"]')
+            if (!link) return
+            button.href = link.href
+            if (name) label.textContent = "Download for " + name
+          }
+          if (/Android|iPhone|iPad|iPod/i.test(ua)) return
+          if (/Win/i.test(ua)) point("windows-x64", "Windows")
+          else if (/Linux|X11|CrOS/i.test(ua)) point(/aarch64|arm64|armv8/i.test(ua) ? "linux-arm64" : "linux-x64", "Linux")
+          else if (/Mac/i.test(ua) && data && data.getHighEntropyValues)
+            data.getHighEntropyValues(["architecture"]).then(function (v) {
+              if (v.architecture === "x86") point("mac-x64")
+            }, function () {})
+        })()
+      </script>
     </main>
 
     <footer class="foot foot-home">
-      <nav aria-label="Links"><a href="https://github.com/anomalyco/crypt">GitHub</a><span aria-hidden="true">·</span><a href="privacy/">Privacy</a><span aria-hidden="true">·</span><a href="terms/">Terms</a></nav>
+      <nav aria-label="Links">
+        <a href="whats-new/">What’s new</a><span aria-hidden="true">·</span><a href="https://github.com/anomalyco/crypt">GitHub</a><span aria-hidden="true">·</span
+        ><a href="privacy/">Privacy</a><span aria-hidden="true">·</span><a href="terms/">Terms</a>
+      </nav>
+      <span>© 2026 Anomaly Innovations, Inc.</span>
     </footer>
+
+    <!-- The film. Its <video> waits in a template, so neither the film nor its poster is fetched until it is opened;
+         boot.js puts it on the page when the lightbox opens and takes it off again when it closes. -->
+    <dialog class="film" id="film" aria-labelledby="film-title">
+      <div class="film-bar">
+        <p id="film-title">Crypt 0.3.2 <span>The film · 1:12</span></p>
+        <button class="film-close" id="film-close" type="button">Close <kbd aria-hidden="true">Esc</kbd></button>
+      </div>
+      <div class="film-frame" id="film-frame">
+        <template id="film-template">
+          <video controls playsinline preload="auto" width="1920" height="1080" poster="/v2/tour-poster.webp" src="/v2/tour.mp4" aria-label="A tour of Crypt 0.3.2, with captions on screen"></video>
+        </template>
+      </div>
+    </dialog>
     <script type="module" src="/src/boot.js"></script>
   </body>
 </html>

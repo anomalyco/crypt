@@ -12,18 +12,19 @@ function crawlFiles(site: string, base: string): Plugin {
     "sitemap.xml": [
       `<?xml version="1.0" encoding="UTF-8"?>`,
       `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">`,
-      ...["/", "/privacy/", "/terms/"].map((p) => `  <url><loc>${site}${p}</loc></url>`),
+      ...["/", "/whats-new/", "/privacy/", "/terms/"].map((p) => `  <url><loc>${site}${p}</loc></url>`),
       `</urlset>`,
       "",
     ].join("\n"),
     "llms.txt": [
       "# Crypt",
       "",
-      "> A local-first mail client for Gmail and IMAP from Anomaly. A small server on your own Mac or PC downloads your mail and keeps it there; the desktop app, a browser page and your phone are windows onto it. Anomaly never receives your app passwords or sign-in tokens.",
+      "> A fast, private email app for Mac, Windows, Linux and the browser, from Anomaly. It works with Gmail, Outlook, iCloud, Fastmail and any other email, and keeps your mail on your own computer. There is no Crypt account and zero built-in AI. Anomaly never receives your app passwords or sign-in tokens.",
       "",
       "## Docs",
       "",
-      `- [Homepage as Markdown](${site}/index.md): what Crypt is and the downloads`,
+      `- [Homepage as Markdown](${site}/index.md): what Crypt is, what is new in 0.3.2 and the downloads`,
+      `- [What's new in 0.3.2](${site}/whats-new/): emails as their senders made them, switching from any email, the built-in web server, wildcard reply addresses, the calmer inbox, OpenCode and MCP`,
       `- [Privacy policy](${site}/privacy/): data handled, local storage, when data leaves your computer, Limited Use`,
       `- [Terms](${site}/terms/): terms for using Crypt`,
       "- [GitHub](https://github.com/anomalyco/crypt): source code and releases",
@@ -94,6 +95,7 @@ export default defineConfig(({ mode }) => {
       rollupOptions: {
         input: {
           main: resolve(import.meta.dirname, "index.html"),
+          whatsNew: resolve(import.meta.dirname, "whats-new/index.html"),
           privacy: resolve(import.meta.dirname, "privacy/index.html"),
           terms: resolve(import.meta.dirname, "terms/index.html"),
           notFound: resolve(import.meta.dirname, "404.html"),
