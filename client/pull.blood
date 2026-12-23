@@ -137,7 +137,7 @@ fn pull_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut 
         let chosen = folder.name == login.folder || (role is .Inbox && login.folder.eq_ignore_ascii_case("INBOX"))
         let key = if role is .Inbox { "INBOX" } else { post.sha256_hex(folder.name) }
         if chosen { selected = key.clone(); name = folder.name.clone() }
-        places.push(post.Place { key, remote: folder.name.clone(), name: folder.name.clone(), role })
+        places.push(post.Place { key, remote: folder.name.clone(), name: folder.name.clone(), role, delimiter: .Some(folder.delimiter.clone()) })
     }
     if selected == "" { fail provider.ProviderError.Gone }
     result.labels = post.sync_places(mut db, login.account, places, false, wall_ms())?

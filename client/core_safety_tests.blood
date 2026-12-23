@@ -146,3 +146,24 @@ test "sending_port and setup_found allow SMTP 587 STARTTLS and reject 25/143 and
     let disc587_imp = json_value("{\"discovery\":{\"address\":\"a@icloud.com\",\"smtp\":[{\"host\":\"smtp.mail.me.com\",\"port\":587,\"security\":\"Implicit\",\"username\":\"Address\"}]}}")
     assert setup_found(disc587_imp, "a@icloud.com", true) is .None
 }
+
+test "leftnav_list nests IMAP folders using advertised delimiter (#78)" {
+    let s = Shell {}
+    s.dir.accounts.push(Account { id: "hov", address: "u@hover.invalid", folders: true, imap: true })
+    s.dir.places.push(Place { id: "hov:l1", name: "Travel", account: "hov", role: "custom", delimiter: "." })
+    s.dir.places.push(Place { id: "hov:l2", name: "Travel.2026", account: "hov", role: "custom", delimiter: "." })
+    s.dir.places.push(Place { id: "hov:l3", name: "Travel.Q1/Q2", account: "hov", role: "custom", delimiter: "." })
+    s.dir.places.push(Place { id: "hov:l4", name: "Flat", account: "hov", role: "custom", delimiter: "" })
+    s.dir.places.push(Place { id: "hov:l5", name: "Flat/NotChild", account: "hov", role: "custom", delimiter: "" })
+    s.prefs.sidebar_open.push("hov:l1")
+    let nav = leftnav_list(s)
+    assert nav.labels.len() == 5
+    assert nav.labels[0].label == "Travel" && nav.labels[0].depth == 0 && nav.labels[0].kids
+    assert nav.labels[1].label == "2026" && nav.labels[1].depth == 1
+    assert nav.labels[2].label == "Q1/Q2" && nav.labels[2].depth == 1
+    assert nav.labels[3].label == "Flat" && nav.labels[3].depth == 0 && !nav.labels[3].kids
+    assert nav.labels[4].label == "Flat/NotChild" && nav.labels[4].depth == 0
+    assert tabs_pin_name(Place { name: "Travel.2026", delimiter: ".", depth: 1 }) == "2026"
+    assert tabs_pin_name(Place { name: "Travel.Q1/Q2", delimiter: ".", depth: 1 }) == "Q1/Q2"
+    assert tabs_pin_name(Place { name: "Flat/NotChild", delimiter: "", depth: 1 }) == "Flat/NotChild"
+}

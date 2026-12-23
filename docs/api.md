@@ -301,7 +301,7 @@ The flow a mail client needs is small: read the directory, list a mailbox, open 
       "inbox":{"total":4,"unread":4},"provider_inbox":null,"provider_starred":null,"starred":{"total":0,"unread":0}
     }}}
 
-`boxes` is every mailbox of every account, in sidebar order, with `parent`, `leaf` and `depth` for nesting. `unified` is the cross-account scopes: `@inboxes`, `@starred`, `@drafts`, `@sent`, `@live` (everything but spam and trash), `@junk`, `@trash`. `revision` is the store version used by `View` and every action.
+`boxes` is every mailbox of every account, in sidebar order, with `parent`, `leaf`, `depth`, and optional `delimiter` (omitted when `"/"`, `""` for IMAP `NIL`) for nesting. `unified` is the cross-account scopes: `@inboxes`, `@starred`, `@drafts`, `@sent`, `@live` (everything but spam and trash), `@junk`, `@trash`. `revision` is the store version used by `View` and every action.
 
 ### 2. View
 

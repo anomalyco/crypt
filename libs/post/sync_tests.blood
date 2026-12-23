@@ -72,3 +72,72 @@ test "sy_places, sy_apply, sy_progress, sy_known, flags, removals, and idempoten
         assert r_rem.removed == 1 && sy_known(mut db, "im", "INBOX")?.len() == 0
     }
 }
+
+test "sync_places preserves IMAP hierarchy delimiters (dot, NIL, literal slash) (#78)" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        init(mut db)?
+        let _ = account_put(mut db, Remote {
+            account: "hov", kind: .Imap, address: "u@hover.invalid", owner: "u@hover.invalid", name: "H",
+            imap: Endpoint { host: "mail.hover.invalid", port: 993, user: "u" },
+            smtp: Endpoint { host: "mail.hover.invalid", port: 465, user: "u" },
+        }, SY_NOW)?
+
+        let _ = sync_places(mut db, "hov", [
+            Place { key: "INBOX", remote: "INBOX", role: .Inbox, name: "Inbox", delimiter: .Some(".") },
+            Place { key: "k_tr", remote: "Travel", role: .Custom, name: "Travel", delimiter: .Some(".") },
+            Place { key: "k_26", remote: "Travel.2026", role: .Custom, name: "Travel.2026", delimiter: .Some(".") },
+            Place { key: "k_rm", remote: "Travel.2026.Rome", role: .Custom, name: "Travel.2026.Rome", delimiter: .Some(".") },
+            Place { key: "k_q", remote: "Travel.Q1/Q2", role: .Custom, name: "Travel.Q1/Q2", delimiter: .Some(".") },
+            Place { key: "k_nil", remote: "Flat/Name", role: .Custom, name: "Flat/Name", delimiter: .Some("") },
+            Place { key: "k_fl", remote: "Flat", role: .Custom, name: "Flat", delimiter: .Some("") },
+        ], true, SY_NOW)?
+
+        let out = Out.new()
+        q_directory(mut db, std.json.Value.Null, SY_NOW, mut out)?
+        let dir = out.finish()
+        assert dir.contains("\"name\":\"Travel.2026.Rome\"")
+        assert dir.contains("\"leaf\":\"Rome\",\"depth\":2,\"delimiter\":\".\"")
+        assert dir.contains("\"leaf\":\"Q1/Q2\",\"depth\":1,\"delimiter\":\".\"")
+        assert dir.contains("\"name\":\"Flat/Name\"") && dir.contains("\"leaf\":\"Flat/Name\",\"depth\":0,\"delimiter\":\"\"")
+
+        // Re-syncing with delimiter: None preserves stored delimiters and does not bump revision.
+        let rev_before = revision(mut db)?
+        let _ = sync_places(mut db, "hov", [
+            Place { key: "k_tr", remote: "Travel", role: .Custom, name: "Travel" },
+        ], false, SY_NOW)?
+        assert revision(mut db)? == rev_before
+        let delims = filing_delimiters(mut db)?
+        let tr_id = find_text(mut db, "SELECT id FROM mailboxes WHERE account='hov' AND name='Travel'", [])? ?? ""
+        assert delims.lookup(tr_id) == .Some(".")
+
+        // Updating a delimiter without changing places bumps revision once, then stabilizes.
+        let _ = sync_places(mut db, "hov", [
+            Place { key: "k_fl", remote: "Flat", role: .Custom, name: "Flat", delimiter: .Some("/") },
+        ], false, SY_NOW)?
+        let rev_after = revision(mut db)?
+        assert rev_after == rev_before + 1
+        let _ = sync_places(mut db, "hov", [
+            Place { key: "k_fl", remote: "Flat", role: .Custom, name: "Flat", delimiter: .Some("/") },
+        ], false, SY_NOW)?
+        assert revision(mut db)? == rev_after
+
+        // Assigning a dot-delimited folder to archive clears places.mailbox; delimiter must remain via custom_box.
+        let q_id = find_text(mut db, "SELECT id FROM mailboxes WHERE account='hov' AND name='Travel.Q1/Q2'", [])? ?? ""
+        let f_out = Out.new()
+        let f_args = std.json.decode_value_bytes("{\"account\":\"hov\",\"role\":\"archive\",\"mailbox\":\"${q_id}\"}", 8) ?? std.json.Value.Null
+        filing_set(mut db, f_args, false, SY_NOW, mut f_out)?
+        assert filing_delimiters(mut db)?.lookup(q_id) == .Some(".")
+
+        // complete: true prunes removed places from imap_delimiter.
+        let _ = sync_places(mut db, "hov", [
+            Place { key: "INBOX", remote: "INBOX", role: .Inbox, name: "Inbox", delimiter: .Some(".") },
+        ], true, SY_NOW)?
+        assert get_int(mut db, "SELECT count(*) FROM imap_delimiter WHERE account='hov'", [])? == 1
+
+        // Missing imap_delimiter table (older DB opened read-only) returns empty safely.
+        exec(mut db, "DROP TABLE imap_delimiter", [])?
+        assert filing_delimiters(mut db)?.len() == 0
+    }
+}
