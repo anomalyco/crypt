@@ -394,9 +394,7 @@ pub fn ctl_mcp(profile: str, cfg: McpConfig) -> u8
                     .None => .Err("Offline")
                 }
             } else if w.lines.len() == 0 {
-                // Only events were waited for, and Crypt is gone again.
-                served = true
-                break
+                .Err("Offline")
             } else if !(std.sys.Fs.exists(db_path) ?? false) {
                 break
             } else if cfg.read_only {
@@ -412,7 +410,12 @@ pub fn ctl_mcp(profile: str, cfg: McpConfig) -> u8
                 .Ok(.Closed) => return 0
                 .Ok(.Broken) => return 1
                 .Ok(_) => { served = true; break }
-                .Err(_) => std.sys.Sleep.sleep(CTL_OPEN_PAUSE_NS)
+                .Err(_) => {
+                    // Without a question at hand, `mcp_listen` is where to wait for Crypt.
+                    if w.lines.len() == 0 { served = true; break }
+                    if !mcp_beat(mut w) { return 1 }
+                    std.sys.Sleep.sleep(CTL_OPEN_PAUSE_NS)
+                }
             }
         }
         if !served && !mcp_unavailable(mut w, "Crypt's mailbox can't be opened right now. Try again in a moment.") { return 1 }
