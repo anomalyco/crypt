@@ -394,9 +394,7 @@ pub fn ctl_mcp(profile: str, cfg: McpConfig) -> u8
                     .None => .Err("Offline")
                 }
             } else if w.lines.len() == 0 {
-                // Only events were waited for, and Crypt is gone again.
-                served = true
-                break
+                .Err("Offline")
             } else if !(std.sys.Fs.exists(db_path) ?? false) {
                 break
             } else if cfg.read_only {
