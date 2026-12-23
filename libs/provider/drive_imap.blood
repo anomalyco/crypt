@@ -117,7 +117,7 @@ fn imapd_prepare(mut l: ImapLink, deadline_ns: u64) -> Vec<ImapFolder> needs { M
     folders
 }
 
-fn imapd_start(mut l: ImapLink, sign_in: SignIn, by: u64) needs { MailWire, std.sys.Clock } fails { ProviderError } {
+fn imapd_auth(mut l: ImapLink, sign_in: SignIn, by: u64) needs { MailWire, std.sys.Clock } fails { ProviderError } {
     while l.session.state() is .Greeting {
         imapd_turn(mut l, by)
     }
@@ -148,6 +148,10 @@ fn imapd_start(mut l: ImapLink, sign_in: SignIn, by: u64) needs { MailWire, std.
             imapd_await_ok(mut l, by)?
         }
     }
+}
+
+fn imapd_start(mut l: ImapLink, sign_in: SignIn, by: u64) needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    imapd_auth(mut l, sign_in, by)?
     let _folders: Vec<ImapFolder> = imapd_prepare(mut l, by)?
 }
 
@@ -175,6 +179,32 @@ pub fn imap_open(server: MailServer, sign_in: SignIn, wire: WireLimits, limits: 
         },
     }
     l
+}
+
+/// Open a verified implicit-TLS IMAP link, authenticate with `sign_in`, and close immediately
+/// without waiting for a full folder `LIST`. Used for sign-in credential verification.
+pub fn imap_verify(server: MailServer, sign_in: SignIn, wire: WireLimits, limits: ImapLimits) needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let by: u64 = wire_deadline(std.sys.Clock.now(), wire.total_ms)
+    let w: WireLimits = wire
+    w.connect_ms = wire_wait_ms(std.sys.Clock.now(), by, w.connect_ms)
+    if w.connect_ms == 0 { fail wire_error(WireFault.Timeout) }
+    let conn: u64 = try { wire_open(server, w)? } catch { f => fail wire_error(f) }
+    let l: ImapLink = ImapLink {
+        conn,
+        session: ImapSession.new(limits, true),
+        server: server.clone(),
+        wire: w,
+    }
+    try {
+        imapd_auth(mut l, sign_in, by)?
+    } catch {
+        e => {
+            let err: ProviderError = imapd_refine(l, e)
+            imapd_drop(move l)
+            fail err
+        },
+    }
+    ImapLink.close(move l)
 }
 
 /// Whether the session is still open for commands.
