@@ -315,12 +315,29 @@ pub fn main() -> u8 {
                 if l.mode is .Migrate { return migrate_cli(l.migrate_from, path) }
                 if !demo && !(l.mode is .Mcp) {
                     let dir = std.path.parent(path) ?? ""
-                    if dir.len() > 0 && migrate_needed(dir) {
-                        let rep = migrate_rust_profile(dir, path)
+                    let src_dir: Option<str> = if dir.len() > 0 && migrate_needed(dir) { .Some(dir.clone()) } else { .None }
+                    let empty_bak = "${path}.empty.bak"
+                    let swapped: Option<Vec<str>> = .None
+                    if src_dir is .None && l.profile.len() == 0 {
+                        if legacy_windows_home() is .Some(leg) && leg != dir && (std.sys.Fs.exists("${leg}/inbox.sqlite") ?? false) {
+                            if !(std.sys.Fs.exists(path) ?? true) {
+                                src_dir = .Some(leg)
+                            } else if migrate_store_empty(path) && migrate_prefs_untouched("${path}.json") {
+                                if migrate_swap_empty(path, empty_bak) is .Some(moved) {
+                                    swapped = .Some(move moved)
+                                    src_dir = .Some(leg)
+                                }
+                            }
+                        }
+                    }
+                    if src_dir is .Some(from_dir) {
+                        let rep = migrate_rust_profile(from_dir, path)
                         if !rep.ok {
+                            if swapped is .Some(moved) { migrate_restore_empty(path, empty_bak, moved) }
                             std.sys.Stdio.eprintln("Migration failed: ${rep.error}")
                             return 1
                         }
+                        if swapped is .Some(moved) { migrate_drop_empty(empty_bak, moved) }
                         std.sys.Stdio.eprintln(migrate_summary_line(rep))
                     }
                 }

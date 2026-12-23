@@ -467,18 +467,35 @@ pub fn tabs_page_command(s: Shell, at: u64, more: bool, keep: bool) -> str {
 /// The service's `SplitPage` (wire.blood `wire_answer`): the conversations of the saved
 /// search that has the list, in the inbox's order, and the cursor of the page after them.
 /// `more` adds them under the rows; a first page or a refresh (`keep`) takes the rows' place,
-/// a refresh with the cursor kept on its conversation. Nothing read before stays under a
-/// refresh: what is listed is what the service says the saved search holds now. False when
-/// no saved search has the list or the answer is not such a page: nothing is listed from it.
+/// preserving already-loaded tail rows past the refreshed window (matching `wire_page`) so the
+/// list does not snap back to the top on refresh. False when no saved search has the list or the
+/// answer is not such a page: nothing is listed from it.
+priv fn tabs_query_oldest(query: str) -> bool {
+    let oldest = false
+    for tk in post.q_tokenize(query) {
+        if tk.quoted { continue }
+        let lo = tk.raw.lower()
+        if lo == "sort:oldest" { oldest = true }
+        else if lo == "sort:newest" { oldest = false }
+    }
+    oldest
+}
+
 pub fn tabs_page(mut s: Shell, data: std.json.Value, more: bool, keep: bool) -> bool {
-    if tabs_own(s) is .None || !tabs_page_sound(data) { return false }
+    let .Some(own_at) = tabs_own(s) else { return false }
+    if !tabs_page_sound(data) { return false }
     let page = tabs_read_rows(data, s.clock)
     let next = word(data, "next")
     let before = s.rows.len()
     // What the queue still owes the service is already shown here (wire.blood `wire_owed`).
     wire_owed(s, mut page)
     let raw = if !more { page.clone() } else { [] }
-    if more { rows_append(mut s, move page) } else { rows_set(mut s, move page, keep) }
+    if more {
+        rows_append(mut s, move page)
+    } else {
+        if keep && next != "" { wire_keep_tail_dir(s, mut page, tabs_query_oldest(s.find.saved[own_at].query), false) }
+        rows_set(mut s, move page, keep)
+    }
     s.list.next = move next
     s.list.total = wire_num(data, "total")
     s.list.unread = 0

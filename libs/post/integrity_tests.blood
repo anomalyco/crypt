@@ -190,3 +190,22 @@ test "post.run rejects malformed commands and rolls back on fault" {
         assert revision(mut db)? == rev_before
     }
 }
+
+test "q_parse_search matches non-ASCII custom mailbox names case-insensitively (#54)" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        init(mut db)?
+        let _ = ensure_account(mut db, "a", "A", "local", "", "a@example.invalid", 1_800_000_000_000)?
+        exec(mut db, "INSERT INTO mailboxes(id, account, role, name, ordinal) VALUES
+            ('a:ecrits', 'a', 'custom', 'Écrits', 99),
+            ('a:ecrits26', 'a', 'custom', 'Écrits/2026', 100),
+            ('a:ecrits2', 'a', 'custom', 'Écrits2', 101)", [])?
+        let parsed = q_parse_search(mut db, "in:écrits in:ÉCRITS/", 1_800_000_000_000)?
+        assert parsed.rejected.len() == 0
+        // Deduplicated to 1 group containing parent + child, excluding sibling prefix Écrits2.
+        assert parsed.in_labels.len() == 1 && parsed.in_labels[0].len() == 2
+        assert parsed.in_labels[0].contains("a:ecrits") && parsed.in_labels[0].contains("a:ecrits26")
+        assert q_parse_search(mut db, "in:missing", 1_800_000_000_000)?.rejected.len() == 1
+    }
+}
