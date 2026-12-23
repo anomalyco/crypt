@@ -354,7 +354,7 @@ pub fn mcp_catalog_list(cfg: McpConfig) -> str {
     mcpc_close(mut out, [], "Mail", "read", false, false)
 
     mcpc_open(mut out, "new_mail", "New mail",
-        "Unread messages that arrived in an inbox, oldest cursor first. Each includes its local crypt_url, split and custom_splits. Pass last back as after (or pass since_ms) for only newer arrivals.")
+        "Unread messages that arrived in an inbox, oldest cursor first. Each includes its local crypt_url, split and custom_splits (always empty here). Pass last back as after (or pass since_ms) for only newer arrivals.")
     mcpc_pint(mut out, "after", true, 0, false, 0, "Previous last cursor; only arrivals after it are returned.")
     mcpc_pint(mut out, "since_ms", true, 0, false, 0, "Optional Unix milliseconds cutoff; only arrivals strictly after it.")
     mcpc_pint(mut out, "limit", true, 1, true, 100, "Maximum arrivals to return (1 to 100, default 20).")
@@ -474,7 +474,8 @@ priv fn mcpc_filter_read_result(name: str, policy: AgentPolicy, unified: bool, j
                     }
                     out.end_list()
                 } else if k == "total" {
-                    out.field_uint("total", kept)
+                    if !unified && v is .Number { .. } { out.key(k); mcpc_write_scrubbed(mut out, v) }
+                    else { out.field_uint("total", kept) }
                 } else if k == "more" {
                     out.field_bool("more", !unified && (v is .Bool { value } && value))
                 } else if k == "next" {

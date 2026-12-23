@@ -12,7 +12,7 @@ pub fn mcp_writes_defs(mut out: post.Out) {
     mcpc_pstr(mut out, "split", "", "Optional inbox split id, used with query.")
     mcpc_pstr(mut out, "account", "", "Optional account id, used with query.")
     mcpc_pstr(mut out, "mailbox", "", "Optional mailbox id, used with query.")
-    mcpc_pint(mut out, "limit", true, 1, true, 500, "Max query matches (default 200).")
+    mcpc_pint(mut out, "limit", true, 1, true, 200, "Max query matches (1 to 200, default 200).")
     mcpc_pbool(mut out, "dry_run", true, "Preview matched conversations without changing mail.")
     mcpc_penum(mut out, "action", [
         "archive", "done", "restore", "inbox", "untrash", "read", "unread",
@@ -342,7 +342,7 @@ priv fn wr_update_conversations(tx: std.sync.Sink<Work>, rx: std.sync.Channel<Ma
         let .Some(mb) = mcpc_str(args, "mailbox", 1024) else { return .Invalid { sentence: "mailbox must be a string." } }
         let limit: u64 = 200
         if mcpc_has(args, "limit") {
-            let .Some(n) = mcpc_u64(args, "limit", 1, 500) else { return .Invalid { sentence: "limit must be from 1 to 500." } }
+            let .Some(n) = mcpc_u64(args, "limit", 1, 200) else { return .Invalid { sentence: "limit must be from 1 to 200." } }
             limit = n
         }
         let found = match wr_resolve_query(tx, rx, q, sp, acc, mb, limit) { .Ok(v) => v, .Err(e) => return e }
@@ -674,9 +674,18 @@ priv fn wr_create_draft(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>
     let .Some(reply_to) = mcpc_str(args, "reply_to", 1024) else { return .Invalid { sentence: "reply_to must be a string." } }
     let .Some(mode_in) = mcpc_str(args, "mode", 16) else { return .Invalid { sentence: "mode must be a string." } }
     let .Some(receipt) = mcpc_bool(args, "request_read_receipt", false) else { return .Invalid { sentence: "request_read_receipt must be a boolean." } }
-    if mcpc_has(args, "to") && mcpc_strs(args, "to", 100) is .None { return .Invalid { sentence: "to must be an array of strings." } }
-    if mcpc_has(args, "cc") && mcpc_strs(args, "cc", 100) is .None { return .Invalid { sentence: "cc must be an array of strings." } }
-    if mcpc_has(args, "bcc") && mcpc_strs(args, "bcc", 100) is .None { return .Invalid { sentence: "bcc must be an array of strings." } }
+    let opt_to: Option<Vec<str>> = if mcpc_has(args, "to") {
+        let .Some(v) = mcpc_strs(args, "to", 100) else { return .Invalid { sentence: "to must be an array of strings." } }
+        .Some(move v)
+    } else { .None }
+    let opt_cc: Option<Vec<str>> = if mcpc_has(args, "cc") {
+        let .Some(v) = mcpc_strs(args, "cc", 100) else { return .Invalid { sentence: "cc must be an array of strings." } }
+        .Some(move v)
+    } else { .None }
+    let opt_bcc: Option<Vec<str>> = if mcpc_has(args, "bcc") {
+        let .Some(v) = mcpc_strs(args, "bcc", 100) else { return .Invalid { sentence: "bcc must be an array of strings." } }
+        .Some(move v)
+    } else { .None }
     let account = match mcpx_pick_draft_account(tx, rx, policy, req_acc, reply_to, from_addr) { .Ok(v) => v, .Err(e) => return e }
     let wire_mode = if mode_in == "reply" { "Reply" }
         else if mode_in == "reply_all" { "ReplyAll" }
@@ -692,19 +701,9 @@ priv fn wr_create_draft(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>
     let id = wire_string(field(d, "id"))
     let rev = wire_signed(d, "revision")
     let fields = field(d, "fields")
-
-    let to = if mcpc_has(args, "to") {
-        let .Some(v) = mcpc_strs(args, "to", 100) else { return .Invalid { sentence: "to must be an array of strings." } }
-        v
-    } else { wire_texts(field(fields, "to")) }
-    let cc = if mcpc_has(args, "cc") {
-        let .Some(v) = mcpc_strs(args, "cc", 100) else { return .Invalid { sentence: "cc must be an array of strings." } }
-        v
-    } else { wire_texts(field(fields, "cc")) }
-    let bcc = if mcpc_has(args, "bcc") {
-        let .Some(v) = mcpc_strs(args, "bcc", 100) else { return .Invalid { sentence: "bcc must be an array of strings." } }
-        v
-    } else { wire_texts(field(fields, "bcc")) }
+    let to = match move opt_to { .Some(v) => v, .None => wire_texts(field(fields, "to")) }
+    let cc = match move opt_cc { .Some(v) => v, .None => wire_texts(field(fields, "cc")) }
+    let bcc = match move opt_bcc { .Some(v) => v, .None => wire_texts(field(fields, "bcc")) }
     let final_subj = if mcpc_has(args, "subject") { subject } else { wire_string(field(fields, "subject")) }
     let final_body = if mcpc_has(args, "body") { body } else { wire_string(field(fields, "body")) }
 

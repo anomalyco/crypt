@@ -75,8 +75,9 @@ pub struct ViewSnapshot {
 pub fn fs_write_atomic_0600(path: str, data: str) -> bool needs { std.sys.Fs } {
     if path.len() == 0 { return false }
     let leaf = std.path.file_name(path) ?? ""
-    let dir = std.path.parent(path) ?? ""
-    if leaf.len() == 0 || dir.len() == 0 { return false }
+    let raw_dir = std.path.parent(path) ?? ""
+    let dir = if raw_dir.len() == 0 { "." } else { raw_dir }
+    if leaf.len() == 0 { return false }
     let bytes = std.text.to_bytes(data)
     let (pid, seed) = std.sys.Fs.temp_seed(leaf)
     for attempt: u64 in 0..64 {
