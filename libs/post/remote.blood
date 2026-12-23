@@ -129,6 +129,8 @@ pub struct Place {
     remote: str
     role: PlaceRole
     name: str = ""
+    /// IMAP hierarchy delimiter (`Some("")` for NIL, `None` to leave unchanged / default "/").
+    delimiter: Option<str> = .None
 }
 
 /// A registered place with the progress of its pull. `mailbox` is the local mailbox its mail is

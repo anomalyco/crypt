@@ -153,6 +153,7 @@ pub struct Place {
     name: str = ""
     account: str = ""
     role: str = ""
+    delimiter: str = "/"
     depth: u64 = 0
     total: u64 = 0
     unread: u64 = 0

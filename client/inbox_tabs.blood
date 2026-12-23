@@ -178,10 +178,15 @@ fn tabs_pins(s: Shell, home: str) -> Vec<u64> {
 /// A pinned label's name on its tab: the last part of a nested label's ("Atlas" for
 /// "Projects/Atlas"), else its whole name.
 fn tabs_pin_name(p: Place) -> str {
-    if p.depth > 0 {
-        let at = p.name.len()
-        while at > 0 && p.name.byte(at - 1) != '/' { at -= 1 }
-        if at > 0 && at < p.name.len() { return p.name[at..p.name.len()].clone() }
+    let dlen = p.delimiter.len()
+    if p.depth > 0 && dlen > 0 && p.name.len() > dlen + 1 {
+        let pos = p.name.len() - dlen
+        while pos > 1 {
+            pos -= 1
+            if lnm_matches_at(p.name, pos, p.delimiter) {
+                return p.name[pos + dlen..p.name.len()].clone()
+            }
+        }
     }
     p.name.clone()
 }

@@ -552,8 +552,9 @@ fn wire_places(mut d: Directory, places: std.json.Value, unified: bool) {
         let id = word(place, "id")
         if id == "" { continue }
         let count = field(place, "count")
+        let delimiter = match field(place, "delimiter") { .Str { value } => value.clone(), _ => "/" }
         d.places.push(Place {
-            id, name: word(place, "name"), account: word(place, "account"), role: word(place, "role"),
+            id, name: word(place, "name"), account: word(place, "account"), role: word(place, "role"), delimiter,
             depth: wire_num(place, "depth"), total: wire_num(count, "total"), unread: wire_num(count, "unread"), unified
         })
     }
