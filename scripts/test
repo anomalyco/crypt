@@ -1,0 +1,15 @@
+#!/bin/sh
+# Run every first-party Blood test file without pulling in vendored pkg/ or libs/ws/ tests.
+set -eu
+root=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
+cd "$root"
+
+blood_cmd=${BLOOD_CMD:-./scripts/b}
+targets=$(find client libs -type f -name '*_tests.blood' ! -path 'libs/ws/*' | LC_ALL=C sort)
+if [ -z "$targets" ]; then
+    echo 'No first-party *_tests.blood files found.' >&2
+    exit 1
+fi
+
+# shellcheck disable=SC2086
+exec $blood_cmd test --engine native --all-reaching $targets "$@"

@@ -32,11 +32,15 @@ if [ ! -e pkg ]; then
     rmdir "$staging"
 fi
 if [ ! -e libs/ws ]; then
-    [ -f "$slack/libs/ws/package.blood" ] || {
-        echo 'Set BLOOD_SLACK to the Blood Slack checkout containing libs/ws.' >&2; exit 1
-    }
+    if [ -f "$sdk/libs/ws/package.blood" ]; then
+        ws_src="$sdk/libs/ws"
+    elif [ -f "$slack/libs/ws/package.blood" ]; then
+        ws_src="$slack/libs/ws"
+    else
+        echo 'Set BLOOD_SDK (with libs/ws) or BLOOD_SLACK containing libs/ws.' >&2; exit 1
+    fi
     staging=$(mktemp -d .blood/ws.XXXXXXXX)
-    cp -R "$slack/libs/ws" "$staging/ws"
+    cp -R "$ws_src" "$staging/ws"
     mv "$staging/ws" libs/ws
     rmdir "$staging"
 fi
@@ -47,4 +51,4 @@ if [ "$digest" != 57eae104fd80ffe17a89e1775f9dd53f583e19c8203eb80a2b7198b24ec3e9
     echo 'Use libs/ws from blood-slack revision 2ddfebd135bd342f4aaa50497e1142c2d270b05a.' >&2
     exit 1
 fi
-exec "$blood" --db "$root/.blood/store" "$@"
+exec "$blood" --db "${BLOOD_DB:-$root/.blood/store}" "$@"
