@@ -4,7 +4,7 @@
 
 Mac, Windows, Linux and browser. Zero built-in AI. Ready for OpenCode.
 
-## What's new in 0.3.1
+## What's new in 0.3.2
 
 - Emails as their senders made them: Crypt lays out each email's real design, in light and dark, with its own engine and no browser inside.
 - Effortless switching: add Gmail, Outlook, iCloud, Fastmail or any other email. There is no Crypt account to create and there are no permission switches to set first.
