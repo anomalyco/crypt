@@ -328,6 +328,7 @@ fn setup_smtp(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, mut 
             provider.ProviderError.Authorization => return "{\"err\":\"SignInNeeded\"}"
             provider.ProviderError.Tls => return "{\"err\":\"Tls\"}"
             sqlite.SqliteError { .. } => return "{\"err\":\"Storage\"}"
+            post.Fault { kind: .Busy, .. } => return "{\"err\":\"Busy\"}"
             post.Fault { .. } => return "{\"err\":\"Stale\"}"
             _ => return "{\"err\":\"Offline\"}"
         }
