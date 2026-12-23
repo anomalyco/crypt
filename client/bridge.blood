@@ -104,6 +104,7 @@ struct InboxAge {
     checked: u64 = 0
     expires: u64 = 0
     revision: u64 = 0
+    pruned_at: u64 = 0
 }
 
 fn advance_age(mut db: sqlite.Db, mut age: InboxAge, now: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
@@ -124,6 +125,10 @@ fn advance_age(mut db: sqlite.Db, mut age: InboxAge, now: u64) needs { sqlite.Sq
 fn advance_mail(mut db: sqlite.Db, mut age: InboxAge, due: u64) needs { sqlite.SqliteSys, std.sys.Time } fails { sqlite.SqliteError } {
     let now = wall_ms()
     advance_age(mut db, mut age, now)?
+    if age.pruned_at == 0 || now < age.pruned_at || now - age.pruned_at >= post.PRUNE_INTERVAL_MS {
+        let _ = post.prune(mut db, now) catch { post.Fault { .. } => post.PruneReport {}, _ => ? }
+        age.pruned_at = now
+    }
     if due == 0 || due > now { return }
     if post.next_wake(mut db)? is .Some(at) && at <= now {
         let _ = post.run(mut db, "\"LaterNow\"", now)?
