@@ -18,7 +18,8 @@ pub fn init_organizer(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqli
         account TEXT NOT NULL, thread TEXT NOT NULL, emptied_ms INTEGER NOT NULL,
         PRIMARY KEY(account,thread),
         FOREIGN KEY(account,thread) REFERENCES threads(account,id) ON DELETE CASCADE
-        ) WITHOUT ROWID;")?
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS threads_empty ON threads(account,id) WHERE messages = 0;")?
 }
 
 pub struct MailTask {

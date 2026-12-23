@@ -234,8 +234,8 @@ pub fn thread_exists(mut db: sqlite.Db, account: str, thread: str) -> bool needs
 
 /// SQL predicate (correlated on `threads`) matching zero-message rows still holding user metadata.
 pub const THREAD_HAS_META_SQL: str = "(EXISTS (SELECT 1 FROM org_pins p WHERE p.account = threads.account AND p.thread = threads.id)
-    OR EXISTS (SELECT 1 FROM org_snoozes z WHERE z.account = threads.account AND z.thread = threads.id AND z.state = 'away')
-    OR EXISTS (SELECT 1 FROM org_followups f WHERE f.account = threads.account AND f.thread = threads.id AND f.state = 'waiting')
+    OR EXISTS (SELECT 1 FROM org_snoozes z WHERE z.account = threads.account AND z.thread = threads.id)
+    OR EXISTS (SELECT 1 FROM org_followups f WHERE f.account = threads.account AND f.thread = threads.id)
     OR EXISTS (SELECT 1 FROM org_muted m WHERE m.account = threads.account AND m.thread = threads.id)
     OR EXISTS (SELECT 1 FROM thread_viewed v WHERE v.account = threads.account AND v.thread = threads.id)
     OR EXISTS (SELECT 1 FROM mail_tasks t WHERE t.account = threads.account AND t.thread = threads.id)
