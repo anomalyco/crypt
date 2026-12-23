@@ -107,7 +107,7 @@ priv fn mcp_refusal(id: str, sentence: str) -> bool needs { std.sys.Stdio } {
 
 /// Checks the call before handing its arguments to the tool. A successful answer is
 /// given twice, as text and as the object itself, only if both fit on one line.
-priv fn mcp_invoke(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: McpConfig, id: str, params: std.json.Value) -> bool
+priv fn mcp_invoke(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: McpConfig, id: str, params: std.json.Value, mut lost: bool) -> bool
     needs { NativeKeychain, std.sys.Stdio, std.sys.Fs, std.sys.Time, std.sys.Zone, std.sys.Env, std.sys.Random } {
     let .Str { value: name } = field(params, "name") else { return mcp_error(id, -32602, "Missing tool name") }
     if !mcp_only(params, ["name", "arguments", "_meta"]) { return mcp_error(id, -32602, "Invalid params") }
@@ -127,15 +127,15 @@ priv fn mcp_invoke(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg
         .Invalid { sentence } => mcp_error(id, -32602, sentence)
         .Unknown => mcp_error(id, -32602, "Unknown tool")
         .Stopped => {
-            let _ = mcp_error(id, -31002, "Crypt stopped before answering.")
-            false
+            lost = true
+            mcp_error(id, -31002, "Crypt stopped before answering.")
         }
     }
 }
 
 /// Handles one line before reading the next. Only a sound envelope without an id
 /// is a notification; its parameters can never prompt an answer.
-priv fn mcp_line(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: McpConfig, mut sub: McpEventsSub, mut stage: McpStage, raw: [u8], oversized: bool) -> bool
+priv fn mcp_line(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: McpConfig, mut sub: McpEventsSub, mut stage: McpStage, mut lost: bool, raw: [u8], oversized: bool) -> bool
     needs { NativeKeychain, std.sys.Stdio, std.sys.Fs, std.sys.Time, std.sys.Zone, std.sys.Env, std.sys.Random } {
     if oversized { return mcp_error("null", -32600, "Invalid request") }
     let end = raw.len
@@ -214,7 +214,7 @@ priv fn mcp_line(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: 
         let result = "{\"tools\":${mcp_catalog_list(cfg)},\"ttlMs\":300000,\"cacheScope\":\"private\"}"
         return mcp_write(mcp_result(id, result))
     }
-    if method == "tools/call" { return mcp_invoke(tx, rx, cfg, id, params) }
+    if method == "tools/call" { return mcp_invoke(tx, rx, cfg, id, params, mut lost) }
     mcp_error(id, -32601, "Method not found")
 }
 
@@ -228,61 +228,183 @@ priv fn mcp_flush_events(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent
     true
 }
 
-/// Reads up to one line at a time, discarding an oversized line through its newline.
-/// Polls subscribed `inbox://events` between reads (and on a 500 ms timeout when stdin is
-/// pollable). Returns 0 at end of input and 1 if a read, write or worker failed.
+/// One client's connection, apart from the mailbox behind it: Crypt can open, close or be updated in the meantime.
+pub struct McpWire {
+    stage: McpStage = McpStage.Fresh
+    sub: McpEventsSub = McpEventsSub {}
+    /// Whole lines that wait for an answer, and the start of the next one.
+    lines: Vec<McpLine> = []
+    part: Vec<u8> = []
+    over: bool = false
+    ended: bool = false
+}
+
+priv struct McpLine { text: Vec<u8>, over: bool }
+
+@derive(Eq, Copy)
+pub enum McpEnd {
+    /// The client is gone.
+    Closed
+    /// Reading from or writing to the client failed.
+    Broken
+    /// Nothing was asked for as long as the mailbox was lent.
+    Idle
+    /// The mailbox's owner is gone. What waits in `lines` has not been sent to it.
+    Lost
+}
+
+@derive(Eq, Copy)
+priv enum McpHeard { Bytes, Nothing, Ended, Broken }
+
+/// Whether stdin has something to read within `wait_ms`; `.None` where that can't be waited for.
+priv fn mcp_wait(wait_ms: u64) -> Option<bool> needs { std.sys.Poll, std.sys.Stdio, std.sys.Fs } {
+    if std.sys.Stdio.stdin_stat() is .Some(st) && st.kind is .File { return .Some(true) }
+    try {
+        let poller = std.sys.Poll.open()?
+        let ready: Vec<std.sys.PollEvent> = []
+        let n: Option<bool> = try {
+            std.sys.Poll.register(mut poller, 0i32, std.sys.Token { raw: 0 }, std.sys.interest(std.sys.READABLE))?
+            .Some(std.sys.Poll.wait(mut poller, mut ready, .Some(wait_ms * 1_000_000))? != 0)
+        } catch { std.sys.IoError { .. } => .None }
+        let _ = try std.sys.Poll.close(mut poller)
+        n
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Reads what the client sent, discarding an oversized line through its newline. Without `wait_ms` it waits for as
+/// long as it takes.
+priv fn mcp_hear(mut w: McpWire, wait_ms: Option<u64>) -> McpHeard needs { std.sys.Poll, std.sys.Stdio, std.sys.Fs } {
+    if wait_ms is .Some(ms) {
+        match mcp_wait(ms) {
+            .Some(true) => ()
+            _ => return McpHeard.Nothing
+        }
+    }
+    let scratch = std.bytes.Bytes.new()
+    let n = try { std.sys.Stdio.read_in(mut scratch)? } catch { std.sys.IoError { .. } => return McpHeard.Broken }
+    if n == 0 {
+        w.ended = true
+        if w.over || w.part.len() > 0 {
+            w.lines.push(McpLine { text: std.mem.replace(mut w.part, []), over: w.over })
+            w.over = false
+        }
+        return McpHeard.Ended
+    }
+    let bytes = scratch.view_of()
+    for i in 0..bytes.len {
+        if bytes[i] == 10 {
+            w.lines.push(McpLine { text: std.mem.replace(mut w.part, []), over: w.over })
+            w.over = false
+        } else if !w.over {
+            if w.part.len() >= MCP_LINE_MAX { w.over = true; w.part.clear() }
+            else { w.part.push(bytes[i]) }
+        }
+    }
+    McpHeard.Bytes
+}
+
+/// Whether the mail worker has stopped. It says so before anything is sent to it.
+priv fn mcp_gone(rx: std.sync.Channel<MailEvent>) -> bool {
+    loop {
+        match rx.try_recv() {
+            .Ok(.Stopped { .. }) => return true
+            .Ok(_) => continue
+            .Err(.Closed) => return true
+            .Err(.Empty) => return false
+        }
+    }
+}
+
+/// Whether a line asks for mail. Everything else is answered without opening a mailbox.
+priv fn mcp_asks_mail(line: McpLine) -> bool {
+    if line.over { return false }
+    let text = std.text.from_utf8_slice(line.text.view_of()) ?? ""
+    text.contains("tools/call") || text.contains("resources/")
+}
+
+/// Answers a client from an open mailbox: until the client leaves, the mailbox's owner does, or nothing was asked for
+/// `lend_ms`. Polls subscribed `inbox://events` between reads, and every 500 ms where stdin can be waited for.
+pub fn mcp_serve_wire(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: McpConfig, mut w: McpWire, lend_ms: Option<u64>) -> McpEnd
+    needs { NativeKeychain, std.sys.Stdio, std.sys.Fs, std.sys.Time, std.sys.Zone, std.sys.Poll, std.sys.Env, std.sys.Random } {
+    let idle: u64 = 0
+    loop {
+        while w.lines.len() > 0 {
+            if mcp_gone(rx) { return McpEnd.Lost }
+            let line = w.lines.remove(0) ?? McpLine { text: [], over: false }
+            let lost = false
+            if !mcp_line(tx, rx, cfg, mut w.sub, mut w.stage, mut lost, line.text.view_of(), line.over) { return McpEnd.Broken }
+            if lost { return McpEnd.Lost }
+            idle = 0
+        }
+        if w.ended { return McpEnd.Closed }
+        if w.sub.active {
+            if mcp_gone(rx) { return McpEnd.Lost }
+            if !mcp_flush_events(tx, rx, cfg, mut w.sub) { return McpEnd.Broken }
+        }
+        let step: Option<u64> = if w.sub.active || lend_ms is .Some(_) { .Some(500) } else { .None }
+        match mcp_hear(mut w, step) {
+            .Broken => return McpEnd.Broken
+            .Nothing => {
+                // Where stdin can't be waited for, a mailbox that was lent goes back at once.
+                let waits = mcp_wait(0) is .Some(_)
+                idle += 500
+                if lend_ms is .Some(ms) { if idle >= ms || !waits { return McpEnd.Idle } }
+                else if !waits && mcp_hear(mut w, .None) == McpHeard.Broken { return McpEnd.Broken }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Listens to a client while no mailbox is open, answering what needs none. True once something asks for mail, or
+/// when events are subscribed to and `wake` says that Crypt runs again.
+pub fn mcp_listen(cfg: McpConfig, mut w: McpWire, profile: str) -> Result<bool, McpEnd>
+    needs { NativeKeychain, std.sys.Stdio, std.sys.Fs, std.sys.Time, std.sys.Zone, std.sys.Poll, std.sys.Env, std.sys.Random,
+            std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let commands = std.sync.Channel.new<Work>(1)
+    let events = std.sync.Channel.new<MailEvent>(1)
+    let tx = commands.sink()
+    commands.close()
+    events.close()
+    let found: Result<bool, McpEnd> = loop {
+        if w.lines.len() > 0 {
+            if mcp_asks_mail(w.lines[0]) { break .Ok(true) }
+            let line = w.lines.remove(0) ?? McpLine { text: [], over: false }
+            let lost = false
+            if !mcp_line(tx, events, cfg, mut w.sub, mut w.stage, mut lost, line.text.view_of(), line.over) { break .Err(McpEnd.Broken) }
+            continue
+        }
+        if w.ended { break .Err(McpEnd.Closed) }
+        let step: Option<u64> = if w.sub.active && mcp_wait(0) is .Some(_) { .Some(2000) } else { .None }
+        match mcp_hear(mut w, step) {
+            .Broken => break .Err(McpEnd.Broken)
+            .Nothing => if svc_discover(profile) is .Some(_) { break .Ok(true) }
+            _ => ()
+        }
+    }
+    tx.release()
+    let _ = std.sync.Channel.into_vec(move commands)
+    let _ = std.sync.Channel.into_vec(move events)
+    found
+}
+
+/// Tells the client that its oldest question can't be answered now. It can be asked again.
+pub fn mcp_unavailable(mut w: McpWire, sentence: str) -> bool needs { std.sys.Stdio } {
+    if w.lines.len() == 0 { return true }
+    let line = w.lines.remove(0) ?? McpLine { text: [], over: false }
+    let request = std.json.decode_value_bytes(line.text.view_of(), MCP_DEPTH) ?? std.json.Value.Null
+    let id = mcp_id(request)
+    if id == "" || id == "null" { return true }
+    if wire_string(field(request, "method")) == "tools/call" { return mcp_refusal(id, sentence) }
+    mcp_error(id, -31002, sentence)
+}
+
+/// Serves one client from one mailbox for as long as both last. Returns 0 at end of input and 1 if a read, write or
+/// worker failed.
 pub fn mcp_serve_with(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: McpConfig) -> u8
     needs { NativeKeychain, std.sys.Stdio, std.sys.Fs, std.sys.Time, std.sys.Zone, std.sys.Poll, std.sys.Env, std.sys.Random } {
-    let stage = McpStage.Fresh
-    let sub = McpEventsSub {}
-    let scratch = std.bytes.Bytes.new()
-    let line = std.bytes.Bytes.new()
-    let oversized = false
-    let stdin_regular = match std.sys.Stdio.stdin_stat() {
-        .Some(st) => st.kind is .File
-        .None => false
-    }
-    loop {
-        if !mcp_flush_events(tx, rx, cfg, mut sub) { return 1 }
-        if sub.active && !stdin_regular {
-            // Wait up to 500 ms for stdin so resource update notifications arrive while idle.
-            let waited = try {
-                let poller = std.sys.Poll.open()?
-                let ready: Vec<std.sys.PollEvent> = []
-                let n_ev = try {
-                    std.sys.Poll.register(mut poller, 0i32, std.sys.Token { raw: 0 }, std.sys.interest(std.sys.READABLE))?
-                    std.sys.Poll.wait(mut poller, mut ready, .Some(500_000_000u64))?
-                } catch {
-                    std.sys.IoError { .. } => 1u64
-                }
-                let _ = try std.sys.Poll.close(mut poller)
-                n_ev
-            } catch { std.sys.IoError { .. } => 1u64 }
-            if waited == 0 { continue }
-        }
-        scratch.clear()
-        let n = try { std.sys.Stdio.read_in(mut scratch)? } catch { std.sys.IoError { .. } => return 1 }
-        if n == 0 { break }
-        let bytes = scratch.view_of()
-        let start_at: u64 = 0
-        for i in 0..bytes.len {
-            if bytes[i] != 10 { continue }
-            if line.len() + i - start_at > MCP_LINE_MAX { oversized = true }
-            if !oversized { line.push_bytes(bytes[start_at..i]) }
-            if !mcp_line(tx, rx, cfg, mut sub, mut stage, line.view_of(), oversized) { return 1 }
-            if !mcp_flush_events(tx, rx, cfg, mut sub) { return 1 }
-            line.clear()
-            oversized = false
-            start_at = i + 1
-        }
-        if line.len() + bytes.len - start_at > MCP_LINE_MAX {
-            line.clear()
-            oversized = true
-        }
-        if !oversized { line.push_bytes(bytes[start_at..bytes.len]) }
-    }
-    if (oversized || line.len() > 0) && !mcp_line(tx, rx, cfg, mut sub, mut stage, line.view_of(), oversized) { return 1 }
-    0
+    let w = McpWire {}
+    if mcp_serve_wire(tx, rx, cfg, mut w, .None) == McpEnd.Closed { 0 } else { 1 }
 }
 
 pub fn mcp_serve(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>) -> u8

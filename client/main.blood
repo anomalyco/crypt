@@ -210,6 +210,49 @@ fn start_client(l: Launch, b: Backend) -> u8
     run_client(l, b, logins, mut sh)
 }
 
+/// The profile is held by something that is no window. An agent's helper lets go of it seconds after its last question:
+/// wait for that. One from before 0.3.2 never does: after some seconds it is asked to leave.
+priv fn profile_wait(l: Launch, lock: std.os.Fd, path: str) -> AwakenClaim
+    needs { NativeDesktop, std.sys.Fs, std.sys.Sleep, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dir = std.path.parent(path) ?? ""
+    for i in 0..100u64 {
+        if i % 10 == 0 && dir.len() > 0 && svc_discover(dir) is .Some(_) { break }
+        if i == 20 { helper_dismiss("${path}.lock") }
+        std.sys.Sleep.sleep(200_000_000)
+        match awaken_claim(l, lock) {
+            .Busy => ()
+            other => return other
+        }
+    }
+    .Busy
+}
+
+/// Ends the agent helpers (`inboxctl … mcp`) that hold `lock_path`. Nothing else that holds it is touched.
+priv fn helper_dismiss(lock_path: str) needs { std.sys.Process } {
+    if !std.os.macos() { return }
+    let find = std.sys.command("/usr/sbin/lsof")
+    std.sys.arg(mut find, "-t")
+    std.sys.arg(mut find, "--")
+    std.sys.arg(mut find, lock_path)
+    std.sys.timeout(mut find, 5_000_000_000)
+    let held = try { std.sys.Process.run_status(find)? } catch { _ => return }
+    for line in held.stdout.split("\n") {
+        let pid = std.num.parse_u64(line.trim()) ?? 0
+        if pid < 2 { continue }
+        let ask = std.sys.command("/bin/ps")
+        std.sys.arg(mut ask, "-o")
+        std.sys.arg(mut ask, "command=")
+        std.sys.arg(mut ask, "-p")
+        std.sys.arg(mut ask, "${pid}")
+        std.sys.timeout(mut ask, 5_000_000_000)
+        let seen = try { std.sys.Process.run_status(ask)? } catch { _ => continue }
+        let command = seen.stdout.trim().clone()
+        if command.contains("/inboxctl ") && (command.contains(" mcp ") || command.ends_with(" mcp")) {
+            try { std.sys.Process.kill(pid, std.os.SIGTERM)?; () } catch { _ => () }
+        }
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.BlockingTasks, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys,
               provider.NativeMail, provider.NativeMailWire } {
@@ -228,11 +271,10 @@ pub fn main() -> u8 {
             return 0
         }
         if l.mode is .Mcp && !l.service && !l.demo && l.profile.len() > 0 {
-            if svc_discover(l.profile) is .Some(reg) {
-                if svc_ws_endpoint(reg.url) is .Some(ep) {
-                    return start_client(l, .Service { endpoint: ep, grant: reg.secret })
-                }
-            }
+            return ctl_mcp(l.profile, McpConfig {
+                profile_dir: l.profile.clone(), client_id: l.client_id.clone(), read_only: l.read_only, demo: false,
+                prefs_path: "${l.profile}/mail.sqlite3.json",
+            })
         }
         let .Some(b) = backend(l) else {
             if l.mode is .Migrate { return migrate_cli_error("use a private mailbox folder with read and write access") }
@@ -247,7 +289,9 @@ pub fn main() -> u8 {
             defer std.sys.Fs.close_quiet(move lock)
             // A plain launch of a profile whose window is open asks that window forward and
             // leaves here, before the mailbox is opened (awaken.blood).
-            match awaken_claim(l, lock) {
+            let claim = awaken_claim(l, lock)
+            if claim is .Busy && l.mode is .Window && !demo { claim = profile_wait(l, lock, path) }
+            match claim {
                 .Handed => return 0
                 .Busy => {
                     if l.mode is .Migrate { return migrate_cli_error("destination mailbox is already open") }
