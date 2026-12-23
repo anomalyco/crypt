@@ -1,0 +1,51 @@
+namespace provider
+
+test "ImapCheckpoint parses valid tokens and rejects malformed inputs" {
+    let ck = ImapCheckpoint.parse("42:100:9001")?
+    assert ck.validity == 42 && ck.high == 100 && ck.modseq == 9001
+    assert ck.token() == "42:100:9001"
+    for bad in ["", "1:2", "1:2:3:4", "abc:1:2", "1:-1:2", "4294967296:1:2", "1:2:3x"] {
+        let rej = try { let _ = ImapCheckpoint.parse(bad)?; false } catch { ProviderError.InvalidCheckpoint => true, _ => ? }
+        assert rej
+    }
+}
+
+test "imap_plan picks Full, Reset, Unchanged, and Incremental across mailbox states" {
+    let mb = ImapMailbox { validity: 10, exists: 5, uid_next: .Some(20), highest_modseq: .Some(100) }
+    assert imap_plan(.None, mb, 0) == .Full
+    assert imap_plan(.Some(ImapCheckpoint { validity: 9, high: 15, modseq: 100 }), mb, 5) == .Reset
+    assert imap_plan(.Some(ImapCheckpoint { validity: 10, high: 20, modseq: 100 }), mb, 5) == .Reset
+    assert imap_plan(.Some(ImapCheckpoint { validity: 10, high: 15, modseq: 100 }), mb, 5) == .Unchanged
+    assert imap_plan(.Some(ImapCheckpoint { validity: 10, high: 15, modseq: 90 }), mb, 5) == .Incremental { high: 15, modseq: 90 }
+    assert imap_plan(.Some(ImapCheckpoint { validity: 10, high: 15, modseq: 101 }), mb, 5) == .Full
+    let sticky_off = ImapMailbox { validity: 10, exists: 5, uid_next: .Some(20), highest_modseq: .Some(100), uid_not_sticky: true }
+    assert imap_plan(.Some(ImapCheckpoint { validity: 10, high: 15, modseq: 100 }), sticky_off, 5) == .Full
+}
+
+test "imap_reconcile requires positive evidence for removals and imap_flag_plan partitions targets" {
+    let mb = ImapMailbox { validity: 7, exists: 2 }
+    let known: Vec<ImapSeen> = [
+        ImapSeen { uid: 1, unread: true, starred: false },
+        ImapSeen { uid: 2, unread: false, starred: false },
+    ]
+    let obs_partial = ImapObserved { rows: [ImapSeen { uid: 1, unread: false, starred: true }], complete: false }
+    let d_partial = imap_reconcile(mb, known, obs_partial)
+    assert d_partial.removed.len() == 0 && d_partial.changed.len() == 1
+
+    let mb_one = ImapMailbox { validity: 7, exists: 2 }
+    let obs_full = ImapObserved {
+        rows: [ImapSeen { uid: 1, unread: false, starred: true }, ImapSeen { uid: 3, unread: true, starred: false }],
+        complete: true,
+    }
+    let d_full = imap_reconcile(mb_one, known, obs_full)
+    assert d_full.arrived.len() == 1 && d_full.changed.len() == 1 && d_full.removed.len() == 1 && d_full.removed[0] == 2
+    let changes = imap_delta_changes("INBOX", 7, d_full)
+    assert changes.len() == 4
+
+    let fp = imap_flag_plan([1, 2, 9], known, .SetRead(true))?
+    assert fp.gone.len() == 1 && fp.gone[0] == 9
+    assert fp.unchanged.len() == 1 && fp.unchanged[0] == 2
+    assert fp.todo.len() == 1 && fp.todo[0].lo == 1 && fp.todo[0].hi == 1
+    let bad_mut = try { let _ = imap_flag_plan([1], known, .Archive)?; false } catch { ProviderError.Unsupported => true, _ => ? }
+    assert bad_mut
+}

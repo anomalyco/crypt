@@ -1,0 +1,74 @@
+namespace post
+
+const SY_NOW: u64 = 1_800_000_000_000
+
+test "sy_places, sy_apply, sy_progress, sy_known, flags, removals, and idempotent replay" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        init(mut db)?
+        let _ = account_put(mut db, Remote {
+            account: "im", kind: .Imap, address: "u@example.invalid", owner: "u@example.invalid", name: "U",
+            imap: Endpoint { host: "imap.example.invalid", port: 993, user: "u" },
+            smtp: Endpoint { host: "smtp.example.invalid", port: 465, user: "u" },
+        }, SY_NOW)?
+
+        let _ = sy_places(mut db, "im", [
+            Place { key: "INBOX", remote: "INBOX", role: .Inbox, name: "Inbox" },
+            Place { key: "Work", remote: "Work", role: .Custom, name: "Work" },
+        ], true, SY_NOW)?
+        assert sy_place_list(mut db, "im")?.len() == 2
+
+        // Partial listing keeps omitted places; complete listing removes them.
+        let _ = sy_places(mut db, "im", [Place { key: "INBOX", remote: "INBOX", role: .Inbox, name: "Inbox" }], false, SY_NOW)?
+        assert sy_place_list(mut db, "im")?.len() == 2
+        let _ = sy_places(mut db, "im", [Place { key: "INBOX", remote: "INBOX", role: .Inbox, name: "Inbox" }], true, SY_NOW)?
+        assert sy_place_list(mut db, "im")?.len() == 1
+
+        // Present reports missing key; More stores cursor.
+        let r1 = sy_apply(mut db, SyncBatch {
+            account: "im", place: "INBOX", validity: 1,
+            items: [.Present { key: "k1" }],
+            end: .More { cursor: "1:1:0" },
+        }, SY_NOW)?
+        assert r1.missing.len() == 1 && r1.missing[0] == "k1"
+        assert sy_progress(mut db, "im", "INBOX")?.cursor == "1:1:0"
+
+        // Delivering Mail stores it; replaying is idempotent; Flags updates it; Removed deletes it.
+        let mail = SyncMail {
+            key: "k1", uid: 1, mid: "<m1@example.invalid>", thread: "t1",
+            sender: "S", address: "s@example.invalid", to: "u@example.invalid",
+            subject: "Hi", date: SY_NOW.to_i64(), text: "Hello", unread: true, starred: false,
+        }
+        let r2 = sy_apply(mut db, SyncBatch {
+            account: "im", place: "INBOX", validity: 1,
+            items: [.Mail { mail: mail.clone() }],
+            end: .Complete { checkpoint: "1:1:10" },
+        }, SY_NOW)?
+        assert r2.stored == 1
+        assert sy_progress(mut db, "im", "INBOX")?.checkpoint == "1:1:10"
+        assert sy_known(mut db, "im", "INBOX")?.len() == 1
+
+        let r_dup = sy_apply(mut db, SyncBatch {
+            account: "im", place: "INBOX", validity: 1,
+            items: [.Mail { mail }],
+            end: .Open,
+        }, SY_NOW)?
+        assert r_dup.stored == 0
+
+        let _ = sy_apply(mut db, SyncBatch {
+            account: "im", place: "INBOX", validity: 1,
+            items: [.Flags { key: "k1", unread: false, starred: true }],
+            end: .Open,
+        }, SY_NOW)?
+        let known = sy_known(mut db, "im", "INBOX")?
+        assert known.len() == 1 && !known[0].unread && known[0].starred
+
+        let r_rem = sy_apply(mut db, SyncBatch {
+            account: "im", place: "INBOX", validity: 1,
+            items: [.Removed { key: "k1" }],
+            end: .Open,
+        }, SY_NOW)?
+        assert r_rem.removed == 1 && sy_known(mut db, "im", "INBOX")?.len() == 0
+    }
+}
