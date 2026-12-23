@@ -1642,7 +1642,7 @@ pub fn fault_words(err: std.json.Value) -> str {
     if name == "ServerRefused" || !(provider is .Null) { return "The server refused that." }
     if name == "ReadOnly" { return "This account is read-only." }
     if name == "Stale" { return "The mailbox changed. Try again." }
-    if name == "Storage" { return "Mail couldn't be saved on this Mac." }
+    if name == "Storage" { return "Mail couldn't be saved on this device." }
     if name == "Full" || name == "Busy" { return "Crypt is busy. Try again in a moment." }
     if name == "Closed" { return "Crypt's service stopped." }
     if !(field(err, "RateLimited") is .Null) { return "The server asked Crypt to slow down." }

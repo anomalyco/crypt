@@ -793,7 +793,7 @@ fn om_waiting(it: OutItem, now: i64, c: Clock, z: Vec<ZoneStep>) -> str {
         .Checking => "Checking whether it went"
         .Offline => "Waiting to send · offline"
         .SignIn => "Couldn't send · sign in to this account again"
-        .Storage => "Couldn't send · no space left on this Mac to keep it"
+        .Storage => "Couldn't send · no space left on this device to keep it"
         .Manual => "Waiting to send · it won't go by itself"
         .Refusing => om_again("Waiting to send · the server refused it", it, now, c, z)
         .RateLimited => om_again("Waiting to send · the server asked Crypt to slow down", it, now, c, z)
@@ -871,7 +871,7 @@ fn om_refused_any(kind: OutFault, reading: bool) -> str {
         .Closed => if reading { "Crypt's service stopped." } else { "No answer came. Check the outbox." }
         .Busy => "Crypt is busy. Try again in a moment."
         .Unread => if reading { "" } else { "Unreadable answer. Check the outbox." }
-        .Storage => if reading { "" } else { "Mail couldn't be saved on this Mac." }
+        .Storage => if reading { "" } else { "Mail couldn't be saved on this device." }
         _ => ""
     }
 }
