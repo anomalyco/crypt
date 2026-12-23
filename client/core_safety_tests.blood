@@ -131,3 +131,18 @@ test "red_undo honors LIFO over find_undo when a newer label edit exists, and cl
     s2.draft.filing = true
     assert !clock_tick(mut s2, 5_000)
 }
+
+test "sending_port and setup_found allow SMTP 587 STARTTLS and reject 25/143 and IMAP STARTTLS (#98)" {
+    assert sending_port(465) && sending_port(587)
+    assert !sending_port(0) && !sending_port(25) && !sending_port(143)
+    let guide = setup_guide("a@icloud.com", true)
+    assert guide.host == "smtp.mail.me.com" && guide.port == 587
+    let disc = json_value("{\"discovery\":{\"address\":\"a@icloud.com\",\"smtp\":[{\"host\":\"smtp.mail.me.com\",\"port\":587,\"security\":\"Starttls\",\"username\":\"Address\"}],\"imap\":[{\"host\":\"imap.mail.me.com\",\"port\":587,\"security\":\"Starttls\",\"username\":\"Address\"}]}}")
+    let .Some(found) = setup_found(disc, "a@icloud.com", true) else { assert false; return }
+    assert found.host == "smtp.mail.me.com" && found.port == 587
+    assert setup_found(disc, "a@icloud.com", false) is .None
+    let disc465_bad = json_value("{\"discovery\":{\"address\":\"a@icloud.com\",\"smtp\":[{\"host\":\"smtp.mail.me.com\",\"port\":465,\"security\":\"Starttls\",\"username\":\"Address\"}]}}")
+    assert setup_found(disc465_bad, "a@icloud.com", true) is .None
+    let disc587_imp = json_value("{\"discovery\":{\"address\":\"a@icloud.com\",\"smtp\":[{\"host\":\"smtp.mail.me.com\",\"port\":587,\"security\":\"Implicit\",\"username\":\"Address\"}]}}")
+    assert setup_found(disc587_imp, "a@icloud.com", true) is .None
+}
