@@ -212,7 +212,7 @@ priv fn dl_accept(mut db: sqlite.Db, id: i64, remote: str, thread: str, source: 
     } else {
         if thread.len() > 0 {
             conversation = thread.clone()
-        } else if p.thread.len() > 0 && thread_exists(mut db, p.account, p.thread)? {
+        } else if p.thread.len() > 0 && thread_row_exists(mut db, p.account, p.thread)? {
             conversation = p.thread.clone()
         }
         let html = ""

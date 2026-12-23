@@ -22,10 +22,11 @@ pub struct PruneReport {
     ops: u64 = 0
     pin_ops: u64 = 0
     snoozes: u64 = 0
+    threads: u64 = 0
 }
 
 pub fn PruneReport.total(r: PruneReport) -> u64 {
-    r.drafts + r.watch_events + r.arrivals + r.outbox + r.ops + r.pin_ops + r.snoozes
+    r.drafts + r.watch_events + r.arrivals + r.outbox + r.ops + r.pin_ops + r.snoozes + r.threads
 }
 
 priv fn prune_sub_ms(now_ms: u64, span: u64) -> i64 {
@@ -95,6 +96,32 @@ pub fn prune_in_tx(mut db: sqlite.Db, now_ms: u64) -> PruneReport needs { sqlite
             AND NOT EXISTS (SELECT 1 FROM slots s WHERE s.mailbox = org_snoozes.account || ':inbox' AND s.account = org_snoozes.account AND s.thread = org_snoozes.thread)",
             [.Int(cutoff)])?
         r.snoozes = prune_changes(db)
+    }
+
+    // 8. Reap transiently retained zero-message threads: immediately when no user metadata
+    //    remains, or once past retention (unless resetting or a queued/sending move is in flight).
+    //    Untracked 0-message stubs holding metadata (e.g. migrated) are seeded with now_ms first
+    //    so they receive a full retention window instead of being dropped on first launch.
+    if now_ms > 0 {
+        if has_row(mut db, "SELECT 1 FROM threads WHERE messages = 0 AND ${THREAD_HAS_META_SQL}
+            AND NOT EXISTS (SELECT 1 FROM thread_empty e WHERE e.account = threads.account AND e.thread = threads.id)", [])? {
+            exec(mut db, "INSERT OR IGNORE INTO thread_empty (account, thread, emptied_ms)
+                SELECT account, id, ?1 FROM threads WHERE messages = 0 AND ${THREAD_HAS_META_SQL}", [.UInt(now_ms)])?
+        }
+        if has_row(mut db, "SELECT 1 FROM thread_empty WHERE emptied_ms = 0", [])? {
+            exec(mut db, "UPDATE thread_empty SET emptied_ms = ?1 WHERE emptied_ms = 0", [.UInt(now_ms)])?
+        }
+    }
+    exec(mut db, "DELETE FROM threads WHERE messages = 0 AND NOT ${THREAD_HAS_META_SQL}
+        AND NOT EXISTS (SELECT 1 FROM streams st WHERE st.account = threads.account AND st.resetting = 1)", [])?
+    r.threads = prune_changes(db)
+    if cutoff > 0 {
+        exec(mut db, "DELETE FROM threads WHERE messages = 0
+            AND NOT EXISTS (SELECT 1 FROM streams st WHERE st.account = threads.account AND st.resetting = 1)
+            AND NOT EXISTS (SELECT 1 FROM intents i WHERE i.account = threads.account AND i.verb = 'move' AND i.state IN ('queued', 'sending'))
+            AND EXISTS (SELECT 1 FROM thread_empty e WHERE e.account = threads.account AND e.thread = threads.id AND e.emptied_ms > 0 AND e.emptied_ms < ?1)",
+            [.Int(cutoff)])?
+        r.threads += prune_changes(db)
     }
     r
 }

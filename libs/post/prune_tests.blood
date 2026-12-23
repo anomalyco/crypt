@@ -148,3 +148,122 @@ test "org_quiet_undone only removes mutes and blocks linked to the undone op" {
         assert run(mut db, "{\"Mute\":{\"key\":{\"account\":\"a\",\"id\":\"t1\"},\"on\":true,\"op\":0}}", PRUNE_TEST_NOW)?.contains("\"err\":\"Invalid\"")
     }
 }
+
+test "transient empty thread retains user metadata across IMAP move and prunes after retention" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        init(mut db)?
+        let _ = account_put(mut db, Remote {
+            account: "im", kind: .Imap, address: "u@example.invalid", owner: "u@example.invalid", name: "U",
+            imap: Endpoint { host: "imap.example.invalid", port: 993, user: "u" },
+            smtp: Endpoint { host: "smtp.example.invalid", port: 465, user: "u" },
+        }, PRUNE_OLD)?
+        let _ = sy_places(mut db, "im", [
+            Place { key: "INBOX", remote: "INBOX", role: .Inbox, name: "Inbox" },
+            Place { key: "Work", remote: "Work", role: .Custom, name: "Work" },
+        ], true, PRUNE_OLD)?
+        let _ = sy_apply(mut db, SyncBatch {
+            account: "im", place: "INBOX", validity: 1,
+            items: [.Mail { mail: SyncMail {
+                key: "in-1", uid: 1, mid: "move-1@example.invalid",
+                sender: "S", address: "s@example.invalid", to: "u@example.invalid",
+                subject: "Important", date: PRUNE_OLD.to_i64(), text: "Hi", unread: true,
+            } }],
+            end: .Complete { checkpoint: "1:1:1" },
+        }, PRUNE_OLD)?
+        let tid = "move-1@example.invalid"
+        exec(mut db, "INSERT INTO org_pins(account, thread, at_ms) VALUES ('im', ?1, ?2)", [.Text(tid.clone()), .UInt(PRUNE_OLD)])?
+        exec(mut db, "INSERT INTO mail_tasks(account, thread, title, due) VALUES ('im', ?1, 'Follow up', '')", [.Text(tid.clone())])?
+        exec(mut db, "INSERT INTO watched(account, thread, at_ms) VALUES ('im', ?1, ?2)", [.Text(tid.clone()), .UInt(PRUNE_OLD)])?
+        exec(mut db, "INSERT INTO org_muted(account, thread, at_ms) VALUES ('im', ?1, ?2)", [.Text(tid.clone()), .UInt(PRUNE_OLD)])?
+        exec(mut db, "INSERT INTO org_followups(account, thread, after_ms, until_ms, at_ms, state) VALUES ('im', ?1, ?2, ?2, ?2, 'waiting')", [.Text(tid.clone()), .UInt(PRUNE_OLD)])?
+        exec(mut db, "INSERT INTO org_snoozes(account, thread, until_ms, at_ms, label, state) VALUES ('im', ?1, ?2, ?2, 'im:work', 'away')", [.Text(tid.clone()), .UInt(PRUNE_OLD)])?
+
+        // Source folder removes the message before destination delivers it.
+        let _ = sy_apply(mut db, SyncBatch {
+            account: "im", place: "INBOX", validity: 1,
+            items: [.Removed { key: "in-1" }],
+            end: .Complete { checkpoint: "1:1:2" },
+        }, PRUNE_OLD + 100)?
+        assert !thread_exists(mut db, "im", tid)?
+        assert has_row(mut db, "SELECT 1 FROM thread_empty WHERE account = 'im' AND thread = ?1 AND emptied_ms = ?2", [.Text(tid.clone()), .UInt(PRUNE_OLD + 100)])?
+        // Empty thread is hidden from org_later_next/tick (without poisoning org_looked), listing commands, and org_snooze_end.
+        assert org_later_next(mut db)? is .None
+        assert org_later_tick(mut db, PRUNE_OLD + 1_000)? == 0
+        assert get_int(mut db, "SELECT coalesce((SELECT n FROM meta WHERE k = 'org_looked'), 0)", [])? == 0
+        assert !org_snooze_end(mut db, "im", tid, PRUNE_OLD + 1_000)?
+        assert !run(mut db, "\"Pinned\"", PRUNE_OLD + 1_000)?.contains(tid)
+        assert !run(mut db, "\"WatchedThreads\"", PRUNE_OLD + 1_000)?.contains(tid)
+        assert !run(mut db, "\"Quiet\"", PRUNE_OLD + 1_000)?.contains(tid)
+        assert !run(mut db, "{\"Snoozes\":null}", PRUNE_OLD + 1_000)?.contains(tid)
+        assert !run(mut db, "{\"FollowUps\":null}", PRUNE_OLD + 1_000)?.contains(tid)
+
+        // Destination folder delivers the moved message with the same Message-ID.
+        let _ = sy_apply(mut db, SyncBatch {
+            account: "im", place: "Work", validity: 2,
+            items: [.Mail { mail: SyncMail {
+                key: "work-1", uid: 1, mid: "move-1@example.invalid",
+                sender: "S", address: "s@example.invalid", to: "u@example.invalid",
+                subject: "Important", date: PRUNE_OLD.to_i64(), text: "Hi", unread: true,
+            } }],
+            end: .Complete { checkpoint: "2:1:1" },
+        }, PRUNE_OLD + 200)?
+        assert thread_exists(mut db, "im", tid)?
+        assert !has_row(mut db, "SELECT 1 FROM thread_empty WHERE account = 'im' AND thread = ?1", [.Text(tid.clone())])?
+        assert has_row(mut db, "SELECT 1 FROM org_pins WHERE account = 'im' AND thread = ?1", [.Text(tid.clone())])?
+        assert has_row(mut db, "SELECT 1 FROM mail_tasks WHERE account = 'im' AND thread = ?1", [.Text(tid.clone())])?
+        assert has_row(mut db, "SELECT 1 FROM watched WHERE account = 'im' AND thread = ?1", [.Text(tid.clone())])?
+        assert has_row(mut db, "SELECT 1 FROM org_snoozes WHERE account = 'im' AND thread = ?1 AND state = 'away'", [.Text(tid.clone())])?
+
+        // Permanent removal is kept within retention and cascaded once past retention.
+        let _ = sy_apply(mut db, SyncBatch {
+            account: "im", place: "Work", validity: 2,
+            items: [.Removed { key: "work-1" }],
+            end: .Complete { checkpoint: "2:1:2" },
+        }, PRUNE_OLD + 300)?
+        assert prune(mut db, PRUNE_OLD + 86_400_000)?.threads == 0
+        assert has_row(mut db, "SELECT 1 FROM mail_tasks WHERE account = 'im' AND thread = ?1", [.Text(tid.clone())])?
+        assert prune(mut db, PRUNE_TEST_NOW)?.threads == 1
+        assert !has_row(mut db, "SELECT 1 FROM mail_tasks WHERE account = 'im' AND thread = ?1", [.Text(tid.clone())])?
+        assert !has_row(mut db, "SELECT 1 FROM thread_empty WHERE account = 'im' AND thread = ?1", [.Text(tid.clone())])?
+
+        // A thread without user metadata is deleted immediately on removal (no thread_empty row).
+        let _ = sy_apply(mut db, SyncBatch {
+            account: "im", place: "INBOX", validity: 1,
+            items: [.Mail { mail: SyncMail {
+                key: "plain-1", uid: 2, mid: "plain-1@example.invalid",
+                sender: "S", address: "s@example.invalid", to: "u@example.invalid",
+                subject: "Plain", date: PRUNE_OLD.to_i64(), text: "Hi",
+            } }],
+            end: .Open,
+        }, PRUNE_OLD + 400)?
+        let _ = sy_apply(mut db, SyncBatch {
+            account: "im", place: "INBOX", validity: 1,
+            items: [.Removed { key: "plain-1" }],
+            end: .Open,
+        }, PRUNE_OLD + 500)?
+        assert !thread_row_exists(mut db, "im", "plain-1@example.invalid")?
+
+        // Clearing metadata on a retained empty thread allows immediate pruning, while resetting=1 defers it.
+        let _ = sy_apply(mut db, SyncBatch {
+            account: "im", place: "INBOX", validity: 1,
+            items: [.Mail { mail: SyncMail {
+                key: "rst-1", uid: 3, mid: "rst-1@example.invalid",
+                sender: "S", address: "s@example.invalid", to: "u@example.invalid",
+                subject: "Rst", date: PRUNE_OLD.to_i64(), text: "Hi",
+            } }],
+            end: .Open,
+        }, PRUNE_OLD + 600)?
+        exec(mut db, "INSERT INTO watched(account, thread, at_ms) VALUES ('im', 'rst-1@example.invalid', ?1)", [.UInt(PRUNE_OLD)])?
+        let _ = sy_apply(mut db, SyncBatch {
+            account: "im", place: "INBOX", validity: 1,
+            items: [.Removed { key: "rst-1" }],
+            end: .Open,
+        }, PRUNE_OLD + 700)?
+        exec(mut db, "UPDATE streams SET resetting = 1 WHERE account = 'im' AND place = 'INBOX'", [])?
+        assert prune(mut db, PRUNE_TEST_NOW)?.threads == 0
+        exec(mut db, "UPDATE streams SET resetting = 0 WHERE account = 'im' AND place = 'INBOX'", [])?
+        assert prune(mut db, PRUNE_TEST_NOW)?.threads == 1
+    }
+}
