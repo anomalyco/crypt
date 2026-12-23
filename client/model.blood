@@ -853,6 +853,8 @@ pub struct Clock {
 /// The whole app. Implements `ui.slab.App<Act>` (shell.blood).
 pub struct Shell {
     returning: Returning = Returning {}
+    /// The views mouse Back left, for mouse Forward (trail.blood).
+    trail: Trail = Trail {}
     sys: SystemDesk = SystemDesk {}
     /// The snippet being written and the message's snippet offer (snippets.blood).
     snip: SnipDesk = SnipDesk {}
@@ -1388,6 +1390,10 @@ pub enum Act {
     // The first run's welcome on a mailbox with no account (welcome.blood `WelcomeAct`).
     Welcome { act: WelcomeAct }
     System { act: SystemAct }
+
+    // The mouse's side buttons (trail.blood).
+    TrailBack
+    TrailForward
 
     // Reader navigation, composer focus/follow-up and draft deletion (reader_keys.blood).
     ReaderKey { act: RkAct }
