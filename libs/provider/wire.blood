@@ -131,8 +131,10 @@ pub struct WireLimits {
     write_ms: u64 = 30000
     /// Silence while bytes are awaited.
     idle_ms: u64 = 60000
-    /// One whole operation: a sign-in, a pull, a read, a change, a submission.
+    /// One whole operation: a sign-in, a read, a change, a submission, or a listing unless `stream_ms` is larger.
     total_ms: u64 = 600000
+    /// Optional extended cap for streaming IMAP listings (`sync`/`list`); `0` uses `total_ms`.
+    stream_ms: u64 = 0
 }
 
 /// Most bytes one read returns.
