@@ -250,15 +250,24 @@ priv fn mcp_stream_event(s: McpStream, cursor: i64, events: Vec<std.json.Value>)
 
 /// Scans up to `MCP_SCAN_PAGES` past `s.cursor`, appending batched notifications into `lines`.
 /// Leaves `s.due` set when more rows remain (or a read fails). Returns whether any row was older than `s.not_before`.
+priv fn mcp_stream_fetch(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+    cursor: i64, account: str, types: Vec<str>, mut stopped: bool) -> Option<std.json.Value> {
+    let r = mcp_events_fetch(tx, rx, cursor, post.ACTIVITY_PAGE_MAX, account, types)
+    if r is .Err(.Stopped) { stopped = true; return .None }
+    if r is .Ok(page) { return .Some(page.clone()) }
+    .None
+}
+
 priv fn mcp_stream_scan(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, policy: AgentPolicy,
-    mut s: McpStream, now_ms: u64, mut lines: Vec<str>) -> bool {
+    mut s: McpStream, now_ms: u64, mut lines: Vec<str>) -> Result<bool, EventsErr> {
     let truncated = false
+    let stopped = false
     let items: Vec<std.json.Value> = []
     let batch_cursor = s.cursor
     let types: Vec<str> = [s.event.feed_kind()]
     s.due = .Some(now_ms)
     for _ in 0..MCP_SCAN_PAGES {
-        let .Ok(page) = mcp_events_fetch(tx, rx, s.cursor, post.ACTIVITY_PAGE_MAX, s.account, types) else { break }
+        let .Some(page) = mcp_stream_fetch(tx, rx, s.cursor, s.account, types, mut stopped) else { break }
         let events = field(page, "events")
         for i in 0..length(events) {
             let ev = wire_at(events, i)
@@ -287,12 +296,12 @@ priv fn mcp_stream_scan(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>
             break
         }
     }
-    truncated
+    if stopped { .Err(.Stopped) } else { .Ok(truncated) }
 }
 
 /// Scans `s` and prepends `notifications/events/active` when required or when rows were dropped.
 priv fn mcp_stream_replay(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, policy: AgentPolicy,
-    mut s: McpStream, now_ms: u64, mode: McpActive, was_truncated: bool, mut lines: Vec<str>) {
+    mut s: McpStream, now_ms: u64, mode: McpActive, was_truncated: bool, mut lines: Vec<str>) -> Result<(), EventsErr> {
     let before = s.cursor
     let always = mode == McpActive.Always
     let truncated = was_truncated
@@ -300,7 +309,11 @@ priv fn mcp_stream_replay(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEven
     let slot = lines.len()
     if reserve { lines.push("") }
     let first_event = lines.len()
-    if mcp_stream_scan(tx, rx, policy, mut s, now_ms, mut lines) { truncated = true }
+    let did_trunc = match mcp_stream_scan(tx, rx, policy, mut s, now_ms, mut lines) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    if did_trunc { truncated = true }
     let emitted = lines.len() > first_event
     if reserve {
         if always || truncated {
@@ -310,6 +323,7 @@ priv fn mcp_stream_replay(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEven
         }
     }
     if always || truncated || emitted { s.beat = now_ms }
+    .Ok(())
 }
 
 priv fn mcp_stream_index(streams: Vec<McpStream>, id_json: str) -> Option<u64> {
@@ -363,7 +377,7 @@ pub fn mcp_stream_open(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     if account.len() > 0 && !agent_scope_allows(policy, account) { return .Err((-32024, "Account is outside client \"${policy.id}\" scope.")) }
     let replacing = mcp_stream_index(streams, id_json) is .Some(_)
     if !replacing && streams.len() >= MCP_STREAMS_MAX { return .Err((-32603, "Too many event streams are open.")) }
-    let .Some(head) = mcp_events_head(tx, rx) else { return .Err((-32603, "Crypt couldn't read mail events.")) }
+    let head = match mcp_events_head(tx, rx) { .Ok(h) => h, .Err(e) => return .Err(mcp_events_rpc_err(e)) }
     if replacing { mcp_stream_cancel(mut streams, id_json) }
 
     // Without a cursor the stream starts now. One this feed never gave out cannot be replayed from.
@@ -384,7 +398,9 @@ pub fn mcp_stream_open(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     let s = McpStream { id_json: id_json.clone(), event, account, conversation, coalesce_ms, not_before, cursor, beat: now_ms }
     let lines: Vec<str> = []
     if s.cursor < head {
-        mcp_stream_replay(tx, rx, policy, mut s, now_ms, .Always, truncated, mut lines)
+        if mcp_stream_replay(tx, rx, policy, mut s, now_ms, .Always, truncated, mut lines) is .Err(.Stopped) {
+            return .Err((-31002, "Crypt stopped before answering."))
+        }
     } else {
         lines.push(mcp_stream_active(s.id_json, s.cursor, truncated))
     }
@@ -416,10 +432,12 @@ pub fn mcp_streams_beat(mut streams: Vec<McpStream>, now_ms: u64) -> Vec<str> {
 
 /// Reads the feed for every open stream, returning any ready events followed by due heartbeats.
 pub fn mcp_streams_poll(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, policy: AgentPolicy,
-    mut streams: Vec<McpStream>, now_ms: u64) -> Vec<str> {
+    mut streams: Vec<McpStream>, now_ms: u64, mut lost: bool) -> Vec<str> {
     let lines: Vec<str> = []
     if streams.len() == 0 { return lines }
-    if mcp_events_head(tx, rx) is .Some(head) {
+    let head_res = mcp_events_head(tx, rx)
+    if head_res is .Err(.Stopped) { lost = true; return lines }
+    if head_res is .Ok(head) {
         for s in mut streams {
             if head == s.cursor { continue }
             if head < s.cursor {
@@ -437,8 +455,9 @@ pub fn mcp_streams_poll(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>
                 let due = s.due ?? (now_ms + s.coalesce_ms)
                 if now_ms < due && due - now_ms <= s.coalesce_ms {
                     s.due = .Some(due)
-                } else {
-                    mcp_stream_replay(tx, rx, policy, mut s, now_ms, .OnTruncated, false, mut lines)
+                } else if mcp_stream_replay(tx, rx, policy, mut s, now_ms, .OnTruncated, false, mut lines) is .Err(.Stopped) {
+                    lost = true
+                    return lines
                 }
             }
         }

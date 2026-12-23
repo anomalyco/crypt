@@ -59,3 +59,42 @@ test "hooks_verify_standard_webhooks enforces signature, multi-sig, key length, 
     let short_sig = hook_test_sig(short_key, "msg_1", ts, body)
     assert !hooks_verify_standard_webhooks("whsec_${short_b64}", "msg_1", ts, short_sig, body, 1700000000)
 }
+
+test "hooks_load_checked distinguishes missing from corrupt or loose-mode webhooks.json" {
+    provide { std.sys.Host } {
+        let dir = mcp_test_dir("hooks")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        match hooks_load_checked(dir) {
+            .Ok(cfg) => assert cfg.hooks.len() == 0
+            .Err(msg) => assert msg == ""
+        }
+        let path = hooks_path(dir)
+        assert fs_write_atomic_0600(path, "{bad json")
+        assert hooks_load_checked(dir) is .Err(_)
+        assert fs_write_atomic_0600(path, "[]")
+        assert hooks_load_checked(dir) is .Err(_)
+        assert fs_write_atomic_0600(path, "{\"version\":1,\"hooks\":{}}")
+        assert hooks_load_checked(dir) is .Err(_)
+        assert fs_write_atomic_0600(path, "{\"version\":1,\"hooks\":[{\"id\":\"bad id!\",\"provider\":\"resend\",\"account\":\"a\"}]}")
+        assert hooks_load_checked(dir) is .Err(_)
+        if !std.os.windows() {
+            let _ = try std.sys.Fs.remove(path)
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 420u32)?
+            let payload = std.text.to_bytes("{\"version\":1,\"hooks\":[]}")
+            let _ = try std.sys.Fs.write_all(fd, payload.view_of())
+            let _ = try std.sys.Fs.close(move fd)
+            assert hooks_load_checked(dir) is .Err(_)
+        }
+    }
+}
+
+test "mcp_method_asks_mail decodes JSON method escapes and ignores params data" {
+    assert mcp_method_asks_mail("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}")
+    assert mcp_method_asks_mail("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools\\/call\"}")
+    assert mcp_method_asks_mail("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/read\"}")
+    assert mcp_method_asks_mail("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"events/stream\"}")
+    assert !mcp_method_asks_mail("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\",\"params\":{\"note\":\"tools/call\"}}")
+    assert !mcp_method_asks_mail("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"initialize\"}")
+    assert !mcp_method_asks_mail("{\"method\":\"ping\",\"method\":\"tools/call\"}")
+    assert !mcp_method_asks_mail("{not json")
+}

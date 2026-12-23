@@ -302,7 +302,7 @@ priv fn mcp_dispatch(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, c
             let policy = agent_get(cfg.profile_dir, cfg.client_id)
             match mcp_resources_read(tx, rx, policy, params) {
                 .Ok(result) => .Done { result }
-                .Err((code, message)) => .Err { code, message }
+                .Err((code, message)) => { if code == -31002 { lost = true }; .Err { code, message } }
             }
         }
         "events/list" if proto == McpProto.V2026 => {
@@ -315,13 +315,13 @@ priv fn mcp_dispatch(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, c
             let policy = agent_get(cfg.profile_dir, cfg.client_id)
             match mcp_stream_open(tx, rx, policy, mut w.streams, id_json, params, wall_ms()) {
                 .Ok(lines) => .Lines { lines }
-                .Err((code, message)) => .Err { code, message }
+                .Err((code, message)) => { if code == -31002 { lost = true }; .Err { code, message } }
             }
         }
         "resources/subscribe" | "resources/unsubscribe" if proto == McpProto.Legacy => {
             match mcp_resources_subscribe(tx, rx, mut w.sub, params, method == "resources/subscribe") {
                 .Ok(result) => .Done { result }
-                .Err((code, message)) => .Err { code, message }
+                .Err((code, message)) => { if code == -31002 { lost = true }; .Err { code, message } }
             }
         }
         "tools/list" => {
@@ -394,15 +394,20 @@ priv fn mcp_line(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: 
     mcp_send(proto, id, move reply)
 }
 
-priv fn mcp_flush_events(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: McpConfig, mut w: McpWire) -> bool
+priv fn mcp_flush_events(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cfg: McpConfig, mut w: McpWire, mut lost: bool) -> bool
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Time } {
     if !mcp_follows(w) { return true }
     let policy = agent_get(cfg.profile_dir, cfg.client_id)
-    if mcp_events_poll(tx, rx, policy, mut w.sub) is .Some(note) {
-        if !mcp_write(note) { return false }
+    match mcp_events_poll(tx, rx, policy, mut w.sub) {
+        .Ok(.Some(note)) => if !mcp_write(note) { return false }
+        .Ok(.None) => ()
+        .Err(.Stopped) => { lost = true; return true }
+        .Err(_) => ()
     }
     if w.streams.len() == 0 { return true }
-    mcp_write_all(mcp_streams_poll(tx, rx, policy, mut w.streams, wall_ms()))
+    let lines = mcp_streams_poll(tx, rx, policy, mut w.streams, wall_ms(), mut lost)
+    if lines.len() > 0 && !mcp_write_all(lines) { return false }
+    true
 }
 
 /// Keeps the client's event streams alive while no mailbox is open. False once the client can't be written to.
@@ -514,11 +519,32 @@ priv fn mcp_gone(rx: std.sync.Channel<MailEvent>) -> bool {
     }
 }
 
+/// Whether a JSON-RPC request's `method` field requires an open mailbox (handles JSON escapes).
+/// Scans top-level JSON fields with `std.json.Cursor` (no full DOM allocation) to check
+/// whether `method` requires an open mailbox. Rejects duplicate `method` keys and non-objects.
+fn mcp_method_asks_mail(text: str) -> bool {
+    let scan = std.json.Cursor.new(text)
+    let matched = false
+    let seen = false
+    loop {
+        let f = match (try { scan.next_field()? } catch { std.json.Bad { .. } => return false }) {
+            .Some(field_item) => field_item
+            .None => break
+        }
+        if f.key_eq("method") {
+            if seen { return false }
+            seen = true
+            let m = try { f.value.as_str()? } catch { std.json.Bad { .. } => return false }
+            matched = m == "tools/call" || m.starts_with("resources/") || m.starts_with("events/stream")
+        }
+    }
+    seen && matched && scan.at_end()
+}
+
 /// Whether a line asks for mail. Everything else is answered without opening a mailbox.
 priv fn mcp_asks_mail(line: McpLine) -> bool {
     if line.over { return false }
-    let text = std.text.from_utf8_slice(line.text.view_of()) ?? ""
-    text.contains("tools/call") || text.contains("resources/") || text.contains("events/stream")
+    mcp_method_asks_mail(std.text.from_utf8_slice(line.text.view_of()) ?? "")
 }
 
 /// Answers a client from an open mailbox: until the client leaves, the mailbox's owner does, or nothing was asked for
@@ -539,7 +565,9 @@ pub fn mcp_serve_wire(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, 
         if w.ended { return McpEnd.Closed }
         if mcp_follows(w) {
             if mcp_gone(rx) { return McpEnd.Lost }
-            if !mcp_flush_events(tx, rx, cfg, mut w) { return McpEnd.Broken }
+            let flost = false
+            if !mcp_flush_events(tx, rx, cfg, mut w, mut flost) { return McpEnd.Broken }
+            if flost { return McpEnd.Lost }
         }
         let step: Option<u64> = if mcp_follows(w) || lend_ms is .Some(_) { .Some(500) } else { .None }
         match mcp_hear(mut w, step) {

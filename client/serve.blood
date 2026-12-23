@@ -265,7 +265,10 @@ priv fn bind_mail(profile_dir: str, grant: str, port: u16, hooks_port: u16, want
     let tunnel_url = ""
     let tunnel_route = ""
     if ot_bin.len() > 0 && bound_hooks_port != 0 {
-        let hcfg = hooks_load(profile_dir)
+        let hcfg = match hooks_load_checked(profile_dir) {
+            .Ok(c) => c
+            .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+        }
         let .Some(rname) = opentunnel_ensure_route(profile_dir, mut hcfg) else {
             std.sys.Stdio.eprintln("Could not allocate or save OpenTunnel route name in ${profile_dir}/${HOOKS_FILE}.")
             return 1
@@ -386,7 +389,11 @@ pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool,
     }
     let eff_hooks_port = hooks_port
     if tunnel && eff_hooks_port == 0 && profile_dir.len() > 0 {
-        eff_hooks_port = hooks_load(profile_dir).tunnel_port
+        let hcfg = match hooks_load_checked(profile_dir) {
+            .Ok(c) => c
+            .Err(msg) => { std.sys.Stdio.eprintln(msg); return 1 }
+        }
+        eff_hooks_port = hcfg.tunnel_port
     }
     let want_hooks_listener = tunnel || eff_hooks_port != 0
     let web = depot.WebOptions {
