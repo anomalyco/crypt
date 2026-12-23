@@ -232,13 +232,16 @@ fn setup_recall(mut db: sqlite.Db, account: str, smtp: bool) -> str needs { sqli
         return "{\"err\":\"Invalid\"}"
     }
     if smtp && a.smtp.host == "" { return local_command(mut db, setup_discover_command(a.address)) }
-    if smtp && !(a.smtp.security is .Tls) { return "{\"err\":\"Invalid\"}" }
+    let smtp_starttls = smtp && a.smtp.security is .StartTls && a.smtp.port == provider.MS_SMTP_PORT.to_u32()
+    let smtp_tls = smtp && a.smtp.security is .Tls && a.smtp.port != provider.MS_SMTP_PORT.to_u32()
+    if smtp && !smtp_tls && !smtp_starttls { return "{\"err\":\"Invalid\"}" }
     let server = if smtp { a.smtp.clone() } else { a.imap.clone() }
     let channel = if smtp { "smtp" } else { "imap" }
+    let sec_word = if smtp_starttls { "Starttls" } else { "Implicit" }
     let address = std.json.encode(a.address)
     let host = std.json.encode(server.host)
     let user = std.json.encode(server.user)
-    let target = "{\"host\":${host},\"port\":${server.port},\"security\":\"Implicit\",\"username\":{\"Literal\":${user}}}"
+    let target = "{\"host\":${host},\"port\":${server.port},\"security\":\"${sec_word}\",\"username\":{\"Literal\":${user}}}"
     "{\"ok\":{\"DiscoveredAccount\":{\"saved\":true,\"discovery\":{\"address\":${address},\"${channel}\":[${target}]}}}}"
 }
 
@@ -300,8 +303,10 @@ fn setup_smtp(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, mut 
         login_account("imap", a.imap.host, a.imap.port.to_u16(), a.imap.user, a.address) != entry.rejoin {
         return "{\"err\":\"Stale\"}"
     }
+    let want_starttls = entry.port == provider.MS_SMTP_PORT
+    let sec_ok = if want_starttls { a.smtp.security is .StartTls } else { a.smtp.security is .Tls }
     if a.smtp.host != "" && (!a.smtp.host.eq_ignore_ascii_case(entry.host) ||
-        a.smtp.port != entry.port.to_u32() || !(a.smtp.security is .Tls) || a.smtp.user != entry.username) {
+        a.smtp.port != entry.port.to_u32() || !sec_ok || a.smtp.user != entry.username) {
         return "{\"err\":\"Stale\"}"
     }
     let live = post.path_state(mut db) catch { _ => return "{\"err\":\"Storage\"}" }
@@ -322,7 +327,11 @@ fn setup_smtp(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, mut 
         let server = provider.MailServer { host: login.smtp_host.clone(), port: login.smtp_port }
         let auth = login_auth(login.smtp_username, login.smtp_secret, false)
         try {
-            provider.smtp_check(server, auth, provider.WireLimits { total_ms: 30000 })?
+            if want_starttls {
+                provider.smtp_check_starttls(server, auth, provider.WireLimits { total_ms: 30000 })?
+            } else {
+                provider.smtp_check(server, auth, provider.WireLimits { total_ms: 30000 })?
+            }
             register_login(mut db, login, true)?
             post.transfer_options(mut db, login.account, true, login.write)?
         } catch {
@@ -345,7 +354,7 @@ fn setup_smtp(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, mut 
             stored.account = login.account.clone()
             stored.smtp_host = login.smtp_host.clone()
             stored.smtp_port = login.smtp_port
-            stored.smtp_tls = "tls"
+            stored.smtp_tls = if want_starttls { "starttls" } else { "tls" }
             stored.smtp_user = login.smtp_username.clone()
             stored.smtp_secret = login.smtp_secret.clone()
             stored.send = true
