@@ -695,7 +695,7 @@ fn pane_no_mail(mut v: ui.slab.View<Act>, s: Shell, k: Look) {
     v.spacer("r", .Fill, .Fixed(1.0))
     v.end(move how)
     v.spacer("gap", .Fill, .Fixed(8.0))
-    pane_words(mut v, "what", "It is added, unread, to a mailbox kept on this Mac. Nothing is fetched or sent.",
+    pane_words(mut v, "what", "It is added, unread, to a mailbox kept on this device. Nothing is fetched or sent.",
         PT_META, ui.FACE_REGULAR, k.faint)
 }
 
