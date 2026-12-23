@@ -272,6 +272,13 @@ pub fn snippets_offer_under(s: Shell, m: Metrics, x: f32, y: f32) -> bool {
     false
 }
 
+/// Whether the offer is on screen.
+pub fn snippets_showing(s: Shell) -> bool {
+    let .Some(t) = snip_live(s) else { return false }
+    let rows = snip_matches(s.prefs.snippets, t.typed).len()
+    rows > 0 && !(snip_offer_rect(s, metrics(s), t.start, rows) is .None)
+}
+
 /// The offer: a float by the line being written, a row a match, each its name and how it
 /// starts, the highlighted one with the key that puts it in. Declared in the tray's stack
 /// after the page (pane.blood `draw_root`), so it stands over the message.

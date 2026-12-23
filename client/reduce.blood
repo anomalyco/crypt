@@ -1100,6 +1100,8 @@ pub fn reduce(mut s: Shell, act: Act) -> ui.Cmd<Act> {
         .Open => { if !feed_groups_open(mut s) { red_open(mut s) } }
         .OpenRow { row } => red_open_row(mut s, row)
         .Back => red_back(mut s)
+        .TrailBack => trail_back(mut s)
+        .TrailForward => trail_forward(mut s)
         .CheckMail => {
             request(mut s, .CheckMail)
             if !s.search.open { folder_visible(mut s, s.list.scope) }

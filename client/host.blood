@@ -644,6 +644,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
     defer { if live_box != 0u64 { std.hot.box_drop<Option<CryptLiveBox>>(live_box) } }
     if install_native(sh, !l.service) { w.prefer(.Instant) }
     system_install(mut s, l, sh)
+    trail_install(l, sh)
     initial = prefs_json(s)
     system_restore_frame(s, l, remember)
     let crash_draft = crash_draft_open(settings, !l.service && !l.demo && l.mode is .Window)
@@ -982,6 +983,13 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
                 // A pressed banner brings the window forward for its conversation.
                 if beacon_wake(mut s) { sh.set_visible(true) }
                 w.invalidate()
+                continue
+            }
+            if trail_act(e) is .Some(act) {
+                if !closing {
+                    s.returning = Returning {}
+                    ui.slab.dispatch(mut w, mut s, act)
+                }
                 continue
             }
             let polish_ev = system_event(mut s, e)

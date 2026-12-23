@@ -5,7 +5,7 @@
 namespace crypt
 
 /// Custom host events posted by `mac/polish.m` (202 drop, 203 URL, 204 beacon, 205 menu bar,
-/// 206 menus, 207 hide-on-close, 208 reopen, 209 contacts).
+/// 206 menus, 207 hide-on-close, 208 reopen, 209 contacts, 213 side buttons in trail.blood).
 pub const POLISH_APPEARANCE_EVENT: u32 = 210
 pub const POLISH_WAKE_EVENT: u32 = 211
 pub const POLISH_MAIL_LINKS_EVENT: u32 = 212

@@ -67,6 +67,7 @@ pub extern service NativeDesktop {
     fn request_default_mail() -> u8 = "blood_crypt_request_default_mail"
     fn refresh_cursor() -> u64 = "blood_crypt_refresh_cursor"
     fn install_wake_monitor(host: u64) -> u64 = "blood_crypt_install_wake_monitor"
+    fn install_mouse_nav(host: u64) -> u64 = "blood_crypt_install_mouse_nav"
     fn window_frame_get(mut out4: [f64]) -> u64 = "blood_crypt_window_frame_get"
     fn window_frame_set(x: f64, y: f64, w: f64, h: f64) -> u64 = "blood_crypt_window_frame_set"
     fn install_crash_log(dir: [u8]) -> u64 = "blood_crypt_install_crash_log"
