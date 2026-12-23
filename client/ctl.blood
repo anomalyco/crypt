@@ -1136,19 +1136,18 @@ priv fn ctl_agents(profile: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.s
             let .Some(s) = ctl_read_stdin(65_536) else { return ctl_err("could not read scope from stdin") }
             s
         } else { wanted_arg.clone() }
-        let .Some((scope_all, scope_ids)) = agent_parse_scope_arg(raw) else {
+        let .Some(scope) = agent_parse_scope_arg(raw) else {
             return ctl_err("scope must be \"all\", a JSON array of account/mailbox ids, or {\"allowed_accounts\":[...]}")
         }
         let p = agent_get(profile, id)
-        if scope_all && !p.scope_all {
+        if scope.is_all() && !p.scope.is_all() {
             if !ctl_confirm_agent(id, "see all mail", confirmed) { return 1 }
         }
         if !ctl_ensure_dir(profile) { return ctl_err("could not access profile directory") }
         let now = wall_ms()
         if p.first_ms == 0 { p.first_ms = now }
         p.seen_ms = now
-        p.scope_all = scope_all
-        p.scope_ids = move scope_ids
+        p.scope = move scope
         if !agent_upsert(profile, p.clone()) { return ctl_err("could not save agents.json") }
         ctl_println("client=${p.id} scope=${agent_scope_text(p)}")
         return 0

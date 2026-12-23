@@ -423,8 +423,11 @@ priv fn mcpx_read_local_file_checked(resolved: str, limit: u64) -> Result<std.by
     .Ok(move buf)
 }
 
+/// Canonical export directory proven inside an allowed root (newly created directories use mode 0700).
+priv struct SafeExportDir { path: str }
+
 /// Validates or creates a destination directory for `save_attachments`.
-priv fn mcpx_validate_or_create_dir(raw: str, profile_dir: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+priv fn mcpx_validate_or_create_dir(raw: str, profile_dir: str) -> Result<SafeExportDir, str> needs { std.sys.Env, std.sys.Fs } {
     if raw.len() == 0 || !mcpx_is_abs(raw) || mcpx_has_parent_ref(raw) {
         return .Err("Use an absolute directory path without .. components.")
     }
@@ -499,7 +502,7 @@ priv fn mcpx_validate_or_create_dir(raw: str, profile_dir: str) -> Result<str, s
         std.sys.IoError { .. } => { mcpx_remove_created(created); return .Err("Cannot inspect the created directory.") }
     }
     if !(st.kind is .Dir) { mcpx_remove_created(created); return .Err("The destination must be a directory.") }
-    .Ok(final_clean)
+    .Ok(SafeExportDir { path: final_clean })
 }
 
 priv fn mcpx_remove_created(created: Vec<str>) needs { std.sys.Fs } {
@@ -520,7 +523,7 @@ priv fn mcpx_remove_created(created: Vec<str>) needs { std.sys.Fs } {
 }
 
 /// Allocates a private (0700) temporary directory inside the OS temp root for `save_attachments`.
-priv fn mcpx_make_export_dir(profile_dir: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+priv fn mcpx_make_export_dir(profile_dir: str) -> Result<SafeExportDir, str> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
     let base_raw = esc_base_temp()
     if base_raw.len() == 0 { return .Err("Could not determine temporary folder.") }
     let base = try { mcpx_trim_sep(std.sys.Fs.resolve(base_raw)?) } catch {
@@ -545,7 +548,7 @@ priv fn mcpx_make_export_dir(profile_dir: str) -> Result<str, str> needs { std.s
             std.sys.IoError { kind: .Exists, .. } => false
             std.sys.IoError { .. } => return .Err("Could not create the private export folder.")
         }
-        if ok { return .Ok(candidate) }
+        if ok { return .Ok(SafeExportDir { path: candidate }) }
     }
     .Err("Could not allocate a unique export folder.")
 }
@@ -1112,7 +1115,7 @@ priv fn mcpx_browse_files(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEven
     out.end_list()
     let next_val = field(page, "next")
     if next_val is .Str { value } { out.field_text("next", value) } else { out.field_null("next") }
-    if policy.scope_all && !(account.len() > 0 && scope_in.len() > 0) {
+    if policy.scope.is_all() && !(account.len() > 0 && scope_in.len() > 0) {
         out.field_int("total", wire_signed(page, "total"))
         out.field_bool("capped", wire_flag(page, "capped"))
     } else {
@@ -1691,7 +1694,7 @@ priv fn mcpx_save_attachments(tx: std.sync.Sink<Work>, rx: std.sync.Channel<Mail
     for i in 0..pick_ids.len() {
         let fid = pick_ids[i].clone()
         let safe = mcpx_safe_name(pick_names[i].clone())
-        let to = "${dir}${sep}${i + 1}-${safe}"
+        let to = "${dir.path}${sep}${i + 1}-${safe}"
         match mcpx_save_one(tx, rx, key_json, msg_id, fid, to, overwrite) {
             .Stopped => return .Stopped
             .Saved { path: sp, bytes: sb } => {
@@ -1714,11 +1717,11 @@ priv fn mcpx_save_attachments(tx: std.sync.Sink<Work>, rx: std.sync.Channel<Mail
     saved_out.end_list()
     failed_out.end_list()
     if used_temp && saved_count == 0 {
-        let _ = try std.sys.Fs.remove_tree(dir)
+        let _ = try std.sys.Fs.remove_tree(dir.path)
     }
     let out = post.Out.new()
     out.obj()
-    if !used_temp || saved_count > 0 { out.field_text("directory", dir) }
+    if !used_temp || saved_count > 0 { out.field_text("directory", dir.path) }
     out.field_raw("saved", saved_out.finish())
     out.field_raw("failed", failed_out.finish())
     out.end_obj()

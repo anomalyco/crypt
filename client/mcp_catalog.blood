@@ -401,7 +401,7 @@ pub fn mcp_tool_tier(name: str) -> Option<McpTier> {
 }
 
 priv fn mcpc_filter_read_result(name: str, policy: AgentPolicy, unified: bool, json: str) -> McpCall {
-    if policy.scope_all { return .Done { json: json.clone() } }
+    if policy.scope.is_all() { return .Done { json: json.clone() } }
     let root = json_value(json)
     if !(root is .Object { .. }) { return .Done { json: json.clone() } }
     if name == "read_conversation" {
@@ -512,9 +512,9 @@ pub fn mcp_catalog_call(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>
         return .Refused { sentence: "This MCP session was started with --read-only and exposes only the six base read tools." }
     }
     if is_base {
-        if !policy.scope_all {
+        if !policy.scope.is_all() {
             let mb = wire_string(field(args, "mailbox"))
-            if name == "split_counts" && (mb.len() == 0 || mb.starts_with("@") || !agent_scope_allows(policy, mb)) {
+            if name == "split_counts" && (!(mailbox_target_parse(mb) is .Some(.Direct { .. })) || !agent_scope_allows(policy, mb)) {
                 return .Refused { sentence: "split_counts requires an in-scope mailbox when client scope is restricted." }
             }
             if mb.len() > 0 && !agent_scope_allows_mailbox(policy, mb) {

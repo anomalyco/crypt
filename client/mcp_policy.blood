@@ -28,15 +28,31 @@ pub enum McpTier {
     Manage
 }
 
+/// Parsed scope of an agent client: either all mail or an explicit allowlist of account/mailbox IDs.
+@derive(Clone, Eq)
+pub enum AgentScope {
+    All
+    Only { ids: Vec<str> }
+}
+
+pub fn AgentScope.is_all(s: AgentScope) -> bool { s is .All }
+
+/// Parsed MCP mailbox/scope argument (rejects empty strings and unknown `@`-prefixed scopes).
+@derive(Clone, Eq)
+pub enum MailboxTarget {
+    Unified { name: str }
+    LiveAccount { account: str }
+    Space { accounts: Vec<str> }
+    Direct { id: str }
+}
+
 /// Stored policy for one agent client in `<profile_dir>/agents.json`.
 @derive(Clone)
 pub struct AgentPolicy {
     id: str = "default"
     allow_send: bool = false
     allow_manage: bool = false
-    /// When true, `"scope": "all"`. When false, `scope_ids` lists allowed account or mailbox IDs.
-    scope_all: bool = true
-    scope_ids: Vec<str> = []
+    scope: AgentScope = .All
     send_hold_ms: u64 = AGENT_HOLD_DEFAULT_MS
     first_ms: u64 = 0
     seen_ms: u64 = 0
@@ -159,37 +175,36 @@ priv fn agent_parse_scope_ids(v: std.json.Value, strict: bool) -> Option<Vec<str
     .Some(ids)
 }
 
-priv fn agent_parse_scope_into(mut p: AgentPolicy, v: std.json.Value) {
+/// Keeps `.All` as the sole representation of unrestricted scope (normalizes arrays containing `"all"`).
+priv fn agent_scope_from_ids(move ids: Vec<str>) -> AgentScope {
+    for i in 0..ids.len() {
+        if ids[i] == "all" { return .All }
+    }
+    .Only { ids: move ids }
+}
+
+priv fn agent_parse_scope_value(v: std.json.Value) -> Option<AgentScope> {
     if v is .Str { value } {
-        if value == "all" {
-            p.scope_all = true
-            p.scope_ids.clear()
-        } else if value.len() > 0 {
-            p.scope_all = false
-            p.scope_ids = [value.clone()]
-        }
-        return
+        if value == "all" { return .Some(.All) }
+        if value.len() > 0 { return .Some(.Only { ids: [value.clone()] }) }
+        return .None
     }
     if agent_parse_scope_ids(v, false) is .Some(ids) {
-        p.scope_all = false
-        p.scope_ids = move ids
-        return
+        return .Some(agent_scope_from_ids(move ids))
     }
     // Also accept Rust Scope JSON shape: {"allowed_accounts":[...]}. Any malformed object or
-    // unsupported constraint key fails closed.
+    // unsupported constraint key fails closed to an empty allowlist.
     if v is .Object { .. } {
         let accs = field(v, "allowed_accounts")
         if mcpc_only(v, ["allowed_accounts"]) && accs is .List { items } && items.len() == 0 {
-            p.scope_all = true
-            p.scope_ids.clear()
-        } else if mcpc_only(v, ["allowed_accounts"]) && agent_parse_scope_ids(accs, true) is .Some(ids) {
-            p.scope_all = false
-            p.scope_ids = move ids
-        } else {
-            p.scope_all = false
-            p.scope_ids.clear()
+            return .Some(.All)
         }
+        if mcpc_only(v, ["allowed_accounts"]) && agent_parse_scope_ids(accs, true) is .Some(ids) {
+            return .Some(agent_scope_from_ids(move ids))
+        }
+        return .Some(.Only { ids: [] })
     }
+    .None
 }
 
 priv fn agent_parse_one(fallback_id: str, obj: std.json.Value) -> Option<AgentPolicy> {
@@ -211,7 +226,12 @@ priv fn agent_parse_one(fallback_id: str, obj: std.json.Value) -> Option<AgentPo
     }
     if field(obj, "first_ms") is .Number { value } { p.first_ms = std.num.parse_u64(value.text) ?? 0 }
     if field(obj, "seen_ms") is .Number { value } { p.seen_ms = std.num.parse_u64(value.text) ?? 0 }
-    agent_parse_scope_into(mut p, field(obj, "scope"))
+    if mcpc_has(obj, "scope") {
+        p.scope = match agent_parse_scope_value(field(obj, "scope")) {
+            .Some(sc) => move sc
+            .None => .Only { ids: [] }
+        }
+    }
     .Some(p)
 }
 
@@ -284,12 +304,13 @@ pub fn agents_load(profile_dir: str) -> Vec<AgentPolicy> needs { std.sys.Fs } {
 }
 
 pub fn agent_write_scope(mut out: post.Out, p: AgentPolicy) {
-    if p.scope_all {
-        out.text("all")
-    } else {
-        out.list()
-        for i in 0..p.scope_ids.len() { out.text(p.scope_ids[i]) }
-        out.end_list()
+    match p.scope {
+        .All => out.text("all")
+        .Only { ids } => {
+            out.list()
+            for i in 0..ids.len() { out.text(ids[i]) }
+            out.end_list()
+        }
     }
 }
 
@@ -333,7 +354,7 @@ pub fn agents_save(profile_dir: str, policies: Vec<AgentPolicy>) -> bool needs {
 pub fn agent_get(profile_dir: str, client_id: str) -> AgentPolicy needs { std.sys.Fs } {
     let id = agent_clean_id(client_id)
     let .Ok(all) = agents_load_checked(profile_dir) else {
-        return AgentPolicy { id, scope_all: false, scope_ids: [] }
+        return AgentPolicy { id, scope: .Only { ids: [] } }
     }
     for i in 0..all.len() {
         if all[i].id == id { return all[i].clone() }
@@ -404,49 +425,59 @@ pub fn agent_forget(profile_dir: str, client_id: str) -> bool needs { std.sys.Fs
 /// Whether `policy` allows an account ID or mailbox ID (e.g. `"acct:inbox"`).
 /// Fails closed on empty targets when scoped; a mailbox entry never authorizes its parent account.
 pub fn agent_scope_allows(p: AgentPolicy, target: str) -> bool {
-    if p.scope_all { return true }
+    let .Only { ids } = p.scope else { return true }
     if target.len() == 0 { return false }
-    for i in 0..p.scope_ids.len() {
-        let entry = p.scope_ids[i]
-        if entry == "all" || entry == target { return true }
-        // An account entry `"acct"` allows any mailbox `"acct:..."`.
-        if target.starts_with("${entry}:") { return true }
+    for i in 0..ids.len() {
+        let entry = ids[i]
+        if entry == target || target.starts_with("${entry}:") { return true }
     }
     false
 }
 
-/// Whether `policy` allows listing account `account` as a container when some of its mailboxes
-/// are in scope. Only for account listings whose mailboxes are filtered individually.
-/// Whether `policy` allows a mailbox or `@`-prefixed scope (including `@live-account:` and `@space:`).
-/// Callers must still filter returned rows and strip global counts on plain unified `@` scopes.
-pub fn agent_scope_allows_mailbox(p: AgentPolicy, mailbox: str) -> bool {
-    if p.scope_all { return true }
-    if mailbox.len() == 0 { return false }
+/// Parses a raw mailbox or `@`-prefixed scope into a typed `MailboxTarget`.
+pub fn mailbox_target_parse(mailbox: str) -> Option<MailboxTarget> {
+    if mailbox.len() == 0 { return .None }
     if mailbox.starts_with("@live-account:") {
-        return agent_scope_allows(p, mailbox[14..mailbox.len()].clone())
+        let acc = mailbox[14..mailbox.len()].clone()
+        return if acc.len() > 0 { .Some(.LiveAccount { account: acc }) } else { .None }
     }
     if post.space_scope(mailbox) {
-        let group = try { post.space_read(mailbox)? } catch { post.Fault { .. } => return false }
-        if group.accounts.len() == 0 { return false }
-        for acc in group.accounts {
-            if !agent_scope_allows(p, acc) { return false }
-        }
-        return true
+        let group = try { post.space_read(mailbox)? } catch { post.Fault { .. } => return .None }
+        if group.accounts.len() == 0 { return .None }
+        return .Some(.Space { accounts: group.accounts })
     }
     if mailbox == "@inboxes" || mailbox == "@live" || mailbox == "@everywhere"
         || mailbox == "@starred" || mailbox == "@drafts" || mailbox == "@sent"
         || mailbox == "@junk" || mailbox == "@trash" {
-        return true
+        return .Some(.Unified { name: mailbox.clone() })
     }
-    agent_scope_allows(p, mailbox)
+    if mailbox.starts_with("@") { return .None }
+    .Some(.Direct { id: mailbox.clone() })
 }
 
+/// Whether `policy` allows a mailbox or `@`-prefixed scope (including `@live-account:` and `@space:`).
+/// Callers must still filter returned rows and strip global counts on plain unified `@` scopes.
+pub fn agent_scope_allows_mailbox(p: AgentPolicy, mailbox: str) -> bool {
+    if p.scope.is_all() { return true }
+    let .Some(target) = mailbox_target_parse(mailbox) else { return false }
+    match target {
+        .Unified { .. } => true
+        .LiveAccount { account } => agent_scope_allows(p, account)
+        .Space { accounts } => {
+            for acc in accounts { if !agent_scope_allows(p, acc) { return false } }
+            true
+        }
+        .Direct { id } => agent_scope_allows(p, id)
+    }
+}
+
+/// Whether `policy` allows listing `account` as a container when at least one of its mailboxes is in scope.
 pub fn agent_scope_allows_account_prefix(p: AgentPolicy, account: str) -> bool {
-    if p.scope_all { return true }
+    let .Only { ids } = p.scope else { return true }
     if account.len() == 0 { return false }
     if agent_scope_allows(p, account) { return true }
-    for i in 0..p.scope_ids.len() {
-        if p.scope_ids[i].starts_with("${account}:") { return true }
+    for i in 0..ids.len() {
+        if ids[i].starts_with("${account}:") { return true }
     }
     false
 }
@@ -471,25 +502,22 @@ pub fn agent_hold_ms(p: AgentPolicy) -> u64 {
     std.num.max<u64>(AGENT_HOLD_MIN_MS, std.num.min<u64>(p.send_hold_ms, AGENT_HOLD_MAX_MS))
 }
 
-/// Parses a scope argument (`"all"` or JSON array / object) into `(scope_all, scope_ids)`.
-pub fn agent_parse_scope_arg(raw: str) -> Option<(bool, Vec<str>)> {
+/// Parses a CLI scope argument (`"all"`, JSON array, or `{"allowed_accounts":[...]}`).
+pub fn agent_parse_scope_arg(raw: str) -> Option<AgentScope> {
     let trimmed = raw.trim()
-    if trimmed == "all" { return .Some((true, [])) }
+    if trimmed == "all" { return .Some(.All) }
     let v = std.json.decode_value_bytes(trimmed, 16) ?? std.json.Value.Null
     if v is .Str { value } {
-        if value == "all" { return .Some((true, [])) }
-        return .None
+        return if value == "all" { .Some(.All) } else { .None }
     }
     if agent_parse_scope_ids(v, true) is .Some(ids) {
-        return .Some((false, move ids))
+        return .Some(agent_scope_from_ids(move ids))
     }
     if v is .Object { .. } {
         if !mcpc_only(v, ["allowed_accounts"]) { return .None }
         if agent_parse_scope_ids(field(v, "allowed_accounts"), true) is .Some(ids) {
-            if ids.len() == 0 { return .Some((true, [])) }
-            return .Some((false, move ids))
+            return if ids.len() == 0 { .Some(.All) } else { .Some(agent_scope_from_ids(move ids)) }
         }
-        return .None
     }
     .None
 }
