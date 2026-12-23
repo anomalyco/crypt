@@ -3,8 +3,9 @@
 ///
 /// Safety guarantees:
 /// - Opens `src_dir/inbox.sqlite` strictly read-only via `sqlite.Db.open_readonly`.
-/// - Never creates, modifies, or deletes any file in `src_dir` (including WAL/SHM, blobs,
-///   attachments, prefs.json, keys.json, servers.json, or service.json).
+/// - Never modifies or deletes any file in `src_dir` (SQLite may create a `-shm` index in a
+///   writable WAL `src_dir` when taking a read-only `VACUUM INTO` snapshot; strictly read-only
+///   directories with an uncheckpointed `-wal`/`-journal` are refused rather than copied unlocked).
 /// - Refuses to overwrite an existing `dst_db_path`.
 /// - Writes exclusively into `dst_db_path + ".migrating"`, verifies `PRAGMA integrity_check` and
 ///   FTS integrity, checkpoints and exits WAL mode, closes the handle, and atomically renames
@@ -87,25 +88,35 @@ priv fn mig_copy_regular(src: str, dst: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-/// Copies `src_db` and any sibling `-wal` / `-shm` files into `snap` strictly read-only so
-/// SQLite can open WAL-mode databases (and replay any uncheckpointed WAL) without ever opening
-/// the user's original Rust database writable or creating a `-shm` file in the source folder.
-priv fn mig_snapshot_source(src_db: str, snap: str) -> bool needs { std.sys.Fs } {
+/// Snapshots `src_db` into `snap` using SQLite's transactional `VACUUM INTO` on a read-only
+/// connection so concurrent WAL writers cannot produce a torn copy. Falls back to raw file copy
+/// only when the source directory blocks read-only WAL shared-memory creation (and no active
+/// `-wal` file is present).
+priv fn mig_snapshot_source(src_db: str, snap: str) -> bool needs { sqlite.SqliteSys, std.sys.Fs } {
     mig_remove_db_files(snap)
-    if !mig_copy_regular(src_db, snap) { return false }
-    let wal: str = "${src_db}-wal"
-    if std.sys.Fs.exists(wal) ?? false {
-        if !mig_copy_regular(wal, "${snap}-wal") { mig_remove_db_files(snap); return false }
+    let regular: bool = try {
+        let st = std.sys.Fs.lstat(src_db)?
+        st.kind is .File
+    } catch { std.sys.IoError { .. } => false }
+    if !regular { return false }
+    let vac: u8 = try {
+        let src: sqlite.Db = sqlite.Db.open_readonly(src_db)?
+        defer { sqlite.Db.close(move src) ?? () }
+        src.vacuum_into(snap)?
+        1u8
+    } catch {
+        sqlite.SqliteError { kind: .ReadOnly, extended, .. } => {
+            if extended == 520u32 || extended == 1288u32 || extended == 1544u32 { 2u8 } else { 0u8 }
+        }
+        sqlite.SqliteError { .. } => 0u8
     }
-    let shm: str = "${src_db}-shm"
-    if std.sys.Fs.exists(shm) ?? false {
-        if !mig_copy_regular(shm, "${snap}-shm") { mig_remove_db_files(snap); return false }
+    if vac == 1u8 { return true }
+    mig_remove_db_files(snap)
+    if vac != 2u8 { return false }
+    if (std.sys.Fs.exists("${src_db}-wal") ?? true) || (std.sys.Fs.exists("${src_db}-journal") ?? true) {
+        return false
     }
-    let jrn: str = "${src_db}-journal"
-    if std.sys.Fs.exists(jrn) ?? false {
-        if !mig_copy_regular(jrn, "${snap}-journal") { mig_remove_db_files(snap); return false }
-    }
-    true
+    mig_copy_regular(src_db, snap)
 }
 
 priv fn mig_remove_db_files(base: str) needs { std.sys.Fs } {

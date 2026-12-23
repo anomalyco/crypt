@@ -154,7 +154,7 @@ priv fn se_look(v: std.json.Value) -> Option<SentLook> {
     }
     if to.len() == 0 { return .None }
     let after_ms: i64 = match list_at(v, 2) {
-        .Number { value } => std.num.parse_i64(value.text) catch { _ => return .None },
+        .Number { value } => std.num.parse_i64(value.text) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None },
         _ => return .None,
     }
     .Some(SentLook { subject, to, after_ms })
@@ -284,18 +284,8 @@ priv fn se_plan(mut db: sqlite.Db, id: i64, attempt: i64) -> SentPlan needs { sq
 /// ReadOnly: local or sample mail. Offline: a provider account that is switched off.
 pub fn sent_check_plan(mut db: sqlite.Db, id: i64, attempt: i64) -> SentPlan needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, false)?
-    let plan: SentPlan = try {
-        se_plan(mut db, id, attempt)?
-    } catch {
-        Fault { kind, provider, reason, seconds } => {
-            rollback_quiet(mut db)
-            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
-        },
-        err => {
-            rollback_quiet(mut db)
-            fail err
-        },
-    }
+    errdefer rollback_quiet(mut db)
+    let plan: SentPlan = se_plan(mut db, id, attempt)?
     tr_commit(mut db)?
     plan
 }
@@ -304,20 +294,10 @@ pub fn sent_check_plan(mut db: sqlite.Db, id: i64, attempt: i64) -> SentPlan nee
 /// already sent elsewhere (or resembling a sent message), in one write transaction.
 pub fn sent_check_settle(mut db: sqlite.Db, id: i64, attempt: i64, verdict: SentVerdict, now_ms: u64) -> SendState needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, true)?
-    let state: SendState = try {
-        match verdict {
-            .Sent { entry } => dl_refuse_sent(mut db, id, attempt, entry, false, now_ms)?,
-            .Maybe { entry } => dl_refuse_sent(mut db, id, attempt, entry, true, now_ms)?,
-        }
-    } catch {
-        Fault { kind, provider, reason, seconds } => {
-            rollback_quiet(mut db)
-            fail Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }
-        },
-        err => {
-            rollback_quiet(mut db)
-            fail err
-        },
+    errdefer rollback_quiet(mut db)
+    let state: SendState = match verdict {
+        .Sent { entry } => dl_refuse_sent(mut db, id, attempt, entry, false, now_ms)?,
+        .Maybe { entry } => dl_refuse_sent(mut db, id, attempt, entry, true, now_ms)?,
     }
     tr_commit(mut db)?
     state
