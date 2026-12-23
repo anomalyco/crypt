@@ -1,0 +1,133 @@
+namespace crypt
+
+test "load_settings locks on corrupt JSON or invalid UTF-8 and never overwrites the file" {
+    provide { std.sys.Host } {
+        let dir = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+        let (pid, seed) = std.sys.Fs.temp_seed("crypt-settings-test")
+        let base = std.os.temp_name(dir, "crypt-settings-test", pid, seed)
+        let bad_json = "${base}-bad.json"
+        let bad_utf8 = "${base}-utf8.json"
+        let good = "${base}-good.json"
+        defer {
+            let _ = try std.sys.Fs.remove(bad_json)
+            let _ = try std.sys.Fs.remove(bad_utf8)
+            let _ = try std.sys.Fs.remove(good)
+        }
+        std.sys.Fs.write_atomic(bad_json, "{not valid json")?
+        let s1 = start()
+        let st1 = load_settings(mut s1, bad_json)
+        assert st1 is .Locked
+        s1.prefs.dark = !s1.prefs.dark
+        assert !save_settings(mut st1, s1)
+        assert std.sys.Fs.read_text(bad_json)? == "{not valid json"
+
+        let raw: [u8; 3] = [0xFF, 0xFE, 0xFD]
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(bad_utf8), .CreateNew, 384u32)?
+        let _ = try std.sys.Fs.write_all(fd, raw)
+        std.sys.Fs.close(move fd)?
+        let s2 = start()
+        let st2 = load_settings(mut s2, bad_utf8)
+        assert st2 is .Locked
+        assert !save_settings(mut st2, s2)
+        assert std.sys.Fs.stat(bad_utf8)?.len == 3
+
+        let s3 = start()
+        let st3 = load_settings(mut s3, good)
+        assert st3 is .Writable { .. }
+        s3.prefs.dark = true
+        assert save_settings(mut st3, s3)
+        assert save_settings(mut st3, s3)
+        let s4 = start()
+        let st4 = load_settings(mut s4, good)
+        assert st4 is .Writable { .. } && s4.prefs.dark
+    }
+}
+
+test "wire_status parses all DraftStatus variants and gates upload and keep_remote_choice" {
+    assert wire_status(json_value("\"Pending\"")) == .PendingSync
+    assert wire_status(json_value("\"Saving\"")) == .Saving
+    assert wire_status(json_value("\"DeletedElsewhere\"")) == .DeletedElsewhere
+    assert wire_status(json_value("\"SentElsewhere\"")) == .SentElsewhere
+    assert wire_status(json_value("{\"Saved\":1}")) == .SavedRemote
+    assert wire_status(json_value("{\"Off\":true}")) == .SavedLocal
+    assert wire_status(json_value("{\"Waiting\":{\"reason\":\"checking\"}}")) == .Unconfirmed
+    assert wire_status(json_value("\"Waiting\"")) == .WaitingSave
+    assert wire_status(json_value("\"Conflict\"")) == .Conflict
+    assert wire_status(json_value("\"Local\"")) == .Saved
+    assert DraftStatus.Conflict.elsewhere() && DraftStatus.DeletedElsewhere.elsewhere() && DraftStatus.SentElsewhere.elsewhere()
+    assert !DraftStatus.Saved.elsewhere() && DraftStatus.Saving.label() == "Saving…"
+
+    let s = start()
+    s.dir.accounts.push(Account { id: "a", remote_writes: true })
+    s.setup.signed.push("a")
+    s.draft.open = true
+    s.draft.account = "a"
+    s.draft.id = "d1"
+    s.draft.revision = 1
+    s.draft.subject.set("Hello")
+    s.draft.status = .Saved
+    assert draft_upload_choice(s)
+    s.draft.status = .SavedRemote
+    assert !draft_upload_choice(s)
+    s.draft.status = .Conflict
+    assert !keep_remote_choice(s)
+    s.draft.other_version = "v2"
+    assert keep_remote_choice(s)
+    s.draft.status = .DeletedElsewhere
+    s.draft.other_version = ""
+    assert keep_remote_choice(s)
+}
+
+test "wire_owed respects scope rules and checks in-flight flying mutation" {
+    let s = start()
+    let k = Key { account: "a", id: "t1" }
+    s.list.scope = "@starred"
+    s.net.flying = .Some(Req { kind: .Mail { key: k.clone(), verb: .Archive, ticket: 1 } })
+    let page: Vec<Row> = [Row { kind: .Thread, key: k.clone(), starred: true }]
+    wire_owed(s, mut page)
+    assert page.len() == 1
+
+    s.net.flying = .Some(Req { kind: .Mail { key: k.clone(), verb: .Star { on: false }, ticket: 2 } })
+    wire_owed(s, mut page)
+    assert page.len() == 0
+}
+
+test "clear_held_send resets all paired fields and UndoMail rejects unknown tags" {
+    let s = start()
+    s.net.held_send = 7
+    s.net.leaving = 7
+    s.net.held_draft = "d7"
+    s.net.held_signature = "sig"
+    s.out.undo_id = 7
+    s.extra.hold_send_id = 7
+    s.extra.unsub_leaving_op = 7
+    s.notice.on = true
+    s.notice.does = .UndoSend
+    clear_held_send(mut s, 99, true)
+    assert s.net.held_send == 7
+    clear_held_send(mut s, 7, true)
+    assert s.net.held_send == 0 && s.net.leaving == 0 && s.net.held_draft == "" && s.net.held_signature == ""
+    assert s.out.undo_id == 0 && s.extra.hold_send_id == 0 && s.extra.unsub_leaving_op == 0 && !s.notice.on
+    assert !wire_ok(mut s, .UndoMail { op: 1 }, json_value("\"Unexpected\""))
+    assert wire_ok(mut s, .UndoMail { op: 1 }, json_value("\"Undone\""))
+}
+
+test "red_undo honors LIFO over find_undo when a newer label edit exists, and clock_tick skips filing draft" {
+    let s = start()
+    s.find.removed = FindRemoved { on: true, at: 0, search: SavedSearch { id: "s1", name: "S1", query: "from:a" }, ticket: 1 }
+    s.label_desk.done.push(LabelDone { ticket: 2, op: 55, account: "a", label: "l1" })
+    red_undo(mut s)
+    assert s.label_desk.done.len() == 0
+    assert s.find.removed.on
+    red_undo(mut s)
+    assert !s.find.removed.on && s.find.saved.len() == 1
+
+    let s2 = Shell {}
+    s2.clock.now_ms = 5_000
+    s2.draft.open = true
+    s2.draft.dirty = true
+    s2.draft.id = "d1"
+    s2.draft.edited_ms = 1_000
+    s2.draft.filing = true
+    assert !clock_tick(mut s2, 5_000)
+}

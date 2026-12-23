@@ -279,7 +279,7 @@ fn le_show(mut s: Shell) {
 /// time by itself.
 fn le_ask(mut s: Shell, move ask: LabelAsk) {
     let tries: u8 = if ask is .Impact { .. } || ask is .Recount { .. } { 1 } else { 2 }
-    s.net.queue.push(Req { kind: ReqKind.LabelEdit { ask: move ask }, epoch: 0, tries })
+    request_with(mut s, ReqKind.LabelEdit { ask: move ask }, tries)
 }
 
 /// After a label changed: the directory and the list on screen are read again, and a menu

@@ -404,10 +404,14 @@ pub fn find_tick(mut s: Shell, now_ms: u64) -> bool {
 
 /// Whether a mail action is still to be written or answered. It was asked of the place on
 /// screen and is written for that place as it is sent, so the place stays until it has gone.
+priv fn find_is_mail_write(kind: ReqKind) -> bool {
+    kind is .Mail { .. } | .Bulk { .. } | .LaterSnooze { .. } | .ReplyDone { .. }
+}
+
 fn find_owed(s: Shell) -> bool {
-    if s.net.flying is .Some(r) && r.kind is .Mail { .. } { return true }
+    if s.net.flying is .Some(r) && find_is_mail_write(r.kind) { return true }
     for q in s.net.queue {
-        if q.kind is .Mail { .. } { return true }
+        if find_is_mail_write(q.kind) { return true }
     }
     false
 }
@@ -989,12 +993,9 @@ fn find_remove(mut s: Shell, id: str) {
 
 /// Z, or the notice's Undo (reduce.blood `red_undo`): a saved search just removed is back
 /// where it was, when nothing done since comes first. False when it is not this file's to undo.
-pub fn find_undo(mut s: Shell) -> bool {
+pub fn find_undo(mut s: Shell, floor: u64) -> bool {
     if !s.find.removed.on { return false }
-    // Newest first: a mail action made since, or a message in its hold, is taken back before it.
-    let i = s.undo.len()
-    while i > 0 && s.undo[i - 1].wanted { i -= 1 }
-    if i > 0 && s.undo[i - 1].ticket > s.find.removed.ticket { return false }
+    if s.find.removed.ticket < floor { return false }
     if s.net.held_send != 0 && s.net.held_ticket > s.find.removed.ticket { return false }
     let at = std.num.min<u64>(s.find.removed.at, s.find.saved.len())
     let back = s.find.removed.search.clone()

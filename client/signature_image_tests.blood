@@ -17,7 +17,7 @@ fn sig_test_shell() -> Shell {
 test "signature image settings and exact composer suffix" {
     let s = sig_test_shell()
     let prefs = Prefs {}
-    prefs_decode(mut prefs, prefs_encode(s.prefs))
+    prefs_decode_value(mut prefs, json_value(prefs_encode(s.prefs)))
     assert signature_image(prefs, "MIRA@example.invalid") == SIG_TEST_PNG
     assert signature_attached(s)
     assert wire_command(s, Req { kind: .SendDraft }).contains(SIG_TEST_PNG)

@@ -446,28 +446,12 @@ pub fn preferences_for(profile: str, b: Backend) -> str needs { std.sys.Env, std
     }
 }
 
-priv fn load_settings(mut s: Shell, path: str) needs { std.sys.Fs } {
-    if path == "" { return }
-    try {
-        let st = std.sys.Fs.stat(path)?
-        if st.kind is .File && st.len <= 8_388_608 {
-            let saved = std.sys.Fs.read_text(path)?
-            apply_prefs(mut s, saved)
-        }
-    } catch {
-        std.sys.IoError { .. } => return
-        std.Malformed { .. } => return
+priv fn flush_settings(mut store: SettingsStore, mut s: Shell, mut w: ui.slab.Window<Act>, err_msg: str) needs { std.sys.Fs } {
+    if !save_settings(mut store, s) {
+        let msg = if store is .Locked { "Settings file couldn’t be read; keeping it untouched." } else { err_msg }
+        s.say(msg, .Warn, "", .Nothing, 6000)
+        w.invalidate()
     }
-}
-
-priv fn save_settings(s: Shell, path: str, initial: str) -> bool needs { std.sys.Fs } {
-    if path == "" { return true }
-    let value = prefs_json(s)
-    if value == initial { return true }
-    try {
-        std.sys.Fs.write_atomic(path, value)?
-        true
-    } catch { std.sys.IoError { .. } => return false }
 }
 
 priv struct CryptLiveBox {
@@ -574,8 +558,9 @@ priv fn crypt_poll_live(live_box: u64, wait_ms: u64, mut into: [ui.HostEvent], b
     let .Some { value: done } = parked else {
         s = start()
         w = ui.slab.Window.open<Act>(0u64, 0.0, 0.0)
+        w.quit = true
         sh = ui.WindowShell.headless(ui.Theme.Dark)
-        return n
+        return 0u64
     }
     let CryptLiveBox { s: out_s, w: out_w, sh: out_sh, base_wall_ms: _, base_t_ns: _ } = done
     s = move out_s
@@ -612,19 +597,22 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
     set_local_mail(mut s, !l.service)
     setup_offer(mut s, !l.service && !l.demo && secure_input())
     defer { s.setup.entry.secret.wipe() }
-    load_settings(mut s, settings)
+    let cfg_store = load_settings(mut s, settings)
+    if cfg_store is .Locked {
+        std.sys.Stdio.eprintln("Could not read settings; keeping the file untouched.")
+    }
     native_init(mut s, l, settings)
     if l.mode is .Window && l.online && !l.offline && !l.service && !l.demo && s.prefs.auto_sync {
         s.automatic = true
         s.next_incoming = today + AUTOSYNC_INITIAL_MS
     }
-    let initial = prefs_json(s)
+    cfg_store.sync_baseline(prefs_json(s))
     let view_dir = if !l.service && l.mode is .Window && settings != "" { std.path.parent(settings) ?? "" } else { "" }
     let last_view = ""
     let remember = !l.service && settings != "" && (l.mode is .Window || l.resume)
     if remember && l.mailto == "" { place_begin(mut s, today) }
     defer {
-        if !save_settings(s, settings, initial) {
+        if !(cfg_store is .Locked) && !save_settings(mut cfg_store, s) {
             std.sys.Stdio.eprintln("Could not save settings.")
         }
     }
@@ -645,7 +633,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
     if install_native(sh, !l.service) { w.prefer(.Instant) }
     system_install(mut s, l, sh)
     trail_install(l, sh)
-    initial = prefs_json(s)
+    cfg_store.sync_baseline(prefs_json(s))
     system_restore_frame(s, l, remember)
     let crash_draft = crash_draft_open(settings, !l.service && !l.demo && l.mode is .Window)
     // The full-size content view extends behind the unified title bar. Keep ten points
@@ -701,33 +689,28 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
         }
         if s.signature.changed {
             s.signature.changed = false
-            if save_settings(s, settings, initial) { initial = prefs_json(s) }
-            else { s.say("Couldn’t save this signature.", .Warn, "", .Nothing, 6000); w.invalidate() }
+            flush_settings(mut cfg_store, mut s, mut w, "Couldn’t save this signature.")
         }
         // Snippets are the person's own words too: kept as soon as one changes (snippets.blood).
         if s.snip.changed {
             s.snip.changed = false
-            if save_settings(s, settings, initial) { initial = prefs_json(s) }
-            else { s.say("Couldn’t save this snippet.", .Warn, "", .Nothing, 6000); w.invalidate() }
+            flush_settings(mut cfg_store, mut s, mut w, "Couldn’t save this snippet.")
         }
         // Spaces are the profile's own as well: kept as soon as one is made, changed or removed (spaces.blood).
         if s.space_desk.changed {
             s.space_desk.changed = false
-            if save_settings(s, settings, initial) { initial = prefs_json(s) }
-            else { s.say("Couldn’t save this space.", .Warn, "", .Nothing, 6000); w.invalidate() }
+            flush_settings(mut cfg_store, mut s, mut w, "Couldn’t save this space.")
         }
         // The pinned labels are the profile's own too: kept as soon as one is pinned or taken
         // off the tabs (inbox_tabs.blood).
         if s.tab_desk.changed {
             s.tab_desk.changed = false
-            if save_settings(s, settings, initial) { initial = prefs_json(s) }
-            else { s.say("Couldn’t save the pinned tabs.", .Warn, "", .Nothing, 6000); w.invalidate() }
+            flush_settings(mut cfg_store, mut s, mut w, "Couldn’t save the pinned tabs.")
         }
         // The person's shortcuts are kept as soon as one changes (keymap_acts.blood).
         if s.keydesk.changed {
             s.keydesk.changed = false
-            if save_settings(s, settings, initial) { initial = prefs_json(s) }
-            else { s.say("Couldn’t save shortcuts.", .Warn, "", .Nothing, 6000); w.invalidate() }
+            flush_settings(mut cfg_store, mut s, mut w, "Couldn’t save shortcuts.")
         }
         let now = wall_ms()
         if now / 86_400_000 != today / 86_400_000 {
@@ -750,8 +733,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
         if !closing && native_turn(mut s, mut sh, ntx, nrx) { w.invalidate() }
         if s.native.prefs_dirty {
             s.native.prefs_dirty = false
-            if save_settings(s, settings, initial) { initial = prefs_json(s) }
-            else { s.say("Couldn’t save settings.", .Warn, "", .Nothing, 6000); w.invalidate() }
+            flush_settings(mut cfg_store, mut s, mut w, "Couldn’t save settings.")
         }
         if awaken_turn(mut s, mut sh, mut handed, closing) { w.invalidate() }
         let _ = pump(mut p, mut s, mut w, tx, ro_tx, rx, false)
@@ -773,8 +755,8 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
         if remember && !closing && now >= keep_at {
             keep_at = now + 2000
             let moved = system_capture_frame(mut s, now)
-            if (place_keep(mut s, now, false, s.draft.open, s.in_body) || moved) && save_settings(s, settings, initial) {
-                initial = prefs_json(s)
+            if place_keep(mut s, now, false, s.draft.open, s.in_body) || moved {
+                let _ = save_settings(mut cfg_store, s)
             }
             if view_dir.len() > 0 {
                 let snap = view_state_from_shell(s, now)
@@ -788,10 +770,9 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
         // and shown, and the texture of one put away is let go.
         if shelf_look_turn(mut s, mut sh) { w.invalidate() }
         if find_unsaved(mut s) {
-            if save_settings(s, settings, initial) { initial = prefs_json(s) }
-            else { s.say("Couldn’t save this search.", .Warn, "", .Nothing, 6000); w.invalidate() }
+            flush_settings(mut cfg_store, mut s, mut w, "Couldn’t save this search.")
         }
-        if !closing && s.dir.loaded && !s.covered() && !s.draft.busy && !s.draft.saving && !s.draft.sending {
+        if !closing && s.dir.loaded && !s.covered() && !s.draft.busy_any() {
             if launch_link {
                 launch_link = false
                 compose_link(mut s, l.mailto)
@@ -871,7 +852,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
                     let _ = system_capture_frame(mut s, now)
                     let _ = place_keep(mut s, now, true, writing, in_body)
                 }
-                let _ = save_settings(s, settings, initial)
+                let _ = save_settings(mut cfg_store, s)
                 tx.close()
                 provider.NativeMail.cancel_all()
                 return 0
@@ -895,8 +876,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
         // so the band's room for them follows. The choice is kept as soon as it is taken.
         if text_size_turn(mut s, mut w, mut sh) {
             if std.os.macos() { s.controls_end = text_size_controls_end(sh.ui_scale()) }
-            if save_settings(s, settings, initial) { initial = prefs_json(s) }
-            else { s.say("Couldn’t save text size.", .Warn, "", .Nothing, 6000); w.invalidate() }
+            flush_settings(mut cfg_store, mut s, mut w, "Couldn’t save text size.")
         }
         prepare(mut s, mut w, mut sh)
         if std.os.macos() {
@@ -924,6 +904,12 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
         let n = {
             let into = std.buf.slice_mut<ui.HostEvent>(mut ev, 0, 64)
             crypt_poll_live(live_box, wait, mut into, wall_ms(), mut s, mut w, mut sh)
+        }
+        if w.quit {
+            cfg_store = .Locked
+            tx.close()
+            provider.NativeMail.cancel_all()
+            return 1
         }
         if n > 0 { s.clock.now_ms = wall_ms() }
         for i in 0..n {

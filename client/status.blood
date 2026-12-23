@@ -93,7 +93,7 @@ fn status_turn(mut s: Shell, mut sh: ui.WindowShell) needs { NativeDesktop, ui.W
 fn status_pick(mut s: Shell, item: i32, generation: i32) {
     if !s.prefs.menu_bar || !s.beacon.menu.presented || item < 1 || generation < 1 ||
         generation.to_u64() != s.beacon.menu.generation { return }
-    if s.setup.open || s.draft.open || s.signature.address != "" || s.draft.busy || s.draft.saving || s.draft.sending {
+    if s.setup.open || s.draft.open || s.signature.address != "" || s.draft.busy_any() {
         s.say("Finish editing before opening another message.", .Quiet, "", .Nothing, 4000)
         return
     }
