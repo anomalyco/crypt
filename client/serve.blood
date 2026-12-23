@@ -229,6 +229,28 @@ priv fn resolve_web_dir(explicit: str, no_web: bool) -> str needs { std.sys.Fs, 
     ""
 }
 
+priv const SVC_PORT_BASE: u16 = 29731
+priv const SVC_HOOKS_PORT_BASE: u16 = 29751
+priv const SVC_PORT_SPAN: u16 = 20
+
+/// Binds `127.0.0.1:port`. When `port == 0`, probes `base..base+20` (below both the Linux
+/// 32768–60999 and IANA/macOS/Windows 49152–65535 ephemeral ranges, and clear of OpenCode's
+/// 28894/49374 ports), skipping `skip` when nonzero, and falls back to ephemeral port 0.
+fn svc_listen_loopback(port: u16, base: u16, skip: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    if port != 0 { return std.sys.Net.listen(0x7f000001, port, 32)? }
+    for offset: u16 in 0..SVC_PORT_SPAN {
+        let cand: u16 = base + offset
+        if skip != 0 && cand == skip { continue }
+        let tried: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.listen(0x7f000001, cand, 32)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if move tried is .Some(fd) { return move fd }
+    }
+    std.sys.Net.listen(0x7f000001, 0, 32)?
+}
+
 priv fn bind_mail(profile_dir: str, grant: str, port: u16, hooks_port: u16, want_hooks_listener: bool,
                   ot_bin: str, ot_profile: str, mut web: depot.WebOptions, nudge: std.sync.Channel<u8>,
                   requests: std.sync.Sink<depot.Ask>, answers: std.sync.Channel<depot.Reply>) -> u8
@@ -237,7 +259,7 @@ priv fn bind_mail(profile_dir: str, grant: str, port: u16, hooks_port: u16, want
     let directory = try { answers.recv()? } catch { std.sync.ChannelClosed {} => return 1 }
     let accounts = field(field(field(json_value(directory.result), "ok"), "Directory"), "accounts")
     if !(accounts is .List { .. }) { return 1 }
-    let listener = std.sys.Net.listen(0x7f000001, port, 32)?
+    let listener = svc_listen_loopback(port, SVC_PORT_BASE, if want_hooks_listener { hooks_port } else { 0 })?
     defer { std.sys.Net.close(move listener) ?? () }
     let bound_port = std.sys.Net.local_port(listener)?
     let url = "http://127.0.0.1:${bound_port}"
@@ -246,7 +268,7 @@ priv fn bind_mail(profile_dir: str, grant: str, port: u16, hooks_port: u16, want
     let hooks_url = ""
     let bound_hooks_port: u16 = 0
     if want_hooks_listener {
-        let h_listener = std.sys.Net.listen(0x7f000001, hooks_port, 32)?
+        let h_listener = svc_listen_loopback(hooks_port, SVC_HOOKS_PORT_BASE, bound_port)?
         let got_port: Result<u16, std.sys.IoError> = try {
             .Ok(std.sys.Net.local_port(h_listener)?)
         } catch { e => .Err(e) }
@@ -354,7 +376,7 @@ pub fn bind_embedded_service(profile_dir: str, port: u16, web_dir: str, no_web: 
     let accounts = field(field(field(json_value(directory.result), "ok"), "Directory"), "accounts")
     if !(accounts is .List { .. }) { return }
     svc_remove_left(profile_dir)
-    let bound: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.listen(0x7f000001, port, 32)?) } catch { e => .Err(e) }
+    let bound: Result<std.os.Fd, std.sys.IoError> = try { .Ok(svc_listen_loopback(port, SVC_PORT_BASE, 0)?) } catch { e => .Err(e) }
     let .Ok(listener) = bound else {
         std.sys.Stdio.eprintln("Crypt: could not bind embedded local service on 127.0.0.1:${port}.")
         return
