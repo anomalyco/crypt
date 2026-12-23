@@ -1019,10 +1019,10 @@ pub fn intents_pending(mut db: sqlite.Db, account: str, limit: u64) -> Vec<Inten
 /// Claims the account's next intents, oldest first, at most `limit`: each becomes 'sending'
 /// with its next try number, durably, before this returns. A message's intents go one at a
 /// time and in order: none is claimed while an earlier one of the same message is unresolved.
-pub fn intents_claim(mut db: sqlite.Db, account: str, limit: u64, now_ms: u64) -> Vec<Intent> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+pub fn intents_claim(mut db: sqlite.Db, account: str, limit: u64, now_ms: u64, max_created_ms: u64) -> Vec<Intent> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     tr_begin(mut db, true)?
     let rows: Vec<Intent> = try {
-        wi_claim(mut db, account, limit, now_ms)?
+        wi_claim(mut db, account, limit, now_ms, max_created_ms)?
     } catch {
         Fault { kind, provider, reason, seconds } => {
             rollback_quiet(mut db)

@@ -582,10 +582,9 @@ fn gmailc_history(call: GmailCall, reply: http.FetchReply) -> GmailHistory fails
         }
         if entry.added {
             changes.push(Change.Present { key: entry.key.clone(), thread: entry.thread.clone() })
-        }
-        if entry.labels is .Some(labels) {
+        } else if entry.labels is .Some(labels) {
             changes.push(gmailc_placements(entry.key, labels))
-        } else if !entry.added {
+        } else {
             changes.push(Change.Touched(entry.key.clone()))
         }
     }
