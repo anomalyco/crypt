@@ -175,7 +175,7 @@ pub fn mcpc_i64(args: std.json.Value, name: str, min_v: i64) -> Option<i64> {
         let b = raw.byte(i)
         if b < '0' || b > '9' { return .None }
     }
-    let n = std.num.parse_i64(raw) ?? (min_v - 1)
+    let n = try { std.num.parse_i64(raw)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
     if n < min_v { return .None }
     .Some(n)
 }
@@ -188,7 +188,7 @@ pub fn mcpc_u64(args: std.json.Value, name: str, least: u64, most: u64) -> Optio
         let b = raw.byte(i)
         if b < '0' || b > '9' { return .None }
     }
-    let n = try { std.num.parse_u64(raw)? } catch { _ => return .None }
+    let n = try { std.num.parse_u64(raw)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
     if n < least || n > most { return .None }
     .Some(n)
 }
@@ -233,19 +233,30 @@ pub fn mcpc_fault(err: std.json.Value) -> str {
 /// Executes one engine command through the mail worker and returns its `"ok"` value.
 pub fn mcpc_ask(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, cmd: str) -> Result<std.json.Value, McpCall> {
     let .Some(raw) = exchange(tx, rx, .Command { json: cmd.clone() }) else { return .Err(.Stopped) }
+    if raw.len() > MCPT_ANSWER_MAX {
+        return .Err(.Refused { sentence: "That is more than this bridge can carry. Ask for less." })
+    }
     let root = json_value(raw)
     let ok = field(root, "ok")
     if ok is .Null { return .Err(.Refused { sentence: mcpc_fault(field(root, "err")) }) }
     .Ok(ok)
 }
 
-/// Locates which account owns a conversation ID.
+/// Locates which account owns a conversation ID, preserving non-not-found faults such as Busy.
 pub fn mcpc_locate(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, conv: str) -> Result<Key, McpCall> {
     let cmd = "{\"Locate\":${std.json.encode(conv)}}"
     let .Some(raw) = exchange(tx, rx, .Command { json: cmd }) else { return .Err(.Stopped) }
-    let ok = field(json_value(raw), "ok")
+    if raw.len() > MCPT_ANSWER_MAX {
+        return .Err(.Refused { sentence: "That is more than this bridge can carry. Ask for less." })
+    }
+    let root = json_value(raw)
+    let ok = field(root, "ok")
     if ok is .Null {
-        return .Err(.Refused { sentence: "No conversation with that id. Use an id from list_conversations or search_mail." })
+        let err = field(root, "err")
+        if err is .Str { value } && (value == "Invalid" || value == "Storage") {
+            return .Err(.Refused { sentence: "No conversation with that id. Use an id from list_conversations or search_mail." })
+        }
+        return .Err(.Refused { sentence: mcpc_fault(err) })
     }
     let loc = field(ok, "Located")
     let acc = wire_string(field(loc, "account"))
@@ -256,17 +267,9 @@ pub fn mcpc_locate(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, con
     .Ok(Key { account: acc, id: if id.len() > 0 { id } else { conv.clone() } })
 }
 
-/// Formats Unix milliseconds (UTC) as ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
+/// Formats Unix milliseconds (UTC) as ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`), with a 4-digit year.
 pub fn mcpc_iso(ms: i64) -> str {
-    let c = txt_civil(ms, 0)
-    let y = c.year
-    let mo = if c.month < 10 { "0${c.month}" } else { "${c.month}" }
-    let d = if c.day < 10 { "0${c.day}" } else { "${c.day}" }
-    let h = if c.hour < 10 { "0${c.hour}" } else { "${c.hour}" }
-    let mi = if c.minute < 10 { "0${c.minute}" } else { "${c.minute}" }
-    let sec = txt_rem_euclid(c.local_s, 60).to_u64()
-    let s = if sec < 10 { "0${sec}" } else { "${sec}" }
-    "${y}-${mo}-${d}T${h}:${mi}:${s}Z"
+    mcpt_iso(ms)
 }
 
 /// Secret key check matching Rust `tiers::secret`.
@@ -397,7 +400,7 @@ pub fn mcp_tool_tier(name: str) -> Option<McpTier> {
     }
 }
 
-priv fn mcpc_filter_read_result(name: str, policy: AgentPolicy, json: str) -> McpCall {
+priv fn mcpc_filter_read_result(name: str, policy: AgentPolicy, unified: bool, json: str) -> McpCall {
     if policy.scope_all { return .Done { json: json.clone() } }
     let root = json_value(json)
     if !(root is .Object { .. }) { return .Done { json: json.clone() } }
@@ -425,16 +428,34 @@ priv fn mcpc_filter_read_result(name: str, policy: AgentPolicy, json: str) -> Mc
         for i in 0..length(boxes) {
             let b = wire_at(boxes, i)
             let bid = wire_string(field(b, "id"))
-            if bid.starts_with("@") || agent_scope_allows(policy, bid) {
+            if !agent_scope_allows_mailbox(policy, bid) { continue }
+            if bid.starts_with("@") && b is .Object { keys, values } {
+                out.obj()
+                let n = std.num.min<u64>(keys.len(), values.len())
+                for j in 0..n {
+                    let k = keys.get(j)
+                    if k == "count" || k == "unread" || k == "total" { continue }
+                    out.key(k)
+                    mcpc_write_scrubbed(mut out, values.get(j))
+                }
+                out.end_obj()
+            } else {
                 mcpc_write_scrubbed(mut out, b)
             }
         }
         out.end_list()
+        out.field_bool("scoped", true)
         out.end_obj()
         return .Done { json: out.finish() }
     }
     if name == "list_conversations" || name == "search_mail" || name == "search_messages" {
         let list_key = if name == "search_messages" { "messages" } else { "conversations" }
+        let kept: u64 = 0
+        if field(root, list_key) is .List { items } {
+            for j in 0..items.len() {
+                if agent_scope_allows(policy, wire_string(field(items.get(j), "account"))) { kept += 1 }
+            }
+        }
         let out = post.Out.new()
         out.obj()
         if root is .Object { keys, values } {
@@ -452,12 +473,23 @@ priv fn mcpc_filter_read_result(name: str, policy: AgentPolicy, json: str) -> Mc
                         }
                     }
                     out.end_list()
+                } else if k == "total" {
+                    out.field_uint("total", kept)
+                } else if k == "more" {
+                    out.field_bool("more", !unified && (v is .Bool { value } && value))
+                } else if k == "next" {
+                    // Never return an unfiltered base64 cursor on unified scoped queries: it can encode an out-of-scope row.
+                    if !unified && !(v is .Null) { out.key(k); mcpc_write_scrubbed(mut out, v) }
+                    else { out.field_null("next") }
+                } else if k == "indexing" {
+                    continue
                 } else {
                     out.key(k)
                     mcpc_write_scrubbed(mut out, v)
                 }
             }
         }
+        out.field_bool("scoped", true)
         out.end_obj()
         return .Done { json: out.finish() }
     }
@@ -474,11 +506,18 @@ pub fn mcp_catalog_call(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>
     if denied.len() > 0 { return .Refused { sentence: denied } }
 
     // Existing 6 read-only tools remain completely inside `mcp_tools.blood`.
-    if name == "list_mailboxes" || name == "split_counts" || name == "list_conversations"
-        || name == "search_mail" || name == "search_messages" || name == "read_conversation" {
+    let is_base = name == "list_mailboxes" || name == "split_counts" || name == "list_conversations"
+        || name == "search_mail" || name == "search_messages" || name == "read_conversation"
+    if cfg.read_only && !is_base {
+        return .Refused { sentence: "This MCP session was started with --read-only and exposes only the six base read tools." }
+    }
+    if is_base {
         if !policy.scope_all {
             let mb = wire_string(field(args, "mailbox"))
-            if mb.len() > 0 && !mb.starts_with("@") && !agent_scope_allows(policy, mb) {
+            if name == "split_counts" && (mb.len() == 0 || mb.starts_with("@") || !agent_scope_allows(policy, mb)) {
+                return .Refused { sentence: "split_counts requires an in-scope mailbox when client scope is restricted." }
+            }
+            if mb.len() > 0 && !agent_scope_allows_mailbox(policy, mb) {
                 return .Refused { sentence: "Mailbox is outside client \"${policy.id}\" scope." }
             }
             let acc = wire_string(field(args, "account"))
@@ -486,9 +525,12 @@ pub fn mcp_catalog_call(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>
                 return .Refused { sentence: "Account is outside client \"${policy.id}\" scope." }
             }
         }
+        let mb_arg = wire_string(field(args, "mailbox"))
+        let acc_arg = wire_string(field(args, "account"))
+        let single = acc_arg.len() > 0 || (mb_arg.len() > 0 && (!mb_arg.starts_with("@") || mb_arg.starts_with("@live-account:")))
         let res = mcp_call(tx, rx, name, args)
         return match move res {
-            .Done { json } => mcpc_filter_read_result(name, policy, json)
+            .Done { json } => mcpc_filter_read_result(name, policy, !single, json)
             other => other
         }
     }

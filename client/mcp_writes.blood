@@ -204,12 +204,10 @@ pub fn mcp_writes_defs(mut out: post.Out) {
 pub fn mcp_writes_call(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     cfg: McpConfig, policy: AgentPolicy, name: str, args: std.json.Value) -> McpCall
     needs { std.sys.Time } {
-    if cfg.read_only {
-        return .Refused { sentence: "This MCP session was started with --read-only." }
-    }
+    let _ = cfg
     match name {
         "update_conversations" => wr_update_conversations(tx, rx, policy, args)
-        "undo" => wr_undo(tx, rx, args)
+        "undo" => wr_undo(tx, rx, policy, args)
         "snooze_conversation" => wr_snooze(tx, rx, policy, args)
         "unsnooze_conversation" => wr_unsnooze(tx, rx, policy, args)
         "set_follow_up" => wr_set_follow_up(tx, rx, policy, args)
@@ -448,7 +446,10 @@ priv fn wr_update_conversations(tx: std.sync.Sink<Work>, rx: std.sync.Channel<Ma
     .Done { json: "{\"action\":${std.json.encode(action)},\"count\":0,\"undo_id\":null}" }
 }
 
-priv fn wr_undo(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, args: std.json.Value) -> McpCall {
+priv fn wr_undo(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, policy: AgentPolicy, args: std.json.Value) -> McpCall {
+    if !policy.scope_all {
+        return .Refused { sentence: "undo is not available when client scope is restricted." }
+    }
     if !mcpc_only(args, ["operation"]) { return .Invalid { sentence: "Unknown argument for undo." } }
     let .Some(op) = mcpc_i64(args, "operation", 1) else { return .Invalid { sentence: "operation must be a positive integer." } }
     let .Some(raw) = exchange(tx, rx, .Command { json: "{\"UndoMail\":${op}}" }) else { return .Stopped }
@@ -601,9 +602,6 @@ priv fn wr_delete_label(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>
 
 priv fn wr_unsubscribe(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     policy: AgentPolicy, args: std.json.Value) -> McpCall {
-    if !policy.allow_send {
-        return .Refused { sentence: "Sending/unsubscribing is not allowed for client \"${policy.id}\". Enable send permission in Crypt > Settings > Agents or run: inboxctl agents allow ${policy.id} send" }
-    }
     if !mcpc_only(args, ["account", "conversation", "message", "how"]) {
         return .Invalid { sentence: "Unknown argument for unsubscribe." }
     }
@@ -625,17 +623,14 @@ priv fn wr_unsubscribe(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
 
 // --- Compose & send helpers ---
 
-priv fn wr_save_draft_cmd(id: str, rev: i64, from_addr: str, to: Vec<str>, cc: Vec<str>, bcc: Vec<str>,
+pub fn wr_save_draft_cmd(id: str, rev: i64, from_addr: str, to: Vec<str>, cc: Vec<str>, bcc: Vec<str>,
     subject: str, body: str, receipt: bool) -> str {
     let from_part = if from_addr.len() > 0 { ",\"from\":${std.json.encode(from_addr)}" } else { "" }
     "{\"SaveDraft\":{\"id\":${std.json.encode(id)},\"revision\":${rev}${from_part},\"fields\":{\"to\":${std.json.encode(to)},\"cc\":${std.json.encode(cc)},\"bcc\":${std.json.encode(bcc)},\"request_read_receipt\":${receipt},\"subject\":${std.json.encode(subject)},\"body\":${std.json.encode(body)}}}}"
 }
 
-priv fn wr_queue_send(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+pub fn wr_queue_send(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     policy: AgentPolicy, draft_id: str, rev: i64) -> McpCall needs { std.sys.Time } {
-    if !policy.allow_send {
-        return .Refused { sentence: "Sending mail is not allowed for client \"${policy.id}\". Enable send permission in Crypt > Settings > Agents or run: inboxctl agents allow ${policy.id} send" }
-    }
     let hold = agent_hold_ms(policy)
     let now = wall_ms()
     // `SendDraft` queues with the store's built-in 10s hold (`due_ms = now + 10_000`, state="held").
@@ -825,9 +820,6 @@ priv fn wr_remove_attachment(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailE
 
 priv fn wr_reply(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Time } {
-    if !policy.allow_send {
-        return .Refused { sentence: "Sending mail is not allowed for client \"${policy.id}\". Enable send permission in Crypt > Settings > Agents or run: inboxctl agents allow ${policy.id} send" }
-    }
     if !mcpc_only(args, ["conversation", "body", "reply_all", "from", "request_read_receipt"]) {
         return .Invalid { sentence: "Unknown argument for reply." }
     }
@@ -874,9 +866,6 @@ priv fn wr_reply(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
 
 priv fn wr_send_email(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Time } {
-    if !policy.allow_send {
-        return .Refused { sentence: "Sending mail is not allowed for client \"${policy.id}\". Enable send permission in Crypt > Settings > Agents or run: inboxctl agents allow ${policy.id} send" }
-    }
     if !mcpc_only(args, ["account", "from", "to", "cc", "bcc", "subject", "body", "request_read_receipt"]) {
         return .Invalid { sentence: "Unknown argument for send_email." }
     }
@@ -916,9 +905,6 @@ priv fn wr_send_email(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
 
 priv fn wr_send_draft(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Time } {
-    if !policy.allow_send {
-        return .Refused { sentence: "Sending mail is not allowed for client \"${policy.id}\". Enable send permission in Crypt > Settings > Agents or run: inboxctl agents allow ${policy.id} send" }
-    }
     if !mcpc_only(args, ["draft", "revision"]) { return .Invalid { sentence: "Unknown argument for send_draft." } }
     let .Some(draft) = mcpc_str(args, "draft", 1024) else { return .Invalid { sentence: "draft must be a string." } }
     let .Some(rev) = mcpc_i64(args, "revision", 1) else { return .Invalid { sentence: "revision must be a positive integer." } }
@@ -932,9 +918,6 @@ priv fn wr_send_draft(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
 
 priv fn wr_send_later(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Time } {
-    if !policy.allow_send {
-        return .Refused { sentence: "Sending mail is not allowed for client \"${policy.id}\". Enable send permission in Crypt > Settings > Agents or run: inboxctl agents allow ${policy.id} send" }
-    }
     if !mcpc_only(args, ["draft", "revision", "at_ms"]) { return .Invalid { sentence: "Unknown argument for send_later." } }
     let .Some(draft) = mcpc_str(args, "draft", 1024) else { return .Invalid { sentence: "draft must be a string." } }
     let .Some(rev) = mcpc_i64(args, "revision", 1) else { return .Invalid { sentence: "revision must be a positive integer." } }
@@ -960,20 +943,8 @@ priv fn wr_send_later(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
 
 priv fn wr_reschedule_send(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Time } {
-    if !policy.allow_send {
-        return .Refused { sentence: "Rescheduling mail is not allowed for client \"${policy.id}\". Enable send permission in Crypt > Settings > Agents or run: inboxctl agents allow ${policy.id} send" }
-    }
     if !mcpc_only(args, ["op", "operation", "at_ms"]) { return .Invalid { sentence: "Unknown argument for reschedule_send." } }
-    let op: i64 = 0
-    if mcpc_has(args, "op") {
-        let .Some(n) = mcpc_i64(args, "op", 1) else { return .Invalid { sentence: "op must be a positive integer." } }
-        op = n
-    } else if mcpc_has(args, "operation") {
-        let .Some(n) = mcpc_i64(args, "operation", 1) else { return .Invalid { sentence: "operation must be a positive integer." } }
-        op = n
-    } else {
-        return .Invalid { sentence: "op is required." }
-    }
+    let op = match wr_parse_op(args) { .Ok(n) => n, .Err(sentence) => return .Invalid { sentence } }
     let .Some(at_ms) = mcpc_i64(args, "at_ms", 1) else { return .Invalid { sentence: "at_ms must be a positive integer." } }
     let earliest = wall_ms().to_i64() + agent_hold_ms(policy).to_i64()
     if at_ms < earliest {
@@ -989,22 +960,25 @@ priv fn wr_reschedule_send(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEve
     .Done { json: "{\"submission\":${mcpc_scrub_json(field(ok, "Submission"))}}" }
 }
 
-priv fn wr_cancel_send(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
+priv fn wr_parse_op(args: std.json.Value) -> Result<i64, str> {
+    let has_op = mcpc_has(args, "op")
+    let has_operation = mcpc_has(args, "operation")
+    if has_op && has_operation { return .Err("Pass only one of op or operation.") }
+    if has_operation {
+        let .Some(n) = mcpc_i64(args, "operation", 1) else { return .Err("operation must be a positive integer.") }
+        return .Ok(n)
+    }
+    if has_op {
+        let .Some(n) = mcpc_i64(args, "op", 1) else { return .Err("op must be a positive integer.") }
+        return .Ok(n)
+    }
+    .Err("operation (or op) is required.")
+}
+
+pub fn wr_cancel_send(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     policy: AgentPolicy, args: std.json.Value) -> McpCall {
-    if !policy.allow_send {
-        return .Refused { sentence: "Cancelling sends is not allowed for client \"${policy.id}\". Enable send permission in Crypt > Settings > Agents or run: inboxctl agents allow ${policy.id} send" }
-    }
     if !mcpc_only(args, ["op", "operation"]) { return .Invalid { sentence: "Unknown argument for cancel_send." } }
-    let op: i64 = 0
-    if mcpc_has(args, "operation") {
-        let .Some(n) = mcpc_i64(args, "operation", 1) else { return .Invalid { sentence: "operation must be a positive integer." } }
-        op = n
-    } else if mcpc_has(args, "op") {
-        let .Some(n) = mcpc_i64(args, "op", 1) else { return .Invalid { sentence: "op must be a positive integer." } }
-        op = n
-    } else {
-        return .Invalid { sentence: "operation (or op) is required." }
-    }
+    let op = match wr_parse_op(args) { .Ok(n) => n, .Err(sentence) => return .Invalid { sentence } }
     let cur_ok = match mcpc_ask(tx, rx, "{\"Outgoing\":${op}}") { .Ok(v) => v, .Err(e) => return e }
     let cur = field(cur_ok, "Submission")
     if !(cur is .Object { .. }) { return .Refused { sentence: "No outgoing operation with that id." } }
