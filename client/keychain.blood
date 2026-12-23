@@ -87,6 +87,13 @@ priv fn kc_load_impl(profile_dir: str, account: str, interactive: bool) -> Secre
     kc_status_state(lst)
 }
 
+/// True when the primary `KC_SERVICE_CRYPT` slot itself is missing (not merely locked/denied).
+pub fn kc_crypt_is_missing(profile_dir: str, account: str) -> bool needs { NativeKeychain } {
+    if kc_policy() is .None { return false }
+    let (st, _) = kc_raw_get(profile_dir, KC_SERVICE_CRYPT, account, false)
+    st == KC_MISSING
+}
+
 /// Reads an account's secret without ever prompting an OS dialog.
 pub fn kc_load_silent(profile_dir: str, account: str) -> SecretState needs { NativeKeychain } {
     kc_load_impl(profile_dir, account, false)

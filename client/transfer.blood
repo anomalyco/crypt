@@ -191,6 +191,39 @@ priv fn exchange_mail(mut db: sqlite.Db, login: SignIn, pull: bool, pick: Option
     result
 }
 
+/// Verifies sign-in credentials with the provider and registers the account + capabilities in
+/// SQLite without running an unbounded initial mailbox backfill. Callers save credentials to the
+/// keychain immediately after this succeeds, and background autosync performs the pull in slices.
+fn verify_sign_in(mut db: sqlite.Db, login: SignIn)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let limits = provider.WireLimits { total_ms: 45_000 }
+    if login.kind == "gmail" {
+        let link = provider.gmail_open(provider.GMAIL_API, limits)?
+        defer provider.GmailLink.close(move link)
+        let profile = link.profile(login.secret)?
+        if !profile.address.eq_ignore_ascii_case(login.address) { fail provider.ProviderError.Authorization }
+        prepare_pull(mut db, login)?
+        if login.send && !login.skip_meta { google_senders(mut db, mut link, login)? }
+    } else {
+        let server = provider.MailServer { host: login.host.clone(), port: login.port }
+        let auth = login_auth(login.username, login.secret, login.oauth)
+        provider.imap_verify(server, auth, limits, provider.ImapLimits {})?
+        prepare_pull(mut db, login)?
+    }
+    post.transfer_options(mut db, login.account, login.send, login.write)?
+    post.sync_outcome(mut db, login.account, "", wall_ms())?
+}
+
+/// Registers an already-authenticated account's mailbox metadata and capabilities without a backfill.
+fn register_verified_sign_in(mut db: sqlite.Db, login: SignIn)
+    needs { sqlite.SqliteSys, std.sys.Clock }
+    fails { sqlite.SqliteError, post.Fault } {
+    prepare_pull(mut db, login)?
+    post.transfer_options(mut db, login.account, login.send, login.write)?
+    post.sync_outcome(mut db, login.account, "", wall_ms())?
+}
+
 /// Only an explicit action in the local online window reaches this path.
 /// The account login and all provider I/O stay on the worker.
 fn send_picked(mut db: sqlite.Db, sessions: Vec<SignIn>, pick: post.DeliveryPick) -> str

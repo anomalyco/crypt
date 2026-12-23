@@ -123,11 +123,12 @@ fn imapd_prepare(mut l: ImapLink, deadline_ns: u64) -> Vec<ImapFolder> needs { M
     folders
 }
 
-fn imapd_start(mut l: ImapLink, sign_in: SignIn, by: u64) needs { MailWire, std.sys.Clock } fails { ProviderError } {
+fn imapd_auth(mut l: ImapLink, sign_in: SignIn, by: u64, require_auth: bool) needs { MailWire, std.sys.Clock } fails { ProviderError } {
     while l.session.state() is .Greeting {
         imapd_turn(mut l, by)
     }
     if l.session.state() is .Closed { fail imapd_cause(l) }
+    if require_auth && !(l.session.state() is .NotAuthenticated) { fail .Protocol }
     if !(l.session.state() is .Authenticated) {
         if l.session.capabilities().len() == 0 {
             l.session.capability()?
@@ -143,6 +144,7 @@ fn imapd_start(mut l: ImapLink, sign_in: SignIn, by: u64) needs { MailWire, std.
         if !has_plain && sign_in is .Password { user, secret } && !l.session.has_capability("LOGINDISABLED") {
             l.session.login(user, secret)?
             imapd_await_ok(mut l, by)?
+            if require_auth && !(l.session.state() is .Authenticated) { fail .Protocol }
         } else {
             let start: SaslStart = sasl_start(sign_in, offered, l.server)?
             let SaslStart { mechanism, response } = move start
@@ -151,9 +153,20 @@ fn imapd_start(mut l: ImapLink, sign_in: SignIn, by: u64) needs { MailWire, std.
             } catch { e => .Err(e) }
             wire_wipe(mut response)
             if asked is .Err(e) { fail e }
-            imapd_await_ok(mut l, by)?
+            if require_auth {
+                while msi_initial_due(l.session) { imapd_turn(mut l, by) }
+                let queued: bool = l.session.busy()
+                imapd_await_ok(mut l, by)?
+                if !queued || !(l.session.state() is .Authenticated) { fail .Protocol }
+            } else {
+                imapd_await_ok(mut l, by)?
+            }
         }
     }
+}
+
+fn imapd_start(mut l: ImapLink, sign_in: SignIn, by: u64) needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    imapd_auth(mut l, sign_in, by, false)?
     let list_by: u64 = if l.wire.stream_ms > l.wire.total_ms {
         wire_deadline(std.sys.Clock.now(), imapd_stream_hard_ms(l.wire))
     } else { by }
@@ -184,6 +197,32 @@ pub fn imap_open(server: MailServer, sign_in: SignIn, wire: WireLimits, limits: 
         },
     }
     l
+}
+
+/// Open a verified implicit-TLS IMAP link, authenticate with `sign_in`, and close immediately
+/// without waiting for a full folder `LIST`. Used for sign-in credential verification.
+pub fn imap_verify(server: MailServer, sign_in: SignIn, wire: WireLimits, limits: ImapLimits) needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let by: u64 = wire_deadline(std.sys.Clock.now(), wire.total_ms)
+    let w: WireLimits = wire
+    w.connect_ms = wire_wait_ms(std.sys.Clock.now(), by, w.connect_ms)
+    if w.connect_ms == 0 { fail wire_error(WireFault.Timeout) }
+    let conn: u64 = try { wire_open(server, w)? } catch { f => fail wire_error(f) }
+    let l: ImapLink = ImapLink {
+        conn,
+        session: ImapSession.new(limits, true),
+        server: server.clone(),
+        wire: w,
+    }
+    try {
+        imapd_auth(mut l, sign_in, by, true)?
+    } catch {
+        e => {
+            let err: ProviderError = imapd_refine(l, e)
+            imapd_drop(move l)
+            fail err
+        },
+    }
+    ImapLink.close(move l)
 }
 
 /// Whether the session is still open for commands.
