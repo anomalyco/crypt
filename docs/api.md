@@ -8,10 +8,10 @@ The service speaks JSON using the serde-style externally tagged wire format impl
 
 ## Where it listens
 
-The service's own listener binds `127.0.0.1` only (the person's other Macs have one of theirs: "Several Macs"): first port 49731, then the next twenty, else one the system picks. One profile has one service; a second exits with 76. The profile's `service.json` (0600) names it:
+The service's own listener binds `127.0.0.1` only (the person's other Macs have one of theirs: "Several Macs"): first port 29731, then the next nineteen (staying below Linux 32768–60999 and macOS/Windows 49152–65535 ephemeral ranges), else one the system picks. One profile has one service; a second exits with 76. The profile's `service.json` (0600) names it:
 
     {"id":"c98f9c5b…","version":"0.1.0 · development","protocol":1,
-     "url":"http://127.0.0.1:49732","pid":60724,"secret":"…"}
+     "url":"http://127.0.0.1:29732","pid":60724,"secret":"…"}
 
 `secret` is the local client's Bearer secret. It is not a session, it cannot be used elsewhere, and it gives no mail access through the tunnel. `service.log` beside it holds the service's output.
 

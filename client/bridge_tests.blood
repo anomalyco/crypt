@@ -93,3 +93,25 @@ test "local_command and bridge_after_step survive a locked database without cras
         assert rev == 42
     }
 }
+
+test "svc_listen_loopback probes registered range, honors skip, and refuses occupied explicit port (#81)" {
+    provide { std.sys.Host } {
+        let fd1 = svc_listen_loopback(0, 29731, 0)?
+        defer { std.sys.Net.close(move fd1) ?? () }
+        let p1 = std.sys.Net.local_port(fd1)?
+        assert p1 >= 29731 && p1 < 29751
+
+        let skip_target: u16 = if p1 + 1 < 29751 { p1 + 1 } else { 29731 }
+        let fd2 = svc_listen_loopback(0, 29731, skip_target)?
+        defer { std.sys.Net.close(move fd2) ?? () }
+        let p2 = std.sys.Net.local_port(fd2)?
+        assert p2 >= 29731 && p2 < 29751 && p2 != p1 && p2 != skip_target
+
+        let clash = try {
+            let f = svc_listen_loopback(p1, 29731, 0)?
+            std.sys.Net.close(move f) ?? ()
+            false
+        } catch { std.sys.IoError { .. } => true }
+        assert clash
+    }
+}
