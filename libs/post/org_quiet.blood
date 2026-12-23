@@ -129,7 +129,7 @@ pub fn org_quiet(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: 
     out.key("muted")
     out.list()
     {
-        let st = db.prepare("SELECT account, thread, at_ms FROM org_muted ORDER BY at_ms DESC, account, thread")?
+        let st = db.prepare("SELECT u.account, u.thread, u.at_ms FROM org_muted u JOIN threads t ON t.account = u.account AND t.id = u.thread AND t.messages > 0 ORDER BY u.at_ms DESC, u.account, u.thread")?
         defer { let _ = try st.close() }
         while st.step()? {
             out.obj()

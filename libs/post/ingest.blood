@@ -338,7 +338,7 @@ pub fn in_category(address: str, from_me: bool) -> (str, str) {
 /// The oldest subject wins even when history comes in backwards. A reply by the account
 /// owner keeps the entire conversation in People, whichever message arrived first.
 priv fn in_thread(mut db: sqlite.Db, mail: in_Mail, address: str, from_me: bool) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    if !thread_exists(mut db, mail.account, mail.thread)? {
+    if !thread_row_exists(mut db, mail.account, mail.thread)? {
         let (category, basis) = in_category(address, from_me)
         exec(mut db, "INSERT INTO threads (account, id, subject, category, basis) VALUES (?1, ?2, ?3, ?4, ?5)",
             [.Text(mail.account.clone()), .Text(mail.thread.clone()), .Text(mail.subject.trim()), .Text(category), .Text(basis)])?

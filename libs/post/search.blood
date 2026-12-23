@@ -962,7 +962,7 @@ priv fn q_anywhere() -> q_SearchScope {
 /// `Command::Locate`: which account has the conversation `id` (the first, in sidebar order).
 pub fn q_locate(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     let id: str = as_text(args)?
-    let owner: Option<str> = find_text(mut db, "SELECT t.account FROM threads t JOIN accounts a ON a.id = t.account WHERE t.id = ?1 ORDER BY a.ordinal LIMIT 1", [.Text(id.clone())])?
+    let owner: Option<str> = find_text(mut db, "SELECT t.account FROM threads t JOIN accounts a ON a.id = t.account WHERE t.id = ?1 AND t.messages > 0 ORDER BY a.ordinal LIMIT 1", [.Text(id.clone())])?
     let .Some(account) = owner else { fail invalid() }
     out.obj()
     out.key("Located")

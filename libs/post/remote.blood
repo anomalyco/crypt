@@ -595,6 +595,8 @@ pub fn forget_message(mut db: sqlite.Db, rid: i64, now_ms: u64) needs { sqlite.S
     exec(mut db, "DELETE FROM search WHERE rowid = ?1", [.Int(rid)])?
     exec(mut db, "DELETE FROM messages WHERE rid = ?1", [.Int(rid)])?
     refresh_thread(mut db, account, thread)?
+    exec(mut db, "UPDATE thread_empty SET emptied_ms = ?3 WHERE account = ?1 AND thread = ?2 AND emptied_ms = 0",
+        [.Text(account), .Text(thread), .UInt(now_ms)])?
 }
 
 // ---- Provider accounts ------------------------------------------------------------------
