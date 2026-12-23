@@ -908,7 +908,7 @@ priv fn mcpt_conversations(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEve
         mcpt_write_row(mut out, summary, keys[i], wire_at(triage, i), members)
     }
     out.end_list()
-    out.field_uint("total", wire_num(view, "rows_total"))
+    out.field_uint("total", wire_num(field(view, "count"), "total"))
     if field(view, "next") is .Str { value } { out.field_text("next", value) }
     out.end_obj()
     out.finish()

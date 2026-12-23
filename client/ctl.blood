@@ -30,7 +30,7 @@ priv const CTL_USAGE: str = "usage: inboxctl [--profile PATH] COMMAND
   agents stop CLIENT send|manage                 Revoke send or manage permission
   agents scope CLIENT [JSON|all|-] [--confirm]   Inspect or set client scope
   agents forget CLIENT --confirm                 Remove client from agents.json
-  demo init [--seed N] [--scale N] [--at TS]     Initialize sample mailbox in profile
+  demo init [--at MS]                            Initialize sample mailbox in profile
   migrate [--from DIR]                           Migrate a Rust/preview profile (JSON report)
   version | help [GROUP [--json]]                Show version or command/tool help"
 
@@ -64,24 +64,34 @@ priv fn ctl_read_stdin(cap: u64) -> Option<str> needs { std.sys.Stdio } {
     .Some(text)
 }
 
-priv fn ctl_read_line_stdin() -> str needs { std.sys.Stdio } {
+/// Reads one newline-terminated line up to `max_bytes` (excluding one trailing `\r\n`).
+/// Any buffered bytes after the first `\n` are discarded. Never truncates silently.
+priv fn ctl_read_line_stdin(max_bytes: u64) -> Result<str, str> needs { std.sys.Stdio } {
     let scratch = std.bytes.Bytes.new()
     let line = std.bytes.Bytes.new()
+    let hit_nl = false
     loop {
         scratch.clear()
-        let n = try { std.sys.Stdio.read_in(mut scratch)? } catch { std.sys.IoError { .. } => break }
+        let n = try { std.sys.Stdio.read_in(mut scratch)? } catch { std.sys.IoError { .. } => return .Err("could not read from stdin") }
         if n == 0 { break }
         let bytes = scratch.view_of()
         for i in 0..bytes.len {
             if bytes[i] == 10 {
+                if line.len() + i > max_bytes + 1 { return .Err("input exceeds ${max_bytes} bytes") }
                 line.push_bytes(bytes[0..i])
-                return (try { std.text.from_utf8_slice(line.view_of())? } catch { _ => "" }).trim().clone()
+                hit_nl = true
+                break
             }
         }
+        if hit_nl { break }
+        if line.len() + bytes.len > max_bytes + 1 { return .Err("input exceeds ${max_bytes} bytes") }
         line.push_bytes(bytes)
-        if line.len() > 256 { break }
     }
-    (try { std.text.from_utf8_slice(line.view_of())? } catch { _ => "" }).trim().clone()
+    let raw = line.view_of()
+    let eff = if raw.len > 0 && raw[raw.len - 1] == 13 { raw[0..raw.len - 1] } else { raw }
+    if eff.len > max_bytes { return .Err("input exceeds ${max_bytes} bytes") }
+    let s = try { std.text.from_utf8_slice(eff)? } catch { std.Malformed { .. } => return .Err("input is not valid UTF-8") }
+    .Ok(s.trim().clone())
 }
 
 priv fn ctl_ensure_dir(dir: str) -> bool needs { std.sys.Fs } {
@@ -136,7 +146,8 @@ priv fn ctl_print_rows(json: str, mode: CtlOut) -> u8 needs { std.sys.Stdio } {
     let root = json_value(json)
     let list = field(root, "conversations")
     if mode == CtlOut.Count {
-        ctl_println("${length(list)}")
+        let count = match field(root, "total") { .Number { value } => std.num.parse_u64(value.text) ?? length(list), _ => length(list) }
+        ctl_println("${count}")
         return 0
     }
     for i in 0..length(list) {
@@ -312,7 +323,12 @@ priv fn ctl_run_session(b: Backend, read_only: bool, move task: CtlTask) -> u8
     let tx = commands.sink()
     let replies = events.sink()
     let mode = if task is .Mcp { .. } { RunMode.Mcp } else { RunMode.Command }
-    let want_online = !read_only && (task is .SyncAll || (match task { .Cmd { json, .. } => json.starts_with("{\"Sync\":"), _ => false }))
+    let want_online = !read_only && (match task {
+        .SyncAll => true
+        .Cmd { json, .. } => json.starts_with("{\"Sync\":")
+        .Tool { name, .. } => name == "sync_account"
+        _ => false
+    })
     let logins: Vec<SignIn> = []
     let code: u8 = scope(max_concurrency = 2) {
         let worker = fork {
@@ -527,7 +543,7 @@ priv fn ctl_service(profile: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.
 priv fn ctl_confirm_agent(client: str, action: str, confirmed_flag: bool) -> bool needs { std.sys.Stdio } {
     if std.sys.Stdio.is_tty(0) {
         std.sys.Stdio.eprintln("Allow ${client} to ${action}? Type ${client} to confirm: ")
-        let typed = ctl_read_line_stdin()
+        let typed = match ctl_read_line_stdin(256) { .Ok(s) => s, .Err(_) => "" }
         if typed != client {
             std.sys.Stdio.eprintln("inboxctl: not confirmed; nothing was changed.")
             return false
@@ -547,10 +563,10 @@ priv const CTL_HOOKS_USAGE: str = "usage: inboxctl [--profile PATH] hooks COMMAN
   worker ID
   tunnel status | remove [--profile-name NAME]"
 
-priv fn ctl_read_secret_arg(val: str) -> Option<str> needs { std.sys.Stdio } {
-    if val != "-" { return .Some(val.trim().clone()) }
-    let line = ctl_read_line_stdin()
-    if line.len() == 0 { .None } else { .Some(line) }
+priv fn ctl_read_secret_arg(val: str, flag: str) -> Result<str, str> needs { std.sys.Stdio } {
+    if val != "-" { return .Ok(val.trim().clone()) }
+    let line = match ctl_read_line_stdin(16_384) { .Ok(s) => s, .Err(why) => return .Err("${flag}: ${why}") }
+    if line.len() == 0 { .Err("empty ${flag}") } else { .Ok(line) }
 }
 
 priv fn ctl_hooks_base_url(profile: str) -> str needs { std.sys.Fs, std.sys.Process } {
@@ -574,7 +590,7 @@ priv fn ctl_hooks(profile: str, args: Vec<str>) -> u8
     let base_url = ctl_hooks_base_url(profile)
 
     if sub == "list" {
-        let cfg = hooks_load(profile)
+        let cfg = match hooks_load_checked(profile) { .Ok(c) => c, .Err(msg) => return ctl_err(msg) }
         if as_json {
             let out = post.Out.new()
             out.obj()
@@ -651,7 +667,7 @@ priv fn ctl_hooks(profile: str, args: Vec<str>) -> u8
         if account == "" { account = provider.clone() }
         if name == "" { name = hooks_default_name(provider) }
         if !ctl_ensure_dir(profile) { return ctl_err("could not access profile directory ${profile}") }
-        let cfg = hooks_load(profile)
+        let cfg = match hooks_load_checked(profile) { .Ok(c) => c, .Err(msg) => return ctl_err(msg) }
         for existing in cfg.hooks {
             if existing.id == id { return ctl_err("hook \"${id}\" already exists") }
         }
@@ -661,7 +677,7 @@ priv fn ctl_hooks(profile: str, args: Vec<str>) -> u8
         let secret = ""
         let generated_token = ""
         if secret_arg != "" {
-            let .Some(s) = ctl_read_secret_arg(secret_arg) else { return ctl_err("empty --secret") }
+            let s = match ctl_read_secret_arg(secret_arg, "--secret") { .Ok(v) => v, .Err(e) => return ctl_err(e) }
             secret = s
         } else if provider == "cloudflare" {
             let .Some(tok) = svc_new_secret() else { return ctl_err("could not generate bearer token") }
@@ -670,7 +686,7 @@ priv fn ctl_hooks(profile: str, args: Vec<str>) -> u8
         }
         let api_key = ""
         if api_key_arg != "" {
-            let .Some(k) = ctl_read_secret_arg(api_key_arg) else { return ctl_err("empty --api-key") }
+            let k = match ctl_read_secret_arg(api_key_arg, "--api-key") { .Ok(v) => v, .Err(e) => return ctl_err(e) }
             api_key = k
         }
         if secret.len() > 0 || api_key.len() > 0 {
@@ -746,14 +762,14 @@ priv fn ctl_hooks(profile: str, args: Vec<str>) -> u8
             return ctl_err("cannot read both --secret and --api-key from stdin in one command; run twice")
         }
         if set_sec {
-            let .Some(s) = ctl_read_secret_arg(sec_raw) else { return ctl_err("empty --secret") }
+            let s = match ctl_read_secret_arg(sec_raw, "--secret") { .Ok(v) => v, .Err(e) => return ctl_err(e) }
             new_sec = s
         }
         if set_key {
-            let .Some(k) = ctl_read_secret_arg(key_raw) else { return ctl_err("empty --api-key") }
+            let k = match ctl_read_secret_arg(key_raw, "--api-key") { .Ok(v) => v, .Err(e) => return ctl_err(e) }
             new_key = k
         }
-        let cfg = hooks_load(profile)
+        let cfg = match hooks_load_checked(profile) { .Ok(c) => c, .Err(msg) => return ctl_err(msg) }
         let idx: u64 = cfg.hooks.len()
         for k in 0..cfg.hooks.len() {
             if cfg.hooks[k].id == id { idx = k; break }
@@ -778,7 +794,7 @@ priv fn ctl_hooks(profile: str, args: Vec<str>) -> u8
         if !ctl_has_flag(rest, "--confirm") {
             return ctl_err("add --confirm to remove hook \"${id}\". Existing mail is kept.")
         }
-        let cfg = hooks_load(profile)
+        let cfg = match hooks_load_checked(profile) { .Ok(c) => c, .Err(msg) => return ctl_err(msg) }
         let kept: Vec<HookConfig> = []
         let removed = false
         for h in cfg.hooks {
@@ -795,7 +811,7 @@ priv fn ctl_hooks(profile: str, args: Vec<str>) -> u8
     if sub == "worker" {
         if rest.len() == 0 { return ctl_err("usage: inboxctl hooks worker ID") }
         let id = rest[0]
-        let cfg = hooks_load(profile)
+        let cfg = match hooks_load_checked(profile) { .Ok(c) => c, .Err(msg) => return ctl_err(msg) }
         for h in cfg.hooks {
             if h.id == id {
                 ctl_println(hooks_worker_snippet(hooks_url_for(base_url, h)))
@@ -811,7 +827,7 @@ priv fn ctl_hooks(profile: str, args: Vec<str>) -> u8
         for i in 1..rest.len() {
             if rest[i] == "--profile-name" && i + 1 < rest.len() { tprof = rest[i + 1].clone() }
         }
-        let cfg = hooks_load(profile)
+        let cfg = match hooks_load_checked(profile) { .Ok(c) => c, .Err(msg) => return ctl_err(msg) }
         if tprof == "" { tprof = cfg.tunnel_profile.clone() }
         if tsub == "status" {
             if cfg.tunnel_route != "" { ctl_println("saved route: ${cfg.tunnel_route}") }
@@ -1033,7 +1049,7 @@ priv fn ctl_contacts(profile: str, args: Vec<str>) -> u8
             for ex in cfg.carddav { if ex.id == id { return ctl_err("CardDAV account \"${id}\" already exists") } }
             let pw = ""
             if pw_arg.len() > 0 {
-                let .Some(p) = ctl_read_secret_arg(pw_arg) else { return ctl_err("empty --password") }
+                let p = match ctl_read_secret_arg(pw_arg, "--password") { .Ok(v) => v, .Err(e) => return ctl_err(e) }
                 pw = p
                 if !carddav_secret_save(profile, id, pw) { return ctl_err("could not save password in keychain") }
             }
@@ -1168,26 +1184,30 @@ priv fn ctl_agents(profile: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.s
 }
 
 priv fn ctl_demo_init(profile: str, args: Vec<str>) -> u8 needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Time, std.sys.Stdio } {
-    let seed = "0"
-    let scale = "1"
+    let at_ms: Option<u64> = .None
     let i: u64 = 0
     while i < args.len() {
-        if args[i] == "--seed" && i + 1 < args.len() { seed = args[i + 1].clone(); i += 2 }
-        else if args[i] == "--scale" && i + 1 < args.len() { scale = args[i + 1].clone(); i += 2 }
-        else if args[i] == "--at" && i + 1 < args.len() { i += 2 }
-        else { return ctl_err("unknown demo init option \"${args[i]}\"") }
+        if args[i] == "--at" && i + 1 < args.len() {
+            let parsed = try { std.num.parse_u64(args[i + 1])? } catch { std.Malformed { .. } => return ctl_err("invalid --at timestamp (expected epoch ms)"), std.Overflow { .. } => return ctl_err("invalid --at timestamp (expected epoch ms)") }
+            at_ms = .Some(parsed); i += 2
+        } else if args[i] == "--at" {
+            return ctl_err("missing value for --at")
+        } else if args[i] == "--seed" || args[i] == "--scale" {
+            return ctl_err("${args[i]} is not supported by demo init")
+        } else { return ctl_err("unknown demo init option \"${args[i]}\"") }
     }
     if !ctl_ensure_dir(profile) { return ctl_err("could not create profile directory ${profile}") }
     let db_path = "${profile}/mail.sqlite3"
+    let stamp = at_ms ?? wall_ms()
     let ok = try {
         let db = sqlite.Db.open(db_path, .ReadWrite { create: true })?
         defer { sqlite.Db.close(move db) ?? () }
         post.init(mut db)?
-        post.demo(mut db, wall_ms())?
+        post.demo(mut db, stamp)?
         true
     } catch { sqlite.SqliteError { .. } => false }
     if !ok { return ctl_err("could not initialize demo store at ${db_path}") }
-    ctl_println("initialized seed=${seed} scale=${scale}")
+    ctl_println("initialized at=${stamp}")
     0
 }
 
@@ -1310,7 +1330,7 @@ pub fn ctl_main() -> u8
     if verb == "migrate" { return ctl_migrate(profile, rest) }
     if verb == "demo" {
         if rest.len() >= 1 && rest[0] == "init" { return ctl_demo_init(profile, ctl_slice(rest, 1)) }
-        return ctl_err("usage: inboxctl [--profile PATH] demo init [--seed N] [--scale N]")
+        return ctl_err("usage: inboxctl [--profile PATH] demo init [--at MS]")
     }
     if verb == "serve" {
         let demo = false
@@ -1371,7 +1391,7 @@ pub fn ctl_main() -> u8
         let demo = false
         let i: u64 = 0
         while i < rest.len() {
-            if rest[i] == "--client" && i + 1 < rest.len() {
+            if rest[i] == "--client" && i + 1 < rest.len() && !rest[i + 1].starts_with("--") {
                 if !agent_valid_id(rest[i + 1]) { return ctl_err("invalid --client id") }
                 client_id = rest[i + 1].clone()
                 i += 2
@@ -1407,17 +1427,20 @@ pub fn ctl_main() -> u8
         let has_json = false
         let i: u64 = 1
         while i < rest.len() {
-            if rest[i] == "--client" && i + 1 < rest.len() {
+            if rest[i] == "--client" && i + 1 < rest.len() && !rest[i + 1].starts_with("--") {
                 if !agent_valid_id(rest[i + 1]) { return ctl_err("invalid --client id") }
                 client_id = rest[i + 1].clone(); i += 2
             } else if rest[i] == "--read-only" {
                 read_only = true; i += 1
+            } else if rest[i].starts_with("--") {
+                return ctl_err("unknown or incomplete tool option \"${rest[i]}\"")
             } else if !has_json {
                 json_arg = rest[i].clone(); has_json = true; i += 1
             } else {
                 return ctl_err("unexpected argument \"${rest[i]}\"")
             }
         }
+        let .Some(tier) = mcp_tool_tier(name) else { return ctl_err("unknown tool \"${name}\"") }
         let raw_json = if !has_json { "{}" }
             else if json_arg == "-" {
                 let .Some(s) = ctl_read_stdin(16 * 1024 * 1024) else { return ctl_err("could not read JSON arguments from stdin") }
@@ -1425,8 +1448,7 @@ pub fn ctl_main() -> u8
             } else { json_arg }
         let parsed = std.json.decode_value_bytes(raw_json, 48) ?? std.json.Value.Null
         if !(parsed is .Object { .. }) { return ctl_err("tool arguments must be a JSON object") }
-        let tier = mcp_tool_tier(name)
-        let ro = read_only || (tier is .Some(.Read))
+        let ro = read_only || (tier is .Read)
         let cfg = McpConfig {
             profile_dir: profile.clone(),
             client_id,
@@ -1451,8 +1473,9 @@ pub fn ctl_main() -> u8
         while i < rest.len() {
             if rest[i] == "--scope" && i + 1 < rest.len() { scope = rest[i + 1].clone(); i += 2 }
             else if rest[i] == "--preset" && i + 1 < rest.len() { preset = rest[i + 1].clone(); i += 2 }
-            else if rest[i] == "--limit" && i + 1 < rest.len() { limit = std.num.parse_u64(rest[i + 1]) ?? 30; i += 2 }
-            else { i += 1 }
+            else if rest[i] == "--limit" && i + 1 < rest.len() {
+                limit = try { std.num.parse_u64(rest[i + 1])? } catch { std.Malformed { .. } => return ctl_err("invalid --limit"), std.Overflow { .. } => return ctl_err("invalid --limit") }; i += 2
+            } else { return ctl_err("unknown or incomplete view option \"${rest[i]}\"") }
         }
         let sc = if scope == "inboxes" { "@inboxes" } else if scope == "starred" { "@starred" } else { scope }
         let j = "{\"View\":{\"preset\":${std.json.encode(preset)},\"route\":{\"scope\":${wire_scope(sc)}},\"unread_only\":false,\"passive\":true,\"epoch\":1,\"after\":null,\"limit\":${limit}}}"
@@ -1514,8 +1537,9 @@ pub fn ctl_main() -> u8
         let max_chars: u64 = 8000
         let i: u64 = 1
         while i < rest.len() {
-            if rest[i] == "--max-chars" && i + 1 < rest.len() { max_chars = std.num.parse_u64(rest[i + 1]) ?? 8000; i += 2 }
-            else { i += 1 }
+            if rest[i] == "--max-chars" && i + 1 < rest.len() {
+                max_chars = try { std.num.parse_u64(rest[i + 1])? } catch { std.Malformed { .. } => return ctl_err("invalid --max-chars"), std.Overflow { .. } => return ctl_err("invalid --max-chars") }; i += 2
+            } else { return ctl_err("unknown or incomplete ${verb} option \"${rest[i]}\"") }
         }
         let out = post.Out.new()
         out.obj()

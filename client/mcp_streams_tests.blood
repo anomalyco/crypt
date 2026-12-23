@@ -1,5 +1,10 @@
 namespace crypt
 
+priv fn test_streams_poll(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, policy: AgentPolicy, mut streams: Vec<McpStream>, now_ms: u64) -> Vec<str> {
+    let lost = false
+    mcp_streams_poll(tx, rx, policy, mut streams, now_ms, mut lost)
+}
+
 const STREAM_TEST_MS: u64 = 1_800_000_000_000
 
 /// Answers feed commands from a fresh in-memory store; a line starting with `sql ` executes SQL directly.
@@ -92,15 +97,15 @@ test "event stream coalesces bursts and carries ids only" {
             let granted = stream_test_open(tx, events, mut streams, "\"s\"", stream_test_params("mail.message.received", "{}", ""))
             assert granted.len() == 1
             assert granted[0] == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/active\",\"params\":{\"truncated\":false,\"heartbeatMs\":25000,\"cursor\":\"1\",\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":\"s\"}}}"
-            assert mcp_streams_poll(tx, events, all, mut streams, now).len() == 0
+            assert test_streams_poll(tx, events, all, mut streams, now).len() == 0
 
             stream_test_note(tx, events, "a", "message.new", "2", 0, "a private detail")
-            assert mcp_streams_poll(tx, events, all, mut streams, now + 500).len() == 0
+            assert test_streams_poll(tx, events, all, mut streams, now + 500).len() == 0
             stream_test_note(tx, events, "b", "message.new", "3", 0, "")
             stream_test_note(tx, events, "b", "send.failed", "4", 0, "")
-            assert mcp_streams_poll(tx, events, all, mut streams, now + 3_499).len() == 0
+            assert test_streams_poll(tx, events, all, mut streams, now + 3_499).len() == 0
 
-            let burst = mcp_streams_poll(tx, events, all, mut streams, now + 3_500)
+            let burst = test_streams_poll(tx, events, all, mut streams, now + 3_500)
             assert burst.len() == 1
             let params = field(json_value(burst[0]), "params")
             assert wire_string(field(params, "name")) == "mail.message.received"
@@ -112,7 +117,7 @@ test "event stream coalesces bursts and carries ids only" {
             assert first.starts_with("{\"account\":\"a\",\"at\":\"2027-01-15T08:00:00Z\",\"conversation_id\":\"a:t:2\",\"message_id\":\"a:m:2\",\"crypt_url\":\"")
             assert mcpc_only(wire_at(items, 0), ["account", "at", "conversation_id", "message_id", "crypt_url"])
             assert !burst[0].contains("private")
-            assert mcp_streams_poll(tx, events, all, mut streams, now + 10_000).len() == 0
+            assert test_streams_poll(tx, events, all, mut streams, now + 10_000).len() == 0
 
             tx.close()
             let _ = mailbox.join()
@@ -131,14 +136,14 @@ test "event stream heartbeats, handles clock rollback, and stops on cancel" {
             let streams: Vec<McpStream> = []
             let _ = stream_test_open(tx, events, mut streams, "\"s\"", stream_test_params("mail.message.received", "{}", ""))
 
-            assert mcp_streams_poll(tx, events, all, mut streams, now + 24_999).len() == 0
-            let beats = mcp_streams_poll(tx, events, all, mut streams, now + 25_000)
+            assert test_streams_poll(tx, events, all, mut streams, now + 24_999).len() == 0
+            let beats = test_streams_poll(tx, events, all, mut streams, now + 25_000)
             assert beats.len() == 1 && beats[0].contains("notifications/events/heartbeat") && beats[0].contains("\"cursor\":\"0\"")
             assert mcp_streams_beat(mut streams, now).len() == 1
 
             mcp_stream_cancel(mut streams, "\"s\"")
             assert streams.len() == 0
-            assert mcp_streams_poll(tx, events, all, mut streams, now + 90_000).len() == 0
+            assert test_streams_poll(tx, events, all, mut streams, now + 90_000).len() == 0
 
             tx.close()
             let _ = mailbox.join()
@@ -183,9 +188,9 @@ test "event stream replays from cursor and reports maxAgeMs or unknown-cursor ga
             let _ = stream_test_open(tx, events, mut eager, "5",
                 stream_test_params("mail.message.received", "{\"account\":\"b\",\"coalesce_ms\":0}", ",\"cursor\":null,\"maxAgeMs\":0"))
             stream_test_note(tx, events, "b", "message.sent", "sent", 0, "")
-            assert mcp_streams_poll(tx, events, all, mut eager, now).len() == 0
+            assert test_streams_poll(tx, events, all, mut eager, now).len() == 0
             stream_test_note(tx, events, "b", "message.new", "eager", 5_000, "")
-            assert mcp_streams_poll(tx, events, all, mut eager, now).len() == 1
+            assert test_streams_poll(tx, events, all, mut eager, now).len() == 1
 
             tx.close()
             let _ = mailbox.join()
@@ -236,8 +241,8 @@ test "event stream formats each event type and enforces account scope" {
             let watched: Vec<McpStream> = []
             let _ = stream_test_open(tx, events, mut watched, "w", stream_test_params("mail.message.received", "{\"account\":\"b\",\"coalesce_ms\":0}", ""))
             stream_test_note(tx, events, "b", "message.new", "hidden", 0, "")
-            assert mcp_streams_poll(tx, events, AgentPolicy { scope: .Only { ids: ["a"] } }, mut watched, now).len() == 0
-            assert mcp_streams_poll(tx, events, all, mut watched, now).len() == 0
+            assert test_streams_poll(tx, events, AgentPolicy { scope: .Only { ids: ["a"] } }, mut watched, now).len() == 0
+            assert test_streams_poll(tx, events, all, mut watched, now).len() == 0
 
             tx.close()
             let _ = mailbox.join()
@@ -266,12 +271,12 @@ test "event stream pages by 20, caps each turn at 1000 rows, and resets on mailb
             let long: Vec<McpStream> = []
             let first_part = stream_test_open(tx, events, mut long, "1", stream_test_params("mail.message.received", "{}", ",\"cursor\":\"45\""))
             assert first_part.len() == 51 && first_part[50].contains("\"cursor\":\"1045\"")
-            let second_part = mcp_streams_poll(tx, events, all, mut long, now)
+            let second_part = test_streams_poll(tx, events, all, mut long, now)
             assert second_part.len() == 25 && second_part[24].contains("\"cursor\":\"1545\"")
-            assert mcp_streams_poll(tx, events, all, mut long, now).len() == 0
+            assert test_streams_poll(tx, events, all, mut long, now).len() == 0
 
             stream_test_sql(tx, events, "DELETE FROM watch_events; UPDATE sqlite_sequence SET seq = 0 WHERE name = 'watch_events'")
-            let restarted = mcp_streams_poll(tx, events, all, mut long, now)
+            let restarted = test_streams_poll(tx, events, all, mut long, now)
             assert restarted.len() == 1 && restarted[0].contains("\"truncated\":true") && restarted[0].contains("\"cursor\":\"0\"")
 
             tx.close()
