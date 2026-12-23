@@ -24,7 +24,7 @@ pub const ORG_RUNS_KEPT: i64 = 500
 pub const ORG_DAY_MS: i64 = 86400000
 pub const ORG_MINUTE_MS: i64 = 60000
 /// The organizer's own tables as this build makes them (`meta.k = 'org'`).
-priv const ORG_VERSION: i64 = 2
+priv const ORG_VERSION: i64 = 3
 
 /// Every organizer table. All are additions: nothing of the mail store's own is redefined.
 /// A row about a conversation goes with the conversation (and so with its account).
@@ -98,6 +98,7 @@ CREATE TABLE IF NOT EXISTS org_muted (
     account TEXT NOT NULL,
     thread TEXT NOT NULL,
     at_ms INTEGER NOT NULL,
+    op INTEGER,
     PRIMARY KEY (account, thread),
     FOREIGN KEY (account, thread) REFERENCES threads (account, id) ON DELETE CASCADE
 ) WITHOUT ROWID;
@@ -106,7 +107,8 @@ CREATE TABLE IF NOT EXISTS org_blocked (
     name TEXT NOT NULL,
     at_ms INTEGER NOT NULL,
     from_account TEXT,
-    from_thread TEXT
+    from_thread TEXT,
+    op INTEGER
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS org_rules (
     id TEXT PRIMARY KEY NOT NULL,
@@ -151,6 +153,12 @@ pub fn org_init(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.Sql
     db.exec("BEGIN IMMEDIATE")?
     try {
         db.exec(ORG_DDL)?
+        if !has_row(mut db, "SELECT 1 FROM pragma_table_info('org_muted') WHERE name = 'op'", [])? {
+            db.exec("ALTER TABLE org_muted ADD COLUMN op INTEGER")?
+        }
+        if !has_row(mut db, "SELECT 1 FROM pragma_table_info('org_blocked') WHERE name = 'op'", [])? {
+            db.exec("ALTER TABLE org_blocked ADD COLUMN op INTEGER")?
+        }
         // A derived date only: keep each message, placement and snooze.
         db.exec("CREATE INDEX IF NOT EXISTS org_thread_dates ON threads(date, account, id);
             UPDATE slots SET date = (SELECT t.date FROM threads t WHERE t.account = slots.account AND t.id = slots.thread)
