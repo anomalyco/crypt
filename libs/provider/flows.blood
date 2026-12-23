@@ -616,26 +616,23 @@ fn imapf_read_take(mut f: ImapRead, done: ImapDone) -> bool fails { ProviderErro
         // The message is there but no bytes came: past its end that is the end, at its start
         // the answer cannot be used.
         if offset == 0 { fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]")) }
-        if f.raw.size is .Some(size) && f.raw.bytes.len() != size {
-            fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]"))
-        }
         return true
     }
-    if f.raw.size is .Some(size) && size > f.max_bytes { fail .Limit }
-    let known_end: bool = match f.raw.size {
-        .Some(size) => f.raw.bytes.len() == size,
-        .None => false,
+    // RFC822.SIZE is untrusted (servers such as Outlook.com can over- or under-report it).
+    // Actual octets are strictly bounded at `f.max_bytes` above; rely on IMAP literal framing and EOF.
+    if !data_seen {
+        if offset == 0 { fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]")) }
+        return true
     }
-    if !data_seen && !known_end { fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]")) }
+    if offset == 0 && got == 0 && !(f.raw.size is .Some(0)) {
+        fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]"))
+    }
     // No origin: the server sent the message whole. Exactly one chunk's worth cannot be told
     // from an unlabelled part.
     if ranged {
         if got == f.chunk { return false }
     } else if got == f.chunk {
         fail .Protocol
-    }
-    if f.raw.size is .Some(size) && f.raw.bytes.len() != size {
-        fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]"))
     }
     true
 }

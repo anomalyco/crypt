@@ -49,3 +49,97 @@ test "imap_reconcile requires positive evidence for removals and imap_flag_plan 
     let bad_mut = try { let _ = imap_flag_plan([1], known, .Archive)?; false } catch { ProviderError.Unsupported => true, _ => ? }
     assert bad_mut
 }
+
+test "imapw_status_tail keeps valid PERMANENTFLAGS when a keyword contains brackets (#71)" {
+    let line = b"* OK [PERMANENTFLAGS (\\Answered \\Flagged OIB-Seen-[Gmail]/All Mail \\*)] Flags permitted."
+    let tail = imapw_status_tail(line, 4)
+    match tail.code {
+        .PermanentFlags(flags) => {
+            assert flags.contains("\\Answered") && flags.contains("\\Flagged") && flags.contains("\\*")
+            assert !flags.contains("OIB-Seen-[Gmail]/All")
+        }
+        _ => assert false
+    }
+    // Non-PERMANENTFLAGS with unbalanced '(' still stops at the first ']' per RFC 3501.
+    let unavail = imapw_status_tail(b"A1 NO [UNAVAILABLE (maint] retry later", 5)
+    assert unavail.code is .Other { .. } && unavail.text == "retry later"
+}
+
+test "imapf_read_take ignores mismatched RFC822.SIZE, caps actual bytes, and rejects empty initial body (#93)" {
+    // Over-reported RFC822.SIZE > max_bytes succeeds when actual bytes fit within max_bytes.
+    let r = ImapRead.new(ImapPlace { mailbox: "INBOX", key: "INBOX", validity: 1 }, 7, 20)
+    let done = ImapDone {
+        kind: .FetchRaw,
+        status: .Ok,
+        fetched: [ImapFetch {
+            uid: .Some(7),
+            size: .Some(999),
+            bodies: [ImapBody { section: "", origin: .Some(0), data: .Some(b"From: a@b\r\n\r\nhi".to_vec()) }],
+        }],
+    }
+    assert imapf_read_take(mut r, done)?
+    assert r.raw.bytes.len() == 15
+
+    // Actual bytes exceeding max_bytes fail .Limit even when RFC822.SIZE is tiny.
+    let r_big = ImapRead.new(ImapPlace { mailbox: "INBOX", key: "INBOX", validity: 1 }, 8, 4)
+    let done_big = ImapDone {
+        kind: .FetchRaw,
+        status: .Ok,
+        fetched: [ImapFetch {
+            uid: .Some(8),
+            size: .Some(2),
+            bodies: [ImapBody { section: "", origin: .Some(0), data: .Some(b"12345".to_vec()) }],
+        }],
+    }
+    let hit_limit = try { let _ = imapf_read_take(mut r_big, done_big)?; false } catch { ProviderError.Limit => true, _ => ? }
+    assert hit_limit
+
+    // Empty initial body with non-zero RFC822.SIZE fails instead of returning empty message.
+    let r_empty = ImapRead.new(ImapPlace { mailbox: "INBOX", key: "INBOX", validity: 1 }, 9, 100)
+    let done_empty = ImapDone {
+        kind: .FetchRaw,
+        status: .Ok,
+        fetched: [ImapFetch {
+            uid: .Some(9),
+            size: .Some(42),
+            bodies: [ImapBody { section: "", origin: .Some(0), data: .Some([]) }],
+        }],
+    }
+    let bad_empty = try { let _ = imapf_read_take(mut r_empty, done_empty)?; false } catch { ProviderError.Provider { .. } => true, _ => ? }
+    assert bad_empty
+}
+
+test "ImapSession.login requires TLS, rejects LOGINDISABLED, and quotes credentials (#73)" {
+    let plain = ImapSession.new(ImapLimits {}, false)
+    plain.receive(b"* OK [CAPABILITY IMAP4rev1] ready\r\n")?
+    let no_tls = try { plain.login("u", "p")?; false } catch { ProviderError.Tls => true, _ => ? }
+    assert no_tls
+
+    let dis = ImapSession.new(ImapLimits {}, true)
+    dis.receive(b"* OK [CAPABILITY IMAP4rev1 LOGINDISABLED] ready\r\n")?
+    let blocked = try { dis.login("u", "p")?; false } catch { ProviderError.Unsupported => true, _ => ? }
+    assert blocked
+
+    // Empty capabilities fail closed until CAPABILITY is received.
+    let nocap = ImapSession.new(ImapLimits {}, true)
+    nocap.receive(b"* OK ready\r\n")?
+    let no_caps_err = try { nocap.login("u", "p")?; false } catch { ProviderError.Unsupported => true, _ => ? }
+    assert no_caps_err
+
+    let ok = ImapSession.new(ImapLimits {}, true)
+    ok.receive(b"* OK [CAPABILITY IMAP4rev1] ready\r\n")?
+    ok.login("alice@example.invalid", "p\"a\\s")?
+    let wire = ok.take_output()
+    let ws = std.text.from_utf8_slice(wire.view_of())?
+    assert ws == "A1 LOGIN \"alice@example.invalid\" \"p\\\"a\\\\s\"\r\n"
+    // Unexpected '+' continuation during quoted LOGIN fails .Protocol.
+    let bad_cont = try { ok.receive(b"+ continue\r\n")?; false } catch { ProviderError.Protocol => true, _ => ? }
+    assert bad_cont
+
+    let ok2 = ImapSession.new(ImapLimits {}, true)
+    ok2.receive(b"* OK [CAPABILITY IMAP4rev1] ready\r\n")?
+    ok2.login("alice@example.invalid", "secret")?
+    let _ = ok2.take_output()
+    ok2.receive(b"A1 OK logged in\r\n")?
+    assert ok2.state() == .Authenticated
+}
