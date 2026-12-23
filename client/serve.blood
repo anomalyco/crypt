@@ -64,8 +64,12 @@ fn service_result(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSyn
     // marker so a reconnecting client knows to read the current state.
     // A pending diagnostic completes its receipt after the last step.
     if reply.result != "" && reply.result.len() <= 1_048_576 {
-        post.exec(mut db, "UPDATE service_requests SET answer = ?2 WHERE intent = ?1",
-            [.Text(key), .Text(reply.result.clone())])?
+        try {
+            post.exec(mut db, "UPDATE service_requests SET answer = ?2 WHERE intent = ?1",
+                [.Text(key), .Text(reply.result.clone())])?
+        } catch {
+            err => if !bridge_is_busy(err.kind) { fail err }
+        }
     }
     reply
 }

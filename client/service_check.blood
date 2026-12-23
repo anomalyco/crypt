@@ -158,13 +158,21 @@ fn check_resume(mut db: sqlite.Db, sessions: Vec<SignIn>, mut run: ServiceCheck,
         }
     }
     if reply.result != "" {
-        if quota { probe.disconnect() } else { post.finish_diagnostic(mut db, ask.resume)? }
+        defer { run = ServiceCheck {} }
+        if quota { probe.disconnect() } else {
+            try { post.finish_diagnostic(mut db, ask.resume)? } catch {
+                err => if !bridge_is_busy(err.kind) { fail err }
+            }
+        }
         if run.intent != "" {
-            post.exec(mut db, "UPDATE service_requests SET answer=?2 WHERE intent=?1 AND answer IS NULL",
-                [.Text(run.intent.clone()), .Text(reply.result.clone())])?
+            try {
+                post.exec(mut db, "UPDATE service_requests SET answer=?2 WHERE intent=?1 AND answer IS NULL",
+                    [.Text(run.intent.clone()), .Text(reply.result.clone())])?
+            } catch {
+                err => if !bridge_is_busy(err.kind) { fail err }
+            }
         }
         reply.changed = !quota
-        run = ServiceCheck {}
     }
     reply
 }
