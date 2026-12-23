@@ -223,7 +223,7 @@ test "event stream formats each event type and enforces account scope" {
             assert std.json.encode(stream_test_items(trouble[1])) ==
                 "[{\"account\":\"a\",\"at\":\"2027-01-15T08:00:00Z\",\"state\":\"failing\"},{\"account\":\"a\",\"at\":\"2027-01-15T08:00:00Z\",\"state\":\"recovered\"}]"
 
-            let scoped = AgentPolicy { scope_all: false, scope_ids: ["b"] }
+            let scoped = AgentPolicy { scope: .Only { ids: ["b"] } }
             let own: Vec<McpStream> = []
             match mcp_stream_open(tx, events, scoped, mut own, "1",
                 stream_test_params("mail.message.sent", "{}", ",\"cursor\":\"0\""), now) {
@@ -236,7 +236,7 @@ test "event stream formats each event type and enforces account scope" {
             let watched: Vec<McpStream> = []
             let _ = stream_test_open(tx, events, mut watched, "w", stream_test_params("mail.message.received", "{\"account\":\"b\",\"coalesce_ms\":0}", ""))
             stream_test_note(tx, events, "b", "message.new", "hidden", 0, "")
-            assert mcp_streams_poll(tx, events, AgentPolicy { scope_all: false, scope_ids: ["a"] }, mut watched, now).len() == 0
+            assert mcp_streams_poll(tx, events, AgentPolicy { scope: .Only { ids: ["a"] } }, mut watched, now).len() == 0
             assert mcp_streams_poll(tx, events, all, mut watched, now).len() == 0
 
             tx.close()

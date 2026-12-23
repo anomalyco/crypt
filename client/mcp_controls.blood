@@ -181,9 +181,28 @@ priv fn ctrl_read_prefs_file(pfile: str) -> Result<Option<std.json.Value>, str> 
     .Ok(.Some(parsed))
 }
 
-// `update_channel` is intentionally excluded so agents cannot switch release channels.
-priv fn ctrl_pref_valid(key: str, val: std.json.Value) -> bool {
-    match key {
+/// Validated preference update parsed at the `set_preference` boundary.
+/// `update_channel` is intentionally excluded so agents cannot switch release channels.
+priv enum PrefPatch {
+    AutoImages { on: bool }
+    AutoArchiveSignin { on: bool }
+    File { key: str, value: std.json.Value }
+}
+
+priv fn ctrl_parse_pref_patch(args: std.json.Value) -> Result<PrefPatch, str> {
+    if !mcpc_only(args, ["key", "value"]) { return .Err("Unknown argument for set_preference.") }
+    let .Some(key) = mcpc_str(args, "key", 128) else { return .Err("key must be a string.") }
+    if key.len() == 0 || !mcpc_has(args, "value") { return .Err("key and value are required.") }
+    let val = field(args, "value")
+    if key == "auto_images" {
+        let .Bool { value: on } = val else { return .Err("auto_images must be true or false.") }
+        return .Ok(.AutoImages { on })
+    }
+    if key == "auto_archive_signin_codes" {
+        let .Bool { value: on } = val else { return .Err("auto_archive_signin_codes must be true or false.") }
+        return .Ok(.AutoArchiveSignin { on })
+    }
+    let ok = match key {
         "dark" | "split" | "group_feed" | "code_done_on_copy" | "alerts" | "menu_bar"
         | "keep_running" | "auto_sync" | "contact_pictures" | "gravatar" | "sidebar"
         | "sidebar_all" => val is .Bool { .. }
@@ -194,6 +213,8 @@ priv fn ctrl_pref_valid(key: str, val: std.json.Value) -> bool {
         "keys" | "session" => val is .Object { .. }
         _ => false
     }
+    if !ok { return .Err("Unknown preference key or invalid value type for \"${key}\".") }
+    .Ok(.File { key, value: val })
 }
 
 priv fn ctrl_prefs_file(cfg: McpConfig) -> str {
@@ -210,7 +231,7 @@ priv fn ctrl_current_view(cfg: McpConfig, policy: AgentPolicy, args: std.json.Va
     let .Some(snap) = view_state_load(cfg.profile_dir) else {
         return .Done { json: view_state_json(ViewSnapshot {}) }
     }
-    if !policy.scope_all {
+    if !policy.scope.is_all() {
         if ((snap.account.len() > 0 || snap.conversation.len() > 0) && !agent_scope_allows(policy, snap.account))
             || (snap.mailbox.len() > 0 && !agent_scope_allows_mailbox(policy, snap.mailbox)) {
             return .Done { json: view_state_json(ViewSnapshot {}) }
@@ -482,7 +503,7 @@ priv fn ctrl_list_screened(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEve
     if !(val is .Object { .. }) {
         return .Done { json: "{\"screened\":${mcpc_scrub_json(val)}}" }
     }
-    if policy.scope_all { return .Done { json: mcpc_scrub_json(val) } }
+    if policy.scope.is_all() { return .Done { json: mcpc_scrub_json(val) } }
     let out = post.Out.new()
     out.obj()
     if val is .Object { keys, values } {
@@ -519,7 +540,7 @@ priv fn ctrl_list_rules(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>
     let ok = match mcpc_ask(tx, rx, "\"Rules\"") { .Ok(v) => v, .Err(e) => return e }
     let ap = field(ok, "Autopilot")
     if !(ap is .Object { .. }) { return .Done { json: mcpc_scrub_json(ok) } }
-    if policy.scope_all { return .Done { json: mcpc_scrub_json(ap) } }
+    if policy.scope.is_all() { return .Done { json: mcpc_scrub_json(ap) } }
     let out = post.Out.new()
     out.obj()
     if ap is .Object { keys, values } {
@@ -661,8 +682,8 @@ priv fn ctrl_ask_mail(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
             if agent_scope_allows(policy, accs[i]) { kept.push(accs[i].clone()) }
         }
         accounts_json = std.json.encode(kept)
-    } else if !policy.scope_all {
-        accounts_json = std.json.encode(policy.scope_ids)
+    } else if policy.scope is .Only { ids } {
+        accounts_json = std.json.encode(ids)
     }
     let cmd = "{\"Know\":{\"Ask\":{\"question\":${std.json.encode(question)},\"accounts\":${accounts_json}}}}"
     let ok = match mcpc_ask(tx, rx, cmd) { .Ok(v) => v, .Err(e) => return e }
@@ -779,24 +800,20 @@ priv fn ctrl_allow_account_writes(tx: std.sync.Sink<Work>, rx: std.sync.Channel<
 
 priv fn ctrl_set_preference(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     cfg: McpConfig, args: std.json.Value) -> McpCall needs { std.sys.Fs } {
-    if !mcpc_only(args, ["key", "value"]) { return .Invalid { sentence: "Unknown argument for set_preference." } }
-    let .Some(key) = mcpc_str(args, "key", 128) else { return .Invalid { sentence: "key must be a string." } }
-    if key.len() == 0 || !mcpc_has(args, "value") { return .Invalid { sentence: "key and value are required." } }
-    let val = field(args, "value")
-
-    if key == "auto_images" {
-        let .Bool { value: on } = val else { return .Invalid { sentence: "auto_images must be true or false." } }
-        let _ = match mcpc_ask(tx, rx, "{\"SetAutoImages\":${on}}") { .Ok(v) => v, .Err(e) => return e }
-        return .Done { json: "{\"ok\":true,\"key\":\"auto_images\",\"value\":${on}}" }
+    let patch = match ctrl_parse_pref_patch(args) {
+        .Ok(p) => p
+        .Err(sentence) => return .Invalid { sentence }
     }
-    if key == "auto_archive_signin_codes" {
-        let .Bool { value: on } = val else { return .Invalid { sentence: "auto_archive_signin_codes must be true or false." } }
-        let _ = match mcpc_ask(tx, rx, "{\"SetAutoArchiveSignin\":${on}}") { .Ok(v) => v, .Err(e) => return e }
-        return .Done { json: "{\"ok\":true,\"key\":\"auto_archive_signin_codes\",\"value\":${on}}" }
-    }
-
-    if !ctrl_pref_valid(key, val) {
-        return .Invalid { sentence: "Unknown preference key or invalid value type for \"${key}\"." }
+    let (key, val) = match patch {
+        .AutoImages { on } => {
+            let _ = match mcpc_ask(tx, rx, "{\"SetAutoImages\":${on}}") { .Ok(v) => v, .Err(e) => return e }
+            return .Done { json: "{\"ok\":true,\"key\":\"auto_images\",\"value\":${on}}" }
+        }
+        .AutoArchiveSignin { on } => {
+            let _ = match mcpc_ask(tx, rx, "{\"SetAutoArchiveSignin\":${on}}") { .Ok(v) => v, .Err(e) => return e }
+            return .Done { json: "{\"ok\":true,\"key\":\"auto_archive_signin_codes\",\"value\":${on}}" }
+        }
+        .File { key, value } => (key, value)
     }
     let pfile = ctrl_prefs_file(cfg)
     if pfile.len() == 0 {

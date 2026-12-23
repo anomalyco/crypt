@@ -447,7 +447,7 @@ priv fn wr_update_conversations(tx: std.sync.Sink<Work>, rx: std.sync.Channel<Ma
 }
 
 priv fn wr_undo(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, policy: AgentPolicy, args: std.json.Value) -> McpCall {
-    if !policy.scope_all {
+    if !policy.scope.is_all() {
         return .Refused { sentence: "undo is not available when client scope is restricted." }
     }
     if !mcpc_only(args, ["operation"]) { return .Invalid { sentence: "Unknown argument for undo." } }
