@@ -1,0 +1,312 @@
+/// MCP Events (SEP-3415) over stdio: the `events/list` catalog and the `events/stream` requests a client holds open.
+/// Each event is a doorbell. It carries ids and times from the `WatchEvents` feed, never a sender, a subject or text.
+namespace crypt
+
+pub const MCP_EVENTS_EXTENSION: str = "io.modelcontextprotocol/events"
+const MCP_SUBSCRIPTION_ID: str = "io.modelcontextprotocol/subscriptionId"
+
+/// A stream is never quiet for longer than this. A client gives up on it after three such silences.
+const MCP_HEARTBEAT_MS: u64 = 25_000
+const MCP_COALESCE_MS: u64 = 3_000
+const MCP_COALESCE_MAX_MS: u64 = 15_000
+const MCP_EVENT_ITEMS: u64 = 20
+/// How much of the feed one stream reads before other requests, and a Crypt that waits for the mailbox, get their turn.
+const MCP_SCAN_PAGES: u64 = 10
+const MCP_STREAMS_MAX: u64 = 64
+
+/// One open `events/stream` request.
+@derive(Clone)
+pub struct McpStream {
+    /// The request's id, as JSON.
+    id: str
+    name: str
+    /// The feed's kind for `name`.
+    kind: str
+    account: str = ""
+    conversation: str = ""
+    coalesce_ms: u64 = MCP_COALESCE_MS
+    /// Older events are left out of the replay: the client's `maxAgeMs`.
+    not_before: i64 = 0
+    cursor: i64 = 0
+    /// When the burst being gathered is sent. Later events don't move it.
+    due: Option<u64> = .None
+    /// When the client last heard from this stream.
+    beat: u64 = 0
+}
+
+/// The feed's kind for an event's name, "" for an unknown one.
+priv fn mcp_event_kind(name: str) -> str {
+    match name {
+        "mail.message.received" => "message.new"
+        "mail.message.sent" => "message.sent"
+        "mail.send.failed" => "send.failed"
+        "mail.sync.trouble" => "account.trouble"
+        _ => ""
+    }
+}
+
+priv fn mcp_event_type(mut out: post.Out, name: str, description: str) {
+    let mail = name != "mail.sync.trouble"
+    let send = name == "mail.message.sent" || name == "mail.send.failed"
+    out.obj()
+    out.field_text("name", name)
+    out.field_text("description", description)
+    out.field_raw("delivery", "[\"push\"]")
+    out.key("inputSchema")
+    out.obj()
+    out.field_text("type", "object")
+    out.key("properties")
+    out.obj()
+    mcpc_pstr(mut out, "account", "", "Only this account id.")
+    if mail { mcpc_pstr(mut out, "conversation_id", "", "Only this conversation.") }
+    mcpc_pint(mut out, "coalesce_ms", true, 0, true, MCP_COALESCE_MAX_MS.to_i64(), "Wait this long to batch a burst into one event. Default ${MCP_COALESCE_MS}.")
+    out.end_obj()
+    out.field_bool("additionalProperties", false)
+    out.end_obj()
+    out.key("payloadSchema")
+    out.obj()
+    out.field_text("type", "object")
+    out.key("properties")
+    out.obj()
+    out.field_raw("v", "{\"type\":\"integer\"}")
+    out.key("items")
+    out.obj()
+    out.field_text("type", "array")
+    out.field_uint("maxItems", MCP_EVENT_ITEMS)
+    out.key("items")
+    out.obj()
+    out.field_text("type", "object")
+    out.key("properties")
+    out.obj()
+    let required: Vec<str> = ["account", "at"]
+    mcpc_pstr(mut out, "account", "", "")
+    mcpc_pstr(mut out, "at", "", "")
+    if mail {
+        mcpc_pstr_null(mut out, "conversation_id", "")
+        mcpc_pstr_null(mut out, "message_id", "")
+        mcpc_pstr_null(mut out, "crypt_url", "")
+        required.push("conversation_id")
+        required.push("message_id")
+        required.push("crypt_url")
+    } else {
+        mcpc_penum(mut out, "state", ["failing", "recovered"], "")
+        required.push("state")
+    }
+    if send {
+        out.field_raw("operation", "{\"type\":[\"integer\",\"null\"]}")
+        required.push("operation")
+    }
+    out.end_obj()
+    out.field_raw("required", std.json.encode(required))
+    out.field_bool("additionalProperties", false)
+    out.end_obj()
+    out.end_obj()
+    out.end_obj()
+    out.field_raw("required", "[\"v\",\"items\"]")
+    out.field_bool("additionalProperties", false)
+    out.end_obj()
+    out.end_obj()
+}
+
+/// JSON result of `events/list`.
+pub fn mcp_event_types() -> str {
+    let out = post.Out.new()
+    out.obj()
+    out.key("events")
+    out.list()
+    mcp_event_type(mut out, "mail.message.received", "New mail from other people. From an IMAP account, only what arrives in the inbox. Each event lists up to ${MCP_EVENT_ITEMS} messages by id; read them with read_conversation.")
+    mcp_event_type(mut out, "mail.message.sent", "The account's server accepted a message sent from Crypt. operation is the send's id.")
+    mcp_event_type(mut out, "mail.send.failed", "The account's server refused a message sent from Crypt. operation is the send's id; events_list says why.")
+    mcp_event_type(mut out, "mail.sync.trouble", "An account stopped syncing (failing) or syncs again (recovered).")
+    out.end_list()
+    out.end_obj()
+    out.finish()
+}
+
+/// One `notifications/events/<kind>` on the stream `s`. `body` is what its params hold beside the stream's id and cursor.
+priv fn mcp_stream_line(s: McpStream, kind: str, body: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/${kind}\",\"params\":{${body}\"cursor\":\"${s.cursor}\",\"_meta\":{\"${MCP_SUBSCRIPTION_ID}\":${s.id}}}}"
+}
+
+priv fn mcp_stream_active(s: McpStream, truncated: bool) -> str {
+    mcp_stream_line(s, "active", "\"truncated\":${truncated},\"heartbeatMs\":${MCP_HEARTBEAT_MS},")
+}
+
+/// Some events of the feed as one of `s`, whose cursor is already past them.
+priv fn mcp_stream_event(s: McpStream, events: Vec<std.json.Value>) -> str {
+    let out = post.Out.new()
+    let last: i64 = 0
+    let at: i64 = 0
+    out.obj()
+    out.field_uint("v", 1)
+    out.key("items")
+    out.list()
+    for ev in events {
+        last = wire_signed(ev, "seq")
+        at = wire_signed(ev, "at_ms")
+        out.obj()
+        out.field_text("account", wire_string(field(ev, "account")))
+        out.field_text("at", mcpc_iso(at))
+        if s.kind == "account.trouble" {
+            out.field_text("state", if wire_string(field(ev, "detail")) == post.ACTIVITY_RECOVERED { "recovered" } else { "failing" })
+        } else {
+            for name in ["conversation_id", "message_id", "crypt_url"] {
+                if field(ev, name) is .Str { value } { out.field_text(name, value) } else { out.field_null(name) }
+            }
+            if s.kind != "message.new" {
+                if field(ev, "operation") is .Number { .. } { out.field_int("operation", wire_signed(ev, "operation")) }
+                else { out.field_null("operation") }
+            }
+        }
+        out.end_obj()
+    }
+    out.end_list()
+    out.end_obj()
+    // A new feed numbers from 1 again; the time keeps its events apart from those the client has seen.
+    mcp_stream_line(s, "event", "\"eventId\":\"${last}-${at}\",\"name\":\"${s.name}\",\"timestamp\":\"${mcpc_iso(at)}\",\"data\":${out.finish()},")
+}
+
+/// Reads what the feed has past the stream's cursor into events, and sets when to go on where that is not all of it.
+/// `old` is set when something from before `not_before` was left out.
+priv fn mcp_stream_scan(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, policy: AgentPolicy, mut s: McpStream, now_ms: u64, mut old: bool) -> Vec<str> {
+    let lines: Vec<str> = []
+    s.due = .Some(now_ms)
+    for _ in 0..MCP_SCAN_PAGES {
+        let .Ok(data) = mcp_events_page(tx, rx, policy, s.cursor, post.ACTIVITY_PAGE_MAX, s.account, [s.kind.clone()]) else { break }
+        let page = json_value(data)
+        let events = field(page, "events")
+        let items: Vec<std.json.Value> = []
+        for i in 0..length(events) {
+            let ev = wire_at(events, i)
+            if s.conversation != "" && wire_string(field(ev, "conversation_id")) != s.conversation { continue }
+            if wire_signed(ev, "at_ms") < s.not_before {
+                old = true
+                continue
+            }
+            if items.len() == MCP_EVENT_ITEMS {
+                lines.push(mcp_stream_event(s, items))
+                items.clear()
+            }
+            s.cursor = wire_signed(ev, "seq")
+            items.push(ev)
+        }
+        s.cursor = wire_signed(page, "cursor")
+        if items.len() > 0 { lines.push(mcp_stream_event(s, items)) }
+        if !wire_flag(page, "has_more") {
+            s.due = .None
+            s.not_before = 0
+            break
+        }
+    }
+    lines
+}
+
+/// Opens the stream that request `id` asked for. Returns the notifications that grant it and replay what the client
+/// missed, or the error that refuses it.
+pub fn mcp_stream_open(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, policy: AgentPolicy,
+    mut sub: McpEventsSub, id: str, params: std.json.Value, now_ms: u64) -> Result<Vec<str>, (i64, str)> {
+    let name = wire_string(field(params, "name"))
+    let kind = mcp_event_kind(name)
+    if kind == "" { return .Err((-32023, "Unknown event. Call events/list.")) }
+    let given = field(params, "arguments")
+    let args = if given is .Null { json_value("{}") } else { given }
+    let allowed: Vec<str> = ["account", "coalesce_ms"]
+    if kind != "account.trouble" { allowed.push("conversation_id") }
+    if !mcpc_only(args, allowed) { return .Err((-32602, "Unknown argument for ${name}.")) }
+    let .Some(account) = mcpc_str(args, "account", 256) else { return .Err((-32602, "account must be a string.")) }
+    let .Some(conversation) = mcpc_str(args, "conversation_id", 2048) else { return .Err((-32602, "conversation_id must be a string.")) }
+    let s = McpStream { id: id.clone(), name, kind, account, conversation, beat: now_ms }
+    if mcpc_has(args, "coalesce_ms") {
+        let .Some(n) = mcpc_u64(args, "coalesce_ms", 0, MCP_COALESCE_MAX_MS) else {
+            return .Err((-32602, "coalesce_ms must be an integer from 0 to ${MCP_COALESCE_MAX_MS}."))
+        }
+        s.coalesce_ms = n
+    }
+    let resume = field(params, "cursor")
+    if !(resume is .Null | .Str { .. }) { return .Err((-32602, "cursor must be a string.")) }
+    if !(field(params, "maxAgeMs") is .Null) {
+        let .Some(age) = mcpc_u64(params, "maxAgeMs", 0, std.u64.MAX) else { return .Err((-32602, "maxAgeMs must be a non-negative integer.")) }
+        if age < now_ms { s.not_before = (now_ms - age).to_i64() }
+    }
+    if !agent_scope_allows(policy, s.account) { return .Err((-32024, "Account is outside client \"${policy.id}\" scope.")) }
+    let .Some(head) = mcp_events_head(tx, rx) else { return .Err((-32603, "Crypt couldn't read mail events.")) }
+    mcp_stream_cancel(mut sub, id)
+    if sub.streams.len() >= MCP_STREAMS_MAX { return .Err((-32603, "Too many event streams are open.")) }
+
+    // Without a cursor the stream starts now. One this feed never gave out can't be replayed from.
+    let lost = false
+    s.cursor = head
+    if !(resume is .Null) {
+        let from = std.num.parse_i64(wire_string(resume)) ?? -1
+        if from >= 0 && from <= head { s.cursor = from } else { lost = true }
+    }
+    let start = s.clone()
+    let missed: Vec<str> = if s.cursor < head { mcp_stream_scan(tx, rx, policy, mut s, now_ms, mut lost) } else { [] }
+    if s.cursor >= head { s.not_before = 0 }
+    let lines: Vec<str> = [mcp_stream_active(if missed.len() > 0 { start } else { s }, lost)]
+    for line in missed { lines.push(line.clone()) }
+    sub.streams.push(s)
+    .Ok(lines)
+}
+
+/// Forgets the stream that request `id` opened, if it is open.
+pub fn mcp_stream_cancel(mut sub: McpEventsSub, id: str) {
+    for i in 0..sub.streams.len() {
+        if sub.streams[i].id == id {
+            let _ = try sub.streams.remove(i)
+            return
+        }
+    }
+}
+
+/// The heartbeats that are due. A clock that was set back counts as due.
+pub fn mcp_streams_beat(mut sub: McpEventsSub, now_ms: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    for i in 0..sub.streams.len() {
+        let beat = sub.streams[i].beat
+        if now_ms >= beat && now_ms - beat < MCP_HEARTBEAT_MS { continue }
+        sub.streams[i].beat = now_ms
+        lines.push(mcp_stream_line(sub.streams[i], "heartbeat", ""))
+    }
+    lines
+}
+
+/// Reads the feed once for every open stream. Returns the events whose burst has been gathered, then the heartbeats due.
+pub fn mcp_streams_poll(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, policy: AgentPolicy,
+    mut sub: McpEventsSub, now_ms: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    if sub.streams.len() == 0 { return lines }
+    if mcp_events_head(tx, rx) is .Some(head) {
+        for i in 0..sub.streams.len() {
+            let s = sub.streams[i].clone()
+            if head == s.cursor { continue }
+            if head < s.cursor {
+                // Another mailbox took this one's place, so its feed starts over.
+                s.cursor = head
+                s.due = .None
+                s.not_before = 0
+                s.beat = now_ms
+                lines.push(mcp_stream_active(s, true))
+            } else if !agent_scope_allows(policy, s.account) {
+                s.cursor = head
+                s.due = .None
+                s.not_before = 0
+            } else {
+                let due = s.due ?? (now_ms + s.coalesce_ms)
+                if now_ms < due && due - now_ms <= s.coalesce_ms {
+                    s.due = .Some(due)
+                } else {
+                    let old = false
+                    let start = s.clone()
+                    let found = mcp_stream_scan(tx, rx, policy, mut s, now_ms, mut old)
+                    if old { lines.push(mcp_stream_active(if found.len() > 0 { start } else { s }, true)) }
+                    if old || found.len() > 0 { s.beat = now_ms }
+                    for line in found { lines.push(line.clone()) }
+                }
+            }
+            sub.streams[i] = move s
+        }
+    }
+    for line in mcp_streams_beat(mut sub, now_ms) { lines.push(line.clone()) }
+    lines
+}

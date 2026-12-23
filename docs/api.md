@@ -729,6 +729,19 @@ Conversation rows include `message_count` and four booleans: `last_sender_is_me`
 
 For an outgoing attachment, supply `{"path":"/absolute/path","name":"optional.pdf"}` or `{"bytes":"<base64>","name":"file.pdf","mime":"application/pdf"}`. `attach_file` takes the path form; `attach_bytes` and the one-call send tools take either. Inline base64 is limited to 2 MiB per file. Paths use the engine’s normal file and provider limits. Use ordinary files in the user’s home or temporary directories, outside hidden configuration, application data and the Crypt profile. `save_attachments.directory` chooses an absolute destination directory (created if needed); without it each export gets a new private temporary directory. Existing files are never overwritten.
 
+#### Events: being told as it happens
+
+A client of the 2026-07-28 revision can follow mail without polling (MCP Events, SEP-3415): `events/list` names the events and `events/stream` holds one open.
+
+| Event | When | Each item |
+| --- | --- | --- |
+| `mail.message.received` | mail from someone else came in (from an IMAP account, in its inbox) | `account`, `at`, `conversation_id`, `message_id`, `crypt_url` |
+| `mail.message.sent` | the account's server accepted a send | the same, and `operation` |
+| `mail.send.failed` | the account's server refused a send | the same, and `operation` |
+| `mail.sync.trouble` | an account stopped syncing, or syncs again | `account`, `at`, `state` (`failing`, `recovered`) |
+
+An event is `{"v":1,"items":[…]}` with up to 20 items. It never carries a sender, a subject, any text or a server's words: read those with a tool, which holds the client to its scope. Filter by `account` and, but for `mail.sync.trouble`, `conversation_id`. A burst is gathered for `coalesce_ms` (3000 when left out, at most 15000). Pass the last `cursor` back to replay what came since; `truncated` says that some of it was left out, because of `maxAgeMs` or because this mailbox never gave out that cursor. A stream stays open while Crypt quits, restarts or updates, and then catches up. Earlier revisions subscribe to `inbox://events` and read `events_list`.
+
 From a shell, `inboxctl --profile P tool NAME '{"…":…}'` runs any of these as the client "inboxctl", held to its tier like any other.
 
 Several Macs: each Mac's agents, and what each may do, are that Mac's own. What an agent changes goes through this Mac's engine, which hands it on as the app's changes are; a send goes from this Mac.

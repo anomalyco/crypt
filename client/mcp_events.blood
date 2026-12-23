@@ -1,15 +1,17 @@
 /// MCP resource subscriptions (`inbox://events`) and event/arrival tools (`events_list`, `new_mail`),
-/// matching Rust `crates/inbox-server/src/agents/mcp/subscriptions.rs` and `tools/watchers.rs`.
+/// matching Rust `crates/inbox-server/src/agents/mcp/subscriptions.rs` and `tools/watchers.rs`. The events a client
+/// is sent as they happen are in `mcp_streams.blood`.
 namespace crypt
 
 pub const MCP_EVENTS_URI: str = "inbox://events"
 const MCP_EVENTS_PAGE: u64 = 100
 
-/// Tracks whether the current MCP stdio session is subscribed to `inbox://events`.
+/// What the current MCP stdio session follows: `inbox://events` while `active`, and its open event streams.
 @derive(Clone)
 pub struct McpEventsSub {
     active: bool = false
     cursor: i64 = 0
+    streams: Vec<McpStream> = []
 }
 
 /// JSON result of `resources/list`.
@@ -26,6 +28,8 @@ pub fn mcp_resources_list() -> str {
     out.field_text("mimeType", "application/json")
     out.end_obj()
     out.end_list()
+    out.field_uint("ttlMs", 300_000)
+    out.field_text("cacheScope", "private")
     out.end_obj()
     out.finish()
 }
@@ -119,6 +123,8 @@ pub fn mcp_resources_read(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEven
     out.field_text("text", data)
     out.end_obj()
     out.end_list()
+    out.field_uint("ttlMs", 0)
+    out.field_text("cacheScope", "private")
     out.end_obj()
     .Ok(out.finish())
 }
