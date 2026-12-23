@@ -187,6 +187,16 @@ priv enum IdleStop {
     Park
 }
 
+priv fn idle_stop_for(err: provider.ProviderError) -> IdleStop {
+    match err {
+        .Authorization => .Park
+        .Limit => .Throttled
+        .Provider(f) => if f.kind is .RateLimited | .Limit { .Throttled } else { .Retry }
+        .Tls => .Retry
+        _ => .Retry
+    }
+}
+
 priv fn idle_run_once(spec: IdleSpec, cmd_rx: std.sync.Channel<IdleCmd>, mut pending: Option<IdleCmd>,
                       ev_tx: std.sync.Sink<IdleEvent>, mail_tx: std.sync.Sink<MailEvent>,
                       nudge_tx: std.sync.Sink<u8>, host: u64, mut steady: bool) -> IdleStop
@@ -197,10 +207,7 @@ priv fn idle_run_once(spec: IdleSpec, cmd_rx: std.sync.Channel<IdleCmd>, mut pen
     let link = try {
         provider.imap_open(server, auth, wire, provider.ImapLimits {})?
     } catch {
-        provider.ProviderError.Authorization => return .Park
-        provider.ProviderError.Refused | provider.ProviderError.Limit => return .Throttled
-        provider.ProviderError.Tls => return .Park
-        _ => return .Retry
+        err => return idle_stop_for(err)
     }
     defer provider.ImapLink.close(move link)
 
@@ -208,30 +215,22 @@ priv fn idle_run_once(spec: IdleSpec, cmd_rx: std.sync.Channel<IdleCmd>, mut pen
     if !link.advertises("IDLE") { return .Park }
 
     let mailbox = idle_pick_folder(link, spec.folder)
-    let selected = try {
-        let _ = link.select_readonly(mailbox)?
-        true
+    let _ = try {
+        link.select_readonly(mailbox)?
     } catch {
-        provider.ProviderError.Authorization => return .Park
-        provider.ProviderError.Refused | provider.ProviderError.Limit => return .Throttled
-        _ => false
+        err => return idle_stop_for(err)
     }
-    if !selected { return .Retry }
 
     let connected_ns = std.sys.Clock.now()
     let announced = false
     let outcome: IdleStop = loop {
         if idle_poll_cmd(cmd_rx, mut pending) { break .Interrupted }
-        let entered = try {
+        try {
             link.idle_begin()?
-            true
         } catch {
             provider.ProviderError.Unsupported => break .Park
-            provider.ProviderError.Authorization => break .Park
-            provider.ProviderError.Refused | provider.ProviderError.Limit => break .Throttled
-            _ => false
+            err => break idle_stop_for(err)
         }
-        if !entered { break .Retry }
         if !announced {
             announced = true
             let _ = ev_tx.try_send(.Active { account: spec.account.clone(), active: true })
@@ -252,11 +251,13 @@ priv fn idle_run_once(spec: IdleSpec, cmd_rx: std.sync.Channel<IdleCmd>, mut pen
             let event = try {
                 link.idle_poll(IDLE_SLICE_MS)?
             } catch {
-                provider.ProviderError.Authorization => break .Park
-                provider.ProviderError.Refused | provider.ProviderError.Limit => break .Throttled
-                _ => {
-                    if announced { let _ = ev_tx.try_send(.Active { account: spec.account.clone(), active: false }) }
-                    return .Retry
+                err => {
+                    let stop = idle_stop_for(err)
+                    if stop == IdleStop.Retry {
+                        if announced { let _ = ev_tx.try_send(.Active { account: spec.account.clone(), active: false }) }
+                        return .Retry
+                    }
+                    break stop
                 }
             }
             match event {

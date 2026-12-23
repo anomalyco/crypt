@@ -459,6 +459,7 @@ pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool,
         nudge_ch.close()
         requests.close()
         answers.close()
+        provider.NativeMail.cancel_all()
         let _ = store.join()
         let _ = idler.join()
         let _ = sig_task.join()

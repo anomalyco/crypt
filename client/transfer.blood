@@ -4,6 +4,8 @@ namespace crypt
 /// service does. No RPC command can supply a login or choose a mail server.
 pub struct Transfer {
     change_limit: u64 = 0
+    /// When non-zero, background flush skips queued intents created after this timestamp (Undo grace).
+    intent_cutoff_ms: u64 = 0
     pick: Option<post.DeliveryPick> = .None
     pages: u64 = 0
     complete: bool = false

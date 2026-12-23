@@ -160,9 +160,28 @@ fn expire_sign_ins(mut db: sqlite.Db, profile_dir: str, mut logins: Vec<SignIn>,
     let offline = post.path_state(mut db)?.path == "Offline"
     let i: u64 = 0
     while i < logins.len() {
+        let transient_refresh = false
         if logins[i].window_ticket != 0 && logins[i].oauth && !offline && profile_dir != "" &&
             (logins[i].secret == "" || (logins[i].expires_ms != 0 && logins[i].expires_ms <= now + KC_REFRESH_WINDOW_MS)) {
-            let _ = kc_ensure_fresh(mut db, profile_dir, mut logins[i], false)
+            if logins[i].next_refresh_ms > now {
+                transient_refresh = true
+            } else {
+                match kc_refresh_state(mut db, profile_dir, mut logins[i], false) {
+                    .Ready => { logins[i].next_refresh_ms = 0 }
+                    .Transient => { logins[i].next_refresh_ms = now + 30_000; transient_refresh = true }
+                    .Revoked => { logins[i].next_refresh_ms = 0 }
+                }
+            }
+        }
+        if transient_refresh {
+            let expired_now = (logins[i].expires_ms != 0 && now >= logins[i].expires_ms)
+                || (logins[i].expires_ns != 0 && ticks >= logins[i].expires_ns)
+            if expired_now {
+                logins[i].secret = ""
+                if logins[i].smtp_oauth { logins[i].smtp_secret = "" }
+            }
+            i += 1
+            continue
         }
         if logins[i].window_ticket == 0 || logins[i].expires_ms == 0 ||
             (now < logins[i].expires_ms && (logins[i].expires_ns == 0 || ticks < logins[i].expires_ns)) ||
@@ -253,6 +272,7 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
     loop {
         if !(active is .None) && rx.len() == 0 && !rx.is_closed() {
             let step_now = wall_ms()
+            let _ = idle_drain(idle_ev, mut sched, step_now)
             let other_due = autosync_other_due(logins, sched, active_pull_account(active), step_now)
             let step = active_pull_step(mut db, mut active, mut sched, step_now, rx, other_due)?
             if step.committed {
@@ -275,7 +295,17 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
         }
         let _ = idle_drain(idle_ev, mut sched, wall_ms())
         advance_mail(mut db, mut age, due)?
+        let before_logins = logins.len()
+        let before_live: u64 = 0
+        for l in logins { if l.secret != "" { before_live += 1 } }
         if !expire_sign_ins(mut db, profile_dir, mut logins, tx, host)? { return }
+        let after_live: u64 = 0
+        for l in logins { if l.secret != "" { after_live += 1 } }
+        if (logins.len() != before_logins || after_live < before_live) && (!(active is .None) || !parked.empty()) {
+            active_pull_flush_and_drop(mut db, mut active)
+            active_pull_unpark(mut parked)
+            svc_rev = post.revision(mut db)?
+        }
         let online_now = post.path_state(mut db)?.path != "Offline"
         let result = match move work {
             .Reconnect => continue

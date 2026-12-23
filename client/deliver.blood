@@ -106,7 +106,7 @@ fn deliver_smtp(mut db: sqlite.Db, login: SignIn, mut result: Transfer)
         let mail = parcel_mail(p)
         let .Some(bytes) = letter.encode(mail) else {
             let _ = record_delivery(mut db, p, undeliverable(), [], mut result)?
-            break
+            continue
         }
         // The last thing before it leaves: its draft may have been sent elsewhere.
         let look = before_send_imap(mut db, login, p, mut result)?
@@ -128,7 +128,7 @@ fn deliver_google(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn
         let mail = parcel_mail(p)
         let .Some(bytes) = letter.encode_with_bcc(mail) else {
             let _ = record_delivery(mut db, p, undeliverable(), [], mut result)?
-            break
+            continue
         }
         let look = before_send_google(mut db, mut link, login, p, mut result)?
         if look == LastLook.Refused { continue }

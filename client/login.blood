@@ -8,6 +8,7 @@ pub struct SignIn {
     window_ticket: u64 = 0
     expires_ns: u64 = 0
     expires_ms: u64 = 0
+    next_refresh_ms: u64 = 0
     kind: str
     account: str
     address: str
