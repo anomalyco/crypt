@@ -546,7 +546,7 @@ MCP `tools/list` and `inboxctl help GROUP --json` are projections of the same re
 | `search_mail` | read | the app’s search words (`from:`, `subject:`, `newer_than:`…); same page sizes and triage fields as `list_conversations` |
 | `read_conversation` | read | the newest messages of a conversation as text; fetches text not here yet, marks nothing read |
 | `new_mail` | read | arrivals since a seq (`last` back as `after`) |
-| `update_conversations` | organize | done, inbox, read, unread, star, unstar, trash, spam, not_spam, add_label, remove_label, move; 1–200 ids or a local search query (optional split and account or mailbox, limit 1–500). Preview a query with `dry_run:true` for count and up to ten rows. A write returns the changed count and one `undo_id` for the whole batch (`undo.operation`; null if nothing changed) |
+| `update_conversations` | organize | done, inbox, read, unread, star, unstar, trash, spam, not_spam, add_label, remove_label, move; 1–200 ids or a local search query (optional split and account or mailbox, limit 1–200). Preview a query with `dry_run:true` for count and up to ten rows. A write returns the changed count and one `undo_id` for the whole batch (`undo.operation`; null if nothing changed) |
 | `undo` | organize | takes a change back |
 | `write_draft` | organize | a new message, reply, reply all or forward, saved in Drafts |
 | `send_email`, `reply`, `forward` | send | Create and queue in one call. Reply and forward quote the latest non-draft in the conversation; `reply_all:true` includes other recipients. Each returns `undo_id` for `undo_send.operation`, `state` and the hold deadline. Each supports an attachments array of local paths or base64. |

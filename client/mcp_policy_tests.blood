@@ -277,3 +277,20 @@ test "mcpx_validate_or_create_dir refuses disallowed paths without creating dire
         }
     }
 }
+
+test "mcpc_filter_read_result preserves total on single-account scoped reads and strips it on unified reads" {
+    let scoped = AgentPolicy { scope: .Only { ids: ["a"] } }
+    let payload = "{\"conversations\":[{\"id\":\"t1\",\"account\":\"a\"}],\"total\":42,\"more\":true,\"next\":\"tok\"}"
+    match mcpc_filter_read_result("list_conversations", scoped, false, payload) {
+        .Done { json } => {
+            assert json.contains("\"total\":42") && json.contains("\"more\":true") && json.contains("\"next\":\"tok\"")
+        }
+        _ => assert false
+    }
+    match mcpc_filter_read_result("list_conversations", scoped, true, payload) {
+        .Done { json } => {
+            assert json.contains("\"total\":1") && json.contains("\"more\":false") && json.contains("\"next\":null")
+        }
+        _ => assert false
+    }
+}
