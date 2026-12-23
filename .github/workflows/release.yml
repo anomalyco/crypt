@@ -2,6 +2,13 @@ name: Release
 on:
   push:
     branches: [dev]
+    paths-ignore:
+      - 'docs/**'
+      - 'site/**'
+      - '.github/site/**'
+      - '.github/workflows/deploy.yml'
+      - 'README.md'
+      - 'changelog/**'
   workflow_dispatch:
     inputs:
       channel:
@@ -22,8 +29,8 @@ env:
   CRYPT_BUILD_NUMBER: ${{ github.run_number }}
   CRYPT_UPDATE_PUBLIC_KEY: ${{ vars.CRYPT_UPDATE_PUBLIC_KEY }}
   LLVM_VERSION: "21.1.8"
-  LLVM_WIN64_ARCHIVE: "clang+llvm-21.1.8-x86_64-pc-windows-msvc.tar.xz"
-  LLVM_WIN64_SHA256: "749d22f565fcd5718dbed06512572d0e5353b502c03fe1f7f17ee8b8aca21a47"
+  LLVM_WIN64_ARCHIVE: "LLVM-21.1.8-win64.exe"
+  LLVM_WIN64_SHA256: "7a5386c26497db1691f320121e5b113364dd0274b98e55f15f4dbc00c0450113"
 
 jobs:
   plan:
@@ -95,27 +102,16 @@ jobs:
           AWS_SESSION_TOKEN: ${{ steps.aws.outputs.aws-session-token }}
         run: bash .github/release/signing-platforms.sh
 
-  # Untrusted macOS arm64 host running the pinned Blood 0.0.4 toolchain (no caches, no release env,
-  # no id-token, no OAuth secrets). Produces unsigned macOS arm64/x64 bundles, web/dist, and
-  # cross-emitted LLVM IR tarballs for Linux and Windows, with SHA-256 digests exported for every file.
-  build-emit:
+  # Untrusted parallel build/emit jobs (no caches, no release env, no id-token, no OAuth secrets).
+  # Every artifact is handed off by immutable artifact-id plus an explicit SHA-256 output.
+  build-web:
     if: *dev
-    needs: [plan, platforms]
-    runs-on: macos-26
-    timeout-minutes: 60
-    env: &stamp
-      CRYPT_RELEASE_CHANNEL: ${{ needs.plan.outputs.feed }}
-      CRYPT_RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+    needs: [plan]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     outputs:
-      mac_arm64_id: ${{ steps.up_mac_arm64.outputs.artifact-id }}
-      mac_arm64_sha: ${{ steps.build.outputs.mac_arm64_sha }}
-      mac_x64_id: ${{ steps.up_mac_x64.outputs.artifact-id }}
-      mac_x64_sha: ${{ steps.build.outputs.mac_x64_sha }}
-      ir_id: ${{ steps.up_ir.outputs.artifact-id }}
-      sha_linux_arm64: ${{ steps.build.outputs.sha_linux_arm64 }}
-      sha_linux_x64: ${{ steps.build.outputs.sha_linux_x64 }}
-      sha_win_x64: ${{ steps.build.outputs.sha_win_x64 }}
-      sha_web: ${{ steps.build.outputs.sha_web }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      sha_web: ${{ steps.pack.outputs.sha_web }}
     steps:
       - uses: *checkout
         with: *source
@@ -126,94 +122,222 @@ jobs:
       - name: Build browser web UI
         working-directory: web
         run: |
+          unset CRYPT_GOOGLE_CLIENT_ID CRYPT_GOOGLE_CLIENT_SECRET INBOX_MICROSOFT_APP_ID INBOX_MICROSOFT_TENANT
           bun install --frozen-lockfile
           bun run build
           test -s dist/index.html
+      - id: pack
+        name: Pack browser web UI
+        run: |
+          mkdir -p "$RUNNER_TEMP/web"
+          COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/web/web-dist.tar.gz" -C web/dist .
+          echo "sha_web=$(sha256sum "$RUNNER_TEMP/web/web-dist.tar.gz" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+      - id: upload
+        uses: &upload actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-web-dist
+          path: ${{ runner.temp }}/web/web-dist.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  build-mac-arm64:
+    if: github.repository == 'anomalyco/crypt' && github.ref == 'refs/heads/dev' && needs.platforms.outputs.macos == 'true'
+    needs: [plan, platforms, build-web]
+    runs-on: blacksmith-6vcpu-macos-26
+    timeout-minutes: 45
+    env: &stamp
+      CRYPT_RELEASE_CHANNEL: ${{ needs.plan.outputs.feed }}
+      CRYPT_RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - uses: *checkout
+        with: *source
       - name: Install pinned Blood toolchain
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/install-toolchain.sh
-      - id: build
-        name: Build macOS bundles and emit cross-platform LLVM IR (no bundled OAuth clients)
-        env:
-          INCLUDE_MACOS: ${{ needs.platforms.outputs.macos }}
+      - name: Build macOS arm64 (release, no bundled OAuth clients)
         run: |
           unset CRYPT_GOOGLE_CLIENT_ID CRYPT_GOOGLE_CLIENT_SECRET INBOX_MICROSOFT_APP_ID INBOX_MICROSOFT_TENANT
-          mkdir -p "$RUNNER_TEMP/mac-arm64" "$RUNNER_TEMP/mac-x64" "$RUNNER_TEMP/emit"
-
           ./scripts/build --release
           strip -x out/blood-crypt
+      - name: Download browser web UI
+        uses: &download actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: "${{ needs.build-web.outputs.artifact_id || 'missing' }}"
+          path: ${{ runner.temp }}/web-tar
+      - id: pack
+        name: Bundle, check, and pack unsigned macOS arm64 archive
+        env:
+          EXPECTED_WEB_SHA: ${{ needs.build-web.outputs.sha_web }}
+        run: |
+          unset CRYPT_GOOGLE_CLIENT_ID CRYPT_GOOGLE_CLIENT_SECRET INBOX_MICROSOFT_APP_ID INBOX_MICROSOFT_TENANT
+          printf '%s  %s\n' "$EXPECTED_WEB_SHA" "$RUNNER_TEMP/web-tar/web-dist.tar.gz" | shasum -a 256 -c -
+          rm -rf web/dist
+          mkdir -p web/dist "$RUNNER_TEMP/mac-arm64"
+          tar -xzf "$RUNNER_TEMP/web-tar/web-dist.tar.gz" -C web/dist
+          test -s web/dist/index.html
           CRYPT_VERSION="$CRYPT_RELEASE_VERSION" CRYPT_BUILD="$CRYPT_BUILD_NUMBER" ./scripts/bundle-mac
           bash scripts/release-check-blood.sh out/Crypt.app
           COPYFILE_DISABLE=1 tar -cf "$RUNNER_TEMP/mac-arm64/Crypt.app.tar" -C out Crypt.app
-          echo "mac_arm64_sha=$(shasum -a 256 "$RUNNER_TEMP/mac-arm64/Crypt.app.tar" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-
-          ./scripts/b --all-errors build crypt.main --release --target x86_64-apple-darwin --emit-ir -o "$RUNNER_TEMP/ir-mac-x64"
-          bash scripts/ci-link-mac-x64.sh "$RUNNER_TEMP/ir-mac-x64" "$RUNNER_TEMP/inbox-mac-x64"
-          CRYPT_BIN="$RUNNER_TEMP/inbox-mac-x64" CRYPT_VERSION="$CRYPT_RELEASE_VERSION" CRYPT_BUILD="$CRYPT_BUILD_NUMBER" ./scripts/bundle-mac
-          [[ "$(lipo -archs out/Crypt.app/Contents/MacOS/inbox)" == "x86_64" ]]
-          COPYFILE_DISABLE=1 tar -cf "$RUNNER_TEMP/mac-x64/Crypt.app.tar" -C out Crypt.app
-          echo "mac_x64_sha=$(shasum -a 256 "$RUNNER_TEMP/mac-x64/Crypt.app.tar" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-
-          for spec in \
-            "linux_arm64|aarch64-unknown-linux-gnu" \
-            "linux_x64|x86_64-unknown-linux-gnu" \
-            "win_x64|x86_64-pc-windows-msvc"; do
-            IFS='|' read -r key triple <<< "$spec"
-            ./scripts/b --all-errors build crypt.main --release --target "$triple" --emit-ir -o "$RUNNER_TEMP/ir-$key"
-            COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/emit/ir-$key.tar.gz" -C "$RUNNER_TEMP/ir-$key" .
-            echo "sha_$key=$(shasum -a 256 "$RUNNER_TEMP/emit/ir-$key.tar.gz" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-          done
-          COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/emit/web-dist.tar.gz" -C web/dist .
-          echo "sha_web=$(shasum -a 256 "$RUNNER_TEMP/emit/web-dist.tar.gz" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-      - id: up_mac_arm64
-        uses: &upload actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+          echo "sha256=$(shasum -a 256 "$RUNNER_TEMP/mac-arm64/Crypt.app.tar" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+      - id: upload
+        uses: *upload
         with:
           name: unsigned-mac-arm64
           path: ${{ runner.temp }}/mac-arm64/Crypt.app.tar
           if-no-files-found: error
           retention-days: 1
-      - id: up_mac_x64
+
+  build-mac-x64:
+    if: github.repository == 'anomalyco/crypt' && github.ref == 'refs/heads/dev' && needs.platforms.outputs.macos == 'true'
+    needs: [plan, platforms, build-web]
+    runs-on: blacksmith-6vcpu-macos-26
+    timeout-minutes: 45
+    env: *stamp
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - uses: *checkout
+        with: *source
+      - name: Install pinned Blood toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/install-toolchain.sh
+      - name: Emit macOS x64 LLVM IR
+        run: |
+          unset CRYPT_GOOGLE_CLIENT_ID CRYPT_GOOGLE_CLIENT_SECRET INBOX_MICROSOFT_APP_ID INBOX_MICROSOFT_TENANT
+          ./scripts/b --all-errors build crypt.main --release --target x86_64-apple-darwin --emit-ir -o "$RUNNER_TEMP/ir-mac-x64"
+      - name: Cross-link macOS x64 (no bundled OAuth clients)
+        run: |
+          unset CRYPT_GOOGLE_CLIENT_ID CRYPT_GOOGLE_CLIENT_SECRET INBOX_MICROSOFT_APP_ID INBOX_MICROSOFT_TENANT
+          bash scripts/ci-link-mac-x64.sh "$RUNNER_TEMP/ir-mac-x64" "$RUNNER_TEMP/inbox-mac-x64"
+          [[ "$(lipo -archs "$RUNNER_TEMP/inbox-mac-x64")" == "x86_64" ]]
+      - name: Download browser web UI
+        uses: *download
+        with:
+          artifact-ids: "${{ needs.build-web.outputs.artifact_id || 'missing' }}"
+          path: ${{ runner.temp }}/web-tar
+      - id: pack
+        name: Bundle and pack unsigned macOS x64 archive
+        env:
+          EXPECTED_WEB_SHA: ${{ needs.build-web.outputs.sha_web }}
+        run: |
+          unset CRYPT_GOOGLE_CLIENT_ID CRYPT_GOOGLE_CLIENT_SECRET INBOX_MICROSOFT_APP_ID INBOX_MICROSOFT_TENANT
+          printf '%s  %s\n' "$EXPECTED_WEB_SHA" "$RUNNER_TEMP/web-tar/web-dist.tar.gz" | shasum -a 256 -c -
+          rm -rf web/dist
+          mkdir -p web/dist "$RUNNER_TEMP/mac-x64"
+          tar -xzf "$RUNNER_TEMP/web-tar/web-dist.tar.gz" -C web/dist
+          test -s web/dist/index.html
+          CRYPT_BIN="$RUNNER_TEMP/inbox-mac-x64" CRYPT_VERSION="$CRYPT_RELEASE_VERSION" CRYPT_BUILD="$CRYPT_BUILD_NUMBER" ./scripts/bundle-mac
+          [[ "$(lipo -archs out/Crypt.app/Contents/MacOS/inbox)" == "x86_64" ]]
+          COPYFILE_DISABLE=1 tar -cf "$RUNNER_TEMP/mac-x64/Crypt.app.tar" -C out Crypt.app
+          echo "sha256=$(shasum -a 256 "$RUNNER_TEMP/mac-x64/Crypt.app.tar" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+      - id: upload
         uses: *upload
         with:
           name: unsigned-mac-x64
           path: ${{ runner.temp }}/mac-x64/Crypt.app.tar
           if-no-files-found: error
           retention-days: 1
-      - id: up_ir
+
+  emit-win:
+    if: github.repository == 'anomalyco/crypt' && github.ref == 'refs/heads/dev' && needs.platforms.outputs.windows == 'true'
+    needs: [plan, platforms]
+    runs-on: blacksmith-6vcpu-macos-26
+    timeout-minutes: 30
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      sha_win_x64: ${{ steps.pack.outputs.sha_win_x64 }}
+    steps:
+      - uses: *checkout
+        with: *source
+      - name: Install pinned Blood toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/install-toolchain.sh
+      - name: Emit Windows x64 LLVM IR
+        run: |
+          unset CRYPT_GOOGLE_CLIENT_ID CRYPT_GOOGLE_CLIENT_SECRET INBOX_MICROSOFT_APP_ID INBOX_MICROSOFT_TENANT
+          ./scripts/b --all-errors build crypt.main --release --target x86_64-pc-windows-msvc --emit-ir -o "$RUNNER_TEMP/ir-win_x64"
+      - id: pack
+        name: Pack Windows x64 LLVM IR
+        run: |
+          mkdir -p "$RUNNER_TEMP/emit"
+          COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/emit/ir-win_x64.tar.gz" -C "$RUNNER_TEMP/ir-win_x64" .
+          echo "sha_win_x64=$(shasum -a 256 "$RUNNER_TEMP/emit/ir-win_x64.tar.gz" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+      - id: upload
         uses: *upload
         with:
-          name: release-ir-bundles
+          name: ir-win-x64
+          path: ${{ runner.temp }}/emit/ir-win_x64.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  emit-linux:
+    if: github.repository == 'anomalyco/crypt' && github.ref == 'refs/heads/dev' && needs.platforms.outputs.linux == 'true'
+    needs: [plan, platforms]
+    runs-on: blacksmith-6vcpu-macos-26
+    timeout-minutes: 30
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      sha_linux_arm64: ${{ steps.pack.outputs.sha_linux_arm64 }}
+      sha_linux_x64: ${{ steps.pack.outputs.sha_linux_x64 }}
+    steps:
+      - uses: *checkout
+        with: *source
+      - name: Install pinned Blood toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/install-toolchain.sh
+      - name: Emit Linux arm64 LLVM IR
+        run: |
+          unset CRYPT_GOOGLE_CLIENT_ID CRYPT_GOOGLE_CLIENT_SECRET INBOX_MICROSOFT_APP_ID INBOX_MICROSOFT_TENANT
+          ./scripts/b --all-errors build crypt.main --release --target aarch64-unknown-linux-gnu --emit-ir -o "$RUNNER_TEMP/ir-linux_arm64"
+      - name: Emit Linux x64 LLVM IR
+        run: |
+          unset CRYPT_GOOGLE_CLIENT_ID CRYPT_GOOGLE_CLIENT_SECRET INBOX_MICROSOFT_APP_ID INBOX_MICROSOFT_TENANT
+          ./scripts/b --all-errors build crypt.main --release --target x86_64-unknown-linux-gnu --emit-ir -o "$RUNNER_TEMP/ir-linux_x64"
+      - id: pack
+        name: Pack Linux LLVM IR
+        run: |
+          mkdir -p "$RUNNER_TEMP/emit"
+          for key in linux_arm64 linux_x64; do
+            COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/emit/ir-$key.tar.gz" -C "$RUNNER_TEMP/ir-$key" .
+            echo "sha_$key=$(shasum -a 256 "$RUNNER_TEMP/emit/ir-$key.tar.gz" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          done
+      - id: upload
+        uses: *upload
+        with:
+          name: ir-linux
           path: ${{ runner.temp }}/emit/
           if-no-files-found: error
           retention-days: 1
 
-  sign-mac:
+  sign-mac-arm64:
     if: github.repository == 'anomalyco/crypt' && github.ref == 'refs/heads/dev' && needs.platforms.outputs.macos == 'true'
-    needs: [plan, platforms, build-emit]
+    needs: [plan, platforms, build-mac-arm64]
     environment: release
     permissions: *sign
-    strategy:
-      matrix:
-        include:
-          - {os: macos-15, arch: arm64}
-          - {os: macos-15-intel, arch: x64}
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-15
     env: *stamp
-    outputs: &matrix-ids
-      arm64: ${{ steps.record.outputs.arm64 }}
-      x64: ${{ steps.record.outputs.x64 }}
+    outputs:
+      artifact: ${{ steps.record.outputs.artifact }}
     steps:
       - uses: *checkout
         with: *boundary
-      - uses: &download actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - uses: *download
         with:
-          artifact-ids: "${{ needs.build-emit.outputs[format('mac_{0}_id', matrix.arch)] || 'missing' }}"
+          artifact-ids: "${{ needs.build-mac-arm64.outputs.artifact_id || 'missing' }}"
           path: ${{ runner.temp }}/in
-      - name: Verify unsigned macOS archive SHA-256
+      - name: Verify unsigned macOS arm64 archive SHA-256
         env:
-          EXPECTED_SHA: ${{ needs.build-emit.outputs[format('mac_{0}_sha', matrix.arch)] }}
+          EXPECTED_SHA: ${{ needs.build-mac-arm64.outputs.sha256 }}
         run: |
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]] || { echo 'Missing or invalid macOS arm64 SHA-256' >&2; exit 1; }
           printf '%s  %s\n' "$EXPECTED_SHA" "$RUNNER_TEMP/in/Crypt.app.tar" | shasum -a 256 -c -
       - *aws
       - name: Import Apple credentials on the isolated runner
@@ -225,8 +349,7 @@ jobs:
         env:
           CRYPT_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
           CRYPT_NOTARY_ISSUER: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
-          ARCH: ${{ matrix.arch }}
-        run: bash .github/release/sign-macos.sh "$RUNNER_TEMP/in/Crypt.app.tar" "$RUNNER_TEMP/dist" "$ARCH"
+        run: bash .github/release/sign-macos.sh "$RUNNER_TEMP/in/Crypt.app.tar" "$RUNNER_TEMP/dist" arm64
       - if: always()
         run: |
           if [[ -f "$RUNNER_TEMP/credentials/signing.keychain-db" ]]; then security delete-keychain "$RUNNER_TEMP/credentials/signing.keychain-db"; fi
@@ -234,41 +357,99 @@ jobs:
       - id: upload
         uses: *upload
         with:
-          name: mac-${{ matrix.arch }}
+          name: mac-arm64
           path: ${{ runner.temp }}/dist/
           if-no-files-found: error
-      - &record-id
-        id: record
-        env: {ARCH: '${{ matrix.arch }}', ID: '${{ steps.upload.outputs.artifact-id }}'}
+      - id: record
+        env: {ID: '${{ steps.upload.outputs.artifact-id }}'}
         run: |
           [[ "$ID" =~ ^[1-9][0-9]*$ ]]
-          echo "$ARCH=$ID" >> "$GITHUB_OUTPUT"
+          echo "artifact=$ID" >> "$GITHUB_OUTPUT"
 
-  verify-mac:
+  sign-mac-x64:
     if: github.repository == 'anomalyco/crypt' && github.ref == 'refs/heads/dev' && needs.platforms.outputs.macos == 'true'
-    needs: [plan, platforms, sign-mac]
-    strategy:
-      matrix:
-        include:
-          - {os: macos-26, arch: arm64}
-          - {os: macos-15-intel, arch: x64}
-    runs-on: ${{ matrix.os }}
+    needs: [plan, platforms, build-mac-x64]
+    environment: release
+    permissions: *sign
+    runs-on: macos-15-intel
+    env: *stamp
+    outputs:
+      artifact: ${{ steps.record.outputs.artifact }}
+    steps:
+      - uses: *checkout
+        with: *boundary
+      - uses: *download
+        with:
+          artifact-ids: "${{ needs.build-mac-x64.outputs.artifact_id || 'missing' }}"
+          path: ${{ runner.temp }}/in
+      - name: Verify unsigned macOS x64 archive SHA-256
+        env:
+          EXPECTED_SHA: ${{ needs.build-mac-x64.outputs.sha256 }}
+        run: |
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]] || { echo 'Missing or invalid macOS x64 SHA-256' >&2; exit 1; }
+          printf '%s  %s\n' "$EXPECTED_SHA" "$RUNNER_TEMP/in/Crypt.app.tar" | shasum -a 256 -c -
+      - *aws
+      - name: Import Apple credentials on the isolated runner
+        env: *aws-session
+        run: |
+          bash .github/release/with-secrets.sh APPLE_SIGNING_CERTIFICATE=shared/APPLE_SIGNING_CERTIFICATE \
+            APPLE_NOTARY_KEY=shared/APPLE_NOTARY_KEY -- bash .github/release/macos-credentials.sh "$RUNNER_TEMP/credentials"
+      - name: Sign, notarize and staple Crypt.app and the DMG
+        env:
+          CRYPT_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
+          CRYPT_NOTARY_ISSUER: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
+        run: bash .github/release/sign-macos.sh "$RUNNER_TEMP/in/Crypt.app.tar" "$RUNNER_TEMP/dist" x64
+      - if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/credentials/signing.keychain-db" ]]; then security delete-keychain "$RUNNER_TEMP/credentials/signing.keychain-db"; fi
+          rm -f "$RUNNER_TEMP/credentials/notary-key.p8" "$RUNNER_TEMP/credentials/certificate.p12"
+      - id: upload
+        uses: *upload
+        with:
+          name: mac-x64
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+      - id: record
+        env: {ID: '${{ steps.upload.outputs.artifact-id }}'}
+        run: |
+          [[ "$ID" =~ ^[1-9][0-9]*$ ]]
+          echo "artifact=$ID" >> "$GITHUB_OUTPUT"
+
+  verify-mac-arm64:
+    if: github.repository == 'anomalyco/crypt' && github.ref == 'refs/heads/dev' && needs.platforms.outputs.macos == 'true'
+    needs: [plan, platforms, sign-mac-arm64]
+    runs-on: macos-26
     steps:
       - uses: *checkout
         with: *source
       - uses: *download
         with:
-          artifact-ids: "${{ needs.sign-mac.outputs[matrix.arch] || 'missing' }}"
+          artifact-ids: "${{ needs.sign-mac-arm64.outputs.artifact || 'missing' }}"
           path: ${{ runner.temp }}/dist
-      - env: {ARCH: '${{ matrix.arch }}'}
-        run: |
-          ditto -x -k "$RUNNER_TEMP/dist/Crypt-macos-$ARCH.zip" "$RUNNER_TEMP/unpacked"
+      - run: |
+          ditto -x -k "$RUNNER_TEMP/dist/Crypt-macos-arm64.zip" "$RUNNER_TEMP/unpacked"
           bash scripts/release-check-blood.sh "$RUNNER_TEMP/unpacked/Crypt.app" --distributed
-          xcrun stapler validate "$RUNNER_TEMP/dist/Crypt-macos-$ARCH.dmg"
+          xcrun stapler validate "$RUNNER_TEMP/dist/Crypt-macos-arm64.dmg"
+
+  verify-mac-x64:
+    if: github.repository == 'anomalyco/crypt' && github.ref == 'refs/heads/dev' && needs.platforms.outputs.macos == 'true'
+    needs: [plan, platforms, sign-mac-x64]
+    runs-on: macos-15-intel
+    steps:
+      - uses: *checkout
+        with: *source
+      - uses: *download
+        with:
+          artifact-ids: "${{ needs.sign-mac-x64.outputs.artifact || 'missing' }}"
+          path: ${{ runner.temp }}/dist
+      - run: |
+          ditto -x -k "$RUNNER_TEMP/dist/Crypt-macos-x64.zip" "$RUNNER_TEMP/unpacked"
+          bash scripts/release-check-blood.sh "$RUNNER_TEMP/unpacked/Crypt.app" --distributed
+          xcrun stapler validate "$RUNNER_TEMP/dist/Crypt-macos-x64.dmg"
 
   linux:
     if: github.repository == 'anomalyco/crypt' && github.ref == 'refs/heads/dev' && needs.platforms.outputs.linux == 'true'
-    needs: [plan, platforms, build-emit]
+    needs: [plan, platforms, build-web, emit-linux]
     strategy:
       matrix:
         include:
@@ -277,14 +458,20 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env: *stamp
-    outputs: *matrix-ids
+    outputs:
+      arm64: ${{ steps.record.outputs.arm64 }}
+      x64: ${{ steps.record.outputs.x64 }}
     steps:
       - uses: *checkout
         with: *source
       - uses: *download
         with:
-          artifact-ids: "${{ needs.build-emit.outputs.ir_id || 'missing' }}"
+          artifact-ids: "${{ needs.emit-linux.outputs.artifact_id || 'missing' }}"
           path: ${{ runner.temp }}/emit
+      - uses: *download
+        with:
+          artifact-ids: "${{ needs.build-web.outputs.artifact_id || 'missing' }}"
+          path: ${{ runner.temp }}/web-tar
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -302,15 +489,15 @@ jobs:
         env:
           KEY: ${{ matrix.key }}
           ARCH: ${{ matrix.arch }}
-          EXPECTED_SHA: ${{ needs.build-emit.outputs[format('sha_{0}', matrix.key)] }}
-          EXPECTED_WEB_SHA: ${{ needs.build-emit.outputs.sha_web }}
+          EXPECTED_SHA: ${{ needs.emit-linux.outputs[format('sha_{0}', matrix.key)] }}
+          EXPECTED_WEB_SHA: ${{ needs.build-web.outputs.sha_web }}
         run: |
           unset CRYPT_GOOGLE_CLIENT_ID CRYPT_GOOGLE_CLIENT_SECRET INBOX_MICROSOFT_APP_ID INBOX_MICROSOFT_TENANT
           printf '%s  %s\n' "$EXPECTED_SHA" "$RUNNER_TEMP/emit/ir-$KEY.tar.gz" | sha256sum -c -
-          printf '%s  %s\n' "$EXPECTED_WEB_SHA" "$RUNNER_TEMP/emit/web-dist.tar.gz" | sha256sum -c -
+          printf '%s  %s\n' "$EXPECTED_WEB_SHA" "$RUNNER_TEMP/web-tar/web-dist.tar.gz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/ir" "$RUNNER_TEMP/web" "$RUNNER_TEMP/wgpu" "$RUNNER_TEMP/dist"
           tar -xzf "$RUNNER_TEMP/emit/ir-$KEY.tar.gz" -C "$RUNNER_TEMP/ir"
-          tar -xzf "$RUNNER_TEMP/emit/web-dist.tar.gz" -C "$RUNNER_TEMP/web"
+          tar -xzf "$RUNNER_TEMP/web-tar/web-dist.tar.gz" -C "$RUNNER_TEMP/web"
           bash scripts/ci-link-linux.sh "$RUNNER_TEMP/ir" "$RUNNER_TEMP/inbox" "$RUNNER_TEMP/wgpu"
           bash scripts/package-linux-ci.sh "$RUNNER_TEMP/inbox" "$RUNNER_TEMP/wgpu" "$RUNNER_TEMP/web" "$RUNNER_TEMP/dist" "$ARCH"
       - id: upload
@@ -319,11 +506,15 @@ jobs:
           name: linux-${{ matrix.arch }}
           path: ${{ runner.temp }}/dist/
           if-no-files-found: error
-      - *record-id
+      - id: record
+        env: {ARCH: '${{ matrix.arch }}', ID: '${{ steps.upload.outputs.artifact-id }}'}
+        run: |
+          [[ "$ID" =~ ^[1-9][0-9]*$ ]]
+          echo "$ARCH=$ID" >> "$GITHUB_OUTPUT"
 
   build-win:
     if: github.repository == 'anomalyco/crypt' && github.ref == 'refs/heads/dev' && needs.platforms.outputs.windows == 'true'
-    needs: [plan, platforms, build-emit]
+    needs: [plan, platforms, emit-win]
     runs-on: windows-2025
     timeout-minutes: 45
     env: *stamp
@@ -338,7 +529,7 @@ jobs:
         with: *source
       - uses: *download
         with:
-          artifact-ids: "${{ needs.build-emit.outputs.ir_id || 'missing' }}"
+          artifact-ids: "${{ needs.emit-win.outputs.artifact_id || 'missing' }}"
           path: ${{ runner.temp }}/emit
       - name: Locate MSVC & Windows 11 SDK
         run: |
@@ -365,15 +556,29 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Failed to download LLVM" }
           $got = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($got -ne $env:LLVM_WIN64_SHA256) { throw "LLVM SHA-256 mismatch: $got" }
-          & "$env:SystemRoot\System32\tar.exe" -xf $archive --strip-components=1 -C $llvmRoot
-          if ($LASTEXITCODE -ne 0) { throw "Failed to extract LLVM" }
+          $sevenZip = Get-Command 7z -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
+          if (-not $sevenZip) { $sevenZip = 'C:\Program Files\7-Zip\7z.exe' }
+          if (-not (Test-Path -LiteralPath $sevenZip -PathType Leaf)) { throw "Missing 7z.exe at $sevenZip" }
+          & $sevenZip x -y -bso0 -bsp0 "-o$llvmRoot" $archive 'bin\clang.exe' 'bin\lld-link.exe' 'bin\llvm-readobj.exe' 'lib\clang\*\include'
+          if ($LASTEXITCODE -ne 0) { throw "Failed to extract LLVM ($LASTEXITCODE)" }
           Remove-Item -LiteralPath $archive -Force
-          (Join-Path $llvmRoot 'bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $llvmBin = Join-Path $llvmRoot 'bin'
+          foreach ($tool in 'clang.exe', 'lld-link.exe', 'llvm-readobj.exe') {
+            $tp = Join-Path $llvmBin $tool
+            if (-not (Test-Path -LiteralPath $tp -PathType Leaf)) { throw "Missing extracted $tool" }
+            & $tp --version
+            if ($LASTEXITCODE -ne 0) { throw "$tool --version failed ($LASTEXITCODE)" }
+          }
+          if (-not @(Get-ChildItem -Path (Join-Path $llvmRoot 'lib\clang\*\include\stddef.h') -ErrorAction SilentlyContinue)) {
+            throw "Missing extracted clang resource headers (stddef.h)"
+          }
+          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - id: link
         name: Link Windows x64 executables
         env:
-          EXPECTED_SHA: ${{ needs.build-emit.outputs.sha_win_x64 }}
+          EXPECTED_SHA: ${{ needs.emit-win.outputs.sha_win_x64 }}
         run: |
+          Remove-Item Env:CRYPT_GOOGLE_CLIENT_ID, Env:CRYPT_GOOGLE_CLIENT_SECRET, Env:INBOX_MICROSOFT_APP_ID, Env:INBOX_MICROSOFT_TENANT -ErrorAction SilentlyContinue
           $irTar = Join-Path $env:RUNNER_TEMP 'emit\ir-win_x64.tar.gz'
           if ((Get-FileHash -LiteralPath $irTar -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:EXPECTED_SHA) { throw 'win IR SHA mismatch' }
           $irDir = Join-Path $env:RUNNER_TEMP 'ir'
@@ -444,11 +649,12 @@ jobs:
 
   package-win:
     if: github.repository == 'anomalyco/crypt' && github.ref == 'refs/heads/dev' && needs.platforms.outputs.windows == 'true'
-    needs: [plan, platforms, build-emit, sign-win-bin]
+    needs: [plan, platforms, build-web, sign-win-bin]
     runs-on: windows-2025
     env: *stamp
     outputs:
       setup: ${{ steps.setup.outputs.artifact-id }}
+      setup_sha: ${{ steps.pkg.outputs.setup_sha }}
       portable: ${{ steps.portable.outputs.artifact-id }}
     steps:
       - uses: *checkout
@@ -456,18 +662,21 @@ jobs:
       - uses: *download
         with: {artifact-ids: "${{ needs.sign-win-bin.outputs.artifact || 'missing' }}", path: '${{ runner.temp }}/signed-bin'}
       - uses: *download
-        with: {artifact-ids: "${{ needs.build-emit.outputs.ir_id || 'missing' }}", path: '${{ runner.temp }}/emit'}
-      - shell: pwsh
+        with: {artifact-ids: "${{ needs.build-web.outputs.artifact_id || 'missing' }}", path: '${{ runner.temp }}/web-tar'}
+      - id: pkg
+        shell: pwsh
         env:
-          EXPECTED_WEB_SHA: ${{ needs.build-emit.outputs.sha_web }}
+          EXPECTED_WEB_SHA: ${{ needs.build-web.outputs.sha_web }}
         run: |
-          $webTar = Join-Path $env:RUNNER_TEMP 'emit\web-dist.tar.gz'
+          $webTar = Join-Path $env:RUNNER_TEMP 'web-tar\web-dist.tar.gz'
           if ((Get-FileHash -LiteralPath $webTar -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:EXPECTED_WEB_SHA) { throw 'web SHA mismatch' }
           $webDir = Join-Path $env:RUNNER_TEMP 'web'
           $distDir = Join-Path $env:RUNNER_TEMP 'dist'
           New-Item -ItemType Directory -Force -Path $webDir, $distDir | Out-Null
           & "$env:SystemRoot\System32\tar.exe" -xzf $webTar -C $webDir
           ./scripts/package-win-ci.ps1 -BinDir "$env:RUNNER_TEMP/signed-bin" -WebDir $webDir -OutDir $distDir
+          $setupSha = (Get-FileHash -LiteralPath (Join-Path $distDir 'Crypt-windows-x64-setup.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+          "setup_sha=$setupSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
       - id: setup
         uses: *upload
         with: {name: unsigned-win-setup, path: '${{ runner.temp }}/dist/Crypt-windows-x64-setup.exe', if-no-files-found: error}
@@ -487,10 +696,14 @@ jobs:
         with: *boundary
       - uses: *download
         with: {artifact-ids: "${{ needs.package-win.outputs.setup || 'missing' }}", path: '${{ runner.temp }}/sign'}
-      - name: Require exact unsigned setup executable
+      - name: Require exact unsigned setup executable and SHA-256
         shell: pwsh
+        env:
+          SETUP_SHA: ${{ needs.package-win.outputs.setup_sha }}
         run: |
           if (((Get-ChildItem -Force "$env:RUNNER_TEMP/sign").Name -join ',') -ne 'Crypt-windows-x64-setup.exe') { throw 'Unexpected setup signing input' }
+          if (-not $env:SETUP_SHA -or $env:SETUP_SHA -notmatch '^[0-9a-f]{64}$') { throw 'Missing or invalid setup SHA-256' }
+          if ((Get-FileHash -LiteralPath "$env:RUNNER_TEMP/sign/Crypt-windows-x64-setup.exe" -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:SETUP_SHA) { throw 'Crypt-windows-x64-setup.exe SHA mismatch' }
       - *azure-login
       - *azure-sign
       - *verify-win
@@ -530,13 +743,13 @@ jobs:
 
   publish:
     name: Verify signed feed (publish on dev or stable)
-    needs: [plan, platforms, checks, sign-mac, verify-mac, linux, sign-win-setup, package-win, verify-win]
+    needs: [plan, platforms, checks, sign-mac-arm64, sign-mac-x64, verify-mac-arm64, verify-mac-x64, linux, sign-win-setup, package-win, verify-win]
     if: >-
       ${{ !cancelled() && github.repository == 'anomalyco/crypt' && github.ref == 'refs/heads/dev' &&
       needs.plan.result == 'success' && needs.platforms.result == 'success' && needs.checks.result == 'success' &&
       needs.linux.result == 'success' &&
-      (needs.platforms.outputs.macos == 'false' || needs.verify-mac.result == 'success') &&
-      (needs.platforms.outputs.windows == 'false' || needs.verify-win.result == 'success') }}
+      (needs.platforms.outputs.macos == 'false' || (needs.sign-mac-arm64.result == 'success' && needs.sign-mac-x64.result == 'success' && needs.verify-mac-arm64.result == 'success' && needs.verify-mac-x64.result == 'success')) &&
+      (needs.platforms.outputs.windows == 'false' || (needs.package-win.result == 'success' && needs.sign-win-setup.result == 'success' && needs.verify-win.result == 'success')) }}
     runs-on: ubuntu-24.04
     environment: release
     permissions: *sign
@@ -547,7 +760,7 @@ jobs:
       - id: inputs
         env:
           LINUX: ${{ format('{0},{1}', needs.linux.outputs.arm64, needs.linux.outputs.x64) }}
-          MACOS: ${{ format('{0},{1}', needs.sign-mac.outputs.arm64, needs.sign-mac.outputs.x64) }}
+          MACOS: ${{ format('{0},{1}', needs.sign-mac-arm64.outputs.artifact, needs.sign-mac-x64.outputs.artifact) }}
           WINDOWS: ${{ format('{0},{1}', needs.package-win.outputs.portable, needs.sign-win-setup.outputs.artifact) }}
           INCLUDE_MACOS: ${{ needs.platforms.outputs.macos }}
           INCLUDE_WINDOWS: ${{ needs.platforms.outputs.windows }}

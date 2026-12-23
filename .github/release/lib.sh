@@ -1,5 +1,13 @@
 # shellcheck shell=bash
 # Shared helpers for the release scripts. Sourced, never executed.
+#
+# .github/release/ and .github/workflows/release.yml are the security
+# boundary for releases (docs/packaging.md). Jobs that hold a secret or an
+# OIDC token check out only this directory and run only these scripts, on
+# verified artifacts that they treat as data: they never build, install
+# dependencies, or execute repository code or artifact contents. Every value
+# that names a destination comes from the environment the workflow sets.
+
 set -euo pipefail
 
 die() {
@@ -7,6 +15,8 @@ die() {
   exit 1
 }
 
+# The workflow and the operator check the same committed inputs. Do not accept
+# an untracked changelog, a symlink, or a remote lookup that failed as "no tag".
 stable_version() {
   local sha=$1 version refs
   version="$(git show "$sha:VERSION" | tr -d '[:space:]')" || die "Cannot read committed VERSION."
@@ -19,6 +29,8 @@ stable_version() {
   printf '%s\n' "$version"
 }
 
+# GitHub gets prose; the site owns the date and asset directives. Psych is
+# Ruby's standard YAML parser (including quoted and folded summaries).
 release_notes() {
   git show "$1:changelog/$2.md" | ruby -ryaml -rdate -e '
     input = STDIN.read.gsub("\r\n", "\n")
