@@ -360,7 +360,7 @@ pub fn mcp_stream_open(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
         }
         max_age = .Some(age)
     }
-    if !agent_scope_allows(policy, account) { return .Err((-32024, "Account is outside client \"${policy.id}\" scope.")) }
+    if account.len() > 0 && !agent_scope_allows(policy, account) { return .Err((-32024, "Account is outside client \"${policy.id}\" scope.")) }
     let replacing = mcp_stream_index(streams, id_json) is .Some(_)
     if !replacing && streams.len() >= MCP_STREAMS_MAX { return .Err((-32603, "Too many event streams are open.")) }
     let .Some(head) = mcp_events_head(tx, rx) else { return .Err((-32603, "Crypt couldn't read mail events.")) }
@@ -429,7 +429,7 @@ pub fn mcp_streams_poll(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>
                 s.not_before = 0
                 s.beat = now_ms
                 lines.push(mcp_stream_active(s.id_json, head, true))
-            } else if !agent_scope_allows(policy, s.account) {
+            } else if s.account.len() > 0 && !agent_scope_allows(policy, s.account) {
                 s.cursor = head
                 s.due = .None
                 s.not_before = 0
