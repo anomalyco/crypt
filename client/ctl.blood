@@ -336,6 +336,89 @@ priv fn ctl_run_session(b: Backend, read_only: bool, move task: CtlTask) -> u8
     code
 }
 
+/// Lends one open mailbox to a client: `.Err` when it could not be opened, else why the client gave it back.
+priv fn ctl_mcp_turn(b: Backend, read_only: bool, cfg: McpConfig, mut w: McpWire, lend_ms: Option<u64>) -> Result<McpEnd, str>
+    needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
+            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let commands = std.sync.Channel.new<Work>(2)
+    let events = std.sync.Channel.new<MailEvent>(32)
+    let tx = commands.sink()
+    let replies = events.sink()
+    let logins: Vec<SignIn> = []
+    let end: Result<McpEnd, str> = scope(max_concurrency = 2) {
+        let worker = fork {
+            provide { provider.NativeMailWire } { serve_mail(b, logins, false, commands, replies, 0u64, .Mcp, read_only) }
+        }
+        let initial = try { events.recv()? } catch { std.sync.ChannelClosed {} => MailEvent.Stopped { fault: "Closed" } }
+        let result: Result<McpEnd, str> = match initial {
+            .Ready => .Ok(mcp_serve_wire(tx, events, cfg, mut w, lend_ms))
+            .Stopped { fault } => .Err(fault.clone())
+            _ => .Err("Closed")
+        }
+        tx.close()
+        events.close()
+        let _ = worker.join()
+        result
+    }
+    tx.release()
+    replies.release()
+    let _ = std.sync.Channel.into_vec(move commands)
+    let _ = std.sync.Channel.into_vec(move events)
+    end
+}
+
+/// How long an MCP client keeps the mailbox after its last question while Crypt isn't running, and how long a
+/// question waits for a Crypt that is starting or closing.
+const CTL_LEND_MS: u64 = 2_000
+const CTL_OPEN_TRIES: u64 = 100
+const CTL_OPEN_PAUSE_NS: u64 = 250_000_000
+
+/// Serves an MCP client for as long as it stays, whatever Crypt does meanwhile. A running Crypt is asked; without one
+/// the mailbox is opened for the questions at hand and given back, for Crypt can't start while it is held.
+pub fn ctl_mcp(profile: str, cfg: McpConfig) -> u8
+    needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
+            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Sleep } {
+    let db_path = "${profile}/mail.sqlite3"
+    let w = McpWire {}
+    loop {
+        match mcp_listen(cfg, mut w, profile) {
+            .Err(.Closed) => return 0
+            .Err(_) => return 1
+            .Ok(_) => ()
+        }
+        let served = false
+        for _i in 0..CTL_OPEN_TRIES {
+            let turn: Result<McpEnd, str> = if svc_discover(profile) is .Some(reg) {
+                match svc_ws_endpoint(reg.url) {
+                    .Some(endpoint) => ctl_mcp_turn(.Service { endpoint, grant: reg.secret }, cfg.read_only, cfg, mut w, .None)
+                    .None => .Err("Offline")
+                }
+            } else if w.lines.len() == 0 {
+                // Only events were waited for, and Crypt is gone again.
+                served = true
+                break
+            } else if !(std.sys.Fs.exists(db_path) ?? false) {
+                break
+            } else if cfg.read_only {
+                ctl_mcp_turn(.Local { path: db_path.clone(), demo: false }, true, cfg, mut w, .Some(CTL_LEND_MS))
+            } else {
+                let lock = try { std.sys.Fs.open("${db_path}.lock", .ReadWriteCreateNoFollow)? } catch { std.sys.IoError { .. } => break }
+                defer std.sys.Fs.close_quiet(move lock)
+                let locked = try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+                if locked { ctl_mcp_turn(.Local { path: db_path.clone(), demo: false }, false, cfg, mut w, .Some(CTL_LEND_MS)) }
+                else { .Err("Busy") }
+            }
+            match turn {
+                .Ok(.Closed) => return 0
+                .Ok(.Broken) => return 1
+                .Ok(_) => { served = true; break }
+                .Err(_) => std.sys.Sleep.sleep(CTL_OPEN_PAUSE_NS)
+            }
+        }
+        if !served && !mcp_unavailable(mut w, "Crypt's mailbox can't be opened right now. Try again in a moment.") { return 1 }
+    }
+}
+
 /// Resolves a profile backend (preferring a live registered service), acquires `mail.sqlite3.lock`
 /// when opening a local writable profile, and executes `task`.
 priv fn ctl_exec(profile: str, demo: bool, read_only: bool, must_exist: bool, move task: CtlTask) -> u8
@@ -1305,6 +1388,11 @@ pub fn ctl_main() -> u8
             read_only,
             demo,
             prefs_path: if target_profile.len() > 0 { "${target_profile}/${if demo { "demo.sqlite3.json" } else { "mail.sqlite3.json" }}" } else { "" },
+        }
+        if !demo {
+            let db_path = "${target_profile}/mail.sqlite3"
+            if svc_discover(target_profile) is .None && !(std.sys.Fs.exists(db_path) ?? false) { return ctl_err("no mailbox at ${db_path}") }
+            return ctl_mcp(target_profile, cfg)
         }
         return ctl_exec(target_profile, demo, read_only, !demo, .Mcp { cfg })
     }
