@@ -54,9 +54,9 @@ jobs:
           [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ -f "changelog/$ver.md" ]]
           bash -c '. .github/release/lib.sh; release_notes HEAD "'"$ver"'" >/dev/null'
-          sh -n scripts/b scripts/build scripts/bundle-mac scripts/bundle-linux
+          sh -n scripts/b scripts/build scripts/bundle-mac scripts/bundle-linux scripts/test
           bash -n scripts/install-toolchain.sh scripts/ci-link-mac-x64.sh scripts/ci-link-linux.sh \
-            scripts/package-linux-ci.sh scripts/release-check-blood.sh .github/release/*.sh
+            scripts/package-linux-ci.sh scripts/release-check-blood.sh scripts/check-lint-ratchet.sh scripts/check-file-sizes.sh .github/release/*.sh
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
@@ -77,8 +77,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/install-toolchain.sh
 
-      - name: Blood type and ownership check
-        run: ./scripts/b --all-errors check
+      - name: Blood type, lint, size, and test checks
+        run: |
+          ./scripts/b --all-errors check
+          bash scripts/check-lint-ratchet.sh
+          bash scripts/check-file-sizes.sh
+          ./scripts/test
 
       - name: Build macOS arm64, cross-link macOS x64, and emit cross-platform IR
         id: emit
