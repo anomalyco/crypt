@@ -167,3 +167,20 @@ test "leftnav_list nests IMAP folders using advertised delimiter (#78)" {
     assert tabs_pin_name(Place { name: "Travel.Q1/Q2", delimiter: ".", depth: 1 }) == "Q1/Q2"
     assert tabs_pin_name(Place { name: "Flat/NotChild", delimiter: "", depth: 1 }) == "Flat/NotChild"
 }
+
+
+test "parse_cgroup_pids_max distinguishes unlimited max from finite limits" {
+    assert parse_cgroup_pids_max("max\n") is .None
+    assert parse_cgroup_pids_max("") is .None
+    assert parse_cgroup_pids_max("0\n") == .Some(0u64)
+    assert parse_cgroup_pids_max("4\n") == .Some(4u64)
+    assert parse_cgroup_pids_max("7\n") == .Some(7u64)
+    assert parse_cgroup_pids_max("8\n") == .Some(8u64)
+    assert parse_cgroup_pids_max("16") == .Some(16u64)
+    assert parse_proc_max_processes("Max processes             unlimited            unlimited            processes \n") is .None
+    assert parse_proc_max_processes("Max processes             6                    12                   processes \n") == .Some(6u64)
+    assert parse_proc_max_processes("Max open files            1024                 4096                 files \n") is .None
+    assert parse_cgroup_pids_max("bogus") is .None
+    let _ = face_color("alice@example.invalid", false)
+    let _ = face_color("alice@example.invalid", true)
+}

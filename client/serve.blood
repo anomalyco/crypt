@@ -394,6 +394,10 @@ pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool,
                   web_dir: str, no_web: bool, allow_hosts: Vec<str>,
                   hooks: bool, hooks_port: u16, tunnel: bool, tunnel_profile: str) -> u8
     needs { NativeKeychain, provider.NativeMail, MailWake, std.sys.Env, std.sys.Fs, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Signals } {
+    if !pool_has_worker_headroom() {
+        std.sys.Stdio.eprintln("Not enough OS threads available to start the service worker (Linux cgroup pids.max must be at least 8).")
+        return 1
+    }
     let resolved_web = resolve_web_dir(web_dir, no_web)
     if !no_web && web_dir.len() > 0 && resolved_web.len() == 0 {
         std.sys.Stdio.eprintln("Web UI directory is missing index.html: ${web_dir}")
@@ -457,11 +461,6 @@ pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool,
                 try { server_owner(path, demo, auto_online, offline, logins, hooks_dir, commands, tx, idle_ctl_tx, idle_ev_ch)? } catch { sqlite.SqliteError { .. } => () }
             }
         }
-        let idler = fork {
-            if run_idle {
-                idle_supervisor(idle_ctl_ch, idle_ev_tx, idle_mail_tx, nudge_tx, 0u64)
-            }
-        }
         let sig_task = fork {
             let watcher: Option<std.sys.SignalWatcher> = try {
                 .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
@@ -480,6 +479,11 @@ pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool,
                     let _ = try std.sys.Signals.close(move w)
                 }
                 .None => ()
+            }
+        }
+        let idler = fork {
+            if run_idle {
+                idle_supervisor(idle_ctl_ch, idle_ev_tx, idle_mail_tx, nudge_tx, 0u64)
             }
         }
         let status = try {

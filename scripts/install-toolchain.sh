@@ -45,15 +45,31 @@ PKG_STAMP="$ROOT/pkg/.stamp"
 WANT_STAMP="${STAMP_VERSION}:${BIN_SHA256}:${SRC_SHA256}"
 
 CLEANUPS=()
+SWAP_BAK=""
+SWAP_DST=""
 cleanup() {
   local p
+  if [[ -n "$SWAP_BAK" && ( -e "$SWAP_BAK" || -L "$SWAP_BAK" ) ]]; then
+    if [[ -n "$SWAP_DST" && ! -e "$SWAP_DST" && ! -L "$SWAP_DST" ]]; then
+      if ! mv "$SWAP_BAK" "$SWAP_DST"; then
+        printf 'ERROR: interrupted swap could not restore %s; backup kept at %s\n' "$SWAP_DST" "$SWAP_BAK" >&2
+      fi
+    else
+      chmod -R u+w "$SWAP_BAK" 2>/dev/null || true
+      rm -rf "$SWAP_BAK"
+    fi
+    SWAP_BAK=""
+    SWAP_DST=""
+  fi
   for p in ${CLEANUPS[@]+"${CLEANUPS[@]}"}; do
-    [[ -n "$p" && -e "$p" ]] || continue
+    [[ -n "$p" && ( -e "$p" || -L "$p" ) ]] || continue
     chmod -R u+w "$p" 2>/dev/null || true
     rm -rf "$p"
   done
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 sha_check() {
   local want="$1" file="$2"
@@ -69,16 +85,26 @@ swap_dir() {
   local src="$1" dst="$2" parent bak=""
   parent="$(dirname "$dst")"
   mkdir -p "$parent"
-  if [[ -e "$dst" ]]; then
+  if [[ -e "$dst" || -L "$dst" ]]; then
     bak="$(mktemp -d "$parent/.swap-old.XXXXXX")"
     rmdir "$bak"
+    SWAP_DST="$dst"
+    SWAP_BAK="$bak"
     mv "$dst" "$bak"
-    CLEANUPS+=("$bak")
   fi
   if ! mv "$src" "$dst"; then
-    if [[ -n "$bak" && -e "$bak" ]]; then mv "$bak" "$dst" || true; fi
+    if [[ -n "$bak" && ( -e "$bak" || -L "$bak" ) ]]; then
+      if ! mv "$bak" "$dst"; then
+        printf 'ERROR: swap failed and rollback could not restore %s; backup kept at %s\n' "$dst" "$bak" >&2
+      fi
+    fi
+    SWAP_BAK=""
+    SWAP_DST=""
     exit 1
   fi
+  SWAP_BAK=""
+  SWAP_DST=""
+  if [[ -n "$bak" && ( -e "$bak" || -L "$bak" ) ]]; then CLEANUPS+=("$bak"); fi
 }
 
 FORCE=0
