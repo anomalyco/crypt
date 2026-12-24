@@ -4,7 +4,7 @@ namespace crypt
 /// serialized. Database handles and sockets stay on the I/O worker.
 pub enum Backend {
     Local { path: str, demo: bool }
-    Service { endpoint: str, grant: str }
+    Service { endpoint: str, grant: str, profile_dir: str = "" }
 }
 
 pub enum Work {
@@ -66,7 +66,7 @@ pub shareable extern service MailWake {
 pub fn backend(l: Launch) -> Option<Backend> needs { std.sys.Env, std.sys.Fs } {
     if l.service {
         let found = discover_service(l.profile)?
-        return .Some(.Service { endpoint: found.endpoint, grant: found.grant })
+        return .Some(.Service { endpoint: found.endpoint, grant: found.grant, profile_dir: found.profile_dir })
     }
     let path = store_path(l)?
     .Some(.Local { path, demo: l.demo })
@@ -703,7 +703,7 @@ pub fn serve_mail_with_idle(b: Backend, logins: Vec<SignIn>, auto_online: bool, 
         } catch {
             sqlite.SqliteError { .. } => { let _ = emit_mail(tx, host, .Stopped { fault: "Storage" }) }
         }
-        .Service { endpoint, grant } => loop {
+        .Service { endpoint, grant, .. } => loop {
             let fault = try {
                 service_loop(endpoint, grant, rx, tx, host)?
                 break
