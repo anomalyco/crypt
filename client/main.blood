@@ -349,14 +349,26 @@ pub fn main() -> u8 {
                     } catch { sqlite.SqliteError { .. } => false }
                     if !valid { std.sys.Stdio.eprintln("Cannot open this mailbox with this version of Crypt."); return 1 }
                 }
-                return start_client(l, b)
+                let launched = l.clone()
+                if launched.profile.len() == 0 && launched.mode is .Mcp {
+                    launched.profile = std.path.parent(path) ?? ""
+                }
+                return start_client(launched, b)
             }
         }
         if attach is .Some((ep, grant)) {
             let attached = move l
+            if attached.profile.len() == 0 && attached.mode is .Mcp {
+                if b is .Local { path, .. } && path != ":memory:" { attached.profile = std.path.parent(path) ?? "" }
+            }
             if attached.mode is .Window { attached.service = true }
-            return start_client(attached, .Service { endpoint: ep, grant })
+            let ap = attached.profile.clone()
+            return start_client(attached, .Service { endpoint: ep, grant, profile_dir: ap })
         }
-        start_client(l, b)
+        let launched = l.clone()
+        if launched.profile.len() == 0 && launched.mode is .Mcp {
+            if b is .Service { profile_dir, .. } && profile_dir.len() > 0 { launched.profile = profile_dir.clone() }
+        }
+        start_client(launched, b)
     }
 }

@@ -412,6 +412,10 @@ pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool,
         }
         ot_bin = found
     }
+    if demo && (hooks || hooks_port != 0) {
+        std.sys.Stdio.eprintln("--hooks and --hooks-port cannot be used with --demo.")
+        return 2
+    }
     let eff_hooks_port = hooks_port
     if tunnel && eff_hooks_port == 0 && profile_dir.len() > 0 {
         let hcfg = match hooks_load_checked(profile_dir) {
@@ -434,7 +438,8 @@ pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool,
         let .Some(fresh) = svc_new_secret() else { return 2 }
         fresh
     }
-    if profile_dir.len() > 0 { svc_remove_left(profile_dir) }
+    let reg_dir = if demo { "" } else { profile_dir.clone() }
+    if reg_dir.len() > 0 { svc_remove_left(reg_dir) }
     let commands = std.sync.Channel.new<depot.Ask>(1)
     let answers = std.sync.Channel.new<depot.Reply>(1)
     let idle_ctl_ch = std.sync.Channel.new<IdleCtl>(16)
@@ -450,7 +455,7 @@ pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool,
     let idle_mail_tx = idle_mail_ch.sink()
     let nudge_tx = nudge_ch.sink()
     let run_idle = !demo && !offline
-    let hooks_dir = if hooks || want_hooks_listener { profile_dir.clone() } else { "" }
+    let hooks_dir = if (hooks || want_hooks_listener) && reg_dir.len() > 0 { reg_dir.clone() } else { "" }
     let code: u8 = scope(max_concurrency = 4) {
         let store = fork {
             provide { provider.NativeMailWire } {
@@ -483,7 +488,7 @@ pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool,
             }
         }
         let status = try {
-            bind_mail(profile_dir, grant, port, eff_hooks_port, want_hooks_listener, ot_bin, tunnel_profile, mut web, nudge_ch, requests, answers)?
+            bind_mail(reg_dir, grant, port, eff_hooks_port, want_hooks_listener, ot_bin, tunnel_profile, mut web, nudge_ch, requests, answers)?
         } catch { std.sys.IoError { .. } => 1u8 }
         idle_ctl_tx.close()
         idle_ev_ch.close()
