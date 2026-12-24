@@ -43,8 +43,9 @@ priv fn service_command(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: A
 /// Recording the intent first matters: a crash after committing the command
 /// but before recording its reply must return Stale rather than run it again.
 fn service_result(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync, mut compat: ApiCompat,
-                       profile_dir: str, demo: bool, mut run: ServiceCheck, mut probe: provider.GmailLink, ask: depot.Ask) -> depot.Reply
+                       profile_dir: str, demo: bool, mut run: ServiceCheck, mut probe: provider.GmailLink, ask: depot.Ask, mut replayed: bool) -> depot.Reply
     needs { NativeKeychain, provider.MailWire, std.sys.Clock, sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    replayed = false
     if ask.resume != 0 { return check_resume(mut db, logins, mut run, mut probe, ask)? }
     if ask.command == "" { return depot.Reply { result: "" } }
     if ask.key == "" { return service_command(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, ask, "")? }
@@ -56,14 +57,24 @@ fn service_result(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSyn
     post.exec(mut db, "INSERT OR IGNORE INTO service_requests(intent, at_ms) VALUES(?1, ?2)",
         [.Text(key.clone()), .UInt(now)])?
     if post.get_int(mut db, "SELECT changes()", [])? == 0 {
+        replayed = true
         let prior = post.find_text(mut db, "SELECT answer FROM service_requests WHERE intent = ?1", [.Text(key)])?
         return depot.Reply { result: prior ?? "{\"err\":\"Stale\"}" }
     }
-    let reply = service_command(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, ask, key)?
-    // A large response needn't be duplicated in the profile. Retain its
-    // marker so a reconnecting client knows to read the current state.
-    // A pending diagnostic completes its receipt after the last step.
-    if reply.result != "" && reply.result.len() <= 1_048_576 {
+    let reply = try {
+        service_command(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, ask, key.clone())?
+    } catch {
+        err => {
+            if bridge_is_busy(err.kind) {
+                let _ = try post.exec(mut db, "DELETE FROM service_requests WHERE intent = ?1", [.Text(key)])
+            }
+            fail err
+        }
+    }
+    // Do not poison an idempotency key with a transient Busy refusal.
+    if reply.result == "{\"err\":\"Busy\"}" {
+        let _ = try post.exec(mut db, "DELETE FROM service_requests WHERE intent = ?1", [.Text(key)])
+    } else if reply.result != "" && reply.result.len() <= 1_048_576 {
         try {
             post.exec(mut db, "UPDATE service_requests SET answer = ?2 WHERE intent = ?1",
                 [.Text(key), .Text(reply.result.clone())])?
@@ -148,8 +159,9 @@ priv fn server_owner(path: str, demo: bool, auto_online: bool, offline: bool, in
             let turn = autosync_tick(mut db, mut logins, mut sched, profile_dir, wall_ms())?
             tick_changed = turn.changed
         }
-        let reply = service_result(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, mut probe, command)?
-        if !demo { kc_on_command_done(mut db, profile_dir, command.command, reply.result) }
+        let replayed = false
+        let reply = service_result(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, mut probe, command, mut replayed)?
+        if !demo && !replayed { kc_on_command_done(mut db, profile_dir, command.command, reply.result) }
         let _ = idle_drain(idle_ev, mut sched, wall_ms())
         let end_path = post.path_state(db)
         idle_reconcile(mut idle_state, idle_ctl, logins, sched.enabled && !demo && !offline && !end_path.offline() && !end_path.limited())

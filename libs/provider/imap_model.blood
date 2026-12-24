@@ -312,10 +312,11 @@ pub fn imap_seen(fetch: ImapFetch) -> Option<ImapSeen> {
 }
 
 /// Whether `flag` may be stored for good in this mailbox: selected read-write, UIDs that
-/// persist, and the flag (or "\\*") among its PERMANENTFLAGS.
+/// persist, and the flag among its PERMANENTFLAGS (or "\\*" for non-system custom keywords).
 pub fn imap_can_store(mailbox: ImapMailbox, flag: str) -> bool {
+    let is_system = flag.starts_with("\\")
     !mailbox.read_only && !mailbox.uid_not_sticky
-        && (imap_has_flag(mailbox.permanent_flags, flag) || imap_has_flag(mailbox.permanent_flags, "\\*"))
+        && (imap_has_flag(mailbox.permanent_flags, flag) || (!is_system && imap_has_flag(mailbox.permanent_flags, "\\*")))
 }
 
 /// Durable IMAP progress for one mailbox, kept by the caller as the text "validity:high:modseq".

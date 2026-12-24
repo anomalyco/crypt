@@ -61,7 +61,28 @@ fn record_delivery(mut db: sqlite.Db, p: post.Parcel, answer: provider.Delivery,
         .NotSent(e) => later_attempt(e, now)
         .Rejected(f) => .Rejected(refusal_reason(f))
     }
-    let _ = post.delivery_settle(mut db, p.id, p.attempt, outcome, now)?
+    let tries: u64 = 0
+    loop {
+        let step: SettleRetry = try {
+            let _ = post.delivery_settle(mut db, p.id, p.attempt, outcome, now)?
+            .Done
+        } catch {
+            sqlite.SqliteError { kind, extended, offset, message } => {
+                let e = sqlite.SqliteError { kind, extended, offset, message: message.clone() }
+                if !bridge_is_busy(kind) { fail e }
+                .SqlBusy { err: e }
+            }
+            post.Fault { kind: .Busy, .. } => .FaultBusy { err: post.Fault { kind: .Busy } }
+            _ => ?
+        }
+        match move step {
+            .Done => break
+            .SqlBusy { err } => if tries >= SETTLE_BUSY_RETRIES { fail err }
+            .FaultBusy { err } => if tries >= SETTLE_BUSY_RETRIES { fail err }
+        }
+        tries += 1
+        settle_busy_pause(tries)
+    }
     if answer is .Accepted { .. } { result.delivered += 1; return true }
     result.unresolved += 1
     false

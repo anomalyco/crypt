@@ -331,13 +331,13 @@ pub fn gmail_check(call: GmailCall, reply: http.FetchReply) fails { ProviderErro
     fail .Provider(issue)
 }
 
-// Reads request a projection. An empty response is an object with all the projected fields
-// absent, not a JSON syntax error. Shape errors include only names we supplied and indices.
+// Reads request a projection and always return a JSON object (at minimum `{}`); an empty body
+// fails closed so a truncated response never looks like an empty listing or history.
 fn gmailc_object(call: GmailCall, reply: http.FetchReply) -> std.json.Value fails { ProviderError } {
     gmail_check(call, reply)?
     let name: str = call.name()
-    if !call.is_write() && std.json.skip_ws(reply.body, 0) == reply.body.len() {
-        return json_parse(b"{}", name)?
+    if std.json.skip_ws(reply.body, 0) == reply.body.len() {
+        fail .Provider(ProviderFailure.shape("$name (the answer): empty"))
     }
     let obj: std.json.Value = json_parse(reply.body, name) ?? std.json.Value.Null
     if !(obj is .Object { .. }) { fail .Provider(ProviderFailure.shape("$name (the answer): invalid")) }

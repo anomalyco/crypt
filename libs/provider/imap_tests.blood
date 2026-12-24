@@ -77,7 +77,9 @@ test "imapf_read_take ignores mismatched RFC822.SIZE, caps actual bytes, and rej
             bodies: [ImapBody { section: "", origin: .Some(0), data: .Some(b"From: a@b\r\n\r\nhi".to_vec()) }],
         }],
     }
-    assert imapf_read_take(mut r, done)?
+    // Short ranged literal below over-reported RFC822.SIZE probes offset 15, then finishes on empty EOF.
+    assert !imapf_read_take(mut r, done)?
+    assert imapf_read_take(mut r, ImapDone { kind: .FetchRaw, status: .Ok, fetched: [ImapFetch { uid: .Some(7), bodies: [ImapBody { section: "", origin: .Some(15), data: .Some([]) }] }] })?
     assert r.raw.bytes.len() == 15
 
     // Actual bytes exceeding max_bytes fail .Limit even when RFC822.SIZE is tiny.
@@ -107,6 +109,32 @@ test "imapf_read_take ignores mismatched RFC822.SIZE, caps actual bytes, and rej
     }
     let bad_empty = try { let _ = imapf_read_take(mut r_empty, done_empty)?; false } catch { ProviderError.Provider { .. } => true, _ => ? }
     assert bad_empty
+
+    // Missing or NIL BODY[] at offset > 0 must fail instead of returning EOF.
+    let r_nil = ImapRead.new(ImapPlace { mailbox: "INBOX", key: "INBOX", validity: 1 }, 10, 100)
+    r_nil.set_chunk(4)
+    assert !imapf_read_take(mut r_nil, ImapDone { kind: .FetchRaw, status: .Ok, fetched: [ImapFetch { uid: .Some(10), size: .Some(8), bodies: [ImapBody { section: "", origin: .Some(0), data: .Some(b"abcd".to_vec()) }] }] })?
+    let nil_err = try { let _ = imapf_read_take(mut r_nil, ImapDone { kind: .FetchRaw, status: .Ok, fetched: [ImapFetch { uid: .Some(10), bodies: [ImapBody { section: "", origin: .Some(4), data: .None }] }] })?; false } catch { ProviderError.Provider { .. } => true, _ => ? }
+    assert nil_err
+    let miss_err = try { let _ = imapf_read_take(mut r_nil, ImapDone { kind: .FetchRaw, status: .Ok, fetched: [ImapFetch { uid: .Some(10) }] })?; false } catch { ProviderError.Provider { .. } => true, _ => ? }
+    assert miss_err
+    // Short second chunk below RFC822.SIZE probes next offset, then finishes on explicit empty literal.
+    assert !imapf_read_take(mut r_nil, ImapDone { kind: .FetchRaw, status: .Ok, fetched: [ImapFetch { uid: .Some(10), bodies: [ImapBody { section: "", origin: .Some(4), data: .Some(b"ef".to_vec()) }] }] })?
+    assert imapf_read_take(mut r_nil, ImapDone { kind: .FetchRaw, status: .Ok, fetched: [ImapFetch { uid: .Some(10), bodies: [ImapBody { section: "", origin: .Some(6), data: .Some([]) }] }] })?
+    assert r_nil.raw.bytes.len() == 6
+    // NIL past EOF (offset >= RFC822.SIZE) also completes cleanly.
+    let r_eof_nil = ImapRead.new(ImapPlace { mailbox: "INBOX", key: "INBOX", validity: 1 }, 11, 100)
+    r_eof_nil.set_chunk(4)
+    assert !imapf_read_take(mut r_eof_nil, ImapDone { kind: .FetchRaw, status: .Ok, fetched: [ImapFetch { uid: .Some(11), size: .Some(4), bodies: [ImapBody { section: "", origin: .Some(0), data: .Some(b"abcd".to_vec()) }] }] })?
+    assert imapf_read_take(mut r_eof_nil, ImapDone { kind: .FetchRaw, status: .Ok, fetched: [ImapFetch { uid: .Some(11), bodies: [ImapBody { section: "", origin: .Some(4), data: .None }] }] })?
+
+    // PERMANENTFLAGS wildcard \* permits custom keywords only, not omitted system flags.
+    let mb = ImapMailbox { read_only: false, permanent_flags: ["\\*"] }
+    assert !imap_can_store(mb, "\\Seen")
+    assert !imap_can_store(mb, "\\Flagged")
+    assert !imap_can_store(mb, "\\Deleted")
+    assert imap_can_store(mb, "$$Important")
+    assert imap_can_store(ImapMailbox { read_only: false, permanent_flags: ["\\Seen"] }, "\\Seen")
 }
 
 test "ImapSession.login requires TLS, rejects LOGINDISABLED, and quotes credentials (#73)" {
@@ -142,4 +170,13 @@ test "ImapSession.login requires TLS, rejects LOGINDISABLED, and quotes credenti
     let _ = ok2.take_output()
     ok2.receive(b"A1 OK logged in\r\n")?
     assert ok2.state() == .Authenticated
+}
+
+
+test "gmail_pull_page rejects empty HTTP 200 body instead of returning empty complete reset" {
+    let reply = http.FetchReply { status: 200u16, headers: "", body: [], final_url: "" }
+    let rejected = try { let _ = gmail_pull_page("list:100:", reply)?; false } catch { ProviderError.Provider { .. } => true, _ => ? }
+    assert rejected
+    let ok = gmail_pull_page("list:100:", http.FetchReply { status: 200u16, headers: "", body: b"{}".to_vec(), final_url: "" })?
+    assert ok.changes.len() == 0 && ok.end is .Complete(_)
 }

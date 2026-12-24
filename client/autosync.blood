@@ -71,21 +71,23 @@ pub fn autosync_backoff_ms(failures: u32) -> u64 {
 }
 
 /// Read `auto_sync` directly from the profile's settings file (`<db_path>.json`).
-/// Returns `true` when absent, unreadable, or in-memory.
+/// Returns `true` when absent or in-memory; fails closed (`false`) when present but unreadable or malformed.
 pub fn autosync_enabled_for_path(db_path: str) -> bool needs { std.sys.Fs } {
     if db_path == "" || db_path == ":memory:" { return true }
     let prefs_path = "${db_path}.json"
     let raw = try {
         let st = std.sys.Fs.stat(prefs_path)?
-        if !(st.kind is .File) || st.len > 8_388_608 { return true }
+        if !(st.kind is .File) || st.len > 8_388_608 { return false }
         std.sys.Fs.read_text(prefs_path)?
     } catch {
-        std.sys.IoError { .. } => return true
-        std.Malformed { .. } => return true
+        std.sys.IoError { kind, .. } => return kind is .NotFound
+        std.Malformed { .. } => return false
     }
     let v = std.json.decode_value_bytes(raw, 16) ?? std.json.Value.Null
+    if !(v is .Object { .. }) { return false }
+    if !mcpc_has(v, "auto_sync") { return true }
     if field(v, "auto_sync") is .Bool { value } { return value }
-    true
+    false
 }
 
 /// Create a fresh scheduler seeded with the profile's `auto_sync` preference and startup time.
@@ -424,30 +426,21 @@ priv fn account_blocked_trouble(mut db: sqlite.Db, account: str) -> bool
 priv fn has_due_outbox(mut db: sqlite.Db, account: str, now_ms: u64) -> bool
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     // Matches `dl_DUE` in libs/post/delivery.blood; excludes `submitting`, `uncertain`,
-    // `unconfirmed`, and diagnostic `send_runs` rows so ambiguous sends never auto-replay.
+    // `unconfirmed`, and `send_checks` rows so delivery tests wait for explicit release.
     post.has_row(mut db, "SELECT 1 FROM outbox WHERE account=?1
         AND ((state='held' AND (due_ms<=?2 OR (waiting='' AND due_ms>?2+10000)))
              OR (state='scheduled' AND due_ms<=?2))
-        AND NOT EXISTS (SELECT 1 FROM send_runs WHERE op=outbox.id)
+        AND NOT EXISTS (SELECT 1 FROM send_checks WHERE op=outbox.id)
         LIMIT 1", [.Text(account.clone()), .UInt(now_ms)])?
 }
 
-/// Count ripe queued intents older than the 10s Undo grace period. Returns 0 when held for a
-/// mass destructive trash burst (`> 50` queued `trash` intents in a single op) so the user can
-/// review and apply them explicitly in MailboxChanges.
-priv fn is_mass_trash_held(mut db: sqlite.Db, account: str) -> bool
-    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    post.has_row(mut db, "SELECT 1 FROM intents
-        WHERE account=?1 AND state='queued' AND verb='trash'
-        GROUP BY op HAVING count(*) > ?2 LIMIT 1",
-        [.Text(account.clone()), .UInt(AUTOSYNC_CHANGE_BATCH)])?
-}
-
+/// Count ripe queued intents older than the 10s Undo grace period (mass-trash ops with >50
+/// queued trash/move-to-trash intents are excluded per-op inside `intents_ripe_summary` so
+/// unrelated intents continue syncing while the burst waits for explicit review).
 priv fn ripe_intent_count(mut db: sqlite.Db, account: str, now_ms: u64) -> u64
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     if now_ms < AUTOSYNC_UNDO_GRACE_MS { return 0 }
     let cutoff = now_ms - AUTOSYNC_UNDO_GRACE_MS
-    if is_mass_trash_held(mut db, account)? { return 0 }
     let (count, _) = post.intents_ripe_summary(mut db, account, cutoff, AUTOSYNC_CHANGE_BATCH)?
     count
 }
@@ -686,7 +679,7 @@ pub fn autosync_next_wake(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSyn
         if login.send && rights.queue {
             let out_due = post.find_int(mut db, "SELECT min(CASE WHEN state='held' AND waiting='' AND due_ms>?2+10000 THEN ?2 ELSE due_ms END)
                 FROM outbox WHERE account=?1 AND state IN ('held','scheduled')
-                AND NOT EXISTS (SELECT 1 FROM send_runs WHERE op=outbox.id)",
+                AND NOT EXISTS (SELECT 1 FROM send_checks WHERE op=outbox.id)",
                 [.Text(account.clone()), .UInt(now)])?
             if out_due is .Some(ms) {
                 let due_u = if ms < 0 { 0u64 } else { ms.to_u64() }
@@ -694,7 +687,7 @@ pub fn autosync_next_wake(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSyn
                 at = min_nonzero(at, target)
             }
         }
-        if login.write && rights.write && !is_mass_trash_held(mut db, account)? {
+        if login.write && rights.write {
             let (_, oldest) = post.intents_ripe_summary(mut db, account, 0, 1)?
             if oldest is .Some(ms) && ms > 0 {
                 let ripe_at = ms + AUTOSYNC_UNDO_GRACE_MS

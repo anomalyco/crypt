@@ -95,7 +95,7 @@ fn gmaildr_copy(obj: std.json.Value, prefix: str) -> GmailDraftCopy fails { Prov
 /// cannot be read would pass for "that message is in no draft".
 pub fn gmail_draft_listing(reply: http.FetchReply) -> GmailDraftListing fails { ProviderError } {
     gmail_check(GmailCall.DraftList { page: "" }, reply)?
-    if std.json.skip_ws(reply.body, 0) == reply.body.len() { return GmailDraftListing {} }
+    if std.json.skip_ws(reply.body, 0) == reply.body.len() { fail .Provider(ProviderFailure.shape("drafts.list (the answer): empty")) }
     let obj: std.json.Value = json_parse(reply.body, "drafts.list")?
     if !(obj is .Object { .. }) { fail .Provider(ProviderFailure.shape("drafts.list (the answer): invalid")) }
     let drafts: Vec<GmailDraftCopy> = []
