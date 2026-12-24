@@ -99,6 +99,7 @@ pub fn prefs_json(s: Shell) -> str { find_prefs_json(prefs_encode(s.prefs), s.fi
 pub fn apply_prefs(mut s: Shell, json: str) -> bool {
     let v = try { std.json.decode_value_bytes(json, 16)? } catch { std.json.Bad { .. } => return false }
     if !(v is .Object { .. }) { return false }
+    if mcpc_has(v, "auto_sync") && !(field(v, "auto_sync") is .Bool { .. }) { return false }
     prefs_decode_value(mut s.prefs, v)
     s.find.saved = find_prefs_saved_value(v)
     let m = metrics(s)

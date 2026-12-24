@@ -555,6 +555,7 @@ pub struct ImapRead {
     stage: ImapfReadStage = .Start
     raw: ImapRaw = ImapRaw {}
     first: bool = true
+    probing: bool = false
 }
 
 /// Fails `.Limit` once the message proves larger than `max_bytes`.
@@ -613,16 +614,16 @@ fn imapf_read_take(mut f: ImapRead, done: ImapDone) -> bool fails { ProviderErro
         // A literal larger than the session keeps is skipped on the wire, never truncated.
         if done.skipped > 0 { fail .Limit }
         if !listed { fail .Gone }
-        // The message is there but no bytes came: past its end that is the end, at its start
-        // the answer cannot be used.
-        if offset == 0 { fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]")) }
-        return true
+        // Only an explicit empty literal (or an empty/omitted reply to an explicit EOF probe past
+        // offset 0) signals EOF; a missing BODY[] during normal fetch fails so prefixes are never cached.
+        if f.probing && offset > 0 { return true }
+        fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]"))
     }
     // RFC822.SIZE is untrusted (servers such as Outlook.com can over- or under-report it).
     // Actual octets are strictly bounded at `f.max_bytes` above; rely on IMAP literal framing and EOF.
     if !data_seen {
-        if offset == 0 { fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]")) }
-        return true
+        if offset > 0 && (f.probing || (f.raw.size is .Some(sz) && offset >= sz)) { return true }
+        fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]"))
     }
     if offset == 0 && got == 0 && !(f.raw.size is .Some(0)) {
         fail .Provider(ProviderFailure.reply("IMAP FETCH", "BODY[]"))
@@ -630,7 +631,10 @@ fn imapf_read_take(mut f: ImapRead, done: ImapDone) -> bool fails { ProviderErro
     // No origin: the server sent the message whole. Exactly one chunk's worth cannot be told
     // from an unlabelled part.
     if ranged {
-        if got == f.chunk { return false }
+        if got == f.chunk { f.probing = false; return false }
+        if got > 0 {
+            if f.raw.size is .Some(sz) && f.raw.bytes.len() < sz { f.probing = true; return false }
+        }
     } else if got == f.chunk {
         fail .Protocol
     }
