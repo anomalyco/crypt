@@ -1,0 +1,26 @@
+namespace provider
+
+test "imapd_stream_hard_ms respects opt-in stream_ms without overriding tighter total_ms (#1)" {
+    // Default stream_ms == 0 preserves total_ms (even when total_ms < idle_ms).
+    assert imapd_stream_hard_ms(WireLimits { idle_ms: 10_000, total_ms: 20_000 }) == 20_000
+    assert imapd_stream_hard_ms(WireLimits { total_ms: 5_000 }) == 5_000
+    assert imapd_stream_hard_ms(WireLimits {}) == 600_000
+
+    // Zero total_ms, idle_ms, or write_ms disables waiting immediately.
+    assert imapd_stream_hard_ms(WireLimits { total_ms: 0, stream_ms: 600_000 }) == 0
+    assert imapd_stream_hard_ms(WireLimits { idle_ms: 0, stream_ms: 600_000 }) == 0
+    assert imapd_stream_hard_ms(WireLimits { write_ms: 0, stream_ms: 600_000 }) == 0
+
+    // Opt-in stream_ms extends listings up to stream_ms while each read stays capped at idle_ms.
+    let w = WireLimits { connect_ms: 15_000, write_ms: 20_000, idle_ms: 30_000, total_ms: 45_000, stream_ms: 600_000 }
+    assert imapd_stream_hard_ms(w) == 600_000
+    assert imapd_stream_hard_ms(WireLimits { total_ms: 900_000, stream_ms: 600_000 }) == 900_000
+
+    let start_ns: u64 = 1_000_000_000_000
+    let hard_by: u64 = wire_deadline(start_ns, imapd_stream_hard_ms(w))
+    let t120: u64 = wire_deadline(start_ns, 120_000)
+    assert wire_wait_ms(t120, hard_by, w.idle_ms) == 30_000
+    assert wire_wait_ms(t120, hard_by, w.write_ms) == 20_000
+    assert wire_wait_ms(wire_deadline(start_ns, 595_000), hard_by, w.idle_ms) == 5_000
+    assert wire_wait_ms(hard_by, hard_by, w.idle_ms) == 0
+}

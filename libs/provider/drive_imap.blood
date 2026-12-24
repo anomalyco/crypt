@@ -1,7 +1,7 @@
 /// The verified IMAPS link driver over `MailWire`.
 ///
 /// Runs `ImapSession` and the wave-1 flows (`ImapPrepare`, `ImapSync`, `ImapRead`, `ImapApply`)
-/// synchronously on one implicit-TLS connection with a single deadline per public operation.
+/// synchronously on one implicit-TLS connection with per-chunk write/idle limits and one total deadline (or `stream_ms` for streaming listings).
 /// Every buffer carrying sign-in or command bytes is wiped once taken; a write in flight when
 /// the stream fails comes back as `Outcome.Uncertain` and is never repeated; a dead link never
 /// writes again; and linear ownership closes the underlying connection at most and at least once.
@@ -9,6 +9,12 @@ namespace provider
 
 const IMAPD_LOGOUT_MS: u64 = 3000
 const IMAPD_LOGOUT_TURNS: u64 = 8
+/// Overall deadline in ms for a streaming IMAP listing (`sync` / `list`): uses `stream_ms` when
+/// larger than `total_ms`, keeping `total_ms` intact for callers that leave `stream_ms == 0`.
+fn imapd_stream_hard_ms(wire: WireLimits) -> u64 {
+    if wire.total_ms == 0 || wire.idle_ms == 0 || wire.write_ms == 0 { return 0 }
+    std.num.max<u64>(wire.total_ms, wire.stream_ms)
+}
 
 /// One signed-in, implicit-TLS IMAP connection owned linearly until `close`.
 pub linear struct ImapLink {
@@ -148,7 +154,10 @@ fn imapd_start(mut l: ImapLink, sign_in: SignIn, by: u64) needs { MailWire, std.
             imapd_await_ok(mut l, by)?
         }
     }
-    let _folders: Vec<ImapFolder> = imapd_prepare(mut l, by)?
+    let list_by: u64 = if l.wire.stream_ms > l.wire.total_ms {
+        wire_deadline(std.sys.Clock.now(), imapd_stream_hard_ms(l.wire))
+    } else { by }
+    let _folders: Vec<ImapFolder> = imapd_prepare(mut l, list_by)?
 }
 
 /// Open a verified implicit-TLS IMAP link to `server`, authenticate with `sign_in`, negotiate
@@ -192,17 +201,20 @@ pub fn ImapLink.folders(l: ImapLink) -> Vec<ImapFolder> {
     l.folders.clone()
 }
 
-/// Refresh and replace the link's folder listing.
+/// Refresh and replace the link's folder listing. Each write chunk and read stays bounded by
+/// `write_ms` / `idle_ms`, with the overall listing capped by `max(total_ms, stream_ms)`.
 pub fn ImapLink.list(mut l: ImapLink) -> Vec<ImapFolder> needs { MailWire, std.sys.Clock } fails { ProviderError } {
     if !l.alive() { fail imapd_cause(l) }
-    let by: u64 = wire_deadline(std.sys.Clock.now(), l.wire.total_ms)
+    let by: u64 = wire_deadline(std.sys.Clock.now(), imapd_stream_hard_ms(l.wire))
     imapd_prepare(mut l, by)?
 }
 
-/// Reconcile `mailbox` against `checkpoint` and `known` rows under one operation deadline.
+/// Reconcile `mailbox` against `checkpoint` and `known` rows. `wire_send` and `wire_recv` cap
+/// each chunk at `write_ms` and each silence at `idle_ms`; the whole listing stays under
+/// `max(total_ms, stream_ms)` so steadily streaming servers finish past short `total_ms` values.
 pub fn ImapLink.sync(mut l: ImapLink, mailbox: str, key: str, checkpoint: str, known: Vec<ImapSeen>) -> ImapSynced needs { MailWire, std.sys.Clock } fails { ProviderError } {
     if !l.alive() { fail imapd_cause(l) }
-    let by: u64 = wire_deadline(std.sys.Clock.now(), l.wire.total_ms)
+    let hard_by: u64 = wire_deadline(std.sys.Clock.now(), imapd_stream_hard_ms(l.wire))
     let flow: ImapSync = ImapSync.new(mailbox, key, checkpoint, known)
     loop {
         let step: Option<ImapSynced> = try {
@@ -212,7 +224,7 @@ pub fn ImapLink.sync(mut l: ImapLink, mailbox: str, key: str, checkpoint: str, k
         }
         match move step {
             .Some(synced) => break synced,
-            .None => imapd_turn(mut l, by),
+            .None => imapd_turn(mut l, hard_by),
         }
     }
 }
