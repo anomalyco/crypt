@@ -200,7 +200,7 @@ fn send_picked(mut db: sqlite.Db, sessions: Vec<SignIn>, pick: post.DeliveryPick
         let login = session.clone()
         login.write = false
         try {
-            if post.path_state(mut db)?.path == "Offline" { fail post.offline() }
+            if post.path_state(db).offline() { fail post.offline() }
             let _ = exchange_mail(mut db, login, false, .Some(pick.clone()))?
         } catch {
             post.Fault { kind, provider, reason, seconds } => return post.err_text(post.Fault {

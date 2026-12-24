@@ -203,8 +203,8 @@ fn autosync_request(mut db: sqlite.Db, mut logins: Vec<SignIn>, sched: AutoSync,
     let scan = std.json.Cursor.new(command)
     let check = if (scan.next_field() ?? .None) is .Some(f) { f.key_eq("CheckNow") } else { false }
     if !check || !sched.enabled { return connected_request(mut db, mut logins, command) }
-    let path = post.path_state(mut db)?
-    if path.path == "Offline" || path.limited() { return connected_request(mut db, mut logins, command) }
+    let path = post.path_state(db)
+    if path.offline() || path.limited() { return connected_request(mut db, mut logins, command) }
     let target = match field(json_value(command), "CheckNow") {
         .Str { value } => value.clone()
         _ => ""
@@ -673,8 +673,8 @@ pub fn autosync_next_wake(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSyn
     needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError } {
     if !sched.enabled || logins.len() == 0 { return base_due }
     let now = wall_ms()
-    let path = post.path_state(mut db)?
-    if path.path == "Offline" { return base_due }
+    let path = post.path_state(db)
+    if path.offline() { return base_due }
     let at = base_due
     let limited = path.limited()
     for login in logins {
@@ -725,8 +725,8 @@ pub fn autosync_tick(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: Auto
     if !sched.enabled || logins.len() == 0 {
         return AutoTurn { next_ms: now_ms + sched.interval_ms }
     }
-    let path = post.path_state(mut db)?
-    if path.path == "Offline" {
+    let path = post.path_state(db)
+    if path.offline() {
         return AutoTurn { next_ms: now_ms + sched.interval_ms }
     }
     let limited = path.limited()
@@ -757,8 +757,8 @@ pub fn autosync_tick_interactive(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut
     if !sched.enabled || logins.len() == 0 || rx.is_closed() {
         return AutoTurn { next_ms: now_ms + sched.interval_ms }
     }
-    let path = post.path_state(mut db)?
-    if path.path == "Offline" {
+    let path = post.path_state(db)
+    if path.offline() {
         return AutoTurn { next_ms: now_ms + sched.interval_ms }
     }
     let limited = path.limited()

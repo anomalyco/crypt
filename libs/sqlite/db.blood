@@ -9,9 +9,29 @@ pub enum OpenMode {
     Memory,
 }
 
+/// Per-connection live network path (never persisted to the database file).
+@derive(Copy, Eq)
+pub enum ConnPath {
+    Unknown
+    Offline
+    Constrained
+    Metered
+    Unmetered
+}
+
+/// Per-connection ephemeral worker state owned linearly by `Db` (freed on `Db.close`),
+/// replacing SQLite `TEMP` tables for `bsqlite` compatibility and eliminating SQL overhead.
+pub struct ConnState {
+    pub path: ConnPath = .Unknown
+    pub override_on: bool = false
+    pub active: bool = false
+    pub recent: Map<str, u64> = Map.new()
+}
+
 // Db and Stmt are linear structs, so ownership classifies them as Pinned (neither Portable nor Shareable).
 pub linear struct Db {
     priv raw: u64,
+    pub conn: ConnState = ConnState {},
 }
 
 /// Whether `path` is SQLite's in-memory database spelling. It names a database, never a file:
@@ -130,7 +150,7 @@ priv fn configure(raw: u64, mode: OpenMode) -> () needs { SqliteSys } fails { Sq
 /// Uses sqlite3_close_v2: live statements retain the connection until their finalization.
 /// No SQLITE_BUSY handle is discarded; callers must still close every linear Stmt.
 pub fn Db.close(move db: Db) needs { SqliteSys } fails { SqliteError } {
-    let Db { raw } = db
+    let Db { raw, conn: _ } = db
     check_rc(0u64, sys_close(raw))?
 }
 

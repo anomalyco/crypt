@@ -77,8 +77,8 @@ priv fn prepared_input(command: str, args: std.json.Value) -> PreparedImap fails
 priv fn prepared_dial(mut db: sqlite.Db, login: SignIn)
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { post.Fault, sqlite.SqliteError, provider.ProviderError } {
-    let path = post.path_state(mut db)?
-    if path.path == "Offline" { fail post.offline() }
+    let path = post.path_state(db)
+    if path.offline() { fail post.offline() }
     if path.limited() { fail post.refusal("Unavailable", "limitedNetwork") }
     let server = provider.MailServer { host: login.host.clone(), port: login.port }
     let auth = login_auth(login.username, login.secret, false)

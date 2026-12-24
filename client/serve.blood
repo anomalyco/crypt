@@ -120,8 +120,8 @@ priv fn server_owner(path: str, demo: bool, auto_online: bool, offline: bool, in
     let sched = autosync_start(path, wall_ms())
     if offline || demo { sched.enabled = false }
     let idle_state = IdleState {}
-    let init_path = post.path_state(mut db)?
-    idle_reconcile(mut idle_state, idle_ctl, logins, sched.enabled && !demo && !offline && init_path.path != "Offline" && !init_path.limited())
+    let init_path = post.path_state(db)
+    idle_reconcile(mut idle_state, idle_ctl, logins, sched.enabled && !demo && !offline && !init_path.offline() && !init_path.limited())
     let age = InboxAge {}
     advance_mail(mut db, mut age, 1)?
     let first = post.run(mut db, "\"Directory\"", wall_ms())?
@@ -151,8 +151,8 @@ priv fn server_owner(path: str, demo: bool, auto_online: bool, offline: bool, in
         let reply = service_result(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, mut probe, command)?
         if !demo { kc_on_command_done(mut db, profile_dir, command.command, reply.result) }
         let _ = idle_drain(idle_ev, mut sched, wall_ms())
-        let end_path = post.path_state(mut db)?
-        idle_reconcile(mut idle_state, idle_ctl, logins, sched.enabled && !demo && !offline && end_path.path != "Offline" && !end_path.limited())
+        let end_path = post.path_state(db)
+        idle_reconcile(mut idle_state, idle_ctl, logins, sched.enabled && !demo && !offline && !end_path.offline() && !end_path.limited())
         due = autosync_next_wake(mut db, logins, sched, next_mail(mut db, mut age)?)?
         let latest = post.revision(mut db)?
         reply.changed = latest != revision || reply.changed || tick_changed

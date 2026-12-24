@@ -148,7 +148,7 @@ fn local_changes(mut db: sqlite.Db, mut logins: Vec<SignIn>, ask: ChangeRequest)
                 return "{\"ok\":{\"MailboxChanges\":{}}}"
             }
             if !ask.enabled || pending == 0 { return "{\"err\":\"Stale\"}" }
-            if post.path_state(mut db)?.path == "Offline" { return "{\"err\":\"Offline\"}" }
+            if post.path_state(db).offline() { return "{\"err\":\"Offline\"}" }
             let result = Transfer { change_limit: std.num.min<u64>(pending, CHANGE_BATCH) }
             if login.kind == "gmail" {
                 let link = provider.gmail_open(provider.GMAIL_API, provider.WireLimits {})?

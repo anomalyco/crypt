@@ -894,7 +894,6 @@ priv fn ctl_contacts(profile: str, args: Vec<str>) -> u8
         let raw = try {
             let db = sqlite.Db.open_readonly(db_path)?
             defer { sqlite.Db.close(move db) ?? () }
-            post.init_path(mut db)?
             post.run(mut db, cmd, wall_ms())?
         } catch { _ => return ctl_contacts_cmd(profile, cmd, false) }
         let rows = field(field(json_value(raw), "ok"), "Contacts")
@@ -976,7 +975,6 @@ priv fn ctl_contacts(profile: str, args: Vec<str>) -> u8
             let raw = try {
                 let db = sqlite.Db.open_readonly(db_path)?
                 defer { sqlite.Db.close(move db) ?? () }
-                post.init_path(mut db)?
                 post.run(mut db, cmd, wall_ms())?
             } catch { _ => return ctl_err("could not read contacts database") }
             word(field(json_value(raw), "ok"), "Vcard")

@@ -74,8 +74,8 @@ fn google_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, move entry: Google
     if demo || host == 0 || !letter.mailbox_valid(address) || !login_part(address, 320) || entry.ticket == 0 {
         return google_error("Invalid")
     }
-    let path = post.path_state(mut db) catch { _ => return google_error("Storage") }
-    if path.path == "Offline" { return google_error("Offline") }
+    let path = post.path_state(db)
+    if path.offline() { return google_error("Offline") }
     if path.limited() { return google_error("Limited") }
     let server = "gmail.googleapis.com"
     let account = login_account("gmail", server, 443, address, address)

@@ -113,8 +113,8 @@ fn microsoft_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, move entry: Mic
         return microsoft_error("MsRedeem")
     }
     if !provider.ms_client_id_ok(entry.app) { return microsoft_error("MsApp") }
-    let path = post.path_state(mut db) catch { _ => return microsoft_error("Storage") }
-    if path.path == "Offline" { return microsoft_error("Offline") }
+    let path = post.path_state(db)
+    if path.offline() { return microsoft_error("Offline") }
     if path.limited() { return microsoft_error("Limited") }
     let server: str = provider.MS_IMAP_HOST.clone()
     let user = std.text.ascii_lower_str(address)
