@@ -210,7 +210,7 @@ fn window_sign_in(mut db: sqlite.Db, mut logins: Vec<SignIn>, ticket: u64, addre
     // Authenticate before registering an account. A failed reconnect must
     // never replace another login already serving the window.
     try {
-        let _ = transfer_mail(mut db, login, true)?
+        verify_sign_in(mut db, login)?
     } catch {
         provider.ProviderError.Authorization => return "{\"err\":\"SignInNeeded\"}"
         provider.ProviderError.Tls => return "{\"err\":\"Tls\"}"
@@ -267,25 +267,36 @@ fn setup_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, d
     let secret = entry.secret.reveal()
     let answer = window_sign_in(mut db, mut logins, entry.ticket, entry.address, entry.host, entry.port, entry.username, secret)
     if answer == "{\"ok\":\"Configured\"}" {
+        let saved = true
         if profile_dir != "" {
             let had_prev = false
-            let stored = match kc_load_silent(profile_dir, account) {
-                .Ok { value: prev } => { had_prev = true; prev }
-                _ => StoredSecret {}
+            let prev_opt: Option<StoredSecret> = match kc_load_silent(profile_dir, account) {
+                .Ok { value: prev } => { had_prev = true; .Some(prev) }
+                .Missing => .Some(StoredSecret {})
+                .Error { why } => if why == "keychainMalformed" { .Some(StoredSecret {}) } else { .None }
+                .Locked | .Denied => if kc_crypt_is_missing(profile_dir, account) { .Some(StoredSecret {}) } else { .None }
             }
-            stored.kind = "imap"
-            stored.account = account.clone()
-            stored.secret = secret
-            stored.host = entry.host.clone()
-            stored.port = entry.port
-            stored.tls = "tls"
-            stored.user = entry.username.clone()
-            if !had_prev { stored.write = true }
-            if kc_save(profile_dir, stored.clone()) {
-                let _ = kc_meta_put(mut db, stored, entry.address, "", wall_ms()) catch { _ => () }
+            match move prev_opt {
+                .Some(stored) => {
+                    stored.kind = "imap"
+                    stored.account = account.clone()
+                    stored.secret = secret
+                    stored.host = entry.host.clone()
+                    stored.port = entry.port
+                    stored.tls = "tls"
+                    stored.user = entry.username.clone()
+                    if !had_prev { stored.write = true }
+                    if kc_save(profile_dir, stored.clone()) {
+                        saved = try { kc_meta_put(mut db, stored, entry.address, "", wall_ms())?; true } catch { _ => false }
+                    } else {
+                        saved = false
+                    }
+                }
+                .None => { saved = false }
             }
         }
-        return "{\"ok\":\"Configured\",\"reading\":${std.json.encode(account)}}"
+        let sf = if saved { "" } else { ",\"saved\":false" }
+        return "{\"ok\":\"Configured\",\"reading\":${std.json.encode(account)}${sf}}"
     }
     answer
 }
@@ -342,28 +353,40 @@ fn setup_smtp(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, mut 
             post.Fault { .. } => return "{\"err\":\"Stale\"}"
             _ => return "{\"err\":\"Offline\"}"
         }
+        let saved = true
         if profile_dir != "" {
-            let stored = match kc_load_silent(profile_dir, login.account) {
-                .Ok { value: prev } => prev
-                _ => StoredSecret {
-                    kind: login.kind.clone(), account: login.account.clone(), secret: login.secret.clone(),
-                    host: login.host.clone(), port: login.port, tls: "tls", user: login.username.clone(),
-                    write: login.write,
-                }
+            let fresh_smtp = StoredSecret {
+                kind: login.kind.clone(), account: login.account.clone(), secret: login.secret.clone(),
+                host: login.host.clone(), port: login.port, tls: "tls", user: login.username.clone(),
+                write: login.write,
             }
-            stored.account = login.account.clone()
-            stored.smtp_host = login.smtp_host.clone()
-            stored.smtp_port = login.smtp_port
-            stored.smtp_tls = if want_starttls { "starttls" } else { "tls" }
-            stored.smtp_user = login.smtp_username.clone()
-            stored.smtp_secret = login.smtp_secret.clone()
-            stored.send = true
-            if kc_save(profile_dir, stored.clone()) {
-                let _ = kc_meta_put(mut db, stored, login.address, "", wall_ms()) catch { _ => () }
+            let prev_opt: Option<StoredSecret> = match kc_load_silent(profile_dir, login.account) {
+                .Ok { value: prev } => .Some(prev)
+                .Missing => .Some(move fresh_smtp)
+                .Error { why } => if why == "keychainMalformed" { .Some(move fresh_smtp) } else { .None }
+                .Locked | .Denied => if kc_crypt_is_missing(profile_dir, login.account) { .Some(move fresh_smtp) } else { .None }
+            }
+            match move prev_opt {
+                .Some(stored) => {
+                    stored.account = login.account.clone()
+                    stored.smtp_host = login.smtp_host.clone()
+                    stored.smtp_port = login.smtp_port
+                    stored.smtp_tls = if want_starttls { "starttls" } else { "tls" }
+                    stored.smtp_user = login.smtp_username.clone()
+                    stored.smtp_secret = login.smtp_secret.clone()
+                    stored.send = true
+                    if kc_save(profile_dir, stored.clone()) {
+                        saved = try { kc_meta_put(mut db, stored, login.address, "", wall_ms())?; true } catch { _ => false }
+                    } else {
+                        saved = false
+                    }
+                }
+                .None => { saved = false }
             }
         }
         logins[i] = move login
-        return "{\"ok\":\"Configured\",\"sending\":${std.json.encode(entry.rejoin)}}"
+        let sf = if saved { "" } else { ",\"saved\":false" }
+        return "{\"ok\":\"Configured\",\"sending\":${std.json.encode(entry.rejoin)}${sf}}"
     }
     "{\"err\":\"NotConnected\"}"
 }

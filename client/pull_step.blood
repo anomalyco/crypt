@@ -162,6 +162,23 @@ priv fn pull_command_name_conflicts(name: str) -> bool {
         || name == "RequestKeychainAccess" || name == "AdoptClientNow" || name == "RunSendCheck"
 }
 
+/// True when a conflicting command represents an explicit account removal, sign-out, or manual sync.
+pub fn pull_work_cancels_initial(work: Work) -> bool {
+    let cmd = match work {
+        .CheckIncoming | .SetAutoSync { .. } => return true
+        .Command { json } => json.clone()
+        .ServiceAsk { ask } => ask.command.clone()
+        _ => return false
+    }
+    let name = match json_value(cmd) {
+        .Str { value } => value
+        .Object { keys, .. } => if keys.len() > 0 { keys.get(0).clone() } else { "" }
+        _ => ""
+    }
+    name == "Remove" || name == "DisableGoogleWrites" || name == "SignOut"
+        || name == "CheckNow" || name == "CheckNew" || name == "Sync" || name == "SyncPages"
+}
+
 priv fn pull_command_conflicts(command: str) -> bool {
     let parsed = json_value(command)
     match parsed {
@@ -381,6 +398,7 @@ pub fn active_pull_begin(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: 
     }
     match move opened {
         .Ok((has_more, next_active)) => {
+            autosync_clear_reset(mut sched, account)
             let done_now = next_active is .None
             active_pull_replace(mut active, move next_active)
             if done_now {

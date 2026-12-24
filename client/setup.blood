@@ -500,7 +500,23 @@ pub fn setup_finish(mut s: Shell, ticket: u64, result: str) {
             s.prefs_open = false
         }
         red_refresh(mut s)
-        if here {
+        if reading != "" {
+            if s.prefs.auto_sync {
+                s.automatic = true
+                s.next_incoming = 1
+            } else {
+                if !s.native.initial_pulls.contains(reading) { s.native.initial_pulls.push(reading.clone()) }
+            }
+        }
+        let saved = !(field(reply, "saved") is .Bool { value: false })
+        if !saved {
+            let msg = if reading == "" {
+                "Sending enabled for this session only — could not save credentials to keychain."
+            } else {
+                "Signed in for this session only — could not save credentials to keychain."
+            }
+            s.say(msg, .Warn, "", .Nothing, 8000)
+        } else if here {
             if google {
                 s.say(if rejoined { "Signed in with Google" } else { "Google account added" }, .Quiet, "", .Nothing, 4000)
             } else if microsoft {

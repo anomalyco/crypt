@@ -41,6 +41,7 @@ pub struct AccountPace {
     flush_failures: u32 = 0
     idle_active: bool = false
     nudged: bool = false
+    allow_reset: bool = false
 }
 
 pub struct AutoSync {
@@ -48,6 +49,7 @@ pub struct AutoSync {
     interval_ms: u64 = AUTOSYNC_INTERVAL_MS
     started_ms: u64 = 0
     cursor: u64 = 0
+    pending_wake: u64 = 0
     paces: Vec<AccountPace> = []
 }
 
@@ -136,6 +138,23 @@ pub fn autosync_nudge(mut sched: AutoSync, account: str) {
     sched.paces[idx].next_sync_ms = 1
     sched.paces[idx].nudged = true
     sched.paces[idx].failures = 0
+}
+
+/// Permit the next pull opened for `account` (after sign-in/reconnect) to recover an expired checkpoint.
+pub fn autosync_allow_reset(mut sched: AutoSync, account: str) {
+    if account == "" { return }
+    let idx = pace_index(mut sched, account)
+    sched.paces[idx].allow_reset = true
+}
+
+pub fn autosync_clear_reset(mut sched: AutoSync, account: str) {
+    if account == "" { return }
+    let idx = pace_index(mut sched, account)
+    sched.paces[idx].allow_reset = false
+}
+
+pub fn autosync_next_sync_ms(sched: AutoSync, account: str) -> u64 {
+    sync_due_at(sched, account)
 }
 
 /// Record whether `account` currently has a live IMAP IDLE watcher. Dropping from active to
@@ -415,7 +434,7 @@ priv fn autosync_refresh(mut db: sqlite.Db, mut login: SignIn, profile_dir: str,
     state
 }
 
-priv fn account_blocked_trouble(mut db: sqlite.Db, account: str) -> bool
+pub fn account_blocked_trouble(mut db: sqlite.Db, account: str) -> bool
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     post.has_row(mut db, "SELECT 1 FROM inbox_trouble WHERE account=?1 AND kind IN ('SignIn','Certificate','Storage','Keychain')",
         [.Text(account.clone())])?
@@ -628,7 +647,7 @@ pub fn autosync_pick_pull(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
             login.page_limit = 1
             login.item_limit = AUTOSYNC_PULL_ITEMS
             login.background = true
-            login.head_only = has_cp
+            login.head_only = has_cp && !sched.paces[pre_idx].allow_reset
             login.skip_meta = login.kind == "gmail" && has_cp && last_meta != 0 &&
                 now_ms < last_meta + AUTOSYNC_META_INTERVAL_MS
             return .Some(move login)
@@ -660,6 +679,7 @@ priv fn autosync_pull_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
         _ => false
     }
     if ok {
+        autosync_clear_reset(mut sched, account)
         pull_record_ok(mut sched, account, kind, skip_meta, !complete, now_ms)
     } else {
         pull_record_err(mut sched, account, now_ms)
@@ -671,7 +691,14 @@ priv fn autosync_pull_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
 /// with `base_due` (from `next_mail`). Clamped away from `now` so callers never busy-spin.
 pub fn autosync_next_wake(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSync, base_due: u64) -> u64
     needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError } {
-    if !sched.enabled || logins.len() == 0 { return base_due }
+    if !sched.enabled || logins.len() == 0 {
+        if logins.len() == 0 || sched.pending_wake == 0 { return base_due }
+        let p = post.path_state(db)
+        if p.offline() || p.limited() { return base_due }
+        let at0 = min_nonzero(base_due, sched.pending_wake)
+        let now0 = wall_ms()
+        return if at0 != 0 && at0 <= now0 { now0 + AUTOSYNC_MIN_RETRY_MS } else { at0 }
+    }
     let now = wall_ms()
     let path = post.path_state(db)
     if path.offline() { return base_due }
