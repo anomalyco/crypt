@@ -553,7 +553,6 @@ pub fn init(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteE
     init_filing(mut db)?
     org_init(mut db)?
     init_activity(mut db)?
-    init_path(mut db)?
     init_senders(mut db)?
     init_continued(mut db)?
     init_draft_remote(mut db)?

@@ -168,8 +168,8 @@ fn window_sign_in(mut db: sqlite.Db, mut logins: Vec<SignIn>, ticket: u64, addre
             port == 0 || !login_part(user, 512) || !login_part(secret, 32768) {
         return "{\"err\":\"Invalid\"}"
     }
-    let live = post.path_state(mut db) catch { _ => return "{\"err\":\"Storage\"}" }
-    if live.path == "Offline" { return "{\"err\":\"Offline\"}" }
+    let live = post.path_state(db)
+    if live.offline() { return "{\"err\":\"Offline\"}" }
     if live.limited() { return "{\"err\":\"Limited\"}" }
     let account = login_account("imap", host, port, user, address)
     let slot = logins.len()
@@ -309,8 +309,8 @@ fn setup_smtp(mut db: sqlite.Db, mut logins: Vec<SignIn>, profile_dir: str, mut 
         a.smtp.port != entry.port.to_u32() || !sec_ok || a.smtp.user != entry.username) {
         return "{\"err\":\"Stale\"}"
     }
-    let live = post.path_state(mut db) catch { _ => return "{\"err\":\"Storage\"}" }
-    if live.path == "Offline" { return "{\"err\":\"Offline\"}" }
+    let live = post.path_state(db)
+    if live.offline() { return "{\"err\":\"Offline\"}" }
     for i in 0..logins.len() {
         if logins[i].account != entry.rejoin || logins[i].kind != "imap" { continue }
         if logins[i].oauth { return "{\"err\":\"Invalid\"}" }

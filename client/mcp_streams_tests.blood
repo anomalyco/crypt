@@ -36,6 +36,23 @@ priv fn stream_test_mailbox(rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEv
     rx.close()
 }
 
+priv fn stream_test_seed_events(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, now: u64, prefix: str, count: u64) {
+    let i: u64 = 1
+    while i <= count {
+        let end = std.num.min<u64>(i + 199, count)
+        let sql = std.bytes.Bytes.new()
+        sql.push_str("INSERT INTO watch_events (account, kind, at_ms, message, thread) VALUES ")
+        let j = i
+        while j <= end {
+            if j > i { sql.push_str(",") }
+            sql.push_str("('a','message.new',${now},'${prefix}${j}','${prefix}')")
+            j += 1
+        }
+        stream_test_sql(tx, rx, std.text.from_utf8_lossy(sql.view_of()))
+        i = end + 1
+    }
+}
+
 priv fn stream_test_sql(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, sql: str) {
     let .Some(reply) = exchange(tx, rx, .Command { json: "sql ${sql}" }) else { assert false; return }
     assert reply == "{\"ok\":true}"
@@ -258,16 +275,14 @@ test "event stream pages by 20, caps each turn at 1000 rows, and resets on mailb
             let all = AgentPolicy {}
             let now = STREAM_TEST_MS
             let mailbox = fork { stream_test_mailbox(commands, replies) }
-            stream_test_sql(tx, events, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 45)
-                INSERT INTO watch_events (account, kind, at_ms, message, thread) SELECT 'a', 'message.new', ${now}, 'p' || i, 'p' FROM n")
+            stream_test_seed_events(tx, events, now, "p", 45)
 
             let streams: Vec<McpStream> = []
             let pages = stream_test_open(tx, events, mut streams, "1", stream_test_params("mail.message.received", "{}", ",\"cursor\":\"0\""))
             assert pages.len() == 4 && length(stream_test_items(pages[1])) == 20 && length(stream_test_items(pages[3])) == 5
             assert pages[1].contains("\"cursor\":\"20\"") && pages[2].contains("\"cursor\":\"40\"") && pages[3].contains("\"cursor\":\"45\"")
 
-            stream_test_sql(tx, events, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1500)
-                INSERT INTO watch_events (account, kind, at_ms, message, thread) SELECT 'a', 'message.new', ${now}, 'long' || i, 'long' FROM n")
+            stream_test_seed_events(tx, events, now, "long", 1500)
             let long: Vec<McpStream> = []
             let first_part = stream_test_open(tx, events, mut long, "1", stream_test_params("mail.message.received", "{}", ",\"cursor\":\"45\""))
             assert first_part.len() == 51 && first_part[50].contains("\"cursor\":\"1045\"")

@@ -745,8 +745,8 @@ pub fn q_directory(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out
     out.obj()
     out.field_bool("keep_draft_copy", true)
     out.field_bool("repairing", false)
-    let live = path_state(mut db)?
-    out.field_text("network", live.path)
+    let live = path_state(db)
+    out.field_text("network", live.path.word())
     out.field_bool("download_anyway", live.override_on)
     out.field_bool("auto_images", detail_setting(mut db, DETAIL_AUTO_IMAGES)?)
     out.field_bool("disk_full", false)
@@ -788,7 +788,7 @@ pub fn q_directory(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out
         out.field_int("of_about", n_msgs)
         out.field_null("eta")
         if options.remote && live.limited() && (a.caught_up == 0 || a.caught_up < a.streams) {
-            out.field_text("paused", if live.path == "Constrained" { "lowDataMode" } else { "meteredNetwork" })
+            out.field_text("paused", if live.path == .Constrained { "lowDataMode" } else { "meteredNetwork" })
         } else { out.field_null("paused") }
         out.field_null("missing_since")
         out.end_obj()
@@ -876,7 +876,7 @@ pub fn q_directory(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out
 
         out.key("prefetch")
         out.obj()
-        out.field_text("path", if live.override_on && (live.path == "Metered" || live.path == "Constrained") { "Unmetered" } else { live.path })
+        out.field_text("path", if live.override_on && (live.path == .Metered || live.path == .Constrained) { "Unmetered" } else { live.path.word() })
         out.field_int("targets", 0)
         out.field_int("ready", 0)
         out.field_int("messages", 0)

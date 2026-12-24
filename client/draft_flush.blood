@@ -199,8 +199,8 @@ fn clean_drafts(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str) -> str
 fn upload_draft(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str, id: str, revision: i64) -> str
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } {
     try {
-        let live = post.path_state(mut db)?
-        if live.path == "Offline" { fail post.offline() }
+        let live = post.path_state(db)
+        if live.offline() { fail post.offline() }
         if live.limited() { fail post.refusal("Unavailable", "limitedNetwork") }
         if !post.draft_can_save(mut db, account, id, revision, wall_ms())? { fail post.stale() }
         let scope = post.DraftScope.Save { id: id.clone(), revision }

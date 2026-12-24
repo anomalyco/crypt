@@ -661,7 +661,6 @@ pub fn in_remove(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: 
     exec(mut db, "DELETE FROM ops WHERE NOT EXISTS (SELECT 1 FROM op_items i WHERE i.op = ops.id) AND NOT EXISTS (SELECT 1 FROM op_labels l WHERE l.op = ops.id)", [])?
     exec(mut db, "DELETE FROM org_pin_items WHERE account = ?1", [.Text(account.clone())])?
     exec(mut db, "DELETE FROM org_pin_ops WHERE NOT EXISTS (SELECT 1 FROM org_pin_items i WHERE i.op = org_pin_ops.id)", [])?
-    exec(mut db, "DELETE FROM temp.mail_recent WHERE account=?1", [.Text(account.clone())])?
     exec(mut db, "DELETE FROM accounts WHERE id = ?1", [.Text(account.clone())])?
     let _ = bump(mut db)?
     out.text("Removed")

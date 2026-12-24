@@ -529,8 +529,10 @@ pub fn org_message_in_inbox(mut db: sqlite.Db, account: str, message: str) -> bo
 /// Dates the conversation's inbox row by its 'returned' record in `org_snoozes` now. Call it
 /// right after writing that record; from then on the `org_slot_lift` trigger keeps it so.
 pub fn org_lift(mut db: sqlite.Db, account: str, thread: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    exec(mut db, "UPDATE slots SET date = (SELECT z.returned_ms FROM org_snoozes z WHERE z.account = ?1 AND z.thread = ?2) WHERE mailbox = ?3 AND account = ?1 AND thread = ?2 AND EXISTS (SELECT 1 FROM org_snoozes z WHERE z.account = ?1 AND z.thread = ?2 AND z.state = 'returned' AND z.returned_ms > slots.date)",
-        [.Text(account.clone()), .Text(thread.clone()), .Text(mailbox_id(account, "inbox"))])?
+    let .Some(ret_ms) = find_int(mut db, "SELECT returned_ms FROM org_snoozes WHERE account = ?1 AND thread = ?2 AND state = 'returned' LIMIT 1",
+        [.Text(account.clone()), .Text(thread.clone())])? else { return }
+    exec(mut db, "UPDATE slots SET date = ?4 WHERE mailbox = ?3 AND account = ?1 AND thread = ?2 AND date < ?4",
+        [.Text(account.clone()), .Text(thread.clone()), .Text(mailbox_id(account, "inbox")), .Int(ret_ms)])?
 }
 
 /// The organizer's commands that change the store: each runs in a write transaction.

@@ -29,9 +29,9 @@ fn check_login(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str, sending: 
     fail post.refusal("Permission", "signInNeeded")
 }
 
-fn check_network(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, post.Fault } {
-    let path = post.path_state(mut db)?
-    if path.path == "Offline" { fail post.offline() }
+fn check_network(db: sqlite.Db) fails { post.Fault } {
+    let path = post.path_state(db)
+    if path.offline() { fail post.offline() }
     if path.limited() { fail post.refusal("Unavailable", "limitedNetwork") }
 }
 
@@ -50,7 +50,7 @@ fn check_start(mut db: sqlite.Db, sessions: Vec<SignIn>, mut run: ServiceCheck, 
     let reply = post.want_bool(c.value, "reply")?
     let sender = post.want_text(c.value, if reply { "to" } else { "from" })?
     let peer = post.want_text(c.value, if reply { "from" } else { "to" })?
-    check_network(mut db)?
+    check_network(db)?
     let _ = check_login(mut db, sessions, sender, true)?
     let _ = check_login(mut db, sessions, peer, false)?
     let now = wall_ms()
@@ -94,7 +94,7 @@ fn check_step_run(mut db: sqlite.Db, sessions: Vec<SignIn>, mut run: ServiceChec
     let now = wall_ms()
     let due = run.pick.due_ms.to_u64()
     if now > due + 120_000 || now + 10000 < due { fail post.stale() }
-    check_network(mut db)?
+    check_network(db)?
     let from = check_login(mut db, sessions, run.pick.account, run.phase == TestPhase.Held)?
     let to = check_login(mut db, sessions, run.peer, false)?
     if post.sc_mailbox(sessions[to].address) != item.recipient { fail post.stale() }

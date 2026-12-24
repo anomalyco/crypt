@@ -65,7 +65,6 @@ test "local_command and bridge_after_step survive a locked database without cras
         post.init(mut wal_locker)?
         let rw = sqlite.Db.open(wal_path, .ReadWrite { create: false })?
         defer { sqlite.Db.close(move rw) ?? () }
-        post.init_path(mut rw)?
         rw.exec("PRAGMA busy_timeout = 0")?
         wal_locker.exec("BEGIN EXCLUSIVE")?
         let busy = local_command(mut rw, "{\"SetAutoImages\":true}")
@@ -82,7 +81,6 @@ test "local_command and bridge_after_step survive a locked database without cras
         let _ = del_locker.query_text("PRAGMA journal_mode = DELETE", [])?
         let ro = sqlite.Db.open_readonly(del_path)?
         defer { sqlite.Db.close(move ro) ?? () }
-        post.init_path(mut ro)?
         ro.exec("PRAGMA busy_timeout = 0")?
         del_locker.exec("BEGIN EXCLUSIVE")?
         let before_ms = wall_ms()

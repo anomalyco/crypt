@@ -48,10 +48,12 @@ test "prune trims watch_events, arrivals, terminal intents, returned snoozes, an
         assert in_store(mut db, m, PRUNE_OLD, true)?
         let .Some(rid) = message_rid(mut db, "a", "m1")? else { assert false; return }
         // Insert 5,005 old arrivals and watch_events; prune must keep exactly 5,000 and preserve sqlite_sequence.
-        exec(mut db, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5004)
-            INSERT INTO arrivals(rid, arrived_ms) SELECT ?1, ?2 FROM n", [.Int(rid), .UInt(PRUNE_OLD)])?
-        exec(mut db, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5004)
-            INSERT INTO watch_events(account, kind, at_ms) SELECT 'a', 'message.sent', ?1 FROM n", [.UInt(PRUNE_OLD)])?
+        db.exec("BEGIN")?
+        for _i in 0..5004u64 {
+            exec(mut db, "INSERT INTO arrivals(rid, arrived_ms) VALUES (?1, ?2)", [.Int(rid), .UInt(PRUNE_OLD)])?
+            exec(mut db, "INSERT INTO watch_events(account, kind, at_ms) VALUES ('a', 'message.sent', ?1)", [.UInt(PRUNE_OLD)])?
+        }
+        db.exec("COMMIT")?
         // Returned snooze on a thread still in :inbox is kept; one outside :inbox is pruned.
         exec(mut db, "INSERT INTO org_snoozes(account, thread, until_ms, at_ms, label, state, returned_ms)
             VALUES ('a', 't1', ?1, ?1, 'L', 'returned', ?1)", [.UInt(PRUNE_OLD)])?
@@ -63,8 +65,11 @@ test "prune trims watch_events, arrivals, terminal intents, returned snoozes, an
             VALUES ('a', 't2', ?1, ?1, 'L', 'returned', ?1)", [.UInt(PRUNE_OLD)])?
 
         // Ops kept within 500 retain their terminal intents; screened ops are preserved even past 500.
-        exec(mut db, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 503)
-            INSERT INTO ops(id, kind, verb, at_ms) SELECT i, 'mail', 'read', ?1 FROM n", [.UInt(PRUNE_OLD)])?
+        db.exec("BEGIN")?
+        for i in 1..504i64 {
+            exec(mut db, "INSERT INTO ops(id, kind, verb, at_ms) VALUES (?1, 'mail', 'read', ?2)", [.Int(i), .UInt(PRUNE_OLD)])?
+        }
+        db.exec("COMMIT")?
         exec(mut db, "INSERT INTO intents(account, op, rid, cid, verb, state, created_ms, settled_ms) VALUES
             ('a', 1, ?1, 1, 'read', 'done', ?2, ?2),
             ('a', 2, ?1, 1, 'read', 'done', ?2, ?2),
