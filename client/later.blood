@@ -33,7 +33,6 @@ pub const LATER_TOO_MANY: str = "Select 50 or fewer to set a reminder."
 
 /// A conversation waiting in Reminders as the service lists it (`Snoozes`), with what its row
 /// says once its summary is read (`Summaries`).
-@derive(Clone)
 pub struct LaterItem {
     key: Key = Key {}
     /// When it comes back to the inbox (UTC ms).
@@ -44,7 +43,6 @@ pub struct LaterItem {
 }
 
 /// One time the Remind me menu offers: its words ("Tomorrow") and the instant (UTC ms).
-@derive(Clone)
 pub struct LaterChoice {
     title: str = ""
     at_ms: i64 = 0

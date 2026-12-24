@@ -1,8 +1,7 @@
 namespace crypt
 
-priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.WindowShell) -> u8
-    needs { provider.NativeMail, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Sleep } {
+priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window) -> u8
+    needs { provider.NativeMail, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let authorized: Vec<str> = []
     let incoming: Vec<str> = []
     let writable: Vec<str> = []
@@ -178,8 +177,7 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
 }
 
 fn start_client(l: Launch, b: Backend) -> u8
-    needs { provider.NativeMail, provider.MailWire, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Sleep, std.sys.Signals } {
+    needs { provider.NativeMail, provider.MailWire, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals } {
     if l.mode is .Pull | .Flush {
         let .Local { path, .. } = b else { return 2 }
         return provider_run(path, l.mode is .Pull, l.retry)
@@ -195,7 +193,7 @@ fn start_client(l: Launch, b: Backend) -> u8
         return run_server(path, demo, logins, auto_online, l.offline, l.port, l.web_dir, l.no_web, l.allow_hosts, l.hooks, l.hooks_port, l.tunnel, l.tunnel_profile)
     }
     if !(l.mode is .Window | .Capture) {
-        let headless = ui.WindowShell.headless(.Dark)
+        let headless = ui.Window.headless(.Dark)
         return run_client(l, b, logins, mut headless)
     }
     let mode = if l.mode is .Capture {
@@ -203,7 +201,7 @@ fn start_client(l: Launch, b: Backend) -> u8
     } else {
         ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: 420.0, min_h_pt: 380.0 }
     }
-    let sh = ui.WindowShell.open(l.width, l.height, WINDOW_TITLE, .Dark, mode)
+    let sh = ui.Window.open(l.width.to_f32(), l.height.to_f32(), WINDOW_TITLE, .Dark, mode)
     if !sh.is_open() { std.sys.Stdio.eprintln("Could not open the native window."); return 3 }
     defer sh.close()
     fonts_install(mut sh)
@@ -213,12 +211,12 @@ fn start_client(l: Launch, b: Backend) -> u8
 /// The profile is held by something that is no window. An agent's helper lets go of it seconds after its last question:
 /// wait for that. One from before 0.3.2 never does: after some seconds it is asked to leave.
 priv fn profile_wait(l: Launch, lock: std.os.Fd, path: str) -> AwakenClaim
-    needs { NativeDesktop, std.sys.Fs, std.sys.Sleep, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { NativeDesktop, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll } {
     let dir = std.path.parent(path) ?? ""
     for i in 0..100u64 {
         if i % 10 == 0 && dir.len() > 0 && svc_discover(dir) is .Some(_) { break }
         if i == 20 { helper_dismiss("${path}.lock") }
-        std.sys.Sleep.sleep(200_000_000)
+        std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000i64 })
         match awaken_claim(l, lock) {
             .Busy => ()
             other => return other
@@ -254,7 +252,7 @@ priv fn helper_dismiss(lock_path: str) needs { std.sys.Process } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.BlockingTasks, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys,
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys,
               provider.NativeMail, provider.NativeMailWire } {
         if ctl_should_run() { return ctl_main() }
         let .Some(l) = parse_launch() else { usage(); return 2 }

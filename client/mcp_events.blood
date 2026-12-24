@@ -6,7 +6,6 @@ pub const MCP_EVENTS_URI: str = "inbox://events"
 const MCP_EVENTS_PAGE: u64 = 100
 
 /// Tracks whether the current MCP stdio session is subscribed to `inbox://events`.
-@derive(Clone)
 pub struct McpEventsSub {
     active: bool = false
     cursor: i64 = 0

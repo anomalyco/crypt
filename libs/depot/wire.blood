@@ -219,7 +219,7 @@ fn read_envelope(text: [u8]) -> Envelope fails { std.json.Bad, std.Malformed } {
             if e.key == Word.Fits { e.intent = f.value.as_str()? }
         } else if f.key_eq("command") {
             e.commands += 1
-            if e.commands == 1 { e.command = std.bytes.to_str_view(f.value.raw()?)? }
+            if e.commands == 1 { e.command = std.bytes.to_str(f.value.raw()?)? }
         }
     }
     e.trailing = !c.at_end()

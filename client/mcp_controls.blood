@@ -136,7 +136,7 @@ pub fn mcp_controls_defs(mut out: post.Out) {
 /// Dispatches read/state and account/preference control tools.
 pub fn mcp_controls_call(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     cfg: McpConfig, policy: AgentPolicy, name: str, args: std.json.Value) -> McpCall
-    needs { std.sys.Fs, std.sys.Time, std.sys.Zone } {
+    needs { std.sys.Fs, std.sys.Clock } {
     match name {
         "current_view" => ctrl_current_view(cfg, policy, args)
         "read_morning_brief" => ctrl_morning_brief(tx, rx, policy, args)
@@ -245,7 +245,7 @@ priv fn ctrl_current_view(cfg: McpConfig, policy: AgentPolicy, args: std.json.Va
 }
 
 priv fn ctrl_morning_brief(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
-    policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Time, std.sys.Zone } {
+    policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Clock } {
     if !mcpc_only(args, ["account", "since_ms"]) { return .Invalid { sentence: "Unknown argument for read_morning_brief." } }
     let .Some(account) = mcpc_str(args, "account", 256) else { return .Invalid { sentence: "account must be a string." } }
     if account.len() > 0 && !agent_scope_allows(policy, account) {

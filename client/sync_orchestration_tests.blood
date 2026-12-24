@@ -93,7 +93,7 @@ test "intents_ripe_summary excludes blocked queued intents and intents_claim hon
 
 test "gmail_history emits Present without duplicate Placements for newly added messages" {
     let body = "{\"history\":[{\"id\":\"10\",\"messagesAdded\":[{\"message\":{\"id\":\"g1\",\"threadId\":\"t1\",\"labelIds\":[\"INBOX\",\"UNREAD\"]}}]}],\"historyId\":\"10\"}"
-    let reply = http.FetchReply { status: 200, headers: "", body: std.text.to_bytes(body), final_url: "" }
+    let reply = http.FetchReply { status: 200, headers: "", body: std.bytes.of_str(body), final_url: "" }
     let hist = provider.gmail_history(reply)?
     assert hist.changes.len() == 1
     assert match hist.changes[0] { .Present { key, .. } => key == "g1", _ => false }

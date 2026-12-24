@@ -10,7 +10,6 @@ pub const AGENT_ID_MAX: u64 = 64
 pub const AGENT_CLIENTS_MAX: u64 = 64
 
 /// Runtime configuration for one MCP connection or single `inboxctl tool` call.
-@derive(Clone)
 pub struct McpConfig {
     profile_dir: str = ""
     client_id: str = "default"
@@ -29,7 +28,7 @@ pub enum McpTier {
 }
 
 /// Parsed scope of an agent client: either all mail or an explicit allowlist of account/mailbox IDs.
-@derive(Clone, Eq)
+@derive(Eq)
 pub enum AgentScope {
     All
     Only { ids: Vec<str> }
@@ -38,7 +37,7 @@ pub enum AgentScope {
 pub fn AgentScope.is_all(s: AgentScope) -> bool { s is .All }
 
 /// Parsed MCP mailbox/scope argument (rejects empty strings and unknown `@`-prefixed scopes).
-@derive(Clone, Eq)
+@derive(Eq)
 pub enum MailboxTarget {
     Unified { name: str }
     LiveAccount { account: str }
@@ -47,7 +46,6 @@ pub enum MailboxTarget {
 }
 
 /// Stored policy for one agent client in `<profile_dir>/agents.json`.
-@derive(Clone)
 pub struct AgentPolicy {
     id: str = "default"
     allow_send: bool = false
@@ -59,7 +57,6 @@ pub struct AgentPolicy {
 }
 
 /// Snapshot of the active desktop view, persisted to `<profile_dir>/view_state.json`.
-@derive(Clone)
 pub struct ViewSnapshot {
     mailbox: str = "@inboxes"
     split: str = ""
@@ -78,7 +75,7 @@ pub fn fs_write_atomic_0600(path: str, data: str) -> bool needs { std.sys.Fs } {
     let raw_dir = std.path.parent(path) ?? ""
     let dir = if raw_dir.len() == 0 { "." } else { raw_dir }
     if leaf.len() == 0 { return false }
-    let bytes = std.text.to_bytes(data)
+    let bytes = std.bytes.of_str(data)
     let (pid, seed) = std.sys.Fs.temp_seed(leaf)
     for attempt: u64 in 0..64 {
         let tmp = std.os.temp_name(dir, leaf, pid, std.u64.wrapping_add(seed, attempt))

@@ -17,17 +17,11 @@ $manifest = Join-Path $IrDir 'MANIFEST.txt'
 if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { throw "Missing $manifest" }
 $manifestLines = @(Get-Content -LiteralPath $manifest)
 
-# Guard POSIX-only VACUUM INTO cleanup and switch sqlite shim.c off winsqlite3.h (which lacks localtime/utc).
+# Switch sqlite shim.c off winsqlite3.h (which lacks localtime/utc); POSIX staging guards live in libs/sqlite/shim.c.
 $shim = Join-Path $IrDir 'native\p0002\shim.c'
 if (-not (Test-Path -LiteralPath $shim -PathType Leaf)) { throw "Missing expected sqlite shim: $shim" }
 $origSrc = [IO.File]::ReadAllText($shim).Replace("`r`n", "`n")
 $src = $origSrc
-$sha = [Security.Cryptography.SHA256]::Create()
-try { $dig = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($origSrc))).Replace('-', '').ToLowerInvariant() }
-finally { $sha.Dispose() }
-if ($dig -eq 'e9368f53b188f62f129f4dd0adc7938f3e8745b748fd953774535f56c4ef6976') {
-    $src = $src -replace '(?ms)^( +)if \(staging != NULL\) \{\n.*?\n\1\}', "#ifndef _WIN32`n`$0`n#endif"
-}
 $hadWinHdr = $src -match '#include <winsqlite/winsqlite3\.h>'
 if ($hadWinHdr) {
     $src = $src -replace '#include <winsqlite/winsqlite3\.h>', '#include <sqlite3.h>'

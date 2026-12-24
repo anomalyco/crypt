@@ -11,7 +11,7 @@ priv fn hook_test_sig(key_bytes: [u8], id: str, ts: str, body: [u8]) -> str {
     mac.update(body)
     let out: [u8; 32] = [0; 32]
     mac.finish_into_wipe(mut out)
-    mac.disarm()
+    mac.wipe()
     let b64 = ""
     std.enc.push_base64(mut b64, out, 32, std.enc.Base64.Standard)
     "v1,${b64}"
@@ -80,7 +80,7 @@ test "hooks_load_checked distinguishes missing from corrupt or loose-mode webhoo
         if !std.os.windows() {
             let _ = try std.sys.Fs.remove(path)
             let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 420u32)?
-            let payload = std.text.to_bytes("{\"version\":1,\"hooks\":[]}")
+            let payload = std.bytes.of_str("{\"version\":1,\"hooks\":[]}")
             let _ = try std.sys.Fs.write_all(fd, payload.view_of())
             let _ = try std.sys.Fs.close(move fd)
             assert hooks_load_checked(dir) is .Err(_)

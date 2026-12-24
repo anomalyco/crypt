@@ -14,14 +14,14 @@ fn trail_test_do(mut s: Shell, act: Act) { let _ = reduce(mut s, act) }
 
 /// A press of a side button, as the native hooks report it.
 fn trail_test_press(mut s: Shell, button: i32) {
-    let e = ui.HostEvent { kind: MOUSE_NAV_EVENT, mods: 0, a: button, b: 0, t_ns: 0 }
+    let e = ui.engine.HostEvent { kind: MOUSE_NAV_EVENT, mods: 0, a: button, b: 0, t_ns: 0 }
     if trail_act(e) is .Some(act) { trail_test_do(mut s, act) }
 }
 
 fn trail_test_reads(s: Shell, id: str) -> bool { s.reader.open && s.reader.key.id == id }
 
 test "side buttons 3 and 4 are Back and Forward, and nothing else is" {
-    let e = ui.HostEvent { kind: MOUSE_NAV_EVENT, mods: 0, a: 3, b: 0, t_ns: 0 }
+    let e = ui.engine.HostEvent { kind: MOUSE_NAV_EVENT, mods: 0, a: 3, b: 0, t_ns: 0 }
     assert trail_act(e) is .Some(.TrailBack)
     e.a = 4
     assert trail_act(e) is .Some(.TrailForward)
@@ -30,7 +30,7 @@ test "side buttons 3 and 4 are Back and Forward, and nothing else is" {
         assert trail_act(e) is .None
     }
     e.a = 3
-    e.kind = ui.EV_DOWN
+    e.kind = ui.engine.EV_DOWN
     assert trail_act(e) is .None
 }
 

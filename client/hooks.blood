@@ -23,7 +23,6 @@ const HOOKS_RESEND_HOST: str = "api.resend.com"
 const HOOKS_NIGHTMAIL_DEFAULT_HOST: str = "nightmail.dev"
 const HOOKS_ROUTE_CHARS: str = "abcdefghijklmnopqrstuvwxyz0123456789"
 
-@derive(Clone)
 pub struct HookConfig {
     id: str = ""
     /// `"resend"`, `"cloudflare"`, or `"nightmail"`.
@@ -42,7 +41,6 @@ pub struct HookConfig {
     created_ms: u64 = 0
 }
 
-@derive(Clone)
 pub struct HooksFile {
     version: u64 = 1
     /// Saved 16-char lowercase route label so `https://<route>.<id>.opentunnel.xyz` stays stable.
@@ -307,7 +305,7 @@ priv fn hooks_ct_secret_eq(a: [u8], b: [u8]) -> bool {
     if a.len() == 0 || b.len() == 0 { return false }
     let da: [u8; 32] = std.crypto.sha256(a)
     let db: [u8; 32] = std.crypto.sha256(b)
-    tls.ct_eq(da, db)
+    std.crypto.ct_eq(da, db)
 }
 
 /// Verify `Authorization: Bearer <secret>` in constant time.
@@ -359,7 +357,7 @@ pub fn hooks_verify_standard_webhooks(secret: str, id: str, timestamp: str, sig_
     mac.update(b".")
     mac.update(raw_body)
     mac.finish_into_wipe(mut expected)
-    mac.disarm()
+    mac.wipe()
     // Wipe decoded key material from the scratch buffer.
     let key_mut = std.buf.slice_mut<u8>(mut key_buf, 0, key_len)
     for i in 0..key_len { key_mut[i] = 0 }
@@ -382,7 +380,7 @@ pub fn hooks_verify_standard_webhooks(secret: str, id: str, timestamp: str, sig_
         } catch { std.Malformed { .. } => continue }
         if got_len == 32 {
             let got_slice: [u8] = std.buf.slice<u8>(got_buf, 0, 32)
-            if tls.ct_eq(got_slice, expected) { matched = true }
+            if std.crypto.ct_eq(got_slice, expected) { matched = true }
         }
     }
     matched
@@ -926,7 +924,7 @@ priv fn hooks_handle_cloudflare(mut db: sqlite.Db, cfg: HookConfig, req: depot.H
 /// Verify and ingest one incoming `POST /hooks/<provider>/<id>` request on the SQLite owner.
 /// Returns `(http_status, json_body, changed)`.
 pub fn hooks_handle(mut db: sqlite.Db, profile_dir: str, req: depot.HookRequest) -> (u16, str, bool)
-    needs { NativeKeychain, provider.NativeMail, provider.MailWire, sqlite.SqliteSys, std.sys.Clock, std.sys.Time, std.sys.Fs }
+    needs { NativeKeychain, provider.NativeMail, provider.MailWire, sqlite.SqliteSys, std.sys.Clock, std.sys.Fs }
     fails { sqlite.SqliteError } {
     if profile_dir.len() == 0 { return (404, "{\"error\":\"not_found\"}", false) }
     let file = match hooks_load_checked(profile_dir) {

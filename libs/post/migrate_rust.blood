@@ -49,8 +49,8 @@ pub fn migrate_report_json(r: MigrateReport) -> str {
 
 priv const MIG_FILE_LIMIT: u64 = 67_108_864
 
-priv fn mig_now_ms() -> u64 needs { std.sys.Time } {
-    let ns: i64 = std.sys.Time.now().ns
+priv fn mig_now_ms() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
     if ns < 0 { 0u64 } else { (ns / 1_000_000).to_u64() }
 }
 
@@ -882,7 +882,7 @@ priv fn mig_copy_parts(
             let _ = ins_att.step()?
             ins_att.reset()?
         } else if declared_size == 0 && (has_fname || is_cal) && readable.len() > 0 {
-            let rb: Vec<u8> = std.text.to_bytes(readable)
+            let rb: Vec<u8> = std.bytes.of_str(readable)
             cur_files += 1
             ins_att.bind_int(1, rid)?
             ins_att.bind_text(2, "${cur_files}")?
@@ -1534,7 +1534,7 @@ priv fn mig_copy_all(
 /// `dst_db_path + ".migrating"` and an atomic rename. Never modifies `src_dir` or overwrites an
 /// existing `dst_db_path`.
 pub fn migrate_rust_db(src_dir: str, dst_db_path: str) -> MigrateReport
-    needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Time } {
+    needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Clock } {
     let rep: MigrateReport = MigrateReport { from_kind: "rust" }
     let clean_src: str = mig_trim_slash(src_dir)
     if clean_src.len() == 0 || dst_db_path.len() == 0 || dst_db_path == ":memory:" || dst_db_path.ends_with("/") {

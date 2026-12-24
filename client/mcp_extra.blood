@@ -174,7 +174,7 @@ pub fn mcp_extra_defs(mut out: post.Out) {
 /// Dispatches the 16 parity tools after `mcp_catalog_call` has checked tier and read-only policy.
 pub fn mcp_extra_call(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     cfg: McpConfig, policy: AgentPolicy, name: str, args: std.json.Value) -> McpCall
-    needs { NativeKeychain, std.sys.Fs, std.sys.Time, std.sys.Env, std.sys.Random } {
+    needs { NativeKeychain, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random } {
     match name {
         "read_message" => mcpx_read_message(tx, rx, policy, args)
         "list_identities" => mcpx_list_identities(tx, rx, policy, args)
@@ -1530,7 +1530,7 @@ priv fn mcpx_attach_bytes(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEven
 }
 
 priv fn mcpx_forward(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
-    cfg: McpConfig, policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Time } {
+    cfg: McpConfig, policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Clock } {
     if !mcpc_only(args, ["conversation", "to", "cc", "body", "from", "request_read_receipt"]) {
         return .Invalid { sentence: "Unknown argument for forward." }
     }

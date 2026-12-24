@@ -31,11 +31,11 @@ pub struct Trail {
 }
 
 /// Installs the window's side button hook (never called during `--capture`).
-pub fn trail_install(l: Launch, sh: ui.WindowShell) needs { NativeDesktop, ui.WindowHost } {
+pub fn trail_install(l: Launch, sh: ui.Window) needs { NativeDesktop, ui.WindowHost } {
     if l.mode is .Window { let _ = NativeDesktop.install_mouse_nav(sh.host_handle()) }
 }
 
-pub fn trail_act(e: ui.HostEvent) -> Option<Act> {
+pub fn trail_act(e: ui.engine.HostEvent) -> Option<Act> {
     if e.kind != MOUSE_NAV_EVENT { return .None }
     if e.a == MOUSE_BACK { return .Some(Act.TrailBack) }
     if e.a == MOUSE_FORWARD { return .Some(Act.TrailForward) }

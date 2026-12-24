@@ -35,7 +35,7 @@ priv const CTL_USAGE: str = "usage: inboxctl [--profile PATH] COMMAND
   version | help [GROUP [--json]]                Show version or command/tool help"
 
 priv fn ctl_println(s: str) needs { std.sys.Stdio } {
-    let b = std.text.to_bytes("${s}\n")
+    let b = std.bytes.of_str("${s}\n")
     let _ = try std.sys.Stdio.write_out(b.view_of())
 }
 
@@ -185,7 +185,7 @@ priv fn ctl_mail_action_json(account: str, action: str, label: str) -> Option<st
 }
 
 priv fn ctl_dispatch_task(tx: std.sync.Sink<Work>, events: std.sync.Channel<MailEvent>, move task: CtlTask) -> u8
-    needs { NativeKeychain, std.sys.Poll, std.sys.Clock, std.sys.Time, std.sys.Zone, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random } {
+    needs { NativeKeychain, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random } {
     match move task {
         .Mcp { cfg } => mcp_serve_with(tx, events, cfg)
         .Tool { cfg, name, args, mode: om } => match mcp_catalog_call(tx, events, cfg, name, args) {
@@ -316,8 +316,7 @@ priv fn ctl_dispatch_task(tx: std.sync.Sink<Work>, events: std.sync.Channel<Mail
 }
 
 priv fn ctl_run_session(b: Backend, read_only: bool, move task: CtlTask) -> u8
-    needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let commands = std.sync.Channel.new<Work>(2)
     let events = std.sync.Channel.new<MailEvent>(32)
     let tx = commands.sink()
@@ -354,8 +353,7 @@ priv fn ctl_run_session(b: Backend, read_only: bool, move task: CtlTask) -> u8
 
 /// Lends one open mailbox to a client: `.Err` when it could not be opened, else why the client gave it back.
 priv fn ctl_mcp_turn(b: Backend, read_only: bool, cfg: McpConfig, mut w: McpWire, lend_ms: Option<u64>) -> Result<McpEnd, str>
-    needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let commands = std.sync.Channel.new<Work>(2)
     let events = std.sync.Channel.new<MailEvent>(32)
     let tx = commands.sink()
@@ -392,8 +390,7 @@ const CTL_OPEN_PAUSE_NS: u64 = 250_000_000
 /// Serves an MCP client for as long as it stays, whatever Crypt does meanwhile. A running Crypt is asked; without one
 /// the mailbox is opened for the questions at hand and given back, for Crypt can't start while it is held.
 pub fn ctl_mcp(profile: str, cfg: McpConfig) -> u8
-    needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Sleep } {
+    needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let db_path = "${profile}/mail.sqlite3"
     let w = McpWire {}
     loop {
@@ -430,7 +427,7 @@ pub fn ctl_mcp(profile: str, cfg: McpConfig) -> u8
                     // Without a question at hand, `mcp_listen` is where to wait for Crypt.
                     if w.lines.len() == 0 { served = true; break }
                     if !mcp_beat(mut w) { return 1 }
-                    std.sys.Sleep.sleep(CTL_OPEN_PAUSE_NS)
+                    std.sys.Clock.sleep(std.time.Duration { ns: CTL_OPEN_PAUSE_NS.to_i64() })
                 }
             }
         }
@@ -441,8 +438,7 @@ pub fn ctl_mcp(profile: str, cfg: McpConfig) -> u8
 /// Resolves a profile backend (preferring a live registered service), acquires `mail.sqlite3.lock`
 /// when opening a local writable profile, and executes `task`.
 priv fn ctl_exec(profile: str, demo: bool, read_only: bool, must_exist: bool, move task: CtlTask) -> u8
-    needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     if demo && profile.len() == 0 {
         return ctl_run_session(.Local { path: ":memory:", demo: true }, read_only, move task)
     }
@@ -509,7 +505,7 @@ priv fn ctl_help(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     0
 }
 
-priv fn ctl_service(profile: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Sleep, std.sys.Stdio } {
+priv fn ctl_service(profile: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     if args.len() == 1 && args[0] == "status" {
         let .Some(reg) = svc_read_live(profile) else {
             ctl_println("not running")
@@ -579,7 +575,7 @@ priv fn ctl_hooks_base_url(profile: str) -> str needs { std.sys.Fs, std.sys.Proc
 }
 
 priv fn ctl_hooks(profile: str, args: Vec<str>) -> u8
-    needs { NativeKeychain, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Time, std.sys.Process, std.sys.Stdio } {
+    needs { NativeKeychain, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     if args.len() == 0 || args[0] == "help" || args[0] == "--help" {
         ctl_println(CTL_HOOKS_USAGE)
         return 0
@@ -870,14 +866,12 @@ priv const CTL_CONTACTS_USAGE: str = "usage: inboxctl [--profile PATH] contacts 
   sync-macos"
 
 priv fn ctl_contacts_cmd(profile: str, json: str, must_exist: bool) -> u8
-    needs { NativeKeychain, provider.NativeMail, provider.MailWire, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    needs { NativeKeychain, provider.NativeMail, provider.MailWire, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     ctl_exec(profile, false, false, must_exist, .Cmd { json: json.clone(), mode: .Json })
 }
 
 priv fn ctl_contacts(profile: str, args: Vec<str>) -> u8
-    needs { NativeKeychain, NativeBg, provider.NativeMail, provider.MailWire, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    needs { NativeKeychain, NativeBg, provider.NativeMail, provider.MailWire, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     if args.len() == 0 || args[0] == "help" || args[0] == "--help" {
         ctl_println(CTL_CONTACTS_USAGE)
         return 0
@@ -1106,7 +1100,7 @@ priv fn ctl_contacts(profile: str, args: Vec<str>) -> u8
     ctl_err("unknown contacts command \"${sub}\"")
 }
 
-priv fn ctl_agents(profile: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Time, std.sys.Stdio } {
+priv fn ctl_agents(profile: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if args.len() == 0 {
         let all = agents_load(profile)
         if all.len() == 0 { ctl_println("none"); return 0 }
@@ -1183,7 +1177,7 @@ priv fn ctl_agents(profile: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.s
     ctl_err("usage: inboxctl agents | allow|stop CLIENT send|manage | scope CLIENT [JSON|all|-] | forget CLIENT --confirm")
 }
 
-priv fn ctl_demo_init(profile: str, args: Vec<str>) -> u8 needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Time, std.sys.Stdio } {
+priv fn ctl_demo_init(profile: str, args: Vec<str>) -> u8 needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let at_ms: Option<u64> = .None
     let i: u64 = 0
     while i < args.len() {
@@ -1211,7 +1205,7 @@ priv fn ctl_demo_init(profile: str, args: Vec<str>) -> u8 needs { sqlite.SqliteS
     0
 }
 
-priv fn ctl_migrate(profile: str, args: Vec<str>) -> u8 needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Time, std.sys.Stdio } {
+priv fn ctl_migrate(profile: str, args: Vec<str>) -> u8 needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let src = profile.clone()
     let i: u64 = 0
     while i < args.len() {
@@ -1237,8 +1231,7 @@ priv fn ctl_migrate(profile: str, args: Vec<str>) -> u8 needs { sqlite.SqliteSys
 }
 
 priv fn ctl_mail(profile: str, args: Vec<str>) -> u8
-    needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     if args.len() == 0 {
         return ctl_err("usage: inboxctl mail act | draft-list | draft-show | outgoing-list | undo | undo-send")
     }
@@ -1283,8 +1276,7 @@ priv fn ctl_mail(profile: str, args: Vec<str>) -> u8
 
 /// Entry point for `inboxctl` / `--ctl`.
 pub fn ctl_main() -> u8
-    needs { NativeKeychain, NativeBg, provider.NativeMail, provider.MailWire, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll,
-            std.sys.Clock, std.sys.Random, std.sys.Time, std.sys.Zone, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Sleep, std.sys.Signals } {
+    needs { NativeKeychain, NativeBg, provider.NativeMail, provider.MailWire, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals } {
     let raw = std.os.args()
     let idx: u64 = 0
     if idx < raw.len() && raw[idx] == "--ctl" { idx += 1 }

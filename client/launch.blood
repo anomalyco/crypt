@@ -377,7 +377,7 @@ pub fn store_path(l: Launch) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     .Some("${dir}/${name}")
 }
 
-pub fn wall_ms() -> u64 needs { std.sys.Time } {
-    let stamp = std.sys.Time.now().ns
+pub fn wall_ms() -> u64 needs { std.sys.Clock } {
+    let stamp = std.sys.Clock.wall().ns
     if stamp < 0 { 0 } else { (stamp / 1_000_000).to_u64() }
 }

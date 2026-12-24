@@ -216,9 +216,9 @@ fn red_quote(mut s: Shell, index: u64) {
 
 /// The link's own words, never cutting through a character or copying a long message.
 fn red_link_label(text: str, start: u64, end: u64) -> str {
-    if start >= end || end > text.len() || ui.utf8_is_cont(text.byte(start)) { return "" }
+    if start >= end || end > text.len() || !ui.utf8_is_lead(text.byte(start)) { return "" }
     let stop = std.num.min<u64>(end, start + 120)
-    while stop > start && stop < text.len() && ui.utf8_is_cont(text.byte(stop)) { stop -= 1 }
+    while stop > start && stop < text.len() && !ui.utf8_is_lead(text.byte(stop)) { stop -= 1 }
     text[start..stop].clone()
 }
 
@@ -594,7 +594,7 @@ fn red_palette_close(mut s: Shell) {
     if tips { s.focus_next = fid_search() }
 }
 
-fn red_run(mut s: Shell, index: u64) -> ui.Cmd<Act> {
+fn red_run(mut s: Shell, index: u64) -> Cmd<Act> {
     if index >= s.palette.items.len() { return .None }
     let msg = s.palette.items[index].act.clone()
     // A space's editor stays up while its rows run: an inbox is ticked, the question is
@@ -602,20 +602,20 @@ fn red_run(mut s: Shell, index: u64) -> ui.Cmd<Act> {
     // So does an import's review while its filters are ticked (rulebook_import.blood).
     if spaces_keeps(s, msg) || rule_import_keeps(s, msg) {
         s.palette.cursor = index
-        return ui.Cmd<Act>.One { effect: ui.Effect<Act>.Send { msg } }
+        return Cmd<Act>.One { effect: ui.Effect<Act>.Send { msg } }
     }
     // The suggestions menu stays up while its rows run: a suggestion's page, its question and
     // the question's answer are asked in the one menu, so a change is only ever asked from the
     // page that is on screen (suggest.blood).
     if suggest_keeps(s, msg) {
         s.palette.cursor = index
-        return ui.Cmd<Act>.One { effect: ui.Effect<Act>.Send { msg } }
+        return Cmd<Act>.One { effect: ui.Effect<Act>.Send { msg } }
     }
     // Cleanup's Mark done is asked and answered with the menu up: the answer is taken only
     // from the question on screen, never from one a closed menu left behind (cleanup.blood).
     if cleanup_keeps(s, msg) || extra_keeps(s, msg) || alias_keeps(s, msg) {
         s.palette.cursor = index
-        return ui.Cmd<Act>.One { effect: ui.Effect<Act>.Send { msg } }
+        return Cmd<Act>.One { effect: ui.Effect<Act>.Send { msg } }
     }
     // Only selecting Queue can spend this confirmation. Closing the menu by
     // Escape, Cancel or a click elsewhere invalidates it immediately.
@@ -627,7 +627,7 @@ fn red_run(mut s: Shell, index: u64) -> ui.Cmd<Act> {
     red_palette_close(mut s)
     if queue { s.check.sure = true }
     if sure != 0 { s.signin_apps.asked = sure }
-    ui.Cmd<Act>.One { effect: ui.Effect<Act>.Send { msg } }
+    Cmd<Act>.One { effect: ui.Effect<Act>.Send { msg } }
 }
 
 /// Whether this account can keep a draft, even without a delivery transport.
@@ -1081,7 +1081,7 @@ fn red_resize(mut s: Shell) {
     let _ = feed_resize(mut s, m.list.h, row_height(s))
 }
 
-pub fn reduce(mut s: Shell, act: Act) -> ui.Cmd<Act> {
+pub fn reduce(mut s: Shell, act: Act) -> Cmd<Act> {
     // Going to another place, tab or search puts Files away (shelf.blood).
     shelf_before(mut s, act)
     // What is asked for in the band's row or in the conversation's column puts the reader's
@@ -1428,7 +1428,7 @@ pub fn reduce(mut s: Shell, act: Act) -> ui.Cmd<Act> {
     }
     // And count it once it has done what the key does. The key itself is never changed.
     coach_after(mut s, tips)
-    ui.Cmd<Act>.None
+    Cmd<Act>.None
 }
 
 pub fn clock_tick(mut s: Shell, now_ms: u64) -> bool {

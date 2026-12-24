@@ -5,7 +5,6 @@ namespace crypt
 @derive(Copy, Eq)
 pub enum ChangeChoice { Review, Enable, Disable, Apply, SignOut }
 
-@derive(Clone)
 pub struct ChangeRequest {
     account: str = ""
     ticket: u64 = 0
@@ -113,7 +112,7 @@ fn changes_answer(mut s: Shell, ask: ChangeRequest, data: std.json.Value) {
 /// All checks and claims take place on the single SQLite owner. Review is
 /// entirely local. An intervening sync, action or Undo retires the choice.
 fn local_changes(mut db: sqlite.Db, mut logins: Vec<SignIn>, ask: ChangeRequest) -> str
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock, std.sys.Time } {
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } {
     for i in 0..logins.len() {
         if logins[i].account != ask.account || logins[i].window_ticket == 0 { continue }
         let login = logins[i].clone()

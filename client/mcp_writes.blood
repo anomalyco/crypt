@@ -203,7 +203,7 @@ pub fn mcp_writes_defs(mut out: post.Out) {
 /// Dispatches triage/write and compose/send tools.
 pub fn mcp_writes_call(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
     cfg: McpConfig, policy: AgentPolicy, name: str, args: std.json.Value) -> McpCall
-    needs { std.sys.Time } {
+    needs { std.sys.Clock } {
     let _ = cfg
     match name {
         "update_conversations" => wr_update_conversations(tx, rx, policy, args)
@@ -630,7 +630,7 @@ pub fn wr_save_draft_cmd(id: str, rev: i64, from_addr: str, to: Vec<str>, cc: Ve
 }
 
 pub fn wr_queue_send(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
-    policy: AgentPolicy, draft_id: str, rev: i64) -> McpCall needs { std.sys.Time } {
+    policy: AgentPolicy, draft_id: str, rev: i64) -> McpCall needs { std.sys.Clock } {
     let hold = agent_hold_ms(policy)
     let now = wall_ms()
     // `SendDraft` queues with the store's built-in 10s hold (`due_ms = now + 10_000`, state="held").
@@ -818,7 +818,7 @@ priv fn wr_remove_attachment(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailE
 }
 
 priv fn wr_reply(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
-    policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Time } {
+    policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Clock } {
     if !mcpc_only(args, ["conversation", "body", "reply_all", "from", "request_read_receipt"]) {
         return .Invalid { sentence: "Unknown argument for reply." }
     }
@@ -864,7 +864,7 @@ priv fn wr_reply(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
 }
 
 priv fn wr_send_email(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
-    policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Time } {
+    policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Clock } {
     if !mcpc_only(args, ["account", "from", "to", "cc", "bcc", "subject", "body", "request_read_receipt"]) {
         return .Invalid { sentence: "Unknown argument for send_email." }
     }
@@ -903,7 +903,7 @@ priv fn wr_send_email(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
 }
 
 priv fn wr_send_draft(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
-    policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Time } {
+    policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Clock } {
     if !mcpc_only(args, ["draft", "revision"]) { return .Invalid { sentence: "Unknown argument for send_draft." } }
     let .Some(draft) = mcpc_str(args, "draft", 1024) else { return .Invalid { sentence: "draft must be a string." } }
     let .Some(rev) = mcpc_i64(args, "revision", 1) else { return .Invalid { sentence: "revision must be a positive integer." } }
@@ -916,7 +916,7 @@ priv fn wr_send_draft(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
 }
 
 priv fn wr_send_later(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
-    policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Time } {
+    policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Clock } {
     if !mcpc_only(args, ["draft", "revision", "at_ms"]) { return .Invalid { sentence: "Unknown argument for send_later." } }
     let .Some(draft) = mcpc_str(args, "draft", 1024) else { return .Invalid { sentence: "draft must be a string." } }
     let .Some(rev) = mcpc_i64(args, "revision", 1) else { return .Invalid { sentence: "revision must be a positive integer." } }
@@ -941,7 +941,7 @@ priv fn wr_send_later(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
 }
 
 priv fn wr_reschedule_send(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>,
-    policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Time } {
+    policy: AgentPolicy, args: std.json.Value) -> McpCall needs { std.sys.Clock } {
     if !mcpc_only(args, ["op", "operation", "at_ms"]) { return .Invalid { sentence: "Unknown argument for reschedule_send." } }
     let op = match wr_parse_op(args) { .Ok(n) => n, .Err(sentence) => return .Invalid { sentence } }
     let .Some(at_ms) = mcpc_i64(args, "at_ms", 1) else { return .Invalid { sentence: "at_ms must be a positive integer." } }

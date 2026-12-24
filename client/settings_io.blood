@@ -37,7 +37,6 @@ pub fn prefs_decode_value(mut p: Prefs, v: std.json.Value) {
 
 /// Persistence state for the profile settings file. `.Locked` refuses writes so a corrupt
 /// or temporarily unreadable file is never silently overwritten with defaults.
-@derive(Clone)
 pub enum SettingsStore {
     Off
     Writable { path: str, last: str }

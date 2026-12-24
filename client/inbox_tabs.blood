@@ -44,7 +44,6 @@ pub enum TabKind {
 }
 
 /// A tab as the band draws it and its menu lists it.
-@derive(Clone)
 pub struct BandTab {
     kind: TabKind = TabKind.Split
     id: str = ""
@@ -55,7 +54,6 @@ pub struct BandTab {
 }
 
 /// One entry of the service's `SplitCounts`: a tab of an inbox and how much it holds.
-@derive(Clone)
 pub struct TabTally {
     id: str = ""
     name: str = ""
@@ -67,7 +65,6 @@ pub struct TabTally {
 
 /// Cached first page of an inbox split or saved-search tab so Tab switches paint immediately
 /// while the fresh `View` reconciles in the background.
-@derive(Clone)
 pub struct TabCacheEntry {
     scope: str = ""
     tab: str = ""
