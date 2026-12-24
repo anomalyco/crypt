@@ -294,3 +294,36 @@ test "mcpc_filter_read_result preserves total on single-account scoped reads and
         _ => assert false
     }
 }
+
+test "view_state_save_if_changed skips rewrites when only updated_ms changes" {
+    provide { std.sys.Host } {
+        let dir = mcp_test_dir("view-state")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let last: Option<ViewSnapshot> = .None
+        let first = ViewSnapshot {
+            mailbox: "@inboxes", split: "important", account: "a", conversation: "t1",
+            unread: 2, total: 10, updated_ms: 1000,
+        }
+        assert view_state_save_if_changed(dir, move first, mut last)
+        let .Some(saved1) = view_state_load(dir) else { assert false; return }
+        assert saved1.updated_ms == 1000
+
+        // Same view on a later tick must not rewrite the file.
+        let later = ViewSnapshot {
+            mailbox: "@inboxes", split: "important", account: "a", conversation: "t1",
+            unread: 2, total: 10, updated_ms: 3000,
+        }
+        assert !view_state_save_if_changed(dir, move later, mut last)
+        let .Some(saved2) = view_state_load(dir) else { assert false; return }
+        assert saved2.updated_ms == 1000
+
+        // Any changed view field writes a fresh snapshot with the new timestamp.
+        let changed = ViewSnapshot {
+            mailbox: "@inboxes", split: "important", account: "a", conversation: "t1",
+            unread: 3, total: 10, updated_ms: 5000,
+        }
+        assert view_state_save_if_changed(dir, move changed, mut last)
+        let .Some(saved3) = view_state_load(dir) else { assert false; return }
+        assert saved3.unread == 3 && saved3.updated_ms == 5000
+    }
+}

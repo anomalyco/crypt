@@ -547,6 +547,23 @@ pub fn view_state_save(profile_dir: str, v: ViewSnapshot) -> bool needs { std.sy
     fs_write_atomic_0600(path, view_state_json(v))
 }
 
+/// Writes `<profile_dir>/view_state.json` only when a view field changed since `last`.
+/// `updated_ms` is ignored so an idle window does not rewrite and sync the file every tick.
+pub fn view_state_save_if_changed(profile_dir: str, move v: ViewSnapshot, mut last: Option<ViewSnapshot>) -> bool needs { std.sys.Fs } {
+    if last is .Some(prev)
+        && prev.mailbox == v.mailbox
+        && prev.split == v.split
+        && prev.account == v.account
+        && prev.conversation == v.conversation
+        && prev.unread == v.unread
+        && prev.total == v.total {
+        return false
+    }
+    if !view_state_save(profile_dir, v) { return false }
+    last = .Some(move v)
+    true
+}
+
 /// Reads `<profile_dir>/view_state.json`, or returns `.None` when absent/unreadable.
 pub fn view_state_load(profile_dir: str) -> Option<ViewSnapshot> needs { std.sys.Fs } {
     let path = view_state_path(profile_dir)

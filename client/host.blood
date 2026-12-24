@@ -610,7 +610,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
     }
     cfg_store.sync_baseline(prefs_json(s))
     let view_dir = if !l.service && l.mode is .Window && settings != "" { std.path.parent(settings) ?? "" } else { "" }
-    let last_view = ""
+    let last_view: Option<ViewSnapshot> = .None
     let remember = !l.service && settings != "" && (l.mode is .Window || l.resume)
     if remember && l.mailto == "" { place_begin(mut s, today) }
     defer {
@@ -762,10 +762,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
             }
             if view_dir.len() > 0 {
                 let snap = view_state_from_shell(s, now)
-                let encoded = view_state_json(snap)
-                if encoded != last_view {
-                    if view_state_save(view_dir, snap) { last_view = encoded }
-                }
+                let _ = view_state_save_if_changed(view_dir, move snap, mut last_view)
             }
         }
         // A look at one of Files' files (shelf_look.blood): a picture that arrived is decoded
