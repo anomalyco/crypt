@@ -271,8 +271,10 @@ priv fn mcpx_fetch_html(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>
 
 priv fn mcpx_is_abs(p: str) -> bool {
     if std.os.windows() {
-        return p.len() >= 3 && paper.is_alpha(p.byte(0)) && p.byte(1) == ':'
-            && (p.byte(2) == '\\' || p.byte(2) == '/')
+        if p.len() < 3 || !paper.is_alpha(p.byte(0)) || p.byte(1) != ':'
+            || (p.byte(2) != '\\' && p.byte(2) != '/') { return false }
+        for i in 2..p.len() { if p.byte(i) == ':' { return false } }
+        return true
     }
     p.starts_with("/")
 }
@@ -308,8 +310,12 @@ priv fn mcpx_path_within(resolved: str, root: str) -> bool {
     let r = mcpx_trim_sep(resolved)
     let base = mcpx_trim_sep(root)
     if base.len() == 0 || mcpx_is_root_dir(base) { return false }
-    if r == base { return true }
-    r.starts_with("${base}/") || (std.os.windows() && r.starts_with("${base}\\"))
+    if std.os.windows() {
+        let rw = std.text.ascii_lower_str(r).replace("/", "\\")
+        let bw = std.text.ascii_lower_str(base).replace("/", "\\")
+        return rw == bw || rw.starts_with("${bw}\\")
+    }
+    r == base || r.starts_with("${base}/")
 }
 
 priv fn mcpx_rel_safe(resolved: str, root: str) -> bool {
@@ -451,12 +457,12 @@ priv fn mcpx_validate_or_create_dir(raw: str, profile_dir: str) -> Result<SafeEx
             found = true
             break
         }
-        let leaf = std.path.file_name(probe) ?? ""
+        let leaf = std.path.file_name_in(std.path.host_flavor(), probe) ?? ""
         if leaf.len() == 0 || leaf == "." || leaf == ".." {
             return .Err("Cannot resolve the destination directory.")
         }
         suffix.push(leaf.clone())
-        let parent = mcpx_trim_sep(std.path.parent(probe) ?? "")
+        let parent = mcpx_trim_sep(std.path.parent_in(std.path.host_flavor(), probe) ?? "")
         if parent.len() == 0 || parent == probe {
             return .Err("Cannot resolve the destination directory.")
         }
@@ -1467,7 +1473,7 @@ priv fn mcpx_attach_file(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent
         .Ok(b) => move b
         .Err(why) => return .Refused { sentence: why }
     }
-    let base_name = std.path.file_name(resolved) ?? "attachment"
+    let base_name = std.path.file_name_in(std.path.host_flavor(), resolved) ?? "attachment"
     let final_name = mcpx_safe_name(if name_in.len() > 0 { name_in } else { base_name })
     let final_mime = if mime_in.len() > 0 { mime_in } else { mcpx_mime_for(final_name) }
 

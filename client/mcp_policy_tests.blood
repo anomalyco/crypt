@@ -5,8 +5,8 @@ priv fn scope_empty(s: AgentScope) -> bool {
 }
 
 priv fn mcp_test_dir(tag: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
-    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
-    let clean = if base.ends_with("/") && base.len() > 1 { base[0..base.len() - 1].clone() } else { base }
+    let base = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+    let clean = if (base.ends_with("/") || (std.os.windows() && base.ends_with("\\"))) && base.len() > 1 { base[0..base.len() - 1].clone() } else { base }
     let (pid, seed) = std.sys.Fs.temp_seed(tag)
     let dir = "${clean}/crypt-mcpt-${tag}-${pid}-${seed}"
     let _ = try std.sys.Fs.create_dir_mode(dir, 448u32)
@@ -274,6 +274,17 @@ test "mcpx_validate_or_create_dir refuses disallowed paths without creating dire
         match mcpx_validate_or_create_dir(good, "") {
             .Ok(_) => assert std.sys.Fs.exists(good) ?? false
             .Err(msg) => assert msg == ""
+        }
+        if std.os.windows() {
+            let win_good = "${dir}\\win-ok\\sub"
+            match mcpx_validate_or_create_dir(win_good, "") {
+                .Ok(_) => assert std.sys.Fs.exists(win_good) ?? false
+                .Err(msg) => assert msg == ""
+            }
+            assert mcpx_validate_or_create_dir("${dir}\\ok:stream", "") is .Err(_)
+            assert mcpx_validate_or_create_dir("\\\\127.0.0.1\\share\\out", "") is .Err(_)
+            assert mcpx_validate_or_create_dir("/??/UNC/127.0.0.1/share/out", "") is .Err(_)
+            assert mcpx_path_within("c:\\Users\\Alice\\Profile\\sub", "C:\\users\\alice\\profile")
         }
     }
 }

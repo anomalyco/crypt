@@ -181,7 +181,7 @@ fn uninstall(options: &Options) -> Result<()> {
     if options.start_menu {
         remove_file(&start_menu_shortcut()?)?;
     }
-    for name in ["inbox.exe", "inboxctl.exe", "Inbox.ico", "README.txt"] {
+    for name in ["inbox.exe", "inboxctl.exe", "vcruntime140.dll", "Inbox.ico", "README.txt"] {
         remove_file(&dir.join(name))?;
     }
     for sub in ["web", "fonts"] {
@@ -197,8 +197,10 @@ fn uninstall(options: &Options) -> Result<()> {
         let _ = fs::remove_dir(&dir);
         println!("Crypt is uninstalled: its background service is stopped and no longer starts at sign-in.");
     }
-    println!("Your mail in {} was left untouched.", data_dir("APPDATA"));
-    println!("Your logs in {} were left untouched.", data_dir("LOCALAPPDATA"));
+    println!("Your mail and logs in {} were left untouched.", data_dir("LOCALAPPDATA"));
+    if roaming_app_data().ok().is_some_and(|base| base.join(APP_ID).exists()) {
+        println!("Your earlier mail in {} was left untouched.", data_dir("APPDATA"));
+    }
     Ok(())
 }
 
@@ -223,8 +225,13 @@ fn roaming_app_data() -> Result<PathBuf> {
         .ok_or_else(|| "APPDATA is not set".to_owned())
 }
 
-/// The profile the background service opens: %APPDATA%\ly.anoma.inbox\profile.
+/// The profile Crypt 0.2+ opens by default: %LOCALAPPDATA%\ly.anoma.inbox\profile.
 fn default_profile() -> Result<PathBuf> {
+    Ok(local_app_data()?.join(APP_ID).join("profile"))
+}
+
+/// Legacy 0.1.x profile location: %APPDATA%\ly.anoma.inbox\profile.
+fn legacy_profile() -> Result<PathBuf> {
     Ok(roaming_app_data()?.join(APP_ID).join("profile"))
 }
 
@@ -256,7 +263,7 @@ fn make_way(dir: &Path) -> Result<()> {
 
 fn powershell(script: &str) -> Result<String> {
     let script = format!("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); {script}");
-    let output = quiet("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &script])
+    let output = quiet(system_tool(r"WindowsPowerShell\v1.0\powershell.exe")).args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .stdin(Stdio::null()).output().map_err(|e| format!("cannot start PowerShell: {e}"))?;
     if !output.status.success() { return Err(message(&output)); }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -315,18 +322,24 @@ fn stop_app(_: &Path) -> Result<bool> { Ok(false) }
 /// profile, which waits until it has let the profile go. One that isn't running is already stopped.
 fn stop_service(dir: &Path) {
     let ctl = dir.join("inboxctl.exe");
-    let Ok(profile) = default_profile() else { return };
-    if !ctl.exists() || !profile.exists() {
+    if !ctl.exists() {
         return;
     }
-    let _ = quiet(&ctl)
-        .arg("--profile")
-        .arg(&profile)
-        .args(["service", "stop"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let current = default_profile().ok();
+    let legacy = legacy_profile().ok().filter(|p| current.as_ref() != Some(p));
+    for profile in current.into_iter().chain(legacy) {
+        if !profile.exists() {
+            continue;
+        }
+        let _ = quiet(&ctl)
+            .arg("--profile")
+            .arg(&profile)
+            .args(["service", "stop"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 /// Whether a program file is held by a running process (Windows won't open one for writing).
@@ -347,7 +360,7 @@ fn start_service(dir: &Path) -> Result<bool> {
         ps_path(&exe),
         ps_path(&env::temp_dir()),
     );
-    let output = quiet("powershell.exe")
+    let output = quiet(system_tool(r"WindowsPowerShell\v1.0\powershell.exe"))
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
         .stdin(Stdio::null())
         .output()
@@ -369,6 +382,16 @@ fn start_service(dir: &Path) -> Result<bool> {
 
 /// A child command that makes no console window of its own: a flash from reg.exe or tar.exe
 /// would look like a fault.
+/// Resolves a built-in Windows tool under %SystemRoot%\System32 so running setup.exe from an
+/// untrusted folder such as Downloads cannot execute a sibling binary of the same name.
+fn system_tool(relative: &str) -> PathBuf {
+    let root = env::var_os("SystemRoot")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(relative)
+}
+
 fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
     #[cfg(windows)]
     {
@@ -385,7 +408,7 @@ fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
 }
 
 fn unpack(zip: &Path, dir: &Path) -> Result<()> {
-    let output = quiet("tar.exe")
+    let output = quiet(system_tool("tar.exe"))
         .arg("-xf")
         .arg(zip)
         .arg("-C")
@@ -424,7 +447,7 @@ fn reg_add_dword(key: &str, name: &str, value: u32) -> Result<()> {
 }
 
 fn reg(args: &[&str]) -> Result<()> {
-    let output = quiet("reg.exe").args(args).output().map_err(|e| format!("cannot run reg.exe: {e}"))?;
+    let output = quiet(system_tool("reg.exe")).args(args).output().map_err(|e| format!("cannot run reg.exe: {e}"))?;
     if !output.status.success() {
         return Err(format!("reg.exe {} {} failed: {}", args[0], args[1], message(&output)));
     }
@@ -432,11 +455,11 @@ fn reg(args: &[&str]) -> Result<()> {
 }
 
 fn reg_delete_key(key: &str) {
-    let _ = quiet("reg.exe").args(["delete", key, "/f"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let _ = quiet(system_tool("reg.exe")).args(["delete", key, "/f"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
 fn reg_delete_value(key: &str, name: &str) {
-    let _ = quiet("reg.exe")
+    let _ = quiet(system_tool("reg.exe"))
         .args(["delete", key, "/v", name, "/f"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -521,7 +544,7 @@ fn create_shortcut(dir: &Path) -> Result<()> {
         ps_path(dir),
         ps_path(&dir.join("Inbox.ico")),
     );
-    let output = quiet("powershell.exe")
+    let output = quiet(system_tool(r"WindowsPowerShell\v1.0\powershell.exe"))
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
         .output()
         .map_err(|e| format!("cannot run powershell.exe: {e}"))?;
@@ -545,7 +568,7 @@ fn schedule_removal(setup: &Path, dir: &Path) -> Result<()> {
         ps_path(setup),
         ps_path(dir),
     );
-    quiet("powershell.exe")
+    quiet(system_tool(r"WindowsPowerShell\v1.0\powershell.exe"))
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
