@@ -93,7 +93,7 @@ pub fn face_color(seed: str, dark: bool) -> ui.Color {
     let key = face_key(seed)
     let h: u64 = 14695981039346656037u64
     for i in 0..key.len() {
-        h = (h ^ key.byte(i).to_u64()) * 1099511628211u64
+        h = std.u64.wrapping_mul(h ^ key.byte(i).to_u64(), 1099511628211u64)
     }
     let idx = h % 8
     if dark {

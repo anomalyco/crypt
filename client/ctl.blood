@@ -321,6 +321,9 @@ priv fn ctl_dispatch_task(tx: std.sync.Sink<Work>, events: std.sync.Channel<Mail
 
 priv fn ctl_run_session(b: Backend, read_only: bool, move task: CtlTask) -> u8
     needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if !pool_has_worker_headroom() {
+        return ctl_err("not enough OS threads available for the mailbox worker (Linux cgroup pids.max / RLIMIT_NPROC must be at least 8)")
+    }
     let commands = std.sync.Channel.new<Work>(2)
     let events = std.sync.Channel.new<MailEvent>(32)
     let tx = commands.sink()
@@ -358,6 +361,7 @@ priv fn ctl_run_session(b: Backend, read_only: bool, move task: CtlTask) -> u8
 /// Lends one open mailbox to a client: `.Err` when it could not be opened, else why the client gave it back.
 priv fn ctl_mcp_turn(b: Backend, read_only: bool, cfg: McpConfig, mut w: McpWire, lend_ms: Option<u64>) -> Result<McpEnd, str>
     needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if !pool_has_worker_headroom() { return .Err("Threads") }
     let commands = std.sync.Channel.new<Work>(2)
     let events = std.sync.Channel.new<MailEvent>(32)
     let tx = commands.sink()
@@ -395,6 +399,9 @@ const CTL_OPEN_PAUSE_NS: u64 = 250_000_000
 /// the mailbox is opened for the questions at hand and given back, for Crypt can't start while it is held.
 pub fn ctl_mcp(profile: str, cfg: McpConfig) -> u8
     needs { NativeKeychain, provider.NativeMail, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if !pool_has_worker_headroom() {
+        return ctl_err("not enough OS threads available for the mailbox worker (Linux cgroup pids.max must be at least 8)")
+    }
     let db_path = "${profile}/mail.sqlite3"
     let w = McpWire {}
     loop {
@@ -427,7 +434,8 @@ pub fn ctl_mcp(profile: str, cfg: McpConfig) -> u8
                 .Ok(.Closed) => return 0
                 .Ok(.Broken) => return 1
                 .Ok(_) => { served = true; break }
-                .Err(_) => {
+                .Err(why) => {
+                    if why == "Threads" { break }
                     // Without a question at hand, `mcp_listen` is where to wait for Crypt.
                     if w.lines.len() == 0 { served = true; break }
                     if !mcp_beat(mut w) { return 1 }
