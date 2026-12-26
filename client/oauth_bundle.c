@@ -183,6 +183,20 @@ static int copy_cpath(const uint8_t *path, uint64_t path_len, char *dst, size_t 
     return 1;
 }
 
+static int has_disallowed_colon(const uint8_t *path, uint64_t len) {
+    for (uint64_t i = 0; i < len; i++) {
+        if (path[i] == ':') {
+            if (i == 1 && len >= 3 &&
+                ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
+                (path[2] == '\\' || path[2] == '/')) {
+                continue;
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
 #ifndef _WIN32
 
 static int open_parent_dir(const char *path) {
@@ -378,6 +392,78 @@ static WCHAR *to_wide(const char *s, size_t len) {
     return w;
 }
 
+static int is_any_sep(uint8_t c) {
+    return c == '/' || c == '\\';
+}
+
+static int is_win_trailing_trim(uint8_t c) {
+    return c == '.' || c == ' ' || c == '\t';
+}
+
+// Rejects UNC, device (\\.\, \\?\) and NT-namespace (\??\, /??/) prefixes before Win32
+// path resolution so untrusted paths cannot trigger SMB/NTLM lookups or open devices.
+static int has_win_remote_or_ns_prefix(const uint8_t *path, uint64_t len) {
+    if (len >= 2 && is_any_sep(path[0]) && is_any_sep(path[1])) return 1;
+    if (len >= 4 && is_any_sep(path[0]) && path[1] == '?' && path[2] == '?' && is_any_sep(path[3])) return 1;
+    return 0;
+}
+
+static int is_win_reserved_device(const uint8_t *base, uint64_t blen) {
+    uint64_t stem_end = blen;
+    for (uint64_t i = 0; i < blen; i++) {
+        if (base[i] == '.') { stem_end = i; break; }
+    }
+    while (stem_end > 0 && (base[stem_end - 1] == ' ' || base[stem_end - 1] == '\t')) {
+        stem_end--;
+    }
+    if (stem_end != 3 && stem_end != 4) return 0;
+    char s[5];
+    for (uint64_t i = 0; i < stem_end; i++) {
+        uint8_t c = base[i];
+        if (c >= 'A' && c <= 'Z') c = (uint8_t)(c + 32);
+        s[i] = (char)c;
+    }
+    s[stem_end] = '\0';
+    if (stem_end == 3) {
+        return strcmp(s, "con") == 0 || strcmp(s, "prn") == 0 ||
+               strcmp(s, "aux") == 0 || strcmp(s, "nul") == 0;
+    }
+    return (strncmp(s, "com", 3) == 0 || strncmp(s, "lpt", 3) == 0) &&
+           s[3] >= '0' && s[3] <= '9';
+}
+
+// Pre-Win32 guard shared by secret-file, download-marking, and open-allowlist paths.
+// Rejects ADS/drive-relative colons, UNC/device/NT-namespace prefixes, trailing
+// dot/space/tab on any non-dot segment (including the leaf), empty/dot basenames,
+// and Windows reserved device names before invoking any Win32 path API.
+static int win_path_safe(const uint8_t *path, uint64_t len) {
+    if (!path || len == 0 || len > 32767) return 0;
+    if (has_disallowed_colon(path, len) || has_win_remote_or_ns_prefix(path, len)) return 0;
+    if (is_win_trailing_trim(path[len - 1])) return 0;
+    uint64_t start = 0;
+    uint64_t base = 0;
+    for (uint64_t i = 0; i <= len; i++) {
+        if (i == len || is_any_sep(path[i])) {
+            uint64_t slen = i - start;
+            if (slen > 0) {
+                int is_dot = (slen == 1 && path[start] == '.') ||
+                             (slen == 2 && path[start] == '.' && path[start + 1] == '.');
+                if (!is_dot && is_win_trailing_trim(path[i - 1])) return 0;
+            }
+            if (i < len) {
+                start = i + 1;
+                base = i + 1;
+            }
+        }
+    }
+    if (base >= len) return 0;
+    uint64_t blen = len - base;
+    if ((blen == 1 && path[base] == '.') || (blen == 2 && path[base] == '.' && path[base + 1] == '.')) {
+        return 0;
+    }
+    return !is_win_reserved_device(path + base, blen);
+}
+
 static int is_reparse_handle(HANDLE h) {
     if (GetFileType(h) != FILE_TYPE_DISK) return 1;
     BY_HANDLE_FILE_INFORMATION info;
@@ -414,6 +500,10 @@ uint64_t blood_crypt_kc_file_read(const uint8_t *path, uint64_t path_len,
     *status = BLOOD_CRYPT_KC_ERROR;
     char cpath[KC_MAX_PATH + 1];
     if (!copy_cpath(path, path_len, cpath, sizeof cpath)) return 0;
+    if (!win_path_safe(path, path_len)) {
+        *status = BLOOD_CRYPT_KC_DENIED;
+        return 0;
+    }
     WCHAR *wpath = to_wide(cpath, (size_t)path_len);
     if (!wpath) return 0;
 
@@ -462,6 +552,7 @@ uint32_t blood_crypt_kc_file_write(const uint8_t *path, uint64_t path_len,
                                    const uint8_t *data, uint64_t data_len) {
     char cpath[KC_MAX_PATH + 1];
     if (!copy_cpath(path, path_len, cpath, sizeof cpath)) return BLOOD_CRYPT_KC_ERROR;
+    if (!win_path_safe(path, path_len)) return BLOOD_CRYPT_KC_DENIED;
     if (data_len > KC_MAX_FILE || (data_len > 0 && !data)) {
         return data_len > KC_MAX_FILE ? BLOOD_CRYPT_KC_TOO_LARGE : BLOOD_CRYPT_KC_ERROR;
     }
@@ -506,6 +597,12 @@ uint32_t blood_crypt_kc_file_write(const uint8_t *path, uint64_t path_len,
         free(wpath);
         return BLOOD_CRYPT_KC_ERROR;
     }
+    if (GetFileType(h) != FILE_TYPE_DISK) {
+        CloseHandle(h);
+        free(wtmp);
+        free(wpath);
+        return BLOOD_CRYPT_KC_DENIED;
+    }
     int ok = 1;
     uint64_t off = 0;
     while (off < data_len) {
@@ -547,58 +644,6 @@ static int is_allowed_open_ext(const char *ext) {
     return 0;
 }
 
-static int has_disallowed_colon(const uint8_t *path, uint64_t len) {
-    for (uint64_t i = 0; i < len; i++) {
-        if (path[i] == ':') {
-            if (i == 1 && len >= 3 &&
-                ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
-                (path[2] == '\\' || path[2] == '/')) {
-                continue;
-            }
-            return 1;
-        }
-    }
-    return 0;
-}
-
-#ifdef _WIN32
-static int is_any_sep(uint8_t c) {
-    return c == '/' || c == '\\';
-}
-
-// Rejects UNC, device (\\.\, \\?\) and NT-namespace (\??\, /??/) prefixes before Win32
-// path resolution so untrusted paths cannot trigger SMB/NTLM lookups or open devices.
-static int has_win_remote_or_ns_prefix(const uint8_t *path, uint64_t len) {
-    if (len >= 2 && is_any_sep(path[0]) && is_any_sep(path[1])) return 1;
-    if (len >= 4 && is_any_sep(path[0]) && path[1] == '?' && path[2] == '?' && is_any_sep(path[3])) return 1;
-    return 0;
-}
-
-static int is_win_reserved_device(const uint8_t *base, uint64_t blen) {
-    uint64_t stem_end = blen;
-    for (uint64_t i = 0; i < blen; i++) {
-        if (base[i] == '.') { stem_end = i; break; }
-    }
-    while (stem_end > 0 && (base[stem_end - 1] == ' ' || base[stem_end - 1] == '\t')) {
-        stem_end--;
-    }
-    if (stem_end != 3 && stem_end != 4) return 0;
-    char s[5];
-    for (uint64_t i = 0; i < stem_end; i++) {
-        uint8_t c = base[i];
-        if (c >= 'A' && c <= 'Z') c = (uint8_t)(c + 32);
-        s[i] = (char)c;
-    }
-    s[stem_end] = '\0';
-    if (stem_end == 3) {
-        return strcmp(s, "con") == 0 || strcmp(s, "prn") == 0 ||
-               strcmp(s, "aux") == 0 || strcmp(s, "nul") == 0;
-    }
-    return (strncmp(s, "com", 3) == 0 || strncmp(s, "lpt", 3) == 0) &&
-           s[3] >= '0' && s[3] <= '9';
-}
-#endif
-
 // Strict filename-extension allowlist shared by all platforms before handing a file to the OS.
 // Strips trailing dots and spaces so platform-normalized names (such as Windows "x.cmd.") are
 // checked against the effective extension. Rejects alternate data stream colons.
@@ -607,9 +652,10 @@ int blood_crypt_open_allowed_path(const uint8_t *path, uint64_t len, int allow_s
     for (uint64_t i = 0; i < len; i++) {
         if (path[i] == 0) return 0;
     }
-    if (has_disallowed_colon(path, len)) return 0;
 #ifdef _WIN32
-    if (has_win_remote_or_ns_prefix(path, len)) return 0;
+    if (!win_path_safe(path, len)) return 0;
+#else
+    if (has_disallowed_colon(path, len)) return 0;
 #endif
 
     uint64_t base = 0;
@@ -625,10 +671,6 @@ int blood_crypt_open_allowed_path(const uint8_t *path, uint64_t len, int allow_s
     if ((blen == 1 && path[base] == '.') || (blen == 2 && path[base] == '.' && path[base + 1] == '.')) {
         return 0;
     }
-#ifdef _WIN32
-    if (is_win_reserved_device(path + base, blen)) return 0;
-#endif
-
     uint64_t dot = end;
     for (uint64_t i = base; i < end; i++) {
         if (path[i] == '.') dot = i;
@@ -671,7 +713,7 @@ uint8_t blood_crypt_mark_downloaded(const uint8_t *path, uint64_t len) {
     for (uint64_t i = 0; i < len; i++) {
         if (path[i] == 0) return 0;
     }
-    if (has_disallowed_colon(path, len) || has_win_remote_or_ns_prefix(path, len)) return 0;
+    if (!win_path_safe(path, len)) return 0;
     WCHAR *wpath = to_wide((const char *)path, (size_t)len);
     if (!wpath) return 0;
     DWORD need = GetFullPathNameW(wpath, 0, NULL, NULL);

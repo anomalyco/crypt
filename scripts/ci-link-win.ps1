@@ -229,6 +229,7 @@ try {
 extern int blood_crypt_open_allowed_path(const uint8_t *p, uint64_t n, int html);
 extern uint8_t blood_crypt_mark_downloaded(const uint8_t *p, uint64_t n);
 extern uint8_t blood_crypt_prepare_open(const uint8_t *p, uint64_t n, int html);
+extern uint64_t blood_crypt_kc_file_read(const uint8_t *p, uint64_t n, uint8_t *out, uint64_t cap, uint32_t *status);
 extern uint32_t blood_crypt_kc_file_write(const uint8_t *p, uint64_t n, const uint8_t *d, uint64_t dn);
 
 static int chk(int cond, const char *msg) {
@@ -275,9 +276,15 @@ int main(int argc, char **argv) {
     ok &= chk(allow("C:\\t\\a.docm", 0) == 0, "reject .docm");
     ok &= chk(allow("C:\\t\\abc-message.html", 0) == 0, "reject html in open_file");
     ok &= chk(allow("C:\\t\\evil.html", 1) == 0, "reject arbitrary html in open_html");
+    ok &= chk(allow("C:\\t\\a.pdf.", 0) == 0, "reject trailing dot a.pdf.");
+    ok &= chk(allow("C:\\t\\a.pdf ", 0) == 0, "reject trailing space a.pdf");
+    ok &= chk(allow("C:\\t\\a.pdf\t", 0) == 0, "reject trailing tab a.pdf");
+    ok &= chk(allow("C:\\t.\\a.pdf", 0) == 0, "reject trailing dot dir");
     ok &= chk(allow("C:\\t\\CON .txt", 0) == 0, "reject CON .txt");
     ok &= chk(allow("C:\\t\\NUL.pdf", 0) == 0, "reject NUL.pdf");
+    ok &= chk(allow("C:\\t\\COM0.txt", 0) == 0, "reject COM0.txt");
     ok &= chk(allow("C:\\t\\COM1.txt", 0) == 0, "reject COM1.txt");
+    ok &= chk(allow("C:\\t\\LPT0.txt", 0) == 0, "reject LPT0.txt");
     ok &= chk(allow("C:rel.pdf", 0) == 0, "reject drive-relative path");
     ok &= chk(allow("\\\\127.0.0.1\\share\\a.pdf", 0) == 0, "reject UNC backslash");
     ok &= chk(allow("//127.0.0.1/share/a.pdf", 0) == 0, "reject UNC slash");
@@ -285,16 +292,27 @@ int main(int argc, char **argv) {
     ok &= chk(allow("\\??\\C:\\t\\a.pdf", 0) == 0, "reject \\??\\ NT namespace");
     ok &= chk(mark("\\\\127.0.0.1\\share\\a.pdf") == 0, "mark rejects UNC");
     ok &= chk(mark("/\?\?/UNC/127.0.0.1/s/a.pdf") == 0, "mark rejects /\?\?/");
-    ok &= chk(mark("C:\\t\\CON .txt") == 0, "mark rejects device");
     ok &= chk(allow("C:\\t\\abc-report.pdf", 0) == 1, "allow .pdf");
     ok &= chk(allow("C:\\t\\abc-message.html", 1) == 1, "allow -message.html");
 
-    char pdf[MAX_PATH], cmd[MAX_PATH], cmddot[MAX_PATH];
+    char pdf[MAX_PATH], cmd[MAX_PATH], cmddot[MAX_PATH], cand[MAX_PATH];
     snprintf(pdf, sizeof pdf, "%s\\abc-report.pdf", dir);
     snprintf(cmd, sizeof cmd, "%s\\Invoice.pdf.cmd", dir);
     snprintf(cmddot, sizeof cmddot, "%s\\Invoice.pdf.cmd.", dir);
     ok &= chk(write_file(pdf, "%PDF-1.4\n"), "create pdf");
     ok &= chk(write_file(cmd, "echo hi\r\n"), "create cmd");
+
+    // Verify reserved device and trailing-dot/space/tab rejection inside an existing directory.
+    static const char *const bad_leaves[] = {
+        "CON .txt", "NUL.pdf", "COM0.txt", "LPT0.txt",
+        "abc-report.pdf.", "abc-report.pdf ", "abc-report.pdf\t",
+        NULL
+    };
+    for (size_t i = 0; bad_leaves[i] != NULL; i++) {
+        snprintf(cand, sizeof cand, "%s\\%s", dir, bad_leaves[i]);
+        ok &= chk(mark(cand) == 0, "mark rejects device/trailing leaf in existing dir");
+    }
+    ok &= chk(!has_zone3(pdf), "pdf untouched after trailing-dot/space mark attempts");
 
     ok &= chk(blood_crypt_prepare_open((const uint8_t *)cmd, strlen(cmd), 0) == 0, "prepare_open blocks .cmd");
     ok &= chk(blood_crypt_prepare_open((const uint8_t *)cmddot, strlen(cmddot), 0) == 0, "prepare_open blocks .cmd.");
@@ -306,6 +324,36 @@ int main(int argc, char **argv) {
     char sec[MAX_PATH];
     snprintf(sec, sizeof sec, "%s\\secret.json", dir);
     ok &= chk(blood_crypt_kc_file_write((const uint8_t *)sec, strlen(sec), (const uint8_t *)"{}", 2) == 0, "kc_file_write");
+    {
+        uint8_t rbuf[16] = {0};
+        uint32_t st = 99;
+        uint64_t rn = blood_crypt_kc_file_read((const uint8_t *)sec, strlen(sec), rbuf, sizeof rbuf, &st);
+        ok &= chk(st == 0 && rn == 2 && memcmp(rbuf, "{}", 2) == 0, "kc_file_read valid");
+        static const char *const bad_kc_leaves[] = {
+            "CON .txt", "NUL.pdf", "COM0.txt", "LPT0.txt",
+            "secret.json.", "secret.json ", "secret.json\t", "secret.json:ads",
+            NULL
+        };
+        for (size_t i = 0; bad_kc_leaves[i] != NULL; i++) {
+            snprintf(cand, sizeof cand, "%s\\%s", dir, bad_kc_leaves[i]);
+            st = 0;
+            // Status 3 is BLOOD_CRYPT_KC_DENIED (proves pre-Win32 guard rejected, not MISSING).
+            ok &= chk(blood_crypt_kc_file_read((const uint8_t *)cand, strlen(cand), rbuf, sizeof rbuf, &st) == 0 && st == 3,
+                      "kc_file_read denies unsafe leaf");
+            ok &= chk(blood_crypt_kc_file_write((const uint8_t *)cand, strlen(cand), (const uint8_t *)"{}", 2) == 3,
+                      "kc_file_write denies unsafe leaf");
+        }
+        static const char *const bad_kc_paths[] = {
+            "C:secret.json", "\\\\127.0.0.1\\share\\secret.json", "/\?\?/UNC/127.0.0.1/s/secret.json", NULL
+        };
+        for (size_t i = 0; bad_kc_paths[i] != NULL; i++) {
+            st = 0;
+            ok &= chk(blood_crypt_kc_file_read((const uint8_t *)bad_kc_paths[i], strlen(bad_kc_paths[i]), rbuf, sizeof rbuf, &st) == 0 && st == 3,
+                      "kc_file_read denies remote/drive-rel");
+            ok &= chk(blood_crypt_kc_file_write((const uint8_t *)bad_kc_paths[i], strlen(bad_kc_paths[i]), (const uint8_t *)"{}", 2) == 3,
+                      "kc_file_write denies remote/drive-rel");
+        }
+    }
     {
         PSECURITY_DESCRIPTOR sd = NULL;
         PACL dacl = NULL;

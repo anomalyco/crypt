@@ -263,7 +263,7 @@ fn make_way(dir: &Path) -> Result<()> {
 
 fn powershell(script: &str) -> Result<String> {
     let script = format!("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); {script}");
-    let output = quiet(system_tool(r"WindowsPowerShell\v1.0\powershell.exe")).args(["-NoProfile", "-NonInteractive", "-Command", &script])
+    let output = quiet(system_tool(r"WindowsPowerShell\v1.0\powershell.exe")?).args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .stdin(Stdio::null()).output().map_err(|e| format!("cannot start PowerShell: {e}"))?;
     if !output.status.success() { return Err(message(&output)); }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -360,7 +360,7 @@ fn start_service(dir: &Path) -> Result<bool> {
         ps_path(&exe),
         ps_path(&env::temp_dir()),
     );
-    let output = quiet(system_tool(r"WindowsPowerShell\v1.0\powershell.exe"))
+    let output = quiet(system_tool(r"WindowsPowerShell\v1.0\powershell.exe")?)
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
         .stdin(Stdio::null())
         .output()
@@ -380,18 +380,46 @@ fn start_service(dir: &Path) -> Result<bool> {
     Ok(false)
 }
 
-/// A child command that makes no console window of its own: a flash from reg.exe or tar.exe
-/// would look like a fault.
-/// Resolves a built-in Windows tool under %SystemRoot%\System32 so running setup.exe from an
-/// untrusted folder such as Downloads cannot execute a sibling binary of the same name.
-fn system_tool(relative: &str) -> PathBuf {
-    let root = env::var_os("SystemRoot")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    root.join("System32").join(relative)
+/// Resolves a built-in Windows tool via GetSystemDirectoryW so running setup.exe from an
+/// untrusted folder such as Downloads or with a tampered SystemRoot cannot execute a
+/// different binary of the same name.
+fn system_tool(relative: &str) -> Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use std::path::{Component, Prefix};
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+        }
+        let mut buf = vec![0u16; 32768];
+        // SAFETY: `buf` is writable for `buf.len()` UTF-16 code units; GetSystemDirectoryW
+        // writes at most that many units and returns the length excluding NUL when it fits
+        // (0 on failure, or >= size when the buffer is too small).
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len == 0 || len >= buf.len() || buf[..len].contains(&0) {
+            return Err("cannot locate the Windows system directory".to_owned());
+        }
+        let dir = PathBuf::from(OsString::from_wide(&buf[..len]));
+        let mut parts = dir.components();
+        let disk = matches!(parts.next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)));
+        let rooted = matches!(parts.next(), Some(Component::RootDir));
+        let clean = parts.all(|c| matches!(c, Component::Normal(_)));
+        if !disk || !rooted || !clean {
+            return Err("Windows system directory is not a drive-absolute path".to_owned());
+        }
+        Ok(dir.join(relative))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = relative;
+        Err("Windows system tools are only available on Windows".to_owned())
+    }
 }
 
+/// A child command that makes no console window of its own: a flash from reg.exe or tar.exe
+/// would look like a fault.
 fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
     #[cfg(windows)]
     {
@@ -408,7 +436,7 @@ fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
 }
 
 fn unpack(zip: &Path, dir: &Path) -> Result<()> {
-    let output = quiet(system_tool("tar.exe"))
+    let output = quiet(system_tool("tar.exe")?)
         .arg("-xf")
         .arg(zip)
         .arg("-C")
@@ -447,7 +475,7 @@ fn reg_add_dword(key: &str, name: &str, value: u32) -> Result<()> {
 }
 
 fn reg(args: &[&str]) -> Result<()> {
-    let output = quiet(system_tool("reg.exe")).args(args).output().map_err(|e| format!("cannot run reg.exe: {e}"))?;
+    let output = quiet(system_tool("reg.exe")?).args(args).output().map_err(|e| format!("cannot run reg.exe: {e}"))?;
     if !output.status.success() {
         return Err(format!("reg.exe {} {} failed: {}", args[0], args[1], message(&output)));
     }
@@ -455,11 +483,13 @@ fn reg(args: &[&str]) -> Result<()> {
 }
 
 fn reg_delete_key(key: &str) {
-    let _ = quiet(system_tool("reg.exe")).args(["delete", key, "/f"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let Ok(tool) = system_tool("reg.exe") else { return };
+    let _ = quiet(tool).args(["delete", key, "/f"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
 fn reg_delete_value(key: &str, name: &str) {
-    let _ = quiet(system_tool("reg.exe"))
+    let Ok(tool) = system_tool("reg.exe") else { return };
+    let _ = quiet(tool)
         .args(["delete", key, "/v", name, "/f"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -544,7 +574,7 @@ fn create_shortcut(dir: &Path) -> Result<()> {
         ps_path(dir),
         ps_path(&dir.join("Inbox.ico")),
     );
-    let output = quiet(system_tool(r"WindowsPowerShell\v1.0\powershell.exe"))
+    let output = quiet(system_tool(r"WindowsPowerShell\v1.0\powershell.exe")?)
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
         .output()
         .map_err(|e| format!("cannot run powershell.exe: {e}"))?;
@@ -568,7 +598,7 @@ fn schedule_removal(setup: &Path, dir: &Path) -> Result<()> {
         ps_path(setup),
         ps_path(dir),
     );
-    quiet(system_tool(r"WindowsPowerShell\v1.0\powershell.exe"))
+    quiet(system_tool(r"WindowsPowerShell\v1.0\powershell.exe")?)
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
