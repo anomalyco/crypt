@@ -260,6 +260,7 @@ fn pane_search(mut v: ui.View<Act>, s: Shell, k: Look) {
     let hint = "Search mail"
     if spaces_scope(s.list.scope) && s.place_of(s.list.scope) is .Some(i) { hint = "Search ${s.dir.places[i].name}" }
     v.text_field("q", hint, s.search.query, ui.FieldSpec { w: .Fill, h: .Fill, font: .Some(font(PT_CONTROL, ui.FACE_REGULAR)) }, on_search_edit)
+    if s.search.open { v.on_key(.Down, bare(), .SearchSubmit) }
     let fid = v.last_id()
     paper.v_style(mut v, ui.Style {
         bg: .Some(ui.Color.clear())
@@ -832,6 +833,7 @@ fn pane_folders(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     paper.v_pad(mut v, insets(GUTTER, top, ui.nonneg_f32(m.width - GUTTER - sheet_w), GUTTER))
     let sheet = v.open_col("sheet", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
     paper.v_style(mut v, sheet_style(k))
+    draw_modal_keys(s, .Folders, mut v)
     let places = v.open_scroll("places", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
     paper.v_pad(mut v, insets(ROW_INSET, ROW_INSET, ROW_INSET, ROW_INSET))
     if !s.dir.loaded {

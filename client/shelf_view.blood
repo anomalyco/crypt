@@ -51,6 +51,7 @@ fn sv_filter(mut v: ui.View<Act>, s: Shell, k: Look) {
     let well = v.open_stack("filter", ui.Box { w: .Fill, h: .Fixed(PANE_WELL) })
     paper.v_style(mut v, well_style(k, k.well_canvas, R_WELL))
     v.text_field("q", "Filter by name, sender or subject", s.shelf.query, ui.FieldSpec { w: .Fill, h: .Fill, font: .Some(font(PT_CONTROL, ui.FACE_REGULAR)) }, on_shelf_edit)
+    if !shelf_look_up(s) { v.on_key(.Down, bare(), Act.Shelf { act: ShelfAct.Rows }) }
     let fid = v.last_id()
     paper.v_style(mut v, ui.Style {
         bg: .Some(ui.Color.clear())

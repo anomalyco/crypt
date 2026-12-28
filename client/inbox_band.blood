@@ -108,7 +108,7 @@ fn band_tabs(s: Shell, k: Look, tabs: Vec<BandTab>, wide: f32, mut v: ui.View<Ac
             // a press, a reversal, or a second Tab before the first slide has settled.
             let mark = v.open_stack("selected", ui.Box { w: .Fill, h: .Fill })
             let key = key_style(k, false, false, R_KEY)
-            paper.v_style(mut v, ui.Style { transition: .Curve(ui.motion.Spring { duration: 0.2, bounce: 0.0 }), ..key })
+            paper.v_style(mut v, ui.Style { transition: .Curve(motion.Spring { duration: 0.2, bounce: 0.0 }), ..key })
             v.shared("inbox-pill")
             v.decorative()
             v.end(move mark)

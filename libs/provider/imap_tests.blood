@@ -174,9 +174,9 @@ test "ImapSession.login requires TLS, rejects LOGINDISABLED, and quotes credenti
 
 
 test "gmail_pull_page rejects empty HTTP 200 body instead of returning empty complete reset" {
-    let reply = http.FetchReply { status: 200u16, headers: "", body: [], final_url: "" }
+    let reply = http.Reply { status: 200u16, headers: "", body: [] }
     let rejected = try { let _ = gmail_pull_page("list:100:", reply)?; false } catch { ProviderError.Provider { .. } => true, _ => ? }
     assert rejected
-    let ok = gmail_pull_page("list:100:", http.FetchReply { status: 200u16, headers: "", body: b"{}".to_vec(), final_url: "" })?
+    let ok = gmail_pull_page("list:100:", http.Reply { status: 200u16, headers: "", body: b"{}".to_vec() })?
     assert ok.changes.len() == 0 && ok.end is .Complete(_)
 }
