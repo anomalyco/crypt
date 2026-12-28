@@ -43,6 +43,7 @@ fn later_attempt(fault: provider.ProviderError, now: u64) -> post.Delivered {
         }
         .Offline => "offline"
         .Authorization => "signIn"
+        .Tls => "certificate"
         .Throttled => "rateLimited"
         .Refused => "serverRefusing"
         _ => "unavailable"
@@ -97,13 +98,13 @@ fn submit_smtp(mail: letter.Mail, bytes: [u8], login: SignIn) -> provider.Delive
     let to = letter.recipients(mail)
     if to.len() == 0 { return .Rejected(provider.SendFailure.RecipientRefused) }
     let envelope = provider.Envelope { from: mail.address.clone(), to }
-    let server = provider.MailServer { host: login.smtp_host.clone(), port: login.smtp_port }
+    let server = login_smtp_server(login)
     if microsoft_smtp_endpoint(login.smtp_host, login.smtp_port) && login.smtp_oauth {
         let answer = provider.ms_smtp_send(login.smtp_username, login.smtp_secret, envelope, bytes, provider.WireLimits {})
         return move answer.delivery
     }
     let auth = login_auth(login.smtp_username, login.smtp_secret, login.smtp_oauth)
-    let answer = if login.smtp_port == provider.MS_SMTP_PORT {
+    let answer = if provider.smtp_starttls(login.smtp_host, login.smtp_port) {
         provider.smtp_send_starttls(server, auth, envelope, bytes, provider.WireLimits {})
     } else {
         provider.smtp_send(server, auth, envelope, bytes, provider.WireLimits {})

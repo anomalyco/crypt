@@ -183,7 +183,7 @@ priv fn dl_failure_json(f: SendFailure) -> str {
 }
 
 priv fn dl_waiting(reason: str) -> str {
-    if reason == "offline" || reason == "signIn" || reason == "serverRefusing" || reason == "rateLimited" || reason == "unavailable" {
+    if reason == "offline" || reason == "signIn" || reason == "certificate" || reason == "serverRefusing" || reason == "rateLimited" || reason == "unavailable" {
         return reason.clone()
     }
     "other"

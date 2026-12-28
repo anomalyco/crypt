@@ -195,7 +195,7 @@ fn provider_drafts(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str, scope
             if !login.address.eq_ignore_ascii_case(profile.address) { fail provider.ProviderError.Authorization }
             flush_google_drafts(mut db, mut link, login, mut result, scope)?
         } else {
-            let server = provider.MailServer { host: login.host.clone(), port: login.port }
+            let server = login_server(login)
             let auth = login_auth(login.username, login.secret, login.oauth)
             let link = provider.imap_open(server, auth, provider.WireLimits {}, provider.ImapLimits {})?
             defer provider.ImapLink.close(move link)

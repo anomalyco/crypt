@@ -1,7 +1,7 @@
-/// The verified IMAPS link driver over `MailWire`.
+/// The verified IMAP link driver over `MailWire`.
 ///
 /// Runs `ImapSession` and the wave-1 flows (`ImapPrepare`, `ImapSync`, `ImapRead`, `ImapApply`)
-/// synchronously on one implicit-TLS connection with per-chunk write/idle limits and one total deadline (or `stream_ms` for streaming listings).
+/// synchronously on one TLS connection with per-chunk write/idle limits and one total deadline (or `stream_ms` for streaming listings).
 /// Every buffer carrying sign-in or command bytes is wiped once taken; a write in flight when
 /// the stream fails comes back as `Outcome.Uncertain` and is never repeated; a dead link never
 /// writes again; and linear ownership closes the underlying connection at most and at least once.
@@ -16,7 +16,7 @@ fn imapd_stream_hard_ms(wire: WireLimits) -> u64 {
     std.num.max<u64>(wire.total_ms, wire.stream_ms)
 }
 
-/// One signed-in, implicit-TLS IMAP connection owned linearly until `close`.
+/// One signed-in IMAP connection over TLS, owned linearly until `close`.
 pub linear struct ImapLink {
     conn: u64
     session: ImapSession
@@ -173,20 +173,36 @@ fn imapd_start(mut l: ImapLink, sign_in: SignIn, by: u64) needs { MailWire, std.
     let _folders: Vec<ImapFolder> = imapd_prepare(mut l, list_by)?
 }
 
-/// Open a verified implicit-TLS IMAP link to `server`, authenticate with `sign_in`, negotiate
-/// sync extensions and list the server's folders. Closes the connection on any failure.
-pub fn imap_open(server: MailServer, sign_in: SignIn, wire: WireLimits, limits: ImapLimits) -> ImapLink needs { MailWire, std.sys.Clock } fails { ProviderError } {
-    let by: u64 = wire_deadline(std.sys.Clock.now(), wire.total_ms)
+fn imapd_connect(server: MailServer, wire: WireLimits, limits: ImapLimits, by: u64) -> ImapLink needs { MailWire, std.sys.Clock } fails { ProviderError } {
     let w: WireLimits = wire
     w.connect_ms = wire_wait_ms(std.sys.Clock.now(), by, w.connect_ms)
     if w.connect_ms == 0 { fail wire_error(WireFault.Timeout) }
-    let conn: u64 = try { wire_open(server, w)? } catch { f => fail wire_error(f) }
-    let l: ImapLink = ImapLink {
+    let upgraded: bool = imap_starttls(server.host, server.port)
+    let conn: u64 = try {
+        if upgraded {
+            if server.port == 0 { fail WireFault.Invalid }
+            if !wire_pin_valid(server.pin) { fail WireFault.Tls }
+            MailWire.open_loopback(server, .Imap, w.connect_ms)?
+        } else {
+            wire_open(server, w)?
+        }
+    } catch {
+        f => fail wire_error(f),
+    }
+    ImapLink {
         conn,
-        session: ImapSession.new(limits, true),
+        session: if upgraded { ImapSession.after_starttls(limits) } else { ImapSession.new(limits, true) },
         server: server.clone(),
         wire: w,
     }
+}
+
+/// Open a verified IMAP link to `server` (over TLS from the first byte, or upgraded by the
+/// transport before the session begins where `imap_starttls` says so), authenticate with `sign_in`, negotiate
+/// sync extensions and list the server's folders. Closes the connection on any failure.
+pub fn imap_open(server: MailServer, sign_in: SignIn, wire: WireLimits, limits: ImapLimits) -> ImapLink needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let by: u64 = wire_deadline(std.sys.Clock.now(), wire.total_ms)
+    let l: ImapLink = imapd_connect(server, wire, limits, by)?
     try {
         imapd_start(mut l, sign_in, by)?
     } catch {
@@ -199,20 +215,12 @@ pub fn imap_open(server: MailServer, sign_in: SignIn, wire: WireLimits, limits: 
     l
 }
 
-/// Open a verified implicit-TLS IMAP link, authenticate with `sign_in`, and close immediately
-/// without waiting for a full folder `LIST`. Used for sign-in credential verification.
+/// Open a verified IMAP link (over TLS from the first byte, or upgraded via STARTTLS on loopback
+/// where `imap_starttls` says so), authenticate with `sign_in`, and close immediately without
+/// waiting for a full folder `LIST`. Used for sign-in credential verification.
 pub fn imap_verify(server: MailServer, sign_in: SignIn, wire: WireLimits, limits: ImapLimits) needs { MailWire, std.sys.Clock } fails { ProviderError } {
     let by: u64 = wire_deadline(std.sys.Clock.now(), wire.total_ms)
-    let w: WireLimits = wire
-    w.connect_ms = wire_wait_ms(std.sys.Clock.now(), by, w.connect_ms)
-    if w.connect_ms == 0 { fail wire_error(WireFault.Timeout) }
-    let conn: u64 = try { wire_open(server, w)? } catch { f => fail wire_error(f) }
-    let l: ImapLink = ImapLink {
-        conn,
-        session: ImapSession.new(limits, true),
-        server: server.clone(),
-        wire: w,
-    }
+    let l: ImapLink = imapd_connect(server, wire, limits, by)?
     try {
         imapd_auth(mut l, sign_in, by, true)?
     } catch {

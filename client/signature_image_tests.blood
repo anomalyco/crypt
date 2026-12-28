@@ -390,6 +390,8 @@ test "pump dispatches Work.CheckIncoming when idle and due without setting waiti
 priv layer GmailSameMessage: provider.MailWire {
     fn open(host: str, port: u16, timeout_ms: u64) -> u64 fails { provider.WireFault } { 1 }
     fn open_smtp_starttls(host: str, port: u16, timeout_ms: u64) -> u64 fails { provider.WireFault } { fail .Invalid }
+    fn open_loopback(server: provider.MailServer, start: provider.WireStart, timeout_ms: u64) -> u64 fails { provider.WireFault } { fail .Invalid }
+    fn loopback_pin(server: provider.MailServer, start: provider.WireStart, timeout_ms: u64) -> str fails { provider.WireFault } { fail .Invalid }
     fn write(conn: u64, bytes: [u8], timeout_ms: u64) fails { provider.WireFault } {}
     fn read(conn: u64, max: u64, timeout_ms: u64) -> Vec<u8> fails { provider.WireFault } {
         let body = "{\"id\":\"m1\",\"threadId\":\"t1\",\"labelIds\":[\"INBOX\"],\"internalDate\":\"1700000000000\"}"

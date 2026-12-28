@@ -271,7 +271,7 @@ priv fn pull_step_chunk(mut db: sqlite.Db, mut batch: post.SyncBatch, mut result
 priv fn active_open_imap(mut db: sqlite.Db, login: SignIn) -> (bool, ActivePull)
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
-    let server = provider.MailServer { host: login.host.clone(), port: login.port }
+    let server = login_server(login)
     let auth = login_auth(login.username, login.secret, login.oauth)
     let link = provider.imap_open(server, auth, autosync_wire_limits(), provider.ImapLimits {})?
     errdefer provider.ImapLink.close(move link)

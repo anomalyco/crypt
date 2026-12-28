@@ -281,7 +281,8 @@ pub fn autosync_sign_in_from_secret(stored: StoredSecret, remote: post.Remote) -
         else if stored.port != 0 { stored.port }
         else if remote.imap.port <= 65535 { remote.imap.port.to_u16() }
         else { return .None }
-    if port == 0 || provider.wire_host(host) is .None { return .None }
+    if port == 0 || provider.mail_host(host) is .None { return .None }
+    if provider.wire_loopback(host) is .Some(_) && !provider.wire_pin_valid(stored.pin) { return .None }
     let username = if stored.user != "" { stored.user.clone() }
         else if is_gmail { remote.address.clone() }
         else { remote.imap.user.clone() }
@@ -308,7 +309,8 @@ pub fn autosync_sign_in_from_secret(stored: StoredSecret, remote: post.Remote) -
     let smtp_secret = if smtp_oauth { stored.secret.clone() }
         else if stored.smtp_secret != "" { stored.smtp_secret.clone() }
         else { "" }
-    let smtp_ready = smtp_host != "" && provider.wire_host(smtp_host) is .Some(_) && smtp_port != 0 &&
+    let smtp_pinned = provider.wire_loopback(smtp_host) is .None || provider.wire_pin_valid(stored.pin)
+    let smtp_ready = smtp_host != "" && provider.mail_host(smtp_host) is .Some(_) && smtp_port != 0 && smtp_pinned &&
         ((smtp_secret != "" && login_part(smtp_secret, 32768)) || (smtp_oauth && stored.refresh != ""))
     let can_send = stored.send && (is_gmail || smtp_ready)
     let expires_ms: u64 = if oauth && stored.secret == "" && stored.refresh != "" { 1 } else { stored.expires_ms }
@@ -327,6 +329,7 @@ pub fn autosync_sign_in_from_secret(stored: StoredSecret, remote: post.Remote) -
         port,
         smtp_host,
         smtp_port,
+        pin: stored.pin.clone(),
         send: can_send,
         write: stored.write,
         folder: "INBOX",
@@ -372,6 +375,23 @@ pub fn autosync_load_sessions(mut db: sqlite.Db, mut logins: Vec<SignIn>, profil
         let already = post.has_row(mut db, "SELECT 1 FROM inbox_trouble WHERE account=?1 AND kind='Keychain'", [.Text(acct.clone())])?
         if !already {
             post.sync_outcome(mut db, acct, "Keychain", now)?
+        }
+    }
+    // Surface enabled loopback accounts whose saved credential lacks a valid certificate pin
+    // as a certificate error so the user can re-sign in without silent pinning.
+    let remotes = post.accounts_remote(mut db) catch { _ => [] }
+    for r in remotes {
+        if !r.enabled || !(r.kind is .Imap) || provider.wire_loopback(r.imap.host) is .None { continue }
+        if blocked.contains(r.account) { continue }
+        let active = false
+        for l in logins { if l.account == r.account { active = true; break } }
+        if active { continue }
+        let meta = kc_meta_get(mut db, r.account) catch { _ => Option<EndpointMeta>.None }
+        if meta is .Some(m) && m.signed_out { continue }
+        if kc_load_silent(profile_dir, r.account) is .Ok { value: sec } && !provider.wire_pin_valid(sec.pin) {
+            if !post.has_row(mut db, "SELECT 1 FROM inbox_trouble WHERE account=?1 AND kind='Certificate'", [.Text(r.account.clone())])? {
+                post.sync_outcome(mut db, r.account, "Certificate", now)?
+            }
         }
     }
     blocked
@@ -568,7 +588,7 @@ priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
                 if ripe > 0 { apply_google(mut db, mut link, login, mut res)? }
                 if drafts_due && res.unresolved == 0 { flush_google_drafts(mut db, mut link, login, mut res, .All)? }
             } else {
-                let server = provider.MailServer { host: login.host.clone(), port: login.port }
+                let server = login_server(login)
                 let auth = login_auth(login.username, login.secret, login.oauth)
                 let link = provider.imap_open(server, auth, autosync_wire_limits(), provider.ImapLimits {})?
                 defer provider.ImapLink.close(move link)

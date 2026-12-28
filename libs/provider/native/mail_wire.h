@@ -3,7 +3,9 @@
 #ifndef BLOOD_CRYPT_MAIL_WIRE_H
 #define BLOOD_CRYPT_MAIL_WIRE_H
 
+#include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 // Status classes, the same numbers as WIRE_OK .. WIRE_FAILED in wire.blood. Nothing but one of
 // these ever leaves the transport: no host name, address, certificate detail or error text.
@@ -101,6 +103,110 @@ uint64_t blood_crypt_mail_open_picture(const uint8_t *host, uint64_t host_len,
 // verified TLS 1.2+ handshake within timeout_ms. The caller must issue EHLO again over TLS.
 uint64_t blood_crypt_mail_open_smtp_starttls(const uint8_t *host, uint64_t host_len, uint64_t port,
                                              uint64_t timeout_ms, uint32_t *status);
+
+// How a connection to a mail server on this computer comes to TLS: from the first byte, or by
+// the server's own STARTTLS. The same numbers as WireStart in wire.blood.
+enum {
+    BLOOD_CRYPT_MAIL_START_TLS = 0,
+    BLOOD_CRYPT_MAIL_START_IMAP = 1,
+    BLOOD_CRYPT_MAIL_START_SMTP = 2,
+};
+
+// The size of a certificate's SHA-256, which is what it is pinned by.
+enum { BLOOD_CRYPT_MAIL_PIN = 32 };
+
+// The only addresses a pinned certificate is accepted from, exactly as wire_loopback writes them.
+static inline int mail_wire_loopback(const uint8_t *host, uint64_t len) {
+    return host && ((len == 9 && memcmp(host, "127.0.0.1", 9) == 0) || (len == 3 && memcmp(host, "::1", 3) == 0));
+}
+
+// Constant-time comparison of two SHA-256 certificate pins.
+static inline int mail_wire_pin_eq(const uint8_t a[BLOOD_CRYPT_MAIL_PIN],
+                                   const uint8_t b[BLOOD_CRYPT_MAIL_PIN]) {
+    uint8_t diff = 0;
+    for (size_t i = 0; i < BLOOD_CRYPT_MAIL_PIN; i++) diff |= (uint8_t)(a[i] ^ b[i]);
+    return diff == 0;
+}
+
+// The plaintext part of an IMAP STARTTLS upgrade (RFC 9051, 6.2.1), one line at a time without
+// its CRLF, in a state that starts as zeroes: greeting, CAPABILITY, STARTTLS. The server must
+// greet with OK (never PREAUTH), offer STARTTLS and agree to it; nothing else goes on.
+#define BLOOD_CRYPT_MAIL_IMAP_CAPABILITY "S1 CAPABILITY\r\n"
+#define BLOOD_CRYPT_MAIL_IMAP_STARTTLS "S2 STARTTLS\r\n"
+
+typedef struct {
+    int stage, offered;
+    unsigned lines;
+} MailWireImapStart;
+
+enum {
+    MAIL_WIRE_IMAP_REFUSED = -1,
+    MAIL_WIRE_IMAP_MORE = 0,
+    MAIL_WIRE_IMAP_ASK = 1,     // send CAPABILITY
+    MAIL_WIRE_IMAP_UPGRADE = 2, // send STARTTLS
+    MAIL_WIRE_IMAP_READY = 3,   // begin the TLS handshake
+};
+
+// Whether the word at `at` is `word` (upper case) in any case, ended by a space or the line.
+static inline int mail_wire_word(const uint8_t *line, size_t n, size_t at, const char *word) {
+    for (; *word; word++, at++) {
+        if (at >= n) return 0;
+        uint8_t c = line[at];
+        if (c >= 'a' && c <= 'z') c = (uint8_t)(c - 32);
+        if (c != (uint8_t)*word) return 0;
+    }
+    return at == n || line[at] == ' ';
+}
+
+// Whether an incomplete STARTTLS prelude line (no CRLF yet) can still fit within 4096 bytes:
+// up to 4096 payload bytes, plus one trailing CR awaiting its LF.
+static inline int mail_wire_partial_ok(const uint8_t *buf, size_t len) {
+    return len <= 4096 || (len == 4097 && buf[4096] == '\r');
+}
+
+// Whether a STARTTLS prelude line (without its trailing CRLF) fits within 4096 bytes and holds no
+// bare CR, LF, or NUL bytes.
+static inline int mail_wire_line_ok(const uint8_t *line, size_t n) {
+    if (n > 4096) return 0;
+    for (size_t i = 0; i < n; i++) {
+        if (line[i] == 0 || line[i] == '\r' || line[i] == '\n') return 0;
+    }
+    return 1;
+}
+
+static inline int mail_wire_imap_line(MailWireImapStart *st, const uint8_t *line, size_t n) {
+    if (!mail_wire_line_ok(line, n) || ++st->lines > 128) return MAIL_WIRE_IMAP_REFUSED;
+    if (st->stage == 0) {
+        if (!mail_wire_word(line, n, 0, "* OK")) return MAIL_WIRE_IMAP_REFUSED;
+        st->stage = 1;
+        return MAIL_WIRE_IMAP_ASK;
+    }
+    if (n >= 2 && line[0] == '*' && line[1] == ' ') {
+        if (mail_wire_word(line, n, 2, "BYE")) return MAIL_WIRE_IMAP_REFUSED;
+        if (st->stage == 1 && mail_wire_word(line, n, 2, "CAPABILITY")) {
+            for (size_t i = 12; i < n; i++) {
+                if (line[i] == ' ' && mail_wire_word(line, n, i + 1, "STARTTLS")) st->offered = 1;
+            }
+        }
+        return MAIL_WIRE_IMAP_MORE;
+    }
+    if (st->stage == 1 && st->offered && mail_wire_word(line, n, 0, "S1 OK")) {
+        st->stage = 2;
+        return MAIL_WIRE_IMAP_UPGRADE;
+    }
+    if (st->stage == 2 && mail_wire_word(line, n, 0, "S2 OK")) return MAIL_WIRE_IMAP_READY;
+    return MAIL_WIRE_IMAP_REFUSED;
+}
+
+// Connect to a mail server on this computer, such as Proton Mail Bridge, begun as `start` says.
+// `host` is one of mail_wire_loopback's addresses, or *status is INVALID and nothing is dialed.
+// No authority vouches for such a server, so the system is not asked: the SHA-256 of the
+// certificate it shows must be the 32 bytes at `pin`, or *status is TLS. That hash is copied to
+// `seen` (at least 32 bytes) once known. With pin_len 0 nothing opens and *status is TLS.
+uint64_t blood_crypt_mail_open_loopback(const uint8_t *host, uint64_t host_len, uint64_t port,
+                                        uint64_t start, const uint8_t *pin, uint64_t pin_len,
+                                        uint8_t *seen, uint64_t seen_cap, uint64_t timeout_ms,
+                                        uint32_t *status);
 
 // Hand all len bytes to the connection, in order, within timeout_ms. Returns a status.
 uint32_t blood_crypt_mail_write(uint64_t conn, const uint8_t *bytes, uint64_t len,

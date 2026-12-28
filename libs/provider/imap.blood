@@ -52,6 +52,12 @@ pub fn ImapSession.new(limits: ImapLimits, secure: bool) -> ImapSession {
     ImapSession { limits, decoder: ImapDecoder.new(limits), secure }
 }
 
+/// A session on a transport the server's STARTTLS has just been answered on and TLS verified:
+/// no second greeting comes, and nothing said before TLS is kept.
+pub fn ImapSession.after_starttls(limits: ImapLimits) -> ImapSession {
+    ImapSession { limits, decoder: ImapDecoder.new(limits), secure: true, stage: .NotAuthenticated }
+}
+
 pub fn ImapSession.state(s: ImapSession) -> ImapState {
     s.stage
 }
