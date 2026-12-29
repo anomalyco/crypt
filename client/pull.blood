@@ -5,6 +5,9 @@ pub const AUTOSYNC_PULL_ITEMS: u64 = 32
 pub const AUTOSYNC_PULL_CHUNK: u64 = 16
 pub const AUTOSYNC_PULL_CHUNK_BYTES: u64 = 4_194_304
 pub const AUTOSYNC_RESUME_MS: u64 = 2_000
+/// Maximum pages a single foreground Gmail pull advances when no explicit `page_limit` is given
+/// (covers the initial profile-anchor page plus a bounded listing or small history pages).
+pub const GMAIL_FOREGROUND_PAGE_LIMIT: u64 = 4
 /// How long one listing of an IMAP mailbox serves, and how long it serves at least when new mail is announced.
 pub const PULL_LISTING_MS: u64 = 900_000
 pub const PULL_LISTING_MIN_MS: u64 = 120_000
@@ -216,8 +219,97 @@ fn gmail_role(label: provider.GmailLabel) -> Option<post.PlaceRole> {
     }
 }
 
+/// In-memory continuation for a Gmail page paused mid-way (by quota, item cap, or
+/// bearer expiry) so the next turn resumes at `idx`/`ridx` without replaying already
+/// processed `.Touched` peeks or failed raw reads. Invalidated whenever the stream's
+/// `(cursor_or_checkpoint, epoch)` changes.
+pub struct GmailPageResume {
+    account: str
+    stream_cursor: str
+    stream_epoch: i64
+    changes: Vec<provider.Change>
+    idx: u64
+    revisit: Vec<str>
+    ridx: u64
+    end: post.SyncEnd
+    has_more: bool
+}
+
+fn gmail_stream_stamp(mut db: sqlite.Db, account: str) -> (str, i64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT checkpoint, cursor, epoch FROM streams WHERE account=?1 AND place=''")?
+    defer { let _ = try st.close() }
+    post.bind(mut st, [.Text(account.clone())])?
+    if !st.step()? { return ("", 0) }
+    let cp = st.text(0)?
+    let cur = st.text(1)?
+    let ep = st.int(2)?
+    (if cur != "" { cur } else { cp }, ep)
+}
+
+fn gmail_resume_matches(r: GmailPageResume, cursor: str, epoch: i64) -> bool {
+    r.stream_cursor == cursor && r.stream_epoch == epoch &&
+        (r.idx < r.changes.len() || r.ridx < r.revisit.len())
+}
+
+fn gmail_resume_clear(mut pages: Vec<GmailPageResume>, account: str) {
+    let i: u64 = 0
+    while i < pages.len() {
+        if pages[i].account == account {
+            let _ = try pages.remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+fn gmail_resume_take(mut pages: Vec<GmailPageResume>, account: str) -> Option<GmailPageResume> {
+    for i in 0..pages.len() {
+        if pages[i].account == account {
+            return try { .Some(pages.remove(i)?) } catch { std.NotFound { .. } => .None }
+        }
+    }
+    .None
+}
+
+fn gmail_resume_put(mut pages: Vec<GmailPageResume>, move page: GmailPageResume) {
+    gmail_resume_clear(mut pages, page.account)
+    if page.idx < page.changes.len() || page.ridx < page.revisit.len() {
+        pages.push(move page)
+    }
+}
+
+fn gmail_error_resumable(err: PullError) -> bool {
+    err.kind == .RateLimited || err.kind == .Offline || err.kind == .SignIn ||
+        err.reason == .Timeout || err.reason == .TransportFailed || err.reason == .ServerUnavailable
+}
+
+fn gmail_bearer_expired_now(login: SignIn) -> bool needs { std.sys.Clock } {
+    login.oauth && login_bearer_expired(login, wall_ms(), std.sys.Clock.now())
+}
+
+/// True when `key` is already stored in Gmail's active resetting stream epoch, so a
+/// resumed `list:` page skips redundant `format=minimal` re-peeks. Older-epoch copies
+/// (from before an expired-checkpoint resync) and incremental `history:` syncs
+/// (`resetting = 0`) return false so label updates and epoch bumps are preserved.
+fn gmail_copy_current_epoch(mut db: sqlite.Db, account: str, key: str) -> bool
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    post.has_row(mut db, "SELECT 1 FROM copies c JOIN streams s
+        ON s.account=c.account AND s.place=c.place
+        WHERE c.account=?1 AND c.key=?2 AND c.place='' AND s.resetting=1 AND c.epoch=s.epoch",
+        [.Text(account.clone()), .Text(key.clone())])?
+}
+
+/// Strict allowlist of message-specific HTTP 400 reasons on `messages.get?format=raw`.
+/// Account-wide, auth, policy, quota, and unrecognized 400s fail the pull instead of
+/// marking mail unreadable and advancing the checkpoint.
+fn gmail_message_bad_request(f: provider.ProviderFailure) -> bool {
+    provider.gmail_message_bad_failure(f)
+}
+
 /// A listing may overlap a deletion. Only an explicit disappearance removes
-/// the copy: authentication, quota and network failures stop the page.
+/// the copy, and an allowlisted single-message HTTP 400 on a raw read becomes retryable
+/// `Unreadable`; account-wide, authentication, quota and network failures stop the page.
 fn google_item(mut link: provider.GmailLink, token: str, key: str, known: bool, mut size: u64) -> post.SyncItem
     needs { provider.MailWire, std.sys.Clock } fails { provider.ProviderError } {
     let m = try {
@@ -226,6 +318,9 @@ fn google_item(mut link: provider.GmailLink, token: str, key: str, known: bool, 
         provider.ProviderError.Gone => return .Removed(key.clone())
         provider.ProviderError.Provider(f) => {
             if f.kind == provider.FailureKind.NotFound && f.status == .Some(404) { return .Removed(key.clone()) }
+            if !known && gmail_message_bad_request(f) {
+                return .Unreadable { key: key.clone(), large: false }
+            }
             fail provider.ProviderError.Provider(f.clone())
         }
         provider.ProviderError.Limit => {
@@ -242,11 +337,47 @@ fn google_item(mut link: provider.GmailLink, token: str, key: str, known: bool, 
     received(key, 0, m.thread, move m.raw, (m.internal_ms ?? 0).to_i64(), unread, starred, m.labels)
 }
 
-fn pull_google(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, profile_history: str, mut result: Transfer)
+fn gmail_can_charge(quota_cap: u64, quota_used: u64, cost: u64) -> bool {
+    quota_cap == 0 || (quota_used <= quota_cap && cost <= quota_cap - quota_used)
+}
+
+/// One-time `InvalidCheckpoint` restart state carried across quota slices of a Gmail import.
+@derive(Copy, Eq)
+pub enum GmailRestart {
+    /// No checkpoint reset has been triggered yet.
+    Unused
+    /// A cursor was rejected, and the reset anchor pull from `""` has not yet committed;
+    /// the next slice must start from `""` instead of reloading the rejected durable cursor.
+    Pending
+    /// The reset anchor pull from `""` has committed; any further `InvalidCheckpoint` fails.
+    Used
+}
+
+fn pull_google(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, profile_history: str,
+               mut result: Transfer, mut quota_used: u64, mut resume: Option<GmailPageResume>,
+               mut restart: GmailRestart)
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
-    if !login.skip_meta {
+    let page_size: u32 = AUTOSYNC_PULL_ITEMS.to_u32()
+    let page_cap = login.page_limit
+    let item_cap = login.item_limit
+    let quota_cap = login.quota_limit
+
+    let (stamp_cur, stamp_ep) = gmail_stream_stamp(mut db, login.account)?
+    let carry: Option<GmailPageResume> = match std.mem.replace(mut resume, .None) {
+        .Some(r) => if !(restart is .Pending) && gmail_resume_matches(r, stamp_cur, stamp_ep) { .Some(move r) } else { .None }
+        .None => .None
+    }
+    let resuming_first = carry is .Some(_)
+
+    if !resuming_first && !login.skip_meta {
+        let cost = gmail_quota_cost(.Labels)
+        if gmail_bearer_expired_now(login) || !gmail_can_charge(quota_cap, quota_used, cost) {
+            result.complete = false
+            return
+        }
         let places: Vec<post.Place> = []
+        quota_used += cost
         for label in link.labels(login.secret)? {
             let .Some(role) = gmail_role(label) else { continue }
             places.push(post.Place { key: label.id.clone(), remote: label.id.clone(), name: label.name.clone(), role })
@@ -254,63 +385,203 @@ fn pull_google(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn, p
         result.labels = post.sync_places(mut db, login.account, places, false, wall_ms())?
     }
     let progress = post.sync_progress(mut db, login.account, "")?
-    let cursor = if progress.cursor != "" { progress.cursor.clone() } else { progress.checkpoint.clone() }
-    let revisit: Vec<str> = if login.head_only { [] } else { post.unreadable_due(mut db, login.account, "", wall_ms(), login.retry)? }
-    if login.skip_meta && progress.cursor == "" && cursor != "" && profile_history != "" &&
-        cursor == profile_history && revisit.len() == 0 {
+    let cursor = if restart is .Pending {
+        ""
+    } else if progress.cursor != "" {
+        progress.cursor.clone()
+    } else {
+        progress.checkpoint.clone()
+    }
+    let due_revisit: Vec<str> = if resuming_first || login.head_only { [] } else {
+        post.unreadable_due(mut db, login.account, "", wall_ms(), login.retry)?
+    }
+    if !resuming_first && login.skip_meta && progress.cursor == "" && cursor != "" && profile_history != "" &&
+        cursor == profile_history && due_revisit.len() == 0 {
         let batch = post.SyncBatch { account: login.account.clone(), reset: false, end: .Complete(cursor) }
         pull_items(mut db, batch, mut result)?
         return
     }
-    let restarted = false
+    let fetched: u64 = 0
     loop {
-        let page = try { link.pull(login.secret, cursor, 100)? } catch {
-            provider.ProviderError.InvalidCheckpoint => {
-                if login.head_only || restarted || cursor == "" { fail provider.ProviderError.InvalidCheckpoint }
-                restarted = true
-                cursor = ""
-                continue
-            }
-            _ => ?
-        }
-        let batch = post.SyncBatch { account: login.account.clone(), reset: cursor == "" }
-        let size: u64 = 0
-        if cursor == "" { revisit.clear() }
-        for change in page.changes {
-            if revisit.len() > 0 {
-                match change {
-                    .Removed(key) | .Touched(key) | .Present { key, .. } | .Placements { key, .. } => skip_visited(mut revisit, key)
-                    _ => ()
+        let (changes, idx, revisit, ridx, end, has_more, is_reset): (Vec<provider.Change>, u64, Vec<str>, u64, post.SyncEnd, bool, bool) =
+            match std.mem.replace(mut carry, .None) {
+                .Some(r) => {
+                    // Remaining unreadable keys stay durable in `unreadable_mail`; skip them on head-only pulls.
+                    let rev: Vec<str> = if login.head_only { [] } else { r.revisit }
+                    let ri: u64 = if login.head_only { 0 } else { r.ridx }
+                    (r.changes, r.idx, rev, ri, r.end, r.has_more, false)
+                }
+                .None => {
+                    let pull_cost = gmail_quota_cost(gmail_pull_quota_op(cursor))
+                    if gmail_bearer_expired_now(login) || !gmail_can_charge(quota_cap, quota_used, pull_cost) {
+                        result.complete = false
+                        break
+                    }
+                    quota_used += pull_cost
+                    let page = try { link.pull(login.secret, cursor, page_size)? } catch {
+                        provider.ProviderError.InvalidCheckpoint => {
+                            if login.head_only || !(restart is .Unused) || cursor == "" { fail provider.ProviderError.InvalidCheckpoint }
+                            restart = .Pending
+                            cursor = ""
+                            continue
+                        }
+                        _ => ?
+                    }
+                    let reset_now = cursor == ""
+                    if reset_now { due_revisit.clear() }
+                    let page_revisit: Vec<str> = if page.end is .Complete(_) {
+                        std.mem.replace(mut due_revisit, [])
+                    } else { [] }
+                    let more = page.end is .More(_)
+                    let pend = pull_end(page.end)
+                    (move page.changes, 0u64, page_revisit, 0u64, pend, more, reset_now)
                 }
             }
-            let item: post.SyncItem = match change {
-                .Removed(key) => .Removed(key.clone())
+        let batch = post.SyncBatch { account: login.account.clone(), reset: is_reset }
+        let size: u64 = 0
+        let paused = false
+        let failed_err: Option<provider.ProviderError> = .None
+        while idx < changes.len() {
+            let change = changes[idx].clone()
+            let is_present = change is .Present { .. }
+            match change {
+                .Removed(key) => {
+                    idx += 1
+                    if revisit.len() > 0 { skip_visited(mut revisit, key) }
+                    if due_revisit.len() > 0 { skip_visited(mut due_revisit, key) }
+                    batch.items.push(.Removed(key.clone()))
+                }
                 .Present { key, .. } | .Touched(key) => {
                     let known = post.copy_cid(mut db, login.account, key)? is .Some(_)
-                    google_item(mut link, login.secret, key, known, mut size)?
+                    if known && is_present && !batch.reset &&
+                        gmail_copy_current_epoch(mut db, login.account, key)? {
+                        idx += 1
+                        if revisit.len() > 0 { skip_visited(mut revisit, key) }
+                        if due_revisit.len() > 0 { skip_visited(mut due_revisit, key) }
+                        continue
+                    }
+                    if !known && item_cap != 0 && fetched >= item_cap { paused = true; break }
+                    let op = if known { GmailQuotaOp.Minimal } else { GmailQuotaOp.Raw }
+                    let cost = gmail_quota_cost(op)
+                    if gmail_bearer_expired_now(login) || !gmail_can_charge(quota_cap, quota_used, cost) {
+                        paused = true
+                        break
+                    }
+                    quota_used += cost
+                    let got: Result<post.SyncItem, provider.ProviderError> = try {
+                        .Ok(google_item(mut link, login.secret, key, known, mut size)?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                    match move got {
+                        .Ok(item) => {
+                            idx += 1
+                            if !known { fetched += 1 }
+                            if revisit.len() > 0 { skip_visited(mut revisit, key) }
+                            if due_revisit.len() > 0 { skip_visited(mut due_revisit, key) }
+                            batch.items.push(move item)
+                        }
+                        .Err(e) => { failed_err = .Some(e); break }
+                    }
                 }
                 .Placements { key, places, unread, starred } => {
                     if post.copy_cid(mut db, login.account, key)? is .None {
-                        google_item(mut link, login.secret, key, false, mut size)?
-                    } else { post.SyncItem.Placed { key: key.clone(), places: places.clone(), unread, starred } }
+                        if item_cap != 0 && fetched >= item_cap { paused = true; break }
+                        let cost = gmail_quota_cost(.Raw)
+                        if gmail_bearer_expired_now(login) || !gmail_can_charge(quota_cap, quota_used, cost) {
+                            paused = true
+                            break
+                        }
+                        quota_used += cost
+                        let got: Result<post.SyncItem, provider.ProviderError> = try {
+                            .Ok(google_item(mut link, login.secret, key, false, mut size)?)
+                        } catch {
+                            e => .Err(e)
+                        }
+                        match move got {
+                            .Ok(item) => {
+                                idx += 1
+                                fetched += 1
+                                if revisit.len() > 0 { skip_visited(mut revisit, key) }
+                                if due_revisit.len() > 0 { skip_visited(mut due_revisit, key) }
+                                batch.items.push(move item)
+                            }
+                            .Err(e) => { failed_err = .Some(e); break }
+                        }
+                    } else {
+                        idx += 1
+                        if revisit.len() > 0 { skip_visited(mut revisit, key) }
+                        if due_revisit.len() > 0 { skip_visited(mut due_revisit, key) }
+                        batch.items.push(post.SyncItem.Placed { key: key.clone(), places: places.clone(), unread, starred })
+                    }
                 }
                 _ => fail provider.ProviderError.Protocol
             }
-            batch.items.push(move item)
             pull_chunk(mut db, mut batch, mut result, mut size)?
         }
-        if page.end is .Complete(_) {
-            for key in revisit {
-                let item = google_item(mut link, login.secret, key, false, mut size)?
-                batch.items.push(move item)
-                pull_chunk(mut db, mut batch, mut result, mut size)?
+        while failed_err is .None && !paused && ridx < revisit.len() {
+            if item_cap != 0 && fetched >= item_cap { paused = true; break }
+            let cost = gmail_quota_cost(.Raw)
+            if gmail_bearer_expired_now(login) || !gmail_can_charge(quota_cap, quota_used, cost) {
+                paused = true
+                break
+            }
+            let key = revisit[ridx].clone()
+            quota_used += cost
+            let got: Result<post.SyncItem, provider.ProviderError> = try {
+                .Ok(google_item(mut link, login.secret, key, false, mut size)?)
+            } catch {
+                e => .Err(e)
+            }
+            match move got {
+                .Ok(item) => {
+                    ridx += 1
+                    fetched += 1
+                    batch.items.push(move item)
+                    pull_chunk(mut db, mut batch, mut result, mut size)?
+                }
+                .Err(e) => { failed_err = .Some(e); break }
             }
         }
-        batch.end = pull_end(page.end)
+        if failed_err is .Some(err) {
+            let flushed_ok = if batch.items.len() > 0 {
+                try { pull_items(mut db, batch, mut result)?; true } catch { _ => false }
+            } else { true }
+            let can_save = flushed_ok && !batch.reset && gmail_error_resumable(classify_pull_failure(err))
+            if can_save {
+                let (sc, se) = gmail_stream_stamp(mut db, login.account) catch { _ => ("", -1i64) }
+                if se >= 0 {
+                    resume = .Some(GmailPageResume {
+                        account: login.account.clone(), stream_cursor: sc, stream_epoch: se,
+                        changes, idx, revisit, ridx, end, has_more,
+                    })
+                }
+            }
+            fail err
+        }
+        if paused {
+            let can_save = !batch.reset
+            if batch.items.len() > 0 { pull_items(mut db, batch, mut result)? }
+            if can_save {
+                let (sc, se) = gmail_stream_stamp(mut db, login.account)?
+                resume = .Some(GmailPageResume {
+                    account: login.account.clone(), stream_cursor: sc, stream_epoch: se,
+                    changes, idx, revisit, ridx, end, has_more,
+                })
+            }
+            result.complete = false
+            return
+        }
+        let next_cursor: Option<str> = match end {
+            .More { cursor: c } => .Some(c.clone())
+            _ => .None
+        }
+        batch.end = move end
         pull_items(mut db, batch, mut result)?
-        let .More(next) = page.end else { break }
+        if is_reset && restart is .Pending { restart = .Used }
+        let .Some(next) = next_cursor else { break }
         if next == "" || next == cursor { fail provider.ProviderError.InvalidCheckpoint }
-        if login.page_limit != 0 && result.pages >= login.page_limit { break }
-        cursor = next.clone()
+        if (page_cap != 0 && result.pages >= page_cap) || (item_cap != 0 && fetched >= item_cap) { break }
+        cursor = next
     }
 }

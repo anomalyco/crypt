@@ -1,0 +1,1561 @@
+/// Focused scripted-MailWire regression tests for Gmail quota pacing, Retry-After
+/// propagation, skipping redundant current-epoch list re-peeks, bounded foreground
+/// pulls, and per-message HTTP 400 handling (#77).
+namespace crypt
+
+priv struct GpState {
+    requests: Vec<str> = []
+    replies: Vec<str> = []
+    pending: str = ""
+    delay_ms: u64 = 0
+    delay_on_req: u64 = 0
+    /// When true, synthesize valid Gmail responses from the request line if `replies` is empty.
+    auto_mode: bool = false
+    auto_pages: u64 = 0
+    auto_per_page: u64 = 0
+    auto_bad_id: str = ""
+    auto_bad_status: str = ""
+    auto_bad_body: str = ""
+    auto_bad_headers: str = ""
+    auto_list_count: u64 = 0
+    auto_by_token: bool = false
+    auto_bad_page: str = ""
+    auto_bad_page_hits: u64 = 0
+}
+
+priv service GpScript {
+    fn reset()
+    fn push(raw: str)
+    fn set_auto(pages: u64, per_page: u64)
+    fn set_bad(id: str, status: str, headers: str, body: str)
+    fn set_bad_page(token: str)
+    fn set_delay(on_req: u64, ms: u64)
+    fn on_write(req: str) -> u64
+    fn on_read() -> str
+    fn requests() -> Vec<str>
+    fn count_containing(needle: str) -> u64
+}
+
+priv fn gp_http(status: str, extra_headers: str, body: str) -> str {
+    "HTTP/1.1 ${status}\r\nContent-Type: application/json\r\n${extra_headers}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+priv fn gp_first_line(raw: str) -> str {
+    let n = raw.len()
+    let nl = std.text.find_byte_in(raw, 0, n, '\n')
+    let end = if nl > 0 && raw.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+    raw[0..end].clone()
+}
+
+/// Base64url of "From: a@example.invalid\r\nSubject: Hi\r\n\r\nBody\r\n"
+priv const GP_RAW_B64: str = "RnJvbTogYUBleGFtcGxlLmludmFsaWQNClN1YmplY3Q6IEhpDQoNCkJvZHkNCg"
+
+priv fn gp_msg_id_from_line(line: str) -> str {
+    let marker = "/messages/"
+    let pos = std.text.find(line, marker) ?? return ""
+    let start = pos + marker.len()
+    let q = std.text.find_byte_in(line, start, line.len(), '?')
+    let sp = std.text.find_byte_in(line, start, line.len(), ' ')
+    let end = std.num.min<u64>(q, sp)
+    line[start..end].clone()
+}
+
+priv fn gp_auto_reply(mut s: GpState, line: str) -> str {
+    if line.contains("/profile?") || line.contains("/profile ") {
+        return gp_http("200 OK", "", "{\"emailAddress\":\"g@example.invalid\",\"historyId\":\"100\"}")
+    }
+    if line.contains("/settings/sendAs") {
+        return gp_http("200 OK", "", "{\"sendAs\":[]}")
+    }
+    if line.contains("/labels?") || line.contains("/labels ") {
+        return gp_http("200 OK", "", "{\"labels\":[{\"id\":\"INBOX\",\"name\":\"INBOX\",\"type\":\"system\"}]}")
+    }
+    if line.contains("/messages?") {
+        let p = s.auto_list_count
+        if s.auto_by_token {
+            if s.auto_bad_page != "" && line.contains("pageToken=${s.auto_bad_page}") {
+                s.auto_bad_page_hits += 1
+                if s.auto_bad_page_hits > 4 {
+                    return gp_http("500 Internal Server Error", "", "{\"error\":{\"code\":500}}")
+                }
+                return gp_http("400 Bad Request", "",
+                    "{\"error\":{\"code\":400,\"errors\":[{\"reason\":\"invalidArgument\"}]}}")
+            }
+            let pos = std.text.find(line, "pageToken=p") ?? line.len()
+            if pos < line.len() {
+                let start = pos + 11
+                let amp = std.text.find_byte_in(line, start, line.len(), '&')
+                let sp = std.text.find_byte_in(line, start, line.len(), ' ')
+                let end = std.num.min<u64>(amp, sp)
+                let num = provider.scan_u64(line, start, end) ?? 1
+                p = if num > 0 { num - 1 } else { 0 }
+            } else {
+                p = 0
+            }
+        } else {
+            s.auto_list_count += 1
+        }
+        let body = "{\"messages\":["
+        for i in 0..s.auto_per_page {
+            if i > 0 { body.push(",") }
+            let id = "m${p * 1000 + i + 1}"
+            body.push("{\"id\":\"${id}\",\"threadId\":\"t${id}\"}")
+        }
+        body.push("]")
+        if p + 1 < s.auto_pages {
+            body.push(",\"nextPageToken\":\"p${p + 2}\"")
+        }
+        body.push("}")
+        return gp_http("200 OK", "", body)
+    }
+    if line.contains("/messages/") {
+        let id = gp_msg_id_from_line(line)
+        if s.auto_bad_id != "" && id == s.auto_bad_id {
+            return gp_http(s.auto_bad_status, s.auto_bad_headers, s.auto_bad_body)
+        }
+        if line.contains("format=minimal") {
+            return gp_http("200 OK", "", "{\"id\":\"${id}\",\"threadId\":\"t${id}\",\"labelIds\":[\"INBOX\",\"STARRED\"],\"internalDate\":\"1700000000000\"}")
+        }
+        return gp_http("200 OK", "", "{\"id\":\"${id}\",\"threadId\":\"t${id}\",\"labelIds\":[\"INBOX\",\"UNREAD\"],\"internalDate\":\"1700000000000\",\"raw\":\"${GP_RAW_B64}\"}")
+    }
+    gp_http("500 Internal Server Error", "", "{\"error\":{\"code\":500}}")
+}
+
+priv layer GpScripted: GpScript {
+    let state: std.sync.Shared<std.sync.Mutex<GpState>> = std.sync.Shared.new_mutex<GpState>(GpState {})
+    fn reset() {
+        state.with_mutex(|mut s: GpState| { s = GpState {} })
+    }
+    fn push(raw: str) {
+        state.with_mutex(|mut s: GpState| { s.replies.push(raw.clone()) })
+    }
+    fn set_auto(pages: u64, per_page: u64) {
+        state.with_mutex(|mut s: GpState| {
+            s.auto_mode = true
+            s.auto_pages = pages
+            s.auto_per_page = per_page
+            s.auto_list_count = 0
+        })
+    }
+    fn set_bad(id: str, status: str, headers: str, body: str) {
+        state.with_mutex(|mut s: GpState| {
+            s.auto_bad_id = id.clone()
+            s.auto_bad_status = status.clone()
+            s.auto_bad_headers = headers.clone()
+            s.auto_bad_body = body.clone()
+        })
+    }
+    fn set_bad_page(token: str) {
+        state.with_mutex(|mut s: GpState| {
+            s.auto_by_token = true
+            s.auto_bad_page = token.clone()
+            s.auto_bad_page_hits = 0
+        })
+    }
+    fn set_delay(on_req: u64, ms: u64) {
+        state.with_mutex(|mut s: GpState| {
+            s.delay_on_req = on_req
+            s.delay_ms = ms
+        })
+    }
+    fn on_write(req: str) -> u64 {
+        state.with_mutex(|mut s: GpState| -> u64 {
+            let line = gp_first_line(req)
+            s.requests.push(line.clone())
+            let idx = s.requests.len()
+            if s.replies.len() > 0 {
+                s.pending = s.replies.remove(0) ?? ""
+            } else if s.auto_mode {
+                s.pending = gp_auto_reply(mut s, line)
+            } else {
+                s.pending = ""
+            }
+            if s.delay_ms > 0 && idx == s.delay_on_req { s.delay_ms } else { 0u64 }
+        })
+    }
+    fn on_read() -> str {
+        state.with_mutex(|mut s: GpState| -> str {
+            std.mem.replace(mut s.pending, "")
+        })
+    }
+    fn requests() -> Vec<str> {
+        state.with_mutex(|mut s: GpState| -> Vec<str> { s.requests.clone() })
+    }
+    fn count_containing(needle: str) -> u64 {
+        state.with_mutex(|mut s: GpState| -> u64 {
+            let n: u64 = 0
+            for r in s.requests {
+                if r.contains(needle) { n += 1 }
+            }
+            n
+        })
+    }
+}
+
+priv layer GpWire: provider.MailWire needs { GpScript, std.sys.Clock } {
+    fn open(host: str, port: u16, timeout_ms: u64) -> u64 fails { provider.WireFault } { 1 }
+    fn open_smtp_starttls(host: str, port: u16, timeout_ms: u64) -> u64 fails { provider.WireFault } { fail .Invalid }
+    fn open_loopback(server: provider.MailServer, start: provider.WireStart, timeout_ms: u64) -> u64 fails { provider.WireFault } { fail .Invalid }
+    fn loopback_pin(server: provider.MailServer, start: provider.WireStart, timeout_ms: u64, cancel_gen: u64) -> str fails { provider.WireFault } { fail .Invalid }
+    fn cancel_gen() -> u64 { 0 }
+    fn write(conn: u64, bytes: [u8], timeout_ms: u64) fails { provider.WireFault } {
+        let text = std.text.from_utf8_lossy(bytes)
+        let wait_ms = GpScript.on_write(text)
+        if wait_ms > 0 {
+            std.sys.Clock.sleep(std.time.Duration { ns: (wait_ms * 1_000_000).to_i64() })
+        }
+    }
+    fn read(conn: u64, max: u64, timeout_ms: u64) -> Vec<u8> fails { provider.WireFault } {
+        let out: Vec<u8> = []
+        out.push_bytes(GpScript.on_read())
+        out
+    }
+    fn close(conn: u64) {}
+}
+
+priv fn gp_login(oauth: bool, expires_ms: u64) -> SignIn {
+    SignIn {
+        window_ticket: 1,
+        expires_ms,
+        kind: "gmail",
+        account: "g",
+        address: "g@example.invalid",
+        username: "g@example.invalid",
+        secret: "ya29.test",
+        smtp_oauth: false,
+        smtp_secret: "",
+        smtp_username: "",
+        oauth,
+        host: "gmail.googleapis.com",
+        port: 443,
+        smtp_host: "",
+        smtp_port: 0,
+        send: false,
+        write: false,
+        folder: "INBOX",
+    }
+}
+
+priv fn gp_seed_list_cursor(mut db: sqlite.Db, login: SignIn, cursor: str)
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
+    prepare_pull(mut db, login)?
+    let res = Transfer {}
+    let init = post.SyncBatch { account: login.account.clone(), reset: true, end: .More { cursor: cursor.clone() } }
+    pull_items(mut db, init, mut res)?
+}
+
+priv fn gp_seed_checkpoint(mut db: sqlite.Db, login: SignIn, cp: str)
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
+    prepare_pull(mut db, login)?
+    let res = Transfer {}
+    let init = post.SyncBatch { account: login.account.clone(), reset: true, end: .Complete { checkpoint: cp.clone() } }
+    pull_items(mut db, init, mut res)?
+}
+
+priv fn gp_list_body(start: u64, count: u64, next: str) -> str {
+    let body = "{\"messages\":["
+    for i in 0..count {
+        if i > 0 { body.push(",") }
+        let id = "m${start + i}"
+        body.push("{\"id\":\"${id}\",\"threadId\":\"t${id}\"}")
+    }
+    body.push("]")
+    if next != "" { body.push(",\"nextPageToken\":\"${next}\"") }
+    body.push("}")
+    body
+}
+
+test "gmail Retry-After is honored on active_pull_begin, active_pull_step, and connected_request (#77)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, GpScripted, GpWire } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login = gp_login(false, 0)
+        gp_seed_list_cursor(mut db, login, "list:100:")?
+        let logins: Vec<SignIn> = [login.clone()]
+        let sched = AutoSync { enabled: true, started_ms: 1 }
+        let active = ActivePull.None
+        defer active_pull_close(move active)
+        let parked = ParkedPulls.none()
+        defer parked_pulls_close(move parked)
+        let rx = std.sync.Channel.new<Work>(1)
+        defer { let _ = std.sync.Channel.into_vec(move rx) }
+
+        // 1. active_pull_begin: HTTP 429 with Retry-After: 120 pushes next_sync_ms >= now + 120s.
+        GpScript.reset()
+        GpScript.push(gp_http("429 Too Many Requests", "Retry-After: 120\r\n",
+            "{\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"errors\":[{\"reason\":\"rateLimitExceeded\"}]}}"))
+        let t0 = wall_ms()
+        let pb = active_pull_begin(mut db, mut logins, mut sched, "", t0, mut active, mut parked, rx)?
+        assert pb.attempted && pb.failed
+        let .Some(tr1) = post.account_trouble(mut db, "g")? else { assert false; return }
+        assert tr1.kind == .RateLimited && tr1.reason == .RateLimited
+        assert autosync_next_sync_ms(sched, "g") >= t0 + 120_000
+
+        // 2. active_pull_step: HTTP 403 rateLimitExceeded with Retry-After: 180 pushes next_sync_ms >= now + 180s.
+        autosync_reset_backoff(mut sched, "g")
+        GpScript.reset()
+        GpScript.set_auto(1, 2)
+        GpScript.set_bad("m1", "403 Forbidden", "Retry-After: 180\r\n",
+            "{\"error\":{\"code\":403,\"errors\":[{\"reason\":\"rateLimitExceeded\"}]}}")
+        let t1 = autosync_next_sync_ms(sched, "g")
+        let pb2 = active_pull_begin(mut db, mut logins, mut sched, "", t1, mut active, mut parked, rx)?
+        assert pb2.attempted && !pb2.failed
+        let step = active_pull_step(mut db, mut active, mut sched, t1, rx, false)?
+        assert step.done
+        let .Some(tr2) = post.account_trouble(mut db, "g")? else { assert false; return }
+        assert tr2.kind == .RateLimited && tr2.reason == .RateLimited
+        assert autosync_next_sync_ms(sched, "g") >= t1 + 180_000
+
+        // 3. active_pull_step: HTTP 403 rateLimitExceeded without Retry-After waits at least 60s (not 30s).
+        autosync_reset_backoff(mut sched, "g")
+        GpScript.reset()
+        GpScript.set_auto(1, 1)
+        GpScript.set_bad("m1", "403 Forbidden", "",
+            "{\"error\":{\"code\":403,\"errors\":[{\"reason\":\"userRateLimitExceeded\"}]}}")
+        let t2 = autosync_next_sync_ms(sched, "g")
+        let pb3 = active_pull_begin(mut db, mut logins, mut sched, "", t2, mut active, mut parked, rx)?
+        assert pb3.attempted && !pb3.failed
+        let step3 = active_pull_step(mut db, mut active, mut sched, t2, rx, false)?
+        assert step3.done
+        assert autosync_next_sync_ms(sched, "g") >= t2 + 60_000
+
+        // 4. autosync_request / connected_request: HTTP 429 with Retry-After: 150 returns RateLimited (not Offline)
+        //    and pushes scheduler next_sync_ms >= now + 150s.
+        let db2 = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db2) ?? () }
+        post.init(mut db2)?
+        gp_seed_checkpoint(mut db2, login, "100")?
+        let logins2: Vec<SignIn> = [login.clone()]
+        let sched2 = AutoSync { enabled: true, started_ms: 1 }
+        GpScript.reset()
+        GpScript.push(gp_http("429 Too Many Requests", "Retry-After: 150\r\n",
+            "{\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\"}}"))
+        let t3 = wall_ms()
+        let ans = autosync_request(mut db2, mut logins2, mut sched2, "", "{\"CheckNow\":\"g\"}")?
+        assert ans == .Some("{\"err\":{\"RateLimited\":150}}")
+        assert autosync_next_sync_ms(sched2, "g") >= t3 + 150_000
+    }
+}
+
+test "gmail backfill paces next_sync_ms by quota units without delaying small incremental syncs (#77)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, GpScripted, GpWire } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login = gp_login(false, 0)
+        gp_seed_list_cursor(mut db, login, "list:100:")?
+        let logins: Vec<SignIn> = [login.clone()]
+        let sched = AutoSync { enabled: true, started_ms: 1 }
+        let active = ActivePull.None
+        defer active_pull_close(move active)
+        let parked = ParkedPulls.none()
+        defer parked_pulls_close(move parked)
+        let rx = std.sync.Channel.new<Work>(1)
+        defer { let _ = std.sync.Channel.into_vec(move rx) }
+
+        // A full 32-message raw page (~1,920+ units) with more pages must wait well past 2s.
+        GpScript.reset()
+        GpScript.set_auto(2, 32)
+        let t0 = wall_ms()
+        let pb = active_pull_begin(mut db, mut logins, mut sched, "", t0, mut active, mut parked, rx)?
+        assert pb.attempted && !pb.failed
+        while !active_pull_step(mut db, mut active, mut sched, t0, rx, false)?.done {}
+        let next_ms = autosync_next_sync_ms(sched, "g")
+        assert next_ms >= t0 + 20_000
+        assert post.sync_progress(mut db, "g", "")?.cursor == "list:100:p2"
+
+        // Window-focus nudge must not bypass the active Gmail quota cooldown.
+        autosync_nudge_ready(mut sched, logins, t0 + 1_000, 0)
+        assert autosync_next_sync_ms(sched, "g") >= t0 + 20_000
+
+        // Small incremental sync (2 new messages) keeps the normal 15s Gmail interval.
+        let db2 = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db2) ?? () }
+        post.init(mut db2)?
+        gp_seed_checkpoint(mut db2, login, "100")?
+        let logins2: Vec<SignIn> = [login.clone()]
+        let sched2 = AutoSync { enabled: true, started_ms: 1 }
+        GpScript.reset()
+        GpScript.push(gp_http("200 OK", "", "{\"emailAddress\":\"g@example.invalid\",\"historyId\":\"102\"}"))
+        GpScript.push(gp_http("200 OK", "", "{\"labels\":[{\"id\":\"INBOX\",\"name\":\"INBOX\",\"type\":\"system\"}]}"))
+        GpScript.push(gp_http("200 OK", "", "{\"historyId\":\"102\",\"history\":[{\"id\":\"101\",\"messagesAdded\":[{\"message\":{\"id\":\"h1\",\"threadId\":\"th1\"}},{\"message\":{\"id\":\"h2\",\"threadId\":\"th2\"}}]}]}"))
+        GpScript.set_auto(0, 0)
+        let t1 = wall_ms()
+        let pb2 = active_pull_begin(mut db2, mut logins2, mut sched2, "", t1, mut active, mut parked, rx)?
+        assert pb2.attempted && !pb2.failed
+        while !active_pull_step(mut db2, mut active, mut sched2, t1, rx, false)?.done {}
+        let inc_next = autosync_next_sync_ms(sched2, "g")
+        assert inc_next >= t1 + AUTOSYNC_GMAIL_INTERVAL_MS && inc_next <= wall_ms() + AUTOSYNC_GMAIL_INTERVAL_MS
+    }
+}
+
+test "gmail list uses maxResults=32 and skips current-epoch re-peeks while keeping resync and history peeks (#77)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, GpScripted, GpWire } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login = gp_login(false, 0)
+        gp_seed_list_cursor(mut db, login, "list:100:")?
+        let logins: Vec<SignIn> = [login.clone()]
+        let sched = AutoSync { enabled: true, started_ms: 1 }
+        let active = ActivePull.None
+        defer active_pull_close(move active)
+        let parked = ParkedPulls.none()
+        defer parked_pulls_close(move parked)
+        let rx = std.sync.Channel.new<Work>(1)
+        defer { let _ = std.sync.Channel.into_vec(move rx) }
+
+        // Turn 1: server returns 34 IDs on one list page; turn pauses at 32.
+        GpScript.reset()
+        GpScript.push(gp_http("200 OK", "", "{\"emailAddress\":\"g@example.invalid\",\"historyId\":\"100\"}"))
+        GpScript.push(gp_http("200 OK", "", "{\"labels\":[{\"id\":\"INBOX\",\"name\":\"INBOX\",\"type\":\"system\"}]}"))
+        GpScript.push(gp_http("200 OK", "", gp_list_body(1, 34, "")))
+        GpScript.set_auto(0, 0)
+        let t0 = wall_ms()
+        let pb1 = active_pull_begin(mut db, mut logins, mut sched, "", t0, mut active, mut parked, rx)?
+        assert pb1.attempted && !pb1.failed
+        assert GpScript.count_containing("maxResults=32") == 1
+        assert GpScript.count_containing("maxResults=100") == 0
+        while !active_pull_step(mut db, mut active, mut sched, t0, rx, false)?.done {}
+        assert GpScript.count_containing("format=raw") == 32
+        assert post.sync_progress(mut db, "g", "")?.checkpoint == ""
+
+        // Turn 2 (cold resume after restart/drop + quota cooldown): same 34 IDs returned; m1..m32 must NOT be re-peeked!
+        gmail_resume_clear(mut sched.gmail_pages, "g")
+        let t1 = autosync_next_sync_ms(sched, "g")
+        GpScript.reset()
+        GpScript.push(gp_http("200 OK", "", "{\"emailAddress\":\"g@example.invalid\",\"historyId\":\"100\"}"))
+        GpScript.push(gp_http("200 OK", "", "{\"labels\":[{\"id\":\"INBOX\",\"name\":\"INBOX\",\"type\":\"system\"}]}"))
+        GpScript.push(gp_http("200 OK", "", gp_list_body(1, 34, "")))
+        GpScript.set_auto(0, 0)
+        let pb2 = active_pull_begin(mut db, mut logins, mut sched, "", t1, mut active, mut parked, rx)?
+        assert pb2.attempted && !pb2.failed
+        while !active_pull_step(mut db, mut active, mut sched, t1, rx, false)?.done {}
+        assert GpScript.count_containing("format=minimal") == 0
+        assert GpScript.count_containing("format=raw") == 2
+        assert post.sync_progress(mut db, "g", "")?.checkpoint == "100"
+
+        // Resync (new epoch, resetting=1): older-epoch m1 MUST still be peeked to refresh labels and keep the copy.
+        let res = Transfer {}
+        let reset_batch = post.SyncBatch { account: "g", reset: true, end: .More { cursor: "list:200:" } }
+        pull_items(mut db, reset_batch, mut res)?
+        let t2 = t1 + 120_000
+        GpScript.reset()
+        GpScript.push(gp_http("200 OK", "", "{\"emailAddress\":\"g@example.invalid\",\"historyId\":\"200\"}"))
+        GpScript.push(gp_http("200 OK", "", "{\"labels\":[{\"id\":\"INBOX\",\"name\":\"INBOX\",\"type\":\"system\"}]}"))
+        GpScript.push(gp_http("200 OK", "", gp_list_body(1, 1, "")))
+        GpScript.set_auto(0, 0)
+        let pb3 = active_pull_begin(mut db, mut logins, mut sched, "", t2, mut active, mut parked, rx)?
+        assert pb3.attempted && !pb3.failed
+        while !active_pull_step(mut db, mut active, mut sched, t2, rx, false)?.done {}
+        assert GpScript.count_containing("format=minimal") == 1
+        assert post.copy_cid(mut db, "g", "m1")? is .Some(_)
+        assert post.sync_progress(mut db, "g", "")?.checkpoint == "200"
+
+        // History incremental sync (resetting=0): known m1 in messagesAdded (.Present) is still peeked.
+        let t3 = t2 + 120_000
+        GpScript.reset()
+        GpScript.push(gp_http("200 OK", "", "{\"emailAddress\":\"g@example.invalid\",\"historyId\":\"201\"}"))
+        GpScript.push(gp_http("200 OK", "", "{\"historyId\":\"201\",\"history\":[{\"id\":\"201\",\"messagesAdded\":[{\"message\":{\"id\":\"m1\",\"threadId\":\"tm1\"}}]}]}"))
+        GpScript.set_auto(0, 0)
+        let pb4 = active_pull_begin(mut db, mut logins, mut sched, "", t3, mut active, mut parked, rx)?
+        assert pb4.attempted && !pb4.failed
+        while !active_pull_step(mut db, mut active, mut sched, t3, rx, false)?.done {}
+        assert GpScript.count_containing("format=minimal") == 1
+        assert post.sync_progress(mut db, "g", "")?.checkpoint == "201"
+    }
+}
+
+test "gmail foreground CheckNow (!sched.enabled) and Sync are bounded and stop cleanly on bearer expiry (#77)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, GpScripted, GpWire } {
+        // 1. CheckNow with !sched.enabled and first_sync_open pulls at most 32 raw messages, not all 5 pages.
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login = gp_login(false, 0)
+        prepare_pull(mut db, login)?
+        let logins: Vec<SignIn> = [login.clone()]
+        let sched = AutoSync { enabled: false, started_ms: 1 }
+        GpScript.reset()
+        GpScript.set_auto(5, 32)
+        let ans = autosync_request(mut db, mut logins, mut sched, "", "{\"CheckNow\":\"g\"}")?
+        assert ans == .Some("{\"ok\":\"Configured\"}")
+        assert GpScript.count_containing("format=raw") == 32
+        assert GpScript.count_containing("/messages?") == 1
+        let prog = post.sync_progress(mut db, "g", "")?
+        assert prog.checkpoint == "" && prog.cursor == "list:100:p2"
+
+        // 2. Sync command on an open first sync is also bounded and reports complete:false.
+        let db_sync = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db_sync) ?? () }
+        post.init(mut db_sync)?
+        prepare_pull(mut db_sync, login)?
+        let logins_sync: Vec<SignIn> = [login.clone()]
+        let sched_sync = AutoSync { enabled: true, started_ms: 1 }
+        GpScript.reset()
+        GpScript.set_auto(5, 32)
+        let .Some(sync_ans) = autosync_request(mut db_sync, mut logins_sync, mut sched_sync, "", "{\"Sync\":\"g\"}")? else {
+            assert false
+            return
+        }
+        assert sync_ans.contains("\"complete\":false")
+        assert GpScript.count_containing("format=raw") <= 32
+
+        // 3. Mid-pull OAuth bearer expiry pauses cleanly after committing fetched messages (no 401).
+        let db2 = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db2) ?? () }
+        post.init(mut db2)?
+        let exp_login = gp_login(true, wall_ms() + 60)
+        gp_seed_list_cursor(mut db2, exp_login, "list:100:")?
+        GpScript.reset()
+        GpScript.set_auto(1, 5)
+        // Req 1: profile, Req 2: labels, Req 3: list, Req 4: m1 raw (sleep 90ms so bearer expires before m2).
+        GpScript.set_delay(4, 90)
+        let rep = transfer_mail(mut db2, exp_login, true)?
+        assert !rep.complete
+        assert rep.stored == 1
+        assert GpScript.count_containing("format=raw") == 1
+        assert post.account_trouble(mut db2, "g")? is .None
+    }
+}
+
+test "gmail per-message HTTP 400 invalidArgument becomes Unreadable while account-wide errors still fail (#77)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, GpScripted, GpWire } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login = gp_login(false, 0)
+        gp_seed_list_cursor(mut db, login, "list:100:")?
+
+        // m2 returns 400 invalidArgument; m1 and m3 are stored, m2 is recorded as unreadable, sync completes.
+        GpScript.reset()
+        GpScript.set_auto(1, 3)
+        GpScript.set_bad("m2", "400 Bad Request", "",
+            "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"errors\":[{\"reason\":\"invalidArgument\"}]}}")
+        let rep = transfer_mail(mut db, login, true)?
+        assert rep.complete
+        assert rep.stored == 2
+        assert rep.skipped == 1
+        assert post.copy_cid(mut db, "g", "m1")? is .Some(_)
+        assert post.copy_cid(mut db, "g", "m2")? is .None
+        assert post.copy_cid(mut db, "g", "m3")? is .Some(_)
+        assert post.has_row(mut db, "SELECT 1 FROM unreadable_mail WHERE account='g' AND entry='m2' AND next_ms IS NOT NULL", [])?
+        assert post.account_trouble(mut db, "g")? is .None
+        assert post.sync_progress(mut db, "g", "")?.checkpoint == "100"
+
+        // Non-allowlisted HTTP 400 reasons (account, auth, policy, quota, unknown) must still fail the pull.
+        let non_msg: Vec<str> = ["failedPrecondition", "authError", "domainPolicy", "invalid_grant", "quotaExceeded", "unknownReason"]
+        for reason in non_msg {
+            let db2 = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move db2) ?? () }
+            post.init(mut db2)?
+            gp_seed_list_cursor(mut db2, login, "list:100:")?
+            GpScript.reset()
+            GpScript.set_auto(1, 2)
+            GpScript.set_bad("m1", "400 Bad Request", "",
+                "{\"error\":{\"code\":400,\"errors\":[{\"reason\":\"${reason}\"}]}}")
+            let failed = try { let _ = transfer_mail(mut db2, login, true)?; false } catch {
+                provider.ProviderError.Provider(_) => true
+                _ => false
+            }
+            assert failed
+            assert post.sync_progress(mut db2, "g", "")?.checkpoint == ""
+            assert !post.has_row(mut db2, "SELECT 1 FROM unreadable_mail WHERE account='g' AND entry='m1'", [])?
+        }
+    }
+}
+test "QuotaBudget stays strictly under 6,000 units in any 60s window and handles clock skew (#77)" {
+    let b = QuotaBudget {}
+    let t: u64 = 1_000_000
+    assert b.is_ready(t)
+    assert b.wait_ms(t) == 0
+    assert b.can_spend(GMAIL_QUOTA_BURST_UNITS, t)
+    assert !b.can_spend(GMAIL_QUOTA_BURST_UNITS + 1, t)
+
+    // One full 32-message page plus open metadata (1+1+1+1+5 + 32*60 = 1,929) fits in one burst.
+    let page_units = gmail_quota_cost(.Profile) + gmail_quota_cost(.SendAs) + gmail_quota_cost(.Labels)
+        + gmail_quota_cost(.Profile) + gmail_quota_cost(.List) + 32 * gmail_quota_cost(.Raw)
+    assert page_units == 1_929
+    assert b.can_spend(page_units, t)
+
+    // Simulate 10 minutes of paced backfill with mixed turn sizes; every 60s window stays < 6,000.
+    let times: Vec<u64> = []
+    let costs: Vec<u64> = []
+    let sizes: Vec<u64> = [1_950, 1_950, 890, 1_950, 123, 1_929, 640, 1_950]
+    let cur = t
+    for step in 0..30u64 {
+        let u = sizes[step % sizes.len()]
+        cur = b.ready_at(cur)
+        assert b.is_ready(cur)
+        assert b.can_spend(u, cur)
+        b.charge_units(u, cur)
+        times.push(cur)
+        costs.push(u)
+    }
+    for i in 0..times.len() {
+        let win_start = times[i]
+        let sum: u64 = 0
+        for j in i..times.len() {
+            if times[j] < win_start + GMAIL_QUOTA_WINDOW_MS {
+                sum += costs[j]
+            }
+        }
+        assert sum < GMAIL_QUOTA_LIMIT_PER_MIN
+    }
+
+    // Backward wall-clock jump rebases tat_ms so the hold expires after one 60s window.
+    let skew = QuotaBudget { tat_ms: 10_000_000 }
+    assert skew.rebase(1_000)
+    assert skew.wait_ms(1_000) == GMAIL_QUOTA_WINDOW_MS
+    assert !skew.rebase(61_000)
+    assert skew.is_ready(61_000)
+
+    // exhaust marks the full 60s window busy, then recovers at now + 60s.
+    let ex = QuotaBudget {}
+    ex.exhaust(50_000)
+    assert ex.wait_ms(50_000) == GMAIL_QUOTA_WINDOW_MS
+    assert !ex.can_spend(gmail_quota_cost(.Raw), 50_000)
+    assert ex.is_ready(50_000 + GMAIL_QUOTA_WINDOW_MS)
+}
+
+test "classify_pull_failure preserves and clamps Retry-After while composing with TroubleKind (#77)" {
+    let f0 = classify_pull_failure(.RetryAfter { seconds: 0 })
+    assert f0 == PullError { kind: .RateLimited, reason: .RateLimited, retry_after_ms: .Some(1_000) }
+
+    let f_big = classify_pull_failure(.RetryAfter { seconds: std.u64.MAX })
+    assert f_big == PullError { kind: .RateLimited, reason: .RateLimited, retry_after_ms: .Some(PULL_RETRY_AFTER_MAX_SECS * 1000) }
+
+    let f_none = classify_pull_failure(.Provider {
+        failure: provider.ProviderFailure { kind: .RateLimited, status: .Some(403), reason: "rateLimitExceeded", retry_after: .None }
+    })
+    assert f_none == PullError { kind: .RateLimited, reason: .RateLimited, retry_after_ms: .Some(PULL_RATE_LIMIT_DEFAULT_SECS * 1000) }
+
+    let f_95 = classify_pull_failure(.Provider {
+        failure: provider.ProviderFailure { kind: .RateLimited, status: .Some(429), reason: "RESOURCE_EXHAUSTED", retry_after: .Some(95) }
+    })
+    assert f_95 == PullError { kind: .RateLimited, reason: .RateLimited, retry_after_ms: .Some(95_000) }
+
+    let f_auth = classify_pull_failure(.Authorization)
+    assert f_auth == PullError { kind: .SignIn, reason: .AuthRefused, retry_after_ms: .None }
+
+    // pull_record_failure never shrinks below exponential backoff and honors larger Retry-After.
+    let sched = AutoSync {}
+    pull_record_failure(mut sched, "g", f0, 100_000)
+    assert autosync_next_sync_ms(sched, "g") == 100_000 + autosync_backoff_ms(1)
+    pull_record_failure(mut sched, "g", f_95, 200_000)
+    assert autosync_next_sync_ms(sched, "g") == 200_000 + 95_000
+}
+
+test "gmail history page with 160 unchanged touches + 1 unseen and 301 touches resumes without stalling or exceeding burst (#77)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, GpScripted, GpWire } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login = gp_login(false, 0)
+        prepare_pull(mut db, login)?
+        let seed_res = Transfer {}
+        let seed = post.SyncBatch { account: "g", reset: true, end: .Complete { checkpoint: "100" } }
+        let raw = std.bytes.of_str("From: a@example.invalid\r\nSubject: Hi\r\n\r\nBody\r\n")
+        // Already INBOX + STARRED (matches gp_auto_reply format=minimal) so every peek is unchanged (updated == 0).
+        seed.items.push(received("m1", 0, "tm1", raw, 1700000000000, false, true, ["INBOX", "STARRED"]))
+        pull_items(mut db, seed, mut seed_res)?
+
+        let logins: Vec<SignIn> = [login.clone()]
+        let sched = AutoSync { enabled: true, started_ms: 1 }
+        let active = ActivePull.None
+        defer active_pull_close(move active)
+        let parked = ParkedPulls.none()
+        defer parked_pulls_close(move parked)
+        let rx = std.sync.Channel.new<Work>(1)
+        defer { let _ = std.sync.Channel.into_vec(move rx) }
+
+        // Build 160 unchanged .Touched + 1 unseen .Present directly on ActivePull.Gmail.
+        let changes: Vec<provider.Change> = []
+        for _ in 0..160u64 { changes.push(.Touched { key: "m1" }) }
+        changes.push(.Present { key: "mnew", thread: "tmnew" })
+        active_pull_replace(mut active, ActivePull.Gmail {
+            account: "g", login: login.clone(),
+            link: provider.gmail_open(provider.GMAIL_API, autosync_wire_limits())?,
+            batch: post.SyncBatch { account: "g" }, size: 0, changes, idx: 0, revisit: [], ridx: 0,
+            end: .Complete { checkpoint: "101" }, result: Transfer {}, fetched: 0, has_more: false,
+        })
+        GpScript.reset()
+        GpScript.set_auto(0, 0)
+        let t0 = wall_ms() + 10_000
+        while !active_pull_step(mut db, mut active, mut sched, t0, rx, false)?.done {}
+        let peeks1 = GpScript.count_containing("format=minimal")
+        assert peeks1 == 97
+        assert GpScript.count_containing("format=raw") == 0
+        assert post.sync_progress(mut db, "g", "")?.checkpoint == "100"
+        assert sched.gmail_pages.len() == 1
+
+        // Turn 2 after cooldown: resumes at idx=97, peeks remaining 63, fetches mnew, completes!
+        let t1 = autosync_next_sync_ms(sched, "g")
+        GpScript.reset()
+        GpScript.set_auto(0, 0)
+        let pb2 = active_pull_begin(mut db, mut logins, mut sched, "", t1, mut active, mut parked, rx)?
+        assert pb2.attempted && !pb2.failed
+        while !active_pull_step(mut db, mut active, mut sched, t1, rx, false)?.done {}
+        assert GpScript.count_containing("format=minimal") == 63
+        assert GpScript.count_containing("format=raw") == 1
+        assert post.copy_cid(mut db, "g", "mnew")? is .Some(_)
+        assert post.sync_progress(mut db, "g", "")?.checkpoint == "101"
+        assert sched.gmail_pages.len() == 0
+
+        // 301-touch page: every turn is gated by burst budget (<= 97 peeks), total == 301, 0 replays.
+        let changes301: Vec<provider.Change> = []
+        for _ in 0..301u64 { changes301.push(.Touched { key: "m1" }) }
+        let cur = autosync_next_sync_ms(sched, "g") + 60_000
+        active_pull_replace(mut active, ActivePull.Gmail {
+            account: "g", login: login.clone(),
+            link: provider.gmail_open(provider.GMAIL_API, autosync_wire_limits())?,
+            batch: post.SyncBatch { account: "g" }, size: 0, changes: changes301, idx: 0, revisit: [], ridx: 0,
+            end: .Complete { checkpoint: "102" }, result: Transfer {}, fetched: 0, has_more: false,
+        })
+        let total_peeks: u64 = 0
+        let turns: u64 = 0
+        loop {
+            GpScript.reset()
+            GpScript.set_auto(0, 0)
+            if turns > 0 {
+                let pb = active_pull_begin(mut db, mut logins, mut sched, "", cur, mut active, mut parked, rx)?
+                assert pb.attempted && !pb.failed
+            }
+            while !active_pull_step(mut db, mut active, mut sched, cur, rx, false)?.done {}
+            let p = GpScript.count_containing("format=minimal")
+            assert p <= 97
+            total_peeks += p
+            turns += 1
+            if post.sync_progress(mut db, "g", "")?.checkpoint == "102" { break }
+            assert turns < 10
+            cur = autosync_next_sync_ms(sched, "g")
+        }
+        assert total_peeks == 301
+        assert turns == 4
+
+        // Verify history.list uses maxResults=32 (not 500).
+        let call = provider.gmail_pull_call("102", AUTOSYNC_PULL_ITEMS.to_u32())?
+        let req = provider.gmail_request(provider.GMAIL_API, call)?
+        assert req.url.contains("maxResults=32")
+    }
+}
+
+test "gmail failed raw reads (400/404) count toward turn cap and resume without replay (#77)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, GpScripted, GpWire } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login = gp_login(false, 0)
+        gp_seed_list_cursor(mut db, login, "list:100:")?
+        let logins: Vec<SignIn> = [login.clone()]
+        let sched = AutoSync { enabled: true, started_ms: 1 }
+        let active = ActivePull.None
+        defer active_pull_close(move active)
+        let parked = ParkedPulls.none()
+        defer parked_pulls_close(move parked)
+        let rx = std.sync.Channel.new<Work>(1)
+        defer { let _ = std.sync.Channel.into_vec(move rx) }
+
+        GpScript.reset()
+        GpScript.push(gp_http("200 OK", "", "{\"emailAddress\":\"g@example.invalid\",\"historyId\":\"100\"}"))
+        GpScript.push(gp_http("200 OK", "", "{\"labels\":[{\"id\":\"INBOX\",\"name\":\"INBOX\",\"type\":\"system\"}]}"))
+        GpScript.push(gp_http("200 OK", "", gp_list_body(1, 40, "")))
+        for _ in 0..40u64 {
+            GpScript.push(gp_http("400 Bad Request", "", "{\"error\":{\"code\":400,\"errors\":[{\"reason\":\"invalidArgument\"}]}}"))
+        }
+        let t0 = wall_ms() + 10_000
+        let pb1 = active_pull_begin(mut db, mut logins, mut sched, "", t0, mut active, mut parked, rx)?
+        assert pb1.attempted && !pb1.failed
+        while !active_pull_step(mut db, mut active, mut sched, t0, rx, false)?.done {}
+        assert GpScript.count_containing("format=raw") == 32
+        assert post.sync_progress(mut db, "g", "")?.checkpoint == ""
+
+        let t1 = autosync_next_sync_ms(sched, "g")
+        GpScript.reset()
+        GpScript.push(gp_http("200 OK", "", "{\"emailAddress\":\"g@example.invalid\",\"historyId\":\"100\"}"))
+        for _ in 0..8u64 {
+            GpScript.push(gp_http("404 Not Found", "", "{\"error\":{\"code\":404,\"errors\":[{\"reason\":\"notFound\"}]}}"))
+        }
+        let pb2 = active_pull_begin(mut db, mut logins, mut sched, "", t1, mut active, mut parked, rx)?
+        assert pb2.attempted && !pb2.failed
+        while !active_pull_step(mut db, mut active, mut sched, t1, rx, false)?.done {}
+        assert GpScript.count_containing("format=raw") == 8
+        assert post.sync_progress(mut db, "g", "")?.checkpoint == "100"
+    }
+}
+
+test "gmail foreground holds block rapid Sync and CheckNow during Retry-After and charge failed pulls (#77)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, GpScripted, GpWire } {
+        // 1. Four rapid Sync commands stay within one burst (32 raw reads total).
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login = gp_login(false, 0)
+        prepare_pull(mut db, login)?
+        let logins: Vec<SignIn> = [login.clone()]
+        let sched = AutoSync { enabled: true, started_ms: 1 }
+        GpScript.reset()
+        GpScript.set_auto(10, 32)
+        let .Some(s1) = autosync_request(mut db, mut logins, mut sched, "", "{\"Sync\":\"g\"}")? else { assert false; return }
+        assert s1.contains("\"complete\":false")
+        let reqs_after_1 = GpScript.requests().len()
+        assert GpScript.count_containing("format=raw") == 32
+        for _ in 0..3u64 {
+            let .Some(sn) = autosync_request(mut db, mut logins, mut sched, "", "{\"Sync\":\"g\"}")? else { assert false; return }
+            assert sn.contains("\"RateLimited\"")
+        }
+        assert GpScript.requests().len() == reqs_after_1
+
+        // 2. CheckNow + autosync_note_command + autosync_nudge do NOT clear a 120s server Retry-After hold.
+        let db2 = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db2) ?? () }
+        post.init(mut db2)?
+        gp_seed_checkpoint(mut db2, login, "100")?
+        let logins2: Vec<SignIn> = [login.clone()]
+        let sched2 = AutoSync { enabled: true, started_ms: 1 }
+        GpScript.reset()
+        GpScript.push(gp_http("429 Too Many Requests", "Retry-After: 120\r\n", "{\"error\":{\"code\":429}}"))
+        let t0 = wall_ms()
+        assert autosync_request(mut db2, mut logins2, mut sched2, "", "{\"CheckNow\":\"g\"}")? == .Some("{\"err\":{\"RateLimited\":120}}")
+        let hold_until = autosync_next_sync_ms(sched2, "g")
+        assert hold_until >= t0 + 120_000
+        autosync_note_command(mut sched2, "{\"CheckNow\":\"g\"}")
+        autosync_nudge(mut sched2, "g")
+        assert autosync_next_sync_ms(sched2, "g") == hold_until
+        let revoked = false
+        assert autosync_pick_pull(mut db2, mut logins2, mut sched2, "", t0 + 5_000, mut revoked)? is .None
+        let before = GpScript.requests().len()
+        let .Some(held_ans) = autosync_request(mut db2, mut logins2, mut sched2, "", "{\"CheckNow\":\"g\"}")? else { assert false; return }
+        assert held_ans.contains("\"RateLimited\"")
+        assert GpScript.requests().len() == before
+
+        // 3. Foreground Sync that fails with 503 after 5 raw reads still charges quota spent before failure.
+        let db3 = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db3) ?? () }
+        post.init(mut db3)?
+        gp_seed_list_cursor(mut db3, login, "list:100:")?
+        let logins3: Vec<SignIn> = [login.clone()]
+        let sched3 = AutoSync { enabled: true, started_ms: 1 }
+        GpScript.reset()
+        GpScript.set_auto(1, 10)
+        GpScript.set_bad("m6", "503 Service Unavailable", "", "{\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\"}}")
+        let _ = autosync_request(mut db3, mut logins3, mut sched3, "", "{\"Sync\":\"g\"}")?
+        let .Some(p3) = pace_find(sched3, "g") else { assert false; return }
+        // 1 (profile) + 1 (labels) + 5 (list) + 6 * 60 (raw m1..m6) = 367 units -> ~5,505 ms debt.
+        assert p3.gmail_quota.wait_ms(wall_ms()) >= 4_000
+    }
+}
+
+test "gmail Retry-After is anchored to response-time clock on active_pull_step and autosync_tick (#77)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, GpScripted, GpWire } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login = gp_login(false, 0)
+        gp_seed_list_cursor(mut db, login, "list:100:")?
+        let logins: Vec<SignIn> = [login.clone()]
+        let sched = AutoSync { enabled: true, started_ms: 1 }
+        let active = ActivePull.None
+        defer active_pull_close(move active)
+        let parked = ParkedPulls.none()
+        defer parked_pulls_close(move parked)
+        let rx = std.sync.Channel.new<Work>(1)
+        defer { let _ = std.sync.Channel.into_vec(move rx) }
+
+        GpScript.reset()
+        GpScript.set_auto(1, 1)
+        GpScript.set_bad("m1", "429 Too Many Requests", "Retry-After: 60\r\n", "{\"error\":{\"code\":429}}")
+        let t0 = wall_ms()
+        let pb = active_pull_begin(mut db, mut logins, mut sched, "", t0, mut active, mut parked, rx)?
+        assert pb.attempted && !pb.failed
+        // Delay the 4th request (m1 raw) by 80ms; Retry-After must anchor after the sleep, not t0.
+        GpScript.set_delay(4, 80)
+        let step = active_pull_step(mut db, mut active, mut sched, t0, rx, false)?
+        assert step.done
+        assert autosync_next_sync_ms(sched, "g") >= t0 + 80 + 60_000
+
+        // Same for autosync_tick (autosync_pull_one).
+        let sched2 = AutoSync { enabled: true, started_ms: 1 }
+        GpScript.reset()
+        GpScript.push(gp_http("429 Too Many Requests", "Retry-After: 60\r\n", "{\"error\":{\"code\":429}}"))
+        GpScript.set_delay(1, 80)
+        let t1 = wall_ms()
+        let _ = autosync_tick(mut db, mut logins, mut sched2, "", t1)?
+        assert autosync_next_sync_ms(sched2, "g") >= t1 + 80 + 60_000
+    }
+}
+
+test "CheckNow:null preserves sole RateLimited delay and google_verify_error records hold for existing account (#77)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, GpScripted, GpWire } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let a = gp_login(false, 0)
+        a.account = "a"
+        a.address = "a@example.invalid"
+        a.username = "a@example.invalid"
+        a.skip_meta = true
+        let b = gp_login(false, 0)
+        b.account = "b"
+        b.address = "b@example.invalid"
+        b.username = "b@example.invalid"
+        b.skip_meta = true
+        gp_seed_checkpoint(mut db, a, "100")?
+        gp_seed_checkpoint(mut db, b, "100")?
+        let logins: Vec<SignIn> = [a.clone(), b.clone()]
+        let sched = AutoSync { enabled: true, started_ms: 1 }
+
+        // A succeeds (profile matches checkpoint), B gets 429 Retry-After: 120 -> RateLimited: 120.
+        GpScript.reset()
+        GpScript.push(gp_http("200 OK", "", "{\"emailAddress\":\"a@example.invalid\",\"historyId\":\"100\"}"))
+        GpScript.push(gp_http("429 Too Many Requests", "Retry-After: 120\r\n", "{\"error\":{\"code\":429}}"))
+        assert autosync_request(mut db, mut logins, mut sched, "", "{\"CheckNow\":null}")? == .Some("{\"err\":{\"RateLimited\":120}}")
+
+        // Mixed failure (A gets 503, B gets 429) stays Offline.
+        let sched_mix = AutoSync { enabled: true, started_ms: 1 }
+        GpScript.reset()
+        GpScript.push(gp_http("503 Service Unavailable", "", "{\"error\":{\"code\":503}}"))
+        GpScript.push(gp_http("429 Too Many Requests", "Retry-After: 120\r\n", "{\"error\":{\"code\":429}}"))
+        assert autosync_request(mut db, mut logins, mut sched_mix, "", "{\"CheckNow\":null}")? == .Some("{\"err\":\"Offline\"}")
+
+        // google_verify_error: existing account gets typed delay + trouble + hold; new account gets delay only.
+        let err = provider.ProviderError.Provider {
+            failure: provider.ProviderFailure { kind: .RateLimited, status: .Some(429), reason: "rateLimitExceeded", retry_after: .Some(999_999) }
+        }
+        let now = wall_ms()
+        let rep_existing = google_verify_error(mut db, "a", err, now)
+        assert rep_existing.answer == "{\"err\":{\"RateLimited\":${PULL_RETRY_AFTER_MAX_SECS}}}"
+        let .Some(hold) = rep_existing.rate_limit else { assert false; return }
+        assert hold.account == "a" && hold.err.retry_after_ms == .Some(PULL_RETRY_AFTER_MAX_SECS * 1000)
+        let .Some(ta) = post.account_trouble(mut db, "a")? else { assert false; return }
+        assert ta.kind == .RateLimited
+
+        let rep_new = google_verify_error(mut db, "brand_new", err, now)
+        assert rep_new.answer == "{\"err\":{\"RateLimited\":${PULL_RETRY_AFTER_MAX_SECS}}}"
+        assert rep_new.rate_limit is .None
+    }
+}
+
+test "gmail live bearer expiry stops before first raw read and during known-only peeks; direct transfer_mail is untruncated (#77)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, GpScripted, GpWire } {
+        // 1. Expiry during list request (fetched == 0, pages == 0) sends 0 raw reads.
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let exp1 = gp_login(true, wall_ms() + 60)
+        gp_seed_list_cursor(mut db, exp1, "list:100:")?
+        GpScript.reset()
+        GpScript.set_auto(1, 3)
+        // Req 1: profile, Req 2: labels, Req 3: list (sleep 90ms so bearer expires before m1).
+        GpScript.set_delay(3, 90)
+        let r1 = transfer_mail(mut db, exp1, true)?
+        assert !r1.complete
+        assert GpScript.count_containing("format=raw") == 0
+
+        // 2. Expiry during a known-only history page (fetched == 0) stops before the 2nd peek and saves resume.
+        let db2 = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db2) ?? () }
+        post.init(mut db2)?
+        let exp2 = gp_login(true, wall_ms() + 60)
+        prepare_pull(mut db2, exp2)?
+        let sr = Transfer {}
+        let seed = post.SyncBatch { account: "g", reset: true, end: .Complete { checkpoint: "100" } }
+        let raw = std.bytes.of_str("From: a@example.invalid\r\nSubject: Hi\r\n\r\nBody\r\n")
+        seed.items.push(received("m1", 0, "tm1", raw, 1700000000000, false, false, ["INBOX"]))
+        pull_items(mut db2, seed, mut sr)?
+        let sched2 = AutoSync { enabled: true, started_ms: 1 }
+        let active = ActivePull.Gmail {
+            account: "g", login: exp2.clone(),
+            link: provider.gmail_open(provider.GMAIL_API, autosync_wire_limits())?,
+            batch: post.SyncBatch { account: "g" }, size: 0,
+            changes: [.Touched { key: "m1" }, .Touched { key: "m1" }, .Touched { key: "m1" }],
+            idx: 0, revisit: [], ridx: 0, end: .Complete { checkpoint: "101" },
+            result: Transfer {}, fetched: 0, has_more: false,
+        }
+        defer active_pull_close(move active)
+        let rx = std.sync.Channel.new<Work>(1)
+        defer { let _ = std.sync.Channel.into_vec(move rx) }
+        GpScript.reset()
+        GpScript.set_auto(0, 0)
+        GpScript.set_delay(1, 90)
+        let t2 = wall_ms()
+        while !active_pull_step(mut db2, mut active, mut sched2, t2, rx, false)?.done {}
+        assert GpScript.count_containing("format=minimal") == 1
+        assert post.sync_progress(mut db2, "g", "")?.checkpoint == "100"
+        assert sched2.gmail_pages.len() == 1 && sched2.gmail_pages[0].idx == 1
+
+        // 3. Direct zero-limit transfer_mail completes a 33-message initial import without truncating at 32.
+        let db3 = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db3) ?? () }
+        post.init(mut db3)?
+        let plain = gp_login(false, 0)
+        GpScript.reset()
+        GpScript.push(gp_http("200 OK", "", "{\"emailAddress\":\"g@example.invalid\",\"historyId\":\"100\"}"))
+        GpScript.push(gp_http("200 OK", "", "{\"labels\":[{\"id\":\"INBOX\",\"name\":\"INBOX\",\"type\":\"system\"}]}"))
+        GpScript.push(gp_http("200 OK", "", "{\"emailAddress\":\"g@example.invalid\",\"historyId\":\"100\"}"))
+        GpScript.push(gp_http("200 OK", "", gp_list_body(1, 33, "")))
+        GpScript.set_auto(0, 0)
+        let r3 = transfer_mail(mut db3, plain, true)?
+        assert r3.complete
+        assert r3.stored == 33
+    }
+}
+
+test "CheckNow:null and RetryUnreadable:null preserve RateLimited when sole 401 retry is throttled (#77)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, GpScripted, GpWire } {
+        let dir = std.r#test.TempDir.with_prefix("gp-retry-rl")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let profile = dir.path().clone()
+        assert kc_set_secret_file("${profile}/secrets.json")
+        defer { let _ = kc_set_secret_file("") }
+        kc_set_policy(.Write)
+
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let now = wall_ms()
+        let cid = "1234567890-abcdefghijklmnop.apps.googleusercontent.com"
+        let a = gp_login(false, 0)
+        a.account = "a"; a.address = "a@example.invalid"; a.username = "a@example.invalid"; a.skip_meta = true
+        let b = gp_login(true, now + 3_600_000)
+        b.account = "b"; b.address = "b@example.invalid"; b.username = "b@example.invalid"; b.skip_meta = true
+        b.window_ticket = KC_RESTORED_TICKET_BASE
+        gp_seed_checkpoint(mut db, a, "100")?
+        gp_seed_checkpoint(mut db, b, "100")?
+        assert kc_save(profile, StoredSecret {
+            kind: "gmail", account: "b", refresh: "1//refresh-b",
+            client_id: cid.clone(), client_secret: "test-secret",
+        })
+        let logins: Vec<SignIn> = [a.clone(), b.clone()]
+        let sched = AutoSync { enabled: true, started_ms: 1 }
+
+        // CheckNow:null: A 200, B 401, B refresh 200, B retry 429 Retry-After: 120 -> RateLimited: 120.
+        GpScript.reset()
+        GpScript.push(gp_http("200 OK", "", "{\"emailAddress\":\"a@example.invalid\",\"historyId\":\"100\"}"))
+        GpScript.push(gp_http("401 Unauthorized", "", "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\"}}"))
+        GpScript.push(gp_http("200 OK", "", "{\"access_token\":\"ya29.b-fresh\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        GpScript.push(gp_http("429 Too Many Requests", "Retry-After: 120\r\n", "{\"error\":{\"code\":429}}"))
+        let ans = bridge_run_command(mut db, mut logins, mut sched, profile, false, true, "{\"CheckNow\":null}")?
+        assert ans == "{\"err\":{\"RateLimited\":120}}"
+        assert autosync_next_sync_ms(sched, "b") >= now + 120_000
+
+        // RetryUnreadable:null: A has 0 due (succeeds), B has 1 due -> 401 -> refresh 200 -> retry 403 rateLimitExceeded Retry-After: 75.
+        let ep_b = post.get_int(mut db, "SELECT epoch FROM streams WHERE account='b' AND place=''", [])?
+        post.unreadable_record(mut db, "b", "", "ub1", ep_b, false, now)?
+        let sched2 = AutoSync { enabled: true, started_ms: 1 }
+        logins[1].secret = "ya29.b-stale2"
+        logins[1].expires_ms = wall_ms() + 3_600_000
+        GpScript.reset()
+        GpScript.push(gp_http("401 Unauthorized", "", "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\"}}"))
+        GpScript.push(gp_http("200 OK", "", "{\"access_token\":\"ya29.b-fresh2\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        GpScript.push(gp_http("403 Forbidden", "Retry-After: 75\r\n", "{\"error\":{\"code\":403,\"errors\":[{\"reason\":\"rateLimitExceeded\"}]}}"))
+        let ans2 = bridge_run_command(mut db, mut logins, mut sched2, profile, false, true, "{\"RetryUnreadable\":null}")?
+        assert ans2 == "{\"err\":{\"RateLimited\":75}}"
+    }
+}
+
+test "RunSendCheck check_stream shares account quota budget, continuation, and Retry-After hold (#77)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, GpScripted, GpWire } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login = gp_login(false, 0)
+        gp_seed_list_cursor(mut db, login, "list:100:")?
+        let sched = AutoSync { enabled: true, started_ms: 1 }
+
+        // First poll reads 32 of 34 messages, saves continuation, and exhausts burst headroom.
+        GpScript.reset()
+        GpScript.push(gp_http("200 OK", "", "{\"emailAddress\":\"g@example.invalid\",\"historyId\":\"100\"}"))
+        GpScript.push(gp_http("200 OK", "", "{\"labels\":[{\"id\":\"INBOX\",\"name\":\"INBOX\",\"type\":\"system\"}]}"))
+        GpScript.push(gp_http("200 OK", "", gp_list_body(1, 34, "")))
+        GpScript.set_auto(0, 0)
+        assert check_stream(mut db, login, mut sched, false)? == ""
+        assert GpScript.count_containing("format=raw") == 32
+        assert sched.gmail_pages.len() == 1 && sched.gmail_pages[0].idx == 32
+
+        // Rapid follow-up polls are blocked with RateLimited and do not dial.
+        let before = GpScript.requests().len()
+        for _ in 0..3u64 {
+            let blocked = try { let _ = check_stream(mut db, login, mut sched, false)?; false } catch {
+                post.Fault { kind, seconds, .. } => kind == .RateLimited && seconds > 0
+                _ => false
+            }
+            assert blocked
+        }
+        assert GpScript.requests().len() == before
+
+        // A 429 during check_stream installs the scheduler hold and propagates RateLimited.
+        let sched2 = AutoSync { enabled: true, started_ms: 1 }
+        GpScript.reset()
+        GpScript.push(gp_http("429 Too Many Requests", "Retry-After: 90\r\n", "{\"error\":{\"code\":429}}"))
+        let t0 = wall_ms()
+        let got_429 = try { let _ = check_stream(mut db, login, mut sched2, false)?; false } catch {
+            provider.ProviderError.Provider(f) => f.kind == .RateLimited && f.retry_after == .Some(90)
+            _ => false
+        }
+        assert got_429
+        assert autosync_next_sync_ms(sched2, "g") >= t0 + 90_000
+    }
+}
+
+test "head_only pull does not download resumed revisit items and keeps them in unreadable_mail (#77)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, GpScripted, GpWire } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login = gp_login(false, 0)
+        login.head_only = true
+        login.page_limit = 1
+        login.quota_limit = GMAIL_QUOTA_BURST_UNITS
+        gp_seed_checkpoint(mut db, login, "100")?
+        let (sc, se) = gmail_stream_stamp(mut db, "g")?
+        post.unreadable_record(mut db, "g", "", "u33", se, false, wall_ms())?
+
+        let resume: Option<GmailPageResume> = .Some(GmailPageResume {
+            account: "g", stream_cursor: sc, stream_epoch: se,
+            changes: [], idx: 0, revisit: ["u33"], ridx: 0,
+            end: .Complete { checkpoint: "101" }, has_more: false,
+        })
+        let used: u64 = 0
+        GpScript.reset()
+        GpScript.push(gp_http("200 OK", "", "{\"emailAddress\":\"g@example.invalid\",\"historyId\":\"101\"}"))
+        let rep = transfer_mail_paced(mut db, login, true, mut used, mut resume)?
+        assert rep.complete
+        assert GpScript.count_containing("format=raw") == 0
+        assert post.sync_progress(mut db, "g", "")?.checkpoint == "101"
+        assert post.has_row(mut db, "SELECT 1 FROM unreadable_mail WHERE account='g' AND entry='u33'", [])?
+    }
+}
+
+test "gmail mixed HTTP 400 reasons are not swallowed as Unreadable (#77)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, GpScripted, GpWire } {
+        let bodies: Vec<str> = [
+            "{\"error\":{\"code\":400,\"errors\":[{\"reason\":\"invalidArgument\"},{\"reason\":\"authError\"}]}}",
+            "{\"error\":{\"code\":400,\"errors\":[{\"reason\":\"invalidArgument\"},{\"reason\":\"quotaExceeded\"}]}}",
+            "{\"error\":{\"code\":400,\"errors\":[{\"reason\":\"invalidArgument\"}],\"details\":[{\"reason\":\"domainPolicy\"}]}}",
+            "{\"error\":{\"code\":400,\"status\":\"FAILED_PRECONDITION\",\"errors\":[{\"reason\":\"invalidArgument\"}]}}",
+        ]
+        for body in bodies {
+            let db = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            let login = gp_login(false, 0)
+            gp_seed_list_cursor(mut db, login, "list:100:")?
+            GpScript.reset()
+            GpScript.set_auto(1, 2)
+            GpScript.set_bad("m1", "400 Bad Request", "", body)
+            let failed = try { let _ = transfer_mail(mut db, login, true)?; false } catch {
+                provider.ProviderError.Provider(_) => true
+                _ => false
+            }
+            assert failed
+            assert post.sync_progress(mut db, "g", "")?.checkpoint == ""
+            assert !post.has_row(mut db, "SELECT 1 FROM unreadable_mail WHERE account='g' AND entry='m1'", [])?
+        }
+    }
+}
+
+test "backward wall-clock jump rebases QuotaBudget, rate_limit_until_ms, and next_sync_ms (#77)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, GpScripted, GpWire } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login = gp_login(false, 0)
+        gp_seed_checkpoint(mut db, login, "100")?
+        let logins: Vec<SignIn> = [login.clone()]
+
+        // Quota debt and next_sync_ms stuck at 10,000,000; clock jumps back to 1,000.
+        let sched = AutoSync { enabled: true, started_ms: 1 }
+        let idx = pace_index(mut sched, "g")
+        sched.paces[idx].gmail_quota = QuotaBudget { tat_ms: 10_000_000 }
+        sched.paces[idx].next_sync_ms = 10_000_000
+        let revoked = false
+        assert autosync_pick_pull(mut db, mut logins, mut sched, "", 1_000, mut revoked)? is .None
+        assert autosync_next_sync_ms(sched, "g") == 61_000
+        assert sched.paces[idx].gmail_quota.wait_ms(1_000) == 60_000
+        // 60s later (at 61,000), the account is actually ready and picked!
+        assert sched.paces[idx].gmail_quota.is_ready(61_000)
+        assert autosync_pick_pull(mut db, mut logins, mut sched, "", 61_000, mut revoked)? is .Some(_)
+
+        // Server 120s Retry-After recorded at 9,880,000 (until 10,000,000); clock jumps back to 1,000.
+        let sched2 = AutoSync { enabled: true, started_ms: 1 }
+        pull_record_failure(mut sched2, "g", PullError { kind: .RateLimited, reason: .RateLimited, retry_after_ms: .Some(120_000) }, 9_880_000)
+        autosync_rebase_clock(mut sched2, 1_000)
+        assert autosync_next_sync_ms(sched2, "g") == 121_000
+        assert autosync_pick_pull(mut db, mut logins, mut sched2, "", 120_999, mut revoked)? is .None
+        assert autosync_pick_pull(mut db, mut logins, mut sched2, "", 121_000, mut revoked)? is .Some(_)
+    }
+}
+
+/// Deterministic clock anchored at `Wed, 21 Oct 2015 07:28:00 GMT` whose `sleep`
+/// advances time immediately without waiting on the host wall clock.
+priv layer GpFastClock: std.sys.Clock {
+    let ns: std.sync.Shared<std.sync.Mutex<i64>> = std.sync.Shared.new_mutex<i64>(1_445_412_480_000_000_000i64)
+    fn now() -> u64 { ns.with_mutex(|mut t: i64| -> u64 { t.to_u64() }) }
+    fn wall() -> std.time.Timestamp { ns.with_mutex(|mut t: i64| -> std.time.Timestamp { std.time.Timestamp { ns: t } }) }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {
+        if d.ns > 0 { ns.with_mutex(|mut t: i64| { t += d.ns }) }
+    }
+}
+
+test "CLI transfer_account carries InvalidCheckpoint restart guard across quota slices (#77)" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gp-cli-restart")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = "${dir.path()}/mail.db"
+        provide { GpFastClock, sqlite.SqliteSys, GpScripted, GpWire } {
+            let login = gp_login(false, 0)
+            // 4x32 = 128 messages succeed; 5th page token p5 repeatedly returns 400.
+            // Rechecking the 128 known messages (128 * 20 = 2,560 units) exceeds one
+            // GMAIL_QUOTA_BURST_UNITS (1,950) slice, so the second 400 lands in a later slice.
+            GpScript.reset()
+            GpScript.set_auto(5, 32)
+            GpScript.set_bad_page("p5")
+            let got_invalid_cp = try {
+                let _ = transfer_account(db_path, login, true)?
+                false
+            } catch {
+                provider.ProviderError.InvalidCheckpoint => true
+                _ => false
+            }
+            assert got_invalid_cp
+            assert GpScript.count_containing("pageToken=p5") == 2
+            assert GpScript.count_containing("format=raw") == 128
+            assert GpScript.count_containing("format=minimal") == 128
+        }
+    }
+}
+
+test "gmail HTTP 400 with non-id parameter location fails pull while id stays Unreadable (#77)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, GpScripted, GpWire } {
+        let bodies: Vec<str> = [
+            "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"errors\":[{\"reason\":\"invalidParameter\",\"locationType\":\"parameter\",\"location\":\"fields\"}]}}",
+            "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"errors\":[{\"reason\":\"invalidParameter\",\"locationType\":\"parameter\",\"location\":\"format\"}]}}",
+            "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"errors\":[{\"reason\":\"invalidParameter\",\"locationType\":\"parameter\",\"location\":\"userId\"}]}}",
+            "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"errors\":[{\"reason\":\"invalidParameter\",\"locationType\":\"parameter\",\"location\":\"metadataHeaders\"}]}}",
+            "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"errors\":[{\"reason\":\"invalidParameter\",\"locationType\":\"header\",\"location\":\"id\"}]}}",
+            "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"errors\":[{\"reason\":\"invalidParameter\",\"locationType\":\"parameter\"}]}}",
+            "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"errors\":[{\"reason\":\"invalidParameter\",\"location\":\"fields\"}]}}",
+            "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"errors\":[{\"reason\":\"invalidParameter\",\"locationType\":\"parameter\",\"location\":\"id\"},{\"reason\":\"invalidParameter\",\"locationType\":\"parameter\",\"location\":\"fields\"}]}}",
+            "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"details\":[{\"fieldViolations\":[{\"field\":\"fields\"}]}]}}",
+        ]
+        for body in bodies {
+            let db = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            let login = gp_login(false, 0)
+            gp_seed_list_cursor(mut db, login, "list:100:")?
+            GpScript.reset()
+            GpScript.set_auto(1, 2)
+            GpScript.set_bad("m1", "400 Bad Request", "", body)
+            let failed = try { let _ = transfer_mail(mut db, login, true)?; false } catch {
+                provider.ProviderError.Provider(f) => f.kind == .InvalidRequest && f.status == .Some(400)
+                _ => false
+            }
+            assert failed
+            assert post.sync_progress(mut db, "g", "")?.checkpoint == ""
+            assert !post.has_row(mut db, "SELECT 1 FROM unreadable_mail WHERE account='g' AND entry='m1'", [])?
+        }
+
+        // Explicit message `id` parameter remains a single-message Unreadable item.
+        let db_ok = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db_ok) ?? () }
+        post.init(mut db_ok)?
+        let login = gp_login(false, 0)
+        gp_seed_list_cursor(mut db_ok, login, "list:100:")?
+        GpScript.reset()
+        GpScript.set_auto(1, 2)
+        GpScript.set_bad("m1", "400 Bad Request", "",
+            "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"errors\":[{\"reason\":\"invalidParameter\",\"locationType\":\"parameter\",\"location\":\"id\"}]}}")
+        let rep = transfer_mail(mut db_ok, login, true)?
+        assert rep.complete && rep.stored == 1 && rep.skipped == 1
+        assert post.has_row(mut db_ok, "SELECT 1 FROM unreadable_mail WHERE account='g' AND entry='m1'", [])?
+        assert post.sync_progress(mut db_ok, "g", "")?.checkpoint == "100"
+    }
+}
+
+test "CheckNow:null and RetryUnreadable:null retain sibling RateLimited after 401 recovers (#77)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, GpScripted, GpWire } {
+        let dir = std.r#test.TempDir.with_prefix("gp-sib-rl")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let profile = dir.path().clone()
+        assert kc_set_secret_file("${profile}/secrets.json")
+        defer { let _ = kc_set_secret_file("") }
+        kc_set_policy(.Write)
+
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let now = wall_ms()
+        let cid = "1234567890-abcdefghijklmnop.apps.googleusercontent.com"
+        let a = gp_login(false, 0)
+        a.account = "a"; a.address = "a@example.invalid"; a.username = "a@example.invalid"; a.skip_meta = true
+        let b = gp_login(true, now + 3_600_000)
+        b.account = "b"; b.address = "b@example.invalid"; b.username = "b@example.invalid"; b.skip_meta = true
+        b.window_ticket = KC_RESTORED_TICKET_BASE
+        gp_seed_checkpoint(mut db, a, "100")?
+        gp_seed_checkpoint(mut db, b, "100")?
+        assert kc_save(profile, StoredSecret {
+            kind: "gmail", account: "b", refresh: "1//refresh-b",
+            client_id: cid.clone(), client_secret: "test-secret",
+        })
+        let logins: Vec<SignIn> = [a.clone(), b.clone()]
+
+        // 1. CheckNow:null: A 429 (120), B 401 -> refresh 200 -> retry 200 => RateLimited: 120.
+        let sched1 = AutoSync { enabled: true, started_ms: 1 }
+        GpScript.reset()
+        GpScript.push(gp_http("429 Too Many Requests", "Retry-After: 120\r\n", "{\"error\":{\"code\":429}}"))
+        GpScript.push(gp_http("401 Unauthorized", "", "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\"}}"))
+        GpScript.push(gp_http("200 OK", "", "{\"access_token\":\"ya29.b1\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        GpScript.push(gp_http("200 OK", "", "{\"emailAddress\":\"b@example.invalid\",\"historyId\":\"100\"}"))
+        let ans1 = bridge_run_command(mut db, mut logins, mut sched1, profile, false, true, "{\"CheckNow\":null}")?
+        assert ans1 == "{\"err\":{\"RateLimited\":120}}"
+
+        // 2. CheckNow:null: A 429 (120), B 401 -> refresh 200 -> retry 429 (30) => max is 120.
+        let sched2 = AutoSync { enabled: true, started_ms: 1 }
+        logins[1].expires_ms = wall_ms() + 3_600_000
+        GpScript.reset()
+        GpScript.push(gp_http("429 Too Many Requests", "Retry-After: 120\r\n", "{\"error\":{\"code\":429}}"))
+        GpScript.push(gp_http("401 Unauthorized", "", "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\"}}"))
+        GpScript.push(gp_http("200 OK", "", "{\"access_token\":\"ya29.b2\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        GpScript.push(gp_http("429 Too Many Requests", "Retry-After: 30\r\n", "{\"error\":{\"code\":429}}"))
+        let ans2 = bridge_run_command(mut db, mut logins, mut sched2, profile, false, true, "{\"CheckNow\":null}")?
+        assert ans2 == "{\"err\":{\"RateLimited\":120}}"
+
+        // 3. CheckNow:null: A 429 (120), B 401 -> refresh 200 -> retry 429 (180) => max is 180.
+        let sched3 = AutoSync { enabled: true, started_ms: 1 }
+        logins[1].expires_ms = wall_ms() + 3_600_000
+        GpScript.reset()
+        GpScript.push(gp_http("429 Too Many Requests", "Retry-After: 120\r\n", "{\"error\":{\"code\":429}}"))
+        GpScript.push(gp_http("401 Unauthorized", "", "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\"}}"))
+        GpScript.push(gp_http("200 OK", "", "{\"access_token\":\"ya29.b3\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        GpScript.push(gp_http("429 Too Many Requests", "Retry-After: 180\r\n", "{\"error\":{\"code\":429}}"))
+        let ans3 = bridge_run_command(mut db, mut logins, mut sched3, profile, false, true, "{\"CheckNow\":null}")?
+        assert ans3 == "{\"err\":{\"RateLimited\":180}}"
+
+        // 4. RetryUnreadable:null: A 429 (95), B 401 -> refresh 200 -> retry succeeds => RateLimited: 95.
+        let ep_a = post.get_int(mut db, "SELECT epoch FROM streams WHERE account='a' AND place=''", [])?
+        let ep_b = post.get_int(mut db, "SELECT epoch FROM streams WHERE account='b' AND place=''", [])?
+        post.unreadable_record(mut db, "a", "", "ua1", ep_a, false, now)?
+        post.unreadable_record(mut db, "b", "", "ub1", ep_b, false, now)?
+        let sched4 = AutoSync { enabled: true, started_ms: 1 }
+        logins[1].expires_ms = wall_ms() + 3_600_000
+        GpScript.reset()
+        GpScript.push(gp_http("429 Too Many Requests", "Retry-After: 95\r\n", "{\"error\":{\"code\":429}}"))
+        GpScript.push(gp_http("401 Unauthorized", "", "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\"}}"))
+        GpScript.push(gp_http("200 OK", "", "{\"access_token\":\"ya29.b4\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        GpScript.push(gp_http("200 OK", "", "{\"emailAddress\":\"b@example.invalid\",\"historyId\":\"100\"}"))
+        GpScript.push(gp_http("200 OK", "", "{\"historyId\":\"100\"}"))
+        GpScript.push(gp_http("200 OK", "", "{\"id\":\"ub1\",\"threadId\":\"tub1\",\"labelIds\":[\"INBOX\"],\"internalDate\":\"1700000000000\",\"raw\":\"${GP_RAW_B64}\"}"))
+        let ans4 = bridge_run_command(mut db, mut logins, mut sched4, profile, false, true, "{\"RetryUnreadable\":null}")?
+        assert ans4 == "{\"err\":{\"RateLimited\":95}}"
+
+        // 5. CheckNow:null: A 429 (120), B 401 -> recovers, C 500 (unrecovered non-rate) => Offline.
+        let c = gp_login(false, 0)
+        c.account = "c"; c.address = "c@example.invalid"; c.username = "c@example.invalid"; c.skip_meta = true
+        gp_seed_checkpoint(mut db, c, "100")?
+        let logins3: Vec<SignIn> = [logins[0].clone(), logins[1].clone(), c]
+        logins3[1].expires_ms = wall_ms() + 3_600_000
+        let sched5 = AutoSync { enabled: true, started_ms: 1 }
+        GpScript.reset()
+        GpScript.push(gp_http("429 Too Many Requests", "Retry-After: 120\r\n", "{\"error\":{\"code\":429}}"))
+        GpScript.push(gp_http("401 Unauthorized", "", "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\"}}"))
+        GpScript.push(gp_http("500 Internal Server Error", "", "{\"error\":{\"code\":500}}"))
+        GpScript.push(gp_http("200 OK", "", "{\"access_token\":\"ya29.b5\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        GpScript.push(gp_http("200 OK", "", "{\"emailAddress\":\"b@example.invalid\",\"historyId\":\"100\"}"))
+        let ans5 = bridge_run_command(mut db, mut logins3, mut sched5, profile, false, true, "{\"CheckNow\":null}")?
+        assert ans5 == "{\"err\":\"Offline\"}"
+
+        // 6. Storage keeps highest precedence over sibling RateLimited when B's retry hits SQLite error.
+        db.exec("CREATE TRIGGER gp_fail_b_stream BEFORE UPDATE ON streams WHEN NEW.account='b' BEGIN SELECT RAISE(ABORT, 'disk'); END")?
+        let sched6 = AutoSync { enabled: true, started_ms: 1 }
+        logins[1].expires_ms = wall_ms() + 3_600_000
+        GpScript.reset()
+        GpScript.push(gp_http("429 Too Many Requests", "Retry-After: 120\r\n", "{\"error\":{\"code\":429}}"))
+        GpScript.push(gp_http("401 Unauthorized", "", "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\"}}"))
+        GpScript.push(gp_http("200 OK", "", "{\"access_token\":\"ya29.b6\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        GpScript.push(gp_http("200 OK", "", "{\"emailAddress\":\"b@example.invalid\",\"historyId\":\"100\"}"))
+        let ans6 = bridge_run_command(mut db, mut logins, mut sched6, profile, false, true, "{\"CheckNow\":null}")?
+        assert ans6 == "{\"err\":\"Storage\"}"
+    }
+}
+
+priv fn gp_wire_retry_after(status: str, headers: str, body: str) -> (Option<u64>, Option<u64>)
+    needs { provider.MailWire, std.sys.Clock, GpScript } fails { provider.ProviderError } {
+    GpScript.reset()
+    GpScript.push(gp_http(status, headers, body))
+    let link = provider.gmail_open(provider.GMAIL_API, provider.WireLimits {})?
+    defer provider.GmailLink.close(move link)
+    try {
+        let _ = link.profile("ya29.test")?
+        (.None, .None)
+    } catch {
+        provider.ProviderError.Provider(f) => {
+            let raw = f.retry_after
+            let clamped = pull_retry_after_secs(.Provider { failure: f.clone() })
+            (raw, clamped)
+        }
+        _ => ?
+    }
+}
+
+test "gmail Retry-After wire replies saturate overflowing digits and parse HTTP-date (#77)" {
+    provide { GpFastClock, GpScripted, GpWire } {
+        let b429 = "{\"error\":{\"code\":429}}"
+        let b403 = "{\"error\":{\"code\":403,\"errors\":[{\"reason\":\"rateLimitExceeded\"}]}}"
+        // Overflowing all-digit values saturate to u64.MAX and clamp to PULL_RETRY_AFTER_MAX_SECS.
+        assert gp_wire_retry_after("429 Too Many Requests", "Retry-After: 18446744073709551616\r\n", b429)?
+            == (.Some(std.u64.MAX), .Some(PULL_RETRY_AFTER_MAX_SECS))
+        assert gp_wire_retry_after("403 Forbidden", "Retry-After: 99999999999999999999999999999\r\n", b403)?
+            == (.Some(std.u64.MAX), .Some(PULL_RETRY_AFTER_MAX_SECS))
+        // Trailing non-digits after overflow are rejected (fall back to default 60s).
+        assert gp_wire_retry_after("429 Too Many Requests", "Retry-After: 18446744073709551616abc\r\n", b429)?
+            == (.None, .Some(PULL_RATE_LIMIT_DEFAULT_SECS))
+        // Leading zeros beyond 20 digits still parse accurately.
+        assert gp_wire_retry_after("429 Too Many Requests", "Retry-After: 00000000000000000000000042\r\n", b429)?
+            == (.Some(42), .Some(42))
+
+        // HTTP-date (RFC 9110 IMF-fixdate) relative to reply Date header.
+        assert gp_wire_retry_after("429 Too Many Requests",
+            "Date: Wed, 21 Oct 2015 07:28:00 GMT\r\nRetry-After: Wed, 21 Oct 2015 07:30:00 GMT\r\n", b429)?
+            == (.Some(120), .Some(120))
+        // Past HTTP-date yields 0 at the header boundary and clamps to 1s for pulls.
+        assert gp_wire_retry_after("429 Too Many Requests",
+            "Date: Wed, 21 Oct 2015 07:28:00 GMT\r\nRetry-After: Wed, 21 Oct 2015 07:27:00 GMT\r\n", b429)?
+            == (.Some(0), .Some(1))
+        // Far-future HTTP-date clamps to PULL_RETRY_AFTER_MAX_SECS (21,600s).
+        assert gp_wire_retry_after("429 Too Many Requests",
+            "Date: Wed, 21 Oct 2015 07:28:00 GMT\r\nRetry-After: Thu, 22 Oct 2015 07:28:00 GMT\r\n", b429)?
+            == (.Some(86_400), .Some(PULL_RETRY_AFTER_MAX_SECS))
+
+        // HTTP-date without a Date header (or with a malformed Date) anchors to Clock.wall()
+        // (GpFastClock = Wed, 21 Oct 2015 07:28:00 GMT).
+        assert gp_wire_retry_after("429 Too Many Requests",
+            "Retry-After: Wed, 21 Oct 2015 07:31:00 GMT\r\n", b429)?
+            == (.Some(180), .Some(180))
+        assert gp_wire_retry_after("403 Forbidden",
+            "Retry-After: Wed, 21 Oct 2015 07:20:00 GMT\r\n", b403)?
+            == (.Some(0), .Some(1))
+        assert gp_wire_retry_after("429 Too Many Requests",
+            "Date: not-a-date\r\nRetry-After: Wed, 21 Oct 2015 07:29:30 GMT\r\n", b429)?
+            == (.Some(90), .Some(90))
+
+        // Valid HTTP-dates outside std.time.Timestamp's 1677..=2262 range are preserved and
+        // clamped to the pull cap (or 1s when in the past), not dropped to the 60s default.
+        assert gp_wire_retry_after("429 Too Many Requests",
+            "Date: Wed, 21 Oct 2015 07:28:00 GMT\r\nRetry-After: Fri, 31 Dec 9999 23:59:59 GMT\r\n", b429)?
+            == (.Some(251_956_888_319), .Some(PULL_RETRY_AFTER_MAX_SECS))
+        assert gp_wire_retry_after("429 Too Many Requests",
+            "Date: Wed, 21 Oct 2015 07:28:00 GMT\r\nRetry-After: Fri Dec 31 23:59:59 9999\r\n", b429)?
+            == (.Some(251_956_888_319), .Some(PULL_RETRY_AFTER_MAX_SECS))
+        let (_, leap_2400) = gp_wire_retry_after("429 Too Many Requests",
+            "Date: Wed, 21 Oct 2015 07:28:00 GMT\r\nRetry-After: Tue, 29 Feb 2400 00:00:00 GMT\r\n", b429)?
+        assert leap_2400 == .Some(PULL_RETRY_AFTER_MAX_SECS)
+        assert gp_wire_retry_after("429 Too Many Requests",
+            "Date: Fri, 11 Apr 2262 23:47:16 GMT\r\nRetry-After: Fri, 11 Apr 2262 23:47:17 GMT\r\n", b429)?
+            == (.Some(1), .Some(1))
+        assert gp_wire_retry_after("429 Too Many Requests",
+            "Date: Fri, 11 Apr 2262 23:47:16 GMT\r\nRetry-After: Saturday, 12-Apr-62 00:00:00 GMT\r\n", b429)?
+            == (.Some(764), .Some(764))
+        assert gp_wire_retry_after("429 Too Many Requests",
+            "Date: Wed, 21 Oct 2015 07:28:00 GMT\r\nRetry-After: Mon, 01 Jan 0001 00:00:00 GMT\r\n", b429)?
+            == (.Some(0), .Some(1))
+        // Malformed far-future dates (wrong weekday, non-leap Feb 29, bad text) still fail closed to None.
+        assert gp_wire_retry_after("429 Too Many Requests",
+            "Date: Wed, 21 Oct 2015 07:28:00 GMT\r\nRetry-After: Sat, 31 Dec 9999 23:59:59 GMT\r\n", b429)?
+            == (.None, .Some(PULL_RATE_LIMIT_DEFAULT_SECS))
+        assert gp_wire_retry_after("429 Too Many Requests",
+            "Date: Wed, 21 Oct 2015 07:28:00 GMT\r\nRetry-After: Mon, 29 Feb 9999 00:00:00 GMT\r\n", b429)?
+            == (.None, .Some(PULL_RATE_LIMIT_DEFAULT_SECS))
+        // Malformed Retry-After is ignored (falls back to default 60s).
+        assert gp_wire_retry_after("429 Too Many Requests",
+            "Date: Wed, 21 Oct 2015 07:28:00 GMT\r\nRetry-After: not-a-date\r\n", b429)?
+            == (.None, .Some(PULL_RATE_LIMIT_DEFAULT_SECS))
+    }
+}
+
+priv fn gp_push_exact_boundary_history_slice() needs { GpScript } {
+    // send=false: profile (1) + labels (1) + 13 history pages (26) + 32 raw reads (1,920)
+    // + rejected 14th history page (2) = 1,950 == GMAIL_QUOTA_BURST_UNITS exactly.
+    GpScript.push(gp_http("200 OK", "", "{\"emailAddress\":\"g@example.invalid\",\"historyId\":\"200\"}"))
+    GpScript.push(gp_http("200 OK", "", "{\"labels\":[{\"id\":\"INBOX\",\"name\":\"INBOX\",\"type\":\"system\"}]}"))
+    let h1 = "{\"historyId\":\"200\",\"nextPageToken\":\"h2\",\"history\":[{\"id\":\"101\",\"messagesAdded\":["
+    for i in 1u64..33u64 {
+        if i > 1 { h1.push(",") }
+        h1.push("{\"message\":{\"id\":\"m${i}\",\"threadId\":\"tm${i}\"}}")
+    }
+    h1.push("]}]}")
+    GpScript.push(gp_http("200 OK", "", h1))
+    for i in 1u64..33u64 {
+        GpScript.push(gp_http("200 OK", "",
+            "{\"id\":\"m${i}\",\"threadId\":\"tm${i}\",\"labelIds\":[\"INBOX\"],\"internalDate\":\"1700000000000\",\"raw\":\"${GP_RAW_B64}\"}"))
+    }
+    for p in 2u64..14u64 {
+        GpScript.push(gp_http("200 OK", "", "{\"historyId\":\"200\",\"nextPageToken\":\"h${p + 1}\"}"))
+    }
+    GpScript.push(gp_http("400 Bad Request", "",
+        "{\"error\":{\"code\":400,\"errors\":[{\"reason\":\"invalidArgument\"}]}}"))
+}
+
+test "CLI transfer_account carries pending reset across exact 1,950-unit slice boundary (#77)" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gp-cli-boundary")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = "${dir.path()}/mail.db"
+        let db_path2 = "${dir.path()}/mail2.db"
+        provide { GpFastClock, sqlite.SqliteSys, GpScripted, GpWire } {
+            let login = gp_login(false, 0)
+            {
+                let db = sqlite.Db.open(db_path, .ReadWrite { create: true })?
+                defer { sqlite.Db.close(move db) ?? () }
+                post.init(mut db)?
+                gp_seed_checkpoint(mut db, login, "100")?
+            }
+            GpScript.reset()
+            gp_push_exact_boundary_history_slice()
+            // Slice 2: open profile (1) + reset anchor profile (1) + list (5) + raw m99 (60) = 67.
+            GpScript.push(gp_http("200 OK", "", "{\"emailAddress\":\"g@example.invalid\",\"historyId\":\"200\"}"))
+            GpScript.push(gp_http("200 OK", "", "{\"emailAddress\":\"g@example.invalid\",\"historyId\":\"200\"}"))
+            GpScript.push(gp_http("200 OK", "", "{\"messages\":[{\"id\":\"m99\",\"threadId\":\"tm99\"}]}"))
+            GpScript.push(gp_http("200 OK", "",
+                "{\"id\":\"m99\",\"threadId\":\"tm99\",\"labelIds\":[\"INBOX\"],\"internalDate\":\"1700000000000\",\"raw\":\"${GP_RAW_B64}\"}"))
+            let total = transfer_account(db_path, login, true)?
+            assert total.complete
+            assert total.quota_units == GMAIL_QUOTA_BURST_UNITS + 67
+            assert GpScript.count_containing("pageToken=h14") == 1
+            assert GpScript.count_containing("/profile") == 3
+            {
+                let db = sqlite.Db.open(db_path, .ReadWrite { create: false })?
+                defer { sqlite.Db.close(move db) ?? () }
+                assert post.sync_progress(mut db, "g", "")?.checkpoint == "200"
+            }
+
+            // Once the deferred reset commits, a second InvalidCheckpoint still fails immediately.
+            {
+                let db2 = sqlite.Db.open(db_path2, .ReadWrite { create: true })?
+                defer { sqlite.Db.close(move db2) ?? () }
+                post.init(mut db2)?
+                gp_seed_checkpoint(mut db2, login, "100")?
+            }
+            GpScript.reset()
+            gp_push_exact_boundary_history_slice()
+            GpScript.push(gp_http("200 OK", "", "{\"emailAddress\":\"g@example.invalid\",\"historyId\":\"200\"}"))
+            GpScript.push(gp_http("200 OK", "", "{\"emailAddress\":\"g@example.invalid\",\"historyId\":\"200\"}"))
+            GpScript.push(gp_http("200 OK", "", "{\"messages\":[],\"nextPageToken\":\"lp2\"}"))
+            GpScript.push(gp_http("400 Bad Request", "",
+                "{\"error\":{\"code\":400,\"errors\":[{\"reason\":\"invalidArgument\"}]}}"))
+            let failed_second = try {
+                let _ = transfer_account(db_path2, login, true)?
+                false
+            } catch {
+                provider.ProviderError.InvalidCheckpoint => true
+                _ => false
+            }
+            assert failed_second
+            assert GpScript.count_containing("pageToken=h14") == 1
+            assert GpScript.count_containing("pageToken=lp2") == 1
+        }
+    }
+}

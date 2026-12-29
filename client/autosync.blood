@@ -16,7 +16,7 @@ namespace crypt
 
 pub const AUTOSYNC_INTERVAL_MS: u64 = 60_000
 /// Faster delta-poll cadence for Gmail accounts (`profile` / `history.list` uses 1–3 quota units
-/// out of 15,000/min).
+/// out of 6,000/min).
 pub const AUTOSYNC_GMAIL_INTERVAL_MS: u64 = 15_000
 /// Safety reconciliation poll cadence for IMAP accounts currently watched by an active IDLE session.
 pub const AUTOSYNC_IDLE_FALLBACK_MS: u64 = 300_000
@@ -43,6 +43,11 @@ pub struct AccountPace {
     nudged: bool = false
     allow_reset: bool = false
     retry_hold: bool = false
+    /// Server-mandated Retry-After / RateLimited deadline; never cleared by manual CheckNow.
+    rate_limit_until_ms: u64 = 0
+    /// Duration of the active `rate_limit_until_ms` hold, used to rebase on backward clock jumps.
+    rate_limit_ms: u64 = 0
+    gmail_quota: QuotaBudget = QuotaBudget {}
 }
 
 pub struct AutoSync {
@@ -53,6 +58,7 @@ pub struct AutoSync {
     flush_cursor: u64 = 0
     pending_wake: u64 = 0
     paces: Vec<AccountPace> = []
+    gmail_pages: Vec<GmailPageResume> = []
 }
 
 @derive(Copy, Eq)
@@ -130,6 +136,9 @@ fn pace_find(sched: AutoSync, account: str) -> Option<AccountPace> {
                 nudged: p.nudged,
                 allow_reset: p.allow_reset,
                 retry_hold: p.retry_hold,
+                rate_limit_until_ms: p.rate_limit_until_ms,
+                rate_limit_ms: p.rate_limit_ms,
+                gmail_quota: p.gmail_quota,
             })
         }
     }
@@ -151,6 +160,7 @@ pub fn autosync_allow_reset(mut sched: AutoSync, account: str) {
     if account == "" { return }
     let idx = pace_index(mut sched, account)
     sched.paces[idx].allow_reset = true
+    gmail_resume_clear(mut sched.gmail_pages, account)
 }
 
 /// Permit one bounded, normally verified pull past a `Storage` or `Certificate` hold after an explicit targeted retry.
@@ -358,12 +368,106 @@ struct AutoRequestReply {
     /// Accounts whose provider call actually returned an authorization rejection during this request
     /// (never populated for pre-pull refresh failures or blocked deferred accounts).
     auth_failed: Vec<AuthFailure> = []
-    /// True when an all-accounts `CheckNow` also had a pre-pull refresh failure or non-auth pull failure.
+    /// True when an all-accounts read also had a pre-pull refresh failure or non-auth, non-rate pull failure.
     other_failed: bool = false
+    /// Largest rate-limit delay (seconds) seen on an all-accounts read, separate from `other_failed`.
+    rate_limit_secs: u64 = 0
     /// True when `report_queued` was requested and at least one deferred first-sync account was queued.
     queued_any: bool = false
     /// Sum of `Count` from accounts that succeeded during an all-accounts `RetryUnreadable`.
     completed_count: u64 = 0
+}
+
+/// Rebase per-account quota and rate-limit deadlines (and any corresponding
+/// `next_sync_ms`) after a backward wall-clock jump so no account stays stuck
+/// waiting for the old wall time to catch up.
+pub fn autosync_rebase_clock(mut sched: AutoSync, now_ms: u64) {
+    let max_hold_ms = PULL_RETRY_AFTER_MAX_SECS * 1000
+    let max_sync_wait = std.num.max<u64>(
+        std.num.max<u64>(sched.interval_ms, AUTOSYNC_IDLE_FALLBACK_MS),
+        std.num.max<u64>(autosync_backoff_ms(5), GMAIL_QUOTA_WINDOW_MS),
+    )
+    for i in 0..sched.paces.len() {
+        let quota_rebased = sched.paces[i].gmail_quota.rebase(now_ms)
+        let rl_span = if sched.paces[i].rate_limit_ms > 0 {
+            std.num.min<u64>(sched.paces[i].rate_limit_ms, max_hold_ms)
+        } else {
+            max_hold_ms
+        }
+        let rl_rebased = false
+        if sched.paces[i].rate_limit_until_ms > now_ms &&
+            sched.paces[i].rate_limit_until_ms - now_ms > rl_span {
+            sched.paces[i].rate_limit_until_ms = now_ms + rl_span
+            rl_rebased = true
+        }
+        let base_cap = if quota_rebased && sched.paces[i].failures == 0 {
+            sched.paces[i].gmail_quota.ready_at(now_ms)
+        } else if rl_rebased {
+            now_ms + autosync_backoff_ms(sched.paces[i].failures)
+        } else {
+            now_ms + max_sync_wait
+        }
+        let cap = std.num.max<u64>(sched.paces[i].rate_limit_until_ms, base_cap)
+        if sched.paces[i].next_sync_ms > cap {
+            sched.paces[i].next_sync_ms = cap
+        }
+    }
+}
+
+/// Remaining server `Retry-After` or Gmail quota-cooldown hold in whole seconds (rounded up),
+/// or `.None` when `login` may dial a foreground pull now.
+fn autosync_hold_secs(sched: AutoSync, login: SignIn, now_ms: u64) -> Option<u64> {
+    let .Some(p) = pace_find(sched, login.account) else { return .None }
+    let until: u64 = if p.rate_limit_until_ms > now_ms { p.rate_limit_until_ms } else { 0 }
+    if login.kind == "gmail" && !p.gmail_quota.can_spend(GMAIL_MIN_PULL_UNITS, now_ms) {
+        until = std.num.max<u64>(until, p.gmail_quota.ready_at(now_ms))
+    }
+    if until <= now_ms { return .None }
+    let secs = (until - now_ms + 999) / 1000
+    .Some(if secs < 1 { 1 } else if secs > PULL_RETRY_AFTER_MAX_SECS { PULL_RETRY_AFTER_MAX_SECS } else { secs })
+}
+
+fn autosync_build_gates(mut sched: AutoSync, logins: [SignIn], now_ms: u64) -> Vec<AccountGate> {
+    autosync_rebase_clock(mut sched, now_ms)
+    let out: Vec<AccountGate> = []
+    for login in logins {
+        let hold_secs = autosync_hold_secs(sched, login, now_ms) ?? 0
+        let quota_limit = if login.kind == "gmail" {
+            match pace_find(sched, login.account) {
+                .Some(p) => p.gmail_quota.remaining_units(now_ms)
+                .None => GMAIL_QUOTA_BURST_UNITS
+            }
+        } else { 0u64 }
+        out.push(AccountGate { account: login.account.clone(), hold_secs, quota_limit })
+    }
+    out
+}
+
+priv fn autosync_drop_account(mut sched: AutoSync, account: str) {
+    if account == "" { return }
+    gmail_resume_clear(mut sched.gmail_pages, account)
+    let i: u64 = 0
+    while i < sched.paces.len() {
+        if sched.paces[i].account == account { let _ = try sched.paces.remove(i) }
+        else { i += 1 }
+    }
+}
+
+/// Fold quota units and server rate-limit holds observed during a foreground
+/// `connected_request_paced` call back into the per-account scheduler pace.
+fn autosync_apply_connected_pace(mut sched: AutoSync, rate_limited: [RateLimitHold],
+                                 quota_spent: [QuotaSpend], now_ms: u64) {
+    for qs in quota_spent {
+        let idx = pace_index(mut sched, qs.account)
+        sched.paces[idx].gmail_quota.charge_units(qs.units, now_ms)
+        let ready = sched.paces[idx].gmail_quota.ready_at(now_ms)
+        if sched.paces[idx].next_sync_ms < ready {
+            sched.paces[idx].next_sync_ms = ready
+        }
+    }
+    for rl in rate_limited {
+        pull_record_failure(mut sched, rl.account, rl.err, now_ms)
+    }
 }
 
 /// `connected_request`, except that a manual `CheckNow` refreshes OAuth sessions before an immediate
@@ -373,8 +477,12 @@ fn autosync_request_detail(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
     needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock } fails { sqlite.SqliteError } {
     let args = match parse_check_now_command(command) {
         .Other => {
-            let ConnectedReply { answer, auth_failed, other_failed, completed_count } = connected_request_detail(mut db, mut logins, command)
-            return AutoRequestReply { answer, auth_failed, other_failed, completed_count }
+            let gates = autosync_build_gates(mut sched, logins, wall_ms())
+            let ConnectedReply { answer, auth_failed, rate_limited, quota_spent, removed_account, other_failed, rate_limit_secs, completed_count } =
+                connected_request_paced(mut db, mut logins, command, gates, mut sched.gmail_pages)
+            if removed_account != "" { autosync_drop_account(mut sched, removed_account) }
+            autosync_apply_connected_pace(mut sched, rate_limited, quota_spent, wall_ms())
+            return AutoRequestReply { answer, auth_failed, other_failed, rate_limit_secs, completed_count }
         }
         .Invalid => return AutoRequestReply { answer: .Some(post.err_text(post.invalid())) }
         .Valid { args } => args
@@ -383,6 +491,7 @@ fn autosync_request_detail(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
     if path.offline() || logins.len() == 0 {
         return AutoRequestReply { answer: connected_request(mut db, mut logins, command) }
     }
+    autosync_rebase_clock(mut sched, wall_ms())
     let targeted = args.account is .Some(_)
     let target = args.account ?? ""
     let report_queued = args.report_queued
@@ -430,7 +539,8 @@ fn autosync_request_detail(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
             left = true
             continue
         }
-        if logins[i].oauth && !disabled && !(path.limited() && first_open) {
+        let held_now = autosync_hold_secs(sched, logins[i], wall_ms()) is .Some(_)
+        if logins[i].oauth && !disabled && !held_now && !(path.limited() && first_open) {
             let now_ms = wall_ms()
             let now_ns = std.sys.Clock.now()
             let prior = turn_refresh_find(turn_refreshes, account)
@@ -505,15 +615,20 @@ fn autosync_request_detail(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
             let ok = if report_queued && queued { "{\"ok\":\"Queued\"}" } else { "{\"ok\":\"Configured\"}" }
             return AutoRequestReply { answer: .Some(ok) }
         }
-        let ConnectedReply { answer, auth_failed, other_failed, .. } = connected_request_detail(mut db, mut ready, command)
+        let gates = autosync_build_gates(mut sched, ready, wall_ms())
+        let ConnectedReply { answer, auth_failed, rate_limited, quota_spent, other_failed, .. } =
+            connected_request_paced(mut db, mut ready, command, gates, mut sched.gmail_pages)
+        autosync_apply_connected_pace(mut sched, rate_limited, quota_spent, wall_ms())
         return AutoRequestReply { answer, auth_failed, other_failed }
     }
     let rest = if ready.len() > 0 {
-        connected_request_detail(mut db, mut ready, command)
+        let gates = autosync_build_gates(mut sched, ready, wall_ms())
+        connected_request_paced(mut db, mut ready, command, gates, mut sched.gmail_pages)
     } else {
         ConnectedReply {}
     }
-    let ConnectedReply { answer: rest_ans, auth_failed: rest_auth, other_failed: rest_other, .. } = move rest
+    let ConnectedReply { answer: rest_ans, auth_failed: rest_auth, rate_limited: rest_rl, quota_spent: rest_qs, other_failed: rest_other, rate_limit_secs: rest_rl_secs, .. } = move rest
+    autosync_apply_connected_pace(mut sched, rest_rl, rest_qs, wall_ms())
     let queued_any = report_queued && queued
     if refresh_err is .Some(f) {
         let storage = match rest_ans {
@@ -533,7 +648,7 @@ fn autosync_request_detail(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
         if queued_any && ans == "{\"ok\":\"Configured\"}" {
             return AutoRequestReply { answer: .Some("{\"ok\":\"Queued\"}"), queued_any }
         }
-        return AutoRequestReply { answer: .Some(ans), auth_failed: rest_auth, other_failed: rest_other, queued_any }
+        return AutoRequestReply { answer: .Some(ans), auth_failed: rest_auth, other_failed: rest_other, rate_limit_secs: rest_rl_secs, queued_any }
     }
     let ok = if queued_any { "{\"ok\":\"Queued\"}" } else { "{\"ok\":\"Configured\"}" }
     AutoRequestReply { answer: .Some(ok), queued_any }
@@ -549,13 +664,20 @@ fn autosync_request(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoS
 /// Bring any healthy, un-backed-off account due for a preemptible background poll once it has
 /// been at least `min_age_ms` since its last sync (used on window focus and reconnect).
 pub fn autosync_nudge_ready(mut sched: AutoSync, logins: Vec<SignIn>, now_ms: u64, min_age_ms: u64) {
+    autosync_rebase_clock(mut sched, now_ms)
     for login in logins {
         let idx = pace_index(mut sched, login.account)
         if sched.paces[idx].failures > 0 { continue }
         let last = sched.paces[idx].last_sync_ms
         if last == 0 || last + min_age_ms <= now_ms {
-            if sched.paces[idx].next_sync_ms == 0 || sched.paces[idx].next_sync_ms > now_ms {
-                sched.paces[idx].next_sync_ms = now_ms
+            let quota_at = if login.kind == "gmail" {
+                sched.paces[idx].gmail_quota.ready_at(now_ms)
+            } else {
+                now_ms
+            }
+            let ready_at = std.num.max<u64>(quota_at, sched.paces[idx].rate_limit_until_ms)
+            if sched.paces[idx].next_sync_ms == 0 || sched.paces[idx].next_sync_ms > ready_at {
+                sched.paces[idx].next_sync_ms = ready_at
             }
         }
     }
@@ -1070,10 +1192,12 @@ priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
 }
 
 priv fn sync_due_at(sched: AutoSync, account: str) -> u64 {
-    if pace_find(sched, account) is .Some(p) && p.next_sync_ms != 0 {
-        return p.next_sync_ms
+    let base = if sched.started_ms != 0 { sched.started_ms + AUTOSYNC_INITIAL_MS } else { 0 }
+    if pace_find(sched, account) is .Some(p) {
+        let due = if p.next_sync_ms != 0 { p.next_sync_ms } else { base }
+        return std.num.max<u64>(due, p.rate_limit_until_ms)
     }
-    if sched.started_ms != 0 { sched.started_ms + AUTOSYNC_INITIAL_MS } else { 0 }
+    base
 }
 
 pub fn autosync_pick_pull(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
@@ -1081,6 +1205,7 @@ pub fn autosync_pick_pull(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
     needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError } {
     if logins.len() == 0 { return .None }
+    autosync_rebase_clock(mut sched, now_ms)
     // Pass 0 prioritizes accounts nudged by IMAP IDLE; pass 1 runs round-robin polling.
     for pass in 0..2u64 {
         let want_nudge = pass == 0
@@ -1090,6 +1215,10 @@ pub fn autosync_pick_pull(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
             let prior = pace_find(sched, account)
             let is_nudged = if prior is .Some(p) { p.nudged } else { false }
             if want_nudge && !is_nudged { continue }
+            if prior is .Some(p) {
+                if p.rate_limit_until_ms > now_ms { continue }
+                if logins[i].kind == "gmail" && !p.gmail_quota.is_ready(now_ms) { continue }
+            }
             if !want_nudge && sync_due_at(sched, account) > now_ms { continue }
             if logins[i].oauth && logins[i].secret == "" && logins[i].next_refresh_ms > now_ms { continue }
             if account_pull_blocked(mut db, sched, account)? { continue }
@@ -1117,6 +1246,9 @@ pub fn autosync_pick_pull(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
             let login = logins[i].clone()
             login.page_limit = 1
             login.item_limit = AUTOSYNC_PULL_ITEMS
+            if login.kind == "gmail" {
+                login.quota_limit = sched.paces[pre_idx].gmail_quota.remaining_units(now_ms)
+            }
             login.background = true
             login.head_only = has_cp && !sched.paces[pre_idx].allow_reset
             login.skip_meta = login.kind == "gmail" && has_cp && last_meta != 0 &&
@@ -1140,20 +1272,39 @@ priv fn autosync_pull_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
     let skip_meta = login.skip_meta
     let rev = post.revision(mut db)?
     let complete = false
+    let quota_units: u64 = 0
+    let resume: Option<GmailPageResume> = if kind == "gmail" { gmail_resume_take(mut sched.gmail_pages, account) } else { .None }
+    let pull_err = PullError { kind: .Other, reason: .None }
     let ok = try {
-        let res = transfer_mail(mut db, login, true)?
+        let res = transfer_mail_paced(mut db, login, true, mut quota_units, mut resume)?
         complete = res.complete
         true
     } catch {
-        sqlite.SqliteError { kind: k, extended, offset, message } =>
+        sqlite.SqliteError { kind: k, extended, offset, message } => {
+            if kind == "gmail" && quota_units > 0 {
+                let pidx = pace_index(mut sched, account)
+                sched.paces[pidx].gmail_quota.charge_units(quota_units, std.num.max<u64>(now_ms, wall_ms()))
+            }
+            if resume is .Some(r) { gmail_resume_put(mut sched.gmail_pages, move r) }
             fail sqlite.SqliteError { kind: k, extended, offset, message: message.clone() }
-        _ => false
+        }
+        post.Fault { .. } => false
+        e => {
+            pull_err = classify_pull_failure(e)
+            false
+        }
+    }
+    if resume is .Some(r) { gmail_resume_put(mut sched.gmail_pages, move r) }
+    let end_ms = std.num.max<u64>(now_ms, wall_ms())
+    if kind == "gmail" && quota_units > 0 {
+        let pidx = pace_index(mut sched, account)
+        sched.paces[pidx].gmail_quota.charge_units(quota_units, end_ms)
     }
     if ok {
         autosync_clear_reset(mut sched, account)
-        pull_record_ok(mut sched, account, kind, skip_meta, !complete, now_ms)
+        pull_record_ok(mut sched, account, kind, skip_meta, !complete, end_ms)
     } else {
-        pull_record_err(mut sched, account, now_ms)
+        pull_record_failure(mut sched, account, pull_err, end_ms)
     }
     (true, post.revision(mut db)? != rev || !ok)
 }
@@ -1214,7 +1365,13 @@ pub fn autosync_next_wake(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSyn
         if !limited {
             let disabled = account_remote_disabled(mut db, account)?
             if !disabled {
-                let s_due = std.num.max<u64>(refresh_wait, sync_due_at(sched, account))
+                let quota_due = if login.kind == "gmail" {
+                    match pace_find(sched, account) {
+                        .Some(p) => if p.gmail_quota.is_ready(now) { 0u64 } else { p.gmail_quota.ready_at(now) }
+                        .None => 0u64
+                    }
+                } else { 0u64 }
+                let s_due = std.num.max<u64>(refresh_wait, std.num.max<u64>(sync_due_at(sched, account), quota_due))
                 at = min_nonzero(at, s_due)
             }
         }
@@ -1251,6 +1408,7 @@ pub fn autosync_tick(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: Auto
         if p_try { attempted = true }
         if p_chg { changed = true }
     }
+    autosync_rebase_clock(mut sched, std.num.max<u64>(now_ms, wall_ms()))
     let next_ms = autosync_next_wake(mut db, logins, sched, 0)?
     AutoTurn { changed, attempted, next_ms }
 }
@@ -1283,6 +1441,7 @@ pub fn autosync_tick_interactive(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut
         if pb.attempted { attempted = true }
         if pb.changed { changed = true }
     }
+    autosync_rebase_clock(mut sched, std.num.max<u64>(now_ms, wall_ms()))
     let next_ms = autosync_next_wake(mut db, logins, sched, 0)?
     AutoTurn { changed, attempted, next_ms }
 }

@@ -65,7 +65,9 @@ priv fn imap_observations(link: provider.ImapLink) -> str {
     out.finish()
 }
 
-priv fn network_read(mut db: sqlite.Db, sign: SignIn, name: str, args: std.json.Value) -> str
+priv fn network_read(mut db: sqlite.Db, sign: SignIn, name: str, args: std.json.Value,
+                     gates: [AccountGate], mut quota_spent: Vec<QuotaSpend>,
+                     mut resumes: Vec<GmailPageResume>) -> str
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let account = checked_account(args, name, sign)?
@@ -118,10 +120,45 @@ priv fn network_read(mut db: sqlite.Db, sign: SignIn, name: str, args: std.json.
         login.page_limit = 1
         login.head_only = !login.retry
     }
+    let gate = find_account_gate(gates, account)
+    if gate.hold_secs > 0 {
+        fail post.Fault { kind: .RateLimited, seconds: gate.hold_secs }
+    }
+    if login.kind == "gmail" {
+        if login.page_limit == 0 {
+            login.page_limit = GMAIL_FOREGROUND_PAGE_LIMIT
+            if login.item_limit == 0 { login.item_limit = AUTOSYNC_PULL_ITEMS }
+        }
+        login.quota_limit = if gate.quota_limit > 0 { gate.quota_limit } else { GMAIL_QUOTA_BURST_UNITS }
+    }
     if login.oauth && (login.secret == "" || login_bearer_expired(login, wall_ms(), std.sys.Clock.now())) {
         fail post.offline()
     }
-    let report = transfer_mail(mut db, login, true)?
+    let used: u64 = 0
+    let resume: Option<GmailPageResume> = if login.kind == "gmail" { gmail_resume_take(mut resumes, account) } else { .None }
+    let report = try {
+        transfer_mail_paced(mut db, login, true, mut used, mut resume)?
+    } catch {
+        sqlite.SqliteError { kind, extended, offset, message } => {
+            if login.kind == "gmail" && used > 0 { quota_spent.push(QuotaSpend { account: account.clone(), units: used }) }
+            if resume is .Some(r) { gmail_resume_put(mut resumes, move r) }
+            fail sqlite.SqliteError { kind, extended, offset, message: message.clone() }
+        }
+        post.Fault { kind, provider: prov, reason, seconds } => {
+            if login.kind == "gmail" && used > 0 { quota_spent.push(QuotaSpend { account: account.clone(), units: used }) }
+            if resume is .Some(r) { gmail_resume_put(mut resumes, move r) }
+            fail post.Fault { kind, provider: prov.clone(), reason: reason.clone(), seconds }
+        }
+        e => {
+            if login.kind == "gmail" && used > 0 { quota_spent.push(QuotaSpend { account: account.clone(), units: used }) }
+            if resume is .Some(r) { gmail_resume_put(mut resumes, move r) }
+            fail e
+        }
+    }
+    if login.kind == "gmail" && used > 0 {
+        quota_spent.push(QuotaSpend { account: account.clone(), units: used })
+    }
+    if resume is .Some(r) { gmail_resume_put(mut resumes, move r) }
     if name == "CheckNow" { return "{\"ok\":\"Configured\"}" }
     if name == "RetryUnreadable" {
         let count: u64 = 0
@@ -157,6 +194,10 @@ fn incoming_once(mut db: sqlite.Db, sign: SignIn, now: u64)
     let login = sign.clone()
     login.page_limit = 1
     login.head_only = true
+    if login.kind == "gmail" {
+        login.item_limit = AUTOSYNC_PULL_ITEMS
+        login.quota_limit = GMAIL_QUOTA_BURST_UNITS
+    }
     try {
         let _ = transfer_mail(mut db, login, true)?
     } catch {
@@ -205,40 +246,86 @@ struct AuthFailure {
     recorded: bool = false
 }
 
+struct RateLimitHold {
+    account: str
+    err: PullError
+}
+
+struct QuotaSpend {
+    account: str
+    units: u64
+}
+
+struct AccountGate {
+    account: str
+    /// Non-zero when a server `Retry-After` or Gmail quota cooldown blocks dialing now.
+    hold_secs: u64 = 0
+    /// Remaining Gmail burst quota units for this pull (0 = default `GMAIL_QUOTA_BURST_UNITS`).
+    quota_limit: u64 = 0
+}
+
+priv fn find_account_gate(gates: [AccountGate], account: str) -> AccountGate {
+    for g in gates {
+        if g.account == account {
+            return AccountGate { account: g.account.clone(), hold_secs: g.hold_secs, quota_limit: g.quota_limit }
+        }
+    }
+    AccountGate { account: "" }
+}
+
 struct ConnectedReply {
     answer: Option<str> = .None
     auth_failed: Vec<AuthFailure> = []
-    /// True when an all-accounts read also saw a non-auth failure on at least one account.
+    rate_limited: Vec<RateLimitHold> = []
+    quota_spent: Vec<QuotaSpend> = []
+    removed_account: str = ""
+    /// True when an all-accounts read also saw a non-auth, non-rate failure on at least one account.
     other_failed: bool = false
+    /// Largest rate-limit delay (seconds) seen on an all-accounts read, kept separate from
+    /// `other_failed` so recovering an auth-failed sibling preserves the remaining wait.
+    rate_limit_secs: u64 = 0
     /// Sum of `Count` from accounts that succeeded during an all-accounts `RetryUnreadable`.
     completed_count: u64 = 0
 }
 
 priv fn network_read_tracked(mut db: sqlite.Db, login: SignIn, name: str, args: std.json.Value,
-                             mut auth_failed: Vec<AuthFailure>) -> str
+                             gates: [AccountGate], mut auth_failed: Vec<AuthFailure>,
+                             mut rate_limited: Vec<RateLimitHold>, mut quota_spent: Vec<QuotaSpend>,
+                             mut resumes: Vec<GmailPageResume>) -> str
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let recorded = name == "Sync" || name == "SyncPages" || name == "CheckNew"
         || name == "CheckNow" || name == "RetryUnreadable"
-    try { network_read(mut db, login, name, args)? } catch {
-        provider.ProviderError.Authorization => {
-            auth_failed.push(AuthFailure { account: login.account.clone(), recorded })
-            fail provider.ProviderError.Authorization
-        }
+    try { network_read(mut db, login, name, args, gates, mut quota_spent, mut resumes)? } catch {
+        sqlite.SqliteError { kind, extended, offset, message } =>
+            fail sqlite.SqliteError { kind, extended, offset, message: message.clone() }
         post.Fault { kind, provider: prov, reason, seconds } => {
             if reason == "signInNeeded" {
                 auth_failed.push(AuthFailure { account: login.account.clone(), recorded: false })
             }
             fail post.Fault { kind, provider: prov.clone(), reason: reason.clone(), seconds }
         }
-        _ => ?
+        e => {
+            if e is .Authorization {
+                auth_failed.push(AuthFailure { account: login.account.clone(), recorded })
+            } else {
+                let pf = classify_pull_failure(e)
+                if pf.kind == .RateLimited {
+                    rate_limited.push(RateLimitHold { account: login.account.clone(), err: pf })
+                }
+            }
+            fail e
+        }
     }
 }
 
 /// Only the local process can add to these in-memory sessions. An account
 /// selected over the protocol must match one of them before any dial.
 priv fn read_bound(mut db: sqlite.Db, sessions: Vec<SignIn>, name: str, args: std.json.Value,
-                   mut auth_failed: Vec<AuthFailure>, mut other_failed: bool, mut completed_count: u64) -> str
+                   gates: [AccountGate], mut auth_failed: Vec<AuthFailure>,
+                   mut rate_limited: Vec<RateLimitHold>, mut quota_spent: Vec<QuotaSpend>,
+                   mut resumes: Vec<GmailPageResume>, mut other_failed: bool,
+                   mut rate_limit_secs: u64, mut completed_count: u64) -> str
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     if name == "SearchServer" {
@@ -253,7 +340,9 @@ priv fn read_bound(mut db: sqlite.Db, sessions: Vec<SignIn>, name: str, args: st
             }
         }
     }
-    if sessions.len() == 1 { return network_read_tracked(mut db, sessions[0], name, args, mut auth_failed)? }
+    if sessions.len() == 1 {
+        return network_read_tracked(mut db, sessions[0], name, args, gates, mut auth_failed, mut rate_limited, mut quota_spent, mut resumes)?
+    }
     let check_all = if name == "CheckNow" {
         let .Some(parsed) = parse_check_now_args(args) else { fail post.invalid() }
         parsed.account is .None
@@ -263,16 +352,37 @@ priv fn read_bound(mut db: sqlite.Db, sessions: Vec<SignIn>, name: str, args: st
     if check_all {
         let count: u64 = 0
         let unavailable = false
+        let non_rate_failed = false
         for login in sessions {
             // One unreachable mailbox must not prevent checking the rest.
             let auth_before = auth_failed.len()
-            let answer = try { network_read_tracked(mut db, login, name, args, mut auth_failed)? } catch {
+            let rl_before = rate_limited.len()
+            let answer = try {
+                network_read_tracked(mut db, login, name, args, gates, mut auth_failed, mut rate_limited, mut quota_spent, mut resumes)?
+            } catch {
                 sqlite.SqliteError { kind, extended, offset, message } => {
                     other_failed = true
                     fail sqlite.SqliteError { kind, extended, offset, message: message.clone() }
                 }
+                post.Fault { kind, seconds, .. } => {
+                    if kind == .RateLimited && seconds > 0 {
+                        if seconds > rate_limit_secs { rate_limit_secs = seconds }
+                    } else {
+                        if auth_failed.len() == auth_before { other_failed = true }
+                        non_rate_failed = true
+                    }
+                    unavailable = true
+                    continue
+                }
                 _ => {
-                    if auth_failed.len() == auth_before { other_failed = true }
+                    if rate_limited.len() > rl_before {
+                        let pf = rate_limited[rate_limited.len() - 1].err
+                        let secs = (pf.retry_after_ms ?? (PULL_RATE_LIMIT_DEFAULT_SECS * 1000)) / 1000
+                        if secs > rate_limit_secs { rate_limit_secs = secs }
+                    } else {
+                        if auth_failed.len() == auth_before { other_failed = true }
+                        non_rate_failed = true
+                    }
                     unavailable = true
                     continue
                 }
@@ -282,18 +392,33 @@ priv fn read_bound(mut db: sqlite.Db, sessions: Vec<SignIn>, name: str, args: st
                 completed_count = count
             }
         }
-        if unavailable { fail post.offline() }
+        if unavailable {
+            if !non_rate_failed && rate_limit_secs > 0 {
+                fail post.Fault { kind: .RateLimited, seconds: rate_limit_secs }
+            }
+            fail post.offline()
+        }
         if name == "RetryUnreadable" { return "{\"ok\":{\"Count\":${count}}}" }
         return "{\"ok\":\"Configured\"}"
     }
     let account = checked_account(args, name, sessions[0])?
     for login in sessions {
-        if account == login.account { return network_read_tracked(mut db, login, name, args, mut auth_failed)? }
+        if account == login.account {
+            return network_read_tracked(mut db, login, name, args, gates, mut auth_failed, mut rate_limited, mut quota_spent, mut resumes)?
+        }
     }
     fail post.offline()
 }
 
 fn connected_request_detail(mut db: sqlite.Db, mut sessions: Vec<SignIn>, command: str) -> ConnectedReply
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } {
+    let gates: Vec<AccountGate> = []
+    let resumes: Vec<GmailPageResume> = []
+    connected_request_paced(mut db, mut sessions, command, gates, mut resumes)
+}
+
+fn connected_request_paced(mut db: sqlite.Db, mut sessions: Vec<SignIn>, command: str,
+                           gates: [AccountGate], mut resumes: Vec<GmailPageResume>) -> ConnectedReply
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } {
     if sessions.len() == 0 {
         match parse_check_now_command(command) {
@@ -315,10 +440,13 @@ fn connected_request_detail(mut db: sqlite.Db, mut sessions: Vec<SignIn>, comman
         // Replaying a service receipt does not visit this path a second time.
         let result = local_command(mut db, command)
         let status = word(json_value(result), "ok")
+        let removed_account = ""
         if status == "Removed" || status == "Configured" {
             let item = json_value(command)
             let account = if status == "Removed" { word(item, "Remove") }
                 else { word(field(item, "DisableGoogleWrites"), "account") }
+            gmail_resume_clear(mut resumes, account)
+            if status == "Removed" { removed_account = account.clone() }
             for i in 0..sessions.len() {
                 if sessions[i].account != account { continue }
                 if status == "Removed" {
@@ -330,12 +458,15 @@ fn connected_request_detail(mut db: sqlite.Db, mut sessions: Vec<SignIn>, comman
                 break
             }
         }
-        return ConnectedReply { answer: .Some(move result) }
+        return ConnectedReply { answer: .Some(move result), removed_account }
     }
     if !(f.key_eq("SearchServer") || f.key_eq("LookUpMessages") || f.key_eq("CleanDrafts") || f.key_eq("TestSmtp") || f.key_eq("CheckStep") || f.key_eq("CompareGoogleStar") || f.key_eq("Probe") || f.key_eq("Sync") || f.key_eq("SyncPages") || f.key_eq("CheckNew") || f.key_eq("CheckNow") ||
             f.key_eq("RefreshIdentities") || f.key_eq("ProviderFacts") || f.key_eq("RetryUnreadable")) { return ConnectedReply {} }
     let auth_failed: Vec<AuthFailure> = []
+    let rate_limited: Vec<RateLimitHold> = []
+    let quota_spent: Vec<QuotaSpend> = []
     let other_failed = false
+    let rate_limit_secs: u64 = 0
     let completed_count: u64 = 0
     let reply = try {
         let c = post.as_variant(json_value(command))?
@@ -344,19 +475,29 @@ fn connected_request_detail(mut db: sqlite.Db, mut sessions: Vec<SignIn>, comman
             fail post.offline()
         }
         if c.name == "CleanDrafts" { clean_drafts(mut db, sessions, post.as_text(c.value)?)? }
-        else { read_bound(mut db, sessions, c.name, c.value, mut auth_failed, mut other_failed, mut completed_count)? }
+        else { read_bound(mut db, sessions, c.name, c.value, gates, mut auth_failed, mut rate_limited, mut quota_spent, mut resumes, mut other_failed, mut rate_limit_secs, mut completed_count)? }
     } catch {
         post.Fault { kind, provider, reason, seconds } => post.err_text(post.Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds })
         sqlite.SqliteError { .. } => {
             other_failed = true
             "{\"err\":\"Storage\"}"
         }
-        provider.ProviderError.Authorization => post.err_text(post.refusal("Permission", "signInNeeded"))
-        provider.ProviderError.Tls => post.err_text(post.refusal("Unavailable", "secureConnectionFailed"))
-        provider.ProviderError.Limit => post.err_text(post.over_limit("providerLimit"))
-        _ => post.err_text(post.offline())
+        e => match e {
+            .Authorization => post.err_text(post.refusal("Permission", "signInNeeded"))
+            .Tls => post.err_text(post.refusal("Unavailable", "secureConnectionFailed"))
+            .Limit => post.err_text(post.over_limit("providerLimit"))
+            _ => {
+                let pf = classify_pull_failure(e)
+                if pf.kind == .RateLimited {
+                    let secs = (pf.retry_after_ms ?? (PULL_RATE_LIMIT_DEFAULT_SECS * 1000)) / 1000
+                    post.err_text(post.Fault { kind: .RateLimited, seconds: secs })
+                } else {
+                    post.err_text(post.offline())
+                }
+            }
+        }
     }
-    ConnectedReply { answer: .Some(reply), auth_failed, other_failed, completed_count }
+    ConnectedReply { answer: .Some(reply), auth_failed, rate_limited, quota_spent, other_failed, rate_limit_secs, completed_count }
 }
 
 /// Stay off the network for all normal local commands and for every

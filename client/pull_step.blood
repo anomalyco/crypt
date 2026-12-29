@@ -280,16 +280,65 @@ priv fn classify_provider_failure(f: provider.ProviderFailure) -> (post.TroubleK
     }
 }
 
+/// Default wait when a provider reports rate limiting without a `Retry-After` header
+/// (one full 60-second Gmail quota window, matching `deliver.blood`).
+pub const PULL_RATE_LIMIT_DEFAULT_SECS: u64 = 60
+/// Upper bound on a server-supplied `Retry-After` delay for pulls (6 hours, matching `deliver.blood`).
+pub const PULL_RETRY_AFTER_MAX_SECS: u64 = 21_600
+
+/// Typed pull failure composing allowlisted `TroubleKind`/`TroubleReason` with an optional
+/// clamped server-requested retry delay in milliseconds.
+@derive(Copy, Eq)
+pub struct PullError {
+    kind: post.TroubleKind
+    reason: post.TroubleReason
+    retry_after_ms: Option<u64> = .None
+}
+
+/// Extract and clamp a server-requested retry delay in seconds (`1..=PULL_RETRY_AFTER_MAX_SECS`).
+pub fn pull_retry_after_secs(e: provider.ProviderError) -> Option<u64> {
+    let raw: Option<u64> = match e {
+        .RetryAfter { seconds } => .Some(seconds)
+        .Throttled => .Some(PULL_RATE_LIMIT_DEFAULT_SECS)
+        .Provider { failure } => {
+            if failure.kind is .RateLimited {
+                .Some(failure.retry_after ?? PULL_RATE_LIMIT_DEFAULT_SECS)
+            } else {
+                failure.retry_after
+            }
+        }
+        .SendRejected { failure } => match failure {
+            .RateLimited { retry_after } => .Some(retry_after ?? PULL_RATE_LIMIT_DEFAULT_SECS)
+            _ => .None
+        }
+        _ => .None
+    }
+    let .Some(secs) = raw else { return .None }
+    .Some(if secs < 1 { 1 } else if secs > PULL_RETRY_AFTER_MAX_SECS { PULL_RETRY_AFTER_MAX_SECS } else { secs })
+}
+
+/// Classify a provider error into a `PullError`, preserving any clamped `Retry-After` delay.
+pub fn classify_pull_failure(e: provider.ProviderError) -> PullError {
+    let (kind, reason) = classify_pull_error(e)
+    let retry_after_ms: Option<u64> = match pull_retry_after_secs(e) {
+        .Some(secs) => .Some(secs * 1000)
+        .None => .None
+    }
+    PullError { kind, reason, retry_after_ms }
+}
+
 fn pull_record_ok(mut sched: AutoSync, account: str, kind: str, skip_meta: bool, has_more: bool, now_ms: u64) {
     let idx = pace_index(mut sched, account)
     sched.paces[idx].failures = 0
     sched.paces[idx].allow_reset = false
     sched.paces[idx].last_sync_ms = now_ms
     if !skip_meta { sched.paces[idx].last_meta_ms = now_ms }
+    let quota_wait = if kind == "gmail" { sched.paces[idx].gmail_quota.wait_ms(now_ms) } else { 0u64 }
     if has_more {
-        sched.paces[idx].next_sync_ms = now_ms + AUTOSYNC_RESUME_MS
+        sched.paces[idx].next_sync_ms = now_ms + std.num.max<u64>(AUTOSYNC_RESUME_MS, quota_wait)
     } else if !sched.paces[idx].nudged {
-        sched.paces[idx].next_sync_ms = now_ms + autosync_interval_for(sched, kind, sched.paces[idx].idle_active)
+        let interval = autosync_interval_for(sched, kind, sched.paces[idx].idle_active)
+        sched.paces[idx].next_sync_ms = now_ms + std.num.max<u64>(interval, quota_wait)
     }
 }
 
@@ -299,10 +348,34 @@ priv fn pull_record_paused(mut sched: AutoSync, account: str, now_ms: u64) {
     sched.paces[idx].next_sync_ms = now_ms + AUTOSYNC_RESUME_MS
 }
 
-fn pull_record_err(mut sched: AutoSync, account: str, now_ms: u64) {
+priv fn pull_record_paused_gmail(mut sched: AutoSync, account: str, now_ms: u64) {
+    let idx = pace_index(mut sched, account)
+    sched.paces[idx].failures = 0
+    let wait = std.num.max<u64>(AUTOSYNC_RESUME_MS, sched.paces[idx].gmail_quota.wait_ms(now_ms))
+    sched.paces[idx].next_sync_ms = now_ms + wait
+}
+
+fn pull_record_failure(mut sched: AutoSync, account: str, err: PullError, now_ms: u64) {
     let idx = pace_index(mut sched, account)
     sched.paces[idx].failures += 1
-    sched.paces[idx].next_sync_ms = now_ms + autosync_backoff_ms(sched.paces[idx].failures)
+    let delay = autosync_backoff_ms(sched.paces[idx].failures)
+    if err.retry_after_ms is .Some(wait_ms) && wait_ms > delay {
+        delay = wait_ms
+    }
+    if err.kind == .RateLimited {
+        let hold_ms = err.retry_after_ms ?? (PULL_RATE_LIMIT_DEFAULT_SECS * 1000)
+        let until = now_ms + hold_ms
+        if until > sched.paces[idx].rate_limit_until_ms {
+            sched.paces[idx].rate_limit_until_ms = until
+            sched.paces[idx].rate_limit_ms = hold_ms
+        }
+        sched.paces[idx].gmail_quota.exhaust(now_ms)
+    }
+    sched.paces[idx].next_sync_ms = std.num.max<u64>(now_ms + delay, sched.paces[idx].rate_limit_until_ms)
+}
+
+fn pull_record_err(mut sched: AutoSync, account: str, now_ms: u64) {
+    pull_record_failure(mut sched, account, PullError { kind: .Other, reason: .None }, now_ms)
 }
 
 /// Flush an open chunk at the smaller interactive threshold (`AUTOSYNC_PULL_CHUNK`).
@@ -370,18 +443,58 @@ priv fn active_open_imap(mut db: sqlite.Db, login: SignIn) -> (bool, ActivePull)
     })
 }
 
-priv fn active_open_gmail(mut db: sqlite.Db, login: SignIn) -> (bool, ActivePull)
+priv fn active_open_gmail(mut db: sqlite.Db, login: SignIn, mut quota_units: u64,
+                          mut resume: Option<GmailPageResume>, mut paused_early: bool) -> (bool, ActivePull)
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let quota_cap = login.quota_limit
+    if gmail_bearer_expired_now(login) || !gmail_can_charge(quota_cap, quota_units, gmail_quota_cost(.Profile)) {
+        paused_early = true
+        return (true, .None)
+    }
     let link = provider.gmail_open(provider.GMAIL_API, autosync_wire_limits())?
     errdefer provider.GmailLink.close(move link)
+    quota_units += gmail_quota_cost(.Profile)
     let profile = link.profile(login.secret)?
     if !profile.address.eq_ignore_ascii_case(login.address) { fail provider.ProviderError.Authorization }
     prepare_pull(mut db, login)?
-    if login.send && !login.skip_meta { google_senders(mut db, mut link, login)? }
+    let (stamp_cur, stamp_ep) = gmail_stream_stamp(mut db, login.account)?
+    match std.mem.replace(mut resume, .None) {
+        .Some(r) => {
+            if gmail_resume_matches(r, stamp_cur, stamp_ep) {
+                let more = r.has_more
+                let rev: Vec<str> = if login.head_only { [] } else { r.revisit }
+                let ri: u64 = if login.head_only { 0 } else { r.ridx }
+                return (more, .Gmail {
+                    account: login.account.clone(), login: login.clone(), link,
+                    batch: post.SyncBatch { account: login.account.clone(), reset: false },
+                    size: 0, changes: r.changes, idx: r.idx, revisit: rev, ridx: ri,
+                    end: r.end, result: Transfer {}, fetched: 0, has_more: more,
+                })
+            }
+        }
+        .None => ()
+    }
+    if login.send && !login.skip_meta {
+        let sa_cost = gmail_quota_cost(.SendAs)
+        if gmail_bearer_expired_now(login) || !gmail_can_charge(quota_cap, quota_units, sa_cost) {
+            provider.GmailLink.close(move link)
+            paused_early = true
+            return (true, .None)
+        }
+        quota_units += sa_cost
+        google_senders(mut db, mut link, login)?
+    }
     let result = Transfer {}
     if !login.skip_meta {
+        let lb_cost = gmail_quota_cost(.Labels)
+        if gmail_bearer_expired_now(login) || !gmail_can_charge(quota_cap, quota_units, lb_cost) {
+            provider.GmailLink.close(move link)
+            paused_early = true
+            return (true, .None)
+        }
         let places: Vec<post.Place> = []
+        quota_units += lb_cost
         for label in link.labels(login.secret)? {
             let .Some(role) = gmail_role(label) else { continue }
             places.push(post.Place { key: label.id.clone(), remote: label.id.clone(), name: label.name.clone(), role })
@@ -400,11 +513,26 @@ priv fn active_open_gmail(mut db: sqlite.Db, login: SignIn) -> (bool, ActivePull
         provider.GmailLink.close(move link)
         return (false, .None)
     }
-    let page = try { link.pull(login.secret, cursor, 100)? } catch {
+    let page_size: u32 = AUTOSYNC_PULL_ITEMS.to_u32()
+    let pull_cost = gmail_quota_cost(gmail_pull_quota_op(cursor))
+    if gmail_bearer_expired_now(login) || !gmail_can_charge(quota_cap, quota_units, pull_cost) {
+        provider.GmailLink.close(move link)
+        paused_early = true
+        return (true, .None)
+    }
+    quota_units += pull_cost
+    let page = try { link.pull(login.secret, cursor, page_size)? } catch {
         provider.ProviderError.InvalidCheckpoint => {
             if login.head_only || cursor == "" { fail provider.ProviderError.InvalidCheckpoint }
+            let reset_cost = gmail_quota_cost(.Profile)
+            if gmail_bearer_expired_now(login) || !gmail_can_charge(quota_cap, quota_units, reset_cost) {
+                provider.GmailLink.close(move link)
+                paused_early = true
+                return (true, .None)
+            }
             cursor = ""
-            link.pull(login.secret, "", 100)?
+            quota_units += reset_cost
+            link.pull(login.secret, "", page_size)?
         }
         _ => ?
     }
@@ -451,29 +579,52 @@ pub fn active_pull_begin(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: 
     let kind = login.kind.clone()
     let skip_meta = login.skip_meta
     let rev = post.revision(mut db)?
-    let opened: Result<(bool, ActivePull), (post.TroubleKind, post.TroubleReason)> = try {
-        let pair = if kind == "gmail" { active_open_gmail(mut db, login)? } else { active_open_imap(mut db, login)? }
+    let open_units: u64 = 0
+    let paused_early = false
+    let resume: Option<GmailPageResume> = if kind == "gmail" { gmail_resume_take(mut sched.gmail_pages, account) } else { .None }
+    let opened: Result<(bool, ActivePull), PullError> = try {
+        let pair = if kind == "gmail" {
+            active_open_gmail(mut db, login, mut open_units, mut resume, mut paused_early)?
+        } else {
+            active_open_imap(mut db, login)?
+        }
         .Ok(move pair)
     } catch {
-        sqlite.SqliteError { kind: k, extended, offset, message } =>
+        sqlite.SqliteError { kind: k, extended, offset, message } => {
+            if kind == "gmail" && open_units > 0 {
+                let pidx = pace_index(mut sched, account)
+                sched.paces[pidx].gmail_quota.charge_units(open_units, std.num.max<u64>(now_ms, wall_ms()))
+            }
+            if resume is .Some(r) { gmail_resume_put(mut sched.gmail_pages, move r) }
             fail sqlite.SqliteError { kind: k, extended, offset, message: message.clone() }
-        post.Fault { .. } => .Err((post.TroubleKind.Other, post.TroubleReason.None))
-        e => .Err(classify_pull_error(e))
+        }
+        post.Fault { .. } => .Err(PullError { kind: .Other, reason: .None })
+        e => .Err(classify_pull_failure(e))
+    }
+    if resume is .Some(r) { gmail_resume_put(mut sched.gmail_pages, move r) }
+    let end_ms = std.num.max<u64>(now_ms, wall_ms())
+    if kind == "gmail" && open_units > 0 {
+        let pidx = pace_index(mut sched, account)
+        sched.paces[pidx].gmail_quota.charge_units(open_units, end_ms)
     }
     match move opened {
         .Ok((has_more, next_active)) => {
             let done_now = next_active is .None
             active_pull_replace(mut active, move next_active)
             if done_now {
-                pull_record_ok(mut sched, account, kind, skip_meta, has_more, wall_ms())
+                if paused_early {
+                    pull_record_paused_gmail(mut sched, account, end_ms)
+                } else {
+                    pull_record_ok(mut sched, account, kind, skip_meta, has_more, end_ms)
+                }
             }
             PullBegin { attempted: true, changed: post.revision(mut db)? != rev }
         }
-        .Err((err_kind, err_reason)) => {
+        .Err(pull_err) => {
             let gone = rx.is_closed()
             if !gone {
-                let _ = try { pull_outcome(mut db, account.clone(), err_kind, err_reason, wall_ms())?; () } catch { _ => () }
-                pull_record_err(mut sched, account, wall_ms())
+                let _ = try { pull_outcome(mut db, account.clone(), pull_err.kind, pull_err.reason, end_ms)?; () } catch { _ => () }
+                pull_record_failure(mut sched, account, pull_err, end_ms)
             }
             PullBegin { attempted: true, changed: !gone, failed: true }
         }
@@ -675,41 +826,63 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
             let committed = false
             let meta: u64 = 0
             let paused = false
-            let err_reason: Option<(post.TroubleKind, post.TroubleReason)> = .None
+            let err_reason: Option<PullError> = .None
+            let pidx = pace_index(mut sched, account)
+            let _ = sched.paces[pidx].gmail_quota.rebase(std.num.max<u64>(now_ms, wall_ms()))
             while err_reason is .None && idx < changes.len() {
-                if fetched >= AUTOSYNC_PULL_ITEMS { paused = true; break }
                 let ch = changes[idx].clone()
-                idx += 1
-                if revisit.len() > 0 {
-                    match ch {
-                        .Removed { key } | .Touched { key } | .Present { key, .. } | .Placements { key, .. } => skip_visited(mut revisit, key)
-                        _ => ()
-                    }
-                }
+                let is_present = ch is .Present { .. }
                 match ch {
                     .Removed { key } => {
+                        idx += 1
+                        if revisit.len() > 0 { skip_visited(mut revisit, key) }
                         batch.items.push(post.SyncItem.Removed(key.clone()))
                         meta += 1
                         if meta >= 32 { break }
                     }
                     .Present { key, .. } | .Touched { key } => {
-                        let known = try { post.copy_cid(mut db, account, key)? is .Some(_) } catch {
+                        let (known, skip_peek) = try {
+                            let k = post.copy_cid(mut db, account, key)? is .Some(_)
+                            let s = k && is_present && !batch.reset &&
+                                gmail_copy_current_epoch(mut db, account, key)?
+                            (k, s)
+                        } catch {
                             sqlite.SqliteError { kind: k, extended, offset, message } => {
                                 provider.GmailLink.close(move link)
                                 fail sqlite.SqliteError { kind: k, extended, offset, message: message.clone() }
                             }
                         }
-                        let got: Result<post.SyncItem, (post.TroubleKind, post.TroubleReason)> = try {
+                        if skip_peek {
+                            idx += 1
+                            if revisit.len() > 0 { skip_visited(mut revisit, key) }
+                            meta += 1
+                            if meta >= 32 { break }
+                            continue
+                        }
+                        if !known && fetched >= AUTOSYNC_PULL_ITEMS { paused = true; break }
+                        let op = if known { GmailQuotaOp.Minimal } else { GmailQuotaOp.Raw }
+                        let cost = gmail_quota_cost(op)
+                        let live_ms = std.num.max<u64>(now_ms, wall_ms())
+                        if login.oauth && login_bearer_expired(login, live_ms, std.sys.Clock.now()) {
+                            paused = true
+                            break
+                        }
+                        if !sched.paces[pidx].gmail_quota.can_spend(cost, live_ms) {
+                            paused = true
+                            break
+                        }
+                        sched.paces[pidx].gmail_quota.charge(op, live_ms)
+                        let got: Result<post.SyncItem, PullError> = try {
                             let item = google_item(mut link, login.secret, key, known, mut size)?
                             .Ok(move item)
                         } catch {
-                            e => .Err(classify_pull_error(e))
+                            e => .Err(classify_pull_failure(e))
                         }
                         match move got {
                             .Ok(item) => {
-                                // A paused page is listed again from its start: only newly stored
-                                // mail counts, or it would stop at the same message every time.
-                                if item is .Mail(_) { fetched += 1 }
+                                idx += 1
+                                if !known { fetched += 1 }
+                                if revisit.len() > 0 { skip_visited(mut revisit, key) }
                                 batch.items.push(move item)
                             }
                             .Err(r) => { err_reason = .Some(r); break }
@@ -724,57 +897,101 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                             }
                         }
                         if known {
+                            idx += 1
+                            if revisit.len() > 0 { skip_visited(mut revisit, key) }
                             batch.items.push(post.SyncItem.Placed { key: key.clone(), places: places.clone(), unread, starred })
                             meta += 1
                             if meta >= 32 { break }
                         } else {
-                            let got: Result<post.SyncItem, (post.TroubleKind, post.TroubleReason)> = try {
+                            if fetched >= AUTOSYNC_PULL_ITEMS { paused = true; break }
+                            let cost = gmail_quota_cost(.Raw)
+                            let live_ms = std.num.max<u64>(now_ms, wall_ms())
+                            if login.oauth && login_bearer_expired(login, live_ms, std.sys.Clock.now()) {
+                                paused = true
+                                break
+                            }
+                            if !sched.paces[pidx].gmail_quota.can_spend(cost, live_ms) {
+                                paused = true
+                                break
+                            }
+                            sched.paces[pidx].gmail_quota.charge(.Raw, live_ms)
+                            let got: Result<post.SyncItem, PullError> = try {
                                 let item = google_item(mut link, login.secret, key, false, mut size)?
                                 .Ok(move item)
                             } catch {
-                                e => .Err(classify_pull_error(e))
+                                e => .Err(classify_pull_failure(e))
                             }
                             match move got {
-                                .Ok(item) => { if item is .Mail(_) { fetched += 1 }; batch.items.push(move item) }
+                                .Ok(item) => {
+                                    idx += 1
+                                    fetched += 1
+                                    if revisit.len() > 0 { skip_visited(mut revisit, key) }
+                                    batch.items.push(move item)
+                                }
                                 .Err(r) => { err_reason = .Some(r); break }
                             }
                             break
                         }
                     }
-                    _ => { err_reason = .Some((post.TroubleKind.Other, post.TroubleReason.InvalidResponse)); break }
+                    _ => {
+                        idx += 1
+                        err_reason = .Some(PullError { kind: .Other, reason: .InvalidResponse })
+                        break
+                    }
                 }
             }
             if err_reason is .None && !paused && idx >= changes.len() && ridx < revisit.len() {
-                if fetched >= AUTOSYNC_PULL_ITEMS {
+                let cost = gmail_quota_cost(.Raw)
+                let live_ms = std.num.max<u64>(now_ms, wall_ms())
+                let expired = login.oauth && login_bearer_expired(login, live_ms, std.sys.Clock.now())
+                if fetched >= AUTOSYNC_PULL_ITEMS || expired || !sched.paces[pidx].gmail_quota.can_spend(cost, live_ms) {
                     paused = true
                 } else {
                     let key = revisit[ridx].clone()
-                    ridx += 1
-                    let got: Result<post.SyncItem, (post.TroubleKind, post.TroubleReason)> = try {
+                    sched.paces[pidx].gmail_quota.charge(.Raw, live_ms)
+                    let got: Result<post.SyncItem, PullError> = try {
                         let item = google_item(mut link, login.secret, key, false, mut size)?
                         .Ok(move item)
                     } catch {
-                        e => .Err(classify_pull_error(e))
+                        e => .Err(classify_pull_failure(e))
                     }
                     match move got {
-                        .Ok(item) => { if item is .Mail(_) { fetched += 1 }; batch.items.push(move item) }
+                        .Ok(item) => {
+                            ridx += 1
+                            fetched += 1
+                            batch.items.push(move item)
+                        }
                         .Err(r) => { err_reason = .Some(r) }
                     }
                 }
             }
-            if err_reason is .Some((err_k, err_r)) {
-                if batch.items.len() > 0 {
-                    let _ = try { let _ = pull_items(mut db, batch, mut result)?; () } catch { _ => () }
+            let end_ms = std.num.max<u64>(now_ms, wall_ms())
+            if err_reason is .Some(pull_err) {
+                let flushed_ok = if batch.items.len() > 0 {
+                    try { let _ = pull_items(mut db, batch, mut result)?; true } catch { _ => false }
+                } else { true }
+                let can_save = flushed_ok && !batch.reset && gmail_error_resumable(pull_err)
+                if can_save {
+                    let (sc, se) = gmail_stream_stamp(mut db, account) catch { _ => ("", -1i64) }
+                    if se >= 0 {
+                        gmail_resume_put(mut sched.gmail_pages, GmailPageResume {
+                            account: account.clone(), stream_cursor: sc, stream_epoch: se,
+                            changes, idx, revisit, ridx, end, has_more,
+                        })
+                    }
+                } else {
+                    gmail_resume_clear(mut sched.gmail_pages, account)
                 }
                 provider.GmailLink.close(move link)
                 if !rx.is_closed() {
-                    let _ = try { pull_outcome(mut db, account.clone(), err_k, err_r, now_ms)?; () } catch { _ => () }
-                    pull_record_err(mut sched, account, now_ms)
+                    let _ = try { pull_outcome(mut db, account.clone(), pull_err.kind, pull_err.reason, end_ms)?; () } catch { _ => () }
+                    pull_record_failure(mut sched, account, pull_err, end_ms)
                 }
                 return PullStep { committed, done: true }
             }
             let finished = !paused && idx >= changes.len() && ridx >= revisit.len()
             if finished || paused {
+                let can_save = paused && !batch.reset
                 let save_ok = try {
                     if finished {
                         batch.end = move end
@@ -782,15 +999,23 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                         if post.account_exists(mut db, account)? {
                             post.transfer_options(mut db, account.clone(), login.send, login.write)?
                         }
-                        post.record_sync_outcome(mut db, account.clone(), .Ok, now_ms)?
+                        post.record_sync_outcome(mut db, account.clone(), .Ok, end_ms)?
+                        gmail_resume_clear(mut sched.gmail_pages, account)
                         committed = true
                     } else {
                         if batch.items.len() > 0 {
                             pull_items(mut db, batch, mut result)?
                             committed = true
                         }
+                        if can_save {
+                            let (sc, se) = gmail_stream_stamp(mut db, account)?
+                            gmail_resume_put(mut sched.gmail_pages, GmailPageResume {
+                                account: account.clone(), stream_cursor: sc, stream_epoch: se,
+                                changes, idx, revisit, ridx, end, has_more,
+                            })
+                        }
                         // A first sync takes many turns: the account is well long before the last.
-                        post.record_sync_outcome(mut db, account.clone(), .Ok, now_ms)?
+                        post.record_sync_outcome(mut db, account.clone(), .Ok, end_ms)?
                     }
                     true
                 } catch {
@@ -802,12 +1027,13 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                 }
                 provider.GmailLink.close(move link)
                 if !save_ok {
-                    let _ = try { post.record_sync_outcome(mut db, account.clone(), .Trouble { kind: .Other, reason: .None }, now_ms)?; () } catch { _ => () }
-                    pull_record_err(mut sched, account, now_ms)
+                    gmail_resume_clear(mut sched.gmail_pages, account)
+                    let _ = try { post.record_sync_outcome(mut db, account.clone(), .Trouble { kind: .Other, reason: .None }, end_ms)?; () } catch { _ => () }
+                    pull_record_err(mut sched, account, end_ms)
                 } else if finished {
-                    pull_record_ok(mut sched, account, login.kind, login.skip_meta, has_more, now_ms)
+                    pull_record_ok(mut sched, account, login.kind, login.skip_meta, has_more, end_ms)
                 } else {
-                    pull_record_paused(mut sched, account, now_ms)
+                    pull_record_paused_gmail(mut sched, account, end_ms)
                 }
                 return PullStep { committed, done: true }
             }
@@ -822,8 +1048,9 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                 _ => false
             }
             if !chunk_ok {
+                gmail_resume_clear(mut sched.gmail_pages, account)
                 provider.GmailLink.close(move link)
-                pull_record_err(mut sched, account, now_ms)
+                pull_record_err(mut sched, account, end_ms)
                 return PullStep { committed, done: true }
             }
             active_pull_replace(mut active, ActivePull.Gmail { account, login, link, batch, size, changes, idx, revisit, ridx, end, result, fetched, has_more })

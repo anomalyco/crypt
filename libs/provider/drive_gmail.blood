@@ -149,6 +149,22 @@ fn gmaild_exchange(mut l: GmailLink, token: str, call: GmailCall, cap: u64, by: 
             },
         }
         if reader.can_keep_alive() { l.conn = .Some(conn) } else { MailWire.close(conn) }
+        // Anchor HTTP-date Retry-After replies that omit a valid Date header to the
+        // receive clock so pure Gmail response parsers stay Clock-free.
+        if (reply.status == 429 || reply.status == 403) &&
+            header_value(reply.headers, "Retry-After") is .Some(ra) &&
+            gmailc_delay_seconds(ra) is .None {
+            let has_valid_date: bool = match header_value(reply.headers, "Date") {
+                .Some(d) => gmailc_http_date_secs(d, GMAIL_RFC850_DEFAULT_SECS) is .Some(_),
+                .None => false,
+            }
+            if !has_valid_date {
+                let line: [u8; 37] = http.date_header(std.sys.Clock.wall())
+                let stamped: str = std.text.from_utf8_lossy(line)
+                stamped.push(reply.headers)
+                reply.headers = stamped
+            }
+        }
         break reply
     }
 }

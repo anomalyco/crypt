@@ -33,6 +33,8 @@ pub struct SignIn {
     retry: bool = false
     page_limit: u64 = 0
     item_limit: u64 = 0
+    /// Optional per-call Gmail quota-unit ceiling (0 = no burst-stop cap, e.g. direct/CLI pull).
+    quota_limit: u64 = 0
     background: bool = false
     send: bool
     write: bool

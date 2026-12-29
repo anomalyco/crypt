@@ -49,7 +49,7 @@ fn service_result(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSyn
                        mut replayed: bool, turn_refreshes: [TurnRefresh]) -> depot.Reply
     needs { NativeKeychain, provider.MailWire, std.sys.Clock, sqlite.SqliteSys } fails { sqlite.SqliteError } {
     replayed = false
-    if ask.resume != 0 { return check_resume(mut db, logins, mut run, mut probe, ask)? }
+    if ask.resume != 0 { return check_resume(mut db, logins, mut sched, mut run, mut probe, ask)? }
     if ask.command == "" { return depot.Reply { result: "" } }
     if ask.key == "" { return service_command(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, ask, "", turn_refreshes)? }
     let now = wall_ms()

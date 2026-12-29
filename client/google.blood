@@ -33,6 +33,36 @@ fn google_client(raw: [u8]) -> Option<provider.ConsentClient> {
 
 fn google_error(reason: str) -> str { "{\"err\":${std.json.encode(reason)}}" }
 
+struct GoogleConnectReply {
+    answer: str
+    rate_limit: Option<RateLimitHold> = .None
+}
+
+/// Map a `verify_sign_in` provider error to the setup reply. On rate limiting, preserve
+/// the clamped `Retry-After` delay, and for an existing reconnecting account also record
+/// `RateLimited` trouble and return a scheduler hold.
+fn google_verify_error(mut db: sqlite.Db, account: str, e: provider.ProviderError, now_ms: u64) -> GoogleConnectReply
+    needs { sqlite.SqliteSys } {
+    match e {
+        .Authorization => GoogleConnectReply { answer: google_error("Identity") }
+        .Tls => GoogleConnectReply { answer: google_error("Tls") }
+        _ => {
+            let pf = classify_pull_failure(e)
+            if pf.kind == .RateLimited {
+                let secs = (pf.retry_after_ms ?? (PULL_RATE_LIMIT_DEFAULT_SECS * 1000)) / 1000
+                let exists = post.account_exists(mut db, account) catch { _ => false }
+                let hold: Option<RateLimitHold> = if exists {
+                    let _ = try { pull_outcome(mut db, account.clone(), pf.kind, pf.reason, now_ms)?; () } catch { _ => () }
+                    .Some(RateLimitHold { account: account.clone(), err: pf })
+                } else { .None }
+                GoogleConnectReply { answer: post.err_text(post.Fault { kind: .RateLimited, seconds: secs }), rate_limit: hold }
+            } else {
+                GoogleConnectReply { answer: google_error("Offline") }
+            }
+        }
+    }
+}
+
 /// Only the corresponding live form can proceed after a browser callback.
 /// Closing the form before that handoff prevents the code exchange.
 priv fn google_browser(listener: std.os.Fd, mut attempt: provider.ConsentAttempt, ticket: u64,
@@ -67,7 +97,7 @@ priv fn google_browser(listener: std.os.Fd, mut attempt: provider.ConsentAttempt
 
 fn google_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, move entry: GoogleSignIn, profile_dir: str, demo: bool,
                   rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64,
-                  svc_replies: std.sync.Sink<depot.Reply>) -> str
+                  svc_replies: std.sync.Sink<depot.Reply>, mut rate_limit: Option<RateLimitHold>) -> str
     needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, MailWake } {
     defer entry.client.wipe()
     let address = entry.address.clone()
@@ -123,10 +153,13 @@ fn google_connect(mut db: sqlite.Db, mut logins: Vec<SignIn>, move entry: Google
     try {
         verify_sign_in(mut db, login)?
     } catch {
-        provider.ProviderError.Authorization => return google_error("Identity")
-        provider.ProviderError.Tls => return google_error("Tls")
         sqlite.SqliteError { .. } => return google_error("Storage")
-        _ => return google_error("Offline")
+        post.Fault { .. } => return google_error("Offline")
+        e => {
+            let rep = google_verify_error(mut db, account, e, wall_ms())
+            rate_limit = rep.rate_limit
+            return rep.answer
+        }
     }
     let saved = true
     if profile_dir != "" {

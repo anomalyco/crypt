@@ -547,6 +547,17 @@ pub fn setup_finish(mut s: Shell, ticket: u64, result: str) {
         setup_unsubmit(mut s, said)
         return
     }
+    let err_obj = field(reply, "err")
+    if !(field(err_obj, "RateLimited") is .Null) {
+        let secs = post.want_uint(err_obj, "RateLimited") ?? 0
+        let msg = if secs > 0 {
+            "Google asked Crypt to slow down. Try again in ${secs} seconds."
+        } else {
+            "Google asked Crypt to slow down. Try again in a moment."
+        }
+        setup_unsubmit(mut s, msg)
+        return
+    }
     let why = match word(reply, "err") {
         "Denied" => "Google didn’t grant the requested access."
         "Expired" => "This request expired. Start a new sign-in."

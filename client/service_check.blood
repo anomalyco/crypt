@@ -59,10 +59,23 @@ fn check_start(mut db: sqlite.Db, sessions: Vec<SignIn>, mut run: ServiceCheck, 
     check_pause(run, "held", run.pick.due_ms.to_u64() - now + 1)
 }
 
+priv fn check_stream_finish(mut sched: AutoSync, account: str, is_gmail: bool, used: u64,
+                            move resume: Option<GmailPageResume>, hold: Option<PullError>, end_ms: u64) {
+    if resume is .Some(r) { gmail_resume_put(mut sched.gmail_pages, move r) }
+    let spent: Vec<QuotaSpend> = if is_gmail && used > 0 {
+        [QuotaSpend { account: account.clone(), units: used }]
+    } else { [] }
+    let holds: Vec<RateLimitHold> = match hold {
+        .Some(err) => [RateLimitHold { account: account.clone(), err }]
+        .None => []
+    }
+    autosync_apply_connected_pace(mut sched, holds, spent, end_ms)
+}
+
 /// One page for the specific stream. An IMAP Sent copy needs its own
 /// uniquely mapped folder. Never infer it from a local placeholder or from
 /// a folder whose provider mapping has changed.
-fn check_stream(mut db: sqlite.Db, session: SignIn, sent: bool) -> str
+fn check_stream(mut db: sqlite.Db, session: SignIn, mut sched: AutoSync, sent: bool) -> str
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let login = session.clone()
@@ -76,8 +89,43 @@ fn check_stream(mut db: sqlite.Db, session: SignIn, sent: bool) -> str
         let result = read_folder(mut db, [move login], account, name)
         return if result.starts_with("{\"ok\":") { "" } else { result.clone() }
     }
-    if login.kind == "imap" { login.folder = "INBOX" }
-    let _ = transfer_mail(mut db, login, true)?
+    let now_ms = wall_ms()
+    autosync_rebase_clock(mut sched, now_ms)
+    if autosync_hold_secs(sched, login, now_ms) is .Some(secs) {
+        fail post.Fault { kind: .RateLimited, seconds: secs }
+    }
+    let is_gmail = login.kind == "gmail"
+    if !is_gmail {
+        login.folder = "INBOX"
+    } else {
+        login.item_limit = AUTOSYNC_PULL_ITEMS
+        login.quota_limit = match pace_find(sched, login.account) {
+            .Some(p) => p.gmail_quota.remaining_units(now_ms)
+            .None => GMAIL_QUOTA_BURST_UNITS
+        }
+    }
+    let account = login.account.clone()
+    let used: u64 = 0
+    let resume: Option<GmailPageResume> = if is_gmail { gmail_resume_take(mut sched.gmail_pages, account) } else { .None }
+    try {
+        let _ = transfer_mail_paced(mut db, login, true, mut used, mut resume)?
+    } catch {
+        sqlite.SqliteError { kind, extended, offset, message } => {
+            check_stream_finish(mut sched, account, is_gmail, used, move resume, .None, std.num.max<u64>(now_ms, wall_ms()))
+            fail sqlite.SqliteError { kind, extended, offset, message: message.clone() }
+        }
+        post.Fault { kind, provider: prov, reason, seconds } => {
+            check_stream_finish(mut sched, account, is_gmail, used, move resume, .None, std.num.max<u64>(now_ms, wall_ms()))
+            fail post.Fault { kind, provider: prov.clone(), reason: reason.clone(), seconds }
+        }
+        e => {
+            let pf = classify_pull_failure(e)
+            let hold: Option<PullError> = if pf.kind == .RateLimited { .Some(pf) } else { .None }
+            check_stream_finish(mut sched, account, is_gmail, used, move resume, hold, std.num.max<u64>(now_ms, wall_ms()))
+            fail e
+        }
+    }
+    check_stream_finish(mut sched, account, is_gmail, used, move resume, .None, std.num.max<u64>(now_ms, wall_ms()))
     ""
 }
 
@@ -85,7 +133,7 @@ fn check_not_proven() -> depot.Reply {
     depot.Reply { result: post.err_text(post.refusal("Unavailable", "deliveryNotConfirmed")) }
 }
 
-fn check_step_run(mut db: sqlite.Db, sessions: Vec<SignIn>, mut run: ServiceCheck) -> depot.Reply
+fn check_step_run(mut db: sqlite.Db, sessions: Vec<SignIn>, mut sched: AutoSync, mut run: ServiceCheck) -> depot.Reply
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let op = run.pick.id
@@ -116,10 +164,10 @@ fn check_step_run(mut db: sqlite.Db, sessions: Vec<SignIn>, mut run: ServiceChec
         return check_pause(run, "syncing", 1)
     }
     if run.phase == TestPhase.Syncing {
-        let error = check_stream(mut db, sessions[from], true)?
+        let error = check_stream(mut db, sessions[from], mut sched, true)?
         if error != "" { return depot.Reply { result: move error } }
         if from != to || sessions[to].kind == "imap" {
-            let _ = check_stream(mut db, sessions[to], false)?
+            let _ = check_stream(mut db, sessions[to], mut sched, false)?
         }
         run.phase = .Checking
         return check_pause(run, "checking", 1)
@@ -138,7 +186,7 @@ fn check_step_run(mut db: sqlite.Db, sessions: Vec<SignIn>, mut run: ServiceChec
     check_pause(run, "checking", delay)
 }
 
-fn check_resume(mut db: sqlite.Db, sessions: Vec<SignIn>, mut run: ServiceCheck, mut probe: provider.GmailLink, ask: depot.Ask) -> depot.Reply
+fn check_resume(mut db: sqlite.Db, sessions: Vec<SignIn>, mut sched: AutoSync, mut run: ServiceCheck, mut probe: provider.GmailLink, ask: depot.Ask) -> depot.Reply
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } fails { sqlite.SqliteError } {
     let quota = run.quota.account != ""
     if (quota && ask.resume != QUOTA_TIMER) || (!quota && (ask.resume != run.pick.id || ask.resume <= 0)) {
@@ -147,14 +195,26 @@ fn check_resume(mut db: sqlite.Db, sessions: Vec<SignIn>, mut run: ServiceCheck,
     let reply = if ask.abandon { depot.Reply { result: post.err_text(post.stale()) } } else {
         try {
             if quota { quota_step(mut db, sessions, mut run.quota, mut probe)? }
-            else { check_step_run(mut db, sessions, mut run)? }
+            else { check_step_run(mut db, sessions, mut sched, mut run)? }
         } catch {
             post.Fault { kind, provider, reason, seconds } => depot.Reply {
                 result: post.err_text(post.Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }) }
-            provider.ProviderError.Authorization => depot.Reply { result: post.err_text(post.refusal("Permission", "signInNeeded")) }
-            provider.ProviderError.Tls => depot.Reply { result: post.err_text(post.refusal("Unavailable", "secureConnectionFailed")) }
             sqlite.SqliteError { .. } => depot.Reply { result: "{\"err\":\"Storage\"}" }
-            _ => depot.Reply { result: post.err_text(post.offline()) }
+            e => depot.Reply {
+                result: match e {
+                    .Authorization => post.err_text(post.refusal("Permission", "signInNeeded"))
+                    .Tls => post.err_text(post.refusal("Unavailable", "secureConnectionFailed"))
+                    _ => {
+                        let pf = classify_pull_failure(e)
+                        if pf.kind == .RateLimited {
+                            let secs = (pf.retry_after_ms ?? (PULL_RATE_LIMIT_DEFAULT_SECS * 1000)) / 1000
+                            post.err_text(post.Fault { kind: .RateLimited, seconds: secs })
+                        } else {
+                            post.err_text(post.offline())
+                        }
+                    }
+                }
+            }
         }
     }
     if reply.result != "" {

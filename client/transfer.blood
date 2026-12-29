@@ -19,6 +19,8 @@ pub struct Transfer {
     drafts: u64 = 0
     applied: u64 = 0
     unresolved: u64 = 0
+    /// Gmail API quota units spent during this transfer (0 for IMAP).
+    quota_units: u64 = 0
     /// Provider-level failure observed during an outbound SMTP/guard submission (excludes local
     /// pre-flight checks such as sender policy, encoding, or an empty recipient list).
     send_error: Option<provider.ProviderError> = .None
@@ -130,14 +132,59 @@ fn google_senders(mut db: sqlite.Db, mut link: provider.GmailLink, login: SignIn
     post.refresh_senders(mut db, login.account, verified, pending, rows.len() != 0)?
 }
 
-priv fn transfer_account(path: str, login: SignIn, pull: bool) -> Transfer
+fn transfer_account(path: str, login: SignIn, pull: bool) -> Transfer
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let db = sqlite.Db.open(path, .ReadWrite { create: pull })?
     defer { sqlite.Db.close(move db) ?? () }
     post.init(mut db)?
     recover_work(mut db)?
-    transfer_mail(mut db, login, pull)?
+    if !(pull && login.kind == "gmail" && login.page_limit == 0 && login.item_limit == 0 && login.quota_limit == 0) {
+        return transfer_mail(mut db, login, pull)?
+    }
+    // Pace standalone CLI Gmail imports with QuotaBudget so large mailboxes stay under
+    // the per-user quota without silently truncating after one slice.
+    let budget = QuotaBudget {}
+    let resume: Option<GmailPageResume> = .None
+    // Carry the single InvalidCheckpoint restart state across the whole import so a
+    // pending reset survives a slice boundary and a second rejection cannot loop.
+    let restart = GmailRestart.Unused
+    let total = Transfer {}
+    let first = true
+    loop {
+        if gmail_bearer_expired_now(login) {
+            total.complete = false
+            break
+        }
+        let now = wall_ms()
+        let _ = budget.rebase(now)
+        let wait_ms = budget.wait_ms(now)
+        if wait_ms > 0 {
+            std.sys.Clock.sleep(std.time.Duration { ns: (wait_ms * 1_000_000).to_i64() })
+            if gmail_bearer_expired_now(login) {
+                total.complete = false
+                break
+            }
+        }
+        let slice = login.clone()
+        slice.quota_limit = GMAIL_QUOTA_BURST_UNITS
+        if !first { slice.skip_meta = true }
+        first = false
+        let used: u64 = 0
+        let part = transfer_mail_slice(mut db, slice, true, mut used, mut resume, mut restart)?
+        budget.charge_units(used, wall_ms())
+        total.pages += part.pages
+        total.labels = std.num.max<u64>(total.labels, part.labels)
+        total.max_commit_us = std.num.max<u64>(total.max_commit_us, part.max_commit_us)
+        total.stored += part.stored
+        total.updated += part.updated
+        total.removed += part.removed
+        total.skipped += part.skipped
+        total.quota_units += used
+        total.complete = part.complete
+        if part.complete { break }
+    }
+    total
 }
 
 fn prepare_pull(mut db: sqlite.Db, login: SignIn)
@@ -159,14 +206,37 @@ priv fn prepare_pull_mode(mut db: sqlite.Db, login: SignIn, rebind: LoopbackRebi
 fn transfer_mail(mut db: sqlite.Db, login: SignIn, pull: bool) -> Transfer
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let used: u64 = 0
+    let resume: Option<GmailPageResume> = .None
+    transfer_mail_paced(mut db, login, pull, mut used, mut resume)?
+}
+
+/// Like `transfer_mail`, accumulating Gmail quota units into `quota_used` before each wire
+/// call (so callers still charge work performed before a failure) and carrying any paused
+/// `GmailPageResume` continuation across turns.
+fn transfer_mail_paced(mut db: sqlite.Db, login: SignIn, pull: bool,
+                       mut quota_used: u64, mut resume: Option<GmailPageResume>) -> Transfer
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let restart = GmailRestart.Unused
+    transfer_mail_slice(mut db, login, pull, mut quota_used, mut resume, mut restart)?
+}
+
+/// Like `transfer_mail_paced`, also carrying the one-time `InvalidCheckpoint` restart state
+/// (including a pending reset across an exact quota-slice boundary) for a single import.
+fn transfer_mail_slice(mut db: sqlite.Db, login: SignIn, pull: bool,
+                       mut quota_used: u64, mut resume: Option<GmailPageResume>,
+                       mut restart: GmailRestart) -> Transfer
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     // A pull can span multiple page transactions. Report its outcome once,
     // using a stable local reason rather than a server response.
-    if !pull { return exchange_mail(mut db, login, false, .None)? }
+    if !pull { return exchange_mail_paced(mut db, login, false, .None, mut quota_used, mut resume, mut restart)? }
     let err_kind = post.TroubleKind.Other
     let err_reason = post.TroubleReason.None
     errdefer { let _ = pull_outcome(mut db, login.account, err_kind, err_reason, wall_ms()) ?? () }
     let received = try {
-        exchange_mail(mut db, login, true, .None)?
+        exchange_mail_paced(mut db, login, true, .None, mut quota_used, mut resume, mut restart)?
     } catch {
         sqlite.SqliteError { kind, extended, offset, message } => {
             err_kind = .Storage
@@ -189,6 +259,17 @@ fn transfer_mail(mut db: sqlite.Db, login: SignIn, pull: bool) -> Transfer
 priv fn exchange_mail(mut db: sqlite.Db, login: SignIn, pull: bool, pick: Option<post.DeliveryPick>) -> Transfer
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let used: u64 = 0
+    let resume: Option<GmailPageResume> = .None
+    let restart = GmailRestart.Unused
+    exchange_mail_paced(mut db, login, pull, pick, mut used, mut resume, mut restart)?
+}
+
+priv fn exchange_mail_paced(mut db: sqlite.Db, login: SignIn, pull: bool, pick: Option<post.DeliveryPick>,
+                            mut quota_used: u64, mut resume: Option<GmailPageResume>,
+                            mut restart: GmailRestart) -> Transfer
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let result = Transfer { pick: pick.clone() }
     if !pull {
         register_login(mut db, login, false)?
@@ -199,18 +280,34 @@ priv fn exchange_mail(mut db: sqlite.Db, login: SignIn, pull: bool, pick: Option
     }
     let limits = if login.background { autosync_wire_limits() } else { provider.WireLimits {} }
     if login.kind == "gmail" {
+        if pull && gmail_bearer_expired_now(login) {
+            result.complete = false
+            return result
+        }
         let link = provider.gmail_open(provider.GMAIL_API, limits)?
         defer provider.GmailLink.close(move link)
+        quota_used += gmail_quota_cost(.Profile)
         let profile = link.profile(login.secret)?
         if !profile.address.eq_ignore_ascii_case(login.address) { fail provider.ProviderError.Authorization }
         if pull { prepare_pull(mut db, login)? }
-        if login.send && !login.skip_meta { google_senders(mut db, mut link, login)? }
-        if pull { pull_google(mut db, mut link, login, profile.history_id, mut result)? }
-        else {
+        if login.send && !login.skip_meta && !(pull && resume is .Some(_)) {
+            let sa_cost = gmail_quota_cost(.SendAs)
+            if pull && (gmail_bearer_expired_now(login) || !gmail_can_charge(login.quota_limit, quota_used, sa_cost)) {
+                result.complete = false
+                result.quota_units = quota_used
+                return result
+            }
+            quota_used += sa_cost
+            google_senders(mut db, mut link, login)?
+        }
+        if pull {
+            pull_google(mut db, mut link, login, profile.history_id, mut result, mut quota_used, mut resume, mut restart)?
+        } else {
             if login.write { apply_google(mut db, mut link, login, mut result)? }
             if login.send { deliver_google(mut db, mut link, login, mut result)? }
             if login.write && result.unresolved == 0 { flush_google_drafts(mut db, mut link, login, mut result, .All)? }
         }
+        result.quota_units = quota_used
     } else {
         if pull || login.write {
             let server = login_server(login)
@@ -313,6 +410,10 @@ pub fn provider_run(path: str, pull: bool, retry: bool) -> u8
     }
     if pull {
         std.sys.Stdio.eprintln("Received ${result.stored}, updated ${result.updated}, removed ${result.removed}, unreadable ${result.skipped}.")
+        if !result.complete {
+            std.sys.Stdio.eprintln("The mail pull paused before finishing. Run it again to resume.")
+            return 3
+        }
     } else {
         if result.drafts > 0 { std.sys.Stdio.eprintln("Drafts updated: ${result.drafts}.") }
         std.sys.Stdio.eprintln("Accepted ${result.delivered}, applied ${result.applied}, unresolved ${result.unresolved}.")

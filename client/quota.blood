@@ -4,7 +4,133 @@
 namespace crypt
 
 const QUOTA_TIMER: i64 = -1
-const QUOTA_COST: u64 = 20
+pub const GMAIL_QUOTA_METADATA_COST: u64 = 20
+const QUOTA_COST: u64 = GMAIL_QUOTA_METADATA_COST
+
+pub const GMAIL_QUOTA_WINDOW_MS: u64 = 60_000
+/// Gmail API per-user quota ceiling (units per minute).
+pub const GMAIL_QUOTA_LIMIT_PER_MIN: u64 = 6_000
+/// Sustained Gmail pull rate (units per minute). Paired with `GMAIL_QUOTA_BURST_UNITS`,
+/// every 60-second window stays strictly below `GMAIL_QUOTA_LIMIT_PER_MIN`
+/// (`4_000 + 1_950 = 5_950 < 6_000`) while leaving steady-state headroom for sends,
+/// drafts, and mailbox mutations.
+pub const GMAIL_QUOTA_BUDGET_PER_MIN: u64 = 4_000
+/// Maximum quota units one pull turn may spend ahead of `now_ms` before yielding
+/// (fits one 32-message raw page plus open metadata: 1,929 units).
+pub const GMAIL_QUOTA_BURST_UNITS: u64 = 1_950
+
+@derive(Copy, Eq)
+pub enum GmailQuotaOp {
+    Profile
+    SendAs
+    Labels
+    History
+    List
+    Minimal
+    Metadata
+    Raw
+}
+
+/// Single source of truth for Gmail API per-call quota-unit costs.
+pub fn gmail_quota_cost(op: GmailQuotaOp) -> u64 {
+    match op {
+        .Profile | .SendAs | .Labels => 1
+        .History => 2
+        .List => 5
+        .Minimal | .Metadata => GMAIL_QUOTA_METADATA_COST
+        .Raw => 60
+    }
+}
+
+/// Quota operation performed by `GmailLink.pull` for a given stream cursor.
+pub fn gmail_pull_quota_op(cursor: str) -> GmailQuotaOp {
+    if cursor == "" { .Profile }
+    else if cursor.starts_with("list:") { .List }
+    else { .History }
+}
+
+priv fn quota_cost_ms(units: u64, rate_per_min: u64) -> u64 {
+    if units == 0 { return 0 }
+    if rate_per_min == 0 { return GMAIL_QUOTA_WINDOW_MS }
+    if units >= rate_per_min { return GMAIL_QUOTA_WINDOW_MS }
+    // `units < rate_per_min`; guard multiplication overflow for huge custom rates.
+    if units > std.u64.MAX / GMAIL_QUOTA_WINDOW_MS { return GMAIL_QUOTA_WINDOW_MS }
+    let num = units * GMAIL_QUOTA_WINDOW_MS
+    let ms = (num + rate_per_min - 1) / rate_per_min
+    std.num.min<u64>(ms, GMAIL_QUOTA_WINDOW_MS)
+}
+
+/// Pure, deterministic GCRA (leaky-bucket) quota pacer for one Gmail account.
+/// `tat_ms` is the theoretical arrival time when accumulated quota debt reaches zero.
+/// Debt is capped at one `GMAIL_QUOTA_WINDOW_MS` so backward wall-clock jumps cannot
+/// stall an account indefinitely; explicit server `Retry-After` holds live in `next_sync_ms`.
+@derive(Copy, Eq)
+pub struct QuotaBudget {
+    tat_ms: u64 = 0
+    rate_per_min: u64 = GMAIL_QUOTA_BUDGET_PER_MIN
+    burst_units: u64 = GMAIL_QUOTA_BURST_UNITS
+}
+
+/// Rebase `tat_ms` when a backward wall-clock jump leaves it more than one
+/// `GMAIL_QUOTA_WINDOW_MS` ahead of `now_ms`. Returns true when rebased.
+pub fn QuotaBudget.rebase(mut b: QuotaBudget, now_ms: u64) -> bool {
+    if b.tat_ms > now_ms && b.tat_ms - now_ms > GMAIL_QUOTA_WINDOW_MS {
+        b.tat_ms = now_ms + GMAIL_QUOTA_WINDOW_MS
+        return true
+    }
+    false
+}
+
+pub fn QuotaBudget.wait_ms(b: QuotaBudget, now_ms: u64) -> u64 {
+    if b.tat_ms <= now_ms { return 0 }
+    std.num.min<u64>(b.tat_ms - now_ms, GMAIL_QUOTA_WINDOW_MS)
+}
+
+pub fn QuotaBudget.ready_at(b: QuotaBudget, now_ms: u64) -> u64 {
+    now_ms + b.wait_ms(now_ms)
+}
+
+pub fn QuotaBudget.is_ready(b: QuotaBudget, now_ms: u64) -> bool {
+    b.wait_ms(now_ms) == 0
+}
+
+pub fn QuotaBudget.can_spend(b: QuotaBudget, units: u64, now_ms: u64) -> bool {
+    let debt_ms = b.wait_ms(now_ms)
+    let add_ms = quota_cost_ms(units, b.rate_per_min)
+    let cap_ms = quota_cost_ms(b.burst_units, b.rate_per_min)
+    debt_ms <= cap_ms && add_ms <= cap_ms - debt_ms
+}
+
+/// Minimum burst headroom required to open a Gmail pull (profile + sendAs + labels + list + 1 raw read).
+pub const GMAIL_MIN_PULL_UNITS: u64 = 68
+
+pub fn QuotaBudget.remaining_units(b: QuotaBudget, now_ms: u64) -> u64 {
+    if b.rate_per_min == 0 { return 0 }
+    let debt_ms = b.wait_ms(now_ms)
+    let cap_ms = quota_cost_ms(b.burst_units, b.rate_per_min)
+    if debt_ms >= cap_ms { return 0 }
+    let left_ms = cap_ms - debt_ms
+    if left_ms > std.u64.MAX / b.rate_per_min { return b.burst_units }
+    // Floor division so `can_spend(remaining_units, now_ms)` always holds.
+    std.num.min<u64>((left_ms * b.rate_per_min) / GMAIL_QUOTA_WINDOW_MS, b.burst_units)
+}
+
+pub fn QuotaBudget.charge_units(mut b: QuotaBudget, units: u64, now_ms: u64) {
+    if units == 0 { return }
+    let debt_ms = b.wait_ms(now_ms)
+    let add_ms = quota_cost_ms(units, b.rate_per_min)
+    let next_debt = std.num.min<u64>(debt_ms + add_ms, GMAIL_QUOTA_WINDOW_MS)
+    b.tat_ms = now_ms + next_debt
+}
+
+pub fn QuotaBudget.charge(mut b: QuotaBudget, op: GmailQuotaOp, now_ms: u64) {
+    b.charge_units(gmail_quota_cost(op), now_ms)
+}
+
+/// Mark the current 60-second quota window exhausted after a server rate-limit refusal.
+pub fn QuotaBudget.exhaust(mut b: QuotaBudget, now_ms: u64) {
+    b.tat_ms = now_ms + GMAIL_QUOTA_WINDOW_MS
+}
 
 struct QuotaRun {
     account: str = ""
