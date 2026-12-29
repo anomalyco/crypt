@@ -9,9 +9,132 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).ProviderPath
 $IrDir = (Resolve-Path -LiteralPath $IrDir).ProviderPath
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $OutDir = (Resolve-Path -LiteralPath $OutDir).ProviderPath
+
+function Convert-PeRvaToOffset([byte[]]$Image, [int64]$SecOff, [int]$NumSec, [int64]$Rva, [int64]$Length) {
+    if ($Rva -le 0 -or $Length -lt 0) { return -1L }
+    for ($i = 0; $i -lt $NumSec; $i++) {
+        $s = $SecOff + ([int64]$i * 40L)
+        $vaddr = [int64][BitConverter]::ToUInt32($Image, [int]($s + 12L))
+        $rawSize = [int64][BitConverter]::ToUInt32($Image, [int]($s + 16L))
+        $rawPtr = [int64][BitConverter]::ToUInt32($Image, [int]($s + 20L))
+        $delta = $Rva - $vaddr
+        if ($delta -ge 0L -and ($delta + $Length) -le $rawSize -and ($rawPtr + $delta + $Length) -le [int64]$Image.Length) {
+            return ($rawPtr + $delta)
+        }
+    }
+    return -1L
+}
+
+# Verify a PE32+ image embeds a valid RT_GROUP_ICON (type 14) resource with the given numeric ID
+# and that every GRPICONDIRENTRY resolves to an in-bounds RT_ICON (type 3) payload of at least dwBytesInRes.
+function Test-PeHasGroupIcon([byte[]]$Image, [int64]$IconId) {
+    $highBit = [int64]0x80000000L
+    $offMask = [int64]0x7FFFFFFFL
+    if ($Image.Length -lt 64 -or $Image[0] -ne 0x4D -or $Image[1] -ne 0x5A) { return $false }
+    $peOff = [int64][BitConverter]::ToInt32($Image, 0x3C)
+    if ($peOff -lt 64L -or ($peOff + 24L) -gt [int64]$Image.Length) { return $false }
+    if ([BitConverter]::ToUInt32($Image, [int]$peOff) -ne 0x00004550) { return $false }
+    $numSec = [int][BitConverter]::ToUInt16($Image, [int]($peOff + 6L))
+    $optSize = [int64][BitConverter]::ToUInt16($Image, [int]($peOff + 20L))
+    $optOff = $peOff + 24L
+    if ($optSize -lt 136L -or ($optOff + $optSize) -gt [int64]$Image.Length) { return $false }
+    if ([BitConverter]::ToUInt16($Image, [int]$optOff) -ne 0x020B) { return $false }
+    $numDirs = [int64][BitConverter]::ToUInt32($Image, [int]($optOff + 108L))
+    if ($numDirs -lt 3L) { return $false }
+    $rsrcRva = [int64][BitConverter]::ToUInt32($Image, [int]($optOff + 128L))
+    $rsrcSize = [int64][BitConverter]::ToUInt32($Image, [int]($optOff + 132L))
+    if ($rsrcRva -le 0L -or $rsrcSize -lt 16L) { return $false }
+    $secOff = $optOff + $optSize
+    if (($secOff + ([int64]$numSec * 40L)) -gt [int64]$Image.Length) { return $false }
+    $rsrcBase = Convert-PeRvaToOffset $Image $secOff $numSec $rsrcRva $rsrcSize
+    if ($rsrcBase -lt 0L) { return $false }
+
+    $findIdSubdir = {
+        param([int64]$DirRel, [int64]$WantId)
+        if ($DirRel -lt 0L -or ($DirRel + 16L) -gt $rsrcSize) { return -1L }
+        $d = $rsrcBase + $DirRel
+        $named = [int64][BitConverter]::ToUInt16($Image, [int]($d + 12L))
+        $ids = [int64][BitConverter]::ToUInt16($Image, [int]($d + 14L))
+        $total = $named + $ids
+        if (($DirRel + 16L + ($total * 8L)) -gt $rsrcSize) { return -1L }
+        for ($j = $named; $j -lt $total; $j++) {
+            $e = $d + 16L + ($j * 8L)
+            $entryId = [int64][BitConverter]::ToUInt32($Image, [int]$e)
+            $target = [int64][BitConverter]::ToUInt32($Image, [int]($e + 4L))
+            if (($entryId -band $highBit) -eq 0L -and $entryId -eq $WantId -and ($target -band $highBit) -ne 0L) {
+                return ($target -band $offMask)
+            }
+        }
+        return -1L
+    }
+
+    $iconTypeRel = & $findIdSubdir 0L 3L
+    if ($iconTypeRel -lt 0L) { return $false }
+    $hasIconLeaf = {
+        param([int64]$ImgId, [int64]$WantBytes)
+        if ($ImgId -lt 1L -or $WantBytes -lt 1L) { return $false }
+        $imgRel = & $findIdSubdir $iconTypeRel $ImgId
+        if ($imgRel -lt 0L -or ($imgRel + 16L) -gt $rsrcSize) { return $false }
+        $imgLangDir = $rsrcBase + $imgRel
+        $imgLangTotal = [int64][BitConverter]::ToUInt16($Image, [int]($imgLangDir + 12L)) +
+                        [int64][BitConverter]::ToUInt16($Image, [int]($imgLangDir + 14L))
+        if ($imgLangTotal -lt 1L -or ($imgRel + 16L + ($imgLangTotal * 8L)) -gt $rsrcSize) { return $false }
+        for ($n = 0L; $n -lt $imgLangTotal; $n++) {
+            $ile = $imgLangDir + 16L + ($n * 8L)
+            $imgLeaf = [int64][BitConverter]::ToUInt32($Image, [int]($ile + 4L))
+            if (($imgLeaf -band $highBit) -ne 0L -or ($imgLeaf + 16L) -gt $rsrcSize) { continue }
+            $ide = $rsrcBase + $imgLeaf
+            $imgRva = [int64][BitConverter]::ToUInt32($Image, [int]$ide)
+            $imgSize = [int64][BitConverter]::ToUInt32($Image, [int]($ide + 4L))
+            if ($imgSize -lt $WantBytes) { continue }
+            if ((Convert-PeRvaToOffset $Image $secOff $numSec $imgRva $imgSize) -ge 0L) { return $true }
+        }
+        return $false
+    }
+
+    $typeRel = & $findIdSubdir 0L 14L
+    if ($typeRel -lt 0L) { return $false }
+    $nameRel = & $findIdSubdir $typeRel $IconId
+    if ($nameRel -lt 0L -or ($nameRel + 16L) -gt $rsrcSize) { return $false }
+    $langDir = $rsrcBase + $nameRel
+    $langTotal = [int64][BitConverter]::ToUInt16($Image, [int]($langDir + 12L)) +
+                 [int64][BitConverter]::ToUInt16($Image, [int]($langDir + 14L))
+    if ($langTotal -lt 1L -or ($nameRel + 16L + ($langTotal * 8L)) -gt $rsrcSize) { return $false }
+    for ($k = 0L; $k -lt $langTotal; $k++) {
+        $le = $langDir + 16L + ($k * 8L)
+        $leafTarget = [int64][BitConverter]::ToUInt32($Image, [int]($le + 4L))
+        if (($leafTarget -band $highBit) -ne 0L) { continue }
+        if (($leafTarget + 16L) -gt $rsrcSize) { continue }
+        $de = $rsrcBase + $leafTarget
+        $dataRva = [int64][BitConverter]::ToUInt32($Image, [int]$de)
+        $dataSize = [int64][BitConverter]::ToUInt32($Image, [int]($de + 4L))
+        if ($dataSize -lt 6L) { continue }
+        $dataOff = Convert-PeRvaToOffset $Image $secOff $numSec $dataRva $dataSize
+        if ($dataOff -lt 0L) { continue }
+        $grpReserved = [BitConverter]::ToUInt16($Image, [int]$dataOff)
+        $grpType = [BitConverter]::ToUInt16($Image, [int]($dataOff + 2L))
+        $grpCount = [int64][BitConverter]::ToUInt16($Image, [int]($dataOff + 4L))
+        if ($grpReserved -ne 0 -or $grpType -ne 1 -or $grpCount -lt 1L -or $dataSize -lt (6L + ($grpCount * 14L))) {
+            continue
+        }
+        $allPresent = $true
+        for ($m = 0L; $m -lt $grpCount; $m++) {
+            $ge = $dataOff + 6L + ($m * 14L)
+            $wantBytes = [int64][BitConverter]::ToUInt32($Image, [int]($ge + 8L))
+            $imgId = [int64][BitConverter]::ToUInt16($Image, [int]($ge + 12L))
+            if (-not (& $hasIconLeaf $imgId $wantBytes)) {
+                $allPresent = $false
+                break
+            }
+        }
+        if ($allPresent) { return $true }
+    }
+    return $false
+}
 
 $manifest = Join-Path $IrDir 'MANIFEST.txt'
 if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { throw "Missing $manifest" }
@@ -133,9 +256,29 @@ try {
         'legacy_stdio_definitions.lib', 'msvcrt.lib', 'ucrt.lib', 'vcruntime.lib'
     )
 
+    # Embed assets/Crypt.ico as RT_GROUP_ICON ID 1 so shell_win.c LoadImageW(MAKEINTRESOURCEW(1))
+    # and Explorer/taskbar pick up the Crypt icon.
+    $rcFile = Join-Path $root 'client\win\crypt.rc'
+    $icoFile = Join-Path $root 'assets\Crypt.ico'
+    if (-not (Test-Path -LiteralPath $rcFile -PathType Leaf)) { throw "Missing $rcFile" }
+    if (-not (Test-Path -LiteralPath $icoFile -PathType Leaf)) { throw "Missing $icoFile" }
+    $iconRes = Join-Path $objDir 'crypt.res'
+    $llvmRc = Get-Command llvm-rc.exe -ErrorAction SilentlyContinue
+    if ($llvmRc) {
+        $global:LASTEXITCODE = 0
+        & $llvmRc.Source /no-preprocess /I $root /FO $iconRes $rcFile
+        if ($LASTEXITCODE -ne 0) { throw "llvm-rc failed on $rcFile ($LASTEXITCODE)" }
+    } else {
+        $rcCmd = Get-Command rc.exe -ErrorAction SilentlyContinue
+        if (-not $rcCmd) { throw 'Neither llvm-rc.exe nor rc.exe found on PATH.' }
+        $global:LASTEXITCODE = 0
+        & $rcCmd.Source /nologo /i $root /fo $iconRes $rcFile
+        if ($LASTEXITCODE -ne 0) { throw "rc.exe failed on $rcFile ($LASTEXITCODE)" }
+    }
+
     $guiExe = Join-Path $OutDir 'inbox.exe'
     & lld-link.exe /NOLOGO /Brepro /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /STACK:8388608 `
-        /NODEFAULTLIB:libcmt /OPT:REF /OPT:SAFEICF /DEBUG:NONE "/OUT:$guiExe" "@$rsp" @winLibs
+        /NODEFAULTLIB:libcmt /OPT:REF /OPT:SAFEICF /DEBUG:NONE "/OUT:$guiExe" "@$rsp" $iconRes @winLibs
     if ($LASTEXITCODE -ne 0) { throw "lld-link failed for inbox.exe ($LASTEXITCODE)" }
 
     $ctlExe = Join-Path $OutDir 'inboxctl.exe'
@@ -144,8 +287,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "lld-link failed for inboxctl.exe ($LASTEXITCODE)" }
 
     foreach ($spec in @(
-        @{ Path = $guiExe; Subsystem = 2; Label = 'IMAGE_SUBSYSTEM_WINDOWS_GUI' },
-        @{ Path = $ctlExe; Subsystem = 3; Label = 'IMAGE_SUBSYSTEM_WINDOWS_CUI' }
+        @{ Path = $guiExe; Subsystem = 2; Label = 'IMAGE_SUBSYSTEM_WINDOWS_GUI'; RequireIcon = $true },
+        @{ Path = $ctlExe; Subsystem = 3; Label = 'IMAGE_SUBSYSTEM_WINDOWS_CUI'; RequireIcon = $false }
     )) {
         $exe = $spec.Path
         $b = [IO.File]::ReadAllBytes($exe)
@@ -158,6 +301,33 @@ try {
         }
         if ($subsystem -ne $spec.Subsystem) {
             throw "Unexpected PE subsystem $subsystem for $exe (expected $($spec.Subsystem) / $($spec.Label))"
+        }
+        if ($spec.RequireIcon) {
+            if (-not (Test-PeHasGroupIcon $b 1L)) {
+                throw "Missing embedded RT_GROUP_ICON (type 14) resource ID 1 or referenced RT_ICON (type 3) in $exe"
+            }
+            # Negative self-check: a dangling RT_GROUP_ICON with RT_ICON (type 3) removed must fail.
+            $dangling = [byte[]]$b.Clone()
+            $dOptOff = [int64]$peOff + 24L
+            $dSecOff = $dOptOff + [int64][BitConverter]::ToUInt16($dangling, $peOff + 20)
+            $dNumSec = [int][BitConverter]::ToUInt16($dangling, $peOff + 6)
+            $dRsrcRva = [int64][BitConverter]::ToUInt32($dangling, [int]($dOptOff + 128L))
+            $dRsrcSize = [int64][BitConverter]::ToUInt32($dangling, [int]($dOptOff + 132L))
+            $dRsrcBase = Convert-PeRvaToOffset $dangling $dSecOff $dNumSec $dRsrcRva $dRsrcSize
+            $dNamed = [int64][BitConverter]::ToUInt16($dangling, [int]($dRsrcBase + 12L))
+            $dTotal = $dNamed + [int64][BitConverter]::ToUInt16($dangling, [int]($dRsrcBase + 14L))
+            $dPatched = $false
+            for ($di = $dNamed; $di -lt $dTotal; $di++) {
+                $deOff = [int]($dRsrcBase + 16L + ($di * 8L))
+                if ([BitConverter]::ToUInt32($dangling, $deOff) -eq 3) {
+                    [Array]::Copy([BitConverter]::GetBytes([uint32]99), 0, $dangling, $deOff, 4)
+                    $dPatched = $true
+                    break
+                }
+            }
+            if (-not $dPatched -or (Test-PeHasGroupIcon $dangling 1L)) {
+                throw "Icon gate self-check failed to reject dangling RT_GROUP_ICON in $exe"
+            }
         }
         $global:LASTEXITCODE = 0
         $impOut = @(& llvm-readobj.exe --coff-imports $exe)
