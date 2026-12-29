@@ -76,11 +76,9 @@ pub fn init_activity(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlit
     db.exec("COMMIT")?
 }
 
-/// Whether this command changes the store: `TrashMessages` always, `SubmitMailBatch` unless it
-/// is a preview, which only reads. `run` asks before it opens the command's transaction.
-pub fn activity_writes(name: str, args: std.json.Value) -> bool {
-    if name == "TrashMessages" { return true }
-    if name != "SubmitMailBatch" { return false }
+/// Whether `SubmitMailBatch` changes the store: a preview only reads; everything else writes.
+/// `CommandKind.tx_mode` asks before `run` opens the command's transaction.
+pub fn activity_batch_writes(args: std.json.Value) -> bool {
     match field(args, "preview") {
         .Bool { value } => !value,
         _ => true,

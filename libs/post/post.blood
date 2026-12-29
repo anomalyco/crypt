@@ -3,201 +3,487 @@
 /// `{"ok": <Answer>}` or `{"err": <Fault>}`. A refused command leaves nothing behind.
 namespace post
 
-/// The commands that change the store. Each runs in an immediate (write) transaction; every
-/// other command reads one consistent snapshot.
-priv fn writes(name: str) -> bool {
-    name == "SubmitMail"
-        || name == "DismissRepair"
-        || name == "StarGoogleMessage" || name == "DisableGoogleWrites"
-        || name == "SubmitMailKeys"
-        || name == "SubmitMailAll"
-        || name == "MarkAllRead"
-        || name == "UndoMail"
-        || name == "Act"
-        || name == "Undo"
-        || name == "CreateLabel"
-        || name == "RenameLabel"
-        || name == "DeleteLabel"
-        || name == "UndoLabel"
-        || name == "BeginDraft"
-        || name == "PutDraft"
-        || name == "ContinueDraft"
-        || name == "ResolveDraft"
-        || name == "SaveDraft"
-        || name == "SaveDraftParts"
-        || name == "DiscardDraft"
-        || name == "UndoDiscardDraft"
-        || name == "AttachBytes"
-        || name == "AttachPart"
-        || name == "RemoveAttachment"
-        || name == "ReorderAttachments"
-        || name == "SendDraft"
-        || name == "SendLater"
-        || name == "Reschedule"
-        || name == "UndoSend"
-        || name == "DiscardHeldSend"
-        || name == "CancelSend"
-        || name == "DriveOutgoing"
-        || name == "RetrySend" || name == "SendAnyway"
-        || name == "BeginSendCheck" || name == "ConfirmSendCheck"
-        || name == "Append"
-        || name == "WatchThread" || name == "SetTask" || name == "CompleteTask"
-        || name == "AllowImages" || name == "ForbidImages" || name == "SetAutoImages"
-        || name == "Unsubscribe" || name == "SetAutoArchiveSignin" || name == "SweepExpiredSignin"
-        || name == "RenameAccount"
-        || name == "SetImapIdentity"
-        || name == "NoteIdentityCheck"
-        || name == "SetMailboxRole" || name == "ConfigureImapWrites"
-        || name == "SetDefaultFrom"
-        || name == "AddSenderAlias" || name == "RemoveSenderAlias"
-        || name == "Remove"
-        || name == "Open"
-        || org_writes(name)
-        || name == "RespondInvitation"
-        || name == "SaveContact" || name == "DeleteContact" || name == "ImportVcard"
-        || sender_writes(name)
+/// Transaction mode for a parsed `CommandKind`. Writes run in an immediate transaction; reads
+/// observe one consistent snapshot.
+@derive(Copy, Eq)
+pub enum TxMode {
+    Read
+    Write
+}
+
+/// Closed set of wire commands accepted by `post.run`, parsed once at the boundary.
+@derive(Copy, Eq)
+pub enum CommandKind {
+    Directory
+    DismissRepair
+    View
+    ConversationTriage
+    SearchServer
+    CleanDrafts
+    TestSmtp
+    CheckStep
+    CompareGoogleStar
+    LookUpMessages
+    Sync
+    SyncPages
+    CheckNew
+    RefreshIdentities
+    ProviderFacts
+    Probe
+    Summaries
+    WatchThread
+    WatchedThreads
+    SetTask
+    CompleteTask
+    Tasks
+    SentCounts
+    MonthCounts
+    SearchMail
+    Search
+    SearchSelection
+    StackPreview
+    SearchMessages
+    InboxSplits
+    FindInConversation
+    Locate
+    LocateMail
+    SubmitMail
+    SubmitMailKeys
+    SubmitMailAll
+    MarkAllRead
+    UndoMail
+    Act
+    Undo
+    MailSummary
+    MailReceipt
+    StarGoogleMessage
+    DisableGoogleWrites
+    SubmitMailBatch
+    BulkParts
+    TrashMessages
+    WatchEvents
+    CreateLabel
+    RenameLabel
+    DeleteLabel
+    LabelImpact
+    UndoLabel
+    BeginDraft
+    PutDraft
+    ContinueDraft
+    SaveDraft
+    SaveDraftParts
+    GetDraft
+    ResolveDraft
+    ListDrafts
+    DraftRows
+    DiscardDraft
+    UndoDiscardDraft
+    FlushDraft
+    AttachBytes
+    AttachPart
+    RemoveAttachment
+    ReorderAttachments
+    SendDraft
+    SendLater
+    Reschedule
+    UndoSend
+    DiscardHeldSend
+    CancelSend
+    DriveOutgoing
+    RetrySend
+    SendAnyway
+    BeginSendCheck
+    ConfirmSendCheck
+    Outgoing
+    ListOutgoing
+    Append
+    NewMail
+    People
+    ContactsList
+    SaveContact
+    DeleteContact
+    ImportVcard
+    ExportVcard
+    SetImapIdentity
+    NoteIdentityCheck
+    Unreadable
+    RetryUnreadable
+    SetMailboxRole
+    ConfigureImapWrites
+    SetDefaultFrom
+    AddSenderAlias
+    RemoveSenderAlias
+    RenameAccount
+    Remove
+    Reader
+    ReaderWithBodies
+    ReaderTail
+    ReaderEarlier
+    RichBody
+    Body
+    Hydrate
+    Files
+    Attachment
+    ImageSenders
+    AllowImages
+    ForbidImages
+    SetAutoImages
+    Unsubscribe
+    SetAutoArchiveSignin
+    SweepExpiredSignin
+    Discover
+    DiscoverAccount
+    Open
+    Invitation
+    RespondInvitation
+    Agenda
+    Know
+    CloseReader
+    CloseReaderFor
+    ListChanges
+    VisibleScope
+    RowsInView
+    CheckNow
+    Path { cmd: PathCmd }
+    Org { cmd: OrgCmd }
+    Sender { cmd: SenderCmd }
+}
+
+/// Parses a wire-level command name into its closed `CommandKind`.
+pub fn CommandKind.parse(name: str) -> Option<CommandKind> {
+    match name {
+        "Directory" => .Some(.Directory)
+        "DismissRepair" => .Some(.DismissRepair)
+        "View" => .Some(.View)
+        "ConversationTriage" => .Some(.ConversationTriage)
+        "SearchServer" => .Some(.SearchServer)
+        "CleanDrafts" => .Some(.CleanDrafts)
+        "TestSmtp" => .Some(.TestSmtp)
+        "CheckStep" => .Some(.CheckStep)
+        "CompareGoogleStar" => .Some(.CompareGoogleStar)
+        "LookUpMessages" => .Some(.LookUpMessages)
+        "Sync" => .Some(.Sync)
+        "SyncPages" => .Some(.SyncPages)
+        "CheckNew" => .Some(.CheckNew)
+        "RefreshIdentities" => .Some(.RefreshIdentities)
+        "ProviderFacts" => .Some(.ProviderFacts)
+        "Probe" => .Some(.Probe)
+        "Summaries" => .Some(.Summaries)
+        "WatchThread" => .Some(.WatchThread)
+        "WatchedThreads" => .Some(.WatchedThreads)
+        "SetTask" => .Some(.SetTask)
+        "CompleteTask" => .Some(.CompleteTask)
+        "Tasks" => .Some(.Tasks)
+        "SentCounts" => .Some(.SentCounts)
+        "MonthCounts" => .Some(.MonthCounts)
+        "SearchMail" => .Some(.SearchMail)
+        "Search" => .Some(.Search)
+        "SearchSelection" => .Some(.SearchSelection)
+        "StackPreview" => .Some(.StackPreview)
+        "SearchMessages" => .Some(.SearchMessages)
+        "InboxSplits" => .Some(.InboxSplits)
+        "FindInConversation" => .Some(.FindInConversation)
+        "Locate" => .Some(.Locate)
+        "LocateMail" => .Some(.LocateMail)
+        "SubmitMail" => .Some(.SubmitMail)
+        "SubmitMailKeys" => .Some(.SubmitMailKeys)
+        "SubmitMailAll" => .Some(.SubmitMailAll)
+        "MarkAllRead" => .Some(.MarkAllRead)
+        "UndoMail" => .Some(.UndoMail)
+        "Act" => .Some(.Act)
+        "Undo" => .Some(.Undo)
+        "MailSummary" => .Some(.MailSummary)
+        "MailReceipt" => .Some(.MailReceipt)
+        "StarGoogleMessage" => .Some(.StarGoogleMessage)
+        "DisableGoogleWrites" => .Some(.DisableGoogleWrites)
+        "SubmitMailBatch" => .Some(.SubmitMailBatch)
+        "BulkParts" => .Some(.BulkParts)
+        "TrashMessages" => .Some(.TrashMessages)
+        "WatchEvents" => .Some(.WatchEvents)
+        "CreateLabel" => .Some(.CreateLabel)
+        "RenameLabel" => .Some(.RenameLabel)
+        "DeleteLabel" => .Some(.DeleteLabel)
+        "LabelImpact" => .Some(.LabelImpact)
+        "UndoLabel" => .Some(.UndoLabel)
+        "BeginDraft" => .Some(.BeginDraft)
+        "PutDraft" => .Some(.PutDraft)
+        "ContinueDraft" => .Some(.ContinueDraft)
+        "SaveDraft" => .Some(.SaveDraft)
+        "SaveDraftParts" => .Some(.SaveDraftParts)
+        "GetDraft" => .Some(.GetDraft)
+        "ResolveDraft" => .Some(.ResolveDraft)
+        "ListDrafts" => .Some(.ListDrafts)
+        "DraftRows" => .Some(.DraftRows)
+        "DiscardDraft" => .Some(.DiscardDraft)
+        "UndoDiscardDraft" => .Some(.UndoDiscardDraft)
+        "FlushDraft" => .Some(.FlushDraft)
+        "AttachBytes" => .Some(.AttachBytes)
+        "AttachPart" => .Some(.AttachPart)
+        "RemoveAttachment" => .Some(.RemoveAttachment)
+        "ReorderAttachments" => .Some(.ReorderAttachments)
+        "SendDraft" => .Some(.SendDraft)
+        "SendLater" => .Some(.SendLater)
+        "Reschedule" => .Some(.Reschedule)
+        "UndoSend" => .Some(.UndoSend)
+        "DiscardHeldSend" => .Some(.DiscardHeldSend)
+        "CancelSend" => .Some(.CancelSend)
+        "DriveOutgoing" => .Some(.DriveOutgoing)
+        "RetrySend" => .Some(.RetrySend)
+        "SendAnyway" => .Some(.SendAnyway)
+        "BeginSendCheck" => .Some(.BeginSendCheck)
+        "ConfirmSendCheck" => .Some(.ConfirmSendCheck)
+        "Outgoing" => .Some(.Outgoing)
+        "ListOutgoing" => .Some(.ListOutgoing)
+        "Append" => .Some(.Append)
+        "NewMail" => .Some(.NewMail)
+        "People" => .Some(.People)
+        "ContactsList" => .Some(.ContactsList)
+        "SaveContact" => .Some(.SaveContact)
+        "DeleteContact" => .Some(.DeleteContact)
+        "ImportVcard" => .Some(.ImportVcard)
+        "ExportVcard" => .Some(.ExportVcard)
+        "SetImapIdentity" => .Some(.SetImapIdentity)
+        "NoteIdentityCheck" => .Some(.NoteIdentityCheck)
+        "Unreadable" => .Some(.Unreadable)
+        "RetryUnreadable" => .Some(.RetryUnreadable)
+        "SetMailboxRole" => .Some(.SetMailboxRole)
+        "ConfigureImapWrites" => .Some(.ConfigureImapWrites)
+        "SetDefaultFrom" => .Some(.SetDefaultFrom)
+        "AddSenderAlias" => .Some(.AddSenderAlias)
+        "RemoveSenderAlias" => .Some(.RemoveSenderAlias)
+        "RenameAccount" => .Some(.RenameAccount)
+        "Remove" => .Some(.Remove)
+        "Reader" => .Some(.Reader)
+        "ReaderWithBodies" => .Some(.ReaderWithBodies)
+        "ReaderTail" => .Some(.ReaderTail)
+        "ReaderEarlier" => .Some(.ReaderEarlier)
+        "RichBody" => .Some(.RichBody)
+        "Body" => .Some(.Body)
+        "Hydrate" => .Some(.Hydrate)
+        "Files" => .Some(.Files)
+        "Attachment" => .Some(.Attachment)
+        "ImageSenders" => .Some(.ImageSenders)
+        "AllowImages" => .Some(.AllowImages)
+        "ForbidImages" => .Some(.ForbidImages)
+        "SetAutoImages" => .Some(.SetAutoImages)
+        "Unsubscribe" => .Some(.Unsubscribe)
+        "SetAutoArchiveSignin" => .Some(.SetAutoArchiveSignin)
+        "SweepExpiredSignin" => .Some(.SweepExpiredSignin)
+        "Discover" => .Some(.Discover)
+        "DiscoverAccount" => .Some(.DiscoverAccount)
+        "Open" => .Some(.Open)
+        "Invitation" => .Some(.Invitation)
+        "RespondInvitation" => .Some(.RespondInvitation)
+        "Agenda" => .Some(.Agenda)
+        "Know" => .Some(.Know)
+        "CloseReader" => .Some(.CloseReader)
+        "CloseReaderFor" => .Some(.CloseReaderFor)
+        "ListChanges" => .Some(.ListChanges)
+        "VisibleScope" => .Some(.VisibleScope)
+        "RowsInView" => .Some(.RowsInView)
+        "CheckNow" => .Some(.CheckNow)
+        _ => {
+            if path_cmd(name) is .Some(cmd) { return .Some(.Path { cmd }) }
+            if org_cmd(name) is .Some(cmd) { return .Some(.Org { cmd }) }
+            if sender_cmd(name) is .Some(cmd) { return .Some(.Sender { cmd }) }
+            .None
+        }
+    }
+}
+
+/// Transaction mode for `cmd`. Exhaustive so every new command must declare whether it writes.
+pub fn CommandKind.tx_mode(cmd: CommandKind, args: std.json.Value) -> TxMode {
+    match cmd {
+        .SubmitMail | .DismissRepair | .StarGoogleMessage | .DisableGoogleWrites |
+        .SubmitMailKeys | .SubmitMailAll | .MarkAllRead | .UndoMail | .Act | .Undo |
+        .TrashMessages |
+        .CreateLabel | .RenameLabel | .DeleteLabel | .UndoLabel |
+        .BeginDraft | .PutDraft | .ContinueDraft | .ResolveDraft |
+        .SaveDraft | .SaveDraftParts | .DiscardDraft | .UndoDiscardDraft |
+        .AttachBytes | .AttachPart | .RemoveAttachment | .ReorderAttachments |
+        .SendDraft | .SendLater | .Reschedule | .UndoSend |
+        .DiscardHeldSend | .CancelSend | .DriveOutgoing | .RetrySend | .SendAnyway |
+        .BeginSendCheck | .ConfirmSendCheck | .Append |
+        .WatchThread | .SetTask | .CompleteTask |
+        .AllowImages | .ForbidImages | .SetAutoImages |
+        .Unsubscribe | .SetAutoArchiveSignin | .SweepExpiredSignin |
+        .RenameAccount | .SetImapIdentity | .NoteIdentityCheck |
+        .SetMailboxRole | .ConfigureImapWrites | .SetDefaultFrom |
+        .AddSenderAlias | .RemoveSenderAlias | .Remove | .Open |
+        .RespondInvitation | .SaveContact | .DeleteContact | .ImportVcard => .Write
+        .SubmitMailBatch => if activity_batch_writes(args) { .Write } else { .Read }
+        .Directory | .View | .ConversationTriage | .SearchServer |
+        .CleanDrafts | .TestSmtp | .CheckStep | .CompareGoogleStar | .LookUpMessages |
+        .Sync | .SyncPages | .CheckNew | .RefreshIdentities | .ProviderFacts |
+        .Probe | .Summaries | .WatchedThreads | .Tasks | .SentCounts | .MonthCounts |
+        .SearchMail | .Search | .SearchSelection | .StackPreview |
+        .SearchMessages | .InboxSplits | .FindInConversation | .Locate | .LocateMail |
+        .MailSummary | .MailReceipt | .BulkParts | .WatchEvents | .LabelImpact |
+        .GetDraft | .ListDrafts | .DraftRows | .FlushDraft |
+        .Outgoing | .ListOutgoing | .NewMail | .People | .ContactsList | .ExportVcard |
+        .Unreadable | .RetryUnreadable |
+        .Reader | .ReaderWithBodies | .ReaderTail | .ReaderEarlier |
+        .RichBody | .Body | .Hydrate | .Files | .Attachment | .ImageSenders |
+        .Discover | .DiscoverAccount | .Invitation | .Agenda | .Know |
+        .CloseReader | .CloseReaderFor | .ListChanges |
+        .VisibleScope | .RowsInView | .CheckNow => .Read
+        .Path { cmd: pc } => match pc {
+            .Network | .Foreground | .DownloadAnyway => .Read
+        }
+        .Org { cmd: oc } => oc.tx_mode()
+        .Sender { cmd: sc } => sc.tx_mode()
+    }
+}
+
+/// Whether `cmd` is a read-only full-text query that may be retried once after repairing a
+/// corrupt FTS virtual table (`SQLITE_CORRUPT_VTAB`).
+pub fn CommandKind.fts_retryable(cmd: CommandKind) -> bool {
+    match cmd {
+        .Search | .SearchMail | .SearchMessages |
+        .SearchSelection | .InboxSplits | .Know => true
+        _ => false
+    }
 }
 
 /// Each handler reads its arguments from `args` (the value under the command's name; Null for
 /// a command with none) and writes the whole Answer as the next value of `out`.
-priv fn route(mut db: sqlite.Db, name: str, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
-    if name == "Directory" { q_directory(mut db, args, now_ms, mut out)? }
-    else if name == "DismissRepair" {
-        if !(args is .Null) { fail invalid() }
-        db.exec("DELETE FROM meta WHERE k='search_repair'")?
-        if db.changes() != 0 { let _ = bump(mut db)? }
-        out.text("Configured")
+priv fn route(mut db: sqlite.Db, cmd: CommandKind, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    match cmd {
+        .Directory => q_directory(mut db, args, now_ms, mut out)?
+        .DismissRepair => {
+            if !(args is .Null) { fail invalid() }
+            db.exec("DELETE FROM meta WHERE k='search_repair'")?
+            if db.changes() != 0 { let _ = bump(mut db)? }
+            out.text("Configured")
+        }
+        .View => q_view(mut db, args, now_ms, mut out)?
+        .ConversationTriage => conversation_triage(mut db, args, now_ms, mut out)?
+        .SearchServer => {
+            let (_, scope, _) = search_request(mut db, args)?
+            searched_mail(mut db, scope, [], mut out)?
+        }
+        .CleanDrafts | .TestSmtp | .CheckStep | .CompareGoogleStar | .LookUpMessages |
+        .Sync | .SyncPages | .CheckNew | .RefreshIdentities | .ProviderFacts => fail offline()
+        .Probe => evidence_unreachable(mut db, args)?
+        .Summaries => q_summaries(mut db, args, now_ms, mut out)?
+        .WatchThread => watch_thread(mut db, args, now_ms, mut out)?
+        .WatchedThreads => list_watched(mut db, mut out)?
+        .SetTask => edit_task(mut db, args, false, mut out)?
+        .CompleteTask => edit_task(mut db, args, true, mut out)?
+        .Tasks => list_tasks(mut db, args, mut out)?
+        .SentCounts => sent_counts(mut db, args, mut out)?
+        .MonthCounts => q_month_counts(mut db, args, now_ms, mut out)?
+        .SearchMail => q_search_mail(mut db, args, now_ms, mut out)?
+        .Search => q_search(mut db, args, now_ms, mut out)?
+        .SearchSelection => adv_search_selection(mut db, args, now_ms, mut out)?
+        .StackPreview => adv_stack_preview(mut db, args, now_ms, mut out)?
+        .SearchMessages => advm_search_messages(mut db, args, now_ms, mut out)?
+        .InboxSplits => advs_inbox_splits(mut db, args, now_ms, mut out)?
+        .FindInConversation => q_find_in_conversation(mut db, args, now_ms, mut out)?
+        .Locate => q_locate(mut db, args, now_ms, mut out)?
+        .LocateMail => q_locate_mail(mut db, args, now_ms, mut out)?
+        .SubmitMail => ch_submit_mail(mut db, args, now_ms, mut out)?
+        .SubmitMailKeys => ch_submit_mail_keys(mut db, args, now_ms, mut out)?
+        .SubmitMailAll => ch_submit_mail_all(mut db, args, now_ms, mut out)?
+        .MarkAllRead => ma_mark_all_read(mut db, args, now_ms, mut out)?
+        .UndoMail => org_undo(mut db, args, false, now_ms, mut out)?
+        .Act => ch_act(mut db, args, now_ms, mut out)?
+        .Undo => org_undo(mut db, args, true, now_ms, mut out)?
+        .MailSummary => ch_mail_summary(mut db, args, now_ms, mut out)?
+        .MailReceipt => ch_mail_receipt(mut db, args, now_ms, mut out)?
+        .StarGoogleMessage => activity_star_google(mut db, args, now_ms, mut out)?
+        .DisableGoogleWrites => {
+            wi_disable_google(mut db, args, now_ms, mut out)?
+            // What its drafts had waiting for a flush goes with the right to change the account.
+            let _ = dj_withdraw(mut db, want_text(args, "account")?, now_ms)?
+        }
+        .SubmitMailBatch => activity_submit_mail_batch(mut db, args, now_ms, mut out)?
+        .BulkParts => activity_bulk_parts(mut db, args, now_ms, mut out)?
+        .TrashMessages => activity_trash_messages(mut db, args, now_ms, mut out)?
+        .WatchEvents => activity_watch_events(mut db, args, now_ms, mut out)?
+        .CreateLabel => lb_create_label(mut db, args, now_ms, mut out)?
+        .RenameLabel => lb_rename_label(mut db, args, now_ms, mut out)?
+        .DeleteLabel => lb_delete_label(mut db, args, now_ms, mut out)?
+        .LabelImpact => lb_label_impact(mut db, args, now_ms, mut out)?
+        .UndoLabel => lb_undo_label(mut db, args, now_ms, mut out)?
+        .BeginDraft => dr_begin_draft(mut db, args, now_ms, mut out)?
+        .PutDraft => dr_put_draft(mut db, args, now_ms, mut out)?
+        .ContinueDraft => cd_continue_draft(mut db, args, now_ms, mut out)?
+        .SaveDraft => dr_save_draft(mut db, args, now_ms, mut out)?
+        .SaveDraftParts => dr_save_draft_parts(mut db, args, now_ms, mut out)?
+        .GetDraft => dr_read_draft(mut db, args, now_ms, mut out)?
+        .ResolveDraft => dj_resolve_draft(mut db, args, now_ms, mut out)?
+        .ListDrafts => dr_list_drafts(mut db, args, now_ms, mut out)?
+        .DraftRows => dr_draft_rows(mut db, args, now_ms, mut out)?
+        .DiscardDraft => dr_discard_draft(mut db, args, now_ms, mut out)?
+        .UndoDiscardDraft => dr_undo_discard_draft(mut db, args, now_ms, mut out)?
+        .FlushDraft => dr_flush_draft(mut db, args, now_ms, mut out)?
+        .AttachBytes => dr_attach_bytes(mut db, args, now_ms, mut out)?
+        .AttachPart => dr_attach_part(mut db, args, now_ms, mut out)?
+        .RemoveAttachment => dr_remove_attachment(mut db, args, now_ms, mut out)?
+        .ReorderAttachments => dr_reorder_attachments(mut db, args, now_ms, mut out)?
+        .SendDraft => ob_send_draft(mut db, args, now_ms, mut out)?
+        .SendLater => ob_send_later(mut db, args, now_ms, mut out)?
+        .Reschedule => ob_reschedule(mut db, args, now_ms, mut out)?
+        .UndoSend => ob_undo_send(mut db, args, now_ms, mut out)?
+        .DiscardHeldSend => ob_discard_held_send(mut db, args, now_ms, mut out)?
+        .CancelSend => ob_cancel_send(mut db, args, now_ms, mut out)?
+        .DriveOutgoing => ob_drive_outgoing(mut db, args, now_ms, mut out)?
+        .RetrySend => ob_retry_send(mut db, args, now_ms, mut out)?
+        .SendAnyway => ob_send_anyway(mut db, args, now_ms, mut out)?
+        .BeginSendCheck => send_check_begin(mut db, args, now_ms, mut out)?
+        .ConfirmSendCheck => send_check_confirm(mut db, args, now_ms, mut out)?
+        .Outgoing => ob_outgoing(mut db, args, now_ms, mut out)?
+        .ListOutgoing => ob_list_outgoing(mut db, args, now_ms, mut out)?
+        .Append => in_append(mut db, args, now_ms, mut out)?
+        .NewMail => in_new_mail(mut db, args, now_ms, mut out)?
+        .People => in_people(mut db, args, now_ms, mut out)?
+        .ContactsList => ct_list(mut db, args, mut out)?
+        .SaveContact => ct_save(mut db, args, now_ms, mut out)?
+        .DeleteContact => ct_delete(mut db, args, mut out)?
+        .ImportVcard => ct_import_vcard(mut db, args, now_ms, mut out)?
+        .ExportVcard => ct_export_vcard(mut db, args, mut out)?
+        .SetImapIdentity => sender_imap_name(mut db, args, mut out)?
+        .NoteIdentityCheck => sender_check(mut db, args, now_ms, mut out)?
+        .Unreadable => unreadable_list(mut db, args, false, mut out)?
+        .RetryUnreadable => unreadable_list(mut db, args, true, mut out)?
+        .SetMailboxRole => filing_set(mut db, args, false, now_ms, mut out)?
+        .ConfigureImapWrites => filing_set(mut db, args, true, now_ms, mut out)?
+        .SetDefaultFrom => sender_select(mut db, args, mut out)?
+        .AddSenderAlias => sender_alias_add(mut db, args, mut out)?
+        .RemoveSenderAlias => sender_alias_remove(mut db, args, mut out)?
+        .RenameAccount => in_rename_account(mut db, args, now_ms, mut out)?
+        .Remove => in_remove(mut db, args, now_ms, mut out)?
+        .Reader => rd_reader(mut db, args, now_ms, mut out)?
+        .ReaderWithBodies => rd_reader_with_bodies(mut db, args, now_ms, mut out)?
+        .ReaderTail => rd_reader_tail(mut db, args, now_ms, mut out)?
+        .ReaderEarlier => rd_reader_earlier(mut db, args, now_ms, mut out)?
+        .RichBody => rd_rich_body(mut db, args, now_ms, mut out)?
+        .Body => rd_body(mut db, args, now_ms, mut out)?
+        .Hydrate => rd_hydrate(mut db, args, now_ms, mut out)?
+        .Files => fl_files(mut db, args, now_ms, mut out)?
+        .Attachment => fl_attachment(mut db, args, now_ms, mut out)?
+        .ImageSenders => detail_image_senders(mut db, args, now_ms, mut out)?
+        .AllowImages => detail_allow_images(mut db, args, now_ms, mut out)?
+        .ForbidImages => detail_forbid_images(mut db, args, now_ms, mut out)?
+        .SetAutoImages => detail_set_auto_images(mut db, args, now_ms, mut out)?
+        .Unsubscribe => detail_unsubscribe(mut db, args, now_ms, mut out)?
+        .SetAutoArchiveSignin => detail_set_auto_archive_signin(mut db, args, now_ms, mut out)?
+        .SweepExpiredSignin => detail_sweep_expired_signin(mut db, args, now_ms, mut out)?
+        .Discover => dc_discover(args, mut out)?
+        .DiscoverAccount => dc_discover_account(args, mut out)?
+        .Open => open(mut db, args, now_ms, mut out)?
+        .Invitation => cal_invitation(mut db, args, now_ms, mut out)?
+        .RespondInvitation => cal_respond_invitation(mut db, args, now_ms, mut out)?
+        .Agenda => cal_agenda(mut db, args, now_ms, mut out)?
+        .Know => know_route(mut db, args, now_ms, mut out)?
+        .CloseReader | .CloseReaderFor => out.text("NoChange")
+        .ListChanges => changes_unkept(mut out)
+        .VisibleScope | .RowsInView | .CheckNow => out.text("Configured")
+        .Path { cmd: pc } => path_change(mut db, pc, args, mut out)?
+        .Org { cmd: oc } => org_route(mut db, oc, args, now_ms, mut out)?
+        .Sender { cmd: sc } => sender_route(mut db, sc, args, now_ms, mut out)?
     }
-    else if name == "View" { q_view(mut db, args, now_ms, mut out)? }
-    else if name == "ConversationTriage" { conversation_triage(mut db, args, now_ms, mut out)? }
-    else if name == "SearchServer" {
-        let (_, scope, _) = search_request(mut db, args)?
-        searched_mail(mut db, scope, [], mut out)?
-    }
-    else if name == "CleanDrafts" || name == "TestSmtp" || name == "CheckStep" || name == "CompareGoogleStar" || name == "LookUpMessages"
-        || name == "Sync" || name == "SyncPages" || name == "CheckNew" || name == "RefreshIdentities"
-        || name == "ProviderFacts" { fail offline() }
-    else if name == "Probe" { evidence_unreachable(mut db, args)? }
-    else if name == "Summaries" { q_summaries(mut db, args, now_ms, mut out)? }
-    else if name == "WatchThread" { watch_thread(mut db, args, now_ms, mut out)? }
-    else if name == "WatchedThreads" { list_watched(mut db, mut out)? }
-    else if name == "SetTask" || name == "CompleteTask" { edit_task(mut db, args, name == "CompleteTask", mut out)? }
-    else if name == "Tasks" { list_tasks(mut db, args, mut out)? }
-    else if name == "SentCounts" { sent_counts(mut db, args, mut out)? }
-    else if name == "MonthCounts" { q_month_counts(mut db, args, now_ms, mut out)? }
-    else if name == "SearchMail" { q_search_mail(mut db, args, now_ms, mut out)? }
-    else if name == "Search" { q_search(mut db, args, now_ms, mut out)? }
-    else if name == "SearchSelection" { adv_search_selection(mut db, args, now_ms, mut out)? }
-    else if name == "StackPreview" { adv_stack_preview(mut db, args, now_ms, mut out)? }
-    else if name == "SearchMessages" { advm_search_messages(mut db, args, now_ms, mut out)? }
-    else if name == "InboxSplits" { advs_inbox_splits(mut db, args, now_ms, mut out)? }
-    else if name == "FindInConversation" { q_find_in_conversation(mut db, args, now_ms, mut out)? }
-    else if name == "Locate" { q_locate(mut db, args, now_ms, mut out)? }
-    else if name == "LocateMail" { q_locate_mail(mut db, args, now_ms, mut out)? }
-    else if name == "SubmitMail" { ch_submit_mail(mut db, args, now_ms, mut out)? }
-    else if name == "SubmitMailKeys" { ch_submit_mail_keys(mut db, args, now_ms, mut out)? }
-    else if name == "SubmitMailAll" { ch_submit_mail_all(mut db, args, now_ms, mut out)? }
-    else if name == "MarkAllRead" { ma_mark_all_read(mut db, args, now_ms, mut out)? }
-    else if name == "UndoMail" { org_undo(mut db, args, false, now_ms, mut out)? }
-    else if name == "Act" { ch_act(mut db, args, now_ms, mut out)? }
-    else if name == "Undo" { org_undo(mut db, args, true, now_ms, mut out)? }
-    else if name == "MailSummary" { ch_mail_summary(mut db, args, now_ms, mut out)? }
-    else if name == "MailReceipt" { ch_mail_receipt(mut db, args, now_ms, mut out)? }
-    else if name == "StarGoogleMessage" { activity_star_google(mut db, args, now_ms, mut out)? }
-    else if name == "DisableGoogleWrites" {
-        wi_disable_google(mut db, args, now_ms, mut out)?
-        // What its drafts had waiting for a flush goes with the right to change the account.
-        let _ = dj_withdraw(mut db, want_text(args, "account")?, now_ms)?
-    }
-    else if name == "SubmitMailBatch" { activity_submit_mail_batch(mut db, args, now_ms, mut out)? }
-    else if name == "BulkParts" { activity_bulk_parts(mut db, args, now_ms, mut out)? }
-    else if name == "TrashMessages" { activity_trash_messages(mut db, args, now_ms, mut out)? }
-    else if name == "WatchEvents" { activity_watch_events(mut db, args, now_ms, mut out)? }
-    else if name == "CreateLabel" { lb_create_label(mut db, args, now_ms, mut out)? }
-    else if name == "RenameLabel" { lb_rename_label(mut db, args, now_ms, mut out)? }
-    else if name == "DeleteLabel" { lb_delete_label(mut db, args, now_ms, mut out)? }
-    else if name == "LabelImpact" { lb_label_impact(mut db, args, now_ms, mut out)? }
-    else if name == "UndoLabel" { lb_undo_label(mut db, args, now_ms, mut out)? }
-    else if name == "BeginDraft" { dr_begin_draft(mut db, args, now_ms, mut out)? }
-    else if name == "PutDraft" { dr_put_draft(mut db, args, now_ms, mut out)? }
-    else if name == "ContinueDraft" { cd_continue_draft(mut db, args, now_ms, mut out)? }
-    else if name == "SaveDraft" { dr_save_draft(mut db, args, now_ms, mut out)? }
-    else if name == "SaveDraftParts" { dr_save_draft_parts(mut db, args, now_ms, mut out)? }
-    else if name == "GetDraft" { dr_read_draft(mut db, args, now_ms, mut out)? }
-    else if name == "ResolveDraft" { dj_resolve_draft(mut db, args, now_ms, mut out)? }
-    else if name == "ListDrafts" { dr_list_drafts(mut db, args, now_ms, mut out)? }
-    else if name == "DraftRows" { dr_draft_rows(mut db, args, now_ms, mut out)? }
-    else if name == "DiscardDraft" { dr_discard_draft(mut db, args, now_ms, mut out)? }
-    else if name == "UndoDiscardDraft" { dr_undo_discard_draft(mut db, args, now_ms, mut out)? }
-    else if name == "FlushDraft" { dr_flush_draft(mut db, args, now_ms, mut out)? }
-    else if name == "AttachBytes" { dr_attach_bytes(mut db, args, now_ms, mut out)? }
-    else if name == "AttachPart" { dr_attach_part(mut db, args, now_ms, mut out)? }
-    else if name == "RemoveAttachment" { dr_remove_attachment(mut db, args, now_ms, mut out)? }
-    else if name == "ReorderAttachments" { dr_reorder_attachments(mut db, args, now_ms, mut out)? }
-    else if name == "SendDraft" { ob_send_draft(mut db, args, now_ms, mut out)? }
-    else if name == "SendLater" { ob_send_later(mut db, args, now_ms, mut out)? }
-    else if name == "Reschedule" { ob_reschedule(mut db, args, now_ms, mut out)? }
-    else if name == "UndoSend" { ob_undo_send(mut db, args, now_ms, mut out)? }
-    else if name == "DiscardHeldSend" { ob_discard_held_send(mut db, args, now_ms, mut out)? }
-    else if name == "CancelSend" { ob_cancel_send(mut db, args, now_ms, mut out)? }
-    else if name == "DriveOutgoing" { ob_drive_outgoing(mut db, args, now_ms, mut out)? }
-    else if name == "RetrySend" { ob_retry_send(mut db, args, now_ms, mut out)? }
-    else if name == "SendAnyway" { ob_send_anyway(mut db, args, now_ms, mut out)? }
-    else if name == "BeginSendCheck" { send_check_begin(mut db, args, now_ms, mut out)? }
-    else if name == "ConfirmSendCheck" { send_check_confirm(mut db, args, now_ms, mut out)? }
-    else if name == "Outgoing" { ob_outgoing(mut db, args, now_ms, mut out)? }
-    else if name == "ListOutgoing" { ob_list_outgoing(mut db, args, now_ms, mut out)? }
-    else if name == "Append" { in_append(mut db, args, now_ms, mut out)? }
-    else if name == "NewMail" { in_new_mail(mut db, args, now_ms, mut out)? }
-    else if name == "People" { in_people(mut db, args, now_ms, mut out)? }
-    else if name == "ContactsList" { ct_list(mut db, args, mut out)? }
-    else if name == "SaveContact" { ct_save(mut db, args, now_ms, mut out)? }
-    else if name == "DeleteContact" { ct_delete(mut db, args, mut out)? }
-    else if name == "ImportVcard" { ct_import_vcard(mut db, args, now_ms, mut out)? }
-    else if name == "ExportVcard" { ct_export_vcard(mut db, args, mut out)? }
-    else if name == "SetImapIdentity" { sender_imap_name(mut db, args, mut out)? }
-    else if name == "NoteIdentityCheck" { sender_check(mut db, args, now_ms, mut out)? }
-    else if name == "Unreadable" || name == "RetryUnreadable" { unreadable_list(mut db, args, name == "RetryUnreadable", mut out)? }
-    else if name == "SetMailboxRole" || name == "ConfigureImapWrites" {
-        filing_set(mut db, args, name == "ConfigureImapWrites", now_ms, mut out)?
-    }
-    else if name == "SetDefaultFrom" { sender_select(mut db, args, mut out)? }
-    else if name == "AddSenderAlias" { sender_alias_add(mut db, args, mut out)? }
-    else if name == "RemoveSenderAlias" { sender_alias_remove(mut db, args, mut out)? }
-    else if name == "RenameAccount" { in_rename_account(mut db, args, now_ms, mut out)? }
-    else if name == "Remove" { in_remove(mut db, args, now_ms, mut out)? }
-    else if name == "Reader" { rd_reader(mut db, args, now_ms, mut out)? }
-    else if name == "ReaderWithBodies" { rd_reader_with_bodies(mut db, args, now_ms, mut out)? }
-    else if name == "ReaderTail" { rd_reader_tail(mut db, args, now_ms, mut out)? }
-    else if name == "ReaderEarlier" { rd_reader_earlier(mut db, args, now_ms, mut out)? }
-    else if name == "RichBody" { rd_rich_body(mut db, args, now_ms, mut out)? }
-    else if name == "Body" { rd_body(mut db, args, now_ms, mut out)? }
-    else if name == "Hydrate" { rd_hydrate(mut db, args, now_ms, mut out)? }
-    else if name == "Files" { fl_files(mut db, args, now_ms, mut out)? }
-    else if name == "Attachment" { fl_attachment(mut db, args, now_ms, mut out)? }
-    else if name == "ImageSenders" { detail_image_senders(mut db, args, now_ms, mut out)? }
-    else if name == "AllowImages" { detail_allow_images(mut db, args, now_ms, mut out)? }
-    else if name == "ForbidImages" { detail_forbid_images(mut db, args, now_ms, mut out)? }
-    else if name == "SetAutoImages" { detail_set_auto_images(mut db, args, now_ms, mut out)? }
-    else if name == "Unsubscribe" { detail_unsubscribe(mut db, args, now_ms, mut out)? }
-    else if name == "SetAutoArchiveSignin" { detail_set_auto_archive_signin(mut db, args, now_ms, mut out)? }
-    else if name == "SweepExpiredSignin" { detail_sweep_expired_signin(mut db, args, now_ms, mut out)? }
-    else if name == "Discover" { dc_discover(args, mut out)? }
-    else if name == "DiscoverAccount" { dc_discover_account(args, mut out)? }
-    else if name == "Open" { open(mut db, args, now_ms, mut out)? }
-    else if name == "Invitation" { cal_invitation(mut db, args, now_ms, mut out)? }
-    else if name == "RespondInvitation" { cal_respond_invitation(mut db, args, now_ms, mut out)? }
-    else if name == "Agenda" { cal_agenda(mut db, args, now_ms, mut out)? }
-    else if name == "Know" { know_route(mut db, args, now_ms, mut out)? }
-    else if name == "CloseReader" || name == "CloseReaderFor" { out.text("NoChange") }
-    else if name == "ListChanges" { changes_unkept(mut out) }
-    else if path_cmd(name) is .Some(pc) {
-        path_change(mut db, pc, args, mut out)?
-    }
-    else if name == "VisibleScope" || name == "RowsInView" || name == "CheckNow" { out.text("Configured") }
-    else if org_route(mut db, name, args, now_ms, mut out)? { () }
-    else if sender_route(mut db, name, args, now_ms, mut out)? { () }
-    else { fail invalid() }
 }
 
 /// ListChanges: this store keeps no feed of row changes, which the contract answers with no
@@ -225,9 +511,9 @@ priv fn open(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out)
 }
 
 /// Runs the command, turning a typed refusal into a value so the caller can roll back.
-priv fn attempt(mut db: sqlite.Db, name: str, args: std.json.Value, now_ms: u64, mut out: Out) -> Option<Fault> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+priv fn attempt(mut db: sqlite.Db, cmd: CommandKind, args: std.json.Value, now_ms: u64, mut out: Out) -> Option<Fault> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     try {
-        route(mut db, name, args, now_ms, mut out)?
+        route(mut db, cmd, args, now_ms, mut out)?
         Option<Fault>.None
     } catch {
         Fault { kind, provider, reason, seconds } => .Some(Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }),
@@ -252,31 +538,29 @@ pub fn run(mut db: sqlite.Db, command: str, now_ms: u64) -> str needs { sqlite.S
         require_current(mut db)?
         return err_text(invalid())
     } }
-    let name: str = asked.name.clone()
-    let args: std.json.Value = asked.value.clone()
-    if name.len() == 0 {
+    let Variant { name, value: args } = move asked
+    let .Some(cmd) = CommandKind.parse(name) else {
         require_current(mut db)?
         return err_text(invalid())
     }
-    try { run_once(mut db, name, args, now_ms)? } catch {
+    try { run_once(mut db, cmd, args, now_ms)? } catch {
         err => {
             // SQLITE_CORRUPT_VTAB from a read-only full-text query. The
             // transaction has rolled back; only this read may be tried again.
-            if err.extended == 267 && (name == "Search" || name == "SearchMail" || name == "SearchMessages"
-                || name == "SearchSelection" || name == "InboxSplits" || name == "Know") {
+            if err.extended == 267 && cmd.fts_retryable() {
                 let repaired = try { recover_search(mut db, now_ms, true)? } catch {
                     rerr => if rerr.kind is sqlite.ErrorKind.ReadOnly { false } else { fail rerr }
                 }
-                if repaired { return run_once(mut db, name, args, now_ms)? }
+                if repaired { return run_once(mut db, cmd, args, now_ms)? }
             }
             fail err
         }
     }
 }
 
-priv fn run_once(mut db: sqlite.Db, name: str, args: std.json.Value, now_ms: u64) -> str
+priv fn run_once(mut db: sqlite.Db, cmd: CommandKind, args: std.json.Value, now_ms: u64) -> str
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let is_write = writes(name) || activity_writes(name, args)
+    let is_write = cmd.tx_mode(args) is .Write
     try { tr_begin(mut db, is_write)? } catch {
         Fault { kind, provider, reason, seconds } => return err_text(Fault { kind, provider, reason, seconds }),
         err => fail err,
@@ -288,7 +572,7 @@ priv fn run_once(mut db: sqlite.Db, name: str, args: std.json.Value, now_ms: u64
     out.obj()
     out.key("ok")
     let refused: Option<Fault> = try {
-        attempt(mut db, name, args, now_ms, mut out)?
+        attempt(mut db, cmd, args, now_ms, mut out)?
     } catch {
         err => {
             rollback_quiet(mut db)
@@ -312,7 +596,7 @@ priv fn run_once(mut db: sqlite.Db, name: str, args: std.json.Value, now_ms: u64
             fail err
         }
     }
-    if name == "Remove" {
+    if cmd is .Remove {
         if args is .Str { value } { recent_clear(mut db, value) }
     }
     out.end_obj()

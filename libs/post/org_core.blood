@@ -535,50 +535,96 @@ pub fn org_lift(mut db: sqlite.Db, account: str, thread: str) needs { sqlite.Sql
         [.Text(account.clone()), .Text(thread.clone()), .Text(mailbox_id(account, "inbox")), .Int(ret_ms)])?
 }
 
-/// The organizer's commands that change the store: each runs in a write transaction.
-pub fn org_writes(name: str) -> bool {
-    name == "Pin"
-        || name == "UndoPin"
-        || name == "Snooze"
-        || name == "Unsnooze"
-        || name == "LaterNow"
-        || name == "FollowUp"
-        || name == "Unfollow"
-        || name == "Mute"
-        || name == "Block"
-        || name == "PutRule"
-        || name == "ImportRules"
-        || name == "DeleteRule"
-        || name == "RunRule"
-        || name == "UndoRuleRun"
+/// Organizer commands dispatched through `post.run`.
+@derive(Copy, Eq)
+pub enum OrgCmd {
+    Pin
+    UndoPin
+    Pinned
+    Snooze
+    Unsnooze
+    Snoozes
+    LaterNow
+    FollowUp
+    Unfollow
+    FollowUps
+    Mute
+    Block
+    Quiet
+    Rules
+    PutRule
+    ImportRules
+    DeleteRule
+    DryRunRule
+    RunRule
+    UndoRuleRun
+    ReadRule
 }
 
-/// Answers an organizer command (Crypt's `Command` of that name) as the next value of `out`.
-/// False when `name` is not one of them: nothing was read or written.
-pub fn org_route(mut db: sqlite.Db, name: str, args: std.json.Value, now_ms: u64, mut out: Out) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
-    if name == "Pin" { org_pin(mut db, args, now_ms, mut out)? }
-    else if name == "UndoPin" { org_pin_undo_cmd(mut db, args, now_ms, mut out)? }
-    else if name == "Pinned" { org_pinned(mut db, args, now_ms, mut out)? }
-    else if name == "Snooze" { org_snooze(mut db, args, now_ms, mut out)? }
-    else if name == "Unsnooze" { org_unsnooze(mut db, args, now_ms, mut out)? }
-    else if name == "Snoozes" { org_snoozes(mut db, args, now_ms, mut out)? }
-    else if name == "LaterNow" { org_later_now(mut db, args, now_ms, mut out)? }
-    else if name == "FollowUp" { org_follow_up(mut db, args, now_ms, mut out)? }
-    else if name == "Unfollow" { org_unfollow(mut db, args, now_ms, mut out)? }
-    else if name == "FollowUps" { org_follow_ups(mut db, args, now_ms, mut out)? }
-    else if name == "Mute" { org_mute(mut db, args, now_ms, mut out)? }
-    else if name == "Block" { org_block(mut db, args, now_ms, mut out)? }
-    else if name == "Quiet" { org_quiet(mut db, args, now_ms, mut out)? }
-    else if name == "Rules" { org_rules(mut db, args, now_ms, mut out)? }
-    else if name == "PutRule" { org_rule_put(mut db, args, now_ms, mut out)? }
-    else if name == "ImportRules" { org_rules_import(mut db, args, now_ms, mut out)? }
-    else if name == "DeleteRule" { org_rule_delete(mut db, args, now_ms, mut out)? }
-    else if name == "DryRunRule" { org_rule_dry_run(mut db, args, now_ms, mut out)? }
-    else if name == "RunRule" { org_rule_run(mut db, args, now_ms, mut out)? }
-    else if name == "UndoRuleRun" { org_rule_run_undo(mut db, args, now_ms, mut out)? }
-    else if name == "ReadRule" { phrasing_read_rule(args, mut out)? }
-    else { return false }
-    true
+/// Parses a wire-level organizer command name.
+pub fn org_cmd(name: str) -> Option<OrgCmd> {
+    match name {
+        "Pin" => .Some(.Pin)
+        "UndoPin" => .Some(.UndoPin)
+        "Pinned" => .Some(.Pinned)
+        "Snooze" => .Some(.Snooze)
+        "Unsnooze" => .Some(.Unsnooze)
+        "Snoozes" => .Some(.Snoozes)
+        "LaterNow" => .Some(.LaterNow)
+        "FollowUp" => .Some(.FollowUp)
+        "Unfollow" => .Some(.Unfollow)
+        "FollowUps" => .Some(.FollowUps)
+        "Mute" => .Some(.Mute)
+        "Block" => .Some(.Block)
+        "Quiet" => .Some(.Quiet)
+        "Rules" => .Some(.Rules)
+        "PutRule" => .Some(.PutRule)
+        "ImportRules" => .Some(.ImportRules)
+        "DeleteRule" => .Some(.DeleteRule)
+        "DryRunRule" => .Some(.DryRunRule)
+        "RunRule" => .Some(.RunRule)
+        "UndoRuleRun" => .Some(.UndoRuleRun)
+        "ReadRule" => .Some(.ReadRule)
+        _ => .None
+    }
+}
+
+/// Transaction mode for an organizer command: writes run in an immediate transaction.
+pub fn OrgCmd.tx_mode(cmd: OrgCmd) -> TxMode {
+    match cmd {
+        .Pin | .UndoPin | .Snooze | .Unsnooze | .LaterNow |
+        .FollowUp | .Unfollow | .Mute | .Block | .PutRule |
+        .ImportRules | .DeleteRule | .RunRule | .UndoRuleRun => .Write
+        .Pinned | .Snoozes | .FollowUps | .Quiet | .Rules |
+        .DryRunRule | .ReadRule => .Read
+    }
+}
+
+/// Answers an organizer command as the next value of `out`.
+pub fn org_route(mut db: sqlite.Db, cmd: OrgCmd, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    match cmd {
+        .Pin => org_pin(mut db, args, now_ms, mut out)?
+        .UndoPin => org_pin_undo_cmd(mut db, args, now_ms, mut out)?
+        .Pinned => org_pinned(mut db, args, now_ms, mut out)?
+        .Snooze => org_snooze(mut db, args, now_ms, mut out)?
+        .Unsnooze => org_unsnooze(mut db, args, now_ms, mut out)?
+        .Snoozes => org_snoozes(mut db, args, now_ms, mut out)?
+        .LaterNow => org_later_now(mut db, args, now_ms, mut out)?
+        .FollowUp => org_follow_up(mut db, args, now_ms, mut out)?
+        .Unfollow => org_unfollow(mut db, args, now_ms, mut out)?
+        .FollowUps => org_follow_ups(mut db, args, now_ms, mut out)?
+        .Mute => org_mute(mut db, args, now_ms, mut out)?
+        .Block => org_block(mut db, args, now_ms, mut out)?
+        .Quiet => org_quiet(mut db, args, now_ms, mut out)?
+        .Rules => org_rules(mut db, args, now_ms, mut out)?
+        .PutRule => org_rule_put(mut db, args, now_ms, mut out)?
+        .ImportRules => org_rules_import(mut db, args, now_ms, mut out)?
+        .DeleteRule => org_rule_delete(mut db, args, now_ms, mut out)?
+        .DryRunRule => org_rule_dry_run(mut db, args, now_ms, mut out)?
+        .RunRule => org_rule_run(mut db, args, now_ms, mut out)?
+        .UndoRuleRun => org_rule_run_undo(mut db, args, now_ms, mut out)?
+        .ReadRule => phrasing_read_rule(args, mut out)?
+    }
 }
 
 /// `UndoMail` and `Undo` (`local`): a pin's op is taken back by the pins (answers

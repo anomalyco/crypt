@@ -1,0 +1,180 @@
+namespace post
+
+const CMD_TEST_NOW: u64 = 1_800_000_000_000
+
+priv fn ct_db() -> sqlite.Db needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let db = sqlite.Db.open_memory()?
+    errdefer { sqlite.Db.close(move db) ?? () }
+    init(mut db)?
+    let _ = ensure_account(mut db, "a", "A", "local", "", "a@example.invalid", CMD_TEST_NOW)?
+    db
+}
+
+priv fn ct_json(raw: str) -> std.json.Value {
+    std.json.decode_value_bytes(raw, 16) ?? std.json.Value.Null
+}
+
+test "CommandKind.parse and tx_mode cover every wire command and reject unknowns" {
+    let writes: [str; 80] = [
+        // Core (62 unconditional writes)
+        "SubmitMail", "DismissRepair", "StarGoogleMessage", "DisableGoogleWrites",
+        "SubmitMailKeys", "SubmitMailAll", "MarkAllRead", "UndoMail", "Act", "Undo",
+        "TrashMessages",
+        "CreateLabel", "RenameLabel", "DeleteLabel", "UndoLabel",
+        "BeginDraft", "PutDraft", "ContinueDraft", "ResolveDraft",
+        "SaveDraft", "SaveDraftParts", "DiscardDraft", "UndoDiscardDraft",
+        "AttachBytes", "AttachPart", "RemoveAttachment", "ReorderAttachments",
+        "SendDraft", "SendLater", "Reschedule", "UndoSend",
+        "DiscardHeldSend", "CancelSend", "DriveOutgoing", "RetrySend", "SendAnyway",
+        "BeginSendCheck", "ConfirmSendCheck", "Append",
+        "WatchThread", "SetTask", "CompleteTask",
+        "AllowImages", "ForbidImages", "SetAutoImages",
+        "Unsubscribe", "SetAutoArchiveSignin", "SweepExpiredSignin",
+        "RenameAccount", "SetImapIdentity", "NoteIdentityCheck",
+        "SetMailboxRole", "ConfigureImapWrites", "SetDefaultFrom",
+        "AddSenderAlias", "RemoveSenderAlias", "Remove", "Open",
+        "RespondInvitation", "SaveContact", "DeleteContact", "ImportVcard",
+        // Org (14)
+        "Pin", "UndoPin", "Snooze", "Unsnooze", "LaterNow",
+        "FollowUp", "Unfollow", "Mute", "Block", "PutRule",
+        "ImportRules", "DeleteRule", "RunRule", "UndoRuleRun",
+        // Sender (4)
+        "SenderChoice", "Screener", "ApplyRecommendation", "DismissRecommendation",
+    ]
+    let reads: [str; 81] = [
+        // Core (67)
+        "Directory", "View", "ConversationTriage", "SearchServer",
+        "CleanDrafts", "TestSmtp", "CheckStep", "CompareGoogleStar", "LookUpMessages",
+        "Sync", "SyncPages", "CheckNew", "RefreshIdentities", "ProviderFacts",
+        "Probe", "Summaries", "WatchedThreads", "Tasks", "SentCounts", "MonthCounts",
+        "SearchMail", "Search", "SearchSelection", "StackPreview",
+        "SearchMessages", "InboxSplits", "FindInConversation", "Locate", "LocateMail",
+        "MailSummary", "MailReceipt", "BulkParts", "WatchEvents", "LabelImpact",
+        "GetDraft", "ListDrafts", "DraftRows", "FlushDraft",
+        "Outgoing", "ListOutgoing", "NewMail", "People", "ContactsList", "ExportVcard",
+        "Unreadable", "RetryUnreadable",
+        "Reader", "ReaderWithBodies", "ReaderTail", "ReaderEarlier",
+        "RichBody", "Body", "Hydrate", "Files", "Attachment", "ImageSenders",
+        "Discover", "DiscoverAccount", "Invitation", "Agenda", "Know",
+        "CloseReader", "CloseReaderFor", "ListChanges",
+        "VisibleScope", "RowsInView", "CheckNow",
+        // Org (7)
+        "Pinned", "Snoozes", "FollowUps", "Quiet", "Rules", "DryRunRule", "ReadRule",
+        // Sender (4)
+        "SenderGroups", "ScreenedSenders", "Recommendations", "SenderInsights",
+        // Path (3)
+        "NetworkChanged", "SetForeground", "DownloadAnyway",
+    ]
+
+    let fts_count: u64 = 0
+    for name in writes {
+        let .Some(cmd) = CommandKind.parse(name) else { assert false; return }
+        assert cmd.tx_mode(std.json.Value.Null) == .Write
+        assert !cmd.fts_retryable()
+    }
+    for name in reads {
+        let .Some(cmd) = CommandKind.parse(name) else { assert false; return }
+        assert cmd.tx_mode(std.json.Value.Null) == .Read
+        let want_fts = name == "Search" || name == "SearchMail" || name == "SearchMessages"
+            || name == "SearchSelection" || name == "InboxSplits" || name == "Know"
+        assert cmd.fts_retryable() == want_fts
+        if cmd.fts_retryable() { fts_count += 1 }
+    }
+    assert fts_count == 6
+
+    // Sub-enum grouping.
+    assert CommandKind.parse("NetworkChanged") == .Some(.Path { cmd: .Network })
+    assert CommandKind.parse("SetForeground") == .Some(.Path { cmd: .Foreground })
+    assert CommandKind.parse("DownloadAnyway") == .Some(.Path { cmd: .DownloadAnyway })
+    assert CommandKind.parse("Pin") == .Some(.Org { cmd: .Pin })
+    assert CommandKind.parse("Pinned") == .Some(.Org { cmd: .Pinned })
+    assert CommandKind.parse("Screener") == .Some(.Sender { cmd: .Screener })
+    assert CommandKind.parse("SenderGroups") == .Some(.Sender { cmd: .SenderGroups })
+
+    // Unknown, empty, and wrong-case names are refused.
+    assert CommandKind.parse("") is .None
+    assert CommandKind.parse("NoSuchCommand") is .None
+    assert CommandKind.parse("directory") is .None
+    assert CommandKind.parse("Directory ") is .None
+}
+
+test "SubmitMailBatch tx_mode reads only when preview is boolean true" {
+    let .Some(cmd) = CommandKind.parse("SubmitMailBatch") else { assert false; return }
+    assert cmd == .SubmitMailBatch
+    assert !cmd.fts_retryable()
+
+    assert cmd.tx_mode(ct_json("{\"preview\":true}")) == .Read
+    assert cmd.tx_mode(ct_json("{\"preview\":false}")) == .Write
+    assert cmd.tx_mode(ct_json("{}")) == .Write
+    assert cmd.tx_mode(ct_json("{\"preview\":\"true\"}")) == .Write
+    assert cmd.tx_mode(ct_json("{\"preview\":null}")) == .Write
+    assert cmd.tx_mode(std.json.Value.Null) == .Write
+
+    assert !activity_batch_writes(ct_json("{\"preview\":true}"))
+    assert activity_batch_writes(ct_json("{\"preview\":false}"))
+}
+
+test "post.run rejects malformed, empty, and unknown commands and checks schema first" {
+    provide { sqlite.SqliteSys } {
+        let raw = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move raw) ?? () }
+        let refused_unknown = try { let _ = run(mut raw, "\"NoSuchCommand\"", CMD_TEST_NOW)?; false } catch { sqlite.SqliteError { .. } => true }
+        assert refused_unknown
+        let refused_bad = try { let _ = run(mut raw, "not json", CMD_TEST_NOW)?; false } catch { sqlite.SqliteError { .. } => true }
+        assert refused_bad
+
+        let db = ct_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let invalid_json = "{\"err\":\"Invalid\"}"
+        assert run(mut db, "not json", CMD_TEST_NOW)? == invalid_json
+        assert run(mut db, "null", CMD_TEST_NOW)? == invalid_json
+        assert run(mut db, "[]", CMD_TEST_NOW)? == invalid_json
+        assert run(mut db, "{}", CMD_TEST_NOW)? == invalid_json
+        assert run(mut db, "{\"Directory\":null,\"Rules\":null}", CMD_TEST_NOW)? == invalid_json
+        assert run(mut db, "\"\"", CMD_TEST_NOW)? == invalid_json
+        assert run(mut db, "{\"\":null}", CMD_TEST_NOW)? == invalid_json
+        assert run(mut db, "\"NoSuchCommand\"", CMD_TEST_NOW)? == invalid_json
+        assert run(mut db, "{\"NoSuchCommand\":{}}", CMD_TEST_NOW)? == invalid_json
+    }
+}
+
+test "post.run dispatches core, OrgCmd, SenderCmd, PathCmd, and clears recent on Remove" {
+    provide { sqlite.SqliteSys } {
+        let db = ct_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+
+        // Core read & write.
+        assert run(mut db, "\"Directory\"", CMD_TEST_NOW)?.contains("\"ok\"")
+        assert run(mut db, "\"DismissRepair\"", CMD_TEST_NOW)? == "{\"ok\":\"Configured\"}"
+        assert run(mut db, "\"Sync\"", CMD_TEST_NOW)? == "{\"err\":\"Offline\"}"
+        assert run(mut db, "\"ListChanges\"", CMD_TEST_NOW)? == "{\"ok\":{\"Changes\":null}}"
+        assert run(mut db, "\"CloseReader\"", CMD_TEST_NOW)? == "{\"ok\":\"NoChange\"}"
+        assert run(mut db, "\"CheckNow\"", CMD_TEST_NOW)? == "{\"ok\":\"Configured\"}"
+
+        // PathCmd updates in-memory connection state and rolls back on invalid payload.
+        assert run(mut db, "{\"NetworkChanged\":\"Metered\"}", CMD_TEST_NOW)? == "{\"ok\":\"Configured\"}"
+        assert path_state(db).path == .Metered
+        assert run(mut db, "{\"NetworkChanged\":\"Bogus\"}", CMD_TEST_NOW)? == "{\"err\":\"Invalid\"}"
+        assert path_state(db).path == .Metered
+        assert run(mut db, "{\"DownloadAnyway\":{\"on\":true}}", CMD_TEST_NOW)? == "{\"ok\":\"Configured\"}"
+        assert path_state(db).override_on
+
+        // OrgCmd read & write.
+        assert run(mut db, "\"Pinned\"", CMD_TEST_NOW)? == "{\"ok\":{\"Pinned\":[]}}"
+        assert run(mut db, "\"Rules\"", CMD_TEST_NOW)?.contains("\"ok\"")
+        assert run(mut db, "\"LaterNow\"", CMD_TEST_NOW)?.contains("\"ok\"")
+
+        // SenderCmd read & write.
+        assert run(mut db, "\"SenderGroups\"", CMD_TEST_NOW)?.contains("\"ok\"")
+        assert run(mut db, "{\"Screener\":{\"on\":true}}", CMD_TEST_NOW)? == "{\"ok\":\"Configured\"}"
+        assert run(mut db, "\"ScreenedSenders\"", CMD_TEST_NOW)?.contains("\"on\":true")
+
+        // Post-commit Remove clears recent_tried_ms only when Remove succeeds.
+        recent_mark(mut db, "a", 12_345)
+        recent_mark(mut db, "missing", 67_890)
+        assert run(mut db, "{\"Remove\":\"missing\"}", CMD_TEST_NOW)? == "{\"err\":\"Invalid\"}"
+        assert recent_tried_ms(db, "missing") == 67_890
+        assert run(mut db, "{\"Remove\":\"a\"}", CMD_TEST_NOW)?.contains("\"ok\"")
+        assert recent_tried_ms(db, "a") == 0
+    }
+}

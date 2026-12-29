@@ -372,47 +372,54 @@ pub fn sender_choose(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut o
     out.text("Configured")
 }
 
-/// The sender commands that change the store (`post.writes`).
-pub fn sender_writes(name: str) -> bool {
-    name == "SenderChoice" || name == "Screener" || name == "ApplyRecommendation" || name == "DismissRecommendation"
+/// Sender commands dispatched through `post.run`.
+@derive(Copy, Eq)
+pub enum SenderCmd {
+    SenderGroups
+    SenderChoice
+    Screener
+    ScreenedSenders
+    Recommendations
+    SenderInsights
+    ApplyRecommendation
+    DismissRecommendation
 }
 
-/// Does the sender command `name` and answers true; false for a command that is not one
-/// (`post.route` asks before it refuses a name).
-pub fn sender_route(mut db: sqlite.Db, name: str, args: std.json.Value, now_ms: u64, mut out: Out) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
-    if name == "SenderGroups" {
-        sg_sender_groups(mut db, args, now_ms, mut out)?
-        return true
+/// Parses a wire-level sender command name.
+pub fn sender_cmd(name: str) -> Option<SenderCmd> {
+    match name {
+        "SenderGroups" => .Some(.SenderGroups)
+        "SenderChoice" => .Some(.SenderChoice)
+        "Screener" => .Some(.Screener)
+        "ScreenedSenders" => .Some(.ScreenedSenders)
+        "Recommendations" => .Some(.Recommendations)
+        "SenderInsights" => .Some(.SenderInsights)
+        "ApplyRecommendation" => .Some(.ApplyRecommendation)
+        "DismissRecommendation" => .Some(.DismissRecommendation)
+        _ => .None
     }
-    if name == "SenderChoice" {
-        sender_choose(mut db, args, now_ms, mut out)?
-        return true
+}
+
+/// Transaction mode for a sender command: writes run in an immediate transaction.
+pub fn SenderCmd.tx_mode(cmd: SenderCmd) -> TxMode {
+    match cmd {
+        .SenderChoice | .Screener | .ApplyRecommendation | .DismissRecommendation => .Write
+        .SenderGroups | .ScreenedSenders | .Recommendations | .SenderInsights => .Read
     }
-    if name == "Screener" {
-        ss_screener(mut db, args, now_ms, mut out)?
-        return true
+}
+
+/// Answers a sender command as the next value of `out`.
+pub fn sender_route(mut db: sqlite.Db, cmd: SenderCmd, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    match cmd {
+        .SenderGroups => sg_sender_groups(mut db, args, now_ms, mut out)?
+        .SenderChoice => sender_choose(mut db, args, now_ms, mut out)?
+        .Screener => ss_screener(mut db, args, now_ms, mut out)?
+        .ScreenedSenders => ss_screened_senders(mut db, args, now_ms, mut out)?
+        .Recommendations => sa_recommendations(mut db, args, now_ms, mut out)?
+        .SenderInsights => sa_sender_insights(mut db, args, now_ms, mut out)?
+        .ApplyRecommendation => sa_apply_recommendation(mut db, args, now_ms, mut out)?
+        .DismissRecommendation => sa_dismiss_recommendation(mut db, args, now_ms, mut out)?
     }
-    if name == "ScreenedSenders" {
-        ss_screened_senders(mut db, args, now_ms, mut out)?
-        return true
-    }
-    if name == "Recommendations" {
-        sa_recommendations(mut db, args, now_ms, mut out)?
-        return true
-    }
-    if name == "SenderInsights" {
-        sa_sender_insights(mut db, args, now_ms, mut out)?
-        return true
-    }
-    if name == "ApplyRecommendation" {
-        sa_apply_recommendation(mut db, args, now_ms, mut out)?
-        return true
-    }
-    if name == "DismissRecommendation" {
-        sa_dismiss_recommendation(mut db, args, now_ms, mut out)?
-        return true
-    }
-    false
 }
 
 /// `in_store` calls this for every message it stores, after the message, its placement and its
