@@ -27,6 +27,48 @@ test "STARTTLS is for this computer and the submission port" {
     assert !smtp_starttls("smtp.example.com", 465) && !smtp_starttls("smtp.example.com", 1025)
 }
 
+test "wire_security_allowed permits implicit TLS or STARTTLS on loopback except 993/465" {
+    for host in ["127.0.0.1", "::1", "localhost"] {
+        assert wire_security_allowed(host, 1143, .Tls, .Imap)
+        assert wire_security_allowed(host, 1143, .StartTls, .Imap)
+        assert wire_security_allowed(host, 993, .Tls, .Imap)
+        assert !wire_security_allowed(host, 993, .StartTls, .Imap)
+        assert wire_security_allowed(host, 1025, .Tls, .Smtp)
+        assert wire_security_allowed(host, 1025, .StartTls, .Smtp)
+        assert wire_security_allowed(host, 587, .Tls, .Smtp)
+        assert wire_security_allowed(host, 587, .StartTls, .Smtp)
+        assert wire_security_allowed(host, 465, .Tls, .Smtp)
+        assert !wire_security_allowed(host, 465, .StartTls, .Smtp)
+        assert !wire_security_allowed(host, 0, .Tls, .Imap)
+        assert !wire_security_allowed(host, 0, .StartTls, .Smtp)
+    }
+    assert wire_security_allowed("imap.example.com", 993, .Tls, .Imap)
+    assert wire_security_allowed("imap.example.com", 1143, .Tls, .Imap)
+    assert !wire_security_allowed("imap.example.com", 993, .StartTls, .Imap)
+    assert !wire_security_allowed("imap.example.com", 1143, .StartTls, .Imap)
+    assert !wire_security_allowed("imap.example.com", 143, .StartTls, .Imap)
+    assert wire_security_allowed("smtp.example.com", 465, .Tls, .Smtp)
+    assert !wire_security_allowed("smtp.example.com", 465, .StartTls, .Smtp)
+    assert wire_security_allowed("smtp.example.com", 587, .StartTls, .Smtp)
+    assert !wire_security_allowed("smtp.example.com", 587, .Tls, .Smtp)
+    assert wire_security_allowed("smtp.example.com", 1025, .Tls, .Smtp)
+    assert !wire_security_allowed("smtp.example.com", 1025, .StartTls, .Smtp)
+    assert !wire_security_allowed("smtp.example.com", 0, .Tls, .Smtp)
+
+    assert wire_parse_security("starttls") == .Some(.StartTls)
+    assert wire_parse_security("StartTls") == .Some(.StartTls)
+    assert wire_parse_security("tls") == .Some(.Tls)
+    assert wire_parse_security("Implicit") == .Some(.Tls)
+    assert wire_parse_security("") is .None
+    assert wire_parse_security("plain") is .None
+
+    assert wire_resolve_security("127.0.0.1", 1025, .Some(.Tls), .Smtp) == .Tls
+    assert wire_resolve_security("127.0.0.1", 1025, .None, .Smtp) == .StartTls
+    assert wire_resolve_security("smtp.example.com", 587, .None, .Smtp) == .StartTls
+    assert wire_resolve_security("smtp.example.com", 587, .Some(.Tls), .Smtp) == .StartTls
+    assert wire_resolve_security("imap.example.com", 993, .Some(.StartTls), .Imap) == .Tls
+}
+
 test "wire_pin_valid accepts only 64 lowercase hex digits" {
     assert wire_pin_valid("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
     assert !wire_pin_valid("")
@@ -52,7 +94,7 @@ priv fn local_open(server: MailServer) -> str needs { MailWire } {
 }
 
 priv fn local_pin(server: MailServer) -> str needs { MailWire } {
-    try { let _ = MailWire.loopback_pin(server, .Imap, 1000)?; "opened" } catch { f => fault_word(f) }
+    try { let _ = MailWire.loopback_pin(server, .Imap, 1000, MailWire.cancel_gen())?; "opened" } catch { f => fault_word(f) }
 }
 
 priv fn public_open(host: str, starttls: bool) -> str needs { MailWire } {
@@ -82,6 +124,111 @@ test "the transport refuses a pin elsewhere and this computer without one" {
                 let w_smtp = try { let _ = wire_open_smtp_starttls(MailServer { host: host.clone(), port: 1025, pin: bad.clone() }, WireLimits {})?; "opened" } catch { f => fault_word(f) }
                 assert w_tls == "tls" && w_smtp == "tls"
             }
+            // Dedicated implicit-TLS ports refuse STARTTLS before dialing.
+            let bad_imap = MailServer { host: host.clone(), port: 993, pin: pin.clone(), security: .StartTls }
+            let bad_smtp = MailServer { host: host.clone(), port: 465, pin: pin.clone(), security: .StartTls }
+            assert (try { let _ = MailWire.open_loopback(bad_imap, .Imap, 1000)?; "opened" } catch { f => fault_word(f) }) == "invalid"
+            assert (try { let _ = MailWire.loopback_pin(bad_imap, .Imap, 1000, MailWire.cancel_gen())?; "opened" } catch { f => fault_word(f) }) == "invalid"
+            assert (try { let _ = MailWire.open_loopback(bad_smtp, .Smtp, 1000)?; "opened" } catch { f => fault_word(f) }) == "invalid"
+            assert (try { let _ = MailWire.loopback_pin(bad_smtp, .Smtp, 1000, MailWire.cancel_gen())?; "opened" } catch { f => fault_word(f) }) == "invalid"
         }
+        // Remote SMTP STARTTLS is refused on every port except 587 before dialing.
+        for port in [0u16, 25u16, 465u16, 1025u16, 2525u16] {
+            let r = try { let _ = MailWire.open_smtp_starttls("smtp.example.com", port, 1000)?; "opened" } catch { f => fault_word(f) }
+            assert r == "invalid"
+        }
+    }
+}
+
+priv service DialCounter {
+    fn bump()
+    fn count() -> u64
+}
+
+priv layer DialCounted: DialCounter {
+    let n: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn bump() { n.with_mutex(|mut c: u64| { c += 1 }) }
+    fn count() -> u64 { n.with_mutex(|mut c: u64| -> u64 { c }) }
+}
+
+priv layer CountingWire: MailWire needs { DialCounter } {
+    fn open(host: str, port: u16, timeout_ms: u64) -> u64 fails { WireFault } { DialCounter.bump(); fail .Failed }
+    fn open_smtp_starttls(host: str, port: u16, timeout_ms: u64) -> u64 fails { WireFault } { DialCounter.bump(); fail .Failed }
+    fn open_loopback(server: MailServer, start: WireStart, timeout_ms: u64) -> u64 fails { WireFault } { DialCounter.bump(); fail .Failed }
+    fn loopback_pin(server: MailServer, start: WireStart, timeout_ms: u64, cancel_gen: u64) -> str fails { WireFault } { DialCounter.bump(); fail .Failed }
+    fn write(conn: u64, bytes: [u8], timeout_ms: u64) fails { WireFault } { fail .Failed }
+    fn read(conn: u64, max: u64, timeout_ms: u64) -> Vec<u8> fails { WireFault } { fail .Failed }
+    fn close(conn: u64) {}
+    fn cancel_gen() -> u64 { 0 }
+}
+
+test "NativeMail.cancel_all advances MailWire.cancel_gen and rejects stale loopback_pin before dialing" {
+    provide { std.sys.Host, NativeMail, NativeMailWire } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        assert port != 0
+
+        let stale = MailWire.cancel_gen()
+        NativeMail.cancel_all()
+        assert MailWire.cancel_gen() > stale
+
+        // Even against a silent listener with a 10s timeout, a stale generation is rejected with
+        // Closed immediately and never opens a TCP connection.
+        for start in [WireStart.Imap, WireStart.Smtp, WireStart.Tls] {
+            let sec: WireSecurity = if start is .Tls { .Tls } else { .StartTls }
+            let server = MailServer { host: "127.0.0.1", port, security: sec }
+            let t0 = std.sys.Clock.now()
+            let got = try {
+                let _ = MailWire.loopback_pin(server, start, 10000, stale)?
+                "opened"
+            } catch {
+                WireFault.Closed => "closed"
+                f => fault_word(f)
+            }
+            let elapsed_ns = std.sys.Clock.now() - t0
+            assert got == "closed"
+            assert elapsed_ns < 2_000_000_000
+        }
+        let accepted = try {
+            let peer = std.sys.Net.accept_nonblocking(listener)?
+            std.sys.Net.close(move peer) ?? ()
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert !accepted
+    }
+}
+
+test "disallowed SMTP STARTTLS ports fail before reaching MailWire" {
+    provide { std.sys.Host, DialCounted, CountingWire } {
+        let pin = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+        let auth = SignIn.Password { user: "u@example.com", secret: "pw" }
+        let env = Envelope { from: "u@example.com", to: ["v@example.com"] }
+        let bad_servers = [
+            MailServer { host: "smtp.example.com", port: 1025, security: .StartTls },
+            MailServer { host: "smtp.example.com", port: 465, security: .StartTls },
+            MailServer { host: "smtp.example.com", port: 25, security: .StartTls },
+            MailServer { host: "127.0.0.1", port: 465, pin: pin.clone(), security: .StartTls },
+            MailServer { host: "::1", port: 465, pin: pin.clone(), security: .StartTls },
+        ]
+        for s in bad_servers {
+            let w = try { let _ = wire_open_smtp_starttls(s, WireLimits {})?; "opened" } catch { f => fault_word(f) }
+            assert w == "invalid"
+            let chk_invalid = try { smtp_check_starttls(s, auth, WireLimits {})?; false } catch {
+                ProviderError.Provider(f) => f.kind is .InvalidRequest && f.reason == "invalidEndpoint"
+                _ => false
+            }
+            assert chk_invalid
+            let sent = smtp_send_starttls(s, auth, env, "Subject: hi\r\n\r\n", WireLimits {})
+            let send_invalid = match sent.delivery {
+                .NotSent(.Provider(f)) => f.kind is .InvalidRequest && f.reason == "invalidEndpoint"
+                _ => false
+            }
+            assert send_invalid
+        }
+        assert DialCounter.count() == 0
     }
 }

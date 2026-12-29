@@ -927,9 +927,8 @@ static uint32_t starttls_prelude(Stream *stream, uint64_t start, uint64_t deadli
 // `seen` is NULL except for a server on this computer, whose host is a loopback address.
 static uint64_t open_stream(const uint8_t *host, uint64_t host_len, uint64_t port,
                             uint64_t timeout_ms, BOOL picture, uint64_t start, const uint8_t *pin,
-                            uint8_t *seen, uint32_t *status) {
+                            uint8_t *seen, LONG64 open_gen, uint32_t *status) {
     if (!status) return 0;
-    LONG64 open_gen = InterlockedCompareExchange64(&g_cancel_gen, 0, 0);
     WCHAR name[NameCapacity] = {0};
     BOOL named = FALSE;
     if (!seen) {
@@ -940,6 +939,10 @@ static uint64_t open_stream(const uint8_t *host, uint64_t host_len, uint64_t por
     }
     if (!port || port > 65535 || !named) {
         *status = BLOOD_CRYPT_MAIL_INVALID;
+        return 0;
+    }
+    if (cancel_gen_changed(open_gen)) {
+        *status = BLOOD_CRYPT_MAIL_CLOSED;
         return 0;
     }
     uint64_t deadline = deadline_after(timeout_ms);
@@ -968,10 +971,13 @@ static uint64_t open_stream(const uint8_t *host, uint64_t host_len, uint64_t por
     stream->pinned = pin != NULL;
     if (pin) memcpy(stream->pin, pin, sizeof(stream->pin));
     ADDRINFOW *addresses = NULL;
-    *status = resolve(stream->host, (uint16_t)port, deadline, &addresses);
+    *status = cancel_gen_changed(open_gen)
+        ? BLOOD_CRYPT_MAIL_CLOSED
+        : resolve(stream->host, (uint16_t)port, deadline, &addresses);
     if (*status == BLOOD_CRYPT_MAIL_OK) {
         // Dial the same resolved list that was just checked, with no second lookup.
         if (picture && !public_addresses(addresses)) *status = BLOOD_CRYPT_MAIL_INVALID;
+        else if (cancel_gen_changed(open_gen)) *status = BLOOD_CRYPT_MAIL_CLOSED;
         else *status = dial(stream, addresses, deadline);
         FreeAddrInfoW(addresses);
     }
@@ -1012,31 +1018,35 @@ static uint64_t open_stream(const uint8_t *host, uint64_t host_len, uint64_t por
 
 uint64_t blood_crypt_mail_open(const uint8_t *host, uint64_t host_len, uint64_t port,
                                uint64_t timeout_ms, uint32_t *status) {
-    return open_stream(host, host_len, port, timeout_ms, FALSE, BLOOD_CRYPT_MAIL_START_TLS, NULL, NULL, status);
+    LONG64 gen = InterlockedCompareExchange64(&g_cancel_gen, 0, 0);
+    return open_stream(host, host_len, port, timeout_ms, FALSE, BLOOD_CRYPT_MAIL_START_TLS, NULL, NULL, gen, status);
 }
 
 uint64_t blood_crypt_mail_open_picture(const uint8_t *host, uint64_t host_len,
                                        uint64_t timeout_ms, uint32_t *status) {
+    LONG64 gen = InterlockedCompareExchange64(&g_cancel_gen, 0, 0);
     return open_stream(host, host_len, BLOOD_CRYPT_MAIL_PICTURE_PORT, timeout_ms, TRUE,
-                       BLOOD_CRYPT_MAIL_START_TLS, NULL, NULL, status);
+                       BLOOD_CRYPT_MAIL_START_TLS, NULL, NULL, gen, status);
 }
 
 uint64_t blood_crypt_mail_open_smtp_starttls(const uint8_t *host, uint64_t host_len, uint64_t port,
                                              uint64_t timeout_ms, uint32_t *status) {
-    return open_stream(host, host_len, port, timeout_ms, FALSE, BLOOD_CRYPT_MAIL_START_SMTP, NULL, NULL, status);
+    LONG64 gen = InterlockedCompareExchange64(&g_cancel_gen, 0, 0);
+    return open_stream(host, host_len, port, timeout_ms, FALSE, BLOOD_CRYPT_MAIL_START_SMTP, NULL, NULL, gen, status);
 }
 
 uint64_t blood_crypt_mail_open_loopback(const uint8_t *host, uint64_t host_len, uint64_t port,
                                         uint64_t start, const uint8_t *pin, uint64_t pin_len,
                                         uint8_t *seen, uint64_t seen_cap, uint64_t timeout_ms,
-                                        uint32_t *status) {
+                                        uint64_t cancel_gen, uint32_t *status) {
     if (!status) return 0;
     if (start > BLOOD_CRYPT_MAIL_START_SMTP || !seen || seen_cap < BLOOD_CRYPT_MAIL_PIN ||
         (pin_len && (!pin || pin_len != BLOOD_CRYPT_MAIL_PIN))) {
         *status = BLOOD_CRYPT_MAIL_INVALID;
         return 0;
     }
-    return open_stream(host, host_len, port, timeout_ms, FALSE, start, pin_len ? pin : NULL, seen, status);
+    return open_stream(host, host_len, port, timeout_ms, FALSE, start, pin_len ? pin : NULL, seen,
+                       (LONG64)cancel_gen, status);
 }
 
 uint32_t blood_crypt_mail_write(uint64_t conn, const uint8_t *bytes, uint64_t len,
@@ -1094,6 +1104,10 @@ void blood_crypt_mail_close(uint64_t conn) {
     }
     ReleaseSRWLockExclusive(&table_lock);
     if (slot) retire(slot, slot->stream);
+}
+
+uint64_t blood_crypt_mail_cancel_gen(void) {
+    return (uint64_t)InterlockedCompareExchange64(&g_cancel_gen, 0, 0);
 }
 
 void blood_crypt_mail_cancel_all(void) {

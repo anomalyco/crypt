@@ -67,6 +67,8 @@ pub struct SetupEntry {
     /// A name as the transport takes it (`provider.mail_host`), dialed on `port`.
     host: str = ""
     port: u16 = 993
+    /// Explicit TLS mode when supplied; `.None` uses the saved/default mode and probes on loopback.
+    security: Option<provider.WireSecurity> = .None
     username: str = ""
     secret: SetupSecret = SetupSecret {}
 }

@@ -21,17 +21,38 @@ pub struct Transfer {
     unresolved: u64 = 0
 }
 
+/// Which loopback endpoint's stored TLS mode an explicit interactive sign-in may update.
+@derive(Copy, Eq)
+enum LoopbackRebind {
+    None
+    Imap
+    Smtp
+}
+
 fn register_login(mut db: sqlite.Db, login: SignIn, pull: bool)
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
+    register_login_mode(mut db, login, pull, .None)?
+}
+
+/// Like `register_login(..., true)`, permitting an explicit interactive sign-in to update only
+/// the just-verified loopback endpoint's stored TLS mode (STARTTLS <-> implicit TLS).
+fn register_login_interactive(mut db: sqlite.Db, login: SignIn, rebind: LoopbackRebind)
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
+    register_login_mode(mut db, login, true, rebind)?
+}
+
+priv fn register_login_mode(mut db: sqlite.Db, login: SignIn, pull: bool, rebind: LoopbackRebind)
     needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
     let id = login.account.clone()
     let imap = login.kind == "imap"
+    let imap_sec = post_security(login_imap_security(login))
+    let smtp_sec = post_security(login_smtp_security(login))
     let remote = post.Remote {
         account: id.clone(), kind: if imap { .Imap } else { .Gmail }, address: login.address.clone()
     }
     if imap {
-        remote.imap = post.Endpoint { host: login.host.clone(), port: login.port.to_u32(), security: imap_security(login.host, login.port), user: login.username.clone() }
+        remote.imap = post.Endpoint { host: login.host.clone(), port: login.port.to_u32(), security: imap_sec, user: login.username.clone() }
         if login.send {
-            let smtp_sec = smtp_security(login.smtp_host, login.smtp_port)
             remote.smtp = post.Endpoint { host: login.smtp_host.clone(), port: login.smtp_port.to_u32(), security: smtp_sec, user: login.smtp_username.clone() }
         }
     }
@@ -39,13 +60,20 @@ fn register_login(mut db: sqlite.Db, login: SignIn, pull: bool)
         if !old.enabled || old.kind != remote.kind || !old.address.eq_ignore_ascii_case(login.address) { fail post.invalid() }
         // A flush cannot create an account or silently reroute queued mail.
         if imap {
+            let imap_changed = old.imap.security != imap_sec
+            let imap_rebind_ok = rebind is .Imap && provider.wire_loopback(login.host) is .Some(_) &&
+                security_allowed(login.host, login.port, imap_sec, .Imap)
             if !old.imap.host.eq_ignore_ascii_case(login.host) || old.imap.port != login.port.to_u32() ||
-                old.imap.user != login.username || old.imap.security != imap_security(login.host, login.port) { fail post.invalid() }
-            let want_sec = smtp_security(login.smtp_host, login.smtp_port)
+                old.imap.user != login.username || (imap_changed && !imap_rebind_ok) { fail post.invalid() }
+            let smtp_changed = login.send && old.smtp.host != "" && old.smtp.security != smtp_sec
+            let smtp_rebind_ok = rebind is .Smtp && provider.wire_loopback(login.smtp_host) is .Some(_) &&
+                security_allowed(login.smtp_host, login.smtp_port, smtp_sec, .Smtp)
             if login.send && (!pull || old.smtp.host != "") &&
                 (!old.smtp.host.eq_ignore_ascii_case(login.smtp_host) || old.smtp.port != login.smtp_port.to_u32() ||
-                 old.smtp.user != login.smtp_username || old.smtp.security != want_sec) { fail post.invalid() }
-            if !login.send || !pull || old.smtp.host != "" { return }
+                 old.smtp.user != login.smtp_username || (old.smtp.security != smtp_sec && !smtp_rebind_ok)) { fail post.invalid() }
+            let adding_smtp = login.send && pull && old.smtp.host == ""
+            if !adding_smtp && !imap_changed && !smtp_changed { return }
+            if !login.send && old.smtp.host != "" { remote.smtp = old.smtp.clone() }
             remote.owner = old.owner.clone()
         } else { return }
     } else if !pull { fail post.invalid() }
@@ -111,7 +139,12 @@ priv fn transfer_account(path: str, login: SignIn, pull: bool) -> Transfer
 
 fn prepare_pull(mut db: sqlite.Db, login: SignIn)
     needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
-    register_login(mut db, login, true)?
+    prepare_pull_mode(mut db, login, .None)?
+}
+
+priv fn prepare_pull_mode(mut db: sqlite.Db, login: SignIn, rebind: LoopbackRebind)
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
+    register_login_mode(mut db, login, true, rebind)?
     // Revoke capabilities before incoming rules can use them. New permissions
     // become available only once the pull itself has succeeded.
     let prior = post.transfer_rights(mut db, login.account)?
@@ -209,7 +242,7 @@ fn verify_sign_in(mut db: sqlite.Db, login: SignIn)
         let server = login_server(login)
         let auth = login_auth(login.username, login.secret, login.oauth)
         provider.imap_verify(server, auth, limits, provider.ImapLimits {})?
-        prepare_pull(mut db, login)?
+        prepare_pull_mode(mut db, login, .Imap)?
     }
     post.transfer_options(mut db, login.account, login.send, login.write)?
     post.sync_outcome(mut db, login.account, "", wall_ms())?

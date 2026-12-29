@@ -116,14 +116,14 @@ pub fn kc_unlock_account(mut db: sqlite.Db, profile_dir: str, account: str, remo
     if !(kc_policy() is .Write) { return (.Denied, .None) }
     let saved_opt = kc_meta_get(mut db, account) catch { _ => Option<EndpointMeta>.None }
     let from_saved = if saved_opt is .Some(m) { m.kind != "" && !m.signed_out } else { false }
-    let meta = saved_opt ?? EndpointMeta { account: account.clone() }
+    let meta = saved_opt ?? EndpointMeta { account: account.clone(), tls: "", smtp_tls: "" }
     kc_merge_remote(mut meta, remote)
     kc_fill_from_migrated(mut db, mut meta, from_saved)
     kc_fill_from_rust_db(mut db, profile_dir, mut meta, from_saved)
     let (st, raw) = kc_raw_get(profile_dir, KC_SERVICE_CRYPT, account, true)
     if st == KC_OK {
         if kc_decode_secret(raw, account, meta.kind) is .Some(sec) {
-            let login = kc_build_signin(meta, sec.clone(), KC_RESTORED_TICKET_BASE + 1, from_saved)
+            let login = kc_build_signin(meta, sec.clone(), .Some(remote.clone()), KC_RESTORED_TICKET_BASE + 1, from_saved)
             return (.Ok { value: sec }, login)
         }
         return (.Error { why: "keychainMalformed" }, .None)
@@ -155,7 +155,7 @@ pub fn kc_unlock_account(mut db: sqlite.Db, profile_dir: str, account: str, remo
         let _ = kc_meta_put(mut db, item.clone(), meta.address, meta.tenant, 0) catch { _ => () }
         let _ = kc_meta_set_legacy(mut db, account.clone(), meta.legacy_key.clone(), meta.legacy_smtp_key.clone(), meta.legacy_client_key.clone()) catch { _ => () }
     }
-    let login = kc_build_signin(meta, item.clone(), KC_RESTORED_TICKET_BASE + 1, from_saved)
+    let login = kc_build_signin(meta, item.clone(), .Some(remote.clone()), KC_RESTORED_TICKET_BASE + 1, from_saved)
     (.Ok { value: item }, login)
 }
 
@@ -273,18 +273,29 @@ priv fn kc_merge_remote(mut meta: EndpointMeta, r: post.Remote) {
     } else {
         if meta.host == "" { meta.host = r.imap.host.clone() }
         if meta.port == 0 { meta.port = r.imap.port.to_u16() }
-        if meta.tls == "" { meta.tls = r.imap.security.word() }
+        if meta.tls == "" || (r.imap.host != "" && meta.host.eq_ignore_ascii_case(r.imap.host) && meta.port.to_u32() == r.imap.port) {
+            meta.tls = r.imap.security.word()
+        }
         if meta.user == "" { meta.user = r.imap.user.clone() }
         if r.smtp.host != "" {
             if meta.smtp_host == "" { meta.smtp_host = r.smtp.host.clone() }
             if meta.smtp_port == 0 { meta.smtp_port = r.smtp.port.to_u16() }
-            if meta.smtp_tls == "" { meta.smtp_tls = r.smtp.security.word() }
+            if meta.smtp_tls == "" || (meta.smtp_host.eq_ignore_ascii_case(r.smtp.host) && meta.smtp_port.to_u32() == r.smtp.port) {
+                meta.smtp_tls = r.smtp.security.word()
+            }
             if meta.smtp_user == "" { meta.smtp_user = r.smtp.user.clone() }
         }
     }
 }
 
-priv fn kc_build_signin(meta: EndpointMeta, sec: StoredSecret, ticket: u64, from_saved: bool) -> Option<SignIn> {
+priv fn kc_find_remote(remotes: Vec<post.Remote>, account: str) -> Option<post.Remote> {
+    for r in remotes {
+        if r.account == account { return .Some(r.clone()) }
+    }
+    .None
+}
+
+priv fn kc_build_signin(meta: EndpointMeta, sec: StoredSecret, remote: Option<post.Remote>, ticket: u64, from_saved: bool) -> Option<SignIn> {
     let is_gmail = sec.kind == "gmail" || sec.kind == "google" || meta.kind == "gmail"
     let is_ms = sec.kind == "microsoft" || meta.kind == "microsoft"
     let kind = if is_gmail { "gmail" } else { "imap" }
@@ -331,6 +342,12 @@ priv fn kc_build_signin(meta: EndpointMeta, sec: StoredSecret, ticket: u64, from
     let write = if from_saved { meta.write } else { sec.write || meta.write }
     // Legacy OAuth items carry only a refresh token: mark expires_ms=1 so the first online turn
     // refreshes an access token via `kc_ensure_fresh_*` without performing network I/O here.
+    let imap_ep = if remote is .Some(r) && r.kind is .Imap { r.imap.clone() } else { post.Endpoint {} }
+    let smtp_ep = if remote is .Some(r) && r.kind is .Imap { r.smtp.clone() } else { post.Endpoint {} }
+    let security: Option<provider.WireSecurity> = if is_gmail { .Some(.Tls) }
+        else { .Some(endpoint_security(imap_ep, sec.tls, meta.tls, host, port, username, .Imap)) }
+    let smtp_security: Option<provider.WireSecurity> = if is_gmail || smtp_host == "" { .None }
+        else { .Some(endpoint_security(smtp_ep, sec.smtp_tls, meta.smtp_tls, smtp_host, smtp_port, smtp_username, .Smtp)) }
     let expires_ms: u64 = if oauth && sec.secret == "" && sec.refresh != "" { 1 } else { sec.expires_ms }
     .Some(SignIn {
         window_ticket: ticket,
@@ -347,8 +364,10 @@ priv fn kc_build_signin(meta: EndpointMeta, sec: StoredSecret, ticket: u64, from
         oauth,
         host,
         port,
+        security,
         smtp_host,
         smtp_port,
+        smtp_security,
         pin: sec.pin.clone(),
         send,
         write,
@@ -389,7 +408,7 @@ pub fn kc_load_all_sessions(mut db: sqlite.Db, profile_dir: str, demo: bool) -> 
         if idx < metas.len() {
             kc_merge_remote(mut metas[idx], r)
         } else {
-            let m = EndpointMeta { account: r.account.clone() }
+            let m = EndpointMeta { account: r.account.clone(), tls: "", smtp_tls: "" }
             kc_merge_remote(mut m, r)
             metas.push(move m)
         }
@@ -402,12 +421,13 @@ pub fn kc_load_all_sessions(mut db: sqlite.Db, profile_dir: str, demo: bool) -> 
         let meta = metas[i].clone()
         if meta.account == "" || meta.signed_out { continue }
         let from_saved = saved_accounts.contains(meta.account)
+        let remote_opt = kc_find_remote(remotes, meta.account)
         // Check `ly.anoma.inbox.crypt` first.
         let (st, raw) = kc_raw_get(profile_dir, KC_SERVICE_CRYPT, meta.account, false)
         if st == KC_OK {
             if kc_decode_secret(raw, meta.account, meta.kind) is .Some(sec) {
                 ticket += 1
-                if kc_build_signin(meta, sec, ticket, from_saved) is .Some(login) { ready.push(move login) }
+                if kc_build_signin(meta, sec, remote_opt, ticket, from_saved) is .Some(login) { ready.push(move login) }
             }
             continue
         }
@@ -434,7 +454,7 @@ pub fn kc_load_all_sessions(mut db: sqlite.Db, profile_dir: str, demo: bool) -> 
                     }
                 }
                 ticket += 1
-                if kc_build_signin(meta, sec, ticket, from_saved) is .Some(login) { ready.push(move login) }
+                if kc_build_signin(meta, sec, remote_opt, ticket, from_saved) is .Some(login) { ready.push(move login) }
             }
             .Locked | .Denied => locked.push(meta.account.clone())
             .Missing | .Error { .. } => ()

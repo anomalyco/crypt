@@ -67,8 +67,31 @@ pub fn wire_error(fault: WireFault) -> ProviderError {
     }
 }
 
-/// Where a server listens. TLS starts with the first byte (IMAPS 993, SMTPS 465, HTTPS 443),
-/// except where `imap_starttls` or `smtp_starttls` says otherwise.
+/// Which mail protocol a transport security rule applies to.
+@derive(Copy, Eq, Show)
+pub enum WireProto {
+    Imap
+    Smtp
+}
+
+/// How a connection comes to TLS: from the first byte, or upgraded via STARTTLS before auth.
+@derive(Copy, Eq, Show)
+pub enum WireSecurity {
+    Tls
+    StartTls
+}
+
+/// Bounded connect timeout for each initial detection probe when a loopback port allows both TLS
+/// modes. When both probes time out (a silent listener), detection fails fast after at most
+/// `2 * WIRE_LOOPBACK_PROBE_MS` (6s).
+pub const WIRE_LOOPBACK_PROBE_MS: u64 = 3000
+
+/// Connect timeout for the single surviving mode when one loopback detection probe times out and
+/// the other actively mismatches (for example a slow STARTTLS greeting whose implicit-TLS probe is
+/// rejected). Known or explicit modes instead get the full `WireLimits.connect_ms`.
+pub const WIRE_LOOPBACK_RETRY_MS: u64 = 10000
+
+/// Where a server listens and how it comes to TLS (`security`, defaulting to implicit TLS).
 @derive(Eq, Show)
 pub struct MailServer {
     /// The DNS host name the caller trusts. It is resolved, sent as the TLS server name and
@@ -78,6 +101,8 @@ pub struct MailServer {
     /// For this computer only: the SHA-256 of the one certificate the server may show, as 64
     /// lowercase hexadecimal digits. Without it such a server is never connected to.
     pin: str = ""
+    /// Whether TLS starts on the first byte or after a STARTTLS prelude.
+    security: WireSecurity = .Tls
 }
 
 /// `host` as the name the transport dials and verifies, ASCII letters lowered. `.None` unless it
@@ -163,6 +188,50 @@ pub fn smtp_starttls(host: str, port: u16) -> bool {
     port == MS_SMTP_PORT || (port != 465 && wire_loopback(host) is .Some(_))
 }
 
+/// Default transport security for `host`:`port` and `proto` when no explicit mode is stored.
+pub fn wire_default_security(host: str, port: u16, proto: WireProto) -> WireSecurity {
+    match proto {
+        .Imap => if imap_starttls(host, port) { .StartTls } else { .Tls },
+        .Smtp => if smtp_starttls(host, port) { .StartTls } else { .Tls },
+    }
+}
+
+/// Single boundary check for whether `sec` may be used for `proto` at `host`:`port`.
+/// Remote hosts keep their fixed port rules (IMAP implicit TLS only; SMTP STARTTLS on 587 only,
+/// implicit TLS elsewhere). Loopback hosts allow either mode except on 993/465 (implicit TLS only).
+pub fn wire_security_allowed(host: str, port: u16, sec: WireSecurity, proto: WireProto) -> bool {
+    if port == 0 { return false }
+    if wire_loopback(host) is .Some(_) {
+        return match proto {
+            .Imap => port != 993 || sec is .Tls,
+            .Smtp => port != 465 || sec is .Tls,
+        }
+    }
+    sec == wire_default_security(host, port, proto)
+}
+
+/// Resolve an optional transport security against `host`:`port`, falling back to the port default
+/// only when unset or disallowed.
+pub fn wire_resolve_security(host: str, port: u16, sec: Option<WireSecurity>, proto: WireProto) -> WireSecurity {
+    if sec is .Some(s) && wire_security_allowed(host, port, s, proto) { return s }
+    wire_default_security(host, port, proto)
+}
+
+/// The opposite TLS mode, used when probing a loopback port that allows both.
+pub fn wire_alt_security(sec: WireSecurity) -> WireSecurity {
+    match sec {
+        .Tls => .StartTls,
+        .StartTls => .Tls,
+    }
+}
+
+/// Parse a persisted transport security label (case-insensitive).
+pub fn wire_parse_security(word: str) -> Option<WireSecurity> {
+    if word.eq_ignore_ascii_case("starttls") { return .Some(.StartTls) }
+    if word.eq_ignore_ascii_case("tls") || word.eq_ignore_ascii_case("implicit") { return .Some(.Tls) }
+    .None
+}
+
 /// How a connection to a server on this computer comes to TLS.
 @derive(Copy, Eq, Show)
 pub enum WireStart {
@@ -232,7 +301,9 @@ pub service MailWire {
     /// `Invalid` for any other host, `Tls` for another certificate or without a pin.
     fn open_loopback(server: MailServer, start: WireStart, timeout_ms: u64) -> u64 fails { WireFault }
     /// The pin of the certificate that `server` on this computer shows now. No connection stays.
-    fn loopback_pin(server: MailServer, start: WireStart, timeout_ms: u64) -> str fails { WireFault }
+    /// Fails `Closed` before dialing when `cancel_gen` is stale, and keeps it as the attempt's
+    /// cancellation baseline for the whole open.
+    fn loopback_pin(server: MailServer, start: WireStart, timeout_ms: u64, cancel_gen: u64) -> str fails { WireFault }
     /// Hand all of `bytes` to the connection, in order.
     fn write(conn: u64, bytes: [u8], timeout_ms: u64) fails { WireFault }
     /// The next bytes the peer sent, at least one and about `max` at most; empty once the peer
@@ -240,6 +311,9 @@ pub service MailWire {
     fn read(conn: u64, max: u64, timeout_ms: u64) -> Vec<u8> fails { WireFault }
     /// Close the connection and forget its number. Never fails; an unknown number is ignored.
     fn close(conn: u64)
+    /// Monotonic count of transport-wide cancellations, so callers can stop before redialing
+    /// after a cancellation that surfaced as `Closed`.
+    fn cancel_gen() -> u64
 }
 
 /// The C binding under `NativeMailWire` (`native/mail_wire.h`). Every call blocks its caller for
@@ -256,13 +330,14 @@ pub shareable extern service NativeMail {
     /// `host` is `127.0.0.1` or `::1`, `start` a `WireStart` number and `pin` the 32 bytes of the
     /// certificate's SHA-256. What the server showed is copied to `seen` (32 bytes); with an
     /// empty `pin` that is all that happens, and `status` is `WIRE_TLS`.
-    fn open_loopback(host: [u8], port: u64, start: u64, pin: [u8], mut seen: [u8], timeout_ms: u64, mut status: u32) -> u64 = "blood_crypt_mail_open_loopback"
+    fn open_loopback(host: [u8], port: u64, start: u64, pin: [u8], mut seen: [u8], timeout_ms: u64, cancel_gen: u64, mut status: u32) -> u64 = "blood_crypt_mail_open_loopback"
     fn write(conn: u64, bytes: [u8], timeout_ms: u64) -> u32 = "blood_crypt_mail_write"
     /// Copies up to `want` bytes (and never more than `out` holds) and returns how many. 0 with
     /// `status` `WIRE_OK` is the end of the stream.
     fn read(conn: u64, mut out: [u8], want: u64, timeout_ms: u64, mut status: u32) -> u64 = "blood_crypt_mail_read"
     fn close(conn: u64) = "blood_crypt_mail_close"
     fn cancel_all() = "blood_crypt_mail_cancel_all"
+    fn cancel_gen() -> u64 = "blood_crypt_mail_cancel_gen"
 }
 
 /// `MailWire` over the operating system's TLS and trust evaluation.
@@ -277,7 +352,7 @@ pub layer NativeMailWire: MailWire needs { NativeMail } {
     }
     fn open_smtp_starttls(host: str, port: u16, timeout_ms: u64) -> u64 fails { WireFault } {
         let .Some(name) = wire_host(host) else { fail .Invalid }
-        if port == 0 { fail .Invalid }
+        if !wire_security_allowed(name, port, .StartTls, .Smtp) { fail .Invalid }
         let status: u32 = WIRE_OK
         let conn: u64 = NativeMail.open_smtp_starttls(name, port.to_u64(), timeout_ms, mut status)
         if conn == 0 { fail wire_fault(status) }
@@ -285,24 +360,24 @@ pub layer NativeMailWire: MailWire needs { NativeMail } {
     }
     fn open_loopback(server: MailServer, start: WireStart, timeout_ms: u64) -> u64 fails { WireFault } {
         let .Some(address) = wire_loopback(server.host) else { fail .Invalid }
-        if server.port == 0 { fail .Invalid }
+        if !wire_loopback_start_allowed(address, server.port, start) { fail .Invalid }
         if !wire_pin_valid(server.pin) { fail .Tls }
         let pin: [u8; 32] = [0; 32]
         let n: u64 = std.enc.hex_decode(server.pin, mut pin) ?? 0
         if n != 32 { fail .Tls }
         let seen: [u8; 32] = [0; 32]
         let status: u32 = WIRE_OK
-        let conn: u64 = NativeMail.open_loopback(address, server.port.to_u64(), start.number(), pin, mut seen, timeout_ms, mut status)
+        let conn: u64 = NativeMail.open_loopback(address, server.port.to_u64(), start.number(), pin, mut seen, timeout_ms, NativeMail.cancel_gen(), mut status)
         if conn == 0 { fail wire_fault(status) }
         conn
     }
-    fn loopback_pin(server: MailServer, start: WireStart, timeout_ms: u64) -> str fails { WireFault } {
+    fn loopback_pin(server: MailServer, start: WireStart, timeout_ms: u64, cancel_gen: u64) -> str fails { WireFault } {
         let .Some(address) = wire_loopback(server.host) else { fail .Invalid }
-        if server.port == 0 { fail .Invalid }
+        if !wire_loopback_start_allowed(address, server.port, start) { fail .Invalid }
         let none: [u8; 32] = [0; 32]
         let seen: [u8; 32] = [0; 32]
         let status: u32 = WIRE_OK
-        let conn: u64 = NativeMail.open_loopback(address, server.port.to_u64(), start.number(), none[0..0], mut seen, timeout_ms, mut status)
+        let conn: u64 = NativeMail.open_loopback(address, server.port.to_u64(), start.number(), none[0..0], mut seen, timeout_ms, cancel_gen, mut status)
         // Without a pin nothing opens: the handshake is refused once the certificate was seen.
         if conn != 0 {
             NativeMail.close(conn)
@@ -329,6 +404,9 @@ pub layer NativeMailWire: MailWire needs { NativeMail } {
     fn close(conn: u64) {
         NativeMail.close(conn)
     }
+    fn cancel_gen() -> u64 {
+        NativeMail.cancel_gen()
+    }
 }
 
 /// Open a connection to `server` for a driver. Fails `Invalid`, without dialing, unless
@@ -343,9 +421,17 @@ pub fn wire_open(server: MailServer, limits: WireLimits) -> u64 needs { MailWire
     MailWire.open(host, server.port, limits.connect_ms)?
 }
 
-/// Open a STARTTLS-upgraded SMTP connection to `server` (e.g. port 587, or loopback).
+fn wire_loopback_start_allowed(host: str, port: u16, start: WireStart) -> bool {
+    match start {
+        .Tls => port != 0,
+        .Imap => wire_security_allowed(host, port, .StartTls, .Imap),
+        .Smtp => wire_security_allowed(host, port, .StartTls, .Smtp),
+    }
+}
+
+/// Open a STARTTLS-upgraded SMTP connection to `server` (port 587 remotely, or loopback except 465).
 pub fn wire_open_smtp_starttls(server: MailServer, limits: WireLimits) -> u64 needs { MailWire } fails { WireFault } {
-    if server.port == 0 { fail .Invalid }
+    if !wire_security_allowed(server.host, server.port, .StartTls, .Smtp) { fail .Invalid }
     if wire_loopback(server.host) is .Some(_) {
         if !wire_pin_valid(server.pin) { fail .Tls }
         return MailWire.open_loopback(server, .Smtp, limits.connect_ms)?
@@ -356,12 +442,17 @@ pub fn wire_open_smtp_starttls(server: MailServer, limits: WireLimits) -> u64 ne
 
 /// The pin to keep for an account's IMAP or SMTP server when it is first signed in to, before
 /// anything is sent to it. "" for a server that is not on this computer: it needs none.
-pub fn wire_pin(server: MailServer, smtp: bool, limits: WireLimits) -> str needs { MailWire } fails { ProviderError } {
+pub fn wire_pin(server: MailServer, smtp: bool, limits: WireLimits, cancel_gen: u64) -> str needs { MailWire } fails { ProviderError } {
     if wire_loopback(server.host) is .None { return "" }
-    let start: WireStart = if smtp {
-        if smtp_starttls(server.host, server.port) { .Smtp } else { .Tls }
-    } else if imap_starttls(server.host, server.port) { .Imap } else { .Tls }
-    try { MailWire.loopback_pin(server, start, limits.connect_ms)? } catch { f => fail wire_error(f) }
+    let proto: WireProto = if smtp { .Smtp } else { .Imap }
+    if !wire_security_allowed(server.host, server.port, server.security, proto) {
+        fail wire_error(.Invalid)
+    }
+    let start: WireStart = match server.security {
+        .Tls => .Tls,
+        .StartTls => if smtp { .Smtp } else { .Imap },
+    }
+    try { MailWire.loopback_pin(server, start, limits.connect_ms, cancel_gen)? } catch { f => fail wire_error(f) }
 }
 
 /// Write all of `bytes` in chunks, each within `limits.write_ms`, none starting after

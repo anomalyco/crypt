@@ -313,6 +313,10 @@ pub fn autosync_sign_in_from_secret(stored: StoredSecret, remote: post.Remote) -
     let smtp_ready = smtp_host != "" && provider.mail_host(smtp_host) is .Some(_) && smtp_port != 0 && smtp_pinned &&
         ((smtp_secret != "" && login_part(smtp_secret, 32768)) || (smtp_oauth && stored.refresh != ""))
     let can_send = stored.send && (is_gmail || smtp_ready)
+    let security: Option<provider.WireSecurity> = if is_gmail { .Some(.Tls) }
+        else { .Some(endpoint_security(remote.imap, stored.tls, "", host, port, username, .Imap)) }
+    let smtp_security: Option<provider.WireSecurity> = if is_gmail || smtp_host == "" { .None }
+        else { .Some(endpoint_security(remote.smtp, stored.smtp_tls, "", smtp_host, smtp_port, smtp_username, .Smtp)) }
     let expires_ms: u64 = if oauth && stored.secret == "" && stored.refresh != "" { 1 } else { stored.expires_ms }
     .Some(SignIn {
         window_ticket: KC_RESTORED_TICKET_BASE,
@@ -327,8 +331,10 @@ pub fn autosync_sign_in_from_secret(stored: StoredSecret, remote: post.Remote) -
         oauth,
         host,
         port,
+        security,
         smtp_host,
         smtp_port,
+        smtp_security,
         pin: stored.pin.clone(),
         send: can_send,
         write: stored.write,

@@ -104,7 +104,7 @@ fn submit_smtp(mail: letter.Mail, bytes: [u8], login: SignIn) -> provider.Delive
         return move answer.delivery
     }
     let auth = login_auth(login.smtp_username, login.smtp_secret, login.smtp_oauth)
-    let answer = if provider.smtp_starttls(login.smtp_host, login.smtp_port) {
+    let answer = if server.security is .StartTls {
         provider.smtp_send_starttls(server, auth, envelope, bytes, provider.WireLimits {})
     } else {
         provider.smtp_send(server, auth, envelope, bytes, provider.WireLimits {})

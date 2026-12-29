@@ -23,11 +23,14 @@ fn setup_guide(address: str, smtp: bool) -> SetupGuide {
     if why == "noImap" { hint.method = .Unavailable; return hint }
     if why == "accountServer" { hint.method = .PerAccount; return hint }
     if found.sign_in is .Microsoft { hint.method = .Browser; return hint }
+    let proto: provider.WireProto = if smtp { .Smtp } else { .Imap }
     let servers = if smtp { found.smtp } else { found.imap }
     for server in servers {
-        let upgraded = if smtp { provider.smtp_starttls(server.host, server.port) } else { provider.imap_starttls(server.host, server.port) }
-        let sec_ok = if upgraded { server.security is .Starttls } else { server.security is .Implicit }
-        if !sec_ok || (smtp && !sending_port(server.port)) { continue }
+        let sec: provider.WireSecurity = match server.security {
+            .Starttls => .StartTls,
+            .Implicit => .Tls,
+        }
+        if !provider.wire_security_allowed(server.host, server.port, sec, proto) || (smtp && !sending_port(server.port)) { continue }
         hint.host = server.host.clone()
         hint.port = server.port
         break
@@ -79,7 +82,7 @@ fn setup_advice(s: Shell) -> str {
         .AppPassword => "Use an app password from ${name}. Saved in your system keychain."
         .TwoStep => "If you use two-step verification at ${name}, create an app password."
         .Browser => "Use Microsoft sign-in for ${name}. Enter a server only for a different provider."
-        .Bridge => "Open ${name}’s Bridge app on this computer and use the password it shows, not your own."
+        .Bridge => "Open ${name}’s Bridge app on this computer and use the password it shows, not your own. Both STARTTLS and SSL work."
         .Unavailable => "${name} doesn’t offer IMAP. Try another address."
         .PerAccount => "Find your own mail server in ${name}’s account settings."
         .Manual => ""

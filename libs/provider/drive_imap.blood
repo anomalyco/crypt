@@ -177,7 +177,10 @@ fn imapd_connect(server: MailServer, wire: WireLimits, limits: ImapLimits, by: u
     let w: WireLimits = wire
     w.connect_ms = wire_wait_ms(std.sys.Clock.now(), by, w.connect_ms)
     if w.connect_ms == 0 { fail wire_error(WireFault.Timeout) }
-    let upgraded: bool = imap_starttls(server.host, server.port)
+    if !wire_security_allowed(server.host, server.port, server.security, .Imap) {
+        fail wire_error(WireFault.Invalid)
+    }
+    let upgraded: bool = server.security is .StartTls
     let conn: u64 = try {
         if upgraded {
             if server.port == 0 { fail WireFault.Invalid }
@@ -198,7 +201,7 @@ fn imapd_connect(server: MailServer, wire: WireLimits, limits: ImapLimits, by: u
 }
 
 /// Open a verified IMAP link to `server` (over TLS from the first byte, or upgraded by the
-/// transport before the session begins where `imap_starttls` says so), authenticate with `sign_in`, negotiate
+/// transport before the session begins when `server.security` is `.StartTls`), authenticate with `sign_in`, negotiate
 /// sync extensions and list the server's folders. Closes the connection on any failure.
 pub fn imap_open(server: MailServer, sign_in: SignIn, wire: WireLimits, limits: ImapLimits) -> ImapLink needs { MailWire, std.sys.Clock } fails { ProviderError } {
     let by: u64 = wire_deadline(std.sys.Clock.now(), wire.total_ms)
@@ -216,7 +219,7 @@ pub fn imap_open(server: MailServer, sign_in: SignIn, wire: WireLimits, limits: 
 }
 
 /// Open a verified IMAP link (over TLS from the first byte, or upgraded via STARTTLS on loopback
-/// where `imap_starttls` says so), authenticate with `sign_in`, and close immediately without
+/// when `server.security` is `.StartTls`), authenticate with `sign_in`, and close immediately without
 /// waiting for a full folder `LIST`. Used for sign-in credential verification.
 pub fn imap_verify(server: MailServer, sign_in: SignIn, wire: WireLimits, limits: ImapLimits) needs { MailWire, std.sys.Clock } fails { ProviderError } {
     let by: u64 = wire_deadline(std.sys.Clock.now(), wire.total_ms)

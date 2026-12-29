@@ -1182,11 +1182,10 @@ static uint32_t starttls_prelude(int fd, uint64_t start, uint64_t deadline_ns, u
 
 static uint64_t open_mail(const uint8_t *host, uint64_t host_len, uint64_t port,
                           uint64_t timeout_ms, int picture, uint64_t start, struct mail_pin *pin,
-                          uint32_t *status) {
+                          uint64_t open_gen, uint32_t *status) {
     if (status == NULL) {
         return 0;
     }
-    uint64_t open_gen = atomic_load_explicit(&g_cancel_gen, memory_order_acquire);
 
     char host_copy[MAIL_HOST_MAX + 1];
     memset(host_copy, 0, sizeof(host_copy));
@@ -1200,6 +1199,11 @@ static uint64_t open_mail(const uint8_t *host, uint64_t host_len, uint64_t port,
     if (port == 0 || port > 65535ULL || !named) {
         OPENSSL_cleanse(host_copy, sizeof(host_copy));
         *status = (uint32_t)BLOOD_CRYPT_MAIL_INVALID;
+        return 0;
+    }
+    if (cancel_gen_changed(open_gen)) {
+        OPENSSL_cleanse(host_copy, sizeof(host_copy));
+        *status = (uint32_t)BLOOD_CRYPT_MAIL_CLOSED;
         return 0;
     }
 
@@ -1226,6 +1230,12 @@ static uint64_t open_mail(const uint8_t *host, uint64_t host_len, uint64_t port,
         return 0;
     }
 
+    if (cancel_gen_changed(open_gen)) {
+        release_reserved_slot(slot);
+        OPENSSL_cleanse(host_copy, sizeof(host_copy));
+        *status = (uint32_t)BLOOD_CRYPT_MAIL_CLOSED;
+        return 0;
+    }
     struct addrinfo *addrs = NULL;
     uint32_t st = resolve_host(host_copy, hlen, port16, timeout_ms, deadline_ns, &addrs);
     if (st != (uint32_t)BLOOD_CRYPT_MAIL_OK) {
@@ -1238,6 +1248,8 @@ static uint64_t open_mail(const uint8_t *host, uint64_t host_len, uint64_t port,
     int fd = -1;
     if (picture && !valid_picture_addresses(addrs)) {
         st = (uint32_t)BLOOD_CRYPT_MAIL_INVALID;
+    } else if (cancel_gen_changed(open_gen)) {
+        st = (uint32_t)BLOOD_CRYPT_MAIL_CLOSED;
     } else {
         st = connect_addresses(addrs, deadline_ns, open_gen, &fd);
     }
@@ -1303,24 +1315,27 @@ static uint64_t open_mail(const uint8_t *host, uint64_t host_len, uint64_t port,
 
 uint64_t blood_crypt_mail_open(const uint8_t *host, uint64_t host_len, uint64_t port,
                                uint64_t timeout_ms, uint32_t *status) {
-    return open_mail(host, host_len, port, timeout_ms, 0, (uint64_t)BLOOD_CRYPT_MAIL_START_TLS, NULL, status);
+    uint64_t gen = atomic_load_explicit(&g_cancel_gen, memory_order_acquire);
+    return open_mail(host, host_len, port, timeout_ms, 0, (uint64_t)BLOOD_CRYPT_MAIL_START_TLS, NULL, gen, status);
 }
 
 uint64_t blood_crypt_mail_open_picture(const uint8_t *host, uint64_t host_len,
                                        uint64_t timeout_ms, uint32_t *status) {
+    uint64_t gen = atomic_load_explicit(&g_cancel_gen, memory_order_acquire);
     return open_mail(host, host_len, (uint64_t)BLOOD_CRYPT_MAIL_PICTURE_PORT,
-                     timeout_ms, 1, (uint64_t)BLOOD_CRYPT_MAIL_START_TLS, NULL, status);
+                     timeout_ms, 1, (uint64_t)BLOOD_CRYPT_MAIL_START_TLS, NULL, gen, status);
 }
 
 uint64_t blood_crypt_mail_open_smtp_starttls(const uint8_t *host, uint64_t host_len, uint64_t port,
                                              uint64_t timeout_ms, uint32_t *status) {
-    return open_mail(host, host_len, port, timeout_ms, 0, (uint64_t)BLOOD_CRYPT_MAIL_START_SMTP, NULL, status);
+    uint64_t gen = atomic_load_explicit(&g_cancel_gen, memory_order_acquire);
+    return open_mail(host, host_len, port, timeout_ms, 0, (uint64_t)BLOOD_CRYPT_MAIL_START_SMTP, NULL, gen, status);
 }
 
 uint64_t blood_crypt_mail_open_loopback(const uint8_t *host, uint64_t host_len, uint64_t port,
                                         uint64_t start, const uint8_t *pin, uint64_t pin_len,
                                         uint8_t *seen, uint64_t seen_cap, uint64_t timeout_ms,
-                                        uint32_t *status) {
+                                        uint64_t cancel_gen, uint32_t *status) {
     if (status == NULL) {
         return 0;
     }
@@ -1336,7 +1351,7 @@ uint64_t blood_crypt_mail_open_loopback(const uint8_t *host, uint64_t host_len, 
     if (local.pinned) {
         memcpy(local.want, pin, sizeof(local.want));
     }
-    uint64_t id = open_mail(host, host_len, port, timeout_ms, 0, start, &local, status);
+    uint64_t id = open_mail(host, host_len, port, timeout_ms, 0, start, &local, cancel_gen, status);
     if (local.showed && (*status == (uint32_t)BLOOD_CRYPT_MAIL_OK ||
                          *status == (uint32_t)BLOOD_CRYPT_MAIL_TLS)) {
         memcpy(seen, local.seen, sizeof(local.seen));
@@ -1549,6 +1564,10 @@ void blood_crypt_mail_close(uint64_t conn) {
     if (to_close != NULL) {
         close_and_free_conn(to_close);
     }
+}
+
+uint64_t blood_crypt_mail_cancel_gen(void) {
+    return atomic_load_explicit(&g_cancel_gen, memory_order_acquire);
 }
 
 void blood_crypt_mail_cancel_all(void) {

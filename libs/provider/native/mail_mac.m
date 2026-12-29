@@ -721,16 +721,20 @@ uint64_t blood_crypt_mail_open_smtp_starttls(const uint8_t *host, uint64_t host_
 uint64_t blood_crypt_mail_open_loopback(const uint8_t *host, uint64_t host_len, uint64_t port,
                                         uint64_t start, const uint8_t *pin, uint64_t pin_len,
                                         uint8_t *seen, uint64_t seen_cap, uint64_t timeout_ms,
-                                        uint32_t *status) {
+                                        uint64_t cancel_gen, uint32_t *status) {
     @autoreleasepool {
         if (!status) return 0;
-        uint64_t open_gen = atomic_load_explicit(&g_cancel_gen, memory_order_acquire);
+        uint64_t open_gen = cancel_gen;
         *status = BLOOD_CRYPT_MAIL_INVALID;
         if (!mail_wire_loopback(host, host_len) || !port || port > UINT16_MAX ||
             start > BLOOD_CRYPT_MAIL_START_SMTP || (pin_len && (!pin || pin_len != BLOOD_CRYPT_MAIL_PIN)) ||
             !seen || seen_cap < BLOOD_CRYPT_MAIL_PIN) return 0;
         MailAddress expected;
         if (!mail_loopback_address(host, host_len, (uint16_t)port, &expected)) return 0;
+        if (cancel_gen_changed(open_gen)) {
+            *status = BLOOD_CRYPT_MAIL_CLOSED;
+            return 0;
+        }
         MailHost name = {0};
         memcpy(name.bytes, host, host_len);
 
@@ -746,10 +750,14 @@ uint64_t blood_crypt_mail_open_loopback(const uint8_t *host, uint64_t host_len, 
         s->pinned = pin_len != 0;
         s->probing = pin_len == 0;
         if (s->pinned) memcpy(s->pin, pin, sizeof(s->pin));
-        uint32_t seconds = (uint32_t)((mail_timeout(timeout_ms) + 999) / 1000);
-        s->connection = mail_connection_starttls(name, (uint16_t)port, seconds, start, s);
         uint32_t result = BLOOD_CRYPT_MAIL_FAILED;
         bool direct_ok = false;
+        if (cancel_gen_changed(open_gen)) {
+            result = BLOOD_CRYPT_MAIL_CLOSED;
+        } else {
+            uint32_t seconds = (uint32_t)((mail_timeout(timeout_ms) + 999) / 1000);
+            s->connection = mail_connection_starttls(name, (uint16_t)port, seconds, start, s);
+        }
         if (s->connection) {
             mail_start_locked(s);
             result = mail_wait_locked(s, deadline, ^bool{ return s->phase != MailReady; });
@@ -1065,6 +1073,10 @@ void blood_crypt_mail_close(uint64_t conn) {
         pthread_cond_broadcast(&s->changed);
         pthread_mutex_unlock(&s->lock);
     }
+}
+
+uint64_t blood_crypt_mail_cancel_gen(void) {
+    return atomic_load_explicit(&g_cancel_gen, memory_order_acquire);
 }
 
 void blood_crypt_mail_cancel_all(void) {

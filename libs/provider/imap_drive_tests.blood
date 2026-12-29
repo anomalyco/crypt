@@ -158,7 +158,7 @@ priv layer IdServerWire: MailWire needs { IdServerScript } {
     }
     fn open_smtp_starttls(host: str, port: u16, timeout_ms: u64) -> u64 fails { WireFault } { fail .Invalid }
     fn open_loopback(server: MailServer, start: WireStart, timeout_ms: u64) -> u64 fails { WireFault } { fail .Invalid }
-    fn loopback_pin(server: MailServer, start: WireStart, timeout_ms: u64) -> str fails { WireFault } { fail .Invalid }
+    fn loopback_pin(server: MailServer, start: WireStart, timeout_ms: u64, cancel_gen: u64) -> str fails { WireFault } { fail .Invalid }
     fn write(conn: u64, bytes: [u8], timeout_ms: u64) fails { WireFault } {
         let text = std.text.from_utf8_slice(bytes) ?? ""
         let from: u64 = 0
@@ -175,6 +175,7 @@ priv layer IdServerWire: MailWire needs { IdServerScript } {
         out
     }
     fn close(conn: u64) {}
+    fn cancel_gen() -> u64 { 0 }
 }
 
 test "imap_open sends RFC 2971 ID before EXAMINE when server advertises ID (#161)" {

@@ -222,10 +222,13 @@ static inline int mail_wire_imap_line(MailWireImapStart *st, const uint8_t *line
 // No authority vouches for such a server, so the system is not asked: the SHA-256 of the
 // certificate it shows must be the 32 bytes at `pin`, or *status is TLS. That hash is copied to
 // `seen` (at least 32 bytes) once known. With pin_len 0 nothing opens and *status is TLS.
+// `cancel_gen` is the caller's baseline from blood_crypt_mail_cancel_gen(): if it is already stale
+// after input validation, *status is CLOSED and nothing is dialed; otherwise it stays the
+// attempt's baseline for the entire open instead of re-sampling.
 uint64_t blood_crypt_mail_open_loopback(const uint8_t *host, uint64_t host_len, uint64_t port,
                                         uint64_t start, const uint8_t *pin, uint64_t pin_len,
                                         uint8_t *seen, uint64_t seen_cap, uint64_t timeout_ms,
-                                        uint32_t *status);
+                                        uint64_t cancel_gen, uint32_t *status);
 
 // Hand all len bytes to the connection, in order, within timeout_ms. Returns a status.
 uint32_t blood_crypt_mail_write(uint64_t conn, const uint8_t *bytes, uint64_t len,
@@ -242,5 +245,9 @@ void blood_crypt_mail_close(uint64_t conn);
 
 // Abort all currently blocking or open mail connections (used on shutdown and preemption).
 void blood_crypt_mail_cancel_all(void);
+
+// Monotonic count of blood_crypt_mail_cancel_all calls, so callers can stop before redialing
+// after a cancellation that surfaced as BLOOD_CRYPT_MAIL_CLOSED.
+uint64_t blood_crypt_mail_cancel_gen(void);
 
 #endif

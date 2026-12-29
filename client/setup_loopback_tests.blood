@@ -11,13 +11,45 @@ priv struct BridgeState {
     heard: str = ""
     tag: str = ""
     smtp: bool = false
+    imap_tls: bool = false
+    smtp_tls: bool = false
+    delay_ms: u64 = 0
+    mismatch_delay_ms: u64 = 0
+    silent: bool = false
+    close_on_mismatch: bool = false
+    cancel_before_pin: u64 = 0
+    cancel_on_pin: u64 = 0
+    cancel_after_ok_pin: bool = false
+    cancel_gen: u64 = 0
+    pin_attempts: u64 = 0
+    rejected_pins: u64 = 0
+    pin_calls: u64 = 0
+    open_calls: u64 = 0
+    pin_timeouts: Vec<u64> = []
 }
 
 priv service BridgeScript {
     fn show(pin: str)
     fn pin() -> str
+    fn modes(imap_tls: bool, smtp_tls: bool)
+    fn timing(delay_ms: u64, mismatch_delay_ms: u64, silent: bool)
+    fn get_timing() -> (u64, u64, bool)
+    fn set_close_on_mismatch(close: bool)
+    fn close_on_mismatch() -> bool
+    fn set_cancel(on_pin: u64, after_ok: bool)
+    fn set_cancel_before_pin(attempt: u64)
+    fn cancel_gen() -> u64
+    fn wants_tls(smtp: bool) -> bool
+    fn admit_pin(timeout_ms: u64, caller_gen: u64) -> bool
+    fn finish_ok_pin()
+    fn note_open()
+    fn counts() -> (u64, u64)
+    fn rejected_pins() -> u64
+    fn pin_timeouts() -> Vec<u64>
+    fn reset_counts()
     fn begin(smtp: bool)
     fn greet()
+    fn greet_smtp()
     fn hear(line: str)
     fn answer() -> str
     fn heard() -> str
@@ -51,18 +83,89 @@ priv fn bridge_reply(mut b: BridgeState, line: str) {
     b.out.push("${tag} OK done\r\n")
 }
 
+priv fn bridge_check_start(port: u16, start: provider.WireStart, timeout_ms: u64) -> bool needs { BridgeScript } fails { provider.WireFault } {
+    let is_smtp = port == 1025 || port == 587
+    let is_imap = port == 1143
+    if !is_imap && !is_smtp { fail .Timeout }
+    let (delay_ms, mismatch_delay_ms, silent) = BridgeScript.get_timing()
+    if silent { fail .Timeout }
+    let wants_tls = BridgeScript.wants_tls(is_smtp)
+    let want: provider.WireStart = if wants_tls { .Tls } else if is_smtp { .Smtp } else { .Imap }
+    if start != want {
+        // An implicit-TLS listener stays silent waiting for ClientHello (timeout);
+        // a STARTTLS listener sends a plaintext greeting that fails a TLS handshake.
+        if wants_tls || mismatch_delay_ms > timeout_ms { fail .Timeout }
+        if BridgeScript.close_on_mismatch() { fail .Closed }
+        fail .Tls
+    }
+    if delay_ms > timeout_ms { fail .Timeout }
+    is_smtp
+}
+
 priv layer BridgeScripted: BridgeScript {
     let state: std.sync.Shared<std.sync.Mutex<BridgeState>> = std.sync.Shared.new_mutex<BridgeState>(BridgeState {})
     fn show(pin: str) { state.with_mutex(|mut b: BridgeState| { b.pin = pin.clone() }) }
     fn pin() -> str { state.with_mutex(|mut b: BridgeState| -> str { b.pin.clone() }) }
+    fn modes(imap_tls: bool, smtp_tls: bool) { state.with_mutex(|mut b: BridgeState| { b.imap_tls = imap_tls; b.smtp_tls = smtp_tls }) }
+    fn timing(delay_ms: u64, mismatch_delay_ms: u64, silent: bool) {
+        state.with_mutex(|mut b: BridgeState| { b.delay_ms = delay_ms; b.mismatch_delay_ms = mismatch_delay_ms; b.silent = silent })
+    }
+    fn get_timing() -> (u64, u64, bool) {
+        state.with_mutex(|mut b: BridgeState| -> (u64, u64, bool) { (b.delay_ms, b.mismatch_delay_ms, b.silent) })
+    }
+    fn set_close_on_mismatch(close: bool) { state.with_mutex(|mut b: BridgeState| { b.close_on_mismatch = close }) }
+    fn close_on_mismatch() -> bool { state.with_mutex(|mut b: BridgeState| -> bool { b.close_on_mismatch }) }
+    fn set_cancel(on_pin: u64, after_ok: bool) {
+        state.with_mutex(|mut b: BridgeState| { b.cancel_on_pin = on_pin; b.cancel_after_ok_pin = after_ok })
+    }
+    fn set_cancel_before_pin(attempt: u64) {
+        state.with_mutex(|mut b: BridgeState| { b.cancel_before_pin = attempt })
+    }
+    fn cancel_gen() -> u64 { state.with_mutex(|mut b: BridgeState| -> u64 { b.cancel_gen }) }
+    fn wants_tls(smtp: bool) -> bool { state.with_mutex(|mut b: BridgeState| -> bool { if smtp { b.smtp_tls } else { b.imap_tls } }) }
+    fn admit_pin(timeout_ms: u64, caller_gen: u64) -> bool {
+        state.with_mutex(|mut b: BridgeState| -> bool {
+            b.pin_attempts += 1
+            // Simulate cancel_all firing after the caller's check and before native open admission.
+            if b.cancel_before_pin != 0 && b.pin_attempts == b.cancel_before_pin {
+                b.cancel_gen += 1
+            }
+            if caller_gen != b.cancel_gen {
+                b.rejected_pins += 1
+                return false
+            }
+            b.pin_calls += 1
+            b.pin_timeouts.push(timeout_ms)
+            if b.cancel_on_pin != 0 && b.pin_calls == b.cancel_on_pin {
+                b.cancel_gen += 1
+                return false
+            }
+            true
+        })
+    }
+    fn finish_ok_pin() {
+        state.with_mutex(|mut b: BridgeState| {
+            if b.cancel_after_ok_pin { b.cancel_gen += 1 }
+        })
+    }
+    fn note_open() { state.with_mutex(|mut b: BridgeState| { b.open_calls += 1 }) }
+    fn counts() -> (u64, u64) { state.with_mutex(|mut b: BridgeState| -> (u64, u64) { (b.pin_calls, b.open_calls) }) }
+    fn rejected_pins() -> u64 { state.with_mutex(|mut b: BridgeState| -> u64 { b.rejected_pins }) }
+    fn pin_timeouts() -> Vec<u64> { state.with_mutex(|mut b: BridgeState| -> Vec<u64> { b.pin_timeouts.clone() }) }
+    fn reset_counts() {
+        state.with_mutex(|mut b: BridgeState| {
+            b.pin_attempts = 0; b.rejected_pins = 0; b.pin_calls = 0; b.open_calls = 0; b.pin_timeouts.clear()
+        })
+    }
     fn begin(smtp: bool) { state.with_mutex(|mut b: BridgeState| { b.smtp = smtp; b.out = "" }) }
     fn greet() { state.with_mutex(|mut b: BridgeState| { b.out.push("* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] ready\r\n") }) }
+    fn greet_smtp() { state.with_mutex(|mut b: BridgeState| { b.out.push("220 bridge ESMTP ready\r\n") }) }
     fn hear(line: str) { state.with_mutex(|mut b: BridgeState| { bridge_reply(mut b, line) }) }
     fn answer() -> str { state.with_mutex(|mut b: BridgeState| -> str { std.mem.take(mut b.out) }) }
     fn heard() -> str { state.with_mutex(|mut b: BridgeState| -> str { std.mem.take(mut b.heard) }) }
 }
 
-/// Bridge as the transport reports it: only by STARTTLS, only with its own certificate.
+/// Bridge as the transport reports it: STARTTLS or implicit TLS per port, only with its own certificate.
 priv layer BridgeWire: provider.MailWire needs { BridgeScript } {
     fn open(host: str, port: u16, timeout_ms: u64) -> u64 fails { provider.WireFault } {
         if host != "imap.example.com" || port != 993 { fail .Invalid }
@@ -72,12 +175,20 @@ priv layer BridgeWire: provider.MailWire needs { BridgeScript } {
     }
     fn open_smtp_starttls(host: str, port: u16, timeout_ms: u64) -> u64 fails { provider.WireFault } { fail .Invalid }
     fn open_loopback(server: provider.MailServer, start: provider.WireStart, timeout_ms: u64) -> u64 fails { provider.WireFault } {
-        if !provider.wire_pin_valid(server.pin) || server.pin != BridgeScript.pin() { fail .Tls }
-        if !(start == .Imap && server.port == 1143) && !(start == .Smtp && (server.port == 1025 || server.port == 587)) { fail .Timeout }
-        BridgeScript.begin(start == .Smtp)
+        if !provider.wire_pin_valid(server.pin) { fail .Tls }
+        BridgeScript.note_open()
+        let smtp = bridge_check_start(server.port, start, timeout_ms)?
+        if server.pin != BridgeScript.pin() { fail .Tls }
+        BridgeScript.begin(smtp)
+        if start == .Tls {
+            if smtp { BridgeScript.greet_smtp() } else { BridgeScript.greet() }
+        }
         1
     }
-    fn loopback_pin(server: provider.MailServer, start: provider.WireStart, timeout_ms: u64) -> str fails { provider.WireFault } {
+    fn loopback_pin(server: provider.MailServer, start: provider.WireStart, timeout_ms: u64, cancel_gen: u64) -> str fails { provider.WireFault } {
+        if !BridgeScript.admit_pin(timeout_ms, cancel_gen) { fail .Closed }
+        let _ = bridge_check_start(server.port, start, timeout_ms)?
+        BridgeScript.finish_ok_pin()
         BridgeScript.pin()
     }
     fn write(conn: u64, bytes: [u8], timeout_ms: u64) fails { provider.WireFault } {
@@ -95,6 +206,7 @@ priv layer BridgeWire: provider.MailWire needs { BridgeScript } {
         out
     }
     fn close(conn: u64) {}
+    fn cancel_gen() -> u64 { BridgeScript.cancel_gen() }
 }
 
 priv fn bridge_secret() -> SetupSecret {
@@ -328,4 +440,480 @@ test "pin mismatch copy directs sign-out and re-sign-in without removing the acc
     assert og_phase(held, clk.now_ms) == OutPhase.Hold
     assert outbox_status(held, clk, []).contains("certificate")
     assert om_brief(held, clk, []).contains("certificate")
+}
+
+test "a Bridge account in SSL (implicit TLS) mode connects, persists, restores, and rejects wrong pins" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, BridgeScripted, BridgeWire } {
+        let dir = std.r#test.TempDir.with_prefix("bridge-ssl")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let profile = dir.path().clone()
+        assert kc_set_secret_file("${profile}/secrets.json")
+        defer { let _ = kc_set_secret_file("") }
+        kc_set_policy(.Write)
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+
+        // Mixed mode (issue #57): IMAP 1143 on STARTTLS, SMTP 1025 on implicit TLS (SSL).
+        BridgeScript.show(BRIDGE_PIN)
+        BridgeScript.modes(false, true)
+        let logins: Vec<SignIn> = []
+        let address = "nora@proton.me"
+        let account = login_account("imap", "127.0.0.1", 1143, address, address)
+        let reading = SetupEntry { ticket: 1, address: address.clone(), host: "127.0.0.1", port: 1143, username: address.clone(), secret: bridge_secret() }
+        assert word(json_value(setup_connect(mut db, mut logins, profile, false, move reading)), "reading") == account
+        BridgeScript.reset_counts()
+        let sending = SetupEntry { ticket: 2, rejoin: account.clone(), smtp: true, address: address.clone(), host: "127.0.0.1", port: 1025,
+            username: address.clone(), secret: bridge_secret() }
+        let smtp_ans = setup_connect(mut db, mut logins, profile, false, move sending)
+        assert word(json_value(smtp_ans), "sending") == account
+        let smtp_probes = BridgeScript.pin_timeouts()
+        assert smtp_probes.len() == 2 && smtp_probes[0] == provider.WIRE_LOOPBACK_PROBE_MS && smtp_probes[1] <= provider.WIRE_LOOPBACK_PROBE_MS
+        let .Some(saved) = post.account_remote(mut db, account)? else { assert false; return }
+        assert saved.imap.security == .StartTls
+        assert saved.smtp.security == .Tls
+        let .Ok { value: sec } = kc_load_silent(profile, account) else { assert false; return }
+        assert sec.tls == "starttls" && sec.smtp_tls == "tls"
+
+        // Full SSL mode: both IMAP 1143 and SMTP 1025 on implicit TLS.
+        BridgeScript.modes(true, true)
+        let ssl_addr = "tessa@proton.me"
+        let ssl_id = login_account("imap", "127.0.0.1", 1143, ssl_addr, ssl_addr)
+        let ssl_logins: Vec<SignIn> = []
+        let ssl_in = SetupEntry { ticket: 3, address: ssl_addr.clone(), host: "127.0.0.1", port: 1143, username: ssl_addr.clone(), secret: bridge_secret() }
+        assert word(json_value(setup_connect(mut db, mut ssl_logins, profile, false, move ssl_in)), "reading") == ssl_id
+        let ssl_out = SetupEntry { ticket: 4, rejoin: ssl_id.clone(), smtp: true, address: ssl_addr.clone(), host: "127.0.0.1", port: 1025,
+            username: ssl_addr.clone(), secret: bridge_secret() }
+        assert word(json_value(setup_connect(mut db, mut ssl_logins, profile, false, move ssl_out)), "sending") == ssl_id
+        let .Some(ssl_saved) = post.account_remote(mut db, ssl_id)? else { assert false; return }
+        assert ssl_saved.imap.security == .Tls && ssl_saved.smtp.security == .Tls
+        let .Ok { value: ssl_sec } = kc_load_silent(profile, ssl_id) else { assert false; return }
+        assert ssl_sec.tls == "tls" && ssl_sec.smtp_tls == "tls"
+
+        // Recall and discovery accept saved implicit TLS on loopback 1143 and 1025.
+        let rec_imap = json_value(setup_recall(mut db, ssl_id, false))
+        assert setup_found(field(field(rec_imap, "ok"), "DiscoveredAccount"), ssl_addr, false) is .Some(_)
+        let rec_smtp = json_value(setup_recall(mut db, ssl_id, true))
+        assert setup_found(field(field(rec_smtp, "ok"), "DiscoveredAccount"), ssl_addr, true) is .Some(_)
+
+        // Restart restore uses persisted implicit TLS directly with zero fallback probing.
+        let (restored, blocked) = kc_load_all_sessions(mut db, profile, false)
+        assert blocked.len() == 0 && restored.len() == 2
+        let ssl_idx: u64 = if restored[0].account == ssl_id { 0 } else { 1 }
+        let ssl_login = restored[ssl_idx].clone()
+        BridgeScript.reset_counts()
+        let _ = transfer_mail(mut db, ssl_login, true)?
+        let (pins_used, opens_used) = BridgeScript.counts()
+        assert pins_used == 0 && opens_used == 1
+        let smtp_args = json_value("{\"host\":\"127.0.0.1\",\"port\":1025,\"tls\":\"Implicit\",\"append\":false}")
+        assert check_smtp(mut db, ssl_login, smtp_args)? == "{\"ok\":\"Configured\"}"
+        // autosync_sign_in_from_secret also preserves implicit TLS.
+        let .Some(auto_ssl) = autosync_sign_in_from_secret(ssl_sec, ssl_saved) else { assert false; return }
+        assert check_smtp(mut db, auto_ssl, smtp_args)? == "{\"ok\":\"Configured\"}"
+
+        // Background sync never silently flips a persisted .Tls account to .StartTls.
+        BridgeScript.modes(false, false)
+        BridgeScript.reset_counts()
+        let bg_failed = try { let _ = transfer_mail(mut db, ssl_login, true)?; false } catch {
+            provider.ProviderError.Tls => true
+            _ => false
+        }
+        assert bg_failed
+        let (bg_pins, bg_opens) = BridgeScript.counts()
+        assert bg_pins == 0 && bg_opens == 1
+        let .Some(still_tls) = post.account_remote(mut db, ssl_id)? else { assert false; return }
+        assert still_tls.imap.security == .Tls
+
+        // Explicit re-sign-in on the live restored vector (send=true) after switching Bridge from
+        // SSL to STARTTLS still rejects a wrong pin, retains the old session on failure, and
+        // updates both IMAP and SMTP in place with the pinned cert.
+        BridgeScript.show(OTHER_PIN)
+        let bad_rejoin = SetupEntry { ticket: 5, rejoin: ssl_id.clone(), address: ssl_addr.clone(), host: "127.0.0.1", port: 1143, username: ssl_addr.clone(), secret: bridge_secret() }
+        assert setup_connect(mut db, mut restored, profile, false, move bad_rejoin) == "{\"err\":\"Pin\"}"
+        BridgeScript.show(BRIDGE_PIN)
+        let ok_rejoin = SetupEntry { ticket: 6, rejoin: ssl_id.clone(), address: ssl_addr.clone(), host: "127.0.0.1", port: 1143, username: ssl_addr.clone(), secret: bridge_secret() }
+        assert word(json_value(setup_connect(mut db, mut restored, profile, false, move ok_rejoin)), "reading") == ssl_id
+        assert restored[ssl_idx].send && restored[ssl_idx].smtp_security == .Some(.Tls)
+        let .Some(switched) = post.account_remote(mut db, ssl_id)? else { assert false; return }
+        assert switched.imap.security == .StartTls
+        assert switched.smtp.host == "127.0.0.1" && switched.smtp.port == 1025 && switched.smtp.security == .Tls
+        // Failed SMTP reconfiguration leaves the live session untouched.
+        BridgeScript.show(OTHER_PIN)
+        let bad_smtp_rejoin = SetupEntry { ticket: 70, rejoin: ssl_id.clone(), smtp: true, address: ssl_addr.clone(), host: "127.0.0.1", port: 1025,
+            username: ssl_addr.clone(), secret: bridge_secret() }
+        assert setup_connect(mut db, mut restored, profile, false, move bad_smtp_rejoin) == "{\"err\":\"Pin\"}"
+        assert restored[ssl_idx].window_ticket == 6 && restored[ssl_idx].send && restored[ssl_idx].smtp_security == .Some(.Tls)
+        // Non-window (window_ticket == 0) session still refuses SMTP reconfiguration as Active.
+        let cli_login = restored[ssl_idx].clone()
+        cli_login.window_ticket = 0
+        let cli_logins: Vec<SignIn> = [cli_login]
+        BridgeScript.show(BRIDGE_PIN)
+        let cli_smtp = SetupEntry { ticket: 71, rejoin: ssl_id.clone(), smtp: true, address: ssl_addr.clone(), host: "127.0.0.1", port: 1025,
+            username: ssl_addr.clone(), secret: bridge_secret() }
+        assert setup_connect(mut db, mut cli_logins, profile, false, move cli_smtp) == "{\"err\":\"Active\"}"
+        // Same-endpoint loopback SMTP reconfiguration succeeds on the live restored session.
+        let ok_smtp_rejoin = SetupEntry { ticket: 7, rejoin: ssl_id.clone(), smtp: true, address: ssl_addr.clone(), host: "127.0.0.1", port: 1025,
+            username: ssl_addr.clone(), secret: bridge_secret() }
+        assert word(json_value(setup_connect(mut db, mut restored, profile, false, move ok_smtp_rejoin)), "sending") == ssl_id
+        assert restored[ssl_idx].window_ticket == 7 && restored[ssl_idx].smtp_security == .Some(.StartTls)
+        let .Some(switched_both) = post.account_remote(mut db, ssl_id)? else { assert false; return }
+        assert switched_both.smtp.security == .StartTls
+        let .Ok { value: switched_sec } = kc_load_silent(profile, ssl_id) else { assert false; return }
+        assert switched_sec.tls == "starttls" && switched_sec.smtp_tls == "starttls"
+        // A live remote-SMTP session still refuses reconfiguration as Active.
+        let rem_addr = "rem@example.com"
+        let rem_id = login_account("imap", "imap.example.com", 993, rem_addr, rem_addr)
+        let _ = post.account_put(mut db, post.Remote {
+            account: rem_id.clone(), kind: .Imap, address: rem_addr.clone(),
+            imap: post.Endpoint { host: "imap.example.com", port: 993, security: .Tls, user: rem_addr.clone() },
+            smtp: post.Endpoint { host: "smtp.example.com", port: 465, security: .Tls, user: rem_addr.clone() },
+        }, wall_ms())?
+        let rem_logins: Vec<SignIn> = [SignIn {
+            window_ticket: 1, kind: "imap", account: rem_id.clone(), address: rem_addr.clone(),
+            username: rem_addr.clone(), secret: "pw", oauth: false, host: "imap.example.com", port: 993,
+            smtp_host: "smtp.example.com", smtp_port: 465, smtp_username: rem_addr.clone(), smtp_secret: "pw",
+            smtp_oauth: false, send: true, write: true, folder: "INBOX",
+        }]
+        let rem_smtp = SetupEntry { ticket: 72, rejoin: rem_id.clone(), smtp: true, address: rem_addr.clone(), host: "smtp.example.com", port: 465,
+            username: rem_addr.clone(), secret: bridge_secret() }
+        assert setup_connect(mut db, mut rem_logins, profile, false, move rem_smtp) == "{\"err\":\"Active\"}"
+
+        // Rebind is scoped to the protocol just verified: a stale IMAP mode cannot be written back
+        // by SMTP setup, and a stale SMTP mode cannot be written back by IMAP rejoin.
+        let stale_imap = restored[ssl_idx].clone()
+        stale_imap.send = false
+        stale_imap.security = .Some(.Tls)
+        let stale_imap_logins: Vec<SignIn> = [stale_imap.clone()]
+        BridgeScript.reset_counts()
+        let stale_smtp_try = SetupEntry { ticket: 73, rejoin: ssl_id.clone(), smtp: true, address: ssl_addr.clone(), host: "127.0.0.1", port: 1025,
+            username: ssl_addr.clone(), secret: bridge_secret() }
+        assert setup_connect(mut db, mut stale_imap_logins, profile, false, move stale_smtp_try) == "{\"err\":\"Stale\"}"
+        let (sp, so) = BridgeScript.counts()
+        assert sp == 0 && so == 0
+        let stale_imap_direct = stale_imap.clone()
+        stale_imap_direct.send = true
+        let direct_refused = try { register_login_interactive(mut db, stale_imap_direct, .Smtp)?; false } catch {
+            post.Fault { .. } => true
+            _ => false
+        }
+        assert direct_refused
+        let .Some(after_stale_imap) = post.account_remote(mut db, ssl_id)? else { assert false; return }
+        assert after_stale_imap.imap.security == .StartTls
+
+        let stale_smtp = restored[ssl_idx].clone()
+        stale_smtp.smtp_security = .Some(.Tls)
+        let stale_smtp_logins: Vec<SignIn> = [stale_smtp]
+        let stale_imap_try = SetupEntry { ticket: 74, rejoin: ssl_id.clone(), address: ssl_addr.clone(), host: "127.0.0.1", port: 1143,
+            username: ssl_addr.clone(), secret: bridge_secret() }
+        assert setup_connect(mut db, mut stale_smtp_logins, profile, false, move stale_imap_try) == "{\"err\":\"Stale\"}"
+        let .Some(after_stale_smtp) = post.account_remote(mut db, ssl_id)? else { assert false; return }
+        assert after_stale_smtp.smtp.security == .StartTls
+
+        // Explicit SetupEntry.security is honored without fallback, and disallowed modes fail Invalid.
+        BridgeScript.modes(true, true)
+        let exp_addr = "vera@proton.me"
+        let exp_id = login_account("imap", "127.0.0.1", 1143, exp_addr, exp_addr)
+        let exp_logins: Vec<SignIn> = []
+        BridgeScript.reset_counts()
+        let exp_wrong = SetupEntry { ticket: 8, address: exp_addr.clone(), host: "127.0.0.1", port: 1143, security: .Some(.StartTls),
+            username: exp_addr.clone(), secret: bridge_secret() }
+        assert setup_connect(mut db, mut exp_logins, profile, false, move exp_wrong) == "{\"err\":\"Offline\"}"
+        let (exp_pins, _) = BridgeScript.counts()
+        assert exp_pins == 1
+        BridgeScript.reset_counts()
+        let exp_ok = SetupEntry { ticket: 9, address: exp_addr.clone(), host: "127.0.0.1", port: 1143, security: .Some(.Tls),
+            username: exp_addr.clone(), secret: bridge_secret() }
+        assert word(json_value(setup_connect(mut db, mut exp_logins, profile, false, move exp_ok)), "reading") == exp_id
+        let (exp_ok_pins, _) = BridgeScript.counts()
+        assert exp_ok_pins == 1
+        let bad_remote = SetupEntry { ticket: 10, address: "x@example.com", host: "imap.example.com", port: 993, security: .Some(.StartTls),
+            username: "x@example.com", secret: bridge_secret() }
+        assert setup_connect(mut db, mut exp_logins, profile, false, move bad_remote) == "{\"err\":\"Invalid\"}"
+    }
+}
+
+test "loopback TLS probing fails fast on silent listeners and retries a single surviving mode" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, BridgeScripted, BridgeWire } {
+        let dir = std.r#test.TempDir.with_prefix("bridge-timing")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let profile = dir.path().clone()
+        assert kc_set_secret_file("${profile}/secrets.json")
+        defer { let _ = kc_set_secret_file("") }
+        kc_set_policy(.Write)
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        BridgeScript.show(BRIDGE_PIN)
+        let probe_ms = provider.WIRE_LOOPBACK_PROBE_MS
+        let retry_ms = provider.WIRE_LOOPBACK_RETRY_MS
+        let default_ms = provider.WireLimits {}.connect_ms
+        let logins: Vec<SignIn> = []
+
+        // A completely silent listener fails fast after the two initial probes (<= 2 * probe_ms).
+        BridgeScript.modes(false, false)
+        BridgeScript.timing(0, 0, true)
+        BridgeScript.reset_counts()
+        let asil = "silent@proton.me"
+        let esil = SetupEntry { ticket: 4, address: asil.clone(), host: "127.0.0.1", port: 1143, username: asil.clone(), secret: bridge_secret() }
+        assert setup_connect(mut db, mut logins, profile, false, move esil) == "{\"err\":\"Offline\"}"
+        let tsil = BridgeScript.pin_timeouts()
+        assert tsil.len() == 2 && tsil[0] == probe_ms && tsil[1] <= probe_ms
+        assert tsil[0] + tsil[1] <= 2 * probe_ms && tsil[0] + tsil[1] <= 6000
+
+        // A listener silent on both modes during the 3s probes is indistinguishable from a silent
+        // listener during auto-detect (fails fast in 2 probes), while an explicit mode gets the
+        // full connect_ms (20s) in a single dial.
+        BridgeScript.modes(false, false)
+        BridgeScript.timing(6000, 6000, false)
+        BridgeScript.reset_counts()
+        let a6 = "six@proton.me"
+        let id6 = login_account("imap", "127.0.0.1", 1143, a6, a6)
+        let e6_auto = SetupEntry { ticket: 1, address: a6.clone(), host: "127.0.0.1", port: 1143, username: a6.clone(), secret: bridge_secret() }
+        assert setup_connect(mut db, mut logins, profile, false, move e6_auto) == "{\"err\":\"Offline\"}"
+        let t6_auto = BridgeScript.pin_timeouts()
+        assert t6_auto.len() == 2 && t6_auto[0] + t6_auto[1] <= 2 * probe_ms
+        BridgeScript.reset_counts()
+        let e6_exp = SetupEntry { ticket: 10, address: a6.clone(), host: "127.0.0.1", port: 1143, security: .Some(.StartTls), username: a6.clone(), secret: bridge_secret() }
+        assert word(json_value(setup_connect(mut db, mut logins, profile, false, move e6_exp)), "reading") == id6
+        let t6_exp = BridgeScript.pin_timeouts()
+        assert t6_exp.len() == 1 && t6_exp[0] == default_ms
+
+        BridgeScript.modes(true, true)
+        BridgeScript.timing(6000, 6000, false)
+        BridgeScript.reset_counts()
+        let a6t = "six-tls@proton.me"
+        let id6t = login_account("imap", "127.0.0.1", 1143, a6t, a6t)
+        let e6t = SetupEntry { ticket: 11, address: a6t.clone(), host: "127.0.0.1", port: 1143, security: .Some(.Tls), username: a6t.clone(), secret: bridge_secret() }
+        assert word(json_value(setup_connect(mut db, mut logins, profile, false, move e6t)), "reading") == id6t
+        let t6t = BridgeScript.pin_timeouts()
+        assert t6t.len() == 1 && t6t[0] == default_ms
+        let .Some(r6t) = post.account_remote(mut db, id6t)? else { assert false; return }
+        assert r6t.imap.security == .Tls
+
+        // A 9s-delayed STARTTLS listener whose TLS probe actively mismatches gets the single
+        // surviving-mode retry (up to retry_ms).
+        BridgeScript.modes(false, false)
+        BridgeScript.timing(9000, 0, false)
+        BridgeScript.reset_counts()
+        let a9 = "nine@proton.me"
+        let id9 = login_account("imap", "127.0.0.1", 1143, a9, a9)
+        let e9 = SetupEntry { ticket: 2, address: a9.clone(), host: "127.0.0.1", port: 1143, username: a9.clone(), secret: bridge_secret() }
+        assert word(json_value(setup_connect(mut db, mut logins, profile, false, move e9)), "reading") == id9
+        let t9 = BridgeScript.pin_timeouts()
+        assert t9.len() == 3 && t9[0] == probe_ms && t9[1] <= probe_ms && t9[2] > probe_ms && t9[2] <= retry_ms
+        assert t9[0] + t9[1] + t9[2] <= 2 * probe_ms + retry_ms
+        let .Some(r9) = post.account_remote(mut db, id9)? else { assert false; return }
+        assert r9.imap.security == .StartTls
+
+        // Rejoining a saved .Tls account against a 9s-delayed STARTTLS listener also finishes.
+        let asw = "switch@proton.me"
+        let idsw = login_account("imap", "127.0.0.1", 1143, asw, asw)
+        let _ = post.account_put(mut db, post.Remote {
+            account: idsw.clone(), kind: .Imap, address: asw.clone(),
+            imap: post.Endpoint { host: "127.0.0.1", port: 1143, security: .Tls, user: asw.clone() },
+        }, wall_ms())?
+        BridgeScript.reset_counts()
+        let esw = SetupEntry { ticket: 3, rejoin: idsw.clone(), address: asw.clone(), host: "127.0.0.1", port: 1143, username: asw.clone(), secret: bridge_secret() }
+        assert word(json_value(setup_connect(mut db, mut logins, profile, false, move esw)), "reading") == idsw
+        let tsw = BridgeScript.pin_timeouts()
+        assert tsw.len() == 3 && tsw[0] == probe_ms && tsw[1] <= probe_ms && tsw[2] > probe_ms && tsw[2] <= retry_ms
+        assert tsw[0] + tsw[1] + tsw[2] <= 2 * probe_ms + retry_ms
+        let .Some(rsw) = post.account_remote(mut db, idsw)? else { assert false; return }
+        assert rsw.imap.security == .StartTls
+
+        // A saved .Tls account whose peer now sends a STARTTLS greeting but stalls during upgrade
+        // reports Offline (the retry timeout), not Tls (the discarded mode's mismatch).
+        let ast = "stall@proton.me"
+        let idst = login_account("imap", "127.0.0.1", 1143, ast, ast)
+        let _ = post.account_put(mut db, post.Remote {
+            account: idst.clone(), kind: .Imap, address: ast.clone(),
+            imap: post.Endpoint { host: "127.0.0.1", port: 1143, security: .Tls, user: ast.clone() },
+        }, wall_ms())?
+        BridgeScript.timing(60000, 0, false)
+        BridgeScript.reset_counts()
+        let est = SetupEntry { ticket: 12, rejoin: idst.clone(), address: ast.clone(), host: "127.0.0.1", port: 1143, username: ast.clone(), secret: bridge_secret() }
+        assert setup_connect(mut db, mut logins, profile, false, move est) == "{\"err\":\"Offline\"}"
+        let tst = BridgeScript.pin_timeouts()
+        assert tst.len() == 3 && tst[2] <= retry_ms
+    }
+}
+
+test "loopback TLS probing stops immediately on cancellation without redialing" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, BridgeScripted, BridgeWire } {
+        let dir = std.r#test.TempDir.with_prefix("bridge-cancel")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let profile = dir.path().clone()
+        assert kc_set_secret_file("${profile}/secrets.json")
+        defer { let _ = kc_set_secret_file("") }
+        kc_set_policy(.Write)
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        BridgeScript.show(BRIDGE_PIN)
+        let logins: Vec<SignIn> = []
+
+        // Cancellation during the first probe (WireFault.Closed + cancel_gen bump) does not dial alt.
+        BridgeScript.modes(true, true)
+        BridgeScript.timing(0, 0, false)
+        BridgeScript.set_cancel(1, false)
+        BridgeScript.reset_counts()
+        let a1 = "c1@proton.me"
+        let e1 = SetupEntry { ticket: 1, address: a1.clone(), host: "127.0.0.1", port: 1143, username: a1.clone(), secret: bridge_secret() }
+        assert setup_connect(mut db, mut logins, profile, false, move e1) == "{\"err\":\"Offline\"}"
+        let (p1, o1) = BridgeScript.counts()
+        assert p1 == 1 && o1 == 0
+
+        // Cancellation during the second probe after a first-probe timeout skips the retry dial.
+        BridgeScript.modes(false, false)
+        BridgeScript.timing(9000, 0, false)
+        BridgeScript.set_cancel(2, false)
+        BridgeScript.reset_counts()
+        let a2 = "c2@proton.me"
+        let e2 = SetupEntry { ticket: 2, address: a2.clone(), host: "127.0.0.1", port: 1143, username: a2.clone(), secret: bridge_secret() }
+        assert setup_connect(mut db, mut logins, profile, false, move e2) == "{\"err\":\"Offline\"}"
+        let (p2, o2) = BridgeScript.counts()
+        assert p2 == 2 && o2 == 0
+
+        // Cancellation racing with a successful pin probe stops before opening the login session.
+        BridgeScript.modes(false, false)
+        BridgeScript.timing(0, 0, false)
+        BridgeScript.set_cancel(0, true)
+        BridgeScript.reset_counts()
+        let a3 = "c3@proton.me"
+        let e3 = SetupEntry { ticket: 3, address: a3.clone(), host: "127.0.0.1", port: 1143, username: a3.clone(), secret: bridge_secret() }
+        assert setup_connect(mut db, mut logins, profile, false, move e3) == "{\"err\":\"Offline\"}"
+        let (p3, o3) = BridgeScript.counts()
+        assert p3 == 1 && o3 == 0
+
+        // A closed worker command channel stops before dialing at all.
+        BridgeScript.set_cancel(0, false)
+        BridgeScript.reset_counts()
+        let closed_rx = std.sync.Channel.new<Work>(1)
+        closed_rx.close()
+        defer { let _ = std.sync.Channel.into_vec(move closed_rx) }
+        let a4 = "c4@proton.me"
+        let e4 = SetupEntry { ticket: 4, address: a4.clone(), host: "127.0.0.1", port: 1143, username: a4.clone(), secret: bridge_secret() }
+        assert setup_connect_on(mut db, mut logins, profile, false, move e4, closed_rx) == "{\"err\":\"Offline\"}"
+        let (p4, o4) = BridgeScript.counts()
+        assert p4 == 0 && o4 == 0
+
+        // A non-cancelled peer close on TLS mismatch still probes and selects the alternate mode.
+        let a5 = "peerclose@proton.me"
+        let id5 = login_account("imap", "127.0.0.1", 1143, a5, a5)
+        let _ = post.account_put(mut db, post.Remote {
+            account: id5.clone(), kind: .Imap, address: a5.clone(),
+            imap: post.Endpoint { host: "127.0.0.1", port: 1143, security: .Tls, user: a5.clone() },
+        }, wall_ms())?
+        BridgeScript.modes(false, true)
+        BridgeScript.set_close_on_mismatch(true)
+        BridgeScript.reset_counts()
+        let e5 = SetupEntry { ticket: 5, rejoin: id5.clone(), address: a5.clone(), host: "127.0.0.1", port: 1143, username: a5.clone(), secret: bridge_secret() }
+        assert word(json_value(setup_connect(mut db, mut logins, profile, false, move e5)), "reading") == id5
+        let (p5, o5) = BridgeScript.counts()
+        assert p5 == 2 && o5 == 1
+        let .Some(r5) = post.account_remote(mut db, id5)? else { assert false; return }
+        assert r5.imap.security == .StartTls
+
+        // Cancellation during SMTP's first probe also stops with zero redial.
+        BridgeScript.set_close_on_mismatch(false)
+        BridgeScript.set_cancel(1, false)
+        BridgeScript.reset_counts()
+        let e5_smtp = SetupEntry { ticket: 6, rejoin: id5.clone(), smtp: true, address: a5.clone(), host: "127.0.0.1", port: 1025, username: a5.clone(), secret: bridge_secret() }
+        assert setup_connect(mut db, mut logins, profile, false, move e5_smtp) == "{\"err\":\"Offline\"}"
+        let (p6, o6) = BridgeScript.counts()
+        assert p6 == 1 && o6 == 0
+
+        // Cancellation landing between the caller's check and native open admission of the
+        // alternate probe (attempt 2) is rejected before dialing using the original cancel_gen.
+        BridgeScript.modes(true, true)
+        BridgeScript.timing(0, 0, false)
+        BridgeScript.set_cancel(0, false)
+        BridgeScript.set_cancel_before_pin(2)
+        BridgeScript.reset_counts()
+        let a7 = "race-alt@proton.me"
+        let e7 = SetupEntry { ticket: 7, address: a7.clone(), host: "127.0.0.1", port: 1143, username: a7.clone(), secret: bridge_secret() }
+        assert setup_connect(mut db, mut logins, profile, false, move e7) == "{\"err\":\"Offline\"}"
+        let (p7, o7) = BridgeScript.counts()
+        assert p7 == 1 && BridgeScript.rejected_pins() == 1 && o7 == 0
+
+        // Cancellation landing between the caller's check and native open admission of the 10s
+        // (.Timeout, .Mismatch) retry (attempt 3) is rejected before dialing.
+        BridgeScript.modes(false, false)
+        BridgeScript.timing(9000, 0, false)
+        BridgeScript.set_cancel_before_pin(3)
+        BridgeScript.reset_counts()
+        let a8 = "race-retry-tm@proton.me"
+        let e8 = SetupEntry { ticket: 8, address: a8.clone(), host: "127.0.0.1", port: 1143, username: a8.clone(), secret: bridge_secret() }
+        assert setup_connect(mut db, mut logins, profile, false, move e8) == "{\"err\":\"Offline\"}"
+        let (p8, o8) = BridgeScript.counts()
+        assert p8 == 2 && BridgeScript.rejected_pins() == 1 && o8 == 0
+
+        // Same race on the (.Mismatch, .Timeout) 10s retry (attempt 3) when rejoining a saved .Tls
+        // account against a slow STARTTLS listener.
+        let a9 = "race-retry-mt@proton.me"
+        let id9 = login_account("imap", "127.0.0.1", 1143, a9, a9)
+        let _ = post.account_put(mut db, post.Remote {
+            account: id9.clone(), kind: .Imap, address: a9.clone(),
+            imap: post.Endpoint { host: "127.0.0.1", port: 1143, security: .Tls, user: a9.clone() },
+        }, wall_ms())?
+        BridgeScript.set_cancel_before_pin(3)
+        BridgeScript.reset_counts()
+        let e9 = SetupEntry { ticket: 9, rejoin: id9.clone(), address: a9.clone(), host: "127.0.0.1", port: 1143, username: a9.clone(), secret: bridge_secret() }
+        assert setup_connect(mut db, mut logins, profile, false, move e9) == "{\"err\":\"Offline\"}"
+        let (p9, o9) = BridgeScript.counts()
+        assert p9 == 2 && BridgeScript.rejected_pins() == 1 && o9 == 0
+        BridgeScript.set_cancel_before_pin(0)
+    }
+}
+
+test "failed keychain save after loopback SMTP rebind reconciles from remotes on restart" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, BridgeScripted, BridgeWire } {
+        let dir = std.r#test.TempDir.with_prefix("bridge-kcfail")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let profile = dir.path().clone()
+        assert kc_set_secret_file("${profile}/secrets.json")
+        defer { let _ = kc_set_secret_file("") }
+        kc_set_policy(.Write)
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+
+        BridgeScript.show(BRIDGE_PIN)
+        BridgeScript.modes(true, true)
+        let addr = "kai@proton.me"
+        let id = login_account("imap", "127.0.0.1", 1143, addr, addr)
+        let logins: Vec<SignIn> = []
+        let in_e = SetupEntry { ticket: 1, address: addr.clone(), host: "127.0.0.1", port: 1143, username: addr.clone(), secret: bridge_secret() }
+        assert word(json_value(setup_connect(mut db, mut logins, profile, false, move in_e)), "reading") == id
+        let out_e = SetupEntry { ticket: 2, rejoin: id.clone(), smtp: true, address: addr.clone(), host: "127.0.0.1", port: 1025,
+            username: addr.clone(), secret: bridge_secret() }
+        assert word(json_value(setup_connect(mut db, mut logins, profile, false, move out_e)), "sending") == id
+
+        // Switch Bridge SMTP to STARTTLS while the keychain is readable but refuses writes.
+        BridgeScript.modes(true, false)
+        kc_set_policy(.Read)
+        let rebind_e = SetupEntry { ticket: 3, rejoin: id.clone(), smtp: true, address: addr.clone(), host: "127.0.0.1", port: 1025,
+            username: addr.clone(), secret: bridge_secret() }
+        let ans = json_value(setup_connect(mut db, mut logins, profile, false, move rebind_e))
+        assert word(ans, "sending") == id
+        assert field(ans, "saved") is .Bool { value: false }
+        let .Some(remote) = post.account_remote(mut db, id)? else { assert false; return }
+        assert remote.smtp.security == .StartTls
+        let .Ok { value: stale_sec } = kc_load_silent(profile, id) else { assert false; return }
+        assert stale_sec.smtp_tls == "tls"
+
+        // Restart restores the verified SMTP mode from remotes so IMAP pulls, SMTP checks, and
+        // IMAP rejoin all succeed instead of failing Stale.
+        kc_set_policy(.Write)
+        let (restored, blocked) = kc_load_all_sessions(mut db, profile, false)
+        assert blocked.len() == 0 && restored.len() == 1
+        assert restored[0].smtp_security == .Some(.StartTls)
+        let _ = transfer_mail(mut db, restored[0], true)?
+        let smtp_args = json_value("{\"host\":\"127.0.0.1\",\"port\":1025,\"tls\":\"StartTls\",\"append\":false}")
+        assert check_smtp(mut db, restored[0], smtp_args)? == "{\"ok\":\"Configured\"}"
+        let .Some(auto_login) = autosync_sign_in_from_secret(stale_sec, remote) else { assert false; return }
+        assert auto_login.smtp_security == .Some(.StartTls)
+        let rejoin_e = SetupEntry { ticket: 4, rejoin: id.clone(), address: addr.clone(), host: "127.0.0.1", port: 1143, username: addr.clone(), secret: bridge_secret() }
+        assert word(json_value(setup_connect(mut db, mut restored, profile, false, move rejoin_e)), "reading") == id
+    }
 }
