@@ -38,10 +38,12 @@ pub shareable extern service SqliteSys {
     priv fn exec(db: u64, sql: [u8], mut err_base: u32) -> i32 = "blood_sqlite_exec";
     priv fn vacuum_into(db: u64, dest: std.ffi.CStr) -> i32 = "blood_sqlite_vacuum_into";
     priv fn prepare(db: u64, sql: [u8], mut rc: i32, mut err_base: u32) -> u64 = "blood_sqlite_prepare";
+    priv fn prepare_persistent(db: u64, sql: [u8], mut rc: i32, mut err_base: u32) -> u64 = "blood_sqlite_prepare_persistent";
     priv fn stmt_readonly(st: u64) -> i32 = "blood_sqlite_stmt_readonly";
     priv fn finalize(st: u64) -> i32 = "blood_sqlite_finalize";
     priv fn step(st: u64) -> i32 = "sqlite3_step";
     priv fn reset(st: u64) -> i32 = "sqlite3_reset";
+    priv fn clear_bindings(st: u64) -> i32 = "sqlite3_clear_bindings";
     priv fn bind_int64(st: u64, index: i32, value: i64) -> i32 = "sqlite3_bind_int64";
     priv fn bind_double(st: u64, index: i32, value: f64) -> i32 = "sqlite3_bind_double";
     priv fn bind_text(st: u64, index: i32, bytes: [u8]) -> i32 = "blood_sqlite_bind_text";
@@ -75,17 +77,25 @@ priv fn exec_sql(db: u64, sql: str) -> () needs { SqliteSys } fails { SqliteErro
     if rc != SQLITE_OK { fail error_of_at(db, rc, base) }
 }
 
-priv fn prepare_sql(db: u64, sql: str) -> u64 needs { SqliteSys } fails { SqliteError } {
+priv fn prepare_sql_with(db: u64, sql: str, persistent: bool) -> u64 needs { SqliteSys } fails { SqliteError } {
     if !no_nul(sql) { fail own_error(ErrorKind.Sql { primary: 21u32 }, "SQL contains a NUL byte") }
     let rc: i32 = SQLITE_OK;
     let base: u32 = 0u32;
-    let st: u64 = SqliteSys.prepare(db, sql, mut rc, mut base);
+    let st: u64 = if persistent {
+        SqliteSys.prepare_persistent(db, sql, mut rc, mut base)
+    } else {
+        SqliteSys.prepare(db, sql, mut rc, mut base)
+    };
     if rc != SQLITE_OK {
         if st != 0u64 { let _ = SqliteSys.finalize(st) }
         fail error_of_at(db, rc, base)
     }
     if st == 0u64 { fail error_of(db, 21i32) }
     st
+}
+
+priv fn prepare_sql(db: u64, sql: str) -> u64 needs { SqliteSys } fails { SqliteError } {
+    prepare_sql_with(db, sql, false)?
 }
 
 /// Namespace-scope bridges so companion methods on `Db`/`Stmt` can call `priv` `SqliteSys` ops.
@@ -100,6 +110,7 @@ priv fn prepare_sql(db: u64, sql: str) -> u64 needs { SqliteSys } fails { Sqlite
 @inline priv fn sys_bind_null(st: u64, index: i32) -> i32 needs { SqliteSys } { SqliteSys.bind_null(st, index) }
 @inline priv fn sys_step(st: u64) -> i32 needs { SqliteSys } { SqliteSys.step(st) }
 @inline priv fn sys_reset(st: u64) -> i32 needs { SqliteSys } { SqliteSys.reset(st) }
+@inline priv fn sys_clear_bindings(st: u64) -> i32 needs { SqliteSys } { SqliteSys.clear_bindings(st) }
 @inline priv fn sys_finalize(st: u64) -> i32 needs { SqliteSys } { SqliteSys.finalize(st) }
 @inline priv fn sys_column_count(st: u64) -> i32 needs { SqliteSys } { SqliteSys.column_count(st) }
 @inline priv fn sys_col_is_null(st: u64, col: u32) -> i32 needs { SqliteSys } { SqliteSys.col_is_null(st, col) }

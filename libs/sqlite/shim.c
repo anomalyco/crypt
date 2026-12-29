@@ -684,7 +684,7 @@ int blood_sqlite_exec(uint64_t db, const uint8_t *sql, size_t n, uint32_t *err_b
     return SQLITE_OK;
 }
 
-uint64_t blood_sqlite_prepare(uint64_t db, const uint8_t *sql, size_t n, int *rc, uint32_t *err_base) {
+static uint64_t prepare_with_flags(uint64_t db, const uint8_t *sql, size_t n, unsigned int prep_flags, int *rc, uint32_t *err_base) {
     if (err_base != NULL) *err_base = 0;
     if (rc == NULL) return 0;
     *rc = SQLITE_MISUSE;
@@ -697,7 +697,7 @@ uint64_t blood_sqlite_prepare(uint64_t db, const uint8_t *sql, size_t n, int *rc
     sqlite3_stmt *st = NULL;
     const char *tail = NULL;
     const char *end = (const char *)sql + n;
-    *rc = sqlite3_prepare_v2(DB(db), (const char *)sql, (int)n, &st, &tail);
+    *rc = sqlite3_prepare_v3(DB(db), (const char *)sql, (int)n, prep_flags, &st, &tail);
     if (*rc != SQLITE_OK) return (uint64_t)(uintptr_t)st;
     if (st == NULL) {
         *rc = SQLITE_MISUSE;
@@ -731,6 +731,16 @@ uint64_t blood_sqlite_prepare(uint64_t db, const uint8_t *sql, size_t n, int *rc
         tail = next;
     }
     return (uint64_t)(uintptr_t)st;
+}
+
+uint64_t blood_sqlite_prepare(uint64_t db, const uint8_t *sql, size_t n, int *rc, uint32_t *err_base) {
+    return prepare_with_flags(db, sql, n, 0u, rc, err_base);
+}
+
+/* Persistent statements bypass the connection's lookaside allocator so cached handles do not
+ * starve transient prepares and FTS5/B-tree allocations. */
+uint64_t blood_sqlite_prepare_persistent(uint64_t db, const uint8_t *sql, size_t n, int *rc, uint32_t *err_base) {
+    return prepare_with_flags(db, sql, n, SQLITE_PREPARE_PERSISTENT, rc, err_base);
 }
 
 int blood_sqlite_harden(uint64_t d) {

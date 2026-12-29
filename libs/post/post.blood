@@ -247,12 +247,17 @@ priv fn attempt(mut db: sqlite.Db, name: str, args: std.json.Value, now_ms: u64,
 /// settles a change at a provider. Those transitions belong to the typed transport API
 /// (remote.blood), which no client command reaches.
 pub fn run(mut db: sqlite.Db, command: str, now_ms: u64) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    require_current(mut db)?
     let parsed: std.json.Value = std.json.decode_value_bytes(command, 64) ?? std.json.Value.Null
-    let asked: Variant = as_variant(parsed) catch { Fault { .. } => return err_text(invalid()) }
+    let asked: Variant = as_variant(parsed) catch { Fault { .. } => {
+        require_current(mut db)?
+        return err_text(invalid())
+    } }
     let name: str = asked.name.clone()
     let args: std.json.Value = asked.value.clone()
-    if name.len() == 0 { return err_text(invalid()) }
+    if name.len() == 0 {
+        require_current(mut db)?
+        return err_text(invalid())
+    }
     try { run_once(mut db, name, args, now_ms)? } catch {
         err => {
             // SQLITE_CORRUPT_VTAB from a read-only full-text query. The

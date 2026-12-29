@@ -37,16 +37,13 @@ pub fn int_or_null(value: Option<i64>) -> sqlite.Value {
 
 /// Runs one statement to its end with `params` bound.
 pub fn exec(mut db: sqlite.Db, sql: str, params: Vec<sqlite.Value>) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let st = db.prepare(sql)?
-    defer { let _ = try st.close() }
-    bind(mut st, params)?
-    while st.step()? { () }
+    db.exec_params(sql, params)?
 }
 
 /// The first column of the first row as an integer; None when there is no row or it is NULL.
 pub fn find_int(mut db: sqlite.Db, sql: str, params: Vec<sqlite.Value>) -> Option<i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let st = db.prepare(sql)?
-    defer { let _ = try st.close() }
+    let st = db.prepare_cached(sql)?
+    defer { db.release_cached(sql, move st) }
     bind(mut st, params)?
     if !st.step()? { return .None }
     if st.is_null(0)? { return .None }
@@ -55,8 +52,8 @@ pub fn find_int(mut db: sqlite.Db, sql: str, params: Vec<sqlite.Value>) -> Optio
 
 /// The first column of the first row as text; None when there is no row or it is NULL.
 pub fn find_text(mut db: sqlite.Db, sql: str, params: Vec<sqlite.Value>) -> Option<str> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let st = db.prepare(sql)?
-    defer { let _ = try st.close() }
+    let st = db.prepare_cached(sql)?
+    defer { db.release_cached(sql, move st) }
     bind(mut st, params)?
     if !st.step()? { return .None }
     if st.is_null(0)? { return .None }
@@ -70,8 +67,8 @@ pub fn get_int(mut db: sqlite.Db, sql: str, params: Vec<sqlite.Value>) -> i64 ne
 
 /// Whether the query has a row.
 pub fn has_row(mut db: sqlite.Db, sql: str, params: Vec<sqlite.Value>) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let st = db.prepare(sql)?
-    defer { let _ = try st.close() }
+    let st = db.prepare_cached(sql)?
+    defer { db.release_cached(sql, move st) }
     bind(mut st, params)?
     st.step()?
 }
@@ -96,7 +93,7 @@ pub fn revision(mut db: sqlite.Db) -> u64 needs { sqlite.SqliteSys } fails { sql
 /// Moves the mail revision on and answers the new one. A command that changed mail calls it
 /// exactly once, after its last change.
 pub fn bump(mut db: sqlite.Db) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    db.exec("UPDATE meta SET n = n + 1 WHERE k = 'revision'")?
+    exec(mut db, "UPDATE meta SET n = n + 1 WHERE k = 'revision'", [])?
     revision(mut db)?
 }
 
@@ -305,8 +302,9 @@ pub fn scope_of(mut db: sqlite.Db, id: str) -> Scope needs { sqlite.SqliteSys } 
         let group: SpaceGroup = space_read(id)?
         return Scope { id: id.clone(), role: "inbox", account: "", name: group.name.clone() }
     }
-    let st = db.prepare("SELECT role, account, name FROM mailboxes WHERE id = ?1")?
-    defer { let _ = try st.close() }
+    let sql: str = "SELECT role, account, name FROM mailboxes WHERE id = ?1"
+    let st = db.prepare_cached(sql)?
+    defer { db.release_cached(sql, move st) }
     st.bind_text(1, id)?
     if !st.step()? { fail invalid() }
     Scope { id: id.clone(), role: st.text(0)?, account: st.text(1)?, name: st.text(2)? }

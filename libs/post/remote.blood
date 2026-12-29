@@ -431,7 +431,6 @@ pub struct IntentState {
 /// Refuses a database that is not this store at this schema; Busy when another connection
 /// holds it.
 pub fn tr_begin(mut db: sqlite.Db, write: bool) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
-    require_current(mut db)?
     let begun: Option<sqlite.SqliteError> = try {
         db.exec(if write { "BEGIN IMMEDIATE" } else { "BEGIN" })?
         Option<sqlite.SqliteError>.None
@@ -439,8 +438,17 @@ pub fn tr_begin(mut db: sqlite.Db, write: bool) needs { sqlite.SqliteSys } fails
         err => .Some(err),
     }
     if begun is .Some(err) {
+        // Check the schema before mapping contention to Busy so a locked or read-only
+        // foreign or mismatched database still reports its store/schema refusal.
+        require_current(mut db)?
         if is_busy(err) { fail Fault { kind: .Busy } }
         fail sqlite.SqliteError { kind: err.kind, extended: err.extended, offset: err.offset, message: err.message.clone() }
+    }
+    try { require_current(mut db)? } catch {
+        err => {
+            rollback_quiet(mut db)
+            fail err
+        },
     }
 }
 
@@ -470,8 +478,9 @@ pub fn remote_kind(mut db: sqlite.Db, account: str) -> Option<RemoteKind> needs 
 /// never reaches a server), Offline for a provider account that is switched off.
 pub fn remote_gate(mut db: sqlite.Db, account: str) -> RemoteKind needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     if !account_exists(mut db, account)? { fail invalid() }
-    let st = db.prepare("SELECT provider, enabled FROM remotes WHERE account = ?1")?
-    defer { let _ = try st.close() }
+    let sql: str = "SELECT provider, enabled FROM remotes WHERE account = ?1"
+    let st = db.prepare_cached(sql)?
+    defer { db.release_cached(sql, move st) }
     st.bind_text(1, account)?
     if !st.step()? { fail Fault { kind: .ReadOnly } }
     if st.int(1)? == 0 { fail offline() }
@@ -549,8 +558,9 @@ pub fn restate(mut db: sqlite.Db, rid: i64) -> bool needs { sqlite.SqliteSys } f
     let unread: i64 = 0
     let starred: i64 = 0
     {
-        let st = db.prepare("${rs_COUNTED} SELECT count(*), coalesce(max(unread), 0), coalesce(max(starred), 0) FROM counted")?
-        defer { let _ = try st.close() }
+        let sql: str = "${rs_COUNTED} SELECT count(*), coalesce(max(unread), 0), coalesce(max(starred), 0) FROM counted"
+        let st = db.prepare_cached(sql)?
+        defer { db.release_cached(sql, move st) }
         st.bind_int(1, rid)?
         if st.step()? {
             held = st.int(0)?
@@ -585,8 +595,9 @@ pub fn forget_message(mut db: sqlite.Db, rid: i64, now_ms: u64) needs { sqlite.S
     let account: str = ""
     let thread: str = ""
     {
-        let st = db.prepare("SELECT account, thread FROM messages WHERE rid = ?1")?
-        defer { let _ = try st.close() }
+        let sql: str = "SELECT account, thread FROM messages WHERE rid = ?1"
+        let st = db.prepare_cached(sql)?
+        defer { db.release_cached(sql, move st) }
         st.bind_int(1, rid)?
         if !st.step()? { return }
         account = st.text(0)?

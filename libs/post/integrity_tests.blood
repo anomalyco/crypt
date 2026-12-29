@@ -469,3 +469,58 @@ test "partial index backfill skips colliding tables and mixed-case indexes witho
         open_mail_schema(mut other)?
     }
 }
+
+priv fn busy_write_outcome(path: str) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let a = sqlite.Db.open(path, sqlite.OpenMode.ReadWrite { create: false })?
+    defer { sqlite.Db.close(move a) ?? () }
+    let b = sqlite.Db.open(path, sqlite.OpenMode.ReadWrite { create: false })?
+    defer { sqlite.Db.close(move b) ?? () }
+    b.exec("PRAGMA busy_timeout = 0")?
+    a.exec("BEGIN IMMEDIATE")?
+    defer { rollback_quiet(mut a) }
+    try {
+        run(mut b, "\"DismissRepair\"", POST_TEST_NOW)?
+    } catch {
+        err => "sqlite:${err.extended & 255u32}"
+    }
+}
+
+test "post.run reports schema refusal before Busy on a contended WAL write" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, sqlite.SqliteSys } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("crypt_busy_schema")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+
+        let foreign_path = td.join("foreign.db")?
+        {
+            let db = sqlite.Db.open(foreign_path, sqlite.OpenMode.ReadWrite { create: true })?
+            defer { sqlite.Db.close(move db) ?? () }
+            db.exec("CREATE TABLE other (x INTEGER); INSERT INTO other VALUES (1)")?
+        }
+        assert busy_write_outcome(foreign_path)? == "sqlite:26"
+
+        let v1_path = td.join("v1.db")?
+        {
+            let db = sqlite.Db.open(v1_path, sqlite.OpenMode.ReadWrite { create: true })?
+            defer { sqlite.Db.close(move db) ?? () }
+            create_v1(mut db)?
+        }
+        assert busy_write_outcome(v1_path)? == "sqlite:17"
+
+        let newer_path = td.join("newer.db")?
+        {
+            let db = sqlite.Db.open(newer_path, sqlite.OpenMode.ReadWrite { create: true })?
+            defer { sqlite.Db.close(move db) ?? () }
+            init(mut db)?
+            db.exec("PRAGMA user_version = ${SCHEMA_VERSION + 1}")?
+        }
+        assert busy_write_outcome(newer_path)? == "sqlite:17"
+
+        let current_path = td.join("current.db")?
+        {
+            let db = sqlite.Db.open(current_path, sqlite.OpenMode.ReadWrite { create: true })?
+            defer { sqlite.Db.close(move db) ?? () }
+            init(mut db)?
+        }
+        assert busy_write_outcome(current_path)? == "{\"err\":\"Busy\"}"
+    }
+}

@@ -28,10 +28,50 @@ pub struct ConnState {
     pub recent: Map<str, u64> = Map.new()
 }
 
+/// Maximum number of idle prepared statements retained per `Db`.
+pub const STMT_CACHE_CAP: u64 = 128
+
+/// Statements longer than this (in bytes) bypass the prepared-statement cache.
+pub const STMT_CACHE_MAX_SQL: u64 = 4096
+
+/// Snapshot of a connection's prepared-statement cache counters.
+@derive(Copy, Eq)
+pub struct StmtCacheStats {
+    pub hits: u64 = 0
+    pub misses: u64 = 0
+    pub evictions: u64 = 0
+    pub cached: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum CachePolicy {
+    Cacheable
+    Bypass
+}
+
+/// One slot in `StmtCache`. `raw == 0` marks a checked-out (or discarded) placeholder whose key
+/// stays indexed so returning the statement reuses the slot without cloning `sql`.
+priv struct CachedSlot {
+    sql: str
+    raw: u64
+    stamp: u64
+}
+
+priv struct StmtCache {
+    slots: Vec<CachedSlot> = []
+    index: Map<str, u64> = Map.new()
+    clock: u64 = 0
+    live: u64 = 0
+    hits: u64 = 0
+    misses: u64 = 0
+    evictions: u64 = 0
+}
+
 // Db and Stmt are linear structs, so ownership classifies them as Pinned (neither Portable nor Shareable).
 pub linear struct Db {
     priv raw: u64,
     pub conn: ConnState = ConnState {},
+    priv cache: StmtCache = StmtCache {},
 }
 
 /// Whether `path` is SQLite's in-memory database spelling. It names a database, never a file:
@@ -147,10 +187,167 @@ priv fn configure(raw: u64, mode: OpenMode) -> () needs { SqliteSys } fails { Sq
     ()
 }
 
-/// Uses sqlite3_close_v2: live statements retain the connection until their finalization.
-/// No SQLITE_BUSY handle is discarded; callers must still close every linear Stmt.
+priv fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+}
+
+priv fn ascii_upper(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn kw_eq(sql: str, start: u64, end: u64, kw: str) -> bool {
+    if end - start != kw.len() { return false }
+    for i in 0..kw.len() {
+        if ascii_upper(sql.byte(start + i)) != kw.byte(i) { return false }
+    }
+    true
+}
+
+/// Allowlist of DML/query statements eligible for caching. DDL, PRAGMA, transaction control,
+/// VACUUM, EXPLAIN, leading comments, empty strings, and oversized SQL all bypass the cache.
+priv fn classify_sql(sql: str) -> CachePolicy {
+    let n: u64 = sql.len()
+    if n == 0u64 || n > STMT_CACHE_MAX_SQL { return .Bypass }
+    let start: u64 = 0u64
+    while start < n && is_ascii_space(sql.byte(start)) { start += 1u64 }
+    let end: u64 = start
+    while end < n {
+        let b: u8 = sql.byte(end)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { break }
+        end += 1u64
+    }
+    if kw_eq(sql, start, end, "SELECT")
+        || kw_eq(sql, start, end, "INSERT")
+        || kw_eq(sql, start, end, "UPDATE")
+        || kw_eq(sql, start, end, "DELETE")
+        || kw_eq(sql, start, end, "REPLACE")
+        || kw_eq(sql, start, end, "WITH") {
+        return .Cacheable
+    }
+    .Bypass
+}
+
+/// Non-zero 64-bit FNV-1a tag tying a checked-out `Stmt` to its SQL text so a mismatched
+/// `release_cached` key finalizes the statement instead of storing it under the wrong SQL.
+@overflow(wrap)
+priv fn sql_tag(sql: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..sql.len() {
+        h = (h ^ sql.byte(i).to_u64()) * 1099511628211u64
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+priv fn pick_victim(slots: Vec<CachedSlot>) -> u64 {
+    let best: u64 = 0u64
+    let best_stamp: u64 = slots[0].stamp
+    if slots[0].raw == 0u64 { return 0u64 }
+    for i in 1..slots.len() {
+        if slots[i].raw == 0u64 { return i }
+        if slots[i].stamp < best_stamp {
+            best = i
+            best_stamp = slots[i].stamp
+        }
+    }
+    best
+}
+
+priv fn finalize_cache(move cache: StmtCache) needs { SqliteSys } {
+    for i in 0..cache.slots.len() {
+        let st_raw: u64 = cache.slots[i].raw
+        if st_raw != 0u64 { let _ = sys_finalize(st_raw) }
+    }
+}
+
+/// Checks out a cached prepared statement for `sql`, or prepares a fresh one on a miss or when
+/// `sql` is already checked out (so nested/re-entrant calls never alias one `sqlite3_stmt*`).
+/// Return it with `Db.release_cached` (or close it with `Stmt.close` to discard it).
+pub fn Db.prepare_cached(mut db: Db, sql: str) -> Stmt needs { SqliteSys } fails { SqliteError } {
+    if classify_sql(sql) is .Bypass {
+        return prepare_stmt(db.raw, sql)?
+    }
+    let tag: u64 = sql_tag(sql)
+    if db.cache.index.lookup(sql) is .Some(idx) {
+        let st_raw: u64 = db.cache.slots[idx].raw
+        if st_raw != 0u64 {
+            db.cache.slots[idx].raw = 0u64
+            db.cache.live -= 1u64
+            db.cache.hits += 1u64
+            return make_cached_stmt(st_raw, db.raw, tag)
+        }
+    }
+    db.cache.misses += 1u64
+    let st_raw: u64 = prepare_sql_with(db.raw, sql, true)?
+    make_cached_stmt(st_raw, db.raw, tag)
+}
+
+/// Resets and clears all bindings on `st`, returning it to `db`'s bounded LRU cache when clean.
+/// If `reset` or `clear_bindings` fails (including after a failed `step`), or if `st` came from
+/// another connection, bypassed the cache, or disagrees with `sql`, `st` is finalized instead.
+/// Errors first surfaced by `sqlite3_reset` are not returned, so callers running writes (such as
+/// `INSERT ... RETURNING`) must step to completion (`step()` returning `false`) before releasing,
+/// or call `Stmt.close` to observe a finalize error.
+pub fn Db.release_cached(mut db: Db, sql: str, move st: Stmt) needs { SqliteSys } {
+    let Stmt { raw, db_raw, cache_tag } = st
+    if raw == 0u64 { return }
+    if db_raw != db.raw || cache_tag == 0u64 || classify_sql(sql) is .Bypass || cache_tag != sql_tag(sql) {
+        let _ = sys_finalize(raw)
+        return
+    }
+    let r_reset: i32 = sys_reset(raw)
+    let r_clear: i32 = sys_clear_bindings(raw)
+    if r_reset != SQLITE_OK || r_clear != SQLITE_OK {
+        let _ = sys_finalize(raw)
+        return
+    }
+    db.cache.clock += 1u64
+    let stamp: u64 = db.cache.clock
+    if db.cache.index.lookup(sql) is .Some(idx) {
+        if db.cache.slots[idx].raw == 0u64 {
+            db.cache.slots[idx].raw = raw
+            db.cache.slots[idx].stamp = stamp
+            db.cache.live += 1u64
+        } else {
+            let _ = sys_finalize(raw)
+        }
+        return
+    }
+    if db.cache.slots.len() >= STMT_CACHE_CAP {
+        let victim: u64 = pick_victim(db.cache.slots)
+        let old_raw: u64 = db.cache.slots[victim].raw
+        if old_raw != 0u64 {
+            let _ = sys_finalize(old_raw)
+            db.cache.live -= 1u64
+            db.cache.evictions += 1u64
+        }
+        let _ = db.cache.index.remove(db.cache.slots[victim].sql)
+        db.cache.slots[victim] = CachedSlot { sql: sql.clone(), raw, stamp }
+        db.cache.index.insert(sql.clone(), victim)
+        db.cache.live += 1u64
+        return
+    }
+    let idx: u64 = db.cache.slots.len()
+    db.cache.slots.push(CachedSlot { sql: sql.clone(), raw, stamp })
+    db.cache.index.insert(sql.clone(), idx)
+    db.cache.live += 1u64
+}
+
+/// Returns a snapshot of this connection's prepared-statement cache counters.
+pub fn Db.stmt_cache_stats(db: Db) -> StmtCacheStats {
+    StmtCacheStats {
+        hits: db.cache.hits,
+        misses: db.cache.misses,
+        evictions: db.cache.evictions,
+        cached: db.cache.live,
+    }
+}
+
+/// Finalizes every cached statement, then closes with sqlite3_close_v2: any caller-held live
+/// statements retain the connection until their finalization; callers must still close every
+/// linear Stmt.
 pub fn Db.close(move db: Db) needs { SqliteSys } fails { SqliteError } {
-    let Db { raw, conn: _ } = db
+    let Db { raw, conn: _, cache } = db
+    finalize_cache(move cache)
     check_rc(0u64, sys_close(raw))?
 }
 
@@ -159,15 +356,26 @@ pub fn Db.exec(mut db: Db, sql: str) -> () needs { SqliteSys } fails { SqliteErr
 }
 
 pub fn Db.exec_params(mut db: Db, sql: str, params: std.Vec<Value>) needs { SqliteSys } fails { SqliteError } {
-    exec_params_on(db.raw, sql, params)?
+    let st: Stmt = db.prepare_cached(sql)?
+    defer { db.release_cached(sql, move st) }
+    bind_all(st.raw, st.db_raw, params)?
+    while st.step()? { () }
 }
 
 pub fn Db.query_int(mut db: Db, sql: str, params: std.Vec<Value>) -> i64 needs { SqliteSys } fails { SqliteError } {
-    query_int_on(db.raw, sql, params)?
+    let st: Stmt = db.prepare_cached(sql)?
+    defer { db.release_cached(sql, move st) }
+    bind_all(st.raw, st.db_raw, params)?
+    let _ = st.step()?
+    st.int(0)?
 }
 
 pub fn Db.query_text(mut db: Db, sql: str, params: std.Vec<Value>) -> str needs { SqliteSys } fails { SqliteError } {
-    query_text_on(db.raw, sql, params)?
+    let st: Stmt = db.prepare_cached(sql)?
+    defer { db.release_cached(sql, move st) }
+    bind_all(st.raw, st.db_raw, params)?
+    let _ = st.step()?
+    st.text(0)?
 }
 
 priv fn query_text_on(raw: u64, sql: str, params: std.Vec<Value>) -> str needs { SqliteSys } fails { SqliteError } {

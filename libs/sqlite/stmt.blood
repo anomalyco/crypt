@@ -17,6 +17,11 @@ pub enum Value {
 pub linear struct Stmt {
     priv raw: u64,
     priv db_raw: u64,
+    priv cache_tag: u64 = 0u64,
+}
+
+priv fn make_cached_stmt(raw: u64, db_raw: u64, cache_tag: u64) -> Stmt {
+    Stmt { raw, db_raw, cache_tag }
 }
 
 /// Prepares `sql` on connection `raw`; the companion keeps `Stmt`'s fields sealed.
@@ -102,7 +107,7 @@ pub fn Stmt.reset(mut s: Stmt) -> () needs { SqliteSys } fails { SqliteError } {
 }
 
 pub fn Stmt.close(move s: Stmt) -> () needs { SqliteSys } fails { SqliteError } {
-    let Stmt { raw, db_raw: _ } = s
+    let Stmt { raw, db_raw: _, cache_tag: _ } = s
     check_rc(0u64, sys_finalize(raw))?
 }
 

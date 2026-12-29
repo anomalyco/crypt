@@ -1681,3 +1681,235 @@ test "vacuum_into clears the connection's stale statement error" {
         if checked is Option.Some { value } { fail value }
     }
 }
+
+test "stmt cache reuses handles, avoids aliasing on re-entrant checkout, and clears bindings" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        defer { Db.close(move db) ?? () }
+        db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT)")?
+
+        let ins: str = "INSERT INTO t (id, a, b) VALUES (?1, ?2, ?3)"
+        db.exec_params(ins, [Value.Int { value: 1i64 }, Value.Int { value: 10i64 }, Value.Text { value: "first" }])?
+        let s0 = db.stmt_cache_stats()
+        assert s0.misses == 1u64 && s0.hits == 0u64 && s0.cached == 1u64
+
+        // Fewer params bound on reuse: ?2 and ?3 must be NULL, never stale "10" / "first".
+        db.exec_params(ins, [Value.Int { value: 2i64 }])?
+        let s1 = db.stmt_cache_stats()
+        assert s1.misses == 1u64 && s1.hits == 1u64 && s1.cached == 1u64
+        assert db.query_int("SELECT COUNT(*) FROM t WHERE id = 2 AND a IS NULL AND b IS NULL", no_params())? == 1i64
+
+        // Mid-bind failure (u64 overflow on ?2 after binding ?1) still clears ?1 before reuse.
+        let sel: str = "SELECT coalesce(?1, -1) + coalesce(?2, -10)"
+        let overflowed: bool = try {
+            let _ = db.query_int(sel, [Value.Int { value: 99i64 }, Value.UInt { value: std.u64.MAX }])?
+            false
+        } catch { err => err.kind == ErrorKind.RangeOverflow }
+        assert overflowed
+        assert db.query_int(sel, no_params())? == -11i64
+
+        // Direct checkout returns the exact same sqlite3_stmt* once released.
+        let q: str = "  \n\tselect ?1 + 1"
+        let first = db.prepare_cached(q)?
+        let first_raw: u64 = first.raw
+        db.release_cached(q, move first)
+        let again = db.prepare_cached(q)?
+        assert again.raw == first_raw
+
+        // Re-entrant checkout while `again` is live gets a distinct handle; both step independently.
+        let nested = try { db.prepare_cached(q)? } catch { err => { db.release_cached(q, move again); fail err } }
+        assert nested.raw != again.raw
+        let cached_before_release = db.stmt_cache_stats().cached
+        let step_err: Option<SqliteError> = try {
+            again.bind_int(1u32, 41i64)?
+            nested.bind_int(1u32, 99i64)?
+            assert again.step()? && again.int(0)? == 42i64
+            assert nested.step()? && nested.int(0)? == 100i64
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        db.release_cached(q, move nested)
+        db.release_cached(q, move again)
+        if step_err is Option.Some { value } { fail value }
+        assert db.stmt_cache_stats().cached == cached_before_release + 1u64
+
+        // WITH CTEs are cached too.
+        let cte: str = "WITH c AS (SELECT ?1 AS x) SELECT x FROM c"
+        let before_cte = db.stmt_cache_stats()
+        assert db.query_text(cte, [Value.Text { value: "hi" }])? == "hi"
+        assert db.query_text(cte, [Value.Text { value: "bye" }])? == "bye"
+        let after_cte = db.stmt_cache_stats()
+        assert after_cte.misses == before_cte.misses + 1u64
+        assert after_cte.hits == before_cte.hits + 1u64
+    }
+}
+
+test "stmt cache discards failed, mismatched, uncached, and foreign statements" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        defer { Db.close(move db) ?? () }
+        db.exec("CREATE TABLE k (id INTEGER PRIMARY KEY, v TEXT)")?
+
+        let ins: str = "INSERT INTO k (id, v) VALUES (?1, ?2)"
+        db.exec_params(ins, [Value.Int { value: 1i64 }, Value.Text { value: "one" }])?
+        assert db.stmt_cache_stats().cached == 1u64
+
+        // Constraint violation: sqlite3_reset returns the error code, so the handle is finalized.
+        let dup: bool = try {
+            db.exec_params(ins, [Value.Int { value: 1i64 }, Value.Text { value: "dup" }])?
+            false
+        } catch { err => err.kind == ErrorKind.ConstraintUnique }
+        assert dup
+        assert db.stmt_cache_stats().cached == 0u64
+
+        // Subsequent valid insert succeeds and re-populates the slot cleanly.
+        db.exec_params(ins, [Value.Int { value: 2i64 }, Value.Text { value: "two" }])?
+        assert db.stmt_cache_stats().cached == 1u64
+        assert db.query_int("SELECT COUNT(*) FROM k", no_params())? == 2i64
+
+        // Mid-step error does not poison the cache.
+        let boom: str = "SELECT 'ok' UNION ALL SELECT zeroblob(2147483647)"
+        let before_boom = db.stmt_cache_stats().cached
+        let failed_mid: bool = try {
+            db.exec_params(boom, no_params())?
+            false
+        } catch { err => err.extended == 18u32 }
+        assert failed_mid
+        assert db.stmt_cache_stats().cached == before_boom
+
+        // Mismatched SQL key, uncached Db.prepare handle, and foreign-Db handle are all finalized.
+        let cached_n = db.stmt_cache_stats().cached
+        let st_a = db.prepare_cached("SELECT 101")?
+        db.release_cached("SELECT 202", move st_a)
+        assert db.stmt_cache_stats().cached == cached_n
+        assert db.query_int("SELECT 202", no_params())? == 202i64
+
+        let cached_m = db.stmt_cache_stats().cached
+        let plain = db.prepare("SELECT 303")?
+        db.release_cached("SELECT 303", move plain)
+        assert db.stmt_cache_stats().cached == cached_m
+
+        let other = Db.open_memory()?
+        defer { Db.close(move other) ?? () }
+        let foreign = other.prepare_cached("SELECT 404")?
+        db.release_cached("SELECT 404", move foreign)
+        assert db.stmt_cache_stats().cached == cached_m
+    }
+}
+
+test "stmt cache evicts LRU past capacity and Db.close finalizes all cached handles" {
+    provide { SqliteSys } {
+        let mem_before: i64 = SqliteSys.memory_used()
+        let db = Db.open_memory()?
+        let failed: Option<SqliteError> = try {
+            for i in 0..STMT_CACHE_CAP {
+                assert db.query_int("SELECT ${i}", no_params())? == i.to_i64()
+            }
+            let full = db.stmt_cache_stats()
+            assert full.cached == STMT_CACHE_CAP && full.evictions == 0u64
+
+            // Touch SELECT 0 so SELECT 1 becomes the least-recently-used entry.
+            assert db.query_int("SELECT 0", no_params())? == 0i64
+            assert db.query_int("SELECT 9999", no_params())? == 9999i64
+            let after_one = db.stmt_cache_stats()
+            assert after_one.cached == STMT_CACHE_CAP && after_one.evictions == 1u64
+
+            let hits_before = after_one.hits
+            assert db.query_int("SELECT 0", no_params())? == 0i64
+            assert db.stmt_cache_stats().hits == hits_before + 1u64
+
+            let misses_before = db.stmt_cache_stats().misses
+            assert db.query_int("SELECT 1", no_params())? == 1i64
+            assert db.stmt_cache_stats().misses == misses_before + 1u64
+
+            // Churn well past capacity; cached count stays bounded at STMT_CACHE_CAP.
+            for i in 0..40u64 {
+                let n: u64 = 10000u64 + i
+                assert db.query_int("SELECT ${n}", no_params())? == n.to_i64()
+            }
+            let end_stats = db.stmt_cache_stats()
+            assert end_stats.cached == STMT_CACHE_CAP
+            assert end_stats.evictions == 42u64
+            Option.None
+        } catch { err => Option.Some { value: err } }
+        let mem_open: i64 = SqliteSys.memory_used()
+        // Also close with one cached statement still checked out; it stays valid until Stmt.close.
+        let live = try { db.prepare_cached("SELECT 'alive'")? } catch { err => { Db.close(move db)?; fail err } }
+        let close_err: Option<SqliteError> = try { Db.close(move db)?; Option.None } catch { err => Option.Some { value: err } }
+        let live_ok: bool = try { live.step()? && live.text(0)? == "alive" } catch { SqliteError { .. } => false }
+        Stmt.close(move live)?
+        if close_err is Option.Some { value } { fail value }
+        if failed is Option.Some { value } { fail value }
+        assert live_ok
+        if std.os.linux() || mem_before != 0i64 || mem_open != 0i64 {
+            assert SqliteSys.memory_used() == mem_before
+        }
+    }
+}
+
+test "stmt cache survives ALTER TABLE, CREATE INDEX, and DROP TABLE" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        defer { Db.close(move db) ?? () }
+        db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")?
+        db.exec_params("INSERT INTO t (id, v) VALUES (?1, ?2)", [Value.Int { value: 1i64 }, Value.Int { value: 10i64 }])?
+        assert db.query_int("SELECT v FROM t WHERE id = ?1", [Value.Int { value: 1i64 }])? == 10i64
+
+        // ALTER TABLE: cached SELECT * recompiles and exposes the added column.
+        let star: str = "SELECT * FROM t WHERE id = ?1"
+        {
+            let st = db.prepare_cached(star)?
+            defer { db.release_cached(star, move st) }
+            st.bind_int(1u32, 1i64)?
+            assert st.step()? && st.col_count() == 2u32
+        }
+        db.exec("ALTER TABLE t ADD COLUMN extra INTEGER NOT NULL DEFAULT 7")?
+        {
+            let st = db.prepare_cached(star)?
+            defer { db.release_cached(star, move st) }
+            st.bind_int(1u32, 1i64)?
+            assert st.step()? && st.col_count() == 3u32 && st.int(2)? == 7i64
+        }
+
+        // CREATE INDEX: cached SELECT continues returning exact rows.
+        db.exec("CREATE INDEX idx_t_v ON t (v)")?
+        assert db.query_int("SELECT v FROM t WHERE id = ?1", [Value.Int { value: 1i64 }])? == 10i64
+
+        // DROP TABLE: cached SELECT fails cleanly, then succeeds once recreated.
+        db.exec("DROP TABLE t")?
+        let missing: bool = try {
+            let _ = db.query_int("SELECT v FROM t WHERE id = ?1", [Value.Int { value: 1i64 }])?
+            false
+        } catch { SqliteError { .. } => true }
+        assert missing
+        db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER NOT NULL)")?
+        db.exec_params("INSERT INTO t (id, v) VALUES (?1, ?2)", [Value.Int { value: 1i64 }, Value.Int { value: 55i64 }])?
+        assert db.query_int("SELECT v FROM t WHERE id = ?1", [Value.Int { value: 1i64 }])? == 55i64
+    }
+}
+
+test "stmt cache bypasses DDL, PRAGMA, transaction control, EXPLAIN, VACUUM, comments, and oversized SQL" {
+    provide { SqliteSys } {
+        let db = Db.open_memory()?
+        defer { Db.close(move db) ?? () }
+
+        let _ = db.query_int("PRAGMA user_version", no_params())?
+        db.exec_params("CREATE TABLE u (x INTEGER)", no_params())?
+        db.exec_params("ALTER TABLE u ADD COLUMN y INTEGER", no_params())?
+        db.exec_params("BEGIN", no_params())?
+        db.exec_params("COMMIT", no_params())?
+        db.exec_params("BEGIN", no_params())?
+        db.exec_params("ROLLBACK", no_params())?
+        db.exec_params("EXPLAIN SELECT 1", no_params())?
+        db.exec_params("DROP TABLE u", no_params())?
+        db.exec_params("VACUUM", no_params())?
+        assert db.query_int("-- leading comment\nSELECT 7", no_params())? == 7i64
+
+        let big: str = std.text.with_capacity(STMT_CACHE_MAX_SQL + 64u64)
+        big.push("SELECT 9 -- ")
+        while big.len() <= STMT_CACHE_MAX_SQL { big.push("xxxxxxxx") }
+        assert db.query_int(big, no_params())? == 9i64
+
+        let st = db.stmt_cache_stats()
+        assert st.hits == 0u64 && st.misses == 0u64 && st.cached == 0u64 && st.evictions == 0u64
+    }
+}
