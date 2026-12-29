@@ -280,8 +280,8 @@ static void secret_plan(WORD *words) {
     at = secret_item(words, at, label, 0xFFFF, left | SS_NOPREFIX, 7, 7, 238, 8,
                      L"Enter the password for this account.");
     at = secret_item(words, at, label, 0xFFFF, left | SS_NOPREFIX, 7, 19, 238, 16,
-                     L"Crypt sends it only to this server, with TLS. It stays in memory "
-                     L"until you quit Crypt and isn’t saved.");
+                     L"Crypt sends it only to this server, with TLS. After sign-in, "
+                     L"Crypt tries to save it on this device.");
     at = secret_item(words, at, label, 0xFFFF, left, 7, 44, 54, 8, L"IMAP server:");
     at = secret_item(words, at, edit, SECRET_HOST, field | ES_READONLY, 64, 42, 181, 14, L"");
     at = secret_item(words, at, label, 0xFFFF, left, 7, 62, 54, 8, L"Port:");

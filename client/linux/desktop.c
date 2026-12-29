@@ -329,7 +329,7 @@ uint64_t blood_crypt_secret(const uint8_t *host, uint64_t host_length,
     int named = snprintf(title, sizeof(title), "Sign in to %.*s", (int)host_length, (const char *)host);
     int said = snprintf(words, sizeof(words),
                         "Enter the password for %.*s. Crypt sends it only to this server, on port %u "
-                        "with TLS. It stays in memory until you quit Crypt and isn’t saved.",
+                        "with TLS. After sign-in, Crypt tries to save it on this device.",
                         (int)user_length, (const char *)user, (unsigned)port);
     // Both names are shown whole or nothing is asked.
     if (named < 0 || (size_t)named >= sizeof(title) || said < 0 || (size_t)said >= sizeof(words)) return 0;

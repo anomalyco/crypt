@@ -477,7 +477,7 @@ uint64_t blood_crypt_secret(const uint8_t *host, uint64_t host_length,
         alert.messageText = [NSString stringWithFormat:@"Sign in to %@", server];
         alert.informativeText = [NSString stringWithFormat:
             @"Enter the password for %@. Crypt sends it only to this server, on port %llu with TLS. "
-            @"It stays in memory until you quit Crypt and isn’t saved.", name, (unsigned long long)port];
+            @"After sign-in, Crypt tries to save it on this device.", name, (unsigned long long)port];
         NSButton *submit = [alert addButtonWithTitle:@"Sign In"];
         [alert addButtonWithTitle:@"Cancel"];
         CryptSecretField *field = [[CryptSecretField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];

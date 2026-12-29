@@ -2,8 +2,9 @@
 /// Mac keeps itself: the person types the address, then the server its mail is on, and only
 /// once they press the form's own button, the password, in a secure field of the Mac's own
 /// (native.blood `secure_prompt`). What is typed there is bytes in this process's memory and
-/// nothing else: never drawn, logged, encoded, read from the pasteboard, sent to the service
-/// or kept past the run. Nothing a message or a link says ever fills a field here.
+/// nothing else: never drawn, logged, encoded, read from the pasteboard, or sent to the service;
+/// only after sign-in succeeds does the mail worker try to save it via the credential store.
+/// Nothing a message or a link says ever fills a field here.
 ///
 /// Nothing in this file connects to anything. A sign-in that is ready waits as a `SetupEntry`
 /// until the host's mail worker takes it (`setup_take`) and says what became of it
