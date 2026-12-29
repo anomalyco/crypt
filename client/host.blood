@@ -1009,6 +1009,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
                 s.draft.open = true
                 s.draft.close_after_save = false
                 s.draft.fault = "Couldn’t save this draft. Try again before closing."
+                rh_bodies(mut s)
                 sh.set_visible(true)
                 w.invalidate()
             }

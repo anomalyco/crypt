@@ -174,8 +174,6 @@ pub struct Finder {
     /// The message was unfolded; `reveal` asks `prepare` to scroll it into view.
     landed: bool = false
     reveal: bool = false
-    /// Its formatted text was asked for.
-    bodied: bool = false
     /// Pages the window was moved by to reach it, and whether a cursor went stale on the way.
     steps: u8 = 0
     stale: bool = false
@@ -292,7 +290,7 @@ pub fn find_failed(mut s: Shell, ask: FindAsk, name: str, words: str) {
         .Step { key, before, .. } => {
             if rh_lost(mut s, key, before, name, words) { find_lost(mut s, key, name == "Stale") }
         }
-        .Body { .. } => ()
+        .Body { key, message } => find_body_failed(mut s, key, message, name)
         .Counts => {
             s.find.counting = false
             if name == "Invalid" { s.find.no_counts = true }
@@ -608,7 +606,6 @@ pub fn find_left(mut s: Shell) {
     s.find.target_ms = 0
     s.find.landed = false
     s.find.reveal = false
-    s.find.bodied = false
     s.find.steps = 0
     s.find.stale = false
     s.find.later = ""
@@ -678,8 +675,6 @@ pub fn find_arrived(mut s: Shell, page: std.json.Value) {
     s.find.steps = 0
     if find_message(s, s.find.target) is .None {
         s.find.landed = false
-        // A long conversation's earlier pages bring no formatted text: the hit's is asked for again.
-        if s.reader.tail { s.find.bodied = false }
     }
     find_reach(mut s)
 }
@@ -753,7 +748,7 @@ fn find_window(mut s: Shell, key: Key, page: std.json.Value, packed: std.json.Va
     for i in 0..length(data) {
         let msg = wire_message(wire_at(data, i), s.clock)
         if msg.id == "" || find_message(s, msg.id) is .Some(_) { continue }
-        if bodies.contains(msg.id) { msg.html = bodies.remove(msg.id) ?? "" }
+        if bodies.contains(msg.id) { wire_set_rich(mut msg, bodies.remove(msg.id) ?? "") }
         if msg.html != "" { msg.state = TextState.Here }
         if msg.state == TextState.Here { rich_set(mut msg) }
         s.reader.messages.push(move msg)
@@ -796,38 +791,74 @@ fn find_unfold(mut s: Shell, i: u64) {
     if !s.find.landed {
         s.find.landed = true
         s.find.reveal = true
-        s.reader.messages[i].open = true
-        rich_ready(mut s.reader.messages[i])
+        red_unfold(mut s, i)
         red_fold(mut s.reader.messages, i)
+    } else {
+        red_want_rich(mut s, i)
     }
-    let state = s.reader.messages[i].state
-    if state == TextState.NotFetched && s.reader.messages[i].fetch_tries == 0 {
+    if s.reader.messages[i].state == TextState.NotFetched && s.reader.messages[i].fetch_tries == 0 {
         red_fetch(mut s, i)
-    } else if state == TextState.Here && s.reader.messages[i].html == "" && !s.find.bodied {
-        s.find.bodied = true
-        let key = s.reader.key.clone()
-        let message = s.reader.messages[i].id.clone()
-        request(mut s, .Find { ask: .Body { key, message } })
     }
 }
 
-/// RichBody answered: the hit reads as the sender set it, as the reader's own read does for
+/// RichBody answered: the message reads as the sender set it, as the reader's own read does for
 /// the messages it unfolds itself.
 fn find_body(mut s: Shell, key: Key, message: str, data: std.json.Value) {
     if !s.reader.open || !s.reader.key.same(key) { return }
-    let html = word(data, "html")
-    if html == "" { return }
     let .Some(i) = find_message(s, message) else { return }
-    if s.reader.messages[i].html != "" { return }
+    if s.reader.messages[i].html != "" {
+        s.reader.messages[i].rich_state = RichState.Loaded
+        return
+    }
+    let html = word(data, "html")
+    if html == "" {
+        if s.reader.messages[i].rich_state != RichState.None {
+            s.reader.messages[i].rich_state = RichState.Unavailable
+        }
+        return
+    }
     s.reader.messages[i].html = move html
+    s.reader.messages[i].rich_state = RichState.Loaded
     s.reader.messages[i].state = TextState.Here
+    if !s.reader.messages[i].open {
+        s.reader.messages[i].doc_ready = false
+        return
+    }
+    // Remember when an active find-in-conversation matched the rendered plain text, so once the
+    // replacement HTML finishes its first layout `rf_sync` can restore `plain_mode` (keeping the
+    // reader's "Show formatted" button) if the laid-out page hides every match.
+    if s.reader.find.open && s.reader.find.needle != ""
+        && !s.reader.messages[i].plain_mode
+        && s.reader.messages[i].doc_ready && !s.reader.messages[i].rich
+        && rf_places(s.reader.messages[i], s.reader.find.needle, RF_HITS_MAX).len() > 0 {
+        let entry = RfKeepPlain {
+            id: s.reader.messages[i].id.clone(),
+            text_hash: s.reader.messages[i].text.hash(),
+            text_len: s.reader.messages[i].text.len(),
+            shown_blocks: s.reader.messages[i].doc.blocks.len(),
+            quote_open: s.reader.messages[i].quote.open,
+        }
+        rf_note_keep_plain(mut s.reader.find, move entry)
+    }
     rich_set(mut s.reader.messages[i])
-    // A long conversation's formatted text comes after its messages (reader_history.blood):
-    // the frame's room is kept then as it is when the two come together, the hit or the
-    // newest message keeping its place.
-    if s.reader.tail {
-        let keep = if message == s.find.target { i } else { s.reader.messages.len() - 1 }
-        red_fold(mut s.reader.messages, keep)
+    // Formatted text arriving after unfolding keeps to the frame's room: on a long
+    // conversation's tail the hit or newest message stays, otherwise the message just loaded.
+    let keep = if s.reader.tail && message != s.find.target { s.reader.messages.len() - 1 } else { i }
+    red_fold(mut s.reader.messages, keep)
+}
+
+fn find_body_transient(name: str) -> bool {
+    name == "Offline" || name == "Closed" || name == "Busy" || name == "Full"
+}
+
+/// RichBody failed: settle an in-flight request so the message never stays stuck loading or
+/// retries in a loop; transient faults become `Failed` so a reconnect or refresh can retry once.
+fn find_body_failed(mut s: Shell, key: Key, message: str, name: str) {
+    if !s.reader.open || !s.reader.key.same(key) { return }
+    let .Some(i) = find_message(s, message) else { return }
+    if s.reader.messages[i].rich_state == RichState.Loading {
+        s.reader.messages[i].rich_state = if find_body_transient(name) { RichState.Failed } else { RichState.Unavailable }
+        if name == "Offline" || name == "Closed" { s.reader.retry_rich_on_up = true }
     }
 }
 

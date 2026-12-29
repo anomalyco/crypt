@@ -162,8 +162,7 @@ pub fn rk_reveal(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window) -> bool 
 fn rk_unfold(mut s: Shell, index: u64) {
     if index >= s.reader.messages.len() { return }
     if !s.reader.messages[index].open {
-        s.reader.messages[index].open = true
-        rich_ready(mut s.reader.messages[index])
+        red_unfold(mut s, index)
         red_fold(mut s.reader.messages, index)
         meet_want(mut s)
     }
@@ -186,9 +185,10 @@ fn rk_step(mut s: Shell, delta: i64) {
 
 fn rk_toggle_fold(mut s: Shell) {
     let .Some(i) = rk_target(s) else { return }
-    s.reader.messages[i].open = !s.reader.messages[i].open
     if s.reader.messages[i].open {
-        rich_ready(mut s.reader.messages[i])
+        s.reader.messages[i].open = false
+    } else {
+        red_unfold(mut s, i)
         red_fold(mut s.reader.messages, i)
     }
     meet_want(mut s)
@@ -210,6 +210,9 @@ fn rk_expand_all(mut s: Shell) {
         if s.reader.messages[j].open { rich_ready(mut s.reader.messages[j]) }
     }
     red_fold(mut s.reader.messages, keep)
+    for j in 0..n {
+        if s.reader.messages[j].open { red_unfold(mut s, j) }
+    }
     meet_want(mut s)
 }
 
@@ -217,8 +220,7 @@ fn rk_fold_all(mut s: Shell) {
     let n = s.reader.messages.len()
     if n == 0 { return }
     for i in 0..n - 1 { s.reader.messages[i].open = false }
-    s.reader.messages[n - 1].open = true
-    rich_ready(mut s.reader.messages[n - 1])
+    red_unfold(mut s, n - 1)
     meet_want(mut s)
 }
 
@@ -226,6 +228,8 @@ fn rk_toggle_plain(mut s: Shell, index: u64) {
     if !s.reader.open || index >= s.reader.messages.len() { return }
     if s.reader.messages[index].html.len() == 0 { return }
     s.reader.messages[index].plain_mode = !s.reader.messages[index].plain_mode
+    let id = s.reader.messages[index].id.clone()
+    rf_drop_keep_plain(mut s.reader.find, id)
     if s.reader.messages[index].state == TextState.Here {
         rich_set(mut s.reader.messages[index])
         red_fold(mut s.reader.messages, index)

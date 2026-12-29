@@ -168,6 +168,27 @@ fn red_search_close(mut s: Shell) {
     list_load(mut s)
 }
 
+/// Asks for message `index`'s formatted HTML once when it has one not loaded yet.
+pub fn red_want_rich(mut s: Shell, index: u64) {
+    if !s.reader.open || index >= s.reader.messages.len() { return }
+    let msg = s.reader.messages[index]
+    if msg.rich_state != RichState.Unloaded || msg.id == "" { return }
+    if msg.state == TextState.NotFetched || msg.state == TextState.Fetching { return }
+    let key = s.reader.key.clone()
+    let message = msg.id.clone()
+    s.reader.messages[index].rich_state = RichState.Loading
+    request(mut s, .Find { ask: .Body { key, message } })
+}
+
+/// Unfolds message `index`, prepares its document when its text is here, and asks for its
+/// formatted HTML once when it has one not loaded yet.
+pub fn red_unfold(mut s: Shell, index: u64) {
+    if index >= s.reader.messages.len() { return }
+    s.reader.messages[index].open = true
+    rich_ready(mut s.reader.messages[index])
+    red_want_rich(mut s, index)
+}
+
 /// The newest message on arrival, or the one just unfolded, keeps its place. The earliest
 /// others give theirs up first, until every unfolded message has a link slot and their
 /// documents fit the frame together (a message not rendered yet counts for nothing: call
@@ -1150,9 +1171,10 @@ pub fn reduce(mut s: Shell, act: Act) -> Cmd<Act> {
         .LaterMenu | .LaterSet { .. } | .LaterList | .LaterActions { .. } | .LaterOpen { .. } | .LaterWake { .. } => later_reduce(mut s, act)
         .MessageToggle { index } => {
             if index < s.reader.messages.len() {
-                s.reader.messages[index].open = !s.reader.messages[index].open
                 if s.reader.messages[index].open {
-                    rich_ready(mut s.reader.messages[index])
+                    s.reader.messages[index].open = false
+                } else {
+                    red_unfold(mut s, index)
                     red_fold(mut s.reader.messages, index)
                 }
                 meet_want(mut s)

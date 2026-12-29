@@ -101,33 +101,39 @@ pub fn rh_landed(mut s: Shell, mut messages: Vec<Message>, page: std.json.Value)
     unread
 }
 
-/// wire.blood `wire_reader`, with the end's page read: the end comes without formatted text
-/// (a first page brings it, `ReaderWithBodies`). It is asked for message by message
-/// (`RichBody`; find.blood `find_body` reads the answer), for what the first page would have
-/// brought: the unread messages and the newest, when they are unfolded, were sent as HTML and
-/// have none here yet. At most `RICH_OPEN_MAX` are unfolded, so no more than that are asked for.
-pub fn rh_bodies(mut s: Shell, data: std.json.Value) {
-    if !s.reader.tail { return }
-    let n = length(data)
-    for i in 0..n {
-        let header = field(wire_at(data, i), "header")
-        if i + 1 != n && !wire_flag(header, "unread") { continue }
-        if word(header, "mime") != "text/html" { continue }
-        let id = word(header, "id")
-        let .Some(j) = find_message(s, id) else { continue }
-        if !s.reader.messages[j].open || s.reader.messages[j].html != "" || rh_body_asked(s, id) { continue }
-        let key = s.reader.key.clone()
-        request(mut s, .Find { ask: .Body { key, message: id } })
+/// wire.blood `wire_reader`, with a page read: asks for the formatted text (`RichBody`;
+/// find.blood `find_body` reads the answer) of any unfolded message whose HTML was not
+/// included in the page (such as `ReaderTail`, or a reread whose text changed). At most
+/// `RICH_OPEN_MAX` are unfolded, and `RichState` ensures each is asked for once.
+pub fn rh_bodies(mut s: Shell) {
+    for i in 0..s.reader.messages.len() {
+        if s.reader.messages[i].open { red_want_rich(mut s, i) }
     }
 }
 
-/// Whether a message's formatted text is already waiting to be asked for.
-fn rh_body_asked(s: Shell, message: str) -> bool {
+/// True when a `Reader` refresh for the currently open conversation (and epoch) is queued or in flight.
+pub fn rh_reader_pending(s: Shell) -> bool {
+    if !s.reader.open { return false }
+    if s.net.flying is .Some(f) && f.epoch == s.reader.epoch && f.kind is .Reader { key } && s.reader.key.same(key) {
+        return true
+    }
+    if s.net.ro_flying is .Some(rf) && rf.epoch == s.reader.epoch && rf.kind is .Reader { key } && s.reader.key.same(key) {
+        return true
+    }
     for q in s.net.queue {
-        if q.epoch != s.reader.epoch { continue }
-        if q.kind is .Find { ask: .Body { message: other, .. } } && other == message { return true }
+        if q.epoch == s.reader.epoch && q.kind is .Reader { key } && s.reader.key.same(key) { return true }
     }
     false
+}
+
+/// Resets transient `RichBody` failures to `Unloaded` and asks once for any still-open message.
+pub fn rh_retry_bodies(mut s: Shell) {
+    s.reader.retry_rich_on_up = false
+    if !s.reader.open { return }
+    for msg in mut s.reader.messages {
+        if msg.rich_state == RichState.Failed { msg.rich_state = RichState.Unloaded }
+    }
+    rh_bodies(mut s)
 }
 
 /// A message's text was downloaded (wire.blood, `Hydrated`). The end is read again as every
@@ -252,10 +258,16 @@ fn rh_refresh(mut s: Shell, data: std.json.Value) {
         let .Some(j) = find_message(s, msg.id) else { continue }
         let changed = s.reader.messages[j].text != msg.text
         if changed {
+            rf_drop_keep_plain(mut s.reader.find, msg.id)
             s.reader.messages[j].text = msg.text.clone()
             s.reader.messages[j].preview = msg.preview.clone()
             s.reader.messages[j].html = ""
             s.reader.messages[j].doc_ready = false
+            if !(s.reader.messages[j].rich_state == RichState.Loading && msg.rich_state == RichState.Unloaded) {
+                s.reader.messages[j].rich_state = msg.rich_state
+            }
+        } else if s.reader.messages[j].html == "" && (s.reader.messages[j].rich_state == RichState.None || s.reader.messages[j].rich_state == RichState.Failed) {
+            s.reader.messages[j].rich_state = msg.rich_state
         }
         // What reads as its sender set it is here, whatever its plain text; what could not
         // be had and still is not here stays as it says.
@@ -264,9 +276,13 @@ fn rh_refresh(mut s: Shell, data: std.json.Value) {
         } else if !(s.reader.messages[j].state == TextState.Failed && msg.state == TextState.NotFetched) {
             s.reader.messages[j].state = msg.state
         }
-        if changed && s.reader.messages[j].open {
-            rich_ready(mut s.reader.messages[j])
-            red_fold(mut s.reader.messages, j)
+        if s.reader.messages[j].open {
+            if changed {
+                red_unfold(mut s, j)
+                red_fold(mut s.reader.messages, j)
+            } else {
+                red_want_rich(mut s, j)
+            }
         }
     }
 }

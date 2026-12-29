@@ -174,6 +174,12 @@ pub struct Directory {
 @derive(Copy, Eq)
 pub enum TextState { Here, NotFetched, Fetching, NoText, Failed }
 
+/// Whether a message carries a formatted HTML body and where loading it stands.
+@derive(Copy, Eq)
+pub enum RichState { None, Unloaded, Loading, Loaded, Failed, Unavailable }
+
+pub fn RichState.pending(r: RichState) -> bool { r == .Unloaded || r == .Loading }
+
 /// A file a message carries (`header.attachments[]`): metadata only, nothing is opened or run.
 pub struct FileMeta {
     id: str = ""
@@ -218,6 +224,8 @@ pub struct Message {
     text: str = ""
     /// The sender's HTML when the service sent it: read through `page`, never shown raw.
     html: str = ""
+    /// Where the message's formatted HTML body stands, parsed once in `wire_message`.
+    rich_state: RichState = RichState.None
     /// `html` as the page its sender made (mail_page.blood), when that is what is read. It is read
     /// once, when the message is first unfolded with its text here, laid out again for another
     /// width, and kept across re-reads of the conversation.
@@ -297,6 +305,9 @@ pub struct Reader {
     brought: u8 = 0
     /// The first page of this opening held unread mail: said once, when the end is here.
     had_unread: bool = false
+    /// Whether the next `Directory` clearing `net.down` should retry transient `RichBody`
+    /// failures; cleared once `rh_retry_bodies` runs so one refresh never retries twice.
+    retry_rich_on_up: bool = false
     /// The reader's hold on the look at one of this conversation's files, while it is up
     /// (reader_preview.blood). It goes when the conversation does.
     preview: ReaderPreview = ReaderPreview {}

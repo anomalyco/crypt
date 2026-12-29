@@ -93,6 +93,19 @@ pub struct ReaderFind {
     extra: u64 = 0
     /// `prepare` brings the current hit into sight once the frame holds it (`rf_reveal`).
     reveal: bool = false
+    /// Messages whose matching plain text was upgraded to HTML by `find_body` for the current
+    /// `needle` and await their first layout check (`rf_keep_plain`).
+    keep_plain: Vec<RfKeepPlain> = []
+}
+
+/// A message whose rendered plain text matched the active find needle when `find_body` upgraded
+/// it to HTML, with its plain-text fingerprint and expanded state for fallback.
+pub struct RfKeepPlain {
+    id: str = ""
+    text_hash: u64 = 0
+    text_len: u64 = 0
+    shown_blocks: u64 = 0
+    quote_open: bool = false
 }
 
 // What the person does.
@@ -122,6 +135,7 @@ pub fn rf_edit(mut s: Shell, change: ui.FieldChange) {
     s.reader.find.anchor_start = 0
     s.reader.find.seen = false
     s.reader.find.go = true
+    s.reader.find.keep_plain.clear()
     rf_ask(mut s, true)
 }
 
@@ -160,13 +174,97 @@ pub fn rf_close(mut s: Shell) {
 
 // What is derived.
 
+fn rf_note_keep_plain(mut f: ReaderFind, move entry: RfKeepPlain) {
+    rf_drop_keep_plain(mut f, entry.id)
+    f.keep_plain.push(move entry)
+}
+
+fn rf_drop_keep_plain(mut f: ReaderFind, id: str) {
+    for i in 0..f.keep_plain.len() {
+        if f.keep_plain[i].id == id {
+            let _ = f.keep_plain.remove(i) ?? RfKeepPlain {}
+            return
+        }
+    }
+}
+
+fn rf_same_plain(entry: RfKeepPlain, msg: Message) -> bool {
+    entry.text_len == msg.text.len() && entry.text_hash == msg.text.hash()
+}
+
+fn rf_kept_plain(f: ReaderFind, msg: Message) -> bool {
+    for entry in f.keep_plain {
+        if entry.id == msg.id { return rf_same_plain(entry, msg) }
+    }
+    false
+}
+
+/// Settles messages whose matching plain text was upgraded to HTML by `find_body` once their
+/// replacement document finishes its first layout: if the rendered page holds no searchable hit
+/// for the active needle and the plain source is unchanged, restore `plain_mode` and its prior
+/// expansion (keeping the "Show formatted" button). Returns `(changed, go_anchor)`.
+fn rf_keep_plain(mut s: Shell) -> (bool, bool) {
+    if s.reader.find.keep_plain.len() == 0 { return (false, false) }
+    if s.reader.find.needle == "" {
+        s.reader.find.keep_plain.clear()
+        return (false, false)
+    }
+    let waiting: Vec<RfKeepPlain> = []
+    std.mem.swap(mut waiting, mut s.reader.find.keep_plain)
+    let pending: Vec<RfKeepPlain> = []
+    let changed = false
+    let go_anchor = false
+    for entry in waiting {
+        let .Some(i) = find_message(s, entry.id) else { continue }
+        if s.reader.messages[i].plain_mode || !s.reader.messages[i].rich { continue }
+        if !rf_same_plain(entry, s.reader.messages[i]) { continue }
+        if !rf_rendered(s.reader.messages[i]) {
+            pending.push(RfKeepPlain { id: entry.id.clone(), ..entry })
+            continue
+        }
+        if rf_places(s.reader.messages[i], s.reader.find.needle, RF_HITS_MAX).len() == 0 {
+            s.reader.messages[i].plain_mode = true
+            rich_set(mut s.reader.messages[i])
+            let _ = quote_sync(mut s)
+            while s.reader.messages[i].doc.blocks.len() < entry.shown_blocks
+                && s.reader.messages[i].nodes + RICH_SHARE <= RICH_FRAME_MAX {
+                if s.reader.messages[i].rest.len() > 0 {
+                    if !rich_show_more(mut s.reader.messages[i]) { break }
+                } else if entry.quote_open && quote_show(mut s.reader.messages[i]) {
+                    continue
+                } else {
+                    break
+                }
+            }
+            if s.reader.messages[i].open { red_fold(mut s.reader.messages, i) }
+            changed = true
+        }
+        if s.reader.find.seen && s.reader.find.anchor == entry.id && s.reader.messages[i].open {
+            go_anchor = true
+        }
+    }
+    s.reader.find.keep_plain = move pending
+    (changed, go_anchor)
+}
+
 /// Brings the find in step with the model: the hits when the words, the messages or the
 /// service's answer changed; the current hit gone to when a step or new words asked for it;
 /// the marks when the hits, the current one, the appearance or the frame's room changed.
 /// `prepare` calls it before every frame. True when anything was made again.
 pub fn rf_sync(mut s: Shell) -> bool {
     if !s.reader.open || !s.reader.find.open { return false }
-    let changed = rf_refresh(mut s)
+    let (changed, go_anchor) = rf_keep_plain(mut s)
+    let was_whole = s.reader.find.seen && s.reader.find.anchor != ""
+        && s.reader.find.at < s.reader.find.hits.len()
+        && s.reader.find.hits[s.reader.find.at].whole
+    if rf_refresh(mut s) {
+        changed = true
+        if was_whole && s.reader.find.seen && s.reader.find.at < s.reader.find.hits.len()
+            && !s.reader.find.hits[s.reader.find.at].whole {
+            s.reader.find.go = true
+        }
+    }
+    if go_anchor && s.reader.find.seen { s.reader.find.go = true }
     if s.reader.find.go {
         s.reader.find.go = false
         // Going there may unfold a message or show more of one: its places are read again.
@@ -191,13 +289,19 @@ fn rf_refresh(mut s: Shell) -> bool {
     true
 }
 
+/// Whether a message's rendered document is ready to search for spans (an HTML page waits
+/// for its first layout in `page_sync` before `doc.text` is populated).
+fn rf_rendered(msg: Message) -> bool {
+    msg.doc_ready && !(msg.page is .Some(p) && !p.laid)
+}
+
 /// Everything the hits are made from: the words, the service's answer, and of each message
 /// its id, what its document shows and whether its text is here.
 fn rf_hits_stamp(s: Shell) -> u64 {
     let h = std.hash.mix64(s.reader.find.needle.hash() ^ s.reader.find.got)
     h = std.hash.mix64(h ^ s.reader.messages.len())
     for msg in s.reader.messages {
-        let kind: u64 = if msg.doc_ready { 1 } else if msg.state == TextState.NoText { 2 } else { 3 }
+        let kind: u64 = if rf_rendered(msg) { 1 } else if msg.state == TextState.NoText { 2 } else { 3 }
         h = std.hash.mix64(h ^ msg.id.hash())
         h = std.hash.mix64(h ^ msg.doc_rev)
         h = std.hash.mix64(h ^ msg.text.len())
@@ -242,7 +346,7 @@ fn rf_collect(mut s: Shell) {
         if s.reader.find.needle == "" { continue }
         let known = s.reader.find.found.contains(s.reader.messages[i].id)
         if known { inside += 1 }
-        if s.reader.messages[i].doc_ready {
+        if rf_rendered(s.reader.messages[i]) {
             if hits.len() >= RF_HITS_MAX {
                 more = true
                 continue
@@ -258,7 +362,7 @@ fn rf_collect(mut s: Shell) {
         } else {
             let local = s.reader.messages[i].text.len() > 0
             if !local && s.reader.messages[i].state != TextState.NoText { blind += 1 }
-            if known || (local && rf_has(s.reader.messages[i].text, s.reader.find.needle)) {
+            if known || rf_kept_plain(s.reader.find, s.reader.messages[i]) || (local && rf_has(s.reader.messages[i].text, s.reader.find.needle)) {
                 if hits.len() >= RF_HITS_MAX { more = true } else { hits.push(RfHit { message: i, whole: true }) }
             }
         }
@@ -347,8 +451,7 @@ fn rf_go(mut s: Shell) -> bool {
     s.reader.find.reveal = true
     let changed = false
     if !s.reader.messages[i].open {
-        s.reader.messages[i].open = true
-        rich_ready(mut s.reader.messages[i])
+        red_unfold(mut s, i)
         red_fold(mut s.reader.messages, i)
         meet_want(mut s)
         // Its quoted history is held against the conversation before a step looks in it.

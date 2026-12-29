@@ -52,6 +52,12 @@ fn wire_duplicate(a: ReqKind, b: ReqKind) -> bool {
             if b is .FindHere { key: other } { return key.same(other) }
             false
         }
+        .Find { ask: .Body { key, message } } => {
+            if b is .Find { ask: .Body { key: other_key, message: other_msg } } {
+                return key.same(other_key) && message == other_msg
+            }
+            false
+        }
         .DraftRows { account } => b is .DraftRows { account: other } && account == other
         .SaveDraft => b is .SaveDraft
         .ContinueDraft { account, entry, .. } => {
@@ -416,6 +422,11 @@ fn wire_retired(mut s: Shell, r: Req) -> bool {
     // The same for a reading of the sign-in apps nobody waits for (signin_apps.blood).
     if r.kind is .SignInApps { ask } { return sia_retired(s, ask) }
     if r.kind is .FindHere { key } { return rf_stale(s, key, r.epoch) }
+    if r.kind is .Find { ask: .Body { key, message } } {
+        if !s.reader.open || r.epoch != s.reader.epoch || !s.reader.key.same(key) { return true }
+        let .Some(i) = find_message(s, message) else { return true }
+        return s.reader.messages[i].rich_state != RichState.Loading
+    }
     if r.epoch == wire_epoch(s, r.kind) { return false }
     if r.kind is .PickSearch { .. } { s.picks = Picks {}; return true }
     if r.kind is .View { .. } || r.kind is .Search { .. } {
@@ -475,16 +486,35 @@ pub fn wire_is_read(kind: ReqKind) -> bool {
 /// Remove queued read-only requests during shutdown while keeping user mutations and draft saves.
 pub fn wire_drop_reads(mut s: Shell) {
     let keep: Vec<Req> = []
+    let reset: Vec<str> = []
     for r in s.net.queue {
         let drop_begin = !s.draft.dirty && (r.kind is .BeginDraft { .. })
-        if !drop_begin && !wire_is_read(r.kind) { keep.push(r.clone()) }
+        if !drop_begin && !wire_is_read(r.kind) {
+            keep.push(r.clone())
+        } else if s.reader.open && r.epoch == s.reader.epoch
+            && r.kind is .Find { ask: .Body { key, message } } && s.reader.key.same(key) {
+            reset.push(message.clone())
+        }
     }
     s.net.queue = move keep
+    for id in reset {
+        // Leave an in-flight RichBody untouched; only reset a dropped queued read.
+        let flying = (s.net.flying is .Some(f) && f.epoch == s.reader.epoch
+            && f.kind is .Find { ask: .Body { key, message } }
+            && s.reader.key.same(key) && message == id)
+            || (s.net.ro_flying is .Some(rf) && rf.epoch == s.reader.epoch
+            && rf.kind is .Find { ask: .Body { key, message } }
+            && s.reader.key.same(key) && message == id)
+        if flying { continue }
+        if find_message(s, id) is .Some(i) && s.reader.messages[i].rich_state == RichState.Loading {
+            s.reader.messages[i].rich_state = RichState.Unloaded
+        }
+    }
 }
 
 /// Pure read-only commands eligible for the concurrent read-only SQLite snapshot lane.
 pub fn req_is_snapshot_read(kind: ReqKind) -> bool {
-    kind is .Reader { .. } | .FindHere { .. } | .View { .. }
+    kind is .Reader { .. } | .FindHere { .. } | .View { .. } | .Find { ask: .Body { .. } }
 }
 
 /// Whether a request can mutate local user-visible state and therefore forms a
@@ -508,6 +538,8 @@ fn wire_same_snapshot_kind(a: ReqKind, b: ReqKind) -> bool {
         .Reader { .. } => b is .Reader { .. }
         .FindHere { .. } => b is .FindHere { .. }
         .View { .. } => b is .View { .. }
+        .Find { ask: .Body { key: ka, message: ma } } =>
+            b is .Find { ask: .Body { key: kb, message: mb } } && ka.same(kb) && ma == mb
         _ => false
     }
 }
@@ -535,7 +567,7 @@ fn wire_pick_read_index(s: Shell) -> Option<u64> {
         if !req_is_snapshot_read(kind) { continue }
         if s.net.flying is .Some(f) && wire_same_snapshot_kind(f.kind, kind) { continue }
         match kind {
-            .Reader { .. } | .FindHere { .. } => return .Some(i)
+            .Reader { .. } | .FindHere { .. } | .Find { ask: .Body { .. } } => return .Some(i)
             .View { .. } => if !(needs_dir && dir_ahead) && first_view is .None { first_view = .Some(i) }
             _ => ()
         }
@@ -597,7 +629,7 @@ fn wire_pick_index(queue: Vec<Req>, ro_flying: Option<Req>, defer_snapshots: boo
         if deferred && req_is_local_write(kind) { return first }
         if first is .None { first = .Some(i) }
         match kind {
-            .Reader { .. } | .FindHere { .. } | .Hydrate { .. } => {
+            .Reader { .. } | .FindHere { .. } | .Hydrate { .. } | .Find { ask: .Body { .. } } => {
                 if ro_flying is .Some(ro) && wire_conflicts_with_ro(ro.kind, kind) {
                     return first
                 }
@@ -779,7 +811,9 @@ fn wire_directory(mut s: Shell, data: std.json.Value) {
     if s.palette.open && (s.palette.mode is .ImapSender | .ImapFolders | .ReadFolder | .NameAccount | .FromDraft | .FromDefault | .SenderAliases | .Screening | .Rules) { palette_refresh(mut s) }
     // A new Directory is also the revision baseline after a service restart.
     if !(field(data, "revision") is .Null) { s.net.revision = wire_num(data, "revision") }
+    let was_down = s.net.down
     s.net.down = false
+    if was_down && s.reader.retry_rich_on_up && !rh_reader_pending(s) { rh_retry_bodies(mut s) }
     // A label's name field or its question follows the directory and the revision just read.
     label_editor_follow(mut s)
     // A space's editor lists the inboxes as they stand now.
@@ -1047,6 +1081,27 @@ fn wire_files(files: std.json.Value) -> Vec<FileMeta> {
     out
 }
 
+fn wire_has_html(h: std.json.Value) -> bool {
+    if word(h, "mime") == "text/html" { return true }
+    let parts = field(h, "parts")
+    for i in 0..length(parts) {
+        let p = wire_at(parts, i)
+        if !wire_flag(p, "attachment") && word(p, "mime") == "text/html" { return true }
+    }
+    false
+}
+
+/// Applies an explicitly supplied `bodies` entry (including an explicit null/empty body).
+fn wire_set_rich(mut msg: Message, move html: str) {
+    if html != "" {
+        msg.html = move html
+        msg.rich_state = RichState.Loaded
+    } else {
+        msg.html = ""
+        if msg.rich_state != RichState.None { msg.rich_state = RichState.Unavailable }
+    }
+}
+
 fn wire_message(data: std.json.Value, c: Clock) -> Message {
     let h = field(data, "header")
     let from = field(h, "from")
@@ -1056,6 +1111,7 @@ fn wire_message(data: std.json.Value, c: Clock) -> Message {
     let state = if kind == "Here" || (kind == "" && text != "") { TextState.Here }
         else if kind == "NoText" { TextState.NoText }
         else { TextState.NotFetched }
+    let rich_state = if wire_has_html(h) { RichState.Unloaded } else { RichState.None }
     Message {
         images_allowed: wire_flag(h, "images_allowed"),
         images_guarded: !(field(h, "images_guarded") is .Bool { value } && !value),
@@ -1064,7 +1120,7 @@ fn wire_message(data: std.json.Value, c: Clock) -> Message {
         id: word(h, "id"), from_name: word(from, "name"), from_address: word(from, "address"),
         to: wire_names(field(h, "to")), cc: wire_names(field(h, "cc")),
         recipients: cor_addressees(field(h, "to"), field(h, "cc")),
-        date_ms, when: fmt_full_date(date_ms, c), preview: word(h, "preview"), text,
+        date_ms, when: fmt_full_date(date_ms, c), preview: word(h, "preview"), text, rich_state,
         state, unread: wire_flag(h, "unread"), starred: wire_flag(h, "starred"),
         from_me: wire_flag(data, "from_me"), files: wire_files(field(h, "attachments")),
         size: wire_num(h, "size_estimate"), impostor: imp_of(field(data, "impostor")),
@@ -1125,7 +1181,7 @@ fn wire_reader(mut s: Shell, key: Key, page: std.json.Value, packed: std.json.Va
     let bodies = wire_bodies(packed)
     for msg in mut messages {
         let supplied = bodies.contains(msg.id)
-        if supplied { msg.html = bodies.remove(msg.id) ?? "" }
+        if supplied { wire_set_rich(mut msg, bodies.remove(msg.id) ?? "") }
         for old in mut s.reader.messages {
             if old.id != msg.id { continue }
             // Hydrate and Changed both reread this page. Keep the fetch count so a missing
@@ -1134,7 +1190,21 @@ fn wire_reader(mut s: Shell, key: Key, page: std.json.Value, packed: std.json.Va
             msg.fetch_tries = old.fetch_tries
             msg.open = msg.open || old.open
             if old.state == TextState.Failed && msg.state == TextState.NotFetched { msg.state = TextState.Failed }
-            if !supplied && old.text == msg.text { msg.html = old.html.clone() }
+            if old.text != msg.text { rf_drop_keep_plain(mut s.reader.find, msg.id) }
+            if !supplied {
+                if old.text == msg.text {
+                    msg.html = old.html.clone()
+                    if msg.html != "" {
+                        msg.rich_state = RichState.Loaded
+                    } else if msg.rich_state == RichState.Unloaded && (old.rich_state == RichState.Loading || old.rich_state == RichState.Unavailable) {
+                        msg.rich_state = old.rich_state
+                    }
+                } else if msg.rich_state == RichState.Unloaded && old.rich_state == RichState.Loading {
+                    // Only one request flies at a time, so a Loading RichBody for this epoch is
+                    // still queued and will read the refreshed HTML when sent.
+                    msg.rich_state = RichState.Loading
+                }
+            }
             // The same words read the same: the document moves over and nothing is parsed.
             // A changed one counts on from the old, so no frame replays the old one's memo.
             msg.doc_rev = old.doc_rev
@@ -1195,8 +1265,9 @@ fn wire_reader(mut s: Shell, key: Key, page: std.json.Value, packed: std.json.Va
     // Opened for a found message: that message is shown, or the window moved toward it.
     find_arrived(mut s, page)
     meet_reader(mut s, data)
-    // A long conversation's end comes without formatted text: asked for, for what it unfolded.
-    rh_bodies(mut s, data)
+    // Any unfolded message whose HTML this page omitted (such as ReaderTail), or whose earlier
+    // request hit a transient fault (including messages kept above a tail page), asks once.
+    rh_retry_bodies(mut s)
     true
 }
 
@@ -1912,8 +1983,11 @@ fn wire_stale_draft(mut s: Shell, send: bool) {
 /// The service is away. Said once, in few words, with the way to try again; a list with
 /// nothing in it says the same itself, so nothing is said twice.
 fn wire_down(mut s: Shell, offline: bool, quiet: bool) {
-    if !s.net.down && !quiet {
-        s.say(if offline { "You're offline." } else { "Crypt's service stopped." }, .Warn, "Try again", .Retry, 6000)
+    if !s.net.down {
+        s.reader.retry_rich_on_up = true
+        if !quiet {
+            s.say(if offline { "You're offline." } else { "Crypt's service stopped." }, .Warn, "Try again", .Retry, 6000)
+        }
     }
     s.net.down = true
 }
@@ -2049,6 +2123,7 @@ fn wire_failed(mut s: Shell, r: Req, err: std.json.Value) {
         .Meet { ask } => { said = meet_failed(mut s, ask, err) }
         .Directory => {
             s.dir.fault = words.clone()
+            if away { s.reader.retry_rich_on_up = true }
             said = !s.dir.loaded && s.rows.len() == 0
         }
         .ServerQuery { .. } => {
@@ -2069,6 +2144,8 @@ fn wire_failed(mut s: Shell, r: Req, err: std.json.Value) {
             s.reader.loading = false
             s.reader.fault = words.clone()
             s.reply_after_open = .None
+            if away { s.reader.retry_rich_on_up = true }
+            else if !rh_reader_pending(s) && s.reader.retry_rich_on_up { rh_retry_bodies(mut s) }
             said = s.reader.messages.len() == 0
         }
         .Hydrate { message, .. } => {
@@ -2375,7 +2452,10 @@ pub fn wire_notice(mut s: Shell, frame: str) {
         // away: read again what is shown. The first `ready` of a run finds nothing loaded yet.
         let again = s.net.down || s.dir.loaded
         s.net.down = false
-        if again { wire_changed(mut s, std.json.Value.Null, true) }
+        if again {
+            wire_changed(mut s, std.json.Value.Null, true)
+            if !rh_reader_pending(s) { rh_retry_bodies(mut s) }
+        }
     } else if kind == "hello" {
         // Protocol 1 is the one this client speaks; another must be refused.
         let protocol = word(root, "protocol")

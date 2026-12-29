@@ -412,7 +412,7 @@ fn rd_body_room(s: Shell, k: Look, msg: Message, index: u64, slot: u64, measure:
         }
         let _ = key_button_in(mut v, "load", "Load message", RD_KEY_H, s, k, Act.MessageFetch { index })
         rd_centre(RD_KEY_H, mut v)
-    } else if msg.state == TextState.Fetching {
+    } else if msg.state == TextState.Fetching || (msg.state == TextState.NoText && msg.rich_state.pending()) {
         rd_bars(k, measure, mut v)
     } else if msg.state == TextState.NoText {
         label(mut v, "none", "(No text)", face, k.faint)
@@ -442,6 +442,10 @@ fn rd_text(s: Shell, k: Look, msg: Message, index: u64, slot: u64, measure: f32,
         return
     }
     if msg.doc.blocks.len() == 0 {
+        if msg.text.len() == 0 && msg.rich_state.pending() {
+            rd_bars(k, measure, mut v)
+            return
+        }
         let face = font(PT_BODY, ui.FACE_REGULAR)
         if msg.preview.len() > 0 {
             v.text_box("start", msg.preview, .Fill, .Hug, v.style(ui.Style { font: face }))

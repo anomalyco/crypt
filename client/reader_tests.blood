@@ -1,0 +1,773 @@
+namespace crypt
+
+const RT_NOW: u64 = 1_800_000_000_000
+
+struct RtBodyView {
+    s: Shell = Shell {}
+    msg: Message = Message {}
+}
+
+impl ui.App<Act> for RtBodyView {
+    fn draw(a: RtBodyView, mut v: ui.View<Act>) {
+        let k = a.s.look()
+        rd_body_room(a.s, k, a.msg, 0, 0, 480.0, mut v)
+    }
+    fn on(mut a: RtBodyView, msg: Act, mut cmds: ui.Cmds<Act>) {}
+}
+
+priv fn rt_mail(id: str, thread: str, date: i64, text: str, html: str, unread: bool) -> post.in_Mail {
+    post.in_Mail {
+        account: "a", id: id.clone(), thread: thread.clone(),
+        sender: "Alice", address: "alice@example.invalid",
+        recipients: "you@example.invalid", cc: "", subject: "Thread",
+        date, text: text.clone(), html: html.clone(), unread, starred: false,
+        mailbox: "inbox", files: [],
+    }
+}
+
+priv fn rt_seed_two(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, post.Fault } {
+    post.init(mut db)?
+    let _ = post.import_account_original(mut db, "A", "you@example.invalid",
+        rt_mail("m0", "t1", 1_700_000_000_000, "", "<p>Older HTML body</p>", false), [], "", [], RT_NOW)?
+    // import_account_original synthesizes plain text from HTML; clear it to model an HTML-only row.
+    db.exec("UPDATE messages SET text = '', preview = '' WHERE account = 'a' AND id = 'm0'")?
+    let _ = post.import_account_original(mut db, "A", "you@example.invalid",
+        rt_mail("m1", "t1", 1_700_000_001_000, "Newer", "", false), [], "", [], RT_NOW)?
+}
+
+priv fn rt_seed_mixed(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, post.Fault } {
+    post.init(mut db)?
+    let _ = post.import_account_original(mut db, "A", "you@example.invalid",
+        rt_mail("m_html", "t2", 1_700_000_000_000, "", "<p>Older HTML body</p>", false), [], "", [], RT_NOW)?
+    db.exec("UPDATE messages SET text = '', preview = '' WHERE account = 'a' AND id = 'm_html'")?
+    let _ = post.import_account_original(mut db, "A", "you@example.invalid",
+        rt_mail("m_multi", "t2", 1_700_000_001_000, "plain", "<p>rich</p>", false), [], "", [], RT_NOW)?
+    let _ = post.import_account_original(mut db, "A", "you@example.invalid",
+        rt_mail("m_empty", "t2", 1_700_000_002_000, "", "", false), [], "", [], RT_NOW)?
+    let _ = post.import_account_original(mut db, "A", "you@example.invalid",
+        rt_mail("m_new", "t2", 1_700_000_003_000, "Newer", "", false), [], "", [], RT_NOW)?
+}
+
+priv fn rt_open(mut db: sqlite.Db, thread: str) -> Shell needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let s = start()
+    s.net.queue.clear()
+    let key = Key { account: "a", id: thread.clone() }
+    red_read(mut s, key, "Thread")
+    let cmd = wire_pop(mut s) ?? ""
+    assert cmd.contains("ReaderWithBodies")
+    assert cmd.contains("\"bodies\":null")
+    let reply = post.run(mut db, cmd, RT_NOW)?
+    wire_deliver(mut s, reply)
+    s
+}
+
+priv fn rt_lay(mut msg: Message) -> bool {
+    let widths = page.Widths.new()
+    provide { page.Measure = page.TableMeasureLayer(1.0) } {
+        page_lay(mut msg, page.Pane { w: 720.0, pal: paper.palette(false) }, page.Faces {}, mut widths)
+    }
+}
+
+priv fn rt_body_reqs(s: Shell, message: str) -> u64 {
+    let count: u64 = 0
+    for q in s.net.queue {
+        if q.epoch == s.reader.epoch && q.kind is .Find { ask: .Body { message: other, .. } } && other == message {
+            count += 1
+        }
+    }
+    if s.net.flying is .Some(r) {
+        if r.epoch == s.reader.epoch && r.kind is .Find { ask: .Body { message: other, .. } } && other == message {
+            count += 1
+        }
+    }
+    count
+}
+
+test "expanding older HTML-only message via MessageToggle requests RichBody once and loads it" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        rt_seed_two(mut db)?
+        let s = rt_open(mut db, "t1")?
+        assert s.reader.messages.len() == 2
+        assert !s.reader.messages[0].open
+        assert s.reader.messages[0].html == ""
+        assert s.reader.messages[0].rich_state == RichState.Unloaded
+        assert s.reader.messages[1].open
+        assert s.reader.messages[1].rich_state == RichState.None
+        assert rt_body_reqs(s, "m0") == 0
+
+        let _ = reduce(mut s, Act.MessageToggle { index: 0 })
+        assert s.reader.messages[0].open
+        assert s.reader.messages[0].rich_state == RichState.Loading
+        assert rt_body_reqs(s, "m0") == 1
+
+        // Collapse and re-expand while queued: still only one request.
+        let _ = reduce(mut s, Act.MessageToggle { index: 0 })
+        let _ = reduce(mut s, Act.MessageToggle { index: 0 })
+        assert rt_body_reqs(s, "m0") == 1
+
+        // Pop into flight, then collapse/re-expand: still no duplicate.
+        let cmd = wire_pop(mut s) ?? ""
+        assert cmd.contains("RichBody") && cmd.contains("\"m0\"")
+        let _ = reduce(mut s, Act.MessageToggle { index: 0 })
+        let _ = reduce(mut s, Act.MessageToggle { index: 0 })
+        assert rt_body_reqs(s, "m0") == 1
+
+        wire_deliver(mut s, "{\"ok\":{\"RichBody\":{\"html\":\"<p>Older HTML body</p>\"}}}")
+        assert s.reader.messages[0].state == TextState.Here
+        assert s.reader.messages[0].rich_state == RichState.Loaded
+        assert s.reader.messages[0].html == "<p>Older HTML body</p>"
+        assert s.reader.messages[0].doc_ready
+        assert rt_body_reqs(s, "m0") == 0
+    }
+}
+
+test "expanding older HTML-only message via keyboard fold toggle and ExpandAll loads HTML" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        rt_seed_mixed(mut db)?
+
+        // (b) keyboard fold toggle (rk_toggle_fold)
+        let s1 = rt_open(mut db, "t2")?
+        assert s1.reader.messages[0].rich_state == RichState.Unloaded
+        assert s1.reader.messages[1].rich_state == RichState.Unloaded
+        assert s1.reader.messages[2].rich_state == RichState.None
+        assert s1.reader.messages[3].rich_state == RichState.None
+        s1.reader.msg_cursor = 0
+        let _ = reduce(mut s1, Act.ReaderKey { act: .ToggleFold })
+        assert s1.reader.messages[0].open
+        assert s1.reader.messages[0].rich_state == RichState.Loading
+        assert rt_body_reqs(s1, "m_html") == 1
+
+        // (c) ExpandAll: queues HTML-only and multipart, skips truly empty and plain newest.
+        let s2 = rt_open(mut db, "t2")?
+        let _ = reduce(mut s2, Act.ReaderKey { act: .ExpandAll })
+        assert s2.reader.messages[0].open && s2.reader.messages[1].open && s2.reader.messages[2].open
+        assert rt_body_reqs(s2, "m_html") == 1
+        assert rt_body_reqs(s2, "m_multi") == 1
+        assert rt_body_reqs(s2, "m_empty") == 0
+        assert rt_body_reqs(s2, "m_new") == 0
+
+        // Multipart shows plain text immediately, then upgrades to HTML when RichBody lands.
+        assert s2.reader.messages[1].state == TextState.Here
+        assert s2.reader.messages[1].doc_ready
+        while wire_pop(mut s2) is .Some(cmd) {
+            let reply = post.run(mut db, cmd, RT_NOW)?
+            wire_deliver(mut s2, reply)
+        }
+        assert s2.reader.messages[0].rich_state == RichState.Loaded
+        assert s2.reader.messages[0].html == "<p>Older HTML body</p>"
+        assert s2.reader.messages[1].rich_state == RichState.Loaded
+        assert s2.reader.messages[1].html == "<p>rich</p>"
+        assert s2.reader.messages[2].rich_state == RichState.None
+    }
+}
+
+test "find_unfold and reader_find request RichBody for older HTML-only message" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        rt_seed_two(mut db)?
+
+        // (d1) find_unfold (search hit on HTML-only message)
+        let s1 = rt_open(mut db, "t1")?
+        s1.find.target = "m0"
+        s1.find.reading = Key { account: "a", id: "t1" }
+        find_unfold(mut s1, 0)
+        assert s1.reader.messages[0].open
+        assert s1.reader.messages[0].rich_state == RichState.Loading
+        assert rt_body_reqs(s1, "m0") == 1
+
+        // (d2) reader_find via a real FindInConversation reply on a folded multipart message.
+        let db2 = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db2) ?? () }
+        rt_seed_mixed(mut db2)?
+        let s2 = rt_open(mut db2, "t2")?
+        assert !s2.reader.messages[1].open
+        rf_open(mut s2)
+        s2.reader.find.needle = "plain"
+        s2.reader.find.go = true
+        rf_ask(mut s2, true)
+        let find_cmd = wire_pop(mut s2) ?? ""
+        assert find_cmd.contains("FindInConversation")
+        let find_reply = post.run(mut db2, find_cmd, RT_NOW)?
+        wire_deliver(mut s2, find_reply)
+        assert s2.reader.find.found.contains("m_multi")
+        let _ = rf_sync(mut s2)
+        assert s2.reader.messages[1].open
+        assert s2.reader.messages[1].rich_state == RichState.Loading
+        assert rt_body_reqs(s2, "m_multi") == 1
+        assert s2.reader.find.hits.len() == 1 && s2.reader.find.hits[0].message == 1
+
+        // Delivering HTML that lacks "plain" keeps a pending hit before layout, then restores
+        // plain_mode once the laid-out page has no searchable hit.
+        let body_cmd = wire_pop(mut s2) ?? ""
+        assert body_cmd.contains("RichBody") && body_cmd.contains("\"m_multi\"")
+        wire_deliver(mut s2, post.run(mut db2, body_cmd, RT_NOW)?)
+        let _ = rf_sync(mut s2)
+        assert s2.reader.messages[1].rich_state == RichState.Loaded
+        assert s2.reader.messages[1].html == "<p>rich</p>"
+        assert !s2.reader.messages[1].plain_mode
+        assert s2.reader.find.hits.len() == 1 && s2.reader.find.hits[0].whole
+        assert rt_lay(mut s2.reader.messages[1])
+        let _ = rf_sync(mut s2)
+        assert s2.reader.messages[1].plain_mode
+        assert !s2.reader.messages[1].rich
+        assert s2.reader.find.hits.len() == 1
+        assert s2.reader.find.hits[0].message == 1 && !s2.reader.find.hits[0].whole
+
+        // When the arriving HTML does contain the needle, upgrade to HTML, keep the pending hit
+        // before layout, and resolve to the laid-out page's span (re-revealing once).
+        let s3 = rt_open(mut db2, "t2")?
+        rf_open(mut s3)
+        s3.reader.find.needle = "plain"
+        s3.reader.find.go = true
+        let _ = rf_sync(mut s3)
+        let _ = wire_pop(mut s3)
+        wire_deliver(mut s3, r#"{"ok":{"RichBody":{"html":"<p>plain formatted</p>"}}}"#)
+        let _ = rf_sync(mut s3)
+        assert s3.reader.messages[1].rich_state == RichState.Loaded
+        assert !s3.reader.messages[1].plain_mode
+        assert s3.reader.messages[1].rich
+        assert s3.reader.find.hits.len() == 1 && s3.reader.find.hits[0].message == 1
+        assert s3.reader.find.hits[0].whole
+        s3.reader.find.reveal = false
+        assert rt_lay(mut s3.reader.messages[1])
+        let _ = rf_sync(mut s3)
+        assert !s3.reader.messages[1].plain_mode
+        assert s3.reader.messages[1].rich
+        assert s3.reader.find.hits.len() == 1 && s3.reader.find.hits[0].message == 1
+        assert !s3.reader.find.hits[0].whole
+        assert s3.reader.find.reveal
+    }
+}
+
+test "reader_find retains plain_mode when laid-out MailPage hides needle via CSS" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let html = "<style>span{display:none}</style><p>Visible</p><span>needle</span>"
+        // paper.render keeps the element-selector-hidden span; only MailPage layout hides it.
+        assert rf_has(paper.render(html).text, "needle")
+        let _ = post.import_account_original(mut db, "A", "you@example.invalid",
+            rt_mail("m_css", "t_css", 1_700_000_000_000, "needle", html, false), [], "", [], RT_NOW)?
+        let _ = post.import_account_original(mut db, "A", "you@example.invalid",
+            rt_mail("m_new", "t_css", 1_700_000_001_000, "Newer", "", false), [], "", [], RT_NOW)?
+
+        let s = rt_open(mut db, "t_css")?
+        rf_open(mut s)
+        s.reader.find.needle = "needle"
+        s.reader.find.go = true
+        let _ = rf_sync(mut s)
+        assert s.reader.messages[0].open
+        assert s.reader.messages[0].rich_state == RichState.Loading
+        assert s.reader.find.hits.len() == 1 && !s.reader.find.hits[0].whole
+
+        let body_cmd = wire_pop(mut s) ?? ""
+        assert body_cmd.contains("RichBody") && body_cmd.contains("\"m_css\"")
+        wire_deliver(mut s, post.run(mut db, body_cmd, RT_NOW)?)
+        let _ = rf_sync(mut s)
+        assert s.reader.messages[0].rich_state == RichState.Loaded
+        assert !s.reader.messages[0].plain_mode
+        assert s.reader.find.hits.len() == 1 && s.reader.find.hits[0].whole
+
+        // First layout hides <span>needle</span>; rf_sync falls back to plain_mode and keeps the hit.
+        assert rt_lay(mut s.reader.messages[0])
+        let _ = rf_sync(mut s)
+        assert s.reader.messages[0].plain_mode
+        assert !s.reader.messages[0].rich
+        assert s.reader.messages[0].html == html
+        assert s.reader.find.hits.len() == 1
+        assert s.reader.find.hits[0].message == 0 && !s.reader.find.hits[0].whole
+
+        // Choosing "Show formatted" is respected and does not flip back to plain_mode.
+        let _ = reduce(mut s, Act.ReaderKey { act: RkAct.TogglePlain { index: 0 } })
+        assert !s.reader.messages[0].plain_mode
+        assert rt_lay(mut s.reader.messages[0])
+        let _ = rf_sync(mut s)
+        assert !s.reader.messages[0].plain_mode
+        assert s.reader.messages[0].rich
+        assert s.reader.find.hits.len() == 0
+    }
+}
+
+test "reader_find plain_mode fallback keeps soft-hyphen rendered hit and expanded share" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+
+        // Soft hyphen: raw text does not contain "needle", but rendered paper text strips U+00AD.
+        let shy = "nee\u{00AD}dle"
+        assert !rf_has(shy, "needle")
+        let hidden_html = "<style>span{display:none}</style><p>Visible</p><span>needle</span>"
+        let _ = post.import_account_original(mut db, "A", "you@example.invalid",
+            rt_mail("m_shy", "t_shy", 1_700_000_000_000, shy, hidden_html, false), [], "", [], RT_NOW)?
+        let _ = post.import_account_original(mut db, "A", "you@example.invalid",
+            rt_mail("m_new", "t_shy", 1_700_000_001_000, "Newer", "", false), [], "", [], RT_NOW)?
+
+        let s = rt_open(mut db, "t_shy")?
+        let _ = reduce(mut s, Act.MessageToggle { index: 0 })
+        assert s.reader.messages[0].open && s.reader.messages[0].doc_ready
+        rf_open(mut s)
+        s.reader.find.needle = "needle"
+        s.reader.find.go = true
+        let _ = rf_sync(mut s)
+        assert s.reader.find.hits.len() == 1 && !s.reader.find.hits[0].whole
+
+        let cmd = wire_pop(mut s) ?? ""
+        assert cmd.contains("RichBody") && cmd.contains("\"m_shy\"")
+        wire_deliver(mut s, post.run(mut db, cmd, RT_NOW)?)
+        let _ = rf_sync(mut s)
+        assert s.reader.find.hits.len() == 1 && s.reader.find.hits[0].whole
+        assert rt_lay(mut s.reader.messages[0])
+        let _ = rf_sync(mut s)
+        assert s.reader.messages[0].plain_mode
+        assert s.reader.find.hits.len() == 1 && !s.reader.find.hits[0].whole
+
+        // If the plain-text source changes before first layout, the recorded match is invalidated.
+        let s_chg = rt_open(mut db, "t_shy")?
+        let _ = reduce(mut s_chg, Act.MessageToggle { index: 0 })
+        rf_open(mut s_chg)
+        s_chg.reader.find.needle = "needle"
+        s_chg.reader.find.go = true
+        let _ = rf_sync(mut s_chg)
+        let cmd_chg = wire_pop(mut s_chg) ?? ""
+        wire_deliver(mut s_chg, post.run(mut db, cmd_chg, RT_NOW)?)
+        s_chg.reader.messages[0].text = "other"
+        assert rt_lay(mut s_chg.reader.messages[0])
+        let _ = rf_sync(mut s_chg)
+        assert !s_chg.reader.messages[0].plain_mode
+        assert s_chg.reader.find.hits.len() == 0
+
+        // Second-share hit: fallback to plain_mode keeps the hit expanded past "Show more".
+        let long_text = ""
+        for _ in 0..1600 { long_text.push("filler paragraph\n\n") }
+        long_text.push("needle")
+        let _ = post.import_account_original(mut db, "A", "you@example.invalid",
+            rt_mail("m_long", "t_long", 1_700_000_000_000, long_text, "<p>Visible</p>", false), [], "", [], RT_NOW)?
+        let _ = post.import_account_original(mut db, "A", "you@example.invalid",
+            rt_mail("m_long_new", "t_long", 1_700_000_001_000, "Newer", "", false), [], "", [], RT_NOW)?
+
+        let s_long = rt_open(mut db, "t_long")?
+        let _ = reduce(mut s_long, Act.MessageToggle { index: 0 })
+        assert s_long.reader.messages[0].rest.len() > 0
+        rf_open(mut s_long)
+        s_long.reader.find.needle = "needle"
+        s_long.reader.find.go = true
+        let _ = rf_sync(mut s_long)
+        assert s_long.reader.find.hits.len() == 1
+        assert rf_shown(s_long.reader.messages[0], s_long.reader.find.hits[0])
+
+        let cmd_long = wire_pop(mut s_long) ?? ""
+        assert cmd_long.contains("RichBody") && cmd_long.contains("\"m_long\"")
+        wire_deliver(mut s_long, post.run(mut db, cmd_long, RT_NOW)?)
+        s_long.reader.find.reveal = false
+        assert rt_lay(mut s_long.reader.messages[0])
+        let _ = rf_sync(mut s_long)
+        assert s_long.reader.messages[0].plain_mode
+        assert s_long.reader.find.hits.len() == 1 && !s_long.reader.find.hits[0].whole
+        assert rf_shown(s_long.reader.messages[0], s_long.reader.find.hits[0])
+        assert s_long.reader.find.reveal
+    }
+}
+
+test "ReaderTail and ReaderEarlier load RichBody for unfolded and expanded HTML-only messages" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        rt_seed_two(mut db)?
+        let key = Key { account: "a", id: "t1" }
+
+        let s = start()
+        s.net.queue.clear()
+        s.reader.open = true
+        s.reader.key = key.clone()
+        s.reader.tail = true
+        s.reader.epoch = 1
+        let tail_cmd = "{\"ReaderTail\":{\"key\":{\"account\":\"a\",\"id\":\"t1\"}}}"
+        let tail_reply = post.run(mut db, tail_cmd, RT_NOW)?
+        s.net.flying = .Some(Req { kind: .Reader { key: key.clone() }, epoch: 1, tries: 1 })
+        wire_deliver(mut s, tail_reply)
+        assert s.reader.messages.len() == 2
+        assert !s.reader.messages[0].open
+        assert s.reader.messages[0].rich_state == RichState.Unloaded
+        assert rt_body_reqs(s, "m0") == 0
+
+        // Simulate m0 arriving via ReaderEarlier on a tail reader that only had m1.
+        let _ = s.reader.messages.remove(0) ?? Message {}
+        s.reader.earlier = "m1"
+        rh_ask(mut s)
+        let earlier_cmd = wire_pop(mut s) ?? ""
+        assert earlier_cmd.contains("ReaderEarlier")
+        let earlier_reply = post.run(mut db, earlier_cmd, RT_NOW)?
+        wire_deliver(mut s, earlier_reply)
+        assert s.reader.messages.len() == 2
+        assert s.reader.messages[0].id == "m0" && !s.reader.messages[0].open
+        assert s.reader.messages[0].rich_state == RichState.Unloaded
+
+        let _ = reduce(mut s, Act.MessageToggle { index: 0 })
+        assert rt_body_reqs(s, "m0") == 1
+        let body_cmd = wire_pop(mut s) ?? ""
+        let body_reply = post.run(mut db, body_cmd, RT_NOW)?
+        wire_deliver(mut s, body_reply)
+        assert s.reader.messages[0].state == TextState.Here
+        assert s.reader.messages[0].rich_state == RichState.Loaded
+        assert s.reader.messages[0].html == "<p>Older HTML body</p>"
+    }
+}
+
+test "RichBody null, empty, and error transition to Unavailable without infinite retry" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        rt_seed_two(mut db)?
+        let replies: [str; 3] = [
+            "{\"ok\":{\"RichBody\":null}}",
+            "{\"ok\":{\"RichBody\":{\"html\":\"\"}}}",
+            "{\"err\":\"Stale\"}",
+        ]
+        for r in replies {
+            let s = rt_open(mut db, "t1")?
+            let _ = reduce(mut s, Act.MessageToggle { index: 0 })
+            assert rt_body_reqs(s, "m0") == 1
+            let _ = wire_pop(mut s)
+            wire_deliver(mut s, r)
+            assert s.reader.messages[0].html == ""
+            assert s.reader.messages[0].state == TextState.NoText
+            assert s.reader.messages[0].rich_state == RichState.Unavailable
+            // Re-toggling, explicit retry, and reconnect must not retry definitive Unavailable.
+            let _ = reduce(mut s, Act.MessageToggle { index: 0 })
+            let _ = reduce(mut s, Act.MessageToggle { index: 0 })
+            assert rt_body_reqs(s, "m0") == 0
+            let _ = reduce(mut s, Act.Refresh)
+            notice(mut s, r#"{"type":"ready"}"#)
+            assert s.reader.messages[0].rich_state == RichState.Unavailable
+            assert rt_body_reqs(s, "m0") == 0
+        }
+    }
+}
+
+test "RichBody transient errors retry once on retry, reconnect, and refresh" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        rt_seed_two(mut db)?
+        let key = Key { account: "a", id: "t1" }
+        let read_cmd = r#"{"ReaderWithBodies":{"key":{"account":"a","id":"t1"},"after":null,"bodies":null}}"#
+        let read_reply = post.run(mut db, read_cmd, RT_NOW)?
+
+        // Offline, Closed, Busy, and (after wire_failed's single auto-retry) Full become Failed.
+        let faults: [str; 4] = ["Offline", "Closed", "Busy", "Full"]
+        for f in faults {
+            let s = rt_open(mut db, "t1")?
+            let _ = reduce(mut s, Act.MessageToggle { index: 0 })
+            let _ = wire_pop(mut s)
+            wire_deliver(mut s, "{\"err\":\"${f}\"}")
+            if f == "Full" {
+                assert s.reader.messages[0].rich_state == RichState.Loading
+                let _ = wire_pop(mut s)
+                wire_deliver(mut s, "{\"err\":\"Full\"}")
+            }
+            assert s.reader.messages[0].rich_state == RichState.Failed
+            assert rt_body_reqs(s, "m0") == 0
+            // Re-toggling alone does not loop.
+            let _ = reduce(mut s, Act.MessageToggle { index: 0 })
+            let _ = reduce(mut s, Act.MessageToggle { index: 0 })
+            assert s.reader.messages[0].rich_state == RichState.Failed
+            assert rt_body_reqs(s, "m0") == 0
+        }
+
+        // Offline -> "Try again" toast (NoticeDo.Retry) -> refreshed page omits m0's body -> loads once.
+        let s = rt_open(mut db, "t1")?
+        let _ = reduce(mut s, Act.MessageToggle { index: 0 })
+        let _ = wire_pop(mut s)
+        wire_deliver(mut s, r#"{"err":"Offline"}"#)
+        assert s.net.down && s.notice.on && s.notice.does == NoticeDo.Retry
+        assert s.reader.messages[0].rich_state == RichState.Failed
+        let _ = reduce(mut s, Act.NoticeGo)
+        // Deferred until the refreshed final Reader page lands so a Reader -> ReaderTail handoff never retries twice.
+        assert rt_body_reqs(s, "m0") == 0
+        let body_calls: u64 = 0
+        while wire_pop(mut s) is .Some(cmd) {
+            if cmd.contains("RichBody") && cmd.contains("\"m0\"") { body_calls += 1 }
+            wire_deliver(mut s, post.run(mut db, cmd, RT_NOW)?)
+        }
+        assert body_calls == 1
+        assert s.reader.messages[0].rich_state == RichState.Loaded
+        assert s.reader.messages[0].html == "<p>Older HTML body</p>"
+
+        // Direct Reader refresh after Offline does not inherit Failed even with empty plain text.
+        let s2 = rt_open(mut db, "t1")?
+        let _ = reduce(mut s2, Act.MessageToggle { index: 0 })
+        let _ = wire_pop(mut s2)
+        wire_deliver(mut s2, r#"{"err":"Offline"}"#)
+        assert s2.reader.messages[0].rich_state == RichState.Failed
+        s2.net.flying = .Some(Req { kind: .Reader { key: key.clone() }, epoch: s2.reader.epoch, tries: 1 })
+        wire_deliver(mut s2, read_reply)
+        assert s2.reader.messages[0].rich_state == RichState.Loading
+        assert rt_body_reqs(s2, "m0") == 1
+
+        // Reconnect via "ready" notice and ReaderTail refresh retries an earlier open message
+        // kept above the tail page.
+        let s3 = rt_open(mut db, "t1")?
+        s3.reader.tail = true
+        let _ = reduce(mut s3, Act.MessageToggle { index: 0 })
+        let _ = wire_pop(mut s3)
+        wire_deliver(mut s3, r#"{"err":"Closed"}"#)
+        assert s3.reader.messages[0].rich_state == RichState.Failed
+        let tail_only_m1 = r#"{"ok":{"Reader":{"title":"Thread","total":2,"earlier":"m1","messages":[{"header":{"id":"m1","from":{"name":"Alice","address":"alice@example.invalid"},"to":[],"cc":[],"date":1700000001000,"preview":"Newer","unread":false,"starred":false,"attachments":[]},"text":"Here","body":"Newer","from_me":false}]}}}"#
+        s3.net.flying = .Some(Req { kind: .Reader { key: key.clone() }, epoch: s3.reader.epoch, tries: 1 })
+        wire_deliver(mut s3, tail_only_m1)
+        assert s3.reader.messages.len() == 2 && s3.reader.messages[0].id == "m0"
+        assert s3.reader.messages[0].rich_state == RichState.Loading
+        assert rt_body_reqs(s3, "m0") == 1
+
+        // Reconnect via "ready" notice resets a folded Failed message to Unloaded without fetching
+        // until it is unfolded, and retries an open one.
+        let s4 = rt_open(mut db, "t1")?
+        let _ = reduce(mut s4, Act.MessageToggle { index: 0 })
+        let _ = wire_pop(mut s4)
+        wire_deliver(mut s4, r#"{"err":"Offline"}"#)
+        let _ = reduce(mut s4, Act.MessageToggle { index: 0 })
+        assert !s4.reader.messages[0].open
+        notice(mut s4, r#"{"type":"ready"}"#)
+        assert !s4.net.down
+        assert rh_reader_pending(s4)
+        assert rt_body_reqs(s4, "m0") == 0
+        while wire_pop(mut s4) is .Some(cmd) {
+            assert !(cmd.contains("RichBody") && cmd.contains("\"m0\""))
+            wire_deliver(mut s4, post.run(mut db, cmd, RT_NOW)?)
+        }
+        assert s4.reader.messages[0].rich_state == RichState.Unloaded
+        assert rt_body_reqs(s4, "m0") == 0
+
+        // Loaded list + Offline -> Try again: Reader and RichBody run before Directory.
+        // If RichBody returns Busy while net.down is still true, the same refresh's Directory
+        // must not trigger a second RichBody request.
+        let s5 = rt_open(mut db, "t1")?
+        s5.list.loaded = true
+        let _ = reduce(mut s5, Act.MessageToggle { index: 0 })
+        let _ = wire_pop(mut s5)
+        wire_deliver(mut s5, r#"{"err":"Offline"}"#)
+        assert s5.net.down && s5.notice.on && s5.notice.does == NoticeDo.Retry
+        let _ = reduce(mut s5, Act.NoticeGo)
+        let first = wire_pop(mut s5) ?? ""
+        assert first.contains("ReaderWithBodies")
+        wire_deliver(mut s5, post.run(mut db, first, RT_NOW)?)
+        let second = wire_pop(mut s5) ?? ""
+        assert second.contains("RichBody") && second.contains("\"m0\"")
+        assert s5.net.down
+        wire_deliver(mut s5, r#"{"err":"Busy"}"#)
+        assert s5.reader.messages[0].rich_state == RichState.Failed
+        assert s5.net.down
+        let extra_bodies: u64 = 0
+        while wire_pop(mut s5) is .Some(cmd) {
+            if cmd.contains("RichBody") { extra_bodies += 1 }
+            wire_deliver(mut s5, post.run(mut db, cmd, RT_NOW)?)
+        }
+        assert !s5.net.down
+        assert extra_bodies == 0
+        assert s5.reader.messages[0].rich_state == RichState.Failed
+        assert rt_body_reqs(s5, "m0") == 0
+
+        // A standalone Directory succeeding after Offline (e.g. wake, no red_refresh) retries once.
+        let s6 = rt_open(mut db, "t1")?
+        let _ = reduce(mut s6, Act.MessageToggle { index: 0 })
+        let _ = wire_pop(mut s6)
+        wire_deliver(mut s6, r#"{"err":"Offline"}"#)
+        assert s6.net.down && s6.reader.messages[0].rich_state == RichState.Failed
+        request(mut s6, .Directory)
+        let dir_cmd = wire_pop(mut s6) ?? ""
+        wire_deliver(mut s6, post.run(mut db, dir_cmd, RT_NOW)?)
+        assert !s6.net.down
+        assert s6.reader.messages[0].rich_state == RichState.Loading
+        assert rt_body_reqs(s6, "m0") == 1
+    }
+}
+
+test "Reader refresh preserves RichState and switching conversations drops stale RichBody" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        rt_seed_two(mut db)?
+        let key = Key { account: "a", id: "t1" }
+        let read_cmd = "{\"ReaderWithBodies\":{\"key\":{\"account\":\"a\",\"id\":\"t1\"},\"after\":null,\"bodies\":null}}"
+        let read_reply = post.run(mut db, read_cmd, RT_NOW)?
+
+        // Refresh while RichBody is queued preserves Loading without duplicating the request.
+        let s = rt_open(mut db, "t1")?
+        let _ = reduce(mut s, Act.MessageToggle { index: 0 })
+        assert s.reader.messages[0].rich_state == RichState.Loading
+        s.net.flying = .Some(Req { kind: .Reader { key: key.clone() }, epoch: s.reader.epoch, tries: 1 })
+        wire_deliver(mut s, read_reply)
+        assert s.reader.messages[0].open
+        assert s.reader.messages[0].rich_state == RichState.Loading
+        assert rt_body_reqs(s, "m0") == 1
+
+        // Switch away while RichBody is flying, then back: stale answer is dropped by epoch.
+        let _ = wire_pop(mut s)
+        assert s.net.flying is .Some(_)
+        red_read(mut s, Key { account: "a", id: "other" }, "Other")
+        red_read(mut s, key.clone(), "Thread")
+        wire_deliver(mut s, "{\"ok\":{\"RichBody\":null}}")
+        let next_cmd = wire_pop(mut s) ?? ""
+        assert next_cmd.contains("ReaderWithBodies") && next_cmd.contains("\"t1\"")
+        wire_deliver(mut s, read_reply)
+        assert s.reader.messages[0].rich_state == RichState.Unloaded
+        let _ = reduce(mut s, Act.MessageToggle { index: 0 })
+        assert s.reader.messages[0].rich_state == RichState.Loading
+        assert rt_body_reqs(s, "m0") == 1
+        let body_cmd = wire_pop(mut s) ?? ""
+        wire_deliver(mut s, post.run(mut db, body_cmd, RT_NOW)?)
+        assert s.reader.messages[0].rich_state == RichState.Loaded
+
+        // Refresh after Loaded preserves HTML and Loaded even though automatic bodies omits m0.
+        s.net.flying = .Some(Req { kind: .Reader { key: key.clone() }, epoch: s.reader.epoch, tries: 1 })
+        wire_deliver(mut s, read_reply)
+        assert s.reader.messages[0].rich_state == RichState.Loaded
+        assert s.reader.messages[0].html == "<p>Older HTML body</p>"
+        assert rt_body_reqs(s, "m0") == 0
+    }
+}
+
+test "wire_has_html checks non-attachment parts and wire_set_rich handles explicit null" {
+    let mp = json_value("{\"mime\":\"multipart/alternative\",\"parts\":[{\"mime\":\"text/plain\",\"attachment\":false},{\"mime\":\"text/html\",\"attachment\":false}]}")
+    assert wire_has_html(mp)
+    let att_only = json_value("{\"mime\":\"text/plain\",\"parts\":[{\"mime\":\"text/html\",\"attachment\":true}]}")
+    assert !wire_has_html(att_only)
+    let empty = json_value("{\"mime\":null,\"parts\":[]}")
+    assert !wire_has_html(empty)
+
+    let m = Message { rich_state: RichState.Unloaded }
+    wire_set_rich(mut m, "")
+    assert m.rich_state == RichState.Unavailable
+    let plain = Message { rich_state: RichState.None }
+    wire_set_rich(mut plain, "")
+    assert plain.rich_state == RichState.None
+}
+
+test "rd_body_room shows loading bars while HTML-only body is pending and (No text) once settled" {
+    let sh = ui.Window.headless(.Dark)
+    let app = RtBodyView { msg: Message { state: TextState.NoText, rich_state: RichState.Loading } }
+    let w = ui.Scene.open<Act>(256, 600.0, 200.0)
+    w.prefer(.Instant)
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    let room = ui.Id.root().child("text")
+    assert w.slab.v.decl.find(room.child("bars")) is .Some(_)
+    assert w.slab.v.decl.find(room.child("none")) is .None
+
+    app.msg.rich_state = RichState.Unavailable
+    w.invalidate()
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    assert w.slab.v.decl.find(room.child("bars")) is .None
+    assert w.slab.v.decl.find(room.child("none")) is .Some(_)
+
+    app.msg.rich_state = RichState.None
+    w.invalidate()
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    assert w.slab.v.decl.find(room.child("none")) is .Some(_)
+}
+
+test "wire_drop_reads resets dropped queued RichBody to Unloaded and leaves flying untouched" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        rt_seed_mixed(mut db)?
+        let s = rt_open(mut db, "t2")?
+
+        // SaveDraft is in flight while the user expands an older HTML-only message, then quits.
+        s.net.flying = .Some(Req { kind: .SaveDraft, tries: 1 })
+        let _ = reduce(mut s, Act.MessageToggle { index: 0 })
+        assert s.reader.messages[0].rich_state == RichState.Loading
+        assert rt_body_reqs(s, "m_html") == 1
+
+        wire_drop_reads(mut s)
+        assert rt_body_reqs(s, "m_html") == 0
+        assert s.reader.messages[0].rich_state == RichState.Unloaded
+        assert s.net.flying is .Some(_)
+
+        // Save fails and quitting is canceled: rh_bodies re-queues the still-open message once.
+        s.net.flying = .None
+        rh_bodies(mut s)
+        assert s.reader.messages[0].rich_state == RichState.Loading
+        assert rt_body_reqs(s, "m_html") == 1
+
+        // Now m_html is flying while m_multi is queued: wire_drop_reads resets only m_multi.
+        let _ = wire_pop(mut s)
+        let _ = reduce(mut s, Act.MessageToggle { index: 1 })
+        assert s.reader.messages[0].rich_state == RichState.Loading
+        assert s.reader.messages[1].rich_state == RichState.Loading
+        wire_drop_reads(mut s)
+        assert s.reader.messages[0].rich_state == RichState.Loading
+        assert s.reader.messages[1].rich_state == RichState.Unloaded
+        assert rt_body_reqs(s, "m_html") == 1
+        assert rt_body_reqs(s, "m_multi") == 0
+        rh_bodies(mut s)
+        assert rt_body_reqs(s, "m_html") == 1
+        assert rt_body_reqs(s, "m_multi") == 1
+    }
+}
+
+test "queued RichBody is retired when a Reader refresh already supplies the HTML" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        rt_seed_two(mut db)?
+        let key = Key { account: "a", id: "t1" }
+        let s = rt_open(mut db, "t1")?
+
+        // A Reader refresh is flying when the user expands m0, and m0 became unread so the
+        // refresh includes m0's HTML in bodies.
+        s.net.flying = .Some(Req { kind: .Reader { key: key.clone() }, epoch: s.reader.epoch, tries: 1 })
+        let _ = reduce(mut s, Act.MessageToggle { index: 0 })
+        assert s.reader.messages[0].rich_state == RichState.Loading
+        assert rt_body_reqs(s, "m0") == 1
+
+        let with_m0 = r#"{"ReaderWithBodies":{"key":{"account":"a","id":"t1"},"after":null,"bodies":["m0","m1"]}}"#
+        wire_deliver(mut s, post.run(mut db, with_m0, RT_NOW)?)
+        assert s.reader.messages[0].rich_state == RichState.Loaded
+        assert s.reader.messages[0].html == "<p>Older HTML body</p>"
+        // The redundant queued RichBody is retired unsent by wire_pop.
+        assert wire_pop(mut s) is .None
+    }
+}
+
+test "wire_pop prioritizes RichBody past background refreshes and pump routes it to ro_tx" {
+    let k = Key { account: "a", id: "t1" }
+    let s = Shell {}
+    s.reader.open = true
+    s.reader.key = k.clone()
+    s.reader.messages.push(Message { id: "m0", rich_state: RichState.Loading })
+    s.net.queue.push(Req { kind: .Directory })
+    s.net.queue.push(Req { kind: .View { more: false, keep: true } })
+    s.net.queue.push(Req { kind: .Find { ask: .Body { key: k.clone(), message: "m0" } } })
+    let first = wire_pop(mut s) ?? ""
+    assert first.contains("RichBody")
+
+    provide { std.sys.Host, NativeDesktop, NativeKeychain } {
+        let p = Pump { link: .Ready, read: .Idle }
+        let s2 = Shell {}
+        s2.reader.open = true
+        s2.reader.key = k.clone()
+        s2.reader.messages.push(Message { id: "m0", rich_state: RichState.Loading })
+        s2.net.queue.push(Req { kind: .Find { ask: .Body { key: k.clone(), message: "m0" } } })
+        let w = ui.Scene.open<Act>(64, 800.0, 600.0)
+        let cmds = std.sync.Channel.new<Work>(4)
+        let ro_cmds = std.sync.Channel.new<Work>(4)
+        let evs = std.sync.Channel.new<MailEvent>(4)
+        let tx = cmds.sink()
+        let ro_tx = ro_cmds.sink()
+        let ok = pump(mut p, mut s2, mut w, tx, ro_tx, evs, false)
+        assert ok && p.read is .Flying && p.main is .Idle
+        assert ro_cmds.len() == 1 && cmds.len() == 0
+        tx.release()
+        ro_tx.release()
+        let _ = std.sync.Channel.into_vec(move cmds)
+        let _ = std.sync.Channel.into_vec(move ro_cmds)
+        let _ = std.sync.Channel.into_vec(move evs)
+    }
+}
