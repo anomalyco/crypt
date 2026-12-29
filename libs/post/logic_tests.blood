@@ -77,3 +77,165 @@ test "org_lists, org_tracks, and org_rule_parse handle expected inputs" {
     assert org_rule_parse("{not json") is .None
     assert org_rule_parse("[]") is .None
 }
+priv fn logic_insert_msg(mut db: sqlite.Db, id: str, thread: str, sender: str, addr: str, to: str, cc: str, date: i64, unread: i64, from_me: i64, box_id: str)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError }
+{
+    exec(mut db, "INSERT OR IGNORE INTO threads (account, id, subject, category, basis, messages, date) VALUES ('a', ?1, ?2, 'People', 'rule', 0, ?3)",
+        [.Text(thread.clone()), .Text("Sub ${thread}"), .Int(date)])?
+    exec(mut db, "INSERT INTO messages (account, id, thread, sender, address, recipients, cc, subject, date, preview, text, html, unread, from_me) VALUES ('a', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'hi', 'hi', '', ?9, ?10)",
+        [.Text(id.clone()), .Text(thread.clone()), .Text(sender.clone()), .Text(addr.clone()), .Text(to.clone()), .Text(cc.clone()), .Text("Sub ${thread}"), .Int(date), .Int(unread), .Int(from_me)])?
+    let rid: i64 = db.last_insert_rowid()
+    exec(mut db, "INSERT INTO placements (rid, mailbox) VALUES (?1, ?2)", [.Int(rid), .Text(box_id.clone())])?
+}
+
+test "q_load_summary and Summaries cover pins, cutoff, sent_to, and long sender lists" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        init(mut db)?
+        let _ = ensure_account(mut db, "a", "Alice", "local", "Alice Owner", "a@example.invalid", LOGIC_NOW)?
+        let now_i: i64 = LOGIC_NOW.to_i64()
+
+        // Pinned vs unpinned inbox threads, plus one older than inbox_cutoff and one with stale thread.date.
+        logic_insert_msg(mut db, "mp", "t_pin", "Bob", "bob@example.invalid", "a@example.invalid", "", now_i - 1000, 1, 0, "a:inbox")?
+        refresh_thread(mut db, "a", "t_pin")?
+        logic_insert_msg(mut db, "mu", "t_unpin", "Cara", "cara@example.invalid", "a@example.invalid", "", now_i - 2000, 0, 0, "a:inbox")?
+        refresh_thread(mut db, "a", "t_unpin")?
+        let old_ms: i64 = inbox_cutoff(LOGIC_NOW) - 1000
+        logic_insert_msg(mut db, "mo", "t_old", "Dan", "dan@example.invalid", "a@example.invalid", "", old_ms, 0, 0, "a:inbox")?
+        refresh_thread(mut db, "a", "t_old")?
+        logic_insert_msg(mut db, "msz", "t_snooze_old", "Eve", "eve@example.invalid", "a@example.invalid", "", old_ms, 0, 0, "a:inbox")?
+        refresh_thread(mut db, "a", "t_snooze_old")?
+        exec(mut db, "UPDATE slots SET date = ?1 WHERE mailbox = 'a:inbox' AND account = 'a' AND thread = 't_snooze_old'", [.Int(now_i - 500)])?
+
+        let _ = run(mut db, "{\"Pin\":{\"keys\":[{\"account\":\"a\",\"id\":\"t_pin\"}],\"on\":true}}", LOGIC_NOW)?
+        let .Some(sp) = q_load_summary(mut db, "a:inbox", "inbox", "a", "t_pin")? else { assert false; return }
+        let .Some(su) = q_load_summary(mut db, "a:inbox", "inbox", "a", "t_unpin")? else { assert false; return }
+        assert sp.pinned && sp.unread && sp.fresh
+        assert !su.pinned && !su.unread && !su.fresh
+
+        // Summaries reuses prepared statements and enforces both s.date and t.date >= inbox_cutoff.
+        let sums_raw = run(mut db, "{\"Summaries\":{\"scope\":\"a:inbox\",\"keys\":[{\"account\":\"a\",\"id\":\"t_pin\"},{\"account\":\"a\",\"id\":\"t_missing\"},{\"account\":\"a\",\"id\":\"t_old\"},{\"account\":\"a\",\"id\":\"t_snooze_old\"},{\"account\":\"a\",\"id\":\"t_unpin\"}]}}", LOGIC_NOW)?
+        let sums_val = field(field(std.json.decode_value_bytes(sums_raw, 32)?, "ok"), "Summaries")
+        let .List { items: sum_items } = sums_val else { assert false; return }
+        assert sum_items.len() == 2
+        assert as_text(field(field(sum_items[0], "key"), "id"))? == "t_pin"
+        assert as_bool(field(sum_items[0], "pinned"))?
+        assert as_text(field(field(sum_items[1], "key"), "id"))? == "t_unpin"
+        assert is_null(field(sum_items[1], "pinned"))
+
+        // Sent and Drafts: recipients/cc populate people (excluding self, deduped), never unread;
+        // empty recipients fall back to senders / me.
+        logic_insert_msg(mut db, "ms1", "t_sent", "Alice", "a@example.invalid",
+            "a@example.invalid, Zoe <zoe@example.invalid>, Zoe <zoe@example.invalid>", "Max <max@example.invalid>", now_i - 3000, 1, 1, "a:sent")?
+        refresh_thread(mut db, "a", "t_sent")?
+        let .Some(ss) = q_load_summary(mut db, "a:sent", "sent", "a", "t_sent")? else { assert false; return }
+        assert !ss.unread && ss.unread_count == 0 && !ss.fresh
+        assert ss.people.len() == 2
+        assert ss.people[0].address == "zoe@example.invalid" && !ss.people[0].sender
+        assert ss.people[1].address == "max@example.invalid" && !ss.people[1].sender
+
+        logic_insert_msg(mut db, "ms2", "t_sent_empty", "Alice", "a@example.invalid", "", "", now_i - 3500, 1, 1, "a:sent")?
+        refresh_thread(mut db, "a", "t_sent_empty")?
+        let .Some(sse) = q_load_summary(mut db, "a:sent", "sent", "a", "t_sent_empty")? else { assert false; return }
+        assert sse.people.len() == 1 && sse.people[0].me && sse.participants == "me"
+
+        logic_insert_msg(mut db, "md1", "t_draft", "Alice", "a@example.invalid", "Nia <nia@example.invalid>", "", now_i - 4000, 1, 1, "a:drafts")?
+        refresh_thread(mut db, "a", "t_draft")?
+        let .Some(sd) = q_load_summary(mut db, "a:drafts", "drafts", "a", "t_draft")? else { assert false; return }
+        assert !sd.unread && sd.people.len() == 1 && sd.people[0].address == "nia@example.invalid"
+
+        // Long thread: 12 distinct senders with duplicates -> capped at first 8 unique, full message count kept.
+        for i in 0u64..12u64 {
+            logic_insert_msg(mut db, "ml_${i}", "t_long", "P${i}", "p${i}@example.invalid", "a@example.invalid", "", now_i - 50_000 + (i.to_i64() * 100), 0, 0, "a:inbox")?
+            if i < 3 {
+                logic_insert_msg(mut db, "mld_${i}", "t_long", "P${i}", "p${i}@example.invalid", "a@example.invalid", "", now_i - 50_000 + (i.to_i64() * 100) + 10, 0, 0, "a:inbox")?
+            }
+        }
+        refresh_thread(mut db, "a", "t_long")?
+        let .Some(sl) = q_load_summary(mut db, "a:inbox", "inbox", "a", "t_long")? else { assert false; return }
+        assert sl.messages == 15 && sl.people.len() == 8
+        assert sl.people[0].address == "p0@example.invalid" && sl.people[7].address == "p7@example.invalid"
+
+        // All-from-me with 10 distinct aliases -> still resolves to recipient (all_from_me stays true).
+        for i in 0u64..10u64 {
+            logic_insert_msg(mut db, "ma_${i}", "t_all_me", "Alias${i}", "al${i}@example.invalid", "Peer <peer@example.invalid>", "", now_i - 40_000 + (i.to_i64() * 100), 0, 1, "a:inbox")?
+        }
+        refresh_thread(mut db, "a", "t_all_me")?
+        let .Some(sam) = q_load_summary(mut db, "a:inbox", "inbox", "a", "t_all_me")? else { assert false; return }
+        assert sam.people.len() == 1 && sam.people[0].address == "peer@example.invalid" && !sam.people[0].sender
+
+        // 9 distinct from_me aliases followed by 1 external sender -> must not stop early while all_from_me is true.
+        for i in 0u64..9u64 {
+            logic_insert_msg(mut db, "mm_${i}", "t_late_other", "Alias${i}", "al${i}@example.invalid", "Peer <peer@example.invalid>", "", now_i - 30_000 + (i.to_i64() * 100), 0, 1, "a:inbox")?
+        }
+        logic_insert_msg(mut db, "mm_9", "t_late_other", "Ext", "ext@example.invalid", "Peer <peer@example.invalid>", "", now_i - 29_000, 0, 0, "a:inbox")?
+        refresh_thread(mut db, "a", "t_late_other")?
+        let .Some(slo) = q_load_summary(mut db, "a:inbox", "inbox", "a", "t_late_other")? else { assert false; return }
+        assert slo.people.len() == 8 && slo.people[0].sender && slo.people[0].me
+        assert slo.lead == "Peer"
+    }
+}
+
+test "q_push_dated_runs and q_day_histogram match q_day_end_ms across midnight boundaries" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        init(mut db)?
+        let _ = ensure_account(mut db, "a", "Alice", "local", "Alice", "a@example.invalid", LOGIC_NOW)?
+
+        let ctx: q_DayCtx = q_load_day_ctx(mut db, LOGIC_NOW)?
+        let yest_end_ms: i64 = q_day_end_ms(mut db, ctx.yesterday_ymd)?
+        let today_end_ms: i64 = q_day_end_ms(mut db, ctx.today_ymd)?
+
+        // Exact local midnight (start of today), 1 ms before midnight (end of yesterday), and 60 days earlier.
+        logic_insert_msg(mut db, "d1", "td_today", "S", "s@example.invalid", "a@example.invalid", "", yest_end_ms, 0, 0, "a:inbox")?
+        refresh_thread(mut db, "a", "td_today")?
+        logic_insert_msg(mut db, "d2", "td_yest", "S", "s@example.invalid", "a@example.invalid", "", yest_end_ms - 1, 0, 0, "a:inbox")?
+        refresh_thread(mut db, "a", "td_yest")?
+        let older_ms: i64 = yest_end_ms - 60 * 86_400_000
+        logic_insert_msg(mut db, "d3", "td_old", "S", "s@example.invalid", "a@example.invalid", "", older_ms, 0, 0, "a:inbox")?
+        refresh_thread(mut db, "a", "td_old")?
+        // One Newsletter-only thread 2 days earlier to exercise filtered histogram and stack-only shelf bucket.
+        let nl_ms: i64 = yest_end_ms - 2 * 86_400_000
+        logic_insert_msg(mut db, "d4", "td_nl", "News", "news@example.invalid", "a@example.invalid", "", nl_ms, 1, 0, "a:inbox")?
+        exec(mut db, "UPDATE threads SET category = 'Newsletters' WHERE account = 'a' AND id = 'td_nl'", [])?
+        refresh_thread(mut db, "a", "td_nl")?
+
+        let all_scope: Scope = list_scope(mut db, "a:all", LOGIC_NOW)?
+        let hist_all: Vec<q_DayCount> = q_day_histogram(mut db, all_scope, .All)?
+        assert hist_all.len() == 4
+        for dc in hist_all {
+            assert dc.end_ms == q_day_end_ms(mut db, dc.ymd)?
+        }
+
+        let segs: Vec<q_Seg> = []
+        q_push_dated_runs(mut db, all_scope, .People, ctx, mut segs)?
+        assert segs.len() == 6
+        assert segs[0].kind == q_SegKind.Heading && segs[0].label == "Today" && segs[0].key == "h:${today_end_ms}" && segs[0].count == 1
+        assert segs[2].kind == q_SegKind.Heading && segs[2].label == "Yesterday" && segs[2].key == "h:${yest_end_ms}" && segs[2].count == 1
+        let old_ymd: str = find_text(mut db, "SELECT date(?1 / 1000, 'unixepoch', 'localtime')", [.Int(older_ms)])? ?? ""
+        let old_end_ms: i64 = q_day_end_ms(mut db, old_ymd)?
+        assert segs[4].kind == q_SegKind.Heading && segs[4].key == "h:${old_end_ms}" && segs[4].count == 1
+
+        // Shelf view includes the Newsletter stack on its own day without error.
+        let shelf = run(mut db, "{\"View\":{\"preset\":\"shelf\",\"route\":{\"scope\":{\"Mailbox\":\"a:inbox\"}},\"epoch\":1,\"limit\":50}}", LOGIC_NOW)?
+        assert shelf.starts_with("{\"ok\":")
+
+        // Last-day (9999-12-31) strftime('+1 day') overflows to NULL; must fall back to 0 like q_day_end_ms.
+        let last_day_ms: i64 = get_int(mut db, "SELECT CAST(strftime('%s', '9999-12-31 09:00:00', 'utc') AS INTEGER) * 1000", [])?
+        logic_insert_msg(mut db, "d_max", "td_max", "S", "s@example.invalid", "a@example.invalid", "", last_day_ms, 0, 0, "a:inbox")?
+        refresh_thread(mut db, "a", "td_max")?
+        // Orphan slot without a matching threads row must be ignored to match scope totals and q_fetch_slot_keys.
+        exec(mut db, "INSERT INTO slots (mailbox, account, thread, date, newest, messages, unread, starred, files) VALUES ('a:all', 'a', 'td_orphan', ?1, 1, 1, 0, 0, 0)", [.Int(yest_end_ms)])?
+
+        let hist_max: Vec<q_DayCount> = q_day_histogram(mut db, all_scope, .All)?
+        assert hist_max.len() == 5
+        assert hist_max[0].ymd == "9999-12-31" && hist_max[0].end_ms == 0
+        assert hist_max[0].end_ms == q_day_end_ms(mut db, "9999-12-31")?
+        assert hist_max[1].ymd == ctx.today_ymd && hist_max[1].count == 1
+
+        let all_view = run(mut db, "{\"View\":{\"preset\":\"column\",\"route\":{\"scope\":{\"Mailbox\":\"a:all\"}},\"epoch\":1,\"limit\":50}}", LOGIC_NOW)?
+        assert all_view.starts_with("{\"ok\":") && all_view.contains("\"h:0\"")
+    }
+}

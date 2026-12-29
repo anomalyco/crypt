@@ -153,10 +153,11 @@ priv struct q_DayCtx {
 priv struct q_DayCount {
     ymd: str
     count: u64
+    end_ms: i64
 }
 
 priv struct q_DayBucket {
-    newest_ymd: str
+    end_ms: i64
     label: str
     people_n: u64
     stacks: Vec<q_StackInfo>
@@ -262,12 +263,67 @@ priv fn q_recipients(recipients: str, cc: str, own: str) -> Vec<q_Participant> {
     out
 }
 
-/// Loads one conversation's `Summary` as `mailbox` (with `role`) shows it; `None` when it has no slot there.
-/// The row's date, unread and starred facts are the mailbox's own (they order and count the list).
-/// Who wrote in it, how many messages it has, its files and its newest message are the whole
-/// conversation's, less what is in Trash or Spam; in Trash and Spam themselves, what is there.
-/// In Sent and Drafts the row names who the newest message there went to, and is never unread.
-pub fn q_load_summary(mut db: sqlite.Db, mailbox: str, role: str, account: str, thread: str) -> Option<q_SummaryData> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+priv const Q_SUMMARY_MAIN_SQL: str = "SELECT t.subject, s.date, t.category, s.unread, s.starred, coalesce(v.files, s.files), coalesce(v.messages, s.messages), m.sender, m.address, m.preview, m.recipients, m.from_me, t.basis, a.address, a.owner, CASE WHEN EXISTS (SELECT 1 FROM drafts d WHERE d.account = s.account AND d.thread = s.thread AND d.state = 'open') THEN 1 ELSE 0 END, v.newest IS NOT NULL, mine.recipients, mine.cc,
+    w.thread IS NOT NULL, mt.revision, mt.title, mt.due,
+    CASE WHEN EXISTS(SELECT 1 FROM message_source src WHERE src.rid=m.rid) THEN m.id ELSE '' END,
+    EXISTS(SELECT 1 FROM org_pins op WHERE op.account=s.account AND op.thread=s.thread), t.date FROM slots s
+    LEFT JOIN watched w ON w.account=s.account AND w.thread=s.thread
+    LEFT JOIN mail_tasks mt ON mt.account=s.account AND mt.thread=s.thread
+        AND EXISTS(SELECT 1 FROM slots z WHERE z.mailbox=s.account||':all' AND z.account=s.account AND z.thread=s.thread)
+    JOIN threads t ON t.account = s.account AND t.id = s.thread LEFT JOIN slots v ON v.mailbox = ?4 AND v.account = s.account AND v.thread = s.thread JOIN messages m ON m.rid = coalesce(v.newest, s.newest) JOIN messages mine ON mine.rid = s.newest JOIN accounts a ON a.id = s.account WHERE s.mailbox = ?1 AND s.account = ?2 AND s.thread = ?3"
+
+priv const Q_SUMMARY_SENDERS_SQL: str = "SELECT m.sender, m.address, m.from_me FROM messages m JOIN shown p ON p.rid = m.rid WHERE m.account = ?1 AND m.thread = ?2 AND p.mailbox = ?3 ORDER BY m.date ASC, m.rid ASC"
+
+priv const Q_SUMMARY_MAILBOXES_SQL: str = "SELECT b.id FROM slots s JOIN mailboxes b ON b.id = s.mailbox WHERE s.account = ?1 AND s.thread = ?2 ORDER BY b.ordinal ASC, b.id ASC"
+
+/// Optional linear prepared statement for lazy per-page preparation.
+priv linear enum q_StmtSlot {
+    Empty
+    Ready { st: sqlite.Stmt }
+}
+
+priv fn q_close_stmt_slot(move slot: q_StmtSlot) needs { sqlite.SqliteSys } {
+    match move slot {
+        .Empty => {},
+        .Ready { st } => { let _ = try st.close() },
+    }
+}
+
+priv fn q_take_stmt(mut db: sqlite.Db, mut slot: q_StmtSlot, sql: str) -> sqlite.Stmt needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    match std.mem.replace(mut slot, .Empty) {
+        .Ready { st } => st,
+        .Empty => db.prepare(sql)?,
+    }
+}
+
+priv fn q_put_stmt(mut slot: q_StmtSlot, move st: sqlite.Stmt) needs { sqlite.SqliteSys } {
+    let _ = try st.reset()
+    q_close_stmt_slot(std.mem.replace(mut slot, .Ready { st: move st }))
+}
+
+/// Page-scoped prepared statements for `q_load_summary_with`.
+/// `Stmt.reset` calls `sqlite3_reset` without clearing bindings, so every use
+/// rebinds all parameters before stepping and resets on exit.
+priv linear struct q_SummaryStmts {
+    main: q_StmtSlot
+    senders: q_StmtSlot
+    mailboxes: q_StmtSlot
+}
+
+priv fn q_SummaryStmts.new() -> q_SummaryStmts {
+    q_SummaryStmts { main: .Empty, senders: .Empty, mailboxes: .Empty }
+}
+
+priv fn q_SummaryStmts.close(move s: q_SummaryStmts) needs { sqlite.SqliteSys } {
+    let q_SummaryStmts { main, senders, mailboxes } = move s
+    q_close_stmt_slot(move main)
+    q_close_stmt_slot(move senders)
+    q_close_stmt_slot(move mailboxes)
+}
+
+/// Loads one conversation's `Summary` using `stmts`; when `since > 0`, also
+/// enforces the inbox cutoff (`s.date >= since && t.date >= since`, matching `Scope.recent`).
+priv fn q_load_summary_with(mut db: sqlite.Db, mut stmts: q_SummaryStmts, mailbox: str, role: str, account: str, thread: str, since: i64) -> Option<q_SummaryData> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     let subject: str = ""
     let date: i64 = 0
     let category: str = ""
@@ -286,27 +342,23 @@ pub fn q_load_summary(mut db: sqlite.Db, mailbox: str, role: str, account: str, 
     let has_draft: bool = false
     let here_recipients: str = ""
     let watched = false
+    let pinned = false
     let original = ""
     let task: Option<MailTask> = .None
     let here_cc: str = ""
     let live_box: str = if role == "trash" || role == "junk" { mailbox.clone() } else { mailbox_id(account, "all") }
     let people_box: str = mailbox.clone()
     {
-        let st = db.prepare("SELECT t.subject, s.date, t.category, s.unread, s.starred, coalesce(v.files, s.files), coalesce(v.messages, s.messages), m.sender, m.address, m.preview, m.recipients, m.from_me, t.basis, a.address, a.owner, CASE WHEN EXISTS (SELECT 1 FROM drafts d WHERE d.account = s.account AND d.thread = s.thread AND d.state = 'open') THEN 1 ELSE 0 END, v.newest IS NOT NULL, mine.recipients, mine.cc,
-            w.thread IS NOT NULL, mt.revision, mt.title, mt.due,
-            CASE WHEN EXISTS(SELECT 1 FROM message_source src WHERE src.rid=m.rid) THEN m.id ELSE '' END FROM slots s
-            LEFT JOIN watched w ON w.account=s.account AND w.thread=s.thread
-            LEFT JOIN mail_tasks mt ON mt.account=s.account AND mt.thread=s.thread
-                AND EXISTS(SELECT 1 FROM slots z WHERE z.mailbox=s.account||':all' AND z.account=s.account AND z.thread=s.thread)
-            JOIN threads t ON t.account = s.account AND t.id = s.thread LEFT JOIN slots v ON v.mailbox = ?4 AND v.account = s.account AND v.thread = s.thread JOIN messages m ON m.rid = coalesce(v.newest, s.newest) JOIN messages mine ON mine.rid = s.newest JOIN accounts a ON a.id = s.account WHERE s.mailbox = ?1 AND s.account = ?2 AND s.thread = ?3")?
-        defer { let _ = try st.close() }
+        let st = q_take_stmt(mut db, mut stmts.main, Q_SUMMARY_MAIN_SQL)?
+        defer q_put_stmt(mut stmts.main, move st)
         st.bind_text(1, mailbox)?
         st.bind_text(2, account)?
         st.bind_text(3, thread)?
         st.bind_text(4, live_box)?
         if !st.step()? { return .None }
-        subject = st.text(0)?
         date = st.int(1)?
+        if since > 0 && (date < since || st.int(25)? < since) { return .None }
+        subject = st.text(0)?
         category = st.text(2)?
         raw_unread = st.int(3)?
         raw_starred = st.int(4)?
@@ -326,6 +378,7 @@ pub fn q_load_summary(mut db: sqlite.Db, mailbox: str, role: str, account: str, 
         here_cc = st.text(18)?
         watched = st.int(19)? != 0
         original = st.text(23)?
+        pinned = st.int(24)? != 0
         if !st.is_null(20)? {
             task = .Some(MailTask { revision: st.int(20)?, title: st.text(21)?, due: st.text(22)? })
         }
@@ -339,54 +392,58 @@ pub fn q_load_summary(mut db: sqlite.Db, mailbox: str, role: str, account: str, 
     let own_fold: str = lower(acct_addr)
     let arrived_at: str = if !newest_from_me && acct_addr.len() > 0 { acct_addr.clone() } else { "" }
 
-    let senders: Vec<q_Participant> = []
-    let all_from_me: bool = true
-    let seen_msgs: u64 = 0
-    let first_me_name: str = ""
-    let first_me_addr: str = ""
-    {
-        let st = db.prepare("SELECT m.sender, m.address, m.from_me FROM messages m JOIN shown p ON p.rid = m.rid WHERE m.account = ?1 AND m.thread = ?2 AND p.mailbox = ?3 ORDER BY m.date ASC, m.rid ASC")?
-        defer { let _ = try st.close() }
-        st.bind_text(1, account)?
-        st.bind_text(2, thread)?
-        st.bind_text(3, people_box)?
-        while st.step()? {
-            let s_name: str = st.text(0)?
-            let s_addr: str = st.text(1)?
-            let s_me: bool = st.int(2)? != 0
-            let disp: str = if s_name.len() > 0 { s_name } else { s_addr.clone() }
-            if seen_msgs == 0 {
-                first_me_name = disp.clone()
-                first_me_addr = s_addr.clone()
-            }
-            seen_msgs += 1
-            if !s_me { all_from_me = false }
-            if senders.len() < 8 && !q_has_person(senders, disp, s_addr) {
-                senders.push(q_Participant { name: disp, address: s_addr, me: s_me, sender: true })
-            }
-        }
-    }
-
-    let to_list: Vec<Person> = people_of(newest_recipients)
+    // Sent and Drafts rows name their recipients directly; skip scanning `shown` when present.
     let sent_to: Vec<q_Participant> = if hide_unread { q_recipients(here_recipients, here_cc, own_fold) } else { [] }
     let people: Vec<q_Participant> = if sent_to.len() > 0 {
         sent_to
-    } else if seen_msgs > 0 && all_from_me {
-        let recips: Vec<q_Participant> = q_recipients(newest_recipients, "", own_fold)
-        if recips.len() == 0 {
-            let me_name: str = if first_me_name.len() > 0 {
-                first_me_name
-            } else if acct_owner.len() > 0 {
-                acct_owner
-            } else {
-                acct_addr.clone()
-            }
-            let me_addr: str = if first_me_addr.len() > 0 { first_me_addr } else { acct_addr }
-            recips.push(q_Participant { name: me_name, address: me_addr, me: true, sender: true })
-        }
-        recips
     } else {
-        senders
+        let senders: Vec<q_Participant> = []
+        let all_from_me: bool = true
+        let seen_msgs: u64 = 0
+        let first_me_name: str = ""
+        let first_me_addr: str = ""
+        {
+            let st = q_take_stmt(mut db, mut stmts.senders, Q_SUMMARY_SENDERS_SQL)?
+            defer q_put_stmt(mut stmts.senders, move st)
+            st.bind_text(1, account)?
+            st.bind_text(2, thread)?
+            st.bind_text(3, people_box)?
+            while st.step()? {
+                let s_name: str = st.text(0)?
+                let s_addr: str = st.text(1)?
+                let s_me: bool = st.int(2)? != 0
+                let disp: str = if s_name.len() > 0 { s_name } else { s_addr.clone() }
+                if seen_msgs == 0 {
+                    first_me_name = disp.clone()
+                    first_me_addr = s_addr.clone()
+                }
+                seen_msgs += 1
+                if !s_me { all_from_me = false }
+                if senders.len() < 8 && !q_has_person(senders, disp, s_addr) {
+                    senders.push(q_Participant { name: disp, address: s_addr, me: s_me, sender: true })
+                }
+                // Once 8 distinct senders are collected and at least one is not from me,
+                // neither `senders`, `all_from_me`, nor `seen_msgs > 0` can change.
+                if senders.len() == 8 && !all_from_me { break }
+            }
+        }
+        if seen_msgs > 0 && all_from_me {
+            let recips: Vec<q_Participant> = q_recipients(newest_recipients, "", own_fold)
+            if recips.len() == 0 {
+                let me_name: str = if first_me_name.len() > 0 {
+                    first_me_name
+                } else if acct_owner.len() > 0 {
+                    acct_owner
+                } else {
+                    acct_addr.clone()
+                }
+                let me_addr: str = if first_me_addr.len() > 0 { first_me_addr } else { acct_addr }
+                recips.push(q_Participant { name: me_name, address: me_addr, me: true, sender: true })
+            }
+            recips
+        } else {
+            senders
+        }
     }
 
     let several: bool = people.len() > 1
@@ -411,14 +468,17 @@ pub fn q_load_summary(mut db: sqlite.Db, mailbox: str, role: str, account: str, 
             break
         }
     }
-    if !found_lead && to_list.len() > 0 {
-        lead = to_list[0].best()
+    if !found_lead {
+        let to_list: Vec<Person> = people_of(newest_recipients)
+        if to_list.len() > 0 {
+            lead = to_list[0].best()
+        }
     }
 
     let mailboxes: Vec<str> = []
     {
-        let st = db.prepare("SELECT b.id FROM slots s JOIN mailboxes b ON b.id = s.mailbox WHERE s.account = ?1 AND s.thread = ?2 ORDER BY b.ordinal ASC, b.id ASC")?
-        defer { let _ = try st.close() }
+        let st = q_take_stmt(mut db, mut stmts.mailboxes, Q_SUMMARY_MAILBOXES_SQL)?
+        defer q_put_stmt(mut stmts.mailboxes, move st)
         st.bind_text(1, account)?
         st.bind_text(2, thread)?
         while st.step()? {
@@ -448,8 +508,19 @@ pub fn q_load_summary(mut db: sqlite.Db, mailbox: str, role: str, account: str, 
         lead,
         mailboxes,
         fresh, watched, task, original,
-        pinned: org_is_pinned(mut db, account, thread)?,
+        pinned,
     })
+}
+
+/// Loads one conversation's `Summary` as `mailbox` (with `role`) shows it; `None` when it has no slot there.
+/// The row's date, unread and starred facts are the mailbox's own (they order and count the list).
+/// Who wrote in it, how many messages it has, its files and its newest message are the whole
+/// conversation's, less what is in Trash or Spam; in Trash and Spam themselves, what is there.
+/// In Sent and Drafts the row names who the newest message there went to, and is never unread.
+pub fn q_load_summary(mut db: sqlite.Db, mailbox: str, role: str, account: str, thread: str) -> Option<q_SummaryData> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let stmts = q_SummaryStmts.new()
+    defer q_SummaryStmts.close(move stmts)
+    q_load_summary_with(mut db, mut stmts, mailbox, role, account, thread, 0)?
 }
 
 /// Writes one `q_SummaryData` as the wire's `Summary` JSON object.
@@ -1167,17 +1238,27 @@ priv fn q_day_end_ms(mut db: sqlite.Db, ymd: str) -> i64 needs { sqlite.SqliteSy
     get_int(mut db, "SELECT CAST(strftime('%s', ?1, '+1 day', 'utc') AS INTEGER) * 1000", [.Text(ymd.clone())])?
 }
 
-/// Per-local-day conversation histogram for `(scope, filter)`, newest day first.
+/// `scope.on("s.mailbox")` for queries that already `JOIN threads t ON t.account = s.account AND t.id = s.thread`,
+/// checking `t.date` directly instead of re-probing `threads` via `Scope.recent`'s `EXISTS` subquery.
+priv fn q_scope_on_threaded(scope: Scope) -> str {
+    if scope.since <= 0 { return scope.on("s.mailbox") }
+    let base: Scope = Scope { id: scope.id.clone(), role: scope.role.clone(), account: scope.account.clone(), name: scope.name.clone(), unpinned: scope.unpinned, since: 0 }
+    let place: str = base.on("s.mailbox")
+    "${place} AND s.date >= ${scope.since} AND t.date >= ${scope.since}"
+}
+
+/// Per-local-day conversation histogram for `(scope, filter)`, newest day first,
+/// including each local day's UTC end timestamp in milliseconds.
 priv fn q_day_histogram(mut db: sqlite.Db, scope: Scope, filter: q_Filter) -> Vec<q_DayCount> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let pred: str = scope.on("s.mailbox")
+    let pred: str = q_scope_on_threaded(scope)
     let fsql: str = q_filter_sql(filter)
-    let sql: str = "SELECT date(s.date / 1000, 'unixepoch', 'localtime') AS d, count(*) FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread WHERE ${pred}${fsql} GROUP BY d ORDER BY d DESC"
+    let sql: str = "SELECT d, cnt, COALESCE(CAST(strftime('%s', d, '+1 day', 'utc') AS INTEGER) * 1000, 0) FROM (SELECT date(s.date / 1000, 'unixepoch', 'localtime') AS d, count(*) AS cnt FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread WHERE ${pred}${fsql} GROUP BY d ORDER BY d DESC)"
     let st = db.prepare(sql)?
     defer { let _ = try st.close() }
     q_bind_scope(mut st, scope)?
     let out: Vec<q_DayCount> = []
     while st.step()? {
-        out.push(q_DayCount { ymd: st.text(0)?, count: st.int(1)?.to_u64() })
+        out.push(q_DayCount { ymd: st.text(0)?, count: st.int(1)?.to_u64(), end_ms: st.int(2)? })
     }
     out
 }
@@ -1185,7 +1266,7 @@ priv fn q_day_histogram(mut db: sqlite.Db, scope: Scope, filter: q_Filter) -> Ve
 /// Appends day-bucketed Heading + Run segments for `(scope, filter)` onto `segs`.
 priv fn q_push_dated_runs(mut db: sqlite.Db, scope: Scope, filter: q_Filter, ctx: q_DayCtx, mut segs: Vec<q_Seg>) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     let days: Vec<q_DayCount> = q_day_histogram(mut db, scope, filter)?
-    let buckets_ymd: Vec<str> = []
+    let buckets_end_ms: Vec<i64> = []
     let buckets_label: Vec<str> = []
     let buckets_n: Vec<u64> = []
     for dc in days {
@@ -1194,14 +1275,14 @@ priv fn q_push_dated_runs(mut db: sqlite.Db, scope: Scope, filter: q_Filter, ctx
         if b_len > 0 && buckets_label[b_len - 1] == lbl {
             buckets_n[b_len - 1] = buckets_n[b_len - 1] + dc.count
         } else {
-            buckets_ymd.push(dc.ymd.clone())
+            buckets_end_ms.push(dc.end_ms)
             buckets_label.push(lbl)
             buckets_n.push(dc.count)
         }
     }
     let off: u64 = 0
     for i in 0..buckets_label.len() {
-        let end_ms: i64 = q_day_end_ms(mut db, buckets_ymd[i])?
+        let end_ms: i64 = buckets_end_ms[i]
         let n: u64 = buckets_n[i]
         segs.push(q_Seg {
             kind: .Heading,
@@ -1222,7 +1303,7 @@ priv fn q_push_dated_runs(mut db: sqlite.Db, scope: Scope, filter: q_Filter, ctx
 /// Loads `Stack` display info (`newest`, `newest_ymd`, up to 6 distinct sender names) for a non-empty stack section.
 /// The names are those of its newest 24 conversations: a stack with one busy sender never reads the whole mailbox.
 priv fn q_load_stack_info(mut db: sqlite.Db, scope: Scope, sec: q_Section, archivable: bool) -> q_StackInfo needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let pred: str = scope.on("s.mailbox")
+    let pred: str = q_scope_on_threaded(scope)
     let fsql: str = q_filter_sql(sec.filter)
     let sql: str = "SELECT s.date, date(s.date / 1000, 'unixepoch', 'localtime'), m.sender, m.address FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread JOIN messages m ON m.rid = s.newest WHERE ${pred}${fsql} ORDER BY s.date DESC, s.account ASC, s.thread ASC LIMIT 24"
     let st = db.prepare(sql)?
@@ -1330,7 +1411,7 @@ priv fn q_resolve_date_cursor(mut db: sqlite.Db, scope: Scope, segs: Vec<q_Seg>,
 /// Fetches `take` slot keys from `(scope, filter)` at `offset` in newest-first order.
 pub fn q_fetch_slot_keys(mut db: sqlite.Db, scope: Scope, filter: q_Filter, offset: u64, take: u64, mut dest: Vec<q_SlotKey>) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     if take == 0 { return }
-    let pred: str = scope.on("s.mailbox")
+    let pred: str = q_scope_on_threaded(scope)
     let fsql: str = q_filter_sql(filter)
     let sql: str = "SELECT s.mailbox, s.account, s.thread FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread WHERE ${pred}${fsql} ORDER BY s.date DESC, s.account ASC, s.thread ASC LIMIT ?2 OFFSET ?3"
     let st = db.prepare(sql)?
@@ -1401,7 +1482,7 @@ pub fn q_view(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out
     let scope_total: i64 = 0
     let scope_unread: i64 = 0
     {
-        let pred: str = scope.on("s.mailbox")
+        let pred: str = q_scope_on_threaded(scope)
         let sql: str = "SELECT t.category, CASE WHEN s.unread > 0 THEN 1 ELSE 0 END AS u, count(*) FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread WHERE ${pred} GROUP BY t.category, u"
         let st = db.prepare(sql)?
         defer { let _ = try st.close() }
@@ -1629,8 +1710,10 @@ pub fn q_view(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out
                 stacks[si].newest_ymd.clone()
             }
             let p_count: u64 = 0
+            let day_end_ms: Option<i64> = .None
             if pi < people_days.len() && people_days[pi].ymd == day_ymd {
                 p_count = people_days[pi].count
+                day_end_ms = .Some(people_days[pi].end_ms)
                 pi += 1
             }
             let day_stacks: Vec<q_StackInfo> = []
@@ -1665,8 +1748,12 @@ pub fn q_view(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out
                     })
                 }
             } else {
+                let end_ms: i64 = match day_end_ms {
+                    .Some(ms) => ms,
+                    .None => q_day_end_ms(mut db, day_ymd)?,
+                }
                 buckets.push(q_DayBucket {
-                    newest_ymd: day_ymd,
+                    end_ms,
                     label: lbl,
                     people_n: p_count,
                     stacks: day_stacks,
@@ -1676,7 +1763,7 @@ pub fn q_view(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out
 
         let people_off: u64 = 0
         for b in buckets {
-            let end_ms: i64 = q_day_end_ms(mut db, b.newest_ymd)?
+            let end_ms: i64 = b.end_ms
             segs.push(q_Seg {
                 kind: .Heading,
                 key: "h:${end_ms}",
@@ -1866,6 +1953,8 @@ pub fn q_view(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out
 
     out.key("rows")
     out.list()
+    let sum_stmts = q_SummaryStmts.new()
+    defer q_SummaryStmts.close(move sum_stmts)
     for piece in pieces {
         let seg = segs[piece.seg_idx]
         if seg.kind == q_SegKind.Heading {
@@ -1909,7 +1998,7 @@ pub fn q_view(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out
                 let ki: u64 = piece.key_start + k
                 if ki >= fetched.len() { fail stale() }
                 let sk = fetched[ki]
-                let .Some(summary) = q_load_summary(mut db, sk.mailbox, scope.role, sk.account, sk.thread)? else {
+                let .Some(summary) = q_load_summary_with(mut db, mut sum_stmts, sk.mailbox, scope.role, sk.account, sk.thread, 0)? else {
                     fail stale()
                 }
                 if seg.member_stack.len() > 0 {
@@ -1964,14 +2053,6 @@ pub fn q_view(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out
     out.end_obj()
 }
 
-/// Whether the list `scope` shows the conversation's row in `mailbox`, one of its own: an
-/// inbox lists no row its cutoff leaves out (`Scope.recent`); any other list shows them all.
-priv fn q_listed(mut db: sqlite.Db, scope: Scope, mailbox: str, account: str, thread: str) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let recent: str = scope.recent()
-    if recent.len() == 0 { return true }
-    has_row(mut db, "SELECT 1 FROM slots s WHERE s.mailbox = ?1 AND s.account = ?2 AND s.thread = ?3${recent}", [.Text(mailbox.clone()), .Text(account.clone()), .Text(thread.clone())])?
-}
-
 /// `Command::Summaries`: up to 500 conversations as `scope` shows them, in asked order.
 /// An inbox answers only for conversations its list shows (`list_scope`).
 pub fn q_summaries(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
@@ -1984,18 +2065,20 @@ pub fn q_summaries(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out
     out.obj()
     out.key("Summaries")
     out.list()
-    for k in keys {
-        if !scope.covers(k.account) { continue }
-        if scope.unified() {
-            let box_id: str = mailbox_id(k.account, scope.role)
-            if !q_listed(mut db, scope, box_id, k.account, k.id)? { continue }
-            if q_load_summary(mut db, box_id, scope.role, k.account, k.id)? is .Some(row) {
-                q_write_summary_data(row, mut out)
-            }
-        } else if k.account == scope.account {
-            if !q_listed(mut db, scope, scope.id, k.account, k.id)? { continue }
-            if q_load_summary(mut db, scope.id, scope.role, k.account, k.id)? is .Some(row) {
-                q_write_summary_data(row, mut out)
+    if keys.len() > 0 {
+        let sum_stmts = q_SummaryStmts.new()
+        defer q_SummaryStmts.close(move sum_stmts)
+        for k in keys {
+            if !scope.covers(k.account) { continue }
+            if scope.unified() {
+                let box_id: str = mailbox_id(k.account, scope.role)
+                if q_load_summary_with(mut db, mut sum_stmts, box_id, scope.role, k.account, k.id, scope.since)? is .Some(row) {
+                    q_write_summary_data(row, mut out)
+                }
+            } else if k.account == scope.account {
+                if q_load_summary_with(mut db, mut sum_stmts, scope.id, scope.role, k.account, k.id, scope.since)? is .Some(row) {
+                    q_write_summary_data(row, mut out)
+                }
             }
         }
     }
