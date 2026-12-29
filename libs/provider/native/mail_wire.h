@@ -42,29 +42,46 @@ static inline int mail_wire_within(const uint8_t *address, const uint8_t *lead, 
     return !rest || ((address[whole] ^ lead[whole]) >> (8 - rest)) == 0;
 }
 
+typedef struct {
+    uint32_t net;
+    uint32_t mask;
+} MailWireV4Cidr;
+
+// Big-endian IPv4 CIDR entry for prefix lengths 0..32. Shifting in 64 bits avoids
+// undefined behavior when bits == 0 before truncating to the 32-bit mask.
+#define MAIL_WIRE_V4_CIDR(a, b, c, d, bits)                                        \
+    {                                                                              \
+        ((uint32_t)(a) << 24) | ((uint32_t)(b) << 16) |                            \
+            ((uint32_t)(c) << 8) | (uint32_t)(d),                                  \
+        (uint32_t)(UINT64_C(0xffffffff) << (32u - (unsigned)(bits))),              \
+    }
+
+// Non-public and special-purpose IPv4 blocks (RFC 6890 / IANA registry).
+static const MailWireV4Cidr mail_wire_v4_reserved[] = {
+    MAIL_WIRE_V4_CIDR(0, 0, 0, 0, 8),       // this network, unspecified
+    MAIL_WIRE_V4_CIDR(10, 0, 0, 0, 8),      // private
+    MAIL_WIRE_V4_CIDR(100, 64, 0, 0, 10),   // shared (carrier NAT)
+    MAIL_WIRE_V4_CIDR(127, 0, 0, 0, 8),     // loopback
+    MAIL_WIRE_V4_CIDR(169, 254, 0, 0, 16),  // link-local
+    MAIL_WIRE_V4_CIDR(172, 16, 0, 0, 12),   // private
+    MAIL_WIRE_V4_CIDR(192, 0, 0, 0, 24),    // IETF protocol assignments
+    MAIL_WIRE_V4_CIDR(192, 0, 2, 0, 24),    // TEST-NET-1
+    MAIL_WIRE_V4_CIDR(192, 31, 196, 0, 24), // AS112
+    MAIL_WIRE_V4_CIDR(192, 52, 193, 0, 24), // AMT
+    MAIL_WIRE_V4_CIDR(192, 88, 99, 0, 24),  // 6to4 relays
+    MAIL_WIRE_V4_CIDR(192, 168, 0, 0, 16),  // private
+    MAIL_WIRE_V4_CIDR(192, 175, 48, 0, 24), // AS112
+    MAIL_WIRE_V4_CIDR(198, 18, 0, 0, 15),   // benchmarking
+    MAIL_WIRE_V4_CIDR(198, 51, 100, 0, 24), // TEST-NET-2
+    MAIL_WIRE_V4_CIDR(203, 0, 113, 0, 24),  // TEST-NET-3
+    MAIL_WIRE_V4_CIDR(224, 0, 0, 0, 3),     // multicast, reserved, broadcast
+};
+
 // Whether `address`, in network byte order (4 bytes of IPv4 or 16 of IPv6), is on the public
 // internet: the only kind a message may make the app reach. The person's own machine and
 // network are refused however they are written, and so is every special-purpose block:
 // nothing but ordinary global unicast space is left. One rule for every platform.
 static inline int mail_wire_public(const uint8_t *address, unsigned length) {
-    static const struct { uint8_t lead[4]; uint8_t bits; } v4[] = {
-        {{0, 0, 0, 0}, 8},        // this network, unspecified
-        {{10, 0, 0, 0}, 8},       // private
-        {{100, 64, 0, 0}, 10},    // shared (carrier NAT)
-        {{127, 0, 0, 0}, 8},      // loopback
-        {{169, 254, 0, 0}, 16},   // link-local
-        {{172, 16, 0, 0}, 12},    // private
-        {{192, 0, 0, 0}, 16},     // IETF protocol assignments, TEST-NET-1, the rest of 192.0/16
-        {{192, 31, 196, 0}, 24},  // AS112
-        {{192, 52, 193, 0}, 24},  // AMT
-        {{192, 88, 99, 0}, 24},   // 6to4 relays
-        {{192, 168, 0, 0}, 16},   // private
-        {{192, 175, 48, 0}, 24},  // AS112
-        {{198, 18, 0, 0}, 15},    // benchmarking
-        {{198, 51, 100, 0}, 24},  // TEST-NET-2
-        {{203, 0, 113, 0}, 24},   // TEST-NET-3
-        {{224, 0, 0, 0}, 3},      // multicast, reserved, broadcast
-    };
     // Inside 2000::/3. Everything outside it is refused whole: unspecified, loopback, IPv4
     // mapped or compatible, NAT64, discard, unique-local, link-local, site-local, multicast.
     static const struct { uint8_t lead[6]; uint8_t bits; } v6[] = {
@@ -75,8 +92,10 @@ static inline int mail_wire_public(const uint8_t *address, unsigned length) {
         {{0x3f, 0xff, 0x00, 0x00, 0x00, 0x00}, 20},  // 3fff::/20 documentation
     };
     if (length == 4) {
-        for (unsigned i = 0; i < sizeof(v4) / sizeof(v4[0]); i++) {
-            if (mail_wire_within(address, v4[i].lead, v4[i].bits)) return 0;
+        uint32_t ip = ((uint32_t)address[0] << 24) | ((uint32_t)address[1] << 16) |
+                      ((uint32_t)address[2] << 8) | (uint32_t)address[3];
+        for (size_t i = 0; i < sizeof(mail_wire_v4_reserved) / sizeof(mail_wire_v4_reserved[0]); i++) {
+            if ((ip & mail_wire_v4_reserved[i].mask) == mail_wire_v4_reserved[i].net) return 0;
         }
         return 1;
     }
