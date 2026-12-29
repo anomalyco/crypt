@@ -163,6 +163,10 @@ priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { Native
             p.read = .Closed
             requeue_read(mut s)
         }
+        .FolderDone { account, folder, scope, err } => {
+            let fallback = if err == "" { "" } else { fault_words(.Str { value: err.clone() }) }
+            folder_finished(mut s, account, folder, scope, err, fallback)
+        }
         .Notice { frame } => notice(mut s, frame)
         .Stopped { fault } => {
             pump_fault(mut p, mut s, PumpFault.parse(fault))
@@ -387,8 +391,8 @@ fn pump(mut p: Pump, mut s: Shell, mut w: ui.Scene<Act>, tx: std.sync.Sink<Work>
                     return true
                 }
                 p.main = .Command
-                if s.net.flying is .Some(r) && r.kind is .FolderRead { account, folder, .. } {
-                    Work.FolderRead { account: account.clone(), folder: folder.clone() }
+                if s.net.flying is .Some(r) && r.kind is .FolderRead { account, folder, scope } {
+                    Work.FolderRead { account: account.clone(), folder: folder.clone(), scope: scope.clone() }
                 } else if s.net.flying is .Some(r) && r.kind is .UploadDraft { account, id, revision } {
                     Work.UploadDraft { account: account.clone(), id: id.clone(), revision }
                 } else if s.net.flying is .Some(r) && r.kind is .MailboxChanges { ask } {

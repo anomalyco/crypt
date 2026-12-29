@@ -1691,9 +1691,9 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) -> b
         }
         .Foreground { .. } => return tag == "Configured"
         .FolderRead { account, folder, scope } => {
-            if tag != "Configured" { return false }
-            folder_updated(mut s, account)
-            if scope == "" { s.say("Checked ${first_words(folder, 48)}", .Quiet, "", .Nothing, 3000) }
+            if tag == "Queued" { folder_updated(mut s, account) }
+            else if tag == "Configured" { folder_finished(mut s, account, folder, scope, "", "") }
+            else { return false }
         }
         .CheckMail | .CheckAccount { .. } => {
             if tag != "Configured" && tag != "Queued" { return false }
@@ -2139,11 +2139,8 @@ fn wire_failed(mut s: Shell, r: Req, err: std.json.Value) {
             tell = true
         }
         .Network { .. } | .Foreground { .. } => return
-        .FolderRead { account, .. } => {
-            folder_updated(mut s, account)
-            if name == "Limited" { words = "Older mail is paused on this network." }
-            if name == "Offline" && s.dir.network != "Offline" { words = "Couldn’t check this folder. Showing downloaded mail." }
-            s.say(words, .Warn, "", .Nothing, 5000)
+        .FolderRead { account, folder, scope } => {
+            folder_finished(mut s, account, folder, scope, name, words)
             return
         }
         .Download { .. } => { tell = true }
@@ -2447,6 +2444,9 @@ fn wire_changed(mut s: Shell, change: std.json.Value, all: bool) {
     if s.reader.open && (all || (wire_flag(change, "reader") && wire_affects(field(change, "threads"), s.reader.key))) {
         let key = s.reader.key.clone()
         request(mut s, .Reader { key })
+    }
+    if all && s.palette.open && s.palette.mode is .Drafts {
+        request(mut s, .DraftRows { account: s.palette.draft_account.clone() })
     }
 }
 

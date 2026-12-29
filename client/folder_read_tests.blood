@@ -1,0 +1,1893 @@
+namespace crypt
+
+priv struct FolderConn {
+    id: u64
+    host: str
+    tag: str = ""
+    selected: str = ""
+    out: str = ""
+    drop_next: bool = false
+    drip: bool = false
+    fetch_pending: bool = false
+    list_reads: u64 = 0
+    closed: bool = false
+}
+
+priv struct FolderWireState {
+    next_id: u64 = 1
+    conns: Vec<FolderConn> = []
+    archive_count: u32 = 50
+    archive_b_count: u32 = 5
+    inbox_a_count: u32 = 0
+    inbox_b_count: u32 = 2
+    fail_uid: u32 = 0
+    fail_auth: bool = false
+    /// UIDs fetched via BODY.PEEK[] on imap-a's Archive folder, in wire order.
+    archive_fetches: Vec<u32> = []
+    /// UIDs fetched via BODY.PEEK[] on imap-b's INBOX, in wire order.
+    inbox_b_fetches: Vec<u32> = []
+    /// Hosts whose connection was closed.
+    closed_hosts: Vec<str> = []
+    /// Number of AUTHENTICATE commands on imap-a.
+    auth_cmds_a: u64 = 0
+    /// Number of LIST commands on imap-a.
+    list_cmds_a: u64 = 0
+    /// UIDs fetched via BODY.PEEK[] on imap-b's Archive folder, in wire order.
+    archive_b_fetches: Vec<u32> = []
+    /// Number of UID FETCH ... (UID FLAGS) listings on imap-a.
+    archive_lists: u64 = 0
+    /// Number of UID FETCH ... (UID FLAGS) listings on imap-b.
+    inbox_b_lists: u64 = 0
+    /// When nonzero, BODY.PEEK[] for UIDs >= this value on imap-a returns no FETCH row (Gone).
+    gone_from_uid: u32 = 0
+    /// When true, UID FETCH listing replies are returned one CRLF line per `read()`.
+    drip_listing: bool = false
+    /// When true, LOGOUT queues 8 untagged lines dripped one per `read()` before completing.
+    slow_logout: bool = false
+    /// When true, each dripped listing read advances `clock_ns` (310s over the first 31 reads,
+    /// 10s over the next 32 reads, 1s on the 64th read; each read <= 10s < 30s idle_ms).
+    slow_listing_profile: bool = false
+    /// When nonzero, each dripped listing read takes this many ms (timing out if > `timeout_ms`).
+    drip_delay_ms: u64 = 0
+    /// When nonzero, each BODY.PEEK[] read takes this many ms (timing out if > `timeout_ms`).
+    fetch_delay_ms: u64 = 0
+    /// When nonzero, each command line written advances `clock_ns` by this many ms.
+    write_delay_ms: u64 = 0
+    /// When nonzero, fail this 1-based dripped listing read with `WireFault.Timeout` after `timeout_ms`.
+    timeout_list_read: u64 = 0
+    /// When true, `timeout_list_read` returns `WireFault.Timeout` immediately without advancing `clock_ns`.
+    timeout_immediate: bool = false
+    /// Most recent `timeout_ms` passed to `FolderImapWire.read`.
+    last_read_timeout_ms: u64 = 0
+    clock_ns: u64 = 1_000_000_000_000
+    reads: u64 = 0
+    writes: u64 = 0
+    logout_cmds: u64 = 0
+    opens: Vec<str> = []
+}
+
+priv fn fw_parse_u32(s: str) -> u32 {
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { break }
+        v = v * 10 + (b - '0').to_u64()
+    }
+    v.to_u32()
+}
+
+priv fn fw_parse_range(spec: str, max_uid: u32) -> (u32, u32) {
+    let colon = std.bytes.find_byte(spec, 0, spec.len(), ':')
+    if colon == spec.len() {
+        let u = fw_parse_u32(spec)
+        return (u, u)
+    }
+    let lo_s = spec[0..colon]
+    let hi_s = spec[colon + 1..spec.len()]
+    let lo = if lo_s == "*" { max_uid } else { fw_parse_u32(lo_s) }
+    let hi = if hi_s == "*" { max_uid } else { fw_parse_u32(hi_s) }
+    if lo <= hi { (lo, hi) } else { (hi, lo) }
+}
+
+priv fn fw_count_for(st: FolderWireState, host: str, mailbox: str) -> u32 {
+    if mailbox.contains("Archive") {
+        return if host == "imap-b.example.invalid" { st.archive_b_count } else { st.archive_count }
+    }
+    if host == "imap-b.example.invalid" { return st.inbox_b_count }
+    st.inbox_a_count
+}
+
+priv fn fw_reply(mut st: FolderWireState, idx: u64, line: str) {
+    let space = std.bytes.find_byte(line, 0, line.len(), ' ')
+    if space == line.len() {
+        let tag = st.conns[idx].tag.clone()
+        st.conns[idx].out.push("${tag} OK AUTHENTICATE completed\r\n")
+        return
+    }
+    let tag = line[0..space].clone()
+    let words = line[space + 1..line.len()].clone()
+    st.conns[idx].tag = tag.clone()
+    if words.starts_with("AUTHENTICATE PLAIN") {
+        if st.conns[idx].host == "imap-a.example.invalid" { st.auth_cmds_a += 1 }
+        st.conns[idx].out.push("+ \r\n")
+        return
+    }
+    if words == "CAPABILITY" {
+        st.conns[idx].out.push("* CAPABILITY IMAP4rev1 AUTH=PLAIN UIDPLUS\r\n${tag} OK CAPABILITY completed\r\n")
+        return
+    }
+    if words.starts_with("LIST ") {
+        if st.conns[idx].host == "imap-a.example.invalid" { st.list_cmds_a += 1 }
+        st.conns[idx].out.push("* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n* LIST (\\HasNoChildren \\Archive) \"/\" \"Archive\"\r\n${tag} OK LIST completed\r\n")
+        return
+    }
+    if words.starts_with("EXAMINE ") || words.starts_with("SELECT ") {
+        let host = st.conns[idx].host.clone()
+        let is_arch = words.contains("Archive")
+        let box = if is_arch { "Archive" } else { "INBOX" }
+        st.conns[idx].selected = box.clone()
+        let count = fw_count_for(st, host, box)
+        let validity: u32 = if is_arch { 11 } else { 7 }
+        let next_uid = count + 1
+        st.conns[idx].out.push("* FLAGS (\\Seen \\Flagged \\Deleted)\r\n* ${count} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY ${validity}] ok\r\n* OK [UIDNEXT ${next_uid}] ok\r\n${tag} OK [READ-ONLY] EXAMINE completed\r\n")
+        return
+    }
+    if words.starts_with("UID FETCH ") {
+        let host = st.conns[idx].host.clone()
+        let box = st.conns[idx].selected.clone()
+        let rest = words[10..words.len()]
+        let sp = std.bytes.find_byte(rest, 0, rest.len(), ' ')
+        let spec = rest[0..sp]
+        let attrs = rest[sp + 1..rest.len()]
+        if attrs.contains("BODY.PEEK") {
+            let uid = fw_parse_u32(spec)
+            if box == "Archive" && host == "imap-a.example.invalid" {
+                st.archive_fetches.push(uid)
+                if st.gone_from_uid != 0 && uid >= st.gone_from_uid {
+                    st.conns[idx].out.push("${tag} OK FETCH completed\r\n")
+                    return
+                }
+                if st.fail_uid != 0 && uid == st.fail_uid {
+                    if st.fail_auth {
+                        st.conns[idx].out.push("${tag} NO [AUTHENTICATIONFAILED] expired\r\n")
+                    } else {
+                        st.conns[idx].drop_next = true
+                    }
+                    return
+                }
+            } else if box == "Archive" && host == "imap-b.example.invalid" {
+                st.archive_b_fetches.push(uid)
+            } else if box == "INBOX" && host == "imap-b.example.invalid" {
+                st.inbox_b_fetches.push(uid)
+            }
+            let raw = "From: s@example.invalid\r\nTo: a@example.invalid\r\nMessage-ID: <${host}-${box}-${uid}@example.invalid>\r\nSubject: Msg ${uid}\r\nDate: Mon, 01 Jan 2024 00:00:00 +0000\r\n\r\nBody ${uid}\r\n"
+            let sz = raw.len()
+            // Honor partial BODY.PEEK[]<offset.count> ranges so multi-chunk ImapRead is tested accurately.
+            let lt = std.bytes.find_byte(attrs, 0, attrs.len(), '<')
+            let off: u64 = 0
+            let want: u64 = sz
+            if lt < attrs.len() {
+                let dot = std.bytes.find_byte(attrs, lt + 1, attrs.len(), '.')
+                let gt = std.bytes.find_byte(attrs, lt + 1, attrs.len(), '>')
+                if dot < gt && gt < attrs.len() {
+                    off = fw_parse_u32(attrs[lt + 1..dot]).to_u64()
+                    want = fw_parse_u32(attrs[dot + 1..gt]).to_u64()
+                }
+            }
+            let start = if off > sz { sz } else { off }
+            let stop = if want > sz - start { sz } else { start + want }
+            let part = raw[start..stop]
+            let plen = part.len()
+            st.conns[idx].out.push("* ${uid} FETCH (UID ${uid} FLAGS () INTERNALDATE \"01-Jan-2024 00:00:00 +0000\" RFC822.SIZE ${sz} BODY[]<${off}> {${plen}}\r\n${part})\r\n${tag} OK FETCH completed\r\n")
+            st.conns[idx].fetch_pending = true
+            return
+        }
+        if box == "Archive" && host == "imap-a.example.invalid" { st.archive_lists += 1 }
+        if box == "INBOX" && host == "imap-b.example.invalid" { st.inbox_b_lists += 1 }
+        let count = fw_count_for(st, host, box)
+        let (lo, hi) = fw_parse_range(spec, count)
+        let top = if hi > count { count } else { hi }
+        let u = if lo < 1 { 1u32 } else { lo }
+        while u <= top {
+            st.conns[idx].out.push("* ${u} FETCH (UID ${u} FLAGS ())\r\n")
+            u += 1
+        }
+        st.conns[idx].out.push("${tag} OK FETCH completed\r\n")
+        if st.drip_listing { st.conns[idx].drip = true }
+        return
+    }
+    if words == "LOGOUT" {
+        st.logout_cmds += 1
+        if st.slow_logout {
+            for _ in 0..8 { st.conns[idx].out.push("* OK waiting\r\n") }
+            st.conns[idx].drip = true
+        }
+        st.conns[idx].out.push("* BYE bye\r\n${tag} OK LOGOUT completed\r\n")
+        return
+    }
+    st.conns[idx].out.push("${tag} BAD unexpected\r\n")
+}
+
+priv fn fw_find(st: FolderWireState, id: u64) -> Option<u64> {
+    for i in 0..st.conns.len() {
+        if st.conns[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv shareable service FolderWireScript {
+    fn reset(archive_count: u32, inbox_b_count: u32, fail_uid: u32, fail_auth: bool)
+    fn open(host: str) -> u64
+    fn hear(conn: u64, line: str)
+    fn answer(conn: u64, timeout_ms: u64) -> Result<str, provider.WireFault>
+    fn close(conn: u64)
+    fn archive_fetches() -> Vec<u32>
+    fn inbox_b_fetches() -> Vec<u32>
+    fn closed_hosts() -> Vec<str>
+    fn set_gone_from(uid: u32)
+    fn auth_cmds_a() -> u64
+    fn list_cmds_a() -> u64
+    fn archive_lists() -> u64
+    fn archive_b_fetches() -> Vec<u32>
+    fn opens() -> Vec<str>
+    fn set_drip_listing(on: bool)
+    fn set_slow_logout(on: bool)
+    fn set_slow_listing_profile(on: bool)
+    fn set_drip_delay_ms(ms: u64)
+    fn set_fetch_delay_ms(ms: u64)
+    fn set_write_delay_ms(ms: u64)
+    fn set_timeout_list_read(n: u64)
+    fn set_timeout_immediate(on: bool)
+    fn advance_clock_ms(ms: u64)
+    fn last_read_timeout_ms() -> u64
+    fn clock_ns() -> u64
+    fn reads() -> u64
+    fn writes() -> u64
+    fn logout_cmds() -> u64
+}
+
+priv layer FolderWireScripted: FolderWireScript {
+    let state: std.sync.Shared<std.sync.Mutex<FolderWireState>> = std.sync.Shared.new_mutex<FolderWireState>(FolderWireState {})
+    fn reset(archive_count: u32, inbox_b_count: u32, fail_uid: u32, fail_auth: bool) {
+        state.with_mutex(|mut st: FolderWireState| {
+            st = FolderWireState { archive_count, inbox_b_count, fail_uid, fail_auth }
+        })
+    }
+    fn open(host: str) -> u64 {
+        state.with_mutex(|mut st: FolderWireState| -> u64 {
+            let id = st.next_id
+            st.next_id += 1
+            st.opens.push(host.clone())
+            st.conns.push(FolderConn {
+                id,
+                host: host.clone(),
+                out: "* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN UIDPLUS] ready\r\n",
+            })
+            id
+        })
+    }
+    fn hear(conn: u64, line: str) {
+        state.with_mutex(|mut st: FolderWireState| {
+            st.writes += 1
+            if st.write_delay_ms != 0 { st.clock_ns += st.write_delay_ms * 1_000_000 }
+            if fw_find(st, conn) is .Some(idx) { fw_reply(mut st, idx, line) }
+        })
+    }
+    fn answer(conn: u64, timeout_ms: u64) -> Result<str, provider.WireFault> {
+        state.with_mutex(|mut st: FolderWireState| -> Result<str, provider.WireFault> {
+            st.reads += 1
+            st.last_read_timeout_ms = timeout_ms
+            let .Some(idx) = fw_find(st, conn) else { return .Err(.Closed) }
+            if st.conns[idx].drop_next || st.conns[idx].closed { return .Err(.Closed) }
+            if st.conns[idx].drip {
+                st.conns[idx].list_reads += 1
+                let n = st.conns[idx].list_reads
+                if st.timeout_list_read != 0 && n == st.timeout_list_read {
+                    if !st.timeout_immediate { st.clock_ns += timeout_ms * 1_000_000 }
+                    return .Err(.Timeout)
+                }
+                if st.drip_delay_ms != 0 {
+                    if st.drip_delay_ms > timeout_ms {
+                        st.clock_ns += timeout_ms * 1_000_000
+                        return .Err(.Timeout)
+                    }
+                    st.clock_ns += st.drip_delay_ms * 1_000_000
+                } else if st.slow_listing_profile {
+                    if n <= 31 { st.clock_ns += 10_000_000_000 }
+                    else if n <= 63 { st.clock_ns += 312_500_000 }
+                    else { st.clock_ns += 1_000_000_000 }
+                }
+                let len = st.conns[idx].out.len()
+                let nl = std.bytes.find_byte(st.conns[idx].out, 0, len, '\n')
+                if nl + 1 < len {
+                    let head = st.conns[idx].out[0..nl + 1].clone()
+                    let tail = st.conns[idx].out[nl + 1..len].clone()
+                    st.conns[idx].out = tail
+                    return .Ok(head)
+                }
+                st.conns[idx].drip = false
+            } else if st.conns[idx].fetch_pending {
+                st.conns[idx].fetch_pending = false
+                if st.fetch_delay_ms != 0 {
+                    if st.fetch_delay_ms > timeout_ms {
+                        st.clock_ns += timeout_ms * 1_000_000
+                        return .Err(.Timeout)
+                    }
+                    st.clock_ns += st.fetch_delay_ms * 1_000_000
+                }
+            }
+            .Ok(std.mem.take(mut st.conns[idx].out))
+        })
+    }
+    fn close(conn: u64) {
+        state.with_mutex(|mut st: FolderWireState| {
+            if fw_find(st, conn) is .Some(idx) && !st.conns[idx].closed {
+                st.conns[idx].closed = true
+                let h = st.conns[idx].host.clone()
+                st.closed_hosts.push(h)
+            }
+        })
+    }
+    fn archive_fetches() -> Vec<u32> { state.with_mutex(|mut st: FolderWireState| -> Vec<u32> { st.archive_fetches.clone() }) }
+    fn inbox_b_fetches() -> Vec<u32> { state.with_mutex(|mut st: FolderWireState| -> Vec<u32> { st.inbox_b_fetches.clone() }) }
+    fn closed_hosts() -> Vec<str> { state.with_mutex(|mut st: FolderWireState| -> Vec<str> { st.closed_hosts.clone() }) }
+    fn set_gone_from(uid: u32) { state.with_mutex(|mut st: FolderWireState| { st.gone_from_uid = uid }) }
+    fn auth_cmds_a() -> u64 { state.with_mutex(|mut st: FolderWireState| -> u64 { st.auth_cmds_a }) }
+    fn list_cmds_a() -> u64 { state.with_mutex(|mut st: FolderWireState| -> u64 { st.list_cmds_a }) }
+    fn archive_lists() -> u64 { state.with_mutex(|mut st: FolderWireState| -> u64 { st.archive_lists }) }
+    fn archive_b_fetches() -> Vec<u32> { state.with_mutex(|mut st: FolderWireState| -> Vec<u32> { st.archive_b_fetches.clone() }) }
+    fn opens() -> Vec<str> { state.with_mutex(|mut st: FolderWireState| -> Vec<str> { st.opens.clone() }) }
+    fn set_drip_listing(on: bool) { state.with_mutex(|mut st: FolderWireState| { st.drip_listing = on }) }
+    fn set_slow_logout(on: bool) { state.with_mutex(|mut st: FolderWireState| { st.slow_logout = on }) }
+    fn set_slow_listing_profile(on: bool) { state.with_mutex(|mut st: FolderWireState| { st.slow_listing_profile = on }) }
+    fn set_drip_delay_ms(ms: u64) { state.with_mutex(|mut st: FolderWireState| { st.drip_delay_ms = ms }) }
+    fn set_fetch_delay_ms(ms: u64) { state.with_mutex(|mut st: FolderWireState| { st.fetch_delay_ms = ms }) }
+    fn set_write_delay_ms(ms: u64) { state.with_mutex(|mut st: FolderWireState| { st.write_delay_ms = ms }) }
+    fn set_timeout_list_read(n: u64) { state.with_mutex(|mut st: FolderWireState| { st.timeout_list_read = n }) }
+    fn set_timeout_immediate(on: bool) { state.with_mutex(|mut st: FolderWireState| { st.timeout_immediate = on }) }
+    fn advance_clock_ms(ms: u64) { state.with_mutex(|mut st: FolderWireState| { st.clock_ns += ms * 1_000_000 }) }
+    fn last_read_timeout_ms() -> u64 { state.with_mutex(|mut st: FolderWireState| -> u64 { st.last_read_timeout_ms }) }
+    fn clock_ns() -> u64 { state.with_mutex(|mut st: FolderWireState| -> u64 { st.clock_ns }) }
+    fn reads() -> u64 { state.with_mutex(|mut st: FolderWireState| -> u64 { st.reads }) }
+    fn writes() -> u64 { state.with_mutex(|mut st: FolderWireState| -> u64 { st.writes }) }
+    fn logout_cmds() -> u64 { state.with_mutex(|mut st: FolderWireState| -> u64 { st.logout_cmds }) }
+}
+
+priv layer FolderMockClock: std.sys.Clock needs { FolderWireScript } {
+    fn now() -> u64 { FolderWireScript.clock_ns() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: FolderWireScript.clock_ns().to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv layer FolderImapWire: provider.MailWire needs { FolderWireScript } {
+    fn open(host: str, port: u16, timeout_ms: u64) -> u64 fails { provider.WireFault } {
+        if port != 993 { fail .Invalid }
+        FolderWireScript.open(host)
+    }
+    fn open_smtp_starttls(host: str, port: u16, timeout_ms: u64) -> u64 fails { provider.WireFault } { fail .Invalid }
+    fn open_loopback(server: provider.MailServer, start: provider.WireStart, timeout_ms: u64) -> u64 fails { provider.WireFault } { fail .Invalid }
+    fn loopback_pin(server: provider.MailServer, start: provider.WireStart, timeout_ms: u64, cancel_gen: u64) -> str fails { provider.WireFault } { fail .Invalid }
+    fn cancel_gen() -> u64 { 0 }
+    fn write(conn: u64, bytes: [u8], timeout_ms: u64) fails { provider.WireFault } {
+        let text = std.text.from_utf8_slice(bytes) ?? ""
+        let from: u64 = 0
+        for i in 0..text.len() {
+            if text.byte(i) != '\n' || i == 0 { continue }
+            FolderWireScript.hear(conn, text[from..i - 1].clone())
+            from = i + 1
+        }
+    }
+    fn read(conn: u64, max: u64, timeout_ms: u64) -> Vec<u8> fails { provider.WireFault } {
+        let reply = match FolderWireScript.answer(conn, timeout_ms) {
+            .Ok(s) => s
+            .Err(f) => fail f
+        }
+        let out: Vec<u8> = []
+        out.push_bytes(reply)
+        out
+    }
+    fn close(conn: u64) { FolderWireScript.close(conn) }
+}
+
+priv fn fw_seed_account(mut db: sqlite.Db, account: str, host: str) -> SignIn
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, post.Fault } {
+    let addr = "${account}@example.invalid"
+    let _ = post.ensure_account(mut db, account, account, "imap", "", addr, 1000)?
+    post.exec(mut db, "INSERT INTO remotes(account, provider, enabled, imap_host, imap_port, imap_security, imap_user, registered_ms, updated_ms)
+        VALUES (?1, 'imap', 1, ?2, 993, 'tls', ?3, 1000, 1000)",
+        [.Text(account.clone()), .Text(host.clone()), .Text(addr.clone())])?
+    post.transfer_options(mut db, account, false, true)?
+    let arch_key = post.sha256_hex("Archive")
+    post.exec(mut db, "INSERT INTO places(account, key, remote, role, mailbox) VALUES
+        (?1, 'INBOX', 'INBOX', 'inbox', ?2),
+        (?1, ?3, 'Archive', 'archive', NULL)",
+        [.Text(account.clone()), .Text("${account}:inbox"), .Text(arch_key)])?
+    SignIn {
+        kind: "imap",
+        account: account.clone(),
+        address: addr.clone(),
+        username: addr,
+        secret: "pw",
+        smtp_oauth: false,
+        smtp_secret: "",
+        smtp_username: "",
+        oauth: false,
+        host: host.clone(),
+        port: 993,
+        smtp_host: "",
+        smtp_port: 0,
+        send: false,
+        write: true,
+        folder: "INBOX",
+    }
+}
+
+test "read_folder with page_limit = 1 bounds fetched items newest-first (#165)" {
+    provide { std.sys.Host, sqlite.SqliteSys, FolderWireScripted, FolderImapWire } {
+        FolderWireScript.reset(50, 0, 0, false)
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login = fw_seed_account(mut db, "a", "imap-a.example.invalid")?
+        login.page_limit = 1
+        let ans = read_folder(mut db, [move login], "a", "Archive")
+        assert ans == "{\"ok\":\"Configured\"}"
+        let fetched = FolderWireScript.archive_fetches()
+        assert fetched.len() == AUTOSYNC_PULL_ITEMS
+        assert fetched[0] == 50
+        assert fetched[fetched.len() - 1] == (50 - AUTOSYNC_PULL_ITEMS.to_u32() + 1)
+    }
+}
+
+test "unrelated account FolderRead and CheckNow do not conflict with active pull (#165)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, FolderWireScripted, FolderImapWire } {
+        FolderWireScript.reset(50, 5, 0, false)
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login_b = fw_seed_account(mut db, "b", "imap-b.example.invalid")?
+        let logins: Vec<SignIn> = [login_b]
+        let sched = AutoSync { enabled: true, interval_ms: AUTOSYNC_INTERVAL_MS }
+        let active = ActivePull.None
+        defer active_pull_close(move active)
+        let parked = ParkedPulls.none()
+        defer parked_pulls_close(move parked)
+        let rx = std.sync.Channel.new<Work>(4)
+        defer { rx.close(); let _ = std.sync.Channel.into_vec(move rx) }
+        let pb = active_pull_begin(mut db, mut logins, mut sched, "", wall_ms(), mut active, mut parked, rx)?
+        assert pb.attempted && !(active is .None)
+        // Account a's FolderRead and CheckNow must not conflict with account b's active pull.
+        assert !active_pull_conflicts(active, parked, .FolderRead { account: "a", folder: "Archive" })
+        assert !active_pull_conflicts(active, parked, .Command { json: "{\"CheckNow\":{\"account\":\"a\",\"report_queued\":true}}" })
+        // Same-account FolderRead and CheckNow do conflict.
+        assert active_pull_conflicts(active, parked, .FolderRead { account: "b", folder: "Archive" })
+        assert active_pull_conflicts(active, parked, .Command { json: "{\"CheckNow\":{\"account\":\"b\",\"report_queued\":true}}" })
+        // Global CheckNow still conflicts; malformed/empty CheckNow does not.
+        assert active_pull_conflicts(active, parked, .Command { json: "{\"CheckNow\":{\"account\":null,\"report_queued\":true}}" })
+        assert !active_pull_conflicts(active, parked, .Command { json: "{\"CheckNow\":{\"account\":\"\"}}" })
+    }
+}
+
+test "preemptible folder pull steps one RTT newest-first, flushes every chunk, and finishes (#165)" {
+    provide { std.sys.Host, sqlite.SqliteSys, FolderWireScripted, FolderImapWire } {
+        FolderWireScript.reset(50, 0, 0, false)
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login = fw_seed_account(mut db, "a", "imap-a.example.invalid")?
+        // Seed an existing inbox trouble and distinct transfer_options + pace to prove isolation.
+        post.record_sync_outcome(mut db, "a", .Trouble { kind: .ServerRefusing, reason: .ServerRefused }, 500)?
+        post.transfer_options(mut db, "a", false, false)?
+        login.write = true
+        login.send = true
+        let sched = AutoSync { enabled: false, interval_ms: AUTOSYNC_INTERVAL_MS }
+        let pi = pace_index(mut sched, "a")
+        sched.paces[pi].failures = 2
+        sched.paces[pi].last_sync_ms = 1234
+        sched.paces[pi].next_sync_ms = 999_999
+
+        let active = ActivePull.None
+        defer active_pull_close(move active)
+        let rx = std.sync.Channel.new<Work>(4)
+        defer { rx.close(); let _ = std.sync.Channel.into_vec(move rx) }
+
+        match open_folder_read(mut db, [login], "a", "Archive", "") {
+            .Started { pull } => active_pull_replace(mut active, move pull)
+            .Done { answer } => { assert answer == "expected Started"; return }
+        }
+        assert active_pull_is_folder(active)
+        // Opening stops right after connect: no AUTHENTICATE, no LIST, no UID listing, zero bodies.
+        assert active is .Imap { phase: .Authenticating { .. }, .. }
+        assert FolderWireScript.auth_cmds_a() == 0
+        assert FolderWireScript.list_cmds_a() == 0
+        assert FolderWireScript.archive_lists() == 0
+        assert FolderWireScript.archive_fetches().len() == 0
+
+        // Each step executes at most 1 body-fetch RTT (after draining up to 32 pure-metadata
+        // `.Flags` items per step). Step until the first body fetch and verify it is UID 50.
+        let commits: u64 = 0
+        let end_state = FolderEnd.None
+        let steps: u64 = 0
+        let prev_fetches: u64 = 0
+        while !(active is .None) && steps < 120 {
+            let st = active_pull_step(mut db, mut active, mut sched, 2000 + steps, rx, false)?
+            let cur_fetches = FolderWireScript.archive_fetches().len()
+            assert cur_fetches <= prev_fetches + 1
+            if prev_fetches == 0 && cur_fetches == 1 {
+                assert !st.done && !st.committed && st.folder_end == .None
+                assert FolderWireScript.archive_fetches()[0] == 50
+            }
+            prev_fetches = cur_fetches
+            if st.committed { commits += 1 }
+            if st.done { end_state = st.folder_end }
+            steps += 1
+        }
+        assert active is .None
+        assert end_state == .Done
+        assert commits == 4
+        // Reused the single listing across the 32-item turn boundary (even with sched.enabled == false).
+        assert FolderWireScript.archive_lists() == 1
+        let all = FolderWireScript.archive_fetches()
+        assert all.len() == 50
+        for i in 0..50u64 {
+            assert all[i] == (50 - i).to_u32()
+        }
+
+        // Inbox trouble, transfer_options, and AutoSync pacing are completely untouched.
+        let .Some(tr) = post.account_trouble(mut db, "a")? else { assert false; return }
+        assert tr.kind == .ServerRefusing && tr.reason == .ServerRefused
+        let rights = post.transfer_rights(mut db, "a")?
+        assert !rights.queue && !rights.write
+        assert sched.paces[pi].failures == 2
+        assert sched.paces[pi].last_sync_ms == 1234
+        assert sched.paces[pi].next_sync_ms == 999_999
+    }
+}
+
+test "folder pull error flushes partial chunk and never mutates inbox_trouble or pacing (#165)" {
+    provide { std.sys.Host, sqlite.SqliteSys, FolderWireScripted, FolderImapWire } {
+        // Fail on UID 48 (the 3rd newest-first fetch: 50 and 49 succeed, 48 drops).
+        FolderWireScript.reset(50, 0, 48, false)
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login = fw_seed_account(mut db, "a", "imap-a.example.invalid")?
+        let sched = AutoSync { enabled: true, interval_ms: AUTOSYNC_INTERVAL_MS }
+        let pi = pace_index(mut sched, "a")
+        sched.paces[pi].failures = 0
+        sched.paces[pi].next_sync_ms = 555_000
+
+        let active = ActivePull.None
+        defer active_pull_close(move active)
+        let rx = std.sync.Channel.new<Work>(4)
+        defer { rx.close(); let _ = std.sync.Channel.into_vec(move rx) }
+
+        match open_folder_read(mut db, [login], "a", "Archive", "arch") {
+            .Started { pull } => active_pull_replace(mut active, move pull)
+            .Done { .. } => { assert false; return }
+        }
+        let last = PullStep {}
+        let steps: u64 = 0
+        while !(active is .None) && steps < 20 {
+            last = active_pull_step(mut db, mut active, mut sched, 1000 + steps, rx, false)?
+            steps += 1
+        }
+        assert last.done && last.committed
+        assert last.folder_end == .Failed { err: .Offline }
+        assert FolderWireScript.archive_fetches().len() == 3
+        assert active is .None
+
+        // No inbox_trouble recorded and no AutoSync backoff applied.
+        assert post.account_trouble(mut db, "a")? is .None
+        assert sched.paces[pi].failures == 0
+        assert sched.paces[pi].next_sync_ms == 555_000
+    }
+}
+
+test "active_pull_unpark_scope preserves unrelated parked pulls and inbox resume ignores parked folder (#165)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, FolderWireScripted, FolderImapWire } {
+        FolderWireScript.reset(50, 5, 0, false)
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login_a = fw_seed_account(mut db, "a", "imap-a.example.invalid")?
+        let login_b = fw_seed_account(mut db, "b", "imap-b.example.invalid")?
+        let logins_b: Vec<SignIn> = [login_b]
+        let sched = AutoSync { enabled: true, interval_ms: AUTOSYNC_INTERVAL_MS }
+        let active = ActivePull.None
+        defer active_pull_close(move active)
+        let parked = ParkedPulls.none()
+        defer parked_pulls_close(move parked)
+        let rx = std.sync.Channel.new<Work>(4)
+        defer { rx.close(); let _ = std.sync.Channel.into_vec(move rx) }
+
+        // Park account b's inbox pull.
+        let now = wall_ms()
+        let pb = active_pull_begin(mut db, mut logins_b, mut sched, "", now, mut active, mut parked, rx)?
+        assert pb.attempted && !(active is .None)
+        assert active_pull_park(mut active, mut parked) is .None
+        assert active is .None && !parked.empty()
+
+        // Park account a's Archive folder pull alongside it.
+        match open_folder_read(mut db, [login_a], "a", "Archive", "") {
+            .Started { pull } => active_pull_replace(mut active, move pull)
+            .Done { .. } => { assert false; return }
+        }
+        assert active_pull_park(mut active, mut parked) is .None
+        assert parked_has_folder(parked)
+
+        // Inbox resume for account a must NOT grab account a's parked folder pull.
+        assert !active_pull_resume(mut active, mut parked, "a", false, now)
+        assert active is .None && parked_has_folder(parked)
+
+        // Scoping conflict to account a drops only a's parked folder pull, keeping b's connection open.
+        let scope_a = pull_work_conflict(.FolderRead { account: "a", folder: "Archive" })
+        assert scope_a == .Account("a")
+        active_pull_unpark_scope(mut parked, scope_a)
+        assert !parked_has_folder(parked)
+        assert !parked.empty()
+        let closed = FolderWireScript.closed_hosts()
+        assert closed.contains("imap-a.example.invalid")
+        assert !closed.contains("imap-b.example.invalid")
+
+        // Account b's parked inbox pull can still resume cleanly.
+        assert active_pull_resume(mut active, mut parked, "b", false, now)
+        assert active_pull_account(active) == "b"
+    }
+}
+
+test "local_loop answers queued Directory and CheckIncoming before finishing 50-message FolderRead (#165)" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, sqlite.SqliteSys, NativeKeychain, provider.NativeMail, MailWake, FolderWireScripted, FolderImapWire } {
+        FolderWireScript.reset(50, 2, 0, false)
+        let dir = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+        let (pid, seed) = std.sys.Fs.temp_seed("crypt-fr-test")
+        let db_path = "${std.os.temp_name(dir, "crypt-fr-test", pid, seed)}.sqlite3"
+        defer {
+            let _ = try std.sys.Fs.remove(db_path)
+            let _ = try std.sys.Fs.remove("${db_path}-wal")
+            let _ = try std.sys.Fs.remove("${db_path}-shm")
+        }
+        let (login_a, login_b) = {
+            let setup_db = sqlite.Db.open(db_path, .ReadWrite { create: true })?
+            defer { sqlite.Db.close(move setup_db) ?? () }
+            post.init(mut setup_db)?
+            let la = fw_seed_account(mut setup_db, "a", "imap-a.example.invalid")?
+            let lb = fw_seed_account(mut setup_db, "b", "imap-b.example.invalid")?
+            (la, lb)
+        }
+
+        let work_ch = std.sync.Channel.new<Work>(16)
+        let mail_ch = std.sync.Channel.new<MailEvent>(64)
+        let idle_ctl_ch = std.sync.Channel.new<IdleCtl>(8)
+        let idle_ev_ch = std.sync.Channel.new<IdleEvent>(8)
+        let svc_ch = std.sync.Channel.new<depot.Reply>(4)
+        let work_tx = work_ch.sink()
+        let mail_tx = mail_ch.sink()
+        let idle_ctl_tx = idle_ctl_ch.sink()
+        let idle_ev_tx = idle_ev_ch.sink()
+        let svc_tx = svc_ch.sink()
+        defer {
+            work_tx.release()
+            mail_tx.release()
+            idle_ctl_tx.release()
+            idle_ev_tx.release()
+            svc_tx.release()
+            work_ch.close(); mail_ch.close(); idle_ctl_ch.close(); idle_ev_ch.close(); svc_ch.close()
+            let _ = std.sync.Channel.into_vec(move work_ch)
+            let _ = std.sync.Channel.into_vec(move mail_ch)
+            let _ = std.sync.Channel.into_vec(move idle_ctl_ch)
+            let _ = std.sync.Channel.into_vec(move idle_ev_ch)
+            let _ = std.sync.Channel.into_vec(move svc_ch)
+        }
+
+        // Pre-queue FolderRead(a), Directory, CheckNow(b), and CheckIncoming so they are all waiting on rx.
+        // Nudge account b via IdleEvent.Changed past the startup delay; CheckNow(b) also verifies
+        // an unrelated-account CheckNow does not drop account a's open folder read.
+        assert idle_ev_tx.try_send(.Changed { account: "b" }) is .Ok(_)
+        assert work_tx.try_send(.SetAutoSync { on: true }) is .Ok(_)
+        assert work_tx.try_send(.FolderRead { account: "a", folder: "Archive", scope: "" }) is .Ok(_)
+        assert work_tx.try_send(.Command { json: "\"Directory\"" }) is .Ok(_)
+        assert work_tx.try_send(.Command { json: "{\"CheckNow\":{\"account\":\"b\",\"report_queued\":true}}" }) is .Ok(_)
+        assert work_tx.try_send(.CheckIncoming) is .Ok(_)
+
+        let initial: Vec<SignIn> = [login_b, login_a]
+        let opens_at_dir: u64 = 999
+        let lists_at_dir: u64 = 999
+        let fetched_at_dir: u64 = 999
+        let fetched_at_checked: u64 = 999
+        let got_queued = false
+        let got_dir = false
+        let got_check_b = false
+        let got_checked = false
+        let got_folder_done = false
+        let folder_err = "unset"
+
+        scope {
+            let worker = fork {
+                let _ = try local_loop(db_path, false, false, false, initial, work_ch, mail_tx, 0, idle_ctl_tx, idle_ev_ch, false, svc_tx)
+            }
+            loop {
+                let ev = try { mail_ch.recv()? } catch { std.sync.ChannelClosed {} => break }
+                match ev {
+                    .Answer { result } => {
+                        if !got_queued {
+                            got_queued = result == "{\"ok\":\"Queued\"}"
+                        } else if !got_dir {
+                            got_dir = result.starts_with("{\"ok\":{\"Directory\":")
+                            let ops = FolderWireScript.opens()
+                            opens_at_dir = if ops.contains("imap-a.example.invalid") { 1 } else { 0 }
+                            lists_at_dir = FolderWireScript.list_cmds_a()
+                            fetched_at_dir = FolderWireScript.archive_fetches().len()
+                        } else if !got_check_b {
+                            got_check_b = result == "{\"ok\":\"Queued\"}"
+                        }
+                    }
+                    .Checked { .. } => {
+                        got_checked = true
+                        fetched_at_checked = FolderWireScript.archive_fetches().len()
+                    }
+                    .FolderDone { account, folder, scope: sc, err } => {
+                        if account == "a" && folder == "Archive" && sc == "" {
+                            got_folder_done = true
+                            folder_err = err.clone()
+                            break
+                        }
+                    }
+                    .Stopped { .. } => break
+                    _ => ()
+                }
+            }
+            work_ch.close()
+            let _ = worker.join()
+        }
+
+        assert got_queued
+        assert got_dir
+        assert got_check_b
+        assert got_checked
+        // FolderRead answered Queued and Directory ran before imap-a was even opened or listed.
+        assert opens_at_dir == 0
+        assert lists_at_dir == 0
+        assert fetched_at_dir == 0
+        assert fetched_at_checked < 50
+        assert got_folder_done && folder_err == ""
+        // Account b's inbox ran and account a's Archive finished newest-first on a single listing.
+        assert FolderWireScript.inbox_b_fetches().len() == 2
+        let arch = FolderWireScript.archive_fetches()
+        assert arch.len() == 50 && arch[0] == 50 && arch[49] == 1
+        assert FolderWireScript.archive_lists() == 1
+    }
+}
+
+test "folder listing advances one UID FETCH window per active_pull_step (#165)" {
+    provide { std.sys.Host, sqlite.SqliteSys, FolderWireScripted, FolderImapWire } {
+        FolderWireScript.reset(50, 0, 0, false)
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login = fw_seed_account(mut db, "a", "imap-a.example.invalid")?
+        let sched = AutoSync { enabled: false, interval_ms: AUTOSYNC_INTERVAL_MS }
+        let active = ActivePull.None
+        defer active_pull_close(move active)
+        let rx = std.sync.Channel.new<Work>(4)
+        defer { rx.close(); let _ = std.sync.Channel.into_vec(move rx) }
+
+        match open_folder_read(mut db, [login], "a", "Archive", "") {
+            .Started { pull } => active_pull_replace(mut active, move pull)
+            .Done { .. } => { assert false; return }
+        }
+        // Step through Authenticating (greeting, AUTHENTICATE, continuation) -> Preparing -> Listing.
+        let auth_steps: u64 = 0
+        while active is .Imap { phase: .Authenticating { .. }, .. } && auth_steps < 10 {
+            let _ = active_pull_step(mut db, mut active, mut sched, 900 + auth_steps, rx, false)?
+            auth_steps += 1
+        }
+        assert auth_steps >= 2
+        assert active is .Imap { phase: .Preparing { .. }, .. }
+        assert FolderWireScript.list_cmds_a() == 0
+
+        let prep_steps: u64 = 0
+        while active is .Imap { phase: .Preparing { .. }, .. } && prep_steps < 10 {
+            let _ = active_pull_step(mut db, mut active, mut sched, 1000 + prep_steps, rx, false)?
+            prep_steps += 1
+        }
+        assert active is .Imap { phase: .Listing { .. }, .. }
+        assert prep_steps >= 1
+        assert FolderWireScript.list_cmds_a() == 1
+        assert FolderWireScript.archive_lists() == 0
+
+        // Pin listing window to 10 UIDs (50 UIDs => 5 separate UID FETCH windows).
+        let cur = ActivePull.None
+        std.mem.swap(mut cur, mut active)
+        match move cur {
+            .Imap { account, target, login: lg, link, phase, stale } => {
+                let next_phase = match move phase {
+                    .Listing { flow, selected, name, stamp, deadline_ns, result, turns, resumed } => {
+                        flow.set_window(10)
+                        ImapPhase.Listing { flow, selected, name, stamp, deadline_ns, result, turns, resumed }
+                    }
+                    other => other
+                }
+                active_pull_replace(mut active, .Imap { account, target, login: lg, link, phase: move next_phase, stale })
+            }
+            other => active_pull_replace(mut active, move other)
+        }
+
+        let prev_lists: u64 = 0
+        let steps: u64 = 0
+        while active is .Imap { phase: .Listing { .. }, .. } && steps < 20 {
+            let _ = active_pull_step(mut db, mut active, mut sched, 1001 + steps, rx, false)?
+            let now_lists = FolderWireScript.archive_lists()
+            assert now_lists <= prev_lists + 1
+            prev_lists = now_lists
+            steps += 1
+        }
+        assert active is .Imap { phase: .Fetching { .. }, .. }
+        assert FolderWireScript.archive_lists() == 5
+        assert FolderWireScript.archive_fetches().len() == 0
+    }
+}
+
+test "large IMAP inbox yields after 32 items to a waiting folder read (#165)" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, sqlite.SqliteSys, NativeKeychain, provider.NativeMail, MailWake, FolderWireScripted, FolderImapWire } {
+        FolderWireScript.reset(5, 45, 0, false)
+        let dir = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+        let (pid, seed) = std.sys.Fs.temp_seed("crypt-fr-yield")
+        let db_path = "${std.os.temp_name(dir, "crypt-fr-yield", pid, seed)}.sqlite3"
+        defer {
+            let _ = try std.sys.Fs.remove(db_path)
+            let _ = try std.sys.Fs.remove("${db_path}-wal")
+            let _ = try std.sys.Fs.remove("${db_path}-shm")
+        }
+        let (login_a, login_b) = {
+            let setup_db = sqlite.Db.open(db_path, .ReadWrite { create: true })?
+            defer { sqlite.Db.close(move setup_db) ?? () }
+            post.init(mut setup_db)?
+            let la = fw_seed_account(mut setup_db, "a", "imap-a.example.invalid")?
+            let lb = fw_seed_account(mut setup_db, "b", "imap-b.example.invalid")?
+            (la, lb)
+        }
+        let work_ch = std.sync.Channel.new<Work>(16)
+        let mail_ch = std.sync.Channel.new<MailEvent>(64)
+        let idle_ctl_ch = std.sync.Channel.new<IdleCtl>(8)
+        let idle_ev_ch = std.sync.Channel.new<IdleEvent>(8)
+        let svc_ch = std.sync.Channel.new<depot.Reply>(4)
+        let work_tx = work_ch.sink()
+        let mail_tx = mail_ch.sink()
+        let idle_ctl_tx = idle_ctl_ch.sink()
+        let idle_ev_tx = idle_ev_ch.sink()
+        let svc_tx = svc_ch.sink()
+        defer {
+            work_tx.release(); mail_tx.release(); idle_ctl_tx.release(); idle_ev_tx.release(); svc_tx.release()
+            work_ch.close(); mail_ch.close(); idle_ctl_ch.close(); idle_ev_ch.close(); svc_ch.close()
+            let _ = std.sync.Channel.into_vec(move work_ch)
+            let _ = std.sync.Channel.into_vec(move mail_ch)
+            let _ = std.sync.Channel.into_vec(move idle_ctl_ch)
+            let _ = std.sync.Channel.into_vec(move idle_ev_ch)
+            let _ = std.sync.Channel.into_vec(move svc_ch)
+        }
+
+        // Start account b's 45-message inbox first, then queue account a's 5-message folder behind it.
+        assert idle_ev_tx.try_send(.Changed { account: "b" }) is .Ok(_)
+        assert work_tx.try_send(.SetAutoSync { on: true }) is .Ok(_)
+        assert work_tx.try_send(.CheckIncoming) is .Ok(_)
+        assert work_tx.try_send(.FolderRead { account: "a", folder: "Archive", scope: "" }) is .Ok(_)
+
+        let initial: Vec<SignIn> = [login_b, login_a]
+        let inbox_b_at_folder_done: u64 = 999
+        let got_done = false
+        scope {
+            let worker = fork {
+                let _ = try local_loop(db_path, false, false, false, initial, work_ch, mail_tx, 0, idle_ctl_tx, idle_ev_ch, false, svc_tx)
+            }
+            loop {
+                let ev = try { mail_ch.recv()? } catch { std.sync.ChannelClosed {} => break }
+                match ev {
+                    .FolderDone { account, err, .. } => {
+                        if account == "a" && err == "" {
+                            got_done = true
+                            inbox_b_at_folder_done = FolderWireScript.inbox_b_fetches().len()
+                            break
+                        }
+                    }
+                    .Stopped { .. } => break
+                    _ => ()
+                }
+            }
+            work_ch.close()
+            let _ = worker.join()
+        }
+        assert got_done
+        // Account b yielded at AUTOSYNC_PULL_ITEMS (32) instead of running all 45 before a's folder.
+        assert inbox_b_at_folder_done == AUTOSYNC_PULL_ITEMS
+        assert FolderWireScript.archive_fetches().len() == 5
+    }
+}
+
+test "blocked or disabled inbox does not count as eligible due or stall a 50-message folder read (#165)" {
+    provide { std.sys.Host, sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login_b = fw_seed_account(mut db, "b", "imap-b.example.invalid")?
+        let logins: Vec<SignIn> = [login_b]
+        let sched = AutoSync { enabled: true, interval_ms: AUTOSYNC_INTERVAL_MS }
+        autosync_nudge(mut sched, "b")
+        assert bridge_inbox_eligible_due(mut db, logins, sched, "", 10_000)?
+
+        // Blocking trouble (SignIn) makes b ineligible even while nudged/overdue.
+        post.record_sync_outcome(mut db, "b", .Trouble { kind: .SignIn, reason: .AuthRefused }, 1_000)?
+        assert !bridge_inbox_eligible_due(mut db, logins, sched, "", 10_000)?
+
+        // Clear trouble, disable remote -> still ineligible.
+        post.record_sync_outcome(mut db, "b", .Ok, 2_000)?
+        post.exec(mut db, "UPDATE remotes SET enabled=0 WHERE account='b'", [])?
+        assert !bridge_inbox_eligible_due(mut db, logins, sched, "", 10_000)?
+    }
+}
+
+test "active_pull_step performs at most one fetch per step and charges non-Mail revisit reads (#165)" {
+    provide { std.sys.Host, sqlite.SqliteSys, FolderWireScripted, FolderImapWire } {
+        FolderWireScript.reset(50, 0, 0, false)
+        FolderWireScript.set_gone_from(100)
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login = fw_seed_account(mut db, "a", "imap-a.example.invalid")?
+        let arch_key = post.sha256_hex("Archive")
+        let link = provider.imap_open(login_server(login), login_auth(login.username, login.secret, false), autosync_wire_limits(), provider.ImapLimits {})?
+        let place = provider.ImapPlace { key: arch_key.clone(), mailbox: "Archive", validity: 11 }
+        let batch = post.SyncBatch { account: "a", place: arch_key.clone(), validity: 11, reset: false }
+        let changes: Vec<provider.Change> = [.Present { key: provider.imap_key(arch_key, 11, 1), thread: "" }]
+        let revisit: Vec<str> = []
+        for i in 0..AUTOSYNC_PULL_ITEMS + 2 {
+            revisit.push(provider.imap_key(arch_key, 11, (100 + i).to_u32()))
+        }
+        let active = ActivePull.Imap {
+            account: "a",
+            target: .Folder { name: "Archive", key: arch_key, scope: "" },
+            login,
+            link,
+            phase: .Fetching {
+                place, stamp: StreamStamp {}, reset: false, batch, size: 0, changes, idx: 0, revisit, ridx: 0,
+                end: .Complete("11:1:0"), result: Transfer {}, fetched: 0, listed_ms: wall_ms(), relist: false,
+            },
+        }
+        defer active_pull_close(move active)
+        let sched = AutoSync { enabled: true, interval_ms: AUTOSYNC_INTERVAL_MS }
+        let rx = std.sync.Channel.new<Work>(4)
+        defer { rx.close(); let _ = std.sync.Channel.into_vec(move rx) }
+
+        // First turn selects Archive (EXAMINE) via ImapRead; the next turn must fetch ONLY the
+        // last Present (UID 1) and NOT fall through into revisit[0] (UID 100).
+        let init_steps: u64 = 0
+        while FolderWireScript.archive_fetches().len() == 0 && init_steps < 5 {
+            let s1 = active_pull_step(mut db, mut active, mut sched, wall_ms(), rx, true)?
+            assert !s1.done && !s1.parked
+            init_steps += 1
+        }
+        assert FolderWireScript.archive_fetches().len() == 1
+        assert FolderWireScript.archive_fetches()[0] == 1
+
+        // Subsequent steps fetch Gone (non-Mail) revisit items; each must count toward AUTOSYNC_PULL_ITEMS
+        // so the pull yields/parks at exactly AUTOSYNC_PULL_ITEMS total body reads.
+        let parked_now = false
+        let steps: u64 = 0
+        while !parked_now && !(active is .None) && steps < AUTOSYNC_PULL_ITEMS + 5 {
+            let st = active_pull_step(mut db, mut active, mut sched, wall_ms(), rx, true)?
+            if st.parked { parked_now = true }
+            steps += 1
+        }
+        assert parked_now
+        assert FolderWireScript.archive_fetches().len() == AUTOSYNC_PULL_ITEMS
+    }
+}
+
+test "bridge_lost_logins scopes expiry cleanup and folder_finished retires stale scopes (#165)" {
+    let a = SignIn {
+        kind: "imap", account: "a", address: "a@example.invalid", username: "a@example.invalid",
+        secret: "pw-a", smtp_oauth: false, smtp_secret: "", smtp_username: "", oauth: false,
+        host: "imap-a.example.invalid", port: 993, smtp_host: "", smtp_port: 0, send: false, write: true, folder: "INBOX",
+    }
+    let b_retired = SignIn {
+        kind: "imap", account: "b", address: "b@example.invalid", username: "b@example.invalid",
+        secret: "", smtp_oauth: false, smtp_secret: "", smtp_username: "", oauth: true,
+        host: "imap-b.example.invalid", port: 993, smtp_host: "", smtp_port: 0, send: false, write: true, folder: "INBOX",
+    }
+    let before: Vec<(str, bool)> = [("a", true), ("b", true), ("c", true)]
+    let lost = bridge_lost_logins(before, [a, b_retired])
+    assert lost.len() == 2 && lost.contains("b") && lost.contains("c") && !lost.contains("a")
+
+    let pending: Vec<FolderJob> = [
+        FolderJob { account: "a", folder: "Archive", scope: "a:arch" },
+        FolderJob { account: "b", folder: "Archive", scope: "b:arch" },
+    ]
+    let taken = pending_folders_take_scope(mut pending, .Account("b"))
+    assert taken.len() == 1 && taken[0].account == "b"
+    assert pending.len() == 1 && pending[0].account == "a"
+
+    // Stale scoped FolderDone is ignored after switching to Inbox; manual (empty-scope) is retained.
+    let s = Shell {}
+    s.list.scope = "a:inbox"
+    folder_finished(mut s, "a", "Archive", "a:archive", "Offline", "fallback")
+    assert !s.notice.on
+    assert s.net.queue.len() == 0
+
+    folder_finished(mut s, "a", "Archive", "", "Offline", "fallback")
+    assert s.notice.on
+    assert s.notice.text == "Couldn’t check this folder. Showing downloaded mail."
+}
+
+test "two folder reads rotate fairly with autosync off and InitialPull counts in eligibility (#165)" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, sqlite.SqliteSys, NativeKeychain, provider.NativeMail, MailWake, FolderWireScripted, FolderImapWire } {
+        FolderWireScript.reset(50, 0, 0, false)
+        let dir = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+        let (pid, seed) = std.sys.Fs.temp_seed("crypt-fr-fair")
+        let db_path = "${std.os.temp_name(dir, "crypt-fr-fair", pid, seed)}.sqlite3"
+        defer {
+            let _ = try std.sys.Fs.remove(db_path)
+            let _ = try std.sys.Fs.remove("${db_path}-wal")
+            let _ = try std.sys.Fs.remove("${db_path}-shm")
+        }
+        let (login_a, login_b) = {
+            let setup_db = sqlite.Db.open(db_path, .ReadWrite { create: true })?
+            defer { sqlite.Db.close(move setup_db) ?? () }
+            post.init(mut setup_db)?
+            let la = fw_seed_account(mut setup_db, "a", "imap-a.example.invalid")?
+            let lb = fw_seed_account(mut setup_db, "b", "imap-b.example.invalid")?
+            // Also verify bridge_initial_eligible_due.
+            let off_sched = AutoSync { enabled: false, interval_ms: AUTOSYNC_INTERVAL_MS }
+            let on_sched = AutoSync { enabled: true, interval_ms: AUTOSYNC_INTERVAL_MS }
+            let lgs: Vec<SignIn> = [la.clone(), lb.clone()]
+            let pend: Vec<str> = ["b"]
+            assert bridge_initial_eligible_due(mut setup_db, lgs, pend, off_sched, false, false, 1, 0, 1000)?
+            assert !bridge_initial_eligible_due(mut setup_db, lgs, pend, off_sched, false, false, 1, 5000, 1000)?
+            assert !bridge_initial_eligible_due(mut setup_db, lgs, pend, on_sched, false, false, 1, 0, 1000)?
+            (la, lb)
+        }
+        let work_ch = std.sync.Channel.new<Work>(16)
+        let mail_ch = std.sync.Channel.new<MailEvent>(64)
+        let idle_ctl_ch = std.sync.Channel.new<IdleCtl>(8)
+        let idle_ev_ch = std.sync.Channel.new<IdleEvent>(8)
+        let svc_ch = std.sync.Channel.new<depot.Reply>(4)
+        let work_tx = work_ch.sink()
+        let mail_tx = mail_ch.sink()
+        let idle_ctl_tx = idle_ctl_ch.sink()
+        let svc_tx = svc_ch.sink()
+        defer {
+            work_tx.release(); mail_tx.release(); idle_ctl_tx.release(); svc_tx.release()
+            work_ch.close(); mail_ch.close(); idle_ctl_ch.close(); idle_ev_ch.close(); svc_ch.close()
+            let _ = std.sync.Channel.into_vec(move work_ch)
+            let _ = std.sync.Channel.into_vec(move mail_ch)
+            let _ = std.sync.Channel.into_vec(move idle_ctl_ch)
+            let _ = std.sync.Channel.into_vec(move idle_ev_ch)
+            let _ = std.sync.Channel.into_vec(move svc_ch)
+        }
+
+        // Autosync off: queue a (50 msgs) then b (5 msgs).
+        assert work_tx.try_send(.SetAutoSync { on: false }) is .Ok(_)
+        assert work_tx.try_send(.FolderRead { account: "a", folder: "Archive", scope: "" }) is .Ok(_)
+        assert work_tx.try_send(.FolderRead { account: "b", folder: "Archive", scope: "" }) is .Ok(_)
+
+        let initial: Vec<SignIn> = [login_a, login_b]
+        let a_at_b_done: u64 = 999
+        let a_done = false
+        let b_done = false
+        scope {
+            let worker = fork {
+                let _ = try local_loop(db_path, false, false, false, initial, work_ch, mail_tx, 0, idle_ctl_tx, idle_ev_ch, false, svc_tx)
+            }
+            loop {
+                let ev = try { mail_ch.recv()? } catch { std.sync.ChannelClosed {} => break }
+                match ev {
+                    .FolderDone { account, err, .. } => {
+                        assert err == ""
+                        if account == "b" {
+                            b_done = true
+                            a_at_b_done = FolderWireScript.archive_fetches().len()
+                        } else if account == "a" {
+                            a_done = true
+                        }
+                        if a_done && b_done { break }
+                    }
+                    .Stopped { .. } => break
+                    _ => ()
+                }
+            }
+            work_ch.close()
+            let _ = worker.join()
+        }
+        assert b_done && a_done
+        // Folder a yielded after 32 items so pending folder b finished before a resumed!
+        assert a_at_b_done == AUTOSYNC_PULL_ITEMS
+        assert FolderWireScript.archive_b_fetches().len() == 5
+        assert FolderWireScript.archive_fetches().len() == 50
+    }
+}
+
+test "multi-chunk ImapRead yields between every chunk in active_pull_step (#165)" {
+    provide { std.sys.Host, sqlite.SqliteSys, FolderWireScripted, FolderImapWire } {
+        FolderWireScript.reset(1, 0, 0, false)
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login = fw_seed_account(mut db, "a", "imap-a.example.invalid")?
+        let arch_key = post.sha256_hex("Archive")
+        let link = provider.imap_open(login_server(login), login_auth(login.username, login.secret, false), autosync_wire_limits(), provider.ImapLimits {})?
+        let place = provider.ImapPlace { key: arch_key.clone(), mailbox: "Archive", validity: 11 }
+        let flow = provider.ImapRead.new(place, 1, RAW_LIMIT)
+        flow.set_chunk(64)
+        let rd = InFlightRead {
+            key: provider.imap_key(arch_key, 11, 1),
+            uid: 1,
+            flow,
+            deadline_ns: link.op_deadline_ns(),
+            from_revisit: false,
+        }
+        let batch = post.SyncBatch { account: "a", place: arch_key.clone(), validity: 11, reset: true }
+        let active = ActivePull.Imap {
+            account: "a",
+            target: .Folder { name: "Archive", key: arch_key, scope: "" },
+            login,
+            link,
+            phase: .Fetching {
+                place, stamp: StreamStamp {}, reset: true, batch, size: 0,
+                changes: [], idx: 0, revisit: [], ridx: 0, reading: .Some(move rd),
+                end: .Complete("11:1:0"), result: Transfer {}, fetched: 0, listed_ms: wall_ms(), relist: false,
+            },
+        }
+        defer active_pull_close(move active)
+        let sched = AutoSync { enabled: false, interval_ms: AUTOSYNC_INTERVAL_MS }
+        let rx = std.sync.Channel.new<Work>(4)
+        defer { rx.close(); let _ = std.sync.Channel.into_vec(move rx) }
+
+        let prev_chunks: u64 = 0
+        let steps: u64 = 0
+        let last = PullStep {}
+        while !(active is .None) && steps < 20 {
+            last = active_pull_step(mut db, mut active, mut sched, wall_ms(), rx, false)?
+            let cur_chunks = FolderWireScript.archive_fetches().len()
+            assert cur_chunks <= prev_chunks + 1
+            prev_chunks = cur_chunks
+            steps += 1
+        }
+        assert last.done && last.committed && last.folder_end == .Done
+        // Message is ~170 bytes with 64-byte chunks => at least 3 separate chunk RTTs.
+        assert prev_chunks >= 3
+        assert steps >= 3
+    }
+}
+
+test "same-stream inbox pull invalidates parked folder pull and prevents concurrent writers (#165)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, FolderWireScripted, FolderImapWire } {
+        FolderWireScript.reset(5, 0, 0, false)
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login = fw_seed_account(mut db, "a", "imap-a.example.invalid")?
+        // Simulate --online login configured with mailbox=Archive.
+        login.folder = "Archive"
+        let arch_key = post.sha256_hex("Archive")
+        let sched = AutoSync { enabled: true, interval_ms: AUTOSYNC_INTERVAL_MS }
+        let active = ActivePull.None
+        defer active_pull_close(move active)
+        let parked = ParkedPulls.none()
+        defer parked_pulls_close(move parked)
+        let rx = std.sync.Channel.new<Work>(4)
+        defer { rx.close(); let _ = std.sync.Channel.into_vec(move rx) }
+
+        // Open and step folder pull into Fetching, then park it.
+        match open_folder_read(mut db, [login.clone()], "a", "Archive", "") {
+            .Started { pull } => active_pull_replace(mut active, move pull)
+            .Done { .. } => { assert false; return }
+        }
+        let guard: u64 = 0
+        while !(active is .Imap { phase: .Fetching { .. }, .. }) && guard < 20 {
+            let _ = active_pull_step(mut db, mut active, mut sched, wall_ms(), rx, false)?
+            guard += 1
+        }
+        assert active is .Imap { phase: .Fetching { .. }, .. }
+        assert active_pull_park(mut active, mut parked) is .None
+
+        // Starting an inbox pull for the same (a, Archive) stream invalidates the parked folder pull.
+        let logins: Vec<SignIn> = [login]
+        let pb = active_pull_begin(mut db, mut logins, mut sched, "", wall_ms(), mut active, mut parked, rx)?
+        assert pb.attempted && !(active is .None)
+        assert !parked_has_folder_other_stream(parked, "a", arch_key)
+
+        // While the inbox pull is parked on (a, Archive), the folder pull must not resume concurrently.
+        assert active_pull_park(mut active, mut parked) is .None
+        assert parked_has_inbox_stream(parked, "a", arch_key)
+        assert active_pull_resume_folder(mut db, mut active, mut parked, wall_ms()) is .None
+
+        // Once the inbox pull finishes/drops, resuming the folder pull returns .Stale to force re-list.
+        active_pull_unpark_inbox(mut parked)
+        assert active_pull_resume_folder(mut db, mut active, mut parked, wall_ms()) is .Stale { .. }
+
+        // Also verify stream_stamp_fresh detects a checkpoint or UIDVALIDITY change directly.
+        post.exec(mut db, "INSERT INTO streams(account, place, validity, checkpoint, synced_ms) VALUES ('a', ?1, 11, '11:5:0', 900)",
+            [.Text(arch_key.clone())])?
+        assert stream_stamp_fresh(mut db, "a", arch_key, StreamStamp { validity: 11, checkpoint: "11:5:0", synced_ms: 900 }, 11)
+        assert !stream_stamp_fresh(mut db, "a", arch_key, StreamStamp { validity: 11, checkpoint: "11:4:0", synced_ms: 800 }, 11)
+        assert !stream_stamp_fresh(mut db, "a", arch_key, StreamStamp { validity: 10, checkpoint: "11:5:0", synced_ms: 900 }, 10)
+    }
+}
+
+test "ServiceAsk resume scopes QUOTA_TIMER to None, RunSendCheck to Pair, and queue holds LOGIN_LIMIT (#165)" {
+    let quota_run = ServiceCheck { quota: QuotaRun { account: "g" } }
+    let quota_ask = Work.ServiceAsk { ask: depot.Ask { resume: QUOTA_TIMER, command: "" } }
+    assert pull_work_conflict_for(quota_ask, true, quota_run).scope == .None
+    assert pull_work_conflict(quota_ask) == .None
+
+    let send_run = ServiceCheck { pick: post.DeliveryPick { id: 7, account: "a", due_ms: 100 }, peer: "b" }
+    let live_ask = Work.ServiceAsk { ask: depot.Ask { resume: 7, command: "" } }
+    let sc = pull_work_conflict_for(live_ask, true, send_run).scope
+    assert sc.matches("a") && sc.matches("b") && !sc.matches("c")
+    assert pull_work_conflict_for(live_ask, false, send_run).scope == .None
+
+    let stale_ask = Work.ServiceAsk { ask: depot.Ask { resume: 99, command: "" } }
+    assert pull_work_conflict_for(stale_ask, true, send_run).scope == .None
+    let abandon_ask = Work.ServiceAsk { ask: depot.Ask { resume: 7, abandon: true, command: "" } }
+    assert pull_work_conflict_for(abandon_ask, true, send_run).scope == .None
+
+    let cmd_sc = pull_work_conflict(.Command { json: "{\"RunSendCheck\":{\"from\":\"a\",\"to\":\"b\",\"reply\":false}}" })
+    assert cmd_sc.matches("a") && cmd_sc.matches("b") && !cmd_sc.matches("c")
+
+    // Pending folder queue fits all LOGIN_LIMIT (32) accounts and refuses overflow without dropping.
+    assert PENDING_FOLDERS_MAX == LOGIN_LIMIT
+    let pending: Vec<FolderJob> = []
+    for i in 0..LOGIN_LIMIT {
+        assert pending_folders_push(mut pending, FolderJob { account: "acct-${i}", folder: "Archive", scope: "" })
+    }
+    assert pending.len() == LOGIN_LIMIT
+    assert !pending_folders_push(mut pending, FolderJob { account: "acct-overflow", folder: "Archive", scope: "" })
+    assert pending.len() == LOGIN_LIMIT
+    assert pending[0].account == "acct-0"
+    // Duplicate of an existing entry still succeeds.
+    assert pending_folders_push(mut pending, FolderJob { account: "acct-0", folder: "Archive", scope: "" })
+}
+
+test "five queued accounts with >32-turn folder listings all finish with autosync off (#165)" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, sqlite.SqliteSys, NativeKeychain, provider.NativeMail, MailWake, FolderWireScripted, FolderImapWire } {
+        // 40 UIDs dripped one line per read forces each UID FETCH listing past AUTOSYNC_PULL_ITEMS (32) turns.
+        FolderWireScript.reset(40, 0, 0, false)
+        FolderWireScript.set_drip_listing(true)
+        let dir = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+        let (pid, seed) = std.sys.Fs.temp_seed("crypt-fr-five")
+        let db_path = "${std.os.temp_name(dir, "crypt-fr-five", pid, seed)}.sqlite3"
+        defer {
+            let _ = try std.sys.Fs.remove(db_path)
+            let _ = try std.sys.Fs.remove("${db_path}-wal")
+            let _ = try std.sys.Fs.remove("${db_path}-shm")
+        }
+        let initial: Vec<SignIn> = {
+            let setup_db = sqlite.Db.open(db_path, .ReadWrite { create: true })?
+            defer { sqlite.Db.close(move setup_db) ?? () }
+            post.init(mut setup_db)?
+            let out: Vec<SignIn> = []
+            for i in 1..6 {
+                out.push(fw_seed_account(mut setup_db, "a${i}", "imap-${i}.example.invalid")?)
+            }
+            out
+        }
+        let work_ch = std.sync.Channel.new<Work>(16)
+        let mail_ch = std.sync.Channel.new<MailEvent>(64)
+        let idle_ctl_ch = std.sync.Channel.new<IdleCtl>(8)
+        let idle_ev_ch = std.sync.Channel.new<IdleEvent>(8)
+        let svc_ch = std.sync.Channel.new<depot.Reply>(4)
+        let work_tx = work_ch.sink()
+        let mail_tx = mail_ch.sink()
+        let idle_ctl_tx = idle_ctl_ch.sink()
+        let svc_tx = svc_ch.sink()
+        defer {
+            work_tx.release(); mail_tx.release(); idle_ctl_tx.release(); svc_tx.release()
+            work_ch.close(); mail_ch.close(); idle_ctl_ch.close(); idle_ev_ch.close(); svc_ch.close()
+            let _ = std.sync.Channel.into_vec(move work_ch)
+            let _ = std.sync.Channel.into_vec(move mail_ch)
+            let _ = std.sync.Channel.into_vec(move idle_ctl_ch)
+            let _ = std.sync.Channel.into_vec(move idle_ev_ch)
+            let _ = std.sync.Channel.into_vec(move svc_ch)
+        }
+
+        assert work_tx.try_send(.SetAutoSync { on: false }) is .Ok(_)
+        for i in 1..6 {
+            assert work_tx.try_send(.FolderRead { account: "a${i}", folder: "Archive", scope: "" }) is .Ok(_)
+        }
+
+        let done: Vec<str> = []
+        scope {
+            let worker = fork {
+                let _ = try local_loop(db_path, false, false, false, initial, work_ch, mail_tx, 0, idle_ctl_tx, idle_ev_ch, false, svc_tx)
+            }
+            loop {
+                let ev = try { mail_ch.recv()? } catch { std.sync.ChannelClosed {} => break }
+                match ev {
+                    .FolderDone { account, folder, err, .. } => {
+                        assert folder == "Archive"
+                        assert err == ""
+                        if !done.contains(account) { done.push(account) }
+                        if done.len() == 5 { break }
+                    }
+                    .Stopped { .. } => break
+                    _ => ()
+                }
+            }
+            work_ch.close()
+            let _ = worker.join()
+        }
+        assert done.len() == 5
+        // Parked listings were drained before admitting a 4th/5th job, so none were evicted and reopened.
+        assert FolderWireScript.opens().len() == 5
+        assert FolderWireScript.reads() > 5 * 40
+    }
+}
+
+test "unlocking or rejoining account a preserves account b pulls and pending folder job (#165)" {
+    // Valid single-account targets scope strictly to that account.
+    assert pull_work_conflict(.Command { json: "{\"RequestKeychainAccess\":{\"account\":\"a\"}}" }) == .Account("a")
+    assert pull_work_conflict(.Command { json: "{\"AdoptClientNow\":{\"account\":\"a\"}}" }) == .Account("a")
+    assert pull_work_conflict(.SignInImap { entry: SetupEntry { ticket: 1, rejoin: "a" } }) == .Account("a")
+    // Untargeted new-account IMAP sign-in remains global; empty SMTP rejoin is invalid.
+    assert pull_work_conflict(.SignInImap { entry: SetupEntry { ticket: 1 } }) == .Global
+    assert pull_work_conflict(.SignInImap { entry: SetupEntry { ticket: 1, smtp: true } }) == .None
+    // Empty or malformed unlock/adopt targets never drop unrelated accounts' pulls.
+    for bad in [
+        "\"RequestKeychainAccess\"",
+        "{\"RequestKeychainAccess\":{}}",
+        "{\"RequestKeychainAccess\":\"\"}",
+        "{\"RequestKeychainAccess\":{\"account\":\"\"}}",
+        "{\"RequestKeychainAccess\":{\"account\":null}}",
+        "{\"RequestKeychainAccess\":{\"account\":123}}",
+        "{\"RequestKeychainAccess\":{\"account\":\"a\",\"extra\":1}}",
+        "{\"RequestKeychainAccess\":{\"account\":\"a\"},\"extra\":1}",
+        "\"AdoptClientNow\"",
+        "{\"AdoptClientNow\":{}}",
+        "{\"AdoptClientNow\":{\"account\":\"\"}}",
+        "{\"AdoptClientNow\":{\"account\":null}}",
+        "{\"AdoptClientNow\":{\"account\":\"a\",\"extra\":1}}",
+    ] {
+        assert pull_work_conflict(.Command { json: bad.clone() }) == .None
+    }
+
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, sqlite.SqliteSys, NativeKeychain, provider.NativeMail, MailWake, FolderWireScripted, FolderImapWire } {
+        FolderWireScript.reset(5, 2, 0, false)
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login_a = fw_seed_account(mut db, "a", "imap-a.example.invalid")?
+        let login_b = fw_seed_account(mut db, "b", "imap-b.example.invalid")?
+        let active = ActivePull.None
+        defer active_pull_close(move active)
+        let parked = ParkedPulls.none()
+        defer parked_pulls_close(move parked)
+
+        // Park a's and b's folder pulls, and hold a second b pull active (inbox).
+        match open_folder_read(mut db, [login_a.clone()], "a", "Archive", "") {
+            .Started { pull } => active_pull_replace(mut active, move pull)
+            .Done { .. } => { assert false; return }
+        }
+        assert active_pull_park(mut active, mut parked) is .None
+        match open_folder_read(mut db, [login_b.clone()], "b", "Archive", "") {
+            .Started { pull } => active_pull_replace(mut active, move pull)
+            .Done { .. } => { assert false; return }
+        }
+        assert active_pull_park(mut active, mut parked) is .None
+        let logins_b: Vec<SignIn> = [login_b.clone()]
+        let sched = AutoSync { enabled: true, interval_ms: AUTOSYNC_INTERVAL_MS }
+        let rx = std.sync.Channel.new<Work>(4)
+        defer { rx.close(); let _ = std.sync.Channel.into_vec(move rx) }
+        let pb = active_pull_begin(mut db, mut logins_b, mut sched, "", wall_ms(), mut active, mut parked, rx)?
+        assert pb.attempted && active_pull_account(active) == "b"
+
+        let pending: Vec<FolderJob> = []
+        assert pending_folders_push(mut pending, FolderJob { account: "a", folder: "Archive", scope: "" })
+        assert pending_folders_push(mut pending, FolderJob { account: "b", folder: "Archive", scope: "" })
+
+        let items: Vec<Work> = [
+            .Command { json: "{\"RequestKeychainAccess\":{\"account\":\"a\"}}" },
+            .Command { json: "{\"AdoptClientNow\":{\"account\":\"a\"}}" },
+            .SignInImap { entry: SetupEntry { ticket: 1, rejoin: "a" } },
+            .Command { json: "{\"RequestKeychainAccess\":{\"account\":\"\"}}" },
+            .Command { json: "{\"AdoptClientNow\":{}}" },
+        ]
+        for w in items {
+            let sc = pull_work_conflict(w)
+            assert !sc.matches(active_pull_account(active))
+            active_pull_unpark_scope(mut parked, sc)
+            pending_folders_drop_scope(mut pending, sc)
+        }
+        // Account a was dropped; account b's active pull, parked pull, and pending folder job remain.
+        assert active_pull_account(active) == "b"
+        assert parked_has_folder(parked)
+        assert pending.len() == 1 && pending[0].account == "b"
+        let closed = FolderWireScript.closed_hosts()
+        assert closed.contains("imap-a.example.invalid")
+        assert !closed.contains("imap-b.example.invalid")
+        assert !active_pull_conflicts(active, parked, .Command { json: "{\"RequestKeychainAccess\":{\"account\":\"a\"}}" })
+        assert !active_pull_conflicts(active, parked, .SignInImap { entry: SetupEntry { ticket: 2, rejoin: "a" } })
+        assert active_pull_conflicts(active, parked, .Command { json: "{\"RequestKeychainAccess\":{\"account\":\"b\"}}" })
+        assert active_pull_conflicts(active, parked, .SignInImap { entry: SetupEntry { ticket: 3, rejoin: "b" } })
+        assert active_pull_conflicts(active, parked, .SignInImap { entry: SetupEntry { ticket: 4 } })
+
+        // Also confirm local_loop keeps b's queued FolderRead across a's unlock/adopt/rejoin commands.
+        let dir = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+        let (pid, seed) = std.sys.Fs.temp_seed("crypt-fr-scope")
+        let db_path = "${std.os.temp_name(dir, "crypt-fr-scope", pid, seed)}.sqlite3"
+        defer {
+            let _ = try std.sys.Fs.remove(db_path)
+            let _ = try std.sys.Fs.remove("${db_path}-wal")
+            let _ = try std.sys.Fs.remove("${db_path}-shm")
+        }
+        let lb = {
+            let setup_db = sqlite.Db.open(db_path, .ReadWrite { create: true })?
+            defer { sqlite.Db.close(move setup_db) ?? () }
+            post.init(mut setup_db)?
+            fw_seed_account(mut setup_db, "b", "imap-b.example.invalid")?
+        }
+        let work_ch = std.sync.Channel.new<Work>(16)
+        let mail_ch = std.sync.Channel.new<MailEvent>(32)
+        let idle_ctl_ch = std.sync.Channel.new<IdleCtl>(8)
+        let idle_ev_ch = std.sync.Channel.new<IdleEvent>(8)
+        let svc_ch = std.sync.Channel.new<depot.Reply>(4)
+        let work_tx = work_ch.sink()
+        let mail_tx = mail_ch.sink()
+        let idle_ctl_tx = idle_ctl_ch.sink()
+        let svc_tx = svc_ch.sink()
+        defer {
+            work_tx.release(); mail_tx.release(); idle_ctl_tx.release(); svc_tx.release()
+            work_ch.close(); mail_ch.close(); idle_ctl_ch.close(); idle_ev_ch.close(); svc_ch.close()
+            let _ = std.sync.Channel.into_vec(move work_ch)
+            let _ = std.sync.Channel.into_vec(move mail_ch)
+            let _ = std.sync.Channel.into_vec(move idle_ctl_ch)
+            let _ = std.sync.Channel.into_vec(move idle_ev_ch)
+            let _ = std.sync.Channel.into_vec(move svc_ch)
+        }
+        assert work_tx.try_send(.SetAutoSync { on: false }) is .Ok(_)
+        assert work_tx.try_send(.FolderRead { account: "b", folder: "Archive", scope: "" }) is .Ok(_)
+        assert work_tx.try_send(.Command { json: "{\"RequestKeychainAccess\":{\"account\":\"a\"}}" }) is .Ok(_)
+        assert work_tx.try_send(.Command { json: "{\"AdoptClientNow\":{\"account\":\"a\"}}" }) is .Ok(_)
+        assert work_tx.try_send(.SignInImap { entry: SetupEntry { ticket: 1, rejoin: "a" } }) is .Ok(_)
+        assert work_tx.try_send(.Command { json: "{\"RequestKeychainAccess\":{}}" }) is .Ok(_)
+        let b_done = false
+        scope {
+            let worker = fork {
+                let _ = try local_loop(db_path, false, false, false, [lb.clone()], work_ch, mail_tx, 0, idle_ctl_tx, idle_ev_ch, false, svc_tx)
+            }
+            loop {
+                let ev = try { mail_ch.recv()? } catch { std.sync.ChannelClosed {} => break }
+                match ev {
+                    .FolderDone { account, err, .. } => {
+                        if account == "b" {
+                            assert err == ""
+                            b_done = true
+                            break
+                        }
+                    }
+                    .Stopped { .. } => break
+                    _ => ()
+                }
+            }
+            work_ch.close()
+            let _ = worker.join()
+        }
+        assert b_done
+    }
+}
+
+test "final FETCH and empty listing close without waiting on LOGOUT transport turns (#165)" {
+    for count in [0u32, 1u32] {
+        provide { std.sys.Host, sqlite.SqliteSys, FolderWireScripted, FolderImapWire } {
+            FolderWireScript.reset(count, 0, 0, false)
+            FolderWireScript.set_slow_logout(true)
+            let db = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            let login = fw_seed_account(mut db, "a", "imap-a.example.invalid")?
+            let sched = AutoSync { enabled: false, interval_ms: AUTOSYNC_INTERVAL_MS }
+            let active = ActivePull.None
+            defer active_pull_close(move active)
+            let rx = std.sync.Channel.new<Work>(4)
+            defer { rx.close(); let _ = std.sync.Channel.into_vec(move rx) }
+
+            match open_folder_read(mut db, [login], "a", "Archive", "") {
+                .Started { pull } => active_pull_replace(mut active, move pull)
+                .Done { .. } => { assert false; return }
+            }
+            let steps: u64 = 0
+            let finished = false
+            while !(active is .None) && steps < 32 {
+                let r0 = FolderWireScript.reads()
+                let w0 = FolderWireScript.writes()
+                let st = active_pull_step(mut db, mut active, mut sched, 1000 + steps, rx, false)?
+                let r1 = FolderWireScript.reads()
+                let w1 = FolderWireScript.writes()
+                // Every step, including the final empty-listing or final-FETCH teardown, performs
+                // at most one transport turn and never stalls on LOGOUT.
+                assert r1 - r0 <= 1
+                assert w1 - w0 <= 1
+                if st.done {
+                    assert st.folder_end == .Done
+                    finished = true
+                }
+                steps += 1
+            }
+            assert finished && active is .None
+            assert FolderWireScript.archive_fetches().len() == count.to_u64()
+            assert FolderWireScript.logout_cmds() == 0
+            assert FolderWireScript.closed_hosts().contains("imap-a.example.invalid")
+        }
+    }
+}
+
+test "five slow 65-turn folder listings expiring while parked still finish and restarts are bounded (#165)" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, sqlite.SqliteSys, NativeKeychain, provider.NativeMail, MailWake, FolderWireScripted, FolderImapWire } {
+        provide { std.sys.Clock = FolderMockClock } {
+            // 63 UIDs + 1 tagged OK = 64 dripped UID FETCH reads (+ 1 EXAMINE = 65 listing turns).
+            // First 32 turns take 310s, next 32 take 10s, final turn takes 1s (321s < 600s alone),
+            // so parked listings cross the 600s stream deadline while peers run their first slice.
+            FolderWireScript.reset(63, 0, 0, false)
+            FolderWireScript.set_drip_listing(true)
+            FolderWireScript.set_slow_listing_profile(true)
+            let dir = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+            let (pid, seed) = std.sys.Fs.temp_seed("crypt-fr-slow5")
+            let db_path = "${std.os.temp_name(dir, "crypt-fr-slow5", pid, seed)}.sqlite3"
+            defer {
+                let _ = try std.sys.Fs.remove(db_path)
+                let _ = try std.sys.Fs.remove("${db_path}-wal")
+                let _ = try std.sys.Fs.remove("${db_path}-shm")
+            }
+            let initial: Vec<SignIn> = {
+                let setup_db = sqlite.Db.open(db_path, .ReadWrite { create: true })?
+                defer { sqlite.Db.close(move setup_db) ?? () }
+                post.init(mut setup_db)?
+                let out: Vec<SignIn> = []
+                for i in 1..6 {
+                    out.push(fw_seed_account(mut setup_db, "a${i}", "imap-${i}.example.invalid")?)
+                }
+                out
+            }
+            let work_ch = std.sync.Channel.new<Work>(16)
+            let mail_ch = std.sync.Channel.new<MailEvent>(64)
+            let idle_ctl_ch = std.sync.Channel.new<IdleCtl>(8)
+            let idle_ev_ch = std.sync.Channel.new<IdleEvent>(8)
+            let svc_ch = std.sync.Channel.new<depot.Reply>(4)
+            let work_tx = work_ch.sink()
+            let mail_tx = mail_ch.sink()
+            let idle_ctl_tx = idle_ctl_ch.sink()
+            let svc_tx = svc_ch.sink()
+            defer {
+                work_tx.release(); mail_tx.release(); idle_ctl_tx.release(); svc_tx.release()
+                work_ch.close(); mail_ch.close(); idle_ctl_ch.close(); idle_ev_ch.close(); svc_ch.close()
+                let _ = std.sync.Channel.into_vec(move work_ch)
+                let _ = std.sync.Channel.into_vec(move mail_ch)
+                let _ = std.sync.Channel.into_vec(move idle_ctl_ch)
+                let _ = std.sync.Channel.into_vec(move idle_ev_ch)
+                let _ = std.sync.Channel.into_vec(move svc_ch)
+            }
+
+            assert work_tx.try_send(.SetAutoSync { on: false }) is .Ok(_)
+            for i in 1..6 {
+                assert work_tx.try_send(.FolderRead { account: "a${i}", folder: "Archive", scope: "" }) is .Ok(_)
+            }
+
+            let done: Vec<str> = []
+            scope {
+                let worker = fork {
+                    let _ = try local_loop(db_path, false, false, false, initial, work_ch, mail_tx, 0, idle_ctl_tx, idle_ev_ch, false, svc_tx)
+                }
+                loop {
+                    let ev = try { mail_ch.recv()? } catch { std.sync.ChannelClosed {} => break }
+                    match ev {
+                        .FolderDone { account, folder, err, .. } => {
+                            assert folder == "Archive"
+                            assert err == ""
+                            if !done.contains(account) { done.push(account) }
+                            if done.len() == 5 { break }
+                        }
+                        .Stopped { .. } => break
+                        _ => ()
+                    }
+                }
+                work_ch.close()
+                let _ = worker.join()
+            }
+            assert done.len() == 5
+            // Confirm parked deadlines actually expired (>5 opens) and each restarted at most once (<=10 opens).
+            let opens = FolderWireScript.opens().len()
+            assert opens > 5 && opens <= 10
+
+            // Also verify repeated stale requeues stop at FOLDER_STALE_RESTARTS_MAX with FolderDone(Stale).
+            let pend: Vec<FolderJob> = []
+            let cap_ch = std.sync.Channel.new<MailEvent>(4)
+            let cap_tx = cap_ch.sink()
+            defer {
+                cap_tx.release()
+                cap_ch.close()
+                let _ = std.sync.Channel.into_vec(move cap_ch)
+            }
+            let job = FolderJob { account: "a1", folder: "Archive", scope: "s" }
+            for step in 0..FOLDER_STALE_RESTARTS_MAX.to_u64() {
+                assert bridge_requeue_stale_folder(mut pend, cap_tx, 0, move job)
+                assert pend.len() == 1
+                let .Ok(popped) = (try pend.remove(0)) else { assert false; return }
+                assert popped.restarts.to_u64() == step + 1
+                job = move popped
+            }
+            assert bridge_requeue_stale_folder(mut pend, cap_tx, 0, move job)
+            assert pend.len() == 0
+            let ev = cap_ch.recv()?
+            assert ev is .FolderDone { account: "a1", folder: "Archive", scope: "s", err: "Stale" }
+        }
+    }
+}
+
+test "productive 97-message slow folder read does not exhaust stale restart cap (#165)" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, sqlite.SqliteSys, NativeKeychain, provider.NativeMail, MailWake, FolderWireScripted, FolderImapWire } {
+        provide { std.sys.Clock = FolderMockClock } {
+            // 97 messages at 29s per FETCH: each 32-message slice takes 928s (> 900s PULL_LISTING_MS)
+            // and flushes at items 16 and 32, so step 33 returns FolderEnd.Paused with committed=false.
+            // Because earlier steps committed durably, all 4 slices (32 + 32 + 32 + 1) must complete.
+            FolderWireScript.reset(97, 0, 0, false)
+            FolderWireScript.set_fetch_delay_ms(29_000)
+            let dir = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+            let (pid, seed) = std.sys.Fs.temp_seed("crypt-fr-slow97")
+            let db_path = "${std.os.temp_name(dir, "crypt-fr-slow97", pid, seed)}.sqlite3"
+            defer {
+                let _ = try std.sys.Fs.remove(db_path)
+                let _ = try std.sys.Fs.remove("${db_path}-wal")
+                let _ = try std.sys.Fs.remove("${db_path}-shm")
+            }
+            let initial: Vec<SignIn> = {
+                let setup_db = sqlite.Db.open(db_path, .ReadWrite { create: true })?
+                defer { sqlite.Db.close(move setup_db) ?? () }
+                post.init(mut setup_db)?
+                [fw_seed_account(mut setup_db, "a", "imap-a.example.invalid")?]
+            }
+            let work_ch = std.sync.Channel.new<Work>(16)
+            let mail_ch = std.sync.Channel.new<MailEvent>(64)
+            let idle_ctl_ch = std.sync.Channel.new<IdleCtl>(8)
+            let idle_ev_ch = std.sync.Channel.new<IdleEvent>(8)
+            let svc_ch = std.sync.Channel.new<depot.Reply>(4)
+            let work_tx = work_ch.sink()
+            let mail_tx = mail_ch.sink()
+            let idle_ctl_tx = idle_ctl_ch.sink()
+            let svc_tx = svc_ch.sink()
+            defer {
+                work_tx.release(); mail_tx.release(); idle_ctl_tx.release(); svc_tx.release()
+                work_ch.close(); mail_ch.close(); idle_ctl_ch.close(); idle_ev_ch.close(); svc_ch.close()
+                let _ = std.sync.Channel.into_vec(move work_ch)
+                let _ = std.sync.Channel.into_vec(move mail_ch)
+                let _ = std.sync.Channel.into_vec(move idle_ctl_ch)
+                let _ = std.sync.Channel.into_vec(move idle_ev_ch)
+                let _ = std.sync.Channel.into_vec(move svc_ch)
+            }
+
+            assert work_tx.try_send(.SetAutoSync { on: false }) is .Ok(_)
+            assert work_tx.try_send(.FolderRead { account: "a", folder: "Archive", scope: "" }) is .Ok(_)
+
+            let finished = false
+            scope {
+                let worker = fork {
+                    let _ = try local_loop(db_path, false, false, false, initial, work_ch, mail_tx, 0, idle_ctl_tx, idle_ev_ch, false, svc_tx)
+                }
+                loop {
+                    let ev = try { mail_ch.recv()? } catch { std.sync.ChannelClosed {} => break }
+                    match ev {
+                        .FolderDone { account, folder, err, .. } => {
+                            assert account == "a"
+                            assert folder == "Archive"
+                            assert err == ""
+                            finished = true
+                            break
+                        }
+                        .Stopped { .. } => break
+                        _ => ()
+                    }
+                }
+                work_ch.close()
+                let _ = worker.join()
+            }
+            assert finished
+            assert FolderWireScript.archive_lists() == 4
+            let fetched = FolderWireScript.archive_fetches()
+            assert fetched.len() == 97
+            for i in 0..97u64 {
+                assert fetched[i] == (97 - i).to_u32()
+            }
+
+            // Durable progress also resets the stale-restart budget when a parked pull expires.
+            let pend: Vec<FolderJob> = []
+            let cap_ch = std.sync.Channel.new<MailEvent>(4)
+            let cap_tx = cap_ch.sink()
+            defer {
+                cap_tx.release()
+                cap_ch.close()
+                let _ = std.sync.Channel.into_vec(move cap_ch)
+            }
+            let progressed_job = FolderJob {
+                account: "a", folder: "Archive", scope: "s",
+                restarts: FOLDER_STALE_RESTARTS_MAX, progressed: true,
+            }
+            assert bridge_requeue_stale_folder(mut pend, cap_tx, 0, move progressed_job)
+            assert pend.len() == 1
+            assert pend[0].restarts == 1
+            assert !pend[0].progressed
+        }
+    }
+}
+
+test "resumed folder listing expiring mid-slice restarts without masking idle_ms timeout (#165)" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, sqlite.SqliteSys, NativeKeychain, provider.NativeMail, MailWake, FolderWireScripted, FolderImapWire } {
+        provide { std.sys.Clock = FolderMockClock } {
+            // 5 queued accounts, 63 UIDs (+ 1 tagged OK = 64 dripped reads), 6s per dripped read:
+            // a1, a2, a3 each take 31 * 6s = 186s (558s total), so a1 resumes with only 42s left
+            // before its 600s stream deadline and expires mid-slice on its 8th resumed read.
+            FolderWireScript.reset(63, 0, 0, false)
+            FolderWireScript.set_drip_listing(true)
+            FolderWireScript.set_drip_delay_ms(6_000)
+            let dir = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+            let (pid, seed) = std.sys.Fs.temp_seed("crypt-fr-mid6")
+            let db_path = "${std.os.temp_name(dir, "crypt-fr-mid6", pid, seed)}.sqlite3"
+            defer {
+                let _ = try std.sys.Fs.remove(db_path)
+                let _ = try std.sys.Fs.remove("${db_path}-wal")
+                let _ = try std.sys.Fs.remove("${db_path}-shm")
+            }
+            let initial: Vec<SignIn> = {
+                let setup_db = sqlite.Db.open(db_path, .ReadWrite { create: true })?
+                defer { sqlite.Db.close(move setup_db) ?? () }
+                post.init(mut setup_db)?
+                let out: Vec<SignIn> = []
+                for i in 1..6 {
+                    out.push(fw_seed_account(mut setup_db, "a${i}", "imap-${i}.example.invalid")?)
+                }
+                out
+            }
+            let work_ch = std.sync.Channel.new<Work>(16)
+            let mail_ch = std.sync.Channel.new<MailEvent>(64)
+            let idle_ctl_ch = std.sync.Channel.new<IdleCtl>(8)
+            let idle_ev_ch = std.sync.Channel.new<IdleEvent>(8)
+            let svc_ch = std.sync.Channel.new<depot.Reply>(4)
+            let work_tx = work_ch.sink()
+            let mail_tx = mail_ch.sink()
+            let idle_ctl_tx = idle_ctl_ch.sink()
+            let svc_tx = svc_ch.sink()
+            defer {
+                work_tx.release(); mail_tx.release(); idle_ctl_tx.release(); svc_tx.release()
+                work_ch.close(); mail_ch.close(); idle_ctl_ch.close(); idle_ev_ch.close(); svc_ch.close()
+                let _ = std.sync.Channel.into_vec(move work_ch)
+                let _ = std.sync.Channel.into_vec(move mail_ch)
+                let _ = std.sync.Channel.into_vec(move idle_ctl_ch)
+                let _ = std.sync.Channel.into_vec(move idle_ev_ch)
+                let _ = std.sync.Channel.into_vec(move svc_ch)
+            }
+
+            assert work_tx.try_send(.SetAutoSync { on: false }) is .Ok(_)
+            for i in 1..6 {
+                assert work_tx.try_send(.FolderRead { account: "a${i}", folder: "Archive", scope: "" }) is .Ok(_)
+            }
+
+            let done: Vec<str> = []
+            scope {
+                let worker = fork {
+                    let _ = try local_loop(db_path, false, false, false, initial, work_ch, mail_tx, 0, idle_ctl_tx, idle_ev_ch, false, svc_tx)
+                }
+                loop {
+                    let ev = try { mail_ch.recv()? } catch { std.sync.ChannelClosed {} => break }
+                    match ev {
+                        .FolderDone { account, folder, err, .. } => {
+                            assert folder == "Archive"
+                            assert err == ""
+                            if !done.contains(account) { done.push(account) }
+                            if done.len() == 5 { break }
+                        }
+                        .Stopped { .. } => break
+                        _ => ()
+                    }
+                }
+                work_ch.close()
+                let _ = worker.join()
+            }
+            assert done.len() == 5
+            let opens = FolderWireScript.opens().len()
+            assert opens > 5 && opens <= 10
+
+            // A genuine per-read idle_ms timeout during a resumed listing (well before deadline_ns)
+            // must still fail with Offline instead of being masked as FolderEnd.Stale.
+            FolderWireScript.reset(63, 0, 0, false)
+            FolderWireScript.set_drip_listing(true)
+            FolderWireScript.set_timeout_list_read(32)
+            let db = sqlite.Db.open(":memory:", .ReadWrite { create: true })?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            let login = fw_seed_account(mut db, "a", "imap-a.example.invalid")?
+            let sessions: Vec<SignIn> = [login]
+            let sched = AutoSync {}
+            let rx = std.sync.Channel.new<Work>(4)
+            defer { rx.close(); let _ = std.sync.Channel.into_vec(move rx) }
+            let .Started { pull } = open_folder_read(mut db, sessions, "a", "Archive", "") else { assert false; return }
+            let active = move pull
+            defer active_pull_flush_close(mut db, move active)
+            let parked = ParkedPulls.none()
+            defer parked_pulls_close(move parked)
+            let yielded = false
+            for _ in 0..80 {
+                let st = active_pull_step(mut db, mut active, mut sched, wall_ms(), rx, true)?
+                if st.parked {
+                    yielded = true
+                    break
+                }
+                assert !st.done
+            }
+            assert yielded
+            assert active_pull_park(mut active, mut parked) is .None
+            assert active_pull_resume_folder(mut db, mut active, mut parked, wall_ms()) is .Resumed
+            let st = active_pull_step(mut db, mut active, mut sched, wall_ms(), rx, false)?
+            assert st.done
+            assert FolderWireScript.last_read_timeout_ms() == 30_000
+            assert st.folder_end == FolderEnd.Failed { err: .Offline }
+
+            // A resumed UID FETCH window starting with 31s left that spends 2s writing the command
+            // (under 20s write_ms) and then times out on a read clamped to 29s (under 30s idle_ms)
+            // must be classified as FolderEnd.Stale; starting with 32s left leaves a full 30s
+            // idle_ms read, which must still fail as Offline.
+            // case 2: 31s left (29s clamped read) that fails immediately before the deadline elapses -> Offline.
+            for case_idx in 0..3u64 {
+                let left_ms: u64 = if case_idx == 1 { 32_000 } else { 31_000 }
+                FolderWireScript.reset(50, 0, 0, false)
+                let .Started { pull: p2 } = open_folder_read(mut db, sessions, "a", "Archive", "") else { assert false; return }
+                let a2 = move p2
+                defer active_pull_flush_close(mut db, move a2)
+                for _ in 0..20 {
+                    if a2 is .Imap { phase: .Listing { .. }, .. } { break }
+                    let s = active_pull_step(mut db, mut a2, mut sched, wall_ms(), rx, false)?
+                    assert !s.done
+                }
+                assert a2 is .Imap { phase: .Listing { .. }, .. }
+                let cur = ActivePull.None
+                std.mem.swap(mut cur, mut a2)
+                match move cur {
+                    .Imap { account, target, login: lg, link, phase, stale } => {
+                        let next_phase = match move phase {
+                            .Listing { flow, selected, name, stamp, deadline_ns, result, turns, resumed } => {
+                                flow.set_window(10)
+                                ImapPhase.Listing { flow, selected, name, stamp, deadline_ns, result, turns, resumed }
+                            }
+                            other => other
+                        }
+                        active_pull_replace(mut a2, .Imap { account, target, login: lg, link, phase: move next_phase, stale })
+                    }
+                    other => active_pull_replace(mut a2, move other)
+                }
+                // Advance through EXAMINE and the first 10-UID window so the next step writes window 2.
+                for _ in 0..10 {
+                    if FolderWireScript.archive_lists() == 1 { break }
+                    let s = active_pull_step(mut db, mut a2, mut sched, wall_ms(), rx, false)?
+                    assert !s.done
+                }
+                assert FolderWireScript.archive_lists() == 1
+                assert active_pull_park(mut a2, mut parked) is .None
+                FolderWireScript.advance_clock_ms(600_000 - left_ms)
+                assert active_pull_resume_folder(mut db, mut a2, mut parked, wall_ms()) is .Resumed
+                FolderWireScript.set_write_delay_ms(2_000)
+                FolderWireScript.set_drip_listing(true)
+                FolderWireScript.set_timeout_list_read(1)
+                FolderWireScript.set_timeout_immediate(case_idx == 2)
+                let s2 = active_pull_step(mut db, mut a2, mut sched, wall_ms(), rx, false)?
+                assert FolderWireScript.archive_lists() == 2
+                assert s2.done
+                if case_idx == 0 {
+                    assert FolderWireScript.last_read_timeout_ms() == 29_000
+                    assert s2.folder_end == FolderEnd.Stale
+                } else if case_idx == 1 {
+                    assert FolderWireScript.last_read_timeout_ms() == 30_000
+                    assert s2.folder_end == FolderEnd.Failed { err: .Offline }
+                } else {
+                    assert FolderWireScript.last_read_timeout_ms() == 29_000
+                    assert s2.folder_end == FolderEnd.Failed { err: .Offline }
+                }
+            }
+        }
+    }
+}

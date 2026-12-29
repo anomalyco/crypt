@@ -113,6 +113,19 @@ fn folder_updated(mut s: Shell, account: str) {
     }
 }
 
+fn folder_finished(mut s: Shell, account: str, folder: str, scope: str, err: str, fallback: str) {
+    if !folder_here(s, account, scope) { return }
+    folder_updated(mut s, account)
+    if err == "" {
+        if scope == "" { s.say("Checked ${first_words(folder, 48)}", .Quiet, "", .Nothing, 3000) }
+        return
+    }
+    let words = if err == "Limited" { "Older mail is paused on this network." }
+        else if err == "Offline" && s.dir.network != "Offline" { "Couldn’t check this folder. Showing downloaded mail." }
+        else { fallback.clone() }
+    s.say(words, .Warn, "", .Nothing, 5000)
+}
+
 fn imap_menu(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
     for a in s.dir.accounts {
         if !a.imap || a.id != s.palette.naming { continue }

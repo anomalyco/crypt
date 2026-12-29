@@ -24,6 +24,9 @@ pub linear struct ImapLink {
     wire: WireLimits
     folders: Vec<ImapFolder> = []
     fault: Option<WireFault> = .None
+    /// True when `fault` is a `WireFault.Timeout` whose failing wire wait was strictly capped
+    /// below `write_ms` / `idle_ms` by the operation's `deadline_ns`.
+    timed_out_at_deadline: bool = false
     broke: Option<ProviderError> = .None
 }
 
@@ -44,31 +47,73 @@ fn imapd_drop(move l: ImapLink) needs { MailWire } {
     MailWire.close(conn)
 }
 
-fn imapd_wire_lost(mut l: ImapLink, fault: WireFault) {
-    if l.fault is .None { l.fault = .Some(fault) }
+fn imapd_wire_lost_at(mut l: ImapLink, fault: WireFault, deadline_limited: bool) {
+    if l.fault is .None {
+        l.fault = .Some(fault)
+        l.timed_out_at_deadline = fault is .Timeout && deadline_limited
+    }
     l.session.transport_closed()
 }
 
+fn imapd_wire_lost(mut l: ImapLink, fault: WireFault) {
+    imapd_wire_lost_at(mut l, fault, false)
+}
+
+/// True once `deadline_ns` is reached, allowing <1 ms slack for `wire_wait_ms` truncation.
+fn imapd_deadline_spent(deadline_ns: u64) -> bool needs { std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    now_ns >= deadline_ns || deadline_ns - now_ns < 1_000_000
+}
+
+/// Write `bytes` in `WIRE_WRITE_CHUNK` slices, wiping `bytes` on every exit, and record in
+/// `deadline_limited` whether the failing chunk's wait was capped strictly below `limits.write_ms`.
+fn imapd_send_wiped(conn: u64, mut bytes: Vec<u8>, limits: WireLimits, deadline_ns: u64,
+                    mut deadline_limited: bool) needs { MailWire, std.sys.Clock } fails { WireFault } {
+    let sent: Result<(), WireFault> = try {
+        let n: u64 = bytes.len()
+        let at: u64 = 0
+        while at < n {
+            let wait: u64 = wire_wait_ms(std.sys.Clock.now(), deadline_ns, limits.write_ms)
+            deadline_limited = wait < limits.write_ms
+            if wait == 0 { fail WireFault.Timeout }
+            let end: u64 = if n - at > WIRE_WRITE_CHUNK { at + WIRE_WRITE_CHUNK } else { n }
+            MailWire.write(conn, bytes[at..end], wait)?
+            at = end
+        }
+        .Ok(())
+    } catch { f => .Err(f) }
+    wire_wipe(mut bytes)
+    if sent is .Err(f) { fail f }
+}
+
 /// One transport turn: flush pending output wiped, then read once and feed the session. Never
-/// fails; records the first fault so the flow or awaited command decides the outcome next.
+/// fails; records the first fault (and whether a timeout's wait was truncated by `deadline_ns`)
+/// so the flow or awaited command decides the outcome next.
 pub fn imapd_turn(mut l: ImapLink, deadline_ns: u64) needs { MailWire, std.sys.Clock } {
     let out: Vec<u8> = l.session.take_output()
     if out.len() > 0 {
+        let send_clamped = false
         try {
-            wire_send_wiped(l.conn, mut out, l.wire, deadline_ns)?
+            imapd_send_wiped(l.conn, mut out, l.wire, deadline_ns, mut send_clamped)?
         } catch {
             f => {
-                imapd_wire_lost(mut l, f)
+                imapd_wire_lost_at(mut l, f, send_clamped && imapd_deadline_spent(deadline_ns))
                 return
             },
         }
     }
     if l.session.state() is .Closed { return }
+    let wait: u64 = wire_wait_ms(std.sys.Clock.now(), deadline_ns, l.wire.idle_ms)
+    let recv_clamped = wait < l.wire.idle_ms
+    if wait == 0 {
+        imapd_wire_lost_at(mut l, WireFault.Timeout, recv_clamped)
+        return
+    }
     let bytes: Vec<u8> = try {
-        wire_recv(l.conn, l.wire, deadline_ns)?
+        MailWire.read(l.conn, WIRE_READ_MAX, wait)?
     } catch {
         f => {
-            imapd_wire_lost(mut l, f)
+            imapd_wire_lost_at(mut l, f, recv_clamped && imapd_deadline_spent(deadline_ns))
             return
         },
     }
@@ -123,6 +168,88 @@ fn imapd_prepare(mut l: ImapLink, deadline_ns: u64) -> Vec<ImapFolder> needs { M
     folders
 }
 
+/// Queue `LOGIN` (returns `true`) or SASL `AUTHENTICATE` (returns `false`) and wipe the SASL
+/// initial response buffer immediately after handing it to the session.
+fn imapd_auth_send(mut l: ImapLink, sign_in: SignIn) -> bool fails { ProviderError } {
+    let offered: Vec<str> = []
+    for cap in l.session.capabilities() {
+        if cap.len() > 5 && scan_is(cap, 0, 5, "AUTH=") {
+            offered.push(cap[5..cap.len()].clone())
+        }
+    }
+    let has_plain = wirec_offers(offered, "PLAIN")
+    if !has_plain && sign_in is .Password { user, secret } && !l.session.has_capability("LOGINDISABLED") {
+        l.session.login(user, secret)?
+        return true
+    }
+    let start: SaslStart = sasl_start(sign_in, offered, l.server)?
+    let SaslStart { mechanism, response } = move start
+    let asked: Result<(), ProviderError> = try {
+        .Ok(l.session.authenticate(mechanism, response)?)
+    } catch { e => .Err(e) }
+    wire_wipe(mut response)
+    if asked is .Err(e) { fail e }
+    false
+}
+
+@derive(Copy, Eq)
+enum ImapAuthStage {
+    Greeting
+    Caps
+    Authenticating
+    Done
+}
+
+/// Resumable IMAP authentication state driven one transport turn at a time by `ImapLink.auth_step`.
+@derive(Copy)
+pub struct ImapAuth {
+    stage: ImapAuthStage = .Greeting
+    deadline_ns: u64
+}
+
+pub fn ImapAuth.deadline(a: ImapAuth) -> u64 { a.deadline_ns }
+
+fn imapd_auth_advance(mut l: ImapLink, mut flow: ImapAuth, sign_in: SignIn) -> bool fails { ProviderError } {
+    match flow.stage {
+        .Greeting => {
+            if l.session.state() is .Greeting { return false }
+            if l.session.state() is .Closed { fail imapd_cause(l) }
+            if l.session.state() is .Authenticated {
+                flow.stage = .Done
+                return true
+            }
+            if l.session.capabilities().len() == 0 {
+                l.session.capability()?
+                flow.stage = .Caps
+                return false
+            }
+            let _ = imapd_auth_send(mut l, sign_in)?
+            flow.stage = .Authenticating
+            false
+        }
+        .Caps => {
+            if l.session.poll() is .Some(done) {
+                try { done.check()? } catch { e => fail imapd_refine(l, e) }
+                let _ = imapd_auth_send(mut l, sign_in)?
+                flow.stage = .Authenticating
+                return false
+            }
+            if !l.session.busy() { fail imapd_cause(l) }
+            false
+        }
+        .Authenticating => {
+            if l.session.poll() is .Some(done) {
+                try { done.check()? } catch { e => fail imapd_refine(l, e) }
+                flow.stage = .Done
+                return true
+            }
+            if !l.session.busy() { fail imapd_cause(l) }
+            false
+        }
+        .Done => true
+    }
+}
+
 fn imapd_auth(mut l: ImapLink, sign_in: SignIn, by: u64, require_auth: bool) needs { MailWire, std.sys.Clock } fails { ProviderError } {
     while l.session.state() is .Greeting {
         imapd_turn(mut l, by)
@@ -134,33 +261,17 @@ fn imapd_auth(mut l: ImapLink, sign_in: SignIn, by: u64, require_auth: bool) nee
             l.session.capability()?
             imapd_await_ok(mut l, by)?
         }
-        let offered: Vec<str> = []
-        for cap in l.session.capabilities() {
-            if cap.len() > 5 && scan_is(cap, 0, 5, "AUTH=") {
-                offered.push(cap[5..cap.len()].clone())
-            }
-        }
-        let has_plain = wirec_offers(offered, "PLAIN")
-        if !has_plain && sign_in is .Password { user, secret } && !l.session.has_capability("LOGINDISABLED") {
-            l.session.login(user, secret)?
+        let used_login = imapd_auth_send(mut l, sign_in)?
+        if used_login {
             imapd_await_ok(mut l, by)?
             if require_auth && !(l.session.state() is .Authenticated) { fail .Protocol }
+        } else if require_auth {
+            while msi_initial_due(l.session) { imapd_turn(mut l, by) }
+            let queued: bool = l.session.busy()
+            imapd_await_ok(mut l, by)?
+            if !queued || !(l.session.state() is .Authenticated) { fail .Protocol }
         } else {
-            let start: SaslStart = sasl_start(sign_in, offered, l.server)?
-            let SaslStart { mechanism, response } = move start
-            let asked: Result<(), ProviderError> = try {
-                .Ok(l.session.authenticate(mechanism, response)?)
-            } catch { e => .Err(e) }
-            wire_wipe(mut response)
-            if asked is .Err(e) { fail e }
-            if require_auth {
-                while msi_initial_due(l.session) { imapd_turn(mut l, by) }
-                let queued: bool = l.session.busy()
-                imapd_await_ok(mut l, by)?
-                if !queued || !(l.session.state() is .Authenticated) { fail .Protocol }
-            } else {
-                imapd_await_ok(mut l, by)?
-            }
+            imapd_await_ok(mut l, by)?
         }
     }
 }
@@ -218,6 +329,23 @@ pub fn imap_open(server: MailServer, sign_in: SignIn, wire: WireLimits, limits: 
     l
 }
 
+/// Connect a verified IMAP link without reading the greeting or authenticating yet, so callers
+/// can drive authentication, `LIST`, `ImapSync`, and `ImapRead` one transport turn at a time.
+pub fn imap_connect(server: MailServer, wire: WireLimits, limits: ImapLimits) -> (ImapLink, ImapAuth) needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let by: u64 = wire_deadline(std.sys.Clock.now(), wire.total_ms)
+    let l: ImapLink = imapd_connect(server, wire, limits, by)?
+    (l, ImapAuth { deadline_ns: by })
+}
+
+/// Advance `ImapAuth` by at most one transport turn (`wire_send` + `wire_recv`).
+/// Returns `true` once the session is authenticated.
+pub fn ImapLink.auth_step(mut l: ImapLink, mut flow: ImapAuth, sign_in: SignIn) -> bool needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if !l.alive() { fail imapd_cause(l) }
+    if imapd_auth_advance(mut l, mut flow, sign_in)? { return true }
+    imapd_turn(mut l, flow.deadline_ns)
+    imapd_auth_advance(mut l, mut flow, sign_in)?
+}
+
 /// Open a verified IMAP link (over TLS from the first byte, or upgraded via STARTTLS on loopback
 /// when `server.security` is `.StartTls`), authenticate with `sign_in`, and close immediately without
 /// waiting for a full folder `LIST`. Used for sign-in credential verification.
@@ -239,6 +367,12 @@ pub fn imap_verify(server: MailServer, sign_in: SignIn, wire: WireLimits, limits
 /// Whether the session is still open for commands.
 pub fn ImapLink.alive(l: ImapLink) -> bool {
     !(l.session.state() is .Closed)
+}
+
+/// Whether the link's recorded failure was a timeout on a wire wait strictly truncated by
+/// `deadline_ns` (rather than exhausting a full `write_ms` or `idle_ms` budget or another fault).
+pub fn ImapLink.deadline_timed_out(l: ImapLink) -> bool {
+    l.broke is .None && l.fault is .Some(.Timeout) && l.timed_out_at_deadline
 }
 
 /// Whether the authenticated connection advertised this capability.
@@ -277,6 +411,51 @@ pub fn ImapLink.sync(mut l: ImapLink, mailbox: str, key: str, checkpoint: str, k
             .None => imapd_turn(mut l, hard_by),
         }
     }
+}
+
+/// Monotonic deadline (ns) for a streaming `prepare_step` or `sync_step` flow starting now.
+pub fn ImapLink.stream_deadline_ns(l: ImapLink) -> u64 needs { std.sys.Clock } {
+    wire_deadline(std.sys.Clock.now(), imapd_stream_hard_ms(l.wire))
+}
+
+/// Monotonic deadline (ns) for a single-operation `read_step` flow starting now.
+pub fn ImapLink.op_deadline_ns(l: ImapLink) -> u64 needs { std.sys.Clock } {
+    wire_deadline(std.sys.Clock.now(), l.wire.total_ms)
+}
+
+/// Advance `ImapRead` by at most one transport turn (`wire_send` + `wire_recv`).
+pub fn ImapLink.read_step(mut l: ImapLink, mut flow: ImapRead, deadline_ns: u64) -> Option<ImapRaw> needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if !l.alive() { fail imapd_cause(l) }
+    let first: Option<ImapRaw> = try { flow.step(mut l.session)? } catch { e => fail imapd_refine(l, e) }
+    if first is .Some(raw) { return .Some(raw) }
+    imapd_turn(mut l, deadline_ns)
+    try { flow.step(mut l.session)? } catch { e => fail imapd_refine(l, e) }
+}
+
+/// Advance `ImapPrepare` by at most one transport turn (`wire_send` + `wire_recv`).
+pub fn ImapLink.prepare_step(mut l: ImapLink, mut flow: ImapPrepare, deadline_ns: u64) -> Option<Vec<ImapFolder>> needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if !l.alive() { fail imapd_cause(l) }
+    let first: Option<Vec<ImapFolder>> = try { flow.step(mut l.session)? } catch { e => fail imapd_refine(l, e) }
+    if first is .Some(found) {
+        l.folders = found.clone()
+        return .Some(found)
+    }
+    imapd_turn(mut l, deadline_ns)
+    let next: Option<Vec<ImapFolder>> = try { flow.step(mut l.session)? } catch { e => fail imapd_refine(l, e) }
+    if next is .Some(found) {
+        l.folders = found.clone()
+        return .Some(found)
+    }
+    .None
+}
+
+/// Advance `ImapSync` by at most one transport turn (`wire_send` + `wire_recv`).
+pub fn ImapLink.sync_step(mut l: ImapLink, mut flow: ImapSync, deadline_ns: u64) -> Option<ImapSynced> needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if !l.alive() { fail imapd_cause(l) }
+    let first: Option<ImapSynced> = try { flow.step(mut l.session)? } catch { e => fail imapd_refine(l, e) }
+    if first is .Some(synced) { return .Some(synced) }
+    imapd_turn(mut l, deadline_ns)
+    try { flow.step(mut l.session)? } catch { e => fail imapd_refine(l, e) }
 }
 
 /// Read the raw RFC 822 bytes and flags of `uid` in `place`, failing `.Limit` past `max_bytes`.
@@ -447,4 +626,9 @@ pub fn ImapLink.close(move l: ImapLink) needs { MailWire, std.sys.Clock } {
     imapd_logout(mut l)
     let ImapLink { conn, .. } = move l
     MailWire.close(conn)
+}
+
+/// Close the connection immediately without sending or waiting on `LOGOUT`.
+pub fn ImapLink.close_now(move l: ImapLink) needs { MailWire } {
+    imapd_drop(move l)
 }

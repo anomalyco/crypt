@@ -507,34 +507,94 @@ pub fn connected_request(mut db: sqlite.Db, mut sessions: Vec<SignIn>, command: 
     connected_request_detail(mut db, mut sessions, command).answer
 }
 
+pub enum FolderOpen {
+    Done { answer: str }
+    Started { pull: ActivePull }
+}
+
+
+priv fn folder_read_login(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str, name: str) -> Result<(SignIn, str), str>
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
+    let path = post.path_state(db)
+    if path.offline() { return .Err("{\"err\":\"Offline\"}") }
+    if path.limited() { return .Err("{\"err\":\"Limited\"}") }
+    if post.remote_gate(mut db, account)? != post.RemoteKind.Imap { fail post.invalid() }
+    let key = post.sha256_hex(name)
+    if name == "" || !post.has_row(mut db, "SELECT 1 FROM places WHERE account=?1 AND key=?2
+            AND remote=?3 AND role<>'inbox'", [.Text(account.clone()), .Text(key.clone()), .Text(name.clone())])? {
+        fail post.stale()
+    }
+    for sign in sessions {
+        if sign.account != account || sign.kind != "imap" { continue }
+        register_login(mut db, sign, false)?
+        let login = sign.clone()
+        login.folder = name.clone()
+        return .Ok((move login, key))
+    }
+    .Err("{\"err\":\"AuthRequired\"}")
+}
+
+/// Locally validate a `FolderRead` request with zero network I/O so `local_loop` can answer
+/// `Queued` (or an immediate local refusal) without blocking the UI's main command lane.
+pub fn validate_folder_read(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str, name: str) -> Option<str>
+    needs { sqlite.SqliteSys, std.sys.Clock } {
+    try {
+        match folder_read_login(mut db, sessions, account, name)? {
+            .Ok(_) => .None
+            .Err(answer) => .Some(answer)
+        }
+    } catch {
+        sqlite.SqliteError { .. } => .Some("{\"err\":\"Storage\"}")
+        post.Fault { .. } => .Some("{\"err\":\"Stale\"}")
+    }
+}
+
+/// Connect and authenticate a non-inbox IMAP folder pull for preemptible stepping on `local_loop`.
+/// `LIST`, `EXAMINE`, and UID listing windows run one transport turn per `active_pull_step`.
+/// Never changes the account's inbox, clears an inbox failure, or modifies its rights.
+pub fn open_folder_read(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str, name: str, scope: str) -> FolderOpen
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } {
+    open_folder_read_attempt(mut db, sessions, account, name, scope, false, 0)
+}
+
+pub fn open_folder_read_attempt(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str, name: str,
+                                scope: str, refreshed: bool, restarts: u8) -> FolderOpen
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } {
+    try {
+        let (login, key) = match folder_read_login(mut db, sessions, account, name)? {
+            .Ok(pair) => pair
+            .Err(answer) => return .Done { answer }
+        }
+        let target = PullTarget.Folder { name: name.clone(), key, scope: scope.clone(), refreshed, restarts }
+        let next = active_open_imap_stepped(login, move target)?
+        .Started { pull: move next }
+    } catch {
+        sqlite.SqliteError { .. } => .Done { answer: "{\"err\":\"Storage\"}" }
+        post.Fault { .. } => .Done { answer: "{\"err\":\"Stale\"}" }
+        provider.ProviderError.Gone => .Done { answer: "{\"err\":\"Stale\"}" }
+        provider.ProviderError.Authorization => .Done { answer: "{\"err\":\"AuthRequired\"}" }
+        provider.ProviderError.Tls => .Done { answer: "{\"err\":\"Certificate\"}" }
+        _ => .Done { answer: "{\"err\":\"Offline\"}" }
+    }
+}
+
 /// A folder check uses the selected IMAP account's existing login, but never
 /// changes its normal inbox, clears an inbox failure or modifies its rights.
 /// Resolve the name twice: against the account directory and today's LIST.
 fn read_folder(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str, name: str) -> str
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } {
     try {
-        let path = post.path_state(db)
-        if path.offline() { return "{\"err\":\"Offline\"}" }
-        if path.limited() { return "{\"err\":\"Limited\"}" }
-        if post.remote_gate(mut db, account)? != post.RemoteKind.Imap { fail post.invalid() }
-        if name == "" || !post.has_row(mut db, "SELECT 1 FROM places WHERE account=?1 AND key=?2
-                AND remote=?3 AND role<>'inbox'", [.Text(account.clone()), .Text(post.sha256_hex(name)), .Text(name.clone())])? {
-            fail post.stale()
+        let (login, _) = match folder_read_login(mut db, sessions, account, name)? {
+            .Ok(pair) => pair
+            .Err(answer) => return answer
         }
-        for sign in sessions {
-            if sign.account != account || sign.kind != "imap" { continue }
-            register_login(mut db, sign, false)?
-            let login = sign.clone()
-            login.folder = name.clone()
-            let server = login_server(login)
-            let auth = login_auth(login.username, login.secret, login.oauth)
-            let link = provider.imap_open(server, auth, provider.WireLimits {}, provider.ImapLimits {})?
-            defer provider.ImapLink.close(move link)
-            let result = Transfer {}
-            pull_imap(mut db, mut link, login, mut result)?
-            return "{\"ok\":\"Configured\"}"
-        }
-        "{\"err\":\"AuthRequired\"}"
+        let server = login_server(login)
+        let auth = login_auth(login.username, login.secret, login.oauth)
+        let link = provider.imap_open(server, auth, autosync_wire_limits(), provider.ImapLimits {})?
+        defer provider.ImapLink.close(move link)
+        let result = Transfer {}
+        pull_imap(mut db, mut link, login, mut result)?
+        "{\"ok\":\"Configured\"}"
     } catch {
         sqlite.SqliteError { .. } => "{\"err\":\"Storage\"}"
         post.Fault { .. } => "{\"err\":\"Stale\"}"

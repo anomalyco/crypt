@@ -20,21 +20,27 @@ pub fn autosync_wire_limits() -> provider.WireLimits {
 /// after `.Flags` and `.Removed` (disjoint UID sets from `imap_reconcile`): those need no network, and a long
 /// listing must not put back, an hour later, what was read or starred since. Flags of a new UID have no copy yet
 /// and come with its body.
-fn pull_imap_newest_first(changes: Vec<provider.Change>) -> Vec<provider.Change> {
+fn pull_imap_newest_first(move changes: Vec<provider.Change>) -> Vec<provider.Change> {
     let presents: Vec<provider.Change> = []
-    let others: Vec<provider.Change> = []
-    for ch in changes {
-        if ch is .Present { .. } { presents.push(ch.clone()) }
-        else { others.push(ch.clone()) }
+    let out: Vec<provider.Change> = Vec.with_capacity<provider.Change>(changes.len())
+    for ch in move changes {
+        if ch is .Present { .. } { presents.push(move ch) }
+        else { out.push(move ch) }
     }
-    let out: Vec<provider.Change> = Vec.with_capacity<provider.Change>(presents.len() + others.len())
-    for ch in others { out.push(ch.clone()) }
-    let i = presents.len()
-    while i > 0 {
-        i -= 1
-        out.push(presents[i].clone())
+    loop {
+        let ch = presents.pop() catch { std.NotFound { .. } => break }
+        out.push(move ch)
     }
     out
+}
+
+/// Effective IMAP body-fetch cap for a synchronous `pull_imap` call: an explicit `item_limit`
+/// wins; otherwise `page_limit` bounds the pull to `page_limit * AUTOSYNC_PULL_ITEMS`.
+fn imap_item_limit(login: SignIn) -> u64 {
+    if login.item_limit != 0 { return login.item_limit }
+    if login.page_limit == 0 { return 0 }
+    if login.page_limit > std.u64.MAX / AUTOSYNC_PULL_ITEMS { std.u64.MAX }
+    else { login.page_limit * AUTOSYNC_PULL_ITEMS }
 }
 
 /// Decode on the connection owner. The provider's opaque key identifies the
@@ -128,8 +134,21 @@ fn imap_resume(progress: post.SyncProgress) -> str {
     if progress.resetting { "${progress.validity}:0:0" } else { progress.checkpoint.clone() }
 }
 
-fn pull_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut result: Transfer)
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
+struct ImapListing {
+    place: provider.ImapPlace
+    batch: post.SyncBatch
+    revisit: Vec<str>
+    changes: Vec<provider.Change>
+    end: post.SyncEnd
+    reset: bool
+}
+
+/// Sync the account's folder directory from `link.folders()`, resolve `login.folder` (requiring
+/// `expect_key` when non-empty so a non-inbox folder never resolves to `INBOX`), and construct the
+/// sans-I/O `ImapSync` flow from stored and unreadable copies.
+fn imap_prepare_sync(mut db: sqlite.Db, link: provider.ImapLink, login: SignIn,
+                     expect_key: str, mut result: Transfer) -> (str, str, provider.ImapSync)
+    needs { sqlite.SqliteSys, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let places: Vec<post.Place> = []
     let selected = ""
@@ -142,7 +161,7 @@ fn pull_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut 
         if chosen { selected = key.clone(); name = folder.name.clone() }
         places.push(post.Place { key, remote: folder.name.clone(), name: folder.name.clone(), role, delimiter: .Some(folder.delimiter.clone()) })
     }
-    if selected == "" { fail provider.ProviderError.Gone }
+    if selected == "" || (expect_key != "" && selected != expect_key) { fail provider.ProviderError.Gone }
     result.labels = post.sync_places(mut db, login.account, places, false, wall_ms())?
     let progress = post.sync_progress(mut db, login.account, selected)?
     let known: Vec<provider.ImapSeen> = []
@@ -154,20 +173,52 @@ fn pull_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut 
             known.push(provider.ImapSeen { uid: part.uid, unread: false, starred: false })
         }
     }
-    let pulled = link.sync(name, selected, imap_resume(progress), known)?
+    let flow = provider.ImapSync.new(name, selected, imap_resume(progress), known)
+    (selected, name, move flow)
+}
+
+fn imap_finish_sync(mut db: sqlite.Db, login: SignIn, selected: str, name: str,
+                    move pulled: provider.ImapSynced) -> ImapListing
+    needs { sqlite.SqliteSys, std.sys.Clock }
+    fails { sqlite.SqliteError, provider.ProviderError } {
     if pulled.validity == 0 { fail provider.ProviderError.Protocol }
     if pulled.reset && login.head_only { fail provider.ProviderError.InvalidCheckpoint }
-    let place = provider.ImapPlace { key: selected.clone(), mailbox: name, validity: pulled.validity }
-    let batch = post.SyncBatch { account: login.account.clone(), place: selected, validity: pulled.validity, reset: pulled.reset }
+    let reset = pulled.reset
+    let place = provider.ImapPlace { key: selected.clone(), mailbox: name.clone(), validity: pulled.validity }
+    let batch = post.SyncBatch { account: login.account.clone(), place: selected.clone(), validity: pulled.validity, reset }
+    let revisit: Vec<str> = if reset || login.head_only { [] } else { post.unreadable_due(mut db, login.account, place.key, wall_ms(), login.retry)? }
+    let end = pull_end(pulled.page.end)
+    let changes = move pulled.page.changes
+    ImapListing { place, batch, revisit, changes, end, reset }
+}
+
+/// Synchronously run `imap_prepare_sync`, drive `ImapSync` to completion, and return `ImapListing`.
+fn imap_list_and_sync(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn,
+                      expect_key: str, mut result: Transfer) -> ImapListing
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let (selected, name, flow) = imap_prepare_sync(mut db, link, login, expect_key, mut result)?
+    let deadline_ns = link.stream_deadline_ns()
+    let pulled = loop {
+        if link.sync_step(mut flow, deadline_ns)? is .Some(synced) { break synced }
+    }
+    imap_finish_sync(mut db, login, selected, name, move pulled)?
+}
+
+fn pull_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut result: Transfer)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let ImapListing { place, batch, revisit, changes: raw_changes, end, reset } =
+        imap_list_and_sync(mut db, mut link, login, "", mut result)?
+    let limit = imap_item_limit(login)
     let size: u64 = 0
-    let revisit: Vec<str> = if pulled.reset || login.head_only { [] } else { post.unreadable_due(mut db, login.account, place.key, wall_ms(), login.retry)? }
-    let changes = if login.item_limit != 0 { pull_imap_newest_first(pulled.page.changes) } else { pulled.page.changes.clone() }
+    let changes = if limit != 0 { pull_imap_newest_first(move raw_changes) } else { move raw_changes }
     let fetched: u64 = 0
     let paused = false
     for change in changes {
         match change {
             .Present { key, .. } => {
-                if login.item_limit != 0 && fetched >= login.item_limit { paused = true; break }
+                if limit != 0 && fetched >= limit { paused = true; break }
                 let item = imap_item(mut link, place, key, mut size)?
                 fetched += 1
                 batch.items.push(move item)
@@ -182,7 +233,7 @@ fn pull_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut 
                 }
             }
             .Removed(key) => {
-                if !pulled.reset { batch.items.push(post.SyncItem.Removed(key.clone())) }
+                if !reset { batch.items.push(post.SyncItem.Removed(key.clone())) }
                 if revisit.len() > 0 { skip_visited(mut revisit, key) }
             }
             _ => fail provider.ProviderError.Protocol
@@ -191,7 +242,7 @@ fn pull_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut 
     }
     if !paused {
         for key in revisit {
-            if login.item_limit != 0 && fetched >= login.item_limit { paused = true; break }
+            if limit != 0 && fetched >= limit { paused = true; break }
             let item = imap_item(mut link, place, key, mut size)?
             fetched += 1
             batch.items.push(move item)
@@ -203,7 +254,7 @@ fn pull_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut 
         result.complete = false
         return
     }
-    batch.end = pull_end(pulled.page.end)
+    batch.end = move end
     pull_items(mut db, batch, mut result)?
 }
 
