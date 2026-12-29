@@ -101,7 +101,7 @@ pub fn svc_register(profile_dir: str, version: str, url: str, secret: str, hooks
     if reg.hooks_url.len() > 0 { out.field_text("hooks_url", reg.hooks_url) }
     if reg.tunnel_url.len() > 0 { out.field_text("tunnel_url", reg.tunnel_url) }
     out.end_obj()
-    if !fs_write_atomic_0600(svc_path(profile_dir), out.finish()) { return .None }
+    if fs_write_atomic_0600_staged(svc_path(profile_dir), out.finish()) is .Failed { return .None }
     .Some(reg)
 }
 

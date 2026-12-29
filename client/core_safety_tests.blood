@@ -186,3 +186,1018 @@ test "parse_cgroup_pids_max distinguishes unlimited max from finite limits" {
     let _ = face_color("alice@example.invalid", false)
     let _ = face_color("alice@example.invalid", true)
 }
+
+priv struct SpyDiskState {
+    fs: std.sim.SimFs
+    fd_paths: Map<i32, str> = Map.new()
+    events: Vec<str> = []
+    fail_stat_path: str = ""
+    fail_stat_kind: std.sys.IoKind = .Denied
+    fail_read_path: str = ""
+    fail_read_kind: std.sys.IoKind = .Denied
+    fail_sync_path: str = ""
+    fail_sync_skip: u64 = 0
+    fail_sync_left: u64 = 0
+    fail_rename_to_path: str = ""
+    fail_remove_path: str = ""
+}
+
+priv shareable service SpyCtrl {
+    fn clear_events()
+    fn events() -> Vec<str>
+    fn clear_faults()
+    fn fail_stat(path: str, kind: std.sys.IoKind)
+    fn fail_read(path: str, kind: std.sys.IoKind)
+    fn fail_sync(path: str)
+    fn fail_sync_window(path: str, skip: u64, count: u64)
+    fn fail_rename_to(path: str)
+    fn fail_remove(path: str)
+}
+
+priv fn spy_norm(p: str) -> str {
+    std.sim.mem_tree_norm(p) ?? p.clone()
+}
+
+priv layer SpyDisk(): std.sim.Disk, SpyCtrl {
+    let st: std.sync.Shared<std.sync.Mutex<SpyDiskState>> = std.sync.Shared.new_mutex<SpyDiskState>(
+        SpyDiskState { fs: std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0, space: 0 }) }
+    )
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let got: Result<std.sim.SimOut, std.sys.IoError> = .Err(std.sys.io(.Invalid, ""))
+        std.sync.Shared.with_mutex<SpyDiskState, ()>(st, |mut m: SpyDiskState| {
+            match op {
+                .Stat { path } => {
+                    if m.fail_stat_path != "" && spy_norm(path) == spy_norm(m.fail_stat_path) {
+                        got = .Err(std.sys.io(m.fail_stat_kind, path))
+                        return
+                    }
+                }
+                .Read { path } => {
+                    if m.fail_read_path != "" && spy_norm(path) == spy_norm(m.fail_read_path) {
+                        got = .Err(std.sys.io(m.fail_read_kind, path))
+                        return
+                    }
+                }
+                .Sync { fd } => {
+                    let p = m.fd_paths.get_cloned(fd) ?? ""
+                    if m.fail_sync_left > 0 && m.fail_sync_path != "" && spy_norm(p) == spy_norm(m.fail_sync_path) {
+                        if m.fail_sync_skip > 0 {
+                            m.fail_sync_skip -= 1
+                        } else {
+                            if m.fail_sync_left != std.u64.MAX { m.fail_sync_left -= 1 }
+                            m.events.push("sync-fail:${spy_norm(p)}")
+                            got = .Err(std.sys.io(.Other { code: 5 }, p))
+                            return
+                        }
+                    }
+                }
+                .SyncAs { fd, .. } => {
+                    let p = m.fd_paths.get_cloned(fd) ?? ""
+                    if m.fail_sync_left > 0 && m.fail_sync_path != "" && spy_norm(p) == spy_norm(m.fail_sync_path) {
+                        if m.fail_sync_skip > 0 {
+                            m.fail_sync_skip -= 1
+                        } else {
+                            if m.fail_sync_left != std.u64.MAX { m.fail_sync_left -= 1 }
+                            m.events.push("sync-fail:${spy_norm(p)}")
+                            got = .Err(std.sys.io(.Other { code: 5 }, p))
+                            return
+                        }
+                    }
+                }
+                .Rename { to, .. } => {
+                    if m.fail_rename_to_path != "" && spy_norm(to) == spy_norm(m.fail_rename_to_path) {
+                        got = .Err(std.sys.io(.Other { code: 5 }, to))
+                        return
+                    }
+                }
+                .Remove { path } => {
+                    if m.fail_remove_path != "" && spy_norm(path) == spy_norm(m.fail_remove_path) {
+                        got = .Err(std.sys.io(.Other { code: 5 }, path))
+                        return
+                    }
+                }
+                _ => ()
+            }
+            let res: Result<std.sim.SimOut, std.sys.IoError> = try {
+                .Ok(std.sim.sim_fs_run(mut m.fs, op)?)
+            } catch { e => .Err(e) }
+            if res is .Ok(out) {
+                match op {
+                    .Open { path, .. } => {
+                        if out is .Fd { raw } { m.fd_paths.insert(raw, spy_norm(path)) }
+                    }
+                    .Sync { fd } => {
+                        let p = m.fd_paths.get_cloned(fd) ?? ""
+                        m.events.push("sync:${p}")
+                    }
+                    .SyncAs { fd, .. } => {
+                        let p = m.fd_paths.get_cloned(fd) ?? ""
+                        m.events.push("sync:${p}")
+                    }
+                    .Close { fd } => {
+                        let p = m.fd_paths.get_cloned(fd) ?? ""
+                        m.events.push("close:${p}")
+                        let _ = m.fd_paths.remove(fd)
+                    }
+                    .Rename { from, to } => {
+                        m.events.push("rename:${spy_norm(from)}->${spy_norm(to)}")
+                    }
+                    .Reset => {
+                        m.fd_paths.clear()
+                        m.events.clear()
+                    }
+                    _ => ()
+                }
+            }
+            got = res
+        })
+        match got { .Ok(v) => v, .Err(e) => fail e }
+    }
+    fn crash(seed: u64) {
+        std.sync.Shared.with_mutex<SpyDiskState, ()>(st, |mut m: SpyDiskState| {
+            std.sim.sim_fs_crash(mut m.fs, seed)
+            m.fd_paths.clear()
+        })
+    }
+    fn crash_from(mut t: std.Tape) {
+        std.sync.Shared.with_mutex<SpyDiskState, ()>(st, |mut m: SpyDiskState| {
+            std.sim.sim_fs_crash_from(mut m.fs, mut t)
+            m.fd_paths.clear()
+        })
+    }
+    fn faults(f: std.sim.SimFsFaults) {
+        std.sync.Shared.with_mutex<SpyDiskState, ()>(st, |mut m: SpyDiskState| {
+            m.fs.faults = f
+        })
+    }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        let f = std.sim.sim_fs_faults_from(mut t, max_eio_op, max_space)
+        std.sync.Shared.with_mutex<SpyDiskState, ()>(st, |mut m: SpyDiskState| {
+            m.fs.faults = f
+        })
+    }
+    fn clear_events() {
+        std.sync.Shared.with_mutex<SpyDiskState, ()>(st, |mut m: SpyDiskState| { m.events.clear() })
+    }
+    fn events() -> Vec<str> {
+        let out: Vec<str> = []
+        std.sync.Shared.with_mutex<SpyDiskState, ()>(st, |mut m: SpyDiskState| { out = m.events.clone() })
+        out
+    }
+    fn clear_faults() {
+        std.sync.Shared.with_mutex<SpyDiskState, ()>(st, |mut m: SpyDiskState| {
+            m.fail_stat_path = ""
+            m.fail_read_path = ""
+            m.fail_sync_path = ""
+            m.fail_sync_skip = 0
+            m.fail_sync_left = 0
+            m.fail_rename_to_path = ""
+            m.fail_remove_path = ""
+        })
+    }
+    fn fail_stat(path: str, kind: std.sys.IoKind) {
+        std.sync.Shared.with_mutex<SpyDiskState, ()>(st, |mut m: SpyDiskState| {
+            m.fail_stat_path = path.clone()
+            m.fail_stat_kind = kind
+        })
+    }
+    fn fail_read(path: str, kind: std.sys.IoKind) {
+        std.sync.Shared.with_mutex<SpyDiskState, ()>(st, |mut m: SpyDiskState| {
+            m.fail_read_path = path.clone()
+            m.fail_read_kind = kind
+        })
+    }
+    fn fail_sync(path: str) {
+        std.sync.Shared.with_mutex<SpyDiskState, ()>(st, |mut m: SpyDiskState| {
+            m.fail_sync_path = path.clone()
+            m.fail_sync_skip = 0
+            m.fail_sync_left = std.u64.MAX
+        })
+    }
+    fn fail_sync_window(path: str, skip: u64, count: u64) {
+        std.sync.Shared.with_mutex<SpyDiskState, ()>(st, |mut m: SpyDiskState| {
+            m.fail_sync_path = path.clone()
+            m.fail_sync_skip = skip
+            m.fail_sync_left = count
+        })
+    }
+    fn fail_rename_to(path: str) {
+        std.sync.Shared.with_mutex<SpyDiskState, ()>(st, |mut m: SpyDiskState| {
+            m.fail_rename_to_path = path.clone()
+        })
+    }
+    fn fail_remove(path: str) {
+        std.sync.Shared.with_mutex<SpyDiskState, ()>(st, |mut m: SpyDiskState| {
+            m.fail_remove_path = path.clone()
+        })
+    }
+}
+
+priv fn spy_find_event(events: Vec<str>, needle: str, from: u64) -> Option<u64> {
+    for i in from..events.len() {
+        if events[i] == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn spy_has_durable_rename(events: Vec<str>, dst: str, parent: str) -> bool {
+    let suffix = "->${spy_norm(dst)}"
+    let ren_idx: Option<u64> = .None
+    let tmp = ""
+    for i in 0..events.len() {
+        let ev = events[i].clone()
+        if ev.starts_with("rename:") && ev.ends_with(suffix) {
+            ren_idx = .Some(i)
+            tmp = ev[7..ev.len() - suffix.len()].clone()
+        }
+    }
+    let .Some(ri) = ren_idx else { return false }
+    let .Some(si) = spy_find_event(events, "sync:${tmp}", 0) else { return false }
+    let .Some(ci) = spy_find_event(events, "close:${tmp}", si + 1) else { return false }
+    if !(si < ci && ci < ri) { return false }
+    spy_find_event(events, "sync:${spy_norm(parent)}", ri + 1) is .Some(_)
+}
+
+priv fn dirty_draft_shell(subject: str, body: str) -> Shell {
+    let s = start()
+    s.dir.loaded = true
+    s.dir.accounts.push(Account { id: "a", can_draft: true })
+    s.draft.open = true
+    s.draft.account = "a"
+    s.draft.id = "d-live"
+    s.draft.revision = 2
+    s.draft.dirty = true
+    s.draft.subject.set(subject.clone())
+    scribe.set_text(mut s.draft.body, body.clone())
+    s
+}
+
+priv fn sim_write_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.slice.to_vec(data))?
+}
+
+test "crash_draft preserves unreadable, corrupt, empty, oversized, and non-file drafts (#138)" {
+    provide { SpyDisk, std.sys.SimFs } {
+        let settings = "/prof/mail.sqlite3.json"
+        let draft = "/prof/unsaved-draft.json"
+        let prev = "/prof/unsaved-draft.prev.json"
+        let valid_saved = "{\"id\":\"d-old\",\"account\":\"a\",\"subject\":\"Keep me\",\"body\":\"precious\",\"revision\":1,\"at_ms\":10}"
+        let dirty = dirty_draft_shell("New", "overwrite attempt")
+
+        // 1. stat Denied / EIO and read Denied / EIO
+        for mode: u64 in 0..4 {
+            let _ = std.sim.Disk.run(.Reset)?
+            SpyCtrl.clear_faults()
+            std.sys.Fs.make_dir_all("/prof")?
+            sim_write_bytes(draft, std.bytes.of_str(valid_saved).view_of())?
+            if mode == 0 { SpyCtrl.fail_stat(draft, .Denied) }
+            if mode == 1 { SpyCtrl.fail_stat(draft, .Other { code: 5 }) }
+            if mode == 2 { SpyCtrl.fail_read(draft, .Denied) }
+            if mode == 3 { SpyCtrl.fail_read(draft, .Other { code: 5 }) }
+            let cd = crash_draft_open(settings, true)
+            assert cd is .Open { primary: .Locked, .. }
+            SpyCtrl.clear_faults()
+            cd.flush_now()
+            crash_draft_turn(mut cd, dirty, 5000, false)
+            crash_draft_clear(mut cd)
+            assert std.sys.Fs.read_text(draft)? == valid_saved
+        }
+
+        // 2. Invalid UTF-8
+        {
+            let _ = std.sim.Disk.run(.Reset)?
+            std.sys.Fs.make_dir_all("/prof")?
+            let bad_utf8: [u8; 3] = [0xFF, 0xFE, 0xFD]
+            sim_write_bytes(draft, bad_utf8)?
+            let cd = crash_draft_open(settings, true)
+            crash_draft_turn(mut cd, dirty, 5000, false)
+            crash_draft_clear(mut cd)
+            assert std.sys.Fs.read(draft)? == std.slice.to_vec(bad_utf8)
+        }
+
+        // 3. Invalid JSON, non-object JSON, and 0-byte file (matches SettingsStore)
+        let bad_texts: [str; 3] = ["{not valid json", "[]", ""]
+        for raw in bad_texts {
+            let _ = std.sim.Disk.run(.Reset)?
+            std.sys.Fs.make_dir_all("/prof")?
+            sim_write_bytes(draft, std.bytes.of_str(raw).view_of())?
+            let cd = crash_draft_open(settings, true)
+            crash_draft_turn(mut cd, dirty, 5000, false)
+            crash_draft_clear(mut cd)
+            assert std.sys.Fs.exists(draft)?
+            assert std.sys.Fs.read_text(draft)? == raw
+        }
+
+        // 4. Oversized file (> CRASH_DRAFT_MAX)
+        {
+            let _ = std.sim.Disk.run(.Reset)?
+            std.sys.Fs.make_dir_all("/prof")?
+            let fd = std.sys.Fs.open(draft, .CreateNew)?
+            {
+                errdefer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.truncate(fd, CRASH_DRAFT_MAX + 1)?
+            }
+            std.sys.Fs.close(move fd)?
+            let cd = crash_draft_open(settings, true)
+            crash_draft_turn(mut cd, dirty, 5000, false)
+            crash_draft_clear(mut cd)
+            assert std.sys.Fs.stat(draft)?.len == CRASH_DRAFT_MAX + 1
+        }
+
+        // 5. Non-file (directory at unsaved-draft.json)
+        {
+            let _ = std.sim.Disk.run(.Reset)?
+            std.sys.Fs.make_dir_all(draft)?
+            let cd = crash_draft_open(settings, true)
+            crash_draft_turn(mut cd, dirty, 5000, false)
+            crash_draft_clear(mut cd)
+            assert std.sys.Fs.stat(draft)?.kind is .Dir
+        }
+
+        // 6. Unreadable / corrupt unsaved-draft.prev.json is preserved when parking a conflicting draft
+        for mode: u64 in 0..4 {
+            let _ = std.sim.Disk.run(.Reset)?
+            SpyCtrl.clear_faults()
+            std.sys.Fs.make_dir_all("/prof")?
+            sim_write_bytes(draft, std.bytes.of_str(valid_saved).view_of())?
+            let prev_sentinel = if mode == 2 { "{corrupt prev" } else if mode == 3 { "" } else { "keep-prev" }
+            sim_write_bytes(prev, std.bytes.of_str(prev_sentinel).view_of())?
+            if mode == 0 { SpyCtrl.fail_stat(prev, .Denied) }
+            if mode == 1 { SpyCtrl.fail_read(prev, .Denied) }
+            let cd = crash_draft_open(settings, true)
+            SpyCtrl.clear_faults()
+            let s = dirty_draft_shell("Conflicting", "open draft")
+            let _ = crash_draft_restore(mut cd, mut s)
+            crash_draft_turn(mut cd, s, 5000, false)
+            crash_draft_clear(mut cd)
+            assert std.sys.Fs.read_text(prev)? == prev_sentinel
+            assert std.sys.Fs.read_text(draft)? == valid_saved
+        }
+
+        // 7. Identical open draft drops redundant primary without deleting corrupt prev
+        {
+            let _ = std.sim.Disk.run(.Reset)?
+            std.sys.Fs.make_dir_all("/prof")?
+            sim_write_bytes(draft, std.bytes.of_str(valid_saved).view_of())?
+            sim_write_bytes(prev, std.bytes.of_str("{corrupt prev").view_of())?
+            let cd = crash_draft_open(settings, true)
+            let s = dirty_draft_shell("Keep me", "precious")
+            s.draft.id = "d-old"
+            s.draft.revision = 5
+            s.draft.dirty = false
+            let _ = crash_draft_restore(mut cd, mut s)
+            assert !std.sys.Fs.exists(draft)?
+            assert std.sys.Fs.read_text(prev)? == "{corrupt prev"
+        }
+
+        // 8. NotFound and valid empty-content JSON object still enable normal backups
+        for mode: u64 in 0..3 {
+            let _ = std.sim.Disk.run(.Reset)?
+            std.sys.Fs.make_dir_all("/prof")?
+            if mode == 1 { sim_write_bytes(draft, std.bytes.of_str("{}").view_of())? }
+            if mode == 2 { sim_write_bytes(draft, std.bytes.of_str("{\"id\":\"\",\"subject\":\"\",\"body\":\"\"}").view_of())? }
+            let cd = crash_draft_open(settings, true)
+            assert !std.sys.Fs.exists(draft)?
+            crash_draft_turn(mut cd, dirty, 5000, false)
+            assert std.sys.Fs.exists(draft)?
+            assert std.sys.Fs.read_text(draft)?.contains("overwrite attempt")
+            crash_draft_clear(mut cd)
+            assert !std.sys.Fs.exists(draft)?
+        }
+    }
+}
+
+test "atomic writers and migration copies sync files before rename and parent dirs after (#139)" {
+    provide { SpyDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/prof")?
+        std.sys.Fs.make_dir_all("/src/pics/sub")?
+        std.sys.Fs.make_dir_all("/dst")?
+
+        // 1. crash_draft_turn (+ flush_now bypasses debounce and retries after SyncDir failure)
+        let cd = crash_draft_open("/prof/mail.sqlite3.json", true)
+        let dirty = dirty_draft_shell("Subj", "Body")
+        SpyCtrl.clear_events()
+        crash_draft_turn(mut cd, dirty, 5000, false)
+        assert spy_has_durable_rename(SpyCtrl.events(), "/prof/unsaved-draft.json", "/prof")
+        dirty.draft.subject.set("Subj2")
+        cd.flush_now()
+        SpyCtrl.fail_sync("/prof")
+        crash_draft_turn(mut cd, dirty, 5001, false)
+        SpyCtrl.clear_faults()
+        assert std.sys.Fs.read_text("/prof/unsaved-draft.json")?.contains("Subj2")
+        SpyCtrl.clear_events()
+        crash_draft_turn(mut cd, dirty, 8000, false)
+        assert spy_has_durable_rename(SpyCtrl.events(), "/prof/unsaved-draft.json", "/prof")
+
+        // 2. save_settings
+        let s = start()
+        let st = load_settings(mut s, "/prof/mail.sqlite3.json")
+        s.prefs.dark = !s.prefs.dark
+        SpyCtrl.clear_events()
+        assert save_settings(mut st, s)
+        assert spy_has_durable_rename(SpyCtrl.events(), "/prof/mail.sqlite3.json", "/prof")
+
+        // 3. save_settings updates baseline when rename succeeded but parent dir sync failed
+        s.prefs.dark = !s.prefs.dark
+        let expected = prefs_json(s)
+        SpyCtrl.fail_sync("/prof")
+        assert !save_settings(mut st, s)
+        SpyCtrl.clear_faults()
+        assert std.sys.Fs.read_text("/prof/mail.sqlite3.json")? == expected
+        assert match st { .Writable { last, .. } => last == expected, _ => false }
+
+        // 4. fs_write_atomic_0600 (+ hard-link safety)
+        sim_write_bytes("/prof/a.json", std.bytes.of_str("old").view_of())?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("/prof/a.json"), std.path.OsPath.from_str("/prof/b.json"))?
+        SpyCtrl.clear_events()
+        assert fs_write_atomic_0600("/prof/a.json", "new")
+        assert spy_has_durable_rename(SpyCtrl.events(), "/prof/a.json", "/prof")
+        assert std.sys.Fs.read_text("/prof/a.json")? == "new"
+        assert std.sys.Fs.read_text("/prof/b.json")? == "old"
+
+        // 5. fs_write_new_0600
+        SpyCtrl.clear_events()
+        assert fs_write_new_0600("/prof/new.vcf", "BEGIN:VCARD") is .Ok(())
+        let new_ev = SpyCtrl.events()
+        let .Some(nsi) = spy_find_event(new_ev, "sync:${spy_norm("/prof/new.vcf")}", 0) else { assert false; return }
+        let .Some(nci) = spy_find_event(new_ev, "close:${spy_norm("/prof/new.vcf")}", nsi + 1) else { assert false; return }
+        assert spy_find_event(new_ev, "sync:${spy_norm("/prof")}", nci + 1) is .Some(_)
+
+        // 6. cm_copy_entry_atomic (file)
+        sim_write_bytes("/src/mail.sqlite3.json", std.bytes.of_str("{\"dark\":true}").view_of())?
+        SpyCtrl.clear_events()
+        assert cm_copy_entry_atomic("/src/mail.sqlite3.json", "/dst/mail.sqlite3.json")
+        assert spy_has_durable_rename(SpyCtrl.events(), "/dst/mail.sqlite3.json", "/dst")
+
+        // 7. cm_copy_entry_atomic (directory with nested subdir + file)
+        sim_write_bytes("/src/pics/sub/img.png", std.bytes.of_str("png-bytes").view_of())?
+        SpyCtrl.clear_events()
+        assert cm_copy_entry_atomic("/src/pics", "/dst/pics")
+        let dir_ev = SpyCtrl.events()
+        let .Some(fsi) = spy_find_event(dir_ev, "sync:${spy_norm("/dst/pics.migrating/sub/img.png")}", 0) else { assert false; return }
+        let .Some(ssi) = spy_find_event(dir_ev, "sync:${spy_norm("/dst/pics.migrating/sub")}", fsi + 1) else { assert false; return }
+        let .Some(dsi) = spy_find_event(dir_ev, "sync:${spy_norm("/dst/pics.migrating")}", ssi + 1) else { assert false; return }
+        let .Some(dri) = spy_find_event(dir_ev, "rename:${spy_norm("/dst/pics.migrating")}->${spy_norm("/dst/pics")}", dsi + 1) else { assert false; return }
+        assert spy_find_event(dir_ev, "sync:${spy_norm("/dst")}", dri + 1) is .Some(_)
+
+        // 8. post.migrate_prefs_write_status
+        let mp = post.MigratedPrefs { found: true, entries: [("dark", "true")] }
+        SpyCtrl.clear_events()
+        let (mp_ok, _) = post.migrate_prefs_write_status("/dst/migrated.sqlite3", mp)
+        assert mp_ok
+        assert spy_has_durable_rename(SpyCtrl.events(), "/dst/migrated.sqlite3.json", "/dst")
+    }
+}
+
+priv layer SettingsCutTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/prof")?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+        let s = start()
+        s.prefs.dark = false
+        std.sys.Fs.write("/prof/mail.sqlite3.json", std.slice.to_vec(std.bytes.of_str(prefs_json(s)).view_of()))?
+    }
+    fn run() fails { std.sys.IoError } {
+        let s = start()
+        let st = load_settings(mut s, "/prof/mail.sqlite3.json")
+        s.prefs.dark = true
+        if !save_settings(mut st, s) { fail std.sys.io(.Other { code: 5 }, "/prof/mail.sqlite3.json") }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let raw = try { std.sys.Fs.read_text("/prof/mail.sqlite3.json")? } catch { _ => return false }
+        let s_old = start()
+        s_old.prefs.dark = false
+        let s_new = start()
+        s_new.prefs.dark = true
+        if raw != prefs_json(s_old) && raw != prefs_json(s_new) { return false }
+        let s = start()
+        let st = load_settings(mut s, "/prof/mail.sqlite3.json")
+        st is .Writable { .. }
+    }
+}
+
+priv layer DraftCutTarget: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/prof")?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+        let old = "{\"id\":\"d1\",\"account\":\"a\",\"subject\":\"Old\",\"body\":\"old-body\",\"revision\":1,\"at_ms\":1}"
+        std.sys.Fs.write("/prof/unsaved-draft.json", std.slice.to_vec(std.bytes.of_str(old).view_of()))?
+    }
+    fn run() fails { std.sys.IoError } {
+        let cd = crash_draft_open("/prof/mail.sqlite3.json", true)
+        let s = dirty_draft_shell("Old", "old-body")
+        s.draft.id = "d1"
+        s.draft.revision = 1
+        s.draft.dirty = false
+        let _ = crash_draft_restore(mut cd, mut s)
+        s.draft.subject.set("New")
+        scribe.set_text(mut s.draft.body, "new-body")
+        s.draft.dirty = true
+        crash_draft_turn(mut cd, s, 5000, false)
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let text = try { std.sys.Fs.read_text("/prof/unsaved-draft.json")? } catch { _ => return false }
+        let v = try { std.json.decode_value_bytes(text, 8)? } catch { std.json.Bad { .. } => return false }
+        let subj = word(v, "subject")
+        subj == "Old" || subj == "New"
+    }
+}
+
+test "SimFs crash-cut sweep never leaves settings locked or destroys prior draft (#139)" {
+    provide { std.sim.SimDisk, std.sys.SimFs, SettingsCutTarget } {
+        let sw = std.sim.sim_fs_cut_sweep()?
+        assert sw.baseline()
+        assert sw.passed()
+    }
+    provide { std.sim.SimDisk, std.sys.SimFs, DraftCutTarget } {
+        let sw = std.sim.sim_fs_cut_sweep()?
+        assert sw.baseline()
+        assert sw.passed()
+    }
+    // Completed migration copy and migrate_prefs survive power loss across crash seeds.
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        for seed: u64 in 0..8 {
+            let _ = std.sim.Disk.run(.Reset)?
+            std.sys.Fs.make_dir_all("/src/pics/sub")?
+            std.sys.Fs.make_dir_all("/dst")?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+            sim_write_bytes("/src/mail.sqlite3.json", std.bytes.of_str("{\"dark\":true}").view_of())?
+            sim_write_bytes("/src/pics/sub/a.png", std.bytes.of_str("img").view_of())?
+            assert cm_copy_entry_atomic("/src/mail.sqlite3.json", "/dst/mail.sqlite3.json")
+            assert cm_copy_entry_atomic("/src/pics", "/dst/pics")
+            let mp = post.MigratedPrefs { found: true, entries: [("dark", "true")] }
+            let (ok, _) = post.migrate_prefs_write_status("/dst/m.sqlite3", mp)
+            assert ok
+            std.sim.Disk.crash(seed)
+            assert std.sys.Fs.read_text("/dst/mail.sqlite3.json")? == "{\"dark\":true}"
+            assert std.sys.Fs.read_text("/dst/pics/sub/a.png")? == "img"
+            assert std.sys.Fs.read_text("/dst/m.sqlite3.json")?.contains("\"dark\":true")
+        }
+    }
+}
+test "crash_draft locks primary independently, reconciles unsynced parking, and keeps deferred without account" {
+    provide { SpyDisk, std.sys.SimFs } {
+        let settings = "/prof/mail.sqlite3.json"
+        let draft = "/prof/unsaved-draft.json"
+        let prev = "/prof/unsaved-draft.prev.json"
+        let valid_prev = "{\"id\":\"d-prev\",\"account\":\"a\",\"subject\":\"Prev\",\"body\":\"prev-body\",\"revision\":1,\"at_ms\":10}"
+        let valid_cur = "{\"id\":\"d-cur\",\"account\":\"a\",\"subject\":\"Cur\",\"body\":\"cur-body\",\"revision\":1,\"at_ms\":20}"
+
+        // 1. Unreadable/corrupt primary stays locked while a valid previous draft is still recovered.
+        {
+            let _ = std.sim.Disk.run(.Reset)?
+            std.sys.Fs.make_dir_all("/prof")?
+            sim_write_bytes(draft, std.bytes.of_str("{corrupt primary").view_of())?
+            sim_write_bytes(prev, std.bytes.of_str(valid_prev).view_of())?
+            let cd = crash_draft_open(settings, true)
+            assert cd is .Open { primary: .Locked, prev: .Deferred { .. } }
+            let s = start()
+            s.dir.loaded = true
+            s.dir.accounts.push(Account { id: "a", can_draft: true })
+            assert crash_draft_restore(mut cd, mut s)
+            // Retained on disk while BeginDraft/autosave is still pending because primary is locked.
+            assert cd is .Open { primary: .Locked, prev: .Retained { .. } }
+            assert std.sys.Fs.read_text(prev)? == valid_prev
+            assert std.sys.Fs.read_text(draft)? == "{corrupt primary"
+            crash_draft_turn(mut cd, s, 5000, false)
+            assert std.sys.Fs.read_text(prev)? == valid_prev
+            assert std.sys.Fs.read_text(draft)? == "{corrupt primary"
+            // Once the draft is saved (assigned an id, no longer busy/dirty), prev is released.
+            s.draft.id = "d-saved"
+            s.draft.busy = false
+            s.draft.dirty = false
+            crash_draft_turn(mut cd, s, 8000, false)
+            assert !std.sys.Fs.exists(prev)?
+            assert cd is .Open { primary: .Locked, prev: .Free { .. } }
+            crash_draft_clear(mut cd)
+            assert std.sys.Fs.read_text(draft)? == "{corrupt primary"
+        }
+
+        // 2a. Parking rename succeeds but sync_dir fails -> retry while open promotes to Deferred and drops primary.
+        {
+            let _ = std.sim.Disk.run(.Reset)?
+            std.sys.Fs.make_dir_all("/prof")?
+            sim_write_bytes(draft, std.bytes.of_str(valid_cur).view_of())?
+            let cd = crash_draft_open(settings, true)
+            let s = dirty_draft_shell("Open", "conflicting")
+            SpyCtrl.fail_sync("/prof")
+            assert !crash_draft_restore(mut cd, mut s)
+            SpyCtrl.clear_faults()
+            assert cd is .Open { prev: .ParkingUnsynced { .. }, .. }
+            assert std.sys.Fs.exists(draft)?
+            assert std.sys.Fs.exists(prev)?
+            SpyCtrl.clear_events()
+            assert !crash_draft_restore(mut cd, mut s)
+            assert cd is .Open { prev: .Deferred { .. }, .. }
+            assert !std.sys.Fs.exists(draft)?
+            assert std.sys.Fs.read_text(prev)?.contains("cur-body")
+            assert spy_find_event(SpyCtrl.events(), "sync:${spy_norm("/prof")}", 0) is .Some(_)
+        }
+
+        // 2b. Parking rename succeeds but sync_dir fails -> closing composer reconciles duplicate prev before restore.
+        {
+            let _ = std.sim.Disk.run(.Reset)?
+            std.sys.Fs.make_dir_all("/prof")?
+            sim_write_bytes(draft, std.bytes.of_str(valid_cur).view_of())?
+            let cd = crash_draft_open(settings, true)
+            let s = dirty_draft_shell("Open", "conflicting")
+            SpyCtrl.fail_sync("/prof")
+            assert !crash_draft_restore(mut cd, mut s)
+            SpyCtrl.clear_faults()
+            assert std.sys.Fs.exists(prev)?
+            s.draft.open = false
+            s.draft.dirty = false
+            assert crash_draft_restore(mut cd, mut s)
+            assert !std.sys.Fs.exists(prev)?
+            assert cd is .Open { prev: .Free { .. }, .. }
+        }
+
+        // 3. Deferred recovery with no draft-capable account retains both payload and disk file.
+        {
+            let _ = std.sim.Disk.run(.Reset)?
+            std.sys.Fs.make_dir_all("/prof")?
+            sim_write_bytes(prev, std.bytes.of_str(valid_prev).view_of())?
+            let cd = crash_draft_open(settings, true)
+            let s = start()
+            s.dir.loaded = true
+            assert !crash_draft_restore(mut cd, mut s)
+            assert std.sys.Fs.read_text(prev)? == valid_prev
+            assert cd is .Open { prev: .Deferred { .. }, .. }
+            s.dir.accounts.push(Account { id: "a", can_draft: true })
+            assert crash_draft_restore(mut cd, mut s)
+            assert cd is .Open { prev: .Retained { .. }, .. }
+            assert std.sys.Fs.exists(prev)?
+            // A durable primary backup releases the retained previous copy.
+            crash_draft_turn(mut cd, s, 5000, false)
+            assert std.sys.Fs.exists(draft)?
+            assert !std.sys.Fs.exists(prev)?
+            assert cd is .Open { prev: .Free { .. }, .. }
+        }
+
+        // 4. Duplicate primary and prev snapshots on restart reconcile via ParkingUnsynced;
+        //    distinct snapshots (different at_ms) remain separate.
+        {
+            let _ = std.sim.Disk.run(.Reset)?
+            std.sys.Fs.make_dir_all("/prof")?
+            sim_write_bytes(draft, std.bytes.of_str(valid_cur).view_of())?
+            sim_write_bytes(prev, std.bytes.of_str(valid_cur).view_of())?
+            let cd = crash_draft_open(settings, true)
+            assert cd is .Open { prev: .ParkingUnsynced { .. }, .. }
+            let s = dirty_draft_shell("Live", "live-body")
+            assert !crash_draft_restore(mut cd, mut s)
+            assert cd is .Open { prev: .Deferred { .. }, .. }
+            assert !std.sys.Fs.exists(draft)?
+            crash_draft_turn(mut cd, s, 5000, false)
+            assert std.sys.Fs.read_text(draft)?.contains("live-body")
+
+            // Without a conflicting composer, duplicate prev is dropped and recovery opens once.
+            let _ = std.sim.Disk.run(.Reset)?
+            std.sys.Fs.make_dir_all("/prof")?
+            sim_write_bytes(draft, std.bytes.of_str(valid_cur).view_of())?
+            sim_write_bytes(prev, std.bytes.of_str(valid_cur).view_of())?
+            let cd2 = crash_draft_open(settings, true)
+            let s2 = start()
+            s2.dir.loaded = true
+            s2.dir.accounts.push(Account { id: "a", can_draft: true })
+            assert crash_draft_restore(mut cd2, mut s2)
+            assert !std.sys.Fs.exists(prev)?
+            assert cd2 is .Open { prev: .Free { .. }, .. }
+
+            // Distinct timestamp stays Deferred rather than being collapsed.
+            let _ = std.sim.Disk.run(.Reset)?
+            std.sys.Fs.make_dir_all("/prof")?
+            let diff_ts = "{\"id\":\"d-cur\",\"account\":\"a\",\"subject\":\"Cur\",\"body\":\"cur-body\",\"revision\":1,\"at_ms\":21}"
+            sim_write_bytes(draft, std.bytes.of_str(valid_cur).view_of())?
+            sim_write_bytes(prev, std.bytes.of_str(diff_ts).view_of())?
+            let cd3 = crash_draft_open(settings, true)
+            assert cd3 is .Open { prev: .Deferred { .. }, .. }
+        }
+
+        // 5. Pending + ParkingUnsynced with no draft-capable account retains both slots and files.
+        {
+            let _ = std.sim.Disk.run(.Reset)?
+            std.sys.Fs.make_dir_all("/prof")?
+            sim_write_bytes(draft, std.bytes.of_str(valid_cur).view_of())?
+            let cd = crash_draft_open(settings, true)
+            let s = start()
+            s.dir.loaded = true
+            s.prefs_open = true
+            SpyCtrl.fail_sync("/prof")
+            assert !crash_draft_restore(mut cd, mut s)
+            SpyCtrl.clear_faults()
+            assert cd is .Open { prev: .ParkingUnsynced { .. }, .. }
+            s.prefs_open = false
+            assert !crash_draft_restore(mut cd, mut s)
+            assert cd is .Open { prev: .ParkingUnsynced { .. }, .. }
+            assert std.sys.Fs.read_text(draft)? == valid_cur
+            assert std.sys.Fs.exists(prev)?
+            s.dir.accounts.push(Account { id: "a", can_draft: true })
+            assert crash_draft_restore(mut cd, mut s)
+            assert !std.sys.Fs.exists(prev)?
+        }
+    }
+}
+
+test "fs_write_atomic_0600_staged and fs_create_dir_0700_durable report and persist durability" {
+    provide { SpyDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/base")?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+
+        // Staged atomic write distinguishes PublishedUnsynced from Durable and Failed.
+        assert fs_write_atomic_0600_staged("/base/hooks.json", "v1") is .Durable
+        SpyCtrl.fail_sync("/base")
+        assert fs_write_atomic_0600_staged("/base/hooks.json", "v2") is .PublishedUnsynced
+        SpyCtrl.clear_faults()
+        assert std.sys.Fs.read_text("/base/hooks.json")? == "v2"
+        assert fs_write_atomic_0600_staged("/missing-dir/hooks.json", "v3") is .Failed
+
+        // Nested missing ancestors and relative leaf each sync every newly created entry's parent.
+        SpyCtrl.clear_events()
+        fs_create_dir_0700_durable("/base/a/b/profile")?
+        let ev = SpyCtrl.events()
+        let .Some(i0) = spy_find_event(ev, "sync:${spy_norm("/base")}", 0) else { assert false; return }
+        let .Some(i1) = spy_find_event(ev, "sync:${spy_norm("/base/a")}", i0 + 1) else { assert false; return }
+        assert spy_find_event(ev, "sync:${spy_norm("/base/a/b")}", i1 + 1) is .Some(_)
+        std.sim.Disk.crash(0)
+        assert std.sys.Fs.stat("/base/a/b/profile")?.kind is .Dir
+
+        SpyCtrl.clear_events()
+        fs_create_dir_0700_durable("relprof")?
+        assert spy_find_event(SpyCtrl.events(), "sync:${spy_norm(".")}", 0) is .Some(_)
+        std.sim.Disk.crash(1)
+        assert std.sys.Fs.stat("relprof")?.kind is .Dir
+    }
+}
+
+test "crash_draft reconciles unsynced primary replacement of retained prev on reopen" {
+    provide { SpyDisk, std.sys.SimFs } {
+        let settings = "/prof/mail.sqlite3.json"
+        let draft = "/prof/unsaved-draft.json"
+        let prev = "/prof/unsaved-draft.prev.json"
+        let valid_prev = "{\"id\":\"d-prev\",\"account\":\"a\",\"subject\":\"Prev\",\"body\":\"prev-body\",\"revision\":1,\"at_ms\":10}"
+        let other_prev = "{\"id\":\"d-prev\",\"account\":\"a\",\"subject\":\"Prev\",\"body\":\"prev-body\",\"revision\":1,\"at_ms\":11}"
+
+        // 1. Restore lone prev, fail primary parent-dir sync, reopen with both files visible.
+        std.sys.Fs.make_dir_all("/prof")?
+        sim_write_bytes(prev, std.bytes.of_str(valid_prev).view_of())?
+        let cd = crash_draft_open(settings, true)
+        let s = start()
+        s.dir.loaded = true
+        s.dir.accounts.push(Account { id: "a", can_draft: true })
+        assert crash_draft_restore(mut cd, mut s)
+        assert cd is .Open { prev: .Retained { .. }, .. }
+        s.draft.id = "d-new"
+        s.draft.revision = 0
+        scribe.set_text(mut s.draft.body, "prev-body edited")
+        s.draft.dirty = true
+        SpyCtrl.fail_sync("/prof")
+        crash_draft_turn(mut cd, s, 5000, false)
+        SpyCtrl.clear_faults()
+        assert cd is .Open { prev: .Retained { .. }, .. }
+        assert std.sys.Fs.exists(draft)?
+        assert std.sys.Fs.exists(prev)?
+        let replacement_json = std.sys.Fs.read_text(draft)?
+        assert replacement_json.contains("prev-body edited")
+
+        // Reopen before retry: linked prev is marked Superseded, not Deferred.
+        let cd2 = crash_draft_open(settings, true)
+        assert cd2 is .Open { prev: .Superseded { .. }, .. }
+        let s2 = start()
+        s2.dir.loaded = true
+        s2.dir.accounts.push(Account { id: "a", can_draft: true })
+        // If parent-dir sync still fails, keep both files and wait rather than dropping prev.
+        SpyCtrl.fail_sync("/prof")
+        assert !crash_draft_restore(mut cd2, mut s2)
+        SpyCtrl.clear_faults()
+        assert cd2 is .Open { prev: .Superseded { .. }, .. }
+        assert std.sys.Fs.exists(draft)?
+        assert std.sys.Fs.exists(prev)?
+        // Once sync succeeds, primary is synced, superseded prev is removed, and recovery opens once.
+        SpyCtrl.clear_events()
+        assert crash_draft_restore(mut cd2, mut s2)
+        assert spy_find_event(SpyCtrl.events(), "sync:${spy_norm("/prof")}", 0) is .Some(_)
+        assert !std.sys.Fs.exists(prev)?
+        assert cd2 is .Open { prev: .Free { .. }, .. }
+        assert scribe.text(s2.draft.body) == "prev-body edited"
+        // Closing the recovered draft does not reopen the superseded prev snapshot.
+        s2.draft.open = false
+        s2.draft.busy = false
+        s2.draft.dirty = false
+        s2.draft.discarded = true
+        crash_draft_turn(mut cd2, s2, 8000, false)
+        assert !std.sys.Fs.exists(draft)?
+        assert !crash_draft_restore(mut cd2, mut s2)
+
+        // 2. Reopening with a conflicting draft parks the newer replacement, not the old prev.
+        let _ = std.sim.Disk.run(.Reset)?
+        std.sys.Fs.make_dir_all("/prof")?
+        sim_write_bytes(draft, std.bytes.of_str(replacement_json).view_of())?
+        sim_write_bytes(prev, std.bytes.of_str(valid_prev).view_of())?
+        let cd3 = crash_draft_open(settings, true)
+        assert cd3 is .Open { prev: .Superseded { .. }, .. }
+        let s3 = dirty_draft_shell("Live", "live-body")
+        assert !crash_draft_restore(mut cd3, mut s3)
+        assert cd3 is .Open { prev: .Deferred { .. }, .. }
+        assert !std.sys.Fs.exists(draft)?
+        assert std.sys.Fs.read_text(prev)?.contains("prev-body edited")
+
+        // 3. A distinct prev snapshot (different at_ms) is not merged by replaces_prev.
+        let _ = std.sim.Disk.run(.Reset)?
+        std.sys.Fs.make_dir_all("/prof")?
+        sim_write_bytes(draft, std.bytes.of_str(replacement_json).view_of())?
+        sim_write_bytes(prev, std.bytes.of_str(other_prev).view_of())?
+        let cd4 = crash_draft_open(settings, true)
+        assert cd4 is .Open { prev: .Deferred { .. }, .. }
+    }
+}
+
+test "cm_copy_agents_0600 and cm_publish_preview_db propagate PublishedUnsynced" {
+    provide { SpyDisk, std.sys.SimFs } {
+        // 1. cm_copy_agents_0600 reports Skipped, Failed, PublishedUnsynced, and Copied distinctly.
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.Fs.make_dir_all("/dst")?
+        assert cm_copy_agents_0600("/src", "/dst") is .Skipped
+        sim_write_bytes("/src/agents.json", std.bytes.of_str("{\"from\":\"src1\"}").view_of())?
+        SpyCtrl.fail_read("/src/agents.json", .Denied)
+        assert cm_copy_agents_0600("/src", "/dst") is .Failed
+        SpyCtrl.clear_faults()
+        assert !std.sys.Fs.exists("/dst/agents.json")?
+        SpyCtrl.fail_sync("/dst")
+        assert cm_copy_agents_0600("/src", "/dst") is .PublishedUnsynced
+        SpyCtrl.clear_faults()
+        assert std.sys.Fs.read_text("/dst/agents.json")? == "{\"from\":\"src1\"}"
+        assert cm_copy_agents_0600("/src", "/dst") is .Skipped
+        std.sys.Fs.remove("/dst/agents.json")?
+        assert cm_copy_agents_0600("/src", "/dst") is .Copied
+
+        // 2. Transient dir-sync failure on agents.json (after marker sync) retries and finishes cleanly.
+        let _ = std.sim.Disk.run(.Reset)?
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.Fs.make_dir_all("/dst")?
+        sim_write_bytes("/src/agents.json", std.bytes.of_str("{\"from\":\"src1\"}").view_of())?
+        sim_write_bytes("/dst/mail.sqlite3.migrating", std.bytes.of_str("db1").view_of())?
+        let rep1 = post.MigrateReport { from_kind: "blood-preview" }
+        SpyCtrl.fail_sync_window("/dst", 1, 1)
+        assert cm_publish_preview_db("/src", "/dst", "/dst/mail.sqlite3.migrating", "/dst/mail.sqlite3", mut rep1)
+        SpyCtrl.clear_faults()
+        assert rep1.warnings.len() == 0
+        assert std.sys.Fs.read_text("/dst/mail.sqlite3")? == "db1"
+        assert std.sys.Fs.read_text("/dst/agents.json")? == "{\"from\":\"src1\"}"
+        assert !std.sys.Fs.exists("/dst/agents.json.migrating")?
+        assert !std.sys.Fs.exists("/dst/mail.sqlite3.migrating")?
+
+        // 3a. Persistent dir-sync failure before marker is durable aborts without publishing agents.json.
+        let _ = std.sim.Disk.run(.Reset)?
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.Fs.make_dir_all("/dst")?
+        sim_write_bytes("/src/agents.json", std.bytes.of_str("{\"from\":\"src1\"}").view_of())?
+        sim_write_bytes("/dst/mail.sqlite3.migrating", std.bytes.of_str("db1").view_of())?
+        let rep2a = post.MigrateReport { from_kind: "blood-preview" }
+        SpyCtrl.fail_sync("/dst")
+        assert !cm_publish_preview_db("/src", "/dst", "/dst/mail.sqlite3.migrating", "/dst/mail.sqlite3", mut rep2a)
+        SpyCtrl.clear_faults()
+        assert !std.sys.Fs.exists("/dst/agents.json")?
+        assert !std.sys.Fs.exists("/dst/mail.sqlite3")?
+        assert !std.sys.Fs.exists("/dst/mail.sqlite3.migrating")?
+
+        // 3b. Persistent dir-sync failure after marker sync carries publication through DB rename with a warning.
+        let _ = std.sim.Disk.run(.Reset)?
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.Fs.make_dir_all("/dst")?
+        sim_write_bytes("/src/agents.json", std.bytes.of_str("{\"from\":\"src1\"}").view_of())?
+        sim_write_bytes("/dst/mail.sqlite3.migrating", std.bytes.of_str("db1").view_of())?
+        let rep2 = post.MigrateReport { from_kind: "blood-preview" }
+        SpyCtrl.fail_sync_window("/dst", 1, std.u64.MAX)
+        assert cm_publish_preview_db("/src", "/dst", "/dst/mail.sqlite3.migrating", "/dst/mail.sqlite3", mut rep2)
+        SpyCtrl.clear_faults()
+        assert rep2.warnings.len() == 1 && rep2.warnings[0].contains("agents.json")
+        assert std.sys.Fs.read_text("/dst/mail.sqlite3")? == "db1"
+        assert std.sys.Fs.read_text("/dst/agents.json")? == "{\"from\":\"src1\"}"
+        assert std.sys.Fs.exists("/dst/agents.json.migrating")?
+
+        // 4a. PublishedUnsynced followed by failed DB rename rolls back new agents.json for retry.
+        let _ = std.sim.Disk.run(.Reset)?
+        std.sys.Fs.make_dir_all("/src1")?
+        std.sys.Fs.make_dir_all("/src2")?
+        std.sys.Fs.make_dir_all("/dst")?
+        sim_write_bytes("/src1/agents.json", std.bytes.of_str("{\"from\":\"src1\"}").view_of())?
+        sim_write_bytes("/src2/agents.json", std.bytes.of_str("{\"from\":\"src2\"}").view_of())?
+        sim_write_bytes("/dst/mail.sqlite3.migrating", std.bytes.of_str("db1").view_of())?
+        let rep3 = post.MigrateReport { from_kind: "blood-preview" }
+        SpyCtrl.fail_sync_window("/dst", 1, std.u64.MAX)
+        SpyCtrl.fail_rename_to("/dst/mail.sqlite3")
+        assert !cm_publish_preview_db("/src1", "/dst", "/dst/mail.sqlite3.migrating", "/dst/mail.sqlite3", mut rep3)
+        SpyCtrl.clear_faults()
+        assert !std.sys.Fs.exists("/dst/agents.json")?
+        assert !std.sys.Fs.exists("/dst/mail.sqlite3")?
+        assert !std.sys.Fs.exists("/dst/mail.sqlite3.migrating")?
+        // Marker stays until the unlink is flushed, then clears on retry from src2.
+        assert std.sys.Fs.exists("/dst/agents.json.migrating")?
+        sim_write_bytes("/dst/mail.sqlite3.migrating", std.bytes.of_str("db2").view_of())?
+        let rep4 = post.MigrateReport { from_kind: "blood-preview" }
+        assert cm_publish_preview_db("/src2", "/dst", "/dst/mail.sqlite3.migrating", "/dst/mail.sqlite3", mut rep4)
+        assert std.sys.Fs.read_text("/dst/agents.json")? == "{\"from\":\"src2\"}"
+        assert std.sys.Fs.read_text("/dst/mail.sqlite3")? == "db2"
+        assert !std.sys.Fs.exists("/dst/agents.json.migrating")?
+
+        // 4b. PublishedUnsynced + failed DB rename + failed unlink reports both errors, keeps marker,
+        //     blocks retry while unlink still fails, and reconciles cleanly on a different-source retry.
+        let _ = std.sim.Disk.run(.Reset)?
+        std.sys.Fs.make_dir_all("/src1")?
+        std.sys.Fs.make_dir_all("/src2")?
+        std.sys.Fs.make_dir_all("/dst")?
+        sim_write_bytes("/src1/agents.json", std.bytes.of_str("{\"from\":\"src1\"}").view_of())?
+        sim_write_bytes("/src2/agents.json", std.bytes.of_str("{\"from\":\"src2\"}").view_of())?
+        sim_write_bytes("/dst/mail.sqlite3.migrating", std.bytes.of_str("db1").view_of())?
+        let rep4b = post.MigrateReport { from_kind: "blood-preview" }
+        SpyCtrl.fail_sync_window("/dst", 1, std.u64.MAX)
+        SpyCtrl.fail_rename_to("/dst/mail.sqlite3")
+        SpyCtrl.fail_remove("/dst/agents.json")
+        assert !cm_publish_preview_db("/src1", "/dst", "/dst/mail.sqlite3.migrating", "/dst/mail.sqlite3", mut rep4b)
+        assert rep4b.error.contains("rename") && rep4b.error.contains("could not remove copied agents.json")
+        assert std.sys.Fs.read_text("/dst/agents.json")? == "{\"from\":\"src1\"}"
+        assert std.sys.Fs.exists("/dst/agents.json.migrating")?
+        assert !std.sys.Fs.exists("/dst/mail.sqlite3")?
+
+        // Retry from src2 while unlink still fails must refuse instead of mixing policies.
+        SpyCtrl.clear_faults()
+        SpyCtrl.fail_remove("/dst/agents.json")
+        sim_write_bytes("/dst/mail.sqlite3.migrating", std.bytes.of_str("db2").view_of())?
+        let rep4c = post.MigrateReport { from_kind: "blood-preview" }
+        assert !cm_publish_preview_db("/src2", "/dst", "/dst/mail.sqlite3.migrating", "/dst/mail.sqlite3", mut rep4c)
+        SpyCtrl.clear_faults()
+        assert rep4c.error.contains("leftover agents.json")
+        assert !std.sys.Fs.exists("/dst/mail.sqlite3")?
+        assert !std.sys.Fs.exists("/dst/mail.sqlite3.migrating")?
+        assert std.sys.Fs.exists("/dst/agents.json.migrating")?
+
+        // Once unlink works again, retry from src2 replaces src1's orphaned agents.json.
+        sim_write_bytes("/dst/mail.sqlite3.migrating", std.bytes.of_str("db2").view_of())?
+        let rep4d = post.MigrateReport { from_kind: "blood-preview" }
+        assert cm_publish_preview_db("/src2", "/dst", "/dst/mail.sqlite3.migrating", "/dst/mail.sqlite3", mut rep4d)
+        assert std.sys.Fs.read_text("/dst/agents.json")? == "{\"from\":\"src2\"}"
+        assert std.sys.Fs.read_text("/dst/mail.sqlite3")? == "db2"
+        assert !std.sys.Fs.exists("/dst/agents.json.migrating")?
+
+        // 4c. Failed unlink followed by retry from a source without agents.json removes the orphan;
+        //     a modified leftover agents.json fails closed without deleting it.
+        let _ = std.sim.Disk.run(.Reset)?
+        std.sys.Fs.make_dir_all("/src1")?
+        std.sys.Fs.make_dir_all("/src3")?
+        std.sys.Fs.make_dir_all("/dst")?
+        sim_write_bytes("/src1/agents.json", std.bytes.of_str("{\"from\":\"src1\"}").view_of())?
+        sim_write_bytes("/dst/mail.sqlite3.migrating", std.bytes.of_str("db1").view_of())?
+        let rep4e = post.MigrateReport { from_kind: "blood-preview" }
+        SpyCtrl.fail_rename_to("/dst/mail.sqlite3")
+        SpyCtrl.fail_remove("/dst/agents.json")
+        assert !cm_publish_preview_db("/src1", "/dst", "/dst/mail.sqlite3.migrating", "/dst/mail.sqlite3", mut rep4e)
+        SpyCtrl.clear_faults()
+        sim_write_bytes("/dst/mail.sqlite3.migrating", std.bytes.of_str("db3").view_of())?
+        let rep4f = post.MigrateReport { from_kind: "blood-preview" }
+        assert cm_publish_preview_db("/src3", "/dst", "/dst/mail.sqlite3.migrating", "/dst/mail.sqlite3", mut rep4f)
+        assert !std.sys.Fs.exists("/dst/agents.json")?
+        assert !std.sys.Fs.exists("/dst/agents.json.migrating")?
+        assert std.sys.Fs.read_text("/dst/mail.sqlite3")? == "db3"
+
+        let _ = std.sim.Disk.run(.Reset)?
+        std.sys.Fs.make_dir_all("/src1")?
+        std.sys.Fs.make_dir_all("/src3")?
+        std.sys.Fs.make_dir_all("/dst")?
+        sim_write_bytes("/src1/agents.json", std.bytes.of_str("{\"from\":\"src1\"}").view_of())?
+        sim_write_bytes("/dst/mail.sqlite3.migrating", std.bytes.of_str("db1").view_of())?
+        let rep4g = post.MigrateReport { from_kind: "blood-preview" }
+        SpyCtrl.fail_rename_to("/dst/mail.sqlite3")
+        SpyCtrl.fail_remove("/dst/agents.json")
+        assert !cm_publish_preview_db("/src1", "/dst", "/dst/mail.sqlite3.migrating", "/dst/mail.sqlite3", mut rep4g)
+        SpyCtrl.clear_faults()
+        assert fs_write_atomic_0600("/dst/agents.json", "{\"from\":\"user-edit\"}")
+        sim_write_bytes("/dst/mail.sqlite3.migrating", std.bytes.of_str("db3").view_of())?
+        let rep4h = post.MigrateReport { from_kind: "blood-preview" }
+        assert !cm_publish_preview_db("/src3", "/dst", "/dst/mail.sqlite3.migrating", "/dst/mail.sqlite3", mut rep4h)
+        assert std.sys.Fs.read_text("/dst/agents.json")? == "{\"from\":\"user-edit\"}"
+        assert !std.sys.Fs.exists("/dst/mail.sqlite3")?
+
+        // 5. Pre-existing agents.json is kept on failed DB rename; pre-publication failure aborts cleanly.
+        let _ = std.sim.Disk.run(.Reset)?
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.Fs.make_dir_all("/dst")?
+        sim_write_bytes("/src/agents.json", std.bytes.of_str("{\"from\":\"src\"}").view_of())?
+        sim_write_bytes("/dst/agents.json", std.bytes.of_str("{\"from\":\"existing\"}").view_of())?
+        sim_write_bytes("/dst/mail.sqlite3.migrating", std.bytes.of_str("db").view_of())?
+        let rep5 = post.MigrateReport { from_kind: "blood-preview" }
+        SpyCtrl.fail_rename_to("/dst/mail.sqlite3")
+        assert !cm_publish_preview_db("/src", "/dst", "/dst/mail.sqlite3.migrating", "/dst/mail.sqlite3", mut rep5)
+        SpyCtrl.clear_faults()
+        assert std.sys.Fs.read_text("/dst/agents.json")? == "{\"from\":\"existing\"}"
+
+        std.sys.Fs.remove("/dst/agents.json")?
+        sim_write_bytes("/dst/mail.sqlite3.migrating", std.bytes.of_str("db").view_of())?
+        let rep6 = post.MigrateReport { from_kind: "blood-preview" }
+        SpyCtrl.fail_read("/src/agents.json", .Denied)
+        assert !cm_publish_preview_db("/src", "/dst", "/dst/mail.sqlite3.migrating", "/dst/mail.sqlite3", mut rep6)
+        SpyCtrl.clear_faults()
+        assert rep6.error == "could not copy agents.json from source profile"
+        assert !std.sys.Fs.exists("/dst/agents.json")?
+        assert !std.sys.Fs.exists("/dst/mail.sqlite3.migrating")?
+    }
+}

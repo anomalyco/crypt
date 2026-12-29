@@ -68,10 +68,54 @@ pub struct ViewSnapshot {
 }
 
 /// Atomically writes `data` to `path` via a sibling exclusive temp file created with mode 0600,
-/// synced before close and renamed into place. Cleans up the temp file on any error.
+/// synced before close, renamed into place, and parent-directory synced. Returns `true` only on
+/// `.Durable`; transactional callers that roll back side effects must use
+/// `fs_write_atomic_0600_staged` and roll back only on `.Failed`.
 pub fn fs_write_atomic_0600(path: str, data: str) -> bool needs { std.sys.Fs } {
+    fs_write_atomic_0600_staged(path, data) is .Durable
+}
+
+/// Staged `str` form of `fs_write_atomic_bytes_0600_staged`, distinguishing pre-rename failures
+/// (`.Failed`) from post-rename parent-directory sync failures (`.PublishedUnsynced`).
+pub fn fs_write_atomic_0600_staged(path: str, data: str) -> AtomicWriteStatus needs { std.sys.Fs } {
     let bytes = std.bytes.of_str(data)
-    fs_write_atomic_bytes_0600(path, bytes.view_of())
+    fs_write_atomic_bytes_0600_staged(path, bytes.view_of())
+}
+
+/// Creates `dir` with mode 0700 (along with any missing ancestor directories) and syncs the
+/// parent directory of every newly created entry, including `"."` for a relative leaf.
+pub fn fs_create_dir_0700_durable(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let missing: Vec<str> = []
+    let cur = std.path.parent_in(flavor, dir) ?? ""
+    while cur.len() > 0 {
+        let next_opt: Option<str> = try {
+            .Some(std.path.parent_in(flavor, cur)?)
+        } catch { std.NotFound { .. } => .None }
+        let .Some(next) = move next_opt else { break }
+        if std.sys.Fs.exists(cur)? { break }
+        missing.push(cur.clone())
+        cur = next
+    }
+    let i = missing.len()
+    while i > 0 {
+        i -= 1
+        let anc = missing[i].clone()
+        try {
+            std.sys.Fs.create_dir(anc)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if !(kind is .Exists) { fail std.sys.io(kind, path) }
+            }
+        }
+        let ap = std.path.parent_in(flavor, anc) ?? ""
+        let ap_eff = if ap.len() == 0 { "." } else { ap }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(ap_eff))?
+    }
+    std.sys.Fs.create_dir_mode(dir, 448u32)?
+    let parent = std.path.parent_in(flavor, dir) ?? ""
+    let parent_eff = if parent.len() == 0 { "." } else { parent }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent_eff))?
 }
 
 /// Exclusively creates `path` (mode 0600) and writes `data`, failing without modifying any
@@ -102,6 +146,12 @@ pub fn fs_write_new_0600(path: str, data: str) -> Result<(), str> needs { std.sy
         let _ = try std.sys.Fs.remove(path)
         return .Err("close failed")
     }
+    let (raw_dir, _) = fs_split_parent_leaf(path)
+    let dir_synced = try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(raw_dir))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !dir_synced { return .Err("sync failed") }
     .Ok(())
 }
 
@@ -138,64 +188,51 @@ pub fn fs_split_parent_leaf(path: str) -> (str, str) {
     fs_split_parent_leaf_for(path, std.os.windows())
 }
 
-/// Atomically writes `bytes` to `path` via a sibling exclusive temp file created with mode 0600,
-/// synced before close and renamed into place without modifying any existing inode (safe against hard links).
-pub fn fs_write_atomic_bytes_0600(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
-    if path.len() == 0 { return false }
-    let (raw_dir, leaf) = fs_split_parent_leaf(path)
-    let dir = if raw_dir.len() == 0 { "." } else { raw_dir }
-    if leaf.len() == 0 { return false }
-    let (pid, seed) = std.sys.Fs.temp_seed(leaf)
-    for attempt: u64 in 0..64 {
-        let tmp = std.os.temp_name(dir, leaf, pid, std.u64.wrapping_add(seed, attempt))
-        let tmp_os = std.path.OsPath.from_str(tmp)
-        let opened: Result<std.os.Fd, std.sys.IoError> = try {
-            .Ok(std.sys.Fs.open_mode_os(tmp_os, .CreateNew, 384u32)?)
-        } catch {
-            e => .Err(e)
-        }
-        match move opened {
-            .Ok(fd) => {
-                let wrote = try {
-                    std.sys.Fs.write_all(fd, bytes)?
-                    std.sys.Fs.sync(fd, .Ordered)?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false
-                }
-                if !wrote {
-                    std.sys.Fs.close_quiet(move fd)
-                    let _ = try std.sys.Fs.remove(tmp)
-                    return false
-                }
-                let closed = try {
-                    std.sys.Fs.close(move fd)?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false
-                }
-                if !closed {
-                    let _ = try std.sys.Fs.remove(tmp)
-                    return false
-                }
-                let renamed = try {
-                    std.sys.Fs.rename(tmp, path)?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false
-                }
-                if !renamed {
-                    let _ = try std.sys.Fs.remove(tmp)
-                    return false
-                }
-                return true
-            }
-            .Err(err) => {
-                if !(err.kind is .Exists) { return false }
-            }
-        }
+/// Outcome of a durable atomic 0600 write, split across the `rename` boundary.
+@derive(Copy, Eq)
+pub enum AtomicWriteStatus {
+    /// Synced, closed, renamed into place, and parent directory synced.
+    Durable
+    /// `rename` replaced the target, but the parent-directory sync failed; the new file stays in place.
+    PublishedUnsynced
+    /// Failed before `rename`; the staging file was removed and any existing target is untouched.
+    Failed
+}
+
+/// Durably replaces `path` with `bytes` via `std.sys.AtomicFile` (mode 0600, `SyncMode.Ordered`),
+/// without modifying any existing inode (safe against hard links). Reports whether `rename` already
+/// replaced `path` if the subsequent parent-directory sync fails.
+pub fn fs_write_atomic_bytes_0600_staged(path: str, bytes: [u8]) -> AtomicWriteStatus needs { std.sys.Fs } {
+    if path.len() == 0 { return .Failed }
+    let created: Result<std.sys.AtomicFile, std.sys.IoError> = try {
+        .Ok(std.sys.AtomicFile.create(path, 384u32)?)
+    } catch { e => .Err(e) }
+    let af = match move created {
+        .Ok(f) => move f
+        .Err(_) => return .Failed
     }
-    false
+    let wrote = try {
+        af.write_all(bytes)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !wrote {
+        std.sys.AtomicFile.abort(move af)
+        return .Failed
+    }
+    try {
+        std.sys.AtomicFile.commit_durable_staged(move af, .Ordered)?
+        .Durable
+    } catch {
+        e => if e.is_published() { .PublishedUnsynced } else { .Failed }
+    }
+}
+
+/// Atomically writes `bytes` to `path` via a sibling exclusive temp file created with mode 0600,
+/// synced before close, renamed into place, and parent-directory synced without modifying any
+/// existing inode (safe against hard links). Returns `true` only on `.Durable`; callers that
+/// roll back side effects on failure must use `fs_write_atomic_bytes_0600_staged`.
+pub fn fs_write_atomic_bytes_0600(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    fs_write_atomic_bytes_0600_staged(path, bytes) is .Durable
 }
 
 /// Validates an agent client ID: 1..64 ASCII letters, digits, `.`, `_`, `-`, `:`.

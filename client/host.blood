@@ -984,7 +984,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
             let timed_out = closing_at != 0 && now >= closing_at + 2000
             if !must_finish || quit_presses >= 2 || timed_out {
                 if s.draft.dirty || s.draft.saving || s.draft.filing {
-                    crash_draft.next_ms = 0
+                    crash_draft.flush_now()
                     crash_draft_turn(mut crash_draft, s, now, false)
                 } else {
                     crash_draft_clear(mut crash_draft)

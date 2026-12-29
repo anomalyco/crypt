@@ -74,11 +74,18 @@ fn save_settings(mut store: SettingsStore, s: Shell) -> bool needs { std.sys.Fs 
         .Writable { path, last } => {
             let value = prefs_json(s)
             if value == last { return true }
-            try {
-                std.sys.Fs.write_atomic(path, value)?
-                store = .Writable { path: path.clone(), last: value }
-                true
-            } catch { std.sys.IoError { .. } => false }
+            let bytes = std.bytes.of_str(value)
+            match fs_write_atomic_bytes_0600_staged(path, bytes.view_of()) {
+                .Durable => {
+                    store = .Writable { path: path.clone(), last: value }
+                    true
+                }
+                .PublishedUnsynced => {
+                    store = .Writable { path: path.clone(), last: value }
+                    false
+                }
+                .Failed => false
+            }
         }
     }
 }

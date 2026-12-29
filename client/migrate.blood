@@ -28,8 +28,15 @@ priv fn cm_write_stdout(line: str) -> bool needs { std.sys.Stdio } {
     } catch { std.sys.IoError { .. } => false }
 }
 
-/// Streams a single regular file from `src` into `dst` (which must not exist yet), without
-/// holding the whole file in memory. Never modifies `src`.
+priv fn cm_sync_dir(dir: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Streams a single regular file from `src` into `dst` (which must not exist yet), syncing its
+/// bytes before closing, without holding the whole file in memory. Never modifies `src`.
 priv fn cm_copy_file(src: str, dst: str) -> bool needs { std.sys.Fs } {
     cm_remove_quiet(dst)
     try {
@@ -44,6 +51,7 @@ priv fn cm_copy_file(src: str, dst: str) -> bool needs { std.sys.Fs } {
                 std.sys.Fs.write_all(out_fd, buf.view_of())?
                 buf.clear()
             }
+            std.sys.Fs.sync(out_fd, .Ordered)?
         }
         std.sys.Fs.close(move out_fd)?
         true
@@ -55,7 +63,8 @@ priv fn cm_copy_file(src: str, dst: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-/// Recursively copies a directory tree (files and subdirectories only; skips symlinks).
+/// Recursively copies a directory tree (files and subdirectories only; skips symlinks),
+/// syncing each copied directory after its children are written.
 priv fn cm_copy_dir(src: str, dst: str, depth: u64) -> bool needs { std.sys.Fs } {
     if depth > 16 { return false }
     try {
@@ -71,13 +80,15 @@ priv fn cm_copy_dir(src: str, dst: str, depth: u64) -> bool needs { std.sys.Fs }
                 _ => (),
             }
         }
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dst))?
         true
     } catch {
         std.sys.IoError { .. } => false
     }
 }
 
-/// Copies a regular file or directory from `src` to `dst` atomically via `dst + ".migrating"`.
+/// Copies a regular file or directory from `src` to `dst` atomically via `dst + ".migrating"`,
+/// syncing the staged entry before rename and the parent directory after rename.
 priv fn cm_copy_entry_atomic(src: str, dst: str) -> bool needs { std.sys.Fs } {
     if !(std.sys.Fs.exists(src) ?? false) { return true }
     if std.sys.Fs.exists(dst) ?? true { return true }
@@ -94,16 +105,17 @@ priv fn cm_copy_entry_atomic(src: str, dst: str) -> bool needs { std.sys.Fs } {
         cm_remove_quiet(tmp)
         return false
     }
-    try {
+    let renamed: bool = try {
         std.sys.Fs.rename(tmp, dst)?
         true
-    } catch {
-        std.sys.IoError { .. } => {
-            let _ = try std.sys.Fs.remove_tree(tmp)
-            cm_remove_quiet(tmp)
-            false
-        }
+    } catch { std.sys.IoError { .. } => false }
+    if !renamed {
+        let _ = try std.sys.Fs.remove_tree(tmp)
+        cm_remove_quiet(tmp)
+        return false
     }
+    let (parent, _) = fs_split_parent_leaf(dst)
+    cm_sync_dir(parent)
 }
 
 /// True when `profile_dir` contains a Rust/Rune Crypt `inbox.sqlite` and does not yet have a
@@ -230,6 +242,7 @@ pub fn migrate_legacy_error_transient(err: str) -> bool {
         || lo.contains("disk i/o error") || lo.contains("unable to open database file")
         || lo.contains("permission") || lo.contains("denied")
         || lo.starts_with("could not create destination directory")
+        || lo.starts_with("could not inspect destination mailbox")
 }
 
 pub fn migrate_legacy_failed(dst_dir: str, src_dir: str) -> bool needs { std.sys.Fs } {
@@ -259,31 +272,239 @@ pub fn migrate_drop_empty(bak_base: str, moved: Vec<str>) needs { std.sys.Fs } {
 /// `dst_db_path` (and `<dst_db_path>.json`). Never modifies `src_dir`.
 pub fn migrate_rust_profile(src_dir: str, dst_db_path: str) -> post.MigrateReport
     needs { sqlite.SqliteSys, std.sys.Fs, std.sys.Clock } {
+    let ddir = std.path.parent_in(std.path.host_flavor(), dst_db_path) ?? ""
+    if ddir.len() > 0 {
+        let dst_exists = try { std.sys.Fs.exists(dst_db_path)? } catch {
+            std.sys.IoError { .. } => return post.MigrateReport { from_kind: "rust", error: "could not inspect destination mailbox before migration" }
+        }
+        if !dst_exists {
+            if cm_reconcile_pending_agents(ddir) is .Err(msg) {
+                return post.MigrateReport { from_kind: "rust", error: msg }
+            }
+        }
+    }
     let rep: post.MigrateReport = post.migrate_rust_db(src_dir, dst_db_path)
     if !rep.ok { return rep }
     let (prefs_ok, pref_warnings) = post.migrate_prefs_status(src_dir, dst_db_path)
     rep.prefs_failed = !prefs_ok
     for w in pref_warnings { rep.warnings.push(w.clone()) }
-    let ddir = std.path.parent_in(std.path.host_flavor(), dst_db_path) ?? ""
-    if ddir.len() > 0 && !cm_copy_agents_0600(cm_trim_slash(src_dir), ddir) {
-        rep.warnings.push("Could not copy agents.json from source profile.")
+    if ddir.len() > 0 {
+        match cm_copy_agents_0600(cm_trim_slash(src_dir), ddir) {
+            .Skipped => ()
+            .Copied => ()
+            .PublishedUnsynced => {
+                if !cm_sync_dir(ddir) {
+                    rep.warnings.push("Copied agents.json from source profile, but could not flush destination directory.")
+                }
+            }
+            .Failed => rep.warnings.push("Could not copy agents.json from source profile.")
+        }
     }
     rep
 }
 
-/// Copies `agents.json` atomically with mode 0600 if present in `sdir` and absent in `ddir`.
-priv fn cm_copy_agents_0600(sdir: str, ddir: str) -> bool needs { std.sys.Fs } {
+/// Outcome of copying `agents.json` into a migration destination directory.
+@derive(Copy, Eq)
+priv enum AgentsCopy {
+    /// Source `agents.json` was absent, or destination already had one.
+    Skipped
+    /// Copied, renamed into place, and destination directory synced.
+    Copied
+    /// Renamed into place, but syncing the destination directory failed.
+    PublishedUnsynced
+    /// Failed before publishing `agents.json` into the destination directory.
+    Failed
+}
+
+priv enum AgentsSource {
+    Absent
+    Ready { raw: str }
+    Failed
+}
+
+/// Removes `path`, returning `true` when deleted or already absent and `false` on any other error.
+priv fn cm_remove_checked(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => kind is .NotFound
+    }
+}
+
+priv fn cm_read_agents_src(sdir: str) -> AgentsSource needs { std.sys.Fs } {
     let src = "${sdir}/agents.json"
+    let st = try {
+        std.sys.Fs.lstat(src)?
+    } catch {
+        std.sys.IoError { kind, .. } => return if kind is .NotFound { .Absent } else { .Failed }
+    }
+    if !(st.kind is .File) || st.len > AGENT_FILE_MAX { return .Failed }
+    try {
+        .Ready { raw: std.sys.Fs.read_text(src)? }
+    } catch { _ => .Failed }
+}
+
+/// Cleans up an uncommitted `agents.json` left by an earlier failed preview migration (recorded in
+/// `agents.json.migrating` with its SHA-256 hex digest). Call only while `mail.sqlite3` is absent.
+/// Fails closed if a leftover `agents.json` cannot be verified, removed, or durably unlinked so a
+/// retry from another source never pairs its database with the earlier source's policy.
+pub fn cm_reconcile_pending_agents(ddir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let marker = "${ddir}/agents.json.migrating"
+    let dst_agents = "${ddir}/agents.json"
+    let marker_st = try {
+        std.sys.Fs.lstat(marker)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return if kind is .NotFound { .Ok(()) }
+                else { .Err("could not inspect leftover agents.json.migrating from a previous failed migration") }
+        }
+    }
+    let dst_exists = true
+    let dst_ok_file = false
+    try {
+        let dst_st = std.sys.Fs.lstat(dst_agents)?
+        dst_ok_file = dst_st.kind is .File && dst_st.len <= AGENT_FILE_MAX
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { dst_exists = false }
+            else { return .Err("could not inspect leftover agents.json from a previous failed migration") }
+        }
+    }
+    if dst_exists {
+        if !(marker_st.kind is .File) || marker_st.len == 0 || marker_st.len > 128 || !dst_ok_file {
+            return .Err("could not verify leftover agents.json from a previous failed migration")
+        }
+        let expected = try {
+            std.sys.Fs.read_text(marker)?.trim().clone()
+        } catch { _ => return .Err("could not read leftover agents.json.migrating from a previous failed migration") }
+        if expected.len() != 64 {
+            return .Err("could not verify leftover agents.json from a previous failed migration")
+        }
+        let cur = try {
+            std.sys.Fs.read_text(dst_agents)?
+        } catch { _ => return .Err("could not read leftover agents.json from a previous failed migration") }
+        if post.sha256_hex(cur) != expected {
+            return .Err("leftover agents.json changed after a previous failed migration; remove or resolve it before retrying")
+        }
+        if !cm_remove_checked(dst_agents) {
+            return .Err("could not remove leftover agents.json from a previous failed migration")
+        }
+    }
+    if !cm_sync_dir(ddir) {
+        return .Err("could not flush destination directory while cleaning up leftover agents.json")
+    }
+    if !cm_remove_checked(marker) {
+        return .Err("could not remove leftover agents.json.migrating from a previous failed migration")
+    }
+    let _ = cm_sync_dir(ddir)
+    .Ok(())
+}
+
+/// Copies `agents.json` atomically with mode 0600 if present in `sdir` and absent in `ddir`,
+/// preserving whether `rename` already published the file when directory sync fails.
+priv fn cm_copy_agents_0600(sdir: str, ddir: str) -> AgentsCopy needs { std.sys.Fs } {
     let dst = "${ddir}/agents.json"
-    let src_exists = try { let _ = std.sys.Fs.lstat(src)?; true } catch { std.sys.IoError { kind, .. } => !(kind is .NotFound) }
-    if !src_exists { return true }
-    if std.sys.Fs.exists(dst) ?? true { return true }
-    let raw = try {
-        let st = std.sys.Fs.lstat(src)?
-        if !(st.kind is .File) || st.len > AGENT_FILE_MAX { return false }
-        std.sys.Fs.read_text(src)?
-    } catch { _ => return false }
-    fs_write_atomic_0600(dst, raw)
+    if std.sys.Fs.exists(dst) ?? true { return .Skipped }
+    match cm_read_agents_src(sdir) {
+        .Absent => .Skipped
+        .Failed => .Failed
+        .Ready { raw } => match fs_write_atomic_0600_staged(dst, raw) {
+            .Durable => .Copied
+            .PublishedUnsynced => .PublishedUnsynced
+            .Failed => .Failed
+        }
+    }
+}
+
+/// Publishes `agents.json` (when present in `sdir` and absent in `ddir`) before atomically renaming
+/// the staged `tmp` database to `dst_db`. Writes a durable `agents.json.migrating` digest marker
+/// first so a failed database rename whose rollback unlink fails (or a crash) is reported and
+/// reconciled on retry instead of pairing a different source's database with an orphaned policy.
+priv fn cm_publish_preview_db(sdir: str, ddir: str, tmp: str, dst_db: str, mut rep: post.MigrateReport) -> bool
+    needs { std.sys.Fs } {
+    if cm_reconcile_pending_agents(ddir) is .Err(msg) {
+        cm_remove_db_files(tmp)
+        rep.error = msg
+        return false
+    }
+    let dst_agents = "${ddir}/agents.json"
+    let marker = "${ddir}/agents.json.migrating"
+    let had_agents = try { let _ = std.sys.Fs.lstat(dst_agents)?; true } catch { std.sys.IoError { kind, .. } => !(kind is .NotFound) }
+    let wrote_agents = false
+    let agents_unsynced = false
+    if !had_agents {
+        match cm_read_agents_src(sdir) {
+            .Absent => ()
+            .Failed => {
+                cm_remove_db_files(tmp)
+                rep.error = "could not copy agents.json from source profile"
+                return false
+            }
+            .Ready { raw } => {
+                let digest = "${post.sha256_hex(raw)}\n"
+                let marker_durable = match fs_write_atomic_0600_staged(marker, digest) {
+                    .Durable => true
+                    .PublishedUnsynced => cm_sync_dir(ddir)
+                    .Failed => false
+                }
+                if !marker_durable {
+                    cm_remove_db_files(tmp)
+                    let _ = cm_remove_checked(marker)
+                    rep.error = "could not stage agents.json rollback marker in destination directory"
+                    return false
+                }
+                match fs_write_atomic_0600_staged(dst_agents, raw) {
+                    .Durable => wrote_agents = true
+                    .PublishedUnsynced => {
+                        wrote_agents = true
+                        agents_unsynced = !cm_sync_dir(ddir)
+                    }
+                    .Failed => {
+                        cm_remove_db_files(tmp)
+                        if cm_remove_checked(marker) { let _ = cm_sync_dir(ddir) }
+                        rep.error = "could not copy agents.json from source profile"
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    cm_remove_quiet("${tmp}-wal")
+    cm_remove_quiet("${tmp}-shm")
+    cm_remove_quiet("${tmp}-journal")
+    let renamed: bool = try {
+        std.sys.Fs.rename(tmp, dst_db)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !renamed {
+        cm_remove_db_files(tmp)
+        if wrote_agents {
+            if cm_remove_checked(dst_agents) {
+                // Keep the marker if flushing the unlink fails so a power loss that retains
+                // `agents.json` stays recoverable on retry.
+                if cm_sync_dir(ddir) && cm_remove_checked(marker) {
+                    let _ = cm_sync_dir(ddir)
+                }
+                rep.error = "could not atomically rename staged mail.sqlite3 into place"
+            } else {
+                rep.error = "could not atomically rename staged mail.sqlite3 into place; could not remove copied agents.json"
+            }
+        } else {
+            rep.error = "could not atomically rename staged mail.sqlite3 into place"
+        }
+        return false
+    }
+    if cm_sync_dir(ddir) {
+        if wrote_agents && cm_remove_checked(marker) {
+            let _ = cm_sync_dir(ddir)
+        }
+    } else if agents_unsynced {
+        rep.warnings.push("Could not flush destination directory after copying agents.json and moving mail.sqlite3 into place.")
+    } else {
+        rep.warnings.push("Could not flush destination directory after moving mail.sqlite3 into place.")
+    }
+    true
 }
 
 /// Copies an earlier Blood Crypt preview profile (`mail.sqlite3`, `mail.sqlite3.json`,
@@ -313,9 +534,7 @@ pub fn migrate_blood_preview(src_dir: str, dst_dir: str) -> post.MigrateReport
     }
     if !(std.sys.Fs.exists(ddir) ?? false) {
         let mk_ok: bool = try {
-            let parent = std.path.parent_in(std.path.host_flavor(), ddir) ?? ""
-            if parent.len() > 0 { std.sys.Fs.make_dir_all(parent)? }
-            std.sys.Fs.create_dir_mode(ddir, 448)?
+            fs_create_dir_0700_durable(ddir)?
             true
         } catch { std.sys.IoError { .. } => false }
         if !mk_ok {
@@ -443,24 +662,7 @@ pub fn migrate_blood_preview(src_dir: str, dst_dir: str) -> post.MigrateReport
     if paused > 0 {
         rep.warnings.push("Moved ${paused} pending scheduled/held submission(s) back to open drafts so they are not sent twice.")
     }
-    let dst_agents = "${ddir}/agents.json"
-    let had_agents = try { let _ = std.sys.Fs.lstat(dst_agents)?; true } catch { std.sys.IoError { kind, .. } => !(kind is .NotFound) }
-    if !cm_copy_agents_0600(sdir, ddir) {
-        cm_remove_db_files(tmp)
-        rep.error = "could not copy agents.json from source profile"
-        return rep
-    }
-    cm_remove_quiet("${tmp}-wal")
-    cm_remove_quiet("${tmp}-shm")
-    cm_remove_quiet("${tmp}-journal")
-    let renamed: bool = try {
-        std.sys.Fs.rename(tmp, dst_db)?
-        true
-    } catch { std.sys.IoError { .. } => false }
-    if !renamed {
-        cm_remove_db_files(tmp)
-        if !had_agents { cm_remove_quiet(dst_agents) }
-        rep.error = "could not atomically rename staged mail.sqlite3 into place"
+    if !cm_publish_preview_db(sdir, ddir, tmp, dst_db, mut rep) {
         return rep
     }
     if !cm_copy_entry_atomic("${sdir}/mail.sqlite3.json", "${ddir}/mail.sqlite3.json") {

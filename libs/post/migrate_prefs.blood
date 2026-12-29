@@ -576,8 +576,31 @@ pub fn migrate_prefs_write_status(dst_db_path: str, prefs: MigratedPrefs) -> (bo
     if added == 0 && (std.sys.Fs.exists(dst_json) ?? false) { return (true, warnings) }
     let text: str = o.finish()
     let wrote: bool = try {
-        std.sys.Fs.write_atomic(dst_json, text)?
-        true
+        let af = std.sys.AtomicFile.create(dst_json, 384u32)?
+        let bytes = std.bytes.of_str(text)
+        let ok_w = try {
+            af.write_all(bytes.view_of())?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !ok_w {
+            std.sys.AtomicFile.abort(move af)
+            warnings.push("Could not write migrated preferences to ${dst_json}.")
+            false
+        } else {
+            try {
+                std.sys.AtomicFile.commit_durable_staged(move af, .Ordered)?
+                true
+            } catch {
+                e => {
+                    if e.is_published() {
+                        warnings.push("Could not flush directory for migrated preferences at ${dst_json}.")
+                    } else {
+                        warnings.push("Could not write migrated preferences to ${dst_json}.")
+                    }
+                    false
+                }
+            }
+        }
     } catch {
         std.sys.IoError { .. } => {
             warnings.push("Could not write migrated preferences to ${dst_json}.")

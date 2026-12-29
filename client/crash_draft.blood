@@ -6,7 +6,7 @@ namespace crypt
 const CRASH_DRAFT_MAX: u64 = 2_097_152
 const CRASH_DRAFT_EVERY_MS: u64 = 2000
 
-@derive(std.Json)
+@derive(Eq, std.Json)
 pub struct CrashDraftData {
     id: str = ""
     account: str = ""
@@ -17,21 +17,92 @@ pub struct CrashDraftData {
     body: str = ""
     revision: i64 = 0
     at_ms: u64 = 0
+    /// SHA-256 hex digest of the retained `unsaved-draft.prev.json` snapshot this primary backup
+    /// replaces, or `""` when not replacing a retained previous recovery.
+    replaces_prev: str = ""
 }
 
-pub struct CrashDraft {
-    /// `<profile>/unsaved-draft.json`, or "" when disabled (demo, capture, service, in-memory).
-    path: str = ""
-    /// `<profile>/unsaved-draft.prev.json`, holding a deferred conflicting recovery so live backups continue.
-    prev_path: str = ""
+/// Parsed outcome of inspecting a recovery file on disk.
+/// Only `.Missing` and `.Empty` (a valid JSON object with no draft content) allow writing or
+/// removing the slot. `.Unreadable` and `.Corrupt` (including 0-byte, non-regular, oversized,
+/// invalid UTF-8, or non-object JSON files, matching `SettingsStore`) preserve the file
+/// untouched for the session.
+priv enum DraftRead {
+    Missing
+    Empty
+    Loaded { data: CrashDraftData }
+    Unreadable
+    Corrupt
+}
+
+/// Writable state for `<profile>/unsaved-draft.json`.
+pub struct WritablePrimaryDraft {
+    path: str
     /// Digest of the last snapshot written to disk (0 when no recovery file is expected).
     flushed: u64 = 0
     /// Earliest wall-clock ms for the next flush.
     next_ms: u64 = 0
     /// Recovery payload read at startup, awaiting directory load / session restore completion.
     pending: Option<CrashDraftData> = Option.None
-    /// Conflicting/legacy recovery parked until the current draft closes (persisted in `prev_path`).
-    deferred: Option<CrashDraftData> = Option.None
+}
+
+/// State of `<profile>/unsaved-draft.json`, locked independently of `PrevDraftSlot`.
+pub enum PrimaryDraftSlot {
+    /// Existed at startup but was unreadable or corrupt; never overwrite or delete it.
+    Locked
+    /// Writable primary backup slot.
+    Writable { state: WritablePrimaryDraft }
+}
+
+/// State of `<profile>/unsaved-draft.prev.json`, used to park a conflicting recovery.
+pub enum PrevDraftSlot {
+    /// Absent or cleanly empty; safe to park a conflicting recovery here.
+    Free { path: str }
+    /// Holds a copy of the still-pending primary recovery whose `rename` succeeded, but whose
+    /// parent-directory sync failed. The primary file stays in place until the directory sync
+    /// succeeds (promoting this to `.Deferred`), or this duplicate is removed before consuming
+    /// the pending recovery directly.
+    ParkingUnsynced { path: str }
+    /// Holds an older snapshot already replaced by the still-pending primary recovery (matched by
+    /// `replaces_prev`), left behind when a previous run exited before syncing the primary rename
+    /// and removing `prev`. Removed only after syncing the shared parent directory.
+    Superseded { path: str }
+    /// Holds a valid, durably parked deferred recovery waiting for the current draft to close.
+    Deferred { path: str, data: CrashDraftData }
+    /// Already handed to the composer from `.Deferred`, but kept on disk until a durable primary
+    /// replacement is written or the recovered draft is saved, sent, or discarded.
+    Retained { path: str, token: str }
+    /// Exists on disk but was unreadable or corrupt at startup; never overwrite or delete it.
+    Locked
+}
+
+/// Persistence lifecycle for the unsaved-draft backup.
+/// Primary and previous slots are tracked independently so an unreadable primary refuses writes
+/// and removals without blocking recovery of a readable `unsaved-draft.prev.json`.
+pub enum CrashDraft {
+    /// Disabled (demo, capture, service, or in-memory profile).
+    Off
+    /// Live session tracking primary and previous recovery slots independently.
+    Open { primary: PrimaryDraftSlot, prev: PrevDraftSlot }
+}
+
+/// Clears the debounce timer so the next `crash_draft_turn` writes immediately.
+pub fn CrashDraft.flush_now(mut cd: CrashDraft) {
+    let cur = std.mem.replace(mut cd, .Off)
+    match move cur {
+        .Open { primary, prev } => {
+            let next_primary: PrimaryDraftSlot = match move primary {
+                .Writable { state } => {
+                    let st = move state
+                    st.next_ms = 0
+                    .Writable { state: move st }
+                }
+                .Locked => .Locked
+            }
+            cd = .Open { primary: move next_primary, prev: move prev }
+        }
+        .Off => ()
+    }
 }
 
 priv fn cd_remove(path: str) needs { std.sys.Fs } {
@@ -39,30 +110,95 @@ priv fn cd_remove(path: str) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove(path)
 }
 
-priv fn cd_write_0600(path: str, content: str) -> bool needs { std.sys.Fs } {
-    if path == "" || content.len() > CRASH_DRAFT_MAX { return false }
-    let seed = std.sys.Fs.temp_seed("crypt-draft")
-    let tmp = "${path}.${seed.0}.${seed.1}.tmp"
-    let osp = std.path.OsPath.from_str(tmp)
-    let fd_opt: Option<std.os.Fd> = try {
-        .Some(std.sys.Fs.open_mode_os(osp, std.sys.OpenHow.CreateNew, 384u32)?)
-    } catch { std.sys.IoError { .. } => .None }
-    let .Some(fd) = move fd_opt else { return false }
-    let bytes = std.bytes.of_str(content)
-    let ok_w = try { std.sys.Fs.write_all(fd, bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
-    if !ok_w {
-        std.sys.Fs.close_quiet(move fd)
-        let _ = try std.sys.Fs.remove(tmp)
-        return false
+priv fn cd_sync_parent(path: str) -> bool needs { std.sys.Fs } {
+    let (raw_dir, _) = fs_split_parent_leaf(path)
+    let dir = if raw_dir.len() == 0 { "." } else { raw_dir }
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Removes an already-published, unsynced duplicate or superseded snapshot in `prev` before
+/// consuming (or re-parking) the pending primary recovery. For `.Superseded`, syncs the shared
+/// parent directory first so the replacement primary entry is durable before deleting `prev`.
+/// Returns `false` if `prev` could not be reconciled.
+priv fn cd_reconcile_parking(mut prev: PrevDraftSlot) -> bool needs { std.sys.Fs } {
+    let cur = std.mem.replace(mut prev, .Locked)
+    match move cur {
+        .ParkingUnsynced { path } => {
+            let gone = try {
+                std.sys.Fs.remove(path)?
+                true
+            } catch {
+                std.sys.IoError { kind, .. } => kind is .NotFound
+            }
+            if gone {
+                let _ = cd_sync_parent(path)
+                prev = .Free { path }
+                true
+            } else {
+                prev = .ParkingUnsynced { path }
+                false
+            }
+        }
+        .Superseded { path } => {
+            if !cd_sync_parent(path) {
+                prev = .Superseded { path }
+                return false
+            }
+            let gone = try {
+                std.sys.Fs.remove(path)?
+                true
+            } catch {
+                std.sys.IoError { kind, .. } => kind is .NotFound
+            }
+            if gone {
+                let _ = cd_sync_parent(path)
+                prev = .Free { path }
+                true
+            } else {
+                prev = .Superseded { path }
+                false
+            }
+        }
+        other => {
+            prev = move other
+            true
+        }
     }
-    let ok_c = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
-    if !ok_c {
-        let _ = try std.sys.Fs.remove(tmp)
-        return false
+}
+
+priv fn cd_retained_settled(s: Shell) -> bool {
+    if s.compose_next is .Some(_) { return false }
+    if s.draft.discarded || s.draft.sending { return true }
+    if s.draft.open && s.draft.id == "" && red_has_text(s.draft) { return false }
+    !s.draft.busy && !s.draft.dirty && !s.draft.saving && !s.draft.filing
+}
+
+priv fn cd_release_retained(mut prev: PrevDraftSlot) needs { std.sys.Fs } {
+    let cur = std.mem.replace(mut prev, .Locked)
+    match move cur {
+        .Retained { path, token } => {
+            let gone = try {
+                std.sys.Fs.remove(path)?
+                true
+            } catch {
+                std.sys.IoError { kind, .. } => kind is .NotFound
+            }
+            if gone {
+                prev = .Free { path }
+            } else {
+                prev = .Retained { path, token }
+            }
+        }
+        other => prev = move other
     }
-    let ok_r = try { std.sys.Fs.rename(tmp, path)?; true } catch { std.sys.IoError { .. } => false }
-    if !ok_r { let _ = try std.sys.Fs.remove(tmp) }
-    ok_r
+}
+
+priv fn cd_write_0600(path: str, content: str) -> AtomicWriteStatus needs { std.sys.Fs } {
+    if path == "" || content.len() > CRASH_DRAFT_MAX { return .Failed }
+    fs_write_atomic_0600_staged(path, content)
 }
 
 priv fn cd_hash_str(seed: u64, s: str) -> u64 {
@@ -91,34 +227,34 @@ priv fn cd_digest(d: Draft, body: str) -> u64 {
     if h == 0 { 1 } else { h }
 }
 
+priv fn cd_snapshot_token(d: CrashDraftData) -> str {
+    post.sha256_hex(std.json.encode(d))
+}
+
 priv fn cd_has_content(d: CrashDraftData) -> bool {
     d.to != "" || d.cc != "" || d.bcc != "" || d.subject != "" || d.body != ""
 }
 
-/// Checks for a leftover `unsaved-draft.json` beside `settings` on startup.
-pub fn crash_draft_open(settings: str, live: bool) -> CrashDraft needs { std.sys.Fs } {
-    if !live || settings == "" { return CrashDraft {} }
-    let dir = std.path.parent_in(std.path.host_flavor(), settings) ?? ""
-    if dir == "" { return CrashDraft {} }
-    let path = "${dir}/unsaved-draft.json"
-    let prev_path = "${dir}/unsaved-draft.prev.json"
-    let cd = CrashDraft { path: path.clone(), prev_path: prev_path.clone() }
-    let active_src = path.clone()
-    let raw_opt: Option<str> = try {
+priv fn cd_read_slot(path: str) -> DraftRead needs { std.sys.Fs } {
+    let raw = try {
         let st = std.sys.Fs.stat(path)?
-        if st.kind is .File && st.len > 0 && st.len <= CRASH_DRAFT_MAX { .Some(std.sys.Fs.read_text(path)?) } else { .None }
-    } catch { _ => .None }
-    let from_prev = false
-    if raw_opt is .None {
-        active_src = prev_path.clone()
-        from_prev = true
-        raw_opt = try {
-            let st = std.sys.Fs.stat(prev_path)?
-            if st.kind is .File && st.len > 0 && st.len <= CRASH_DRAFT_MAX { .Some(std.sys.Fs.read_text(prev_path)?) } else { .None }
-        } catch { _ => .None }
+        if !(st.kind is .File) || st.len == 0 || st.len > CRASH_DRAFT_MAX {
+            return .Corrupt
+        }
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return if kind is .NotFound { .Missing } else { .Unreadable }
+        }
+        std.Malformed { .. } => return .Corrupt
     }
-    let .Some(raw) = move raw_opt else { return cd }
-    let v = std.json.decode_value_bytes(raw, 8) ?? std.json.Value.Null
+    if raw.len() == 0 || raw.len() > CRASH_DRAFT_MAX { return .Corrupt }
+    let v = try {
+        std.json.decode_value_bytes(raw, 8)?
+    } catch {
+        std.json.Bad { .. } => return .Corrupt
+    }
+    if !(v is .Object { .. }) { return .Corrupt }
     let data = CrashDraftData {
         id: word(v, "id"),
         account: word(v, "account"),
@@ -129,39 +265,87 @@ pub fn crash_draft_open(settings: str, live: bool) -> CrashDraft needs { std.sys
         body: word(v, "body"),
         revision: wire_signed(v, "revision"),
         at_ms: wire_num(v, "at_ms"),
+        replaces_prev: word(v, "replaces_prev"),
     }
-    if cd_has_content(data) && data.id.len() <= 512 && data.account.len() <= 512 {
-        if from_prev {
-            cd.deferred = .Some(move data)
-        } else {
-            cd.pending = .Some(move data)
-            cd.flushed = 1
-        }
-    } else {
-        cd_remove(active_src)
-    }
-    cd
+    if data.id.len() > 512 || data.account.len() > 512 || data.replaces_prev.len() > 128 { return .Corrupt }
+    if cd_has_content(data) { .Loaded { data } } else { .Empty }
 }
 
-/// Restores a recovered draft once the directory and any session restore have settled.
-/// Returns true when the UI should repaint.
-pub fn crash_draft_restore(mut cd: CrashDraft, mut s: Shell) -> bool needs { std.sys.Fs } {
-    if cd.pending is .None && cd.deferred is .None { return false }
-    if !s.dir.loaded || s.returning.epoch != 0 || s.draft.busy_any() {
-        return false
+/// Checks for a leftover `unsaved-draft.json` and `unsaved-draft.prev.json` beside `settings`
+/// on startup. Only `NotFound` is treated as absent; each unreadable or corrupt slot is locked
+/// independently so a readable previous draft can still be recovered.
+pub fn crash_draft_open(settings: str, live: bool) -> CrashDraft needs { std.sys.Fs } {
+    if !live || settings == "" { return .Off }
+    let dir = std.path.parent_in(std.path.host_flavor(), settings) ?? ""
+    if dir == "" { return .Off }
+    let path = "${dir}/unsaved-draft.json"
+    let prev_path = "${dir}/unsaved-draft.prev.json"
+    let primary: PrimaryDraftSlot = match cd_read_slot(path) {
+        .Missing => .Writable { state: WritablePrimaryDraft { path } }
+        .Empty => { cd_remove(path); .Writable { state: WritablePrimaryDraft { path } } }
+        .Loaded { data } => .Writable { state: WritablePrimaryDraft { path, flushed: 1u64, pending: .Some(move data) } }
+        .Unreadable => .Locked
+        .Corrupt => .Locked
     }
-    let from_deferred = false
-    let taken: Option<CrashDraftData> = .None
-    if cd.pending is .Some(_) {
-        std.mem.swap(mut taken, mut cd.pending)
-    } else if !s.draft.open && !s.covered() {
-        from_deferred = true
-        std.mem.swap(mut taken, mut cd.deferred)
+    let prev: PrevDraftSlot = match cd_read_slot(prev_path) {
+        .Missing => .Free { path: prev_path }
+        .Empty => { cd_remove(prev_path); .Free { path: prev_path } }
+        .Loaded { data } => {
+            // A crash after parking published `prev` but before removing `primary` leaves two
+            // identical snapshots (`ParkingUnsynced`). A crash after publishing a primary
+            // replacement for a retained `prev` but before syncing and removing `prev` leaves
+            // `primary.replaces_prev` matching `prev`'s snapshot digest (`Superseded`).
+            let same_as_pending = false
+            let superseded_by_pending = false
+            if primary is .Writable { state } {
+                if state.pending is .Some(p) {
+                    if p == data {
+                        same_as_pending = true
+                    } else if p.replaces_prev != "" && p.replaces_prev == cd_snapshot_token(data) {
+                        superseded_by_pending = true
+                    }
+                }
+            }
+            if same_as_pending {
+                .ParkingUnsynced { path: prev_path }
+            } else if superseded_by_pending {
+                .Superseded { path: prev_path }
+            } else {
+                .Deferred { path: prev_path, data: move data }
+            }
+        }
+        .Unreadable => .Locked
+        .Corrupt => .Locked
     }
-    let .Some(data) = move taken else { return false }
+    .Open { primary, prev }
+}
+
+priv fn cd_open_new_draft(mut s: Shell, account: str, data: CrashDraftData) {
+    let mail = letter.Mailto {
+        to: data.to.clone(),
+        cc: data.cc.clone(),
+        bcc: data.bcc.clone(),
+        subject: data.subject.clone(),
+        body: data.body.clone(),
+    }
+    red_begin(mut s, ComposeAsk { mode: .New, account: account.clone(), mail: .Some(move mail) })
+    s.say("Recovered unsaved draft from your last session.", .Quiet, "", .Nothing, 6000)
+}
+
+priv fn cd_pick_account(s: Shell, preferred: str) -> str {
+    let account = if preferred != "" && red_can_draft(s, preferred) { preferred.clone() } else { red_account(s) }
+    if account != "" && red_can_draft(s, account) { account } else { "" }
+}
+
+priv fn cd_restore_pending(mut st: WritablePrimaryDraft, mut prev: PrevDraftSlot, mut s: Shell) -> bool needs { std.sys.Fs } {
+    let .Some(data) = std.mem.replace(mut st.pending, .None) else { return false }
     // Only overlay an open draft when the backup matches its exact committed revision;
     // legacy unversioned backups or older revisions recover as a separate draft later.
     if s.draft.open && data.id != "" && s.draft.id == data.id && !s.draft.dirty && data.revision > 0 && s.draft.revision == data.revision {
+        if !cd_reconcile_parking(mut prev) {
+            st.pending = .Some(move data)
+            return false
+        }
         s.draft.to.set(data.to.clone())
         s.draft.cc.set(data.cc.clone())
         s.draft.bcc.set(data.bcc.clone())
@@ -173,63 +357,156 @@ pub fn crash_draft_restore(mut cd: CrashDraft, mut s: Shell) -> bool needs { std
         return true
     }
     // If the exact same draft is already open at a newer/unknown revision with identical text,
-    // drop the redundant recovery file so crash backups resume for new edits.
+    // drop the redundant primary recovery file so crash backups resume for new edits.
     if s.draft.open && data.id != "" && s.draft.id == data.id
         && s.draft.to.value == data.to && s.draft.cc.value == data.cc && s.draft.bcc.value == data.bcc
         && s.draft.subject.value == data.subject && scribe.text(s.draft.body) == data.body {
-        cd_remove(cd.path)
-        cd_remove(cd.prev_path)
-        cd.flushed = 0
+        if !cd_reconcile_parking(mut prev) {
+            st.pending = .Some(move data)
+            return false
+        }
+        cd_remove(st.path)
+        st.flushed = 0
         return false
     }
-    // Park conflicting/legacy recovery in `prev_path` and clear `pending` so `crash_draft_turn`
-    // immediately resumes backing up live edits to the currently open draft.
+    // Park conflicting/legacy recovery in `prev` when that slot is free (or finish syncing an
+    // already-published copy) and clear `pending` so `crash_draft_turn` resumes live backups.
     if s.draft.open || s.covered() {
-        let encoded = std.json.encode(data)
-        if cd.prev_path != "" && cd_write_0600(cd.prev_path, encoded) {
-            cd_remove(cd.path)
-            cd.flushed = 0
-            cd.deferred = .Some(move data)
-        } else {
-            cd.pending = .Some(move data)
+        if prev is .Superseded { .. } && !cd_reconcile_parking(mut prev) {
+            st.pending = .Some(move data)
+            return false
+        }
+        let cur_prev = std.mem.replace(mut prev, .Locked)
+        match move cur_prev {
+            .Free { path: prev_path } => {
+                let encoded = std.json.encode(data)
+                match cd_write_0600(prev_path, encoded) {
+                    .Durable => {
+                        cd_remove(st.path)
+                        st.flushed = 0
+                        prev = .Deferred { path: prev_path, data: move data }
+                    }
+                    .PublishedUnsynced => {
+                        prev = .ParkingUnsynced { path: prev_path }
+                        st.pending = .Some(move data)
+                    }
+                    .Failed => {
+                        prev = .Free { path: prev_path }
+                        st.pending = .Some(move data)
+                    }
+                }
+            }
+            .ParkingUnsynced { path: prev_path } => {
+                if cd_sync_parent(prev_path) {
+                    cd_remove(st.path)
+                    st.flushed = 0
+                    prev = .Deferred { path: prev_path, data: move data }
+                } else {
+                    prev = .ParkingUnsynced { path: prev_path }
+                    st.pending = .Some(move data)
+                }
+            }
+            other => {
+                prev = move other
+                st.pending = .Some(move data)
+            }
         }
         return false
     }
-    let account = if data.account != "" && red_can_draft(s, data.account) { data.account.clone() } else { red_account(s) }
-    if account == "" || !red_can_draft(s, account) {
-        cd_remove(cd.path)
-        cd.flushed = 0
+    let account = cd_pick_account(s, data.account)
+    if account == "" {
+        // Retain the pending payload and both slot states until a draft-capable account exists.
+        st.pending = .Some(move data)
         return false
     }
-    let mail = letter.Mailto {
-        to: data.to.clone(),
-        cc: data.cc.clone(),
-        bcc: data.bcc.clone(),
-        subject: data.subject.clone(),
-        body: data.body.clone(),
+    if !cd_reconcile_parking(mut prev) {
+        st.pending = .Some(move data)
+        return false
     }
-    if from_deferred { cd_remove(cd.prev_path) }
-    red_begin(mut s, ComposeAsk { mode: .New, account, mail: .Some(move mail) })
-    s.say("Recovered unsaved draft from your last session.", .Quiet, "", .Nothing, 6000)
+    cd_open_new_draft(mut s, account, data)
     true
 }
 
-/// Periodically flushes unsaved local edits and deletes the file once saved, sent, or closed.
-pub fn crash_draft_turn(mut cd: CrashDraft, s: Shell, now: u64, closing: bool) needs { std.sys.Fs } {
-    if cd.path == "" || closing || cd.pending is .Some(_) { return }
+priv fn cd_restore_deferred(mut prev: PrevDraftSlot, mut s: Shell) -> bool needs { std.sys.Fs } {
+    if s.draft.open || s.covered() { return false }
+    let cur_prev = std.mem.replace(mut prev, .Locked)
+    match move cur_prev {
+        .Deferred { path, data } => {
+            let account = cd_pick_account(s, data.account)
+            if account == "" {
+                // Retain the deferred payload and its file until a draft-capable account exists.
+                prev = .Deferred { path, data: move data }
+                return false
+            }
+            cd_open_new_draft(mut s, account, data)
+            if !s.draft.open && s.compose_next is .None {
+                prev = .Deferred { path, data: move data }
+                return false
+            }
+            // Keep `prev` on disk until a durable replacement is written or the draft settles.
+            let token = cd_snapshot_token(data)
+            prev = .Retained { path, token }
+            true
+        }
+        other => {
+            prev = move other
+            false
+        }
+    }
+}
+
+/// Restores a recovered draft once the directory and any session restore have settled.
+/// Returns true when the UI should repaint.
+pub fn crash_draft_restore(mut cd: CrashDraft, mut s: Shell) -> bool needs { std.sys.Fs } {
+    if !s.dir.loaded || s.returning.epoch != 0 || s.draft.busy_any() {
+        return false
+    }
+    let cur = std.mem.replace(mut cd, .Off)
+    match move cur {
+        .Open { primary, prev } => {
+            let pv = move prev
+            let repaint = false
+            let next_primary: PrimaryDraftSlot = match move primary {
+                .Writable { state } => {
+                    let st = move state
+                    if st.pending is .Some(_) {
+                        repaint = cd_restore_pending(mut st, mut pv, mut s)
+                    } else if pv is .Deferred { .. } {
+                        repaint = cd_restore_deferred(mut pv, mut s)
+                    }
+                    .Writable { state: move st }
+                }
+                .Locked => {
+                    if pv is .Deferred { .. } {
+                        repaint = cd_restore_deferred(mut pv, mut s)
+                    }
+                    .Locked
+                }
+            }
+            cd = .Open { primary: move next_primary, prev: move pv }
+            repaint
+        }
+        .Off => false
+    }
+}
+
+/// Returns `true` when a durable replacement snapshot was written to `st.path` on this turn.
+priv fn cd_turn_writable(mut st: WritablePrimaryDraft, s: Shell, now: u64, replaces_prev: str) -> bool needs { std.sys.Fs } {
+    if st.pending is .Some(_) { return false }
     let unsaved = (s.draft.dirty || s.draft.saving) && !s.draft.sending && !s.draft.discarded && red_has_text(s.draft)
     if !unsaved {
-        if cd.flushed != 0 {
-            cd_remove(cd.path)
-            cd.flushed = 0
-            cd.next_ms = 0
+        if st.flushed != 0 {
+            cd_remove(st.path)
+            st.flushed = 0
+            st.next_ms = 0
         }
-        return
+        return false
     }
-    if now < cd.next_ms { return }
+    if now < st.next_ms { return false }
     let body = scribe.text(s.draft.body)
     let sig = cd_digest(s.draft, body)
-    if sig != cd.flushed {
+    let wrote_durable = false
+    if sig != st.flushed {
         let data = CrashDraftData {
             id: s.draft.id.clone(),
             account: s.draft.account.clone(),
@@ -240,16 +517,75 @@ pub fn crash_draft_turn(mut cd: CrashDraft, s: Shell, now: u64, closing: bool) n
             body,
             revision: s.draft.revision,
             at_ms: now,
+            replaces_prev: replaces_prev.clone(),
         }
         let encoded = std.json.encode(data)
-        if cd_write_0600(cd.path, encoded) { cd.flushed = sig }
+        match cd_write_0600(st.path, encoded) {
+            .Durable => {
+                st.flushed = sig
+                wrote_durable = true
+            }
+            .PublishedUnsynced => {
+                // Target was replaced, so keep `flushed` non-zero for cleanup while differing
+                // from `sig` so the next tick retries the parent-directory sync.
+                st.flushed = if sig == 1 { 2 } else { 1 }
+            }
+            .Failed => ()
+        }
     }
-    cd.next_ms = now + CRASH_DRAFT_EVERY_MS
+    st.next_ms = now + CRASH_DRAFT_EVERY_MS
+    wrote_durable
+}
+
+/// Periodically flushes unsaved local edits and deletes the file once saved, sent, or closed.
+pub fn crash_draft_turn(mut cd: CrashDraft, s: Shell, now: u64, closing: bool) needs { std.sys.Fs } {
+    if closing { return }
+    let cur = std.mem.replace(mut cd, .Off)
+    match move cur {
+        .Open { primary, prev } => {
+            let pv = move prev
+            let wrote_durable = false
+            let replaces_prev = match pv {
+                .Retained { token, .. } => token.clone()
+                _ => ""
+            }
+            let next_primary: PrimaryDraftSlot = match move primary {
+                .Writable { state } => {
+                    let st = move state
+                    wrote_durable = cd_turn_writable(mut st, s, now, replaces_prev)
+                    .Writable { state: move st }
+                }
+                .Locked => .Locked
+            }
+            if pv is .Retained { .. } && (wrote_durable || cd_retained_settled(s)) {
+                cd_release_retained(mut pv)
+            }
+            cd = .Open { primary: move next_primary, prev: move pv }
+        }
+        .Off => ()
+    }
 }
 
 /// Removes the recovery file on a clean window shutdown (only called when no draft edits remain).
 pub fn crash_draft_clear(mut cd: CrashDraft) needs { std.sys.Fs } {
-    if cd.pending is .Some(_) { return }
-    cd_remove(cd.path)
-    cd.flushed = 0
+    let cur = std.mem.replace(mut cd, .Off)
+    match move cur {
+        .Open { primary, prev } => {
+            let pv = move prev
+            let next_primary: PrimaryDraftSlot = match move primary {
+                .Writable { state } => {
+                    let st = move state
+                    if st.pending is .None {
+                        cd_remove(st.path)
+                        st.flushed = 0
+                    }
+                    .Writable { state: move st }
+                }
+                .Locked => .Locked
+            }
+            cd_release_retained(mut pv)
+            cd = .Open { primary: move next_primary, prev: move pv }
+        }
+        .Off => ()
+    }
 }

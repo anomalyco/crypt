@@ -423,6 +423,20 @@ pub fn main() -> u8 {
                 if l.mode is .Migrate { return migrate_cli(l.migrate_from, path) }
                 if !demo && !(l.mode is .Mcp) {
                     let dir = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+                    if dir.len() > 0 && !l.read_only {
+                        let has_db = try { std.sys.Fs.exists(path)? } catch {
+                            std.sys.IoError { .. } => {
+                                std.sys.Stdio.eprintln("Could not inspect mailbox path before startup.")
+                                return 1
+                            }
+                        }
+                        if !has_db {
+                            if cm_reconcile_pending_agents(dir) is .Err(msg) {
+                                std.sys.Stdio.eprintln("Migration cleanup failed: ${msg}")
+                                return 1
+                            }
+                        }
+                    }
                     let src_dir: Option<str> = if dir.len() > 0 && migrate_needed(dir) { .Some(dir.clone()) } else { .None }
                     let empty_bak = "${path}.empty.bak"
                     let swapped: Option<Vec<str>> = .None
@@ -448,7 +462,8 @@ pub fn main() -> u8 {
                                 .Some(moved) => migrate_restore_empty(path, empty_bak, moved)
                                 .None => true
                             }
-                            if legacy_fallback && restored {
+                            let dst_unknown = rep.error.starts_with("could not inspect destination mailbox")
+                            if legacy_fallback && restored && !dst_unknown {
                                 if !migrate_legacy_error_transient(rep.error) { migrate_mark_legacy_failed(dir, from_dir) }
                                 std.sys.Stdio.eprintln("Skipped legacy migration (${rep.error}); continuing with current store.")
                             } else {

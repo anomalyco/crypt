@@ -380,9 +380,7 @@ pub fn store_path(l: Launch) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
         // The MCP bridge reads a mailbox that is already there: it makes neither folder nor store.
         if l.mode is .Mcp && !std.sys.Fs.exists("${dir}/${name}")? { return .None }
         if !std.sys.Fs.exists(dir)? {
-            let parent = std.path.parent_in(std.path.host_flavor(), dir) ?? ""
-            if parent.len() > 0 { std.sys.Fs.make_dir_all(parent)? }
-            std.sys.Fs.create_dir_mode(dir, 448)?
+            fs_create_dir_0700_durable(dir)?
         }
         // A legacy Rust profile without mail.sqlite3 is migrated on launch (never during read-only --mcp).
         let st = std.sys.Fs.stat(dir)?
