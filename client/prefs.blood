@@ -10,6 +10,7 @@ const PRF_TITLE_H: f32 = 28.0
 /// A setting's row, and an account's.
 const PRF_ROW_H: f32 = 42.0
 const PRF_ACCOUNT_H: f32 = 36.0
+const PRF_TROUBLE_H: f32 = 54.0
 /// A switch's well, and how far under a row's top its one quiet sentence starts.
 const PRF_TRACK_W: f32 = 38.0
 const PRF_TRACK_H: f32 = 22.0
@@ -29,7 +30,7 @@ pub fn draw_prefs(s: Shell, mut v: ui.View<Act>) {
     let inner = ui.nonneg_f32(width - 2.0 * PRF_PAD)
     // A window too short for the sheet scrolls what it holds.
     let room = ui.nonneg_f32(s.vh - 48.0)
-    let tall = prf_height(s, inner) > room
+    let tall = prf_height(s, inner, mut v) > room
     let high: ui.Sizing = if tall { .Fixed(room) } else { .Hug }
     let layer = sheet_layer(mut v, "prefs", k)
     // The whole layer closes the sheet. It is no part of the sheet, so the keys draw no ring on it.
@@ -69,7 +70,7 @@ fn limited_downloads(s: Shell) -> bool {
 pub fn prf_keychain_locked(s: Shell) -> u64 {
     let n: u64 = 0
     for a in s.dir.accounts {
-        if a.trouble == "Keychain" { n += 1 }
+        if a.trouble is .Some(t) && t.kind == .Keychain { n += 1 }
     }
     n
 }
@@ -91,11 +92,12 @@ fn prf_keychain_banner(s: Shell, k: Look, mut v: ui.View<Act>) {
     v.end(move wrap)
 }
 
-fn prf_height(s: Shell, inner: f32) -> f32 {
+fn prf_height(s: Shell, inner: f32, mut v: ui.View<Act>) -> f32 {
     let keychain: f32 = if prf_keychain_locked(s) > 0 && !s.draft.open { PRF_KEYCHAIN_H } else { 0.0 }
     let automatic = if s.online || s.setup.signed.len() != 0 { PRF_NOTE_Y + prf_note_h(inner) + 6.0 } else { 0.0 }
     let network = if s.dir.download || limited_downloads(s) { HEADING_H + PRF_NOTE_Y + prf_note_h(inner) + 6.0 } else { 0.0 }
-    let accounts = std.num.max<u64>(1, s.dir.accounts.len())
+    let accounts_h: f32 = if s.dir.accounts.len() == 0 { PRF_ACCOUNT_H } else { 0.0 }
+    for a in s.dir.accounts { accounts_h += prf_account_h(s, a, inner, mut v) }
     let count = prf_senders(s).len()
     let signatures: f32 = if count > 0 { HEADING_H + count.to_f32() * PRF_ACCOUNT_H } else { 0.0 }
     let code_row = PRF_NOTE_Y + prf_note_h(inner) + 6.0
@@ -104,7 +106,7 @@ fn prf_height(s: Shell, inner: f32) -> f32 {
     // Split view's row and the sidebar's each carry a sentence; the other four are plain rows (including layout).
     keychain + automatic + network + codes + photo_settings_h(s, inner) + signatures + snippets_settings_h(s) + 2.0 * PRF_PAD + PRF_TITLE_H + 3.0 * HEADING_H + 4.0 * PRF_ROW_H
         + 2.0 * (PRF_NOTE_Y + prf_note_h(inner) + 6.0)
-        + accounts.to_f32() * PRF_ACCOUNT_H + adding + beacon_prefs_height(s, inner) + native_prefs_height(s, inner) + system_general_height(s) + appearance_prefs_height(s) + text_size_prefs_height(s)
+        + accounts_h + adding + beacon_prefs_height(s, inner) + native_prefs_height(s, inner) + system_general_height(s) + appearance_prefs_height(s) + text_size_prefs_height(s)
         + keymap_prefs_height(s)
 }
 
@@ -176,7 +178,7 @@ fn prf_content(s: Shell, k: Look, inner: f32, mut v: ui.View<Act>) {
         label(mut v, "words", "No accounts yet.", font(PT_CONTROL, ui.FACE_REGULAR), k.faint)
         v.end(move nobody)
     }
-    for i in 0..s.dir.accounts.len() { prf_account(s, k, s.dir.accounts[i], i, mut v) }
+    for i in 0..s.dir.accounts.len() { prf_account(s, k, s.dir.accounts[i], i, inner, mut v) }
     if s.setup.offered { setup_entry_row(s, k, mut v) }
     prf_signatures(s, k, mut v)
     snippets_settings(s, k, mut v)
@@ -278,26 +280,234 @@ fn prf_cell(s: Shell, k: Look, key: str, words: str, level: u8, mut v: ui.View<A
 }
 
 fn sync_status(a: Account) -> str {
-    match a.trouble {
-        "SignIn" => "Sign in again"
-        "Certificate" => "Certificate error"
-        "ServerRefusing" => "Server refused"
-        "Storage" => "Couldn’t save"
-        "Offline" => "Offline"
-        "Keychain" => "Keychain locked"
-        "" => ""
-        _ => "Couldn’t check mail"
+    let .Some(t) = a.trouble else { return "" }
+    match t.kind {
+        .SignIn => "Sign in again"
+        .Certificate => "Certificate error"
+        .ServerRefusing => "Server refused"
+        .RateLimited => "Rate limited"
+        .Storage => "Couldn’t save"
+        .Offline => "Offline"
+        .Keychain => "Keychain locked"
+        .Other => "Couldn’t check mail"
     }
 }
 
-/// An account as the directory has it: its name, its address, and whether it can't send.
-fn prf_account(s: Shell, k: Look, a: Account, index: u64, mut v: ui.View<Act>) {
+/// One quiet, plain-English sentence for an allowlisted `AccountTrouble`.
+fn trouble_detail(t: post.AccountTrouble) -> str {
+    match t.reason {
+        .AuthRefused => if t.kind == .SignIn {
+            "The server refused your saved sign-in."
+        } else {
+            "Sign-in refused. Crypt will try again."
+        }
+        .SessionExpired => "Your sign-in session expired."
+        .PermissionDenied => "The server denied access to this mailbox."
+        .ApiNotEnabled => "Gmail API isn’t enabled for this app."
+        .KeychainWouldAsk => "Unlock your keychain to resume syncing."
+        .CertificateUntrusted => "Server certificate couldn’t be verified."
+        .Timeout => "The server took too long to answer."
+        .TransportFailed => "Connection to the server was interrupted."
+        .ServerUnavailable => "The mail server is temporarily unavailable."
+        .ServerRefused => "The mail server refused the request."
+        .RateLimited => "The server asked Crypt to slow down."
+        .InvalidResponse => "The server sent an unexpected reply."
+        .InvalidEndpoint => "The saved server address isn’t valid."
+        .MailboxMissing => "Mailbox folder wasn’t found on the server."
+        .CheckpointExpired => "Sync progress expired. Retry to refresh."
+        .LimitExceeded => "Server reply exceeded the size limit."
+        .Unsupported => "Server doesn’t support this sync step."
+        .StorageFailed => "Couldn’t save mail. Check free disk space."
+        .None => match t.kind {
+            .SignIn => "Sign in again to keep checking mail."
+            .Certificate => "Server certificate couldn’t be verified."
+            .ServerRefusing => "The mail server refused the request."
+            .RateLimited => "The server asked Crypt to slow down."
+            .Storage => "Couldn’t save mail. Check free disk space."
+            .Offline => "Couldn’t reach the server. Check network."
+            .Keychain => "Unlock your keychain to resume syncing."
+            .Other => "Couldn’t check mail for this account."
+        }
+    }
+}
+
+/// Compact incident timing and attempt count, e.g. `"Since 10:14 · 3 tries"`.
+fn trouble_meta(t: post.AccountTrouble, c: Clock) -> str {
+    let since = if t.since_ms > 0 && t.since_ms <= std.i64.MAX.to_u64() {
+        "Since ${fmt_list_date(t.since_ms.to_i64(), c)}"
+    } else {
+        ""
+    }
+    let tries = if t.attempts == 1 {
+        "1 try"
+    } else if t.attempts > 1 {
+        "${fmt_count(t.attempts)} tries"
+    } else {
+        ""
+    }
+    if since != "" && tries != "" { "${since} · ${tries}" }
+    else if since != "" { since }
+    else { tries }
+}
+
+fn prf_account_caps(s: Shell, a: Account) -> (bool, bool, bool) {
+    let signed = s.setup.signed.contains(a.id)
+    let bound = signed || s.bound_accounts.contains(a.id) || s.bound_imap.contains(a.id)
+    let replaceable = !s.fixed_accounts.contains(a.id)
+    let can_rejoin = s.setup.offered && !s.draft.open && replaceable && (a.imap || (secure_input() && a.google))
+    let can_retry = !a.demo && !s.draft.open && bound
+    (signed, can_rejoin, can_retry)
+}
+
+fn prf_trouble_has_action(s: Shell, t: post.AccountTrouble, can_rejoin: bool, can_retry: bool) -> bool {
+    if s.draft.open { return false }
+    match t.kind {
+        .Keychain => true
+        .SignIn => can_rejoin
+        .Certificate | .ServerRefusing | .RateLimited | .Storage | .Offline | .Other => can_rejoin || can_retry
+    }
+}
+
+fn prf_trouble_stacked(inner: f32) -> bool { inner < 440.0 }
+
+fn prf_trouble_detail_h(mut v: ui.View<Act>, detail: str, content_w: f32) -> f32 {
+    let f = font(PT_META, ui.FACE_REGULAR)
+    if text_w(mut v, detail, f) > content_w { 34.0 } else { PANE_META_LH }
+}
+
+fn prf_trouble_h(s: Shell, a: Account, t: post.AccountTrouble, inner: f32, mut v: ui.View<Act>) -> f32 {
+    if !prf_trouble_stacked(inner) { return PRF_TROUBLE_H }
+    let (_, can_rejoin, can_retry) = prf_account_caps(s, a)
+    let content_w = ui.nonneg_f32(inner - 24.0)
+    let meta = trouble_meta(t, s.clock)
+    let meta_h: f32 = if meta != "" { 2.0 + PANE_META_LH } else { 0.0 }
+    let detail_h = prf_trouble_detail_h(mut v, trouble_detail(t), content_w)
+    let act_h: f32 = if prf_trouble_has_action(s, t, can_rejoin, can_retry) { 6.0 + 26.0 } else { 0.0 }
+    // Top/bottom well pad (8 + 8) + status + optional meta + gap + detail + optional action + bottom margin (6).
+    16.0 + PANE_META_LH + meta_h + 2.0 + detail_h + act_h + 6.0
+}
+
+fn prf_account_h(s: Shell, a: Account, inner: f32, mut v: ui.View<Act>) -> f32 {
+    match a.trouble {
+        .Some(t) => PRF_ACCOUNT_H + prf_trouble_h(s, a, t, inner, mut v)
+        .None => PRF_ACCOUNT_H
+    }
+}
+
+fn prf_account_checking(s: Shell, account: str) -> bool {
+    if s.net.flying is .Some(r) && r.kind is .CheckAccount { account: id } && id == account { return true }
+    for q in s.net.queue {
+        if q.kind is .CheckAccount { account: id } && id == account { return true }
+    }
+    false
+}
+
+fn prf_trouble_action(s: Shell, a: Account, t: post.AccountTrouble, can_rejoin: bool, can_retry: bool, mut v: ui.View<Act>) {
+    if s.draft.open { return }
+    match t.kind {
+        .Keychain => {
+            let _ = key_button(mut v, "unlock", "Unlock Keychain", 26.0, s, .UnlockKeychain { account: a.id.clone() })
+            pane_key_words(mut v, 26.0)
+        }
+        .SignIn => {
+            if can_rejoin {
+                let _ = key_button(mut v, "rejoin", "Sign in again", 26.0, s, .SetupRejoin { account: a.id.clone() })
+                pane_key_words(mut v, 26.0)
+                v.describe(0, "Sign in again to ${a.address}")
+            }
+        }
+        .Certificate => {
+            if can_rejoin {
+                let _ = key_button(mut v, "rejoin", "Sign in again", 26.0, s, .SetupRejoin { account: a.id.clone() })
+                pane_key_words(mut v, 26.0)
+                v.describe(0, "Sign in again to ${a.address}")
+            } else if can_retry {
+                let words = if prf_account_checking(s, a.id) { "Checking…" } else { "Retry" }
+                let _ = key_button(mut v, "retry", words, 26.0, s, .CheckAccount { account: a.id.clone() })
+                pane_key_words(mut v, 26.0)
+                v.describe(0, "Retry checking ${a.address}")
+            }
+        }
+        .ServerRefusing | .RateLimited | .Storage | .Offline | .Other => {
+            if can_retry {
+                let words = if prf_account_checking(s, a.id) { "Checking…" } else { "Retry" }
+                let _ = key_button(mut v, "retry", words, 26.0, s, .CheckAccount { account: a.id.clone() })
+                pane_key_words(mut v, 26.0)
+                v.describe(0, "Retry checking ${a.address}")
+            } else if can_rejoin {
+                let _ = key_button(mut v, "rejoin", "Sign in", 26.0, s, .SetupRejoin { account: a.id.clone() })
+                pane_key_words(mut v, 26.0)
+                v.describe(0, "Sign in to ${a.address}")
+            }
+        }
+    }
+}
+
+/// Quiet diagnostic strip and single recovery action rendered beneath a troubled account row.
+/// Stacks timing, wrapped detail copy, and the action button on narrow windows so nothing clips.
+fn prf_account_trouble(s: Shell, k: Look, a: Account, t: post.AccountTrouble, inner: f32,
+                       can_rejoin: bool, can_retry: bool, mut v: ui.View<Act>) {
+    let strip_h = prf_trouble_h(s, a, t, inner, mut v)
+    let wrap = v.open_col("trouble", ui.Box { w: .Fill, h: .Fixed(strip_h), gap: 0.0 })
+    paper.v_pad(mut v, insets(0.0, 0.0, 0.0, 6.0))
+    let floor = well_style(k, k.well_sheet, R_WELL)
+    let status = sync_status(a)
+    let tone = match t.kind {
+        .SignIn | .Certificate => k.bad
+        .Keychain | .Storage => k.warn
+        .ServerRefusing | .RateLimited | .Offline | .Other => k.text
+    }
+    let meta = trouble_meta(t, s.clock)
+    let detail = trouble_detail(t)
+    if prf_trouble_stacked(inner) {
+        let content_w = ui.nonneg_f32(inner - 24.0)
+        let detail_h = prf_trouble_detail_h(mut v, detail, content_w)
+        let col = v.open_col("box", ui.Box { w: .Fill, h: .Fill, gap: 6.0 })
+        paper.v_style(mut v, ui.Style { pad: insets(10.0, 8.0, 10.0, 8.0), ..floor })
+        let copy = v.open_col("copy", ui.Box { w: .Fill, h: .Hug, gap: 2.0 })
+        line(mut v, "status", status, .Fill, PANE_META_LH, font(PT_META, ui.FACE_MEDIUM), tone)
+        if meta != "" {
+            line(mut v, "meta", meta, .Fill, PANE_META_LH, font(PT_META, ui.FACE_REGULAR), k.faint)
+        }
+        line(mut v, "detail", detail, .Fill, detail_h, font(PT_META, ui.FACE_REGULAR), k.muted)
+        v.end(move copy)
+        if prf_trouble_has_action(s, t, can_rejoin, can_retry) {
+            let act_row = v.open_row("act", ui.Box { w: .Fill, h: .Fixed(26.0), gap: 0.0, align: .Center })
+            prf_trouble_action(s, a, t, can_rejoin, can_retry, mut v)
+            v.end(move act_row)
+        }
+        v.end(move col)
+    } else {
+        let row = v.open_row("box", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center })
+        paper.v_style(mut v, ui.Style { pad: insets(10.0, 6.0, 8.0, 6.0), ..floor })
+        let copy = v.open_col("copy", ui.Box { w: .Fill, h: .Hug, gap: 2.0 })
+        let head = v.open_row("head", ui.Box { w: .Fill, h: .Fixed(PANE_META_LH), gap: 0.0, align: .Center })
+        line(mut v, "status", status, if meta != "" { .Hug } else { .Fill }, PANE_META_LH, font(PT_META, ui.FACE_MEDIUM), tone)
+        if meta != "" {
+            line(mut v, "meta", " · ${meta}", .Fill, PANE_META_LH, font(PT_META, ui.FACE_REGULAR), k.faint)
+        }
+        v.end(move head)
+        line(mut v, "detail", detail, .Fill, PANE_META_LH, font(PT_META, ui.FACE_REGULAR), k.muted)
+        v.end(move copy)
+        prf_trouble_action(s, a, t, can_rejoin, can_retry, mut v)
+        v.end(move row)
+    }
+    v.end(move wrap)
+}
+
+/// An account as the directory has it: its name, its address, any sync trouble, and its actions.
+fn prf_account(s: Shell, k: Look, a: Account, index: u64, inner: f32, mut v: ui.View<Act>) {
     let named = a.name.len() > 0
-    let cell = v.open_col_ix(index, ui.Box { w: .Fill, h: .Fixed(PRF_ACCOUNT_H), gap: 0.0 })
-    let actions = v.open_row("actions", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center })
+    let (signed, can_rejoin, can_retry) = prf_account_caps(s, a)
+    let trouble_rejoins = match a.trouble {
+        .Some(t) => can_rejoin && (t.kind == .SignIn || t.kind == .Certificate || (!can_retry && t.kind != .Keychain))
+        .None => false
+    }
+    let row_h = prf_account_h(s, a, inner, mut v)
+    let cell = v.open_col_ix(index, ui.Box { w: .Fill, h: .Fixed(row_h), gap: 0.0 })
+    let actions = v.open_row("actions", ui.Box { w: .Fill, h: .Fixed(PRF_ACCOUNT_H), gap: 6.0, align: .Center })
     let box = v.open_stack("account", ui.Box { w: .Fill, h: .Fill })
     let issue = sync_status(a)
-    let rejoin = s.setup.offered && !s.draft.open && !s.setup.signed.contains(a.id) && a.trouble == "SignIn"
     let hint = if issue == "" { "Rename ${a.name}" } else { "Rename ${a.name}. ${issue}" }
     let edit = hit(mut v, "edit", hint, ui.Color.clear(), k.sheet_lift,
         s.hover, R_SHEET_ROW, .NameAccount { account: a.id.clone() })
@@ -308,33 +518,27 @@ fn prf_account(s: Shell, k: Look, a: Account, index: u64, mut v: ui.View<Act>) {
     line(mut v, "name", if named { a.name } else { a.address }, if show { .Hug } else { .Fill }, LH_CONTROL, font(PT_CONTROL, ui.FACE_MEDIUM), k.text)
     if show { line(mut v, "address", a.address, .Fill, LH_CONTROL, font(PT_CONTROL, ui.FACE_REGULAR), k.muted) }
     if edit == s.hover { label(mut v, "rename", "Rename", font(PT_META, ui.FACE_MEDIUM), k.muted) }
-    else if issue != "" {
-        if !rejoin && !(a.trouble == "Keychain" && !s.draft.open) {
-            label(mut v, "issue", issue, font(PT_META, ui.FACE_MEDIUM), if a.trouble == "Keychain" { k.warn } else { k.text })
-        }
-    }
-    else if !a.can_send { label(mut v, "limit", if a.can_draft { "Local drafts" } else { "Read only" }, font(PT_META, ui.FACE_REGULAR), k.faint) }
+    else if issue == "" && !a.can_send { label(mut v, "limit", if a.can_draft { "Local drafts" } else { "Read only" }, font(PT_META, ui.FACE_REGULAR), k.faint) }
     v.end(move row)
     v.end(move box)
-    if a.trouble == "Keychain" && !s.draft.open {
-        let _ = key_button(mut v, "unlock", "Unlock Keychain", 26.0, s, .UnlockKeychain { account: a.id.clone() })
-        pane_key_words(mut v, 26.0)
-    }
-    if s.setup.offered && !s.draft.open && secure_input() && a.google && (!s.setup.signed.contains(a.id) || !a.can_send) {
-        setup_link(s, k, "google", if rejoin || s.setup.signed.contains(a.id) { "Sign in again" } else { "Sign in" },
+    if !trouble_rejoins && can_rejoin && a.google && (!signed || !a.can_send) {
+        setup_link(s, k, "google", if signed { "Sign in again" } else { "Sign in" },
             "Sign in with Google for ${a.address}", .SetupRejoin { account: a.id.clone() }, mut v)
     } else if s.setup.offered && !s.draft.open && a.imap && !s.out.online_send.contains(a.id) {
-        if s.setup.signed.contains(a.id) {
+        if signed {
             setup_link(s, k, "sending", "Set up sending", "Set up sending for ${a.address}", .SetupSending { account: a.id.clone() }, mut v)
-        } else {
-            setup_link(s, k, "connect", if rejoin { "Sign in again" } else { "Sign in" }, "Sign in to ${a.address}", .SetupRejoin { account: a.id.clone() }, mut v)
+        } else if !trouble_rejoins && can_rejoin {
+            setup_link(s, k, "connect", "Sign in", "Sign in to ${a.address}", .SetupRejoin { account: a.id.clone() }, mut v)
         }
     }
-    if s.setup.offered && !s.draft.open && s.setup.signed.contains(a.id) {
+    if s.setup.offered && !s.draft.open && signed {
         setup_link(s, k, "signout", "Sign out…", "Sign out of ${a.address}", .SignOut { account: a.id.clone() }, mut v)
     }
     if !s.draft.open { extra_prefs_account(s, k, a, mut v) }
     v.end(move actions)
+    if a.trouble is .Some(t) {
+        prf_account_trouble(s, k, a, t, inner, can_rejoin, can_retry, mut v)
+    }
     v.end(move cell)
 }
 

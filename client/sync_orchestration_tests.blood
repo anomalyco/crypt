@@ -30,12 +30,12 @@ test "pull_command_conflicts matches Remove, DisableGoogleWrites, CheckNow, and 
 test "kc_classify_refresh_err and idle_stop_for distinguish transient from permanent errors" {
     assert kc_classify_refresh_err(.Authorization) == RefreshState.Revoked
     assert kc_classify_refresh_err(.Provider(provider.ProviderFailure.local(.Permission, "grantEnded"))) == RefreshState.Revoked
-    assert kc_classify_refresh_err(.Provider(provider.ProviderFailure.local(.InvalidRequest, "msNotPublicClient"))) == RefreshState.Revoked
-    assert kc_classify_refresh_err(.Provider(provider.ProviderFailure.local(.InvalidRequest, "otherTransient"))) == RefreshState.Transient
-    assert kc_classify_refresh_err(.Provider(provider.ProviderFailure.local(.Unavailable, "down"))) == RefreshState.Transient
-    assert kc_classify_refresh_err(.Provider(provider.ProviderFailure.local(.RateLimited, "rate"))) == RefreshState.Transient
-    assert kc_classify_refresh_err(.Offline) == RefreshState.Transient
-    assert kc_classify_refresh_err(.Tls) == RefreshState.Transient
+    assert kc_classify_refresh_err(.Provider(provider.ProviderFailure.local(.InvalidRequest, "msNotPublicClient"))) == RefreshState.Denied
+    assert kc_classify_refresh_err(.Provider(provider.ProviderFailure.local(.InvalidRequest, "otherTransient"))) is .Transient { .. }
+    assert kc_classify_refresh_err(.Provider(provider.ProviderFailure.local(.Unavailable, "down"))) is .Transient { kind: .Other, reason: .ServerUnavailable }
+    assert kc_classify_refresh_err(.Provider(provider.ProviderFailure.local(.RateLimited, "rate"))) is .Transient { kind: .RateLimited, reason: .RateLimited }
+    assert kc_classify_refresh_err(.Offline) is .Transient { kind: .Offline, .. }
+    assert kc_classify_refresh_err(.Tls) is .Transient { kind: .Other, reason: .CertificateUntrusted }
 
     assert idle_stop_for(.Authorization) == IdleStop.Park
     assert idle_stop_for(.Limit) == IdleStop.Throttled

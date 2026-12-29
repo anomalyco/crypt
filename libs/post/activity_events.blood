@@ -68,78 +68,312 @@ pub fn activity_note_sync(mut db: sqlite.Db, account: str, trouble: Option<str>,
     activity_record(mut db, ACTIVITY_TROUBLE, account, at_ms, .None, .None, .None, .Some(detail))?
 }
 
+/// Closed classification of an account's sync trouble.
+@derive(Copy, Eq, Show)
+pub enum TroubleKind {
+    SignIn
+    Certificate
+    ServerRefusing
+    RateLimited
+    Storage
+    Offline
+    Keychain
+    Other
+}
+
+/// Parse a stored or wire-level trouble kind name at the boundary.
+pub fn TroubleKind.parse(s: str) -> Option<TroubleKind> {
+    match s {
+        "SignIn" => .Some(.SignIn)
+        "Certificate" => .Some(.Certificate)
+        "ServerRefusing" => .Some(.ServerRefusing)
+        "RateLimited" => .Some(.RateLimited)
+        "Storage" => .Some(.Storage)
+        "Offline" => .Some(.Offline)
+        "Keychain" => .Some(.Keychain)
+        "Other" => .Some(.Other)
+        _ => .None
+    }
+}
+
+/// Serialize a `TroubleKind` back to its stored/wire-level name at the boundary.
+pub fn TroubleKind.word(k: TroubleKind) -> str {
+    match k {
+        .SignIn => "SignIn"
+        .Certificate => "Certificate"
+        .ServerRefusing => "ServerRefusing"
+        .RateLimited => "RateLimited"
+        .Storage => "Storage"
+        .Offline => "Offline"
+        .Keychain => "Keychain"
+        .Other => "Other"
+    }
+}
+
+/// Whether automatic background sync stops until the person resolves this trouble.
+pub fn TroubleKind.blocks_sync(k: TroubleKind) -> bool {
+    match k {
+        .SignIn | .Certificate | .Storage | .Keychain => true
+        .ServerRefusing | .RateLimited | .Offline | .Other => false
+    }
+}
+
+/// Whether this trouble is typically temporary and may clear on a later check.
+pub fn TroubleKind.is_transient(k: TroubleKind) -> bool {
+    match k {
+        .ServerRefusing | .RateLimited | .Offline => true
+        .SignIn | .Certificate | .Storage | .Keychain | .Other => false
+    }
+}
+
+/// Allowlisted, fixed reason token explaining why a sync attempt failed.
+/// Never carries raw server text, addresses, or credentials.
+@derive(Copy, Eq, Show)
+pub enum TroubleReason {
+    None
+    AuthRefused
+    SessionExpired
+    PermissionDenied
+    ApiNotEnabled
+    KeychainWouldAsk
+    CertificateUntrusted
+    Timeout
+    TransportFailed
+    ServerUnavailable
+    ServerRefused
+    RateLimited
+    InvalidResponse
+    InvalidEndpoint
+    MailboxMissing
+    CheckpointExpired
+    LimitExceeded
+    Unsupported
+    StorageFailed
+}
+
+/// Parse a stored or wire-level allowlisted reason token at the boundary.
+pub fn TroubleReason.parse(s: str) -> Option<TroubleReason> {
+    match s {
+        "authRefused" => .Some(.AuthRefused)
+        "sessionExpired" => .Some(.SessionExpired)
+        "permissionDenied" => .Some(.PermissionDenied)
+        "apiNotEnabled" => .Some(.ApiNotEnabled)
+        "keychainWouldAsk" => .Some(.KeychainWouldAsk)
+        "certificateUntrusted" => .Some(.CertificateUntrusted)
+        "timeout" => .Some(.Timeout)
+        "transportFailed" => .Some(.TransportFailed)
+        "serverUnavailable" => .Some(.ServerUnavailable)
+        "serverRefused" => .Some(.ServerRefused)
+        "rateLimited" => .Some(.RateLimited)
+        "invalidResponse" => .Some(.InvalidResponse)
+        "invalidEndpoint" => .Some(.InvalidEndpoint)
+        "mailboxMissing" => .Some(.MailboxMissing)
+        "checkpointExpired" => .Some(.CheckpointExpired)
+        "limitExceeded" => .Some(.LimitExceeded)
+        "unsupported" => .Some(.Unsupported)
+        "storageFailed" => .Some(.StorageFailed)
+        _ => .None
+    }
+}
+
+/// Serialize a `TroubleReason` back to its stored/wire-level token (`""` for `.None`).
+pub fn TroubleReason.word(r: TroubleReason) -> str {
+    match r {
+        .None => ""
+        .AuthRefused => "authRefused"
+        .SessionExpired => "sessionExpired"
+        .PermissionDenied => "permissionDenied"
+        .ApiNotEnabled => "apiNotEnabled"
+        .KeychainWouldAsk => "keychainWouldAsk"
+        .CertificateUntrusted => "certificateUntrusted"
+        .Timeout => "timeout"
+        .TransportFailed => "transportFailed"
+        .ServerUnavailable => "serverUnavailable"
+        .ServerRefused => "serverRefused"
+        .RateLimited => "rateLimited"
+        .InvalidResponse => "invalidResponse"
+        .InvalidEndpoint => "invalidEndpoint"
+        .MailboxMissing => "mailboxMissing"
+        .CheckpointExpired => "checkpointExpired"
+        .LimitExceeded => "limitExceeded"
+        .Unsupported => "unsupported"
+        .StorageFailed => "storageFailed"
+    }
+}
+
+/// Durable sync trouble recorded for one account.
+@derive(Copy, Eq, Show)
+pub struct AccountTrouble {
+    kind: TroubleKind
+    reason: TroubleReason = .None
+    since_ms: u64 = 0
+    attempts: u64 = 0
+}
+
+/// Typed outcome of an account sync attempt.
+@derive(Copy, Eq, Show)
+pub enum SyncOutcome {
+    Ok
+    Trouble { kind: TroubleKind, reason: TroubleReason }
+}
+
+priv fn trouble_has_reason(mut db: sqlite.Db) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    has_row(mut db, "SELECT 1 FROM pragma_table_info('inbox_trouble') WHERE name = 'reason'", [])?
+}
+
 /// How many sign-ins in a row a server may refuse before the person is asked to sign in again.
 pub const SIGN_IN_TRIES: u64 = 6
 
-/// Try an account that is waiting to be signed in to once more: one further refusal asks again.
+/// Try an account held after repeated auth refusals once more: one further refusal asks again.
+/// Non-refusal `SignIn` rows (such as `sessionExpired`) are left untouched so they do not inherit
+/// a synthetic refusal streak.
 pub fn sign_in_again(mut db: sqlite.Db, account: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     require_current(mut db)?
     db.exec("BEGIN IMMEDIATE")?
     errdefer rollback_quiet(mut db)
-    exec(mut db, "UPDATE inbox_trouble SET kind='ServerRefusing',attempts=?2 WHERE account=?1 AND kind='SignIn'",
-        [.Text(account.clone()), .UInt(SIGN_IN_TRIES - 1)])?
+    if trouble_has_reason(mut db)? {
+        exec(mut db, "UPDATE inbox_trouble SET kind='ServerRefusing',reason='authRefused',attempts=?2 WHERE account=?1 AND kind='SignIn' AND reason='authRefused'",
+            [.Text(account.clone()), .UInt(SIGN_IN_TRIES - 1)])?
+    }
     db.exec("COMMIT")?
 }
 
 /// A server refused a saved sign-in. Servers also do that when they are busy or were asked too often, and say it in the
-/// same words as for a wrong password: only the last of `SIGN_IN_TRIES` in a row counts as one, for `SignIn` stops
-/// every further try.
+/// same words as for a wrong password: only the last of `SIGN_IN_TRIES` consecutive auth refusals counts as one, for
+/// `SignIn` stops every further try.
 pub fn sign_in_refused(mut db: sqlite.Db, account: str, now_ms: u64)
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     require_current(mut db)?
     db.exec("BEGIN IMMEDIATE")?
     errdefer rollback_quiet(mut db)
-    let prior = find_int(mut db, "SELECT CASE kind WHEN 'SignIn' THEN ?2 WHEN 'ServerRefusing' THEN attempts ELSE 0 END
-        FROM inbox_trouble WHERE account=?1", [.Text(account.clone()), .UInt(SIGN_IN_TRIES)])? ?? 0
-    if prior + 1 >= SIGN_IN_TRIES.to_i64() {
-        sync_outcome_in_tx(mut db, account, "SignIn", now_ms)?
+    let has_reason = trouble_has_reason(mut db)?
+    let prior = if has_reason {
+        find_int(mut db, "SELECT CASE
+            WHEN kind = 'SignIn' AND reason = 'authRefused' THEN ?2
+            WHEN kind = 'ServerRefusing' AND reason = 'authRefused' THEN attempts
+            ELSE 0 END
+            FROM inbox_trouble WHERE account=?1", [.Text(account.clone()), .UInt(SIGN_IN_TRIES)])? ?? 0
     } else {
-        sync_outcome_in_tx(mut db, account, "ServerRefusing", now_ms)?
-        // What went before was another trouble: its tries aren't refusals.
-        if prior == 0 { exec(mut db, "UPDATE inbox_trouble SET attempts=1 WHERE account=?1", [.Text(account.clone())])? }
+        0i64
+    }
+    if prior + 1 >= SIGN_IN_TRIES.to_i64() {
+        if prior > 0 && has_reason {
+            exec(mut db, "UPDATE inbox_trouble SET kind='SignIn',reason='authRefused',attempts=min(4294967295,attempts+1) WHERE account=?1",
+                [.Text(account.clone())])?
+            let _ = activity_note_sync(mut db, account, .Some("syncFailed"), now_ms)?
+        } else {
+            sync_outcome_in_tx(mut db, account, .Trouble { kind: .SignIn, reason: .AuthRefused }, now_ms)?
+        }
+    } else {
+        sync_outcome_in_tx(mut db, account, .Trouble { kind: .ServerRefusing, reason: .AuthRefused }, now_ms)?
     }
     db.exec("COMMIT")?
 }
 
-priv fn sync_outcome_in_tx(mut db: sqlite.Db, account: str, trouble: str, now_ms: u64)
+priv fn sync_outcome_in_tx(mut db: sqlite.Db, account: str, outcome: SyncOutcome, now_ms: u64)
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    if trouble == "" {
-        exec(mut db, "DELETE FROM inbox_trouble WHERE account=?1", [.Text(account.clone())])?
-        let _ = activity_note_sync(mut db, account, .None, now_ms)?
-    } else {
-        exec(mut db, "INSERT INTO inbox_trouble(account,kind,since_ms,attempts)
-            SELECT id,?2,?3,1 FROM accounts WHERE id=?1
-            ON CONFLICT(account) DO UPDATE SET kind=excluded.kind,attempts=min(4294967295,inbox_trouble.attempts+1)",
-            [.Text(account.clone()), .Text(trouble.clone()), .UInt(now_ms)])?
-        let _ = activity_note_sync(mut db, account, .Some("syncFailed"), now_ms)?
+    match outcome {
+        .Ok => {
+            exec(mut db, "DELETE FROM inbox_trouble WHERE account=?1", [.Text(account.clone())])?
+            let _ = activity_note_sync(mut db, account, .None, now_ms)?
+        }
+        .Trouble { kind, reason } => {
+            let kind_word = kind.word()
+            let reason_word = if kind == .Keychain && reason == .None {
+                TroubleReason.KeychainWouldAsk.word()
+            } else {
+                reason.word()
+            }
+            if trouble_has_reason(mut db)? {
+                exec(mut db, "INSERT INTO inbox_trouble(account,kind,since_ms,attempts,reason)
+                    SELECT id,?2,?3,1,?4 FROM accounts WHERE id=?1
+                    ON CONFLICT(account) DO UPDATE SET
+                        since_ms = CASE WHEN inbox_trouble.kind = excluded.kind AND inbox_trouble.reason = excluded.reason
+                            THEN inbox_trouble.since_ms ELSE excluded.since_ms END,
+                        attempts = CASE WHEN inbox_trouble.kind = excluded.kind AND inbox_trouble.reason = excluded.reason
+                            THEN min(4294967295, inbox_trouble.attempts + 1) ELSE 1 END,
+                        kind = excluded.kind,
+                        reason = excluded.reason",
+                    [.Text(account.clone()), .Text(kind_word), .UInt(now_ms), .Text(reason_word)])?
+            } else {
+                exec(mut db, "INSERT INTO inbox_trouble(account,kind,since_ms,attempts)
+                    SELECT id,?2,?3,1 FROM accounts WHERE id=?1
+                    ON CONFLICT(account) DO UPDATE SET
+                        since_ms = CASE WHEN inbox_trouble.kind = excluded.kind
+                            THEN inbox_trouble.since_ms ELSE excluded.since_ms END,
+                        attempts = CASE WHEN inbox_trouble.kind = excluded.kind
+                            THEN min(4294967295, inbox_trouble.attempts + 1) ELSE 1 END,
+                        kind = excluded.kind",
+                    [.Text(account.clone()), .Text(kind_word), .UInt(now_ms)])?
+            }
+            let _ = activity_note_sync(mut db, account, .Some("syncFailed"), now_ms)?
+        }
     }
 }
 
-/// A failed check is still the same incident on the next attempt. Keep the
-/// counter and the watch transition atomic, never the server's diagnostic.
-pub fn sync_outcome(mut db: sqlite.Db, account: str, trouble: str, now_ms: u64)
+/// Record a typed sync outcome atomically with its watch-feed transition.
+/// Repeating the same `(kind, reason)` increments `attempts` and preserves `since_ms`;
+/// switching to a different `(kind, reason)` starts a fresh incident.
+pub fn record_sync_outcome(mut db: sqlite.Db, account: str, outcome: SyncOutcome, now_ms: u64)
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     require_current(mut db)?
     db.exec("BEGIN IMMEDIATE")?
     errdefer rollback_quiet(mut db)
-    sync_outcome_in_tx(mut db, account, trouble, now_ms)?
+    sync_outcome_in_tx(mut db, account, outcome, now_ms)?
     db.exec("COMMIT")?
+}
+
+/// String-boundary wrapper around `record_sync_outcome` for legacy callers (`""` clears trouble).
+pub fn sync_outcome(mut db: sqlite.Db, account: str, trouble: str, now_ms: u64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let outcome: SyncOutcome = if trouble == "" {
+        .Ok
+    } else {
+        let kind = TroubleKind.parse(trouble) ?? .Other
+        let reason: TroubleReason = if kind == .Keychain { .KeychainWouldAsk } else { .None }
+        .Trouble { kind, reason }
+    }
+    record_sync_outcome(mut db, account, outcome, now_ms)?
+}
+
+/// Read an account's current trouble row, parsed into closed allowlisted types.
+/// Compatible with read-only opens of older schema-2 stores lacking the `reason` column.
+pub fn account_trouble(mut db: sqlite.Db, account: str) -> Option<AccountTrouble>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let has_reason = trouble_has_reason(mut db)?
+    let sql = if has_reason {
+        "SELECT kind,since_ms,attempts,reason FROM inbox_trouble WHERE account=?1"
+    } else {
+        "SELECT kind,since_ms,attempts FROM inbox_trouble WHERE account=?1"
+    }
+    let st = db.prepare(sql)?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    if !st.step()? { return .None }
+    let kind = TroubleKind.parse(st.text(0)?) ?? .Other
+    let since_ms = std.num.max<i64>(0, st.int(1)?).to_u64()
+    let attempts = std.num.max<i64>(0, st.int(2)?).to_u64()
+    let raw_reason = if has_reason { st.text(3)? } else { "" }
+    let reason = TroubleReason.parse(raw_reason) ?? (if kind == .Keychain { .KeychainWouldAsk } else { .None })
+    .Some(AccountTrouble { kind, reason, since_ms, attempts })
 }
 
 pub fn directory_trouble(mut db: sqlite.Db, account: str, mut out: Out)
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let st = db.prepare("SELECT kind,since_ms,attempts FROM inbox_trouble WHERE account=?1")?
-    defer { let _ = try st.close() }
-    st.bind_text(1, account)?
-    if !st.step()? { out.field_null("trouble"); return }
+    let .Some(t) = account_trouble(mut db, account)? else { out.field_null("trouble"); return }
     out.key("trouble")
     out.obj()
-    let raw_kind = st.text(0)?
-    let is_kc = raw_kind == "Keychain"
-    out.field_text("kind", if is_kc { "Other" } else { raw_kind })
-    out.field_int("since_ms", st.int(1)?)
-    out.field_int("attempts", st.int(2)?)
+    let is_kc = t.kind == .Keychain
+    out.field_text("kind", if is_kc { "Other" } else { t.kind.word() })
+    out.field_uint("since_ms", t.since_ms)
+    out.field_uint("attempts", t.attempts)
     out.field_null("next_attempt_ms")
-    if is_kc { out.field_text("reason", "keychainWouldAsk") } else { out.field_null("reason") }
+    if is_kc {
+        out.field_text("reason", TroubleReason.KeychainWouldAsk.word())
+    } else if t.reason == .None {
+        out.field_null("reason")
+    } else {
+        out.field_text("reason", t.reason.word())
+    }
     out.end_obj()
 }

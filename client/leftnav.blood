@@ -565,7 +565,7 @@ fn nav_foot(mut v: ui.View<Act>, s: Shell, k: Look) {
     let told: u64 = 0
     let more: u64 = 0
     for i in 0..s.dir.accounts.len() {
-        if s.dir.accounts[i].demo || s.dir.accounts[i].trouble == "" { continue }
+        if s.dir.accounts[i].demo || s.dir.accounts[i].trouble is .None { continue }
         if told >= NAV_TROUBLES {
             more += 1
             continue
@@ -596,13 +596,14 @@ fn nav_trouble(mut v: ui.View<Act>, s: Shell, k: Look, i: u64, a: Account) {
     let words = "${name} · ${issue}"
     let cell = v.open_col_ix(i, ui.Box { w: .Fill, h: .Fixed(24.0), gap: 0.0 })
     let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fill })
-    let act = if a.trouble == "Keychain" { Act.UnlockKeychain { account: a.id.clone() } } else { Act.PrefsOpen }
+    let kind = match a.trouble { .Some(t) => t.kind, .None => post.TroubleKind.Other }
+    let act = if kind == .Keychain { Act.UnlockKeychain { account: a.id.clone() } } else { Act.PrefsOpen }
     let _ = pane_hit(mut v, "open", words, ui.Color.clear(), k.picked, s.hover, R_KEY, act)
     let c = v.open_row("c", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
     v.decorative()
     paper.v_pad(mut v, insets(10.0, 0.0, 10.0, 0.0))
     line(mut v, "words", words, .Fill, PANE_META_LH, font(PT_META, ui.FACE_REGULAR),
-        if a.trouble == "SignIn" { k.bad } else if a.trouble == "Keychain" { k.warn } else { k.muted })
+        if kind == .SignIn { k.bad } else if kind == .Keychain { k.warn } else { k.muted })
     v.end(move c)
     v.end(move box)
     v.end(move cell)

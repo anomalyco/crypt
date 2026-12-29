@@ -7,7 +7,11 @@ priv fn checked_account(args: std.json.Value, name: str, login: SignIn) -> str f
     if name == "TestSmtp" || name == "CheckStep" || name == "CompareGoogleStar" || name == "SyncPages" || name == "LookUpMessages" || name == "ProviderFacts" || name == "Probe" {
         return post.want_text(args, "account")?
     }
-    if args is .Null && (name == "CheckNow" || name == "RetryUnreadable") { return login.account.clone() }
+    if name == "CheckNow" {
+        let .Some(parsed) = parse_check_now_args(args) else { fail post.invalid() }
+        return parsed.account ?? login.account.clone()
+    }
+    if args is .Null && name == "RetryUnreadable" { return login.account.clone() }
     post.as_text(args)?
 }
 
@@ -114,6 +118,9 @@ priv fn network_read(mut db: sqlite.Db, sign: SignIn, name: str, args: std.json.
         login.page_limit = 1
         login.head_only = !login.retry
     }
+    if login.oauth && (login.secret == "" || login_bearer_expired(login, wall_ms(), std.sys.Clock.now())) {
+        fail post.offline()
+    }
     let report = transfer_mail(mut db, login, true)?
     if name == "CheckNow" { return "{\"ok\":\"Configured\"}" }
     if name == "RetryUnreadable" {
@@ -133,12 +140,12 @@ priv fn network_read(mut db: sqlite.Db, sign: SignIn, name: str, args: std.json.
 /// account backs off independently; manual checks can still try immediately.
 fn incoming_due(mut db: sqlite.Db, sign: SignIn, now: u64) -> bool
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if account_blocked_trouble(mut db, sign.account)? { return false }
     let tried_ms = post.recent_tried_ms(db, sign.account)
     post.has_row(mut db, "SELECT 1 FROM streams s JOIN remotes r ON r.account=s.account
         LEFT JOIN inbox_trouble t ON t.account=s.account
         WHERE s.account=?1 AND s.place=?2 AND r.enabled=1 AND s.checkpoint<>''
           AND s.resetting=0 AND s.synced_ms IS NOT NULL AND s.synced_ms<=?3-15000
-          AND (t.kind IS NULL OR t.kind NOT IN ('SignIn','Certificate','Storage'))
           AND ?4<=?3-CASE WHEN t.attempts>=5 THEN 900000
               WHEN t.attempts>=3 THEN 300000 WHEN t.attempts>=1 THEN 60000 ELSE 15000 END",
         [.Text(sign.account.clone()), .Text(login_place(sign)), .UInt(now), .UInt(tried_ms)])?
@@ -191,27 +198,89 @@ fn login_place(login: SignIn) -> str {
     } else { post.sha256_hex(login.folder) }
 }
 
-/// Only the local process can add to these in-memory sessions. An account
-/// selected over the protocol must match one of them before any dial.
-priv fn read_bound(mut db: sqlite.Db, sessions: Vec<SignIn>, name: str, args: std.json.Value) -> str
+struct AuthFailure {
+    account: str
+    /// True when `transfer_mail` already recorded `sign_in_refused` for this rejection,
+    /// so a subsequent `.Revoked` refresh must not count a second refusal for one command.
+    recorded: bool = false
+}
+
+struct ConnectedReply {
+    answer: Option<str> = .None
+    auth_failed: Vec<AuthFailure> = []
+    /// True when an all-accounts read also saw a non-auth failure on at least one account.
+    other_failed: bool = false
+    /// Sum of `Count` from accounts that succeeded during an all-accounts `RetryUnreadable`.
+    completed_count: u64 = 0
+}
+
+priv fn network_read_tracked(mut db: sqlite.Db, login: SignIn, name: str, args: std.json.Value,
+                             mut auth_failed: Vec<AuthFailure>) -> str
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
-    if name == "SearchServer" { return provider_search(mut db, sessions, args)? }
-    if sessions.len() == 1 { return network_read(mut db, sessions[0], name, args)? }
-    if args is .Null && (name == "CheckNow" || name == "RetryUnreadable") {
+    let recorded = name == "Sync" || name == "SyncPages" || name == "CheckNew"
+        || name == "CheckNow" || name == "RetryUnreadable"
+    try { network_read(mut db, login, name, args)? } catch {
+        provider.ProviderError.Authorization => {
+            auth_failed.push(AuthFailure { account: login.account.clone(), recorded })
+            fail provider.ProviderError.Authorization
+        }
+        post.Fault { kind, provider: prov, reason, seconds } => {
+            if reason == "signInNeeded" {
+                auth_failed.push(AuthFailure { account: login.account.clone(), recorded: false })
+            }
+            fail post.Fault { kind, provider: prov.clone(), reason: reason.clone(), seconds }
+        }
+        _ => ?
+    }
+}
+
+/// Only the local process can add to these in-memory sessions. An account
+/// selected over the protocol must match one of them before any dial.
+priv fn read_bound(mut db: sqlite.Db, sessions: Vec<SignIn>, name: str, args: std.json.Value,
+                   mut auth_failed: Vec<AuthFailure>, mut other_failed: bool, mut completed_count: u64) -> str
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    if name == "SearchServer" {
+        return try { provider_search(mut db, sessions, args, mut auth_failed)? } catch {
+            sqlite.SqliteError { kind, extended, offset, message } => {
+                other_failed = true
+                fail sqlite.SqliteError { kind, extended, offset, message: message.clone() }
+            }
+            post.Fault { kind, provider: prov, reason, seconds } => {
+                other_failed = true
+                fail post.Fault { kind, provider: prov.clone(), reason: reason.clone(), seconds }
+            }
+        }
+    }
+    if sessions.len() == 1 { return network_read_tracked(mut db, sessions[0], name, args, mut auth_failed)? }
+    let check_all = if name == "CheckNow" {
+        let .Some(parsed) = parse_check_now_args(args) else { fail post.invalid() }
+        parsed.account is .None
+    } else {
+        args is .Null && name == "RetryUnreadable"
+    }
+    if check_all {
         let count: u64 = 0
         let unavailable = false
         for login in sessions {
             // One unreachable mailbox must not prevent checking the rest.
-            let answer = try { network_read(mut db, login, name, args)? } catch {
-                sqlite.SqliteError { kind, extended, offset, message } =>
+            let auth_before = auth_failed.len()
+            let answer = try { network_read_tracked(mut db, login, name, args, mut auth_failed)? } catch {
+                sqlite.SqliteError { kind, extended, offset, message } => {
+                    other_failed = true
                     fail sqlite.SqliteError { kind, extended, offset, message: message.clone() }
+                }
                 _ => {
+                    if auth_failed.len() == auth_before { other_failed = true }
                     unavailable = true
                     continue
                 }
             }
-            if name == "RetryUnreadable" { count += post.want_uint(field(json_value(answer), "ok"), "Count")? }
+            if name == "RetryUnreadable" {
+                count += post.want_uint(field(json_value(answer), "ok"), "Count")?
+                completed_count = count
+            }
         }
         if unavailable { fail post.offline() }
         if name == "RetryUnreadable" { return "{\"ok\":{\"Count\":${count}}}" }
@@ -219,22 +288,27 @@ priv fn read_bound(mut db: sqlite.Db, sessions: Vec<SignIn>, name: str, args: st
     }
     let account = checked_account(args, name, sessions[0])?
     for login in sessions {
-        if account == login.account { return network_read(mut db, login, name, args)? }
+        if account == login.account { return network_read_tracked(mut db, login, name, args, mut auth_failed)? }
     }
     fail post.offline()
 }
 
-/// Stay off the network for all normal local commands and for every
-/// invocation that didn't explicitly opt into a connected session.
-pub fn connected_request(mut db: sqlite.Db, mut sessions: Vec<SignIn>, command: str) -> Option<str>
+fn connected_request_detail(mut db: sqlite.Db, mut sessions: Vec<SignIn>, command: str) -> ConnectedReply
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } {
-    if sessions.len() == 0 { return .None }
+    if sessions.len() == 0 {
+        match parse_check_now_command(command) {
+            .Invalid => return ConnectedReply { answer: .Some(post.err_text(post.invalid())) }
+            .Valid { args } => if args.account is .Some(_) { return ConnectedReply { answer: .Some(post.err_text(post.offline())) } }
+            .Other => ()
+        }
+        return ConnectedReply {}
+    }
     let scan = std.json.Cursor.new(command)
-    let .Some(f) = (scan.next_field() ?? .None) else { return .None }
+    let .Some(f) = (scan.next_field() ?? .None) else { return ConnectedReply {} }
     if f.key_eq("NetworkChanged") || f.key_eq("SetForeground") {
         // Never block foreground/network transitions on a synchronous transfer_mail call;
         // autosync picks up the nudge via preemptible ActivePull.
-        return .Some(local_command(mut db, command))
+        return ConnectedReply { answer: .Some(local_command(mut db, command)) }
     }
     if f.key_eq("Remove") || f.key_eq("DisableGoogleWrites") {
         // Apply the change to the active session only after SQLite commits.
@@ -256,27 +330,40 @@ pub fn connected_request(mut db: sqlite.Db, mut sessions: Vec<SignIn>, command: 
                 break
             }
         }
-        return .Some(move result)
+        return ConnectedReply { answer: .Some(move result) }
     }
     if !(f.key_eq("SearchServer") || f.key_eq("LookUpMessages") || f.key_eq("CleanDrafts") || f.key_eq("TestSmtp") || f.key_eq("CheckStep") || f.key_eq("CompareGoogleStar") || f.key_eq("Probe") || f.key_eq("Sync") || f.key_eq("SyncPages") || f.key_eq("CheckNew") || f.key_eq("CheckNow") ||
-            f.key_eq("RefreshIdentities") || f.key_eq("ProviderFacts") || f.key_eq("RetryUnreadable")) { return .None }
+            f.key_eq("RefreshIdentities") || f.key_eq("ProviderFacts") || f.key_eq("RetryUnreadable")) { return ConnectedReply {} }
+    let auth_failed: Vec<AuthFailure> = []
+    let other_failed = false
+    let completed_count: u64 = 0
     let reply = try {
         let c = post.as_variant(json_value(command))?
         if post.path_state(db).offline() {
-            if c.name == "SearchServer" { return .None }
+            if c.name == "SearchServer" { return ConnectedReply {} }
             fail post.offline()
         }
         if c.name == "CleanDrafts" { clean_drafts(mut db, sessions, post.as_text(c.value)?)? }
-        else { read_bound(mut db, sessions, c.name, c.value)? }
+        else { read_bound(mut db, sessions, c.name, c.value, mut auth_failed, mut other_failed, mut completed_count)? }
     } catch {
         post.Fault { kind, provider, reason, seconds } => post.err_text(post.Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds })
-        sqlite.SqliteError { .. } => "{\"err\":\"Storage\"}"
+        sqlite.SqliteError { .. } => {
+            other_failed = true
+            "{\"err\":\"Storage\"}"
+        }
         provider.ProviderError.Authorization => post.err_text(post.refusal("Permission", "signInNeeded"))
         provider.ProviderError.Tls => post.err_text(post.refusal("Unavailable", "secureConnectionFailed"))
         provider.ProviderError.Limit => post.err_text(post.over_limit("providerLimit"))
         _ => post.err_text(post.offline())
     }
-    .Some(reply)
+    ConnectedReply { answer: .Some(reply), auth_failed, other_failed, completed_count }
+}
+
+/// Stay off the network for all normal local commands and for every
+/// invocation that didn't explicitly opt into a connected session.
+pub fn connected_request(mut db: sqlite.Db, mut sessions: Vec<SignIn>, command: str) -> Option<str>
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } {
+    connected_request_detail(mut db, mut sessions, command).answer
 }
 
 /// A folder check uses the selected IMAP account's existing login, but never

@@ -212,6 +212,7 @@ fn guard_settle(mut db: sqlite.Db, p: post.Parcel, found: SendGuard, mut result:
 /// not leave, for the reason the provider gave.
 fn guard_waits(mut db: sqlite.Db, p: post.Parcel, fault: provider.ProviderError, mut result: Transfer) -> LastLook
     needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
+    result.send_error = .Some(fault.clone())
     let _ = record_delivery(mut db, p, .NotSent(fault.clone()), [], mut result)?
     LastLook.Waits
 }

@@ -6,11 +6,13 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
         std.sys.Stdio.eprintln("Not enough OS threads available to start the mailbox worker (Linux cgroup pids.max must be at least 8).")
         return 1u8
     }
+    let connected: Vec<str> = []
     let authorized: Vec<str> = []
     let incoming: Vec<str> = []
     let writable: Vec<str> = []
     if l.online && !l.service && !l.demo {
         for login in logins {
+            connected.push(login.account.clone())
             if login.kind == "imap" { incoming.push(login.account.clone()) }
             if login.send { authorized.push(login.account.clone()) }
             if login.write { writable.push(login.account.clone()) }
@@ -119,7 +121,7 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
             }
         }
         let result = if l.mode is .Window | .Capture {
-            desktop(l, preferences_for(l.profile.clone(), b), authorized, incoming, writable, mut sh, tx, ro_tx, events, fetch, loaded, look, known, ntx, nreplies)
+            desktop(l, preferences_for(l.profile.clone(), b), connected, authorized, incoming, writable, mut sh, tx, ro_tx, events, fetch, loaded, look, known, ntx, nreplies)
         } else {
             let initial = try { events.recv()? } catch { std.sync.ChannelClosed {} => MailEvent.Stopped { fault: "Closed" } }
             if initial is .Ready { control(l, tx, events) } else {

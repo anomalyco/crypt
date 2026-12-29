@@ -113,8 +113,8 @@ priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { Native
             }
         }
         .WarmImages { plans } => photo_warm(mut s, plans)
-        .Sessions { online, authorized, incoming, writable, signed, blocked } => {
-            autosync_apply_sessions(mut s, online, authorized, incoming, writable, signed, blocked)
+        .Sessions { online, connected, fixed, authorized, incoming, writable, signed, blocked } => {
+            autosync_apply_sessions(mut s, online, connected, fixed, authorized, incoming, writable, signed, blocked)
         }
         .WakeAt { at } => {
             p.wake_at = at
@@ -716,7 +716,7 @@ priv fn crypt_poll_live(live_box: u64, wait_ms: u64, mut into: [ui.engine.HostEv
     n
 }
 
-pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str>, writable: Vec<str>, mut sh: ui.Window,
+pub fn desktop(l: Launch, settings: str, connected: Vec<str>, authorized: Vec<str>, incoming: Vec<str>, writable: Vec<str>, mut sh: ui.Window,
     tx: std.sync.Sink<Work>, ro_tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, fetch: std.sync.Sink<PhotoJob>, loaded: std.sync.Channel<PhotoReply>,
     look: std.sync.Sink<PhotoLook>, known: std.sync.Channel<PhotoKnown>, ntx: std.sync.Sink<NativeJob>, nrx: std.sync.Channel<NativeReply>)
     -> u8 needs { ui.WindowHost, NativeDesktop, NativeKeychain, provider.NativeMail, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Random } {
@@ -725,6 +725,8 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
     page.load_faces(mut sh, mut s.faces, page.CORE_FAMILIES)
     s.setup.google.bundled = kc_bundled_google_id() != "" && kc_bundled_google_secret() != ""
     s.setup.microsoft.bundled = kc_bundled_ms_id() != ""
+    s.bound_accounts = connected.clone()
+    s.fixed_accounts = connected.clone()
     s.out.online_send = authorized.clone()
     s.bound_imap = incoming.clone()
     s.bound_write = writable.clone()

@@ -89,6 +89,15 @@ fn record_delivery(mut db: sqlite.Db, p: post.Parcel, answer: provider.Delivery,
     false
 }
 
+priv fn delivery_provider_error(answer: provider.Delivery) -> Option<provider.ProviderError> {
+    match answer {
+        .Accepted { .. } => .None
+        .Uncertain => .Some(.Uncertain)
+        .NotSent { fault } => .Some(fault.clone())
+        .Rejected { failure } => .Some(.SendRejected { failure: failure.clone() })
+    }
+}
+
 fn undeliverable() -> provider.Delivery {
     .Rejected(provider.SendFailure.ServerSaidNo { code: .None, text: "This message could not be encoded." })
 }
@@ -134,7 +143,9 @@ fn deliver_smtp(mut db: sqlite.Db, login: SignIn, mut result: Transfer)
         let look = before_send_imap(mut db, login, p, mut result)?
         if look == LastLook.Refused { continue }
         if look == LastLook.Waits { break }
+        let has_rcpts = letter.recipients(mail).len() > 0
         let answer = submit_smtp(mail, bytes, login)
+        if has_rcpts { result.send_error = delivery_provider_error(answer) }
         if !record_delivery(mut db, p, answer, move bytes, mut result)? { break }
     }
 }

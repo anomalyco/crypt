@@ -115,7 +115,7 @@ pub struct MailList {
 pub struct Account {
     google: bool = false
     skipped: u64 = 0
-    trouble: str = ""
+    trouble: Option<post.AccountTrouble> = .None
     imap: bool = false
     owner: str = ""
     imap_folders: Vec<ImapFolder> = []
@@ -602,6 +602,7 @@ pub enum ReqKind {
     DismissRepair
     Download { on: bool }
     CheckMail
+    CheckAccount { account: str }
     InboxCheck { account: str, retry: bool }
     FromDefault { account: str, address: str }
     AliasAdd { account: str, pattern: str }
@@ -1010,6 +1011,10 @@ pub struct Shell {
     /// The host adds message files on Command-O (a mailbox kept on this Mac), so a mailbox with
     /// nothing in it says so. A host with no such key sets it false (`set_import`).
     import_offered: bool = true
+    /// Accounts with a live session loaded in the worker (window-owned or `--online`).
+    bound_accounts: Vec<str> = []
+    /// Accounts whose worker session came from `--online` (`window_ticket == 0`) and cannot be replaced here.
+    fixed_accounts: Vec<str> = []
     bound_imap: Vec<str> = []
     bound_write: Vec<str> = []
     online: bool = false
@@ -1071,6 +1076,7 @@ pub enum Act {
     Back
     Refresh
     CheckMail
+    CheckAccount { account: str }
     InboxCheck { account: str, retry: bool }
     LoadMore
     TabMenu

@@ -17,9 +17,30 @@ fn wire_epoch(s: Shell, kind: ReqKind) -> u64 {
     }
 }
 
+/// Parse a `Directory` account's `trouble` object into closed, allowlisted types.
+priv fn wire_trouble(v: std.json.Value) -> Option<post.AccountTrouble> {
+    if !(v is .Object { .. }) { return .None }
+    let raw_reason = word(v, "reason")
+    let raw_kind = word(v, "kind")
+    let kind = if raw_reason == "keychainWouldAsk" {
+        post.TroubleKind.Keychain
+    } else if raw_kind == "" {
+        return .None
+    } else {
+        post.TroubleKind.parse(raw_kind) ?? .Other
+    }
+    let reason = post.TroubleReason.parse(raw_reason) ?? (if kind == .Keychain { .KeychainWouldAsk } else { .None })
+    .Some(post.AccountTrouble {
+        kind,
+        reason,
+        since_ms: wire_num(v, "since_ms"),
+        attempts: wire_num(v, "attempts"),
+    })
+}
 fn wire_duplicate(a: ReqKind, b: ReqKind) -> bool {
     match a {
         .CheckMail => b is .CheckMail
+        .CheckAccount { account } => b is .CheckAccount { account: other } && account == other
         .FolderRead { account, folder, scope } => {
             if b is .FolderRead { account: other, folder: name, scope: place } {
                 return account == other && folder == name && scope == place
@@ -307,6 +328,7 @@ pub fn wire_command(s: Shell, r: Req) -> str {
         .Download { on } => "{\"DownloadAnyway\":{\"on\":${on}}}"
         .Foreground { on } => "{\"SetForeground\":${on}}"
         .CheckMail => "{\"CheckNow\":null}"
+        .CheckAccount { account } => "{\"CheckNow\":${std.json.encode(account)}}"
         .Directory => "\"Directory\""
         .View { more, keep } => {
             // A saved search's tab reads the service's page of exactly that saved search in
@@ -472,7 +494,7 @@ fn wire_retired(mut s: Shell, r: Req) -> bool {
 pub fn wire_is_read(kind: ReqKind) -> bool {
     match kind {
         .Directory | .View { .. } | .Search { .. } | .ServerQuery { .. } | .Reader { .. }
-        | .FindHere { .. } | .Hydrate { .. } | .Pictures { .. } | .CheckMail
+        | .FindHere { .. } | .Hydrate { .. } | .Pictures { .. } | .CheckMail | .CheckAccount { .. }
         | .InboxCheck { .. } | .Foreground { .. } | .Network { .. } | .People { .. }
         | .TaskPage { .. } | .FolderRead { .. } | .DraftRows { .. } | .Discover { .. }
         | .LaterPage { .. } | .LaterNames { .. } | .Files { .. } | .Look { .. }
@@ -650,7 +672,7 @@ fn wire_pick_index(queue: Vec<Req>, ro_flying: Option<Req>, defer_snapshots: boo
                 }
                 return .Some(i)
             }
-            .Directory | .View { keep: true, .. } | .CheckMail => i += 1
+            .Directory | .View { keep: true, .. } | .CheckMail | .CheckAccount { .. } => i += 1
             _ => return first
         }
     }
@@ -805,7 +827,7 @@ fn wire_directory(mut s: Shell, data: std.json.Value) {
             can_file: word(rights, "mark") != "Refused" || wire_flag(rights, "remote_writes"),
             can_make_label: !(field(rights, "can_make_label") is .Bool { value: false }),
             google: word(info, "kind") == "google", skipped: wire_num(a, "unreadable_count"),
-            trouble: if word(field(a, "trouble"), "reason") == "keychainWouldAsk" { "Keychain" } else { word(field(a, "trouble"), "kind") },
+            trouble: wire_trouble(field(a, "trouble")),
             imap: word(info, "kind") == "imap", owner: word(info, "owner"), imap_folders: imap_folders(a),
             id, name: word(info, "name"), address: word(info, "address"),
             senders: verified_addresses(a),
@@ -1673,8 +1695,8 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) -> b
             folder_updated(mut s, account)
             if scope == "" { s.say("Checked ${first_words(folder, 48)}", .Quiet, "", .Nothing, 3000) }
         }
-        .CheckMail => {
-            if tag != "Configured" { return false }
+        .CheckMail | .CheckAccount { .. } => {
+            if tag != "Configured" && tag != "Queued" { return false }
             red_refresh(mut s)
         }
         .Directory => {
@@ -2125,7 +2147,7 @@ fn wire_failed(mut s: Shell, r: Req, err: std.json.Value) {
             return
         }
         .Download { .. } => { tell = true }
-        .CheckMail => {
+        .CheckMail | .CheckAccount { .. } => {
             red_refresh(mut s)
             if name == "Offline" {
                 let message = if s.dir.network == "Offline" { "You’re offline." }

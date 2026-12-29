@@ -193,7 +193,7 @@ test "toolbar unread status avoids middle ellipsis and steps down cleanly when n
     app.s.vh = 816.0
     app.s.prefs.layout = .Classic
     app.s.dir.loaded = true
-    app.s.dir.accounts = [Account { id: "a", name: "Personal", trouble: "Other" }]
+    app.s.dir.accounts = [Account { id: "a", name: "Personal", trouble: .Some(post.AccountTrouble { kind: .Other }) }]
     app.s.list.scope = "@inboxes"
     app.s.list.title = "All inboxes"
     app.s.list.unread = 0
@@ -225,7 +225,7 @@ test "toolbar unread status avoids middle ellipsis and steps down cleanly when n
 
     // Narrow Classic window (720pt) with compose enabled and short active tab ("Other"):
     // reserves the actual 88pt picker minimum so "Couldn’t check mail" stays visible.
-    app.s.dir.accounts = [Account { id: "a", name: "Personal", trouble: "Other", can_draft: true }]
+    app.s.dir.accounts = [Account { id: "a", name: "Personal", trouble: .Some(post.AccountTrouble { kind: .Other }), can_draft: true }]
     app.s.list.tab = "other"
     let narrow_draft = tm_render(app)
     assert tm_has_text(narrow_draft, "Couldn’t check mail")
@@ -244,7 +244,7 @@ test "compact Zen and narrow Wide bars keep issue actions and avoid truncating u
     zen.s.vh = 600.0
     zen.s.prefs.layout = .Zen
     zen.s.dir.loaded = true
-    zen.s.dir.accounts = [Account { id: "a", name: "Personal", trouble: "Keychain" }]
+    zen.s.dir.accounts = [Account { id: "a", name: "Personal", trouble: .Some(post.AccountTrouble { kind: .Keychain, reason: .KeychainWouldAsk }) }]
     zen.s.list.scope = "@inboxes"
     zen.s.list.title = "All inboxes"
     zen.s.list.tab = "other"
@@ -281,7 +281,7 @@ test "compact Zen and narrow Wide bars keep issue actions and avoid truncating u
     mail.s.vh = 600.0
     mail.s.prefs.layout = .Mail
     mail.s.dir.loaded = true
-    mail.s.dir.accounts = [Account { id: "a", name: "Personal", trouble: "Keychain" }]
+    mail.s.dir.accounts = [Account { id: "a", name: "Personal", trouble: .Some(post.AccountTrouble { kind: .Keychain, reason: .KeychainWouldAsk }) }]
     mail.s.list.scope = "@inboxes"
     mail.s.list.title = "All inboxes"
     mail.s.list.tab = "other"
@@ -301,7 +301,7 @@ test "compact Zen and narrow Wide bars keep issue actions and avoid truncating u
 
     // Wide layout at 320pt with Important active and "Couldn’t check mail": retries at
     // BAND_PICKER_MIN (88pt) so the 155pt issue and 113pt picker both remain reachable.
-    mail.s.dir.accounts = [Account { id: "a", name: "Personal", trouble: "Other" }]
+    mail.s.dir.accounts = [Account { id: "a", name: "Personal", trouble: .Some(post.AccountTrouble { kind: .Other }) }]
     mail.s.list.tab = "important"
     let mw_other = tm_render(mail)
     assert tm_has_text(mw_other, "Couldn’t check mail")
@@ -310,7 +310,7 @@ test "compact Zen and narrow Wide bars keep issue actions and avoid truncating u
     // Zen at 440pt with Important/Other and "Couldn’t check mail": stays compact so the
     // centered tab track does not clip the 160pt issue.
     zen.s.vw = 440.0
-    zen.s.dir.accounts = [Account { id: "a", name: "Personal", trouble: "Other" }]
+    zen.s.dir.accounts = [Account { id: "a", name: "Personal", trouble: .Some(post.AccountTrouble { kind: .Other }) }]
     zen.s.list.tab = "important"
     zen.s.list.tabs = [
         Tab { id: "important", name: "Important", unread: 0 }
@@ -327,7 +327,7 @@ test "compact Zen and narrow Wide bars keep issue actions and avoid truncating u
     cl.s.vh = 600.0
     cl.s.prefs.layout = .Classic
     cl.s.dir.loaded = true
-    cl.s.dir.accounts = [Account { id: "a", name: "Personal", trouble: "Other", can_draft: true }]
+    cl.s.dir.accounts = [Account { id: "a", name: "Personal", trouble: .Some(post.AccountTrouble { kind: .Other }), can_draft: true }]
     cl.s.list.scope = "@inboxes"
     cl.s.list.title = "All inboxes"
     cl.s.list.tab = "important"

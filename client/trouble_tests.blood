@@ -1,0 +1,1800 @@
+namespace crypt
+
+priv fn tt_has_button(w: ui.Scene<Act>, want: str) -> bool {
+    let n = w.slab.v.decl.id.len()
+    for i in 0..n {
+        if w.slab.v.decl.kind[i] is ui.engine.Kind.Button && tm_node_text(w, i) == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tt_find_button_rect(w: ui.Scene<Act>, want: str) -> Option<ui.Rect> {
+    let n = w.slab.v.decl.id.len()
+    for i in 0..n {
+        if w.slab.v.decl.kind[i] is ui.engine.Kind.Button && tm_node_text(w, i) == want {
+            return .Some(w.slab.laid.target[i])
+        }
+    }
+    .None
+}
+
+test "classify_pull_error maps ProviderError and ProviderFailure to allowlisted TroubleKind/TroubleReason (#164)" {
+    assert classify_pull_error(.Authorization) == (.SignIn, .AuthRefused)
+    assert classify_pull_error(.Tls) == (.Certificate, .CertificateUntrusted)
+    assert classify_pull_error(.Offline) == (.Offline, .None)
+    assert classify_pull_error(.Refused) == (.ServerRefusing, .ServerRefused)
+    assert classify_pull_error(.Throttled) == (.RateLimited, .RateLimited)
+    assert classify_pull_error(.RetryAfter { seconds: 30 }) == (.RateLimited, .RateLimited)
+    assert classify_pull_error(.Gone) == (.Other, .MailboxMissing)
+    assert classify_pull_error(.InvalidCheckpoint) == (.Other, .CheckpointExpired)
+    assert classify_pull_error(.Limit) == (.Other, .LimitExceeded)
+    assert classify_pull_error(.Protocol) == (.Other, .InvalidResponse)
+    assert classify_pull_error(.Unsupported) == (.Other, .Unsupported)
+
+    assert classify_pull_error(.Provider { failure: provider.ProviderFailure.local(.RateLimited, "rateLimited") }) == (.RateLimited, .RateLimited)
+    assert classify_pull_error(.Provider { failure: provider.ProviderFailure.local(.Unavailable, "timeout") }) == (.Other, .Timeout)
+    assert classify_pull_error(.Provider { failure: provider.ProviderFailure.local(.Unavailable, "transportFailed") }) == (.Other, .TransportFailed)
+    assert classify_pull_error(.Provider { failure: provider.ProviderFailure.local(.Unavailable, "serverUnavailable") }) == (.Other, .ServerUnavailable)
+    assert classify_pull_error(.Provider { failure: provider.ProviderFailure.local(.InvalidRequest, "invalidEndpoint") }) == (.Other, .InvalidEndpoint)
+    assert classify_pull_error(.Provider { failure: provider.ProviderFailure.shape("messages.list") }) == (.Other, .InvalidResponse)
+    // HTTP 403 permission refusals do not count as SignIn auth refusals.
+    assert classify_pull_error(.Provider { failure: provider.ProviderFailure.local(.Permission, "forbidden") }) == (.ServerRefusing, .PermissionDenied)
+    assert classify_pull_error(.Provider { failure: provider.ProviderFailure.local(.Permission, "apiNotEnabled") }) == (.ServerRefusing, .ApiNotEnabled)
+    // Revoked/expired grants do map to SignIn/AuthRefused.
+    assert classify_pull_error(.Provider { failure: provider.ProviderFailure.local(.Permission, "invalid_grant") }) == (.SignIn, .AuthRefused)
+}
+
+test "wire_trouble parses allowlisted fields, preserves Keychain compat, and drops unknown reasons (#164)" {
+    assert wire_trouble(json_value("null")) is .None
+    assert wire_trouble(json_value("{}")) is .None
+
+    let .Some(kc) = wire_trouble(json_value("{\"kind\":\"Other\",\"reason\":\"keychainWouldAsk\",\"since_ms\":1000,\"attempts\":2}")) else {
+        assert false
+        return
+    }
+    assert kc.kind == .Keychain && kc.reason == .KeychainWouldAsk && kc.since_ms == 1000 && kc.attempts == 2
+
+    let .Some(rl) = wire_trouble(json_value("{\"kind\":\"RateLimited\",\"reason\":\"rateLimited\",\"since_ms\":5000,\"attempts\":4}")) else {
+        assert false
+        return
+    }
+    assert rl.kind == .RateLimited && rl.reason == .RateLimited && rl.since_ms == 5000 && rl.attempts == 4
+
+    let .Some(unk) = wire_trouble(json_value("{\"kind\":\"FutureKind\",\"reason\":\"secret server message\",\"since_ms\":9,\"attempts\":1}")) else {
+        assert false
+        return
+    }
+    assert unk.kind == .Other && unk.reason == .None && unk.since_ms == 9 && unk.attempts == 1
+}
+
+test "CheckAccount queues per-account CheckNow and setup_finish keeps IMAP sending on rejoin (#164)" {
+    let s = Shell {}
+    let _ = reduce(mut s, .CheckAccount { account: "imap2" })
+    let _ = reduce(mut s, .CheckAccount { account: "imap2" })
+    assert s.net.queue.len() == 1
+    assert wire_pop(mut s) == .Some("{\"CheckNow\":\"imap2\"}")
+
+    // IMAP rejoin reply carrying both reading and sending preserves online_send and says Signed in.
+    let r = Shell {}
+    r.setup.open = true
+    r.setup.waiting = 7
+    r.setup.rejoin = "imap1"
+    r.setup.signed = ["imap1"]
+    r.out.online_send = ["imap1"]
+    setup_finish(mut r, 7, "{\"ok\":\"Configured\",\"reading\":\"imap1\",\"sending\":\"imap1\"}")
+    assert r.out.online_send.contains("imap1")
+    assert r.notice.text == "Signed in"
+}
+
+test "Settings shows reasons, metadata, and non-overlapping recovery buttons per TroubleKind (#164)" {
+    let app = TmApp {}
+    app.s.vw = 900.0
+    app.s.vh = 1800.0
+    app.s.clock.now_ms = 1_800_000_000_000
+    app.s.prefs_open = true
+    app.s.setup.offered = true
+    app.s.setup.signed = ["imap1", "imap2", "imap3"]
+    app.s.out.online_send = ["imap1"]
+    app.s.dir.loaded = true
+    app.s.dir.accounts = [
+        Account {
+            id: "imap1", name: "Work", address: "work@example.invalid", imap: true, can_send: true,
+            trouble: .Some(post.AccountTrouble { kind: .SignIn, reason: .AuthRefused, since_ms: 1_799_999_000_000, attempts: 6 }),
+        }
+        Account {
+            id: "imap2", name: "Side", address: "side@example.invalid", imap: true,
+            trouble: .Some(post.AccountTrouble { kind: .ServerRefusing, reason: .PermissionDenied, since_ms: 1_799_999_500_000, attempts: 3 }),
+        }
+        Account {
+            id: "imap3", name: "Fast", address: "fast@example.invalid", imap: true,
+            trouble: .Some(post.AccountTrouble { kind: .RateLimited, reason: .RateLimited, since_ms: 1_799_999_800_000, attempts: 1 }),
+        }
+        Account {
+            id: "imap4", name: "Vault", address: "vault@example.invalid", imap: true,
+            trouble: .Some(post.AccountTrouble { kind: .Keychain, reason: .KeychainWouldAsk, since_ms: 1_799_999_900_000, attempts: 1 }),
+        }
+    ]
+    let scene = tm_render(app)
+    assert tt_has_button(scene, "Sign in again")
+    assert tt_has_button(scene, "Retry")
+    assert tt_has_button(scene, "Unlock Keychain")
+    assert tm_has_text(scene, "The server refused your saved sign-in.")
+    assert tm_has_text(scene, "The server denied access to this mailbox.")
+    assert tm_has_text(scene, "The server asked Crypt to slow down.")
+    assert tm_has_text(scene, "Unlock your keychain to resume syncing.")
+    assert tm_any_text_contains(scene, "6 tries")
+    assert tm_any_text_contains(scene, "3 tries")
+    assert tm_any_text_contains(scene, "1 try")
+
+    // Verify detail text does not overlap the Sign in again button horizontally.
+    let .Some(detail_r) = tm_find_text_rect(scene, "The server refused your saved sign-in.") else { assert false; return }
+    let .Some(btn_r) = tt_find_button_rect(scene, "Sign in again") else { assert false; return }
+    assert detail_r.x + detail_r.w <= btn_r.x
+}
+
+test "Settings recovery actions are per-account and respect fixed --online sessions (#164)" {
+    let app = TmApp {}
+    app.s.vw = 900.0
+    app.s.vh = 1800.0
+    app.s.prefs_open = true
+    app.s.setup.offered = true
+    app.s.online = true
+    app.s.bound_accounts = ["a", "fixed1"]
+    app.s.fixed_accounts = ["fixed1"]
+    app.s.setup.signed = ["a"]
+    app.s.dir.loaded = true
+    // Only disconnected `b` (ServerRefusing) and fixed `fixed1` (SignIn) are in trouble.
+    app.s.dir.accounts = [
+        Account { id: "a", name: "Connected", address: "a@example.invalid", imap: true }
+        Account {
+            id: "b", name: "Disconnected", address: "b@example.invalid", imap: true,
+            trouble: .Some(post.AccountTrouble { kind: .ServerRefusing, reason: .ServerRefused, attempts: 2 }),
+        }
+        Account {
+            id: "fixed1", name: "Launcher", address: "fixed@example.invalid", imap: true,
+            trouble: .Some(post.AccountTrouble { kind: .SignIn, reason: .AuthRefused, attempts: 6 }),
+        }
+    ]
+    let scene = tm_render(app)
+    // Disconnected `b` must not get Retry even though `s.online` is true (because `a` is connected).
+    assert !tt_has_button(scene, "Retry")
+    assert tt_has_button(scene, "Sign in")
+    // Fixed `--online` session `fixed1` (window_ticket == 0) must not get Sign in again.
+    assert !tt_has_button(scene, "Sign in again")
+}
+
+test "Settings trouble strip stacks and fits text without clipping at 420pt (#164)" {
+    let app = TmApp {}
+    app.s.vw = 420.0
+    app.s.vh = 2600.0
+    app.s.clock.now_ms = 1_800_000_000_000
+    app.s.prefs_open = true
+    app.s.setup.offered = true
+    app.s.dir.loaded = true
+    let kc_t = post.AccountTrouble { kind: .Keychain, reason: .KeychainWouldAsk, since_ms: 1_760_000_000_000, attempts: 12 }
+    let un_t = post.AccountTrouble { kind: .Other, reason: .ServerUnavailable, since_ms: 1_799_999_000_000, attempts: 3 }
+    app.s.dir.accounts = [
+        Account { id: "kc", name: "Vault", address: "vault@example.invalid", imap: true, trouble: .Some(kc_t) }
+        Account { id: "un", name: "Mail", address: "mail@example.invalid", imap: true, trouble: .Some(un_t) }
+    ]
+    let scene = tm_render(app)
+    let measure = ui.Scene.open<Act>(64, 420.0, 600.0)
+    let fm = font(PT_META, ui.FACE_MEDIUM)
+    let fr = font(PT_META, ui.FACE_REGULAR)
+
+    let kc_meta = trouble_meta(kc_t, app.s.clock)
+    let kc_detail = trouble_detail(kc_t)
+    let .Some(sr) = tm_find_text_rect(scene, "Keychain locked") else { assert false; return }
+    let .Some(mr) = tm_find_text_rect(scene, kc_meta) else { assert false; return }
+    let .Some(dr) = tm_find_text_rect(scene, kc_detail) else { assert false; return }
+    let .Some(br) = tt_find_button_rect(scene, "Unlock Keychain") else { assert false; return }
+
+    assert sr.w >= text_w(mut measure.slab.v, "Keychain locked", fm)
+    assert mr.w >= text_w(mut measure.slab.v, kc_meta, fr)
+    let kc_dw = text_w(mut measure.slab.v, kc_detail, fr)
+    assert dr.w >= kc_dw || dr.h >= PANE_META_LH * 2.0
+    // Stacked button sits strictly below the detail copy.
+    assert dr.y + dr.h <= br.y
+
+    // With a wider 8pt/glyph measurer (43 * 8 = 344pt > 312pt), the detail cell expands and wraps
+    // cleanly to two lines inside the strip without overlapping the stacked Sign in button.
+    let un_detail = trouble_detail(un_t)
+    app.s.dir.accounts = [Account { id: "un", name: "Mail", address: "mail@example.invalid", imap: true, trouble: .Some(un_t) }]
+    let sh_wide = ui.Window.headless(.Dark)
+    let wide_font = ui.Scene.open<Act>(NODE_CAP, app.s.vw, app.s.vh)
+    wide_font.prefer(.Instant)
+    let _ = wide_font.step(app, mut sh_wide, ui.OutlineText { advance: 8.0 })
+    let .Some(udr) = tm_find_text_rect(wide_font, un_detail) else { assert false; return }
+    assert udr.h >= PANE_META_LH * 2.0
+    let .Some(ubr) = tt_find_button_rect(wide_font, "Sign in") else { assert false; return }
+    assert udr.y + udr.h <= ubr.y
+    // And verify the clipping cell holding un_detail is tall enough for the wrapped text.
+    let found_cell = false
+    for i in 0..wide_font.slab.v.decl.id.len() {
+        if wide_font.slab.v.decl.kind[i] is ui.engine.Kind.Text && tm_node_text(wide_font, i) == un_detail {
+            let p = wide_font.slab.v.decl.parent[i].to_u64()
+            let pr = wide_font.slab.laid.target[p]
+            assert pr.h >= udr.h
+            found_cell = true
+            break
+        }
+    }
+    assert found_cell
+}
+
+test "targeted Storage retry before first checkpoint queues one bounded pull and keeps hold (#164)" {
+    provide { std.sys.Host, sqlite.SqliteSys, provider.NativeMail, provider.NativeMailWire, NativeKeychain } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let now: u64 = 1_800_000_000_000
+        let _ = post.ensure_account(mut db, "a", "Work", "imap", "", "a@example.invalid", now)?
+        post.exec(mut db, "INSERT INTO remotes(account, provider, enabled, imap_host, imap_port, imap_security, imap_user, registered_ms, updated_ms)
+            VALUES ('a', 'imap', 1, 'imap.example.invalid', 993, 'tls', 'a@example.invalid', ?1, ?1)", [.UInt(now)])?
+        post.record_sync_outcome(mut db, "a", .Trouble { kind: .Storage, reason: .StorageFailed }, now)?
+
+        // Targeted CheckNow with no loaded sessions returns Offline instead of falling back to Configured.
+        let empty: Vec<SignIn> = []
+        assert connected_request(mut db, mut empty, "{\"CheckNow\":\"a\"}") == .Some("{\"err\":\"Offline\"}")
+        assert connected_request(mut db, mut empty, "{\"CheckNow\":{\"account\":\"a\",\"report_queued\":true}}") == .Some("{\"err\":\"Offline\"}")
+        assert connected_request(mut db, mut empty, "{\"CheckNow\":null}") is .None
+        assert connected_request(mut db, mut empty, "{\"CheckNow\":{\"account\":null,\"report_queued\":true}}") is .None
+
+        let login = SignIn {
+            kind: "imap", account: "a", address: "a@example.invalid",
+            host: "imap.example.invalid", port: 993, username: "a@example.invalid",
+            secret: "pw", folder: "INBOX", smtp_host: "", smtp_port: 465,
+            smtp_username: "", smtp_secret: "", oauth: false, smtp_oauth: false,
+            send: false, write: true, window_ticket: 0,
+        }
+        let logins: Vec<SignIn> = [login.clone()]
+        let sched = AutoSync { enabled: true, started_ms: now }
+        let revoked = false
+        // Blocked before explicit retry.
+        assert autosync_pick_pull(mut db, mut logins, mut sched, "", now + 100_000, mut revoked)? is .None
+
+        // Legacy CheckNow:null preserves Configured when deferred and does not bypass Storage hold;
+        // untargeted report_queued also does not claim Queued for blocked work.
+        assert autosync_request(mut db, mut logins, mut sched, "", "{\"CheckNow\":null}")? == .Some("{\"ok\":\"Configured\"}")
+        assert autosync_request(mut db, mut logins, mut sched, "", "{\"CheckNow\":{\"account\":null,\"report_queued\":true}}")? == .Some("{\"ok\":\"Configured\"}")
+        assert autosync_pick_pull(mut db, mut logins, mut sched, "", now + 100_000, mut revoked)? is .None
+
+        // Opt-in targeted CheckNow returns Queued and permits one bounded pull without clearing Storage trouble.
+        assert autosync_request(mut db, mut logins, mut sched, "", "{\"CheckNow\":{\"account\":\"a\",\"report_queued\":true}}")? == .Some("{\"ok\":\"Queued\"}")
+        let .Some(held) = post.account_trouble(mut db, "a")? else { assert false; return }
+        assert held.kind == .Storage
+        assert autosync_next_wake(mut db, logins, sched, 0)? != 0
+
+        // First pick succeeds and consumes the one-shot permit; second pick is blocked again.
+        assert autosync_pick_pull(mut db, mut logins, mut sched, "", now + 100_000, mut revoked)? is .Some(_)
+        assert autosync_pick_pull(mut db, mut logins, mut sched, "", now + 200_000, mut revoked)? is .None
+
+        // Fixed --online account with Certificate trouble before first checkpoint also gets one targeted retry;
+        // legacy string CheckNow keeps returning Configured.
+        post.record_sync_outcome(mut db, "a", .Trouble { kind: .Certificate, reason: .CertificateUntrusted }, now + 5)?
+        assert autosync_pick_pull(mut db, mut logins, mut sched, "", now + 300_000, mut revoked)? is .None
+        assert autosync_request(mut db, mut logins, mut sched, "", "{\"CheckNow\":\"a\"}")? == .Some("{\"ok\":\"Configured\"}")
+        let .Some(cert_held) = post.account_trouble(mut db, "a")? else { assert false; return }
+        assert cert_held.kind == .Certificate
+        assert autosync_pick_pull(mut db, mut logins, mut sched, "", now + 300_000, mut revoked)? is .Some(_)
+        assert autosync_pick_pull(mut db, mut logins, mut sched, "", now + 400_000, mut revoked)? is .None
+
+        // incoming_due blocks Keychain-held accounts via account_blocked_trouble.
+        post.exec(mut db, "INSERT INTO streams(account, place, checkpoint, cursor, validity, resetting, synced_ms)
+            VALUES ('a', 'INBOX', 'cp1', '', 1, 0, ?1)", [.UInt(now)])?
+        post.record_sync_outcome(mut db, "a", .Trouble { kind: .Keychain, reason: .KeychainWouldAsk }, now)?
+        assert !incoming_due(mut db, login, now + 1_000_000)?
+        post.record_sync_outcome(mut db, "a", .Ok, now + 10)?
+        assert incoming_due(mut db, login, now + 1_000_000)?
+
+        // Missing local refresh material records SignIn/SessionExpired, never an authRefused streak.
+        let _ = post.ensure_account(mut db, "g", "Gmail", "google", "", "g@example.invalid", now)?
+        let glogin = SignIn {
+            kind: "gmail", account: "g", address: "g@example.invalid",
+            host: "", port: 0, username: "g@example.invalid",
+            secret: "", folder: "", smtp_host: "", smtp_port: 0,
+            smtp_username: "", smtp_secret: "", oauth: true, smtp_oauth: false,
+            send: false, write: false, window_ticket: 1, expires_ms: 1,
+        }
+        assert autosync_refresh(mut db, mut glogin, "", now + 1_000_000)? == RefreshState.Expired
+        let .Some(gt) = post.account_trouble(mut db, "g")? else { assert false; return }
+        assert gt.kind == .SignIn && gt.reason == .SessionExpired && gt.attempts == 1
+    }
+}
+
+test "refresh errors and typed band status keep causes distinct (#164)" {
+    assert kc_classify_refresh_err(.Provider(provider.ProviderFailure.local(.Permission, "invalid_grant"))) == RefreshState.Revoked
+    assert kc_classify_refresh_err(.Provider(provider.ProviderFailure.local(.Permission, "forbidden"))) == RefreshState.Denied
+    assert kc_classify_refresh_err(.Provider(provider.ProviderFailure.local(.Permission, "clientDeleted"))) == RefreshState.Denied
+
+    let s = Shell {}
+    assert ui_band_issue(s) == (.None, "")
+    s.dir.accounts = [Account { id: "a", trouble: .Some(post.AccountTrouble { kind: .Keychain, reason: .KeychainWouldAsk }) }]
+    let (kind, label) = ui_band_issue(s)
+    assert kind == .Some(.Keychain) && label == "Keychain locked"
+    assert ui_issue_act(kind) is .UnlockKeychain { .. }
+    assert ui_issue_said(kind, label) == "Keychain locked. Unlock Keychain"
+    assert ui_issue_act(.Some(.Offline)) is .Refresh
+    assert ui_issue_act(.Some(.RateLimited)) is .PrefsOpen
+}
+
+priv struct TokenState {
+    replies: Vec<str> = []
+    dials: u64 = 0
+    open_fault: Option<provider.WireFault> = .None
+    delay_ms: u64 = 0
+}
+
+priv service TokenScript {
+    fn set_reply(raw: str)
+    fn push_reply(raw: str)
+    fn set_open_fault(fault: Option<provider.WireFault>)
+    fn set_delay_ms(ms: u64)
+    fn dial() -> (Option<provider.WireFault>, u64)
+    fn take_reply() -> str
+    fn dials() -> u64
+}
+
+priv layer TokenScripted: TokenScript {
+    let state: std.sync.Shared<std.sync.Mutex<TokenState>> = std.sync.Shared.new_mutex<TokenState>(TokenState {})
+    fn set_reply(raw: str) {
+        state.with_mutex(|mut s: TokenState| {
+            s.replies.clear()
+            s.replies.push(raw.clone())
+        })
+    }
+    fn push_reply(raw: str) { state.with_mutex(|mut s: TokenState| { s.replies.push(raw.clone()) }) }
+    fn set_open_fault(fault: Option<provider.WireFault>) {
+        state.with_mutex(|mut s: TokenState| { s.open_fault = fault })
+    }
+    fn set_delay_ms(ms: u64) {
+        state.with_mutex(|mut s: TokenState| { s.delay_ms = ms })
+    }
+    fn dial() -> (Option<provider.WireFault>, u64) {
+        state.with_mutex(|mut s: TokenState| -> (Option<provider.WireFault>, u64) {
+            s.dials += 1
+            let f = std.mem.replace(mut s.open_fault, .None)
+            let d = std.mem.replace(mut s.delay_ms, 0u64)
+            (f, d)
+        })
+    }
+    fn take_reply() -> str {
+        state.with_mutex(|mut s: TokenState| -> str {
+            if s.replies.len() == 0 { "" } else { s.replies.remove(0) ?? "" }
+        })
+    }
+    fn dials() -> u64 { state.with_mutex(|mut s: TokenState| -> u64 { s.dials }) }
+}
+
+priv layer TokenWire: provider.MailWire needs { TokenScript, std.sys.Clock } {
+    fn open(host: str, port: u16, timeout_ms: u64) -> u64 fails { provider.WireFault } {
+        let (fault, delay_ms) = TokenScript.dial()
+        if delay_ms > 0 {
+            std.sys.Clock.sleep(std.time.Duration { ns: (delay_ms * 1_000_000).to_i64() })
+        }
+        if fault is .Some(f) { fail f }
+        1
+    }
+    fn open_smtp_starttls(host: str, port: u16, timeout_ms: u64) -> u64 fails { provider.WireFault } { fail .Invalid }
+    fn open_loopback(server: provider.MailServer, start: provider.WireStart, timeout_ms: u64) -> u64 fails { provider.WireFault } { fail .Invalid }
+    fn loopback_pin(server: provider.MailServer, start: provider.WireStart, timeout_ms: u64, cancel_gen: u64) -> str fails { provider.WireFault } { fail .Invalid }
+    fn cancel_gen() -> u64 { 0 }
+    fn write(conn: u64, bytes: [u8], timeout_ms: u64) fails { provider.WireFault } {}
+    fn read(conn: u64, max: u64, timeout_ms: u64) -> Vec<u8> fails { provider.WireFault } {
+        let out: Vec<u8> = []
+        out.push_bytes(TokenScript.take_reply())
+        out
+    }
+    fn close(conn: u64) {}
+}
+
+priv fn tt_http_json(status: str, body: str) -> str {
+    "HTTP/1.1 ${status}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+test "autosync_refresh breaks authRefused streak on HTTP 429 and maps malformed local tokens to Expired (#164)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, TokenScripted, TokenWire } {
+        let dir = std.r#test.TempDir.with_prefix("trouble-oauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let profile = dir.path().clone()
+        assert kc_set_secret_file("${profile}/secrets.json")
+        defer { let _ = kc_set_secret_file("") }
+        kc_set_policy(.Write)
+
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let now: u64 = 1_800_000_000_000
+        let cid = "1234567890-abcdefghijklmnop.apps.googleusercontent.com"
+        let _ = post.ensure_account(mut db, "g", "Gmail", "google", "", "g@example.invalid", now)?
+        assert kc_save(profile, StoredSecret {
+            kind: "gmail", account: "g", refresh: "1//valid-refresh-token",
+            client_id: cid.clone(), client_secret: "test-secret",
+        })
+        let glogin = SignIn {
+            kind: "gmail", account: "g", address: "g@example.invalid",
+            host: "", port: 0, username: "g@example.invalid",
+            secret: "", folder: "", smtp_host: "", smtp_port: 0,
+            smtp_username: "", smtp_secret: "", oauth: true, smtp_oauth: false,
+            send: false, write: false, window_ticket: 1, expires_ms: 1,
+        }
+
+        // Five consecutive invalid_grant responses stay at ServerRefusing/authRefused (attempts = 5).
+        for i in 0..(post.SIGN_IN_TRIES - 1) {
+            TokenScript.set_reply(tt_http_json("400 Bad Request", "{\"error\":\"invalid_grant\"}"))
+            assert autosync_refresh(mut db, mut glogin, profile, now + i)? == RefreshState.Revoked
+        }
+        let .Some(five) = post.account_trouble(mut db, "g")? else { assert false; return }
+        assert five.kind == .ServerRefusing && five.reason == .AuthRefused && five.attempts == post.SIGN_IN_TRIES - 1
+
+        // An intervening HTTP 429 records RateLimited and breaks the authRefused streak.
+        TokenScript.set_reply(tt_http_json("429 Too Many Requests", "{\"error\":\"slow_down\"}"))
+        let rl_state = autosync_refresh(mut db, mut glogin, profile, now + 100)?
+        assert rl_state is .Transient { kind: .RateLimited, reason: .RateLimited }
+        let .Some(rl) = post.account_trouble(mut db, "g")? else { assert false; return }
+        assert rl.kind == .RateLimited && rl.reason == .RateLimited && rl.attempts == 1
+
+        // One more invalid_grant starts a fresh streak of 1 instead of escalating to SignIn.
+        TokenScript.set_reply(tt_http_json("400 Bad Request", "{\"error\":\"invalid_grant\"}"))
+        assert autosync_refresh(mut db, mut glogin, profile, now + 200)? == RefreshState.Revoked
+        let .Some(after) = post.account_trouble(mut db, "g")? else { assert false; return }
+        assert after.kind == .ServerRefusing && after.reason == .AuthRefused && after.attempts == 1
+
+        // Malformed nonempty stored refresh tokens (Google and Microsoft) return Expired without dialing.
+        let dials_before = TokenScript.dials()
+        let _ = post.ensure_account(mut db, "gbad", "BadG", "google", "", "gbad@example.invalid", now)?
+        assert kc_save(profile, StoredSecret {
+            kind: "gmail", account: "gbad", refresh: "bad token with space",
+            client_id: cid.clone(), client_secret: "test-secret",
+        })
+        let gbad = SignIn { account: "gbad", address: "gbad@example.invalid", username: "gbad@example.invalid", ..glogin.clone() }
+        assert autosync_refresh(mut db, mut gbad, profile, now + 300)? == RefreshState.Expired
+        let .Some(gbt) = post.account_trouble(mut db, "gbad")? else { assert false; return }
+        assert gbt.kind == .SignIn && gbt.reason == .SessionExpired
+
+        let _ = post.ensure_account(mut db, "mbad", "BadM", "imap", "", "mbad@example.invalid", now)?
+        assert kc_save(profile, StoredSecret {
+            kind: "microsoft", account: "mbad", refresh: "bad\ttoken",
+            client_id: "00000000-0000-0000-0000-000000000001",
+        })
+        let mbad = SignIn {
+            kind: "microsoft", account: "mbad", address: "mbad@example.invalid",
+            host: "outlook.office365.com", port: 993, username: "mbad@example.invalid",
+            secret: "", folder: "INBOX", smtp_host: "", smtp_port: 587,
+            smtp_username: "", smtp_secret: "", oauth: true, smtp_oauth: false,
+            send: false, write: false, window_ticket: 1, expires_ms: 1,
+        }
+        assert autosync_refresh(mut db, mut mbad, profile, now + 400)? == RefreshState.Expired
+        let .Some(mbt) = post.account_trouble(mut db, "mbad")? else { assert false; return }
+        assert mbt.kind == .SignIn && mbt.reason == .SessionExpired
+        assert TokenScript.dials() == dials_before
+    }
+}
+
+test "expire_sign_ins retains refreshable OAuth sessions with backoff until threshold or expiry (#164)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, MailWake, TokenScripted, TokenWire } {
+        let dir = std.r#test.TempDir.with_prefix("trouble-expire")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let profile = dir.path().clone()
+        assert kc_set_secret_file("${profile}/secrets.json")
+        defer { let _ = kc_set_secret_file("") }
+        kc_set_policy(.Write)
+
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let now = wall_ms()
+        let cid = "1234567890-abcdefghijklmnop.apps.googleusercontent.com"
+        let _ = post.ensure_account(mut db, "g", "Gmail", "google", "", "g@example.invalid", now)?
+        assert kc_save(profile, StoredSecret {
+            kind: "gmail", account: "g", refresh: "1//valid-refresh-token",
+            client_id: cid.clone(), client_secret: "test-secret",
+        })
+
+        let mail = std.sync.Channel.new<MailEvent>(8)
+        let mail_tx = mail.sink()
+        defer {
+            mail_tx.release()
+            mail.close()
+            let _ = std.sync.Channel.into_vec(move mail)
+        }
+
+        let logins: Vec<SignIn> = [SignIn {
+            kind: "gmail", account: "g", address: "g@example.invalid",
+            host: "gmail.googleapis.com", port: 443, username: "g@example.invalid",
+            secret: "stale-bearer", folder: "INBOX", smtp_host: "", smtp_port: 0,
+            smtp_username: "", smtp_secret: "", oauth: true, smtp_oauth: false,
+            send: false, write: false, window_ticket: KC_RESTORED_TICKET_BASE, expires_ms: 1,
+        }]
+
+        // Client-config denial retires the expired bearer, records permissionDenied, and retains the session.
+        TokenScript.set_reply(tt_http_json("400 Bad Request", "{\"error\":\"unauthorized_client\"}"))
+        assert expire_sign_ins(mut db, profile, mut logins, mail_tx, 0)?
+        assert logins.len() == 1
+        assert logins[0].secret == ""
+        assert logins[0].next_refresh_ms > now
+        assert mail.len() == 0
+        let .Some(denied) = post.account_trouble(mut db, "g")? else { assert false; return }
+        assert denied.kind == .ServerRefusing && denied.reason == .PermissionDenied && denied.attempts == 1
+
+        // Backoff prevents an immediate second dial before next_refresh_ms.
+        let dials_after_deny = TokenScript.dials()
+        assert expire_sign_ins(mut db, profile, mut logins, mail_tx, 0)?
+        assert TokenScript.dials() == dials_after_deny
+
+        // First SIGN_IN_TRIES - 1 invalid_grant responses stay retained as ServerRefusing/authRefused.
+        for i in 0..(post.SIGN_IN_TRIES - 1) {
+            logins[0].next_refresh_ms = 0
+            TokenScript.set_reply(tt_http_json("400 Bad Request", "{\"error\":\"invalid_grant\"}"))
+            assert expire_sign_ins(mut db, profile, mut logins, mail_tx, 0)?
+            assert logins.len() == 1
+            assert logins[0].secret == ""
+            assert logins[0].next_refresh_ms > now
+            let .Some(t) = post.account_trouble(mut db, "g")? else { assert false; return }
+            assert t.kind == .ServerRefusing && t.reason == .AuthRefused && t.attempts == i + 1
+        }
+        assert mail.len() == 0
+
+        // The SIGN_IN_TRIES-th invalid_grant escalates to SignIn/authRefused (not sessionExpired) and drops it.
+        logins[0].next_refresh_ms = 0
+        TokenScript.set_reply(tt_http_json("400 Bad Request", "{\"error\":\"invalid_grant\"}"))
+        assert expire_sign_ins(mut db, profile, mut logins, mail_tx, 0)?
+        assert logins.len() == 0
+        assert mail.len() == 1
+        let .Some(esc) = post.account_trouble(mut db, "g")? else { assert false; return }
+        assert esc.kind == .SignIn && esc.reason == .AuthRefused && esc.attempts == post.SIGN_IN_TRIES
+
+        // Missing local refresh material expires immediately as SignIn/sessionExpired.
+        let _ = post.ensure_account(mut db, "gmiss", "Missing", "google", "", "m@example.invalid", now)?
+        logins.push(SignIn {
+            kind: "gmail", account: "gmiss", address: "m@example.invalid",
+            host: "gmail.googleapis.com", port: 443, username: "m@example.invalid",
+            secret: "", folder: "INBOX", smtp_host: "", smtp_port: 0,
+            smtp_username: "", smtp_secret: "", oauth: true, smtp_oauth: false,
+            send: false, write: false, window_ticket: KC_RESTORED_TICKET_BASE, expires_ms: 1,
+        })
+        assert expire_sign_ins(mut db, profile, mut logins, mail_tx, 0)?
+        assert logins.len() == 0
+        let .Some(miss) = post.account_trouble(mut db, "gmiss")? else { assert false; return }
+        assert miss.kind == .SignIn && miss.reason == .SessionExpired
+    }
+}
+
+test "immediate CheckNow refreshes checkpointed refresh-only Gmail and skips pull when not ready (#164)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, TokenScripted, TokenWire } {
+        let dir = std.r#test.TempDir.with_prefix("trouble-checknow")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let profile = dir.path().clone()
+        assert kc_set_secret_file("${profile}/secrets.json")
+        defer { let _ = kc_set_secret_file("") }
+        kc_set_policy(.Write)
+
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let now = wall_ms()
+        let cid = "1234567890-abcdefghijklmnop.apps.googleusercontent.com"
+        let _ = post.ensure_account(mut db, "g", "Gmail", "google", "", "g@example.invalid", now)?
+        post.exec(mut db, "INSERT INTO remotes(account, provider, enabled, registered_ms, updated_ms)
+            VALUES ('g', 'gmail', 1, ?1, ?1)", [.UInt(now)])?
+        post.exec(mut db, "INSERT INTO streams(account, place, checkpoint, cursor, validity, resetting, synced_ms)
+            VALUES ('g', '', '100', '', 0, 0, ?1)", [.UInt(now)])?
+        assert kc_save(profile, StoredSecret {
+            kind: "gmail", account: "g", refresh: "1//valid-refresh-token",
+            client_id: cid.clone(), client_secret: "test-secret",
+        })
+
+        let logins: Vec<SignIn> = [SignIn {
+            kind: "gmail", account: "g", address: "g@example.invalid",
+            host: "gmail.googleapis.com", port: 443, username: "g@example.invalid",
+            secret: "", folder: "INBOX", smtp_host: "", smtp_port: 0,
+            smtp_username: "", smtp_secret: "", oauth: true, smtp_oauth: false,
+            send: false, write: false, window_ticket: KC_RESTORED_TICKET_BASE, expires_ms: 1,
+        }]
+        let sched = AutoSync { enabled: true, started_ms: now }
+        let cmd = "{\"CheckNow\":{\"account\":\"g\",\"report_queued\":true}}"
+
+        // Direct connected_request with an empty OAuth bearer refuses without calling transfer_mail or recording authRefused.
+        assert connected_request(mut db, mut logins, cmd) == .Some("{\"err\":\"Offline\"}")
+        assert TokenScript.dials() == 0
+        assert post.account_trouble(mut db, "g")? is .None
+
+        // Transient 429 during refresh records RateLimited, returns providerLimit, and never dials Gmail.
+        TokenScript.set_reply(tt_http_json("429 Too Many Requests", "{\"error\":\"slow_down\"}"))
+        let .Some(rl_ans) = autosync_request(mut db, mut logins, mut sched, profile, cmd)? else { assert false; return }
+        assert rl_ans.contains("providerLimit")
+        assert TokenScript.dials() == 1
+        assert logins[0].secret == ""
+        let .Some(rl) = post.account_trouble(mut db, "g")? else { assert false; return }
+        assert rl.kind == .RateLimited && rl.reason == .RateLimited
+
+        // Successful refresh installs the new bearer before pulling (even if the subsequent Gmail call is 429).
+        TokenScript.set_reply(tt_http_json("200 OK", "{\"access_token\":\"ya29.fresh\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        TokenScript.push_reply(tt_http_json("429 Too Many Requests", "{\"error\":{\"code\":429,\"message\":\"slow\"}}"))
+        let _ = autosync_request(mut db, mut logins, mut sched, profile, cmd)?
+        assert logins[0].secret == "ya29.fresh"
+        assert logins[0].next_refresh_ms == 0
+        assert TokenScript.dials() == 3
+        let .Some(after) = post.account_trouble(mut db, "g")? else { assert false; return }
+        assert after.reason != .AuthRefused
+    }
+}
+
+test "outbound auth-refusal streak clears on auth success and breaks on non-auth errors without clearing holds (#164)" {
+    provide { std.sys.Host, sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let now: u64 = 1_800_000_000_000
+        let _ = post.ensure_account(mut db, "a", "Work", "imap", "", "a@example.invalid", now)?
+
+        // Five auth refusals, then an intervening Throttled breaks the streak to RateLimited.
+        for i in 0..(post.SIGN_IN_TRIES - 1) {
+            assert record_outbound_provider_error(mut db, "a", .Authorization, now + i)?
+        }
+        assert record_outbound_provider_error(mut db, "a", .Throttled, now + 10)?
+        let .Some(rl) = post.account_trouble(mut db, "a")? else { assert false; return }
+        assert rl.kind == .RateLimited && rl.reason == .RateLimited && rl.attempts == 1
+
+        // Next Authorization starts at 1 instead of escalating to SignIn.
+        assert record_outbound_provider_error(mut db, "a", .Authorization, now + 20)?
+        let .Some(one) = post.account_trouble(mut db, "a")? else { assert false; return }
+        assert one.kind == .ServerRefusing && one.reason == .AuthRefused && one.attempts == 1
+
+        // Successful authentication clears an active authRefused streak.
+        assert clear_auth_refusal_streak(mut db, "a", now + 30)?
+        assert post.account_trouble(mut db, "a")? is .None
+
+        // Unrelated holds and non-auth trouble are neither cleared nor overwritten.
+        post.record_sync_outcome(mut db, "a", .Trouble { kind: .Storage, reason: .StorageFailed }, now + 40)?
+        assert !clear_auth_refusal_streak(mut db, "a", now + 41)?
+        assert !record_outbound_provider_error(mut db, "a", .Offline, now + 42)?
+        let .Some(st) = post.account_trouble(mut db, "a")? else { assert false; return }
+        assert st.kind == .Storage && st.reason == .StorageFailed
+
+        post.record_sync_outcome(mut db, "a", .Trouble { kind: .ServerRefusing, reason: .PermissionDenied }, now + 50)?
+        assert !clear_auth_refusal_streak(mut db, "a", now + 51)?
+        assert !record_outbound_provider_error(mut db, "a", .Offline, now + 52)?
+        let .Some(pd) = post.account_trouble(mut db, "a")? else { assert false; return }
+        assert pd.kind == .ServerRefusing && pd.reason == .PermissionDenied
+    }
+}
+
+test "legacy SignIn row with empty reason allows one bounded fixed-login attempt and strict CheckNow parsing (#164)" {
+    provide { std.sys.Host, sqlite.SqliteSys, provider.NativeMail, provider.NativeMailWire, NativeKeychain } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let now: u64 = 1_800_000_000_000
+        let _ = post.ensure_account(mut db, "a", "Work", "imap", "", "a@example.invalid", now)?
+        post.exec(mut db, "INSERT INTO remotes(account, provider, enabled, imap_host, imap_port, imap_security, imap_user, registered_ms, updated_ms)
+            VALUES ('a', 'imap', 1, 'imap.example.invalid', 993, 'tls', 'a@example.invalid', ?1, ?1)", [.UInt(now)])?
+        post.record_sync_outcome(mut db, "a", .Trouble { kind: .SignIn, reason: .None }, now)?
+
+        let fixed = SignIn {
+            kind: "imap", account: "a", address: "a@example.invalid",
+            host: "imap.example.invalid", port: 993, username: "a@example.invalid",
+            secret: "fresh-pw", folder: "INBOX", smtp_host: "", smtp_port: 465,
+            smtp_username: "", smtp_secret: "", oauth: false, smtp_oauth: false,
+            send: false, write: true, window_ticket: 0,
+        }
+        let logins: Vec<SignIn> = [fixed.clone()]
+        let sched = AutoSync { enabled: true, started_ms: now }
+        let idx = pace_index(mut sched, "a")
+        sched.paces[idx].failures = 3
+        sched.paces[idx].next_sync_ms = now + 999_000
+
+        // Malformed and empty-target CheckNow payloads are rejected without mutating scheduler backoff or cancelling pulls.
+        let bad_cmds: [str; 11] = [
+            "{\"CheckNow\":{\"account\":42,\"report_queued\":true}}",
+            "{\"CheckNow\":{\"account\":false}}",
+            "{\"CheckNow\":{\"report_queued\":true}}",
+            "{\"CheckNow\":{}}",
+            "{\"CheckNow\":{\"account\":\"a\",\"report_queued\":\"yes\"}}",
+            "{\"CheckNow\":{\"account\":\"a\",\"extra\":1}}",
+            "{\"CheckNow\":42}",
+            "{\"CheckNow\":null,\"extra\":1}",
+            "{\"CheckNow\":\"\"}",
+            "{\"CheckNow\":{\"account\":\"\"}}",
+            "{\"CheckNow\":{\"account\":\"\",\"report_queued\":true}}",
+        ]
+        for bad in bad_cmds {
+            assert !pull_command_conflicts(bad)
+            assert !pull_work_cancels_initial(.Command { json: bad.clone() }, "a")
+            autosync_note_command(mut sched, bad)
+            assert sched.paces[idx].failures == 3
+            assert sched.paces[idx].next_sync_ms == now + 999_000
+            assert autosync_request(mut db, mut logins, mut sched, "", bad)? == .Some("{\"err\":\"Invalid\"}")
+        }
+        assert pull_command_conflicts("{\"CheckNow\":{\"account\":null,\"report_queued\":true}}")
+        assert pull_work_cancels_initial(.Command { json: "{\"CheckNow\":{\"account\":null,\"report_queued\":true}}" }, "a")
+        assert pull_work_cancels_initial(.Command { json: "{\"CheckNow\":{\"account\":\"a\",\"report_queued\":true}}" }, "a")
+        assert !pull_work_cancels_initial(.Command { json: "{\"CheckNow\":{\"account\":\"b\",\"report_queued\":true}}" }, "a")
+        let empty: Vec<SignIn> = []
+        assert connected_request(mut db, mut empty, "{\"CheckNow\":{\"account\":42}}") == .Some("{\"err\":\"Invalid\"}")
+        assert connected_request(mut db, mut empty, "{\"CheckNow\":\"\"}") == .Some("{\"err\":\"Invalid\"}")
+        assert connected_request(mut db, mut empty, "{\"CheckNow\":{\"account\":\"\"}}") == .Some("{\"err\":\"Invalid\"}")
+
+        // Fixed --online login gets one bounded attempt past legacy SignIn/None without inventing a refusal count.
+        let revoked = false
+        assert autosync_pick_pull(mut db, mut logins, mut sched, "", now + 1_000_000, mut revoked)? is .None
+        assert autosync_request(mut db, mut logins, mut sched, "", "{\"CheckNow\":{\"account\":\"a\",\"report_queued\":true}}")? == .Some("{\"ok\":\"Queued\"}")
+        let .Some(kept) = post.account_trouble(mut db, "a")? else { assert false; return }
+        assert kept.kind == .SignIn && kept.reason == .None && kept.attempts == 1
+        assert autosync_pick_pull(mut db, mut logins, mut sched, "", now + 1_000_000, mut revoked)? is .Some(_)
+        assert autosync_pick_pull(mut db, mut logins, mut sched, "", now + 2_000_000, mut revoked)? is .None
+
+        // A non-fixed window session is not released and never reports Queued.
+        let win_logins: Vec<SignIn> = [SignIn { window_ticket: 1, ..fixed.clone() }]
+        assert autosync_request(mut db, mut win_logins, mut sched, "", "{\"CheckNow\":{\"account\":null,\"report_queued\":true}}")? == .Some("{\"ok\":\"Configured\"}")
+        let .Some(refused) = autosync_request(mut db, mut win_logins, mut sched, "", "{\"CheckNow\":{\"account\":\"a\",\"report_queued\":true}}")? else { assert false; return }
+        assert refused.contains("signInNeeded")
+        assert autosync_pick_pull(mut db, mut win_logins, mut sched, "", now + 3_000_000, mut revoked)? is .None
+    }
+}
+
+test "RequestKeychainAccess keeps Keychain hold when no session can be installed (#164)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain } {
+        let dir = std.r#test.TempDir.with_prefix("trouble-unlock")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let profile = dir.path().clone()
+        assert kc_set_secret_file("${profile}/secrets.json")
+        defer { let _ = kc_set_secret_file("") }
+        kc_set_policy(.Write)
+
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        kc_meta_init(mut db)?
+        let now: u64 = 1_800_000_000_000
+        let _ = post.ensure_account(mut db, "target", "Target", "imap", "", "t@example.invalid", now)?
+        post.exec(mut db, "INSERT INTO remotes(account, provider, enabled, imap_host, imap_port, imap_security, imap_user, registered_ms, updated_ms)
+            VALUES ('target', 'imap', 1, 'imap.example.invalid', 993, 'tls', 't@example.invalid', ?1, ?1)", [.UInt(now)])?
+        post.record_sync_outcome(mut db, "target", .Trouble { kind: .Keychain, reason: .KeychainWouldAsk }, now)?
+        assert kc_save(profile, StoredSecret {
+            kind: "imap", account: "target", host: "imap.example.invalid", port: 993,
+            user: "t@example.invalid", secret: "pw",
+        })
+
+        // Fill logins to LOGIN_LIMIT with other accounts so autosync_upsert_login returns false.
+        let logins: Vec<SignIn> = []
+        for i in 0..LOGIN_LIMIT {
+            logins.push(SignIn {
+                kind: "imap", account: "acc-${i}", address: "a${i}@example.invalid",
+                host: "imap.example.invalid", port: 993, username: "a${i}@example.invalid",
+                secret: "pw", folder: "INBOX", smtp_host: "", smtp_port: 465,
+                smtp_username: "", smtp_secret: "", oauth: false, smtp_oauth: false,
+                send: false, write: false, window_ticket: 1,
+            })
+        }
+        let sched = AutoSync { enabled: true, started_ms: now }
+        let compat = ApiCompat {}
+        let cmd = "{\"RequestKeychainAccess\":{\"account\":\"target\"}}"
+        let .Some(full_ans) = api_compat_command(mut db, mut logins, mut sched, mut compat, profile, false, cmd) else { assert false; return }
+        assert full_ans.contains("sessionLimit")
+        assert logins.len() == LOGIN_LIMIT
+        let .Some(still_held) = post.account_trouble(mut db, "target")? else { assert false; return }
+        assert still_held.kind == .Keychain
+
+        // Incomplete stored secret cannot construct a login: fails and keeps the Keychain hold.
+        assert kc_save(profile, StoredSecret {
+            kind: "imap", account: "target", host: "imap.example.invalid", port: 993,
+            user: "t@example.invalid", secret: "",
+        })
+        let empty_logins: Vec<SignIn> = []
+        let .Some(bad_ans) = api_compat_command(mut db, mut empty_logins, mut sched, mut compat, profile, false, cmd) else { assert false; return }
+        assert bad_ans.contains("keychainError")
+        assert empty_logins.len() == 0
+        let .Some(still_held2) = post.account_trouble(mut db, "target")? else { assert false; return }
+        assert still_held2.kind == .Keychain
+    }
+}
+
+priv fn tt_queue_smtp_mail(mut db: sqlite.Db, account: str, to: str, at_ms: u64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let begin = post.run(mut db, "{\"BeginDraft\":{\"account\":${std.json.encode(account)},\"mode\":\"New\"}}", at_ms)?
+    let id = word(field(field(json_value(begin), "ok"), "Draft"), "id")
+    assert id != ""
+    let save = post.run(mut db, "{\"SaveDraft\":{\"id\":${std.json.encode(id)},\"revision\":1,\"fields\":{\"to\":[${std.json.encode(to)}],\"cc\":[],\"bcc\":[],\"subject\":\"Hi\",\"body\":\"Hello\"}}}", at_ms)?
+    assert save.contains("\"Draft\"")
+    let sent = post.run(mut db, "{\"SendDraft\":{\"id\":${std.json.encode(id)},\"revision\":2}}", at_ms)?
+    assert sent.contains("\"Submission\"")
+}
+
+test "autosync_send_one breaks authRefused streak on SMTP timeout and recipient rejection (#164)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, TokenScripted, TokenWire } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let now = wall_ms()
+        let past = now - 60_000
+        let _ = post.ensure_account(mut db, "a", "Work", "imap", "Ada", "a@example.invalid", past)?
+        post.exec(mut db, "INSERT INTO remotes(account, provider, enabled, imap_host, imap_port, imap_security, imap_user, smtp_host, smtp_port, smtp_security, smtp_user, registered_ms, updated_ms)
+            VALUES ('a', 'imap', 1, 'imap.example.invalid', 993, 'tls', 'a@example.invalid', 'smtp.example.invalid', 465, 'tls', 'a@example.invalid', ?1, ?1)", [.UInt(past)])?
+        post.transfer_options(mut db, "a", true, false)?
+
+        let logins: Vec<SignIn> = [SignIn {
+            kind: "imap", account: "a", address: "a@example.invalid",
+            host: "imap.example.invalid", port: 993, username: "a@example.invalid",
+            secret: "pw", folder: "INBOX", smtp_host: "smtp.example.invalid", smtp_port: 465,
+            smtp_username: "a@example.invalid", smtp_secret: "pw", oauth: false, smtp_oauth: false,
+            send: true, write: false, window_ticket: 1,
+        }]
+        let sched = AutoSync { enabled: true, started_ms: past }
+
+        // 1. Five auth refusals followed by an SMTP timeout breaks the streak to Other/timeout.
+        for i in 0..(post.SIGN_IN_TRIES - 1) { post.sign_in_refused(mut db, "a", past + i)? }
+        tt_queue_smtp_mail(mut db, "a", "to@example.invalid", past)?
+        TokenScript.set_open_fault(.Some(.Timeout))
+        let (tried1, chg1) = autosync_send_one(mut db, mut logins, mut sched, "", now)?
+        assert tried1 && chg1
+        let .Some(t1) = post.account_trouble(mut db, "a")? else { assert false; return }
+        assert t1.kind == .Other && t1.reason == .Timeout && t1.attempts == 1
+        post.sign_in_refused(mut db, "a", now + 1)?
+        let .Some(after1) = post.account_trouble(mut db, "a")? else { assert false; return }
+        assert after1.kind == .ServerRefusing && after1.reason == .AuthRefused && after1.attempts == 1
+
+        // 2. Five auth refusals followed by an SMTP 550 recipient rejection breaks the streak to ServerRefusing/serverRefused.
+        post.exec(mut db, "DELETE FROM outbox WHERE account='a'", [])?
+        post.record_sync_outcome(mut db, "a", .Ok, now + 2)?
+        for i in 0..(post.SIGN_IN_TRIES - 1) { post.sign_in_refused(mut db, "a", now + 10 + i)? }
+        autosync_reset_backoff(mut sched, "a")
+        tt_queue_smtp_mail(mut db, "a", "bad@example.invalid", past)?
+        TokenScript.set_reply("220 smtp.example.invalid ESMTP\r\n")
+        TokenScript.push_reply("250-smtp.example.invalid\r\n250 AUTH PLAIN\r\n")
+        TokenScript.push_reply("235 2.7.0 OK\r\n")
+        TokenScript.push_reply("250 2.1.0 OK\r\n")
+        TokenScript.push_reply("550 5.1.1 User unknown\r\n")
+        let (tried2, chg2) = autosync_send_one(mut db, mut logins, mut sched, "", wall_ms())?
+        assert tried2 && chg2
+        let .Some(t2) = post.account_trouble(mut db, "a")? else { assert false; return }
+        assert t2.kind == .ServerRefusing && t2.reason == .ServerRefused && t2.attempts == 1
+        post.sign_in_refused(mut db, "a", wall_ms() + 1)?
+        let .Some(after2) = post.account_trouble(mut db, "a")? else { assert false; return }
+        assert after2.kind == .ServerRefusing && after2.reason == .AuthRefused && after2.attempts == 1
+    }
+}
+
+test "bridge_run_command does not replay failed pre-pull refresh or force-refresh unrelated accounts (#164)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, TokenScripted, TokenWire } {
+        let dir = std.r#test.TempDir.with_prefix("trouble-scoped")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let profile = dir.path().clone()
+        assert kc_set_secret_file("${profile}/secrets.json")
+        defer { let _ = kc_set_secret_file("") }
+        kc_set_policy(.Write)
+
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let now = wall_ms()
+        let cid = "1234567890-abcdefghijklmnop.apps.googleusercontent.com"
+        for acct in ["a", "b"] {
+            let _ = post.ensure_account(mut db, acct, acct, "google", "", "${acct}@example.invalid", now)?
+            post.exec(mut db, "INSERT INTO remotes(account, provider, enabled, registered_ms, updated_ms)
+                VALUES (?1, 'gmail', 1, ?2, ?2)", [.Text(acct.clone()), .UInt(now)])?
+            post.exec(mut db, "INSERT INTO streams(account, place, checkpoint, cursor, validity, resetting, synced_ms)
+                VALUES (?1, '', '100', '', 0, 0, ?2)", [.Text(acct.clone()), .UInt(now)])?
+            assert kc_save(profile, StoredSecret {
+                kind: "gmail", account: acct.clone(), refresh: "1//refresh-${acct}",
+                client_id: cid.clone(), client_secret: "test-secret",
+            })
+        }
+        let logins: Vec<SignIn> = [
+            SignIn {
+                kind: "gmail", account: "a", address: "a@example.invalid",
+                host: "gmail.googleapis.com", port: 443, username: "a@example.invalid",
+                secret: "", folder: "INBOX", smtp_host: "", smtp_port: 0,
+                smtp_username: "", smtp_secret: "", oauth: true, smtp_oauth: false,
+                send: false, write: false, window_ticket: KC_RESTORED_TICKET_BASE, expires_ms: 1,
+            },
+            SignIn {
+                kind: "gmail", account: "b", address: "b@example.invalid",
+                host: "gmail.googleapis.com", port: 443, username: "b@example.invalid",
+                secret: "ya29.b-orig", folder: "INBOX", smtp_host: "", smtp_port: 0,
+                smtp_username: "", smtp_secret: "", oauth: true, smtp_oauth: false,
+                send: false, write: false, window_ticket: KC_RESTORED_TICKET_BASE, expires_ms: now + 3_600_000,
+            },
+        ]
+        let sched = AutoSync { enabled: true, started_ms: now }
+        let cmd = "{\"CheckNow\":{\"account\":\"a\",\"report_queued\":true}}"
+
+        // Pre-pull invalid_grant for A must not force-refresh B or replay A (1 dial, 1 refusal).
+        TokenScript.set_reply(tt_http_json("400 Bad Request", "{\"error\":\"invalid_grant\"}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"access_token\":\"ya29.b-new\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        let ans = bridge_run_command(mut db, mut logins, mut sched, profile, false, true, cmd)?
+        assert ans.contains("signInNeeded")
+        assert TokenScript.dials() == 1
+        assert logins[1].secret == "ya29.b-orig"
+        let .Some(ta) = post.account_trouble(mut db, "a")? else { assert false; return }
+        assert ta.kind == .ServerRefusing && ta.reason == .AuthRefused && ta.attempts == 1
+
+        // Post-pull 401 for A refreshes only A; when A's refresh fails, B is untouched and A is not replayed.
+        logins[0].secret = "ya29.a-live"
+        logins[0].expires_ms = wall_ms() + 3_600_000
+        logins[0].next_refresh_ms = 0
+        TokenScript.set_reply(tt_http_json("401 Unauthorized", "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\"}}"))
+        TokenScript.push_reply(tt_http_json("400 Bad Request", "{\"error\":\"invalid_grant\"}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"access_token\":\"ya29.b-new\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        let before = TokenScript.dials()
+        let ans2 = bridge_run_command(mut db, mut logins, mut sched, profile, false, true, cmd)?
+        assert ans2.contains("signInNeeded")
+        assert TokenScript.dials() == before + 2
+        assert logins[1].secret == "ya29.b-orig"
+    }
+}
+
+test "refresh rechecks wall and monotonic deadlines after the network call (#164)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, MailWake, TokenScripted, TokenWire } {
+        let dir = std.r#test.TempDir.with_prefix("trouble-deadline")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let profile = dir.path().clone()
+        assert kc_set_secret_file("${profile}/secrets.json")
+        defer { let _ = kc_set_secret_file("") }
+        kc_set_policy(.Write)
+
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let now = wall_ms()
+        let cid = "1234567890-abcdefghijklmnop.apps.googleusercontent.com"
+        let _ = post.ensure_account(mut db, "g", "Gmail", "google", "", "g@example.invalid", now)?
+        post.exec(mut db, "INSERT INTO remotes(account, provider, enabled, registered_ms, updated_ms)
+            VALUES ('g', 'gmail', 1, ?1, ?1)", [.UInt(now)])?
+        post.exec(mut db, "INSERT INTO streams(account, place, checkpoint, cursor, validity, resetting, synced_ms)
+            VALUES ('g', '', '100', '', 0, 0, ?1)", [.UInt(now)])?
+        assert kc_save(profile, StoredSecret {
+            kind: "gmail", account: "g", refresh: "1//valid-refresh-token",
+            client_id: cid.clone(), client_secret: "test-secret",
+        })
+
+        let logins: Vec<SignIn> = [SignIn {
+            kind: "gmail", account: "g", address: "g@example.invalid",
+            host: "gmail.googleapis.com", port: 443, username: "g@example.invalid",
+            secret: "ya29.expiring", folder: "INBOX", smtp_host: "", smtp_port: 0,
+            smtp_username: "", smtp_secret: "", oauth: true, smtp_oauth: false,
+            send: false, write: false, window_ticket: KC_RESTORED_TICKET_BASE,
+            expires_ms: wall_ms() + 40,
+        }]
+        let sched = AutoSync { enabled: true, started_ms: now }
+        let cmd = "{\"CheckNow\":{\"account\":\"g\",\"report_queued\":true}}"
+
+        // Bearer expires during a 429 refresh: must not fall back to Ready or dial Gmail.
+        TokenScript.set_delay_ms(80)
+        TokenScript.set_reply(tt_http_json("429 Too Many Requests", "{\"error\":\"slow_down\"}"))
+        let .Some(ans) = autosync_request(mut db, mut logins, mut sched, profile, cmd)? else { assert false; return }
+        assert ans.contains("providerLimit")
+        assert TokenScript.dials() == 1
+        assert logins[0].secret == ""
+        let .Some(rl) = post.account_trouble(mut db, "g")? else { assert false; return }
+        assert rl.kind == .RateLimited
+
+        // Desktop expire_sign_ins also re-samples clocks after refresh and retires the expired bearer.
+        post.record_sync_outcome(mut db, "g", .Ok, wall_ms())?
+        logins[0].secret = "ya29.expiring2"
+        logins[0].expires_ms = wall_ms() + 40
+        logins[0].next_refresh_ms = 0
+        let mail = std.sync.Channel.new<MailEvent>(4)
+        let mail_tx = mail.sink()
+        defer {
+            mail_tx.release()
+            mail.close()
+            let _ = std.sync.Channel.into_vec(move mail)
+        }
+        TokenScript.set_delay_ms(80)
+        TokenScript.set_reply(tt_http_json("429 Too Many Requests", "{\"error\":\"slow_down\"}"))
+        assert expire_sign_ins(mut db, profile, mut logins, mail_tx, 0)?
+        assert logins.len() == 1
+        assert logins[0].secret == ""
+        let .Some(rl2) = post.account_trouble(mut db, "g")? else { assert false; return }
+        assert rl2.kind == .RateLimited
+
+        // Monotonic deadline expired while wall clock is still ahead: never reused on 429 or in connected_request.
+        logins[0].secret = "ya29.mono-expired"
+        logins[0].expires_ms = wall_ms() + 3_600_000
+        logins[0].expires_ns = 1
+        let dials_before = TokenScript.dials()
+        assert connected_request(mut db, mut logins, cmd) == .Some("{\"err\":\"Offline\"}")
+        assert TokenScript.dials() == dials_before
+        TokenScript.set_reply(tt_http_json("429 Too Many Requests", "{\"error\":\"slow_down\"}"))
+        assert kc_refresh_if_needed(mut db, mut logins[0], profile, wall_ms()) is .Transient { kind: .RateLimited, .. }
+    }
+}
+
+test "expire_sign_ins_turn shares failed refresh with CheckNow in the same turn while overriding older backoff (#164)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, MailWake, TokenScripted, TokenWire } {
+        let dir = std.r#test.TempDir.with_prefix("trouble-turn")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let profile = dir.path().clone()
+        assert kc_set_secret_file("${profile}/secrets.json")
+        defer { let _ = kc_set_secret_file("") }
+        kc_set_policy(.Write)
+
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let now = wall_ms()
+        let cid = "1234567890-abcdefghijklmnop.apps.googleusercontent.com"
+        let _ = post.ensure_account(mut db, "g", "Gmail", "google", "", "g@example.invalid", now)?
+        post.exec(mut db, "INSERT INTO remotes(account, provider, enabled, registered_ms, updated_ms)
+            VALUES ('g', 'gmail', 1, ?1, ?1)", [.UInt(now)])?
+        post.exec(mut db, "INSERT INTO streams(account, place, checkpoint, cursor, validity, resetting, synced_ms)
+            VALUES ('g', '', '100', '', 0, 0, ?1)", [.UInt(now)])?
+        assert kc_save(profile, StoredSecret {
+            kind: "gmail", account: "g", refresh: "1//valid-refresh-token",
+            client_id: cid.clone(), client_secret: "test-secret",
+        })
+
+        let logins: Vec<SignIn> = [SignIn {
+            kind: "gmail", account: "g", address: "g@example.invalid",
+            host: "gmail.googleapis.com", port: 443, username: "g@example.invalid",
+            secret: "", folder: "INBOX", smtp_host: "", smtp_port: 0,
+            smtp_username: "", smtp_secret: "", oauth: true, smtp_oauth: false,
+            send: false, write: false, window_ticket: KC_RESTORED_TICKET_BASE, expires_ms: 1,
+        }]
+        let sched = AutoSync { enabled: true, started_ms: now }
+        let cmd = "{\"CheckNow\":{\"account\":\"g\",\"report_queued\":true}}"
+        let mail = std.sync.Channel.new<MailEvent>(4)
+        let mail_tx = mail.sink()
+        defer {
+            mail_tx.release()
+            mail.close()
+            let _ = std.sync.Channel.into_vec(move mail)
+        }
+
+        // Turn 1: expire_sign_ins_turn gets invalid_grant; CheckNow in the same turn reuses it (1 dial, 1 refusal).
+        TokenScript.set_reply(tt_http_json("400 Bad Request", "{\"error\":\"invalid_grant\"}"))
+        TokenScript.push_reply(tt_http_json("400 Bad Request", "{\"error\":\"invalid_grant\"}"))
+        let turn1: Vec<TurnRefresh> = []
+        assert expire_sign_ins_turn(mut db, profile, mut logins, mail_tx, 0, mut turn1)?
+        assert TokenScript.dials() == 1
+        assert turn1.len() == 1
+        let backoff1 = logins[0].next_refresh_ms
+        assert backoff1 > now
+        let ans1 = bridge_run_command_turn(mut db, mut logins, mut sched, profile, false, true, cmd, turn1)?
+        assert ans1.contains("signInNeeded")
+        assert TokenScript.dials() == 1
+        assert logins[0].next_refresh_ms == backoff1
+        let .Some(t1) = post.account_trouble(mut db, "g")? else { assert false; return }
+        assert t1.kind == .ServerRefusing && t1.reason == .AuthRefused && t1.attempts == 1
+
+        // Turn 2: older backoff is still active, so expire_sign_ins_turn skips it, and manual CheckNow overrides it.
+        TokenScript.set_reply(tt_http_json("429 Too Many Requests", "{\"error\":\"slow_down\"}"))
+        let turn2: Vec<TurnRefresh> = []
+        assert expire_sign_ins_turn(mut db, profile, mut logins, mail_tx, 0, mut turn2)?
+        assert TokenScript.dials() == 1
+        assert turn2.len() == 0
+        let ans2 = bridge_run_command_turn(mut db, mut logins, mut sched, profile, false, true, cmd, turn2)?
+        assert ans2.contains("providerLimit")
+        assert TokenScript.dials() == 2
+        let .Some(t2) = post.account_trouble(mut db, "g")? else { assert false; return }
+        assert t2.kind == .RateLimited && t2.reason == .RateLimited && t2.attempts == 1
+
+        // Turn 3: same-turn 429 from expire_sign_ins_turn is not immediately retried by CheckNow.
+        logins[0].next_refresh_ms = 0
+        TokenScript.set_reply(tt_http_json("429 Too Many Requests", "{\"error\":\"slow_down\"}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"access_token\":\"ya29.must-not-dial\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        let turn3: Vec<TurnRefresh> = []
+        assert expire_sign_ins_turn(mut db, profile, mut logins, mail_tx, 0, mut turn3)?
+        assert TokenScript.dials() == 3
+        let backoff3 = logins[0].next_refresh_ms
+        assert backoff3 > now
+        let ans3 = bridge_run_command_turn(mut db, mut logins, mut sched, profile, false, true, cmd, turn3)?
+        assert ans3.contains("providerLimit")
+        assert TokenScript.dials() == 3
+        assert logins[0].secret == ""
+        assert logins[0].next_refresh_ms == backoff3
+        let .Some(t3) = post.account_trouble(mut db, "g")? else { assert false; return }
+        assert t3.kind == .RateLimited && t3.reason == .RateLimited && t3.attempts == 2
+    }
+}
+
+test "post-pull 401 records typed refresh failure and CheckNow:null only refreshes the rejected account (#164)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, TokenScripted, TokenWire } {
+        let dir = std.r#test.TempDir.with_prefix("trouble-postpull")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let profile = dir.path().clone()
+        assert kc_set_secret_file("${profile}/secrets.json")
+        defer { let _ = kc_set_secret_file("") }
+        kc_set_policy(.Write)
+
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let now = wall_ms()
+        let cid = "1234567890-abcdefghijklmnop.apps.googleusercontent.com"
+        for acct in ["a", "b"] {
+            let _ = post.ensure_account(mut db, acct, acct, "google", "", "${acct}@example.invalid", now)?
+            post.exec(mut db, "INSERT INTO remotes(account, provider, enabled, registered_ms, updated_ms)
+                VALUES (?1, 'gmail', 1, ?2, ?2)", [.Text(acct.clone()), .UInt(now)])?
+            assert kc_save(profile, StoredSecret {
+                kind: "gmail", account: acct.clone(), refresh: "1//refresh-${acct}",
+                client_id: cid.clone(), client_secret: "test-secret",
+            })
+        }
+        // Only A is checkpointed (immediate); B has no stream checkpoint so CheckNow:null defers B.
+        post.exec(mut db, "INSERT INTO streams(account, place, checkpoint, cursor, validity, resetting, synced_ms)
+            VALUES ('a', '', '100', '', 0, 0, ?1)", [.UInt(now)])?
+
+        let logins: Vec<SignIn> = [
+            SignIn {
+                kind: "gmail", account: "a", address: "a@example.invalid",
+                host: "gmail.googleapis.com", port: 443, username: "a@example.invalid",
+                secret: "ya29.a-live", folder: "INBOX", smtp_host: "", smtp_port: 0,
+                smtp_username: "", smtp_secret: "", oauth: true, smtp_oauth: false,
+                send: false, write: false, window_ticket: KC_RESTORED_TICKET_BASE, expires_ms: now + 3_600_000,
+            },
+            SignIn {
+                kind: "gmail", account: "b", address: "b@example.invalid",
+                host: "gmail.googleapis.com", port: 443, username: "b@example.invalid",
+                secret: "ya29.b-orig", folder: "INBOX", smtp_host: "", smtp_port: 0,
+                smtp_username: "", smtp_secret: "", oauth: true, smtp_oauth: false,
+                send: false, write: false, window_ticket: KC_RESTORED_TICKET_BASE, expires_ms: now + 3_600_000,
+            },
+        ]
+        let sched = AutoSync { enabled: true, started_ms: now }
+        let cmd = "{\"CheckNow\":null}"
+
+        // 401 on A followed by 429 refresh: records RateLimited + backoff, returns providerLimit,
+        // does not refresh deferred B, and does not replay A's rejected bearer.
+        TokenScript.set_reply(tt_http_json("401 Unauthorized", "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\"}}"))
+        TokenScript.push_reply(tt_http_json("429 Too Many Requests", "{\"error\":\"slow_down\"}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"access_token\":\"ya29.b-new\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        let ans1 = bridge_run_command(mut db, mut logins, mut sched, profile, false, true, cmd)?
+        assert ans1.contains("providerLimit")
+        assert !ans1.contains("signInNeeded")
+        assert TokenScript.dials() == 2
+        assert logins[0].secret == ""
+        assert logins[0].next_refresh_ms > now
+        assert logins[1].secret == "ya29.b-orig"
+        let .Some(t1) = post.account_trouble(mut db, "a")? else { assert false; return }
+        assert t1.kind == .RateLimited && t1.reason == .RateLimited && t1.attempts == 1
+
+        // 401 on A followed by invalid_grant: does not double-count the refusal, sets backoff,
+        // and does not refresh B or replay A.
+        post.record_sync_outcome(mut db, "a", .Ok, wall_ms())?
+        let t0 = wall_ms()
+        logins[0].secret = "ya29.a-live2"
+        logins[0].expires_ms = t0 + 3_600_000
+        logins[0].next_refresh_ms = 0
+        TokenScript.set_reply(tt_http_json("401 Unauthorized", "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\"}}"))
+        TokenScript.push_reply(tt_http_json("400 Bad Request", "{\"error\":\"invalid_grant\"}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"access_token\":\"ya29.b-new\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        let before2 = TokenScript.dials()
+        let ans2 = bridge_run_command(mut db, mut logins, mut sched, profile, false, true, cmd)?
+        assert ans2.contains("signInNeeded")
+        assert TokenScript.dials() == before2 + 2
+        assert logins[0].secret == ""
+        assert logins[0].next_refresh_ms > t0
+        assert logins[1].secret == "ya29.b-orig"
+        let .Some(t2) = post.account_trouble(mut db, "a")? else { assert false; return }
+        assert t2.kind == .ServerRefusing && t2.reason == .AuthRefused && t2.attempts == 1
+
+        // 401 on A followed by successful refresh of A: retries A once with the new bearer, leaving B untouched.
+        post.record_sync_outcome(mut db, "a", .Ok, wall_ms())?
+        logins[0].secret = "ya29.a-stale"
+        logins[0].expires_ms = wall_ms() + 3_600_000
+        logins[0].next_refresh_ms = 0
+        TokenScript.set_reply(tt_http_json("401 Unauthorized", "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\"}}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"access_token\":\"ya29.a-fresh\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        TokenScript.push_reply(tt_http_json("503 Service Unavailable", "{\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\"}}"))
+        let before3 = TokenScript.dials()
+        let ans3 = bridge_run_command(mut db, mut logins, mut sched, profile, false, true, cmd)?
+        assert ans3 == "{\"err\":\"Offline\"}"
+        assert TokenScript.dials() == before3 + 3
+        assert logins[0].secret == "ya29.a-fresh"
+        assert logins[0].next_refresh_ms == 0
+        assert logins[1].secret == "ya29.b-orig"
+    }
+}
+
+test "CheckNow:null recovers rejected account across two checkpointed accounts and alongside pre-pull failure (#164)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, TokenScripted, TokenWire } {
+        let dir = std.r#test.TempDir.with_prefix("trouble-multi")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let profile = dir.path().clone()
+        assert kc_set_secret_file("${profile}/secrets.json")
+        defer { let _ = kc_set_secret_file("") }
+        kc_set_policy(.Write)
+
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let now = wall_ms()
+        let cid = "1234567890-abcdefghijklmnop.apps.googleusercontent.com"
+        for acct in ["a", "b"] {
+            let _ = post.ensure_account(mut db, acct, acct, "google", "", "${acct}@example.invalid", now)?
+            post.exec(mut db, "INSERT INTO remotes(account, provider, enabled, registered_ms, updated_ms)
+                VALUES (?1, 'gmail', 1, ?2, ?2)", [.Text(acct.clone()), .UInt(now)])?
+            post.exec(mut db, "INSERT INTO streams(account, place, checkpoint, cursor, validity, resetting, synced_ms)
+                VALUES (?1, '', '100', '', 0, 0, ?2)", [.Text(acct.clone()), .UInt(now)])?
+            assert kc_save(profile, StoredSecret {
+                kind: "gmail", account: acct.clone(), refresh: "1//refresh-${acct}",
+                client_id: cid.clone(), client_secret: "test-secret",
+            })
+        }
+        let logins: Vec<SignIn> = [
+            SignIn {
+                kind: "gmail", account: "a", address: "a@example.invalid",
+                host: "gmail.googleapis.com", port: 443, username: "a@example.invalid",
+                secret: "ya29.a-live", folder: "INBOX", smtp_host: "", smtp_port: 0,
+                smtp_username: "", smtp_secret: "", oauth: true, smtp_oauth: false,
+                send: false, write: false, window_ticket: KC_RESTORED_TICKET_BASE, expires_ms: now + 3_600_000,
+            },
+            SignIn {
+                kind: "gmail", account: "b", address: "b@example.invalid",
+                host: "gmail.googleapis.com", port: 443, username: "b@example.invalid",
+                secret: "ya29.b-live", folder: "INBOX", smtp_host: "", smtp_port: 0,
+                smtp_username: "", smtp_secret: "", oauth: true, smtp_oauth: false,
+                send: false, write: false, window_ticket: KC_RESTORED_TICKET_BASE, expires_ms: now + 3_600_000,
+            },
+        ]
+        let sched = AutoSync { enabled: true, started_ms: now }
+        let cmd = "{\"CheckNow\":null}"
+
+        // 1a. Both checkpointed: A gets 401, B gets 503, A's refresh gets 429 -> A's bearer cleared and
+        // RateLimited + backoff recorded; B is neither refreshed nor re-pulled.
+        TokenScript.set_reply(tt_http_json("401 Unauthorized", "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\"}}"))
+        TokenScript.push_reply(tt_http_json("503 Service Unavailable", "{\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\"}}"))
+        TokenScript.push_reply(tt_http_json("429 Too Many Requests", "{\"error\":\"slow_down\"}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"access_token\":\"ya29.must-not-dial\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        let ans1 = bridge_run_command(mut db, mut logins, mut sched, profile, false, true, cmd)?
+        assert ans1 == "{\"err\":\"Offline\"}"
+        assert TokenScript.dials() == 3
+        assert logins[0].secret == ""
+        assert logins[0].next_refresh_ms > now
+        assert logins[1].secret == "ya29.b-live"
+        let .Some(ta1) = post.account_trouble(mut db, "a")? else { assert false; return }
+        assert ta1.kind == .RateLimited && ta1.reason == .RateLimited && ta1.attempts == 1
+
+        // 1b. Both checkpointed: A gets 401, B gets 503, A refreshes 200 -> only A is retried (not B).
+        post.record_sync_outcome(mut db, "a", .Ok, wall_ms())?
+        post.record_sync_outcome(mut db, "b", .Ok, wall_ms())?
+        logins[0].secret = "ya29.a-stale"
+        logins[0].expires_ms = wall_ms() + 3_600_000
+        logins[0].next_refresh_ms = 0
+        TokenScript.set_reply(tt_http_json("401 Unauthorized", "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\"}}"))
+        TokenScript.push_reply(tt_http_json("503 Service Unavailable", "{\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\"}}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"access_token\":\"ya29.a-fresh\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        TokenScript.push_reply(tt_http_json("503 Service Unavailable", "{\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\"}}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"access_token\":\"ya29.must-not-dial\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        let before1b = TokenScript.dials()
+        let ans1b = bridge_run_command(mut db, mut logins, mut sched, profile, false, true, cmd)?
+        assert ans1b == "{\"err\":\"Offline\"}"
+        assert TokenScript.dials() == before1b + 4
+        assert logins[0].secret == "ya29.a-fresh"
+        assert logins[0].next_refresh_ms == 0
+        assert logins[1].secret == "ya29.b-live"
+
+        // 2a. B fails pre-pull refresh (invalid_grant) while A is ready and returns 401 -> A still
+        // runs recovery (429 recorded, bearer cleared, backoff set) without retrying B.
+        post.record_sync_outcome(mut db, "a", .Ok, wall_ms())?
+        post.record_sync_outcome(mut db, "b", .Ok, wall_ms())?
+        let t2a = wall_ms()
+        logins[0].secret = "ya29.a-live2"
+        logins[0].expires_ms = t2a + 3_600_000
+        logins[0].next_refresh_ms = 0
+        logins[1].secret = ""
+        logins[1].expires_ms = 1
+        logins[1].next_refresh_ms = 0
+        TokenScript.set_reply(tt_http_json("400 Bad Request", "{\"error\":\"invalid_grant\"}"))
+        TokenScript.push_reply(tt_http_json("401 Unauthorized", "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\"}}"))
+        TokenScript.push_reply(tt_http_json("429 Too Many Requests", "{\"error\":\"slow_down\"}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"access_token\":\"ya29.must-not-dial\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        let before2a = TokenScript.dials()
+        let ans2a = bridge_run_command(mut db, mut logins, mut sched, profile, false, true, cmd)?
+        assert ans2a == "{\"err\":\"Offline\"}"
+        assert TokenScript.dials() == before2a + 3
+        assert logins[0].secret == ""
+        assert logins[0].next_refresh_ms > t2a
+        assert logins[1].secret == ""
+        let .Some(ta2a) = post.account_trouble(mut db, "a")? else { assert false; return }
+        assert ta2a.kind == .RateLimited && ta2a.reason == .RateLimited && ta2a.attempts == 1
+        let .Some(tb2a) = post.account_trouble(mut db, "b")? else { assert false; return }
+        assert tb2a.kind == .ServerRefusing && tb2a.reason == .AuthRefused && tb2a.attempts == 1
+
+        // 2b. B fails pre-pull refresh while A returns 401 and refreshes 200 -> only A is retried,
+        // B is neither refreshed again nor pulled, and B's failure is still reflected in Offline.
+        post.record_sync_outcome(mut db, "a", .Ok, wall_ms())?
+        post.record_sync_outcome(mut db, "b", .Ok, wall_ms())?
+        logins[0].secret = "ya29.a-live3"
+        logins[0].expires_ms = wall_ms() + 3_600_000
+        logins[0].next_refresh_ms = 0
+        logins[1].secret = ""
+        logins[1].expires_ms = 1
+        logins[1].next_refresh_ms = 0
+        TokenScript.set_reply(tt_http_json("400 Bad Request", "{\"error\":\"invalid_grant\"}"))
+        TokenScript.push_reply(tt_http_json("401 Unauthorized", "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\"}}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"access_token\":\"ya29.a-fresh2\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        TokenScript.push_reply(tt_http_json("503 Service Unavailable", "{\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\"}}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"access_token\":\"ya29.must-not-dial\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        let before2b = TokenScript.dials()
+        let ans2b = bridge_run_command(mut db, mut logins, mut sched, profile, false, true, cmd)?
+        assert ans2b == "{\"err\":\"Offline\"}"
+        assert TokenScript.dials() == before2b + 4
+        assert logins[0].secret == "ya29.a-fresh2"
+        assert logins[0].next_refresh_ms == 0
+        assert logins[1].secret == ""
+        let .Some(tb2b) = post.account_trouble(mut db, "b")? else { assert false; return }
+        assert tb2b.kind == .ServerRefusing && tb2b.reason == .AuthRefused && tb2b.attempts == 1
+    }
+}
+
+test "near-expiry manual CheckNow preserves failed refresh outcome and backoff across a subsequent 401 (#164)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, MailWake, TokenScripted, TokenWire } {
+        let dir = std.r#test.TempDir.with_prefix("trouble-nearexp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let profile = dir.path().clone()
+        assert kc_set_secret_file("${profile}/secrets.json")
+        defer { let _ = kc_set_secret_file("") }
+        kc_set_policy(.Write)
+
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let now = wall_ms()
+        let cid = "1234567890-abcdefghijklmnop.apps.googleusercontent.com"
+        let _ = post.ensure_account(mut db, "g", "Gmail", "google", "", "g@example.invalid", now)?
+        post.exec(mut db, "INSERT INTO remotes(account, provider, enabled, registered_ms, updated_ms)
+            VALUES ('g', 'gmail', 1, ?1, ?1)", [.UInt(now)])?
+        post.exec(mut db, "INSERT INTO streams(account, place, checkpoint, cursor, validity, resetting, synced_ms)
+            VALUES ('g', '', '100', '', 0, 0, ?1)", [.UInt(now)])?
+        assert kc_save(profile, StoredSecret {
+            kind: "gmail", account: "g", refresh: "1//valid-refresh-token",
+            client_id: cid.clone(), client_secret: "test-secret",
+        })
+
+        let logins: Vec<SignIn> = [SignIn {
+            kind: "gmail", account: "g", address: "g@example.invalid",
+            host: "gmail.googleapis.com", port: 443, username: "g@example.invalid",
+            secret: "ya29.near-exp1", folder: "INBOX", smtp_host: "", smtp_port: 0,
+            smtp_username: "", smtp_secret: "", oauth: true, smtp_oauth: false,
+            send: false, write: false, window_ticket: KC_RESTORED_TICKET_BASE,
+            expires_ms: now + 60_000, next_refresh_ms: now + 30_000,
+        }]
+        let sched = AutoSync { enabled: true, started_ms: now }
+        let cmd = "{\"CheckNow\":{\"account\":\"g\",\"report_queued\":true}}"
+        let mail = std.sync.Channel.new<MailEvent>(4)
+        let mail_tx = mail.sink()
+        defer {
+            mail_tx.release()
+            mail.close()
+            let _ = std.sync.Channel.into_vec(move mail)
+        }
+
+        // 3a. Expiry skips older backoff; manual CheckNow gets 429 on near-expiry refresh, tries the
+        // still-live bearer, gets 401, and reuses the 429 without dialing the token endpoint twice.
+        let turn1: Vec<TurnRefresh> = []
+        assert expire_sign_ins_turn(mut db, profile, mut logins, mail_tx, 0, mut turn1)?
+        assert TokenScript.dials() == 0
+        assert turn1.len() == 0
+        TokenScript.set_reply(tt_http_json("429 Too Many Requests", "{\"error\":\"slow_down\"}"))
+        TokenScript.push_reply(tt_http_json("401 Unauthorized", "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\"}}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"access_token\":\"ya29.must-not-dial\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        let ans1 = bridge_run_command_turn(mut db, mut logins, mut sched, profile, false, true, cmd, turn1)?
+        assert ans1.contains("providerLimit")
+        assert TokenScript.dials() == 2
+        assert logins[0].secret == ""
+        assert logins[0].next_refresh_ms > now
+        let .Some(t1) = post.account_trouble(mut db, "g")? else { assert false; return }
+        assert t1.kind == .RateLimited && t1.reason == .RateLimited && t1.attempts == 1
+
+        // 3b. Same with invalid_grant + 401: no second token call and no double-counted refusal.
+        post.record_sync_outcome(mut db, "g", .Ok, wall_ms())?
+        let t0 = wall_ms()
+        logins[0].secret = "ya29.near-exp2"
+        logins[0].expires_ms = t0 + 60_000
+        logins[0].next_refresh_ms = t0 + 30_000
+        let turn2: Vec<TurnRefresh> = []
+        assert expire_sign_ins_turn(mut db, profile, mut logins, mail_tx, 0, mut turn2)?
+        assert turn2.len() == 0
+        TokenScript.set_reply(tt_http_json("400 Bad Request", "{\"error\":\"invalid_grant\"}"))
+        TokenScript.push_reply(tt_http_json("401 Unauthorized", "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\"}}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"access_token\":\"ya29.must-not-dial\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        let before2 = TokenScript.dials()
+        let ans2 = bridge_run_command_turn(mut db, mut logins, mut sched, profile, false, true, cmd, turn2)?
+        assert ans2.contains("signInNeeded")
+        assert TokenScript.dials() == before2 + 2
+        assert logins[0].secret == ""
+        assert logins[0].next_refresh_ms > t0
+        let .Some(t2) = post.account_trouble(mut db, "g")? else { assert false; return }
+        assert t2.kind == .ServerRefusing && t2.reason == .AuthRefused && t2.attempts == 1
+
+        // 3c. Near-expiry 429 followed by non-auth 503 keeps the live bearer and does not clear backoff.
+        post.record_sync_outcome(mut db, "g", .Ok, wall_ms())?
+        let t3_now = wall_ms()
+        logins[0].secret = "ya29.near-exp3"
+        logins[0].expires_ms = t3_now + 60_000
+        logins[0].next_refresh_ms = t3_now + 30_000
+        let turn3: Vec<TurnRefresh> = []
+        assert expire_sign_ins_turn(mut db, profile, mut logins, mail_tx, 0, mut turn3)?
+        TokenScript.set_reply(tt_http_json("429 Too Many Requests", "{\"error\":\"slow_down\"}"))
+        TokenScript.push_reply(tt_http_json("503 Service Unavailable", "{\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\"}}"))
+        let before3 = TokenScript.dials()
+        let ans3 = bridge_run_command_turn(mut db, mut logins, mut sched, profile, false, true, cmd, turn3)?
+        assert ans3 == "{\"err\":\"Offline\"}"
+        assert TokenScript.dials() == before3 + 2
+        assert logins[0].secret == "ya29.near-exp3"
+        assert logins[0].next_refresh_ms > t3_now
+    }
+}
+
+test "forced refresh for non-Microsoft IMAP OAuth is a no-op and is not retried on CheckNow:null (#164)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, TokenScripted, TokenWire } {
+        let dir = std.r#test.TempDir.with_prefix("trouble-imap-oauth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let profile = dir.path().clone()
+        assert kc_set_secret_file("${profile}/secrets.json")
+        defer { let _ = kc_set_secret_file("") }
+        kc_set_policy(.Write)
+
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let now = wall_ms()
+        let cid = "1234567890-abcdefghijklmnop.apps.googleusercontent.com"
+
+        // A: non-Microsoft IMAP OAuth account (no refresh flow supported).
+        let _ = post.ensure_account(mut db, "a", "IMAP", "imap", "", "a@example.invalid", now)?
+        post.exec(mut db, "INSERT INTO remotes(account, provider, enabled, registered_ms, updated_ms)
+            VALUES ('a', 'imap', 1, ?1, ?1)", [.UInt(now)])?
+        post.exec(mut db, "INSERT INTO streams(account, place, checkpoint, cursor, validity, resetting, synced_ms)
+            VALUES ('a', 'INBOX', '10', '', 1, 0, ?1)", [.UInt(now)])?
+
+        // B: Gmail OAuth account (refreshable).
+        let _ = post.ensure_account(mut db, "b", "Gmail", "google", "", "b@example.invalid", now)?
+        post.exec(mut db, "INSERT INTO remotes(account, provider, enabled, registered_ms, updated_ms)
+            VALUES ('b', 'gmail', 1, ?1, ?1)", [.UInt(now)])?
+        post.exec(mut db, "INSERT INTO streams(account, place, checkpoint, cursor, validity, resetting, synced_ms)
+            VALUES ('b', '', '100', '', 0, 0, ?1)", [.UInt(now)])?
+        assert kc_save(profile, StoredSecret {
+            kind: "gmail", account: "b", refresh: "1//refresh-b",
+            client_id: cid.clone(), client_secret: "test-secret",
+        })
+
+        let logins: Vec<SignIn> = [
+            SignIn {
+                kind: "imap", account: "a", address: "a@example.invalid",
+                host: "imap.example.invalid", port: 993, username: "a@example.invalid",
+                secret: "tok-a-rejected", folder: "INBOX", smtp_host: "", smtp_port: 0,
+                smtp_username: "", smtp_secret: "", oauth: true, smtp_oauth: false,
+                send: false, write: false, window_ticket: KC_RESTORED_TICKET_BASE, expires_ms: now + 3_600_000,
+            },
+            SignIn {
+                kind: "gmail", account: "b", address: "b@example.invalid",
+                host: "gmail.googleapis.com", port: 443, username: "b@example.invalid",
+                secret: "ya29.b-stale", folder: "INBOX", smtp_host: "", smtp_port: 0,
+                smtp_username: "", smtp_secret: "", oauth: true, smtp_oauth: false,
+                send: false, write: false, skip_meta: true, window_ticket: KC_RESTORED_TICKET_BASE, expires_ms: now + 3_600_000,
+            },
+        ]
+        // Direct check: forced refresh of non-Microsoft IMAP OAuth reports renewed == false.
+        let out_a = kc_refresh_outcome(mut db, profile, mut logins[0], true)
+        assert out_a.state == RefreshState.Ready && !out_a.renewed
+        assert TokenScript.dials() == 0
+
+        let sched = AutoSync { enabled: true, started_ms: now }
+        // Dial 1 (A IMAP): greeting + AUTHENTICATIONFAILED.
+        TokenScript.set_reply("* OK [CAPABILITY IMAP4rev1 AUTH=XOAUTH2 SASL-IR] ready\r\n")
+        TokenScript.push_reply("A1 NO [AUTHENTICATIONFAILED] invalid token\r\n")
+        // Dial 2 (B Gmail): 401.
+        TokenScript.push_reply(tt_http_json("401 Unauthorized", "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\"}}"))
+        // Dial 3 (B token refresh): 200. (A is a no-op and must not be added to refreshed.)
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"access_token\":\"ya29.b-fresh\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        // Dial 4 (B retry only): 200 profile matching checkpoint 100.
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"emailAddress\":\"b@example.invalid\",\"historyId\":\"100\"}"))
+        // Sentinel: must not be dialed (would be dialed if A were retried).
+        TokenScript.push_reply("* OK [CAPABILITY IMAP4rev1 AUTH=XOAUTH2 SASL-IR] must-not-dial\r\n")
+
+        let ans = bridge_run_command(mut db, mut logins, mut sched, profile, false, true, "{\"CheckNow\":null}")?
+        assert ans == "{\"err\":\"Offline\"}"
+        assert TokenScript.dials() == 4
+        assert logins[1].secret == "ya29.b-fresh"
+        assert post.account_trouble(mut db, "b")? is .None
+        let .Some(ta) = post.account_trouble(mut db, "a")? else { assert false; return }
+        assert ta.kind == .ServerRefusing && ta.reason == .AuthRefused && ta.attempts == 1
+
+        // Targeted CheckNow on A alone keeps signInNeeded (not overwritten by Offline) and does not retry.
+        let before_a = TokenScript.dials()
+        TokenScript.set_reply("* OK [CAPABILITY IMAP4rev1 AUTH=XOAUTH2 SASL-IR] ready\r\n")
+        TokenScript.push_reply("A1 NO [AUTHENTICATIONFAILED] invalid token\r\n")
+        TokenScript.push_reply("* OK [CAPABILITY IMAP4rev1 AUTH=XOAUTH2 SASL-IR] must-not-dial\r\n")
+        let ans_a = bridge_run_command(mut db, mut logins, mut sched, profile, false, true, "{\"CheckNow\":\"a\"}")?
+        assert ans_a.contains("signInNeeded")
+        assert TokenScript.dials() == before_a + 1
+    }
+}
+
+test "short-lived successful renewal in expire_sign_ins_turn is reused pre-pull but still recovers on 401 (#164)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, MailWake, TokenScripted, TokenWire } {
+        let dir = std.r#test.TempDir.with_prefix("trouble-short-renew")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let profile = dir.path().clone()
+        assert kc_set_secret_file("${profile}/secrets.json")
+        defer { let _ = kc_set_secret_file("") }
+        kc_set_policy(.Write)
+
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let now = wall_ms()
+        let cid = "1234567890-abcdefghijklmnop.apps.googleusercontent.com"
+        let _ = post.ensure_account(mut db, "g", "Gmail", "google", "", "g@example.invalid", now)?
+        post.exec(mut db, "INSERT INTO remotes(account, provider, enabled, registered_ms, updated_ms)
+            VALUES ('g', 'gmail', 1, ?1, ?1)", [.UInt(now)])?
+        post.exec(mut db, "INSERT INTO streams(account, place, checkpoint, cursor, validity, resetting, synced_ms)
+            VALUES ('g', '', '100', '', 0, 0, ?1)", [.UInt(now)])?
+        assert kc_save(profile, StoredSecret {
+            kind: "gmail", account: "g", refresh: "1//valid-refresh-token",
+            client_id: cid.clone(), client_secret: "test-secret",
+        })
+
+        let logins: Vec<SignIn> = [SignIn {
+            kind: "gmail", account: "g", address: "g@example.invalid",
+            host: "gmail.googleapis.com", port: 443, username: "g@example.invalid",
+            secret: "", folder: "INBOX", smtp_host: "", smtp_port: 0,
+            smtp_username: "", smtp_secret: "", oauth: true, smtp_oauth: false,
+            send: false, write: false, skip_meta: true, window_ticket: KC_RESTORED_TICKET_BASE, expires_ms: 1,
+        }]
+        let sched = AutoSync { enabled: true, started_ms: now }
+        let cmd = "{\"CheckNow\":{\"account\":\"g\",\"report_queued\":true}}"
+        let mail = std.sync.Channel.new<MailEvent>(4)
+        let mail_tx = mail.sink()
+        defer {
+            mail_tx.release()
+            mail.close()
+            let _ = std.sync.Channel.into_vec(move mail)
+        }
+
+        // Turn 1: expires_in=120 leaves ~90s (< KC_REFRESH_WINDOW_MS); CheckNow reuses it without re-refreshing.
+        TokenScript.set_reply(tt_http_json("200 OK", "{\"access_token\":\"ya29.short1\",\"expires_in\":120,\"token_type\":\"Bearer\"}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"emailAddress\":\"g@example.invalid\",\"historyId\":\"100\"}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"access_token\":\"ya29.must-not-dial\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        let turn1: Vec<TurnRefresh> = []
+        assert expire_sign_ins_turn(mut db, profile, mut logins, mail_tx, 0, mut turn1)?
+        assert TokenScript.dials() == 1
+        assert turn1.len() == 1 && turn1[0].state == RefreshState.Ready
+        assert logins[0].secret == "ya29.short1"
+        assert logins[0].expires_ms <= wall_ms() + KC_REFRESH_WINDOW_MS
+        let ans1 = bridge_run_command_turn(mut db, mut logins, mut sched, profile, false, true, cmd, turn1)?
+        assert ans1 == "{\"ok\":\"Configured\"}"
+        assert TokenScript.dials() == 2
+        assert logins[0].secret == "ya29.short1"
+
+        // Turn 2: same short-lived renewal is reused pre-pull, then rejected with 401; post-pull
+        // recovery still refreshes once and the retry reuses the newly issued short-lived token.
+        let before2 = TokenScript.dials()
+        TokenScript.set_reply(tt_http_json("200 OK", "{\"access_token\":\"ya29.short2\",\"expires_in\":120,\"token_type\":\"Bearer\"}"))
+        TokenScript.push_reply(tt_http_json("401 Unauthorized", "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\"}}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"access_token\":\"ya29.short3\",\"expires_in\":120,\"token_type\":\"Bearer\"}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"emailAddress\":\"g@example.invalid\",\"historyId\":\"100\"}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"access_token\":\"ya29.must-not-dial\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        let turn2: Vec<TurnRefresh> = []
+        assert expire_sign_ins_turn(mut db, profile, mut logins, mail_tx, 0, mut turn2)?
+        assert TokenScript.dials() == before2 + 1
+        assert logins[0].secret == "ya29.short2"
+        let ans2 = bridge_run_command_turn(mut db, mut logins, mut sched, profile, false, true, cmd, turn2)?
+        assert ans2 == "{\"ok\":\"Configured\"}"
+        assert TokenScript.dials() == before2 + 4
+        assert logins[0].secret == "ya29.short3"
+    }
+}
+
+test "CheckNow:null preserves Storage error when A gets 401, B hits SQLite error, and A retry succeeds (#164)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, TokenScripted, TokenWire } {
+        let dir = std.r#test.TempDir.with_prefix("trouble-storage-keep")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let profile = dir.path().clone()
+        assert kc_set_secret_file("${profile}/secrets.json")
+        defer { let _ = kc_set_secret_file("") }
+        kc_set_policy(.Write)
+
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let now = wall_ms()
+        let cid = "1234567890-abcdefghijklmnop.apps.googleusercontent.com"
+        for acct in ["a", "b"] {
+            let _ = post.ensure_account(mut db, acct, acct, "google", "", "${acct}@example.invalid", now)?
+            post.exec(mut db, "INSERT INTO remotes(account, provider, enabled, registered_ms, updated_ms)
+                VALUES (?1, 'gmail', 1, ?2, ?2)", [.Text(acct.clone()), .UInt(now)])?
+            post.exec(mut db, "INSERT INTO streams(account, place, checkpoint, cursor, validity, resetting, synced_ms)
+                VALUES (?1, '', '100', '', 0, 0, ?2)", [.Text(acct.clone()), .UInt(now)])?
+            assert kc_save(profile, StoredSecret {
+                kind: "gmail", account: acct.clone(), refresh: "1//refresh-${acct}",
+                client_id: cid.clone(), client_secret: "test-secret",
+            })
+        }
+        // Force a SQLite error when B's pull updates its stream row.
+        post.exec(mut db, "CREATE TRIGGER fail_b_stream_upd BEFORE UPDATE ON streams WHEN NEW.account='b'
+            BEGIN SELECT RAISE(ABORT, 'storage failure'); END", [])?
+        post.exec(mut db, "CREATE TRIGGER fail_b_stream_ins BEFORE INSERT ON streams WHEN NEW.account='b'
+            BEGIN SELECT RAISE(ABORT, 'storage failure'); END", [])?
+
+        let logins: Vec<SignIn> = [
+            SignIn {
+                kind: "gmail", account: "a", address: "a@example.invalid",
+                host: "gmail.googleapis.com", port: 443, username: "a@example.invalid",
+                secret: "ya29.a-stale", folder: "INBOX", smtp_host: "", smtp_port: 0,
+                smtp_username: "", smtp_secret: "", oauth: true, smtp_oauth: false,
+                send: false, write: false, skip_meta: true, window_ticket: KC_RESTORED_TICKET_BASE, expires_ms: now + 3_600_000,
+            },
+            SignIn {
+                kind: "gmail", account: "b", address: "b@example.invalid",
+                host: "gmail.googleapis.com", port: 443, username: "b@example.invalid",
+                secret: "ya29.b-live", folder: "INBOX", smtp_host: "", smtp_port: 0,
+                smtp_username: "", smtp_secret: "", oauth: true, smtp_oauth: false,
+                send: false, write: false, skip_meta: true, window_ticket: KC_RESTORED_TICKET_BASE, expires_ms: now + 3_600_000,
+            },
+        ]
+        let sched = AutoSync { enabled: true, started_ms: now }
+        // A: 401, B: 200 profile (triggers SQLite error on stream update), A refresh: 200, A retry: 200 profile.
+        TokenScript.set_reply(tt_http_json("401 Unauthorized", "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\"}}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"emailAddress\":\"b@example.invalid\",\"historyId\":\"100\"}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"access_token\":\"ya29.a-fresh\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"emailAddress\":\"a@example.invalid\",\"historyId\":\"100\"}"))
+
+        let ans = bridge_run_command(mut db, mut logins, mut sched, profile, false, true, "{\"CheckNow\":null}")?
+        assert ans == "{\"err\":\"Storage\"}"
+        assert TokenScript.dials() == 4
+        assert logins[0].secret == "ya29.a-fresh"
+        assert post.account_trouble(mut db, "a")? is .None
+    }
+}
+
+test "RetryUnreadable:null retains completed counts, retries only refreshed accounts, and preserves Storage (#164)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, TokenScripted, TokenWire } {
+        let dir = std.r#test.TempDir.with_prefix("trouble-retry-unr")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let profile = dir.path().clone()
+        assert kc_set_secret_file("${profile}/secrets.json")
+        defer { let _ = kc_set_secret_file("") }
+        kc_set_policy(.Write)
+
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let now = wall_ms()
+        let cid = "1234567890-abcdefghijklmnop.apps.googleusercontent.com"
+        for acct in ["a", "b"] {
+            let _ = post.ensure_account(mut db, acct, acct, "google", "", "${acct}@example.invalid", now)?
+            post.exec(mut db, "INSERT INTO remotes(account, provider, enabled, registered_ms, updated_ms)
+                VALUES (?1, 'gmail', 1, ?2, ?2)", [.Text(acct.clone()), .UInt(now)])?
+            post.exec(mut db, "INSERT INTO streams(account, place, checkpoint, cursor, validity, resetting, synced_ms)
+                VALUES (?1, '', '100', '', 0, 0, ?2)", [.Text(acct.clone()), .UInt(now)])?
+            assert kc_save(profile, StoredSecret {
+                kind: "gmail", account: acct.clone(), refresh: "1//refresh-${acct}",
+                client_id: cid.clone(), client_secret: "test-secret",
+            })
+        }
+        post.unreadable_record(mut db, "a", "", "msg-a1", 0, false, now)?
+        post.unreadable_record(mut db, "b", "", "msg-b1", 0, false, now)?
+
+        let logins: Vec<SignIn> = [
+            SignIn {
+                kind: "gmail", account: "a", address: "a@example.invalid",
+                host: "gmail.googleapis.com", port: 443, username: "a@example.invalid",
+                secret: "ya29.a-stale", folder: "INBOX", smtp_host: "", smtp_port: 0,
+                smtp_username: "", smtp_secret: "", oauth: true, smtp_oauth: false,
+                send: false, write: false, skip_meta: true, window_ticket: KC_RESTORED_TICKET_BASE, expires_ms: now + 3_600_000,
+            },
+            SignIn {
+                kind: "gmail", account: "b", address: "b@example.invalid",
+                host: "gmail.googleapis.com", port: 443, username: "b@example.invalid",
+                secret: "ya29.b-live", folder: "INBOX", smtp_host: "", smtp_port: 0,
+                smtp_username: "", smtp_secret: "", oauth: true, smtp_oauth: false,
+                send: false, write: false, skip_meta: true, window_ticket: KC_RESTORED_TICKET_BASE, expires_ms: now + 3_600_000,
+            },
+        ]
+        let sched = AutoSync { enabled: true, started_ms: now }
+        let cmd = "{\"RetryUnreadable\":null}"
+
+        // 1. A gets 401 while B resolves msg-b1 (Count:1); A refreshes and resolves msg-a1 (Count:1) -> Count:2.
+        TokenScript.set_reply(tt_http_json("401 Unauthorized", "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\"}}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"emailAddress\":\"b@example.invalid\",\"historyId\":\"100\"}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"historyId\":\"100\"}"))
+        TokenScript.push_reply(tt_http_json("404 Not Found", "{\"error\":{\"code\":404,\"status\":\"NOT_FOUND\"}}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"access_token\":\"ya29.a-fresh\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"emailAddress\":\"a@example.invalid\",\"historyId\":\"100\"}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"historyId\":\"100\"}"))
+        TokenScript.push_reply(tt_http_json("404 Not Found", "{\"error\":{\"code\":404,\"status\":\"NOT_FOUND\"}}"))
+        TokenScript.push_reply(tt_http_json("503 Service Unavailable", "{\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\"}}"))
+
+        let ans1 = bridge_run_command(mut db, mut logins, mut sched, profile, false, true, cmd)?
+        assert ans1 == "{\"ok\":{\"Count\":2}}"
+        assert TokenScript.dials() == 8
+        assert logins[0].secret == "ya29.a-fresh"
+
+        // 2. A gets 401 and B hits a SQLite error; A refreshes and retries alone (B is not re-run),
+        // and the original Storage error is preserved.
+        let ep_a = post.get_int(mut db, "SELECT epoch FROM streams WHERE account='a' AND place=''", [])?
+        let ep_b = post.get_int(mut db, "SELECT epoch FROM streams WHERE account='b' AND place=''", [])?
+        post.unreadable_record(mut db, "a", "", "msg-a2", ep_a, false, now)?
+        post.unreadable_record(mut db, "b", "", "msg-b2", ep_b, false, now)?
+        post.exec(mut db, "CREATE TRIGGER fail_b_unr_del BEFORE DELETE ON unreadable_mail WHEN OLD.account='b'
+            BEGIN SELECT RAISE(ABORT, 'storage failure'); END", [])?
+        logins[0].secret = "ya29.a-stale2"
+        logins[0].expires_ms = wall_ms() + 3_600_000
+        let before2 = TokenScript.dials()
+        TokenScript.set_reply(tt_http_json("401 Unauthorized", "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\"}}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"emailAddress\":\"b@example.invalid\",\"historyId\":\"100\"}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"historyId\":\"100\"}"))
+        TokenScript.push_reply(tt_http_json("404 Not Found", "{\"error\":{\"code\":404,\"status\":\"NOT_FOUND\"}}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"access_token\":\"ya29.a-fresh2\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"emailAddress\":\"a@example.invalid\",\"historyId\":\"100\"}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"historyId\":\"100\"}"))
+        TokenScript.push_reply(tt_http_json("404 Not Found", "{\"error\":{\"code\":404,\"status\":\"NOT_FOUND\"}}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"emailAddress\":\"b@example.invalid\",\"historyId\":\"100\"}"))
+
+        let ans2 = bridge_run_command(mut db, mut logins, mut sched, profile, false, true, cmd)?
+        assert ans2 == "{\"err\":\"Storage\"}"
+        assert TokenScript.dials() == before2 + 8
+        assert logins[0].secret == "ya29.a-fresh2"
+    }
+}
+
+test "SearchServer preserves Storage error without replaying when A gets 401 and B hits SQLite error (#164)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, TokenScripted, TokenWire } {
+        let dir = std.r#test.TempDir.with_prefix("trouble-search-storage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let profile = dir.path().clone()
+        assert kc_set_secret_file("${profile}/secrets.json")
+        defer { let _ = kc_set_secret_file("") }
+        kc_set_policy(.Write)
+
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let now = wall_ms()
+        let cid = "1234567890-abcdefghijklmnop.apps.googleusercontent.com"
+        for acct in ["a", "b"] {
+            let _ = post.ensure_account(mut db, acct, acct, "google", "", "${acct}@example.invalid", now)?
+            post.exec(mut db, "INSERT INTO remotes(account, provider, enabled, registered_ms, updated_ms)
+                VALUES (?1, 'gmail', 1, ?2, ?2)", [.Text(acct.clone()), .UInt(now)])?
+            post.exec(mut db, "INSERT INTO streams(account, place, checkpoint, cursor, validity, resetting, synced_ms)
+                VALUES (?1, '', '100', '', 0, 0, ?2)", [.Text(acct.clone()), .UInt(now)])?
+            assert kc_save(profile, StoredSecret {
+                kind: "gmail", account: acct.clone(), refresh: "1//refresh-${acct}",
+                client_id: cid.clone(), client_secret: "test-secret",
+            })
+        }
+        post.unreadable_record(mut db, "b", "", "mb1", 0, false, now)?
+        post.exec(mut db, "CREATE TRIGGER fail_b_search_del BEFORE DELETE ON unreadable_mail WHEN OLD.account='b'
+            BEGIN SELECT RAISE(ABORT, 'storage failure'); END", [])?
+
+        let logins: Vec<SignIn> = [
+            SignIn {
+                kind: "gmail", account: "a", address: "a@example.invalid",
+                host: "gmail.googleapis.com", port: 443, username: "a@example.invalid",
+                secret: "ya29.a-stale", folder: "INBOX", smtp_host: "", smtp_port: 0,
+                smtp_username: "", smtp_secret: "", oauth: true, smtp_oauth: false,
+                send: false, write: false, window_ticket: KC_RESTORED_TICKET_BASE, expires_ms: now + 3_600_000,
+            },
+            SignIn {
+                kind: "gmail", account: "b", address: "b@example.invalid",
+                host: "gmail.googleapis.com", port: 443, username: "b@example.invalid",
+                secret: "ya29.b-live", folder: "INBOX", smtp_host: "", smtp_port: 0,
+                smtp_username: "", smtp_secret: "", oauth: true, smtp_oauth: false,
+                send: false, write: false, window_ticket: KC_RESTORED_TICKET_BASE, expires_ms: now + 3_600_000,
+            },
+        ]
+        let sched = AutoSync { enabled: true, started_ms: now }
+        let cmd = "{\"SearchServer\":{\"text\":\"hello\",\"scope\":\"@everywhere\",\"limit\":10}}"
+
+        // A: 401; B: profile 200, search 200 (mb1), get 404 -> unreadable_clear triggers SQLite error;
+        // A refreshes 200, and generic replay must NOT run so Storage is preserved.
+        TokenScript.set_reply(tt_http_json("401 Unauthorized", "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\"}}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"emailAddress\":\"b@example.invalid\",\"historyId\":\"100\"}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"messages\":[{\"id\":\"mb1\",\"threadId\":\"tb1\"}]}"))
+        TokenScript.push_reply(tt_http_json("404 Not Found", "{\"error\":{\"code\":404,\"status\":\"NOT_FOUND\"}}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"access_token\":\"ya29.a-fresh\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"))
+        TokenScript.push_reply(tt_http_json("200 OK", "{\"emailAddress\":\"a@example.invalid\",\"historyId\":\"100\"}"))
+
+        let ans = bridge_run_command(mut db, mut logins, mut sched, profile, false, true, cmd)?
+        assert ans == "{\"err\":\"Storage\"}"
+        assert TokenScript.dials() == 5
+        assert logins[0].secret == "ya29.a-fresh"
+    }
+}

@@ -35,7 +35,7 @@ export interface Actions {
   loadMore: () => void
   runSearch: (query: string) => void
   exitSearch: () => void
-  checkNow: () => void
+  checkNow: (account?: string) => void
   // Mail mutations
   archiveKey: (key: ConvKey, leaveReader?: boolean) => void
   trashKey: (key: ConvKey, leaveReader?: boolean) => void

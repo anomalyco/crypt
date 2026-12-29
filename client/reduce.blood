@@ -1090,7 +1090,7 @@ fn red_unlock_keychain(mut s: Shell, account: str) {
         asked = 1
     } else {
         for a in s.dir.accounts {
-            if a.trouble == "Keychain" && a.id != "" {
+            if a.trouble is .Some(t) && t.kind == .Keychain && a.id != "" {
                 request(mut s, .UnlockKeychain { account: a.id.clone() })
                 asked += 1
             }
@@ -1137,6 +1137,12 @@ pub fn reduce(mut s: Shell, act: Act) -> Cmd<Act> {
         .CheckMail => {
             request(mut s, .CheckMail)
             if !s.search.open { folder_visible(mut s, s.list.scope) }
+        }
+        .CheckAccount { account } => {
+            if account != "" {
+                request(mut s, .CheckAccount { account: account.clone() })
+                s.say("Checking mail…", .Quiet, "", .Nothing, 3000)
+            }
         }
         .ReadFolder { account, name } => folder_request(mut s, account, name)
         .InboxCheck { account, retry } => {

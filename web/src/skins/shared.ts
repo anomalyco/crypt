@@ -1,15 +1,106 @@
 import type { Actions } from "../actions"
 import { el, keycaps, modSymbol } from "../dom"
-import { fmtCount, fmtUnread } from "../format"
+import { fmtCount, fmtRowTime, fmtUnread } from "../format"
 import { icon } from "../icons"
-import type { AccountTrouble, AppState } from "../types"
+import type { AccountTrouble, AppState, ViewClock } from "../types"
 import { populateFolderNav } from "../views/folders"
 
 export function troubleLabel(t: AccountTrouble): string {
   if (t.reason === "keychainWouldAsk" || t.kind === "Keychain") return "Keychain locked"
-  if (t.kind === "SignIn") return "Sign in again"
-  if (t.kind === "Offline") return "Offline"
-  return t.kind || "Account trouble"
+  switch (t.kind) {
+    case "SignIn":
+      return "Sign in again"
+    case "Certificate":
+      return "Certificate error"
+    case "ServerRefusing":
+      return "Server refused"
+    case "RateLimited":
+      return "Rate limited"
+    case "Storage":
+      return "Couldn’t save"
+    case "Offline":
+      return "Offline"
+    default:
+      return "Couldn’t check mail"
+  }
+}
+
+export function troubleDetail(t: AccountTrouble): string {
+  switch (t.reason) {
+    case "authRefused":
+      return t.kind === "SignIn"
+        ? "The server refused your saved sign-in."
+        : "Sign-in refused. Crypt will try again."
+    case "sessionExpired":
+      return "Your sign-in session expired."
+    case "permissionDenied":
+      return "The server denied access to this mailbox."
+    case "apiNotEnabled":
+      return "Gmail API isn’t enabled for this app."
+    case "keychainWouldAsk":
+      return "Unlock your keychain to resume syncing."
+    case "certificateUntrusted":
+      return "Server certificate couldn’t be verified."
+    case "timeout":
+      return "The server took too long to answer."
+    case "transportFailed":
+      return "Connection to the server was interrupted."
+    case "serverUnavailable":
+      return "The mail server is temporarily unavailable."
+    case "serverRefused":
+      return "The mail server refused the request."
+    case "rateLimited":
+      return "The server asked Crypt to slow down."
+    case "invalidResponse":
+      return "The server sent an unexpected reply."
+    case "invalidEndpoint":
+      return "The saved server address isn’t valid."
+    case "mailboxMissing":
+      return "Mailbox folder wasn’t found on the server."
+    case "checkpointExpired":
+      return "Sync progress expired. Retry to refresh."
+    case "limitExceeded":
+      return "Server reply exceeded the size limit."
+    case "unsupported":
+      return "Server doesn’t support this sync step."
+    case "storageFailed":
+      return "Couldn’t save mail. Check free disk space."
+    default:
+      switch (t.kind) {
+        case "SignIn":
+          return "Sign in again to keep checking mail."
+        case "Certificate":
+          return "Server certificate couldn’t be verified."
+        case "ServerRefusing":
+          return "The mail server refused the request."
+        case "RateLimited":
+          return "The server asked Crypt to slow down."
+        case "Storage":
+          return "Couldn’t save mail. Check free disk space."
+        case "Offline":
+          return "Couldn’t reach the server. Check network."
+        case "Keychain":
+          return "Unlock your keychain to resume syncing."
+        default:
+          return "Couldn’t check mail for this account."
+      }
+  }
+}
+
+export function troubleMeta(t: AccountTrouble, clock: ViewClock | null): string {
+  const parts: string[] = []
+  if (t.since_ms > 0) {
+    const when = fmtRowTime(t.since_ms, clock)
+    if (when) parts.push(`Since ${when}`)
+  }
+  if (t.attempts === 1) parts.push("1 try")
+  else if (t.attempts > 1) parts.push(`${fmtCount(t.attempts)} tries`)
+  return parts.join(" · ")
+}
+
+export function troubleCanRetry(t: AccountTrouble): boolean {
+  if (t.reason === "keychainWouldAsk" || t.kind === "Keychain") return false
+  return t.kind !== "SignIn" && t.kind !== "Certificate"
 }
 
 export function canCompose(state: AppState): boolean {

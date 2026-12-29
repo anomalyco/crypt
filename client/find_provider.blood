@@ -26,7 +26,7 @@ priv fn search_account(mut db: sqlite.Db, login: SignIn, scope: post.Scope, text
     }
 }
 
-fn provider_search(mut db: sqlite.Db, sessions: Vec<SignIn>, args: std.json.Value) -> str
+fn provider_search(mut db: sqlite.Db, sessions: Vec<SignIn>, args: std.json.Value, mut auth_failed: Vec<AuthFailure>) -> str
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault } {
     let (text, scope, limit) = post.search_request(mut db, args)?
@@ -44,7 +44,10 @@ fn provider_search(mut db: sqlite.Db, sessions: Vec<SignIn>, args: std.json.Valu
             } catch {
                 provider.ProviderError.Unsupported => found.skipped = "filterNotOnServer"
                 provider.ProviderError.Gone => found.skipped = "noMatchingMailbox"
-                provider.ProviderError.Authorization => found.skipped = "signInNeeded"
+                provider.ProviderError.Authorization => {
+                    found.skipped = "signInNeeded"
+                    auth_failed.push(AuthFailure { account: login.account.clone(), recorded: false })
+                }
                 provider.ProviderError.Tls => found.skipped = "secureConnectionFailed"
                 provider.ProviderError.InvalidCheckpoint => fail post.stale()
                 post.Fault { kind, provider, reason, seconds } => fail post.Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }

@@ -19,6 +19,9 @@ pub struct Transfer {
     drafts: u64 = 0
     applied: u64 = 0
     unresolved: u64 = 0
+    /// Provider-level failure observed during an outbound SMTP/guard submission (excludes local
+    /// pre-flight checks such as sender policy, encoding, or an empty recipient list).
+    send_error: Option<provider.ProviderError> = .None
 }
 
 /// Which loopback endpoint's stored TLS mode an explicit interactive sign-in may update.
@@ -159,22 +162,27 @@ fn transfer_mail(mut db: sqlite.Db, login: SignIn, pull: bool) -> Transfer
     // A pull can span multiple page transactions. Report its outcome once,
     // using a stable local reason rather than a server response.
     if !pull { return exchange_mail(mut db, login, false, .None)? }
-    let reason = "Other"
-    errdefer { let _ = pull_outcome(mut db, login.account, reason, wall_ms()) ?? () }
+    let err_kind = post.TroubleKind.Other
+    let err_reason = post.TroubleReason.None
+    errdefer { let _ = pull_outcome(mut db, login.account, err_kind, err_reason, wall_ms()) ?? () }
     let received = try {
         exchange_mail(mut db, login, true, .None)?
     } catch {
-        provider.ProviderError.Authorization => { reason = "SignIn"; fail provider.ProviderError.Authorization }
-        provider.ProviderError.Tls => { reason = "Certificate"; fail provider.ProviderError.Tls }
-        provider.ProviderError.Offline => { reason = "Offline"; fail provider.ProviderError.Offline }
-        provider.ProviderError.Refused => { reason = "ServerRefusing"; fail provider.ProviderError.Refused }
         sqlite.SqliteError { kind, extended, offset, message } => {
-            reason = "Storage"
+            err_kind = .Storage
+            err_reason = .StorageFailed
             fail sqlite.SqliteError { kind, extended, offset, message: message.clone() }
         }
-        _ => ?
+        post.Fault { kind, provider: prov, reason, seconds } =>
+            fail post.Fault { kind, provider: prov.clone(), reason: reason.clone(), seconds }
+        e => {
+            let (k, r) = classify_pull_error(e)
+            err_kind = k
+            err_reason = r
+            fail e
+        }
     }
-    post.sync_outcome(mut db, login.account, "", wall_ms())?
+    post.record_sync_outcome(mut db, login.account, .Ok, wall_ms())?
     received
 }
 
@@ -246,7 +254,7 @@ fn verify_sign_in(mut db: sqlite.Db, login: SignIn)
         prepare_pull_mode(mut db, login, .Imap)?
     }
     post.transfer_options(mut db, login.account, login.send, login.write)?
-    post.sync_outcome(mut db, login.account, "", wall_ms())?
+    post.record_sync_outcome(mut db, login.account, .Ok, wall_ms())?
 }
 
 /// Registers an already-authenticated account's mailbox metadata and capabilities without a backfill.
@@ -255,7 +263,7 @@ fn register_verified_sign_in(mut db: sqlite.Db, login: SignIn)
     fails { sqlite.SqliteError, post.Fault } {
     prepare_pull(mut db, login)?
     post.transfer_options(mut db, login.account, login.send, login.write)?
-    post.sync_outcome(mut db, login.account, "", wall_ms())?
+    post.record_sync_outcome(mut db, login.account, .Ok, wall_ms())?
 }
 
 /// Only an explicit action in the local online window reaches this path.

@@ -342,7 +342,9 @@
 .account-actions {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
+  max-width: 100%;
   flex-shrink: 0;
 }
 

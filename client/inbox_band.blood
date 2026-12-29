@@ -115,14 +115,14 @@ fn band_lead(s: Shell, k: Look, tabs: Vec<BandTab>, room: f32, mut v: ui.View<Ac
         std.num.min<f32>(room, issue_text_w + 13.0)
     }
     let issue_act = ui_issue_act(issue_kind)
-    let issue_said = if issue_kind == "Keychain" { "Keychain locked. Unlock Keychain" } else if issue_kind == "Offline" { "Offline. Refresh" } else { "${issue}. Open Settings" }
+    let issue_said = ui_issue_said(issue_kind, issue)
     let pad_l: f32 = if show_place { 2.0 } else { 7.0 }
     let ibox = v.open_stack("issue", ui.Box { w: .Fixed(issue_room), h: .Fixed(34.0) })
     let iid = pane_hit(mut v, "go", issue_said, ui.Color.clear(), ui.Color.clear(), s.hover, R_KEY, issue_act)
     let iinner = v.open_row("text", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
     v.decorative()
     paper.v_pad(mut v, insets(pad_l, 0.0, 4.0, 0.0))
-    let itone = if iid == s.hover { k.text } else if issue_kind == "Keychain" || issue_kind == "SignIn" { k.warn } else { k.muted }
+    let itone = ui_issue_tone(issue_kind, iid == s.hover, k)
     line(mut v, "name", issue, .Fill, PANE_WORDS_LH, f, itone)
     v.end(move iinner)
     v.end(move ibox)

@@ -488,7 +488,10 @@ pub fn setup_finish(mut s: Shell, ticket: u64, result: str) {
     if word(reply, "ok") == "Configured" {
         let reading = word(reply, "reading")
         let sending = word(reply, "sending")
-        if reading != "" && !s.setup.signed.contains(reading) { s.setup.signed.push(reading.clone()) }
+        if reading != "" {
+            if !s.setup.signed.contains(reading) { s.setup.signed.push(reading.clone()) }
+            if !s.bound_accounts.contains(reading) { s.bound_accounts.push(reading.clone()) }
+        }
         if sending != "" && !s.out.online_send.contains(sending) { s.out.online_send.push(sending.clone()) }
         let google = wire_flag(reply, "google")
         let microsoft = wire_flag(reply, "microsoft")
@@ -524,7 +527,7 @@ pub fn setup_finish(mut s: Shell, ticket: u64, result: str) {
                 s.say(if rejoined { "Signed in with Google" } else { "Google account added" }, .Quiet, "", .Nothing, 4000)
             } else if microsoft {
                 s.say(microsoft_done_words(rejoined), .Quiet, "", .Nothing, 4000)
-            } else if sending != "" {
+            } else if reading == "" && sending != "" {
                 s.say("Sending enabled", .Quiet, "", .Nothing, 4000)
             } else if s.out.online_send.contains(reading) {
                 s.say(if rejoined { "Signed in" } else { "Account added" }, .Quiet, "", .Nothing, 4000)
@@ -575,6 +578,12 @@ fn setup_signed_out(mut s: Shell, account: str) {
     }
     for i in 0..s.out.online_send.len() {
         if s.out.online_send[i] == account { let _ = s.out.online_send.remove(i) ?? ""; break }
+    }
+    for i in 0..s.bound_accounts.len() {
+        if s.bound_accounts[i] == account { let _ = s.bound_accounts.remove(i) ?? ""; break }
+    }
+    for i in 0..s.fixed_accounts.len() {
+        if s.fixed_accounts[i] == account { let _ = s.fixed_accounts.remove(i) ?? ""; break }
     }
     for i in 0..s.bound_imap.len() {
         if s.bound_imap[i] == account { let _ = s.bound_imap.remove(i) ?? ""; break }

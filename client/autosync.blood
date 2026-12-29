@@ -42,6 +42,7 @@ pub struct AccountPace {
     idle_active: bool = false
     nudged: bool = false
     allow_reset: bool = false
+    retry_hold: bool = false
 }
 
 pub struct AutoSync {
@@ -127,6 +128,8 @@ fn pace_find(sched: AutoSync, account: str) -> Option<AccountPace> {
                 flush_failures: p.flush_failures,
                 idle_active: p.idle_active,
                 nudged: p.nudged,
+                allow_reset: p.allow_reset,
+                retry_hold: p.retry_hold,
             })
         }
     }
@@ -148,6 +151,16 @@ pub fn autosync_allow_reset(mut sched: AutoSync, account: str) {
     if account == "" { return }
     let idx = pace_index(mut sched, account)
     sched.paces[idx].allow_reset = true
+}
+
+/// Permit one bounded, normally verified pull past a `Storage` or `Certificate` hold after an explicit targeted retry.
+pub fn autosync_allow_hold_retry(mut sched: AutoSync, account: str) {
+    if account == "" { return }
+    let idx = pace_index(mut sched, account)
+    sched.paces[idx].retry_hold = true
+    sched.paces[idx].next_sync_ms = 1
+    sched.paces[idx].nudged = true
+    sched.paces[idx].failures = 0
 }
 
 pub fn autosync_clear_reset(mut sched: AutoSync, account: str) {
@@ -199,17 +212,82 @@ pub fn autosync_reset_backoff(mut sched: AutoSync, account: str) {
     }
 }
 
-/// Inspect a raw JSON command and clear backoff when it is a manual `CheckNow`.
-pub fn autosync_note_command(mut sched: AutoSync, command: str) {
-    let scan = std.json.Cursor.new(command)
-    let .Some(f) = (scan.next_field() ?? .None) else { return }
-    if !f.key_eq("CheckNow") { return }
-    let target = field(json_value(command), "CheckNow")
-    let account = match target {
-        .Str { value } => value.clone()
-        _ => ""
+pub struct CheckNowArgs {
+    account: Option<str> = .None
+    report_queued: bool = false
+}
+
+enum CheckNowCmd {
+    Other
+    Invalid
+    Valid { args: CheckNowArgs }
+}
+
+/// Strictly parse `CheckNow` arguments: legacy `null` / non-empty `"<account>"`, or opt-in
+/// `{"account": "<account>" | null, "report_queued"?: bool}` with no unknown or duplicate keys.
+/// Empty account strings are rejected; `null` represents all accounts.
+fn parse_check_now_args(args: std.json.Value) -> Option<CheckNowArgs> {
+    match args {
+        .Null => .Some(CheckNowArgs {})
+        .Str { value } => if value == "" { .None } else { .Some(CheckNowArgs { account: .Some(value.clone()), report_queued: false }) }
+        .Object { keys, values } => {
+            if keys.len() != values.len() || keys.len() > 2 { return .None }
+            let account: Option<str> = .None
+            let report_queued = false
+            let seen_account = false
+            let seen_report = false
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                let v = values.get(i)
+                if k == "account" {
+                    if seen_account { return .None }
+                    seen_account = true
+                    match v {
+                        .Null => ()
+                        .Str { value } => {
+                            if value == "" { return .None }
+                            account = .Some(value.clone())
+                        }
+                        _ => return .None
+                    }
+                } else if k == "report_queued" {
+                    if seen_report { return .None }
+                    seen_report = true
+                    match v {
+                        .Bool { value } => { report_queued = value }
+                        _ => return .None
+                    }
+                } else {
+                    return .None
+                }
+            }
+            if !seen_account { return .None }
+            .Some(CheckNowArgs { account, report_queued })
+        }
+        _ => .None
     }
-    autosync_reset_backoff(mut sched, account)
+}
+
+/// Parse a raw JSON command if its first field is `CheckNow`, rejecting malformed envelopes or args.
+fn parse_check_now_command(command: str) -> CheckNowCmd {
+    let scan = std.json.Cursor.new(command)
+    let .Some(f) = (scan.next_field() ?? .None) else { return .Other }
+    if !f.key_eq("CheckNow") { return .Other }
+    let v = post.as_variant(json_value(command)) catch { post.Fault { .. } => return .Invalid }
+    if v.name != "CheckNow" { return .Invalid }
+    match parse_check_now_args(v.value) {
+        .Some(args) => .Valid { args }
+        .None => .Invalid
+    }
+}
+
+/// Inspect a raw JSON command and clear backoff when it is a valid manual `CheckNow`.
+pub fn autosync_note_command(mut sched: AutoSync, command: str) {
+    let .Valid { args } = parse_check_now_command(command) else { return }
+    match args.account {
+        .None => autosync_reset_backoff(mut sched, "")
+        .Some(acct) => autosync_reset_backoff(mut sched, acct)
+    }
 }
 
 /// Whether `login`'s mailbox has never been listed to its end.
@@ -218,30 +296,254 @@ priv fn first_sync_open(mut db: sqlite.Db, login: SignIn) -> bool needs { sqlite
         [.Text(login.account.clone()), .Text(login_place(login))])?
 }
 
-/// `connected_request`, except that a manual `CheckNow` leaves a first sync to the scheduler, which was just told to
-/// try at once: done here it would take the whole mailbox in one go, and nothing else would be answered meanwhile.
-fn autosync_request(mut db: sqlite.Db, mut logins: Vec<SignIn>, sched: AutoSync, command: str) -> Option<str>
-    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } fails { sqlite.SqliteError } {
-    let scan = std.json.Cursor.new(command)
-    let check = if (scan.next_field() ?? .None) is .Some(f) { f.key_eq("CheckNow") } else { false }
-    if !check || !sched.enabled { return connected_request(mut db, mut logins, command) }
-    let path = post.path_state(db)
-    if path.offline() || path.limited() { return connected_request(mut db, mut logins, command) }
-    let target = match field(json_value(command), "CheckNow") {
-        .Str { value } => value.clone()
-        _ => ""
+priv fn account_remote_disabled(mut db: sqlite.Db, account: str) -> bool
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    post.account_exists(mut db, account)? &&
+        !post.has_row(mut db, "SELECT 1 FROM remotes WHERE account=?1 AND enabled=1", [.Text(account.clone())])?
+}
+
+fn refresh_fault(state: RefreshState) -> post.Fault {
+    match state {
+        .Ready => post.offline()
+        .Revoked | .Expired => post.refusal("Permission", "signInNeeded")
+        .Denied => post.refusal("Permission", "permissionDenied")
+        .Locked => post.refusal("Permission", "keychainWouldAsk")
+        .Transient { kind, .. } => match kind {
+            .Certificate => post.refusal("Unavailable", "secureConnectionFailed")
+            .RateLimited => post.over_limit("providerLimit")
+            _ => post.offline()
+        }
     }
+}
+
+/// An OAuth refresh outcome already completed during this worker turn (in `expire_sign_ins_turn`,
+/// pre-pull `CheckNow`, or post-pull recovery), so later pre-pull checks reuse a still-live renewal
+/// and do not replay a failure, while post-pull 401 recovery still refreshes past `.Ready`.
+struct TurnRefresh {
+    account: str
+    state: RefreshState
+    recorded: bool = false
+}
+
+fn turn_refresh_find(refreshed: [TurnRefresh], account: str) -> Option<TurnRefresh> {
+    for r in refreshed {
+        if r.account == account {
+            return .Some(TurnRefresh { account: r.account.clone(), state: r.state, recorded: r.recorded })
+        }
+    }
+    .None
+}
+
+fn turn_refresh_record(mut refreshed: Vec<TurnRefresh>, account: str, state: RefreshState, recorded: bool) {
+    for i in 0..refreshed.len() {
+        if refreshed[i].account == account {
+            refreshed[i].state = state
+            refreshed[i].recorded = refreshed[i].recorded || recorded
+            return
+        }
+    }
+    refreshed.push(TurnRefresh { account: account.clone(), state, recorded })
+}
+
+fn turn_refreshes_copy(refreshed: [TurnRefresh]) -> Vec<TurnRefresh> {
+    let out: Vec<TurnRefresh> = []
+    for r in refreshed {
+        out.push(TurnRefresh { account: r.account.clone(), state: r.state, recorded: r.recorded })
+    }
+    out
+}
+
+struct AutoRequestReply {
+    answer: Option<str> = .None
+    /// Accounts whose provider call actually returned an authorization rejection during this request
+    /// (never populated for pre-pull refresh failures or blocked deferred accounts).
+    auth_failed: Vec<AuthFailure> = []
+    /// True when an all-accounts `CheckNow` also had a pre-pull refresh failure or non-auth pull failure.
+    other_failed: bool = false
+    /// True when `report_queued` was requested and at least one deferred first-sync account was queued.
+    queued_any: bool = false
+    /// Sum of `Count` from accounts that succeeded during an all-accounts `RetryUnreadable`.
+    completed_count: u64 = 0
+}
+
+/// `connected_request`, except that a manual `CheckNow` refreshes OAuth sessions before an immediate
+/// pull and leaves a first sync to the scheduler (done here it would take the whole mailbox in one go).
+fn autosync_request_detail(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
+                           profile_dir: str, command: str, mut turn_refreshes: Vec<TurnRefresh>) -> AutoRequestReply
+    needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock } fails { sqlite.SqliteError } {
+    let args = match parse_check_now_command(command) {
+        .Other => {
+            let ConnectedReply { answer, auth_failed, other_failed, completed_count } = connected_request_detail(mut db, mut logins, command)
+            return AutoRequestReply { answer, auth_failed, other_failed, completed_count }
+        }
+        .Invalid => return AutoRequestReply { answer: .Some(post.err_text(post.invalid())) }
+        .Valid { args } => args
+    }
+    let path = post.path_state(db)
+    if path.offline() || logins.len() == 0 {
+        return AutoRequestReply { answer: connected_request(mut db, mut logins, command) }
+    }
+    let targeted = args.account is .Some(_)
+    let target = args.account ?? ""
+    let report_queued = args.report_queued
+    let defer_first = sched.enabled && !path.limited()
     let ready: Vec<SignIn> = []
     let left = false
-    for login in logins {
-        if (target == "" || login.account == target) && first_sync_open(mut db, login)? {
-            post.sign_in_again(mut db, login.account)?
+    let queued = false
+    let matched = false
+    let refresh_err: Option<post.Fault> = .None
+    let blocked_err: Option<post.Fault> = .None
+    for i in 0..logins.len() {
+        if targeted && logins[i].account != target { continue }
+        matched = true
+        let account = logins[i].account.clone()
+        let first_open = first_sync_open(mut db, logins[i])?
+        let disabled = account_remote_disabled(mut db, account)?
+        if defer_first && first_open {
+            post.sign_in_again(mut db, account)?
+            let trouble = post.account_trouble(mut db, account)?
+            if trouble is .Some(t) {
+                let allow_targeted = targeted && (t.kind == .Storage || t.kind == .Certificate)
+                let allow_fixed_legacy = logins[i].window_ticket == 0 && t.kind == .SignIn && t.reason == .None
+                if allow_targeted || allow_fixed_legacy {
+                    // Allow one bounded, normally verified pull past the hold without clearing
+                    // trouble or inventing a prior refusal count.
+                    autosync_allow_hold_retry(mut sched, account)
+                }
+            }
+            if !disabled && !account_pull_blocked(mut db, sched, account)? {
+                if turn_refresh_find(turn_refreshes, account) is .None {
+                    logins[i].next_refresh_ms = 0
+                }
+                queued = true
+            } else if targeted {
+                blocked_err = .Some(if disabled {
+                    post.offline()
+                } else if trouble is .Some(t) && t.kind == .SignIn {
+                    post.refusal("Permission", "signInNeeded")
+                } else if trouble is .Some(t) && t.kind == .Keychain {
+                    post.refusal("Permission", "keychainWouldAsk")
+                } else {
+                    post.offline()
+                })
+            }
             left = true
-        } else { ready.push(login.clone()) }
+            continue
+        }
+        if logins[i].oauth && !disabled && !(path.limited() && first_open) {
+            let now_ms = wall_ms()
+            let now_ns = std.sys.Clock.now()
+            let prior = turn_refresh_find(turn_refreshes, account)
+            let reuse_ready = match prior {
+                .Some(tr) => tr.state is .Ready && logins[i].secret != "" && !login_bearer_expired(logins[i], now_ms, now_ns)
+                .None => false
+            }
+            if !reuse_ready {
+                match prior {
+                    .Some(tr) if !(tr.state is .Ready) => {
+                        let after_ms = wall_ms()
+                        let after_ns = std.sys.Clock.now()
+                        if logins[i].secret == "" || login_bearer_expired(logins[i], after_ms, after_ns) {
+                            retire_expired_bearer(mut logins[i], after_ms, after_ns)
+                            if !tr.recorded {
+                                record_refresh_outcome(mut db, account, tr.state, after_ms)?
+                                turn_refresh_record(mut turn_refreshes, account, tr.state, true)
+                            }
+                            if !tr.recorded || (logins[i].next_refresh_ms == 0 && !(tr.state is .Expired | .Ready)) {
+                                logins[i].next_refresh_ms = if tr.state is .Expired | .Ready {
+                                    0
+                                } else {
+                                    after_ms + refresh_backoff_ms(mut db, account, tr.state)?
+                                }
+                            }
+                            if refresh_err is .None { refresh_err = .Some(refresh_fault(tr.state)) }
+                            continue
+                        }
+                    }
+                    _ => {
+                        let attempt = kc_refresh_attempt(mut db, mut logins[i], profile_dir, now_ms)
+                        let after_ms = std.num.max<u64>(now_ms, wall_ms())
+                        let after_ns = std.sys.Clock.now()
+                        let usable = attempt.usable && logins[i].secret != "" && !login_bearer_expired(logins[i], after_ms, after_ns)
+                        if usable {
+                            if attempt.state == RefreshState.Ready {
+                                logins[i].next_refresh_ms = 0
+                                if attempt.renewed {
+                                    turn_refresh_record(mut turn_refreshes, account, .Ready, false)
+                                }
+                            } else {
+                                // Keep the still-live bearer for this pull, but preserve the failed
+                                // refresh outcome and backoff so a 401 will not re-dial this turn.
+                                logins[i].next_refresh_ms = after_ms + 30_000
+                                turn_refresh_record(mut turn_refreshes, account, attempt.state, false)
+                            }
+                        } else {
+                            retire_expired_bearer(mut logins[i], after_ms, after_ns)
+                            record_refresh_outcome(mut db, account, attempt.state, after_ms)?
+                            if !(attempt.state is .Ready) {
+                                turn_refresh_record(mut turn_refreshes, account, attempt.state, true)
+                            }
+                            logins[i].next_refresh_ms = if attempt.state is .Expired | .Ready {
+                                0
+                            } else {
+                                after_ms + refresh_backoff_ms(mut db, account, attempt.state)?
+                            }
+                            if refresh_err is .None { refresh_err = .Some(refresh_fault(attempt.state)) }
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        ready.push(logins[i].clone())
     }
-    if !left { return connected_request(mut db, mut logins, command) }
-    if target != "" || ready.len() == 0 { return .Some("{\"ok\":\"Configured\"}") }
-    connected_request(mut db, mut ready, command)
+    if !matched { return AutoRequestReply { answer: .Some(post.err_text(post.offline())) } }
+    if targeted {
+        if refresh_err is .Some(f) { return AutoRequestReply { answer: .Some(post.err_text(f)) } }
+        if blocked_err is .Some(f) { return AutoRequestReply { answer: .Some(post.err_text(f)) } }
+        if left {
+            let ok = if report_queued && queued { "{\"ok\":\"Queued\"}" } else { "{\"ok\":\"Configured\"}" }
+            return AutoRequestReply { answer: .Some(ok) }
+        }
+        let ConnectedReply { answer, auth_failed, other_failed, .. } = connected_request_detail(mut db, mut ready, command)
+        return AutoRequestReply { answer, auth_failed, other_failed }
+    }
+    let rest = if ready.len() > 0 {
+        connected_request_detail(mut db, mut ready, command)
+    } else {
+        ConnectedReply {}
+    }
+    let ConnectedReply { answer: rest_ans, auth_failed: rest_auth, other_failed: rest_other, .. } = move rest
+    let queued_any = report_queued && queued
+    if refresh_err is .Some(f) {
+        let storage = match rest_ans {
+            .Some(ans) => ans == "{\"err\":\"Storage\"}"
+            .None => false
+        }
+        let err = if storage {
+            "{\"err\":\"Storage\"}"
+        } else if ready.len() == 0 && !left {
+            post.err_text(f)
+        } else {
+            post.err_text(post.offline())
+        }
+        return AutoRequestReply { answer: .Some(err), auth_failed: rest_auth, other_failed: true, queued_any }
+    }
+    if rest_ans is .Some(ans) {
+        if queued_any && ans == "{\"ok\":\"Configured\"}" {
+            return AutoRequestReply { answer: .Some("{\"ok\":\"Queued\"}"), queued_any }
+        }
+        return AutoRequestReply { answer: .Some(ans), auth_failed: rest_auth, other_failed: rest_other, queued_any }
+    }
+    let ok = if queued_any { "{\"ok\":\"Queued\"}" } else { "{\"ok\":\"Configured\"}" }
+    AutoRequestReply { answer: .Some(ok), queued_any }
+}
+
+fn autosync_request(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
+                    profile_dir: str, command: str) -> Option<str>
+    needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock } fails { sqlite.SqliteError } {
+    let seen: Vec<TurnRefresh> = []
+    autosync_request_detail(mut db, mut logins, mut sched, profile_dir, command, mut seen)?.answer
 }
 
 /// Bring any healthy, un-backed-off account due for a preemptible background poll once it has
@@ -371,7 +673,7 @@ pub fn autosync_load_sessions(mut db: sqlite.Db, mut logins: Vec<SignIn>, profil
         let _ = autosync_upsert_login(mut logins, loaded[i].clone())
         // Clear any prior local keychain hold once the session unlocks silently.
         if post.has_row(mut db, "SELECT 1 FROM inbox_trouble WHERE account=?1 AND kind='Keychain'", [.Text(acct.clone())])? {
-            post.sync_outcome(mut db, acct, "", now)?
+            post.record_sync_outcome(mut db, acct, .Ok, now)?
         }
         // A saved sign-in that was refused gets one more try each time Crypt starts.
         post.sign_in_again(mut db, acct)?
@@ -381,7 +683,7 @@ pub fn autosync_load_sessions(mut db: sqlite.Db, mut logins: Vec<SignIn>, profil
         if acct == "" { continue }
         let already = post.has_row(mut db, "SELECT 1 FROM inbox_trouble WHERE account=?1 AND kind='Keychain'", [.Text(acct.clone())])?
         if !already {
-            post.sync_outcome(mut db, acct, "Keychain", now)?
+            post.record_sync_outcome(mut db, acct, .Trouble { kind: .Keychain, reason: .KeychainWouldAsk }, now)?
         }
     }
     // Surface enabled loopback accounts whose saved credential lacks a valid certificate pin
@@ -397,7 +699,7 @@ pub fn autosync_load_sessions(mut db: sqlite.Db, mut logins: Vec<SignIn>, profil
         if meta is .Some(m) && m.signed_out { continue }
         if kc_load_silent(profile_dir, r.account) is .Ok { value: sec } && !provider.wire_pin_valid(sec.pin) {
             if !post.has_row(mut db, "SELECT 1 FROM inbox_trouble WHERE account=?1 AND kind='Certificate'", [.Text(r.account.clone())])? {
-                post.sync_outcome(mut db, r.account, "Certificate", now)?
+                post.record_sync_outcome(mut db, r.account, .Trouble { kind: .Certificate, reason: .CertificateUntrusted }, now)?
             }
         }
     }
@@ -406,22 +708,29 @@ pub fn autosync_load_sessions(mut db: sqlite.Db, mut logins: Vec<SignIn>, profil
 
 /// Build the `MailEvent.Sessions` snapshot for the desktop UI (no secrets leave the worker).
 pub fn autosync_sessions_event(logins: Vec<SignIn>, blocked: Vec<str>) -> MailEvent {
+    let connected: Vec<str> = []
+    let fixed: Vec<str> = []
     let authorized: Vec<str> = []
     let incoming: Vec<str> = []
     let writable: Vec<str> = []
     let signed: Vec<str> = []
     for login in logins {
+        connected.push(login.account.clone())
+        if login.window_ticket == 0 { fixed.push(login.account.clone()) }
         if login.kind == "imap" { incoming.push(login.account.clone()) }
         if login.send { authorized.push(login.account.clone()) }
         if login.write { writable.push(login.account.clone()) }
         if login.window_ticket != 0 { signed.push(login.account.clone()) }
     }
-    MailEvent.Sessions { online: logins.len() > 0, authorized, incoming, writable, signed, blocked: blocked.clone() }
+    MailEvent.Sessions { online: logins.len() > 0, connected, fixed, authorized, incoming, writable, signed, blocked: blocked.clone() }
 }
 
 /// Apply a worker-loaded session snapshot to the desktop shell on the UI thread.
-pub fn autosync_apply_sessions(mut s: Shell, online: bool, authorized: Vec<str>, incoming: Vec<str>,
+pub fn autosync_apply_sessions(mut s: Shell, online: bool, connected: Vec<str>, fixed: Vec<str>,
+                               authorized: Vec<str>, incoming: Vec<str>,
                                writable: Vec<str>, signed: Vec<str>, blocked: Vec<str>) {
+    for a in connected { if !s.bound_accounts.contains(a) { s.bound_accounts.push(a.clone()) } }
+    for a in fixed { if !s.fixed_accounts.contains(a) { s.fixed_accounts.push(a.clone()) } }
     for a in authorized { if !s.out.online_send.contains(a) { s.out.online_send.push(a.clone()) } }
     for a in incoming { if !s.bound_imap.contains(a) { s.bound_imap.push(a.clone()) } }
     for a in writable { if !s.bound_write.contains(a) { s.bound_write.push(a.clone()) } }
@@ -449,24 +758,135 @@ pub fn autosync_apply_sessions(mut s: Shell, online: bool, authorized: Vec<str>,
 /// Refresh an OAuth session silently when its `expires_ms` is within `AUTOSYNC_REFRESH_MARGIN_MS`
 /// (120s) via `kc_ensure_fresh` (preserving per-tenant Microsoft auth and legacy rotation safety).
 /// Returns `true` when the login is ready to use (not expiring or freshly renewed).
+@derive(Copy, Eq)
+struct RefreshAttempt {
+    /// Raw outcome from `kc_refresh_outcome`, kept distinct from whether an existing bearer is still live.
+    state: RefreshState
+    /// Whether `login` holds a non-empty, unexpired bearer after the attempt.
+    usable: bool
+    /// Whether a token-endpoint renewal actually replaced `login.secret`.
+    renewed: bool = false
+}
+
+fn kc_refresh_attempt(mut db: sqlite.Db, mut login: SignIn, profile_dir: str, now_ms: u64) -> RefreshAttempt
+    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock } {
+    if !login.oauth && !login.smtp_oauth {
+        return RefreshAttempt { state: .Ready, usable: true }
+    }
+    let mono_expired = login.expires_ns != 0 && std.sys.Clock.now() >= login.expires_ns
+    let out = kc_refresh_outcome(mut db, profile_dir, mut login, mono_expired)
+    // Re-sample both clocks after the refresh call so a bearer that expired in flight is never reused.
+    let after_ms = std.num.max<u64>(now_ms, wall_ms())
+    let after_ns = std.sys.Clock.now()
+    let usable = login.secret != "" && !login_bearer_expired(login, after_ms, after_ns)
+    RefreshAttempt { state: out.state, usable, renewed: out.renewed }
+}
+
 pub fn kc_refresh_if_needed(mut db: sqlite.Db, mut login: SignIn, profile_dir: str, now_ms: u64) -> RefreshState
     needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock } {
-    if !login.oauth && !login.smtp_oauth { return .Ready }
-    let state = kc_refresh_state(mut db, profile_dir, mut login, false)
-    if state == RefreshState.Ready || (login.secret != "" && login.expires_ms > now_ms) { .Ready } else { state }
+    let attempt = kc_refresh_attempt(mut db, mut login, profile_dir, now_ms)
+    if attempt.state == RefreshState.Ready || attempt.usable { .Ready } else { attempt.state }
+}
+
+priv fn refresh_recorded_trouble(state: RefreshState) -> bool {
+    state is .Revoked | .Expired | .Denied | .Transient { .. }
+}
+
+fn login_bearer_expired(login: SignIn, now_ms: u64, now_ns: u64) -> bool {
+    (login.expires_ms != 0 && now_ms >= login.expires_ms)
+        || (login.expires_ns != 0 && now_ns >= login.expires_ns)
+}
+
+fn retire_expired_bearer(mut login: SignIn, now_ms: u64, now_ns: u64) {
+    if login_bearer_expired(login, now_ms, now_ns) {
+        login.secret = ""
+        if login.smtp_oauth { login.smtp_secret = "" }
+    }
+}
+
+/// Record the durable account-trouble outcome of an OAuth refresh attempt.
+fn record_refresh_outcome(mut db: sqlite.Db, account: str, state: RefreshState, now_ms: u64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    match state {
+        .Revoked => post.sign_in_refused(mut db, account, now_ms)?
+        .Expired => post.record_sync_outcome(mut db, account, .Trouble { kind: .SignIn, reason: .SessionExpired }, now_ms)?
+        .Denied => post.record_sync_outcome(mut db, account, .Trouble { kind: .ServerRefusing, reason: .PermissionDenied }, now_ms)?
+        .Transient { kind, reason } => post.record_sync_outcome(mut db, account, .Trouble { kind, reason }, now_ms)?
+        .Ready | .Locked => ()
+    }
+}
+
+fn refresh_backoff_ms(mut db: sqlite.Db, account: str, state: RefreshState) -> u64
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if state is .Locked { return 30_000 }
+    let tries: u32 = match post.account_trouble(mut db, account)? {
+        .Some(t) => if t.attempts == 0 { 1u32 } else if t.attempts > 5 { 5u32 } else { t.attempts.to_u32() }
+        .None => 1u32
+    }
+    autosync_backoff_ms(tries)
 }
 
 priv fn autosync_refresh(mut db: sqlite.Db, mut login: SignIn, profile_dir: str, now_ms: u64) -> RefreshState
     needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError } {
     let state = kc_refresh_if_needed(mut db, mut login, profile_dir, now_ms)
-    if state == RefreshState.Revoked { post.sign_in_refused(mut db, login.account, now_ms)? }
+    record_refresh_outcome(mut db, login.account, state, std.num.max<u64>(now_ms, wall_ms()))?
     state
+}
+
+/// Clear an active `ServerRefusing/authRefused` streak after the provider accepted credentials,
+/// leaving any unrelated trouble or blocking hold untouched.
+priv fn clear_auth_refusal_streak(mut db: sqlite.Db, account: str, now_ms: u64) -> bool
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if post.account_trouble(mut db, account)? is .Some(t) &&
+        t.kind == .ServerRefusing && t.reason == .AuthRefused {
+        post.record_sync_outcome(mut db, account, .Ok, now_ms)?
+        return true
+    }
+    false
+}
+
+/// Record a provider error from send/flush: auth refusals count toward `SIGN_IN_TRIES`, while
+/// intervening non-auth provider failures classify and break an active `authRefused` streak
+/// without clearing or overwriting unrelated holds.
+priv fn record_outbound_provider_error(mut db: sqlite.Db, account: str, err: provider.ProviderError, now_ms: u64) -> bool
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let (kind, reason) = classify_pull_error(err)
+    if kind == .SignIn && reason == .AuthRefused {
+        post.sign_in_refused(mut db, account, now_ms)?
+        return true
+    }
+    if post.account_trouble(mut db, account)? is .Some(t) &&
+        t.kind == .ServerRefusing && t.reason == .AuthRefused {
+        post.record_sync_outcome(mut db, account, .Trouble { kind, reason }, now_ms)?
+        return true
+    }
+    false
+}
+
+priv fn hold_retry_allowed(t: post.AccountTrouble) -> bool {
+    t.kind == .Storage || t.kind == .Certificate || (t.kind == .SignIn && t.reason == .None)
 }
 
 pub fn account_blocked_trouble(mut db: sqlite.Db, account: str) -> bool
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    post.has_row(mut db, "SELECT 1 FROM inbox_trouble WHERE account=?1 AND kind IN ('SignIn','Certificate','Storage','Keychain')",
-        [.Text(account.clone())])?
+    match post.account_trouble(mut db, account)? {
+        .Some(t) => t.kind.blocks_sync()
+        .None => false
+    }
+}
+
+priv fn account_pull_blocked(mut db: sqlite.Db, sched: AutoSync, account: str) -> bool
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    match post.account_trouble(mut db, account)? {
+        .Some(t) => {
+            if !t.kind.blocks_sync() { return false }
+            if hold_retry_allowed(t) && pace_find(sched, account) is .Some(p) && p.retry_hold {
+                return false
+            }
+            true
+        }
+        .None => false
+    }
 }
 
 priv fn has_due_outbox(mut db: sqlite.Db, account: str, now_ms: u64) -> bool
@@ -536,14 +956,16 @@ priv fn autosync_send_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
         if !logins[i].send { continue }
         let account = logins[i].account.clone()
         if account_blocked_trouble(mut db, account)? { continue }
+        if logins[i].oauth && logins[i].secret == "" && logins[i].next_refresh_ms > now_ms { continue }
         if pace_find(sched, account) is .Some(p) && p.next_send_ms > now_ms { continue }
         if !post.transfer_rights(mut db, account)?.queue { continue }
         if !has_due_outbox(mut db, account, now_ms)? { continue }
         let refresh = autosync_refresh(mut db, mut logins[i], profile_dir, now_ms)?
-        if refresh != RefreshState.Ready { record_send_failure(mut sched, account, now_ms); return (true, refresh == RefreshState.Revoked) }
+        if refresh != RefreshState.Ready { record_send_failure(mut sched, account, now_ms); return (true, refresh_recorded_trouble(refresh)) }
         let login = logins[i].clone()
         let rev = post.revision(mut db)?
         let res = Transfer {}
+        let trouble_changed = false
         let ok = try {
             register_login(mut db, login, false)?
             if login.kind == "gmail" {
@@ -551,23 +973,26 @@ priv fn autosync_send_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
                 defer provider.GmailLink.close(move link)
                 let profile = link.profile(login.secret)?
                 if !profile.address.eq_ignore_ascii_case(login.address) { fail provider.ProviderError.Authorization }
+                if clear_auth_refusal_streak(mut db, account, now_ms)? { trouble_changed = true }
                 deliver_google(mut db, mut link, login, mut res)?
             } else {
                 deliver_smtp(mut db, login, mut res)?
+                if res.delivered > 0 && clear_auth_refusal_streak(mut db, account, now_ms)? { trouble_changed = true }
+                if res.send_error is .Some(err) && record_outbound_provider_error(mut db, account, err, now_ms)? { trouble_changed = true }
             }
             true
         } catch {
             sqlite.SqliteError { kind, extended, offset, message } =>
                 fail sqlite.SqliteError { kind, extended, offset, message: message.clone() }
-            provider.ProviderError.Authorization => {
-                post.sign_in_refused(mut db, account, now_ms)?
+            post.Fault { .. } => false
+            err => {
+                if record_outbound_provider_error(mut db, account, err, now_ms)? { trouble_changed = true }
                 false
             }
-            _ => false
         }
         if ok && res.unresolved == 0 { record_send_ok(mut sched, account) }
         else { record_send_failure(mut sched, account, now_ms) }
-        let changed = res.delivered > 0 || res.unresolved > 0 || post.revision(mut db)? != rev
+        let changed = trouble_changed || res.delivered > 0 || res.unresolved > 0 || post.revision(mut db)? != rev
         return (true, changed)
     }
     (false, false)
@@ -583,6 +1008,7 @@ priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
         if !logins[i].write { continue }
         let account = logins[i].account.clone()
         if account_blocked_trouble(mut db, account)? { continue }
+        if logins[i].oauth && logins[i].secret == "" && logins[i].next_refresh_ms > now_ms { continue }
         if pace_find(sched, account) is .Some(p) && p.next_flush_ms > now_ms { continue }
         if !post.transfer_rights(mut db, account)?.write { continue }
         let ripe = ripe_intent_count(mut db, account, now_ms)?
@@ -591,12 +1017,13 @@ priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
         if ripe == 0 && !drafts_due && !sent_due { continue }
         sched.flush_cursor = (i + 1) % logins.len()
         let refresh = autosync_refresh(mut db, mut logins[i], profile_dir, now_ms)?
-        if refresh != RefreshState.Ready { record_flush_failure(mut sched, account, now_ms); return (true, refresh == RefreshState.Revoked) }
+        if refresh != RefreshState.Ready { record_flush_failure(mut sched, account, now_ms); return (true, refresh_recorded_trouble(refresh)) }
         let login = logins[i].clone()
         let rev = post.revision(mut db)?
         let cutoff = if now_ms > AUTOSYNC_UNDO_GRACE_MS { now_ms - AUTOSYNC_UNDO_GRACE_MS } else { 1u64 }
         let res = Transfer { change_limit: ripe, intent_cutoff_ms: cutoff }
         let sent_res = SentFilingResult {}
+        let trouble_changed = false
         let ok = try {
             register_login(mut db, login, false)?
             if login.kind == "gmail" {
@@ -604,6 +1031,7 @@ priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
                 defer provider.GmailLink.close(move link)
                 let profile = link.profile(login.secret)?
                 if !profile.address.eq_ignore_ascii_case(login.address) { fail provider.ProviderError.Authorization }
+                if clear_auth_refusal_streak(mut db, account, now_ms)? { trouble_changed = true }
                 if ripe > 0 { apply_google(mut db, mut link, login, mut res)? }
                 if drafts_due && res.unresolved == 0 { flush_google_drafts(mut db, mut link, login, mut res, .All)? }
             } else {
@@ -611,6 +1039,7 @@ priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
                 let auth = login_auth(login.username, login.secret, login.oauth)
                 let link = provider.imap_open(server, auth, autosync_wire_limits(), provider.ImapLimits {})?
                 defer provider.ImapLink.close(move link)
+                if clear_auth_refusal_streak(mut db, account, now_ms)? { trouble_changed = true }
                 if ripe > 0 { apply_imap(mut db, mut link, login, mut res)? }
                 if drafts_due && res.unresolved == 0 { flush_imap_drafts(mut db, mut link, login, mut res, .All)? }
                 if sent_due { sent_res = file_sent_imap(mut db, mut link, login)? }
@@ -619,11 +1048,11 @@ priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
         } catch {
             sqlite.SqliteError { kind, extended, offset, message } =>
                 fail sqlite.SqliteError { kind, extended, offset, message: message.clone() }
-            provider.ProviderError.Authorization => {
-                post.sign_in_refused(mut db, account, now_ms)?
+            post.Fault { .. } => false
+            err => {
+                if record_outbound_provider_error(mut db, account, err, now_ms)? { trouble_changed = true }
                 false
             }
-            _ => false
         }
         if ok && res.unresolved == 0 {
             if sent_res.throttle_ms == 0 { record_flush_ok(mut sched, account) }
@@ -634,7 +1063,7 @@ priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
             let base = std.num.max<u64>(now_ms, wall_ms())
             record_flush_throttle(mut sched, account, base + sent_res.throttle_ms)
         }
-        let changed = res.applied > 0 || res.drafts > 0 || sent_res.confirmed || res.unresolved > 0 || post.revision(mut db)? != rev
+        let changed = trouble_changed || res.applied > 0 || res.drafts > 0 || sent_res.confirmed || res.unresolved > 0 || post.revision(mut db)? != rev
         return (true, changed)
     }
     (false, false)
@@ -662,7 +1091,8 @@ pub fn autosync_pick_pull(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
             let is_nudged = if prior is .Some(p) { p.nudged } else { false }
             if want_nudge && !is_nudged { continue }
             if !want_nudge && sync_due_at(sched, account) > now_ms { continue }
-            if account_blocked_trouble(mut db, account)? { continue }
+            if logins[i].oauth && logins[i].secret == "" && logins[i].next_refresh_ms > now_ms { continue }
+            if account_pull_blocked(mut db, sched, account)? { continue }
             let enabled = post.has_row(mut db, "SELECT 1 FROM remotes WHERE account=?1 AND enabled=1",
                 [.Text(account.clone())])?
             if !enabled {
@@ -672,9 +1102,10 @@ pub fn autosync_pick_pull(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched:
             sched.cursor = (i + 1) % logins.len()
             let pre_idx = pace_index(mut sched, account)
             sched.paces[pre_idx].nudged = false
+            sched.paces[pre_idx].retry_hold = false
             let rstate = autosync_refresh(mut db, mut logins[i], profile_dir, now_ms)?
             if rstate != RefreshState.Ready {
-                if rstate == RefreshState.Revoked { revoked = true }
+                if refresh_recorded_trouble(rstate) { revoked = true }
                 sched.paces[pre_idx].failures += 1
                 sched.paces[pre_idx].next_sync_ms = now_ms + autosync_backoff_ms(sched.paces[pre_idx].failures)
                 return .None
@@ -746,40 +1177,44 @@ pub fn autosync_next_wake(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSyn
     let limited = path.limited()
     for login in logins {
         let account = login.account.clone()
-        if account_blocked_trouble(mut db, account)? { continue }
-        let send_wait = if pace_find(sched, account) is .Some(p) { p.next_send_ms } else { 0u64 }
-        let flush_wait = if pace_find(sched, account) is .Some(p) { p.next_flush_ms } else { 0u64 }
-        let rights = post.transfer_rights(mut db, account)?
-        if login.send && rights.queue {
-            let out_due = post.find_int(mut db, "SELECT min(CASE WHEN state='held' AND waiting='' AND due_ms>?2+10000 THEN ?2 ELSE due_ms END)
-                FROM outbox WHERE account=?1 AND state IN ('held','scheduled')
-                AND NOT EXISTS (SELECT 1 FROM send_checks WHERE op=outbox.id)",
-                [.Text(account.clone()), .UInt(now)])?
-            if out_due is .Some(ms) {
-                let due_u = if ms < 0 { 0u64 } else { ms.to_u64() }
-                let target = if send_wait > due_u { send_wait } else { due_u }
-                at = min_nonzero(at, target)
-            }
-        }
-        if login.write && rights.write {
-            let (_, oldest) = post.intents_ripe_summary(mut db, account, 0, 1)?
-            if oldest is .Some(ms) && ms > 0 {
-                let ripe_at = ms + AUTOSYNC_UNDO_GRACE_MS
-                let target = if flush_wait > ripe_at { flush_wait } else { ripe_at }
-                at = min_nonzero(at, target)
-            }
-            if !limited && sent_filing_eligible(mut db, login)? {
-                if post.sent_filing_wake(mut db, account, now)? is .Some(due_u) {
-                    let target = if flush_wait > due_u { flush_wait } else { due_u }
+        let blocked = account_blocked_trouble(mut db, account)?
+        let pull_blocked = if blocked { account_pull_blocked(mut db, sched, account)? } else { false }
+        if blocked && pull_blocked { continue }
+        let refresh_wait = if login.oauth && login.secret == "" && login.next_refresh_ms > now { login.next_refresh_ms } else { 0u64 }
+        if !blocked {
+            let send_wait = std.num.max<u64>(refresh_wait, if pace_find(sched, account) is .Some(p) { p.next_send_ms } else { 0u64 })
+            let flush_wait = std.num.max<u64>(refresh_wait, if pace_find(sched, account) is .Some(p) { p.next_flush_ms } else { 0u64 })
+            let rights = post.transfer_rights(mut db, account)?
+            if login.send && rights.queue {
+                let out_due = post.find_int(mut db, "SELECT min(CASE WHEN state='held' AND waiting='' AND due_ms>?2+10000 THEN ?2 ELSE due_ms END)
+                    FROM outbox WHERE account=?1 AND state IN ('held','scheduled')
+                    AND NOT EXISTS (SELECT 1 FROM send_checks WHERE op=outbox.id)",
+                    [.Text(account.clone()), .UInt(now)])?
+                if out_due is .Some(ms) {
+                    let due_u = if ms < 0 { 0u64 } else { ms.to_u64() }
+                    let target = if send_wait > due_u { send_wait } else { due_u }
                     at = min_nonzero(at, target)
+                }
+            }
+            if login.write && rights.write {
+                let (_, oldest) = post.intents_ripe_summary(mut db, account, 0, 1)?
+                if oldest is .Some(ms) && ms > 0 {
+                    let ripe_at = ms + AUTOSYNC_UNDO_GRACE_MS
+                    let target = if flush_wait > ripe_at { flush_wait } else { ripe_at }
+                    at = min_nonzero(at, target)
+                }
+                if !limited && sent_filing_eligible(mut db, login)? {
+                    if post.sent_filing_wake(mut db, account, now)? is .Some(due_u) {
+                        let target = if flush_wait > due_u { flush_wait } else { due_u }
+                        at = min_nonzero(at, target)
+                    }
                 }
             }
         }
         if !limited {
-            let disabled = post.account_exists(mut db, account)? &&
-                !post.has_row(mut db, "SELECT 1 FROM remotes WHERE account=?1 AND enabled=1", [.Text(account.clone())])?
+            let disabled = account_remote_disabled(mut db, account)?
             if !disabled {
-                let s_due = sync_due_at(sched, account)
+                let s_due = std.num.max<u64>(refresh_wait, sync_due_at(sched, account))
                 at = min_nonzero(at, s_due)
             }
         }

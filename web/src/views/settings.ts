@@ -3,7 +3,7 @@ import { el, keycaps } from "../dom"
 import { isAccountGoogle } from "../format"
 import { icon } from "../icons"
 import { UI_SKINS } from "../skins"
-import { troubleLabel } from "../skins/shared"
+import { troubleCanRetry, troubleDetail, troubleLabel, troubleMeta } from "../skins/shared"
 import {
   ACCENTS,
   DENSITIES,
@@ -94,10 +94,31 @@ export function renderSettings(state: AppState, actions: Actions): HTMLElement {
               { class: "account-addr" },
               (acct.info.address || "") + (acct.trouble ? ` · ${troubleLabel(acct.trouble)}` : ""),
             ),
+            acct.trouble
+              ? el(
+                  "div",
+                  { class: "account-addr", style: "white-space: normal; margin-top: 2px;" },
+                  [troubleDetail(acct.trouble), troubleMeta(acct.trouble, state.view?.clock ?? null)]
+                    .filter(Boolean)
+                    .join(" "),
+                )
+              : null,
           ),
           el(
             "div",
             { class: "account-actions" },
+            acct.trouble && troubleCanRetry(acct.trouble)
+              ? el(
+                  "button",
+                  {
+                    class: "key-btn is-sm",
+                    type: "button",
+                    disabled: state.checking,
+                    onClick: () => actions.checkNow(acct.info.id),
+                  },
+                  state.checking ? "Checking…" : "Retry",
+                )
+              : null,
             canChooseDefault
               ? el(
                   "button",

@@ -1,0 +1,200 @@
+namespace post
+
+const TROUBLE_TEST_NOW: u64 = 1_800_000_000_000
+
+priv fn trouble_test_db() -> sqlite.Db needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let db = sqlite.Db.open_memory()?
+    errdefer { sqlite.Db.close(move db) ?? () }
+    init(mut db)?
+    db
+}
+
+test "TroubleKind and TroubleReason parse/word round-trip and classify sync behavior (#164)" {
+    let kinds: [TroubleKind; 8] = [
+        .SignIn, .Certificate, .ServerRefusing, .RateLimited,
+        .Storage, .Offline, .Keychain, .Other,
+    ]
+    for k in kinds {
+        assert TroubleKind.parse(k.word()) == .Some(k)
+    }
+    assert TroubleKind.parse("") is .None
+    assert TroubleKind.parse("UnknownKind") is .None
+
+    assert TroubleKind.SignIn.blocks_sync()
+    assert TroubleKind.Certificate.blocks_sync()
+    assert TroubleKind.Storage.blocks_sync()
+    assert TroubleKind.Keychain.blocks_sync()
+    assert !TroubleKind.ServerRefusing.blocks_sync()
+    assert !TroubleKind.RateLimited.blocks_sync()
+    assert !TroubleKind.Offline.blocks_sync()
+    assert !TroubleKind.Other.blocks_sync()
+
+    assert TroubleKind.ServerRefusing.is_transient()
+    assert TroubleKind.RateLimited.is_transient()
+    assert TroubleKind.Offline.is_transient()
+    assert !TroubleKind.SignIn.is_transient()
+    assert !TroubleKind.Certificate.is_transient()
+    assert !TroubleKind.Storage.is_transient()
+    assert !TroubleKind.Keychain.is_transient()
+    assert !TroubleKind.Other.is_transient()
+
+    let reasons: [TroubleReason; 18] = [
+        .AuthRefused, .SessionExpired, .PermissionDenied, .ApiNotEnabled,
+        .KeychainWouldAsk, .CertificateUntrusted, .Timeout, .TransportFailed,
+        .ServerUnavailable, .ServerRefused, .RateLimited, .InvalidResponse,
+        .InvalidEndpoint, .MailboxMissing, .CheckpointExpired, .LimitExceeded,
+        .Unsupported, .StorageFailed,
+    ]
+    for r in reasons {
+        assert TroubleReason.parse(r.word()) == .Some(r)
+    }
+    assert TroubleReason.None.word() == ""
+    assert TroubleReason.parse("") is .None
+    assert TroubleReason.parse("raw server banner secret") is .None
+}
+
+test "non-auth ServerRefusing attempts do not escalate sign_in_refused to SignIn (#164)" {
+    provide { sqlite.SqliteSys } {
+        let db = trouble_test_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let _ = ensure_account(mut db, "a", "Work", "local", "", "a@example.invalid", TROUBLE_TEST_NOW)?
+        for i in 0..(SIGN_IN_TRIES - 1) {
+            record_sync_outcome(mut db, "a", .Trouble { kind: .ServerRefusing, reason: .ServerRefused }, TROUBLE_TEST_NOW + i)?
+        }
+        sign_in_refused(mut db, "a", TROUBLE_TEST_NOW + 100)?
+        let .Some(t) = account_trouble(mut db, "a")? else { assert false; return }
+        assert t.kind == .ServerRefusing
+        assert t.reason == .AuthRefused
+        assert t.attempts == 1
+        assert t.since_ms == TROUBLE_TEST_NOW + 100
+
+        // Consecutive auth refusals escalate to SignIn while preserving since_ms and incrementing attempts.
+        for i in 1..SIGN_IN_TRIES {
+            sign_in_refused(mut db, "a", TROUBLE_TEST_NOW + 100 + i)?
+        }
+        let .Some(esc) = account_trouble(mut db, "a")? else { assert false; return }
+        assert esc.kind == .SignIn
+        assert esc.reason == .AuthRefused
+        assert esc.attempts == SIGN_IN_TRIES
+        assert esc.since_ms == TROUBLE_TEST_NOW + 100
+
+        // sign_in_again steps back so one further auth refusal immediately re-escalates.
+        sign_in_again(mut db, "a")?
+        let .Some(stepped) = account_trouble(mut db, "a")? else { assert false; return }
+        assert stepped.kind == .ServerRefusing
+        assert stepped.reason == .AuthRefused
+        assert stepped.attempts == SIGN_IN_TRIES - 1
+        sign_in_refused(mut db, "a", TROUBLE_TEST_NOW + 200)?
+        let .Some(again) = account_trouble(mut db, "a")? else { assert false; return }
+        assert again.kind == .SignIn
+
+        // Success clears trouble cleanly.
+        record_sync_outcome(mut db, "a", .Ok, TROUBLE_TEST_NOW + 300)?
+        assert account_trouble(mut db, "a")? is .None
+    }
+}
+
+test "switching trouble kind or reason resets since_ms and attempts (#164)" {
+    provide { sqlite.SqliteSys } {
+        let db = trouble_test_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let _ = ensure_account(mut db, "a", "Work", "local", "", "a@example.invalid", TROUBLE_TEST_NOW)?
+        record_sync_outcome(mut db, "a", .Trouble { kind: .Other, reason: .Timeout }, TROUBLE_TEST_NOW)?
+        record_sync_outcome(mut db, "a", .Trouble { kind: .Other, reason: .Timeout }, TROUBLE_TEST_NOW + 1000)?
+        let .Some(same) = account_trouble(mut db, "a")? else { assert false; return }
+        assert same.attempts == 2
+        assert same.since_ms == TROUBLE_TEST_NOW
+
+        // Same kind, different reason resets the incident.
+        record_sync_outcome(mut db, "a", .Trouble { kind: .Other, reason: .InvalidResponse }, TROUBLE_TEST_NOW + 3000)?
+        let .Some(diff_reason) = account_trouble(mut db, "a")? else { assert false; return }
+        assert diff_reason.attempts == 1
+        assert diff_reason.since_ms == TROUBLE_TEST_NOW + 3000
+
+        // Different kind resets the incident.
+        record_sync_outcome(mut db, "a", .Trouble { kind: .Offline, reason: .None }, TROUBLE_TEST_NOW + 5000)?
+        let .Some(diff_kind) = account_trouble(mut db, "a")? else { assert false; return }
+        assert diff_kind.attempts == 1
+        assert diff_kind.since_ms == TROUBLE_TEST_NOW + 5000
+    }
+}
+
+test "directory_trouble emits allowlisted reason, keeps Keychain wire compat, and reads legacy tables (#164)" {
+    provide { sqlite.SqliteSys } {
+        let db = trouble_test_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        assert SCHEMA_VERSION == 2
+        let _ = ensure_account(mut db, "a", "Work", "local", "", "a@example.invalid", TROUBLE_TEST_NOW)?
+        sign_in_refused(mut db, "a", TROUBLE_TEST_NOW)?
+        let out = Out.new()
+        out.obj()
+        directory_trouble(mut db, "a", mut out)?
+        out.end_obj()
+        let json = out.finish()
+        assert json.contains("\"kind\":\"ServerRefusing\"")
+        assert json.contains("\"reason\":\"authRefused\"")
+
+        // Keychain stays encoded as kind "Other" + reason "keychainWouldAsk" on the wire.
+        record_sync_outcome(mut db, "a", .Trouble { kind: .Keychain, reason: .KeychainWouldAsk }, TROUBLE_TEST_NOW + 10)?
+        let kc_out = Out.new()
+        kc_out.obj()
+        directory_trouble(mut db, "a", mut kc_out)?
+        kc_out.end_obj()
+        let kc_json = kc_out.finish()
+        assert kc_json.contains("\"kind\":\"Other\"")
+        assert kc_json.contains("\"reason\":\"keychainWouldAsk\"")
+
+        // Unknown raw reason stored directly in SQLite is dropped, never emitted.
+        exec(mut db, "UPDATE inbox_trouble SET kind='Other', reason='raw-secret-banner' WHERE account='a'", [])?
+        let raw_out = Out.new()
+        raw_out.obj()
+        directory_trouble(mut db, "a", mut raw_out)?
+        raw_out.end_obj()
+        let raw_json = raw_out.finish()
+        assert !raw_json.contains("raw-secret-banner")
+        assert raw_json.contains("\"reason\":null")
+
+        // Older schema-2 table without `reason` column remains readable and upgrades cleanly via init_activity.
+        db.exec("DROP TABLE inbox_trouble;
+            CREATE TABLE inbox_trouble (
+                account TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL, since_ms INTEGER NOT NULL, attempts INTEGER NOT NULL
+            ) WITHOUT ROWID;
+            INSERT INTO inbox_trouble(account, kind, since_ms, attempts) VALUES ('a', 'Offline', 1234, 2);")?
+        let .Some(legacy) = account_trouble(mut db, "a")? else { assert false; return }
+        assert legacy.kind == .Offline && legacy.reason == .None && legacy.since_ms == 1234 && legacy.attempts == 2
+        init_activity(mut db)?
+        assert has_row(mut db, "SELECT 1 FROM pragma_table_info('inbox_trouble') WHERE name = 'reason'", [])?
+    }
+}
+
+test "SignIn/sessionExpired does not inherit an authRefused streak (#164)" {
+    provide { sqlite.SqliteSys } {
+        let db = trouble_test_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let _ = ensure_account(mut db, "a", "Work", "local", "", "a@example.invalid", TROUBLE_TEST_NOW)?
+        record_sync_outcome(mut db, "a", .Trouble { kind: .SignIn, reason: .SessionExpired }, TROUBLE_TEST_NOW)?
+
+        // sign_in_again must not rewrite sessionExpired into authRefused with SIGN_IN_TRIES - 1 attempts.
+        sign_in_again(mut db, "a")?
+        let .Some(kept) = account_trouble(mut db, "a")? else { assert false; return }
+        assert kept.kind == .SignIn && kept.reason == .SessionExpired && kept.attempts == 1
+
+        // A subsequent auth refusal starts a fresh streak of 1 rather than escalating immediately.
+        sign_in_refused(mut db, "a", TROUBLE_TEST_NOW + 500)?
+        let .Some(fresh) = account_trouble(mut db, "a")? else { assert false; return }
+        assert fresh.kind == .ServerRefusing
+        assert fresh.reason == .AuthRefused
+        assert fresh.attempts == 1
+        assert fresh.since_ms == TROUBLE_TEST_NOW + 500
+
+        // Same for a SignIn row with no reason (e.g. legacy migrated row).
+        record_sync_outcome(mut db, "a", .Trouble { kind: .SignIn, reason: .None }, TROUBLE_TEST_NOW + 600)?
+        sign_in_again(mut db, "a")?
+        let .Some(legacy) = account_trouble(mut db, "a")? else { assert false; return }
+        assert legacy.kind == .SignIn && legacy.reason == .None && legacy.attempts == 1
+        sign_in_refused(mut db, "a", TROUBLE_TEST_NOW + 700)?
+        let .Some(fresh2) = account_trouble(mut db, "a")? else { assert false; return }
+        assert fresh2.kind == .ServerRefusing && fresh2.reason == .AuthRefused && fresh2.attempts == 1
+    }
+}

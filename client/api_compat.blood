@@ -43,18 +43,24 @@ priv fn apic_unlock(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoS
     let (state, built) = kc_unlock_account(mut db, profile_dir, account, remote)
     match state {
         .Ok { value: stored } => {
-            if built is .Some(login) {
-                let _ = autosync_upsert_login(mut logins, move login)
-            } else if autosync_sign_in_from_secret(stored, remote) is .Some(login) {
-                let _ = autosync_upsert_login(mut logins, move login)
-            } else if remote.kind is .Imap && provider.wire_loopback(remote.imap.host) is .Some(_) &&
-                      !provider.wire_pin_valid(stored.pin) {
-                post.sync_outcome(mut db, account, "Certificate", wall_ms())?
-                fail post.refusal("Unavailable", "secureConnectionFailed")
+            let candidate = match move built {
+                .Some(login) => Option<SignIn>.Some(move login)
+                .None => autosync_sign_in_from_secret(stored, remote)
+            }
+            let .Some(login) = move candidate else {
+                if remote.kind is .Imap && provider.wire_loopback(remote.imap.host) is .Some(_) &&
+                   !provider.wire_pin_valid(stored.pin) {
+                    post.record_sync_outcome(mut db, account, .Trouble { kind: .Certificate, reason: .CertificateUntrusted }, wall_ms())?
+                    fail post.refusal("Unavailable", "secureConnectionFailed")
+                }
+                fail post.refusal("Unavailable", "keychainError")
+            }
+            if !autosync_upsert_login(mut logins, move login) {
+                fail post.over_limit("sessionLimit")
             }
             if post.has_row(mut db, "SELECT 1 FROM inbox_trouble WHERE account=?1 AND kind='Keychain'",
                     [.Text(account.clone())])? {
-                post.sync_outcome(mut db, account, "", wall_ms())?
+                post.record_sync_outcome(mut db, account, .Ok, wall_ms())?
             }
             autosync_reset_backoff(mut sched, account)
             "{\"ok\":\"Configured\"}"

@@ -48,7 +48,7 @@ pub enum MailEvent {
     WakeAt { at: u64 }
     IdleNudge
     Ready
-    Sessions { online: bool, authorized: Vec<str>, incoming: Vec<str>, writable: Vec<str>, signed: Vec<str>, blocked: Vec<str> }
+    Sessions { online: bool, connected: Vec<str>, fixed: Vec<str>, authorized: Vec<str>, incoming: Vec<str>, writable: Vec<str>, signed: Vec<str>, blocked: Vec<str> }
     Answer { result: str }
     ReadAnswer { result: str }
     ReadUnavailable
@@ -306,40 +306,100 @@ fn next_mail(mut db: sqlite.Db, mut age: InboxAge) -> u64 needs { sqlite.SqliteS
 /// sleep and a clock change must not give a grant a second lifetime.
 fn expire_sign_ins(mut db: sqlite.Db, profile_dir: str, mut logins: Vec<SignIn>, tx: std.sync.Sink<MailEvent>, host: u64) -> bool
     needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock, MailWake } fails { sqlite.SqliteError } {
-    let now = wall_ms()
-    let ticks = std.sys.Clock.now()
+    let refreshed: Vec<TurnRefresh> = []
+    expire_sign_ins_turn(mut db, profile_dir, mut logins, tx, host, mut refreshed)?
+}
+
+fn expire_sign_ins_turn(mut db: sqlite.Db, profile_dir: str, mut logins: Vec<SignIn>, tx: std.sync.Sink<MailEvent>, host: u64,
+                        mut refreshed: Vec<TurnRefresh>) -> bool
+    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock, MailWake } fails { sqlite.SqliteError } {
     let offline = post.path_state(db).offline()
     let i: u64 = 0
     while i < logins.len() {
-        let transient_refresh = false
+        let now = wall_ms()
+        let ticks = std.sys.Clock.now()
+        let retain_refresh = false
+        let outcome_recorded = false
+        let force_drop = false
+        let mono_expired = logins[i].expires_ns != 0 && ticks >= logins[i].expires_ns
         if logins[i].window_ticket != 0 && logins[i].oauth && !offline && profile_dir != "" &&
-            (logins[i].secret == "" || (logins[i].expires_ms != 0 && logins[i].expires_ms <= now + KC_REFRESH_WINDOW_MS)) {
+            (logins[i].secret == "" || mono_expired || (logins[i].expires_ms != 0 && logins[i].expires_ms <= now + KC_REFRESH_WINDOW_MS)) {
             if logins[i].next_refresh_ms > now {
-                transient_refresh = true
+                retain_refresh = true
             } else {
-                match kc_refresh_state(mut db, profile_dir, mut logins[i], false) {
-                    .Ready => { logins[i].next_refresh_ms = 0 }
-                    .Transient => { logins[i].next_refresh_ms = now + 30_000; transient_refresh = true }
-                    .Revoked => { logins[i].next_refresh_ms = 0 }
+                let out = kc_refresh_outcome(mut db, profile_dir, mut logins[i], mono_expired)
+                let state = out.state
+                // Re-sample both clocks after the refresh call so an in-flight expiry is not missed.
+                now = wall_ms()
+                ticks = std.sys.Clock.now()
+                let expired_now = logins[i].secret == "" || login_bearer_expired(logins[i], now, ticks)
+                match state {
+                    .Ready => {
+                        logins[i].next_refresh_ms = 0
+                        if out.renewed && !expired_now {
+                            refreshed.push(TurnRefresh { account: logins[i].account.clone(), state, recorded: false })
+                        }
+                    }
+                    .Locked => {
+                        logins[i].next_refresh_ms = now + 30_000
+                        retain_refresh = true
+                        refreshed.push(TurnRefresh { account: logins[i].account.clone(), state, recorded: true })
+                    }
+                    .Expired => {
+                        refreshed.push(TurnRefresh { account: logins[i].account.clone(), state, recorded: false })
+                        if !expired_now {
+                            logins[i].next_refresh_ms = now + 30_000
+                            retain_refresh = true
+                        } else {
+                            logins[i].next_refresh_ms = 0
+                            force_drop = true
+                        }
+                    }
+                    .Transient { .. } | .Denied | .Revoked => {
+                        if !expired_now {
+                            logins[i].next_refresh_ms = now + 30_000
+                            retain_refresh = true
+                            refreshed.push(TurnRefresh { account: logins[i].account.clone(), state, recorded: false })
+                        } else {
+                            let acct = logins[i].account.clone()
+                            let (rec_busy, escalated, wait_ms) = try {
+                                record_refresh_outcome(mut db, acct, state, now)?
+                                let tr = post.account_trouble(mut db, acct)?
+                                let esc = state is .Revoked && tr is .Some(t) && t.kind == .SignIn
+                                let wait = if esc { 0u64 } else { refresh_backoff_ms(mut db, acct, state)? }
+                                (false, esc, wait)
+                            } catch {
+                                err => if bridge_is_busy(err.kind) { (true, false, BRIDGE_BUSY_BACKOFF_MS) } else { fail err }
+                            }
+                            refreshed.push(TurnRefresh { account: acct, state, recorded: !rec_busy })
+                            if rec_busy {
+                                logins[i].next_refresh_ms = now + wait_ms
+                                retain_refresh = true
+                            } else if escalated {
+                                logins[i].next_refresh_ms = 0
+                                outcome_recorded = true
+                                force_drop = true
+                            } else {
+                                logins[i].next_refresh_ms = now + wait_ms
+                                retain_refresh = true
+                            }
+                        }
+                    }
                 }
             }
         }
-        if transient_refresh {
-            let expired_now = (logins[i].expires_ms != 0 && now >= logins[i].expires_ms)
-                || (logins[i].expires_ns != 0 && ticks >= logins[i].expires_ns)
-            if expired_now {
-                logins[i].secret = ""
-                if logins[i].smtp_oauth { logins[i].smtp_secret = "" }
-            }
+        if retain_refresh {
+            retire_expired_bearer(mut logins[i], now, ticks)
             i += 1
             continue
         }
-        if logins[i].window_ticket == 0 || logins[i].expires_ms == 0 ||
-            (now < logins[i].expires_ms && (logins[i].expires_ns == 0 || ticks < logins[i].expires_ns)) ||
-            (offline && logins[i].oauth) {
+        if !force_drop && (logins[i].window_ticket == 0 || logins[i].expires_ms == 0 ||
+            !login_bearer_expired(logins[i], now, ticks) ||
+            (offline && logins[i].oauth)) {
             i += 1
             continue
         }
+        retire_expired_bearer(mut logins[i], now, ticks)
         let account = logins[i].account.clone()
         let busy = try {
             post.transfer_options(mut db, account, false, false)?
@@ -350,17 +410,100 @@ fn expire_sign_ins(mut db: sqlite.Db, profile_dir: str, mut logins: Vec<SignIn>,
             _ => ?
         }
         if busy { i += 1; continue }
-        let outcome_busy = try {
-            post.sync_outcome(mut db, account, "SignIn", now)?
-            false
-        } catch {
-            err => if bridge_is_busy(err.kind) { true } else { fail err }
+        if !outcome_recorded {
+            let outcome_busy = try {
+                record_refresh_outcome(mut db, account, .Expired, now)?
+                false
+            } catch {
+                err => if bridge_is_busy(err.kind) { true } else { fail err }
+            }
+            if outcome_busy { i += 1; continue }
         }
-        if outcome_busy { i += 1; continue }
         let _ = try logins.remove(i)
         if !emit_mail(tx, host, .Expired { account }) { return false }
     }
     true
+}
+
+/// Run one worker command, retrying a read once with an OAuth refresh scoped to the rejected
+/// account(s) only when a provider rejected the request after a pull (never after a failed
+/// pre-pull refresh, and never replaying a refresh failure already observed in this turn).
+fn bridge_run_command(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
+                      profile_dir: str, demo: bool, online_now: bool, json: str) -> str
+    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock, std.sys.Fs } fails { sqlite.SqliteError } {
+    bridge_run_command_turn(mut db, mut logins, mut sched, profile_dir, demo, online_now, json, [])?
+}
+
+priv fn is_retry_unreadable_all(command: str) -> bool {
+    let scan = std.json.Cursor.new(command)
+    let .Some(f) = (scan.next_field() ?? .None) else { return false }
+    if !f.key_eq("RetryUnreadable") { return false }
+    let v = post.as_variant(json_value(command)) catch { post.Fault { .. } => return false }
+    v.name == "RetryUnreadable" && v.value is .Null
+}
+
+fn bridge_run_command_turn(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
+                           profile_dir: str, demo: bool, online_now: bool, json: str,
+                           turn_refreshes: [TurnRefresh]) -> str
+    needs { NativeKeychain, provider.MailWire, sqlite.SqliteSys, std.sys.Clock, std.sys.Fs } fails { sqlite.SqliteError } {
+    let seen = turn_refreshes_copy(turn_refreshes)
+    let (first, auth_failed, other_failed, queued_any, completed_count): (str, Vec<AuthFailure>, bool, bool, u64) = try {
+        let rep = autosync_request_detail(mut db, mut logins, mut sched, profile_dir, json, mut seen)?
+        let AutoRequestReply { answer, auth_failed, other_failed, queued_any, completed_count } = move rep
+        match move answer {
+            .Some(ans) => (ans, auth_failed, other_failed, queued_any, completed_count)
+            .None => (local_request(mut db, json), Vec.new<AuthFailure>(), false, false, 0u64)
+        }
+    } catch {
+        err => if bridge_is_busy(err.kind) { ("{\"err\":\"Busy\"}", Vec.new<AuthFailure>(), false, false, 0u64) } else { fail err }
+    }
+    if !demo && online_now && profile_dir != "" && auth_failed.len() > 0 && kc_command_is_read(json) {
+        let rec = try {
+            kc_refresh_for_read(mut db, profile_dir, mut logins, auth_failed, mut seen)?
+        } catch {
+            err => if bridge_is_busy(err.kind) { return "{\"err\":\"Busy\"}" } else { fail err }
+        }
+        let check_all = match parse_check_now_command(json) {
+            .Valid { args } => args.account is .None
+            _ => false
+        }
+        let retry_unreadable_all = is_retry_unreadable_all(json)
+        if (check_all || retry_unreadable_all) && rec.refreshed.len() > 0 {
+            let retry_sessions: Vec<SignIn> = []
+            for login in logins {
+                if rec.refreshed.contains(login.account) { retry_sessions.push(login.clone()) }
+            }
+            let retry_ans = connected_request_detail(mut db, mut retry_sessions, json).answer ?? first.clone()
+            if retry_ans == "{\"err\":\"Storage\"}" { return retry_ans }
+            if other_failed || !rec.all_ok { return first }
+            if retry_unreadable_all {
+                let retry_count: Option<u64> = try {
+                    .Some(post.want_uint(field(json_value(retry_ans), "ok"), "Count")?)
+                } catch {
+                    post.Fault { .. } => .None
+                }
+                if retry_count is .Some(n) {
+                    return "{\"ok\":{\"Count\":${completed_count + n}}}"
+                }
+                return if retry_ans == "{\"err\":\"Storage\"}" || kc_is_auth_error(first) { retry_ans } else { first }
+            }
+            if retry_ans == "{\"ok\":\"Configured\"}" {
+                return if queued_any { "{\"ok\":\"Queued\"}" } else { retry_ans }
+            }
+            return if retry_ans == "{\"err\":\"Storage\"}" || kc_is_auth_error(first) { retry_ans } else { first }
+        }
+        if !other_failed && rec.all_ok && rec.refreshed.len() > 0 {
+            return try {
+                autosync_request_detail(mut db, mut logins, mut sched, profile_dir, json, mut seen)?.answer ?? first.clone()
+            } catch {
+                err => if bridge_is_busy(err.kind) { "{\"err\":\"Busy\"}" } else { fail err }
+            }
+        }
+        if rec.first_fail is .Some(state) && first.starts_with("{\"err\":") && kc_is_auth_error(first) {
+            return post.err_text(refresh_fault(state))
+        }
+    }
+    first
 }
 
 fn sign_in_wake(sessions: Vec<SignIn>, next: u64, offline: bool) -> u64 needs { std.sys.Clock } {
@@ -370,6 +513,9 @@ fn sign_in_wake(sessions: Vec<SignIn>, next: u64, offline: bool) -> u64 needs { 
         if login.oauth && offline { continue }
         if login.expires_ms != 0 && login.expires_ms > now && (at == 0 || login.expires_ms < at) {
             at = login.expires_ms
+        }
+        if login.next_refresh_ms != 0 && login.next_refresh_ms > now && (at == 0 || login.next_refresh_ms < at) {
+            at = login.next_refresh_ms
         }
     }
     at
@@ -566,7 +712,8 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
         let before_logins = logins.len()
         let before_live: u64 = 0
         for l in logins { if l.secret != "" { before_live += 1 } }
-        let keep_going = try { expire_sign_ins(mut db, profile_dir, mut logins, tx, host)? } catch {
+        let turn_refreshes: Vec<TurnRefresh> = []
+        let keep_going = try { expire_sign_ins_turn(mut db, profile_dir, mut logins, tx, host, mut turn_refreshes)? } catch {
             err => if bridge_is_busy(err.kind) { true } else { fail err }
         }
         if !keep_going { return }
@@ -676,15 +823,7 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                     else if prepared is .Some(v) { v.clone() }
                     else if compat is .Some(v) { v.clone() }
                     else {
-                        let first = try { autosync_request(mut db, mut logins, sched, json)? ?? local_request(mut db, json) } catch {
-                            err => if bridge_is_busy(err.kind) { "{\"err\":\"Busy\"}" } else { fail err }
-                        }
-                        if !demo && online_now && profile_dir != "" && kc_is_auth_error(first) &&
-                            kc_command_is_read(json) && kc_refresh_any_oauth(mut db, profile_dir, mut logins) {
-                            try { autosync_request(mut db, mut logins, sched, json)? ?? first.clone() } catch {
-                                err => if bridge_is_busy(err.kind) { "{\"err\":\"Busy\"}" } else { fail err }
-                            }
-                        } else { first }
+                        bridge_run_command_turn(mut db, mut logins, mut sched, profile_dir, demo, online_now, json, turn_refreshes)?
                     }
                 if answer == "{\"ok\":\"Configured\"}" {
                     match cmd_kind {
@@ -736,7 +875,7 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                     depot.Reply { http_status: 404, result: "{\"err\":\"NotFound\"}" }
                 } else {
                     try {
-                        service_result(mut db, mut logins, mut sched, mut compat_state, profile_dir, demo, mut svc_run, mut svc_probe, ask, mut replayed)?
+                        service_result(mut db, mut logins, mut sched, mut compat_state, profile_dir, demo, mut svc_run, mut svc_probe, ask, mut replayed, turn_refreshes)?
                     } catch {
                         err => if bridge_is_busy(err.kind) { depot.Reply { result: "{\"err\":\"Busy\"}" } } else { fail err }
                     }

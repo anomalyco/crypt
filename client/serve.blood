@@ -1,7 +1,8 @@
 namespace crypt
 
 priv fn service_command(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync, mut compat: ApiCompat,
-                        profile_dir: str, demo: bool, mut run: ServiceCheck, ask: depot.Ask, intent: str) -> depot.Reply
+                        profile_dir: str, demo: bool, mut run: ServiceCheck, ask: depot.Ask, intent: str,
+                        turn_refreshes: [TurnRefresh]) -> depot.Reply
     needs { NativeKeychain, provider.MailWire, std.sys.Clock, sqlite.SqliteSys } fails { sqlite.SqliteError } {
     // A repeated cancellation may replay its receipt, but cannot stop a
     // newer read which happens to have the same socket-local request id.
@@ -33,7 +34,8 @@ priv fn service_command(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: A
     }
     let compat_reply = api_compat_command(mut db, mut logins, mut sched, mut compat, profile_dir, demo, command)
     if compat_reply is .None { autosync_note_command(mut sched, command) }
-    let result = compat_reply ?? autosync_request(mut db, mut logins, sched, command)? ?? local_command(mut db, command)
+    let seen = turn_refreshes_copy(turn_refreshes)
+    let result = compat_reply ?? autosync_request_detail(mut db, mut logins, mut sched, profile_dir, command, mut seen)?.answer ?? local_command(mut db, command)
     let changed = draft_change(command, result)
     depot.Reply { result: move result, changed }
 }
@@ -43,12 +45,13 @@ priv fn service_command(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: A
 /// Recording the intent first matters: a crash after committing the command
 /// but before recording its reply must return Stale rather than run it again.
 fn service_result(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync, mut compat: ApiCompat,
-                       profile_dir: str, demo: bool, mut run: ServiceCheck, mut probe: provider.GmailLink, ask: depot.Ask, mut replayed: bool) -> depot.Reply
+                       profile_dir: str, demo: bool, mut run: ServiceCheck, mut probe: provider.GmailLink, ask: depot.Ask,
+                       mut replayed: bool, turn_refreshes: [TurnRefresh]) -> depot.Reply
     needs { NativeKeychain, provider.MailWire, std.sys.Clock, sqlite.SqliteSys } fails { sqlite.SqliteError } {
     replayed = false
     if ask.resume != 0 { return check_resume(mut db, logins, mut run, mut probe, ask)? }
     if ask.command == "" { return depot.Reply { result: "" } }
-    if ask.key == "" { return service_command(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, ask, "")? }
+    if ask.key == "" { return service_command(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, ask, "", turn_refreshes)? }
     let now = wall_ms()
     let key = post.sha256_hex(ask.key)
     if now >= 86_400_000 {
@@ -62,7 +65,7 @@ fn service_result(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSyn
         return depot.Reply { result: prior ?? "{\"err\":\"Stale\"}" }
     }
     let reply = try {
-        service_command(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, ask, key.clone())?
+        service_command(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, ask, key.clone(), turn_refreshes)?
     } catch {
         err => {
             if bridge_is_busy(err.kind) {
@@ -160,7 +163,7 @@ priv fn server_owner(path: str, demo: bool, auto_online: bool, offline: bool, in
             tick_changed = turn.changed
         }
         let replayed = false
-        let reply = service_result(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, mut probe, command, mut replayed)?
+        let reply = service_result(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, mut probe, command, mut replayed, [])?
         if !demo && !replayed { kc_on_command_done(mut db, profile_dir, command.command, reply.result) }
         let _ = idle_drain(idle_ev, mut sched, wall_ms())
         let end_path = post.path_state(db)

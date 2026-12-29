@@ -62,8 +62,12 @@ pub fn init_activity(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlit
     db.exec(DDL_ACTIVITY)?
     db.exec("CREATE TABLE IF NOT EXISTS inbox_trouble (
         account TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
-        kind TEXT NOT NULL, since_ms INTEGER NOT NULL, attempts INTEGER NOT NULL
+        kind TEXT NOT NULL, since_ms INTEGER NOT NULL, attempts INTEGER NOT NULL,
+        reason TEXT NOT NULL DEFAULT ''
     ) WITHOUT ROWID")?
+    if !has_row(mut db, "SELECT 1 FROM pragma_table_info('inbox_trouble') WHERE name = 'reason'", [])? {
+        db.exec("ALTER TABLE inbox_trouble ADD COLUMN reason TEXT NOT NULL DEFAULT ''")?
+    }
     if !existing {
         db.exec("INSERT OR IGNORE INTO watch_events(account,kind,at_ms,message,thread)
             SELECT m.account,'message.new',a.arrived_ms,m.id,m.thread

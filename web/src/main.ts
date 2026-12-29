@@ -287,11 +287,19 @@ function updateTitle(): void {
 }
 
 function renderOverlay(): void {
+  const prevSettingsScroll =
+    state.palette.kind === "closed" && state.settingsOpen
+      ? (overlaySlot.querySelector<HTMLElement>(".settings-body")?.scrollTop ?? 0)
+      : 0
   clear(overlaySlot)
   if (state.palette.kind !== "closed") {
     overlaySlot.appendChild(renderPalette(state, actions))
   } else if (state.settingsOpen) {
     overlaySlot.appendChild(renderSettings(state, actions))
+    if (prevSettingsScroll > 0) {
+      const body = overlaySlot.querySelector<HTMLElement>(".settings-body")
+      if (body) body.scrollTop = prevSettingsScroll
+    }
   } else if (state.foldersOpen) {
     overlaySlot.appendChild(renderFolders(state, actions))
   }
@@ -1244,20 +1252,23 @@ const actions: Actions = {
     render()
   },
 
-  async checkNow() {
+  async checkNow(account?: string) {
     if (state.checking) return
     state.checking = true
     updateBandOnly()
+    if (state.settingsOpen) renderOverlay()
     try {
-      await cmd({ CheckNow: null })
+      const res = await cmd<unknown>({ CheckNow: { account: account ?? null, report_queued: true } })
       await loadDirectory()
       await loadView({ quiet: true, preserveScroll: true })
-      showToast("Mail checked")
+      showToast(res === "Queued" ? "Check queued" : "Mail checked")
     } catch (err) {
+      await loadDirectory().catch(() => {})
       handleError(err, "Couldn't check mail.")
     } finally {
       state.checking = false
       updateBandOnly()
+      if (state.settingsOpen) renderOverlay()
     }
   },
 
