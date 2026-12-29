@@ -419,7 +419,8 @@ priv layer BatchImapWire: provider.MailWire needs { BatchImapScript } {
     }
     fn open_smtp_starttls(host: str, port: u16, timeout_ms: u64) -> u64 fails { provider.WireFault } { fail .Invalid }
     fn open_loopback(server: provider.MailServer, start: provider.WireStart, timeout_ms: u64) -> u64 fails { provider.WireFault } { fail .Invalid }
-    fn loopback_pin(server: provider.MailServer, start: provider.WireStart, timeout_ms: u64) -> str fails { provider.WireFault } { fail .Invalid }
+    fn loopback_pin(server: provider.MailServer, start: provider.WireStart, timeout_ms: u64, cancel_gen: u64) -> str fails { provider.WireFault } { fail .Invalid }
+    fn cancel_gen() -> u64 { 0 }
     fn write(conn: u64, bytes: [u8], timeout_ms: u64) fails { provider.WireFault } {
         let text = std.text.from_utf8_slice(bytes) ?? ""
         let from: u64 = 0
