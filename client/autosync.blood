@@ -521,6 +521,13 @@ priv fn record_flush_ok(mut sched: AutoSync, account: str) {
     sched.paces[idx].next_flush_ms = 0
 }
 
+priv fn record_flush_throttle(mut sched: AutoSync, account: str, until_ms: u64) {
+    let idx = pace_index(mut sched, account)
+    if until_ms > sched.paces[idx].next_flush_ms {
+        sched.paces[idx].next_flush_ms = until_ms
+    }
+}
+
 priv fn autosync_send_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
                           profile_dir: str, now_ms: u64) -> (bool, bool)
     needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
@@ -580,7 +587,8 @@ priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
         if !post.transfer_rights(mut db, account)?.write { continue }
         let ripe = ripe_intent_count(mut db, account, now_ms)?
         let drafts_due = if limited { false } else { post.draft_jobs_due(mut db, account, now_ms)? }
-        if ripe == 0 && !drafts_due { continue }
+        let sent_due = if limited || !sent_filing_eligible(mut db, logins[i])? { false } else { post.sent_filing_due(mut db, account, now_ms)? }
+        if ripe == 0 && !drafts_due && !sent_due { continue }
         sched.flush_cursor = (i + 1) % logins.len()
         let refresh = autosync_refresh(mut db, mut logins[i], profile_dir, now_ms)?
         if refresh != RefreshState.Ready { record_flush_failure(mut sched, account, now_ms); return (true, refresh == RefreshState.Revoked) }
@@ -588,6 +596,7 @@ priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
         let rev = post.revision(mut db)?
         let cutoff = if now_ms > AUTOSYNC_UNDO_GRACE_MS { now_ms - AUTOSYNC_UNDO_GRACE_MS } else { 1u64 }
         let res = Transfer { change_limit: ripe, intent_cutoff_ms: cutoff }
+        let sent_res = SentFilingResult {}
         let ok = try {
             register_login(mut db, login, false)?
             if login.kind == "gmail" {
@@ -604,6 +613,7 @@ priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
                 defer provider.ImapLink.close(move link)
                 if ripe > 0 { apply_imap(mut db, mut link, login, mut res)? }
                 if drafts_due && res.unresolved == 0 { flush_imap_drafts(mut db, mut link, login, mut res, .All)? }
+                if sent_due { sent_res = file_sent_imap(mut db, mut link, login)? }
             }
             true
         } catch {
@@ -615,9 +625,16 @@ priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
             }
             _ => false
         }
-        if ok && res.unresolved == 0 { record_flush_ok(mut sched, account) }
-        else { record_flush_failure(mut sched, account, now_ms) }
-        let changed = res.applied > 0 || res.drafts > 0 || res.unresolved > 0 || post.revision(mut db)? != rev
+        if ok && res.unresolved == 0 {
+            if sent_res.throttle_ms == 0 { record_flush_ok(mut sched, account) }
+        } else {
+            record_flush_failure(mut sched, account, now_ms)
+        }
+        if sent_res.throttle_ms > 0 {
+            let base = std.num.max<u64>(now_ms, wall_ms())
+            record_flush_throttle(mut sched, account, base + sent_res.throttle_ms)
+        }
+        let changed = res.applied > 0 || res.drafts > 0 || sent_res.confirmed || res.unresolved > 0 || post.revision(mut db)? != rev
         return (true, changed)
     }
     (false, false)
@@ -750,6 +767,12 @@ pub fn autosync_next_wake(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSyn
                 let ripe_at = ms + AUTOSYNC_UNDO_GRACE_MS
                 let target = if flush_wait > ripe_at { flush_wait } else { ripe_at }
                 at = min_nonzero(at, target)
+            }
+            if !limited && sent_filing_eligible(mut db, login)? {
+                if post.sent_filing_wake(mut db, account, now)? is .Some(due_u) {
+                    let target = if flush_wait > due_u { flush_wait } else { due_u }
+                    at = min_nonzero(at, target)
+                }
             }
         }
         if !limited {

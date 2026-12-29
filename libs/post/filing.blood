@@ -19,7 +19,59 @@ pub fn init_filing(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.
         place TEXT NOT NULL,
         delimiter TEXT NOT NULL,
         PRIMARY KEY(account,place)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS imap_sent_retry (
+        op INTEGER PRIMARY KEY REFERENCES outbox(id) ON DELETE CASCADE,
+        tries INTEGER NOT NULL DEFAULT 0,
+        next_ms INTEGER NOT NULL DEFAULT 0,
+        reason TEXT NOT NULL DEFAULT ''
     ) WITHOUT ROWID;")?
+}
+
+/// One cached IMAP place eligible for the Sent role, and whether the user explicitly assigned it.
+@derive(Eq, Show)
+pub struct SentPlace {
+    key: str
+    remote: str
+    assigned: bool
+}
+
+/// Cached Sent-role places for `account`, explicitly assigned first (`imap_filing.assigned`),
+/// then remaining `places.role = 'sent'` rows ordered by key.
+pub fn filing_sent_places(mut db: sqlite.Db, account: str) -> Vec<SentPlace>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT p.key, p.remote, CASE WHEN f.assigned = 'sent' THEN 1 ELSE 0 END AS is_assigned
+        FROM places p
+        LEFT JOIN imap_filing f ON f.account = p.account AND f.place = p.key
+        WHERE p.account = ?1 AND (f.assigned = 'sent' OR p.role = 'sent')
+        ORDER BY is_assigned DESC, p.key")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    let out: Vec<SentPlace> = []
+    while st.step()? {
+        out.push(SentPlace { key: st.text(0)?, remote: st.text(1)?, assigned: st.int(2)? != 0 })
+    }
+    out
+}
+
+/// Whether `remote` was explicitly assigned to a role other than `sent` for `account`.
+pub fn filing_assigned_other_than_sent(mut db: sqlite.Db, account: str, remote: str) -> bool
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    has_row(mut db, "SELECT 1 FROM places p JOIN imap_filing f ON f.account = p.account AND f.place = p.key
+        WHERE p.account = ?1 AND p.remote = ?2 AND f.assigned IS NOT NULL AND f.assigned != 'sent'",
+        [.Text(account.clone()), .Text(remote.clone())])?
+}
+
+/// Resets `noSentFolder` backoff rows in place once a live folder listing or explicit assignment
+/// provides a usable Sent target. Keeps the `imap_sent_retry` row so submissions tracked past
+/// `PRUNE_RETENTION_MS` stay eligible.
+pub fn filing_clear_missing_sent(mut db: sqlite.Db, account: str)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !has_row(mut db, "SELECT 1 FROM imap_sent_retry r JOIN outbox o ON o.id = r.op
+        WHERE o.account = ?1 AND r.reason = 'noSentFolder' LIMIT 1", [.Text(account.clone())])? { return }
+    exec(mut db, "UPDATE imap_sent_retry SET tries = 0, next_ms = 0, reason = ''
+        WHERE reason = 'noSentFolder'
+        AND op IN (SELECT id FROM outbox WHERE account = ?1)", [.Text(account.clone())])?
 }
 
 /// An explicit choice outranks a hint on any other folder, except Inbox.
@@ -56,7 +108,12 @@ pub fn filing_sync(mut db: sqlite.Db, account: str, source: Vec<Place>, complete
     if remote_gate(mut db, account)? != RemoteKind.Imap { return sy_places(mut db, account, source, complete, now_ms)? }
     let before_rev = revision(mut db)?
     let mapped = filing_apply(mut db, account, source)?
+    let has_live_sent = false
+    for p in mapped {
+        if p.role == PlaceRole.Sent { has_live_sent = true; break }
+    }
     let made = sy_places(mut db, account, mapped, complete, now_ms)?
+    if has_live_sent { filing_clear_missing_sent(mut db, account)? }
     let delim_changed = false
     let delim_st = db.prepare("INSERT INTO imap_delimiter(account,place,delimiter)
         SELECT account,key,?3 FROM places WHERE account=?1 AND key=?2
@@ -120,6 +177,7 @@ pub fn filing_set(mut db: sqlite.Db, args: std.json.Value, pair: bool, now_ms: u
     if remote_gate(mut db, account)? != RemoteKind.Imap { fail invalid() }
     if has_row(mut db, "SELECT 1 FROM intents WHERE account=?1 AND state IN ('queued','sending','uncertain')
             AND verb NOT IN ('read','unread','star','unstar')", [.Text(account.clone())])? { fail stale() }
+    let chose_sent = false
     if pair {
         let archive = opt_text(args, "archive")?
         let trash = opt_text(args, "trash")?
@@ -127,7 +185,9 @@ pub fn filing_set(mut db: sqlite.Db, args: std.json.Value, pair: bool, now_ms: u
         filing_choose(mut db, account, "archive", archive)?
         filing_choose(mut db, account, "trash", trash)?
     } else {
-        filing_choose(mut db, account, want_text(args, "role")?, opt_text(args, "mailbox")?)?
+        let role = want_text(args, "role")?
+        chose_sent = role == "sent"
+        filing_choose(mut db, account, role, opt_text(args, "mailbox")?)?
     }
     let rows: Vec<Place> = []
     {
@@ -142,6 +202,12 @@ pub fn filing_set(mut db: sqlite.Db, args: std.json.Value, pair: bool, now_ms: u
     let before = revision(mut db)?
     let mapped = filing_apply(mut db, account, rows)?
     let _ = sy_places(mut db, account, mapped, false, now_ms)?
+    if chose_sent && has_row(mut db, "SELECT 1 FROM places WHERE account=?1 AND role='sent'", [.Text(account.clone())])? {
+        filing_clear_missing_sent(mut db, account)?
+        exec(mut db, "UPDATE imap_sent_retry SET tries = 0, next_ms = 0, reason = ''
+            WHERE reason = 'tryCreate'
+            AND op IN (SELECT id FROM outbox WHERE account = ?1)", [.Text(account.clone())])?
+    }
     if revision(mut db)? == before { let _ = bump(mut db)? }
     out.text("Configured")
 }

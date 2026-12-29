@@ -342,25 +342,43 @@ pub fn ImapSession.uid_move(mut s: ImapSession, epoch: ImapEpoch, set: Vec<ImapR
     imapc_command(mut s, .Move, "UID MOVE ${ids} ${name}")
 }
 
-/// APPEND `message` to `mailbox` as a draft: the flags \Seen and \Draft, the server's own date,
-/// the bytes as one synchronizing literal of at most `IMAP_DRAFT_MAX` bytes. Only the command
-/// line is queued; the literal is held until the server asks for it ("+") and is wiped once it
-/// has left or the server said no. Fails `.Limit` past the cap and `.Unsupported` for a mailbox
-/// name or a message (a NUL byte) a command cannot carry. The session has no other APPEND.
-pub fn ImapSession.append_draft(mut s: ImapSession, mailbox: str, message: [u8]) fails { ProviderError } {
+/// APPEND `message` to `mailbox` with the flags of `kind` (`(\Seen \Draft)` or `(\Seen)`),
+/// an optional RFC 3501 UTC `INTERNALDATE` (`date` in milliseconds since the Unix epoch; `.None`
+/// uses the server's own date), and the bytes as one synchronizing literal of at most
+/// `IMAP_DRAFT_MAX` bytes. Only the command line is queued; the literal is held until the server
+/// asks for it ("+") and is wiped once it has left or the server said no. Fails `.Limit` past the
+/// cap and `.Unsupported` for a mailbox name, out-of-range date, or message (a NUL byte) a
+/// command cannot carry.
+pub fn ImapSession.append(mut s: ImapSession, mailbox: str, kind: ImapAppendKind, date: Option<i64>, message: [u8]) fails { ProviderError } {
     imapc_signed_in(s)?
     let n: u64 = message.len()
     if n == 0 { fail .Protocol }
     if n > IMAP_DRAFT_MAX { fail .Limit }
     if std.bytes.find_byte(message, 0, n, 0) < n { fail .Unsupported }
     let .Some(name) = imap_astring(mailbox) else { fail .Unsupported }
+    let date_text: str = ""
+    if date is .Some(ms) {
+        let .Some(fmt) = imap_format_internal_date(ms) else { fail .Unsupported }
+        date_text = fmt
+    }
     let cmd: ImapcPending = ImapcPending { done: ImapDone { kind: .Append } }
     cmd.awaiting_initial = true
     cmd.held.push_bytes(message)
-    let text: str = "APPEND ${name} (\\Seen \\Draft) {"
+    let text: str = "APPEND ${name} ${kind.flags()}"
+    if date_text != "" {
+        text.push(" \"")
+        text.push(date_text)
+        text.push("\"")
+    }
+    text.push(" {")
     text.push_u64(n)
     text.push("}")
     imapc_queue(mut s, cmd, text)
+}
+
+/// APPEND `message` to `mailbox` as a draft (`(\Seen \Draft)`, server's own date).
+pub fn ImapSession.append_draft(mut s: ImapSession, mailbox: str, message: [u8]) fails { ProviderError } {
+    s.append(mailbox, .Draft, .None, message)?
 }
 
 /// UID EXPUNGE of exactly one UID (UIDPLUS, RFC 4315): removes that message for good when it
@@ -552,7 +570,7 @@ fn imapc_select_code(mut box_state: ImapMailbox, code: ImapCode) {
 }
 
 fn imapc_finish(mut s: ImapSession, move cmd: ImapcPending) {
-    let ImapcPending { done, proposed, saw_exists, held, .. } = move cmd
+    let ImapcPending { done, proposed, saw_exists, held, awaiting_initial, .. } = move cmd
     imapc_wipe(mut held)
     imapc_wipe(mut s.out)
     imapc_caps(mut s, done.code)
@@ -577,6 +595,14 @@ fn imapc_finish(mut s: ImapSession, move cmd: ImapcPending) {
             if done.status == .Ok {
                 s.stage = .Authenticated
                 if !(done.code is .Capability(_)) { s.caps.clear() }
+            }
+        },
+        .Append => {
+            // A tagged OK before the '+' continuation, or before the queued literal was taken by
+            // the transport, cannot confirm unsent bytes. Early NO/BAD refusals remain valid.
+            if done.status == .Ok && (awaiting_initial || !s.taken) {
+                done.fault = .Some(ProviderError.Protocol)
+                s.stage = .Closed
             }
         },
         .Id => s.identified = true,
@@ -724,8 +750,13 @@ fn imapc_reply(mut s: ImapSession, move response: ImapResponse) fails { Provider
             cmd.proposed.exists = n
             cmd.saw_exists = true
         },
-        .Search(ids) => {
-            if imapc_room(mut cmd, limit) { cmd.done.ids.append_move(ids) }
+        .Search { tag, ids } => {
+            if tag is .Some(corr) && corr != cmd.tag {
+                cmd.done.skipped += 1
+            } else {
+                cmd.done.saw_search = true
+                if imapc_room(mut cmd, limit) { cmd.done.ids.append_move(ids) }
+            }
         },
         .Fetch(row) => {
             if imapc_room(mut cmd, limit) { cmd.done.fetched.push(row) }

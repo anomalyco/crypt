@@ -332,3 +332,226 @@ test "ImapSession.id enforces state, sends quoted wire form, and parses untagged
     let in_closed = try { s.id(cid)?; false } catch { ProviderError.Protocol => true, _ => ? }
     assert in_closed
 }
+
+test "imap_format_internal_date and ImapSession.append encode Draft and Sent cleanly" {
+    // Round-trip UTC timestamps including epoch, single-digit day, leap day, and pre-1970.
+    let cases: Vec<(i64, str)> = [
+        (0, "01-Jan-1970 00:00:00 +0000"),
+        (837596665000, "17-Jul-1996 09:44:25 +0000"),
+        (1709251199000, "29-Feb-2024 23:59:59 +0000"),
+        (1767582245000, "05-Jan-2026 03:04:05 +0000"),
+        (-1000, "31-Dec-1969 23:59:59 +0000"),
+        (-2208988800000, "01-Jan-1900 00:00:00 +0000"),
+    ]
+    for (ms, want) in cases {
+        let .Some(got) = imap_format_internal_date(ms) else { assert false; return }
+        assert got == want
+        assert imap_internal_date_ms(got) == .Some(ms)
+    }
+    // Sub-second truncation floors toward negative infinity (matches UTC second).
+    assert imap_format_internal_date(-1) == .Some("31-Dec-1969 23:59:59 +0000")
+    assert imap_format_internal_date(-2208988800001) is .None
+    assert imap_format_internal_date(253402300800000) is .None
+
+    // imap_sent_fits does not require UIDPLUS, unlike imap_draft_fits, and honors APPENDLIMIT.
+    let msg = b"From: a@b\r\n\r\nhi\r\n"
+    imap_sent_fits(["IMAP4REV1"], msg)?
+    let over_cap = try { imap_sent_fits(["IMAP4REV1", "APPENDLIMIT=4"], msg)?; false } catch {
+        ProviderError.Provider(f) => f.kind is .Limit,
+        _ => ?,
+    }
+    assert over_cap
+
+    let s = ImapSession.new(ImapLimits {}, true)
+    s.receive(b"* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")?
+
+    // Sent with INTERNALDATE.
+    s.append("Sent", .Sent, .Some(1767582245000), msg)?
+    let w1 = std.text.from_utf8_slice(s.take_output().view_of())?
+    assert w1 == "A1 APPEND \"Sent\" (\\Seen) \"05-Jan-2026 03:04:05 +0000\" {17}\r\n"
+    s.receive(b"+ Ready\r\n")?
+    let lit1 = std.text.from_utf8_slice(s.take_output().view_of())?
+    assert lit1 == "From: a@b\r\n\r\nhi\r\n\r\n"
+    s.receive(b"A1 OK [APPENDUID 7 42] done\r\n")?
+    let .Some(d1) = s.poll() else { assert false; return }
+    assert d1.kind == .Append && d1.status == .Ok
+    assert d1.code == .AppendUid { validity: 7, uid: 42 }
+
+    // Sent without INTERNALDATE.
+    s.append("Sent", .Sent, .None, msg)?
+    let w2 = std.text.from_utf8_slice(s.take_output().view_of())?
+    assert w2 == "A2 APPEND \"Sent\" (\\Seen) {17}\r\n"
+    s.receive(b"A2 NO [OVERQUOTA] full\r\n")?
+    let .Some(d2) = s.poll() else { assert false; return }
+    assert d2.status == .No
+
+    // append_draft wrapper keeps (\Seen \Draft) and omits INTERNALDATE.
+    s.append_draft("Drafts", msg)?
+    let w3 = std.text.from_utf8_slice(s.take_output().view_of())?
+    assert w3 == "A3 APPEND \"Drafts\" (\\Seen \\Draft) {17}\r\n"
+    s.receive(b"A3 NO cancelled\r\n")?
+    let _ = s.poll()
+
+    // Invalid inputs fail before queueing.
+    let bad_empty = try { s.append("Sent", .Sent, .None, b"")?; false } catch { ProviderError.Protocol => true, _ => ? }
+    let bad_nul = try { s.append("Sent", .Sent, .None, b"a\x00b")?; false } catch { ProviderError.Unsupported => true, _ => ? }
+    let bad_date = try { s.append("Sent", .Sent, .Some(253402300800000), msg)?; false } catch { ProviderError.Unsupported => true, _ => ? }
+    assert bad_empty && bad_nul && bad_date
+    assert !s.busy()
+
+    // Early BAD before '+' is a valid refusal and keeps the session open.
+    s.append("Sent", .Sent, .None, msg)?
+    let _ = s.take_output()
+    s.receive(b"A4 BAD syntax\r\n")?
+    let .Some(d4) = s.poll() else { assert false; return }
+    assert d4.status == .Bad && d4.fault is .None && s.state() == .Authenticated
+
+    // Premature tagged OK before '+' continuation is rejected and closes the session.
+    let s_pre1 = ImapSession.new(ImapLimits {}, true)
+    s_pre1.receive(b"* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")?
+    let f1 = ImapSentAppend.new("Sent", .None, msg.to_vec())
+    assert f1.step(mut s_pre1)? is .None
+    let _ = s_pre1.take_output()
+    s_pre1.receive(b"A1 OK [APPENDUID 7 99] premature\r\n")?
+    assert s_pre1.state() == .Closed
+    assert s_pre1.take_output().len() == 0
+    let rej1 = try { let _ = f1.step(mut s_pre1)?; false } catch { ProviderError.Protocol => true, _ => ? }
+    assert rej1
+
+    // Premature tagged OK in the same read as '+' (before literal is taken) is also rejected.
+    let s_pre2 = ImapSession.new(ImapLimits {}, true)
+    s_pre2.receive(b"* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")?
+    let f2 = ImapSentAppend.new("Sent", .None, msg.to_vec())
+    assert f2.step(mut s_pre2)? is .None
+    let _ = s_pre2.take_output()
+    s_pre2.receive(b"+ Ready\r\nA1 OK [APPENDUID 7 100] premature\r\n")?
+    assert s_pre2.state() == .Closed
+    assert s_pre2.take_output().len() == 0
+    let rej2 = try { let _ = f2.step(mut s_pre2)?; false } catch { ProviderError.Protocol => true, _ => ? }
+    assert rej2
+
+    // ImapSentSearch rejects tagged OK without untagged SEARCH/ESEARCH in a nonempty mailbox,
+    // while accepting explicit empty '* SEARCH' and '* ESEARCH'.
+    let q = ImapQuery { message_id: "id@example.com" }
+    let ss = ImapSession.new(ImapLimits {}, true)
+    ss.receive(b"* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")?
+    let sr1 = ImapSentSearch.new("Sent", "k", q, 4)
+    assert sr1.step(mut ss)? is .None
+    let _ = ss.take_output()
+    ss.receive(b"* 1 EXISTS\r\n* OK [UIDVALIDITY 9] ok\r\nA1 OK [READ-ONLY] done\r\n")?
+    assert sr1.step(mut ss)? is .None
+    let _ = ss.take_output()
+    ss.receive(b"A2 OK done\r\n")?
+    let missing_search = try { let _ = sr1.step(mut ss)?; false } catch { ProviderError.Provider(_) => true, _ => ? }
+    assert missing_search
+
+    let sr2 = ImapSentSearch.new("Sent", "k", q, 4)
+    assert sr2.step(mut ss)? is .None
+    let _ = ss.take_output()
+    ss.receive(b"* 1 EXISTS\r\n* OK [UIDVALIDITY 9] ok\r\nA3 OK [READ-ONLY] done\r\n")?
+    assert sr2.step(mut ss)? is .None
+    let _ = ss.take_output()
+    ss.receive(b"* SEARCH\r\nA4 OK done\r\n")?
+    let .Some(found2) = sr2.step(mut ss)? else { assert false; return }
+    assert found2.heads.len() == 0 && !found2.truncated
+
+    let sr3 = ImapSentSearch.new("Sent", "k", q, 4)
+    assert sr3.step(mut ss)? is .None
+    let _ = ss.take_output()
+    ss.receive(b"* 1 EXISTS\r\n* OK [UIDVALIDITY 9] ok\r\nA5 OK [READ-ONLY] done\r\n")?
+    assert sr3.step(mut ss)? is .None
+    let _ = ss.take_output()
+    ss.receive(b"* ESEARCH (TAG \"A6\")\r\nA6 OK done\r\n")?
+    let .Some(found3) = sr3.step(mut ss)? else { assert false; return }
+    assert found3.heads.len() == 0 && !found3.truncated
+
+    // ESEARCH whose TAG correlator does not match the pending command is rejected.
+    let sr4 = ImapSentSearch.new("Sent", "k", q, 4)
+    assert sr4.step(mut ss)? is .None
+    let _ = ss.take_output()
+    ss.receive(b"* 1 EXISTS\r\n* OK [UIDVALIDITY 9] ok\r\nA7 OK [READ-ONLY] done\r\n")?
+    assert sr4.step(mut ss)? is .None
+    let _ = ss.take_output()
+    ss.receive(b"* ESEARCH (TAG \"A6\")\r\nA8 OK done\r\n")?
+    let wrong_tag = try { let _ = sr4.step(mut ss)?; false } catch { ProviderError.Provider(_) => true, _ => ? }
+    assert wrong_tag
+
+    // Wrong-tag ESEARCH carrying UIDs does not populate ids or satisfy saw_search.
+    let sr5 = ImapSentSearch.new("Sent", "k", q, 4)
+    assert sr5.step(mut ss)? is .None
+    let _ = ss.take_output()
+    ss.receive(b"* 1 EXISTS\r\n* OK [UIDVALIDITY 9] ok\r\nA9 OK [READ-ONLY] done\r\n")?
+    assert sr5.step(mut ss)? is .None
+    let _ = ss.take_output()
+    ss.receive(b"* ESEARCH (TAG \"A5\") UID ALL 7\r\nA10 OK done\r\n")?
+    let wrong_tag_uids = try { let _ = sr5.step(mut ss)?; false } catch { ProviderError.Provider(_) => true, _ => ? }
+    assert wrong_tag_uids
+
+    // Explicit APPEND size/quota response codes outrank the generic "limit exceeded" throttle heuristic.
+    let c_toobig = ImapCode.Other { name: "TOOBIG", text: "" }
+    let c_maxsize = ImapCode.Other { name: "MAXSIZE", text: "" }
+    let c_quota = ImapCode.Other { name: "OVERQUOTA", text: "" }
+    let c_limit = ImapCode.Other { name: "LIMIT", text: "" }
+    let c_throttled = ImapCode.Other { name: "THROTTLED", text: "" }
+    assert imap_too_big(c_toobig) && !imap_throttled(c_toobig, "Message size limit exceeded")
+    assert imap_refusal(c_toobig, "Message size limit exceeded") == ProviderError.Limit
+    assert imap_too_big(c_maxsize) && !imap_throttled(c_maxsize, "Message size limit exceeded")
+    assert imap_refusal(c_maxsize, "Message size limit exceeded") == ProviderError.Limit
+    assert !imap_too_big(c_quota) && !imap_append_too_big(c_quota, "Quota limit exceeded")
+    assert !imap_throttled(c_quota, "Quota limit exceeded")
+    assert imap_refusal(c_quota, "Quota limit exceeded") == ProviderError.Refused
+    assert imap_append_too_big(c_limit, "Message size limit exceeded")
+    assert imap_append_too_big(c_limit, "APPEND size limit exceeded")
+    assert imap_append_too_big(c_limit, "APPENDLIMIT exceeded")
+    assert !imap_append_too_big(c_limit, "Hourly APPEND limit exceeded")
+    assert imap_throttled(c_limit, "Hourly APPEND limit exceeded")
+    assert !imap_append_too_big(c_limit, "Daily APPEND size limit exceeded")
+    assert !imap_append_too_big(c_limit, "APPEND limit exceeded")
+    assert !imap_append_too_big(c_limit, "Mailbox size limit exceeded")
+    assert !imap_append_too_big(c_limit, "Too many connections") && imap_throttled(c_limit, "Too many connections")
+    assert imap_append_too_big(.Absent, "Message size limit exceeded")
+    assert imap_append_too_big(.Absent, "APPEND size limit exceeded")
+    assert !imap_append_too_big(.Absent, "Hourly APPEND limit exceeded")
+    assert !imap_append_too_big(.ReadOnly, "Message size limit exceeded")
+    assert !imap_append_too_big(c_throttled, "Rate limit exceeded") && imap_throttled(c_throttled, "Rate limit exceeded")
+
+    let s_lim = ImapSession.new(ImapLimits {}, true)
+    s_lim.receive(b"* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")?
+    let fl1 = ImapSentAppend.new("Sent", .None, msg.to_vec())
+    assert fl1.step(mut s_lim)? is .None
+    let _ = s_lim.take_output()
+    s_lim.receive(b"A1 NO [TOOBIG] Message size limit exceeded\r\n")?
+    let got_toobig = try { let _ = fl1.step(mut s_lim)?; false } catch { ProviderError.Limit => true, _ => ? }
+    assert got_toobig
+
+    let fl2 = ImapSentAppend.new("Sent", .None, msg.to_vec())
+    assert fl2.step(mut s_lim)? is .None
+    let _ = s_lim.take_output()
+    s_lim.receive(b"A2 NO [OVERQUOTA] Quota limit exceeded\r\n")?
+    let got_quota = try { let _ = fl2.step(mut s_lim)?; false } catch { ProviderError.Refused => true, _ => ? }
+    assert got_quota
+
+    let fl3 = ImapSentAppend.new("Sent", .None, msg.to_vec())
+    assert fl3.step(mut s_lim)? is .None
+    let _ = s_lim.take_output()
+    s_lim.receive(b"A3 NO [LIMIT] Message size limit exceeded\r\n")?
+    let got_lim = try { let _ = fl3.step(mut s_lim)?; false } catch { ProviderError.Limit => true, _ => ? }
+    assert got_lim
+
+    let fl4 = ImapSentAppend.new("Sent", .None, msg.to_vec())
+    assert fl4.step(mut s_lim)? is .None
+    let _ = s_lim.take_output()
+    s_lim.receive(b"A4 NO [LIMIT] APPEND size limit exceeded\r\n")?
+    let got_append_size = try { let _ = fl4.step(mut s_lim)?; false } catch { ProviderError.Limit => true, _ => ? }
+    assert got_append_size
+
+    let fl5 = ImapSentAppend.new("Sent", .None, msg.to_vec())
+    assert fl5.step(mut s_lim)? is .None
+    let _ = s_lim.take_output()
+    s_lim.receive(b"A5 NO [LIMIT] Hourly APPEND limit exceeded\r\n")?
+    let got_hourly = try { let _ = fl5.step(mut s_lim)?; false } catch {
+        ProviderError.Provider(f) => f.kind is .RateLimited,
+        _ => ?,
+    }
+    assert got_hourly
+}

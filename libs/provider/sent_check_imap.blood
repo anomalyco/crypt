@@ -262,7 +262,7 @@ pub fn ImapSentSearch.step(mut f: ImapSentSearch, mut s: ImapSession) -> Option<
             .Searching => {
                 let .Some(done) = sentci_wait(mut s)? else { return .None }
                 done.check()?
-                if done.skipped > 0 { fail .Provider(ProviderFailure.reply("IMAP SEARCH", "SEARCH")) }
+                if done.skipped > 0 || !done.saw_search { fail .Provider(ProviderFailure.reply("IMAP SEARCH", "SEARCH")) }
                 let n: u64 = done.ids.len()
                 let limit: u64 = f.limit.to_u64()
                 f.found.truncated = n > limit

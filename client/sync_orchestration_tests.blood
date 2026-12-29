@@ -1104,3 +1104,922 @@ test "IMAP batching rejects ambiguous COPYUID, IMAP_STAR UIDs, and oversized com
         }
     }
 }
+
+@derive(Copy, Eq)
+priv enum SentTestMode {
+    AppendWithUid
+    AppendNoUid
+    AutoFile
+    RefuseAppendNo
+    RefuseTryCreate
+    RefuseNoPerm
+    RefuseTooBig
+    RefuseTooBigEarly
+    RefuseThrottled
+    SearchFail
+    SearchMissingResult
+    PrematureAppendOk
+    PrematureAppendOkAfterPlus
+    WithCustomSent
+    SentNowTrash
+    SentNowJunk
+    DropAfterAppendStored
+    DropAfterAppendLost
+    NoSentFolder
+}
+
+priv struct SentTestMsg {
+    uid: u32
+    raw: str
+}
+
+priv struct SentTestState {
+    mode: SentTestMode = .AppendWithUid
+    imap_out: str = ""
+    imap_tag: str = ""
+    imap_drop: bool = false
+    imap_await_auth: bool = false
+    imap_await_lit: u64 = 0
+    imap_lit_buf: Vec<u8> = []
+    imap_append_count: u64 = 0
+    imap_append_cmd: str = ""
+    imap_append_body: str = ""
+    imap_search_count: u64 = 0
+    imap_next_uid: u32 = 10
+    sent_msgs: Vec<SentTestMsg> = []
+    smtp_out: str = ""
+    smtp_await_auth: bool = false
+    smtp_in_data: bool = false
+    smtp_buf: str = ""
+    smtp_sends: u64 = 0
+    smtp_last_body: str = ""
+    imap_opens: u64 = 0
+}
+
+priv service SentTestScript {
+    fn reset(mode: SentTestMode)
+    fn set_mode(mode: SentTestMode)
+    fn seed_sent(raw: str)
+    fn open_imap()
+    fn open_smtp()
+    fn write_imap(bytes: [u8])
+    fn write_smtp(bytes: [u8])
+    fn read_imap() -> Option<str>
+    fn read_smtp() -> Option<str>
+    fn append_count() -> u64
+    fn append_cmd() -> str
+    fn append_body() -> str
+    fn search_count() -> u64
+    fn smtp_sends() -> u64
+    fn imap_opens() -> u64
+    fn sent_count() -> u64
+}
+
+priv fn st_parse_lit_len(words: str) -> u64 {
+    let n = words.len()
+    if n < 3 || words.byte(n - 1) != '}' { return 0 }
+    let i = n - 1
+    while i > 0 && words.byte(i - 1) != '{' { i -= 1 }
+    if i == 0 { return 0 }
+    let acc: u64 = 0
+    for k in i..(n - 1) {
+        let b = words.byte(k)
+        if b < '0' || b > '9' { return 0 }
+        acc = acc * 10 + (b - '0').to_u64()
+    }
+    acc
+}
+
+priv fn st_finish_append(mut st: SentTestState) {
+    let n = st.imap_await_lit
+    let body = std.text.from_utf8_slice(st.imap_lit_buf[0..n]) ?? ""
+    st.imap_await_lit = 0
+    st.imap_lit_buf = []
+    st.imap_append_body = body.clone()
+    let tag = st.imap_tag.clone()
+    match st.mode {
+        .AppendWithUid | .AutoFile | .NoSentFolder | .SearchFail | .SearchMissingResult | .PrematureAppendOk | .PrematureAppendOkAfterPlus | .WithCustomSent | .SentNowTrash | .SentNowJunk => {
+            let uid = st.imap_next_uid
+            st.imap_next_uid += 1
+            st.sent_msgs.push(SentTestMsg { uid, raw: body })
+            st.imap_out.push("* ${st.sent_msgs.len()} EXISTS\r\n${tag} OK [APPENDUID 77 ${uid}] APPEND completed\r\n")
+        }
+        .AppendNoUid => {
+            let uid = st.imap_next_uid
+            st.imap_next_uid += 1
+            st.sent_msgs.push(SentTestMsg { uid, raw: body })
+            st.imap_out.push("* ${st.sent_msgs.len()} EXISTS\r\n${tag} OK APPEND completed\r\n")
+        }
+        .RefuseAppendNo => {
+            st.imap_out.push("${tag} NO [OVERQUOTA] append refused\r\n")
+        }
+        .RefuseTryCreate => {
+            st.imap_out.push("${tag} NO [TRYCREATE] no such mailbox\r\n")
+        }
+        .RefuseNoPerm => {
+            st.imap_out.push("${tag} NO [NOPERM] permission denied\r\n")
+        }
+        .RefuseTooBig | .RefuseTooBigEarly => {
+            st.imap_out.push("${tag} NO [TOOBIG] Message size limit exceeded\r\n")
+        }
+        .RefuseThrottled => {
+            st.imap_out.push("${tag} NO [THROTTLED] rate limit exceeded\r\n")
+        }
+        .DropAfterAppendStored => {
+            let uid = st.imap_next_uid
+            st.imap_next_uid += 1
+            st.sent_msgs.push(SentTestMsg { uid, raw: body })
+            st.imap_drop = true
+        }
+        .DropAfterAppendLost => {
+            st.imap_drop = true
+        }
+    }
+}
+
+priv fn st_imap_line(mut st: SentTestState, line: str) {
+    if st.imap_await_auth {
+        st.imap_await_auth = false
+        st.imap_out.push("${st.imap_tag} OK AUTHENTICATE completed\r\n")
+        return
+    }
+    let sp = std.bytes.find_byte(line, 0, line.len(), ' ')
+    if sp == line.len() { return }
+    let tag = line[0..sp].clone()
+    let words = line[sp + 1..line.len()].clone()
+    st.imap_tag = tag.clone()
+    if words == "AUTHENTICATE PLAIN" {
+        st.imap_await_auth = true
+        st.imap_out.push("+ \r\n")
+        return
+    }
+    if words.starts_with("AUTHENTICATE PLAIN ") {
+        st.imap_out.push("${tag} OK AUTHENTICATE completed\r\n")
+        return
+    }
+    if words == "CAPABILITY" {
+        let caps = if st.mode == .AppendNoUid { "IMAP4rev1 AUTH=PLAIN" } else { "IMAP4rev1 AUTH=PLAIN UIDPLUS" }
+        st.imap_out.push("* CAPABILITY ${caps}\r\n${tag} OK CAPABILITY completed\r\n")
+        return
+    }
+    if words.starts_with("LIST ") {
+        st.imap_out.push("* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n")
+        if st.mode == .SentNowTrash {
+            st.imap_out.push("* LIST (\\HasNoChildren \\Trash) \"/\" \"Sent\"\r\n")
+        } else if st.mode == .SentNowJunk {
+            st.imap_out.push("* LIST (\\HasNoChildren \\Junk) \"/\" \"Sent\"\r\n")
+        } else if st.mode != .NoSentFolder {
+            st.imap_out.push("* LIST (\\HasNoChildren \\Sent) \"/\" \"Sent\"\r\n")
+        }
+        if st.mode == .WithCustomSent {
+            st.imap_out.push("* LIST (\\HasNoChildren) \"/\" \"Custom Sent\"\r\n")
+        }
+        st.imap_out.push("${tag} OK LIST completed\r\n")
+        return
+    }
+    if words.starts_with("EXAMINE ") || words.starts_with("SELECT ") {
+        let count = st.sent_msgs.len()
+        st.imap_out.push("* FLAGS (\\Seen \\Flagged \\Deleted \\Draft)\r\n* ${count} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 77] ok\r\n* OK [UIDNEXT ${st.imap_next_uid}] ok\r\n${tag} OK [READ-ONLY] done\r\n")
+        return
+    }
+    if words.starts_with("UID SEARCH HEADER Message-ID ") {
+        st.imap_search_count += 1
+        if st.mode == .SearchFail {
+            st.imap_out.push("${tag} NO [UNAVAILABLE] search failed\r\n")
+            return
+        }
+        if st.mode == .SearchMissingResult {
+            st.imap_out.push("${tag} OK SEARCH completed\r\n")
+            return
+        }
+        let raw_q = words[29..words.len()].trim()
+        let q = if raw_q.len() >= 2 && raw_q.byte(0) == '"' && raw_q.byte(raw_q.len() - 1) == '"' {
+            raw_q[1..raw_q.len() - 1].clone()
+        } else {
+            raw_q.clone()
+        }
+        let line_out = "* SEARCH"
+        for m in st.sent_msgs {
+            if m.raw.contains(q) { line_out.push(" ${m.uid}") }
+        }
+        line_out.push("\r\n${tag} OK SEARCH completed\r\n")
+        st.imap_out.push(line_out)
+        return
+    }
+    if words.starts_with("UID FETCH ") {
+        let rest = words[10..words.len()].clone()
+        let sp2 = std.bytes.find_byte(rest, 0, rest.len(), ' ')
+        let uid_s = if sp2 < rest.len() { rest[0..sp2].clone() } else { rest }
+        let want: u32 = 0
+        for k in 0..uid_s.len() {
+            let b = uid_s.byte(k)
+            if b >= '0' && b <= '9' { want = want * 10 + (b - '0').to_u32() }
+        }
+        for i in 0..st.sent_msgs.len() {
+            if st.sent_msgs[i].uid == want {
+                let raw = st.sent_msgs[i].raw.clone()
+                st.imap_out.push("* ${i + 1} FETCH (UID ${want} FLAGS (\\Seen) BODY[]<0> {${raw.len()}}\r\n${raw})\r\n")
+            }
+        }
+        st.imap_out.push("${tag} OK FETCH completed\r\n")
+        return
+    }
+    if words.starts_with("APPEND ") {
+        st.imap_append_count += 1
+        st.imap_append_cmd = words.clone()
+        let lit = st_parse_lit_len(words)
+        if lit == 0 {
+            st.imap_out.push("${tag} BAD missing literal\r\n")
+            return
+        }
+        if st.mode == .PrematureAppendOk {
+            st.imap_out.push("${tag} OK [APPENDUID 77 99] premature\r\n")
+            return
+        }
+        if st.mode == .PrematureAppendOkAfterPlus {
+            st.imap_out.push("+ Ready for literal data\r\n${tag} OK [APPENDUID 77 99] premature\r\n")
+            return
+        }
+        if st.mode == .RefuseTooBigEarly {
+            st.imap_out.push("${tag} NO [TOOBIG] Message size limit exceeded\r\n")
+            return
+        }
+        st.imap_await_lit = lit
+        st.imap_lit_buf = []
+        st.imap_out.push("+ Ready for literal data\r\n")
+        return
+    }
+    if words == "LOGOUT" {
+        st.imap_out.push("* BYE logging out\r\n${tag} OK LOGOUT completed\r\n")
+        return
+    }
+    st.imap_out.push("${tag} BAD unexpected\r\n")
+}
+
+priv fn st_smtp_line(mut st: SentTestState, line: str) {
+    if st.smtp_await_auth {
+        st.smtp_await_auth = false
+        st.smtp_out.push("235 2.7.0 ok\r\n")
+        return
+    }
+    if line.starts_with("EHLO ") {
+        st.smtp_out.push("250-smtp.example.com\r\n250 AUTH PLAIN\r\n")
+    } else if line == "AUTH PLAIN" {
+        st.smtp_await_auth = true
+        st.smtp_out.push("334 \r\n")
+    } else if line.starts_with("AUTH PLAIN ") {
+        st.smtp_out.push("235 2.7.0 ok\r\n")
+    } else if line.starts_with("MAIL FROM:") {
+        st.smtp_out.push("250 2.1.0 ok\r\n")
+    } else if line.starts_with("RCPT TO:") {
+        st.smtp_out.push("250 2.1.5 ok\r\n")
+    } else if line == "DATA" {
+        st.smtp_in_data = true
+        st.smtp_buf = ""
+        st.smtp_out.push("354 End data\r\n")
+    } else if line == "RSET" {
+        st.smtp_out.push("250 2.0.0 ok\r\n")
+    } else if line == "QUIT" {
+        st.smtp_out.push("221 2.0.0 bye\r\n")
+    } else {
+        st.smtp_out.push("500 unexpected\r\n")
+    }
+}
+
+priv layer SentTestScripted: SentTestScript {
+    let state: std.sync.Shared<std.sync.Mutex<SentTestState>> = std.sync.Shared.new_mutex<SentTestState>(SentTestState {})
+    fn reset(mode: SentTestMode) { state.with_mutex(|mut st: SentTestState| { st = SentTestState { mode } }) }
+    fn set_mode(mode: SentTestMode) { state.with_mutex(|mut st: SentTestState| { st.mode = mode }) }
+    fn seed_sent(raw: str) {
+        let copy = raw.clone()
+        state.with_mutex(|mut st: SentTestState| {
+            let uid = st.imap_next_uid
+            st.imap_next_uid += 1
+            st.sent_msgs.push(SentTestMsg { uid, raw: copy.clone() })
+        })
+    }
+    fn open_imap() {
+        state.with_mutex(|mut st: SentTestState| {
+            st.imap_opens += 1
+            st.imap_drop = false
+            st.imap_await_auth = false
+            st.imap_await_lit = 0
+            st.imap_lit_buf = []
+            let caps = if st.mode == .AppendNoUid { "IMAP4rev1 AUTH=PLAIN" } else { "IMAP4rev1 AUTH=PLAIN UIDPLUS" }
+            st.imap_out = "* OK [CAPABILITY ${caps}] ready\r\n"
+        })
+    }
+    fn open_smtp() {
+        state.with_mutex(|mut st: SentTestState| {
+            st.smtp_await_auth = false
+            st.smtp_in_data = false
+            st.smtp_buf = ""
+            st.smtp_out = "220 smtp.example.com ESMTP\r\n"
+        })
+    }
+    fn write_imap(bytes: [u8]) {
+        state.with_mutex(|mut st: SentTestState| {
+            if st.imap_await_lit > 0 {
+                st.imap_lit_buf.push_bytes(bytes)
+                if st.imap_lit_buf.len() >= st.imap_await_lit + 2 {
+                    st_finish_append(mut st)
+                }
+                return
+            }
+            let text = std.text.from_utf8_slice(bytes) ?? ""
+            let from: u64 = 0
+            for i in 0..text.len() {
+                if text.byte(i) != '\n' || i == 0 { continue }
+                st_imap_line(mut st, text[from..i - 1].clone())
+                from = i + 1
+            }
+        })
+    }
+    fn write_smtp(bytes: [u8]) {
+        state.with_mutex(|mut st: SentTestState| {
+            let text = std.text.from_utf8_slice(bytes) ?? ""
+            if st.smtp_in_data {
+                st.smtp_buf.push(text)
+                if st.smtp_buf.ends_with("\r\n.\r\n") {
+                    let body = st.smtp_buf[0..st.smtp_buf.len() - 3].clone()
+                    st.smtp_in_data = false
+                    st.smtp_buf = ""
+                    st.smtp_sends += 1
+                    st.smtp_last_body = body.clone()
+                    if st.mode == .AutoFile {
+                        let uid = st.imap_next_uid
+                        st.imap_next_uid += 1
+                        st.sent_msgs.push(SentTestMsg { uid, raw: body })
+                    }
+                    st.smtp_out.push("250 2.0.0 queued\r\n")
+                }
+                return
+            }
+            let from: u64 = 0
+            for i in 0..text.len() {
+                if text.byte(i) != '\n' || i == 0 { continue }
+                st_smtp_line(mut st, text[from..i - 1].clone())
+                from = i + 1
+            }
+        })
+    }
+    fn read_imap() -> Option<str> {
+        state.with_mutex(|mut st: SentTestState| -> Option<str> {
+            if st.imap_drop { return .None }
+            .Some(std.mem.take(mut st.imap_out))
+        })
+    }
+    fn read_smtp() -> Option<str> {
+        state.with_mutex(|mut st: SentTestState| -> Option<str> {
+            .Some(std.mem.take(mut st.smtp_out))
+        })
+    }
+    fn append_count() -> u64 { state.with_mutex(|mut st: SentTestState| -> u64 { st.imap_append_count }) }
+    fn append_cmd() -> str { state.with_mutex(|mut st: SentTestState| -> str { st.imap_append_cmd.clone() }) }
+    fn append_body() -> str { state.with_mutex(|mut st: SentTestState| -> str { st.imap_append_body.clone() }) }
+    fn search_count() -> u64 { state.with_mutex(|mut st: SentTestState| -> u64 { st.imap_search_count }) }
+    fn smtp_sends() -> u64 { state.with_mutex(|mut st: SentTestState| -> u64 { st.smtp_sends }) }
+    fn imap_opens() -> u64 { state.with_mutex(|mut st: SentTestState| -> u64 { st.imap_opens }) }
+    fn sent_count() -> u64 { state.with_mutex(|mut st: SentTestState| -> u64 { st.sent_msgs.len() }) }
+}
+
+priv layer SentTestWire: provider.MailWire needs { SentTestScript } {
+    fn open(host: str, port: u16, timeout_ms: u64) -> u64 fails { provider.WireFault } {
+        if port == 993 {
+            SentTestScript.open_imap()
+            return 1
+        }
+        if port == 465 {
+            SentTestScript.open_smtp()
+            return 2
+        }
+        fail .Invalid
+    }
+    fn open_smtp_starttls(host: str, port: u16, timeout_ms: u64) -> u64 fails { provider.WireFault } { fail .Invalid }
+    fn open_loopback(server: provider.MailServer, start: provider.WireStart, timeout_ms: u64) -> u64 fails { provider.WireFault } { fail .Invalid }
+    fn loopback_pin(server: provider.MailServer, start: provider.WireStart, timeout_ms: u64, cancel_gen: u64) -> str fails { provider.WireFault } { fail .Invalid }
+    fn cancel_gen() -> u64 { 0 }
+    fn write(conn: u64, bytes: [u8], timeout_ms: u64) fails { provider.WireFault } {
+        if conn == 1 { SentTestScript.write_imap(bytes) }
+        else if conn == 2 { SentTestScript.write_smtp(bytes) }
+        else { fail .Invalid }
+    }
+    fn read(conn: u64, max: u64, timeout_ms: u64) -> Vec<u8> fails { provider.WireFault } {
+        let reply_opt: Option<str> = if conn == 1 { SentTestScript.read_imap() } else if conn == 2 { SentTestScript.read_smtp() } else { .None }
+        let .Some(reply) = reply_opt else { fail .Closed }
+        let out: Vec<u8> = []
+        out.push_bytes(reply)
+        out
+    }
+    fn close(conn: u64) {}
+}
+
+priv fn st_login(write: bool, imap_host: str, smtp_host: str) -> SignIn {
+    SignIn {
+        kind: "imap",
+        account: "acct",
+        address: "alice@example.com",
+        username: "alice@example.com",
+        secret: "pw",
+        smtp_oauth: false,
+        smtp_secret: "pw",
+        smtp_username: "alice@example.com",
+        oauth: false,
+        host: imap_host.clone(),
+        port: 993,
+        smtp_host: smtp_host.clone(),
+        smtp_port: 465,
+        send: true,
+        write,
+        folder: "INBOX",
+    }
+}
+
+priv fn st_setup_db(login: SignIn, with_sent_place: bool, now: u64) -> sqlite.Db
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, post.Fault } {
+    let db = sqlite.Db.open_memory()?
+    errdefer { sqlite.Db.close(move db) ?? () }
+    post.init(mut db)?
+    let remote = post.Remote {
+        account: login.account.clone(),
+        kind: .Imap,
+        address: login.address.clone(),
+        owner: "Alice",
+        name: "Alice",
+        imap: post.Endpoint { host: login.host.clone(), port: 993, security: .Tls, user: login.username.clone() },
+        smtp: post.Endpoint { host: login.smtp_host.clone(), port: 465, security: .Tls, user: login.smtp_username.clone() },
+    }
+    let _ = post.account_put(mut db, remote, now - 120_000)?
+    post.transfer_options(mut db, login.account, true, login.write)?
+    let places: Vec<post.Place> = [
+        post.Place { key: "INBOX", remote: "INBOX", name: "INBOX", role: .Inbox, delimiter: .Some("/") },
+    ]
+    if with_sent_place {
+        places.push(post.Place { key: post.sha256_hex("Sent"), remote: "Sent", name: "Sent", role: .Sent, delimiter: .Some("/") })
+    }
+    let _ = post.sync_places(mut db, login.account, places, true, now - 120_000)?
+    db
+}
+
+priv fn st_queue_due(mut db: sqlite.Db, draft_id: str, now: u64) -> i64
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, post.Fault } {
+    post.exec(mut db, "INSERT INTO drafts(id, account, revision, mode, state, recipients, subject, body, saved_ms)
+        VALUES (?1, 'acct', 1, 'new', 'open', '[\"bob@example.com\"]', 'Hello', 'Plain body', ?2)",
+        [.Text(draft_id.clone()), .UInt(now - 60_000)])?
+    let res = post.run(mut db, "{\"SendLater\":{\"id\":\"${draft_id}\",\"revision\":1,\"at_ms\":${now - 1_000}}}", now - 60_000)?
+    assert res.contains("\"Submission\"")
+    let .Some(id) = post.find_int(mut db, "SELECT id FROM outbox WHERE draft = ?1", [.Text(draft_id.clone())])? else {
+        fail post.invalid()
+    }
+    id
+}
+
+test "plain IMAP/SMTP send appends to Sent with (\\Seen) and confirms filing (#156)" {
+    provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
+        SentTestScript.reset(.AppendWithUid)
+        let now = wall_ms()
+        let login = st_login(true, "imap.example.com", "smtp.example.com")
+        let db = st_setup_db(login, true, now)?
+        defer { sqlite.Db.close(move db) ?? () }
+        let id = st_queue_due(mut db, "d1", now)?
+
+        let res = transfer_mail(mut db, login, false)?
+        assert res.delivered == 1 && res.unresolved == 0
+        assert SentTestScript.smtp_sends() == 1
+        assert SentTestScript.append_count() == 1
+        let cmd = SentTestScript.append_cmd()
+        assert cmd.starts_with("APPEND \"Sent\" (\\Seen) \"")
+        assert !cmd.contains("\\Draft")
+        let st = post.dl_state(mut db, id)?
+        assert st.state == "accepted" && st.filing == "confirmed"
+        let want_key = "${post.sha256_hex("Sent")}:77:10"
+        assert post.find_text(mut db, "SELECT remote FROM outbox WHERE id = ?1", [.Int(id)])? == .Some(want_key)
+        assert SentTestScript.append_body().contains("Plain body")
+    }
+}
+
+test "IMAP Sent filing handles no UIDPLUS, auto-file dedup, partial MID, and failed SEARCH (#156)" {
+    // 1. Tagged OK without UIDPLUS / APPENDUID still confirms filing with remote = NULL.
+    provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
+        SentTestScript.reset(.AppendNoUid)
+        let now = wall_ms()
+        let login = st_login(true, "imap.example.com", "smtp.example.com")
+        let db = st_setup_db(login, true, now)?
+        defer { sqlite.Db.close(move db) ?? () }
+        let id = st_queue_due(mut db, "d1", now)?
+        let res = transfer_mail(mut db, login, false)?
+        assert res.delivered == 1 && res.unresolved == 0
+        assert SentTestScript.append_count() == 1
+        assert post.dl_state(mut db, id)?.filing == "confirmed"
+        assert post.find_text(mut db, "SELECT remote FROM outbox WHERE id = ?1", [.Int(id)])? is .None
+    }
+
+    // 2. Server that auto-files during SMTP is detected via UID SEARCH and never duplicated.
+    provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
+        SentTestScript.reset(.AutoFile)
+        let now = wall_ms()
+        let login = st_login(true, "imap.example.com", "smtp.example.com")
+        let db = st_setup_db(login, true, now)?
+        defer { sqlite.Db.close(move db) ?? () }
+        let id = st_queue_due(mut db, "d2", now)?
+        let res = transfer_mail(mut db, login, false)?
+        assert res.delivered == 1 && res.unresolved == 0
+        assert SentTestScript.search_count() == 1
+        assert SentTestScript.append_count() == 0
+        assert SentTestScript.sent_count() == 1
+        assert post.dl_state(mut db, id)?.filing == "confirmed"
+        let want_key = "${post.sha256_hex("Sent")}:77:10"
+        assert post.find_text(mut db, "SELECT remote FROM outbox WHERE id = ?1", [.Int(id)])? == .Some(want_key)
+    }
+
+    // 3. Partial Message-ID match in Sent does not suppress APPEND.
+    provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
+        SentTestScript.reset(.AppendWithUid)
+        let now = wall_ms()
+        let login = st_login(true, "imap.example.com", "smtp.example.com")
+        let db = st_setup_db(login, true, now)?
+        defer { sqlite.Db.close(move db) ?? () }
+        let id = st_queue_due(mut db, "d3", now)?
+        let .Some(mid) = post.find_text(mut db, "SELECT mid FROM outbox WHERE id = ?1", [.Int(id)])? else { assert false; return }
+        let bare = provider.mail_message_id(mid) ?? mid
+        SentTestScript.seed_sent("From: alice@example.com\r\nTo: bob@example.com\r\nMessage-ID: <prefix-${bare}>\r\nSubject: Other\r\n\r\nOther\r\n")
+        let res = transfer_mail(mut db, login, false)?
+        assert res.delivered == 1 && res.unresolved == 0
+        assert SentTestScript.search_count() == 1
+        assert SentTestScript.append_count() == 1
+        assert SentTestScript.sent_count() == 2
+        assert post.dl_state(mut db, id)?.filing == "confirmed"
+    }
+
+    // 4. Failed UID SEARCH never falls through to a blind APPEND and backs off.
+    provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
+        SentTestScript.reset(.SearchFail)
+        SentTestScript.seed_sent("From: alice@example.com\r\nMessage-ID: <other@example.com>\r\n\r\nHi\r\n")
+        let now = wall_ms()
+        let login = st_login(true, "imap.example.com", "smtp.example.com")
+        let db = st_setup_db(login, true, now)?
+        defer { sqlite.Db.close(move db) ?? () }
+        let id = st_queue_due(mut db, "d4", now)?
+        let res = transfer_mail(mut db, login, false)?
+        assert res.delivered == 1 && res.unresolved == 0
+        assert SentTestScript.search_count() == 1
+        assert SentTestScript.append_count() == 0
+        let st = post.dl_state(mut db, id)?
+        assert st.state == "accepted" && st.filing == "pending"
+        assert !post.sent_filing_due(mut db, "acct", wall_ms())?
+    }
+}
+
+test "IMAP Sent filing handles refusals, uncertain drops, missing Sent, read-only, and auto-filing hosts (#156)" {
+    // 1. Refusals (OVERQUOTA, TRYCREATE, NOPERM) never fail/re-send SMTP and back off.
+    for mode in [SentTestMode.RefuseAppendNo, SentTestMode.RefuseTryCreate, SentTestMode.RefuseNoPerm] {
+        provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
+            SentTestScript.reset(mode)
+            let now = wall_ms()
+            let login = st_login(true, "imap.example.com", "smtp.example.com")
+            let db = st_setup_db(login, true, now)?
+            defer { sqlite.Db.close(move db) ?? () }
+            let id = st_queue_due(mut db, "d1", now)?
+            let r1 = transfer_mail(mut db, login, false)?
+            assert r1.delivered == 1 && r1.unresolved == 0
+            assert SentTestScript.smtp_sends() == 1 && SentTestScript.append_count() == 1
+            let st = post.dl_state(mut db, id)?
+            assert st.state == "accepted" && st.filing == "pending"
+            // Immediate second flush does not busy-spin or re-send.
+            let r2 = transfer_mail(mut db, login, false)?
+            assert r2.delivered == 0 && r2.unresolved == 0
+            assert SentTestScript.smtp_sends() == 1 && SentTestScript.append_count() == 1
+        }
+    }
+
+    // 2. Dropped reply after server stored the APPEND: retry finds it via SEARCH without duplicating.
+    provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
+        SentTestScript.reset(.DropAfterAppendStored)
+        let now = wall_ms()
+        let login = st_login(true, "imap.example.com", "smtp.example.com")
+        let db = st_setup_db(login, true, now)?
+        defer { sqlite.Db.close(move db) ?? () }
+        let id = st_queue_due(mut db, "d2", now)?
+        let r1 = transfer_mail(mut db, login, false)?
+        assert r1.delivered == 1 && r1.unresolved == 0
+        assert SentTestScript.append_count() == 1 && SentTestScript.sent_count() == 1
+        assert post.dl_state(mut db, id)?.filing == "pending"
+        // Expire backoff and retry.
+        SentTestScript.set_mode(.AppendWithUid)
+        post.exec(mut db, "UPDATE imap_sent_retry SET next_ms = 0 WHERE op = ?1", [.Int(id)])?
+        let r2 = transfer_mail(mut db, login, false)?
+        assert r2.delivered == 0 && r2.unresolved == 0
+        assert SentTestScript.smtp_sends() == 1 && SentTestScript.append_count() == 1
+        assert SentTestScript.sent_count() == 1
+        assert post.dl_state(mut db, id)?.filing == "confirmed"
+    }
+
+    // 3. Dropped reply when server lost the APPEND: retry appends once after backoff.
+    provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
+        SentTestScript.reset(.DropAfterAppendLost)
+        let now = wall_ms()
+        let login = st_login(true, "imap.example.com", "smtp.example.com")
+        let db = st_setup_db(login, true, now)?
+        defer { sqlite.Db.close(move db) ?? () }
+        let id = st_queue_due(mut db, "d3", now)?
+        let r1 = transfer_mail(mut db, login, false)?
+        assert r1.delivered == 1 && r1.unresolved == 0
+        assert SentTestScript.append_count() == 1 && SentTestScript.sent_count() == 0
+        assert post.dl_state(mut db, id)?.filing == "pending"
+        SentTestScript.set_mode(.AppendWithUid)
+        post.exec(mut db, "UPDATE imap_sent_retry SET next_ms = 0 WHERE op = ?1", [.Int(id)])?
+        let _ = transfer_mail(mut db, login, false)?
+        assert SentTestScript.smtp_sends() == 1 && SentTestScript.append_count() == 2
+        assert SentTestScript.sent_count() == 1
+        assert post.dl_state(mut db, id)?.filing == "confirmed"
+    }
+
+    // 4. Missing Sent folder (both absent from places and stale in places) never appends or spins.
+    for with_place in [false, true] {
+        provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
+            SentTestScript.reset(.NoSentFolder)
+            let now = wall_ms()
+            let login = st_login(true, "imap.example.com", "smtp.example.com")
+            let db = st_setup_db(login, with_place, now)?
+            defer { sqlite.Db.close(move db) ?? () }
+            let id = st_queue_due(mut db, "d4", now)?
+            let res = transfer_mail(mut db, login, false)?
+            assert res.delivered == 1 && res.unresolved == 0
+            assert SentTestScript.append_count() == 0
+            assert post.dl_state(mut db, id)?.filing == "pending"
+            assert !post.sent_filing_due(mut db, "acct", wall_ms())?
+        }
+    }
+
+    // 5. write = false sends via SMTP without opening IMAP or appending.
+    provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
+        SentTestScript.reset(.AppendWithUid)
+        let now = wall_ms()
+        let login = st_login(false, "imap.example.com", "smtp.example.com")
+        let db = st_setup_db(login, true, now)?
+        defer { sqlite.Db.close(move db) ?? () }
+        let id = st_queue_due(mut db, "d5", now)?
+        let res = transfer_mail(mut db, login, false)?
+        assert res.delivered == 1 && res.unresolved == 0
+        assert SentTestScript.smtp_sends() == 1 && SentTestScript.imap_opens() == 0
+        assert SentTestScript.append_count() == 0
+        assert post.dl_state(mut db, id)?.filing == "pending"
+    }
+
+    // 6. Only matching auto-filing IMAP/SMTP provider + account pairs (and Gmail API) skip APPEND.
+    assert smtp_auto_files_sent("imap.gmail.com", 993, "a@gmail.com", "smtp.gmail.com", 465, "a@gmail.com")
+    assert smtp_auto_files_sent("imap.gmail.com", 993, "A@gmail.com", "SMTP.GOOGLEMAIL.COM", 465, "a@gmail.com")
+    assert smtp_auto_files_sent("outlook.office365.com", 993, "a@contoso.com", "smtp.office365.com", 587, "a@contoso.com")
+    assert smtp_auto_files_sent("imap-mail.outlook.com", 993, "a@outlook.com", "smtp-mail.outlook.com", 587, "a@outlook.com")
+    assert !smtp_auto_files_sent("imap.fastmail.com", 993, "a@fastmail.com", "smtp.fastmail.com", 465, "a@fastmail.com")
+    assert !smtp_auto_files_sent("imap.messagingengine.com", 993, "a@fastmail.com", "smtp.messagingengine.com", 465, "a@fastmail.com")
+    assert smtp_auto_files_sent("imap.mail.me.com", 993, "a@icloud.com", "smtp.mail.me.com", 587, "a@icloud.com")
+    assert smtp_auto_files_sent("127.0.0.1", 1143, "a@proton.me", "127.0.0.1", 1025, "a@proton.me")
+    // Split provider, split account, and plain servers must NOT skip APPEND.
+    assert !smtp_auto_files_sent("imap.example.com", 993, "a@example.com", "smtp.gmail.com", 465, "a@gmail.com")
+    assert !smtp_auto_files_sent("imap.example.com", 993, "a@example.com", "smtp.gmail.com", 465, "a@example.com")
+    assert !smtp_auto_files_sent("imap.gmail.com", 993, "alice@gmail.com", "smtp.gmail.com", 465, "bob@gmail.com")
+    assert !smtp_auto_files_sent("imap.fastmail.com", 993, "a@example.com", "smtp.gmail.com", 465, "a@example.com")
+    assert !smtp_auto_files_sent("imap.purelymail.com", 993, "a@pm.test", "smtp.purelymail.com", 465, "a@pm.test")
+    assert !smtp_auto_files_sent("127.0.0.1", 993, "a@local", "127.0.0.1", 465, "a@local")
+    provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
+        SentTestScript.reset(.AppendWithUid)
+        let now = wall_ms()
+        let login = st_login(true, "imap.gmail.com", "smtp.gmail.com")
+        let db = st_setup_db(login, true, now)?
+        defer { sqlite.Db.close(move db) ?? () }
+        let gmail_api = st_login(true, "", "")
+        gmail_api.kind = "gmail"
+        assert !sent_filing_eligible(mut db, gmail_api)?
+        let id = st_queue_due(mut db, "d6", now)?
+        let res = transfer_mail(mut db, login, false)?
+        assert res.delivered == 1 && res.unresolved == 0
+        assert SentTestScript.smtp_sends() == 1 && SentTestScript.append_count() == 0
+        assert post.dl_state(mut db, id)?.filing == "pending"
+    }
+    // Split config (imap.example.com + smtp.gmail.com) still appends to the IMAP Sent folder.
+    provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
+        SentTestScript.reset(.AppendWithUid)
+        let now = wall_ms()
+        let login = st_login(true, "imap.example.com", "smtp.gmail.com")
+        let db = st_setup_db(login, true, now)?
+        defer { sqlite.Db.close(move db) ?? () }
+        let id = st_queue_due(mut db, "d7", now)?
+        let res = transfer_mail(mut db, login, false)?
+        assert res.delivered == 1 && res.unresolved == 0
+        assert SentTestScript.append_count() == 1
+        assert post.dl_state(mut db, id)?.filing == "confirmed"
+    }
+
+    // 7. Stale cached 'Sent Items' (key sorts before 'Sent') does not mask live '\Sent' folder,
+    //    and an explicit user assignment ('Custom Sent') outranks live '\Sent'.
+    provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
+        SentTestScript.reset(.AppendWithUid)
+        let now = wall_ms()
+        let login = st_login(true, "imap.example.com", "smtp.example.com")
+        let db = st_setup_db(login, false, now)?
+        defer { sqlite.Db.close(move db) ?? () }
+        let old_key = post.sha256_hex("Sent Items")
+        let new_key = post.sha256_hex("Sent")
+        assert old_key < new_key
+        let _ = post.sync_places(mut db, "acct", [
+            post.Place { key: old_key, remote: "Sent Items", name: "Sent Items", role: .Sent, delimiter: .Some("/") },
+            post.Place { key: new_key.clone(), remote: "Sent", name: "Sent", role: .Sent, delimiter: .Some("/") },
+        ], false, now - 60_000)?
+        let id = st_queue_due(mut db, "d8", now)?
+        let res = transfer_mail(mut db, login, false)?
+        assert res.delivered == 1 && res.unresolved == 0
+        assert SentTestScript.append_count() == 1
+        assert SentTestScript.append_cmd().starts_with("APPEND \"Sent\" (\\Seen) \"")
+        assert post.dl_state(mut db, id)?.filing == "confirmed"
+        assert post.find_text(mut db, "SELECT remote FROM outbox WHERE id = ?1", [.Int(id)])? == .Some("${new_key}:77:10")
+    }
+    provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
+        SentTestScript.reset(.WithCustomSent)
+        let now = wall_ms()
+        let login = st_login(true, "imap.example.com", "smtp.example.com")
+        let db = st_setup_db(login, true, now)?
+        defer { sqlite.Db.close(move db) ?? () }
+        let custom_key = post.sha256_hex("Custom Sent")
+        let _ = post.sync_places(mut db, "acct", [
+            post.Place { key: custom_key.clone(), remote: "Custom Sent", name: "Custom Sent", role: .Custom, delimiter: .Some("/") },
+        ], false, now - 60_000)?
+        post.exec(mut db, "UPDATE imap_filing SET assigned = 'sent' WHERE account = 'acct' AND place = ?1", [.Text(custom_key.clone())])?
+        let id = st_queue_due(mut db, "d9", now)?
+        let res = transfer_mail(mut db, login, false)?
+        assert res.delivered == 1 && res.unresolved == 0
+        assert SentTestScript.append_cmd().starts_with("APPEND \"Custom Sent\" (\\Seen) \"")
+        assert post.find_text(mut db, "SELECT remote FROM outbox WHERE id = ?1", [.Int(id)])? == .Some("${custom_key}:77:10")
+    }
+
+    // 8. Missing untagged SEARCH result in a nonempty mailbox defers without appending.
+    provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
+        SentTestScript.reset(.SearchMissingResult)
+        SentTestScript.seed_sent("From: alice@example.com\r\nMessage-ID: <other@example.com>\r\n\r\nHi\r\n")
+        let now = wall_ms()
+        let login = st_login(true, "imap.example.com", "smtp.example.com")
+        let db = st_setup_db(login, true, now)?
+        defer { sqlite.Db.close(move db) ?? () }
+        let id = st_queue_due(mut db, "d10", now)?
+        let res = transfer_mail(mut db, login, false)?
+        assert res.delivered == 1 && res.unresolved == 0
+        assert SentTestScript.search_count() == 1 && SentTestScript.append_count() == 0
+        let st = post.dl_state(mut db, id)?
+        assert st.state == "accepted" && st.filing == "pending"
+        assert !post.sent_filing_due(mut db, "acct", wall_ms())?
+    }
+
+    // 9. Premature tagged APPEND OK (before '+' or in same read as '+') leaves filing pending.
+    for mode in [SentTestMode.PrematureAppendOk, SentTestMode.PrematureAppendOkAfterPlus] {
+        provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
+            SentTestScript.reset(mode)
+            let now = wall_ms()
+            let login = st_login(true, "imap.example.com", "smtp.example.com")
+            let db = st_setup_db(login, true, now)?
+            defer { sqlite.Db.close(move db) ?? () }
+            let id = st_queue_due(mut db, "d11", now)?
+            let res = transfer_mail(mut db, login, false)?
+            assert res.delivered == 1 && res.unresolved == 0
+            assert SentTestScript.append_count() == 1 && SentTestScript.sent_count() == 0
+            let st = post.dl_state(mut db, id)?
+            assert st.state == "accepted" && st.filing == "pending"
+            assert !post.sent_filing_due(mut db, "acct", wall_ms())?
+        }
+    }
+
+    // 10. Fastmail routes through Message-ID dedup + APPEND (covers auto-save ON and OFF).
+    provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
+        SentTestScript.reset(.AutoFile)
+        let now = wall_ms()
+        let login = st_login(true, "imap.fastmail.com", "smtp.fastmail.com")
+        let db = st_setup_db(login, true, now)?
+        defer { sqlite.Db.close(move db) ?? () }
+        let id = st_queue_due(mut db, "d12", now)?
+        let res = transfer_mail(mut db, login, false)?
+        assert res.delivered == 1 && res.unresolved == 0
+        assert SentTestScript.search_count() == 1 && SentTestScript.append_count() == 0
+        assert post.dl_state(mut db, id)?.filing == "confirmed"
+    }
+    provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
+        SentTestScript.reset(.AppendWithUid)
+        let now = wall_ms()
+        let login = st_login(true, "imap.fastmail.com", "smtp.fastmail.com")
+        let db = st_setup_db(login, true, now)?
+        defer { sqlite.Db.close(move db) ?? () }
+        let id = st_queue_due(mut db, "d13", now)?
+        let res = transfer_mail(mut db, login, false)?
+        assert res.delivered == 1 && res.unresolved == 0
+        assert SentTestScript.append_count() == 1
+        assert post.dl_state(mut db, id)?.filing == "confirmed"
+    }
+
+    // 11. Unassigned cached Sent folder now marked \Trash or \Junk is rejected as noSentFolder.
+    for mode in [SentTestMode.SentNowTrash, SentTestMode.SentNowJunk] {
+        provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
+            SentTestScript.reset(mode)
+            let now = wall_ms()
+            let login = st_login(true, "imap.example.com", "smtp.example.com")
+            let db = st_setup_db(login, true, now)?
+            defer { sqlite.Db.close(move db) ?? () }
+            let id = st_queue_due(mut db, "d14", now)?
+            let res = transfer_mail(mut db, login, false)?
+            assert res.delivered == 1 && res.unresolved == 0
+            assert SentTestScript.append_count() == 0
+            assert post.dl_state(mut db, id)?.filing == "pending"
+            assert post.find_text(mut db, "SELECT reason FROM imap_sent_retry WHERE op = ?1", [.Int(id)])? == .Some("noSentFolder")
+            assert !post.sent_filing_due(mut db, "acct", wall_ms())?
+        }
+    }
+
+    // 12. Permanent APPEND size refusal (NO [TOOBIG] Message size limit exceeded) is terminal,
+    //     never misclassified as rateLimited, and schedules no retry.
+    for mode in [SentTestMode.RefuseTooBig, SentTestMode.RefuseTooBigEarly] {
+        provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
+            SentTestScript.reset(mode)
+            let now = wall_ms()
+            let login = st_login(true, "imap.example.com", "smtp.example.com")
+            let db = st_setup_db(login, true, now)?
+            defer { sqlite.Db.close(move db) ?? () }
+            let id = st_queue_due(mut db, "d15", now)?
+            let res = transfer_mail(mut db, login, false)?
+            assert res.delivered == 1 && res.unresolved == 0
+            assert SentTestScript.append_count() == 1
+            let st = post.dl_state(mut db, id)?
+            assert st.state == "accepted" && st.filing == "pending"
+            assert post.find_text(mut db, "SELECT reason FROM imap_sent_retry WHERE op = ?1", [.Int(id)])? == .Some("tooLarge")
+            assert post.find_int(mut db, "SELECT tries FROM imap_sent_retry WHERE op = ?1", [.Int(id)])? == .Some(post.SENT_FILING_MAX_TRIES)
+            assert !post.sent_filing_due(mut db, "acct", now + 86_400_000)?
+            assert post.sent_filing_wake(mut db, "acct", now + 86_400_000)? is .None
+            let _ = transfer_mail(mut db, login, false)?
+            assert SentTestScript.append_count() == 1
+        }
+    }
+
+    // 13. Sent folder disappearing and returning under the same key at the retry cap recovers on
+    //     manual flush once the live LIST includes a usable Sent folder again.
+    provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
+        SentTestScript.reset(.NoSentFolder)
+        let now = wall_ms()
+        let login = st_login(true, "imap.example.com", "smtp.example.com")
+        let db = st_setup_db(login, true, now)?
+        defer { sqlite.Db.close(move db) ?? () }
+        let id = st_queue_due(mut db, "d16", now)?
+        let r1 = transfer_mail(mut db, login, false)?
+        assert r1.delivered == 1 && SentTestScript.append_count() == 0
+        for _ in 1..post.SENT_FILING_MAX_TRIES {
+            post.sent_filing_settle(mut db, id, .Refused { reason: "noSentFolder", terminal: false }, now)?
+        }
+        assert post.find_int(mut db, "SELECT tries FROM imap_sent_retry WHERE op = ?1", [.Int(id)])? == .Some(post.SENT_FILING_MAX_TRIES)
+        assert !post.sent_filing_due(mut db, "acct", now + 86_400_000)?
+        let _ = transfer_mail(mut db, login, false)?
+        assert SentTestScript.append_count() == 0
+        SentTestScript.set_mode(.AppendWithUid)
+        let r2 = transfer_mail(mut db, login, false)?
+        assert r2.delivered == 0 && r2.unresolved == 0
+        assert SentTestScript.append_count() == 1
+        assert post.dl_state(mut db, id)?.filing == "confirmed"
+    }
+
+    // 14. Rate-limited Sent filing stops the batch and propagates the throttle deadline to the
+    //     account flush scheduler so a second pending row waits until the deadline passes.
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, SentTestScripted, SentTestWire } {
+        SentTestScript.reset(.RefuseThrottled)
+        let now = wall_ms()
+        let login = st_login(true, "imap.example.com", "smtp.example.com")
+        let db = st_setup_db(login, true, now)?
+        defer { sqlite.Db.close(move db) ?? () }
+        let id1 = st_queue_due(mut db, "d17", now)?
+        let id2 = st_queue_due(mut db, "d18", now)?
+        let send_only = st_login(false, "imap.example.com", "smtp.example.com")
+        let sr = transfer_mail(mut db, send_only, false)?
+        assert sr.delivered == 2 && SentTestScript.append_count() == 0
+        post.transfer_options(mut db, "acct", true, true)?
+
+        let logins: Vec<SignIn> = [login]
+        let sched = batch_flush_only_sched(["acct"], now)
+        let pidx = pace_index(mut sched, "acct")
+        sched.paces[pidx].flush_failures = 2
+        let t1 = autosync_tick(mut db, mut logins, mut sched, "", now)?
+        assert SentTestScript.append_count() == 1
+        assert post.find_text(mut db, "SELECT reason FROM imap_sent_retry WHERE op = ?1", [.Int(id1)])? == .Some("rateLimited")
+        assert post.find_int(mut db, "SELECT tries FROM imap_sent_retry WHERE op = ?1", [.Int(id1)])? == .Some(0)
+        assert !post.has_row(mut db, "SELECT 1 FROM imap_sent_retry WHERE op = ?1", [.Int(id2)])?
+        assert post.sent_filing_due(mut db, "acct", now)?
+        let .Some(pace1) = pace_find(sched, "acct") else { assert false; return }
+        assert pace1.next_flush_ms >= now + 60_000
+        assert pace1.flush_failures == 2
+        assert t1.next_ms >= pace1.next_flush_ms
+
+        // Before the throttle deadline, row 2 is not attempted even though it is due in SQLite.
+        let _ = autosync_tick(mut db, mut logins, mut sched, "", now + 1_000)?
+        assert SentTestScript.append_count() == 1
+
+        // At the throttle deadline, flushing resumes and clears backoff on success.
+        SentTestScript.set_mode(.AppendWithUid)
+        let _ = autosync_tick(mut db, mut logins, mut sched, "", pace1.next_flush_ms)?
+        assert SentTestScript.append_count() == 2
+        assert post.dl_state(mut db, id2)?.filing == "confirmed"
+        let .Some(pace2) = pace_find(sched, "acct") else { assert false; return }
+        assert pace2.next_flush_ms == 0 && pace2.flush_failures == 0
+    }
+}

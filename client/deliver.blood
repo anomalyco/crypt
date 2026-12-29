@@ -139,6 +139,283 @@ fn deliver_smtp(mut db: sqlite.Db, login: SignIn, mut result: Transfer)
     }
 }
 
+priv fn is_loopback_host(host: str) -> bool {
+    host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
+}
+
+/// Providers that unconditionally save SMTP submissions to Sent with no user opt-out.
+/// Fastmail is intentionally excluded because users can disable saving third-party SMTP sends;
+/// it goes through Message-ID dedup before APPEND instead.
+@derive(Copy, Eq)
+priv enum AutoFileProvider {
+    Gmail
+    Microsoft
+    ICloud
+    ProtonBridge
+}
+
+priv fn auto_file_imap(host: str, port: u16) -> Option<AutoFileProvider> {
+    if host.eq_ignore_ascii_case("imap.gmail.com") || host.eq_ignore_ascii_case("imap.googlemail.com") {
+        return .Some(.Gmail)
+    }
+    if host.eq_ignore_ascii_case(provider.MS_IMAP_HOST)
+        || host.eq_ignore_ascii_case("imap-mail.outlook.com")
+        || host.eq_ignore_ascii_case("imap.live.com") {
+        return .Some(.Microsoft)
+    }
+    if host.eq_ignore_ascii_case("imap.mail.me.com") { return .Some(.ICloud) }
+    if is_loopback_host(host) && port == 1143 { return .Some(.ProtonBridge) }
+    .None
+}
+
+priv fn auto_file_smtp(host: str, port: u16) -> Option<AutoFileProvider> {
+    if host.eq_ignore_ascii_case("smtp.gmail.com") || host.eq_ignore_ascii_case("smtp.googlemail.com") {
+        return .Some(.Gmail)
+    }
+    if host.eq_ignore_ascii_case(provider.MS_SMTP_HOST)
+        || host.eq_ignore_ascii_case("smtp-mail.outlook.com")
+        || host.eq_ignore_ascii_case("smtp.live.com") {
+        return .Some(.Microsoft)
+    }
+    if host.eq_ignore_ascii_case("smtp.mail.me.com") { return .Some(.ICloud) }
+    if is_loopback_host(host) && port == 1025 { return .Some(.ProtonBridge) }
+    .None
+}
+
+/// Matching IMAP/SMTP provider and account pairs whose SMTP side unconditionally saves its own
+/// copy into that same mailbox's Sent folder (often asynchronously after `250 OK`, or after
+/// rewriting `Message-ID` on Proton Mail Bridge). Split configurations (different provider or
+/// different user) still search and file in the configured IMAP Sent folder.
+fn smtp_auto_files_sent(imap_host: str, imap_port: u16, imap_user: str,
+                        smtp_host: str, smtp_port: u16, smtp_user: str) -> bool {
+    if imap_host == "" || smtp_host == "" || imap_user == "" || smtp_user == "" { return false }
+    if !imap_user.eq_ignore_ascii_case(smtp_user) { return false }
+    let .Some(in_p) = auto_file_imap(imap_host, imap_port) else { return false }
+    let .Some(out_p) = auto_file_smtp(smtp_host, smtp_port) else { return false }
+    in_p == out_p
+}
+
+/// Whether `login` is an IMAP account with write enabled whose SMTP endpoint does not already
+/// auto-file sent mail into the same mailbox. Gmail API accounts are always skipped.
+fn sent_filing_eligible(mut db: sqlite.Db, login: SignIn) -> bool
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if login.kind != "imap" || !login.write { return false }
+    let smtp_host = login.smtp_host.clone()
+    let smtp_port = login.smtp_port
+    let smtp_user = login.smtp_username.clone()
+    if smtp_host == "" || smtp_user == "" {
+        let st = db.prepare("SELECT smtp_host, smtp_port, smtp_user FROM remotes WHERE account = ?1")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, login.account)?
+        if st.step()? {
+            let stored_host = st.text(0)?
+            let p = st.int(1)?
+            let stored_user = st.text(2)?
+            if smtp_host == "" {
+                smtp_host = stored_host
+                smtp_port = if p > 0 && p <= 65535 { p.to_u16() } else { 0 }
+                smtp_user = stored_user
+            } else if smtp_user == "" && stored_host.eq_ignore_ascii_case(smtp_host) {
+                smtp_user = stored_user
+            }
+        }
+    }
+    !smtp_auto_files_sent(login.host, login.port, login.username, smtp_host, smtp_port, smtp_user)
+}
+
+priv fn sent_filing_retry_secs(n: u64) -> u64 {
+    if n < 60 { 60 } else if n > 21_600 { 21_600 } else { n }
+}
+
+priv fn sent_filing_fault(fault: provider.ProviderError, searching: bool) -> post.SentFilingOutcome {
+    match fault {
+        .Uncertain => .Defer { reason: "uncertain", delay_ms: 0, count_try: true }
+        .NotSent | .Offline | .Tls => .Defer { reason: "offline", delay_ms: 300_000, count_try: false }
+        .Authorization => .Defer { reason: "signIn", delay_ms: 300_000, count_try: false }
+        .Throttled => .Defer { reason: "rateLimited", delay_ms: 60_000, count_try: false }
+        .RetryAfter(n) => .Defer { reason: "rateLimited", delay_ms: sent_filing_retry_secs(n) * 1000, count_try: false }
+        .Gone => .Refused { reason: "tryCreate", terminal: false }
+        .Provider(f) => {
+            if f.kind is .RateLimited {
+                let secs = sent_filing_retry_secs(f.retry_after ?? 60)
+                .Defer { reason: "rateLimited", delay_ms: secs * 1000, count_try: false }
+            } else if !searching && f.kind is .Limit {
+                .Refused { reason: "tooLarge", terminal: true }
+            } else {
+                .Defer { reason: if searching { "searchFailed" } else { "unavailable" }, delay_ms: 0, count_try: true }
+            }
+        }
+        .Limit => if searching {
+            .Defer { reason: "searchFailed", delay_ms: 0, count_try: true }
+        } else {
+            .Refused { reason: "tooLarge", terminal: true }
+        }
+        .Unsupported => if searching {
+            .Defer { reason: "searchFailed", delay_ms: 0, count_try: true }
+        } else {
+            .Refused { reason: "unsupported", terminal: true }
+        }
+        .Refused => if searching {
+            .Defer { reason: "searchFailed", delay_ms: 0, count_try: true }
+        } else {
+            .Refused { reason: "refused", terminal: false }
+        }
+        _ => .Defer { reason: if searching { "searchFailed" } else { "unavailable" }, delay_ms: 0, count_try: true }
+    }
+}
+
+priv fn settle_sent_filing(mut db: sqlite.Db, id: i64, outcome: post.SentFilingOutcome)
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
+    let now = wall_ms()
+    let tries: u64 = 0
+    loop {
+        let step: SettleRetry = try {
+            post.sent_filing_settle(mut db, id, outcome, now)?
+            .Done
+        } catch {
+            sqlite.SqliteError { kind, extended, offset, message } => {
+                let e = sqlite.SqliteError { kind, extended, offset, message: message.clone() }
+                if !bridge_is_busy(kind) { fail e }
+                .SqlBusy { err: e }
+            }
+            post.Fault { kind: .Busy, .. } => .FaultBusy { err: post.Fault { kind: .Busy } }
+            _ => ?
+        }
+        match move step {
+            .Done => break
+            .SqlBusy { err } => if tries >= SETTLE_BUSY_RETRIES { fail err }
+            .FaultBusy { err } => if tries >= SETTLE_BUSY_RETRIES { fail err }
+        }
+        tries += 1
+        settle_busy_pause(tries)
+    }
+}
+
+priv fn file_sent_one(mut link: provider.ImapLink, sent_remote: str, sent_place: str,
+                      job: post.SentFilingJob, own: Vec<str>) -> post.SentFilingOutcome
+    needs { provider.MailWire, std.sys.Clock } {
+    let .Some(bare_mid) = provider.mail_message_id(job.mid) else {
+        return .Refused { reason: "invalidMessageId", terminal: true }
+    }
+    let senders: Vec<str> = own.clone()
+    if job.sender != "" && !senders.contains(job.sender) { senders.push(job.sender.clone()) }
+    // Always look for an existing copy by exact Message-ID and sender before calling APPEND.
+    // A failed, timed-out, or truncated search never falls through to a blind APPEND.
+    let existing: Option<str> = try {
+        let found = link.sent_by_id(sent_remote, sent_place, bare_mid, GUARD_IDS)?
+        let matched: Option<str> = .None
+        for hit in found.heads {
+            if guard_genuine(senders, bare_mid, hit.head)? {
+                matched = .Some(hit.key.clone())
+                break
+            }
+        }
+        if matched is .None && found.truncated { fail provider.ProviderError.Limit }
+        matched
+    } catch {
+        e => return sent_filing_fault(e, true)
+    }
+    if existing is .Some(key) { return .Confirmed { remote: key.clone() } }
+    let date: Option<i64> = if job.date_ms > 0 && provider.imap_format_internal_date(job.date_ms) is .Some(_) {
+        .Some(job.date_ms)
+    } else {
+        .None
+    }
+    let appended: provider.ImapAppended = try {
+        link.sent_append(sent_remote, date, job.raw)?
+    } catch {
+        e => return sent_filing_fault(e, false)
+    }
+    match appended {
+        .Named { validity, uid } => .Confirmed { remote: provider.imap_key(sent_place, validity, uid) }
+        .Unnamed => .Confirmed { remote: "" }
+        .Uncertain => .Defer { reason: "uncertain", delay_ms: 0, count_try: true }
+    }
+}
+
+/// Resolves the effective `(place_key, remote_name)` for Sent against `link`'s current selectable
+/// folder listing: (1) an explicitly assigned Sent place that is selectable, (2) a live selectable
+/// `\Sent` folder not explicitly assigned to another role, (3) any remaining selectable cached
+/// Sent place. Stale cached rows from renamed/deleted folders (retained under `complete = false`
+/// pulls) never mask the live Sent folder.
+priv fn resolve_sent_folder(mut db: sqlite.Db, link: provider.ImapLink, account: str) -> Option<(str, str)>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let folders = link.folders()
+    let candidates = post.filing_sent_places(mut db, account)?
+    for c in candidates {
+        if c.assigned && c.remote != "" && provider.imap_query_folder(folders, c.remote) {
+            return .Some((c.key.clone(), c.remote.clone()))
+        }
+    }
+    for folder in folders {
+        if !provider.imap_folder_selectable(folder) || !(provider.imap_folder_role(folder) is .Sent) { continue }
+        if post.filing_assigned_other_than_sent(mut db, account, folder.name)? { continue }
+        let key = post.sha256_hex(folder.name)
+        for c in candidates {
+            if c.remote == folder.name && c.key != "" { key = c.key.clone(); break }
+        }
+        return .Some((key, folder.name.clone()))
+    }
+    for c in candidates {
+        if c.assigned || c.remote == "" { continue }
+        for folder in folders {
+            if folder.name != c.remote || !provider.imap_folder_selectable(folder) { continue }
+            let role = provider.imap_folder_role(folder)
+            if (role is .Sent | .Custom) && !post.filing_assigned_other_than_sent(mut db, account, c.remote)? {
+                return .Some((c.key.clone(), c.remote.clone()))
+            }
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+struct SentFilingResult {
+    confirmed: bool = false
+    /// Throttle delay in ms when a rate-limited response stopped the batch, else 0.
+    throttle_ms: u64 = 0
+}
+
+/// Checks and appends due accepted SMTP messages to the IMAP account's Sent folder using their
+/// retained raw MIME bytes. Never fails or re-sends an accepted message when IMAP refuses or
+/// drops; reports whether any message was confirmed and any rate-limit delay that stopped the batch.
+fn file_sent_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn) -> SentFilingResult
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
+    if !sent_filing_eligible(mut db, login)? { return SentFilingResult {} }
+    if !post.transfer_rights(mut db, login.account)?.write { return SentFilingResult {} }
+    if !link.alive() { return SentFilingResult {} }
+    let .Some((sent_place, sent_remote)) = resolve_sent_folder(mut db, link, login.account)? else {
+        for _ in 0..post.SENT_FILING_BATCH {
+            let .Some(job) = post.sent_filing_next(mut db, login.account, wall_ms())? else { break }
+            settle_sent_filing(mut db, job.id, .Refused { reason: "noSentFolder", terminal: false })?
+        }
+        return SentFilingResult {}
+    }
+    // Live listing has a usable Sent target again: revive any rows parked on `noSentFolder`
+    // (including ones capped while a folder disappeared and returned under the same key).
+    post.filing_clear_missing_sent(mut db, login.account)?
+    let own = post.sender_addresses(mut db, login.account)?
+    let res = SentFilingResult {}
+    for _ in 0..post.SENT_FILING_BATCH {
+        if !link.alive() { break }
+        let .Some(job) = post.sent_filing_next(mut db, login.account, wall_ms())? else { break }
+        let outcome = file_sent_one(mut link, sent_remote, sent_place, job, own)
+        let stop = match outcome {
+            .Confirmed { .. } => { res.confirmed = true; false }
+            .Defer { reason, delay_ms, .. } => {
+                if reason == "rateLimited" {
+                    res.throttle_ms = if delay_ms > 0 { delay_ms } else { 60_000 }
+                }
+                reason == "offline" || reason == "signIn" || reason == "rateLimited" || reason == "uncertain"
+            }
+            .Refused { .. } => false
+        }
+        settle_sent_filing(mut db, job.id, outcome)?
+        if stop { break }
+    }
+    res
+}
+
 /// Gmail's own id of the conversation a reply belongs to. Mail kept from Crypt 0.1 is filed under
 /// "<account>:g:t:<id>". A conversation Gmail has no id for gives "": the reply goes out all the
 /// same, held together by its References.

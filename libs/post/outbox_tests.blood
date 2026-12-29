@@ -89,3 +89,166 @@ test "outbox hold window, claim fencing, undo, crash recovery, dl_seen, and stal
         assert sc_ok.state == "rejected" || sc_ok.state == "accepted"
     }
 }
+
+priv fn ob_imap_accept(mut db: sqlite.Db, draft_id: str, now: u64, raw: [u8]) -> Parcel
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    ob_make_draft(mut db, draft_id)?
+    let res = run(mut db, "{\"SendLater\":{\"id\":\"${draft_id}\",\"revision\":1,\"at_ms\":${now}}}", OB_NOW)?
+    assert res.contains("\"Submission\"")
+    let .Some(p) = dl_claim_next(mut db, "acct", now)? else { fail invalid() }
+    let src: Vec<u8> = []
+    src.push_bytes(raw)
+    let st = delivery_settle(mut db, p.id, p.attempt, .Accepted { remote: "", thread: "", source: move src }, now)?
+    assert st.state == "accepted" && st.filing == "pending"
+    p
+}
+
+test "sent_filing tracks backoff, max tries, terminal refusal, send_checks, and confirmation" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        init(mut db)?
+        let _ = account_put(mut db, Remote {
+            account: "acct", kind: .Imap, address: "me@example.invalid", owner: "Me", name: "Me",
+            imap: Endpoint { host: "imap.example.invalid", port: 993, security: .Tls, user: "me@example.invalid" },
+            smtp: Endpoint { host: "smtp.example.invalid", port: 465, security: .Tls, user: "me@example.invalid" },
+        }, OB_NOW)?
+        transfer_options(mut db, "acct", true, true)?
+        let now = OB_NOW + 60_000
+        let raw = b"From: me@example.invalid\r\nTo: to@example.invalid\r\nSubject: Hello\r\n\r\nBody\r\n"
+
+        // Unsynced folder list allows due check; synced list without Sent suppresses due/wake.
+        let p1 = ob_imap_accept(mut db, "d1", now, raw)?
+        assert sent_filing_due(mut db, "acct", now)?
+        assert sent_filing_wake(mut db, "acct", now)? == .Some(now)
+        let _ = sync_places(mut db, "acct", [
+            Place { key: "INBOX", remote: "INBOX", role: .Inbox, name: "INBOX" },
+        ], true, now)?
+        assert !sent_filing_due(mut db, "acct", now)?
+        assert sent_filing_wake(mut db, "acct", now)? is .None
+
+        // Recording noSentFolder backs off, and discovering a Sent place clears it.
+        sent_filing_settle(mut db, p1.id, .Refused { reason: "noSentFolder", terminal: false }, now)?
+        assert sent_filing_next(mut db, "acct", now)? is .None
+        let _ = sync_places(mut db, "acct", [
+            Place { key: "INBOX", remote: "INBOX", role: .Inbox, name: "INBOX" },
+            Place { key: "SENT", remote: "Sent", role: .Sent, name: "Sent" },
+        ], true, now)?
+        assert sent_filing_due(mut db, "acct", now)?
+
+        // Uncounted defer waits without consuming tries.
+        sent_filing_settle(mut db, p1.id, .Defer { reason: "offline", delay_ms: 300_000, count_try: false }, now)?
+        assert !sent_filing_due(mut db, "acct", now + 299_999)?
+        assert sent_filing_wake(mut db, "acct", now)? == .Some(now + 300_000)
+        let .Some(j1) = sent_filing_next(mut db, "acct", now + 300_000)? else { assert false; return }
+        assert j1.id == p1.id && j1.tries == 0 && j1.raw.len() == raw.len()
+
+        // Refused doubles backoff from 1m up to 6h and never alters outbox.state.
+        assert sent_filing_backoff_ms(1) == 60_000
+        assert sent_filing_backoff_ms(2) == 120_000
+        assert sent_filing_backoff_ms(15) == SENT_FILING_MAX_BACKOFF_MS
+        let t1 = now + 300_000
+        sent_filing_settle(mut db, p1.id, .Refused { reason: "refused", terminal: false }, t1)?
+        assert !sent_filing_due(mut db, "acct", t1 + 59_999)?
+        assert sent_filing_due(mut db, "acct", t1 + 60_000)?
+        sent_filing_settle(mut db, p1.id, .Refused { reason: "refused", terminal: false }, t1 + 60_000)?
+        assert sent_filing_wake(mut db, "acct", t1 + 60_000)? == .Some(t1 + 180_000)
+        assert dl_state(mut db, p1.id)?.state == "accepted"
+
+        // Confirming without remote leaves remote NULL; a later pull (dl_seen) fills it in.
+        sent_filing_settle(mut db, p1.id, .Confirmed { remote: "" }, t1 + 180_000)?
+        let s1 = dl_state(mut db, p1.id)?
+        assert s1.state == "accepted" && s1.filing == "confirmed"
+        assert find_text(mut db, "SELECT remote FROM outbox WHERE id = ?1", [.Int(p1.id)])? is .None
+        assert !has_row(mut db, "SELECT 1 FROM imap_sent_retry WHERE op = ?1", [.Int(p1.id)])?
+
+        // Terminal refusal stops retrying immediately while keeping state = accepted.
+        let p2 = ob_imap_accept(mut db, "d2", now, raw)?
+        sent_filing_settle(mut db, p2.id, .Refused { reason: "tooLarge", terminal: true }, now)?
+        assert !sent_filing_due(mut db, "acct", now + 86_400_000)?
+        assert sent_filing_wake(mut db, "acct", now + 86_400_000)? is .None
+        assert dl_state(mut db, p2.id)?.state == "accepted"
+
+        // Diagnostic send_checks rows are excluded from automatic Sent filing.
+        let p3 = ob_imap_accept(mut db, "d3", now, raw)?
+        exec(mut db, "INSERT INTO send_checks(op, peer, recipient, reply) VALUES (?1, 'peer', 'to@example.invalid', 0)", [.Int(p3.id)])?
+        assert !sent_filing_due(mut db, "acct", now)?
+        assert sent_filing_next(mut db, "acct", now)? is .None
+
+        // dl_seen clears any pending imap_sent_retry row when a pull sees the Sent copy.
+        let _ = sy_apply(mut db, SyncBatch {
+            account: "acct", place: "SENT", validity: 9,
+            items: [.Mail { mail: SyncMail {
+                key: "SENT:9:1", uid: 1, mid: p2.mid.clone(), thread: "t2",
+                sender: "Me", address: "me@example.invalid", to: "to@example.invalid",
+                subject: "Hello", date: now.to_i64(), text: "Body", places: [],
+            } }],
+            end: .Open,
+        }, now + 500)?
+        assert dl_state(mut db, p2.id)?.filing == "confirmed"
+        assert !has_row(mut db, "SELECT 1 FROM imap_sent_retry WHERE op = ?1", [.Int(p2.id)])?
+
+        // 7-day cutoff excludes untracked legacy rows, but keeps active scheduled retries alive.
+        let p_legacy = ob_imap_accept(mut db, "d4", now, raw)?
+        let p_retry = ob_imap_accept(mut db, "d5", now, raw)?
+        sent_filing_settle(mut db, p_retry.id, .Defer { reason: "uncertain", delay_ms: 0, count_try: true }, now)?
+        let eight_days = now + 8 * 86_400_000
+        assert sent_filing_due(mut db, "acct", eight_days)?
+        assert sent_filing_wake(mut db, "acct", eight_days)? == .Some(now + 60_000)
+        let .Some(jr) = sent_filing_next(mut db, "acct", eight_days)? else { assert false; return }
+        assert jr.id == p_retry.id && jr.id != p_legacy.id
+        sent_filing_settle(mut db, p_retry.id, .Confirmed { remote: "SENT:9:2" }, eight_days)?
+        assert !sent_filing_due(mut db, "acct", eight_days)?
+        assert sent_filing_wake(mut db, "acct", eight_days)? is .None
+        assert sent_filing_next(mut db, "acct", eight_days)? is .None
+
+        sent_filing_settle(mut db, p_legacy.id, .Confirmed { remote: "SENT:9:3" }, eight_days)?
+
+        // Adding a renamed Sent place under complete=false resets noSentFolder backoff in place,
+        // keeping the tracking row so submissions older than the 7-day cutoff stay eligible.
+        let p_ren = ob_imap_accept(mut db, "d6", now, raw)?
+        sent_filing_settle(mut db, p_ren.id, .Refused { reason: "noSentFolder", terminal: false }, now)?
+        assert !sent_filing_due(mut db, "acct", now)?
+        let _ = sync_places(mut db, "acct", [
+            Place { key: "SENT2", remote: "Sent2", role: .Sent, name: "Sent2" },
+        ], false, eight_days)?
+        assert has_row(mut db, "SELECT 1 FROM imap_sent_retry WHERE op = ?1 AND tries = 0 AND next_ms = 0", [.Int(p_ren.id)])?
+        assert sent_filing_due(mut db, "acct", eight_days)?
+        assert sent_filing_wake(mut db, "acct", eight_days)? == .Some(eight_days)
+        let .Some(jren) = sent_filing_next(mut db, "acct", eight_days)? else { assert false; return }
+        assert jren.id == p_ren.id && jren.tries == 0
+        sent_filing_settle(mut db, p_ren.id, .Confirmed { remote: "SENT2:9:4" }, eight_days)?
+
+        // Disappearance and return of Sent under the same key (cached Sent count unchanged under
+        // complete=false) resets noSentFolder even after hitting SENT_FILING_MAX_TRIES.
+        let p_cap = ob_imap_accept(mut db, "d7", now, raw)?
+        let cached_before = get_int(mut db, "SELECT count(*) FROM places WHERE account='acct' AND role='sent'", [])?
+        let _ = sync_places(mut db, "acct", [
+            Place { key: "INBOX", remote: "INBOX", role: .Inbox, name: "INBOX" },
+        ], false, now)?
+        assert get_int(mut db, "SELECT count(*) FROM places WHERE account='acct' AND role='sent'", [])? == cached_before
+        for _ in 0..SENT_FILING_MAX_TRIES {
+            sent_filing_settle(mut db, p_cap.id, .Refused { reason: "noSentFolder", terminal: false }, now)?
+        }
+        assert find_int(mut db, "SELECT tries FROM imap_sent_retry WHERE op = ?1", [.Int(p_cap.id)])? == .Some(SENT_FILING_MAX_TRIES)
+        assert !sent_filing_due(mut db, "acct", eight_days)?
+        assert sent_filing_wake(mut db, "acct", eight_days)? is .None
+        assert sent_filing_next(mut db, "acct", eight_days)? is .None
+        // A pull whose live listing still lacks Sent (even though Sent stays cached) must not reset it.
+        let _ = sync_places(mut db, "acct", [
+            Place { key: "INBOX", remote: "INBOX", role: .Inbox, name: "INBOX" },
+        ], false, eight_days)?
+        assert find_int(mut db, "SELECT tries FROM imap_sent_retry WHERE op = ?1", [.Int(p_cap.id)])? == .Some(SENT_FILING_MAX_TRIES)
+        assert !sent_filing_due(mut db, "acct", eight_days)?
+        // Restoring the same key under complete=false leaves the cached count unchanged, yet resets retries.
+        let _ = sync_places(mut db, "acct", [
+            Place { key: "INBOX", remote: "INBOX", role: .Inbox, name: "INBOX" },
+            Place { key: "SENT", remote: "Sent", role: .Sent, name: "Sent" },
+        ], false, eight_days)?
+        assert get_int(mut db, "SELECT count(*) FROM places WHERE account='acct' AND role='sent'", [])? == cached_before
+        assert has_row(mut db, "SELECT 1 FROM imap_sent_retry WHERE op = ?1 AND tries = 0 AND next_ms = 0 AND reason = ''", [.Int(p_cap.id)])?
+        assert sent_filing_due(mut db, "acct", eight_days)?
+        let .Some(jcap) = sent_filing_next(mut db, "acct", eight_days)? else { assert false; return }
+        assert jcap.id == p_cap.id && jcap.tries == 0
+    }
+}

@@ -637,7 +637,7 @@ fn imapw_parse_search(line: [u8], after_kw: u64, limits: ImapLimits) -> ImapResp
         }
         ids.push(uid)
     }
-    .Search(ids)
+    .Search { tag: .None, ids }
 }
 
 fn imapw_parse_esearch(segs: Vec<ImapwSeg>, after_kw: u64, limits: ImapLimits) -> ImapResponse {
@@ -646,29 +646,31 @@ fn imapw_parse_esearch(segs: Vec<ImapwSeg>, after_kw: u64, limits: ImapLimits) -
         return .Skipped("unknown")
     }
     let c: ImapwCursor = ImapwCursor { seg: 0, pos: after_kw }
+    let tag: Option<str> = .None
     imapw_skip_spaces(segs, mut c)
     if imapw_at_end(segs, c) {
-        return .Search([])
+        return .Search { tag, ids: [] }
     }
     if c.pos + 5 <= segs[c.seg].line.len() && scan_is(segs[c.seg].line, c.pos, c.pos + 5, "(TAG ") {
         c.pos += 5
         imapw_skip_spaces(segs, mut c)
-        if imapw_read_astring(segs, mut c) is .None {
+        let .Some(corr) = imapw_read_astring(segs, mut c) else {
             return .Skipped("search")
         }
+        tag = .Some(corr)
         imapw_skip_spaces(segs, mut c)
         if !imapw_eat_byte(segs, mut c, ')') {
             return .Skipped("search")
         }
         if imapw_at_end(segs, c) {
-            return .Search([])
+            return .Search { tag, ids: [] }
         }
         if !imapw_eat_byte(segs, mut c, ' ') {
             return .Skipped("search")
         }
         imapw_skip_spaces(segs, mut c)
         if imapw_at_end(segs, c) {
-            return .Search([])
+            return .Search { tag, ids: [] }
         }
     }
     if c.seg + 1 != segs.len() {
@@ -728,7 +730,7 @@ fn imapw_parse_esearch(segs: Vec<ImapwSeg>, after_kw: u64, limits: ImapLimits) -
     if seen_count is .Some(cnt) && cnt != ids.len() {
         return .Skipped("search")
     }
-    .Search(ids)
+    .Search { tag, ids }
 }
 
 fn imapw_parse_vanished(line: [u8], after_kw: u64) -> ImapResponse {
@@ -1478,4 +1480,49 @@ pub fn imap_internal_date_ms(text: str) -> Option<i64> {
     let offset_secs: i64 = zh.to_i64() * 3600 + zm.to_i64() * 60
     let utc_secs: i64 = if sign == '+' { local_secs - offset_secs } else { local_secs + offset_secs }
     .Some(utc_secs * 1000)
+}
+
+fn imapw_push_2(mut out: str, n: u64) {
+    if n < 10 { out.push("0") }
+    out.push_u64(n)
+}
+
+/// Format milliseconds since 1970-01-01T00:00:00Z as an unquoted RFC 3501 UTC INTERNALDATE
+/// (`"DD-Mon-YYYY HH:MM:SS +0000"`, matching `imap_internal_date_ms`). Returns `.None` outside
+/// years 1900..=9999.
+pub fn imap_format_internal_date(ms: i64) -> Option<str> {
+    if ms < -2208988800000 || ms >= 253402300800000 { return .None }
+    let q: i64 = ms / 86400000
+    let r: i64 = ms % 86400000
+    let days: i64 = if r < 0 { q - 1 } else { q }
+    let day_ms: i64 = if r < 0 { r + 86400000 } else { r }
+    let z: i64 = days + 719468
+    let era: i64 = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe: i64 = z - era * 146097
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy: i64 = doe - (yoe * 365 + yoe / 4 - yoe / 100)
+    let mp: i64 = (doy * 5 + 2) / 153
+    let d: i64 = doy - (mp * 153 + 2) / 5 + 1
+    let m: i64 = if mp < 10 { mp + 3 } else { mp - 9 }
+    let jan_feb: i64 = if m <= 2 { 1 } else { 0 }
+    let y: i64 = yoe + era * 400 + jan_feb
+    if d < 1 || d > 31 || y < 1900 || y > 9999 { return .None }
+    let day_secs: u64 = (day_ms / 1000).to_u64()
+    let hh: u64 = day_secs / 3600
+    let mm: u64 = (day_secs % 3600) / 60
+    let ss: u64 = day_secs % 60
+    let out: str = ""
+    imapw_push_2(mut out, d.to_u64())
+    out.push("-")
+    out.push(queryt_month_name(m))
+    out.push("-")
+    out.push_u64(y.to_u64())
+    out.push(" ")
+    imapw_push_2(mut out, hh)
+    out.push(":")
+    imapw_push_2(mut out, mm)
+    out.push(":")
+    imapw_push_2(mut out, ss)
+    out.push(" +0000")
+    .Some(out)
 }

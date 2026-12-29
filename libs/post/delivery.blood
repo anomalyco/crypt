@@ -381,5 +381,149 @@ pub fn dl_seen(mut db: sqlite.Db, account: str, mid: str, rid: i64, key: str, no
             [.Int(id), .Text(entry), .Text(key.clone()), .Text(conversation), .UInt(now_ms)])?
         dl_retire(mut db, id, now_ms)?
     }
+    exec(mut db, "DELETE FROM imap_sent_retry WHERE op = ?1", [.Int(id)])?
     true
+}
+
+/// Maximum counted attempts before a failing IMAP Sent upload stops retrying automatically.
+pub const SENT_FILING_MAX_TRIES: i64 = 20
+/// Maximum pending Sent uploads processed in one IMAP flush turn.
+pub const SENT_FILING_BATCH: u64 = 16
+/// Matches `provider.IMAP_DRAFT_MAX` (25 MiB) so oversized originals are never loaded for APPEND.
+pub const SENT_FILING_MAX_BYTES: i64 = 26_214_400
+pub const SENT_FILING_MIN_BACKOFF_MS: u64 = 60_000
+pub const SENT_FILING_MAX_BACKOFF_MS: u64 = 21_600_000
+
+/// One accepted SMTP submission whose retained raw MIME bytes await confirmation or APPEND in Sent.
+pub struct SentFilingJob {
+    id: i64
+    account: str
+    mid: str
+    sender: str
+    date_ms: i64
+    tries: i64
+    raw: Vec<u8>
+}
+
+/// Outcome of one attempt to confirm or append an accepted message in the server's Sent folder.
+@derive(Eq, Show)
+pub enum SentFilingOutcome {
+    /// Confirmed in Sent (already present, or APPEND answered OK). `remote` is the provider copy
+    /// key when known (`APPENDUID` or matched search hit), else `""`.
+    Confirmed { remote: str }
+    /// Transient fault, failed search, or uncertain APPEND; retry after backoff.
+    Defer { reason: str, delay_ms: u64, count_try: bool }
+    /// Refused APPEND or unfileable message/mailbox; back off exponentially (or stop at once when
+    /// `terminal` is true). Never changes `outbox.state`.
+    Refused { reason: str, terminal: bool }
+}
+
+/// Exponential backoff for IMAP Sent filing: 1 minute doubling up to 6 hours.
+pub fn sent_filing_backoff_ms(tries: i64) -> u64 {
+    let delay: u64 = SENT_FILING_MIN_BACKOFF_MS
+    let step: i64 = 1
+    while step < tries && delay < SENT_FILING_MAX_BACKOFF_MS {
+        delay = std.num.min<u64>(delay * 2, SENT_FILING_MAX_BACKOFF_MS)
+        step += 1
+    }
+    delay
+}
+
+priv fn sf_cutoff_ms(now_ms: u64) -> i64 {
+    if now_ms > PRUNE_RETENTION_MS { (now_ms - PRUNE_RETENTION_MS).to_i64() } else { 0 }
+}
+
+priv const sf_ELIGIBLE: str = "FROM outbox o
+    JOIN remotes rm ON rm.account = o.account AND rm.provider = 'imap' AND rm.enabled = 1
+    JOIN messages m ON m.account = o.account AND m.id = o.filed
+    JOIN message_source s ON s.rid = m.rid
+    LEFT JOIN imap_sent_retry r ON r.op = o.id
+    WHERE o.account = ?1
+      AND o.state = 'accepted'
+      AND o.filing = 'pending'
+      AND (r.op IS NOT NULL OR coalesce(o.settled_ms, o.due_ms) >= ?2)
+      AND length(s.raw) > 0 AND length(s.raw) <= ?3
+      AND coalesce(r.tries, 0) < ?4
+      AND NOT EXISTS (SELECT 1 FROM send_checks k WHERE k.op = o.id)"
+
+priv const sf_HAS_SENT_PLACE: str = "AND (EXISTS (SELECT 1 FROM places p WHERE p.account = o.account AND p.role = 'sent')
+      OR NOT EXISTS (SELECT 1 FROM places p WHERE p.account = o.account))"
+
+/// Whether `account` has an accepted IMAP submission due to be checked/appended in Sent, and
+/// either a known Sent place or an as-yet-unsynced folder list (avoiding IMAP opens when a synced
+/// account has no Sent folder).
+pub fn sent_filing_due(mut db: sqlite.Db, account: str, now_ms: u64) -> bool
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    has_row(mut db, "SELECT 1 ${sf_ELIGIBLE} ${sf_HAS_SENT_PLACE} AND coalesce(r.next_ms, 0) <= ?5 LIMIT 1",
+        [.Text(account.clone()), .Int(sf_cutoff_ms(now_ms)), .Int(SENT_FILING_MAX_BYTES),
+         .Int(SENT_FILING_MAX_TRIES), .UInt(now_ms)])?
+}
+
+/// Earliest UTC ms at which `account` has an eligible Sent filing attempt, or `.None`.
+pub fn sent_filing_wake(mut db: sqlite.Db, account: str, now_ms: u64) -> Option<u64>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let due: Option<i64> = find_int(mut db, "SELECT min(coalesce(r.next_ms, 0)) ${sf_ELIGIBLE} ${sf_HAS_SENT_PLACE}",
+        [.Text(account.clone()), .Int(sf_cutoff_ms(now_ms)), .Int(SENT_FILING_MAX_BYTES),
+         .Int(SENT_FILING_MAX_TRIES)])?
+    let .Some(ms) = due else { return .None }
+    .Some(if ms <= 0 { now_ms } else { ms.to_u64() })
+}
+
+/// Next accepted IMAP submission due for Sent filing on an already-open IMAP connection.
+pub fn sent_filing_next(mut db: sqlite.Db, account: str, now_ms: u64) -> Option<SentFilingJob>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT o.id, o.mid, m.address, coalesce(o.date_ms, m.date, 0), coalesce(r.tries, 0), s.raw
+        ${sf_ELIGIBLE} AND coalesce(r.next_ms, 0) <= ?5 ORDER BY o.id LIMIT 1")?
+    defer { let _ = try st.close() }
+    bind(mut st, [.Text(account.clone()), .Int(sf_cutoff_ms(now_ms)), .Int(SENT_FILING_MAX_BYTES),
+                  .Int(SENT_FILING_MAX_TRIES), .UInt(now_ms)])?
+    if !st.step()? { return .None }
+    .Some(SentFilingJob {
+        id: st.int(0)?,
+        account: account.clone(),
+        mid: st.text(1)?,
+        sender: st.text(2)?,
+        date_ms: st.int(3)?,
+        tries: st.int(4)?,
+        raw: st.blob(5)?,
+    })
+}
+
+/// Records the outcome of one Sent filing attempt in its own transaction. Never alters
+/// `outbox.state` or re-queues an already-accepted SMTP submission.
+pub fn sent_filing_settle(mut db: sqlite.Db, id: i64, outcome: SentFilingOutcome, now_ms: u64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, true)?
+    errdefer rollback_quiet(mut db)
+    match outcome {
+        .Confirmed { remote } => {
+            exec(mut db, "UPDATE outbox SET filing = 'confirmed', remote = coalesce(remote, nullif(?2, ''))
+                WHERE id = ?1 AND state = 'accepted' AND filing = 'pending'",
+                [.Int(id), .Text(remote.clone())])?
+            exec(mut db, "DELETE FROM imap_sent_retry WHERE op = ?1", [.Int(id)])?
+        },
+        .Defer { reason, delay_ms, count_try } => {
+            if has_row(mut db, "SELECT 1 FROM outbox WHERE id = ?1 AND state = 'accepted' AND filing = 'pending'", [.Int(id)])? {
+                let tries: i64 = find_int(mut db, "SELECT tries FROM imap_sent_retry WHERE op = ?1", [.Int(id)])? ?? 0
+                let next_tries: i64 = if count_try { tries + 1 } else { tries }
+                let raw_wait: u64 = if delay_ms > 0 { delay_ms } else { sent_filing_backoff_ms(if next_tries < 1 { 1 } else { next_tries }) }
+                let wait: u64 = std.num.max<u64>(SENT_FILING_MIN_BACKOFF_MS, std.num.min<u64>(raw_wait, SENT_FILING_MAX_BACKOFF_MS))
+                let next_ms: u64 = if next_tries >= SENT_FILING_MAX_TRIES { 0 } else { now_ms + wait }
+                exec(mut db, "INSERT INTO imap_sent_retry(op, tries, next_ms, reason) VALUES (?1, ?2, ?3, ?4)
+                    ON CONFLICT(op) DO UPDATE SET tries = excluded.tries, next_ms = excluded.next_ms, reason = excluded.reason",
+                    [.Int(id), .Int(next_tries), .UInt(next_ms), .Text(reason.clone())])?
+            }
+        },
+        .Refused { reason, terminal } => {
+            if has_row(mut db, "SELECT 1 FROM outbox WHERE id = ?1 AND state = 'accepted' AND filing = 'pending'", [.Int(id)])? {
+                let tries: i64 = find_int(mut db, "SELECT tries FROM imap_sent_retry WHERE op = ?1", [.Int(id)])? ?? 0
+                let next_tries: i64 = if terminal { SENT_FILING_MAX_TRIES } else { tries + 1 }
+                let next_ms: u64 = if next_tries >= SENT_FILING_MAX_TRIES { 0 } else { now_ms + sent_filing_backoff_ms(next_tries) }
+                exec(mut db, "INSERT INTO imap_sent_retry(op, tries, next_ms, reason) VALUES (?1, ?2, ?3, ?4)
+                    ON CONFLICT(op) DO UPDATE SET tries = excluded.tries, next_ms = excluded.next_ms, reason = excluded.reason",
+                    [.Int(id), .Int(next_tries), .UInt(next_ms), .Text(reason.clone())])?
+            }
+        },
+    }
+    tr_commit(mut db)?
 }

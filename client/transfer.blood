@@ -216,6 +216,7 @@ priv fn exchange_mail(mut db: sqlite.Db, login: SignIn, pull: bool, pick: Option
                 apply_imap(mut db, mut link, login, mut result)?
                 if login.send { deliver_smtp(mut db, login, mut result)? }
                 if result.unresolved == 0 { flush_imap_drafts(mut db, mut link, login, mut result, .All)? }
+                let _ = file_sent_imap(mut db, mut link, login)?
             }
         }
         if !pull && !login.write && login.send { deliver_smtp(mut db, login, mut result)? }

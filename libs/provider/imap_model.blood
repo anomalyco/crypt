@@ -125,8 +125,9 @@ pub enum ImapResponse {
     Expunge { seq: u32 }
     Flags { flags: Vec<str> }
     List { folder: ImapFolder }
-    /// SEARCH numbers, or an ESEARCH "ALL" set expanded; in the order sent.
-    Search { ids: Vec<u32> }
+    /// SEARCH numbers, or an ESEARCH "ALL" set expanded; in the order sent. `tag` holds the
+    /// ESEARCH `(TAG "...")` correlator when present (`.None` for `SEARCH` or untagged `ESEARCH`).
+    Search { tag: Option<str>, ids: Vec<u32> }
     Fetch { fetch: ImapFetch }
     /// QRESYNC "* VANISHED [(EARLIER)] set".
     Vanished { earlier: bool, uids: Vec<ImapRange> }
@@ -195,13 +196,30 @@ pub enum ImapCommandKind {
     FetchRaw
     Store
     Move
-    /// APPEND of a draft (`ImapSession.append_draft`).
+    /// APPEND of a message (`ImapSession.append`).
     Append
     /// UID EXPUNGE of one UID (`ImapSession.uid_expunge`).
     Expunge
     /// RFC 2177 IDLE.
     Idle
     Logout
+}
+
+/// Which kind of message an IMAP `APPEND` stores, choosing its flag list.
+@derive(Copy, Eq, Show)
+pub enum ImapAppendKind {
+    /// Stored as a draft: `(\Seen \Draft)`.
+    Draft
+    /// Stored as a sent message: `(\Seen)`.
+    Sent
+}
+
+/// The RFC 3501 parenthesized flag list for `kind`.
+pub fn ImapAppendKind.flags(k: ImapAppendKind) -> str {
+    match k {
+        .Draft => "(\\Seen \\Draft)",
+        .Sent => "(\\Seen)",
+    }
 }
 
 /// RFC 2971 Section 3.1 bounds on `ID` parameter lists.
@@ -293,6 +311,9 @@ pub struct ImapDone {
     mailbox: Option<ImapMailbox> = .None
     /// Search: every number of every SEARCH line, ascending, without repeats.
     ids: Vec<u32> = []
+    /// Search: whether at least one untagged SEARCH or ESEARCH response arrived (including an
+    /// explicit empty `* SEARCH`).
+    saw_search: bool = false
     /// FETCH rows that arrived while the command ran, in order.
     fetched: Vec<ImapFetch> = []
     /// VANISHED sets that arrived while the command ran, "(EARLIER)" or live: UIDs that are no
@@ -315,10 +336,62 @@ fn imap_code_word(code: ImapCode) -> str {
     }
 }
 
+/// Whether a refusal carries an explicit message or literal size-limit response code
+/// (RFC 4469 / RFC 7888 / RFC 7889 `TOOBIG`, or `MAXSIZE`).
+pub fn imap_too_big(code: ImapCode) -> bool {
+    let word: str = imap_code_word(code)
+    word == "TOOBIG" || word == "MAXSIZE"
+}
+
+/// Whether an APPEND refusal reports a permanent message-size limit: an explicit `TOOBIG` or
+/// `MAXSIZE` code, or an RFC 5530 `LIMIT` / uncoded refusal whose text carries explicit
+/// per-message size wording without time-based, rate, or quota/mailbox-storage wording (checked
+/// before the generic "limit exceeded" throttle heuristic).
+pub fn imap_append_too_big(code: ImapCode, text: str) -> bool {
+    if imap_too_big(code) { return true }
+    let allowed = match code {
+        .Absent => true,
+        .Other { name, .. } => name == "LIMIT",
+        _ => false,
+    }
+    if !allowed { return false }
+    let t: str = std.text.lower(text)
+    if t.contains("rate limit") || t.contains("rate-limit") || t.contains("rate exceeded")
+        || t.contains("throttl") || t.contains("bandwidth")
+        || t.contains("hourly") || t.contains("daily") || t.contains("weekly") || t.contains("monthly")
+        || t.contains("per second") || t.contains("per minute") || t.contains("per hour") || t.contains("per day")
+        || t.contains("per-second") || t.contains("per-minute") || t.contains("per-hour") || t.contains("per-day")
+        || t.contains("/sec") || t.contains("/min") || t.contains("/hour") || t.contains("/day")
+        || t.contains("try again later") || t.contains("temporar")
+        || t.contains("quota") || t.contains("storage") || t.contains("disk")
+        || t.contains("mailbox size") || t.contains("folder size") || t.contains("account size")
+        || t.contains("queue size") {
+        return false
+    }
+    t.contains("appendlimit")
+        || t.contains("message size")
+        || t.contains("literal size")
+        || t.contains("append size")
+        || t.contains("upload size")
+        || t.contains("size limit")
+        || t.contains("message too large")
+        || t.contains("message is too large")
+        || t.contains("message too big")
+        || t.contains("message is too big")
+        || t.contains("literal too large")
+        || t.contains("literal is too large")
+        || t.contains("literal too big")
+        || t.contains("literal is too big")
+        || t.contains("exceeds maximum size")
+        || t.contains("exceeds max size")
+}
+
 /// Whether a refusal means "slow down": a THROTTLED or LIMIT code, or the usual wordings of a
-/// connection or rate limit.
+/// connection or rate limit. Explicit size (`TOOBIG`, `MAXSIZE`) and quota (`OVERQUOTA`) codes
+/// are never throttling, even when their text says "limit exceeded".
 pub fn imap_throttled(code: ImapCode, text: str) -> bool {
     let word: str = imap_code_word(code)
+    if imap_too_big(code) || word == "OVERQUOTA" { return false }
     let t: str = std.text.lower(text)
     word == "THROTTLED" || word == "LIMIT"
         || t.contains("too many connections")
@@ -344,9 +417,13 @@ pub fn imap_unavailable(code: ImapCode, text: str) -> bool {
         || t.contains("internal server error")
 }
 
-/// The failure a refusing status stands for: slow down, unavailable, or a plain refusal.
+/// The failure a refusing status stands for: size limit, slow down, unavailable, or a plain refusal.
 pub fn imap_refusal(code: ImapCode, text: str) -> ProviderError {
-    if imap_throttled(code, text) {
+    if imap_too_big(code) {
+        .Limit
+    } else if imap_code_word(code) == "OVERQUOTA" {
+        .Refused
+    } else if imap_throttled(code, text) {
         .Provider(ProviderFailure.local(.RateLimited, "rateLimited"))
     } else if imap_unavailable(code, text) {
         .Provider(ProviderFailure.local(.Unavailable, "serverUnavailable"))

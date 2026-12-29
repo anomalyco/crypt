@@ -15,6 +15,43 @@ pub fn ImapLink.drafts_folder(l: ImapLink) -> Option<ImapFolder> {
     .None
 }
 
+/// The mailbox sent mail is kept in: the first selectable folder of the link's listing that the
+/// server marks \Sent (RFC 6154), if there is one.
+pub fn ImapLink.sent_folder(l: ImapLink) -> Option<ImapFolder> {
+    for folder in l.folders {
+        if imap_folder_selectable(folder) && imap_folder_role(folder) is .Sent {
+            return .Some(folder.clone())
+        }
+    }
+    .None
+}
+
+/// Append `message` (a whole RFC 822 message) as a sent copy (`(\Seen)`) to `mailbox`, which must
+/// be a selectable folder in this link's listing (allowing a user-assigned Sent folder as well as
+/// an advertised `\Sent` folder). `date` is an optional Unix-millisecond UTC `INTERNALDATE`.
+/// `UIDPLUS` is not required: returns `.Named` on `APPENDUID`, `.Unnamed` on a plain tagged `OK`,
+/// and `.Uncertain` if the literal left and no completion was read. Never creates a mailbox.
+pub fn ImapLink.sent_append(mut l: ImapLink, mailbox: str, date: Option<i64>, message: [u8]) -> ImapAppended needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if !l.alive() { fail imapd_cause(l) }
+    if !imap_query_folder(l.folders, mailbox) { fail .Gone }
+    imap_sent_fits(l.session.capabilities(), message)?
+    let by: u64 = wire_deadline(std.sys.Clock.now(), l.wire.total_ms)
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(message)
+    let flow: ImapSentAppend = ImapSentAppend.new(mailbox, date, move bytes)
+    loop {
+        let step: Option<ImapAppended> = try {
+            flow.step(mut l.session)?
+        } catch {
+            e => fail imapd_refine(l, e),
+        }
+        match step {
+            .Some(appended) => break appended,
+            .None => imapd_turn(mut l, by),
+        }
+    }
+}
+
 /// Fails unless `mailbox` is, byte for byte, a selectable folder of the link's listing that the
 /// server marks \Drafts: `.Gone` when it is not listed, `.Unsupported` when it is listed as
 /// something else. No draft operation reaches into any other mailbox.

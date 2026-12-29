@@ -56,11 +56,13 @@ fn imapdf_lost(done: ImapDone) -> bool fails { ProviderError } {
     if done.fault is .Some(e) {
         if e == ProviderError.Uncertain { return true }
         if e == ProviderError.NotSent { fail .NotSent }
+        if e == ProviderError.Protocol { fail .Protocol }
     }
     // A completion was read. Its status is the server's word on the write, whatever an
     // untagged NO said while the command ran.
     if done.status is .Ok { return false }
     if done.code is .TryCreate { fail .Gone }
+    if done.kind == .Append && imap_append_too_big(done.code, done.text) { fail .Limit }
     if done.fault is .Some(e) { fail e.clone() }
     fail imap_refusal(done.code, done.text)
 }
@@ -240,11 +242,24 @@ pub fn ImapDraftAppend.new(mailbox: str, move message: Vec<u8>) -> ImapDraftAppe
     ImapDraftAppend { mailbox: mailbox.clone(), message: move message }
 }
 
+/// Whether a sent message can be appended on a session advertising `caps`, decided before
+/// anything is sent. Unlike `imap_draft_fits`, `UIDPLUS` is not required: a tagged `OK` without
+/// `APPENDUID` still confirms the copy is stored.
+pub fn imap_sent_fits(caps: Vec<str>, message: [u8]) fails { ProviderError } {
+    let n: u64 = message.len()
+    if n == 0 { fail .Protocol }
+    if n > IMAP_DRAFT_MAX { fail .Limit }
+    if std.bytes.find_byte(message, 0, n, 0) < n { fail .Unsupported }
+    if imap_append_limit(caps) is .Some(limit) && n > limit {
+        fail .Provider(ProviderFailure.local(.Limit, "appendLimit"))
+    }
+}
+
 fn imapdf_appended(done: ImapDone) -> ImapAppended fails { ProviderError } {
     if imapdf_lost(done)? { return .Uncertain }
     match done.code {
-        // A UID that reads as "*" names no message.
-        .AppendUid { validity, uid } => if uid == IMAP_STAR { .Unnamed } else { .Named { validity, uid } },
+        // A zero UID/UIDVALIDITY or a UID that reads as "*" names no message.
+        .AppendUid { validity, uid } => if validity == 0 || uid == 0 || uid == IMAP_STAR { .Unnamed } else { .Named { validity, uid } },
         _ => .Unnamed,
     }
 }
@@ -257,6 +272,41 @@ pub fn ImapDraftAppend.step(mut f: ImapDraftAppend, mut s: ImapSession) -> Optio
                 imap_draft_fits(s.capabilities(), f.message)?
                 if !imapdf_free(mut s)? { return .None }
                 s.append_draft(f.mailbox, f.message)?
+                f.message = []
+                f.stage = .Writing
+            },
+            .Writing => {
+                let .Some(done) = imapdf_wait(mut s)? else { return .None }
+                f.stage = .Done
+                return .Some(imapdf_appended(done)?)
+            },
+            .Done => fail .Protocol,
+        }
+    }
+    .None
+}
+
+/// Write one sent message into a mailbox: `APPEND mailbox (\Seen) ["date-time"] {n}`, the bytes
+/// once the server asks for them, then its optional `APPENDUID`. Never creates a mailbox
+/// (`TRYCREATE` fails `.Gone`) and never sends the message twice.
+pub struct ImapSentAppend {
+    mailbox: str
+    date: Option<i64>
+    message: Vec<u8>
+    stage: ImapdfAppendStage = .Start
+}
+
+pub fn ImapSentAppend.new(mailbox: str, date: Option<i64>, move message: Vec<u8>) -> ImapSentAppend {
+    ImapSentAppend { mailbox: mailbox.clone(), date, message: move message }
+}
+
+pub fn ImapSentAppend.step(mut f: ImapSentAppend, mut s: ImapSession) -> Option<ImapAppended> fails { ProviderError } {
+    while true {
+        match f.stage {
+            .Start => {
+                imap_sent_fits(s.capabilities(), f.message)?
+                if !imapdf_free(mut s)? { return .None }
+                s.append(f.mailbox, .Sent, f.date, f.message)?
                 f.message = []
                 f.stage = .Writing
             },
