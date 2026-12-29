@@ -132,11 +132,11 @@ fn wf_note_labels(mut db: sqlite.Db, op: i64, moved_to: str, it: wf_Item, now_ms
     for cp in copies {
         let put: Option<i64> = .None
         for label in gained {
-            wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, alone, "inbox", label, cp.place, now_ms)?
+            wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, alone, .Inbox, label, cp.place, now_ms)?
             put = .Some(db.last_insert_rowid())
         }
         for label in lost {
-            wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, put, "archive", label, cp.place, now_ms)?
+            wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, put, .Archive, label, cp.place, now_ms)?
         }
     }
 }
@@ -152,7 +152,7 @@ fn wf_note_move(mut db: sqlite.Db, op: i64, verb: str, dest: str, scope_id: str,
     let mv: wf_Move = wf_move(mut db, it.account, it.rid, scope_box, wf_derived(sc.role), to.place, dest_box)?
     let alone: Option<i64> = .None
     for source in mv.sources {
-        wi_insert_intent(mut db, op, it.rid, it.account, source.cid, false, alone, "move", to.place, source.place, now_ms)?
+        wi_insert_intent(mut db, op, it.rid, it.account, source.cid, false, alone, .Move, to.place, source.place, now_ms)?
     }
 }
 

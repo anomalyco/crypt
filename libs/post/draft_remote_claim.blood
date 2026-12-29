@@ -18,8 +18,8 @@ pub struct dj_Row {
     id: i64 = 0
     draft: str = ""
     account: str = ""
-    state: str = "local"
-    claim: str = ""
+    state: DraftJobStatus = .Local
+    claim: Option<DraftWork> = .None
     uncertain: bool = false
     attempt: i64 = 0
     claimed_rev: i64 = 0
@@ -47,8 +47,8 @@ pub fn dj_row(st: sqlite.Stmt) -> dj_Row needs { sqlite.SqliteSys } fails { sqli
         id: st.int(0)?,
         draft: st.text(1)?,
         account: st.text(2)?,
-        state: st.text(3)?,
-        claim: st.text(4)?,
+        state: dj_parse_state(st.text(3)?)?,
+        claim: dj_parse_claim(st.text(4)?)?,
         uncertain: st.int(5)? != 0,
         attempt: st.int(6)?,
         claimed_rev: st.int(7)?,
@@ -232,7 +232,7 @@ fn dj_locate(mut db: sqlite.Db, account: str, mut target: DraftTarget) needs { s
 fn dj_target_save(mut db: sqlite.Db, account: str, row: dj_Row) -> DraftTarget needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     let target: DraftTarget = DraftTarget {}
     // A copy the provider said is gone is not looked for again: a kept save makes a new one.
-    if row.state == "deleted" { return target }
+    if row.state is .Deleted { return target }
     if row.entry.len() > 0 {
         target.server = row.server.clone()
         target.saved_remote = row.saved_remote.clone()
@@ -247,7 +247,7 @@ fn dj_target_save(mut db: sqlite.Db, account: str, row: dj_Row) -> DraftTarget n
         target.entry = st.text(0)?
         target.look = st.text(1)?
     }
-    if row.state == "conflict" && row.keep {
+    if row.state is .Conflict && row.keep {
         target.server = row.server.clone()
         target.known = row.other.clone()
         target.known_ms = row.remote_ms
@@ -264,11 +264,16 @@ fn dj_target_retire(mut db: sqlite.Db, account: str, row: dj_Row, entry: str, lo
     let target: DraftTarget = DraftTarget { entry: entry.clone() }
     if row.entry != entry {
         target.look = look.clone()
-    } else if row.state != "conflict" && row.state != "deleted" && row.state != "sent" {
-        target.server = row.server.clone()
-        target.saved_remote = row.saved_remote.clone()
-        target.size = row.size
-        target.hash = row.hash.clone()
+    } else {
+        match row.state {
+            .Local | .Saved | .Off => {
+                target.server = row.server.clone()
+                target.saved_remote = row.saved_remote.clone()
+                target.size = row.size
+                target.hash = row.hash.clone()
+            },
+            .Conflict | .Deleted | .Sent | .Retired => (),
+        }
     }
     dj_locate(mut db, account, mut target)?
     target
@@ -353,7 +358,7 @@ fn dj_claim_retire(mut db: sqlite.Db, account: str, home: dj_Home, now_ms: u64) 
     for item in waiting {
         if !dj_ripe(item, now_ms) { continue }
         let row: dj_Row = dj_of_draft(mut db, item.draft)?
-        if row.claim.len() > 0 || row.uncertain || !dj_wait_over(row.next_ms, now_ms) { continue }
+        if row.claim is .Some(_) || row.uncertain || !dj_wait_over(row.next_ms, now_ms) { continue }
         if row.attempt == 9223372036854775807 { fail Fault { kind: .Storage } }
         let attempt: i64 = row.attempt + 1
         let id: i64 = row.id
@@ -432,19 +437,21 @@ pub fn dj_pending(mut db: sqlite.Db, account: str, limit: u64) -> Vec<DraftJob> 
     let home: dj_Home = dj_home(mut db, account)?
     let out: Vec<DraftJob> = []
     for row in rows {
-        let save: bool = row.claim == "save"
-        let target: DraftTarget = if save {
-            dj_target_save(mut db, account, row)?
-        } else {
-            let look: str = find_text(mut db, "SELECT look FROM draft_continues WHERE account = ?1 AND entry = ?2",
-                [.Text(account.clone()), .Text(row.target.clone())])? ?? ""
-            dj_target_retire(mut db, account, row, row.target, look)?
+        let .Some(work) = row.claim else { fail bad_durable("draft_remote.claim", "") }
+        let save: bool = work is .Save
+        let target: DraftTarget = match work {
+            .Save => dj_target_save(mut db, account, row)?,
+            .Retire => {
+                let look: str = find_text(mut db, "SELECT look FROM draft_continues WHERE account = ?1 AND entry = ?2",
+                    [.Text(account.clone()), .Text(row.target.clone())])? ?? ""
+                dj_target_retire(mut db, account, row, row.target, look)?
+            },
         }
         out.push(DraftJob {
             id: row.id,
             attempt: row.attempt,
             account: account.clone(),
-            work: if save { DraftWork.Save } else { DraftWork.Retire },
+            work,
             uncertain: row.uncertain,
             draft: row.draft.clone(),
             revision: if save { row.claimed_rev } else { 0 },
@@ -462,17 +469,22 @@ pub fn dj_pending(mut db: sqlite.Db, account: str, limit: u64) -> Vec<DraftJob> 
 /// and not in doubt, the account may still change its mail, and the job's reason holds.
 pub fn dj_stands(mut db: sqlite.Db, id: i64, attempt: i64, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     let .Some(row) = dj_load(mut db, id)? else { return false }
-    if attempt < 1 || attempt != row.attempt || row.claim.len() == 0 || row.uncertain { return false }
+    let .Some(work) = row.claim else { return false }
+    if attempt < 1 || attempt != row.attempt || row.uncertain { return false }
     if !(dj_bar(mut db, row.account)? is .None) { return false }
-    if row.claim == "save" {
-        // A newer revision than the claimed one is no reason to stop: what was frozen is
-        // still the draft's, and the newer one goes with the next claim.
-        return has_row(mut db, "SELECT 1 FROM drafts WHERE id = ?1 AND account = ?2 AND state = 'open' AND revision >= ?3",
-            [.Text(row.draft.clone()), .Text(row.account.clone()), .Int(row.claimed_rev)])?
+    match work {
+        .Save => {
+            // A newer revision than the claimed one is no reason to stop: what was frozen is
+            // still the draft's, and the newer one goes with the next claim.
+            has_row(mut db, "SELECT 1 FROM drafts WHERE id = ?1 AND account = ?2 AND state = 'open' AND revision >= ?3",
+                [.Text(row.draft.clone()), .Text(row.account.clone()), .Int(row.claimed_rev)])?
+        },
+        .Retire => {
+            let waiting: Vec<DraftCleanup> = continued_cleanup(mut db, row.account)?
+            for item in waiting {
+                if item.entry == row.target && item.draft == row.draft { return dj_ripe(item, now_ms) }
+            }
+            false
+        },
     }
-    let waiting: Vec<DraftCleanup> = continued_cleanup(mut db, row.account)?
-    for item in waiting {
-        if item.entry == row.target && item.draft == row.draft { return dj_ripe(item, now_ms) }
-    }
-    false
 }

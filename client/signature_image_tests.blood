@@ -103,7 +103,7 @@ test "signature image is frozen on Send Later, with the same sender and revision
         let .Some(source) = letter.encode(mail) else { assert false; return }
         let accepted = post.Delivered.Accepted { remote: "", thread: "", source }
         let state = post.dl_settle(mut db, op, p.attempt, accepted, now + 62000)?
-        assert state.state == "accepted"
+        assert state.state == .Accepted
         let sent = post.find_text(mut db, "SELECT html FROM messages WHERE mid = ?1", [.Text(p.mid.clone())])?
         assert (sent ?? "").contains("cid:signature-")
         // Malformed frozen JSON in outbox does not throw SQLite json_remove error.

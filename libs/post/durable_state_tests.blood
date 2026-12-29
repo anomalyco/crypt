@@ -1,0 +1,433 @@
+namespace post
+
+const DS_NOW: u64 = 1_800_000_000_000
+
+priv fn ds_db() -> sqlite.Db needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let db = sqlite.Db.open_memory()?
+    errdefer { sqlite.Db.close(move db) ?? () }
+    init(mut db)?
+    let _ = account_put(mut db, Remote {
+        account: "g", kind: .Gmail, address: "me@example.invalid", owner: "Me", name: "Me",
+    }, DS_NOW)?
+    transfer_options(mut db, "g", true, true)?
+    let _ = sy_places(mut db, "g", [
+        Place { key: "INBOX", remote: "INBOX", role: .Inbox, name: "Inbox" },
+        Place { key: "SENT", remote: "SENT", role: .Sent, name: "Sent" },
+    ], true, DS_NOW)?
+    db
+}
+
+priv fn ds_draft(mut db: sqlite.Db, id: str) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    exec(mut db, "INSERT INTO drafts(id, account, revision, mode, state, recipients, subject, body, saved_ms)
+        VALUES (?1, 'g', 1, 'new', 'open', ?3, 'Sub', 'Body', ?2)",
+        [.Text(id.clone()), .UInt(DS_NOW), .Text("[\"to@example.invalid\"]")])?
+}
+
+test "durable state enums round-trip every variant and reject invalid strings" {
+    let verbs: [IntentVerb; 9] = [
+        .Read, .Unread, .Star, .Unstar, .Archive, .Inbox, .Trash, .Restore, .Move,
+    ]
+    let verb_words: [str; 9] = [
+        "read", "unread", "star", "unstar", "archive", "inbox", "trash", "restore", "move",
+    ]
+    for i in 0..verbs.len() {
+        assert verbs[i].word() == verb_words[i]
+        assert intent_verb_of(verbs[i].word()) == .Some(verbs[i])
+    }
+    for bad in ["", "Read", "READ", " read", "label", "unlabel", "unknown"] {
+        assert intent_verb_of(bad) is .None
+    }
+
+    let intents: [IntentStatus; 8] = [
+        .Queued, .Sending, .Uncertain, .Done, .Conflict, .Gone, .Denied, .Canceled,
+    ]
+    let intent_words: [str; 8] = [
+        "queued", "sending", "uncertain", "done", "conflict", "gone", "denied", "canceled",
+    ]
+    for i in 0..intents.len() {
+        assert intents[i].word() == intent_words[i]
+        assert IntentStatus.parse(intents[i].word()) == .Some(intents[i])
+    }
+    for bad in ["", "Queued", "DONE", "queued ", "cancelled", "rejected", "unknown"] {
+        assert IntentStatus.parse(bad) is .None
+    }
+
+    let outbox: [OutboxState; 8] = [
+        .Held, .Scheduled, .Submitting, .Uncertain, .Unconfirmed, .Accepted, .Rejected, .Canceled,
+    ]
+    let outbox_words: [str; 8] = [
+        "held", "scheduled", "submitting", "uncertain", "unconfirmed", "accepted", "rejected", "canceled",
+    ]
+    for i in 0..outbox.len() {
+        assert outbox[i].word() == outbox_words[i]
+        assert OutboxState.parse(outbox[i].word()) == .Some(outbox[i])
+    }
+    for bad in ["", "Held", "ACCEPTED", " held", "cancelled", "sending", "queued", "unknown"] {
+        assert OutboxState.parse(bad) is .None
+    }
+
+    let filings: [FilingState; 3] = [FilingState.None, .Pending, .Confirmed]
+    let filing_words: [str; 3] = ["none", "pending", "confirmed"]
+    for i in 0..filings.len() {
+        assert filings[i].word() == filing_words[i]
+        assert FilingState.parse(filings[i].word()) == .Some(filings[i])
+    }
+    for bad in ["", "None", "PENDING", "deciding", "filing", "uncertain", "unknown"] {
+        assert FilingState.parse(bad) is .None
+    }
+
+    let drafts: [DraftJobStatus; 7] = [
+        .Local, .Saved, .Conflict, .Deleted, .Sent, .Off, .Retired,
+    ]
+    let draft_words: [str; 7] = [
+        "local", "saved", "conflict", "deleted", "sent", "off", "retired",
+    ]
+    for i in 0..drafts.len() {
+        assert drafts[i].word() == draft_words[i]
+        assert DraftJobStatus.parse(drafts[i].word()) == .Some(drafts[i])
+        if drafts[i] is .Retired {
+            let rejected = try { let _ = dj_parse_state("retired")?; false }
+                catch { sqlite.SqliteError { kind: .Corrupt, .. } => true, _ => false }
+            assert rejected
+        } else {
+            assert dj_parse_state(drafts[i].word())? == drafts[i]
+        }
+    }
+    for bad in ["", "Local", "SAVED", "saving", "pending", "waiting", "unknown"] {
+        assert DraftJobStatus.parse(bad) is .None
+        let rejected = try { let _ = dj_parse_state(bad)?; false }
+            catch { sqlite.SqliteError { kind: .Corrupt, .. } => true, _ => false }
+        assert rejected
+    }
+
+    let works: [DraftWork; 2] = [.Save, .Retire]
+    let work_words: [str; 2] = ["save", "retire"]
+    for i in 0..works.len() {
+        assert works[i].word() == work_words[i]
+        assert DraftWork.parse(works[i].word()) == .Some(works[i])
+        assert dj_parse_claim(works[i].word())? == .Some(works[i])
+    }
+    assert dj_parse_claim("")? is .None
+    assert DraftWork.parse("") is .None
+    for bad in ["Save", "RETIRE", " save", "delete", "none", "unknown"] {
+        assert DraftWork.parse(bad) is .None
+        let rejected = try { let _ = dj_parse_claim(bad)?; false }
+            catch { sqlite.SqliteError { kind: .Corrupt, .. } => true, _ => false }
+        assert rejected
+    }
+}
+
+test "outbox state transitions, filing states, and corrupt row rejection" {
+    provide { sqlite.SqliteSys } {
+        let db = ds_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+
+        ds_draft(mut db, "d1")?
+        let due = DS_NOW + 60_000
+        let _ = run(mut db, "{\"SendLater\":{\"id\":\"d1\",\"revision\":1,\"at_ms\":${due}}}", DS_NOW)?
+        let .Some(p1) = dl_claim_next(mut db, "g", due)? else { assert false; return }
+        let s0 = dl_state(mut db, p1.id)?
+        assert s0.state == .Submitting && s0.filing == FilingState.None
+
+        // Submitting -> Unconfirmed is disallowed (must go through Uncertain).
+        let skip_stale = try { let _ = dl_settle(mut db, p1.id, p1.attempt, .Unconfirmed, due)?; false }
+            catch { Fault { kind: .Stale, .. } => true, _ => false }
+        assert skip_stale
+
+        let s1 = dl_settle(mut db, p1.id, p1.attempt, .Uncertain, due + 10)?
+        assert s1.state == .Uncertain
+        let s2 = dl_settle(mut db, p1.id, p1.attempt, .Unconfirmed, due + 20)?
+        assert s2.state == .Unconfirmed
+        // Late acceptance without a remote id settles as Accepted with Pending filing.
+        let s3 = dl_settle(mut db, p1.id, p1.attempt, .Accepted { remote: "", thread: "", source: [] }, due + 30)?
+        assert s3.state == .Accepted && s3.filing == .Pending
+        // Idempotent repeat acceptance keeps state.
+        let s3b = dl_settle(mut db, p1.id, p1.attempt, .Accepted { remote: "", thread: "", source: [] }, due + 40)?
+        assert s3b.state == .Accepted && s3b.filing == .Pending
+
+        // Acceptance with a remote id marks filing Confirmed.
+        ds_draft(mut db, "d2")?
+        let _ = run(mut db, "{\"SendLater\":{\"id\":\"d2\",\"revision\":1,\"at_ms\":${due}}}", DS_NOW)?
+        let .Some(p2) = dl_claim_next(mut db, "g", due)? else { assert false; return }
+        let s4 = dl_settle(mut db, p2.id, p2.attempt, .Accepted { remote: "gm-sent-2", thread: "t2", source: [] }, due + 50)?
+        assert s4.state == .Accepted && s4.filing == .Confirmed
+
+        // Wire JSON preserves exact lowercase state and filing strings.
+        let wire = run(mut db, "{\"Outgoing\":${p2.id}}", due + 60)?
+        assert wire.contains("\"state\":\"accepted\"") && wire.contains("\"filing\":\"confirmed\"")
+
+        // Unexpected outbox.state and outbox.filing fail with Storage instead of mapping to a valid state.
+        exec(mut db, "INSERT INTO outbox (account, draft, frozen, sender, state, due_ms, mid, reply, created_ms, filing)
+            VALUES ('g', 'bad1', '{}', 'me@example.invalid', 'bogus', 0, 'bad1@example.invalid', 0, 1, 'none')", [])?
+        let bad_id = db.last_insert_rowid()
+        let bad_state = try { let _ = dl_state(mut db, bad_id)?; false }
+            catch { Fault { kind: .Storage, .. } => true, _ => false }
+        assert bad_state
+        assert run(mut db, "{\"Outgoing\":${bad_id}}", due + 60)?.contains("\"err\":\"Storage\"")
+
+        exec(mut db, "UPDATE outbox SET state = 'accepted', filing = 'bogus' WHERE id = ?1", [.Int(bad_id)])?
+        let bad_filing = try { let _ = dl_state(mut db, bad_id)?; false }
+            catch { Fault { kind: .Storage, .. } => true, _ => false }
+        assert bad_filing
+        assert run(mut db, "{\"ListOutgoing\":\"g\"}", due + 60)?.contains("\"err\":\"Storage\"")
+
+        // A due scheduled or held row with a corrupt filing must fail dl_claim before mutating state, attempt, or name.
+        ds_draft(mut db, "d3")?
+        let _ = run(mut db, "{\"SendLater\":{\"id\":\"d3\",\"revision\":1,\"at_ms\":${due}}}", DS_NOW)?
+        let d3_id = get_int(mut db, "SELECT id FROM outbox WHERE draft = 'd3'", [])?
+        exec(mut db, "UPDATE outbox SET filing = 'bogus' WHERE id = ?1", [.Int(d3_id)])?
+        let sched_fail = try { let _ = dl_claim(mut db, d3_id, due)?; false }
+            catch { Fault { kind: .Storage, .. } => true, _ => false }
+        assert sched_fail
+        let next_fail = try { let _ = dl_claim_next(mut db, "g", due)?; false }
+            catch { Fault { kind: .Storage, .. } => true, _ => false }
+        assert next_fail
+        assert (find_text(mut db, "SELECT state FROM outbox WHERE id = ?1", [.Int(d3_id)])? ?? "") == "scheduled"
+        assert get_int(mut db, "SELECT attempt FROM outbox WHERE id = ?1", [.Int(d3_id)])? == 0
+        assert has_row(mut db, "SELECT 1 FROM outbox WHERE id = ?1 AND name IS NULL", [.Int(d3_id)])?
+
+        exec(mut db, "UPDATE outbox SET state = 'held', scheduled_ms = NULL WHERE id = ?1", [.Int(d3_id)])?
+        let held_fail = try { let _ = dl_claim(mut db, d3_id, due)?; false }
+            catch { Fault { kind: .Storage, .. } => true, _ => false }
+        assert held_fail
+        assert (find_text(mut db, "SELECT state FROM outbox WHERE id = ?1", [.Int(d3_id)])? ?? "") == "held"
+        assert get_int(mut db, "SELECT attempt FROM outbox WHERE id = ?1", [.Int(d3_id)])? == 0
+        assert has_row(mut db, "SELECT 1 FROM outbox WHERE id = ?1 AND name IS NULL", [.Int(d3_id)])?
+    }
+}
+
+test "intent status transitions, op ranking, and undo inversion" {
+    provide { sqlite.SqliteSys } {
+        let db = ds_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let _ = sy_apply(mut db, SyncBatch {
+            account: "g", place: "",
+            items: [.Mail { mail: SyncMail {
+                key: "gm1", mid: "gm1@example.invalid", thread: "t1",
+                sender: "S", address: "s@example.invalid", to: "me@example.invalid",
+                subject: "Sub", date: DS_NOW.to_i64(), text: "Hi", unread: true, places: ["INBOX"],
+            } }],
+            end: .Open,
+        }, DS_NOW)?
+        let .Some(rid) = message_rid(mut db, "g", "gm1")? else { assert false; return }
+        let cid = get_int(mut db, "SELECT cid FROM copies WHERE rid = ?1", [.Int(rid)])?
+
+        exec(mut db, "INSERT INTO ops(id, kind, verb, at_ms) VALUES (1, 'mail', 'read', ?1), (2, 'mail', 'star', ?1)", [.UInt(DS_NOW)])?
+        exec(mut db, "INSERT INTO op_items(op, rid, account, thread, message, unread_before, unread_after, starred_before, starred_after, boxes_before, boxes_after, outcome)
+            VALUES (1, ?1, 'g', 't1', 'gm1', 1, 0, 0, 0, '', '', 'undone'),
+                   (2, ?1, 'g', 't1', 'gm1', 0, 0, 0, 1, '', '', 'undone')", [.Int(rid)])?
+        wi_insert_intent(mut db, 1, rid, "g", cid, false, .None, .Read, "", "", DS_NOW)?
+        wi_insert_intent(mut db, 2, rid, "g", cid, false, .None, .Star, "", "", DS_NOW + 1)?
+
+        let pending = wi_pending(mut db, "g", 10)?
+        assert pending.len() == 2 && pending[0].state == .Queued && pending[0].verb == .Read
+
+        let claimed = wi_claim(mut db, "g", 10, DS_NOW + 10, DS_NOW + 10)?
+        assert claimed.len() == 1 && claimed[0].state == .Sending
+        assert wi_op_state(mut db, 1, rid, false)? == "sending"
+
+        // NotSent returns to Queued; re-claim -> Uncertain -> Done.
+        let ns = wi_settle(mut db, claimed[0].id, 1, .NotSent, Moved {}, DS_NOW + 20)?
+        assert ns.state == .Queued
+        let c2 = wi_claim(mut db, "g", 10, DS_NOW + 30, DS_NOW + 30)?
+        assert c2.len() == 1 && c2[0].attempt == 2 && c2[0].state == .Sending
+        let unc = wi_settle(mut db, c2[0].id, 2, .Uncertain, Moved {}, DS_NOW + 40)?
+        assert unc.state == .Uncertain
+        assert wi_op_state(mut db, 1, rid, false)? == "uncertain"
+        let done = wi_settle(mut db, c2[0].id, 2, .Changed, Moved {}, DS_NOW + 50)?
+        assert done.state == .Done
+        assert wi_op_state(mut db, 1, rid, false)? == "done"
+
+        // Undo cancels queued op 2 (ranking to "") and queues inverse .Unread for done op 1.
+        wi_note_undo(mut db, 2, DS_NOW + 60)?
+        assert wi_op_state(mut db, 2, rid, false)? == ""
+        wi_note_undo(mut db, 1, DS_NOW + 70)?
+        let after = wi_pending(mut db, "g", 10)?
+        assert after.len() == 1 && after[0].undo && after[0].verb == .Unread && after[0].state == .Queued
+    }
+}
+
+test "draft_remote job state and claim transitions through save and retire" {
+    provide { sqlite.SqliteSys } {
+        let db = ds_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        ds_draft(mut db, "d1")?
+
+        let .Some(job) = draft_jobs_claim(mut db, "g", DS_NOW, .All)? else { assert false; return }
+        assert job.work == .Save && job.attempt == 1
+        assert draft_job_stands(mut db, job.id, job.attempt, DS_NOW + 1)?
+
+        let unc = draft_jobs_finish(mut db, job.id, job.attempt, .Uncertain, DS_NOW + 10)?
+        assert unc.state == .Local && unc.claim == .Some(DraftWork.Save) && unc.uncertain
+        assert !draft_job_stands(mut db, job.id, job.attempt, DS_NOW + 11)?
+
+        let saved = draft_jobs_finish(mut db, job.id, job.attempt,
+            .Saved { server: "srv-1", entry: "gm-d1", remote: "", size: 0, hash: "" }, DS_NOW + 20)?
+        assert saved.state == .Saved && saved.claim is .None && !saved.uncertain
+
+        let wire = run(mut db, "{\"GetDraft\":\"d1\"}", DS_NOW + 25)?
+        assert wire.contains("\"Saved\":{\"revision\":1")
+
+        // Discard past the undo window, claim retire, and verify Retired clears the record.
+        let _ = run(mut db, "{\"DiscardDraft\":{\"id\":\"d1\",\"revision\":1}}", DS_NOW + 30)?
+        let retire_at = DS_NOW + 30 + CONTINUED_GRACE_MS + 1
+        let .Some(rjob) = draft_jobs_claim(mut db, "g", retire_at, .Retire)? else { assert false; return }
+        assert rjob.work == .Retire
+        let retired = draft_jobs_finish(mut db, rjob.id, rjob.attempt, .Retired, retire_at + 10)?
+        assert retired.state == .Retired && retired.claim is .None && !retired.uncertain
+    }
+}
+
+test "mig_copy_drafts maps known legacy draft_remote states and rejects unknown values" {
+    provide { std.sys.Host, sqlite.SqliteSys } {
+        let src = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move src) ?? () }
+        src.exec("CREATE TABLE draft_remote (
+            id TEXT PRIMARY KEY, a TEXT NOT NULL, server TEXT, entry TEXT, mid TEXT,
+            saved_rev INTEGER NOT NULL DEFAULT 0, saved_ms INTEGER, state TEXT NOT NULL,
+            remote_ms INTEGER, attempt INTEGER NOT NULL DEFAULT 0, next_ms INTEGER,
+            reason TEXT, force INTEGER NOT NULL DEFAULT 0
+        )")?
+        src.exec("INSERT INTO draft_remote (id, a, saved_rev, state) VALUES
+            ('d_local', 'g', 0, 'local'),
+            ('d_saved', 'g', 1, 'saved'),
+            ('d_conflict', 'g', 1, 'conflict'),
+            ('d_deleted', 'g', 1, 'deleted'),
+            ('d_sent', 'g', 1, 'sent'),
+            ('d_off', 'g', 1, 'off'),
+            ('d_pend0', 'g', 0, 'pending'),
+            ('d_pend2', 'g', 2, 'pending'),
+            ('d_sav0', 'g', 0, 'saving'),
+            ('d_sav2', 'g', 2, 'saving'),
+            ('d_wait0', 'g', 0, 'waiting'),
+            ('d_wait2', 'g', 2, 'waiting')")?
+
+        let dst = ds_db()?
+        defer { sqlite.Db.close(move dst) ?? () }
+        let warnings: Vec<str> = []
+        mig_copy_drafts("", mut src, mut dst, DS_NOW, mut warnings)?
+        let expect_ids: [str; 12] = [
+            "d_local", "d_saved", "d_conflict", "d_deleted", "d_sent", "d_off",
+            "d_pend0", "d_pend2", "d_sav0", "d_sav2", "d_wait0", "d_wait2",
+        ]
+        let expect_states: [str; 12] = [
+            "local", "saved", "conflict", "deleted", "sent", "off",
+            "local", "saved", "local", "saved", "local", "saved",
+        ]
+        for i in 0..expect_ids.len() {
+            let got = find_text(mut dst, "SELECT state FROM draft_remote WHERE draft = ?1", [.Text(expect_ids[i].clone())])? ?? ""
+            assert got == expect_states[i]
+        }
+
+        // Unknown, empty, and non-stored ('retired') states are rejected rather than mapped to 'local'.
+        for bad in ["mystery", "retired", "", "SAVED"] {
+            let bsrc = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move bsrc) ?? () }
+            bsrc.exec("CREATE TABLE draft_remote (
+                id TEXT PRIMARY KEY, a TEXT NOT NULL, server TEXT, entry TEXT, mid TEXT,
+                saved_rev INTEGER NOT NULL DEFAULT 0, saved_ms INTEGER, state TEXT NOT NULL,
+                remote_ms INTEGER, attempt INTEGER NOT NULL DEFAULT 0, next_ms INTEGER,
+                reason TEXT, force INTEGER NOT NULL DEFAULT 0
+            )")?
+            exec(mut bsrc, "INSERT INTO draft_remote (id, a, saved_rev, state) VALUES ('d_bad', 'g', 0, ?1)", [.Text(bad.clone())])?
+            let bdst = ds_db()?
+            defer { sqlite.Db.close(move bdst) ?? () }
+            let bw: Vec<str> = []
+            let rejected = try { mig_copy_drafts("", mut bsrc, mut bdst, DS_NOW, mut bw)?; false }
+                catch { sqlite.SqliteError { kind: .Corrupt, .. } => true, _ => false }
+            assert rejected
+            assert !has_row(mut bdst, "SELECT 1 FROM draft_remote WHERE draft = 'd_bad'", [])?
+        }
+    }
+}
+
+test "mig_copy_outbox maps known legacy submission states and filings and rejects unknown values" {
+    provide { std.sys.Host, sqlite.SqliteSys } {
+        let ddl = "CREATE TABLE submission (
+            id INTEGER PRIMARY KEY, a TEXT, state TEXT NOT NULL, due INTEGER NOT NULL,
+            mid TEXT NOT NULL UNIQUE, draft TEXT NOT NULL, raw BLOB, envelope TEXT NOT NULL,
+            sender TEXT NOT NULL, name TEXT NOT NULL, filing TEXT NOT NULL DEFAULT 'none',
+            check_to TEXT, reply INTEGER NOT NULL DEFAULT 0, confirmed INTEGER NOT NULL DEFAULT 0,
+            local_entry TEXT, remote_entry TEXT, thread TEXT
+        )"
+        let src = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move src) ?? () }
+        src.exec(ddl)?
+        src.exec("INSERT INTO submission (id, a, state, due, mid, draft, raw, envelope, sender, name, filing) VALUES
+            (1, 'g', 'held', 1000, 'm1@e', '{\"id\":\"d1\"}', NULL, '{}', 'me@example.invalid', 'Me', 'none'),
+            (2, 'g', 'scheduled', 1000, 'm2@e', '{\"id\":\"d2\"}', NULL, '{}', 'me@example.invalid', 'Me', 'none'),
+            (3, 'g', 'submitting', 1000, 'm3@e', '{\"id\":\"d3\"}', NULL, '{}', 'me@example.invalid', 'Me', 'none'),
+            (4, 'g', 'relayed', 1000, 'm4@e', '{\"id\":\"d4\"}', NULL, '{}', 'me@example.invalid', 'Me', 'none'),
+            (5, 'g', 'uncertain', 1000, 'm5@e', '{\"id\":\"d5\"}', NULL, '{}', 'me@example.invalid', 'Me', 'none'),
+            (6, 'g', 'unconfirmed', 1000, 'm6@e', '{\"id\":\"d6\"}', NULL, '{}', 'me@example.invalid', 'Me', 'none'),
+            (7, 'g', 'accepted', 1000, 'm7@e', '{\"id\":\"d7\"}', NULL, '{}', 'me@example.invalid', 'Me', 'deciding'),
+            (8, 'g', 'accepted', 1000, 'm8@e', '{\"id\":\"d8\"}', NULL, '{}', 'me@example.invalid', 'Me', 'provider'),
+            (9, 'g', 'accepted', 1000, 'm9@e', '{\"id\":\"d9\"}', NULL, '{}', 'me@example.invalid', 'Me', 'confirmed'),
+            (10, 'g', 'rejected', 1000, 'm10@e', '{\"id\":\"d10\"}', NULL, '{}', 'me@example.invalid', 'Me', 'failed'),
+            (11, 'g', 'canceled', 1000, 'm11@e', '{\"id\":\"d11\"}', NULL, '{}', 'me@example.invalid', 'Me', 'filed'),
+            (12, 'g', 'accepted', 1000, 'm12@e', '{\"id\":\"d12\"}', NULL, '{}', 'me@example.invalid', 'Me', 'unconfirmed')")?
+
+        let dst = ds_db()?
+        defer { sqlite.Db.close(move dst) ?? () }
+        let warnings: Vec<str> = []
+        mig_copy_outbox("", mut src, mut dst, DS_NOW, mut warnings)?
+        let expect_states: [OutboxState; 12] = [
+            .Canceled, .Canceled, .Uncertain, .Uncertain, .Uncertain, .Unconfirmed,
+            .Accepted, .Accepted, .Accepted, .Rejected, .Canceled, .Accepted,
+        ]
+        let expect_filings: [FilingState; 12] = [
+            FilingState.None, FilingState.None, FilingState.None, FilingState.None,
+            FilingState.None, FilingState.None, .Pending, FilingState.None,
+            .Confirmed, FilingState.None, FilingState.None, FilingState.None,
+        ]
+        for i in 0..expect_states.len() {
+            let st = dl_state(mut dst, (i + 1).to_i64())?
+            assert st.state == expect_states[i]
+            assert st.filing == expect_filings[i]
+        }
+        // Only 'submitting' counts in the in-flight warning (matching prior report output); 'held' and 'scheduled' count as paused.
+        let saw_inflight = false
+        let saw_paused = false
+        for w in warnings {
+            if w.contains("Marked 1 in-flight") { saw_inflight = true }
+            if w.contains("Moved 2 pending") { saw_paused = true }
+        }
+        assert saw_inflight && saw_paused
+
+        // Unknown, empty, and wrong-case submission.state values fail as Corrupt before insertion or locking a draft.
+        for bad in ["mystery", "", "HELD", "cancelled", "queued"] {
+            let bsrc = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move bsrc) ?? () }
+            bsrc.exec(ddl)?
+            exec(mut bsrc, "INSERT INTO submission (id, a, state, due, mid, draft, raw, envelope, sender, name, filing)
+                VALUES (1, 'g', ?1, 1000, 'mb@e', '{\"id\":\"d_open\"}', NULL, '{}', 'me@example.invalid', 'Me', 'none')",
+                [.Text(bad.clone())])?
+            let bdst = ds_db()?
+            defer { sqlite.Db.close(move bdst) ?? () }
+            ds_draft(mut bdst, "d_open")?
+            let bw: Vec<str> = []
+            let rejected = try { mig_copy_outbox("", mut bsrc, mut bdst, DS_NOW, mut bw)?; false }
+                catch { sqlite.SqliteError { kind: .Corrupt, .. } => true, _ => false }
+            assert rejected
+            assert !has_row(mut bdst, "SELECT 1 FROM outbox WHERE id = 1", [])?
+            assert (find_text(mut bdst, "SELECT state FROM drafts WHERE id = 'd_open'", [])? ?? "") == "open"
+        }
+
+        // Unknown submission.filing values also fail as Corrupt before insertion.
+        for bad in ["bogus", "", "PENDING"] {
+            let bsrc = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move bsrc) ?? () }
+            bsrc.exec(ddl)?
+            exec(mut bsrc, "INSERT INTO submission (id, a, state, due, mid, draft, raw, envelope, sender, name, filing)
+                VALUES (1, 'g', 'accepted', 1000, 'mf@e', '{\"id\":\"d_f\"}', NULL, '{}', 'me@example.invalid', 'Me', ?1)",
+                [.Text(bad.clone())])?
+            let bdst = ds_db()?
+            defer { sqlite.Db.close(move bdst) ?? () }
+            let bw: Vec<str> = []
+            let rejected = try { mig_copy_outbox("", mut bsrc, mut bdst, DS_NOW, mut bw)?; false }
+                catch { sqlite.SqliteError { kind: .Corrupt, .. } => true, _ => false }
+            assert rejected
+            assert !has_row(mut bdst, "SELECT 1 FROM outbox WHERE id = 1", [])?
+        }
+    }
+}

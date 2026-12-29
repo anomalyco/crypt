@@ -1293,11 +1293,10 @@ priv fn mig_copy_drafts(
             if !account_exists(mut dst, a)? { continue }
             let saved_rev: i64 = mig_int0(st, 5, 0)?
             let rs: str = mig_text0(st, 7)?
-            let bstate: str = if rs == "saved" || rs == "conflict" || rs == "deleted" || rs == "sent" || rs == "off" {
-                rs.clone()
-            } else if rs == "saving" || rs == "pending" || rs == "waiting" {
-                if saved_rev > 0 { "saved" } else { "local" }
-            } else { "local" }
+            let bstate: DraftJobStatus = match rs {
+                "saving" | "pending" | "waiting" => if saved_rev > 0 { .Saved } else { .Local },
+                _ => dj_parse_state(rs)?,
+            }
             // Import `saving` rows with empty claim and uncertain=0 (preserving the store invariant
             // that only claimed rows are uncertain) so drafts remain editable and syncable until a
             // pending-claim resolver exists; a first save with no recorded entry id may create a copy.
@@ -1307,7 +1306,7 @@ priv fn mig_copy_drafts(
                 (draft, account, state, claim, uncertain, attempt, claimed_rev, mid, marker, server, entry,
                  saved_rev, saved_ms, remote_ms, other, keep, reason, next_ms)
                 VALUES (?1, ?2, ?3, '', 0, ?4, 0, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-                [.Text(st.text(0)?), .Text(a), .Text(bstate), .Int(raw_att),
+                [.Text(st.text(0)?), .Text(a), .Text(bstate.word()), .Int(raw_att),
                  .Text(mig_text0(st, 4)?), .Text(mig_text0(st, 14)?), .Text(mig_text0(st, 2)?), .Text(mig_text0(st, 3)?),
                  .Int(saved_rev), int_or_null(mig_opt_int(st, 6)?), .Int(mig_int0(st, 8, 0)?),
                  .Text(mig_text0(st, 13)?), .Int(keep), .Text(mig_text0(st, 11)?), int_or_null(mig_opt_int(st, 10)?)])?
@@ -1341,19 +1340,28 @@ priv fn mig_copy_outbox(
         let a: str = mig_text0(st, 1)?
         if !account_exists(mut dst, a)? { continue }
         let rs: str = mig_text0(st, 2)?
-        let paused_unsent: bool = rs == "held" || rs == "scheduled"
-        let bstate: str = if rs == "uncertain" || rs == "unconfirmed" ||
-            rs == "accepted" || rs == "rejected" || rs == "canceled" {
-            rs.clone()
-        } else if paused_unsent {
-            // Move imported unsent submissions back to open drafts (canceled outbox) so an older
-            // profile never auto-sends without review and never locks up the Outbox UI as uncertain.
-            active_quarantined += 1
-            "canceled"
+        let paused_unsent: bool = false
+        let bstate: OutboxState = if rs == "relayed" {
+            // Legacy mesh-relayed send still in flight at a peer: never auto-replay.
+            // Keep active_in_flight scoped to 'submitting' so migration report warnings stay unchanged.
+            .Uncertain
         } else {
-            // Never auto-replay an in-flight `submitting` or unknown submission.
-            if rs == "submitting" { active_in_flight += 1 }
-            "uncertain"
+            let .Some(parsed) = OutboxState.parse(rs) else { fail bad_durable("submission.state", rs) }
+            match parsed {
+                .Held | .Scheduled => {
+                    // Move imported unsent submissions back to open drafts (canceled outbox) so an older
+                    // profile never auto-sends without review and never locks up the Outbox UI as uncertain.
+                    paused_unsent = true
+                    active_quarantined += 1
+                    .Canceled
+                },
+                .Submitting => {
+                    // Never auto-replay an in-flight `submitting` submission.
+                    active_in_flight += 1
+                    .Uncertain
+                },
+                .Uncertain | .Unconfirmed | .Accepted | .Rejected | .Canceled => parsed,
+            }
         }
         let due: i64 = mig_int0(st, 3, now_ms.to_i64())?
         let mid: str = mig_bare_mid(mig_text0(st, 4)?)
@@ -1366,9 +1374,14 @@ priv fn mig_copy_outbox(
         let sender: str = mig_text0(st, 8)?
         let name: str = mig_text0(st, 9)?
         let rfiling: str = mig_text0(st, 10)?
-        let bfiling: str = if rfiling == "pending" || rfiling == "confirmed" { rfiling }
-            else if bstate == "accepted" && (rfiling == "deciding" || rfiling == "filing" || rfiling == "uncertain") { "pending" }
-            else { "none" }
+        let bfiling: FilingState = match rfiling {
+            "deciding" | "filing" | "uncertain" => if bstate is .Accepted { .Pending } else { FilingState.None },
+            "provider" | "filed" | "failed" | "unconfirmed" => FilingState.None,
+            _ => {
+                let .Some(parsed) = FilingState.parse(rfiling) else { fail bad_durable("submission.filing", rfiling) }
+                parsed
+            },
+        }
         let check_to: Option<str> = mig_opt_text(st, 11)?
         let reply: i64 = if mig_int0(st, 12, 0)? != 0 { 1 } else { 0 }
         let confirmed: i64 = mig_int0(st, 13, 0)?
@@ -1384,21 +1397,21 @@ priv fn mig_copy_outbox(
         let fv: std.json.Value = std.json.decode_value_bytes(frozen, 24) ?? std.json.Value.Null
         let draft_id: str = match field(fv, "id") { .Str { value } => if value.len() > 0 { value.clone() } else { "migrated-draft-${sid}" }, _ => "migrated-draft-${sid}" }
         let filed: Option<str> = match local_entry { .Some(le) => .Some(le), .None => remote_entry.clone() }
-        let settled: Option<i64> = if paused_unsent { .Some(now_ms.to_i64()) } else if bstate == "accepted" || bstate == "rejected" { .Some(due) } else { .None }
+        let settled: Option<i64> = if paused_unsent { .Some(now_ms.to_i64()) } else if bstate is .Accepted || bstate is .Rejected { .Some(due) } else { .None }
         let created: i64 = sched ?? due
         exec(mut dst, "INSERT OR IGNORE INTO outbox
             (id, account, draft, frozen, sender, state, due_ms, scheduled_ms, released_ms, mid, conversation,
              reply, created_ms, attempt, name, waiting, failure, remote, filing, filed, settled_ms)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?14, '', ?15, ?16, ?17, ?18, ?19)",
             [.Int(sid), .Text(a.clone()), .Text(draft_id.clone()), .Text(frozen.clone()), .Text(sender),
-             .Text(bstate.clone()), .Int(due), int_or_null(sched), int_or_null(rel), .Text(mid),
+             .Text(bstate.word()), .Int(due), int_or_null(sched), int_or_null(rel), .Text(mid),
              text_or_null(thread), .Int(reply), .Int(created),
              if name.len() > 0 { .Text(name) } else { .Null },
-             text_or_null(failure), text_or_null(remote_entry), .Text(bfiling),
+             text_or_null(failure), text_or_null(remote_entry), .Text(bfiling.word()),
              text_or_null(filed), int_or_null(settled)])?
         if dst.changes() == 0 { continue }
         // Preserve raw RFC 5322 image for non-terminal or paused-unsent submissions so nothing unsent is lost.
-        if has_raw && (paused_unsent || (bstate != "accepted" && bstate != "canceled")) {
+        if has_raw && (paused_unsent || (!(bstate is .Accepted) && !(bstate is .Canceled))) {
             let raw: Vec<u8> = st.blob(6)?
             let ins_r = dst.prepare("INSERT OR REPLACE INTO migrated_submissions_raw (outbox_id, raw, envelope) VALUES (?1, coalesce(?2, zeroblob(0)), ?3)")?
             defer { let _ = try ins_r.close() }
@@ -1409,7 +1422,7 @@ priv fn mig_copy_outbox(
         }
         // Keep a matching draft row (preserving the frozen revision): paused held/scheduled sends
         // reopen as editable `open` drafts; uncertain/unconfirmed stay `sending`.
-        if paused_unsent || bstate == "uncertain" || bstate == "unconfirmed" {
+        if paused_unsent || bstate is .Uncertain || bstate is .Unconfirmed {
             let raw_rev: i64 = match field(fv, "revision") { .Number { value } => std.num.parse_i64(value.text) ?? 1, _ => 1 }
             let frozen_rev: i64 = if raw_rev < 1 { 1 } else { raw_rev }
             let dstate: str = if paused_unsent { "open" } else { "sending" }

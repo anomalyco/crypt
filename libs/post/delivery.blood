@@ -22,11 +22,13 @@ pub fn dl_state(mut db: sqlite.Db, id: i64) -> SendState needs { sqlite.SqliteSy
     defer { let _ = try st.close() }
     st.bind_int(1, id)?
     if !st.step()? { fail invalid() }
+    let .Some(state) = OutboxState.parse(st.text(1)?) else { fail Fault { kind: .Storage } }
+    let .Some(filing) = FilingState.parse(st.text(2)?) else { fail Fault { kind: .Storage } }
     SendState {
         id,
         account: st.text(0)?,
-        state: st.text(1)?,
-        filing: st.text(2)?,
+        state,
+        filing,
         attempt: st.int(3)?,
         due_ms: st.u64(4)?,
     }
@@ -115,14 +117,15 @@ priv fn dl_from_name(mut db: sqlite.Db, account: str, sender: str) -> str needs 
 }
 
 pub fn dl_claim(mut db: sqlite.Db, id: i64, now_ms: u64) -> Parcel needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
-    let owner: Option<str> = find_text(mut db, "SELECT account FROM outbox WHERE id = ?1", [.Int(id)])?
-    let .Some(account) = owner else { fail invalid() }
-    let _ = remote_gate(mut db, account)?
+    // Parse state and filing before mutating or releasing a parcel so a corrupt row
+    // cannot be claimed and then fail every subsequent settlement.
+    let current: SendState = dl_state(mut db, id)?
+    let _ = remote_gate(mut db, current.account)?
     if !has_row(mut db, "SELECT 1 FROM outbox WHERE id = ?1 AND ${dl_DUE}", [.Int(id), .UInt(now_ms)])? { fail stale() }
     // The first claim fixes the From name with the Date: later tries write the same message.
     let unnamed: Option<str> = find_text(mut db, "SELECT sender FROM outbox WHERE id = ?1 AND name IS NULL", [.Int(id)])?
     if unnamed is .Some(sender) {
-        let name: str = dl_from_name(mut db, account, sender)?
+        let name: str = dl_from_name(mut db, current.account, sender)?
         exec(mut db, "UPDATE outbox SET name = ?2 WHERE id = ?1", [.Int(id), .Text(name)])?
     }
     let parcel: Parcel = dl_envelope(mut db, id, now_ms)?
@@ -263,12 +266,17 @@ priv fn dl_accept(mut db: sqlite.Db, id: i64, remote: str, thread: str, source: 
 pub fn dl_settle(mut db: sqlite.Db, id: i64, attempt: i64, outcome: Delivered, now_ms: u64) -> SendState needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     let current: SendState = dl_state(mut db, id)?
     if attempt < 1 || attempt != current.attempt { fail stale() }
-    let active: bool = current.state == "submitting" || current.state == "uncertain"
+    let active: bool = match current.state {
+        .Submitting | .Uncertain => true,
+        .Held | .Scheduled | .Unconfirmed | .Accepted | .Rejected | .Canceled => false,
+    }
     match outcome {
         .Accepted { remote, thread, source } => {
-            if current.state == "accepted" { return current }
-            if !active && current.state != "unconfirmed" && current.state != "held" { fail stale() }
-            dl_accept(mut db, id, remote, thread, source, now_ms)?
+            match current.state {
+                .Accepted => return current,
+                .Submitting | .Uncertain | .Unconfirmed | .Held => dl_accept(mut db, id, remote, thread, source, now_ms)?,
+                .Scheduled | .Rejected | .Canceled => fail stale(),
+            }
         },
         .Rejected(failure) => {
             if !active { fail stale() }
@@ -285,14 +293,18 @@ pub fn dl_settle(mut db: sqlite.Db, id: i64, attempt: i64, outcome: Delivered, n
                 [.Int(id), .UInt(due), .Text(dl_waiting(reason))])?
         },
         .Uncertain => {
-            if current.state == "uncertain" { return current }
-            if current.state != "submitting" { fail stale() }
-            exec(mut db, "UPDATE outbox SET state = 'uncertain' WHERE id = ?1", [.Int(id)])?
+            match current.state {
+                .Uncertain => return current,
+                .Submitting => exec(mut db, "UPDATE outbox SET state = 'uncertain' WHERE id = ?1", [.Int(id)])?,
+                .Held | .Scheduled | .Unconfirmed | .Accepted | .Rejected | .Canceled => fail stale(),
+            }
         },
         .Unconfirmed => {
-            if current.state == "unconfirmed" { return current }
-            if current.state != "uncertain" { fail stale() }
-            exec(mut db, "UPDATE outbox SET state = 'unconfirmed' WHERE id = ?1", [.Int(id)])?
+            match current.state {
+                .Unconfirmed => return current,
+                .Uncertain => exec(mut db, "UPDATE outbox SET state = 'unconfirmed' WHERE id = ?1", [.Int(id)])?,
+                .Held | .Scheduled | .Submitting | .Accepted | .Rejected | .Canceled => fail stale(),
+            }
         },
     }
     dl_state(mut db, id)?
@@ -307,7 +319,7 @@ pub fn dl_settle(mut db: sqlite.Db, id: i64, attempt: i64, outcome: Delivered, n
 /// in flight to its worker) without filing a local Sent copy or bumping the mail revision.
 pub fn dl_refuse_sent(mut db: sqlite.Db, id: i64, attempt: i64, entry: str, maybe: bool, now_ms: u64) -> SendState needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     let current: SendState = dl_state(mut db, id)?
-    if attempt < 1 || attempt != current.attempt || current.state != "submitting" { fail stale() }
+    if attempt < 1 || attempt != current.attempt || !(current.state is .Submitting) { fail stale() }
     if entry.len() > 1024 { fail invalid() }
     for i in 0..entry.len() {
         let b: u8 = entry.byte(i)
@@ -368,7 +380,9 @@ pub fn dl_seen(mut db: sqlite.Db, account: str, mid: str, rid: i64, key: str, no
         bind(mut st, [.Text(account.clone()), .Text(mid.clone()), .Int(rid), .Text(key.clone())])?
         if !st.step()? { return false }
         id = st.int(0)?
-        accepted = st.text(1)? == "accepted"
+        let raw_state: str = st.text(1)?
+        let .Some(state) = OutboxState.parse(raw_state) else { fail bad_durable("outbox.state", raw_state) }
+        accepted = state is .Accepted
         entry = st.text(2)?
         conversation = st.text(3)?
     }

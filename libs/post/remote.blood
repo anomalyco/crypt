@@ -317,12 +317,87 @@ pub enum Delivered {
     Unconfirmed
 }
 
+/// Durable lifecycle state of an `outbox` row (`outbox.state`).
+@derive(Copy, Eq)
+pub enum OutboxState {
+    Held
+    Scheduled
+    Submitting
+    Uncertain
+    Unconfirmed
+    Accepted
+    Rejected
+    Canceled
+}
+
+pub fn OutboxState.word(s: OutboxState) -> str {
+    match s {
+        .Held => "held",
+        .Scheduled => "scheduled",
+        .Submitting => "submitting",
+        .Uncertain => "uncertain",
+        .Unconfirmed => "unconfirmed",
+        .Accepted => "accepted",
+        .Rejected => "rejected",
+        .Canceled => "canceled",
+    }
+}
+
+pub fn OutboxState.parse(word: str) -> Option<OutboxState> {
+    match word {
+        "held" => .Some(.Held),
+        "scheduled" => .Some(.Scheduled),
+        "submitting" => .Some(.Submitting),
+        "uncertain" => .Some(.Uncertain),
+        "unconfirmed" => .Some(.Unconfirmed),
+        "accepted" => .Some(.Accepted),
+        "rejected" => .Some(.Rejected),
+        "canceled" => .Some(.Canceled),
+        _ => .None,
+    }
+}
+
+/// Durable Sent-copy filing state of an `outbox` row (`outbox.filing`).
+@derive(Copy, Eq)
+pub enum FilingState {
+    None
+    Pending
+    Confirmed
+}
+
+pub fn FilingState.word(f: FilingState) -> str {
+    match f {
+        .None => "none",
+        .Pending => "pending",
+        .Confirmed => "confirmed",
+    }
+}
+
+pub fn FilingState.parse(word: str) -> Option<FilingState> {
+    match word {
+        "none" => .Some(FilingState.None),
+        "pending" => .Some(.Pending),
+        "confirmed" => .Some(.Confirmed),
+        _ => .None,
+    }
+}
+
+/// Unexpected durable enum text read from SQLite by a reader that only fails `SqliteError`.
+fn bad_durable(column: str, raw: str) -> sqlite.SqliteError {
+    sqlite.SqliteError {
+        kind: sqlite.ErrorKind.Corrupt,
+        extended: 11u32,
+        offset: .None,
+        message: "unexpected ${column}: ${raw}",
+    }
+}
+
 /// Where a send stands (the wire's OutgoingChange, for an `outgoing` notice).
 pub struct SendState {
     id: i64
     account: str
-    state: str
-    filing: str
+    state: OutboxState
+    filing: FilingState
     attempt: i64
     due_ms: u64
 }
@@ -372,6 +447,46 @@ pub fn intent_verb_of(word: str) -> Option<IntentVerb> {
     .None
 }
 
+/// Durable lifecycle state of an `intents` row (`intents.state`).
+@derive(Copy, Eq)
+pub enum IntentStatus {
+    Queued
+    Sending
+    Uncertain
+    Done
+    Conflict
+    Gone
+    Denied
+    Canceled
+}
+
+pub fn IntentStatus.word(s: IntentStatus) -> str {
+    match s {
+        .Queued => "queued",
+        .Sending => "sending",
+        .Uncertain => "uncertain",
+        .Done => "done",
+        .Conflict => "conflict",
+        .Gone => "gone",
+        .Denied => "denied",
+        .Canceled => "canceled",
+    }
+}
+
+pub fn IntentStatus.parse(word: str) -> Option<IntentStatus> {
+    match word {
+        "queued" => .Some(.Queued),
+        "sending" => .Some(.Sending),
+        "uncertain" => .Some(.Uncertain),
+        "done" => .Some(.Done),
+        "conflict" => .Some(.Conflict),
+        "gone" => .Some(.Gone),
+        "denied" => .Some(.Denied),
+        "canceled" => .Some(.Canceled),
+        _ => .None,
+    }
+}
+
 /// One change for the provider to make to one copy, as a worker sees it. `attempt` is which try
 /// a claim made it (0 while it was never claimed): hand it back to `intents_settle`. `state` is
 /// `intents.state`. `key` is the copy's provider key, `place` the place it is in ("" for Gmail)
@@ -382,7 +497,7 @@ pub struct Intent {
     account: str
     op: i64
     undo: bool
-    state: str
+    state: IntentStatus
     verb: IntentVerb
     key: str
     place: str = ""
@@ -421,7 +536,7 @@ pub struct Moved {
 pub struct IntentState {
     id: i64
     account: str
-    state: str
+    state: IntentStatus
     attempt: i64
 }
 

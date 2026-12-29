@@ -27,13 +27,85 @@
 /// draft_remote_status.blood.
 namespace post
 
-/// What a draft job asks of the provider.
+/// What a draft job asks of the provider (also `draft_remote.claim` when a job is in flight).
 @derive(Copy, Eq)
 pub enum DraftWork {
     /// Write the draft, as it stands at the claimed revision, as the account's copy of it.
     Save
     /// Delete the account's copy: its draft was discarded past the undo window, or sent.
     Retire
+}
+
+pub fn DraftWork.word(w: DraftWork) -> str {
+    match w {
+        .Save => "save",
+        .Retire => "retire",
+    }
+}
+
+pub fn DraftWork.parse(word: str) -> Option<DraftWork> {
+    match word {
+        "save" => .Some(.Save),
+        "retire" => .Some(.Retire),
+        _ => .None,
+    }
+}
+
+/// What the store knows of a draft's copy at the provider (`draft_remote.state`, plus `Retired`
+/// on `DraftJobState` once a retire finishes and deletes the row).
+@derive(Copy, Eq)
+pub enum DraftJobStatus {
+    Local
+    Saved
+    Conflict
+    Deleted
+    Sent
+    Off
+    /// Returned only on `DraftJobState` after the `draft_remote` row is deleted; never stored.
+    Retired
+}
+
+pub fn DraftJobStatus.word(s: DraftJobStatus) -> str {
+    match s {
+        .Local => "local",
+        .Saved => "saved",
+        .Conflict => "conflict",
+        .Deleted => "deleted",
+        .Sent => "sent",
+        .Off => "off",
+        .Retired => "retired",
+    }
+}
+
+pub fn DraftJobStatus.parse(word: str) -> Option<DraftJobStatus> {
+    match word {
+        "local" => .Some(.Local),
+        "saved" => .Some(.Saved),
+        "conflict" => .Some(.Conflict),
+        "deleted" => .Some(.Deleted),
+        "sent" => .Some(.Sent),
+        "off" => .Some(.Off),
+        "retired" => .Some(.Retired),
+        _ => .None,
+    }
+}
+
+/// Parses a stored `draft_remote.state` column value (rejects `retired`, which is never stored).
+fn dj_parse_state(raw: str) -> DraftJobStatus fails { sqlite.SqliteError } {
+    match DraftJobStatus.parse(raw) {
+        .Some(s) => {
+            if s is .Retired { fail bad_durable("draft_remote.state", raw) }
+            s
+        },
+        .None => fail bad_durable("draft_remote.state", raw),
+    }
+}
+
+/// Parses a stored `draft_remote.claim` column value (`""` for none, `"save"`, or `"retire"`).
+fn dj_parse_claim(raw: str) -> Option<DraftWork> fails { sqlite.SqliteError } {
+    if raw.len() == 0 { return .None }
+    let .Some(work) = DraftWork.parse(raw) else { fail bad_durable("draft_remote.claim", raw) }
+    .Some(work)
 }
 
 /// The provider draft a job is about: the one copy the store stands for, and how to find it.
@@ -151,12 +223,11 @@ pub struct DraftJobState {
     id: i64
     account: str
     draft: str
-    /// What the store knows of the account's copy: "local" (none of this store's), "saved",
-    /// "conflict", "deleted", "sent", "off"; "retired" once a retire ended and the record of
-    /// the copy went with it.
-    state: str
-    /// "" when nothing is in flight; "save" or "retire" while a claim is (it is uncertain).
-    claim: str = ""
+    /// What the store knows of the account's copy; `.Retired` once a retire ended and the record
+    /// of the copy went with it.
+    state: DraftJobStatus
+    /// `.None` when nothing is in flight; `.Some(work)` while a claim is (it is uncertain).
+    claim: Option<DraftWork> = .None
     uncertain: bool = false
     attempt: i64
 }
@@ -313,7 +384,7 @@ pub fn draft_jobs_due(mut db: sqlite.Db, account: str, now_ms: u64) -> bool need
     for item in waiting {
         if !dj_ripe(item, now_ms) { continue }
         let row: dj_Row = dj_of_draft(mut db, item.draft)?
-        if row.claim.len() == 0 && !row.uncertain && dj_wait_over(row.next_ms, now_ms) { return true }
+        if row.claim is .None && !row.uncertain && dj_wait_over(row.next_ms, now_ms) { return true }
     }
     false
 }

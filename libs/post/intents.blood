@@ -28,10 +28,10 @@ priv struct wi_UndoItem {
 priv struct wi_PrevIntent {
     id: i64
     cid: i64
-    verb: str
+    verb: IntentVerb
     dest: str
     origin: str
-    state: str
+    state: IntentStatus
 }
 
 priv struct wi_IntentRow {
@@ -39,9 +39,9 @@ priv struct wi_IntentRow {
     op: i64
     cid: i64
     undo: bool
-    verb: str
+    verb: IntentVerb
     dest: str
-    state: str
+    state: IntentStatus
     attempt: i64
 }
 
@@ -55,9 +55,9 @@ priv struct wi_SettleRow {
     rid: i64
     account: str
     cid: i64
-    verb: str
+    verb: IntentVerb
     dest: str
-    state: str
+    state: IntentStatus
     attempt: i64
 }
 
@@ -78,11 +78,11 @@ priv fn wi_clamp_limit(limit: u64) -> u64 {
 /// Appends one queued intent row for copy `cid`. `inverse` is the intent it takes back (`undo`),
 /// or the earlier intent of the same change it waits for: either way, when that one is
 /// refused, in conflict or gone, this one is let go unsent (`wi_settle`, `wi_claim`).
-pub fn wi_insert_intent(mut db: sqlite.Db, op: i64, rid: i64, account: str, cid: i64, undo: bool, inverse: Option<i64>, verb: str, dest: str, origin: str, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+pub fn wi_insert_intent(mut db: sqlite.Db, op: i64, rid: i64, account: str, cid: i64, undo: bool, inverse: Option<i64>, verb: IntentVerb, dest: str, origin: str, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     exec(mut db, "INSERT INTO intents (op, rid, account, cid, undo, inverse, verb, dest, origin, state, attempt, created_ms)
         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'queued', 0, ?10)",
         [.Int(op), .Int(rid), .Text(account.clone()), .Int(cid), .Bool(undo), int_or_null(inverse),
-         .Text(verb.clone()), .Text(dest.clone()), .Text(origin.clone()), .UInt(now_ms)])?
+         .Text(verb.word()), .Text(dest.clone()), .Text(origin.clone()), .UInt(now_ms)])?
 }
 
 /// Every provider copy currently recorded for message `rid`, ordered by `cid`.
@@ -117,7 +117,7 @@ priv fn wi_stream_validity(mut db: sqlite.Db, account: str, place: str) -> u32 n
 }
 
 /// Shapes one `intents` row and its copy facts into a transport `Intent`.
-priv fn wi_build_intent(mut db: sqlite.Db, account: str, id: i64, attempt: i64, op: i64, undo: bool, state: str, verb: IntentVerb, dest: str, cp: wi_CopyInfo) -> Intent needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+priv fn wi_build_intent(mut db: sqlite.Db, account: str, id: i64, attempt: i64, op: i64, undo: bool, state: IntentStatus, verb: IntentVerb, dest: str, cp: wi_CopyInfo) -> Intent needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     let remote: str = if cp.place.len() > 0 { place_remote(mut db, account, cp.place)? } else { "" }
     let validity: u32 = wi_stream_validity(mut db, account, cp.place)?
     let to: str = if verb == IntentVerb.Move || verb == IntentVerb.Inbox || verb == IntentVerb.Archive { dest.clone() } else { "" }
@@ -128,7 +128,7 @@ priv fn wi_build_intent(mut db: sqlite.Db, account: str, id: i64, attempt: i64, 
         account: account.clone(),
         op,
         undo,
-        state: state.clone(),
+        state,
         verb,
         key: cp.key.clone(),
         place: cp.place.clone(),
@@ -165,8 +165,8 @@ priv fn wi_update_gmail_labels(mut db: sqlite.Db, cid: i64, rem_a: str, rem_b: s
 }
 
 /// Updates copy `row.cid` to reflect a settled `Changed` or `Unchanged` intent.
-priv fn wi_apply_copy_done(mut db: sqlite.Db, row: wi_SettleRow, verb: IntentVerb, moved: Moved) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    match verb {
+priv fn wi_apply_copy_done(mut db: sqlite.Db, row: wi_SettleRow, moved: Moved) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    match row.verb {
         .Read => exec(mut db, "UPDATE copies SET unread = 0 WHERE cid = ?1", [.Int(row.cid)])?,
         .Unread => exec(mut db, "UPDATE copies SET unread = 1 WHERE cid = ?1", [.Int(row.cid)])?,
         .Star => exec(mut db, "UPDATE copies SET starred = 1 WHERE cid = ?1", [.Int(row.cid)])?,
@@ -229,26 +229,17 @@ priv fn wi_after_answer(mut db: sqlite.Db, rid: i64, account: str, copy_went: bo
     }
 }
 
-priv fn wi_state_rank(state: str) -> u64 {
-    if state == "uncertain" { 7 }
-    else if state == "sending" { 6 }
-    else if state == "queued" { 5 }
-    else if state == "denied" { 4 }
-    else if state == "conflict" { 3 }
-    else if state == "gone" { 2 }
-    else if state == "done" { 1 }
-    else { 0 }
-}
-
-priv fn wi_rank_word(rank: u64) -> str {
-    if rank == 7 { "uncertain" }
-    else if rank == 6 { "sending" }
-    else if rank == 5 { "queued" }
-    else if rank == 4 { "denied" }
-    else if rank == 3 { "conflict" }
-    else if rank == 2 { "gone" }
-    else if rank == 1 { "done" }
-    else { "" }
+priv fn wi_state_rank(state: IntentStatus) -> u64 {
+    match state {
+        .Uncertain => 7,
+        .Sending => 6,
+        .Queued => 5,
+        .Denied => 4,
+        .Conflict => 3,
+        .Gone => 2,
+        .Done => 1,
+        .Canceled => 0,
+    }
 }
 
 /// Whether a provider account refuses `verb` before any local mail change is made. A label,
@@ -322,32 +313,32 @@ pub fn wi_note(mut db: sqlite.Db, op: i64, now_ms: u64) needs { sqlite.SqliteSys
         }
         for cp in copies {
             if it.unread_before == 1 && it.unread_after == 0 {
-                wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, no_inv, "read", "", cp.place, now_ms)?
+                wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, no_inv, .Read, "", cp.place, now_ms)?
             } else if it.unread_before == 0 && it.unread_after == 1 {
-                wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, no_inv, "unread", "", cp.place, now_ms)?
+                wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, no_inv, .Unread, "", cp.place, now_ms)?
             }
             if it.starred_before == 0 && it.starred_after == 1 {
-                wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, no_inv, "star", "", cp.place, now_ms)?
+                wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, no_inv, .Star, "", cp.place, now_ms)?
             } else if it.starred_before == 1 && it.starred_after == 0 {
-                wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, no_inv, "unstar", "", cp.place, now_ms)?
+                wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, no_inv, .Unstar, "", cp.place, now_ms)?
             }
             if left_inbox {
                 if kind == RemoteKind.Gmail {
-                    wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, no_inv, "archive", "", cp.place, now_ms)?
+                    wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, no_inv, .Archive, "", cp.place, now_ms)?
                 } else if arch_dest is .Some(dest_key) {
                     let mapped: str = place_mailbox(mut db, it.account, cp.place)? ?? ""
                     if mapped == inbox_box {
-                        wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, no_inv, "move", dest_key, cp.place, now_ms)?
+                        wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, no_inv, .Move, dest_key, cp.place, now_ms)?
                     }
                 }
             }
             if entered_trash {
                 if kind == RemoteKind.Gmail {
-                    wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, no_inv, "trash", "", cp.place, now_ms)?
+                    wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, no_inv, .Trash, "", cp.place, now_ms)?
                 } else if trash_dest is .Some(dest_key) {
                     let mapped: str = place_mailbox(mut db, it.account, cp.place)? ?? ""
                     if cp.place != dest_key && mapped != trash_box {
-                        wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, no_inv, "move", dest_key, cp.place, now_ms)?
+                        wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, no_inv, .Move, dest_key, cp.place, now_ms)?
                     }
                 }
             }
@@ -391,13 +382,17 @@ pub fn wi_note_undo(mut db: sqlite.Db, op: i64, now_ms: u64) needs { sqlite.Sqli
             st.bind_int(1, op)?
             st.bind_int(2, it.rid)?
             while st.step()? {
+                let raw_verb: str = st.text(2)?
+                let .Some(verb) = intent_verb_of(raw_verb) else { fail bad_durable("intents.verb", raw_verb) }
+                let raw_state: str = st.text(5)?
+                let .Some(state) = IntentStatus.parse(raw_state) else { fail bad_durable("intents.state", raw_state) }
                 prevs.push(wi_PrevIntent {
                     id: st.int(0)?,
                     cid: st.int(1)?,
-                    verb: st.text(2)?,
+                    verb,
                     dest: st.text(3)?,
                     origin: st.text(4)?,
-                    state: st.text(5)?,
+                    state,
                 })
             }
         }
@@ -410,51 +405,57 @@ pub fn wi_note_undo(mut db: sqlite.Db, op: i64, now_ms: u64) needs { sqlite.Sqli
         let back_cids: Vec<i64> = []
         let back_ids: Vec<i64> = []
         for p in prevs {
-            if p.state == "queued" {
-                exec(mut db, "UPDATE intents SET state = 'canceled', settled_ms = ?2 WHERE id = ?1",
-                    [.Int(p.id), .UInt(now_ms)])?
-            } else if p.state == "sending" || p.state == "uncertain" || p.state == "done" {
-                let inv: Option<i64> = .Some(p.id)
-                if p.verb == "read" {
-                    wi_insert_intent(mut db, op, it.rid, it.account, p.cid, true, inv, "unread", "", p.origin, now_ms)?
-                } else if p.verb == "unread" {
-                    wi_insert_intent(mut db, op, it.rid, it.account, p.cid, true, inv, "read", "", p.origin, now_ms)?
-                } else if p.verb == "star" {
-                    wi_insert_intent(mut db, op, it.rid, it.account, p.cid, true, inv, "unstar", "", p.origin, now_ms)?
-                } else if p.verb == "unstar" {
-                    wi_insert_intent(mut db, op, it.rid, it.account, p.cid, true, inv, "star", "", p.origin, now_ms)?
-                } else if p.verb == "archive" {
-                    // A label came off (the inbox's, when the intent names none): it goes back on.
-                    let label: str = if p.dest.len() > 0 { p.dest.clone() } else { inbox_key.clone() }
-                    if label.len() > 0 {
-                        wi_insert_intent(mut db, op, it.rid, it.account, p.cid, true, inv, "inbox", label, p.origin, now_ms)?
-                        back_cids.push(p.cid)
-                        back_ids.push(db.last_insert_rowid())
+            match p.state {
+                .Queued => {
+                    exec(mut db, "UPDATE intents SET state = 'canceled', settled_ms = ?2 WHERE id = ?1",
+                        [.Int(p.id), .UInt(now_ms)])?
+                },
+                .Sending | .Uncertain | .Done => {
+                    let inv: Option<i64> = .Some(p.id)
+                    match p.verb {
+                        .Read => wi_insert_intent(mut db, op, it.rid, it.account, p.cid, true, inv, .Unread, "", p.origin, now_ms)?,
+                        .Unread => wi_insert_intent(mut db, op, it.rid, it.account, p.cid, true, inv, .Read, "", p.origin, now_ms)?,
+                        .Star => wi_insert_intent(mut db, op, it.rid, it.account, p.cid, true, inv, .Unstar, "", p.origin, now_ms)?,
+                        .Unstar => wi_insert_intent(mut db, op, it.rid, it.account, p.cid, true, inv, .Star, "", p.origin, now_ms)?,
+                        .Archive => {
+                            // A label came off (the inbox's, when the intent names none): it goes back on.
+                            let label: str = if p.dest.len() > 0 { p.dest.clone() } else { inbox_key.clone() }
+                            if label.len() > 0 {
+                                wi_insert_intent(mut db, op, it.rid, it.account, p.cid, true, inv, .Inbox, label, p.origin, now_ms)?
+                                back_cids.push(p.cid)
+                                back_ids.push(db.last_insert_rowid())
+                            }
+                        },
+                        .Inbox => {
+                            // A label went on: it comes off again ("" for the inbox's), once what this
+                            // op took off the same copy is back on it. One the message carried before
+                            // the op stays: a move puts its label on again only to be sure of it.
+                            let held: str = place_mailbox(mut db, it.account, p.dest)? ?? ""
+                            if held.len() == 0 || !wi_has_box(it.boxes_before, held) {
+                                let label: str = if p.dest == inbox_key { "" } else { p.dest.clone() }
+                                let after: Option<i64> = .Some(wi_waits_for(back_cids, back_ids, p.cid, p.id))
+                                wi_insert_intent(mut db, op, it.rid, it.account, p.cid, true, after, .Archive, label, p.origin, now_ms)?
+                            }
+                        },
+                        .Trash => {
+                            wi_insert_intent(mut db, op, it.rid, it.account, p.cid, true, inv, .Restore, "", p.origin, now_ms)?
+                            if was_in_inbox && inbox_key.len() > 0 {
+                                wi_insert_intent(mut db, op, it.rid, it.account, p.cid, true, inv, .Inbox, inbox_key, p.origin, now_ms)?
+                            }
+                            let junk_key: str = place_for_role(mut db, it.account, PlaceRole.Junk)? ?? ""
+                            if junk_key.len() > 0 && wi_has_box(it.boxes_before, mailbox_id(it.account, "junk")) {
+                                wi_insert_intent(mut db, op, it.rid, it.account, p.cid, true, inv, .Inbox, junk_key, p.origin, now_ms)?
+                            }
+                        },
+                        .Move => {
+                            if p.origin.len() > 0 {
+                                wi_insert_intent(mut db, op, it.rid, it.account, p.cid, true, inv, .Move, p.origin, p.dest, now_ms)?
+                            }
+                        },
+                        .Restore => (),
                     }
-                } else if p.verb == "inbox" {
-                    // A label went on: it comes off again ("" for the inbox's), once what this
-                    // op took off the same copy is back on it. One the message carried before
-                    // the op stays: a move puts its label on again only to be sure of it.
-                    let held: str = place_mailbox(mut db, it.account, p.dest)? ?? ""
-                    if held.len() == 0 || !wi_has_box(it.boxes_before, held) {
-                        let label: str = if p.dest == inbox_key { "" } else { p.dest.clone() }
-                        let after: Option<i64> = .Some(wi_waits_for(back_cids, back_ids, p.cid, p.id))
-                        wi_insert_intent(mut db, op, it.rid, it.account, p.cid, true, after, "archive", label, p.origin, now_ms)?
-                    }
-                } else if p.verb == "trash" {
-                    wi_insert_intent(mut db, op, it.rid, it.account, p.cid, true, inv, "restore", "", p.origin, now_ms)?
-                    if was_in_inbox && inbox_key.len() > 0 {
-                        wi_insert_intent(mut db, op, it.rid, it.account, p.cid, true, inv, "inbox", inbox_key, p.origin, now_ms)?
-                    }
-                    let junk_key: str = place_for_role(mut db, it.account, PlaceRole.Junk)? ?? ""
-                    if junk_key.len() > 0 && wi_has_box(it.boxes_before, mailbox_id(it.account, "junk")) {
-                        wi_insert_intent(mut db, op, it.rid, it.account, p.cid, true, inv, "inbox", junk_key, p.origin, now_ms)?
-                    }
-                } else if p.verb == "move" {
-                    if p.origin.len() > 0 {
-                        wi_insert_intent(mut db, op, it.rid, it.account, p.cid, true, inv, "move", p.origin, p.dest, now_ms)?
-                    }
-                }
+                },
+                .Conflict | .Gone | .Denied | .Canceled => (),
             }
         }
     }
@@ -509,7 +510,22 @@ pub fn intents_ripe_summary(mut db: sqlite.Db, account: str, cutoff_ms: u64, max
     (count, oldest)
 }
 
-priv fn wi_next_rows(mut db: sqlite.Db, account: str, limit: u64, max_created_ms: u64) -> Vec<wi_IntentRow> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+priv fn wi_read_row(st: sqlite.Stmt) -> wi_IntentRow needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let .Some(verb) = intent_verb_of(st.text(4)?) else { fail Fault { kind: .Storage } }
+    let .Some(state) = IntentStatus.parse(st.text(6)?) else { fail Fault { kind: .Storage } }
+    wi_IntentRow {
+        id: st.int(0)?,
+        op: st.int(1)?,
+        cid: st.int(2)?,
+        undo: st.int(3)? != 0,
+        verb,
+        dest: st.text(5)?,
+        state,
+        attempt: st.int(7)?,
+    }
+}
+
+priv fn wi_next_rows(mut db: sqlite.Db, account: str, limit: u64, max_created_ms: u64) -> Vec<wi_IntentRow> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     let rows: Vec<wi_IntentRow> = []
     let st = db.prepare("SELECT i.id, i.op, i.cid, i.undo, i.verb, i.dest, i.state, i.attempt
         FROM intents i
@@ -518,18 +534,7 @@ priv fn wi_next_rows(mut db: sqlite.Db, account: str, limit: u64, max_created_ms
         ORDER BY i.id ASC LIMIT ?2")?
     defer { let _ = try st.close() }
     bind(mut st, [.Text(account.clone()), .UInt(limit), .UInt(max_created_ms)])?
-    while st.step()? {
-        rows.push(wi_IntentRow {
-            id: st.int(0)?,
-            op: st.int(1)?,
-            cid: st.int(2)?,
-            undo: st.int(3)? != 0,
-            verb: st.text(4)?,
-            dest: st.text(5)?,
-            state: st.text(6)?,
-            attempt: st.int(7)?,
-        })
-    }
+    while st.step()? { rows.push(wi_read_row(st)?) }
     rows
 }
 
@@ -554,8 +559,7 @@ pub fn wi_claim(mut db: sqlite.Db, account: str, limit: u64, now_ms: u64, max_cr
                         [.Int(r.id), .UInt(now_ms)])?
                 },
                 .Some(cp) => {
-                    let .Some(verb) = intent_verb_of(r.verb) else { fail Fault { kind: .Storage } }
-                    if wi_dest_lost(mut db, account, verb, r.dest)? {
+                    if wi_dest_lost(mut db, account, r.verb, r.dest)? {
                         exec(mut db, "UPDATE intents SET state = 'conflict', settled_ms = ?2 WHERE id = ?1",
                             [.Int(r.id), .UInt(now_ms)])?
                         exec(mut db, "UPDATE intents SET state = 'canceled', settled_ms = ?2 WHERE inverse = ?1 AND state = 'queued'",
@@ -566,7 +570,7 @@ pub fn wi_claim(mut db: sqlite.Db, account: str, limit: u64, now_ms: u64, max_cr
                         let next_attempt: i64 = r.attempt + 1
                         exec(mut db, "UPDATE intents SET state = 'sending', attempt = ?2, claimed_ms = ?3 WHERE id = ?1",
                             [.Int(r.id), .Int(next_attempt), .UInt(now_ms)])?
-                        let built: Intent = wi_build_intent(mut db, account, r.id, next_attempt, r.op, r.undo, "sending", verb, r.dest, cp)?
+                        let built: Intent = wi_build_intent(mut db, account, r.id, next_attempt, r.op, r.undo, .Sending, r.verb, r.dest, cp)?
                         out.push(built)
                     }
                 },
@@ -602,7 +606,7 @@ pub fn wi_claim_batch(mut db: sqlite.Db, account: str, limit: u64, now_ms: u64, 
     let out: Vec<Intent> = []
     let seen_cids: Vec<i64> = []
     let seen_uids: Vec<u32> = []
-    let head_verb: str = ""
+    let head_verb: IntentVerb = .Read
     let head_dest: str = ""
     let head_place: str = ""
     let head_epoch: str = ""
@@ -621,8 +625,7 @@ pub fn wi_claim_batch(mut db: sqlite.Db, account: str, limit: u64, now_ms: u64, 
                             [.Int(r.id), .UInt(now_ms)])?
                     },
                     .Some(cp) => {
-                        let .Some(verb) = intent_verb_of(r.verb) else { fail Fault { kind: .Storage } }
-                        if wi_dest_lost(mut db, account, verb, r.dest)? {
+                        if wi_dest_lost(mut db, account, r.verb, r.dest)? {
                             exec(mut db, "UPDATE intents SET state = 'conflict', settled_ms = ?2 WHERE id = ?1",
                                 [.Int(r.id), .UInt(now_ms)])?
                             exec(mut db, "UPDATE intents SET state = 'canceled', settled_ms = ?2 WHERE inverse = ?1 AND state = 'queued'",
@@ -633,14 +636,14 @@ pub fn wi_claim_batch(mut db: sqlite.Db, account: str, limit: u64, now_ms: u64, 
                             let next_attempt: i64 = r.attempt + 1
                             exec(mut db, "UPDATE intents SET state = 'sending', attempt = ?2, claimed_ms = ?3 WHERE id = ?1",
                                 [.Int(r.id), .Int(next_attempt), .UInt(now_ms)])?
-                            head_verb = r.verb.clone()
+                            head_verb = r.verb
                             head_dest = r.dest.clone()
                             head_place = cp.place.clone()
                             head_epoch = wi_key_epoch(cp.key)
                             head_uid = cp.uid
                             seen_cids.push(r.cid)
                             seen_uids.push(cp.uid)
-                            let built: Intent = wi_build_intent(mut db, account, r.id, next_attempt, r.op, r.undo, "sending", verb, r.dest, cp)?
+                            let built: Intent = wi_build_intent(mut db, account, r.id, next_attempt, r.op, r.undo, .Sending, r.verb, r.dest, cp)?
                             out.push(built)
                         }
                     },
@@ -652,13 +655,12 @@ pub fn wi_claim_batch(mut db: sqlite.Db, account: str, limit: u64, now_ms: u64, 
                 if cp.place != head_place || cp.uid == 0 || cp.uid == 4294967295 || wi_key_epoch(cp.key) != head_epoch || seen_uids.contains(cp.uid) {
                     continue
                 }
-                let .Some(verb) = intent_verb_of(r.verb) else { fail Fault { kind: .Storage } }
                 let next_attempt: i64 = r.attempt + 1
                 exec(mut db, "UPDATE intents SET state = 'sending', attempt = ?2, claimed_ms = ?3 WHERE id = ?1",
                     [.Int(r.id), .Int(next_attempt), .UInt(now_ms)])?
                 seen_cids.push(r.cid)
                 seen_uids.push(cp.uid)
-                let built: Intent = wi_build_intent(mut db, account, r.id, next_attempt, r.op, r.undo, "sending", verb, r.dest, cp)?
+                let built: Intent = wi_build_intent(mut db, account, r.id, next_attempt, r.op, r.undo, .Sending, r.verb, r.dest, cp)?
                 out.push(built)
             }
         }
@@ -689,27 +691,15 @@ pub fn wi_pending(mut db: sqlite.Db, account: str, limit: u64) -> Vec<Intent> ne
             ORDER BY id ASC LIMIT ?2")?
         defer { let _ = try st.close() }
         bind(mut st, [.Text(account.clone()), .UInt(capped)])?
-        while st.step()? {
-            rows.push(wi_IntentRow {
-                id: st.int(0)?,
-                op: st.int(1)?,
-                cid: st.int(2)?,
-                undo: st.int(3)? != 0,
-                verb: st.text(4)?,
-                dest: st.text(5)?,
-                state: st.text(6)?,
-                attempt: st.int(7)?,
-            })
-        }
+        while st.step()? { rows.push(wi_read_row(st)?) }
     }
     let out: Vec<Intent> = []
     for r in rows {
-        let .Some(verb) = intent_verb_of(r.verb) else { fail Fault { kind: .Storage } }
         let cp: wi_CopyInfo = match wi_copy_info(mut db, r.cid)? {
             .Some(found) => found,
             .None => wi_CopyInfo { key: "", place: "", uid: 0u32 },
         }
-        let built: Intent = wi_build_intent(mut db, account, r.id, r.attempt, r.op, r.undo, r.state, verb, r.dest, cp)?
+        let built: Intent = wi_build_intent(mut db, account, r.id, r.attempt, r.op, r.undo, r.state, r.verb, r.dest, cp)?
         out.push(built)
     }
     out
@@ -738,32 +728,36 @@ pub fn wi_settle(mut db: sqlite.Db, id: i64, attempt: i64, outcome: IntentOutcom
         if !st.step()? {
             Option<wi_SettleRow>.None
         } else {
+            let .Some(verb) = intent_verb_of(st.text(3)?) else { fail Fault { kind: .Storage } }
+            let .Some(state) = IntentStatus.parse(st.text(5)?) else { fail Fault { kind: .Storage } }
             .Some(wi_SettleRow {
                 rid: st.int(0)?,
                 account: st.text(1)?,
                 cid: st.int(2)?,
-                verb: st.text(3)?,
+                verb,
                 dest: st.text(4)?,
-                state: st.text(5)?,
+                state,
                 attempt: st.int(6)?,
             })
         }
     }
     let .Some(row) = loaded else { fail invalid() }
-    if attempt < 1 || attempt != row.attempt || (row.state != "sending" && row.state != "uncertain") {
-        fail stale()
+    if attempt < 1 || attempt != row.attempt { fail stale() }
+    match row.state {
+        .Sending | .Uncertain => (),
+        .Queued | .Done | .Conflict | .Gone | .Denied | .Canceled => fail stale(),
     }
-    let .Some(verb) = intent_verb_of(row.verb) else { fail Fault { kind: .Storage } }
+    let verb: IntentVerb = row.verb
     let account_out: str = row.account.clone()
     let rid: i64 = row.rid
     let cid: i64 = row.cid
-    let final_state: str = match outcome {
+    let final_state: IntentStatus = match outcome {
         .Changed | .Unchanged => {
             exec(mut db, "UPDATE intents SET state = 'done', settled_ms = ?2 WHERE id = ?1",
                 [.Int(id), .UInt(now_ms)])?
-            wi_apply_copy_done(mut db, row, verb, moved)?
-            wi_after_answer(mut db, rid, account_out, verb == IntentVerb.Move && moved.key.len() == 0, now_ms)?
-            "done"
+            wi_apply_copy_done(mut db, row, moved)?
+            wi_after_answer(mut db, rid, account_out, verb is .Move && moved.key.len() == 0, now_ms)?
+            .Done
         },
         .Conflict | .CopiedUnconfirmed => {
             exec(mut db, "UPDATE intents SET state = 'conflict', settled_ms = ?2 WHERE id = ?1",
@@ -771,7 +765,7 @@ pub fn wi_settle(mut db: sqlite.Db, id: i64, attempt: i64, outcome: IntentOutcom
             exec(mut db, "UPDATE intents SET state = 'canceled', settled_ms = ?2 WHERE inverse = ?1 AND state = 'queued'",
                 [.Int(id), .UInt(now_ms)])?
             wi_after_answer(mut db, rid, account_out, false, now_ms)?
-            "conflict"
+            .Conflict
         },
         .Denied => {
             exec(mut db, "UPDATE intents SET state = 'denied', settled_ms = ?2 WHERE id = ?1",
@@ -779,7 +773,7 @@ pub fn wi_settle(mut db: sqlite.Db, id: i64, attempt: i64, outcome: IntentOutcom
             exec(mut db, "UPDATE intents SET state = 'canceled', settled_ms = ?2 WHERE inverse = ?1 AND state = 'queued'",
                 [.Int(id), .UInt(now_ms)])?
             wi_after_answer(mut db, rid, account_out, false, now_ms)?
-            "denied"
+            .Denied
         },
         .Gone => {
             exec(mut db, "UPDATE intents SET state = 'gone', settled_ms = ?2 WHERE id = ?1",
@@ -788,15 +782,15 @@ pub fn wi_settle(mut db: sqlite.Db, id: i64, attempt: i64, outcome: IntentOutcom
             exec(mut db, "UPDATE intents SET state = 'canceled', settled_ms = ?2 WHERE inverse = ?1 AND state = 'queued'",
                 [.Int(id), .UInt(now_ms)])?
             wi_after_answer(mut db, rid, account_out, true, now_ms)?
-            "gone"
+            .Gone
         },
         .Uncertain => {
             exec(mut db, "UPDATE intents SET state = 'uncertain' WHERE id = ?1", [.Int(id)])?
-            "uncertain"
+            .Uncertain
         },
         .NotSent => {
             exec(mut db, "UPDATE intents SET state = 'queued' WHERE id = ?1", [.Int(id)])?
-            "queued"
+            .Queued
         },
     }
     IntentState {
@@ -816,15 +810,24 @@ pub fn wi_removed(mut db: sqlite.Db, cid: i64, now_ms: u64) -> bool needs { sqli
 
 /// Effective intent status of `(op, rid, undo)` for `MailSummary` and `MailReceipt`.
 pub fn wi_op_state(mut db: sqlite.Db, op: i64, rid: i64, undo: bool) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let best: u64 = 0
+    let best_rank: u64 = 0
+    let best: Option<IntentStatus> = .None
     let st = db.prepare("SELECT state FROM intents WHERE op = ?1 AND rid = ?2 AND undo = ?3")?
     defer { let _ = try st.close() }
     bind(mut st, [.Int(op), .Int(rid), .Bool(undo)])?
     while st.step()? {
-        let r: u64 = wi_state_rank(st.text(0)?)
-        if r > best { best = r }
+        let raw: str = st.text(0)?
+        let .Some(state) = IntentStatus.parse(raw) else { fail bad_durable("intents.state", raw) }
+        let r: u64 = wi_state_rank(state)
+        if r > best_rank {
+            best_rank = r
+            best = .Some(state)
+        }
     }
-    wi_rank_word(best)
+    match best {
+        .Some(state) => state.word(),
+        .None => "",
+    }
 }
 
 /// An explicit revocation retires unsent edits. A write that might have

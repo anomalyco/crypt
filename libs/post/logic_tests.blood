@@ -49,8 +49,8 @@ test "wi_claim orders one intent per message, wi_recover resets sending, and wi_
         let .Some(rid) = message_rid(mut db, "g", "gm1")? else { assert false; return }
         let cid = get_int(mut db, "SELECT cid FROM copies WHERE rid = ?1", [.Int(rid)])?
         exec(mut db, "INSERT INTO ops(id, kind, verb, at_ms) VALUES (1, 'mail', 'read', ?1), (2, 'mail', 'star', ?1)", [.UInt(LOGIC_NOW - 20_000)])?
-        wi_insert_intent(mut db, 1, rid, "g", cid, false, .None, "read", "", "", LOGIC_NOW - 20_000)?
-        wi_insert_intent(mut db, 2, rid, "g", cid, false, .None, "star", "", "", LOGIC_NOW - 19_000)?
+        wi_insert_intent(mut db, 1, rid, "g", cid, false, .None, .Read, "", "", LOGIC_NOW - 20_000)?
+        wi_insert_intent(mut db, 2, rid, "g", cid, false, .None, .Star, "", "", LOGIC_NOW - 19_000)?
 
         let batch1 = wi_claim(mut db, "g", 10, LOGIC_NOW, LOGIC_NOW)?
         assert batch1.len() == 1 && batch1[0].attempt == 1

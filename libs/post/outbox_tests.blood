@@ -47,7 +47,7 @@ test "outbox hold window, claim fencing, undo, crash recovery, dl_seen, and stal
 
         // Crash recovery transitions submitting -> uncertain (never auto-re-sent).
         assert dl_recover(mut db, due_at + 100)? == 1
-        assert dl_state(mut db, parcel.id)?.state == "uncertain"
+        assert dl_state(mut db, parcel.id)?.state == .Uncertain
         assert dl_claim_next(mut db, "acct", due_at + 1_000)? is .None
 
         // A copy with matching mid outside Sent settles nothing; a copy in the Sent place settles it as accepted.
@@ -64,7 +64,7 @@ test "outbox hold window, claim fencing, undo, crash recovery, dl_seen, and stal
             } }],
             end: .Open,
         }, due_at + 150)?
-        assert dl_state(mut db, parcel.id)?.state == "uncertain"
+        assert dl_state(mut db, parcel.id)?.state == .Uncertain
         let _ = sy_apply(mut db, SyncBatch {
             account: "acct", place: "",
             items: [.Mail { mail: SyncMail {
@@ -74,7 +74,7 @@ test "outbox hold window, claim fencing, undo, crash recovery, dl_seen, and stal
             } }],
             end: .Open,
         }, due_at + 200)?
-        assert dl_state(mut db, parcel.id)?.state == "accepted"
+        assert dl_state(mut db, parcel.id)?.state == .Accepted
 
         // sent_check_settle rejects stale attempt and settles active attempt.
         ob_make_draft(mut db, "d2")?
@@ -86,7 +86,7 @@ test "outbox hold window, claim fencing, undo, crash recovery, dl_seen, and stal
         } catch { Fault { kind: .Stale, .. } => true, Fault { .. } => false, _ => ? }
         assert sc_stale
         let sc_ok = sent_check_settle(mut db, p2.id, p2.attempt, .Sent { entry: "e1" }, due_at)?
-        assert sc_ok.state == "rejected" || sc_ok.state == "accepted"
+        assert sc_ok.state == .Rejected || sc_ok.state == .Accepted
     }
 }
 
@@ -99,7 +99,7 @@ priv fn ob_imap_accept(mut db: sqlite.Db, draft_id: str, now: u64, raw: [u8]) ->
     let src: Vec<u8> = []
     src.push_bytes(raw)
     let st = delivery_settle(mut db, p.id, p.attempt, .Accepted { remote: "", thread: "", source: move src }, now)?
-    assert st.state == "accepted" && st.filing == "pending"
+    assert st.state == .Accepted && st.filing == .Pending
     p
 }
 
@@ -153,12 +153,12 @@ test "sent_filing tracks backoff, max tries, terminal refusal, send_checks, and 
         assert sent_filing_due(mut db, "acct", t1 + 60_000)?
         sent_filing_settle(mut db, p1.id, .Refused { reason: "refused", terminal: false }, t1 + 60_000)?
         assert sent_filing_wake(mut db, "acct", t1 + 60_000)? == .Some(t1 + 180_000)
-        assert dl_state(mut db, p1.id)?.state == "accepted"
+        assert dl_state(mut db, p1.id)?.state == .Accepted
 
         // Confirming without remote leaves remote NULL; a later pull (dl_seen) fills it in.
         sent_filing_settle(mut db, p1.id, .Confirmed { remote: "" }, t1 + 180_000)?
         let s1 = dl_state(mut db, p1.id)?
-        assert s1.state == "accepted" && s1.filing == "confirmed"
+        assert s1.state == .Accepted && s1.filing == .Confirmed
         assert find_text(mut db, "SELECT remote FROM outbox WHERE id = ?1", [.Int(p1.id)])? is .None
         assert !has_row(mut db, "SELECT 1 FROM imap_sent_retry WHERE op = ?1", [.Int(p1.id)])?
 
@@ -167,7 +167,7 @@ test "sent_filing tracks backoff, max tries, terminal refusal, send_checks, and 
         sent_filing_settle(mut db, p2.id, .Refused { reason: "tooLarge", terminal: true }, now)?
         assert !sent_filing_due(mut db, "acct", now + 86_400_000)?
         assert sent_filing_wake(mut db, "acct", now + 86_400_000)? is .None
-        assert dl_state(mut db, p2.id)?.state == "accepted"
+        assert dl_state(mut db, p2.id)?.state == .Accepted
 
         // Diagnostic send_checks rows are excluded from automatic Sent filing.
         let p3 = ob_imap_accept(mut db, "d3", now, raw)?
@@ -185,7 +185,7 @@ test "sent_filing tracks backoff, max tries, terminal refusal, send_checks, and 
             } }],
             end: .Open,
         }, now + 500)?
-        assert dl_state(mut db, p2.id)?.filing == "confirmed"
+        assert dl_state(mut db, p2.id)?.filing == .Confirmed
         assert !has_row(mut db, "SELECT 1 FROM imap_sent_retry WHERE op = ?1", [.Int(p2.id)])?
 
         // 7-day cutoff excludes untracked legacy rows, but keeps active scheduled retries alive.

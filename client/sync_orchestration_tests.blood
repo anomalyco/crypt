@@ -1591,7 +1591,7 @@ test "plain IMAP/SMTP send appends to Sent with (\\Seen) and confirms filing (#1
         assert cmd.starts_with("APPEND \"Sent\" (\\Seen) \"")
         assert !cmd.contains("\\Draft")
         let st = post.dl_state(mut db, id)?
-        assert st.state == "accepted" && st.filing == "confirmed"
+        assert st.state == .Accepted && st.filing == .Confirmed
         let want_key = "${post.sha256_hex("Sent")}:77:10"
         assert post.find_text(mut db, "SELECT remote FROM outbox WHERE id = ?1", [.Int(id)])? == .Some(want_key)
         assert SentTestScript.append_body().contains("Plain body")
@@ -1610,7 +1610,7 @@ test "IMAP Sent filing handles no UIDPLUS, auto-file dedup, partial MID, and fai
         let res = transfer_mail(mut db, login, false)?
         assert res.delivered == 1 && res.unresolved == 0
         assert SentTestScript.append_count() == 1
-        assert post.dl_state(mut db, id)?.filing == "confirmed"
+        assert post.dl_state(mut db, id)?.filing == .Confirmed
         assert post.find_text(mut db, "SELECT remote FROM outbox WHERE id = ?1", [.Int(id)])? is .None
     }
 
@@ -1627,7 +1627,7 @@ test "IMAP Sent filing handles no UIDPLUS, auto-file dedup, partial MID, and fai
         assert SentTestScript.search_count() == 1
         assert SentTestScript.append_count() == 0
         assert SentTestScript.sent_count() == 1
-        assert post.dl_state(mut db, id)?.filing == "confirmed"
+        assert post.dl_state(mut db, id)?.filing == .Confirmed
         let want_key = "${post.sha256_hex("Sent")}:77:10"
         assert post.find_text(mut db, "SELECT remote FROM outbox WHERE id = ?1", [.Int(id)])? == .Some(want_key)
     }
@@ -1648,7 +1648,7 @@ test "IMAP Sent filing handles no UIDPLUS, auto-file dedup, partial MID, and fai
         assert SentTestScript.search_count() == 1
         assert SentTestScript.append_count() == 1
         assert SentTestScript.sent_count() == 2
-        assert post.dl_state(mut db, id)?.filing == "confirmed"
+        assert post.dl_state(mut db, id)?.filing == .Confirmed
     }
 
     // 4. Failed UID SEARCH never falls through to a blind APPEND and backs off.
@@ -1665,7 +1665,7 @@ test "IMAP Sent filing handles no UIDPLUS, auto-file dedup, partial MID, and fai
         assert SentTestScript.search_count() == 1
         assert SentTestScript.append_count() == 0
         let st = post.dl_state(mut db, id)?
-        assert st.state == "accepted" && st.filing == "pending"
+        assert st.state == .Accepted && st.filing == .Pending
         assert !post.sent_filing_due(mut db, "acct", wall_ms())?
     }
 }
@@ -1684,7 +1684,7 @@ test "IMAP Sent filing handles refusals, uncertain drops, missing Sent, read-onl
             assert r1.delivered == 1 && r1.unresolved == 0
             assert SentTestScript.smtp_sends() == 1 && SentTestScript.append_count() == 1
             let st = post.dl_state(mut db, id)?
-            assert st.state == "accepted" && st.filing == "pending"
+            assert st.state == .Accepted && st.filing == .Pending
             // Immediate second flush does not busy-spin or re-send.
             let r2 = transfer_mail(mut db, login, false)?
             assert r2.delivered == 0 && r2.unresolved == 0
@@ -1703,7 +1703,7 @@ test "IMAP Sent filing handles refusals, uncertain drops, missing Sent, read-onl
         let r1 = transfer_mail(mut db, login, false)?
         assert r1.delivered == 1 && r1.unresolved == 0
         assert SentTestScript.append_count() == 1 && SentTestScript.sent_count() == 1
-        assert post.dl_state(mut db, id)?.filing == "pending"
+        assert post.dl_state(mut db, id)?.filing == .Pending
         // Expire backoff and retry.
         SentTestScript.set_mode(.AppendWithUid)
         post.exec(mut db, "UPDATE imap_sent_retry SET next_ms = 0 WHERE op = ?1", [.Int(id)])?
@@ -1711,7 +1711,7 @@ test "IMAP Sent filing handles refusals, uncertain drops, missing Sent, read-onl
         assert r2.delivered == 0 && r2.unresolved == 0
         assert SentTestScript.smtp_sends() == 1 && SentTestScript.append_count() == 1
         assert SentTestScript.sent_count() == 1
-        assert post.dl_state(mut db, id)?.filing == "confirmed"
+        assert post.dl_state(mut db, id)?.filing == .Confirmed
     }
 
     // 3. Dropped reply when server lost the APPEND: retry appends once after backoff.
@@ -1725,13 +1725,13 @@ test "IMAP Sent filing handles refusals, uncertain drops, missing Sent, read-onl
         let r1 = transfer_mail(mut db, login, false)?
         assert r1.delivered == 1 && r1.unresolved == 0
         assert SentTestScript.append_count() == 1 && SentTestScript.sent_count() == 0
-        assert post.dl_state(mut db, id)?.filing == "pending"
+        assert post.dl_state(mut db, id)?.filing == .Pending
         SentTestScript.set_mode(.AppendWithUid)
         post.exec(mut db, "UPDATE imap_sent_retry SET next_ms = 0 WHERE op = ?1", [.Int(id)])?
         let _ = transfer_mail(mut db, login, false)?
         assert SentTestScript.smtp_sends() == 1 && SentTestScript.append_count() == 2
         assert SentTestScript.sent_count() == 1
-        assert post.dl_state(mut db, id)?.filing == "confirmed"
+        assert post.dl_state(mut db, id)?.filing == .Confirmed
     }
 
     // 4. Missing Sent folder (both absent from places and stale in places) never appends or spins.
@@ -1746,7 +1746,7 @@ test "IMAP Sent filing handles refusals, uncertain drops, missing Sent, read-onl
             let res = transfer_mail(mut db, login, false)?
             assert res.delivered == 1 && res.unresolved == 0
             assert SentTestScript.append_count() == 0
-            assert post.dl_state(mut db, id)?.filing == "pending"
+            assert post.dl_state(mut db, id)?.filing == .Pending
             assert !post.sent_filing_due(mut db, "acct", wall_ms())?
         }
     }
@@ -1763,7 +1763,7 @@ test "IMAP Sent filing handles refusals, uncertain drops, missing Sent, read-onl
         assert res.delivered == 1 && res.unresolved == 0
         assert SentTestScript.smtp_sends() == 1 && SentTestScript.imap_opens() == 0
         assert SentTestScript.append_count() == 0
-        assert post.dl_state(mut db, id)?.filing == "pending"
+        assert post.dl_state(mut db, id)?.filing == .Pending
     }
 
     // 6. Only matching auto-filing IMAP/SMTP provider + account pairs (and Gmail API) skip APPEND.
@@ -1795,7 +1795,7 @@ test "IMAP Sent filing handles refusals, uncertain drops, missing Sent, read-onl
         let res = transfer_mail(mut db, login, false)?
         assert res.delivered == 1 && res.unresolved == 0
         assert SentTestScript.smtp_sends() == 1 && SentTestScript.append_count() == 0
-        assert post.dl_state(mut db, id)?.filing == "pending"
+        assert post.dl_state(mut db, id)?.filing == .Pending
     }
     // Split config (imap.example.com + smtp.gmail.com) still appends to the IMAP Sent folder.
     provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
@@ -1808,7 +1808,7 @@ test "IMAP Sent filing handles refusals, uncertain drops, missing Sent, read-onl
         let res = transfer_mail(mut db, login, false)?
         assert res.delivered == 1 && res.unresolved == 0
         assert SentTestScript.append_count() == 1
-        assert post.dl_state(mut db, id)?.filing == "confirmed"
+        assert post.dl_state(mut db, id)?.filing == .Confirmed
     }
 
     // 7. Stale cached 'Sent Items' (key sorts before 'Sent') does not mask live '\Sent' folder,
@@ -1831,7 +1831,7 @@ test "IMAP Sent filing handles refusals, uncertain drops, missing Sent, read-onl
         assert res.delivered == 1 && res.unresolved == 0
         assert SentTestScript.append_count() == 1
         assert SentTestScript.append_cmd().starts_with("APPEND \"Sent\" (\\Seen) \"")
-        assert post.dl_state(mut db, id)?.filing == "confirmed"
+        assert post.dl_state(mut db, id)?.filing == .Confirmed
         assert post.find_text(mut db, "SELECT remote FROM outbox WHERE id = ?1", [.Int(id)])? == .Some("${new_key}:77:10")
     }
     provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
@@ -1865,7 +1865,7 @@ test "IMAP Sent filing handles refusals, uncertain drops, missing Sent, read-onl
         assert res.delivered == 1 && res.unresolved == 0
         assert SentTestScript.search_count() == 1 && SentTestScript.append_count() == 0
         let st = post.dl_state(mut db, id)?
-        assert st.state == "accepted" && st.filing == "pending"
+        assert st.state == .Accepted && st.filing == .Pending
         assert !post.sent_filing_due(mut db, "acct", wall_ms())?
     }
 
@@ -1882,7 +1882,7 @@ test "IMAP Sent filing handles refusals, uncertain drops, missing Sent, read-onl
             assert res.delivered == 1 && res.unresolved == 0
             assert SentTestScript.append_count() == 1 && SentTestScript.sent_count() == 0
             let st = post.dl_state(mut db, id)?
-            assert st.state == "accepted" && st.filing == "pending"
+            assert st.state == .Accepted && st.filing == .Pending
             assert !post.sent_filing_due(mut db, "acct", wall_ms())?
         }
     }
@@ -1898,7 +1898,7 @@ test "IMAP Sent filing handles refusals, uncertain drops, missing Sent, read-onl
         let res = transfer_mail(mut db, login, false)?
         assert res.delivered == 1 && res.unresolved == 0
         assert SentTestScript.search_count() == 1 && SentTestScript.append_count() == 0
-        assert post.dl_state(mut db, id)?.filing == "confirmed"
+        assert post.dl_state(mut db, id)?.filing == .Confirmed
     }
     provide { sqlite.SqliteSys, std.sys.Host, SentTestScripted, SentTestWire } {
         SentTestScript.reset(.AppendWithUid)
@@ -1910,7 +1910,7 @@ test "IMAP Sent filing handles refusals, uncertain drops, missing Sent, read-onl
         let res = transfer_mail(mut db, login, false)?
         assert res.delivered == 1 && res.unresolved == 0
         assert SentTestScript.append_count() == 1
-        assert post.dl_state(mut db, id)?.filing == "confirmed"
+        assert post.dl_state(mut db, id)?.filing == .Confirmed
     }
 
     // 11. Unassigned cached Sent folder now marked \Trash or \Junk is rejected as noSentFolder.
@@ -1925,7 +1925,7 @@ test "IMAP Sent filing handles refusals, uncertain drops, missing Sent, read-onl
             let res = transfer_mail(mut db, login, false)?
             assert res.delivered == 1 && res.unresolved == 0
             assert SentTestScript.append_count() == 0
-            assert post.dl_state(mut db, id)?.filing == "pending"
+            assert post.dl_state(mut db, id)?.filing == .Pending
             assert post.find_text(mut db, "SELECT reason FROM imap_sent_retry WHERE op = ?1", [.Int(id)])? == .Some("noSentFolder")
             assert !post.sent_filing_due(mut db, "acct", wall_ms())?
         }
@@ -1945,7 +1945,7 @@ test "IMAP Sent filing handles refusals, uncertain drops, missing Sent, read-onl
             assert res.delivered == 1 && res.unresolved == 0
             assert SentTestScript.append_count() == 1
             let st = post.dl_state(mut db, id)?
-            assert st.state == "accepted" && st.filing == "pending"
+            assert st.state == .Accepted && st.filing == .Pending
             assert post.find_text(mut db, "SELECT reason FROM imap_sent_retry WHERE op = ?1", [.Int(id)])? == .Some("tooLarge")
             assert post.find_int(mut db, "SELECT tries FROM imap_sent_retry WHERE op = ?1", [.Int(id)])? == .Some(post.SENT_FILING_MAX_TRIES)
             assert !post.sent_filing_due(mut db, "acct", now + 86_400_000)?
@@ -1977,7 +1977,7 @@ test "IMAP Sent filing handles refusals, uncertain drops, missing Sent, read-onl
         let r2 = transfer_mail(mut db, login, false)?
         assert r2.delivered == 0 && r2.unresolved == 0
         assert SentTestScript.append_count() == 1
-        assert post.dl_state(mut db, id)?.filing == "confirmed"
+        assert post.dl_state(mut db, id)?.filing == .Confirmed
     }
 
     // 14. Rate-limited Sent filing stops the batch and propagates the throttle deadline to the
@@ -2018,7 +2018,7 @@ test "IMAP Sent filing handles refusals, uncertain drops, missing Sent, read-onl
         SentTestScript.set_mode(.AppendWithUid)
         let _ = autosync_tick(mut db, mut logins, mut sched, "", pace1.next_flush_ms)?
         assert SentTestScript.append_count() == 2
-        assert post.dl_state(mut db, id2)?.filing == "confirmed"
+        assert post.dl_state(mut db, id2)?.filing == .Confirmed
         let .Some(pace2) = pace_find(sched, "acct") else { assert false; return }
         assert pace2.next_flush_ms == 0 && pace2.flush_failures == 0
     }

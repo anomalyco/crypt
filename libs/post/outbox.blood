@@ -22,35 +22,43 @@ pub const ob_FROZEN_MATCH: str = "CASE WHEN json_valid(o.frozen) THEN
             f.id = json_extract(j.value, '$.id') AND lower(f.sha256) = lower(json_extract(j.value, '$.sha256')) END)
     ELSE 0 END"
 
-priv fn ob_waiting(state: str, due: u64, now_ms: u64, waiting: str, enabled: bool, mut out: Out) {
-    if state != "scheduled" && state != "held" && state != "uncertain" && state != "unconfirmed" {
-        out.null()
-        return
+priv fn ob_waiting(state: OutboxState, due: u64, now_ms: u64, waiting: str, enabled: bool, mut out: Out) {
+    match state {
+        .Submitting | .Accepted | .Rejected | .Canceled => out.null(),
+        .Uncertain | .Unconfirmed => {
+            out.obj()
+            out.field_text("reason", "checking")
+            out.field_null("next_try_ms")
+            out.end_obj()
+        },
+        .Scheduled => {
+            out.obj()
+            out.field_text("reason", "scheduled")
+            out.field_uint("next_try_ms", due)
+            out.end_obj()
+        },
+        .Held => {
+            out.obj()
+            if waiting.len() > 0 {
+                out.field_text("reason", waiting)
+                out.field_uint("next_try_ms", due)
+            } else if due > now_ms || enabled {
+                out.field_text("reason", "held")
+                out.field_uint("next_try_ms", std.num.max<u64>(due, now_ms))
+            } else {
+                out.field_text("reason", "manual")
+                out.field_null("next_try_ms")
+            }
+            out.end_obj()
+        },
     }
-    out.obj()
-    if state == "uncertain" || state == "unconfirmed" {
-        out.field_text("reason", "checking")
-        out.field_null("next_try_ms")
-    } else if state == "scheduled" {
-        out.field_text("reason", "scheduled")
-        out.field_uint("next_try_ms", due)
-    } else if waiting.len() > 0 {
-        out.field_text("reason", waiting)
-        out.field_uint("next_try_ms", due)
-    } else if due > now_ms || enabled {
-        out.field_text("reason", "held")
-        out.field_uint("next_try_ms", std.num.max<u64>(due, now_ms))
-    } else {
-        out.field_text("reason", "manual")
-        out.field_null("next_try_ms")
-    }
-    out.end_obj()
 }
 
 /// The frozen JSON remains the submission's draft even after an undo, another edit or a
 /// permanent discard. A read never releases a scheduled message or changes its state.
-priv fn ob_write(st: sqlite.Stmt, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let state: str = st.text(4)?
+priv fn ob_write(st: sqlite.Stmt, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let .Some(state) = OutboxState.parse(st.text(4)?) else { fail Fault { kind: .Storage } }
+    let .Some(filing) = FilingState.parse(st.text(14)?) else { fail Fault { kind: .Storage } }
     let due: u64 = st.u64(5)?
     out.obj()
     out.field_bool("unsubscribe", st.int(16)? != 0)
@@ -66,10 +74,10 @@ priv fn ob_write(st: sqlite.Stmt, now_ms: u64, mut out: Out) needs { sqlite.Sqli
     out.field_text("sender", st.text(3)?)
     out.field_int("id", st.int(0)?)
     out.field_text("account", st.text(1)?)
-    out.field_text("state", state)
+    out.field_text("state", state.word())
     out.field_uint("due_ms", due)
     out.field_text("mid", st.text(7)?)
-    out.field_text("filing", st.text(14)?)
+    out.field_text("filing", filing.word())
     if st.is_null(17)? { out.field_null("check_to") } else { out.field_text("check_to", st.text(17)?) }
     out.field_bool("reply", st.int(9)? != 0)
     out.field_bool("confirmed", st.int(18)? != 0)
@@ -82,8 +90,8 @@ priv fn ob_submission(mut db: sqlite.Db, op: i64, now_ms: u64, drive: bool, mut 
     st.bind_int(1, op)?
     if !st.step()? { fail invalid() }
     if drive {
-        let state: str = st.text(4)?
-        if (state == "held" || state == "scheduled") && st.u64(5)? <= now_ms && st.int(15)? == 0 { fail offline() }
+        let .Some(state) = OutboxState.parse(st.text(4)?) else { fail Fault { kind: .Storage } }
+        if (state is .Held || state is .Scheduled) && st.u64(5)? <= now_ms && st.int(15)? == 0 { fail offline() }
     }
     out.obj()
     out.key("Submission")
@@ -91,10 +99,11 @@ priv fn ob_submission(mut db: sqlite.Db, op: i64, now_ms: u64, drive: bool, mut 
     out.end_obj()
 }
 
-priv fn ob_state(mut db: sqlite.Db, op: i64) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+priv fn ob_state(mut db: sqlite.Db, op: i64) -> OutboxState needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     let state: Option<str> = find_text(mut db, "SELECT state FROM outbox WHERE id = ?1", [.Int(op)])?
     let .Some(value) = state else { fail invalid() }
-    value.clone()
+    let .Some(parsed) = OutboxState.parse(value) else { fail Fault { kind: .Storage } }
+    parsed
 }
 
 priv fn ob_recipients(json: str) -> u64 fails { Fault } {
@@ -194,13 +203,13 @@ priv fn ob_send(mut db: sqlite.Db, args: std.json.Value, later: bool, now_ms: u6
     let sender: str = ob_sender(mut db, id, rev)?
     let due: i64 = ob_earliest(now_ms)?
     let scheduled: Option<i64> = .None
-    let state: str = "held"
+    let state: OutboxState = .Held
     if later {
         let at: i64 = want_int(args, "at_ms")?
         if at < due { fail invalid() }
         due = at
         scheduled = .Some(at)
-        state = "scheduled"
+        state = .Scheduled
     }
     let mid: str = ob_mid(mut db, id, rev, now_ms, sender)?
     // Use GetDraft's single writer. json_each takes the Draft member of the answer as
@@ -210,7 +219,7 @@ priv fn ob_send(mut db: sqlite.Db, args: std.json.Value, later: bool, now_ms: u6
     exec(mut db, "INSERT INTO outbox (account, draft, frozen, sender, state, due_ms, scheduled_ms, mid, conversation, reply, created_ms)
         SELECT account, id, (SELECT value FROM json_each(?2) WHERE key = 'Draft'), ?3, ?4, ?5, ?6, ?7, thread,
             mode IN ('Reply', 'ReplyAll'), ?8 FROM drafts WHERE id = ?1",
-        [.Text(id.clone()), .Text(snapshot.finish()), .Text(sender), .Text(state), .Int(due), int_or_null(scheduled), .Text(mid), .UInt(now_ms)])?
+        [.Text(id.clone()), .Text(snapshot.finish()), .Text(sender), .Text(state.word()), .Int(due), int_or_null(scheduled), .Text(mid), .UInt(now_ms)])?
     let op: i64 = get_int(mut db, "SELECT last_insert_rowid()", [])?
     ob_signature(mut db, op, field(args, "signature_image"))?
     exec(mut db, "UPDATE drafts SET state = 'sending' WHERE id = ?1", [.Text(id)])?
@@ -234,7 +243,7 @@ priv fn ob_may_requeue(mut db: sqlite.Db, op: i64) needs { sqlite.SqliteSys } fa
 pub fn ob_reschedule(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     let op: i64 = want_int(args, "op")?
     let at: i64 = want_int(args, "at_ms")?
-    if ob_state(mut db, op)? != "scheduled" { fail stale() }
+    if !(ob_state(mut db, op)? is .Scheduled) { fail stale() }
     ob_may_requeue(mut db, op)?
     if at < ob_earliest(now_ms)? { fail invalid() }
     exec(mut db, "UPDATE outbox SET due_ms = ?2, scheduled_ms = ?2 WHERE id = ?1", [.Int(op), .Int(at)])?

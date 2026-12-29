@@ -89,7 +89,7 @@ fn dj_link(mut db: sqlite.Db, account: str, draft: str, entry: str, now_ms: u64)
 fn dj_saved(mut db: sqlite.Db, row: dj_Row, server: str, entry: str, now_ms: u64) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     let linked: str = find_text(mut db, "SELECT entry FROM draft_continues WHERE draft = ?1 AND account = ?2",
         [.Text(row.draft.clone()), .Text(row.account.clone())])? ?? ""
-    let overwritten: str = if row.state == "conflict" && row.keep { row.other.clone() } else { "" }
+    let overwritten: str = if row.state is .Conflict && row.keep { row.other.clone() } else { "" }
     exec(mut db, "UPDATE draft_remote SET claim = '', uncertain = 0, target = '', state = 'saved', server = ?2, entry = ?3,
             saved_rev = claimed_rev, saved_ms = ?4, keep = 0, other = '', remote_ms = 0, reason = '', next_ms = NULL, settled_ms = ?4
         WHERE id = ?1", [.Int(row.id), .Text(server.clone()), .Text(entry.clone()), .UInt(now_ms)])?
@@ -116,22 +116,22 @@ fn dj_retired(mut db: sqlite.Db, row: dj_Row, now_ms: u64) -> bool needs { sqlit
 
 /// Ends a save with what the provider said of the copy: 'deleted' or 'sent'. A "keep this
 /// one" is spent with it.
-fn dj_stop(mut db: sqlite.Db, id: i64, state: str, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+fn dj_stop(mut db: sqlite.Db, id: i64, state: DraftJobStatus, now_ms: u64) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     exec(mut db, "UPDATE draft_remote SET claim = '', uncertain = 0, target = '', state = ?2, keep = 0, reason = '',
-            next_ms = NULL, settled_ms = ?3 WHERE id = ?1", [.Int(id), .Text(state.clone()), .UInt(now_ms)])?
+            next_ms = NULL, settled_ms = ?3 WHERE id = ?1", [.Int(id), .Text(state.word()), .UInt(now_ms)])?
 }
 
-/// Where the draft's provider work stands now; "retired" when its record went.
+/// Where the draft's provider work stands now; `.Retired` when its record went.
 fn dj_state(mut db: sqlite.Db, was: dj_Row) -> DraftJobState needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     let .Some(now) = dj_load(mut db, was.id)? else {
-        return DraftJobState { id: was.id, account: was.account.clone(), draft: was.draft.clone(), state: "retired", attempt: was.attempt }
+        return DraftJobState { id: was.id, account: was.account.clone(), draft: was.draft.clone(), state: .Retired, attempt: was.attempt }
     }
     DraftJobState {
         id: now.id,
         account: now.account.clone(),
         draft: now.draft.clone(),
-        state: now.state.clone(),
-        claim: now.claim.clone(),
+        state: now.state,
+        claim: now.claim,
         uncertain: now.uncertain,
         attempt: now.attempt,
     }
@@ -144,8 +144,9 @@ fn dj_state(mut db: sqlite.Db, was: dj_Row) -> DraftJobState needs { sqlite.Sqli
 pub fn dj_finish(mut db: sqlite.Db, id: i64, attempt: i64, outcome: DraftOutcome, now_ms: u64) -> DraftJobState needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     if now_ms > 4611686018427387904 { fail invalid() }
     let .Some(row) = dj_load(mut db, id)? else { fail invalid() }
-    if attempt < 1 || attempt != row.attempt || row.claim.len() == 0 { fail stale() }
-    let save: bool = row.claim == "save"
+    if attempt < 1 || attempt != row.attempt { fail stale() }
+    let .Some(work) = row.claim else { fail stale() }
+    let save: bool = work is .Save
     let changed: bool = false
     match outcome {
         .Saved { server, entry, remote, size, hash } => {
@@ -164,11 +165,11 @@ pub fn dj_finish(mut db: sqlite.Db, id: i64, attempt: i64, outcome: DraftOutcome
                 [.Int(id), .Int(at), .Text(other.clone()), .UInt(now_ms), .Text(server.clone())])?
         },
         .Gone => {
-            if save { dj_stop(mut db, id, "deleted", now_ms)? } else { changed = dj_retired(mut db, row, now_ms)? }
+            if save { dj_stop(mut db, id, .Deleted, now_ms)? } else { changed = dj_retired(mut db, row, now_ms)? }
         },
         .Sent => {
             if !save { fail invalid() }
-            dj_stop(mut db, id, "sent", now_ms)?
+            dj_stop(mut db, id, .Sent, now_ms)?
         },
         .Retired => {
             if save { fail invalid() }
