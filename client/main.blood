@@ -37,7 +37,6 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
     let tx = commands.sink()
     let svc_cmd_tx = commands.sink()
     let ro_tx = ro_commands.sink()
-    let ro_fb_tx = commands.sink()
     let ro_mail_tx = events.sink()
     let replies = events.sink()
     let idle_mail_tx = events.sink()
@@ -84,7 +83,7 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
         }
         let reader_worker = fork {
             if ro_path.len() > 0 {
-                serve_read_snapshot(ro_path, ro_commands, ro_mail_tx, ro_fb_tx, host)
+                serve_read_snapshot(ro_path, ro_commands, ro_mail_tx, host)
             }
         }
         let bg = fork {
@@ -163,7 +162,6 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
     let _ = std.sync.Channel.into_vec(move looks)
     let _ = std.sync.Channel.into_vec(move known)
     ro_tx.release()
-    ro_fb_tx.release()
     ro_mail_tx.release()
     tx.release()
     svc_cmd_tx.release()

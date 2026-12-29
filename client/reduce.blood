@@ -62,6 +62,10 @@ fn red_refresh(mut s: Shell) {
     request(mut s, .Directory)
     if !s.list.loading {
         if s.list.loaded { list_refresh(mut s) } else { list_load(mut s) }
+    } else if s.net.ro_flying is .Some(f) && f.epoch == s.list.epoch && f.kind is .View { more: false, .. } {
+        // An in-flight initial snapshot may predate this change; queue one follow-up refresh
+        // behind it without bumping the epoch.
+        list_refresh(mut s)
     }
     if s.reader.open {
         let key = s.reader.key.clone()

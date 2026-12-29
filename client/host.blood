@@ -1,24 +1,67 @@
 namespace crypt
 
-/// One request is in flight at a time. A reply always belongs to the request
-/// the shell popped, even if a view changed or an event arrived in between.
+enum PumpFault {
+    Offline
+    Closed
+    Other { wire: str }
+}
+
+fn PumpFault.parse(wire: str) -> PumpFault {
+    if wire == "Offline" { .Offline }
+    else if wire == "Closed" { .Closed }
+    else { .Other { wire: wire.clone() } }
+}
+
+fn PumpFault.wire(f: PumpFault) -> str {
+    match f {
+        .Offline => "Offline"
+        .Closed => "Closed"
+        .Other { wire } => wire.clone()
+    }
+}
+
+enum PumpLink {
+    Starting
+    Ready
+    Reconnecting
+    Faulted { kind: PumpFault }
+}
+
+@derive(Copy, Eq)
+enum OAuthWait {
+    None
+    Google { ticket: u64, confirmed: bool }
+    Microsoft { ticket: u64, confirmed: bool }
+}
+
+@derive(Copy, Eq)
+enum MainFlight {
+    Idle
+    Resuming
+    Setup { ticket: u64, oauth: OAuthWait }
+    File
+    Import
+    Command
+}
+
+@derive(Copy, Eq)
+enum ReadLane {
+    Closed
+    Idle
+    Flying
+}
+
+/// At most one request is in flight on the main lane and one snapshot read on the
+/// read-only lane. Replies are tagged per lane (`Answer` vs `ReadAnswer`), so each
+/// reply always belongs to the request its lane popped, even if a view changed or
+/// an event arrived in between.
 struct Pump {
     wake_at: u64 = 0
-    ready: bool = false
-    ro_open: bool = true
-    resuming: bool = false
+    link: PumpLink = .Starting
+    main: MainFlight = .Idle
+    read: ReadLane = .Idle
     checking: bool = false
-    waiting: bool = false
-    fault: str = ""
     import_path: str = ""
-    importing: bool = false
-    setup_ticket: u64 = 0
-    google: u64 = 0
-    confirm_google: bool = false
-    microsoft: u64 = 0
-    confirm_microsoft: bool = false
-    file_active: bool = false
-    reconnecting: bool = false
 }
 
 priv fn imported(mut s: Shell, ok: bool) {
@@ -33,26 +76,30 @@ priv fn imported(mut s: Shell, ok: bool) {
 priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { NativeDesktop } {
     match event {
         .GoogleVisit { ticket, url } => {
-            if p.google == ticket && setup_awaits(s, ticket) && url.starts_with("${provider.CONSENT_AUTHORIZE}?") &&
+            let matches = p.main is .Setup { oauth: .Google { ticket: want, .. }, .. } && want == ticket
+            if matches && setup_awaits(s, ticket) && url.starts_with("${provider.CONSENT_AUTHORIZE}?") &&
                 NativeDesktop.open_link(url) == 1 { return }
             if setup_awaits(s, ticket) { setup_unsubmit(mut s, "Couldn’t open your browser.") }
         }
         .GoogleConfirm { ticket } => {
-            if p.google == ticket && setup_awaits(s, ticket) && s.setup.step is .Held {
+            if p.main is .Setup { ticket: setup_ticket, oauth: .Google { ticket: want, .. } } &&
+                want == ticket && setup_awaits(s, ticket) && s.setup.step is .Held {
                 s.setup.step = .Connecting
-                p.confirm_google = true
+                p.main = .Setup { ticket: setup_ticket, oauth: .Google { ticket: want, confirmed: true } }
             }
         }
         // Only Microsoft's own sign-in page is ever opened, and only for the form that asked.
         .MicrosoftVisit { ticket, url } => {
-            if p.microsoft == ticket && setup_awaits(s, ticket) && s.setup.microsoft.active &&
+            let matches = p.main is .Setup { oauth: .Microsoft { ticket: want, .. }, .. } && want == ticket
+            if matches && setup_awaits(s, ticket) && s.setup.microsoft.active &&
                 provider.ms_authorize_url_ok(url) && NativeDesktop.open_link(url) == 1 { return }
             if setup_awaits(s, ticket) { setup_unsubmit(mut s, "Couldn’t open your browser.") }
         }
         .MicrosoftConfirm { ticket } => {
-            if p.microsoft == ticket && setup_awaits(s, ticket) && s.setup.microsoft.active && s.setup.step is .Held {
+            if p.main is .Setup { ticket: setup_ticket, oauth: .Microsoft { ticket: want, .. } } &&
+                want == ticket && setup_awaits(s, ticket) && s.setup.microsoft.active && s.setup.step is .Held {
                 s.setup.step = .Connecting
-                p.confirm_microsoft = true
+                p.main = .Setup { ticket: setup_ticket, oauth: .Microsoft { ticket: want, confirmed: true } }
             }
         }
         .Expired { account } => {
@@ -79,9 +126,9 @@ priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { Native
             if s.automatic { s.next_incoming = 1 }
         }
         .Ready => {
-            p.ready = true
-            if p.reconnecting {
-                p.reconnecting = false
+            let was_reconnecting = p.link is .Reconnecting
+            p.link = .Ready
+            if was_reconnecting {
                 notice(mut s, "{\"type\":\"ready\"}")
             }
         }
@@ -95,34 +142,71 @@ priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { Native
             else if ok == "NoChange" { request(mut s, .Directory) }
         }
         .Answer { result } => {
-            p.waiting = false
-            if p.resuming {
-                p.resuming = false
-                place_received(mut s, result)
-            } else if p.setup_ticket != 0 {
-                let ticket = p.setup_ticket
-                p.setup_ticket = 0
-                p.google = 0
-                p.confirm_google = false
-                p.microsoft = 0
-                p.confirm_microsoft = false
-                setup_finish(mut s, ticket, result)
-            } else if p.file_active {
-                p.file_active = false
-                file_finished(mut s, result)
-            } else if p.importing {
-                p.importing = false
-                imported(mut s, word(json_value(result), "ok") == "Configured")
-            } else { deliver(mut s, result) }
+            let flight = p.main
+            p.main = .Idle
+            match flight {
+                .Idle => ()
+                .Resuming => place_received(mut s, result)
+                .Setup { ticket, .. } => setup_finish(mut s, ticket, result)
+                .File => file_finished(mut s, result)
+                .Import => imported(mut s, word(json_value(result), "ok") == "Configured")
+                .Command => deliver(mut s, result)
+            }
+        }
+        .ReadAnswer { result } => {
+            if p.read is .Flying {
+                p.read = .Idle
+                deliver_read(mut s, result)
+            }
+        }
+        .ReadUnavailable => {
+            p.read = .Closed
+            requeue_read(mut s)
         }
         .Notice { frame } => notice(mut s, frame)
         .Stopped { fault } => {
-            p.fault = fault.clone()
-            p.reconnecting = false
-            p.checking = false
-            if !p.waiting && s.net.queue.len() == 0 { notice(mut s, "{\"type\":\"stopped\"}") }
+            pump_fault(mut p, mut s, PumpFault.parse(fault))
+            if p.main is .Idle && s.net.queue.len() == 0 { notice(mut s, "{\"type\":\"stopped\"}") }
         }
     }
+}
+
+/// Single fault transition for `Stopped` and every closed channel path. Closes the read lane
+/// whenever the link is closed or a snapshot is in flight so late replies cannot pair with a
+/// future read and `ro_flying` is re-queued for the fault drain instead of hanging.
+priv fn pump_fault(mut p: Pump, mut s: Shell, move kind: PumpFault) {
+    let close_read = kind is .Closed || p.read is .Flying
+    p.link = .Faulted { kind }
+    p.checking = false
+    if close_read {
+        p.read = .Closed
+        requeue_read(mut s)
+    }
+}
+
+priv fn pump_setup_pending(s: Shell) -> bool {
+    if !s.setup.open { return false }
+    if (s.setup.google.active || s.setup.microsoft.active) && s.setup.step is .Asking { return true }
+    s.setup.step is .Held && s.setup.entry.secret.len() > 0
+}
+
+priv fn pump_host_write_pending(p: Pump, s: Shell) -> bool {
+    pump_setup_pending(s) || p.import_path.len() > 0 || (s.file is .Transfer { .. } && !s.draft.saving)
+}
+
+fn pump_close_must_finish(p: Pump, s: Shell) -> bool {
+    let flying_read = match s.net.flying {
+        .Some(r) => wire_is_read(r.kind)
+        .None => true
+    }
+    s.draft.dirty || s.draft.saving || s.draft.filing || pump_host_write_pending(p, s)
+        || p.main is .File | .Import
+        || (!(p.main is .Idle | .Resuming) && !flying_read) || s.net.queue.len() > 0
+}
+
+fn pump_close_save_failed(p: Pump, s: Shell) -> bool {
+    p.main is .Idle && !pump_host_write_pending(p, s)
+        && !(p.link is .Reconnecting) && s.net.queue.len() == 0
 }
 
 priv fn pump_try_initial_pull(mut p: Pump, mut s: Shell, tx: std.sync.Sink<Work>) {
@@ -130,24 +214,38 @@ priv fn pump_try_initial_pull(mut p: Pump, mut s: Shell, tx: std.sync.Sink<Work>
     let acct = s.native.initial_pulls[0].clone()
     match tx.try_send(Work.InitialPull { account: acct }) {
         .Ok(_) => { let _ = try s.native.initial_pulls.remove(0) }
-        .Err(.Closed) => { p.fault = "Closed" }
+        .Err(.Closed) => pump_fault(mut p, mut s, .Closed)
         .Err(.Full) => ()
+    }
+}
+
+priv fn pump_try_read(mut p: Pump, mut s: Shell, ro_tx: std.sync.Sink<Work>, blocking: bool) {
+    if blocking || !(p.link is .Ready) || !(p.read is .Idle) { return }
+    // Sign-in, file transfers, and message imports mutate local state; keep snapshot reads behind them.
+    if p.main is .Setup { .. } | .File | .Import || pump_host_write_pending(p, s) { return }
+    let .Some(json) = pop_read_request(mut s) else { return }
+    match ro_tx.try_send(Work.Command { json }) {
+        .Ok(_) => { p.read = .Flying }
+        .Err(.Closed) => {
+            p.read = .Closed
+            requeue_read(mut s)
+        }
+        .Err(.Full) => requeue_read(mut s)
     }
 }
 
 fn pump(mut p: Pump, mut s: Shell, mut w: ui.Scene<Act>, tx: std.sync.Sink<Work>,
              ro_tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, blocking: bool) -> bool needs { NativeDesktop, NativeKeychain } {
-    if p.fault == "Offline" && !p.waiting && s.net.queue.len() > 0 && !blocking {
+    if p.link is .Faulted { kind: .Offline } && p.main is .Idle && s.net.queue.len() > 0 && !blocking {
         if tx.try_send(Work.Reconnect) is .Ok(_) {
-            p.fault = ""
-            p.reconnecting = true
+            p.link = .Reconnecting
         } else {
-            p.fault = "Closed"
+            pump_fault(mut p, mut s, .Closed)
         }
     }
     // Don't let a stream of service notifications starve the display link.
     for _i in 0..64u64 {
-        if p.fault.len() == 0 {
+        if !(p.link is .Faulted { .. }) {
             let pending = rx.try_recv()
             match move pending {
                 .Ok(ev) => {
@@ -155,66 +253,86 @@ fn pump(mut p: Pump, mut s: Shell, mut w: ui.Scene<Act>, tx: std.sync.Sink<Work>
                     w.invalidate()
                     continue
                 }
-                .Err(.Closed) => { p.fault = "Closed"; p.checking = false }
+                .Err(.Closed) => pump_fault(mut p, mut s, .Closed)
                 .Err(.Empty) => ()
             }
         }
-        if p.google != 0 && p.waiting && (p.confirm_google || !setup_awaits(s, p.google)) {
-            let accept = p.confirm_google && setup_awaits(s, p.google)
-            if tx.try_send(Work.GoogleDecision { ticket: p.google, accept }) is .Ok(_) {
-                p.google = 0
-                p.confirm_google = false
+        if p.main is .Setup { ticket: setup_ticket, oauth } {
+            match oauth {
+                .Google { ticket, confirmed } => {
+                    if confirmed || !setup_awaits(s, ticket) {
+                        let accept = confirmed && setup_awaits(s, ticket)
+                        match tx.try_send(Work.GoogleDecision { ticket, accept }) {
+                            .Ok(_) => { p.main = .Setup { ticket: setup_ticket, oauth: .None } }
+                            .Err(.Closed) => pump_fault(mut p, mut s, .Closed)
+                            .Err(.Full) => ()
+                        }
+                    }
+                }
+                .Microsoft { ticket, confirmed } => {
+                    if confirmed || !setup_awaits(s, ticket) {
+                        let accept = confirmed && setup_awaits(s, ticket)
+                        match tx.try_send(Work.MicrosoftDecision { ticket, accept }) {
+                            .Ok(_) => { p.main = .Setup { ticket: setup_ticket, oauth: .None } }
+                            .Err(.Closed) => pump_fault(mut p, mut s, .Closed)
+                            .Err(.Full) => ()
+                        }
+                    }
+                }
+                .None => ()
             }
         }
-        if p.microsoft != 0 && p.waiting && (p.confirm_microsoft || !setup_awaits(s, p.microsoft)) {
-            let accept = p.confirm_microsoft && setup_awaits(s, p.microsoft)
-            if tx.try_send(Work.MicrosoftDecision { ticket: p.microsoft, accept }) is .Ok(_) {
-                p.microsoft = 0
-                p.confirm_microsoft = false
-            }
-        }
-        if p.reconnecting {
+        if p.link is .Reconnecting {
             if !blocking { return true }
             let ev = try { rx.recv()? } catch { std.sync.ChannelClosed {} => return false }
             receive_mail(mut p, mut s, ev)
             continue
         }
-        if !p.waiting {
-            if s.native.auto_sync_dirty && p.fault.len() == 0 {
+        pump_try_read(mut p, mut s, ro_tx, blocking)
+        if p.main is .Idle {
+            let faulted = p.link is .Faulted { .. }
+            if s.native.auto_sync_dirty && !faulted {
                 match tx.try_send(Work.SetAutoSync { on: s.prefs.auto_sync }) {
                     .Ok(_) => { s.native.auto_sync_dirty = false; continue }
                     .Err(.Full) => return !blocking
-                    .Err(.Closed) => { p.fault = "Closed"; continue }
+                    .Err(.Closed) => { pump_fault(mut p, mut s, .Closed); continue }
                 }
             }
             // An attachment's move that no longer fits the draft as it stands is put away
             // here, unsent, before anything is asked (files.blood).
             if reorder_lapsed(mut s) { w.invalidate(); continue }
+            // Let an in-flight snapshot settle before starting a host-level mutation (sign-in,
+            // file transfer, or import); ResumeDraft is read-only.
+            if !s.returning.draft && !faulted && p.read is .Flying && pump_host_write_pending(p, s) {
+                if !blocking { return true }
+                let event = try { rx.recv()? } catch { std.sync.ChannelClosed {} => return false }
+                receive_mail(mut p, mut s, event)
+                w.invalidate()
+                continue
+            }
             let command = if s.returning.draft {
-                p.resuming = true
+                p.main = .Resuming
                 Work.ResumeDraft { owner: s.prefs.session.owner.clone(), id: s.prefs.session.draft.clone() }
             } else if s.setup.open && s.setup.google.active && s.setup.step is .Asking {
                 // Capture and service operations never launch consent.
-                if blocking || p.fault != "" { setup_unsubmit(mut s, "Open a window to sign in."); continue }
+                if blocking || faulted { setup_unsubmit(mut s, "Open a window to sign in."); continue }
                 let .Some(entry) = google_take(mut s) else { w.invalidate(); continue }
-                p.google = entry.ticket
-                p.setup_ticket = entry.ticket
+                p.main = .Setup { ticket: entry.ticket, oauth: .Google { ticket: entry.ticket, confirmed: false } }
                 w.invalidate()
                 Work.SignInGoogle { entry: move entry }
             } else if s.setup.open && s.setup.microsoft.active && s.setup.step is .Asking {
                 // Capture and service operations never launch consent.
-                if blocking || p.fault != "" { setup_unsubmit(mut s, "Open a window to sign in."); continue }
+                if blocking || faulted { setup_unsubmit(mut s, "Open a window to sign in."); continue }
                 let .Some(entry) = microsoft_take(mut s) else { w.invalidate(); continue }
-                p.microsoft = entry.ticket
-                p.setup_ticket = entry.ticket
+                p.main = .Setup { ticket: entry.ticket, oauth: .Microsoft { ticket: entry.ticket, confirmed: false } }
                 w.invalidate()
                 Work.SignInMicrosoft { entry: move entry }
             } else if setup_take(mut s) is .Some(entry) {
-                p.setup_ticket = entry.ticket
+                p.main = .Setup { ticket: entry.ticket, oauth: .None }
                 w.invalidate()
                 Work.SignInImap { entry: move entry }
             } else if s.file is .Transfer { job } && !s.draft.saving {
-                p.file_active = true
+                p.main = .File
                 // Bind after a pending save: a concurrent edit may have
                 // moved this window to a new, independently saved copy.
                 // A move of an attachment always names the revision whose order it was made
@@ -223,31 +341,52 @@ fn pump(mut p: Pump, mut s: Shell, mut w: ui.Scene<Act>, tx: std.sync.Sink<Work>
                 let revision: Option<i64> = if s.dir.keep_copy || ordering { .Some(s.draft.revision) } else { .None }
                 Work.File { job: job.clone(), draft: s.draft.id.clone(), revision }
             } else if p.import_path.len() > 0 {
-                p.importing = true
+                p.main = .Import
                 let path = move p.import_path
                 p.import_path = ""
                 Work.Import { path }
             } else {
-                let .Some(json) = pop_request(mut s) else {
+                // While a periodic mail check occupies the main worker and the read lane is busy
+                // with a snapshot, keep queued snapshot reads for `ro_tx` instead of queueing them
+                // behind `CheckIncoming` on `tx`.
+                let defer_snapshots = !blocking && p.link is .Ready && p.checking && p.read is .Flying
+                let .Some(json) = wire_pop_main(mut s, defer_snapshots) else {
+                    if blocking && p.read is .Flying {
+                        let event = try { rx.recv()? } catch { std.sync.ChannelClosed {} => return false }
+                        receive_mail(mut p, mut s, event)
+                        w.invalidate()
+                        continue
+                    }
+                    // A queued request may be waiting for an in-flight snapshot read to settle.
+                    if s.net.queue.len() > 0 { return true }
                     // Dispatch a one-shot initial pull (when auto_sync is off) after queued UI refreshes drain.
-                    if !blocking && !p.checking && p.fault == "" && !s.setup.open && !s.net.down && s.dir.network != "Offline" {
+                    if !blocking && !p.checking && !faulted && !s.setup.open && !s.net.down && s.dir.network != "Offline" {
                         if s.native.initial_pulls.len() > 0 {
                             pump_try_initial_pull(mut p, mut s, tx)
+                            if p.link is .Faulted { .. } { continue }
                             return true
                         }
                     }
-                    // Dispatch background autosync here (before returning idle) without setting
-                    // `p.waiting`, so user commands stay decoupled from periodic checks.
-                    if !blocking && !p.checking && p.fault == "" && s.automatic &&
+                    // Dispatch background autosync here (before returning idle) while leaving
+                    // `p.main` idle, so user commands stay decoupled from periodic checks.
+                    if !blocking && !p.checking && !faulted && s.automatic &&
                         s.clock.now_ms >= s.next_incoming && !s.draft.dirty && !s.setup.open &&
                         !s.net.down && s.dir.network != "Offline" {
-                        if tx.try_send(Work.CheckIncoming) is .Ok(_) {
-                            s.next_incoming = s.clock.now_ms + AUTOSYNC_INTERVAL_MS
-                            p.checking = true
+                        match tx.try_send(Work.CheckIncoming) {
+                            .Ok(_) => {
+                                s.next_incoming = s.clock.now_ms + AUTOSYNC_INTERVAL_MS
+                                p.checking = true
+                            }
+                            .Err(.Closed) => {
+                                pump_fault(mut p, mut s, .Closed)
+                                continue
+                            }
+                            .Err(.Full) => ()
                         }
                     }
                     return true
                 }
+                p.main = .Command
                 if s.net.flying is .Some(r) && r.kind is .FolderRead { account, folder, .. } {
                     Work.FolderRead { account: account.clone(), folder: folder.clone() }
                 } else if s.net.flying is .Some(r) && r.kind is .UploadDraft { account, id, revision } {
@@ -270,38 +409,20 @@ fn pump(mut p: Pump, mut s: Shell, mut w: ui.Scene<Act>, tx: std.sync.Sink<Work>
                     Work.SignInApps { ask: ask.clone() }
                 } else { Work.Command { json } }
             }
-            p.waiting = true
-            if p.fault.len() == 0 {
-                let sent_ro = false
-                let use_ro = p.ready && p.ro_open && !blocking && match s.net.flying {
-                    .Some(r) => match r.kind {
-                        .Reader { .. } | .FindHere { .. } | .View { .. } => true
-                        _ => false
-                    }
-                    .None => false
-                }
-                if use_ro && command is .Command { json: ro_json } {
-                    match ro_tx.try_send(Work.Command { json: ro_json.clone() }) {
-                        .Ok(_) => sent_ro = true
-                        .Err(.Closed) => p.ro_open = false
-                        .Err(.Full) => ()
-                    }
-                }
-                if !sent_ro {
-                    match tx.try_send(command) {
-                        .Ok(_) => ()
-                        .Err(.Closed) => p.fault = "Closed"
-                        .Err(.Full) => {
-                            receive_mail(mut p, mut s, .Answer { result: "{\"err\":\"Busy\"}" })
-                            w.invalidate()
-                            return !blocking
-                        }
+            if !faulted {
+                match tx.try_send(command) {
+                    .Ok(_) => ()
+                    .Err(.Closed) => pump_fault(mut p, mut s, .Closed)
+                    .Err(.Full) => {
+                        receive_mail(mut p, mut s, .Answer { result: "{\"err\":\"Busy\"}" })
+                        w.invalidate()
+                        return !blocking
                     }
                 }
             }
         }
-        if p.fault.len() > 0 {
-            let result = "{\"err\":${std.json.encode(p.fault)}}"
+        if p.link is .Faulted { kind } {
+            let result = "{\"err\":${std.json.encode(kind.wire())}}"
             receive_mail(mut p, mut s, .Answer { result })
             w.invalidate()
             if blocking { return false }
@@ -750,7 +871,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
                 w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Viewport })
             } else { w.invalidate() }
         }
-        if p.wake_at != 0 && now >= p.wake_at && !closing && !p.waiting {
+        if p.wake_at != 0 && now >= p.wake_at && !closing && p.main is .Idle {
             p.wake_at = 0
             ui.dispatch(mut w, mut s, Act.Refresh)
         }
@@ -859,12 +980,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
         if !closing && l.mode is .Window && esc_open_pending(mut s, mut esc_dir) { w.invalidate() }
         if closing {
             wire_drop_reads(mut s)
-            let flying_read = match s.net.flying {
-                .Some(r) => wire_is_read(r.kind)
-                .None => true
-            }
-            let must_finish = s.draft.dirty || s.draft.saving || s.draft.filing || p.file_active
-                || p.importing || (p.waiting && !p.resuming && !flying_read) || s.net.queue.len() > 0
+            let must_finish = pump_close_must_finish(p, s)
             let timed_out = closing_at != 0 && now >= closing_at + 2000
             if !must_finish || quit_presses >= 2 || timed_out {
                 if s.draft.dirty || s.draft.saving || s.draft.filing {
@@ -883,7 +999,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
                 provider.NativeMail.cancel_all()
                 return 0
             }
-            if !p.waiting && !p.reconnecting && s.net.queue.len() == 0 {
+            if pump_close_save_failed(p, s) {
                 // A save failed. Bring back the same composer, including the last
                 // keystroke, even when the native close button already hid it.
                 closing = false
@@ -1041,7 +1157,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
                     closing = true
                     closing_at = wall_ms()
                     wire_drop_reads(mut s)
-                    let dirty_close = s.draft.dirty || s.draft.saving || s.draft.filing || p.file_active
+                    let dirty_close = s.draft.dirty || s.draft.saving || s.draft.filing || p.main is .File
                     if dirty_close {
                         provider.NativeMail.cancel_all()
                     } else {

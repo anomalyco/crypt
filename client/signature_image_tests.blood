@@ -346,7 +346,7 @@ test "autosync_nudge_ready and autosync_other_due respect age, failures, and act
 
 test "pump dispatches Work.CheckIncoming when idle and due without setting waiting" {
     provide { std.sys.Host, NativeDesktop, NativeKeychain } {
-        let p = Pump { ready: true, ro_open: false }
+        let p = Pump { link: .Ready, read: .Closed }
         let s = Shell {}
         s.automatic = true
         s.clock.now_ms = 200_000
@@ -362,7 +362,7 @@ test "pump dispatches Work.CheckIncoming when idle and due without setting waiti
         let ok = pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
         assert ok
         assert p.checking
-        assert !p.waiting
+        assert p.main is .Idle
         assert s.next_incoming == 200_000 + AUTOSYNC_INTERVAL_MS
         assert cmds.len() == 1
         let got = cmds.try_recv()
@@ -378,6 +378,873 @@ test "pump dispatches Work.CheckIncoming when idle and due without setting waiti
         s.next_incoming = 150_000
         let ok3 = pump(mut p, mut s, mut w, tx, ro_tx, evs, true)
         assert ok3 && !p.checking && cmds.len() == 0
+        tx.release()
+        ro_tx.release()
+        let _ = std.sync.Channel.into_vec(move cmds)
+        let _ = std.sync.Channel.into_vec(move ro_cmds)
+        let _ = std.sync.Channel.into_vec(move evs)
+    }
+}
+
+test "pump dispatches cached Reader on ro_tx while CheckMail is in flight" {
+    provide { std.sys.Host, NativeDesktop, NativeKeychain } {
+        let p = Pump { link: .Ready, read: .Idle }
+        let s = Shell {}
+        let k = Key { account: "a", id: "t1" }
+        s.reader.open = true
+        s.reader.key = k.clone()
+        s.reader.loading = true
+        let w = ui.Scene.open<Act>(64, 800.0, 600.0)
+        let cmds = std.sync.Channel.new<Work>(4)
+        let ro_cmds = std.sync.Channel.new<Work>(4)
+        let evs = std.sync.Channel.new<MailEvent>(8)
+        let tx = cmds.sink()
+        let ro_tx = ro_cmds.sink()
+        let ev_tx = evs.sink()
+        request(mut s, .CheckMail)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert cmds.len() == 1
+        assert p.main is .Command
+        let got = cmds.try_recv()
+        assert match got {
+            .Ok(.Command { json }) => json.contains("CheckNow")
+            _ => false
+        }
+        request(mut s, .Reader { key: k.clone() })
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert ro_cmds.len() == 1
+        assert p.read is .Flying
+        assert s.net.ro_flying is .Some(_)
+        let ro_got = ro_cmds.try_recv()
+        assert match ro_got {
+            .Ok(.Command { json }) => json.contains("ReaderWithBodies")
+            _ => false
+        }
+        // Out-of-order ReadAnswer lands before CheckMail's Answer and leaves CheckMail in flight.
+        let reader_ok = "{\"ok\":{\"Reader\":{\"key\":{\"account\":\"a\",\"id\":\"t1\"},\"messages\":[]}}}"
+        assert ev_tx.try_send(.ReadAnswer { result: reader_ok }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.read is .Idle
+        assert s.net.ro_flying is .None
+        assert !s.reader.loading
+        assert p.main is .Command
+        assert s.net.flying is .Some(f) && f.kind is .CheckMail
+        // CheckMail's Answer then completes cleanly and refreshes.
+        s.reader.open = false
+        assert ev_tx.try_send(.Answer { result: "{\"ok\":\"Configured\"}" }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert !(s.net.flying is .Some(f) && f.kind is .CheckMail)
+        assert s.net.answered == 2
+        ev_tx.release()
+        tx.release()
+        ro_tx.release()
+        let _ = std.sync.Channel.into_vec(move cmds)
+        let _ = std.sync.Channel.into_vec(move ro_cmds)
+        let _ = std.sync.Channel.into_vec(move evs)
+    }
+}
+
+test "pump enforces read-your-writes barrier for queued and in-flight local writes" {
+    provide { std.sys.Host, NativeDesktop, NativeKeychain } {
+        let p = Pump { link: .Ready, read: .Idle }
+        let s = Shell {}
+        let k = Key { account: "a", id: "t1" }
+        let w = ui.Scene.open<Act>(64, 800.0, 600.0)
+        let cmds = std.sync.Channel.new<Work>(4)
+        let ro_cmds = std.sync.Channel.new<Work>(4)
+        let evs = std.sync.Channel.new<MailEvent>(4)
+        let tx = cmds.sink()
+        let ro_tx = ro_cmds.sink()
+        let ev_tx = evs.sink()
+        // In-flight CheckMail + queued Mail mutation blocks Reader and View from ro_tx.
+        request(mut s, .CheckMail)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        let _ = cmds.try_recv()
+        request(mut s, .Mail { key: k.clone(), verb: .Archive, ticket: 1 })
+        request(mut s, .Reader { key: k.clone() })
+        request(mut s, .View { more: false, keep: false })
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert ro_cmds.len() == 0
+        assert p.read is .Idle
+        // Finish CheckMail: Mail mutation moves to in-flight on tx; reads remain blocked on ro_tx.
+        assert ev_tx.try_send(.Answer { result: "{\"ok\":\"Configured\"}" }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert s.net.flying is .Some(f) && f.kind is .Mail { .. }
+        assert ro_cmds.len() == 0
+        assert p.read is .Idle
+        let _ = cmds.try_recv()
+        // Finish Mail mutation: Reader is now free to run on ro_tx.
+        assert ev_tx.try_send(.Answer { result: "{\"ok\":\"NoChange\"}" }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert ro_cmds.len() == 1
+        assert p.read is .Flying
+        let ro_got = ro_cmds.try_recv()
+        assert match ro_got {
+            .Ok(.Command { json }) => json.contains("ReaderWithBodies")
+            _ => false
+        }
+        ev_tx.release()
+        tx.release()
+        ro_tx.release()
+        let _ = std.sync.Channel.into_vec(move cmds)
+        let _ = std.sync.Channel.into_vec(move ro_cmds)
+        let _ = std.sync.Channel.into_vec(move evs)
+    }
+}
+
+test "pump handles ReadUnavailable by closing read lane and serving on main lane" {
+    provide { std.sys.Host, NativeDesktop, NativeKeychain } {
+        let p = Pump { link: .Ready, read: .Idle }
+        let s = Shell {}
+        let k = Key { account: "a", id: "t1" }
+        let w = ui.Scene.open<Act>(64, 800.0, 600.0)
+        let cmds = std.sync.Channel.new<Work>(4)
+        let ro_cmds = std.sync.Channel.new<Work>(4)
+        let evs = std.sync.Channel.new<MailEvent>(4)
+        let tx = cmds.sink()
+        let ro_tx = ro_cmds.sink()
+        let ev_tx = evs.sink()
+        request(mut s, .CheckMail)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        let _ = cmds.try_recv()
+        request(mut s, .Reader { key: k.clone() })
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.read is .Flying
+        let _ = ro_cmds.try_recv()
+        // Snapshot worker cannot open read-only DB: disable ReadLane and re-queue Reader.
+        assert ev_tx.try_send(.ReadUnavailable) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.read is .Closed
+        assert s.net.ro_flying is .None
+        assert s.net.flying is .Some(f) && f.kind is .CheckMail
+        assert s.net.queue.len() == 1 && s.net.queue[0].kind is .Reader { .. }
+        assert cmds.len() == 0
+        // CheckMail's Answer matches CheckMail; then Reader is dispatched on the main lane.
+        assert ev_tx.try_send(.Answer { result: "{\"ok\":\"Configured\"}" }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert ro_cmds.len() == 0
+        assert cmds.len() == 1
+        assert s.net.flying is .Some(f) && f.kind is .Reader { .. }
+        let got = cmds.try_recv()
+        assert match got {
+            .Ok(.Command { json }) => json.contains("ReaderWithBodies")
+            _ => false
+        }
+        ev_tx.release()
+        tx.release()
+        ro_tx.release()
+        let _ = std.sync.Channel.into_vec(move cmds)
+        let _ = std.sync.Channel.into_vec(move ro_cmds)
+        let _ = std.sync.Channel.into_vec(move evs)
+    }
+}
+
+test "serve_read_snapshot reports ReadUnavailable for every queued item when open fails" {
+    provide { std.sys.Host, sqlite.SqliteSys, MailWake } {
+        let ro_cmds = std.sync.Channel.new<Work>(4)
+        let evs = std.sync.Channel.new<MailEvent>(4)
+        let ro_tx = ro_cmds.sink()
+        let ev_tx = evs.sink()
+        assert ro_tx.try_send(.Command { json: "\"Directory\"" }) is .Ok(_)
+        assert ro_tx.try_send(.Command { json: "\"Directory\"" }) is .Ok(_)
+        ro_tx.close()
+        serve_read_snapshot("/nonexistent-crypt-ro-dir/missing.sqlite", ro_cmds, ev_tx, 0)
+        assert evs.len() == 2
+        assert evs.try_recv() is .Ok(.ReadUnavailable)
+        assert evs.try_recv() is .Ok(.ReadUnavailable)
+        ev_tx.release()
+        ro_tx.release()
+        let _ = std.sync.Channel.into_vec(move ro_cmds)
+        let _ = std.sync.Channel.into_vec(move evs)
+    }
+}
+
+test "pump falls back to main lane when ro_tx is closed" {
+    provide { std.sys.Host, NativeDesktop, NativeKeychain } {
+        let p = Pump { link: .Ready, read: .Idle }
+        let s = Shell {}
+        let k = Key { account: "a", id: "t1" }
+        let w = ui.Scene.open<Act>(64, 800.0, 600.0)
+        let cmds = std.sync.Channel.new<Work>(4)
+        let ro_cmds = std.sync.Channel.new<Work>(1)
+        let evs = std.sync.Channel.new<MailEvent>(4)
+        let tx = cmds.sink()
+        let ro_tx = ro_cmds.sink()
+        ro_tx.close()
+        request(mut s, .Reader { key: k.clone() })
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.read is .Closed
+        assert s.net.ro_flying is .None
+        assert p.main is .Command
+        assert s.net.flying is .Some(f) && f.kind is .Reader { .. }
+        assert cmds.len() == 1
+        tx.release()
+        ro_tx.release()
+        let _ = std.sync.Channel.into_vec(move cmds)
+        let _ = std.sync.Channel.into_vec(move ro_cmds)
+        let _ = std.sync.Channel.into_vec(move evs)
+    }
+}
+
+test "pump resets in-flight main and read lanes on Stopped and reconnects cleanly" {
+    provide { std.sys.Host, NativeDesktop, NativeKeychain } {
+        let p = Pump { link: .Ready, read: .Idle }
+        let s = Shell {}
+        let k = Key { account: "a", id: "t1" }
+        let w = ui.Scene.open<Act>(64, 800.0, 600.0)
+        let cmds = std.sync.Channel.new<Work>(4)
+        let ro_cmds = std.sync.Channel.new<Work>(4)
+        let evs = std.sync.Channel.new<MailEvent>(4)
+        let tx = cmds.sink()
+        let ro_tx = ro_cmds.sink()
+        let ev_tx = evs.sink()
+        request(mut s, .CheckMail)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        let _ = cmds.try_recv()
+        request(mut s, .Reader { key: k.clone() })
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        let _ = ro_cmds.try_recv()
+        assert p.main is .Command && p.read is .Flying
+        assert ev_tx.try_send(.Stopped { fault: "Offline" }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.link is .Faulted { kind: .Offline }
+        assert p.main is .Idle
+        assert p.read is .Closed
+        assert s.net.flying is .None
+        assert s.net.ro_flying is .None
+        assert s.net.queue.len() == 0
+        // A new request initiates reconnect and runs once Ready arrives.
+        request(mut s, .Directory)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.link is .Reconnecting
+        assert cmds.try_recv() is .Ok(.Reconnect)
+        // A late ReadAnswer from before Stopped is ignored while ReadLane is Closed.
+        assert ev_tx.try_send(.ReadAnswer { result: "{\"err\":\"Closed\"}" }) is .Ok(_)
+        assert ev_tx.try_send(.Ready) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.link is .Ready
+        assert p.main is .Command
+        assert s.net.flying is .Some(f) && f.kind is .Directory
+        assert cmds.len() == 1
+        ev_tx.release()
+        tx.release()
+        ro_tx.release()
+        let _ = std.sync.Channel.into_vec(move cmds)
+        let _ = std.sync.Channel.into_vec(move ro_cmds)
+        let _ = std.sync.Channel.into_vec(move evs)
+    }
+}
+
+test "initial and resuming View stays behind queued and in-flight Directory" {
+    provide { std.sys.Host, NativeDesktop, NativeKeychain } {
+        let p = Pump { link: .Ready, read: .Idle }
+        let s = start()
+        s.prefs.session.at_ms = 1000
+        s.prefs.session.mailbox = "@starred"
+        place_begin(mut s, 2000)
+        let w = ui.Scene.open<Act>(64, 800.0, 600.0)
+        let cmds = std.sync.Channel.new<Work>(4)
+        let ro_cmds = std.sync.Channel.new<Work>(4)
+        let evs = std.sync.Channel.new<MailEvent>(4)
+        let tx = cmds.sink()
+        let ro_tx = ro_cmds.sink()
+        let ev_tx = evs.sink()
+        // Directory goes on tx; View must not bypass it onto ro_tx.
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert s.net.flying is .Some(f) && f.kind is .Directory
+        assert ro_cmds.len() == 0
+        assert p.read is .Idle
+        assert s.net.queue.len() == 1 && s.net.queue[0].kind is .View { .. }
+        let _ = cmds.try_recv()
+        // Still blocked while Directory is in flight.
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert ro_cmds.len() == 0
+        // Once Directory lands, place_directory restores @starred and View is serialized for it.
+        assert ev_tx.try_send(.Answer { result: "{\"ok\":{\"Directory\":{\"accounts\":[],\"places\":[]}}}" }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert s.dir.loaded && s.list.scope == "@starred"
+        // quiet_directory/suggest_directory enqueue conservative non-read-list asks behind View,
+        // so View leaves on whichever lane is open, serialized for the restored @starred scope.
+        assert ro_cmds.len() + cmds.len() == 1
+        let sent_view = if ro_cmds.len() == 1 { ro_cmds.try_recv() } else { cmds.try_recv() }
+        assert match sent_view {
+            .Ok(.Command { json }) => json.contains("Starred") || json.contains("@starred")
+            _ => false
+        }
+        // Fallback requeue also keeps an initial View behind a queued Directory.
+        let s2 = Shell {}
+        s2.net.ro_flying = .Some(Req { kind: .View { more: false, keep: false }, epoch: s2.list.epoch })
+        s2.net.sent = 1
+        s2.net.queue.push(Req { kind: .Directory })
+        wire_requeue_read(mut s2)
+        assert s2.net.queue.len() == 2
+        assert s2.net.queue[0].kind is .Directory
+        assert s2.net.queue[1].kind is .View { .. }
+        ev_tx.release()
+        tx.release()
+        ro_tx.release()
+        let _ = std.sync.Channel.into_vec(move cmds)
+        let _ = std.sync.Channel.into_vec(move ro_cmds)
+        let _ = std.sync.Channel.into_vec(move evs)
+    }
+}
+
+test "post-sync refresh is preserved and serialized behind an in-flight snapshot" {
+    provide { std.sys.Host, NativeDesktop, NativeKeychain } {
+        // Reader in ro_flying when CheckMail completes: one follow-up Reader is kept and waits.
+        let p = Pump { link: .Ready, read: .Idle }
+        let s = Shell {}
+        let k = Key { account: "a", id: "t1" }
+        s.dir.loaded = true
+        s.list.loaded = true
+        s.reader.open = true
+        s.reader.key = k.clone()
+        s.reader.loading = true
+        let w = ui.Scene.open<Act>(64, 800.0, 600.0)
+        let cmds = std.sync.Channel.new<Work>(8)
+        let ro_cmds = std.sync.Channel.new<Work>(8)
+        let evs = std.sync.Channel.new<MailEvent>(8)
+        let tx = cmds.sink()
+        let ro_tx = ro_cmds.sink()
+        let ev_tx = evs.sink()
+        request(mut s, .CheckMail)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        let _ = cmds.try_recv()
+        request(mut s, .Reader { key: k.clone() })
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        let _ = ro_cmds.try_recv()
+        assert s.net.ro_flying is .Some(f) && f.kind is .Reader { .. }
+        // CheckMail commits while Reader is still in ro_flying.
+        assert ev_tx.try_send(.Answer { result: "{\"ok\":\"Configured\"}" }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        // Extra duplicate request coalesces into the single queued follow-up.
+        request(mut s, .Reader { key: k.clone() })
+        let queued_readers: u64 = 0
+        for q in s.net.queue {
+            if q.kind is .Reader { .. } { queued_readers += 1 }
+        }
+        assert queued_readers == 1
+        // Main lane must not race a second Reader while the first is in ro_flying.
+        assert !(s.net.flying is .Some(f) && f.kind is .Reader { .. })
+        // Once the old snapshot returns, the follow-up Reader is dispatched on ro_tx.
+        let reader_ok = "{\"ok\":{\"Reader\":{\"key\":{\"account\":\"a\",\"id\":\"t1\"},\"messages\":[]}}}"
+        assert ev_tx.try_send(.ReadAnswer { result: reader_ok }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert ro_cmds.len() == 1
+        assert s.net.ro_flying is .Some(f) && f.kind is .Reader { .. }
+
+        // Initial loading View in ro_flying when red_refresh runs also queues one follow-up.
+        let s2 = Shell {}
+        s2.dir.loaded = true
+        s2.list.epoch = 2
+        s2.list.loading = true
+        s2.list.loaded = false
+        s2.net.ro_flying = .Some(Req { kind: .View { more: false, keep: false }, epoch: 2 })
+        red_refresh(mut s2)
+        let queued_views: u64 = 0
+        for q in s2.net.queue {
+            if q.kind is .View { more: false, keep: true } && q.epoch == 2 { queued_views += 1 }
+        }
+        assert queued_views == 1
+        // Requeueing the initial View coalesces with the follow-up and keeps keep: false.
+        wire_requeue_read(mut s2)
+        let initial_views: u64 = 0
+        let total_views: u64 = 0
+        for q in s2.net.queue {
+            if q.kind is .View { more: false, keep } {
+                total_views += 1
+                if !keep { initial_views += 1 }
+            }
+        }
+        assert total_views == 1 && initial_views == 1
+        ev_tx.release()
+        tx.release()
+        ro_tx.release()
+        let _ = std.sync.Channel.into_vec(move cmds)
+        let _ = std.sync.Channel.into_vec(move ro_cmds)
+        let _ = std.sync.Channel.into_vec(move evs)
+    }
+}
+
+test "main-lane local write waits for in-flight snapshot View to settle" {
+    provide { std.sys.Host, NativeDesktop, NativeKeychain } {
+        let p = Pump { link: .Ready, read: .Idle }
+        let s = Shell {}
+        let k = Key { account: "a", id: "t1" }
+        s.dir.loaded = true
+        s.list.loaded = true
+        let w = ui.Scene.open<Act>(64, 800.0, 600.0)
+        let cmds = std.sync.Channel.new<Work>(4)
+        let ro_cmds = std.sync.Channel.new<Work>(4)
+        let evs = std.sync.Channel.new<MailEvent>(4)
+        let tx = cmds.sink()
+        let ro_tx = ro_cmds.sink()
+        let ev_tx = evs.sink()
+        request(mut s, .View { more: false, keep: true })
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.read is .Flying && ro_cmds.len() == 1
+        let _ = ro_cmds.try_recv()
+        // Star a row while the View snapshot is still in flight: write stays queued behind it.
+        request(mut s, .Mail { key: k.clone(), verb: .Star { on: true }, ticket: 1 })
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.main is .Idle
+        assert cmds.len() == 0
+        assert s.net.queue.len() == 1 && s.net.queue[0].kind is .Mail { .. }
+        // Deliver the pre-write View (unstarred): wire_owed still sees the queued Star, then Star dispatches.
+        let view_ok = "{\"ok\":{\"View\":{\"rows\":[{\"Thread\":{\"key\":{\"account\":\"a\",\"id\":\"t1\"},\"subject\":\"Hi\",\"starred\":false}}],\"count\":{\"total\":1,\"unread\":0}}}}"
+        assert ev_tx.try_send(.ReadAnswer { result: view_ok }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.read is .Idle
+        assert p.main is .Command
+        assert s.net.flying is .Some(f) && f.kind is .Mail { .. }
+        assert cmds.len() == 1
+        assert s.rows.len() == 1 && s.rows[0].starred
+        ev_tx.release()
+        tx.release()
+        ro_tx.release()
+        let _ = std.sync.Channel.into_vec(move cmds)
+        let _ = std.sync.Channel.into_vec(move ro_cmds)
+        let _ = std.sync.Channel.into_vec(move evs)
+    }
+}
+
+test "FindHere is serialized across lanes and settles A -> AB -> A generations" {
+    provide { std.sys.Host, NativeDesktop, NativeKeychain } {
+        let p = Pump { link: .Ready, read: .Idle }
+        let s = Shell {}
+        let k = Key { account: "a", id: "t1" }
+        s.reader.open = true
+        s.reader.key = k.clone()
+        s.reader.find.open = true
+        let w = ui.Scene.open<Act>(64, 800.0, 600.0)
+        let cmds = std.sync.Channel.new<Work>(4)
+        let ro_cmds = std.sync.Channel.new<Work>(4)
+        let evs = std.sync.Channel.new<MailEvent>(4)
+        let tx = cmds.sink()
+        let ro_tx = ro_cmds.sink()
+        let ev_tx = evs.sink()
+        s.reader.find.needle = "alpha"
+        rf_ask(mut s, true)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.read is .Flying && s.reader.find.asked_want == 1
+        let _ = ro_cmds.try_recv()
+        // Type AB then back to A before the first snapshot returns.
+        s.reader.find.needle = "alphabeta"
+        rf_ask(mut s, true)
+        s.reader.find.needle = "alpha"
+        rf_ask(mut s, true)
+        assert s.reader.find.want == 3
+        assert s.net.queue.len() == 1
+        // Main lane must not pop the queued FindHere while ro_flying holds one.
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert cmds.len() == 0 && p.main is .Idle
+        assert s.reader.find.asked_want == 1
+        // First answer lands (got=1), then the queued ask dispatches with want=3.
+        assert ev_tx.try_send(.ReadAnswer { result: "{\"ok\":{\"ConversationMatches\":[]}}" }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert s.reader.find.got == 1
+        assert s.reader.find.asked_want == 3
+        assert ro_cmds.len() == 1
+        let _ = ro_cmds.try_recv()
+        assert ev_tx.try_send(.ReadAnswer { result: "{\"ok\":{\"ConversationMatches\":[]}}" }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert s.reader.find.got == 3 && s.reader.find.want == 3
+        // Conversely, a main-lane FindHere prevents ro_tx from popping a second FindHere.
+        s.net.flying = .Some(Req { kind: .FindHere { key: k.clone() }, epoch: s.reader.epoch })
+        s.reader.find.needle = "gamma"
+        rf_ask(mut s, true)
+        assert wire_pop_read(mut s) is .None
+        assert s.reader.find.asked_want == 3
+        ev_tx.release()
+        tx.release()
+        ro_tx.release()
+        let _ = std.sync.Channel.into_vec(move cmds)
+        let _ = std.sync.Channel.into_vec(move ro_cmds)
+        let _ = std.sync.Channel.into_vec(move evs)
+    }
+}
+
+test "pump gates snapshot reads on pending and in-flight Setup" {
+    provide { std.sys.Host, NativeDesktop, NativeKeychain } {
+        let p = Pump { link: .Ready, read: .Idle }
+        let s = Shell {}
+        let k = Key { account: "a", id: "t1" }
+        s.dir.loaded = true
+        s.setup.open = true
+        s.setup.step = .Held
+        s.setup.entry.ticket = 7
+        s.setup.entry.secret = SetupSecret { bytes: std.bytes.Bytes.zeroed(2) }
+        let w = ui.Scene.open<Act>(64, 800.0, 600.0)
+        let cmds = std.sync.Channel.new<Work>(4)
+        let ro_cmds = std.sync.Channel.new<Work>(4)
+        let evs = std.sync.Channel.new<MailEvent>(4)
+        let tx = cmds.sink()
+        let ro_tx = ro_cmds.sink()
+        let ev_tx = evs.sink()
+        request(mut s, .View { more: false, keep: true })
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.main is .Setup { ticket: 7, .. }
+        assert ro_cmds.len() == 0 && p.read is .Idle
+        // Still blocked while Setup is in flight.
+        request(mut s, .Reader { key: k.clone() })
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert ro_cmds.len() == 0 && p.read is .Idle
+        // Once Setup finishes, the snapshot read runs.
+        assert ev_tx.try_send(.Answer { result: "{\"err\":\"Cancelled\"}" }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert ro_cmds.len() == 1 && p.read is .Flying
+        ev_tx.release()
+        tx.release()
+        ro_tx.release()
+        let _ = std.sync.Channel.into_vec(move cmds)
+        let _ = std.sync.Channel.into_vec(move ro_cmds)
+        let _ = std.sync.Channel.into_vec(move evs)
+    }
+}
+
+test "pump settles in-flight read lane when main tx closes on send" {
+    provide { std.sys.Host, NativeDesktop, NativeKeychain } {
+        // 1. Command send sees Closed while Reader is in ro_flying.
+        let p = Pump { link: .Ready, read: .Idle }
+        let s = Shell {}
+        let k = Key { account: "a", id: "t1" }
+        s.reader.open = true
+        s.reader.key = k.clone()
+        s.reader.loading = true
+        let w = ui.Scene.open<Act>(64, 800.0, 600.0)
+        let cmds = std.sync.Channel.new<Work>(4)
+        let ro_cmds = std.sync.Channel.new<Work>(4)
+        let evs = std.sync.Channel.new<MailEvent>(4)
+        let tx = cmds.sink()
+        let ro_tx = ro_cmds.sink()
+        tx.close()
+        request(mut s, .Reader { key: k.clone() })
+        request(mut s, .Directory)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.link is .Faulted { kind: .Closed }
+        assert p.read is .Closed
+        assert p.main is .Idle
+        assert s.net.ro_flying is .None && s.net.flying is .None && s.net.queue.len() == 0
+        assert !s.reader.loading
+
+        // 2. SetAutoSync send sees Closed while Reader is in ro_flying.
+        let p2 = Pump { link: .Ready, read: .Idle }
+        let s2 = Shell {}
+        s2.reader.open = true
+        s2.reader.key = k.clone()
+        s2.reader.loading = true
+        s2.native.auto_sync_dirty = true
+        request(mut s2, .Reader { key: k.clone() })
+        assert pump(mut p2, mut s2, mut w, tx, ro_tx, evs, false)
+        assert p2.link is .Faulted { kind: .Closed } && p2.read is .Closed
+        assert s2.net.ro_flying is .None && s2.net.queue.len() == 0 && !s2.reader.loading
+
+        // 3. InitialPull send sees Closed while Reader is in ro_flying.
+        let p3 = Pump { link: .Ready, read: .Idle }
+        let s3 = Shell {}
+        s3.reader.open = true
+        s3.reader.key = k.clone()
+        s3.reader.loading = true
+        s3.dir.network = "Unmetered"
+        s3.native.initial_pulls.push("a")
+        request(mut s3, .Reader { key: k.clone() })
+        assert pump(mut p3, mut s3, mut w, tx, ro_tx, evs, false)
+        assert p3.link is .Faulted { kind: .Closed } && p3.read is .Closed
+        assert s3.net.ro_flying is .None && s3.net.queue.len() == 0 && !s3.reader.loading
+
+        tx.release()
+        ro_tx.release()
+        let _ = std.sync.Channel.into_vec(move cmds)
+        let _ = std.sync.Channel.into_vec(move ro_cmds)
+        let _ = std.sync.Channel.into_vec(move evs)
+    }
+}
+
+test "snapshot queue deduplication does not cross a queued local write" {
+    provide { std.sys.Host, NativeDesktop, NativeKeychain } {
+        let p = Pump { link: .Ready, read: .Idle }
+        let s = Shell {}
+        let k = Key { account: "a", id: "t1" }
+        s.dir.loaded = true
+        s.list.loaded = true
+        s.list.epoch = 5
+        let w = ui.Scene.open<Act>(64, 800.0, 600.0)
+        let cmds = std.sync.Channel.new<Work>(8)
+        let ro_cmds = std.sync.Channel.new<Work>(8)
+        let evs = std.sync.Channel.new<MailEvent>(8)
+        let tx = cmds.sink()
+        let ro_tx = ro_cmds.sink()
+        let ev_tx = evs.sink()
+        // Occupy main lane with CheckMail.
+        request(mut s, .CheckMail)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        let _ = cmds.try_recv()
+        // Queue View -> Mail(Archive) -> View -> View in the same epoch.
+        request(mut s, .View { more: false, keep: true })
+        request(mut s, .Mail { key: k.clone(), verb: .Archive, ticket: 1 })
+        request(mut s, .View { more: false, keep: true })
+        request(mut s, .View { more: false, keep: true })
+        assert s.net.queue.len() == 3
+        assert s.net.queue[0].kind is .View { .. }
+        assert s.net.queue[1].kind is .Mail { .. }
+        assert s.net.queue[2].kind is .View { .. }
+        // Pending Mail blocks ro_tx while CheckMail is in flight.
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert ro_cmds.len() == 0
+        // Finish CheckMail: pre-write View runs on tx, then Mail, then post-write View refreshes counts.
+        assert ev_tx.try_send(.Answer { result: "{\"ok\":\"Configured\"}" }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert s.net.flying is .Some(f) && f.kind is .View { .. }
+        let _ = cmds.try_recv()
+        let pre_view = "{\"ok\":{\"View\":{\"rows\":[{\"Thread\":{\"key\":{\"account\":\"a\",\"id\":\"t1\"},\"subject\":\"Hi\",\"unread\":true}}],\"count\":{\"total\":1,\"unread\":1}}}}"
+        assert ev_tx.try_send(.Answer { result: pre_view }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert s.list.total == 1 && s.list.unread == 1
+        assert s.net.flying is .Some(f) && f.kind is .Mail { .. }
+        let _ = cmds.try_recv()
+        // Mail completes: the preserved post-write View now runs on ro_tx and updates counts to 0.
+        assert ev_tx.try_send(.Answer { result: "{\"ok\":\"NoChange\"}" }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert s.net.ro_flying is .Some(f) && f.kind is .View { .. }
+        let post_view = "{\"ok\":{\"View\":{\"rows\":[],\"count\":{\"total\":0,\"unread\":0}}}}"
+        assert ev_tx.try_send(.ReadAnswer { result: post_view }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert s.list.total == 0 && s.list.unread == 0
+        ev_tx.release()
+        tx.release()
+        ro_tx.release()
+        let _ = std.sync.Channel.into_vec(move cmds)
+        let _ = std.sync.Channel.into_vec(move ro_cmds)
+        let _ = std.sync.Channel.into_vec(move evs)
+    }
+}
+
+test "close path waits for pending host writes deferred behind an in-flight snapshot" {
+    provide { std.sys.Host, NativeDesktop, NativeKeychain } {
+        let p = Pump { link: .Ready, read: .Idle }
+        let s = Shell {}
+        let k = Key { account: "a", id: "t1" }
+        s.reader.open = true
+        s.reader.key = k.clone()
+        let w = ui.Scene.open<Act>(64, 800.0, 600.0)
+        let cmds = std.sync.Channel.new<Work>(4)
+        let ro_cmds = std.sync.Channel.new<Work>(4)
+        let evs = std.sync.Channel.new<MailEvent>(4)
+        let tx = cmds.sink()
+        let ro_tx = ro_cmds.sink()
+        let ev_tx = evs.sink()
+        request(mut s, .Reader { key: k.clone() })
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.read is .Flying && p.main is .Idle && s.net.queue.len() == 0
+        // Deferred attachment transfer with draft.filing true: must finish, not save-failed.
+        s.draft.filing = true
+        s.file = .Transfer { job: .Add { path: "note.txt" } }
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.main is .Idle && cmds.len() == 0
+        assert pump_close_must_finish(p, s)
+        assert !pump_close_save_failed(p, s)
+        // Deferred Save attachment without draft.filing: must finish, not save-failed.
+        s.draft.filing = false
+        s.file = .Transfer { job: .Save { key: k.clone(), message: "m1", part: "1", path: "out.bin" } }
+        assert pump_close_must_finish(p, s)
+        assert !pump_close_save_failed(p, s)
+        // Deferred import without draft.filing: must finish, not save-failed.
+        s.file = .Idle
+        p.import_path = "msg.eml"
+        assert pump_close_must_finish(p, s)
+        assert !pump_close_save_failed(p, s)
+        // Once the snapshot returns, the deferred import starts on the main lane.
+        let reader_ok = "{\"ok\":{\"Reader\":{\"key\":{\"account\":\"a\",\"id\":\"t1\"},\"messages\":[]}}}"
+        assert ev_tx.try_send(.ReadAnswer { result: reader_ok }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.read is .Idle && p.main is .Import && cmds.len() == 1
+        assert pump_close_must_finish(p, s) && !pump_close_save_failed(p, s)
+        // Genuine failed draft save with no pending host write still triggers save-failed.
+        let p2 = Pump { link: .Ready, read: .Idle }
+        let s2 = Shell {}
+        s2.draft.dirty = true
+        assert pump_close_must_finish(p2, s2)
+        assert pump_close_save_failed(p2, s2)
+        ev_tx.release()
+        tx.release()
+        ro_tx.release()
+        let _ = std.sync.Channel.into_vec(move cmds)
+        let _ = std.sync.Channel.into_vec(move ro_cmds)
+        let _ = std.sync.Channel.into_vec(move evs)
+    }
+}
+
+test "queued pre-write FindHere is retired when a post-write FindHere is enqueued" {
+    provide { std.sys.Host, NativeDesktop, NativeKeychain } {
+        let p = Pump { link: .Ready, read: .Idle }
+        let s = Shell {}
+        let k = Key { account: "a", id: "t1" }
+        s.reader.open = true
+        s.reader.key = k.clone()
+        s.reader.find.open = true
+        s.reader.epoch = 3
+        let w = ui.Scene.open<Act>(64, 800.0, 600.0)
+        let cmds = std.sync.Channel.new<Work>(8)
+        let ro_cmds = std.sync.Channel.new<Work>(8)
+        let evs = std.sync.Channel.new<MailEvent>(8)
+        let tx = cmds.sink()
+        let ro_tx = ro_cmds.sink()
+        let ev_tx = evs.sink()
+        // Occupy main lane with a mutation.
+        request(mut s, .Mail { key: k.clone(), verb: .Archive, ticket: 1 })
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.main is .Command && cmds.len() == 1
+        let _ = cmds.try_recv()
+        // Queue FindHere(A), Mail(Star), then FindHere(AB) in the same reader epoch.
+        s.reader.find.needle = "alpha"
+        rf_ask(mut s, true)
+        request(mut s, .Mail { key: k.clone(), verb: .Star { on: true }, ticket: 2 })
+        s.reader.find.needle = "alphabeta"
+        rf_ask(mut s, true)
+        assert s.reader.find.want == 2
+        assert s.net.queue.len() == 2
+        assert s.net.queue[0].kind is .Mail { verb: .Star { on: true }, .. }
+        assert s.net.queue[1].kind is .FindHere { .. }
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert cmds.len() == 0 && ro_cmds.len() == 0 && s.reader.find.asked_want == 0
+        // Archive finishes: Star runs next; FindHere(AB) must NOT be sent before Star completes.
+        assert ev_tx.try_send(.Answer { result: "{\"ok\":\"NoChange\"}" }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert s.net.flying is .Some(f) && f.kind is .Mail { verb: .Star { on: true }, .. }
+        assert cmds.len() == 1 && ro_cmds.len() == 0
+        assert s.reader.find.asked_want == 0 && s.reader.find.got == 0
+        let _ = cmds.try_recv()
+        // Star finishes: FindHere(AB) now dispatches on ro_tx and settles want == 2.
+        assert ev_tx.try_send(.Answer { result: "{\"ok\":\"NoChange\"}" }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.read is .Flying && ro_cmds.len() == 1
+        assert s.net.ro_flying is .Some(f) && f.kind is .FindHere { .. }
+        assert s.reader.find.asked == "alphabeta" && s.reader.find.asked_want == 2
+        let sent_ab = match ro_cmds.try_recv() {
+            .Ok(.Command { json }) => json.contains("alphabeta")
+            _ => false
+        }
+        assert sent_ab
+        // A Full retry of an in-flight FindHere must not jump ahead of a queued write + newer find.
+        request(mut s, .Mail { key: k.clone(), verb: .Star { on: false }, ticket: 3 })
+        s.reader.find.needle = "alphabetagamma"
+        rf_ask(mut s, true)
+        assert s.reader.find.want == 3
+        assert ev_tx.try_send(.ReadAnswer { result: "{\"err\":\"Full\"}" }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert s.net.flying is .Some(f) && f.kind is .Mail { verb: .Star { on: false }, .. }
+        assert ro_cmds.len() == 0 && s.reader.find.asked_want == 2
+        let _ = cmds.try_recv()
+        assert ev_tx.try_send(.Answer { result: "{\"ok\":\"NoChange\"}" }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.read is .Flying && s.reader.find.asked == "alphabetagamma" && s.reader.find.asked_want == 3
+        let _ = ro_cmds.try_recv()
+        assert ev_tx.try_send(.ReadAnswer { result: "{\"ok\":{\"ConversationMatches\":[]}}" }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert s.reader.find.got == 3 && s.reader.find.want == 3 && s.net.queue.len() == 0
+        // Switching reader epoch also retires an earlier unsent FindHere cleanly.
+        s.reader.find.needle = "old"
+        rf_ask(mut s, true)
+        s.reader.epoch = 4
+        s.reader.key = Key { account: "a", id: "t2" }
+        s.reader.find.needle = "new"
+        rf_ask(mut s, true)
+        assert s.net.queue.len() == 1 && s.net.queue[0].epoch == 4
+        ev_tx.release()
+        tx.release()
+        ro_tx.release()
+        let _ = std.sync.Channel.into_vec(move cmds)
+        let _ = std.sync.Channel.into_vec(move ro_cmds)
+        let _ = std.sync.Channel.into_vec(move evs)
+    }
+}
+
+test "pump keeps queued Reader for ro_tx while CheckIncoming runs and View is flying" {
+    provide { std.sys.Host, NativeDesktop, NativeKeychain } {
+        let p = Pump { link: .Ready, read: .Idle }
+        let s = Shell {}
+        let k = Key { account: "a", id: "t1" }
+        s.dir.loaded = true
+        s.list.loaded = true
+        s.dir.network = "Unmetered"
+        s.automatic = true
+        s.clock.now_ms = 200_000
+        s.next_incoming = 150_000
+        let w = ui.Scene.open<Act>(64, 800.0, 600.0)
+        let cmds = std.sync.Channel.new<Work>(8)
+        let ro_cmds = std.sync.Channel.new<Work>(8)
+        let evs = std.sync.Channel.new<MailEvent>(8)
+        let tx = cmds.sink()
+        let ro_tx = ro_cmds.sink()
+        let ev_tx = evs.sink()
+        // Start periodic CheckIncoming (no Checked reply yet): p.checking is true, p.main stays Idle.
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.checking && p.main is .Idle && cmds.len() == 1
+        assert cmds.try_recv() is .Ok(.CheckIncoming)
+        // Put a View in flight on ro_tx.
+        request(mut s, .View { more: false, keep: true })
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.read is .Flying && ro_cmds.len() == 1 && cmds.len() == 0 && p.main is .Idle
+        let _ = ro_cmds.try_recv()
+        // Open a cached thread while View is still flying: Reader must NOT go to tx behind CheckIncoming.
+        s.reader.open = true
+        s.reader.key = k.clone()
+        s.reader.loading = true
+        request(mut s, .Reader { key: k.clone() })
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert cmds.len() == 0 && p.main is .Idle && s.net.flying is .None
+        assert s.net.queue.len() == 1 && s.net.queue[0].kind is .Reader { .. }
+        // Deliver View's ReadAnswer: Reader dispatches on ro_tx while CheckIncoming is still active.
+        let view_ok = "{\"ok\":{\"View\":{\"rows\":[],\"count\":{\"total\":0,\"unread\":0}}}}"
+        assert ev_tx.try_send(.ReadAnswer { result: view_ok.clone() }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.checking && p.main is .Idle && cmds.len() == 0
+        assert p.read is .Flying && ro_cmds.len() == 1
+        assert s.net.ro_flying is .Some(f) && f.kind is .Reader { .. }
+        assert s.net.queue.len() == 0
+        let _ = ro_cmds.try_recv()
+        // Non-snapshot read (Directory) still dispatches on tx while a queued View waits for ro_tx.
+        request(mut s, .View { more: false, keep: true })
+        request(mut s, .Directory)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.main is .Command && cmds.len() == 1
+        assert s.net.flying is .Some(f) && f.kind is .Directory
+        assert s.net.queue.len() == 1 && s.net.queue[0].kind is .View { .. }
+        let _ = cmds.try_recv()
+        let reader_ok = "{\"ok\":{\"Reader\":{\"key\":{\"account\":\"a\",\"id\":\"t1\"},\"messages\":[]}}}"
+        assert ev_tx.try_send(.ReadAnswer { result: reader_ok.clone() }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.read is .Flying && s.net.ro_flying is .Some(f) && f.kind is .View { .. }
+        assert p.main is .Command && s.net.flying is .Some(f) && f.kind is .Directory
+        let _ = ro_cmds.try_recv()
+        // Finish Directory without triggering first-load quiet-mail follow-up requests.
+        assert ev_tx.try_send(.Answer { result: "{\"err\":\"Busy\"}" }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.main is .Idle && cmds.len() == 0 && s.net.queue.len() == 0
+        // A local write behind a deferred Reader waits for View, then both drain in order without deadlock.
+        request(mut s, .Reader { key: k.clone() })
+        request(mut s, .Mail { key: k.clone(), verb: .Star { on: true }, ticket: 1 })
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.main is .Idle && cmds.len() == 0 && s.net.queue.len() == 2
+        assert ev_tx.try_send(.ReadAnswer { result: view_ok }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.read is .Idle && p.main is .Command && cmds.len() == 1
+        assert s.net.flying is .Some(f) && f.kind is .Reader { .. }
+        assert s.net.queue.len() == 1 && s.net.queue[0].kind is .Mail { .. }
+        let _ = cmds.try_recv()
+        assert ev_tx.try_send(.Answer { result: reader_ok }) is .Ok(_)
+        assert pump(mut p, mut s, mut w, tx, ro_tx, evs, false)
+        assert p.main is .Command && s.net.flying is .Some(f) && f.kind is .Mail { .. }
+        let _ = cmds.try_recv()
+        // Main-lane fallback stays intact when ReadLane is Closed during CheckIncoming.
+        let p2 = Pump { link: .Ready, read: .Closed, checking: true }
+        let s2 = Shell {}
+        s2.reader.open = true
+        s2.reader.key = k.clone()
+        request(mut s2, .Reader { key: k.clone() })
+        assert pump(mut p2, mut s2, mut w, tx, ro_tx, evs, false)
+        assert p2.main is .Command && cmds.len() == 1 && s2.net.flying is .Some(f) && f.kind is .Reader { .. }
+        ev_tx.release()
         tx.release()
         ro_tx.release()
         let _ = std.sync.Channel.into_vec(move cmds)

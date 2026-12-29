@@ -734,6 +734,8 @@ pub struct Req {
 pub struct Net {
     queue: Vec<Req> = []
     flying: Option<Req> = Option.None
+    /// The one snapshot read in flight on the read-only SQLite lane, if any.
+    ro_flying: Option<Req> = Option.None
     /// The store version the last Directory, View or notice named: SubmitMail's `revision`.
     revision: u64 = 0
     sent: u64 = 0
@@ -1441,7 +1443,7 @@ pub fn Draft.busy_any(d: Draft) -> bool { d.filing || d.busy || d.saving || d.se
 
 /// Whether a request is out and its answer still owed. When the transport loses its connection
 /// the host answers it itself with `deliver(mut s, "{\"err\":\"Closed\"}")`, so the queue moves on.
-pub fn Shell.outstanding(s: Shell) -> bool { s.net.flying is .Some(_) }
+pub fn Shell.outstanding(s: Shell) -> bool { s.net.flying is .Some(_) || s.net.ro_flying is .Some(_) }
 
 /// Delivery is stricter than saving a local draft.
 pub fn Shell.manual_delivery(s: Shell, account: str) -> bool {

@@ -39,6 +39,7 @@ pub fn exchange(tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, move c
         match move event {
             .Answer { result } => return .Some(result)
             .Stopped { .. } => return .None
+            .ReadAnswer { .. } | .ReadUnavailable |
             .GoogleVisit { .. } | .GoogleConfirm { .. } | .MicrosoftVisit { .. } | .MicrosoftConfirm { .. } |
             .WarmImages { .. } | .Sessions { .. } | .Expired { .. } | .WakeAt { .. } | .IdleNudge | .Checked { .. } | .Notice { .. } | .Ready => ()
         }

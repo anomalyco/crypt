@@ -78,7 +78,32 @@ priv fn request_enqueue(mut s: Shell, kind: ReqKind, tries: u8, release: Option<
             _ => ()
         }
     }
-    for q in s.net.queue {
+    let start: u64 = 0
+    if req_is_snapshot_read(kind) {
+        // Coalesce snapshot reads only within the segment after the last queued local write so a
+        // post-write refresh is never dropped against an older pre-write read of the same epoch.
+        for i in 0..s.net.queue.len() {
+            if req_is_local_write(s.net.queue[i].kind) { start = i + 1 }
+        }
+    }
+    if kind is .FindHere { .. } {
+        // FindHere reads the current needle and stamps `asked_want = want` at send time, so an
+        // earlier unsent ask ahead of a queued write (or from an older epoch/key) must be retired
+        // instead of satisfying the newer generation from a pre-write snapshot.
+        let i: u64 = 0
+        while i < s.net.queue.len() {
+            let retire = s.net.queue[i].kind is .FindHere { .. }
+                && (i < start || s.net.queue[i].epoch != epoch || !wire_duplicate(kind, s.net.queue[i].kind))
+            if retire {
+                let _ = s.net.queue.remove(i) ?? Req {}
+                if i < start { start -= 1 }
+                continue
+            }
+            i += 1
+        }
+    }
+    for i in start..s.net.queue.len() {
+        let q = s.net.queue[i]
         if q.epoch == epoch && wire_duplicate(kind, q.kind) { return }
     }
     s.net.queue.push(Req { release: release.clone(), kind: kind.clone(), epoch, tries })
@@ -405,10 +430,25 @@ fn wire_retired(mut s: Shell, r: Req) -> bool {
                 if more { paging = true } else { loading = true }
             }
         }
+        if s.net.flying is .Some(f) && f.epoch == s.list.epoch {
+            if f.kind is .View { more, keep } {
+                if more { paging = true } else if !keep { loading = true }
+            }
+            if f.kind is .Search { more } {
+                if more { paging = true } else { loading = true }
+            }
+        }
+        if s.net.ro_flying is .Some(f) && f.epoch == s.list.epoch {
+            if f.kind is .View { more, keep } {
+                if more { paging = true } else if !keep { loading = true }
+            }
+        }
         s.list.loading = loading
         s.list.paging = paging
     }
     if r.kind is .Reader { .. } {
+        if s.net.flying is .Some(f) && f.epoch == s.reader.epoch && f.kind is .Reader { .. } { return true }
+        if s.net.ro_flying is .Some(f) && f.epoch == s.reader.epoch && f.kind is .Reader { .. } { return true }
         for q in s.net.queue {
             if q.epoch == s.reader.epoch && q.kind is .Reader { .. } { return true }
         }
@@ -442,22 +482,145 @@ pub fn wire_drop_reads(mut s: Shell) {
     s.net.queue = move keep
 }
 
-fn wire_pick_index(queue: Vec<Req>) -> u64 {
-    let i: u64 = 0
-    while i < queue.len() {
-        match queue[i].kind {
-            .Reader { .. } | .FindHere { .. } | .Hydrate { .. } => return i
-            .Directory | .View { keep: true, .. } | .CheckMail => i += 1
-            _ => return 0
-        }
-    }
-    0
+/// Pure read-only commands eligible for the concurrent read-only SQLite snapshot lane.
+pub fn req_is_snapshot_read(kind: ReqKind) -> bool {
+    kind is .Reader { .. } | .FindHere { .. } | .View { .. }
 }
 
-pub fn wire_pop(mut s: Shell) -> Option<str> {
+/// Whether a request can mutate local user-visible state and therefore forms a
+/// read-your-writes barrier for the snapshot lane. Network syncs (`CheckMail`, `InboxCheck`,
+/// `FolderRead`, `ServerQuery`) and pure reads do not block cached snapshot reads.
+pub fn req_is_local_write(kind: ReqKind) -> bool {
+    if kind is .ContinueDraft { .. } { return true }
+    !wire_is_read(kind)
+}
+
+fn wire_has_pending_write(s: Shell) -> bool {
+    if s.net.flying is .Some(r) && req_is_local_write(r.kind) { return true }
+    for q in s.net.queue {
+        if req_is_local_write(q.kind) { return true }
+    }
+    false
+}
+
+fn wire_same_snapshot_kind(a: ReqKind, b: ReqKind) -> bool {
+    match a {
+        .Reader { .. } => b is .Reader { .. }
+        .FindHere { .. } => b is .FindHere { .. }
+        .View { .. } => b is .View { .. }
+        _ => false
+    }
+}
+
+/// A main-lane local write or same-kind snapshot read must wait for an in-flight snapshot read
+/// to settle so an older snapshot cannot overwrite a committed write, a newer refresh, or
+/// `FindHere`'s single `asked`/`asked_want` slot.
+fn wire_conflicts_with_ro(ro: ReqKind, main: ReqKind) -> bool {
+    req_is_local_write(main) || wire_same_snapshot_kind(ro, main)
+}
+
+/// Before the initial `Directory` lands (or while session restore waits for `place_directory` to
+/// select the saved mailbox/tab), `View` must stay behind any queued or in-flight `Directory`.
+fn wire_view_needs_dir(s: Shell) -> bool {
+    !s.dir.loaded || (s.returning.epoch != 0 && s.returning.epoch == s.list.epoch && s.returning.pages == 0)
+}
+
+fn wire_pick_read_index(s: Shell) -> Option<u64> {
+    let needs_dir = wire_view_needs_dir(s)
+    let dir_ahead = s.net.flying is .Some(f) && f.kind is .Directory
+    let first_view: Option<u64> = .None
+    for i in 0..s.net.queue.len() {
+        let kind = s.net.queue[i].kind
+        if kind is .Directory { dir_ahead = true; continue }
+        if !req_is_snapshot_read(kind) { continue }
+        if s.net.flying is .Some(f) && wire_same_snapshot_kind(f.kind, kind) { continue }
+        match kind {
+            .Reader { .. } | .FindHere { .. } => return .Some(i)
+            .View { .. } => if !(needs_dir && dir_ahead) && first_view is .None { first_view = .Some(i) }
+            _ => ()
+        }
+    }
+    first_view
+}
+
+/// Pop the next snapshot-eligible read when no snapshot read is in flight and no local write
+/// is in flight or queued.
+pub fn wire_pop_read(mut s: Shell) -> Option<str> {
+    if s.net.ro_flying is .Some(_) || wire_has_pending_write(s) { return .None }
+    while wire_pick_read_index(s) is .Some(pick) {
+        let r = s.net.queue.remove(pick) ?? Req {}
+        if wire_retired(mut s, r) { continue }
+        let command = wire_command(s, r)
+        if r.kind is .FindHere { .. } { rf_sent(mut s) }
+        s.net.ro_flying = .Some(move r)
+        s.net.sent += 1
+        return .Some(move command)
+    }
+    .None
+}
+
+/// Return an unanswered snapshot read to the queue so the main lane serves it, preserving
+/// `Directory` ordering for an initial/resuming `View` and coalescing with any queued duplicate.
+pub fn wire_requeue_read(mut s: Shell) {
+    let .Some(r) = std.mem.replace(mut s.net.ro_flying, .None) else { return }
+    if s.net.sent > 0 { s.net.sent -= 1 }
+    if wire_retired(mut s, r) { return }
+    for i in 0..s.net.queue.len() {
+        if s.net.queue[i].epoch == r.epoch && wire_duplicate(r.kind, s.net.queue[i].kind) {
+            if r.kind is .View { more: false, keep: false } {
+                s.net.queue[i].kind = .View { more: false, keep: false }
+            }
+            return
+        }
+    }
+    let at: u64 = 0
+    if r.kind is .View { .. } && wire_view_needs_dir(s) {
+        for i in 0..s.net.queue.len() {
+            if s.net.queue[i].kind is .Directory { at = i + 1 }
+        }
+    }
+    try { s.net.queue.insert(at, move r)? } catch { std.NotFound { .. } => () }
+}
+
+fn wire_pick_index(queue: Vec<Req>, ro_flying: Option<Req>, defer_snapshots: bool) -> Option<u64> {
+    let first: Option<u64> = .None
+    let deferred = false
+    let i: u64 = 0
+    while i < queue.len() {
+        let kind = queue[i].kind
+        if defer_snapshots && req_is_snapshot_read(kind) {
+            deferred = true
+            i += 1
+            continue
+        }
+        // Never reorder a queued local write ahead of a deferred pre-write snapshot read.
+        if deferred && req_is_local_write(kind) { return first }
+        if first is .None { first = .Some(i) }
+        match kind {
+            .Reader { .. } | .FindHere { .. } | .Hydrate { .. } => {
+                if ro_flying is .Some(ro) && wire_conflicts_with_ro(ro.kind, kind) {
+                    return first
+                }
+                return .Some(i)
+            }
+            .Directory | .View { keep: true, .. } | .CheckMail => i += 1
+            _ => return first
+        }
+    }
+    first
+}
+
+pub fn wire_pop(mut s: Shell) -> Option<str> { wire_pop_main(mut s, false) }
+
+/// Pop the next command for the main lane. When `defer_snapshots` is true, snapshot-eligible
+/// reads remain queued for the read-only lane while non-snapshot reads may still proceed; local
+/// writes never bypass a deferred read and still wait for any in-flight snapshot read.
+pub fn wire_pop_main(mut s: Shell, defer_snapshots: bool) -> Option<str> {
     if s.net.flying is .Some(_) { return .None }
-    while s.net.queue.len() > 0 {
-        let pick = wire_pick_index(s.net.queue)
+    while wire_pick_index(s.net.queue, s.net.ro_flying, defer_snapshots) is .Some(pick) {
+        if s.net.ro_flying is .Some(ro) && wire_conflicts_with_ro(ro.kind, s.net.queue[pick].kind) {
+            return .None
+        }
         let r = s.net.queue.remove(pick) ?? Req {}
         if wire_retired(mut s, r) { continue }
         if r.kind is .UploadDraft { account, id, revision } {
@@ -1651,6 +1814,11 @@ pub fn fault_words(err: std.json.Value) -> str {
 }
 
 fn wire_retry(mut s: Shell, r: Req, directory: bool) {
+    if r.kind is .FindHere { .. } {
+        for q in s.net.queue {
+            if q.kind is .FindHere { .. } && q.epoch >= r.epoch { return }
+        }
+    }
     let again = r.clone()
     again.tries += 1
     try { s.net.queue.insert(0, move again)? } catch { std.NotFound { .. } => () }
@@ -2089,9 +2257,16 @@ fn wire_failed(mut s: Shell, r: Req, err: std.json.Value) {
 }
 
 pub fn wire_deliver(mut s: Shell, result: str) {
-    let .Some(pending) = s.net.flying else { return }
-    let r = pending.clone()
-    s.net.flying = .None
+    let .Some(r) = std.mem.replace(mut s.net.flying, .None) else { return }
+    wire_deliver_req(mut s, r, result)
+}
+
+pub fn wire_deliver_read(mut s: Shell, result: str) {
+    let .Some(r) = std.mem.replace(mut s.net.ro_flying, .None) else { return }
+    wire_deliver_req(mut s, r, result)
+}
+
+fn wire_deliver_req(mut s: Shell, r: Req, result: str) {
     s.net.answered += 1
     if wire_retired(mut s, r) { return }
     // A message's original can be megabytes of base64: it is read where it lies, for the one

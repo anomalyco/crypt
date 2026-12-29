@@ -45,9 +45,19 @@ pub fn start() -> Shell {
 /// is still waiting for its answer or nothing is queued. Answers are matched in order.
 pub fn pop_request(mut s: Shell) -> Option<str> { wire_pop(mut s) }
 
+/// The next snapshot-eligible read command for the read-only SQLite lane, or `None` while a
+/// snapshot read is already in flight or a local write is pending (read-your-writes barrier).
+pub fn pop_read_request(mut s: Shell) -> Option<str> { wire_pop_read(mut s) }
+
 /// The answer to the request last popped: `{"ok":<Answer>}` or `{"err":<Fault>}`. When the
 /// connection is lost with an answer owed (`s.outstanding()`), deliver `{"err":"Closed"}`.
 pub fn deliver(mut s: Shell, result: str) { wire_deliver(mut s, result) }
+
+/// The answer to the snapshot read last popped by `pop_read_request`.
+pub fn deliver_read(mut s: Shell, result: str) { wire_deliver_read(mut s, result) }
+
+/// Return an unanswered snapshot read to the front of the queue so the main lane serves it.
+pub fn requeue_read(mut s: Shell) { wire_requeue_read(mut s) }
 
 /// A frame the service sent by itself, whole (`hello`, `ready`, `notice`, `refresh_required`,
 /// `outgoing`, `draft`, `stopped`, `startup_failed`; any other is ignored).

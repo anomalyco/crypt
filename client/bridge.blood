@@ -50,6 +50,8 @@ pub enum MailEvent {
     Ready
     Sessions { online: bool, authorized: Vec<str>, incoming: Vec<str>, writable: Vec<str>, signed: Vec<str>, blocked: Vec<str> }
     Answer { result: str }
+    ReadAnswer { result: str }
+    ReadUnavailable
     Checked { result: str }
     Notice { frame: str }
     GoogleVisit { ticket: u64, url: str }
@@ -845,10 +847,11 @@ priv fn read_mail(path: str, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailE
 /// Serves pure read-only snapshot commands (`Reader`, `ReaderWithBodies`, `FindHere`, `View`) on
 /// a separate read-only WAL connection so opening a conversation never waits behind background
 /// IMAP/Gmail network I/O on `local_loop`. Opens lazily after `local_loop` emits `.Ready`, and
-/// forwards to `fallback` if the read-only handle cannot be opened.
-pub fn serve_read_snapshot(path: str, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>,
-                           fallback: std.sync.Sink<Work>, host: u64)
+/// reports `.ReadUnavailable` for each received item if the read-only handle cannot be opened so
+/// the host closes the read lane and re-queues onto the main lane without mixing lane replies.
+pub fn serve_read_snapshot(path: str, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64)
     needs { sqlite.SqliteSys, std.sys.Clock, MailWake } {
+    defer rx.close()
     let first = try { rx.recv()? } catch { std.sync.ChannelClosed {} => return }
     let .Command { json: first_json } = move first else { return }
     let opened: Option<sqlite.Db> = try {
@@ -858,21 +861,21 @@ pub fn serve_read_snapshot(path: str, rx: std.sync.Channel<Work>, tx: std.sync.S
         .Some(move d)
     } catch { _ => .None }
     let .Some(db) = move opened else {
-        let _ = fallback.send(Work.Command { json: move first_json })
+        if !emit_mail(tx, host, .ReadUnavailable) { return }
         loop {
-            let w = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
-            if fallback.send(move w) is .Err(_) { break }
+            let _ = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
+            if !emit_mail(tx, host, .ReadUnavailable) { break }
         }
         return
     }
     defer { sqlite.Db.close(move db) ?? () }
     let first_res = local_command(mut db, first_json)
-    if !emit_mail(tx, host, .Answer { result: first_res }) { return }
+    if !emit_mail(tx, host, .ReadAnswer { result: first_res }) { return }
     loop {
         let work = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
         let .Command { json } = move work else { break }
         let result = local_command(mut db, json)
-        if !emit_mail(tx, host, .Answer { result }) { break }
+        if !emit_mail(tx, host, .ReadAnswer { result }) { break }
     }
 }
 
