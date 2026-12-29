@@ -1,7 +1,89 @@
 namespace crypt
 
-/// Claim just one change at a time. A connection failure must not strand a
-/// batch of unattempted changes in the same state as an ambiguous write.
+/// Most UIDs grouped into one IMAP `UID FETCH` / `UID MOVE` / `UID STORE` command.
+const IMAP_INTENT_BATCH: u64 = 50
+
+/// Most distinct IMAP `link.apply` requests (including single-UID refusal isolation) sent in
+/// one background flush turn so a slow account still yields promptly to other accounts and pulls.
+const IMAP_BG_MAX_BATCHES: u64 = 8
+
+/// RFC 2683 §3.2.1.5 recommended maximum IMAP command line length in octets (including CRLF).
+const IMAP_CMD_LINE_MAX: u64 = 1000
+
+/// Worst-case `"A<u64> "` tag prefix length (1 + 20 + 1).
+const IMAP_TAG_RESERVE: u64 = 22
+
+/// Identity of one compatible IMAP write batch: every intent in the batch targets the same
+/// source mailbox epoch, applies the same verb, and (for moves) shares the same destination.
+@derive(Eq)
+struct ImapBatchKey {
+    place: str
+    remote: str
+    validity: u32
+    verb: post.IntentVerb
+    to: str
+    to_remote: str
+}
+
+struct ImapBatch {
+    key: ImapBatchKey
+    change: provider.Mutation
+    ops: Vec<post.Intent>
+    uids: Vec<u32>
+}
+
+enum ParsedImapOp {
+    Ready { key: ImapBatchKey, change: provider.Mutation }
+    InvalidMutation
+    InvalidKey
+}
+
+fn u32_digits(n: u32) -> u64 {
+    let v: u32 = n
+    let d: u64 = 1
+    while v >= 10 {
+        v = v / 10
+        d += 1
+    }
+    d
+}
+
+fn concrete_imap_uid(uid: u32) -> bool {
+    uid > 0 && uid != provider.IMAP_STAR
+}
+
+/// Fixed wire octets (tag, space, command, arguments other than the UID set, and CRLF)
+/// for the longest command `ImapApply` emits for `key`, or `.None` when a move destination
+/// cannot be encoded as an IMAP quoted astring.
+fn imap_cmd_overhead(key: ImapBatchKey) -> Option<u64> {
+    let crlf: u64 = 2
+    // "SELECT <quoted_source>" is checked independently so a long source mailbox
+    // cannot exceed IMAP_CMD_LINE_MAX and does not shrink the UID-set budget.
+    let .Some(quoted_src) = provider.imap_astring(key.remote) else { return .None }
+    let select_fixed: u64 = IMAP_TAG_RESERVE + 7 + crlf
+    if quoted_src.len() > IMAP_CMD_LINE_MAX - select_fixed { return .None }
+    // "UID FETCH <set> (UID FLAGS)"
+    let fetch_len: u64 = IMAP_TAG_RESERVE + 10 + 12 + crlf
+    let write_len: u64 = match key.verb {
+        .Move => {
+            let .Some(quoted) = provider.imap_astring(key.to_remote) else { return .None }
+            // "UID MOVE <set> <quoted>"
+            IMAP_TAG_RESERVE + 9 + 1 + quoted.len() + crlf
+        }
+        .Read | .Unread => {
+            // "UID STORE <set> +FLAGS.SILENT (\Seen)"
+            IMAP_TAG_RESERVE + 10 + 22 + crlf
+        }
+        .Star | .Unstar => {
+            // "UID STORE <set> +FLAGS.SILENT (\Flagged)"
+            IMAP_TAG_RESERVE + 10 + 25 + crlf
+        }
+        _ => return .None
+    }
+    .Some(std.num.max<u64>(fetch_len, write_len))
+}
+
+/// Claim just one change at a time for providers that execute one intent per request.
 fn claim_change(mut db: sqlite.Db, account: str, cutoff_ms: u64) -> Option<post.Intent>
     needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
     let entries = post.intents_claim(mut db, account, 1, wall_ms(), cutoff_ms)?
@@ -28,7 +110,27 @@ fn mutation(op: post.Intent, imap: bool) -> Option<provider.Mutation> {
     }
 }
 
-fn finish_change(mut db: sqlite.Db, op: post.Intent, outcome: post.IntentOutcome, moved: post.Moved, mut result: Transfer) -> bool
+fn parse_imap_op(op: post.Intent) -> ParsedImapOp {
+    let .Some(change) = mutation(op, true) else { return .InvalidMutation }
+    // A freshly moved copy has a COPYUID before its destination has
+    // ever been pulled. SELECT must match that exact UIDVALIDITY.
+    // Reject IMAP_STAR so a concrete target can never be encoded as `*`.
+    let .Some(source) = provider.imap_key_parts(op.key) else { return .InvalidKey }
+    if source.mailbox_key != op.place || source.uid != op.uid || source.validity == 0 || !concrete_imap_uid(op.uid) {
+        return .InvalidKey
+    }
+    let key = ImapBatchKey {
+        place: op.place.clone(),
+        remote: op.remote.clone(),
+        validity: source.validity,
+        verb: op.verb,
+        to: op.to.clone(),
+        to_remote: op.to_remote.clone(),
+    }
+    .Ready { key, change }
+}
+
+fn settle_intent(mut db: sqlite.Db, op: post.Intent, outcome: post.IntentOutcome, moved: post.Moved)
     needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
     let now = wall_ms()
     let tries: u64 = 0
@@ -53,6 +155,11 @@ fn finish_change(mut db: sqlite.Db, op: post.Intent, outcome: post.IntentOutcome
         tries += 1
         settle_busy_pause(tries)
     }
+}
+
+fn finish_change(mut db: sqlite.Db, op: post.Intent, outcome: post.IntentOutcome, moved: post.Moved, mut result: Transfer) -> bool
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
+    settle_intent(mut db, op, outcome, moved)?
     if outcome is .Changed | .Unchanged {
         result.applied += 1
         return result.change_limit == 0 || result.applied < result.change_limit
@@ -61,74 +168,182 @@ fn finish_change(mut db: sqlite.Db, op: post.Intent, outcome: post.IntentOutcome
     false
 }
 
-fn record_change(mut db: sqlite.Db, op: post.Intent, answers: Vec<provider.TargetResult>, mut result: Transfer) -> bool
+fn finish_all(mut db: sqlite.Db, ops: Vec<post.Intent>, outcome: post.IntentOutcome, mut result: Transfer)
     needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
-    let moved = post.Moved {}
-    let state: post.IntentOutcome = .Uncertain
-    if answers.len() == 1 && answers[0].key == op.key {
-        state = match answers[0].outcome {
-            .Changed => .Changed
-            .Unchanged => .Unchanged
-            .Conflict => .Conflict
-            .Gone => .Gone
-            .Denied => .Denied
-            .Uncertain => .Uncertain
-            .CopiedUnconfirmed => .CopiedUnconfirmed
-        }
-        if answers[0].replacement is .Some(key) {
-            let parts = provider.imap_key_parts(key)
-            if parts is .Some(p) && p.mailbox_key == op.to && p.uid > 0 {
-                moved.key = key.clone()
-                moved.uid = p.uid
-            } else { state = .Uncertain }
+    for op in ops {
+        let _ = finish_change(mut db, op, outcome, post.Moved {}, mut result)?
+    }
+}
+
+/// Release claimed intents that were never sent (or are safe to retry individually)
+/// back to `'queued'` without counting them as failed writes.
+fn requeue_from(mut db: sqlite.Db, ops: Vec<post.Intent>, start: u64)
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
+    for i in start..ops.len() {
+        settle_intent(mut db, ops[i], .NotSent, post.Moved {})?
+    }
+}
+
+fn answer_for(op: post.Intent, answers: Vec<provider.TargetResult>) -> (post.IntentOutcome, post.Moved) {
+    let found: Option<u64> = .None
+    for i in 0..answers.len() {
+        if answers[i].key == op.key {
+            if found is .Some(_) { return (.Uncertain, post.Moved {}) }
+            found = .Some(i)
         }
     }
+    let .Some(idx) = found else { return (.Uncertain, post.Moved {}) }
+    let moved = post.Moved {}
+    let state: post.IntentOutcome = match answers[idx].outcome {
+        .Changed => .Changed
+        .Unchanged => .Unchanged
+        .Conflict => .Conflict
+        .Gone => .Gone
+        .Denied => .Denied
+        .Uncertain => .Uncertain
+        .CopiedUnconfirmed => .CopiedUnconfirmed
+    }
+    if answers[idx].replacement is .Some(key) {
+        let parts = provider.imap_key_parts(key)
+        if parts is .Some(p) && p.mailbox_key == op.to && concrete_imap_uid(p.uid) && p.validity > 0 {
+            moved.key = key.clone()
+            moved.uid = p.uid
+        } else { state = .Uncertain }
+    }
+    (state, moved)
+}
+
+fn record_change(mut db: sqlite.Db, op: post.Intent, answers: Vec<provider.TargetResult>, mut result: Transfer) -> bool
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
+    let (state, moved) = if answers.len() == 1 { answer_for(op, answers) } else { (post.IntentOutcome.Uncertain, post.Moved {}) }
     finish_change(mut db, op, state, moved, mut result)?
 }
 
-/// Preserve an uncertain outcome unless the provider knows the write was
-/// never sent. In particular, a lost acknowledgement is not a retry signal.
+fn record_batch(mut db: sqlite.Db, ops: Vec<post.Intent>, answers: Vec<provider.TargetResult>, mut result: Transfer) -> bool
+    needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError, post.Fault } {
+    let keep = true
+    for op in ops {
+        let (state, moved) = answer_for(op, answers)
+        if !finish_change(mut db, op, state, moved, mut result)? { keep = false }
+    }
+    keep
+}
+
+fn imap_error_outcome(err: provider.ProviderError) -> post.IntentOutcome {
+    match err {
+        .InvalidCheckpoint => .Conflict
+        .Unsupported => .Denied
+        .Uncertain => .Uncertain
+        _ => .NotSent
+    }
+}
+
+/// Apply compatible queued IMAP intents in bounded batches over one open connection.
+/// Preserve an uncertain outcome unless the provider knows the write was never sent;
+/// in particular, a lost acknowledgement is not a retry signal.
 fn apply_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut result: Transfer)
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
-    while claim_change(mut db, login.account, result.intent_cutoff_ms)? is .Some(op) {
-        let .Some(change) = mutation(op, true) else {
-            let _ = finish_change(mut db, op, .NotSent, post.Moved {}, mut result)?
+    let batches: u64 = 0
+    let single_only = false
+    loop {
+        if result.intent_cutoff_ms != 0 && batches >= IMAP_BG_MAX_BATCHES { break }
+        let cap: u64 = if single_only { 1 } else { IMAP_INTENT_BATCH }
+        let limit: u64 = if result.change_limit == 0 {
+            cap
+        } else {
+            if result.applied >= result.change_limit { break }
+            std.num.min<u64>(cap, result.change_limit - result.applied)
+        }
+        let claimed = post.intents_claim_batch(mut db, login.account, limit, wall_ms(), result.intent_cutoff_ms)?
+        if claimed.len() == 0 { break }
+        let (head_key, head_change) = match parse_imap_op(claimed[0]) {
+            .Ready { key, change } => (key, change)
+            .InvalidMutation => {
+                let _ = finish_change(mut db, claimed[0], .NotSent, post.Moved {}, mut result)?
+                requeue_from(mut db, claimed, 1)?
+                break
+            }
+            .InvalidKey => {
+                let _ = finish_change(mut db, claimed[0], .Conflict, post.Moved {}, mut result)?
+                requeue_from(mut db, claimed, 1)?
+                break
+            }
+        }
+        // Budget the worst-case unmerged UID set length (sum of decimal widths plus commas)
+        // so both UID FETCH and any post-FETCH subset write stay within IMAP_CMD_LINE_MAX.
+        let head_digits = u32_digits(claimed[0].uid)
+        let .Some(overhead) = imap_cmd_overhead(head_key) else {
+            let _ = finish_change(mut db, claimed[0], .Denied, post.Moved {}, mut result)?
+            requeue_from(mut db, claimed, 1)?
             break
         }
-        // A freshly moved copy has a COPYUID before its destination has
-        // ever been pulled. SELECT must match that exact UIDVALIDITY.
-        let .Some(source) = provider.imap_key_parts(op.key) else {
-            let _ = finish_change(mut db, op, .Conflict, post.Moved {}, mut result)?
+        if overhead > IMAP_CMD_LINE_MAX || head_digits > IMAP_CMD_LINE_MAX - overhead {
+            let _ = finish_change(mut db, claimed[0], .Denied, post.Moved {}, mut result)?
+            requeue_from(mut db, claimed, 1)?
             break
         }
-        if source.mailbox_key != op.place || source.uid != op.uid || source.validity == 0 {
-            let _ = finish_change(mut db, op, .Conflict, post.Moved {}, mut result)?
-            break
+        let set_budget: u64 = IMAP_CMD_LINE_MAX - overhead
+        let set_bytes: u64 = head_digits
+        let batch = ImapBatch {
+            key: head_key,
+            change: head_change,
+            ops: [claimed[0].clone()],
+            uids: [claimed[0].uid],
         }
-        let place = provider.ImapPlace { mailbox: op.remote.clone(), key: op.place.clone(), validity: source.validity }
-        let answers = try { link.apply(place, [op.uid], change, op.to)? } catch {
-            provider.ProviderError.InvalidCheckpoint => {
-                let _ = finish_change(mut db, op, .Conflict, post.Moved {}, mut result)?
-                break
+        let deferred: Vec<post.Intent> = []
+        for i in 1..claimed.len() {
+            let add_bytes: u64 = 1 + u32_digits(claimed[i].uid)
+            let fits = match parse_imap_op(claimed[i]) {
+                .Ready { key, .. } =>
+                    key == batch.key && !batch.uids.contains(claimed[i].uid) && add_bytes <= set_budget - set_bytes
+                _ => false
             }
-            provider.ProviderError.Authorization => {
-                let _ = finish_change(mut db, op, .NotSent, post.Moved {}, mut result)?
-                fail provider.ProviderError.Authorization
-            }
-            provider.ProviderError.Unsupported => {
-                let _ = finish_change(mut db, op, .Denied, post.Moved {}, mut result)?
-                break
-            }
-            provider.ProviderError.Uncertain => {
-                let _ = finish_change(mut db, op, .Uncertain, post.Moved {}, mut result)?
-                break
-            }
-            _ => {
-                let _ = finish_change(mut db, op, .NotSent, post.Moved {}, mut result)?
-                break
+            if fits {
+                set_bytes += add_bytes
+                batch.uids.push(claimed[i].uid)
+                batch.ops.push(claimed[i].clone())
+            } else {
+                deferred.push(claimed[i].clone())
             }
         }
-        if !record_change(mut db, op, answers, mut result)? { break }
+        if deferred.len() > 0 { requeue_from(mut db, deferred, 0)? }
+        batches += 1
+        let place = provider.ImapPlace {
+            mailbox: batch.key.remote.clone(),
+            key: batch.key.place.clone(),
+            validity: batch.key.validity,
+        }
+        let isolate_batch = false
+        let answers: Vec<provider.TargetResult> = try {
+            link.apply(place, batch.uids, batch.change, batch.key.to)?
+        } catch {
+            provider.ProviderError.Refused => {
+                // ImapApply never fails Refused after sending a UID MOVE (multi-UID MOVE
+                // NO/BAD resolves to Uncertain or Denied), so Refused here is strictly a
+                // pre-write SELECT/FETCH refusal or an idempotent multi-UID UID STORE refusal.
+                if batch.ops.len() > 1 {
+                    isolate_batch = true
+                    []
+                } else {
+                    finish_all(mut db, batch.ops, .NotSent, mut result)?
+                    break
+                }
+            }
+            err => {
+                let auth = err is .Authorization
+                finish_all(mut db, batch.ops, imap_error_outcome(err), mut result)?
+                if auth { fail provider.ProviderError.Authorization }
+                break
+            }
+        }
+        if isolate_batch {
+            // Release every target before isolating so unattempted items never sit in
+            // 'sending', and re-claim singles under the same per-turn request budget.
+            requeue_from(mut db, batch.ops, 0)?
+            single_only = true
+            continue
+        }
+        if !record_batch(mut db, batch.ops, answers, mut result)? { break }
     }
 }
 

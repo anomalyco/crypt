@@ -755,7 +755,9 @@ fn imapf_apply_look(mut f: ImapApply, mut s: ImapSession) fails { ProviderError 
 fn imapf_apply_write(mut f: ImapApply, mut s: ImapSession, done: ImapDone) -> bool fails { ProviderError } {
     let present: Vec<ImapSeen> = []
     for row in done.fetched {
-        if imap_seen(row) is .Some(seen) { present.push(seen) }
+        if imap_seen(row) is .Some(seen) {
+            if !imap_set_has(done.vanished, seen.uid) { present.push(seen) }
+        }
     }
     if f.moving {
         let here: Vec<u32> = []
@@ -796,6 +798,60 @@ fn imapf_apply_write(mut f: ImapApply, mut s: ImapSession, done: ImapDone) -> bo
     false
 }
 
+enum ImapfCopyMap {
+    Absent
+    Valid { validity: u32, pairs: Vec<ImapMoved> }
+    Ambiguous
+}
+
+fn imapf_has_copyuid(code: ImapCode) -> bool {
+    imapc_is_copyuid(code)
+}
+
+/// Response codes proving a refused `UID MOVE` failed a mailbox-level precondition
+/// before copying any message.
+fn imapf_move_precondition_denied(code: ImapCode) -> bool {
+    match code {
+        .TryCreate | .ReadOnly => true,
+        .Other { name, .. } => name == "NOPERM" || name == "NONEXISTENT",
+        _ => false,
+    }
+}
+
+/// Validate a `COPYUID` response code as a strict one-to-one mapping from a subset of
+/// `todo` to distinct concrete destination UIDs (never 0 or `IMAP_STAR`).
+fn imapf_copy_map(code: ImapCode, todo: Vec<u32>) -> ImapfCopyMap {
+    match code {
+        .CopyUid { validity, .. } => {
+            if validity == 0 { return .Ambiguous }
+            let .Some(pairs) = imap_copied(code, todo.len()) else { return .Ambiguous }
+            if pairs.len() == 0 { return .Ambiguous }
+            let seen_from: Vec<u32> = []
+            let seen_to: Vec<u32> = []
+            for pair in pairs {
+                if pair.from == 0 || pair.from == IMAP_STAR { return .Ambiguous }
+                if pair.to == 0 || pair.to == IMAP_STAR { return .Ambiguous }
+                if !todo.contains(pair.from) { return .Ambiguous }
+                if seen_from.contains(pair.from) || seen_to.contains(pair.to) { return .Ambiguous }
+                seen_from.push(pair.from)
+                seen_to.push(pair.to)
+            }
+            .Valid { validity, pairs }
+        },
+        .Other { name, .. } => if name == "COPYUID" { .Ambiguous } else { .Absent },
+        _ => .Absent,
+    }
+}
+
+fn imapf_mark_vanished(mut f: ImapApply, vanished: Vec<ImapRange>) {
+    if vanished.len() == 0 { return }
+    for uid in f.uids {
+        if imap_set_has(vanished, uid) && !f.gone.contains(uid) {
+            f.gone.push(uid)
+        }
+    }
+}
+
 fn imapf_apply_written(mut f: ImapApply, done: ImapDone) fails { ProviderError } {
     if done.fault is .Some(e) {
         if e == ProviderError.Uncertain {
@@ -807,9 +863,29 @@ fn imapf_apply_written(mut f: ImapApply, done: ImapDone) fails { ProviderError }
     // A completion was read. Its status is the server's word on the write, whatever an
     // untagged NO said while the command ran.
     if !(done.status is .Ok) {
+        if f.moving {
+            // Check copy/removal evidence before `done.fault`: an untagged NO [UNAVAILABLE]
+            // after an untagged OK [COPYUID ...] sets both, and must never requeue as NotSent.
+            // Untagged EXPUNGE carries only a sequence number, so a refusal after it cannot
+            // prove no target UID moved.
+            if imapf_has_copyuid(done.code) || done.vanished.len() > 0 || done.expunged || done.skipped > 0 {
+                f.outcome = .Uncertain
+                return
+            }
+            // A multi-UID MOVE NO/BAD does not guarantee atomic failure under RFC 6851;
+            // only mailbox-level precondition refusals are known unapplied.
+            if f.todo.len() > 1 {
+                f.outcome = if imapf_move_precondition_denied(done.code) { .Denied } else { .Uncertain }
+                return
+            }
+        }
         if done.fault is .Some(e) { fail e.clone() }
         let refusal: ProviderError = imap_refusal(done.code, done.text)
         if refusal == ProviderError.Refused {
+            // Flag writes (UID STORE) are idempotent and preceded by UID FETCH; surface
+            // Refused on multi-UID sets so the caller can isolate targets individually.
+            if !f.moving && f.todo.len() > 1 { fail .Refused }
+            if !f.moving { imapf_mark_vanished(mut f, done.vanished) }
             f.outcome = .Denied
             return
         }
@@ -817,8 +893,31 @@ fn imapf_apply_written(mut f: ImapApply, done: ImapDone) fails { ProviderError }
     }
     f.outcome = .Changed
     if f.moving {
-        if done.code is .CopyUid { validity, .. } { f.copied_validity = validity }
-        f.copied = imap_copied(done.code, f.todo.len()) ?? []
+        match imapf_copy_map(done.code, f.todo) {
+            .Absent => (),
+            .Valid { validity, pairs } => {
+                f.copied_validity = validity
+                if done.skipped == 0 && done.vanished.len() > 0 {
+                    for uid in f.todo {
+                        let mapped = false
+                        for pair in pairs {
+                            if pair.from == uid { mapped = true }
+                        }
+                        if !mapped && imap_set_has(done.vanished, uid) && !f.gone.contains(uid) {
+                            f.gone.push(uid)
+                        }
+                    }
+                }
+                f.copied = pairs
+            },
+            .Ambiguous => {
+                f.copied_validity = 0
+                f.copied = []
+                f.outcome = .Uncertain
+            },
+        }
+    } else {
+        imapf_mark_vanished(mut f, done.vanished)
     }
 }
 
@@ -834,9 +933,16 @@ fn imapf_apply_results(mut f: ImapApply) -> Vec<TargetResult> {
         } else {
             let replacement: Option<str> = .None
             for pair in f.copied {
-                if pair.from == uid { replacement = .Some(imap_key(f.to_key, f.copied_validity, pair.to)) }
+                if f.copied_validity > 0 && pair.from == uid { replacement = .Some(imap_key(f.to_key, f.copied_validity, pair.to)) }
             }
-            out.push(TargetResult { key, outcome: f.outcome, replacement })
+            // A proper-subset COPYUID only confirms the UIDs it names; an unmapped target
+            // not already proven absent via VANISHED stays Uncertain rather than Changed.
+            let outcome: Outcome = if f.moving && f.outcome == .Changed && f.copied_validity > 0 && replacement is .None {
+                .Uncertain
+            } else {
+                f.outcome
+            }
+            out.push(TargetResult { key, outcome, replacement })
         }
     }
     out
@@ -848,6 +954,9 @@ pub fn ImapApply.step(mut f: ImapApply, mut s: ImapSession) -> Option<Vec<Target
             .Start => {
                 if !f.moving && f.flag == "" { fail .Unsupported }
                 if f.uids.len() > IMAP_APPLY_MAX { fail .Limit }
+                for uid in f.uids {
+                    if uid == 0 || uid == IMAP_STAR { fail .Protocol }
+                }
                 if f.uids.len() == 0 {
                     f.stage = .Done
                     return .Some([])

@@ -448,6 +448,44 @@ fn imapc_continue(mut cmd: ImapcPending, mut out: Vec<u8>) {
     out.push_bytes(b"\r\n")
 }
 
+/// Whether `code` carries a `COPYUID` response code, including a malformed one that
+/// fell back to `ImapCode.Other`.
+fn imapc_is_copyuid(code: ImapCode) -> bool {
+    match code {
+        .CopyUid { .. } => true,
+        .Other { name, .. } => name == "COPYUID",
+        _ => false,
+    }
+}
+
+/// Combine an earlier response code recorded during a `MOVE` with a later one so
+/// malformed or conflicting `COPYUID` evidence is never dropped or overwritten.
+fn imapc_merge_move_code(move prev: ImapCode, move next: ImapCode, max_ranges: u64) -> ImapCode {
+    if !imapc_is_copyuid(prev) { return next }
+    if !imapc_is_copyuid(next) { return prev }
+    if prev == next { return prev }
+    match (move prev, move next) {
+        (.CopyUid { validity: v1, from: f1, to: t1 }, .CopyUid { validity: v2, from: f2, to: t2 }) => {
+            if v1 == 0 || v1 != v2 {
+                return .Other { name: "COPYUID", text: "conflict" }
+            }
+            if imap_set_count(f1) != imap_set_count(t1) || imap_set_count(f2) != imap_set_count(t2) {
+                return .Other { name: "COPYUID", text: "conflict" }
+            }
+            if f1.len() > max_ranges || f2.len() > max_ranges - f1.len() ||
+                t1.len() > max_ranges || t2.len() > max_ranges - t1.len() {
+                return .Other { name: "COPYUID", text: "conflict" }
+            }
+            let from_all: Vec<ImapRange> = move f1
+            let to_all: Vec<ImapRange> = move t1
+            from_all.append_move(move f2)
+            to_all.append_move(move t2)
+            .CopyUid { validity: v1, from: from_all, to: to_all }
+        },
+        _ => .Other { name: "COPYUID", text: "conflict" },
+    }
+}
+
 fn imapc_publish(mut s: ImapSession, move result: ImapDone) {
     let done: ImapDone = move result
     done.ids.sort()
@@ -623,7 +661,7 @@ fn imapc_reply(mut s: ImapSession, move response: ImapResponse) fails { Provider
         .Expunge(_) => {
             if s.stage == .Selected && s.selected.exists > 0 { s.selected.exists -= 1 }
             imapc_mark_idle_dirty(mut s)
-            return
+            if imapc_active(s, .Idle) { return }
         },
         .Vanished { earlier, uids } => {
             // QRESYNC reports an expunge that happens now as VANISHED instead of EXPUNGE.
@@ -651,8 +689,12 @@ fn imapc_reply(mut s: ImapSession, move response: ImapResponse) fails { Provider
         .Tagged { status, code, text, .. } => {
             cmd.done.status = status
             // A MOVE may name its COPYUID in an untagged OK before the completion (RFC 6851).
-            let keep: bool = cmd.done.kind == .Move && cmd.done.code is .CopyUid { .. } && !(code is .CopyUid { .. })
-            if !keep { cmd.done.code = code }
+            if cmd.done.kind == .Move {
+                let prev = std.mem.replace(mut cmd.done.code, .Absent)
+                cmd.done.code = imapc_merge_move_code(move prev, move code, limit)
+            } else {
+                cmd.done.code = code
+            }
             cmd.done.text = text
             imapc_finish(mut s, cmd)
             return
@@ -673,7 +715,10 @@ fn imapc_reply(mut s: ImapSession, move response: ImapResponse) fails { Provider
                     cmd.done.fault = .Some(imap_refusal(code, text))
                 }
             }
-            if cmd.done.kind == .Move && code is .CopyUid { .. } { cmd.done.code = code }
+            if cmd.done.kind == .Move && imapc_is_copyuid(code) {
+                let prev = std.mem.replace(mut cmd.done.code, .Absent)
+                cmd.done.code = imapc_merge_move_code(move prev, move code, limit)
+            }
         },
         .Exists(n) => {
             cmd.proposed.exists = n
@@ -688,6 +733,7 @@ fn imapc_reply(mut s: ImapSession, move response: ImapResponse) fails { Provider
         .List(folder) => {
             if imapc_room(mut cmd, limit) { cmd.done.folders.push(folder) }
         },
+        .Expunge(_) => cmd.done.expunged = true,
         .Vanished { uids, .. } => {
             if imapc_room(mut cmd, limit) { cmd.done.vanished.append_move(uids) }
         },

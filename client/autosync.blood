@@ -49,6 +49,7 @@ pub struct AutoSync {
     interval_ms: u64 = AUTOSYNC_INTERVAL_MS
     started_ms: u64 = 0
     cursor: u64 = 0
+    flush_cursor: u64 = 0
     pending_wake: u64 = 0
     paces: Vec<AccountPace> = []
 }
@@ -563,7 +564,9 @@ priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
                            profile_dir: str, limited: bool, now_ms: u64) -> (bool, bool)
     needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError } {
-    for i in 0..logins.len() {
+    if logins.len() == 0 { return (false, false) }
+    for offset in 0..logins.len() {
+        let i = (sched.flush_cursor + offset) % logins.len()
         if !logins[i].write { continue }
         let account = logins[i].account.clone()
         if account_blocked_trouble(mut db, account)? { continue }
@@ -572,6 +575,7 @@ priv fn autosync_flush_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
         let ripe = ripe_intent_count(mut db, account, now_ms)?
         let drafts_due = if limited { false } else { post.draft_jobs_due(mut db, account, now_ms)? }
         if ripe == 0 && !drafts_due { continue }
+        sched.flush_cursor = (i + 1) % logins.len()
         let refresh = autosync_refresh(mut db, mut logins[i], profile_dir, now_ms)?
         if refresh != RefreshState.Ready { record_flush_failure(mut sched, account, now_ms); return (true, refresh == RefreshState.Revoked) }
         let login = logins[i].clone()

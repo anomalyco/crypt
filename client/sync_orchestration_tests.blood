@@ -132,3 +132,974 @@ test "bridge_note_configured resets backoff and nudges only the reading account 
     assert pull_work_cancels_initial(.SetAutoSync { on: true }, "a")
     assert !pull_work_cancels_initial(.SetAutoSync { on: false }, "a")
 }
+
+@derive(Copy, Eq)
+priv enum BatchImapMode {
+    Normal
+    DropOnSelect
+    DropOnMove
+    RejectStoreUid { uid: u32 }
+    RejectMultiStore
+    BareMoveNo
+    TryCreateMoveNo
+    PartialCopyThenNo
+    PartialCopyUnavailableThenNo
+    DuplicateCopyUid
+    ForeignCopyUid
+    StarCopyUid
+    MalformedUntaggedCopyUid
+    ConflictingCopyUid
+    SplitCopyUid
+    SubsetCopyUid
+    SubsetCopyUidVanished
+    ExpungeThenNoPermMove
+    FetchVanished { uid: u32 }
+    StoreVanished { uid: u32 }
+    NoMoveCap
+    NoUidPlusCap
+    RejectMultiFetch
+}
+
+priv fn batch_imap_caps(mode: BatchImapMode) -> str {
+    match mode {
+        .NoMoveCap => "IMAP4rev1 AUTH=PLAIN IDLE UIDPLUS",
+        .NoUidPlusCap => "IMAP4rev1 AUTH=PLAIN IDLE MOVE",
+        _ => "IMAP4rev1 AUTH=PLAIN IDLE UIDPLUS MOVE",
+    }
+}
+
+priv struct BatchImapState {
+    mode: BatchImapMode = .Normal
+    host: str = ""
+    tag: str = ""
+    out: str = ""
+    drop_next_read: bool = false
+    max_line_len: u64 = 0
+    opens: Vec<str> = []
+    fetches: Vec<str> = []
+    moves: Vec<str> = []
+    stores: Vec<str> = []
+    writes: Vec<str> = []
+}
+
+priv service BatchImapScript {
+    fn reset(mode: BatchImapMode)
+    fn open(host: str)
+    fn hear(line: str)
+    fn answer() -> Option<str>
+    fn max_line_len() -> u64
+    fn opens() -> Vec<str>
+    fn fetches() -> Vec<str>
+    fn moves() -> Vec<str>
+    fn stores() -> Vec<str>
+    fn writes() -> Vec<str>
+}
+
+priv fn batch_parse_set(spec: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for part in spec.split(",") {
+        let colon = std.bytes.find_byte(part, 0, part.len(), ':')
+        if colon == part.len() {
+            let n = std.num.parse_u64(part) ?? 0
+            if n > 0 { out.push(n.to_u32()) }
+        } else {
+            let lo = std.num.parse_u64(part[0..colon]) ?? 0
+            let hi = std.num.parse_u64(part[colon + 1..part.len()]) ?? 0
+            if lo > 0 && hi >= lo {
+                let cur = lo
+                while cur <= hi {
+                    out.push(cur.to_u32())
+                    cur += 1
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn batch_imap_reply(mut st: BatchImapState, line: str) {
+    let wire_len = line.len() + 2
+    if wire_len > st.max_line_len { st.max_line_len = wire_len }
+    let space = std.bytes.find_byte(line, 0, line.len(), ' ')
+    if space == line.len() {
+        st.out.push("${st.tag} OK AUTHENTICATE completed\r\n")
+        return
+    }
+    let tag = line[0..space].clone()
+    let words = line[space + 1..line.len()].clone()
+    st.tag = tag.clone()
+    if words.starts_with("AUTHENTICATE PLAIN") {
+        st.out.push("+ \r\n")
+        return
+    }
+    if words == "CAPABILITY" {
+        let caps = batch_imap_caps(st.mode)
+        st.out.push("* CAPABILITY ${caps}\r\n${tag} OK CAPABILITY completed\r\n")
+        return
+    }
+    if words.starts_with("LIST ") {
+        st.out.push("* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n* LIST (\\HasNoChildren \\Archive) \"/\" \"[Gmail]/All Mail\"\r\n* LIST (\\HasNoChildren \\Trash) \"/\" \"[Gmail]/Trash\"\r\n${tag} OK LIST completed\r\n")
+        return
+    }
+    if words.starts_with("SELECT ") {
+        if st.mode is .DropOnSelect {
+            st.drop_next_read = true
+            return
+        }
+        st.out.push("* FLAGS (\\Seen \\Flagged \\Deleted)\r\n* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Deleted \\*)] ok\r\n* 200 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 500] ok\r\n${tag} OK [READ-WRITE] SELECT completed\r\n")
+        return
+    }
+    if words.starts_with("UID FETCH ") {
+        st.fetches.push(words.clone())
+        let rest = words[10..words.len()]
+        let sp = std.bytes.find_byte(rest, 0, rest.len(), ' ')
+        let uids = batch_parse_set(rest[0..sp])
+        if st.mode is .RejectMultiFetch && uids.len() > 1 {
+            st.out.push("${tag} NO multi-uid fetch refused\r\n")
+            return
+        }
+        let seq: u64 = 1
+        for u in uids {
+            st.out.push("* ${seq} FETCH (UID ${u} FLAGS ())\r\n")
+            seq += 1
+        }
+        if st.mode is .FetchVanished { uid } {
+            if uids.contains(uid) { st.out.push("* VANISHED ${uid}\r\n") }
+        }
+        st.out.push("${tag} OK FETCH completed\r\n")
+        return
+    }
+    if words.starts_with("UID STORE ") {
+        st.stores.push(words.clone())
+        st.writes.push(words.clone())
+        let rest = words[10..words.len()]
+        let sp = std.bytes.find_byte(rest, 0, rest.len(), ' ')
+        let uids = batch_parse_set(rest[0..sp])
+        match st.mode {
+            .RejectStoreUid { uid } => {
+                if uids.contains(uid) {
+                    st.out.push("${tag} NO cannot store flag\r\n")
+                    return
+                }
+            }
+            .RejectMultiStore => {
+                if uids.len() > 1 {
+                    st.out.push("${tag} NO multi-uid store refused\r\n")
+                    return
+                }
+            }
+            .StoreVanished { uid } => {
+                if uids.contains(uid) { st.out.push("* VANISHED ${uid}\r\n") }
+            }
+            _ => ()
+        }
+        st.out.push("${tag} OK STORE completed\r\n")
+        return
+    }
+    if words.starts_with("UID MOVE ") {
+        st.moves.push(words.clone())
+        st.writes.push(words.clone())
+        let rest = words[9..words.len()]
+        let sp = std.bytes.find_byte(rest, 0, rest.len(), ' ')
+        let uids = batch_parse_set(rest[0..sp])
+        match st.mode {
+            .DropOnMove => {
+                st.drop_next_read = true
+                return
+            }
+            .BareMoveNo => {
+                st.out.push("${tag} NO cannot move message\r\n")
+                return
+            }
+            .TryCreateMoveNo => {
+                st.out.push("${tag} NO [TRYCREATE] no such mailbox\r\n")
+                return
+            }
+            .PartialCopyThenNo => {
+                if uids.len() > 0 {
+                    let first = uids[0]
+                    st.out.push("* OK [COPYUID 99 ${first} ${first + 100}] partial\r\n")
+                }
+                st.out.push("${tag} NO move failed mid-set\r\n")
+                return
+            }
+            .PartialCopyUnavailableThenNo => {
+                if uids.len() > 0 {
+                    let first = uids[0]
+                    st.out.push("* OK [COPYUID 99 ${first} ${first + 100}] partial\r\n")
+                }
+                st.out.push("* NO [UNAVAILABLE] backend hiccup\r\n")
+                st.out.push("${tag} NO move failed mid-set\r\n")
+                return
+            }
+            .DuplicateCopyUid => {
+                st.out.push("* OK [COPYUID 99 1:2 101,101] moved\r\n${tag} OK MOVE completed\r\n")
+                return
+            }
+            .ForeignCopyUid => {
+                st.out.push("* OK [COPYUID 99 1,999 101,102] moved\r\n${tag} OK MOVE completed\r\n")
+                return
+            }
+            .StarCopyUid => {
+                st.out.push("* OK [COPYUID 99 1 4294967295] moved\r\n${tag} OK MOVE completed\r\n")
+                return
+            }
+            .MalformedUntaggedCopyUid => {
+                st.out.push("* OK [COPYUID 99 1:2 101,0] moved\r\n${tag} OK MOVE completed\r\n")
+                return
+            }
+            .ConflictingCopyUid => {
+                st.out.push("* OK [COPYUID 99 1 101] first\r\n* OK [COPYUID 99 1 102] second\r\n${tag} OK MOVE completed\r\n")
+                return
+            }
+            .SplitCopyUid => {
+                st.out.push("* OK [COPYUID 99 1 101] first\r\n* OK [COPYUID 99 2 102] second\r\n${tag} OK MOVE completed\r\n")
+                return
+            }
+            .SubsetCopyUid => {
+                st.out.push("* OK [COPYUID 99 1 101] moved\r\n${tag} OK MOVE completed\r\n")
+                return
+            }
+            .SubsetCopyUidVanished => {
+                st.out.push("* VANISHED 2\r\n* OK [COPYUID 99 1 101] moved\r\n${tag} OK MOVE completed\r\n")
+                return
+            }
+            .ExpungeThenNoPermMove => {
+                st.out.push("* 1 EXPUNGE\r\n${tag} NO [NOPERM] permission denied\r\n")
+                return
+            }
+            _ => ()
+        }
+        let dst: Vec<u32> = []
+        for u in uids { dst.push(u + 100) }
+        let src_txt = provider.imap_set_text(provider.imap_ranges(uids))
+        let dst_txt = provider.imap_set_text(provider.imap_ranges(dst))
+        st.out.push("* OK [COPYUID 99 ${src_txt} ${dst_txt}] moved\r\n${tag} OK MOVE completed\r\n")
+        return
+    }
+    if words == "LOGOUT" {
+        st.out.push("* BYE logging out\r\n${tag} OK LOGOUT completed\r\n")
+        return
+    }
+    st.out.push("${tag} BAD unexpected command\r\n")
+}
+
+priv layer BatchImapScripted: BatchImapScript {
+    let state: std.sync.Shared<std.sync.Mutex<BatchImapState>> = std.sync.Shared.new_mutex<BatchImapState>(BatchImapState {})
+    fn reset(mode: BatchImapMode) { state.with_mutex(|mut st: BatchImapState| { st = BatchImapState { mode } }) }
+    fn open(host: str) {
+        state.with_mutex(|mut st: BatchImapState| {
+            st.host = host.clone()
+            let caps = batch_imap_caps(st.mode)
+            st.out = "* OK [CAPABILITY ${caps}] ready\r\n"
+            st.drop_next_read = false
+            st.opens.push(host.clone())
+        })
+    }
+    fn hear(line: str) { state.with_mutex(|mut st: BatchImapState| { batch_imap_reply(mut st, line) }) }
+    fn answer() -> Option<str> {
+        state.with_mutex(|mut st: BatchImapState| -> Option<str> {
+            if st.drop_next_read { return .None }
+            .Some(std.mem.take(mut st.out))
+        })
+    }
+    fn max_line_len() -> u64 { state.with_mutex(|mut st: BatchImapState| -> u64 { st.max_line_len }) }
+    fn opens() -> Vec<str> { state.with_mutex(|mut st: BatchImapState| -> Vec<str> { st.opens.clone() }) }
+    fn fetches() -> Vec<str> { state.with_mutex(|mut st: BatchImapState| -> Vec<str> { st.fetches.clone() }) }
+    fn moves() -> Vec<str> { state.with_mutex(|mut st: BatchImapState| -> Vec<str> { st.moves.clone() }) }
+    fn stores() -> Vec<str> { state.with_mutex(|mut st: BatchImapState| -> Vec<str> { st.stores.clone() }) }
+    fn writes() -> Vec<str> { state.with_mutex(|mut st: BatchImapState| -> Vec<str> { st.writes.clone() }) }
+}
+
+priv layer BatchImapWire: provider.MailWire needs { BatchImapScript } {
+    fn open(host: str, port: u16, timeout_ms: u64) -> u64 fails { provider.WireFault } {
+        if port != 993 { fail .Invalid }
+        BatchImapScript.open(host)
+        1
+    }
+    fn open_smtp_starttls(host: str, port: u16, timeout_ms: u64) -> u64 fails { provider.WireFault } { fail .Invalid }
+    fn open_loopback(server: provider.MailServer, start: provider.WireStart, timeout_ms: u64) -> u64 fails { provider.WireFault } { fail .Invalid }
+    fn loopback_pin(server: provider.MailServer, start: provider.WireStart, timeout_ms: u64) -> str fails { provider.WireFault } { fail .Invalid }
+    fn write(conn: u64, bytes: [u8], timeout_ms: u64) fails { provider.WireFault } {
+        let text = std.text.from_utf8_slice(bytes) ?? ""
+        let from: u64 = 0
+        for i in 0..text.len() {
+            if text.byte(i) != '\n' || i == 0 { continue }
+            BatchImapScript.hear(text[from..i - 1].clone())
+            from = i + 1
+        }
+    }
+    fn read(conn: u64, max: u64, timeout_ms: u64) -> Vec<u8> fails { provider.WireFault } {
+        let .Some(reply) = BatchImapScript.answer() else { fail .Closed }
+        let out: Vec<u8> = []
+        out.push_bytes(reply)
+        out
+    }
+    fn close(conn: u64) {}
+}
+
+priv fn batch_seed_imap_account(mut db: sqlite.Db, account: str, host: str) -> SignIn
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, post.Fault } {
+    let addr = "${account}@example.invalid"
+    let _ = post.ensure_account(mut db, account, account, "imap", "", addr, 1000)?
+    post.exec(mut db, "INSERT INTO remotes(account, provider, enabled, imap_host, imap_port, imap_security, imap_user, registered_ms, updated_ms)
+        VALUES (?1, 'imap', 1, ?2, 993, 'tls', ?3, 1000, 1000)",
+        [.Text(account.clone()), .Text(host.clone()), .Text(addr.clone())])?
+    post.transfer_options(mut db, account, false, true)?
+    post.exec(mut db, "INSERT INTO places(account, key, remote, role, mailbox) VALUES
+        (?1, 'inbox', 'INBOX', 'inbox', ?2),
+        (?1, 'archive', '[Gmail]/All Mail', 'archive', NULL),
+        (?1, 'trash', '[Gmail]/Trash', 'trash', ?3)",
+        [.Text(account.clone()), .Text("${account}:inbox"), .Text("${account}:trash")])?
+    post.exec(mut db, "INSERT INTO streams(account, place, validity, checkpoint) VALUES (?1, 'inbox', 7, '1')",
+        [.Text(account.clone())])?
+    SignIn {
+        kind: "imap",
+        account: account.clone(),
+        address: addr.clone(),
+        username: addr,
+        secret: "pw",
+        smtp_oauth: false,
+        smtp_secret: "",
+        smtp_username: "",
+        oauth: false,
+        host: host.clone(),
+        port: 993,
+        smtp_host: "",
+        smtp_port: 0,
+        send: false,
+        write: true,
+        folder: "INBOX",
+    }
+}
+
+priv fn batch_seed_message(mut db: sqlite.Db, account: str, uid: u32, validity: u32) -> (i64, i64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, post.Fault } {
+    let mid = "${account}-m${uid}"
+    let m = post.in_Mail {
+        account: account.clone(), id: mid.clone(), thread: "${account}-t${uid}",
+        sender: "S", address: "s@example.invalid", recipients: "${account}@example.invalid",
+        cc: "", subject: "S${uid}", date: 1000, text: "hi", html: "",
+        unread: true, starred: false, mailbox: "inbox", files: [],
+    }
+    assert post.in_store(mut db, m, 1000, true)?
+    let rid = post.get_int(mut db, "SELECT rid FROM messages WHERE account=?1 AND id=?2",
+        [.Text(account.clone()), .Text(mid)])?
+    let key = "inbox:${validity}:${uid}"
+    post.exec(mut db, "INSERT INTO copies(account, rid, key, place, uid, unread) VALUES (?1, ?2, ?3, 'inbox', ?4, 1)",
+        [.Text(account.clone()), .Int(rid), .Text(key), .UInt(uid.to_u64())])?
+    let cid = db.last_insert_rowid()
+    (rid, cid)
+}
+
+priv fn batch_queue_intent(mut db: sqlite.Db, account: str, op: i64, rid: i64, cid: i64, verb: str, dest: str, created_ms: u64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    post.exec(mut db, "INSERT OR IGNORE INTO ops(id, kind, verb, at_ms) VALUES (?1, 'mail', ?2, ?3)",
+        [.Int(op), .Text(verb.clone()), .UInt(created_ms)])?
+    post.exec(mut db, "INSERT INTO intents(account, op, rid, cid, undo, verb, dest, origin, state, attempt, created_ms)
+        VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, 'inbox', 'queued', 0, ?7)",
+        [.Text(account.clone()), .Int(op), .Int(rid), .Int(cid), .Text(verb.clone()), .Text(dest.clone()), .UInt(created_ms)])?
+}
+
+priv fn batch_count_state(mut db: sqlite.Db, account: str, state: str) -> i64
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    post.get_int(mut db, "SELECT count(*) FROM intents WHERE account=?1 AND state=?2",
+        [.Text(account.clone()), .Text(state.clone())])?
+}
+
+priv fn batch_flush_only_sched(accounts: Vec<str>, now: u64) -> AutoSync {
+    let sched = AutoSync { enabled: true, interval_ms: AUTOSYNC_INTERVAL_MS, started_ms: now }
+    for a in accounts {
+        let idx = pace_index(mut sched, a)
+        sched.paces[idx].last_sync_ms = now
+        sched.paces[idx].next_sync_ms = now + 600_000
+    }
+    sched
+}
+
+test "autosync_tick batches 20 matching IMAP archive moves into one UID MOVE (#134)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, BatchImapScripted, BatchImapWire } {
+        BatchImapScript.reset(.Normal)
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login = batch_seed_imap_account(mut db, "a", "imap-a.example.com")?
+        let now = wall_ms()
+        let ripe_at = now - AUTOSYNC_UNDO_GRACE_MS - 5_000
+        for i in 1..21u32 {
+            let (rid, cid) = batch_seed_message(mut db, "a", i, 7)?
+            batch_queue_intent(mut db, "a", 1, rid, cid, "move", "archive", ripe_at)?
+        }
+        let logins: Vec<SignIn> = [login]
+        let sched = batch_flush_only_sched(["a"], now)
+        let turn = autosync_tick(mut db, mut logins, mut sched, "", now)?
+        assert turn.attempted && turn.changed
+        let opens = BatchImapScript.opens()
+        let fetches = BatchImapScript.fetches()
+        let moves = BatchImapScript.moves()
+        assert opens.len() == 1
+        assert fetches.len() == 1
+        assert moves.len() == 1
+        assert moves[0] == "UID MOVE 1:20 \"[Gmail]/All Mail\""
+        assert batch_count_state(mut db, "a", "done")? == 20
+        assert batch_count_state(mut db, "a", "queued")? == 0
+        let moved_key = post.find_text(mut db, "SELECT key FROM copies WHERE account='a' AND uid=120", [])? ?? ""
+        assert moved_key == "archive:99:120"
+    }
+}
+
+test "autosync_tick rotates IMAP flushes fairly across accounts and wakes promptly (#134)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, BatchImapScripted, BatchImapWire } {
+        BatchImapScript.reset(.Normal)
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login_a = batch_seed_imap_account(mut db, "a", "imap-a.example.com")?
+        let login_b = batch_seed_imap_account(mut db, "b", "imap-b.example.com")?
+        let now = wall_ms()
+        let ripe_at = now - AUTOSYNC_UNDO_GRACE_MS - 5_000
+        for i in 1..61u32 {
+            let (rid, cid) = batch_seed_message(mut db, "a", i, 7)?
+            batch_queue_intent(mut db, "a", 1, rid, cid, "move", "archive", ripe_at)?
+        }
+        let (rb, cb) = batch_seed_message(mut db, "b", 1, 7)?
+        batch_queue_intent(mut db, "b", 2, rb, cb, "move", "archive", ripe_at)?
+
+        let logins: Vec<SignIn> = [login_a, login_b]
+        let sched = batch_flush_only_sched(["a", "b"], now)
+
+        // Turn 1: account A flushes one capped batch (50 of 60); prompt follow-up wake.
+        let t1 = autosync_tick(mut db, mut logins, mut sched, "", now)?
+        assert t1.changed
+        assert batch_count_state(mut db, "a", "done")? == 50
+        assert batch_count_state(mut db, "a", "queued")? == 10
+        assert batch_count_state(mut db, "b", "queued")? == 1
+        assert t1.next_ms <= wall_ms() + AUTOSYNC_MIN_RETRY_MS + 5_000
+
+        // Turn 2: account B gets its turn immediately without starving behind A's remaining 10.
+        let t2 = autosync_tick(mut db, mut logins, mut sched, "", wall_ms())?
+        assert t2.changed
+        assert batch_count_state(mut db, "b", "done")? == 1
+        assert batch_count_state(mut db, "a", "queued")? == 10
+        assert t2.next_ms <= wall_ms() + AUTOSYNC_MIN_RETRY_MS + 5_000
+
+        // Turn 3: account A finishes its remaining 10.
+        let t3 = autosync_tick(mut db, mut logins, mut sched, "", wall_ms())?
+        assert t3.changed
+        assert batch_count_state(mut db, "a", "done")? == 60
+        assert batch_count_state(mut db, "a", "queued")? == 0
+
+        let opens = BatchImapScript.opens()
+        assert opens.len() == 3
+        assert opens[0] == "imap-a.example.com"
+        assert opens[1] == "imap-b.example.com"
+        assert opens[2] == "imap-a.example.com"
+        assert BatchImapScript.moves().len() == 3
+    }
+}
+
+test "IMAP batching preserves per-message ordering, batch keys, and mass-trash hold (#134)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, BatchImapScripted, BatchImapWire } {
+        BatchImapScript.reset(.Normal)
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login = batch_seed_imap_account(mut db, "a", "imap-a.example.com")?
+        let now = wall_ms()
+        let ripe_at = now - AUTOSYNC_UNDO_GRACE_MS - 5_000
+
+        // UID 1: read then move to archive (must stay ordered).
+        // UID 2: read (batches with UID 1's read).
+        // UID 3: move to trash (separate destination, must not batch with archive).
+        // UID 4: move to archive with stale UIDVALIDITY 8 (must not batch with validity 7).
+        let (r1, c1) = batch_seed_message(mut db, "a", 1, 7)?
+        let (r2, c2) = batch_seed_message(mut db, "a", 2, 7)?
+        let (r3, c3) = batch_seed_message(mut db, "a", 3, 7)?
+        let (r4, c4) = batch_seed_message(mut db, "a", 4, 8)?
+        batch_queue_intent(mut db, "a", 10, r1, c1, "read", "", ripe_at)?
+        batch_queue_intent(mut db, "a", 11, r1, c1, "move", "archive", ripe_at)?
+        batch_queue_intent(mut db, "a", 12, r2, c2, "read", "", ripe_at)?
+        batch_queue_intent(mut db, "a", 13, r3, c3, "move", "trash", ripe_at)?
+        batch_queue_intent(mut db, "a", 14, r4, c4, "move", "archive", ripe_at)?
+
+        // Mass-trash burst: 51 move-to-trash intents in one op must remain held.
+        for i in 50..101u32 {
+            let (rt, ct) = batch_seed_message(mut db, "a", i, 7)?
+            batch_queue_intent(mut db, "a", 99, rt, ct, "move", "trash", ripe_at)?
+        }
+
+        let logins: Vec<SignIn> = [login]
+        let sched = batch_flush_only_sched(["a"], now)
+        let _ = autosync_tick(mut db, mut logins, mut sched, "", now)?
+
+        // Mass-trash op 99 stays completely queued.
+        let held = post.get_int(mut db, "SELECT count(*) FROM intents WHERE op=99 AND state='queued'", [])?
+        assert held == 51
+
+        // Writes start with batched read of UIDs 1:2 before UID 1's move to archive.
+        let writes = BatchImapScript.writes()
+        assert writes.len() >= 3
+        assert writes[0] == "UID STORE 1:2 +FLAGS.SILENT (\\Seen)"
+        assert writes[1] == "UID MOVE 1 \"[Gmail]/All Mail\""
+        assert writes[2] == "UID MOVE 3 \"[Gmail]/Trash\""
+        // UID 4 had UIDVALIDITY 8 (not 7): never merged into UID 1's move.
+        let u1_move = post.find_text(mut db, "SELECT state FROM intents WHERE op=11", [])? ?? ""
+        assert u1_move == "done"
+    }
+}
+
+test "IMAP batch settlement handles drop on SELECT, drop on MOVE, partial NO, and COPYUID+NO (#134)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, BatchImapScripted, BatchImapWire } {
+        let now = wall_ms()
+        let ripe_at = now - AUTOSYNC_UNDO_GRACE_MS - 5_000
+
+        // 1. Drop during SELECT (before write leaves): all requeued as 'queued' + backoff.
+        {
+            BatchImapScript.reset(.DropOnSelect)
+            let db = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            let login = batch_seed_imap_account(mut db, "a", "imap-a.example.com")?
+            for i in 1..4u32 {
+                let (r, c) = batch_seed_message(mut db, "a", i, 7)?
+                batch_queue_intent(mut db, "a", 1, r, c, "move", "archive", ripe_at)?
+            }
+            let logins: Vec<SignIn> = [login]
+            let sched = batch_flush_only_sched(["a"], now)
+            let _ = autosync_tick(mut db, mut logins, mut sched, "", now)?
+            assert batch_count_state(mut db, "a", "queued")? == 3
+            assert batch_count_state(mut db, "a", "sending")? == 0
+            assert sched.paces[0].flush_failures == 1
+        }
+
+        // 2. Drop mid-UID MOVE: all claimed intents become 'uncertain' (never re-run).
+        {
+            BatchImapScript.reset(.DropOnMove)
+            let db = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            let login = batch_seed_imap_account(mut db, "a", "imap-a.example.com")?
+            for i in 1..4u32 {
+                let (r, c) = batch_seed_message(mut db, "a", i, 7)?
+                batch_queue_intent(mut db, "a", 1, r, c, "move", "archive", ripe_at)?
+            }
+            let logins: Vec<SignIn> = [login]
+            let sched = batch_flush_only_sched(["a"], now)
+            let _ = autosync_tick(mut db, mut logins, mut sched, "", now)?
+            assert batch_count_state(mut db, "a", "uncertain")? == 3
+            assert batch_count_state(mut db, "a", "sending")? == 0
+            assert BatchImapScript.moves().len() == 1
+        }
+
+        // 3. Multi-UID STORE NO caused by UID 2: UID 1 and UID 3 are not falsely denied,
+        //    and UID 3 is released back to 'queued' before isolation stops.
+        {
+            BatchImapScript.reset(.RejectStoreUid { uid: 2 })
+            let db = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            let login = batch_seed_imap_account(mut db, "a", "imap-a.example.com")?
+            for i in 1..4u32 {
+                let (r, c) = batch_seed_message(mut db, "a", i, 7)?
+                batch_queue_intent(mut db, "a", i.to_i64(), r, c, "read", "", ripe_at)?
+            }
+            let logins: Vec<SignIn> = [login]
+            let sched = batch_flush_only_sched(["a"], now)
+            let _ = autosync_tick(mut db, mut logins, mut sched, "", now)?
+            assert (post.find_text(mut db, "SELECT state FROM intents WHERE op=1", [])? ?? "") == "done"
+            assert (post.find_text(mut db, "SELECT state FROM intents WHERE op=2", [])? ?? "") == "denied"
+            assert (post.find_text(mut db, "SELECT state FROM intents WHERE op=3", [])? ?? "") == "queued"
+            assert batch_count_state(mut db, "a", "sending")? == 0
+            // Clear backoff and flush again: UID 3 finishes cleanly.
+            autosync_reset_backoff(mut sched, "a")
+            sched.paces[0].next_sync_ms = wall_ms() + 600_000
+            let _ = autosync_tick(mut db, mut logins, mut sched, "", wall_ms())?
+            assert (post.find_text(mut db, "SELECT state FROM intents WHERE op=3", [])? ?? "") == "done"
+        }
+
+        // 4. Multi-UID STORE refusal isolation is charged against the 8-request turn budget.
+        {
+            BatchImapScript.reset(.RejectMultiStore)
+            let db = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            let login = batch_seed_imap_account(mut db, "a", "imap-a.example.com")?
+            for i in 1..21u32 {
+                let (r, c) = batch_seed_message(mut db, "a", i, 7)?
+                batch_queue_intent(mut db, "a", 1, r, c, "read", "", ripe_at)?
+            }
+            let logins: Vec<SignIn> = [login]
+            let sched = batch_flush_only_sched(["a"], now)
+            let _ = autosync_tick(mut db, mut logins, mut sched, "", now)?
+            assert BatchImapScript.stores().len() == IMAP_BG_MAX_BATCHES
+            assert batch_count_state(mut db, "a", "done")? == 7
+            assert batch_count_state(mut db, "a", "queued")? == 13
+            assert batch_count_state(mut db, "a", "sending")? == 0
+        }
+
+        // 5. Bare multi-UID MOVE NO is ambiguous under RFC 6851: 'uncertain', never replayed.
+        {
+            BatchImapScript.reset(.BareMoveNo)
+            let db = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            let login = batch_seed_imap_account(mut db, "a", "imap-a.example.com")?
+            for i in 1..4u32 {
+                let (r, c) = batch_seed_message(mut db, "a", i, 7)?
+                batch_queue_intent(mut db, "a", 1, r, c, "move", "archive", ripe_at)?
+            }
+            let logins: Vec<SignIn> = [login]
+            let sched = batch_flush_only_sched(["a"], now)
+            let _ = autosync_tick(mut db, mut logins, mut sched, "", now)?
+            assert batch_count_state(mut db, "a", "uncertain")? == 3
+            assert BatchImapScript.moves().len() == 1
+        }
+
+        // 6. Multi-UID MOVE NO [TRYCREATE] is a known-unapplied precondition refusal: 'denied'.
+        {
+            BatchImapScript.reset(.TryCreateMoveNo)
+            let db = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            let login = batch_seed_imap_account(mut db, "a", "imap-a.example.com")?
+            for i in 1..4u32 {
+                let (r, c) = batch_seed_message(mut db, "a", i, 7)?
+                batch_queue_intent(mut db, "a", 1, r, c, "move", "archive", ripe_at)?
+            }
+            let logins: Vec<SignIn> = [login]
+            let sched = batch_flush_only_sched(["a"], now)
+            let _ = autosync_tick(mut db, mut logins, mut sched, "", now)?
+            assert batch_count_state(mut db, "a", "denied")? == 3
+            assert BatchImapScript.moves().len() == 1
+        }
+
+        // 7. Untagged COPYUID followed by NO (and with untagged NO [UNAVAILABLE]): 'uncertain', never requeued.
+        for count in [1u32, 3u32] {
+            BatchImapScript.reset(.PartialCopyUnavailableThenNo)
+            let db = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            let login = batch_seed_imap_account(mut db, "a", "imap-a.example.com")?
+            for i in 1..(count + 1) {
+                let (r, c) = batch_seed_message(mut db, "a", i, 7)?
+                batch_queue_intent(mut db, "a", 1, r, c, "move", "archive", ripe_at)?
+            }
+            let logins: Vec<SignIn> = [login]
+            let sched = batch_flush_only_sched(["a"], now)
+            let _ = autosync_tick(mut db, mut logins, mut sched, "", now)?
+            assert batch_count_state(mut db, "a", "uncertain")? == count.to_i64()
+            assert batch_count_state(mut db, "a", "queued")? == 0
+            assert BatchImapScript.moves().len() == 1
+        }
+        {
+            BatchImapScript.reset(.PartialCopyThenNo)
+            let db = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            let login = batch_seed_imap_account(mut db, "a", "imap-a.example.com")?
+            for i in 1..4u32 {
+                let (r, c) = batch_seed_message(mut db, "a", i, 7)?
+                batch_queue_intent(mut db, "a", 1, r, c, "move", "archive", ripe_at)?
+            }
+            let logins: Vec<SignIn> = [login]
+            let sched = batch_flush_only_sched(["a"], now)
+            let _ = autosync_tick(mut db, mut logins, mut sched, "", now)?
+            assert batch_count_state(mut db, "a", "uncertain")? == 3
+            assert BatchImapScript.moves().len() == 1
+        }
+    }
+}
+
+test "IMAP batching rejects ambiguous COPYUID, IMAP_STAR UIDs, and oversized command lines (#134)" {
+    provide { std.sys.Host, sqlite.SqliteSys, NativeKeychain, BatchImapScripted, BatchImapWire } {
+        let now = wall_ms()
+        let ripe_at = now - AUTOSYNC_UNDO_GRACE_MS - 5_000
+
+        // 1. Duplicate destination UID and foreign source UID in COPYUID are rejected without deleting copies.
+        for mode in [BatchImapMode.DuplicateCopyUid, BatchImapMode.ForeignCopyUid] {
+            BatchImapScript.reset(mode)
+            let db = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            let login = batch_seed_imap_account(mut db, "a", "imap-a.example.com")?
+            let (r1, c1) = batch_seed_message(mut db, "a", 1, 7)?
+            let (r2, c2) = batch_seed_message(mut db, "a", 2, 7)?
+            batch_queue_intent(mut db, "a", 1, r1, c1, "move", "archive", ripe_at)?
+            batch_queue_intent(mut db, "a", 1, r2, c2, "move", "archive", ripe_at)?
+            let logins: Vec<SignIn> = [login]
+            let sched = batch_flush_only_sched(["a"], now)
+            let _ = autosync_tick(mut db, mut logins, mut sched, "", now)?
+            assert batch_count_state(mut db, "a", "uncertain")? == 2
+            assert post.get_int(mut db, "SELECT count(*) FROM copies WHERE account='a'", [])? == 2
+            assert (post.find_text(mut db, "SELECT key FROM copies WHERE cid=?1", [.Int(c1)])? ?? "") == "inbox:7:1"
+            assert (post.find_text(mut db, "SELECT key FROM copies WHERE cid=?1", [.Int(c2)])? ?? "") == "inbox:7:2"
+        }
+
+        // 2. Source UID IMAP_STAR (4294967295) is rejected as conflict before touching the wire.
+        {
+            BatchImapScript.reset(.Normal)
+            let db = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            let login = batch_seed_imap_account(mut db, "a", "imap-a.example.com")?
+            let (rs, cs) = batch_seed_message(mut db, "a", provider.IMAP_STAR, 7)?
+            let (r1, c1) = batch_seed_message(mut db, "a", 1, 7)?
+            batch_queue_intent(mut db, "a", 1, rs, cs, "move", "archive", ripe_at)?
+            batch_queue_intent(mut db, "a", 2, r1, c1, "move", "archive", ripe_at)?
+            let logins: Vec<SignIn> = [login]
+            let sched = batch_flush_only_sched(["a"], now)
+            let _ = autosync_tick(mut db, mut logins, mut sched, "", now)?
+            assert (post.find_text(mut db, "SELECT state FROM intents WHERE op=1", [])? ?? "") == "conflict"
+            assert (post.find_text(mut db, "SELECT state FROM intents WHERE op=2", [])? ?? "") == "queued"
+            assert BatchImapScript.fetches().len() == 0
+            assert BatchImapScript.moves().len() == 0
+        }
+
+        // 3. Replacement UID IMAP_STAR in COPYUID is rejected as uncertain.
+        {
+            BatchImapScript.reset(.StarCopyUid)
+            let db = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            let login = batch_seed_imap_account(mut db, "a", "imap-a.example.com")?
+            let (r1, c1) = batch_seed_message(mut db, "a", 1, 7)?
+            batch_queue_intent(mut db, "a", 1, r1, c1, "move", "archive", ripe_at)?
+            let logins: Vec<SignIn> = [login]
+            let sched = batch_flush_only_sched(["a"], now)
+            let _ = autosync_tick(mut db, mut logins, mut sched, "", now)?
+            assert batch_count_state(mut db, "a", "uncertain")? == 1
+            assert (post.find_text(mut db, "SELECT key FROM copies WHERE cid=?1", [.Int(c1)])? ?? "") == "inbox:7:1"
+        }
+
+        // 4. 50 sparse 10-digit UIDs to a 500-byte destination (with escaped quotes) split under 1000 octets.
+        {
+            BatchImapScript.reset(.Normal)
+            let db = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            let login = batch_seed_imap_account(mut db, "a", "imap-a.example.com")?
+            let long_dest = ""
+            for _ in 0..450u64 { long_dest.push("a") }
+            for _ in 0..50u64 { long_dest.push("\"") }
+            post.exec(mut db, "INSERT INTO places(account, key, remote, role, mailbox) VALUES ('a', 'long', ?1, 'custom', NULL)",
+                [.Text(long_dest)])?
+            for i in 0..50u32 {
+                let uid: u32 = 1_000_000_000 + i * 2
+                let (r, c) = batch_seed_message(mut db, "a", uid, 7)?
+                batch_queue_intent(mut db, "a", 1, r, c, "move", "long", ripe_at)?
+            }
+            let logins: Vec<SignIn> = [login]
+            let sched = batch_flush_only_sched(["a"], now)
+            let _ = autosync_tick(mut db, mut logins, mut sched, "", now)?
+            assert batch_count_state(mut db, "a", "done")? == 50
+            assert BatchImapScript.moves().len() >= 2
+            assert BatchImapScript.max_line_len() <= IMAP_CMD_LINE_MAX
+        }
+
+        // 5. Oversized singleton (500 quotes -> 1002-byte quoted destination) is denied without sending.
+        {
+            BatchImapScript.reset(.Normal)
+            let db = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            let login = batch_seed_imap_account(mut db, "a", "imap-a.example.com")?
+            let huge_dest = ""
+            for _ in 0..500u64 { huge_dest.push("\"") }
+            post.exec(mut db, "INSERT INTO places(account, key, remote, role, mailbox) VALUES ('a', 'huge', ?1, 'custom', NULL)",
+                [.Text(huge_dest)])?
+            let (r1, c1) = batch_seed_message(mut db, "a", 1, 7)?
+            batch_queue_intent(mut db, "a", 1, r1, c1, "move", "huge", ripe_at)?
+            let logins: Vec<SignIn> = [login]
+            let sched = batch_flush_only_sched(["a"], now)
+            let _ = autosync_tick(mut db, mut logins, mut sched, "", now)?
+            assert batch_count_state(mut db, "a", "denied")? == 1
+            assert BatchImapScript.moves().len() == 0
+            assert BatchImapScript.max_line_len() <= IMAP_CMD_LINE_MAX
+        }
+
+        // 6. Oversized source mailbox (500 quotes -> 1002-byte quoted SELECT) is denied even for a single flag edit.
+        {
+            BatchImapScript.reset(.Normal)
+            let db = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            let login = batch_seed_imap_account(mut db, "a", "imap-a.example.com")?
+            let huge_src = ""
+            for _ in 0..500u64 { huge_src.push("\"") }
+            post.exec(mut db, "UPDATE places SET remote=?1 WHERE account='a' AND key='inbox'", [.Text(huge_src)])?
+            let (r1, c1) = batch_seed_message(mut db, "a", 1, 7)?
+            batch_queue_intent(mut db, "a", 1, r1, c1, "read", "", ripe_at)?
+            let logins: Vec<SignIn> = [login]
+            let sched = batch_flush_only_sched(["a"], now)
+            let _ = autosync_tick(mut db, mut logins, mut sched, "", now)?
+            assert batch_count_state(mut db, "a", "denied")? == 1
+            assert BatchImapScript.fetches().len() == 0
+            assert BatchImapScript.stores().len() == 0
+            assert BatchImapScript.max_line_len() <= IMAP_CMD_LINE_MAX
+        }
+
+        // 7. Malformed untagged COPYUID and conflicting multiple COPYUIDs are preserved and rejected as uncertain;
+        //    disjoint multiple COPYUIDs with the same UIDVALIDITY combine cleanly.
+        for mode in [BatchImapMode.MalformedUntaggedCopyUid, BatchImapMode.ConflictingCopyUid] {
+            BatchImapScript.reset(mode)
+            let db = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            let login = batch_seed_imap_account(mut db, "a", "imap-a.example.com")?
+            let (r1, c1) = batch_seed_message(mut db, "a", 1, 7)?
+            let (r2, c2) = batch_seed_message(mut db, "a", 2, 7)?
+            batch_queue_intent(mut db, "a", 1, r1, c1, "move", "archive", ripe_at)?
+            batch_queue_intent(mut db, "a", 1, r2, c2, "move", "archive", ripe_at)?
+            let logins: Vec<SignIn> = [login]
+            let sched = batch_flush_only_sched(["a"], now)
+            let _ = autosync_tick(mut db, mut logins, mut sched, "", now)?
+            assert batch_count_state(mut db, "a", "uncertain")? == 2
+            assert post.get_int(mut db, "SELECT count(*) FROM copies WHERE account='a'", [])? == 2
+            assert (post.find_text(mut db, "SELECT key FROM copies WHERE cid=?1", [.Int(c1)])? ?? "") == "inbox:7:1"
+            assert (post.find_text(mut db, "SELECT key FROM copies WHERE cid=?1", [.Int(c2)])? ?? "") == "inbox:7:2"
+        }
+        {
+            BatchImapScript.reset(.SplitCopyUid)
+            let db = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            let login = batch_seed_imap_account(mut db, "a", "imap-a.example.com")?
+            let (r1, c1) = batch_seed_message(mut db, "a", 1, 7)?
+            let (r2, c2) = batch_seed_message(mut db, "a", 2, 7)?
+            batch_queue_intent(mut db, "a", 1, r1, c1, "move", "archive", ripe_at)?
+            batch_queue_intent(mut db, "a", 1, r2, c2, "move", "archive", ripe_at)?
+            let logins: Vec<SignIn> = [login]
+            let sched = batch_flush_only_sched(["a"], now)
+            let _ = autosync_tick(mut db, mut logins, mut sched, "", now)?
+            assert batch_count_state(mut db, "a", "done")? == 2
+            assert (post.find_text(mut db, "SELECT key FROM copies WHERE cid=?1", [.Int(c1)])? ?? "") == "archive:99:101"
+            assert (post.find_text(mut db, "SELECT key FROM copies WHERE cid=?1", [.Int(c2)])? ?? "") == "archive:99:102"
+        }
+
+        // 8. Proper-subset COPYUID with tagged OK settles only mapped UIDs as done;
+        //    unmapped UIDs become 'uncertain' (copy kept) or 'gone' when proven absent by VANISHED.
+        {
+            BatchImapScript.reset(.SubsetCopyUid)
+            let db = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            let login = batch_seed_imap_account(mut db, "a", "imap-a.example.com")?
+            let (r1, c1) = batch_seed_message(mut db, "a", 1, 7)?
+            let (r2, c2) = batch_seed_message(mut db, "a", 2, 7)?
+            batch_queue_intent(mut db, "a", 1, r1, c1, "move", "archive", ripe_at)?
+            batch_queue_intent(mut db, "a", 2, r2, c2, "move", "archive", ripe_at)?
+            let logins: Vec<SignIn> = [login]
+            let sched = batch_flush_only_sched(["a"], now)
+            let _ = autosync_tick(mut db, mut logins, mut sched, "", now)?
+            assert (post.find_text(mut db, "SELECT state FROM intents WHERE op=1", [])? ?? "") == "done"
+            assert (post.find_text(mut db, "SELECT state FROM intents WHERE op=2", [])? ?? "") == "uncertain"
+            assert (post.find_text(mut db, "SELECT key FROM copies WHERE cid=?1", [.Int(c1)])? ?? "") == "archive:99:101"
+            assert (post.find_text(mut db, "SELECT key FROM copies WHERE cid=?1", [.Int(c2)])? ?? "") == "inbox:7:2"
+        }
+        {
+            BatchImapScript.reset(.SubsetCopyUidVanished)
+            let db = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            let login = batch_seed_imap_account(mut db, "a", "imap-a.example.com")?
+            let (r1, c1) = batch_seed_message(mut db, "a", 1, 7)?
+            let (r2, c2) = batch_seed_message(mut db, "a", 2, 7)?
+            batch_queue_intent(mut db, "a", 1, r1, c1, "move", "archive", ripe_at)?
+            batch_queue_intent(mut db, "a", 2, r2, c2, "move", "archive", ripe_at)?
+            let logins: Vec<SignIn> = [login]
+            let sched = batch_flush_only_sched(["a"], now)
+            let _ = autosync_tick(mut db, mut logins, mut sched, "", now)?
+            assert (post.find_text(mut db, "SELECT state FROM intents WHERE op=1", [])? ?? "") == "done"
+            assert (post.find_text(mut db, "SELECT state FROM intents WHERE op=2", [])? ?? "") == "gone"
+            assert (post.find_text(mut db, "SELECT key FROM copies WHERE cid=?1", [.Int(c1)])? ?? "") == "archive:99:101"
+        }
+
+        // 9. Pre-write multi-UID FETCH refusal on a MOVE queue falls back to bounded singleton isolation.
+        {
+            BatchImapScript.reset(.RejectMultiFetch)
+            let db = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            let login = batch_seed_imap_account(mut db, "a", "imap-a.example.com")?
+            for i in 1..13u32 {
+                let (r, c) = batch_seed_message(mut db, "a", i, 7)?
+                batch_queue_intent(mut db, "a", 1, r, c, "move", "archive", ripe_at)?
+            }
+            let logins: Vec<SignIn> = [login]
+            let sched = batch_flush_only_sched(["a"], now)
+            let _ = autosync_tick(mut db, mut logins, mut sched, "", now)?
+            assert BatchImapScript.fetches().len() == IMAP_BG_MAX_BATCHES
+            assert BatchImapScript.moves().len() == 7
+            assert batch_count_state(mut db, "a", "done")? == 7
+            assert batch_count_state(mut db, "a", "queued")? == 5
+            assert batch_count_state(mut db, "a", "sending")? == 0
+            assert sched.paces[0].flush_failures == 0
+        }
+
+        // 10. Untagged EXPUNGE before a tagged MOVE refusal (even a precondition code like NOPERM)
+        //     without COPYUID settles every target as 'uncertain', never 'denied'.
+        for count in [1u32, 2u32] {
+            BatchImapScript.reset(.ExpungeThenNoPermMove)
+            let db = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            let login = batch_seed_imap_account(mut db, "a", "imap-a.example.com")?
+            for i in 1..(count + 1) {
+                let (r, c) = batch_seed_message(mut db, "a", i, 7)?
+                batch_queue_intent(mut db, "a", i.to_i64(), r, c, "move", "archive", ripe_at)?
+            }
+            let logins: Vec<SignIn> = [login]
+            let sched = batch_flush_only_sched(["a"], now)
+            let _ = autosync_tick(mut db, mut logins, mut sched, "", now)?
+            assert BatchImapScript.moves().len() == 1
+            assert batch_count_state(mut db, "a", "uncertain")? == count.to_i64()
+            assert batch_count_state(mut db, "a", "denied")? == 0
+            assert post.get_int(mut db, "SELECT count(*) FROM copies WHERE account='a'", [])? == count.to_i64()
+        }
+
+        // 11. Explicit VANISHED during flag FETCH or STORE settles only the vanished target as 'gone'
+        //     (removing its local copy) while keeping the remaining target 'done'.
+        for mode in [BatchImapMode.StoreVanished { uid: 2 }, BatchImapMode.FetchVanished { uid: 2 }] {
+            BatchImapScript.reset(mode)
+            let db = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            let login = batch_seed_imap_account(mut db, "a", "imap-a.example.com")?
+            let (r1, c1) = batch_seed_message(mut db, "a", 1, 7)?
+            let (r2, c2) = batch_seed_message(mut db, "a", 2, 7)?
+            batch_queue_intent(mut db, "a", 1, r1, c1, "read", "", ripe_at)?
+            batch_queue_intent(mut db, "a", 2, r2, c2, "read", "", ripe_at)?
+            let logins: Vec<SignIn> = [login]
+            let sched = batch_flush_only_sched(["a"], now)
+            let _ = autosync_tick(mut db, mut logins, mut sched, "", now)?
+            assert (post.find_text(mut db, "SELECT state FROM intents WHERE op=1", [])? ?? "") == "done"
+            assert (post.find_text(mut db, "SELECT state FROM intents WHERE op=2", [])? ?? "") == "gone"
+            assert (post.find_text(mut db, "SELECT key FROM copies WHERE cid=?1", [.Int(c1)])? ?? "") == "inbox:7:1"
+            assert post.get_int(mut db, "SELECT count(*) FROM copies WHERE cid=?1", [.Int(c2)])? == 0
+            let stores = BatchImapScript.stores()
+            assert stores.len() == 1
+            if mode is .FetchVanished { .. } {
+                assert stores[0].starts_with("UID STORE 1 ")
+            } else {
+                assert stores[0].starts_with("UID STORE 1:2 ")
+            }
+        }
+
+        // 12. Servers lacking MOVE or UIDPLUS deny moves without issuing any write command.
+        for mode in [BatchImapMode.NoMoveCap, BatchImapMode.NoUidPlusCap] {
+            BatchImapScript.reset(mode)
+            let db = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            let login = batch_seed_imap_account(mut db, "a", "imap-a.example.com")?
+            let (r1, c1) = batch_seed_message(mut db, "a", 1, 7)?
+            batch_queue_intent(mut db, "a", 1, r1, c1, "move", "archive", ripe_at)?
+            let logins: Vec<SignIn> = [login]
+            let sched = batch_flush_only_sched(["a"], now)
+            let _ = autosync_tick(mut db, mut logins, mut sched, "", now)?
+            assert batch_count_state(mut db, "a", "denied")? == 1
+            assert BatchImapScript.writes().len() == 0
+            assert (post.find_text(mut db, "SELECT key FROM copies WHERE cid=?1", [.Int(c1)])? ?? "") == "inbox:7:1"
+        }
+    }
+}

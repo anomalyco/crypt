@@ -298,6 +298,9 @@ pub struct ImapDone {
     /// VANISHED sets that arrived while the command ran, "(EARLIER)" or live: UIDs that are no
     /// longer in the mailbox.
     vanished: Vec<ImapRange> = []
+    /// Whether an untagged EXPUNGE arrived while the command ran (sequence numbers cannot name
+    /// which UID was removed).
+    expunged: bool = false
     /// List: the rows.
     folders: Vec<ImapFolder> = []
     /// Untagged responses that arrived while the command ran and could not be read.

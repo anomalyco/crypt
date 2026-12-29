@@ -576,6 +576,106 @@ pub fn wi_claim(mut db: sqlite.Db, account: str, limit: u64, now_ms: u64, max_cr
     out
 }
 
+/// Prefix of an IMAP copy key before its trailing `:uid` (`<place>:<validity>`),
+/// or `""` when `key` has no non-empty prefix and suffix around `:`.
+priv fn wi_key_epoch(key: str) -> str {
+    let i: u64 = key.len()
+    while i > 0 {
+        i -= 1
+        if key.byte(i) == ':' {
+            if i == 0 || i + 1 >= key.len() { return "" }
+            return key[0..i].clone()
+        }
+    }
+    ""
+}
+
+/// Claims up to `limit` (`1..=1000`) compatible head-of-line queued intents for `account`
+/// in one batch: same verb, destination, source place, and copy-key epoch (`<place>:<validity>`),
+/// with distinct copies and UIDs. Unrelated queued intents stay `'queued'` so a failed or
+/// ambiguous write never strands unattempted work in `'sending'`.
+pub fn wi_claim_batch(mut db: sqlite.Db, account: str, limit: u64, now_ms: u64, max_created_ms: u64) -> Vec<Intent>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let _ = remote_gate(mut db, account)?
+    let capped: u64 = wi_clamp_limit(limit)
+    let scan: u64 = std.num.min<u64>(capped * 4, 1000)
+    let out: Vec<Intent> = []
+    let seen_cids: Vec<i64> = []
+    let seen_uids: Vec<u32> = []
+    let head_verb: str = ""
+    let head_dest: str = ""
+    let head_place: str = ""
+    let head_epoch: str = ""
+    let head_uid: u32 = 0
+    let waiting: bool = true
+    // Every look that claims nothing settles each row it found, so the loop terminates.
+    while waiting && out.len() == 0 {
+        let rows: Vec<wi_IntentRow> = wi_next_rows(mut db, account, scan, max_created_ms)?
+        waiting = rows.len() > 0
+        for r in rows {
+            if out.len() == 0 {
+                let copy_opt: Option<wi_CopyInfo> = wi_copy_info(mut db, r.cid)?
+                match copy_opt {
+                    .None => {
+                        exec(mut db, "UPDATE intents SET state = 'gone', settled_ms = ?2 WHERE id = ?1",
+                            [.Int(r.id), .UInt(now_ms)])?
+                    },
+                    .Some(cp) => {
+                        let .Some(verb) = intent_verb_of(r.verb) else { fail Fault { kind: .Storage } }
+                        if wi_dest_lost(mut db, account, verb, r.dest)? {
+                            exec(mut db, "UPDATE intents SET state = 'conflict', settled_ms = ?2 WHERE id = ?1",
+                                [.Int(r.id), .UInt(now_ms)])?
+                            exec(mut db, "UPDATE intents SET state = 'canceled', settled_ms = ?2 WHERE inverse = ?1 AND state = 'queued'",
+                                [.Int(r.id), .UInt(now_ms)])?
+                            let rid: i64 = get_int(mut db, "SELECT rid FROM intents WHERE id = ?1", [.Int(r.id)])?
+                            wi_after_answer(mut db, rid, account, false, now_ms)?
+                        } else {
+                            let next_attempt: i64 = r.attempt + 1
+                            exec(mut db, "UPDATE intents SET state = 'sending', attempt = ?2, claimed_ms = ?3 WHERE id = ?1",
+                                [.Int(r.id), .Int(next_attempt), .UInt(now_ms)])?
+                            head_verb = r.verb.clone()
+                            head_dest = r.dest.clone()
+                            head_place = cp.place.clone()
+                            head_epoch = wi_key_epoch(cp.key)
+                            head_uid = cp.uid
+                            seen_cids.push(r.cid)
+                            seen_uids.push(cp.uid)
+                            let built: Intent = wi_build_intent(mut db, account, r.id, next_attempt, r.op, r.undo, "sending", verb, r.dest, cp)?
+                            out.push(built)
+                        }
+                    },
+                }
+            } else {
+                if out.len() >= capped || head_place == "" || head_epoch == "" || head_uid == 0 || head_uid == 4294967295 { break }
+                if r.verb != head_verb || r.dest != head_dest || seen_cids.contains(r.cid) { continue }
+                let .Some(cp) = wi_copy_info(mut db, r.cid)? else { continue }
+                if cp.place != head_place || cp.uid == 0 || cp.uid == 4294967295 || wi_key_epoch(cp.key) != head_epoch || seen_uids.contains(cp.uid) {
+                    continue
+                }
+                let .Some(verb) = intent_verb_of(r.verb) else { fail Fault { kind: .Storage } }
+                let next_attempt: i64 = r.attempt + 1
+                exec(mut db, "UPDATE intents SET state = 'sending', attempt = ?2, claimed_ms = ?3 WHERE id = ?1",
+                    [.Int(r.id), .Int(next_attempt), .UInt(now_ms)])?
+                seen_cids.push(r.cid)
+                seen_uids.push(cp.uid)
+                let built: Intent = wi_build_intent(mut db, account, r.id, next_attempt, r.op, r.undo, "sending", verb, r.dest, cp)?
+                out.push(built)
+            }
+        }
+    }
+    out
+}
+
+/// Durably claims one compatible batch of up to `limit` head-of-line queued intents for `account`.
+pub fn intents_claim_batch(mut db: sqlite.Db, account: str, limit: u64, now_ms: u64, max_created_ms: u64) -> Vec<Intent>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, true)?
+    errdefer rollback_quiet(mut db)
+    let rows: Vec<Intent> = wi_claim_batch(mut db, account, limit, now_ms, max_created_ms)?
+    tr_commit(mut db)?
+    rows
+}
+
 /// Lists up to `limit` (`1..=1000`) unresolved intents for `account` without claiming them.
 pub fn wi_pending(mut db: sqlite.Db, account: str, limit: u64) -> Vec<Intent> needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     if !account_exists(mut db, account)? { fail invalid() }
