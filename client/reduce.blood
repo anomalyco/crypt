@@ -702,7 +702,7 @@ fn red_begin_next(mut s: Shell) {
     }
     let parent = ask.parent.clone()
     let last_id = s.draft.last_id.clone()
-    s.draft = Draft { open: true, busy: true, fresh: true, mode, account: account.clone(), parent: parent.clone(), last_id }
+    s.draft = Draft { open: true, phase: .Creating, fresh: true, mode, account: account.clone(), parent: parent.clone(), last_id }
     request(mut s, .BeginDraft { account, mode, parent })
     s.focus_next = if mode == Mode.New || mode == Mode.Forward { fid_to() } else { fid_body() }
     if ask.mail is .Some(mail) { fill_link(mut s, mail) }
@@ -809,7 +809,7 @@ fn red_bcc(mut s: Shell) {
 /// open revision on the server. Saving is never a mailbox or Outbox flush.
 fn draft_upload_choice(s: Shell) -> bool {
     let d = s.draft
-    if !d.open || d.locked() || d.dirty || d.busy || d.saving || d.uploading || d.filing || d.conflict { return false }
+    if !d.open || d.dirty || d.busy_any() || d.conflict { return false }
     if d.id == "" || d.revision <= 0 || (d.fresh && !d.touched) { return false }
     if !(d.status is .Saved | .PendingSync | .WaitingSave) { return false }
     if !s.setup.signed.contains(d.account) && !s.bound_write.contains(d.account) { return false }
@@ -828,7 +828,7 @@ fn draft_upload(mut s: Shell, account: str, id: str, revision: i64) {
 
 fn keep_remote_choice(s: Shell) -> bool {
     let d = s.draft
-    if !d.open || d.locked() || d.dirty || d.busy || d.saving || d.filing || d.id == "" { return false }
+    if !d.open || d.dirty || d.phase != .Idle || d.filing || d.id == "" { return false }
     if d.status != .DeletedElsewhere && (d.status != .Conflict || d.other_version == "") { return false }
     for a in s.dir.accounts { if a.id == d.account { return a.remote_writes } }
     false
@@ -840,7 +840,9 @@ fn keep_this_draft(mut s: Shell, id: str, revision: i64, other: str) {
 }
 
 fn red_save(mut s: Shell) {
-    if s.draft.filing || s.draft.saving || s.draft.sending || s.draft.busy { return }
+    // Intentionally allows `uploading`: local saves for close, send, and send-later must not
+    // stall behind an explicit server draft push.
+    if s.draft.filing || s.draft.phase != .Idle { return }
     if s.draft.id == "" {
         // The draft never began (the service refused, or was away). Begin it again: the
         // person's words wait in the composer and are saved as soon as it has.
@@ -848,13 +850,13 @@ fn red_save(mut s: Shell) {
         let account = s.draft.account.clone()
         let parent = s.draft.parent.clone()
         if account == "" { return }
-        s.draft.busy = true
+        s.draft.phase = .Creating
         s.draft.fault = ""
         request(mut s, .BeginDraft { account, mode: s.draft.mode, parent })
         return
     }
     if !s.draft.dirty && !(s.draft.status is .Empty | .NotSaved) { return }
-    s.draft.saving = true
+    s.draft.phase = .Saving
     s.draft.status = .Saving
     request(mut s, .SaveDraft)
 }
@@ -892,24 +894,27 @@ fn red_sendable(mut s: Shell) -> bool {
     true
 }
 
-fn red_send(mut s: Shell) {
-    // A Send its own check stops (an address to fix) asks for no Done when it goes on later
-    // (reply_done.blood).
-    if !red_sendable(mut s) { s.draft.done_after_send = false; return }
-    s.draft.send_after_save = false
-    s.draft.close_after_save = false
+fn red_send(mut s: Shell, done_after: bool) {
+    // A Send its own check stops (an address to fix) asks for no Done when it goes on later,
+    // and a plain Send while already sending clears an outstanding Done (reply_done.blood).
+    if !red_sendable(mut s) {
+        if s.draft.phase is .Sending { .. } { s.draft.phase = .Sending { done_after: false } }
+        if s.draft.after_save is .Some(.Send { .. }) { s.draft.after_save = .Some(.Send { done: false }) }
+        return
+    }
+    s.draft.after_save = .None
     // Words that speak of a file with none attached are asked about first: on the person's
     // own press, and again on the revision a save just answered (unattached.blood).
-    let action = if s.draft.done_after_send { Act.DraftSendDone } else { Act.DraftSend }
-    if !unattached_gate(mut s, move action) { s.draft.done_after_send = false; return }
+    let action = if done_after { Act.DraftSendDone } else { Act.DraftSend }
+    if !unattached_gate(mut s, move action) { return }
     // An untouched reply can be sent with a single keystroke. The generated
     // footer lives only in the editor until the first save.
     if s.draft.fresh && !s.draft.touched && s.draft.signature != "" { s.draft.dirty = true }
-    if s.draft.dirty || s.draft.saving || s.draft.id == "" || s.draft.busy {
-        s.draft.send_after_save = true
+    if s.draft.dirty || s.draft.id == "" || s.draft.phase is .Saving | .Creating {
+        s.draft.after_save = .Some(.Send { done: done_after })
         red_save(mut s)
     } else {
-        s.draft.sending = true
+        s.draft.phase = .Sending { done_after }
         request(mut s, .SendDraft)
     }
 }
@@ -921,7 +926,7 @@ fn red_has_text(d: Draft) -> bool {
 fn red_put_away(mut s: Shell, tell: bool) {
     if s.draft.open { red_blur(mut s) }
     s.draft.open = false
-    s.draft.close_after_save = false
+    if s.draft.after_save is .Some(.Close) { s.draft.after_save = .None }
     if s.draft.id != "" {
         s.draft.last_id = s.draft.id.clone()
         if tell { s.say("Draft saved", .Quiet, "Reopen", .Reopen, 5000) }
@@ -941,27 +946,26 @@ fn red_drop(mut s: Shell) {
 }
 
 fn red_close(mut s: Shell) {
-    if s.draft.filing { s.draft.close_after_save = true; return }
-    if !s.draft.open || s.draft.sending { return }
-    s.draft.send_after_save = false
-    s.draft.done_after_send = false
+    if s.draft.filing { s.draft.after_save = .Some(.Close); return }
+    if !s.draft.open || s.draft.phase is .Sending { .. } { return }
+    s.draft.after_save = .None
     s.draft.follow_ms = 0
     // Put the page away now. Its words stay in the editor until both BeginDraft and the last
     // save have answered; a refusal brings that page back with everything still in it.
-    if s.draft.dirty || s.draft.saving {
-        s.draft.close_after_save = true
+    if s.draft.dirty || s.draft.phase is .Saving {
+        s.draft.after_save = .Some(.Close)
         red_save(mut s)
-        if s.draft.saving || s.draft.busy {
+        if s.draft.phase is .Saving | .Creating | .Opening {
             s.draft.open = false
             red_blur(mut s)
         } else {
             // Nowhere to save it (no mailbox has answered yet): the page stays, and says so.
-            s.draft.close_after_save = false
+            s.draft.after_save = .None
             s.draft.fault = "There's no mailbox to keep this draft in yet."
         }
         return
     }
-    if s.draft.fresh && !s.draft.touched && !s.draft.busy {
+    if s.draft.fresh && !s.draft.touched && !s.draft.loading() {
         red_drop(mut s)
     } else {
         let tell = red_has_text(s.draft)
@@ -973,7 +977,7 @@ fn red_close(mut s: Shell) {
 /// The composer holds words that are not saved yet: no other draft opens in it, and the
 /// notice says what to do first.
 fn red_composer_held(mut s: Shell) -> bool {
-    if s.draft.open && (s.draft.dirty || s.draft.saving) {
+    if s.draft.open && (s.draft.dirty || s.draft.phase is .Saving) {
         s.say("Close this message first.", .Quiet, "", .Nothing, 3500)
         return true
     }
@@ -1003,7 +1007,7 @@ fn red_get(mut s: Shell, id: str) {
         let revision = s.draft.revision
         request(mut s, .DiscardDraft { id: unused, revision, quiet: true })
     }
-    s.draft = Draft { open: true, busy: true, opening: true, last_id: id.clone() }
+    s.draft = Draft { open: true, phase: .Opening, last_id: id.clone() }
     request(mut s, .GetDraft { id: id.clone() })
 }
 
@@ -1312,7 +1316,7 @@ pub fn reduce(mut s: Shell, act: Act) -> Cmd<Act> {
         .AliasAdd { account, pattern } => request(mut s, .AliasAdd { account: account.clone(), pattern: pattern.clone() })
         .AliasRemove { account, pattern } => request(mut s, .AliasRemove { account: account.clone(), pattern: pattern.clone() })
         .ReceiptToggle => {
-            if s.draft.open && !s.draft.locked() && !s.draft.busy {
+            if s.draft.open && s.draft.phase is .Idle | .Saving {
                 s.draft.receipt = !s.draft.receipt
                 draft_edited(mut s)
             }
@@ -1328,8 +1332,7 @@ pub fn reduce(mut s: Shell, act: Act) -> Cmd<Act> {
         .DraftSave => red_save(mut s)
         .DraftSend => {
             // A plain Send asks for no Done, whatever was asked before it (reply_done.blood).
-            s.draft.done_after_send = false
-            red_send(mut s)
+            red_send(mut s, false)
         }
         .DraftSendDone => rd_begin(mut s)
         .DraftClose => red_close(mut s)

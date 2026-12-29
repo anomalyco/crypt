@@ -359,8 +359,11 @@ pub fn files_follow(mut s: Shell, mut w: ui.Scene<Act>) -> bool {
 fn cmp_status(s: Shell) -> str {
     if s.draft.fault.len() > 0 { return s.draft.fault.clone() }
     if s.draft.filing { return "Updating files…" }
-    if s.draft.sending { return "Sending…" }
-    if s.draft.busy { return "Opening…" }
+    match s.draft.phase {
+        .Sending { .. } => return "Sending…"
+        .Creating | .Opening => return "Opening…"
+        .Idle | .Saving => ()
+    }
     if s.draft.uploading && !s.draft.dirty { return "Saving on server…" }
     if keep_remote_choice(s) {
         let keys = if std.os.macos() { "⌘K" } else { "Ctrl+K" }

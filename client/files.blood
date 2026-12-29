@@ -20,8 +20,8 @@ pub enum FileStep {
 }
 
 pub fn can_attach(s: Shell) -> bool {
-    s.file is .Idle && s.draft.open && s.draft.id != "" && !s.draft.busy && !s.draft.sending
-        && !s.draft.send_after_save && !s.draft.close_after_save
+    s.file is .Idle && s.draft.open && s.draft.id != "" && s.draft.phase is .Idle | .Saving
+        && s.draft.after_save is .None
 }
 
 /// A move needs the whole list of files. A save on its way can answer first.
@@ -88,12 +88,12 @@ priv fn reorder_fits(s: Shell, draft: str, ids: Vec<str>, moved: str) -> bool {
 /// Words typed during a move must be saved before a waiting close can put the draft away.
 priv fn files_resume(mut s: Shell) {
     if s.draft.dirty { red_save(mut s) }
-    else if s.draft.close_after_save { red_close(mut s) }
+    else if s.draft.after_save is .Some(.Close) { red_close(mut s) }
 }
 
 /// Once a save answers, drop a move that no longer fits before the worker can send it.
 pub fn reorder_lapsed(mut s: Shell) -> bool {
-    if s.draft.saving { return false }
+    if s.draft.phase is .Saving { return false }
     let lapsed = false
     if s.file is .Transfer { job } && job is .Reorder { draft, ids, moved } {
         lapsed = !reorder_fits(s, draft, ids, moved)
@@ -149,7 +149,7 @@ fn next_attachment(mut s: Shell) -> bool {
         return true
     }
     if s.draft.pending_files.len() == 0 { return false }
-    if s.draft.busy { return true }
+    if s.draft.loading() { return true }
     if s.draft.id == "" || !s.draft.open {
         s.draft.pending_files.clear()
         s.draft.filing = false
@@ -162,7 +162,7 @@ fn next_attachment(mut s: Shell) -> bool {
 
 fn attach_paths(mut s: Shell, move paths: Vec<str>) -> bool {
     if paths.len() == 0 { return false }
-    if !(s.file is .Idle) || s.draft.sending || s.draft.send_after_save || s.draft.close_after_save ||
+    if !(s.file is .Idle) || s.draft.phase is .Sending { .. } || s.draft.after_save is .Some(.Send { .. }) | .Some(.Close) ||
         s.draft.filing || s.palette.open || s.prefs_open {
         s.say("Finish the current action before attaching files.", .Warn, "", .Nothing, 4000)
         return false
@@ -395,8 +395,7 @@ priv fn reorder_finished(mut s: Shell, result: str, named: str, moved: str) {
     // A move changes no file's membership: an answer with another count is not this move's,
     // and the list keeps the order last confirmed.
     if word(d, "id") != s.draft.id || wire_signed(d, "revision") < s.draft.revision || files.len() != old {
-        s.draft.send_after_save = false
-        s.draft.close_after_save = false
+        s.draft.after_save = .None
         s.draft.fault = "Couldn’t move this file."
         return
     }
@@ -452,8 +451,7 @@ pub fn file_finished(mut s: Shell, result: str) {
         return
     }
     if s.draft.id == "" || word(draft, "id") != s.draft.id || wire_signed(draft, "revision") < s.draft.revision {
-        s.draft.send_after_save = false
-        s.draft.close_after_save = false
+        s.draft.after_save = .None
         s.draft.fault = if s.draft.pending_files.len() > 0 { "Couldn’t finish attaching these files." }
             else if !(job is .Remove { .. }) { "Couldn’t attach this file." } else { "Couldn’t remove this file." }
         s.draft.pending_files.clear()
@@ -465,7 +463,7 @@ pub fn file_finished(mut s: Shell, result: str) {
     s.draft.status = wire_status(field(draft, "server"))
     if next_attachment(mut s) { return }
     if s.draft.dirty { red_save(mut s) }
-    else if s.draft.close_after_save { red_close(mut s) }
+    else if s.draft.after_save is .Some(.Close) { red_close(mut s) }
 }
 
 /// Only a process holding the mailbox lock has local file capabilities.

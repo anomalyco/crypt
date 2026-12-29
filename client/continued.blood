@@ -16,7 +16,7 @@ fn continue_command(account: str, entry: str) -> str {
 fn continue_row(mut s: Shell, row: DraftRow) {
     if red_composer_held(mut s) || red_composer_busy(s) { return }
     let last_id = s.draft.last_id.clone()
-    s.draft = Draft { open: true, busy: true, opening: true, last_id }
+    s.draft = Draft { open: true, phase: .Opening, last_id }
     request(mut s, .ContinueDraft {
         account: row.account.clone(), entry: row.id.clone(), conversation: row.conversation.clone(),
         subject: row.subject.clone(), had_text: std.text.trim(row.preview).len() > 0
@@ -34,7 +34,7 @@ fn continue_read(mut s: Shell, key: Key, subject: str) {
 /// typed into it meanwhile. True when it was still showing, so what happened is said and
 /// shown; a page the person already closed says nothing more.
 fn continue_put_away(mut s: Shell) -> bool {
-    if !s.draft.busy || s.draft.fresh || s.draft.id != "" { return false }
+    if !(s.draft.phase is .Opening) || s.draft.fresh || s.draft.id != "" { return false }
     let shown = s.draft.open
     let last_id = s.draft.last_id.clone()
     s.draft = Draft { last_id }
@@ -56,7 +56,7 @@ fn continued_answer(mut s: Shell, key: Key, subject: str, had_text: bool, d: std
         }
         return true
     }
-    if !s.draft.busy || s.draft.fresh || s.draft.id != "" { return true }
+    if !(s.draft.phase is .Opening) || s.draft.fresh || s.draft.id != "" { return true }
     if !wire_adopt(mut s, d) { return false }
     s.draft.last_id = move id
     true

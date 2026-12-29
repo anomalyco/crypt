@@ -149,7 +149,7 @@ fn pal_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec
     shelf_commands(s, query, mut table, mut hits)
     // So do the reader's look's, while it has the tray (reader_preview.blood).
     reader_preview_commands(s, query, mut table, mut hits)
-    if s.draft.open && !s.draft.busy && !s.draft.sending {
+    if s.draft.open && s.draft.phase is .Idle | .Saving {
         if from_choices(s) {
             pal_offer(mut table, mut hits, query, "Change sender", s.draft.from, "⇧ ⌘ F", "send as from",
                 .FromMenu { account: s.draft.account.clone(), draft: true })

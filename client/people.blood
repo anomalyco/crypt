@@ -57,7 +57,7 @@ fn people_caret(f: ui.TextField) -> bool {
 }
 
 fn people_active(s: Shell) -> bool {
-    if !s.draft.open || s.palette.open || s.prefs_open || s.draft.sending || s.draft.people.query == "" { return false }
+    if !s.draft.open || s.palette.open || s.prefs_open || s.draft.phase is .Sending { .. } || s.draft.people.query == "" { return false }
     let target = s.draft.people.target
     if target != s.focus { return false }
     if target == fid_to() { return people_caret(s.draft.to) }

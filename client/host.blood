@@ -191,7 +191,7 @@ priv fn pump_setup_pending(s: Shell) -> bool {
 }
 
 priv fn pump_host_write_pending(p: Pump, s: Shell) -> bool {
-    pump_setup_pending(s) || p.import_path.len() > 0 || (s.file is .Transfer { .. } && !s.draft.saving)
+    pump_setup_pending(s) || p.import_path.len() > 0 || (s.file is .Transfer { .. } && !(s.draft.phase is .Saving))
 }
 
 fn pump_close_must_finish(p: Pump, s: Shell) -> bool {
@@ -199,7 +199,7 @@ fn pump_close_must_finish(p: Pump, s: Shell) -> bool {
         .Some(r) => wire_is_read(r.kind)
         .None => true
     }
-    s.draft.dirty || s.draft.saving || s.draft.filing || pump_host_write_pending(p, s)
+    s.draft.dirty || s.draft.phase is .Saving || s.draft.filing || pump_host_write_pending(p, s)
         || p.main is .File | .Import
         || (!(p.main is .Idle | .Resuming) && !flying_read) || s.net.queue.len() > 0
 }
@@ -331,7 +331,7 @@ fn pump(mut p: Pump, mut s: Shell, mut w: ui.Scene<Act>, tx: std.sync.Sink<Work>
                 p.main = .Setup { ticket: entry.ticket, oauth: .None }
                 w.invalidate()
                 Work.SignInImap { entry: move entry }
-            } else if s.file is .Transfer { job } && !s.draft.saving {
+            } else if s.file is .Transfer { job } && !(s.draft.phase is .Saving) {
                 p.main = .File
                 // Bind after a pending save: a concurrent edit may have
                 // moved this window to a new, independently saved copy.
@@ -983,7 +983,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
             let must_finish = pump_close_must_finish(p, s)
             let timed_out = closing_at != 0 && now >= closing_at + 2000
             if !must_finish || quit_presses >= 2 || timed_out {
-                if s.draft.dirty || s.draft.saving || s.draft.filing {
+                if s.draft.dirty || s.draft.phase is .Saving || s.draft.filing {
                     crash_draft.flush_now()
                     crash_draft_turn(mut crash_draft, s, now, false)
                 } else {
@@ -1007,7 +1007,7 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
                 quit_presses = 0
                 s.automatic = s.prefs.auto_sync && (s.online || s.setup.signed.len() != 0)
                 s.draft.open = true
-                s.draft.close_after_save = false
+                if s.draft.after_save is .Some(.Close) { s.draft.after_save = .None }
                 s.draft.fault = "Couldn’t save this draft. Try again before closing."
                 rh_bodies(mut s)
                 sh.set_visible(true)
@@ -1149,16 +1149,16 @@ pub fn desktop(l: Launch, settings: str, authorized: Vec<str>, incoming: Vec<str
                 w.quit = false
                 if s.setup.open { setup_close(mut s) }
                 if !closing {
-                    writing = s.draft.open && !s.draft.sending
+                    writing = s.draft.open && !(s.draft.phase is .Sending { .. })
                     in_body = s.in_body
-                    if s.draft.open && !s.draft.sending {
+                    if s.draft.open && !(s.draft.phase is .Sending { .. }) {
                         ui.dispatch(mut w, mut s, Act.DraftClose)
                     }
                     s.automatic = false
                     closing = true
                     closing_at = wall_ms()
                     wire_drop_reads(mut s)
-                    let dirty_close = s.draft.dirty || s.draft.saving || s.draft.filing || p.main is .File
+                    let dirty_close = s.draft.dirty || s.draft.phase is .Saving || s.draft.filing || p.main is .File
                     if dirty_close {
                         provider.NativeMail.cancel_all()
                     } else {

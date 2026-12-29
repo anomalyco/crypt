@@ -483,13 +483,20 @@ pub fn wire_is_read(kind: ReqKind) -> bool {
     }
 }
 
-/// Remove queued read-only requests during shutdown while keeping user mutations and draft saves.
+/// Remove queued read-only requests during shutdown while keeping user mutations, draft saves,
+/// and any draft begin/open needed by unsaved edits or pending attachments.
 pub fn wire_drop_reads(mut s: Shell) {
     let keep: Vec<Req> = []
     let reset: Vec<str> = []
+    let need_draft = s.draft.dirty || s.draft.filing
+    let dropped_begin = false
+    let dropped_open = false
     for r in s.net.queue {
-        let drop_begin = !s.draft.dirty && (r.kind is .BeginDraft { .. })
-        if !drop_begin && !wire_is_read(r.kind) {
+        if r.kind is .BeginDraft { .. } {
+            if need_draft { keep.push(r.clone()) } else { dropped_begin = true }
+        } else if r.kind is .GetDraft { .. } | .ContinueDraft { .. } {
+            if need_draft { keep.push(r.clone()) } else { dropped_open = true }
+        } else if !wire_is_read(r.kind) {
             keep.push(r.clone())
         } else if s.reader.open && r.epoch == s.reader.epoch
             && r.kind is .Find { ask: .Body { key, message } } && s.reader.key.same(key) {
@@ -497,6 +504,14 @@ pub fn wire_drop_reads(mut s: Shell) {
         }
     }
     s.net.queue = move keep
+    if dropped_begin && s.draft.phase is .Creating {
+        s.draft.phase = .Idle
+        s.draft.after_save = .None
+    }
+    if dropped_open && s.draft.phase is .Opening {
+        s.draft.phase = .Idle
+        s.draft.after_save = .None
+    }
     for id in reset {
         // Leave an in-flight RichBody untouched; only reset a dropped queued read.
         let flying = (s.net.flying is .Some(f) && f.epoch == s.reader.epoch
@@ -657,7 +672,7 @@ pub fn wire_pop_main(mut s: Shell, defer_snapshots: bool) -> Option<str> {
         if wire_retired(mut s, r) { continue }
         if r.kind is .UploadDraft { account, id, revision } {
             if !s.draft.open || !s.draft.uploading || s.draft.account != account || s.draft.id != id ||
-                s.draft.revision != revision || s.draft.dirty || s.draft.filing || s.draft.saving || s.draft.sending {
+                s.draft.revision != revision || s.draft.dirty || s.draft.filing || s.draft.phase != .Idle {
                 if s.draft.id == id { s.draft.uploading = false; red_begin_next(mut s) }
                 continue
             }
@@ -665,15 +680,19 @@ pub fn wire_pop_main(mut s: Shell, defer_snapshots: bool) -> Option<str> {
         // A final edit (including text committed on blur) can land after Send was queued.
         // The send always names a revision containing those words.
         if r.kind is .Out { ask: .Later { at_ms } } && s.draft.dirty {
-            s.draft.sending = false
+            s.draft.phase = .Idle
             s.out.later_id = s.draft.id.clone()
             s.out.later_ms = at_ms
             red_save(mut s)
             continue
         }
         if r.kind is .SendDraft && s.draft.dirty {
-            s.draft.sending = false
-            s.draft.send_after_save = true
+            let done = match s.draft.phase {
+                .Sending { done_after } => done_after
+                _ => false
+            }
+            s.draft.phase = .Idle
+            s.draft.after_save = .Some(.Send { done })
             red_save(mut s)
             continue
         }
@@ -1354,8 +1373,7 @@ fn wire_adopt(mut s: Shell, d: std.json.Value) -> bool {
     s.draft.thread = word(d, "thread")
     s.draft.other_version = word(d, "other_version")
     s.draft.status = if s.draft.dirty { .Empty } else { wire_status(field(d, "server")) }
-    s.draft.busy = false
-    s.draft.opening = false
+    s.draft.phase = .Idle
     s.draft.fault = ""
     // The person can start a reply before its addresses and subject arrive. Fill the
     // untouched fields separately, leaving their own words, selection and undo history.
@@ -1382,10 +1400,16 @@ fn wire_adopt(mut s: Shell, d: std.json.Value) -> bool {
         s.focus_next = s.focus
     }
     if next_attachment(mut s) { return true }
-    if s.draft.send_after_save || s.draft.close_after_save {
-        if s.draft.dirty { red_save(mut s) }
-        else if s.draft.send_after_save { red_send(mut s) }
-        else { red_put_away(mut s, true) }
+    match s.draft.after_save {
+        .Some(.Send { done }) => {
+            if s.draft.dirty { red_save(mut s) }
+            else { red_send(mut s, done) }
+        }
+        .Some(.Close) => {
+            if s.draft.dirty { red_save(mut s) }
+            else { red_put_away(mut s, true) }
+        }
+        .Some(.Discard) | .None => ()
     }
     true
 }
@@ -1398,11 +1422,10 @@ fn wire_saved_copy(mut s: Shell, data: std.json.Value) -> bool {
     if !s.dir.keep_copy || word(data, "source") != s.draft.id || id == "" || id == s.draft.id ||
             word(d, "account") != s.draft.account || wire_signed(d, "revision") < 1 { return false }
     let files = s.draft.files.len()
-    let discarded = s.draft.discarded
+    let discarded = s.draft.after_save is .Some(.Discard)
     s.draft.id = move id
     s.draft.last_id = ""
-    s.draft.send_after_save = false
-    s.draft.close_after_save = false
+    if !discarded { s.draft.after_save = .None }
     s.draft.open = true
     s.draft.fresh = false
     s.out.later_ms = 0
@@ -1421,10 +1444,10 @@ fn wire_saved(mut s: Shell, d: std.json.Value) {
     s.draft.files = wire_files(field(d, "attachments"))
     s.draft.other_version = word(d, "other_version")
     s.draft.status = wire_status(field(d, "server"))
-    s.draft.saving = false
+    s.draft.phase = .Idle
     s.draft.fault = ""
     s.draft.refused = 0
-    if s.draft.discarded {
+    if s.draft.after_save is .Some(.Discard) {
         wire_discard_now(mut s)
         return
     }
@@ -1432,14 +1455,16 @@ fn wire_saved(mut s: Shell, d: std.json.Value) {
     // send an older snapshot or close over the person's unsaved last words.
     if s.draft.dirty {
         s.draft.status = .Empty
-        if s.draft.send_after_save || s.draft.close_after_save { red_save(mut s) }
+        if s.draft.after_save is .Some(.Send { .. }) | .Some(.Close) { red_save(mut s) }
         return
     }
-    if s.draft.send_after_save {
-        // An address, too, may have changed while saving. Validate the final revision.
-        red_send(mut s)
-    } else if s.draft.close_after_save {
-        red_put_away(mut s, true)
+    match s.draft.after_save {
+        .Some(.Send { done }) => {
+            // An address, too, may have changed while saving. Validate the final revision.
+            red_send(mut s, done)
+        }
+        .Some(.Close) => red_put_away(mut s, true)
+        .Some(.Discard) | .None => ()
     }
 }
 
@@ -1454,15 +1479,17 @@ fn wire_submission(mut s: Shell, data: std.json.Value) -> bool {
     let id = wire_signed(data, "id")
     if id == 0 { return false }
     // Send and mark done's ask is spent on this answer, whatever becomes of it (reply_done.blood).
-    let done = s.draft.done_after_send
-    s.draft.done_after_send = false
+    let done = match s.draft.phase {
+        .Sending { done_after } => done_after
+        _ => false
+    }
     let follow_ms = s.draft.follow_ms
     s.draft.follow_ms = 0
     if follow_ms > 0 { rk_queue_follow(mut s, data, follow_ms) }
     let account = word(data, "account")
     if account == "" { account = s.draft.account.clone() }
     let manual = word(field(data, "waiting"), "reason") == "manual"
-    s.draft.sending = false
+    s.draft.phase = .Idle
     red_put_away(mut s, false)
     // It is the outbox's now: not the draft Reopen goes back to, until its send is undone.
     s.net.held_draft = s.draft.id.clone()
@@ -1729,7 +1756,7 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) -> b
         .BeginDraft { .. } => {
             if tag != "Draft" || !object { return false }
             if !wire_adopt(mut s, data) { return false }
-            if s.draft.discarded { wire_discard_now(mut s); return true }
+            if s.draft.after_save is .Some(.Discard) { wire_discard_now(mut s); return true }
             // Put away before it began, with nothing typed: it never was a draft.
             if !s.draft.open && !s.draft.dirty && !s.draft.touched { red_drop(mut s) }
         }
@@ -1737,7 +1764,7 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) -> b
             if tag != "Draft" || !object || word(data, "id") != id || wire_signed(data, "revision") != revision { return false }
             if s.draft.id == id && s.draft.account == account {
                 s.draft.uploading = false
-                if s.draft.open && s.draft.revision == revision && !s.draft.dirty && !s.draft.saving {
+                if s.draft.open && s.draft.revision == revision && !s.draft.dirty && !(s.draft.phase is .Saving) {
                     s.draft.status = wire_status(field(data, "server"))
                     s.draft.other_version = word(data, "other_version")
                 }
@@ -1747,7 +1774,7 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) -> b
             if tag != "Configured" { return false }
             if s.draft.open && s.draft.id == id && s.draft.revision == revision && s.draft.other_version == other {
                 s.draft.other_version = ""
-                if !s.draft.dirty && !s.draft.saving { s.draft.status = .PendingSync }
+                if !s.draft.dirty && !(s.draft.phase is .Saving) { s.draft.status = .PendingSync }
             }
         }
         .GetDraft { id } => {
@@ -1808,10 +1835,7 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) -> b
         }
         .DiscardDraft { id, revision, quiet } => {
             if tag != "Removed" { return false }
-            if !quiet && discard_matches(s, id, revision) {
-                s.discard.removed = true
-                if s.discard.restoring { discard_request(mut s) }
-            }
+            if !quiet { discard_removed(mut s, id, revision) }
         }
         .UndoDiscard { id, revision } => {
             return tag == "Draft" && object && discard_restored(mut s, id, revision, data)
@@ -1911,18 +1935,14 @@ fn wire_retry(mut s: Shell, r: Req, directory: bool) {
 
 /// A save or a send the service refused: the composer keeps the person's words and says why.
 fn wire_draft_fault(mut s: Shell, words: str, unsaved: bool) {
-    s.draft.busy = false
-    s.draft.saving = false
-    s.draft.sending = false
+    s.draft.phase = .Idle
     // Discarded while this save was on its way: it was to go either way.
-    if s.draft.discarded {
+    if s.draft.after_save is .Some(.Discard) {
         if unsaved { s.draft.dirty = true }
         wire_discard_now(mut s)
         return
     }
-    s.draft.send_after_save = false
-    s.draft.done_after_send = false
-    s.draft.close_after_save = false
+    s.draft.after_save = .None
     s.draft.fault = words.clone()
     if unsaved {
         s.draft.dirty = true
@@ -1940,14 +1960,10 @@ fn wire_begin_fault(mut s: Shell, words: str) {
     s.draft.pending_original = .None
     s.draft.pending_files.clear()
     s.draft.filing = false
-    s.draft.busy = false
-    s.draft.opening = false
-    s.draft.saving = false
-    s.draft.sending = false
-    if s.draft.discarded { wire_discard_now(mut s); return }
+    s.draft.phase = .Idle
+    if s.draft.after_save is .Some(.Discard) { wire_discard_now(mut s); return }
     if s.draft.dirty || s.draft.touched {
-        s.draft.send_after_save = false
-        s.draft.close_after_save = false
+        s.draft.after_save = .None
         s.draft.open = true
         s.draft.fault = words.clone()
         return
@@ -1963,7 +1979,7 @@ fn wire_begin_fault(mut s: Shell, words: str) {
 
 fn wire_stale_draft(mut s: Shell, send: bool) {
     s.out.later_ms = 0
-    if s.draft.discarded {
+    if s.draft.after_save is .Some(.Discard) {
         // Only the original revision was discarded. Leave a newer draft alone.
         discard_clear(mut s)
         let last_id = s.draft.last_id.clone()
@@ -2201,13 +2217,17 @@ fn wire_failed(mut s: Shell, r: Req, err: std.json.Value) {
             }
         }
         .DiscardDraft { id, revision, quiet } => {
-            if !quiet && discard_matches(s, id, revision) { discard_clear(mut s) }
-            tell = !quiet
+            if !quiet {
+                discard_remove_failed(mut s, id, revision)
+                if discard_fail_notice(mut s, words, away, name == "Offline") { said = true }
+                else { tell = true }
+            }
         }
-        .UndoDiscard { .. } => {
-            discard_clear(mut s)
+        .UndoDiscard { id, revision } => {
+            discard_restore_failed(mut s, id, revision)
             words = "Couldn’t restore this draft. Check Drafts."
-            tell = true
+            if discard_fail_notice(mut s, words, away, name == "Offline") { said = true }
+            else { tell = true }
         }
         .BeginDraft { .. } => {
             wire_begin_fault(mut s, words)
@@ -2441,7 +2461,7 @@ pub fn wire_notice(mut s: Shell, frame: str) {
         wire_outgoing(mut s, field(root, "change"))
     } else if kind == "draft" {
         let change = field(root, "change")
-        if s.draft.id != "" && word(change, "id") == s.draft.id && !s.draft.dirty && !s.draft.saving {
+        if s.draft.id != "" && word(change, "id") == s.draft.id && !s.draft.dirty && !(s.draft.phase is .Saving) {
             s.draft.other_version = word(change, "other_version")
             s.draft.status = wire_status(field(change, "server"))
         }

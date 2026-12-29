@@ -52,7 +52,7 @@ fn ua_forget(mut s: Shell) {
 /// question: one chosen earlier and still waiting for a save is let go, as a new press lets
 /// it go, so no other send arrives under the question.
 fn ua_ask(mut s: Shell, move act: Act) {
-    s.draft.send_after_save = false
+    if s.draft.after_save is .Some(.Send { .. }) { s.draft.after_save = .None }
     s.out.later_ms = 0
     s.draft.unattached.held = move act
     s.draft.unattached.ticket = s.next_ticket

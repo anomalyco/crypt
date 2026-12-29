@@ -250,7 +250,7 @@ fn mbar_text(s: Shell) -> bool {
 
 /// Whether Z has something to take back, as `red_undo` looks for it (reduce.blood).
 fn mbar_can_undo(s: Shell) -> bool {
-    if s.discard.ticket != 0 && !s.discard.restoring && s.clock.now_ms >= s.discard.at_ms &&
+    if s.discard.ticket != 0 && s.clock.now_ms >= s.discard.at_ms &&
         s.clock.now_ms - s.discard.at_ms < DISCARD_NOTICE_MS { return true }
     if s.find.removed.on || s.net.held_send != 0 || s.label_desk.done.len() > 0 || le_pending(s) != 0 { return true }
     if s.meet.hold.op != 0 && (s.meet.hold.until_ms == 0 || s.clock.now_ms < s.meet.hold.until_ms) { return true }

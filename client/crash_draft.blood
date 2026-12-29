@@ -171,9 +171,9 @@ priv fn cd_reconcile_parking(mut prev: PrevDraftSlot) -> bool needs { std.sys.Fs
 
 priv fn cd_retained_settled(s: Shell) -> bool {
     if s.compose_next is .Some(_) { return false }
-    if s.draft.discarded || s.draft.sending { return true }
+    if s.draft.after_save is .Some(.Discard) || s.draft.phase is .Sending { .. } { return true }
     if s.draft.open && s.draft.id == "" && red_has_text(s.draft) { return false }
-    !s.draft.busy && !s.draft.dirty && !s.draft.saving && !s.draft.filing
+    s.draft.phase is .Idle && !s.draft.dirty && !s.draft.filing
 }
 
 priv fn cd_release_retained(mut prev: PrevDraftSlot) needs { std.sys.Fs } {
@@ -493,7 +493,7 @@ pub fn crash_draft_restore(mut cd: CrashDraft, mut s: Shell) -> bool needs { std
 /// Returns `true` when a durable replacement snapshot was written to `st.path` on this turn.
 priv fn cd_turn_writable(mut st: WritablePrimaryDraft, s: Shell, now: u64, replaces_prev: str) -> bool needs { std.sys.Fs } {
     if st.pending is .Some(_) { return false }
-    let unsaved = (s.draft.dirty || s.draft.saving) && !s.draft.sending && !s.draft.discarded && red_has_text(s.draft)
+    let unsaved = (s.draft.dirty || s.draft.phase is .Saving) && !(s.draft.phase is .Sending { .. }) && !(s.draft.after_save is .Some(.Discard)) && red_has_text(s.draft)
     if !unsaved {
         if st.flushed != 0 {
             cd_remove(st.path)

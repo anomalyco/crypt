@@ -294,7 +294,7 @@ pub fn rk_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: 
 
 /// Composer palette rows (called after non-destructive rows so Send/Discard are never row 0).
 pub fn rk_draft_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<PalHit>) {
-    if !s.draft.open || s.draft.busy || s.draft.sending { return }
+    if !s.draft.open || !(s.draft.phase is .Idle | .Saving) { return }
     let send_title = if s.may_send(s.draft.account) && s.manual_delivery(s.draft.account) { "Queue" } else { "Send" }
     if s.may_send(s.draft.account) {
         pal_offer(mut table, mut hits, query, send_title, "", "⌘ ↩", "send deliver mail", Act.DraftSend)

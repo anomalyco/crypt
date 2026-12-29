@@ -152,7 +152,7 @@ fn place_draft(mut db: sqlite.Db, owner: str, id: str) -> str needs { sqlite.Sql
 fn place_received(mut s: Shell, result: str) {
     let wanted = s.returning.draft && s.returning.epoch == s.list.epoch
     s.returning = Returning {}
-    if !wanted || s.covered() || s.draft.busy || s.draft.dirty || s.search.open || result == "" { return }
+    if !wanted || s.covered() || s.draft.loading() || s.draft.dirty || s.search.open || result == "" { return }
     let data = field(json_value(result), "Draft")
     let id = word(data, "id")
     if id == "" || id != s.prefs.session.draft || word(data, "account") != s.prefs.session.owner { return }
@@ -197,7 +197,7 @@ fn place_keep(mut s: Shell, now: u64, closing: bool, writing: bool, in_body: boo
         p.conversation = s.prefs.session.conversation.clone()
         p.reading = s.prefs.session.reading
     }
-    if writing && !s.draft.sending && s.draft.id != "" && (!s.draft.fresh || s.draft.touched) {
+    if writing && !(s.draft.phase is .Sending { .. }) && s.draft.id != "" && (!s.draft.fresh || s.draft.touched) {
         p.draft = s.draft.id.clone()
         p.owner = s.draft.account.clone()
         p.revision = s.draft.revision

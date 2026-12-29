@@ -1,6 +1,40 @@
 /// Parsed lifecycle status of the open draft so logic never branches on UI prose.
 namespace crypt
 
+/// The single primary draft wire operation currently in flight.
+///
+/// `Draft.filing` (local attachment queue/transfer) and `Draft.uploading` (explicit
+/// server draft push) stay separate because both can overlap with these phases:
+/// attachments may be queued during `Creating` or `Saving`, and a local save or send
+/// may start while an `UploadDraft` is queued or in flight.
+@derive(Copy, Eq)
+pub enum DraftPhase {
+    Idle
+    /// `BeginDraft` is on its way: no id or revision yet, but typing is allowed.
+    Creating
+    /// `GetDraft`, `ContinueDraft`, or `UndoDiscard` is on its way: saved words are
+    /// about to take the fields, so nothing typed meanwhile could be kept (`locked`).
+    Opening
+    /// `SaveDraft` is on its way.
+    Saving
+    /// `SendDraft` or `OutAsk.Later` is on its way; `done_after` carries a reply's
+    /// one-shot "Send and mark done" ask (reply_done.blood).
+    Sending { done_after: bool }
+}
+
+/// What runs once an in-flight `Creating`, `Saving`, or `filing` step finishes.
+@derive(Copy, Eq)
+pub enum AfterSave {
+    /// Send as soon as the save answers; `done` marks the reply's conversation done
+    /// once the submission is queued (reply_done.blood).
+    Send { done: bool }
+    /// Put the composer away once the save (or attachment step) answers.
+    Close
+    /// Delete the draft at the revision the in-flight `BeginDraft` or `SaveDraft`
+    /// leaves it at.
+    Discard
+}
+
 @derive(Copy, Eq)
 pub enum DraftStatus {
     Empty

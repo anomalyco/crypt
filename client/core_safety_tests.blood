@@ -764,7 +764,7 @@ test "crash_draft locks primary independently, reconciles unsynced parking, and 
             assert std.sys.Fs.read_text(draft)? == "{corrupt primary"
             // Once the draft is saved (assigned an id, no longer busy/dirty), prev is released.
             s.draft.id = "d-saved"
-            s.draft.busy = false
+            s.draft.phase = .Idle
             s.draft.dirty = false
             crash_draft_turn(mut cd, s, 8000, false)
             assert !std.sys.Fs.exists(prev)?
@@ -981,9 +981,9 @@ test "crash_draft reconciles unsynced primary replacement of retained prev on re
         assert scribe.text(s2.draft.body) == "prev-body edited"
         // Closing the recovered draft does not reopen the superseded prev snapshot.
         s2.draft.open = false
-        s2.draft.busy = false
+        s2.draft.phase = .Idle
         s2.draft.dirty = false
-        s2.draft.discarded = true
+        s2.draft.after_save = .Some(.Discard)
         crash_draft_turn(mut cd2, s2, 8000, false)
         assert !std.sys.Fs.exists(draft)?
         assert !crash_draft_restore(mut cd2, mut s2)

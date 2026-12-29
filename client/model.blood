@@ -363,6 +363,9 @@ pub struct Draft {
     /// and until the service's draft is here.
     thread: str = ""
     files: Vec<FileMeta> = []
+    /// An attachment copy, removal, or reorder is queued or running. Orthogonal to `phase`:
+    /// it may overlap `Creating` (queued before `BeginDraft` answers) and `Saving` (held
+    /// until `SaveDraft` answers).
     filing: bool = false
     pending_files: Vec<str> = []
     /// The attachment row to bring into sight, and perhaps give the keys, in the next frame.
@@ -380,27 +383,17 @@ pub struct Draft {
     /// Fields changed since the last save that was answered; `edited_ms` is when (clock ms).
     dirty: bool = false
     edited_ms: u64 = 0
-    /// BeginDraft or GetDraft is on its way: the draft has no id, or no revision, to save by yet.
-    busy: bool = false
-    /// A saved draft is being opened: its own words are about to take the fields, so nothing
-    /// typed meanwhile could be kept (`locked`).
-    opening: bool = false
-    saving: bool = false
+    /// The primary draft wire operation currently in flight (draft_status.blood).
+    phase: DraftPhase = .Idle
+    /// The single continuation waiting on an in-flight `Creating`, `Saving`, or `filing` step.
+    after_save: Option<AfterSave> = .None
     other_version: str = ""
+    /// An explicit `UploadDraft` push is queued or in flight. Orthogonal to `phase`: local
+    /// saves, sends, and attachment edits do not wait on a server draft push.
     uploading: bool = false
+    /// A local `Stale` revision conflict (distinct from remote `DraftStatus.Conflict`): stays
+    /// set across edits and `status` changes until a `SaveDraft` succeeds.
     conflict: bool = false
-    sending: bool = false
-    /// Send was asked while a save was needed: send as soon as that save answers.
-    send_after_save: bool = false
-    /// Send and mark done was asked of the send on its way (reply_done.blood): only
-    /// `Act.DraftSendDone` sets it. A plain Send, a Send its own check stops, a refused save or
-    /// send, Escape and the service's `Submission` clear it.
-    done_after_send: bool = false
-    /// Close was asked while a save was needed: put the composer away once it answers.
-    close_after_save: bool = false
-    /// Discarded while its last save was still on its way: it is deleted as soon as that
-    /// answers, with the revision the save left it at.
-    discarded: bool = false
     /// Saves the service refused in a row. The quiet-moment save gives up after three, until
     /// something is typed again: a draft that can't be saved is never asked for in a loop.
     refused: u8 = 0
@@ -895,6 +888,7 @@ pub struct Shell {
     search: Search = Search {}
     draft: Draft = Draft {}
     discard: DiscardHold = DiscardHold {}
+    restoring: Vec<DiscardRestore> = []
     file: FileStep = .Idle
     palette: Palette = Palette {}
     notice: Notice = Notice {}
@@ -1447,10 +1441,14 @@ pub fn Shell.open_slot(s: Shell, slot: u64) -> Option<u64> {
 /// after Send could not go with it), or it is a saved draft still being opened (its own words
 /// are about to take the fields). A draft just begun is the person's from the first key, and
 /// so is one whose revision is only being read again.
-pub fn Draft.locked(d: Draft) -> bool { d.sending || d.opening }
+pub fn Draft.locked(d: Draft) -> bool { d.phase is .Sending { .. } | .Opening }
+
+/// Whether the draft is still being created, opened, or restored and has no id or revision
+/// to save by yet.
+pub fn Draft.loading(d: Draft) -> bool { d.phase is .Creating | .Opening }
 
 /// Whether any draft lifecycle operation is currently in flight.
-pub fn Draft.busy_any(d: Draft) -> bool { d.filing || d.busy || d.saving || d.sending || d.uploading }
+pub fn Draft.busy_any(d: Draft) -> bool { d.phase != .Idle || d.filing || d.uploading }
 
 /// Whether a request is out and its answer still owed. When the transport loses its connection
 /// the host answers it itself with `deliver(mut s, "{\"err\":\"Closed\"}")`, so the queue moves on.

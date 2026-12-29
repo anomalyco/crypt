@@ -687,10 +687,9 @@ pub fn og_answer(mut s: Shell, ask: OutAsk, tag: str, data: std.json.Value) -> b
             if tag != "Submission" { return false }
             let .Some(it) = out_item(data) else { return false }
             if it.draft != s.draft.id { return false }
-            s.draft.done_after_send = false
             s.draft.follow_ms = 0
             let held_sig = if signature_attached(s) { s.draft.signature.clone() } else { "" }
-            s.draft.sending = false
+            s.draft.phase = .Idle
             red_put_away(mut s, false)
             // It is the outbox's now, not a draft to reopen.
             s.draft.last_id = ""
@@ -751,7 +750,7 @@ pub fn og_failed(mut s: Shell, ask: OutAsk, err: std.json.Value) {
         // A reading that fails changes nothing and says nothing: the list keeps what it last read.
         .Read { .. } => ()
         .Later { .. } => {
-            s.draft.sending = false
+            s.draft.phase = .Idle
             s.out.later_ms = 0
             s.draft.open = true
             s.draft.fault = words.clone()
@@ -790,12 +789,12 @@ pub fn og_draft_failed(mut s: Shell, kind: ReqKind) {
 pub fn og_saved(mut s: Shell) {
     if s.out.later_ms == 0 { return }
     if s.out.later_id == "" { s.out.later_id = s.draft.id.clone() }
-    if !s.draft.open || s.draft.sending || s.draft.send_after_save || s.draft.close_after_save
+    if !s.draft.open || s.draft.phase is .Sending { .. } || s.draft.after_save is .Some(_)
         || s.draft.id != s.out.later_id {
         s.out.later_ms = 0
         return
     }
-    if s.draft.busy || s.draft.saving { return }
+    if s.draft.phase is .Creating | .Opening | .Saving { return }
     if s.draft.id == "" || s.draft.dirty {
         red_save(mut s)
         return
@@ -810,7 +809,7 @@ pub fn og_saved(mut s: Shell) {
     }
     // Its words too: they may now speak of a file that is not there (unattached.blood).
     if !unattached_gate(mut s, Act.Out { act: OutAct.LaterAt { at_ms } }) { return }
-    s.draft.sending = true
+    s.draft.phase = .Sending { done_after: false }
     og_ask(mut s, .Later { at_ms })
 }
 
@@ -829,10 +828,10 @@ fn og_already(mut s: Shell) {
     }
     if !found { return }
     s.out.stale_id = ""
-    if s.draft.dirty || s.draft.saving {
-        s.draft.send_after_save = false
+    if s.draft.dirty || s.draft.phase is .Saving {
+        if s.draft.after_save is .Some(.Send { .. }) { s.draft.after_save = .None }
         s.out.later_ms = 0
-        if !s.draft.saving { red_save(mut s) }
+        if !(s.draft.phase is .Saving) { red_save(mut s) }
         return
     }
     red_put_away(mut s, false)
@@ -1150,8 +1149,7 @@ fn og_later(mut s: Shell, at_ms: i64) {
     // Words that speak of a file with none attached are asked about first; the question
     // holds this very time (unattached.blood).
     if !unattached_gate(mut s, Act.Out { act: OutAct.LaterAt { at_ms } }) { return }
-    s.draft.send_after_save = false
-    s.draft.close_after_save = false
+    s.draft.after_save = .None
     // Refused as stale a moment ago and chosen again: what is written here is saved first, so
     // the service's revision is read and the request names it.
     if s.out.stale_id != "" && s.out.stale_id == s.draft.id {
@@ -1164,7 +1162,7 @@ fn og_later(mut s: Shell, at_ms: i64) {
     s.out.later_id = s.draft.id.clone()
     og_saved(mut s)
     // Still waiting with nothing on its way that could bring the draft: it cannot begin.
-    if s.out.later_ms != 0 && !s.draft.busy && !s.draft.saving {
+    if s.out.later_ms != 0 && !(s.draft.phase is .Creating | .Opening | .Saving) {
         s.out.later_ms = 0
         s.draft.fault = "This message couldn't be saved. Try again."
     }

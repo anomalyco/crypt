@@ -19,7 +19,7 @@ pub fn rd_may_done(s: Shell, account: str) -> bool {
 /// conversation (or the draft is still on its way from the service, and says so when it is
 /// here) and its account's mail may be marked done.
 pub fn rd_askable(s: Shell) -> bool {
-    (s.draft.thread != "" || s.draft.busy) && rd_may_done(s, s.draft.account)
+    (s.draft.thread != "" || s.draft.loading()) && rd_may_done(s, s.draft.account)
 }
 
 /// Whether the command menu offers Send and mark done now: an open reply with its draft id
@@ -27,7 +27,7 @@ pub fn rd_askable(s: Shell) -> bool {
 /// conversations done. Never under Settings, where its notice and Z would be out of reach.
 pub fn rd_offered(s: Shell) -> bool {
     if !rd_reply(s) || s.prefs_open || s.draft.id == "" || s.draft.thread == "" { return false }
-    if s.draft.busy || s.draft.filing || s.draft.locked() { return false }
+    if s.draft.filing || !(s.draft.phase is .Idle | .Saving) { return false }
     s.may_send(s.draft.account) && rd_may_done(s, s.draft.account)
 }
 

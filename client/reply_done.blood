@@ -2,7 +2,7 @@
 /// service has queued it the reply's own conversation is marked done. What it is called, when
 /// it is offered and every word it says are reply_done_words.blood's.
 ///
-/// The ask rides on the one send it was pressed for (`Draft.done_after_send`): only `rd_begin`
+/// The ask rides on the one send it was pressed for (`AfterSave.Send` / `DraftPhase.Sending`): only `rd_begin`
 /// sets it, and only where the Done is the reply's to ask; a plain Send, a Send its own check
 /// stops, a refused save or send, Escape and the service's `Submission` clear it. So a Done is
 /// asked only from the answer to this client's own SendDraft, and only when that answer is a
@@ -38,8 +38,7 @@ pub fn rd_begin(mut s: Shell) {
         s.draft.fault = move words
         return
     }
-    s.draft.done_after_send = true
-    red_send(mut s)
+    red_send(mut s, true)
 }
 
 /// The service queued the send Send and mark done was asked of (wire.blood `wire_submission`,

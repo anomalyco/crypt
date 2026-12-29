@@ -159,8 +159,8 @@ fn rcp_just_moved(s: Shell) -> bool {
 /// fix in the words Send's own check uses.
 pub fn rcp_move_to_bcc(mut s: Shell) {
     if !rcp_ready(s) { return }
-    if s.draft.send_after_save || s.draft.close_after_save || s.out.later_ms != 0 { return }
-    if s.draft.busy {
+    if s.draft.after_save is .Some(_) || s.out.later_ms != 0 { return }
+    if s.draft.loading() {
         s.draft.fault = "The draft is still opening."
         return
     }

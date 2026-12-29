@@ -1,0 +1,540 @@
+namespace crypt
+
+fn dp_shell(reply: bool) -> Shell {
+    let s = start()
+    s.net.queue.clear()
+    s.net.flying = .None
+    s.list.loading = false
+    s.dir.loaded = true
+    s.dir.accounts.push(Account { id: "a", can_draft: true, can_send: true, can_archive: true, remote_writes: true })
+    s.setup.signed.push("a")
+    s.draft.open = true
+    s.draft.account = "a"
+    s.draft.id = "d1"
+    s.draft.revision = 1
+    s.draft.mode = if reply { .Reply } else { .New }
+    if reply { s.draft.thread = "t1" }
+    s.draft.to.set("mira@example.com")
+    s.draft.subject.set("Hello")
+    s.draft.status = .Saved
+    s
+}
+
+fn dp_has_req(s: Shell, want: str) -> bool {
+    for r in s.net.queue {
+        let hit = match r.kind {
+            .SaveDraft => want == "SaveDraft"
+            .SendDraft => want == "SendDraft"
+            .DiscardDraft { .. } => want == "DiscardDraft"
+            .ReplyDone { .. } => want == "ReplyDone"
+            .UploadDraft { .. } => want == "UploadDraft"
+            .BeginDraft { .. } => want == "BeginDraft"
+            .GetDraft { .. } => want == "GetDraft"
+            .ContinueDraft { .. } => want == "ContinueDraft"
+            .Out { ask: .Later { .. } } => want == "Later"
+            _ => false
+        }
+        if hit { return true }
+    }
+    false
+}
+
+test "DraftPhase busy_any, locked, and loading match phase and orthogonal flags" {
+    let d = Draft {}
+    assert !d.busy_any() && !d.locked() && !d.loading()
+
+    d.phase = .Creating
+    assert d.busy_any() && !d.locked() && d.loading()
+
+    d.phase = .Opening
+    assert d.busy_any() && d.locked() && d.loading()
+
+    d.phase = .Saving
+    assert d.busy_any() && !d.locked() && !d.loading()
+
+    d.phase = .Sending { done_after: false }
+    assert d.busy_any() && d.locked() && !d.loading()
+
+    d.phase = .Sending { done_after: true }
+    assert d.busy_any() && d.locked() && !d.loading()
+
+    d.phase = .Idle
+    d.filing = true
+    assert d.busy_any() && !d.locked() && !d.loading()
+
+    d.filing = false
+    d.uploading = true
+    assert d.busy_any() && !d.locked() && !d.loading()
+}
+
+test "save to send-after-save carries done flag and preserves it across late edits" {
+    // Plain send without done.
+    let s1 = dp_shell(true)
+    draft_edited(mut s1)
+    red_send(mut s1, false)
+    assert s1.draft.phase == .Saving
+    assert s1.draft.after_save == .Some(.Send { done: false })
+    assert wire_pop_main(mut s1, false) is .Some(_)
+    assert !s1.draft.dirty
+    deliver(mut s1, r#"{"ok":{"Draft":{"id":"d1","account":"a","revision":2,"server":"Pending","attachments":[]}}}"#)
+    assert s1.draft.phase == .Sending { done_after: false }
+    assert s1.draft.after_save is .None
+    assert wire_pop_main(mut s1, false) is .Some(_)
+    deliver(mut s1, r#"{"ok":{"Submission":{"id":10,"account":"a","conversation":"t1","state":"held","due_ms":9000,"draft":{"id":"d1","account":"a","thread":"t1","mode":"Reply"}}}}"#)
+    assert s1.draft.phase == .Idle
+    assert !s1.draft.open
+    assert !dp_has_req(s1, "ReplyDone")
+
+    // Send and mark done (rd_begin), plus late dirty edit before SendDraft leaves the queue.
+    let s2 = dp_shell(true)
+    draft_edited(mut s2)
+    rd_begin(mut s2)
+    assert s2.draft.phase == .Saving
+    assert s2.draft.after_save == .Some(.Send { done: true })
+    assert wire_pop_main(mut s2, false) is .Some(_)
+    deliver(mut s2, r#"{"ok":{"Draft":{"id":"d1","account":"a","revision":2,"server":"Pending","attachments":[]}}}"#)
+    assert s2.draft.phase == .Sending { done_after: true }
+    assert s2.draft.after_save is .None
+
+    // A final edit committed before SendDraft is popped re-saves while keeping done = true.
+    s2.draft.dirty = true
+    assert wire_pop_main(mut s2, false) is .Some(_)
+    assert s2.draft.phase == .Saving
+    assert s2.draft.after_save == .Some(.Send { done: true })
+    deliver(mut s2, r#"{"ok":{"Draft":{"id":"d1","account":"a","revision":3,"server":"Pending","attachments":[]}}}"#)
+    assert s2.draft.phase == .Sending { done_after: true }
+    assert wire_pop_main(mut s2, false) is .Some(_)
+    deliver(mut s2, r#"{"ok":{"Submission":{"id":11,"account":"a","conversation":"t1","state":"held","due_ms":9000,"draft":{"id":"d1","account":"a","thread":"t1","mode":"Reply"}}}}"#)
+    assert s2.draft.phase == .Idle
+    assert !s2.draft.open
+    assert dp_has_req(s2, "ReplyDone")
+}
+
+test "plain Send cancels an outstanding mark-done request while preserving Sending" {
+    // While Sending { done_after: true }, rd_begin is a no-op and plain DraftSend clears done_after.
+    let s = dp_shell(true)
+    rd_begin(mut s)
+    assert s.draft.phase == .Sending { done_after: true }
+    assert wire_pop_main(mut s, false) is .Some(_)
+
+    rd_begin(mut s)
+    assert s.draft.phase == .Sending { done_after: true }
+
+    let _ = reduce(mut s, .DraftSend)
+    assert s.draft.phase == .Sending { done_after: false }
+    deliver(mut s, r#"{"ok":{"Submission":{"id":12,"account":"a","conversation":"t1","state":"held","due_ms":9000,"draft":{"id":"d1","account":"a","thread":"t1","mode":"Reply"}}}}"#)
+    assert s.draft.phase == .Idle
+    assert !s.draft.open
+    assert !dp_has_req(s, "ReplyDone")
+
+    // While Saving with AfterSave.Send { done: true }, plain DraftSend clears done.
+    let s2 = dp_shell(true)
+    draft_edited(mut s2)
+    rd_begin(mut s2)
+    assert s2.draft.phase == .Saving
+    assert s2.draft.after_save == .Some(.Send { done: true })
+    let _ = reduce(mut s2, .DraftSend)
+    assert s2.draft.phase == .Saving
+    assert s2.draft.after_save == .Some(.Send { done: false })
+}
+
+test "save to close-after-save replaces pending send and restores composer on failure" {
+    let s = dp_shell(true)
+    draft_edited(mut s)
+    rd_begin(mut s)
+    assert s.draft.after_save == .Some(.Send { done: true })
+
+    // Closing while saving replaces the send continuation with Close and hides the page.
+    red_close(mut s)
+    assert s.draft.phase == .Saving
+    assert s.draft.after_save == .Some(.Close)
+    assert !s.draft.open
+
+    // A refused save brings the composer back open, idle, dirty, with no pending continuation.
+    assert wire_pop_main(mut s, false) is .Some(_)
+    deliver(mut s, r#"{"err":"Unavailable"}"#)
+    assert s.draft.phase == .Idle
+    assert s.draft.after_save is .None
+    assert s.draft.open
+    assert s.draft.dirty
+    assert s.draft.status == .NotSaved
+
+    // Closing again and succeeding puts the draft away cleanly.
+    red_close(mut s)
+    assert s.draft.phase == .Saving
+    assert s.draft.after_save == .Some(.Close)
+    assert !s.draft.open
+    assert wire_pop_main(mut s, false) is .Some(_)
+    deliver(mut s, r#"{"ok":{"Draft":{"id":"d1","account":"a","revision":2,"server":"Pending","attachments":[]}}}"#)
+    assert s.draft.phase == .Idle
+    assert s.draft.after_save is .None
+    assert !s.draft.open
+    assert s.draft.last_id == "d1"
+    assert !dp_has_req(s, "SendDraft")
+}
+
+test "save to discard supports undo before answer and deletes saved revision after" {
+    let s = dp_shell(false)
+    draft_edited(mut s)
+    red_save(mut s)
+    assert s.draft.phase == .Saving
+    assert wire_pop_main(mut s, false) is .Some(_)
+
+    red_discard(mut s)
+    assert !s.draft.open
+    assert s.draft.phase == .Saving
+    assert s.draft.after_save == .Some(.Discard)
+    assert !dp_has_req(s, "DiscardDraft")
+
+    // Undo before SaveDraft answers puts the composer back without losing the in-flight save.
+    discard_undo(mut s)
+    assert s.draft.open
+    assert s.draft.phase == .Saving
+    assert s.draft.after_save is .None
+
+    // Discard again; once SaveDraft answers at revision 2, DiscardDraft targets revision 2.
+    red_discard(mut s)
+    assert s.draft.after_save == .Some(.Discard)
+    deliver(mut s, r#"{"ok":{"Draft":{"id":"d1","account":"a","revision":2,"server":"Pending","attachments":[]}}}"#)
+    assert s.draft.phase == .Idle
+    assert s.draft.after_save is .None
+    assert !s.draft.open
+    assert s.net.queue.len() == 1
+    assert s.net.queue[0].kind is .DiscardDraft { revision: 2, .. }
+
+    // SavedCopy preserves a pending Discard and deletes the newly saved copy.
+    let sc = dp_shell(false)
+    sc.dir.keep_copy = true
+    draft_edited(mut sc)
+    red_save(mut sc)
+    assert wire_pop_main(mut sc, false) is .Some(_)
+    red_discard(mut sc)
+    deliver(mut sc, r#"{"ok":{"SavedCopy":{"source":"d1","draft":{"id":"d2","account":"a","revision":1,"server":"Pending","attachments":[]}}}}"#)
+    assert sc.draft.phase == .Idle
+    assert sc.draft.after_save is .None
+    assert !sc.draft.open
+    assert sc.net.queue.len() == 1
+    let discarded_copy = match sc.net.queue[0].kind {
+        .DiscardDraft { id, revision, .. } => id == "d2" && revision == 1
+        _ => false
+    }
+    assert discarded_copy
+}
+
+test "uploading, filing, and conflict remain orthogonal to DraftPhase" {
+    // Queued UploadDraft counts as busy_any (blocking autosave), yet red_save/red_close proceed.
+    let s = dp_shell(false)
+    s.clock.now_ms = 5_000
+    draft_upload(mut s, "a", "d1", 1)
+    assert s.draft.uploading && s.draft.busy_any()
+    assert s.draft.phase == .Idle
+
+    s.draft.dirty = true
+    s.draft.edited_ms = 1_000
+    assert !clock_tick(mut s, 5_000)
+    assert s.draft.phase == .Idle
+    assert !dp_has_req(s, "SaveDraft")
+
+    red_close(mut s)
+    assert s.draft.phase == .Saving
+    assert s.draft.after_save == .Some(.Close)
+    assert !s.draft.open
+    assert s.draft.fault == ""
+
+    // Popping skips the superseded UploadDraft, clears uploading, and sends SaveDraft.
+    assert wire_pop_main(mut s, false) is .Some(_)
+    assert !s.draft.uploading
+    assert s.draft.phase == .Saving
+    assert s.net.flying is .Some(_)
+    if s.net.flying is .Some(r) { assert r.kind is .SaveDraft }
+
+    // An in-flight UploadDraft answer clears uploading without clobbering a queued Saving phase.
+    let s2 = dp_shell(false)
+    draft_upload(mut s2, "a", "d1", 1)
+    assert wire_pop_main(mut s2, false) is .Some(_)
+    draft_edited(mut s2)
+    red_save(mut s2)
+    assert s2.draft.uploading && s2.draft.phase == .Saving
+    deliver(mut s2, r#"{"ok":{"Draft":{"id":"d1","account":"a","revision":1,"server":{"Saved":1},"attachments":[]}}}"#)
+    assert !s2.draft.uploading
+    assert s2.draft.phase == .Saving
+    assert s2.draft.status == .Saving
+
+    // filing can overlap Saving without overwriting DraftPhase.Saving.
+    assert can_attach(s2)
+    edit_file(mut s2, .Add { path: "note.txt" })
+    assert s2.draft.filing && s2.draft.phase == .Saving
+
+    // filing can overlap Creating when attaching files opens a fresh draft.
+    let s3 = start()
+    s3.net.queue.clear()
+    s3.dir.loaded = true
+    s3.dir.accounts.push(Account { id: "a", can_draft: true })
+    let paths: Vec<str> = ["a.txt"]
+    assert attach_paths(mut s3, move paths)
+    assert s3.draft.phase == .Creating && s3.draft.filing && !s3.draft.locked()
+
+    // Local Stale conflict survives edits and Saving until SaveDraft succeeds.
+    let s4 = dp_shell(false)
+    wire_stale_draft(mut s4, false)
+    assert s4.draft.conflict && s4.draft.status == .NotSaved && s4.draft.phase == .Idle
+    draft_edited(mut s4)
+    assert s4.draft.conflict && s4.draft.status == .Empty
+    red_save(mut s4)
+    assert s4.draft.conflict && s4.draft.phase == .Saving
+    assert wire_pop_main(mut s4, false) is .Some(_)
+    deliver(mut s4, r#"{"ok":{"Draft":{"id":"d1","account":"a","revision":2,"server":"Pending","attachments":[]}}}"#)
+    assert !s4.draft.conflict && s4.draft.phase == .Idle
+}
+
+test "rejected plain Send keeps pending Send with done=false and does not revive Send later" {
+    let s = dp_shell(true)
+    s.clock.now_ms = 1_000_000
+    let at_ms: i64 = 1_000_000 + 3_600_000
+    draft_edited(mut s)
+    og_later(mut s, at_ms)
+    assert s.draft.phase == .Saving
+    assert s.out.later_ms == at_ms
+    assert wire_pop_main(mut s, false) is .Some(_)
+
+    // Supersede Send later with Send and mark done while the save is flying.
+    rd_begin(mut s)
+    assert s.draft.after_save == .Some(.Send { done: true })
+
+    // Temporarily clear the recipient and press plain Send: rejected, clears only done.
+    s.draft.to.set("")
+    draft_edited(mut s)
+    let _ = reduce(mut s, .DraftSend)
+    assert s.draft.after_save == .Some(.Send { done: false })
+
+    // Restore the recipient before the first save finishes.
+    s.draft.to.set("mira@example.com")
+    draft_edited(mut s)
+    deliver(mut s, r#"{"ok":{"Draft":{"id":"d1","account":"a","revision":2,"server":"Pending","attachments":[]}}}"#)
+    assert s.draft.phase == .Saving
+    assert s.draft.after_save == .Some(.Send { done: false })
+    assert s.out.later_ms == 0
+    assert !dp_has_req(s, "Later")
+
+    // The follow-up save sends now (without Done), never scheduling the old Send later time.
+    assert wire_pop_main(mut s, false) is .Some(_)
+    deliver(mut s, r#"{"ok":{"Draft":{"id":"d1","account":"a","revision":3,"server":"Pending","attachments":[]}}}"#)
+    assert s.draft.phase == .Sending { done_after: false }
+    assert s.draft.after_save is .None
+    assert dp_has_req(s, "SendDraft")
+    assert !dp_has_req(s, "Later")
+}
+
+test "wire_drop_reads retains draft begin/open for pending attachments and unwinds dropped loads" {
+    let p = Pump {}
+
+    // Clean fresh draft with dropped attachment: BeginDraft must survive shutdown read drop.
+    let s1 = start()
+    s1.net.queue.clear()
+    s1.dir.loaded = true
+    s1.dir.accounts.push(Account { id: "a", can_draft: true })
+    let p1: Vec<str> = ["a.txt"]
+    assert attach_paths(mut s1, move p1)
+    assert s1.draft.phase == .Creating && s1.draft.filing && !s1.draft.dirty
+    red_close(mut s1)
+    wire_drop_reads(mut s1)
+    assert dp_has_req(s1, "BeginDraft")
+    assert s1.draft.phase == .Creating && s1.draft.filing
+    assert pump_close_must_finish(p, s1) && !pump_close_save_failed(p, s1)
+
+    // Opening via GetDraft with pending attachment: GetDraft must survive.
+    let s2 = start()
+    s2.net.queue.clear()
+    s2.dir.loaded = true
+    s2.dir.accounts.push(Account { id: "a", can_draft: true })
+    red_get(mut s2, "d1")
+    let p2: Vec<str> = ["b.txt"]
+    assert attach_paths(mut s2, move p2)
+    assert s2.draft.phase == .Opening && s2.draft.filing
+    red_close(mut s2)
+    wire_drop_reads(mut s2)
+    assert dp_has_req(s2, "GetDraft")
+    assert s2.draft.phase == .Opening && s2.draft.filing
+    assert pump_close_must_finish(p, s2) && !pump_close_save_failed(p, s2)
+
+    // Opening via ContinueDraft with pending attachment: ContinueDraft must survive.
+    let s3 = start()
+    s3.net.queue.clear()
+    s3.dir.loaded = true
+    s3.dir.accounts.push(Account { id: "a", can_draft: true })
+    continue_row(mut s3, DraftRow { id: "r1", account: "a", subject: "Hi" })
+    let p3: Vec<str> = ["c.txt"]
+    assert attach_paths(mut s3, move p3)
+    assert s3.draft.phase == .Opening && s3.draft.filing
+    red_close(mut s3)
+    wire_drop_reads(mut s3)
+    assert dp_has_req(s3, "ContinueDraft")
+    assert s3.draft.phase == .Opening && s3.draft.filing
+    assert pump_close_must_finish(p, s3) && !pump_close_save_failed(p, s3)
+
+    // Clean, non-filing BeginDraft and GetDraft are dropped and unwind phase to Idle.
+    let s4 = start()
+    s4.net.queue.clear()
+    s4.dir.loaded = true
+    s4.dir.accounts.push(Account { id: "a", can_draft: true })
+    red_compose(mut s4)
+    assert s4.draft.phase == .Creating
+    red_close(mut s4)
+    wire_drop_reads(mut s4)
+    assert !dp_has_req(s4, "BeginDraft")
+    assert s4.draft.phase == .Idle && s4.draft.after_save is .None
+
+    let s5 = start()
+    s5.net.queue.clear()
+    s5.dir.loaded = true
+    s5.dir.accounts.push(Account { id: "a", can_draft: true })
+    red_get(mut s5, "d1")
+    assert s5.draft.phase == .Opening
+    red_close(mut s5)
+    wire_drop_reads(mut s5)
+    assert !dp_has_req(s5, "GetDraft")
+    assert s5.draft.phase == .Idle && s5.draft.after_save is .None
+}
+
+fn dp_delete_b_while_restoring_a() -> Shell {
+    let s = dp_shell(false)
+    s.clock.now_ms = 1_000
+    s.draft.subject.set("Keep A")
+    red_discard(mut s)
+
+    // Press Undo and open Drafts before DiscardDraft(A) is confirmed, so
+    // DraftRows sits ahead of UndoDiscard(A) in the queue.
+    discard_undo(mut s)
+    assert s.draft.phase == .Opening
+    assert s.restoring.len() == 1
+    assert s.discard.ticket == 0
+    red_palette(mut s, .Drafts)
+
+    assert wire_pop_main(mut s, false) is .Some(_)
+    if s.net.flying is .Some(r) { assert r.kind is .DiscardDraft { .. } }
+    deliver(mut s, r#"{"ok":"Removed"}"#)
+
+    assert wire_pop_main(mut s, false) is .Some(_)
+    if s.net.flying is .Some(r) { assert r.kind is .DraftRows { .. } }
+    deliver(mut s, r#"{"ok":{"DraftRows":[{"id":"d2","account":"a","subject":"Draft B","local":true,"revision":1}]}}"#)
+    assert s.palette.drafts.len() == 1
+
+    // Delete B while UndoDiscard(A) is still queued.
+    rk_delete_draft(mut s, 0)
+    assert s.draft.phase == .Opening
+    assert s.restoring.len() == 1
+    assert s.discard.ticket != 0 && s.discard.from_list && s.discard.editor.id == "d2"
+    s
+}
+
+test "deleting another draft from Drafts does not clobber an active UndoDiscard" {
+    // Success: A reopens cleanly as Idle and B keeps its undo hold and notice.
+    let s1 = dp_delete_b_while_restoring_a()
+    assert wire_pop_main(mut s1, false) is .Some(_)
+    if s1.net.flying is .Some(r) { assert r.kind is .UndoDiscard { .. } }
+    deliver(mut s1, r#"{"ok":{"Draft":{"id":"d1","account":"a","revision":2,"server":"Pending","attachments":[]}}}"#)
+    assert s1.draft.open
+    assert s1.draft.id == "d1" && s1.draft.revision == 2
+    assert s1.draft.subject.value == "Keep A"
+    assert s1.draft.phase == .Idle
+    assert s1.restoring.len() == 0
+    assert s1.discard.ticket != 0 && s1.discard.from_list && s1.discard.editor.id == "d2"
+    assert s1.notice.on && s1.notice.does == .UndoDiscard && s1.notice.button == "Undo"
+    assert s1.notice.born_ms == 1_000 && s1.notice.life_ms == DISCARD_NOTICE_MS
+
+    assert wire_pop_main(mut s1, false) is .Some(_)
+    if s1.net.flying is .Some(r) { assert r.kind is .DiscardDraft { .. } }
+    deliver(mut s1, r#"{"ok":"Removed"}"#)
+    assert s1.discard.removed
+    let _ = reduce(mut s1, .NoticeGo)
+    assert s1.draft.open && s1.draft.id == "d1" && s1.draft.phase == .Idle
+    assert s1.net.queue.len() == 1
+    let undo_b1 = match s1.net.queue[0].kind {
+        .UndoDiscard { id, revision } => id == "d2" && revision == 1
+        _ => false
+    }
+    assert undo_b1
+
+    // Failure: A releases Opening back to Idle, reports the fault, and preserves B's Undo button and deadline.
+    let s2 = dp_delete_b_while_restoring_a()
+    s2.clock.now_ms = 2_500
+    assert wire_pop_main(mut s2, false) is .Some(_)
+    if s2.net.flying is .Some(r) { assert r.kind is .UndoDiscard { .. } }
+    deliver(mut s2, r#"{"err":"Unavailable"}"#)
+    assert !s2.draft.open
+    assert s2.draft.phase == .Idle
+    assert s2.restoring.len() == 0
+    assert s2.discard.ticket != 0 && s2.discard.from_list && s2.discard.editor.id == "d2"
+    assert s2.notice.on && s2.notice.does == .UndoDiscard && s2.notice.button == "Undo"
+    assert s2.notice.mood == .Bad && s2.notice.text == "Couldn’t restore this draft. Check Drafts."
+    assert s2.notice.born_ms == 1_000 && s2.notice.life_ms == DISCARD_NOTICE_MS
+
+    assert wire_pop_main(mut s2, false) is .Some(_)
+    if s2.net.flying is .Some(r) { assert r.kind is .DiscardDraft { .. } }
+    deliver(mut s2, r#"{"ok":"Removed"}"#)
+    assert s2.discard.removed
+    let _ = reduce(mut s2, .NoticeGo)
+    assert s2.net.queue.len() == 1
+    let undo_b2 = match s2.net.queue[0].kind {
+        .UndoDiscard { id, revision } => id == "d2" && revision == 1
+        _ => false
+    }
+    assert undo_b2
+
+    // Offline failure: wire_down marks the service down without replacing B's Undo button with Retry.
+    let s3 = dp_delete_b_while_restoring_a()
+    s3.clock.now_ms = 2_500
+    assert wire_pop_main(mut s3, false) is .Some(_)
+    if s3.net.flying is .Some(r) { assert r.kind is .UndoDiscard { .. } }
+    deliver(mut s3, r#"{"err":"Offline"}"#)
+    assert s3.net.down && !s3.draft.open && s3.draft.phase == .Idle && s3.restoring.len() == 0
+    assert s3.notice.on && s3.notice.does == .UndoDiscard && s3.notice.button == "Undo"
+    assert s3.notice.mood == .Warn && s3.notice.text == "You're offline."
+    assert s3.notice.born_ms == 1_000 && s3.notice.life_ms == DISCARD_NOTICE_MS
+    let _ = reduce(mut s3, .NoticeGo)
+    assert s3.discard.ticket == 0 && s3.restoring.len() == 1 && s3.restoring[0].editor.id == "d2"
+
+    // List-discarded A restored after deleting B (which closes Drafts) leaves B's Undo notice in place.
+    let s4 = dp_shell(false)
+    s4.draft = Draft {}
+    s4.clock.now_ms = 1_000
+    red_palette(mut s4, .Drafts)
+    assert wire_pop_main(mut s4, false) is .Some(_)
+    deliver(mut s4, r#"{"ok":{"DraftRows":[{"id":"d1","account":"a","subject":"Draft A","local":true,"revision":1},{"id":"d2","account":"a","subject":"Draft B","local":true,"revision":1}]}}"#)
+    rk_delete_draft(mut s4, 0)
+    let _ = reduce(mut s4, .NoticeGo)
+    assert s4.draft.phase == .Idle && s4.restoring.len() == 1
+    red_palette(mut s4, .Drafts)
+
+    assert wire_pop_main(mut s4, false) is .Some(_)
+    if s4.net.flying is .Some(r) { assert r.kind is .DiscardDraft { .. } }
+    deliver(mut s4, r#"{"ok":"Removed"}"#)
+
+    assert wire_pop_main(mut s4, false) is .Some(_)
+    if s4.net.flying is .Some(r) { assert r.kind is .DraftRows { .. } }
+    deliver(mut s4, r#"{"ok":{"DraftRows":[{"id":"d2","account":"a","subject":"Draft B","local":true,"revision":1}]}}"#)
+
+    s4.clock.now_ms = 2_000
+    rk_delete_draft(mut s4, 0)
+    assert !s4.palette.open
+
+    s4.clock.now_ms = 3_000
+    assert wire_pop_main(mut s4, false) is .Some(_)
+    if s4.net.flying is .Some(r) { assert r.kind is .UndoDiscard { .. } }
+    deliver(mut s4, r#"{"ok":{"Draft":{"id":"d1","account":"a","revision":2,"server":"Pending","attachments":[]}}}"#)
+    assert s4.draft.last_id == "d1" && s4.restoring.len() == 0
+    assert s4.notice.on && s4.notice.does == .UndoDiscard && s4.notice.button == "Undo"
+    assert s4.notice.text == "Draft discarded"
+    assert s4.notice.born_ms == 2_000 && s4.notice.life_ms == DISCARD_NOTICE_MS
+
+    assert wire_pop_main(mut s4, false) is .Some(_)
+    if s4.net.flying is .Some(r) { assert r.kind is .DiscardDraft { .. } }
+    deliver(mut s4, r#"{"ok":"Removed"}"#)
+    let _ = reduce(mut s4, .NoticeGo)
+    assert s4.net.queue.len() == 1
+    let undo_b4 = match s4.net.queue[0].kind {
+        .UndoDiscard { id, revision } => id == "d2" && revision == 1
+        _ => false
+    }
+    assert undo_b4
+}
