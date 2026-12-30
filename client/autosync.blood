@@ -48,6 +48,8 @@ pub struct AccountPace {
     /// Duration of the active `rate_limit_until_ms` hold, used to rebase on backward clock jumps.
     rate_limit_ms: u64 = 0
     gmail_quota: QuotaBudget = QuotaBudget {}
+    /// IMAP message keys whose read timed out, moved to the tail of the next Inbox pull (#202).
+    deferred_keys: Vec<str> = []
 }
 
 pub struct AutoSync {
@@ -139,6 +141,7 @@ fn pace_find(sched: AutoSync, account: str) -> Option<AccountPace> {
                 rate_limit_until_ms: p.rate_limit_until_ms,
                 rate_limit_ms: p.rate_limit_ms,
                 gmail_quota: p.gmail_quota,
+                deferred_keys: p.deferred_keys.clone(),
             })
         }
     }

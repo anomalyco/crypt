@@ -970,7 +970,73 @@ priv fn imap_commit_target_ok(mut db: sqlite.Db, target: PullTarget, account: st
     post.record_sync_outcome(mut db, account.clone(), .Ok, now_ms)?
 }
 
-fn active_open_imap(mut db: sqlite.Db, login: SignIn, move target: PullTarget) -> (bool, ActivePull)
+const PULL_DEFERRED_MAX: u64 = 64
+
+/// Move `key` to the back of `account`'s in-memory deferred list so a single message that keeps
+/// timing out cannot head-of-line block the rest of an Inbox backfill across retries (#202).
+fn pull_defer_key(mut sched: AutoSync, account: str, key: str) {
+    if key == "" { return }
+    let idx = pace_index(mut sched, account)
+    let i: u64 = 0
+    while i < sched.paces[idx].deferred_keys.len() {
+        if sched.paces[idx].deferred_keys[i] == key {
+            let _ = try sched.paces[idx].deferred_keys.remove(i)
+        } else {
+            i += 1
+        }
+    }
+    if sched.paces[idx].deferred_keys.len() >= PULL_DEFERRED_MAX {
+        let _ = try sched.paces[idx].deferred_keys.remove(0)
+    }
+    sched.paces[idx].deferred_keys.push(key.clone())
+}
+
+fn pull_clear_deferred(mut sched: AutoSync, account: str, key: str) {
+    for idx in 0..sched.paces.len() {
+        if sched.paces[idx].account != account { continue }
+        let i: u64 = 0
+        while i < sched.paces[idx].deferred_keys.len() {
+            if sched.paces[idx].deferred_keys[i] == key {
+                let _ = try sched.paces[idx].deferred_keys.remove(i)
+            } else {
+                i += 1
+            }
+        }
+        return
+    }
+}
+
+fn pull_deferred_keys(sched: AutoSync, account: str) -> Vec<str> {
+    for p in sched.paces {
+        if p.account == account { return p.deferred_keys.clone() }
+    }
+    []
+}
+
+/// Reorder `changes` so any `.Present` entry in `deferred` is attempted after all other entries,
+/// in deferral order (most recently timed out last). Keeps `.Flags` and `.Removed` in place.
+fn pull_defer_tail(deferred: Vec<str>, move changes: Vec<provider.Change>) -> Vec<provider.Change> {
+    if deferred.len() == 0 { return changes }
+    let out: Vec<provider.Change> = Vec.with_capacity<provider.Change>(changes.len())
+    let tail: Vec<provider.Change> = []
+    for ch in move changes {
+        if ch is .Present { key, .. } && deferred.contains(key) {
+            tail.push(move ch)
+        } else {
+            out.push(move ch)
+        }
+    }
+    if tail.len() == 0 { return out }
+    for dk in deferred {
+        for ch in tail {
+            if ch is .Present { key, .. } && key == dk {
+                out.push(ch.clone())
+            }
+        }
+    }
+    out
+}
+fn active_open_imap(mut db: sqlite.Db, login: SignIn, move target: PullTarget, deferred: Vec<str>) -> (bool, ActivePull)
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let server = login_server(login)
@@ -995,7 +1061,7 @@ fn active_open_imap(mut db: sqlite.Db, login: SignIn, move target: PullTarget) -
         return (false, .None)
     }
     let stamp = stream_stamp_read(mut db, login.account, place.key)?
-    let changes = pull_imap_newest_first(move raw_changes)
+    let changes = pull_defer_tail(deferred, pull_imap_newest_first(move raw_changes))
     (false, .Imap {
         account: login.account.clone(), target, login: login.clone(), link,
         phase: .Fetching {
@@ -1021,7 +1087,7 @@ fn active_open_imap_stepped(login: SignIn, move target: PullTarget) -> ActivePul
 priv enum ReadTurn {
     Pending { rd: InFlightRead }
     Done { item: post.SyncItem, key: str, from_revisit: bool }
-    Err { kind: post.TroubleKind, reason: post.TroubleReason }
+    Err { key: str, kind: post.TroubleKind, reason: post.TroubleReason }
 }
 
 priv fn imap_read_begin(link: provider.ImapLink, place: provider.ImapPlace, key: str, from_revisit: bool)
@@ -1036,7 +1102,9 @@ priv fn imap_read_begin(link: provider.ImapLink, place: provider.ImapPlace, key:
         key: key.clone(),
         uid: parts.uid,
         flow: provider.ImapRead.new(place, parts.uid, RAW_LIMIT),
-        deadline_ns: link.op_deadline_ns(),
+        // Multi-chunk reads (up to RAW_LIMIT = 64 MiB) stream under stream_ms while each read
+        // stays bounded by idle_ms, matching listings (#202).
+        deadline_ns: link.stream_deadline_ns(),
         from_revisit,
     })
 }
@@ -1066,7 +1134,7 @@ priv fn imap_read_turn(mut link: provider.ImapLink, move rd: InFlightRead, mut s
         }
         .Err(e) => {
             let (kind, reason) = classify_pull_error(e)
-            .Err { kind, reason }
+            .Err { key: rd.key.clone(), kind, reason }
         }
     }
 }
@@ -1217,7 +1285,7 @@ pub fn active_pull_begin(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: 
         let pair = if kind == "gmail" {
             active_open_gmail(mut db, login, mut open_units, mut resume, mut paused_early)?
         } else {
-            active_open_imap(mut db, login, .Inbox { skip_meta })?
+            active_open_imap(mut db, login, .Inbox { skip_meta }, pull_deferred_keys(sched, account))?
         }
         .Ok(move pair)
     } catch {
@@ -1418,7 +1486,8 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                         }
                         return PullStep { committed: save_ok, done: true, folder_end }
                     }
-                    let changes = pull_imap_newest_first(move raw_changes)
+                    let ordered = pull_imap_newest_first(move raw_changes)
+                    let changes = if is_folder { ordered } else { pull_defer_tail(pull_deferred_keys(sched, account), move ordered) }
                     active_pull_replace(mut active, ActivePull.Imap {
                         account, target, login, link,
                         phase: .Fetching {
@@ -1523,11 +1592,13 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                         return PullStep { committed: false, done: false }
                     }
                     .Done { item, key, from_revisit } => {
+                        if !is_folder { pull_clear_deferred(mut sched, account, key) }
                         fetched += 1
                         batch.items.push(move item)
                         if !from_revisit && revisit.len() > 0 { skip_visited(mut revisit, key) }
                     }
-                    .Err { kind, reason } => {
+                    .Err { key, kind, reason } => {
+                        if !is_folder && reason == .Timeout { pull_defer_key(mut sched, account, key) }
                         err_reason = .Some((kind, reason))
                     }
                 }

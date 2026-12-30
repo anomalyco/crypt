@@ -413,12 +413,12 @@ pub fn ImapLink.sync(mut l: ImapLink, mailbox: str, key: str, checkpoint: str, k
     }
 }
 
-/// Monotonic deadline (ns) for a streaming `prepare_step` or `sync_step` flow starting now.
+/// Monotonic deadline (ns) for a streaming `prepare_step`, `sync_step`, or multi-chunk `read_step` flow starting now.
 pub fn ImapLink.stream_deadline_ns(l: ImapLink) -> u64 needs { std.sys.Clock } {
     wire_deadline(std.sys.Clock.now(), imapd_stream_hard_ms(l.wire))
 }
 
-/// Monotonic deadline (ns) for a single-operation `read_step` flow starting now.
+/// Monotonic deadline (ns) for a single-operation flow starting now (bounded by `total_ms`).
 pub fn ImapLink.op_deadline_ns(l: ImapLink) -> u64 needs { std.sys.Clock } {
     wire_deadline(std.sys.Clock.now(), l.wire.total_ms)
 }
@@ -461,7 +461,7 @@ pub fn ImapLink.sync_step(mut l: ImapLink, mut flow: ImapSync, deadline_ns: u64)
 /// Read the raw RFC 822 bytes and flags of `uid` in `place`, failing `.Limit` past `max_bytes`.
 pub fn ImapLink.read(mut l: ImapLink, place: ImapPlace, uid: u32, max_bytes: u64) -> ImapRaw needs { MailWire, std.sys.Clock } fails { ProviderError } {
     if !l.alive() { fail imapd_cause(l) }
-    let by: u64 = wire_deadline(std.sys.Clock.now(), l.wire.total_ms)
+    let by: u64 = wire_deadline(std.sys.Clock.now(), imapd_stream_hard_ms(l.wire))
     let flow: ImapRead = ImapRead.new(place, uid, max_bytes)
     loop {
         let step: Option<ImapRaw> = try {

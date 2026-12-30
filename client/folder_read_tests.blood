@@ -1925,3 +1925,82 @@ test "folder progress tracks scoped reads, formats counts, and clears when finis
     s.list.scope = "a:archive"
     assert folder_progress_here(s) is .None
 }
+
+test "multi-chunk ImapRead uses stream_ms past 45s total_ms while capping each read at idle_ms (#202)" {
+    provide { std.sys.Host, sqlite.SqliteSys, FolderWireScripted, FolderImapWire } {
+        provide { std.sys.Clock = FolderMockClock } {
+            FolderWireScript.reset(1, 0, 0, false)
+            let db = sqlite.Db.open_memory()?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            let login = fw_seed_account(mut db, "a", "imap-a.example.invalid")?
+            let arch_key = post.sha256_hex("Archive")
+            let link = provider.imap_open(login_server(login), login_auth(login.username, login.secret, false), autosync_wire_limits(), provider.ImapLimits {})?
+            let place = provider.ImapPlace { key: arch_key.clone(), mailbox: "Archive", validity: 11 }
+            let start_ns = std.sys.Clock.now()
+            let .Ok(rd) = imap_read_begin(link, place, provider.imap_key(arch_key, 11, 1), false) else {
+                provider.ImapLink.close_now(move link)
+                assert false
+                return
+            }
+            // Deadline uses stream_ms (600s), not total_ms (45s).
+            assert rd.deadline_ns == start_ns + 600_000 * 1_000_000
+            rd.flow.set_chunk(64)
+            // Each chunk takes 20s (< 30s idle_ms); >= 3 chunks => >= 60s (> 45s total_ms).
+            FolderWireScript.set_fetch_delay_ms(20_000)
+            let batch = post.SyncBatch { account: "a", place: arch_key.clone(), validity: 11, reset: true }
+            let active = ActivePull.Imap {
+                account: "a",
+                target: .Folder { name: "Archive", key: arch_key, scope: "" },
+                login,
+                link,
+                phase: .Fetching {
+                    place, stamp: StreamStamp {}, reset: true, batch, size: 0,
+                    changes: [], idx: 0, revisit: [], ridx: 0, reading: .Some(move rd),
+                    end: .Complete("11:1:0"), result: Transfer {}, fetched: 0, listed_ms: wall_ms(), relist: false,
+                },
+            }
+            defer active_pull_close(move active)
+            let sched = AutoSync { enabled: false, interval_ms: AUTOSYNC_INTERVAL_MS }
+            let rx = std.sync.Channel.new<Work>(4)
+            defer { rx.close(); let _ = std.sync.Channel.into_vec(move rx) }
+
+            let steps: u64 = 0
+            let last = PullStep {}
+            while !(active is .None) && steps < 20 {
+                last = active_pull_step(mut db, mut active, mut sched, wall_ms(), rx, false)?
+                assert FolderWireScript.last_read_timeout_ms() <= 30_000
+                steps += 1
+            }
+            let elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000
+            assert elapsed_ms >= 60_000
+            assert last.done && last.committed && last.folder_end == .Done
+            assert post.get_int(mut db, "SELECT count(*) FROM copies WHERE account='a'", [])? == 1
+        }
+    }
+}
+
+test "timed-out IMAP inbox message key is deferred to the tail on retry and cleared once done (#202)" {
+    let sched = AutoSync { enabled: true, interval_ms: AUTOSYNC_INTERVAL_MS }
+    pull_defer_key(mut sched, "a", "INBOX:7:3")
+    pull_defer_key(mut sched, "a", "INBOX:7:2")
+    // Re-deferring moves it to the very end (most recently timed out last).
+    pull_defer_key(mut sched, "a", "INBOX:7:3")
+
+    let changes: Vec<provider.Change> = [
+        .Flags { key: "INBOX:7:9", unread: false, starred: false },
+        .Present { key: "INBOX:7:3", thread: "" },
+        .Present { key: "INBOX:7:2", thread: "" },
+        .Present { key: "INBOX:7:1", thread: "" },
+    ]
+    let ordered = pull_defer_tail(pull_deferred_keys(sched, "a"), move changes)
+    assert ordered.len() == 4
+    assert ordered[0] is .Flags { key: "INBOX:7:9", .. }
+    assert ordered[1] is .Present { key: "INBOX:7:1", .. }
+    assert ordered[2] is .Present { key: "INBOX:7:2", .. }
+    assert ordered[3] is .Present { key: "INBOX:7:3", .. }
+
+    pull_clear_deferred(mut sched, "a", "INBOX:7:2")
+    assert pull_deferred_keys(sched, "a").len() == 1
+    assert pull_deferred_keys(sched, "a")[0] == "INBOX:7:3"
+}
