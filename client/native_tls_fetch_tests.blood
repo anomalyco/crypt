@@ -1,0 +1,380 @@
+/// Offline tests for `provider.fetch_public_get`, `updater_check`, and `face_fetch_gravatar`
+/// over a scripted `provider.MailWire` (`open_picture`).
+namespace crypt
+
+priv struct FetchStep {
+    fault: Option<provider.WireFault> = .None
+    reply: Vec<u8> = []
+}
+
+priv struct FetchLog {
+    steps: Vec<FetchStep> = []
+    next_step: u64 = 0
+    active_reply: Vec<u8> = []
+    active_pos: u64 = 0
+    hosts: Vec<str> = []
+    timeouts: Vec<u64> = []
+    requests: Vec<str> = []
+    current_req: str = ""
+    plain_opens: u64 = 0
+    closes: u64 = 0
+}
+
+priv service FetchScript {
+    fn reset(steps: Vec<FetchStep>)
+    fn open_pic(host: str, timeout_ms: u64) -> Result<u64, provider.WireFault>
+    fn note_plain_open()
+    fn write_req(bytes: [u8])
+    fn read_reply(max: u64) -> Vec<u8>
+    fn note_close()
+    fn snapshot() -> FetchLog
+}
+
+priv layer ScriptedFetch: FetchScript {
+    let state: std.sync.Shared<std.sync.Mutex<FetchLog>> = std.sync.Shared.new_mutex<FetchLog>(FetchLog {})
+    fn reset(steps: Vec<FetchStep>) {
+        let fresh = steps.clone()
+        state.with_mutex(|mut s: FetchLog| {
+            s = FetchLog { steps: fresh.clone() }
+        })
+    }
+    fn open_pic(host: str, timeout_ms: u64) -> Result<u64, provider.WireFault> {
+        state.with_mutex(|mut s: FetchLog| -> Result<u64, provider.WireFault> {
+            s.hosts.push(host.clone())
+            s.timeouts.push(timeout_ms)
+            s.current_req = ""
+            s.active_reply = []
+            s.active_pos = 0
+            if s.next_step >= s.steps.len() {
+                return .Err(provider.WireFault.Closed)
+            }
+            let idx = s.next_step
+            s.next_step += 1
+            let step = s.steps[idx].clone()
+            if step.fault is .Some(f) {
+                return .Err(f)
+            }
+            s.active_reply = step.reply
+            .Ok(idx + 1)
+        })
+    }
+    fn note_plain_open() {
+        state.with_mutex(|mut s: FetchLog| { s.plain_opens += 1 })
+    }
+    fn write_req(bytes: [u8]) {
+        let chunk = std.text.from_utf8_slice(bytes) ?? ""
+        state.with_mutex(|mut s: FetchLog| { s.current_req.push(chunk) })
+    }
+    fn read_reply(max: u64) -> Vec<u8> {
+        state.with_mutex(|mut s: FetchLog| -> Vec<u8> {
+            if s.active_pos >= s.active_reply.len() { return [] }
+            let rem = s.active_reply.len() - s.active_pos
+            let take = if max > 0 && max < rem { max } else { rem }
+            let end = s.active_pos + take
+            let out: Vec<u8> = []
+            out.push_bytes(s.active_reply[s.active_pos..end])
+            s.active_pos = end
+            out
+        })
+    }
+    fn note_close() {
+        state.with_mutex(|mut s: FetchLog| {
+            s.requests.push(s.current_req.clone())
+            s.current_req = ""
+            s.closes += 1
+        })
+    }
+    fn snapshot() -> FetchLog {
+        state.with_mutex(|mut s: FetchLog| -> FetchLog { s.clone() })
+    }
+}
+
+priv layer FetchWire: provider.MailWire needs { FetchScript } {
+    fn open(host: str, port: u16, timeout_ms: u64) -> u64 fails { provider.WireFault } {
+        FetchScript.note_plain_open()
+        fail .Invalid
+    }
+    fn open_picture(host: str, timeout_ms: u64) -> u64 fails { provider.WireFault } {
+        match FetchScript.open_pic(host, timeout_ms) {
+            .Ok(id) => id,
+            .Err(f) => fail f,
+        }
+    }
+    fn open_smtp_starttls(host: str, port: u16, timeout_ms: u64) -> u64 fails { provider.WireFault } { fail .Invalid }
+    fn open_loopback(server: provider.MailServer, start: provider.WireStart, timeout_ms: u64) -> u64 fails { provider.WireFault } { fail .Invalid }
+    fn loopback_pin(server: provider.MailServer, start: provider.WireStart, timeout_ms: u64, cancel_gen: u64) -> str fails { provider.WireFault } { fail .Invalid }
+    fn write(conn: u64, bytes: [u8], timeout_ms: u64) fails { provider.WireFault } {
+        FetchScript.write_req(bytes)
+    }
+    fn read(conn: u64, max: u64, timeout_ms: u64) -> Vec<u8> fails { provider.WireFault } {
+        FetchScript.read_reply(max)
+    }
+    fn close(conn: u64) {
+        FetchScript.note_close()
+    }
+    fn cancel_gen() -> u64 { 0 }
+}
+
+priv fn http_ok_bytes(content_type: str, body: [u8]) -> FetchStep {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: ${content_type}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let raw: Vec<u8> = std.bytes.of_str(head)
+    raw.push_bytes(body)
+    FetchStep { reply: raw }
+}
+
+priv fn http_raw(text: str) -> FetchStep {
+    FetchStep { reply: std.bytes.of_str(text) }
+}
+
+priv fn http_fault(f: provider.WireFault) -> FetchStep {
+    FetchStep { fault: .Some(f) }
+}
+
+priv fn tiny_gif() -> Vec<u8> {
+    [
+        0x47u8, 0x49, 0x46, 0x38, 0x39, 0x61,
+        0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0xff, 0xff, 0xff,
+        0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+        0x02, 0x02, 0x44, 0x01, 0x00,
+        0x3b,
+    ]
+}
+
+priv fn repeat_byte(b: u8, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(b) }
+    out
+}
+
+priv fn has_sub(hay: str, needle: str) -> bool {
+    try { let _ = std.text.find(hay, needle)?; true } catch { std.NotFound { .. } => false }
+}
+
+test "fetch_public_get rejects invalid URLs and header values before dialing" {
+    provide { std.sys.Host, ScriptedFetch, FetchWire } {
+        let base = provider.PublicGet {
+            accept: "application/json",
+            user_agent: "crypt/dev/0.3.3",
+            max_bytes: 1024,
+            max_redirects: 0,
+            connect_ms: 5_000,
+            total_ms: 5_000,
+        }
+        let bad_urls = [
+            "http://anoma.ly/release/crypt/desktop/dev.json",
+            "https://anoma.ly:8443/release/crypt/desktop/dev.json",
+            "https://anoma.ly:80/release/crypt/desktop/dev.json",
+            "https://user:pass@anoma.ly/release/crypt/desktop/dev.json",
+            "https://user@anoma.ly/release/crypt/desktop/dev.json",
+            "https://anoma.ly/release/crypt/desktop/dev.json#frag",
+            "https://127.0.0.1/release/crypt/desktop/dev.json",
+            "https://localhost/release/crypt/desktop/dev.json",
+            "",
+        ]
+        for u in bad_urls {
+            let ok = try { let _ = provider.fetch_public_get(u, base.clone())?; true } catch { _ => false }
+            assert !ok
+        }
+
+        let long_hdr = std.text.from_utf8_slice(repeat_byte('a', 257)) ?? ""
+        let bad_hdrs = ["crypt\r\nX-Test: 1", "crypt\n", "crypt\r", "crypt\x00x", "crypt\x7fx", long_hdr]
+        for h in bad_hdrs {
+            let ua_opts = provider.PublicGet { accept: "application/json", user_agent: h.clone(), max_bytes: 64 }
+            let ua_ok = try { let _ = provider.fetch_public_get("https://anoma.ly/a", ua_opts)?; true } catch { _ => false }
+            assert !ua_ok
+            let ac_opts = provider.PublicGet { accept: h.clone(), user_agent: "crypt/0.3.3", max_bytes: 64 }
+            let ac_ok = try { let _ = provider.fetch_public_get("https://anoma.ly/a", ac_opts)?; true } catch { _ => false }
+            assert !ac_ok
+        }
+
+        let zero_ok = try {
+            let _ = provider.fetch_public_get("https://anoma.ly/a", provider.PublicGet { max_bytes: 0 })?
+            true
+        } catch {
+            provider.ProviderError.Limit => false,
+            _ => true,
+        }
+        assert !zero_ok
+
+        let log = FetchScript.snapshot()
+        assert log.hosts.len() == 0
+        assert log.plain_opens == 0
+    }
+}
+
+test "fetch_public_get preserves headers, explicit :443, bounds, redirects, and framing" {
+    provide { std.sys.Host, ScriptedFetch, FetchWire } {
+        let sig64 = repeat_byte(0x42, 64)
+        FetchScript.reset([http_ok_bytes("application/octet-stream", sig64)])
+        let got = provider.fetch_public_get(
+            "https://anoma.ly:443/release/crypt/files/sig?v=1",
+            provider.PublicGet {
+                accept: "application/json, application/octet-stream",
+                user_agent: "crypt/dev/0.3.3",
+                max_bytes: 64,
+                max_redirects: 0,
+                connect_ms: 15_000,
+                total_ms: 15_000,
+            },
+        )?
+        assert got.len() == 64 && std.bytes.eq(got, sig64)
+        let log = FetchScript.snapshot()
+        assert log.plain_opens == 0
+        assert log.hosts.len() == 1 && log.hosts[0] == "anoma.ly"
+        assert log.timeouts[0] > 0 && log.timeouts[0] <= 15_000
+        assert log.closes == 1
+        let req = log.requests[0].clone()
+        assert has_sub(req, "GET /release/crypt/files/sig?v=1 HTTP/1.1\r\n")
+        assert has_sub(req, "Host: anoma.ly\r\n")
+        assert has_sub(req, "User-Agent: crypt/dev/0.3.3\r\n")
+        assert has_sub(req, "Accept: application/json, application/octet-stream\r\n")
+        assert has_sub(req, "Accept-Encoding: identity\r\n")
+        assert has_sub(req, "Connection: close\r\n")
+
+        // 65 bytes exceeds max_bytes = 64.
+        let sig65 = repeat_byte(0x42, 65)
+        FetchScript.reset([http_ok_bytes("application/octet-stream", sig65)])
+        let over = try {
+            let _ = provider.fetch_public_get("https://anoma.ly/sig", provider.PublicGet { max_bytes: 64 })?
+            false
+        } catch {
+            provider.ProviderError.Limit => true,
+            _ => false,
+        }
+        assert over
+
+        // max_redirects = 0 refuses 302 without dialing the target.
+        FetchScript.reset([
+            http_raw("HTTP/1.1 302 Found\r\nLocation: https://other.example.com/next\r\nContent-Length: 0\r\n\r\n"),
+            http_ok_bytes("text/plain", b"nope"),
+        ])
+        let blocked_redir = try {
+            let _ = provider.fetch_public_get("https://anoma.ly/a", provider.PublicGet { max_bytes: 64, max_redirects: 0 })?
+            false
+        } catch {
+            provider.ProviderError.Limit => true,
+            _ => false,
+        }
+        assert blocked_redir
+        assert FetchScript.snapshot().hosts.len() == 1
+
+        // max_redirects = 1 follows once and strips Authorization on the redirect hop.
+        FetchScript.reset([
+            http_raw("HTTP/1.1 302 Found\r\nLocation: https://cdn.example.com/blob\r\nContent-Length: 0\r\n\r\n"),
+            http_ok_bytes("application/octet-stream", b"ok"),
+        ])
+        let followed = provider.fetch_public_get(
+            "https://api.example.com/raw",
+            provider.PublicGet { bearer: "tok_secret", max_bytes: 64, max_redirects: 1 },
+        )?
+        assert std.bytes.eq(followed, b"ok")
+        let rlog = FetchScript.snapshot()
+        assert rlog.requests.len() == 2
+        assert has_sub(rlog.requests[0], "Authorization: Bearer tok_secret\r\n")
+        assert !has_sub(rlog.requests[1], "Authorization:")
+
+        // Chunked and close-delimited responses succeed; gzip Content-Encoding is refused.
+        FetchScript.reset([http_raw("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n")])
+        let chunked = provider.fetch_public_get("https://anoma.ly/c", provider.PublicGet { max_bytes: 64 })?
+        assert std.bytes.eq(chunked, b"hello")
+
+        FetchScript.reset([http_raw("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nworld")])
+        let eof_body = provider.fetch_public_get("https://anoma.ly/e", provider.PublicGet { max_bytes: 64 })?
+        assert std.bytes.eq(eof_body, b"world")
+
+        FetchScript.reset([http_raw("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\r\nhi")])
+        let gz_ok = try { let _ = provider.fetch_public_get("https://anoma.ly/g", provider.PublicGet { max_bytes: 64 })?; true } catch { _ => false }
+        assert !gz_ok
+    }
+}
+
+test "updater_check fetches manifest, metadata, and 64-byte sig via open_picture and maps TLS errors" {
+    provide { std.sys.Host, ScriptedFetch, FetchWire } {
+        let pkg_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let meta = "{\"app\":\"crypt\",\"artifact\":\"desktop\",\"channel\":\"dev\",\"version\":\"0.4.0\",\"build\":42,\"targets\":{\"macos-arm64\":\"${pkg_hash}\"}}"
+        let meta_bytes = std.bytes.of_str(meta)
+        let meta_hash = post.sha256_hex(meta_bytes)
+        let sig_bytes = repeat_byte(0x7a, 64)
+        let sig_hash = post.sha256_hex(sig_bytes)
+        let feed = "{\"schema\":1,\"app\":\"crypt\",\"artifact\":\"desktop\",\"channel\":\"dev\",\"release\":{\"version\":\"0.4.0\",\"rollout_percent\":100,\"required\":true,\"targets\":{\"update-json\":{\"url\":\"/release/crypt/files/${meta_hash}/Crypt-update.json\",\"sha256\":\"${meta_hash}\",\"size\":${meta_bytes.len()}},\"update-sig\":{\"url\":\"/release/crypt/files/${sig_hash}/Crypt-update.json.sig\",\"sha256\":\"${sig_hash}\",\"size\":64},\"macos-arm64\":{\"url\":\"/release/crypt/files/${pkg_hash}/Crypt.dmg\",\"sha256\":\"${pkg_hash}\",\"size\":1024}}}}"
+
+        FetchScript.reset([
+            http_ok_bytes("application/json", std.bytes.of_str(feed)),
+            http_ok_bytes("application/json", meta_bytes),
+            http_ok_bytes("application/octet-stream", sig_bytes),
+        ])
+        let res = updater_check("", "dev", "https://anoma.ly", "0.3.3", 10, "macos-arm64", false, "")
+        assert res.status == UpdateStatus.ManualAvailable
+        assert res.version == "0.4.0" && res.build == 42
+        assert res.download_url == "https://anoma.ly/release/crypt/files/${pkg_hash}/Crypt.dmg"
+        assert res.sha256 == pkg_hash
+        let log = FetchScript.snapshot()
+        assert log.plain_opens == 0 && log.hosts.len() == 3 && log.closes == 3
+        for req in log.requests {
+            assert has_sub(req, "User-Agent: crypt/dev/0.3.3\r\n")
+            assert has_sub(req, "Accept: application/json, application/octet-stream\r\n")
+        }
+
+        // Certificate/TLS fault gets the distinct certificate message.
+        FetchScript.reset([http_fault(provider.WireFault.Tls)])
+        let tls_res = updater_check("", "dev", "https://anoma.ly", "0.3.3", 10, "macos-arm64", false, "")
+        assert tls_res.status == UpdateStatus.Error
+        assert tls_res.message == "Couldn’t verify the update server’s certificate."
+
+        // Offline, timeout, and redirect map to unreachable.
+        for f in [provider.WireFault.Closed, provider.WireFault.Timeout, provider.WireFault.NoAddress] {
+            FetchScript.reset([http_fault(f)])
+            let r = updater_check("", "dev", "https://anoma.ly", "0.3.3", 10, "macos-arm64", false, "")
+            assert r.status == UpdateStatus.Error
+            assert r.message == "Couldn’t reach the update server."
+        }
+        FetchScript.reset([http_raw("HTTP/1.1 302 Found\r\nLocation: https://anoma.ly/other.json\r\nContent-Length: 0\r\n\r\n")])
+        let redir_res = updater_check("", "dev", "https://anoma.ly", "0.3.3", 10, "macos-arm64", false, "")
+        assert redir_res.status == UpdateStatus.Error
+        assert redir_res.message == "Couldn’t reach the update server."
+        assert FetchScript.snapshot().hosts.len() == 1
+
+        // Control bytes in version are rejected before dialing.
+        FetchScript.reset([])
+        let bad_ver = updater_check("", "dev", "https://anoma.ly", "0.3.3\r\nX: 1", 10, "macos-arm64", false, "")
+        assert bad_ver.status == UpdateStatus.Error
+        assert FetchScript.snapshot().hosts.len() == 0
+    }
+}
+
+test "face_fetch_gravatar uses open_picture with 5s timeout, no redirects, and image sniffing" {
+    provide { std.sys.Host, ScriptedFetch, FetchWire } {
+        assert face_fetch_gravatar("   ") is .None
+        assert FetchScript.snapshot().hosts.len() == 0
+
+        let gif = tiny_gif()
+        assert letter.pic_probe(gif) is .Some(_)
+        FetchScript.reset([http_ok_bytes("image/gif", gif)])
+        let got = face_fetch_gravatar("Alice@Example.com ")
+        assert got is .Some(_)
+        if got is .Some(bytes) { assert std.bytes.eq(bytes, gif) }
+        let log = FetchScript.snapshot()
+        assert log.plain_opens == 0
+        assert log.hosts.len() == 1 && log.hosts[0] == "gravatar.com"
+        assert log.timeouts[0] > 0 && log.timeouts[0] <= 5_000
+        assert has_sub(log.requests[0], "User-Agent: crypt/${APP_VERSION_DEFAULT}\r\n")
+        assert has_sub(log.requests[0], "Accept: image/png, image/jpeg, image/webp, image/gif\r\n")
+
+        FetchScript.reset([http_raw("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")])
+        assert face_fetch_gravatar("alice@example.com") is .None
+
+        FetchScript.reset([
+            http_raw("HTTP/1.1 302 Found\r\nLocation: https://gravatar.com/other\r\nContent-Length: 0\r\n\r\n"),
+            http_ok_bytes("image/gif", gif),
+        ])
+        assert face_fetch_gravatar("alice@example.com") is .None
+        assert FetchScript.snapshot().hosts.len() == 1
+
+        FetchScript.reset([http_ok_bytes("image/png", b"not an image")])
+        assert face_fetch_gravatar("alice@example.com") is .None
+
+        FetchScript.reset([http_fault(provider.WireFault.Tls)])
+        assert face_fetch_gravatar("alice@example.com") is .None
+    }
+}

@@ -377,6 +377,7 @@ priv layer TokenWire: provider.MailWire needs { TokenScript, std.sys.Clock } {
         if fault is .Some(f) { fail f }
         1
     }
+    fn open_picture(host: str, timeout_ms: u64) -> u64 fails { provider.WireFault } { fail .Invalid }
     fn open_smtp_starttls(host: str, port: u16, timeout_ms: u64) -> u64 fails { provider.WireFault } { fail .Invalid }
     fn open_loopback(server: provider.MailServer, start: provider.WireStart, timeout_ms: u64) -> u64 fails { provider.WireFault } { fail .Invalid }
     fn loopback_pin(server: provider.MailServer, start: provider.WireStart, timeout_ms: u64, cancel_gen: u64) -> str fails { provider.WireFault } { fail .Invalid }

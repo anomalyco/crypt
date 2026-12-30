@@ -202,36 +202,28 @@ priv enum UpGetError {
     Other,
 }
 
-priv layer UpRoots(move src: std.sys.RootSource): std.sys.TlsRoots {
-    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
-        src.clone()
-    }
-}
-
 priv fn up_get(url: str, max_bytes: u64, channel: str, version: str) -> Result<Vec<u8>, UpGetError>
-    needs { http.Client } {
-    let reply = try {
-        let headers = http.ClientHeaders.new()
-        headers.set("Accept", "application/json, application/octet-stream")?
-        headers.set("User-Agent", "crypt/${channel}/${version}")?
-        let req = http.ClientRequest {
-            method: http.Method.Get,
-            url: url.clone(),
-            headers,
-            timeout: http.ClientTimeout { connect_ms: 15_000, headers_ms: 15_000, total_ms: 15_000, idle_ms: 15_000 },
-            max_response_bytes: max_bytes,
-        }
-        http.Client.execute(req)?
+    needs { provider.MailWire, std.sys.Clock } {
+    let opts = provider.PublicGet {
+        accept: "application/json, application/octet-stream",
+        user_agent: "crypt/${channel}/${version}",
+        max_bytes,
+        max_redirects: 0,
+        connect_ms: 15_000,
+        total_ms: 15_000,
+    }
+    let body = try {
+        provider.fetch_public_get(url, opts)?
     } catch {
-        http.ClientError.Request { kind: http.RequestError.Tls { .. }, .. } => return .Err(.Tls),
+        provider.ProviderError.Tls => return .Err(.Tls),
         _ => return .Err(.Other),
     }
-    if reply.status != 200 || reply.body.len() > max_bytes { return .Err(.Other) }
-    .Ok(reply.body)
+    if body.len() > max_bytes { return .Err(.Other) }
+    .Ok(body)
 }
 
 priv fn up_get_verified(origin: str, t: UpTarget, cap: u64, channel: str, version: str) -> Option<Vec<u8>>
-    needs { http.Client } {
+    needs { provider.MailWire, std.sys.Clock } {
     let url = up_target_url(origin, t, cap)?
     let bytes = up_get(url, cap, channel, version).ok()?
     if bytes.len() != t.size { return .None }
@@ -243,37 +235,17 @@ priv fn up_err(msg: str) -> UpdateResult {
     UpdateResult { status: UpdateStatus.Error, message: msg.clone() }
 }
 
-/// Checks the remote Crypt release manifest on a background thread.
+/// Checks the remote Crypt release manifest on a background thread over OS-native TLS.
 /// Verifies manifest identity, SHA-256 of `update-json` and `update-sig`, Ed25519 signature
 /// (when `pubkey_hex` is supplied via `CRYPT_UPDATE_PUBLIC_KEY`), target SHA-256 binding,
 /// build monotonicity, and rollout percentage. Never auto-replaces an unsigned build.
 pub fn updater_check(support_dir: str, channel: str, origin: str, current_version: str, current_build: u64,
                      target: str, signed_build: bool, pubkey_hex: str) -> UpdateResult
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs } {
-    // Read system TLS roots once (preserving its distinct error) and share one ClientFetch layer
-    // across all three GETs so the parsed TrustStore is cached and reused.
-    let root_src = try { std.sys.TlsRoots.system_roots()? } catch { _ => return up_err("Couldn’t load system TLS roots.") }
-    let cfg = http.ClientFetchConfig { allow_http: false, allow_private_ips: false }
-    provide { UpRoots(move root_src) } {
-        provide { http.DnsLookup, http.ClientFetch(cfg) } {
-            updater_check_with_client(support_dir, channel, origin, current_version, current_build, target, signed_build, pubkey_hex)
-        }
-    }
-}
-
-priv fn updater_check_with_client(support_dir: str, channel: str, origin: str, current_version: str, current_build: u64,
-                                  target: str, signed_build: bool, pubkey_hex: str) -> UpdateResult
-    needs { http.Client, std.sys.TlsRoots, std.sys.Fs, std.sys.Random } {
+    needs { provider.MailWire, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let feed_url = "${origin}/release/crypt/desktop/${channel}.json"
     let feed_bytes = match up_get(feed_url, UP_MANIFEST_MAX, channel, current_version) {
         .Ok(bytes) => bytes,
-        .Err(.Tls) => {
-            // Distinguish a malformed local root bundle (e.g. broken PEM) from a remote TLS error.
-            if (try tls.TrustStore.system()) is .Err(_) {
-                return up_err("Couldn’t load system TLS roots.")
-            }
-            return up_err("Couldn’t reach the update server.")
-        },
+        .Err(.Tls) => return up_err("Couldn’t verify the update server’s certificate."),
         .Err(.Other) => return up_err("Couldn’t reach the update server."),
     }
     let feed = std.json.decode_value_bytes(feed_bytes, 16) ?? std.json.Value.Null

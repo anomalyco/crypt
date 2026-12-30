@@ -156,6 +156,7 @@ priv layer IdServerWire: MailWire needs { IdServerScript } {
         IdServerScript.greet()
         1
     }
+    fn open_picture(host: str, timeout_ms: u64) -> u64 fails { WireFault } { fail .Invalid }
     fn open_smtp_starttls(host: str, port: u16, timeout_ms: u64) -> u64 fails { WireFault } { fail .Invalid }
     fn open_loopback(server: MailServer, start: WireStart, timeout_ms: u64) -> u64 fails { WireFault } { fail .Invalid }
     fn loopback_pin(server: MailServer, start: WireStart, timeout_ms: u64, cancel_gen: u64) -> str fails { WireFault } { fail .Invalid }

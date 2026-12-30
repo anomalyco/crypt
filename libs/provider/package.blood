@@ -21,7 +21,5 @@ Package {
     deps: [
         Dep { name: "letter" }
         Dep { name: "http", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "tls", allow_ffi: true, caps: [.Fs] }
-        Dep { name: "tls.io", allow_ffi: true, caps: [.Fs, .Net] }
     ]
 }

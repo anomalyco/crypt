@@ -1,7 +1,7 @@
 namespace crypt
 
 priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window) -> u8
-    needs { provider.NativeMail, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    needs { provider.NativeMail, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     if !pool_has_worker_headroom() {
         std.sys.Stdio.eprintln("Not enough OS threads available to start the mailbox worker (Linux cgroup pids.max must be at least 8).")
         return 1u8
@@ -89,7 +89,9 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
             }
         }
         let bg = fork {
-            if mode is .Window { native_worker(njobs, ntx_reply, host) }
+            if mode is .Window {
+                provide { provider.NativeMailWire } { native_worker(njobs, ntx_reply, host) }
+            }
         }
         let svc_fwd = fork {
             if embed_svc {
@@ -191,7 +193,7 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
 }
 
 fn start_client(l: Launch, b: Backend) -> u8
-    needs { provider.NativeMail, provider.MailWire, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals } {
+    needs { provider.NativeMail, provider.MailWire, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals } {
     if l.mode is .Pull | .Flush {
         let .Local { path, .. } = b else { return 2 }
         return provider_run(path, l.mode is .Pull, l.retry)

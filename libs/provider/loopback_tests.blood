@@ -153,6 +153,7 @@ priv layer DialCounted: DialCounter {
 
 priv layer CountingWire: MailWire needs { DialCounter } {
     fn open(host: str, port: u16, timeout_ms: u64) -> u64 fails { WireFault } { DialCounter.bump(); fail .Failed }
+    fn open_picture(host: str, timeout_ms: u64) -> u64 fails { WireFault } { DialCounter.bump(); fail .Failed }
     fn open_smtp_starttls(host: str, port: u16, timeout_ms: u64) -> u64 fails { WireFault } { DialCounter.bump(); fail .Failed }
     fn open_loopback(server: MailServer, start: WireStart, timeout_ms: u64) -> u64 fails { WireFault } { DialCounter.bump(); fail .Failed }
     fn loopback_pin(server: MailServer, start: WireStart, timeout_ms: u64, cancel_gen: u64) -> str fails { WireFault } { DialCounter.bump(); fail .Failed }

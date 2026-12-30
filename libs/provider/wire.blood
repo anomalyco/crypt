@@ -293,6 +293,9 @@ pub service MailWire {
     /// certificate chain against the system's trust anchors and the certificate's name against
     /// `host`. Returns the connection's number, never 0.
     fn open(host: str, port: u16, timeout_ms: u64) -> u64 fails { WireFault }
+    /// As `open` on port 443 for a public-IP-only host: every resolved address must be public, and
+    /// the transport dials only an address it checked while verifying the certificate for `host`.
+    fn open_picture(host: str, timeout_ms: u64) -> u64 fails { WireFault }
     /// Connect to `host`:`port`, complete the strict SMTP STARTTLS prelude (220/EHLO/STARTTLS/220
     /// with no trailing plaintext bytes), and complete a verified TLS 1.2+ handshake.
     fn open_smtp_starttls(host: str, port: u16, timeout_ms: u64) -> u64 fails { WireFault }
@@ -347,6 +350,13 @@ pub layer NativeMailWire: MailWire needs { NativeMail } {
         if port == 0 { fail .Invalid }
         let status: u32 = WIRE_OK
         let conn: u64 = NativeMail.open(name, port.to_u64(), timeout_ms, mut status)
+        if conn == 0 { fail wire_fault(status) }
+        conn
+    }
+    fn open_picture(host: str, timeout_ms: u64) -> u64 fails { WireFault } {
+        let .Some(name) = wire_host(host) else { fail .Invalid }
+        let status: u32 = WIRE_OK
+        let conn: u64 = NativeMail.open_picture(name, timeout_ms, mut status)
         if conn == 0 { fail wire_fault(status) }
         conn
     }

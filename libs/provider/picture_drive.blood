@@ -235,29 +235,42 @@ fn pictured_read(conn: u64, cap: u64, wire: WireLimits, by: u64) -> PicturedAnsw
     .Picture(body)
 }
 
-fn public_https_once(at: PictureTarget, bearer: str, accept: str, cap: u64, by: u64) -> PicturedAnswer
-    needs { NativeMail, MailWire, std.sys.Clock } fails { ProviderError } {
+/// Options for `fetch_public_get`: one bounded HTTPS GET on port 443 to a public-IP-only host.
+pub struct PublicGet {
+    accept: str = "*/*"
+    user_agent: str = "Crypt/0.2"
+    bearer: str = ""
+    max_bytes: u64 = 0
+    max_redirects: u64 = 0
+    connect_ms: u64 = 8000
+    total_ms: u64 = 15000
+}
+
+fn public_https_once(at: PictureTarget, bearer: str, accept: str, user_agent: str,
+                     cap: u64, connect_ms: u64, total_ms: u64, by: u64) -> PicturedAnswer
+    needs { MailWire, std.sys.Clock } fails { ProviderError } {
     if !pictured_target(at.target) { fail .Provider(ProviderFailure.local(.Refused, "fetchRefused")) }
     let .Some(host) = wire_host(at.host) else {
         fail .Provider(ProviderFailure.local(.Refused, "fetchRefused"))
     }
     if bearer.len() > 0 && !wire_token_ok(bearer) { fail .Authorization }
-    let wire: WireLimits = WireLimits { connect_ms: PICTURED_CONNECT_MS, write_ms: PICTURED_TOTAL_MS, idle_ms: PICTURED_TOTAL_MS, total_ms: PICTURED_TOTAL_MS }
+    let wire: WireLimits = WireLimits { connect_ms, write_ms: total_ms, idle_ms: total_ms, total_ms }
     let wait: u64 = wire_wait_ms(std.sys.Clock.now(), by, wire.connect_ms)
     if wait == 0 { fail wire_error(WireFault.Timeout) }
-    let status: u32 = WIRE_OK
-    let conn: u64 = NativeMail.open_picture(host, wait, mut status)
-    if conn == 0 { fail wire_error(wire_fault(status)) }
+    let conn: u64 = try { MailWire.open_picture(host, wait)? } catch { f => fail wire_error(f) }
     defer { MailWire.close(conn) }
 
+    let ua: str = if user_agent.len() > 0 { user_agent.clone() } else { "Crypt/0.2" }
     let acc: str = if accept.len() > 0 { accept.clone() } else { "*/*" }
-    let need: u64 = 128 + at.target.len() + host.len() + acc.len() + bearer.len()
+    let need: u64 = 128 + at.target.len() + host.len() + ua.len() + acc.len() + bearer.len()
     let out: Vec<u8> = Vec.with_capacity(need)
     out.push_bytes(b"GET ")
     out.push_bytes(at.target)
     out.push_bytes(b" HTTP/1.1\r\nHost: ")
     out.push_bytes(host)
-    out.push_bytes(b"\r\nUser-Agent: Crypt/0.2\r\nAccept: ")
+    out.push_bytes(b"\r\nUser-Agent: ")
+    out.push_bytes(ua)
+    out.push_bytes(b"\r\nAccept: ")
     out.push_bytes(acc)
     out.push_bytes(b"\r\nAccept-Encoding: identity\r\nConnection: close\r\n")
     if bearer.len() > 0 {
@@ -268,7 +281,8 @@ fn public_https_once(at: PictureTarget, bearer: str, accept: str, cap: u64, by: 
     out.push_bytes(b"\r\n")
     try { wire_send_wiped(conn, mut out, wire, by)? } catch { f => fail wire_error(f) }
 
-    let most: u64 = cap + PICTURED_HEAD_MAX + http.MAX_REPLY_HEAD + WIRE_READ_MAX
+    let overhead: u64 = PICTURED_HEAD_MAX + http.MAX_REPLY_HEAD + WIRE_READ_MAX
+    let most: u64 = if cap > std.u64.MAX - overhead { std.u64.MAX } else { cap + overhead }
     let taken: u64 = 0
     let opening: http.Reader = http.Reader.new(0, true)
     while pictured_status(opening) == 0 {
@@ -318,21 +332,26 @@ fn public_https_parse(url: str) -> Option<PictureTarget> {
     .Some(PictureTarget { host, target: u.target.clone() })
 }
 
-/// Perform an HTTPS GET to a public-IP-only host on port 443 with an optional bearer token.
-/// Preserves exact query strings (e.g. presigned download URLs) and strips `bearer` on any
-/// redirect (at most `max_redirects`).
-pub fn fetch_public_bytes(url: str, bearer: str, accept: str, max_bytes: u64, max_redirects: u64) -> Vec<u8>
-    needs { NativeMail, MailWire, std.sys.Clock } fails { ProviderError } {
-    if max_bytes == 0 { fail .Limit }
+/// Perform an HTTPS GET to a public-IP-only host on port 443 via `MailWire.open_picture`.
+/// Validates `accept` and `user_agent` against control bytes, preserves exact query strings,
+/// and strips `bearer` on any redirect (capped at 3 hops).
+pub fn fetch_public_get(url: str, opts: PublicGet) -> Vec<u8>
+    needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    if opts.max_bytes == 0 { fail .Limit }
+    if opts.connect_ms == 0 || opts.total_ms == 0 { fail wire_error(WireFault.Timeout) }
+    if !dav_header_clean(opts.accept, 256) || !dav_header_clean(opts.user_agent, 256) {
+        fail .Provider(ProviderFailure.local(.InvalidRequest, "fetchHeader"))
+    }
     let .Some(first) = public_https_parse(url) else {
         fail .Provider(ProviderFailure.local(.Refused, "fetchRefused"))
     }
     let at: PictureTarget = first
-    let tok: str = bearer.clone()
-    let hops: u64 = if max_redirects > 3 { 3 } else { max_redirects }
-    let by: u64 = wire_deadline(std.sys.Clock.now(), PICTURED_TOTAL_MS)
+    let tok: str = opts.bearer.clone()
+    let hops: u64 = if opts.max_redirects > 3 { 3 } else { opts.max_redirects }
+    let by: u64 = wire_deadline(std.sys.Clock.now(), opts.total_ms)
     for hop in 0..hops + 1 {
-        let ans: PicturedAnswer = public_https_once(at, tok, accept, max_bytes, by)?
+        let ans: PicturedAnswer = public_https_once(
+            at, tok, opts.accept, opts.user_agent, opts.max_bytes, opts.connect_ms, opts.total_ms, by)?
         match move ans {
             .Picture(bytes) => return bytes,
             .Moved(location) => {
@@ -352,6 +371,22 @@ pub fn fetch_public_bytes(url: str, bearer: str, accept: str, max_bytes: u64, ma
         }
     }
     fail .Limit
+}
+
+/// Perform an HTTPS GET to a public-IP-only host on port 443 with an optional bearer token.
+/// Preserves exact query strings (e.g. presigned download URLs) and strips `bearer` on any
+/// redirect (at most `max_redirects`).
+pub fn fetch_public_bytes(url: str, bearer: str, accept: str, max_bytes: u64, max_redirects: u64) -> Vec<u8>
+    needs { NativeMail, MailWire, std.sys.Clock } fails { ProviderError } {
+    fetch_public_get(url, PublicGet {
+        accept: accept.clone(),
+        user_agent: "Crypt/0.2",
+        bearer: bearer.clone(),
+        max_bytes,
+        max_redirects,
+        connect_ms: PICTURED_CONNECT_MS,
+        total_ms: PICTURED_TOTAL_MS,
+    })?
 }
 
 fn dav_parse_url(url: str) -> Option<(str, u16, str)> {

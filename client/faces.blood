@@ -274,24 +274,21 @@ pub fn face_lookup_contacts(email: str) -> (str, Vec<u8>) needs { NativeBg } {
 /// Fetches a Gravatar image over HTTPS (no redirects, no private IPs, bounded to 256 KiB).
 /// Safe to call only when `prefs.gravatar == true` and never in `--capture` or `--demo`.
 pub fn face_fetch_gravatar(email: str) -> Option<Vec<u8>>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
+    needs { provider.MailWire, std.sys.Clock } {
     let url = face_gravatar_url(email)
     if url == "" { return .None }
-    let cfg = http.ClientFetchConfig { allow_http: false, allow_private_ips: false }
-    let reply = try {
-        let headers = http.ClientHeaders.new()
-        headers.set("Accept", "image/png, image/jpeg, image/webp, image/gif")?
-        headers.set("User-Agent", "crypt/0.3.3")?
-        let req = http.ClientRequest {
-            method: http.Method.Get,
-            url,
-            headers,
-            timeout: http.ClientTimeout { connect_ms: 5000, headers_ms: 5000, total_ms: 5000, idle_ms: 5000 },
-            max_response_bytes: FACE_IMG_MAX,
-        }
-        provide { http.DnsLookup, http.ClientFetch(cfg) } { http.Client.execute(req)? }
+    let opts = provider.PublicGet {
+        accept: "image/png, image/jpeg, image/webp, image/gif",
+        user_agent: "crypt/${APP_VERSION_DEFAULT}",
+        max_bytes: FACE_IMG_MAX,
+        max_redirects: 0,
+        connect_ms: 5_000,
+        total_ms: 5_000,
+    }
+    let body = try {
+        provider.fetch_public_get(url, opts)?
     } catch { _ => return .None }
-    if reply.status != 200 || reply.body.len() == 0 || reply.body.len() > FACE_IMG_MAX { return .None }
-    if letter.pic_probe(reply.body) is .None { return .None }
-    .Some(reply.body)
+    if body.len() == 0 || body.len() > FACE_IMG_MAX { return .None }
+    if letter.pic_probe(body) is .None { return .None }
+    .Some(body)
 }
