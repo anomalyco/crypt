@@ -203,7 +203,7 @@ priv fn ctrl_parse_pref_patch(args: std.json.Value) -> Result<PrefPatch, str> {
         return .Ok(.AutoArchiveSignin { on })
     }
     let ok = match key {
-        "dark" | "split" | "group_feed" | "code_done_on_copy" | "split_inbox" | "show_empty_tabs" | "alerts" | "menu_bar"
+        "dark" | "split" | "group_feed" | "code_done_on_copy" | "split_inbox" | "show_empty_tabs" | "advance_newer" | "alerts" | "menu_bar"
         | "keep_running" | "auto_sync" | "contact_pictures" | "gravatar" | "sidebar"
         | "sidebar_all" => val is .Bool { .. }
         "density" | "split_width" => val is .Number { .. }
@@ -667,7 +667,7 @@ priv fn ctrl_read_preferences(tx: std.sync.Sink<Work>, rx: std.sync.Channel<Mail
     } else {
         // Scoped clients receive only global non-account-bearing preferences (no signatures, snippets, spaces, or session ids).
         out.obj()
-        for k in ["dark", "density", "split", "split_width", "group_feed", "code_done_on_copy", "split_inbox", "show_empty_tabs", "layout", "auto_sync", "keep_running", "contact_pictures", "gravatar", "update_channel"] {
+        for k in ["dark", "density", "split", "split_width", "group_feed", "code_done_on_copy", "split_inbox", "show_empty_tabs", "advance_newer", "layout", "auto_sync", "keep_running", "contact_pictures", "gravatar", "update_channel"] {
             if mcpc_has(src_prefs, k) {
                 out.key(k)
                 mcpc_write_scrubbed(mut out, field(src_prefs, k))

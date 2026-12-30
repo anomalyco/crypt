@@ -1375,3 +1375,55 @@ test "split_inbox off requests a single flat inbox list, keeps saved tabs, and r
     prefs_decode_value(mut decoded, json_value(prefs_encode(s.prefs)))
     assert !decoded.split_inbox
 }
+
+test "advance_newer moves to the next newer conversation when archiving an open email (#149)" {
+    let s = Shell {}
+    s.list.scope = "@inboxes"
+    s.list.loaded = true
+    s.list.total = 3
+    s.rows = [
+        Row { kind: RowKind.Heading, subject: "Today" },
+        Row { kind: RowKind.Thread, key: Key { account: "a", id: "newest" }, subject: "newest" },
+        Row { kind: RowKind.Thread, key: Key { account: "a", id: "middle" }, subject: "middle" },
+        Row { kind: RowKind.Thread, key: Key { account: "a", id: "oldest" }, subject: "oldest" },
+    ]
+    s.feed.cursor = 2
+    s.feed.cursor_key = Key { account: "a", id: "middle" }
+    s.reader.open = true
+    s.reader.key = Key { account: "a", id: "middle" }
+
+    // Default is off (omitted from JSON) and moves to the older conversation.
+    assert !s.prefs.advance_newer
+    assert !prefs_encode(s.prefs).contains("advance_newer")
+    red_mail(mut s, .Archive)
+    assert s.reader.open && s.reader.key.id == "oldest"
+
+    // With advance_newer on, archiving "middle" opens "newest" (skipping headings).
+    let s2 = Shell {}
+    s2.list.scope = "@inboxes"
+    s2.list.loaded = true
+    s2.list.total = 3
+    s2.rows = [
+        Row { kind: RowKind.Heading, subject: "Today" },
+        Row { kind: RowKind.Thread, key: Key { account: "a", id: "newest" }, subject: "newest" },
+        Row { kind: RowKind.Heading, subject: "Yesterday" },
+        Row { kind: RowKind.Thread, key: Key { account: "a", id: "middle" }, subject: "middle" },
+        Row { kind: RowKind.Thread, key: Key { account: "a", id: "oldest" }, subject: "oldest" },
+    ]
+    let _ = reduce(mut s2, .SetAdvanceNewer { on: true })
+    assert s2.prefs.advance_newer
+    s2.feed.cursor = 3
+    s2.feed.cursor_key = Key { account: "a", id: "middle" }
+    s2.reader.open = true
+    s2.reader.key = Key { account: "a", id: "middle" }
+    red_mail(mut s2, .Archive)
+    assert s2.reader.open && s2.reader.key.id == "newest"
+
+    // Archiving the newest conversation falls back to the remaining older one.
+    red_mail(mut s2, .Archive)
+    assert s2.reader.open && s2.reader.key.id == "oldest"
+
+    let decoded = Prefs {}
+    prefs_decode_value(mut decoded, json_value(prefs_encode(s2.prefs)))
+    assert decoded.advance_newer
+}

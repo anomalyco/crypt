@@ -836,6 +836,8 @@ pub struct Prefs {
     split_inbox: bool = true
     /// Keep saved-search inbox tabs visible even when they match no mail (inbox_tabs.blood).
     show_empty_tabs: bool = false
+    /// After archiving or removing an open conversation, open the next newer one instead of older.
+    advance_newer: bool = false
 }
 
 /// Progress of an in-flight non-inbox IMAP folder read (mailboxes.blood).
@@ -1311,6 +1313,7 @@ pub enum Act {
     SetSplit { on: bool }
     SetSplitInbox { on: bool }
     SetShowEmptyTabs { on: bool }
+    SetAdvanceNewer { on: bool }
     SetLayout { which: UiKind }
     Automatic { on: bool }
     /// The theme, the accent, and the way back to how the appearance came (appearance.blood

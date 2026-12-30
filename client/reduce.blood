@@ -428,6 +428,18 @@ fn red_target(mut s: Shell) -> Option<u64> {
     .Some(i)
 }
 
+/// The nearest conversation above `at` (newer in the newest-first list), if any.
+priv fn red_newer_key(s: Shell, at: u64) -> Key {
+    let j = at
+    while j > 0 {
+        j -= 1
+        if s.rows[j].kind == RowKind.Thread && !s.rows[j].key.none() {
+            return s.rows[j].key.clone()
+        }
+    }
+    Key {}
+}
+
 fn red_mail(mut s: Shell, verb: Verb) {
     // Picked conversations are acted on together, as one action (triage_acts.blood).
     if s.picking() {
@@ -443,6 +455,7 @@ fn red_mail(mut s: Shell, verb: Verb) {
     let take = deed_leaves(s, deed)
     // The conversation being read leaves with its row: reading goes on to the one that takes its place.
     let read_on = take && s.reader.open && s.reader.key.same(key)
+    let newer = if read_on && s.prefs.advance_newer { red_newer_key(s, i) } else { Key {} }
     let ticket = s.next_ticket
     s.next_ticket += 1
     let words = red_words(verb)
@@ -460,6 +473,12 @@ fn red_mail(mut s: Shell, verb: Verb) {
     request(mut s, .Mail { key, verb, ticket })
     s.say(words, .Quiet, "Undo", .Undo, 5000)
     if read_on {
+        if !newer.none() {
+            if s.row_of(newer) is .Some(ni) {
+                s.feed.cursor = ni
+                s.feed.cursor_key = newer
+            }
+        }
         if s.cursor_row() is .Some(_) { red_open(mut s) } else { red_leave(mut s) }
     }
 }
@@ -1410,6 +1429,10 @@ pub fn reduce(mut s: Shell, act: Act) -> Cmd<Act> {
                 }
                 if s.palette.open && s.palette.mode == PaletteMode.Tabs { palette_refresh(mut s) }
             }
+        }
+        .SetAdvanceNewer { on } => {
+            s.prefs.advance_newer = on
+            s.native.prefs_dirty = true
         }
         .SetShowEmptyTabs { on } => {
             s.prefs.show_empty_tabs = on
