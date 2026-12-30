@@ -854,7 +854,7 @@ pub fn desktop(l: Launch, settings: str, connected: Vec<str>, authorized: Vec<st
         // off the tabs (inbox_tabs.blood).
         if s.tab_desk.changed {
             s.tab_desk.changed = false
-            flush_settings(mut cfg_store, mut s, mut w, "Couldn’t save the pinned tabs.")
+            flush_settings(mut cfg_store, mut s, mut w, "Couldn’t save tab settings.")
         }
         // The person's shortcuts are kept as soon as one changes (keymap_acts.blood).
         if s.keydesk.changed {

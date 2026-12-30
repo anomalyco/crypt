@@ -832,6 +832,8 @@ pub struct Prefs {
     update_channel: str = "stable"
     /// Archive a sign-in code conversation once its code is copied (code_strip.blood).
     code_done_on_copy: bool = false
+    /// Keep saved-search inbox tabs visible even when they match no mail (inbox_tabs.blood).
+    show_empty_tabs: bool = false
 }
 
 @derive(Copy)
@@ -1294,6 +1296,7 @@ pub enum Act {
     SetDark { on: bool }
     SetDensity { level: u8 }
     SetSplit { on: bool }
+    SetShowEmptyTabs { on: bool }
     SetLayout { which: UiKind }
     Automatic { on: bool }
     /// The theme, the accent, and the way back to how the appearance came (appearance.blood

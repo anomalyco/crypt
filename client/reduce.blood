@@ -1397,6 +1397,11 @@ pub fn reduce(mut s: Shell, act: Act) -> Cmd<Act> {
             s.prefs.split = on
             red_resize(mut s)
         }
+        .SetShowEmptyTabs { on } => {
+            s.prefs.show_empty_tabs = on
+            s.tab_desk.changed = true
+            if s.palette.open && s.palette.mode == PaletteMode.Tabs { palette_refresh(mut s) }
+        }
         .SetLayout { which } => {
             if s.prefs.layout != which {
                 s.prefs.layout = which

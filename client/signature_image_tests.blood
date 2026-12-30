@@ -1304,3 +1304,32 @@ test "a first sync paused for another account goes on from the messages it store
         assert post.sync_progress(mut db, "g", "")?.checkpoint == "5"
     }
 }
+
+test "show_empty_tabs keeps empty saved-search tabs visible in order and round-trips in prefs" {
+    let s = Shell {}
+    s.list.scope = "@inboxes"
+    s.list.loaded = true
+    s.list.tab = "important"
+    s.list.tabs.push(Tab { id: "important", name: "Important", unread: 1 })
+    s.find.saved.push(SavedSearch { id: "s1", name: "Receipts", query: "receipt" })
+    s.find.saved.push(SavedSearch { id: "s2", name: "Travel", query: "flight" })
+    s.tab_desk.count_home = "@inboxes"
+    s.tab_desk.counted = true
+    s.tab_desk.counts.push(TabTally { id: "s1", name: "Receipts", total: 0, unread: 0 })
+    s.tab_desk.counts.push(TabTally { id: "s2", name: "Travel", total: 2, unread: 1 })
+
+    // Default hides empty saved-search tabs that are not currently open, and omits the key.
+    let hidden = tabs_list(s)
+    assert hidden.len() == 2 && hidden[0].id == "important" && hidden[1].id == "s2"
+    assert !prefs_encode(s.prefs).contains("show_empty_tabs")
+
+    // Enabling keeps empty saved-search tabs in their configured order and persists.
+    let _ = reduce(mut s, .SetShowEmptyTabs { on: true })
+    assert s.prefs.show_empty_tabs && s.tab_desk.changed
+    let shown = tabs_list(s)
+    assert shown.len() == 3 && shown[0].id == "important" && shown[1].id == "s1" && shown[2].id == "s2"
+
+    let decoded = Prefs {}
+    prefs_decode_value(mut decoded, json_value(prefs_encode(s.prefs)))
+    assert decoded.show_empty_tabs
+}

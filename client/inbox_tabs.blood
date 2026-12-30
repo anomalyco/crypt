@@ -247,8 +247,9 @@ pub fn tabs_list(s: Shell) -> Vec<BandTab> {
                 }
             }
         }
-        // A saved search with nothing in this inbox hides unless it is the one on screen.
-        if empty && !on { continue }
+        // A saved search with nothing in this inbox hides unless it is the one on screen
+        // or the person chose to keep empty tabs visible.
+        if empty && !on && !s.prefs.show_empty_tabs { continue }
         rest.push(BandTab { kind: TabKind.Saved, id: item.id.clone(), name: item.name.clone(), unread, on })
     }
     for i in pins {
