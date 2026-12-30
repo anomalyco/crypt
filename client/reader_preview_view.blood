@@ -12,11 +12,11 @@ namespace crypt
 /// key that asks where to save it.
 pub fn reader_preview_band(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     let full = reader_preview_name(s)
-    let room = ui.nonneg_f32(m.tray.w - m.band_extra - TEXT_X - END_X + 8.0 - 12.0 - PANE_KEY) * SLV_NAME_FIT
+    let room = ui.nonneg_f32(m.tray.w - m.band_extra - m.band_trail - TEXT_X - END_X + 8.0 - 12.0 - PANE_KEY) * SLV_NAME_FIT
     let name = middle_fit(full, pane_guess_w(full, PT_TAB), room)
     let band = v.open_row("band", ui.Box { w: .Fill, h: .Fixed(BAND), gap: 0.0, align: .Center })
     paper.v_pad(mut v, insets(m.tray.x + m.band_extra + DOT_X - PANE_KEY / 2.0, 0.0,
-        ui.nonneg_f32(m.width - (m.tray.x + m.tray.w - END_X + 8.0)), 0.0))
+        ui.nonneg_f32(m.width - (m.tray.x + m.tray.w - END_X + 8.0)) + m.band_trail, 0.0))
     let _ = pane_key(mut v, s, k, "back", "chevron.left", 15.0, "Back to conversation",
         Act.Preview { act: PreviewAct.Close })
     v.spacer("lead", .Fixed(TEXT_X - DOT_X - PANE_KEY / 2.0), .Fill)

@@ -244,7 +244,7 @@ fn pane_band(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     }
     let band = v.open_row("band", ui.Box { w: .Fill, h: .Fixed(BAND), gap: 0.0, align: .Center })
     paper.v_pad(mut v, insets(m.tray.x + m.band_extra + DOT_X - PANE_KEY / 2.0, 0.0,
-        ui.nonneg_f32(m.width - (m.tray.x + m.tray.w - END_X + 8.0)), 0.0))
+        ui.nonneg_f32(m.width - (m.tray.x + m.tray.w - END_X + 8.0)) + m.band_trail, 0.0))
     if s.draft.open || reading {
         let _ = pane_key(mut v, s, k, "back", "chevron.left", 15.0, "Back", Act.Back)
     } else {
@@ -346,7 +346,7 @@ fn pane_band_end(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     if s.draft.open { return }
     v.spacer("air", .Fixed(12.0), .Fill)
     if s.reader.open && !s.picking() { pane_acts(mut v, s, k, m) }
-    let said = if m.tray.w - m.band_extra >= 650.0 && !s.picking() { pane_band_words(s) } else { "" }
+    let said = if m.tray.w - m.band_extra - m.band_trail >= 650.0 && !s.picking() { pane_band_words(s) } else { "" }
     if said != "" {
         label(mut v, "count", said, font(PT_META, ui.FACE_REGULAR), k.faint)
         v.spacer("gap", .Fixed(10.0), .Fill)

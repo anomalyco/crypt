@@ -57,7 +57,7 @@ fn ui_mail_band(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     if m.nav > 0.0 {
         let lead_pad = std.num.max<f32>(GUTTER + 14.0, s.controls_end + 8.0)
         let brand_w = ui.nonneg_f32(m.tray.x - lead_pad - 8.0)
-        let right_pad = GUTTER + 10.0
+        let right_pad = std.num.max<f32>(GUTTER + 10.0, s.controls_trail)
         paper.v_pad(mut v, insets(lead_pad, 0.0, right_pad, 0.0))
         let brand = v.open_row("brand", ui.Box { w: .Fixed(brand_w), h: .Fill, gap: 0.0, align: .Center })
         if brand_w >= 48.0 {
@@ -66,7 +66,7 @@ fn ui_mail_band(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
         v.end(move brand)
         v.spacer("brand_gap", .Fixed(8.0), .Fill)
 
-        let over_tray = ui.nonneg_f32(m.tray.w - 10.0)
+        let over_tray = ui.nonneg_f32(m.width - m.tray.x - right_pad)
         let search_w = std.num.min<f32>(MAIL_SEARCH_MAX, ui.nonneg_f32(over_tray - PANE_KEY - 32.0))
         let side = ui.nonneg_f32((over_tray - search_w) * 0.5)
         let trail_need = PANE_KEY + 12.0
@@ -78,7 +78,7 @@ fn ui_mail_band(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
         let _ = pane_key(mut v, s, k, "prefs", "gearshape", 15.0, "Settings", Act.PrefsOpen)
     } else {
         let lead_pad = std.num.max<f32>(GUTTER + 6.0, s.controls_end + 8.0)
-        let right_pad = GUTTER + 10.0
+        let right_pad = std.num.max<f32>(GUTTER + 10.0, s.controls_trail)
         let usable = ui.nonneg_f32(m.width - lead_pad - right_pad)
         let can_compose = nav_writes(s)
         let show_compose_text = can_compose && usable >= 480.0

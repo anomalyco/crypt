@@ -84,7 +84,7 @@ fn cl_tabs(s: Shell, k: Look, tabs: Vec<BandTab>, wide: f32, mut v: ui.View<Act>
 /// and Settings on the right.
 fn ui_classic_band(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     let left_pad = std.num.max<f32>(14.0, s.controls_end + 4.0)
-    let right_pad: f32 = 14.0
+    let right_pad: f32 = std.num.max<f32>(14.0, s.controls_trail)
     let usable = ui.nonneg_f32(m.width - left_pad - right_pad)
     let tabs = tabs_list(s)
     let n = tabs.len()

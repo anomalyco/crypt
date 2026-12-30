@@ -971,8 +971,10 @@ pub struct Shell {
     /// `blur_next` asks it to take the keys off every control instead.
     focus_next: ui.Id = ui.NO_KEY
     blur_next: bool = false
-    /// Left edge available to Blood controls beside the native window buttons.
+    /// Left edge available to Blood controls beside the native window buttons (macOS).
     controls_end: f32 = 0.0
+    /// Right margin reserved for host-drawn caption buttons in the unified title bar (Windows).
+    controls_trail: f32 = 0.0
     /// The host can scale its window, so a text size is offered: its row in Settings, its
     /// commands and its keys (text_size_view.blood). The host says so once its window is open
     /// (host.blood); a host that cannot is shown no control for a size it would not take.

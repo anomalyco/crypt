@@ -367,3 +367,53 @@ test "compact Zen and narrow Wide bars keep issue actions and avoid truncating u
     assert middle_fit("👨🏽‍👩🏽‍👧🏽‍👦🏽abcd", 100.0, 90.0) == "👨🏽‍👩🏽‍👧🏽‍👦🏽…d"
     assert middle_fit("abcdef👨‍👩‍👧‍👦", 100.0, 90.0) == "abc…👨‍👩‍👧‍👦"
 }
+
+test "Windows trailing caption-button inset keeps top-bar controls clear across all layouts (#203)" {
+    let layouts = [UiKind.Zen, UiKind.Classic, UiKind.Mail]
+    let widths: [f32; 3] = [1260.0, 900.0, 640.0]
+    let caption_w: f32 = 138.0 // 3 * WIN_CAPTION_BTN_W (46 pt) in pkg/ui/win/shell_win.c
+    for layout in layouts {
+        for vw in widths {
+            for mode in 0..3u64 {
+                let app = TmApp {}
+                app.s.vw = vw
+                app.s.vh = 720.0
+                app.s.controls_trail = WIN_CONTROLS_TRAIL
+                app.s.prefs.layout = layout
+                app.s.dir.loaded = true
+                app.s.dir.accounts = [Account { id: "a", name: "Personal" }]
+                app.s.list.scope = "@inboxes"
+                app.s.list.title = "All inboxes"
+                app.s.list.loaded = true
+                app.s.list.tab = "important"
+                app.s.list.tabs = [
+                    Tab { id: "important", name: "Important", unread: 3 }
+                    Tab { id: "feed", name: "Feed", unread: 1 }
+                    Tab { id: "other", name: "Other", unread: 0 }
+                ]
+                if mode == 1 { app.s.search.open = true }
+                if mode == 2 {
+                    app.s.reader.open = true
+                    app.s.reader.key = Key { account: "a", id: "t1" }
+                }
+                let w = tm_render(app)
+                let prefs_direct = root_id().child("frame").child("band").child("prefs")
+                let prefs_keys = root_id().child("frame").child("band").child("keys").child("prefs")
+                let found_prefs = false
+                let n = w.slab.v.decl.id.len()
+                for i in 0..n {
+                    let id = w.slab.v.decl.id[i]
+                    let r = w.slab.laid.target[i]
+                    if id == prefs_direct || id == prefs_keys {
+                        found_prefs = true
+                        assert r.x + r.w <= vw - caption_w
+                    }
+                    if r.y < BAND && r.h > 0.0 && r.w > 0.0 && (w.slab.v.decl.kind[i] is ui.engine.Kind.Button) {
+                        assert r.x + r.w <= vw - caption_w
+                    }
+                }
+                assert found_prefs
+            }
+        }
+    }
+}

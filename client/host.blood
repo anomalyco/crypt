@@ -796,6 +796,9 @@ pub fn desktop(l: Launch, settings: str, connected: Vec<str>, authorized: Vec<st
     // The full-size content view extends behind the unified title bar. Keep ten points
     // beyond the rightmost traffic light; headless captures have no window buttons.
     if std.os.macos() { s.controls_end = 89.0 }
+    // On Windows, pkg/ui draws and hit-tests Minimize, Maximize/Restore, and Close in the
+    // rightmost 3 * 46 logical points (already scaled by DPI and ui_scale via effective_scale).
+    if std.os.windows() { s.controls_trail = WIN_CONTROLS_TRAIL }
     let resize_cursor = false
     // What the menu bar was last told of its commands (native.blood `menu_sync`).
     let bar = BarMasks {}

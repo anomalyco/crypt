@@ -29,7 +29,7 @@ pub fn shelf_band(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     }
     let band = v.open_row("band", ui.Box { w: .Fill, h: .Fixed(BAND), gap: 0.0, align: .Center })
     paper.v_pad(mut v, insets(m.tray.x + m.band_extra + DOT_X - PANE_KEY / 2.0, 0.0,
-        ui.nonneg_f32(m.width - (m.tray.x + m.tray.w - END_X + 8.0)), 0.0))
+        ui.nonneg_f32(m.width - (m.tray.x + m.tray.w - END_X + 8.0)) + m.band_trail, 0.0))
     let _ = pane_key(mut v, s, k, "back", "chevron.left", 15.0, "Back", Act.Back)
     v.spacer("lead", .Fixed(TEXT_X - DOT_X - PANE_KEY / 2.0), .Fill)
     if s.shelf.conversation.none() {

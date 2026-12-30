@@ -156,9 +156,14 @@ pub fn tray_id() -> ui.Id { root_id().child("frame").child("body").child("tray")
 
 /// Where the panes are, from the window's size and what is open. Pure: `Shell.draw`, `prepare`
 /// and `host_input` all read the same numbers, so what is drawn is what the pointer hits.
+/// Windows unified-toolbar caption buttons in `pkg/ui/win/shell_win.c`: 3 * 46 pt
+/// (Minimize, Maximize/Restore, Close, in `effective_scale` logical points) plus 8 pt gap.
+pub const WIN_CONTROLS_TRAIL: f32 = 146.0
+
 @derive(Copy)
 pub struct Metrics {
     band_extra: f32
+    band_trail: f32
     width: f32
     height: f32
     /// The sidebar's width while it stands at the window's start, else 0 (leftnav.blood). The
@@ -207,7 +212,9 @@ pub fn metrics(s: Shell) -> Metrics {
         ui.Rect.new(tray.x + list_w, tray.y, ui.nonneg_f32(tray.w - list_w), tray.h)
     } else { tray }
     let band_extra = ui.nonneg_f32(s.controls_end - (tray.x + DOT_X - PANE_KEY / 2.0))
-    Metrics { band_extra, nav, width, height, tray, split, list_shown, list, reader_shown: reading || split, reader }
+    let band_right = ui.nonneg_f32(width - (tray.x + tray.w - END_X + 8.0))
+    let band_trail = ui.nonneg_f32(s.controls_trail - band_right)
+    Metrics { band_extra, band_trail, nav, width, height, tray, split, list_shown, list, reader_shown: reading || split, reader }
 }
 
 pub fn font(pt: f32, face: u8) -> ui.Font { ui.Font.sized(pt, ui_face(face)) }

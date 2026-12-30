@@ -209,6 +209,8 @@ fn band_picker(s: Shell, k: Look, tabs: Vec<BandTab>, room: f32, mut v: ui.View<
 fn band_mail(s: Shell, k: Look, m: Metrics, mut v: ui.View<Act>) {
     let inset: f32 = if m.tray.w >= 460.0 { 16.0 } else { 4.0 }
     let extra = ui.nonneg_f32(s.controls_end - (m.tray.x + inset))
+    let base_right = ui.nonneg_f32(m.width - m.tray.x - m.tray.w + inset)
+    let trail_extra = ui.nonneg_f32(s.controls_trail - base_right)
     let available = ui.nonneg_f32(m.tray.w - 2.0 * inset)
     let tabs = tabs_list(s)
     let n = tabs.len()
@@ -220,11 +222,11 @@ fn band_mail(s: Shell, k: Look, m: Metrics, mut v: ui.View<Act>) {
     let actions: f32 = if m.split && s.reader.open && !s.picking() { 182.0 } else { 0.0 }
     let trail = actions + PANE_KEY
     let side = ui.nonneg_f32((available - track) / 2.0)
-    let raw_shared = ui.nonneg_f32(available - extra - trail)
+    let raw_shared = ui.nonneg_f32(available - extra - trail_extra - trail)
     let shared = ui.nonneg_f32(raw_shared - 9.0)
     let (lead_full, lead_min) = band_lead_widths(s, tabs, shared, mut v)
     let side_need = std.num.max<f32>(111.0, lead_min + 3.0)
-    let compact = n > 0 && (side < side_need + extra || side < trail + 6.0)
+    let compact = n > 0 && (side < side_need + extra || side < trail + trail_extra + 6.0)
     let lead_pad: f32 = 3.0
     let gap_reserve: f32 = 9.0
     let end_pad: f32 = 6.0
@@ -249,7 +251,7 @@ fn band_mail(s: Shell, k: Look, m: Metrics, mut v: ui.View<Act>) {
         }
     } else if n == 0 { ui.nonneg_f32(raw_shared - 12.0) } else { side - extra }
     let band = v.open_row("band", ui.Box { w: .Fill, h: .Fixed(BAND), gap: 0.0, align: .Center })
-    paper.v_pad(mut v, insets(m.tray.x + inset + extra, 0.0, ui.nonneg_f32(m.width - m.tray.x - m.tray.w + inset), 0.0))
+    paper.v_pad(mut v, insets(m.tray.x + inset + extra, 0.0, base_right + trail_extra, 0.0))
     let start = v.open_row("start", ui.Box { w: .Fixed(lead), h: .Fill, gap: 0.0, align: .Center })
     band_lead(s, k, tabs, ui.nonneg_f32(lead - lead_pad), mut v)
     v.end(move start)
