@@ -2006,3 +2006,58 @@ test "timed-out IMAP inbox message key is deferred to the tail on retry and clea
     assert pull_deferred_keys(sched, "a").len() == 1
     assert pull_deferred_keys(sched, "a")[0] == "INBOX:7:3"
 }
+
+test "IMAP folder menus and progress decode modified UTF-7 while keeping raw server names (#214)" {
+    let raw_work = "&BCAEMAQxBD4EQgQw-"
+    let raw_sent = "&BB4EQgQ,BEAEMAQyBDsENQQ9BD0ESwQ1-"
+    let s = Shell {}
+    s.dir.accounts = [Account {
+        id: "a", imap: true, address: "u@example.invalid",
+        imap_folders: [
+            ImapFolder { name: raw_work.clone(), role: "custom", box: "a:work", suggested: "", assigned: false },
+            ImapFolder { name: raw_sent.clone(), role: "sent", box: "a:sent", suggested: "", assigned: true },
+        ],
+    }]
+    s.bound_imap = ["a"]
+
+    // ReadFolder picker shows decoded label, matches decoded query, and keeps raw name on the action.
+    s.palette.naming = "a"
+    s.palette.mode = .ReadFolder
+    let table: Vec<PaletteItem> = []
+    let hits: Vec<PalHit> = []
+    imap_menu(s, "Работа", mut table, mut hits)
+    assert hits.len() == 1
+    let item = table[hits[0].at]
+    assert item.title == "Работа"
+    assert item.act is .ReadFolder { account: "a", name } && name == raw_work
+
+    // Role overview and assigned reset show decoded folder names.
+    s.palette.mode = .ImapFolders
+    s.palette.filing = ""
+    table.clear()
+    hits.clear()
+    imap_menu(s, "", mut table, mut hits)
+    let saw_sent = false
+    for it in table {
+        if it.title == "Sent" { assert it.detail == "Отправленные"; saw_sent = true }
+    }
+    assert saw_sent
+
+    s.palette.filing = "sent"
+    table.clear()
+    hits.clear()
+    imap_menu(s, "", mut table, mut hits)
+    assert table.len() == 2
+    assert table[0].title == "Use server default" && table[0].detail == "Отправленные"
+    assert table[1].title == "Работа"
+
+    // Progress line and notices show decoded names while FolderRead sends the raw name.
+    let fp = FolderProgress { account: "a", folder: raw_work.clone(), scope: "", done: 3, total: 10 }
+    assert folder_progress_line(fp) == "Downloading Работа: 3 of 10 messages"
+    let fp0 = FolderProgress { account: "a", folder: raw_work.clone(), scope: "", done: 0, total: 0 }
+    assert folder_progress_line(fp0) == "Checking Работа…"
+    folder_request(mut s, "a", raw_work)
+    assert s.notice.text == "Checking Работа…"
+    folder_finished(mut s, "a", raw_work, "", "", "")
+    assert s.notice.text == "Checked Работа"
+}

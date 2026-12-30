@@ -169,7 +169,7 @@ fn imap_prepare_sync(mut db: sqlite.Db, link: provider.ImapLink, login: SignIn,
         let chosen = folder.name == login.folder || (role is .Inbox && login.folder.eq_ignore_ascii_case("INBOX"))
         let key = if role is .Inbox { "INBOX" } else { post.sha256_hex(folder.name) }
         if chosen { selected = key.clone(); name = folder.name.clone() }
-        places.push(post.Place { key, remote: folder.name.clone(), name: folder.name.clone(), role,
+        places.push(post.Place { key, remote: folder.name.clone(), name: post.imap_utf7_decode(folder.name), role,
             delimiter: .Some(folder.delimiter.clone()), special_use: folder_special_use(folder) })
     }
     if selected == "" || (expect_key != "" && selected != expect_key) {

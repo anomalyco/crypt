@@ -141,3 +141,83 @@ test "sync_places preserves IMAP hierarchy delimiters (dot, NIL, literal slash) 
         assert filing_delimiters(mut db)?.len() == 0
     }
 }
+
+test "IMAP modified UTF-7 folder names decode for display, hints, and re-sync while keeping raw remote (#214)" {
+    assert imap_utf7_decode("INBOX") == "INBOX"
+    assert imap_utf7_decode("&BCAEMAQxBD4EQgQw-") == "Работа"
+    assert imap_utf7_decode("&BB4EQgQ,BEAEMAQyBDsENQQ9BD0ESwQ1-") == "Отправленные"
+    assert imap_utf7_decode("&BCcENQRABD0EPgQyBDgEOgQ4-") == "Черновики"
+    assert imap_utf7_decode("&BCAEPgQ0BDgEQgQ1BDsETA-/&BBQEPgRHBDUEQAQ9BDgEOQ-") == "Родитель/Дочерний"
+    assert imap_utf7_decode("~peter/mail/&U,BTFw-/&ZeVnLIqe-") == "~peter/mail/台北/日本語"
+    assert imap_utf7_decode("R&-D") == "R&D"
+    assert imap_utf7_decode("&-") == "&"
+    assert imap_utf7_decode("&2D3cwQ-") == "📁"
+    assert imap_utf7_decode("Работа") == "Работа"
+    // Malformed sequences stay verbatim without corrupting later valid runs.
+    assert imap_utf7_decode("Tom & Jerry") == "Tom & Jerry"
+    assert imap_utf7_decode("R&D &BCAEMAQxBD4EQgQw-") == "R&D Работа"
+    assert imap_utf7_decode("&unclosed") == "&unclosed"
+    assert imap_utf7_decode("&B-") == "&B-"
+    assert imap_utf7_decode("&BC-") == "&BC-"
+    assert imap_utf7_decode("&2D0-") == "&2D0-"
+    assert imap_utf7_decode("&AAA-") == "&AAA-"
+    assert imap_utf7_decode("&AAB-") == "&AAB-"
+
+    // Suggested roles match decoded and non-ASCII uppercase folder names.
+    assert filing_hint("&BB4EQgQ,BEAEMAQyBDsENQQ9BD0ESwQ1-") == .Some("sent")
+    assert filing_hint("[Gmail]/&BB4EQgQ,BEAEMAQyBDsENQQ9BD0ESwQ1-") == .Some("sent")
+    assert filing_hint("&BCcENQRABD0EPgQyBDgEOgQ4-") == .Some("drafts")
+    assert filing_hint("&BBAEQARFBDgEMg-") == .Some("archive")
+    assert filing_hint("&BBoEPgRABDcEOAQ9BDA-") == .Some("trash")
+    assert filing_hint("&BCEEPwQwBDw-") == .Some("junk")
+    assert filing_hint("&AMk-l&AOk-ments envoy&AOk-s") == .Some("sent")
+    assert filing_hint("ENTWÜRFE") == .Some("drafts")
+    assert filing_hint("WYSŁANE") == .Some("sent")
+    assert filing_hint("&BCAEMAQxBD4EQgQw-") is .None
+
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        init(mut db)?
+        let _ = account_put(mut db, Remote {
+            account: "ru", kind: .Imap, address: "u@example.invalid", owner: "u@example.invalid", name: "RU",
+            imap: Endpoint { host: "imap.example.invalid", port: 993, user: "u" },
+            smtp: Endpoint { host: "smtp.example.invalid", port: 465, user: "u" },
+        }, SY_NOW)?
+
+        let raw_work = "&BCAEMAQxBD4EQgQw-"
+        let raw_sent = "&BB4EQgQ,BEAEMAQyBDsENQQ9BD0ESwQ1-"
+        // Simulate an older sync that stored raw modified UTF-7 in mailboxes.name.
+        let _ = sync_imap_places(mut db, "ru", [
+            Place { key: "INBOX", remote: "INBOX", name: "INBOX", role: .Inbox, delimiter: .Some("/") },
+            Place { key: sha256_hex(raw_work), remote: raw_work.clone(), name: raw_work.clone(), role: .Custom, delimiter: .Some("/") },
+            Place { key: sha256_hex(raw_sent), remote: raw_sent.clone(), name: raw_sent.clone(), role: .Custom, delimiter: .Some("/") },
+        ], SY_NOW)?
+        let work_id = find_text(mut db, "SELECT mailbox FROM places WHERE account='ru' AND remote=?1", [.Text(raw_work.clone())])? ?? ""
+        assert work_id != ""
+        assert find_text(mut db, "SELECT name FROM mailboxes WHERE id=?1", [.Text(work_id.clone())])? == .Some(raw_work.clone())
+
+        // Re-sync with decoded Place.name renames the existing mailbox in place and keeps raw remote.
+        let _ = sync_imap_places(mut db, "ru", [
+            Place { key: "INBOX", remote: "INBOX", name: "INBOX", role: .Inbox, delimiter: .Some("/") },
+            Place { key: sha256_hex(raw_work), remote: raw_work.clone(), name: imap_utf7_decode(raw_work), role: .Custom, delimiter: .Some("/") },
+            Place { key: sha256_hex(raw_sent), remote: raw_sent.clone(), name: imap_utf7_decode(raw_sent), role: .Custom, delimiter: .Some("/") },
+        ], SY_NOW)?
+        assert find_text(mut db, "SELECT name FROM mailboxes WHERE id=?1", [.Text(work_id.clone())])? == .Some("Работа")
+        assert find_text(mut db, "SELECT remote FROM places WHERE account='ru' AND mailbox=?1", [.Text(work_id.clone())])? == .Some(raw_work.clone())
+
+        // Assigning a folder role via filing_set must not revert other decoded mailbox names to raw mUTF-7.
+        let sent_id = find_text(mut db, "SELECT mailbox FROM places WHERE account='ru' AND remote=?1", [.Text(raw_sent.clone())])? ?? ""
+        let f_out = Out.new()
+        let f_args = std.json.decode_value_bytes("{\"account\":\"ru\",\"role\":\"sent\",\"mailbox\":\"${sent_id}\"}", 8) ?? std.json.Value.Null
+        filing_set(mut db, f_args, false, SY_NOW, mut f_out)?
+        assert find_text(mut db, "SELECT name FROM mailboxes WHERE id=?1", [.Text(work_id)])? == .Some("Работа")
+
+        // Resetting the role also restores a decoded display name, not raw mUTF-7.
+        let r_out = Out.new()
+        let r_args = std.json.decode_value_bytes("{\"account\":\"ru\",\"role\":\"sent\",\"mailbox\":null}", 8) ?? std.json.Value.Null
+        filing_set(mut db, r_args, false, SY_NOW, mut r_out)?
+        let sent_box = find_text(mut db, "SELECT mailbox FROM places WHERE account='ru' AND remote=?1", [.Text(raw_sent)])? ?? ""
+        assert find_text(mut db, "SELECT name FROM mailboxes WHERE id=?1", [.Text(sent_box)])? == .Some("Отправленные")
+    }
+}

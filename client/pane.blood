@@ -757,7 +757,7 @@ fn pane_no_mail(mut v: ui.View<Act>, s: Shell, k: Look) {
 const PANE_PROG_W: f32 = 180.0
 
 fn pane_folder_progress(mut v: ui.View<Act>, k: Look, fp: FolderProgress) {
-    let name = first_words(fp.folder, 40)
+    let name = first_words(post.imap_utf7_decode(fp.folder), 40)
     if fp.total == 0 {
         pane_words(mut v, "words", "Checking ${name}…", PT_CONTROL, ui.FACE_REGULAR, k.faint)
         return
