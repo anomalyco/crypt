@@ -2,6 +2,8 @@ namespace crypt
 
 const RAW_LIMIT: u64 = 67_108_864
 pub const AUTOSYNC_PULL_ITEMS: u64 = 32
+/// Per-slice body-fetch cap for preemptible background IMAP folder pulls before rotating.
+pub const AUTOSYNC_BG_FOLDER_ITEMS: u64 = 128
 pub const AUTOSYNC_PULL_CHUNK: u64 = 16
 pub const AUTOSYNC_PULL_CHUNK_BYTES: u64 = 4_194_304
 pub const AUTOSYNC_RESUME_MS: u64 = 2_000
@@ -106,6 +108,14 @@ fn folder_role(folder: provider.ImapFolder) -> post.PlaceRole {
     }
 }
 
+fn folder_special_use(folder: provider.ImapFolder) -> post.ImapSpecialUse {
+    match provider.imap_folder_role(folder) {
+        .All => .All
+        .Flagged => .Flagged
+        _ => .None
+    }
+}
+
 fn skip_visited(mut keys: Vec<str>, key: str) {
     for i in 0..keys.len() {
         if keys[i] == key { let _ = keys.remove(i) ?? ""; break }
@@ -147,7 +157,7 @@ struct ImapListing {
 /// `expect_key` when non-empty so a non-inbox folder never resolves to `INBOX`), and construct the
 /// sans-I/O `ImapSync` flow from stored and unreadable copies.
 fn imap_prepare_sync(mut db: sqlite.Db, link: provider.ImapLink, login: SignIn,
-                     expect_key: str, mut result: Transfer) -> (str, str, provider.ImapSync)
+                     expect_key: str, require_bg_syncable: bool, mut result: Transfer) -> (str, str, provider.ImapSync)
     needs { sqlite.SqliteSys, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
     let places: Vec<post.Place> = []
@@ -159,18 +169,29 @@ fn imap_prepare_sync(mut db: sqlite.Db, link: provider.ImapLink, login: SignIn,
         let chosen = folder.name == login.folder || (role is .Inbox && login.folder.eq_ignore_ascii_case("INBOX"))
         let key = if role is .Inbox { "INBOX" } else { post.sha256_hex(folder.name) }
         if chosen { selected = key.clone(); name = folder.name.clone() }
-        places.push(post.Place { key, remote: folder.name.clone(), name: folder.name.clone(), role, delimiter: .Some(folder.delimiter.clone()) })
+        places.push(post.Place { key, remote: folder.name.clone(), name: folder.name.clone(), role,
+            delimiter: .Some(folder.delimiter.clone()), special_use: folder_special_use(folder) })
     }
-    if selected == "" || (expect_key != "" && selected != expect_key) { fail provider.ProviderError.Gone }
-    result.labels = post.sync_places(mut db, login.account, places, false, wall_ms())?
+    if selected == "" || (expect_key != "" && selected != expect_key) {
+        if places.len() > 0 {
+            result.labels = post.sync_imap_places(mut db, login.account, places, wall_ms())?
+        }
+        fail provider.ProviderError.Gone
+    }
+    result.labels = post.sync_imap_places(mut db, login.account, places, wall_ms())?
+    if require_bg_syncable && !post.imap_place_bg_syncable(mut db, login.account, selected)? {
+        fail provider.ProviderError.Gone
+    }
     let progress = post.sync_progress(mut db, login.account, selected)?
     let known: Vec<provider.ImapSeen> = []
     for row in post.sync_known(mut db, login.account, selected)? {
         known.push(provider.ImapSeen { uid: row.uid, unread: row.unread, starred: row.starred })
     }
-    for key in post.unreadable_known(mut db, login.account, selected)? {
-        if provider.imap_key_parts(key) is .Some(part) && part.validity == progress.validity && part.mailbox_key == selected {
-            known.push(provider.ImapSeen { uid: part.uid, unread: false, starred: false })
+    if progress.validity != 0 {
+        for key in post.unreadable_known(mut db, login.account, selected)? {
+            if provider.imap_key_parts(key) is .Some(part) && part.validity == progress.validity && part.mailbox_key == selected {
+                known.push(provider.ImapSeen { uid: part.uid, unread: false, starred: false })
+            }
         }
     }
     let flow = provider.ImapSync.new(name, selected, imap_resume(progress), known)
@@ -194,10 +215,10 @@ fn imap_finish_sync(mut db: sqlite.Db, login: SignIn, selected: str, name: str,
 
 /// Synchronously run `imap_prepare_sync`, drive `ImapSync` to completion, and return `ImapListing`.
 fn imap_list_and_sync(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn,
-                      expect_key: str, mut result: Transfer) -> ImapListing
+                      expect_key: str, require_bg_syncable: bool, mut result: Transfer) -> ImapListing
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
-    let (selected, name, flow) = imap_prepare_sync(mut db, link, login, expect_key, mut result)?
+    let (selected, name, flow) = imap_prepare_sync(mut db, link, login, expect_key, require_bg_syncable, mut result)?
     let deadline_ns = link.stream_deadline_ns()
     let pulled = loop {
         if link.sync_step(mut flow, deadline_ns)? is .Some(synced) { break synced }
@@ -208,18 +229,52 @@ fn imap_list_and_sync(mut db: sqlite.Db, mut link: provider.ImapLink, login: Sig
 fn pull_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut result: Transfer)
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
-    let ImapListing { place, batch, revisit, changes: raw_changes, end, reset } =
-        imap_list_and_sync(mut db, mut link, login, "", mut result)?
+    let deferred: Vec<str> = []
+    pull_imap_inner(mut db, mut link, login, "", mut result, false, mut deferred)?
+}
+
+/// Like `pull_imap`, but enforces `expect_key`, moves previously timed-out keys in `deferred` to
+/// the tail, flushes already-fetched items on read failure, and records/clears timed-out keys.
+fn pull_imap_deferred(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, expect_key: str,
+                      mut result: Transfer, mut deferred: Vec<str>)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    pull_imap_inner(mut db, mut link, login, expect_key, mut result, true, mut deferred)?
+}
+
+priv fn pull_imap_inner(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, expect_key: str,
+                        mut result: Transfer, track_deferred: bool, mut deferred: Vec<str>)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
+    fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
+    let ImapListing { place, batch, revisit: raw_revisit, changes: raw_changes, end, reset } =
+        imap_list_and_sync(mut db, mut link, login, expect_key, track_deferred, mut result)?
     let limit = imap_item_limit(login)
     let size: u64 = 0
-    let changes = if limit != 0 { pull_imap_newest_first(move raw_changes) } else { move raw_changes }
+    let ordered = if limit != 0 { pull_imap_newest_first(move raw_changes) } else { move raw_changes }
+    let (changes, revisit) = if track_deferred && deferred.len() > 0 {
+        pull_defer_plan(deferred, move ordered, move raw_revisit)
+    } else {
+        (move ordered, move raw_revisit)
+    }
     let fetched: u64 = 0
     let paused = false
     for change in changes {
         match change {
             .Present { key, .. } => {
                 if limit != 0 && fetched >= limit { paused = true; break }
-                let item = imap_item(mut link, place, key, mut size)?
+                let item = try { imap_item(mut link, place, key, mut size)? } catch {
+                    err => {
+                        if track_deferred {
+                            if batch.items.len() > 0 {
+                                let _ = try { pull_items(mut db, batch, mut result)?; () } catch { _ => () }
+                            }
+                            let (_, reason) = classify_pull_error(err)
+                            if reason == .Timeout { defer_list_push(mut deferred, key) }
+                        }
+                        fail err
+                    }
+                }
+                if track_deferred { defer_list_clear(mut deferred, key) }
                 fetched += 1
                 batch.items.push(move item)
                 if revisit.len() > 0 { skip_visited(mut revisit, key) }
@@ -233,8 +288,10 @@ fn pull_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut 
                 }
             }
             .Removed(key) => {
-                if !reset { batch.items.push(post.SyncItem.Removed(key.clone())) }
-                if revisit.len() > 0 { skip_visited(mut revisit, key) }
+                if !reset {
+                    batch.items.push(post.SyncItem.Removed(key.clone()))
+                    if revisit.len() > 0 { skip_visited(mut revisit, key) }
+                }
             }
             _ => fail provider.ProviderError.Protocol
         }
@@ -243,7 +300,19 @@ fn pull_imap(mut db: sqlite.Db, mut link: provider.ImapLink, login: SignIn, mut 
     if !paused {
         for key in revisit {
             if limit != 0 && fetched >= limit { paused = true; break }
-            let item = imap_item(mut link, place, key, mut size)?
+            let item = try { imap_item(mut link, place, key, mut size)? } catch {
+                err => {
+                    if track_deferred {
+                        if batch.items.len() > 0 {
+                            let _ = try { pull_items(mut db, batch, mut result)?; () } catch { _ => () }
+                        }
+                        let (_, reason) = classify_pull_error(err)
+                        if reason == .Timeout { defer_list_push(mut deferred, key) }
+                    }
+                    fail err
+                }
+            }
+            if track_deferred { defer_list_clear(mut deferred, key) }
             fetched += 1
             batch.items.push(move item)
             pull_chunk(mut db, mut batch, mut result, mut size)?

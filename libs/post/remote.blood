@@ -119,6 +119,29 @@ pub fn place_role_of(word: str) -> PlaceRole {
     else { PlaceRole.Custom }
 }
 
+/// RFC 6154 special-use attributes that refine `PlaceRole` without altering `places.role`
+/// (stored in `imap_special_use` so `SCHEMA_VERSION` stays 2 and 0.3.x rollback stays intact).
+@derive(Copy, Eq, Show)
+pub enum ImapSpecialUse {
+    None
+    All
+    Flagged
+}
+
+pub fn ImapSpecialUse.word(u: ImapSpecialUse) -> Option<str> {
+    match u {
+        .None => .None
+        .All => .Some("all")
+        .Flagged => .Some("flagged")
+    }
+}
+
+pub fn imap_special_use_of(word: str) -> ImapSpecialUse {
+    if word == "all" { ImapSpecialUse.All }
+    else if word == "flagged" { ImapSpecialUse.Flagged }
+    else { ImapSpecialUse.None }
+}
+
 /// One place of a provider account, as the transport names it. `key` is the transport's own
 /// name for it and never changes (IMAP: the mailbox key every one of its message keys begins
 /// with; Gmail: the label ID); `remote` is the name the server knows it by (IMAP: the mailbox
@@ -131,6 +154,8 @@ pub struct Place {
     name: str = ""
     /// IMAP hierarchy delimiter (`Some("")` for NIL, `None` to leave unchanged / default "/").
     delimiter: Option<str> = .None
+    /// IMAP RFC 6154 `\All` or `\Flagged` attribute, when advertised by `LIST`.
+    special_use: ImapSpecialUse = .None
 }
 
 /// A registered place with the progress of its pull. `mailbox` is the local mailbox its mail is
@@ -615,8 +640,20 @@ pub fn place_for_mailbox(mut db: sqlite.Db, account: str, mailbox: str) -> Optio
 }
 
 /// The key of the account's place of a role (its inbox, its trash, its archive); None when it
-/// has none. With several (two archive places), the first by key.
+/// has none. For `Archive`, prefers an explicitly assigned folder, then a real `\Archive`
+/// folder over `\All`, then the first by key.
 pub fn place_for_role(mut db: sqlite.Db, account: str, role: PlaceRole) -> Option<str> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if role == PlaceRole.Archive && has_imap_special_use(mut db)? {
+        let abs_rank = if has_imap_absent(mut db)? {
+            "EXISTS (SELECT 1 FROM imap_absent a WHERE a.account = p.account AND a.place = p.key),"
+        } else { "" }
+        return find_text(mut db, "SELECT p.key FROM places p
+            LEFT JOIN imap_filing f ON f.account = p.account AND f.place = p.key
+            LEFT JOIN imap_special_use u ON u.account = p.account AND u.place = p.key
+            WHERE p.account = ?1 AND p.role = 'archive'
+            ORDER BY ${abs_rank} CASE WHEN f.assigned = 'archive' THEN 0 WHEN u.kind = 'all' THEN 2 ELSE 1 END, p.key
+            LIMIT 1", [.Text(account.clone())])?
+    }
     find_text(mut db, "SELECT key FROM places WHERE account = ?1 AND role = ?2 ORDER BY key LIMIT 1", [.Text(account.clone()), .Text(role.word())])?
 }
 
@@ -850,6 +887,21 @@ pub fn sync_places(mut db: sqlite.Db, account: str, places: Vec<Place>, complete
     tr_begin(mut db, true)?
     errdefer rollback_quiet(mut db)
     let made: u64 = filing_sync(mut db, account, places, complete, now_ms)?
+    tr_commit(mut db)?
+    made
+}
+
+/// Registers a full selectable IMAP `LIST` without retiring cached mail (`complete = false`),
+/// while recording any previously known folder missing from `places` in `imap_absent` so
+/// background sync and `inventory` coverage reflect live `LIST` membership.
+pub fn sync_imap_places(mut db: sqlite.Db, account: str, places: Vec<Place>, now_ms: u64) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, true)?
+    errdefer rollback_quiet(mut db)
+    let before_rev = revision(mut db)?
+    let made: u64 = filing_sync(mut db, account, places, false, now_ms)?
+    if filing_mark_absent(mut db, account, places)? && revision(mut db)? == before_rev {
+        let _ = bump(mut db)?
+    }
     tr_commit(mut db)?
     made
 }

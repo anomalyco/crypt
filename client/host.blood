@@ -166,6 +166,9 @@ priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { Native
         .FolderProgress { account, folder, scope, done, total } => {
             folder_progress_set(mut s, account, folder, scope, done, total)
         }
+        .FolderCleared { account, folder } => {
+            folder_progress_clear(mut s, account, folder)
+        }
         .FolderDone { account, folder, scope, err } => {
             let fallback = if err == "" { "" } else { fault_words(.Str { value: err.clone() }) }
             folder_finished(mut s, account, folder, scope, err, fallback)

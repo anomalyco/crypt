@@ -1195,7 +1195,7 @@ test "same-stream inbox pull invalidates parked folder pull and prevents concurr
         let logins: Vec<SignIn> = [login]
         let pb = active_pull_begin(mut db, mut logins, mut sched, "", wall_ms(), mut active, mut parked, rx)?
         assert pb.attempted && !(active is .None)
-        assert !parked_has_folder_other_stream(parked, "a", arch_key)
+        assert !parked_has_user_folder_other_stream(parked, "a", arch_key)
 
         // While the inbox pull is parked on (a, Archive), the folder pull must not resume concurrently.
         assert active_pull_park(mut active, mut parked) is .None
@@ -1607,15 +1607,16 @@ test "five slow 65-turn folder listings expiring while parked still finish and r
                 cap_ch.close()
                 let _ = std.sync.Channel.into_vec(move cap_ch)
             }
+            let cap_sched = AutoSync {}
             let job = FolderJob { account: "a1", folder: "Archive", scope: "s" }
             for step in 0..FOLDER_STALE_RESTARTS_MAX.to_u64() {
-                assert bridge_requeue_stale_folder(mut pend, cap_tx, 0, move job)
+                assert bridge_requeue_stale_folder(mut pend, mut cap_sched, cap_tx, 0, move job, 1_000)
                 assert pend.len() == 1
                 let .Ok(popped) = (try pend.remove(0)) else { assert false; return }
                 assert popped.restarts.to_u64() == step + 1
                 job = move popped
             }
-            assert bridge_requeue_stale_folder(mut pend, cap_tx, 0, move job)
+            assert bridge_requeue_stale_folder(mut pend, mut cap_sched, cap_tx, 0, move job, 1_000)
             assert pend.len() == 0
             let ev = cap_ch.recv()?
             assert ev is .FolderDone { account: "a1", folder: "Archive", scope: "s", err: "Stale" }
@@ -1710,7 +1711,8 @@ test "productive 97-message slow folder read does not exhaust stale restart cap 
                 account: "a", folder: "Archive", scope: "s",
                 restarts: FOLDER_STALE_RESTARTS_MAX, progressed: true,
             }
-            assert bridge_requeue_stale_folder(mut pend, cap_tx, 0, move progressed_job)
+            let cap_sched = AutoSync {}
+            assert bridge_requeue_stale_folder(mut pend, mut cap_sched, cap_tx, 0, move progressed_job, 1_000)
             assert pend.len() == 1
             assert pend[0].restarts == 1
             assert !pend[0].progressed

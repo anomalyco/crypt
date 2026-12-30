@@ -54,6 +54,8 @@ pub enum MailEvent {
     ReadUnavailable
     Checked { result: str }
     FolderProgress { account: str, folder: str, scope: str, done: u64, total: u64 }
+    /// Silently clears an acknowledged user folder read's progress after conflict cancellation.
+    FolderCleared { account: str, folder: str }
     FolderDone { account: str, folder: str, scope: str, err: str }
     Notice { frame: str }
     GoogleVisit { ticket: u64, url: str }
@@ -179,8 +181,13 @@ priv fn pending_folders_push(mut pending: Vec<FolderJob>, move job: FolderJob) -
     if job.account == "" || job.folder == "" { return true }
     for i in 0..pending.len() {
         if pending[i].account == job.account && pending[i].folder == job.folder {
-            // Preserve a manual (empty-scope) request so its completion notice is not silenced.
-            if job.scope == "" { pending[i].scope = "" }
+            // Upgrade a queued background job to user-requested; preserve empty scope on manual requests.
+            if pending[i].origin == .Background && job.origin == .User {
+                pending[i].origin = .User
+                pending[i].scope = job.scope.clone()
+            } else if job.origin == .User && job.scope == "" {
+                pending[i].scope = ""
+            }
             if job.need_refresh { pending[i].need_refresh = true }
             if job.refreshed { pending[i].refreshed = true }
             if job.restarts > pending[i].restarts { pending[i].restarts = job.restarts }
@@ -204,17 +211,29 @@ priv fn bridge_requeue_folder(mut pending: Vec<FolderJob>, tx: std.sync.Sink<Mai
     emit_mail(tx, host, .FolderDone { account, folder, scope, err: "Busy" })
 }
 
-priv fn bridge_requeue_stale_folder(mut pending: Vec<FolderJob>, tx: std.sync.Sink<MailEvent>,
-                                    host: u64, move job: FolderJob) -> bool needs { MailWake } {
+priv fn bridge_requeue_stale_folder(mut pending: Vec<FolderJob>, mut sched: AutoSync,
+                                    tx: std.sync.Sink<MailEvent>, host: u64,
+                                    move job: FolderJob, now_ms: u64) -> bool needs { MailWake } {
     if job.progressed {
         job.restarts = 0
         job.progressed = false
     }
     if job.restarts >= FOLDER_STALE_RESTARTS_MAX {
+        folder_pace_settle_existing(mut sched, job.account, job.folder, .Failed, now_ms)
         return emit_mail(tx, host, .FolderDone { account: job.account, folder: job.folder, scope: job.scope, err: "Stale" })
     }
     job.restarts += 1
     bridge_requeue_folder(mut pending, tx, host, move job)
+}
+
+priv fn bridge_evicted_folder(mut pending: Vec<FolderJob>, mut sched: AutoSync,
+                              tx: std.sync.Sink<MailEvent>, host: u64,
+                              move job: FolderJob, now_ms: u64) -> bool needs { MailWake } {
+    if job.origin == .Background {
+        folder_pace_record(mut sched, job.account, job.folder, .Paused, now_ms)
+        return true
+    }
+    bridge_requeue_stale_folder(mut pending, mut sched, tx, host, move job, now_ms)
 }
 
 priv fn pending_folders_has_other_stream(pending: Vec<FolderJob>, skip_acct: str, skip_key: str) -> bool {
@@ -245,6 +264,20 @@ priv fn pending_folders_has_ready(pending: Vec<FolderJob>, parked: ParkedPulls) 
     false
 }
 
+priv fn pending_folders_take_bg_scope(mut pending: Vec<FolderJob>, scope: ConflictScope) -> Vec<FolderJob> {
+    let taken: Vec<FolderJob> = []
+    if scope is .None { return taken }
+    let i: u64 = 0
+    while i < pending.len() {
+        if pending[i].origin == .Background && scope.matches(pending[i].account) {
+            if (try pending.remove(i)) is .Ok(job) { taken.push(move job) }
+        } else {
+            i += 1
+        }
+    }
+    taken
+}
+
 priv fn pending_folders_take_scope(mut pending: Vec<FolderJob>, scope: ConflictScope) -> Vec<FolderJob> {
     let taken: Vec<FolderJob> = []
     if scope is .None { return taken }
@@ -273,7 +306,12 @@ priv fn bridge_inbox_eligible_due(mut db: sqlite.Db, logins: Vec<SignIn>, sched:
     if path.offline() || path.limited() { return false }
     for login in logins {
         if login.account == skip { continue }
-        let nudged = pace_find(sched, login.account) is .Some(p) && p.nudged
+        let prior = pace_find(sched, login.account)
+        if prior is .Some(p) {
+            if p.rate_limit_until_ms > now_ms { continue }
+            if login.kind == "gmail" && !p.gmail_quota.is_ready(now_ms) { continue }
+        }
+        let nudged = prior is .Some(p) && p.nudged
         if !nudged && sync_due_at(sched, login.account) > now_ms { continue }
         if login.oauth && login.secret == "" && login.next_refresh_ms > now_ms { continue }
         if account_pull_blocked(mut db, sched, login.account)? { continue }
@@ -773,6 +811,18 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
             let step_now = wall_ms()
             let _ = idle_drain(idle_ev, mut sched, step_now)
             let pull_folder = active_pull_folder_job(active)
+            if pull_folder is .Some(bg_job) && bg_job.origin == .Background {
+                let step_path = post.path_state(db)
+                if step_path.offline() || step_path.limited() {
+                    let prev_rev = svc_rev
+                    active_pull_flush_and_drop(mut db, mut active)
+                    folder_pace_record(mut sched, bg_job.account, bg_job.folder, .Paused, step_now)
+                    svc_rev = try { post.revision(mut db)? } catch { err => if bridge_is_busy(err.kind) { svc_rev } else { fail err } }
+                    if svc_rev != prev_rev && host != 0 && !emit_mail(tx, host, .Notice { frame: "{\"type\":\"refresh_required\"}" }) { break }
+                    if bridge_after_step(mut db, logins, mut sched, mut age, mut idle_state, idle_ctl, idle_ev, demo, setup, host, tx, mut due, mut svc_rev, false, true)? is .Closed { break }
+                    continue
+                }
+            }
             let before_prog = active_pull_folder_progress(active)
             let pull_acct = active_pull_account(active)
             let skip_acct = if pull_folder is .Some(_) { "" } else { pull_acct.clone() }
@@ -795,7 +845,7 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                 .None => false
             }
             let folder_waiting = !restarted_folder
-                && (parked_has_folder_other_stream(parked, skip_acct, skip_key)
+                && (parked_has_user_folder_other_stream(parked, skip_acct, skip_key)
                     || pending_folders_has_other_stream(pending_folders, skip_acct, skip_key))
             let other_due = inbox_due || initial_due || folder_waiting
             let step = try { active_pull_step(mut db, mut active, mut sched, step_now, rx, other_due)? } catch {
@@ -804,7 +854,12 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                     let now_err = wall_ms()
                     due = now_err + BRIDGE_BUSY_BACKOFF_MS
                     if pull_folder is .Some(job) {
-                        if !emit_mail(tx, host, .FolderDone { account: job.account, folder: job.folder, scope: job.scope, err: "Storage" }) { break }
+                        if job.origin == .Background {
+                            folder_pace_record(mut sched, job.account, job.folder, .Failed, now_err)
+                        } else {
+                            folder_pace_settle_existing(mut sched, job.account, job.folder, .Failed, now_err)
+                            if !emit_mail(tx, host, .FolderDone { account: job.account, folder: job.folder, scope: job.scope, err: "Storage" }) { break }
+                        }
                     } else if pull_acct != "" {
                         pull_record_err(mut sched, pull_acct, now_err)
                         if !sched.enabled && !demo && !setup {
@@ -826,7 +881,7 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                 if host != 0 && !emit_mail(tx, host, .Notice { frame: "{\"type\":\"refresh_required\"}" }) { break }
             }
             if host != 0 && step.folder_end is .None {
-                if pull_folder is .Some(job) && active_pull_folder_progress(active) is .Some((done, total)) {
+                if pull_folder is .Some(job) && job.origin == .User && active_pull_folder_progress(active) is .Some((done, total)) {
                     let changed = match before_prog {
                         .Some((bd, bt)) => bd != done || bt != total
                         .None => true
@@ -843,7 +898,7 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
             if step.parked {
                 let had_pending = pending_folders.len() > 0
                 if active_pull_park(mut active, mut parked) is .Some(evicted) {
-                    if !bridge_requeue_stale_folder(mut pending_folders, tx, host, move evicted) { break }
+                    if !bridge_evicted_folder(mut pending_folders, mut sched, tx, host, move evicted, wall_ms()) { break }
                 }
                 if had_pending { prefer_pending_folder = !parked.full() }
                 if pull_folder is .Some(_) && inbox_due && !demo && !setup {
@@ -854,34 +909,53 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                 .None => ()
                 .Paused => {
                     if pull_folder is .Some(job) {
-                        let ok = if step.committed || job.progressed {
-                            job.restarts = 0
-                            job.progressed = false
-                            bridge_requeue_folder(mut pending_folders, tx, host, move job)
+                        if job.origin == .Background {
+                            let outcome = if step.committed || job.progressed { FolderSyncOutcome.Paused } else { FolderSyncOutcome.Failed }
+                            folder_pace_record(mut sched, job.account, job.folder, outcome, wall_ms())
                         } else {
-                            bridge_requeue_stale_folder(mut pending_folders, tx, host, move job)
+                            let ok = if step.committed || job.progressed {
+                                job.restarts = 0
+                                job.progressed = false
+                                bridge_requeue_folder(mut pending_folders, tx, host, move job)
+                            } else {
+                                bridge_requeue_stale_folder(mut pending_folders, mut sched, tx, host, move job, wall_ms())
+                            }
+                            if !ok { break }
                         }
-                        if !ok { break }
                     }
                 }
                 .Stale => {
                     if pull_folder is .Some(job) {
-                        if !bridge_requeue_stale_folder(mut pending_folders, tx, host, move job) { break }
+                        if job.origin == .Background {
+                            let outcome = if step.committed || job.progressed { FolderSyncOutcome.Paused } else { FolderSyncOutcome.Failed }
+                            folder_pace_record(mut sched, job.account, job.folder, outcome, wall_ms())
+                        } else if !bridge_requeue_stale_folder(mut pending_folders, mut sched, tx, host, move job, wall_ms()) { break }
                     }
                 }
                 .Done => {
                     if pull_folder is .Some(job) {
-                        if !emit_mail(tx, host, .FolderDone { account: job.account, folder: job.folder, scope: job.scope, err: "" }) { break }
+                        if job.origin == .Background {
+                            folder_pace_record(mut sched, job.account, job.folder, .Done, wall_ms())
+                        } else {
+                            folder_pace_settle_existing(mut sched, job.account, job.folder, .Done, wall_ms())
+                            if !emit_mail(tx, host, .FolderDone { account: job.account, folder: job.folder, scope: job.scope, err: "" }) { break }
+                        }
                     }
                 }
                 .Failed { err } => {
                     if pull_folder is .Some(job) {
-                        if err == .AuthRequired && !job.refreshed && profile_dir != "" && !post.path_state(db).offline() {
+                        let outcome = if err == .Stale { FolderSyncOutcome.Gone } else { FolderSyncOutcome.Failed }
+                        if job.origin == .Background {
+                            folder_pace_record(mut sched, job.account, job.folder, outcome, wall_ms())
+                        } else if err == .AuthRequired && !job.refreshed && profile_dir != "" && !post.path_state(db).offline() {
                             // Yield back to `rx` before running OAuth refresh and again before reconnecting.
                             let retry = FolderJob { account: job.account, folder: job.folder, scope: job.scope, need_refresh: true, refreshed: true, restarts: job.restarts }
                             if !bridge_requeue_folder(mut pending_folders, tx, host, move retry) { break }
-                        } else if !emit_mail(tx, host, .FolderDone { account: job.account, folder: job.folder, scope: job.scope, err: err.wire() }) {
-                            break
+                        } else {
+                            folder_pace_settle_existing(mut sched, job.account, job.folder, outcome, wall_ms())
+                            if !emit_mail(tx, host, .FolderDone { account: job.account, folder: job.folder, scope: job.scope, err: err.wire() }) {
+                                break
+                            }
                         }
                     }
                 }
@@ -986,13 +1060,34 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                         if !(active is .None) { continue }
                     }
                 }
-                // Once all parked slots are full, drain/resume a parked folder pull before admitting
-                // a new pending job so long (>32-turn) listings cannot evict each other in a cycle.
-                let try_pending_first = (prefer_pending_folder && !parked.full()) || !parked_has_resumable_folder(parked)
+                // Recheck background account eligibility (e.g. a blocking trouble or rate-limit hold
+                // recorded while yielded to INBOX) before resuming any parked background folder pull.
+                let bg_check_now = wall_ms()
+                let bg_check_busy = false
+                let dropped_bg: Vec<FolderJob> = try {
+                    parked_drop_ineligible_bg(mut db, logins, sched, mut parked, setup, bg_check_now)?
+                } catch {
+                    err => if bridge_is_busy(err.kind) { bg_check_busy = true; [] } else { fail err }
+                }
+                if dropped_bg.len() > 0 {
+                    for dj in move dropped_bg {
+                        folder_pace_record(mut sched, dj.account, dj.folder, .Paused, bg_check_now)
+                    }
+                    if bridge_after_step(mut db, logins, mut sched, mut age, mut idle_state, idle_ctl, idle_ev, demo, setup, host, tx, mut due, mut svc_rev, false, true)? is .Closed { break }
+                }
+                if bg_check_busy && !parked_has_resumable_user_folder(parked) && !pending_folders_has_ready(pending_folders, parked) {
+                    due = bg_check_now + BRIDGE_BUSY_BACKOFF_MS
+                    if host != 0 && !emit_mail(tx, host, .WakeAt { at: sign_in_wake(logins, due, false) }) { break }
+                } else {
+                // Once all parked slots are full of user/inbox pulls, drain a resumable parked user
+                // folder pull before admitting a new pending job; always prefer a ready user job
+                // over a parked background folder slot, even when `parked.full()` is true.
+                let try_pending_first = (prefer_pending_folder && !parked.full())
+                    || !parked_has_resumable_user_folder(parked)
                 let picked_job: Option<FolderJob> = if try_pending_first {
                     pending_folders_pop_ready(mut pending_folders, parked)
                 } else { .None }
-                if picked_job is .None {
+                if picked_job is .None && (!bg_check_busy || parked_has_resumable_user_folder(parked)) {
                     match active_pull_resume_folder(mut db, mut active, mut parked, wall_ms()) {
                         .Resumed => {
                             prefer_pending_folder = true
@@ -1000,7 +1095,11 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                         }
                         .Stale { job } => {
                             prefer_pending_folder = false
-                            if !bridge_requeue_stale_folder(mut pending_folders, tx, host, move job) { break }
+                            if job.origin == .Background {
+                                let outcome = if job.progressed { FolderSyncOutcome.Paused } else { FolderSyncOutcome.Failed }
+                                folder_pace_record(mut sched, job.account, job.folder, outcome, wall_ms())
+                                if bridge_after_step(mut db, logins, mut sched, mut age, mut idle_state, idle_ctl, idle_ev, demo, setup, host, tx, mut due, mut svc_rev, false, true)? is .Closed { break }
+                            } else if !bridge_requeue_stale_folder(mut pending_folders, mut sched, tx, host, move job, wall_ms()) { break }
                             continue
                         }
                         .None => ()
@@ -1016,13 +1115,16 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                         if ok {
                             let next_job = FolderJob { account: job.account, folder: job.folder, scope: job.scope, need_refresh: false, refreshed: true, restarts: job.restarts }
                             if !bridge_requeue_folder(mut pending_folders, tx, host, move next_job) { break }
-                        } else if !emit_mail(tx, host, .FolderDone { account: job.account, folder: job.folder, scope: job.scope, err: "AuthRequired" }) {
-                            break
+                        } else {
+                            folder_pace_settle_existing(mut sched, job.account, job.folder, .Failed, wall_ms())
+                            if !emit_mail(tx, host, .FolderDone { account: job.account, folder: job.folder, scope: job.scope, err: "AuthRequired" }) {
+                                break
+                            }
                         }
                         continue
                     }
                     let prev_rev = svc_rev
-                    match open_folder_read_attempt(mut db, logins, job.account, job.folder, job.scope, job.refreshed, job.restarts) {
+                    match open_folder_read_attempt(mut db, logins, job.account, job.folder, job.scope, job.refreshed, job.restarts, job.origin) {
                         .Started { pull } => {
                             active_pull_replace(mut active, move pull)
                         }
@@ -1033,32 +1135,82 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                             if err == "AuthRequired" && !job.refreshed && profile_dir != "" && !post.path_state(db).offline() {
                                 let retry = FolderJob { account: job.account, folder: job.folder, scope: job.scope, need_refresh: true, refreshed: true, restarts: job.restarts }
                                 if !bridge_requeue_folder(mut pending_folders, tx, host, move retry) { break }
-                            } else if !emit_mail(tx, host, .FolderDone { account: job.account, folder: job.folder, scope: job.scope, err }) {
-                                break
+                            } else {
+                                let outcome = if err == "" { FolderSyncOutcome.Done }
+                                    else if err == "Stale" { FolderSyncOutcome.Gone }
+                                    else { FolderSyncOutcome.Failed }
+                                folder_pace_settle_existing(mut sched, job.account, job.folder, outcome, wall_ms())
+                                if !emit_mail(tx, host, .FolderDone { account: job.account, folder: job.folder, scope: job.scope, err }) {
+                                    break
+                                }
                             }
                         }
                     }
                     continue
                 }
+                }
             }
         }
         let work = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
+        // Preserve a matching live `.Background` folder pull across cleanup of other same-account
+        // streams (e.g. a yielded-to `INBOX`), and upgrade it to `.User` only after
+        // `expire_sign_ins_turn` so a lost login never emits `FolderDone` before `Queued`.
+        let (keep_acct, keep_folder) = if !demo {
+            match work {
+                .FolderRead { account, folder, .. } => (account.clone(), folder.clone())
+                _ => ("", "")
+            }
+        } else { ("", "") }
         if !(active is .None) || !parked.empty() || pending_folders.len() > 0 {
             let conflict = pull_work_conflict_for(work, svc_open, svc_run)
             if !(conflict.scope is .None) {
                 let prev_rev = svc_rev
+                let drop_now = wall_ms()
+                let cancelled: Vec<FolderJob> = []
                 let pa = active_pull_account(active)
-                if conflict.scope.matches(pa) {
+                let keep_active = keep_acct != "" && keep_folder != ""
+                    && active_pull_matches_bg_folder(active, keep_acct, keep_folder)
+                let active_hit = conflict.scope.matches(pa) && !keep_active
+                    && (!conflict.bg_only || active_pull_is_bg_folder(active))
+                if active_hit {
+                    if active_pull_folder_job(active) is .Some(aj) { cancelled.push(move aj) }
                     if !sched.enabled && !active_pull_is_folder(active) && !conflict.cancels_initial {
                         autosync_nudge(mut sched, pa)
                         bridge_queue_initial_pull(mut pending_initial, pa)
                     }
                     active_pull_flush_and_drop(mut db, mut active)
                 }
-                active_pull_unpark_scope(mut parked, conflict.scope)
-                pending_folders_drop_scope(mut pending_folders, conflict.scope)
+                let unparked = if conflict.bg_only {
+                    active_pull_unpark_bg_scope(mut parked, conflict.scope)
+                } else {
+                    active_pull_unpark_scope_except_bg(mut parked, conflict.scope, keep_acct, keep_folder)
+                }
+                for pj in move unparked {
+                    cancelled.push(move pj)
+                }
+                let dequeued = if conflict.bg_only {
+                    pending_folders_take_bg_scope(mut pending_folders, conflict.scope)
+                } else {
+                    pending_folders_take_scope(mut pending_folders, conflict.scope)
+                }
+                for qj in move dequeued {
+                    cancelled.push(move qj)
+                }
                 svc_rev = try { post.revision(mut db)? } catch { err => if bridge_is_busy(err.kind) { svc_rev } else { fail err } }
                 if svc_rev != prev_rev && host != 0 && !emit_mail(tx, host, .Notice { frame: "{\"type\":\"refresh_required\"}" }) { break }
+                let ui_closed = false
+                for dj in move cancelled {
+                    if dj.origin == .Background {
+                        folder_pace_record(mut sched, dj.account, dj.folder, .Paused, drop_now)
+                    } else {
+                        folder_pace_settle_existing(mut sched, dj.account, dj.folder, .Paused, drop_now)
+                        if !emit_mail(tx, host, .FolderCleared { account: dj.account, folder: dj.folder }) {
+                            ui_closed = true
+                            break
+                        }
+                    }
+                }
+                if ui_closed { break }
             }
         }
         let _ = idle_drain(idle_ev, mut sched, wall_ms())
@@ -1089,10 +1241,16 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                 svc_rev = try { post.revision(mut db)? } catch { err => if bridge_is_busy(err.kind) { svc_rev } else { fail err } }
                 if svc_rev != prev_rev && host != 0 && !emit_mail(tx, host, .Notice { frame: "{\"type\":\"refresh_required\"}" }) { break }
                 let ui_closed = false
+                let lost_now = wall_ms()
                 for j in move dropped_folders {
-                    if !emit_mail(tx, host, .FolderDone { account: j.account, folder: j.folder, scope: j.scope, err: "AuthRequired" }) {
-                        ui_closed = true
-                        break
+                    if j.origin == .Background {
+                        folder_pace_record(mut sched, j.account, j.folder, .Failed, lost_now)
+                    } else {
+                        folder_pace_settle_existing(mut sched, j.account, j.folder, .Failed, lost_now)
+                        if !emit_mail(tx, host, .FolderDone { account: j.account, folder: j.folder, scope: j.scope, err: "AuthRequired" }) {
+                            ui_closed = true
+                            break
+                        }
                     }
                 }
                 if ui_closed { break }
@@ -1108,7 +1266,7 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                 if !on { folder_yielded_for_inbox = false }
                 if was_enabled && !on && (!(active is .None) || !parked.empty()) {
                     let prev_rev = svc_rev
-                    if !active_pull_is_folder(active) { active_pull_flush_and_drop(mut db, mut active) }
+                    if !active_pull_is_user_folder(active) { active_pull_flush_and_drop(mut db, mut active) }
                     active_pull_unpark_inbox(mut parked)
                     svc_rev = try { post.revision(mut db)? } catch { err => if bridge_is_busy(err.kind) { svc_rev } else { fail err } }
                     if svc_rev != prev_rev && host != 0 && !emit_mail(tx, host, .Notice { frame: "{\"type\":\"refresh_required\"}" }) { break }
@@ -1143,12 +1301,21 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                                 if host != 0 { let _ = emit_mail(tx, host, .Notice { frame: "{\"type\":\"refresh_required\"}" }) }
                             }
                             if active_pull_park(mut active, mut parked) is .Some(evicted) {
-                                if !bridge_requeue_stale_folder(mut pending_folders, tx, host, move evicted) { break }
+                                if !bridge_evicted_folder(mut pending_folders, mut sched, tx, host, move evicted, wall_ms()) { break }
                             }
                         }
                     }
                     try {
-                        autosync_turn_json(autosync_tick_interactive(mut db, mut logins, mut sched, profile_dir, wall_ms(), mut active, mut parked, rx)?)
+                        let turn = autosync_tick_interactive(mut db, mut logins, mut sched, profile_dir, wall_ms(), mut active, mut parked, rx)?
+                        if !turn.attempted && active is .None && !setup && sched.enabled
+                            && pending_folders.len() == 0 && !parked_has_folder(parked)
+                            && rx.len() == 0 && !rx.is_closed() {
+                            if autosync_begin_bg_folder(mut db, mut logins, mut sched, profile_dir, wall_ms(), mut active)? {
+                                turn.attempted = true
+                                turn.next_ms = autosync_next_wake(mut db, logins, sched, 0)?
+                            }
+                        }
+                        autosync_turn_json(turn)
                     } catch {
                         err => {
                             if !bridge_is_busy(err.kind) { fail err }
@@ -1172,7 +1339,9 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                 match validate_folder_read(mut db, logins, account, folder) {
                     .Some(err_answer) => err_answer
                     .None => {
-                        if pending_folders_push(mut pending_folders, FolderJob { account, folder, scope }) {
+                        if active_pull_upgrade_folder(mut active, account, folder, scope)
+                            || parked_upgrade_folder(mut parked, account, folder, scope)
+                            || pending_folders_push(mut pending_folders, FolderJob { account, folder, scope }) {
                             folder_yielded_for_inbox = false
                             "{\"ok\":\"Queued\"}"
                         } else {

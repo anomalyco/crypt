@@ -856,9 +856,30 @@ pub fn q_directory(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out
         out.obj()
         out.field_null("activity")
         out.field_int("messages", n_msgs)
-        out.field_int("of_about", n_msgs)
+        let synced_count: i64 = a.caught_up
+        let total_count: i64 = a.streams
+        if options.imap {
+            let sync_folders = imap_sync_folders(mut db, a.id)?
+            total_count = sync_folders.len().to_i64()
+            synced_count = 0
+            for sf in sync_folders {
+                if sf.synced { synced_count += 1 }
+            }
+            if total_count > 0 && synced_count == total_count {
+                out.field_int("of_about", n_msgs)
+            } else {
+                out.field_null("of_about")
+            }
+            out.field_int("synced_folders", synced_count)
+            out.field_int("total_folders", total_count)
+        } else if !options.remote || (total_count > 0 && synced_count == total_count) {
+            out.field_int("of_about", n_msgs)
+        } else {
+            out.field_null("of_about")
+        }
+        let caught_up = total_count > 0 && synced_count == total_count
         out.field_null("eta")
-        if options.remote && live.limited() && (a.caught_up == 0 || a.caught_up < a.streams) {
+        if options.remote && live.limited() && !caught_up {
             out.field_text("paused", if live.path == .Constrained { "lowDataMode" } else { "meteredNetwork" })
         } else { out.field_null("paused") }
         out.field_null("missing_since")
@@ -903,8 +924,8 @@ pub fn q_directory(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out
         out.field_text("archive_from", mailbox_id(a.id, "inbox"))
         out.end_obj()
 
-        // A provider account is caught up once every one of its streams has completed a pull.
-        let backfill: str = if !options.remote { "Local" } else if a.caught_up == 0 { "NotStarted" } else if a.caught_up < a.streams { "Partial" } else { "Complete" }
+        // A provider account is caught up once every tracked stream (or syncable IMAP folder) has completed a pull.
+        let backfill: str = if !options.remote { "Local" } else if synced_count == 0 { "NotStarted" } else if !caught_up { "Partial" } else { "Complete" }
         out.field_text("backfill", backfill)
         out.field_opt_int("last_checked_ms", a.synced_ms)
 

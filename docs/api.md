@@ -305,6 +305,8 @@ The flow a mail client needs is small: read the directory, list a mailbox, open 
 
 `boxes` is every mailbox of every account, in sidebar order, with `parent`, `leaf`, `depth`, and optional `delimiter` (omitted when `"/"`, `""` for IMAP `NIL`) for nesting. `unified` is the cross-account scopes: `@inboxes`, `@starred`, `@drafts`, `@sent`, `@live` (everything but spam and trash), `@junk`, `@trash`. `revision` is the store version used by `View` and every action.
 
+`inventory.of_about` is `messages` once an account is caught up (local/synthetic, all Gmail streams checkpointed, or all syncable IMAP folders checkpointed) and `null` while any tracked stream or folder is still unsynced. IMAP accounts also include `inventory.synced_folders` and `inventory.total_folders` (covering Inbox, Sent, effective Archive, and custom folders, excluding Trash, Junk, Drafts, `\Flagged`, and redundant `\All`), and each entry in `imap_folders` carries `synced` (bool), `synced_ms` (UTC ms or `null`), and `special_use` (`"all"`, `"flagged"`, or `null`).
+
 ### 2. View
 
     {"command":{"View":{

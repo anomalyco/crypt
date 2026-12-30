@@ -79,12 +79,14 @@ pub fn unreadable_list(mut db: sqlite.Db, args: std.json.Value, retry: bool, mut
     out.end_obj()
 }
 
-/// Include unreadable UIDs in the known set so IMAP does not rediscover
-/// them as new on every poll, and can still tell us when they disappear.
+/// Include current-epoch unreadable UIDs in the known set (including during an
+/// in-progress rebuild) so IMAP does not re-fetch the same unreadable slice on
+/// every poll and can still tell us when they disappear. Direct retries remain
+/// gated on `s.resetting=0` in `unreadable_due`.
 pub fn unreadable_known(mut db: sqlite.Db, account: str, place: str) -> Vec<str>
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let st = db.prepare("SELECT entry FROM unreadable_mail p JOIN streams s USING(account,place)
-        WHERE account=?1 AND place=?2 AND s.resetting=0 AND p.epoch=s.epoch")?
+    let st = db.prepare("SELECT p.entry FROM unreadable_mail p JOIN streams s USING(account,place)
+        WHERE p.account=?1 AND p.place=?2 AND s.epoch>0 AND p.epoch=s.epoch")?
     defer { let _ = try st.close() }
     bind(mut st, [.Text(account.clone()), .Text(place.clone())])?
     let keys: Vec<str> = []

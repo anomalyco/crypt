@@ -25,7 +25,154 @@ pub fn init_filing(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.
         tries INTEGER NOT NULL DEFAULT 0,
         next_ms INTEGER NOT NULL DEFAULT 0,
         reason TEXT NOT NULL DEFAULT ''
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS imap_special_use (
+        account TEXT NOT NULL REFERENCES remotes(account) ON DELETE CASCADE,
+        place TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('all', 'flagged')),
+        PRIMARY KEY(account,place)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS imap_absent (
+        account TEXT NOT NULL REFERENCES remotes(account) ON DELETE CASCADE,
+        place TEXT NOT NULL,
+        PRIMARY KEY(account,place)
     ) WITHOUT ROWID;")?
+}
+
+fn has_imap_special_use(mut db: sqlite.Db) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    has_row(mut db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='imap_special_use'", [])?
+}
+
+fn has_imap_absent(mut db: sqlite.Db) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    has_row(mut db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='imap_absent'", [])?
+}
+
+/// Whether `place` was missing or non-selectable in the account's most recent full IMAP `LIST`.
+pub fn imap_place_absent(mut db: sqlite.Db, account: str, place: str) -> bool
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !has_imap_absent(mut db)? { return false }
+    has_row(mut db, "SELECT 1 FROM imap_absent WHERE account=?1 AND place=?2",
+        [.Text(account.clone()), .Text(place.clone())])?
+}
+
+/// Whether `place` is currently eligible for non-`INBOX` background IMAP sync according to the
+/// shared `imap_sync_folders` predicate (live in `LIST`, not `INBOX`/`Trash`/`Junk`/`Drafts`,
+/// not `\Flagged`, and not a redundant `\All`).
+pub fn imap_place_bg_syncable(mut db: sqlite.Db, account: str, place: str) -> bool
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if place == "" { return false }
+    for f in imap_sync_folders(mut db, account)? {
+        if f.key == place { return f.role != PlaceRole.Inbox }
+    }
+    false
+}
+
+/// Record places missing from a full selectable IMAP `LIST` without retiring cached mail in `places`.
+pub fn filing_mark_absent(mut db: sqlite.Db, account: str, live: Vec<Place>) -> bool
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if live.len() == 0 { return false }
+    let seen: Map<str, bool> = Map.new()
+    for p in live { seen.insert(p.key.clone(), true) }
+    let missing: Vec<str> = []
+    {
+        let st = db.prepare("SELECT key FROM places WHERE account=?1")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, account)?
+        while st.step()? {
+            let k = st.text(0)?
+            if !seen.contains(k) { missing.push(k) }
+        }
+    }
+    let changed = false
+    if missing.len() > 0 {
+        let ins = db.prepare("INSERT OR IGNORE INTO imap_absent(account,place) VALUES (?1,?2)")?
+        defer { let _ = try ins.close() }
+        ins.bind_text(1, account)?
+        for k in missing {
+            ins.reset()?
+            ins.bind_text(2, k)?
+            let _ = ins.step()?
+            if db.changes() > 0 { changed = true }
+        }
+    }
+    changed
+}
+
+/// One IMAP folder eligible for automatic sync and counted in `inventory` coverage.
+@derive(Eq)
+pub struct ImapSyncFolder {
+    key: str
+    remote: str
+    role: PlaceRole
+    special_use: ImapSpecialUse
+    assigned: bool
+    synced: bool
+    resetting: bool
+    synced_ms: u64
+}
+
+/// Whether an IMAP folder participates in automatic sync and `inventory` coverage.
+/// Includes `Inbox`, `Sent`, effective `Archive` (excluding `\All` when a real `\Archive` exists
+/// unless explicitly assigned), and `Custom` (excluding `\Flagged` and demoted redundant `\All`).
+/// Excludes `Trash`, `Junk`, and `Drafts`.
+pub fn imap_folder_syncable(role: PlaceRole, special_use: ImapSpecialUse, assigned: bool, has_real_archive: bool) -> bool {
+    match role {
+        .Inbox | .Sent => true
+        .Archive => assigned || special_use != ImapSpecialUse.All || !has_real_archive
+        .Custom => special_use != ImapSpecialUse.Flagged && !(special_use == ImapSpecialUse.All && has_real_archive)
+        .Trash | .Junk | .Drafts => false
+    }
+}
+
+/// All IMAP folders for `account` eligible for automatic sync and `inventory` coverage,
+/// ordered by server name (case-insensitive) then key.
+pub fn imap_sync_folders(mut db: sqlite.Db, account: str) -> Vec<ImapSyncFolder>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let has_su = has_imap_special_use(mut db)?
+    let has_abs = has_imap_absent(mut db)?
+    let su_col = if has_su { "coalesce(u.kind, '')" } else { "''" }
+    let su_join = if has_su { "LEFT JOIN imap_special_use u ON u.account = p.account AND u.place = p.key" } else { "" }
+    let abs_filter = if has_abs { "AND NOT EXISTS (SELECT 1 FROM imap_absent a WHERE a.account = p.account AND a.place = p.key)" } else { "" }
+    let sql = "SELECT p.key, p.remote, p.role, ${su_col}, f.assigned IS NOT NULL,
+                coalesce(s.checkpoint, '') <> '' AND coalesce(s.resetting, 0) = 0,
+                coalesce(s.resetting, 0) <> 0,
+                coalesce(s.synced_ms, 0)
+         FROM places p
+         LEFT JOIN imap_filing f ON f.account = p.account AND f.place = p.key
+         ${su_join}
+         LEFT JOIN streams s ON s.account = p.account AND s.place = p.key
+         WHERE p.account = ?1 ${abs_filter}
+         ORDER BY p.remote COLLATE NOCASE, p.key"
+    let st = db.prepare(sql)?
+    defer { let _ = try st.close() }
+    st.bind_text(1, account)?
+    let rows: Vec<ImapSyncFolder> = []
+    let has_real_archive = false
+    while st.step()? {
+        let role = place_role_of(st.text(2)?)
+        let special_use = imap_special_use_of(st.text(3)?)
+        if role == PlaceRole.Archive && special_use != ImapSpecialUse.All {
+            has_real_archive = true
+        }
+        let raw_ms = st.int(7)?
+        rows.push(ImapSyncFolder {
+            key: st.text(0)?,
+            remote: st.text(1)?,
+            role,
+            special_use,
+            assigned: st.int(4)? != 0,
+            synced: st.int(5)? != 0,
+            resetting: st.int(6)? != 0,
+            synced_ms: if raw_ms > 0 { raw_ms.to_u64() } else { 0u64 },
+        })
+    }
+    let out: Vec<ImapSyncFolder> = []
+    for r in move rows {
+        if imap_folder_syncable(r.role, r.special_use, r.assigned, has_real_archive) {
+            out.push(move r)
+        }
+    }
+    out
 }
 
 /// One cached IMAP place eligible for the Sent role, and whether the user explicitly assigned it.
@@ -114,13 +261,28 @@ pub fn filing_sync(mut db: sqlite.Db, account: str, source: Vec<Place>, complete
     }
     let made = sy_places(mut db, account, mapped, complete, now_ms)?
     if has_live_sent { filing_clear_missing_sent(mut db, account)? }
-    let delim_changed = false
+    let meta_changed = false
     let delim_st = db.prepare("INSERT INTO imap_delimiter(account,place,delimiter)
         SELECT account,key,?3 FROM places WHERE account=?1 AND key=?2
         ON CONFLICT(account,place) DO UPDATE SET delimiter=excluded.delimiter WHERE delimiter!=excluded.delimiter")?
     defer { let _ = try delim_st.close() }
     delim_st.bind_text(1, account)?
+    let su_put = db.prepare("INSERT INTO imap_special_use(account,place,kind)
+        SELECT account,key,?3 FROM places WHERE account=?1 AND key=?2
+        ON CONFLICT(account,place) DO UPDATE SET kind=excluded.kind WHERE kind!=excluded.kind")?
+    defer { let _ = try su_put.close() }
+    su_put.bind_text(1, account)?
+    let su_del = db.prepare("DELETE FROM imap_special_use WHERE account=?1 AND place=?2")?
+    defer { let _ = try su_del.close() }
+    su_del.bind_text(1, account)?
+    let abs_del = db.prepare("DELETE FROM imap_absent WHERE account=?1 AND place=?2")?
+    defer { let _ = try abs_del.close() }
+    abs_del.bind_text(1, account)?
     for p in source {
+        abs_del.reset()?
+        abs_del.bind_text(2, p.key)?
+        let _ = abs_del.step()?
+        if db.changes() > 0 { meta_changed = true }
         exec(mut db, "INSERT INTO imap_filing(account,place,advertised,custom_box)
             SELECT account,key,?3,CASE WHEN role='custom' THEN mailbox END FROM places WHERE account=?1 AND key=?2
             ON CONFLICT(account,place) DO UPDATE SET advertised=excluded.advertised,
@@ -133,7 +295,22 @@ pub fn filing_sync(mut db: sqlite.Db, account: str, source: Vec<Place>, complete
             delim_st.bind_text(2, p.key)?
             delim_st.bind_text(3, d)?
             let _ = delim_st.step()?
-            if db.changes() > 0 { delim_changed = true }
+            if db.changes() > 0 { meta_changed = true }
+        }
+        match p.special_use.word() {
+            .Some(kind) => {
+                su_put.reset()?
+                su_put.bind_text(2, p.key)?
+                su_put.bind_text(3, kind)?
+                let _ = su_put.step()?
+                if db.changes() > 0 { meta_changed = true }
+            }
+            .None => {
+                su_del.reset()?
+                su_del.bind_text(2, p.key)?
+                let _ = su_del.step()?
+                if db.changes() > 0 { meta_changed = true }
+            }
         }
     }
     if complete {
@@ -141,9 +318,15 @@ pub fn filing_sync(mut db: sqlite.Db, account: str, source: Vec<Place>, complete
             [.Text(account.clone())])?
         exec(mut db, "DELETE FROM imap_delimiter WHERE account=?1 AND place NOT IN (SELECT key FROM places WHERE account=?1)",
             [.Text(account.clone())])?
-        if db.changes() > 0 { delim_changed = true }
+        if db.changes() > 0 { meta_changed = true }
+        exec(mut db, "DELETE FROM imap_special_use WHERE account=?1 AND place NOT IN (SELECT key FROM places WHERE account=?1)",
+            [.Text(account.clone())])?
+        if db.changes() > 0 { meta_changed = true }
+        exec(mut db, "DELETE FROM imap_absent WHERE account=?1 AND place NOT IN (SELECT key FROM places WHERE account=?1)",
+            [.Text(account.clone())])?
+        if db.changes() > 0 { meta_changed = true }
     }
-    if delim_changed && revision(mut db)? == before_rev { let _ = bump(mut db)? }
+    if meta_changed && revision(mut db)? == before_rev { let _ = bump(mut db)? }
     made
 }
 
@@ -296,9 +479,21 @@ fn filing_split_parent(name: str, delim: str, label_by_name: Map<str, str>) -> (
 /// Only an unassigned custom mailbox is a valid new destination.
 pub fn filing_directory(mut db: sqlite.Db, account: str, mut out: Out)
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let st = db.prepare("SELECT p.remote, p.role, p.mailbox, f.assigned IS NOT NULL FROM places p
-        JOIN imap_filing f ON p.account=f.account AND p.key=f.place
-        WHERE p.account=?1 AND p.role!='inbox' ORDER BY p.remote COLLATE NOCASE, p.key")?
+    let has_su = has_imap_special_use(mut db)?
+    let su_col = if has_su { "u.kind" } else { "NULL" }
+    let su_join = if has_su { "LEFT JOIN imap_special_use u ON u.account=p.account AND u.place=p.key" } else { "" }
+    let abs_filter = if has_imap_absent(mut db)? {
+        "AND NOT EXISTS (SELECT 1 FROM imap_absent a WHERE a.account=p.account AND a.place=p.key)"
+    } else { "" }
+    let sql = "SELECT p.remote, p.role, p.mailbox, f.assigned IS NOT NULL,
+                coalesce(s.checkpoint, '') <> '' AND coalesce(s.resetting, 0) = 0,
+                s.synced_ms, ${su_col}
+         FROM places p
+         JOIN imap_filing f ON p.account=f.account AND p.key=f.place
+         LEFT JOIN streams s ON s.account=p.account AND s.place=p.key
+         ${su_join}
+         WHERE p.account=?1 AND p.role!='inbox' ${abs_filter} ORDER BY p.remote COLLATE NOCASE, p.key"
+    let st = db.prepare(sql)?
     defer { let _ = try st.close() }
     st.bind_text(1, account)?
     out.key("imap_folders")
@@ -306,10 +501,15 @@ pub fn filing_directory(mut db: sqlite.Db, account: str, mut out: Out)
     while st.step()? {
         let role = st.text(1)?
         let name = st.text(0)?
+        let synced_ms: Option<i64> = if st.is_null(5)? { .None } else { .Some(st.int(5)?) }
+        let special_use = if st.is_null(6)? { ImapSpecialUse.None } else { imap_special_use_of(st.text(6)?) }
         out.obj()
         out.field_text("name", name)
         out.field_text("role", role)
         out.field_bool("assigned", st.int(3)? != 0)
+        out.field_bool("synced", st.int(4)? != 0)
+        out.field_opt_int("synced_ms", synced_ms)
+        out.field_opt_text("special_use", special_use.word())
         if role == "custom" && !st.is_null(2)? {
             out.field_text("mailbox", st.text(2)?)
             out.field_opt_text("suggested_role", filing_hint(name))

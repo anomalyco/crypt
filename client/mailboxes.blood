@@ -6,6 +6,7 @@ pub struct ImapFolder {
     box: str
     suggested: str
     assigned: bool
+    special_use: post.ImapSpecialUse = .None
 }
 
 fn imap_folders(account: std.json.Value) -> Vec<ImapFolder> {
@@ -17,9 +18,34 @@ fn imap_folders(account: std.json.Value) -> Vec<ImapFolder> {
         let role = word(f, "role")
         if name == "" || role == "inbox" { continue }
         folders.push(ImapFolder { name, role, box: word(f, "mailbox"),
-            suggested: word(f, "suggested_role"), assigned: wire_flag(f, "assigned") })
+            suggested: word(f, "suggested_role"), assigned: wire_flag(f, "assigned"),
+            special_use: post.imap_special_use_of(word(f, "special_use")) })
     }
     folders
+}
+
+/// Effective server archive folder to read when the user opens `All mail`: prefers an explicitly
+/// assigned archive folder, then a unique non-`\All` archive folder, then a unique `\All` folder.
+/// Returns `""` when multiple unassigned candidates tie so we never guess.
+fn folder_archive_pick(folders: Vec<ImapFolder>) -> str {
+    let real = ""
+    let real_n: u64 = 0
+    let all = ""
+    let all_n: u64 = 0
+    for f in folders {
+        if f.role != "archive" { continue }
+        if f.assigned { return f.name.clone() }
+        if f.special_use == post.ImapSpecialUse.All {
+            all = f.name.clone()
+            all_n += 1
+        } else {
+            real = f.name.clone()
+            real_n += 1
+        }
+    }
+    if real_n == 1 { return real }
+    if real_n == 0 && all_n == 1 { return all }
+    ""
 }
 
 fn role_title(role: str) -> str {
@@ -72,10 +98,14 @@ fn folder_visible(mut s: Shell, id: str) {
         for a in s.dir.accounts {
             if (!place.unified && a.id != place.account) || !a.imap || !folder_bound(s, a.id) { continue }
             let name = ""
-            for f in a.imap_folders {
-                if f.box != id && (f.role == "custom" || f.role != place.role) { continue }
-                if name != "" { name = ""; break }
-                name = f.name.clone()
+            if place.role == "all" {
+                name = folder_archive_pick(a.imap_folders)
+            } else {
+                for f in a.imap_folders {
+                    if f.box != id && (f.role == "custom" || f.role != place.role) { continue }
+                    if name != "" { name = ""; break }
+                    name = f.name.clone()
+                }
             }
             if name != "" {
                 request(mut s, .FolderRead { account: a.id.clone(), folder: name, scope: id.clone() })
@@ -205,8 +235,13 @@ fn imap_menu(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec<Pa
             let roles: Vec<str> = ["sent", "drafts", "archive", "trash", "junk"]
             for use_as in roles {
                 let current = "Not assigned"
-                for f in a.imap_folders {
-                    if f.role == use_as { current = f.name.clone(); break }
+                if use_as == "archive" {
+                    let picked = folder_archive_pick(a.imap_folders)
+                    if picked != "" { current = picked }
+                } else {
+                    for f in a.imap_folders {
+                        if f.role == use_as { current = f.name.clone(); break }
+                    }
                 }
                 pal_offer(mut table, mut hits, query, role_title(use_as), current, "", a.address,
                     .ImapChoose { account: a.id.clone(), role: use_as.clone(), sender: false })

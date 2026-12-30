@@ -5,6 +5,13 @@
 /// connection and its listing (`parked`): listing a large mailbox again takes longer than the messages of a turn.
 namespace crypt
 
+/// Whether a non-inbox IMAP folder pull was requested by the user or scheduled in the background.
+@derive(Copy, Eq, Show)
+pub enum FolderOrigin {
+    User
+    Background
+}
+
 pub struct FolderJob {
     account: str
     folder: str
@@ -14,6 +21,7 @@ pub struct FolderJob {
     restarts: u8 = 0
     /// True once the owning pull attempt has durably committed at least one batch.
     progressed: bool = false
+    origin: FolderOrigin = .User
 }
 
 @derive(Copy, Eq)
@@ -54,13 +62,13 @@ pub enum FolderResume {
 /// `transfer_options`, or `AutoSync` inbox pacing; `.Folder` leaves all three untouched.
 pub enum PullTarget {
     Inbox { skip_meta: bool }
-    Folder { name: str, key: str, scope: str, refreshed: bool = false, restarts: u8 = 0, progressed: bool = false }
+    Folder { name: str, key: str, scope: str, refreshed: bool = false, restarts: u8 = 0, progressed: bool = false, origin: FolderOrigin = .User }
 }
 
 priv fn pull_target_mark_progressed(move target: PullTarget) -> PullTarget {
     match move target {
-        .Folder { name, key, scope, refreshed, restarts, .. } =>
-            .Folder { name, key, scope, refreshed, restarts, progressed: true }
+        .Folder { name, key, scope, refreshed, restarts, origin, .. } =>
+            .Folder { name, key, scope, refreshed, restarts, progressed: true, origin }
         inbox => inbox
     }
 }
@@ -269,12 +277,72 @@ pub fn active_pull_is_folder(active: ActivePull) -> bool {
     active is .Imap { target: .Folder { .. }, .. }
 }
 
+pub fn active_pull_is_user_folder(active: ActivePull) -> bool {
+    active is .Imap { target: .Folder { origin: .User, .. }, .. }
+}
+
+pub fn active_pull_is_bg_folder(active: ActivePull) -> bool {
+    active is .Imap { target: .Folder { origin: .Background, .. }, .. }
+}
+
+pub fn active_pull_matches_bg_folder(slot: ActivePull, account: str, folder: str) -> bool {
+    match slot {
+        .Imap { account: a, target: .Folder { name, origin: .Background, .. }, stale, .. } =>
+            !stale && a == account && name == folder
+        _ => false
+    }
+}
+
+pub fn parked_matches_bg_folder(parked: ParkedPulls, account: str, folder: str) -> bool {
+    active_pull_matches_bg_folder(parked.a, account, folder)
+        || active_pull_matches_bg_folder(parked.b, account, folder)
+        || active_pull_matches_bg_folder(parked.c, account, folder)
+}
+
+
+
 pub fn active_pull_folder_job(active: ActivePull) -> Option<FolderJob> {
     match active {
-        .Imap { account, target: .Folder { name, scope, refreshed, restarts, progressed, .. }, .. } =>
-            .Some(FolderJob { account: account.clone(), folder: name.clone(), scope: scope.clone(), refreshed, restarts, progressed })
+        .Imap { account, target: .Folder { name, scope, refreshed, restarts, progressed, origin, .. }, .. } =>
+            .Some(FolderJob { account: account.clone(), folder: name.clone(), scope: scope.clone(), refreshed, restarts, progressed, origin })
         _ => .None
     }
+}
+
+/// Upgrade a live, non-stale `.Background` folder pull for `(account, folder)` to `.User` with
+/// the user's `scope` so it finishes with normal progress and `FolderDone` notification.
+pub fn active_pull_upgrade_folder(mut slot: ActivePull, account: str, folder: str, scope: str) -> bool
+    needs { provider.MailWire, std.sys.Clock } {
+    let matches = match slot {
+        .Imap { account: a, target: .Folder { name, origin: .Background, .. }, stale, .. } =>
+            !stale && a == account && name == folder
+        _ => false
+    }
+    if !matches { return false }
+    let cur = ActivePull.None
+    std.mem.swap(mut cur, mut slot)
+    match move cur {
+        .Imap { account: a, target, login, link, phase, stale } => {
+            let next_target = match move target {
+                .Folder { name, key, refreshed, restarts, progressed, .. } =>
+                    PullTarget.Folder { name, key, scope: scope.clone(), refreshed, restarts, progressed, origin: .User }
+                inbox => inbox
+            }
+            active_pull_replace(mut slot, .Imap { account: a, target: move next_target, login, link, phase, stale })
+            true
+        }
+        other => {
+            active_pull_replace(mut slot, move other)
+            false
+        }
+    }
+}
+
+pub fn parked_upgrade_folder(mut parked: ParkedPulls, account: str, folder: str, scope: str) -> bool
+    needs { provider.MailWire, std.sys.Clock } {
+    active_pull_upgrade_folder(mut parked.a, account, folder, scope)
+        || active_pull_upgrade_folder(mut parked.b, account, folder, scope)
+        || active_pull_upgrade_folder(mut parked.c, account, folder, scope)
 }
 
 /// `(done, total)` for an active non-inbox IMAP folder read; `(0, 0)` while authenticating,
@@ -347,8 +415,8 @@ pub fn parked_mark_folder_stale(mut parked: ParkedPulls, account: str, key: str)
     active_pull_mark_folder_stale(mut parked.c, account, key)
 }
 
-priv fn slot_is_folder_other_stream(slot: ActivePull, skip_acct: str, skip_key: str) -> bool {
-    if !active_pull_is_folder(slot) { return false }
+priv fn slot_is_user_folder_other_stream(slot: ActivePull, skip_acct: str, skip_key: str) -> bool {
+    if !active_pull_is_user_folder(slot) { return false }
     !(skip_acct != "" && skip_key != "" && active_pull_account(slot) == skip_acct && active_pull_stream_key(slot) == skip_key)
 }
 
@@ -356,10 +424,10 @@ pub fn parked_has_folder(parked: ParkedPulls) -> bool {
     active_pull_is_folder(parked.a) || active_pull_is_folder(parked.b) || active_pull_is_folder(parked.c)
 }
 
-pub fn parked_has_folder_other_stream(parked: ParkedPulls, skip_acct: str, skip_key: str) -> bool {
-    slot_is_folder_other_stream(parked.a, skip_acct, skip_key)
-        || slot_is_folder_other_stream(parked.b, skip_acct, skip_key)
-        || slot_is_folder_other_stream(parked.c, skip_acct, skip_key)
+pub fn parked_has_user_folder_other_stream(parked: ParkedPulls, skip_acct: str, skip_key: str) -> bool {
+    slot_is_user_folder_other_stream(parked.a, skip_acct, skip_key)
+        || slot_is_user_folder_other_stream(parked.b, skip_acct, skip_key)
+        || slot_is_user_folder_other_stream(parked.c, skip_acct, skip_key)
 }
 
 priv fn stream_stamp_read(mut db: sqlite.Db, account: str, key: str) -> StreamStamp
@@ -394,8 +462,20 @@ pub fn active_pull_park(mut active: ActivePull, mut parked: ParkedPulls) -> Opti
     parked_compact(mut parked)
     let evicted: Option<FolderJob> = .None
     if !(parked.a is .None) && !(parked.b is .None) && !(parked.c is .None) {
-        evicted = active_pull_folder_job(parked.a)
-        active_pull_drop(mut parked.a)
+        // Evict a background folder pull before an inbox or explicit user folder pull.
+        if active_pull_is_bg_folder(parked.a) {
+            evicted = active_pull_folder_job(parked.a)
+            active_pull_drop(mut parked.a)
+        } else if active_pull_is_bg_folder(parked.b) {
+            evicted = active_pull_folder_job(parked.b)
+            active_pull_drop(mut parked.b)
+        } else if active_pull_is_bg_folder(parked.c) {
+            evicted = active_pull_folder_job(parked.c)
+            active_pull_drop(mut parked.c)
+        } else {
+            evicted = active_pull_folder_job(parked.a)
+            active_pull_drop(mut parked.a)
+        }
         parked_compact(mut parked)
     }
     if parked.a is .None { std.mem.swap(mut parked.a, mut active) }
@@ -414,21 +494,56 @@ pub fn active_pull_unpark(mut parked: ParkedPulls) needs { provider.MailWire, st
 /// Close only parked pulls whose account matches `scope`, returning any dropped folder jobs.
 pub fn active_pull_unpark_scope_jobs(mut parked: ParkedPulls, scope: ConflictScope) -> Vec<FolderJob>
     needs { provider.MailWire, std.sys.Clock } {
+    active_pull_unpark_scope_except_bg(mut parked, scope, "", "")
+}
+
+/// Like `active_pull_unpark_scope_jobs`, but preserves a live, non-stale `.Background` folder pull
+/// matching `(keep_acct, keep_folder)` so an incoming `FolderRead` can upgrade it after expiry
+/// handling while still cleaning up other streams (such as the same account's `INBOX`).
+pub fn active_pull_unpark_scope_except_bg(mut parked: ParkedPulls, scope: ConflictScope,
+                                          keep_acct: str, keep_folder: str) -> Vec<FolderJob>
+    needs { provider.MailWire, std.sys.Clock } {
     let dropped: Vec<FolderJob> = []
     if scope is .None { return dropped }
-    if scope.matches(active_pull_account(parked.a)) {
+    let keep = keep_acct != "" && keep_folder != ""
+    if scope.matches(active_pull_account(parked.a))
+        && !(keep && active_pull_matches_bg_folder(parked.a, keep_acct, keep_folder)) {
         if active_pull_folder_job(parked.a) is .Some(j) { dropped.push(move j) }
         active_pull_drop(mut parked.a)
     }
-    if scope.matches(active_pull_account(parked.b)) {
+    if scope.matches(active_pull_account(parked.b))
+        && !(keep && active_pull_matches_bg_folder(parked.b, keep_acct, keep_folder)) {
         if active_pull_folder_job(parked.b) is .Some(j) { dropped.push(move j) }
         active_pull_drop(mut parked.b)
     }
-    if scope.matches(active_pull_account(parked.c)) {
+    if scope.matches(active_pull_account(parked.c))
+        && !(keep && active_pull_matches_bg_folder(parked.c, keep_acct, keep_folder)) {
         if active_pull_folder_job(parked.c) is .Some(j) { dropped.push(move j) }
         active_pull_drop(mut parked.c)
     }
     parked_compact(mut parked)
+    dropped
+}
+
+/// Close only parked `.Background` folder pulls whose account matches `scope`, leaving
+/// inbox and explicit `.User` folder pulls untouched. Returns dropped jobs.
+pub fn active_pull_unpark_bg_scope(mut parked: ParkedPulls, scope: ConflictScope) -> Vec<FolderJob>
+    needs { provider.MailWire, std.sys.Clock } {
+    let dropped: Vec<FolderJob> = []
+    if scope is .None { return dropped }
+    if active_pull_is_bg_folder(parked.a) && scope.matches(active_pull_account(parked.a)) {
+        if active_pull_folder_job(parked.a) is .Some(j) { dropped.push(move j) }
+        active_pull_drop(mut parked.a)
+    }
+    if active_pull_is_bg_folder(parked.b) && scope.matches(active_pull_account(parked.b)) {
+        if active_pull_folder_job(parked.b) is .Some(j) { dropped.push(move j) }
+        active_pull_drop(mut parked.b)
+    }
+    if active_pull_is_bg_folder(parked.c) && scope.matches(active_pull_account(parked.c)) {
+        if active_pull_folder_job(parked.c) is .Some(j) { dropped.push(move j) }
+        active_pull_drop(mut parked.c)
+    }
+    if dropped.len() > 0 { parked_compact(mut parked) }
     dropped
 }
 
@@ -438,12 +553,12 @@ pub fn active_pull_unpark_scope(mut parked: ParkedPulls, scope: ConflictScope)
     let _ = active_pull_unpark_scope_jobs(mut parked, scope)
 }
 
-/// Close only parked inbox pulls (leaving explicit user-requested folder reads intact).
+/// Close parked inbox and background folder pulls (leaving explicit user-requested folder reads intact).
 pub fn active_pull_unpark_inbox(mut parked: ParkedPulls)
     needs { provider.MailWire, std.sys.Clock } {
-    if !active_pull_is_folder(parked.a) { active_pull_drop(mut parked.a) }
-    if !active_pull_is_folder(parked.b) { active_pull_drop(mut parked.b) }
-    if !active_pull_is_folder(parked.c) { active_pull_drop(mut parked.c) }
+    if !active_pull_is_user_folder(parked.a) { active_pull_drop(mut parked.a) }
+    if !active_pull_is_user_folder(parked.b) { active_pull_drop(mut parked.b) }
+    if !active_pull_is_user_folder(parked.c) { active_pull_drop(mut parked.c) }
     parked_compact(mut parked)
 }
 
@@ -512,13 +627,59 @@ pub fn parked_has_resumable_folder(parked: ParkedPulls) -> bool {
         || slot_resumable_folder(parked.c, parked)
 }
 
+pub fn parked_has_resumable_user_folder(parked: ParkedPulls) -> bool {
+    (active_pull_is_user_folder(parked.a) && slot_resumable_folder(parked.a, parked))
+        || (active_pull_is_user_folder(parked.b) && slot_resumable_folder(parked.b, parked))
+        || (active_pull_is_user_folder(parked.c) && slot_resumable_folder(parked.c, parked))
+}
+
+/// Drop parked `.Background` folder pulls whose account is no longer eligible (or whose folder
+/// vanished from `LIST`), leaving explicit `.User` folder pulls untouched. Returns dropped jobs.
+pub fn parked_drop_ineligible_bg(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSync,
+                                 mut parked: ParkedPulls, setup: bool, now_ms: u64) -> Vec<FolderJob>
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } fails { sqlite.SqliteError } {
+    let dropped: Vec<FolderJob> = []
+    if active_pull_is_bg_folder(parked.a) {
+        let acct = active_pull_account(parked.a)
+        let key = active_pull_stream_key(parked.a)
+        if setup || !autosync_bg_account_ready(mut db, logins, sched, acct, now_ms)?
+            || !post.imap_place_bg_syncable(mut db, acct, key)? {
+            if active_pull_folder_job(parked.a) is .Some(j) { dropped.push(move j) }
+            active_pull_drop(mut parked.a)
+        }
+    }
+    if active_pull_is_bg_folder(parked.b) {
+        let acct = active_pull_account(parked.b)
+        let key = active_pull_stream_key(parked.b)
+        if setup || !autosync_bg_account_ready(mut db, logins, sched, acct, now_ms)?
+            || !post.imap_place_bg_syncable(mut db, acct, key)? {
+            if active_pull_folder_job(parked.b) is .Some(j) { dropped.push(move j) }
+            active_pull_drop(mut parked.b)
+        }
+    }
+    if active_pull_is_bg_folder(parked.c) {
+        let acct = active_pull_account(parked.c)
+        let key = active_pull_stream_key(parked.c)
+        if setup || !autosync_bg_account_ready(mut db, logins, sched, acct, now_ms)?
+            || !post.imap_place_bg_syncable(mut db, acct, key)? {
+            if active_pull_folder_job(parked.c) is .Some(j) { dropped.push(move j) }
+            active_pull_drop(mut parked.c)
+        }
+    }
+    if dropped.len() > 0 { parked_compact(mut parked) }
+    dropped
+}
+
 /// Take the oldest parked non-inbox folder pull whose `(account, place)` stream is not also held
 /// by a parked inbox pull, or return its job as `.Stale` if the connection died, the listing
 /// expired, or another writer advanced/reset the stream.
 pub fn active_pull_resume_folder(mut db: sqlite.Db, mut active: ActivePull, mut parked: ParkedPulls, now_ms: u64) -> FolderResume
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } {
     let cur = ActivePull.None
-    if slot_resumable_folder(parked.a, parked) { std.mem.swap(mut cur, mut parked.a) }
+    if active_pull_is_user_folder(parked.a) && slot_resumable_folder(parked.a, parked) { std.mem.swap(mut cur, mut parked.a) }
+    else if active_pull_is_user_folder(parked.b) && slot_resumable_folder(parked.b, parked) { std.mem.swap(mut cur, mut parked.b) }
+    else if active_pull_is_user_folder(parked.c) && slot_resumable_folder(parked.c, parked) { std.mem.swap(mut cur, mut parked.c) }
+    else if slot_resumable_folder(parked.a, parked) { std.mem.swap(mut cur, mut parked.a) }
     else if slot_resumable_folder(parked.b, parked) { std.mem.swap(mut cur, mut parked.b) }
     else if slot_resumable_folder(parked.c, parked) { std.mem.swap(mut cur, mut parked.c) }
     parked_compact(mut parked)
@@ -558,8 +719,8 @@ pub fn active_pull_resume_folder(mut db: sqlite.Db, mut active: ActivePull, mut 
             }
             provider.ImapLink.close_now(move link)
             match target {
-                .Folder { name, scope, refreshed, restarts, progressed, .. } =>
-                    .Stale { job: FolderJob { account, folder: name, scope, refreshed, restarts, progressed } }
+                .Folder { name, scope, refreshed, restarts, progressed, origin, .. } =>
+                    .Stale { job: FolderJob { account, folder: name, scope, refreshed, restarts, progressed, origin } }
                 .Inbox { .. } => .None
             }
         }
@@ -590,6 +751,9 @@ pub fn ConflictScope.matches(scope: ConflictScope, account: str) -> bool {
 pub struct ParsedConflict {
     scope: ConflictScope = .None
     cancels_initial: bool = false
+    /// When true, only `.Background` folder pulls in `scope` are invalidated (leaving inbox
+    /// and explicit `.User` folder pulls running).
+    bg_only: bool = false
 }
 
 priv fn scope_for_account(target: str) -> ConflictScope {
@@ -658,6 +822,9 @@ priv fn pull_command_conflict(command: str) -> ParsedConflict {
     if name == "RequestKeychainAccess" || name == "AdoptClientNow" {
         let scope = if target == "" { ConflictScope.None } else { ConflictScope.Account(target) }
         return ParsedConflict { scope, cancels_initial: false }
+    }
+    if name == "SetMailboxRole" || name == "ConfigureImapWrites" {
+        return ParsedConflict { scope: scope_for_account(target), cancels_initial: false, bg_only: true }
     }
     if name == "NetworkChanged" {
         return ParsedConflict { scope: .Global, cancels_initial: false }
@@ -743,15 +910,19 @@ priv fn pull_command_conflicts(command: str) -> bool {
     !(pull_command_conflict(command).scope is .None)
 }
 
+priv fn conflict_matches_slot(conflict: ParsedConflict, slot: ActivePull) -> bool {
+    (!conflict.bg_only || active_pull_is_bg_folder(slot)) && conflict.scope.matches(active_pull_account(slot))
+}
+
 /// Return true if `work` conflicts with `active` or any parked pull, scoped by account when known.
 pub fn active_pull_conflicts(active: ActivePull, parked: ParkedPulls, work: Work) -> bool {
     if active is .None && parked.empty() { return false }
-    let scope = pull_work_conflict(work)
-    if scope is .None { return false }
-    scope.matches(active_pull_account(active))
-        || scope.matches(active_pull_account(parked.a))
-        || scope.matches(active_pull_account(parked.b))
-        || scope.matches(active_pull_account(parked.c))
+    let conflict = pull_work_conflict_detail(work)
+    if conflict.scope is .None { return false }
+    conflict_matches_slot(conflict, active)
+        || conflict_matches_slot(conflict, parked.a)
+        || conflict_matches_slot(conflict, parked.b)
+        || conflict_matches_slot(conflict, parked.c)
 }
 
 /// Record how a pull ended. A refused sign-in is tried again before anyone is asked for it.
@@ -858,7 +1029,15 @@ fn pull_record_ok(mut sched: AutoSync, account: str, kind: str, skip_meta: bool,
     sched.paces[idx].failures = 0
     sched.paces[idx].allow_reset = false
     sched.paces[idx].last_sync_ms = now_ms
-    if !skip_meta { sched.paces[idx].last_meta_ms = now_ms }
+    if !skip_meta {
+        sched.paces[idx].last_meta_ms = now_ms
+        if kind == "imap" {
+            sched.paces[idx].inbox_listed = true
+            if !has_more && sched.paces[idx].inbox_listed_ms == 0 {
+                sched.paces[idx].inbox_listed_ms = now_ms
+            }
+        }
+    }
     let quota_wait = if kind == "gmail" { sched.paces[idx].gmail_quota.wait_ms(now_ms) } else { 0u64 }
     if has_more {
         sched.paces[idx].next_sync_ms = now_ms + std.num.max<u64>(AUTOSYNC_RESUME_MS, quota_wait)
@@ -972,38 +1151,67 @@ priv fn imap_commit_target_ok(mut db: sqlite.Db, target: PullTarget, account: st
 
 const PULL_DEFERRED_MAX: u64 = 64
 
+priv fn defer_list_clear(mut list: Vec<str>, key: str) {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i] == key {
+            let _ = try list.remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn defer_list_push(mut list: Vec<str>, key: str) {
+    if key == "" { return }
+    defer_list_clear(mut list, key)
+    if list.len() >= PULL_DEFERRED_MAX {
+        let _ = try list.remove(0)
+    }
+    list.push(key.clone())
+}
+
 /// Move `key` to the back of `account`'s in-memory deferred list so a single message that keeps
 /// timing out cannot head-of-line block the rest of an Inbox backfill across retries (#202).
 fn pull_defer_key(mut sched: AutoSync, account: str, key: str) {
     if key == "" { return }
     let idx = pace_index(mut sched, account)
-    let i: u64 = 0
-    while i < sched.paces[idx].deferred_keys.len() {
-        if sched.paces[idx].deferred_keys[i] == key {
-            let _ = try sched.paces[idx].deferred_keys.remove(i)
-        } else {
-            i += 1
-        }
-    }
-    if sched.paces[idx].deferred_keys.len() >= PULL_DEFERRED_MAX {
-        let _ = try sched.paces[idx].deferred_keys.remove(0)
-    }
-    sched.paces[idx].deferred_keys.push(key.clone())
+    defer_list_push(mut sched.paces[idx].deferred_keys, key)
 }
 
 fn pull_clear_deferred(mut sched: AutoSync, account: str, key: str) {
     for idx in 0..sched.paces.len() {
         if sched.paces[idx].account != account { continue }
-        let i: u64 = 0
-        while i < sched.paces[idx].deferred_keys.len() {
-            if sched.paces[idx].deferred_keys[i] == key {
-                let _ = try sched.paces[idx].deferred_keys.remove(i)
-            } else {
-                i += 1
-            }
-        }
+        defer_list_clear(mut sched.paces[idx].deferred_keys, key)
         return
     }
+}
+
+fn folder_defer_key(mut sched: AutoSync, account: str, folder: str, key: str) {
+    if key == "" { return }
+    let idx = folder_pace_index(mut sched, account, folder)
+    defer_list_push(mut sched.folder_paces[idx].deferred_keys, key)
+}
+
+fn folder_clear_deferred(mut sched: AutoSync, account: str, folder: str, key: str) {
+    for idx in 0..sched.folder_paces.len() {
+        if sched.folder_paces[idx].account != account || sched.folder_paces[idx].folder != folder { continue }
+        defer_list_clear(mut sched.folder_paces[idx].deferred_keys, key)
+        return
+    }
+}
+
+fn folder_deferred_keys(sched: AutoSync, account: str, folder: str) -> Vec<str> {
+    for fp in sched.folder_paces {
+        if fp.account == account && fp.folder == folder { return fp.deferred_keys.clone() }
+    }
+    []
+}
+
+fn folder_set_deferred_keys(mut sched: AutoSync, account: str, folder: str, move keys: Vec<str>) {
+    if keys.len() == 0 && folder_pace_find(sched, account, folder) is .None { return }
+    let idx = folder_pace_index(mut sched, account, folder)
+    sched.folder_paces[idx].deferred_keys = move keys
 }
 
 fn pull_deferred_keys(sched: AutoSync, account: str) -> Vec<str> {
@@ -1036,6 +1244,57 @@ fn pull_defer_tail(deferred: Vec<str>, move changes: Vec<provider.Change>) -> Ve
     }
     out
 }
+/// Reorder `keys` (such as due unreadable `revisit` entries) so any key in `deferred` is
+/// attempted after all others, in deferral order (most recently timed out last).
+fn pull_defer_keys_tail(deferred: Vec<str>, move keys: Vec<str>) -> Vec<str> {
+    if deferred.len() == 0 || keys.len() <= 1 { return keys }
+    let out: Vec<str> = Vec.with_capacity<str>(keys.len())
+    let tail: Vec<str> = []
+    for k in move keys {
+        if deferred.contains(k) { tail.push(move k) } else { out.push(move k) }
+    }
+    if tail.len() == 0 { return out }
+    for dk in deferred {
+        for k in tail {
+            if k == dk { out.push(k.clone()) }
+        }
+    }
+    out
+}
+
+/// Partition `changes` and `revisit` so every deferred read (both `.Present` entries and
+/// unreadable retries) runs after ALL non-deferred reads across both lists, in deferral order
+/// (most recently timed out last, deduplicated). `.Flags` and `.Removed` stay in `changes`.
+fn pull_defer_plan(deferred: Vec<str>, move changes: Vec<provider.Change>,
+                   move revisit: Vec<str>) -> (Vec<provider.Change>, Vec<str>) {
+    if deferred.len() == 0 { return (changes, revisit) }
+    let out_changes: Vec<provider.Change> = Vec.with_capacity<provider.Change>(changes.len())
+    let out_revisit: Vec<str> = Vec.with_capacity<str>(revisit.len())
+    let pool: Vec<str> = []
+    for ch in move changes {
+        if ch is .Present { key, .. } && deferred.contains(key) {
+            pool.push(key.clone())
+        } else {
+            out_changes.push(move ch)
+        }
+    }
+    for k in move revisit {
+        if deferred.contains(k) {
+            pool.push(move k)
+        } else {
+            out_revisit.push(move k)
+        }
+    }
+    if pool.len() > 0 {
+        for dk in deferred {
+            if pool.contains(dk) && !out_revisit.contains(dk) {
+                out_revisit.push(dk.clone())
+            }
+        }
+    }
+    (out_changes, out_revisit)
+}
+
 fn active_open_imap(mut db: sqlite.Db, login: SignIn, move target: PullTarget, deferred: Vec<str>) -> (bool, ActivePull)
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError, post.Fault, provider.ProviderError } {
@@ -1050,10 +1309,11 @@ fn active_open_imap(mut db: sqlite.Db, login: SignIn, move target: PullTarget, d
         }
         .Folder { key, .. } => key.clone()
     }
+    let require_bg = target is .Folder { origin: .Background, .. }
     let result = Transfer {}
-    let ImapListing { place, batch, revisit, changes: raw_changes, end, reset } =
-        imap_list_and_sync(mut db, mut link, login, expect_key, mut result)?
-    if raw_changes.len() == 0 && revisit.len() == 0 {
+    let ImapListing { place, batch, revisit: raw_revisit, changes: raw_changes, end, reset } =
+        imap_list_and_sync(mut db, mut link, login, expect_key, require_bg, mut result)?
+    if raw_changes.len() == 0 && raw_revisit.len() == 0 {
         batch.end = move end
         pull_items(mut db, batch, mut result)?
         imap_commit_target_ok(mut db, target, login.account, login, true, wall_ms())?
@@ -1061,7 +1321,7 @@ fn active_open_imap(mut db: sqlite.Db, login: SignIn, move target: PullTarget, d
         return (false, .None)
     }
     let stamp = stream_stamp_read(mut db, login.account, place.key)?
-    let changes = pull_defer_tail(deferred, pull_imap_newest_first(move raw_changes))
+    let (changes, revisit) = pull_defer_plan(deferred, pull_imap_newest_first(move raw_changes), move raw_revisit)
     (false, .Imap {
         account: login.account.clone(), target, login: login.clone(), link,
         phase: .Fetching {
@@ -1394,7 +1654,8 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
             let stepped: Result<Option<(str, str, StreamStamp, provider.ImapSync, Transfer)>, (post.TroubleKind, post.TroubleReason)> = try {
                 if link.prepare_step(mut flow, deadline_ns)? is .Some(_) {
                     let result = Transfer {}
-                    let (selected, name, sync_flow) = imap_prepare_sync(mut db, link, login, expect_key, mut result)?
+                    let require_bg = target is .Folder { origin: .Background, .. }
+                    let (selected, name, sync_flow) = imap_prepare_sync(mut db, link, login, expect_key, require_bg, mut result)?
                     let stamp = stream_stamp_read(mut db, account, selected)?
                     .Ok(.Some((selected, name, move stamp, move sync_flow, move result)))
                 } else {
@@ -1419,7 +1680,8 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                 }
                 .Ok(.None) => {
                     let next_turns = turns + 1
-                    let yield_now = next_turns >= AUTOSYNC_PULL_ITEMS && other_due
+                    let is_bg_folder = target is .Folder { origin: .Background, .. }
+                    let yield_now = (is_bg_folder || next_turns >= AUTOSYNC_PULL_ITEMS) && other_due
                     active_pull_replace(mut active, ActivePull.Imap {
                         account, target, login, link,
                         phase: .Preparing { flow, deadline_ns, turns: if yield_now { 0 } else { next_turns }, resumed },
@@ -1487,7 +1749,12 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                         return PullStep { committed: save_ok, done: true, folder_end }
                     }
                     let ordered = pull_imap_newest_first(move raw_changes)
-                    let changes = if is_folder { ordered } else { pull_defer_tail(pull_deferred_keys(sched, account), move ordered) }
+                    let def: Vec<str> = match target {
+                        .Inbox { .. } => pull_deferred_keys(sched, account)
+                        .Folder { name: fname, origin: .Background, .. } => folder_deferred_keys(sched, account, fname)
+                        .Folder { .. } => []
+                    }
+                    let (changes, revisit) = pull_defer_plan(def, move ordered, move revisit)
                     active_pull_replace(mut active, ActivePull.Imap {
                         account, target, login, link,
                         phase: .Fetching {
@@ -1499,7 +1766,8 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                 }
                 .Ok(.None) => {
                     let next_turns = turns + 1
-                    let yield_now = next_turns >= AUTOSYNC_PULL_ITEMS && other_due
+                    let is_bg_folder = target is .Folder { origin: .Background, .. }
+                    let yield_now = (is_bg_folder || next_turns >= AUTOSYNC_PULL_ITEMS) && other_due
                     active_pull_replace(mut active, ActivePull.Imap {
                         account, target, login, link,
                         phase: .Listing { flow, selected, name, stamp, deadline_ns, result, turns: if yield_now { 0 } else { next_turns }, resumed },
@@ -1525,6 +1793,8 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
         }
         .Imap { account, target, login, link, phase: .Fetching { place, stamp, reset, batch, size, changes, idx, revisit, ridx, reading, end, result, fetched, listed_ms, relist }, .. } => {
             let is_folder = target is .Folder { .. }
+            let is_bg_folder = target is .Folder { origin: .Background, .. }
+            let item_cap = if is_bg_folder { AUTOSYNC_BG_FOLDER_ITEMS } else { AUTOSYNC_PULL_ITEMS }
             let committed = false
             let meta: u64 = 0
             let did_fetch = false
@@ -1533,7 +1803,7 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
             let to_read: Option<InFlightRead> = move reading
             if to_read is .None {
                 while err_reason is .None && idx < changes.len() {
-                    if fetched >= AUTOSYNC_PULL_ITEMS { paused = true; break }
+                    if fetched >= item_cap || (is_bg_folder && other_due) { paused = true; break }
                     let ch = changes[idx].clone()
                     idx += 1
                     match ch {
@@ -1560,8 +1830,10 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                             if meta >= 32 { break }
                         }
                         .Removed { key } => {
-                            if !reset { batch.items.push(post.SyncItem.Removed(key.clone())) }
-                            if revisit.len() > 0 { skip_visited(mut revisit, key) }
+                            if !reset {
+                                batch.items.push(post.SyncItem.Removed(key.clone()))
+                                if revisit.len() > 0 { skip_visited(mut revisit, key) }
+                            }
                             meta += 1
                             if meta >= 32 { break }
                         }
@@ -1569,7 +1841,7 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                     }
                 }
                 if err_reason is .None && !paused && !did_fetch && idx >= changes.len() && ridx < revisit.len() {
-                    if fetched >= AUTOSYNC_PULL_ITEMS {
+                    if fetched >= item_cap || (is_bg_folder && other_due) {
                         paused = true
                     } else {
                         let key = revisit[ridx].clone()
@@ -1592,13 +1864,23 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                         return PullStep { committed: false, done: false }
                     }
                     .Done { item, key, from_revisit } => {
-                        if !is_folder { pull_clear_deferred(mut sched, account, key) }
+                        match target {
+                            .Inbox { .. } => pull_clear_deferred(mut sched, account, key)
+                            .Folder { name: fname, origin: .Background, .. } => folder_clear_deferred(mut sched, account, fname, key)
+                            .Folder { .. } => ()
+                        }
                         fetched += 1
                         batch.items.push(move item)
                         if !from_revisit && revisit.len() > 0 { skip_visited(mut revisit, key) }
                     }
                     .Err { key, kind, reason } => {
-                        if !is_folder && reason == .Timeout { pull_defer_key(mut sched, account, key) }
+                        if reason == .Timeout {
+                            match target {
+                                .Inbox { .. } => pull_defer_key(mut sched, account, key)
+                                .Folder { name: fname, origin: .Background, .. } => folder_defer_key(mut sched, account, fname, key)
+                                .Folder { .. } => ()
+                            }
+                        }
                         err_reason = .Some((kind, reason))
                     }
                 }
@@ -1617,7 +1899,8 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
             }
             let finished = !paused && idx >= changes.len() && ridx >= revisit.len()
             if !is_folder && pace_find(sched, account) is .Some(p) && p.nudged { relist = true }
-            if paused && (is_folder || sched.enabled) && !pull_listing_stale(listed_ms, relist, now_ms) {
+            let slice_full = is_bg_folder && fetched >= AUTOSYNC_BG_FOLDER_ITEMS
+            if paused && !slice_full && (is_folder || sched.enabled) && !pull_listing_stale(listed_ms, relist, now_ms) {
                 let flush_ok = try {
                     if batch.items.len() > 0 {
                         pull_items(mut db, batch, mut result)?
@@ -1642,7 +1925,7 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                     let folder_end = if is_folder { FolderEnd.Failed { err: .Stale } } else { FolderEnd.None }
                     return PullStep { committed, done: true, folder_end }
                 }
-                fetched = 0
+                if !is_bg_folder { fetched = 0 }
                 if other_due {
                     imap_record_outcome(mut db, mut sched, target, account, login, .PausedYield, now_ms)
                 }

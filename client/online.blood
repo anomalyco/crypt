@@ -554,18 +554,18 @@ pub fn validate_folder_read(mut db: sqlite.Db, sessions: Vec<SignIn>, account: s
 /// Never changes the account's inbox, clears an inbox failure, or modifies its rights.
 pub fn open_folder_read(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str, name: str, scope: str) -> FolderOpen
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } {
-    open_folder_read_attempt(mut db, sessions, account, name, scope, false, 0)
+    open_folder_read_attempt(mut db, sessions, account, name, scope, false, 0, .User)
 }
 
 pub fn open_folder_read_attempt(mut db: sqlite.Db, sessions: Vec<SignIn>, account: str, name: str,
-                                scope: str, refreshed: bool, restarts: u8) -> FolderOpen
+                                scope: str, refreshed: bool, restarts: u8, origin: FolderOrigin) -> FolderOpen
     needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } {
     try {
         let (login, key) = match folder_read_login(mut db, sessions, account, name)? {
             .Ok(pair) => pair
             .Err(answer) => return .Done { answer }
         }
-        let target = PullTarget.Folder { name: name.clone(), key, scope: scope.clone(), refreshed, restarts }
+        let target = PullTarget.Folder { name: name.clone(), key, scope: scope.clone(), refreshed, restarts, origin }
         let next = active_open_imap_stepped(login, move target)?
         .Started { pull: move next }
     } catch {
