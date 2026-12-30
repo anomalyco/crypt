@@ -1,23 +1,23 @@
 #!/bin/sh
-# Run the pinned public Blood 0.0.26 toolchain (installed via scripts/install-toolchain.sh).
+# Run the pinned public Blood 0.0.27 toolchain (installed via scripts/install-toolchain.sh).
 set -eu
 root=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
 cd "$root"
 if [ -n "${BLOOD_SDK:-}" ]; then
     sdk=$BLOOD_SDK
 else
-    sdk="$root/.toolchain/blood-0.0.26"
+    sdk="$root/.toolchain/blood-0.0.27"
 fi
 blood=$sdk/bin/blood
 if [ ! -x "$blood" ] || [ ! -d "$sdk/bin/std-store" ]; then
-    echo 'Run `bash scripts/install-toolchain.sh` or set BLOOD_SDK to the Blood 0.0.26 SDK.' >&2
+    echo 'Run `bash scripts/install-toolchain.sh` or set BLOOD_SDK to the Blood 0.0.27 SDK.' >&2
     exit 1
 fi
 # Stage-id hash in --version is per-target (macOS arm64, Linux x86_64, Linux arm64).
 ver=$("$blood" --version)
 case "$ver" in
-    'blood 0.0.26 (#26b18274,'*|'blood 0.0.26 (#9278c48e,'*|'blood 0.0.26 (#be87d287,'*) ;;
-    *) echo 'Crypt requires Blood 0.0.26 (#26b18274 / #9278c48e / #be87d287).' >&2; exit 1 ;;
+    'blood 0.0.27 (#fcb6d629,'*|'blood 0.0.27 (#b574eb11,'*|'blood 0.0.27 (#ec1d035d,'*) ;;
+    *) echo 'Crypt requires Blood 0.0.27 (#fcb6d629 / #b574eb11 / #ec1d035d).' >&2; exit 1 ;;
 esac
 
 # Every pkg/* workspace member declared in workspace.blood.
@@ -42,8 +42,8 @@ mkdir -p .blood
 if [ -f "$sdk/pkg/.stamp" ]; then
     want_stamp=$(cat "$sdk/pkg/.stamp")
     case "$want_stamp" in
-        '0.0.26-'*) ;;
-        *) echo "The Blood SDK pkg/.stamp does not match Blood 0.0.26: $want_stamp" >&2; exit 1 ;;
+        '0.0.27-'*) ;;
+        *) echo "The Blood SDK pkg/.stamp does not match Blood 0.0.27: $want_stamp" >&2; exit 1 ;;
     esac
 else
     # Unstamped SDK (e.g. manually extracted source archive): validate manifests and derive a

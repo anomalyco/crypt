@@ -1,37 +1,37 @@
 #!/usr/bin/env bash
-# Download, SHA-256-verify, and unpack the pinned public Blood 0.0.26 toolchain
-# (compiler + std-store + matching pkg/* from anomalyco/blood v0.0.26) into
-# .toolchain/blood-0.0.26/ and stage pkg/ in the repository root.
+# Download, SHA-256-verify, and unpack the pinned public Blood 0.0.27 toolchain
+# (compiler + std-store + matching pkg/* from anomalyco/blood v0.0.27) into
+# .toolchain/blood-0.0.27/ and stage pkg/ in the repository root.
 #
 # Usage:
 #   bash scripts/install-toolchain.sh [--force] [--tarball FILE] [--src-tarball FILE]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="0.0.26"
-COMMIT="5e39bf1d"
+VERSION="0.0.27"
+COMMIT="635fdfc3"
 TAG="v${VERSION}"
 BLOOD_REPO="${BLOOD_REPOSITORY:-anomalyco/blood}"
 STAMP_VERSION="${VERSION}-${COMMIT}+r1"
 
-# Note: anomalyco/blood v0.0.26 publishes platform compiler archives without a separate pkg
-# release asset, so pkg/ is fetched from the v0.0.26 tag archive and pinned by SHA-256.
+# Note: anomalyco/blood v0.0.27 publishes platform compiler archives without a separate pkg
+# release asset, so pkg/ is fetched from the v0.0.27 tag archive and pinned by SHA-256.
 # Switch to the dedicated release asset once upstream publishes one.
 SRC_NAME="v${VERSION}.tar.gz"
-SRC_SHA256="9f8c3d6cc20dab58c10172449c97c37328db9f6a08522da2ee43ab48b96d862b"
+SRC_SHA256="015059a654854868d4cd66f79d1fc7edcede6a4fd2ff69f0289f77eb409e55d4"
 
 case "$(uname -s):$(uname -m)" in
   Darwin:arm64)
     TAR_NAME="blood-${VERSION}-macos-arm64.tar.gz"
-    BIN_SHA256="d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028"
+    BIN_SHA256="cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a"
     ;;
   Linux:x86_64)
     TAR_NAME="blood-${VERSION}-linux-x86_64.tar.gz"
-    BIN_SHA256="48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+    BIN_SHA256="cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a"
     ;;
   Linux:aarch64|Linux:arm64)
     TAR_NAME="blood-${VERSION}-linux-arm64.tar.gz"
-    BIN_SHA256="5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870"
+    BIN_SHA256="ad4bcbe4fe12e65ca046b0d20f3ee0da6071c7149c9a466cf1626da9133971a8"
     ;;
   *)
     printf 'Unsupported platform for Blood %s: %s/%s\n' "$VERSION" "$(uname -s)" "$(uname -m)" >&2
@@ -179,7 +179,7 @@ if [[ "$FORCE" -ne 0 || ! -x "$DEST/bin/blood" || ! -d "$DEST/bin/std-store" \
     "blood-${VERSION}/pkg/ui" \
     "blood-${VERSION}/pkg/image"
 
-  # Expose minimal buffer/head helpers on http.Reader (plain/body/head are priv in v0.0.26) for libs/provider.
+  # Expose minimal buffer/head helpers on http.Reader (plain/body/head are priv in v0.0.27) for libs/provider.
   FETCH_BLOOD="$STAGE/pkg/http/h1/fetch.blood"
   ANCHOR='pub fn http.Reader.consumed(r: http.Reader) -> u64 {'
   grep -Fq "$ANCHOR" "$FETCH_BLOOD" || { echo "Unexpected pkg/http/h1/fetch.blood layout" >&2; exit 1; }

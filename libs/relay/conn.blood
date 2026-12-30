@@ -24,7 +24,9 @@ fn rc_read(mut l: Link, wait_ms: u64) -> Option<str> needs {
     if l.session.probe() {
         let nothing: Vec<u8> = []
         try {
-            l.client.send_ping(nothing, deadline_after(now, WRITE_MS))?
+            provide { tls.Disabled } {
+                l.client.send_ping(nothing, deadline_after(now, WRITE_MS))?
+            }
         } catch {
             err => {
                 l.session.end()
@@ -34,7 +36,9 @@ fn rc_read(mut l: Link, wait_ms: u64) -> Option<str> needs {
     }
     let read_by: u64 = deadline_after(std.sys.Clock.now(), wait_ms)
     let ev: Option<http.WsEvent> = try {
-        l.client.next_event(read_by)?
+        provide { tls.Disabled } {
+            l.client.next_event(read_by)?
+        }
     } catch {
         err => {
             if err is .Transport(.Timeout {}) {
@@ -123,7 +127,7 @@ pub fn connect(endpoint: str, grant: str) -> Link needs {
         ("User-Agent", "Crypt/Blood"),
     ]
     let client: http.WsConn = try {
-        provide { http.DnsLookup } {
+        provide { http.DnsLookup, tls.Disabled } {
             http.WsConn.connect_with_roots(endpoint, headers, .None, cfg, tls.TrustStore.new())?
         }
     } catch {
@@ -148,7 +152,9 @@ fn rc_write(mut l: Link, command: str, key: Option<str>) -> Option<str> needs {
         .Refused { result } => .Some(result.clone())
         .Frame { text } => {
             try {
-                l.client.send_text(text, deadline_after(std.sys.Clock.now(), WRITE_MS))?
+                provide { tls.Disabled } {
+                    l.client.send_text(text, deadline_after(std.sys.Clock.now(), WRITE_MS))?
+                }
             } catch {
                 err => {
                     l.session.end()
@@ -212,7 +218,9 @@ pub fn poll(mut l: Link, wait_ms: u64) -> Option<str> needs {
 /// Ends the link and gives its socket back without sending a Close frame.
 pub fn close(move l: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let Link { client, .. } = move l
-    http.WsConn.abort(move client)
+    provide { tls.Disabled } {
+        http.WsConn.abort(move client)
+    }
 }
 
 pub fn hello(l: Link) -> str { l.session.hello.clone() }

@@ -1,4 +1,4 @@
-# Build out\blood-crypt.exe on Windows with the pinned Blood 0.0.26 SDK.
+# Build out\blood-crypt.exe on Windows with the pinned Blood 0.0.27 SDK.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if ($env:OS -ne 'Windows_NT') { throw 'This build requires Windows.' }
@@ -91,7 +91,7 @@ function Ensure-HttpReaderPatch([string]$PkgRoot) {
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).ProviderPath
 Push-Location -LiteralPath $root
 try {
-    $sdk = if ($env:BLOOD_SDK) { $env:BLOOD_SDK } else { Join-Path $root '.toolchain\blood-0.0.26' }
+    $sdk = if ($env:BLOOD_SDK) { $env:BLOOD_SDK } else { Join-Path $root '.toolchain\blood-0.0.27' }
     if (Test-Path -LiteralPath $sdk -PathType Container) {
         $sdk = (Resolve-Path -LiteralPath $sdk).ProviderPath
     }
@@ -102,13 +102,13 @@ try {
         $stdStore = Join-Path $sdk 'bin\std-store'
     }
     if (-not (Test-Path -LiteralPath $blood -PathType Leaf) -or -not (Test-Path -LiteralPath $stdStore -PathType Container)) {
-        throw 'Set BLOOD_SDK to the Blood 0.0.26 SDK for Windows (bin\blood.exe, share\blood\std-store, and pkg).'
+        throw 'Set BLOOD_SDK to the Blood 0.0.27 SDK for Windows (bin\blood.exe, share\blood\std-store, and pkg).'
     }
     $global:LASTEXITCODE = 0
     $verOut = @(& $blood --version)
     $verLine = if ($verOut.Count -gt 0) { ([string]$verOut[0]).Trim() } else { '' }
-    if ($LASTEXITCODE -ne 0 -or -not $verLine.StartsWith('blood 0.0.26 (#2be6ca2d,')) {
-        throw 'Crypt requires Blood 0.0.26 for Windows (#2be6ca2d).'
+    if ($LASTEXITCODE -ne 0 -or -not $verLine.StartsWith('blood 0.0.27 (#7bcb4607,')) {
+        throw 'Crypt requires Blood 0.0.27 for Windows (#7bcb4607).'
     }
 
     # Every pkg/* workspace member declared in workspace.blood.
@@ -126,8 +126,8 @@ try {
     $writeStamp = ''
     if (Test-Path -LiteralPath $sdkStamp -PathType Leaf) {
         $wantStamp = [IO.File]::ReadAllText($sdkStamp).Trim()
-        if (-not $wantStamp.StartsWith('0.0.26-', [StringComparison]::Ordinal)) {
-            throw "The Blood SDK pkg\.stamp does not match Blood 0.0.26: $wantStamp"
+        if (-not $wantStamp.StartsWith('0.0.27-', [StringComparison]::Ordinal)) {
+            throw "The Blood SDK pkg\.stamp does not match Blood 0.0.27: $wantStamp"
         }
     } else {
         # Unstamped SDK (e.g. Windows release ZIP + source archive pkg/): validate manifests and

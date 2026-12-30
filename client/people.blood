@@ -123,7 +123,7 @@ fn draw_people(s: Shell, m: Metrics, k: Look, mut v: ui.View<Act>) {
     let rows = std.num.min<f32>(s.draft.people.hits.len().to_f32() * 44.0, m.tray.h - top - 22.0)
     let sheet = v.open_scroll("people", ui.Box { w: .Fixed(width), h: .Fixed(rows + 10.0), gap: 0.0 })
     paper.v_style(mut v, float_style(k))
-    paper.v_pad(mut v, insets(5.0, 5.0, 5.0, 5.0))
+    paper.v_pad(mut v, insets(4.0, 5.0, 4.0, 5.0))
     for i in 0..s.draft.people.hits.len() {
         let contact = s.draft.people.hits[i]
         let cell = v.open_col_ix(i, ui.Box { w: .Fill, h: .Fixed(44.0), gap: 0.0 })
