@@ -3,8 +3,9 @@ namespace crypt
 
 pub fn prefs_encode(p: Prefs) -> str {
     let layout_id = std.json.encode(p.layout.id())
+    let split_inbox = if !p.split_inbox { ",\"split_inbox\":false" } else { "" }
     let empty_tabs = if p.show_empty_tabs { ",\"show_empty_tabs\":true" } else { "" }
-    "{\"dark\":${p.dark},\"density\":${p.density},\"split\":${p.split},\"split_width\":${p.split_width},\"group_feed\":${p.group_feed},\"code_done_on_copy\":${p.code_done_on_copy}${empty_tabs},\"layout\":${layout_id}${appearance_json(p)}${text_size_json(p)}${beacon_json(p)}${native_prefs_json(p)}${signature_json(p)}${snippets_json(p)}${spaces_json(p)}${tabs_pins_json(p)}${keymap_json(p)}${leftnav_json(p)}${place_json(p.session)}}"
+    "{\"dark\":${p.dark},\"density\":${p.density},\"split\":${p.split},\"split_width\":${p.split_width},\"group_feed\":${p.group_feed},\"code_done_on_copy\":${p.code_done_on_copy}${split_inbox}${empty_tabs},\"layout\":${layout_id}${appearance_json(p)}${text_size_json(p)}${beacon_json(p)}${native_prefs_json(p)}${signature_json(p)}${snippets_json(p)}${spaces_json(p)}${tabs_pins_json(p)}${keymap_json(p)}${leftnav_json(p)}${place_json(p.session)}}"
 }
 
 pub fn prefs_decode_value(mut p: Prefs, v: std.json.Value) {
@@ -30,6 +31,7 @@ pub fn prefs_decode_value(mut p: Prefs, v: std.json.Value) {
     }
     if field(v, "group_feed") is .Bool { value } { p.group_feed = value }
     if field(v, "code_done_on_copy") is .Bool { value } { p.code_done_on_copy = value }
+    if field(v, "split_inbox") is .Bool { value } { p.split_inbox = value }
     if field(v, "show_empty_tabs") is .Bool { value } { p.show_empty_tabs = value }
     if field(v, "density") is .Number { value } {
         let n = std.num.parse_u64(value.text) ?? 3

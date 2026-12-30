@@ -263,7 +263,8 @@ pub fn tabs_list(s: Shell) -> Vec<BandTab> {
     // Where the inbox's own splits are not known, the inbox itself is the first tab: the way
     // back from a saved search or a label is never missing.
     if out.len() == 0 && rest.len() > 0 {
-        out.push(BandTab { kind: TabKind.Split, id: "", name: tabs_home_name(s, home), on: here && own == "" })
+        let on_home = here && own == ""
+        out.push(BandTab { kind: TabKind.Split, id: "", name: tabs_home_name(s, home), unread: if on_home { s.list.unread } else { 0 }, on: on_home })
     }
     for t in rest { out.push(t.clone()) }
     out
@@ -560,6 +561,7 @@ fn tabs_count(mut s: Shell) {
 /// does, as View's page says it for a split on screen (wire.blood `wire_view`). A split with
 /// nothing in it hides unless it is the one the inbox was last on.
 fn tabs_splits(mut s: Shell) {
+    if !s.prefs.split_inbox { s.list.tabs.clear(); return }
     if tabs_own(s) is .None || !s.tab_desk.counted || s.tab_desk.count_home != s.list.scope { return }
     if s.tab_desk.sections.len() == 0 { return }
     let splits: Vec<Tab> = []

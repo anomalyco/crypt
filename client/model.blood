@@ -832,6 +832,8 @@ pub struct Prefs {
     update_channel: str = "stable"
     /// Archive a sign-in code conversation once its code is copied (code_strip.blood).
     code_done_on_copy: bool = false
+    /// Sort inboxes into Important, Feed, and Other; false shows one newest-first list.
+    split_inbox: bool = true
     /// Keep saved-search inbox tabs visible even when they match no mail (inbox_tabs.blood).
     show_empty_tabs: bool = false
 }
@@ -1307,6 +1309,7 @@ pub enum Act {
     SetDark { on: bool }
     SetDensity { level: u8 }
     SetSplit { on: bool }
+    SetSplitInbox { on: bool }
     SetShowEmptyTabs { on: bool }
     SetLayout { which: UiKind }
     Automatic { on: bool }

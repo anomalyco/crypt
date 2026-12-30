@@ -1334,3 +1334,44 @@ test "show_empty_tabs keeps empty saved-search tabs visible in order and round-t
     prefs_decode_value(mut decoded, json_value(prefs_encode(s.prefs)))
     assert decoded.show_empty_tabs
 }
+
+test "split_inbox off requests a single flat inbox list, keeps saved tabs, and round-trips in prefs (#45)" {
+    let s = Shell {}
+    s.list.scope = "@inboxes"
+    s.list.loaded = true
+    s.list.tab = "important"
+    s.list.unread = 4
+    s.list.tabs.push(Tab { id: "important", name: "Important", unread: 2 })
+    s.list.tabs.push(Tab { id: "feed", name: "Feed", unread: 2 })
+    s.tab_desk.cache.push(TabCacheEntry { scope: "@inboxes", tab: "important" })
+
+    // Default is on and omitted from settings JSON.
+    assert s.prefs.split_inbox
+    assert !prefs_encode(s.prefs).contains("split_inbox")
+    let def_cmd = wire_view_from(s, 1, "null", 50)
+    assert def_cmd.contains("\"all\":false") && def_cmd.contains("\"tab\":\"important\"")
+
+    // Turning it off clears splits/cache and asks View for all:true, tab:null.
+    let _ = reduce(mut s, .SetSplitInbox { on: false })
+    assert !s.prefs.split_inbox && s.tab_desk.changed
+    assert s.list.tab == "" && s.list.tabs.len() == 0 && s.tab_desk.cache.len() == 0
+    let flat_cmd = wire_view_from(s, 2, "null", 50)
+    assert flat_cmd.contains("\"all\":true") && flat_cmd.contains("\"tab\":null")
+    assert tabs_list(s).len() == 0
+
+    // Saved searches still appear with an Inbox tab back carrying the unread count.
+    s.list.loaded = true
+    s.list.unread = 4
+    s.find.saved.push(SavedSearch { id: "s1", name: "Receipts", query: "receipt" })
+    let with_saved = tabs_list(s)
+    assert with_saved.len() == 2 && with_saved[0].id == "" && with_saved[0].on && with_saved[0].unread == 4
+    assert with_saved[1].id == "s1"
+
+    // Non-inbox scopes keep all:false.
+    s.list.scope = "@starred"
+    assert wire_view_from(s, 3, "null", 50).contains("\"all\":false")
+
+    let decoded = Prefs {}
+    prefs_decode_value(mut decoded, json_value(prefs_encode(s.prefs)))
+    assert !decoded.split_inbox
+}

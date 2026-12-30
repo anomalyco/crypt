@@ -23,7 +23,7 @@ fn band_lead_widths(s: Shell, tabs: Vec<BandTab>, room: f32, mut v: ui.View<Act>
     let count = s.list.unread
     for t in tabs { if t.on { count = t.unread; break } }
     let summary = band_count(count, false)
-    let title = tabs.len() == 0 || spaces_scope(s.list.scope)
+    let title = (tabs.len() == 0 && (s.prefs.split_inbox || !tabs_inbox(s, s.list.scope))) || spaces_scope(s.list.scope)
     let named = title && s.list.title != ""
     let place = date_jump_place(s, if named { s.list.title.clone() } else { summary.clone() }, named, room)
     let is_unread = !named && place == summary
@@ -44,7 +44,7 @@ fn band_lead(s: Shell, k: Look, tabs: Vec<BandTab>, room: f32, mut v: ui.View<Ac
     let count = s.list.unread
     for t in tabs { if t.on { count = t.unread; break } }
     let summary = band_count(count, false)
-    let title = tabs.len() == 0 || spaces_scope(s.list.scope)
+    let title = (tabs.len() == 0 && (s.prefs.split_inbox || !tabs_inbox(s, s.list.scope))) || spaces_scope(s.list.scope)
     let named = title && s.list.title != ""
     // A list brought to a date says so where its place is named (date_jump.blood).
     let place = date_jump_place(s, if named { s.list.title.clone() } else { summary.clone() }, named, room)

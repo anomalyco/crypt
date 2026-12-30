@@ -1397,6 +1397,20 @@ pub fn reduce(mut s: Shell, act: Act) -> Cmd<Act> {
             s.prefs.split = on
             red_resize(mut s)
         }
+        .SetSplitInbox { on } => {
+            if s.prefs.split_inbox != on {
+                s.prefs.split_inbox = on
+                s.tab_desk.changed = true
+                s.tab_desk.cache.clear()
+                s.tab_desk.splits.clear()
+                if tabs_inbox(s, s.list.scope) {
+                    s.list.tab = ""
+                    s.list.tabs.clear()
+                    if s.list.own == "" { list_load(mut s) }
+                }
+                if s.palette.open && s.palette.mode == PaletteMode.Tabs { palette_refresh(mut s) }
+            }
+        }
         .SetShowEmptyTabs { on } => {
             s.prefs.show_empty_tabs = on
             s.tab_desk.changed = true

@@ -101,7 +101,7 @@ fn prf_height(s: Shell, inner: f32, mut v: ui.View<Act>) -> f32 {
     let count = prf_senders(s).len()
     let signatures: f32 = if count > 0 { HEADING_H + count.to_f32() * PRF_ACCOUNT_H } else { 0.0 }
     let code_row = PRF_NOTE_Y + prf_note_h(inner) + 6.0
-    let codes = HEADING_H + 2.0 * code_row + (if s.dir.auto_signin is .Some(_) { code_row } else { 0.0 })
+    let codes = HEADING_H + 3.0 * code_row + (if s.dir.auto_signin is .Some(_) { code_row } else { 0.0 })
     let adding: f32 = if s.setup.offered { PRF_ACCOUNT_H } else { 0.0 }
     // Split view's row and the sidebar's each carry a sentence; the other four are plain rows (including layout).
     keychain + automatic + network + codes + photo_settings_h(s, inner) + signatures + snippets_settings_h(s) + 2.0 * PRF_PAD + PRF_TITLE_H + 3.0 * HEADING_H + 4.0 * PRF_ROW_H
@@ -154,6 +154,8 @@ fn prf_content(s: Shell, k: Look, inner: f32, mut v: ui.View<Act>) {
     native_prefs(s, k, inner, mut v)
 
     prf_heading(k, "inbox", "Inbox", mut v)
+    prf_switch(s, k, "split_inbox", "Split inbox", "Sort the inbox into Important, Feed, and Other.",
+        prf_note_h(inner), s.prefs.split_inbox, Act.SetSplitInbox { on: !s.prefs.split_inbox }, mut v)
     prf_switch(s, k, "empty_tabs", "Always show empty tabs", "Keep saved search tabs visible when they have no mail.",
         prf_note_h(inner), s.prefs.show_empty_tabs, Act.SetShowEmptyTabs { on: !s.prefs.show_empty_tabs }, mut v)
     prf_switch(s, k, "code_done", "Done once copied", "Archive a sign-in code conversation after copying its code.",
