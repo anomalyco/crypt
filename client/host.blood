@@ -163,12 +163,16 @@ priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { Native
             p.read = .Closed
             requeue_read(mut s)
         }
+        .FolderProgress { account, folder, scope, done, total } => {
+            folder_progress_set(mut s, account, folder, scope, done, total)
+        }
         .FolderDone { account, folder, scope, err } => {
             let fallback = if err == "" { "" } else { fault_words(.Str { value: err.clone() }) }
             folder_finished(mut s, account, folder, scope, err, fallback)
         }
         .Notice { frame } => notice(mut s, frame)
         .Stopped { fault } => {
+            s.folder_progress.clear()
             pump_fault(mut p, mut s, PumpFault.parse(fault))
             if p.main is .Idle && s.net.queue.len() == 0 { notice(mut s, "{\"type\":\"stopped\"}") }
         }

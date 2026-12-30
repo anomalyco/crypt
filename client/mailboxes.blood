@@ -113,7 +113,61 @@ fn folder_updated(mut s: Shell, account: str) {
     }
 }
 
+const FOLDER_PROGRESS_MAX: u64 = 16
+
+fn folder_progress_set(mut s: Shell, account: str, folder: str, scope: str, done: u64, total: u64) {
+    let clamped = if total > 0 { std.num.min<u64>(done, total) } else { 0 }
+    for i in 0..s.folder_progress.len() {
+        if s.folder_progress[i].account == account && s.folder_progress[i].folder == folder {
+            s.folder_progress[i].scope = scope.clone()
+            s.folder_progress[i].done = clamped
+            s.folder_progress[i].total = total
+            return
+        }
+    }
+    if s.folder_progress.len() >= FOLDER_PROGRESS_MAX {
+        let _ = try s.folder_progress.remove(0)
+    }
+    s.folder_progress.push(FolderProgress {
+        account: account.clone(), folder: folder.clone(), scope: scope.clone(), done: clamped, total,
+    })
+}
+
+fn folder_progress_clear(mut s: Shell, account: str, folder: str) {
+    let i: u64 = 0
+    while i < s.folder_progress.len() {
+        if s.folder_progress[i].account == account && s.folder_progress[i].folder == folder {
+            let _ = try s.folder_progress.remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Active folder-read progress for the list currently on screen, if any.
+fn folder_progress_here(s: Shell) -> Option<FolderProgress> {
+    if s.search.open { return .None }
+    for p in s.folder_progress {
+        if p.scope != "" && p.scope == s.list.scope { return .Some(p.clone()) }
+    }
+    for p in s.folder_progress {
+        if p.scope == "" { return .Some(p.clone()) }
+    }
+    .None
+}
+
+fn folder_progress_count(p: FolderProgress) -> str {
+    let unit = if p.total == 1 { "message" } else { "messages" }
+    "${fmt_count(p.done)} of ${fmt_count(p.total)} ${unit}"
+}
+
+fn folder_progress_line(p: FolderProgress) -> str {
+    let name = first_words(p.folder, 40)
+    if p.total == 0 { "Checking ${name}…" }
+    else { "Downloading ${name}: ${folder_progress_count(p)}" }
+}
 fn folder_finished(mut s: Shell, account: str, folder: str, scope: str, err: str, fallback: str) {
+    folder_progress_clear(mut s, account, folder)
     if !folder_here(s, account, scope) { return }
     folder_updated(mut s, account)
     if err == "" {

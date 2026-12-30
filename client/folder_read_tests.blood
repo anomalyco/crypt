@@ -1892,3 +1892,36 @@ test "resumed folder listing expiring mid-slice restarts without masking idle_ms
         }
     }
 }
+
+test "folder progress tracks scoped reads, formats counts, and clears when finished off-screen (#155)" {
+    let s = Shell {}
+    s.list.scope = "a:archive"
+    assert folder_progress_here(s) is .None
+
+    folder_progress_set(mut s, "a", "Archive", "a:archive", 0, 0)
+    let .Some(p0) = folder_progress_here(s) else { assert false; return }
+    assert folder_progress_line(p0) == "Checking Archive…"
+
+    folder_progress_set(mut s, "a", "Archive", "a:archive", 640, 2308)
+    let .Some(p1) = folder_progress_here(s) else { assert false; return }
+    assert folder_progress_line(p1) == "Downloading Archive: 640 of 2,308 messages"
+    assert s.folder_progress.len() == 1
+
+    // Clamps done to total and handles singular message.
+    folder_progress_set(mut s, "a", "Archive", "a:archive", 5, 1)
+    let .Some(p2) = folder_progress_here(s) else { assert false; return }
+    assert folder_progress_count(p2) == "1 of 1 message"
+
+    // Hidden on a different scope or while searching.
+    s.search.open = true
+    assert folder_progress_here(s) is .None
+    s.search.open = false
+    s.list.scope = "@inboxes"
+    assert folder_progress_here(s) is .None
+
+    // Finishing while viewing another scope still clears stored progress.
+    folder_finished(mut s, "a", "Archive", "a:archive", "", "")
+    assert s.folder_progress.len() == 0
+    s.list.scope = "a:archive"
+    assert folder_progress_here(s) is .None
+}

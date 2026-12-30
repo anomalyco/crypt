@@ -1691,7 +1691,10 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) -> b
         }
         .Foreground { .. } => return tag == "Configured"
         .FolderRead { account, folder, scope } => {
-            if tag == "Queued" { folder_updated(mut s, account) }
+            if tag == "Queued" {
+                folder_progress_set(mut s, account, folder, scope, 0, 0)
+                folder_updated(mut s, account)
+            }
             else if tag == "Configured" { folder_finished(mut s, account, folder, scope, "", "") }
             else { return false }
         }

@@ -836,6 +836,15 @@ pub struct Prefs {
     show_empty_tabs: bool = false
 }
 
+/// Progress of an in-flight non-inbox IMAP folder read (mailboxes.blood).
+pub struct FolderProgress {
+    account: str = ""
+    folder: str = ""
+    scope: str = ""
+    done: u64 = 0
+    total: u64 = 0
+}
+
 @derive(Copy)
 pub struct Clock {
     now_ms: u64 = 0
@@ -1018,6 +1027,8 @@ pub struct Shell {
     /// Accounts whose worker session came from `--online` (`window_ticket == 0`) and cannot be replaced here.
     fixed_accounts: Vec<str> = []
     bound_imap: Vec<str> = []
+    /// In-flight non-inbox IMAP folder reads and their latest progress (mailboxes.blood).
+    folder_progress: Vec<FolderProgress> = []
     bound_write: Vec<str> = []
     online: bool = false
     automatic: bool = false

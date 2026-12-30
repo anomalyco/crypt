@@ -277,6 +277,22 @@ pub fn active_pull_folder_job(active: ActivePull) -> Option<FolderJob> {
     }
 }
 
+/// `(done, total)` for an active non-inbox IMAP folder read; `(0, 0)` while authenticating,
+/// preparing, or listing before the total is known.
+pub fn active_pull_folder_progress(active: ActivePull) -> Option<(u64, u64)> {
+    match active {
+        .Imap { target: .Folder { .. }, phase, .. } => match phase {
+            .Fetching { changes, idx, revisit, ridx, reading, .. } => {
+                let total = changes.len() + revisit.len()
+                let raw = idx + ridx
+                let done = if reading is .Some(_) && raw > 0 { raw - 1 } else { raw }
+                .Some((std.num.min<u64>(done, total), total))
+            }
+            .Authenticating { .. } | .Preparing { .. } | .Listing { .. } => .Some((0, 0))
+        }
+        _ => .None
+    }
+}
 pub fn active_pull_stream_key(active: ActivePull) -> str {
     match active {
         .None | .Gmail { .. } => ""
