@@ -6,11 +6,11 @@ Package {
     ffi: .Some { value: Ffi {
         symbols: ["blood_ui_post_event", "blood_crypt_*"]
         windows: Link {
-            c_sources: ["win/desktop.c", "win/pictures.c", "win/awaken.c", "win/secrets.c", "oauth_bundle.c", "win/extras.c", "win/polish.c"]
+            c_sources: ["win/desktop.c", "win/pictures.c", "win/awaken.c", "win/secrets.c", "oauth_bundle.c", "extras.c", "win/polish.c"]
             libs: ["comdlg32", "shell32", "user32", "ole32", "advapi32"]
         }
         linux: Link {
-            c_sources: ["linux/desktop.c", "linux/pictures.c", "linux/awaken.c", "linux/secrets.c", "oauth_bundle.c", "linux/extras.c", "linux/polish.c"]
+            c_sources: ["linux/desktop.c", "linux/pictures.c", "linux/awaken.c", "linux/secrets.c", "oauth_bundle.c", "extras.c", "linux/polish.c"]
             libs: ["dl", "pthread"]
         }
         macos: Link {
