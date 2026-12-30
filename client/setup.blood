@@ -265,6 +265,13 @@ fn setup_sending(mut s: Shell, account: str) {
 
 fn sending_port(p: u16) -> bool { p != 0 && p != 25 && p != 143 }
 
+priv fn setup_same_domain(a: str, b: str) -> bool {
+    let ai = std.bytes.find_byte(a, 0, a.len(), '@')
+    let bi = std.bytes.find_byte(b, 0, b.len(), '@')
+    if ai >= a.len() || bi >= b.len() { return false }
+    a[ai + 1..a.len()].eq_ignore_ascii_case(b[bi + 1..b.len()])
+}
+
 fn setup_submit_address(mut s: Shell) {
     let address = std.text.trim(s.setup.address.value)
     let why = setup_address_problem(address)
@@ -285,6 +292,11 @@ fn setup_submit_address(mut s: Shell) {
     if address != s.setup.address.value { s.setup.address.set(address) }
     s.setup.guide = setup_guide(address, false)
     if address != s.setup.asked {
+        if s.setup.asked != "" && !setup_same_domain(address, s.setup.asked) {
+            s.setup.host_typed = false
+            s.setup.port_typed = false
+            s.setup.user_typed = false
+        }
         if !s.setup.host_typed { s.setup.host.set("") }
         if !s.setup.port_typed { s.setup.port.set("993") }
         if !s.setup.user_typed { s.setup.user.set(address) }

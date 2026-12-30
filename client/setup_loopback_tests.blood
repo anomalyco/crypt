@@ -917,3 +917,38 @@ test "failed keychain save after loopback SMTP rebind reconciles from remotes on
         assert word(json_value(setup_connect(mut db, mut restored, profile, false, move rejoin_e)), "reading") == id
     }
 }
+
+test "changing the setup address to a different domain clears typed server fields" {
+    let s = Shell {}
+    s.setup.offered = true
+    s.setup.open = true
+    s.setup.step = .Address
+    s.setup.address.set("alex@company.example")
+    setup_next(mut s)
+    assert s.setup.step is .Server
+    s.setup.host.set("imap.company.example")
+    s.setup.host_typed = true
+    s.setup.port.set("1993")
+    s.setup.port_typed = true
+    s.setup.user.set("alex-custom")
+    s.setup.user_typed = true
+
+    // Fixing the local part on the same domain keeps the typed server fields.
+    setup_back(mut s)
+    s.setup.address.set("alexa@COMPANY.EXAMPLE")
+    setup_next(mut s)
+    assert s.setup.host.value == "imap.company.example"
+    assert s.setup.port.value == "1993"
+    assert s.setup.user.value == "alex-custom"
+
+    // Switching to another domain clears them so discovery can fill the new provider.
+    setup_back(mut s)
+    s.setup.address.set("alexa@gmail.com")
+    setup_next(mut s)
+    assert s.setup.host.value == ""
+    assert s.setup.port.value == "993"
+    assert s.setup.user.value == "alexa@gmail.com"
+    assert !s.setup.host_typed && !s.setup.port_typed && !s.setup.user_typed
+    setup_looked(mut s, "alexa@gmail.com", .Some(SetupFound { host: "imap.gmail.com", port: 993, user: "alexa@gmail.com" }))
+    assert s.setup.host.value == "imap.gmail.com"
+}
