@@ -333,7 +333,9 @@ pub fn parse_launch_args(args: Vec<str>) -> Option<Launch> {
     if l.mode is .Pull | .Flush | .SetupStdio && (l.service || l.demo || l.profile == "") { return .None }
     if !(l.mode is .Serve) && (l.port != 0 || l.web_dir.len() > 0 || l.no_web || l.allow_hosts.len() > 0 ||
         l.hooks || l.hooks_port != 0 || l.tunnel || l.tunnel_profile.len() > 0) { return .None }
-    if l.mode is .Serve && (l.service || (!l.demo && l.profile.len() == 0)) { return .None }
+    // Without --profile or --demo, --serve uses default_home() (matching the desktop window and
+    // the Windows installer's registered `inbox.exe --serve` Run entry, #209).
+    if l.mode is .Serve && l.service { return .None }
     if l.tunnel && (l.demo || l.offline || l.profile.len() == 0) { return .None }
     if (l.hooks || l.hooks_port != 0) && l.profile.len() == 0 { return .None }
     if l.tunnel_profile.len() > 0 && !l.tunnel { return .None }

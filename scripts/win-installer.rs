@@ -161,10 +161,12 @@ fn install(options: &Options) -> Result<()> {
     println!("Crypt {VERSION} is installed in {}.", dir.display());
     if !options.start {
         println!("Its background service starts each time you sign in (not now: --no-start).");
-    } else if start_service(&dir)? {
-        println!("Its background service is running now and starts each time you sign in.");
     } else {
-        println!("Its background service was started but hasn't answered yet; it also starts each time you sign in.");
+        match start_service(&dir)? {
+            ServiceStart::Running => println!("Its background service is running now and starts each time you sign in."),
+            ServiceStart::Starting => println!("Its background service was started but hasn't answered yet; it also starts each time you sign in."),
+            ServiceStart::Exited => println!("Its background service exited before answering and is not running. Open Crypt to check mail."),
+        }
     }
     println!("No administrator was needed.");
     Ok(())
@@ -352,8 +354,14 @@ fn in_use(path: &Path) -> bool {
 /// through Start-Process (ShellExecute, as the app reopens itself), which hands it none of this
 /// setup's handles: a child started here would inherit every inheritable one, the pipe a caller
 /// reads this setup's output from among them, and that caller would wait until the service ends.
-/// True once it answers (`inboxctl service status`), within 20 seconds.
-fn start_service(dir: &Path) -> Result<bool> {
+/// Outcome of launching the background service and waiting up to 20 seconds for it to answer.
+enum ServiceStart {
+    Running,
+    Starting,
+    Exited,
+}
+
+fn start_service(dir: &Path) -> Result<ServiceStart> {
     let exe = dir.join("inbox.exe");
     let script = format!(
         "Start-Process -FilePath {} -ArgumentList '--serve' -WorkingDirectory {} -WindowStyle Hidden",
@@ -370,14 +378,19 @@ fn start_service(dir: &Path) -> Result<bool> {
     }
     let ctl = dir.join("inboxctl.exe");
     let profile = default_profile()?;
-    for _ in 0..80 {
+    for i in 0..80 {
         let status = quiet(&ctl).arg("--profile").arg(&profile).args(["service", "status"]).stdin(Stdio::null()).stderr(Stdio::null()).output();
         if status.is_ok_and(|status| status.status.success() && status.stdout.starts_with(b"running")) {
-            return Ok(true);
+            return Ok(ServiceStart::Running);
+        }
+        // Earlier inbox.exe instances were stopped by make_way; if the binary is no longer held
+        // open after a short grace period, the spawned service already exited.
+        if i >= 4 && !in_use(&exe) {
+            return Ok(ServiceStart::Exited);
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
-    Ok(false)
+    if !in_use(&exe) { Ok(ServiceStart::Exited) } else { Ok(ServiceStart::Starting) }
 }
 
 /// Resolves a built-in Windows tool via GetSystemDirectoryW so running setup.exe from an

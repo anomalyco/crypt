@@ -61,3 +61,14 @@ test "file_command attaches only the host-flavor basename without leaking parent
         assert wire_string(field(payload, "name")) == "report.txt"
     }
 }
+
+test "parse_launch_args allows --serve on the default profile while guarding --service, --hooks, and --tunnel (#209)" {
+    let .Some(bare) = parse_launch_args(["--serve"]) else { assert false; return }
+    assert bare.mode is .Serve && bare.profile == "" && !bare.demo
+    let .Some(off) = parse_launch_args(["--serve", "--offline", "--no-web"]) else { assert false; return }
+    assert off.mode is .Serve && off.offline && off.no_web && off.profile == ""
+    assert parse_launch_args(["--serve", "--service"]) is .None
+    assert parse_launch_args(["--serve", "--online"]) is .None
+    assert parse_launch_args(["--serve", "--hooks"]) is .None
+    assert parse_launch_args(["--serve", "--tunnel"]) is .None
+}
