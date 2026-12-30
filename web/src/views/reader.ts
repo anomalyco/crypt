@@ -67,13 +67,20 @@ function renderMessage(
 
   const richHtml = r.bodies.get(h.id)
   const loadingBody = r.loadingBodies.has(h.id)
+  const showingImages = r.showImages.has(h.id)
   let blockedImages = 0
+  let remoteImagesShown = 0
   let trackersRemoved = 0
   const bodyEl = el("div", { class: "msg-body" })
 
   if (richHtml !== undefined && richHtml.trim().length > 0) {
-    const clean = sanitizeHtml(richHtml)
+    const clean = sanitizeHtml(richHtml, {
+      allowRemoteImages: showingImages,
+      inlineImageUrl: (cid) =>
+        `/api/inline-image?account=${encodeURIComponent(r.key.account)}&thread=${encodeURIComponent(r.key.id)}&message=${encodeURIComponent(h.id)}&cid=${encodeURIComponent(cid)}`,
+    })
     blockedImages = clean.blockedImages
+    remoteImagesShown = clean.remoteImagesShown
     trackersRemoved = clean.trackersRemoved
     bodyEl.appendChild(clean.fragment)
   } else if (h.text && h.text.trim().length > 0) {
@@ -88,20 +95,31 @@ function renderMessage(
 
   // Privacy / remote image / tracker notice
   let privacyEl: HTMLElement | null = null
-  if (blockedImages > 0 || trackersRemoved > 0 || h.images_guarded) {
+  if (blockedImages > 0 || remoteImagesShown > 0 || trackersRemoved > 0 || h.images_guarded) {
     const bits: string[] = []
-    if (blockedImages > 0 || h.images_guarded) bits.push("The sender may see when you open this.")
+    if (blockedImages > 0 || (h.images_guarded && !showingImages)) bits.push("The sender may see when you open this.")
     if (blockedImages === 1) bits.push("1 remote picture blocked")
     else if (blockedImages > 1) bits.push(`${blockedImages} remote pictures blocked`)
+    else if (remoteImagesShown === 1) bits.push("1 remote picture shown")
+    else if (remoteImagesShown > 1) bits.push(`${remoteImagesShown} remote pictures shown`)
     if (trackersRemoved === 1) bits.push("1 tracker removed")
     else if (trackersRemoved > 1) bits.push(`${trackersRemoved} trackers removed`)
 
+    const canToggle = blockedImages > 0 || remoteImagesShown > 0
     privacyEl = el(
       "div",
       { class: "privacy-bar" },
       el("span", { class: "privacy-bar-text" }, icon("shield", 14), el("span", null, bits.join(" · "))),
-      blockedImages > 0
-        ? el("span", { class: "privacy-bar-note" }, "Open in desktop app to load remote images.")
+      canToggle
+        ? el(
+            "button",
+            {
+              class: "privacy-bar-btn",
+              type: "button",
+              onClick: () => actions.toggleImages(h.id),
+            },
+            showingImages ? "Hide pictures" : "Show pictures",
+          )
         : null,
     )
   }

@@ -1,8 +1,14 @@
 import { icon } from "./icons"
 
+export interface SanitizeOptions {
+  allowRemoteImages?: boolean
+  inlineImageUrl?: (cid: string) => string | null
+}
+
 export interface SanitizeResult {
   fragment: DocumentFragment
   blockedImages: number
+  remoteImagesShown: number
   trackersRemoved: number
 }
 
@@ -73,10 +79,51 @@ function isTrackingImage(el: Element, src: string): boolean {
   return false
 }
 
-export function sanitizeHtml(html: string): SanitizeResult {
+export function safeRemoteImageUrl(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 4096 || !/^https:\/\//i.test(trimmed)) return null
+  try {
+    const u = new URL(trimmed)
+    if (u.protocol !== "https:") return null
+    if (u.username || u.password) return null
+    if (u.port && u.port !== "443") return null
+    if (!u.hostname) return null
+    return u.href
+  } catch {
+    return null
+  }
+}
+
+export function normalizeCid(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!/^cid:/i.test(trimmed)) return null
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(trimmed.slice(4)).trim()
+  } catch {
+    return null
+  }
+  if (decoded.length >= 2 && decoded.startsWith("<") && decoded.endsWith(">")) {
+    decoded = decoded.slice(1, -1).trim()
+  }
+  if (!decoded || decoded.length > 256) return null
+  for (let i = 0; i < decoded.length; i++) {
+    const c = decoded.charCodeAt(i)
+    if (c <= 32 || c === 127 || c === 60 || c === 62) return null
+  }
+  return decoded.toLowerCase()
+}
+
+function firstSrcsetUrl(srcset: string): string {
+  const first = srcset.split(",")[0]?.trim() ?? ""
+  return first.split(/\s+/)[0] ?? ""
+}
+
+export function sanitizeHtml(html: string, opts: SanitizeOptions = {}): SanitizeResult {
   const doc = new DOMParser().parseFromString(html, "text/html")
   const out = document.createDocumentFragment()
   let blockedImages = 0
+  let remoteImagesShown = 0
   let trackersRemoved = 0
 
   function walk(srcNode: Node, dstParent: Node): void {
@@ -117,10 +164,39 @@ export function sanitizeHtml(html: string): SanitizeResult {
         return
       }
 
+      if (src && /^cid:/i.test(src) && opts.inlineImageUrl) {
+        const cid = normalizeCid(src)
+        const inlineUrl = cid ? opts.inlineImageUrl(cid) : null
+        if (inlineUrl) {
+          const img = document.createElement("img")
+          img.src = inlineUrl
+          if (alt) img.alt = alt
+          img.loading = "lazy"
+          img.decoding = "async"
+          img.referrerPolicy = "no-referrer"
+          dstParent.appendChild(img)
+        }
+        return
+      }
+
       if (src || srcset) {
         if (isTrackingImage(el, src || srcset)) {
           trackersRemoved += 1
           return
+        }
+        if (opts.allowRemoteImages) {
+          const remote = safeRemoteImageUrl(src || firstSrcsetUrl(srcset))
+          if (remote) {
+            const img = document.createElement("img")
+            img.src = `/api/image?url=${encodeURIComponent(remote)}`
+            if (alt) img.alt = alt
+            img.loading = "lazy"
+            img.decoding = "async"
+            img.referrerPolicy = "no-referrer"
+            dstParent.appendChild(img)
+            remoteImagesShown += 1
+            return
+          }
         }
         blockedImages += 1
         if (alt.length >= 2) {
@@ -169,7 +245,7 @@ export function sanitizeHtml(html: string): SanitizeResult {
   }
 
   for (const child of Array.from(doc.body.childNodes)) walk(child, out)
-  return { fragment: out, blockedImages, trackersRemoved }
+  return { fragment: out, blockedImages, remoteImagesShown, trackersRemoved }
 }
 
 const URL_RE = /\b(https?:\/\/[^\s<>"')\]]+|[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g

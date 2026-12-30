@@ -53,6 +53,8 @@ pub enum Step {
     /// A `POST /hooks/<provider>/<id>` whose raw body and auth headers were extracted; verify and
     /// ingest in the engine, then call `answer_hook`.
     Hook { hook: HookRequest }
+    /// Web mode: an authenticated `GET /api/image` or `GET /api/inline-image` request.
+    Image { keep: bool, image: ImageRequest }
 }
 
 /// The limits every connection is served under: a body up to `FRAME_LIMIT`, a whole request
@@ -109,6 +111,8 @@ enum GatePlan {
     Static { n: u64, keep: bool, head_only: bool, full_path: str, content_type: str, is_immutable: bool }
     /// Incoming webhook `POST /hooks/<provider>/<id>`.
     Hook { n: u64, hook: HookRequest }
+    /// Authenticated `GET /api/image` or `GET /api/inline-image` (web mode only).
+    Image { n: u64, keep: bool, image: ImageRequest }
 }
 
 /// One field of a request head: how often it came, and where the value of the last one lies
@@ -293,6 +297,54 @@ fn gate_key(raw: [u8]) -> Option<str> {
 }
 
 /// `/api/info`, whose head is `end` bytes long: a `GET` with no body.
+/// Raw query bytes (without the leading `?`) of `head` inside `view`, or empty when absent.
+fn gate_query_bytes(view: [u8], head: http.RequestHead) -> [u8] {
+    let off: u64 = head.target.off.to_u64()
+    let qoff: u64 = off + head.path_len.to_u64() + 1u64
+    let end: u64 = off + head.target.len.to_u64()
+    if qoff < end && end <= view.len() { view[qoff..end] } else { b"" }
+}
+
+/// Percent-decodes one required, non-empty, non-duplicated query parameter from `query`.
+fn gate_query_param(query: [u8], want: [u8], max_len: u64) -> Option<str> {
+    let found: Option<str> = .None
+    let at: u64 = 0
+    while at < query.len() {
+        let amp: u64 = std.bytes.find_byte(query, at, query.len(), '&')
+        let eq: u64 = std.bytes.find_byte(query, at, amp, '=')
+        if eq < amp && std.bytes.eq(query[at..eq], want) {
+            if found is .Some(_) { return .None }
+            let raw: str = try { std.text.from_utf8_slice(query[eq + 1..amp])? } catch {
+                std.Malformed { .. } => return .None
+            }
+            if raw.len() == 0 || raw.len() > max_len * 3 { return .None }
+            let decoded: str = ""
+            try { std.enc.push_percent_decode(mut decoded, raw)? } catch {
+                std.Malformed { .. } => return .None
+            }
+            if decoded.len() == 0 || decoded.len() > max_len { return .None }
+            found = .Some(move decoded)
+        }
+        if amp >= query.len() { break }
+        at = amp + 1
+    }
+    found
+}
+
+fn gate_image(view: [u8], head: http.RequestHead, end: u64, inline: bool) -> GatePlan fails { GateNo } {
+    if !(head.method is .Get) { fail GateNo { status: 405, field: "Allow", value: "GET" } }
+    if head.content_length > 0 || head.chunked { fail GateNo { status: 400 } }
+    let q: [u8] = gate_query_bytes(view, head)
+    if !inline {
+        let .Some(url) = gate_query_param(q, b"url", 8192) else { fail GateNo { status: 404 } }
+        return .Image { n: end, keep: head.keep_alive, image: .Remote { url } }
+    }
+    let .Some(account) = gate_query_param(q, b"account", 256) else { fail GateNo { status: 404 } }
+    let .Some(thread) = gate_query_param(q, b"thread", 1024) else { fail GateNo { status: 404 } }
+    let .Some(message) = gate_query_param(q, b"message", 1024) else { fail GateNo { status: 404 } }
+    let .Some(cid) = gate_query_param(q, b"cid", 512) else { fail GateNo { status: 404 } }
+    .Image { n: end, keep: head.keep_alive, image: .Inline { account, thread, message, cid } }
+}
 fn gate_info(head: http.RequestHead, end: u64) -> GatePlan fails { GateNo } {
     if !(head.method is .Get) { fail GateNo { status: 405, field: "Allow", value: "GET" } }
     if head.content_length > 0 || head.chunked { fail GateNo { status: 400 } }
@@ -586,6 +638,12 @@ fn gate_read_web(view: [u8], head: http.RequestHead, end: u64, f: GateFields, mu
         if std.bytes.eq(path, "/api/info") {
             return gate_info(head, end)?
         }
+        if std.bytes.eq(path, "/api/image") || std.bytes.eq(path, "/api/inline-image") {
+            if f.origin.times > 0 && !gate_same_origin(view, f, eff_host, guard, is_https, is_proxied) {
+                fail GateNo { status: 403, error: "origin" }
+            }
+            return gate_image(view, head, end, std.bytes.eq(path, "/api/inline-image"))?
+        }
         if std.bytes.eq(path, "/api/connect") {
             if !(head.method is .Get) { fail GateNo { status: 405, field: "Allow", value: "GET" } }
             if (f.origin.times > 0 || via_cookie) && !gate_same_origin(view, f, eff_host, guard, is_https, is_proxied) {
@@ -826,9 +884,37 @@ pub fn turn_peer(mut conn: http.Conn, mut t: Intake, guard: Guard, web: WebOptio
             gate_done(mut t, mut large_free)
             .Hook { hook }
         }
+        .Image { n, keep, image } => {
+            gate_drop(mut conn, conn.at + n)
+            gate_done(mut t, mut large_free)
+            .Image { keep, image }
+        }
     }
 }
 
+/// Queues a `200` verified raster image response for `/api/image` or `/api/inline-image`.
+pub fn answer_image(mut conn: http.Conn, keep: bool, content_type: str, body: [u8], now: http.Now) {
+    let r: http.ResponseWriter = http.begin_response(mut conn.tx, 200, now.date)
+    let _ = http.push_header(mut conn.tx, r, "Content-Type", content_type)
+    let _ = http.push_header(mut conn.tx, r, "Cache-Control", "private, max-age=86400")
+    let _ = http.push_header(mut conn.tx, r, "X-Content-Type-Options", "nosniff")
+    let _ = http.push_header(mut conn.tx, r, "X-Frame-Options", "DENY")
+    let _ = http.push_header(mut conn.tx, r, "Referrer-Policy", "no-referrer")
+    let _ = http.push_header(mut conn.tx, r, "Content-Security-Policy", "default-src 'none'; sandbox")
+    let _ = http.push_header(mut conn.tx, r, "Cross-Origin-Resource-Policy", "same-origin")
+    if !keep { let _ = http.push_header(mut conn.tx, r, "Connection", "close") }
+    let _ = http.push_header(mut conn.tx, r, "Content-Length", "${body.len()}")
+    http.finish_headers(mut conn.tx, move r)
+    conn.tx.push_bytes(body)
+    gate_writing(mut conn, keep, now)
+}
+
+/// Queues an empty `404` response for a refused or failed image request.
+pub fn answer_image_empty(mut conn: http.Conn, keep: bool, now: http.Now) {
+    let r: http.ResponseWriter = gate_begin(mut conn.tx, 404, keep, now.date)
+    gate_body(mut conn.tx, move r, "")
+    gate_writing(mut conn, keep, now)
+}
 /// Queues an HTTP JSON response for an incoming webhook and closes the connection afterward.
 pub fn answer_hook(mut conn: http.Conn, status: u16, body: str, now: http.Now) {
     let code: u16 = if status >= 100 && status <= 599 { status } else { 500 }

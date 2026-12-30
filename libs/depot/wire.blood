@@ -117,6 +117,12 @@ pub struct HookRequest {
     body: Vec<u8> = []
 }
 
+/// An authenticated picture request from the web UI (`GET /api/image` or `GET /api/inline-image`).
+pub enum ImageRequest {
+    Remote { url: str }
+    Inline { account: str, thread: str, message: str, cid: str }
+}
+
 /// One request waiting for the engine: the client's own id and the command's raw JSON.
 pub struct Ask {
     /// Set only by the service loop. None of these internal fields is decoded from requests.
@@ -124,6 +130,7 @@ pub struct Ask {
     part: PartRequest = .Other
     abandon: bool = false
     hook: Option<HookRequest> = .None
+    image: Option<ImageRequest> = .None
     id: u64 = 0
     command: str
     key: str = ""

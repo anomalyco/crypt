@@ -406,6 +406,7 @@ export interface ReaderState {
   expanded: Set<string>
   copiedCode: string | null
   showQuoted: Set<string>
+  showImages: Set<string>
   downloading: Set<string>
 }
 

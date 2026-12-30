@@ -665,6 +665,7 @@ async function openConversation(key: ConvKey): Promise<void> {
     expanded: new Set(),
     copiedCode: null,
     showQuoted: new Set(),
+    showImages: new Set(),
     downloading: new Set(),
   }
   render(getSkin(state.prefs.layout).hasSplitPane ? { list: true } : false)
@@ -1354,6 +1355,14 @@ const actions: Actions = {
     if (!r) return
     if (r.showQuoted.has(msgId)) r.showQuoted.delete(msgId)
     else r.showQuoted.add(msgId)
+    render(true)
+  },
+
+  toggleImages(msgId: string) {
+    const r = state.reader
+    if (!r) return
+    if (r.showImages.has(msgId)) r.showImages.delete(msgId)
+    else r.showImages.add(msgId)
     render(true)
   },
 

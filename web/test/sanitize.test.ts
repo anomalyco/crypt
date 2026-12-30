@@ -4,7 +4,9 @@ import {
   fuzzyScore,
   isValidMailbox,
   keywordScore,
+  normalizeCid,
   normalizeSenderAlias,
+  safeRemoteImageUrl,
   parseRecipientInput,
   senderAliasKind,
   senderAliasMatches,
@@ -40,5 +42,21 @@ describe("sanitize pure helpers", () => {
     expect(fuzzyScore("arc", "Archive")).not.toBeNull()
     expect(fuzzyScore("xyz", "Archive")).toBeNull()
     expect(keywordScore("done", "archive done")).not.toBeNull()
+  })
+
+  test("safeRemoteImageUrl and normalizeCid enforce proxy boundaries", () => {
+    expect(safeRemoteImageUrl("https://example.com/a.png?w=1")).toBe("https://example.com/a.png?w=1")
+    expect(safeRemoteImageUrl("https://example.com:443/a.png")).toBe("https://example.com/a.png")
+    expect(safeRemoteImageUrl("http://example.com/a.png")).toBeNull()
+    expect(safeRemoteImageUrl("https://example.com:8443/a.png")).toBeNull()
+    expect(safeRemoteImageUrl("https://user:pass@example.com/a.png")).toBeNull()
+    expect(safeRemoteImageUrl("javascript:alert(1)")).toBeNull()
+
+    expect(normalizeCid("cid:Pic%40Example.COM")).toBe("pic@example.com")
+    expect(normalizeCid("CID:<img1@host>")).toBe("img1@host")
+    expect(normalizeCid("cid:")).toBeNull()
+    expect(normalizeCid("cid:%ZZ")).toBeNull()
+    expect(normalizeCid("cid:bad space")).toBeNull()
+    expect(normalizeCid("https://example.com/a.png")).toBeNull()
   })
 })

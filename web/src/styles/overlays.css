@@ -483,7 +483,8 @@
     grid-row: 2;
   }
 
-  .privacy-bar-note {
+  .privacy-bar-note,
+  .privacy-bar-btn {
     margin-left: 0;
   }
 

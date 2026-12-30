@@ -72,3 +72,66 @@ test "depot gate enforces Host 421, Forwarded 403, auth 401, method 405, and CSR
     let (csrf, _) = dt_run(b"POST /api/service/stop HTTP/1.1\r\nHost: 127.0.0.1:49731\r\nCookie: crypt_session=cookietok\r\nOrigin: https://evil.example\r\n\r\n", WebOptions { web_dir: "/srv/web" }, false, mut s)
     assert csrf.starts_with("HTTP/1.1 403")
 }
+
+test "depot gate routes /api/image and /api/inline-image with auth, query, and header guards" {
+    let s = BrowserSessions.new()
+    let key: [u8; 32] = [7; 32]
+    let .Some(g) = Guard.new(TEST_GRANT, 49731, key) else { assert false; return }
+    let web = WebOptions { web_dir: "/srv/web" }
+
+    let (unauth, _) = dt_run(b"GET /api/image?url=https%3A%2F%2Fexample.com%2Fa.png HTTP/1.1\r\nHost: 127.0.0.1:49731\r\n\r\n", web, false, mut s)
+    assert unauth.starts_with("HTTP/1.1 401")
+
+    s.insert(g, b"imgtok", 1000, false)
+    let (bad_m, _) = dt_run(b"POST /api/image?url=https%3A%2F%2Fexample.com%2Fa.png HTTP/1.1\r\nHost: 127.0.0.1:49731\r\nCookie: crypt_session=imgtok\r\n\r\n", web, false, mut s)
+    assert bad_m.starts_with("HTTP/1.1 405")
+
+    let (bad_body, _) = dt_run(b"GET /api/image?url=https%3A%2F%2Fexample.com%2Fa.png HTTP/1.1\r\nHost: 127.0.0.1:49731\r\nCookie: crypt_session=imgtok\r\nContent-Length: 1\r\n\r\n", web, false, mut s)
+    assert bad_body.starts_with("HTTP/1.1 400")
+
+    let (bad_origin, _) = dt_run(b"GET /api/image?url=https%3A%2F%2Fexample.com%2Fa.png HTTP/1.1\r\nHost: 127.0.0.1:49731\r\nCookie: crypt_session=imgtok\r\nOrigin: https://evil.example\r\n\r\n", web, false, mut s)
+    assert bad_origin.starts_with("HTTP/1.1 403")
+
+    let (missing, _) = dt_run(b"GET /api/image HTTP/1.1\r\nHost: 127.0.0.1:49731\r\nCookie: crypt_session=imgtok\r\n\r\n", web, false, mut s)
+    assert missing.starts_with("HTTP/1.1 404")
+
+    let (dup, _) = dt_run(b"GET /api/image?url=https%3A%2F%2Fa.example%2F1&url=https%3A%2F%2Fb.example%2F2 HTTP/1.1\r\nHost: 127.0.0.1:49731\r\nCookie: crypt_session=imgtok\r\n\r\n", web, false, mut s)
+    assert dup.starts_with("HTTP/1.1 404")
+
+    let (bad_pct, _) = dt_run(b"GET /api/image?url=%ZZ HTTP/1.1\r\nHost: 127.0.0.1:49731\r\nCookie: crypt_session=imgtok\r\n\r\n", web, false, mut s)
+    assert bad_pct.starts_with("HTTP/1.1 400") || bad_pct.starts_with("HTTP/1.1 404")
+    let (bad_utf8, _) = dt_run(b"GET /api/image?url=%FF HTTP/1.1\r\nHost: 127.0.0.1:49731\r\nCookie: crypt_session=imgtok\r\n\r\n", web, false, mut s)
+    assert bad_utf8.starts_with("HTTP/1.1 404")
+
+    let conn = http.Conn.open(http.Config {}, 1000)
+    conn.rx.push_bytes(b"GET /api/image?url=https%3A%2F%2Fexample.com%2Fa%2Bb.png%3Fw%3D1 HTTP/1.1\r\nHost: 127.0.0.1:49731\r\nCookie: crypt_session=imgtok\r\n\r\n")
+    let intake = Intake {}
+    let lf: u64 = 4
+    let now = http.Now { ms: 1000, date: [32; 37] }
+    let step = turn_peer(mut conn, mut intake, g, web, false, mut s, 1000, mut lf, 4, now)
+    let ok_remote = match step {
+        .Image { image: .Remote { url }, .. } => url == "https://example.com/a+b.png?w=1"
+        _ => false
+    }
+    assert ok_remote
+
+    answer_image(mut conn, true, "image/png", b"PNG", now)
+    let hdr = std.text.from_utf8_slice(conn.tx.view_of()) ?? ""
+    assert hdr.starts_with("HTTP/1.1 200")
+    assert hdr.contains("Cache-Control: private, max-age=86400\r\n")
+    assert hdr.contains("X-Content-Type-Options: nosniff\r\n")
+    assert hdr.contains("Content-Security-Policy: default-src 'none'; sandbox\r\n")
+    assert hdr.contains("Cross-Origin-Resource-Policy: same-origin\r\n")
+    assert hdr.contains("Content-Length: 3\r\n")
+
+    let conn2 = http.Conn.open(http.Config {}, 1000)
+    conn2.rx.push_bytes(b"GET /api/inline-image?account=work&thread=t1&message=m1&cid=pic%40example HTTP/1.1\r\nHost: 127.0.0.1:49731\r\nCookie: crypt_session=imgtok\r\n\r\n")
+    let intake2 = Intake {}
+    let step2 = turn_peer(mut conn2, mut intake2, g, web, false, mut s, 1000, mut lf, 4, now)
+    let ok_inline = match step2 {
+        .Image { image: .Inline { account, thread, message, cid }, .. } =>
+            account == "work" && thread == "t1" && message == "m1" && cid == "pic@example"
+        _ => false
+    }
+    assert ok_inline
+}

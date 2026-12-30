@@ -79,8 +79,10 @@ pub struct Reply {
     stop_part: bool = false
     /// The engine’s next UTC deadline; zero when no work is scheduled.
     wake_at: u64 = 0
-    /// Nonzero only when answering an `Ask.hook` webhook delivery.
+    /// Nonzero only when answering an `Ask.hook` or `Ask.image` request.
     http_status: u16 = 0
+    /// Raw response bytes when answering an `Ask.image` request (`result` holds its MIME type).
+    bytes: Vec<u8> = []
     result: str
     changed: bool = false
 }
@@ -256,6 +258,15 @@ fn took(mut p: Peer, mut hub: Hub, guard: Guard, web: WebOptions, mut web_sessio
                 .Command { command } => {
                     let reply = ask(requests, answers, mut hub, move command) ?? Reply { result: Fault.Closed.outcome() }
                     respond(mut p, 0, move reply, now)
+                }
+                .Image { keep, image } => {
+                    let reply = ask(requests, answers, mut hub, Ask { command: "", image: .Some(move image) })
+                        ?? Reply { http_status: 404, result: "" }
+                    if reply.http_status == 200 && reply.result.len() > 0 && reply.bytes.len() > 0 {
+                        answer_image(mut p.conn, keep, reply.result, reply.bytes.view_of(), now)
+                    } else {
+                        answer_image_empty(mut p.conn, keep, now)
+                    }
                 }
                 .Hook { hook } => {
                     let reply = ask(requests, answers, mut hub, Ask { command: "", hook: .Some(move hook) })

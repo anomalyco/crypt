@@ -145,6 +145,13 @@ priv fn server_owner(path: str, demo: bool, auto_online: bool, offline: bool, in
     loop {
         let command = try { commands.recv()? } catch { std.sync.ChannelClosed {} => break }
         let _ = idle_drain(idle_ev, mut sched, wall_ms())
+        if command.image is .Some(_) {
+            let .Some(ireq) = std.mem.replace(mut command.image, .None) else { continue }
+            let reply = service_image(mut db, ireq, !demo && !offline)
+            reply.wake_at = due
+            if replies.send(move reply) is .Err(_) { break }
+            continue
+        }
         if command.hook is .Some(_) {
             let .Some(hreq) = std.mem.replace(mut command.hook, .None) else { continue }
             let hdir = if hooks_dir.len() > 0 { hooks_dir.clone() } else { profile_dir.clone() }
@@ -177,6 +184,62 @@ priv fn server_owner(path: str, demo: bool, auto_online: bool, offline: bool, in
     }
 }
 
+priv fn service_pic_mime(kind: letter.PicKind) -> str {
+    match kind {
+        .Png => "image/png"
+        .Jpeg => "image/jpeg"
+        .Gif => "image/gif"
+        .Webp => "image/webp"
+    }
+}
+
+/// Answers `GET /api/image` and `GET /api/inline-image` for the web UI. Every refusal or failure
+/// is an empty 404; only raster bytes verified by `letter.pic_probe` (never SVG) are returned.
+fn service_image(mut db: sqlite.Db, req: depot.ImageRequest, allow_remote: bool) -> depot.Reply
+    needs { provider.NativeMail, provider.MailWire, sqlite.SqliteSys, std.sys.Clock } {
+    match req {
+        .Remote { url } => {
+            if !allow_remote || post.path_state(db).offline() {
+                return depot.Reply { http_status: 404, result: "" }
+            }
+            let via: Vec<str> = []
+            let data = provider.fetch_picture(url, provider.PICTURE_MAX_BYTES, [], false, mut via)
+            if data.len() == 0 || data.len() > provider.PICTURE_MAX_BYTES {
+                return depot.Reply { http_status: 404, result: "" }
+            }
+            let .Some(face) = letter.pic_probe(data) else {
+                return depot.Reply { http_status: 404, result: "" }
+            }
+            depot.Reply { http_status: 200, result: service_pic_mime(face.kind), bytes: move data }
+        }
+        .Inline { account, thread, message, cid } => {
+            let want = pic_cid(cid)
+            if want == "" { return depot.Reply { http_status: 404, result: "" } }
+            let raw = try {
+                post.stored_part(mut db, post.Key { account: account.clone(), id: thread.clone() }, message, "@original")?
+            } catch { _ => return depot.Reply { http_status: 404, result: "" } }
+            if raw.data.len() == 0 || raw.data.len() > PIC_SOURCE_BYTES {
+                return depot.Reply { http_status: 404, result: "" }
+            }
+            let .Some(mail) = letter.decode(raw.data) else {
+                return depot.Reply { http_status: 404, result: "" }
+            }
+            for part in mut mail.attachments {
+                if part.damaged || part.cid.len() == 0 || part.data.len() == 0 || part.data.len() > PIC_PART_BYTES {
+                    continue
+                }
+                if pic_cid(part.cid) != want { continue }
+                let .Some(face) = letter.pic_probe(part.data) else {
+                    return depot.Reply { http_status: 404, result: "" }
+                }
+                let data: Vec<u8> = []
+                std.mem.swap(mut part.data, mut data)
+                return depot.Reply { http_status: 200, result: service_pic_mime(face.kind), bytes: move data }
+            }
+            depot.Reply { http_status: 404, result: "" }
+        }
+    }
+}
 priv fn web_trim_slash(path: str) -> str {
     let n = path.len()
     let min_len: u64 = if std.os.windows() && n >= 3 && path.byte(1) == ':' { 3 } else { 1 }

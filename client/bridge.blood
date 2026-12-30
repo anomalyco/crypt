@@ -1251,6 +1251,9 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                 let replayed = false
                 let reply = if ask.hook is .Some(_) {
                     depot.Reply { http_status: 404, result: "{\"err\":\"NotFound\"}" }
+                } else if ask.image is .Some(_) {
+                    let .Some(ireq) = std.mem.replace(mut ask.image, .None) else { continue }
+                    service_image(mut db, ireq, !demo && online_now && (auto_online || logins.len() > 0))
                 } else {
                     try {
                         service_result(mut db, mut logins, mut sched, mut compat_state, profile_dir, demo, mut svc_run, mut svc_probe, ask, mut replayed, turn_refreshes)?

@@ -565,6 +565,22 @@
   margin-left: auto;
 }
 
+.privacy-bar-btn {
+  margin-left: auto;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--r-key);
+  background: var(--key);
+  border: 1px solid var(--key-edge);
+  color: var(--text);
+  font-size: calc(12px * var(--scale));
+  white-space: nowrap;
+}
+
+.privacy-bar-btn:hover {
+  background: var(--key-hover);
+}
+
 .otp-bar {
   display: flex;
   align-items: center;

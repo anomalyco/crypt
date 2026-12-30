@@ -243,6 +243,8 @@ The path is relative to the service; prefix the base URL and send the Bearer hea
 
 `GET /api/image?url=<https URL>` fetches a remote picture for the web UI. It accepts only `https` on port 443, a public name that resolves to public addresses, no userinfo, at most three redirects under the same rules, at most 5 MB, and only bytes that are a picture; SVG is refused because it can carry script. Any failure is an empty `404`. A picture is cached for a day. A native client can use its own image loader instead; it should not load remote images from mail without the same care.
 
+`GET /api/inline-image?account=<id>&thread=<id>&message=<id>&cid=<cid>` returns a verified inline raster picture (`cid:`) from a message's stored original without touching the network. Only PNG, JPEG, GIF and WebP are returned (SVG is refused), cached privately for a day; any failure is an empty `404`.
+
 ### Sign-in pages
 
 `GET /login` and `GET /auth/login` show the form; a signed-in browser is sent to `/`. `POST` accepts a form (`username`, `password`, `device`) or JSON. A form post must come from a page this service served (`Origin`, and `Sec-Fetch-Site` when present); a JSON post need not. A JSON success is `200` with the token; a form success is `303` with `Set-Cookie`. A failed browser sign-in is `401` with the page again.

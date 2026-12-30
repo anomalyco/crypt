@@ -46,6 +46,7 @@ export interface Actions {
   backFromReader: () => void
   toggleMessage: (msgId: string) => void
   toggleQuoted: (msgId: string) => void
+  toggleImages: (msgId: string) => void
   loadEarlierMessages: () => void
   copyOtp: (code: string) => void
   downloadAttachment: (key: ConvKey, messageId: string, att: MessageAttachment) => void
