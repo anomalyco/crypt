@@ -228,7 +228,7 @@ pub const IMAP_ID_MAX_VALUE: u64 = 1024
 pub const IMAP_ID_MAX_PAIRS: u64 = 30
 
 /// Client version reported in RFC 2971 `ID` (keep in sync with `VERSION`).
-pub const IMAP_CLIENT_VERSION: str = "0.3.3"
+pub const IMAP_CLIENT_VERSION: str = "0.3.4"
 
 /// One RFC 2971 `ID` field-value pair to validate via `ImapClientId.from_pairs`.
 @derive(Eq, Show)
