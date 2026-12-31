@@ -1060,16 +1060,26 @@ pub fn page_find(mut s: Shell, sh: ui.Window) -> bool needs { ui.WindowHost } {
     changed
 }
 
-/// The byte of message `index`'s text the window point `(x, y)` means, in a page: a caret between two of
-/// the characters its nearest block shows.
-fn page_hit(s: Shell, w: ui.Scene<Act>, sh: ui.Window, m: Metrics, index: u64, x: f32, y: f32) -> Option<u32> needs { ui.WindowHost } {
-    let o = rs_origin(s, w, m, index, 0)?
-    let .Some(p) = s.reader.messages[index].page else { return .None }
+/// The byte of `msg`'s text the page-local point `(lx, ly)` means, and whether word selection
+/// should step back one cluster, measured with the caller's `page.Measure`.
+fn page_hit_at(msg: Message, lx: f32, ly: f32) -> Option<RsHit> needs { page.Measure } {
+    let .Some(p) = msg.page else { return .None }
     if !p.laid || p.made.page.frags.len() == 0 { return .None }
-    let ly = std.num.min<f32>(y - o.y, mp_height(s.reader.messages[index], p) - 1.0)
-    let at = provide { page.Measure = page.HostMeasureLayer(sh.host_handle(), s.faces) } { p.made.page.byte_at(x - o.x, ly) }
-    let (lo, hi) = page_shown(s.reader.messages[index])
-    .Some(if at < lo { lo } else if at > hi { hi } else { at })
+    let cy = std.num.min<f32>(ly, mp_height(msg, p) - 1.0)
+    let (at, step) = p.made.page.hit_at(lx, cy)
+    let (lo, hi) = page_shown(msg)
+    if at < lo { return .Some(RsHit { pos: lo, back: false }) }
+    if at > hi { return .Some(RsHit { pos: hi, back: hi > lo }) }
+    .Some(RsHit { pos: at, back: step && at > lo })
+}
+
+/// The byte of message `index`'s text the window point `(x, y)` means, in a page: a caret between two of
+/// the characters its nearest block shows, and whether word selection should step back one cluster.
+fn page_hit(s: Shell, w: ui.Scene<Act>, sh: ui.Window, m: Metrics, index: u64, x: f32, y: f32) -> Option<RsHit> needs { ui.WindowHost } {
+    let o = rs_origin(s, w, m, index, 0)?
+    provide { page.Measure = page.HostMeasureLayer(sh.host_handle(), s.faces) } {
+        page_hit_at(s.reader.messages[index], x - o.x, y - o.y)
+    }
 }
 
 /// The bytes of its text a message shows: from its first block to its last.
@@ -1077,6 +1087,34 @@ fn page_shown(msg: Message) -> (u32, u32) {
     let n = msg.doc.blocks.len()
     if n == 0 { return (0, 0) }
     (msg.doc.blocks[0].start, msg.doc.blocks[n - 1].end)
+}
+
+/// The contiguous drawn stretch (`Page.drawn`) of `msg`'s page holding `hit`, clamped to
+/// `page_shown(msg)`, so snapped word or block selection never bridges internal hidden runs
+/// omitted from `frags`. Returns `(at, at)` when `hit.pos` lies outside every drawn stretch.
+fn page_unit_bounds(msg: Message, p: MailPage, hit: RsHit) -> (u32, u32) {
+    let (lo, hi) = page_shown(msg)
+    if !p.laid || hi <= lo { return (lo, lo) }
+    let at = if hit.pos < lo { lo } else if hit.pos > hi { hi } else { hit.pos }
+    let drawn = p.made.page.drawn()
+    let n = drawn.len()
+    for i in 0..n {
+        let r = drawn[i]
+        let s0 = r.at
+        let e0 = r.stop().to_u32()
+        if e0 < lo { continue }
+        if s0 > hi { break }
+        let cs = if s0 > lo { s0 } else { lo }
+        let ce = if e0 < hi { e0 } else { hi }
+        if ce <= cs { continue }
+        if at < cs { break }
+        if at < ce { return (cs, ce) }
+        if at == ce {
+            let next_touches = i + 1 < n && drawn[i + 1].at <= at && drawn[i + 1].stop().to_u32() > at && at < hi
+            if hit.back || !next_touches { return (cs, ce) }
+        }
+    }
+    (at, at)
 }
 
 /// The selection's marks over the bytes `from..to` of message `index`'s page.

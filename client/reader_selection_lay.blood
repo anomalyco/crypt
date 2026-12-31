@@ -36,9 +36,11 @@ fn rsl_clear(mut lay: RsLay) {
     lay.near.line = RS_NONE
     lay.near.stops.clear()
     lay.near.xs.clear()
+    lay.near.turns.clear()
     lay.far.line = RS_NONE
     lay.far.stops.clear()
     lay.far.xs.clear()
+    lay.far.turns.clear()
     lay.turn = false
     lay.line_pt = 0.0
     lay.line_h = 0.0
@@ -321,20 +323,42 @@ fn rsl_tell(sh: ui.Window, text: str, k: u64, mut lay: RsLay) needs { ui.WindowH
     lay.nodes[k].n = count.to_u32()
 }
 
+/// `ui.SpanWidth` backed by the host's measure, falling back to `RSL_ADVANCE * scale` per scalar
+/// when the host has no measurement (matching `rsl_width`).
+priv layer RslSpan(host: u64, pt: f32, scale: f32, face: u8): ui.SpanWidth needs { ui.WindowHost } {
+    fn width(text: Vec<u8>, lo: u64, hi: u64) -> f32 {
+        if hi <= lo || hi > text.len() { return 0.0 }
+        let all: [u8] = text.view_of()
+        let sub: [u8] = all[lo..hi]
+        if host != 0 && pt > 0.0 {
+            let got = ui.WindowHost.measure_text(host, sub, pt, face.to_u64(), all[0..0])
+            if got > 0.0 { return got }
+        }
+        let count: u64 = 0
+        for i in 0..sub.len {
+            if ui.utf8_is_lead(sub[i]) { count += 1 }
+        }
+        RSL_ADVANCE * scale * count.to_f32()
+    }
+}
+
 /// The carets of the line `text[at..end]` in type `pt` points in `face`, as the composer's
-/// are read (libs/scribe/layout.blood `lay_shape`): a stop at each character's edge, and
-/// where the host stands a caret there from the line's start. Where the host has no caret
-/// map they are what the line's words measure up to each stop.
+/// are read (libs/scribe/layout.blood `lay_shape`): a stop at each character's edge, where
+/// the host stands a caret there from the line's start, and its single-direction visual turns.
+/// Where the host has no caret map, `ui.bidi_offsets` runs over `RslSpan`, falling back to
+/// monotonic widths when `bidi_offsets` refuses the line.
 fn rsl_shape(sh: ui.Window, text: str, at: u32, end: u32, pt: f32, scale: f32, face: u8, mut bytes: Vec<u8>,
     mut c: RsCarets) needs { ui.WindowHost } {
     c.stops.clear()
     c.xs.clear()
+    c.turns.clear()
     c.stops.push(0)
     let all: [u8] = text
     let a = at.to_u64()
     let e = end.to_u64()
     if e <= a || e > all.len {
         c.xs.push(0.0)
+        c.turns.push(page.Turn { from: 0, to: 0, x: 0.0, w: 0.0, back: false })
         return
     }
     let run = all[a..e]
@@ -346,13 +370,26 @@ fn rsl_shape(sh: ui.Window, text: str, at: u32, end: u32, pt: f32, scale: f32, f
     }
     bytes.clear()
     bytes.push_bytes(run)
+    let host = sh.host_handle()
     let n = c.stops.len()
-    if ui.host_field_offsets(sh.host_handle(), bytes, pt, face.to_u64(), c.stops, mut c.xs) == n { return }
+    if ui.host_field_offsets(host, bytes, pt, face.to_u64(), c.stops, mut c.xs) == n {
+        provide { ui.SpanWidth = ui.HostSpanWidth(host, pt, face.to_u64()) } {
+            page.caret_turns(bytes, c.stops, c.xs, mut c.turns)
+        }
+        return
+    }
+    provide { ui.SpanWidth = RslSpan(host, pt, scale, ui_face(face)) } {
+        if ui.bidi_offsets(bytes, c.stops, mut c.xs) == n {
+            page.caret_turns(bytes, c.stops, c.xs, mut c.turns)
+            return
+        }
+    }
     c.xs.clear()
     c.xs.push(0.0)
     for k in 1..n {
         c.xs.push(rsl_width(sh, run[0..c.stops[k]], pt, scale, face))
     }
+    c.turns.push(page.Turn { from: 0, to: n - 1, x: 0.0, w: c.xs[n - 1], back: false })
 }
 
 /// Brings the carets of line `li` of `lay.lines` into `lay.near` or `lay.far`: true when
@@ -381,45 +418,43 @@ fn rsl_carets(sh: ui.Window, text: str, li: u64, mut lay: RsLay) -> bool needs {
 }
 
 /// The caret of `c` nearest `x` points from its line's start: its offset in the line's
-/// bytes. Text that runs right to left stands its carets out of order, so every one is tried.
-fn rsl_nearest(c: RsCarets, x: f32) -> u64 {
+/// bytes, and whether `x` fell on the trailing side of the preceding cluster inside the
+/// hit's visual directional turn (so mixed-direction lines never compare against a caret
+/// belonging to an adjacent turn).
+fn rsl_nearest(c: RsCarets, x: f32) -> (u64, bool) {
     let n = std.num.min<u64>(c.stops.len(), c.xs.len())
-    let best: u64 = 0
-    let least: f32 = 0.0
-    for k in 0..n {
-        let d = std.f32.abs(c.xs[k] - x)
-        if k == 0 || d < least {
-            best = c.stops[k]
-            least = d
-        }
-    }
-    best
+    if n == 0 || c.turns.len() == 0 { return (0, false) }
+    let (j, back) = page.turn_hit(c.xs, c.turns, x)
+    let idx = if j < n { j } else { n - 1 }
+    (c.stops[idx], back)
 }
 
-/// The stretch of a line `width` wide between its carets at byte offsets `a` and `b` of it
-/// (`a < b`; the nearest caret before `a` and after `b` where they are none): where it
-/// starts from the line's start, and how wide it is. It runs from the leftmost to the
-/// rightmost of the carets from one to the other, so it covers them in text of either
-/// direction. `(0, 0)` when there is nothing to mark.
-fn rsl_span(c: RsCarets, a: u64, b: u64, width: f32) -> (f32, f32) {
+/// Appends the marks of line `ln` (in `part`, document range `from..to`) covering its byte
+/// offsets `lo..hi` (`lo < hi`) to `rects`, intersecting with each directional turn and using
+/// its visual edges just as `page.Page.rects` does.
+fn rsl_push_spans(c: RsCarets, part: u8, ln: RsLine, from: u32, to: u32, lo: u64, hi: u64, mut rects: Vec<RsRect>) {
     let n = std.num.min<u64>(c.stops.len(), c.xs.len())
-    let i0: u64 = 0
-    let i1: u64 = n
-    for k in 0..n {
-        if c.stops[k] <= a { i0 = k }
-        if i1 == n && c.stops[k] >= b { i1 = k }
+    if n == 0 || hi <= lo { return }
+    for k in c.turns {
+        if rects.len() >= RS_RECTS_MAX { return }
+        if k.to >= n || k.from >= k.to { continue }
+        let a = k.from
+        while a < k.to && c.stops[a + 1] <= lo { a += 1 }
+        let b = k.to
+        while b > a && c.stops[b - 1] >= hi { b -= 1 }
+        if b <= a { continue }
+        let u = page.turn_edge(c.xs, k, a)
+        let v = page.turn_edge(c.xs, k, b)
+        let x0 = if u < v { u } else { v }
+        let x1 = if u < v { v } else { u }
+        let left = if x0 < 0.0 { 0.0 } else { x0 }
+        let right = if x1 > ln.w { ln.w } else { x1 }
+        let wide = right - left
+        if wide > 0.0 {
+            let end = std.num.min<u32>(to, ln.at + c.stops[b].to_u32())
+            rects.push(RsRect { part, x: ln.x + left, y: ln.y, w: wide, h: ln.h, from, to: end })
+        }
     }
-    if i1 >= n || i1 < i0 { return (0.0, 0.0) }
-    let lo = c.xs[i0]
-    let hi = c.xs[i0]
-    for k in i0..(i1 + 1) {
-        if c.xs[k] < lo { lo = c.xs[k] }
-        if c.xs[k] > hi { hi = c.xs[k] }
-    }
-    if lo < 0.0 { lo = 0.0 }
-    if hi > width { hi = width }
-    if !(hi > lo) { return (0.0, 0.0) }
-    (lo, hi - lo)
 }
 
 // ---- The pointer and the marks ----
@@ -431,7 +466,7 @@ fn rsl_span(c: RsCarets, a: u64, b: u64, width: f32) -> (f32, f32) {
 /// text into a selection pinned at `pin`, or with no pin the nearer one. None when no word
 /// of the message is in the frame.
 pub fn rs_hit(s: Shell, w: ui.Scene<Act>, sh: ui.Window, m: Metrics, index: u64, x: f32, y: f32, pin: Option<u32>,
-    mut lay: RsLay) -> Option<u32> needs { ui.WindowHost } {
+    mut lay: RsLay) -> Option<RsHit> needs { ui.WindowHost } {
     if index >= s.reader.messages.len() || lay.nodes.len() == 0 { return .None }
     let seen0 = false
     let x0: f32 = 0.0
@@ -475,10 +510,12 @@ pub fn rs_hit(s: Shell, w: ui.Scene<Act>, sh: ui.Window, m: Metrics, index: u64,
     rsl_tell(sh, s.reader.messages[index].doc.text, best, mut lay)
     let pick = lay.nodes[best]
     if pick.kind == RS_WHOLE || pick.n == 0 {
-        if pin is .Some(a) {
-            return .Some(if a <= pick.at { pick.at + pick.len } else { pick.at })
-        }
-        return .Some(if lx < pick.x + pick.w / 2.0 { pick.at } else { pick.at + pick.len })
+        let end = pick.at + pick.len
+        let whole: Option<(u32, u32)> = if pick.len > 0 { .Some((pick.at, end)) } else { .None }
+        let pos = if pin is .Some(a) {
+            if a <= pick.at { end } else { pick.at }
+        } else if lx < pick.x + pick.w / 2.0 { pick.at } else { end }
+        return .Some(RsHit { pos, back: pos > pick.at, whole })
     }
     // The line the point is in: the last one that starts at or above it.
     let first = pick.first.to_u64()
@@ -487,12 +524,12 @@ pub fn rs_hit(s: Shell, w: ui.Scene<Act>, sh: ui.Window, m: Metrics, index: u64,
         if ly >= lay.lines[first + q].y { li = first + q }
     }
     let ln = lay.lines[li]
-    if ln.end <= ln.at { return .Some(ln.at) }
-    let off = if rsl_carets(sh, s.reader.messages[index].doc.text, li, mut lay) { rsl_nearest(lay.near, lx - ln.x) }
+    if ln.end <= ln.at { return .Some(RsHit { pos: ln.at, back: false }) }
+    let (off, back) = if rsl_carets(sh, s.reader.messages[index].doc.text, li, mut lay) { rsl_nearest(lay.near, lx - ln.x) }
         else { rsl_nearest(lay.far, lx - ln.x) }
     let most = (ln.end - ln.at).to_u64()
     if off > most { off = most }
-    .Some(ln.at + off.to_u32())
+    .Some(RsHit { pos: ln.at + off.to_u32(), back: off > 0 && (off >= most || back) })
 }
 
 /// The marks of the words `from..to` of message `index`'s text, added to `rects` in reading
@@ -534,9 +571,11 @@ pub fn rs_rects(s: Shell, sh: ui.Window, index: u64, from: u32, to: u32, mut lay
             }
             let lo = (a - ln.at).to_u64()
             let hi = (b - ln.at).to_u64()
-            let (left, wide) = if rsl_carets(sh, s.reader.messages[index].doc.text, li, mut lay) { rsl_span(lay.near, lo, hi, ln.w) }
-                else { rsl_span(lay.far, lo, hi, ln.w) }
-            if wide > 0.0 { rects.push(RsRect { part: nd.part, x: ln.x + left, y: ln.y, w: wide, h: ln.h, from: a, to: b }) }
+            if rsl_carets(sh, s.reader.messages[index].doc.text, li, mut lay) {
+                rsl_push_spans(lay.near, nd.part, ln, a, b, lo, hi, mut rects)
+            } else {
+                rsl_push_spans(lay.far, nd.part, ln, a, b, lo, hi, mut rects)
+            }
         }
     }
 }

@@ -1,0 +1,1024 @@
+namespace crypt
+
+priv fn rst_block(start: u32, end: u32) -> paper.Block {
+    paper.Block { kind: paper.BlockKind.Para, start, end }
+}
+
+priv fn rst_slice(text: str, span: (u32, u32)) -> str {
+    let (lo, hi) = span
+    text[lo.to_u64()..hi.to_u64()].clone()
+}
+
+priv fn rst_ev(kind: u32, x: f32, y: f32, mods: u32, t_ns: u64) -> ui.engine.HostEvent {
+    let a = std.f32.round(x * 16.0).to_i32()
+    let b = std.f32.round(y * 16.0).to_i32()
+    ui.engine.HostEvent { kind, mods, a, b, t_ns }
+}
+
+priv fn rst_find(hay: str, needle: str) -> u32 {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    let n = hb.len()
+    let m = nb.len()
+    if m == 0 || m > n { return 0 }
+    for i in 0..(n - m + 1) {
+        let same = true
+        for j in 0..m {
+            if hb[i + j] != nb[j] { same = false; break }
+        }
+        if same { return i.to_u32() }
+    }
+    0
+}
+
+priv fn rst_paper_shell(html: str) -> Shell {
+    let s = start()
+    s.vw = 1200.0
+    s.vh = 800.0
+    s.setup.open = false
+    let msg = Message {
+        id: "m1",
+        from_name: "Alice",
+        from_address: "alice@example.invalid",
+        to: "you@example.invalid",
+        open: true,
+        state: TextState.Here,
+        doc: paper.render(html),
+        doc_ready: true,
+    }
+    s.reader.open = true
+    s.reader.key = Key { account: "a", id: "t1" }
+    s.reader.messages.push(move msg)
+    s
+}
+
+priv fn rst_page_shell(html: str) -> Shell {
+    let s = start()
+    s.vw = 1200.0
+    s.vh = 800.0
+    s.setup.open = false
+    let msg = Message {
+        id: "mp1",
+        from_name: "Alice",
+        from_address: "alice@example.invalid",
+        to: "you@example.invalid",
+        html: html.clone(),
+        open: true,
+        state: TextState.Here,
+    }
+    mp_read(mut msg)
+    let widths = page.Widths.new()
+    let ok = provide { page.Measure = page.TableMeasureLayer(1.0) } {
+        page_lay(mut msg, page.Pane { w: 720.0, pal: paper.palette(false) }, page.Faces {}, mut widths)
+    }
+    assert ok
+    s.reader.open = true
+    s.reader.key = Key { account: "a", id: "t2" }
+    s.reader.messages.push(move msg)
+    s
+}
+
+priv fn rst_copy(mut s: Shell) -> str {
+    s.copy_next = ""
+    s.reader.sel.quiet = false
+    rs_reduce(mut s, SelAct.Copy)
+    s.copy_next.clone()
+}
+
+test "rs_word_span handles empty, whitespace-only, and out-of-bounds inputs without trapping" {
+    let empty_blocks: Vec<paper.Block> = []
+    assert rs_word_span("", empty_blocks, 0, 0, RsHit { pos: 0, back: false }) == (0, 0)
+    assert rs_word_span("", empty_blocks, 0, 99, RsHit { pos: 50, back: true }) == (0, 0)
+    assert rs_block_span("", empty_blocks, 0, 0, RsHit { pos: 0, back: false }) == (0, 0)
+    assert rs_word_span("hello", [rst_block(0, 5)], 3, 3, RsHit { pos: 3, back: true }) == (3, 3)
+    assert rs_word_span("hello", [rst_block(0, 5)], 4, 2, RsHit { pos: 3, back: false }) == (4, 4)
+
+    let ws = "   \t  "
+    let wlen = ws.len().to_u32()
+    assert rs_word_span(ws, [rst_block(0, wlen)], 0, wlen, RsHit { pos: 2, back: false }) == (0, wlen)
+    assert rs_block_span(ws, [rst_block(0, wlen)], 0, wlen, RsHit { pos: 0, back: false }) == (0, wlen)
+
+    let nl = "\n\n"
+    assert rs_word_span(nl, [rst_block(0, 2)], 0, 2, RsHit { pos: 1, back: false }) == (1, 1)
+    assert rs_block_span(nl, [rst_block(0, 2)], 0, 2, RsHit { pos: 1, back: true }) == (1, 1)
+}
+
+test "rs_word_span selects ASCII words, trailing edges, apostrophes, spaces, and punctuation" {
+    let text = "hello   world, don't!! end"
+    let n = text.len().to_u32()
+    let blocks: Vec<paper.Block> = [rst_block(0, n)]
+
+    // Start, middle, and trailing edge (right half of 'o') of "hello".
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: 0, back: false })) == "hello"
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: 2, back: false })) == "hello"
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: 5, back: true })) == "hello"
+
+    // Left half of the first space and inside the space run.
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: 5, back: false })) == "   "
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: 8, back: true })) == "   "
+
+    // "world" and its trailing comma.
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: 8, back: false })) == "world"
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: 13, back: true })) == "world"
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: 13, back: false })) == ","
+
+    // Apostrophe inside a word stays with the word; trailing punctuation is its own run.
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: 16, back: false })) == "don't"
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: 20, back: false })) == "!!"
+
+    // End of text selects the last word with or without `back`.
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: n, back: false })) == "end"
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: n, back: true })) == "end"
+}
+
+test "rs_word_span handles UTF-8 accented words, mid-scalar offsets, and emoji" {
+    let text = "café 👋 résumé"
+    let n = text.len().to_u32()
+    let blocks: Vec<paper.Block> = [rst_block(0, n)]
+
+    // "café" is bytes 0..5 ('é' is 3..5).
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: 0, back: false })) == "café"
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: 4, back: false })) == "café"
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: 5, back: true })) == "café"
+
+    // "👋" is bytes 6..10.
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: 6, back: false })) == "👋"
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: 8, back: false })) == "👋"
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: 10, back: true })) == "👋"
+
+    // "résumé" at the end of text.
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: n, back: false })) == "résumé"
+}
+
+test "rs_block_span stops at newlines, block boundaries, and visible bounds" {
+    // Newlines inside a single block (e.g. Pre): excludes trailing '\n'.
+    let pre = "first line\nsecond line\n\nfourth"
+    let pn = pre.len().to_u32()
+    let pb: Vec<paper.Block> = [rst_block(0, pn)]
+    assert rst_slice(pre, rs_block_span(pre, pb, 0, pn, RsHit { pos: 3, back: false })) == "first line"
+    assert rst_slice(pre, rs_block_span(pre, pb, 0, pn, RsHit { pos: 10, back: true })) == "first line"
+    assert rst_slice(pre, rs_block_span(pre, pb, 0, pn, RsHit { pos: 11, back: false })) == "second line"
+    assert rs_block_span(pre, pb, 0, pn, RsHit { pos: 23, back: false }) == (23, 23)
+    assert rst_slice(pre, rs_block_span(pre, pb, 0, pn, RsHit { pos: pn, back: false })) == "fourth"
+
+    // Word span also never crosses '\n'.
+    assert rst_slice(pre, rs_word_span(pre, pb, 0, pn, RsHit { pos: 10, back: false })) == "line"
+    assert rst_slice(pre, rs_word_span(pre, pb, 0, pn, RsHit { pos: 11, back: true })) == "second"
+
+    // Adjacent blocks without a newline between them never bleed across.
+    let joined = "alphabeta"
+    let jb: Vec<paper.Block> = [rst_block(0, 5), rst_block(5, 9)]
+    assert rst_slice(joined, rs_block_span(joined, jb, 0, 9, RsHit { pos: 2, back: false })) == "alpha"
+    assert rst_slice(joined, rs_word_span(joined, jb, 0, 9, RsHit { pos: 5, back: true })) == "alpha"
+    assert rst_slice(joined, rs_word_span(joined, jb, 0, 9, RsHit { pos: 5, back: false })) == "beta"
+
+    // Visible bounds clamp out folded or undrawn trailing text.
+    let doc = "shown part\n> hidden quote"
+    let db: Vec<paper.Block> = [rst_block(0, 10), rst_block(13, doc.len().to_u32())]
+    assert rst_slice(doc, rs_block_span(doc, db, 0, 10, RsHit { pos: 20, back: false })) == "shown part"
+    assert rst_slice(doc, rs_word_span(doc, db, 0, 10, RsHit { pos: 20, back: false })) == "part"
+}
+
+/// Fixed advances matching `pkg/ui/field/offsets_tests.blood` for `"ש 1+2"`.
+priv layer RstBidiWidth(): ui.SpanWidth {
+    fn width(text: Vec<u8>, lo: u64, hi: u64) -> f32 {
+        if hi <= lo || hi > text.len() { return 0.0 }
+        let bytes = text.view_of()
+        let w: f32 = 0.0
+        let i = lo
+        while i < hi {
+            let (cp, step) = ui.utf8_scalar(bytes, i, hi)
+            if step == 0 { break }
+            w += if cp == 0x31u32 { 6.0 }
+                else if cp == 0x32u32 { 6.875 }
+                else if cp == 0x2Bu32 { 6.375 }
+                else if cp == 0x20u32 { 3.75 }
+                else { 9.5 }
+            i += step
+        }
+        w
+    }
+}
+
+test "rsl_nearest marks trailing half of preceding cluster in LTR, RTL, and mixed bidi" {
+    let ltr = RsCarets {
+        line: 0, stops: [0, 1, 2], xs: [0.0, 10.0, 20.0],
+        turns: [page.Turn { from: 0, to: 2, x: 0.0, w: 20.0, back: false }],
+    }
+    assert rsl_nearest(ltr, 2.0) == (0, false)
+    assert rsl_nearest(ltr, 8.0) == (1, true)
+    assert rsl_nearest(ltr, 10.0) == (1, false)
+    assert rsl_nearest(ltr, 12.0) == (1, false)
+    assert rsl_nearest(ltr, 18.0) == (2, true)
+
+    let rtl = RsCarets {
+        line: 0, stops: [0, 2, 4], xs: [20.0, 10.0, 0.0],
+        turns: [page.Turn { from: 0, to: 2, x: 0.0, w: 20.0, back: true }],
+    }
+    assert rsl_nearest(rtl, 18.0) == (0, false)
+    assert rsl_nearest(rtl, 12.0) == (2, true)
+    assert rsl_nearest(rtl, 8.0) == (2, false)
+
+    // Mixed-direction fixture from pkg/ui/field/offsets_tests.blood: "ש 1+2" -> [1+2][ ][ש].
+    // Bytes 3, 4, 5 sit at x = 19.25, 6.0, 12.375; x = 7.0 is inside '+' (6.0..12.375).
+    let text = "ש 1+2"
+    let n = text.len().to_u32()
+    let blocks: Vec<paper.Block> = [rst_block(0, n)]
+    let raw = std.bytes.of_str(text)
+    let mix = RsCarets { line: 0, stops: [0, 2, 3, 4, 5, 6] }
+    provide { ui.SpanWidth = RstBidiWidth() } {
+        assert ui.bidi_offsets(raw, mix.stops, mut mix.xs) == mix.stops.len()
+        page.caret_turns(raw, mix.stops, mix.xs, mut mix.turns)
+    }
+    assert std.f32.abs(mix.xs[2] - 19.25) < 0.001
+    assert std.f32.abs(mix.xs[3] - 6.0) < 0.001
+    assert std.f32.abs(mix.xs[4] - 12.375) < 0.001
+
+    let (p_plus, b_plus) = rsl_nearest(mix, 7.0)
+    assert (p_plus, b_plus) == (4, false)
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: p_plus.to_u32(), back: b_plus })) == "+"
+
+    let (p_one_t, b_one_t) = rsl_nearest(mix, 5.0)
+    assert (p_one_t, b_one_t) == (4, true)
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: p_one_t.to_u32(), back: b_one_t })) == "1"
+
+    let (p_one_l, b_one_l) = rsl_nearest(mix, 1.0)
+    assert (p_one_l, b_one_l) == (3, false)
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: p_one_l.to_u32(), back: b_one_l })) == "1"
+
+    let (p_plus_t, b_plus_t) = rsl_nearest(mix, 11.0)
+    assert (p_plus_t, b_plus_t) == (5, true)
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: p_plus_t.to_u32(), back: b_plus_t })) == "+"
+
+    let (p_two_t, b_two_t) = rsl_nearest(mix, 18.0)
+    assert (p_two_t, b_two_t) == (6, true)
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: p_two_t.to_u32(), back: b_two_t })) == "2"
+
+    // Highlighting "1" (bytes 3..4) uses the turn's visual edges (0..6), not raw xs[2..3] (6..19.25).
+    let mix_ln = RsLine { at: 0, end: n, x: 0.0, y: 0.0, w: 32.5, h: 16.0, node: 0 }
+    let one_rects: Vec<RsRect> = []
+    rsl_push_spans(mix, 0, mix_ln, 3, 4, 3, 4, mut one_rects)
+    assert one_rects.len() == 1
+    assert std.f32.abs(one_rects[0].x - 0.0) < 0.001
+    assert std.f32.abs(one_rects[0].w - 6.0) < 0.001
+
+    // Highlighting " 1" (bytes 2..4) across the turn boundary paints two disjoint rects, skipping "+2".
+    let cross_rects: Vec<RsRect> = []
+    rsl_push_spans(mix, 0, mix_ln, 2, 4, 2, 4, mut cross_rects)
+    assert cross_rects.len() == 2
+    assert std.f32.abs(cross_rects[0].x - 19.25) < 0.001 && std.f32.abs(cross_rects[0].w - 3.75) < 0.001
+    assert std.f32.abs(cross_rects[1].x - 0.0) < 0.001 && std.f32.abs(cross_rects[1].w - 6.0) < 0.001
+
+    // One-digit embedded run followed by a base-direction LTR run: "a ש 1 b" -> [a ][1][ ש][ b].
+    // "1" occupies x = 13.25..19.25 and must not merge with " b" at x = 32.5..45.75.
+    let emb_text = "a ש 1 b"
+    let emb_n = emb_text.len().to_u32()
+    let emb_blocks: Vec<paper.Block> = [rst_block(0, emb_n)]
+    let emb_raw = std.bytes.of_str(emb_text)
+    let emb = RsCarets { line: 0, stops: [0, 1, 2, 4, 5, 6, 7, 8] }
+    provide { ui.SpanWidth = RstBidiWidth() } {
+        assert ui.bidi_offsets(emb_raw, emb.stops, mut emb.xs) == emb.stops.len()
+        page.caret_turns(emb_raw, emb.stops, emb.xs, mut emb.turns)
+    }
+    assert emb.turns.len() == 4
+    assert emb.turns[2].from == 4 && emb.turns[2].to == 5 && !emb.turns[2].back
+    assert std.f32.abs(emb.turns[2].x - 13.25) < 0.001 && std.f32.abs(emb.turns[2].w - 6.0) < 0.001
+    assert emb.turns[3].from == 5 && emb.turns[3].to == 7 && !emb.turns[3].back
+    assert std.f32.abs(emb.turns[3].x - 32.5) < 0.001 && std.f32.abs(emb.turns[3].w - 13.25) < 0.001
+
+    let (e_one_l, eb_one_l) = rsl_nearest(emb, 14.0)
+    assert (e_one_l, eb_one_l) == (5, false)
+    assert rst_slice(emb_text, rs_word_span(emb_text, emb_blocks, 0, emb_n, RsHit { pos: e_one_l.to_u32(), back: eb_one_l })) == "1"
+    let (e_one_t, eb_one_t) = rsl_nearest(emb, 18.0)
+    assert (e_one_t, eb_one_t) == (6, true)
+    assert rst_slice(emb_text, rs_word_span(emb_text, emb_blocks, 0, emb_n, RsHit { pos: e_one_t.to_u32(), back: eb_one_t })) == "1"
+    let (e_b, eb_b) = rsl_nearest(emb, 38.0)
+    assert (e_b, eb_b) == (7, false)
+    assert rst_slice(emb_text, rs_word_span(emb_text, emb_blocks, 0, emb_n, RsHit { pos: e_b.to_u32(), back: eb_b })) == "b"
+
+    // Highlighting "1 b" (bytes 5..8) keeps the two disjoint rects separate across unselected "ש ".
+    let emb_ln = RsLine { at: 0, end: emb_n, x: 0.0, y: 0.0, w: 45.75, h: 16.0, node: 0 }
+    let emb_rects: Vec<RsRect> = []
+    rsl_push_spans(emb, 0, emb_ln, 5, 8, 5, 8, mut emb_rects)
+    rs_join(emb_text, mut emb_rects)
+    assert emb_rects.len() == 2
+    assert std.f32.abs(emb_rects[0].x - 13.25) < 0.001 && std.f32.abs(emb_rects[0].w - 6.0) < 0.001
+    assert std.f32.abs(emb_rects[1].x - 32.5) < 0.001 && std.f32.abs(emb_rects[1].w - 13.25) < 0.001
+
+    // Adjacent singleton RTL + digit: "a ש1 b" -> [a ][1][ש][ b].
+    // "1" is 13.25..19.25 and "ש" is 19.25..28.75 (no overlap at xs[2] = 13.25).
+    let adj_text = "a ש1 b"
+    let adj_n = adj_text.len().to_u32()
+    let adj_blocks: Vec<paper.Block> = [rst_block(0, adj_n)]
+    let adj_raw = std.bytes.of_str(adj_text)
+    let adj = RsCarets { line: 0, stops: [0, 1, 2, 4, 5, 6, 7] }
+    provide { ui.SpanWidth = RstBidiWidth() } {
+        assert ui.bidi_offsets(adj_raw, adj.stops, mut adj.xs) == adj.stops.len()
+        page.caret_turns(adj_raw, adj.stops, adj.xs, mut adj.turns)
+    }
+    assert adj.turns.len() == 4
+    assert adj.turns[1].from == 2 && adj.turns[1].to == 3 && adj.turns[1].back
+    assert std.f32.abs(adj.turns[1].x - 19.25) < 0.001 && std.f32.abs(adj.turns[1].w - 9.5) < 0.001
+    assert adj.turns[2].from == 3 && adj.turns[2].to == 4 && !adj.turns[2].back
+    assert std.f32.abs(adj.turns[2].x - 13.25) < 0.001 && std.f32.abs(adj.turns[2].w - 6.0) < 0.001
+    assert adj.turns[3].from == 4 && adj.turns[3].to == 6 && !adj.turns[3].back
+    assert std.f32.abs(adj.turns[3].x - 28.75) < 0.001 && std.f32.abs(adj.turns[3].w - 13.25) < 0.001
+
+    let (a_pos, a_back) = rsl_nearest(adj, 16.0)
+    assert (a_pos, a_back) == (4, false)
+    let (a_lo, a_hi) = rs_word_span(adj_text, adj_blocks, 0, adj_n, RsHit { pos: a_pos.to_u32(), back: a_back })
+    assert (a_lo, a_hi) == (2, 5) && rst_slice(adj_text, (a_lo, a_hi)) == "ש1"
+    let adj_ln = RsLine { at: 0, end: adj_n, x: 0.0, y: 0.0, w: 42.0, h: 16.0, node: 0 }
+    let adj_rects: Vec<RsRect> = []
+    rsl_push_spans(adj, 0, adj_ln, a_lo, a_hi, a_lo.to_u64(), a_hi.to_u64(), mut adj_rects)
+    rs_join(adj_text, mut adj_rects)
+    assert adj_rects.len() == 2
+    assert std.f32.abs(adj_rects[0].x - 19.25) < 0.001 && std.f32.abs(adj_rects[0].w - 9.5) < 0.001
+    assert std.f32.abs(adj_rects[1].x - 13.25) < 0.001 && std.f32.abs(adj_rects[1].w - 6.0) < 0.001
+
+    // Equal-advance singleton RTL + digit: "a ש3 b" (both "ש" and "3" measure 9.5) -> [a ][3][ש][ b].
+    // "3" stays at 13.25..22.75 and must not merge with " b" at 32.25..45.5.
+    let eq_text = "a ש3 b"
+    let eq_n = eq_text.len().to_u32()
+    let eq_blocks: Vec<paper.Block> = [rst_block(0, eq_n)]
+    let eq_raw = std.bytes.of_str(eq_text)
+    let eq = RsCarets { line: 0, stops: [0, 1, 2, 4, 5, 6, 7] }
+    provide { ui.SpanWidth = RstBidiWidth() } {
+        assert ui.bidi_offsets(eq_raw, eq.stops, mut eq.xs) == eq.stops.len()
+        page.caret_turns(eq_raw, eq.stops, eq.xs, mut eq.turns)
+    }
+    assert eq.turns.len() == 4
+    assert eq.turns[1].from == 2 && eq.turns[1].to == 3 && eq.turns[1].back
+    assert std.f32.abs(eq.turns[1].x - 22.75) < 0.001 && std.f32.abs(eq.turns[1].w - 9.5) < 0.001
+    assert eq.turns[2].from == 3 && eq.turns[2].to == 4 && !eq.turns[2].back
+    assert std.f32.abs(eq.turns[2].x - 13.25) < 0.001 && std.f32.abs(eq.turns[2].w - 9.5) < 0.001
+    assert eq.turns[3].from == 4 && eq.turns[3].to == 6 && !eq.turns[3].back
+    assert std.f32.abs(eq.turns[3].x - 32.25) < 0.001 && std.f32.abs(eq.turns[3].w - 13.25) < 0.001
+    assert rsl_nearest(eq, 15.0) == (4, false)
+    assert rsl_nearest(eq, 21.0) == (5, true)
+    assert rsl_nearest(eq, 30.0) == (2, false)
+    assert rsl_nearest(eq, 24.0) == (4, true)
+    let (eq_b, eqb_b) = rsl_nearest(eq, 38.0)
+    assert (eq_b, eqb_b) == (6, false)
+    assert rst_slice(eq_text, rs_word_span(eq_text, eq_blocks, 0, eq_n, RsHit { pos: eq_b.to_u32(), back: eqb_b })) == "b"
+
+    let eq_ln = RsLine { at: 0, end: eq_n, x: 0.0, y: 0.0, w: 45.5, h: 16.0, node: 0 }
+    let eq_rects: Vec<RsRect> = []
+    rsl_push_spans(eq, 0, eq_ln, 4, 7, 4, 7, mut eq_rects)
+    rs_join(eq_text, mut eq_rects)
+    assert eq_rects.len() == 2
+    assert std.f32.abs(eq_rects[0].x - 13.25) < 0.001 && std.f32.abs(eq_rects[0].w - 9.5) < 0.001
+    assert std.f32.abs(eq_rects[1].x - 32.25) < 0.001 && std.f32.abs(eq_rects[1].w - 13.25) < 0.001
+}
+
+test "rs_step_press cycles 1-2-3-1 and respects time, slop, backward clock, scroll, and shift" {
+    let text = "one two three\nfour five"
+    let n = text.len().to_u32()
+    let blocks: Vec<paper.Block> = [rst_block(0, 13), rst_block(14, n)]
+    let sel = ReaderSel {}
+    let t0: u64 = 1_000_000_000
+
+    // 1st click: caret.
+    rs_step_press(mut sel, text, blocks, 0, n, false, false, RsHit { pos: 5, back: false }, 50.0, 20.0, 10.0, 100.0, t0)
+    assert sel.clicks == 1 && sel.grip == RsGrip.Glyph && sel.anchor == 5 && sel.focus == 5
+
+    // 2nd click at exact RS_CLICK_NS and RS_CLICK_SLOP: selects "two".
+    let t1 = t0 + RS_CLICK_NS
+    rs_step_press(mut sel, text, blocks, 0, n, true, false, RsHit { pos: 5, back: false },
+        50.0 + RS_CLICK_SLOP, 20.0 - RS_CLICK_SLOP, 10.0, 100.0, t1)
+    assert sel.clicks == 2 && sel.grip == RsGrip.Word
+    assert rst_slice(text, (sel.anchor, sel.focus)) == "two"
+    assert sel.origin_lo == 4 && sel.origin_hi == 7
+
+    // 3rd click: selects "one two three".
+    let t2 = t1 + 100_000_000
+    rs_step_press(mut sel, text, blocks, 0, n, true, false, RsHit { pos: 5, back: false },
+        50.0 + RS_CLICK_SLOP, 20.0 - RS_CLICK_SLOP, 10.0, 100.0, t2)
+    assert sel.clicks == 3 && sel.grip == RsGrip.Block
+    assert rst_slice(text, (sel.anchor, sel.focus)) == "one two three"
+
+    // 4th click: cycles back to single-click caret.
+    let t3 = t2 + 100_000_000
+    rs_step_press(mut sel, text, blocks, 0, n, true, false, RsHit { pos: 5, back: false },
+        50.0 + RS_CLICK_SLOP, 20.0 - RS_CLICK_SLOP, 10.0, 100.0, t3)
+    assert sel.clicks == 1 && sel.grip == RsGrip.Glyph && sel.anchor == 5 && sel.focus == 5
+
+    // Past RS_CLICK_NS stays single-click.
+    let t4 = t3 + RS_CLICK_NS + 1
+    rs_step_press(mut sel, text, blocks, 0, n, true, false, RsHit { pos: 5, back: false },
+        50.0 + RS_CLICK_SLOP, 20.0 - RS_CLICK_SLOP, 10.0, 100.0, t4)
+    assert sel.clicks == 1 && sel.grip == RsGrip.Glyph
+
+    // Past RS_CLICK_SLOP (x) stays single-click.
+    let t5 = t4 + 50_000_000
+    rs_step_press(mut sel, text, blocks, 0, n, true, false, RsHit { pos: 5, back: false },
+        50.0 + RS_CLICK_SLOP * 2.0 + 0.5, 20.0 - RS_CLICK_SLOP, 10.0, 100.0, t5)
+    assert sel.clicks == 1 && sel.grip == RsGrip.Glyph
+
+    // Backward t_ns jump (including to 0) stays single-click.
+    rs_step_press(mut sel, text, blocks, 0, n, true, false, RsHit { pos: 5, back: false },
+        sel.click_x, sel.click_y, 10.0, 100.0, t5 - 1)
+    assert sel.clicks == 1 && sel.grip == RsGrip.Glyph
+    rs_step_press(mut sel, text, blocks, 0, n, true, false, RsHit { pos: 5, back: false },
+        sel.click_x, sel.click_y, 10.0, 100.0, 0)
+    assert sel.clicks == 1 && sel.grip == RsGrip.Glyph
+
+    // Scrolling between clicks (part-0 origin moved) stays single-click.
+    rs_step_press(mut sel, text, blocks, 0, n, true, false, RsHit { pos: 5, back: false },
+        sel.click_x, sel.click_y, 10.0, 120.0, 10_000_000)
+    assert sel.clicks == 1 && sel.grip == RsGrip.Glyph
+
+    // Different message (same == false) stays single-click.
+    rs_step_press(mut sel, text, blocks, 0, n, false, false, RsHit { pos: 5, back: false },
+        sel.click_x, sel.click_y, 10.0, 120.0, 20_000_000)
+    assert sel.clicks == 1 && sel.grip == RsGrip.Glyph
+
+    // Shift-click after double-click extends from anchor and resets clicks=1, grip=Glyph.
+    rs_step_press(mut sel, text, blocks, 0, n, true, false, RsHit { pos: 5, back: false },
+        sel.click_x, sel.click_y, 10.0, 120.0, 30_000_000)
+    assert sel.clicks == 2 && sel.anchor == 4 && sel.focus == 7
+    rs_step_press(mut sel, text, blocks, 0, n, true, true, RsHit { pos: 11, back: false },
+        sel.click_x, sel.click_y, 10.0, 120.0, 40_000_000)
+    assert sel.clicks == 1 && sel.grip == RsGrip.Glyph && sel.anchor == 4 && sel.focus == 11
+    assert rst_slice(text, (sel.anchor, sel.focus)) == "two thr"
+}
+
+test "rs_drag_range snaps forward and backward for word and block grips" {
+    let text = "one two three\nfour five\nsix seven"
+    let n = text.len().to_u32()
+    let blocks: Vec<paper.Block> = [rst_block(0, 13), rst_block(14, 23), rst_block(24, n)]
+
+    // Word drag anchored on "two" (4..7).
+    let fwd = rs_drag_range(text, blocks, 0, n, RsGrip.Word, 4, 4, 7, RsHit { pos: 10, back: false })
+    assert fwd == (4, 13) && rst_slice(text, fwd) == "two three"
+
+    let back = rs_drag_range(text, blocks, 0, n, RsGrip.Word, 4, 4, 7, RsHit { pos: 1, back: false })
+    assert back == (7, 0) && rst_slice(text, (back.1, back.0)) == "one two"
+
+    let home = rs_drag_range(text, blocks, 0, n, RsGrip.Word, 7, 4, 7, RsHit { pos: 5, back: false })
+    assert home == (4, 7)
+
+    // Block drag anchored on "four five" (14..23).
+    let bfwd = rs_drag_range(text, blocks, 0, n, RsGrip.Block, 14, 14, 23, RsHit { pos: 26, back: false })
+    assert bfwd == (14, n) && rst_slice(text, bfwd) == "four five\nsix seven"
+
+    let bback = rs_drag_range(text, blocks, 0, n, RsGrip.Block, 14, 14, 23, RsHit { pos: 2, back: false })
+    assert bback == (23, 0) && rst_slice(text, (bback.1, bback.0)) == "one two three\nfour five"
+}
+
+test "rs_drop and SelAct.Clear reset multi-click state" {
+    let s = rst_paper_shell("<p>alpha beta</p>")
+    s.reader.sel.on = true
+    s.reader.sel.grip = RsGrip.Block
+    s.reader.sel.clicks = 3
+    s.reader.sel.click_ns = 42
+    s.reader.sel.click_x = 12.0
+    s.reader.sel.click_y = 34.0
+    s.reader.sel.click_ox = 5.0
+    s.reader.sel.click_oy = 6.0
+    s.reader.sel.origin_lo = 1
+    s.reader.sel.origin_hi = 5
+    rs_reduce(mut s, SelAct.Clear)
+    assert !s.reader.sel.on
+    assert s.reader.sel.grip == RsGrip.Glyph
+    assert s.reader.sel.clicks == 0
+    assert s.reader.sel.click_ns == 0
+    assert s.reader.sel.origin_lo == 0 && s.reader.sel.origin_hi == 0
+}
+
+test "paper.Document Shell multi-click, drag, right-click guard, and copy" {
+    provide { ui.WindowHost } {
+        let s = rst_paper_shell("<p>alpha beta gamma</p><p>second para here</p>")
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<Act>(NODE_CAP, s.vw, s.vh)
+        w.prefer(.Instant)
+        let _ = w.step_host(s, mut sh)
+
+        let m = metrics(s)
+        let .Some(orig) = rs_origin(s, w, m, 0, 0) else { assert false; return }
+        let lay = RsLay {}
+        assert rs_build(s, w, sh, m, 0, mut lay)
+        assert lay.nodes.len() >= 2
+
+        let n0 = lay.nodes[0]
+        let n1 = lay.nodes[1]
+        let y0 = orig.y + n0.y + n0.h / 2.0
+        let y1 = orig.y + n1.y + n1.h / 2.0
+        // Pick a point inside "beta" (middle of node 0) and "alpha" (near left edge) and "gamma" (near right edge).
+        let x_alpha = orig.x + n0.x + 2.0
+        let x_beta = orig.x + n0.x + n0.line_w * 0.5
+        let x_gamma = orig.x + n0.x + n0.line_w - 2.0
+        let x_p2 = orig.x + n1.x + 2.0
+        let t0: u64 = 2_000_000_000
+
+        // Single click on "beta": caret only.
+        rs_press(mut s, mut w, mut sh, rst_ev(ui.engine.EV_DOWN, x_beta, y0, 0, t0))
+        assert !rs_lift(mut s)
+        assert s.reader.sel.on && !rs_has(s) && s.reader.sel.clicks == 1
+
+        // Right-click does not advance multi-click or drop selection.
+        let right_mods = 1u32 << ui.engine.BUTTON_SHIFT
+        rs_press(mut s, mut w, mut sh, rst_ev(ui.engine.EV_DOWN, x_beta, y0, right_mods, t0 + 50_000_000))
+        assert s.reader.sel.clicks == 1 && !rs_has(s)
+
+        // Double-click on "beta": selects "beta" and copies it.
+        rs_press(mut s, mut w, mut sh, rst_ev(ui.engine.EV_DOWN, x_beta, y0, 0, t0 + 100_000_000))
+        assert !rs_lift(mut s)
+        let _ = rs_sync(mut s, mut w, mut sh)
+        assert s.reader.sel.clicks == 2 && s.reader.sel.grip == RsGrip.Word
+        assert rst_copy(mut s) == "beta"
+
+        // Right-click keeps the existing word selection intact.
+        rs_press(mut s, mut w, mut sh, rst_ev(ui.engine.EV_DOWN, 5.0, 5.0, right_mods, t0 + 120_000_000))
+        assert rs_text(s) == "beta"
+
+        // Triple-click on "beta": selects the whole first paragraph only.
+        rs_press(mut s, mut w, mut sh, rst_ev(ui.engine.EV_DOWN, x_beta, y0, 0, t0 + 200_000_000))
+        assert !rs_lift(mut s)
+        let _ = rs_sync(mut s, mut w, mut sh)
+        assert s.reader.sel.clicks == 3 && s.reader.sel.grip == RsGrip.Block
+        assert rst_copy(mut s) == "alpha beta gamma"
+
+        // 4th click clears selection back to a caret.
+        rs_press(mut s, mut w, mut sh, rst_ev(ui.engine.EV_DOWN, x_beta, y0, 0, t0 + 300_000_000))
+        assert !rs_lift(mut s)
+        assert s.reader.sel.clicks == 1 && s.reader.sel.grip == RsGrip.Glyph && !rs_has(s)
+
+        // Double-click "beta" and drag forward to "gamma", then backward to "alpha".
+        let t1 = t0 + 2_000_000_000
+        rs_press(mut s, mut w, mut sh, rst_ev(ui.engine.EV_DOWN, x_beta, y0, 0, t1))
+        assert !rs_lift(mut s)
+        rs_press(mut s, mut w, mut sh, rst_ev(ui.engine.EV_DOWN, x_beta, y0, 0, t1 + 100_000_000))
+        assert rs_drag(mut s, mut w, sh, rst_ev(ui.engine.EV_MOVE, x_gamma, y0, 0, t1 + 150_000_000))
+        let _ = rs_sync(mut s, mut w, mut sh)
+        assert rst_copy(mut s) == "beta gamma"
+        assert rs_drag(mut s, mut w, sh, rst_ev(ui.engine.EV_MOVE, x_alpha, y0, 0, t1 + 200_000_000))
+        let _ = rs_sync(mut s, mut w, mut sh)
+        assert rst_copy(mut s) == "alpha beta"
+        assert rs_lift(mut s)
+
+        // Triple-click paragraph 1 and drag to paragraph 2.
+        let t2 = t1 + 2_000_000_000
+        rs_press(mut s, mut w, mut sh, rst_ev(ui.engine.EV_DOWN, x_beta, y0, 0, t2))
+        assert !rs_lift(mut s)
+        rs_press(mut s, mut w, mut sh, rst_ev(ui.engine.EV_DOWN, x_beta, y0, 0, t2 + 80_000_000))
+        assert !rs_lift(mut s)
+        rs_press(mut s, mut w, mut sh, rst_ev(ui.engine.EV_DOWN, x_beta, y0, 0, t2 + 160_000_000))
+        assert rs_drag(mut s, mut w, sh, rst_ev(ui.engine.EV_MOVE, x_p2, y1, 0, t2 + 220_000_000))
+        let _ = rs_sync(mut s, mut w, mut sh)
+        assert rst_copy(mut s) == "alpha beta gamma\n\nsecond para here"
+        assert rs_lift(mut s)
+
+        // Clicking outside drops the selection and resets click count.
+        rs_press(mut s, mut w, mut sh, rst_ev(ui.engine.EV_DOWN, 5.0, 5.0, 0, t2 + 250_000_000))
+        assert !rs_lift(mut s)
+        assert !s.reader.sel.on && s.reader.sel.clicks == 0 && s.reader.sel.grip == RsGrip.Glyph
+    }
+}
+
+test "mail_page HTML message multi-click and drag copy expected words, excluding hidden text" {
+    let html = "<style>.gone{display:none}</style><p>Hello <b>café</b> world<span class=\"gone\"> secret</span></p><p>Next paragraph here</p>"
+    let s = rst_page_shell(html)
+    let m = metrics(s)
+    let (lo, hi) = page_shown(s.reader.messages[0])
+    let text = s.reader.messages[0].doc.text.clone()
+    let blocks = s.reader.messages[0].doc.blocks.clone()
+    let cafe_at = rst_find(text, "café")
+    let cafe_end = cafe_at + "café".len().to_u32()
+    let next_at = rst_find(text, "paragraph")
+
+    s.reader.sel.on = true
+    s.reader.sel.msg = 0
+    s.reader.sel.id = "mp1"
+    s.reader.sel.key = rs_key(s, m, 0)
+    s.reader.sel.text = rs_print(text)
+
+    // Double-click trailing edge of "café" selects "café".
+    let t0: u64 = 500_000_000
+    rs_step_press(mut s.reader.sel, text, blocks, lo, hi, true, false, RsHit { pos: cafe_end, back: true }, 40.0, 10.0, 0.0, 0.0, t0)
+    rs_step_press(mut s.reader.sel, text, blocks, lo, hi, true, false, RsHit { pos: cafe_end, back: true }, 40.0, 10.0, 0.0, 0.0, t0 + 100_000_000)
+    assert s.reader.sel.grip == RsGrip.Word
+    assert rst_copy(mut s) == "café"
+
+    // Triple-click selects only the first paragraph and never the hidden span.
+    rs_step_press(mut s.reader.sel, text, blocks, lo, hi, true, false, RsHit { pos: cafe_end, back: true }, 40.0, 10.0, 0.0, 0.0, t0 + 200_000_000)
+    assert s.reader.sel.grip == RsGrip.Block
+    assert rst_copy(mut s) == "Hello café world"
+
+    // Triple-click-and-drag into the second paragraph selects both paragraphs.
+    let (a, f) = rs_drag_range(text, blocks, lo, hi, s.reader.sel.grip, s.reader.sel.anchor,
+        s.reader.sel.origin_lo, s.reader.sel.origin_hi, RsHit { pos: next_at, back: false })
+    s.reader.sel.anchor = a
+    s.reader.sel.focus = f
+    assert rst_copy(mut s) == "Hello café world\n\nNext paragraph here"
+}
+
+priv fn rst_seed_page_sel(mut s: Shell) {
+    let m = metrics(s)
+    s.reader.sel.on = true
+    s.reader.sel.msg = 0
+    s.reader.sel.id = s.reader.messages[0].id.clone()
+    s.reader.sel.key = rs_key(s, m, 0)
+    s.reader.sel.text = rs_print(s.reader.messages[0].doc.text)
+}
+
+priv fn rst_page_press(mut s: Shell, lx: f32, ly: f32, t_ns: u64) -> RsHit {
+    let hit = provide { page.Measure = page.TableMeasureLayer(1.0) } {
+        page_hit_at(s.reader.messages[0], lx, ly)
+    }
+    let .Some(h) = hit else { assert false; return RsHit { pos: 0 } }
+    let (lo, hi) = rs_unit_bounds(s.reader.messages[0], s.reader.sel.lay, h)
+    rs_step_press(mut s.reader.sel, s.reader.messages[0].doc.text, s.reader.messages[0].doc.blocks,
+        lo, hi, true, false, h, lx, ly, 0.0, 0.0, t_ns)
+    h
+}
+
+priv fn rst_page_drag(mut s: Shell, lx: f32, ly: f32) -> RsHit {
+    let hit = provide { page.Measure = page.TableMeasureLayer(1.0) } {
+        page_hit_at(s.reader.messages[0], lx, ly)
+    }
+    let .Some(h) = hit else { assert false; return RsHit { pos: 0 } }
+    let (lo, hi) = rs_unit_bounds(s.reader.messages[0], s.reader.sel.lay, h)
+    let (a, f) = rs_drag_range(s.reader.messages[0].doc.text, s.reader.messages[0].doc.blocks,
+        lo, hi, s.reader.sel.grip, s.reader.sel.anchor,
+        s.reader.sel.origin_lo, s.reader.sel.origin_hi, h)
+    s.reader.sel.anchor = a
+    s.reader.sel.focus = f
+    h
+}
+
+priv fn rst_page_caret(s: Shell, at: u32) -> page.Rect {
+    let .Some(p) = s.reader.messages[0].page else { assert false; return page.Rect {} }
+    let c = provide { page.Measure = page.TableMeasureLayer(1.0) } { p.made.page.caret(at) }
+    let .Some(r) = c else { assert false; return page.Rect {} }
+    r
+}
+
+test "mail_page snapped selection stays inside contiguous drawn stretch across opacity:0 runs" {
+    // 1. Direct <p>foo<span style="opacity:0">secret</span>bar</p>
+    let s0 = rst_page_shell("<p>foo<span style=\"opacity:0\">secret</span>bar</p>")
+    let text0 = s0.reader.messages[0].doc.text.clone()
+    assert text0 == "foosecretbar"
+    let empty_lay = RsLay {}
+    assert rs_unit_bounds(s0.reader.messages[0], empty_lay, RsHit { pos: 1, back: false }) == (0, 3)
+    assert rs_unit_bounds(s0.reader.messages[0], empty_lay, RsHit { pos: 3, back: true }) == (0, 3)
+    assert rs_unit_bounds(s0.reader.messages[0], empty_lay, RsHit { pos: 9, back: false }) == (9, 12)
+    // Inside the hidden span itself: empty stretch, never expands into hidden text.
+    assert rs_unit_bounds(s0.reader.messages[0], empty_lay, RsHit { pos: 5, back: false }) == (5, 5)
+
+    rst_seed_page_sel(mut s0)
+    let c0 = rst_page_caret(s0, 0)
+    let c1 = rst_page_caret(s0, 1)
+    let fx = (c0.x + c1.x) * 0.5
+    let fy = c0.y + c0.h * 0.5
+    let _ = rst_page_press(mut s0, fx, fy, 1_000)
+    let _ = rst_page_press(mut s0, fx, fy, 2_000)
+    assert (s0.reader.sel.anchor, s0.reader.sel.focus) == (0, 3)
+    assert rst_copy(mut s0) == "foo"
+
+    // 2. Multi-click and drag through page_hit_at + rs_unit_bounds across an internal hidden span.
+    let s = rst_page_shell("<p>one foo<span style=\"opacity:0\">secret</span>bar two</p>")
+    rst_seed_page_sel(mut s)
+    let text = s.reader.messages[0].doc.text.clone()
+    let one_at = rst_find(text, "one")
+    let foo_at = rst_find(text, "foo")
+    let bar_at = rst_find(text, "bar")
+    let two_at = rst_find(text, "two")
+    let r_one = rst_page_caret(s, one_at + 1)
+    let r_foo = rst_page_caret(s, foo_at + 1)
+    let r_bar = rst_page_caret(s, bar_at + 1)
+    let r_two = rst_page_caret(s, two_at + 1)
+    let y = r_one.y + r_one.h * 0.5
+
+    // Double-click "foo" does not cross hidden "secret" into "bar".
+    let t0: u64 = 1_000_000_000
+    let _ = rst_page_press(mut s, r_foo.x, y, t0)
+    let _ = rst_page_press(mut s, r_foo.x, y, t0 + 100_000_000)
+    assert rst_copy(mut s) == "foo"
+
+    // Triple-click "foo" stays inside the hit's contiguous drawn stretch.
+    let _ = rst_page_press(mut s, r_foo.x, y, t0 + 200_000_000)
+    assert rst_copy(mut s) == "one foo"
+
+    // Double-click "one" and drag forward to "foo": stops at "foo", does not grab "bar".
+    let t1 = t0 + 2_000_000_000
+    let _ = rst_page_press(mut s, r_one.x, y, t1)
+    let _ = rst_page_press(mut s, r_one.x, y, t1 + 100_000_000)
+    let _ = rst_page_drag(mut s, r_foo.x, y)
+    assert rst_copy(mut s) == "one foo"
+
+    // Double-click "two" and drag backward to "bar": stops at "bar", does not grab "foo".
+    let t2 = t1 + 2_000_000_000
+    let _ = rst_page_press(mut s, r_two.x, y, t2)
+    let _ = rst_page_press(mut s, r_two.x, y, t2 + 100_000_000)
+    let _ = rst_page_drag(mut s, r_bar.x, y)
+    assert rst_copy(mut s) == "bar two"
+}
+
+test "page_hit_at derives trailing-half affinity from RTL and LTR directional turns" {
+    let s = rst_page_shell("<p dir=\"rtl\">אב,גד</p>")
+    rst_seed_page_sel(mut s)
+    let text = s.reader.messages[0].doc.text.clone()
+    let bet_at = rst_find(text, "ב")
+    let comma_at = rst_find(text, ",")
+    let gimel_at = rst_find(text, "ג")
+    let rb = rst_page_caret(s, bet_at)
+    let rc = rst_page_caret(s, comma_at)
+    let rg = rst_page_caret(s, gimel_at)
+    let r_start = rst_page_caret(s, 0)
+    let r_end = rst_page_caret(s, text.len().to_u32())
+    // In RTL, x decreases as byte offset increases: r_start.x > rb.x > rc.x > rg.x > r_end.x.
+    assert r_start.x > rb.x && rb.x > rc.x && rc.x > rg.x && rg.x > r_end.x
+    let y = rc.y + rc.h * 0.5
+
+    // Trailing half of ב (just to the right of the caret before ','): resolves to comma_at with back=true.
+    let x_bet_trail = rc.x + (rb.x - rc.x) * 0.25
+    let t0: u64 = 1_000_000_000
+    let hb = rst_page_press(mut s, x_bet_trail, y, t0)
+    assert hb.pos == comma_at && hb.back
+    let _ = rst_page_press(mut s, x_bet_trail, y, t0 + 100_000_000)
+    assert rst_copy(mut s) == "אב"
+
+    // Leading half of ',' (just to the left of the caret before ','): resolves to comma_at with back=false.
+    let x_comma_lead = rc.x - (rc.x - rg.x) * 0.25
+    let t1 = t0 + 2_000_000_000
+    let hc = rst_page_press(mut s, x_comma_lead, y, t1)
+    assert hc.pos == comma_at && !hc.back
+    let _ = rst_page_press(mut s, x_comma_lead, y, t1 + 100_000_000)
+    assert rst_copy(mut s) == ","
+
+    // Trailing half of ',' (just to the right of the caret before ג): resolves to gimel_at with back=true.
+    let x_comma_trail = rg.x + (rc.x - rg.x) * 0.25
+    let t2 = t1 + 2_000_000_000
+    let hct = rst_page_press(mut s, x_comma_trail, y, t2)
+    assert hct.pos == gimel_at && hct.back
+    let _ = rst_page_press(mut s, x_comma_trail, y, t2 + 100_000_000)
+    assert rst_copy(mut s) == ","
+
+    // Past the trailing (left) and leading (right) ends of the RTL line.
+    let t3 = t2 + 2_000_000_000
+    let h_left = rst_page_press(mut s, r_end.x - 10.0, y, t3)
+    assert h_left.pos == text.len().to_u32() && h_left.back
+    let _ = rst_page_press(mut s, r_end.x - 10.0, y, t3 + 100_000_000)
+    assert rst_copy(mut s) == "גד"
+
+    let t4 = t3 + 2_000_000_000
+    let h_right = rst_page_press(mut s, r_start.x + 10.0, y, t4)
+    assert h_right.pos == 0 && !h_right.back
+    let _ = rst_page_press(mut s, r_start.x + 10.0, y, t4 + 100_000_000)
+    assert rst_copy(mut s) == "אב"
+
+    // LTR counterpart: trailing half of "b" in "ab,cd" resolves to comma with back=true.
+    let sl = rst_page_shell("<p>ab,cd</p>")
+    rst_seed_page_sel(mut sl)
+    let lb = rst_page_caret(sl, 1)
+    let lc = rst_page_caret(sl, 2)
+    let ld = rst_page_caret(sl, 3)
+    assert lb.x < lc.x && lc.x < ld.x
+    let ly = lc.y + lc.h * 0.5
+    let hl = rst_page_press(mut sl, lc.x - (lc.x - lb.x) * 0.25, ly, t0)
+    assert hl.pos == 2 && hl.back
+    let _ = rst_page_press(mut sl, lc.x - (lc.x - lb.x) * 0.25, ly, t0 + 100_000_000)
+    assert rst_copy(mut sl) == "ab"
+    let hlc = rst_page_press(mut sl, lc.x + (ld.x - lc.x) * 0.25, ly, t1)
+    assert hlc.pos == 2 && !hlc.back
+    let _ = rst_page_press(mut sl, lc.x + (ld.x - lc.x) * 0.25, ly, t1 + 100_000_000)
+    assert rst_copy(mut sl) == ","
+}
+
+test "rs_word_span and page_hit_at do not step back twice at a fragment boundary inside a grapheme" {
+    let text = "x e\u{0301}clair"
+    let n = text.len().to_u32()
+    let blocks: Vec<paper.Block> = [rst_block(0, n)]
+    // Byte 3 sits between 'e' (2..3) and combining acute (3..5): snapping already lands at 2.
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: 3, back: true })) == "e\u{0301}clair"
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: 4, back: true })) == "e\u{0301}clair"
+    // Byte 5 is a real cluster boundary after e\u{0301}: stepping back lands at 2.
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: 5, back: true })) == "e\u{0301}clair"
+    // Byte 2 is a real cluster boundary after the space: stepping back selects the space.
+    assert rst_slice(text, rs_word_span(text, blocks, 0, n, RsHit { pos: 2, back: true })) == " "
+
+    let s = rst_page_shell("<p>x <b>e</b>\u{0301}clair</p>")
+    rst_seed_page_sel(mut s)
+    let found: Option<page.Frag> = .None
+    if s.reader.messages[0].page is .Some(p) {
+        for f in p.made.page.frags {
+            if f.start == 2 && f.end == 3 { found = .Some(f) }
+        }
+    }
+    let .Some(fe) = found else { assert false; return }
+    let x = fe.x + fe.w * 0.75
+    let y = fe.y + fe.h * 0.5
+    let t0: u64 = 1_000_000_000
+    let h = rst_page_press(mut s, x, y, t0)
+    assert h.pos == 3 && h.back
+    let _ = rst_page_press(mut s, x, y, t0 + 100_000_000)
+    assert rst_copy(mut s) == "e\u{0301}clair"
+}
+
+test "RS_WHOLE multiword node stays indivisible on snapped selection, highlight, copy, and drag" {
+    // Multiline indivisible node also stays whole under .Block.
+    let ml = "first line\nsecond line"
+    let mln = ml.len().to_u32()
+    let mlb: Vec<paper.Block> = [rst_block(0, mln)]
+    let mh = RsHit { pos: 0, back: false, whole: .Some((0, mln)) }
+    assert rs_unit_span(ml, mlb, 0, mln, RsGrip.Word, mh) == (0, mln)
+    assert rs_unit_span(ml, mlb, 0, mln, RsGrip.Block, mh) == (0, mln)
+
+    provide { ui.WindowHost } {
+        let s = rst_paper_shell("<p>one</p><p>alpha beta gamma</p><p>two</p>")
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<Act>(NODE_CAP, s.vw, s.vh)
+        w.prefer(.Instant)
+        let _ = w.step_host(s, mut sh)
+        let m = metrics(s)
+        let .Some(orig) = rs_origin(s, w, m, 0, 0) else { assert false; return }
+
+        // Seed layout with a single click, then mark node 1 as RS_WHOLE (wrap positions unavailable).
+        let lay = RsLay {}
+        assert rs_build(s, w, sh, m, 0, mut lay)
+        assert lay.nodes.len() == 3
+        let n0 = lay.nodes[0]
+        let n1 = lay.nodes[1]
+        let n2 = lay.nodes[2]
+        let x0 = orig.x + n0.x + 2.0
+        let y0 = orig.y + n0.y + n0.h * 0.5
+        let x1_left = orig.x + n1.x + 2.0
+        let x1_right = orig.x + n1.x + n1.w - 2.0
+        let y1 = orig.y + n1.y + n1.h * 0.5
+        let x2 = orig.x + n2.x + 2.0
+        let y2 = orig.y + n2.y + n2.h * 0.5
+
+        let t0: u64 = 3_000_000_000
+        rs_press(mut s, mut w, mut sh, rst_ev(ui.engine.EV_DOWN, x1_left, y1, 0, t0))
+        assert !rs_lift(mut s)
+        s.reader.sel.lay.nodes[1].kind = RS_WHOLE
+        s.reader.sel.lay.nodes[1].n = 0
+
+        // Double-click left half of RS_WHOLE node: selects, highlights, and copies the whole node.
+        rs_press(mut s, mut w, mut sh, rst_ev(ui.engine.EV_DOWN, x1_left, y1, 0, t0 + 100_000_000))
+        assert !rs_lift(mut s)
+        let _ = rs_sync(mut s, mut w, mut sh)
+        assert rs_has(s)
+        assert (s.reader.sel.anchor, s.reader.sel.focus) == (n1.at, n1.at + n1.len)
+        assert s.reader.sel.rects.len() == 1
+        assert rst_copy(mut s) == "alpha beta gamma"
+
+        // Double-click right half of RS_WHOLE node and drag forward to "two", then back to "one".
+        let t1 = t0 + 2_000_000_000
+        rs_press(mut s, mut w, mut sh, rst_ev(ui.engine.EV_DOWN, x1_right, y1, 0, t1))
+        assert !rs_lift(mut s)
+        rs_press(mut s, mut w, mut sh, rst_ev(ui.engine.EV_DOWN, x1_right, y1, 0, t1 + 100_000_000))
+        assert (s.reader.sel.anchor, s.reader.sel.focus) == (n1.at, n1.at + n1.len)
+        assert rs_drag(mut s, mut w, sh, rst_ev(ui.engine.EV_MOVE, x2, y2, 0, t1 + 150_000_000))
+        let _ = rs_sync(mut s, mut w, mut sh)
+        assert rst_copy(mut s) == "alpha beta gamma\n\ntwo"
+        assert rs_drag(mut s, mut w, sh, rst_ev(ui.engine.EV_MOVE, x0, y0, 0, t1 + 200_000_000))
+        let _ = rs_sync(mut s, mut w, mut sh)
+        assert rst_copy(mut s) == "one\n\nalpha beta gamma"
+        assert rs_lift(mut s)
+
+        // Double-click "one" and drag into the RS_WHOLE node: takes the entire RS_WHOLE node.
+        let t2 = t1 + 2_000_000_000
+        rs_press(mut s, mut w, mut sh, rst_ev(ui.engine.EV_DOWN, x0, y0, 0, t2))
+        assert !rs_lift(mut s)
+        rs_press(mut s, mut w, mut sh, rst_ev(ui.engine.EV_DOWN, x0, y0, 0, t2 + 100_000_000))
+        assert rs_drag(mut s, mut w, sh, rst_ev(ui.engine.EV_MOVE, x1_left, y1, 0, t2 + 150_000_000))
+        let _ = rs_sync(mut s, mut w, mut sh)
+        assert rst_copy(mut s) == "one\n\nalpha beta gamma"
+        assert rs_lift(mut s)
+    }
+}
+
+priv fn rst_node(at: u32, len: u32, part: u8) -> RsNode {
+    RsNode { at, len, part, x: 0.0, y: 0.0, w: 10.0, h: 10.0, pt: 14.0, scale: 1.0, face: 0, align: 0, rows: 1, line_w: 10.0 }
+}
+
+test "paper.Document mixed-bidi double-click and contiguous drawn stretch across inline picture" {
+    // 1. Unit checks for rs_lay_bounds: skipped run, ordinary space gaps, space-only pictured run, part boundary.
+    let d_pic = paper.Document.new()
+    d_pic.text = "foo[secret]bar"
+    d_pic.blocks = [rst_block(0, 14)]
+    let l_pic = RsLay { nodes: [rst_node(0, 3, 0), rst_node(11, 3, 0)] }
+    assert rs_lay_bounds(d_pic, l_pic, RsHit { pos: 1, back: false }) == (0, 3)
+    assert rs_lay_bounds(d_pic, l_pic, RsHit { pos: 3, back: true }) == (0, 3)
+    assert rs_lay_bounds(d_pic, l_pic, RsHit { pos: 5, back: false }) == (5, 5)
+    assert rs_lay_bounds(d_pic, l_pic, RsHit { pos: 11, back: false }) == (11, 14)
+
+    let d_sp = paper.Document.new()
+    d_sp.text = "foo bar  baz"
+    d_sp.blocks = [rst_block(0, 12)]
+    let l_sp = RsLay { nodes: [rst_node(0, 3, 0), rst_node(4, 3, 0), rst_node(9, 3, 0)] }
+    assert rs_lay_bounds(d_sp, l_sp, RsHit { pos: 5, back: false }) == (0, 12)
+
+    let d_sp_pic = paper.Document.new()
+    d_sp_pic.text = "foo  bar"
+    d_sp_pic.blocks = [rst_block(0, 8)]
+    d_sp_pic.runs = [paper.Run { start: 0, end: 3 }, paper.Run { start: 3, end: 5, image: 1 }, paper.Run { start: 5, end: 8 }]
+    d_sp_pic.images = [paper.Image { src: "cid:p", alt: "  ", kind: paper.ImageKind.Part, shown: true, start: 3, end: 5, tex: 1, px_w: 8, px_h: 8 }]
+    let l_sp_pic = RsLay { nodes: [rst_node(0, 3, 0), rst_node(5, 3, 0)] }
+    assert rs_lay_bounds(d_sp_pic, l_sp_pic, RsHit { pos: 1, back: false }) == (0, 3)
+    assert rs_lay_bounds(d_sp_pic, l_sp_pic, RsHit { pos: 6, back: false }) == (5, 8)
+
+    let d_part = paper.Document.new()
+    d_part.text = "foobar"
+    d_part.blocks = [rst_block(0, 3), rst_block(3, 6)]
+    let l_part = RsLay { nodes: [rst_node(0, 3, 0), rst_node(3, 3, 1)] }
+    assert rs_lay_bounds(d_part, l_part, RsHit { pos: 3, back: true }) == (0, 3)
+    assert rs_lay_bounds(d_part, l_part, RsHit { pos: 3, back: false }) == (3, 6)
+
+    // 2. End-to-end headless paper.Document: loaded inline picture splits triple-click, while styled spaces stay joined.
+    provide { ui.WindowHost } {
+        let s = rst_paper_shell("<p>foo<img src=\"cid:pic1\" alt=\"secret\">bar</p>")
+        assert s.reader.messages[0].doc.text == "foo[secret]bar"
+        assert s.reader.messages[0].doc.images.len() == 1
+        s.reader.messages[0].doc.images[0].tex = 1
+        s.reader.messages[0].doc.images[0].px_w = 16
+        s.reader.messages[0].doc.images[0].px_h = 16
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<Act>(NODE_CAP, s.vw, s.vh)
+        w.prefer(.Instant)
+        let _ = w.step_host(s, mut sh)
+        let m = metrics(s)
+        let .Some(orig) = rs_origin(s, w, m, 0, 0) else { assert false; return }
+        let lay = RsLay {}
+        assert rs_build(s, w, sh, m, 0, mut lay)
+        assert lay.nodes.len() == 2
+        assert (lay.nodes[0].at, lay.nodes[0].len) == (0, 3)
+        assert (lay.nodes[1].at, lay.nodes[1].len) == (11, 3)
+
+        let xf = orig.x + lay.nodes[0].x + 2.0
+        let yf = orig.y + lay.nodes[0].y + lay.nodes[0].h * 0.5
+        let t0: u64 = 4_000_000_000
+        rs_press(mut s, mut w, mut sh, rst_ev(ui.engine.EV_DOWN, xf, yf, 0, t0))
+        assert !rs_lift(mut s)
+        rs_press(mut s, mut w, mut sh, rst_ev(ui.engine.EV_DOWN, xf, yf, 0, t0 + 80_000_000))
+        assert !rs_lift(mut s)
+        assert rst_copy(mut s) == "foo"
+        rs_press(mut s, mut w, mut sh, rst_ev(ui.engine.EV_DOWN, xf, yf, 0, t0 + 160_000_000))
+        assert !rs_lift(mut s)
+        assert (s.reader.sel.anchor, s.reader.sel.focus) == (0, 3)
+        assert rst_copy(mut s) == "foo"
+
+        // Ordinary styled runs separated by spaces still triple-click as one paragraph.
+        let s2 = rst_paper_shell("<p>hello <b>world</b> again</p>")
+        let w2 = ui.Scene.open<Act>(NODE_CAP, s2.vw, s2.vh)
+        w2.prefer(.Instant)
+        let _ = w2.step_host(s2, mut sh)
+        let m2 = metrics(s2)
+        let .Some(orig2) = rs_origin(s2, w2, m2, 0, 0) else { assert false; return }
+        let lay2 = RsLay {}
+        assert rs_build(s2, w2, sh, m2, 0, mut lay2)
+        assert lay2.nodes.len() >= 2
+        let x2 = orig2.x + lay2.nodes[0].x + 2.0
+        let y2 = orig2.y + lay2.nodes[0].y + lay2.nodes[0].h * 0.5
+        rs_press(mut s2, mut w2, mut sh, rst_ev(ui.engine.EV_DOWN, x2, y2, 0, t0))
+        assert !rs_lift(mut s2)
+        rs_press(mut s2, mut w2, mut sh, rst_ev(ui.engine.EV_DOWN, x2, y2, 0, t0 + 80_000_000))
+        assert !rs_lift(mut s2)
+        rs_press(mut s2, mut w2, mut sh, rst_ev(ui.engine.EV_DOWN, x2, y2, 0, t0 + 160_000_000))
+        assert !rs_lift(mut s2)
+        assert rst_copy(mut s2) == "hello world again"
+
+        // 3. End-to-end headless rsl_shape + rs_press on mixed-direction "ש 1+2".
+        let s3 = rst_paper_shell("<p>ש 1+2</p>")
+        let w3 = ui.Scene.open<Act>(NODE_CAP, s3.vw, s3.vh)
+        w3.prefer(.Instant)
+        let _ = w3.step_host(s3, mut sh)
+        let m3 = metrics(s3)
+        let .Some(orig3) = rs_origin(s3, w3, m3, 0, 0) else { assert false; return }
+        let lay3 = RsLay {}
+        assert rs_build(s3, w3, sh, m3, 0, mut lay3)
+        assert lay3.nodes.len() == 1
+        rsl_tell(sh, s3.reader.messages[0].doc.text, 0, mut lay3)
+        let is_near = rsl_carets(sh, s3.reader.messages[0].doc.text, 0, mut lay3)
+        let ln3 = lay3.lines[0]
+        let x_plus_lo = if is_near { lay3.near.xs[3] } else { lay3.far.xs[3] }
+        let x_plus_hi = if is_near { lay3.near.xs[4] } else { lay3.far.xs[4] }
+        assert x_plus_lo < x_plus_hi
+        let xp = orig3.x + ln3.x + x_plus_lo + (x_plus_hi - x_plus_lo) * 0.2
+        let yp = orig3.y + ln3.y + ln3.h * 0.5
+        rs_press(mut s3, mut w3, mut sh, rst_ev(ui.engine.EV_DOWN, xp, yp, 0, t0))
+        assert !rs_lift(mut s3)
+        rs_press(mut s3, mut w3, mut sh, rst_ev(ui.engine.EV_DOWN, xp, yp, 0, t0 + 80_000_000))
+        assert !rs_lift(mut s3)
+        assert rst_copy(mut s3) == "+"
+        let _ = rs_sync(mut s3, mut w3, mut sh)
+        assert s3.reader.sel.rects.len() == 1
+        assert std.f32.abs(s3.reader.sel.rects[0].x - (ln3.x + x_plus_lo)) < 0.001
+        assert std.f32.abs(s3.reader.sel.rects[0].w - (x_plus_hi - x_plus_lo)) < 0.001
+
+        // Double-clicking "1" (visual 0..x_plus_lo) copies "1" and paints "1", not "+2".
+        let t_one = t0 + 2_000_000_000
+        let x1 = orig3.x + ln3.x + x_plus_lo * 0.5
+        rs_press(mut s3, mut w3, mut sh, rst_ev(ui.engine.EV_DOWN, x1, yp, 0, t_one))
+        assert !rs_lift(mut s3)
+        rs_press(mut s3, mut w3, mut sh, rst_ev(ui.engine.EV_DOWN, x1, yp, 0, t_one + 80_000_000))
+        assert !rs_lift(mut s3)
+        assert rst_copy(mut s3) == "1"
+        let _ = rs_sync(mut s3, mut w3, mut sh)
+        assert s3.reader.sel.rects.len() == 1
+        assert std.f32.abs(s3.reader.sel.rects[0].x - ln3.x) < 0.001
+        assert std.f32.abs(s3.reader.sel.rects[0].w - x_plus_lo) < 0.001
+    }
+}

@@ -18,6 +18,10 @@ namespace crypt
 
 /// How far a held press moves before it is a drag.
 const RS_SLOP: f32 = 3.0
+/// The longest pause between two presses of a multi-click, matching `scribe.CLICK_NS`.
+pub const RS_CLICK_NS: u64 = scribe.CLICK_NS
+/// The farthest a repeat press may wander from the one before it, matching `scribe.CLICK_SLOP`.
+pub const RS_CLICK_SLOP: f32 = scribe.CLICK_SLOP
 /// The widest gap two marks on one line are joined over when only spaces part their words.
 const RS_JOIN: f32 = 32.0
 /// The most marks one selection paints.
@@ -42,6 +46,25 @@ pub enum SelAct {
     Copy
     /// Command-A: all the message shows is selected.
     All
+}
+
+/// The unit a press and its drag select by, matching `scribe.Grip`.
+@derive(Copy, Eq)
+pub enum RsGrip {
+    Glyph
+    Word
+    Block
+}
+
+/// A resolved pointer hit in a message's text: the nearest caret `pos`, whether the pointer
+/// fell on the trailing half of the cluster before `pos` (or past a visual line's end) so word
+/// selection steps back onto that cluster instead of the space or word after it, and the full
+/// byte span when the hit landed on an indivisible node (`RS_WHOLE` / no line breaks).
+@derive(Copy, Eq)
+pub struct RsHit {
+    pos: u32
+    back: bool = false
+    whole: Option<(u32, u32)> = .None
 }
 
 /// One text node of a message's drawn document that holds words of `Document.text`.
@@ -94,6 +117,7 @@ pub struct RsCarets {
     line: u32 = 4294967295
     stops: Vec<u64> = []
     xs: Vec<f32> = []
+    turns: Vec<page.Turn> = []
 }
 
 /// Where a message's words stand in the frame they were read from: its text nodes in reading
@@ -148,6 +172,18 @@ pub struct ReaderSel {
     drag: bool = false
     px: f32 = 0.0
     py: f32 = 0.0
+    /// Multi-click selection unit, repeat-click tracking (including part 0's origin so scrolling
+    /// between clicks never joins two different lines), and the initial span a word or block drag
+    /// stays anchored to.
+    grip: RsGrip = .Glyph
+    clicks: u32 = 0
+    click_ns: u64 = 0
+    click_x: f32 = 0.0
+    click_y: f32 = 0.0
+    click_ox: f32 = 0.0
+    click_oy: f32 = 0.0
+    origin_lo: u32 = 0
+    origin_hi: u32 = 0
     /// What `lay` and `rects` were read from: the document's memo stamp (`rs_key`) and the
     /// shell's fonts.
     key: u64 = 0
@@ -300,13 +336,221 @@ fn rs_at(s: Shell, w: ui.Scene<Act>, m: Metrics, x: f32, y: f32) -> Option<u64> 
 
 // ---- The pointer ----
 
-/// A press at the event's point (shell.blood `host_input`). On an unfolded message's text it
-/// gives that message the selection's keys and begins a selection there; nothing is selected
-/// until the pointer drags. With Shift held on the message that has them, the selection it
-/// has is carried to the point. Anywhere else the selection goes. The window is given the
-/// press either way: a link under it is pressed as ever, and opens if it is let go without a
-/// drag.
+/// Whether `doc.text[a..b]` holds only ordinary layout spaces (no undrawn words, breaks, or
+/// loaded inline picture descriptions), matching `Page.drawn` and `rsl_block`.
+fn rs_lay_joins(doc: paper.Document, a: u32, b: u32) -> bool {
+    if !rs_spaces(doc.text, a.to_u64(), b.to_u64()) { return false }
+    let p = a.to_u64()
+    let e = b.to_u64()
+    while p < e {
+        if doc.run_at(p.to_u32()) is .Some(k) {
+            let r = doc.runs[k.to_u64()]
+            if rsl_pictured(doc, r) { return false }
+            let re = r.end.to_u64()
+            if re > p { p = re; continue }
+        }
+        p += 1
+    }
+    true
+}
+
+/// The contiguous drawn stretch of `lay.nodes` holding `hit`, preserving ordinary layout spaces
+/// and wraps while refusing to bridge skipped runs (such as a loaded inline picture's description
+/// or a truncated node). Returns `(at, at)` when `hit.pos` lies outside every drawn stretch.
+fn rs_lay_bounds(doc: paper.Document, lay: RsLay, hit: RsHit) -> (u32, u32) {
+    let n = lay.nodes.len()
+    if n == 0 { return (0, 0) }
+    let lo = lay.nodes[0].at
+    let hi = lay.nodes[n - 1].at + lay.nodes[n - 1].len
+    if hi <= lo { return (lo, lo) }
+    let at = if hit.pos < lo { lo } else if hit.pos > hi { hi } else { hit.pos }
+    let i: u64 = 0
+    while i < n {
+        let first = lay.nodes[i]
+        i += 1
+        if first.len == 0 { continue }
+        let cs = first.at
+        let ce = first.at + first.len
+        let part = first.part
+        while i < n {
+            let next = lay.nodes[i]
+            if next.len == 0 { i += 1; continue }
+            if next.part != part || !rs_lay_joins(doc, ce, next.at) { break }
+            ce = next.at + next.len
+            i += 1
+        }
+        if at < cs { break }
+        if at < ce { return (cs, ce) }
+        if at == ce {
+            let j = i
+            while j < n && lay.nodes[j].len == 0 { j += 1 }
+            let next_touches = j < n && lay.nodes[j].at <= at && lay.nodes[j].at + lay.nodes[j].len > at
+            if hit.back || !next_touches { return (cs, ce) }
+        }
+    }
+    (at, at)
+}
+
+/// The visible byte bounds `(lo, hi)` of `msg` that a snapped selection unit around `hit` may
+/// cover: `hit`'s contiguous drawn stretch (for both HTML pages and `paper.Document` layouts) so
+/// internal undrawn runs never merge adjacent words or paragraphs.
+fn rs_unit_bounds(msg: Message, lay: RsLay, hit: RsHit) -> (u32, u32) {
+    if msg.page is .Some(p) { return page_unit_bounds(msg, p, hit) }
+    rs_lay_bounds(msg.doc, lay, hit)
+}
+
+/// Whether a press at `(x, y)` with part-0 origin `(ox, oy)` at `now_ns` continues the previous
+/// multi-click sequence on the same message layout, matching `scribe`'s `in_is_repeat`.
+fn rs_is_repeat(sel: ReaderSel, same: bool, shift: bool, x: f32, y: f32, ox: f32, oy: f32, now_ns: u64) -> bool {
+    same && !shift && sel.clicks > 0 && now_ns >= sel.click_ns && now_ns - sel.click_ns <= RS_CLICK_NS
+        && std.f32.abs(x - sel.click_x) <= RS_CLICK_SLOP
+        && std.f32.abs(y - sel.click_y) <= RS_CLICK_SLOP
+        && std.f32.abs(ox - sel.click_ox) <= 0.5
+        && std.f32.abs(oy - sel.click_oy) <= 0.5
+}
+
+/// The `\n`-delimited paragraph span `(start, end)` containing `hit.pos` inside `text`, confined
+/// to its `paper.Block` (when one contains it) and the visible byte range `shown_lo..shown_hi`.
+/// Trailing `\n` is excluded; both ends are valid UTF-8 character boundaries.
+fn rs_block_span(text: str, blocks: Vec<paper.Block>, shown_lo: u32, shown_hi: u32, hit: RsHit) -> (u32, u32) {
+    let n = text.len()
+    let lo = std.text.floor_char_boundary(text, std.num.min<u64>(shown_lo.to_u64(), n))
+    let hi = std.text.floor_char_boundary(text, std.num.min<u64>(shown_hi.to_u64(), n))
+    if hi <= lo { return (lo.to_u32(), lo.to_u32()) }
+    let raw = hit.pos.to_u64()
+    let at = std.text.floor_char_boundary(text, if raw < lo { lo } else if raw > hi { hi } else { raw })
+    let bs = lo
+    let be = hi
+    let nb = blocks.len()
+    for i in 0..nb {
+        let b = blocks[i]
+        let s0 = std.text.floor_char_boundary(text, std.num.min<u64>(b.start.to_u64(), n))
+        let e0 = std.text.floor_char_boundary(text, std.num.min<u64>(b.end.to_u64(), n))
+        if e0 < lo { continue }
+        if s0 > hi { break }
+        let cs = if s0 > lo { s0 } else { lo }
+        let ce = if e0 < hi { e0 } else { hi }
+        if ce < cs { continue }
+        if at < cs { break }
+        if at < ce {
+            bs = cs
+            be = ce
+            break
+        }
+        if at == ce {
+            let next_touches = i + 1 < nb && blocks[i + 1].start.to_u64() <= at && blocks[i + 1].end.to_u64() > at
+            if hit.back || !next_touches {
+                bs = cs
+                be = ce
+                break
+            }
+        }
+    }
+    let bytes: [u8] = text
+    let ps = at
+    while ps > bs && bytes[ps - 1] != '\n' { ps -= 1 }
+    let pe = at
+    while pe < be && bytes[pe] != '\n' { pe += 1 }
+    (ps.to_u32(), pe.to_u32())
+}
+
+/// The word, space or symbol run `(start, end)` around `hit` inside `text`, confined to its
+/// paragraph/block and `shown_lo..shown_hi`, using `ui.edit_run` like `scribe`'s `in_word_at`.
+fn rs_word_span(text: str, blocks: Vec<paper.Block>, shown_lo: u32, shown_hi: u32, hit: RsHit) -> (u32, u32) {
+    let (ps32, pe32) = rs_block_span(text, blocks, shown_lo, shown_hi, hit)
+    let ps = ps32.to_u64()
+    let pe = pe32.to_u64()
+    if pe <= ps { return (ps32, ps32) }
+    let raw = hit.pos.to_u64()
+    let clamped = if raw < ps { ps } else if raw > pe { pe } else { raw }
+    let bytes: [u8] = text
+    let at = ui.snap_utf8_cluster(bytes, ps, pe, clamped)
+    // Only step back when `clamped` was already a cluster boundary: a fragment boundary inside a
+    // grapheme (such as `<b>e</b>\u{0301}`) has already been snapped down to that cluster's start.
+    let dpos = if hit.back && at == clamped && at > ps { ui.prev_utf8_cluster(bytes, ps, at) } else { at }
+    let (lo, hi) = ui.edit_run(bytes, ps, pe - ps, dpos - ps)
+    ((ps + lo).to_u32(), (ps + hi).to_u32())
+}
+
+/// Clamps `lo..hi` to `shown_lo..shown_hi` and valid UTF-8 character boundaries in `text`.
+fn rs_clamp_span(text: str, shown_lo: u32, shown_hi: u32, lo: u32, hi: u32) -> (u32, u32) {
+    let n = text.len()
+    let slo = std.text.floor_char_boundary(text, std.num.min<u64>(shown_lo.to_u64(), n))
+    let shi = std.text.floor_char_boundary(text, std.num.min<u64>(shown_hi.to_u64(), n))
+    if shi <= slo { return (slo.to_u32(), slo.to_u32()) }
+    let a = std.text.floor_char_boundary(text, std.num.min<u64>(std.num.max<u64>(lo.to_u64(), slo), shi))
+    let b = std.text.floor_char_boundary(text, std.num.min<u64>(std.num.max<u64>(hi.to_u64(), a), shi))
+    (a.to_u32(), b.to_u32())
+}
+
+/// The `(lo, hi)` span of `grip` around `hit`, confined to `shown_lo..shown_hi`. An indivisible
+/// node (`hit.whole`) is never split by `.Word` or `.Block`, because partial ranges of `RS_WHOLE`
+/// nodes are neither highlighted nor copied.
+fn rs_unit_span(text: str, blocks: Vec<paper.Block>, shown_lo: u32, shown_hi: u32, grip: RsGrip, hit: RsHit) -> (u32, u32) {
+    match grip {
+        .Glyph => (hit.pos, hit.pos)
+        .Word => {
+            if hit.whole is .Some((wlo, whi)) {
+                return rs_clamp_span(text, shown_lo, shown_hi, wlo, whi)
+            }
+            rs_word_span(text, blocks, shown_lo, shown_hi, hit)
+        }
+        .Block => {
+            let (lo, hi) = rs_block_span(text, blocks, shown_lo, shown_hi, hit)
+            if hit.whole is .Some((wlo, whi)) {
+                let (clo, chi) = rs_clamp_span(text, shown_lo, shown_hi, wlo, whi)
+                return (if clo < lo { clo } else { lo }, if chi > hi { chi } else { hi })
+            }
+            (lo, hi)
+        }
+    }
+}
+
+/// Applies a resolved pointer-down `hit` to `sel`'s range, grip and repeat-click state.
+fn rs_step_press(mut sel: ReaderSel, text: str, blocks: Vec<paper.Block>, shown_lo: u32, shown_hi: u32,
+    same: bool, shift: bool, hit: RsHit, x: f32, y: f32, ox: f32, oy: f32, now_ns: u64) {
+    let clicks = if rs_is_repeat(sel, same, shift, x, y, ox, oy, now_ns) { (sel.clicks % 3) + 1 } else { 1 }
+    let grip = if clicks == 2 { RsGrip.Word } else if clicks == 3 { RsGrip.Block } else { RsGrip.Glyph }
+    if grip is .Glyph {
+        if !(same && shift) { sel.anchor = hit.pos }
+        sel.focus = hit.pos
+    } else {
+        let (lo, hi) = rs_unit_span(text, blocks, shown_lo, shown_hi, grip, hit)
+        sel.anchor = lo
+        sel.focus = hi
+    }
+    let a = sel.anchor
+    let f = sel.focus
+    sel.origin_lo = if a < f { a } else { f }
+    sel.origin_hi = if a < f { f } else { a }
+    sel.grip = grip
+    sel.clicks = clicks
+    sel.click_ns = now_ns
+    sel.click_x = x
+    sel.click_y = y
+    sel.click_ox = ox
+    sel.click_oy = oy
+}
+
+/// The `(anchor, focus)` when dragging a selection of `grip` (anchored at `origin_lo..origin_hi`,
+/// or `anchor` for `.Glyph`) to `hit`, keeping `anchor` at the far end like `scribe`'s `in_drag`.
+fn rs_drag_range(text: str, blocks: Vec<paper.Block>, shown_lo: u32, shown_hi: u32,
+    grip: RsGrip, anchor: u32, origin_lo: u32, origin_hi: u32, hit: RsHit) -> (u32, u32) {
+    if grip is .Glyph { return (anchor, hit.pos) }
+    let (ulo, uhi) = rs_unit_span(text, blocks, shown_lo, shown_hi, grip, hit)
+    let far_hi = if uhi > origin_hi { uhi } else { origin_hi }
+    if ulo < origin_lo { (far_hi, ulo) } else { (origin_lo, far_hi) }
+}
+
+/// A press at the event's point (shell.blood `host_input`). On an unfolded message's text a
+/// left press gives that message the selection's keys and begins a selection there: a single
+/// click places the caret until the pointer drags, a double-click selects the word/space/symbol
+/// run, a triple-click selects the paragraph/block, and a fourth cycles back to a single click.
+/// With Shift held on the message that has them, the selection it has is carried to the point.
+/// Anywhere else the selection goes. The window is given the press either way: a link under it
+/// is pressed as ever, and opens if it is let go without a drag.
 pub fn rs_press(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window, ev: ui.engine.HostEvent) needs { ui.WindowHost } {
+    if !(ui.engine.button_from_mods(ev.mods) is .Left) { return }
     let x = ev.a.to_f32() / 16.0
     let y = ev.b.to_f32() / 16.0
     let had = s.reader.sel.on
@@ -315,9 +559,11 @@ pub fn rs_press(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window, ev: ui.en
     advance(mut s, mut w, ev.t_ns)
     let m = metrics(s)
     let shift = ui.engine.mac_mods(ev.mods).shift
-    let hit: Option<u32> = .None
+    let hit: Option<RsHit> = .None
     let index: u64 = 0
     let key: u64 = 0
+    let ox: f32 = 0.0
+    let oy: f32 = 0.0
     let same = false
     if rs_under(s, m, x, y) {
         // The frame may predate the model or a scroll: the words are read where they stand now.
@@ -328,6 +574,10 @@ pub fn rs_press(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window, ev: ui.en
         if rs_at(s, w, m, x, y) is .Some(i) {
             index = i
             key = rs_key(s, m, i)
+            if rs_origin(s, w, m, i, 0) is .Some(o) {
+                ox = o.x
+                oy = o.y
+            }
             same = had && s.reader.sel.msg == i && s.reader.sel.id == s.reader.messages[i].id
                 && s.reader.sel.key == key && s.reader.sel.fonts == sh.fontset_rev
             // A selection carried to the point stays pinned where it began.
@@ -342,9 +592,10 @@ pub fn rs_press(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window, ev: ui.en
             std.mem.swap(mut lay, mut s.reader.sel.lay)
         }
     }
-    if hit is .Some(p) {
-        if !(same && shift) { s.reader.sel.anchor = p }
-        s.reader.sel.focus = p
+    if hit is .Some(h) {
+        let (shown_lo, shown_hi) = rs_unit_bounds(s.reader.messages[index], s.reader.sel.lay, h)
+        rs_step_press(mut s.reader.sel, s.reader.messages[index].doc.text, s.reader.messages[index].doc.blocks,
+            shown_lo, shown_hi, same, shift, h, x, y, ox, oy, ev.t_ns)
         if !same { s.reader.sel.text = rs_print(s.reader.messages[index].doc.text) }
         s.reader.sel.on = true
         s.reader.sel.msg = index
@@ -365,7 +616,8 @@ pub fn rs_press(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window, ev: ui.en
 /// A move of the pointer while a press on a message's words is held. Past a few points from
 /// where it went down it is a drag: the window lets its own press go, so a link the drag
 /// began on or crosses is never followed, and the selection runs to the words under the
-/// pointer in the message it began in. True when the move was the selection's.
+/// pointer in the message it began in (snapped to words or paragraphs after a double- or
+/// triple-click). True when the move was the selection's.
 pub fn rs_drag(mut s: Shell, mut w: ui.Scene<Act>, sh: ui.Window, ev: ui.engine.HostEvent) -> bool needs { ui.WindowHost } {
     if !s.reader.sel.held { return false }
     if !rs_valid(s) {
@@ -392,10 +644,17 @@ pub fn rs_drag(mut s: Shell, mut w: ui.Scene<Act>, sh: ui.Window, ev: ui.engine.
     let hit = if s.reader.messages[index].page is .Some(_) { page_hit(s, w, sh, m, index, x, y) }
         else { rs_hit(s, w, sh, m, index, x, y, pin, mut lay) }
     std.mem.swap(mut lay, mut s.reader.sel.lay)
-    if hit is .Some(p) && p != s.reader.sel.focus {
-        s.reader.sel.focus = p
-        s.reader.sel.stale = true
-        w.invalidate()
+    if hit is .Some(h) {
+        let (shown_lo, shown_hi) = rs_unit_bounds(s.reader.messages[index], s.reader.sel.lay, h)
+        let (anchor, focus) = rs_drag_range(s.reader.messages[index].doc.text, s.reader.messages[index].doc.blocks,
+            shown_lo, shown_hi, s.reader.sel.grip, s.reader.sel.anchor,
+            s.reader.sel.origin_lo, s.reader.sel.origin_hi, h)
+        if anchor != s.reader.sel.anchor || focus != s.reader.sel.focus {
+            s.reader.sel.anchor = anchor
+            s.reader.sel.focus = focus
+            s.reader.sel.stale = true
+            w.invalidate()
+        }
     }
     true
 }
@@ -512,6 +771,8 @@ pub fn rs_reduce(mut s: Shell, what: SelAct) {
             let n = s.reader.messages[i].doc.blocks.len()
             s.reader.sel.anchor = s.reader.messages[i].doc.blocks[0].start
             s.reader.sel.focus = s.reader.messages[i].doc.blocks[n - 1].end
+            s.reader.sel.grip = .Glyph
+            s.reader.sel.clicks = 0
             s.reader.sel.stale = true
         }
     }
@@ -615,6 +876,10 @@ pub fn rs_sync(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window) -> bool ne
     std.mem.swap(mut lay, mut s.reader.sel.lay)
     s.reader.sel.anchor = anchor
     s.reader.sel.focus = focus
+    if s.reader.sel.origin_lo < lo { s.reader.sel.origin_lo = lo }
+    if s.reader.sel.origin_lo > hi { s.reader.sel.origin_lo = hi }
+    if s.reader.sel.origin_hi < lo { s.reader.sel.origin_hi = lo }
+    if s.reader.sel.origin_hi > hi { s.reader.sel.origin_hi = hi }
     s.reader.sel.rects = move rects
     s.reader.sel.key = key
     s.reader.sel.fonts = fonts

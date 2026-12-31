@@ -167,40 +167,100 @@ priv fn qry_joins(text: Vec<u8>, at: u64) -> bool {
 }
 
 /// Characters `from..to` of a stretch, by their number: they stand together, one after another in one direction.
-@derive(Copy)
-priv struct QryTurn { from: u64, to: u64, x: f32, w: f32, back: bool }
+@derive(Copy, Eq)
+pub struct Turn { from: u64, to: u64, x: f32, w: f32, back: bool }
 
 /// The places between the characters of one stretch, from its left edge: `at[i]` is a byte, `xs[i]` where it stands when
 /// it is inside its turn. At the edge of a turn the turn says where.
 priv struct QryStops {
     at: Vec<u32> = []
     xs: Vec<f32> = []
-    turns: Vec<QryTurn> = []
+    turns: Vec<Turn> = []
 }
 
-/// The class of character `i` in UAX 9, as the toolkit numbers them: letters 0 (forward), 1 and 2 (back, 2 Arabic),
-/// digits 3 and 4, 6 the signs that go with a digit ("$", "%").
-priv fn qry_class(text: str, s: QryStops, i: u64) -> u8 {
-    let (c, _) = paper.char_at(text, s.at[i].to_u64())
-    ui.bidi_class(c)
-}
-
-/// Which way character `i` of `n` runs by itself: 1 forward, 2 back, 0 with its neighbours.
-priv fn qry_way(text: str, s: QryStops, i: u64, n: u64) -> u8 {
-    match qry_class(text, s, i) {
-        0 | 3 | 4 => 1
-        1 | 2 => 2
-        6 => {
-            // It goes with the digits it touches, except after Arabic, whose digits take no signs.
-            let a = i
-            while a > 0 && qry_class(text, s, a) == 6 { a -= 1 }
-            let b = i
-            while b + 1 < n && qry_class(text, s, b) == 6 { b += 1 }
-            if qry_class(text, s, a) != 3 && qry_class(text, s, b) != 3 { return 0 }
-            while a > 0 && qry_class(text, s, a) > 2 { a -= 1 }
-            if qry_class(text, s, a) == 2 { 0 } else { 1 }
+/// Splits a stretch's grapheme `stops` (byte offsets into `text`) and caret offsets `xs` into
+/// single-direction visual turns in logical order, writing them into `out`.
+pub fn caret_turns(text: Vec<u8>, stops: Vec<u64>, xs: Vec<f32>, mut out: Vec<Turn>) needs { ui.SpanWidth } {
+    out.clear()
+    let count = std.num.min<u64>(stops.len(), xs.len())
+    if count <= 1 {
+        out.push(Turn { from: 0, to: 0, x: 0.0, w: 0.0, back: false })
+        return
+    }
+    let n = count - 1
+    let raw = text.view_of()
+    let scan_len = std.num.min<u64>(stops[n], raw.len)
+    let has_rtl = false
+    let first_strong: u8 = 0
+    let pos: u64 = 0
+    while pos < scan_len {
+        let (cp, step) = ui.utf8_scalar(raw, pos, scan_len)
+        let c = ui.tokens.bidi_class(cp)
+        if c == ui.tokens.BIDI_R || c == ui.tokens.BIDI_AL {
+            has_rtl = true
+            if first_strong == 0 { first_strong = 2 }
+        } else if c == ui.tokens.BIDI_AN {
+            has_rtl = true
+        } else if c == ui.tokens.BIDI_L && first_strong == 0 {
+            first_strong = 1
         }
-        _ => 0
+        pos = if step > 0 { pos + step } else { scan_len }
+    }
+    if !has_rtl {
+        out.push(Turn { from: 0, to: n, x: 0.0, w: xs[n], back: false })
+        return
+    }
+    // Resolve UAX #9 level runs and visual L2 order (matching `ui.bidi_offsets`) so singleton and
+    // equal-advance embedded runs keep their exact boundaries and visual edges; `xs` alone cannot
+    // distinguish an embedded run from an enclosing run of the same advance.
+    let base_rtl = if xs[0] != xs[n] { xs[0] > xs[n] } else { first_strong == 2 }
+    let lvl: Vec<u8> = []
+    lvl.reserve(n)
+    for i in 0..n {
+        let cl = ui.tokens.BidiCluster.new()
+        let p = std.num.min<u64>(stops[i], raw.len)
+        let hi = std.num.min<u64>(stops[i + 1], raw.len)
+        while p < hi {
+            let (cp, step) = ui.utf8_scalar(raw, p, hi)
+            cl.push(cp)
+            p = if step > 0 { p + step } else { hi }
+        }
+        lvl.push(cl.finish())
+    }
+    ui.tokens.bidi_resolve_implicit_in_place(mut lvl, base_rtl)
+    let vis: Vec<ui.tokens.BidiRun> = []
+    ui.tokens.bidi_coalesce_and_reorder(lvl.view_of(), mut vis)
+    let order = std.Vec.filled<u64>(n, 0)
+    let li: u64 = 0
+    while li < n {
+        order[li] = out.len()
+        let lv = lvl[li]
+        let lj = li + 1
+        while lj < n && lvl[lj] == lv { lj += 1 }
+        out.push(Turn { from: li, to: lj, x: 0.0, w: 0.0, back: (lv & 1) != 0 })
+        li = lj
+    }
+    let x0 = lesser(xs[0], xs[n])
+    let pen: f64 = if std.f32.is_finite(x0) { x0.to_f64() } else { 0.0 }
+    for vr in vis {
+        let from = vr.start
+        let to = vr.start + vr.len
+        // Measure in the same 128-byte chunks as `ui.bidi_offsets` so long runs stay aligned.
+        let rw: f64 = 0.0
+        let cstart = from
+        for k in (from + 1)..(to + 1) {
+            if k - 1 > cstart && stops[k] > stops[cstart] && stops[k] - stops[cstart] > 128 {
+                let seg = ui.SpanWidth.width(text, stops[cstart], stops[k - 1])
+                if std.f32.is_finite(seg) && seg > 0.0 { rw += seg.to_f64() }
+                cstart = k - 1
+            }
+        }
+        let tail = ui.SpanWidth.width(text, stops[cstart], stops[to])
+        if std.f32.is_finite(tail) && tail > 0.0 { rw += tail.to_f64() }
+        let idx = order[from]
+        out[idx].x = pen.to_f32()
+        out[idx].w = rw.to_f32()
+        pen += rw
     }
 }
 
@@ -210,14 +270,8 @@ priv fn qry_stops(p: Page, f: Frag) -> QryStops needs { Measure } {
     let a = f.start.to_u64()
     let e = f.end.to_u64()
     let bytes: Vec<u64> = [0]
-    let mixed = false
     let i = a
     while i < e {
-        let (c, _) = paper.char_at(p.text, i)
-        if c >= 0x590 {
-            let kind = ui.bidi_class(c)
-            if kind == 1 || kind == 2 || kind == 4 { mixed = true }
-        }
         s.at.push(i.to_u32())
         i = std.num.min<u64>(std.text.next_grapheme(p.text, i), e)
         bytes.push(i - a)
@@ -226,7 +280,7 @@ priv fn qry_stops(p: Page, f: Frag) -> QryStops needs { Measure } {
     let n = bytes.len() - 1
     if n == 0 {
         s.xs = std.Vec.filled<f32>(1, 0.0)
-        s.turns.push(QryTurn { from: 0, to: 0, x: 0.0, w: f.w, back: false })
+        s.turns.push(Turn { from: 0, to: 0, x: 0.0, w: f.w, back: false })
         return s
     }
     let text = std.bytes.of_str(p.text[a..e])
@@ -235,78 +289,80 @@ priv fn qry_stops(p: Page, f: Frag) -> QryStops needs { Measure } {
         // Nothing here has a width: all of it is one step.
         s.xs = std.Vec.filled<f32>(n + 1, 0.0)
         s.xs[n] = f.w
-        s.turns.push(QryTurn { from: 0, to: n, x: 0.0, w: f.w, back: false })
+        s.turns.push(Turn { from: 0, to: n, x: 0.0, w: f.w, back: false })
         return s
     }
-    if !mixed {
-        s.turns.push(QryTurn { from: 0, to: n, x: 0.0, w: s.xs[n], back: false })
-        return s
-    }
-    // A caret between two turns has two places and the map gives one, so each turn is measured from inside itself.
-    let from: u64 = 0
-    while from < n {
-        let back = qry_back(p.text, s, from, n)
-        let to = from + 1
-        while to < n && qry_back(p.text, s, to, n) == back {
-            // Digits among Hebrew run forward like the Latin after them, but do not stand beside it.
-            if to > from + 1 && std.f32.abs(std.f32.abs(s.xs[to] - s.xs[to - 1]) - ui.SpanWidth.width(text, bytes[to - 1], bytes[to])) > 1.0 { break }
-            to += 1
-        }
-        let w = ui.SpanWidth.width(text, bytes[from], bytes[to])
-        let x = if to > from + 1 {
-            let first = ui.SpanWidth.width(text, bytes[from], bytes[from + 1])
-            if back { s.xs[from + 1] + first - w } else { s.xs[from + 1] - first }
-        } else if std.f32.abs(std.f32.abs(s.xs[to] - s.xs[from]) - w) < 1.0 { lesser(s.xs[from], s.xs[to]) }
-            // One character against the way of the text round it starts where that text ends.
-            else if back { s.xs[from] } else { s.xs[from] - w }
-        s.turns.push(QryTurn { from, to, x, w, back })
-        from = to
-    }
+    caret_turns(text, bytes, s.xs, mut s.turns)
     }
     s
 }
 
-/// Whether character `i` runs back. One with no way of its own never stands at the edge of a turn against its
-/// surroundings, so the map has its two sides right.
-priv fn qry_back(text: str, s: QryStops, i: u64, n: u64) -> bool {
-    match qry_way(text, s, i, n) {
-        1 => false
-        2 => true
-        _ => s.xs[i + 1] < s.xs[i]
-    }
-}
-
-/// Where stop `i` of turn `k` is.
-priv fn qry_edge(s: QryStops, k: QryTurn, i: u64) -> f32 {
+/// Where stop `i` of turn `k` is, from the stretch's left edge.
+pub fn turn_edge(xs: Vec<f32>, k: Turn, i: u64) -> f32 {
     if i <= k.from { return if k.back { k.x + k.w } else { k.x } }
     if i >= k.to { return if k.back { k.x } else { k.x + k.w } }
-    between(k.x, s.xs[i], k.x + k.w)
+    between(k.x, xs[i], k.x + k.w)
+}
+
+/// The stop index nearest `off` (from the stretch's left edge) among `turns`, and whether `off`
+/// fell on the trailing side of the preceding cluster in the winning directional turn (or past the
+/// turn's trailing edge).
+pub fn turn_hit(xs: Vec<f32>, turns: Vec<Turn>, off: f32) -> (u64, bool) {
+    let best: u64 = 0
+    let back = false
+    let least: f32 = 0.0
+    let turn: f32 = 0.0
+    let seen = false
+    for k in turns {
+        // The turn first: where two meet, each has a caret of its own there.
+        let away = greater(0.0, greater(k.x - off, off - k.x - k.w))
+        if seen && away >= turn { continue }
+        seen = true
+        turn = away
+        let first = true
+        for j in k.from..k.to + 1 {
+            let cx = turn_edge(xs, k, j)
+            let d = std.f32.abs(cx - off)
+            if first || d < least {
+                first = false
+                least = d
+                best = j
+                if j > k.from {
+                    let px = turn_edge(xs, k, j - 1)
+                    let inside = if k.back { cx < off && off <= px } else { px <= off && off < cx }
+                    let past = j == k.to && (if k.back { off < cx } else { off > cx })
+                    back = inside || past
+                } else {
+                    back = false
+                }
+            }
+        }
+    }
+    (best, back)
+}
+
+/// The byte a point selects from or to, and whether the point fell on the trailing side of the
+/// character before it in the hit's directional turn (or past the trailing end of the turn or line),
+/// so word selection steps back onto that character rather than the one after it.
+pub fn Page.hit_at(p: Page, x: f32, y: f32) -> (u32, bool) needs { Measure } {
+    let .Some(i) = p.frag_near(x, y) else { return (0, false) }
+    let fi = i.to_u64()
+    let f = p.frags[fi]
+    let s = qry_stops(p, f)
+    let (j, back) = turn_hit(s.xs, s.turns, x - f.x)
+    let best = s.at[j]
+    if !back && best > f.start && best >= f.end {
+        back = fi + 1 >= p.frags.len()
+            || p.frags[fi + 1].line != f.line
+            || p.frags[fi + 1].start > best
+    }
+    (best, back)
 }
 
 /// The byte a point selects from or to: the nearest gap between two characters of the stretch it means.
 pub fn Page.byte_at(p: Page, x: f32, y: f32) -> u32 needs { Measure } {
-    let .Some(i) = p.frag_near(x, y) else { return 0 }
-    let f = p.frags[i.to_u64()]
-    let s = qry_stops(p, f)
-    let off = x - f.x
-    let best = f.start
-    let least = MAX_PX * 4.0
-    let turn = MAX_PX * 4.0
-    for k in s.turns {
-        // The turn first: where two meet, each has a caret of its own there.
-        let away = greater(0.0, greater(k.x - off, off - k.x - k.w))
-        if away >= turn { continue }
-        turn = away
-        least = MAX_PX * 4.0
-        for j in k.from..k.to + 1 {
-            let d = std.f32.abs(qry_edge(s, k, j) - off)
-            if d < least {
-                least = d
-                best = s.at[j]
-            }
-        }
-    }
-    best
+    let (at, _) = p.hit_at(x, y)
+    at
 }
 
 /// Where a caret in front of byte `at` stands: no width, as tall as its line's text. Between two stretches it stands at
@@ -322,7 +378,7 @@ pub fn Page.caret(p: Page, at: u32) -> Option<Rect> needs { Measure } {
         if s.at[k.from] > at && k.from > 0 { break }
         let j = k.from
         while j < k.to && s.at[j] < at { j += 1 }
-        x = qry_edge(s, k, j)
+        x = turn_edge(s.xs, k, j)
     }
     .Some(Rect { x: f.x + x, y: f.y, w: 0.0, h: f.h })
 }
@@ -359,8 +415,8 @@ pub fn Page.rects(p: Page, from: u32, to: u32, mut out: Vec<Rect>) needs { Measu
             let b = k.to
             while b > a && s.at[b - 1] >= to { b -= 1 }
             if b <= a { continue }
-            let u = qry_edge(s, k, a)
-            let v = qry_edge(s, k, b)
+            let u = turn_edge(s.xs, k, a)
+            let v = turn_edge(s.xs, k, b)
             let x = greater(0.0, lesser(u, v))
             let w = lesser(f.w, greater(u, v)) - x
             if !(w > 0.0) { continue }
