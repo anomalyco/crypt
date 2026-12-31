@@ -335,7 +335,12 @@ pub fn prepare(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window) needs { ui
     if page_sync(mut s, mut sh) { dirty = true }
     // What they need may turn the reading pane light in a dark app, or white in a light one, or back
     // (pane_tone.blood), and then they are laid out for the look it has now.
-    if tone_turn(mut s, !(w.motion.pref is .Full)) {
+    let still = !(w.motion.pref is .Full)
+    if s.reduce_motion != still {
+        s.reduce_motion = still
+        dirty = true
+    }
+    if tone_turn(mut s, still) {
         let _ = page_sync(mut s, mut sh)
         dirty = true
     }
@@ -355,6 +360,9 @@ pub fn prepare(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window) needs { ui
     if feed_resize(mut s, m.list.h, row_height(s)) { dirty = true }
     // A subject with emoji is broken into its lines here, where text can be measured (emoji.blood).
     if emoji_heading(mut s, rd_title_font(), rd_measure(m), sh) { dirty = true }
+    // Keep view-less fallback-notice checks (hit-testing, dock, Escape) aligned with exact host
+    // text measurement of the active layout's inline status band (refresh_ui.blood).
+    if refresh_fit_sync(mut s, sh) { dirty = true }
     // What the toolkit draws itself (a field's selection, the keys' ring) follows the appearance of the
     // pane that has the keys.
     sh.core.theme = if s.prefs.dark && !tone_has_keys(s, w) { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }

@@ -171,7 +171,7 @@ priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { Native
         }
         .FolderDone { account, folder, scope, err } => {
             let fallback = if err == "" { "" } else { fault_words(.Str { value: err.clone() }) }
-            folder_finished(mut s, account, folder, scope, err, fallback)
+            folder_finished_guarded(mut s, account, folder, scope, err, fallback)
         }
         .Notice { frame } => notice(mut s, frame)
         .Stopped { fault } => {
@@ -790,7 +790,7 @@ pub fn desktop(l: Launch, settings: str, connected: Vec<str>, authorized: Vec<st
 
     let live_box = std.hot.box_new<Option<CryptLiveBox>>(Option<CryptLiveBox>.None)
     defer { if live_box != 0u64 { std.hot.box_drop<Option<CryptLiveBox>>(live_box) } }
-    if install_native(sh, !l.service) { w.prefer(.Instant) }
+    if install_native(sh, !l.service) { w.prefer(.Instant); s.reduce_motion = true }
     system_install(mut s, l, sh)
     trail_install(l, sh)
     cfg_store.sync_baseline(prefs_json(s))
@@ -1062,7 +1062,7 @@ pub fn desktop(l: Launch, settings: str, connected: Vec<str>, authorized: Vec<st
         // An import's filter file is chosen in the system's panel once the menu has gone.
         if !closing && rule_import_panel(mut s) { w.invalidate(); continue }
         if !closing && contact_panel(mut s, ntx) { w.invalidate(); continue }
-        let wait: u64 = if animating { 8 } else if closing { 50 } else { tone_wait(s, 200) }
+        let wait: u64 = if animating { 8 } else if closing { 50 } else { refresh_wait(s, tone_wait(s, 200)) }
         let n = {
             let into = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 64)
             crypt_poll_live(live_box, wait, mut into, wall_ms(), mut s, mut w, mut sh)

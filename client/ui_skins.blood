@@ -133,8 +133,19 @@ pub fn ui_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: 
 /// First active network or account status shown beside the unread count: `(kind, label)`.
 pub fn ui_band_issue(s: Shell) -> (Option<post.TroubleKind>, str) {
     if s.net.down { return (.Some(.Offline), "Offline") }
+    if refresh_active(s) {
+        for a in s.dir.accounts {
+            if a.trouble is .Some(t) && (t.kind is .Keychain || t.kind is .SignIn) {
+                return (.Some(t.kind), sync_status(a))
+            }
+        }
+        return (.None, REFRESH_BAND_TEXT)
+    }
     for a in s.dir.accounts {
         if a.trouble is .Some(t) { return (.Some(t.kind), sync_status(a)) }
+    }
+    if s.refresh is .Done { outcome, .. } {
+        return (.None, refresh_outcome_band_words(outcome))
     }
     (.None, "")
 }
@@ -144,8 +155,16 @@ pub fn ui_issue_act(kind: Option<post.TroubleKind>) -> Act {
     match kind {
         .Some(.Keychain) => Act.UnlockKeychain { account: "" }
         .Some(.Offline) => Act.Refresh
+        .None => Act.CheckMail
         _ => Act.PrefsOpen
     }
+}
+
+/// Action dispatched when clicking a band status item in context: an account-level Offline
+/// trouble while the local service is up retries mail sync instead of only reloading local state.
+pub fn ui_band_issue_act(s: Shell, kind: Option<post.TroubleKind>) -> Act {
+    if kind is .Some(.Offline) && !s.net.down && s.dir.accounts.len() > 0 { return Act.CheckMail }
+    ui_issue_act(kind)
 }
 
 /// Accessibility label for a band status item.
@@ -153,6 +172,7 @@ pub fn ui_issue_said(kind: Option<post.TroubleKind>, issue: str) -> str {
     match kind {
         .Some(.Keychain) => "Keychain locked. Unlock Keychain"
         .Some(.Offline) => "Offline. Refresh"
+        .None => if issue == REFRESH_BAND_TEXT { "Checking for new mail" } else { issue.clone() }
         _ => "${issue}. Open Settings"
     }
 }
@@ -251,7 +271,7 @@ pub fn ui_draw_unread_status(mut v: ui.View<Act>, s: Shell, k: Look, tabs: Vec<B
     }
     let said = ui_issue_said(issue_kind, issue)
     let ibox = v.open_stack("issue", ui.Box { w: .Fixed(issue_w), h: .Fixed(26.0) })
-    let iid = pane_hit(mut v, "go", said, ui.Color.clear(), ui.Color.clear(), s.hover, R_KEY, ui_issue_act(issue_kind))
+    let iid = pane_hit(mut v, "go", said, ui.Color.clear(), ui.Color.clear(), s.hover, R_KEY, ui_band_issue_act(s, issue_kind))
     let inner = v.open_row("text", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center })
     v.decorative()
     paper.v_pad(mut v, insets(2.0, 0.0, 2.0, 0.0))

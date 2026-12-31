@@ -117,6 +117,22 @@ fn mail_tab_width(mut v: ui.View<Act>, name: str) -> f32 {
     std.num.min<f32>(MAIL_TAB_MAX, std.num.max<f32>(64.0, text_w(mut v, name, font_mid(PT_CONTROL, ui.FACE_REGULAR)) + 28.0))
 }
 
+/// Pure unread/status room shared by `ui_mail_tabs` and `refresh_band_fits_measured`.
+pub fn ui_mail_unread_room(inner_w: f32, n: u64, track_w: f32, picker_w: f32,
+    unread_need: f32, has_issue: bool) -> f32 {
+    let left_want: f32 = if n > 0 {
+        std.num.min<f32>(120.0, std.num.max<f32>(BAND_PICKER_MIN, picker_w))
+    } else { 120.0 }
+    let left_floor: f32 = if n > 0 { BAND_PICKER_MIN } else { 56.0 }
+    let room_with_tabs = ui.nonneg_f32(inner_w - track_w - 12.0)
+    let room_with_want = ui.nonneg_f32(inner_w - left_want - 12.0)
+    let room_with_floor = ui.nonneg_f32(inner_w - left_floor - 12.0)
+    if n > 0 && room_with_tabs >= unread_need { room_with_tabs }
+    else if room_with_want >= unread_need { room_with_want }
+    else if has_issue { room_with_floor }
+    else { room_with_want }
+}
+
 /// 36 px strip directly beneath `BAND`, aligned with the tray: left-aligned flat underline
 /// category tabs (2 px `k.accent` bottom rule on the active tab, regular-weight label) and a
 /// quiet right-aligned unread count.
@@ -131,17 +147,8 @@ fn ui_mail_tabs(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     let compact_unread = inner_w < 540.0
     let (_, ml_issue) = ui_band_issue(s)
     let unread_need = ui_unread_status_min_w(mut v, s, tabs, compact_unread)
-    let left_want: f32 = if n > 0 {
-        std.num.min<f32>(120.0, std.num.max<f32>(BAND_PICKER_MIN, band_picker_width(mut v, s, tabs)))
-    } else { 120.0 }
-    let left_floor: f32 = if n > 0 { BAND_PICKER_MIN } else { 56.0 }
-    let room_with_tabs = ui.nonneg_f32(inner_w - track_w - 12.0)
-    let room_with_want = ui.nonneg_f32(inner_w - left_want - 12.0)
-    let room_with_floor = ui.nonneg_f32(inner_w - left_floor - 12.0)
-    let unread_room = if n > 0 && room_with_tabs >= unread_need { room_with_tabs }
-        else if room_with_want >= unread_need { room_with_want }
-        else if ml_issue != "" { room_with_floor }
-        else { room_with_want }
+    let picker_w: f32 = if n > 0 { band_picker_width(mut v, s, tabs) } else { 0.0 }
+    let unread_room = ui_mail_unread_room(inner_w, n, track_w, picker_w, unread_need, ml_issue != "")
     // Below 320 pt, hide optional unread text, but still keep an active issue action if it fits.
     let unread_w: f32 = if inner_w >= 320.0 {
         ui_unread_status_fit_w(mut v, s, tabs, compact_unread, unread_room)

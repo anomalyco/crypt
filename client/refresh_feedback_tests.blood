@@ -1,0 +1,1405 @@
+namespace crypt
+
+const RF_MANUAL_ALL: str = "{\"CheckNow\":{\"account\":null,\"report_queued\":true}}"
+
+fn rf_dir_json(a_msgs: u64) -> str {
+    "{\"ok\":{\"Directory\":{\"inbox\":{\"total\":0,\"unread\":0},\"accounts\":[{\"info\":{\"id\":\"a\",\"name\":\"Personal\",\"address\":\"a@example.invalid\",\"kind\":\"imap\"},\"rights\":{},\"inventory\":{\"messages\":${a_msgs}}}]}}}"
+}
+
+fn rf_dir_two_json(a_msgs: u64, b_msgs: u64) -> str {
+    "{\"ok\":{\"Directory\":{\"inbox\":{\"total\":0,\"unread\":0},\"accounts\":[{\"info\":{\"id\":\"a\",\"name\":\"Personal\",\"address\":\"a@example.invalid\",\"kind\":\"imap\"},\"rights\":{},\"inventory\":{\"messages\":${a_msgs}}},{\"info\":{\"id\":\"b\",\"name\":\"Work\",\"address\":\"b@example.invalid\",\"kind\":\"imap\"},\"rights\":{},\"inventory\":{\"messages\":${b_msgs}}}]}}}"
+}
+
+fn rf_shell(msgs: u64) -> Shell {
+    let s = Shell {}
+    s.clock.now_ms = 10_000
+    s.clock.minute = 0
+    s.dir.loaded = true
+    s.dir.accounts = [Account { id: "a", name: "Personal", messages: msgs }]
+    s.list.loaded = true
+    s.list.scope = "@inboxes"
+    s.list.title = "All inboxes"
+    s
+}
+
+/// Full-pane (non-split) reader shell where the inline unread band is hidden, so manual refresh
+/// uses the quiet static fallback notice.
+fn rf_reader_shell(msgs: u64) -> Shell {
+    let s = rf_shell(msgs)
+    s.prefs.layout = .Zen
+    s.prefs.split = false
+    s.reader.open = true
+    s.reader.key = Key { account: "a", id: "t1" }
+    s
+}
+
+fn rf_pop_until_dir(mut s: Shell) -> bool {
+    loop {
+        let .Some(json) = wire_pop(mut s) else { return false }
+        if json == "\"Directory\"" || json.contains("Directory") { return true }
+        wire_deliver(mut s, "{\"ok\":{\"View\":{\"rows\":[],\"total\":0,\"unread\":0}}}")
+    }
+}
+
+fn rf_has_id(w: ui.Scene<Act>, want: ui.Id) -> bool {
+    for i in 0..w.slab.v.decl.id.len() {
+        if w.slab.v.decl.id[i] == want { return true }
+    }
+    false
+}
+
+fn rf_rect_of(w: ui.Scene<Act>, want: ui.Id) -> Option<ui.Rect> {
+    for i in 0..w.slab.v.decl.id.len() {
+        if w.slab.v.decl.id[i] == want { return .Some(w.slab.laid.target[i]) }
+    }
+    .None
+}
+
+test "manual CheckMail sends report_queued and transitions through Checking, AwaitingDir, Holding, Done, Idle" {
+    // 0 new messages + fast 40 ms check with visible band: no bottom toast, holds until
+    // started_ms + REFRESH_MIN_MS (650 ms), then Done for REFRESH_DONE_INLINE_MS (1,800 ms).
+    let s = rf_shell(12)
+    assert refresh_band_visible(s)
+    assert !refresh_active(s) && !refresh_animating(s) && !pane_animating(s)
+    assert refresh_wait(s, 200) == 200
+
+    let _ = reduce(mut s, .CheckMail)
+    assert s.refresh is .Checking { started_ms: 10_000, before_msgs: 12, owned_notice: true, .. }
+    assert refresh_active(s) && refresh_animating(s) && pane_animating(s)
+    assert refresh_is_fallback_notice(s.notice) && !pane_notice_up(s) && !pane_notice_animating(s)
+    assert ui_band_issue(s) == (.None, REFRESH_BAND_TEXT)
+
+    let .Some(cmd) = wire_pop(mut s) else { assert false; return }
+    assert cmd == RF_MANUAL_ALL
+    let .Valid { args } = parse_check_now_command(cmd) else { assert false; return }
+    assert args.account is .None && args.report_queued
+
+    s.clock.now_ms = 10_040
+    wire_deliver(mut s, "{\"ok\":\"Configured\"}")
+    assert s.refresh is .AwaitingDir { started_ms: 10_000, before_msgs: 12, queued: false, min_until_ms: 10_650, .. }
+
+    assert rf_pop_until_dir(mut s)
+    wire_deliver(mut s, rf_dir_json(12))
+    assert !pane_notice_up(s)
+    assert s.refresh is .Holding { started_ms: 10_000, until_ms: 10_650, outcome: .UpToDate }
+    assert refresh_active(s) && refresh_animating(s) && pane_animating(s)
+    assert ui_band_issue(s) == (.None, REFRESH_BAND_TEXT)
+
+    // Still holding at 10_649; transitions to Done at 10_650 with zero animation and single deadline wake.
+    assert clock_tick(mut s, 10_649)
+    assert s.refresh is .Holding { .. }
+    assert clock_tick(mut s, 10_650)
+    assert s.refresh is .Done { started_ms: 10_650, until_ms: 12_450, outcome: .UpToDate }
+    assert !refresh_active(s) && !refresh_animating(s) && !pane_animating(s)
+    assert !pane_notice_up(s)
+    assert ui_band_issue(s) == (.None, "Up to date")
+    assert !clock_tick(mut s, 10_700)
+    assert refresh_wait(s, 200) == 200
+    assert refresh_wait(s, 5_000) == 1_750
+
+    // Done wakes right at deadline (10_650 + 1_800 = 12_450) and clears cleanly to Idle.
+    s.clock.now_ms = 12_400
+    assert refresh_wait(s, 200) == 50
+    assert !clock_tick(mut s, 12_449)
+    assert clock_tick(mut s, 12_450)
+    assert s.refresh is .Idle && ui_band_issue(s) == (.None, "")
+    assert !s.notice.on && !pane_animating(s) && refresh_wait(s, 200) == 200
+
+    // 1 new message after a slow check (>= REFRESH_MIN_MS) enters Done directly, no toast.
+    let s1 = rf_shell(12)
+    let _ = reduce(mut s1, .CheckMail)
+    let _ = wire_pop(mut s1)
+    s1.clock.now_ms = 10_700
+    wire_deliver(mut s1, "{\"ok\":\"Configured\"}")
+    assert rf_pop_until_dir(mut s1)
+    wire_deliver(mut s1, rf_dir_json(13))
+    assert !pane_notice_up(s1)
+    assert s1.refresh is .Done { started_ms: 10_700, until_ms: 12_500, outcome: .NewMail { count: 1 } }
+    assert !refresh_active(s1) && !refresh_animating(s1) && !pane_animating(s1)
+    assert ui_band_issue(s1) == (.None, "1 new")
+
+    // N new messages summed across multiple accounts via manual CheckAccount with report_queued.
+    let sn = rf_shell(10)
+    sn.dir.accounts.push(Account { id: "b", name: "Work", messages: 5 })
+    let _ = reduce(mut sn, .CheckAccount { account: "a" })
+    assert sn.refresh is .Checking { before_msgs: 15, .. }
+    let .Some(acmd) = wire_pop(mut sn) else { assert false; return }
+    assert acmd == "{\"CheckNow\":{\"account\":\"a\",\"report_queued\":true}}"
+    let .Valid { args: aargs } = parse_check_now_command(acmd) else { assert false; return }
+    assert aargs.account == .Some("a") && aargs.report_queued
+    sn.clock.now_ms = 10_800
+    wire_deliver(mut sn, "{\"ok\":\"Configured\"}")
+    assert rf_pop_until_dir(mut sn)
+    wire_deliver(mut sn, rf_dir_two_json(1_010, 20))
+    assert !pane_notice_up(sn)
+    assert sn.refresh is .Done { outcome: .NewMail { count: 1_015 }, .. }
+    assert ui_band_issue(sn) == (.None, "1,015 new")
+
+    // Message count decrease never underflows; reports "Up to date".
+    let sd = rf_shell(20)
+    let _ = reduce(mut sd, .CheckMail)
+    let _ = wire_pop(mut sd)
+    sd.clock.now_ms = 10_900
+    wire_deliver(mut sd, "{\"ok\":\"Configured\"}")
+    assert rf_pop_until_dir(mut sd)
+    wire_deliver(mut sd, rf_dir_json(15))
+    assert !pane_notice_up(sd) && ui_band_issue(sd) == (.None, "Up to date")
+
+    // Queued background sync (enabled by report_queued: true on the emitted command).
+    let sq = rf_shell(4)
+    let _ = reduce(mut sq, .CheckMail)
+    let .Some(qcmd) = wire_pop(mut sq) else { assert false; return }
+    let .Valid { args: qargs } = parse_check_now_command(qcmd) else { assert false; return }
+    assert qargs.report_queued
+    sq.clock.now_ms = 10_900
+    wire_deliver(mut sq, "{\"ok\":\"Queued\"}")
+    assert sq.refresh is .AwaitingDir { queued: true, .. }
+    assert rf_pop_until_dir(mut sq)
+    wire_deliver(mut sq, rf_dir_json(4))
+    assert !pane_notice_up(sq)
+    assert sq.refresh is .Done { outcome: .Queued, .. }
+    assert ui_band_issue(sq) == (.None, "Syncing…")
+
+    // Starting a new manual check during Done restarts Checking cleanly.
+    sq.clock.now_ms = 11_000
+    let _ = reduce(mut sq, .CheckMail)
+    assert sq.refresh is .Checking { started_ms: 11_000, before_msgs: 4, owned_notice: true, .. }
+    assert !pane_notice_up(sq)
+}
+
+test "manual refresh posts quiet static bottom notice only when the inline band is hidden" {
+    // Full-pane reader: static Checking notice -> static completion notice, deadline-driven.
+    let sr = rf_reader_shell(12)
+    assert !refresh_band_visible(sr)
+    let _ = reduce(mut sr, .CheckMail)
+    assert sr.refresh is .Checking { owned_notice: true, .. }
+    assert sr.notice.on && sr.notice.still && sr.notice.text == REFRESH_CHECKING_TEXT && sr.notice.mood is .Quiet
+    assert !pane_notice_animating(sr)
+    let _ = wire_pop(mut sr)
+    sr.clock.now_ms = 10_700
+    wire_deliver(mut sr, "{\"ok\":\"Configured\"}")
+    assert rf_pop_until_dir(mut sr)
+    wire_deliver(mut sr, rf_dir_json(12))
+    assert sr.notice.on && sr.notice.still && sr.notice.text == "Up to date" && sr.notice.life_ms == REFRESH_DONE_LIFE_MS
+    assert !pane_notice_animating(sr) && !pane_animating(sr)
+    // Hidden inline Done (12_500) schedules no wake and triggers no repaint; only the visible
+    // static notice (10_700 + 2_400 = 13_100) wakes and repaints.
+    assert refresh_wait(sr, 5_000) == REFRESH_DONE_LIFE_MS
+    assert !clock_tick(mut sr, 12_500)
+    assert sr.refresh is .Idle && sr.notice.on
+    sr.clock.now_ms = 13_050
+    assert refresh_wait(sr, 200) == 50
+    assert !clock_tick(mut sr, 13_099)
+    assert clock_tick(mut sr, 13_100)
+    assert !sr.notice.on && refresh_wait(sr, 200) == 200
+
+    // Fast full-pane reader check (10_000 -> 10_040) under Reduce Motion: toast expires at 12_440,
+    // Holding enters Done at 10_650 (until 12_450). Only the toast expiry wakes/repaints — no
+    // second wake or repaint 10 ms later at 12_450.
+    let srf = rf_reader_shell(12)
+    srf.reduce_motion = true
+    let _ = reduce(mut srf, .CheckMail)
+    let _ = wire_pop(mut srf)
+    srf.clock.now_ms = 10_040
+    wire_deliver(mut srf, "{\"ok\":\"Configured\"}")
+    assert rf_pop_until_dir(mut srf)
+    wire_deliver(mut srf, rf_dir_json(12))
+    assert srf.refresh is .Holding { started_ms: 10_000, until_ms: 10_650, outcome: .UpToDate }
+    assert clock_tick(mut srf, 10_650)
+    assert srf.refresh is .Done { started_ms: 10_650, until_ms: 12_450, outcome: .UpToDate }
+    assert refresh_wait(srf, 5_000) == 1_790
+    srf.clock.now_ms = 12_400
+    assert refresh_wait(srf, 200) == 40
+    assert clock_tick(mut srf, 12_440)
+    assert !srf.notice.on && srf.refresh is .Done { .. }
+    assert refresh_wait(srf, 200) == 200
+    assert !clock_tick(mut srf, 12_450)
+    assert srf.refresh is .Idle && refresh_wait(srf, 200) == 200
+
+    // Full-pane reader wording: 1 new, N new, and Queued.
+    let sr1 = rf_reader_shell(2)
+    let _ = reduce(mut sr1, .CheckMail)
+    let _ = wire_pop(mut sr1)
+    sr1.clock.now_ms = 10_700
+    wire_deliver(mut sr1, "{\"ok\":\"Configured\"}")
+    assert rf_pop_until_dir(mut sr1)
+    wire_deliver(mut sr1, rf_dir_json(3))
+    assert sr1.notice.on && sr1.notice.still && sr1.notice.text == "1 new message"
+
+    let srn = rf_reader_shell(2)
+    let _ = reduce(mut srn, .CheckMail)
+    let _ = wire_pop(mut srn)
+    srn.clock.now_ms = 10_700
+    wire_deliver(mut srn, "{\"ok\":\"Configured\"}")
+    assert rf_pop_until_dir(mut srn)
+    wire_deliver(mut srn, rf_dir_json(5))
+    assert srn.notice.on && srn.notice.still && srn.notice.text == "3 new messages"
+
+    let srq = rf_reader_shell(2)
+    let _ = reduce(mut srq, .CheckMail)
+    let _ = wire_pop(mut srq)
+    srq.clock.now_ms = 10_700
+    wire_deliver(mut srq, "{\"ok\":\"Queued\"}")
+    assert rf_pop_until_dir(mut srq)
+    wire_deliver(mut srq, rf_dir_json(2))
+    assert srq.notice.on && srq.notice.still && srq.notice.text == "Syncing in background…"
+
+    // Search open hides the unread band, so it also posts the quiet static notice.
+    let ss = rf_shell(2)
+    ss.search.open = true
+    assert !refresh_band_visible(ss)
+    let _ = reduce(mut ss, .CheckMail)
+    assert ss.notice.on && ss.notice.still && ss.notice.text == REFRESH_CHECKING_TEXT
+
+    // Split-view reader keeps the inline band visible, so it does NOT post a bottom toast.
+    let sp = rf_shell(2)
+    sp.prefs.layout = .Classic
+    sp.vw = 1280.0
+    sp.reader.open = true
+    sp.reader.key = Key { account: "a", id: "t1" }
+    assert metrics(sp).split && refresh_band_visible(sp)
+    let _ = reduce(mut sp, .CheckMail)
+    assert !pane_notice_up(sp)
+
+    // Settings open (e.g. Retry -> CheckAccount) keeps the quiet completion notice.
+    let spr = rf_shell(2)
+    spr.prefs_open = true
+    assert !refresh_band_visible(spr)
+    let _ = reduce(mut spr, .CheckAccount { account: "a" })
+    let _ = wire_pop(mut spr)
+    spr.clock.now_ms = 10_700
+    wire_deliver(mut spr, "{\"ok\":\"Configured\"}")
+    assert rf_pop_until_dir(mut spr)
+    wire_deliver(mut spr, rf_dir_json(2))
+    assert spr.notice.on && spr.notice.still && spr.notice.text == "Up to date"
+
+    // Returning from full-pane reader to the inbox hides the fallback notice immediately — both
+    // mid-check (before Directory lands) and right after completion (during Done and after Done
+    // expires while the 2.4 s fallback lifetime remains) — without duplicating inline status.
+    let notice_id = root_id().child("notice")
+    let sback = rf_reader_shell(2)
+    let _ = reduce(mut sback, .CheckMail)
+    assert pane_notice_up(sback) && sback.notice.text == REFRESH_CHECKING_TEXT
+    assert rf_has_id(tm_render(TmApp { s: sback.clone() }), notice_id)
+
+    // Press Back while still Checking: fallback toast disappears immediately alongside inline Checking….
+    let _ = reduce(mut sback, .Back)
+    assert !sback.reader.open && refresh_band_visible(sback)
+    assert !pane_notice_up(sback)
+    let wb = tm_render(TmApp { s: sback.clone() })
+    assert !rf_has_id(wb, notice_id) && tm_has_text(wb, REFRESH_BAND_TEXT)
+
+    // Re-open full-pane reader and finish the check there: completion toast is shown.
+    sback.reader.open = true
+    sback.reader.key = Key { account: "a", id: "t1" }
+    assert pane_notice_up(sback)
+    let _ = wire_pop(mut sback)
+    sback.clock.now_ms = 10_700
+    wire_deliver(mut sback, "{\"ok\":\"Configured\"}")
+    assert rf_pop_until_dir(mut sback)
+    wire_deliver(mut sback, rf_dir_json(2))
+    assert sback.refresh is .Done { started_ms: 10_700, until_ms: 12_500, outcome: .UpToDate }
+    assert pane_notice_up(sback) && sback.notice.text == "Up to date"
+    assert rf_has_id(tm_render(TmApp { s: sback.clone() }), notice_id)
+
+    // Press Back just after completion: completion toast does NOT duplicate inline Done.
+    let _ = reduce(mut sback, .Back)
+    assert !sback.reader.open && refresh_band_visible(sback)
+    assert !pane_notice_up(sback) && ui_band_issue(sback) == (.None, "Up to date")
+    let wbd = tm_render(TmApp { s: sback.clone() })
+    assert !rf_has_id(wbd, notice_id) && tm_has_text(wbd, "Up to date")
+
+    // After Done expires (12_500) and before fallback life_ms (13_100), it must NOT pop up late,
+    // and expiring while hidden must not trigger a spurious repaint.
+    assert clock_tick(mut sback, 12_500)
+    assert sback.refresh is .Idle && !pane_notice_up(sback)
+    assert !rf_has_id(tm_render(TmApp { s: sback.clone() }), notice_id)
+    assert !clock_tick(mut sback, 13_100)
+    assert !sback.notice.on
+
+    // Warnings, errors, and actionable notices are NEVER hidden when the inline band is visible.
+    let sw = rf_shell(2)
+    refresh_say(mut sw, "You’re offline.", .Warn, 5_500)
+    assert !refresh_is_fallback_notice(sw.notice) && pane_notice_up(sw)
+    assert rf_has_id(tm_render(TmApp { s: sw.clone() }), notice_id)
+    sw.say("Archived", .Quiet, "Undo", .Undo, 5_000)
+    assert !refresh_is_fallback_notice(sw.notice) && pane_notice_up(sw)
+    assert rf_has_id(tm_render(TmApp { s: sw.clone() }), notice_id)
+
+    // A hidden refresh fallback notice does not suppress a Directory repair notice.
+    let srep = rf_shell(2)
+    let _ = reduce(mut srep, .CheckMail)
+    assert refresh_is_fallback_notice(srep.notice) && !pane_notice_up(srep)
+    let _ = wire_pop(mut srep)
+    wire_deliver(mut srep, "{\"ok\":\"Configured\"}")
+    assert rf_pop_until_dir(mut srep)
+    let rep_json = "{\"ok\":{\"Directory\":{\"inbox\":{\"total\":0,\"unread\":0},\"repaired\":{\"kind\":\"indexes\",\"at_ms\":1234},\"accounts\":[{\"info\":{\"id\":\"a\",\"name\":\"Personal\",\"address\":\"a@example.invalid\",\"kind\":\"imap\"},\"rights\":{},\"inventory\":{\"messages\":2}}]}}}"
+    wire_deliver(mut srep, rep_json)
+    assert srep.notice.on && srep.notice.does is .DismissRepair && pane_notice_up(srep)
+}
+
+test "refresh fallback uses actual inline status fit on narrow Classic, Mail, and Zen bands" {
+    let notice_id = root_id().child("notice")
+    let cl_issue_id = root_id().child("frame").child("band").child("status_row").child("issue")
+
+    // Exact 420 pt macOS Classic repro: controls_end = 89, Compose enabled, Important/Other tabs,
+    // "All inboxes" title -> 313 pt usable, Classic drops the inline status, so fallback shows.
+    let s = rf_shell(9)
+    s.prefs.layout = .Classic
+    s.vw = 420.0
+    s.vh = 640.0
+    s.controls_end = 89.0
+    s.dir.accounts[0].can_draft = true
+    s.list.tabs = [
+        Tab { id: "important", name: "Important", unread: 9 },
+        Tab { id: "other", name: "Other", unread: 0 },
+    ]
+    s.list.tab = "important"
+    s.list.title = "All inboxes"
+
+    let _ = reduce(mut s, .CheckMail)
+    assert refresh_band_open(s) && !refresh_band_visible(s)
+    assert pane_notice_up(s) && s.notice.text == REFRESH_CHECKING_TEXT
+    let wc = tm_render(TmApp { s: s.clone() })
+    assert !rf_has_id(wc, cl_issue_id) && rf_has_id(wc, notice_id)
+
+    // Complete after REFRESH_MIN_MS: stripe disappears, completion toast is shown (not dropped!).
+    let _ = wire_pop(mut s)
+    s.clock.now_ms = 10_700
+    wire_deliver(mut s, "{\"ok\":\"Configured\"}")
+    assert rf_pop_until_dir(mut s)
+    wire_deliver(mut s, rf_dir_json(9))
+    s.dir.accounts[0].can_draft = true
+    assert s.refresh is .Done { outcome: .UpToDate, .. }
+    assert !refresh_active(s) && !refresh_band_visible(s) && pane_notice_up(s)
+    let wd = tm_render(TmApp { s: s.clone() })
+    assert !rf_has_id(wd, tray_id().child("refresh_stripe"))
+    assert !rf_has_id(wd, cl_issue_id) && rf_has_id(wd, notice_id) && tm_has_text(wd, "Up to date")
+
+    // Exact-fit XOR sweep across the Classic drop threshold: strictly one surface at every width.
+    let saw_inline = false
+    let saw_notice = false
+    let vw: f32 = 420.0
+    while vw <= 640.0 {
+        s.vw = vw
+        let w = tm_render(TmApp { s: s.clone() })
+        let has_inline = rf_has_id(w, cl_issue_id)
+        let has_notice = rf_has_id(w, notice_id)
+        assert has_inline != has_notice
+        if has_inline { saw_inline = true }
+        if has_notice { saw_notice = true }
+        vw += 4.0
+    }
+    assert saw_inline && saw_notice
+
+    // Mail layout: cramped tab strip falls back to notice; normal width shows inline status only.
+    let ml_issue_id = root_id().child("frame").child("tabbar").child("status_row").child("issue")
+    s.prefs.layout = .Mail
+    s.prefs.sidebar = false
+    s.controls_end = 0.0
+    s.vw = 170.0
+    let wm_narrow = tm_render(TmApp { s: s.clone() })
+    assert !rf_has_id(wm_narrow, ml_issue_id) && rf_has_id(wm_narrow, notice_id)
+    s.vw = 600.0
+    let wm_wide = tm_render(TmApp { s: s.clone() })
+    assert rf_has_id(wm_wide, ml_issue_id) && !rf_has_id(wm_wide, notice_id)
+
+    // Classic width mismatch when account trouble supersedes Done: find a width where "Offline"
+    // fits inline while "Up to date" does not, and verify we never show inline "Offline" alongside
+    // a contradictory "Up to date" toast (and that the fit cache invalidates on trouble change).
+    s.prefs.layout = .Classic
+    s.controls_end = 89.0
+    let saw_mismatch = false
+    let mw: f32 = 420.0
+    while mw <= 640.0 {
+        s.vw = mw
+        s.dir.accounts[0].trouble = .None
+        let w_ok = tm_render(TmApp { s: s.clone() })
+        let ok_fits = rf_has_id(w_ok, cl_issue_id)
+        let m_cur = metrics(s)
+        let tabs_cur = tabs_list(s)
+        let key_ok = refresh_fit_key(s, m_cur, tabs_cur, refresh_band_issue_for_fit(s))
+        s.refresh_fit = RefreshFit { key: key_ok, fits: ok_fits }
+
+        s.dir.accounts[0].trouble = .Some(post.AccountTrouble { kind: .Offline })
+        let w_off = tm_render(TmApp { s: s.clone() })
+        let off_fits = rf_has_id(w_off, cl_issue_id)
+        let key_off = refresh_fit_key(s, m_cur, tabs_cur, refresh_band_issue_for_fit(s))
+        assert key_off != key_ok
+        if off_fits && !ok_fits {
+            saw_mismatch = true
+            assert tm_has_text(w_off, "Offline")
+            assert !rf_has_id(w_off, notice_id)
+        }
+        mw += 2.0
+    }
+    assert saw_mismatch
+    s.dir.accounts[0].trouble = .None
+    s.refresh_fit = RefreshFit {}
+
+    // Zen layout: cramped band where the issue would clip falls back to notice; normal width does not.
+    s.prefs.layout = .Zen
+    s.controls_end = 89.0
+    s.vw = 240.0
+    assert !refresh_band_visible(s) && rf_has_id(tm_render(TmApp { s: s.clone() }), notice_id)
+    s.vw = 800.0
+    assert refresh_band_visible(s) && !rf_has_id(tm_render(TmApp { s: s.clone() }), notice_id)
+}
+
+test "automatic CheckMail stays silent on success and failure and respects manual ownership" {
+    // Automatic background request uses legacy encoding and stays silent on success.
+    let s = rf_shell(5)
+    request(mut s, .CheckMail)
+    assert s.refresh is .Idle && !s.notice.on
+    assert wire_pop(mut s) == .Some("{\"CheckNow\":null}")
+    wire_deliver(mut s, "{\"ok\":\"Configured\"}")
+    assert s.refresh is .Idle && !s.notice.on
+    assert rf_pop_until_dir(mut s)
+    wire_deliver(mut s, rf_dir_json(9))
+    assert s.refresh is .Idle && !s.notice.on
+
+    // Automatic CheckMail returning Offline or Storage posts NO toast.
+    let sf = rf_shell(5)
+    sf.dir.network = "Offline"
+    request(mut sf, .CheckMail)
+    let _ = wire_pop(mut sf)
+    wire_deliver(mut sf, "{\"err\":\"Offline\"}")
+    assert sf.refresh is .Idle && !sf.notice.on
+
+    let ss = rf_shell(5)
+    request(mut ss, .CheckMail)
+    let _ = wire_pop(mut ss)
+    wire_deliver(mut ss, "{\"err\":\"Storage\"}")
+    assert ss.refresh is .Idle && !ss.notice.on
+
+    // Failing background CheckMail already in flight does NOT cancel a later queued manual check.
+    let sb = rf_reader_shell(5)
+    request(mut sb, .CheckMail)
+    assert wire_pop(mut sb) == .Some("{\"CheckNow\":null}") // background now in flight
+    let _ = reduce(mut sb, .CheckMail) // manual queued behind it
+    assert sb.refresh is .Checking { before_msgs: 5, owned_notice: true, .. }
+    wire_deliver(mut sb, "{\"err\":\"Offline\"}") // background fails
+    assert sb.refresh is .Checking { before_msgs: 5, owned_notice: true, .. }
+    assert sb.notice.on && sb.notice.text == REFRESH_CHECKING_TEXT
+    // Queued manual check still executes with report_queued and completes cleanly.
+    let saw_manual = false
+    while !saw_manual {
+        let .Some(json) = wire_pop(mut sb) else { assert false; return }
+        if json == RF_MANUAL_ALL {
+            saw_manual = true
+            sb.clock.now_ms = 10_700
+            wire_deliver(mut sb, "{\"ok\":\"Configured\"}")
+        } else if json.contains("Directory") {
+            wire_deliver(mut sb, rf_dir_json(5))
+        } else {
+            wire_deliver(mut sb, "{\"ok\":{\"View\":{\"rows\":[],\"total\":0,\"unread\":0}}}")
+        }
+    }
+    assert sb.refresh is .AwaitingDir { .. }
+    assert rf_pop_until_dir(mut sb)
+    wire_deliver(mut sb, rf_dir_json(6))
+    assert sb.notice.text == "1 new message"
+    assert sb.refresh is .Done { outcome: .NewMail { count: 1 }, .. }
+
+    // Manual CheckMail coalescing into a queued automatic CheckMail promotes it to manual.
+    let sc = rf_shell(5)
+    request(mut sc, .CheckMail)
+    let _ = reduce(mut sc, .CheckMail)
+    assert sc.net.queue.len() == 1
+    assert wire_pop(mut sc) == .Some(RF_MANUAL_ALL)
+
+    // Zero accounts and service-down guards.
+    let empty = Shell {}
+    empty.clock.now_ms = 1_000
+    let _ = reduce(mut empty, .CheckMail)
+    assert empty.refresh is .Idle && !empty.notice.on
+
+    let down = rf_shell(5)
+    down.net.down = true
+    let _ = reduce(mut down, .CheckMail)
+    assert down.refresh is .Idle && !down.notice.on
+}
+
+test "manual refresh preserves actionable, warning, and error notices on start, success, and failure" {
+    // Undo notice is preserved across start and completion in full-pane reader (where fallback toast would fire).
+    let s = rf_reader_shell(3)
+    s.say("Archived", .Quiet, "Undo", .Undo, 5_000)
+    let _ = reduce(mut s, .CheckMail)
+    assert s.refresh is .Checking { owned_notice: false, .. }
+    assert s.notice.text == "Archived" && s.notice.button == "Undo" && s.notice.does is .Undo
+    let _ = wire_pop(mut s)
+    s.clock.now_ms = 10_700
+    wire_deliver(mut s, "{\"ok\":\"Configured\"}")
+    assert rf_pop_until_dir(mut s)
+    wire_deliver(mut s, rf_dir_json(4))
+    assert s.notice.text == "Archived" && s.notice.button == "Undo"
+    assert s.refresh is .Done { outcome: .NewMail { count: 1 }, .. }
+
+    // Real wire_deliver failure paths (Offline, unexpected tag, Closed/wire_down) preserve Undo.
+    let su_off = rf_shell(3)
+    su_off.dir.network = "Offline"
+    su_off.say("Archived", .Quiet, "Undo", .Undo, 5_000)
+    let _ = reduce(mut su_off, .CheckMail)
+    let _ = wire_pop(mut su_off)
+    wire_deliver(mut su_off, "{\"err\":\"Offline\"}")
+    assert su_off.refresh is .Idle
+    assert su_off.notice.on && su_off.notice.text == "Archived" && su_off.notice.does is .Undo
+
+    let su_tag = rf_shell(3)
+    su_tag.say("Archived", .Quiet, "Undo", .Undo, 5_000)
+    let _ = reduce(mut su_tag, .CheckMail)
+    let _ = wire_pop(mut su_tag)
+    wire_deliver(mut su_tag, "{\"ok\":\"Unexpected\"}")
+    assert su_tag.refresh is .Idle
+    assert su_tag.notice.on && su_tag.notice.text == "Archived" && su_tag.notice.does is .Undo
+
+    let su_closed = rf_shell(3)
+    su_closed.say("Archived", .Quiet, "Undo", .Undo, 5_000)
+    let _ = reduce(mut su_closed, .CheckMail)
+    let _ = wire_pop(mut su_closed)
+    wire_deliver(mut su_closed, "{\"err\":\"Closed\"}")
+    assert su_closed.net.down && su_closed.refresh is .Idle
+    assert su_closed.notice.on && su_closed.notice.text == "Archived" && su_closed.notice.does is .Undo
+
+    // Notice with non-Nothing action and empty button, plus Warn and Bad, are preserved in full-pane reader too.
+    let sa = rf_reader_shell(3)
+    sa.say("Search index rebuilt.", .Quiet, "", .DismissRepair, 9_000)
+    let _ = reduce(mut sa, .CheckMail)
+    assert sa.notice.text == "Search index rebuilt."
+
+    let sw = rf_reader_shell(3)
+    sw.say("Watch out", .Warn, "", .Nothing, 5_000)
+    let _ = reduce(mut sw, .CheckMail)
+    assert sw.notice.text == "Watch out"
+    let _ = wire_pop(mut sw)
+    wire_deliver(mut sw, "{\"err\":\"Storage\"}")
+    assert sw.refresh is .Idle && sw.notice.text == "Watch out"
+
+    let sb = rf_reader_shell(3)
+    sb.say("Failed", .Bad, "", .Nothing, 5_000)
+    let _ = reduce(mut sb, .CheckMail)
+    assert sb.notice.text == "Failed"
+    let _ = wire_pop(mut sb)
+    wire_deliver(mut sb, "{\"err\":\"Offline\"}")
+    assert sb.refresh is .Idle && sb.notice.text == "Failed"
+
+    // Expired Undo notice may be replaced when the fallback notice is active.
+    let se = rf_reader_shell(3)
+    se.say("Archived", .Quiet, "Undo", .Undo, 5_000)
+    se.clock.now_ms = 15_000
+    let _ = reduce(mut se, .CheckMail)
+    assert se.notice.text == REFRESH_CHECKING_TEXT
+}
+
+test "repeated manual CheckMail coalesces without clobbering before_msgs or double-toasting" {
+    let s = rf_reader_shell(10)
+    let _ = reduce(mut s, .CheckMail)
+    let _ = wire_pop(mut s) // first CheckMail now in flight
+    s.clock.now_ms = 10_100
+    s.dir.accounts[0].messages = 12
+    let _ = reduce(mut s, .CheckMail) // second CheckMail queued while first is flying
+    assert s.refresh is .Checking { started_ms: 10_000, before_msgs: 10, .. }
+    assert s.notice.born_ms == 10_000
+
+    // First CheckMail finishes while second is still queued: stays Checking, no premature toast.
+    s.clock.now_ms = 10_200
+    wire_deliver(mut s, "{\"ok\":\"Configured\"}")
+    assert s.refresh is .Checking { started_ms: 10_000, before_msgs: 10, .. }
+    assert s.notice.text == REFRESH_CHECKING_TEXT
+
+    // Drain until the second CheckMail completes.
+    let saw_second = false
+    while !saw_second {
+        let .Some(json) = wire_pop(mut s) else { assert false; return }
+        if json == RF_MANUAL_ALL {
+            saw_second = true
+            s.clock.now_ms = 10_700
+            wire_deliver(mut s, "{\"ok\":\"Configured\"}")
+        } else if json.contains("Directory") {
+            wire_deliver(mut s, rf_dir_json(12))
+        } else {
+            wire_deliver(mut s, "{\"ok\":{\"View\":{\"rows\":[],\"total\":0,\"unread\":0}}}")
+        }
+    }
+    assert s.refresh is .AwaitingDir { before_msgs: 10, .. }
+    assert rf_pop_until_dir(mut s)
+    wire_deliver(mut s, rf_dir_json(14))
+    assert s.notice.text == "4 new messages"
+    assert s.refresh is .Done { outcome: .NewMail { count: 4 }, .. }
+}
+
+test "AwaitingDir completes on its post-check Directory despite later Changed frames and ignores stale reads" {
+    let s = rf_shell(5)
+    // Simulate a stale pre-check Directory (seq = 1) already in flight before CheckMail finishes.
+    s.net.ro_flying = .Some(Req { kind: .Directory, seq: 1 })
+    s.net.next_seq = 2
+    let _ = reduce(mut s, .CheckMail)
+    assert wire_pop(mut s) == .Some(RF_MANUAL_ALL)
+    s.clock.now_ms = 10_700
+    wire_deliver(mut s, "{\"ok\":\"Configured\"}")
+    assert s.refresh is .AwaitingDir { .. }
+
+    // Stale pre-check Directory lands first: must be ignored.
+    wire_deliver_read(mut s, rf_dir_json(5))
+    assert s.refresh is .AwaitingDir { .. }
+    assert ui_band_issue(s) == (.None, REFRESH_BAND_TEXT)
+
+    // Pop the post-check Directory, then receive Changed(directory=true) queueing another read.
+    assert rf_pop_until_dir(mut s)
+    wire_notice(mut s, "{\"type\":\"notice\",\"notice\":{\"Changed\":{\"directory\":true}}}")
+    let has_later_dir = false
+    for q in s.net.queue { if q.kind is .Directory { has_later_dir = true } }
+    assert has_later_dir
+
+    // Post-check Directory completes immediately without waiting for the later queued read.
+    wire_deliver(mut s, rf_dir_json(8))
+    assert s.refresh is .Done { outcome: .NewMail { count: 3 }, .. }
+    assert ui_band_issue(s) == (.None, "3 new")
+    assert !pane_notice_up(s)
+}
+
+test "refresh clears on failures, disconnect, dropped reads, and lost-reply deadlines" {
+    // Manual CheckMail Offline failure: returns to Idle, shows static warning, never "Up to date".
+    let s = rf_shell(5)
+    s.dir.network = "Offline"
+    let _ = reduce(mut s, .CheckMail)
+    let _ = wire_pop(mut s)
+    wire_deliver(mut s, "{\"err\":\"Offline\"}")
+    assert s.refresh is .Idle
+    assert s.notice.on && s.notice.still && s.notice.mood is .Warn && s.notice.text == "You’re offline."
+    assert !pane_animating(s)
+    assert rf_pop_until_dir(mut s)
+    wire_deliver(mut s, rf_dir_json(5))
+    assert s.notice.text != "Up to date" && ui_band_issue(s) == (.None, "")
+
+    // Directory failure while AwaitingDir: clears owned checking notice and returns to Idle.
+    let sd = rf_reader_shell(5)
+    let _ = reduce(mut sd, .CheckMail)
+    assert sd.notice.on && sd.notice.text == REFRESH_CHECKING_TEXT
+    let _ = wire_pop(mut sd)
+    wire_deliver(mut sd, "{\"ok\":\"Configured\"}")
+    assert sd.refresh is .AwaitingDir { .. }
+    assert rf_pop_until_dir(mut sd)
+    wire_deliver(mut sd, "{\"err\":\"Storage\"}")
+    assert sd.refresh is .Idle
+    assert !sd.notice.on || sd.notice.text != REFRESH_CHECKING_TEXT
+    assert sd.notice.text != "Up to date"
+
+    // Disconnect via stopped frame clears refresh immediately.
+    let sc = rf_reader_shell(5)
+    let _ = reduce(mut sc, .CheckMail)
+    wire_notice(mut sc, "{\"type\":\"stopped\"}")
+    assert sc.net.down && sc.refresh is .Idle
+    assert sc.notice.text != REFRESH_CHECKING_TEXT
+
+    // Dropped queued reads on shutdown clear refresh and owned notice when nothing is flying.
+    let sq = rf_reader_shell(5)
+    let _ = reduce(mut sq, .CheckMail)
+    assert sq.notice.on
+    wire_drop_reads(mut sq)
+    assert sq.refresh is .Idle && !sq.notice.on
+
+    // Lost CheckMail reply expires at REFRESH_CHECK_TIMEOUT_MS.
+    let st = rf_shell(5)
+    let _ = reduce(mut st, .CheckMail)
+    let _ = wire_pop(mut st)
+    let _ = clock_tick(mut st, 10_000 + REFRESH_CHECK_TIMEOUT_MS - 1)
+    assert st.refresh is .Checking { .. }
+    assert clock_tick(mut st, 10_000 + REFRESH_CHECK_TIMEOUT_MS)
+    assert st.refresh is .Idle && !pane_animating(st)
+
+    // Lost Directory reply expires at REFRESH_DIR_TIMEOUT_MS.
+    let std_ = rf_shell(5)
+    let _ = reduce(mut std_, .CheckMail)
+    let _ = wire_pop(mut std_)
+    std_.clock.now_ms = 10_100
+    wire_deliver(mut std_, "{\"ok\":\"Configured\"}")
+    assert std_.refresh is .AwaitingDir { .. }
+    let _ = clock_tick(mut std_, 10_100 + REFRESH_DIR_TIMEOUT_MS - 1)
+    assert std_.refresh is .AwaitingDir { .. }
+    assert clock_tick(mut std_, 10_100 + REFRESH_DIR_TIMEOUT_MS)
+    assert std_.refresh is .Idle && !pane_animating(std_)
+}
+
+test "refresh handles backward clock jumps and reduce_motion across aggregate host predicates" {
+    // Backward clock jump during Checking clamps started_ms, deadline, and static notice born_ms.
+    let s = rf_reader_shell(1)
+    let _ = reduce(mut s, .CheckMail)
+    s.clock.now_ms = 5_000
+    let _ = clock_tick(mut s, 5_000)
+    assert s.refresh is .Checking { started_ms: 5_000, .. }
+    assert s.notice.born_ms == 5_000
+    // Static checking notice expires at 5_000 + REFRESH_CHECKING_LIFE_MS, not 10_000 + life.
+    let _ = clock_tick(mut s, 5_000 + REFRESH_CHECKING_LIFE_MS)
+    assert !s.notice.on
+
+    // Backward clock jump during Holding resets to Idle immediately.
+    s.refresh = .Holding { started_ms: 5_000, until_ms: 5_650, outcome: .UpToDate }
+    assert refresh_tick(mut s, 4_000)
+    assert s.refresh is .Idle
+
+    // Backward clock jump during Done resets to Idle immediately (no wake/repaint when hidden in
+    // full-pane reader; immediate wake/repaint when inline Done is visible).
+    s.refresh = .Done { started_ms: 5_000, until_ms: 6_800, outcome: .UpToDate }
+    s.clock.now_ms = 4_000
+    assert refresh_wait(s, 200) == 200
+    assert !refresh_tick(mut s, 4_000)
+    assert s.refresh is .Idle
+
+    s.reader.open = false
+    s.refresh = .Done { started_ms: 5_000, until_ms: 6_800, outcome: .UpToDate }
+    s.clock.now_ms = 4_000
+    assert refresh_wait(s, 200) == 1
+    assert refresh_tick(mut s, 4_000)
+    assert s.refresh is .Idle
+
+    // Reduce Motion: aggregate pane_animating stays false and clock_tick stays quiet between deadlines.
+    let rm = rf_shell(1)
+    rm.reduce_motion = true
+    let _ = reduce(mut rm, .CheckMail)
+    assert refresh_active(rm) && !refresh_animating(rm) && !pane_animating(rm)
+    assert !clock_tick(mut rm, 10_016)
+    let _ = wire_pop(mut rm)
+    rm.clock.now_ms = 10_050
+    wire_deliver(mut rm, "{\"ok\":\"Configured\"}")
+    assert !pane_animating(rm) && !clock_tick(mut rm, 10_066)
+    assert rf_pop_until_dir(mut rm)
+    wire_deliver(mut rm, rf_dir_json(1))
+    assert rm.refresh is .Holding { started_ms: 10_000, until_ms: 10_650, outcome: .UpToDate }
+    assert !refresh_animating(rm) && !pane_animating(rm)
+    assert refresh_wait(rm, 200) == 200
+    rm.clock.now_ms = 10_580
+    assert refresh_wait(rm, 200) == 70
+    assert !clock_tick(mut rm, 10_580)
+    assert clock_tick(mut rm, 10_650)
+    assert rm.refresh is .Done { started_ms: 10_650, until_ms: 12_450, outcome: .UpToDate }
+    assert !refresh_active(rm) && !refresh_animating(rm) && !pane_animating(rm)
+    // Inline "Up to date" stays visible without repainting until its deadline (10_650 + 1_800 = 12_450).
+    assert !pane_notice_up(rm) && ui_band_issue(rm) == (.None, "Up to date")
+    assert !clock_tick(mut rm, 10_700)
+    assert clock_tick(mut rm, 10_650 + REFRESH_DONE_INLINE_MS)
+    assert rm.refresh is .Idle && ui_band_issue(rm) == (.None, "") && refresh_wait(rm, 200) == 200
+}
+
+test "band status shows Checking… and Done outcomes while respecting account trouble" {
+    let s = rf_shell(2)
+    s.dir.accounts[0].trouble = .Some(post.AccountTrouble { kind: .Offline })
+    assert ui_band_issue(s).0 == .Some(.Offline)
+    assert ui_band_issue_act(s, .Some(.Offline)) is .CheckMail
+    s.net.down = true
+    assert ui_band_issue_act(s, .Some(.Offline)) is .Refresh
+    s.net.down = false
+
+    let _ = reduce(mut s, .CheckMail)
+    assert ui_band_issue(s) == (.None, REFRESH_BAND_TEXT)
+    assert ui_issue_act(.None) is .CheckMail
+    assert ui_issue_said(.None, REFRESH_BAND_TEXT) == "Checking for new mail"
+
+    // Keychain and SignIn holds stay surfaced during an active check.
+    s.dir.accounts[0].trouble = .Some(post.AccountTrouble { kind: .Keychain, reason: .KeychainWouldAsk })
+    assert ui_band_issue(s).0 == .Some(.Keychain)
+    s.dir.accounts[0].trouble = .Some(post.AccountTrouble { kind: .SignIn, reason: .SessionExpired })
+    assert ui_band_issue(s).0 == .Some(.SignIn)
+
+    // Done labels and accessibility text when healthy.
+    s.dir.accounts[0].trouble = .None
+    s.refresh = .Done { started_ms: 10_000, until_ms: 11_800, outcome: .UpToDate }
+    assert ui_band_issue(s) == (.None, "Up to date")
+    assert ui_issue_said(.None, "Up to date") == "Up to date"
+    s.refresh = .Done { started_ms: 10_000, until_ms: 11_800, outcome: .NewMail { count: 1 } }
+    assert ui_band_issue(s) == (.None, "1 new")
+    s.refresh = .Done { started_ms: 10_000, until_ms: 11_800, outcome: .NewMail { count: 3 } }
+    assert ui_band_issue(s) == (.None, "3 new")
+    assert ui_issue_said(.None, "3 new") == "3 new"
+    s.refresh = .Done { started_ms: 10_000, until_ms: 11_800, outcome: .Queued }
+    assert ui_band_issue(s) == (.None, "Syncing…")
+
+    // Done is suppressed when ANY account trouble is present or the service is down.
+    s.dir.accounts[0].trouble = .Some(post.AccountTrouble { kind: .Offline })
+    assert ui_band_issue(s).0 == .Some(.Offline)
+    s.dir.accounts[0].trouble = .Some(post.AccountTrouble { kind: .ServerRefusing })
+    assert ui_band_issue(s).0 == .Some(.ServerRefusing)
+    s.dir.accounts[0].trouble = .None
+    s.net.down = true
+    assert ui_band_issue(s) == (.Some(.Offline), "Offline")
+}
+
+test "refresh_stripe_span stays bounded, monotonic, and NaN-free across edge inputs" {
+    // Non-positive, NaN, and non-finite widths return (0, 0).
+    let zero: f32 = 0.0
+    let nan = zero / zero
+    let inf: f32 = 1.0 / zero
+    assert refresh_stripe_span(0.0, 300) == (0.0, 0.0)
+    assert refresh_stripe_span(-100.0, 300) == (0.0, 0.0)
+    assert refresh_stripe_span(nan, 300) == (0.0, 0.0)
+    assert refresh_stripe_span(inf, 300) == (0.0, 0.0)
+    assert refresh_stripe_span(-inf, 300) == (0.0, 0.0)
+
+    // Start and wrap-around are (0, 0); u64.MAX never overflows.
+    assert refresh_stripe_span(1000.0, 0) == (0.0, 0.0)
+    assert refresh_stripe_span(1000.0, REFRESH_SWEEP_MS) == (0.0, 0.0)
+    let (ml, mw) = refresh_stripe_span(1000.0, std.u64.MAX)
+    assert ml >= 0.0 && mw >= 0.0 && ml + mw <= 1000.0
+
+    // Midpoint is centered with 30% segment width on a 1000 pt track.
+    let (hl, hw) = refresh_stripe_span(1000.0, REFRESH_SWEEP_MS / 2)
+    assert hl > 349.0 && hl < 351.0 && hw > 299.0 && hw < 301.0
+
+    // Bounds and monotonic left/right edges across a full sweep for wide and narrow tracks.
+    let widths: [f32; 3] = [20.0, 120.0, 1000.0]
+    for tw in widths {
+        let prev_l: f32 = 0.0
+        let prev_r: f32 = 0.0
+        let t: u64 = 0
+        while t < REFRESH_SWEEP_MS {
+            let (l, w) = refresh_stripe_span(tw, t)
+            let r = l + w
+            assert l == l && w == w
+            assert l >= 0.0 && w >= 0.0 && r <= tw + 0.001
+            assert l + 0.001 >= prev_l && r + 0.001 >= prev_r
+            prev_l = l
+            prev_r = r
+            t += 15
+        }
+    }
+}
+
+test "Cmd+R dispatches CheckMail, toolbar has no refresh button, and tray stripe renders only while active" {
+    let sh = ui.Window.headless(.Dark)
+    let scopes: [str; 3] = ["@inboxes", "@live", "a:Archive"]
+    for scope in scopes {
+        let spy = KeySpy { s: rf_shell(4) }
+        spy.s.list.scope = scope.clone()
+        let w = kt_open(spy, mut sh)
+        kt_key(mut w, mut spy, .Char { ch: 'r' }, chord())
+        assert spy.sent.len() == 1 && spy.sent[0] is .CheckMail
+        assert spy.s.refresh is .Checking { .. }
+    }
+
+    let refresh_id = root_id().child("frame").child("band").child("refresh").child("go")
+    let r_refresh = root_id().child("frame").child("band").child("keys").child("refresh").child("go")
+    let stripe_id = tray_id().child("refresh_stripe")
+    let track_id = stripe_id.child("track")
+    let fill_id = track_id.child("fill")
+
+    // Reader open (full-pane, non-split): no toolbar refresh button, Cmd+R triggers stripe.
+    let rspy = KeySpy { s: rf_reader_shell(4) }
+    let rw = kt_open(rspy, mut sh)
+    assert !rf_has_id(rw, r_refresh) && !rf_has_id(rw, stripe_id)
+    kt_key(mut rw, mut rspy, .Char { ch: 'r' }, chord())
+    assert rspy.sent.len() == 1 && rspy.sent[0] is .CheckMail
+    assert rspy.s.refresh is .Checking { .. }
+    rspy.s.clock.now_ms = 10_420
+    let rwa = tm_render(TmApp { s: rspy.s.clone() })
+    assert !rf_has_id(rwa, r_refresh) && rf_has_id(rwa, track_id) && rf_has_id(rwa, fill_id)
+
+    // All 3 layouts omit the toolbar refresh button and draw the 2 px stripe strictly inside the
+    // tray border and rounded top corners only while active (never in Idle or Done).
+    let layouts: [UiKind; 3] = [UiKind.Zen, UiKind.Classic, UiKind.Mail]
+    for layout in layouts {
+        let app = TmApp { s: rf_shell(4) }
+        app.s.vw = 1260.0
+        app.s.vh = 816.0
+        app.s.prefs.layout = layout
+        let wi = tm_render(app)
+        assert !rf_has_id(wi, refresh_id) && !rf_has_id(wi, stripe_id)
+
+        app.s.refresh = .Checking { started_ms: 9_580, deadline_ms: 69_580, before_msgs: 4, owned_notice: false }
+        let wa = tm_render(app)
+        assert !rf_has_id(wa, refresh_id)
+        assert tm_has_text(wa, REFRESH_BAND_TEXT)
+        let .Some(tr) = rf_rect_of(wa, tray_id()) else { assert false; return }
+        let .Some(tk) = rf_rect_of(wa, track_id) else { assert false; return }
+        let .Some(fl) = rf_rect_of(wa, fill_id) else { assert false; return }
+        let inset = refresh_stripe_inset(layout)
+        assert tk.h == REFRESH_STRIPE_H
+        assert tk.y >= tr.y + 0.99 && tk.y <= tr.y + 1.01
+        assert tk.x >= tr.x + inset - 0.01 && tk.x + tk.w <= tr.x + tr.w - inset + 0.01
+        assert fl.x >= tk.x - 0.01 && fl.x + fl.w <= tk.x + tk.w + 0.01 && fl.h == REFRESH_STRIPE_H
+
+        // Reduce motion renders a static centered segment inside the track.
+        app.s.reduce_motion = true
+        let wr = tm_render(app)
+        let .Some(rfl) = rf_rect_of(wr, fill_id) else { assert false; return }
+        let left_gap = rfl.x - tk.x
+        let right_gap = (tk.x + tk.w) - (rfl.x + rfl.w)
+        assert left_gap - right_gap < 0.5 && right_gap - left_gap < 0.5
+
+        // Done hides the stripe and shows inline completion text.
+        app.s.reduce_motion = false
+        app.s.refresh = .Done { started_ms: 10_000, until_ms: 11_800, outcome: .UpToDate }
+        let wd = tm_render(app)
+        assert !rf_has_id(wd, refresh_id) && !rf_has_id(wd, stripe_id)
+        assert tm_has_text(wd, "Up to date")
+    }
+
+    // Wide layout with collapsed sidebar also has no toolbar refresh button.
+    let narrow_mail = TmApp { s: rf_shell(4) }
+    narrow_mail.s.vw = 520.0
+    narrow_mail.s.vh = 640.0
+    narrow_mail.s.prefs.layout = .Mail
+    narrow_mail.s.prefs.sidebar = false
+    let nm = tm_render(narrow_mail)
+    assert !rf_has_id(nm, refresh_id)
+}
+
+test "refresh animation stops when the tray stripe is hidden while retaining deadline wakes" {
+    let sd = rf_shell(4)
+    let _ = reduce(mut sd, .CheckMail)
+    assert refresh_stripe_visible(sd) && refresh_animating(sd) && pane_animating(sd)
+
+    // Opening a draft hides the stripe and stops 8 ms redraws.
+    sd.draft.open = true
+    assert !refresh_stripe_visible(sd) && !refresh_animating(sd) && !pane_animating(sd)
+    assert !clock_tick(mut sd, 10_016)
+    let wd = tm_render(TmApp { s: sd.clone() })
+    assert !rf_has_id(wd, tray_id().child("refresh_stripe"))
+
+    // Closing the draft resumes animation immediately.
+    sd.draft.open = false
+    assert refresh_stripe_visible(sd) && pane_animating(sd)
+    assert clock_tick(mut sd, 10_032)
+
+    // Files shelf and modal sheets also hide the stripe and stop animation.
+    sd.shelf.open = true
+    assert !refresh_stripe_visible(sd) && !pane_animating(sd)
+    sd.shelf.open = false
+    sd.prefs_open = true
+    assert !refresh_stripe_visible(sd) && !pane_animating(sd)
+
+    // Deadline wake still fires when the check timeout approaches and clears to Idle.
+    let _ = clock_tick(mut sd, 10_000 + REFRESH_CHECKING_LIFE_MS)
+    assert !sd.notice.on && sd.refresh is .Checking { .. }
+    sd.clock.now_ms = 10_000 + REFRESH_CHECK_TIMEOUT_MS - 40
+    assert refresh_wait(sd, 200) == 40
+    assert clock_tick(mut sd, 10_000 + REFRESH_CHECK_TIMEOUT_MS)
+    assert sd.refresh is .Idle
+}
+
+test "manual CheckMail Closed posts a static deadline-driven Retry notice without 8 ms polling" {
+    let s = rf_shell(3)
+    s.reduce_motion = true
+    let _ = reduce(mut s, .CheckMail)
+    let _ = wire_pop(mut s)
+    s.clock.now_ms = 10_100
+    wire_deliver(mut s, "{\"err\":\"Closed\"}")
+    assert s.net.down && s.refresh is .Idle
+    assert s.notice.on && s.notice.still && s.notice.mood is .Warn
+    assert s.notice.button == "Try again" && s.notice.does is .Retry && s.notice.life_ms == 6_000
+    assert !pane_notice_animating(s) && !pane_animating(s)
+    assert !clock_tick(mut s, 10_200)
+    s.clock.now_ms = 16_020
+    assert refresh_wait(s, 200) == 80
+    assert clock_tick(mut s, 16_100)
+    assert !s.notice.on && refresh_wait(s, 200) == 200
+}
+
+test "scoped FolderRead errors protect active Undo, Warn, and Bad notices without skipping cleanup" {
+    // Immediate wire failure on .FolderRead preserves Undo and clears folder_progress.
+    let s = rf_shell(3)
+    s.list.scope = "a:archive"
+    s.dir.places = [Place { id: "a:archive", name: "Archive", account: "a", role: "archive" }]
+    folder_progress_set(mut s, "a", "Archive", "a:archive", 1, 5)
+    assert s.folder_progress.len() == 1
+    s.say("Archived", .Quiet, "Undo", .Undo, 5_000)
+    request(mut s, .FolderRead { account: "a", folder: "Archive", scope: "a:archive" })
+    let _ = wire_pop(mut s)
+    wire_deliver(mut s, "{\"err\":\"Offline\"}")
+    assert s.folder_progress.len() == 0
+    assert s.notice.on && s.notice.text == "Archived" && s.notice.does is .Undo
+
+    // Deferred FolderDone path (via folder_finished_guarded) preserves Warn and Bad and clears progress.
+    folder_progress_set(mut s, "a", "Archive", "a:archive", 2, 5)
+    s.say("Watch out", .Warn, "", .Nothing, 5_000)
+    folder_finished_guarded(mut s, "a", "Archive", "a:archive", "Offline", "fallback")
+    assert s.folder_progress.len() == 0
+    assert s.notice.on && s.notice.text == "Watch out" && s.notice.mood is .Warn
+
+    folder_progress_set(mut s, "a", "Archive", "a:archive", 2, 5)
+    s.say("Failed", .Bad, "", .Nothing, 5_000)
+    folder_finished_guarded(mut s, "a", "Archive", "a:archive", "Limited", "fallback")
+    assert s.folder_progress.len() == 0
+    assert s.notice.on && s.notice.text == "Failed" && s.notice.mood is .Bad
+
+    // With no active protected notice, the folder warning still surfaces normally.
+    s.notice.on = false
+    folder_finished_guarded(mut s, "a", "Archive", "a:archive", "Offline", "fallback")
+    assert s.notice.on && s.notice.mood is .Warn
+}
+
+test "automatic CheckMail follow-up reads stay silent on Offline while updating connection state" {
+    let s = rf_shell(5)
+    s.rows = [Row { key: Key { account: "a", id: "t1" }, who: "Lina", subject: "Hi" }]
+    s.reader.open = true
+    s.reader.key = Key { account: "a", id: "t1" }
+    s.reader.messages = [Message { id: "m1" }]
+    request(mut s, .CheckMail)
+    assert wire_pop(mut s) == .Some("{\"CheckNow\":null}")
+    wire_deliver(mut s, "{\"err\":\"Offline\"}")
+    assert !s.notice.on && s.net.queue.len() > 0
+
+    // Drain every queued follow-up read (Directory, View, Reader) with Offline, as a faulted host does.
+    let drained: u64 = 0
+    while wire_pop(mut s) is .Some(_) {
+        wire_deliver(mut s, "{\"err\":\"Offline\"}")
+        drained += 1
+    }
+    assert drained >= 3
+    assert s.net.down && s.reader.retry_rich_on_up
+    assert !s.notice.on
+
+    // A foreground request coalescing into a queued quiet Directory promotes it back to non-quiet.
+    let sf = rf_shell(5)
+    request_quiet(mut sf, .Directory)
+    assert sf.net.queue.len() == 1 && sf.net.queue[0].quiet
+    request(mut sf, .Directory)
+    assert sf.net.queue.len() == 1 && !sf.net.queue[0].quiet
+    let _ = wire_pop(mut sf)
+    wire_deliver(mut sf, "{\"err\":\"Offline\"}")
+    assert sf.net.down && sf.notice.on && sf.notice.does is .Retry
+}
+
+test "quiet Reader propagates quiet through ReaderTail and RichBody unless foreground coalesces" {
+    let first_page = r#"{"ok":{"Reader":{"title":"Long","total":250,"next":"c1","messages":[{"header":{"id":"m0","from":{"name":"Lina","address":"lina@example.invalid"},"to":[],"cc":[],"date":1700000000000,"preview":"Old","unread":false,"starred":false,"attachments":[]},"text":"Here","body":"Old","from_me":false}]}}}"#
+    let tail_page = r#"{"ok":{"Reader":{"title":"Long","total":250,"earlier":"m2","messages":[{"header":{"id":"m2","from":{"name":"Lina","address":"lina@example.invalid"},"to":[],"cc":[],"date":1700000002000,"preview":"New","mime":"text/html","unread":false,"starred":false,"attachments":[]},"text":"Here","body":"New","from_me":false}]}}}"#
+
+    // Automatic CheckMail -> quiet Reader with nonempty `next` -> quiet ReaderTail fails Offline silently.
+    let s = rf_shell(5)
+    let key = Key { account: "a", id: "t1" }
+    s.rows = [Row { key: key.clone(), who: "Lina", subject: "Long" }]
+    s.reader.open = true
+    s.reader.key = key.clone()
+    s.reader.messages = [Message { id: "m1" }]
+    request(mut s, .CheckMail)
+    assert wire_pop(mut s) == .Some("{\"CheckNow\":null}")
+    wire_deliver(mut s, "{\"ok\":\"Configured\"}")
+
+    let .Some(r_cmd) = wire_pop_read(mut s) else { assert false; return }
+    assert r_cmd.contains("Reader") && !r_cmd.contains("ReaderTail")
+    wire_deliver_read(mut s, first_page)
+    assert s.reader.tail
+    let saw_quiet_tail = false
+    for q in s.net.queue {
+        if q.kind is .Reader { .. } {
+            assert q.quiet && !q.manual
+            saw_quiet_tail = true
+        }
+    }
+    assert saw_quiet_tail
+
+    let .Some(t_cmd) = wire_pop_read(mut s) else { assert false; return }
+    assert t_cmd.contains("ReaderTail")
+    wire_deliver_read(mut s, "{\"err\":\"Offline\"}")
+    assert s.net.down && s.reader.retry_rich_on_up
+    assert !s.notice.on
+
+    // Quiet ReaderTail landing and requesting RichBody also stays quiet on Offline.
+    let sb = rf_shell(5)
+    sb.reader.open = true
+    sb.reader.key = key.clone()
+    sb.reader.messages = [Message { id: "m1" }]
+    request_quiet(mut sb, .Reader { key: key.clone() })
+    let _ = wire_pop_read(mut sb)
+    wire_deliver_read(mut sb, first_page)
+    let _ = wire_pop_read(mut sb)
+    wire_deliver_read(mut sb, tail_page)
+    let saw_quiet_body = false
+    for q in sb.net.queue {
+        if q.kind is .Find { ask: .Body { .. } } {
+            assert q.quiet && !q.manual
+            saw_quiet_body = true
+        }
+    }
+    assert saw_quiet_body
+    let .Some(b_cmd) = wire_pop_read(mut sb) else { assert false; return }
+    assert b_cmd.contains("RichBody")
+    wire_deliver_read(mut sb, "{\"err\":\"Offline\"}")
+    assert sb.net.down && !sb.notice.on
+
+    // Foreground Reader coalescing AFTER quiet ReaderTail is queued promotes it to non-quiet.
+    let sa = rf_shell(5)
+    sa.reader.open = true
+    sa.reader.key = key.clone()
+    sa.reader.messages = [Message { id: "m1" }]
+    request_quiet(mut sa, .Reader { key: key.clone() })
+    let _ = wire_pop_read(mut sa)
+    wire_deliver_read(mut sa, first_page)
+    assert sa.net.queue.len() == 1 && sa.net.queue[0].quiet
+    request(mut sa, .Reader { key: key.clone() })
+    assert sa.net.queue.len() == 1 && !sa.net.queue[0].quiet
+    let _ = wire_pop_read(mut sa)
+    wire_deliver_read(mut sa, "{\"err\":\"Offline\"}")
+    assert sa.net.down && sa.notice.on && sa.notice.does is .Retry
+
+    // Foreground Reader already queued BEFORE quiet Reader returns `next` stays non-quiet.
+    let sp = rf_shell(5)
+    sp.reader.open = true
+    sp.reader.key = key.clone()
+    sp.reader.messages = [Message { id: "m1" }]
+    request_quiet(mut sp, .Reader { key: key.clone() })
+    let _ = wire_pop_read(mut sp)
+    request(mut sp, .Reader { key: key.clone() })
+    wire_deliver_read(mut sp, first_page)
+    assert sp.net.queue.len() == 1 && !sp.net.queue[0].quiet
+    let _ = wire_pop_read(mut sp)
+    wire_deliver_read(mut sp, "{\"err\":\"Offline\"}")
+    assert sp.net.down && sp.notice.on && sp.notice.does is .Retry
+}
+
+test "manual refresh follow-up View, Reader, and ReaderTail failures post static Retry notices" {
+    let first_page = r#"{"ok":{"Reader":{"title":"Long","total":250,"next":"c1","messages":[{"header":{"id":"m0","from":{"name":"Lina","address":"lina@example.invalid"},"to":[],"cc":[],"date":1700000000000,"preview":"Old","unread":false,"starred":false,"attachments":[]},"text":"Here","body":"Old","from_me":false}]}}}"#
+    let key = Key { account: "a", id: "t1" }
+
+    // Snapshot View fails Offline before Directory answers (populated inbox, reduce_motion on).
+    let sv = rf_shell(5)
+    sv.reduce_motion = true
+    sv.rows = [Row { key: key.clone(), who: "Lina", subject: "Hi" }]
+    let _ = reduce(mut sv, .CheckMail)
+    assert wire_pop(mut sv) == .Some(RF_MANUAL_ALL)
+    sv.clock.now_ms = 10_050
+    wire_deliver(mut sv, "{\"ok\":\"Configured\"}")
+    assert sv.refresh is .AwaitingDir { .. }
+    let .Some(v_cmd) = wire_pop_read(mut sv) else { assert false; return }
+    assert v_cmd.contains("View")
+    sv.clock.now_ms = 10_100
+    wire_deliver_read(mut sv, "{\"err\":\"Offline\"}")
+    assert sv.net.down && sv.refresh is .Idle
+    assert sv.notice.on && sv.notice.still && sv.notice.mood is .Warn
+    assert sv.notice.button == "Try again" && sv.notice.does is .Retry && sv.notice.life_ms == 6_000
+    assert !pane_notice_animating(sv) && !pane_animating(sv)
+    assert !clock_tick(mut sv, 10_200)
+    sv.clock.now_ms = 16_020
+    assert refresh_wait(sv, 200) == 80
+    assert clock_tick(mut sv, 16_100)
+    assert !sv.notice.on && refresh_wait(sv, 200) == 200
+
+    // Snapshot Reader fails Offline before Directory answers (cached messages, reduce_motion on).
+    let sr = rf_shell(5)
+    sr.reduce_motion = true
+    sr.rows = [Row { key: key.clone(), who: "Lina", subject: "Hi" }]
+    sr.reader.open = true
+    sr.reader.key = key.clone()
+    sr.reader.messages = [Message { id: "m1" }]
+    let _ = reduce(mut sr, .CheckMail)
+    let _ = wire_pop(mut sr)
+    wire_deliver(mut sr, "{\"ok\":\"Configured\"}")
+    let .Some(r_cmd) = wire_pop_read(mut sr) else { assert false; return }
+    assert r_cmd.contains("Reader")
+    sr.clock.now_ms = 10_100
+    wire_deliver_read(mut sr, "{\"err\":\"Offline\"}")
+    assert sr.net.down && sr.refresh is .Idle
+    assert sr.notice.on && sr.notice.still && sr.notice.does is .Retry
+    assert !pane_notice_animating(sr) && !pane_animating(sr)
+
+    // ReaderTail continuation of manual refresh fails Offline even after Directory completes to Idle.
+    let st = rf_shell(5)
+    st.quiet.loaded = true
+    st.rows = [Row { key: key.clone(), who: "Lina", subject: "Long" }]
+    st.reader.open = true
+    st.reader.key = key.clone()
+    st.reader.messages = [Message { id: "m1" }]
+    let _ = reduce(mut st, .CheckMail)
+    let _ = wire_pop(mut st)
+    wire_deliver(mut st, "{\"ok\":\"Configured\"}")
+    let .Some(rt_first) = wire_pop_read(mut st) else { assert false; return }
+    assert rt_first.contains("Reader")
+    wire_deliver_read(mut st, first_page)
+    assert st.reader.tail
+    let .Some(d_cmd) = wire_pop_main(mut st, true) else { assert false; return }
+    assert d_cmd.contains("Directory")
+    st.clock.now_ms = 10_000 + REFRESH_MIN_MS + 100
+    wire_deliver(mut st, rf_dir_json(5))
+    assert st.refresh is .Done { .. } && !refresh_active(st)
+    let .Some(rt_tail) = wire_pop_read(mut st) else { assert false; return }
+    assert rt_tail.contains("ReaderTail")
+    wire_deliver_read(mut st, "{\"err\":\"Offline\"}")
+    assert st.net.down && st.refresh is .Idle
+    assert st.notice.on && st.notice.still && st.notice.does is .Retry
+    assert !pane_notice_animating(st) && !pane_animating(st)
+
+    // An active Undo notice is neither overwritten nor flipped to `still` by a manual follow-up failure.
+    let su = rf_shell(5)
+    su.rows = [Row { key: key.clone(), who: "Lina", subject: "Hi" }]
+    let _ = reduce(mut su, .CheckMail)
+    let _ = wire_pop(mut su)
+    wire_deliver(mut su, "{\"ok\":\"Configured\"}")
+    su.say("Archived", .Quiet, "Undo", .Undo, 5_000)
+    assert !su.notice.still
+    let _ = wire_pop_read(mut su)
+    wire_deliver_read(mut su, "{\"err\":\"Offline\"}")
+    assert su.net.down && su.refresh is .Idle
+    assert su.notice.on && !su.notice.still && su.notice.text == "Archived" && su.notice.does is .Undo
+}
+
+test "refresh origin survives Directory RichBody retry, Stale wire_retry, and multi-page Find.Step walks" {
+    let key = Key { account: "a", id: "t1" }
+
+    // 1a. Quiet RichBody fails Offline, then quiet Directory clears net.down and retries RichBody quietly.
+    let sd = rf_shell(5)
+    sd.quiet.loaded = true
+    sd.reader.open = true
+    sd.reader.key = key.clone()
+    sd.reader.messages = [Message { id: "m1", open: true, state: TextState.Here, rich_state: RichState.Loading }]
+    request_quiet(mut sd, .Directory)
+    request_quiet(mut sd, .Find { ask: .Body { key: key.clone(), message: "m1" } })
+    let .Some(b1) = wire_pop_read(mut sd) else { assert false; return }
+    assert b1.contains("RichBody")
+    wire_deliver_read(mut sd, "{\"err\":\"Offline\"}")
+    assert sd.net.down && sd.reader.retry_rich_on_up && !sd.notice.on
+    let .Some(d1) = wire_pop(mut sd) else { assert false; return }
+    assert d1.contains("Directory")
+    wire_deliver(mut sd, rf_dir_json(5))
+    assert !sd.net.down
+    assert sd.net.queue.len() == 1 && sd.net.queue[0].kind is .Find { ask: .Body { .. } }
+    assert sd.net.queue[0].quiet && !sd.net.queue[0].manual
+    let _ = wire_pop_read(mut sd)
+    wire_deliver_read(mut sd, "{\"err\":\"Offline\"}")
+    assert sd.net.down && !sd.notice.on
+
+    // 1b. Manual Directory recovery retries RichBody with manual origin -> static Retry notice on second Offline.
+    let sdm = rf_shell(5)
+    sdm.quiet.loaded = true
+    sdm.reduce_motion = true
+    sdm.net.down = true
+    sdm.reader.open = true
+    sdm.reader.key = key.clone()
+    sdm.reader.retry_rich_on_up = true
+    sdm.reader.messages = [Message { id: "m1", open: true, state: TextState.Here, rich_state: RichState.Failed }]
+    request_manual(mut sdm, .Directory)
+    let _ = wire_pop(mut sdm)
+    wire_deliver(mut sdm, rf_dir_json(5))
+    assert !sdm.net.down
+    assert sdm.net.queue.len() == 1 && sdm.net.queue[0].manual && !sdm.net.queue[0].quiet
+    let _ = wire_pop_read(mut sdm)
+    wire_deliver_read(mut sdm, "{\"err\":\"Offline\"}")
+    assert sdm.net.down && sdm.notice.on && sdm.notice.still && sdm.notice.does is .Retry
+    assert !pane_notice_animating(sdm) && !pane_animating(sdm)
+
+    // 2a. Stale on a quiet automatic mark-read keeps the retry's Directory quiet (both new and coalesced).
+    let sm = rf_shell(5)
+    request_quiet(mut sm, .Mail { key: key.clone(), verb: .Read { on: true }, ticket: 0 })
+    request_quiet(mut sm, .Directory)
+    let _ = wire_pop(mut sm)
+    wire_deliver(mut sm, "{\"err\":\"Stale\"}")
+    assert sm.net.queue[0].kind is .Directory && sm.net.queue[0].quiet && !sm.net.queue[0].manual
+    let _ = wire_pop(mut sm)
+    wire_deliver(mut sm, "{\"err\":\"Offline\"}")
+    assert sm.net.down && !sm.notice.on
+
+    let sm_new = rf_shell(5)
+    request_quiet(mut sm_new, .Mail { key: key.clone(), verb: .Read { on: true }, ticket: 0 })
+    let _ = wire_pop(mut sm_new)
+    wire_deliver(mut sm_new, "{\"err\":\"Stale\"}")
+    assert sm_new.net.queue[0].kind is .Directory && sm_new.net.queue[0].quiet && !sm_new.net.queue[0].manual
+
+    // 2b. Stale on a manual automatic mark-read keeps the retry's Directory manual -> static Retry notice.
+    let smm = rf_shell(5)
+    smm.reduce_motion = true
+    request_manual(mut smm, .Mail { key: key.clone(), verb: .Read { on: true }, ticket: 0 })
+    let _ = wire_pop(mut smm)
+    wire_deliver(mut smm, "{\"err\":\"Stale\"}")
+    assert smm.net.queue[0].kind is .Directory && smm.net.queue[0].manual && !smm.net.queue[0].quiet
+    let _ = wire_pop(mut smm)
+    wire_deliver(mut smm, "{\"err\":\"Offline\"}")
+    assert smm.net.down && smm.notice.on && smm.notice.still && smm.notice.does is .Retry
+    assert !pane_notice_animating(smm) && !pane_animating(smm)
+
+    // 3a. Quiet ReaderTail -> 1st Find.Step -> 2nd Find.Step stays quiet on Offline (and on Stale retry).
+    let tail_m3 = r#"{"ok":{"Reader":{"title":"Long","total":500,"earlier":"m3","messages":[{"header":{"id":"m3","from":{"name":"Lina","address":"lina@example.invalid"},"to":[],"cc":[],"date":1700000003000,"preview":"3","unread":false,"starred":false,"attachments":[]},"text":"Here","body":"3","from_me":false}]}}}"#
+    let page_m2 = r#"{"ok":{"Reader":{"title":"Long","total":500,"earlier":"m2","messages":[{"header":{"id":"m2","from":{"name":"Lina","address":"lina@example.invalid"},"to":[],"cc":[],"date":1700000002000,"preview":"2","unread":false,"starred":false,"attachments":[]},"text":"Here","body":"2","from_me":false}]}}}"#
+    let page_old = r#"{"ok":{"Reader":{"title":"Long","total":500,"earlier":"","messages":[{"header":{"id":"m_old","from":{"name":"Lina","address":"lina@example.invalid"},"to":[],"cc":[],"date":1699999990000,"preview":"old","mime":"text/html","unread":false,"starred":false,"attachments":[]},"text":"Here","body":"old","from_me":false}]}}}"#
+
+    let sw = rf_shell(5)
+    sw.reader.open = true
+    sw.reader.tail = true
+    sw.reader.key = key.clone()
+    sw.find.target = "m_old"
+    sw.find.reading = key.clone()
+    sw.find.landed = true
+    sw.find.target_ms = 1699999990000
+    request_quiet(mut sw, .Reader { key: key.clone() })
+    let _ = wire_pop_read(mut sw)
+    wire_deliver_read(mut sw, tail_m3)
+    assert sw.net.queue.len() == 1 && sw.net.queue[0].kind is .Find { ask: .Step { .. } }
+    assert sw.net.queue[0].quiet && !sw.net.queue[0].manual
+    let _ = wire_pop(mut sw)
+    wire_deliver(mut sw, page_m2)
+    assert sw.net.queue.len() == 1 && sw.net.queue[0].kind is .Find { ask: .Step { .. } }
+    assert sw.net.queue[0].quiet && !sw.net.queue[0].manual
+
+    // Clone before failing to also check landing on m_old (RichBody) and Stale (Reader).
+    let sw_land = sw.clone()
+    let sw_stale = sw.clone()
+
+    let _ = wire_pop(mut sw)
+    wire_deliver(mut sw, "{\"err\":\"Offline\"}")
+    assert sw.net.down && !sw.notice.on
+
+    let _ = wire_pop(mut sw_land)
+    wire_deliver(mut sw_land, page_old)
+    assert sw_land.net.queue.len() == 1 && sw_land.net.queue[0].kind is .Find { ask: .Body { .. } }
+    assert sw_land.net.queue[0].quiet && !sw_land.net.queue[0].manual
+    let _ = wire_pop_read(mut sw_land)
+    wire_deliver_read(mut sw_land, "{\"err\":\"Offline\"}")
+    assert sw_land.net.down && !sw_land.notice.on
+
+    let _ = wire_pop(mut sw_stale)
+    wire_deliver(mut sw_stale, "{\"err\":\"Stale\"}")
+    assert sw_stale.net.queue.len() == 1 && sw_stale.net.queue[0].kind is .Reader { .. }
+    assert sw_stale.net.queue[0].quiet && !sw_stale.net.queue[0].manual
+
+    // 3b. Manual ReaderTail -> 1st Find.Step -> 2nd Find.Step keeps manual origin -> static Retry notice.
+    let swm = rf_shell(5)
+    swm.reduce_motion = true
+    swm.reader.open = true
+    swm.reader.tail = true
+    swm.reader.key = key.clone()
+    swm.find.target = "m_old"
+    swm.find.reading = key.clone()
+    swm.find.landed = true
+    swm.find.target_ms = 1699999990000
+    request_manual(mut swm, .Reader { key: key.clone() })
+    let _ = wire_pop_read(mut swm)
+    wire_deliver_read(mut swm, tail_m3)
+    let _ = wire_pop(mut swm)
+    wire_deliver(mut swm, page_m2)
+    assert swm.net.queue.len() == 1 && swm.net.queue[0].manual && !swm.net.queue[0].quiet
+    let _ = wire_pop(mut swm)
+    wire_deliver(mut swm, "{\"err\":\"Offline\"}")
+    assert swm.net.down && swm.notice.on && swm.notice.still && swm.notice.does is .Retry
+    assert !pane_notice_animating(swm) && !pane_animating(swm)
+}
+
+test "single-thread Changed echo preserves quiet and manual origin on Directory" {
+    let key = Key { account: "a1", id: "t1" }
+    let changed = "{\"type\":\"notice\",\"notice\":{\"Changed\":{\"revision\":9,\"threads\":[{\"account\":\"a1\",\"id\":\"t1\"}]}}}"
+
+    // Quiet auto-mark-read echo keeps Directory quiet (and does not promote an existing quiet Directory).
+    let sq = rf_shell(5)
+    request_quiet(mut sq, .Mail { key: key.clone(), verb: .Read { on: true }, ticket: 0 })
+    assert wire_pop(mut sq) is .Some(_)
+    wire_deliver(mut sq, "{\"ok\":{\"Action\":1}}")
+    request_quiet(mut sq, .Directory)
+    notice(mut sq, changed)
+    assert sq.net.echoes.len() == 0
+    assert sq.net.queue.len() == 1 && sq.net.queue[0].kind is .Directory
+    assert sq.net.queue[0].quiet && !sq.net.queue[0].manual
+    assert wire_pop(mut sq) is .Some(_)
+    wire_deliver(mut sq, "{\"err\":\"Offline\"}")
+    assert sq.net.down && !sq.notice.on
+
+    // Manual refresh auto-mark-read echo keeps manual origin so Offline produces a static Retry notice.
+    let sm = rf_shell(5)
+    sm.reduce_motion = true
+    request_manual(mut sm, .Mail { key: key.clone(), verb: .Read { on: true }, ticket: 0 })
+    assert wire_pop(mut sm) is .Some(_)
+    wire_deliver(mut sm, "{\"ok\":{\"Action\":2}}")
+    notice(mut sm, changed)
+    assert sm.net.echoes.len() == 0
+    assert sm.net.queue.len() == 1 && sm.net.queue[0].kind is .Directory
+    assert sm.net.queue[0].manual && !sm.net.queue[0].quiet
+    assert wire_pop(mut sm) is .Some(_)
+    wire_deliver(mut sm, "{\"err\":\"Offline\"}")
+    assert sm.net.down && sm.notice.on && sm.notice.still && sm.notice.does is .Retry
+    assert !pane_notice_animating(sm) && !pane_animating(sm)
+}

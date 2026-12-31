@@ -115,6 +115,7 @@ pub struct MailList {
 pub struct Account {
     google: bool = false
     skipped: u64 = 0
+    messages: u64 = 0
     trouble: Option<post.AccountTrouble> = .None
     imap: bool = false
     owner: str = ""
@@ -545,6 +546,11 @@ pub struct Notice {
     account: str = ""
     born_ms: u64 = 0
     life_ms: u64 = 4000
+    /// Static status notice: no shrinking countdown bar; expires on deadline without 8 ms polling.
+    still: bool = false
+    /// Non-empty only for quiet, non-actionable manual-refresh fallback notices; stores the
+    /// matching compact inline band label so the notice hides whenever the band fits it.
+    refresh_label: str = ""
 }
 
 @derive(Copy, Eq)
@@ -733,6 +739,20 @@ pub struct Req {
     epoch: u64 = 0
     /// Times it was asked again after `Stale` or `Full`.
     tries: u8 = 0
+    /// Monotonic enqueue/coalesce sequence assigned by `request_enqueue`.
+    seq: u64 = 0
+    /// True for user-initiated checks (`Act.CheckMail` / `Act.CheckAccount`) and their follow-up
+    /// reads, preserved across coalescing so retry notices stay static and deadline-driven.
+    manual: bool = false
+    /// True when queued solely by a silent background refresh; cleared if a foreground request coalesces.
+    quiet: bool = false
+}
+
+/// One expected single-thread `Changed` echo and the origin flags of the write that caused it.
+pub struct Echo {
+    key: Key = Key {}
+    manual: bool = false
+    quiet: bool = false
 }
 
 /// The request side: a FIFO and the one request in flight. wire.blood owns the behaviour.
@@ -745,6 +765,7 @@ pub struct Net {
     revision: u64 = 0
     sent: u64 = 0
     answered: u64 = 0
+    next_seq: u64 = 1
     /// The held message's operation id while its Undo can still be asked; 0 otherwise. Its
     /// ticket orders it among the mail actions Z takes back, newest first. `held_draft` is the
     /// draft it was made from: while it is held that draft can't be opened or changed, and it
@@ -756,7 +777,7 @@ pub struct Net {
     held_signature: str = ""
     /// Conversations whose change we asked for and whose `Changed` notice is still to come: that
     /// notice is our own echo, already shown, and asks for no reload of the list.
-    echoes: Vec<Key> = []
+    echoes: Vec<Echo> = []
     /// The service said `stopped`, or the last answer was `Closed` or `Offline`.
     down: bool = false
 }
@@ -912,6 +933,12 @@ pub struct Shell {
     file: FileStep = .Idle
     palette: Palette = Palette {}
     notice: Notice = Notice {}
+    /// Visible lifecycle of a manual check-mail request (refresh_ui.blood).
+    refresh: RefreshPhase = .Idle
+    /// Cached host-measured inline band fit for the active refresh fallback notice (refresh_ui.blood).
+    refresh_fit: RefreshFit = RefreshFit {}
+    /// Mirror of the scene's Reduce Motion preference, kept in sync by `prepare`.
+    reduce_motion: bool = false
     /// Scheduled mail and the outbox (outgoing.blood).
     out: Outgoing = Outgoing {}
     /// Files, the attachment browser, while it is open (shelf.blood).

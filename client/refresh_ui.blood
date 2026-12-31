@@ -1,0 +1,698 @@
+/// Manual check-mail feedback: a closed lifecycle ADT (`RefreshPhase`), a 2 px monochrome
+/// indeterminate tray-edge stripe (`ui_refresh_stripe`), inline band status wording, and static
+/// non-clobbering fallback notices when the inline band is hidden.
+///
+/// Only user-initiated `Act.CheckMail` and `Act.CheckAccount` (`Req.manual == true`) enter
+/// `Checking`; automatic background `request(mut s, .CheckMail)` calls stay silent and never
+/// cancel a queued manual check. Completion status (`Done`) and fallback notices
+/// (`Notice.still = true`) expire on a single deadline so neither `Idle`, `Done`, nor Reduce
+/// Motion keeps the 8 ms animation loop awake.
+namespace crypt
+
+/// Shortest time a manual refresh stays visibly active so fast checks show one clear sweep.
+pub const REFRESH_MIN_MS: u64 = 650
+/// Duration of one indeterminate sweep of the tray-edge hairline stripe.
+pub const REFRESH_SWEEP_MS: u64 = 1_050
+/// Height of the tray-edge hairline stripe in points.
+pub const REFRESH_STRIPE_H: f32 = 2.0
+/// Lifetime of the inline band completion status (`Up to date`, `N new`, `Syncing…`).
+pub const REFRESH_DONE_INLINE_MS: u64 = 1_800
+/// Upper bound on the in-progress fallback notice lifetime; replaced or cleared when the check ends.
+pub const REFRESH_CHECKING_LIFE_MS: u64 = 15_000
+/// Lifetime of the quiet fallback completion notice (shown only when the inline band is hidden).
+pub const REFRESH_DONE_LIFE_MS: u64 = 2_400
+/// Lost-reply deadline for a manual `CheckMail` / `CheckAccount` request.
+pub const REFRESH_CHECK_TIMEOUT_MS: u64 = 60_000
+/// Lost-reply deadline for the post-check `Directory` read.
+pub const REFRESH_DIR_TIMEOUT_MS: u64 = 15_000
+pub const REFRESH_CHECKING_TEXT: str = "Checking for new mail…"
+pub const REFRESH_BAND_TEXT: str = "Checking…"
+
+/// Outcome of a finished manual mail check.
+@derive(Copy, Eq)
+pub enum RefreshResult {
+    UpToDate
+    NewMail { count: u64 }
+    Queued
+}
+
+/// Cached host-measured inline band fit for the active refresh fallback notice.
+@derive(Copy, Eq)
+pub struct RefreshFit {
+    key: u64 = 0
+    fits: bool = false
+}
+
+/// Lifecycle of a user-initiated mail check.
+@derive(Copy, Eq)
+pub enum RefreshPhase {
+    Idle
+    Checking { started_ms: u64, deadline_ms: u64, before_msgs: u64, owned_notice: bool }
+    AwaitingDir {
+        started_ms: u64
+        entered_ms: u64
+        deadline_ms: u64
+        before_msgs: u64
+        queued: bool
+        owned_notice: bool
+        min_until_ms: u64
+        dir_seq: u64
+    }
+    Holding { started_ms: u64, until_ms: u64, outcome: RefreshResult }
+    Done { started_ms: u64, until_ms: u64, outcome: RefreshResult }
+}
+
+fn refresh_add_ms(base: u64, delta: u64) -> u64 {
+    if std.u64.MAX - base < delta { std.u64.MAX } else { base + delta }
+}
+
+fn refresh_clamp_wait(now_ms: u64, start_ms: u64, due_ms: u64, most: u64) -> u64 {
+    if now_ms < start_ms || now_ms >= due_ms { return 1 }
+    std.num.min<u64>(most, due_ms - now_ms)
+}
+
+/// Total stored messages across all accounts in the last loaded `Directory`.
+pub fn refresh_total_messages(s: Shell) -> u64 {
+    let total: u64 = 0
+    for a in s.dir.accounts {
+        total = refresh_add_ms(total, a.messages)
+    }
+    total
+}
+
+/// Horizontal inset from each side of the tray so the 2 px stripe stays inside the 1 px border
+/// and never pokes past rounded top corners.
+pub fn refresh_stripe_inset(layout: UiKind) -> f32 {
+    match layout {
+        .Classic => 1.0
+        .Mail => R_KEY
+        .Zen => R_TRAY
+    }
+}
+
+fn refresh_stripe_track_w(s: Shell, width: f32) -> f32 {
+    if !(width > 0.0) || !(width < 1.0e30) { return 0.0 }
+    ui.nonneg_f32(width - 2.0 * refresh_stripe_inset(s.prefs.layout))
+}
+
+/// Whether a manual refresh is currently in flight, awaiting its `Directory`, or in its brief hold.
+/// False during `Idle` and `Done`.
+pub fn refresh_active(s: Shell) -> bool {
+    s.refresh is .Checking { .. } || s.refresh is .AwaitingDir { .. } || s.refresh is .Holding { .. }
+}
+
+/// Whether the tray-edge refresh stripe is rendered when active in the current frame.
+pub fn refresh_stripe_visible(s: Shell) -> bool {
+    if s.draft.open || shelf_showing(s) || reader_preview_up(s) || pane_sheet_up(s) { return false }
+    let m = metrics(s)
+    refresh_stripe_track_w(s, m.tray.w) > 0.0
+}
+
+/// Whether the active layout is in a mode that draws its inline unread/status band at all
+/// (before checking whether the status text actually fits in the current width).
+pub fn refresh_band_open(s: Shell) -> bool {
+    if s.draft.open || s.search.open || shelf_showing(s) || reader_preview_up(s) || s.prefs_open {
+        return false
+    }
+    let m = metrics(s)
+    !(s.reader.open && !m.split)
+}
+
+/// Actual priority-selected band label to measure for fit and cache invalidation. Uses
+/// `ui_band_issue` first so higher-priority account trouble (e.g. `"Offline"` fitting where
+/// `"Up to date"` would not) suppresses a contradictory refresh fallback toast.
+fn refresh_band_issue_for_fit(s: Shell) -> str {
+    let (_, issue) = ui_band_issue(s)
+    if issue != "" { return issue }
+    if s.notice.on && s.notice.refresh_label != "" { return s.notice.refresh_label.clone() }
+    REFRESH_BAND_TEXT
+}
+
+/// Whether `RefreshPhase.Done` drives an open band (not in a full-pane reader/closed band or
+/// superseded by account trouble / offline status). Intentionally ignores text fit so expiry
+/// still wakes and repaints to restore a shorter unread label (e.g. "All read") when the `Done`
+/// label itself was dropped for width.
+fn refresh_done_inline_visible(s: Shell) -> bool {
+    ui_band_issue(s).0 is .None && refresh_band_open(s)
+}
+
+fn refresh_classic_title(s: Shell) -> str {
+    let raw = if s.list.title != "" { s.list.title.clone() } else { "Inbox" }
+    date_jump_place(s, raw, true, 180.0)
+}
+
+fn refresh_text_w_host(sh: ui.Window, text: str, f: ui.Font) -> f32 needs { ui.WindowHost } {
+    if text.len() == 0 { return 0.0 }
+    let pt = f.effective_pt()
+    let got = if emoji_in(text) {
+        sh.measure_text(emoji_set(text, pt).words, pt, f.face, "")
+    } else {
+        sh.measure_text(text, pt, f.face, "")
+    }
+    let raw = if got > 0.0 { got } else { pane_guess_w(text, pt) }
+    ceil_pt(raw)
+}
+
+fn refresh_text_w_guess(text: str, f: ui.Font) -> f32 {
+    if text.len() == 0 { return 0.0 }
+    ceil_pt(pane_guess_w(text, f.effective_pt()))
+}
+
+fn refresh_tab_w_of(layout: UiKind, name_w: f32) -> f32 {
+    match layout {
+        .Classic => std.num.min<f32>(CL_TAB_MAX, std.num.max<f32>(54.0, name_w + 24.0))
+        .Mail => std.num.min<f32>(MAIL_TAB_MAX, std.num.max<f32>(64.0, name_w + 28.0))
+        .Zen => std.num.min<f32>(BAND_TAB_MAX, std.num.max<f32>(58.0, name_w + 28.0))
+    }
+}
+
+fn refresh_tab_font(layout: UiKind) -> ui.Font {
+    match layout {
+        .Classic => font_mid(PT_META, ui.FACE_MEDIUM)
+        .Mail | .Zen => font_mid(PT_CONTROL, ui.FACE_REGULAR)
+    }
+}
+
+fn refresh_issue_font(layout: UiKind) -> ui.Font {
+    match layout {
+        .Classic | .Mail => font(PT_META, ui.FACE_REGULAR)
+        .Zen => font(PT_CONTROL, ui.FACE_REGULAR)
+    }
+}
+
+fn refresh_tabs_base_w(layout: UiKind, n: u64) -> f32 {
+    if n == 0 { return 0.0 }
+    match layout {
+        .Classic => 2.0 * CL_TAB_INSET + (n - 1).to_f32() * CL_TAB_SEP
+        .Mail => 0.0
+        .Zen => 2.0 * BAND_INSET + (n - 1).to_f32() * BAND_SEP
+    }
+}
+
+/// Exact fit check shared across all three layouts using the same pure width plans as
+/// `ui_classic_band`, `ui_mail_tabs`, and `band_mail`.
+fn refresh_band_fits_measured(s: Shell, m: Metrics, n: u64, title_text_w: f32,
+    issue_text_w: f32, tabs_w: f32, picker_w: f32) -> bool {
+    match s.prefs.layout {
+        .Classic => {
+            let need = issue_text_w + UI_STATUS_ISSUE_PAD
+            let p = ui_classic_band_plan(s, m, n, tabs_w, picker_w, title_text_w, need, true)
+            p.unread_room >= need
+        }
+        .Mail => {
+            let inner_w = ui.nonneg_f32(m.tray.w - 24.0)
+            let need = issue_text_w + UI_STATUS_ISSUE_PAD
+            ui_mail_unread_room(inner_w, n, tabs_w, picker_w, need, true) >= need
+        }
+        .Zen => {
+            let inset: f32 = if m.tray.w >= 460.0 { 16.0 } else { 4.0 }
+            let extra = ui.nonneg_f32(s.controls_end - (m.tray.x + inset))
+            let base_right = ui.nonneg_f32(m.width - m.tray.x - m.tray.w + inset)
+            let trail_extra = ui.nonneg_f32(s.controls_trail - base_right)
+            let available = ui.nonneg_f32(m.tray.w - 2.0 * inset)
+            let actions: f32 = if m.split && s.reader.open && !s.picking() { 182.0 } else { 0.0 }
+            let trail = actions + PANE_KEY
+            let side = ui.nonneg_f32((available - tabs_w) / 2.0)
+            let raw_shared = ui.nonneg_f32(available - extra - trail_extra - trail)
+            let lead_min = issue_text_w + 13.0
+            let (_, lead, lead_pad, _, _) =
+                band_mail_lead_plan(n, side, extra, trail, trail_extra, raw_shared, picker_w, lead_min, lead_min)
+            ui.nonneg_f32(lead - lead_pad) >= lead_min
+        }
+    }
+}
+
+fn refresh_q16(x: f32) -> u64 {
+    if !(x > 0.0) { return 0 }
+    let clamped = std.num.min<f32>(x, 100_000.0)
+    (clamped * 16.0).to_u64()
+}
+
+fn refresh_fit_key(s: Shell, m: Metrics, tabs: Vec<BandTab>, issue: str) -> u64 {
+    let layout_tag: u64 = match s.prefs.layout { .Zen => 1, .Classic => 2, .Mail => 3 }
+    let flags: u64 = layout_tag
+        | (if m.split { 8 } else { 0 })
+        | (if m.nav > 0.0 { 16 } else { 0 })
+        | (if s.reader.open { 32 } else { 0 })
+        | (if s.picking() { 64 } else { 0 })
+        | (if nav_writes(s) { 128 } else { 0 })
+    let h = std.hash.mix64(flags ^ (refresh_q16(m.width) << 16) ^ (refresh_q16(m.tray.w) << 40))
+    h = std.hash.mix64(h ^ refresh_q16(s.controls_end) ^ (refresh_q16(s.controls_trail) << 24) ^ (s.prefs.text_size.milli() << 48))
+    h = std.hash.mix64(h ^ issue.hash() ^ (tabs.len() << 32))
+    if s.prefs.layout is .Classic {
+        h = std.hash.mix64(h ^ refresh_classic_title(s).hash())
+    }
+    for t in tabs {
+        h = std.hash.mix64(h ^ t.name.hash() ^ (if t.on { 1 } else { 0 }))
+    }
+    h | 1
+}
+
+/// Exact draw-time check using `View.measure_text` (`text_w`): true when the active layout's
+/// inline band is open AND actually fits the refresh status without dropping or clipping it.
+pub fn refresh_band_visible_view(mut v: ui.View<Act>, s: Shell) -> bool {
+    if !refresh_band_open(s) { return false }
+    let m = metrics(s)
+    let layout = s.prefs.layout
+    let tabs = tabs_list(s)
+    let n = tabs.len()
+    let issue = refresh_band_issue_for_fit(s)
+    let issue_w = text_w(mut v, issue, refresh_issue_font(layout))
+    let title_w: f32 = if layout is .Classic {
+        text_w(mut v, refresh_classic_title(s), font(PT_TAB, ui.FACE_SEMIBOLD))
+    } else { 0.0 }
+    let tf = refresh_tab_font(layout)
+    let tabs_w = refresh_tabs_base_w(layout, n)
+    for t in tabs { tabs_w = tabs_w + refresh_tab_w_of(layout, text_w(mut v, t.name, tf)) }
+    let picker_w: f32 = if n > 0 { band_picker_width(mut v, s, tabs) } else { 0.0 }
+    refresh_band_fits_measured(s, m, n, title_w, issue_w, tabs_w, picker_w)
+}
+
+/// Syncs `s.refresh_fit` with exact host font measurement during `prepare` when a refresh
+/// fallback notice is active and the inline band is open. Returns true when visibility flipped.
+pub fn refresh_fit_sync(mut s: Shell, sh: ui.Window) -> bool needs { ui.WindowHost } {
+    if !refresh_is_fallback_notice(s.notice) || !refresh_band_open(s) { return false }
+    let m = metrics(s)
+    let layout = s.prefs.layout
+    let tabs = tabs_list(s)
+    let issue = refresh_band_issue_for_fit(s)
+    let key = refresh_fit_key(s, m, tabs, issue)
+    if s.refresh_fit.key == key { return false }
+    let n = tabs.len()
+    let issue_w = refresh_text_w_host(sh, issue, refresh_issue_font(layout))
+    let title_w: f32 = if layout is .Classic {
+        refresh_text_w_host(sh, refresh_classic_title(s), font(PT_TAB, ui.FACE_SEMIBOLD))
+    } else { 0.0 }
+    let tf = refresh_tab_font(layout)
+    let tabs_w = refresh_tabs_base_w(layout, n)
+    for t in tabs { tabs_w = tabs_w + refresh_tab_w_of(layout, refresh_text_w_host(sh, t.name, tf)) }
+    let picker_w: f32 = if n > 0 {
+        refresh_text_w_host(sh, band_picker_name(s, tabs), font(PT_CONTROL, ui.FACE_REGULAR)) + 45.0
+    } else { 0.0 }
+    let fits = refresh_band_fits_measured(s, m, n, title_w, issue_w, tabs_w, picker_w)
+    let changed = s.refresh_fit.key == 0 || s.refresh_fit.fits != fits
+    s.refresh_fit = RefreshFit { key, fits }
+    changed
+}
+
+/// View-less check matching `refresh_band_visible_view`: uses the host-measured `s.refresh_fit`
+/// snapshot when current, falling back to `pane_guess_w` before `prepare` has run.
+pub fn refresh_band_visible(s: Shell) -> bool {
+    if !refresh_band_open(s) { return false }
+    let m = metrics(s)
+    let layout = s.prefs.layout
+    let tabs = tabs_list(s)
+    let issue = refresh_band_issue_for_fit(s)
+    let key = refresh_fit_key(s, m, tabs, issue)
+    if s.refresh_fit.key == key { return s.refresh_fit.fits }
+    let n = tabs.len()
+    let issue_w = refresh_text_w_guess(issue, refresh_issue_font(layout))
+    let title_w: f32 = if layout is .Classic {
+        refresh_text_w_guess(refresh_classic_title(s), font(PT_TAB, ui.FACE_SEMIBOLD))
+    } else { 0.0 }
+    let tf = refresh_tab_font(layout)
+    let tabs_w = refresh_tabs_base_w(layout, n)
+    for t in tabs { tabs_w = tabs_w + refresh_tab_w_of(layout, refresh_text_w_guess(t.name, tf)) }
+    let picker_w: f32 = if n > 0 {
+        refresh_text_w_guess(band_picker_name(s, tabs), font(PT_CONTROL, ui.FACE_REGULAR)) + 45.0
+    } else { 0.0 }
+    refresh_band_fits_measured(s, m, n, title_w, issue_w, tabs_w, picker_w)
+}
+
+/// Whether the refresh stripe needs continuous animation frames. False during `Idle` and `Done`,
+/// when the stripe is hidden, or under Reduce Motion (where `refresh_wait` still wakes on the
+/// phase or notice deadline).
+pub fn refresh_animating(s: Shell) -> bool {
+    refresh_active(s) && !s.reduce_motion && refresh_stripe_visible(s)
+}
+
+/// How long the host may wait for an event before a refresh phase deadline or static refresh
+/// notice expiry needs `clock_tick`.
+pub fn refresh_wait(s: Shell, most: u64) -> u64 {
+    let now = s.clock.now_ms
+    let wait = match s.refresh {
+        .Idle => most
+        .Checking { started_ms, deadline_ms, .. } => refresh_clamp_wait(now, started_ms, deadline_ms, most)
+        .AwaitingDir { started_ms, entered_ms, deadline_ms, .. } => {
+            let floor = std.num.max<u64>(started_ms, entered_ms)
+            refresh_clamp_wait(now, floor, deadline_ms, most)
+        }
+        .Holding { started_ms, until_ms, .. } => refresh_clamp_wait(now, started_ms, until_ms, most)
+        .Done { started_ms, until_ms, .. } => {
+            if refresh_done_inline_visible(s) {
+                refresh_clamp_wait(now, started_ms, until_ms, most)
+            } else {
+                most
+            }
+        }
+    }
+    if s.notice.on && s.notice.still && s.notice.life_ms > 0
+        && (!refresh_is_fallback_notice(s.notice) || !refresh_band_visible(s)) {
+        let due = refresh_add_ms(s.notice.born_ms, s.notice.life_ms)
+        wait = refresh_clamp_wait(now, s.notice.born_ms, due, wait)
+    }
+    wait
+}
+
+/// Elapsed milliseconds since the active refresh began, clamped to `0` on backward clock jumps.
+fn refresh_elapsed_ms(s: Shell) -> u64 {
+    let started_ms = match s.refresh {
+        .Checking { started_ms, .. } => started_ms
+        .AwaitingDir { started_ms, .. } => started_ms
+        .Holding { started_ms, .. } => started_ms
+        .Idle | .Done { .. } => return 0
+    }
+    if s.clock.now_ms <= started_ms { 0 } else { s.clock.now_ms - started_ms }
+}
+
+/// Pure indeterminate sweep geometry: returns `(left, fill_w)` clamped strictly inside
+/// `[0.0, track_w]` with smooth ease-in-out motion. Returns `(0.0, 0.0)` for non-positive,
+/// `NaN`, or non-finite widths and never overflows on arbitrary `elapsed_ms`.
+pub fn refresh_stripe_span(track_w: f32, elapsed_ms: u64) -> (f32, f32) {
+    if !(track_w > 0.0) || !(track_w < 1.0e30) { return (0.0, 0.0) }
+    let phase_ms = elapsed_ms % REFRESH_SWEEP_MS
+    let t = phase_ms.to_f32() / REFRESH_SWEEP_MS.to_f32()
+    let e = t * t * (3.0 - 2.0 * t)
+    let seg = std.num.max<f32>(48.0, track_w * 0.30)
+    let x = -seg + e * (track_w + seg)
+    let left = std.num.min<f32>(track_w, std.num.max<f32>(0.0, x))
+    let right = std.num.min<f32>(track_w, std.num.max<f32>(0.0, x + seg))
+    let fill_w = if right > left { right - left } else { 0.0 }
+    (left, fill_w)
+}
+
+/// True when `s.notice` may be replaced by a refresh notice without clobbering an actionable
+/// notice (`Undo`, `Reopen`, etc.) or a warning/error.
+pub fn refresh_notice_free(s: Shell) -> bool {
+    if !s.notice.on { return true }
+    if s.clock.now_ms >= s.notice.born_ms && s.clock.now_ms - s.notice.born_ms >= s.notice.life_ms {
+        return true
+    }
+    s.notice.mood is .Quiet && s.notice.button == "" && s.notice.does is .Nothing
+}
+
+/// True only for a quiet, non-actionable manual-refresh fallback notice (`Checking for new mail…`
+/// or completion text). Warnings, errors, and actionable notices always return false.
+pub fn refresh_is_fallback_notice(n: Notice) -> bool {
+    n.on && n.refresh_label != "" && n.mood is .Quiet && n.button == "" && n.does is .Nothing
+}
+
+/// Post a static notice (no animated countdown bar) that expires on its deadline via `clock_tick`.
+pub fn refresh_say(mut s: Shell, text: str, mood: Mood, life_ms: u64) {
+    s.say(text, mood, "", .Nothing, life_ms)
+    s.notice.still = true
+}
+
+/// Post a quiet, static refresh fallback notice that `pane_notice_up` / `pane_notice_up_view`
+/// automatically hides whenever the active layout's inline band is open and fits `band_label`.
+fn refresh_say_fallback(mut s: Shell, text: str, band_label: str, life_ms: u64) {
+    refresh_say(mut s, text, .Quiet, life_ms)
+    s.notice.refresh_label = band_label.clone()
+}
+
+/// Run `folder_finished` (preserving all progress/refresh cleanup in `mailboxes.blood`) without
+/// letting a folder-read notice overwrite an active actionable, warning, or error notice.
+pub fn folder_finished_guarded(mut s: Shell, account: str, folder: str, scope: str, err: str, fallback: str) {
+    let keep = !refresh_notice_free(s)
+    let saved = if keep { s.notice.clone() } else { Notice {} }
+    folder_finished(mut s, account, folder, scope, err, fallback)
+    if keep { s.notice = move saved }
+}
+
+fn refresh_clear_owned_notice(mut s: Shell, owned: bool) {
+    if owned && refresh_is_fallback_notice(s.notice) && s.notice.text == REFRESH_CHECKING_TEXT {
+        s.notice.on = false
+    }
+}
+
+fn refresh_is_manual_check(r: Req) -> bool {
+    r.manual && (r.kind is .CheckMail || r.kind is .CheckAccount { .. })
+}
+
+fn refresh_has_pending_manual_check(s: Shell) -> bool {
+    if s.net.flying is .Some(r) && refresh_is_manual_check(r) { return true }
+    for q in s.net.queue {
+        if refresh_is_manual_check(q) { return true }
+    }
+    false
+}
+
+/// Sequence number of the newest queued `Directory` read (just enqueued or bumped by `red_refresh`).
+fn refresh_queued_dir_seq(s: Shell) -> u64 {
+    let best: u64 = 0
+    for q in s.net.queue {
+        if q.kind is .Directory && q.seq > best { best = q.seq }
+    }
+    best
+}
+
+fn refresh_has_dir_at_least(s: Shell, min_seq: u64) -> bool {
+    if s.net.flying is .Some(r) && r.kind is .Directory && r.seq >= min_seq { return true }
+    if s.net.ro_flying is .Some(r) && r.kind is .Directory && r.seq >= min_seq { return true }
+    for q in s.net.queue {
+        if q.kind is .Directory && q.seq >= min_seq { return true }
+    }
+    false
+}
+
+fn refresh_outcome(delta: u64, queued: bool) -> RefreshResult {
+    if delta > 0 { return .NewMail { count: delta } }
+    if queued { return .Queued }
+    .UpToDate
+}
+
+/// Compact inline band text for a finished manual refresh (`Done` phase).
+pub fn refresh_outcome_band_words(outcome: RefreshResult) -> str {
+    match outcome {
+        .UpToDate => "Up to date"
+        .NewMail { count } => if count == 1 { "1 new" } else { "${fmt_count(count)} new" }
+        .Queued => "Syncing…"
+    }
+}
+
+/// Quiet fallback completion notice text for a finished manual refresh.
+pub fn refresh_done_words(delta: u64, queued: bool) -> str {
+    if delta == 1 { return "1 new message" }
+    if delta > 1 { return "${fmt_count(delta)} new messages" }
+    if queued { return "Syncing in background…" }
+    "Up to date"
+}
+
+/// Start (or coalesce into) visible feedback for a manual `Act.CheckMail` / `Act.CheckAccount`.
+pub fn refresh_begin(mut s: Shell) {
+    if s.dir.accounts.len() == 0 { return }
+    if s.net.down {
+        refresh_cancel(mut s)
+        return
+    }
+    let now = s.clock.now_ms
+    let deadline = refresh_add_ms(now, REFRESH_CHECK_TIMEOUT_MS)
+    match s.refresh {
+        .Checking { started_ms, before_msgs, owned_notice, .. } => {
+            let start = if now < started_ms { now } else { started_ms }
+            s.refresh = .Checking { started_ms: start, deadline_ms: deadline, before_msgs, owned_notice }
+        }
+        .AwaitingDir { started_ms, before_msgs, owned_notice, .. } => {
+            let start = if now < started_ms { now } else { started_ms }
+            s.refresh = .Checking { started_ms: start, deadline_ms: deadline, before_msgs, owned_notice }
+        }
+        .Idle | .Holding { .. } | .Done { .. } => {
+            let owned = refresh_notice_free(s)
+            if owned {
+                refresh_say_fallback(mut s, REFRESH_CHECKING_TEXT, REFRESH_BAND_TEXT, REFRESH_CHECKING_LIFE_MS)
+            }
+            s.refresh = .Checking {
+                started_ms: now,
+                deadline_ms: deadline,
+                before_msgs: refresh_total_messages(s),
+                owned_notice: owned,
+            }
+        }
+    }
+}
+
+/// Advance when a manual `CheckMail` or `CheckAccount` request succeeds (`"Configured"` or
+/// `"Queued"`). Call after `red_refresh` has queued the follow-up `Directory`.
+pub fn refresh_check_ok(mut s: Shell, queued: bool) {
+    let .Checking { started_ms, deadline_ms, before_msgs, owned_notice } = s.refresh else { return }
+    let now = s.clock.now_ms
+    let start = if now < started_ms { now } else { started_ms }
+    if refresh_has_pending_manual_check(s) {
+        let due = if now < started_ms { refresh_add_ms(now, REFRESH_CHECK_TIMEOUT_MS) } else { deadline_ms }
+        s.refresh = .Checking { started_ms: start, deadline_ms: due, before_msgs, owned_notice }
+        return
+    }
+    s.refresh = .AwaitingDir {
+        started_ms: start,
+        entered_ms: now,
+        deadline_ms: refresh_add_ms(now, REFRESH_DIR_TIMEOUT_MS),
+        before_msgs,
+        queued,
+        owned_notice,
+        min_until_ms: refresh_add_ms(start, REFRESH_MIN_MS),
+        dir_seq: refresh_queued_dir_seq(s),
+    }
+}
+
+/// Handle a failed manual `CheckMail` or `CheckAccount`. Returns `true` when no other manual
+/// check remains pending (so feedback was cancelled and a failure notice may be shown).
+pub fn refresh_check_failed(mut s: Shell) -> bool {
+    if refresh_has_pending_manual_check(s) { return false }
+    refresh_cancel(mut s)
+    true
+}
+
+/// Complete when a `Directory` reply with sequence `seq` lands after `wire_directory` updates
+/// `s.dir`. Ignores stale pre-check reads (`seq < dir_seq`) and does not wait for unrelated
+/// later `Directory` reads queued after `dir_seq`.
+pub fn refresh_dir_ok(mut s: Shell, seq: u64) {
+    let .AwaitingDir { started_ms, before_msgs, queued, owned_notice, min_until_ms, dir_seq, .. } = s.refresh else { return }
+    if seq < dir_seq { return }
+    let after = refresh_total_messages(s)
+    let delta = if after > before_msgs { after - before_msgs } else { 0 }
+    let outcome = refresh_outcome(delta, queued)
+    if refresh_notice_free(s) {
+        refresh_say_fallback(mut s, refresh_done_words(delta, queued), refresh_outcome_band_words(outcome), REFRESH_DONE_LIFE_MS)
+    } else {
+        refresh_clear_owned_notice(mut s, owned_notice)
+    }
+    let now = s.clock.now_ms
+    if now < started_ms || now >= min_until_ms {
+        s.refresh = .Done {
+            started_ms: now,
+            until_ms: refresh_add_ms(now, REFRESH_DONE_INLINE_MS),
+            outcome,
+        }
+    } else {
+        s.refresh = .Holding { started_ms, until_ms: min_until_ms, outcome }
+    }
+}
+
+/// Abort visible feedback on failure, timeout, or disconnect, clearing only our own in-progress notice.
+pub fn refresh_cancel(mut s: Shell) {
+    let owned = match s.refresh {
+        .Checking { owned_notice, .. } => owned_notice
+        .AwaitingDir { owned_notice, .. } => owned_notice
+        .Idle | .Holding { .. } | .Done { .. } => false
+    }
+    s.refresh = .Idle
+    refresh_clear_owned_notice(mut s, owned)
+    if refresh_is_fallback_notice(s.notice) { s.notice.on = false }
+}
+
+/// Abort visible feedback if `wire_drop_reads` discarded the queued request it was waiting on.
+pub fn refresh_drop_reads(mut s: Shell) {
+    match s.refresh {
+        .Checking { .. } => {
+            if !refresh_has_pending_manual_check(s) { refresh_cancel(mut s) }
+        }
+        .AwaitingDir { dir_seq, .. } => {
+            if !refresh_has_dir_at_least(s, dir_seq) { refresh_cancel(mut s) }
+        }
+        .Idle | .Holding { .. } | .Done { .. } => ()
+    }
+}
+
+/// Advance the refresh phase on `clock_tick`. Returns true when the window should repaint.
+pub fn refresh_tick(mut s: Shell, now_ms: u64) -> bool {
+    if s.refresh is .Idle { return false }
+    if s.net.down {
+        refresh_cancel(mut s)
+        return true
+    }
+    match s.refresh {
+        .Idle => false
+        .Checking { started_ms, deadline_ms, before_msgs, owned_notice } => {
+            if now_ms < started_ms {
+                s.refresh = .Checking {
+                    started_ms: now_ms,
+                    deadline_ms: refresh_add_ms(now_ms, REFRESH_CHECK_TIMEOUT_MS),
+                    before_msgs,
+                    owned_notice,
+                }
+                return refresh_animating(s)
+            }
+            if now_ms >= deadline_ms {
+                refresh_cancel(mut s)
+                return true
+            }
+            refresh_animating(s)
+        }
+        .AwaitingDir { started_ms, entered_ms, deadline_ms, before_msgs, queued, owned_notice, dir_seq, .. } => {
+            if now_ms < started_ms || now_ms < entered_ms {
+                let start = std.num.min<u64>(started_ms, now_ms)
+                s.refresh = .AwaitingDir {
+                    started_ms: start,
+                    entered_ms: now_ms,
+                    deadline_ms: refresh_add_ms(now_ms, REFRESH_DIR_TIMEOUT_MS),
+                    before_msgs,
+                    queued,
+                    owned_notice,
+                    min_until_ms: refresh_add_ms(start, REFRESH_MIN_MS),
+                    dir_seq,
+                }
+                return refresh_animating(s)
+            }
+            if now_ms >= deadline_ms {
+                refresh_cancel(mut s)
+                return true
+            }
+            refresh_animating(s)
+        }
+        .Holding { started_ms, until_ms, outcome } => {
+            if now_ms < started_ms {
+                s.refresh = .Idle
+                return true
+            }
+            if now_ms >= until_ms {
+                s.refresh = .Done {
+                    started_ms: now_ms,
+                    until_ms: refresh_add_ms(now_ms, REFRESH_DONE_INLINE_MS),
+                    outcome,
+                }
+                return true
+            }
+            refresh_animating(s)
+        }
+        .Done { started_ms, until_ms, .. } => {
+            if now_ms < started_ms || now_ms >= until_ms {
+                let was_visible = refresh_done_inline_visible(s)
+                s.refresh = .Idle
+                return was_visible
+            }
+            false
+        }
+    }
+}
+
+/// 2 px monochrome indeterminate hairline stripe sweeping along the top inner edge of the tray
+/// while a manual refresh is active (`Checking`, `AwaitingDir`, or `Holding`). Drawn as a
+/// decorative, non-blocking overlay with zero layout shift, matching `pane_folder_progress`.
+pub fn ui_refresh_stripe(mut v: ui.View<Act>, s: Shell, k: Look, width: f32) {
+    if !refresh_active(s) || !refresh_stripe_visible(s) { return }
+    let side = refresh_stripe_inset(s.prefs.layout)
+    let track_w = refresh_stripe_track_w(s, width)
+    if track_w <= 0.0 { return }
+    let (left, fill_w) = if s.reduce_motion {
+        let seg = std.num.min<f32>(track_w, std.num.max<f32>(48.0, track_w * 0.40))
+        ((track_w - seg) * 0.5, seg)
+    } else {
+        refresh_stripe_span(track_w, refresh_elapsed_ms(s))
+    }
+    let layer = v.open_col("refresh_stripe", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
+    v.decorative()
+    paper.v_style(mut v, ui.Style { overlay: true, blocks_input: false, bg: .Some(ui.Color.clear()) })
+    paper.v_pad(mut v, insets(side, 1.0, side, 0.0))
+    let track = v.open_row("track", ui.Box { w: .Fixed(track_w), h: .Fixed(REFRESH_STRIPE_H), gap: 0.0 })
+    v.decorative()
+    paper.v_style(mut v, ui.Style { bg: .Some(k.well_tray), radius: 1.0 })
+    if fill_w > 0.0 {
+        if left > 0.0 { v.spacer("lead", .Fixed(left), .Fixed(1.0)) }
+        let fill = v.open_row("fill", ui.Box { w: .Fixed(fill_w), h: .Fixed(REFRESH_STRIPE_H), gap: 0.0 })
+        v.decorative()
+        paper.v_style(mut v, ui.Style { bg: .Some(if s.reduce_motion { k.faint } else { k.muted }), radius: 1.0 })
+        v.end(move fill)
+    }
+    v.end(move track)
+    v.end(move layer)
+}

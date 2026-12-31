@@ -114,7 +114,7 @@ fn band_lead(s: Shell, k: Look, tabs: Vec<BandTab>, room: f32, mut v: ui.View<Ac
     } else {
         std.num.min<f32>(room, issue_text_w + 13.0)
     }
-    let issue_act = ui_issue_act(issue_kind)
+    let issue_act = ui_band_issue_act(s, issue_kind)
     let issue_said = ui_issue_said(issue_kind, issue)
     let pad_l: f32 = if show_place { 2.0 } else { 7.0 }
     let ibox = v.open_stack("issue", ui.Box { w: .Fixed(issue_room), h: .Fixed(34.0) })
@@ -206,6 +206,39 @@ fn band_picker(s: Shell, k: Look, tabs: Vec<BandTab>, room: f32, mut v: ui.View<
     v.end(move picker)
 }
 
+/// Pure lead-slot width plan `(compact, lead, lead_pad, gap_reserve, end_pad)` shared by
+/// `band_mail` and `refresh_band_fits_measured`.
+pub fn band_mail_lead_plan(n: u64, side: f32, extra: f32, trail: f32, trail_extra: f32,
+    raw_shared: f32, picker_w: f32, lead_full: f32, lead_min: f32) -> (bool, f32, f32, f32, f32) {
+    let shared = ui.nonneg_f32(raw_shared - 9.0)
+    let side_need = std.num.max<f32>(111.0, lead_min + 3.0)
+    let compact = n > 0 && (side < side_need + extra || side < trail + trail_extra + 6.0)
+    let lead_pad: f32 = 3.0
+    let gap_reserve: f32 = 9.0
+    let end_pad: f32 = 6.0
+    let lead: f32 = if compact {
+        let picker_want = std.num.min<f32>(BAND_TAB_MAX, picker_w)
+        let picker_min = std.num.min<f32>(picker_want, BAND_PICKER_MIN)
+        // Tighten the reserved gaps before clipping the lead/issue label at very narrow widths.
+        if shared < lead_min + lead_pad + picker_min {
+            lead_pad = 0.0
+            gap_reserve = 4.0
+            end_pad = 2.0
+            shared = ui.nonneg_f32(raw_shared - gap_reserve)
+        }
+        let after_picker = ui.nonneg_f32(shared - picker_want)
+        let after_min = ui.nonneg_f32(shared - picker_min)
+        if after_picker >= lead_min + lead_pad {
+            std.num.min<f32>(lead_full + lead_pad, after_picker)
+        } else if after_min >= PANE_KEY + lead_pad {
+            std.num.min<f32>(lead_min + lead_pad, after_min)
+        } else {
+            std.num.min<f32>(lead_min + lead_pad, shared * 0.45)
+        }
+    } else if n == 0 { ui.nonneg_f32(raw_shared - 12.0) } else { side - extra }
+    (compact, lead, lead_pad, gap_reserve, end_pad)
+}
+
 fn band_mail(s: Shell, k: Look, m: Metrics, mut v: ui.View<Act>) {
     let inset: f32 = if m.tray.w >= 460.0 { 16.0 } else { 4.0 }
     let extra = ui.nonneg_f32(s.controls_end - (m.tray.x + inset))
@@ -225,31 +258,9 @@ fn band_mail(s: Shell, k: Look, m: Metrics, mut v: ui.View<Act>) {
     let raw_shared = ui.nonneg_f32(available - extra - trail_extra - trail)
     let shared = ui.nonneg_f32(raw_shared - 9.0)
     let (lead_full, lead_min) = band_lead_widths(s, tabs, shared, mut v)
-    let side_need = std.num.max<f32>(111.0, lead_min + 3.0)
-    let compact = n > 0 && (side < side_need + extra || side < trail + trail_extra + 6.0)
-    let lead_pad: f32 = 3.0
-    let gap_reserve: f32 = 9.0
-    let end_pad: f32 = 6.0
-    let lead: f32 = if compact {
-        let picker_want = std.num.min<f32>(BAND_TAB_MAX, band_picker_width(mut v, s, tabs))
-        let picker_min = std.num.min<f32>(picker_want, BAND_PICKER_MIN)
-        // Tighten the reserved gaps before clipping the lead/issue label at very narrow widths.
-        if shared < lead_min + lead_pad + picker_min {
-            lead_pad = 0.0
-            gap_reserve = 4.0
-            end_pad = 2.0
-            shared = ui.nonneg_f32(raw_shared - gap_reserve)
-        }
-        let after_picker = ui.nonneg_f32(shared - picker_want)
-        let after_min = ui.nonneg_f32(shared - picker_min)
-        if after_picker >= lead_min + lead_pad {
-            std.num.min<f32>(lead_full + lead_pad, after_picker)
-        } else if after_min >= PANE_KEY + lead_pad {
-            std.num.min<f32>(lead_min + lead_pad, after_min)
-        } else {
-            std.num.min<f32>(lead_min + lead_pad, shared * 0.45)
-        }
-    } else if n == 0 { ui.nonneg_f32(raw_shared - 12.0) } else { side - extra }
+    let picker_w: f32 = if n > 0 { band_picker_width(mut v, s, tabs) } else { 0.0 }
+    let (compact, lead, lead_pad, gap_reserve, end_pad) =
+        band_mail_lead_plan(n, side, extra, trail, trail_extra, raw_shared, picker_w, lead_full, lead_min)
     let band = v.open_row("band", ui.Box { w: .Fill, h: .Fixed(BAND), gap: 0.0, align: .Center })
     paper.v_pad(mut v, insets(m.tray.x + inset + extra, 0.0, base_right + trail_extra, 0.0))
     let start = v.open_row("start", ui.Box { w: .Fixed(lead), h: .Fill, gap: 0.0, align: .Center })

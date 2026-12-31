@@ -73,6 +73,7 @@ pub fn pane_tray_body(s: Shell, k: Look, m: Metrics, mut v: ui.View<Act>) {
     } else {
         pane_list(mut v, s, k, m)
     }
+    ui_refresh_stripe(mut v, s, tone_tray(s, m, k), m.tray.w)
 }
 
 /// Floating chrome, notices, and modal sheets declared at the end of `root`, shared across all
@@ -83,7 +84,7 @@ pub fn pane_overlays(s: Shell, k: Look, m: Metrics, mut v: ui.View<Act>) {
     draw_dock(s, k, m, mut v)
     // Search's words in plain language, offered under its field (natural_view.blood).
     draw_natural(s, m, k, mut v)
-    if pane_notice_up(s) { pane_notice(mut v, s, k, m) }
+    if pane_notice_up_view(mut v, s) { pane_notice(mut v, s, k, m) }
     if s.folders_open { pane_folders(mut v, s, k, m) }
     if s.contact_card.open { draw_contact_card(s, mut v) }
     else if s.link.open { draw_link(s, mut v) }
@@ -102,13 +103,35 @@ fn pane_sheet_up(s: Shell) -> bool {
     s.keys_open || s.signature.address != "" || s.setup.open || s.folders_open || s.prefs_open || s.palette.open || s.link.open || s.contact_card.open || (s.reader.open && s.reader.headers_open)
 }
 
-fn pane_notice_up(s: Shell) -> bool { s.notice.on && !pane_sheet_up(s) }
+fn pane_notice_up_with(s: Shell, band_visible: bool) -> bool {
+    if !s.notice.on || pane_sheet_up(s) { return false }
+    if refresh_is_fallback_notice(s.notice) {
+        if s.notice.life_ms > 0 && s.clock.now_ms >= s.notice.born_ms
+            && s.clock.now_ms - s.notice.born_ms >= s.notice.life_ms {
+            return false
+        }
+        return !band_visible
+    }
+    true
+}
 
-pub fn pane_notice_animating(s: Shell) -> bool { pane_notice_up(s) && s.notice.life_ms > 0 }
+fn pane_notice_up(s: Shell) -> bool {
+    if !s.notice.on || pane_sheet_up(s) { return false }
+    if !refresh_is_fallback_notice(s.notice) { return true }
+    pane_notice_up_with(s, refresh_band_visible(s))
+}
+
+fn pane_notice_up_view(mut v: ui.View<Act>, s: Shell) -> bool {
+    if !s.notice.on || pane_sheet_up(s) { return false }
+    if !refresh_is_fallback_notice(s.notice) { return true }
+    pane_notice_up_with(s, refresh_band_visible_view(mut v, s))
+}
+
+pub fn pane_notice_animating(s: Shell) -> bool { pane_notice_up(s) && s.notice.life_ms > 0 && !s.notice.still }
 
 /// Whether the frame changes with the clock alone: the notice's bar runs out, or the reading pane is
 /// between its two looks.
-pub fn pane_animating(s: Shell) -> bool { pane_notice_animating(s) || tone_moves(s) }
+pub fn pane_animating(s: Shell) -> bool { pane_notice_animating(s) || tone_moves(s) || refresh_animating(s) }
 
 /// `hit` with no focus ring of its own. Tab is the mailbox's key (the next tab), so a control of
 /// the frame only ever has the keys because the pointer pressed it, and a ring left on it by the
@@ -834,7 +857,8 @@ fn pane_folder_progress(mut v: ui.View<Act>, k: Look, fp: FolderProgress) {
 }
 fn pane_foot(mut v: ui.View<Act>, s: Shell, k: Look, failed: bool, note: str) {
     let m = metrics(s)
-    let rise: f32 = if pane_notice_up(s) { 24.0 + notice_rect(s, m).h } else if dock_show(s, m) { DOCK_BOTTOM + DOCK_H + 8.0 } else { 12.0 }
+    let notice_up = pane_notice_up_view(mut v, s)
+    let rise: f32 = if notice_up { 24.0 + notice_rect(s, m).h } else if dock_show_with(s, m, notice_up) { DOCK_BOTTOM + DOCK_H + 8.0 } else { 12.0 }
     let tall: f32 = if failed { 40.0 } else { 30.0 }
     let trail: f32 = if failed { 6.0 } else { 14.0 }
     let foot = v.open_col("foot", ui.Box { w: .Fill, h: .Fill, gap: 0.0 })
@@ -927,9 +951,11 @@ fn pane_notice(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     let box = v.open_row("box", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .Center })
     let st = float_style(k)
     paper.v_style(mut v, ui.Style { pad: insets(14.0, 0.0, 8.0, 0.0), ..st })
-    let _ = v.paint_rect(ui.PaintRect {
-        at: ui.Rect.new(0.0, 0.0, w * pane_life_left(s), 2.0), fill: tone, pin_y: .End
-    })
+    if !s.notice.still {
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(0.0, 0.0, w * pane_life_left(s), 2.0), fill: tone, pin_y: .End
+        })
+    }
     symbol(mut v, "mood", glyph, 16.0, 14.0, tone)
     let words = v.open_col("words", ui.Box { w: .Fill, h: .Hug, gap: 0.0 })
     let (_, counting) = te_notice_text(s)

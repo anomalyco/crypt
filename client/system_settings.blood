@@ -189,7 +189,7 @@ pub fn system_cursor_after_present(mut s: Shell) needs { NativeDesktop } {
     if s.reader.find.open { flags |= 1024u64 }
     if s.prefs.split { flags |= 2048u64 }
     if s.prefs.sidebar { flags |= 4096u64 }
-    if s.notice.on { flags |= 8192u64 }
+    if pane_notice_up(s) { flags |= 8192u64 }
     let h = std.hash.mix64(flags ^ (s.prefs.density.to_u64() << 16) ^ (s.prefs.text_size.milli() << 24))
     h = std.hash.mix64(h ^ s.list.epoch ^ (s.reader.epoch << 17))
     h = std.hash.mix64(h ^ s.rows.len() ^ (s.list.scope.len() << 20))

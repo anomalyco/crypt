@@ -240,7 +240,7 @@ pub fn find_command(s: Shell, ask: FindAsk) -> str {
 }
 
 /// A find request's answer. False when it is not the answer that request has.
-pub fn find_answer(mut s: Shell, ask: FindAsk, tag: str, data: std.json.Value) -> bool {
+pub fn find_answer(mut s: Shell, ask: FindAsk, tag: str, data: std.json.Value, manual: bool, quiet: bool) -> bool {
     match ask {
         .Messages { more } => {
             if tag != "MessageHits" || !(data is .Object { .. }) { return false }
@@ -252,9 +252,9 @@ pub fn find_answer(mut s: Shell, ask: FindAsk, tag: str, data: std.json.Value) -
         }
         .Step { key, after, before } => {
             if !(data is .Object { .. }) { return false }
-            if tag == "ReaderWithBodies" { return find_window(mut s, key, field(data, "page"), data, after, before) }
+            if tag == "ReaderWithBodies" { return find_window(mut s, key, field(data, "page"), data, after, before, manual, quiet) }
             if tag != "Reader" { return false }
-            return find_window(mut s, key, data, std.json.Value.Null, after, before)
+            return find_window(mut s, key, data, std.json.Value.Null, after, before, manual, quiet)
         }
         .Body { key, message } => {
             if tag != "RichBody" { return false }
@@ -274,7 +274,7 @@ pub fn find_answer(mut s: Shell, ask: FindAsk, tag: str, data: std.json.Value) -
 
 /// A find request the service refused (`name` is the fault's, `words` what it means). What a
 /// menu asked for is said in that menu, so only a hit that can no longer be reached is a notice.
-pub fn find_failed(mut s: Shell, ask: FindAsk, name: str, words: str) {
+pub fn find_failed(mut s: Shell, ask: FindAsk, name: str, words: str, manual: bool, quiet: bool) {
     match ask {
         .Messages { more } => {
             s.find.loading = false
@@ -288,7 +288,7 @@ pub fn find_failed(mut s: Shell, ask: FindAsk, name: str, words: str) {
         }
         // A long conversation's earlier page is its reader's to lose first (reader_history.blood).
         .Step { key, before, .. } => {
-            if rh_lost(mut s, key, before, name, words) { find_lost(mut s, key, name == "Stale") }
+            if rh_lost(mut s, key, before, name, words, manual, quiet) { find_lost(mut s, key, name == "Stale", manual, quiet) }
         }
         .Body { key, message } => find_body_failed(mut s, key, message, name)
         .Counts => {
@@ -665,7 +665,7 @@ fn find_show(mut s: Shell) {
 /// The conversation being read has its messages (wire.blood `wire_reader`, with the page the
 /// service answered). When it was opened for a hit, that message is unfolded and brought into
 /// view; when the window that was read does not hold it, the window is moved toward it.
-pub fn find_arrived(mut s: Shell, page: std.json.Value) {
+pub fn find_arrived(mut s: Shell, page: std.json.Value, manual: bool, quiet: bool) {
     if s.find.target == "" || !s.reader.open || !s.find.reading.same(s.reader.key) { return }
     s.find.later = word(page, "next")
     // A window that begins after a cursor has messages before it: the page before its first.
@@ -676,27 +676,27 @@ pub fn find_arrived(mut s: Shell, page: std.json.Value) {
     if find_message(s, s.find.target) is .None {
         s.find.landed = false
     }
-    find_reach(mut s)
+    find_reach(mut s, manual, quiet)
 }
 
 /// Shows the hit's message when the reader holds it, else moves the window a page toward it:
 /// earlier when it was sent before the window's first message, else later.
-fn find_reach(mut s: Shell) {
+fn find_reach(mut s: Shell, manual: bool, quiet: bool) {
     // A long conversation is read from its end: the page before it is its reader's to name
     // (reader_history.blood), and nothing follows it.
     if s.reader.tail { s.find.earlier = s.reader.earlier.clone() }
     if find_message(s, s.find.target) is .Some(i) {
-        find_unfold(mut s, i)
+        find_unfold_with(mut s, i, manual, quiet)
         return
     }
     // A long conversation's earlier page already on its way is the one the hit waits for.
     if s.reader.tail && s.reader.asked != "" { return }
     if s.find.later == "" && s.find.earlier == "" {
-        find_stop(mut s, "That message isn’t in this conversation anymore.")
+        find_stop(mut s, "That message isn’t in this conversation anymore.", manual, quiet)
         return
     }
     if s.find.steps >= FIND_STEPS {
-        find_stop(mut s, "That message is too far into this conversation to reach.")
+        find_stop(mut s, "That message is too far into this conversation to reach.", manual, quiet)
         return
     }
     s.find.steps += 1
@@ -706,34 +706,39 @@ fn find_reach(mut s: Shell) {
     if back {
         // A long conversation's earlier page is asked once, whoever wants it (reader_history.blood).
         if s.reader.tail {
-            rh_ask(mut s)
+            rh_ask_with(mut s, manual, quiet)
             return
         }
         let before = s.find.earlier.clone()
-        request(mut s, .Find { ask: .Step { key, after: "", before } })
+        request_origin(mut s, .Find { ask: .Step { key, after: "", before } }, manual, quiet)
     } else {
         let after = s.find.later.clone()
-        request(mut s, .Find { ask: .Step { key, after, before: "" } })
+        request_origin(mut s, .Find { ask: .Step { key, after, before: "" } }, manual, quiet)
     }
 }
 
 /// The hit can't be reached: the conversation stays as it is read, and the notice says why.
-fn find_stop(mut s: Shell, words: str) {
+fn find_stop(mut s: Shell, words: str, manual: bool, quiet: bool) {
     s.find.target = ""
-    s.say(words, .Quiet, "", .Nothing, 5000)
+    if quiet { return }
+    if manual {
+        if refresh_notice_free(s) { refresh_say(mut s, words, .Quiet, 5000) }
+    } else {
+        s.say(words, .Quiet, "", .Nothing, 5000)
+    }
 }
 
 /// A page the window was moved by (the one after `after`, or the one before `before` when
 /// that is set): its messages join the ones being read (each once, in the order they were
 /// sent), the cursor on that side moves on, and the hit is looked for again.
-fn find_window(mut s: Shell, key: Key, page: std.json.Value, packed: std.json.Value, after: str, before: str) -> bool {
+fn find_window(mut s: Shell, key: Key, page: std.json.Value, packed: std.json.Value, after: str, before: str, manual: bool, quiet: bool) -> bool {
     // A long conversation's earlier page goes above what is read, whether a hit asked for it or
     // the person did (reader_history.blood). A hit still looked for is looked for again in it.
     if before != "" && s.reader.open && s.reader.key.same(key) && s.reader.tail {
-        if !rh_page(mut s, key, page, before) { return false }
+        if !rh_page(mut s, key, page, before, manual, quiet) { return false }
         if s.find.target != "" && s.find.reading.same(key) {
             let landed = s.find.landed
-            find_reach(mut s)
+            find_reach(mut s, manual, quiet)
             // The hit it unfolded may carry an invitation: asked for as an unfolding does (meeting.blood).
             if s.find.landed && !landed { meet_want(mut s) }
         }
@@ -767,37 +772,39 @@ fn find_window(mut s: Shell, key: Key, page: std.json.Value, packed: std.json.Va
         let later = word(page, "next")
         s.find.later = if later == after { "" } else { later }
     }
-    find_reach(mut s)
+    find_reach(mut s, manual, quiet)
     meet_reader(mut s, data)
     true
 }
 
 /// A cursor the window was to move by was refused. One from before the conversation changed
 /// (`stale`) is read past once: the conversation is read again from its start and walked again.
-fn find_lost(mut s: Shell, key: Key, stale: bool) {
+fn find_lost(mut s: Shell, key: Key, stale: bool, manual: bool, quiet: bool) {
     if !s.reader.open || !s.reader.key.same(key) || s.find.target == "" { return }
     if stale && !s.find.stale {
         s.find.stale = true
         s.find.steps = 0
-        request(mut s, .Reader { key: key.clone() })
+        request_origin(mut s, .Reader { key: key.clone() }, manual, quiet)
         return
     }
-    find_stop(mut s, "Couldn’t reach that message in this conversation.")
+    find_stop(mut s, "Couldn’t reach that message in this conversation.", manual, quiet)
 }
 
 /// The hit's message is among the ones being read: unfolded the first time, its text asked
 /// for when it is not here, and its formatted text when the reader's own read left it out.
-fn find_unfold(mut s: Shell, i: u64) {
+fn find_unfold(mut s: Shell, i: u64) { find_unfold_with(mut s, i, false, false) }
+
+fn find_unfold_with(mut s: Shell, i: u64, manual: bool, quiet: bool) {
     if !s.find.landed {
         s.find.landed = true
         s.find.reveal = true
-        red_unfold(mut s, i)
+        red_unfold_with(mut s, i, manual, quiet)
         red_fold(mut s.reader.messages, i)
     } else {
-        red_want_rich(mut s, i)
+        red_want_rich_with(mut s, i, manual, quiet)
     }
     if s.reader.messages[i].state == TextState.NotFetched && s.reader.messages[i].fetch_tries == 0 {
-        red_fetch(mut s, i)
+        red_fetch_with(mut s, i, manual, quiet)
     }
 }
 

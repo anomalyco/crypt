@@ -45,7 +45,7 @@ pub fn rh_hidden(s: Shell) -> u64 {
 /// is long from then on, and its end is asked for. Unread mail in the page is remembered for
 /// that read. The end's own page names no `next`, and neither does the one page that holds
 /// a conversation whole: both are read.
-pub fn rh_begins(mut s: Shell, key: Key, page: std.json.Value) -> bool {
+pub fn rh_begins(mut s: Shell, key: Key, page: std.json.Value, manual: bool, quiet: bool) -> bool {
     if word(page, "next") == "" { return false }
     s.reader.tail = true
     let data = field(page, "messages")
@@ -55,7 +55,7 @@ pub fn rh_begins(mut s: Shell, key: Key, page: std.json.Value) -> bool {
             break
         }
     }
-    request(mut s, .Reader { key: key.clone() })
+    request_origin(mut s, .Reader { key: key.clone() }, manual, quiet)
     true
 }
 
@@ -105,9 +105,11 @@ pub fn rh_landed(mut s: Shell, mut messages: Vec<Message>, page: std.json.Value)
 /// find.blood `find_body` reads the answer) of any unfolded message whose HTML was not
 /// included in the page (such as `ReaderTail`, or a reread whose text changed). At most
 /// `RICH_OPEN_MAX` are unfolded, and `RichState` ensures each is asked for once.
-pub fn rh_bodies(mut s: Shell) {
+pub fn rh_bodies(mut s: Shell) { rh_bodies_with(mut s, false, false) }
+
+fn rh_bodies_with(mut s: Shell, manual: bool, quiet: bool) {
     for i in 0..s.reader.messages.len() {
-        if s.reader.messages[i].open { red_want_rich(mut s, i) }
+        if s.reader.messages[i].open { red_want_rich_with(mut s, i, manual, quiet) }
     }
 }
 
@@ -127,37 +129,41 @@ pub fn rh_reader_pending(s: Shell) -> bool {
 }
 
 /// Resets transient `RichBody` failures to `Unloaded` and asks once for any still-open message.
-pub fn rh_retry_bodies(mut s: Shell) {
+pub fn rh_retry_bodies(mut s: Shell) { rh_retry_bodies_with(mut s, false, false) }
+
+pub fn rh_retry_bodies_with(mut s: Shell, manual: bool, quiet: bool) {
     s.reader.retry_rich_on_up = false
     if !s.reader.open { return }
     for msg in mut s.reader.messages {
         if msg.rich_state == RichState.Failed { msg.rich_state = RichState.Unloaded }
     }
-    rh_bodies(mut s)
+    rh_bodies_with(mut s, manual, quiet)
 }
 
 /// A message's text was downloaded (wire.blood, `Hydrated`). The end is read again as every
 /// conversation is, but that read brings nothing above the end: the page that ends before
 /// the next message is read again, and `rh_page` gives the messages here their new copies.
 /// The newest message has no next one, and is the end's own.
-pub fn rh_hydrated(mut s: Shell, key: Key, message: str) {
+pub fn rh_hydrated(mut s: Shell, key: Key, message: str, manual: bool, quiet: bool) {
     if !s.reader.open || !s.reader.key.same(key) || !s.reader.tail { return }
     let .Some(i) = find_message(s, message) else { return }
     if i + 1 >= s.reader.messages.len() { return }
     let before = s.reader.messages[i + 1].id.clone()
-    request(mut s, .Find { ask: .Step { key: key.clone(), after: "", before } })
+    request_origin(mut s, .Find { ask: .Step { key: key.clone(), after: "", before } }, manual, quiet)
 }
 
 /// Asks for the page before the first message here, once: the line's press and the command
 /// menu's row (`Act.MessagesEarlier`), a hit not reached yet (find.blood `find_reach`) and
 /// the find in the conversation (`rh_bring`) all ask here, and a page already on its way is
 /// not asked for again.
-pub fn rh_ask(mut s: Shell) {
+pub fn rh_ask(mut s: Shell) { rh_ask_with(mut s, false, false) }
+
+pub fn rh_ask_with(mut s: Shell, manual: bool, quiet: bool) {
     if !rh_offers(s) { return }
     let key = s.reader.key.clone()
     let before = s.reader.earlier.clone()
     s.reader.asked = before.clone()
-    request(mut s, .Find { ask: .Step { key, after: "", before } })
+    request_origin(mut s, .Find { ask: .Step { key, after: "", before } }, manual, quiet)
 }
 
 /// The find in the conversation was answered with messages that are not here (they are above
@@ -165,10 +171,12 @@ pub fn rh_ask(mut s: Shell) {
 /// as in the Rust app (`bring_found`). `FIND_STEPS` pages at most come by themselves in one
 /// opening; past them the bar goes on saying how many messages are not shown, and the line
 /// over the first message still brings them.
-pub fn rh_bring(mut s: Shell) {
+pub fn rh_bring(mut s: Shell) { rh_bring_with(mut s, false, false) }
+
+fn rh_bring_with(mut s: Shell, manual: bool, quiet: bool) {
     if !s.reader.find.open || s.reader.brought >= FIND_STEPS || !rh_offers(s) || !rh_missing(s) { return }
     s.reader.brought += 1
-    rh_ask(mut s)
+    rh_ask_with(mut s, manual, quiet)
 }
 
 /// Whether the service found the find's words in a message that is not here.
@@ -192,13 +200,13 @@ fn rh_missing(s: Shell) -> bool {
 /// message is here). A page that no longer ends where the messages begin (the conversation
 /// was read again meanwhile) is dropped; whoever still wants it asks again. Any other page
 /// is one read again for a message's text (`rh_hydrated`).
-pub fn rh_page(mut s: Shell, key: Key, page: std.json.Value, before: str) -> bool {
+pub fn rh_page(mut s: Shell, key: Key, page: std.json.Value, before: str, manual: bool, quiet: bool) -> bool {
     if !s.reader.open || !s.reader.key.same(key) || !s.reader.tail { return true }
     let named = wire_key(field(page, "key"))
     if !named.none() && !named.same(key) { return false }
     let data = field(page, "messages")
     if before != s.reader.asked {
-        rh_refresh(mut s, data)
+        rh_refresh(mut s, data, manual, quiet)
         return true
     }
     s.reader.asked = ""
@@ -232,7 +240,7 @@ pub fn rh_page(mut s: Shell, key: Key, page: std.json.Value, before: str) -> boo
         s.reader.earlier = if earlier == before { "" } else { earlier }
         meet_reader(mut s, data)
     }
-    rh_bring(mut s)
+    rh_bring_with(mut s, manual, quiet)
     true
 }
 
@@ -252,7 +260,7 @@ fn rh_reverse(mut v: Vec<Message>, from: u64, to: u64) {
 /// One whose words changed is read anew: unfolded, its document is made again within the
 /// frame's room (`red_fold`); folded, when it is next unfolded. None is added, none moves,
 /// and the cursor stays.
-fn rh_refresh(mut s: Shell, data: std.json.Value) {
+fn rh_refresh(mut s: Shell, data: std.json.Value, manual: bool, quiet: bool) {
     for i in 0..length(data) {
         let msg = wire_message(wire_at(data, i), s.clock)
         let .Some(j) = find_message(s, msg.id) else { continue }
@@ -278,10 +286,10 @@ fn rh_refresh(mut s: Shell, data: std.json.Value) {
         }
         if s.reader.messages[j].open {
             if changed {
-                red_unfold(mut s, j)
+                red_unfold_with(mut s, j, manual, quiet)
                 red_fold(mut s.reader.messages, j)
             } else {
-                red_want_rich(mut s, j)
+                red_want_rich_with(mut s, j, manual, quiet)
             }
         }
     }
@@ -297,7 +305,7 @@ fn rh_refresh(mut s: Shell, data: std.json.Value) {
 /// where the earlier ones end, and the end is read again. The person is told why nothing
 /// came, unless a hit's walk or the service being away says so itself, or the find in the
 /// conversation asked (its bar goes on saying what is not shown).
-pub fn rh_lost(mut s: Shell, key: Key, before: str, name: str, words: str) -> bool {
+pub fn rh_lost(mut s: Shell, key: Key, before: str, name: str, words: str, manual: bool, quiet: bool) -> bool {
     if before == "" || !s.reader.open || !s.reader.key.same(key) || !s.reader.tail { return true }
     if before != s.reader.asked {
         // A page read again for a message's text: that message says it couldn't be loaded.
@@ -316,12 +324,18 @@ pub fn rh_lost(mut s: Shell, key: Key, before: str, name: str, words: str) -> bo
         } else {
             s.reader.earlier = ""
         }
-        request(mut s, .Reader { key: key.clone() })
+        request_origin(mut s, .Reader { key: key.clone() }, manual, quiet)
     }
     // A hit already shown keeps its name (find.blood): only one still walked to is a walk.
     let walking = s.find.target != "" && !s.find.landed && s.find.reading.same(key)
     let away = name == "Closed" || name == "Offline"
     let finding = s.reader.find.open && rh_missing(s)
-    if !walking && !away && !finding { s.say(words, .Quiet, "", .Nothing, 5000) }
+    if !walking && !away && !finding && !quiet {
+        if manual {
+            if refresh_notice_free(s) { refresh_say(mut s, words, .Quiet, 5000) }
+        } else {
+            s.say(words, .Quiet, "", .Nothing, 5000)
+        }
+    }
     walking
 }

@@ -89,7 +89,7 @@ fn wire_duplicate(a: ReqKind, b: ReqKind) -> bool {
     }
 }
 
-priv fn request_enqueue(mut s: Shell, kind: ReqKind, tries: u8, release: Option<post.DeliveryPick>) {
+priv fn request_enqueue(mut s: Shell, kind: ReqKind, tries: u8, release: Option<post.DeliveryPick>, manual: bool, quiet: bool) {
     let epoch = wire_epoch(s, kind)
     if s.photos.warm.len() > 0 {
         match kind {
@@ -129,16 +129,28 @@ priv fn request_enqueue(mut s: Shell, kind: ReqKind, tries: u8, release: Option<
             i += 1
         }
     }
+    let seq = s.net.next_seq
+    s.net.next_seq = if seq == std.u64.MAX { std.u64.MAX } else { seq + 1 }
     for i in start..s.net.queue.len() {
         let q = s.net.queue[i]
-        if q.epoch == epoch && wire_duplicate(kind, q.kind) { return }
+        if q.epoch == epoch && wire_duplicate(kind, q.kind) {
+            s.net.queue[i].seq = seq
+            if manual { s.net.queue[i].manual = true }
+            if !quiet { s.net.queue[i].quiet = false }
+            return
+        }
     }
-    s.net.queue.push(Req { release: release.clone(), kind: kind.clone(), epoch, tries })
+    s.net.queue.push(Req { release: release.clone(), kind: kind.clone(), epoch, tries, seq, manual, quiet })
 }
-pub fn request_with(mut s: Shell, kind: ReqKind, tries: u8) { request_enqueue(mut s, kind, tries, .None) }
-pub fn request_once(mut s: Shell, kind: ReqKind) { request_enqueue(mut s, kind, 2, .None) }
-pub fn request_release(mut s: Shell, kind: ReqKind, release: post.DeliveryPick) { request_enqueue(mut s, kind, 2, .Some(release.clone())) }
-pub fn request(mut s: Shell, kind: ReqKind) { request_enqueue(mut s, kind, 1, .None) }
+pub fn request_with(mut s: Shell, kind: ReqKind, tries: u8) { request_enqueue(mut s, kind, tries, .None, false, false) }
+pub fn request_once(mut s: Shell, kind: ReqKind) { request_enqueue(mut s, kind, 2, .None, false, false) }
+pub fn request_release(mut s: Shell, kind: ReqKind, release: post.DeliveryPick) { request_enqueue(mut s, kind, 2, .Some(release.clone()), false, false) }
+pub fn request(mut s: Shell, kind: ReqKind) { request_enqueue(mut s, kind, 1, .None, false, false) }
+pub fn request_manual(mut s: Shell, kind: ReqKind) { request_enqueue(mut s, kind, 1, .None, true, false) }
+pub fn request_quiet(mut s: Shell, kind: ReqKind) { request_enqueue(mut s, kind, 1, .None, false, true) }
+pub fn request_origin(mut s: Shell, kind: ReqKind, manual: bool, quiet: bool) {
+    request_enqueue(mut s, kind, 1, .None, manual, quiet)
+}
 
 /// Navigation: the place, tab or search on screen changed. Its rows go at once and its first
 /// page is asked for; whatever was asked of the place before is retired.
@@ -211,6 +223,11 @@ pub fn list_switch(mut s: Shell) {
 pub fn list_refresh(mut s: Shell) {
     if s.search.open && s.search.asked != "" { return }
     request(mut s, .View { more: false, keep: true })
+}
+
+pub fn list_refresh_origin(mut s: Shell, manual: bool, quiet: bool) {
+    if s.search.open && s.search.asked != "" { return }
+    request_origin(mut s, .View { more: false, keep: true }, manual, quiet)
 }
 
 fn wire_optional(text: str) -> str {
@@ -328,8 +345,12 @@ pub fn wire_command(s: Shell, r: Req) -> str {
         .Network { path } => "{\"NetworkChanged\":${std.json.encode(path)}}"
         .Download { on } => "{\"DownloadAnyway\":{\"on\":${on}}}"
         .Foreground { on } => "{\"SetForeground\":${on}}"
-        .CheckMail => "{\"CheckNow\":null}"
-        .CheckAccount { account } => "{\"CheckNow\":${std.json.encode(account)}}"
+        .CheckMail => if r.manual { "{\"CheckNow\":{\"account\":null,\"report_queued\":true}}" } else { "{\"CheckNow\":null}" }
+        .CheckAccount { account } => if r.manual {
+            "{\"CheckNow\":{\"account\":${std.json.encode(account)},\"report_queued\":true}}"
+        } else {
+            "{\"CheckNow\":${std.json.encode(account)}}"
+        }
         .Directory => "\"Directory\""
         .View { more, keep } => {
             // A saved search's tab reads the service's page of exactly that saved search in
@@ -535,6 +556,7 @@ pub fn wire_drop_reads(mut s: Shell) {
     }
     s.net.queue = move keep
     for (acct, folder) in dropped_folders { folder_progress_clear_pending(mut s, acct, folder) }
+    refresh_drop_reads(mut s)
     if dropped_begin && s.draft.phase is .Creating {
         s.draft.phase = .Idle
         s.draft.after_save = .None
@@ -648,6 +670,9 @@ pub fn wire_requeue_read(mut s: Shell) {
             if r.kind is .View { more: false, keep: false } {
                 s.net.queue[i].kind = .View { more: false, keep: false }
             }
+            s.net.queue[i].seq = std.num.max<u64>(s.net.queue[i].seq, r.seq)
+            if r.manual { s.net.queue[i].manual = true }
+            if !r.quiet { s.net.queue[i].quiet = false }
             return
         }
     }
@@ -733,10 +758,10 @@ pub fn wire_pop_main(mut s: Shell, defer_snapshots: bool) -> Option<str> {
         if r.kind is .SaveDraft { s.draft.dirty = false }
         if r.kind is .FindHere { .. } { rf_sent(mut s) }
         // A Mail action asked again after Stale or Full adds its echo only once.
-        if r.kind is .Mail { key, .. } && r.tries < 2 { wire_expect(mut s, key) }
+        if r.kind is .Mail { key, .. } && r.tries < 2 { wire_expect(mut s, key, r.manual, r.quiet) }
         // A reply's own Done (reply_done.blood). Asked again after Stale or Full, its echo is
         // expected already.
-        if r.kind is .ReplyDone { key, .. } && r.tries < 2 { wire_expect(mut s, key) }
+        if r.kind is .ReplyDone { key, .. } && r.tries < 2 { wire_expect(mut s, key, r.manual, r.quiet) }
         s.net.flying = .Some(move r)
         s.net.sent += 1
         return .Some(move command)
@@ -745,20 +770,19 @@ pub fn wire_pop_main(mut s: Shell, defer_snapshots: bool) -> Option<str> {
 }
 
 /// Our own change to `key` is on its way: the service will say so to every client, us included.
-fn wire_expect(mut s: Shell, key: Key) {
-    if s.net.echoes.len() >= 16 { let _ = s.net.echoes.remove(0) ?? Key {} }
-    s.net.echoes.push(key.clone())
+fn wire_expect(mut s: Shell, key: Key, manual: bool, quiet: bool) {
+    if s.net.echoes.len() >= 16 { let _ = s.net.echoes.remove(0) ?? Echo {} }
+    s.net.echoes.push(Echo { key: key.clone(), manual, quiet })
 }
 
-/// Takes `key` off the echoes: true when it was one.
-fn wire_echoed(mut s: Shell, key: Key) -> bool {
+/// Takes `key` off the echoes, returning its recorded origin when it was one.
+fn wire_echoed(mut s: Shell, key: Key) -> Option<Echo> {
     for i in 0..s.net.echoes.len() {
-        if s.net.echoes[i].same(key) {
-            let _ = s.net.echoes.remove(i) ?? Key {}
-            return true
+        if s.net.echoes[i].key.same(key) {
+            return .Some(s.net.echoes.remove(i) ?? Echo {})
         }
     }
-    false
+    .None
 }
 
 fn wire_string(v: std.json.Value) -> str {
@@ -805,7 +829,7 @@ fn wire_places(mut d: Directory, places: std.json.Value, unified: bool) {
     }
 }
 
-fn wire_directory(mut s: Shell, data: std.json.Value) {
+fn wire_directory(mut s: Shell, data: std.json.Value, manual: bool, quiet: bool) {
     let inbox = field(data, "inbox")
     let d = Directory { loaded: true, keep_copy: wire_flag(data, "keep_draft_copy"), inbox_total: wire_num(inbox, "total"), inbox_unread: wire_num(inbox, "unread") }
     let repair = field(data, "repaired")
@@ -814,7 +838,7 @@ fn wire_directory(mut s: Shell, data: std.json.Value) {
     }
     if d.repaired != s.dir.repaired {
         if s.notice.does == NoticeDo.DismissRepair { s.notice.on = false }
-        if d.repaired != 0 && !s.notice.on { s.say("Search index rebuilt.", .Quiet, "", .DismissRepair, 9000) }
+        if d.repaired != 0 && (!s.notice.on || refresh_is_fallback_notice(s.notice)) { s.say("Search index rebuilt.", .Quiet, "", .DismissRepair, 9000) }
     }
     d.network = word(data, "network")
     d.auto_images = wire_flag(data, "auto_images")
@@ -836,6 +860,7 @@ fn wire_directory(mut s: Shell, data: std.json.Value) {
             can_file: word(rights, "mark") != "Refused" || wire_flag(rights, "remote_writes"),
             can_make_label: !(field(rights, "can_make_label") is .Bool { value: false }),
             google: word(info, "kind") == "google", skipped: wire_num(a, "unreadable_count"),
+            messages: wire_num(field(a, "inventory"), "messages"),
             trouble: wire_trouble(field(a, "trouble")),
             imap: word(info, "kind") == "imap", owner: word(info, "owner"), imap_folders: imap_folders(a),
             id, name: word(info, "name"), address: word(info, "address"),
@@ -863,7 +888,7 @@ fn wire_directory(mut s: Shell, data: std.json.Value) {
     if !(field(data, "revision") is .Null) { s.net.revision = wire_num(data, "revision") }
     let was_down = s.net.down
     s.net.down = false
-    if was_down && s.reader.retry_rich_on_up && !rh_reader_pending(s) { rh_retry_bodies(mut s) }
+    if was_down && s.reader.retry_rich_on_up && !rh_reader_pending(s) { rh_retry_bodies_with(mut s, manual, quiet) }
     // A label's name field or its question follows the directory and the revision just read.
     label_editor_follow(mut s)
     // A space's editor lists the inboxes as they stand now.
@@ -1204,13 +1229,13 @@ fn wire_bodies(packed: std.json.Value) -> Map<str, str> {
     html
 }
 
-fn wire_reader(mut s: Shell, key: Key, page: std.json.Value, packed: std.json.Value) -> bool {
+fn wire_reader(mut s: Shell, key: Key, page: std.json.Value, packed: std.json.Value, manual: bool, quiet: bool) -> bool {
     if !s.reader.open || !s.reader.key.same(key) { return false }
     let named = wire_key(field(page, "key"))
     if !named.none() && !named.same(key) { return false }
     // The first page of a conversation longer than it is not read: its end is asked for, and
     // that is what is read (reader_history.blood).
-    if rh_begins(mut s, key, page) { return true }
+    if rh_begins(mut s, key, page, manual, quiet) { return true }
     let data = field(page, "messages")
     let messages: Vec<Message> = []
     let unread = false
@@ -1301,23 +1326,23 @@ fn wire_reader(mut s: Shell, key: Key, page: std.json.Value, packed: std.json.Va
     }
     s.reader.fault = ""
     if !s.reader.restored && s.reader.messages[n - 1].state == TextState.NotFetched && s.reader.messages[n - 1].fetch_tries == 0 {
-        red_fetch(mut s, n - 1)
+        red_fetch_with(mut s, n - 1, manual, quiet)
     }
     if unread && !s.reader.restored && edit_refusal(s, key.account, .Read { on: true }) == "" {
         let verb = Verb.Read { on: true }
         red_patch(mut s, key, verb)
-        request(mut s, .Mail { key: key.clone(), verb, ticket: 0 })
+        request_origin(mut s, .Mail { key: key.clone(), verb, ticket: 0 }, manual, quiet)
     }
     if s.reply_after_open is .Some(mode) {
         s.reply_after_open = .None
         red_reply(mut s, mode)
     }
     // Opened for a found message: that message is shown, or the window moved toward it.
-    find_arrived(mut s, page)
+    find_arrived(mut s, page, manual, quiet)
     meet_reader(mut s, data)
     // Any unfolded message whose HTML this page omitted (such as ReaderTail), or whose earlier
     // request hit a transient fault (including messages kept above a tail page), asks once.
-    rh_retry_bodies(mut s)
+    rh_retry_bodies_with(mut s, manual, quiet)
     true
 }
 
@@ -1570,7 +1595,7 @@ fn wire_drafts(mut s: Shell, data: std.json.Value) {
 
 // The outer variant is matched against the request as well as the JSON tag.
 // A wrong-shaped success follows the same cleanup path as an Invalid fault.
-fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) -> bool {
+fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value, manual: bool, quiet: bool) -> bool {
     let object = data is .Object { .. }
     og_seen(mut s, kind, tag, data)
     match kind {
@@ -1709,11 +1734,11 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) -> b
         }
         .CheckMail | .CheckAccount { .. } => {
             if tag != "Configured" && tag != "Queued" { return false }
-            red_refresh(mut s)
+            if manual { red_refresh_manual(mut s) } else { red_refresh_quiet(mut s) }
         }
         .Directory => {
             if tag != "Directory" || !object { return false }
-            wire_directory(mut s, data)
+            wire_directory(mut s, data, manual, quiet)
             place_directory(mut s)
             quiet_directory(mut s)
             suggest_directory(mut s)
@@ -1748,9 +1773,9 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) -> b
         }
         .Reader { key } => {
             if !object { return false }
-            if tag == "Reader" { return wire_reader(mut s, key, data, std.json.Value.Null) }
+            if tag == "Reader" { return wire_reader(mut s, key, data, std.json.Value.Null, manual, quiet) }
             if tag != "ReaderWithBodies" { return false }
-            return wire_reader(mut s, key, field(data, "page"), data)
+            return wire_reader(mut s, key, field(data, "page"), data, manual, quiet)
         }
         .FindHere { key } => {
             if tag != "ConversationMatches" || !(data is .List { .. }) { return false }
@@ -1758,9 +1783,9 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) -> b
         }
         .Hydrate { key, message } => {
             if tag != "Hydrated" { return false }
-            request(mut s, .Reader { key: key.clone() })
+            request_origin(mut s, .Reader { key: key.clone() }, manual, quiet)
             // Above a long conversation's end, the end's own read does not bring its text.
-            rh_hydrated(mut s, key, message)
+            rh_hydrated(mut s, key, message, manual, quiet)
         }
         // `wire_deliver` reads this answer where it lies: it never comes here as a `Value`.
         .Pictures { .. } => return false
@@ -1887,7 +1912,7 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) -> b
             if tag != "Draft" || !object { return false }
             return continued_answer(mut s, Key { account: account.clone(), id: conversation.clone() }, subject, had_text, data)
         }
-        .Find { ask } => return find_answer(mut s, ask, tag, data)
+        .Find { ask } => return find_answer(mut s, ask, tag, data, manual, quiet)
         .Screening { ask } => return screening_answer(mut s, ask, tag, data)
         .Suggest { ask } => return suggest_answer(mut s, ask, tag, data)
         .Rule { ask } => return rule_answer(mut s, ask, tag, data)
@@ -1912,9 +1937,13 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) -> b
 }
 
 fn wire_ok(mut s: Shell, kind: ReqKind, ok: std.json.Value) -> bool {
-    let accepted = if ok is .Str { value } { wire_answer(mut s, kind, value, std.json.Value.Null) }
+    wire_ok_with(mut s, kind, ok, false, false)
+}
+
+fn wire_ok_with(mut s: Shell, kind: ReqKind, ok: std.json.Value, manual: bool, quiet: bool) -> bool {
+    let accepted = if ok is .Str { value } { wire_answer(mut s, kind, value, std.json.Value.Null, manual, quiet) }
         else if ok is .Object { keys, values } && keys.len() == 1 && values.len() == 1 {
-            wire_answer(mut s, kind, keys.get(0), values.get(0))
+            wire_answer(mut s, kind, keys.get(0), values.get(0), manual, quiet)
         } else { false }
     if accepted { og_saved(mut s) }
     accepted
@@ -1953,7 +1982,7 @@ fn wire_retry(mut s: Shell, r: Req, directory: bool) {
     try { s.net.queue.insert(0, move again)? } catch { std.NotFound { .. } => () }
     if directory {
         // Promote a directory read already owed rather than duplicating it.
-        request(mut s, .Directory)
+        request_origin(mut s, .Directory, r.manual, r.quiet)
         for i in 0..s.net.queue.len() {
             if s.net.queue[i].kind is .Directory {
                 let at = i
@@ -2035,11 +2064,12 @@ fn wire_stale_draft(mut s: Shell, send: bool) {
 fn wire_down(mut s: Shell, offline: bool, quiet: bool) {
     if !s.net.down {
         s.reader.retry_rich_on_up = true
-        if !quiet {
+        if !quiet && refresh_notice_free(s) {
             s.say(if offline { "You're offline." } else { "Crypt's service stopped." }, .Warn, "Try again", .Retry, 6000)
         }
     }
     s.net.down = true
+    refresh_cancel(mut s)
 }
 
 fn wire_failed(mut s: Shell, r: Req, err: std.json.Value) {
@@ -2152,26 +2182,50 @@ fn wire_failed(mut s: Shell, r: Req, err: std.json.Value) {
         }
         .Network { .. } | .Foreground { .. } => return
         .FolderRead { account, folder, scope } => {
-            folder_finished(mut s, account, folder, scope, name, words)
+            folder_finished_guarded(mut s, account, folder, scope, name, words)
             return
         }
         .Download { .. } => { tell = true }
         .CheckMail | .CheckAccount { .. } => {
-            red_refresh(mut s)
-            if name == "Offline" {
-                let message = if s.dir.network == "Offline" { "You’re offline." }
-                    else if limited_downloads(s) && !s.dir.download { "Older mail is paused on this network." }
-                    else { "Couldn’t check every account. See Settings for details." }
-                s.say(message, .Warn, "", .Nothing, 5500)
+            if !r.manual {
+                red_refresh_quiet(mut s)
+                if name == "Offline" { return }
+                said = true
+            } else {
+                red_refresh_manual(mut s)
+                let done = refresh_check_failed(mut s)
+                if name == "Offline" {
+                    if done && refresh_notice_free(s) {
+                        let message = if s.dir.network == "Offline" { "You’re offline." }
+                            else if limited_downloads(s) && !s.dir.download { "Older mail is paused on this network." }
+                            else { "Couldn’t check every account. See Settings for details." }
+                        refresh_say(mut s, message, .Warn, 5500)
+                    }
+                    return
+                }
+                if !away {
+                    if done && refresh_notice_free(s) { refresh_say(mut s, words, .Bad, 6000) }
+                    return
+                }
+                let post_retry = !s.net.down && refresh_notice_free(s)
+                wire_down(mut s, name == "Offline", !post_retry)
+                if post_retry { s.notice.still = true }
                 return
             }
-            tell = true
         }
         .Meet { ask } => { said = meet_failed(mut s, ask, err) }
         .Directory => {
+            let was_awaiting = s.refresh is .AwaitingDir { dir_seq, .. } && r.seq >= dir_seq
+            if was_awaiting { refresh_cancel(mut s) }
             s.dir.fault = words.clone()
             if away { s.reader.retry_rich_on_up = true }
             said = !s.dir.loaded && s.rows.len() == 0
+            if away && was_awaiting && !said && !r.quiet {
+                let post_retry = !s.net.down && refresh_notice_free(s)
+                wire_down(mut s, name == "Offline", !post_retry)
+                if post_retry { s.notice.still = true }
+                return
+            }
         }
         .ServerQuery { .. } => {
             s.say("Couldn’t search this server. Showing downloaded mail.", .Warn, "", .Nothing, 5000)
@@ -2192,7 +2246,7 @@ fn wire_failed(mut s: Shell, r: Req, err: std.json.Value) {
             s.reader.fault = words.clone()
             s.reply_after_open = .None
             if away { s.reader.retry_rich_on_up = true }
-            else if !rh_reader_pending(s) && s.reader.retry_rich_on_up { rh_retry_bodies(mut s) }
+            else if !rh_reader_pending(s) && s.reader.retry_rich_on_up { rh_retry_bodies_with(mut s, r.manual, r.quiet) }
             said = s.reader.messages.len() == 0
         }
         .Hydrate { message, .. } => {
@@ -2314,7 +2368,7 @@ fn wire_failed(mut s: Shell, r: Req, err: std.json.Value) {
             said = true
             tell = false
         }
-        .Find { ask } => find_failed(mut s, ask, name, words)
+        .Find { ask } => find_failed(mut s, ask, name, words, r.manual, r.quiet)
         .Screening { ask } => {
             // A list's failure is said in the menu itself; a refused answer is put back and said here.
             let own = screening_failed(mut s, ask, err)
@@ -2380,8 +2434,12 @@ fn wire_failed(mut s: Shell, r: Req, err: std.json.Value) {
             tell = true
         }
     }
-    if away { wire_down(mut s, name == "Offline", said) }
-    else if tell { s.say(words, .Bad, "", .Nothing, 6000) }
+    if away {
+        let post_retry = !s.net.down && !(said || r.quiet) && refresh_notice_free(s)
+        wire_down(mut s, name == "Offline", said || r.quiet)
+        if post_retry && r.manual { s.notice.still = true }
+    }
+    else if tell && !r.quiet { s.say(words, .Bad, "", .Nothing, 6000) }
 }
 
 pub fn wire_deliver(mut s: Shell, result: str) {
@@ -2414,7 +2472,15 @@ fn wire_deliver_req(mut s: Shell, r: Req, result: str) {
                 return
             }
             if keys.get(i) == "ok" {
-                if wire_ok(mut s, r.kind, values.get(i)) { return }
+                let ok = values.get(i)
+                if wire_ok_with(mut s, r.kind, ok, r.manual, r.quiet) {
+                    if (r.kind is .CheckMail || r.kind is .CheckAccount { .. }) && r.manual {
+                        refresh_check_ok(mut s, ok is .Str { value } && value == "Queued")
+                    } else if r.kind is .Directory {
+                        refresh_dir_ok(mut s, r.seq)
+                    }
+                    return
+                }
                 break
             }
         }
@@ -2441,9 +2507,11 @@ fn wire_changed(mut s: Shell, change: std.json.Value, all: bool) {
         s.net.echoes.clear()
     } else {
         let threads = field(change, "threads")
-        if length(threads) == 1 && wire_echoed(mut s, wire_key(wire_at(threads, 0))) {
-            request(mut s, .Directory)
-            return
+        if length(threads) == 1 {
+            if wire_echoed(mut s, wire_key(wire_at(threads, 0))) is .Some(echo) {
+                request_origin(mut s, .Directory, echo.manual, echo.quiet)
+                return
+            }
         }
     }
     // A mute or a block may have been made elsewhere, or gone with an action taken back.
@@ -2515,10 +2583,12 @@ pub fn wire_notice(mut s: Shell, frame: str) {
         let protocol = word(root, "protocol")
         if protocol != "" && protocol != "1" {
             s.net.down = true
+            refresh_cancel(mut s)
             s.say("This Crypt service speaks a newer protocol. Update Crypt.", .Bad, "", .Nothing, 600000)
         }
     } else if kind == "startup_failed" {
         s.net.down = true
+        refresh_cancel(mut s)
         s.say("Crypt's service couldn't start.", .Bad, "Try again", .Retry, 600000)
     }
 }

@@ -58,18 +58,38 @@ fn red_open_row(mut s: Shell, row: u64) {
     red_open(mut s)
 }
 
-fn red_refresh(mut s: Shell) {
-    request(mut s, .Directory)
+fn red_refresh(mut s: Shell) { red_refresh_with(mut s, false, false) }
+
+/// Like `red_refresh`, marking newly queued follow-up reads as quiet so an automatic background
+/// check's failure updates connection state without popping a `Try again` toast.
+pub fn red_refresh_quiet(mut s: Shell) { red_refresh_with(mut s, false, true) }
+
+/// Like `red_refresh`, tagging follow-up reads with manual-refresh origin so an `Offline`/`Closed`
+/// failure posts a static, deadline-driven `Retry` notice instead of starting 8 ms redraws.
+pub fn red_refresh_manual(mut s: Shell) { red_refresh_with(mut s, true, false) }
+
+fn red_refresh_with(mut s: Shell, manual: bool, quiet: bool) {
+    request_origin(mut s, .Directory, manual, quiet)
     if !s.list.loading {
-        if s.list.loaded { list_refresh(mut s) } else { list_load(mut s) }
+        if s.list.loaded {
+            list_refresh_origin(mut s, manual, quiet)
+        } else {
+            let before = s.net.queue.len()
+            list_load(mut s)
+            if (manual || quiet) && s.net.queue.len() > before {
+                let last = s.net.queue.len() - 1
+                if manual { s.net.queue[last].manual = true }
+                if quiet { s.net.queue[last].quiet = true }
+            }
+        }
     } else if s.net.ro_flying is .Some(f) && f.epoch == s.list.epoch && f.kind is .View { more: false, .. } {
         // An in-flight initial snapshot may predate this change; queue one follow-up refresh
         // behind it without bumping the epoch.
-        list_refresh(mut s)
+        list_refresh_origin(mut s, manual, quiet)
     }
     if s.reader.open {
         let key = s.reader.key.clone()
-        request(mut s, .Reader { key })
+        request_origin(mut s, .Reader { key }, manual, quiet)
     }
 }
 
@@ -170,7 +190,9 @@ fn red_search_close(mut s: Shell) {
 }
 
 /// Asks for message `index`'s formatted HTML once when it has one not loaded yet.
-pub fn red_want_rich(mut s: Shell, index: u64) {
+pub fn red_want_rich(mut s: Shell, index: u64) { red_want_rich_with(mut s, index, false, false) }
+
+pub fn red_want_rich_with(mut s: Shell, index: u64, manual: bool, quiet: bool) {
     if !s.reader.open || index >= s.reader.messages.len() { return }
     let msg = s.reader.messages[index]
     if msg.rich_state != RichState.Unloaded || msg.id == "" { return }
@@ -178,16 +200,18 @@ pub fn red_want_rich(mut s: Shell, index: u64) {
     let key = s.reader.key.clone()
     let message = msg.id.clone()
     s.reader.messages[index].rich_state = RichState.Loading
-    request(mut s, .Find { ask: .Body { key, message } })
+    request_origin(mut s, .Find { ask: .Body { key, message } }, manual, quiet)
 }
 
 /// Unfolds message `index`, prepares its document when its text is here, and asks for its
 /// formatted HTML once when it has one not loaded yet.
-pub fn red_unfold(mut s: Shell, index: u64) {
+pub fn red_unfold(mut s: Shell, index: u64) { red_unfold_with(mut s, index, false, false) }
+
+pub fn red_unfold_with(mut s: Shell, index: u64, manual: bool, quiet: bool) {
     if index >= s.reader.messages.len() { return }
     s.reader.messages[index].open = true
     rich_ready(mut s.reader.messages[index])
-    red_want_rich(mut s, index)
+    red_want_rich_with(mut s, index, manual, quiet)
 }
 
 /// The newest message on arrival, or the one just unfolded, keeps its place. The earliest
@@ -321,7 +345,9 @@ fn red_print(mut s: Shell) {
     if print_ready(s) { s.print_all = false; s.print_next = true }
 }
 
-fn red_fetch(mut s: Shell, index: u64) {
+fn red_fetch(mut s: Shell, index: u64) { red_fetch_with(mut s, index, false, false) }
+
+fn red_fetch_with(mut s: Shell, index: u64, manual: bool, quiet: bool) {
     if !s.reader.open || index >= s.reader.messages.len() { return }
     if s.reader.messages[index].state == TextState.Fetching { return }
     let message = s.reader.messages[index].id.clone()
@@ -329,7 +355,7 @@ fn red_fetch(mut s: Shell, index: u64) {
     s.reader.messages[index].state = TextState.Fetching
     if s.reader.messages[index].fetch_tries < 255 { s.reader.messages[index].fetch_tries += 1 }
     let key = s.reader.key.clone()
-    request(mut s, .Hydrate { key, message })
+    request_origin(mut s, .Hydrate { key, message }, manual, quiet)
 }
 
 // A mark is an absolute write, including when replaying its inverse. A refresh that
@@ -1074,7 +1100,7 @@ fn red_back(mut s: Shell) {
     else if date_jump_held(s) { date_jump_back(mut s) }
     // With nothing left to put away, a saved search's tab gives the list back to the inbox's
     // first tab (inbox_tabs.blood).
-    else if !s.feed.focused && !s.feed.pointed && !s.notice.on && tabs_own(s) is .Some(_) { tabs_leave_own(mut s) }
+    else if !s.feed.focused && !s.feed.pointed && !pane_notice_up(s) && tabs_own(s) is .Some(_) { tabs_leave_own(mut s) }
     else {
         if s.feed.focused || s.feed.pointed { let _ = feed_groups_back(mut s) }
         s.feed.focused = false
@@ -1155,13 +1181,14 @@ pub fn reduce(mut s: Shell, act: Act) -> Cmd<Act> {
         .TrailBack => trail_back(mut s)
         .TrailForward => trail_forward(mut s)
         .CheckMail => {
-            request(mut s, .CheckMail)
+            request_manual(mut s, .CheckMail)
+            refresh_begin(mut s)
             if !s.search.open { folder_visible(mut s, s.list.scope) }
         }
         .CheckAccount { account } => {
             if account != "" {
-                request(mut s, .CheckAccount { account: account.clone() })
-                s.say("Checking mail…", .Quiet, "", .Nothing, 3000)
+                request_manual(mut s, .CheckAccount { account: account.clone() })
+                refresh_begin(mut s)
             }
         }
         .ReadFolder { account, name } => folder_request(mut s, account, name)
@@ -1518,12 +1545,15 @@ pub fn reduce(mut s: Shell, act: Act) -> Cmd<Act> {
 pub fn clock_tick(mut s: Shell, now_ms: u64) -> bool {
     s.clock.now_ms = now_ms
     people_tick(mut s, now_ms)
-    let repaint = pane_notice_up(s) || tone_moves(s)
+    let repaint = pane_notice_animating(s) || tone_moves(s)
+    if refresh_tick(mut s, now_ms) { repaint = true }
     discard_expire(mut s)
     if find_tick(mut s, now_ms) { repaint = true }
+    if s.notice.on && s.notice.still && now_ms < s.notice.born_ms { s.notice.born_ms = now_ms }
     if s.notice.on && now_ms >= s.notice.born_ms && now_ms - s.notice.born_ms >= s.notice.life_ms {
+        let hidden_fallback = refresh_is_fallback_notice(s.notice) && refresh_band_visible(s)
         s.notice.on = false
-        repaint = true
+        if !hidden_fallback { repaint = true }
     }
     // A quiet moment after the last edit saves the draft. While the service is away the words
     // wait: the save is asked again when it is back, or when the person sends.

@@ -74,7 +74,7 @@ test "CheckAccount queues per-account CheckNow and setup_finish keeps IMAP sendi
     let _ = reduce(mut s, .CheckAccount { account: "imap2" })
     let _ = reduce(mut s, .CheckAccount { account: "imap2" })
     assert s.net.queue.len() == 1
-    assert wire_pop(mut s) == .Some("{\"CheckNow\":\"imap2\"}")
+    assert wire_pop(mut s) == .Some("{\"CheckNow\":{\"account\":\"imap2\",\"report_queued\":true}}")
 
     // IMAP rejoin reply carrying both reading and sending preserves online_send and says Signed in.
     let r = Shell {}
