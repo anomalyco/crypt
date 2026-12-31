@@ -57,8 +57,8 @@ pub fn fid_contact(field: ContactField) -> ui.Id {
     }
 }
 
-pub fn fid_contact_cancel() -> ui.Id { ct_all_id().child("keys").child("cancel") }
-pub fn fid_contact_save() -> ui.Id { ct_all_id().child("keys").child("save") }
+pub fn fid_contact_cancel() -> ui.Id { ct_all_id().child("keys").child("cancel").child("hit") }
+pub fn fid_contact_save() -> ui.Id { ct_all_id().child("keys").child("save").child("hit") }
 
 fn contact_strip_tel(raw: str) -> str {
     let t = raw.trim()

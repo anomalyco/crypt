@@ -520,6 +520,12 @@ fn cap_button(mut v: ui.View<Act>, key: str, text: str, height: f32, pad_x: f32,
     id
 }
 
+/// True when `focus` is on a `key_button_caps` / `primary_button_caps` control rooted at `base`,
+/// whether its shortcut caps are shown (`<key>/hit`) or omitted (`<key>`).
+pub fn fid_is_button(focus: ui.Id, base: ui.Id) -> bool {
+    focus == base || focus == base.child("hit")
+}
+
 /// A secondary key with optional space-separated shortcut caps nested inside its right edge.
 pub fn key_button_caps(mut v: ui.View<Act>, key: str, text: str, height: f32, pad_x: f32, caps: str, s: Shell, move msg: Act) -> ui.Id {
     key_button_caps_in(mut v, key, text, height, pad_x, caps, s, s.look(), move msg)

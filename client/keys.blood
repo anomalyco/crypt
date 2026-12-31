@@ -173,7 +173,7 @@ fn emit_keys(s: Shell, owner: KeyOwner, mut v: ui.View<Act>) {
             // A link's card has the keys: Return is the person's own press to open it. Where Tab
             // has put the keys on one of the card's other keys, Return presses that one.
             v.key(.Escape, bare(), .LinkClose)
-            if !(s.focus == fid_link_cancel() || s.focus == fid_link_copy() || s.focus == fid_link_save()) { v.key(.Enter, bare(), .LinkOpen) }
+            if !(fid_is_button(s.focus, fid_link_cancel()) || fid_is_button(s.focus, fid_link_copy()) || fid_is_button(s.focus, fid_link_save())) { v.key(.Enter, bare(), .LinkOpen) }
             v.key(.Char { ch: 'c' }, chord(), .LinkCopy)
         }
         .Headers => {
@@ -252,7 +252,7 @@ fn emit_root_keys(s: Shell, mut v: ui.View<Act>) {
             v.key(.Enter, bare(), .DraftNext)
             v.key(.Tab, bare(), .DraftNext)
             v.key(.Tab, shifted(), .DraftPrev)
-        } else if s.focus == fid_send() {
+        } else if fid_is_button(s.focus, fid_send_base()) {
             // Back from Send is the message, which is no control of the window's own.
             v.key(.Tab, shifted(), .DraftPrev)
         } else if files_row(s) is .Some(row) {

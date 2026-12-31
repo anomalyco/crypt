@@ -417,3 +417,60 @@ test "Windows trailing caption-button inset keeps top-bar controls clear across 
         }
     }
 }
+
+test "cap_button focus IDs match rendered controls in Link card, Save contact, and Compose Send (#221)" {
+    // Save contact modal always shows keycaps: Save and Cancel mount under <key>/hit.
+    let c = TmApp {}
+    c.s.vw = 1000.0
+    c.s.vh = 720.0
+    c.s.dir.loaded = true
+    contact_open(mut c.s, "Ada Lovelace", "", "ada@example.invalid")
+    assert c.s.focus_next == fid_contact_save()
+    let wc = tm_render(c)
+    assert wc.slab.v.decl.find(fid_contact_save()) is .Some(si) && wc.slab.v.decl.kind[si.to_u64()] is ui.engine.Kind.Button
+    assert wc.slab.v.decl.find(fid_contact_cancel()) is .Some(ci) && wc.slab.v.decl.kind[ci.to_u64()] is ui.engine.Kind.Button
+
+    // Link card: fid_is_button matches both wide (<key>/hit) and narrow (<key>) buttons.
+    for vw in [1000.0f32, 320.0f32] {
+        let l = TmApp {}
+        l.s.vw = vw
+        l.s.vh = 720.0
+        l.s.dir.loaded = true
+        l.s.link = LinkCard { open: true, kind: .Web, href: "https://example.com/a", host: "example.com" }
+        let wl = tm_render(l)
+        let cancel_base = fid_link_cancel()
+        let cancel_hit = cancel_base.child("hit")
+        let cancel_btn = if wl.slab.v.decl.find(cancel_hit) is .Some(_) { cancel_hit } else { cancel_base }
+        assert wl.slab.v.decl.find(cancel_btn) is .Some(bi) && wl.slab.v.decl.kind[bi.to_u64()] is ui.engine.Kind.Button
+        assert fid_is_button(cancel_btn, fid_link_cancel())
+        let copy_base = fid_link_copy()
+        let copy_hit = copy_base.child("hit")
+        let copy_btn = if wl.slab.v.decl.find(copy_hit) is .Some(_) { copy_hit } else { copy_base }
+        assert wl.slab.v.decl.find(copy_btn) is .Some(pi) && wl.slab.v.decl.kind[pi.to_u64()] is ui.engine.Kind.Button
+        assert fid_is_button(copy_btn, fid_link_copy())
+        if vw >= 900.0 {
+            assert cancel_btn == cancel_hit && copy_btn == copy_hit
+        }
+    }
+
+    // Compose Send: fid_send(s) points to the actual Button both with caps (>= 550) and without (< 550),
+    // and Tab / Shift+Tab walk Body <-> Send in both widths.
+    for vw in [900.0f32, 480.0f32] {
+        let d = TmApp {}
+        d.s.vw = vw
+        d.s.vh = 720.0
+        d.s.dir.loaded = true
+        d.s.draft.open = true
+        d.s.draft.mode = .New
+        let send_id = fid_send(d.s)
+        let wd = tm_render(d)
+        assert wd.slab.v.decl.find(send_id) is .Some(di) && wd.slab.v.decl.kind[di.to_u64()] is ui.engine.Kind.Button
+        if vw >= 550.0 { assert send_id == fid_send_base().child("hit") } else { assert send_id == fid_send_base() }
+        d.s.focus = fid_body()
+        red_next(mut d.s)
+        assert d.s.focus_next == send_id
+        d.s.focus = send_id
+        red_prev(mut d.s)
+        assert d.s.focus_next == fid_body()
+    }
+}

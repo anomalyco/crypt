@@ -144,7 +144,9 @@ pub fn fid_cc() -> ui.Id { tray_id().child("compose").child("cc_row").child("cc"
 pub fn fid_bcc() -> ui.Id { tray_id().child("compose").child("bcc_row").child("bcc") }
 pub fn fid_subject() -> ui.Id { tray_id().child("compose").child("subject") }
 pub fn fid_body() -> ui.Id { tray_id().child("compose").child("body").child("scribe") }
-pub fn fid_send() -> ui.Id { tray_id().child("compose").child("foot").child("send") }
+pub fn cmp_send_has_caps(s: Shell) -> bool { s.vw >= 550.0 }
+pub fn fid_send_base() -> ui.Id { tray_id().child("compose").child("foot").child("send") }
+pub fn fid_send(s: Shell) -> ui.Id { if cmp_send_has_caps(s) { fid_send_base().child("hit") } else { fid_send_base() } }
 
 /// A row's name in the label column ("To", "Cc", "Bcc").
 fn cmp_name(k: Look, words: str, width: f32, mut v: ui.View<Act>) {
@@ -384,7 +386,7 @@ fn cmp_foot(s: Shell, k: Look, mut v: ui.View<Act>) {
     paper.v_pad(mut v, insets(CMP_INSET, 0.0, 0.0, 0.0))
     let sending = s.may_send(s.draft.account)
     let title = if !sending { "Save draft" } else if s.manual_delivery(s.draft.account) { "Queue" } else { "Send" }
-    let send_caps = if s.vw >= 550.0 { if sending { "⌘ ↩" } else { "⌘ S" } } else { "" }
+    let send_caps = if cmp_send_has_caps(s) { if sending { "⌘ ↩" } else { "⌘ S" } } else { "" }
     let _ = primary_button_caps(mut v, "send", title, CMP_SEND_H, if send_caps.len() > 0 { 14.0 } else { 18.0 }, send_caps, s,
         if sending { Act.DraftSend } else { Act.DraftSave })
     let _ = pane_key(mut v, s, k, "attach", "paperclip", 15.0, "Attach file", Act.AttachFile)

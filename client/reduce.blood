@@ -798,13 +798,13 @@ fn red_next(mut s: Shell) {
         else if s.focus == fid_cc() { if s.draft.bcc_open { fid_bcc() } else { fid_subject() } }
         else if s.focus == fid_bcc() { fid_subject() }
         else if s.focus == fid_subject() { fid_body() }
-        else { fid_send() }
+        else { fid_send(s) }
 }
 
 /// The same way back. Nothing stands before To.
 fn red_prev(mut s: Shell) {
     if s.focus == fid_to() { return }
-    s.focus_next = if s.focus == fid_send() { fid_body() }
+    s.focus_next = if fid_is_button(s.focus, fid_send_base()) { fid_body() }
         else if files_row(s) is .Some(_) { fid_body() }
         else if s.focus == fid_body() { fid_subject() }
         else if s.focus == fid_subject() { if s.draft.bcc_open { fid_bcc() } else { fid_cc() } }
