@@ -592,6 +592,15 @@ pub fn req_is_snapshot_read(kind: ReqKind) -> bool {
     kind is .Reader { .. } | .FindHere { .. } | .View { .. } | .Find { ask: .Body { .. } }
 }
 
+/// Whether `kind` may run on the concurrent read-only snapshot lane in `s`'s current state.
+/// A saved-search tab is queued as `.View` but serializes as `InboxSplits` (which may query
+/// FTS5), so it stays on the main lane where the owner gates FTS recovery.
+fn wire_is_snapshot_read(s: Shell, kind: ReqKind) -> bool {
+    if !req_is_snapshot_read(kind) { return false }
+    if kind is .View { .. } && tabs_own(s) is .Some(_) { return false }
+    true
+}
+
 /// Whether a request can mutate local user-visible state and therefore forms a
 /// read-your-writes barrier for the snapshot lane. Network syncs (`CheckMail`, `InboxCheck`,
 /// `FolderRead`, `ServerQuery`) and pure reads do not block cached snapshot reads.
@@ -639,7 +648,7 @@ fn wire_pick_read_index(s: Shell) -> Option<u64> {
     for i in 0..s.net.queue.len() {
         let kind = s.net.queue[i].kind
         if kind is .Directory { dir_ahead = true; continue }
-        if !req_is_snapshot_read(kind) { continue }
+        if !wire_is_snapshot_read(s, kind) { continue }
         if s.net.flying is .Some(f) && wire_same_snapshot_kind(f.kind, kind) { continue }
         match kind {
             .Reader { .. } | .FindHere { .. } | .Find { ask: .Body { .. } } => return .Some(i)
@@ -692,13 +701,13 @@ pub fn wire_requeue_read(mut s: Shell) {
     try { s.net.queue.insert(at, move r)? } catch { std.NotFound { .. } => () }
 }
 
-fn wire_pick_index(queue: Vec<Req>, ro_flying: Option<Req>, defer_snapshots: bool) -> Option<u64> {
+fn wire_pick_index(s: Shell, defer_snapshots: bool) -> Option<u64> {
     let first: Option<u64> = .None
     let deferred = false
     let i: u64 = 0
-    while i < queue.len() {
-        let kind = queue[i].kind
-        if defer_snapshots && req_is_snapshot_read(kind) {
+    while i < s.net.queue.len() {
+        let kind = s.net.queue[i].kind
+        if defer_snapshots && wire_is_snapshot_read(s, kind) {
             deferred = true
             i += 1
             continue
@@ -708,7 +717,7 @@ fn wire_pick_index(queue: Vec<Req>, ro_flying: Option<Req>, defer_snapshots: boo
         if first is .None { first = .Some(i) }
         match kind {
             .Reader { .. } | .FindHere { .. } | .Hydrate { .. } | .Find { ask: .Body { .. } } => {
-                if ro_flying is .Some(ro) && wire_conflicts_with_ro(ro.kind, kind) {
+                if s.net.ro_flying is .Some(ro) && wire_conflicts_with_ro(ro.kind, kind) {
                     return first
                 }
                 return .Some(i)
@@ -727,7 +736,7 @@ pub fn wire_pop(mut s: Shell) -> Option<str> { wire_pop_main(mut s, false) }
 /// writes never bypass a deferred read and still wait for any in-flight snapshot read.
 pub fn wire_pop_main(mut s: Shell, defer_snapshots: bool) -> Option<str> {
     if s.net.flying is .Some(_) { return .None }
-    while wire_pick_index(s.net.queue, s.net.ro_flying, defer_snapshots) is .Some(pick) {
+    while wire_pick_index(s, defer_snapshots) is .Some(pick) {
         if s.net.ro_flying is .Some(ro) && wire_conflicts_with_ro(ro.kind, s.net.queue[pick].kind) {
             return .None
         }

@@ -85,20 +85,53 @@ priv fn register_login_mode(mut db: sqlite.Db, login: SignIn, pull: bool, rebind
     let _ = post.account_put(mut db, remote, wall_ms())?
 }
 
-/// A worker vanished in the middle of these operations. Their fate cannot be
-/// inferred from the absence of a reply. Recovery must precede any new claim.
-fn recover_work(mut db: sqlite.Db) needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError } {
+/// Outcome of a deferred FTS5 gap check in `recover_search_once`.
+@derive(Copy, Eq)
+enum SearchRecovery {
+    /// Already checked, or verified healthy with no rebuild needed.
+    Ready
+    /// Rebuilt in a committed transaction (store revision bumped).
+    Repaired
+    /// Transient SQLite contention prevented checking/repairing; `checked` remains false.
+    Busy
+}
+
+/// Fast in-flight worker recovery that must precede `Ready`, any writer, and any new claim.
+/// Ensures the FTS5 `search` table and its shadow tables exist and match `messages` endpoints (O(log N)) while
+/// leaving the row-count gap scan to `recover_search_once`. Returns true if `search` was rebuilt.
+fn recover_work_fast(mut db: sqlite.Db) -> bool needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError } {
     try {
         let now = wall_ms()
-        let _ = post.recover_search(mut db, now, false)?
+        let rebuilt = post.ensure_search_structure(mut db, now)?
         post.finish_diagnostic(mut db, 0)?
         let _ = post.delivery_recover(mut db, now)?
         let _ = post.intents_recover(mut db, now)?
         let _ = post.draft_jobs_recover(mut db, now)?
+        rebuilt
     } catch {
         post.Fault { .. } => fail sqlite.SqliteError { kind: sqlite.ErrorKind.Sql { primary: 1 }, extended: 1, offset: .None, message: "could not recover outstanding mail" }
         _ => ?
     }
+}
+
+/// Runs the deferred FTS5 gap check once per worker process. On transient SQLite contention,
+/// leaves `checked` false and returns `.Busy` so callers refuse or defer FTS reads and retry later.
+fn recover_search_once(mut db: sqlite.Db, mut checked: bool) -> SearchRecovery needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError } {
+    if checked { return .Ready }
+    try {
+        let repaired = post.recover_search(mut db, wall_ms(), false)?
+        checked = true
+        if repaired { .Repaired } else { .Ready }
+    } catch {
+        err => if bridge_is_busy(err.kind) { .Busy } else { fail err }
+    }
+}
+
+/// A worker vanished in the middle of these operations. Their fate cannot be
+/// inferred from the absence of a reply. Recovery must precede any new claim.
+fn recover_work(mut db: sqlite.Db) needs { sqlite.SqliteSys, std.sys.Clock } fails { sqlite.SqliteError } {
+    let _ = post.recover_search(mut db, wall_ms(), false)?
+    let _ = recover_work_fast(mut db)?
 }
 
 /// Without the send-as grant the profile still verifies the primary, but

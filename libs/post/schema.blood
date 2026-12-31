@@ -525,6 +525,284 @@ priv fn create_partial_indexes(mut db: sqlite.Db) needs { sqlite.SqliteSys } fai
     }
 }
 
+/// Trigger-maintained O(1) count caches kept on schema 2 without bumping `SCHEMA_VERSION`, so
+/// older 0.3.x builds can still open and write the store while keeping every counter exact.
+/// Only plain SQL is used inside the triggers (safe under `PRAGMA trusted_schema = OFF`).
+/// `mailbox_counts` tracks all `slots` rows (`Directory`); `mailbox_category_counts` tracks
+/// `slots JOIN threads` (`View` totals and `sections`), preserving orphan-slot exclusion.
+/// Each entry is `(type, name, tbl_name, sql)` in creation order, using the exact `sql` text
+/// SQLite stores in `sqlite_master` (no `IF NOT EXISTS` and no trailing `;`).
+priv const COUNT_CACHE_DDL: [(str, str, str, str); 12] = [
+    ("table", "account_counts", "account_counts", "CREATE TABLE account_counts (
+    account TEXT PRIMARY KEY NOT NULL,
+    messages INTEGER NOT NULL
+) WITHOUT ROWID"),
+    ("table", "mailbox_counts", "mailbox_counts", "CREATE TABLE mailbox_counts (
+    mailbox TEXT PRIMARY KEY NOT NULL,
+    total INTEGER NOT NULL,
+    unread INTEGER NOT NULL
+) WITHOUT ROWID"),
+    ("table", "mailbox_category_counts", "mailbox_category_counts", "CREATE TABLE mailbox_category_counts (
+    mailbox TEXT NOT NULL,
+    category TEXT NOT NULL,
+    total INTEGER NOT NULL,
+    unread INTEGER NOT NULL,
+    PRIMARY KEY (mailbox, category)
+) WITHOUT ROWID"),
+    ("trigger", "account_counts_ai", "messages", "CREATE TRIGGER account_counts_ai AFTER INSERT ON messages
+BEGIN
+    INSERT INTO account_counts (account, messages) VALUES (NEW.account, 1)
+    ON CONFLICT(account) DO UPDATE SET messages = messages + 1;
+END"),
+    ("trigger", "account_counts_ad", "messages", "CREATE TRIGGER account_counts_ad AFTER DELETE ON messages
+BEGIN
+    UPDATE account_counts SET messages = messages - 1 WHERE account = OLD.account;
+    DELETE FROM account_counts WHERE account = OLD.account AND messages <= 0;
+END"),
+    ("trigger", "account_counts_au", "messages", "CREATE TRIGGER account_counts_au AFTER UPDATE OF account ON messages
+WHEN OLD.account <> NEW.account
+BEGIN
+    UPDATE account_counts SET messages = messages - 1 WHERE account = OLD.account;
+    DELETE FROM account_counts WHERE account = OLD.account AND messages <= 0;
+    INSERT INTO account_counts (account, messages) VALUES (NEW.account, 1)
+    ON CONFLICT(account) DO UPDATE SET messages = messages + 1;
+END"),
+    ("trigger", "mailbox_counts_ai", "slots", "CREATE TRIGGER mailbox_counts_ai AFTER INSERT ON slots
+BEGIN
+    INSERT INTO mailbox_counts (mailbox, total, unread)
+    VALUES (NEW.mailbox, 1, CASE WHEN NEW.unread > 0 THEN 1 ELSE 0 END)
+    ON CONFLICT(mailbox) DO UPDATE SET
+        total = total + 1,
+        unread = unread + excluded.unread;
+    INSERT INTO mailbox_category_counts (mailbox, category, total, unread)
+    SELECT NEW.mailbox, t.category, 1, CASE WHEN NEW.unread > 0 THEN 1 ELSE 0 END
+    FROM threads t WHERE t.account = NEW.account AND t.id = NEW.thread
+    ON CONFLICT(mailbox, category) DO UPDATE SET
+        total = total + 1,
+        unread = unread + excluded.unread;
+END"),
+    ("trigger", "mailbox_counts_ad", "slots", "CREATE TRIGGER mailbox_counts_ad AFTER DELETE ON slots
+BEGIN
+    UPDATE mailbox_counts
+    SET total = total - 1,
+        unread = unread - CASE WHEN OLD.unread > 0 THEN 1 ELSE 0 END
+    WHERE mailbox = OLD.mailbox;
+    DELETE FROM mailbox_counts WHERE mailbox = OLD.mailbox AND total <= 0;
+    UPDATE mailbox_category_counts
+    SET total = total - 1,
+        unread = unread - CASE WHEN OLD.unread > 0 THEN 1 ELSE 0 END
+    WHERE mailbox = OLD.mailbox
+      AND category = (SELECT t.category FROM threads t WHERE t.account = OLD.account AND t.id = OLD.thread);
+    DELETE FROM mailbox_category_counts WHERE mailbox = OLD.mailbox AND total <= 0;
+END"),
+    ("trigger", "mailbox_counts_au", "slots", "CREATE TRIGGER mailbox_counts_au AFTER UPDATE OF mailbox, account, thread, unread ON slots
+WHEN OLD.mailbox <> NEW.mailbox OR OLD.account <> NEW.account OR OLD.thread <> NEW.thread OR (OLD.unread > 0) <> (NEW.unread > 0)
+BEGIN
+    UPDATE mailbox_counts
+    SET total = total - 1,
+        unread = unread - CASE WHEN OLD.unread > 0 THEN 1 ELSE 0 END
+    WHERE mailbox = OLD.mailbox;
+    DELETE FROM mailbox_counts WHERE mailbox = OLD.mailbox AND total <= 0;
+    INSERT INTO mailbox_counts (mailbox, total, unread)
+    VALUES (NEW.mailbox, 1, CASE WHEN NEW.unread > 0 THEN 1 ELSE 0 END)
+    ON CONFLICT(mailbox) DO UPDATE SET
+        total = total + 1,
+        unread = unread + excluded.unread;
+    UPDATE mailbox_category_counts
+    SET total = total - 1,
+        unread = unread - CASE WHEN OLD.unread > 0 THEN 1 ELSE 0 END
+    WHERE mailbox = OLD.mailbox
+      AND category = (SELECT t.category FROM threads t WHERE t.account = OLD.account AND t.id = OLD.thread);
+    DELETE FROM mailbox_category_counts WHERE mailbox = OLD.mailbox AND total <= 0;
+    INSERT INTO mailbox_category_counts (mailbox, category, total, unread)
+    SELECT NEW.mailbox, t.category, 1, CASE WHEN NEW.unread > 0 THEN 1 ELSE 0 END
+    FROM threads t WHERE t.account = NEW.account AND t.id = NEW.thread
+    ON CONFLICT(mailbox, category) DO UPDATE SET
+        total = total + 1,
+        unread = unread + excluded.unread;
+END"),
+    ("trigger", "mailbox_cat_counts_tai", "threads", "CREATE TRIGGER mailbox_cat_counts_tai AFTER INSERT ON threads
+BEGIN
+    INSERT INTO mailbox_category_counts (mailbox, category, total, unread)
+    SELECT s.mailbox, NEW.category, 1, CASE WHEN s.unread > 0 THEN 1 ELSE 0 END
+    FROM slots s WHERE s.account = NEW.account AND s.thread = NEW.id
+    ON CONFLICT(mailbox, category) DO UPDATE SET
+        total = total + 1,
+        unread = unread + excluded.unread;
+END"),
+    ("trigger", "mailbox_cat_counts_tad", "threads", "CREATE TRIGGER mailbox_cat_counts_tad AFTER DELETE ON threads
+BEGIN
+    UPDATE mailbox_category_counts
+    SET total = total - 1,
+        unread = unread - (SELECT CASE WHEN s.unread > 0 THEN 1 ELSE 0 END FROM slots s
+            WHERE s.mailbox = mailbox_category_counts.mailbox AND s.account = OLD.account AND s.thread = OLD.id)
+    WHERE category = OLD.category
+      AND mailbox IN (SELECT s.mailbox FROM slots s WHERE s.account = OLD.account AND s.thread = OLD.id);
+    DELETE FROM mailbox_category_counts WHERE category = OLD.category AND total <= 0;
+END"),
+    ("trigger", "mailbox_cat_counts_tau", "threads", "CREATE TRIGGER mailbox_cat_counts_tau AFTER UPDATE OF account, id, category ON threads
+WHEN OLD.account <> NEW.account OR OLD.id <> NEW.id OR OLD.category <> NEW.category
+BEGIN
+    UPDATE mailbox_category_counts
+    SET total = total - 1,
+        unread = unread - (SELECT CASE WHEN s.unread > 0 THEN 1 ELSE 0 END FROM slots s
+            WHERE s.mailbox = mailbox_category_counts.mailbox AND s.account = OLD.account AND s.thread = OLD.id)
+    WHERE category = OLD.category
+      AND mailbox IN (SELECT s.mailbox FROM slots s WHERE s.account = OLD.account AND s.thread = OLD.id);
+    DELETE FROM mailbox_category_counts WHERE category = OLD.category AND total <= 0;
+    INSERT INTO mailbox_category_counts (mailbox, category, total, unread)
+    SELECT s.mailbox, NEW.category, 1, CASE WHEN s.unread > 0 THEN 1 ELSE 0 END
+    FROM slots s WHERE s.account = NEW.account AND s.thread = NEW.id
+    ON CONFLICT(mailbox, category) DO UPDATE SET
+        total = total + 1,
+        unread = unread + excluded.unread;
+END"),
+]
+
+@derive(Copy, Eq)
+priv enum CountCacheState {
+    Ready
+    Incomplete
+    /// A colliding object exists in `main` while one or more of our own verified maintenance
+    /// triggers still survive and must be dropped so writes cannot mutate a foreign table.
+    ConflictArmed
+    Conflict
+}
+
+priv const SQL_COUNT_CACHE_OBJECTS: str =
+    "SELECT type, name, tbl_name, coalesce(sql, '') FROM main.sqlite_master WHERE (type IN ('table', 'view', 'index') AND name COLLATE NOCASE IN ('account_counts', 'mailbox_counts', 'mailbox_category_counts')) OR (type = 'trigger' AND name COLLATE NOCASE IN ('account_counts_ai', 'account_counts_ad', 'account_counts_au', 'mailbox_counts_ai', 'mailbox_counts_ad', 'mailbox_counts_au', 'mailbox_cat_counts_tai', 'mailbox_cat_counts_tad', 'mailbox_cat_counts_tau'))"
+
+priv fn count_cache_entry_matches(kind: str, name: str, tbl_name: str, sql: str) -> bool {
+    for entry in COUNT_CACHE_DDL {
+        let (ek, en, et, es) = entry
+        if kind == ek && name == en && tbl_name == et && sql == es { return true }
+    }
+    false
+}
+
+/// Qualifies a `COUNT_CACHE_DDL` statement with `main.` so a shadowing `TEMP` object never
+/// redirects creation; SQLite strips `main.` when recording `main.sqlite_master.sql`.
+priv fn count_cache_create_sql(kind: str, sql: str) -> str {
+    if kind == "table" {
+        "CREATE TABLE main.${sql[13..]}"
+    } else {
+        "CREATE TRIGGER main.${sql[15..]}"
+    }
+}
+
+/// Checks `main.sqlite_master` across SQLite's case-insensitive object namespaces for the three
+/// count-cache tables and nine maintenance triggers, requiring exact `type`, `name`, `tbl_name`,
+/// and `sql` matches so colliding objects are never trusted, dropped, or overwritten.
+priv fn count_cache_state(mut db: sqlite.Db) -> CountCacheState needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare(SQL_COUNT_CACHE_OBJECTS)?
+    defer { let _ = try st.close() }
+    let matched: u64 = 0
+    let conflict: bool = false
+    let owned_trigger: bool = false
+    while st.step()? {
+        let kind = st.text(0)?
+        let name = st.text(1)?
+        let tbl_name = st.text(2)?
+        let sql = st.text(3)?
+        if count_cache_entry_matches(kind, name, tbl_name, sql) {
+            matched += 1
+            if kind == "trigger" { owned_trigger = true }
+        } else {
+            conflict = true
+        }
+    }
+    if conflict {
+        if owned_trigger { .ConflictArmed } else { .Conflict }
+    } else if matched == COUNT_CACHE_DDL.len() {
+        .Ready
+    } else {
+        .Incomplete
+    }
+}
+
+/// True iff all three count-cache tables and all nine maintenance triggers are present in `main`
+/// with their exact expected definitions. Read-only; callers fall back to `GROUP BY` scans when
+/// false (e.g. a read-only open of an older 0.3.x store, a missing trigger, or a colliding schema
+/// object).
+fn count_cache_ready(mut db: sqlite.Db) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    count_cache_state(mut db)? == .Ready
+}
+
+/// Drops only our own exact-definition maintenance triggers from `main` so surviving cache
+/// triggers cannot mutate a colliding table, view, or index. Foreign triggers and all tables are
+/// left untouched. Must run inside the caller's write transaction.
+priv fn disarm_count_cache_triggers(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let owned: Vec<str> = []
+    {
+        let st = db.prepare(SQL_COUNT_CACHE_OBJECTS)?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            let kind = st.text(0)?
+            let name = st.text(1)?
+            let tbl_name = st.text(2)?
+            let sql = st.text(3)?
+            if kind == "trigger" && count_cache_entry_matches(kind, name, tbl_name, sql) {
+                owned.push(name)
+            }
+        }
+    }
+    for name in owned {
+        db.exec("DROP TRIGGER main.${name}")?
+    }
+}
+
+/// Recomputes all three `main` count-cache tables from `main.messages`, `main.slots`, and
+/// `main.threads` (explicitly `main.`-qualified so shadowing `TEMP` tables/views are never read
+/// or deleted). Must run inside the caller's write transaction. No-ops unless every cache object
+/// matches its exact expected definition so colliding objects are never modified.
+fn reseed_count_cache(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !count_cache_ready(mut db)? { return }
+    db.exec("DELETE FROM main.account_counts;
+        INSERT INTO main.account_counts (account, messages)
+        SELECT account, count(*) FROM main.messages GROUP BY account;
+        DELETE FROM main.mailbox_counts;
+        INSERT INTO main.mailbox_counts (mailbox, total, unread)
+        SELECT mailbox, count(*), coalesce(sum(CASE WHEN unread > 0 THEN 1 ELSE 0 END), 0)
+        FROM main.slots GROUP BY mailbox;
+        DELETE FROM main.mailbox_category_counts;
+        INSERT INTO main.mailbox_category_counts (mailbox, category, total, unread)
+        SELECT s.mailbox, t.category, count(*), coalesce(sum(CASE WHEN s.unread > 0 THEN 1 ELSE 0 END), 0)
+        FROM main.slots s JOIN main.threads t ON t.account = s.account AND t.id = s.thread
+        GROUP BY s.mailbox, t.category;")?
+}
+
+/// Installs any missing count-cache table or trigger and reseeds atomically inside the caller's
+/// write transaction so a previously dropped trigger can never leave stale counts behind.
+/// If any colliding object exists in `main`, leaves all tables and foreign triggers untouched and
+/// drops only our own surviving verified maintenance triggers so they cannot mutate a foreign table.
+priv fn ensure_count_cache(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    match count_cache_state(mut db)? {
+        .Ready | .Conflict => return
+        .ConflictArmed => {
+            disarm_count_cache_triggers(mut db)?
+            return
+        }
+        .Incomplete => {}
+    }
+    let missing: Vec<str> = []
+    {
+        let st = db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = ?1 AND name = ?2")?
+        defer { let _ = try st.close() }
+        for entry in COUNT_CACHE_DDL {
+            let (kind, name, _, sql) = entry
+            st.bind_text(1, kind)?
+            st.bind_text(2, name)?
+            let present: bool = st.step()?
+            st.reset()?
+            if !present { missing.push(count_cache_create_sql(kind, sql)) }
+        }
+    }
+    for sql in missing {
+        db.exec(sql)?
+    }
+    reseed_count_cache(mut db)?
+}
+
 /// Optional backfill for an already-validated current store. Read-only connections skip
 /// installation cleanly (rolling back if a transaction started); other errors propagate.
 priv fn backfill_partial_indexes(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
@@ -536,6 +814,7 @@ priv fn backfill_partial_indexes(mut db: sqlite.Db) needs { sqlite.SqliteSys } f
         schema_check(marks)?
         if marks.version == SCHEMA_VERSION {
             create_partial_indexes(mut db)?
+            ensure_count_cache(mut db)?
         }
         db.exec("COMMIT")?
     } catch {
@@ -598,6 +877,7 @@ priv fn schema_bring_up(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sq
     }
     if version == 1 { upgrade_to_2(mut db)? }
     create_partial_indexes(mut db)?
+    ensure_count_cache(mut db)?
 }
 
 /// Makes an empty database this store, brings a store an older build wrote up to this schema,
@@ -633,7 +913,8 @@ priv fn open_mail_schema(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { s
     if !empty {
         schema_check(marks)?
         if marks.version == SCHEMA_VERSION {
-            if missing_partial_indexes(mut db)?.len() > 0 {
+            let cache_state = count_cache_state(mut db)?
+            if missing_partial_indexes(mut db)?.len() > 0 || cache_state == .Incomplete || cache_state == .ConflictArmed {
                 backfill_partial_indexes(mut db)?
             }
             return
@@ -651,14 +932,84 @@ priv fn open_mail_schema(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { s
     }
 }
 
-/// A sound startup takes only two end-point lookups per table, never a
-/// scan of message bodies or an FTS integrity check. The index is a cache:
-/// every value in it can be recovered from messages and attachment names.
-priv fn search_gap(mut db: sqlite.Db) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+priv const SQL_SEARCH_SHADOWS_READY: str =
+    "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('search_config', 'search_content', 'search_data', 'search_docsize', 'search_idx')"
+
+priv const SEARCH_SHADOW_COUNT: i64 = 5
+
+/// True iff all five FTS5 shadow tables for `search` are present in `sqlite_master`.
+priv fn search_shadows_ready(mut db: sqlite.Db) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    get_int(mut db, SQL_SEARCH_SHADOWS_READY, [])? == SEARCH_SHADOW_COUNT
+}
+
+/// Fast O(1) `sqlite_master` check that `search` and all five of its FTS5 shadow tables exist,
+/// without scanning rows. A foreign `search` definition is left alone, matching `recover_search`.
+pub fn search_structure_ready(mut db: sqlite.Db) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let .Some(sql) = find_text(mut db, "SELECT sql FROM sqlite_master WHERE name='search'", [])? else {
+        return false
+    }
+    if "${sql};" != DDL_SEARCH { return true }
+    search_shadows_ready(mut db)?
+}
+
+/// O(log N) endpoint check comparing both `min` and `max` rowids of `messages` against
+/// `search_docsize` and `search_content` in both directions (`IS NOT`). Catches trailing FTS5
+/// rows that would collide with the next `Append`, and lagging/missing endpoints (e.g.
+/// `messages {1,3,4}` vs FTS `{1,2,3}`) that an `Append` before the first search would otherwise
+/// mask behind matching counts and endpoints.
+/// Caller must ensure `search` matches `DDL_SEARCH` and all five shadow tables exist.
+priv fn search_endpoints_mismatch(mut db: sqlite.Db) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     get_int(mut db, "SELECT
-        (SELECT rid FROM messages ORDER BY rid LIMIT 1) IS NOT (SELECT rowid FROM search ORDER BY rowid LIMIT 1)
-        OR (SELECT rid FROM messages ORDER BY rid DESC LIMIT 1) IS NOT (SELECT rowid FROM search ORDER BY rowid DESC LIMIT 1)
-        OR (SELECT count(*) FROM messages) <> (SELECT count(*) FROM search)", [])? != 0
+        (SELECT rid FROM messages ORDER BY rid LIMIT 1) IS NOT (SELECT id FROM search_docsize ORDER BY id LIMIT 1)
+        OR (SELECT rid FROM messages ORDER BY rid DESC LIMIT 1) IS NOT (SELECT id FROM search_docsize ORDER BY id DESC LIMIT 1)
+        OR (SELECT rid FROM messages ORDER BY rid LIMIT 1) IS NOT (SELECT id FROM search_content ORDER BY id LIMIT 1)
+        OR (SELECT rid FROM messages ORDER BY rid DESC LIMIT 1) IS NOT (SELECT id FROM search_content ORDER BY id DESC LIMIT 1)", [])? != 0
+}
+
+/// Ensures `search` and its required FTS5 shadow tables exist and match `messages` in both `min`
+/// and `max` rowids before any writer runs, while deferring the row-count scan on
+/// endpoint-matching stores. Returns true if it rebuilt `search`.
+pub fn ensure_search_structure(mut db: sqlite.Db, now_ms: u64) -> bool
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    require_current(mut db)?
+    let .Some(sql) = find_text(mut db, "SELECT sql FROM sqlite_master WHERE name='search'", [])? else {
+        return recover_search(mut db, now_ms, false)?
+    }
+    if "${sql};" != DDL_SEARCH { return false }
+    if search_shadows_ready(mut db)? && !search_endpoints_mismatch(mut db)? { return false }
+    recover_search(mut db, now_ms, false)?
+}
+
+/// Checks that all five FTS5 shadow tables exist and that both `search_docsize` and
+/// `search_content` match `messages` in end-point rowids and row count (using `account_counts`
+/// when available, and checking compact `search_docsize` before `search_content` so `OP_Count`
+/// avoids FTS5 virtual-table cursor overhead). The index is a cache: every value in it can be
+/// recovered from messages and attachment names.
+priv fn search_gap(mut db: sqlite.Db) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !search_shadows_ready(mut db)? { return true }
+    if search_endpoints_mismatch(mut db)? { return true }
+    let msg_cnt_sql: str = if count_cache_ready(mut db)? {
+        "(SELECT coalesce(sum(messages), 0) FROM main.account_counts)"
+    } else {
+        "(SELECT count(*) FROM messages)"
+    }
+    get_int(mut db, "SELECT
+        ${msg_cnt_sql} <> (SELECT count(*) FROM search_docsize)
+        OR ${msg_cnt_sql} <> (SELECT count(*) FROM search_content)", [])? != 0
+}
+
+/// Drops and recreates `search` and all five FTS5 shadow tables inside the caller's write
+/// transaction. Always recreating (rather than `DELETE FROM search`) avoids leaving stale
+/// `search_docsize`/`search_data` entries behind when `search_content` or a shadow table is damaged.
+priv fn recreate_search(mut db: sqlite.Db, exists: bool) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    // Note: if `search_config` itself was dropped, FTS5's xConnect fails on `DROP TABLE search`
+    // under `SQLITE_DBCONFIG_DEFENSIVE = 1` (which also forbids creating/editing shadow tables or
+    // `writable_schema`); propagating that error rolls back and never marks `search` checked.
+    // When `exists` is true, FTS5's `xDestroy` drops its own remaining shadow tables. When `search`
+    // is absent, do NOT drop shadow-named tables: an unrelated table sharing a name (e.g.
+    // `search_content`) must cause `DDL_SEARCH` to fail and roll back rather than be deleted.
+    if exists { db.exec("DROP TABLE search")? }
+    db.exec(DDL_SEARCH)?
 }
 
 /// Rebuild only our own derived index, in one transaction. A failed
@@ -676,21 +1027,19 @@ pub fn recover_search(mut db: sqlite.Db, now_ms: u64, corrupt: bool) -> bool
     try {
         require_current(mut db)?
         let current = find_text(mut db, "SELECT sql FROM sqlite_master WHERE name='search'", [])?
-        if current is .Some(sql) {
+        let exists = if current is .Some(sql) {
             if "${sql};" != DDL_SEARCH || (!corrupt && !search_gap(mut db)?) {
                 db.exec("ROLLBACK")?
                 return false
             }
-            if corrupt { db.exec("DROP TABLE search")?; db.exec(DDL_SEARCH)? }
-        } else { db.exec(DDL_SEARCH)? }
-        if search_gap(mut db)? {
-            db.exec("DELETE FROM search;
-                INSERT INTO search(rowid, subject, sender, recipients, body, files)
-                SELECT m.rid, m.subject, m.sender || ' ' || m.address, m.recipients || ' ' || m.cc, m.text,
-                    coalesce((SELECT group_concat(name, ' ') FROM
-                        (SELECT name FROM attachments a WHERE a.rid=m.rid ORDER BY CAST(part AS INTEGER))), '')
-                FROM messages m")?
-        }
+            true
+        } else { false }
+        recreate_search(mut db, exists)?
+        db.exec("INSERT INTO search(rowid, subject, sender, recipients, body, files)
+            SELECT m.rid, m.subject, m.sender || ' ' || m.address, m.recipients || ' ' || m.cc, m.text,
+                coalesce((SELECT group_concat(name, ' ') FROM
+                    (SELECT name FROM attachments a WHERE a.rid=m.rid ORDER BY CAST(part AS INTEGER))), '')
+            FROM messages m")?
         db.exec("INSERT INTO search(search) VALUES('integrity-check')")?
         exec(mut db, "INSERT OR REPLACE INTO meta(k,n) VALUES('search_repair',?1)", [.UInt(now_ms)])?
         let _ = bump(mut db)?

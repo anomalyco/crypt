@@ -1,0 +1,825 @@
+namespace post
+
+// 2026-06-15 12:00:00 UTC (mid-month so same-month future dates and earlier-this-month both exist).
+priv const FV_NOW: u64 = 1_781_524_800_000
+
+priv fn fv_assert_counts_exact(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    assert count_cache_ready(mut db)?
+    // No zero or negative rows may linger in any cache table.
+    assert get_int(mut db, "SELECT count(*) FROM account_counts WHERE messages <= 0", [])? == 0
+    assert get_int(mut db, "SELECT count(*) FROM mailbox_counts WHERE total <= 0 OR unread < 0 OR unread > total", [])? == 0
+    assert get_int(mut db, "SELECT count(*) FROM mailbox_category_counts WHERE total <= 0 OR unread < 0 OR unread > total", [])? == 0
+
+    // Symmetric difference against full GROUP BY scans must be empty for all three tables.
+    let acct_diff = get_int(mut db, "SELECT count(*) FROM (
+        SELECT account, messages FROM account_counts
+        EXCEPT SELECT account, count(*) FROM messages GROUP BY account
+        UNION ALL
+        SELECT * FROM (
+            SELECT account, count(*) FROM messages GROUP BY account
+            EXCEPT SELECT account, messages FROM account_counts
+        ))", [])?
+    assert acct_diff == 0
+
+    let box_diff = get_int(mut db, "SELECT count(*) FROM (
+        SELECT mailbox, total, unread FROM mailbox_counts
+        EXCEPT SELECT mailbox, count(*), coalesce(sum(CASE WHEN unread > 0 THEN 1 ELSE 0 END), 0) FROM slots GROUP BY mailbox
+        UNION ALL
+        SELECT * FROM (
+            SELECT mailbox, count(*), coalesce(sum(CASE WHEN unread > 0 THEN 1 ELSE 0 END), 0) FROM slots GROUP BY mailbox
+            EXCEPT SELECT mailbox, total, unread FROM mailbox_counts
+        ))", [])?
+    assert box_diff == 0
+
+    let cat_diff = get_int(mut db, "SELECT count(*) FROM (
+        SELECT mailbox, category, total, unread FROM mailbox_category_counts
+        EXCEPT SELECT s.mailbox, t.category, count(*), coalesce(sum(CASE WHEN s.unread > 0 THEN 1 ELSE 0 END), 0)
+            FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread GROUP BY s.mailbox, t.category
+        UNION ALL
+        SELECT * FROM (
+            SELECT s.mailbox, t.category, count(*), coalesce(sum(CASE WHEN s.unread > 0 THEN 1 ELSE 0 END), 0)
+                FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread GROUP BY s.mailbox, t.category
+            EXCEPT SELECT mailbox, category, total, unread FROM mailbox_category_counts
+        ))", [])?
+    assert cat_diff == 0
+}
+
+priv fn fv_add_msg(mut db: sqlite.Db, acct: str, id: str, thread: str, cat: str, date_ms: i64, unread: bool, box_role: str)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let m = in_Mail {
+        account: acct.clone(), id: id.clone(), thread: thread.clone(),
+        sender: "Sender ${id}", address: "s-${id}@example.invalid",
+        recipients: "${acct}@example.invalid", cc: "",
+        subject: "Subject ${id}", date: date_ms,
+        text: "Body ${id}", html: "", unread, starred: false,
+        mailbox: box_role.clone(), files: [],
+    }
+    assert in_store(mut db, m, FV_NOW, false)?
+    exec(mut db, "UPDATE threads SET category = ?3 WHERE account = ?1 AND id = ?2",
+        [.Text(acct.clone()), .Text(thread.clone()), .Text(cat.clone())])?
+}
+
+priv fn fv_drop_count_cache(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec("DROP TRIGGER IF EXISTS account_counts_ai;
+        DROP TRIGGER IF EXISTS account_counts_ad;
+        DROP TRIGGER IF EXISTS account_counts_au;
+        DROP TRIGGER IF EXISTS mailbox_counts_ai;
+        DROP TRIGGER IF EXISTS mailbox_counts_ad;
+        DROP TRIGGER IF EXISTS mailbox_counts_au;
+        DROP TRIGGER IF EXISTS mailbox_cat_counts_tai;
+        DROP TRIGGER IF EXISTS mailbox_cat_counts_tad;
+        DROP TRIGGER IF EXISTS mailbox_cat_counts_tau;
+        DROP TABLE IF EXISTS account_counts;
+        DROP TABLE IF EXISTS mailbox_counts;
+        DROP TABLE IF EXISTS mailbox_category_counts;")?
+}
+
+test "count cache triggers stay exact across writes, upserts, orphans, and cascades" {
+    provide { sqlite.SqliteSys } {
+        let db = post_test_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post_test_add_account(mut db, "a", "a@example.invalid")?
+        post_test_add_account(mut db, "b", "b@example.invalid")?
+        fv_assert_counts_exact(mut db)?
+
+        let now_i = FV_NOW.to_i64()
+        fv_add_msg(mut db, "a", "m1", "t1", "People", now_i - 1000, true, "inbox")?
+        fv_add_msg(mut db, "a", "m2", "t2", "Newsletters", now_i - 2000, true, "inbox")?
+        fv_add_msg(mut db, "a", "m3", "t3", "Receipts", now_i - 3000, false, "sent")?
+        fv_add_msg(mut db, "b", "m4", "t4", "People", now_i - 4000, true, "inbox")?
+        fv_add_msg(mut db, "b", "m5", "t4", "People", now_i - 3500, false, "inbox")?
+        fv_assert_counts_exact(mut db)?
+
+        // Unread toggle, archive, trash, and restore via commands.
+        let rv1 = revision(mut db)?
+        let r1 = run(mut db, "{\"SubmitMail\":{\"key\":{\"account\":\"a\",\"id\":\"t1\"},\"scope\":\"@inboxes\",\"revision\":${rv1},\"action\":{\"Read\":true}}}", FV_NOW)?
+        assert r1.starts_with("{\"ok\":")
+        fv_assert_counts_exact(mut db)?
+        let rv2 = revision(mut db)?
+        let r2 = run(mut db, "{\"SubmitMail\":{\"key\":{\"account\":\"a\",\"id\":\"t1\"},\"scope\":\"@inboxes\",\"revision\":${rv2},\"action\":{\"Read\":false}}}", FV_NOW)?
+        assert r2.starts_with("{\"ok\":")
+        fv_assert_counts_exact(mut db)?
+        let rv3 = revision(mut db)?
+        let r3 = run(mut db, "{\"SubmitMail\":{\"key\":{\"account\":\"a\",\"id\":\"t1\"},\"scope\":\"@inboxes\",\"revision\":${rv3},\"action\":\"Archive\"}}", FV_NOW)?
+        assert r3.starts_with("{\"ok\":")
+        fv_assert_counts_exact(mut db)?
+        let rv4 = revision(mut db)?
+        let r4 = run(mut db, "{\"SubmitMail\":{\"key\":{\"account\":\"a\",\"id\":\"t2\"},\"scope\":\"@inboxes\",\"revision\":${rv4},\"action\":\"Trash\"}}", FV_NOW)?
+        assert r4.starts_with("{\"ok\":")
+        fv_assert_counts_exact(mut db)?
+        let rv5 = revision(mut db)?
+        let r5 = run(mut db, "{\"SubmitMail\":{\"key\":{\"account\":\"a\",\"id\":\"t2\"},\"scope\":\"@trash\",\"revision\":${rv5},\"action\":{\"Move\":{\"collection\":\"a:inbox\"}}}}", FV_NOW)?
+        assert r5.starts_with("{\"ok\":")
+        fv_assert_counts_exact(mut db)?
+
+        // Category update across multiple mailboxes.
+        exec(mut db, "UPDATE threads SET category = 'Promotions' WHERE account = 'a' AND id = 't2'", [])?
+        fv_assert_counts_exact(mut db)?
+
+        // Direct INSERT ... ON CONFLICT DO UPDATE on slots (no drift).
+        exec(mut db, "INSERT INTO slots (mailbox, account, thread, date, newest, messages, unread, starred, files)
+            VALUES ('a:all', 'a', 't1', ?1, 1, 1, 0, 0, 0)
+            ON CONFLICT(mailbox, account, thread) DO UPDATE SET unread = excluded.unread", [.Int(now_i - 1000)])?
+        fv_assert_counts_exact(mut db)?
+        exec(mut db, "UPDATE slots SET unread = 1 WHERE mailbox = 'a:all' AND account = 'a' AND thread = 't1'", [])?
+        fv_assert_counts_exact(mut db)?
+
+        // Orphan slot (no matching threads row), then adoption, then thread deletion while slot remains.
+        exec(mut db, "INSERT INTO slots (mailbox, account, thread, date, newest, messages, unread, starred, files)
+            VALUES ('a:all', 'a', 't_orphan', ?1, 1, 1, 1, 0, 0)", [.Int(now_i - 500)])?
+        fv_assert_counts_exact(mut db)?
+        exec(mut db, "INSERT INTO threads (account, id, subject, category, basis, messages, date)
+            VALUES ('a', 't_orphan', 'Adopted', 'Social', 'rule', 1, ?1)", [.Int(now_i - 500)])?
+        fv_assert_counts_exact(mut db)?
+        exec(mut db, "DELETE FROM threads WHERE account = 'a' AND id = 't_orphan'", [])?
+        fv_assert_counts_exact(mut db)?
+        exec(mut db, "DELETE FROM slots WHERE mailbox = 'a:all' AND account = 'a' AND thread = 't_orphan'", [])?
+        fv_assert_counts_exact(mut db)?
+
+        // Message account reassignment and direct delete.
+        exec(mut db, "UPDATE messages SET account = 'b' WHERE account = 'a' AND id = 'm3'", [])?
+        fv_assert_counts_exact(mut db)?
+        exec(mut db, "DELETE FROM messages WHERE account = 'b' AND id = 'm3'", [])?
+        refresh_thread(mut db, "a", "t3")?
+        fv_assert_counts_exact(mut db)?
+
+        // ON DELETE CASCADE on a custom mailbox.
+        let created = run(mut db, "{\"CreateLabel\":{\"account\":\"a\",\"name\":\"Temp\"}}", FV_NOW)?
+        let lbl = as_text(field(field(field(std.json.decode_value_bytes(created, 32)?, "ok"), "Label"), "label"))?
+        exec(mut db, "INSERT INTO slots (mailbox, account, thread, date, newest, messages, unread, starred, files)
+            VALUES (?1, 'a', 't1', ?2, 1, 1, 1, 0, 0)", [.Text(lbl.clone()), .Int(now_i - 1000)])?
+        fv_assert_counts_exact(mut db)?
+        exec(mut db, "DELETE FROM mailboxes WHERE id = ?1", [.Text(lbl)])?
+        fv_assert_counts_exact(mut db)?
+
+        // ON DELETE CASCADE on an entire account.
+        exec(mut db, "DELETE FROM accounts WHERE id = 'b'", [])?
+        fv_assert_counts_exact(mut db)?
+        assert get_int(mut db, "SELECT count(*) FROM account_counts WHERE account = 'b'", [])? == 0
+
+        // Missing trigger causes fallback and writable init recreates + reseeds stale rows.
+        db.exec("DROP TRIGGER account_counts_ai; UPDATE account_counts SET messages = 999 WHERE account = 'a';")?
+        assert !count_cache_ready(mut db)?
+        let dir_fb = run(mut db, "\"Directory\"", FV_NOW)?
+        assert dir_fb.contains("\"messages\":2")
+        init(mut db)?
+        fv_assert_counts_exact(mut db)?
+    }
+}
+
+test "count cache fallback works read-only without bumping schema_version or data_version" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, sqlite.SqliteSys } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("crypt_fv_ro")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let path = td.join("mail.sqlite3")?
+        let now_i = FV_NOW.to_i64()
+        let dir_cached: str = ""
+        let view_cached: str = ""
+        let view_cmd: str = "{\"View\":{\"preset\":\"splits\",\"route\":{\"scope\":{\"Mailbox\":\"@live\"}},\"epoch\":1,\"limit\":50}}"
+        {
+            let db = sqlite.Db.open(path, .ReadWrite { create: true })?
+            defer { sqlite.Db.close(move db) ?? () }
+            init(mut db)?
+            post_test_add_account(mut db, "a", "a@example.invalid")?
+            fv_add_msg(mut db, "a", "m1", "t1", "People", now_i - 1000, true, "inbox")?
+            fv_add_msg(mut db, "a", "m2", "t2", "Newsletters", now_i - 90_000_000, false, "inbox")?
+            dir_cached = run(mut db, "\"Directory\"", FV_NOW)?
+            view_cached = run(mut db, view_cmd, FV_NOW)?
+            // Simulate a pre-upgrade 0.3.6 store lacking the count cache.
+            fv_drop_count_cache(mut db)?
+            assert !count_cache_ready(mut db)?
+        }
+
+        // Read-only open skips backfill, preserves versions, and matches JSON byte-for-byte.
+        {
+            let ro = sqlite.Db.open_readonly(path)?
+            defer { sqlite.Db.close(move ro) ?? () }
+            let sv0 = get_int(mut ro, "PRAGMA schema_version", [])?
+            let dv0 = get_int(mut ro, "PRAGMA data_version", [])?
+            open_mail_schema(mut ro)?
+            assert !count_cache_ready(mut ro)?
+            assert run(mut ro, "\"Directory\"", FV_NOW)? == dir_cached
+            assert run(mut ro, view_cmd, FV_NOW)? == view_cached
+            assert get_int(mut ro, "PRAGMA schema_version", [])? == sv0
+            assert get_int(mut ro, "PRAGMA data_version", [])? == dv0
+        }
+
+        // query_only skips backfill cleanly, then writable init backfills and subsequent init is write-free.
+        {
+            let rw = sqlite.Db.open(path, .ReadWrite { create: false })?
+            defer { sqlite.Db.close(move rw) ?? () }
+            rw.exec("PRAGMA query_only = ON")?
+            open_mail_schema(mut rw)?
+            rw.exec("PRAGMA query_only = OFF")?
+            rw.exec("BEGIN; ROLLBACK")?
+            assert !count_cache_ready(mut rw)?
+
+            init(mut rw)?
+            assert get_int(mut rw, "PRAGMA user_version", [])? == 2
+            fv_assert_counts_exact(mut rw)?
+            assert run(mut rw, "\"Directory\"", FV_NOW)? == dir_cached
+            assert run(mut rw, view_cmd, FV_NOW)? == view_cached
+
+            let sv1 = get_int(mut rw, "PRAGMA schema_version", [])?
+            init(mut rw)?
+            assert get_int(mut rw, "PRAGMA schema_version", [])? == sv1
+        }
+    }
+}
+
+priv fn fv_check_skip_parity(mut db: sqlite.Db, scope: Scope, filter: q_Filter, join_threads: bool,
+                             ctx: q_DayCtx, cursor: q_Cursor, limit: u64, prefix_rows: u64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let ref_segs: Vec<q_Seg> = []
+    q_push_dated_runs(mut db, scope, filter, ctx, mut ref_segs)?
+    let ref_convs: u64 = 0
+    let ref_rows: u64 = prefix_rows
+    for s in ref_segs {
+        if s.kind == q_SegKind.Run {
+            ref_convs += s.run_len
+            ref_rows += s.run_len
+        } else {
+            ref_rows += 1
+        }
+    }
+    let boxes = q_scope_mailboxes(mut db, scope)?
+    let fast_segs: Vec<q_Seg> = []
+    let tail = q_push_dated_runs_fast(mut db, scope, boxes, filter, join_threads, ctx, ref_convs, cursor, limit, prefix_rows, mut fast_segs)?
+    let fast_rows: u64 = prefix_rows + tail
+    for s in fast_segs {
+        fast_rows += if s.kind == q_SegKind.Run { s.run_len } else { 1 }
+    }
+    assert fast_rows == ref_rows
+    assert fast_segs.len() <= ref_segs.len()
+    for i in 0..fast_segs.len() {
+        assert fast_segs[i].kind == ref_segs[i].kind
+        assert fast_segs[i].key == ref_segs[i].key
+        assert fast_segs[i].label == ref_segs[i].label
+        assert fast_segs[i].count == ref_segs[i].count
+        assert fast_segs[i].base_offset == ref_segs[i].base_offset
+        assert fast_segs[i].run_len == ref_segs[i].run_len
+    }
+}
+
+test "skip-scan dated runs and View match reference across future, DST, pinned, unified, and pre-1970 dates" {
+    provide { sqlite.SqliteSys } {
+        let db = post_test_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post_test_add_account(mut db, "a", "a@example.invalid")?
+        post_test_add_account(mut db, "b", "b@example.invalid")?
+
+        let ctx = q_load_day_ctx(mut db, FV_NOW)?
+        let day: i64 = 86_400_000
+        let now_i = FV_NOW.to_i64()
+
+        // Empty mailbox parity.
+        let empty_scope = list_scope(mut db, "@live", FV_NOW)?
+        fv_check_skip_parity(mut db, empty_scope, .All, false, ctx, .Start, 10, 0)?
+
+        // 1-message mailbox parity.
+        fv_add_msg(mut db, "a", "m_today", "t_today", "People", now_i - 1000, true, "inbox")?
+        fv_check_skip_parity(mut db, empty_scope, .All, false, ctx, .Start, 10, 0)?
+
+        // Same-month future (2026-06-20), next-month future (2026-07-10), yesterday, earlier week/month,
+        // US DST spring-forward (2026-03-08) and fall-back (2025-11-02), and older years across 2 accounts.
+        let fut_same = get_int(mut db, "SELECT CAST(strftime('%s', '2026-06-20 12:00:00', 'utc') AS INTEGER) * 1000", [])?
+        let fut_next = get_int(mut db, "SELECT CAST(strftime('%s', '2026-07-10 12:00:00', 'utc') AS INTEGER) * 1000", [])?
+        let dst_mar = get_int(mut db, "SELECT CAST(strftime('%s', '2026-03-08 00:00:00', 'utc') AS INTEGER) * 1000", [])?
+        let dst_nov = get_int(mut db, "SELECT CAST(strftime('%s', '2025-11-02 00:00:00', 'utc') AS INTEGER) * 1000", [])?
+        let mar_1 = get_int(mut db, "SELECT CAST(strftime('%s', '2026-03-01 00:00:00', 'utc') AS INTEGER) * 1000", [])?
+
+        fv_add_msg(mut db, "b", "m_fs", "t_fs", "People", fut_same, false, "inbox")?
+        fv_add_msg(mut db, "a", "m_fn", "t_fn", "Newsletters", fut_next, true, "inbox")?
+        fv_add_msg(mut db, "b", "m_y", "t_y", "People", now_i - day, true, "inbox")?
+        fv_add_msg(mut db, "a", "m_w", "t_w", "Receipts", now_i - 3 * day, false, "inbox")?
+        fv_add_msg(mut db, "b", "m_m", "t_m", "People", now_i - 10 * day, false, "inbox")?
+        fv_add_msg(mut db, "a", "m_dm1", "t_dm1", "People", dst_mar - 1, false, "inbox")?
+        fv_add_msg(mut db, "b", "m_dm2", "t_dm2", "People", dst_mar, true, "inbox")?
+        fv_add_msg(mut db, "a", "m_m1a", "t_m1a", "Social", mar_1 - 1, false, "inbox")?
+        fv_add_msg(mut db, "b", "m_m1b", "t_m1b", "Social", mar_1, false, "inbox")?
+        fv_add_msg(mut db, "a", "m_dn1", "t_dn1", "People", dst_nov - 1, false, "inbox")?
+        fv_add_msg(mut db, "b", "m_dn2", "t_dn2", "People", dst_nov, false, "inbox")?
+        // Pin one inbox conversation.
+        exec(mut db, "INSERT INTO org_pins (account, thread, at_ms) VALUES ('a', 't_today', ?1)", [.Int(now_i)])?
+
+        let live = list_scope(mut db, "@live", FV_NOW)?
+        let cursors: Vec<q_Cursor> = [
+            .Start,
+            .Page { n: 2 },
+            .Page { n: 8 },
+            .Offset { n: 5 },
+            .Offset { n: 999 },
+            .Date { ms: dst_mar },
+            .Date { ms: dst_nov },
+            .Date { ms: 1_000_000_000_000 },
+        ]
+        for cur in cursors {
+            fv_check_skip_parity(mut db, live, .All, false, ctx, cur, 3, 0)?
+            fv_check_skip_parity(mut db, live, .All, true, ctx, cur, 3, 0)?
+            fv_check_skip_parity(mut db, live, .People, true, ctx, cur, 3, 2)?
+        }
+
+        let inboxes = org_pins_apart(list_scope(mut db, "@inboxes", FV_NOW)?, true)
+        for cur in cursors {
+            fv_check_skip_parity(mut db, inboxes, .All, true, ctx, cur, 2, 2)?
+            fv_check_skip_parity(mut db, inboxes, .People, true, ctx, cur, 2, 2)?
+        }
+
+        // Compare full View JSON across all presets, scopes, and flags with vs without count cache.
+        let cmds: Vec<str> = [
+            "\"Directory\"",
+            "{\"View\":{\"preset\":\"splits\",\"route\":{\"scope\":{\"Mailbox\":\"@live\"}},\"epoch\":1,\"limit\":4}}",
+            "{\"View\":{\"preset\":\"splits\",\"route\":{\"scope\":{\"Mailbox\":\"@live\"}},\"epoch\":1,\"after\":\"offset:999\",\"limit\":4}}",
+            "{\"View\":{\"preset\":\"runway\",\"route\":{\"scope\":{\"Mailbox\":\"@live\"}},\"epoch\":1,\"limit\":50}}",
+            "{\"View\":{\"preset\":\"column\",\"route\":{\"scope\":{\"Mailbox\":\"@live\"}},\"epoch\":1,\"limit\":50}}",
+            "{\"View\":{\"preset\":\"editorial\",\"route\":{\"scope\":{\"Mailbox\":\"@live\"}},\"epoch\":1,\"limit\":50}}",
+            "{\"View\":{\"preset\":\"shelf\",\"route\":{\"scope\":{\"Mailbox\":\"@live\"}},\"epoch\":1,\"limit\":50}}",
+            "{\"View\":{\"preset\":\"splits\",\"route\":{\"scope\":{\"Mailbox\":\"@live\"}},\"unread_only\":true,\"epoch\":1,\"limit\":50}}",
+            "{\"View\":{\"preset\":\"splits\",\"route\":{\"scope\":\"Inboxes\"},\"epoch\":1,\"limit\":50}}",
+            "{\"View\":{\"preset\":\"column\",\"route\":{\"scope\":\"Inboxes\",\"all\":true},\"epoch\":1,\"limit\":50}}",
+            "{\"View\":{\"preset\":\"shelf\",\"route\":{\"scope\":\"Inboxes\"},\"epoch\":1,\"limit\":50}}",
+            "{\"View\":{\"preset\":\"splits\",\"route\":{\"scope\":{\"Mailbox\":\"@space:{\\\"name\\\":\\\"A\\\",\\\"accounts\\\":[\\\"a\\\"]}\"}},\"epoch\":1,\"limit\":50}}",
+        ]
+        let with_cache: Vec<str> = []
+        for c in cmds {
+            let r = run(mut db, c, FV_NOW)?
+            assert r.starts_with("{\"ok\":")
+            with_cache.push(r)
+        }
+        // Verify past-end page cursor still fails stale.
+        let rev = revision(mut db)?
+        let stale_r = run(mut db, "{\"View\":{\"preset\":\"splits\",\"route\":{\"scope\":{\"Mailbox\":\"@live\"}},\"epoch\":1,\"after\":\"page:${rev}:1:9999\",\"limit\":4}}", FV_NOW)?
+        assert stale_r == "{\"err\":\"Stale\"}"
+
+        fv_drop_count_cache(mut db)?
+        for i in 0..cmds.len() {
+            assert run(mut db, cmds[i], FV_NOW)? == with_cache[i]
+        }
+        init(mut db)?
+
+        // Pre-1970 negative timestamp triggers exact fallback without error.
+        fv_add_msg(mut db, "a", "m_old", "t_old", "People", -86_400_000, false, "inbox")?
+        fv_check_skip_parity(mut db, live, .All, false, ctx, .Start, 3, 0)?
+        fv_check_skip_parity(mut db, live, .All, false, ctx, .Offset { n: 999 }, 5, 0)?
+    }
+}
+
+test "search_gap detects missing, extra, and empty FTS5 rows via search_docsize and account_counts" {
+    provide { sqlite.SqliteSys } {
+        let db = post_test_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post_test_add_account(mut db, "a", "a@example.invalid")?
+        assert !search_gap(mut db)?
+
+        let now_i = FV_NOW.to_i64()
+        fv_add_msg(mut db, "a", "m1", "t1", "People", now_i - 3000, false, "inbox")?
+        fv_add_msg(mut db, "a", "m2", "t2", "People", now_i - 2000, false, "inbox")?
+        fv_add_msg(mut db, "a", "m3", "t3", "People", now_i - 1000, false, "inbox")?
+        assert !search_gap(mut db)?
+
+        // Missing interior row keeps endpoints equal, so ensure_search_structure defers it to recover_search.
+        let .Some(r2) = message_rid(mut db, "a", "m2")? else { assert false; return }
+        exec(mut db, "DELETE FROM search WHERE rowid = ?1", [.Int(r2)])?
+        assert !ensure_search_structure(mut db, FV_NOW + 1)?
+        assert search_gap(mut db)?
+        assert recover_search(mut db, FV_NOW + 1, false)?
+        assert !search_gap(mut db)?
+
+        // Extra row in search.
+        exec(mut db, "INSERT INTO search (rowid, subject, sender, recipients, body, files) VALUES (99999, 'Ghost', '', '', '', '')", [])?
+        assert search_gap(mut db)?
+        assert recover_search(mut db, FV_NOW + 2, false)?
+        assert !search_gap(mut db)?
+
+        // Empty search table is structurally present, but its NULL endpoints mismatch non-empty
+        // messages, so ensure_search_structure rebuilds it before any writer runs.
+        db.exec("DELETE FROM search")?
+        assert search_structure_ready(mut db)?
+        assert search_gap(mut db)?
+        assert ensure_search_structure(mut db, FV_NOW + 3)?
+        assert !search_gap(mut db)?
+
+        // Dropped search table is caught immediately by ensure_search_structure before any writer.
+        db.exec("DROP TABLE search")?
+        assert !search_structure_ready(mut db)?
+        assert ensure_search_structure(mut db, FV_NOW + 4)?
+        assert search_structure_ready(mut db)?
+        assert !ensure_search_structure(mut db, FV_NOW + 5)?
+        assert !search_gap(mut db)?
+        assert get_int(mut db, "SELECT count(*) FROM search", [])? == 3
+
+        // Extra trailing FTS row (max(rid) + 1) is caught by ensure_search_structure before any
+        // writer so an immediate Append does not collide on the newly allocated rid.
+        let next_rid = get_int(mut db, "SELECT max(rid) + 1 FROM messages", [])?
+        exec(mut db, "INSERT INTO search (rowid, subject, sender, recipients, body, files) VALUES (?1, 'StaleTail', '', '', '', '')", [.Int(next_rid)])?
+        assert ensure_search_structure(mut db, FV_NOW + 6)?
+        assert !search_gap(mut db)?
+        fv_add_msg(mut db, "a", "m4", "t4", "People", now_i - 500, false, "inbox")?
+        assert !search_gap(mut db)?
+
+        // Interior orphan FTS row exposed after deleting the highest message is cleanly replaced
+        // on Append (INSERT OR REPLACE) instead of failing with a rowid collision.
+        let .Some(r3) = message_rid(mut db, "a", "m3")? else { assert false; return }
+        let .Some(r4) = message_rid(mut db, "a", "m4")? else { assert false; return }
+        exec(mut db, "DELETE FROM messages WHERE rid = ?1", [.Int(r3)])?
+        assert !ensure_search_structure(mut db, FV_NOW + 7)?
+        exec(mut db, "DELETE FROM messages WHERE rid = ?1", [.Int(r4)])?
+        exec(mut db, "DELETE FROM search WHERE rowid = ?1", [.Int(r4)])?
+        fv_add_msg(mut db, "a", "m5", "t5", "People", now_i - 400, false, "inbox")?
+        db.exec("INSERT INTO search(search) VALUES('integrity-check')")?
+        assert !search_gap(mut db)?
+
+        // When `search` is absent, an unrelated table sharing a shadow name is refused and kept.
+        db.exec("DROP TABLE search; CREATE TABLE search_content(notes TEXT); INSERT INTO search_content VALUES ('keep');")?
+        let refused = try { let _ = ensure_search_structure(mut db, FV_NOW + 8)?; false } catch {
+            sqlite.SqliteError { .. } => true
+        }
+        assert refused
+        db.exec("BEGIN; ROLLBACK")?
+        assert !has_row(mut db, "SELECT 1 FROM sqlite_master WHERE name = 'search'", [])?
+        assert (find_text(mut db, "SELECT notes FROM search_content", [])? ?? "") == "keep"
+
+        // command_uses_fts matches only FTS-backed commands.
+        assert command_uses_fts("{\"SearchMail\":{\"query\":\"hi\"}}")
+        assert command_uses_fts("{\"Search\":{\"text\":\"hi\"}}")
+        assert command_uses_fts("{\"SearchMessages\":{}}")
+        assert command_uses_fts("{\"InboxSplits\":{}}")
+        assert command_uses_fts("{\"Know\":{}}")
+        assert !command_uses_fts("\"Directory\"")
+        assert !command_uses_fts("{\"View\":{}}")
+        assert !command_uses_fts("")
+        assert !command_uses_fts("{broken")
+    }
+}
+
+test "ensure_search_structure repairs endpoint mismatch before Append can mask a missing message" {
+    provide { sqlite.SqliteSys } {
+        let db = post_test_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post_test_add_account(mut db, "a", "a@example.invalid")?
+
+        let now_i = FV_NOW.to_i64()
+        fv_add_msg(mut db, "a", "m1", "t1", "People", now_i - 4000, false, "inbox")?
+        fv_add_msg(mut db, "a", "m2", "t2", "People", now_i - 3000, false, "inbox")?
+        fv_add_msg(mut db, "a", "m3", "t3", "People", now_i - 2000, false, "inbox")?
+        fv_add_msg(mut db, "a", "m4", "t4", "People", now_i - 1000, false, "inbox")?
+        assert message_rid(mut db, "a", "m1")? == .Some(1)
+        assert message_rid(mut db, "a", "m2")? == .Some(2)
+        assert message_rid(mut db, "a", "m3")? == .Some(3)
+        assert message_rid(mut db, "a", "m4")? == .Some(4)
+
+        // messages {1, 3, 4} vs FTS {1, 2, 3}: equal counts (3) and equal min (1), lagging FTS max (3 < 4).
+        exec(mut db, "DELETE FROM messages WHERE rid = 2", [])?
+        exec(mut db, "DELETE FROM search WHERE rowid = 4", [])?
+        assert get_int(mut db, "SELECT count(*) FROM messages", [])? == 3
+        assert get_int(mut db, "SELECT count(*) FROM search_docsize", [])? == 3
+        assert get_int(mut db, "SELECT max(rid) FROM messages", [])? == 4
+        assert get_int(mut db, "SELECT max(id) FROM search_docsize", [])? == 3
+
+        // Pre-write startup check must rebuild before Append adds rid 5 to both sets.
+        assert ensure_search_structure(mut db, FV_NOW + 1)?
+        fv_add_msg(mut db, "a", "m5", "t5", "People", now_i - 500, false, "inbox")?
+        assert message_rid(mut db, "a", "m5")? == .Some(5)
+
+        assert !search_gap(mut db)?
+        assert !recover_search(mut db, FV_NOW + 2, false)?
+        assert get_int(mut db, "SELECT count(*) FROM search WHERE rowid = 2", [])? == 0
+        assert get_int(mut db, "SELECT count(*) FROM search WHERE search MATCH 'm4'", [])? == 1
+        assert get_int(mut db, "SELECT count(*) FROM search WHERE search MATCH 'm2'", [])? == 0
+        assert get_int(mut db, "SELECT count(*) FROM search WHERE search MATCH 'm5'", [])? == 1
+        let hit = run(mut db, "{\"SearchMail\":{\"text\":\"m4\",\"scope\":\"@live\",\"limit\":10,\"after\":null}}", FV_NOW + 3)?
+        assert hit.starts_with("{\"ok\":") && hit.contains("Subject m4")
+
+        // Also catch min-endpoint mismatch in both directions (missing FTS min and stale lower FTS min).
+        exec(mut db, "DELETE FROM search WHERE rowid = 1", [])?
+        assert ensure_search_structure(mut db, FV_NOW + 4)?
+        assert get_int(mut db, "SELECT count(*) FROM search WHERE rowid = 1", [])? == 1
+        exec(mut db, "DELETE FROM messages WHERE rid = 1", [])?
+        assert ensure_search_structure(mut db, FV_NOW + 5)?
+        assert get_int(mut db, "SELECT count(*) FROM search WHERE rowid = 1", [])? == 0
+        assert !search_gap(mut db)?
+    }
+}
+
+test "count cache leaves colliding tables and triggers untouched and falls back cleanly" {
+    provide { sqlite.SqliteSys } {
+        let db = post_test_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post_test_add_account(mut db, "a", "a@example.invalid")?
+
+        let now_i = FV_NOW.to_i64()
+        fv_add_msg(mut db, "a", "m1", "t1", "People", now_i - 1000, true, "inbox")?
+        fv_add_msg(mut db, "a", "m2", "t2", "Newsletters", now_i - 90_000_000, false, "inbox")?
+        fv_assert_counts_exact(mut db)?
+
+        // Verify every installed object's stored sqlite_master (type, tbl_name, sql) matches COUNT_CACHE_DDL.
+        for entry in COUNT_CACHE_DDL {
+            let (kind, name, tbl_name, sql) = entry
+            let stored = find_text(mut db, "SELECT sql FROM sqlite_master WHERE type = ?1 AND name = ?2 AND tbl_name = ?3",
+                [.Text(kind.clone()), .Text(name.clone()), .Text(tbl_name.clone())])? ?? ""
+            assert stored == sql
+        }
+
+        let view_cmd: str = "{\"View\":{\"preset\":\"splits\",\"route\":{\"scope\":{\"Mailbox\":\"@live\"}},\"epoch\":1,\"limit\":50}}"
+        let dir_expected = run(mut db, "\"Directory\"", FV_NOW)?
+        let view_expected = run(mut db, view_cmd, FV_NOW)?
+        assert dir_expected.starts_with("{\"ok\":")
+        assert view_expected.starts_with("{\"ok\":")
+
+        // 1. Colliding account_counts table with an extra column `notes TEXT` and unrelated rows.
+        fv_drop_count_cache(mut db)?
+        db.exec("CREATE TABLE account_counts (
+            account TEXT PRIMARY KEY NOT NULL,
+            messages INTEGER NOT NULL,
+            notes TEXT
+        ) WITHOUT ROWID;
+        INSERT INTO account_counts (account, messages, notes) VALUES ('a', 999, 'keep-me'), ('other', 42, 'also-keep');")?
+        assert !count_cache_ready(mut db)?
+        let sv0 = get_int(mut db, "PRAGMA schema_version", [])?
+        init(mut db)?
+        assert get_int(mut db, "PRAGMA schema_version", [])? == sv0
+        db.exec("BEGIN IMMEDIATE")?
+        ensure_count_cache(mut db)?
+        reseed_count_cache(mut db)?
+        db.exec("COMMIT")?
+        assert !count_cache_ready(mut db)?
+        assert get_int(mut db, "SELECT count(*) FROM account_counts", [])? == 2
+        assert (find_text(mut db, "SELECT notes FROM account_counts WHERE account = 'a' AND messages = 999", [])? ?? "") == "keep-me"
+        assert (find_text(mut db, "SELECT notes FROM account_counts WHERE account = 'other' AND messages = 42", [])? ?? "") == "also-keep"
+        assert !has_row(mut db, "SELECT 1 FROM sqlite_master WHERE name IN ('mailbox_counts', 'mailbox_category_counts', 'account_counts_ai')", [])?
+        assert run(mut db, "\"Directory\"", FV_NOW)? == dir_expected
+        assert run(mut db, view_cmd, FV_NOW)? == view_expected
+
+        // 2. Colliding unrelated trigger alongside stale valid cache tables.
+        db.exec("DROP TABLE account_counts")?
+        init(mut db)?
+        fv_assert_counts_exact(mut db)?
+        let foreign_trg = "CREATE TRIGGER account_counts_ai AFTER INSERT ON messages BEGIN SELECT 1; END"
+        db.exec("DROP TRIGGER account_counts_ai;
+            ${foreign_trg};
+            UPDATE account_counts SET messages = 777 WHERE account = 'a';
+            UPDATE mailbox_counts SET total = 777, unread = 777;
+            UPDATE mailbox_category_counts SET total = 777, unread = 777;")?
+        assert !count_cache_ready(mut db)?
+        init(mut db)?
+        db.exec("BEGIN IMMEDIATE")?
+        ensure_count_cache(mut db)?
+        reseed_count_cache(mut db)?
+        db.exec("COMMIT")?
+        assert !count_cache_ready(mut db)?
+        assert (find_text(mut db, "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'account_counts_ai'", [])? ?? "") == foreign_trg
+        assert get_int(mut db, "SELECT messages FROM account_counts WHERE account = 'a'", [])? == 777
+        assert run(mut db, "\"Directory\"", FV_NOW)? == dir_expected
+        assert run(mut db, view_cmd, FV_NOW)? == view_expected
+
+        // 3. Colliding case-insensitive view in the table/view/index namespace.
+        fv_drop_count_cache(mut db)?
+        db.exec("CREATE VIEW ACCOUNT_COUNTS AS SELECT 'a' AS account, 555 AS messages;")?
+        init(mut db)?
+        assert !count_cache_ready(mut db)?
+        assert has_row(mut db, "SELECT 1 FROM sqlite_master WHERE type = 'view' AND name = 'ACCOUNT_COUNTS'", [])?
+        assert run(mut db, "\"Directory\"", FV_NOW)? == dir_expected
+        assert run(mut db, view_cmd, FV_NOW)? == view_expected
+    }
+}
+
+test "count cache ignores shadowing TEMP tables on reseed and reads" {
+    provide { sqlite.SqliteSys } {
+        let db = post_test_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post_test_add_account(mut db, "a", "a@example.invalid")?
+
+        let now_i = FV_NOW.to_i64()
+        fv_add_msg(mut db, "a", "m1", "t1", "People", now_i - 1000, true, "inbox")?
+        fv_add_msg(mut db, "a", "m2", "t2", "Newsletters", now_i - 90_000_000, false, "inbox")?
+        let view_cmd: str = "{\"View\":{\"preset\":\"splits\",\"route\":{\"scope\":{\"Mailbox\":\"@live\"}},\"epoch\":1,\"limit\":50}}"
+        let dir_expected = run(mut db, "\"Directory\"", FV_NOW)?
+        let view_expected = run(mut db, view_cmd, FV_NOW)?
+
+        // Drop a trigger, make main.account_counts stale, and shadow all three cache tables in TEMP.
+        db.exec("DROP TRIGGER main.account_counts_ai;
+            UPDATE main.account_counts SET messages = 888 WHERE account = 'a';
+            CREATE TEMP TABLE account_counts (account TEXT, messages INTEGER, notes TEXT);
+            INSERT INTO temp.account_counts VALUES ('a', 999, 'temp-sentinel');
+            CREATE TEMP TABLE mailbox_counts (mailbox TEXT, total INTEGER, unread INTEGER);
+            INSERT INTO temp.mailbox_counts VALUES ('a:inbox', 999, 999);
+            CREATE TEMP TABLE mailbox_category_counts (mailbox TEXT, category TEXT, total INTEGER, unread INTEGER);
+            INSERT INTO temp.mailbox_category_counts VALUES ('a:inbox', 'People', 999, 999);")?
+        assert !count_cache_ready(mut db)?
+
+        // init reinstalls main.account_counts_ai and reseeds main.* without touching temp.*.
+        init(mut db)?
+        assert count_cache_ready(mut db)?
+        assert get_int(mut db, "SELECT messages FROM main.account_counts WHERE account = 'a'", [])? == 2
+        assert get_int(mut db, "SELECT count(*) FROM temp.account_counts", [])? == 1
+        assert (find_text(mut db, "SELECT notes FROM temp.account_counts WHERE account = 'a' AND messages = 999", [])? ?? "") == "temp-sentinel"
+        assert get_int(mut db, "SELECT total FROM temp.mailbox_counts WHERE mailbox = 'a:inbox'", [])? == 999
+        assert get_int(mut db, "SELECT total FROM temp.mailbox_category_counts WHERE mailbox = 'a:inbox'", [])? == 999
+        assert !search_gap(mut db)?
+        assert run(mut db, "\"Directory\"", FV_NOW)? == dir_expected
+        assert run(mut db, view_cmd, FV_NOW)? == view_expected
+    }
+}
+
+test "count cache disarms surviving owned triggers when a cache table is replaced before reopen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, sqlite.SqliteSys } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("crypt_fv_disarm")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let path = td.join("mail.sqlite3")?
+        let now_i = FV_NOW.to_i64()
+        let r1: i64 = 0
+        {
+            let db = sqlite.Db.open(path, .ReadWrite { create: true })?
+            defer { sqlite.Db.close(move db) ?? () }
+            init(mut db)?
+            post_test_add_account(mut db, "a", "a@example.invalid")?
+            fv_add_msg(mut db, "a", "m1", "t1", "People", now_i - 1000, true, "inbox")?
+            fv_add_msg(mut db, "a", "m2", "t2", "Newsletters", now_i - 2000, false, "inbox")?
+            let .Some(rid1) = message_rid(mut db, "a", "m1")? else { assert false; return }
+            r1 = rid1
+            fv_assert_counts_exact(mut db)?
+
+            // Drop ONLY account_counts so the maintenance triggers on messages/slots/threads survive.
+            db.exec("DROP TABLE account_counts;
+                CREATE TABLE account_counts (
+                    account TEXT PRIMARY KEY NOT NULL,
+                    messages INTEGER NOT NULL,
+                    notes TEXT
+                ) WITHOUT ROWID;
+                INSERT INTO account_counts (account, messages, notes) VALUES ('a', 1, 'keep-me');")?
+            assert has_row(mut db, "SELECT 1 FROM main.sqlite_master WHERE type = 'trigger' AND name = 'account_counts_ad'", [])?
+            assert count_cache_state(mut db)? == .ConflictArmed
+        }
+
+        // Reopen: init disarms our verified triggers, preserves the foreign row, and subsequent
+        // message deletion and insertion never modify the foreign account_counts table.
+        {
+            let db = sqlite.Db.open(path, .ReadWrite { create: false })?
+            defer { sqlite.Db.close(move db) ?? () }
+            init(mut db)?
+            assert !count_cache_ready(mut db)?
+            assert count_cache_state(mut db)? == .Conflict
+            assert !has_row(mut db, "SELECT 1 FROM main.sqlite_master WHERE type = 'trigger' AND name IN ('account_counts_ai', 'account_counts_ad', 'account_counts_au', 'mailbox_counts_ai', 'mailbox_counts_ad', 'mailbox_counts_au', 'mailbox_cat_counts_tai', 'mailbox_cat_counts_tad', 'mailbox_cat_counts_tau')", [])?
+
+            // Second init is write-free once disarmed.
+            let sv = get_int(mut db, "PRAGMA schema_version", [])?
+            init(mut db)?
+            assert get_int(mut db, "PRAGMA schema_version", [])? == sv
+
+            // Normal message deletion for 'a' must NOT decrement/delete ('a', 1, 'keep-me').
+            forget_message(mut db, r1, FV_NOW + 1)?
+            assert get_int(mut db, "SELECT count(*) FROM main.account_counts", [])? == 1
+            assert (find_text(mut db, "SELECT notes FROM main.account_counts WHERE account = 'a' AND messages = 1", [])? ?? "") == "keep-me"
+            let dir_after_del = run(mut db, "\"Directory\"", FV_NOW + 1)?
+            assert dir_after_del.starts_with("{\"ok\":") && dir_after_del.contains("\"messages\":1")
+
+            // Inserting a new message for 'a' must NOT increment ('a', 1, 'keep-me') either.
+            fv_add_msg(mut db, "a", "m3", "t3", "People", now_i - 500, true, "inbox")?
+            assert (find_text(mut db, "SELECT notes FROM main.account_counts WHERE account = 'a' AND messages = 1", [])? ?? "") == "keep-me"
+            let dir_after_add = run(mut db, "\"Directory\"", FV_NOW + 2)?
+            assert dir_after_add.starts_with("{\"ok\":") && dir_after_add.contains("\"messages\":2")
+            let view_cmd: str = "{\"View\":{\"preset\":\"splits\",\"route\":{\"scope\":{\"Mailbox\":\"@live\"}},\"epoch\":1,\"limit\":50}}"
+            let view_after_add = run(mut db, view_cmd, FV_NOW + 2)?
+            assert view_after_add.starts_with("{\"ok\":")
+        }
+    }
+}
+
+test "skip-scan dated runs match reference across midnight-crossing DST fold (2009-11-01)" {
+    provide { sqlite.SqliteSys } {
+        let db = post_test_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post_test_add_account(mut db, "a", "a@example.invalid")?
+
+        let ctx = q_load_day_ctx(mut db, FV_NOW)?
+        let live = list_scope(mut db, "@live", FV_NOW)?
+        // Under TZ=America/St_Johns, 2009-11-01 02:30:30, 02:31:30, and 03:30:30 UTC map to
+        // Nov 1 00:00:30, Oct 31 23:01:30, and Nov 1 00:00:30 respectively (00:01 -> 23:01 fold).
+        let t1: i64 = 1_257_042_630_000
+        let t2: i64 = 1_257_042_690_000
+        let t3: i64 = 1_257_046_230_000
+
+        // Two-row case where the newest UTC row (t2) folded back into Oct 31 while t1 is Nov 1.
+        fv_add_msg(mut db, "a", "f1", "tf1", "People", t1, false, "inbox")?
+        fv_add_msg(mut db, "a", "f2", "tf2", "People", t2, false, "inbox")?
+        fv_check_skip_parity(mut db, live, .All, false, ctx, .Start, 10, 0)?
+
+        // Three-row case spanning both sides of the fold.
+        fv_add_msg(mut db, "a", "f3", "tf3", "People", t3, false, "inbox")?
+        fv_check_skip_parity(mut db, live, .All, false, ctx, .Start, 10, 0)?
+        fv_check_skip_parity(mut db, live, .All, false, ctx, .Start, 1, 0)?
+
+        let d1 = find_text(mut db, "SELECT date(?1 / 1000, 'unixepoch', 'localtime')", [.Int(t1)])? ?? ""
+        let d2 = find_text(mut db, "SELECT date(?1 / 1000, 'unixepoch', 'localtime')", [.Int(t2)])? ?? ""
+        if d1 == "2009-11-01" && d2 == "2009-10-31" {
+            let st_start = db.prepare(Q_DAY_START_SQL)?
+            defer { let _ = try st_start.close() }
+            let st_ymd = db.prepare(Q_YMD_OF_SQL)?
+            defer { let _ = try st_ymd.close() }
+            assert q_local_day_start_ms(mut st_start, mut st_ymd, "2009-11-01")? is .None
+            let segs: Vec<q_Seg> = []
+            let boxes = q_scope_mailboxes(mut db, live)?
+            let tail = q_push_dated_runs_fast(mut db, live, boxes, .All, false, ctx, 3, .Start, 10, 0, mut segs)?
+            assert tail == 0 && segs.len() == 4
+            assert segs[0].kind == .Heading && segs[0].count == 2
+            assert segs[2].kind == .Heading && segs[2].count == 1
+            let view_r = run(mut db, "{\"View\":{\"preset\":\"splits\",\"route\":{\"scope\":{\"Mailbox\":\"@live\"}},\"epoch\":1,\"limit\":50}}", FV_NOW)?
+            assert view_r.contains("\"rows_total\":5")
+        }
+
+        // Same-label midnight-crossing fold (America/St_Johns 2010-11-06/07): both rows label as
+        // "November 2010", but Heading.key must come from the newest local day (Nov 7, not Nov 6).
+        let db2 = post_test_db()?
+        defer { sqlite.Db.close(move db2) ?? () }
+        post_test_add_account(mut db2, "a", "a@example.invalid")?
+        let ctx2 = q_load_day_ctx(mut db2, FV_NOW)?
+        let live2 = list_scope(mut db2, "@live", FV_NOW)?
+        let s1: i64 = 1_289_097_030_000
+        let s2: i64 = 1_289_097_090_000
+        fv_add_msg(mut db2, "a", "s1", "ts1", "People", s1, false, "inbox")?
+        fv_add_msg(mut db2, "a", "s2", "ts2", "People", s2, false, "inbox")?
+        fv_check_skip_parity(mut db2, live2, .All, false, ctx2, .Start, 10, 0)?
+        let sd1 = find_text(mut db2, "SELECT date(?1 / 1000, 'unixepoch', 'localtime')", [.Int(s1)])? ?? ""
+        let sd2 = find_text(mut db2, "SELECT date(?1 / 1000, 'unixepoch', 'localtime')", [.Int(s2)])? ?? ""
+        if sd1 == "2010-11-07" && sd2 == "2010-11-06" {
+            let segs2: Vec<q_Seg> = []
+            let boxes2 = q_scope_mailboxes(mut db2, live2)?
+            let tail2 = q_push_dated_runs_fast(mut db2, live2, boxes2, .All, false, ctx2, 2, .Start, 10, 0, mut segs2)?
+            assert tail2 == 0 && segs2.len() == 2
+            assert segs2[0].key == "h:1289187000000"
+        }
+    }
+}
+
+test "bounded keyset multi-mailbox merge matches SQL ORDER BY across ties, offsets, and filters" {
+    provide { sqlite.SqliteSys } {
+        let db = post_test_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post_test_add_account(mut db, "a", "a@example.invalid")?
+        post_test_add_account(mut db, "b", "b@example.invalid")?
+        post_test_add_account(mut db, "c", "c@example.invalid")?
+
+        let base: i64 = FV_NOW.to_i64() - 100_000
+        let accts: Vec<str> = ["a", "b", "c"]
+        // 30 conversations across 3 mailboxes with heavy timestamp ties (6 rows per timestamp).
+        for i in 0..30u64 {
+            let acct = accts[i % 3]
+            let bucket: i64 = (i / 6).to_i64()
+            let dt: i64 = base + bucket * 1000
+            let cat = if i % 2 == 0 { "People" } else { "Newsletters" }
+            let id = if i < 10 { "m0${i}" } else { "m${i}" }
+            let th = if i < 10 { "t0${i}" } else { "t${i}" }
+            fv_add_msg(mut db, acct, id, th, cat, dt, i % 3 == 0, "inbox")?
+        }
+        exec(mut db, "INSERT INTO org_pins (account, thread, at_ms) VALUES ('a', 't06', ?1)", [.Int(base)])?
+
+        let inboxes = org_pins_apart(list_scope(mut db, "@inboxes", FV_NOW)?, true)
+        let since_scope = Scope {
+            id: inboxes.id.clone(), role: inboxes.role.clone(), account: inboxes.account.clone(),
+            name: inboxes.name.clone(), unpinned: true, since: base + 2000,
+        }
+        let scopes: Vec<Scope> = [inboxes, since_scope]
+        let filters: Vec<q_Filter> = [.All, .People]
+        let batches: Vec<u64> = [1, 2, 3, 7]
+        let offsets: Vec<u64> = [0, 1, 2, 5, 13, 25, 100]
+        let takes: Vec<u64> = [1, 3, 10, 50]
+
+        for sc in scopes {
+            let boxes = q_scope_mailboxes(mut db, sc)?
+            let pred = q_scope_on_threaded(sc)
+            let unpin = if sc.unpinned { org_unpinned_sql() } else { "" }
+            let has_since = sc.since > 0
+            for flt in filters {
+                let fsql = q_filter_sql(flt)
+                let need_join = q_filter_needs_thread(flt) || has_since
+                let join_sql = if need_join { " JOIN threads t ON t.account = s.account AND t.id = s.thread" } else { "" }
+                let ref_sql = "SELECT s.mailbox, s.account, s.thread FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread WHERE ${pred}${fsql} ORDER BY s.date DESC, s.account ASC, s.thread ASC LIMIT ?2 OFFSET ?3"
+                for off in offsets {
+                    for tk in takes {
+                        let want: Vec<q_SlotKey> = []
+                        {
+                            let st = db.prepare(ref_sql)?
+                            defer { let _ = try st.close() }
+                            q_bind_scope(mut st, sc)?
+                            st.bind_u64(2, tk)?
+                            st.bind_u64(3, off)?
+                            while st.step()? {
+                                want.push(q_SlotKey { mailbox: st.text(0)?, account: st.text(1)?, thread: st.text(2)? })
+                            }
+                        }
+                        for bc in batches {
+                            let got: Vec<q_SlotKey> = []
+                            q_fetch_slot_keys_merged(mut db, sc, boxes, join_sql, has_since, unpin, fsql, off, tk, bc, mut got)?
+                            assert got.len() == want.len()
+                            for k in 0..want.len() {
+                                assert got[k].mailbox == want[k].mailbox
+                                assert got[k].account == want[k].account
+                                assert got[k].thread == want[k].thread
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

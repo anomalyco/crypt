@@ -417,8 +417,11 @@ priv fn mig_copy_conversations(mut src: sqlite.Db, mut dst: sqlite.Db)
     }
     let st = src.prepare(sql)?
     defer { let _ = try st.close() }
-    let ins = dst.prepare("INSERT OR REPLACE INTO threads (account, id, subject, category, basis, messages, date)
-        VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)")?
+    let ins = dst.prepare("INSERT INTO threads (account, id, subject, category, basis, messages, date)
+        VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)
+        ON CONFLICT(account, id) DO UPDATE SET
+            subject = excluded.subject, category = excluded.category,
+            basis = excluded.basis, messages = 0, date = excluded.date")?
     defer { let _ = try ins.close() }
     let ins_f = dst.prepare("INSERT OR REPLACE INTO migrated_filing (account, thread, bundle, basis, is_override, at_ms)
         VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?
@@ -1489,7 +1492,9 @@ priv fn mig_rebuild_derived(mut dst: sqlite.Db) needs { sqlite.SqliteSys } fails
                 (SELECT name FROM attachments a WHERE a.rid = m.rid ORDER BY CAST(part AS INTEGER))), '')
         FROM messages m;
         INSERT INTO search(search) VALUES('integrity-check');")?
-    // 5. Ensure ORG_VERSION = 2 and bump revision.
+    // 5. Reseed count caches (message import uses INSERT OR REPLACE, which skips DELETE triggers
+    //    without recursive_triggers), ensure ORG_VERSION = 2, and bump revision.
+    if count_cache_ready(mut dst)? { reseed_count_cache(mut dst)? }
     dst.exec("INSERT INTO meta (k, n) VALUES ('org', 2) ON CONFLICT (k) DO UPDATE SET n = max(n, 2);")?
     let _ = bump(mut dst)?
 }

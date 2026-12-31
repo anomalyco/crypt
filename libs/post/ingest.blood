@@ -455,7 +455,7 @@ pub fn in_store(mut db: sqlite.Db, mail: in_Mail, now_ms: u64, arrival: bool) ->
         exec(mut db, "INSERT INTO placements (rid, mailbox) VALUES (?1, ?2)", [.Int(rid), .Text(mailbox_id(mail.account, role))])?
     }
     let names: str = in_parts(mut db, rid, mail.files)?
-    exec(mut db, "INSERT INTO search (rowid, subject, sender, recipients, body, files) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    exec(mut db, "INSERT OR REPLACE INTO search (rowid, subject, sender, recipients, body, files) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         [.Int(rid), .Text(mail.subject.clone()), .Text("${mail.sender} ${address}"), .Text("${mail.recipients} ${mail.cc}"), .Text(text), .Text(names)])?
     if role != "drafts" {
         in_contacts(mut db, mail, address, from_me)?

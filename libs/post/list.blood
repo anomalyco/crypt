@@ -144,10 +144,34 @@ priv struct q_StackInfo {
 
 priv struct q_DayCtx {
     today_ymd: str
+    tomorrow_ymd: str
     yesterday_ymd: str
     week_monday_ymd: str
     month_first_ymd: str
     now_year: i64
+}
+
+priv struct q_DatedSlotKey {
+    date: i64
+    mailbox: str
+    account: str
+    thread: str
+}
+
+priv struct q_StackCand {
+    date: i64
+    account: str
+    thread: str
+    ymd: str
+    sender: str
+    address: str
+}
+
+priv struct q_UnreadCand {
+    date: i64
+    account: str
+    thread: str
+    unread: i64
 }
 
 priv struct q_DayCount {
@@ -402,7 +426,15 @@ priv fn q_load_summary_with(mut db: sqlite.Db, mut stmts: q_SummaryStmts, mailbo
         let seen_msgs: u64 = 0
         let first_me_name: str = ""
         let first_me_addr: str = ""
-        {
+        if msg_total == 1 {
+            // Single-message slot: `m` from `Q_SUMMARY_MAIN_SQL` is the sole shown message in
+            // `people_box`, so avoid re-probing `messages` and the `shown` view.
+            first_me_name = card_sender.clone()
+            first_me_addr = newest_addr.clone()
+            seen_msgs = 1
+            all_from_me = newest_from_me
+            senders.push(q_Participant { name: card_sender.clone(), address: newest_addr.clone(), me: newest_from_me, sender: true })
+        } else {
             let st = q_take_stmt(mut db, mut stmts.senders, Q_SUMMARY_SENDERS_SQL)?
             defer q_put_stmt(mut stmts.senders, move st)
             st.bind_text(1, account)?
@@ -649,10 +681,17 @@ pub fn q_directory(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out
         }
     }
 
+    let cached_counts: bool = count_cache_ready(mut db)?
+
     let msg_counts: Map<str, i64> = Map.new()
     {
-        let st = db.prepare("SELECT account, count(*) FROM messages GROUP BY account")?
-        defer { let _ = try st.close() }
+        let sql: str = if cached_counts {
+            "SELECT account, messages FROM main.account_counts"
+        } else {
+            "SELECT account, count(*) FROM messages GROUP BY account"
+        }
+        let st = db.prepare_cached(sql)?
+        defer { db.release_cached(sql, move st) }
         while st.step()? {
             msg_counts.insert(st.text(0)?, st.int(1)?)
         }
@@ -660,10 +699,11 @@ pub fn q_directory(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out
 
     let draft_counts: Map<str, i64> = Map.new()
     {
-        let st = db.prepare("SELECT account, count(*) FROM drafts WHERE state = 'open'
+        let sql: str = "SELECT account, count(*) FROM drafts WHERE state = 'open'
             AND NOT EXISTS (SELECT 1 FROM draft_continues k JOIN messages m ON m.account=k.account AND m.id=k.entry
-                WHERE k.draft=drafts.id AND ${CD_SERVER_DRAFT}) GROUP BY account")?
-        defer { let _ = try st.close() }
+                WHERE k.draft=drafts.id AND ${CD_SERVER_DRAFT}) GROUP BY account"
+        let st = db.prepare_cached(sql)?
+        defer { db.release_cached(sql, move st) }
         while st.step()? {
             draft_counts.insert(st.text(0)?, st.int(1)?)
         }
@@ -672,8 +712,13 @@ pub fn q_directory(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out
     let box_totals: Map<str, i64> = Map.new()
     let box_unreads: Map<str, i64> = Map.new()
     {
-        let st = db.prepare("SELECT mailbox, count(*), coalesce(sum(CASE WHEN unread > 0 THEN 1 ELSE 0 END), 0) FROM slots GROUP BY mailbox")?
-        defer { let _ = try st.close() }
+        let sql: str = if cached_counts {
+            "SELECT mailbox, total, unread FROM main.mailbox_counts"
+        } else {
+            "SELECT mailbox, count(*), coalesce(sum(CASE WHEN unread > 0 THEN 1 ELSE 0 END), 0) FROM slots GROUP BY mailbox"
+        }
+        let st = db.prepare_cached(sql)?
+        defer { db.release_cached(sql, move st) }
         while st.step()? {
             let mb: str = st.text(0)?
             let tot: i64 = st.int(1)?
@@ -688,16 +733,31 @@ pub fn q_directory(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out
     let inbox_unreads: Map<str, i64> = Map.new()
     {
         let inboxes: Scope = list_scope(mut db, "@inboxes", now_ms)?
-        let pred: str = inboxes.on("s.mailbox")
-        let st = db.prepare("SELECT s.mailbox, count(*), coalesce(sum(CASE WHEN s.unread > 0 THEN 1 ELSE 0 END), 0) FROM slots s WHERE ${pred} GROUP BY s.mailbox")?
-        defer { let _ = try st.close() }
-        q_bind_scope(mut st, inboxes)?
-        while st.step()? {
-            let mb: str = st.text(0)?
-            let tot: i64 = st.int(1)?
-            let unr: i64 = st.int(2)?
-            inbox_totals.insert(mb.clone(), tot)
-            inbox_unreads.insert(mb, unr)
+        let ib_ids: Vec<str> = q_scope_mailboxes(mut db, inboxes)?
+        if inboxes.since <= 0 {
+            for mb in ib_ids {
+                if box_totals.lookup(mb) is .Some(tot) {
+                    inbox_totals.insert(mb.clone(), tot)
+                    inbox_unreads.insert(mb.clone(), box_unreads.lookup(mb) ?? 0)
+                }
+            }
+        } else if ib_ids.len() > 0 {
+            let sql: str = "SELECT count(*), coalesce(sum(CASE WHEN s.unread > 0 THEN 1 ELSE 0 END), 0) FROM slots s WHERE s.mailbox = ?1 AND s.date >= ?2 AND EXISTS (SELECT 1 FROM threads rt WHERE rt.account = s.account AND rt.id = s.thread AND rt.date >= ?2)"
+            let st = db.prepare_cached(sql)?
+            defer { db.release_cached(sql, move st) }
+            for mb in ib_ids {
+                st.bind_text(1, mb)?
+                st.bind_int(2, inboxes.since)?
+                if st.step()? {
+                    let tot: i64 = st.int(0)?
+                    let unr: i64 = st.int(1)?
+                    if tot > 0 {
+                        inbox_totals.insert(mb.clone(), tot)
+                        inbox_unreads.insert(mb.clone(), unr)
+                    }
+                }
+                st.reset()?
+            }
         }
     }
 
@@ -1240,19 +1300,69 @@ priv fn q_day_label(ymd: str, ctx: q_DayCtx) -> str {
     q_month_label(ymd, ctx.now_year)
 }
 
+/// Earliest local `'YYYY-MM-DD'` belonging to the same `q_day_label` bucket as `ymd`.
+priv fn q_bucket_start_ymd(ymd: str, ctx: q_DayCtx) -> str {
+    if ymd.cmp(ctx.today_ymd) is .Greater {
+        if ymd.len() < 7 { return ymd.clone() }
+        let mf: str = "${ymd[0..7]}-01"
+        return if mf.cmp(ctx.tomorrow_ymd) is .Greater { mf } else { ctx.tomorrow_ymd.clone() }
+    }
+    if ymd == ctx.today_ymd { return ctx.today_ymd.clone() }
+    if ymd == ctx.yesterday_ymd { return ctx.yesterday_ymd.clone() }
+    if !(ymd.cmp(ctx.week_monday_ymd) is .Less) { return ctx.week_monday_ymd.clone() }
+    if !(ymd.cmp(ctx.month_first_ymd) is .Less) { return ctx.month_first_ymd.clone() }
+    if ymd.len() < 7 { return ymd.clone() }
+    "${ymd[0..7]}-01"
+}
+
+priv fn q_sat_add(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b { std.u64.MAX } else { a + b }
+}
+
+/// Whether `q_filter_sql(f)` references `threads t`.
+priv fn q_filter_needs_thread(f: q_Filter) -> bool {
+    match f {
+        .All | .UnreadOnly | .None => false,
+        _ => true,
+    }
+}
+
+/// Resolves `scope` to its concrete `mailboxes.id` values so queries can bind `s.mailbox = ?1`
+/// directly and keep `slots_order` usable for `ORDER BY s.date DESC, s.account ASC, s.thread ASC`.
+priv fn q_scope_mailboxes(mut db: sqlite.Db, scope: Scope) -> Vec<str> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !scope.unified() { return [scope.id.clone()] }
+    let out: Vec<str> = []
+    if scope.spaced() {
+        let sql: str = "SELECT id FROM mailboxes WHERE role = 'inbox' AND account IN (SELECT value FROM json_each(?1)) ORDER BY id ASC"
+        let st = db.prepare_cached(sql)?
+        defer { db.release_cached(sql, move st) }
+        st.bind_text(1, space_members_json(scope.id))?
+        while st.step()? { out.push(st.text(0)?) }
+        return out
+    }
+    let sql: str = "SELECT id FROM mailboxes WHERE role = ?1 ORDER BY id ASC"
+    let st = db.prepare_cached(sql)?
+    defer { db.release_cached(sql, move st) }
+    st.bind_text(1, scope.role)?
+    while st.step()? { out.push(st.text(0)?) }
+    out
+}
+
 /// Local calendar anchors for `now_ms`.
 priv fn q_load_day_ctx(mut db: sqlite.Db, now_ms: u64) -> q_DayCtx needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     let sec: i64 = now_ms.to_i64() / 1000
-    let st = db.prepare("SELECT date(?1, 'unixepoch', 'localtime'), date(?1, 'unixepoch', 'localtime', '-1 day'), date(?1, 'unixepoch', 'localtime', '-' || ((CAST(strftime('%w', ?1, 'unixepoch', 'localtime') AS INTEGER) + 6) % 7) || ' days'), date(?1, 'unixepoch', 'localtime', 'start of month'), CAST(strftime('%Y', ?1, 'unixepoch', 'localtime') AS INTEGER)")?
-    defer { let _ = try st.close() }
+    let sql: str = "SELECT date(?1, 'unixepoch', 'localtime'), COALESCE(date(?1, 'unixepoch', 'localtime', '+1 day'), '9999-12-31'), date(?1, 'unixepoch', 'localtime', '-1 day'), date(?1, 'unixepoch', 'localtime', '-' || ((CAST(strftime('%w', ?1, 'unixepoch', 'localtime') AS INTEGER) + 6) % 7) || ' days'), date(?1, 'unixepoch', 'localtime', 'start of month'), CAST(strftime('%Y', ?1, 'unixepoch', 'localtime') AS INTEGER)"
+    let st = db.prepare_cached(sql)?
+    defer { db.release_cached(sql, move st) }
     st.bind_int(1, sec)?
     let _ = st.step()?
     q_DayCtx {
         today_ymd: st.text(0)?,
-        yesterday_ymd: st.text(1)?,
-        week_monday_ymd: st.text(2)?,
-        month_first_ymd: st.text(3)?,
-        now_year: st.int(4)?,
+        tomorrow_ymd: st.text(1)?,
+        yesterday_ymd: st.text(2)?,
+        week_monday_ymd: st.text(3)?,
+        month_first_ymd: st.text(4)?,
+        now_year: st.int(5)?,
     }
 }
 
@@ -1323,31 +1433,347 @@ priv fn q_push_dated_runs(mut db: sqlite.Db, scope: Scope, filter: q_Filter, ctx
     }
 }
 
+priv const Q_DAY_INFO_SQL: str = "SELECT d, COALESCE(CAST(strftime('%s', d, '+1 day', 'utc') AS INTEGER) * 1000, 0), date(d, '+1 day') FROM (SELECT date(?1 / 1000, 'unixepoch', 'localtime') AS d)"
+priv const Q_YMD_OF_SQL: str = "SELECT d, date(d, '+1 day') FROM (SELECT date(?1 / 1000, 'unixepoch', 'localtime') AS d)"
+priv const Q_DAY_START_SQL: str = "WITH b AS (SELECT CAST(strftime('%s', ?1, 'utc') AS INTEGER) AS s),
+o AS (SELECT s,
+    CAST(strftime('%s', datetime(s - 86400, 'unixepoch', 'localtime')) AS INTEGER) - (s - 86400) AS ob,
+    CAST(strftime('%s', datetime(s, 'unixepoch', 'localtime')) AS INTEGER) - s AS os,
+    CAST(strftime('%s', datetime(s + 86400, 'unixepoch', 'localtime')) AS INTEGER) - (s + 86400) AS oa
+    FROM b)
+SELECT s * 1000,
+    date(s, 'unixepoch', 'localtime') >= ?1,
+    date(s - 1, 'unixepoch', 'localtime') < ?1,
+    CASE
+        WHEN s < 86400 THEN 0
+        WHEN ob <= oa AND (os = ob OR os = oa) THEN 1
+        WHEN ob > oa AND (os = ob OR os = oa)
+            AND s >= (ob - oa)
+            AND date(s - (ob - oa), 'unixepoch', 'localtime') < ?1
+            AND date(s + (ob - oa) - 1, 'unixepoch', 'localtime') >= ?1 THEN 1
+        ELSE 0
+    END,
+    s >= 86400 AND ob <= oa AND (os = ob OR os = oa)
+FROM o"
+
+/// Exact positive UTC millisecond timestamp of local midnight starting `start_ymd`, verified
+/// against SQLite's `date(ms / 1000, 'unixepoch', 'localtime')` on both sides of the boundary
+/// and checked to be free of any DST fall-back fold crossing midnight (e.g. `America/St_Johns`
+/// 2009-11-01 where 00:01 falls back to 23:01). Returns `.None` for pre-1970, overflow,
+/// midnight-crossing folds, or non-15-minute-aligned gaps so callers fall back to the histogram.
+priv fn q_local_day_start_ms(mut st_start: sqlite.Stmt, mut st_ymd: sqlite.Stmt, start_ymd: str) -> Option<i64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    st_start.bind_text(1, start_ymd)?
+    let has: bool = st_start.step()?
+    if !has || st_start.is_null(0)? {
+        st_start.reset()?
+        return .None
+    }
+    let lo: i64 = st_start.int(0)?
+    let ok_lo: bool = !st_start.is_null(1)? && st_start.int(1)? != 0
+    let ok_prev: bool = !st_start.is_null(2)? && st_start.int(2)? != 0
+    let no_fold: bool = !st_start.is_null(3)? && st_start.int(3)? != 0
+    let monotonic: bool = !st_start.is_null(4)? && st_start.int(4)? != 0
+    st_start.reset()?
+    if lo <= 0 { return .None }
+    if ok_lo && ok_prev { return if no_fold { .Some(lo) } else { .None } }
+    // Only adjust across monotonic spring-forward gaps; any fall-back where SQLite's `'utc'`
+    // missed midnight falls back to the exact histogram.
+    if !monotonic { return .None }
+    for _ in 0..16u64 {
+        if !ok_lo { lo += 900_000 } else { lo -= 900_000 }
+        if lo <= 0 { return .None }
+        st_ymd.bind_int(1, lo)?
+        let y_lo: str = if st_ymd.step()? && !st_ymd.is_null(0)? { st_ymd.text(0)? } else { "" }
+        st_ymd.reset()?
+        st_ymd.bind_int(1, lo - 1)?
+        let y_prev: str = if st_ymd.step()? && !st_ymd.is_null(0)? { st_ymd.text(0)? } else { "" }
+        st_ymd.reset()?
+        if y_lo.len() == 0 || y_prev.len() == 0 { return .None }
+        ok_lo = !(y_lo.cmp(start_ymd) is .Less)
+        ok_prev = y_prev.cmp(start_ymd) is .Less
+        if ok_lo && ok_prev { return .Some(lo) }
+    }
+    .None
+}
+
+/// Walks `slots_order` newest-to-oldest by `q_day_label` bucket instead of scanning every row.
+/// Counts rows only for buckets needed to satisfy `cursor` and `limit`; older non-empty buckets
+/// take one `LIMIT 1` B-tree probe each so `rows_total` stays exact via the returned `tail_rows`.
+/// Returns `.None` (leaving `segs` truncated back to its starting length) on pre-1970 or
+/// ambiguous timestamps so the caller falls back to `q_push_dated_runs`.
+priv fn q_try_dated_runs_fast(mut db: sqlite.Db, scope: Scope, boxes: Vec<str>, filter: q_Filter, join_threads: bool,
+                              ctx: q_DayCtx, known_convs: u64, cursor: q_Cursor, limit: u64, prefix_rows: u64,
+                              mut segs: Vec<q_Seg>) -> Option<u64> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if known_convs == 0 || boxes.len() == 0 || filter == .None { return .Some(0) }
+    let need_join: bool = join_threads || q_filter_needs_thread(filter) || scope.since > 0
+    let date_cutoff: Option<i64> = .None
+    let need_rows: u64 = match cursor {
+        .Start => limit,
+        .Page { n } => q_sat_add(n, limit),
+        .Offset { n } => {
+            if n < q_sat_add(prefix_rows, known_convs) { q_sat_add(n, limit) } else { std.u64.MAX }
+        },
+        .Date { ms } => {
+            let end_sec_opt: Option<i64> = find_int(mut db, "SELECT CAST(strftime('%s', date(?1 / 1000, 'unixepoch', 'localtime'), '+1 day', 'utc') AS INTEGER)", [.Int(ms)])?
+            let .Some(end_sec) = end_sec_opt else { return .None }
+            let cm: i64 = end_sec.checked_mul(1000) catch { std.Overflow { .. } => return .None }
+            date_cutoff = .Some(cm)
+            std.u64.MAX
+        },
+    }
+    // Deep offsets or date cursors that must join `threads` are faster as one scan than ~100 range joins.
+    if need_join && need_rows > 4000 { return .None }
+
+    let join_sql: str = if need_join { " JOIN threads t ON t.account = s.account AND t.id = s.thread" } else { "" }
+    let has_since: bool = scope.since > 0
+    let s2: str = if has_since { " AND s.date >= ?2 AND t.date >= ?2" } else { "" }
+    let s3: str = if has_since { " AND s.date >= ?3 AND t.date >= ?3" } else { "" }
+    let s4: str = if has_since { " AND s.date >= ?4 AND t.date >= ?4" } else { "" }
+    let unpin: str = if scope.unpinned { org_unpinned_sql() } else { "" }
+    let fsql: str = q_filter_sql(filter)
+
+    let probe_first_sql: str = "SELECT s.date FROM slots s${join_sql} WHERE s.mailbox = ?1${s2}${unpin}${fsql} ORDER BY s.date DESC LIMIT 1"
+    let probe_next_sql: str = "SELECT s.date FROM slots s${join_sql} WHERE s.mailbox = ?1 AND s.date < ?2${s3}${unpin}${fsql} ORDER BY s.date DESC LIMIT 1"
+    let count_first_sql: str = "SELECT count(*) FROM slots s${join_sql} WHERE s.mailbox = ?1 AND s.date >= ?2${s3}${unpin}${fsql}"
+    let count_range_sql: str = "SELECT count(*) FROM slots s${join_sql} WHERE s.mailbox = ?1 AND s.date >= ?2 AND s.date < ?3${s4}${unpin}${fsql}"
+
+    let st_pf = db.prepare_cached(probe_first_sql)?
+    defer { db.release_cached(probe_first_sql, move st_pf) }
+    let st_pn = db.prepare_cached(probe_next_sql)?
+    defer { db.release_cached(probe_next_sql, move st_pn) }
+    let st_cf = db.prepare_cached(count_first_sql)?
+    defer { db.release_cached(count_first_sql, move st_cf) }
+    let st_cr = db.prepare_cached(count_range_sql)?
+    defer { db.release_cached(count_range_sql, move st_cr) }
+    let st_info = db.prepare_cached(Q_DAY_INFO_SQL)?
+    defer { db.release_cached(Q_DAY_INFO_SQL, move st_info) }
+    let st_ymd = db.prepare_cached(Q_YMD_OF_SQL)?
+    defer { db.release_cached(Q_YMD_OF_SQL, move st_ymd) }
+    let st_start = db.prepare_cached(Q_DAY_START_SQL)?
+    defer { db.release_cached(Q_DAY_START_SQL, move st_start) }
+
+    let base_len: u64 = segs.len()
+    let has_hi: bool = false
+    let hi_ms: i64 = 0
+    let rows_so_far: u64 = prefix_rows
+    let counted_convs: u64 = 0
+    let uncounted_headings: u64 = 0
+    let aborted: bool = false
+
+    loop {
+        let found: bool = false
+        let best_d: i64 = 0
+        for mb in boxes {
+            let got: Option<i64> = if !has_hi {
+                st_pf.bind_text(1, mb)?
+                if has_since { st_pf.bind_int(2, scope.since)? }
+                let v: Option<i64> = if st_pf.step()? { .Some(st_pf.int(0)?) } else { .None }
+                st_pf.reset()?
+                v
+            } else {
+                st_pn.bind_text(1, mb)?
+                st_pn.bind_int(2, hi_ms)?
+                if has_since { st_pn.bind_int(3, scope.since)? }
+                let v: Option<i64> = if st_pn.step()? { .Some(st_pn.int(0)?) } else { .None }
+                st_pn.reset()?
+                v
+            }
+            if got is .Some(d) && (!found || d > best_d) {
+                found = true
+                best_d = d
+            }
+        }
+        if !found { break }
+        if best_d < 0 { aborted = true; break }
+
+        let want_count: bool = rows_so_far < need_rows
+        let ymd: str = ""
+        let next_ymd: str = ""
+        let end_ms: i64 = 0
+        if want_count {
+            st_info.bind_int(1, best_d)?
+            if !st_info.step()? || st_info.is_null(0)? {
+                st_info.reset()?
+                aborted = true
+                break
+            }
+            ymd = st_info.text(0)?
+            end_ms = st_info.int(1)?
+            next_ymd = if st_info.is_null(2)? { "" } else { st_info.text(2)? }
+            st_info.reset()?
+        } else {
+            st_ymd.bind_int(1, best_d)?
+            if !st_ymd.step()? || st_ymd.is_null(0)? {
+                st_ymd.reset()?
+                aborted = true
+                break
+            }
+            ymd = st_ymd.text(0)?
+            next_ymd = if st_ymd.is_null(1)? { "" } else { st_ymd.text(1)? }
+            st_ymd.reset()?
+        }
+        if ymd.len() < 10 { aborted = true; break }
+
+        let start_ymd: str = q_bucket_start_ymd(ymd, ctx)
+        let .Some(lo_ms) = q_local_day_start_ms(mut st_start, mut st_ymd, start_ymd)? else {
+            aborted = true
+            break
+        }
+        if lo_ms > best_d || (has_hi && lo_ms >= hi_ms) {
+            aborted = true
+            break
+        }
+        // Verify the next-day boundary whenever we materialize a heading (`Heading.key` depends on
+        // the newest local day `ymd`, even when `next_ymd` shares the same bucket label, e.g.
+        // `America/St_Johns` 2010-11-06/07) or when `best_d` sits on the last day of its bucket:
+        // a midnight-crossing DST fold can leave an earlier UTC row on `next_ymd` while `best_d`
+        // itself folded back onto `ymd`.
+        if next_ymd.len() >= 10 && (want_count || q_day_label(next_ymd, ctx) != q_day_label(ymd, ctx)) {
+            let .Some(next_lo) = q_local_day_start_ms(mut st_start, mut st_ymd, next_ymd)? else {
+                aborted = true
+                break
+            }
+            if next_lo <= best_d {
+                aborted = true
+                break
+            }
+        }
+
+        if want_count {
+            let n: u64 = 0
+            for mb in boxes {
+                let c: i64 = if !has_hi {
+                    st_cf.bind_text(1, mb)?
+                    st_cf.bind_int(2, lo_ms)?
+                    if has_since { st_cf.bind_int(3, scope.since)? }
+                    let v: i64 = if st_cf.step()? { st_cf.int(0)? } else { 0 }
+                    st_cf.reset()?
+                    v
+                } else {
+                    st_cr.bind_text(1, mb)?
+                    st_cr.bind_int(2, lo_ms)?
+                    st_cr.bind_int(3, hi_ms)?
+                    if has_since { st_cr.bind_int(4, scope.since)? }
+                    let v: i64 = if st_cr.step()? { st_cr.int(0)? } else { 0 }
+                    st_cr.reset()?
+                    v
+                }
+                if c > 0 { n += c.to_u64() }
+            }
+            if n == 0 { aborted = true; break }
+            let lbl: str = q_day_label(ymd, ctx)
+            segs.push(q_Seg {
+                kind: .Heading,
+                key: "h:${end_ms}",
+                label: lbl,
+                count: n,
+            })
+            segs.push(q_Seg {
+                kind: .Run,
+                filter,
+                base_offset: counted_convs,
+                run_len: n,
+            })
+            counted_convs += n
+            rows_so_far = q_sat_add(rows_so_far, 1 + n)
+            if date_cutoff is .Some(cm) && best_d < cm && need_rows == std.u64.MAX {
+                need_rows = q_sat_add(rows_so_far, limit)
+            }
+        } else {
+            uncounted_headings += 1
+        }
+
+        has_hi = true
+        hi_ms = lo_ms
+        if counted_convs >= known_convs { break }
+    }
+
+    if aborted {
+        segs.truncate(base_len)
+        return .None
+    }
+    if uncounted_headings == 0 { return .Some(0) }
+    let rem_convs: u64 = if known_convs >= counted_convs { known_convs - counted_convs } else { 0 }
+    .Some(rem_convs + uncounted_headings)
+}
+
+/// Appends day-bucketed Heading + Run segments via `slots_order` skip-scan, falling back to
+/// `q_push_dated_runs` when needed (e.g. pre-1970 timestamps). Returns un-materialized tail rows.
+priv fn q_push_dated_runs_fast(mut db: sqlite.Db, scope: Scope, boxes: Vec<str>, filter: q_Filter, join_threads: bool,
+                               ctx: q_DayCtx, known_convs: u64, cursor: q_Cursor, limit: u64, prefix_rows: u64,
+                               mut segs: Vec<q_Seg>) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if q_try_dated_runs_fast(mut db, scope, boxes, filter, join_threads, ctx, known_convs, cursor, limit, prefix_rows, mut segs)? is .Some(tail) {
+        return tail
+    }
+    q_push_dated_runs(mut db, scope, filter, ctx, mut segs)?
+    0
+}
+
 /// Loads `Stack` display info (`newest`, `newest_ymd`, up to 6 distinct sender names) for a non-empty stack section.
 /// The names are those of its newest 24 conversations: a stack with one busy sender never reads the whole mailbox.
-priv fn q_load_stack_info(mut db: sqlite.Db, scope: Scope, sec: q_Section, archivable: bool) -> q_StackInfo needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let pred: str = q_scope_on_threaded(scope)
-    let fsql: str = q_filter_sql(sec.filter)
-    let sql: str = "SELECT s.date, date(s.date / 1000, 'unixepoch', 'localtime'), m.sender, m.address FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread JOIN messages m ON m.rid = s.newest WHERE ${pred}${fsql} ORDER BY s.date DESC, s.account ASC, s.thread ASC LIMIT 24"
-    let st = db.prepare(sql)?
-    defer { let _ = try st.close() }
-    q_bind_scope(mut st, scope)?
+priv fn q_load_stack_info(mut db: sqlite.Db, scope: Scope, boxes: Vec<str>, sec: q_Section, archivable: bool) -> q_StackInfo needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     let senders: Vec<str> = []
     let newest: i64 = 0
     let newest_ymd: str = ""
-    let first: bool = true
-    while st.step()? {
-        if first {
-            newest = st.int(0)?
-            newest_ymd = st.text(1)?
-            first = false
-        }
-        let s_name: str = st.text(2)?
-        let s_addr: str = st.text(3)?
-        let disp: str = if s_name.len() > 0 { s_name } else { s_addr }
-        if disp.len() > 0 && !senders.contains(disp) {
-            senders.push(disp)
-            if senders.len() >= 6 { break }
+    if boxes.len() > 0 && sec.filter != .None {
+        let has_since: bool = scope.since > 0
+        let s2: str = if has_since { " AND s.date >= ?2 AND t.date >= ?2" } else { "" }
+        let unpin: str = if scope.unpinned { org_unpinned_sql() } else { "" }
+        let fsql: str = q_filter_sql(sec.filter)
+        let sql: str = "SELECT s.date, s.account, s.thread, date(s.date / 1000, 'unixepoch', 'localtime'), m.sender, m.address FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread JOIN messages m ON m.rid = s.newest WHERE s.mailbox = ?1${s2}${unpin}${fsql} ORDER BY s.date DESC, s.account ASC, s.thread ASC LIMIT 24"
+        let st = db.prepare_cached(sql)?
+        defer { db.release_cached(sql, move st) }
+        if boxes.len() == 1 {
+            st.bind_text(1, boxes[0])?
+            if has_since { st.bind_int(2, scope.since)? }
+            let first: bool = true
+            while st.step()? {
+                if first {
+                    newest = st.int(0)?
+                    newest_ymd = st.text(3)?
+                    first = false
+                }
+                let s_name: str = st.text(4)?
+                let s_addr: str = st.text(5)?
+                let disp: str = if s_name.len() > 0 { s_name } else { s_addr }
+                if disp.len() > 0 && !senders.contains(disp) {
+                    senders.push(disp)
+                    if senders.len() >= 6 { break }
+                }
+            }
+        } else {
+            let cands: Vec<q_StackCand> = []
+            for mb in boxes {
+                st.bind_text(1, mb)?
+                if has_since { st.bind_int(2, scope.since)? }
+                while st.step()? {
+                    cands.push(q_StackCand {
+                        date: st.int(0)?,
+                        account: st.text(1)?,
+                        thread: st.text(2)?,
+                        ymd: st.text(3)?,
+                        sender: st.text(4)?,
+                        address: st.text(5)?,
+                    })
+                }
+                st.reset()?
+            }
+            cands.sort_by(|a: q_StackCand, b: q_StackCand| -> std.Ordering {
+                b.date.cmp(a.date).then(a.account.cmp(b.account)).then(a.thread.cmp(b.thread))
+            })
+            let cap: u64 = std.num.min<u64>(cands.len(), 24)
+            for i in 0..cap {
+                let c = cands[i]
+                if i == 0 {
+                    newest = c.date
+                    newest_ymd = c.ymd.clone()
+                }
+                let disp: str = if c.sender.len() > 0 { c.sender.clone() } else { c.address.clone() }
+                if disp.len() > 0 && !senders.contains(disp) {
+                    senders.push(disp)
+                    if senders.len() >= 6 { break }
+                }
+            }
         }
     }
     q_StackInfo {
@@ -1363,16 +1789,49 @@ priv fn q_load_stack_info(mut db: sqlite.Db, scope: Scope, sec: q_Section, archi
 }
 
 /// Counts unread conversations among the first `take` rows of `(scope, filter)`.
-priv fn q_unread_in_prefix(mut db: sqlite.Db, scope: Scope, filter: q_Filter, take: u64) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let pred: str = scope.on("s.mailbox")
+priv fn q_unread_in_prefix(mut db: sqlite.Db, scope: Scope, boxes: Vec<str>, filter: q_Filter, take: u64) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if take == 0 || boxes.len() == 0 || filter == .None { return 0 }
+    let has_since: bool = scope.since > 0
+    let s3: str = if has_since { " AND s.date >= ?3 AND t.date >= ?3" } else { "" }
+    let unpin: str = if scope.unpinned { org_unpinned_sql() } else { "" }
     let fsql: str = q_filter_sql(filter)
-    let sql: str = "SELECT coalesce(sum(CASE WHEN unread > 0 THEN 1 ELSE 0 END), 0) FROM (SELECT s.unread AS unread FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread WHERE ${pred}${fsql} ORDER BY s.date DESC, s.account ASC, s.thread ASC LIMIT ?2)"
-    let st = db.prepare(sql)?
-    defer { let _ = try st.close() }
-    q_bind_scope(mut st, scope)?
-    st.bind_u64(2, take)?
-    if !st.step()? { return 0 }
-    st.int(0)?
+    let sql: str = "SELECT s.date, s.account, s.thread, s.unread FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread WHERE s.mailbox = ?1${s3}${unpin}${fsql} ORDER BY s.date DESC, s.account ASC, s.thread ASC LIMIT ?2"
+    let st = db.prepare_cached(sql)?
+    defer { db.release_cached(sql, move st) }
+    if boxes.len() == 1 {
+        st.bind_text(1, boxes[0])?
+        st.bind_u64(2, take)?
+        if has_since { st.bind_int(3, scope.since)? }
+        let n: i64 = 0
+        while st.step()? {
+            if st.int(3)? > 0 { n += 1 }
+        }
+        return n
+    }
+    let cands: Vec<q_UnreadCand> = []
+    for mb in boxes {
+        st.bind_text(1, mb)?
+        st.bind_u64(2, take)?
+        if has_since { st.bind_int(3, scope.since)? }
+        while st.step()? {
+            cands.push(q_UnreadCand {
+                date: st.int(0)?,
+                account: st.text(1)?,
+                thread: st.text(2)?,
+                unread: st.int(3)?,
+            })
+        }
+        st.reset()?
+    }
+    cands.sort_by(|a: q_UnreadCand, b: q_UnreadCand| -> std.Ordering {
+        b.date.cmp(a.date).then(a.account.cmp(b.account)).then(a.thread.cmp(b.thread))
+    })
+    let cap: u64 = std.num.min<u64>(cands.len(), take)
+    let n: i64 = 0
+    for i in 0..cap {
+        if cands[i].unread > 0 { n += 1 }
+    }
+    n
 }
 
 /// Scope display title before mode-specific overrides.
@@ -1387,26 +1846,41 @@ priv fn q_scope_title(mut db: sqlite.Db, scope: Scope) -> str needs { sqlite.Sql
 }
 
 /// Number of conversations in `(scope, filter)` with `s.date >= cutoff_ms`.
-priv fn q_count_newer(mut db: sqlite.Db, scope: Scope, filter: q_Filter, cutoff_ms: i64) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let pred: str = scope.on("s.mailbox")
+priv fn q_count_newer(mut db: sqlite.Db, scope: Scope, boxes: Vec<str>, filter: q_Filter, join_threads: bool, cutoff_ms: i64) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if boxes.len() == 0 || filter == .None { return 0 }
+    let need_join: bool = join_threads || q_filter_needs_thread(filter) || scope.since > 0
+    let join_sql: str = if need_join { " JOIN threads t ON t.account = s.account AND t.id = s.thread" } else { "" }
+    let has_since: bool = scope.since > 0
+    let s3: str = if has_since { " AND s.date >= ?3 AND t.date >= ?3" } else { "" }
+    let unpin: str = if scope.unpinned { org_unpinned_sql() } else { "" }
     let fsql: str = q_filter_sql(filter)
-    let sql: str = "SELECT count(*) FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread WHERE ${pred}${fsql} AND s.date >= ?2"
-    let st = db.prepare(sql)?
-    defer { let _ = try st.close() }
-    q_bind_scope(mut st, scope)?
-    st.bind_int(2, cutoff_ms)?
-    if !st.step()? { return 0 }
-    st.int(0)?.to_u64()
+    let sql: str = "SELECT count(*) FROM slots s${join_sql} WHERE s.mailbox = ?1 AND s.date >= ?2${s3}${unpin}${fsql}"
+    let st = db.prepare_cached(sql)?
+    defer { db.release_cached(sql, move st) }
+    let total: u64 = 0
+    for mb in boxes {
+        st.bind_text(1, mb)?
+        st.bind_int(2, cutoff_ms)?
+        if has_since { st.bind_int(3, scope.since)? }
+        if st.step()? {
+            let c: i64 = st.int(0)?
+            if c > 0 { total += c.to_u64() }
+        }
+        st.reset()?
+    }
+    total
 }
 
 /// Resolves `"date:<ms>"` onto `segs`: first conversation `< end of local day(ms)`, or its directly preceding heading.
-priv fn q_resolve_date_cursor(mut db: sqlite.Db, scope: Scope, segs: Vec<q_Seg>, rows_total: u64, ms: i64) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+priv fn q_resolve_date_cursor(mut db: sqlite.Db, scope: Scope, boxes: Vec<str>, join_threads: bool, segs: Vec<q_Seg>, rows_total: u64, ms: i64) -> u64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     let end_sec_opt: Option<i64> = find_int(mut db, "SELECT CAST(strftime('%s', date(?1 / 1000, 'unixepoch', 'localtime'), '+1 day', 'utc') AS INTEGER)", [.Int(ms)])?
     let .Some(end_sec) = end_sec_opt else { fail invalid() }
     let cutoff_ms: i64 = end_sec.checked_mul(1000) catch { std.Overflow { .. } => fail invalid() }
     if rows_total == 0 { return 0 }
 
     let at: u64 = 0
+    let last_filter: Option<q_Filter> = .None
+    let last_newer: u64 = 0
     for i in 0..segs.len() {
         let s = segs[i]
         if s.pinned {
@@ -1415,7 +1889,14 @@ priv fn q_resolve_date_cursor(mut db: sqlite.Db, scope: Scope, segs: Vec<q_Seg>,
             continue
         }
         if s.kind == q_SegKind.Run {
-            let newer: u64 = q_count_newer(mut db, scope, s.filter, cutoff_ms)?
+            let newer: u64 = if last_filter is .Some(lf) && lf == s.filter {
+                last_newer
+            } else {
+                let n: u64 = q_count_newer(mut db, scope, boxes, s.filter, join_threads, cutoff_ms)?
+                last_filter = .Some(s.filter)
+                last_newer = n
+                n
+            }
             if newer < s.base_offset + s.run_len {
                 let k: u64 = if newer > s.base_offset { newer - s.base_offset } else { 0 }
                 if k == 0 && i > 0 && segs[i - 1].kind == q_SegKind.Heading {
@@ -1431,24 +1912,275 @@ priv fn q_resolve_date_cursor(mut db: sqlite.Db, scope: Scope, segs: Vec<q_Seg>,
     rows_total - 1
 }
 
+/// Fetches `take` slot keys from `(scope, filter)` at `offset` in newest-first order, querying
+/// each resolved mailbox by equality so SQLite walks `slots_order` directly without sorting.
+priv fn q_fetch_slot_keys_for(mut db: sqlite.Db, scope: Scope, boxes: Vec<str>, filter: q_Filter, join_threads: bool,
+                              offset: u64, take: u64, mut dest: Vec<q_SlotKey>) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if take == 0 || boxes.len() == 0 || filter == .None { return }
+    let need_join: bool = join_threads || q_filter_needs_thread(filter) || scope.since > 0
+    let join_sql: str = if need_join { " JOIN threads t ON t.account = s.account AND t.id = s.thread" } else { "" }
+    let has_since: bool = scope.since > 0
+    let unpin: str = if scope.unpinned { org_unpinned_sql() } else { "" }
+    let fsql: str = q_filter_sql(filter)
+
+    if boxes.len() == 1 {
+        let s4: str = if has_since { " AND s.date >= ?4 AND t.date >= ?4" } else { "" }
+        let sql: str = "SELECT s.mailbox, s.account, s.thread FROM slots s${join_sql} WHERE s.mailbox = ?1${s4}${unpin}${fsql} ORDER BY s.date DESC, s.account ASC, s.thread ASC LIMIT ?2 OFFSET ?3"
+        let st = db.prepare_cached(sql)?
+        defer { db.release_cached(sql, move st) }
+        st.bind_text(1, boxes[0])?
+        st.bind_u64(2, take)?
+        st.bind_u64(3, offset)?
+        if has_since { st.bind_int(4, scope.since)? }
+        while st.step()? {
+            dest.push(q_SlotKey {
+                mailbox: st.text(0)?,
+                account: st.text(1)?,
+                thread: st.text(2)?,
+            })
+        }
+        return
+    }
+
+    let need: u64 = q_sat_add(offset, take)
+    if need <= 10_000 && boxes.len() <= 64 && need * boxes.len() <= 20_000 {
+        let s3: str = if has_since { " AND s.date >= ?3 AND t.date >= ?3" } else { "" }
+        let sql: str = "SELECT s.date, s.mailbox, s.account, s.thread FROM slots s${join_sql} WHERE s.mailbox = ?1${s3}${unpin}${fsql} ORDER BY s.date DESC, s.account ASC, s.thread ASC LIMIT ?2"
+        let st = db.prepare_cached(sql)?
+        defer { db.release_cached(sql, move st) }
+        let merged: Vec<q_DatedSlotKey> = []
+        for mb in boxes {
+            st.bind_text(1, mb)?
+            st.bind_u64(2, need)?
+            if has_since { st.bind_int(3, scope.since)? }
+            while st.step()? {
+                merged.push(q_DatedSlotKey {
+                    date: st.int(0)?,
+                    mailbox: st.text(1)?,
+                    account: st.text(2)?,
+                    thread: st.text(3)?,
+                })
+            }
+            st.reset()?
+        }
+        merged.sort_by(|a: q_DatedSlotKey, b: q_DatedSlotKey| -> std.Ordering {
+            b.date.cmp(a.date).then(a.account.cmp(b.account)).then(a.thread.cmp(b.thread))
+        })
+        if offset >= merged.len() { return }
+        let stop: u64 = std.num.min<u64>(need, merged.len())
+        for i in offset..stop {
+            let k = merged[i]
+            dest.push(q_SlotKey {
+                mailbox: k.mailbox.clone(),
+                account: k.account.clone(),
+                thread: k.thread.clone(),
+            })
+        }
+        return
+    }
+
+    // Deep or wide multi-mailbox offset: stream via bounded keyset batches over `slots_order`
+    // so neither Blood nor SQLite (`temp_store = MEMORY`) materializes `offset + take` keys.
+    let batch: u64 = std.num.max<u64>(1, std.num.min<u64>(256, 4096 / boxes.len()))
+    q_fetch_slot_keys_merged(mut db, scope, boxes, join_sql, has_since, unpin, fsql, offset, take, batch, mut dest)?
+}
+
+priv struct q_BoxCursor {
+    rows: Vec<q_DatedSlotKey>
+    pos: u64
+    done: bool
+    has_last: bool
+    last_date: i64
+    last_account: str
+    last_thread: str
+}
+
+priv fn q_dated_key_cmp(a: q_DatedSlotKey, b: q_DatedSlotKey) -> std.Ordering {
+    b.date.cmp(a.date).then(a.account.cmp(b.account)).then(a.thread.cmp(b.thread))
+}
+
+priv fn q_cursor_before(cursors: Vec<q_BoxCursor>, a: u64, b: u64) -> bool {
+    let ca = cursors[a]
+    let cb = cursors[b]
+    match q_dated_key_cmp(ca.rows[ca.pos], cb.rows[cb.pos]) {
+        .Less => true,
+        .Greater => false,
+        .Equal => a < b,
+    }
+}
+
+priv fn q_heap_push(cursors: Vec<q_BoxCursor>, mut heap: Vec<u64>, bi: u64) {
+    let i: u64 = heap.len()
+    heap.push(bi)
+    while i > 0 {
+        let p: u64 = (i - 1) / 2
+        if !q_cursor_before(cursors, heap[i], heap[p]) { break }
+        let tmp: u64 = heap[i]
+        heap[i] = heap[p]
+        heap[p] = tmp
+        i = p
+    }
+}
+
+priv fn q_heap_sift_down(cursors: Vec<q_BoxCursor>, mut heap: Vec<u64>) {
+    let n: u64 = heap.len()
+    let i: u64 = 0
+    loop {
+        let l: u64 = 2 * i + 1
+        if l >= n { break }
+        let r: u64 = l + 1
+        let best: u64 = if r < n && q_cursor_before(cursors, heap[r], heap[l]) { r } else { l }
+        if !q_cursor_before(cursors, heap[best], heap[i]) { break }
+        let tmp: u64 = heap[i]
+        heap[i] = heap[best]
+        heap[best] = tmp
+        i = best
+    }
+}
+
+/// Refills one mailbox's bounded buffer using exact `slots_order` seeks. Splitting same-date
+/// continuation (`(account, thread) > (?, ?)`) from strictly older dates (`date < ?`) avoids
+/// both temporary sorts and quadratic re-scanning when many rows share one timestamp.
+priv fn q_refill_box_cursor(mut st_first: sqlite.Stmt, mut st_same: sqlite.Stmt, mut st_older: sqlite.Stmt,
+                            mailbox: str, has_since: bool, since: i64, batch: u64,
+                            mut cur: q_BoxCursor) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    cur.rows.clear()
+    cur.pos = 0
+    if !cur.has_last {
+        st_first.bind_text(1, mailbox)?
+        st_first.bind_u64(2, batch)?
+        if has_since { st_first.bind_int(3, since)? }
+        while st_first.step()? {
+            cur.rows.push(q_DatedSlotKey {
+                date: st_first.int(0)?,
+                mailbox: "",
+                account: st_first.text(1)?,
+                thread: st_first.text(2)?,
+            })
+        }
+        st_first.reset()?
+    } else {
+        st_same.bind_text(1, mailbox)?
+        st_same.bind_int(2, cur.last_date)?
+        st_same.bind_text(3, cur.last_account)?
+        st_same.bind_text(4, cur.last_thread)?
+        st_same.bind_u64(5, batch)?
+        if has_since { st_same.bind_int(6, since)? }
+        while st_same.step()? {
+            cur.rows.push(q_DatedSlotKey {
+                date: st_same.int(0)?,
+                mailbox: "",
+                account: st_same.text(1)?,
+                thread: st_same.text(2)?,
+            })
+        }
+        st_same.reset()?
+        if cur.rows.len() < batch {
+            let rem: u64 = batch - cur.rows.len()
+            st_older.bind_text(1, mailbox)?
+            st_older.bind_int(2, cur.last_date)?
+            st_older.bind_u64(3, rem)?
+            if has_since { st_older.bind_int(4, since)? }
+            while st_older.step()? {
+                cur.rows.push(q_DatedSlotKey {
+                    date: st_older.int(0)?,
+                    mailbox: "",
+                    account: st_older.text(1)?,
+                    thread: st_older.text(2)?,
+                })
+            }
+            st_older.reset()?
+        }
+    }
+    let got: u64 = cur.rows.len()
+    if got > 0 {
+        let last = cur.rows[got - 1]
+        cur.has_last = true
+        cur.last_date = last.date
+        cur.last_account = last.account.clone()
+        cur.last_thread = last.thread.clone()
+    }
+    if got < batch { cur.done = true }
+}
+
+/// K-way merge over `boxes` in `(date DESC, account ASC, thread ASC)` order, holding at most
+/// `batch` buffered keys per mailbox and zero SQLite temporary sort state.
+priv fn q_fetch_slot_keys_merged(mut db: sqlite.Db, scope: Scope, boxes: Vec<str>,
+                                 join_sql: str, has_since: bool, unpin: str, fsql: str,
+                                 offset: u64, take: u64, batch_cap: u64,
+                                 mut dest: Vec<q_SlotKey>) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if take == 0 || boxes.len() == 0 { return }
+    let batch: u64 = std.num.max<u64>(1, batch_cap)
+    let s3: str = if has_since { " AND s.date >= ?3 AND t.date >= ?3" } else { "" }
+    let s4: str = if has_since { " AND s.date >= ?4 AND t.date >= ?4" } else { "" }
+    let s6: str = if has_since { " AND s.date >= ?6 AND t.date >= ?6" } else { "" }
+    let first_sql: str = "SELECT s.date, s.account, s.thread FROM slots s${join_sql} WHERE s.mailbox = ?1${s3}${unpin}${fsql} ORDER BY s.date DESC, s.account ASC, s.thread ASC LIMIT ?2"
+    let same_sql: str = "SELECT s.date, s.account, s.thread FROM slots s${join_sql} WHERE s.mailbox = ?1 AND s.date = ?2 AND (s.account, s.thread) > (?3, ?4)${s6}${unpin}${fsql} ORDER BY s.account ASC, s.thread ASC LIMIT ?5"
+    let older_sql: str = "SELECT s.date, s.account, s.thread FROM slots s${join_sql} WHERE s.mailbox = ?1 AND s.date < ?2${s4}${unpin}${fsql} ORDER BY s.date DESC, s.account ASC, s.thread ASC LIMIT ?3"
+
+    let st_first = db.prepare_cached(first_sql)?
+    defer { db.release_cached(first_sql, move st_first) }
+    let st_same = db.prepare_cached(same_sql)?
+    defer { db.release_cached(same_sql, move st_same) }
+    let st_older = db.prepare_cached(older_sql)?
+    defer { db.release_cached(older_sql, move st_older) }
+
+    let cursors: Vec<q_BoxCursor> = []
+    let heap: Vec<u64> = []
+    for bi in 0..boxes.len() {
+        let cur = q_BoxCursor {
+            rows: [], pos: 0, done: false, has_last: false,
+            last_date: 0, last_account: "", last_thread: "",
+        }
+        q_refill_box_cursor(mut st_first, mut st_same, mut st_older, boxes[bi], has_since, scope.since, batch, mut cur)?
+        let non_empty: bool = cur.rows.len() > 0
+        cursors.push(move cur)
+        if non_empty { q_heap_push(cursors, mut heap, bi) }
+    }
+
+    let skipped: u64 = 0
+    let emitted: u64 = 0
+    while heap.len() > 0 {
+        let bi: u64 = heap[0]
+        let pos: u64 = cursors[bi].pos
+        if skipped < offset {
+            skipped += 1
+        } else {
+            let acct: str = cursors[bi].rows[pos].account.clone()
+            let thr: str = cursors[bi].rows[pos].thread.clone()
+            dest.push(q_SlotKey { mailbox: boxes[bi].clone(), account: acct, thread: thr })
+            emitted += 1
+            if emitted >= take { break }
+        }
+        cursors[bi].pos = pos + 1
+        let alive: bool = if cursors[bi].pos < cursors[bi].rows.len() {
+            true
+        } else if cursors[bi].done {
+            false
+        } else {
+            q_refill_box_cursor(mut st_first, mut st_same, mut st_older, boxes[bi], has_since, scope.since, batch, mut cursors[bi])?
+            cursors[bi].rows.len() > 0
+        }
+        if alive {
+            q_heap_sift_down(cursors, mut heap)
+        } else {
+            let last_idx: u64 = heap.len() - 1
+            if last_idx == 0 {
+                heap.clear()
+            } else {
+                heap[0] = heap[last_idx]
+                heap.truncate(last_idx)
+                q_heap_sift_down(cursors, mut heap)
+            }
+        }
+    }
+}
+
 /// Fetches `take` slot keys from `(scope, filter)` at `offset` in newest-first order.
 pub fn q_fetch_slot_keys(mut db: sqlite.Db, scope: Scope, filter: q_Filter, offset: u64, take: u64, mut dest: Vec<q_SlotKey>) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     if take == 0 { return }
-    let pred: str = q_scope_on_threaded(scope)
-    let fsql: str = q_filter_sql(filter)
-    let sql: str = "SELECT s.mailbox, s.account, s.thread FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread WHERE ${pred}${fsql} ORDER BY s.date DESC, s.account ASC, s.thread ASC LIMIT ?2 OFFSET ?3"
-    let st = db.prepare(sql)?
-    defer { let _ = try st.close() }
-    q_bind_scope(mut st, scope)?
-    st.bind_u64(2, take)?
-    st.bind_u64(3, offset)?
-    while st.step()? {
-        dest.push(q_SlotKey {
-            mailbox: st.text(0)?,
-            account: st.text(1)?,
-            thread: st.text(2)?,
-        })
-    }
+    let boxes: Vec<str> = q_scope_mailboxes(mut db, scope)?
+    q_fetch_slot_keys_for(mut db, scope, boxes, filter, true, offset, take, mut dest)?
 }
 
 /// Opens an inbox list with its "Pinned" group: a heading, then the pinned conversations
@@ -1502,32 +2234,87 @@ pub fn q_view(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out
 
     let hide_unread: bool = scope.role == "sent" || scope.role == "drafts"
     let sections: Vec<q_Section> = q_init_sections(preset)
+    let boxes: Vec<str> = q_scope_mailboxes(mut db, scope)?
     let scope_total: i64 = 0
     let scope_unread: i64 = 0
-    {
-        let pred: str = q_scope_on_threaded(scope)
-        let sql: str = "SELECT t.category, CASE WHEN s.unread > 0 THEN 1 ELSE 0 END AS u, count(*) FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread WHERE ${pred} GROUP BY t.category, u"
-        let st = db.prepare(sql)?
-        defer { let _ = try st.close() }
-        q_bind_scope(mut st, scope)?
-        while st.step()? {
-            let cat: str = st.text(0)?
-            let raw_u: bool = st.int(1)? != 0
-            let cnt: i64 = st.int(2)?
-            let eff_u: bool = raw_u && !hide_unread
-            scope_total += cnt
-            if eff_u { scope_unread += cnt }
-            if q_section_index(preset, cat, eff_u) is .Some(si) {
-                let prior: q_Count = sections[si].count
-                sections[si].count = q_Count { total: prior.total + cnt, unread: if eff_u { prior.unread + cnt } else { prior.unread } }
+    // True when `slots` in `boxes` has zero orphan rows without a matching `threads` row,
+    // verified in O(1) by comparing `mailbox_counts` against `mailbox_category_counts`.
+    let no_orphans: bool = false
+    if boxes.len() > 0 && scope.since <= 0 && !scope.unpinned && count_cache_ready(mut db)? {
+        {
+            let sql: str = "SELECT category, total, unread FROM main.mailbox_category_counts WHERE mailbox = ?1"
+            let st = db.prepare_cached(sql)?
+            defer { db.release_cached(sql, move st) }
+            for mb in boxes {
+                st.bind_text(1, mb)?
+                while st.step()? {
+                    let cat: str = st.text(0)?
+                    let tot: i64 = st.int(1)?
+                    let unr: i64 = st.int(2)?
+                    let read_cnt: i64 = tot - unr
+                    scope_total += tot
+                    if !hide_unread { scope_unread += unr }
+                    if read_cnt > 0 {
+                        if q_section_index(preset, cat, false) is .Some(si) {
+                            let prior: q_Count = sections[si].count
+                            sections[si].count = q_Count { total: prior.total + read_cnt, unread: prior.unread }
+                        }
+                    }
+                    if unr > 0 {
+                        let eff_u: bool = !hide_unread
+                        if q_section_index(preset, cat, eff_u) is .Some(si) {
+                            let prior: q_Count = sections[si].count
+                            sections[si].count = q_Count { total: prior.total + unr, unread: if eff_u { prior.unread + unr } else { prior.unread } }
+                        }
+                    }
+                }
+                st.reset()?
             }
         }
+        {
+            let sql: str = "SELECT total FROM main.mailbox_counts WHERE mailbox = ?1"
+            let st = db.prepare_cached(sql)?
+            defer { db.release_cached(sql, move st) }
+            let raw_total: i64 = 0
+            for mb in boxes {
+                st.bind_text(1, mb)?
+                if st.step()? { raw_total += st.int(0)? }
+                st.reset()?
+            }
+            no_orphans = raw_total == scope_total
+        }
+    } else if boxes.len() > 0 {
+        let has_since: bool = scope.since > 0
+        let s2: str = if has_since { " AND s.date >= ?2 AND t.date >= ?2" } else { "" }
+        let unpin: str = if scope.unpinned { org_unpinned_sql() } else { "" }
+        let sql: str = "SELECT t.category, CASE WHEN s.unread > 0 THEN 1 ELSE 0 END AS u, count(*) FROM slots s JOIN threads t ON t.account = s.account AND t.id = s.thread WHERE s.mailbox = ?1${s2}${unpin} GROUP BY t.category, u"
+        let st = db.prepare_cached(sql)?
+        defer { db.release_cached(sql, move st) }
+        for mb in boxes {
+            st.bind_text(1, mb)?
+            if has_since { st.bind_int(2, scope.since)? }
+            while st.step()? {
+                let cat: str = st.text(0)?
+                let raw_u: bool = st.int(1)? != 0
+                let cnt: i64 = st.int(2)?
+                let eff_u: bool = raw_u && !hide_unread
+                scope_total += cnt
+                if eff_u { scope_unread += cnt }
+                if q_section_index(preset, cat, eff_u) is .Some(si) {
+                    let prior: q_Count = sections[si].count
+                    sections[si].count = q_Count { total: prior.total + cnt, unread: if eff_u { prior.unread + cnt } else { prior.unread } }
+                }
+            }
+            st.reset()?
+        }
     }
+    let join_threads: bool = !no_orphans
     let scope_count: q_Count = q_Count { total: scope_total, unread: scope_unread }
     let title: str = q_scope_title(mut db, scope)?
     let is_inbox: bool = scope.role == "inbox"
 
     let segs: Vec<q_Seg> = []
+    let tail_rows: u64 = 0
     let tabs: Vec<q_Section> = []
     let active_tab: Option<str> = .None
     let list_count: q_Count = scope_count
@@ -1563,9 +2350,13 @@ pub fn q_view(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out
             }
         } else if scope_count.total > 0 {
             let ctx: q_DayCtx = q_load_day_ctx(mut db, now_ms)?
-            apart = is_inbox && q_push_pinned(mut db, scope, .All, mut segs)? > 0
+            let pins: u64 = if is_inbox { q_push_pinned(mut db, scope, .All, mut segs)? } else { 0 }
+            apart = pins > 0
             let rows: Scope = org_pins_apart(scope, apart)
-            q_push_dated_runs(mut db, rows, .All, ctx, mut segs)?
+            let tot_u: u64 = scope_count.total.to_u64()
+            let rem: u64 = if tot_u > pins { tot_u - pins } else { 0 }
+            let prefix: u64 = if pins > 0 { 1 + pins } else { 0 }
+            tail_rows = q_push_dated_runs_fast(mut db, rows, boxes, .All, join_threads, ctx, rem, cursor, limit, prefix, mut segs)?
         }
     } else if preset == q_Preset.Runway || preset == q_Preset.Splits {
         // TABS mode.
@@ -1605,7 +2396,10 @@ pub fn q_view(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out
             if preset == q_Preset.Splits {
                 let ctx: q_DayCtx = q_load_day_ctx(mut db, now_ms)?
                 let rows: Scope = org_pins_apart(scope, apart)
-                q_push_dated_runs(mut db, rows, act_sec.filter, ctx, mut segs)?
+                let tot_u: u64 = act_sec.count.total.to_u64()
+                let rem: u64 = if tot_u > pins { tot_u - pins } else { 0 }
+                let prefix: u64 = if pins > 0 { 1 + pins } else { 0 }
+                tail_rows = q_push_dated_runs_fast(mut db, rows, boxes, act_sec.filter, join_threads, ctx, rem, cursor, limit, prefix, mut segs)?
             } else if act_sec.count.total.to_u64() > pins {
                 segs.push(q_Seg {
                     kind: .Run,
@@ -1632,9 +2426,13 @@ pub fn q_view(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out
             title = st_sec.name.clone()
             if st_sec.count.total > 0 {
                 let ctx: q_DayCtx = q_load_day_ctx(mut db, now_ms)?
-                apart = q_push_pinned(mut db, scope, st_sec.filter, mut segs)? > 0
+                let pins: u64 = q_push_pinned(mut db, scope, st_sec.filter, mut segs)?
+                apart = pins > 0
                 let rows: Scope = org_pins_apart(scope, apart)
-                q_push_dated_runs(mut db, rows, st_sec.filter, ctx, mut segs)?
+                let tot_u: u64 = st_sec.count.total.to_u64()
+                let rem: u64 = if tot_u > pins { tot_u - pins } else { 0 }
+                let prefix: u64 = if pins > 0 { 1 + pins } else { 0 }
+                tail_rows = q_push_dated_runs_fast(mut db, rows, boxes, st_sec.filter, join_threads, ctx, rem, cursor, limit, prefix, mut segs)?
             }
         } else {
             if scope.id == "@inboxes" { title = "Inbox" }
@@ -1656,7 +2454,7 @@ pub fn q_view(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out
                         })
                         last_stacks_heading = .Some(hi)
                     }
-                    let info: q_StackInfo = q_load_stack_info(mut db, scope, sec, archivable)?
+                    let info: q_StackInfo = q_load_stack_info(mut db, scope, boxes, sec, archivable)?
                     segs.push(q_Seg {
                         kind: .StackRow,
                         stack_id: info.id,
@@ -1676,7 +2474,7 @@ pub fn q_view(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out
                         count: sec_tot_u,
                     })
                     if preset == q_Preset.Column && !route_more && sec.count.total > 9 {
-                        let vis_unread: i64 = q_unread_in_prefix(mut db, scope, sec.filter, 8)?
+                        let vis_unread: i64 = q_unread_in_prefix(mut db, scope, boxes, sec.filter, 8)?
                         segs.push(q_Seg {
                             kind: .Run,
                             filter: sec.filter,
@@ -1711,7 +2509,7 @@ pub fn q_view(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out
         for i in 0..sections.len() {
             let sec = sections[i]
             if sec.is_stack && sec.count.total > 0 {
-                stacks.push(q_load_stack_info(mut db, scope, sec, archivable)?)
+                stacks.push(q_load_stack_info(mut db, scope, boxes, sec, archivable)?)
             }
         }
         stacks.sort_by(|a: q_StackInfo, b: q_StackInfo| -> std.Ordering {
@@ -1828,7 +2626,7 @@ pub fn q_view(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out
     }
 
     let body: Scope = org_pins_apart(scope, apart)
-    let rows_total: u64 = 0
+    let rows_total: u64 = tail_rows
     for s in segs {
         rows_total += if s.kind == q_SegKind.Run { s.run_len } else { 1 }
     }
@@ -1848,7 +2646,7 @@ pub fn q_view(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out
                 n
             }
         },
-        .Date { ms } => q_resolve_date_cursor(mut db, body, segs, rows_total, ms)?,
+        .Date { ms } => q_resolve_date_cursor(mut db, body, boxes, join_threads, segs, rows_total, ms)?,
     }
 
     let end: u64 = std.num.min<u64>(start + limit, rows_total)
@@ -1941,7 +2739,7 @@ pub fn q_view(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: Out
                 break
             }
         }
-        q_fetch_slot_keys(mut db, body, batch_filter, batch_offset, batch_take, mut fetched)?
+        q_fetch_slot_keys_for(mut db, body, boxes, batch_filter, join_threads, batch_offset, batch_take, mut fetched)?
         p_idx = look
     }
 

@@ -23,6 +23,317 @@ test "bridge_is_busy identifies transient SQLite contention only" {
     assert !bridge_is_busy(.ReadOnly)
 }
 
+test "recover_work_fast defers FTS5 repair until recover_search_once and retries on Busy" {
+    provide { std.sys.Host, sqlite.SqliteSys } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("crypt_rec_fts")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let path = td.join("mail.sqlite3")?
+        let db = sqlite.Db.open(path, .ReadWrite { create: true })?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        post.demo(mut db, wall_ms())?
+        let total = post.get_int(mut db, "SELECT count(*) FROM messages", [])?
+        assert total >= 3
+        let mid = post.get_int(mut db, "SELECT rid FROM messages ORDER BY rid LIMIT 1 OFFSET 1", [])?
+        db.exec("DELETE FROM search WHERE rowid = ${mid}")?
+
+        // Pre-Ready fast recovery does not scan or rebuild an interior gap when endpoints match.
+        assert !recover_work_fast(mut db)?
+        assert post.get_int(mut db, "SELECT count(*) FROM search_docsize", [])? == total - 1
+
+        // Busy writer returns `.Busy` and leaves `checked` false so callers refuse FTS reads and retry.
+        let locker = sqlite.Db.open(path, .ReadWrite { create: false })?
+        defer { sqlite.Db.close(move locker) ?? () }
+        db.exec("PRAGMA busy_timeout = 0")?
+        locker.exec("BEGIN IMMEDIATE")?
+        let checked = false
+        assert recover_search_once(mut db, mut checked)? == .Busy
+        assert !checked
+        locker.exec("ROLLBACK")?
+
+        // Once unlocked, repairs once and becomes a no-op afterwards.
+        assert recover_search_once(mut db, mut checked)? == .Repaired
+        assert checked
+        assert post.get_int(mut db, "SELECT count(*) FROM search_docsize", [])? == total
+        assert recover_search_once(mut db, mut checked)? == .Ready
+
+        // Missing `search` table is recreated before any writer runs, and returns true.
+        db.exec("DROP TABLE search")?
+        assert recover_work_fast(mut db)?
+        assert post.get_int(mut db, "SELECT count(*) FROM search", [])? == total
+    }
+}
+
+priv fn bt_sqlite3_exec(path: str, sql: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/sqlite3")
+    std.sys.arg(mut cmd, path)
+    std.sys.arg(mut cmd, sql)
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return false }
+    !out.timed_out && out.status is .Code { code: 0 }
+}
+
+test "recover_search detects and recreates missing FTS5 shadow tables and search_content gaps" {
+    provide { std.sys.Host, sqlite.SqliteSys } {
+        if !(std.sys.Fs.exists("/usr/bin/sqlite3") ?? false) { return }
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("crypt_fts_sh")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let path = td.join("mail.sqlite3")?
+        let total: i64 = 0
+        let mid: i64 = 0
+        {
+            let db = sqlite.Db.open(path, .ReadWrite { create: true })?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            post.demo(mut db, wall_ms())?
+            total = post.get_int(mut db, "SELECT count(*) FROM messages", [])?
+            assert total >= 3
+            mid = post.get_int(mut db, "SELECT rid FROM messages ORDER BY rid LIMIT 1 OFFSET 1", [])?
+        }
+
+        // Deleting an interior search_content row leaves search_docsize unchanged; recover_search
+        // must still detect the gap and recreate `search` cleanly (passing integrity-check).
+        assert bt_sqlite3_exec(path, "DELETE FROM search_content WHERE id = ${mid};")
+        {
+            let db = sqlite.Db.open(path, .ReadWrite { create: false })?
+            defer { sqlite.Db.close(move db) ?? () }
+            assert post.get_int(mut db, "SELECT count(*) FROM search_docsize", [])? == total
+            assert post.get_int(mut db, "SELECT count(*) FROM search_content", [])? == total - 1
+            assert post.recover_search(mut db, wall_ms(), false)?
+            assert post.get_int(mut db, "SELECT count(*) FROM search_content", [])? == total
+            assert !post.recover_search(mut db, wall_ms(), false)?
+        }
+
+        // Dropping any data/index/docsize/content FTS5 shadow table is detected by
+        // search_structure_ready and recreated cleanly on a fresh hardened connection.
+        let shadows: Vec<str> = ["search_docsize", "search_idx", "search_data", "search_content"]
+        for sh in shadows {
+            assert bt_sqlite3_exec(path, "DROP TABLE ${sh};")
+            let db = sqlite.Db.open(path, .ReadWrite { create: false })?
+            defer { sqlite.Db.close(move db) ?? () }
+            assert !post.search_structure_ready(mut db)?
+            assert recover_work_fast(mut db)?
+            assert post.search_structure_ready(mut db)?
+            assert post.get_int(mut db, "SELECT count(*) FROM search", [])? == total
+        }
+
+        // Dropping `search_config` is also detected and never marked checked; under
+        // SQLITE_DBCONFIG_DEFENSIVE = 1, FTS5's xConnect cannot drop `search` without it, so
+        // recovery fails closed and rolls back cleanly.
+        assert bt_sqlite3_exec(path, "DROP TABLE search_config;")
+        {
+            let db = sqlite.Db.open(path, .ReadWrite { create: false })?
+            defer { sqlite.Db.close(move db) ?? () }
+            assert !post.search_structure_ready(mut db)?
+            let checked = false
+            let failed = try { let _ = recover_search_once(mut db, mut checked)?; false } catch {
+                sqlite.SqliteError { .. } => true
+            }
+            assert failed && !checked
+            db.exec("BEGIN; ROLLBACK")?
+        }
+    }
+}
+
+test "bridge_work_needs_fts gates LocalAnswer and saved-search View stays on main lane" {
+    let ask_json = "{\"Know\":{\"Ask\":{\"question\":\"invoice\",\"accounts\":[]}}}"
+    let search_json = "{\"SearchMail\":{\"text\":\"invoice\",\"scope\":\"@live\",\"limit\":10,\"after\":null}}"
+    let splits_json = "{\"InboxSplits\":{\"mailbox\":\"@inboxes\",\"saved\":[],\"read\":\"Counts\"}}"
+    assert bridge_work_needs_fts(.LocalAnswer { json: ask_json }, false)
+    assert bridge_work_needs_fts(.Command { json: search_json.clone() }, false)
+    assert bridge_work_needs_fts(.Command { json: splits_json }, false)
+    assert bridge_work_needs_fts(.ServiceAsk { ask: depot.Ask { command: search_json.clone() } }, true)
+    assert !bridge_work_needs_fts(.ServiceAsk { ask: depot.Ask { command: search_json } }, false)
+    assert !bridge_work_needs_fts(.ServiceAsk { ask: depot.Ask { command: "\"Directory\"" } }, true)
+    assert bridge_work_needs_fts(.CheckIncoming, false)
+    assert !bridge_work_needs_fts(.Command { json: "\"Directory\"" }, false)
+    assert !bridge_work_needs_fts(.Command { json: "{\"View\":{}}" }, false)
+
+    // A saved-search tab is queued as `.View` but serializes as `InboxSplits`, so it must bypass
+    // `wire_pop_read` and must NOT be deferred by `wire_pop_main(..., true)`.
+    let s = Shell {}
+    s.dir.loaded = true
+    s.list.scope = "@inboxes"
+    s.list.loaded = true
+    s.find.saved.push(SavedSearch { id: "s1", name: "Receipts", query: "receipt" })
+    s.list.own = "s1"
+    assert tabs_own(s) is .Some(_)
+    request(mut s, .View { more: false, keep: false })
+    assert wire_pop_read(mut s) is .None
+    let .Some(cmd) = wire_pop_main(mut s, true) else { assert false; return }
+    assert cmd.starts_with("{\"InboxSplits\":")
+}
+
+test "local_loop and server_owner refuse FTS while repair is Busy, gate LocalAnswer, and propagate changed" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, sqlite.SqliteSys, NativeKeychain, provider.NativeMail, MailWake, FolderWireScripted, FolderImapWire } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("crypt_fts_loop")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let path = td.join("mail.sqlite3")?
+        let total: i64 = 0
+        let mid: i64 = 0
+        {
+            let db = sqlite.Db.open(path, .ReadWrite { create: true })?
+            defer { sqlite.Db.close(move db) ?? () }
+            post.init(mut db)?
+            post.demo(mut db, wall_ms())?
+            total = post.get_int(mut db, "SELECT count(*) FROM messages", [])?
+            assert total >= 3
+            mid = post.get_int(mut db, "SELECT rid FROM messages ORDER BY rid LIMIT 1 OFFSET 1", [])?
+            db.exec("DELETE FROM search WHERE rowid = ${mid}")?
+        }
+
+        // 1. local_loop: unkeyed ServiceAsk returns Busy while locked, then repairs and sets changed=true
+        //    on the triggering read-only reply, and changed=false on the next read-only reply.
+        let search_cmd = "{\"SearchMail\":{\"text\":\"the\",\"scope\":\"@live\",\"limit\":10,\"after\":null}}"
+        {
+            let work_ch = std.sync.Channel.new<Work>(8)
+            let mail_ch = std.sync.Channel.new<MailEvent>(16)
+            let idle_ctl = std.sync.Channel.new<IdleCtl>(4)
+            let idle_ev = std.sync.Channel.new<IdleEvent>(4)
+            let svc_ch = std.sync.Channel.new<depot.Reply>(8)
+            let work_tx = work_ch.sink()
+            let mail_tx = mail_ch.sink()
+            let idle_ctl_tx = idle_ctl.sink()
+            let svc_tx = svc_ch.sink()
+            defer {
+                work_tx.release(); mail_tx.release(); idle_ctl_tx.release(); svc_tx.release()
+                work_ch.close(); mail_ch.close(); idle_ctl.close(); idle_ev.close(); svc_ch.close()
+                let _ = std.sync.Channel.into_vec(move work_ch)
+                let _ = std.sync.Channel.into_vec(move mail_ch)
+                let _ = std.sync.Channel.into_vec(move idle_ctl)
+                let _ = std.sync.Channel.into_vec(move idle_ev)
+                let _ = std.sync.Channel.into_vec(move svc_ch)
+            }
+            let locker = sqlite.Db.open(path, .ReadWrite { create: false })?
+            defer { sqlite.Db.close(move locker) ?? () }
+            let busy_res = ""
+            let first_changed = false
+            let first_ok = false
+            let second_changed = true
+            scope {
+                let worker = fork {
+                    let _ = try local_loop(path, false, false, false, [], work_ch, mail_tx, 0, idle_ctl_tx, idle_ev, true, svc_tx)
+                }
+                defer {
+                    work_tx.close()
+                    let _ = worker.join()
+                }
+                // Wait for initial embedded-service Directory reply (after startup writes finish).
+                let _ = svc_ch.recv()?
+                locker.exec("BEGIN IMMEDIATE")?
+                assert work_tx.try_send(.ServiceAsk { ask: depot.Ask { command: search_cmd.clone() } }) is .Ok(_)
+                let r_busy = svc_ch.recv()?
+                busy_res = r_busy.result.clone()
+                locker.exec("ROLLBACK")?
+
+                assert work_tx.try_send(.ServiceAsk { ask: depot.Ask { command: search_cmd.clone() } }) is .Ok(_)
+                let r1 = svc_ch.recv()?
+                first_changed = r1.changed
+                first_ok = r1.result.starts_with("{\"ok\":")
+
+                assert work_tx.try_send(.ServiceAsk { ask: depot.Ask { command: search_cmd.clone() } }) is .Ok(_)
+                let r2 = svc_ch.recv()?
+                second_changed = r2.changed
+            }
+            assert busy_res == "{\"err\":\"Busy\"}"
+            assert first_ok && first_changed
+            assert !second_changed
+            assert post.get_int(mut locker, "SELECT count(*) FROM search", [])? == total
+        }
+
+        // 2. local_loop: queued LocalAnswer (Know.Ask) triggers FTS repair before answering.
+        {
+            {
+                let db = sqlite.Db.open(path, .ReadWrite { create: false })?
+                defer { sqlite.Db.close(move db) ?? () }
+                db.exec("DELETE FROM search WHERE rowid = ${mid}")?
+            }
+
+            let work_ch = std.sync.Channel.new<Work>(8)
+            let mail_ch = std.sync.Channel.new<MailEvent>(16)
+            let idle_ctl = std.sync.Channel.new<IdleCtl>(4)
+            let idle_ev = std.sync.Channel.new<IdleEvent>(4)
+            let svc_ch = std.sync.Channel.new<depot.Reply>(4)
+            let work_tx = work_ch.sink()
+            let mail_tx = mail_ch.sink()
+            let idle_ctl_tx = idle_ctl.sink()
+            let svc_tx = svc_ch.sink()
+            defer {
+                work_tx.release(); mail_tx.release(); idle_ctl_tx.release(); svc_tx.release()
+                work_ch.close(); mail_ch.close(); idle_ctl.close(); idle_ev.close(); svc_ch.close()
+                let _ = std.sync.Channel.into_vec(move work_ch)
+                let _ = std.sync.Channel.into_vec(move mail_ch)
+                let _ = std.sync.Channel.into_vec(move idle_ctl)
+                let _ = std.sync.Channel.into_vec(move idle_ev)
+                let _ = std.sync.Channel.into_vec(move svc_ch)
+            }
+            let know = "{\"Know\":{\"Ask\":{\"question\":\"hello\",\"accounts\":[]}}}"
+            assert work_tx.try_send(.LocalAnswer { json: know }) is .Ok(_)
+            work_tx.close()
+            local_loop(path, false, false, false, [], work_ch, mail_tx, 0, idle_ctl_tx, idle_ev, false, svc_tx)?
+            let chk = sqlite.Db.open(path, .ReadWrite { create: false })?
+            defer { sqlite.Db.close(move chk) ?? () }
+            assert post.get_int(mut chk, "SELECT count(*) FROM search", [])? == total
+        }
+
+        // 3. server_owner: unkeyed FTS Ask returns Busy while repair is blocked, then repairs once unlocked.
+        {
+            {
+                let db = sqlite.Db.open(path, .ReadWrite { create: false })?
+                defer { sqlite.Db.close(move db) ?? () }
+                db.exec("DELETE FROM search WHERE rowid = ${mid}")?
+            }
+
+            let cmd_ch = std.sync.Channel.new<depot.Ask>(8)
+            let ans_ch = std.sync.Channel.new<depot.Reply>(8)
+            let idle_ctl = std.sync.Channel.new<IdleCtl>(4)
+            let idle_ev = std.sync.Channel.new<IdleEvent>(4)
+            let nudge_ch = std.sync.Channel.new<u8>(4)
+            let stop_ch = std.sync.Channel.new<Work>(4)
+            let cmd_tx = cmd_ch.sink()
+            let ans_tx = ans_ch.sink()
+            let idle_ctl_tx = idle_ctl.sink()
+            let nudge_tx = nudge_ch.sink()
+            defer {
+                cmd_tx.release(); ans_tx.release(); idle_ctl_tx.release(); nudge_tx.release()
+                cmd_ch.close(); ans_ch.close(); idle_ctl.close(); idle_ev.close(); nudge_ch.close(); stop_ch.close()
+                let _ = std.sync.Channel.into_vec(move cmd_ch)
+                let _ = std.sync.Channel.into_vec(move ans_ch)
+                let _ = std.sync.Channel.into_vec(move idle_ctl)
+                let _ = std.sync.Channel.into_vec(move idle_ev)
+                let _ = std.sync.Channel.into_vec(move nudge_ch)
+                let _ = std.sync.Channel.into_vec(move stop_ch)
+            }
+            let locker = sqlite.Db.open(path, .ReadWrite { create: false })?
+            defer { sqlite.Db.close(move locker) ?? () }
+            let busy_res = ""
+            let repaired_changed = false
+            scope {
+                let worker = fork {
+                    let _ = try server_owner(path, false, false, true, [], "", cmd_ch, ans_tx, idle_ctl_tx, idle_ev, nudge_tx, stop_ch)
+                }
+                defer {
+                    cmd_tx.close()
+                    let _ = worker.join()
+                }
+                let _ = ans_ch.recv()?
+                locker.exec("BEGIN IMMEDIATE")?
+                assert cmd_tx.try_send(depot.Ask { command: search_cmd.clone() }) is .Ok(_)
+                let r_busy = ans_ch.recv()?
+                busy_res = r_busy.result.clone()
+                locker.exec("ROLLBACK")?
+
+                assert cmd_tx.try_send(depot.Ask { command: search_cmd }) is .Ok(_)
+                let r_ok = ans_ch.recv()?
+                repaired_changed = r_ok.changed
+            }
+            assert busy_res == "{\"err\":\"Busy\"}"
+            assert repaired_changed
+            assert post.get_int(mut locker, "SELECT count(*) FROM search", [])? == total
+        }
+    }
+}
+
 test "local_command and bridge_after_step survive a locked database without crashing" {
     provide { std.sys.Host, sqlite.SqliteSys, MailWake } {
         let dir = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")

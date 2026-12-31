@@ -345,6 +345,15 @@ pub fn CommandKind.fts_retryable(cmd: CommandKind) -> bool {
     }
 }
 
+/// Whether a serialized `Command` JSON string may query the FTS5 `search` index.
+pub fn command_uses_fts(command: str) -> bool {
+    if command.len() == 0 { return false }
+    let parsed: std.json.Value = std.json.decode_value_bytes(command, 64) ?? std.json.Value.Null
+    let asked: Variant = as_variant(parsed) catch { Fault { .. } => return false }
+    let .Some(cmd) = CommandKind.parse(asked.name) else { return false }
+    cmd.fts_retryable()
+}
+
 /// Each handler reads its arguments from `args` (the value under the command's name; Null for
 /// a command with none) and writes the whole Answer as the next value of `out`.
 priv fn route(mut db: sqlite.Db, cmd: CommandKind, args: std.json.Value, now_ms: u64, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {

@@ -443,6 +443,17 @@ fn local_answer(mut db: sqlite.Db, json: str) -> str needs { sqlite.SqliteSys, s
     local_command(mut db, json)
 }
 
+/// Whether `work` must wait for the deferred FTS5 gap check before executing.
+fn bridge_work_needs_fts(work: Work, svc_open: bool) -> bool {
+    match work {
+        .Command { json } => post.command_uses_fts(json)
+        .LocalAnswer { json } => post.command_uses_fts(json)
+        .ServiceAsk { ask } => svc_open && ask.hook is .None && ask.image is .None && post.command_uses_fts(ask.command)
+        .CheckIncoming => true
+        _ => false
+    }
+}
+
 /// The SQLite owner does all housekeeping, including catch-up after a sleep.
 /// Each owner remembers one inbox boundary. An idle window or service
 /// wakes for that instant. Recompute only when mail or the clock changed.
@@ -755,7 +766,8 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
     post.init(mut db)?
     let profile_dir = if demo { "" } else { kc_profile_dir(path) }
     if !demo { kc_meta_init(mut db)? }
-    recover_work(mut db)?
+    let search_checked = recover_work_fast(mut db)?
+    let served_turns: u64 = 0
     let logins = initial.clone()
     let pending: Vec<PreparedImap> = []
     let book = ClientBook {}
@@ -790,6 +802,7 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
     }
     defer provider.GmailLink.close(move svc_probe)
     let svc_rev = post.revision(mut db)?
+    let svc_pending_changed = false
     if embed_svc {
         db.exec("CREATE TABLE IF NOT EXISTS service_requests (
             intent TEXT PRIMARY KEY, at_ms INTEGER NOT NULL, answer TEXT) WITHOUT ROWID")?
@@ -1154,7 +1167,49 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                 }
             }
         }
+        if !search_checked && active is .None && rx.len() == 0 && !rx.is_closed()
+            && (served_turns >= 2 || (host != 0 && served_turns >= 1)) {
+            if recover_search_once(mut db, mut search_checked)? is .Repaired {
+                if svc_open { svc_pending_changed = true }
+                svc_rev = try { post.revision(mut db)? } catch { err => if bridge_is_busy(err.kind) { svc_rev } else { fail err } }
+                if host != 0 && !emit_mail(tx, host, .Notice { frame: "{\"type\":\"refresh_required\"}" }) { break }
+            }
+        }
         let work = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break }
+        if !search_checked && bridge_work_needs_fts(work, svc_open) {
+            match recover_search_once(mut db, mut search_checked)? {
+                .Ready => ()
+                .Repaired => {
+                    if svc_open { svc_pending_changed = true }
+                    svc_rev = try { post.revision(mut db)? } catch { err => if bridge_is_busy(err.kind) { svc_rev } else { fail err } }
+                    if host != 0 && !emit_mail(tx, host, .Notice { frame: "{\"type\":\"refresh_required\"}" }) { break }
+                }
+                .Busy => {
+                    let retry_at = wall_ms() + BRIDGE_BUSY_BACKOFF_MS
+                    match work {
+                        .Command { .. } | .LocalAnswer { .. } => {
+                            if !emit_mail(tx, host, .Answer { result: "{\"err\":\"Busy\"}" }) { break }
+                            continue
+                        }
+                        .ServiceAsk { .. } => {
+                            if svc_open {
+                                let changed = svc_pending_changed
+                                svc_pending_changed = false
+                                let reply = depot.Reply { result: "{\"err\":\"Busy\"}", changed, wake_at: retry_at }
+                                if svc_replies.send(move reply) is .Err(_) { svc_open = false }
+                            }
+                            continue
+                        }
+                        .CheckIncoming => {
+                            if host != 0 && !emit_mail(tx, host, .WakeAt { at: retry_at }) { break }
+                            if !emit_mail(tx, host, .Checked { result: "{\"ok\":\"Idle\",\"next\":${retry_at}}" }) { break }
+                            continue
+                        }
+                        _ => ()
+                    }
+                }
+            }
+        }
         // Preserve a matching live `.Background` folder pull across cleanup of other same-account
         // streams (e.g. a yielded-to `INBOX`), and upgrade it to `.User` only after
         // `expire_sign_ins_turn` so a lost login never emits `FolderDone` before `Queued`.
@@ -1460,16 +1515,18 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                 }
                 let prev_rev = svc_rev
                 let svc_step = bridge_after_step(mut db, logins, mut sched, mut age, mut idle_state, idle_ctl, idle_ev, demo, setup, host, tx, mut due, mut svc_rev, true, false)?
-                let changed = svc_rev != prev_rev || reply.changed || (svc_step is .Busy && (cmd_text.len() > 0 || ask_resume != 0))
-                reply.changed = changed
+                let turn_changed = svc_rev != prev_rev || reply.changed || (svc_step is .Busy && (cmd_text.len() > 0 || ask_resume != 0))
+                reply.changed = turn_changed || svc_pending_changed
+                svc_pending_changed = false
                 reply.wake_at = due
-                if changed && host != 0 {
+                if turn_changed && host != 0 {
                     let _ = emit_mail(tx, host, .Notice { frame: "{\"type\":\"refresh_required\"}" })
                 }
                 if svc_replies.send(move reply) is .Err(_) { svc_open = false }
                 continue
             }
         }
+        if served_turns < 2 { served_turns += 1 }
         if bridge_after_step(mut db, logins, mut sched, mut age, mut idle_state, idle_ctl, idle_ev, demo, setup, host, tx, mut due, mut svc_rev, false, true)? is .Closed { break }
         if !emit_mail(tx, host, .Answer { result }) { break }
         if images { photo_arrivals(mut db, mut seen, tx, host) }

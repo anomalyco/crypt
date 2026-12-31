@@ -144,7 +144,8 @@ priv fn server_owner(path: str, demo: bool, auto_online: bool, offline: bool, in
     let db = sqlite.Db.open(path, .ReadWrite { create: true })?
     defer { sqlite.Db.close(move db) ?? () }
     post.init(mut db)?
-    recover_work(mut db)?
+    let search_checked = recover_work_fast(mut db)?
+    let served_turns: u64 = 0
     let profile_dir = if demo { "" } else { kc_profile_dir(path) }
     if !demo { kc_meta_init(mut db)? }
     hooks_init_db(mut db)?
@@ -282,6 +283,12 @@ priv fn server_owner(path: str, demo: bool, auto_online: bool, offline: bool, in
             }
             continue
         }
+        if !search_checked && active is .None && !pending_tick && commands.len() == 0 && !commands.is_closed() && served_turns >= 1 {
+            if recover_search_once(mut db, mut search_checked)? is .Repaired {
+                pending_changed = true
+                let _ = nudge_tx.try_send(1u8)
+            }
+        }
         let command = try { commands.recv()? } catch { std.sync.ChannelClosed {} => break }
         let now_cmd = wall_ms()
         let idle_nudged = idle_drain(idle_ev, mut sched, now_cmd)
@@ -304,8 +311,23 @@ priv fn server_owner(path: str, demo: bool, auto_online: bool, offline: bool, in
             if replies.send(depot.Reply { http_status: status, result: move body, changed, wake_at: due }) is .Err(_) { break }
             continue
         }
-        advance_mail(mut db, mut age, due)?
         let is_wake = command.command == "" && command.resume == 0
+        let cmd_uses_fts = post.command_uses_fts(command.command)
+        if !search_checked && (cmd_uses_fts || is_wake) {
+            match recover_search_once(mut db, mut search_checked)? {
+                .Ready => ()
+                .Repaired => { pending_changed = true }
+                .Busy => {
+                    let changed = pending_changed
+                    pending_changed = false
+                    let wake = wall_ms() + BRIDGE_BUSY_BACKOFF_MS
+                    let res = if cmd_uses_fts { "{\"err\":\"Busy\"}" } else { "" }
+                    if replies.send(depot.Reply { result: res, changed, wake_at: wake }) is .Err(_) { break }
+                    continue
+                }
+            }
+        }
+        advance_mail(mut db, mut age, due)?
         if is_wake && !demo && !offline && sched.enabled && logins.len() > 0 {
             if idle_nudged || due == 0 || now_cmd >= due {
                 pending_tick = true
@@ -316,6 +338,7 @@ priv fn server_owner(path: str, demo: bool, auto_online: bool, offline: bool, in
         }
         let replayed = false
         let reply = service_result(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, mut probe, command, mut replayed, [])?
+        if served_turns < 1 { served_turns += 1 }
         if !demo && !replayed { kc_on_command_done(mut db, profile_dir, command.command, reply.result) }
         if idle_drain(idle_ev, mut sched, wall_ms()) { pending_tick = true }
         let end_path = post.path_state(db)
