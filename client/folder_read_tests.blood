@@ -2061,3 +2061,66 @@ test "IMAP folder menus and progress decode modified UTF-7 while keeping raw ser
     folder_finished(mut s, "a", raw_work, "", "", "")
     assert s.notice.text == "Checked Работа"
 }
+
+test "unified folder opening seeds pending progress, aggregates accounts, clears on retire, and closes Settings (#216)" {
+    let s = Shell {}
+    s.dir.loaded = true
+    s.dir.places = [
+        Place { id: "@inboxes", name: "Inbox", role: "inbox", unified: true },
+        Place { id: "@junk", name: "Spam", role: "junk", unified: true },
+    ]
+    s.dir.accounts = [
+        Account {
+            id: "a", imap: true, address: "a@example.invalid",
+            imap_folders: [ImapFolder { name: "Junk", role: "junk", box: "a:junk", suggested: "", assigned: false }],
+        },
+        Account {
+            id: "b", imap: true, address: "b@example.invalid",
+            imap_folders: [ImapFolder { name: "[Gmail]/Spam", role: "junk", box: "b:junk", suggested: "", assigned: false }],
+        },
+    ]
+    s.bound_imap = ["a", "b"]
+    s.prefs_open = true
+
+    // Navigating to Spam from Settings closes Settings and seeds progress before Queued arrives.
+    red_place(mut s, 1)
+    assert !s.prefs_open
+    assert s.list.scope == "@junk"
+    assert s.folder_progress.len() == 2
+    let .Some(p0) = folder_progress_here(s) else { assert false; return }
+    assert p0.total == 0 && folder_progress_line(p0) == "Checking Spam…"
+
+    // Account b starts downloading while account a is still (0, 0): progress is not stuck on a.
+    folder_progress_set(mut s, "b", "[Gmail]/Spam", "@junk", 12, 40)
+    let .Some(p1) = folder_progress_here(s) else { assert false; return }
+    assert p1.done == 12 && p1.total == 40
+    assert folder_progress_line(p1) == "Downloading Spam: 12 of 40 messages"
+
+    // A duplicate Queued reply or re-seed must not wipe live counts on b.
+    folder_progress_queued(mut s, "b", "[Gmail]/Spam", "@junk")
+    folder_progress_seed(mut s, "b", "[Gmail]/Spam", "@junk")
+    let .Some(p1b) = folder_progress_here(s) else { assert false; return }
+    assert p1b.done == 12 && p1b.total == 40
+
+    // Both accounts downloading: counts combine.
+    folder_progress_set(mut s, "a", "Junk", "@junk", 3, 10)
+    let .Some(p2) = folder_progress_here(s) else { assert false; return }
+    assert p2.done == 15 && p2.total == 50
+
+    // Reset a to pending and finish b: remaining checking account stays visible for the scope.
+    folder_progress_clear(mut s, "a", "Junk")
+    folder_progress_seed(mut s, "a", "Junk", "@junk")
+    folder_finished(mut s, "b", "[Gmail]/Spam", "@junk", "", "")
+    let .Some(p3) = folder_progress_here(s) else { assert false; return }
+    assert p3.total == 0 && p3.scope == "@junk" && folder_progress_line(p3) == "Checking Junk…"
+
+    // Navigating away and retiring an unsent FolderRead clears only pending entries, not worker-owned ones.
+    folder_progress_set(mut s, "b", "[Gmail]/Spam", "@junk", 5, 20)
+    red_place(mut s, 0)
+    let req_a = Req { kind: .FolderRead { account: "a", folder: "Junk", scope: "@junk" } }
+    let req_b = Req { kind: .FolderRead { account: "b", folder: "[Gmail]/Spam", scope: "@junk" } }
+    assert wire_retired(mut s, req_a)
+    assert wire_retired(mut s, req_b)
+    assert s.folder_progress.len() == 1
+    assert s.folder_progress[0].account == "b" && s.folder_progress[0].done == 5
+}

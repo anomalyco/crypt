@@ -442,7 +442,7 @@ fn pane_list(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
         let waiting = s.list.paging && at.end >= s.rows.len()
         let failed = s.list.fault.len() > 0 && !s.net.down
         let note = if waiting { "Loading more…" }
-            else if folder_progress_here(s) is .Some(fp) && fp.total > 0 { folder_progress_line(fp) }
+            else if folder_progress_here(s) is .Some(fp) && (fp.total > 0 || fp.scope != "") { folder_progress_line(fp) }
             else { "" }
         if failed || note != "" { pane_foot(mut v, s, k, failed, note) }
     }

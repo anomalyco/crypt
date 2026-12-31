@@ -847,6 +847,8 @@ pub struct FolderProgress {
     scope: str = ""
     done: u64 = 0
     total: u64 = 0
+    /// True while seeded before the worker answers `Queued`; cleared if the request retires.
+    pending: bool = false
 }
 
 @derive(Copy)

@@ -420,7 +420,11 @@ fn wire_retired(mut s: Shell, r: Req) -> bool {
     if r.kind is .MailboxChanges { ask } && ask.choice == ChangeChoice.Review {
         return !s.palette.open || s.palette.mode != PaletteMode.MailboxChanges || ask.ticket != s.palette.changes.ticket
     }
-    if r.kind is .FolderRead { account, scope, .. } { return !folder_here(s, account, scope) }
+    if r.kind is .FolderRead { account, folder, scope } {
+        if folder_here(s, account, scope) { return false }
+        folder_progress_clear_pending(mut s, account, folder)
+        return true
+    }
     if r.kind is .DraftRows { account } {
         return !s.palette.open || s.palette.mode != PaletteMode.Drafts || account != s.palette.draft_account
     }
@@ -511,6 +515,7 @@ pub fn wire_is_read(kind: ReqKind) -> bool {
 pub fn wire_drop_reads(mut s: Shell) {
     let keep: Vec<Req> = []
     let reset: Vec<str> = []
+    let dropped_folders: Vec<(str, str)> = []
     let need_draft = s.draft.dirty || s.draft.filing
     let dropped_begin = false
     let dropped_open = false
@@ -521,12 +526,15 @@ pub fn wire_drop_reads(mut s: Shell) {
             if need_draft { keep.push(r.clone()) } else { dropped_open = true }
         } else if !wire_is_read(r.kind) {
             keep.push(r.clone())
+        } else if r.kind is .FolderRead { account, folder, .. } {
+            dropped_folders.push((account.clone(), folder.clone()))
         } else if s.reader.open && r.epoch == s.reader.epoch
             && r.kind is .Find { ask: .Body { key, message } } && s.reader.key.same(key) {
             reset.push(message.clone())
         }
     }
     s.net.queue = move keep
+    for (acct, folder) in dropped_folders { folder_progress_clear_pending(mut s, acct, folder) }
     if dropped_begin && s.draft.phase is .Creating {
         s.draft.phase = .Idle
         s.draft.after_save = .None
@@ -1693,7 +1701,7 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value) -> b
         .Foreground { .. } => return tag == "Configured"
         .FolderRead { account, folder, scope } => {
             if tag == "Queued" {
-                folder_progress_set(mut s, account, folder, scope, 0, 0)
+                folder_progress_queued(mut s, account, folder, scope)
                 folder_updated(mut s, account)
             }
             else if tag == "Configured" { folder_finished(mut s, account, folder, scope, "", "") }
