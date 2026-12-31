@@ -410,10 +410,27 @@ priv fn sht_pen(p: Pen, pal: paper.Palette, alone: bool) -> Pen {
     Pen { ink: if l > 0.96 { 0 } else if alone || l < 0.3 { pal.bar } else { pal.rule }, kind, ..p }
 }
 
+/// Keep a light design's strong hues without leaving broad bright areas in the dark pane.
+priv fn sht_adapt_ground(c: u32, pal: paper.Palette, dark: bool, designed: bool) -> u32 {
+    let ink = sht_ground(c, pal, dark)
+    if !designed { return ink }
+    let out = ink
+    for _i in 0..8u64 {
+        if paper.luma(out) <= 0.12 { return out }
+        out = paper.mix(pal.page, out, 0.5)
+    }
+    out
+}
+
 /// Puts an `Adaptive` page into the app's colours. Grounds become the app's (`sht_ground`), neutral text its
 /// text, muted and faint inks by how strong it was, links its link colour, and any other coloured word keeps
 /// its hue, lightened or darkened only as far as it takes to read.
-pub fn adapt(mut p: Page, pal: paper.Palette, dark: bool) {
+pub fn adapt(mut p: Page, pal: paper.Palette, dark: bool) { sht_adapt(mut p, pal, dark, false) }
+
+/// Opt-in retinting of a light-only design, keeping its layout and pictures.
+pub fn adapt_design(mut p: Page, pal: paper.Palette) { sht_adapt(mut p, pal, true, true) }
+
+priv fn sht_adapt(mut p: Page, pal: paper.Palette, dark: bool, designed: bool) {
     let usual = sht_usual(p)
     let gain = if usual < 7.0 { 7.0 / greater(1.0, usual) } else { 1.0 }
     let sole = sht_sole(p, p.h)
@@ -422,7 +439,7 @@ pub fn adapt(mut p: Page, pal: paper.Palette, dark: bool) {
     for i in 0..p.marks.len() {
         let m = p.marks[i]
         if !(m.kind is .Fill) || alpha(m.ink) == 0 { continue }
-        let ink = if m.ink == sole { pal.page } else { sht_ground(lay_over(m.ink, 0xffffffff, 1.0), pal, dark) }
+        let ink = if m.ink == sole { pal.page } else { sht_adapt_ground(lay_over(m.ink, 0xffffffff, 1.0), pal, dark, designed) }
         let rule = m.at.h <= 3.0 || m.at.w <= 3.0
         if ink == pal.page {
             let under = false
@@ -430,6 +447,16 @@ pub fn adapt(mut p: Page, pal: paper.Palette, dark: bool) {
             if !under { ink = 0 }
         } else if rule && is_neutral(m.ink) { ink = pal.rule } else if kept.len() < 256 { kept.push(m.at) }
         p.marks[i].ink = ink
+    }
+    if designed {
+        // A gradient is drawn from its original stops, in the dark colours, rather than filtering
+        // the whole message (which would alter pictures). Keep transparent stops transparent.
+        for i in 0..p.stops.len() {
+            let c = p.stops[i].ink
+            if alpha(c) == 0 { continue }
+            let ink = sht_adapt_ground(c | 0xff000000, pal, dark, true)
+            p.stops[i].ink = (c & 0xff000000) | (ink & 0x00ffffff)
+        }
     }
     let steps: u64 = 0
     for m in p.marks {
@@ -449,7 +476,9 @@ pub fn adapt(mut p: Page, pal: paper.Palette, dark: bool) {
     for f in p.frags { if f.link != 0 { linked[f.look.to_u64()] = true } }
     for i in 0..p.looks.len() {
         let k = p.looks[i]
-        let ground = if k.ground == sole { pal.page } else { sht_ground(k.ground, pal, dark) }
+        // Text drawn over a picture keeps the sender's treatment; its pixels are not recoloured.
+        if designed && k.over == 1 { continue }
+        let ground = if designed && k.over == 2 { 0xff606060 } else if k.ground == sole { pal.page } else { sht_adapt_ground(k.ground, pal, dark, designed) }
         let plain = ground != k.ground || ground == pal.page || ground == pal.well
         let c = paper.contrast(k.ink, k.ground)
         let blue = (k.ink & 255) > ((k.ink >> 16) & 255) + 40 && (k.ink & 255) > ((k.ink >> 8) & 255) + 20
@@ -459,6 +488,7 @@ pub fn adapt(mut p: Page, pal: paper.Palette, dark: bool) {
             else if plain && linked[i] && blue { pal.link }
             else if plain && quiet { sht_level(c * gain, pal) }
             else { paper.readable(k.ink, ground, if plain { sht_least(k) } else { 3.0 }) }
+        if designed && !sht_hidden(p.looks[i]) { k.ink = paper.readable(k.ink, ground, sht_least(k)) }
         if k.deco != 0 { k.deco_ink = if deco { k.ink } else { paper.readable(k.deco_ink, ground, 3.0) } }
         k.ground = ground
         p.looks[i] = k

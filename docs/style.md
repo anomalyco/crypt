@@ -291,7 +291,7 @@ Dark is the same design in the other key: the same hierarchy, the same ideas of 
 - **Chosen** (every segmented control, search's scope): a track a step below the page (`track`); the chosen cell a step above it with an edge (`chosen`, `chosen_edge`), its words full ink at 600, the others the secondary tone. With Increase Contrast the edge is 3:1 or more against the track.
 - **Primary** (the one solid action of a surface: Send, Add your mail): ink with the page's colour on it in light; in dark a raised surface with full-ink words and an edge (`primary`, `on_primary`, `primary_edge`), never the brightest thing on screen. Strong secondary actions (Continue, Done, Add account) are the chip in both.
 - **Increase Contrast** moves every pair the same way in both themes (`v(base, more)`): text 4.5:1, faint 3:1 or more, edges stronger.
-- **The sender's colours** in formatted mail stay theirs; the HTML adaptation keeps them readable.
+- **The sender's colours** in formatted mail stay theirs by default; the HTML adaptation keeps them readable. In dark appearance, Settings → Appearance → Messages → Always dark adapts light-only designs without tinting pictures. The command menu can restore the original colours for the open conversation.
 
 ## Dates and times
 

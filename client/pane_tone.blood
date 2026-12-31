@@ -71,6 +71,9 @@ pub struct PaneTone {
     white_for: u64 = 0
 }
 
+/// The preference applies only in dark appearance, unless this opening has been switched back.
+pub fn message_dark(s: Shell) -> bool { s.prefs.dark && s.prefs.dark_messages && !s.reader.original_message_colors }
+
 /// Whether the ease is under way: every frame is then declared anew.
 pub fn tone_moves(s: Shell) -> bool { s.tone.from_ms != 0 }
 
@@ -281,6 +284,23 @@ pub fn tone_turn(mut s: Shell, still: bool) -> bool {
         s.tone.due_ms = 0
         page_unveil(mut s)
         return true
+    }
+    if message_dark(s) {
+        // Bypass the light latch and the delayed turn. Keep the remembered original tones, but
+        // reconsider them at once if this opening is switched back to its original look.
+        let changed = s.tone.light || s.tone.from_ms != 0 || s.tone.white
+        s.tone.white = false
+        s.tone.light = false
+        s.tone.night = false
+        s.tone.from_ms = 0
+        s.tone.due_ms = 0
+        s.tone.lit = false
+        s.tone.known = false
+        s.tone.here = false
+        s.tone.epoch = 0
+        s.tone.rest_ms = 0
+        if changed { page_unveil(mut s) }
+        return changed
     }
     s.tone.white = false
     let now = s.clock.now_ms

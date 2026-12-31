@@ -42,13 +42,15 @@ pub fn set(src: Source, t: Tree, view: View) -> Page { compose(src, t, lay_out(t
 
 /// The pane a message is shown in: its width, and the app's appearance and colours.
 @derive(Copy)
-pub struct Pane { w: f32, dark: bool = false, pal: paper.Palette }
+pub struct Pane { w: f32, dark: bool = false, force_dark: bool = false, pal: paper.Palette }
 
 /// A message as it is shown, with what a new width needs: `tree` is as it was before it was made to fit.
 pub struct Made {
     tree: Tree
     page: Page
     view: View
+    /// Adapted from a light-only design, without changing its type or fitting rules.
+    adapted_design: bool = false
 }
 
 /// The width media queries are told in a pane `w` wide: a desktop window's, as in Gmail, unless the pane is
@@ -93,7 +95,7 @@ priv fn pag_reads(src: Source, tree: Tree, p: Page, view: View, faces: Faces, mu
 /// A message as the pane should show it: laid out to fit, judged (sheet.blood), and in the app's colours and
 /// type when it has none of its own. In a dark app a sender's dark styles are tried first; when they do not
 /// read well, or there are none, the light page is judged, and `LightOnly` tells the host to turn the pane
-/// light.
+/// light, unless the reader has asked to adapt light-only pages without changing their layout.
 pub fn make(src: Source, pane: Pane, faces: Faces, mut widths: Widths) -> Made needs { Measure } {
     let light = View { w: pane.w, media_w: media_width(pane.w) }
     if pane.dark && src.rules.filtered.dark_rules > 0 {
@@ -114,8 +116,9 @@ pub fn make(src: Source, pane: Pane, faces: Faces, mut widths: Widths) -> Made n
         p = set(src, tree, view)
     }
     let page = pag_true(src, tree, view, move p, tone is .Adaptive, faces, mut widths)
-    if tone is .Adaptive { adapt(mut page, pane.pal, pane.dark) } else { settle(mut page, if pane.dark { tone } else { .LightOnly }, pane.pal) }
-    Made { tree: move tree, page: move page, view }
+    let adapted_design = pane.dark && pane.force_dark && tone is .LightOnly
+    if adapted_design { adapt_design(mut page, pane.pal) } else if tone is .Adaptive { adapt(mut page, pane.pal, pane.dark) } else { settle(mut page, if pane.dark { tone } else { .LightOnly }, pane.pal) }
+    Made { tree: move tree, page: move page, view, adapted_design }
 }
 
 /// Times a page is looked over for what is too wide; the last time it is made smaller as a whole. That is all that is
@@ -155,13 +158,15 @@ priv fn pag_true(src: Source, tree: Tree, view: View, move p: Page, plain: bool,
 /// `made` again at another width, without reading or measuring anything: what a drag of the pane calls.
 /// False when the new width changes what the media queries say: `make` it anew then.
 pub fn reset(src: Source, mut made: Made, pane: Pane) -> bool {
+    if made.adapted_design && !(pane.dark && pane.force_dark) { return false }
+    if made.page.sheet.tone is .LightOnly && pane.dark && pane.force_dark { return false }
     if made.view.media_w != media_width(pane.w) { return false }
     let sheet = made.page.sheet
     made.view.w = pane.w
     let p = set(src, made.tree, made.view)
     if p.reach * FIT_NEAR > pane.w && made.view.media_w > pane.w { return false }
-    let (q, _) = pag_fit(src, made.tree, made.view, move p, sheet.tone is .Adaptive)
+    let (q, _) = pag_fit(src, made.tree, made.view, move p, sheet.tone is .Adaptive && !made.adapted_design)
     made.page = move q
-    if sheet.tone is .Adaptive { adapt(mut made.page, pane.pal, pane.dark) } else { settle(mut made.page, sheet.tone, pane.pal) }
+    if made.adapted_design { adapt_design(mut made.page, pane.pal) } else if sheet.tone is .Adaptive { adapt(mut made.page, pane.pal, pane.dark) } else { settle(mut made.page, sheet.tone, pane.pal) }
     true
 }

@@ -277,14 +277,18 @@ pub enum AppearanceAct {
     Theme { which: Theme }
     /// Another accent on the theme in force.
     Accent { which: Accent }
-    /// The mode, the theme, the accent, the rows' height and the text size back as they come.
+    /// Whether light-only HTML mail follows the dark appearance.
+    DarkMessages { on: bool }
+    /// Keep sender colours for the open conversation without changing the saved preference.
+    OriginalMessageColors { on: bool }
+    /// Restore the appearance defaults.
     Reset
 }
 
 /// Nothing differs from how the appearance comes: System, OpenCode with its Blue, default
 /// rows, text at 100% (text_size.blood). While it holds there is nothing to reset.
 pub fn appearance_default(p: Prefs) -> bool {
-    p.appearance == AppearanceMode.System && p.theme == Theme.OpenCode && p.accent == Accent.Blue && p.density == 1 && p.text_size == TextSize.Default
+    !p.dark_messages && p.appearance == AppearanceMode.System && p.theme == Theme.OpenCode && p.accent == Accent.Blue && p.density == 1 && p.text_size == TextSize.Default
 }
 
 /// A theme brings its own accent (settings.rs `set_theme`); the one already in force is
@@ -309,8 +313,17 @@ pub fn appearance_reduce(mut s: Shell, act: AppearanceAct) {
             }
         }
         .Accent { which } => { s.prefs.accent = which }
+        .DarkMessages { on } => {
+            s.prefs.dark_messages = on
+            s.reader.original_message_colors = false
+        }
+        .OriginalMessageColors { on } => {
+            if s.reader.open && s.prefs.dark_messages && s.prefs.dark { s.reader.original_message_colors = on }
+        }
         .Reset => {
             s.prefs.appearance = .System
+            s.prefs.dark_messages = false
+            s.reader.original_message_colors = false
             s.prefs.dark = s.sys.system_dark
             s.prefs.theme = .OpenCode
             s.prefs.accent = .Blue
@@ -334,7 +347,8 @@ pub fn appearance_json(p: Prefs) -> str {
         let id = p.accent.id()
         ",\"accent\":\"${id}\""
     }
-    "${mode}${theme}${accent}"
+    let messages = if p.dark_messages { ",\"dark_messages\":true" } else { "" }
+    "${mode}${theme}${accent}${messages}"
 }
 
 /// A missing id, or one this client does not know, leaves that choice as it stands.
@@ -351,6 +365,7 @@ pub fn appearance_load(mut p: Prefs, v: std.json.Value) {
         p.dark = value
         p.appearance = if value { .Dark } else { .Light }
     }
+    if field(v, "dark_messages") is .Bool { value } { p.dark_messages = value }
     if theme_from_id(word(v, "theme")) is .Some(t) { p.theme = t }
     if accent_from_id(word(v, "accent")) is .Some(a) { p.accent = a }
 }

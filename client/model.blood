@@ -274,6 +274,8 @@ pub struct Message {
 }
 
 pub struct Reader {
+    /// Keep the sender’s colours for this opening only, despite the dark-message preference.
+    original_message_colors: bool = false
     restored: bool = false
     /// Find in this conversation (reader_find.blood). It goes when the conversation does.
     find: ReaderFind = ReaderFind {}
@@ -794,6 +796,8 @@ pub struct Prefs {
     signatures: Vec<Signature> = []
     dark: bool = true
     appearance: AppearanceMode = AppearanceMode.System
+    /// Adapt light-only HTML messages in a dark app; original by default.
+    dark_messages: bool = false
     /// The built-in theme and the accent (appearance.blood): OpenCode with its own blue, as
     /// the app has always drawn.
     theme: Theme = Theme.OpenCode

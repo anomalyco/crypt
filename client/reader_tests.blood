@@ -808,3 +808,188 @@ test "mp_palette follows the active dark theme and accent while keeping OpenCode
         assert p2.made.page.sheet.paper == sl.page
     }
 }
+
+const MD_HTML: str = "<body style='background:#ffffff'><table width='600' style='background:#f0f0f0'><tr><td style='padding:30px;color:#222222'><h1>Build succeeded</h1><p>Deployment is ready to view.</p><a href='https://example.com' style='background:#387dff;color:#ffffff;padding:15px'>Open dashboard</a><img width='96' height='96' src='cid:logo' alt='Logo'></td></tr></table></body>"
+
+priv fn md_lay(mut msg: Message, dark: bool, force_dark: bool) -> bool {
+    let widths = page.Widths.new()
+    provide { page.Measure = page.TableMeasureLayer(1.0) } {
+        page_lay(mut msg, page.Pane { w: 720.0, dark, force_dark, pal: paper.palette(dark) }, page.Faces {}, mut widths)
+    }
+}
+
+test "light-only notification needs a dark pane on request" {
+    let msg = Message { html: MD_HTML, open: true, state: TextState.Here }
+    mp_read(mut msg)
+    assert md_lay(mut msg, true, true)
+    let .Some(p) = msg.page else { assert false; return }
+    assert !(p.night is .Some(.LightOnly))
+    assert p.made.page.sheet.dark
+    assert paper.luma(p.made.page.sheet.paper) < 0.12
+    assert p.made.adapted_design
+    assert !mp_lit(p)
+    for f in p.made.page.frags {
+        let k = p.made.page.looks[f.look.to_u64()]
+        if k.over == 0 { assert paper.contrast(k.ink, k.ground) >= 4.5 || k.size >= 24.0 }
+    }
+    let before = Message { html: MD_HTML, open: true, state: TextState.Here }
+    mp_read(mut before)
+    assert md_lay(mut before, true, false)
+    let .Some(orig) = before.page else { assert false; return }
+    assert mp_lit(orig)
+    assert p.made.page.readable() == orig.made.page.readable()
+    assert p.made.page.h == orig.made.page.h
+    assert p.made.page.images.len() > 0
+    assert p.made.page.images.len() == orig.made.page.images.len()
+    for i in 0..p.made.page.images.len() {
+        assert p.made.page.images[i].src == orig.made.page.images[i].src
+        assert p.made.page.images[i].shown == orig.made.page.images[i].shown
+    }
+    assert p.made.page.links.len() == orig.made.page.links.len()
+    assert md_lay(mut msg, true, false)
+    let .Some(restored) = msg.page else { assert false; return }
+    assert mp_lit(restored) && !restored.made.adapted_design
+}
+
+
+test "dark message preference round-trips and original override lasts only for this reader" {
+    let s = Shell {}
+    s.prefs.dark = true
+    assert !s.prefs.dark_messages && !message_dark(s)
+    let v = json_value("{\"dark\":true}")
+    prefs_decode_value(mut s.prefs, v)
+    assert !s.prefs.dark_messages
+    appearance_reduce(mut s, .DarkMessages { on: true })
+    assert message_dark(s) && !appearance_default(s.prefs)
+    let copied = Prefs {}
+    prefs_decode_value(mut copied, json_value(prefs_encode(s.prefs)))
+    assert copied.dark_messages
+    s.reader.open = true
+    s.reader.epoch = 1
+    appearance_reduce(mut s, .OriginalMessageColors { on: true })
+    assert !message_dark(s) && s.prefs.dark_messages
+    red_leave(mut s)
+    assert message_dark(s) && !s.reader.original_message_colors
+    s.prefs.dark = false
+    assert !message_dark(s)
+    appearance_reduce(mut s, .Reset)
+    assert !s.prefs.dark_messages && !s.reader.original_message_colors
+}
+
+test "forced dark clears the light pane latch and original restores it immediately" {
+    let s = Shell {}
+    s.prefs.dark = true
+    s.vw = 1100.0
+    s.vh = 700.0
+    s.clock.now_ms = 1000
+    s.reader.open = true
+    s.reader.epoch = 1
+    s.reader.messages.push(Message { html: MD_HTML, open: true, state: TextState.Here })
+    mp_read(mut s.reader.messages[0])
+    assert md_lay(mut s.reader.messages[0], true, false)
+    let _ = tone_turn(mut s, true)
+    assert !tone_dark(s)
+    appearance_reduce(mut s, .DarkMessages { on: true })
+    assert md_lay(mut s.reader.messages[0], true, true)
+    let _ = tone_turn(mut s, true)
+    assert tone_dark(s) && s.tone.due_ms == 0 && !tone_moves(s)
+    appearance_reduce(mut s, .OriginalMessageColors { on: true })
+    assert md_lay(mut s.reader.messages[0], true, false)
+    let _ = tone_turn(mut s, true)
+    assert !tone_dark(s) && s.tone.due_ms == 0 && !tone_moves(s)
+}
+
+test "resizing adapted designed mail keeps dark colours and sender layout" {
+    let src = page.read(MD_HTML)
+    let widths = page.Widths.new()
+    let pane = page.Pane { w: 720.0, dark: true, force_dark: true, pal: paper.palette(true) }
+    let made = provide { page.Measure = page.TableMeasureLayer(1.0) } { page.make(src, pane, page.Faces {}, mut widths) }
+    assert made.adapted_design
+    let narrower = page.Pane { w: 650.0, ..pane }
+    assert page.reset(src, mut made, narrower)
+    assert made.adapted_design && made.page.sheet.dark && paper.luma(made.page.sheet.paper) < 0.12
+    let rebuilt = provide { page.Measure = page.TableMeasureLayer(1.0) } { page.make(src, narrower, page.Faces {}, mut widths) }
+    assert made.page.readable() == rebuilt.page.readable()
+    assert made.page.h == rebuilt.page.h
+}
+
+test "force flag leaves ordinary adaptive, sender-dark and light appearance unchanged" {
+    let widths = page.Widths.new()
+    for html in ["<p>Ordinary mail.</p>", "<html><head><style>@media(prefers-color-scheme:dark) { body {background:#080808;color:#eeeeee} }</style></head><body style='color:#222222'>Sender dark text.</body></html>"] {
+        let src = page.read(html)
+        let original = page.Pane { w: 720.0, dark: true, pal: paper.palette(true) }
+        let force = page.Pane { force_dark: true, ..original }
+        let a = provide { page.Measure = page.TableMeasureLayer(1.0) } { page.make(src, original, page.Faces {}, mut widths) }
+        let b = provide { page.Measure = page.TableMeasureLayer(1.0) } { page.make(src, force, page.Faces {}, mut widths) }
+        assert !b.adapted_design
+        assert a.page.sheet == b.page.sheet && a.page.readable() == b.page.readable()
+    }
+    let src = page.read(MD_HTML)
+    let light = page.Pane { w: 720.0, dark: false, force_dark: true, pal: paper.palette(false) }
+    let made = provide { page.Measure = page.TableMeasureLayer(1.0) } { page.make(src, light, page.Faces {}, mut widths) }
+    assert !made.adapted_design && !made.page.sheet.dark
+}
+
+
+test "light-designed gradient gets dark stops without changing images" {
+    let src = page.read("<div style='background:linear-gradient(180deg,#ffffff,#f0f0f0);padding:50px;color:#222222'><p>Gradient announcement.</p><img width='96' height='96' src='cid:logo' alt='Logo'></div>")
+    let widths = page.Widths.new()
+    let orig = page.Pane { w: 720.0, dark: true, pal: paper.palette(true) }
+    let force = page.Pane { force_dark: true, ..orig }
+    let a = provide { page.Measure = page.TableMeasureLayer(1.0) } { page.make(src, orig, page.Faces {}, mut widths) }
+    let b = provide { page.Measure = page.TableMeasureLayer(1.0) } { page.make(src, force, page.Faces {}, mut widths) }
+    assert a.page.sheet.tone is .LightOnly
+    assert b.adapted_design && a.page.stops.len() > 0 && b.page.stops.len() == a.page.stops.len()
+    for i in 0..b.page.stops.len() {
+        assert page.alpha(b.page.stops[i].ink) == page.alpha(a.page.stops[i].ink)
+        assert paper.luma(b.page.stops[i].ink) <= 0.12
+    }
+    for i in 0..a.page.marks.len() {
+        if a.page.marks[i].kind is .Picture | .Backdrop { assert a.page.marks[i].kind == b.page.marks[i].kind && a.page.marks[i].of == b.page.marks[i].of && a.page.marks[i].ink == b.page.marks[i].ink }
+    }
+}
+
+test "Appearance exposes selectable message colors and the command restores only this conversation" {
+    let app = TmApp {}
+    app.s.vw = 1100.0
+    app.s.vh = 700.0
+    app.s.prefs_open = true
+    app.s.prefs.dark = true
+    let scene = tm_render(app)
+    let original = false
+    let always = false
+    for i in 0..scene.slab.v.decl.len() {
+        if !(scene.slab.v.decl.kind[i] is .Button) { continue }
+        let title = tm_node_text(scene, i)
+        if title != "Original" && title != "Always dark" { continue }
+        assert scene.slab.v.decl.msg[i] is .Some(_)
+        let flags: u8 = 0
+        for m in scene.slab.v.decl.marks { if m.node.to_u64() == i { flags = m.flags } }
+        assert (flags & ui.SELECTABLE) != 0
+        let bounds = scene.slab.laid.target[i]
+        assert bounds.w > 80.0 && bounds.h > 20.0
+        if title == "Original" {
+            assert (flags & ui.SELECTED) != 0
+            original = true
+        } else {
+            assert (flags & ui.SELECTED) == 0
+            always = true
+        }
+    }
+    assert original && always
+    let s = Shell {}
+    s.prefs.dark = true
+    s.prefs.dark_messages = true
+    s.reader.open = true
+    let rows: Vec<PaletteItem> = []
+    let hits: Vec<PalHit> = []
+    appearance_commands(s, "", mut rows, mut hits)
+    let found = false
+    for row in rows {
+        if row.title == "Show original message colors" {
+            assert row.act is .Appearance { act: .OriginalMessageColors { on: true } }
+            found = true
+        }
+    }
+    assert found
+}
