@@ -1,0 +1,225 @@
+/// Execute the person's configured local argv directly, with a minimal allowlisted
+/// environment and no shell interpretation. All output is discarded: only the
+/// synthetic metadata event is delivered to the child on stdin.
+namespace crypt
+
+/// Native POSIX process seam only; Windows keeps the SDK's explicit handle
+/// allowlist and kill-on-close Job. Each positive PID has exactly one worker.
+pub shareable extern service NativeOutboundHookProcess {
+    fn spawn(argv: [u8], event: [u8]) -> i64 = "blood_crypt_outbound_spawn"
+    fn poll(pid: i64) -> i64 = "blood_crypt_outbound_poll"
+    fn kill(pid: i64) -> i64 = "blood_crypt_outbound_kill"
+}
+
+pub struct OutboundHookResult {
+    state: str
+    exit_code: Option<i64> = .None
+    error: str = ""
+}
+
+priv fn oh_exec_error(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "program not found",
+        .Denied | .NotPermitted => "permission denied",
+        .Invalid => "invalid process configuration",
+        .TimedOut => "command exceeded its time limit",
+        .BrokenPipe => "command closed stdin before accepting the event",
+        .Other { code } => "process error ${code}",
+        _ => "process operation failed",
+    }
+}
+
+priv fn oh_exec_text(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < 32 || c == 127 { return false }
+    }
+    true
+}
+
+/// Restrict this execution boundary to a local, absolute program name. Windows
+/// rooted paths, UNC/device paths and drive-relative filenames are deliberately
+/// declined. The explicitly selected Windows program must be an .exe;
+/// scripts require choosing an interpreter as the program, not a shell string.
+pub fn outbound_hook_program_ok(program: str) -> bool {
+    if program.len() == 0 || program.len() > 4096 || !oh_exec_text(program) { return false }
+    if std.os.windows() {
+        if program.len() < 4 { return false }
+        let drive = program.byte(0)
+        if !((drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z')) || program.byte(1) != ':' { return false }
+        if program.byte(2) != '/' && program.byte(2) != 92 { return false }
+        for i in 3..program.len() { if program.byte(i) == ':' { return false } }
+        let low = std.text.ascii_lower_str(program)
+        return low.ends_with(".exe")
+    }
+    program.starts_with("/")
+}
+
+priv fn oh_exec_status(exit: std.sys.Exit) -> OutboundHookResult {
+    match exit {
+        .Code { code } => if code == 0 {
+            OutboundHookResult { state: "ok", exit_code: .Some(0) }
+        } else {
+            OutboundHookResult { state: "exit_error", exit_code: .Some(code.to_i64()) }
+        },
+        .Signal { number } => OutboundHookResult { state: "exit_error", error: "terminated by signal ${number}" },
+        .Unknown => OutboundHookResult { state: "exit_error", error: "unknown exit status" },
+    }
+}
+
+priv fn oh_posix_spawn_error(code: i64) -> str {
+    if code == -2 { return "program not found" }
+    if code == -13 || code == -1 { return "permission denied" }
+    if code == -22 { return "invalid process configuration" }
+    if code == -16 { return "previous command is still awaiting OS cleanup" }
+    if (std.os.linux() && code == -95) || (!std.os.linux() && code == -45) {
+        return "safe process descriptor isolation is unavailable"
+    }
+    "process start error ${0-code}"
+}
+
+priv fn oh_posix_status(status: i64) -> OutboundHookResult {
+    if status >= 1 && status <= 256 { return oh_exec_status(.Code { code: (status-1).to_u8() }) }
+    if status > 256 && status <= 511 { return oh_exec_status(.Signal { number: (status-256).to_u8() }) }
+    OutboundHookResult { state: "io_error", error: "process wait error ${status}" }
+}
+
+/// Only call while we own the unreaped child PID. C verifies direct-child
+/// ownership with waitid(WNOWAIT) before signaling; no PID is used after a
+/// positive poll result has reaped it.
+priv fn oh_posix_stop(pid: i64, state: str, reason: str) -> OutboundHookResult
+    needs { NativeOutboundHookProcess } {
+    let status = NativeOutboundHookProcess.kill(pid)
+    if status < 0 { return OutboundHookResult { state: "io_error", error: "process stop error ${0-status}" } }
+    if status == 0 { return OutboundHookResult { state: state.clone(), error: "${reason}; termination requested, OS reap pending" } }
+    OutboundHookResult { state: state.clone(), error: reason.clone() }
+}
+
+priv fn oh_execute_posix(argv: Vec<str>, event: str, budget: u64, stop: std.sync.Channel<u8>) -> OutboundHookResult
+    needs { NativeOutboundHookProcess, std.sys.Clock } {
+    let packed = std.bytes.Bytes.new()
+    for arg in argv {
+        packed.push_bytes(std.bytes.of_str(arg))
+        packed.push_byte(0)
+    }
+    let started = std.sys.Clock.now()
+    let pid = NativeOutboundHookProcess.spawn(packed.view_of(), std.bytes.of_str(event))
+    if pid <= 1 { return OutboundHookResult { state: "start_error", error: oh_posix_spawn_error(pid) } }
+    loop {
+        let status = NativeOutboundHookProcess.poll(pid)
+        if status != 0 {
+            // Negative status did not consume a child. Native kill verifies
+            // direct-child ownership again before any signal, including ECHILD.
+            if status < 0 { let _ = NativeOutboundHookProcess.kill(pid) }
+            return oh_posix_status(status)
+        }
+        if stop.is_closed() { return oh_posix_stop(pid, "cancelled", "worker stopped") }
+        let elapsed = std.sys.Clock.now() - started
+        if elapsed >= budget { return oh_posix_stop(pid, "timed_out", "command exceeded its time limit") }
+        let more = budget - elapsed
+        let window = if more > 100_000_000 { 100_000_000 } else { more }
+        std.sys.Clock.sleep(std.time.Duration { ns: window.to_i64() })
+    }
+}
+
+/// Capture the Windows allowlist on the caller, before a worker is forked.
+/// No environment capability is required within a command worker.
+pub fn outbound_hook_windows_env() -> Option<Vec<str>> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    if std.os.windows() {
+        for key in ["SystemRoot", "windir", "TEMP", "TMP", "PATH"] {
+            if std.sys.Env.var(key) is .Some(value) {
+                if value.len() > 16384 { return .None }
+                env.push("${key}=${value}")
+            }
+        }
+    }
+    .Some(env)
+}
+
+/// Run only on a separate worker. The process budget covers stdin writes and
+/// waiting; the stop channel is polled every 100 ms while waiting. The short
+/// input cap prevents unbounded pipe writes. Do not retry a command that might
+/// have started. Both Unix process groups and Windows Job Objects are requested.
+pub fn outbound_hook_execute_until(argv: Vec<str>, event: str, timeout_ns: u64, stop: std.sync.Channel<u8>, windows_env: Option<Vec<str>>) -> OutboundHookResult
+    needs { NativeOutboundHookProcess, std.sys.Process, std.sys.Clock } {
+    if stop.is_closed() { return OutboundHookResult { state: "cancelled", error: "worker stopped" } }
+    if argv.len() == 0 || argv.len() > 32 || !outbound_hook_program_ok(argv[0]) || timeout_ns == 0 || event.len() > 4096 || event.len() == 0 {
+        return OutboundHookResult { state: "start_error", error: "invalid process configuration or event size" }
+    }
+    let parsed = std.json.decode_value_bytes(event, 16) ?? std.json.Value.Null
+    if !(parsed is .Object { .. }) {
+        return OutboundHookResult { state: "start_error", error: "event must be one JSON object" }
+    }
+    let total: u64 = 0
+    for arg in argv {
+        if arg.len() > 4096 || !oh_exec_text(arg) { return OutboundHookResult { state: "start_error", error: "invalid command argument" } }
+        total += arg.len()
+    }
+    if total > 16384 { return OutboundHookResult { state: "start_error", error: "command arguments exceed size limit" } }
+    let budget = if timeout_ns > 15_000_000_000 { 15_000_000_000 } else { timeout_ns }
+    // The local native POSIX seam must not bypass a denied or mocked Process capability.
+    if !std.sys.allows_native_spawn() { return OutboundHookResult { state: "start_error", error: "permission denied" } }
+    if !std.os.windows() {
+        return oh_execute_posix(argv, event, budget, stop)
+    }
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    let .Some(env) = windows_env else { return OutboundHookResult { state: "start_error", error: "environment value exceeds size limit" } }
+    cmd.env = .Some(env.clone())
+    cmd.timeout_ns = budget
+    let started = std.sys.Clock.now()
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Null, stderr: .Null,
+            own_group: true, reset_sigpipe: true,
+        })?
+    } catch { std.sys.IoError { kind, .. } => return OutboundHookResult {
+        state: if kind is .TimedOut { "timed_out" } else { "start_error" }, error: oh_exec_error(kind),
+    } }
+    // Do not open the child stdin again or append shell syntax or a newline.
+    let written = try {
+        child.write_all(std.bytes.of_str(event))?
+        ""
+    } catch { std.sys.IoError { kind, .. } => oh_exec_error(kind) }
+    if written != "" {
+        std.sys.IoChild.abort(move child)
+        return OutboundHookResult {
+            state: if written == "command exceeded its time limit" { "timed_out" } else { "io_error" }, error: written,
+        }
+    }
+    child.close_stdin()
+    loop {
+        if stop.is_closed() {
+            std.sys.IoChild.abort(move child)
+            return OutboundHookResult { state: "cancelled", error: "worker stopped" }
+        }
+        let elapsed = std.sys.Clock.now() - started
+        if elapsed >= budget {
+            std.sys.IoChild.abort(move child)
+            return OutboundHookResult { state: "timed_out", error: "command exceeded its time limit" }
+        }
+        let more = budget - elapsed
+        let window = if more > 100_000_000 { 100_000_000 } else { more }
+        let status = try { child.wait_within(window)? } catch { std.sys.IoError { kind, .. } => {
+            std.sys.IoChild.abort(move child)
+            return OutboundHookResult { state: if kind is .TimedOut { "timed_out" } else { "io_error" }, error: oh_exec_error(kind) }
+        } }
+        if status is .Some(_) {
+            // This status is already cached, with no captured streams to drain.
+            // Consume normally rather than signaling a reaped leader's possibly
+            // recycled process group. On Windows the Job Object closes here.
+            let closed = try { std.sys.IoChild.close_exit(move child)? } catch {
+                std.sys.IoError { kind, .. } => return OutboundHookResult { state: "io_error", error: oh_exec_error(kind) }
+            }
+            return oh_exec_status(closed)
+        }
+    }
+}
+
+pub fn outbound_hook_execute(argv: Vec<str>, event: str, timeout_ns: u64) -> OutboundHookResult
+    needs { NativeOutboundHookProcess, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let stop = std.sync.Channel.new<u8>(1)
+    defer { stop.close(); let _ = std.sync.Channel.into_vec(move stop) }
+    outbound_hook_execute_until(argv, event, timeout_ns, stop, outbound_hook_windows_env())
+}

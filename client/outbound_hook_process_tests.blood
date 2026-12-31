@@ -1,0 +1,86 @@
+namespace crypt
+
+/// Choose an explicitly supplied standalone private fixture when available;
+/// otherwise exercise the real launcher with system tools on every platform.
+/// The scripts below are fixed test code, never derived from message content.
+priv fn oh_test_powershell(script: str) -> Vec<str> needs { std.sys.Env } {
+    let root = std.sys.Env.var("SystemRoot") ?? "C:/Windows"
+    ["${root}/System32/WindowsPowerShell/v1.0/powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script.clone()]
+}
+
+fn outbound_hook_test_copy_argv(path: str) -> Vec<str> needs { std.sys.Env } {
+    let fixture = std.sys.Env.var("CRYPT_HOOK_TEST_EXE") ?? ""
+    if fixture != "" { return [fixture, "copy", path.clone()] }
+    if std.os.windows() {
+        let quoted = path.replace("'", "''")
+        let script = r#"$f = [IO.File]::Create('"#
+        script.push(quoted)
+        script.push(r#"'); try { [Console]::OpenStandardInput().CopyTo($f) } finally { $f.Dispose() }"#)
+        return oh_test_powershell(script)
+    }
+    ["/bin/sh", "-c", r#"cat > "$1""#, "crypt-hook-test", path.clone()]
+}
+
+fn outbound_hook_test_sleep_argv(ms: u64) -> Vec<str> needs { std.sys.Env } {
+    let fixture = std.sys.Env.var("CRYPT_HOOK_TEST_EXE") ?? ""
+    if fixture != "" { return [fixture, "sleep", "${ms}"] }
+    if std.os.windows() { return oh_test_powershell("Start-Sleep -Milliseconds ${ms}") }
+    ["/bin/sleep", "${(ms + 999) / 1000}"]
+}
+
+fn outbound_hook_test_exit_argv(code: i64) -> Vec<str> needs { std.sys.Env } {
+    let fixture = std.sys.Env.var("CRYPT_HOOK_TEST_EXE") ?? ""
+    if fixture != "" { return [fixture, "exit", "${code}"] }
+    if std.os.windows() { return oh_test_powershell("exit ${code}") }
+    ["/bin/sh", "-c", "exit ${code}"]
+}
+
+test "outbound command hooks deliver exact JSON and expose child results" {
+    provide { std.sys.Host, NativeOutboundHookProcess } {
+        let event = "{\"event\":\"mail.arrived\",\"test\":true}"
+        let dir = mcp_test_dir("outbound-hook-stdin-test")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let output = "${dir}/event.json"
+        let copied = outbound_hook_execute(outbound_hook_test_copy_argv(output), event, 5_000_000_000)
+        assert copied.state == "ok" && copied.exit_code == .Some(0)
+        assert std.sys.Fs.read_text(output)? == event
+        let wrong = outbound_hook_execute(outbound_hook_test_exit_argv(17), event, 5_000_000_000)
+        assert wrong.state == "exit_error" && wrong.exit_code == .Some(17)
+        let missing = outbound_hook_execute(["${dir}/missing.exe"], event, 2_000_000_000)
+        assert missing.state == "start_error"
+        let before = std.sys.Clock.now()
+        let slow = outbound_hook_execute(outbound_hook_test_sleep_argv(10000), event, 150_000_000)
+        assert slow.state == "timed_out"
+        assert std.sys.Clock.now() - before < 3_000_000_000
+    }
+}
+
+test "outbound command hooks refuse unsafe program names and stop before launch" {
+    provide { std.sys.Host, NativeOutboundHookProcess } {
+        assert !outbound_hook_program_ok("cat")
+        assert !outbound_hook_program_ok("../cat")
+        if std.os.windows() {
+            assert outbound_hook_program_ok("C:/Windows/test.EXE")
+            assert !outbound_hook_program_ok("C:/Windows/test.com")
+        }
+        let bad = outbound_hook_execute(["relative"], "{}", 1_000_000_000)
+        assert bad.state == "start_error"
+        let stop = std.sync.Channel.new<u8>(1)
+        stop.close()
+        defer { let _ = std.sync.Channel.into_vec(move stop) }
+        let canceled = outbound_hook_execute_until(["/bin/true"], "{}", 1_000_000_000, stop, outbound_hook_windows_env())
+        assert canceled.state == "cancelled"
+    }
+}
+
+test "outbound command hooks pass system paths but exclude unrelated environment" {
+    provide { std.sys.Host, NativeOutboundHookProcess } {
+        let argv: Vec<str> = if std.os.windows() {
+            oh_test_powershell(r#"if (!$env:SystemRoot -or !$env:PATH -or $env:BLOOD_JOBS -or $env:CRYPT_HOOK_TEST_EXE) { exit 19 }; exit 0"#)
+        } else {
+            ["/bin/sh", "-c", r#"test -n "$PATH" && test -z "$BLOOD_JOBS" && test -z "$CRYPT_HOOK_TEST_EXE""#]
+        }
+        let result = outbound_hook_execute(argv, "{}", 5_000_000_000)
+        assert result.state == "ok" && result.exit_code == .Some(0)
+    }
+}

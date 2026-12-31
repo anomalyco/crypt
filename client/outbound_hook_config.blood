@@ -1,0 +1,129 @@
+/// Local, explicit executable-hook configuration. Unlike webhooks.json, this
+/// file can authorize program execution; never accept an agent/mail write here.
+namespace crypt
+
+pub const OUTBOUND_HOOK_FILE: str = "command-hooks.json"
+priv const OUTBOUND_HOOK_CONFIG_MAX: u64 = 65_536
+priv const OUTBOUND_HOOK_COUNT_MAX: u64 = 16
+priv const OUTBOUND_HOOK_ARG_MAX: u64 = 1024
+priv const OUTBOUND_HOOK_ARG_COUNT_MAX: u64 = 32
+
+@derive(Eq)
+pub struct OutboundHook {
+    name: str
+    account: str = ""
+    argv: Vec<str>
+}
+
+priv fn outbound_hook_config_text(s: str, max: u64) -> bool {
+    if s.len() > max { return false }
+    for c in s.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { return false }
+    }
+    true
+}
+
+priv fn outbound_hook_config_id(s: str, max: u64) -> bool {
+    s.len() > 0 && s.trim() == s && outbound_hook_config_text(s, max)
+}
+
+/// The executable itself must be a local fully-qualified program, never a
+/// PATH lookup, drive-relative path, UNC/namespace, ADS, or dot segment.
+priv fn outbound_hook_program_path_for(path: str, windows: bool) -> bool {
+    if !outbound_hook_config_id(path, OUTBOUND_HOOK_ARG_MAX) { return false }
+    if windows {
+        if path.len() < 4 || !paper.is_alpha(path.byte(0)) || path.byte(1) != ':' ||
+            (path.byte(2) != '\\' && path.byte(2) != '/') { return false }
+        // Explicit executable, not an implicitly interpreted .bat or .cmd file.
+        if !std.text.ascii_lower_str(path).ends_with(".exe") { return false }
+        let normalized = path[3..path.len()].clone().replace("\\", "/")
+        for seg in normalized.split("/") {
+            if seg == "" || seg == "." || seg == ".." || seg.ends_with(".") || seg.ends_with(" ") ||
+                seg.contains(":") || seg.contains("*") || seg.contains("?") || seg.contains("\"") ||
+                seg.contains("<") || seg.contains(">") || seg.contains("|") { return false }
+            let stem = std.text.ascii_lower_str(seg.split(".")[0])
+            if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" { return false }
+            if stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem.byte(3) >= '0' && stem.byte(3) <= '9' {
+                return false
+            }
+        }
+        return true
+    }
+    if !path.starts_with("/") || path.len() < 2 { return false }
+    for seg in path[1..path.len()].clone().split("/") {
+        if seg == "" || seg == "." || seg == ".." { return false }
+    }
+    true
+}
+
+/// Parse only supported outbound hooks. All entries (including disabled hooks)
+/// must validate, so an invalid file cannot leave a subset executable.
+pub fn outbound_hook_config_parse(text: str) -> Result<Vec<OutboundHook>, str> {
+    if text.len() > OUTBOUND_HOOK_CONFIG_MAX { return .Err("file exceeds 64 KiB") }
+    let root = std.json.decode_value_bytes(text, 16) catch { _ => return .Err("malformed JSON") }
+    if !mcpc_only(root, ["hooks"]) { return .Err("expected only a hooks array") }
+    let .List { items } = field(root, "hooks") else { return .Err("hooks must be an array") }
+    if items.len() > OUTBOUND_HOOK_COUNT_MAX { return .Err("too many hooks (maximum 16)") }
+    let hooks: Vec<OutboundHook> = []
+    let names: Vec<str> = []
+    for i in 0..items.len() {
+        let item = items.get(i)
+        if !mcpc_only(item, ["name", "on", "when", "run", "off"]) { return .Err("invalid hook fields") }
+        let .Str { value: name } = field(item, "name") else { return .Err("hook name must be a string") }
+        if !outbound_hook_config_id(name, 64) || names.contains(name) { return .Err("invalid or duplicate hook name") }
+        names.push(name.clone())
+        if mcpc_has(item, "on") {
+            let .List { items: on } = field(item, "on") else { return .Err("on must be an array") }
+            if on.len() != 1 { return .Err("only mail.arrived is supported") }
+            let .Str { value: event } = on.get(0) else { return .Err("invalid event") }
+            if event != "mail.arrived" { return .Err("only mail.arrived is supported") }
+        }
+        let account: str = ""
+        if mcpc_has(item, "when") {
+            let when = field(item, "when")
+            if !mcpc_only(when, ["account"]) { return .Err("only an account filter is supported") }
+            if mcpc_has(when, "account") {
+                let .Str { value: id } = field(when, "account") else { return .Err("account must be a string") }
+                if !outbound_hook_config_id(id, 128) { return .Err("invalid account filter") }
+                account = id.clone()
+            }
+        }
+        let run = field(item, "run")
+        if !mcpc_only(run, ["command"]) { return .Err("only command targets are supported") }
+        let .List { items: command } = field(run, "command") else { return .Err("command must be an argv array") }
+        if command.len() == 0 || command.len() > OUTBOUND_HOOK_ARG_COUNT_MAX { return .Err("invalid command length") }
+        let argv: Vec<str> = []
+        let arg_bytes: u64 = 0
+        for j in 0..command.len() {
+            let .Str { value: arg } = command.get(j) else { return .Err("command arguments must be strings") }
+            if !outbound_hook_config_text(arg, OUTBOUND_HOOK_ARG_MAX) { return .Err("invalid command argument") }
+            if j == 0 && !outbound_hook_program_path_for(arg, std.os.windows()) { return .Err("command must name an absolute local executable") }
+            arg_bytes += arg.len() + 1
+            if arg_bytes > 8192 { return .Err("command exceeds argument size limit") }
+            argv.push(arg.clone())
+        }
+        let off = false
+        if mcpc_has(item, "off") {
+            let .Bool { value } = field(item, "off") else { return .Err("off must be a boolean") }
+            off = value
+        }
+        if !off { hooks.push(OutboundHook { name: name.clone(), account, argv }) }
+    }
+    .Ok(hooks)
+}
+
+/// The read opens the exact file, refuses symlinks/reparse points and verifies
+/// current-owner privacy on that same handle. No file is ever written here.
+pub fn outbound_hook_config_load(profile_dir: str) -> Result<Vec<OutboundHook>, str> needs { NativeKeychain } {
+    if profile_dir == "" { return .Ok([]) }
+    let path = "${profile_dir}/${OUTBOUND_HOOK_FILE}"
+    let buf = std.bytes.Bytes.zeroed(OUTBOUND_HOOK_CONFIG_MAX)
+    let status: u32 = KC_OK
+    let n = NativeKeychain.hook_config_read(path, mut buf.slice_mut(0, OUTBOUND_HOOK_CONFIG_MAX), mut status)
+    if status == KC_MISSING { return .Ok([]) }
+    if status != KC_OK || n > OUTBOUND_HOOK_CONFIG_MAX {
+        return .Err("command-hooks.json must be a regular, owner-protected file (maximum 64 KiB)")
+    }
+    let text = std.text.from_utf8_slice(buf.view_range(0, n)) catch { _ => return .Err("command-hooks.json is not valid UTF-8") }
+    outbound_hook_config_parse(text)
+}

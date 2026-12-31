@@ -84,6 +84,8 @@ pub shareable extern service NativeKeychain {
     fn set_file(path: [u8]) -> u64 = "blood_crypt_kc_set_file"
     fn secret_file(mut out: [u8]) -> u64 = "blood_crypt_kc_secret_file"
     fn file_read(path: [u8], mut out: [u8], mut status: u32) -> u64 = "blood_crypt_kc_file_read"
+    fn hook_config_read(path: [u8], mut out: [u8], mut status: u32) -> u64 = "blood_crypt_hook_config_read"
+    fn hook_state_secure(profile_dir: [u8]) -> u32 = "blood_crypt_hook_state_secure"
     fn file_write(path: [u8], data: [u8]) -> u32 = "blood_crypt_kc_file_write"
     fn get(profile: [u8], service: [u8], account: [u8], interactive: u64, mut out: [u8], mut status: u32) -> u64 = "blood_crypt_kc_get"
     fn put(profile: [u8], service: [u8], account: [u8], data: [u8]) -> u32 = "blood_crypt_kc_put"

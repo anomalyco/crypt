@@ -6,15 +6,15 @@ Package {
     ffi: .Some { value: Ffi {
         symbols: ["blood_ui_post_event", "blood_crypt_*"]
         windows: Link {
-            c_sources: ["win/desktop.c", "win/pictures.c", "win/awaken.c", "win/secrets.c", "oauth_bundle.c", "extras.c", "win/polish.c"]
+            c_sources: ["win/desktop.c", "win/pictures.c", "win/awaken.c", "win/secrets.c", "oauth_bundle.c", "outbound_hook_path.c", "outbound_hook_spawn.c", "extras.c", "win/polish.c"]
             libs: ["comdlg32", "shell32", "user32", "ole32", "advapi32"]
         }
         linux: Link {
-            c_sources: ["linux/desktop.c", "linux/pictures.c", "linux/awaken.c", "linux/secrets.c", "oauth_bundle.c", "extras.c", "linux/polish.c"]
+            c_sources: ["linux/desktop.c", "linux/pictures.c", "linux/awaken.c", "linux/secrets.c", "oauth_bundle.c", "outbound_hook_path.c", "outbound_hook_spawn.c", "extras.c", "linux/polish.c"]
             libs: ["dl", "pthread"]
         }
         macos: Link {
-            c_sources: ["mac/desktop.m", "mac/pictures.m", "mac/consent.m", "mac/beacon.m", "mac/printing.m", "mac/printing_page.m", "mac/awaken.m", "mac/secrets.m", "oauth_bundle.c", "mac/login.m", "mac/contacts.m", "mac/quicklook.m", "mac/spell.m", "mac/polish.m"]
+            c_sources: ["mac/desktop.m", "mac/pictures.m", "mac/consent.m", "mac/beacon.m", "mac/printing.m", "mac/printing_page.m", "mac/awaken.m", "mac/secrets.m", "oauth_bundle.c", "outbound_hook_path.c", "outbound_hook_spawn.c", "mac/login.m", "mac/contacts.m", "mac/quicklook.m", "mac/spell.m", "mac/polish.m"]
             c_flags: ["-fobjc-arc"]
             frameworks: ["AppKit", "UniformTypeIdentifiers", "Network", "CoreGraphics", "ImageIO", "UserNotifications", "Security", "LocalAuthentication", "ServiceManagement", "Contacts", "Quartz"]
         }

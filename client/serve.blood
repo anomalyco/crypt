@@ -630,7 +630,7 @@ pub fn bind_embedded_service(profile_dir: str, port: u16, web_dir: str, no_web: 
 pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool, offline: bool, port: u16,
                   web_dir: str, no_web: bool, allow_hosts: Vec<str>,
                   hooks: bool, hooks_port: u16, tunnel: bool, tunnel_profile: str) -> u8
-    needs { NativeKeychain, provider.NativeMail, MailWake, std.sys.Env, std.sys.Fs, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Signals } {
+    needs { NativeOutboundHookProcess, NativeKeychain, provider.NativeMail, MailWake, std.sys.Env, std.sys.Fs, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Signals } {
     if !pool_has_worker_headroom() {
         std.sys.Stdio.eprintln("Not enough OS threads available to start the service worker (Linux cgroup pids.max must be at least 8).")
         return 1
@@ -700,10 +700,25 @@ pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool,
     let owner_nudge_tx = nudge_ch.sink()
     let run_idle = !demo && !offline
     let hooks_dir = if (hooks || want_hooks_listener) && reg_dir.len() > 0 { reg_dir.clone() } else { "" }
-    let code: u8 = scope(max_concurrency = 4) {
+    let hook_stop = std.sync.Channel.new<u8>(1)
+    let hook_notices = idle_mail_ch.sink()
+    let hook_start: Result<bool, str> = if !demo && !offline { outbound_hook_prepare(path, reg_dir) } else { .Ok(false) }
+    let hook_env: Option<Vec<str>> = if hook_start == .Ok(true) { outbound_hook_windows_env() } else { .Some(Vec.new<str>()) }
+    let hook_budget = pool_carrier_budget()
+    let code: u8 = scope(max_concurrency = 5) {
         let store = fork {
             provide { provider.NativeMailWire } {
                 try { server_owner(path, demo, auto_online, offline, logins, hooks_dir, commands, tx, idle_ctl_tx, idle_ev_ch, owner_nudge_tx, stop_ch)? } catch { sqlite.SqliteError { .. } => () }
+            }
+        }
+        let hook_worker = fork {
+            match hook_start {
+                .Ok(true) => {
+                    if hook_budget is .Some(n) && n < 5 { outbound_hook_warning("not enough worker threads", hook_notices, 0) }
+                    else { outbound_hook_loop(path, reg_dir, hook_stop, hook_notices, 0, hook_env) }
+                }
+                .Ok(false) => ()
+                .Err(reason) => outbound_hook_warning(reason, hook_notices, 0)
             }
         }
         let sig_task = fork {
@@ -742,13 +757,17 @@ pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool,
         stop_ch.close()
         requests.close()
         answers.close()
+        hook_stop.close()
         provider.NativeMail.cancel_all()
+        let _ = hook_worker.join()
         let _ = store.join()
         let _ = idler.join()
         let _ = sig_task.join()
         status
     }
     sig_stop.release()
+    hook_notices.release()
+    let _ = std.sync.Channel.into_vec(move hook_stop)
     sig_ans.release()
     sig_req.release()
     tx.release()

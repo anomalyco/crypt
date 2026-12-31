@@ -1,0 +1,310 @@
+/// Outbound command hooks read the durable unread-inbox arrival feed. Their cursor
+/// and receipts live in a separate database, so no child process owns the mail store.
+namespace crypt
+
+const OH_STATE_FILE: str = "command-hooks.sqlite3"
+const OH_TIMEOUT_NS: u64 = 15_000_000_000
+const OH_POLL_NS: i64 = 3_000_000_000
+const OH_STOP_CHECK_NS: i64 = 500_000_000
+
+pub struct OutboundArrival {
+    seq: i64 = 0
+    account: str = ""
+    conversation: str = ""
+    message: str = ""
+    time_ms: i64 = 0
+}
+
+fn oh_watermark(mut db: sqlite.Db) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    post.get_int(mut db, "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='arrivals'),0)", [])?
+}
+
+fn oh_next(mut db: sqlite.Db, after: i64, end: i64, account: str) -> Option<OutboundArrival>
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT a.seq,m.account,m.thread,m.id,a.arrived_ms
+        FROM arrivals a JOIN messages m ON m.rid=a.rid JOIN remotes r ON r.account=m.account
+        WHERE a.seq>?1 AND a.seq<=?2 AND (?3='' OR m.account=?3)
+        ORDER BY a.seq LIMIT 1")?
+    defer { let _ = try st.close() }
+    st.bind_int(1, after)?
+    st.bind_int(2, end)?
+    st.bind_text(3, account)?
+    if !st.step()? { return .None }
+    .Some(OutboundArrival { seq: st.int(0)?, account: st.text(1)?, conversation: st.text(2)?, message: st.text(3)?, time_ms: st.int(4)? })
+}
+
+pub fn outbound_hook_event(event: OutboundArrival, is_test: bool) -> str {
+    let out = post.Out.new()
+    out.obj()
+    out.field_text("event", "mail.arrived")
+    out.field_text("account", event.account)
+    out.field_text("conversation", event.conversation)
+    out.field_text("message", event.message)
+    out.field_int("time_ms", event.time_ms)
+    out.field_bool("test", is_test)
+    out.end_obj()
+    out.finish()
+}
+
+fn oh_init(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    db.exec("CREATE TABLE IF NOT EXISTS hook_cursor(name TEXT PRIMARY KEY, digest TEXT NOT NULL, seq INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS hook_run(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+            seq INTEGER NOT NULL, at_ms INTEGER NOT NULL, state TEXT NOT NULL, exit_code INTEGER, error TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS hook_run_name ON hook_run(name,id);")?
+}
+
+fn oh_digest(hook: OutboundHook) -> str {
+    let out = post.Out.new()
+    out.list()
+    out.text(hook.name)
+    out.text(hook.account)
+    for arg in hook.argv { out.text(arg) }
+    out.end_list()
+    post.sha256_hex(std.bytes.of_str(out.finish()))
+}
+
+/// A new or edited definition begins at the current high-water mark, never at
+/// the first stored message. An unchanged definition keeps its durable cursor.
+fn oh_reconcile(mut state: sqlite.Db, hooks: Vec<OutboundHook>, high: i64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    // Do not open a write transaction on an unchanged, non-rewound feed.
+    let changed = post.get_int(mut state, "SELECT count(*) FROM hook_cursor", [])? != hooks.len().to_i64()
+    for hook in hooks {
+        if !post.has_row(mut state, "SELECT 1 FROM hook_cursor WHERE name=?1 AND digest=?2 AND seq<=?3", [.Text(hook.name.clone()), .Text(oh_digest(hook)), .Int(high)])? { changed = true; break }
+    }
+    if !changed { return }
+    let names = post.Out.new()
+    names.list()
+    for hook in hooks { names.text(hook.name) }
+    names.end_list()
+    state.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try state.exec("ROLLBACK") }
+    post.exec(mut state, "DELETE FROM hook_cursor WHERE name NOT IN (SELECT value FROM json_each(?1))", [.Text(names.finish())])?
+    for hook in hooks {
+        post.exec(mut state, "INSERT INTO hook_cursor(name,digest,seq) VALUES(?1,?2,?3)
+            ON CONFLICT(name) DO UPDATE SET digest=excluded.digest,seq=excluded.seq WHERE digest!=excluded.digest OR seq>excluded.seq",
+            [.Text(hook.name.clone()), .Text(oh_digest(hook)), .Int(high)])?
+    }
+    state.exec("COMMIT")?
+}
+
+fn oh_cursor(mut state: sqlite.Db, hook: OutboundHook) -> i64 needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    post.get_int(mut state, "SELECT seq FROM hook_cursor WHERE name=?1 AND digest=?2", [.Text(hook.name.clone()), .Text(oh_digest(hook))])?
+}
+
+fn oh_advance(mut state: sqlite.Db, hook: OutboundHook, high: i64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    post.exec(mut state, "UPDATE hook_cursor SET seq=max(seq,?3) WHERE name=?1 AND digest=?2",
+        [.Text(hook.name.clone()), .Text(oh_digest(hook)), .Int(high)])?
+}
+
+/// Commit claim and cursor together before spawning. A crash may lose a run, but
+/// a command that might have started is never automatically repeated.
+fn oh_claim(mut state: sqlite.Db, hook: OutboundHook, event: OutboundArrival, now_ms: u64) -> i64
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    state.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try state.exec("ROLLBACK") }
+    post.exec(mut state, "UPDATE hook_cursor SET seq=?3 WHERE name=?1 AND digest=?2 AND seq<?3",
+        [.Text(hook.name.clone()), .Text(oh_digest(hook)), .Int(event.seq)])?
+    if state.changes() == 0 { state.exec("COMMIT")?; return 0 }
+    post.exec(mut state, "INSERT INTO hook_run(name,seq,at_ms,state,error) VALUES(?1,?2,?3,'uncertain','interrupted before result')",
+        [.Text(hook.name.clone()), .Int(event.seq), .UInt(now_ms)])?
+    let id = post.get_int(mut state, "SELECT last_insert_rowid()", [])?
+    state.exec("COMMIT")?
+    id
+}
+
+fn oh_finish(mut state: sqlite.Db, id: i64, result: OutboundHookResult)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let code = if result.exit_code is .Some(n) { sqlite.Value.Int(n) } else { sqlite.Value.Null }
+    post.exec(mut state, "UPDATE hook_run SET state=?2,exit_code=?3,error=?4 WHERE id=?1", [.Int(id), .Text(result.state.clone()), code, .Text(result.error.clone())])?
+    state.exec("DELETE FROM hook_run WHERE id NOT IN (SELECT id FROM hook_run ORDER BY id DESC LIMIT 200)")?
+}
+
+fn oh_report(mut state: sqlite.Db) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = state.prepare("SELECT name,at_ms,state,exit_code,error FROM hook_run ORDER BY id DESC LIMIT 200")?
+    defer { let _ = try st.close() }
+    let out = post.Out.new()
+    out.list()
+    while st.step()? {
+        out.obj()
+        out.field_text("name", st.text(0)?)
+        out.field_int("time_ms", st.int(1)?)
+        out.field_text("state", st.text(2)?)
+        if st.is_null(3)? { out.field_null("exit_code") } else { out.field_int("exit_code", st.int(3)?) }
+        out.field_text("error", st.text(4)?)
+        out.end_obj()
+    }
+    out.end_list()
+    out.finish()
+}
+
+/// Snapshot activation while the owner has not started sync. Missing databases
+/// are necessarily empty. On an unreadable database fail closed (no hooks).
+fn oh_start_watermark(path: str) -> Option<i64> needs { sqlite.SqliteSys, std.sys.Fs } {
+    let present = std.sys.Fs.exists(path) catch { _ => return .None }
+    if !present { return .Some(0) }
+    try {
+        let db = sqlite.Db.open_readonly(path)?
+        defer { sqlite.Db.close(move db) ?? () }
+        if !post.has_row(mut db, "SELECT 1 FROM sqlite_master WHERE name='arrivals'", [])? { return .Some(0) }
+        .Some(oh_watermark(mut db)?)
+    } catch { _ => .None }
+}
+
+/// Prepared once before mail owners can ingest new messages. No config, no state
+/// file and no worker: ordinary profiles keep their current behavior.
+pub fn outbound_hook_prepare(path: str, profile: str) -> Result<bool, str>
+    needs { NativeKeychain, sqlite.SqliteSys, std.sys.Fs } {
+    if profile == "" || path == ":memory:" { return .Ok(false) }
+    let loaded = outbound_hook_config_load(profile)
+    let state_path = "${profile}/${OH_STATE_FILE}"
+    let hooks = match loaded { .Ok(items) => items.clone(), .Err(_) => [] }
+    let existing = std.sys.Fs.exists(state_path) catch { _ => return .Err("Command hooks: state file is unavailable") }
+    if hooks.len() == 0 && !existing {
+        if loaded is .Err(reason) { return .Err(reason) }
+        return .Ok(false)
+    }
+    if NativeKeychain.hook_state_secure(profile) != KC_OK { return .Err("Command hooks: profile or state is not owner-protected") }
+    let .Some(high) = oh_start_watermark(path) else { return .Err("Command hooks: mail database is unavailable; no hooks run") }
+    try {
+        let state = sqlite.Db.open(state_path, .ReadWrite { create: true })?
+        defer { sqlite.Db.close(move state) ?? () }
+        oh_init(mut state)?
+        oh_reconcile(mut state, hooks, high)?
+    } catch { _ => return .Err("Command hooks: could not initialize private state; no hooks run") }
+    if loaded is .Err(reason) { return .Err(reason) }
+    .Ok(hooks.len() > 0)
+}
+
+pub fn outbound_hook_warning(reason: str, notices: std.sync.Sink<MailEvent>, host: u64) needs { std.sys.Stdio, MailWake } {
+    std.sys.Stdio.eprintln("Command hooks: ${reason}")
+    if host != 0 {
+        let out = post.Out.new()
+        out.obj()
+        out.field_text("type", "outbound_hook_warning")
+        out.field_text("message", "Command hooks disabled: check command-hooks.json or inboxctl command-hooks status.")
+        out.end_obj()
+        if notices.try_send(.Notice { frame: out.finish() }) is .Ok(_) {
+            let _ = MailWake.post(host, ui.engine.EV_TICK.to_u64(), 0, 0, 0)
+        }
+    }
+}
+
+/// Worker uses its own read-only mail connection and separate journal connection.
+/// No transaction, mail lock or owner channel is held while a child is active.
+pub fn outbound_hook_loop(path: str, profile: str, stop: std.sync.Channel<u8>, notices: std.sync.Sink<MailEvent>, host: u64, windows_env: Option<Vec<str>>)
+    needs { NativeOutboundHookProcess, NativeKeychain, sqlite.SqliteSys, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, MailWake } {
+    if NativeKeychain.hook_state_secure(profile) != KC_OK { outbound_hook_warning("profile or state is not owner-protected", notices, host); return }
+    let state = try { sqlite.Db.open("${profile}/${OH_STATE_FILE}", .ReadWrite { create: false })? } catch { _ => return }
+    defer { sqlite.Db.close(move state) ?? () }
+    let last_error = ""
+    while !stop.is_closed() {
+        if NativeKeychain.hook_state_secure(profile) != KC_OK { outbound_hook_warning("profile or state is not owner-protected", notices, host); return }
+        let progressed = false
+        let valid_config = true
+        let failed = try {
+            let mail = sqlite.Db.open_readonly(path)?
+            defer { sqlite.Db.close(move mail) ?? () }
+            let hooks = match outbound_hook_config_load(profile) {
+                .Ok(items) => items
+                .Err(reason) => {
+                    valid_config = false
+                    if reason != last_error { outbound_hook_warning(reason, notices, host); last_error = reason.clone() }
+                    []
+                }
+            }
+            // Capture the current feed only after loading a new definition:
+            // arrivals before that activation must not be replayed.
+            let high = oh_watermark(mut mail)?
+            oh_reconcile(mut state, hooks, high)?
+            for hook in hooks {
+                if stop.is_closed() { break }
+                // A definition revoked during a previous long run must not fire.
+                let .Ok(current) = outbound_hook_config_load(profile) else { break }
+                if current != hooks { break }
+                let cursor = oh_cursor(mut state, hook)?
+                if cursor >= high { continue }
+                if oh_next(mut mail, cursor, high, hook.account)? is .Some(event) {
+                    let id = oh_claim(mut state, hook, event, wall_ms())?
+                    if id > 0 {
+                        // Re-read the owner file and storage immediately before dispatch.
+                        let unchanged = match outbound_hook_config_load(profile) { .Ok(current) => current == hooks, .Err(_) => false }
+                        let result = if !stop.is_closed() && NativeKeychain.hook_state_secure(profile) == KC_OK && unchanged {
+                            progressed = true
+                            outbound_hook_execute_until(hook.argv, outbound_hook_event(event, false), OH_TIMEOUT_NS, stop, windows_env.clone())
+                        } else { OutboundHookResult { state: "cancelled", error: "hook definition or permission changed" } }
+                        oh_finish(mut state, id, result)?
+                    }
+                } else { oh_advance(mut state, hook, high)? }
+            }
+            false
+        } catch { _ => true }
+        if failed && last_error != "Command hooks: state or mail read failed" {
+            last_error = "Command hooks: state or mail read failed"
+            outbound_hook_warning(last_error, notices, host)
+        } else if !failed && valid_config { last_error = "" }
+        // Drain a real backlog immediately; idle iterations run only every three seconds.
+        if !progressed || failed {
+            // No file/ACL/SQLite I/O during the idle sleep. Check the stop signal
+            // in memory so shutdown need not wait the entire polling interval.
+            let remaining = OH_POLL_NS
+            while remaining > 0 && !stop.is_closed() {
+                let step = if remaining < OH_STOP_CHECK_NS { remaining } else { OH_STOP_CHECK_NS }
+                std.sys.Clock.sleep(std.time.Duration { ns: step })
+                remaining -= step
+            }
+        }
+    }
+}
+
+/// Local CLI only; the MCP catalog deliberately cannot write or invoke commands.
+pub fn outbound_hook_cli(profile: str, args: Vec<str>) -> u8
+    needs { NativeOutboundHookProcess, NativeKeychain, sqlite.SqliteSys, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let hooks = match outbound_hook_config_load(profile) { .Ok(items) => items, .Err(reason) => { std.sys.Stdio.eprintln(reason); return 1 } }
+    if args.len() == 1 && args[0] == "status" {
+        let out = post.Out.new()
+        out.obj()
+        out.key("hooks")
+        out.list()
+        for hook in hooks { out.text(hook.name) }
+        out.end_list()
+        out.key("runs")
+        let runs = "[]"
+        let path = "${profile}/${OH_STATE_FILE}"
+        let exists = std.sys.Fs.exists(path) catch { _ => { std.sys.Stdio.eprintln("Command hooks: state file is unavailable"); return 1 } }
+        if exists {
+            if NativeKeychain.hook_state_secure(profile) != KC_OK { std.sys.Stdio.eprintln("Command hooks: profile or state is not owner-protected"); return 1 }
+            runs = try {
+                let db = sqlite.Db.open_readonly(path)?
+                defer { sqlite.Db.close(move db) ?? () }
+                oh_report(mut db)?
+            } catch { _ => { std.sys.Stdio.eprintln("Command hooks: could not read run history"); return 1 } }
+        }
+        out.raw(runs)
+        out.end_obj()
+        let _ = try std.sys.Stdio.write_out("${out.finish()}\n")
+        return 0
+    }
+    if args.len() == 2 && args[0] == "test" {
+        for hook in hooks {
+            if hook.name != args[1] { continue }
+            let event = outbound_hook_event(OutboundArrival { account: if hook.account != "" { hook.account.clone() } else { "sample" }, conversation: "sample-conversation", message: "sample-message", time_ms: wall_ms().to_i64() }, true)
+            let result = outbound_hook_execute(hook.argv, event, OH_TIMEOUT_NS)
+            let out = post.Out.new()
+            out.obj()
+            out.field_text("state", result.state)
+            out.field_text("error", result.error)
+            if result.exit_code is .Some(n) { out.field_int("exit_code", n) } else { out.field_null("exit_code") }
+            out.key("event")
+            out.raw(event)
+            out.end_obj()
+            let _ = try std.sys.Stdio.write_out("${out.finish()}\n")
+            return if result.state == "ok" { 0 } else { 1 }
+        }
+        std.sys.Stdio.eprintln("No such command hook")
+        return 1
+    }
+    std.sys.Stdio.eprintln("usage: inboxctl command-hooks status | test NAME")
+    2
+}

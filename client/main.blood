@@ -14,7 +14,7 @@ fn svc_ro_path(l: Launch, b: Backend, tight_ro: bool) -> str {
 }
 
 priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window) -> u8
-    needs { provider.NativeMail, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    needs { NativeOutboundHookProcess, provider.NativeMail, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     if !pool_has_worker_headroom() {
         std.sys.Stdio.eprintln("Not enough OS threads available to start the mailbox worker (Linux cgroup pids.max must be at least 8).")
         return 1u8
@@ -87,10 +87,28 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
     let mail_path = if b is .Local { path, .. } && cache != "" { path.clone() } else { "" }
     // Fork the mailbox owner first so constrained carrier pools cannot starve it behind
     // idle snapshot or photo consumers.
-    let code: u8 = scope(max_concurrency = 8) {
+    let hook_path = match b {
+        .Local { path, demo } => if (l.mode is .Window) && !demo && !l.read_only && !l.offline { path.clone() } else { "" }
+        _ => ""
+    }
+    let hook_stop = std.sync.Channel.new<u8>(1)
+    let hook_notices = events.sink()
+    let hook_start: Result<bool, str> = if hook_path != "" { outbound_hook_prepare(hook_path, svc_dir) } else { .Ok(false) }
+    let hook_env: Option<Vec<str>> = if hook_start == .Ok(true) { outbound_hook_windows_env() } else { .Some(Vec.new<str>()) }
+    let code: u8 = scope(max_concurrency = 9) {
         let worker = fork {
             provide { provider.NativeMailWire } {
                 serve_mail_with_idle(b, logins, auto_online, commands, replies, host, mode, ro, idle_ctl_tx, idle_ev_ch, embed_svc, svc_ans_tx)
+            }
+        }
+        let hook_worker = fork {
+            match hook_start {
+                .Ok(true) => {
+                    if budget is .Some(n) && n < 9 { outbound_hook_warning("not enough worker threads", hook_notices, host) }
+                    else { outbound_hook_loop(hook_path, svc_dir, hook_stop, hook_notices, host, hook_env) }
+                }
+                .Ok(false) => ()
+                .Err(reason) => outbound_hook_warning(reason, hook_notices, host)
             }
         }
         let reader_worker = fork {
@@ -156,7 +174,9 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
         known.close()
         ntx.close()
         nreplies.close()
+        hook_stop.close()
         provider.NativeMail.cancel_all()
+        let _ = hook_worker.join()
         let _ = reader_worker.join()
         let _ = worker.join()
         let _ = svc_fwd.join()
@@ -167,6 +187,8 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
         let _ = bg.join()
         result
     }
+    hook_notices.release()
+    let _ = std.sync.Channel.into_vec(move hook_stop)
     fetch.release()
     delivered.release()
     look.release()
@@ -203,7 +225,7 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
 }
 
 fn start_client(l: Launch, b: Backend) -> u8
-    needs { provider.NativeMail, provider.MailWire, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals } {
+    needs { NativeOutboundHookProcess, provider.NativeMail, provider.MailWire, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals } {
     if l.mode is .Pull | .Flush {
         let .Local { path, .. } = b else { return 2 }
         return provider_run(path, l.mode is .Pull, l.retry)
@@ -372,7 +394,7 @@ pub fn pool_has_worker_headroom() -> bool needs { std.sys.Fs } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys,
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys, NativeOutboundHookProcess,
               provider.NativeMail, provider.NativeMailWire } {
         if ctl_should_run() { return ctl_main() }
         let .Some(l) = parse_launch() else { usage(); return 2 }

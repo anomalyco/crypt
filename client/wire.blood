@@ -2582,6 +2582,8 @@ pub fn wire_notice(mut s: Shell, frame: str) {
         if !(change is .Null) { wire_changed(mut s, change, false) }
     } else if kind == "refresh_required" {
         wire_changed(mut s, std.json.Value.Null, true)
+    } else if kind == "outbound_hook_warning" {
+        s.say("Command hooks disabled: check command-hooks.json or inboxctl command-hooks status.", .Warn, "", .Nothing, 10000)
     } else if kind == "outgoing" {
         wire_outgoing(mut s, field(root, "change"))
     } else if kind == "draft" {

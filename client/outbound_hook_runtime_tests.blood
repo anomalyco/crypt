@@ -1,0 +1,267 @@
+namespace crypt
+
+const OH_TEST_NOW: u64 = 1_800_000_000_000
+
+fn oh_test_account(mut db: sqlite.Db, id: str, imap: bool) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, post.Fault } {
+    let _ = post.account_put(mut db, post.Remote {
+        account: id.clone(), kind: if imap { .Imap } else { .Gmail }, address: "me@example.invalid", owner: "me@example.invalid", name: id.clone(),
+        imap: if imap { post.Endpoint { host: "imap.example.invalid", port: 993, user: "u" } } else { post.Endpoint {} },
+    }, OH_TEST_NOW)?
+    let _ = post.sy_places(mut db, id, [post.Place { key: "INBOX", remote: "INBOX", role: .Inbox, name: "Inbox" }, post.Place { key: "SENT", remote: "SENT", role: .Sent, name: "Sent" }], true, OH_TEST_NOW)?
+}
+
+fn oh_test_deliver(mut db: sqlite.Db, account: str, imap: bool, key: str, uid: u32, own: bool, unread: bool, complete: bool) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, post.Fault } {
+    let _ = post.sy_apply(mut db, post.SyncBatch {
+        account: account.clone(), place: if imap { "INBOX" } else { "" }, validity: if imap { 1u32 } else { 0u32 },
+        items: [.Mail { mail: post.SyncMail { key: key.clone(), uid, mid: "${key}@example.invalid", thread: key.clone(), sender: "Fixture", address: if own { "me@example.invalid" } else { "sender@example.invalid" },
+            to: "me@example.invalid", subject: "private subject", text: "private body", date: OH_TEST_NOW.to_i64(), unread, places: if imap { [] } else { ["INBOX"] }
+        } }], end: if complete { .Complete { checkpoint: "caught-up" } } else { .Open },
+    }, OH_TEST_NOW)?
+}
+
+test "outbound hooks only consider eligible new Gmail and IMAP arrivals and claim a request once" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let state = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move state) ?? () }
+        oh_init(mut state)?
+        oh_test_account(mut db, "gmail", false)?
+        oh_test_account(mut db, "imap", true)?
+        oh_test_deliver(mut db, "gmail", false, "initial-g", 0, false, true, true)?
+        oh_test_deliver(mut db, "imap", true, "initial-i", 1, false, true, true)?
+        assert oh_watermark(mut db)? == 0
+        oh_test_deliver(mut db, "gmail", false, "old", 0, false, true, false)?
+        let hook = OutboundHook { name: "notify", account: "gmail", argv: ["/absolute/fixture"] }
+        let high = oh_watermark(mut db)?
+        assert high > 0
+        oh_reconcile(mut state, [hook.clone()], high)?
+        // A nested BEGIN would fail. Unchanged idle reconciliation must be read-only.
+        state.exec("BEGIN IMMEDIATE")?
+        oh_reconcile(mut state, [hook.clone()], high)?
+        state.exec("ROLLBACK")?
+        assert oh_cursor(mut state, hook)? == high
+        oh_test_deliver(mut db, "imap", true, "new-i", 2, false, true, false)?
+        oh_test_deliver(mut db, "gmail", false, "new-g", 0, false, true, false)?
+        oh_test_deliver(mut db, "gmail", false, "self", 0, true, true, false)?
+        oh_test_deliver(mut db, "gmail", false, "read", 0, false, false, false)?
+        // The Gmail journal can contain a sent-only message, and search fetches
+        // historical mail directly. Neither becomes an eligible arrival.
+        let _ = post.sy_apply(mut db, post.SyncBatch { account: "gmail", place: "", items: [.Mail { mail: post.SyncMail { key: "sent-only", mid: "sent-only@example.invalid", thread: "sent-only", sender: "Fixture", address: "me@example.invalid", date: OH_TEST_NOW.to_i64(), unread: true, places: ["SENT"] } }], end: .Open }, OH_TEST_NOW)?
+        let _ = post.sy_apply(mut db, post.SyncBatch { account: "gmail", place: "", targeted: true, items: [.Mail { mail: post.SyncMail { key: "targeted-old", mid: "targeted-old@example.invalid", thread: "targeted-old", sender: "Fixture", address: "sender@example.invalid", date: OH_TEST_NOW.to_i64(), unread: true, places: ["INBOX"] } }], end: .Open }, OH_TEST_NOW)?
+        let end = oh_watermark(mut db)?
+        assert end == high + 2
+        let .Some(event) = oh_next(mut db, high, end, "gmail")? else { assert false; return }
+        assert event.message == "new-g" && event.account == "gmail"
+        let .Some(ievent) = oh_next(mut db, high, end, "imap")? else { assert false; return }
+        assert ievent.message == "new-i"
+        let json = outbound_hook_event(event, false)
+        assert json.contains("\"test\":false") && json.contains("\"event\":\"mail.arrived\"")
+        assert !json.contains("private subject") && !json.contains("private body") && !json.contains("@example.invalid")
+        assert outbound_hook_event(event, true).contains("\"test\":true")
+        let id = oh_claim(mut state, hook, event, OH_TEST_NOW)?
+        assert id > 0
+        // Restart/reconcile unchanged config cannot replay the claimed event; uncertain is durable.
+        oh_reconcile(mut state, [hook.clone()], end)?
+        assert oh_cursor(mut state, hook)? == event.seq
+        assert oh_claim(mut state, hook, event, OH_TEST_NOW)? == 0
+        assert oh_report(mut state)?.contains("uncertain")
+        oh_finish(mut state, id, OutboundHookResult { state: "exit_error", exit_code: .Some(7), error: "exit" })?
+        assert oh_report(mut state)?.contains("\"exit_code\":7")
+        assert oh_next(mut db, event.seq, end, "gmail")? is .None
+        let changed = OutboundHook { name: "notify", account: "imap", argv: ["/absolute/other"] }
+        oh_reconcile(mut state, [changed.clone()], end)?
+        assert oh_cursor(mut state, changed)? == end
+        // A replaced mail database can move the feed watermark backwards;
+        // never replay its old rows or suppress all of its new arrivals.
+        oh_reconcile(mut state, [changed.clone()], 0)?
+        assert oh_cursor(mut state, changed)? == 0
+        oh_reconcile(mut state, [], end)?
+        assert post.get_int(mut state, "SELECT count(*) FROM hook_cursor", [])? == 0
+    }
+}
+
+
+test "outbound command hooks refuse MCP configuration and test calls" {
+    provide { NativeKeychain, std.sys.Host } {
+        let work = std.sync.Channel.new<Work>(1)
+        let results = std.sync.Channel.new<MailEvent>(1)
+        let tx = work.sink()
+        for tool in ["upsert_hook", "remove_hook", "set_hooks", "test_hook", "list_hooks", "hook_runs"] {
+            let answer = mcp_catalog_call(tx, results, McpConfig {}, tool, json_value("{}"))
+            assert answer is .Unknown
+            assert mcp_tool_tier(tool) is .None
+        }
+        assert work.len() == 0
+        tx.release()
+        work.close()
+        results.close()
+        let _ = std.sync.Channel.into_vec(move work)
+        let _ = std.sync.Channel.into_vec(move results)
+    }
+}
+
+fn oh_test_state_cursor(path: str, hook: OutboundHook) -> i64 needs { sqlite.SqliteSys } {
+    try {
+        let state = sqlite.Db.open_readonly(path)?
+        defer { sqlite.Db.close(move state) ?? () }
+        oh_cursor(mut state, hook)?
+    } catch { _ => -1 }
+}
+
+fn oh_test_state_count(path: str, table: str) -> i64 needs { sqlite.SqliteSys } {
+    try {
+        let state = sqlite.Db.open_readonly(path)?
+        defer { sqlite.Db.close(move state) ?? () }
+        post.get_int(mut state, if table == "hook_run" { "SELECT count(*) FROM hook_run" } else { "SELECT count(*) FROM hook_cursor" }, [])?
+    } catch { _ => -1 }
+}
+
+/// The actual worker reads the same durable feed, invokes the configured program,
+/// and records its outcome. No real account or external network is involved.
+test "outbound hooks actual worker delivers stdin and advances persisted cursor" {
+    provide { NativeKeychain, NativeOutboundHookProcess, MailWake, sqlite.SqliteSys, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = mcp_test_dir("outbound_hook_worker")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = "${dir}/mail.sqlite3"
+        let received = "${dir}/received.json"
+        let db = sqlite.Db.open(path, .ReadWrite { create: true })?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        oh_test_account(mut db, "gmail", false)?
+        oh_test_deliver(mut db, "gmail", false, "initial", 0, false, true, true)?
+        oh_test_deliver(mut db, "gmail", false, "old", 0, false, true, false)?
+        let argv = outbound_hook_test_copy_argv(received)
+        let cfg = "{\"hooks\":[{\"name\":\"notify\",\"when\":{\"account\":\"gmail\"},\"run\":{\"command\":${std.json.encode(argv)}}}]}"
+        assert NativeKeychain.file_write("${dir}/${OUTBOUND_HOOK_FILE}", cfg) == KC_OK
+        assert outbound_hook_prepare(path, dir) == .Ok(true)
+        let notices = std.sync.Channel.new<MailEvent>(1)
+        let sink = notices.sink()
+        let stop = std.sync.Channel.new<u8>(1)
+        let hook_env = outbound_hook_windows_env()
+        scope {
+            let worker = fork { outbound_hook_loop(path, dir, stop, sink, 0, hook_env.clone()) }
+            let delivered = try { oh_test_deliver(mut db, "gmail", false, "actual-m", 0, false, true, false)?; true } catch { _ => false }
+            let observed = false
+            for _ in 0..100 {
+                if (std.sys.Fs.exists(received) ?? false) {
+                    let text = std.sys.Fs.read_text(received) catch { _ => "" }
+                    if text.contains("\"message\":\"actual-m\"") { observed = true; break }
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+            }
+            stop.close()
+            let _ = worker.join()
+            assert observed && delivered
+        }
+        sink.release()
+        let _ = std.sync.Channel.into_vec(move notices)
+        let _ = std.sync.Channel.into_vec(move stop)
+        let text = std.sys.Fs.read_text(received)?
+        assert text.contains("\"account\":\"gmail\"") && !text.contains("private body") && !text.contains("private subject")
+        assert outbound_hook_prepare(path, dir) == .Ok(true)
+        let state_path = "${dir}/${OH_STATE_FILE}"
+        let .Ok(hooks) = outbound_hook_config_load(dir) else { assert false; return }
+        assert oh_test_state_cursor(state_path, hooks[0]) == (oh_watermark(mut db) ?? -1)
+        assert oh_test_state_count(state_path, "hook_run") == 1
+        // Restart the actual worker. Existing receipt and cursor must not replay.
+        let more = std.sync.Channel.new<MailEvent>(1)
+        let more_sink = more.sink()
+        let again = std.sync.Channel.new<u8>(1)
+        scope {
+            let worker = fork { outbound_hook_loop(path, dir, again, more_sink, 0, hook_env.clone()) }
+            std.sys.Clock.sleep(std.time.Duration { ns: 3_600_000_000 })
+            let no_replay = oh_test_state_count(state_path, "hook_run") == 1
+            // Invalid configuration disables even formerly-valid hooks; a new
+            // activation must skip arrivals that were made during the gap.
+            let invalid = NativeKeychain.file_write("${dir}/${OUTBOUND_HOOK_FILE}", "{invalid") == KC_OK
+            let dropped = false
+            for _ in 0..80 {
+                if oh_test_state_count(state_path, "hook_cursor") == 0 { dropped = true; break }
+                std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+            }
+            let gap = try { oh_test_deliver(mut db, "gmail", false, "while-invalid", 0, false, true, false)?; true } catch { _ => false }
+            let high = oh_watermark(mut db) ?? -1
+            let restored = NativeKeychain.file_write("${dir}/${OUTBOUND_HOOK_FILE}", cfg) == KC_OK
+            let reset = false
+            for _ in 0..80 {
+                if oh_test_state_cursor(state_path, hooks[0]) == high { reset = true; break }
+                std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+            }
+            let delivered = try {
+                // A burst drains as a backlog instead of waiting one idle interval per event.
+                oh_test_deliver(mut db, "gmail", false, "after-restart", 0, false, true, false)?
+                oh_test_deliver(mut db, "gmail", false, "burst-next", 0, false, true, false)?
+                true
+            } catch { _ => false }
+            let observed = false
+            for _ in 0..100 {
+                let text = std.sys.Fs.read_text(received) catch { _ => "" }
+                if text.contains("\"message\":\"burst-next\"") && oh_test_state_count(state_path, "hook_run") == 3 { observed = true; break }
+                std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+            }
+            again.close()
+            let _ = worker.join()
+            assert no_replay && invalid && dropped && gap && restored && reset && delivered && observed
+        }
+        more_sink.release()
+        let _ = std.sync.Channel.into_vec(move more)
+        let _ = std.sync.Channel.into_vec(move again)
+        assert outbound_hook_cli(dir, ["test", "notify"]) == 0
+        assert std.sys.Fs.read_text(received)?.contains("\"test\":true")
+        assert oh_test_state_count(state_path, "hook_run") == 3
+    }
+}
+
+
+test "outbound hooks keep another account syncing while a long command runs" {
+    provide { NativeKeychain, NativeOutboundHookProcess, MailWake, sqlite.SqliteSys, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = mcp_test_dir("outbound_hook_slow")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = "${dir}/mail.sqlite3"
+        let state_path = "${dir}/${OH_STATE_FILE}"
+        let db = sqlite.Db.open(path, .ReadWrite { create: true })?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        oh_test_account(mut db, "gmail", false)?
+        oh_test_account(mut db, "imap", true)?
+        oh_test_deliver(mut db, "gmail", false, "initial-g", 0, false, true, true)?
+        oh_test_deliver(mut db, "imap", true, "initial-i", 1, false, true, true)?
+        let argv = outbound_hook_test_sleep_argv(30_000)
+        assert NativeKeychain.file_write("${dir}/${OUTBOUND_HOOK_FILE}", "{\"hooks\":[{\"name\":\"slow\",\"when\":{\"account\":\"gmail\"},\"run\":{\"command\":${std.json.encode(argv)}}}]}") == KC_OK
+        assert outbound_hook_prepare(path, dir) == .Ok(true)
+        let notices = std.sync.Channel.new<MailEvent>(1)
+        let sink = notices.sink()
+        let stop = std.sync.Channel.new<u8>(1)
+        let hook_env = outbound_hook_windows_env()
+        scope {
+            let worker = fork { outbound_hook_loop(path, dir, stop, sink, 0, hook_env.clone()) }
+            let delivered = try { oh_test_deliver(mut db, "gmail", false, "start-slow", 0, false, true, false)?; true } catch { _ => false }
+            let running = false
+            for _ in 0..100 {
+                let active = try {
+                    let state = sqlite.Db.open_readonly(state_path)?
+                    defer { sqlite.Db.close(move state) ?? () }
+                    post.get_int(mut state, "SELECT count(*) FROM hook_run WHERE state='uncertain'", [])? > 0
+                } catch { _ => false }
+                if active { running = true; break }
+                std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+            }
+            let other = try {
+                oh_test_deliver(mut db, "imap", true, "during-hook", 2, false, true, false)?
+                post.has_row(mut db, "SELECT 1 FROM messages WHERE account='imap' AND id='during-hook'", [])?
+            } catch { _ => false }
+            stop.close()
+            let _ = worker.join()
+            assert delivered && running && other
+        }
+        sink.release()
+        let _ = std.sync.Channel.into_vec(move notices)
+        let _ = std.sync.Channel.into_vec(move stop)
+        let state = sqlite.Db.open_readonly(state_path)?
+        defer { sqlite.Db.close(move state) ?? () }
+        assert post.get_int(mut state, "SELECT count(*) FROM hook_run", [])? == 1
+        assert oh_report(mut state)?.contains("cancelled")
+    }
+}

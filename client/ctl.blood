@@ -11,6 +11,7 @@ priv const CTL_USAGE: str = "usage: inboxctl [--profile PATH] COMMAND
   service status | stop                          Inspect or stop the profile's service
   hooks list | add | set-secret | remove | worker | tunnel
                                                  Manage Resend, Cloudflare Email, and Nightmail webhooks
+  command-hooks status | test NAME               Inspect local command hooks or send a synthetic event
   contacts list | add | remove | import | export | carddav | sync-macos
                                                  Manage local contacts, .vcf files, CardDAV, and Apple Contacts
   directory                                      Print profile directory (JSON)
@@ -1388,7 +1389,7 @@ priv fn ctl_mail(profile: str, args: Vec<str>) -> u8
 
 /// Entry point for `inboxctl` / `--ctl`.
 pub fn ctl_main() -> u8
-    needs { NativeKeychain, NativeBg, provider.NativeMail, provider.MailWire, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals } {
+    needs { NativeOutboundHookProcess, NativeKeychain, NativeBg, provider.NativeMail, provider.MailWire, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals } {
     let raw = std.os.args()
     let idx: u64 = 0
     if idx < raw.len() && raw[idx] == "--ctl" { idx += 1 }
@@ -1429,6 +1430,7 @@ pub fn ctl_main() -> u8
 
     if verb == "agents" { return ctl_agents(profile, rest) }
     if verb == "hooks" { return ctl_hooks(profile, rest) }
+    if verb == "command-hooks" { return outbound_hook_cli(profile, rest) }
     if verb == "contacts" { return ctl_contacts(profile, rest) }
     if verb == "service" { return ctl_service(profile, rest) }
     if verb == "migrate" { return ctl_migrate(profile, rest) }

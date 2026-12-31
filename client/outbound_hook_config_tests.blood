@@ -1,0 +1,151 @@
+namespace crypt
+
+priv fn outbound_hook_test_config(exe: str) -> str {
+    "{\"hooks\":[{\"name\":\"notify\",\"on\":[\"mail.arrived\"],\"when\":{\"account\":\"work\"},\"run\":{\"command\":[${std.json.encode(exe)},\"literal $ ;\",\"\"]}}]}"
+}
+
+test "outbound hook configuration accepts only explicit local command argv" {
+    let exe = if std.os.windows() { "C:\\Tools\\notify.exe" } else { "/usr/local/bin/notify" }
+    let .Ok(hooks) = outbound_hook_config_parse(outbound_hook_test_config(exe)) else { assert false; return }
+    assert hooks.len() == 1
+    assert hooks[0].name == "notify" && hooks[0].account == "work"
+    assert hooks[0].argv == [exe, "literal $ ;", ""]
+    assert outbound_hook_config_parse("{\"hooks\":[]}") == .Ok([])
+    assert outbound_hook_program_path_for("C:\\Tools\\notify.exe", true)
+    assert !outbound_hook_program_path_for("C:notify.exe", true)
+    assert !outbound_hook_program_path_for("C:\\Tools\\..\\notify.exe", true)
+    assert !outbound_hook_program_path_for("C:\\Tools\\notify.cmd", true)
+    assert !outbound_hook_program_path_for("\\\\server\\share\\notify.exe", true)
+    assert !outbound_hook_program_path_for("C:\\Tools\\notify.exe:evil.exe", true)
+    assert !outbound_hook_program_path_for("C:\\Tools\\con.exe", true)
+    assert !outbound_hook_program_path_for("/usr/bin/../notify", false)
+    assert !outbound_hook_program_path_for("//server/notify", false)
+    assert !outbound_hook_program_path_for("notify", false)
+    assert outbound_hook_program_path_for("/usr/local/bin/notify", false)
+}
+
+test "outbound hook configuration fails the entire file on unsupported or ambiguous input" {
+    for bad in ["{}", "[]", "{\"hooks\":[] , \"hooks\":[]}", "{\"hooks\":[{\"name\":\"a\",\"run\":{\"url\":\"https://example.invalid\"}}]}",
+        "{\"hooks\":[{\"name\":\"a\",\"on\":[\"mail.sent\"],\"run\":{\"command\":[\"/bin/true\"]}}]}",
+        "{\"hooks\":[{\"name\":\"a\",\"when\":{\"from\":\"x\"},\"run\":{\"command\":[\"/bin/true\"]}}]}",
+        "{\"hooks\":[{\"name\":\"a\",\"off\":true,\"run\":{\"command\":[\"relative\"]}}]}",
+        "{\"hooks\":[{\"name\":\"a\",\"name\":\"b\",\"run\":{\"command\":[\"/bin/true\"]}}]}",
+        "{\"hooks\":[{\"name\":\"a\",\"run\":{\"command\":\"/bin/true\"}}]}",
+        "{\"hooks\":[{\"name\":\"a\",\"when\":{\"account\":\"\"},\"run\":{\"command\":[\"/bin/true\"]}}]}"
+    ] { assert outbound_hook_config_parse(bad) is .Err(_) }
+    let exe = if std.os.windows() { "C:\\Tools\\notify.exe" } else { "/usr/local/bin/notify" }
+    let command = std.json.encode(exe)
+    let item = "{\"name\":\"a\",\"run\":{\"command\":[${command}]}}"
+    assert outbound_hook_config_parse("{\"hooks\":[${item},${item}]}") is .Err(_)
+    assert outbound_hook_config_parse("{\"hooks\":[{\"name\":\"a\",\"off\":true,\"run\":{\"command\":[${command}]}}]}") == .Ok([])
+    assert outbound_hook_config_parse("{\"hooks\":[${item},{\"name\":\"b\",\"run\":{\"command\":[${command},\"\\u0000\"]}}]}") is .Err(_)
+}
+
+test "outbound hook configuration reads only private files and leaves malformed content unchanged" {
+    provide { std.sys.Host, NativeKeychain } {
+        let dir = mcp_test_dir("outbound_hook_config")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = "${dir}/${OUTBOUND_HOOK_FILE}"
+        assert outbound_hook_config_load(dir) == .Ok([])
+        // A 0.1 profile can still have a legacy incompatible file. Ignore it verbatim.
+        let legacy = "${dir}/hooks.json"
+        let legacy_text = "{\"hooks\":[{\"name\":\"old\",\"by\":\"agent\"}]}"
+        assert NativeKeychain.file_write(legacy, legacy_text) == KC_OK
+        assert outbound_hook_config_load(dir) == .Ok([])
+        assert std.sys.Fs.read_text(legacy)? == legacy_text
+        // The old managed schema is deliberately not accepted in the new file.
+        assert outbound_hook_config_parse("{\"hooks\":[],\"allow_managed\":[\"agent\"]}") is .Err(_)
+        if std.os.windows() {
+            // Ordinary file creation inherits the profile's default ACL, unlike
+            // NativeKeychain.file_write which creates an explicit private DACL.
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384u32)?
+            let _ = try std.sys.Fs.write_all(fd, b"{\"hooks\":[]}")
+            let _ = try std.sys.Fs.close(move fd)
+            assert outbound_hook_config_load(dir) == .Ok([])
+            let _ = try std.sys.Fs.remove(path)
+        }
+        let malformed = "{bad json"
+        assert NativeKeychain.file_write(path, malformed) == KC_OK
+        assert outbound_hook_config_load(dir) is .Err(_)
+        assert std.sys.Fs.read_text(path)? == malformed
+        let exe = if std.os.windows() { "C:\\Tools\\notify.exe" } else { "/usr/local/bin/notify" }
+        assert NativeKeychain.file_write(path, outbound_hook_test_config(exe)) == KC_OK
+        let .Ok(hooks) = outbound_hook_config_load(dir) else { assert false; return }
+        assert hooks.len() == 1
+        if !std.os.windows() {
+            let _ = try std.sys.Fs.remove(path)
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 420u32)?
+            let _ = try std.sys.Fs.write_all(fd, b"{\"hooks\":[]}")
+            let _ = try std.sys.Fs.close(move fd)
+            // open_mode_os is masked by umask; explicitly make this synthetic fixture loose.
+            let chmod = std.sys.Process.run_status(std.sys.argv_command(["/bin/chmod", "0644", path.clone()]))?
+            assert chmod.status is .Code { code: 0 }
+            assert (std.sys.Fs.stat(path)?.mode & 63u16) != 0u16
+            assert outbound_hook_config_load(dir) is .Err(_)
+            let _ = try std.sys.Fs.remove(path)
+            let target = "${dir}/safe.json"
+            assert NativeKeychain.file_write(target, "{\"hooks\":[]}") == KC_OK
+            let link = std.sys.Process.run_status(std.sys.argv_command(["/bin/ln", "-s", target, path.clone()]))?
+            assert link.status is .Code { code: 0 }
+            assert outbound_hook_config_load(dir) is .Err(_)
+        }
+    }
+}
+
+test "outbound hook configuration state rejects loose files links and unsafe profile ancestors" {
+    provide { std.sys.Host, NativeKeychain } {
+        if std.os.windows() {
+            // Ordinary inherited owner/SYSTEM/Admin profile DACLs are accepted.
+            // The test runner may also provide a synthetic unsafe DELETE_CHILD ancestor.
+            let profile = mcp_test_dir("outbound_hook_state_win")
+            defer { let _ = try std.sys.Fs.remove_tree(profile) }
+            assert NativeKeychain.hook_state_secure(profile) == KC_OK
+            let bad = std.sys.Env.var("CRYPT_HOOK_TEST_BAD_PROFILE") ?? ""
+            if bad != "" { assert NativeKeychain.hook_state_secure(bad) == KC_DENIED }
+            return
+        }
+        let parent = mcp_test_dir("outbound_hook_state")
+        defer { let _ = try std.sys.Fs.remove_tree(parent) }
+        let profile = "${parent}/profile"
+        std.sys.Fs.create_dir_mode(profile, 448u32)?
+        if std.os.macos() {
+            // Match the stock home/Library deny-delete ACL on our synthetic ancestor.
+            let acl = std.sys.Process.run_status(std.sys.argv_command(["/bin/chmod", "+a", "everyone deny delete", parent.clone()]))?
+            defer { let _ = try std.sys.Process.run_status(std.sys.argv_command(["/bin/chmod", "-a", "everyone deny delete", parent.clone()])) }
+            assert acl.status is .Code { code: 0 }
+            assert NativeKeychain.file_write("${profile}/${OUTBOUND_HOOK_FILE}", "{\"hooks\":[]}") == KC_OK
+            assert outbound_hook_config_load(profile) == .Ok([])
+            assert NativeKeychain.hook_state_secure(profile) == KC_OK
+        }
+        let db_path = "${profile}/command-hooks.sqlite3"
+        let wal = "${db_path}-wal"
+        assert NativeKeychain.hook_state_secure(profile) == KC_OK
+        assert (std.sys.Fs.stat(db_path)?.mode & 511u16) == 384u16
+        assert NativeKeychain.hook_state_secure(profile) == KC_OK
+        let mode = std.sys.Process.run_status(std.sys.argv_command(["/bin/chmod", "0644", db_path.clone()]))?
+        assert mode.status is .Code { code: 0 }
+        assert NativeKeychain.hook_state_secure(profile) == KC_DENIED
+        let private = std.sys.Process.run_status(std.sys.argv_command(["/bin/chmod", "0600", db_path.clone()]))?
+        assert private.status is .Code { code: 0 }
+        assert NativeKeychain.hook_state_secure(profile) == KC_OK
+        let link = std.sys.Process.run_status(std.sys.argv_command(["/bin/ln", "-s", db_path.clone(), wal.clone()]))?
+        assert link.status is .Code { code: 0 }
+        assert NativeKeychain.hook_state_secure(profile) == KC_DENIED
+        let _ = try std.sys.Fs.remove(wal)
+        let alias = "${parent}/alias"
+        let link = std.sys.Process.run_status(std.sys.argv_command(["/bin/ln", "-s", profile.clone(), alias.clone()]))?
+        assert link.status is .Code { code: 0 }
+        assert NativeKeychain.hook_state_secure(alias) == KC_DENIED
+        let _ = try std.sys.Fs.remove(alias)
+        let link = std.sys.Process.run_status(std.sys.argv_command(["/bin/ln", db_path.clone(), "${parent}/alias-db"]))?
+        assert link.status is .Code { code: 0 }
+        assert NativeKeychain.hook_state_secure(profile) == KC_DENIED
+        let _ = try std.sys.Fs.remove("${parent}/alias-db")
+        let mode = std.sys.Process.run_status(std.sys.argv_command(["/bin/chmod", "0777", parent.clone()]))?
+        assert mode.status is .Code { code: 0 }
+        assert NativeKeychain.hook_state_secure(profile) == KC_DENIED
+        let mode = std.sys.Process.run_status(std.sys.argv_command(["/bin/chmod", "0700", parent.clone()]))?
+        assert mode.status is .Code { code: 0 }
+        assert NativeKeychain.hook_state_secure(profile) == KC_OK
+    }
+}
