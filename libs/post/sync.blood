@@ -465,12 +465,14 @@ pub fn sy_places(mut db: sqlite.Db, account: str, places: Vec<Place>, complete: 
             let gmail_seen: Map<str, bool> = Map.new()
             let gmail_rids: Vec<i64> = []
             for ret in retired {
-                let label_rids: Vec<i64> = sy_gmail_label_rids(mut db, account, ret.key)?
-                for rid in label_rids {
-                    let tag: str = "${rid}"
-                    if !gmail_seen.contains(tag) {
-                        gmail_seen.insert(tag, true)
-                        gmail_rids.push(rid)
+                if kind == RemoteKind.Gmail {
+                    let label_rids: Vec<i64> = sy_gmail_label_rids(mut db, account, ret.key)?
+                    for rid in label_rids {
+                        let tag: str = "${rid}"
+                        if !gmail_seen.contains(tag) {
+                            gmail_seen.insert(tag, true)
+                            gmail_rids.push(rid)
+                        }
                     }
                 }
                 let copy_cids: Vec<i64> = sy_place_copy_cids(mut db, account, ret.key)?

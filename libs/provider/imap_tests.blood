@@ -555,3 +555,43 @@ test "imap_format_internal_date and ImapSession.append encode Draft and Sent cle
     }
     assert got_hourly
 }
+
+test "imap_reconcile handles sparse, unsorted, overlapping, inverted, and u32.MAX VANISHED ranges" {
+    let max_u: u32 = std.u32.MAX
+    let known: Vec<ImapSeen> = [
+        ImapSeen { uid: 1, unread: false, starred: false },
+        ImapSeen { uid: 2, unread: false, starred: false },
+        ImapSeen { uid: 5, unread: false, starred: false },
+        ImapSeen { uid: 6, unread: false, starred: false },
+        ImapSeen { uid: 10, unread: false, starred: false },
+        ImapSeen { uid: 50, unread: false, starred: false },
+        ImapSeen { uid: max_u - 2, unread: false, starred: false },
+        ImapSeen { uid: max_u - 1, unread: false, starred: false },
+        ImapSeen { uid: max_u, unread: false, starred: false },
+    ]
+    let vanished: Vec<ImapRange> = [
+        ImapRange { lo: max_u, hi: max_u },
+        ImapRange { lo: 20, hi: 10 }, // inverted: matches nothing
+        ImapRange { lo: 6, hi: 8 },
+        ImapRange { lo: 4, hi: 5 }, // adjacent to 6..8
+        ImapRange { lo: max_u - 1, hi: max_u }, // overlaps u32.MAX without hi + 1 overflow
+        ImapRange { lo: 2, hi: 2 },
+        ImapRange { lo: 5, hi: 7 }, // overlaps merged 4..8
+        ImapRange { lo: 100, hi: 100 }, // suppresses a newly observed arrival
+    ]
+    let obs = ImapObserved {
+        rows: [
+            ImapSeen { uid: 100, unread: true, starred: false }, // vanished -> ignored
+            ImapSeen { uid: 101, unread: true, starred: false }, // arrives
+        ],
+        vanished,
+        complete: false,
+    }
+    // Surviving known: 1, 10, 50, max_u - 2 (4) + 1 arrival (101) = 5.
+    let d = imap_reconcile(ImapMailbox { validity: 11, exists: 5 }, known, obs)
+    assert d.consistent
+    assert d.arrived.len() == 1 && d.arrived[0].uid == 101
+    assert d.removed == [2u32, 5, 6, max_u - 1, max_u]
+    assert !imaps_has_uid(imaps_merge_ranges([ImapRange { lo: 0, hi: 3 }]), 0)
+    assert imaps_has_uid(imaps_merge_ranges([ImapRange { lo: 0, hi: 3 }]), 1)
+}

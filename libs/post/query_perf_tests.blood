@@ -1,0 +1,339 @@
+/// Focused correctness and query-plan tests for zero-schema-change query optimizations in
+/// agenda, search, message search, files, and IMAP place retirement.
+namespace post
+
+const QP_NOW: u64 = 1_800_000_000_000
+
+priv fn qp_db() -> sqlite.Db needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let db = sqlite.Db.open_memory()?
+    errdefer { sqlite.Db.close(move db) ?? () }
+    init(mut db)?
+    db
+}
+
+priv fn qp_eqp(mut db: sqlite.Db, sql: str) -> str needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("EXPLAIN QUERY PLAN ${sql}")?
+    defer { let _ = try st.close() }
+    let parts: Vec<str> = []
+    while st.step()? {
+        parts.push(st.text(3)?)
+    }
+    std.text.join(parts, " | ")
+}
+
+priv fn qp_mail(account: str, id: str, thread: str, date: i64, unread: bool, starred: bool, mailbox: str, move files: Vec<in_File>) -> in_Mail {
+    in_Mail {
+        account: account.clone(), id: id.clone(), thread: thread.clone(),
+        sender: "Sender", address: "sender@example.invalid",
+        recipients: "you@example.invalid", cc: "", subject: "Sub ${id}", date,
+        text: "Body ${id}", html: "", unread, starred, mailbox: mailbox.clone(), files,
+    }
+}
+
+priv fn qp_msg_ids(raw: str) -> Vec<str> fails { Fault } {
+    let root = std.json.decode_value_bytes(raw, 32) ?? std.json.Value.Null
+    let ok = field(root, "ok")
+    if is_null(ok) { fail invalid() }
+    let msgs = field(field(ok, "MessageHits"), "messages")
+    let out: Vec<str> = []
+    for i in 0..list_len(msgs) {
+        let item = list_at(msgs, i)
+        let acct = want_text(item, "account")?
+        let mid = want_text(item, "message_id")?
+        out.push("${acct}:${mid}")
+    }
+    out
+}
+
+priv fn qp_file_names(raw: str) -> Vec<str> fails { Fault } {
+    let root = std.json.decode_value_bytes(raw, 32) ?? std.json.Value.Null
+    let ok = field(root, "ok")
+    if is_null(ok) { fail invalid() }
+    let list = field(field(ok, "FilePage"), "files")
+    let out: Vec<str> = []
+    for i in 0..list_len(list) {
+        out.push(want_text(list_at(list, i), "name")?)
+    }
+    out
+}
+
+test "query plans: agenda, is:read/unstarred, mark drivers, and direct placements" {
+    provide { sqlite.SqliteSys } {
+        let db = qp_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let _ = ensure_account(mut db, "a", "A", "local", "", "a@example.invalid", QP_NOW)?
+
+        // (1) Agenda cs_files scans attachments before probing messages by rowid.
+        let cal_plan = qp_eqp(mut db,
+            "SELECT m.rid, m.thread, m.id, m.date, m.address, a.part, a.size, t.subject
+             FROM attachments a CROSS JOIN messages m ON m.rid = a.rid
+             JOIN threads t ON t.account = m.account AND t.id = m.thread
+             WHERE m.account = ?1 AND m.files > 0 AND a.size <= 1048576
+             AND (lower(trim(substr(a.mime, 1, instr(a.mime || ';', ';') - 1)))
+                      IN ('text/calendar', 'application/ics')
+                  OR lower(substr(a.name, -4)) = '.ics')
+             AND EXISTS (SELECT 1 FROM placements p WHERE p.rid = m.rid AND p.mailbox = ?2)
+             ORDER BY m.date DESC, m.rid DESC, CAST(a.part AS INTEGER) LIMIT 4001")?
+        assert cal_plan.contains("SCAN a")
+        assert cal_plan.contains("SEARCH m USING INTEGER PRIMARY KEY")
+
+        // (2) is:read and is:unstarred probe partial covering indexes instead of message bodies.
+        let live = q_resolve_search_scope(mut db, "@live")?
+        let (rf, rw, _) = q_build_search_sql(live, q_parse_search(mut db, "is:read", QP_NOW)?)
+        assert rw.contains("FROM shown")
+        let read_plan = qp_eqp(mut db, "SELECT m.account, m.thread, m.date, m.rid FROM ${rf} WHERE ${rw}")?
+        assert read_plan.contains("COVERING INDEX messages_unread")
+
+        let (uf, uw, _) = q_build_search_sql(live, q_parse_search(mut db, "is:unstarred", QP_NOW)?)
+        let unstar_plan = qp_eqp(mut db, "SELECT m.account, m.thread, m.date, m.rid FROM ${uf} WHERE ${uw}")?
+        assert unstar_plan.contains("COVERING INDEX messages_starred")
+
+        // (3) Positive mark filters without FTS drive from the mark table.
+        for pair in [
+            ("is:pinned", "org_pins mk CROSS JOIN messages m"),
+            ("is:muted", "org_muted mk CROSS JOIN messages m"),
+            ("is:watched", "watched mk CROSS JOIN messages m"),
+            ("is:task", "mail_tasks mk CROSS JOIN messages m"),
+            ("task:report", "mail_tasks mk CROSS JOIN messages m"),
+            ("due:2026-12-31", "mail_tasks mk CROSS JOIN messages m"),
+        ] {
+            let (q, expected_from) = pair
+            let (mf, _, _) = q_build_search_sql(live, q_parse_search(mut db, q, QP_NOW)?)
+            assert mf.starts_with(expected_from)
+        }
+        // With an FTS term, FTS still drives from_sql.
+        let (ff, _, _) = q_build_search_sql(live, q_parse_search(mut db, "hello is:pinned", QP_NOW)?)
+        assert ff.contains("search MATCH")
+
+        // (4) in:archive keeps `shown` for the `all` check and avoids re-evaluating `shown` for
+        // the `inbox`/`sent`/`drafts` exclusion (and omits the duplicate `all` check in `@live`).
+        let (_, aw, _) = q_build_search_sql(live, q_parse_search(mut db, "in:archive", QP_NOW)?)
+        assert aw.contains("FROM shown p ")
+        assert !aw.contains("FROM shown pr")
+        assert !aw.contains("FROM shown px")
+        let every = q_resolve_search_scope(mut db, "@everywhere")?
+        let (_, ew, _) = q_build_search_sql(every, q_parse_search(mut db, "in:archive", QP_NOW)?)
+        assert ew.contains("FROM shown pr")
+        assert !ew.contains("FROM shown px")
+    }
+}
+
+test "search flags, marks, in:archive, and SearchMessages cursor parity in both directions" {
+    provide { sqlite.SqliteSys } {
+        let db = qp_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let _ = ensure_account(mut db, "a", "A", "local", "", "a@example.invalid", QP_NOW)?
+        let _ = ensure_account(mut db, "b", "B", "local", "", "b@example.invalid", QP_NOW)?
+        let t0: i64 = QP_NOW.to_i64()
+
+        // Equal-date tie-break across accounts and message ids, plus distinct flags and roles.
+        assert in_store(mut db, qp_mail("a", "m1", "t1", t0, false, false, "inbox", []), QP_NOW, false)?
+        assert in_store(mut db, qp_mail("a", "m2", "t2", t0, false, true, "sent", []), QP_NOW, false)?
+        assert in_store(mut db, qp_mail("b", "m1", "t3", t0, false, false, "inbox", []), QP_NOW, false)?
+        assert in_store(mut db, qp_mail("a", "m3", "t4", t0 + 1000, true, false, "inbox", []), QP_NOW, false)?
+        assert in_store(mut db, qp_mail("a", "m4", "t5", t0 - 1000, false, false, "trash", []), QP_NOW, false)?
+
+        // Archive t1 (remove inbox placement, keep derived :all via refresh_thread).
+        let .Some(r1) = message_rid(mut db, "a", "m1")? else { assert false; return }
+        exec(mut db, "DELETE FROM placements WHERE rid = ?1 AND mailbox = 'a:inbox'", [.Int(r1)])?
+        refresh_thread(mut db, "a", "t1")?
+
+        // is:read in @live excludes unread m3 and trashed m4; DESC order: (b,m1), (a,m2), (a,m1).
+        let p1 = run(mut db, "{\"SearchMessages\":{\"text\":\"is:read\",\"scope\":\"@live\",\"remote_hits\":[],\"after\":null,\"limit\":2,\"conversations\":false,\"split\":null,\"saved\":[]}}", QP_NOW)?
+        assert qp_msg_ids(p1)? == ["b:m1", "a:m2"]
+        let p2 = run(mut db, "{\"SearchMessages\":{\"text\":\"is:read\",\"scope\":\"@live\",\"remote_hits\":[],\"after\":[${t0},\"a\",\"m2\"],\"limit\":2,\"conversations\":false,\"split\":null,\"saved\":[]}}", QP_NOW)?
+        assert qp_msg_ids(p2)? == ["a:m1"]
+
+        // ASC order (`sort:oldest`) with cursor: (a,m1), (a,m2), (b,m1).
+        let a1 = run(mut db, "{\"SearchMessages\":{\"text\":\"is:read sort:oldest\",\"scope\":\"@live\",\"remote_hits\":[],\"after\":null,\"limit\":2,\"conversations\":false,\"split\":null,\"saved\":[]}}", QP_NOW)?
+        assert qp_msg_ids(a1)? == ["a:m1", "a:m2"]
+        let a2 = run(mut db, "{\"SearchMessages\":{\"text\":\"is:read sort:oldest\",\"scope\":\"@live\",\"remote_hits\":[],\"after\":[${t0},\"a\",\"m2\"],\"limit\":2,\"conversations\":false,\"split\":null,\"saved\":[]}}", QP_NOW)?
+        assert qp_msg_ids(a2)? == ["b:m1"]
+
+        // is:unstarred in a:all returns m3 and m1 (not starred m2, not trashed m4).
+        let us = run(mut db, "{\"SearchMessages\":{\"text\":\"is:unstarred\",\"scope\":\"a:all\",\"remote_hits\":[],\"after\":null,\"limit\":10,\"conversations\":false,\"split\":null,\"saved\":[]}}", QP_NOW)?
+        assert qp_msg_ids(us)? == ["a:m3", "a:m1"]
+
+        // in:archive in @live and @everywhere returns only archived m1 (not sent m2, inbox m3/b:m1, trash m4).
+        let ar1 = run(mut db, "{\"SearchMessages\":{\"text\":\"in:archive\",\"scope\":\"@live\",\"remote_hits\":[],\"after\":null,\"limit\":10,\"conversations\":false,\"split\":null,\"saved\":[]}}", QP_NOW)?
+        assert qp_msg_ids(ar1)? == ["a:m1"]
+        let ar2 = run(mut db, "{\"SearchMessages\":{\"text\":\"in:archive\",\"scope\":\"@everywhere\",\"remote_hits\":[],\"after\":null,\"limit\":10,\"conversations\":false,\"split\":null,\"saved\":[]}}", QP_NOW)?
+        assert qp_msg_ids(ar2)? == ["a:m1"]
+
+        // Mark filters: combined driver + secondary mark, no duplicate rows on multi-message thread.
+        assert in_store(mut db, qp_mail("a", "m1b", "t1", t0 + 500, false, false, "inbox", []), QP_NOW, false)?
+        exec(mut db, "INSERT INTO org_pins(account, thread, at_ms) VALUES ('a', 't1', ?1)", [.Int(t0)])?
+        exec(mut db, "INSERT INTO mail_tasks(account, thread, title, due) VALUES ('a', 't1', 'Ship Report', '2026-12-31')", [])?
+        let mk = run(mut db, "{\"SearchMessages\":{\"text\":\"task:report is:pinned due:2026-12-31\",\"scope\":\"@live\",\"remote_hits\":[],\"after\":null,\"limit\":10,\"conversations\":false,\"split\":null,\"saved\":[]}}", QP_NOW)?
+        assert qp_msg_ids(mk)? == ["a:m1b", "a:m1"]
+        let mk_miss = run(mut db, "{\"SearchMessages\":{\"text\":\"task:other\",\"scope\":\"@live\",\"remote_hits\":[],\"after\":null,\"limit\":10,\"conversations\":false,\"split\":null,\"saved\":[]}}", QP_NOW)?
+        assert qp_msg_ids(mk_miss)?.len() == 0
+    }
+}
+
+test "Files shelf preserves multi-attachment ordering, pagination, and trash exclusion" {
+    provide { sqlite.SqliteSys } {
+        let db = qp_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let _ = ensure_account(mut db, "a", "A", "local", "", "a@example.invalid", QP_NOW)?
+        let t0: i64 = QP_NOW.to_i64()
+
+        let f_new: Vec<in_File> = [
+            in_File { name: "new-1.txt", mime: "text/plain", data: b"1".to_vec() },
+            in_File { name: "new-2.txt", mime: "text/plain", data: b"2".to_vec() },
+        ]
+        let f_old: Vec<in_File> = [
+            in_File { name: "old-1.txt", mime: "text/plain", data: b"3".to_vec() },
+        ]
+        let f_trash: Vec<in_File> = [
+            in_File { name: "gone.txt", mime: "text/plain", data: b"4".to_vec() },
+        ]
+        assert in_store(mut db, qp_mail("a", "m_old", "t_old", t0 - 1000, false, false, "inbox", move f_old), QP_NOW, false)?
+        assert in_store(mut db, qp_mail("a", "m_new", "t_new", t0, false, false, "inbox", move f_new), QP_NOW, false)?
+        assert in_store(mut db, qp_mail("a", "m_trash", "t_trash", t0 + 1000, false, false, "trash", move f_trash), QP_NOW, false)?
+
+        // Unfiltered page 1 splits across m_new's two attachments; page 2 continues cleanly.
+        let p1 = run(mut db, "{\"Files\":{\"scope\":\"@live\",\"text\":\"\",\"limit\":1,\"after\":null}}", QP_NOW)?
+        assert qp_file_names(p1)? == ["new-1.txt"]
+        assert p1.contains("\"total\":3")
+        let p2 = run(mut db, "{\"Files\":{\"scope\":\"@live\",\"text\":\"\",\"limit\":2,\"after\":\"files:1\"}}", QP_NOW)?
+        assert qp_file_names(p2)? == ["new-2.txt", "old-1.txt"]
+
+        // Text-filtered path still matches attachment names and excludes trash.
+        let pf = run(mut db, "{\"Files\":{\"scope\":\"@live\",\"text\":\"old\",\"limit\":10,\"after\":null}}", QP_NOW)?
+        assert qp_file_names(pf)? == ["old-1.txt"]
+        assert pf.contains("\"total\":1")
+
+        // @everywhere includes trashed attachment.
+        let pe = run(mut db, "{\"Files\":{\"scope\":\"@everywhere\",\"text\":\"\",\"limit\":10,\"after\":null}}", QP_NOW)?
+        assert qp_file_names(pe)? == ["gone.txt", "new-1.txt", "new-2.txt", "old-1.txt"]
+    }
+}
+
+test "cs_files returns live calendar parts in newest-first order and skips trash" {
+    provide { sqlite.SqliteSys } {
+        let db = qp_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let _ = ensure_account(mut db, "a", "A", "local", "", "a@example.invalid", QP_NOW)?
+        let t0: i64 = QP_NOW.to_i64()
+        let ics = b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".to_vec()
+        assert in_store(mut db, qp_mail("a", "c1", "tc1", t0 - 100, false, false, "inbox", [
+            in_File { name: "invite.ics", mime: "application/octet-stream", data: ics.clone() },
+            in_File { name: "note.txt", mime: "text/plain", data: b"hi".to_vec() },
+        ]), QP_NOW, false)?
+        assert in_store(mut db, qp_mail("a", "c2", "tc2", t0, false, false, "inbox", [
+            in_File { name: "meeting", mime: "text/calendar; charset=utf-8", data: ics.clone() },
+        ]), QP_NOW, false)?
+        assert in_store(mut db, qp_mail("a", "c3", "tc3", t0 + 100, false, false, "trash", [
+            in_File { name: "trashed.ics", mime: "text/calendar", data: ics },
+        ]), QP_NOW, false)?
+
+        let got = cs_files(mut db, "a")?
+        assert got.len() == 2
+        assert got[0].message == "c2" && got[0].part == "1"
+        assert got[1].message == "c1" && got[1].part == "1"
+    }
+}
+
+test "stale :all and :flagged placements overlapping trash/junk stay excluded in search and Files" {
+    provide { sqlite.SqliteSys } {
+        let db = qp_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let _ = ensure_account(mut db, "a", "A", "local", "", "a@example.invalid", QP_NOW)?
+        let t0: i64 = QP_NOW.to_i64()
+
+        let f_keep: Vec<in_File> = [in_File { name: "keep.txt", mime: "text/plain", data: b"k".to_vec() }]
+        let f_stale: Vec<in_File> = [in_File { name: "stale.txt", mime: "text/plain", data: b"s".to_vec() }]
+        assert in_store(mut db, qp_mail("a", "m_keep", "t_keep", t0, false, true, "inbox", move f_keep), QP_NOW, false)?
+        assert in_store(mut db, qp_mail("a", "m_stale", "t_stale", t0 + 100, false, true, "inbox", move f_stale), QP_NOW, false)?
+
+        // Archive m_stale (retaining derived a:all and a:flagged), then insert a:trash WITHOUT
+        // calling refresh_thread (mirrors integrity_tests.blood and un-refreshed empty-thread sync).
+        let .Some(rs) = message_rid(mut db, "a", "m_stale")? else { assert false; return }
+        exec(mut db, "DELETE FROM placements WHERE rid = ?1 AND mailbox = 'a:inbox'", [.Int(rs)])?
+        refresh_thread(mut db, "a", "t_stale")?
+        exec(mut db, "INSERT INTO placements(rid, mailbox) VALUES (?1, 'a:trash')", [.Int(rs)])?
+
+        for scope in ["@live", "a:all", "@starred", "a:flagged"] {
+            let res = run(mut db, "{\"SearchMessages\":{\"text\":\"is:read\",\"scope\":\"${scope}\",\"remote_hits\":[],\"after\":null,\"limit\":10,\"conversations\":false,\"split\":null,\"saved\":[]}}", QP_NOW)?
+            assert qp_msg_ids(res)? == ["a:m_keep"]
+            let fl = run(mut db, "{\"Files\":{\"scope\":\"${scope}\",\"text\":\"\",\"limit\":10,\"after\":null}}", QP_NOW)?
+            assert qp_file_names(fl)? == ["keep.txt"]
+            assert fl.contains("\"total\":1")
+        }
+        for scope in ["@live", "@everywhere"] {
+            let ar = run(mut db, "{\"SearchMessages\":{\"text\":\"in:archive\",\"scope\":\"${scope}\",\"remote_hits\":[],\"after\":null,\"limit\":10,\"conversations\":false,\"split\":null,\"saved\":[]}}", QP_NOW)?
+            assert qp_msg_ids(ar)?.len() == 0
+        }
+        let in_all = run(mut db, "{\"SearchMessages\":{\"text\":\"in:all\",\"scope\":\"@everywhere\",\"remote_hits\":[],\"after\":null,\"limit\":10,\"conversations\":false,\"split\":null,\"saved\":[]}}", QP_NOW)?
+        assert qp_msg_ids(in_all)? == ["a:m_keep"]
+        let in_star = run(mut db, "{\"SearchMessages\":{\"text\":\"in:starred\",\"scope\":\"@everywhere\",\"remote_hits\":[],\"after\":null,\"limit\":10,\"conversations\":false,\"split\":null,\"saved\":[]}}", QP_NOW)?
+        assert qp_msg_ids(in_star)? == ["a:m_keep"]
+    }
+}
+
+test "Files unfiltered page selects by actual attachment existence, not messages.files" {
+    provide { sqlite.SqliteSys } {
+        let db = qp_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let _ = ensure_account(mut db, "a", "A", "local", "", "a@example.invalid", QP_NOW)?
+        let t0: i64 = QP_NOW.to_i64()
+
+        // Migrated negative rowid with files = 0 that still owns a real attachment row.
+        exec(mut db, "INSERT INTO threads(account, id, subject, category, basis, messages, date) VALUES ('a', 't_neg', 'Neg', 'People', 'rule', 1, ?1)", [.Int(t0)])?
+        exec(mut db, "INSERT INTO messages(rid, account, id, thread, sender, address, recipients, cc, subject, date, preview, text, html, unread, files) VALUES (-2, 'a', 'm_neg', 't_neg', 'S', 's@example.invalid', 'a@example.invalid', '', 'Neg', ?1, '', '', '', 0, 0)", [.Int(t0)])?
+        exec(mut db, "INSERT INTO attachments(rid, part, name, mime, size, data) VALUES (-2, '1', 'neg.txt', 'text/plain', 1, zeroblob(1))", [])?
+        exec(mut db, "INSERT INTO placements(rid, mailbox) VALUES (-2, 'a:inbox')", [])?
+        refresh_thread(mut db, "a", "t_neg")?
+
+        // Newer message with files = 1 but zero attachment rows must not consume a page slot.
+        exec(mut db, "INSERT INTO threads(account, id, subject, category, basis, messages, date) VALUES ('a', 't_ghost', 'Ghost', 'People', 'rule', 1, ?1)", [.Int(t0 + 1000)])?
+        exec(mut db, "INSERT INTO messages(account, id, thread, sender, address, recipients, cc, subject, date, preview, text, html, unread, files) VALUES ('a', 'm_ghost', 't_ghost', 'S', 's@example.invalid', 'a@example.invalid', '', 'Ghost', ?1, '', '', '', 0, 1)", [.Int(t0 + 1000)])?
+        let .Some(rg) = message_rid(mut db, "a", "m_ghost")? else { assert false; return }
+        exec(mut db, "INSERT INTO placements(rid, mailbox) VALUES (?1, 'a:inbox')", [.Int(rg)])?
+        refresh_thread(mut db, "a", "t_ghost")?
+
+        // Second ghost ensures `limit + 1` (2) would be completely filled if `files > 0` were used.
+        exec(mut db, "INSERT INTO messages(account, id, thread, sender, address, recipients, cc, subject, date, preview, text, html, unread, files) VALUES ('a', 'm_ghost2', 't_ghost', 'S', 's@example.invalid', 'a@example.invalid', '', 'Ghost2', ?1, '', '', '', 0, 1)", [.Int(t0 + 2000)])?
+        let .Some(rg2) = message_rid(mut db, "a", "m_ghost2")? else { assert false; return }
+        exec(mut db, "INSERT INTO placements(rid, mailbox) VALUES (?1, 'a:inbox')", [.Int(rg2)])?
+        refresh_thread(mut db, "a", "t_ghost")?
+
+        let p1 = run(mut db, "{\"Files\":{\"scope\":\"@live\",\"text\":\"\",\"limit\":1,\"after\":null}}", QP_NOW)?
+        assert qp_file_names(p1)? == ["neg.txt"]
+        assert p1.contains("\"total\":1")
+        assert p1.contains("\"next\":null")
+    }
+}
+
+test "SearchMessages and Files require thread membership before LIMIT and in count" {
+    provide { sqlite.SqliteSys } {
+        let db = qp_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let _ = ensure_account(mut db, "a", "A", "local", "", "a@example.invalid", QP_NOW)?
+        let t0: i64 = QP_NOW.to_i64()
+
+        let f1: Vec<in_File> = [in_File { name: "f1.txt", mime: "text/plain", data: b"1".to_vec() }]
+        let f2: Vec<in_File> = [in_File { name: "f2.txt", mime: "text/plain", data: b"2".to_vec() }]
+        let f3: Vec<in_File> = [in_File { name: "orphan.txt", mime: "text/plain", data: b"3".to_vec() }]
+        assert in_store(mut db, qp_mail("a", "m1", "t1", t0, false, false, "inbox", move f1), QP_NOW, false)?
+        assert in_store(mut db, qp_mail("a", "m2", "t2", t0 + 100, false, false, "inbox", move f2), QP_NOW, false)?
+        assert in_store(mut db, qp_mail("a", "m3", "t_orphan", t0 + 200, false, false, "inbox", move f3), QP_NOW, false)?
+
+        // Remove the newest message's thread row directly (schema has no FK on messages(account, thread)).
+        exec(mut db, "DELETE FROM threads WHERE account = 'a' AND id = 't_orphan'", [])?
+
+        // SearchMessages limit 1 must return m2 rather than an empty page.
+        let sm = run(mut db, "{\"SearchMessages\":{\"text\":\"is:read\",\"scope\":\"@live\",\"remote_hits\":[],\"after\":null,\"limit\":1,\"conversations\":false,\"split\":null,\"saved\":[]}}", QP_NOW)?
+        assert qp_msg_ids(sm)? == ["a:m2"]
+
+        // Files limit 1 must report total 2, return f2.txt, and preserve the next cursor to f1.txt.
+        let fp1 = run(mut db, "{\"Files\":{\"scope\":\"@live\",\"text\":\"\",\"limit\":1,\"after\":null}}", QP_NOW)?
+        assert qp_file_names(fp1)? == ["f2.txt"]
+        assert fp1.contains("\"total\":2")
+        assert fp1.contains("\"next\":\"files:1\"")
+        let fp2 = run(mut db, "{\"Files\":{\"scope\":\"@live\",\"text\":\"\",\"limit\":1,\"after\":\"files:1\"}}", QP_NOW)?
+        assert qp_file_names(fp2)? == ["f1.txt"]
+        assert fp2.contains("\"next\":null")
+    }
+}

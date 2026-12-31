@@ -45,6 +45,51 @@ pub fn imap_plan(checkpoint: Option<ImapCheckpoint>, mailbox: ImapMailbox, known
     .Full
 }
 
+/// Sort and merge non-empty `ImapRange`s into disjoint, ascending runs so `imap_reconcile` can
+/// probe sparse `VANISHED` sets in `O(log V)` instead of scanning every range per UID.
+priv fn imaps_merge_ranges(ranges: Vec<ImapRange>) -> Vec<ImapRange> {
+    let sorted: Vec<ImapRange> = []
+    for r in ranges {
+        if r.lo <= r.hi { sorted.push(r) }
+    }
+    if sorted.len() <= 1 { return sorted }
+    sorted.sort_by(|a: ImapRange, b: ImapRange| -> std.Ordering {
+        a.lo.cmp(b.lo).then(a.hi.cmp(b.hi))
+    })
+    let merged: Vec<ImapRange> = []
+    let cur: ImapRange = sorted[0]
+    for i in 1..sorted.len() {
+        let r: ImapRange = sorted[i]
+        if cur.hi == std.u32.MAX || r.lo <= cur.hi + 1 {
+            if r.hi > cur.hi { cur.hi = r.hi }
+        } else {
+            merged.push(cur)
+            cur = r
+        }
+    }
+    merged.push(cur)
+    merged
+}
+
+/// Binary-search disjoint, ascending `ranges` (from `imaps_merge_ranges`) for `uid`.
+priv fn imaps_has_uid(ranges: Vec<ImapRange>, uid: u32) -> bool {
+    if uid == 0 || ranges.len() == 0 { return false }
+    let lo: u64 = 0
+    let hi: u64 = ranges.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let r: ImapRange = ranges[mid]
+        if uid < r.lo {
+            hi = mid
+        } else if uid > r.hi {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
 /// Reconcile `known` mailbox state with `observed` server facts in one UIDVALIDITY epoch.
 /// Removals require positive evidence (`vanished`, `members`, `complete`, or `exists == 0`) and
 /// count consistency; additive arrivals and flag changes survive even when inconsistent.
@@ -67,6 +112,8 @@ pub fn imap_reconcile(mailbox: ImapMailbox, known: Vec<ImapSeen>, observed: Imap
     let obs_uids: Vec<u32> = obs_map.keys()
     obs_uids.sort()
 
+    let vanished: Vec<ImapRange> = imaps_merge_ranges(observed.vanished)
+
     let arrived: Vec<ImapSeen> = []
     let changed: Vec<ImapSeen> = []
     for uid in obs_uids {
@@ -78,7 +125,7 @@ pub fn imap_reconcile(mailbox: ImapMailbox, known: Vec<ImapSeen>, observed: Imap
                 }
             },
             .None => {
-                if !imap_set_has(observed.vanished, uid) {
+                if !imaps_has_uid(vanished, uid) {
                     arrived.push(obs_row)
                 }
             },
@@ -97,7 +144,7 @@ pub fn imap_reconcile(mailbox: ImapMailbox, known: Vec<ImapSeen>, observed: Imap
 
     let removed: Vec<u32> = []
     for uid in known_uids {
-        let by_vanished: bool = imap_set_has(observed.vanished, uid)
+        let by_vanished: bool = imaps_has_uid(vanished, uid)
         let by_members: bool = has_members && !member_map.contains(uid)
         let by_complete: bool = observed.complete && !obs_map.contains(uid)
         let by_empty: bool = mailbox.exists == 0

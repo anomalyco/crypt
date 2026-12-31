@@ -43,7 +43,7 @@ priv struct cs_File {
 priv fn cs_files(mut db: sqlite.Db, account: str) -> Vec<cs_File>
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     let st = db.prepare("SELECT m.rid, m.thread, m.id, m.date, m.address, a.part, a.size, t.subject
-        FROM messages m JOIN attachments a ON a.rid = m.rid
+        FROM attachments a CROSS JOIN messages m ON m.rid = a.rid
         JOIN threads t ON t.account = m.account AND t.id = m.thread
         WHERE m.account = ?1 AND m.files > 0 AND a.size <= 1048576
         AND (lower(trim(substr(a.mime, 1, instr(a.mime || ';', ';') - 1)))

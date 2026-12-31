@@ -502,12 +502,34 @@ pub fn q_build_search_sql(ss: q_SearchScope, p: q_ParsedSearch) -> (str, str, Ve
         conds.push("EXISTS (SELECT 1 FROM shown p WHERE p.rid = m.rid AND ${sp})")
     }
 
+    // Without an FTS term, drive from the first positive mark table when present. Every mark
+    // table is unique on `(account, thread)` (NOT NULL), so the join never duplicates `m.rid`.
+    let driven_mark: Option<u64> = .None
     let from_sql: str = if p.match_expr.len() > 0 {
         params.push(.Text(p.match_expr.clone()))
         let idx: u64 = params.len()
         "(SELECT rowid AS rid FROM search WHERE search MATCH ?${idx}) fts JOIN messages m ON m.rid = fts.rid"
     } else {
-        "messages m"
+        let table: str = ""
+        for i in 0..p.marks.len() {
+            let t: str = match p.marks[i] {
+                .Pinned => "org_pins",
+                .Muted => "org_muted",
+                .Watched => "watched",
+                .Task | .Title { .. } | .Due { .. } => "mail_tasks",
+                .Invalid => "",
+            }
+            if t.len() > 0 {
+                table = t
+                driven_mark = .Some(i)
+                break
+            }
+        }
+        if table.len() > 0 {
+            "${table} mk CROSS JOIN messages m ON m.account = mk.account AND m.thread = mk.thread"
+        } else {
+            "messages m"
+        }
     }
 
     if p.has_attachment {
@@ -517,38 +539,54 @@ pub fn q_build_search_sql(ss: q_SearchScope, p: q_ParsedSearch) -> (str, str, Ve
         conds.push("m.unread = 1")
     }
     if p.require_read {
-        conds.push("m.unread = 0")
+        // `rid` is INTEGER PRIMARY KEY and `unread` is NOT NULL CHECK (IN (0, 1)); probing the
+        // partial covering index avoids touching `messages` rows past `text` and `html`.
+        conds.push("m.rid NOT IN (SELECT rid FROM messages WHERE unread = 1)")
     }
     if p.require_starred {
         conds.push("m.starred = 1")
     }
     if p.require_unstarred {
-        conds.push("m.starred = 0")
+        conds.push("m.rid NOT IN (SELECT rid FROM messages WHERE starred = 1)")
     }
-    for mark in p.marks {
+    for i in 0..p.marks.len() {
+        let is_driver: bool = driven_mark is .Some(d) && d == i
         let owner = "o.account=m.account AND o.thread=m.thread"
-        match mark {
-            .Pinned => conds.push("EXISTS (SELECT 1 FROM org_pins o WHERE ${owner})")
-            .Muted => conds.push("EXISTS (SELECT 1 FROM org_muted o WHERE ${owner})")
-            .Watched => conds.push("EXISTS (SELECT 1 FROM watched o WHERE ${owner})")
-            .Task => conds.push("EXISTS (SELECT 1 FROM mail_tasks o WHERE ${owner})")
+        match p.marks[i] {
+            .Pinned => if !is_driver { conds.push("EXISTS (SELECT 1 FROM org_pins o WHERE ${owner})") }
+            .Muted => if !is_driver { conds.push("EXISTS (SELECT 1 FROM org_muted o WHERE ${owner})") }
+            .Watched => if !is_driver { conds.push("EXISTS (SELECT 1 FROM watched o WHERE ${owner})") }
+            .Task => if !is_driver { conds.push("EXISTS (SELECT 1 FROM mail_tasks o WHERE ${owner})") }
             .Title { text } => {
                 params.push(.Text(text.clone()))
                 let idx = params.len()
-                conds.push("EXISTS (SELECT 1 FROM mail_tasks o WHERE ${owner} AND instr(lower(o.title), ?${idx}) > 0)")
+                if is_driver {
+                    conds.push("instr(lower(mk.title), ?${idx}) > 0")
+                } else {
+                    conds.push("EXISTS (SELECT 1 FROM mail_tasks o WHERE ${owner} AND instr(lower(o.title), ?${idx}) > 0)")
+                }
             }
             .Due { day, before } => {
                 params.push(.Text(day.clone()))
                 let idx = params.len()
                 let op = if before { "<" } else { "=" }
-                conds.push("EXISTS (SELECT 1 FROM mail_tasks o WHERE ${owner} AND o.due ${op} ?${idx})")
+                if is_driver {
+                    conds.push("mk.due ${op} ?${idx}")
+                } else {
+                    conds.push("EXISTS (SELECT 1 FROM mail_tasks o WHERE ${owner} AND o.due ${op} ?${idx})")
+                }
             }
             .Invalid => conds.push("0")
         }
     }
     for r in p.in_roles {
         if r == "archive" {
-            conds.push("EXISTS (SELECT 1 FROM shown pr JOIN mailboxes br ON br.id = pr.mailbox WHERE pr.rid = m.rid AND br.role = 'all') AND NOT EXISTS (SELECT 1 FROM shown px JOIN mailboxes bx ON bx.id = px.mailbox WHERE px.rid = m.rid AND bx.role IN ('inbox', 'sent', 'drafts'))")
+            // `shown` on role `all` already excludes any message also placed in `trash` or `junk`,
+            // so for surviving rows `placements` matches `shown` on `inbox`, `sent`, and `drafts`.
+            if ss.everywhere || ss.scope.role != "all" {
+                conds.push("EXISTS (SELECT 1 FROM shown pr JOIN mailboxes br ON br.id = pr.mailbox WHERE pr.rid = m.rid AND br.role = 'all')")
+            }
+            conds.push("NOT EXISTS (SELECT 1 FROM placements px JOIN mailboxes bx ON bx.id = px.mailbox WHERE px.rid = m.rid AND bx.role IN ('inbox', 'sent', 'drafts'))")
         } else {
             params.push(.Text(r.clone()))
             let idx: u64 = params.len()

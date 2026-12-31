@@ -97,9 +97,13 @@ priv fn advm_page(mut db: sqlite.Db, s: adv_Search, q: advm_Query, hits: str) ->
     let sql: str = "SELECT m.id, m.thread, m.account, m.sender, m.address, m.recipients, m.cc,
         m.date, coalesce(nullif(m.subject, ''), t.subject), m.preview, m.unread,
         trim(coalesce(m.mid, ''), '<>'), m.rid
-        FROM messages m JOIN threads t ON t.account = m.account AND t.id = m.thread
-        WHERE m.rid IN (${hits}) ${edge}
-        ORDER BY m.date ${way}, m.account ${way}, m.id ${way} LIMIT ?${lim_at}"
+        FROM (SELECT m.rid AS rid FROM messages m
+            WHERE m.rid IN (${hits}) ${edge}
+                AND EXISTS (SELECT 1 FROM threads t WHERE t.account = m.account AND t.id = m.thread)
+            ORDER BY m.date ${way}, m.account ${way}, m.id ${way} LIMIT ?${lim_at}) top
+        CROSS JOIN messages m ON m.rid = top.rid
+        JOIN threads t ON t.account = m.account AND t.id = m.thread
+        ORDER BY m.date ${way}, m.account ${way}, m.id ${way}"
     let st = db.prepare(sql)?
     defer { let _ = try st.close() }
     bind(mut st, s.params)?
@@ -146,7 +150,7 @@ priv fn advm_write(mut db: sqlite.Db, page: detail_Page, m: advm_Message, mut ou
 /// page must have one Summary per message, in the same order, in this snapshot.
 priv fn advm_answer(mut db: sqlite.Db, s: adv_Search, q: advm_Query, hits: str, row_scope: q_SearchScope, mut out: Out) needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     let total: i64 = get_int(mut db, "SELECT count(*) FROM (${hits})", s.params)?
-    let messages: Vec<advm_Message> = advm_page(mut db, s, q, hits)?
+    let messages: Vec<advm_Message> = if total == 0 { [] } else { advm_page(mut db, s, q, hits)? }
     let rows: Vec<q_SummaryData> = []
     if q.conversations {
         for m in messages {
