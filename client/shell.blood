@@ -313,6 +313,7 @@ fn frame_nodes(s: Shell) -> u64 {
     n += shelf_look_nodes(s)
     // The sidebar declares a row for each place it lists (leftnav.blood).
     n += leftnav_nodes(s)
+    if s.folders_open { n += 128 + (s.dir.places.len() + s.prefs.folders_favorites.len()) * 32 }
     // Headroom for Classic and Wide top toolbars and tab strips.
     if s.prefs.layout != UiKind.Zen { n += 96 }
     // A draft's attachments each declare a row and its keys (compose.blood): a hundred fit.

@@ -139,6 +139,8 @@ fn red_edge(mut s: Shell, last: bool) {
 
 fn red_place(mut s: Shell, index: u64) {
     if index >= s.dir.places.len() { return }
+    s.nav.folder_customize = false
+    s.nav.folder_more = false
     s.prefs_open = false
     if s.dir.places[index].role == "drafts" {
         s.folders_open = false
@@ -1207,7 +1209,7 @@ pub fn reduce(mut s: Shell, act: Act) -> Cmd<Act> {
         .TabNext => tabs_cycle(mut s, true)
         .TabPrev => tabs_cycle(mut s, false)
         .TabPin { id } => tabs_pin(mut s, id)
-        .ToggleFolders => { s.folders_open = !s.folders_open }
+        .ToggleFolders => { s.folders_open = !s.folders_open; s.nav.folder_customize = false; s.nav.folder_more = false }
         .Shortcuts => {
             if !s.draft.open && !s.prefs_open {
                 s.keys_open = !s.keys_open

@@ -49,6 +49,15 @@ pub enum NavAct {
     Show { on: bool }
     /// A label's chevron: the labels under the one with this id are shown, or put away.
     Fold { id: str }
+    /// Show or put away one account in the Folders sheet, without changing the mailbox.
+    FolderAccount { id: str }
+    FolderCustomize
+    FolderMore
+    FolderPin { id: str }
+    FolderHide { id: str }
+    FolderMove { id: str, earlier: bool }
+    FolderHints
+    FolderJunkCounts
     /// "More labels" and "Fewer labels".
     All
     /// A place's row pressed beside a message being written: the message is put away as Escape
@@ -64,6 +73,9 @@ pub struct LeftNav {
     /// The label on screen was picked from every account's labels in one list: its account's
     /// own places stay folded, so no row moves under the pointer that pressed (`leftnav_going`).
     pooled: bool = false
+    /// The Folders sheet can show every row for customization or temporarily reveal hidden rows.
+    folder_customize: bool = false
+    folder_more: bool = false
 }
 
 /// One row that goes to a place (leftnav_model.blood), or one of the sidebar's own that is
@@ -167,6 +179,14 @@ pub fn leftnav_reduce(mut s: Shell, act: NavAct) -> Cmd<Act> {
         }
         .Show { on } => leftnav_show(mut s, on)
         .Fold { id } => leftnav_fold(mut s, id)
+        .FolderAccount { id } => folders_account_fold(mut s, id)
+        .FolderCustomize => { s.nav.folder_customize = !s.nav.folder_customize; s.nav.folder_more = false }
+        .FolderMore => { s.nav.folder_more = !s.nav.folder_more }
+        .FolderPin { id } => folders_pin(mut s, id)
+        .FolderHide { id } => folders_hide(mut s, id)
+        .FolderMove { id, earlier } => folders_move(mut s, id, earlier)
+        .FolderHints => { s.prefs.folders_hide_hints = !s.prefs.folders_hide_hints }
+        .FolderJunkCounts => { s.prefs.folders_hide_junk_counts = !s.prefs.folders_hide_junk_counts }
         .All => { s.prefs.sidebar_all = !s.prefs.sidebar_all }
         .Go { index } => {
             if index >= s.dir.places.len() { return Cmd<Act>.None }
@@ -200,6 +220,86 @@ fn leftnav_fold(mut s: Shell, id: str) {
     // The oldest gives its place up: a settings file never grows by a label opened long ago.
     if s.prefs.sidebar_open.len() >= NAV_OPEN_MAX { let _ = s.prefs.sidebar_open.remove(0) ?? "" }
     s.prefs.sidebar_open.push(id.clone())
+}
+
+/// The sheet's groups are independent from the persistent sidebar's expanded labels.
+fn folders_account_fold(mut s: Shell, id: str) {
+    if id == "" || id.len() > NAV_ID_MAX { return }
+    let known = false
+    for a in s.dir.accounts { if a.id == id { known = true; break } }
+    if !known { return }
+    for i in 0..s.prefs.folders_collapsed.len() {
+        if s.prefs.folders_collapsed[i] == id {
+            let _ = s.prefs.folders_collapsed.remove(i) ?? ""
+            return
+        }
+    }
+    if s.prefs.folders_collapsed.len() >= NAV_OPEN_MAX { let _ = s.prefs.folders_collapsed.remove(0) ?? "" }
+    s.prefs.folders_collapsed.push(id.clone())
+}
+
+fn folders_account_open(s: Shell, account: str) -> bool {
+    !s.prefs.folders_collapsed.contains(account)
+}
+
+/// Keep the unified inbox available, and accept only IDs present in the directory.
+fn folders_customizable(s: Shell, id: str) -> bool {
+    if id == "" || id.len() > NAV_ID_MAX { return false }
+    let .Some(i) = s.place_of(id) else { return false }
+    !(s.dir.places[i].unified && id == "@inboxes")
+}
+
+fn folders_remove(mut list: Vec<str>, id: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == id { let _ = list.remove(i) ?? ""; return true }
+    }
+    false
+}
+
+fn folders_pin(mut s: Shell, id: str) {
+    if !folders_customizable(s, id) { return }
+    if folders_remove(mut s.prefs.folders_favorites, id) { return }
+    if s.prefs.folders_favorites.len() >= NAV_OPEN_MAX { return }
+    let _ = folders_remove(mut s.prefs.folders_hidden, id)
+    s.prefs.folders_favorites.push(id.clone())
+}
+
+fn folders_hide(mut s: Shell, id: str) {
+    if !folders_customizable(s, id) { return }
+    if folders_remove(mut s.prefs.folders_hidden, id) { return }
+    if s.prefs.folders_hidden.len() >= NAV_OPEN_MAX { return }
+    let _ = folders_remove(mut s.prefs.folders_favorites, id)
+    s.prefs.folders_hidden.push(id.clone())
+}
+
+fn folders_move(mut s: Shell, id: str, earlier: bool) {
+    let n = s.prefs.folders_favorites.len()
+    for i in 0..n {
+        if s.prefs.folders_favorites[i] != id { continue }
+        if (earlier && i == 0) || (!earlier && i + 1 == n) { return }
+        let j = if earlier { i - 1 } else { i + 1 }
+        let other = s.prefs.folders_favorites[j].clone()
+        s.prefs.folders_favorites[j] = id.clone()
+        s.prefs.folders_favorites[i] = move other
+        return
+    }
+}
+
+fn folders_visible(s: Shell, p: Place) -> bool {
+    if s.nav.folder_customize { return true }
+    if s.prefs.folders_favorites.contains(p.id) && folders_customizable(s, p.id) { return false }
+    if s.prefs.folders_hidden.contains(p.id) && folders_customizable(s, p.id) && !s.nav.folder_more { return false }
+    p.unified || folders_account_open(s, p.account) || s.nav.folder_more
+}
+
+fn folders_caps(s: Shell, p: Place) -> str {
+    if s.prefs.folders_hide_hints { return "" }
+    place_caps(p)
+}
+
+fn folders_count(s: Shell, p: Place) -> u64 {
+    if s.prefs.folders_hide_junk_counts && (p.role == "junk" || p.role == "trash") { return 0 }
+    p.unread
 }
 
 /// A row pressed beside a message being written: the message is put away as Escape puts it

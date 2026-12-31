@@ -841,6 +841,13 @@ pub struct Prefs {
     sidebar: bool = false
     sidebar_open: Vec<str> = []
     sidebar_all: bool = false
+    /// Independently folded accounts in the Folders sheet, by stable account id.
+    folders_collapsed: Vec<str> = []
+    /// Folders sheet display preferences only; never change folder roles or sync.
+    folders_favorites: Vec<str> = []
+    folders_hidden: Vec<str> = []
+    folders_hide_hints: bool = false
+    folders_hide_junk_counts: bool = false
     /// New mail outside the window (beacon.blood): banners are off until the person turns them
     /// on, then for `alert_for`; what the Dock badge counts.
     alerts: bool = false

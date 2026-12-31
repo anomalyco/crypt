@@ -474,3 +474,160 @@ test "cap_button focus IDs match rendered controls in Link card, Save contact, a
         assert d.s.focus_next == fid_body()
     }
 }
+
+struct FolderSheetApp {
+    s: Shell = Shell {}
+}
+
+impl ui.App<Act> for FolderSheetApp {
+    fn draw(a: FolderSheetApp, mut v: ui.View<Act>) { ui_draw(a.s, mut v) }
+    fn on(mut a: FolderSheetApp, msg: Act, mut cmds: ui.Cmds<Act>) {
+        if move reduce(mut a.s, msg) is .One { effect } { cmds.push(move effect) }
+    }
+}
+
+fn fsheet_has_text(w: ui.Scene<Act>, want: str) -> bool {
+    for i in 0..w.slab.v.decl.id.len() {
+        if (w.slab.v.decl.kind[i] is ui.engine.Kind.Text || w.slab.v.decl.kind[i] is ui.engine.Kind.Button) && tm_node_text(w, i) == want { return true }
+    }
+    false
+}
+
+fn fsheet_sample() -> FolderSheetApp {
+    let a = FolderSheetApp {}
+    a.s.vw = 820.0
+    a.s.vh = 720.0
+    a.s.dir.loaded = true
+    a.s.dir.accounts = [Account { id: "a", name: "Work" }, Account { id: "b", name: "Personal" }]
+    a.s.dir.places = [
+        Place { id: "@inboxes", name: "Unified inbox", unified: true, role: "inbox" },
+        Place { id: "a:inbox", account: "a", name: "Work inbox", role: "inbox" },
+        Place { id: "a:sent", account: "a", name: "Work sent", role: "sent" },
+        Place { id: "b:inbox", account: "b", name: "Personal inbox", role: "inbox" },
+        Place { id: "b:sent", account: "b", name: "Personal sent", role: "sent" },
+    ]
+    a.s.list.scope = "@inboxes"
+    a.s.folders_open = true
+    a
+}
+
+test "Folders sheet independent accounts render only expanded group rows, without changing scope (#111)" {
+    let a = fsheet_sample()
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Act>(NODE_CAP, a.s.vw, a.s.vh)
+    w.prefer(.Instant)
+    let _ = w.step(a, mut sh, ui.OutlineText {})
+    assert fsheet_has_text(w, "Work sent")
+    assert fsheet_has_text(w, "Personal sent")
+    assert fsheet_has_text(w, "Unified inbox")
+
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.FolderAccount { id: "a" } })
+    w.invalidate()
+    let _ = w.step(a, mut sh, ui.OutlineText {})
+    assert !fsheet_has_text(w, "Work sent")
+    assert fsheet_has_text(w, "Personal sent")
+    assert fsheet_has_text(w, "Unified inbox")
+    assert fsheet_has_text(w, "Work")
+    assert a.s.list.scope == "@inboxes" && a.s.folders_open
+    assert a.s.dir.places.len() == 5 && a.s.prefs.sidebar_open.len() == 0
+
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.FolderAccount { id: "b" } })
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.FolderAccount { id: "a" } })
+    w.invalidate()
+    let _ = w.step(a, mut sh, ui.OutlineText {})
+    assert fsheet_has_text(w, "Work sent")
+    assert !fsheet_has_text(w, "Personal sent")
+    assert fsheet_has_text(w, "Personal")
+}
+
+test "Folders sheet fold choices round trip by id and reject malformed preferences (#111)" {
+    let a = fsheet_sample()
+    assert !prefs_encode(a.s.prefs).contains("folders_collapsed")
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.FolderAccount { id: "a" } })
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.FolderAccount { id: "unknown" } })
+    let restored = Prefs {}
+    prefs_decode_value(mut restored, json_value(prefs_encode(a.s.prefs)))
+    assert restored.folders_collapsed.len() == 1 && restored.folders_collapsed[0] == "a"
+    a.s.prefs = restored
+    assert !folders_account_open(a.s, "a") && folders_account_open(a.s, "b")
+    prefs_decode_value(mut a.s.prefs, json_value("{\"folders_collapsed\":[\"b\",42,\"\",\"b\"]}"))
+    assert a.s.prefs.folders_collapsed.len() == 1 && a.s.prefs.folders_collapsed[0] == "b"
+}
+
+fn fsheet_custom_sample() -> FolderSheetApp {
+    let a = fsheet_sample()
+    a.s.dir.places = [
+        Place { id: "@inboxes", name: "Unified inbox", unified: true, role: "inbox", unread: 7 },
+        Place { id: "@trash", name: "Unified Trash", unified: true, role: "trash", unread: 99 },
+        Place { id: "@junk", name: "Unified Spam", unified: true, role: "junk", unread: 88 },
+        Place { id: "a:inbox", account: "a", name: "Work inbox", role: "inbox" },
+        Place { id: "a:sent", account: "a", name: "Work sent", role: "sent" },
+        Place { id: "b:inbox", account: "b", name: "Personal inbox", role: "inbox" },
+        Place { id: "b:sent", account: "b", name: "Personal sent", role: "sent" },
+    ]
+    a
+}
+
+test "Folders customization pins, orders, hides and restores IDs without changing directory (#111)" {
+    let a = fsheet_custom_sample()
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.FolderPin { id: "a:sent" } })
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.FolderPin { id: "b:sent" } })
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.FolderMove { id: "b:sent", earlier: true } })
+    assert a.s.prefs.folders_favorites.len() == 2 && a.s.prefs.folders_favorites[0] == "b:sent" && a.s.prefs.folders_favorites[1] == "a:sent"
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.FolderMove { id: "b:sent", earlier: true } })
+    assert a.s.prefs.folders_favorites.len() == 2 && a.s.prefs.folders_favorites[0] == "b:sent" && a.s.prefs.folders_favorites[1] == "a:sent"
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.FolderHide { id: "a:sent" } })
+    assert a.s.prefs.folders_favorites.len() == 1 && a.s.prefs.folders_favorites[0] == "b:sent"
+    assert a.s.prefs.folders_hidden.len() == 1 && a.s.prefs.folders_hidden[0] == "a:sent"
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.FolderHide { id: "@inboxes" } })
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.FolderPin { id: "unknown" } })
+    assert a.s.prefs.folders_hidden.len() == 1 && a.s.prefs.folders_hidden[0] == "a:sent" && a.s.prefs.folders_favorites.len() == 1 && a.s.prefs.folders_favorites[0] == "b:sent"
+    assert a.s.list.scope == "@inboxes" && a.s.dir.places.len() == 7
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.FolderHints })
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.FolderJunkCounts })
+
+    let persisted = Prefs {}
+    prefs_decode_value(mut persisted, json_value(prefs_encode(a.s.prefs)))
+    assert persisted.folders_favorites.len() == 1 && persisted.folders_favorites[0] == "b:sent" && persisted.folders_hidden.len() == 1 && persisted.folders_hidden[0] == "a:sent"
+    assert persisted.folders_hide_hints && persisted.folders_hide_junk_counts
+    a.s.prefs = persisted
+    assert !folders_visible(a.s, a.s.dir.places[4])
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.FolderMore })
+    assert folders_visible(a.s, a.s.dir.places[4])
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.FolderHide { id: "a:sent" } })
+    assert a.s.prefs.folders_hidden.len() == 0
+    assert a.s.dir.places[1].unread == 99 && a.s.dir.places[2].unread == 88
+
+    prefs_decode_value(mut a.s.prefs, json_value("{\"folders_favorites\":[\"a:sent\",\"a:sent\",42,\"\"],\"folders_hidden\":[\"a:sent\",\"b:sent\"]}"))
+    assert a.s.prefs.folders_favorites.len() == 0 && a.s.prefs.folders_hidden.len() == 2
+}
+
+test "Folders sheet customization renders favorites and hidden rows, preserves keyboard shortcuts (#111)" {
+    let a = fsheet_custom_sample()
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Act>(NODE_CAP, a.s.vw, a.s.vh)
+    w.prefer(.Instant)
+    let _ = w.step(a, mut sh, ui.OutlineText {})
+    assert fsheet_has_text(w, "G #") && fsheet_has_text(w, "99") && fsheet_has_text(w, "88")
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.FolderPin { id: "a:sent" } })
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.FolderHide { id: "b:sent" } })
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.FolderAccount { id: "a" } })
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.FolderHints })
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.FolderJunkCounts })
+    w.invalidate()
+    let _ = w.step(a, mut sh, ui.OutlineText {})
+    assert fsheet_has_text(w, "Favorites")
+    assert fsheet_has_text(w, "Work sent · Work")
+    assert !fsheet_has_text(w, "Personal sent")
+    assert !fsheet_has_text(w, "G #") && !fsheet_has_text(w, "99") && !fsheet_has_text(w, "88")
+    assert fsheet_has_text(w, "7")
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.FolderCustomize })
+    w.invalidate()
+    let _ = w.step(a, mut sh, ui.OutlineText {})
+    assert fsheet_has_text(w, "Personal sent") && fsheet_has_text(w, "Restore")
+
+    let spy = KeySpy { s: a.s }
+    let scene = kt_open(spy, mut sh)
+    kt_key(mut scene, mut spy, .Char { ch: '3' }, shifted())
+    assert spy.sent.len() == 1 && spy.sent[0] is .PlacePick { index: 1 }
+}
