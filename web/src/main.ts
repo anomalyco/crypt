@@ -1743,8 +1743,16 @@ const actions: Actions = {
     }
   },
 
+  setShowAccountLabels(on) {
+    if (state.prefs.showAccountLabels === on) return
+    state.prefs = { ...state.prefs, showAccountLabels: on }
+    savePrefs(state.prefs)
+    render(true)
+    if (state.settingsOpen) renderOverlay()
+  },
+
   resetPrefs() {
-    state.prefs = { ...DEFAULT_PREFS, layout: state.prefs.layout }
+    state.prefs = { ...DEFAULT_PREFS, layout: state.prefs.layout, showAccountLabels: state.prefs.showAccountLabels }
     savePrefs(state.prefs)
     applyPrefs(state.prefs)
     if (state.settingsOpen) renderOverlay()

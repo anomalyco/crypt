@@ -210,7 +210,10 @@ fn fgv_member(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics, i: u64, r: Row
     let fill = triage_fill(s, k, i, r)
     let subject = if r.subject.len() == 0 { "(No subject)" } else { r.subject }
     let time_w = time_col_w(mut v)
-    let room = m.list.w - TEXT_X - FGV_INDENT - END_X - time_w - PANE_GAP - pane_marks_w(r)
+    let account = pane_row_account_label(s, r)
+    let account_w = pane_row_account_w(mut v, account, PANE_ACCOUNT_MAX_W)
+    let account_span: f32 = if account_w > 0.0 { account_w + PANE_GAP } else { 0.0 }
+    let room = m.list.w - TEXT_X - FGV_INDENT - END_X - time_w - PANE_GAP - pane_marks_w(r) - account_span
     let roomy = r.preview.len() > 0 && pane_guess_w(subject, PT_ROW) + PANE_GAP + PANE_PREVIEW <= room
     let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fixed(h) })
     paper.v_pad(mut v, insets(ROW_INSET, 0.0, ROW_INSET, 0.0))
@@ -236,6 +239,7 @@ fn fgv_member(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics, i: u64, r: Row
     } else {
         line(mut v, "subject", subject, .Fill, PANE_ROW_LH, f, k.body)
     }
+    pane_row_account(mut v, k, account, account_w)
     pane_marks(mut v, k, r)
     line(mut v, "when", r.when, .Fixed(time_w), PANE_META_LH, font_end(PT_META, ui.FACE_REGULAR), k.muted)
     v.end(move c)
@@ -267,10 +271,16 @@ fn fgv_member_two(mut v: ui.View<Act>, s: Shell, k: Look, i: u64, r: Row, h: f32
     pane_marks(mut v, k, r)
     line(mut v, "when", r.when, .Hug, PANE_META_LH, font(PT_META, ui.FACE_REGULAR), k.muted)
     v.end(move top)
-    if r.preview.len() > 240 {
-        line(mut v, "preview", first_words(r.preview, 240), .Fill, PANE_ROW_LH, font(PT_ROW, ui.FACE_REGULAR), k.muted)
+    let account = pane_row_account_label(s, r)
+    let preview = if r.preview.len() > 240 { first_words(r.preview, 240) } else { r.preview.clone() }
+    if account == "" {
+        line(mut v, "preview", preview, .Fill, PANE_ROW_LH, font(PT_ROW, ui.FACE_REGULAR), k.muted)
     } else {
-        line(mut v, "preview", r.preview, .Fill, PANE_ROW_LH, font(PT_ROW, ui.FACE_REGULAR), k.muted)
+        let account_w = pane_row_account_w(mut v, account, PANE_ACCOUNT_TWO_MAX_W)
+        let detail = v.open_row("detail", ui.Box { w: .Fill, h: .Fixed(PANE_ROW_LH), gap: 8.0, align: .Center })
+        line(mut v, "preview", preview, .Fill, PANE_ROW_LH, font(PT_ROW, ui.FACE_REGULAR), k.muted)
+        pane_row_account(mut v, k, account, account_w)
+        v.end(move detail)
     }
     v.end(move c)
     triage_check(mut v, s, k, i, r, h)

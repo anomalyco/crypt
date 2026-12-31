@@ -537,12 +537,44 @@ fn pane_day(mut v: ui.View<Act>, k: Look, text: str) {
 
 /// A row's press target, the whole of its fill: spoken once as who, the subject, when, then
 /// its state. Pointing keeps the date in place and reveals no extra controls.
+const PANE_ACCOUNT_MAX_W: f32 = 104.0
+const PANE_ACCOUNT_TWO_MAX_W: f32 = 88.0
+
+/// Account context only belongs in the multi-account unified inbox when opted in (#53).
+/// Never guess from a sender; duplicate display names fall back to the account's address.
+fn pane_row_account_label(s: Shell, r: Row) -> str {
+    if !s.prefs.show_account_labels || s.list.scope != "@inboxes" || s.search.open
+        || s.dir.accounts.len() < 2 || r.kind != RowKind.Thread { return "" }
+    for a in s.dir.accounts {
+        if a.id != r.key.account { continue }
+        if a.name == "" { return a.address.clone() }
+        for other in s.dir.accounts {
+            if other.id != a.id && other.name == a.name && a.address != "" { return a.address.clone() }
+        }
+        return a.name.clone()
+    }
+    ""
+}
+
+fn pane_row_account_w(mut v: ui.View<Act>, label: str, max_w: f32) -> f32 {
+    if label == "" { return 0.0 }
+    let f = font_end(PT_META, ui.FACE_REGULAR)
+    std.num.min<f32>(max_w, ceil_pt(text_w(mut v, label, f) + 2.0))
+}
+
+fn pane_row_account(mut v: ui.View<Act>, k: Look, label: str, w: f32) {
+    if label == "" || !(w > 0.0) { return }
+    line(mut v, "account", label, .Fixed(w), PANE_META_LH, font_end(PT_META, ui.FACE_REGULAR), k.faint)
+}
+
 fn pane_row_hit(mut v: ui.View<Act>, s: Shell, i: u64, r: Row, subject: str, fill: ui.Color) {
     let who = if r.who.len() > 0 { r.who } else { r.address }
     let said = std.text.with_capacity(96)
     said.push(who)
     said.push(", ")
     said.push(subject)
+    let account = pane_row_account_label(s, r)
+    if account != "" { said.push(", account "); said.push(account) }
     said.push(", ")
     said.push(r.when)
     if r.unread { said.push(", unread") }
@@ -600,7 +632,10 @@ fn pane_thread(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics, i: u64, r: Ro
     let fill = triage_fill(s, k, i, r)
     let subject = if r.subject.len() == 0 { "(No subject)" } else { r.subject }
     let time_w = time_col_w(mut v)
-    let room = m.list.w - TEXT_X - END_X - who_w - time_w - 2.0 * PANE_GAP - pane_marks_w(r)
+    let account = pane_row_account_label(s, r)
+    let account_w = pane_row_account_w(mut v, account, PANE_ACCOUNT_MAX_W)
+    let account_span: f32 = if account_w > 0.0 { account_w + PANE_GAP } else { 0.0 }
+    let room = m.list.w - TEXT_X - END_X - who_w - time_w - 2.0 * PANE_GAP - pane_marks_w(r) - account_span
     let roomy = r.preview.len() > 0 && pane_guess_w(subject, PT_ROW) + PANE_GAP + PANE_PREVIEW <= room
     let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fixed(h) })
     paper.v_pad(mut v, insets(ROW_INSET, 0.0, ROW_INSET, 0.0))
@@ -627,6 +662,7 @@ fn pane_thread(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics, i: u64, r: Ro
     } else {
         line(mut v, "subject", subject, .Fill, PANE_ROW_LH, f, k.body)
     }
+    pane_row_account(mut v, k, account, account_w)
     pane_marks(mut v, k, r)
     line(mut v, "when", r.when, .Fixed(time_w), PANE_META_LH, font_end(PT_META, ui.FACE_REGULAR), k.muted)
     v.end(move c)
@@ -658,8 +694,18 @@ fn pane_thread_two(mut v: ui.View<Act>, s: Shell, k: Look, i: u64, r: Row, h: f3
     pane_marks(mut v, k, r)
     line(mut v, "when", r.when, .Hug, PANE_META_LH, font(PT_META, ui.FACE_REGULAR), k.muted)
     v.end(move top)
-    line(mut v, "subject", subject, .Fill, PANE_ROW_LH, font(PT_ROW, if r.unread { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }),
-        if r.unread { k.body } else { k.muted })
+    let account = pane_row_account_label(s, r)
+    let sf = font(PT_ROW, if r.unread { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+    let sc = if r.unread { k.body } else { k.muted }
+    if account == "" {
+        line(mut v, "subject", subject, .Fill, PANE_ROW_LH, sf, sc)
+    } else {
+        let account_w = pane_row_account_w(mut v, account, PANE_ACCOUNT_TWO_MAX_W)
+        let detail = v.open_row("detail", ui.Box { w: .Fill, h: .Fixed(PANE_ROW_LH), gap: 8.0, align: .Center })
+        line(mut v, "subject", subject, .Fill, PANE_ROW_LH, sf, sc)
+        pane_row_account(mut v, k, account, account_w)
+        v.end(move detail)
+    }
     v.end(move c)
     triage_check(mut v, s, k, i, r, h)
     v.end(move box)

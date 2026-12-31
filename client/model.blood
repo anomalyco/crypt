@@ -838,6 +838,8 @@ pub struct Prefs {
     show_empty_tabs: bool = false
     /// After archiving or removing an open conversation, open the next newer one instead of older.
     advance_newer: bool = false
+    /// Show the receiving account on rows in multi-account All inboxes (#53).
+    show_account_labels: bool = false
 }
 
 /// Progress of an in-flight non-inbox IMAP folder read (mailboxes.blood).
@@ -1318,6 +1320,7 @@ pub enum Act {
     SetSplitInbox { on: bool }
     SetShowEmptyTabs { on: bool }
     SetAdvanceNewer { on: bool }
+    SetShowAccountLabels { on: bool }
     SetLayout { which: UiKind }
     Automatic { on: bool }
     /// The theme, the accent, and the way back to how the appearance came (appearance.blood

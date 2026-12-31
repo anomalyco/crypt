@@ -286,6 +286,18 @@
   font-weight: 400;
 }
 
+.row-account {
+  margin-left: auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--faint);
+  font-size: calc(12px * var(--scale));
+}
+
 .row-flags {
   display: inline-flex;
   align-items: center;

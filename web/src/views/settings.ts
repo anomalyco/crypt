@@ -226,6 +226,20 @@ export function renderSettings(state: AppState, actions: Actions): HTMLElement {
         (layout) => actions.setLayout(layout),
       ),
     ),
+    el(
+      "div",
+      { class: "settings-row" },
+      el("div", { class: "settings-row-label" }, "Account in All inboxes"),
+      segmented(
+        [
+          { id: "off", name: "Off" },
+          { id: "on", name: "On" },
+        ],
+        p.showAccountLabels ? "on" : "off",
+        "Account in All inboxes",
+        (v) => actions.setShowAccountLabels(v === "on"),
+      ),
+    ),
     accountsSection,
     el("div", { class: "settings-divider" }),
     el(

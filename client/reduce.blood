@@ -1435,6 +1435,10 @@ pub fn reduce(mut s: Shell, act: Act) -> Cmd<Act> {
             s.prefs.advance_newer = on
             s.native.prefs_dirty = true
         }
+        .SetShowAccountLabels { on } => {
+            s.prefs.show_account_labels = on
+            s.native.prefs_dirty = true
+        }
         .SetShowEmptyTabs { on } => {
             s.prefs.show_empty_tabs = on
             s.tab_desk.changed = true

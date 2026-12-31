@@ -12,6 +12,7 @@ export const DEFAULT_PREFS: Prefs = {
   density: "default",
   textSize: 100,
   layout: "zen",
+  showAccountLabels: false,
 }
 
 export const MODES: Array<{ id: AppearanceMode; name: string }> = [
@@ -283,7 +284,8 @@ export function loadPrefs(): Prefs {
       ? (p.textSize as TextSizeId)
       : DEFAULT_PREFS.textSize
     const layout = isUiKind(p.layout) ? p.layout : DEFAULT_PREFS.layout
-    return { mode, theme, accent, density, textSize, layout }
+    const showAccountLabels = p.showAccountLabels === true
+    return { mode, theme, accent, density, textSize, layout, showAccountLabels }
   } catch {
     return { ...DEFAULT_PREFS }
   }

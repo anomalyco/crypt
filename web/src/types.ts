@@ -346,6 +346,7 @@ export interface Prefs {
   density: DensityId
   textSize: TextSizeId
   layout: UiKind
+  showAccountLabels: boolean
 }
 
 export type Screen = "loading" | "login" | "list" | "reader" | "compose"

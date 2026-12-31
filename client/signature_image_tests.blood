@@ -1427,3 +1427,79 @@ test "advance_newer moves to the next newer conversation when archiving an open 
     prefs_decode_value(mut decoded, json_value(prefs_encode(s2.prefs)))
     assert decoded.advance_newer
 }
+
+fn sig_list_has_text(w: ui.Scene<Act>, list: ui.Rect, want: str) -> bool {
+    for i in 0..w.slab.v.decl.id.len() {
+        if w.slab.v.decl.kind[i] is ui.engine.Kind.Text && tm_node_text(w, i) == want {
+            let r = w.slab.laid.target[i]
+            if r.x >= list.x && r.x < list.x + list.w && r.y >= list.y && r.y < list.y + list.h { return true }
+        }
+    }
+    false
+}
+
+test "show_account_labels is off by default, round-trips, and shows right-side labels in All inboxes (#53)" {
+    let d = Shell {}
+    assert !d.prefs.show_account_labels
+    assert !prefs_encode(d.prefs).contains("show_account_labels")
+    let _ = reduce(mut d, .SetShowAccountLabels { on: true })
+    assert d.prefs.show_account_labels
+    let enc = prefs_encode(d.prefs)
+    assert enc.contains("\"show_account_labels\":true")
+    let decoded = Prefs {}
+    prefs_decode_value(mut decoded, json_value(enc))
+    assert decoded.show_account_labels
+
+    // Disambiguates duplicate names, skips unknown/search/group/single-account/folder.
+    d.dir.accounts = [
+        Account { id: "a", name: "Gmail", address: "a@example.com" },
+        Account { id: "b", name: "Gmail", address: "b@example.com" },
+    ]
+    d.list.scope = "@inboxes"
+    let row = Row { key: Key { account: "a", id: "1" }, address: "sender@example.com" }
+    assert pane_row_account_label(d, row) == "a@example.com"
+    row.key.account = "unknown"
+    assert pane_row_account_label(d, row) == ""
+    row.key.account = "a"
+    d.search.open = true
+    assert pane_row_account_label(d, row) == ""
+    d.search.open = false
+    row.kind = .Group
+    assert pane_row_account_label(d, row) == ""
+    row.kind = .Thread
+    d.list.scope = "a:inbox"
+    assert pane_row_account_label(d, row) == ""
+    d.list.scope = "@inboxes"
+    d.prefs.show_account_labels = false
+    assert pane_row_account_label(d, row) == ""
+
+    // Renders in Zen, Classic, and Mail only when enabled, and sits to the right of the subject.
+    for layout in [UiKind.Zen, UiKind.Classic, UiKind.Mail] {
+        let app = TmApp {}
+        app.s.vw = 1260.0
+        app.s.vh = 816.0
+        app.s.prefs.layout = layout
+        app.s.prefs.split = false
+        app.s.dir.loaded = true
+        app.s.dir.accounts = [Account { id: "a", name: "Work mailbox" }, Account { id: "b", address: "me@example.com" }]
+        app.s.list.scope = "@inboxes"
+        app.s.list.title = "All inboxes"
+        app.s.rows = [
+            Row { key: Key { account: "a", id: "1" }, who: "Lina", subject: "One", when: "Today" },
+            Row { key: Key { account: "b", id: "2" }, who: "Tessa", subject: "Two", when: "Today" },
+        ]
+        let m = metrics(app.s)
+        let _ = feed_resize(mut app.s, m.list.h, row_height(app.s))
+        feed_rebuild(mut app.s, false)
+        let off = tm_render(app)
+        assert !sig_list_has_text(off, m.list, "Work mailbox")
+
+        app.s.prefs.show_account_labels = true
+        let on = tm_render(app)
+        assert sig_list_has_text(on, m.list, "Work mailbox")
+        assert sig_list_has_text(on, m.list, "me@example.com")
+        let .Some(subj_r) = tm_find_text_rect(on, "One") else { assert false; return }
+        let .Some(acct_r) = tm_find_text_rect(on, "Work mailbox") else { assert false; return }
+        assert acct_r.x > subj_r.x
+    }
+}

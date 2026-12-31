@@ -70,6 +70,7 @@ export interface Actions {
   setTheme: (theme: ThemeId) => void
   setAccent: (accent: AccentId) => void
   setDensity: (density: DensityId) => void
+  setShowAccountLabels: (on: boolean) => void
   setTextSize: (size: TextSizeId) => void
   setLayout: (layout: UiKind) => void
   resetPrefs: () => void

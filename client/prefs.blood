@@ -101,7 +101,7 @@ fn prf_height(s: Shell, inner: f32, mut v: ui.View<Act>) -> f32 {
     let count = prf_senders(s).len()
     let signatures: f32 = if count > 0 { HEADING_H + count.to_f32() * PRF_ACCOUNT_H } else { 0.0 }
     let code_row = PRF_NOTE_Y + prf_note_h(inner) + 6.0
-    let codes = HEADING_H + 4.0 * code_row + (if s.dir.auto_signin is .Some(_) { code_row } else { 0.0 })
+    let codes = HEADING_H + 5.0 * code_row + (if s.dir.auto_signin is .Some(_) { code_row } else { 0.0 })
     let adding: f32 = if s.setup.offered { PRF_ACCOUNT_H } else { 0.0 }
     // Split view's row and the sidebar's each carry a sentence; the other four are plain rows (including layout).
     keychain + automatic + network + codes + photo_settings_h(s, inner) + signatures + snippets_settings_h(s) + 2.0 * PRF_PAD + PRF_TITLE_H + 3.0 * HEADING_H + 4.0 * PRF_ROW_H
@@ -160,6 +160,8 @@ fn prf_content(s: Shell, k: Look, inner: f32, mut v: ui.View<Act>) {
         prf_note_h(inner), s.prefs.show_empty_tabs, Act.SetShowEmptyTabs { on: !s.prefs.show_empty_tabs }, mut v)
     prf_switch(s, k, "advance_newer", "Open newer after archiving", "Move to the next newer email instead of the older one.",
         prf_note_h(inner), s.prefs.advance_newer, Act.SetAdvanceNewer { on: !s.prefs.advance_newer }, mut v)
+    prf_switch(s, k, "account_labels", "Show account in All inboxes", "Show which account each message arrived in.",
+        prf_note_h(inner), s.prefs.show_account_labels, Act.SetShowAccountLabels { on: !s.prefs.show_account_labels }, mut v)
     prf_switch(s, k, "code_done", "Done once copied", "Archive a sign-in code conversation after copying its code.",
         prf_note_h(inner), s.prefs.code_done_on_copy, Act.Code { act: CodeAct.SetDoneOnCopy { on: !s.prefs.code_done_on_copy } }, mut v)
     if s.dir.auto_signin is .Some(on) {
