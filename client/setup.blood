@@ -86,6 +86,8 @@ pub struct Setup {
     signed: Vec<str> = []
     bound_server: bool = false
     open: bool = false
+    /// First account connected: an optional notification choice, no sign-in fields remain.
+    notification_offer: bool = false
     step: SetupStep = SetupStep.Address
     address: ui.TextField = ui.TextField {}
     host: ui.TextField = ui.TextField {}
@@ -169,7 +171,7 @@ pub fn setup_close(mut s: Shell) {
 
 /// A field's edit, while its step shows it.
 pub fn setup_edit(mut s: Shell, field: SetupField, change: ui.FieldChange) {
-    if !s.setup.open { return }
+    if !s.setup.open || s.setup.notification_offer { return }
     let changed = match field {
         .Address => s.setup.step is .Address && s.setup.address.apply_change(change) is .Changed
         .Host => s.setup.step is .Server && s.setup.host.apply_change(change) is .Changed
@@ -376,7 +378,7 @@ fn setup_unsubmit(mut s: Shell, why: str) {
 
 /// Return, or the form's solid button.
 pub fn setup_next(mut s: Shell) {
-    if !s.setup.open { return }
+    if !s.setup.open || s.setup.notification_offer { return }
     match s.setup.step {
         .Address => setup_submit_address(mut s)
         .Server => if s.setup.google.active { google_submit(mut s) }
@@ -389,7 +391,7 @@ pub fn setup_next(mut s: Shell) {
 /// One step back: Change returns to the address with its words selected, and Cancel lets a
 /// sign-in that is being asked for or waiting go.
 pub fn setup_back(mut s: Shell) {
-    if !s.setup.open { return }
+    if !s.setup.open || s.setup.notification_offer { return }
     match s.setup.step {
         .Address => setup_close(mut s)
         .Server => {
@@ -515,6 +517,9 @@ pub fn setup_finish(mut s: Shell, ticket: u64, result: str) {
     let reply = json_value(result)
     if word(reply, "ok") == "Configured" {
         let reading = word(reply, "reading")
+        let offer_notifications = here && s.setup.rejoin == "" && !s.setup.smtp && reading != "" &&
+            s.dir.loaded && !beacon_real(s) && s.bound_accounts.len() == 0 && s.setup.signed.len() == 0 &&
+            s.beacon.live && !s.prefs.alert_offer_seen && !s.prefs.alerts
         let sending = word(reply, "sending")
         if reading != "" {
             if !s.setup.signed.contains(reading) { s.setup.signed.push(reading.clone()) }
@@ -563,6 +568,14 @@ pub fn setup_finish(mut s: Shell, ticket: u64, result: str) {
                 s.say(if rejoined { "Signed in" } else { "Account added" }, .Quiet, "Set up sending",
                     .SetupSending, 7000)
                 s.notice.account = reading.clone()
+            }
+            if offer_notifications {
+                // The sign-in form was reset above; never retain its credentials or ticket.
+                s.setup.open = true
+                s.setup.notification_offer = true
+                s.prefs.alert_offer_seen = true
+                s.native.prefs_dirty = true
+                s.focus_next = fid_setup_notification_skip()
             }
         }
         return

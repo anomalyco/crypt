@@ -151,6 +151,8 @@ pub enum BeaconAsk {
 /// The person's own choices (Settings › Notifications, the command menu).
 pub enum BeaconAct {
     Alerts { on: bool }
+    /// The first-account form’s explicit alert choice. None leaves alerts off.
+    SetupChoice { which: Option<BeaconFor> }
     For { which: BeaconFor }
     Badge { which: BeaconBadge }
     Menu { on: bool }
@@ -231,11 +233,13 @@ pub fn beacon_json(p: Prefs) -> str {
         .All => "all"
         .Off => "off"
     }
-    ",\"alerts\":${p.alerts},\"alert_for\":\"${which}\",\"menu_bar\":${p.menu_bar},\"badge\":\"${badge}\""
+    let seen = if p.alert_offer_seen { ",\"alert_offer_seen\":true" } else { "" }
+    "${seen},\"alerts\":${p.alerts},\"alert_for\":\"${which}\",\"menu_bar\":${p.menu_bar},\"badge\":\"${badge}\""
 }
 
 pub fn beacon_load(mut p: Prefs, v: std.json.Value) {
     if field(v, "alerts") is .Bool { value } { p.alerts = value }
+    if field(v, "alert_offer_seen") is .Bool { value } { p.alert_offer_seen = value }
     if field(v, "menu_bar") is .Bool { value } { p.menu_bar = value }
     let which = word(v, "alert_for")
     if which == "people" { p.alert_for = .People }
@@ -277,7 +281,20 @@ fn beacon_clear(mut s: Shell) {
 /// banners may follow; turning them off takes back every banner still up.
 pub fn beacon_reduce(mut s: Shell, act: BeaconAct) {
     match act {
+        .SetupChoice { which } => {
+            if !s.setup.open || !s.setup.notification_offer { return }
+            setup_close(mut s)
+            if which is .Some(mode) {
+                s.prefs.alert_for = mode
+                beacon_reduce(mut s, .Alerts { on: true })
+                // The directory may still be loading. The host checks real OS consent before
+                // issuing the request, and retains this choice until the account is listed.
+                s.beacon.ask_next = s.beacon.live
+            }
+            s.native.prefs_dirty = true
+        }
         .Alerts { on } => {
+            s.prefs.alert_offer_seen = true
             if on {
                 if !s.prefs.alerts {
                     s.prefs.alerts = true

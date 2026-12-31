@@ -844,6 +844,8 @@ pub struct Prefs {
     /// New mail outside the window (beacon.blood): banners are off until the person turns them
     /// on, then for `alert_for`; what the Dock badge counts.
     alerts: bool = false
+    /// Whether the initial new-mail alert offer was shown or alerts set by the person.
+    alert_offer_seen: bool = false
     alert_for: BeaconFor = BeaconFor.People
     badge: BeaconBadge = BeaconBadge.Important
     menu_bar: bool = false

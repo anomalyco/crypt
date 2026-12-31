@@ -39,9 +39,11 @@ pub fn fid_setup(field: SetupField) -> ui.Id {
 
 /// The form's solid button.
 pub fn fid_setup_go() -> ui.Id { setup_all().child("go") }
+pub fn fid_setup_notification_skip() -> ui.Id { setup_all().child("not-now") }
 
 /// The form's name: the first account is the person's mail, any later one an account.
 fn setup_title(s: Shell) -> str {
+    if s.setup.notification_offer { return "New mail alerts" }
     if s.setup.smtp { return "Set up sending" }
     if s.setup.rejoin != "" { return "Sign in again" }
     if s.dir.accounts.len() == 0 { "Add your mail" } else { "Add an account" }
@@ -97,6 +99,11 @@ fn setup_words_h(text: str, inner: f32) -> f32 {
 
 /// How tall the form's content stands at its step, every part of it a fixed height.
 fn setup_height(s: Shell, inner: f32) -> f32 {
+    if s.setup.notification_offer { return 2.0 * SETUP_PAD + SETUP_TITLE_H + SETUP_UNDER_TITLE + 4.0 * SETUP_ROW_GAP + 16.0 +
+        setup_words_h("Alerts appear while Crypt is in the background and can include a sender, subject and message preview.", inner) +
+        setup_words_h("All mail skips Promotions, Sales, Notifications, Updates, Newsletters and Social unless watched.", inner) +
+        setup_words_h("Change your choice later in Settings → Notifications.", inner) +
+        3.0 * SETUP_KEY_H + SETUP_LINK_H }
     let fields: f32 = if s.setup.step is .Address { SETUP_FIELD_H }
         else if s.setup.google.active { SETUP_TITLE_H }
         else if s.setup.microsoft.active { SETUP_TITLE_H + microsoft_fields_h(s) }
@@ -161,6 +168,23 @@ fn setup_content(s: Shell, k: Look, inner: f32, mut v: ui.View<Act>) {
     v.spacer("gap", .Fill, .Fixed(1.0))
     keycap(mut v, "esc", "Esc", k)
     v.end(move title)
+    if s.setup.notification_offer {
+        v.spacer("under_title", .Fill, .Fixed(SETUP_UNDER_TITLE))
+        setup_words(mut v, "about-alerts", "Alerts appear while Crypt is in the background and can include a sender, subject and message preview.", inner, k.muted)
+        v.spacer("offer-gap", .Fill, .Fixed(SETUP_ROW_GAP))
+        let _ = setup_solid(mut v, "alert-people", "Turn on — People", .Fill, SETUP_KEY_H, s, k, Act.Beacon { act: .SetupChoice { which: .Some(.People) } })
+        v.spacer("offer-btn-1", .Fill, .Fixed(8.0))
+        let _ = key_button(mut v, "alert-all", "Turn on — All mail", SETUP_KEY_H, s, Act.Beacon { act: .SetupChoice { which: .Some(.All) } })
+        v.spacer("offer-btn-2", .Fill, .Fixed(8.0))
+        let _ = key_button(mut v, "alert-watched", "Turn on — Watched", SETUP_KEY_H, s, Act.Beacon { act: .SetupChoice { which: .Some(.Watched) } })
+        v.spacer("offer-filter-gap", .Fill, .Fixed(SETUP_ROW_GAP))
+        setup_words(mut v, "filter", "All mail skips Promotions, Sales, Notifications, Updates, Newsletters and Social unless watched.", inner, k.muted)
+        v.spacer("offer-later-gap", .Fill, .Fixed(SETUP_ROW_GAP))
+        setup_words(mut v, "later", "Change your choice later in Settings → Notifications.", inner, k.muted)
+        v.spacer("offer-skip-gap", .Fill, .Fixed(SETUP_ROW_GAP))
+        setup_link(s, k, "not-now", "Not now", "Leave new mail alerts off", Act.Beacon { act: .SetupChoice { which: .None } }, mut v)
+        return
+    }
     v.spacer("under_title", .Fill, .Fixed(SETUP_UNDER_TITLE))
     if s.setup.step is .Address {
         setup_words(mut v, "about", setup_sentence(s), inner, k.muted)

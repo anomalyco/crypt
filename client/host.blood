@@ -371,7 +371,7 @@ fn pump(mut p: Pump, mut s: Shell, mut w: ui.Scene<Act>, tx: std.sync.Sink<Work>
                     // A queued request may be waiting for an in-flight snapshot read to settle.
                     if s.net.queue.len() > 0 { return true }
                     // Dispatch a one-shot initial pull (when auto_sync is off) after queued UI refreshes drain.
-                    if !blocking && !p.checking && !faulted && !s.setup.open && !s.net.down && s.dir.network != "Offline" {
+                    if !blocking && !p.checking && !faulted && (!s.setup.open || s.setup.notification_offer) && !s.net.down && s.dir.network != "Offline" {
                         if s.native.initial_pulls.len() > 0 {
                             pump_try_initial_pull(mut p, mut s, tx)
                             if p.link is .Faulted { .. } { continue }
@@ -381,7 +381,7 @@ fn pump(mut p: Pump, mut s: Shell, mut w: ui.Scene<Act>, tx: std.sync.Sink<Work>
                     // Dispatch background autosync here (before returning idle) while leaving
                     // `p.main` idle, so user commands stay decoupled from periodic checks.
                     if !blocking && !p.checking && !faulted && s.automatic &&
-                        s.clock.now_ms >= s.next_incoming && !s.draft.dirty && !s.setup.open &&
+                        s.clock.now_ms >= s.next_incoming && !s.draft.dirty && (!s.setup.open || s.setup.notification_offer) &&
                         !s.net.down && s.dir.network != "Offline" {
                         match tx.try_send(Work.CheckIncoming) {
                             .Ok(_) => {

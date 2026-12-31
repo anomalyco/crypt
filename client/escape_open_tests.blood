@@ -165,3 +165,84 @@ test "titlebar_rects covers top-bar controls and search field while leaving blan
     assert qr.w > 0.0 && qr.y < WIN_TITLEBAR_H
     assert eo_rect_covers(srects, qr.x + qr.w * 0.5, std.num.min<f32>(WIN_TITLEBAR_H - 1.0, qr.y + qr.h * 0.5))
 }
+
+
+priv fn tt_alert_setup() -> Shell {
+    let s = Shell {}
+    s.dir.loaded = true
+    s.setup.open = true
+    s.setup.waiting = 7
+    s.beacon.live = true
+    s
+}
+
+priv fn tt_finish_alert_setup(mut s: Shell) {
+    setup_finish(mut s, 7, "{\"ok\":\"Configured\",\"reading\":\"imap1\",\"sending\":\"imap1\"}")
+}
+
+test "first account notification offer remains opt-in and its Not now choice is remembered" {
+    let s = tt_alert_setup()
+    tt_finish_alert_setup(mut s)
+    assert s.setup.open && s.setup.notification_offer
+    assert s.prefs.alert_offer_seen && s.native.prefs_dirty
+    assert !s.prefs.alerts && !s.beacon.ask_next
+    assert s.setup.waiting == 0 && s.setup.entry.secret.len() == 0
+    let _ = reduce(mut s, Act.Beacon { act: .SetupChoice { which: .None } })
+    assert !s.setup.open && !s.prefs.alerts && !s.beacon.ask_next
+    let decoded = Prefs {}
+    prefs_decode_value(mut decoded, json_value(prefs_encode(s.prefs)))
+    assert decoded.alert_offer_seen && !decoded.alerts
+    let next = tt_alert_setup()
+    next.prefs = move decoded
+    tt_finish_alert_setup(mut next)
+    assert !next.setup.notification_offer && !next.prefs.alerts
+}
+
+test "first account choice selects the existing alert scope and defers the system request until host turn" {
+    for which in [BeaconFor.People, BeaconFor.All, BeaconFor.Watched] {
+        let s = tt_alert_setup()
+        tt_finish_alert_setup(mut s)
+        let _ = reduce(mut s, Act.Beacon { act: .SetupChoice { which: .Some(which) } })
+        assert !s.setup.open && s.prefs.alerts && s.prefs.alert_for == which
+        assert s.beacon.ask_next && s.beacon.last is .None
+        assert s.native.prefs_dirty
+    }
+}
+
+test "existing accounts, stale replies, sign-in again and unsupported hosts never prompt for alerts" {
+    let existing = tt_alert_setup()
+    existing.dir.accounts = [Account { id: "existing", name: "Existing" }]
+    tt_finish_alert_setup(mut existing)
+    assert !existing.setup.notification_offer && !existing.prefs.alerts
+    let rejoin = tt_alert_setup()
+    rejoin.setup.rejoin = "imap1"
+    rejoin.prefs.alert_for = .Watched
+    tt_finish_alert_setup(mut rejoin)
+    assert !rejoin.setup.notification_offer && rejoin.prefs.alert_for == BeaconFor.Watched
+    let unsupported = tt_alert_setup()
+    unsupported.beacon.live = false
+    tt_finish_alert_setup(mut unsupported)
+    assert !unsupported.setup.notification_offer
+    let stale = tt_alert_setup()
+    stale.setup.waiting = 8
+    tt_finish_alert_setup(mut stale)
+    assert !stale.setup.notification_offer && !stale.beacon.ask_next
+    let unsaved = tt_alert_setup()
+    setup_finish(mut unsaved, 7, "{\"ok\":\"Configured\",\"reading\":\"imap1\",\"saved\":false}")
+    assert !unsaved.setup.notification_offer
+}
+
+test "notification offer contains the three explicit choices and the bulk exclusion explanation" {
+    let app = TmApp {}
+    app.s = tt_alert_setup()
+    tt_finish_alert_setup(mut app.s)
+    app.s.vw = 900.0
+    app.s.vh = 700.0
+    let scene = tm_render(app)
+    assert tt_has_button(scene, "Turn on — People")
+    assert tt_has_button(scene, "Turn on — All mail")
+    assert tt_has_button(scene, "Turn on — Watched")
+    assert tt_has_button(scene, "Not now")
+    assert tm_any_text_contains(scene, "subject and message preview")
+    assert tm_any_text_contains(scene, "Newsletters and Social unless watched")
+}
