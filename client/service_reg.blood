@@ -242,21 +242,33 @@ pub fn svc_read_live(profile_dir: str) -> Option<ServiceReg> needs { std.sys.Fs,
     .Some(reg)
 }
 
-/// Sends SIGTERM to a running registered service and waits up to ~5s for exit.
-/// Returns `true` if the process exited (or was already gone).
+/// True when `endpoint` targets the local loopback service on `127.0.0.1`.
+pub fn svc_is_loopback(endpoint: str) -> bool {
+    endpoint.starts_with("http://127.0.0.1:") || endpoint.starts_with("ws://127.0.0.1:")
+}
+
+/// Sends SIGTERM to a running registered service and waits up to ~5s for the process to exit.
+/// Returns `true` only once the process is gone (or was already gone). If a live process cannot
+/// be verified via `GET /api/info` (for example while busy), preserves `service.json` and returns
+/// `false` instead of deleting the registration and reporting a false stop (#232).
 pub fn svc_stop(profile_dir: str, reg: ServiceReg) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } {
     if !svc_pid_alive(reg.pid) {
         svc_remove_if_ours(profile_dir, reg)
         return true
     }
-    let verified = match svc_info(reg.clone()) {
-        .Some(info) => info.protocol == depot.PROTOCOL && info.local,
-        .None => false,
+    let verified = false
+    for _try in 0..3 {
+        if svc_info(reg.clone()) is .Some(info) && info.protocol == depot.PROTOCOL && info.local {
+            verified = true
+            break
+        }
+        if !svc_pid_alive(reg.pid) {
+            svc_remove_if_ours(profile_dir, reg)
+            return true
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
     }
-    if !verified {
-        svc_remove_if_ours(profile_dir, reg)
-        return true
-    }
+    if !verified { return false }
     let signalled = try {
         std.sys.Process.kill(reg.pid.to_u64(), std.os.SIGTERM)?
         true
@@ -265,13 +277,8 @@ pub fn svc_stop(profile_dir: str, reg: ServiceReg) -> bool needs { std.sys.Fs, s
     }
     if !signalled { return false }
     for _i in 0..100 {
-        let gone = !svc_pid_alive(reg.pid)
-        let unregistered = match svc_read_file(profile_dir) {
-            .None => true
-            .Some(cur) => cur.id != reg.id
-        }
-        if gone || unregistered {
-            if gone { svc_remove_if_ours(profile_dir, reg) }
+        if !svc_pid_alive(reg.pid) {
+            svc_remove_if_ours(profile_dir, reg)
             return true
         }
         std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000i64 })

@@ -1,5 +1,18 @@
 namespace crypt
 
+/// Local SQLite path for the concurrent read-only snapshot lane. Enabled for both locally owned
+/// profiles and windows attached to a loopback `--serve` process on the same profile so cached
+/// lists and conversations stay responsive during background IMAP/Gmail transfers (#232).
+fn svc_ro_path(l: Launch, b: Backend, tight_ro: bool) -> str {
+    if !(l.mode is .Window) || l.demo || l.read_only || tight_ro { return "" }
+    match b {
+        .Local { path, demo } => if !demo && path != ":memory:" { path.clone() } else { "" }
+        .Service { endpoint, profile_dir, .. } => {
+            if profile_dir.len() > 0 && svc_is_loopback(endpoint) { "${profile_dir}/mail.sqlite3" } else { "" }
+        }
+    }
+}
+
 priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window) -> u8
     needs { provider.NativeMail, ui.WindowHost, NativeDesktop, NativeKeychain, NativeBg, MailWake, sqlite.SqliteSys, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     if !pool_has_worker_headroom() {
@@ -67,10 +80,7 @@ priv fn run_client(l: Launch, b: Backend, logins: Vec<SignIn>, mut sh: ui.Window
     let svc_web_dir = l.web_dir.clone()
     let svc_no_web = l.no_web
     let svc_allow = l.allow_hosts.clone()
-    let ro_path = match b {
-        .Local { path, demo } => if (l.mode is .Window) && !demo && !l.read_only && path != ":memory:" && !tight_ro { path.clone() } else { "" }
-        _ => ""
-    }
+    let ro_path = svc_ro_path(l, b, tight_ro)
     if ro_path.len() == 0 { ro_tx.close() }
     let ui_mode = l.mode is .Window | .Capture
     let cache = if ui_mode { photo_file(b) } else { "" }
@@ -507,7 +517,7 @@ pub fn main() -> u8 {
         }
         if attach is .Some((ep, grant)) {
             let attached = move l
-            if attached.profile.len() == 0 && attached.mode is .Mcp {
+            if attached.profile.len() == 0 && (attached.mode is .Mcp | .Window) {
                 if b is .Local { path, .. } && path != ":memory:" { attached.profile = std.path.parent_in(std.path.host_flavor(), path) ?? "" }
             }
             if attached.mode is .Window { attached.service = true }

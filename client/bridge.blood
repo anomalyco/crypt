@@ -1606,6 +1606,16 @@ pub fn serve_mail(b: Backend, logins: Vec<SignIn>, auto_online: bool, rx: std.sy
     let _ = std.sync.Channel.into_vec(move dummy_svc)
 }
 
+/// Maps a service WebSocket failure to a wire fault. A dropped or timed-out loopback service is
+/// reported as `Busy` rather than `Offline` so a busy local daemon is never mistaken for lost
+/// internet access (#232).
+fn service_ws_fault(endpoint: str, err: relay.WsError) -> str {
+    match err {
+        .Handshake { status: 401, .. } | .Handshake { status: 403, .. } => "AuthRequired"
+        _ => if svc_is_loopback(endpoint) { "Busy" } else { "Offline" }
+    }
+}
+
 pub fn serve_mail_with_idle(b: Backend, logins: Vec<SignIn>, auto_online: bool, rx: std.sync.Channel<Work>, tx: std.sync.Sink<MailEvent>, host: u64, mode: RunMode, read_only: bool,
                             idle_ctl: std.sync.Sink<IdleCtl>, idle_ev: std.sync.Channel<IdleEvent>,
                             embed_svc: bool, svc_replies: std.sync.Sink<depot.Reply>)
@@ -1625,10 +1635,10 @@ pub fn serve_mail_with_idle(b: Backend, logins: Vec<SignIn>, auto_online: bool, 
                 service_loop(endpoint, grant, rx, tx, host)?
                 break
             } catch {
-                relay.WsError.Handshake { status: 401, .. } | relay.WsError.Handshake { status: 403, .. } => "AuthRequired"
-                _ => "Offline"
+                err => service_ws_fault(endpoint, err)
             }
-            if !emit_mail(tx, host, .Stopped { fault: fault.clone() }) || host == 0 || fault != "Offline" { break }
+            let retryable = fault == "Offline" || fault == "Busy"
+            if !emit_mail(tx, host, .Stopped { fault: fault.clone() }) || host == 0 || !retryable { break }
             // Old queued work is failed by the host. Wait for an explicit new
             // attempt, never treating that old work as a reason to replay.
             loop {

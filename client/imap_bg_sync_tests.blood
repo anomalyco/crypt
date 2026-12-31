@@ -1891,3 +1891,155 @@ test "bridge_requeue_stale_folder settles tracked FolderPace on terminal stale e
         assert folder_pace_find(sched, "a", "Sent") is .None
     }
 }
+test "svc_stop preserves registration when a live service cannot be verified and removes dead ones (#232)" {
+    provide { std.sys.Host } {
+        let base = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+        let (pid, seed) = std.sys.Fs.temp_seed("crypt-svc-stop-232")
+        let dir = std.os.temp_name(base, "crypt-svc-stop-232", pid, seed)
+        fs_create_dir_0700_durable(dir)?
+        defer {
+            let _ = try std.sys.Fs.remove("${dir}/service.json")
+            let _ = try std.sys.Fs.remove(dir)
+        }
+        // Bind an ephemeral loopback listener that never accepts/answers to simulate a busy service.
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { let _ = try std.sys.Net.close(move l) }
+        let port = std.sys.Net.local_port(l)?
+
+        let .Some(secret) = svc_new_secret() else { assert false; return }
+        let .Some(reg) = svc_register(dir, depot.VERSION, "http://127.0.0.1:${port}", secret, "", "") else {
+            assert false; return
+        }
+        // Current PID is alive, port does not answer: svc_stop must fail and keep service.json.
+        assert !svc_stop(dir, reg.clone())
+        assert svc_read_file(dir) is .Some(kept) && kept.id == reg.id
+
+        // A dead PID (0 is never alive per svc_pid_alive) removes service.json and returns true.
+        let dead = ServiceReg { pid: 0, ..reg }
+        assert svc_stop(dir, dead)
+        assert svc_read_file(dir) is .None
+    }
+}
+
+test "loopback service-backed windows get a read-only snapshot lane and Busy fault instead of Offline (#232)" {
+    assert svc_is_loopback("http://127.0.0.1:29731")
+    assert svc_is_loopback("ws://127.0.0.1:29731/api/connect")
+    assert !svc_is_loopback("wss://mail.example.invalid/api/connect")
+    assert !svc_is_loopback("https://mail.example.invalid")
+
+    let win = Launch { mode: .Window, service: true, profile: "/tmp/p" }
+    let local_svc = Backend.Service { endpoint: "ws://127.0.0.1:29731/api/connect", grant: "g", profile_dir: "/tmp/p" }
+    let remote_svc = Backend.Service { endpoint: "wss://mail.example.invalid/api/connect", grant: "g", profile_dir: "/tmp/p" }
+    assert svc_ro_path(win, local_svc, false) == "/tmp/p/mail.sqlite3"
+    assert svc_ro_path(win, local_svc, true) == ""
+    assert svc_ro_path(win, remote_svc, false) == ""
+    let ro_win = Launch { mode: .Window, service: true, read_only: true, profile: "/tmp/p" }
+    assert svc_ro_path(ro_win, local_svc, false) == ""
+
+    // Busy fault parses as PumpFault.Busy, is distinct from Offline, and triggers Reconnect.
+    assert PumpFault.parse("Busy") is .Busy
+    assert PumpFault.Busy.wire() == "Busy"
+    let words = fault_words(.Str { value: "Busy" })
+    assert words.contains("busy") && !words.contains("offline")
+    assert service_ws_fault("ws://127.0.0.1:29731/api/connect", .Timeout) == "Busy"
+    assert service_ws_fault("ws://127.0.0.1:29731/api/connect", .Handshake { status: 401, why: "" }) == "AuthRequired"
+    assert service_ws_fault("wss://mail.example.invalid/api/connect", .Timeout) == "Offline"
+}
+
+test "server_owner replies to wake ticks immediately and serves cached reads during background IMAP folder sync (#232)" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, sqlite.SqliteSys, NativeKeychain, provider.NativeMail, MailWake, BgWireScripted, BgImapWire } {
+        provide { std.sys.Clock = BgMockClock } {
+            BgWireScript.reset([
+                BgBox { name: "INBOX", attrs: "\\HasNoChildren", validity: 7, count: 0 },
+                BgBox { name: "Archive", attrs: "\\HasNoChildren \\Archive", validity: 8, count: 40 },
+            ])
+            let base = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+            let (pid, seed) = std.sys.Fs.temp_seed("crypt-srv-232")
+            let db_path = "${std.os.temp_name(base, "crypt-srv-232", pid, seed)}.sqlite3"
+            defer {
+                let _ = try std.sys.Fs.remove(db_path)
+                let _ = try std.sys.Fs.remove("${db_path}-wal")
+                let _ = try std.sys.Fs.remove("${db_path}-shm")
+            }
+            let login = {
+                let setup_db = sqlite.Db.open(db_path, .ReadWrite { create: true })?
+                defer { sqlite.Db.close(move setup_db) ?? () }
+                post.init(mut setup_db)?
+                let _ = post.ensure_account(mut setup_db, "b", "B", "local", "", "b@example.invalid", 1000)?
+                let cached = post.in_Mail {
+                    account: "b", id: "bm1", thread: "bt1", sender: "S", address: "s@example.invalid",
+                    recipients: "b@example.invalid", cc: "", subject: "Cached B", date: 1000, text: "hello",
+                    html: "", unread: true, starred: false, mailbox: "inbox", files: [],
+                }
+                assert post.in_store(mut setup_db, cached, 1000, true)?
+                bg_seed_imap(mut setup_db, "a")?
+            }
+
+            let cmd_ch = std.sync.Channel.new<depot.Ask>(4)
+            let ans_ch = std.sync.Channel.new<depot.Reply>(4)
+            let idle_ctl_ch = std.sync.Channel.new<IdleCtl>(8)
+            let idle_ev_ch = std.sync.Channel.new<IdleEvent>(8)
+            let nudge_ch = std.sync.Channel.new<u8>(8)
+            let stop_ch = std.sync.Channel.new<Work>(1)
+            let ro_cmd_ch = std.sync.Channel.new<Work>(4)
+            let ro_ev_ch = std.sync.Channel.new<MailEvent>(4)
+            let cmd_tx = cmd_ch.sink()
+            let ans_tx = ans_ch.sink()
+            let idle_ctl_tx = idle_ctl_ch.sink()
+            let nudge_tx = nudge_ch.sink()
+            let ro_cmd_tx = ro_cmd_ch.sink()
+            let ro_ev_tx = ro_ev_ch.sink()
+            defer {
+                cmd_tx.release(); ans_tx.release(); idle_ctl_tx.release(); nudge_tx.release()
+                ro_cmd_tx.release(); ro_ev_tx.release()
+                stop_ch.close(); cmd_ch.close(); ans_ch.close(); idle_ctl_ch.close(); idle_ev_ch.close(); nudge_ch.close()
+                ro_cmd_ch.close(); ro_ev_ch.close()
+                let _ = std.sync.Channel.into_vec(move stop_ch)
+                let _ = std.sync.Channel.into_vec(move cmd_ch)
+                let _ = std.sync.Channel.into_vec(move ans_ch)
+                let _ = std.sync.Channel.into_vec(move idle_ctl_ch)
+                let _ = std.sync.Channel.into_vec(move idle_ev_ch)
+                let _ = std.sync.Channel.into_vec(move nudge_ch)
+                let _ = std.sync.Channel.into_vec(move ro_cmd_ch)
+                let _ = std.sync.Channel.into_vec(move ro_ev_ch)
+            }
+
+            let initial: Vec<SignIn> = [login]
+            scope {
+                let owner = fork {
+                    let _ = try server_owner(db_path, false, false, false, initial, "", cmd_ch, ans_tx, idle_ctl_tx, idle_ev_ch, nudge_tx, stop_ch)
+                }
+                let ro = fork {
+                    serve_read_snapshot(db_path, ro_cmd_ch, ro_ev_tx, 0)
+                }
+                defer {
+                    stop_ch.close()
+                    cmd_tx.close()
+                    ro_cmd_tx.close()
+                    let _ = owner.join()
+                    let _ = ro.join()
+                }
+                let first = ans_ch.recv()?
+                assert first.result.starts_with("{\"ok\":{\"Directory\":")
+
+                // Advance past initial sync delay and queue a wake tick AND a Directory read
+                // back-to-back: server_owner must answer both BEFORE running the 32-item sync!
+                BgWireScript.advance_ms(AUTOSYNC_INITIAL_MS + 1_000)
+                let before_wake = wall_ms()
+                assert cmd_tx.send(depot.Ask { command: "" }) is .Ok(_)
+                assert cmd_tx.send(depot.Ask { command: "\"Directory\"" }) is .Ok(_)
+                let wake_reply = ans_ch.recv()?
+                assert wake_reply.wake_at >= before_wake + 1_000
+                let dir_reply = ans_ch.recv()?
+                assert dir_reply.result.starts_with("{\"ok\":{\"Directory\":")
+
+                // Concurrent read-only snapshot lane serves account b's cached conversation.
+                let view_json = "{\"View\":{\"preset\":\"column\",\"route\":{\"scope\":{\"Mailbox\":\"b:inbox\"}},\"epoch\":1,\"limit\":10}}"
+                assert ro_cmd_tx.send(Work.Command { json: view_json }) is .Ok(_)
+                let ro_ev = ro_ev_ch.recv()?
+                assert ro_ev is .ReadAnswer { result } && result.contains("Cached B")
+
+            }
+        }
+    }
+}

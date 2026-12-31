@@ -2,12 +2,14 @@ namespace crypt
 
 enum PumpFault {
     Offline
+    Busy
     Closed
     Other { wire: str }
 }
 
 fn PumpFault.parse(wire: str) -> PumpFault {
     if wire == "Offline" { .Offline }
+    else if wire == "Busy" { .Busy }
     else if wire == "Closed" { .Closed }
     else { .Other { wire: wire.clone() } }
 }
@@ -15,6 +17,7 @@ fn PumpFault.parse(wire: str) -> PumpFault {
 fn PumpFault.wire(f: PumpFault) -> str {
     match f {
         .Offline => "Offline"
+        .Busy => "Busy"
         .Closed => "Closed"
         .Other { wire } => wire.clone()
     }
@@ -176,8 +179,12 @@ priv fn receive_mail(mut p: Pump, mut s: Shell, event: MailEvent) needs { Native
         .Notice { frame } => notice(mut s, frame)
         .Stopped { fault } => {
             s.folder_progress.clear()
+            let is_busy = fault == "Busy"
             pump_fault(mut p, mut s, PumpFault.parse(fault))
-            if p.main is .Idle && s.net.queue.len() == 0 { notice(mut s, "{\"type\":\"stopped\"}") }
+            if p.main is .Idle && s.net.queue.len() == 0 {
+                if is_busy { s.say("Crypt is busy. Try again in a moment.", .Warn, "Try again", .Retry, 6000) }
+                else { notice(mut s, "{\"type\":\"stopped\"}") }
+            }
         }
     }
 }
@@ -247,7 +254,7 @@ priv fn pump_try_read(mut p: Pump, mut s: Shell, ro_tx: std.sync.Sink<Work>, blo
 
 fn pump(mut p: Pump, mut s: Shell, mut w: ui.Scene<Act>, tx: std.sync.Sink<Work>,
              ro_tx: std.sync.Sink<Work>, rx: std.sync.Channel<MailEvent>, blocking: bool) -> bool needs { NativeDesktop, NativeKeychain } {
-    if p.link is .Faulted { kind: .Offline } && p.main is .Idle && s.net.queue.len() > 0 && !blocking {
+    if p.link is .Faulted { kind: .Offline | .Busy } && p.main is .Idle && s.net.queue.len() > 0 && !blocking {
         if tx.try_send(Work.Reconnect) is .Ok(_) {
             p.link = .Reconnecting
         } else {

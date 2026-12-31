@@ -102,12 +102,42 @@ priv fn draft_change(command: str, result: str) -> bool {
         || first.key_eq("Unsubscribe") || first.key_eq("DiscardHeldSend") || first.key_eq("Reschedule")
 }
 
+priv fn server_cancel_conflicts(mut db: sqlite.Db, mut active: ActivePull, mut parked: ParkedPulls,
+                                mut sched: AutoSync, command: str)
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } {
+    if (active is .None && parked.empty()) || command == "" { return }
+    let conflict = pull_command_conflict(command)
+    if conflict.scope is .None { return }
+    let now = wall_ms()
+    let pa = active_pull_account(active)
+    if conflict.scope.matches(pa) && (!conflict.bg_only || active_pull_is_bg_folder(active)) {
+        if active_pull_folder_job(active) is .Some(aj) {
+            folder_pace_record(mut sched, aj.account, aj.folder, .Paused, now)
+        }
+        active_pull_flush_and_drop(mut db, mut active)
+    }
+    let dropped = if conflict.bg_only {
+        active_pull_unpark_bg_scope(mut parked, conflict.scope)
+    } else {
+        active_pull_unpark_scope_jobs(mut parked, conflict.scope)
+    }
+    for dj in move dropped {
+        folder_pace_record(mut sched, dj.account, dj.folder, .Paused, now)
+    }
+}
+
 /// One local service per profile. The launching process supplies a fresh
 /// grant; the server only reports its chosen loopback port. No file discovery,
 /// environment inheritance from an interactive client or password prompts.
+///
+/// Background sync runs preemptibly via `ActivePull` only while `commands` is
+/// empty, so `depot`'s wake tick (`Ask { command: "" }`) returns immediately and
+/// HTTP/WebSocket health probes and client commands are never held behind a
+/// full 32-item IMAP folder batch (#232).
 priv fn server_owner(path: str, demo: bool, auto_online: bool, offline: bool, initial: Vec<SignIn>,
                      hooks_dir: str, commands: std.sync.Channel<depot.Ask>, replies: std.sync.Sink<depot.Reply>,
-                     idle_ctl: std.sync.Sink<IdleCtl>, idle_ev: std.sync.Channel<IdleEvent>)
+                     idle_ctl: std.sync.Sink<IdleCtl>, idle_ev: std.sync.Channel<IdleEvent>,
+                     nudge_tx: std.sync.Sink<u8>, stop_ch: std.sync.Channel<Work>)
     needs { NativeKeychain, provider.NativeMail, provider.MailWire, std.sys.Clock, sqlite.SqliteSys, std.sys.Fs } fails { sqlite.SqliteError } {
     defer commands.close()
     defer replies.close()
@@ -142,9 +172,119 @@ priv fn server_owner(path: str, demo: bool, auto_online: bool, offline: bool, in
     let revision = post.revision(mut db)?
     let due = autosync_next_wake(mut db, logins, sched, next_mail(mut db, mut age)?)?
     if replies.send(depot.Reply { result: move first, wake_at: due }) is .Err(_) { return }
+    let active = ActivePull.None
+    defer active_pull_flush_close(mut db, move active)
+    let parked = ParkedPulls.none()
+    defer parked_pulls_close(move parked)
+    let pending_tick = false
+    let pending_changed = false
     loop {
+        if commands.is_closed() || stop_ch.is_closed() { break }
+        if commands.len() == 0 && !(active is .None) {
+            let step_now = wall_ms()
+            let _ = idle_drain(idle_ev, mut sched, step_now)
+            let pull_folder = active_pull_folder_job(active)
+            if pull_folder is .Some(bg_job) && bg_job.origin == .Background {
+                let step_path = post.path_state(db)
+                if step_path.offline() || step_path.limited() {
+                    active_pull_flush_and_drop(mut db, mut active)
+                    folder_pace_record(mut sched, bg_job.account, bg_job.folder, .Paused, step_now)
+                    due = autosync_next_wake(mut db, logins, sched, next_mail(mut db, mut age)?)?
+                    if post.revision(mut db)? != revision { pending_changed = true; let _ = nudge_tx.try_send(1u8) }
+                    continue
+                }
+            }
+            let pull_acct = active_pull_account(active)
+            let skip_acct = if pull_folder is .Some(_) { "" } else { pull_acct.clone() }
+            let inbox_due = try {
+                bridge_inbox_eligible_due(mut db, logins, sched, skip_acct, step_now)?
+            } catch {
+                err => if bridge_is_busy(err.kind) { false } else { fail err }
+            }
+            let step = try { active_pull_step(mut db, mut active, mut sched, step_now, stop_ch, inbox_due)? } catch {
+                err => {
+                    if !bridge_is_busy(err.kind) { fail err }
+                    let now_err = wall_ms()
+                    due = now_err + BRIDGE_BUSY_BACKOFF_MS
+                    if pull_folder is .Some(job) {
+                        folder_pace_record(mut sched, job.account, job.folder, .Failed, now_err)
+                    } else if pull_acct != "" {
+                        pull_record_err(mut sched, pull_acct, now_err)
+                    }
+                    let _ = nudge_tx.try_send(1u8)
+                    continue
+                }
+            }
+            if step.parked {
+                if pull_folder is .Some(job) {
+                    active_pull_flush_and_drop(mut db, mut active)
+                    folder_pace_record(mut sched, job.account, job.folder, .Paused, wall_ms())
+                } else if active_pull_park(mut active, mut parked) is .Some(evicted) {
+                    folder_pace_record(mut sched, evicted.account, evicted.folder, .Paused, wall_ms())
+                }
+            }
+            match step.folder_end {
+                .None => ()
+                .Paused | .Stale => {
+                    if pull_folder is .Some(job) {
+                        let outcome = if step.committed || job.progressed { FolderSyncOutcome.Paused } else { FolderSyncOutcome.Failed }
+                        folder_pace_record(mut sched, job.account, job.folder, outcome, wall_ms())
+                    }
+                }
+                .Done => {
+                    if pull_folder is .Some(job) {
+                        folder_pace_record(mut sched, job.account, job.folder, .Done, wall_ms())
+                    }
+                }
+                .Failed { err } => {
+                    if pull_folder is .Some(job) {
+                        let outcome = if err == .Stale { FolderSyncOutcome.Gone } else { FolderSyncOutcome.Failed }
+                        folder_pace_record(mut sched, job.account, job.folder, outcome, wall_ms())
+                    }
+                }
+            }
+            let latest = post.revision(mut db)?
+            let tell = false
+            if step.committed || latest != revision {
+                pending_changed = true
+                tell = true
+            }
+            if step.done {
+                let end_path = post.path_state(db)
+                idle_reconcile(mut idle_state, idle_ctl, logins, sched.enabled && !demo && !offline && !end_path.offline() && !end_path.limited())
+                let prev_due = due
+                due = autosync_next_wake(mut db, logins, sched, next_mail(mut db, mut age)?)?
+                if inbox_due { pending_tick = true }
+                if due != prev_due { tell = true }
+            }
+            if tell { let _ = nudge_tx.try_send(1u8) }
+            continue
+        }
+        if commands.len() == 0 && pending_tick {
+            pending_tick = false
+            if !demo && !offline && sched.enabled && logins.len() > 0 {
+                let now = wall_ms()
+                let _ = idle_drain(idle_ev, mut sched, now)
+                let turn = autosync_tick_interactive(mut db, mut logins, mut sched, profile_dir, now, mut active, mut parked, stop_ch)?
+                if !turn.attempted && active is .None && !parked_has_folder(parked) && commands.len() == 0 && !commands.is_closed() {
+                    let _ = autosync_begin_bg_folder(mut db, mut logins, mut sched, profile_dir, wall_ms(), mut active)?
+                }
+                let end_path = post.path_state(db)
+                idle_reconcile(mut idle_state, idle_ctl, logins, sched.enabled && !demo && !offline && !end_path.offline() && !end_path.limited())
+                let prev_due = due
+                due = autosync_next_wake(mut db, logins, sched, next_mail(mut db, mut age)?)?
+                if turn.changed || post.revision(mut db)? != revision {
+                    pending_changed = true
+                    let _ = nudge_tx.try_send(1u8)
+                } else if active is .None && due != prev_due {
+                    let _ = nudge_tx.try_send(1u8)
+                }
+            }
+            continue
+        }
         let command = try { commands.recv()? } catch { std.sync.ChannelClosed {} => break }
-        let _ = idle_drain(idle_ev, mut sched, wall_ms())
+        let now_cmd = wall_ms()
+        let idle_nudged = idle_drain(idle_ev, mut sched, now_cmd)
         if command.image is .Some(_) {
             let .Some(ireq) = std.mem.replace(mut command.image, .None) else { continue }
             let reply = service_image(mut db, ireq, !demo && !offline)
@@ -158,27 +298,38 @@ priv fn server_owner(path: str, demo: bool, auto_online: bool, offline: bool, in
             let (status, body, stored) = hooks_handle(mut db, hdir, hreq)?
             due = autosync_next_wake(mut db, logins, sched, next_mail(mut db, mut age)?)?
             let latest = post.revision(mut db)?
-            let changed = stored || latest != revision
+            let changed = stored || latest != revision || pending_changed
+            pending_changed = false
             revision = latest
             if replies.send(depot.Reply { http_status: status, result: move body, changed, wake_at: due }) is .Err(_) { break }
             continue
         }
         advance_mail(mut db, mut age, due)?
-        let tick_changed = false
-        if !demo && !offline && sched.enabled && logins.len() > 0 && command.command == "" && command.resume == 0 {
-            let turn = autosync_tick(mut db, mut logins, mut sched, profile_dir, wall_ms())?
-            tick_changed = turn.changed
+        let is_wake = command.command == "" && command.resume == 0
+        if is_wake && !demo && !offline && sched.enabled && logins.len() > 0 {
+            if idle_nudged || due == 0 || now_cmd >= due {
+                pending_tick = true
+            }
+        }
+        if !is_wake {
+            server_cancel_conflicts(mut db, mut active, mut parked, mut sched, command.command)
         }
         let replayed = false
         let reply = service_result(mut db, mut logins, mut sched, mut compat, profile_dir, demo, mut run, mut probe, command, mut replayed, [])?
         if !demo && !replayed { kc_on_command_done(mut db, profile_dir, command.command, reply.result) }
-        let _ = idle_drain(idle_ev, mut sched, wall_ms())
+        if idle_drain(idle_ev, mut sched, wall_ms()) { pending_tick = true }
         let end_path = post.path_state(db)
         idle_reconcile(mut idle_state, idle_ctl, logins, sched.enabled && !demo && !offline && !end_path.offline() && !end_path.limited())
         due = autosync_next_wake(mut db, logins, sched, next_mail(mut db, mut age)?)?
         let latest = post.revision(mut db)?
-        reply.changed = latest != revision || reply.changed || tick_changed
-        reply.wake_at = due
+        reply.changed = latest != revision || reply.changed || pending_changed
+        pending_changed = false
+        // While a background tick or ActivePull is about to step, give depot a short floor so it
+        // stays free to serve /api/info, /api/health, and pings instead of spin-polling empty asks.
+        let report_due = if pending_tick || !(active is .None) {
+            std.num.max<u64>(due, wall_ms() + 1_000)
+        } else { due }
+        reply.wake_at = report_due
         revision = latest
         if replies.send(move reply) is .Err(_) { break }
     }
@@ -536,20 +687,23 @@ pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool,
     let idle_ev_ch = std.sync.Channel.new<IdleEvent>(32)
     let idle_mail_ch = std.sync.Channel.new<MailEvent>(1)
     let nudge_ch = std.sync.Channel.new<u8>(8)
+    let stop_ch = std.sync.Channel.new<Work>(1)
     let requests = commands.sink()
     let sig_req = commands.sink()
     let sig_ans = answers.sink()
+    let sig_stop = stop_ch.sink()
     let tx = answers.sink()
     let idle_ctl_tx = idle_ctl_ch.sink()
     let idle_ev_tx = idle_ev_ch.sink()
     let idle_mail_tx = idle_mail_ch.sink()
     let nudge_tx = nudge_ch.sink()
+    let owner_nudge_tx = nudge_ch.sink()
     let run_idle = !demo && !offline
     let hooks_dir = if (hooks || want_hooks_listener) && reg_dir.len() > 0 { reg_dir.clone() } else { "" }
     let code: u8 = scope(max_concurrency = 4) {
         let store = fork {
             provide { provider.NativeMailWire } {
-                try { server_owner(path, demo, auto_online, offline, logins, hooks_dir, commands, tx, idle_ctl_tx, idle_ev_ch)? } catch { sqlite.SqliteError { .. } => () }
+                try { server_owner(path, demo, auto_online, offline, logins, hooks_dir, commands, tx, idle_ctl_tx, idle_ev_ch, owner_nudge_tx, stop_ch)? } catch { sqlite.SqliteError { .. } => () }
             }
         }
         let sig_task = fork {
@@ -562,6 +716,7 @@ pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool,
                         if answers.is_closed() { break }
                         let got = try { std.sys.Signals.wait(w, .Some(200_000_000u64))? } catch { std.sys.IoError { .. } => break }
                         if got is .Some(_) {
+                            sig_stop.close()
                             sig_req.close()
                             sig_ans.close()
                             break
@@ -584,6 +739,7 @@ pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool,
         idle_ev_ch.close()
         idle_mail_ch.close()
         nudge_ch.close()
+        stop_ch.close()
         requests.close()
         answers.close()
         provider.NativeMail.cancel_all()
@@ -592,6 +748,7 @@ pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool,
         let _ = sig_task.join()
         status
     }
+    sig_stop.release()
     sig_ans.release()
     sig_req.release()
     tx.release()
@@ -599,7 +756,9 @@ pub fn run_server(path: str, demo: bool, logins: Vec<SignIn>, auto_online: bool,
     idle_ctl_tx.release()
     idle_ev_tx.release()
     idle_mail_tx.release()
+    owner_nudge_tx.release()
     nudge_tx.release()
+    let _ = std.sync.Channel.into_vec(move stop_ch)
     let _ = std.sync.Channel.into_vec(move idle_ctl_ch)
     let _ = std.sync.Channel.into_vec(move idle_ev_ch)
     let _ = std.sync.Channel.into_vec(move idle_mail_ch)

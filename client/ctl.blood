@@ -541,7 +541,7 @@ priv fn ctl_service(profile: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.
             ctl_println("stopped pid=${reg.pid}")
             return 0
         }
-        return ctl_err("service pid=${reg.pid} did not stop in time")
+        return ctl_err("service pid=${reg.pid} could not be stopped (still running or not answering)")
     }
     ctl_err("usage: inboxctl [--profile PATH] service status | stop")
 }
