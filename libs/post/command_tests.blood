@@ -178,3 +178,45 @@ test "post.run dispatches core, OrgCmd, SenderCmd, PathCmd, and clears recent on
         assert recent_tried_ms(db, "a") == 0
     }
 }
+
+test "expired sign-in actions are opt-in, include read codes, and preserve Undo and safeguards" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        init(mut db)?
+        let _ = ensure_account(mut db, "a", "Alice", "local", "", "a@example.invalid", LOGIC_NOW)?
+        assert detail_signin_code("Your verification code is 132456", "")
+        for id in ["read", "unread", "fresh", "starred", "ordinary"] {
+            let time = LOGIC_NOW.to_i64() - (if id == "fresh" { 1000 } else { 901000 })
+            let unread: i64 = if id == "read" { 0 } else { 1 }
+            logic_insert_msg(mut db, id, id, "Example", "notify@example.invalid", "a@example.invalid", "", time, unread, 0, "a:inbox")?
+            if id != "ordinary" {
+                exec(mut db, "UPDATE messages SET subject='Your verification code is 132456' WHERE id=?1", [.Text(id.clone())])?
+            }
+            if id == "starred" { exec(mut db, "UPDATE messages SET starred=1 WHERE id=?1", [.Text(id.clone())])? }
+            refresh_thread(mut db, "a", id)?
+        }
+        let _ = run(mut db, "\"SweepExpiredSignin\"", LOGIC_NOW)?
+        assert get_int(mut db, "SELECT count(*) FROM signin_archived", [])? == 0
+        let _ = run(mut db, "{\"SetAutoArchiveSignin\":\"Trash\"}", LOGIC_NOW)?
+        assert get_int(mut db, "SELECT count(*) FROM signin_archived", [])? == 2
+        let dir = run(mut db, "\"Directory\"", LOGIC_NOW)?
+        assert dir.contains("\"expired_signin_action\":\"Trash\"")
+        assert get_int(mut db, "SELECT count(*) FROM placements p JOIN messages m ON m.rid=p.rid WHERE p.mailbox='a:trash' AND m.id IN ('read','unread')", [])? == 2
+        assert get_int(mut db, "SELECT count(*) FROM placements p JOIN messages m ON m.rid=p.rid WHERE p.mailbox='a:inbox' AND m.id IN ('fresh','starred','ordinary')", [])? == 3
+        assert get_int(mut db, "SELECT count(*) FROM messages", [])? == 5
+        let op = get_int(mut db, "SELECT op FROM signin_archived WHERE message='read'", [])?
+        let _ = run(mut db, "{\"Undo\":${op}}", LOGIC_NOW + 1)?
+        assert get_int(mut db, "SELECT count(*) FROM placements p JOIN messages m ON m.rid=p.rid WHERE p.mailbox='a:inbox' AND m.id='read'", [])? == 1
+        let _ = run(mut db, "\"SweepExpiredSignin\"", LOGIC_NOW + 2)?
+        assert get_int(mut db, "SELECT count(*) FROM placements p JOIN messages m ON m.rid=p.rid WHERE p.mailbox='a:inbox' AND m.id='read'", [])? == 1
+        // Legacy true selects Done, never Trash, and previously undone messages stay restored.
+        let _ = run(mut db, "{\"SetAutoArchiveSignin\":true}", LOGIC_NOW + 901000)?
+        assert !detail_setting(mut db, DETAIL_TRASH_SIGNIN)?
+        assert detail_setting(mut db, DETAIL_AUTO_SIGNIN)?
+        assert get_int(mut db, "SELECT count(*) FROM placements p JOIN messages m ON m.rid=p.rid WHERE m.id='fresh' AND p.mailbox IN ('a:inbox','a:trash')", [])? == 0
+        assert get_int(mut db, "SELECT count(*) FROM messages", [])? == 5
+        let _ = run(mut db, "{\"SetAutoArchiveSignin\":false}", LOGIC_NOW + 901001)?
+        assert !detail_setting(mut db, DETAIL_AUTO_SIGNIN)?
+    }
+}

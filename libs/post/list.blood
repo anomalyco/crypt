@@ -827,7 +827,9 @@ pub fn q_directory(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out
     out.field_uint("revision", rev)
 
     if has_row(mut db, "SELECT 1 FROM accounts WHERE kind IN ('local', 'synthetic')", [])? {
-        out.field_bool("auto_archive_signin", detail_setting(mut db, DETAIL_AUTO_SIGNIN)?)
+        let enabled = detail_setting(mut db, DETAIL_AUTO_SIGNIN)?
+        out.field_bool("auto_archive_signin", enabled)
+        out.field_text("expired_signin_action", if !enabled { "Off" } else if detail_setting(mut db, DETAIL_TRASH_SIGNIN)? { "Trash" } else { "Done" })
     }
     out.key("accounts")
     out.list()

@@ -18,6 +18,7 @@ pub const DETAIL_ENTRY_MAX: u64 = 512
 /// The `meta` rows of the two settings: `n` is 0 or 1, and no row reads as off.
 pub const DETAIL_AUTO_IMAGES: str = "auto_images"
 pub const DETAIL_AUTO_SIGNIN: str = "auto_archive_signin"
+pub const DETAIL_TRASH_SIGNIN: str = "trash_expired_signin"
 
 /// One mailto target of a List-Unsubscribe header, as `detail_unsubscribe_parse` cleaned it:
 /// `to` is one plain ASCII mailbox, `subject` one line with no control character, `body`

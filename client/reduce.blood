@@ -1406,7 +1406,7 @@ pub fn reduce(mut s: Shell, act: Act) -> Cmd<Act> {
         .ImapChoose { account, role, sender } => imap_choose(mut s, account, role, sender)
         .ImapName { account, name, address } => request(mut s, .ImapName { account: account.clone(), name: name.clone(), address: address.clone() })
         .ImapRole { account, role, mailbox } => request(mut s, .ImapRole { account: account.clone(), role: role.clone(), mailbox: mailbox.clone() })
-        .ArchiveCodes { on } => request(mut s, .ArchiveCodes { on })
+        .ArchiveCodes { mode } => request(mut s, .ArchiveCodes { mode: mode.clone() })
         .Download { on } => {
             if s.dir.download != on && (!on || limited_downloads(s)) { request(mut s, .Download { on }) }
         }

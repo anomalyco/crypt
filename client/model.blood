@@ -162,7 +162,7 @@ pub struct Directory {
     download: bool = false
     keep_copy: bool = false
     auto_images: bool = false
-    auto_signin: Option<bool> = .None
+    auto_signin: Option<str> = .None
     loaded: bool = false
     accounts: Vec<Account> = []
     /// Unified places first, then every account's visible mailboxes in the service's order.
@@ -606,7 +606,7 @@ pub enum ReqKind {
     MailboxChanges { ask: ChangeRequest }
     Foreground { on: bool }
     Network { path: str }
-    ArchiveCodes { on: bool }
+    ArchiveCodes { mode: str }
     DismissRepair
     Download { on: bool }
     CheckMail
@@ -1104,7 +1104,7 @@ pub enum Act {
     ChooseChanges { ask: ChangeRequest }
     /// Snippets (snippets.blood `SnipAct`).
     Snippet { act: SnipAct }
-    ArchiveCodes { on: bool }
+    ArchiveCodes { mode: str }
     Download { on: bool }
     SignatureOpen { address: str }
     SignatureImage { remove: bool }

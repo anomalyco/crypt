@@ -279,9 +279,10 @@ fn pal_commands(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: Vec
         let words = if s.dir.download { "Pause older mail on metered networks" } else { "Download older mail on this network" }
         pal_offer(mut table, mut hits, query, words, "This session", "", "limited data", Act.Download { on: !s.dir.download })
     }
-    if s.dir.auto_signin is .Some(on) {
-        let title = if on { "Keep expired sign-in codes" } else { "Archive expired sign-in codes" }
-        pal_offer(mut table, mut hits, query, title, "Local mail", "", "automatic verification codes", .ArchiveCodes { on: !on })
+    if s.dir.auto_signin is .Some(mode) {
+        if mode != "Off" { pal_offer(mut table, mut hits, query, "Keep expired sign-in codes", "Local mail", "", "automatic verification codes", .ArchiveCodes { mode: "Off" }) }
+        if mode != "Done" { pal_offer(mut table, mut hits, query, "Archive expired sign-in codes", "Local mail", "", "automatic verification codes", .ArchiveCodes { mode: "Done" }) }
+        if mode != "Trash" { pal_offer(mut table, mut hits, query, "Trash expired sign-in codes", "Local mail", "", "automatic verification codes", .ArchiveCodes { mode: "Trash" }) }
     }
     let wanted = if s.prefs.dark { "Light appearance" } else { "Dark appearance" }
     pal_offer(mut table, mut hits, query, wanted, "", "", "theme mode", Act.SetDark { on: !s.prefs.dark })

@@ -328,7 +328,7 @@ pub fn wire_command(s: Shell, r: Req) -> str {
         .ImapName { account, name, address } => "{\"SetImapIdentity\":{\"account\":${std.json.encode(account)},\"identity\":{\"address\":${std.json.encode(address)},\"name\":${std.json.encode(name)}}}}"
         .DismissRepair => "\"DismissRepair\""
         .Photo { ask } => photo_command(ask)
-        .ArchiveCodes { on } => if on { "{\"SetAutoArchiveSignin\":true}" } else { "{\"SetAutoArchiveSignin\":false}" }
+        .ArchiveCodes { mode } => if mode == "Trash" { "{\"SetAutoArchiveSignin\":\"Trash\"}" } else if mode == "Done" { "{\"SetAutoArchiveSignin\":true}" } else { "{\"SetAutoArchiveSignin\":false}" }
         .RenameAccount { account, name } => "{\"RenameAccount\":{\"account\":${std.json.encode(account)},\"name\":${std.json.encode(name)}}}"
         .UnlockKeychain { account } => "{\"RequestKeychainAccess\":{\"account\":${std.json.encode(account)}}}"
         .SaveContact { name, email, phone, org } => "{\"SaveContact\":{\"name\":${std.json.encode(name)},\"email\":${std.json.encode(email)},\"phone\":${std.json.encode(phone)},\"org\":${std.json.encode(org)}}}"
@@ -843,7 +843,9 @@ fn wire_directory(mut s: Shell, data: std.json.Value, manual: bool, quiet: bool)
     d.network = word(data, "network")
     d.auto_images = wire_flag(data, "auto_images")
     d.download = wire_flag(data, "download_anyway")
-    if field(data, "auto_archive_signin") is .Bool { value } { d.auto_signin = .Some(value) }
+    if field(data, "auto_archive_signin") is .Bool { value } {
+        d.auto_signin = .Some(if !value { "Off" } else if word(data, "expired_signin_action") == "Trash" { "Trash" } else { "Done" })
+    }
     let accounts = field(data, "accounts")
     for i in 0..length(accounts) {
         let a = wire_at(accounts, i)
@@ -1637,9 +1639,9 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value, manu
             request(mut s, .Directory)
         }
         .Photo { ask } => return photo_answer(mut s, ask, tag, data)
-        .ArchiveCodes { on } => {
+        .ArchiveCodes { mode } => {
             if tag != "Configured" { return false }
-            s.dir.auto_signin = .Some(on)
+            s.dir.auto_signin = .Some(mode.clone())
             red_refresh(mut s)
         }
         .RenameAccount { .. } => {
