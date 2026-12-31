@@ -227,6 +227,21 @@ export interface ReaderMessageHeader {
   automated: string | null
   problem: string | null
   arrived_at: string | null
+  unsubscribe?: UnsubscribeOffer | null
+}
+
+export interface UnsubscribeMailto {
+  to: string
+  subject: string
+  body: string
+}
+
+export interface UnsubscribeOffer {
+  https: string[]
+  mailto: UnsubscribeMailto[]
+  one_click: boolean
+  done_ms: number | null
+  done_how: string | null
 }
 
 export interface ReaderMessage {

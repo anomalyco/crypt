@@ -135,7 +135,15 @@ export function formatFault(fault: unknown): string {
   }
   if (typeof fault === "object") {
     const obj = fault as Record<string, unknown>
-    if (typeof obj.reason === "string" && obj.reason) return obj.reason
+    if (typeof obj.reason === "string" && obj.reason) {
+      if (obj.reason === "oneClickUnsigned") {
+        return "Crypt couldn't verify this message's unsubscribe signature. Open the unsubscribe link instead."
+      }
+      if (obj.reason === "oneClickFailed") {
+        return "The unsubscribe request failed. Open the unsubscribe link instead."
+      }
+      return obj.reason
+    }
     if (typeof obj.message === "string" && obj.message) return obj.message
     if (typeof obj.kind === "string") return formatFault(obj.kind)
     const entries = Object.entries(obj)

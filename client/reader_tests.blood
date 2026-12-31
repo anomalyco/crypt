@@ -993,3 +993,34 @@ test "Appearance exposes selectable message colors and the command restores only
     }
     assert found
 }
+
+test "one-click unsubscribe offer parsing, confirmation plan, and clear unsigned fault text (#210)" {
+    let hdr = json_value("{\"unsubscribe\":{\"https\":[\"https://news.example/unsub?id=1\"],\"mailto\":[],\"one_click\":true,\"done_ms\":null,\"done_how\":null}}")
+    let offer = list_offer(hdr)
+    assert offer.one_click && offer.url == "https://news.example/unsub?id=1" && offer.to == "" && !offer.done
+
+    let s = Shell {}
+    s.reader.open = true
+    s.reader.key = Key { account: "a", id: "t1" }
+    let m = Message { id: "m1", open: true, list_offer: offer.clone() }
+    s.reader.messages = [m.clone()]
+    // One-click does not require account send permission.
+    s.dir.accounts = [Account { id: "a", can_send: false }]
+    let .Some(req) = list_target(s, m) else { assert false; return }
+    let plan = list_plan(req.clone(), 420.0, 440.0)
+    assert plan.host == "news.example" && plan.lines.len() >= 2
+
+    list_review(mut s, req.clone())
+    assert s.link.open && s.link.kind is .Web && s.link.href == "https://news.example/unsub?id=1"
+    list_confirm(mut s, req)
+    assert !s.link.open && s.net.queue.len() == 1
+    assert s.net.queue[0].kind is .LeaveList { one_click: true, .. }
+
+    list_one_click_done(mut s, Key { account: "a", id: "t1" }, "m1")
+    assert s.reader.messages[0].list_offer.done
+    assert s.notice.text == "Unsubscribed"
+
+    let unsigned_err = json_value("{\"Provider\":{\"kind\":\"Permission\",\"status\":null,\"reason\":\"oneClickUnsigned\",\"domain\":\"client\",\"retry_after\":null}}")
+    let words = fault_words(unsigned_err)
+    assert words.contains("verify") && !words.contains("server refused")
+}

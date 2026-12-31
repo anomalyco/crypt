@@ -60,6 +60,26 @@ function renderMessage(
     el(
       "div",
       { class: "msg-head-right" },
+      (() => {
+        const u = h.unsubscribe
+        if (msg.from_me || !u) return null
+        if (u.done_ms) return el("span", { class: "msg-unsub-done" }, "Unsubscribed")
+        const canOneClick = u.one_click && u.https.length > 0
+        const canMail = u.mailto.length > 0
+        if (!canOneClick && !canMail) return null
+        return el(
+          "button",
+          {
+            class: "privacy-bar-btn",
+            type: "button",
+            onClick: (ev: MouseEvent) => {
+              ev.stopPropagation()
+              actions.unsubscribeMessage(r.key, h.id)
+            },
+          },
+          "Unsubscribe",
+        )
+      })(),
       h.starred ? icon("starFilled", 13) : null,
       el("span", null, dateStr),
     ),

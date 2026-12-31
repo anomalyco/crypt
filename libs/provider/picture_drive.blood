@@ -522,3 +522,50 @@ pub fn https_dav_request(url: str, method: str, basic_user: str, basic_pass: str
     }
     fail .Limit
 }
+
+const ONE_CLICK_BODY: str = "List-Unsubscribe=One-Click"
+
+/// Sends one RFC 8058 §3.1/§3.2 one-click unsubscribe HTTPS POST on port 443 to a public-IP-only
+/// host (via `MailWire.open_picture`, which pins the verified public IP and checks TLS for `host`).
+/// Carries no cookies, referrer, or credentials, and never follows redirects. Returns the 2xx
+/// status code on success.
+pub fn post_one_click_unsubscribe(url: str) -> u16
+    needs { MailWire, std.sys.Clock } fails { ProviderError } {
+    let .Some(at) = public_https_parse(url) else {
+        fail .Provider(ProviderFailure.local(.Refused, "fetchRefused"))
+    }
+    let .Some(host) = wire_host(at.host) else {
+        fail .Provider(ProviderFailure.local(.Refused, "fetchRefused"))
+    }
+    let wire: WireLimits = WireLimits { connect_ms: 8000, write_ms: 10000, idle_ms: 10000, total_ms: 10000 }
+    let by: u64 = wire_deadline(std.sys.Clock.now(), wire.total_ms)
+    let wait: u64 = wire_wait_ms(std.sys.Clock.now(), by, wire.connect_ms)
+    if wait == 0 { fail wire_error(WireFault.Timeout) }
+    let conn: u64 = try { MailWire.open_picture(host, wait)? } catch { f => fail wire_error(f) }
+    defer { MailWire.close(conn) }
+
+    let ua = "Crypt/${IMAP_CLIENT_VERSION}"
+    let out: Vec<u8> = Vec.with_capacity(256 + at.target.len() + host.len())
+    out.push_bytes(b"POST ")
+    out.push_bytes(at.target)
+    out.push_bytes(b" HTTP/1.1\r\nHost: ")
+    out.push_bytes(host)
+    out.push_bytes(b"\r\nUser-Agent: ")
+    out.push_bytes(ua)
+    out.push_bytes(b"\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 26\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
+    out.push_bytes(ONE_CLICK_BODY)
+    try { wire_send_wiped(conn, mut out, wire, by)? } catch { f => fail wire_error(f) }
+
+    let most: u64 = PICTURED_HEAD_MAX + http.MAX_REPLY_HEAD + WIRE_READ_MAX
+    let taken: u64 = 0
+    let opening: http.Reader = http.Reader.new(0, true)
+    while pictured_status(opening) == 0 {
+        if !pictured_more(conn, mut opening, wire, by, most, mut taken)? { fail .Offline }
+    }
+    let code: u16 = pictured_status(opening)
+    if code >= 200 && code < 300 { return code }
+    if http.is_redirect(code) {
+        fail .Provider(ProviderFailure.reply("unsubscribe", "redirect"))
+    }
+    fail .Provider(ProviderFailure.reply("unsubscribe", "status"))
+}

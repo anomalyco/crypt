@@ -401,7 +401,10 @@ pub fn wire_command(s: Shell, r: Req) -> str {
             "{\"ResolveDraft\":{\"id\":${std.json.encode(id)},\"keep\":\"Local\",\"revision\":${revision},\"other_version\":${std.json.encode(other)}}}"
         .SaveDraft => wire_save_json(s.draft, s.dir.keep_copy)
         .SendDraft => "{\"SendDraft\":{\"id\":${std.json.encode(s.draft.id)},\"revision\":${s.draft.revision}${signature_send(s)}}}"
-        .LeaveList { key, message } => "{\"Unsubscribe\":{\"key\":${wire_key_json(key)},\"message\":${std.json.encode(message)},\"how\":\"Mail\"}}"
+        .LeaveList { key, message, one_click } => {
+            let how = if one_click { "OneClick" } else { "Mail" }
+            "{\"Unsubscribe\":{\"key\":${wire_key_json(key)},\"message\":${std.json.encode(message)},\"how\":\"${how}\"}}"
+        }
         .CancelLeave { op } => "{\"DiscardHeldSend\":${op}}"
         .UndoSend { op } => "{\"UndoSend\":${op}}"
         .DiscardDraft { id, revision, .. } => "{\"DiscardDraft\":{\"id\":${std.json.encode(id)},\"revision\":${revision}}}"
@@ -1853,7 +1856,11 @@ fn wire_answer(mut s: Shell, kind: ReqKind, tag: str, data: std.json.Value, manu
             if tag != "Submission" || !object { return false }
             return wire_submission(mut s, data)
         }
-        .LeaveList { key, message } => {
+        .LeaveList { key, message, one_click } => {
+            if one_click && tag == "Unsubscribed" {
+                list_one_click_done(mut s, key, message)
+                return true
+            }
             if tag != "Submission" || !object { return false }
             if !list_held(mut s, data) { return false }
             extra_unsub_held(mut s, key, message)
@@ -1955,6 +1962,11 @@ pub fn fault_words(err: std.json.Value) -> str {
     if name == "AuthRequired" || name == "Credentials" { return "This account needs to be signed in again." }
     if name == "Certificate" { return "The server's certificate isn't trusted." }
     let provider = field(err, "Provider")
+    if word(provider, "domain") == "client" {
+        let reason = word(provider, "reason")
+        if reason == "oneClickUnsigned" { return "Crypt couldn't verify this message's unsubscribe signature. Open the unsubscribe link instead." }
+        if reason == "oneClickFailed" { return "The unsubscribe request failed. Open the unsubscribe link instead." }
+    }
     if word(provider, "kind") == "InvalidRequest" && word(provider, "domain") == "client" {
         let reason = word(provider, "reason")
         if reason == "noRecipients" { return "Add someone to send this to." }
@@ -2265,7 +2277,7 @@ fn wire_failed(mut s: Shell, r: Req, err: std.json.Value) {
             // Marking a conversation read as it opens is not something the person asked for.
             tell = ticket != 0
         }
-        .LeaveList { key, message } => {
+        .LeaveList { key, message, .. } => {
             extra_unsub_failed(mut s, key, message)
             if name == "Busy" { words = "An unsubscribe request is already queued." }
             tell = true

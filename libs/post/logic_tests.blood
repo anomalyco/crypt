@@ -239,3 +239,70 @@ test "q_push_dated_runs and q_day_histogram match q_day_end_ms across midnight b
         assert all_view.starts_with("{\"ok\":") && all_view.contains("\"h:0\"")
     }
 }
+
+test "RFC 8058 one-click unsubscribe checks topmost trusted Authentication-Results and DKIM h= coverage (#210, #59)" {
+    let good = "Authentication-Results: mx.google.com;\r\n dkim=pass (ok) header.i=@news.example header.d=news.example header.s=s1 header.b=AbCdEfGh\r\nDKIM-Signature: v=1; a=rsa-sha256; d=news.example; s=s1; h=from:to:subject:list-unsubscribe:list-unsubscribe-post; b=AbCd EfGhIjKl==\r\nList-Unsubscribe: <https://news.example/unsub?id=1>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\nFrom: News <hi@news.example>\r\n\r\n"
+    // Gmail API and Gmail over IMAP (imap.gmail.com -> mx.google.com, #59) both pass.
+    assert unsub_one_click_signed(good, "gmail", "") == .Some("news.example")
+    assert unsub_one_click_signed(good, "imap", "imap.gmail.com") == .Some("news.example")
+    assert unsub_one_click_signed(good, "imap", "imap.googlemail.com") == .Some("news.example")
+    // Unrelated IMAP host and local accounts do not trust mx.google.com.
+    assert unsub_one_click_signed(good, "imap", "imap.other.example") is .None
+    assert unsub_one_click_signed(good, "imap", "127.0.0.1") is .None
+    assert unsub_one_click_signed(good, "", "") is .None
+
+    // Provider authserv-id trust & ccSLD guard.
+    assert unsub_authserv_trusted("imap", "imap.mail.me.com", "st11p00im-qukt01.me.com")
+    assert unsub_authserv_trusted("imap", "imap.mail.me.com", "mx01.mail.icloud.com")
+    assert unsub_authserv_trusted("imap", "imap.fastmail.com", "mx1.messagingengine.com")
+    assert unsub_authserv_trusted("imap", "outlook.office365.com", "eurprd01.protection.outlook.com")
+    assert unsub_authserv_trusted("imap", "imap.company.co.uk", "mx.company.co.uk")
+    assert !unsub_authserv_trusted("imap", "imap.company.co.uk", "mx.evil.co.uk")
+
+    // Forged lower Authentication-Results below an untrusted topmost one is rejected.
+    let forged = "Authentication-Results: attacker.example; dkim=pass header.d=news.example\r\n${good}"
+    assert unsub_one_click_signed(forged, "gmail", "") is .None
+
+    // Missing list-unsubscribe-post in h= is rejected.
+    let partial = "Authentication-Results: mx.google.com; dkim=pass header.d=news.example header.b=AbCdEfGh\r\nDKIM-Signature: v=1; d=news.example; h=from:list-unsubscribe; b=AbCdEfGh==\r\nList-Unsubscribe: <https://news.example/u>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\n"
+    assert unsub_one_click_signed(partial, "gmail", "") is .None
+
+    // Mismatched header.b, mismatched header.s, dkim=fail, and duplicate List-Unsubscribe are rejected.
+    let bad_b = "Authentication-Results: mx.google.com; dkim=pass header.d=news.example header.b=ZZZZZZZZ\r\nDKIM-Signature: v=1; d=news.example; h=list-unsubscribe:list-unsubscribe-post; b=AbCdEfGh==\r\nList-Unsubscribe: <https://news.example/u>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\n"
+    assert unsub_one_click_signed(bad_b, "gmail", "") is .None
+    let bad_s = "Authentication-Results: mx.google.com; dkim=pass header.d=news.example header.s=s2\r\nDKIM-Signature: v=1; d=news.example; s=s1; h=list-unsubscribe:list-unsubscribe-post; b=AbCdEfGh==\r\nList-Unsubscribe: <https://news.example/u>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\n"
+    assert unsub_one_click_signed(bad_s, "gmail", "") is .None
+    let failed = "Authentication-Results: mx.google.com; dkim=fail header.d=news.example\r\nDKIM-Signature: v=1; d=news.example; h=list-unsubscribe:list-unsubscribe-post; b=AbCdEfGh==\r\nList-Unsubscribe: <https://news.example/u>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\n"
+    assert unsub_one_click_signed(failed, "gmail", "") is .None
+    let dup = "List-Unsubscribe: <https://evil.example/u>\r\n${good}"
+    assert unsub_one_click_signed(dup, "gmail", "") is .None
+
+    // End-to-end detail_one_click_prepare + detail_one_click_done.
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        init(mut db)?
+        let _ = account_put(mut db, Remote {
+            account: "g", kind: .Imap, address: "u@gmail.com", owner: "u@gmail.com", name: "G",
+            imap: Endpoint { host: "imap.gmail.com", port: 993, user: "u@gmail.com" },
+            smtp: Endpoint { host: "smtp.gmail.com", port: 465, user: "u@gmail.com" },
+        }, LOGIC_NOW)?
+        assert in_store(mut db, in_Mail { account: "g", id: "m1", thread: "t1", sender: "News", address: "hi@news.example", recipients: "u@gmail.com", cc: "", subject: "Hi", date: 1000, text: "hi", html: "", unread: true, starred: false, mailbox: "inbox", files: [] }, LOGIC_NOW, true)?
+        let rid = get_int(mut db, "SELECT rid FROM messages WHERE account='g' AND id='m1'", [])?
+        {
+            let st = db.prepare("INSERT INTO message_head(rid, head) VALUES (?1, ?2)")?
+            defer { let _ = try st.close() }
+            st.bind_int(1, rid)?
+            st.bind_blob(2, good)?
+            let _ = st.step()?
+        }
+
+        let args = std.json.decode_value_bytes("{\"key\":{\"account\":\"g\",\"id\":\"t1\"},\"message\":\"m1\",\"how\":\"OneClick\"}", 8) ?? std.json.Value.Null
+        let plan = detail_one_click_prepare(mut db, args)?
+        assert plan.url == "https://news.example/unsub?id=1"
+        assert plan.signed_by == "news.example"
+        detail_one_click_done(mut db, plan.clone(), LOGIC_NOW + 500)?
+        let .Some(done) = detail_unsubscribe_done(mut db, "g", plan.sender, plan.list)? else { assert false; return }
+        assert done.how == "one_click"
+    }
+}

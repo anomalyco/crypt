@@ -1,11 +1,14 @@
 namespace crypt
 
-/// A list request is a regular held message. Keep the exact offer on the
-/// confirmation card, and send only the message's identity to the owner.
+/// A list request is either an RFC 8058 one-click HTTPS POST or a regular held
+/// unsubscribe email. Keep the exact offer on the confirmation card, and send
+/// only the message's identity to the owner.
 pub struct ListOffer {
     to: str = ""
     subject: str = ""
     body: str = ""
+    url: str = ""
+    one_click: bool = false
     done: bool = false
 }
 
@@ -15,20 +18,49 @@ pub struct ListRequest {
     offer: ListOffer
 }
 
+fn list_url_host(url: str) -> str {
+    if !url.starts_with("https://") { return "" }
+    let rest = url[8..url.len()]
+    let end: u64 = 0
+    while end < rest.len() {
+        let b = rest.byte(end)
+        if b == '/' || b == '?' || b == '#' { break }
+        end += 1
+    }
+    rest[0..end].clone()
+}
+
 fn list_offer(header: std.json.Value) -> ListOffer {
     let data = field(header, "unsubscribe")
+    if !(data is .Object { .. }) { return ListOffer {} }
+    let done = wire_num(data, "done_ms") != 0
+    let raw_url = wire_string(wire_at(field(data, "https"), 0))
+    let url = if raw_url.starts_with("https://") && raw_url.len() <= 2048 && list_url_host(raw_url) != "" {
+        raw_url
+    } else { "" }
+    let one_click = wire_flag(data, "one_click") && url != ""
     let mail = wire_at(field(data, "mailto"), 0)
-    let to = word(mail, "to")
-    if to == "" || to.len() > 320 || !letter.mailbox_valid(to) { return ListOffer {} }
-    let subject = word(mail, "subject")
-    let body = word(mail, "body")
-    if subject.len() > 255 || body.len() > 2048 { return ListOffer {} }
-    ListOffer { to, subject, body, done: wire_num(data, "done_ms") != 0 }
+    let raw_to = word(mail, "to")
+    let raw_subject = word(mail, "subject")
+    let raw_body = word(mail, "body")
+    let mail_ok = raw_to != "" && raw_to.len() <= 320 && letter.mailbox_valid(raw_to)
+        && raw_subject.len() <= 255 && raw_body.len() <= 2048
+    let to = if mail_ok { raw_to } else { "" }
+    let subject = if mail_ok { raw_subject } else { "" }
+    let body = if mail_ok { raw_body } else { "" }
+    if to == "" && !one_click { return ListOffer {} }
+    ListOffer { to, subject, body, url, one_click, done }
+}
+
+fn list_uses_one_click(offer: ListOffer) -> bool {
+    offer.one_click && offer.url != ""
 }
 
 fn list_target(s: Shell, m: Message) -> Option<ListRequest> {
-    if m.from_me || !m.open || m.list_offer.to == "" || m.list_offer.done || s.draft.open ||
-            !s.reader.open || !s.may_send(s.reader.key.account) { return .None }
+    if m.from_me || !m.open || m.list_offer.done || s.draft.open || !s.reader.open { return .None }
+    let can_one_click = list_uses_one_click(m.list_offer)
+    let can_mail = m.list_offer.to != "" && s.may_send(s.reader.key.account)
+    if !can_one_click && !can_mail { return .None }
     .Some(ListRequest { key: s.reader.key.clone(), message: m.id.clone(), offer: m.list_offer.clone() })
 }
 
@@ -36,7 +68,9 @@ fn list_current(s: Shell, item: ListRequest) -> bool {
     if !s.reader.key.same(item.key) { return false }
     for m in s.reader.messages {
         if m.id == item.message && list_target(s, m) is .Some(now) {
-            return now.offer.to == item.offer.to && now.offer.subject == item.offer.subject && now.offer.body == item.offer.body
+            return now.offer.to == item.offer.to && now.offer.subject == item.offer.subject
+                && now.offer.body == item.offer.body && now.offer.url == item.offer.url
+                && now.offer.one_click == item.offer.one_click
         }
     }
     false
@@ -44,6 +78,11 @@ fn list_current(s: Shell, item: ListRequest) -> bool {
 
 fn list_review(mut s: Shell, item: ListRequest) {
     if !list_current(s, item) { return }
+    if list_uses_one_click(item.offer) {
+        s.link = LinkCard { open: true, kind: .Web, host: list_url_host(item.offer.url),
+            href: item.offer.url.clone(), leave: .Some(item.clone()) }
+        return
+    }
     s.link = LinkCard { open: true, kind: .Mail, host: item.offer.to.clone(),
         href: "mailto:${item.offer.to}", leave: .Some(item.clone()) }
 }
@@ -54,11 +93,22 @@ fn list_confirm(mut s: Shell, item: ListRequest) {
         s.say("That list changed. Open the message again.", .Warn, "", .Nothing, 4000)
         return
     }
-    request(mut s, .LeaveList { key: item.key.clone(), message: item.message.clone() })
+    let one_click = list_uses_one_click(item.offer)
+    request(mut s, .LeaveList { key: item.key.clone(), message: item.message.clone(), one_click })
 }
 
 fn list_plan(item: ListRequest, room: f32, inner: f32) -> LnkPlan {
     let offer = item.offer
+    if list_uses_one_click(offer) {
+        let host = lnk_host(list_url_host(offer.url), room)
+        let lines: Vec<str> = []
+        for line in lnk_lines("Sends a one-click unsubscribe request. No email is sent.", false, PT_META, room, 16) {
+            lines.push(line.clone())
+        }
+        for line in lnk_lines(offer.url, false, PT_META, room, 64) { lines.push(line.clone()) }
+        let height = lnk_height(lines.len(), false, [], inner)
+        return LnkPlan { host, lines, height }
+    }
     let wide = lnk_wide(offer.to, PT_PALETTE, true)
     let host = middle_fit(offer.to, wide, room)
     let lines: Vec<str> = []
@@ -85,4 +135,60 @@ fn list_held(mut s: Shell, data: std.json.Value) -> bool {
     let hold = if due > s.clock.now_ms { due - s.clock.now_ms } else { 0u64 }
     s.say("Unsubscribe request queued", .Quiet, "Undo", .UndoSend, std.num.min<u64>(10000, std.num.max<u64>(3000, hold)))
     true
+}
+
+fn list_one_click_done(mut s: Shell, key: Key, message: str) {
+    if s.reader.key.same(key) {
+        for i in 0..s.reader.messages.len() {
+            if s.reader.messages[i].id == message {
+                s.reader.messages[i].list_offer.done = true
+            }
+        }
+    }
+    s.say("Unsubscribed", .Quiet, "", .Nothing, 4000)
+    red_refresh(mut s)
+}
+
+/// Shared worker handler for `{"Unsubscribe":{...,"how":"OneClick"}}`, used by both the desktop
+/// `local_loop` and `serve.blood` (web UI, service-backed windows, and `inboxctl`). Returns
+/// `.None` for every other command, including `how: "Mail"` and `how: "Agent"`.
+fn one_click_command(mut db: sqlite.Db, allow_net: bool, json: str) -> Option<str>
+    needs { sqlite.SqliteSys, provider.MailWire, std.sys.Clock } fails { sqlite.SqliteError } {
+    if json.len() > 32768 { return .None }
+    let cursor = std.json.Cursor.new(json)
+    let .Some(first) = (cursor.next_field() ?? .None) else { return .None }
+    if !first.key_eq("Unsubscribe") { return .None }
+    let v = post.as_variant(json_value(json)) catch { _ => return .None }
+    if v.name != "Unsubscribe" { return .None }
+    if word(v.value, "how") != "OneClick" { return .None }
+    if !allow_net || post.path_state(db).offline() {
+        return .Some(post.err_text(post.offline()))
+    }
+    let plan = try {
+        post.detail_one_click_prepare(mut db, v.value)?
+    } catch {
+        post.Fault { kind, provider, reason, seconds } => {
+            return .Some(post.err_text(post.Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }))
+        }
+        err => fail err
+    }
+    let posted: Result<u16, str> = try {
+        .Ok(provider.post_one_click_unsubscribe(plan.url)?)
+    } catch {
+        provider.ProviderError.Offline => .Err(post.err_text(post.offline()))
+        provider.ProviderError.Tls => .Err("{\"err\":\"Certificate\"}")
+        _ => .Err(post.err_text(post.refusal("Refused", "oneClickFailed")))
+    }
+    match posted {
+        .Err(err_json) => .Some(err_json)
+        .Ok(_) => {
+            try { post.detail_one_click_done(mut db, plan, wall_ms())? } catch {
+                post.Fault { kind, provider, reason, seconds } => {
+                    return .Some(post.err_text(post.Fault { kind, provider: provider.clone(), reason: reason.clone(), seconds }))
+                }
+                err => fail err
+            }
+            .Some("{\"ok\":\"Unsubscribed\"}")
+        }
+    }
 }

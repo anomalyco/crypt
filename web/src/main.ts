@@ -1368,6 +1368,57 @@ const actions: Actions = {
     render(true)
   },
 
+  unsubscribeMessage(key: ConvKey, messageId: string) {
+    const r = state.reader
+    const msg = r?.page?.messages.find((m) => m.header.id === messageId)
+    const u = msg?.header.unsubscribe
+    if (!msg || !u || u.done_ms) return
+    const oneClick = u.one_click && u.https.length > 0
+    const httpsUrl = u.https[0] ?? ""
+    const mailTo = u.mailto[0]?.to ?? ""
+    if (!oneClick && !mailTo) return
+    let targetLabel = mailTo
+    if (oneClick) {
+      try { targetLabel = new URL(httpsUrl).host } catch { targetLabel = httpsUrl }
+    }
+    const prompt = oneClick
+      ? `Send a one-click unsubscribe request to ${targetLabel}? No email will be sent.`
+      : `Send an unsubscribe email to ${targetLabel}?`
+    if (!window.confirm(prompt)) return
+    void (async () => {
+      try {
+        const ans = await cmd<"Unsubscribed" | { Submission: { id: number } }>({
+          Unsubscribe: { key, message: messageId, how: oneClick ? "OneClick" : "Mail" },
+        })
+        if (ans === "Unsubscribed") {
+          u.done_ms = Date.now()
+          u.done_how = "one_click"
+          showToast("Unsubscribed", "quiet", 4000)
+          render(true)
+        } else if (ans && typeof ans === "object" && ans.Submission?.id) {
+          const op = ans.Submission.id
+          showToast("Unsubscribe request queued", "quiet", 8000, {
+            label: "Undo",
+            run: () => {
+              void cmd({ DiscardHeldSend: op })
+                .then(() => showToast("Unsubscribe canceled", "quiet", 3000))
+                .catch((e) => handleError(e))
+            },
+          })
+        }
+      } catch (err) {
+        if (oneClick && httpsUrl.startsWith("https://") && err instanceof CommandFault) {
+          showToast(formatFault(err.fault), "warn", 7000, {
+            label: "Open link",
+            run: () => window.open(httpsUrl, "_blank", "noopener,noreferrer"),
+          })
+          return
+        }
+        handleError(err)
+      }
+    })()
+  },
+
   toggleImages(msgId: string) {
     const r = state.reader
     if (!r) return

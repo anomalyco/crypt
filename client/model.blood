@@ -664,7 +664,7 @@ pub enum ReqKind {
     SaveDraft
     SendDraft
     UndoSend { op: i64 }
-    LeaveList { key: Key, message: str }
+    LeaveList { key: Key, message: str, one_click: bool = false }
     CancelLeave { op: i64 }
     /// `quiet`: an untouched draft put away; nothing is said about it either way.
     DiscardDraft { id: str, revision: i64, quiet: bool }

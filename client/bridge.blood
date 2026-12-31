@@ -652,7 +652,10 @@ fn bridge_run_command_turn(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched
         let AutoRequestReply { answer, auth_failed, other_failed, rate_limit_secs, queued_any, completed_count } = move rep
         match move answer {
             .Some(ans) => (ans, auth_failed, other_failed, rate_limit_secs, queued_any, completed_count)
-            .None => (local_request(mut db, json), Vec.new<AuthFailure>(), false, 0u64, false, 0u64)
+            .None => {
+                let ans = one_click_command(mut db, !demo && online_now, json)? ?? local_request(mut db, json)
+                (ans, Vec.new<AuthFailure>(), false, 0u64, false, 0u64)
+            }
         }
     } catch {
         err => if bridge_is_busy(err.kind) { ("{\"err\":\"Busy\"}", Vec.new<AuthFailure>(), false, 0u64, false, 0u64) } else { fail err }

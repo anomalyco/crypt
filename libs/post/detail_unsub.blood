@@ -132,3 +132,282 @@ pub fn detail_unsubscribe(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, 
     // Read it back with its list identity so even the first answer marks it as unsubscribe.
     ob_outgoing(mut db, detail_args("${op}"), now_ms, mut out)?
 }
+
+/// Verified RFC 8058 one-click unsubscribe target resolved from a message's stored headers.
+pub struct OneClickPlan {
+    account: str
+    sender: str
+    list: str
+    url: str
+    signed_by: str
+}
+
+priv fn unsub_strip_dot(s: str) -> str {
+    let t = lower(s.trim())
+    let n = t.len()
+    while n > 0 && t.byte(n - 1) == '.' { n -= 1 }
+    t[0..n].clone()
+}
+
+priv fn unsub_unquote(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && t.byte(0) == '"' && t.byte(t.len() - 1) == '"' {
+        return t[1..t.len() - 1].trim().clone()
+    }
+    t.clone()
+}
+
+/// Strips RFC 5322 `(...)` comments (including nested ones and `\` escapes) outside double quotes.
+priv fn unsub_strip_comments(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let depth: u64 = 0
+    let quoted = false
+    let esc = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if esc {
+            if depth == 0 { out.push_byte(b) }
+            esc = false
+            continue
+        }
+        if b == '\\' && (quoted || depth > 0) {
+            if depth == 0 { out.push_byte(b) }
+            esc = true
+            continue
+        }
+        if depth == 0 && b == '"' {
+            quoted = !quoted
+            out.push_byte(b)
+            continue
+        }
+        if !quoted && b == '(' { depth += 1; out.push_byte(' '); continue }
+        if !quoted && b == ')' && depth > 0 { depth -= 1; continue }
+        if depth == 0 { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn unsub_strip_ws(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn unsub_is_ccsld(label: str) -> bool {
+    label == "co" || label == "com" || label == "org" || label == "net" || label == "gov" || label == "ac" || label == "edu"
+}
+
+/// Approximate registrable domain for matching a generic IMAP server host against its own
+/// `Authentication-Results` `authserv-id` (guards common 2-label ccSLDs like `co.uk`).
+priv fn unsub_base_domain(host: str) -> str {
+    let h = unsub_strip_dot(host)
+    if h.len() == 0 { return "" }
+    let parts: Vec<str> = []
+    for p in h.split(".") {
+        if p.len() == 0 { return "" }
+        parts.push(p.clone())
+    }
+    let n = parts.len()
+    if n < 2 { return "" }
+    let want: u64 = if n >= 3 && parts[n - 1].len() == 2 && unsub_is_ccsld(parts[n - 2]) { 3 } else { 2 }
+    if n == 2 && parts[1].len() == 2 && unsub_is_ccsld(parts[0]) { return "" }
+    if want == 3 { "${parts[n - 3]}.${parts[n - 2]}.${parts[n - 1]}" }
+    else { "${parts[n - 2]}.${parts[n - 1]}" }
+}
+
+/// Whether `authserv` (from the topmost RFC 8601 `Authentication-Results` header) is trusted
+/// for an account with `provider` (`"gmail"` / `"imap"`) and `imap_host`.
+/// Recognizes `mx.google.com` for Gmail over IMAP (`imap.gmail.com`) as well as Gmail API (#59).
+pub fn unsub_authserv_trusted(provider: str, imap_host: str, authserv: str) -> bool {
+    let a = unsub_strip_dot(unsub_unquote(authserv))
+    if a.len() == 0 { return false }
+    if provider == "gmail" {
+        return a == "mx.google.com" || a.ends_with(".google.com")
+    }
+    if provider != "imap" { return false }
+    let h = unsub_strip_dot(imap_host)
+    if h.len() == 0 || h == "127.0.0.1" || h == "::1" || h == "localhost" { return false }
+    if h == "imap.gmail.com" || h == "imap.googlemail.com" {
+        return a == "mx.google.com"
+    }
+    if h == "imap.mail.me.com" || h.ends_with(".icloud.com") || h.ends_with(".me.com") {
+        return a == "icloud.com" || a.ends_with(".icloud.com") || a == "me.com" || a.ends_with(".me.com")
+    }
+    if h == "outlook.office365.com" || h.ends_with(".outlook.com") || h.ends_with(".office365.com") {
+        return a == "outlook.com" || a.ends_with(".outlook.com") || a.ends_with(".office365.com")
+    }
+    if h == "fastmail.com" || h.ends_with(".fastmail.com") {
+        return a == "fastmail.com" || a.ends_with(".fastmail.com") || a.ends_with(".messagingengine.com")
+    }
+    if h.ends_with(".mail.yahoo.com") || h.ends_with(".aol.com") {
+        return a.ends_with(".yahoo.com") || a.ends_with(".aol.com")
+    }
+    if a == h { return true }
+    let ba = unsub_base_domain(a)
+    let bh = unsub_base_domain(h)
+    ba.len() > 0 && ba == bh
+}
+
+priv fn unsub_dkim_tag(sig: str, want: str) -> str {
+    for part in sig.split(";") {
+        let t = part.trim()
+        let eq = t.find("=") ?? t.len()
+        if eq >= t.len() { continue }
+        if lower(t[0..eq].trim()) == want {
+            return t[eq + 1..t.len()].trim().clone()
+        }
+    }
+    ""
+}
+
+priv fn unsub_sig_covers(sig: str, want_d: str, want_s: str, want_b: str) -> bool {
+    let d = unsub_strip_dot(unsub_dkim_tag(sig, "d"))
+    if d.len() == 0 || d != want_d { return false }
+    if want_s.len() > 0 && lower(unsub_dkim_tag(sig, "s")) != want_s { return false }
+    if want_b.len() > 0 {
+        let b = unsub_strip_ws(unsub_dkim_tag(sig, "b"))
+        if want_b.len() < 4 || !b.starts_with(want_b) { return false }
+    }
+    let h = unsub_dkim_tag(sig, "h")
+    let has_lu = false
+    let has_lup = false
+    for field_name in h.split(":") {
+        let fn_lo = lower(field_name.trim())
+        if fn_lo == "list-unsubscribe" { has_lu = true }
+        else if fn_lo == "list-unsubscribe-post" { has_lup = true }
+    }
+    has_lu && has_lup
+}
+
+/// Checks one `;`-separated RFC 8601 `resinfo` clause for `dkim=pass` and extracts
+/// `(header.d, header.s, header.b)`.
+priv fn unsub_ar_dkim_pass(clause: str) -> Option<(str, str, str)> {
+    let t = clause.trim()
+    if t.len() < 9 { return .None }
+    // Tokenize on ASCII whitespace, keeping `k = v` intact by scanning `=`.
+    let eq = t.find("=") ?? t.len()
+    if eq >= t.len() { return .None }
+    if lower(t[0..eq].trim()) != "dkim" { return .None }
+    let rest = t[eq + 1..t.len()].trim()
+    let sp: u64 = 0
+    while sp < rest.len() && rest.byte(sp) != ' ' && rest.byte(sp) != '\t' { sp += 1 }
+    if lower(rest[0..sp]) != "pass" { return .None }
+    let props = rest[sp..rest.len()].trim()
+    let hd = ""
+    let hi = ""
+    let hs = ""
+    let hb = ""
+    for tok in props.split(" ") {
+        let kv = tok.trim()
+        if kv.len() == 0 { continue }
+        let peq = kv.find("=") ?? kv.len()
+        if peq >= kv.len() { continue }
+        let k = lower(kv[0..peq].trim())
+        let v = unsub_unquote(kv[peq + 1..kv.len()])
+        if k == "header.d" { hd = unsub_strip_dot(v) }
+        else if k == "header.i" { hi = v }
+        else if k == "header.s" { hs = lower(v) }
+        else if k == "header.b" { hb = unsub_strip_ws(v) }
+    }
+    if hd.len() == 0 && hi.len() > 0 {
+        let at = hi.find("@") ?? hi.len()
+        if at + 1 < hi.len() { hd = unsub_strip_dot(hi[at + 1..hi.len()]) }
+    }
+    if hd.len() == 0 { return .None }
+    .Some((hd, hs, hb))
+}
+
+/// Verifies RFC 8058 §4 one-click eligibility using the receiving server's topmost trusted
+/// `Authentication-Results` (`dkim=pass`) matched to a `DKIM-Signature` whose `h=` covers both
+/// `List-Unsubscribe` and `List-Unsubscribe-Post`. Rejects duplicate unsubscribe headers so an
+/// attacker cannot prepend an unsigned header above a signed one. Returns the signing domain.
+pub fn unsub_one_click_signed(head: [u8], provider: str, imap_host: str) -> Option<str> {
+    let top_ar = ""
+    let saw_ar = false
+    let sigs: Vec<str> = []
+    let lu_count: u64 = 0
+    let lup_count: u64 = 0
+    for item in letter.fields(head) {
+        let name = lower(item.name)
+        if name == "authentication-results" {
+            if !saw_ar {
+                top_ar = unsub_strip_comments(item.value)
+                saw_ar = true
+            }
+        } else if name == "dkim-signature" {
+            if sigs.len() < 16 { sigs.push(unsub_strip_comments(item.value)) }
+        } else if name == "list-unsubscribe" {
+            lu_count += 1
+        } else if name == "list-unsubscribe-post" {
+            lup_count += 1
+        }
+    }
+    if !saw_ar || sigs.len() == 0 || lu_count != 1 || lup_count != 1 { return .None }
+    let first = true
+    for part in top_ar.split(";") {
+        if first {
+            first = false
+            let t = part.trim()
+            let sp: u64 = 0
+            while sp < t.len() && t.byte(sp) != ' ' && t.byte(sp) != '\t' { sp += 1 }
+            let authserv = t[0..sp].clone()
+            if !unsub_authserv_trusted(provider, imap_host, authserv) { return .None }
+            continue
+        }
+        if unsub_ar_dkim_pass(part) is .Some((hd, hs, hb)) {
+            for sig in sigs {
+                if unsub_sig_covers(sig, hd, hs, hb) { return .Some(hd) }
+            }
+        }
+    }
+    .None
+}
+
+/// Validates and resolves an RFC 8058 `OneClick` unsubscribe request before the caller performs
+/// the HTTPS POST. Fails with `Permission/oneClickUnsigned` when the message lacks a trusted
+/// `dkim=pass` covering both `List-Unsubscribe` and `List-Unsubscribe-Post`.
+pub fn detail_one_click_prepare(mut db: sqlite.Db, args: std.json.Value) -> OneClickPlan
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    let key: Key = want_key(args, "key")?
+    let message: str = want_text(args, "message")?
+    let (rid, address) = detail_ls_message(mut db, key, message)?
+    let page: detail_Page = detail_page(mut db)?
+    let .Some(head) = detail_head(mut db, page, rid)? else { fail invalid() }
+    let facts: detail_Facts = detail_facts(head)
+    let .Some(offer) = detail_unsubscribe_parse(facts.list_unsubscribe, facts.one_click) else { fail invalid() }
+    if !offer.one_click || offer.https.len() == 0 { fail invalid() }
+    let sender: str = lower(address.trim())
+    if sender.len() == 0 { fail invalid() }
+    let list: str = detail_list_key(offer)
+    if detail_unsubscribe_pending(mut db, key.account, sender, list)? { fail Fault { kind: .Busy } }
+    let prov = ""
+    let imap_host = ""
+    {
+        let st = db.prepare("SELECT provider, imap_host FROM remotes WHERE account = ?1")?
+        defer { let _ = try st.close() }
+        st.bind_text(1, key.account)?
+        if st.step()? {
+            prov = st.text(0)?
+            imap_host = st.text(1)?
+        }
+    }
+    let .Some(signed_by) = unsub_one_click_signed(head, prov, imap_host) else {
+        fail refusal("Permission", "oneClickUnsigned")
+    }
+    OneClickPlan { account: key.account, sender, list, url: offer.https[0].clone(), signed_by }
+}
+
+/// Records a completed RFC 8058 one-click unsubscribe and bumps the mailbox revision.
+pub fn detail_one_click_done(mut db: sqlite.Db, plan: OneClickPlan, now_ms: u64)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+    tr_begin(mut db, true)?
+    errdefer rollback_quiet(mut db)
+    exec(mut db, "INSERT OR REPLACE INTO unsubscribed (account, sender, list, at_ms, how)
+        VALUES (?1, ?2, ?3, ?4, 'one_click')",
+        [.Text(plan.account.clone()), .Text(plan.sender.clone()), .Text(plan.list.clone()), .UInt(now_ms)])?
+    let _ = bump(mut db)?
+    tr_commit(mut db)?
+}
