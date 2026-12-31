@@ -55,3 +55,11 @@ uint64_t blood_crypt_install_crash_log(const uint8_t *dir, uint64_t len) {
     (void)len;
     return 0;
 }
+
+uint64_t blood_crypt_set_titlebar(uint64_t host, double height_pt, const float *rects_xywh, uint64_t len) {
+    (void)host;
+    (void)height_pt;
+    (void)rects_xywh;
+    (void)len;
+    return 0;
+}

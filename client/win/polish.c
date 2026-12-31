@@ -111,3 +111,21 @@ uint64_t blood_crypt_install_crash_log(const uint8_t *dir, uint64_t len) {
     (void)len;
     return 0;
 }
+
+extern void *blood_win_hwnd_for_host(uint64_t host);
+extern uint32_t blood_win_set_titlebar(
+    void *hwnd, float height_pt, uint32_t flags,
+    const float *client_rects_xywh, uint32_t rect_count
+);
+
+uint64_t blood_crypt_set_titlebar(uint64_t host, double height_pt, const float *rects_xywh, uint64_t len) {
+    if (!host) return 0;
+    void *hwnd = blood_win_hwnd_for_host(host);
+    if (!hwnd) return 0;
+    uint64_t count = len / 4u;
+    if (count > 256u) count = 256u;
+    return (uint64_t)blood_win_set_titlebar(
+        hwnd, (float)height_pt, 0u,
+        count > 0u ? rects_xywh : NULL, (uint32_t)count
+    );
+}

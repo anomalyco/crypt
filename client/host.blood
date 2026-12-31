@@ -805,6 +805,8 @@ pub fn desktop(l: Launch, settings: str, connected: Vec<str>, authorized: Vec<st
     let resize_cursor = false
     // What the menu bar was last told of its commands (native.blood `menu_sync`).
     let bar = BarMasks {}
+    // Last HTCLIENT exclusion rects registered with the Windows unified title bar (#226).
+    let tbar = TitlebarState {}
     beacon_install(mut s, l)
     awaken_serve(l, sh.host_handle())
     defer { status_hide(mut s, mut sh); native_shutdown(mut s, mut sh) }
@@ -1056,6 +1058,7 @@ pub fn desktop(l: Launch, settings: str, connected: Vec<str>, authorized: Vec<st
         if !closing && setup_prompt(mut s) { w.invalidate(); continue }
         // The menu bar's items say what their commands may do in the frame just shown.
         menu_sync(s, mut bar)
+        titlebar_sync(s, w, sh, mut tbar)
         // An import's filter file is chosen in the system's panel once the menu has gone.
         if !closing && rule_import_panel(mut s) { w.invalidate(); continue }
         if !closing && contact_panel(mut s, ntx) { w.invalidate(); continue }

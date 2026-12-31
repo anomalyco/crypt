@@ -72,3 +72,96 @@ test "parse_launch_args allows --serve on the default profile while guarding --s
     assert parse_launch_args(["--serve", "--hooks"]) is .None
     assert parse_launch_args(["--serve", "--tunnel"]) is .None
 }
+
+priv fn eo_rect_covers(rects: Vec<f32>, x: f32, y: f32) -> bool {
+    let i: u64 = 0
+    while i + 3 < rects.len() {
+        let rx = rects[i]
+        let ry = rects[i + 1]
+        let rw = rects[i + 2]
+        let rh = rects[i + 3]
+        if x >= rx && x < rx + rw && y >= ry && y < ry + rh { return true }
+        i += 4
+    }
+    false
+}
+
+test "titlebar_rects covers top-bar controls and search field while leaving blank drag space and caption buttons (#226)" {
+    let caption_w: f32 = 3.0 * 46.0
+    for layout in [UiKind.Zen, UiKind.Classic, UiKind.Mail] {
+        for sidebar in [false, true] {
+            for vw in [1260.0f32, 900.0f32] {
+                let app = TmApp {}
+                app.s.vw = vw
+                app.s.vh = 816.0
+                app.s.controls_trail = WIN_CONTROLS_TRAIL
+                app.s.prefs.layout = layout
+                app.s.prefs.sidebar = sidebar
+                app.s.dir.loaded = true
+                app.s.dir.accounts = [Account { id: "a", name: "Personal" }]
+                app.s.list.scope = "@inboxes"
+                app.s.list.title = "All inboxes"
+                app.s.list.loaded = true
+                app.s.list.tab = "important"
+                app.s.list.tabs = [
+                    Tab { id: "important", name: "Important", unread: 3 },
+                    Tab { id: "feed", name: "Feed", unread: 1 },
+                    Tab { id: "other", name: "Other", unread: 0 },
+                ]
+                let w = tm_render(app)
+                let rects = titlebar_rects(w, WIN_TITLEBAR_H, vw, 816.0)
+                assert rects.len() > 0 && rects.len() % 4 == 0 && rects.len() <= 256 * 4
+
+                // Every button in the top 36 pt (tabs, Settings, Compose, sidebar toggle, etc.)
+                // has its center inside a registered HTCLIENT rect, and none intrudes on caption buttons.
+                let saw_btn = false
+                for i in 0..w.slab.v.decl.kind.len() {
+                    if !(w.slab.v.decl.kind[i] is ui.engine.Kind.Button) { continue }
+                    let r = w.slab.laid.target[i]
+                    if r.w > 0.0 && r.h > 0.0 && r.y < WIN_TITLEBAR_H && r.y + r.h > 0.0 {
+                        let cx = r.x + r.w * 0.5
+                        let cy = std.num.min<f32>(WIN_TITLEBAR_H - 1.0, r.y + r.h * 0.5)
+                        assert eo_rect_covers(rects, cx, cy)
+                        saw_btn = true
+                    }
+                }
+                assert saw_btn
+
+                // No rect overlaps the native Windows caption-button strip or exceeds WIN_TITLEBAR_H.
+                let k: u64 = 0
+                while k + 3 < rects.len() {
+                    assert rects[k] >= 0.0 && rects[k + 1] >= 0.0
+                    assert rects[k + 2] > 0.0 && rects[k + 3] > 0.0
+                    assert rects[k] + rects[k + 2] <= vw - caption_w
+                    assert rects[k + 1] + rects[k + 3] <= WIN_TITLEBAR_H
+                    k += 4
+                }
+
+                // At 1260 wide, there is still uncovered blank drag space along y = 20.
+                if vw >= 1200.0 {
+                    let blank = false
+                    let x: f32 = 100.0
+                    while x < vw - caption_w - 20.0 {
+                        if !eo_rect_covers(rects, x, 20.0) { blank = true; break }
+                        x += 20.0
+                    }
+                    assert blank
+                }
+            }
+        }
+    }
+
+    // Search field in the top band is also covered when search is open.
+    let sa = TmApp {}
+    sa.s.vw = 1260.0
+    sa.s.vh = 816.0
+    sa.s.controls_trail = WIN_CONTROLS_TRAIL
+    sa.s.dir.loaded = true
+    sa.s.search.open = true
+    let ws = tm_render(sa)
+    let srects = titlebar_rects(ws, WIN_TITLEBAR_H, 1260.0, 816.0)
+    let .Some(qi) = ws.slab.v.decl.find(fid_search()) else { assert false; return }
+    let qr = ws.slab.laid.target[qi.to_u64()]
+    assert qr.w > 0.0 && qr.y < WIN_TITLEBAR_H
+    assert eo_rect_covers(srects, qr.x + qr.w * 0.5, std.num.min<f32>(WIN_TITLEBAR_H - 1.0, qr.y + qr.h * 0.5))
+}

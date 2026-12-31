@@ -71,6 +71,7 @@ pub extern service NativeDesktop {
     fn window_frame_get(mut out4: [f64]) -> u64 = "blood_crypt_window_frame_get"
     fn window_frame_set(x: f64, y: f64, w: f64, h: f64) -> u64 = "blood_crypt_window_frame_set"
     fn install_crash_log(dir: [u8]) -> u64 = "blood_crypt_install_crash_log"
+    fn set_titlebar(host: u64, height_pt: f64, rects_xywh: [f32]) -> u64 = "blood_crypt_set_titlebar"
     @c_symbol("blood_crypt_live_cb")
     fn live_cb_sym() -> std.ffi.CFn<ui.LiveEventCAbi>
 }
@@ -496,6 +497,98 @@ pub fn menu_sync(s: Shell, mut sent: BarMasks) needs { NativeDesktop } {
         sent.on = now.on
         sent.ticked = now.ticked
         sent.other = now.other
+        sent.told = true
+    }
+}
+
+/// Matches `BLOOD_WIN_TITLEBAR_DEFAULT_HEIGHT_PT` and `BLOOD_WIN_TITLEBAR_MAX_RECTS` in
+/// `pkg/ui/win/ui_win.h`. Coordinates are logical points (already divided by DPI * `ui_scale`
+/// via `effective_scale` inside `shell_win.c`'s `WM_NCHITTEST`).
+pub const WIN_TITLEBAR_H: f32 = 36.0
+const WIN_TITLEBAR_MAX_RECTS: u64 = 256
+
+/// Last `HTCLIENT` exclusion rectangles sent to the Windows unified title bar (`titlebar_sync`).
+pub struct TitlebarState {
+    told: bool = false
+    rects: Vec<f32> = []
+}
+
+priv fn titlebar_in_lower_scroll(w: ui.Scene<Act>, node: u64, height_pt: f32) -> bool {
+    let p = w.slab.v.decl.parent[node]
+    let steps: u64 = 0
+    while p != ui.NO_NODE && steps < 64 {
+        let pi = p.to_u64()
+        if pi >= w.slab.v.decl.kind.len() { break }
+        if w.slab.v.decl.kind[pi] is ui.engine.Kind.Scroll | ui.engine.Kind.List { .. } {
+            if w.slab.laid.target[pi].y >= height_pt { return true }
+        }
+        p = w.slab.v.decl.parent[pi]
+        steps += 1
+    }
+    false
+}
+
+priv fn titlebar_push_node(w: ui.Scene<Act>, i: u64, height_pt: f32, vw: f32, vh: f32, mut out: Vec<f32>) {
+    if out.len() >= WIN_TITLEBAR_MAX_RECTS * 4 { return }
+    if i >= w.slab.laid.target.len() { return }
+    let r = w.slab.laid.target[i]
+    if !(r.w > 0.0 && r.h > 0.0) { return }
+    if !(r.y < height_pt && r.y + r.h > 0.0) { return }
+    // Keep a full-window modal backdrop/scrim from swallowing the whole drag strip.
+    if vw > 0.0 && vh > 0.0 && r.w >= vw - 1.0 && r.h >= vh - 1.0 { return }
+    if titlebar_in_lower_scroll(w, i, height_pt) { return }
+    let x0 = std.num.max<f32>(0.0, r.x)
+    let y0 = std.num.max<f32>(0.0, r.y)
+    let x1 = if vw > 0.0 { std.num.min<f32>(vw, r.x + r.w) } else { r.x + r.w }
+    let y1 = std.num.min<f32>(height_pt, r.y + r.h)
+    if !(x1 > x0 && y1 > y0) { return }
+    out.push(x0)
+    out.push(y0)
+    out.push(x1 - x0)
+    out.push(y1 - y0)
+}
+
+/// Packed `[x, y, w, h]` logical-point rectangles for every interactive button or text field
+/// intersecting the Windows unified title bar drag strip (`0..height_pt`), so `WM_NCHITTEST`
+/// returns `HTCLIENT` over toolbar controls and `HTCAPTION` only on blank space (#226).
+pub fn titlebar_rects(w: ui.Scene<Act>, height_pt: f32, vw: f32, vh: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if !(height_pt > 0.0) { return out }
+    let n = std.num.min<u64>(w.slab.v.decl.kind.len(), w.slab.laid.target.len())
+    for i in 0..n {
+        if w.slab.v.decl.kind[i] is ui.engine.Kind.Button {
+            titlebar_push_node(w, i, height_pt, vw, vh, mut out)
+            if out.len() >= WIN_TITLEBAR_MAX_RECTS * 4 { return out }
+        }
+    }
+    for f in w.slab.v.fields {
+        let i = f.node.to_u64()
+        if i < n && !(w.slab.v.decl.kind[i] is ui.engine.Kind.Button) {
+            titlebar_push_node(w, i, height_pt, vw, vh, mut out)
+            if out.len() >= WIN_TITLEBAR_MAX_RECTS * 4 { return out }
+        }
+    }
+    out
+}
+
+priv fn titlebar_same(a: Vec<f32>, b: Vec<f32>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Push updated `HTCLIENT` exclusion rectangles to the Windows unified title bar whenever the
+/// laid-out toolbar controls change (layout, sidebar, search, resize, or DPI/text-size scale).
+pub fn titlebar_sync(s: Shell, w: ui.Scene<Act>, sh: ui.Window, mut sent: TitlebarState) needs { NativeDesktop } {
+    if !std.os.windows() || !sh.is_open() { return }
+    let host = sh.host_handle()
+    if host == 0u64 { return }
+    let now = titlebar_rects(w, WIN_TITLEBAR_H, s.vw, s.vh)
+    if sent.told && titlebar_same(sent.rects, now) { return }
+    if NativeDesktop.set_titlebar(host, WIN_TITLEBAR_H.to_f64(), now.view_of()) == 1 {
+        sent.rects = move now
         sent.told = true
     }
 }
