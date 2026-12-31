@@ -161,6 +161,8 @@ pub fn list_load(mut s: Shell) {
     s.search.server_label = ""
     s.search.combined = false
     s.search.partial = false
+    s.search.server_pending = false
+    s.search.server_status = ""
     s.list.epoch += 1
     s.list.next = ""
     s.list.loading = true
@@ -189,6 +191,8 @@ pub fn list_switch(mut s: Shell) {
     s.search.server_label = ""
     s.search.combined = false
     s.search.partial = false
+    s.search.server_pending = false
+    s.search.server_status = ""
     s.list.epoch += 1
     s.list.paging = false
     s.list.fault = ""
@@ -358,7 +362,7 @@ pub fn wire_command(s: Shell, r: Req) -> str {
             if tabs_own(s) is .Some(at) { tabs_page_command(s, at, more, keep) } else { wire_view_json(s, r.epoch, more, keep) }
         }
         .ServerQuery { account, text } => {
-            let scope = std.json.encode("@live-account:${account}")
+            let scope = std.json.encode(if account == "" { triage_scope(s) } else { "@live-account:${account}" })
             "{\"SearchServer\":{\"scope\":${scope},\"text\":${std.json.encode(text)},\"limit\":200}}"
         }
         .Search { more } => {
@@ -459,7 +463,7 @@ fn wire_retired(mut s: Shell, r: Req) -> bool {
     if r.kind is .People { draft, edit, query } {
         return !people_active(s) || edit != s.draft.people.edit || query != s.draft.people.query || draft != s.draft.id
     }
-    if r.kind is .ServerQuery { text, .. } && (!server_query_ready(s) || s.search.asked != text) { return true }
+    if r.kind is .ServerQuery { text, .. } && (!server_query_live(s) || s.search.asked != text) { return true }
     if r.kind is .PickSearch { ticket, .. } && ticket != s.picks.pending { return true }
     if r.kind is .Files { round, .. } { return shelf_retired(s, round) }
     if r.kind is .Look { key, message, part, ask } { return shelf_look_retired(s, key, message, part, ask) }
@@ -1118,13 +1122,18 @@ fn wire_search(mut s: Shell, data: std.json.Value, more: bool) {
         s.picks = Picks {}
     }
     s.search.total = wire_num(data, "total")
-    s.search.more = wire_flag(data, "more") || s.search.partial
+    s.search.more = wire_flag(data, "more") || s.search.partial || s.search.server_pending
+    let keep = !more && s.search.server_label != ""
+    // Keep already loaded local pages using the new *local* page's boundary.
+    // Including an older remote hit in that boundary could discard held local rows.
+    if keep && word(data, "next") != "" { wire_keep_tail(s, mut page) }
     server_query_merge(mut s, more, mut page)
     // Of one person's mail only the rows that are theirs are listed, and its pages are walked
     // until one of theirs comes (correspondent.blood).
     cor_sift(mut s, data, more, mut page)
     s.list.total = s.search.total
-    let _ = wire_page(mut s, data, move page, more, false)
+    let _ = wire_page(mut s, data, move page, more, keep)
+    if keep { s.list.loading = false; s.search.server_rows.clear() }
     cor_walk(mut s)
     s.list.unread = 0
     for row in s.rows {
@@ -2228,7 +2237,7 @@ fn wire_failed(mut s: Shell, r: Req, err: std.json.Value) {
             }
         }
         .ServerQuery { .. } => {
-            s.say("Couldn’t search this server. Showing downloaded mail.", .Warn, "", .Nothing, 5000)
+            server_query_failed(mut s)
             return
         }
         .View { .. } | .Search { .. } => {

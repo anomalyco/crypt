@@ -1262,10 +1262,14 @@ pub fn reduce(mut s: Shell, act: Act) -> Cmd<Act> {
             s.focus_next = fid_search()
         }
         .SearchEdit { change } => { let _ = s.search.query.apply_change(change) }
-        .SearchSubmit => {
-            // One person's mail asked again from its own field is still theirs (correspondent.blood).
-            cor_again(mut s)
-            red_search(mut s)
+        .SearchSubmit | .SearchSubmitLocal => {
+            // Return submits to the local store and then the providers. Down preserves
+            // the local-only search, as do programmatic searches and history navigation.
+            if std.text.trim(s.search.query.value) != "" {
+                cor_again(mut s)
+                red_search(mut s)
+                if act is .SearchSubmit { server_query_start_all(mut s) }
+            }
         }
         .SearchWords { words } => {
             if !s.draft.open && !s.shelf.open && words != "" {

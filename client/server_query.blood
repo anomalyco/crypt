@@ -1,71 +1,168 @@
 namespace crypt
 
-/// A server search is an explicit command on a submitted local query. It
-/// names one account, never every provider on the directory.
+/// An explicit submission is to the same account scope as the local search. Spaces and
+/// a correspondent's lens stay local: the provider cannot express those scopes exactly.
+pub fn server_query_live(s: Shell) -> bool {
+    triage_searching(s) && !cor_on(s) && !spaces_scope(s.list.scope)
+}
+
 pub fn server_query_ready(s: Shell) -> bool {
-    // One person's mail is the rows checked as theirs: a provider's are not (correspondent.blood).
-    triage_searching(s) && !cor_on(s) && !spaces_scope(s.list.scope) && !s.list.loading && !s.list.paging && !s.reader.open &&
-        !s.draft.open && !s.picking() && s.search.asked == std.text.trim(s.search.query.value)
+    server_query_live(s) && !s.search.server_pending && !s.list.loading && !s.list.paging &&
+        !s.reader.open && !s.draft.open && !s.picking() && s.search.asked == std.text.trim(s.search.query.value)
+}
+
+pub fn server_query_start_all(mut s: Shell) {
+    if !server_query_live(s) {
+        if triage_searching(s) { s.search.server_status = "Downloaded mail only in this search." }
+        return
+    }
+    // list_load has queued the local Search first. The main lane serves it before
+    // this request, and the local rows stay usable while the provider search runs.
+    s.search.server_pending = true
+    s.search.server_status = "Searching mail servers…"
+    request(mut s, .ServerQuery { account: "", text: s.search.asked.clone() })
 }
 
 pub fn server_query_start(mut s: Shell, account: str) {
     if !server_query_ready(s) { return }
-    if s.net.flying is .Some(r) && r.kind is .ServerQuery { .. } { return }
-    for q in s.net.queue { if q.kind is .ServerQuery { .. } { return } }
     for a in s.dir.accounts {
         if a.id != account || !(a.google || a.imap) { continue }
+        s.search.server_pending = true
+        s.search.server_status = "Searching ${a.address}…"
         request(mut s, .ServerQuery { account: account.clone(), text: s.search.asked.clone() })
-        s.say("Searching ${a.address}…", .Quiet, "", .Nothing, 4000)
         return
     }
 }
 
+fn server_query_address(s: Shell, account: str) -> str {
+    for a in s.dir.accounts { if a.id == account && a.address != "" { return a.address.clone() } }
+    "Account"
+}
+
+fn server_query_reason(reason: str) -> str {
+    match reason {
+        "filterNotOnServer" => "filter only works on downloaded mail"
+        "signInNeeded" => "sign in again"
+        "noMatchingMailbox" => "no matching mailbox"
+        "secureConnectionFailed" => "secure connection failed"
+        "searchDeadline" => "search timed out"
+        _ => "server unavailable"
+    }
+}
+
+pub fn server_query_failed(mut s: Shell) {
+    s.search.server_pending = false
+    s.search.partial = true
+    s.search.more = true
+    s.search.selection_revision = .None
+    s.search.server_status = "Server search failed. Showing downloaded mail."
+    s.say(s.search.server_status.clone(), .Warn, "", .Nothing, 5000)
+}
+
 pub fn server_query_answer(mut s: Shell, account: str, text: str, data: std.json.Value) -> bool {
-    if !server_query_ready(s) || text != s.search.asked { return true }
-    let address = ""
-    for a in s.dir.accounts { if a.id == account { address = a.address.clone(); break } }
-    if address == "" { return true }
+    if !server_query_live(s) || text != s.search.asked { return true }
+    let searched = field(data, "searched")
     let skipped = field(data, "not_searched")
+    let partial = field(data, "partial")
+    let hits = field(data, "hits")
+    if !(searched is .List { .. }) || !(skipped is .List { .. }) || !(partial is .List { .. }) ||
+            !(hits is .List { .. }) || !(field(data, "ran") is .Bool { .. }) ||
+            wire_flag(data, "ran") != (length(searched) > 0) { return false }
+    let accounts: Map<str, bool> = Map.new()
+    for i in 0..length(searched) {
+        let id = wire_string(wire_at(searched, i))
+        if id == "" || accounts.contains(id) || (account != "" && id != account) { return false }
+        accounts.insert(id, true)
+    }
+    if length(hits) > 200 * length(searched) { return false }
+    let failed: u64 = 0
+    let local: u64 = 0
+    let problems: Vec<str> = []
+    let omitted: Map<str, bool> = Map.new()
     for i in 0..length(skipped) {
         let pair = wire_at(skipped, i)
-        if wire_string(wire_at(pair, 0)) != account { continue }
-        let words = match wire_string(wire_at(pair, 1)) {
-            "filterNotOnServer" => "This filter only works on downloaded mail."
-            "signInNeeded" => "Sign in again to search this server."
-            "noMatchingMailbox" => "No matching mailbox on this server."
-            "secureConnectionFailed" => "Couldn’t connect securely to this server."
-            _ => "Couldn’t search this server. Showing downloaded mail."
+        let id = wire_string(wire_at(pair, 0))
+        let reason = wire_string(wire_at(pair, 1))
+        if id == "" || reason == "" || accounts.contains(id) || omitted.contains(id) ||
+                (account != "" && id != account) { return false }
+        omitted.insert(id.clone(), true)
+        if reason == "noProviderSearch" { local += 1 } else {
+            failed += 1
+            problems.push("${server_query_address(s, id)}: ${server_query_reason(reason)}")
         }
-        s.say(words, .Warn, "", .Nothing, 5000)
-        return true
     }
-    let searched = field(data, "searched")
-    if !wire_flag(data, "ran") || length(searched) != 1 || wire_string(wire_at(searched, 0)) != account { return false }
-    let hits = field(data, "hits")
-    if !(hits is .List { .. }) || length(hits) > 200 { return false }
-    let more = length(field(data, "partial")) > 0
+    let incomplete: Map<str, bool> = Map.new()
+    for i in 0..length(partial) {
+        let id = wire_string(wire_at(partial, i))
+        if !accounts.contains(id) || incomplete.contains(id) { return false }
+        incomplete.insert(id.clone(), true)
+        problems.push("${server_query_address(s, id)}: partial results")
+    }
+    // A provider omitted entirely (for instance an account removed during the lookup)
+    // is not a successful search. Directory changes must not turn it into success.
+    for a in s.dir.accounts {
+        if (account == "" || a.id == account) && !accounts.contains(a.id) && !omitted.contains(a.id) {
+            if a.google || a.imap {
+                failed += 1
+                problems.push("${server_query_address(s, a.id)}: not searched")
+            } else { local += 1 }
+        }
+    }
     let rows: Vec<Row> = []
+    let seen: Map<str, bool> = Map.new()
     for i in 0..length(hits) {
         let item = field(wire_at(hits, i), "row")
         let key = wire_key(field(item, "key"))
-        if key.none() || key.account != account { return false }
+        if key.none() || !accounts.contains(key.account) { return false }
+        let member = pk_member(key)
+        if seen.contains(member) { continue }
+        seen.insert(member, true)
         wire_summary(mut rows, item, s.clock)
     }
+
+    let more = failed > 0 || length(partial) > 0
+    let prior_partial = s.search.partial
+    s.search.server_pending = false
+    // A one-account retry cannot certify the earlier all-account result set.
+    // Only a new submission resets these guards (list_load).
+    s.search.partial = prior_partial || more
+    s.search.more = s.list.next != "" || s.search.partial
+    let n = length(searched)
+    let status = "Servers: ${n} searched"
+    if failed > 0 { status.push(", ${failed} unavailable") }
+    if length(partial) > 0 { status.push(", ${length(partial)} partial") }
+    if local > 0 { status.push(", ${local} local-only") }
+    if account != "" && prior_partial { status.push(", earlier results incomplete") }
+    s.search.server_status = status
     if more {
-        s.say("The server returned partial results.", .Warn, "", .Nothing, 5500)
-    } else if rows.len() == 0 {
-        s.say("No matches on ${address}", .Quiet, "", .Nothing, 4000)
-    } else {
-        let count = fmt_count(rows.len())
-        let words = if rows.len() == 1 { "1 match" } else { "${count} matches" }
-        s.say("${words} on ${address}", .Quiet, "", .Nothing, 4000)
+        // The persistent line gives counts; a notice explains the first affected
+        // account (and all counts if there are additional affected accounts).
+        let note = if problems.len() == 1 { problems[0].clone() } else if problems.len() > 1 {
+            "${problems[0]} · ${problems.len() - 1} more accounts affected"
+        } else { s.search.server_status.clone() }
+        s.say(note, .Warn, "", .Nothing, 6000)
+    } else if account != "" {
+        let address = server_query_address(s, account)
+        let count = rows.len()
+        let words = if count == 0 { "No matches on ${address}" } else if count == 1 { "1 match on ${address}" } else { "${fmt_count(count)} matches on ${address}" }
+        s.say(words, .Quiet, "", .Nothing, 4000)
     }
-    // Provider lookup can materialize new mail locally. Read a fresh page
-    // before merging so the local cursor, counts and revision agree.
-    list_load(mut s)
+
+    s.search.server_label = if account == "" { "mail servers" } else { server_query_address(s, account) }
     s.search.server_rows = move rows
-    s.search.server_label = address.clone()
-    s.search.partial = more
+    // Add newly found rows now, without replacing those the person is reading.
+    // The local search cursor may have changed while providers imported messages;
+    // retire its old pages and ask for an updated first page, retaining the feed.
+    let merged = s.rows.clone()
+    server_query_merge(mut s, false, mut merged)
+    rows_set(mut s, move merged, true)
+    s.search.selection_revision = .None
+    s.list.epoch += 1
+    s.list.next = ""
+    s.list.paging = false
+    s.list.loading = true
+    s.list.asked_ms = s.clock.now_ms
+    request(mut s, .Search { more: false })
     true
 }
 
@@ -76,17 +173,20 @@ pub fn server_query_merge(mut s: Shell, more: bool, mut page: Vec<Row>) {
         for row in page {
             if row.kind == RowKind.Thread { seen.insert(pk_member(row.key), true) }
         }
+        let added = false
         for row in s.search.server_rows {
             let key = pk_member(row.key)
             if seen.contains(key) { continue }
             seen.insert(key, true)
-            if !s.search.combined {
+            if !added {
                 page.push(Row { kind: RowKind.Heading, label: "Also on ${s.search.server_label}" })
-                s.search.combined = true
+                added = true
             }
             page.push(row.clone())
         }
-        s.search.server_rows.clear()
+        // Preserve the fact that the displayed list was extended even if a fresh
+        // local page also contains one of the remote rows.
+        s.search.combined = s.search.combined || added
     } else if s.search.combined && s.rows.len() > 0 {
         let _ = try page.insert(0, Row { kind: RowKind.Heading, label: "More results" })
     }

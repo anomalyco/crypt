@@ -26,6 +26,7 @@ priv struct BridgeState {
     pin_calls: u64 = 0
     open_calls: u64 = 0
     pin_timeouts: Vec<u64> = []
+    exists: u32 = 0
 }
 
 priv service BridgeScript {
@@ -53,6 +54,7 @@ priv service BridgeScript {
     fn hear(line: str)
     fn answer() -> str
     fn heard() -> str
+    fn seed_mail(count: u32)
 }
 
 priv fn bridge_reply(mut b: BridgeState, line: str) {
@@ -76,7 +78,7 @@ priv fn bridge_reply(mut b: BridgeState, line: str) {
     if words.starts_with("CAPABILITY") { b.out.push("* CAPABILITY IMAP4rev1 AUTH=PLAIN IDLE UIDPLUS MOVE\r\n") }
     if words.starts_with("LIST") { b.out.push("* LIST (\\HasNoChildren) \"/\" INBOX\r\n") }
     if words.starts_with("SELECT") || words.starts_with("EXAMINE") {
-        b.out.push("* FLAGS (\\Seen)\r\n* 0 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT 1] ok\r\n")
+        b.out.push("* FLAGS (\\Seen)\r\n* ${b.exists} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 7] ok\r\n* OK [UIDNEXT ${b.exists + 1}] ok\r\n")
     }
     if words.starts_with("UID SEARCH") { b.out.push("* SEARCH\r\n") }
     if words.starts_with("LOGOUT") { b.out.push("* BYE\r\n") }
@@ -163,6 +165,7 @@ priv layer BridgeScripted: BridgeScript {
     fn hear(line: str) { state.with_mutex(|mut b: BridgeState| { bridge_reply(mut b, line) }) }
     fn answer() -> str { state.with_mutex(|mut b: BridgeState| -> str { std.mem.take(mut b.out) }) }
     fn heard() -> str { state.with_mutex(|mut b: BridgeState| -> str { std.mem.take(mut b.heard) }) }
+    fn seed_mail(count: u32) { state.with_mutex(|mut b: BridgeState| { b.exists = count }) }
 }
 
 /// Bridge as the transport reports it: STARTTLS or implicit TLS per port, only with its own certificate.
@@ -1048,4 +1051,41 @@ test "workspace MX: worker command and response handle a simulated resolver with
     assert setup_found(response, "another@work.example", false) is .None
     assert setup_mx_answer(address, []) is .None
     assert setup_mx_answer(address, ["mx.other.example"]) is .None
+}
+
+test "#148 unified server search runs read-only UID SEARCH on both scripted IMAP accounts" {
+    provide { std.sys.Host, sqlite.SqliteSys, BridgeScripted, BridgeWire } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let now = wall_ms()
+        let logins: Vec<SignIn> = []
+        for acct in ["a", "b"] {
+            let address = "${acct}@example.invalid"
+            let _ = post.ensure_account(mut db, acct, acct, "imap", "", address, now)?
+            post.exec(mut db, "INSERT INTO remotes(account, provider, enabled, registered_ms, updated_ms)
+                VALUES (?1, 'imap', 1, ?2, ?2)", [.Text(acct.clone()), .UInt(now)])?
+            post.exec(mut db, "INSERT INTO places(account,key,remote,role,mailbox)
+                VALUES (?1,'inbox','INBOX','inbox',?2)", [.Text(acct.clone()), .Text(post.mailbox_id(acct, "inbox"))])?
+            logins.push(SignIn {
+                kind: "imap", account: acct.clone(), address: address.clone(), username: address,
+                host: "imap.example.com", port: 993, secret: "test-password", folder: "INBOX",
+                smtp_host: "", smtp_port: 0, smtp_username: "", smtp_secret: "",
+                oauth: false, smtp_oauth: false, send: false, write: false
+            })
+        }
+        BridgeScript.seed_mail(1)
+        let auth: Vec<AuthFailure> = []
+        let args = json_value(r#"{"text":"invoice","scope":"@live","limit":200}"#)
+        let answer = provider_search(mut db, logins, args, mut auth)?
+        let result = field(field(json_value(answer), "ok"), "ServerSearch")
+        assert wire_flag(result, "ran") && length(field(result, "searched")) == 2
+        assert wire_string(wire_at(field(result, "searched"), 0)) == "a"
+        assert wire_string(wire_at(field(result, "searched"), 1)) == "b"
+        assert length(field(result, "not_searched")) == 0 && length(field(result, "partial")) == 0
+        let heard = BridgeScript.heard()
+        assert heard.split("UID SEARCH").len() == 3 && heard.contains("invoice")
+        assert !heard.contains("STORE") && !heard.contains("EXPUNGE")
+        assert auth.len() == 0
+    }
 }

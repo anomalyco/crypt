@@ -290,13 +290,14 @@ fn emit_root_keys(s: Shell, mut v: ui.View<Act>) {
     if rf_keys(s, mut v) { return }
     // Search's field has the keys: Return takes them to the results, Escape leaves search.
     // While a suggestion shows under the field (natural_view.blood) Tab takes it, and Escape
-    // puts it away before it leaves search. Return and Down search the words as they are typed.
+    // puts it away before it leaves search. Return searches local and then server mail;
+    // Down takes the local-only path.
     if s.search.open && s.typing {
         let offered = natural_showing(s)
         v.key(.Escape, bare(), if offered { Act.SearchHush } else { Act.SearchClose })
         if offered { v.key(.Tab, bare(), .SearchSuggest) }
         v.key(.Enter, bare(), .SearchSubmit)
-        v.key(.Down, bare(), .SearchSubmit)
+        v.key(.Down, bare(), .SearchSubmitLocal)
         // Command-slash lists what the field reads (search_tips.blood). Hosts differ on
         // whether Shift is reported beside a slash that takes it, so it is bound both ways.
         v.key(.Char { ch: '/' }, chord(), .SearchTips)

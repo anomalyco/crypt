@@ -456,6 +456,8 @@ pub struct Search {
     server_label: str = ""
     combined: bool = false
     partial: bool = false
+    server_pending: bool = false
+    server_status: str = ""
     /// The words whose suggestion Escape put away (natural_view.blood). It stays away until
     /// the words in the field are other words; "" when none was put away.
     hushed: str = ""
@@ -1237,6 +1239,7 @@ pub enum Act {
     SearchOpen
     SearchEdit { change: ui.FieldChange }
     SearchSubmit
+    SearchSubmitLocal
     SearchWords { words: str }
     SearchAccount { account: str }
     SearchClose

@@ -138,8 +138,8 @@ pub fn triage_reduce(mut s: Shell, act: Act) {
             // One person's mail is the rows listed, as a place's are: what the service's words
             // found besides is not theirs, so it is never picked unseen (correspondent.blood).
             let searching = triage_searching(s) && !cor_on(s)
-            if searching && (s.search.combined || s.search.partial) {
-                s.say("Select individual results or repeat the search locally.", .Quiet, "", .Nothing, 4500)
+            if searching && (s.search.combined || s.search.partial || s.search.server_pending) {
+                s.say("Select individual results, or press Down in the search field for downloaded mail only.", .Quiet, "", .Nothing, 4500)
                 return
             }
             if searching && (s.list.loading || s.search.selection_revision != .Some(s.net.revision)) {

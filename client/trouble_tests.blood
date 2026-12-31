@@ -1799,3 +1799,257 @@ test "SearchServer preserves Storage error without replaying when A gets 401 and
         assert logins[0].secret == "ya29.a-fresh"
     }
 }
+
+test "#148 SearchServer live scope searches two scripted providers and reports offline account" {
+    provide { std.sys.Host, sqlite.SqliteSys, TokenScripted, TokenWire } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let now = wall_ms()
+        for acct in ["a", "b", "c"] {
+            let _ = post.ensure_account(mut db, acct, acct, "gmail", "", "${acct}@example.invalid", now)?
+            post.exec(mut db, "INSERT INTO remotes(account, provider, enabled, registered_ms, updated_ms)
+                VALUES (?1, 'gmail', 1, ?2, ?2)", [.Text(acct.clone()), .UInt(now)])?
+        }
+        let logins: Vec<SignIn> = []
+        for acct in ["a", "b"] {
+            let address = "${acct}@example.invalid"
+            logins.push(SignIn {
+                kind: "gmail", account: acct.clone(), address: address.clone(), username: address,
+                host: "gmail.googleapis.com", port: 443, secret: "ya29.test-token", folder: "INBOX",
+                smtp_host: "", smtp_port: 0, smtp_username: "", smtp_secret: "",
+                oauth: true, smtp_oauth: false, send: false, write: false
+            })
+        }
+        TokenScript.set_reply(tt_http_json("200 OK", r#"{"emailAddress":"a@example.invalid","historyId":"100"}"#))
+        TokenScript.push_reply(tt_http_json("200 OK", r#"{"messages":[],"resultSizeEstimate":0}"#))
+        TokenScript.push_reply(tt_http_json("200 OK", r#"{"emailAddress":"b@example.invalid","historyId":"100"}"#))
+        TokenScript.push_reply(tt_http_json("200 OK", r#"{"messages":[],"nextPageToken":"more","resultSizeEstimate":1}"#))
+        let auth: Vec<AuthFailure> = []
+        let args = json_value(r#"{"text":"invoice","scope":"@live","limit":200}"#)
+        let answer = provider_search(mut db, logins, args, mut auth)?
+        let result = field(field(json_value(answer), "ok"), "ServerSearch")
+        assert wire_flag(result, "ran") && length(field(result, "searched")) == 2
+        assert wire_string(wire_at(field(result, "searched"), 0)) == "a"
+        assert wire_string(wire_at(field(result, "searched"), 1)) == "b"
+        assert wire_string(wire_at(field(result, "partial"), 0)) == "b"
+        let skipped = wire_at(field(result, "not_searched"), 0)
+        assert wire_string(wire_at(skipped, 0)) == "c" && wire_string(wire_at(skipped, 1)) == "offline"
+        assert TokenScript.dials() == 4 && auth.len() == 0
+
+        // The preexisting manual per-account path must not dial the second
+        // provider or report the offline third one as belonging to its scope.
+        TokenScript.set_reply(tt_http_json("200 OK", r#"{"emailAddress":"a@example.invalid","historyId":"100"}"#))
+        TokenScript.push_reply(tt_http_json("200 OK", r#"{"messages":[],"resultSizeEstimate":0}"#))
+        let scoped = json_value(r#"{"text":"invoice","scope":"@live-account:a","limit":200}"#)
+        let scoped_answer = provider_search(mut db, logins, scoped, mut auth)?
+        let scoped_result = field(field(json_value(scoped_answer), "ok"), "ServerSearch")
+        assert length(field(scoped_result, "searched")) == 1
+        assert wire_string(wire_at(field(scoped_result, "searched"), 0)) == "a"
+        assert length(field(scoped_result, "not_searched")) == 0
+        assert TokenScript.dials() == 6 && auth.len() == 0
+    }
+}
+
+fn sq_test_shell() -> Shell {
+    Shell {
+        dir: Directory {
+            loaded: true,
+            accounts: [
+                Account { id: "a", address: "alice@example.test", imap: true },
+                Account { id: "b", address: "bob@example.test", google: true },
+                Account { id: "c", address: "carol@example.test", imap: true }
+            ]
+        }
+    }
+}
+
+fn sq_test_submit(mut s: Shell, text: str) {
+    s.search.query.set(text)
+    let _ = reduce(mut s, Act.SearchSubmit)
+}
+
+fn sq_test_local(mut s: Shell, text: str) {
+    let cmd = wire_pop(mut s) ?? ""
+    assert cmd.contains("SearchMail") && cmd.contains(text)
+    wire_deliver(mut s, r#"{"ok":{"SearchPage":{"hits":[{"row":{"key":{"account":"a","id":"same"},"facts":{"subject":"Local first"}}}],"total":1,"revision":3,"more":false}}}"#)
+    assert s.rows.len() == 2 && s.rows[1].subject == "Local first"
+}
+
+test "#148 Return renders local results before requesting all live accounts" {
+    let s = sq_test_shell()
+    sq_test_submit(mut s, "invoice")
+    assert s.search.server_pending
+    sq_test_local(mut s, "invoice")
+    let cmd = wire_pop(mut s) ?? ""
+    assert cmd.contains("SearchServer") && cmd.contains("@live") && !cmd.contains("@live-account:")
+    assert s.rows[1].subject == "Local first"
+    wire_deliver(mut s, r#"{"ok":{"ServerSearch":{"ran":true,"searched":["a","b"],"partial":["b"],"not_searched":[["c","offline"]],"hits":[{"row":{"key":{"account":"a","id":"same"},"facts":{"subject":"Remote duplicate"}}},{"row":{"key":{"account":"b","id":"same"},"facts":{"subject":"Remote second account"}}},{"row":{"key":{"account":"b","id":"same"},"facts":{"subject":"Repeated"}}}]}}}"#)
+    assert !s.search.server_pending && s.search.partial
+    assert s.search.server_status.contains("1 unavailable") && s.search.server_status.contains("1 partial")
+    assert s.row_of(Key { account: "a", id: "same" }) is .Some(_)
+    assert s.row_of(Key { account: "b", id: "same" }) is .Some(_)
+    assert s.rows.len() == 4 && s.rows[1].subject == "Local first"
+    assert s.search.selection_revision is .None
+    let refreshed = wire_pop(mut s) ?? ""
+    assert refreshed.contains("SearchMail")
+    wire_deliver(mut s, r#"{"ok":{"SearchPage":{"hits":[{"row":{"key":{"account":"a","id":"same"},"facts":{"subject":"Local first"}}}],"total":1,"revision":4,"more":false}}}"#)
+    assert s.rows.len() == 4 && s.search.combined
+    assert s.row_of(Key { account: "b", id: "same" }) is .Some(_)
+    assert s.search.selection_revision is .None
+}
+
+test "#148 a new submitted query retires an old server reply" {
+    let s = sq_test_shell()
+    sq_test_submit(mut s, "invoice")
+    sq_test_local(mut s, "invoice")
+    let _ = wire_pop(mut s)
+    sq_test_submit(mut s, "new")
+    wire_deliver(mut s, r#"{"ok":{"ServerSearch":{"ran":true,"searched":["a"],"partial":[],"not_searched":[],"hits":[{"row":{"key":{"account":"a","id":"stale"}}}]}}}"#)
+    assert s.search.asked == "new" && s.search.server_pending && s.rows.len() == 0
+    sq_test_local(mut s, "new")
+    let cmd = wire_pop(mut s) ?? ""
+    assert cmd.contains("SearchServer") && cmd.contains("new")
+    assert s.row_of(Key { account: "a", id: "stale" }) is .None
+}
+
+test "#148 server failure retains downloaded results and reports incomplete search" {
+    let s = sq_test_shell()
+    sq_test_submit(mut s, "invoice")
+    sq_test_local(mut s, "invoice")
+    let _ = wire_pop(mut s)
+    wire_deliver(mut s, r#"{"err":"Offline"}"#)
+    assert s.rows.len() == 2 && !s.search.server_pending && s.search.partial
+    assert s.search.server_status.contains("failed")
+}
+
+test "#148 Down local and scoped private searches never send queries to other accounts" {
+    let s = sq_test_shell()
+    s.search.query.set("invoice")
+    let _ = reduce(mut s, Act.SearchSubmitLocal)
+    sq_test_local(mut s, "invoice")
+    assert wire_pop(mut s) is .None && !s.search.server_pending
+    // Scope belonging to a Space cannot safely be widened to all provider accounts.
+    s.list.scope = r#"@space:{"name":"Private","accounts":["a"]}"#
+    sq_test_submit(mut s, "private")
+    assert !s.search.server_pending && s.search.server_status.contains("Downloaded mail only")
+    for r in s.net.queue { assert !(r.kind is .ServerQuery { .. }) }
+}
+
+test "#148 reject a hit for an account whose server was not searched" {
+    let s = sq_test_shell()
+    sq_test_submit(mut s, "invoice")
+    sq_test_local(mut s, "invoice")
+    let _ = wire_pop(mut s)
+    wire_deliver(mut s, r#"{"ok":{"ServerSearch":{"ran":true,"searched":["a"],"partial":[],"not_searched":[["b","offline"]],"hits":[{"row":{"key":{"account":"b","id":"unexpected"}}}]}}}"#)
+    assert s.row_of(Key { account: "b", id: "unexpected" }) is .None
+    assert !s.search.server_pending && s.search.server_status.contains("failed")
+}
+
+test "#148 a repeat of exactly the same query still retires the previous epoch" {
+    let s = sq_test_shell()
+    sq_test_submit(mut s, "invoice")
+    sq_test_local(mut s, "invoice")
+    let _ = wire_pop(mut s)
+    let epoch = s.list.epoch
+    sq_test_submit(mut s, "invoice")
+    assert s.list.epoch > epoch
+    wire_deliver(mut s, r#"{"ok":{"ServerSearch":{"ran":true,"searched":["a"],"partial":[],"not_searched":[],"hits":[{"row":{"key":{"account":"a","id":"stale"}}}]}}}"#)
+    assert s.search.server_pending && s.rows.len() == 0
+    sq_test_local(mut s, "invoice")
+    assert (wire_pop(mut s) ?? "").contains("SearchServer")
+}
+
+test "#148 a saved local account folder does not change established live search scope" {
+    let s = sq_test_shell()
+    // Ordinary SearchMail outside Spaces has always been unified, even when opened
+    // from an individual account's folder. Keep the two scopes identical.
+    s.list.scope = "a:inbox"
+    sq_test_submit(mut s, "invoice")
+    let local = wire_pop(mut s) ?? ""
+    assert word(field(json_value(local), "SearchMail"), "scope") == "@live"
+    wire_deliver(mut s, r#"{"ok":{"SearchPage":{"hits":[],"total":0,"revision":3,"more":false}}}"#)
+    let remote = wire_pop(mut s) ?? ""
+    assert word(field(json_value(remote), "SearchServer"), "scope") ==
+        word(field(json_value(local), "SearchMail"), "scope")
+}
+
+test "#148 the existing manual search sends only to its named account" {
+    let s = sq_test_shell()
+    s.search.query.set("invoice")
+    let _ = reduce(mut s, Act.SearchSubmitLocal)
+    sq_test_local(mut s, "invoice")
+    server_query_start(mut s, "a")
+    let remote = wire_pop(mut s) ?? ""
+    assert word(field(json_value(remote), "SearchServer"), "scope") == "@live-account:a"
+    wire_deliver(mut s, r#"{"ok":{"ServerSearch":{"ran":false,"searched":[],"partial":[],"not_searched":[["a","signInNeeded"]],"hits":[]}}}"#)
+    assert s.search.partial && s.notice.text.contains("alice@example.test") &&
+        s.notice.text.contains("sign in again")
+}
+
+test "#148 partial empty search displays non-definitive state and account status" {
+    let app = TmApp {}
+    app.s.vw = 900.0
+    app.s.vh = 700.0
+    app.s.list.loaded = true
+    app.s.dir.loaded = true
+    app.s.search.open = true
+    app.s.search.asked = "invoice"
+    app.s.search.query.set("invoice")
+    app.s.search.partial = true
+    app.s.search.server_status = "Servers: 0 searched, 2 unavailable"
+    let scene = tm_render(app)
+    assert tm_has_text(scene, "No matches in available results.")
+    assert tm_has_text(scene, "Servers: 0 searched, 2 unavailable")
+}
+
+test "#148 correspondent lens stays local even if Return submits its exact words" {
+    let s = sq_test_shell()
+    s.search.open = true
+    s.search.asked = "from:private@example.test"
+    s.search.query.set(s.search.asked.clone())
+    s.search.lens = CorLens { on: true, text: s.search.asked.clone(), account: "a", address: "private@example.test" }
+    sq_test_submit(mut s, "from:private@example.test")
+    assert cor_on(s) && !s.search.server_pending
+    assert s.search.server_status.contains("Downloaded mail only")
+    for r in s.net.queue { assert !(r.kind is .ServerQuery { .. }) }
+}
+
+test "#148 refreshing the local cursor after lookup keeps already loaded pages" {
+    let s = sq_test_shell()
+    sq_test_submit(mut s, "invoice")
+    let _ = wire_pop(mut s)
+    wire_deliver(mut s, r#"{"ok":{"SearchPage":{"hits":[{"row":{"key":{"account":"a","id":"top"},"facts":{"date":500}}}],"total":3,"revision":3,"more":true,"next":"old-cursor"}}}"#)
+    // The local feed holds a previously loaded second row while a lookup arrives.
+    rows_append(mut s, [Row { key: Key { account: "a", id: "held" }, date_ms: 400 }])
+    let _ = wire_pop(mut s)
+    wire_deliver(mut s, r#"{"ok":{"ServerSearch":{"ran":true,"searched":["a","b","c"],"partial":[],"not_searched":[],"hits":[{"row":{"key":{"account":"b","id":"remote"},"facts":{"date":100}}}]}}}"#)
+    assert s.row_of(Key { account: "a", id: "held" }) is .Some(_)
+    let _ = wire_pop(mut s)
+    wire_deliver(mut s, r#"{"ok":{"SearchPage":{"hits":[{"row":{"key":{"account":"a","id":"top"},"facts":{"date":500}}}],"total":4,"revision":4,"more":true,"next":"new-cursor"}}}"#)
+    assert s.list.next == "new-cursor"
+    assert s.row_of(Key { account: "a", id: "held" }) is .Some(_)
+    assert s.row_of(Key { account: "b", id: "remote" }) is .Some(_)
+    assert s.search.combined && s.search.selection_revision is .None
+}
+
+test "#148 manual retry does not certify previously extended or partial search selection" {
+    let s = sq_test_shell()
+    sq_test_submit(mut s, "invoice")
+    sq_test_local(mut s, "invoice")
+    let _ = wire_pop(mut s)
+    wire_deliver(mut s, r#"{"ok":{"ServerSearch":{"ran":true,"searched":["a","b"],"partial":["b"],"not_searched":[["c","offline"]],"hits":[{"row":{"key":{"account":"b","id":"remote"},"facts":{"date":100}}}]}}}"#)
+    let _ = wire_pop(mut s)
+    wire_deliver(mut s, r#"{"ok":{"SearchPage":{"hits":[{"row":{"key":{"account":"a","id":"same"},"facts":{"date":500}}}],"total":1,"revision":4,"more":false}}}"#)
+    assert s.search.combined && s.search.partial
+    server_query_start(mut s, "a")
+    let _ = wire_pop(mut s)
+    wire_deliver(mut s, r#"{"ok":{"ServerSearch":{"ran":true,"searched":["a"],"partial":[],"not_searched":[],"hits":[]}}}"#)
+    let _ = wire_pop(mut s)
+    wire_deliver(mut s, r#"{"ok":{"SearchPage":{"hits":[{"row":{"key":{"account":"a","id":"same"},"facts":{"date":500}}}],"total":3,"revision":5,"more":true,"next":"current"}}}"#)
+    assert s.search.combined && s.search.partial && s.search.selection_revision is .None
+    assert s.search.server_status.contains("earlier results incomplete")
+    assert s.row_of(Key { account: "b", id: "remote" }) is .Some(_)
+    let _ = reduce(mut s, Act.PickAll)
+    assert s.picks.pending == 0 && s.picks.keys.len() == 0
+}

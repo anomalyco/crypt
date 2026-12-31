@@ -353,7 +353,7 @@ pub fn shelf_back(mut s: Shell) {
 pub fn shelf_before(mut s: Shell, act: Act) {
     if !s.shelf.open { return }
     if act is .PlacePick { .. } || act is .TabPick { .. } || act is .TabNext || act is .TabPrev
-        || act is .SearchOpen || act is .SearchSubmit || act is .SearchAccount { .. } {
+        || act is .SearchOpen || act is .SearchSubmit || act is .SearchSubmitLocal || act is .SearchAccount { .. } {
         shelf_drop(mut s)
     }
 }
