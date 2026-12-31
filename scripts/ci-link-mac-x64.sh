@@ -64,7 +64,7 @@ done < <(sed -n 's/^native-src: \([^ ]*\) [0-9].*/\1/p' MANIFEST.txt)
 LC_ALL=C ls "$WORK/obj/"*.o > "$WORK/objs.rsp"
 clang -O2 -flto --target=x86_64-apple-macosx15.0 -Wl,-dead_strip \
   -o "$OUT_BIN" -Wl,-filelist,"$WORK/objs.rsp" \
-  -lsqlite3 -lm \
+  -lsqlite3 -lresolv -lm \
   -framework AppKit -framework UniformTypeIdentifiers -framework Network \
   -framework CoreGraphics -framework ImageIO -framework UserNotifications \
   -framework Security -framework LocalAuthentication -framework ServiceManagement \

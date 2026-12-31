@@ -105,7 +105,7 @@ LC_ALL=C ls "$WORK/obj/"*.o > "$WORK/objs.rsp"
 "$CC" -O2 "--target=$TRIPLE" -fuse-ld=lld -Wl,--gc-sections \
   '-Wl,-rpath,$ORIGIN/../lib/crypt' \
   -o "$OUT_BIN" "@$WORK/objs.rsp" \
-  "-L$WGPU_LIB" -lwgpu_native -lsqlite3 -lssl -lcrypto $PKG_LIBS -ldl -lpthread -lm
+  "-L$WGPU_LIB" -lwgpu_native -lsqlite3 -lssl -lcrypto -lresolv $PKG_LIBS -ldl -lpthread -lm
 
 strip --strip-unneeded "$OUT_BIN"
 readelf -d "$OUT_BIN" | grep NEEDED

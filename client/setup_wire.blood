@@ -6,6 +6,7 @@ namespace crypt
 /// person to check before anything is signed in to.
 pub struct SetupFound {
     saved: bool = false
+    workspace: bool = false
     host: str = ""
     port: u16 = 993
     user: str = ""
@@ -69,7 +70,13 @@ pub fn setup_found(data: std.json.Value, address: str, smtp: bool) -> Option<Set
         if !provider.wire_security_allowed(host, port.to_u16(), sec, proto) { continue }
         let user = setup_wire_user(field(entry, "username"), address)
         if smtp && !sending_port(port.to_u16()) { continue }
-        return .Some(SetupFound { host, port: port.to_u16(), user, saved: wire_flag(data, "saved") })
+        let workspace = !smtp && found.eq_ignore_ascii_case(address) && host == "imap.gmail.com" &&
+            port == 993 && user.eq_ignore_ascii_case(address) &&
+            wire_string(field(discovery, "source")) == "Mx" &&
+            wire_string(field(discovery, "provider_id")) == "google-workspace" &&
+            wire_string(field(discovery, "sign_in")) == "Google" &&
+            wire_flag(discovery, "complete")
+        return .Some(SetupFound { host, port: port.to_u16(), user, saved: wire_flag(data, "saved"), workspace })
     }
     .None
 }

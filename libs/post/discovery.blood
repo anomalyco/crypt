@@ -259,6 +259,25 @@ pub fn dc_discovery(address: str) -> dc_Discovery {
     d
 }
 
+/// Google publishes smtp.google.com for new Workspace domains and the older
+/// aspmx/alt records for existing domains. Require every MX exchange to be
+/// one of those names: mixed gateways and unknown mail routing stay manual.
+pub fn dc_workspace_mx(address: str, exchanges: Vec<str>) -> dc_Discovery {
+    let baseline = dc_discovery(address)
+    if baseline.complete || baseline.provider_id is .Some(_) || exchanges.len() == 0 { return baseline }
+    let .Some(domain) = dc_address_domain(baseline.address) else { return baseline }
+    for exchange in exchanges {
+        let host = lower(dc_undotted(exchange))
+        let allowed: Vec<str> = ["smtp.google.com", "aspmx.l.google.com", "alt1.aspmx.l.google.com",
+            "alt2.aspmx.l.google.com", "alt3.aspmx.l.google.com", "alt4.aspmx.l.google.com",
+            "aspmx2.googlemail.com", "aspmx3.googlemail.com", "aspmx4.googlemail.com",
+            "aspmx5.googlemail.com"]
+        if !allowed.contains(host) { return baseline }
+    }
+    let .Some(workspace) = dc_by_id("google-workspace") else { return baseline }
+    dc_answer(baseline.address, domain, workspace, .Mx, true)
+}
+
 /// A provider kind as the wire names it.
 priv fn dc_kind_word(kind: dc_ProviderKind) -> str {
     match kind {

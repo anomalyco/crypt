@@ -5,16 +5,17 @@ Package {
     ffi: .Some { value: Ffi {
         symbols: ["blood_crypt_mail_*"]
         windows: Link {
-            c_sources: ["native/mail_win.c"]
-            libs: ["ws2_32", "secur32", "crypt32"]
+            c_sources: ["native/mail_win.c", "native/mx_win.c"]
+            libs: ["ws2_32", "secur32", "crypt32", "dnsapi"]
         }
         linux: Link {
-            c_sources: ["native/mail_linux.c"]
-            libs: ["ssl", "crypto", "pthread"]
+            c_sources: ["native/mail_linux.c", "native/mx_posix.c"]
+            libs: ["ssl", "crypto", "pthread", "resolv"]
         }
         macos: Link {
-            c_sources: ["native/mail_mac.m"]
+            c_sources: ["native/mail_mac.m", "native/mx_posix.c"]
             c_flags: ["-fobjc-arc", "-Wall", "-Wextra", "-Werror"]
+            libs: ["resolv"]
             frameworks: ["Foundation", "Network", "Security"]
         }
     } }

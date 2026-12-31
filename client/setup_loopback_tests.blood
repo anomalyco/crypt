@@ -953,3 +953,99 @@ test "changing the setup address to a different domain clears typed server field
     setup_looked(mut s, "alexa@gmail.com", .Some(SetupFound { host: "imap.gmail.com", port: 993, user: "alexa@gmail.com" }))
     assert s.setup.host.value == "imap.gmail.com"
 }
+
+priv fn mx_fixture(address: str, exchanges: Vec<str>) -> Option<SetupFound> {
+    let o = post.Out.new()
+    post.dc_write_discovery(mut o, post.dc_workspace_mx(address, exchanges))
+    setup_found(json_value("{\"discovery\":${o.finish()}}"), address, false)
+}
+
+test "workspace MX: modern and legacy Google records offer only Google servers" {
+    let sets: Vec<Vec<str>> = [["SMTP.Google.Com."], ["aspmx.l.google.com.", "ALT2.ASPMX.L.GOOGLE.COM", "aspmx5.googlemail.com."]]
+    for hosts in sets {
+        let d = post.dc_workspace_mx("owner@work.example", hosts)
+        assert d.source is .Mx && d.complete && d.sign_in is .Google
+        assert d.provider_id == .Some("google-workspace")
+        let .Some(f) = mx_fixture("owner@work.example", hosts) else { assert false; return }
+        assert f.workspace && f.host == "imap.gmail.com" && f.port == 993 && f.user == "owner@work.example"
+        assert d.smtp[0].host == "smtp.gmail.com"
+    }
+}
+
+test "workspace MX: do not infer Google from empty, mixed, unrecognized or spoofed exchange names" {
+    let sets: Vec<Vec<str>> = [[], ["."], ["smtp.google.com", "mx.other.example"], ["smtp.google.com.attacker.example"],
+                  ["not-smtp.google.com"], ["storage.google.com"], ["googlemail.com"]]
+    for hosts in sets {
+        let d = post.dc_workspace_mx("owner@work.example", hosts)
+        assert !d.complete && d.source is .Guess && d.imap.len() == 0
+    }
+    assert setup_mx_domain("owner@work.example") == .Some("work.example")
+    assert setup_mx_domain("owner@gmail.com") is .None
+    assert setup_mx_domain("owner@icloud.com") is .None
+    assert setup_mx_domain("not an address") is .None
+    assert setup_mx_domain("owner@bad..example") is .None
+    let known = post.dc_workspace_mx("owner@icloud.com", ["smtp.google.com"])
+    assert known.source is .KnownProvider && !(known.sign_in is .Google)
+}
+
+test "workspace MX: Add Account offers Google sign-in and keeps choice across form navigation" {
+    let s = Shell {}
+    s.setup.open = true
+    s.setup.offered = true
+    s.setup.address.set("owner@work.example")
+    setup_next(mut s)
+    assert !s.setup.google.active
+    let found = mx_fixture("owner@work.example", ["smtp.google.com"])
+    setup_looked(mut s, "owner@work.example", found)
+    assert s.setup.google.active && s.setup.guide.method == .Gmail
+    assert s.setup.host.value == "imap.gmail.com" && s.setup.user.value == "owner@work.example"
+    setup_back(mut s)
+    setup_next(mut s)
+    assert s.setup.google.active && s.setup.guide.method == .Gmail
+    google_mode(mut s)
+    assert !s.setup.google.active
+    setup_looked(mut s, "owner@work.example", mx_fixture("owner@work.example", ["smtp.google.com"]))
+    assert !s.setup.google.active
+    setup_back(mut s)
+    s.setup.address.set("owner@other.example")
+    setup_next(mut s)
+    setup_looked(mut s, "owner@work.example", found)
+    assert !s.setup.google.active && !s.setup.workspace
+}
+
+test "workspace MX: asynchronous lookup cannot override manually entered server or saved account" {
+    let s = Shell {}
+    s.setup.open = true
+    s.setup.offered = true
+    s.setup.address.set("owner@work.example")
+    setup_next(mut s)
+    s.setup.host.set("imap.manual.example")
+    s.setup.host_typed = true
+    s.setup.port.set("1993")
+    s.setup.port_typed = true
+    setup_looked(mut s, "owner@work.example", mx_fixture("owner@work.example", ["smtp.google.com"]))
+    assert !s.setup.google.active && s.setup.guide.method == .Manual
+    assert s.setup.host.value == "imap.manual.example" && s.setup.port.value == "1993"
+    s.setup.rejoin = "saved-account"
+    s.setup.host_typed = false
+    s.setup.port_typed = false
+    setup_looked(mut s, "owner@work.example", mx_fixture("owner@work.example", ["smtp.google.com"]))
+    assert !s.setup.google.active && !s.setup.workspace
+}
+
+
+test "workspace MX: worker command and response handle a simulated resolver without mail access" {
+    let address = "owner@work.example"
+    let command = setup_discover_command(address)
+    assert setup_mx_address(command) == .Some(address.clone())
+    assert setup_mx_address("{\"DiscoverAccount\":{\"address\":\"bad-address\"}}") is .None
+    assert setup_mx_address("{\"DiscoverAccount\":{\"address\":\"owner@work.example\",\"extra\":true}}") is .None
+    assert setup_mx_address("{\"Search\":{\"address\":\"owner@work.example\"}}") is .None
+    let .Some(resolved) = setup_mx_answer(address, ["smtp.google.com"]) else { assert false; return }
+    let response = field(field(json_value(resolved), "ok"), "DiscoveredAccount")
+    let .Some(found) = setup_found(response, address, false) else { assert false; return }
+    assert found.workspace && found.host == "imap.gmail.com"
+    assert setup_found(response, "another@work.example", false) is .None
+    assert setup_mx_answer(address, []) is .None
+    assert setup_mx_answer(address, ["mx.other.example"]) is .None
+}

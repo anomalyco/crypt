@@ -1369,7 +1369,9 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
             .File { job, draft, revision } => local_file(mut db, job, draft, revision)
             .Command { json } => {
                 // Only --setup-stdio manages the book. A window's worker lists what its sign-ins used.
-                let booked = if !demo && (setup || host != 0) { book_command(mut db, mut book, logins, setup, json) } else { Option<str>.None }
+                let live_discovery = if !demo && !setup && host != 0 && online_now { setup_mx_command(json) } else { Option<str>.None }
+                let booked = if live_discovery is .Some(_) { live_discovery }
+                    else if !demo && (setup || host != 0) { book_command(mut db, mut book, logins, setup, json) } else { Option<str>.None }
                 let prepared = if booked is .None && setup && !demo { setup_stdio(mut db, mut logins, mut pending, json) } else { Option<str>.None }
                 let prev_len = logins.len()
                 let compat = if booked is .None && prepared is .None {

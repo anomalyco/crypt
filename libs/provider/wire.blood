@@ -323,6 +323,8 @@ pub service MailWire {
 /// at most the time it is given and may be made from any task: provide it once from `main` and
 /// call the drivers on a background worker. `status` is a `WIRE_*` number.
 pub shareable extern service NativeMail {
+    /// A bounded DNS MX query via the system resolver; newline-separated exchanges.
+    fn mx(host: [u8], mut out: [u8]) -> u64 = "blood_crypt_mail_mx"
     /// The connection's number, or 0 with `status` saying why not. `host` is a DNS host name.
     fn open(host: [u8], port: u64, timeout_ms: u64, mut status: u32) -> u64 = "blood_crypt_mail_open"
     /// As `open` on port 443, for a remote picture: the addresses `host` resolves to must be

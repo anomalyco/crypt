@@ -97,6 +97,8 @@ pub struct Setup {
     user_typed: bool = false
     /// The address the server's fields were last filled for, and looked up for.
     asked: str = ""
+    workspace: bool = false
+    google_chosen: bool = false
     rejoin: str = ""
     smtp: bool = false
     /// What is wrong, in one sentence, and the field it names (none: said over the button).
@@ -290,7 +292,11 @@ fn setup_submit_address(mut s: Shell) {
         return
     }
     if address != s.setup.address.value { s.setup.address.set(address) }
-    s.setup.guide = setup_guide(address, false)
+    if address != s.setup.asked {
+        s.setup.workspace = false
+        s.setup.google_chosen = false
+    }
+    s.setup.guide = if s.setup.workspace { setup_workspace_guide() } else { setup_guide(address, false) }
     if address != s.setup.asked {
         if s.setup.asked != "" && !setup_same_domain(address, s.setup.asked) {
             s.setup.host_typed = false
@@ -307,7 +313,7 @@ fn setup_submit_address(mut s: Shell) {
     s.setup.problem_at = .None
     s.setup.step = .Server
     let lower = std.text.ascii_lower_str(s.setup.address.value)
-    s.setup.google = GoogleForm { active: secure_input() && (lower.ends_with("@gmail.com") || lower.ends_with("@googlemail.com")), bundled: s.setup.google.bundled }
+    s.setup.google = GoogleForm { active: secure_input() && (lower.ends_with("@gmail.com") || lower.ends_with("@googlemail.com") || (s.setup.workspace && !s.setup.google_chosen && !s.setup.host_typed && !s.setup.port_typed && !s.setup.user_typed)), bundled: s.setup.google.bundled }
     s.focus_next = if !s.setup.google.active && s.setup.host.value == "" { fid_setup(.Host) } else { fid_setup_go() }
     microsoft_begin(mut s)
 }
@@ -412,7 +418,7 @@ pub fn setup_asked(s: Shell, address: str) -> bool { s.setup.open && s.setup.ask
 /// say). What it found fills only the fields the person has not typed in, and only while
 /// they can still see and change them; with no answer the form is filled in by hand.
 pub fn setup_looked(mut s: Shell, address: str, found: Option<SetupFound>) {
-    if !setup_asked(s, address) || !(s.setup.step is .Address | .Server) { return }
+    if !setup_asked(s, address) || !s.setup.address.value.eq_ignore_ascii_case(address) || !(s.setup.step is .Address | .Server) { return }
     if s.setup.smtp {
         if found is .Some(server) && server.saved {
             s.setup.bound_server = true
@@ -430,6 +436,15 @@ pub fn setup_looked(mut s: Shell, address: str, found: Option<SetupFound>) {
     if !s.setup.host_typed && s.setup.host.value == "" { s.setup.host.set(f.host) }
     if !s.setup.port_typed { s.setup.port.set("${f.port}") }
     if !s.setup.user_typed { s.setup.user.set(f.user) }
+    if f.workspace && !f.saved && !s.setup.smtp && s.setup.rejoin == "" &&
+        !s.setup.host_typed && !s.setup.port_typed && !s.setup.user_typed {
+        s.setup.workspace = true
+        s.setup.guide = setup_workspace_guide()
+        if secure_input() && s.setup.step is .Server && !s.setup.google_chosen && !s.setup.microsoft.active {
+            s.setup.google.active = true
+            s.focus_next = fid_setup_go()
+        }
+    }
     // Only an account saved on Microsoft's own server is offered Microsoft's sign-in again;
     // the worker checks the saved account once more before anything is opened.
     if f.saved && !s.setup.smtp && s.setup.rejoin != "" &&

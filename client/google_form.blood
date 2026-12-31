@@ -13,6 +13,7 @@ fn google_kept(old: GoogleForm) -> GoogleForm {
 
 fn google_mode(mut s: Shell) {
     if !s.setup.open || !secure_input() || !(s.setup.step is .Server) || s.setup.smtp || s.setup.rejoin != "" { return }
+    s.setup.google_chosen = true
     s.setup.google = GoogleForm { active: !s.setup.google.active, bundled: s.setup.google.bundled }
     s.setup.problem = ""
     s.setup.problem_at = .None

@@ -1,0 +1,73 @@
+namespace crypt
+
+/// Resolve only an unknown, valid domain; the offline catalogue keeps priority.
+fn setup_mx_domain(address: str) -> Option<str> {
+    let offline = post.dc_discovery(address)
+    if offline.complete || offline.provider_id is .Some(_) { return .None }
+    let .Some(domain) = post.dc_address_domain(offline.address) else { return .None }
+    provider.wire_host(domain)
+}
+
+/// The network seam is just a domain, never the mailbox address or credentials.
+fn setup_mx_lookup(domain: str) -> Vec<str> needs { provider.NativeMail } {
+    let bytes = std.bytes.Bytes.zeroed(8192)
+    let n = provider.NativeMail.mx(domain, mut bytes.slice_mut(0, 8192))
+    if n == 0 || n > 8192 { return [] }
+    let text = std.text.from_utf8_slice(bytes.view_range(0, n)) ?? ""
+    if !text.ends_with("\n") { return [] }
+    let names: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) != '\n' { continue }
+        if i == start { return [] }
+        names.push(text[start..i].clone())
+        start = i + 1
+    }
+    names
+}
+
+/// Only the exact DiscoverAccount command may trigger a domain lookup here.
+fn setup_mx_address(json: str) -> Option<str> {
+    if json.len() > 32768 { return .None }
+    let cursor = std.json.Cursor.new(json)
+    let .Some(first) = (cursor.next_field() ?? .None) else { return .None }
+    if !first.key_eq("DiscoverAccount") { return .None }
+    let v = post.as_variant(json_value(json)) catch { _ => return .None }
+    if v.name != "DiscoverAccount" { return .None }
+    let .Object { keys, values } = v.value else { return .None }
+    if keys.len() != 1 || values.len() != 1 || keys[0] != "address" { return .None }
+    let address = post.want_text(v.value, "address") catch { _ => return .None }
+    if setup_address_problem(address) != "" { return .None }
+    .Some(address)
+}
+
+/// A DNS result augments the existing DiscoverAccount response only if it
+/// unambiguously names Workspace; otherwise the usual offline path runs.
+fn setup_mx_answer(address: str, exchanges: Vec<str>) -> Option<str> {
+    let discovery = post.dc_workspace_mx(address, exchanges)
+    if !(discovery.source is .Mx) { return .None }
+    let out = post.Out.new()
+    out.obj()
+    out.key("ok")
+    out.obj()
+    out.key("DiscoveredAccount")
+    out.obj()
+    out.key("discovery")
+    post.dc_write_discovery(mut out, discovery)
+    out.key("google_clients")
+    out.list()
+    out.end_list()
+    out.end_obj()
+    out.end_obj()
+    out.end_obj()
+    .Some(out.finish())
+}
+
+
+/// The live native Add Account worker alone augments offline discovery.
+/// This does not start sign-in or contact a mail server.
+fn setup_mx_command(json: str) -> Option<str> needs { provider.NativeMail } {
+    let .Some(address) = setup_mx_address(json) else { return .None }
+    let .Some(domain) = setup_mx_domain(address) else { return .None }
+    setup_mx_answer(address, setup_mx_lookup(domain))
+}

@@ -48,6 +48,13 @@ fn setup_guide(address: str, smtp: bool) -> SetupGuide {
     hint
 }
 
+/// The MX answer identifies the catalogue's Google Workspace entry. The
+/// guide uses only known Google endpoints and never a URL from a DNS reply.
+fn setup_workspace_guide() -> SetupGuide {
+    SetupGuide { method: .Gmail, name: "Google Workspace", host: "imap.gmail.com", port: 993,
+        page: "https://myaccount.google.com/apppasswords" }
+}
+
 fn setup_method(form: Setup) -> SetupMethod {
     let g = form.guide
     let host = form.host.value.trim()
