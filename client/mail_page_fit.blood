@@ -174,7 +174,7 @@ fn mf_try(mut s: Shell, i: u64, mut p: MailPage, later: Vec<bool>, sight: MfSigh
     for j in 0..fits.len() { if mp_off(p, j) && !(j < later.len() && later[j]) { fits[j] = true; some = true } }
     if !some { return false }
     mp_dress(mut p, later)
-    let pane = page.Pane { w: p.w, dark: p.dark, pal: paper.palette(p.dark) }
+    let pane = page.Pane { w: p.w, dark: p.dark, pal: mp_palette(s, p.dark) }
     let made = provide { page.Measure = page.HostMeasureLayer(sh.host_handle(), s.faces) } { page.make(p.src, pane, s.faces, mut s.widths) }
     // Whose colours it is in may hang on how large its pictures are: that changes under nobody's eyes.
     if mp_blank(made.page) || mp_dense(made.page) || (!sight.all && made.page.sheet.tone != p.made.page.sheet.tone) { return false }

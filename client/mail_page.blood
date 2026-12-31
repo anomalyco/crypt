@@ -43,6 +43,8 @@ pub struct MailPage {
     laid: bool = false
     w: f32 = 0.0
     dark: bool = false
+    pal_page: u32 = 0
+    pal_link: u32 = 0
     stale: bool = false
     /// Only its lines were laid out anew for this width: its styles and its scale are an older one's.
     rough: bool = false
@@ -318,7 +320,7 @@ pub fn page_lay(mut msg: Message, pane: page.Pane, faces: page.Faces, mut widths
     let first = !p.laid
     let was: Vec<page.Mark> = []
     std.mem.swap(mut was, mut p.made.page.marks)
-    p.rough = !first && !p.stale && p.dark == pane.dark && page.reset(p.src, mut p.made, pane)
+    p.rough = !first && !p.stale && p.dark == pane.dark && p.pal_page == pane.pal.page && p.pal_link == pane.pal.link && page.reset(p.src, mut p.made, pane)
     if !p.rough {
         mp_dress(mut p, [])
         p.made = page.make(p.src, pane, faces, mut widths)
@@ -341,6 +343,8 @@ pub fn page_lay(mut msg: Message, pane: page.Pane, faces: page.Faces, mut widths
     p.ground = mp_ground(p.made.page)
     p.w = pane.w
     p.dark = pane.dark
+    p.pal_page = pane.pal.page
+    p.pal_link = pane.pal.link
     p.found_stamp = 0
     let _ = mp_outline(mut msg, mut p, first)
     msg.doc_rev += 1
@@ -367,9 +371,11 @@ pub fn page_sync(mut s: Shell, mut sh: ui.Window) -> bool needs { ui.WindowHost 
         let want: u64 = 0
         let first = false
         let dark = false
+        let pal = paper.palette(false)
         if s.reader.messages[at].page is .Some(p) {
             dark = mp_dark(s, p)
-            if p.laid && !p.stale && p.w == w && p.dark == dark { continue }
+            pal = mp_palette(s, dark)
+            if p.laid && !p.stale && p.w == w && p.dark == dark && p.pal_page == pal.page && p.pal_link == pal.link { continue }
             first = !p.laid
             if first && waits { continue }
             want = p.want
@@ -379,7 +385,7 @@ pub fn page_sync(mut s: Shell, mut sh: ui.Window) -> bool needs { ui.WindowHost 
             page.load_faces(mut sh, mut s.faces, want)
             s.widths.clear()
         }
-        let pane = page.Pane { w, dark, pal: paper.palette(dark) }
+        let pane = page.Pane { w, dark, pal }
         let laid = provide { page.Measure = page.HostMeasureLayer(sh.host_handle(), s.faces) } { page_lay(mut s.reader.messages[at], pane, s.faces, mut s.widths) }
         if laid {
             if s.reader.messages[at].page is .Some(p) && p.band.bottom <= p.band.top { mp_band(mut s.reader.messages[at], 0.0, 2.0 * s.vh) }
@@ -467,6 +473,28 @@ fn page_unveil(mut s: Shell) {
             p.bare = true
         }
         s.reader.messages[i].page = .Some(move p)
+    }
+}
+
+fn mp_color(c: ui.Color) -> u32 {
+    let r = (tone_srgb(ui.clamp01(c.r)) * 255.0 + 0.5).to_u8()
+    let g = (tone_srgb(ui.clamp01(c.g)) * 255.0 + 0.5).to_u8()
+    let b = (tone_srgb(ui.clamp01(c.b)) * 255.0 + 0.5).to_u8()
+    paper.rgb(r, g, b)
+}
+
+/// The HTML page palette for `dark`, derived from the active theme and accent in dark mode so
+/// non-default themes such as Slate match the reading pane instead of OpenCode's `#161616` (#220).
+fn mp_palette(s: Shell, dark: bool) -> paper.Palette {
+    if !dark { return paper.palette(false) }
+    if s.prefs.theme == Theme.OpenCode && s.prefs.accent == Accent.Blue { return paper.palette(true) }
+    let k = look_of(s.prefs.theme, s.prefs.accent, true)
+    if s.prefs.theme == Theme.OpenCode {
+        return paper.Palette { link: mp_color(k.accent), ..paper.palette(true) }
+    }
+    paper.Palette {
+        page: mp_color(k.tray), text: mp_color(k.body), muted: mp_color(k.muted), faint: mp_color(k.faint),
+        link: mp_color(k.accent), rule: mp_color(k.hair), well: mp_color(k.float), bar: mp_color(k.sheet_edge),
     }
 }
 

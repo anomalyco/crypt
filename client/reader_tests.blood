@@ -771,3 +771,40 @@ test "wire_pop prioritizes RichBody past background refreshes and pump routes it
         let _ = std.sync.Channel.into_vec(move evs)
     }
 }
+
+test "mp_palette follows the active dark theme and accent while keeping OpenCode defaults (#220)" {
+    let s = Shell {}
+    s.prefs.dark = true
+    s.prefs.theme = .OpenCode
+    s.prefs.accent = .Blue
+    let oc = mp_palette(s, true)
+    assert oc.page == paper.palette(true).page
+    assert oc.link == paper.palette(true).link
+    assert mp_palette(s, false).page == paper.palette(false).page
+
+    s.prefs.theme = .Slate
+    s.prefs.accent = .Blue
+    let sl = mp_palette(s, true)
+    assert paper.rgb_of(sl.page) == 0x27292d
+    assert paper.rgb_of(sl.well) == 0x33353b
+    assert paper.rgb_of(sl.link) == 0x7ac8f5
+
+    s.prefs.theme = .OpenCode
+    s.prefs.accent = .Teal
+    let oct = mp_palette(s, true)
+    assert oct.page == oc.page && oct.link != oc.link
+
+    // page_lay records the palette and re-lays out when the dark theme changes.
+    let msg = Message { html: "<p>Hello <a href='https://example.com'>world</a></p>", open: true, state: TextState.Here }
+    mp_read(mut msg)
+    let widths = page.Widths.new()
+    provide { page.Measure = page.TableMeasureLayer(1.0) } {
+        assert page_lay(mut msg, page.Pane { w: 720.0, dark: true, pal: oc }, page.Faces {}, mut widths)
+        let .Some(p1) = msg.page else { assert false; return }
+        assert p1.pal_page == oc.page && p1.pal_link == oc.link
+        assert page_lay(mut msg, page.Pane { w: 720.0, dark: true, pal: sl }, page.Faces {}, mut widths)
+        let .Some(p2) = msg.page else { assert false; return }
+        assert p2.pal_page == sl.page && p2.pal_link == sl.link && !p2.rough
+        assert p2.made.page.sheet.paper == sl.page
+    }
+}

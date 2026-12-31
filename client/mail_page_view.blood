@@ -26,7 +26,8 @@ fn mpv_sheet(p: MailPage) -> Option<u32> {
     let tone = p.made.page.sheet.tone
     if tone is .Adaptive { return .None }
     let ground = p.ground
-    let bare = if tone is .SenderDark { ground == paper.palette(true).page }
+    let dark_page = if p.pal_page != 0 { p.pal_page } else { paper.palette(true).page }
+    let bare = if tone is .SenderDark { ground == dark_page }
         else { mpv_white(ground) }
     if bare { .None } else { .Some(ground) }
 }
