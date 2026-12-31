@@ -100,7 +100,9 @@ pub fn triage_dock_keys(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     // Only what is true of the place is offered: no Done in Trash or Spam, no Delete in Trash.
     let role = scope_role(s)
     let picks = v.open_row("picks", ui.Box { w: .Hug, h: .Fill, gap: 2.0, align: .Center })
-    if role != "trash" && role != "junk" {
+    if role == "junk" {
+        let _ = pane_key(mut v, s, k, "not_spam", "tray", TV_BAND_PT, "Not spam", Act.Extra { act: .Spam })
+    } else if role != "trash" {
         let _ = pane_key(mut v, s, k, "done", "checkmark", TV_BAND_PT, "Mark done", Act.Done)
     }
     if role != "trash" {

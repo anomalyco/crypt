@@ -38,6 +38,7 @@ export interface Actions {
   checkNow: (account?: string) => void
   // Mail mutations
   archiveKey: (key: ConvKey, leaveReader?: boolean) => void
+  spamKey: (key: ConvKey, on: boolean, leaveReader?: boolean) => void
   trashKey: (key: ConvKey, leaveReader?: boolean) => void
   toggleStar: (key: ConvKey, currentlyStarred: boolean) => void
   toggleRead: (key: ConvKey, currentlyUnread: boolean) => void

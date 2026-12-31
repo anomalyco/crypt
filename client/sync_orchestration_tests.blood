@@ -2025,3 +2025,48 @@ test "IMAP Sent filing handles refusals, uncertain drops, missing Sent, read-onl
         assert pace2.next_flush_ms == 0 && pace2.flush_failures == 0
     }
 }
+
+test "Move to menu offers Inbox outside Inbox and Message menu toggles Spam/Not Spam (#217)" {
+    let s = Shell {}
+    s.dir.loaded = true
+    s.dir.accounts = [Account { id: "a", imap: true, folders: true, can_file: true, address: "a@example.invalid" }]
+    s.dir.places = [
+        Place { id: "@inboxes", name: "Inbox", role: "inbox", unified: true },
+        Place { id: "@junk", name: "Spam", role: "junk", unified: true },
+        Place { id: "a:inbox", account: "a", name: "Inbox", role: "inbox" },
+        Place { id: "a:junk", account: "a", name: "Spam", role: "junk" },
+        Place { id: "a:work", account: "a", name: "Work", role: "custom" },
+    ]
+    s.list.scope = "@junk"
+    s.list.title = "Spam"
+    s.list.loaded = true
+    s.rows = [Row { key: Key { account: "a", id: "t1" }, who: "S", subject: "Hi", when: "Today", boxes: ["a:junk"] }]
+    s.feed.cursor = 0
+    s.feed.focused = true
+
+    // Move to... in Spam offers Inbox routing to Unarchive (which dispatches NotSpam).
+    s.palette.mode = .Moves
+    let table: Vec<PaletteItem> = []
+    let hits: Vec<PalHit> = []
+    triage_menu(s, "", mut table, mut hits)
+    assert table.len() == 2
+    assert table[0].title == "Inbox" && table[0].act is .Extra { act: .Unarchive }
+    assert table[1].title == "Work"
+
+    // Menu bar enables MBAR_SPAM with alternate ("Not Spam") in Spam, and plain ("Mark as Spam") in Inbox.
+    let m_spam = mbar_masks(s)
+    assert (m_spam.on & mbar_bit(MBAR_SPAM)) != 0
+    assert (m_spam.other & mbar_bit(MBAR_SPAM)) != 0
+    assert (m_spam.on & mbar_bit(MBAR_DONE)) == 0
+
+    s.list.scope = "@inboxes"
+    s.rows[0].boxes = ["a:inbox"]
+    table.clear()
+    hits.clear()
+    triage_menu(s, "", mut table, mut hits)
+    assert table.len() == 1 && table[0].title == "Work"
+
+    let m_inbox = mbar_masks(s)
+    assert (m_inbox.on & mbar_bit(MBAR_SPAM)) != 0
+    assert (m_inbox.other & mbar_bit(MBAR_SPAM)) == 0
+}

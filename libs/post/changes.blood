@@ -514,11 +514,31 @@ pub fn ch_plan_thread(mut db: sqlite.Db, account: str, thread: str, sc: Scope, a
     }
 
     if act.kind == ch_ActKind.Spam {
+        if folders {
+            // Like Trash, moving to Junk records the source folder for Undo, so wait for any
+            // earlier move to settle and leave the message in Junk alone as the server will.
+            for t in targets {
+                if !ch_has_box(t.boxes, junk_id) && wf_move_pending(mut db, t.rid)? {
+                    return (Option<str>.Some("providerChangePending"), false)
+                }
+            }
+        } else if rights.remote {
+            // Gmail messages.modify does not untrash a trashed message; refuse instead of drifting.
+            for t in targets {
+                if !ch_has_box(t.boxes, junk_id) && ch_has_box(t.boxes, trash_id) {
+                    return (Option<str>.Some("moveInTrash"), false)
+                }
+            }
+        }
         for t in targets {
             if !ch_has_box(t.boxes, junk_id) {
-                let next_boxes: str = ch_edit_boxes(t.boxes, inbox_id, trash_id, "", junk_id)
-                if next_boxes != t.boxes {
-                    ch_push_change(mut out_changes, account, thread, t, t.unread, t.starred, next_boxes)
+                if folders {
+                    ch_push_change(mut out_changes, account, thread, t, t.unread, t.starred, junk_id)
+                } else {
+                    let next_boxes: str = ch_edit_boxes(t.boxes, inbox_id, trash_id, "", junk_id)
+                    if next_boxes != t.boxes {
+                        ch_push_change(mut out_changes, account, thread, t, t.unread, t.starred, next_boxes)
+                    }
                 }
             }
         }
@@ -526,6 +546,19 @@ pub fn ch_plan_thread(mut db: sqlite.Db, account: str, thread: str, sc: Scope, a
     }
 
     if act.kind == ch_ActKind.NotSpam {
+        if rights.remote {
+            for t in targets {
+                if ch_has_box(t.boxes, trash_id) && !ch_has_box(t.boxes, junk_id) {
+                    return (Option<str>.Some("moveInTrash"), false)
+                }
+                if !folders && ch_has_box(t.boxes, trash_id) {
+                    return (Option<str>.Some("moveInTrash"), false)
+                }
+                if folders && ch_has_box(t.boxes, junk_id) && wf_move_pending(mut db, t.rid)? {
+                    return (Option<str>.Some("providerChangePending"), false)
+                }
+            }
+        }
         for t in targets {
             if ch_has_box(t.boxes, junk_id) || ch_has_box(t.boxes, trash_id) {
                 let next_boxes: str = ch_edit_boxes(t.boxes, junk_id, trash_id, "", inbox_id)

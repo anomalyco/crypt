@@ -203,6 +203,10 @@ pub fn triage_menu(s: Shell, query: str, mut table: Vec<PaletteItem>, mut hits: 
     let move_to = s.palette.mode == PaletteMode.Moves
     let typed = std.text.lower(query)
     let exists = false
+    if move_to && te_can_unarchive(s, keys) {
+        if query != "" && typed == "inbox" { exists = true }
+        pal_offer(mut table, mut hits, query, "Inbox", "", "", "inbox not spam unarchive", Act.Extra { act: .Unarchive })
+    }
     for place in s.dir.places {
         if !place.label() || place.account != account { continue }
         if query != "" && std.text.lower(place.name) == typed { exists = true }

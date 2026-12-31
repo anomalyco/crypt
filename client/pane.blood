@@ -372,7 +372,11 @@ fn pane_acts(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
         }
     }
     let acts = v.open_row("acts", ui.Box { w: .Hug, h: .Fill, gap: 2.0, align: .Center })
-    let _ = pane_key(mut v, s, k, "done", "checkmark", 14.0, "Mark done", Act.Done)
+    if scope_role(s) == "junk" {
+        let _ = pane_key(mut v, s, k, "not_spam", "tray", 14.0, "Not spam", Act.Extra { act: .Spam })
+    } else {
+        let _ = pane_key(mut v, s, k, "done", "checkmark", 14.0, "Mark done", Act.Done)
+    }
     // Remind me, where the band has the room: H does the same (later.blood).
     if m.tray.w >= 700.0 { let _ = pane_key(mut v, s, k, "later", "clock", 14.0, "Remind me", Act.LaterMenu) }
     let _ = pane_key(mut v, s, k, "trash", "trash", 14.0, "Delete", Act.Trash)

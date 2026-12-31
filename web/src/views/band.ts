@@ -27,18 +27,34 @@ export function renderReaderActions(
   const anyStarred = r.page ? r.page.messages.some((m) => m.header.starred) : false
   const key = r.key
 
+  const inSpam =
+    state.scope === "@junk" ||
+    state.dir?.boxes.some((b) => b.id === state.scope && b.role === "junk") === true
+
   const items: HTMLElement[] = [
-    el(
-      "button",
-      {
-        class: "icon-btn",
-        type: "button",
-        title: "Mark done (E)",
-        "aria-label": "Mark done",
-        onClick: () => actions.archiveKey(key, true),
-      },
-      icon("check", 17),
-    ),
+    inSpam
+      ? el(
+          "button",
+          {
+            class: "icon-btn",
+            type: "button",
+            title: "Not spam (!)",
+            "aria-label": "Not spam",
+            onClick: () => actions.spamKey(key, false, true),
+          },
+          icon("inbox", 16),
+        )
+      : el(
+          "button",
+          {
+            class: "icon-btn",
+            type: "button",
+            title: "Mark done (E)",
+            "aria-label": "Mark done",
+            onClick: () => actions.archiveKey(key, true),
+          },
+          icon("check", 17),
+        ),
     el(
       "button",
       {

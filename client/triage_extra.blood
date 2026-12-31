@@ -569,7 +569,7 @@ pub fn extra_keys(s: Shell, mut b: KeyBinder, mut v: ui.View<Act>) {
 
 pub fn extra_guide_mail(mut v: ui.View<Act>, k: Look) {
     guide_line(mut v, k, "Move to inbox", "⇧ E")
-    guide_line(mut v, k, "Mark as spam", "!")
+    guide_line(mut v, k, "Mark as spam / Not spam", "!")
 }
 
 pub fn extra_go_shortcuts(s: Shell, mut v: ui.View<Act>, k: Look, show: bool) {

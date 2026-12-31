@@ -221,3 +221,121 @@ test "IMAP modified UTF-7 folder names decode for display, hints, and re-sync wh
         assert find_text(mut db, "SELECT name FROM mailboxes WHERE id=?1", [.Text(sent_box)])? == .Some("Отправленные")
     }
 }
+
+test "spam and notspam queue, claim, settle, and undo provider intents on IMAP and Gmail (#217)" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        init(mut db)?
+
+        // IMAP account: refused until Junk/Inbox places exist, then queues Move intents both ways.
+        let _ = account_put(mut db, Remote {
+            account: "im", kind: .Imap, address: "u@imap.invalid", owner: "u@imap.invalid", name: "IM",
+            imap: Endpoint { host: "imap.invalid", port: 993, user: "u" },
+            smtp: Endpoint { host: "smtp.invalid", port: 465, user: "u" },
+        }, SY_NOW)?
+        transfer_options(mut db, "im", true, true)?
+        assert wi_refuses(mut db, "im", "spam")?
+        assert wi_refuses(mut db, "im", "notspam")?
+        let junk_key = sha256_hex("Junk")
+        let _ = sync_imap_places(mut db, "im", [
+            Place { key: "INBOX", remote: "INBOX", name: "INBOX", role: .Inbox, delimiter: .Some("/") },
+            Place { key: junk_key.clone(), remote: "Junk", name: "Junk", role: .Junk, delimiter: .Some("/") },
+        ], SY_NOW)?
+        assert !wi_refuses(mut db, "im", "spam")?
+        assert !wi_refuses(mut db, "im", "notspam")?
+
+        let im_msg = in_Mail {
+            account: "im", id: "im1", thread: "it1", sender: "S", address: "s@example.invalid",
+            recipients: "u@imap.invalid", cc: "", subject: "Hi", date: 1000, text: "hi", html: "",
+            unread: true, starred: false, mailbox: "junk", files: [],
+        }
+        assert in_store(mut db, im_msg, SY_NOW, true)?
+        let im_rid = get_int(mut db, "SELECT rid FROM messages WHERE account='im' AND id='im1'", [])?
+        exec(mut db, "INSERT INTO copies(account, rid, key, place, uid) VALUES ('im', ?1, ?2, ?3, 7)",
+            [.Int(im_rid), .Text("${junk_key}:1:7"), .Text(junk_key.clone())])?
+
+        let rev = revision(mut db)?
+        let res = run(mut db, "{\"SubmitMail\":{\"key\":{\"account\":\"im\",\"id\":\"it1\"},\"scope\":\"@junk\",\"revision\":${rev},\"action\":{\"Spam\":false}}}", SY_NOW)?
+        assert res.starts_with("{\"ok\":{\"Action\":")
+        let claimed = intents_claim(mut db, "im", 10, SY_NOW + 1000, 0)?
+        assert claimed.len() == 1
+        assert claimed[0].verb == IntentVerb.Move && claimed[0].to == "INBOX" && claimed[0].to_remote == "INBOX"
+        let _ = intents_settle(mut db, claimed[0].id, claimed[0].attempt, .Changed, Moved { key: "INBOX:2:9", uid: 9 }, SY_NOW + 2000)?
+        assert has_row(mut db, "SELECT 1 FROM placements WHERE rid=?1 AND mailbox='im:inbox'", [.Int(im_rid)])?
+        assert !has_row(mut db, "SELECT 1 FROM placements WHERE rid=?1 AND mailbox='im:junk'", [.Int(im_rid)])?
+
+        // Mark back as spam on IMAP -> Move to Junk.
+        let rev2 = revision(mut db)?
+        let res2 = run(mut db, "{\"SubmitMail\":{\"key\":{\"account\":\"im\",\"id\":\"it1\"},\"scope\":\"@inboxes\",\"revision\":${rev2},\"action\":{\"Spam\":true}}}", SY_NOW + 3000)?
+        assert res2.starts_with("{\"ok\":{\"Action\":")
+        let claimed2 = intents_claim(mut db, "im", 10, SY_NOW + 4000, 0)?
+        assert claimed2.len() == 1
+        assert claimed2[0].verb == IntentVerb.Move && claimed2[0].to == junk_key && claimed2[0].to_remote == "Junk"
+
+        // Gmail account: notspam removes SPAM then adds INBOX (wi_dest_lost must allow role='junk').
+        let _ = account_put(mut db, Remote {
+            account: "gm", kind: .Gmail, address: "u@gmail.invalid", owner: "u@gmail.invalid", name: "GM",
+        }, SY_NOW)?
+        let _ = sync_places(mut db, "gm", [
+            Place { key: "INBOX", remote: "INBOX", name: "INBOX", role: .Inbox },
+            Place { key: "SPAM", remote: "SPAM", name: "SPAM", role: .Junk },
+            Place { key: "TRASH", remote: "TRASH", name: "TRASH", role: .Trash },
+        ], true, SY_NOW)?
+        transfer_options(mut db, "gm", true, true)?
+        assert !wi_refuses(mut db, "gm", "spam")?
+        assert !wi_refuses(mut db, "gm", "notspam")?
+
+        let gm_msg = in_Mail {
+            account: "gm", id: "gm1", thread: "gt1", sender: "S", address: "s@example.invalid",
+            recipients: "u@gmail.invalid", cc: "", subject: "Hi", date: 1000, text: "hi", html: "",
+            unread: true, starred: false, mailbox: "junk", files: [],
+        }
+        assert in_store(mut db, gm_msg, SY_NOW, true)?
+        let gm_rid = get_int(mut db, "SELECT rid FROM messages WHERE account='gm' AND id='gm1'", [])?
+        exec(mut db, "INSERT INTO copies(account, rid, key, place, uid, labels) VALUES ('gm', ?1, 'g1', '', 0, '[\"SPAM\"]')", [.Int(gm_rid)])?
+
+        let grev = revision(mut db)?
+        let gres = run(mut db, "{\"SubmitMail\":{\"key\":{\"account\":\"gm\",\"id\":\"gt1\"},\"scope\":\"@junk\",\"revision\":${grev},\"action\":{\"Spam\":false}}}", SY_NOW + 5000)?
+        assert gres.starts_with("{\"ok\":{\"Action\":")
+        let g1 = intents_claim(mut db, "gm", 10, SY_NOW + 6000, 0)?
+        assert g1.len() == 1 && g1[0].verb == IntentVerb.Archive && g1[0].to == "SPAM"
+        let _ = intents_settle(mut db, g1[0].id, g1[0].attempt, .Changed, Moved {}, SY_NOW + 6100)?
+        let g2 = intents_claim(mut db, "gm", 10, SY_NOW + 6200, 0)?
+        assert g2.len() == 1 && g2[0].verb == IntentVerb.Inbox && g2[0].to == "INBOX"
+        let _ = intents_settle(mut db, g2[0].id, g2[0].attempt, .Changed, Moved {}, SY_NOW + 6300)?
+        assert has_row(mut db, "SELECT 1 FROM placements WHERE rid=?1 AND mailbox='gm:inbox'", [.Int(gm_rid)])?
+        assert !has_row(mut db, "SELECT 1 FROM placements WHERE rid=?1 AND mailbox='gm:junk'", [.Int(gm_rid)])?
+
+        // Gmail spam adds SPAM first, then removes INBOX.
+        let grev2 = revision(mut db)?
+        let gres2 = run(mut db, "{\"SubmitMail\":{\"key\":{\"account\":\"gm\",\"id\":\"gt1\"},\"scope\":\"@inboxes\",\"revision\":${grev2},\"action\":{\"Spam\":true}}}", SY_NOW + 7000)?
+        assert gres2.starts_with("{\"ok\":{\"Action\":")
+        let gs1 = intents_claim(mut db, "gm", 10, SY_NOW + 7100, 0)?
+        assert gs1.len() == 1 && gs1[0].verb == IntentVerb.Inbox && gs1[0].to == "SPAM"
+        let _ = intents_settle(mut db, gs1[0].id, gs1[0].attempt, .Changed, Moved {}, SY_NOW + 7200)?
+        let gs2 = intents_claim(mut db, "gm", 10, SY_NOW + 7300, 0)?
+        assert gs2.len() == 1 && gs2[0].verb == IntentVerb.Archive && gs2[0].to == ""
+        let _ = intents_settle(mut db, gs2[0].id, gs2[0].attempt, .Changed, Moved {}, SY_NOW + 7400)?
+
+        // Undo of Gmail spam puts INBOX back, then removes SPAM.
+        let u_res = run(mut db, "{\"UndoMail\":${gs1[0].op}}", SY_NOW + 8000)?
+        assert u_res.starts_with("{\"ok\":")
+        let gu1 = intents_claim(mut db, "gm", 10, SY_NOW + 8100, 0)?
+        assert gu1.len() == 1 && gu1[0].verb == IntentVerb.Inbox && gu1[0].to == "INBOX"
+        let _ = intents_settle(mut db, gu1[0].id, gu1[0].attempt, .Changed, Moved {}, SY_NOW + 8200)?
+        let gu2 = intents_claim(mut db, "gm", 10, SY_NOW + 8300, 0)?
+        assert gu2.len() == 1 && gu2[0].verb == IntentVerb.Archive && gu2[0].to == "SPAM"
+
+        // Remote Trash message refuses NotSpam with moveInTrash instead of drifting locally.
+        let gt_msg = in_Mail {
+            account: "gm", id: "gm2", thread: "gt2", sender: "S", address: "s@example.invalid",
+            recipients: "u@gmail.invalid", cc: "", subject: "Trashed", date: 1000, text: "x", html: "",
+            unread: false, starred: false, mailbox: "trash", files: [],
+        }
+        assert in_store(mut db, gt_msg, SY_NOW, true)?
+        let grev3 = revision(mut db)?
+        let gres3 = run(mut db, "{\"SubmitMail\":{\"key\":{\"account\":\"gm\",\"id\":\"gt2\"},\"scope\":\"@trash\",\"revision\":${grev3},\"action\":{\"Spam\":false}}}", SY_NOW + 9000)?
+        assert gres3.contains("moveInTrash")
+    }
+}

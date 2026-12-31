@@ -192,7 +192,8 @@ const MBAR_READ: u64 = 26
 const MBAR_GO: u64 = 27
 const MBAR_SIDEBAR: u64 = 34
 const MBAR_GROUP_FEED: u64 = 35
-const MBAR_LAST: u64 = MBAR_GROUP_FEED
+const MBAR_SPAM: u64 = 36
+const MBAR_LAST: u64 = MBAR_SPAM
 
 /// What the bar is told, bit `1 << n` for command `n`: which commands act now (`on`), which
 /// are ticked, and which are in their other state (`other`). For Show Folders, Star and Mark
@@ -386,6 +387,9 @@ fn mbar_masks(s: Shell) -> BarMasks {
                 let star_on = keys_star_on(s, s.picks.keys)
                 let read_on = keys_read_on(s, s.picks.keys)
                 if done && selection_refusal(s, s.picks.keys, .Archive) == "" { m.on |= mbar_bit(MBAR_DONE) }
+                let in_spam = role == "junk" || te_all_in_role(s, s.picks.keys, "junk")
+                if trash && selection_refusal(s, s.picks.keys, .Spam { on: !in_spam }) == "" { m.on |= mbar_bit(MBAR_SPAM) }
+                if in_spam { m.other |= mbar_bit(MBAR_SPAM) }
                 if trash && selection_refusal(s, s.picks.keys, .Trash) == "" { m.on |= mbar_bit(MBAR_TRASH) }
                 if selection_refusal(s, s.picks.keys, .Star { on: star_on }) == "" { m.on |= mbar_bit(MBAR_STAR) }
                 if selection_refusal(s, s.picks.keys, .Read { on: read_on }) == "" { m.on |= mbar_bit(MBAR_READ) }
@@ -395,6 +399,9 @@ fn mbar_masks(s: Shell) -> BarMasks {
         } else if mbar_row(s) is .Some(i) {
             if !s.rows[i].key.none() {
                 if done && edit_refusal(s, s.rows[i].key.account, .Archive) == "" { m.on |= mbar_bit(MBAR_DONE) }
+                let in_spam = role == "junk" || te_all_in_role(s, [s.rows[i].key.clone()], "junk")
+                if trash && edit_refusal(s, s.rows[i].key.account, .Spam { on: !in_spam }) == "" { m.on |= mbar_bit(MBAR_SPAM) }
+                if in_spam { m.other |= mbar_bit(MBAR_SPAM) }
                 if trash && edit_refusal(s, s.rows[i].key.account, .Trash) == "" { m.on |= mbar_bit(MBAR_TRASH) }
                 if edit_refusal(s, s.rows[i].key.account, .Star { on: !s.rows[i].starred }) == "" { m.on |= mbar_bit(MBAR_STAR) }
                 if edit_refusal(s, s.rows[i].key.account, .Read { on: s.rows[i].unread }) == "" { m.on |= mbar_bit(MBAR_READ) }
@@ -468,6 +475,7 @@ fn mbar_act(mut s: Shell, id: u64) -> Option<Act> {
     if id == MBAR_REPLY_ALL { return .Some(Act.ReplyAll) }
     if id == MBAR_FORWARD { return .Some(Act.Forward) }
     if id == MBAR_DONE { return .Some(Act.Done) }
+    if id == MBAR_SPAM { return .Some(Act.Extra { act: .Spam }) }
     if id == MBAR_TRASH { return .Some(Act.Trash) }
     if id == MBAR_STAR { return .Some(Act.ToggleStar) }
     if id == MBAR_READ { return .Some(Act.ToggleRead) }

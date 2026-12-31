@@ -860,7 +860,7 @@ function patchThreadLocally(key: ConvKey, patch: { unread?: boolean; starred?: b
 
 async function submitMailAction(
   key: ConvKey,
-  action: "Archive" | "Trash" | { Read: boolean } | { Star: boolean },
+  action: "Archive" | "Trash" | { Spam: boolean } | { Read: boolean } | { Star: boolean },
   opts: { opened?: boolean; silent?: boolean; toastLabel?: string; retried?: boolean } = {},
 ): Promise<void> {
   const payload: Record<string, unknown> = {
@@ -1281,6 +1281,16 @@ const actions: Actions = {
     }
     render(true)
     void submitMailAction(key, "Archive", { toastLabel: "Marked done" })
+  },
+
+  spamKey(key: ConvKey, on: boolean, leaveReader = false) {
+    removeThreadLocally(key)
+    if (leaveReader && state.screen === "reader") {
+      state.screen = "list"
+      state.reader = null
+    }
+    render(true)
+    void submitMailAction(key, { Spam: on }, { toastLabel: on ? "Marked as spam" : "Not spam" })
   },
 
   trashKey(key: ConvKey, leaveReader = false) {
@@ -1875,6 +1885,13 @@ window.addEventListener("keydown", (ev) => {
         ev.preventDefault()
         actions.archiveKey(t.key)
       }
+    } else if (key === "!") {
+      const t = findThreadByCursor(state.cursorKey)
+      if (t) {
+        ev.preventDefault()
+        const inSpam = state.scope === "@junk" || state.dir?.boxes.some((b) => b.id === state.scope && b.role === "junk") === true
+        actions.spamKey(t.key, !inSpam)
+      }
     } else if (key === "#") {
       const t = findThreadByCursor(state.cursorKey)
       if (t) {
@@ -1947,6 +1964,10 @@ window.addEventListener("keydown", (ev) => {
     if (lower === "e") {
       ev.preventDefault()
       actions.archiveKey(p.key, true)
+    } else if (key === "!") {
+      ev.preventDefault()
+      const inSpam = state.scope === "@junk" || state.dir?.boxes.some((b) => b.id === state.scope && b.role === "junk") === true
+      actions.spamKey(p.key, !inSpam, true)
     } else if (key === "#") {
       ev.preventDefault()
       actions.trashKey(p.key, true)

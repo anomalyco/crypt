@@ -263,6 +263,13 @@ pub fn wi_refuses(mut db: sqlite.Db, account: str, verb: str) -> bool needs { sq
         }
         return false
     }
+    if verb == "spam" {
+        return place_for_role(mut db, account, PlaceRole.Junk)? is .None
+    }
+    if verb == "notspam" {
+        if place_for_role(mut db, account, PlaceRole.Inbox)? is .None { return true }
+        return kind == RemoteKind.Gmail && place_for_role(mut db, account, PlaceRole.Junk)? is .None
+    }
     true
 }
 
@@ -299,8 +306,13 @@ pub fn wi_note(mut db: sqlite.Db, op: i64, now_ms: u64) needs { sqlite.SqliteSys
         if copies.len() == 0 { continue }
         let inbox_box: str = mailbox_id(it.account, "inbox")
         let trash_box: str = mailbox_id(it.account, "trash")
+        let junk_box: str = mailbox_id(it.account, "junk")
         let left_inbox: bool = op_verb == "archive" && wi_has_box(it.boxes_before, inbox_box) && !wi_has_box(it.boxes_after, inbox_box)
         let entered_trash: bool = op_verb == "trash" && wi_has_box(it.boxes_after, trash_box) && !wi_has_box(it.boxes_before, trash_box)
+        let entered_junk: bool = op_verb == "spam" && wi_has_box(it.boxes_after, junk_box) && !wi_has_box(it.boxes_before, junk_box)
+        let left_junk: bool = op_verb == "notspam" && wi_has_box(it.boxes_before, junk_box) && !wi_has_box(it.boxes_after, junk_box)
+        let spam_left_inbox: bool = entered_junk && wi_has_box(it.boxes_before, inbox_box) && !wi_has_box(it.boxes_after, inbox_box)
+        let notspam_entered_inbox: bool = left_junk && wi_has_box(it.boxes_after, inbox_box) && !wi_has_box(it.boxes_before, inbox_box)
         let arch_dest: Option<str> = if left_inbox && kind == RemoteKind.Imap {
             place_for_role(mut db, it.account, PlaceRole.Archive)?
         } else {
@@ -308,6 +320,16 @@ pub fn wi_note(mut db: sqlite.Db, op: i64, now_ms: u64) needs { sqlite.SqliteSys
         }
         let trash_dest: Option<str> = if entered_trash && kind == RemoteKind.Imap {
             place_for_role(mut db, it.account, PlaceRole.Trash)?
+        } else {
+            Option<str>.None
+        }
+        let junk_dest: Option<str> = if entered_junk || (left_junk && kind == RemoteKind.Gmail) {
+            place_for_role(mut db, it.account, PlaceRole.Junk)?
+        } else {
+            Option<str>.None
+        }
+        let inbox_dest: Option<str> = if left_junk {
+            place_for_role(mut db, it.account, PlaceRole.Inbox)?
         } else {
             Option<str>.None
         }
@@ -338,6 +360,42 @@ pub fn wi_note(mut db: sqlite.Db, op: i64, now_ms: u64) needs { sqlite.SqliteSys
                 } else if trash_dest is .Some(dest_key) {
                     let mapped: str = place_mailbox(mut db, it.account, cp.place)? ?? ""
                     if cp.place != dest_key && mapped != trash_box {
+                        wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, no_inv, .Move, dest_key, cp.place, now_ms)?
+                    }
+                }
+            }
+            if entered_junk {
+                if kind == RemoteKind.Gmail {
+                    if junk_dest is .Some(jk) {
+                        // Add SPAM before removing INBOX so a refused SPAM label leaves mail in Inbox.
+                        wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, no_inv, .Inbox, jk, cp.place, now_ms)?
+                        let put: Option<i64> = .Some(db.last_insert_rowid())
+                        if spam_left_inbox {
+                            wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, put, .Archive, "", cp.place, now_ms)?
+                        }
+                    }
+                } else if junk_dest is .Some(dest_key) {
+                    let mapped: str = place_mailbox(mut db, it.account, cp.place)? ?? ""
+                    if cp.place != dest_key && mapped != junk_box {
+                        wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, no_inv, .Move, dest_key, cp.place, now_ms)?
+                    }
+                }
+            }
+            if left_junk {
+                if kind == RemoteKind.Gmail {
+                    // Remove SPAM before adding INBOX so the two are never held together; if
+                    // removing SPAM is refused, the queued INBOX add is dropped with it.
+                    let removed: Option<i64> = .None
+                    if junk_dest is .Some(jk) {
+                        wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, no_inv, .Archive, jk, cp.place, now_ms)?
+                        removed = .Some(db.last_insert_rowid())
+                    }
+                    if notspam_entered_inbox && inbox_dest is .Some(ik) {
+                        wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, removed, .Inbox, ik, cp.place, now_ms)?
+                    }
+                } else if inbox_dest is .Some(dest_key) {
+                    let mapped: str = place_mailbox(mut db, it.account, cp.place)? ?? ""
+                    if mapped == junk_box {
                         wi_insert_intent(mut db, op, it.rid, it.account, cp.cid, false, no_inv, .Move, dest_key, cp.place, now_ms)?
                     }
                 }
@@ -470,7 +528,7 @@ priv fn wi_dest_lost(mut db: sqlite.Db, account: str, verb: IntentVerb, dest: st
             [.Text(account.clone()), .Text(dest.clone())])?
     }
     if verb == IntentVerb.Inbox || (verb == IntentVerb.Archive && dest.len() > 0) {
-        return !has_row(mut db, "SELECT 1 FROM places WHERE account = ?1 AND key = ?2 AND role IN ('inbox', 'custom')",
+        return !has_row(mut db, "SELECT 1 FROM places WHERE account = ?1 AND key = ?2 AND role IN ('inbox', 'custom', 'junk')",
             [.Text(account.clone()), .Text(dest.clone())])?
     }
     false

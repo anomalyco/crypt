@@ -7,7 +7,7 @@
 
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 
-enum { CryptLastCommand = 35 };
+enum { CryptLastCommand = 36 };
 
 // Blood handles keys and menu picks on the host queue, outside AppKit's
 // nested tracking loop.
@@ -82,6 +82,7 @@ enum { CryptLastCommand = 35 };
     [self setTitle:(alternate & (1ull << 16)) ? @"Hide Folders" : @"Show Folders" forCommand:16];
     [self setTitle:(alternate & (1ull << 25)) ? @"Unstar" : @"Star" forCommand:25];
     [self setTitle:(alternate & (1ull << 26)) ? @"Mark as Unread" : @"Mark as Read" forCommand:26];
+    [self setTitle:(alternate & (1ull << 36)) ? @"Not Spam" : @"Mark as Spam" forCommand:36];
 
     // These commands show their chord only while Blood's key table binds it.
     const struct { NSInteger tag; unichar letter; } chords[] = {{2, 'n'}, {5, 'p'}, {19, 'r'}, {34, 'b'}};
@@ -301,6 +302,7 @@ uint64_t blood_crypt_menu(uint64_t host, uint64_t key_event, uint64_t local, uin
             [message addItem:[menus command:22 title:@"Forward"]];
             [message addItem:NSMenuItem.separatorItem];
             [message addItem:[menus command:23 title:@"Mark Done"]];
+            [message addItem:[menus command:36 title:@"Mark as Spam"]];
             [message addItem:[menus command:24 title:@"Delete"]];
             [message addItem:NSMenuItem.separatorItem];
             [message addItem:[menus command:25 title:@"Star"]];
