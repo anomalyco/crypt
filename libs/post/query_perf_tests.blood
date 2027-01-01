@@ -337,3 +337,71 @@ test "SearchMessages and Files require thread membership before LIMIT and in cou
         assert fp2.contains("\"next\":null")
     }
 }
+
+test "calendar_parts cache stays in sync, matches fallback Agenda, skips REPLY, and disarms on conflict (#249)" {
+    provide { sqlite.SqliteSys } {
+        let db = qp_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        assert calendar_cache_ready(mut db)?
+        let _ = ensure_account(mut db, "a", "A", "local", "", "a@example.invalid", QP_NOW)?
+        let _ = ensure_account(mut db, "b", "B", "local", "", "b@example.invalid", QP_NOW)?
+        let t0: i64 = QP_NOW.to_i64()
+
+        let req_ics = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:u1@example.invalid\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260102T100000Z\r\nDTEND:20260102T110000Z\r\nSUMMARY:Standup\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        let reply_ics = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:u2@example.invalid\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260102T120000Z\r\nDTEND:20260102T130000Z\r\nSUMMARY:ReplyOnly\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        let req_b = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:u3@example.invalid\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260102T140000Z\r\nDTEND:20260102T150000Z\r\nSUMMARY:Review\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+
+        // Duplicate .ics parts on the same message + non-calendar attachment.
+        let fa: Vec<in_File> = [
+            in_File { name: "invite.ics", mime: "text/calendar; method=REQUEST", data: req_ics.to_vec() },
+            in_File { name: "invite.ics", mime: "application/ics", data: req_ics.to_vec() },
+            in_File { name: "notes.txt", mime: "text/plain", data: b"hello".to_vec() },
+        ]
+        let fr: Vec<in_File> = [in_File { name: "reply.ics", mime: "text/calendar", data: reply_ics.to_vec() }]
+        let fb: Vec<in_File> = [in_File { name: "review.ics", mime: "application/octet-stream", data: req_b.to_vec() }]
+        assert in_store(mut db, qp_mail("a", "m1", "t1", t0, false, false, "inbox", move fa), QP_NOW, false)?
+        assert in_store(mut db, qp_mail("a", "m2", "t2", t0 + 100, false, false, "inbox", move fr), QP_NOW, false)?
+        assert in_store(mut db, qp_mail("b", "m3", "t3", t0 + 200, false, false, "inbox", move fb), QP_NOW, false)?
+
+        // Only the 4 calendar parts are cached (notes.txt is excluded).
+        assert get_int(mut db, "SELECT count(*) FROM main.calendar_parts", [])? == 4
+
+        // Multi-VCALENDAR: REPLY before REQUEST preserves original VEVENT ordinals.
+        let multi: Vec<u8> = reply_ics.to_vec()
+        multi.push_bytes(req_ics)
+        assert cal_parse_announcing(reply_ics).len() == 0
+        assert cal_parse_announcing(multi).len() == 2
+
+        // Parity between cached (single- and multi-account) and uncached fallback.
+        let q_both = "{\"Agenda\":{\"accounts\":[\"a\",\"b\"],\"start_ms\":1767225600000,\"end_ms\":1767484800000}}"
+        let q_one = "{\"Agenda\":{\"accounts\":[\"a\"],\"start_ms\":1767225600000,\"end_ms\":1767484800000}}"
+        let cached_both = run(mut db, q_both, QP_NOW)?
+        let cached_one = run(mut db, q_one, QP_NOW)?
+        assert cached_both.contains("Standup") && cached_both.contains("Review") && !cached_both.contains("ReplyOnly")
+        assert cached_one.contains("Standup") && !cached_one.contains("Review")
+
+        // UPDATE trigger drops a part whose mime/name stops being calendar, and re-adds when restored.
+        exec(mut db, "UPDATE attachments SET name = 'review.bin' WHERE name = 'review.ics'", [])?
+        assert get_int(mut db, "SELECT count(*) FROM main.calendar_parts", [])? == 3
+        exec(mut db, "UPDATE attachments SET name = 'review.ics' WHERE name = 'review.bin'", [])?
+        assert get_int(mut db, "SELECT count(*) FROM main.calendar_parts", [])? == 4
+
+        // Replacing calendar_parts with a colliding table disarms owned triggers and falls back cleanly.
+        exec(mut db, "DROP TABLE main.calendar_parts", [])?
+        exec(mut db, "CREATE TABLE main.calendar_parts (x INTEGER)", [])?
+        assert !calendar_cache_ready(mut db)?
+        ensure_calendar_cache(mut db)?
+        assert !calendar_cache_ready(mut db)?
+        assert get_int(mut db, "SELECT count(*) FROM main.sqlite_master WHERE type = 'trigger' AND name LIKE 'calendar_parts_%'", [])? == 0
+        assert run(mut db, q_both, QP_NOW)? == cached_both
+        assert run(mut db, q_one, QP_NOW)? == cached_one
+
+        // Dropping the colliding table lets ensure_calendar_cache rebuild and reseed; cascade deletes work.
+        exec(mut db, "DROP TABLE main.calendar_parts", [])?
+        ensure_calendar_cache(mut db)?
+        assert calendar_cache_ready(mut db)?
+        assert get_int(mut db, "SELECT count(*) FROM main.calendar_parts", [])? == 4
+        exec(mut db, "DELETE FROM messages WHERE account = 'b'", [])?
+        assert get_int(mut db, "SELECT count(*) FROM main.calendar_parts", [])? == 3
+    }
+}

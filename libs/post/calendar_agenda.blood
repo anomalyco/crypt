@@ -462,7 +462,7 @@ pub fn cal_agenda(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out:
         valid_order.push(account.clone())
     }
     if valid_order.len() > 0 {
-        if calendar_cache_ready(mut db)? {
+        if valid_order.len() > 1 && calendar_cache_ready(mut db)? {
             cs_gather_cached_all(mut db, valid, window, mut page)?
         } else {
             for account in valid_order {

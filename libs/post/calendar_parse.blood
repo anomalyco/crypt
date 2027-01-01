@@ -360,6 +360,7 @@ priv fn cal_parse_inner(bytes: [u8], announcing_only: bool) -> Vec<cal_Invitatio
     let methods: Vec<ce_CalMethod> = [ce_CalMethod { method: .Absent }]
     let cal: u64 = 0
     let skip_cal: bool = false
+    let skipped_any: bool = false
     let events: Vec<ce_Event> = []
     let event: ce_Event = ce_Event {}
     let in_event: bool = false
@@ -379,6 +380,7 @@ priv fn cal_parse_inner(bytes: [u8], announcing_only: bool) -> Vec<cal_Invitatio
             let top_level: bool = stack.len() == 0 || stack[stack.len() - 1] == "VCALENDAR"
             let depth: u64 = stack.len() + 1
             if comp == "VCALENDAR" && stack.len() == 0 {
+                if skipped_any { return cal_parse_inner(bytes, false) }
                 if methods.len() < cal_MAX_CALENDARS {
                     methods.push(ce_CalMethod { method: .Absent })
                 }
@@ -465,6 +467,7 @@ priv fn cal_parse_inner(bytes: [u8], announcing_only: bool) -> Vec<cal_Invitatio
                     methods[cal] = ce_CalMethod { method: m, other }
                     if announcing_only && !cal_method_announces(m) {
                         skip_cal = true
+                        skipped_any = true
                     }
                 }
             }

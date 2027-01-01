@@ -487,3 +487,23 @@ test "read lane allows Reader for another thread past pending Mail write and sco
     }
     assert saw_dir && saw_view && !saw_reader
 }
+
+test "read lane runs Agenda past Read/Star writes and blocks it behind Trash (#249)" {
+    let s = Shell {}
+    s.dir.loaded = true
+    s.palette.open = true
+    s.palette.mode = PaletteMode.Agenda
+    s.meet.agenda.generation = 1
+    let k1 = Key { account: "a", id: "t1" }
+
+    s.net.flying = .Some(Req { kind: .Mail { key: k1.clone(), verb: .Read { on: true }, ticket: 0 } })
+    request(mut s, .Meet { ask: .Agenda { generation: 1, from_ms: 1000, to_ms: 2000 } })
+    let .Some(cmd) = wire_pop_read(mut s) else { assert false; return }
+    assert cmd.contains("\"Agenda\"")
+
+    s.net.ro_flying = .None
+    s.net.queue.clear()
+    s.net.flying = .Some(Req { kind: .Mail { key: k1.clone(), verb: .Trash, ticket: 0 } })
+    request(mut s, .Meet { ask: .Agenda { generation: 1, from_ms: 1000, to_ms: 2000 } })
+    assert wire_pop_read(mut s) is .None
+}
