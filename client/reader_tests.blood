@@ -1062,3 +1062,52 @@ test "unsized inline pictures beside text reserve icon size until natural dimens
     let loaded = rt_first_picture_rect("<p><img src='https://cdn.example/a.png' alt='a'> Hello</p>", 120, 60)
     assert loaded.w == 120.0 && loaded.h == 60.0
 }
+
+test "rh_settle leaves the scene invalidated for presentation even when scroll delta is zero" {
+    provide { ui.WindowHost } {
+        let s = start()
+        s.vw = 900.0
+        s.vh = 700.0
+        s.reader.open = true
+        s.reader.key = Key { account: "a", id: "t1" }
+        s.reader.title = "Thread"
+        s.reader.earlier = "tok1"
+        s.reader.total = 12
+        s.reader.messages = [
+            Message { id: "m2", from_name: "Alice", open: false, text: "M2" }
+            Message { id: "m3", from_name: "Alice", open: false, text: "M3" }
+            Message { id: "m4", from_name: "Alice", open: false, text: "M4" }
+            Message { id: "m5", from_name: "Alice", open: false, text: "M5" }
+            Message { id: "m6", from_name: "Alice", open: false, text: "M6" }
+            Message { id: "m7", from_name: "Alice", open: false, text: "M7" }
+            Message { id: "m8", from_name: "Bob", open: true, text: "Latest" }
+        ]
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<Act>(NODE_CAP, s.vw, s.vh)
+        w.prefer(.Instant)
+        let _ = w.step_host(s, mut sh)
+        let m = metrics(s)
+        let pane = rd_scroll_id(s, m)
+        let .Some(was) = rh_top(w, pane, rd_message_id(s, m, 5)) else { assert false; return }
+
+        // Prepend earlier folded messages onto an already-collapsed folded run (>= RD_RUN) while
+        // more earlier pages remain: only the collapsed count changes, so the anchor stays put (dy == 0.0).
+        s.reader.earlier = "tok2"
+        s.reader.messages = [
+            Message { id: "m0", from_name: "Carol", open: false, text: "M0" }
+            Message { id: "m1", from_name: "Carol", open: false, text: "M1" }
+            Message { id: "m2", from_name: "Alice", open: false, text: "M2" }
+            Message { id: "m3", from_name: "Alice", open: false, text: "M3" }
+            Message { id: "m4", from_name: "Alice", open: false, text: "M4" }
+            Message { id: "m5", from_name: "Alice", open: false, text: "M5" }
+            Message { id: "m6", from_name: "Alice", open: false, text: "M6" }
+            Message { id: "m7", from_name: "Alice", open: false, text: "M7" }
+            Message { id: "m8", from_name: "Bob", open: true, text: "Latest" }
+        ]
+        s.reader.shift = 2
+        let moved = rh_settle(mut s, mut w, mut sh)
+        assert !moved
+        assert rh_top(w, pane, rd_message_id(s, m, 7)) == .Some(was)
+        assert !(w.pending is .Idle)
+    }
+}

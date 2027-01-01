@@ -98,6 +98,7 @@ pub fn rh_settle(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window) -> bool 
     let .Some(was) = rh_top(w, pane, rd_message_id(s, m, at - shift)) else { return false }
     w.invalidate()
     let _ = w.step_host(s, mut sh)
+    w.invalidate()
     let .Some(now) = rh_top(w, pane, rd_message_id(s, m, at)) else { return false }
     let .Some(view) = w.slab.v.decl.find(pane) else { return false }
     let .Some(all) = w.slab.v.decl.find(pane.child("across")) else { return false }
@@ -107,6 +108,5 @@ pub fn rh_settle(mut s: Shell, mut w: ui.Scene<Act>, mut sh: ui.Window) -> bool 
     let dy = now - was
     if dy == 0.0 { return false }
     if w.eph.scroll_by(pane, dy, most, w.now_ns) { w.scroll_moved = true }
-    w.invalidate()
     true
 }
