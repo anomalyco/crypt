@@ -41,6 +41,17 @@ pub enum BeaconFor {
     Watched
 }
 
+/// Which actions a macOS notification banner offers beside Mark as Read.
+@derive(Copy, Eq)
+pub enum BeaconActions {
+    /// Archive and Mark as Read.
+    Archive
+    /// Delete (move to Trash) and Mark as Read.
+    Delete
+    /// Archive, Mark as Read, and Delete.
+    Both
+}
+
 /// What the Dock badge counts.
 @derive(Copy, Eq)
 pub enum BeaconBadge {
@@ -154,6 +165,7 @@ pub enum BeaconAct {
     /// The first-account form’s explicit alert choice. None leaves alerts off.
     SetupChoice { which: Option<BeaconFor> }
     For { which: BeaconFor }
+    Actions { which: BeaconActions }
     Badge { which: BeaconBadge }
     Menu { on: bool }
     /// System Settings › Notifications, where the person turned banners off.
@@ -192,6 +204,8 @@ pub struct Beacon {
     count_at: Option<BeaconStamp> = Option.None
     /// The badge as the host last set it.
     shown: Option<u64> = Option.None
+    /// The notification category actions as the host last registered them.
+    actions_shown: Option<BeaconActions> = Option.None
     menu: MailStatus = MailStatus {}
 
     /// A look is on its way: its feed's pages, then its check.
@@ -233,8 +247,13 @@ pub fn beacon_json(p: Prefs) -> str {
         .All => "all"
         .Off => "off"
     }
+    let actions = match p.alert_actions {
+        .Archive => ""
+        .Delete => ",\"alert_actions\":\"delete\""
+        .Both => ",\"alert_actions\":\"both\""
+    }
     let seen = if p.alert_offer_seen { ",\"alert_offer_seen\":true" } else { "" }
-    "${seen},\"alerts\":${p.alerts},\"alert_for\":\"${which}\",\"menu_bar\":${p.menu_bar},\"badge\":\"${badge}\""
+    "${seen},\"alerts\":${p.alerts},\"alert_for\":\"${which}\"${actions},\"menu_bar\":${p.menu_bar},\"badge\":\"${badge}\""
 }
 
 pub fn beacon_load(mut p: Prefs, v: std.json.Value) {
@@ -245,6 +264,10 @@ pub fn beacon_load(mut p: Prefs, v: std.json.Value) {
     if which == "people" { p.alert_for = .People }
     else if which == "all" { p.alert_for = .All }
     else if which == "watched" { p.alert_for = .Watched }
+    let actions = word(v, "alert_actions")
+    if actions == "archive" { p.alert_actions = .Archive }
+    else if actions == "delete" { p.alert_actions = .Delete }
+    else if actions == "both" { p.alert_actions = .Both }
     let badge = word(v, "badge")
     if badge == "important" { p.badge = .Important }
     else if badge == "all" { p.badge = .All }
@@ -313,6 +336,10 @@ pub fn beacon_reduce(mut s: Shell, act: BeaconAct) {
             }
         }
         .For { which } => { s.prefs.alert_for = which }
+        .Actions { which } => {
+            s.prefs.alert_actions = which
+            s.native.prefs_dirty = true
+        }
         .Menu { on } => {
             s.prefs.menu_bar = on
             s.beacon.count_at = .None
@@ -568,10 +595,11 @@ pub fn beacon_pressed(mut s: Shell, id: str) {
     }
 }
 
-/// A banner's inline action ("archive" or "read") was clicked. Only acts on a banner this
-/// run posted and still remembers, respecting account write rights.
+/// A banner's inline action ("archive", "delete", or "read") was clicked. Only acts on a
+/// banner this run posted and still remembers, respecting account write rights.
 pub fn beacon_action(mut s: Shell, action: str, id: str) {
     let verb = if action == "archive" { Verb.Archive }
+        else if action == "delete" { Verb.Trash }
         else if action == "read" { Verb.Read { on: true } }
         else { return }
     let hit: Option<u64> = .None
@@ -581,13 +609,14 @@ pub fn beacon_action(mut s: Shell, action: str, id: str) {
     let .Some(idx) = hit else { return }
     let p = s.beacon.posted.remove(idx) ?? BeaconPosted {}
     let key = p.key.clone()
-    if key.none() || edit_refusal(s, key.account, mail_deed(verb)) != "" { return }
+    let deed = mail_deed(verb)
+    if key.none() || edit_refusal(s, key.account, deed) != "" { return }
     let ticket = s.next_ticket
     s.next_ticket += 1
     let removed = Removed {}
     if s.row_of(key) is .Some(row_i) {
         let unread = s.rows[row_i].unread
-        if verb == Verb.Archive && scope_role(s) == "inbox" {
+        if deed_leaves(s, deed) {
             let fold = feed_groups_unfold(mut s)
             removed = rows_take(mut s, key)
             if s.list.total > 0 { s.list.total -= 1 }

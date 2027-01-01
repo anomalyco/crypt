@@ -246,3 +246,130 @@ test "notification offer contains the three explicit choices and the bulk exclus
     assert tm_any_text_contains(scene, "subject and message preview")
     assert tm_any_text_contains(scene, "Newsletters and Social unless watched")
 }
+
+priv fn tt_beacon_shell(scope: str, can_trash: bool) -> Shell {
+    let s = Shell {}
+    s.dir.loaded = true
+    s.dir.accounts = [Account { id: "a1", name: "Work", can_mark: true, can_archive: true, can_trash }]
+    s.dir.places = [
+        Place { id: "@inboxes", name: "All inboxes", role: "inbox", unified: true },
+        Place { id: "@all", name: "All mail", role: "all", unified: true },
+        Place { id: "@trash", name: "Trash", role: "trash", unified: true },
+    ]
+    s.list.scope = scope.clone()
+    s.list.loaded = true
+    s.list.total = 1
+    s.list.unread = 1
+    let key = Key { account: "a1", id: "conv1" }
+    s.rows = [Row { kind: .Thread, key: key.clone(), unread: true, subject: "Hello" }]
+    s.beacon.posted = [BeaconPosted { key, id: "b1", subject: "Hello" }]
+    s
+}
+
+test "alert actions preference defaults to Archive, omits default from JSON, and falls back on unknown values" {
+    let p = Prefs {}
+    assert p.alert_actions == BeaconActions.Archive
+    let encoded_default = prefs_encode(p)
+    assert !encoded_default.contains("alert_actions")
+
+    let s = Shell {}
+    let _ = reduce(mut s, Act.Beacon { act: .Actions { which: .Delete } })
+    assert s.prefs.alert_actions == BeaconActions.Delete && s.native.prefs_dirty
+    let enc_del = prefs_encode(s.prefs)
+    assert enc_del.contains("\"alert_actions\":\"delete\"")
+    let dec_del = Prefs {}
+    prefs_decode_value(mut dec_del, json_value(enc_del))
+    assert dec_del.alert_actions == BeaconActions.Delete
+
+    let _ = reduce(mut s, Act.Beacon { act: .Actions { which: .Both } })
+    let enc_both = prefs_encode(s.prefs)
+    assert enc_both.contains("\"alert_actions\":\"both\"")
+    let dec_both = Prefs {}
+    prefs_decode_value(mut dec_both, json_value(enc_both))
+    assert dec_both.alert_actions == BeaconActions.Both
+
+    let dec_archive = Prefs { alert_actions: .Both }
+    prefs_decode_value(mut dec_archive, json_value("{\"alert_actions\":\"archive\"}"))
+    assert dec_archive.alert_actions == BeaconActions.Archive
+
+    let dec_unknown = Prefs {}
+    prefs_decode_value(mut dec_unknown, json_value("{\"alert_actions\":\"bogus\"}"))
+    assert dec_unknown.alert_actions == BeaconActions.Archive
+}
+
+test "beacon_action delete moves conversation to Trash with undo and respects scope and write permissions" {
+    // Inbox: deletes row, decrements unread/total, queues Verb.Trash, and records reversible undo.
+    let inbox = tt_beacon_shell("@inboxes", true)
+    beacon_action(mut inbox, "delete", "b1")
+    assert inbox.beacon.posted.len() == 0
+    assert inbox.rows.len() == 0 && inbox.list.total == 0 && inbox.list.unread == 0
+    assert inbox.undo.len() == 1 && inbox.undo[0].verb == Verb.Trash
+    assert inbox.net.queue.len() == 1
+    assert match inbox.net.queue[0].kind { .Mail { verb, .. } => verb == Verb.Trash, _ => false }
+
+    // All mail: Trash leaves non-trash scopes too (unlike Archive).
+    let all = tt_beacon_shell("@all", true)
+    beacon_action(mut all, "delete", "b1")
+    assert all.rows.len() == 0 && all.list.total == 0 && all.list.unread == 0
+    assert all.undo.len() == 1 && all.undo[0].verb == Verb.Trash
+
+    // Trash scope: row stays in place while request is still dispatched.
+    let trash = tt_beacon_shell("@trash", true)
+    beacon_action(mut trash, "delete", "b1")
+    assert trash.rows.len() == 1 && trash.list.total == 1 && trash.list.unread == 1
+    assert trash.net.queue.len() == 1
+
+    // Unwritable / no-trash account: refuses without removing row or queueing a request.
+    let ro = tt_beacon_shell("@inboxes", false)
+    beacon_action(mut ro, "delete", "b1")
+    assert ro.rows.len() == 1 && ro.list.total == 1 && ro.list.unread == 1
+    assert ro.undo.len() == 0 && ro.net.queue.len() == 0
+
+    // Unknown banner id or unknown action verb: ignored without mutating state.
+    let miss = tt_beacon_shell("@inboxes", true)
+    beacon_action(mut miss, "delete", "other")
+    beacon_action(mut miss, "bogus", "b1")
+    assert miss.beacon.posted.len() == 1 && miss.rows.len() == 1 && miss.net.queue.len() == 0
+}
+
+test "Settings Notifications renders Alert actions when alerts are on and updates height and palette commands" {
+    if !std.os.macos() { return }
+    let off = TmApp {}
+    off.s.vw = 900.0
+    off.s.vh = 900.0
+    off.s.prefs_open = true
+    off.s.prefs.alerts = false
+    off.s.beacon.consent = .Allowed
+    let h_off = beacon_prefs_height(off.s, 480.0)
+    let scene_off = tm_render(off)
+    assert !tm_any_text_contains(scene_off, "Alert actions")
+
+    let on = TmApp {}
+    on.s.vw = 900.0
+    on.s.vh = 900.0
+    on.s.prefs_open = true
+    on.s.prefs.alerts = true
+    on.s.prefs.alert_actions = .Both
+    on.s.beacon.consent = .Allowed
+    let h_on = beacon_prefs_height(on.s, 480.0)
+    // Turning alerts on adds the note below the switch plus two rows (Alert for + Alert actions).
+    assert h_on > h_off + 2.0 * PRF_ROW_H - 1.0
+    let scene_on = tm_render(on)
+    assert tm_any_text_contains(scene_on, "Alert actions")
+    assert tt_has_button(scene_on, "Archive")
+    assert tt_has_button(scene_on, "Delete")
+    assert tt_has_button(scene_on, "Both")
+
+    let table: Vec<PaletteItem> = []
+    let hits: Vec<PalHit> = []
+    beacon_commands(on.s, "", mut table, mut hits)
+    let saw_arch = false
+    let saw_del = false
+    let saw_both = false
+    for item in table {
+        if item.title == "Alert actions: Archive" { saw_arch = true }
+        if item.title == "Alert actions: Delete" { saw_del = true }
+        if item.title == "Alert actions: Archive and Delete" { saw_both = item.detail == "Current" }
+    }
+    assert saw_arch && saw_del && saw_both
+}

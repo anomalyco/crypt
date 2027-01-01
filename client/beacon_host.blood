@@ -14,6 +14,19 @@ const BCN_ANSWER_UNASKED: u64 = 1
 const BCN_ANSWER_ALLOWED: u64 = 2
 const BCN_ANSWER_REFUSED: u64 = 3
 
+// Wire codes passed to `blood_crypt_beacon_actions` (`mac/beacon.m`).
+const BCN_ACTIONS_ARCHIVE: u64 = 0
+const BCN_ACTIONS_DELETE: u64 = 1
+const BCN_ACTIONS_BOTH: u64 = 2
+
+fn bcn_actions_code(which: BeaconActions) -> u64 {
+    match which {
+        .Archive => BCN_ACTIONS_ARCHIVE
+        .Delete => BCN_ACTIONS_DELETE
+        .Both => BCN_ACTIONS_BOTH
+    }
+}
+
 fn bcn_consent(code: u64) -> BeaconConsent {
     if code == BCN_ANSWER_UNASKED { return .Unasked }
     if code == BCN_ANSWER_ALLOWED { return .Allowed }
@@ -29,6 +42,11 @@ fn bcn_state(refresh: bool) -> BeaconConsent needs { NativeDesktop } {
 fn bcn_start(host: u64) -> u64 needs { NativeDesktop } {
     if std.os.target_os() != 1u8 { return 0 }
     NativeDesktop.beacon_start(host, BEACON_EVENT.to_u64())
+}
+
+fn bcn_set_actions(which: BeaconActions) -> u64 needs { NativeDesktop } {
+    if std.os.target_os() != 1u8 { return 0 }
+    NativeDesktop.beacon_actions(bcn_actions_code(which))
 }
 
 fn bcn_ask() -> u64 needs { NativeDesktop } {
@@ -86,8 +104,11 @@ pub fn beacon_install(mut s: Shell, l: Launch) needs { NativeDesktop } {
 pub fn beacon_turn(mut s: Shell, host: u64) -> bool needs { NativeDesktop } {
     if !s.beacon.live { return false }
     if !s.beacon.started && s.dir.loaded && beacon_real(s) {
+        let _ = bcn_set_actions(s.prefs.alert_actions)
         s.beacon.started = true
-        let _ = bcn_start(host)
+        if bcn_start(host) != 0 {
+            s.beacon.actions_shown = .Some(s.prefs.alert_actions)
+        }
     }
     let shown = beacon_tend(mut s)
     if !s.beacon.started { return shown }
@@ -104,6 +125,14 @@ pub fn beacon_turn(mut s: Shell, host: u64) -> bool needs { NativeDesktop } {
     if s.beacon.settings_next {
         s.beacon.settings_next = false
         if !s.away { let _ = bcn_settings() }
+    }
+    let want_actions = s.prefs.alert_actions
+    let actions_same = match s.beacon.actions_shown {
+        .Some(old) => old == want_actions
+        .None => false
+    }
+    if !actions_same && bcn_set_actions(want_actions) != 0 {
+        s.beacon.actions_shown = .Some(want_actions)
     }
     while beacon_pop(mut s) is .Some(op) {
         match op {
@@ -133,6 +162,8 @@ pub fn beacon_wake(mut s: Shell) -> bool needs { NativeDesktop } {
         if id == "" { break }
         if id.starts_with("archive\t") {
             beacon_action(mut s, "archive", id[8..id.len()].clone())
+        } else if id.starts_with("delete\t") {
+            beacon_action(mut s, "delete", id[7..id.len()].clone())
         } else if id.starts_with("read\t") {
             beacon_action(mut s, "read", id[5..id.len()].clone())
         } else {

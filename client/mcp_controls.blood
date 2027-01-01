@@ -208,7 +208,7 @@ priv fn ctrl_parse_pref_patch(args: std.json.Value) -> Result<PrefPatch, str> {
         | "sidebar_all" | "sidebar_folders_collapsed" => val is .Bool { .. }
         "density" | "split_width" => val is .Number { .. }
         "layout" | "appearance" | "theme" | "accent" | "text_size" | "alert_for"
-        | "badge" => val is .Str { .. }
+        | "alert_actions" | "badge" => val is .Str { .. }
         "sidebar_open" | "pinned_labels" | "signatures" | "snippets" | "spaces" => val is .List { .. }
         "keys" | "session" => val is .Object { .. }
         _ => false

@@ -857,6 +857,7 @@ pub struct Prefs {
     /// Whether the initial new-mail alert offer was shown or alerts set by the person.
     alert_offer_seen: bool = false
     alert_for: BeaconFor = BeaconFor.People
+    alert_actions: BeaconActions = BeaconActions.Archive
     badge: BeaconBadge = BeaconBadge.Important
     menu_bar: bool = false
     /// The keyboard preset and the person's own keys over it (keymap_model.blood).

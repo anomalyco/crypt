@@ -24,6 +24,7 @@ pub extern service NativeDesktop {
     // from beacon_host.blood, each behind the target's own check.
     fn beacon_state(refresh: u64) -> u64 = "blood_crypt_beacon_state"
     fn beacon_start(host: u64, event: u64) -> u64 = "blood_crypt_beacon_start"
+    fn beacon_actions(mode: u64) -> u64 = "blood_crypt_beacon_actions"
     fn beacon_ask() -> u64 = "blood_crypt_beacon_ask"
     fn beacon_badge(count: u64) -> u64 = "blood_crypt_beacon_badge"
     fn status(host: u64, event: u64, generation: u64, count: u64, hotkey: u64, rows: [u8]) -> u64 = "blood_crypt_status"

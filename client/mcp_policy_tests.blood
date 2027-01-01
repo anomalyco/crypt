@@ -393,6 +393,9 @@ test "ctrl_set_preference preserves un-scrubbed disk keys, rejects unknown keys,
         assert fs_write_atomic_0600(pfile, "{\"dark\":false,\"session\":{\"token\":\"keep-me\"}}")
         let ok = ctrl_set_preference(tx, evs, cfg, json_value("{\"key\":\"dark\",\"value\":true}"))
         assert match ok { .Done { .. } => true, _ => false }
+        let ok_act = ctrl_set_preference(tx, evs, cfg, json_value("{\"key\":\"alert_actions\",\"value\":\"both\"}"))
+        assert match ok_act { .Done { .. } => true, _ => false }
+        assert match ctrl_set_preference(tx, evs, cfg, json_value("{\"key\":\"alert_actions\",\"value\":true}")) { .Invalid { .. } => true, _ => false }
         let on_disk = std.sys.Fs.read_text(pfile) ?? ""
         assert on_disk.contains("keep-me") && !on_disk.contains("[hidden]") && on_disk.contains("\"dark\":true")
 

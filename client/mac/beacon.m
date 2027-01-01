@@ -31,10 +31,12 @@ static _Atomic(uint64_t) badgeCount;
 static _Atomic(bool) badgeSet;
 static _Atomic(bool) badgeWanted;
 static _Atomic(bool) badgeAuthTried;
+static _Atomic(uint64_t) actionMode;
 static NSMutableArray<NSData *> *pressed;
 static NSString *bundleId;
 static NSString *const kBeaconCategoryMail = @"crypt.mail";
 static NSString *const kBeaconActionArchive = @"archive";
+static NSString *const kBeaconActionDelete = @"delete";
 static NSString *const kBeaconActionRead = @"read";
 
 // Even fetching the notification center can throw outside an app bundle.
@@ -206,6 +208,8 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
         payload = ident;
     } else if ([action isEqualToString:kBeaconActionArchive] && ident.length) {
         payload = [@"archive\t" stringByAppendingString:ident];
+    } else if ([action isEqualToString:kBeaconActionDelete] && ident.length) {
+        payload = [@"delete\t" stringByAppendingString:ident];
     } else if ([action isEqualToString:kBeaconActionRead] && ident.length) {
         payload = [@"read\t" stringByAppendingString:ident];
     }
@@ -226,6 +230,30 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
 
 static CryptBeacon *beacon;
 
+static UNNotificationCategory *mailCategory(uint64_t mode) {
+    UNNotificationAction *archive = [UNNotificationAction actionWithIdentifier:kBeaconActionArchive
+                                                                         title:@"Archive"
+                                                                       options:UNNotificationActionOptionNone];
+    UNNotificationAction *del = [UNNotificationAction actionWithIdentifier:kBeaconActionDelete
+                                                                     title:@"Delete"
+                                                                   options:UNNotificationActionOptionDestructive];
+    UNNotificationAction *read = [UNNotificationAction actionWithIdentifier:kBeaconActionRead
+                                                                      title:@"Mark as Read"
+                                                                    options:UNNotificationActionOptionNone];
+    NSArray<UNNotificationAction *> *actions;
+    if (mode == 1) {
+        actions = @[del, read];
+    } else if (mode == 2) {
+        actions = @[archive, read, del];
+    } else {
+        actions = @[archive, read];
+    }
+    return [UNNotificationCategory categoryWithIdentifier:kBeaconCategoryMail
+                                                  actions:actions
+                                        intentIdentifiers:@[]
+                                                  options:UNNotificationCategoryOptionNone];
+}
+
 uint64_t blood_crypt_beacon_state(uint64_t refresh) {
     @autoreleasepool {
         if (!packaged()) return BeaconAnswerUnavailable;
@@ -243,20 +271,23 @@ uint64_t blood_crypt_beacon_start(uint64_t host, uint64_t event) {
         }
         if (!beacon) {
             beacon = [CryptBeacon new];
-            UNNotificationAction *archive = [UNNotificationAction actionWithIdentifier:kBeaconActionArchive
-                                                                                 title:@"Archive"
-                                                                               options:UNNotificationActionOptionNone];
-            UNNotificationAction *read = [UNNotificationAction actionWithIdentifier:kBeaconActionRead
-                                                                              title:@"Mark as Read"
-                                                                            options:UNNotificationActionOptionNone];
-            UNNotificationCategory *category = [UNNotificationCategory categoryWithIdentifier:kBeaconCategoryMail
-                                                                                      actions:@[archive, read]
-                                                                            intentIdentifiers:@[]
-                                                                                      options:UNNotificationCategoryOptionNone];
             UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
-            [center setNotificationCategories:[NSSet setWithObject:category]];
+            [center setNotificationCategories:[NSSet setWithObject:mailCategory(atomic_load(&actionMode))]];
             center.delegate = beacon;
             readSettings();
+        }
+        return 1;
+    }
+}
+
+uint64_t blood_crypt_beacon_actions(uint64_t mode) {
+    @autoreleasepool {
+        if (!packaged()) return 0;
+        uint64_t clamped = mode <= 2 ? mode : 0;
+        atomic_store(&actionMode, clamped);
+        if (beacon) {
+            UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+            [center setNotificationCategories:[NSSet setWithObject:mailCategory(clamped)]];
         }
         return 1;
     }
