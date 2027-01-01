@@ -947,11 +947,12 @@ function patchThreadLocally(key: ConvKey, patch: { unread?: boolean; starred?: b
 async function submitMailAction(
   key: ConvKey,
   action: "Archive" | "Trash" | { Spam: boolean } | { Read: boolean } | { Star: boolean },
-  opts: { opened?: boolean; silent?: boolean; toastLabel?: string; retried?: boolean } = {},
+  opts: { opened?: boolean; silent?: boolean; toastLabel?: string; retried?: boolean; scope?: string } = {},
 ): Promise<void> {
+  const scope = opts.scope ?? triageScope()
   const payload: Record<string, unknown> = {
     key,
-    scope: triageScope(),
+    scope,
     revision: state.revision,
     action,
   }
@@ -985,7 +986,8 @@ async function submitMailAction(
   } catch (err) {
     if (err instanceof CommandFault && isStaleFault(err.fault) && !opts.retried) {
       await loadDirectory()
-      await submitMailAction(key, action, { ...opts, retried: true })
+      if (!isLoggedIn()) return
+      await submitMailAction(key, action, { ...opts, scope, retried: true })
       return
     }
     if (!opts.silent) handleError(err)
