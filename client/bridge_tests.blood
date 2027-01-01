@@ -563,3 +563,30 @@ test "read lane runs Files and Look past Read/Star writes and serializes behind 
     request(mut s, .Look { key: k2.clone(), message: "m2", part: "1", ask: 3 })
     assert wire_pop_read(mut s) is .None
 }
+
+test "read lane runs DraftRows past Read/Star writes and serializes behind draft mutations (#258)" {
+    let s = Shell {}
+    s.dir.loaded = true
+    s.palette.open = true
+    s.palette.mode = PaletteMode.Drafts
+    s.palette.draft_account = ""
+    let k1 = Key { account: "a", id: "t1" }
+
+    // DraftRows bypasses pure Read/Star Mail writes.
+    s.net.flying = .Some(Req { kind: .Mail { key: k1.clone(), verb: .Read { on: true }, ticket: 0 } })
+    request(mut s, .DraftRows { account: "" })
+    let .Some(cmd) = wire_pop_read(mut s) else { assert false; return }
+    assert cmd.contains("\"DraftRows\"")
+
+    // DraftRows waits behind SaveDraft and DiscardDraft so read-your-writes holds.
+    s.net.ro_flying = .None
+    s.net.queue.clear()
+    s.net.flying = .Some(Req { kind: .SaveDraft })
+    request(mut s, .DraftRows { account: "" })
+    assert wire_pop_read(mut s) is .None
+
+    s.net.queue.clear()
+    s.net.flying = .Some(Req { kind: .DiscardDraft { id: "d1", revision: 1, quiet: false } })
+    request(mut s, .DraftRows { account: "" })
+    assert wire_pop_read(mut s) is .None
+}

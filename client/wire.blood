@@ -597,7 +597,7 @@ pub fn wire_drop_reads(mut s: Shell) {
 /// Pure read-only commands eligible for the concurrent read-only SQLite snapshot lane.
 pub fn req_is_snapshot_read(kind: ReqKind) -> bool {
     kind is .Reader { .. } | .FindHere { .. } | .View { .. } | .Find { ask: .Body { .. } }
-        | .Meet { ask: .Agenda { .. } } | .Files { .. } | .Look { .. }
+        | .Meet { ask: .Agenda { .. } } | .Files { .. } | .Look { .. } | .DraftRows { .. }
 }
 
 /// Whether `kind` may run on the concurrent read-only snapshot lane in `s`'s current state.
@@ -626,7 +626,7 @@ fn wire_write_blocks_read(write: ReqKind, read: ReqKind) -> bool {
     if write is .Mail { key: wk, verb, .. } {
         return match read {
             .Reader { key } | .FindHere { key } | .Find { ask: .Body { key, .. } } | .Look { key, .. } => wk.same(key)
-            .Meet { ask: .Agenda { .. } } | .Files { .. } => !(verb is .Read { .. } | .Star { .. })
+            .Meet { ask: .Agenda { .. } } | .Files { .. } | .DraftRows { .. } => !(verb is .Read { .. } | .Star { .. })
             _ => true
         }
     }
@@ -651,6 +651,7 @@ fn wire_same_snapshot_kind(a: ReqKind, b: ReqKind) -> bool {
         .Meet { ask: .Agenda { .. } } => b is .Meet { ask: .Agenda { .. } }
         .Files { .. } => b is .Files { .. }
         .Look { .. } => b is .Look { .. }
+        .DraftRows { .. } => b is .DraftRows { .. }
         _ => false
     }
 }
@@ -680,7 +681,7 @@ fn wire_pick_read_index(s: Shell) -> Option<u64> {
         if s.net.flying is .Some(f) && wire_same_snapshot_kind(f.kind, kind) { continue }
         match kind {
             .Reader { .. } | .FindHere { .. } | .Find { ask: .Body { .. } }
-                | .Meet { ask: .Agenda { .. } } | .Files { .. } | .Look { .. } => return .Some(i)
+                | .Meet { ask: .Agenda { .. } } | .Files { .. } | .Look { .. } | .DraftRows { .. } => return .Some(i)
             .View { .. } => if !(needs_dir && dir_ahead) && first_view is .None { first_view = .Some(i) }
             _ => ()
         }
@@ -746,7 +747,7 @@ fn wire_pick_index(s: Shell, defer_snapshots: bool) -> Option<u64> {
         if first is .None { first = .Some(i) }
         match kind {
             .Reader { .. } | .FindHere { .. } | .Hydrate { .. } | .Find { ask: .Body { .. } }
-                | .Meet { ask: .Agenda { .. } } | .Files { .. } | .Look { .. } => {
+                | .Meet { ask: .Agenda { .. } } | .Files { .. } | .Look { .. } | .DraftRows { .. } => {
                 if s.net.ro_flying is .Some(ro) && wire_conflicts_with_ro(ro.kind, kind) {
                     return first
                 }
