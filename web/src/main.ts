@@ -451,6 +451,8 @@ function enterLogin(error = ""): void {
   readerIsTail = false
   readerRefreshPending = false
   readerSeq += 1
+  cancelDraftOpen()
+  discardingCompose = null
   state.epoch += 1
   state.palette = { kind: "closed" }
   state.settingsOpen = false
@@ -1015,7 +1017,25 @@ function focusComposeInitial(): void {
   })
 }
 
+let draftOpenSeq = 0
+let pendingDraftOpenKey: string | null = null
+let discardingCompose: ComposeState | null = null
+
+function cancelDraftOpen(): void {
+  draftOpenSeq += 1
+  pendingDraftOpenKey = null
+}
+
+function isDraftOpenCurrent(seq: number): boolean {
+  return seq === draftOpenSeq && state.compose === null && state.screen !== "login"
+}
+
+function isLoggedIn(): boolean {
+  return state.screen !== "login"
+}
+
 function openDraftInCompose(draft: DraftData, returnTo: "list" | "reader"): void {
+  pendingDraftOpenKey = null
   state.compose = {
     draft,
     toText: (draft.fields.to || []).join(", "),
@@ -1104,7 +1124,7 @@ async function resolveTargetForReply(
 async function closeComposeFlow(): Promise<boolean> {
   const c = state.compose
   if (!c) return true
-  if (c.sending) return false
+  if (c.sending || discardingCompose === c) return false
   if (autosaveTimer !== null) {
     window.clearTimeout(autosaveTimer)
     autosaveTimer = null
@@ -1136,7 +1156,7 @@ async function closeComposeFlow(): Promise<boolean> {
     if (state.compose !== c) return false
     saved = true
   }
-  if (state.compose !== c || c.sending) return false
+  if (state.compose !== c || c.sending || discardingCompose === c) return false
   const ret = c.returnTo
   state.compose = null
   state.screen = ret === "reader" && state.reader ? "reader" : "list"
@@ -1170,6 +1190,7 @@ const actions: Actions = {
   },
 
   async openScope(scope: string, tab: string | null = null) {
+    cancelDraftOpen()
     if (state.screen === "compose" && state.compose) {
       if (!(await closeComposeFlow())) return
     }
@@ -1186,6 +1207,7 @@ const actions: Actions = {
   },
 
   async selectTab(tabId: string) {
+    cancelDraftOpen()
     const wasInboxes = state.scope === "@inboxes"
     if (!wasInboxes) state.scope = "@inboxes"
     if (wasInboxes && state.tab === tabId && state.searchQuery === null) {
@@ -1283,6 +1305,7 @@ const actions: Actions = {
   },
 
   async openThread(thread: ThreadRow) {
+    cancelDraftOpen()
     if (state.screen === "compose" && state.compose) {
       if (!(await closeComposeFlow())) return
     }
@@ -1291,15 +1314,29 @@ const actions: Actions = {
   },
 
   async openDraftRow(row: DraftRowData) {
-    if (state.screen === "compose" && state.compose) {
-      if (state.compose.draft.id === row.id) return
-      if (!(await closeComposeFlow())) return
+    if (state.screen === "compose" && state.compose?.draft.id === row.id) {
+      cancelDraftOpen()
+      return
     }
+    const intentKey = `get:${row.account}:${row.id}`
+    if (pendingDraftOpenKey === intentKey) return
+    const seq = ++draftOpenSeq
+    pendingDraftOpenKey = intentKey
     try {
+      if (state.compose) {
+        if (state.compose.sending || discardingCompose === state.compose) return
+        if (!(await closeComposeFlow())) return
+        if (!isDraftOpenCurrent(seq)) return
+      }
       const ans = await cmd<{ Draft: DraftData }>({ GetDraft: row.id })
+      if (!isDraftOpenCurrent(seq)) return
       if (ans?.Draft) openDraftInCompose(ans.Draft, "list")
     } catch (err) {
-      handleError(err, "Couldn't open draft.")
+      if (seq === draftOpenSeq && !(err instanceof AuthError)) {
+        handleError(err, "Couldn't open draft.")
+      }
+    } finally {
+      if (seq === draftOpenSeq) pendingDraftOpenKey = null
     }
   },
 
@@ -1318,6 +1355,7 @@ const actions: Actions = {
       actions.exitSearch()
       return
     }
+    cancelDraftOpen()
     if (state.compose) {
       if (!(await closeComposeFlow())) return
     }
@@ -1330,6 +1368,7 @@ const actions: Actions = {
 
   exitSearch() {
     if (state.searchQuery === null) return
+    cancelDraftOpen()
     state.epoch += 1
     resetSearchState()
     state.cursorKey = null
@@ -1436,6 +1475,7 @@ const actions: Actions = {
   },
 
   backFromReader() {
+    cancelDraftOpen()
     state.screen = "list"
     state.reader = null
     render(true)
@@ -1604,13 +1644,25 @@ const actions: Actions = {
   },
 
   async startDraft(mode: DraftMode, account?: string, parentMsgId?: string) {
-    const target = await resolveTargetForReply(mode, account, parentMsgId)
-    if (!target) return
-    if (state.compose) {
-      if (!(await closeComposeFlow())) return
-    }
-    const returnTo: "list" | "reader" = state.screen === "reader" ? "reader" : "list"
+    const intentKey =
+      mode === "New"
+        ? `begin:New:${account ?? ""}`
+        : account && parentMsgId
+          ? `begin:${mode}:${account}:${parentMsgId}`
+          : `begin:${mode}:${state.screen}:${state.reader ? `${state.reader.key.account}:${state.reader.key.id}` : ""}:${state.cursorKey ?? ""}`
+    if (pendingDraftOpenKey === intentKey) return
+    const seq = ++draftOpenSeq
+    pendingDraftOpenKey = intentKey
+    const initialCompose = state.compose
     try {
+      const target = await resolveTargetForReply(mode, account, parentMsgId)
+      if (!target || seq !== draftOpenSeq || !isLoggedIn()) return
+      if (state.compose) {
+        if (state.compose !== initialCompose || state.compose.sending || discardingCompose === state.compose) return
+        if (!(await closeComposeFlow())) return
+        if (!isDraftOpenCurrent(seq)) return
+      }
+      const returnTo: "list" | "reader" = state.screen === "reader" ? "reader" : "list"
       const ans = await cmd<{ Draft: DraftData }>({
         BeginDraft: {
           from: null,
@@ -1619,9 +1671,18 @@ const actions: Actions = {
           parent: target.parent,
         },
       })
+      if (!isDraftOpenCurrent(seq)) {
+        // Keep any already-created draft rather than discarding speculatively.
+        if (ans?.Draft && isLoggedIn()) void loadDraftRows()
+        return
+      }
       if (ans?.Draft) openDraftInCompose(ans.Draft, returnTo)
     } catch (err) {
-      handleError(err, "Couldn't start draft.")
+      if (seq === draftOpenSeq && !(err instanceof AuthError)) {
+        handleError(err, "Couldn't start draft.")
+      }
+    } finally {
+      if (seq === draftOpenSeq) pendingDraftOpenKey = null
     }
   },
 
@@ -1698,6 +1759,7 @@ const actions: Actions = {
       render()
       return
     }
+    cancelDraftOpen()
     if (c.dirty || c.choseFrom || c.saving) {
       let ok = await actions.saveCompose(true)
       if (!ok) {
@@ -1759,12 +1821,18 @@ const actions: Actions = {
 
   async discardCompose() {
     const c = state.compose
-    if (!c || c.sending) return
-    if (c.saving) {
-      if (c.savePromise) await c.savePromise
-      if (state.compose !== c) return
+    if (!c || c.sending || discardingCompose === c) return
+    cancelDraftOpen()
+    discardingCompose = c
+    try {
+      if (c.saving) {
+        if (c.savePromise) await c.savePromise
+        if (state.compose !== c) return
+      }
+      if (c.sending) return
+    } finally {
+      if (discardingCompose === c) discardingCompose = null
     }
-    if (c.sending) return
     if (autosaveTimer !== null) {
       window.clearTimeout(autosaveTimer)
       autosaveTimer = null
@@ -1785,6 +1853,7 @@ const actions: Actions = {
   },
 
   closeCompose() {
+    cancelDraftOpen()
     void closeComposeFlow()
   },
 
