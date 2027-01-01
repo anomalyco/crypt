@@ -35,9 +35,41 @@ priv fn pic_held(s: Style, own: Area, base: f32, down: f32, w: f32, h: f32) -> A
     if w < 0.0 && tall != a.h { pic_shape(own, -1.0, tall) } else { a }
 }
 
+priv fn pic_line(t: Tree, b: u64) -> u32 {
+    let up = t.boxes[b].parent
+    while up != NONE && (t.boxes[up.to_u64()].kind is .Inline) { up = t.boxes[up.to_u64()].parent }
+    up
+}
+
+priv fn pic_beside_text(t: Tree, b: u64, forward: bool) -> bool {
+    let k = b
+    while (forward && k + 1 < t.boxes.len()) || (!forward && k > 0) {
+        k = if forward { k + 1 } else { k - 1 }
+        let x = t.boxes[k]
+        if x.kind is .Inline { continue }
+        if !(x.kind is .Text) { break }
+        let lo = x.at.to_u64()
+        let hi = x.stop.to_u64()
+        while lo < hi {
+            let at = if forward { lo } else { std.text.char_start_before(t.text, hi) }
+            let (c, n) = paper.char_at(t.text, at)
+            if c == '\n' { return false }
+            if !std.text.is_whitespace(std.text.Char(c)) && !paper.unseen(c) { return pic_line(t, k) == pic_line(t, b) }
+            if forward { lo += n } else { hi = at }
+        }
+    }
+    false
+}
+
 priv fn pic_own(t: Tree, b: u64) -> Area {
     let i = t.boxes[b].image
-    if i == 0 || (i - 1).to_u64() >= t.natural.len() { Area {} } else { t.natural[(i - 1).to_u64()] }
+    if i == 0 || (i - 1).to_u64() >= t.natural.len() { return Area {} }
+    let own = t.natural[(i - 1).to_u64()]
+    if own == (Area {}) && (t.boxes[b].stand is .Inline) && t.style(b).w.is_auto() && t.style(b).h.is_auto()
+        && (pic_beside_text(t, b, true) || pic_beside_text(t, b, false)) {
+        return Area { w: paper.PICTURE_BOX_INLINE, h: paper.PICTURE_BOX_INLINE }
+    }
+    own
 }
 
 /// What a picture asks for: its width as it would be set in all the room there is. A percentage width or

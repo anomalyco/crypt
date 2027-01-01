@@ -1024,3 +1024,41 @@ test "one-click unsubscribe offer parsing, confirmation plan, and clear unsigned
     let words = fault_words(unsigned_err)
     assert words.contains("verify") && !words.contains("server refused")
 }
+
+priv fn rt_first_picture_rect(html: str, px_w: u32, px_h: u32) -> page.Rect {
+    let src = page.read(html)
+    assert src.images.len() > 0
+    src.images[0].px_w = px_w
+    src.images[0].px_h = px_h
+    let widths = page.Widths.new()
+    let pane = page.Pane { w: 720.0, dark: false, pal: paper.palette(false) }
+    let made = provide { page.Measure = page.TableMeasureLayer(1.0) } { page.make(src, pane, page.Faces {}, mut widths) }
+    for m in made.page.marks {
+        if m.kind is .Picture { return m.at }
+    }
+    assert false
+    page.Rect {}
+}
+
+test "unsized inline pictures beside text reserve icon size until natural dimensions are known" {
+    let icon = paper.PICTURE_BOX_INLINE
+    // Inline image before text, after text, or wrapped in inline spans stays icon-sized.
+    let before = rt_first_picture_rect("<p><img src='https://cdn.example/icon.png' alt='icon'> Hello</p>", 0, 0)
+    assert before.w == icon && before.h == icon
+    let after = rt_first_picture_rect("<p>Hello <img src='https://cdn.example/icon.png' alt='icon'></p>", 0, 0)
+    assert after.w == icon && after.h == icon
+    let wrapped = rt_first_picture_rect("<p><a href='https://example.invalid'><img src='https://cdn.example/icon.png' alt='icon'></a> <span>Hello</span></p>", 0, 0)
+    assert wrapped.w == icon && wrapped.h == icon
+
+    // Standalone or line-break-separated unsized images keep the 320x180 placeholder.
+    let solo = rt_first_picture_rect("<p><img src='https://cdn.example/photo.png' alt='photo'></p><p>Caption</p>", 0, 0)
+    assert solo.w == 320.0 && solo.h == 180.0
+    let broken = rt_first_picture_rect("<p><img src='https://cdn.example/photo.png' alt='photo'><br>Caption</p>", 0, 0)
+    assert broken.w == 320.0 && broken.h == 180.0
+
+    // Explicitly sized images and loaded images with known natural dimensions keep their real sizes.
+    let stated = rt_first_picture_rect("<p><img src='https://cdn.example/a.png' width='80' height='40' alt='a'> Hello</p>", 0, 0)
+    assert stated.w == 80.0 && stated.h == 40.0
+    let loaded = rt_first_picture_rect("<p><img src='https://cdn.example/a.png' alt='a'> Hello</p>", 120, 60)
+    assert loaded.w == 120.0 && loaded.h == 60.0
+}
