@@ -220,7 +220,10 @@ export function renderList(
           {
             class: "key-btn",
             type: "button",
-            onClick: () => actions.openScope(state.scope, state.tab),
+            onClick: () => {
+              if (state.searchQuery !== null) actions.runSearch(state.searchQuery)
+              else actions.openScope(state.scope, state.tab)
+            },
           },
           "Try again",
         ),
