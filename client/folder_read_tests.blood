@@ -2193,6 +2193,11 @@ test "already-synced empty folder stays non-blocking and honors 60s freshness co
     let .Some(fp_mix) = folder_progress_here(s) else { assert false; return }
     assert !fp_mix.synced && folder_progress_blocks_empty(fp_mix)
 
+    // Retiring a pending FolderRead before it runs clears its client cooldown.
+    assert folder_fresh(s, "a", "[Gmail]/Spam")
+    folder_progress_clear_pending(mut s, "a", "[Gmail]/Spam")
+    assert !folder_fresh(s, "a", "[Gmail]/Spam")
+
     // Backward clock jump never traps cooldown.
     s.clock.now_ms = 10_000
     assert !folder_fresh(s, "b", "[Gmail]/Spam")

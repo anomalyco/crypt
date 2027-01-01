@@ -262,6 +262,7 @@ fn folder_progress_clear_pending(mut s: Shell, account: str, folder: str) {
     while i < s.folder_progress.len() {
         if s.folder_progress[i].account == account && s.folder_progress[i].folder == folder && s.folder_progress[i].pending {
             let _ = try s.folder_progress.remove(i)
+            let _ = s.folder_checked_ms.remove(folder_check_key(account, folder))
         } else {
             i += 1
         }
