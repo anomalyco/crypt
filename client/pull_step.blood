@@ -27,6 +27,7 @@ pub struct FolderJob {
 @derive(Copy, Eq)
 pub enum FolderErr {
     Offline
+    RateLimited
     AuthRequired
     Certificate
     Stale
@@ -36,6 +37,7 @@ pub enum FolderErr {
 pub fn FolderErr.wire(e: FolderErr) -> str {
     match e {
         .Offline => "Offline"
+        .RateLimited => "RateLimited"
         .AuthRequired => "AuthRequired"
         .Certificate => "Certificate"
         .Stale => "Stale"
@@ -1068,7 +1070,8 @@ fn pull_record_failure(mut sched: AutoSync, account: str, err: PullError, now_ms
         delay = wait_ms
     }
     if err.kind == .RateLimited {
-        let hold_ms = err.retry_after_ms ?? (PULL_RATE_LIMIT_DEFAULT_SECS * 1000)
+        let base_hold = err.retry_after_ms ?? (PULL_RATE_LIMIT_DEFAULT_SECS * 1000)
+        let hold_ms = if err.retry_after_ms is .Some(_) { base_hold } else { std.num.max<u64>(base_hold, delay) }
         let until = now_ms + hold_ms
         if until > sched.paces[idx].rate_limit_until_ms {
             sched.paces[idx].rate_limit_until_ms = until
@@ -1105,6 +1108,7 @@ priv enum ImapOutcome {
 
 priv fn folder_err_for(kind: post.TroubleKind, reason: post.TroubleReason) -> FolderErr {
     match kind {
+        .RateLimited => .RateLimited
         .SignIn => .AuthRequired
         .Certificate => .Certificate
         .Storage => .Storage
@@ -1118,7 +1122,15 @@ priv fn folder_err_for(kind: post.TroubleKind, reason: post.TroubleReason) -> Fo
 priv fn imap_record_outcome(mut db: sqlite.Db, mut sched: AutoSync, target: PullTarget,
                             account: str, login: SignIn, outcome: ImapOutcome, now_ms: u64)
     needs { sqlite.SqliteSys } {
-    let .Inbox { skip_meta } = target else { return }
+    let .Inbox { skip_meta } = target else {
+        // Folder pulls never overwrite inbox_trouble, but a server RateLimited applies to the
+        // whole account and must pause sibling folders and escalate bg cooldown (#245).
+        if outcome is .Failed { kind: .RateLimited, reason, closed: false } {
+            pull_record_failure(mut sched, account, PullError { kind: .RateLimited, reason }, now_ms)
+            folder_rate_limit_record(mut sched, account, now_ms)
+        }
+        return
+    }
     match outcome {
         .PausedYield => {
             // Due again at once: the others are asked first.
@@ -1132,7 +1144,8 @@ priv fn imap_record_outcome(mut db: sqlite.Db, mut sched: AutoSync, target: Pull
         .Failed { kind, reason, closed } => {
             if !closed {
                 let _ = try { pull_outcome(mut db, account.clone(), kind, reason, now_ms)?; () } catch { _ => () }
-                pull_record_err(mut sched, account, now_ms)
+                pull_record_failure(mut sched, account, PullError { kind, reason }, now_ms)
+                if kind == .RateLimited { folder_rate_limit_record(mut sched, account, now_ms) }
             }
         }
     }
@@ -1900,7 +1913,9 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
             let finished = !paused && idx >= changes.len() && ridx >= revisit.len()
             if !is_folder && pace_find(sched, account) is .Some(p) && p.nudged { relist = true }
             let slice_full = is_bg_folder && fetched >= AUTOSYNC_BG_FOLDER_ITEMS
-            if paused && !slice_full && (is_folder || sched.enabled) && !pull_listing_stale(listed_ms, relist, now_ms) {
+            // Keep the open IMAP connection and UID listing across background slices (parked)
+            // instead of closing and re-running UID FETCH 1:* every 128 messages (#245).
+            if paused && (is_folder || sched.enabled) && !pull_listing_stale(listed_ms, relist, now_ms) {
                 let flush_ok = try {
                     if batch.items.len() > 0 {
                         pull_items(mut db, batch, mut result)?
@@ -1925,13 +1940,15 @@ pub fn active_pull_step(mut db: sqlite.Db, mut active: ActivePull, mut sched: Au
                     let folder_end = if is_folder { FolderEnd.Failed { err: .Stale } } else { FolderEnd.None }
                     return PullStep { committed, done: true, folder_end }
                 }
-                if !is_bg_folder { fetched = 0 }
-                if other_due {
+                if !is_bg_folder || slice_full { fetched = 0 }
+                let yield_now = other_due || slice_full
+                if yield_now {
                     imap_record_outcome(mut db, mut sched, target, account, login, .PausedYield, now_ms)
                 }
                 if committed { target = pull_target_mark_progressed(move target) }
                 active_pull_replace(mut active, ActivePull.Imap { account, target, login, link, phase: .Fetching { place, stamp, reset, batch, size, changes, idx, revisit, ridx, end, result, fetched, listed_ms, relist } })
-                return PullStep { committed, done: other_due, parked: other_due }
+                let folder_end = if slice_full { FolderEnd.Paused } else { FolderEnd.None }
+                return PullStep { committed, done: yield_now, parked: yield_now, folder_end }
             }
             if finished || paused {
                 let save_ok = try {

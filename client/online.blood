@@ -574,6 +574,8 @@ pub fn open_folder_read_attempt(mut db: sqlite.Db, sessions: Vec<SignIn>, accoun
         provider.ProviderError.Gone => .Done { answer: "{\"err\":\"Stale\"}" }
         provider.ProviderError.Authorization => .Done { answer: "{\"err\":\"AuthRequired\"}" }
         provider.ProviderError.Tls => .Done { answer: "{\"err\":\"Certificate\"}" }
+        provider.ProviderError.Throttled | provider.ProviderError.RetryAfter { .. } => .Done { answer: "{\"err\":\"RateLimited\"}" }
+        provider.ProviderError.Provider { failure } => .Done { answer: if failure.kind is .RateLimited { "{\"err\":\"RateLimited\"}" } else { "{\"err\":\"Offline\"}" } }
         _ => .Done { answer: "{\"err\":\"Offline\"}" }
     }
 }

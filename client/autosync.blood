@@ -31,7 +31,8 @@ pub const AUTOSYNC_FLUSH_BACKOFF_MS: u64 = 30_000
 /// Delay between background IMAP folder slices and after an account's first `INBOX` sync.
 pub const AUTOSYNC_FOLDER_RESUME_MS: u64 = 2_000
 /// Periodic re-check cadence for already-synced non-`INBOX` IMAP folders.
-pub const AUTOSYNC_FOLDER_INTERVAL_MS: u64 = 300_000
+pub const AUTOSYNC_FOLDER_INTERVAL_MS: u64 = 1_800_000
+pub const AUTOSYNC_BG_RL_MAX_MS: u64 = 3_600_000
 /// Every Nth background folder pick selects the globally least-recently-attempted due folder
 /// across all tiers, synced states, and accounts so continuously due higher tiers cannot starve others.
 pub const AUTOSYNC_FOLDER_FAIR_EVERY: u64 = 4
@@ -116,6 +117,10 @@ pub struct AccountPace {
     rate_limit_until_ms: u64 = 0
     /// Duration of the active `rate_limit_until_ms` hold, used to rebase on backward clock jumps.
     rate_limit_ms: u64 = 0
+    /// Escalating cooldown for automatic background IMAP folder sync after RateLimited hits;
+    /// deliberately NOT cleared by an empty INBOX sync succeeding (#245).
+    bg_rl_hits: u32 = 0
+    bg_rl_until_ms: u64 = 0
     gmail_quota: QuotaBudget = QuotaBudget {}
     /// IMAP message keys whose read timed out, moved to the tail of the next Inbox pull (#202).
     deferred_keys: Vec<str> = []
@@ -217,6 +222,8 @@ fn pace_find(sched: AutoSync, account: str) -> Option<AccountPace> {
                 folder_fair_cursor: p.folder_fair_cursor,
                 rate_limit_until_ms: p.rate_limit_until_ms,
                 rate_limit_ms: p.rate_limit_ms,
+                bg_rl_hits: p.bg_rl_hits,
+                bg_rl_until_ms: p.bg_rl_until_ms,
                 gmail_quota: p.gmail_quota,
                 deferred_keys: p.deferred_keys.clone(),
             })
@@ -491,6 +498,9 @@ pub fn autosync_rebase_clock(mut sched: AutoSync, now_ms: u64) {
         let cap = std.num.max<u64>(sched.paces[i].rate_limit_until_ms, base_cap)
         if sched.paces[i].last_sync_ms > now_ms {
             sched.paces[i].last_sync_ms = now_ms
+        }
+        if sched.paces[i].bg_rl_until_ms > now_ms && sched.paces[i].bg_rl_until_ms - now_ms > AUTOSYNC_BG_RL_MAX_MS {
+            sched.paces[i].bg_rl_until_ms = now_ms + AUTOSYNC_BG_RL_MAX_MS
         }
         if sched.paces[i].inbox_listed_ms > now_ms {
             sched.paces[i].inbox_listed_ms = now_ms
@@ -1476,7 +1486,7 @@ pub fn autosync_next_wake(mut db: sqlite.Db, logins: Vec<SignIn>, sched: AutoSyn
                 let s_due = std.num.max<u64>(refresh_wait, std.num.max<u64>(sync_due_at(sched, account), quota_due))
                 at = min_nonzero(at, s_due)
                 if login.kind == "imap" {
-                    let f_due = autosync_folder_next_due(mut db, sched, account, refresh_wait, now)?
+                    let f_due = autosync_folder_next_due(mut db, sched, account, login.host, refresh_wait, now)?
                     at = min_nonzero(at, f_due)
                 }
             }
@@ -1568,6 +1578,33 @@ pub fn folder_pace_settle_existing(mut sched: AutoSync, account: str, folder: st
 }
 
 /// Record the outcome of one background IMAP folder slice. Never mutates `AccountPace` or `inbox_trouble`.
+pub fn bg_rl_backoff_ms(hits: u32) -> u64 {
+    match hits {
+        0 | 1 => 300_000
+        2 => 900_000
+        3 => 1_800_000
+        _ => AUTOSYNC_BG_RL_MAX_MS
+    }
+}
+
+pub fn folder_rate_limit_record(mut sched: AutoSync, account: str, now_ms: u64) {
+    let idx = pace_index(mut sched, account)
+    if sched.paces[idx].bg_rl_hits < 10 { sched.paces[idx].bg_rl_hits += 1 }
+    let until = now_ms + bg_rl_backoff_ms(sched.paces[idx].bg_rl_hits)
+    if until > sched.paces[idx].bg_rl_until_ms { sched.paces[idx].bg_rl_until_ms = until }
+}
+
+/// Skip redundant Gmail IMAP mirror folders during automatic background sync so multi-labeled
+/// mail is not downloaded 2-4x against Gmail's daily IMAP bandwidth quota (#245). On-demand
+/// opens when a user selects the folder (and explicitly assigned Archive folders) still work.
+pub fn autosync_bg_skip_gmail_mirror(host: str, f: post.ImapSyncFolder) -> bool {
+    if !host.eq_ignore_ascii_case("imap.gmail.com") && !host.eq_ignore_ascii_case("imap.googlemail.com") {
+        return false
+    }
+    if f.special_use == post.ImapSpecialUse.All && !f.assigned { return true }
+    f.remote.eq_ignore_ascii_case("[Gmail]/Important") || f.remote.eq_ignore_ascii_case("[Google Mail]/Important")
+}
+
 pub fn folder_pace_record(mut sched: AutoSync, account: str, folder: str, outcome: FolderSyncOutcome, now_ms: u64) {
     let idx = folder_pace_index(mut sched, account, folder)
     sched.folder_paces[idx].last_try_ms = now_ms
@@ -1575,6 +1612,10 @@ pub fn folder_pace_record(mut sched: AutoSync, account: str, folder: str, outcom
         .Done => {
             sched.folder_paces[idx].failures = 0
             sched.folder_paces[idx].next_ms = now_ms + AUTOSYNC_FOLDER_INTERVAL_MS
+            if pace_find(sched, account) is .Some(p) && p.bg_rl_hits > 0 && now_ms >= p.bg_rl_until_ms {
+                let pi = pace_index(mut sched, account)
+                sched.paces[pi].bg_rl_hits = 0
+            }
         }
         .Paused => {
             sched.folder_paces[idx].failures = 0
@@ -1644,7 +1685,7 @@ priv fn autosync_bg_login_ready(mut db: sqlite.Db, login: SignIn, sched: AutoSyn
     if login.kind != "imap" { return .None }
     let .Some(p) = pace_find(sched, login.account) else { return .None }
     if !p.inbox_listed || p.last_sync_ms == 0 { return .None }
-    if p.rate_limit_until_ms > now_ms { return .None }
+    if p.rate_limit_until_ms > now_ms || p.bg_rl_until_ms > now_ms { return .None }
     if login.oauth && login.secret == "" && login.next_refresh_ms > now_ms { return .None }
     if account_pull_blocked(mut db, sched, login.account)? { return .None }
     if account_remote_disabled(mut db, login.account)? { return .None }
@@ -1667,7 +1708,7 @@ pub fn autosync_bg_account_ready(mut db: sqlite.Db, logins: Vec<SignIn>, sched: 
     false
 }
 
-priv fn autosync_folder_next_due(mut db: sqlite.Db, sched: AutoSync, account: str,
+priv fn autosync_folder_next_due(mut db: sqlite.Db, sched: AutoSync, account: str, host: str,
                                  refresh_wait: u64, now_ms: u64) -> u64
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     let .Some(p) = pace_find(sched, account) else { return 0 }
@@ -1676,9 +1717,10 @@ priv fn autosync_folder_next_due(mut db: sqlite.Db, sched: AutoSync, account: st
     let at: u64 = 0
     let anchor_ms = if p.inbox_listed_ms > 0 { p.inbox_listed_ms } else { p.last_sync_ms }
     for f in post.imap_sync_folders(mut db, account)? {
-        if folder_tier_for(f.role) is .None { continue }
+        if folder_tier_for(f.role) is .None || autosync_bg_skip_gmail_mirror(host, f) { continue }
         let (f_due, _) = folder_due_at(sched, account, f, anchor_ms, now_ms)
-        let target = std.num.max<u64>(refresh_wait, std.num.max<u64>(p.rate_limit_until_ms, f_due))
+        let hold = std.num.max<u64>(p.rate_limit_until_ms, p.bg_rl_until_ms)
+        let target = std.num.max<u64>(refresh_wait, std.num.max<u64>(hold, f_due))
         at = min_nonzero(at, target)
     }
     at
@@ -1734,6 +1776,7 @@ pub fn autosync_pick_folder(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sche
             let fi = (f_start + f_off) % n_folders
             let f = folders[fi]
             let .Some(tier) = folder_tier_for(f.role) else { continue }
+            if autosync_bg_skip_gmail_mirror(logins[i].host, f) { continue }
             let (due_ms, last_try_ms) = folder_due_at(sched, account, f, inbox_anchor_ms, now_ms)
             if due_ms > now_ms { continue }
             let tr = tier.rank()
@@ -1794,10 +1837,15 @@ pub fn autosync_begin_bg_folder(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut 
         }
         .Done { answer } => {
             let err = bridge_folder_answer_err(answer)
+            let done_ms = std.num.max<u64>(end_ms, wall_ms())
+            if err == "RateLimited" {
+                pull_record_failure(mut sched, pick.account, PullError { kind: .RateLimited, reason: .RateLimited }, done_ms)
+                folder_rate_limit_record(mut sched, pick.account, done_ms)
+            }
             let outcome = if err == "" { FolderSyncOutcome.Done }
                 else if err == "Stale" { FolderSyncOutcome.Gone }
                 else { FolderSyncOutcome.Failed }
-            folder_pace_record(mut sched, pick.account, pick.folder, outcome, std.num.max<u64>(end_ms, wall_ms()))
+            folder_pace_record(mut sched, pick.account, pick.folder, outcome, done_ms)
             true
         }
     }

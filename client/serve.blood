@@ -218,8 +218,10 @@ priv fn server_owner(path: str, demo: bool, auto_online: bool, offline: bool, in
             }
             if step.parked {
                 if pull_folder is .Some(job) {
-                    active_pull_flush_and_drop(mut db, mut active)
-                    folder_pace_record(mut sched, job.account, job.folder, .Paused, wall_ms())
+                    if inbox_due {
+                        active_pull_flush_and_drop(mut db, mut active)
+                        folder_pace_record(mut sched, job.account, job.folder, .Paused, wall_ms())
+                    }
                 } else if active_pull_park(mut active, mut parked) is .Some(evicted) {
                     folder_pace_record(mut sched, evicted.account, evicted.folder, .Paused, wall_ms())
                 }

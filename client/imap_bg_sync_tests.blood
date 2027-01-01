@@ -592,7 +592,7 @@ test "background folder sync eligibility, priority, guards, and pace housekeepin
         autosync_rebase_clock(mut sched, 1_000)
         let .Some((next_ms, last_try, _)) = folder_pace_find(sched, "a", "All Mail") else { assert false; return }
         assert last_try == 1_000
-        assert next_ms <= 1_000 + autosync_backoff_ms(5)
+        assert next_ms <= 1_000 + std.num.max<u64>(AUTOSYNC_FOLDER_INTERVAL_MS, autosync_backoff_ms(5))
         autosync_drop_account(mut sched, "a")
         assert sched.folder_paces.len() == 0
     }
@@ -643,6 +643,11 @@ test "background folder sync rotates bounded slices newest-first and deduplicate
         assert active_pull_folder_job(active) is .Some(j) && j.folder == "Folders/alpha"
         let end_a1 = bg_drive_active(mut db, mut active, mut sched, rx, false)?
         assert end_a1 == .Paused
+        // Link and UID listing stay open for parking instead of closing and re-listing (#245).
+        assert !(active is .None)
+        let parked_a = ParkedPulls.none()
+        defer parked_pulls_close(move parked_a)
+        assert active_pull_park(mut active, mut parked_a) is .None
         assert active is .None
         folder_pace_record(mut sched, "a", "Folders/alpha", .Paused, wall_ms())
         let af1 = BgWireScript.fetches_for("Folders/alpha")
@@ -660,9 +665,9 @@ test "background folder sync rotates bounded slices newest-first and deduplicate
         assert end_b == .Done
         folder_pace_record(mut sched, "a", "Folders/beta", .Done, wall_ms())
 
-        // Next: resumes Folders/alpha and fetches only the remaining 12 UIDs (12..1).
+        // Next: resumes parked Folders/alpha (same link & listing) and fetches only the remaining 12 UIDs (12..1).
         BgWireScript.advance_ms(AUTOSYNC_FOLDER_RESUME_MS)
-        assert autosync_begin_bg_folder(mut db, mut logins, mut sched, "", wall_ms(), mut active)?
+        assert active_pull_resume_folder(mut db, mut active, mut parked_a, wall_ms()) is .Resumed
         assert active_pull_folder_job(active) is .Some(j) && j.folder == "Folders/alpha"
         let end_a2 = bg_drive_active(mut db, mut active, mut sched, rx, false)?
         assert end_a2 == .Done
@@ -1210,7 +1215,7 @@ test "future persisted synced_ms is rebased without a sliding horizon after back
 
         let sched = AutoSync { enabled: true, started_ms: now }
         pull_record_ok(mut sched, "a", "imap", false, false, now)
-        assert autosync_folder_next_due(mut db, sched, "a", 0, now)? == now + AUTOSYNC_FOLDER_INTERVAL_MS
+        assert autosync_folder_next_due(mut db, sched, "a", "", 0, now)? == now + AUTOSYNC_FOLDER_INTERVAL_MS
 
         // Fresh INBOX syncs mid-interval must NOT push the rebased deadline forward.
         BgWireScript.advance_ms(120_000)
@@ -2041,5 +2046,58 @@ test "server_owner replies to wake ticks immediately and serves cached reads dur
 
             }
         }
+    }
+}
+
+test "IMAP RateLimited propagates from folder and inbox stepped pulls with escalating bg cooldown and skips Gmail mirrors (#245)" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        post.init(mut db)?
+        let login = bg_seed_imap(mut db, "a")?
+        let sched = AutoSync { enabled: true, interval_ms: AUTOSYNC_INTERVAL_MS }
+        let t0: u64 = 1_000_000
+
+        // A stepped .Folder RateLimited sets account-wide rate_limit_until_ms AND bg_rl_until_ms
+        // without recording inbox_trouble.
+        let ft = PullTarget.Folder { name: "Archive", key: "k", scope: "", refreshed: false, restarts: 0, origin: .Background }
+        imap_record_outcome(mut db, mut sched, ft, "a", login, .Failed { kind: .RateLimited, reason: .RateLimited, closed: false }, t0)
+        assert post.account_trouble(mut db, "a")? is .None
+        let .Some(p1) = pace_find(sched, "a") else { assert false; return }
+        assert p1.rate_limit_until_ms == t0 + PULL_RATE_LIMIT_DEFAULT_SECS * 1000
+        assert p1.bg_rl_hits == 1 && p1.bg_rl_until_ms == t0 + 300_000
+        assert folder_err_for(.RateLimited, .RateLimited) == .RateLimited
+        assert FolderErr.RateLimited.wire() == "RateLimited"
+
+        // An empty INBOX succeeding 60s later resets failures, NOT the bg folder rate-limit cooldown.
+        let t1 = t0 + 61_000
+        pull_record_ok(mut sched, "a", "imap", false, false, t1)
+        let .Some(p2) = pace_find(sched, "a") else { assert false; return }
+        assert p2.failures == 0 && p2.bg_rl_hits == 1 && p2.bg_rl_until_ms == t0 + 300_000
+
+        // A stepped .Inbox RateLimited also propagates (not collapsed to .Other) and escalates bg_rl_until_ms.
+        let t2 = t0 + 301_000
+        let it = PullTarget.Inbox { skip_meta: false }
+        imap_record_outcome(mut db, mut sched, it, "a", login, .Failed { kind: .RateLimited, reason: .RateLimited, closed: false }, t2)
+        let .Some(p3) = pace_find(sched, "a") else { assert false; return }
+        assert p3.rate_limit_until_ms >= t2 + PULL_RATE_LIMIT_DEFAULT_SECS * 1000
+        assert p3.bg_rl_hits == 2 && p3.bg_rl_until_ms == t2 + 900_000
+
+        // Completing a bg folder after the cooldown expires clears bg_rl_hits.
+        folder_pace_record(mut sched, "a", "Sent", .Done, t2 + 900_000)
+        let .Some(p4) = pace_find(sched, "a") else { assert false; return }
+        assert p4.bg_rl_hits == 0
+
+        // Gmail mirror folders ([Gmail]/All Mail unless assigned, [Gmail]/Important) are skipped
+        // during automatic background sync on Gmail IMAP, never on generic IMAP.
+        let all_mail = post.ImapSyncFolder { key: "1", remote: "[Gmail]/All Mail", role: .Archive, special_use: .All, assigned: false, synced: false, resetting: false, synced_ms: 0 }
+        let all_assigned = post.ImapSyncFolder { assigned: true, ..all_mail.clone() }
+        let imp = post.ImapSyncFolder { key: "2", remote: "[Gmail]/Important", role: .Custom, special_use: .None, assigned: false, synced: false, resetting: false, synced_ms: 0 }
+        let sent = post.ImapSyncFolder { key: "3", remote: "[Gmail]/Sent Mail", role: .Sent, special_use: .None, assigned: false, synced: false, resetting: false, synced_ms: 0 }
+        assert autosync_bg_skip_gmail_mirror("imap.gmail.com", all_mail)
+        assert !autosync_bg_skip_gmail_mirror("imap.gmail.com", all_assigned)
+        assert autosync_bg_skip_gmail_mirror("IMAP.GOOGLEMAIL.COM", imp)
+        assert !autosync_bg_skip_gmail_mirror("imap.gmail.com", sent)
+        assert !autosync_bg_skip_gmail_mirror("imap.fastmail.com", all_mail)
     }
 }
