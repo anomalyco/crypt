@@ -337,13 +337,29 @@ priv fn ce_invitation(ev: ce_Event, cm: ce_CalMethod, mut zones: cal_Zones) -> O
     })
 }
 
+priv fn cal_method_announces(method: cal_Method) -> bool {
+    method == cal_Method.Absent || method == cal_Method.Request || method == cal_Method.Publish
+        || method == cal_Method.Cancel || method == cal_Method.Add
+}
+
 /// Every readable VEVENT of an iCalendar byte slice (at most `cal_MAX_EVENTS`); `[]` when `bytes`
 /// is over `cal_MAX_INPUT` or holds no readable event.
 pub fn cal_parse(bytes: [u8]) -> Vec<cal_Invitation> {
+    cal_parse_inner(bytes, false)
+}
+
+/// Like `cal_parse`, but skips non-announcing VCALENDAR blocks (such as `METHOD:REPLY`) without
+/// parsing their `VEVENT`s, `VTIMEZONE`s, or attendees.
+pub fn cal_parse_announcing(bytes: [u8]) -> Vec<cal_Invitation> {
+    cal_parse_inner(bytes, true)
+}
+
+priv fn cal_parse_inner(bytes: [u8], announcing_only: bool) -> Vec<cal_Invitation> {
     if bytes.len() > cal_MAX_INPUT { return [] }
     let stack: Vec<str> = []
     let methods: Vec<ce_CalMethod> = [ce_CalMethod { method: .Absent }]
     let cal: u64 = 0
+    let skip_cal: bool = false
     let events: Vec<ce_Event> = []
     let event: ce_Event = ce_Event {}
     let in_event: bool = false
@@ -367,14 +383,15 @@ pub fn cal_parse(bytes: [u8]) -> Vec<cal_Invitation> {
                     methods.push(ce_CalMethod { method: .Absent })
                 }
                 cal = methods.len() - 1
-            } else if comp == "VEVENT" && top_level && !in_event && events.len() < cal_MAX_EVENTS {
+                skip_cal = false
+            } else if !skip_cal && comp == "VEVENT" && top_level && !in_event && events.len() < cal_MAX_EVENTS {
                 event = ce_Event { calendar: cal, depth }
                 in_event = true
-            } else if comp == "VTIMEZONE" && top_level && !in_zone && raw_zones.len() < cal_MAX_ZONES {
+            } else if !skip_cal && comp == "VTIMEZONE" && top_level && !in_zone && raw_zones.len() < cal_MAX_ZONES {
                 zone = cal_RawZone {}
                 in_zone = true
                 zone_depth = depth
-            } else if (comp == "STANDARD" || comp == "DAYLIGHT") && !in_obs {
+            } else if !skip_cal && (comp == "STANDARD" || comp == "DAYLIGHT") && !in_obs {
                 if in_zone && zone_depth + 1 == depth && zone.obs.len() < cal_MAX_OBSERVANCES {
                     obs = cal_RawObs { daylight: comp == "DAYLIGHT" }
                     in_obs = true
@@ -416,10 +433,12 @@ pub fn cal_parse(bytes: [u8]) -> Vec<cal_Invitation> {
                     in_zone = false
                 } else if closed == "VCALENDAR" {
                     cal = 0
+                    skip_cal = false
                 }
             }
         } else {
             let depth: u64 = stack.len()
+            if skip_cal { continue }
             if in_event && event.depth == depth {
                 event.props.push(p)
             } else if in_obs && obs_depth == depth {
@@ -444,13 +463,32 @@ pub fn cal_parse(bytes: [u8]) -> Vec<cal_Invitation> {
                         ""
                     }
                     methods[cal] = ce_CalMethod { method: m, other }
+                    if announcing_only && !cal_method_announces(m) {
+                        skip_cal = true
+                    }
                 }
             }
         }
     }
+    if events.len() == 0 { return [] }
+    let kept: Vec<ce_Event> = if announcing_only {
+        let filtered: Vec<ce_Event> = []
+        for ev in move events {
+            let cm: ce_CalMethod = if ev.calendar < methods.len() {
+                methods[ev.calendar].clone()
+            } else {
+                ce_CalMethod { method: .Absent }
+            }
+            if cal_method_announces(cm.method) { filtered.push(ev) }
+        }
+        filtered
+    } else {
+        events
+    }
+    if kept.len() == 0 { return [] }
     let zones: cal_Zones = cal_zones_new(raw_zones)
     let out: Vec<cal_Invitation> = []
-    for ev in events {
+    for ev in kept {
         let cm: ce_CalMethod = if ev.calendar < methods.len() {
             methods[ev.calendar].clone()
         } else {

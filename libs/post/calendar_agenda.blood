@@ -63,47 +63,111 @@ priv fn cs_files(mut db: sqlite.Db, account: str) -> Vec<cs_File>
     files
 }
 
+priv fn cs_same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn cs_absorb_parsed(mut scan: cs_Scan, thread: str, message: str, date: i64, sender: str,
+                         part: str, subject: str, parsed: Vec<cal_Invitation>) {
+    let ordinal: u64 = 0
+    for inv in parsed {
+        let index: u64 = ordinal
+        ordinal += 1
+        if !cs_announces(inv.method) { continue }
+        if inv.summary.len() == 0 && !scan.subjects.contains(thread) {
+            scan.subjects.insert(thread.clone(), subject.clone())
+        }
+        scan.seen.push(cal_Seen {
+            thread: thread.clone(), message: message.clone(), date, part: part.clone(),
+            ordinal: index, organizer: cal_organizer_key(inv, sender),
+            instance: cal_instance(inv), cancelled: cal_cancelled(inv), inv: inv.clone(),
+        })
+    }
+}
+
 /// Read the events those files announce, each file's bytes only as its turn comes, within the
 /// bounds on files, bytes and events. The part and ordinal always name the original file and
 /// event, even after filtering.
-priv fn cs_scan(mut db: sqlite.Db, account: str) -> cs_Scan
+priv fn cs_scan(mut db: sqlite.Db, account: str, dedup_same_rid: bool) -> cs_Scan
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let scan: cs_Scan = cs_Scan { seen: [], subjects: Map.new(), truncated: false }
+    let count: u64 = 0
+    let used: u64 = 0
+    let prev_rid: i64 = -1
+    let prev_bytes: Vec<u8> = []
+    let prev_parsed: Vec<cal_Invitation> = []
+    if calendar_cache_ready(mut db)? {
+        let st = db.prepare("SELECT m.rid, m.thread, m.id, m.date, m.address, c.part, c.size, t.subject, c.data
+            FROM main.calendar_parts c
+            JOIN messages m ON m.rid = c.rid
+            JOIN threads t ON t.account = m.account AND t.id = m.thread
+            WHERE m.account = ?1 AND m.files > 0 AND c.size <= 1048576
+            AND EXISTS (SELECT 1 FROM placements p WHERE p.rid = m.rid AND p.mailbox = ?2)
+            ORDER BY m.date DESC, m.rid DESC, CAST(c.part AS INTEGER) LIMIT 4001")?
+        defer { let _ = try st.close() }
+        bind(mut st, [.Text(account.clone()), .Text(mailbox_id(account, "all"))])?
+        while st.step()? {
+            let size: u64 = st.u64(6)?
+            if count >= cs_MAX_FILES || size > cs_MAX_BYTES - used || scan.seen.len() >= cs_MAX_EVENTS {
+                scan.truncated = true
+                break
+            }
+            count += 1
+            used += size
+            let rid: i64 = st.int(0)?
+            let bytes: Vec<u8> = st.blob(8)?
+            if rid == prev_rid && cs_same_bytes(bytes, prev_bytes) {
+                if !dedup_same_rid && prev_parsed.len() > 0 {
+                    cs_absorb_parsed(mut scan, st.text(1)?, st.text(2)?, st.int(3)?, st.text(4)?, st.text(5)?, st.text(7)?, prev_parsed.clone())
+                }
+                continue
+            }
+            let parsed: Vec<cal_Invitation> = cal_parse_announcing(bytes)
+            prev_rid = rid
+            prev_bytes = move bytes
+            prev_parsed = if dedup_same_rid { [] } else { parsed.clone() }
+            if parsed.len() > 0 {
+                cs_absorb_parsed(mut scan, st.text(1)?, st.text(2)?, st.int(3)?, st.text(4)?, st.text(5)?, st.text(7)?, parsed)
+            }
+        }
+        return scan
+    }
     let files: Vec<cs_File> = cs_files(mut db, account)?
     let st = db.prepare("SELECT data FROM attachments WHERE rid = ?1 AND part = ?2")?
     defer { let _ = try st.close() }
-    let seen: Vec<cal_Seen> = []
-    let subjects: Map<str, str> = Map.new()
-    let truncated: bool = false
-    let count: u64 = 0
-    let used: u64 = 0
     for f in files {
-        if count >= cs_MAX_FILES || f.size > cs_MAX_BYTES - used || seen.len() >= cs_MAX_EVENTS {
-            truncated = true
+        if count >= cs_MAX_FILES || f.size > cs_MAX_BYTES - used || scan.seen.len() >= cs_MAX_EVENTS {
+            scan.truncated = true
             break
         }
         count += 1
         used += f.size
         st.bind_int(1, f.rid)?
         st.bind_text(2, f.part)?
-        let parsed: Vec<cal_Invitation> = []
-        if st.step()? { parsed = cal_parse(st.blob(0)?) }
+        let bytes: Vec<u8> = []
+        let has_blob: bool = st.step()?
+        if has_blob { bytes = st.blob(0)? }
         st.reset()?
-        let ordinal: u64 = 0
-        for inv in parsed {
-            let index: u64 = ordinal
-            ordinal += 1
-            if !cs_announces(inv.method) { continue }
-            if inv.summary.len() == 0 && !subjects.contains(f.thread) {
-                subjects.insert(f.thread.clone(), f.subject.clone())
+        if !has_blob { continue }
+        if f.rid == prev_rid && cs_same_bytes(bytes, prev_bytes) {
+            if !dedup_same_rid && prev_parsed.len() > 0 {
+                cs_absorb_parsed(mut scan, f.thread, f.message, f.date, f.sender, f.part, f.subject, prev_parsed.clone())
             }
-            seen.push(cal_Seen {
-                thread: f.thread.clone(), message: f.message.clone(), date: f.date, part: f.part.clone(),
-                ordinal: index, organizer: cal_organizer_key(inv, f.sender),
-                instance: cal_instance(inv), cancelled: cal_cancelled(inv), inv: inv.clone(),
-            })
+            continue
+        }
+        let parsed: Vec<cal_Invitation> = cal_parse_announcing(bytes)
+        prev_rid = f.rid
+        prev_bytes = move bytes
+        prev_parsed = if dedup_same_rid { [] } else { parsed.clone() }
+        if parsed.len() > 0 {
+            cs_absorb_parsed(mut scan, f.thread, f.message, f.date, f.sender, f.part, f.subject, parsed)
         }
     }
-    cs_Scan { seen, subjects, truncated }
+    scan
 }
 
 /// One version of an event often comes more than once: as a calendar body and as an attached
@@ -118,7 +182,7 @@ priv fn cs_same_version(a: cal_Seen, b: cal_Seen) -> bool {
 /// cannot be established as current.
 pub fn cs_event_current(mut db: sqlite.Db, account: str, message: str, part: str, ordinal: u64) -> bool
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let scan: cs_Scan = cs_scan(mut db, account)?
+    let scan: cs_Scan = cs_scan(mut db, account, false)?
     let groups: Map<str, Vec<u64>> = cal_groups(scan.seen)
     let current: Vec<bool> = cal_current(scan.seen, groups)
     for i in 0..scan.seen.len() {
@@ -235,15 +299,18 @@ priv fn cs_add_tick(mut db: sqlite.Db, account: str, event: cal_Seen, title: str
     if page.items.len() > 2 * cs_LIMIT { cs_trim(mut page) }
 }
 
-/// Expand the current meetings of one account. Pad the window by a day for nominal times,
-/// and look back by the meeting's duration for occurrences already under way.
-priv fn cs_gather(mut db: sqlite.Db, account: str, window: cs_Window, mut page: cs_Page)
+/// Expand the current meetings of one pre-scanned account. Pad the window by a day for nominal
+/// times, and look back by the meeting's duration for occurrences already under way.
+priv fn cs_gather_scan(mut db: sqlite.Db, account: str, scan: cs_Scan, window: cs_Window, mut page: cs_Page)
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let scan: cs_Scan = cs_scan(mut db, account)?
     if scan.truncated { page.more = true }
+    if scan.seen.len() == 0 { return }
     let groups: Map<str, Vec<u64>> = cal_groups(scan.seen)
     let current: Vec<bool> = cal_current(scan.seen, groups)
     let own: str = account_address(mut db, account)?
+    let identities: Vec<str> = cs_own_addresses(mut db, account, own)?
+    let aliases: Vec<str> = sender_alias_patterns(mut db, account)?
+    let has_rsvp: bool = cs_account_has_rsvp(mut db, account)?
     let from: i64 = window.start - cs_DAY
     let to: i64 = window.end + cs_DAY
     let index: u64 = 0
@@ -257,7 +324,7 @@ priv fn cs_gather(mut db: sqlite.Db, account: str, window: cs_Window, mut page: 
         if event.inv.end is .Some(e) { end = e.utc_ms }
         let series: Option<cal_Series> = cal_series(event.inv)
         if series is .None && end < from { continue }
-        let response: str = cs_effective(mut db, account, own, event.inv)?
+        let response: str = cs_effective_with(mut db, account, identities, aliases, has_rsvp, event.inv)?
         if response == "DECLINED" { continue }
         let tentative: bool = event.inv.status == "TENTATIVE" || response == "TENTATIVE"
         let duration: i64 = std.num.max<i64>(0, end - start.utc_ms)
@@ -274,6 +341,71 @@ priv fn cs_gather(mut db: sqlite.Db, account: str, window: cs_Window, mut page: 
             if overridden.contains(tick) { continue }
             cs_add_tick(mut db, account, event, title, tentative, window, tick, duration, mut page)?
         }
+    }
+}
+
+priv fn cs_gather(mut db: sqlite.Db, account: str, window: cs_Window, mut page: cs_Page)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let scan: cs_Scan = cs_scan(mut db, account, true)?
+    cs_gather_scan(mut db, account, scan, window, mut page)?
+}
+
+/// Single-pass scan over `main.calendar_parts` across all valid requested accounts, enforcing
+/// per-account file/byte/event caps identically to `cs_scan`.
+priv fn cs_gather_cached_all(mut db: sqlite.Db, valid: Map<str, bool>, window: cs_Window, mut page: cs_Page)
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT m.account, m.rid, m.thread, m.id, m.date, m.address, c.part, c.size, t.subject, c.data
+        FROM main.calendar_parts c
+        JOIN messages m ON m.rid = c.rid
+        JOIN threads t ON t.account = m.account AND t.id = m.thread
+        WHERE m.files > 0 AND c.size <= 1048576
+        AND EXISTS (SELECT 1 FROM placements p WHERE p.rid = m.rid AND p.mailbox = m.account || ':all')
+        ORDER BY m.account, m.date DESC, m.rid DESC, CAST(c.part AS INTEGER)")?
+    defer { let _ = try st.close() }
+    let cur_acct: str = ""
+    let scan: cs_Scan = cs_Scan { seen: [], subjects: Map.new(), truncated: false }
+    let count: u64 = 0
+    let used: u64 = 0
+    let prev_rid: i64 = -1
+    let prev_bytes: Vec<u8> = []
+    let ready_accts: Vec<(str, cs_Scan)> = []
+    while st.step()? {
+        let acct: str = st.text(0)?
+        if !valid.contains(acct) { continue }
+        if acct != cur_acct {
+            if cur_acct.len() > 0 {
+                let done_scan: cs_Scan = std.mem.replace(mut scan, cs_Scan { seen: [], subjects: Map.new(), truncated: false })
+                ready_accts.push((cur_acct.clone(), move done_scan))
+            }
+            cur_acct = acct
+            count = 0
+            used = 0
+            prev_rid = -1
+            prev_bytes = []
+        }
+        if scan.truncated { continue }
+        let size: u64 = st.u64(7)?
+        if count >= cs_MAX_FILES || size > cs_MAX_BYTES - used || scan.seen.len() >= cs_MAX_EVENTS {
+            scan.truncated = true
+            continue
+        }
+        count += 1
+        used += size
+        let rid: i64 = st.int(1)?
+        let bytes: Vec<u8> = st.blob(9)?
+        if rid == prev_rid && cs_same_bytes(bytes, prev_bytes) { continue }
+        let parsed: Vec<cal_Invitation> = cal_parse_announcing(bytes)
+        prev_rid = rid
+        prev_bytes = move bytes
+        if parsed.len() > 0 {
+            cs_absorb_parsed(mut scan, st.text(2)?, st.text(3)?, st.int(4)?, st.text(5)?, st.text(6)?, st.text(8)?, parsed)
+        }
+    }
+    if cur_acct.len() > 0 {
+        ready_accts.push((cur_acct, move scan))
+    }
+    for (acct, acct_scan) in move ready_accts {
+        cs_gather_scan(mut db, acct, acct_scan, window, mut page)?
     }
 }
 
@@ -319,14 +451,24 @@ pub fn cal_agenda(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out:
     if end <= start || end - start > cs_MAX_SPAN { fail invalid() }
     let window: cs_Window = cs_Window { start, end }
     let page: cs_Page = cs_Page {}
-    let visited: Map<str, bool> = Map.new()
+    let valid_order: Vec<str> = []
+    let valid: Map<str, bool> = Map.new()
     for account in accounts {
-        if visited.contains(account) { continue }
-        visited.insert(account.clone(), true)
+        if valid.contains(account) { continue }
         if !has_row(mut db, "SELECT 1 FROM accounts WHERE id = ?1
             AND (kind <> 'synthetic' OR NOT EXISTS (SELECT 1 FROM accounts WHERE kind <> 'synthetic'))",
             [.Text(account.clone())])? { continue }
-        cs_gather(mut db, account, window, mut page)?
+        valid.insert(account.clone(), true)
+        valid_order.push(account.clone())
+    }
+    if valid_order.len() > 0 {
+        if calendar_cache_ready(mut db)? {
+            cs_gather_cached_all(mut db, valid, window, mut page)?
+        } else {
+            for account in valid_order {
+                cs_gather(mut db, account, window, mut page)?
+            }
+        }
     }
     cs_trim(mut page)
     out.obj()

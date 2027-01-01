@@ -1495,6 +1495,7 @@ priv fn mig_rebuild_derived(mut dst: sqlite.Db) needs { sqlite.SqliteSys } fails
     // 5. Reseed count caches (message import uses INSERT OR REPLACE, which skips DELETE triggers
     //    without recursive_triggers), ensure ORG_VERSION = 2, and bump revision.
     if count_cache_ready(mut dst)? { reseed_count_cache(mut dst)? }
+    if calendar_cache_ready(mut dst)? { reseed_calendar_cache(mut dst)? }
     dst.exec("INSERT INTO meta (k, n) VALUES ('org', 2) ON CONFLICT (k) DO UPDATE SET n = max(n, 2);")?
     let _ = bump(mut dst)?
 }

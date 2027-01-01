@@ -728,6 +728,136 @@ fn count_cache_ready(mut db: sqlite.Db) -> bool needs { sqlite.SqliteSys } fails
     count_cache_state(mut db)? == .Ready
 }
 
+/// Trigger-maintained contiguous cache of calendar `.ics` / `text/calendar` attachment parts
+/// kept on schema 2 without bumping `SCHEMA_VERSION`, so `Agenda` and `Reader` invite previews
+/// avoid scanning multi-gigabyte non-calendar attachment BLOBs in `attachments`.
+priv const CALENDAR_CACHE_DDL: [(str, str, str, str); 4] = [
+    ("table", "calendar_parts", "calendar_parts", "CREATE TABLE calendar_parts (
+    rid INTEGER NOT NULL REFERENCES messages(rid) ON DELETE CASCADE,
+    part TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    PRIMARY KEY (rid, part)
+) WITHOUT ROWID"),
+    ("trigger", "calendar_parts_ai", "attachments", "CREATE TRIGGER calendar_parts_ai AFTER INSERT ON attachments
+WHEN NEW.size <= 1048576 AND (lower(trim(substr(NEW.mime, 1, instr(NEW.mime || ';', ';') - 1))) IN ('text/calendar', 'application/ics') OR lower(substr(NEW.name, -4)) = '.ics')
+BEGIN
+    INSERT OR REPLACE INTO calendar_parts (rid, part, size, data)
+    VALUES (NEW.rid, NEW.part, NEW.size, NEW.data);
+END"),
+    ("trigger", "calendar_parts_ad", "attachments", "CREATE TRIGGER calendar_parts_ad AFTER DELETE ON attachments
+BEGIN
+    DELETE FROM calendar_parts WHERE rid = OLD.rid AND part = OLD.part;
+END"),
+    ("trigger", "calendar_parts_au", "attachments", "CREATE TRIGGER calendar_parts_au AFTER UPDATE ON attachments
+BEGIN
+    DELETE FROM calendar_parts WHERE rid = OLD.rid AND part = OLD.part;
+    INSERT OR REPLACE INTO calendar_parts (rid, part, size, data)
+    SELECT NEW.rid, NEW.part, NEW.size, NEW.data
+    WHERE NEW.size <= 1048576 AND (lower(trim(substr(NEW.mime, 1, instr(NEW.mime || ';', ';') - 1))) IN ('text/calendar', 'application/ics') OR lower(substr(NEW.name, -4)) = '.ics');
+END"),
+]
+
+priv const SQL_CALENDAR_CACHE_OBJECTS: str =
+    "SELECT type, name, tbl_name, coalesce(sql, '') FROM main.sqlite_master WHERE (type IN ('table', 'view', 'index') AND name COLLATE NOCASE = 'calendar_parts') OR (type = 'trigger' AND name COLLATE NOCASE IN ('calendar_parts_ai', 'calendar_parts_ad', 'calendar_parts_au'))"
+
+priv fn calendar_cache_entry_matches(kind: str, name: str, tbl_name: str, sql: str) -> bool {
+    for entry in CALENDAR_CACHE_DDL {
+        let (ek, en, et, es) = entry
+        if kind == ek && name == en && tbl_name == et && sql == es { return true }
+    }
+    false
+}
+
+priv fn calendar_cache_state(mut db: sqlite.Db) -> CountCacheState needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare(SQL_CALENDAR_CACHE_OBJECTS)?
+    defer { let _ = try st.close() }
+    let matched: u64 = 0
+    let conflict: bool = false
+    let owned_trigger: bool = false
+    while st.step()? {
+        let kind = st.text(0)?
+        let name = st.text(1)?
+        let tbl_name = st.text(2)?
+        let sql = st.text(3)?
+        if calendar_cache_entry_matches(kind, name, tbl_name, sql) {
+            matched += 1
+            if kind == "trigger" { owned_trigger = true }
+        } else {
+            conflict = true
+        }
+    }
+    if conflict {
+        if owned_trigger { .ConflictArmed } else { .Conflict }
+    } else if matched == CALENDAR_CACHE_DDL.len() {
+        .Ready
+    } else {
+        .Incomplete
+    }
+}
+
+fn calendar_cache_ready(mut db: sqlite.Db) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    calendar_cache_state(mut db)? == .Ready
+}
+
+priv fn disarm_calendar_cache_triggers(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let owned: Vec<str> = []
+    {
+        let st = db.prepare(SQL_CALENDAR_CACHE_OBJECTS)?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            let kind = st.text(0)?
+            let name = st.text(1)?
+            let tbl_name = st.text(2)?
+            let sql = st.text(3)?
+            if kind == "trigger" && calendar_cache_entry_matches(kind, name, tbl_name, sql) {
+                owned.push(name)
+            }
+        }
+    }
+    for name in owned {
+        db.exec("DROP TRIGGER main.${name}")?
+    }
+}
+
+fn reseed_calendar_cache(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !calendar_cache_ready(mut db)? { return }
+    db.exec("DELETE FROM main.calendar_parts;
+        INSERT INTO main.calendar_parts (rid, part, size, data)
+        SELECT rid, part, size, data FROM main.attachments
+        WHERE size <= 1048576
+        AND (lower(trim(substr(mime, 1, instr(mime || ';', ';') - 1))) IN ('text/calendar', 'application/ics')
+             OR lower(substr(name, -4)) = '.ics');")?
+}
+
+priv fn ensure_calendar_cache(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    match calendar_cache_state(mut db)? {
+        .Ready | .Conflict => return
+        .ConflictArmed => {
+            disarm_calendar_cache_triggers(mut db)?
+            return
+        }
+        .Incomplete => {}
+    }
+    let missing: Vec<str> = []
+    {
+        let st = db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = ?1 AND name = ?2")?
+        defer { let _ = try st.close() }
+        for entry in CALENDAR_CACHE_DDL {
+            let (kind, name, _, sql) = entry
+            st.bind_text(1, kind)?
+            st.bind_text(2, name)?
+            let present: bool = st.step()?
+            st.reset()?
+            if !present { missing.push(count_cache_create_sql(kind, sql)) }
+        }
+    }
+    for sql in missing {
+        db.exec(sql)?
+    }
+    reseed_calendar_cache(mut db)?
+}
+
 /// Drops only our own exact-definition maintenance triggers from `main` so surviving cache
 /// triggers cannot mutate a colliding table, view, or index. Foreign triggers and all tables are
 /// left untouched. Must run inside the caller's write transaction.
@@ -815,6 +945,7 @@ priv fn backfill_partial_indexes(mut db: sqlite.Db) needs { sqlite.SqliteSys } f
         if marks.version == SCHEMA_VERSION {
             create_partial_indexes(mut db)?
             ensure_count_cache(mut db)?
+            ensure_calendar_cache(mut db)?
         }
         db.exec("COMMIT")?
     } catch {
@@ -878,6 +1009,7 @@ priv fn schema_bring_up(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sq
     if version == 1 { upgrade_to_2(mut db)? }
     create_partial_indexes(mut db)?
     ensure_count_cache(mut db)?
+    ensure_calendar_cache(mut db)?
 }
 
 /// Makes an empty database this store, brings a store an older build wrote up to this schema,
@@ -914,7 +1046,10 @@ priv fn open_mail_schema(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { s
         schema_check(marks)?
         if marks.version == SCHEMA_VERSION {
             let cache_state = count_cache_state(mut db)?
-            if missing_partial_indexes(mut db)?.len() > 0 || cache_state == .Incomplete || cache_state == .ConflictArmed {
+            let cal_state = calendar_cache_state(mut db)?
+            if missing_partial_indexes(mut db)?.len() > 0
+                || cache_state == .Incomplete || cache_state == .ConflictArmed
+                || cal_state == .Incomplete || cal_state == .ConflictArmed {
                 backfill_partial_indexes(mut db)?
             }
             return

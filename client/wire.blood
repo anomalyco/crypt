@@ -532,6 +532,7 @@ pub fn wire_is_read(kind: ReqKind) -> bool {
         | .TaskPage { .. } | .FolderRead { .. } | .DraftRows { .. } | .Discover { .. }
         | .LaterPage { .. } | .LaterNames { .. } | .Files { .. } | .Look { .. }
         | .Beacon { .. } | .Jump { .. } | .DateJump { .. } | .Know { .. }
+        | .Meet { ask: .Agenda { .. } }
         | .ExportVcard | .PickSearch { .. } | .Find { .. } | .GetDraft { .. }
         | .ContinueDraft { .. } => true
         _ => false
@@ -589,7 +590,7 @@ pub fn wire_drop_reads(mut s: Shell) {
 
 /// Pure read-only commands eligible for the concurrent read-only SQLite snapshot lane.
 pub fn req_is_snapshot_read(kind: ReqKind) -> bool {
-    kind is .Reader { .. } | .FindHere { .. } | .View { .. } | .Find { ask: .Body { .. } }
+    kind is .Reader { .. } | .FindHere { .. } | .View { .. } | .Find { ask: .Body { .. } } | .Meet { ask: .Agenda { .. } }
 }
 
 /// Whether `kind` may run on the concurrent read-only snapshot lane in `s`'s current state.
@@ -611,12 +612,14 @@ pub fn req_is_local_write(kind: ReqKind) -> bool {
 
 /// Whether local write `write` must serialize ahead of snapshot read `read`. A single-thread
 /// `.Mail` edit (such as automatic mark-as-read on the previous email) blocks `.View` and reads
-/// of that same conversation, but never locks out opening a different cached thread (#246).
+/// of that same conversation, but never locks out opening a different cached thread (#246) or
+/// refreshing Agenda on pure read/star toggles (#249).
 fn wire_write_blocks_read(write: ReqKind, read: ReqKind) -> bool {
     if !req_is_local_write(write) { return false }
-    if write is .Mail { key: wk, .. } {
+    if write is .Mail { key: wk, verb, .. } {
         return match read {
             .Reader { key } | .FindHere { key } | .Find { ask: .Body { key, .. } } => wk.same(key)
+            .Meet { ask: .Agenda { .. } } => !(verb is .Read { .. } | .Star { .. })
             _ => true
         }
     }
@@ -638,6 +641,7 @@ fn wire_same_snapshot_kind(a: ReqKind, b: ReqKind) -> bool {
         .View { .. } => b is .View { .. }
         .Find { ask: .Body { key: ka, message: ma } } =>
             b is .Find { ask: .Body { key: kb, message: mb } } && ka.same(kb) && ma == mb
+        .Meet { ask: .Agenda { .. } } => b is .Meet { ask: .Agenda { .. } }
         _ => false
     }
 }
@@ -666,7 +670,7 @@ fn wire_pick_read_index(s: Shell) -> Option<u64> {
         if wire_read_blocked_by_writes(s, kind) { continue }
         if s.net.flying is .Some(f) && wire_same_snapshot_kind(f.kind, kind) { continue }
         match kind {
-            .Reader { .. } | .FindHere { .. } | .Find { ask: .Body { .. } } => return .Some(i)
+            .Reader { .. } | .FindHere { .. } | .Find { ask: .Body { .. } } | .Meet { ask: .Agenda { .. } } => return .Some(i)
             .View { .. } => if !(needs_dir && dir_ahead) && first_view is .None { first_view = .Some(i) }
             _ => ()
         }
@@ -731,7 +735,7 @@ fn wire_pick_index(s: Shell, defer_snapshots: bool) -> Option<u64> {
         if deferred && req_is_local_write(kind) { return first }
         if first is .None { first = .Some(i) }
         match kind {
-            .Reader { .. } | .FindHere { .. } | .Hydrate { .. } | .Find { ask: .Body { .. } } => {
+            .Reader { .. } | .FindHere { .. } | .Hydrate { .. } | .Find { ask: .Body { .. } } | .Meet { ask: .Agenda { .. } } => {
                 if s.net.ro_flying is .Some(ro) && wire_conflicts_with_ro(ro.kind, kind) {
                     return first
                 }

@@ -14,10 +14,16 @@ priv struct cs_Event {
 /// UIDs have no such identity. Keep different methods, sequences and instances apart.
 priv fn cs_events(mut db: sqlite.Db, rid: i64) -> Vec<cs_Event>
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let st = db.prepare("SELECT part, data FROM attachments WHERE rid = ?1 AND size <= 1048576
-        AND (lower(trim(substr(mime, 1, instr(mime || ';', ';') - 1))) IN ('text/calendar', 'application/ics')
-             OR lower(substr(name, -4)) = '.ics')
-        ORDER BY CAST(part AS INTEGER) LIMIT 16")?
+    let sql: str = if calendar_cache_ready(mut db)? {
+        "SELECT part, data FROM main.calendar_parts WHERE rid = ?1 AND size <= 1048576
+         ORDER BY CAST(part AS INTEGER) LIMIT 16"
+    } else {
+        "SELECT part, data FROM attachments WHERE rid = ?1 AND size <= 1048576
+         AND (lower(trim(substr(mime, 1, instr(mime || ';', ';') - 1))) IN ('text/calendar', 'application/ics')
+              OR lower(substr(name, -4)) = '.ics')
+         ORDER BY CAST(part AS INTEGER) LIMIT 16"
+    }
+    let st = db.prepare(sql)?
     defer { let _ = try st.close() }
     st.bind_int(1, rid)?
     let events: Vec<cs_Event> = []
@@ -213,7 +219,7 @@ priv fn cs_changed(inv: cal_Invitation, marker: cs_Marker) -> Vec<str> {
 }
 
 /// Every address that belongs to the account: its primary and verified senders.
-priv fn cs_own_addresses(mut db: sqlite.Db, account: str, primary: str) -> Vec<str>
+fn cs_own_addresses(mut db: sqlite.Db, account: str, primary: str) -> Vec<str>
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
     let own: Vec<str> = []
     if primary.len() > 0 { own.push(primary.clone()) }
@@ -221,6 +227,13 @@ priv fn cs_own_addresses(mut db: sqlite.Db, account: str, primary: str) -> Vec<s
         if address.len() > 0 && !own.contains(address) { own.push(address.clone()) }
     }
     own
+}
+
+/// Whether `account` has any active RSVP submission in `outbox`.
+fn cs_account_has_rsvp(mut db: sqlite.Db, account: str) -> bool
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    has_row(mut db, "SELECT 1 FROM outbox WHERE account = ?1 AND state NOT IN ('canceled', 'rejected') AND draft >= 'rsvp-' AND draft < 'rsvp.'",
+        [.Text(account.clone())])?
 }
 
 /// The first guest addressed at this account, never the message's To or the organizer.
@@ -235,18 +248,28 @@ priv fn cs_guest(inv: cal_Invitation, own: Vec<str>, aliases: Vec<str>) -> Optio
     .None
 }
 
+/// Effective PARTSTAT using preloaded per-account identities, aliases, and RSVP presence.
+fn cs_effective_with(mut db: sqlite.Db, account: str, identities: Vec<str>, aliases: Vec<str>,
+                     has_rsvp: bool, inv: cal_Invitation) -> str
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if has_rsvp {
+        let kept: Option<cs_Kept> = cs_kept(mut db, account, inv)?
+        if kept is .Some(k) {
+            let changed: Vec<str> = cs_changed(inv, k.marker)
+            if changed.len() == 0 { return cal_partstat_text(k.marker.answer, "") }
+        }
+    }
+    let .Some(guest) = cs_guest(inv, identities, aliases) else { return "" }
+    cal_partstat_text(guest.partstat, guest.partstat_other)
+}
+
 /// The agenda's effective PARTSTAT: a standing answer takes precedence over the file.
 pub fn cs_effective(mut db: sqlite.Db, account: str, own: str, inv: cal_Invitation) -> str
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
-    let kept: Option<cs_Kept> = cs_kept(mut db, account, inv)?
-    if kept is .Some(k) {
-        let changed: Vec<str> = cs_changed(inv, k.marker)
-        if changed.len() == 0 { return cal_partstat_text(k.marker.answer, "") }
-    }
     let identities: Vec<str> = cs_own_addresses(mut db, account, own)?
     let aliases: Vec<str> = sender_alias_patterns(mut db, account)?
-    let .Some(guest) = cs_guest(inv, identities, aliases) else { return "" }
-    cal_partstat_text(guest.partstat, guest.partstat_other)
+    let has_rsvp: bool = cs_account_has_rsvp(mut db, account)?
+    cs_effective_with(mut db, account, identities, aliases, has_rsvp, inv)?
 }
 
 /// A text fact with null for absence.
