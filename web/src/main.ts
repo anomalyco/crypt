@@ -504,6 +504,7 @@ function resetSearchState(): void {
 async function loadView(opts: { more?: boolean; quiet?: boolean; preserveScroll?: boolean } = {}): Promise<void> {
   const { more = false, quiet = false, preserveScroll = false } = opts
   const epoch = ++state.epoch
+  const viewEpoch = more && state.view ? state.view.epoch : epoch
   if (more) state.loadingMore = true
   else {
     state.loadingMore = false
@@ -532,7 +533,7 @@ async function loadView(opts: { more?: boolean; quiet?: boolean; preserveScroll?
             more: false,
             open: [],
           },
-          epoch,
+          epoch: viewEpoch,
           after,
           limit: PAGE_LIMIT,
           at_revision: null,
