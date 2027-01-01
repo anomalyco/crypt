@@ -32,6 +32,7 @@ import type {
   DraftRowData,
   MessageAttachment,
   PaletteMode,
+  ReaderPage,
   ReaderWithBodiesData,
   RichBodyData,
   SearchPageData,
@@ -447,6 +448,9 @@ function enterLogin(error = ""): void {
   state.listError = ""
   viewNeedsReload = false
   viewNeedsQuietReload = false
+  readerIsTail = false
+  readerRefreshPending = false
+  readerSeq += 1
   state.epoch += 1
   state.palette = { kind: "closed" }
   state.settingsOpen = false
@@ -664,11 +668,36 @@ function scheduleRefresh(): void {
   }, 300)
 }
 
+let readerIsTail = false
+let readerRefreshPending = false
+
+function isSameReader(key: ConvKey, seq?: number): boolean {
+  if (seq !== undefined && seq !== readerSeq) return false
+  return !!state.reader && state.reader.key.account === key.account && state.reader.key.id === key.id
+}
+
+async function fetchLatestReader(
+  key: ConvKey,
+  preferTail: boolean,
+): Promise<{ page: ReaderPage; bodies: Array<[string, RichBodyData | null]>; tail: boolean }> {
+  if (!preferTail) {
+    const ans = await cmd<{ ReaderWithBodies: ReaderWithBodiesData }>({
+      ReaderWithBodies: { key, after: null, bodies: null },
+    })
+    const { page, bodies } = ans.ReaderWithBodies
+    if (!page.next) return { page, bodies: bodies || [], tail: false }
+  }
+  const tailAns = await cmd<{ Reader: ReaderPage }>({ ReaderTail: { key } })
+  return { page: tailAns.Reader, bodies: [], tail: true }
+}
+
 async function openConversation(key: ConvKey): Promise<void> {
   const threads = visibleThreads()
   const idx = threads.findIndex((t) => t.key.account === key.account && t.key.id === key.id)
   const total = state.searchQuery !== null ? state.searchTotal : (state.view?.count.total ?? threads.length)
   const seq = ++readerSeq
+  readerIsTail = false
+  readerRefreshPending = false
 
   state.screen = "reader"
   state.foldersOpen = false
@@ -692,11 +721,9 @@ async function openConversation(key: ConvKey): Promise<void> {
   render(getSkin(state.prefs.layout).hasSplitPane ? { list: true } : false)
 
   try {
-    const ans = await cmd<{ ReaderWithBodies: ReaderWithBodiesData }>({
-      ReaderWithBodies: { key, after: null, bodies: null },
-    })
-    if (seq !== readerSeq || !state.reader) return
-    const { page, bodies } = ans.ReaderWithBodies
+    const { page, bodies, tail } = await fetchLatestReader(key, false)
+    if (!isSameReader(key, seq) || !state.reader) return
+    readerIsTail = tail
     if (page.revision >= state.revision) state.revision = page.revision
     state.reader.page = page
     state.reader.loading = false
@@ -734,23 +761,46 @@ async function openConversation(key: ConvKey): Promise<void> {
   }
 }
 
-async function refreshReader(key: ConvKey): Promise<void> {
-  if (!state.reader || state.reader.key.account !== key.account || state.reader.key.id !== key.id) return
+async function refreshReader(key: ConvKey, opts: { resetHistory?: boolean } = {}): Promise<void> {
+  if (!isSameReader(key) || !state.reader) return
+  if (state.reader.loadingEarlier) {
+    readerRefreshPending = true
+    return
+  }
+  const seq = readerSeq
   try {
-    const ans = await cmd<{ ReaderWithBodies: ReaderWithBodiesData }>({
-      ReaderWithBodies: { key, after: null, bodies: null },
-    })
-    if (!state.reader || state.reader.key.account !== key.account || state.reader.key.id !== key.id) return
-    const { page, bodies } = ans.ReaderWithBodies
+    const { page, bodies, tail } = await fetchLatestReader(key, readerIsTail)
+    if (!isSameReader(key, seq) || !state.reader) return
+    if (state.reader.loadingEarlier) {
+      readerRefreshPending = true
+      return
+    }
     if (page.revision >= state.revision) state.revision = page.revision
+    const prev = state.reader.page
+    if (!opts.resetHistory && tail && prev && prev.messages.length > 0 && page.messages.length > 0) {
+      const firstId = page.messages[0].header.id
+      const overlap = prev.messages.findIndex((m) => m.header.id === firstId)
+      if (overlap > 0) {
+        const tailIds = new Set(page.messages.map((m) => m.header.id))
+        const older = prev.messages.slice(0, overlap).filter((m) => !tailIds.has(m.header.id))
+        page.messages = [...older, ...page.messages]
+        page.earlier = prev.earlier
+      }
+    }
+    readerIsTail = tail
     state.reader.page = page
-    for (const [mid, rich] of bodies || []) {
+    for (const [mid, rich] of bodies) {
       if (rich?.html) state.reader.bodies.set(mid, rich.html)
     }
     if (page.messages.length > 0) {
       state.reader.expanded.add(page.messages[page.messages.length - 1].header.id)
     }
     render(true)
+    for (const m of page.messages) {
+      if (state.reader.expanded.has(m.header.id)) {
+        void ensureMessageBody(key, m.header.id)
+      }
+    }
   } catch {
     // Ignore background reader refresh error
   }
@@ -784,7 +834,7 @@ async function ensureMessageBody(key: ConvKey, messageId: string): Promise<void>
       const ans = await cmd<{ RichBody: RichBodyData }>({
         RichBody: { key, message: messageId },
       })
-      if (state.reader && state.reader.key.id === key.id && ans?.RichBody?.html) {
+      if (isSameReader(key) && state.reader && ans?.RichBody?.html) {
         state.reader.bodies.set(messageId, ans.RichBody.html)
         render(true)
       }
@@ -1025,10 +1075,10 @@ async function resolveTargetForReply(
     return null
   }
   try {
-    const ans = await cmd<{ ReaderWithBodies: ReaderWithBodiesData }>({
-      ReaderWithBodies: { key: cursorThread.key, after: null, bodies: null },
+    const ans = await cmd<{ Reader: ReaderPage }>({
+      ReaderTail: { key: cursorThread.key },
     })
-    const msgs = ans.ReaderWithBodies.page.messages
+    const msgs = ans.Reader.messages
     const last = msgs[msgs.length - 1]
     if (!last) return null
     return { account: cursorThread.key.account, parent: last.header.id }
@@ -1460,27 +1510,40 @@ const actions: Actions = {
   async loadEarlierMessages() {
     const r = state.reader
     if (!r?.page?.earlier || r.loadingEarlier) return
+    const key = r.key
+    const before = r.page.earlier
+    const seq = readerSeq
     r.loadingEarlier = true
     render(true)
     try {
-      const ans = await cmd<{ ReaderWithBodies: ReaderWithBodiesData }>({
-        ReaderWithBodies: { key: r.key, after: r.page.earlier, bodies: null },
+      const ans = await cmd<{ Reader: ReaderPage }>({
+        ReaderEarlier: { key, before },
       })
-      if (!state.reader || state.reader.key.id !== r.key.id || !state.reader.page) return
-      const prev = ans.ReaderWithBodies
+      if (!isSameReader(key, seq) || !state.reader?.page) return
+      const prev = ans.Reader
+      if (prev.revision >= state.revision) state.revision = prev.revision
       const seen = new Set(state.reader.page.messages.map((m) => m.header.id))
-      const added = prev.page.messages.filter((m) => !seen.has(m.header.id))
+      const added = prev.messages.filter((m) => !seen.has(m.header.id))
       state.reader.page.messages = [...added, ...state.reader.page.messages]
-      state.reader.page.earlier = prev.page.earlier
-      for (const [mid, rich] of prev.bodies || []) {
-        if (rich?.html) state.reader.bodies.set(mid, rich.html)
-      }
+      state.reader.page.earlier = prev.earlier
       state.reader.loadingEarlier = false
       render(true)
     } catch (err) {
-      if (state.reader) state.reader.loadingEarlier = false
+      if (!isSameReader(key, seq) || !state.reader) return
+      state.reader.loadingEarlier = false
+      if (err instanceof CommandFault && isStaleFault(err.fault)) {
+        readerRefreshPending = false
+        await refreshReader(key, { resetHistory: true })
+        if (isSameReader(key, seq)) showToast("Conversation changed. Reloaded latest messages.")
+        return
+      }
       handleError(err, "Couldn't load earlier messages.")
       render(true)
+    } finally {
+      if (isSameReader(key, seq) && state.reader && !state.reader.loadingEarlier && readerRefreshPending) {
+        readerRefreshPending = false
+        void refreshReader(key)
+      }
     }
   },
 

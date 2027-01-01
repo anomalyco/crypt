@@ -262,6 +262,7 @@ export interface RichBodyData {
 
 export interface ReaderPage {
   earlier: string | null
+  next?: string | null
   failure: string | null
   failed: number
   ready: number
