@@ -1073,7 +1073,7 @@ async function closeComposeFlow(): Promise<boolean> {
     if (state.compose !== c) return false
     saved = true
   }
-  if (state.compose !== c) return false
+  if (state.compose !== c || c.sending) return false
   const ret = c.returnTo
   state.compose = null
   state.screen = ret === "reader" && state.reader ? "reader" : "list"
@@ -1249,11 +1249,14 @@ const actions: Actions = {
     }
   },
 
-  runSearch(query: string) {
+  async runSearch(query: string) {
     const q = query.trim()
     if (!q) {
       actions.exitSearch()
       return
+    }
+    if (state.compose) {
+      if (!(await closeComposeFlow())) return
     }
     state.screen = "list"
     state.reader = null
