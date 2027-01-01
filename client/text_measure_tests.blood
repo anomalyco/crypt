@@ -631,3 +631,110 @@ test "Folders sheet customization renders favorites and hidden rows, preserves k
     kt_key(mut scene, mut spy, .Char { ch: '3' }, shifted())
     assert spy.sent.len() == 1 && spy.sent[0] is .PlacePick { index: 1 }
 }
+
+test "Docked sidebar filters Gmail Important, honors folder prefs, and ranks non-empty folders first" {
+    let s = Shell {}
+    s.dir.loaded = true
+    s.dir.accounts = [
+        Account { id: "a", name: "Work", folders: true, imap: true },
+        Account { id: "b", name: "Personal", folders: true, imap: true },
+    ]
+    s.dir.places = [
+        Place { id: "@inboxes", name: "Inbox", unified: true, role: "inbox" },
+        Place { id: "@trash", name: "Trash", unified: true, role: "trash" },
+        Place { id: "a:inbox", account: "a", name: "Inbox", role: "inbox" },
+        Place { id: "b:inbox", account: "b", name: "Inbox", role: "inbox" },
+        Place { id: "a:imp", account: "a", name: "[Gmail]/Important", role: "custom", unread: 9, total: 90 },
+        Place { id: "b:imp", account: "b", name: "[Google Mail]/Important", role: "custom", unread: 5, total: 50 },
+        Place { id: "a:empty1", account: "a", name: "Empty 1", role: "custom", total: 0 },
+        Place { id: "a:empty2", account: "a", name: "Empty 2", role: "custom", total: 0 },
+        Place { id: "a:empty3", account: "a", name: "Empty 3", role: "custom", total: 0 },
+        Place { id: "a:empty4", account: "a", name: "Empty 4", role: "custom", total: 0 },
+        Place { id: "a:empty5", account: "a", name: "Empty 5", role: "custom", total: 0 },
+        Place { id: "a:empty6", account: "a", name: "Empty 6", role: "custom", total: 0 },
+        Place { id: "a:empty7", account: "a", name: "Empty 7", role: "custom", total: 0 },
+        Place { id: "a:empty8", account: "a", name: "Empty 8", role: "custom", total: 0 },
+        Place { id: "a:read1", account: "a", name: "Archive Mail", role: "custom", total: 12 },
+        Place { id: "b:unread1", account: "b", name: "Receipts", role: "custom", unread: 2, total: 20 },
+        Place { id: "b:pinned", account: "b", name: "VIP", role: "custom", total: 0 },
+        Place { id: "a:pinned2", account: "a", name: "Projects", role: "custom", total: 4 },
+    ]
+    s.list.scope = "@inboxes"
+
+    // Default: Gmail Important mirrors are hidden; non-empty folders rank above empty ones.
+    let nav0 = leftnav_list(s)
+    assert nav0.labels.len() == NAV_SHOWN
+    let has_imp = false
+    let has_read = false
+    let has_unread = false
+    for r in nav0.labels {
+        if r.id == "a:imp" || r.id == "b:imp" { has_imp = true }
+        if r.id == "a:read1" { has_read = true }
+        if r.id == "b:unread1" { has_unread = true }
+    }
+    assert !has_imp && has_read && has_unread
+
+    // Pinned favorites stay at the top in user order; hidden places and collapsed accounts are filtered.
+    s.prefs.folders_favorites = ["b:pinned", "a:pinned2"]
+    s.prefs.folders_hidden = ["@trash", "a:read1"]
+    s.prefs.folders_collapsed = ["b"]
+    let nav1 = leftnav_list(s)
+    assert nav1.places.len() == 1 && nav1.places[0].id == "@inboxes"
+    assert nav1.labels.len() == NAV_SHOWN
+    assert nav1.labels[0].id == "b:pinned" && nav1.labels[1].id == "a:pinned2"
+    let saw_hidden = false
+    let saw_collapsed_unpinned = false
+    for r in nav1.labels {
+        if r.id == "a:read1" { saw_hidden = true }
+        if r.id == "b:unread1" { saw_collapsed_unpinned = true }
+    }
+    assert !saw_hidden && !saw_collapsed_unpinned
+
+    // Explicitly pinning or opening Gmail Important keeps it visible.
+    s.list.scope = "a:imp"
+    let nav2 = leftnav_list(s)
+    let saw_active_imp = false
+    for r in nav2.labels { if r.id == "a:imp" && r.current { saw_active_imp = true } }
+    assert saw_active_imp
+    s.list.scope = "@inboxes"
+    s.prefs.folders_favorites.push("b:imp")
+    let nav3 = leftnav_list(s)
+    assert nav3.labels[2].id == "b:imp"
+}
+
+test "Docked sidebar Folders section collapses, expands, and persists cleanly" {
+    let a = fsheet_sample()
+    a.s.vw = 1100.0
+    a.s.folders_open = false
+    a.s.prefs.sidebar = true
+    a.s.dir.accounts = [Account { id: "a", name: "Work", folders: true, imap: true }]
+    a.s.dir.places = [
+        Place { id: "@inboxes", name: "Inbox", unified: true, role: "inbox" },
+        Place { id: "a:inbox", account: "a", name: "Inbox", role: "inbox" },
+        Place { id: "a:f1", account: "a", name: "Projects", role: "custom", total: 5 },
+    ]
+    a.s.list.scope = "@inboxes"
+    assert !prefs_encode(a.s.prefs).contains("sidebar_folders_collapsed")
+
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Act>(NODE_CAP, a.s.vw, a.s.vh)
+    w.prefer(.Instant)
+    let _ = w.step(a, mut sh, ui.OutlineText {})
+    assert fsheet_has_text(w, "Folders") && fsheet_has_text(w, "Projects")
+
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.ToggleFolders })
+    assert a.s.prefs.sidebar_folders_collapsed
+    let restored = Prefs {}
+    prefs_decode_value(mut restored, json_value(prefs_encode(a.s.prefs)))
+    assert restored.sidebar_folders_collapsed
+
+    w.invalidate()
+    let _ = w.step(a, mut sh, ui.OutlineText {})
+    assert fsheet_has_text(w, "Folders") && !fsheet_has_text(w, "Projects")
+
+    let _ = reduce(mut a.s, Act.Nav { act: NavAct.ToggleFolders })
+    assert !a.s.prefs.sidebar_folders_collapsed && !prefs_encode(a.s.prefs).contains("sidebar_folders_collapsed")
+    w.invalidate()
+    let _ = w.step(a, mut sh, ui.OutlineText {})
+    assert fsheet_has_text(w, "Folders") && fsheet_has_text(w, "Projects")
+}

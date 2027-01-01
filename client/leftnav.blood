@@ -60,6 +60,8 @@ pub enum NavAct {
     FolderJunkCounts
     /// "More labels" and "Fewer labels".
     All
+    /// Collapse or expand the sidebar's Folders/Labels section.
+    ToggleFolders
     /// A place's row pressed beside a message being written: the message is put away as Escape
     /// puts it away, then the place at `index` is gone to as from the folders (`Act.PlacePick`).
     Go { index: u64 }
@@ -188,6 +190,7 @@ pub fn leftnav_reduce(mut s: Shell, act: NavAct) -> Cmd<Act> {
         .FolderHints => { s.prefs.folders_hide_hints = !s.prefs.folders_hide_hints }
         .FolderJunkCounts => { s.prefs.folders_hide_junk_counts = !s.prefs.folders_hide_junk_counts }
         .All => { s.prefs.sidebar_all = !s.prefs.sidebar_all }
+        .ToggleFolders => { s.prefs.sidebar_folders_collapsed = !s.prefs.sidebar_folders_collapsed }
         .Go { index } => {
             if index >= s.dir.places.len() { return Cmd<Act>.None }
             return leftnav_leave(mut s, Act.PlacePick { index })
@@ -318,8 +321,9 @@ fn leftnav_leave(mut s: Shell, move msg: Act) -> Cmd<Act> {
 /// comes (reduce.blood `prefs_encode`): whether it is asked for, whether every label shows,
 /// and the labels opened.
 pub fn leftnav_json(p: Prefs) -> str {
-    if !p.sidebar && !p.sidebar_all && p.sidebar_open.len() == 0 { return "" }
-    ",\"sidebar\":${p.sidebar},\"sidebar_all\":${p.sidebar_all},\"sidebar_open\":${std.json.encode(p.sidebar_open)}"
+    if !p.sidebar && !p.sidebar_all && !p.sidebar_folders_collapsed && p.sidebar_open.len() == 0 { return "" }
+    let folded = if p.sidebar_folders_collapsed { ",\"sidebar_folders_collapsed\":true" } else { "" }
+    ",\"sidebar\":${p.sidebar},\"sidebar_all\":${p.sidebar_all}${folded},\"sidebar_open\":${std.json.encode(p.sidebar_open)}"
 }
 
 /// Reads them back (`prefs_decode`). The file may be written by hand: a member that is not what
@@ -328,6 +332,7 @@ pub fn leftnav_json(p: Prefs) -> str {
 pub fn leftnav_load(mut p: Prefs, v: std.json.Value) {
     if field(v, "sidebar") is .Bool { value } { p.sidebar = value }
     if field(v, "sidebar_all") is .Bool { value } { p.sidebar_all = value }
+    if field(v, "sidebar_folders_collapsed") is .Bool { value } { p.sidebar_folders_collapsed = value }
     let list = field(v, "sidebar_open")
     p.sidebar_open.clear()
     for i in 0..length(list) {
@@ -502,27 +507,29 @@ fn nav_sections(mut v: ui.View<Act>, s: Shell, k: Look) {
         v.end(move accounts)
     }
     if list.labels.len() > 0 || list.folding {
-        nav_heading(mut v, k, "labels-title", list.labels_title)
-        let labels = v.open_col("labels", ui.Box { w: .Fill, h: .Hug, gap: 1.0 })
-        // A frame declares so many rows and no more; the folders' sheet and the command menu
-        // still reach every label there is.
-        let n = list.labels.len()
-        let shown = if n > NAV_LABELS_MAX { NAV_LABELS_MAX } else { n }
-        for i in 0..shown { nav_place(mut v, s, k, list.labels[i]) }
-        if n > shown {
-            let rest = n - shown
-            nav_note(mut v, k, "rest", "and ${rest} more")
+        nav_labels_heading(mut v, s, k, list)
+        if !s.prefs.sidebar_folders_collapsed {
+            let labels = v.open_col("labels", ui.Box { w: .Fill, h: .Hug, gap: 1.0 })
+            // A frame declares so many rows and no more; the folders' sheet and the command menu
+            // still reach every label there is.
+            let n = list.labels.len()
+            let shown = if n > NAV_LABELS_MAX { NAV_LABELS_MAX } else { n }
+            for i in 0..shown { nav_place(mut v, s, k, list.labels[i]) }
+            if n > shown {
+                let rest = n - shown
+                nav_note(mut v, k, "rest", "and ${rest} more")
+            }
+            if list.folding {
+                let noun = if list.all_folders { "folders" } else { "labels" }
+                let words = if s.prefs.sidebar_all { "Fewer ${noun}" } else { "More ${noun} (${list.hidden})" }
+                let cell = v.open_col("more", ui.Box { w: .Fill, h: .Fixed(NAV_ROW), gap: 0.0 })
+                let row = NavRow { label: words }
+                nav_row(mut v, s, k, row, "", if s.prefs.sidebar_all { ui.EXPANDED } else { 0u8 },
+                    Act.Nav { act: NavAct.All })
+                v.end(move cell)
+            }
+            v.end(move labels)
         }
-        if list.folding {
-            let noun = if list.all_folders { "folders" } else { "labels" }
-            let words = if s.prefs.sidebar_all { "Fewer ${noun}" } else { "More ${noun} (${list.hidden})" }
-            let cell = v.open_col("more", ui.Box { w: .Fill, h: .Fixed(NAV_ROW), gap: 0.0 })
-            let row = NavRow { label: words }
-            nav_row(mut v, s, k, row, "", if s.prefs.sidebar_all { ui.EXPANDED } else { 0u8 },
-                Act.Nav { act: NavAct.All })
-            v.end(move cell)
-        }
-        v.end(move labels)
     }
 }
 
@@ -575,6 +582,27 @@ fn nav_heading(mut v: ui.View<Act>, k: Look, key: str, words: str) {
     let cell = v.open_col(key, ui.Box { w: .Fill, h: .Fixed(30.0), gap: 0.0 })
     paper.v_pad(mut v, insets(10.0, 10.0, 8.0, 0.0))
     line(mut v, "words", words, .Fill, 16.0, font(PT_DAY, ui.FACE_SEMIBOLD), k.faint)
+    v.end(move cell)
+}
+
+/// The Folders/Labels section heading, collapsible with a chevron.
+fn nav_labels_heading(mut v: ui.View<Act>, s: Shell, k: Look, list: NavList) {
+    let open = !s.prefs.sidebar_folders_collapsed
+    let cell = v.open_col("labels-title", ui.Box { w: .Fill, h: .Fixed(30.0), gap: 0.0 })
+    paper.v_pad(mut v, insets(0.0, 6.0, 0.0, 0.0))
+    let box = v.open_stack("group", ui.Box { w: .Fill, h: .Fill })
+    let said = if open { "Hide ${list.labels_title}" } else { "Show ${list.labels_title}" }
+    let id = pane_hit(mut v, "toggle", said, ui.Color.clear(), k.picked, s.hover, R_KEY,
+        Act.Nav { act: NavAct.ToggleFolders })
+    if open { v.describe(ui.EXPANDED, "") }
+    let art = v.open_row("art", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center })
+    v.decorative()
+    paper.v_pad(mut v, insets(10.0, 0.0, 8.0, 0.0))
+    let tone = if id == s.hover { k.muted } else { k.faint }
+    nav_symbol(mut v, "glyph", if open { "chevron.down" } else { "chevron.right" }, 12.0, 9.0, tone)
+    line(mut v, "words", list.labels_title, .Fill, 16.0, font(PT_DAY, ui.FACE_SEMIBOLD), tone)
+    v.end(move art)
+    v.end(move box)
     v.end(move cell)
 }
 

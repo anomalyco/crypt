@@ -205,7 +205,7 @@ priv fn ctrl_parse_pref_patch(args: std.json.Value) -> Result<PrefPatch, str> {
     let ok = match key {
         "dark" | "split" | "group_feed" | "code_done_on_copy" | "split_inbox" | "show_empty_tabs" | "advance_newer" | "show_account_labels" | "alerts" | "menu_bar"
         | "keep_running" | "auto_sync" | "contact_pictures" | "gravatar" | "sidebar"
-        | "sidebar_all" => val is .Bool { .. }
+        | "sidebar_all" | "sidebar_folders_collapsed" => val is .Bool { .. }
         "density" | "split_width" => val is .Number { .. }
         "layout" | "appearance" | "theme" | "accent" | "text_size" | "alert_for"
         | "badge" => val is .Str { .. }
