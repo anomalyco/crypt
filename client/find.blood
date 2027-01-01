@@ -225,9 +225,9 @@ pub fn find_command(s: Shell, ask: FindAsk) -> str {
             let n = s.find.hits.len()
             if more && n > 0 {
                 let last = s.find.hits[n - 1].clone()
-                return find_messages_json(space_or(s, "@live"), s.find.asked, .Some(last), FIND_PAGE + 1)
+                return find_messages_json(search_scope(s), s.find.asked, .Some(last), FIND_PAGE + 1)
             }
-            find_messages_json(space_or(s, "@live"), s.find.words, .None, FIND_PAGE + 1)
+            find_messages_json(search_scope(s), s.find.words, .None, FIND_PAGE + 1)
         }
         .Locate { key, message } => find_locate_json(key, message)
         .Step { key, after, before } => {

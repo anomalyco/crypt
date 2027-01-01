@@ -56,7 +56,11 @@ pub fn searched_mail(mut db: sqlite.Db, scope: Scope, sources: Vec<ServerMatches
     out.list()
     for key in threads {
         let account = key.account
-        let row = q_load_summary(mut db, mailbox_id(account, "all"), "all", account, key.id)?
+        let row: Option<q_SummaryData> = .None
+        if scope.role == "trash" || scope.role == "junk" {
+            row = q_load_summary(mut db, mailbox_id(account, scope.role), scope.role, account, key.id)?
+        }
+        if row is .None { row = q_load_summary(mut db, mailbox_id(account, "all"), "all", account, key.id)? }
         if row is .None { row = q_load_summary(mut db, mailbox_id(account, "junk"), "junk", account, key.id)? }
         if row is .None { row = q_load_summary(mut db, mailbox_id(account, "trash"), "trash", account, key.id)? }
         let .Some(summary) = row else { incomplete.insert(account.clone(), true); continue }

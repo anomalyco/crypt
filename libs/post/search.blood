@@ -490,8 +490,33 @@ pub fn q_parse_search_cursor(after: Option<str>, current_rev: u64, now_ms: u64, 
     cursor
 }
 
+/// When a query explicitly asks for `in:trash` or `in:spam`/`in:junk` inside a live-all scope
+/// (`@live`, `@live-account:<acct>`, `<acct>:all`), drop the `role = 'all'` exclusion while
+/// preserving any single-account restriction (`ss.scope.account`).
+pub fn q_effective_search_scope(move ss: q_SearchScope, p: q_ParsedSearch) -> q_SearchScope {
+    if ss.everywhere || ss.scope.role != "all" { return move ss }
+    let asks_hidden = false
+    for r in p.in_roles {
+        if r == "trash" || r == "junk" {
+            asks_hidden = true
+            break
+        }
+    }
+    if !asks_hidden { return move ss }
+    q_SearchScope {
+        everywhere: true,
+        scope: Scope {
+            id: ss.scope.id.clone(),
+            role: "all",
+            account: ss.scope.account.clone(),
+            name: ss.scope.name.clone(),
+        },
+    }
+}
+
 /// Builds `(from_sql, where_sql, params)` for qualifying messages `m`.
-/// When `!ss.everywhere`, `ss.scope.param()` is always bound at `?1` as `Scope.on` requires.
+/// When `!ss.everywhere`, `ss.scope.param()` is always bound at `?1` as `Scope.on` requires;
+/// when `ss.everywhere` carries a single `ss.scope.account`, `?1` binds that account.
 pub fn q_build_search_sql(ss: q_SearchScope, p: q_ParsedSearch) -> (str, str, Vec<sqlite.Value>) {
     let params: Vec<sqlite.Value> = []
     let conds: Vec<str> = []
@@ -500,6 +525,9 @@ pub fn q_build_search_sql(ss: q_SearchScope, p: q_ParsedSearch) -> (str, str, Ve
         params.push(ss.scope.param())
         let sp: str = ss.scope.on("p.mailbox")
         conds.push("EXISTS (SELECT 1 FROM shown p WHERE p.rid = m.rid AND ${sp})")
+    } else if ss.scope.account.len() > 0 {
+        params.push(.Text(ss.scope.account.clone()))
+        conds.push("m.account = ?1")
     }
 
     // Without an FTS term, drive from the first positive mark table when present. Every mark
@@ -642,6 +670,7 @@ pub fn q_query_hits(mut db: sqlite.Db, from_sql: str, where_sql: str, base_param
 
 /// Loads `Summary` for a search hit as the scope's mailbox shows it, falling back to `all`, `trash`, then `junk`.
 pub fn q_load_hit_summary(mut db: sqlite.Db, ss: q_SearchScope, account: str, thread: str) -> Option<q_SummaryData> needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if ss.everywhere && ss.scope.account.len() > 0 && ss.scope.account != account { return .None }
     if !ss.everywhere {
         if ss.scope.spaced() && !ss.scope.covers(account) { return .None }
         if ss.scope.unified() {
@@ -819,7 +848,8 @@ pub fn q_search_mail(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut o
     let rev: u64 = revision(mut db)?
     let cursor: q_SearchCursor = q_parse_search_cursor(after, rev, now_ms, text, scope_str)?
     let parsed: q_ParsedSearch = q_parse_search(mut db, text, cursor.clock)?
-    let (from_sql, where_sql, base_params) = q_build_search_sql(ss, parsed)
+    let eff: q_SearchScope = q_effective_search_scope(move ss, parsed)
+    let (from_sql, where_sql, base_params) = q_build_search_sql(eff, parsed)
 
     let count_sql: str = "SELECT count(*) FROM (SELECT 1 FROM ${from_sql} WHERE ${where_sql} GROUP BY m.account, m.thread LIMIT 1001)"
     let counted: i64 = get_int(mut db, count_sql, base_params)?
@@ -848,7 +878,7 @@ pub fn q_search_mail(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut o
     out.list()
     for i in 0..take {
         let h = fetched[i]
-        let .Some(summary) = q_load_hit_summary(mut db, ss, h.account, h.thread)? else {
+        let .Some(summary) = q_load_hit_summary(mut db, eff, h.account, h.thread)? else {
             continue
         }
         let r_subj: Vec<q_Span> = q_ranges(summary.subject, subject_words)
@@ -940,14 +970,15 @@ pub fn q_search(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: O
     if text.len() > ADV_TEXT_MAX || !adv_searchable(text) { fail invalid() }
     let ss: q_SearchScope = q_resolve_search_scope(mut db, "@live")?
     let parsed: q_ParsedSearch = q_parse_search(mut db, text, now_ms)?
-    let (from_sql, where_sql, base_params) = q_build_search_sql(ss, parsed)
+    let eff: q_SearchScope = q_effective_search_scope(move ss, parsed)
+    let (from_sql, where_sql, base_params) = q_build_search_sql(eff, parsed)
     let fetched: Vec<q_HitRow> = q_query_hits(mut db, from_sql, where_sql, base_params, 0, 6)?
 
     out.obj()
     out.key("Search")
     out.list()
     for h in fetched {
-        if q_load_hit_summary(mut db, ss, h.account, h.thread)? is .Some(summary) {
+        if q_load_hit_summary(mut db, eff, h.account, h.thread)? is .Some(summary) {
             q_write_summary_data(summary, mut out)
         }
     }

@@ -362,7 +362,13 @@ pub fn wire_command(s: Shell, r: Req) -> str {
             if tabs_own(s) is .Some(at) { tabs_page_command(s, at, more, keep) } else { wire_view_json(s, r.epoch, more, keep) }
         }
         .ServerQuery { account, text } => {
-            let scope = std.json.encode(if account == "" { triage_scope(s) } else { "@live-account:${account}" })
+            let scope_id = if account == "" {
+                triage_scope(s)
+            } else {
+                let role = scope_role(s)
+                if role == "trash" || role == "junk" { "${account}:${role}" } else { "@live-account:${account}" }
+            }
+            let scope = std.json.encode(scope_id)
             "{\"SearchServer\":{\"scope\":${scope},\"text\":${std.json.encode(text)},\"limit\":200}}"
         }
         .Search { more } => {

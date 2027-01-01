@@ -121,13 +121,32 @@ pub fn notice_of(s: Shell, ticket: u64) -> bool {
     n > 0 && s.undo[n - 1].ticket == ticket
 }
 
-/// A search has results on screen, across the current space or all mail.
+/// Underlying role of `s.list.scope`, ignoring active search.
+fn list_scope_role(s: Shell) -> str {
+    if s.place_of(s.list.scope) is .Some(i) { return s.dir.places[i].role.clone() }
+    if s.list.scope == "@inboxes" { return "inbox" }
+    if s.list.scope == "@starred" { return "flagged" }
+    if s.list.scope == "@trash" { return "trash" }
+    if s.list.scope == "@junk" { return "junk" }
+    ""
+}
+
+/// Search scope for the current list: Spaces, Trash, and Spam stay scoped to themselves;
+/// every other place searches all live mail (`@live`).
+pub fn search_scope(s: Shell) -> str {
+    if spaces_scope(s.list.scope) { return s.list.scope.clone() }
+    let role = list_scope_role(s)
+    if role == "trash" || role == "junk" { return s.list.scope.clone() }
+    "@live"
+}
+
+/// A search has results on screen, across the current space, Trash, Spam, or all mail.
 pub fn triage_searching(s: Shell) -> bool { s.search.open && s.search.asked != "" }
 
 /// The `scope` a mail command names for the list on screen: where its conversations were
 /// shown (as wire.blood writes SubmitMail's).
 pub fn triage_scope(s: Shell) -> str {
-    if triage_searching(s) { space_or(s, "@live") } else { s.list.scope.clone() }
+    if triage_searching(s) { search_scope(s) } else { s.list.scope.clone() }
 }
 
 /// The index in `s.dir.places` of the place with this id.
@@ -139,14 +158,14 @@ pub fn Shell.place_of(s: Shell, id: str) -> Option<u64> {
 }
 
 /// The role of the place on screen as the directory has it: "inbox", "flagged", "drafts",
-/// "sent", "all", "junk", "trash", or "custom" for a label or folder. Search outside spaces lists all mail.
-/// "" when the directory doesn't list the place.
+/// "sent", "all", "junk", "trash", or "custom" for a label or folder. Search outside spaces,
+/// Trash, and Spam lists all mail. "" when the directory doesn't list the place.
 pub fn scope_role(s: Shell) -> str {
-    if triage_searching(s) && !spaces_scope(s.list.scope) { return "all" }
-    if s.place_of(s.list.scope) is .Some(i) { return s.dir.places[i].role.clone() }
-    if s.list.scope == "@inboxes" { return "inbox" }
-    if s.list.scope == "@starred" { return "flagged" }
-    ""
+    let role = list_scope_role(s)
+    if triage_searching(s) && !spaces_scope(s.list.scope) && role != "trash" && role != "junk" {
+        return "all"
+    }
+    role
 }
 
 /// Whether a place is one of an account's own labels (a folder, on a folder account): what

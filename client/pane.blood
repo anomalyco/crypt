@@ -324,9 +324,10 @@ fn pane_search(mut v: ui.View<Act>, s: Shell, k: Look) {
     let well = v.open_stack("search", ui.Box { w: .Fill, h: .Fixed(PANE_WELL) })
     paper.v_style(mut v, well_style(k, k.well_canvas, R_WELL))
     let hint = "Search mail"
-    if spaces_scope(s.list.scope) {
-        hint = "Search downloaded mail"
-        if s.place_of(s.list.scope) is .Some(i) { hint = "Search ${s.dir.places[i].name}" }
+    let scoped = search_scope(s)
+    if scoped != "@live" {
+        hint = if spaces_scope(scoped) { "Search downloaded mail" } else { "Search" }
+        if s.place_of(scoped) is .Some(i) { hint = "Search ${s.dir.places[i].name}" }
     }
     v.text_field("q", hint, s.search.query, ui.FieldSpec { w: .Fill, h: .Fill, font: .Some(font(PT_CONTROL, ui.FACE_REGULAR)) }, on_search_edit)
     if s.search.open { v.on_key(.Down, bare(), .SearchSubmitLocal) }

@@ -405,3 +405,73 @@ test "calendar_parts cache stays in sync, matches fallback Agenda, skips REPLY, 
         assert get_int(mut db, "SELECT count(*) FROM main.calendar_parts", [])? == 3
     }
 }
+
+test "search in Trash/Spam scopes and explicit in:trash/in:spam from live and single-account scopes" {
+    provide { sqlite.SqliteSys } {
+        let db = qp_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        let _ = ensure_account(mut db, "a", "A", "local", "", "a@example.invalid", QP_NOW)?
+        let _ = ensure_account(mut db, "b", "B", "local", "", "b@example.invalid", QP_NOW)?
+        let t0: i64 = QP_NOW.to_i64()
+
+        assert in_store(mut db, in_Mail {
+            account: "a", id: "m_in", thread: "t_in", sender: "Ryan", address: "r@example.invalid",
+            recipients: "", cc: "", subject: "Live ryan", text: "ryan", html: "", date: t0,
+            unread: false, starred: false, mailbox: "inbox", files: [],
+        }, QP_NOW, false)?
+        assert in_store(mut db, in_Mail {
+            account: "a", id: "m_tr_a", thread: "t_tr_a", sender: "Ryan", address: "r@example.invalid",
+            recipients: "", cc: "", subject: "Trash A ryan", text: "ryan", html: "", date: t0 + 100,
+            unread: false, starred: false, mailbox: "trash", files: [],
+        }, QP_NOW, false)?
+        assert in_store(mut db, in_Mail {
+            account: "b", id: "m_tr_b", thread: "t_tr_b", sender: "Ryan", address: "r@example.invalid",
+            recipients: "", cc: "", subject: "Trash B ryan", text: "ryan", html: "", date: t0 + 200,
+            unread: false, starred: false, mailbox: "trash", files: [],
+        }, QP_NOW, false)?
+        assert in_store(mut db, in_Mail {
+            account: "a", id: "m_sp_a", thread: "t_sp_a", sender: "Ryan", address: "r@example.invalid",
+            recipients: "", cc: "", subject: "Spam A ryan", text: "ryan", html: "", date: t0 + 300,
+            unread: false, starred: false, mailbox: "junk", files: [],
+        }, QP_NOW, false)?
+        assert in_store(mut db, in_Mail {
+            account: "b", id: "m_sp_b", thread: "t_sp_b", sender: "Ryan", address: "r@example.invalid",
+            recipients: "", cc: "", subject: "Spam B ryan", text: "ryan", html: "", date: t0 + 400,
+            unread: false, starred: false, mailbox: "junk", files: [],
+        }, QP_NOW, false)?
+
+        // Plain @live search excludes Trash and Spam.
+        let live = run(mut db, "{\"SearchMail\":{\"text\":\"ryan\",\"scope\":\"@live\",\"limit\":10,\"after\":null}}", QP_NOW)?
+        assert live.contains("t_in") && !live.contains("t_tr_a") && !live.contains("t_tr_b") && !live.contains("t_sp_a")
+
+        // Direct @trash, single-account a:trash, and @junk scopes return only their matches.
+        let tr_all = run(mut db, "{\"SearchMail\":{\"text\":\"ryan\",\"scope\":\"@trash\",\"limit\":10,\"after\":null}}", QP_NOW)?
+        assert tr_all.contains("t_tr_a") && tr_all.contains("t_tr_b") && !tr_all.contains("t_in") && !tr_all.contains("t_sp_a")
+        let tr_a = run(mut db, "{\"SearchMail\":{\"text\":\"ryan\",\"scope\":\"a:trash\",\"limit\":10,\"after\":null}}", QP_NOW)?
+        assert tr_a.contains("t_tr_a") && !tr_a.contains("t_tr_b") && !tr_a.contains("t_in")
+        let sp_all = run(mut db, "{\"SearchMail\":{\"text\":\"ryan\",\"scope\":\"@junk\",\"limit\":10,\"after\":null}}", QP_NOW)?
+        assert sp_all.contains("t_sp_a") && sp_all.contains("t_sp_b") && !sp_all.contains("t_tr_a")
+
+        // Explicit in:trash / in:spam from @live finds Trash / Spam in SearchMail, SearchMessages, and Search.
+        let live_tr = run(mut db, "{\"SearchMail\":{\"text\":\"in:trash ryan\",\"scope\":\"@live\",\"limit\":10,\"after\":null}}", QP_NOW)?
+        assert live_tr.contains("t_tr_a") && live_tr.contains("t_tr_b") && !live_tr.contains("t_in") && !live_tr.contains("t_sp_a")
+        let live_sp = run(mut db, "{\"SearchMail\":{\"text\":\"in:spam ryan\",\"scope\":\"@live\",\"limit\":10,\"after\":null}}", QP_NOW)?
+        assert live_sp.contains("t_sp_a") && live_sp.contains("t_sp_b") && !live_sp.contains("t_tr_a")
+        let msg_tr = run(mut db, "{\"SearchMessages\":{\"text\":\"in:trash ryan\",\"scope\":\"@live\",\"remote_hits\":[],\"after\":null,\"limit\":10,\"conversations\":false,\"split\":null,\"saved\":[]}}", QP_NOW)?
+        assert qp_msg_ids(msg_tr)? == ["b:m_tr_b", "a:m_tr_a"]
+        let q_tr = run(mut db, "{\"Search\":\"in:trash ryan\"}", QP_NOW)?
+        assert q_tr.contains("t_tr_a") && q_tr.contains("t_tr_b") && !q_tr.contains("t_in")
+
+        // Single-account live scope with in:trash stays restricted to that account (no cross-account leak).
+        let acct_tr = run(mut db, "{\"SearchMail\":{\"text\":\"in:trash ryan\",\"scope\":\"@live-account:a\",\"limit\":10,\"after\":null}}", QP_NOW)?
+        assert acct_tr.contains("t_tr_a") && !acct_tr.contains("t_tr_b") && !acct_tr.contains("t_in")
+        let acct_msg_tr = run(mut db, "{\"SearchMessages\":{\"text\":\"in:trash ryan\",\"scope\":\"a:all\",\"remote_hits\":[],\"after\":null,\"limit\":10,\"conversations\":false,\"split\":null,\"saved\":[]}}", QP_NOW)?
+        assert qp_msg_ids(acct_msg_tr)? == ["a:m_tr_a"]
+
+        // Narrower scopes and conflicting in: roles stay disjoint.
+        let inb_tr = run(mut db, "{\"SearchMail\":{\"text\":\"in:trash ryan\",\"scope\":\"a:inbox\",\"limit\":10,\"after\":null}}", QP_NOW)?
+        assert !inb_tr.contains("t_tr_a") && !inb_tr.contains("t_in")
+        let both_ar_tr = run(mut db, "{\"SearchMail\":{\"text\":\"in:archive in:trash ryan\",\"scope\":\"@live\",\"limit\":10,\"after\":null}}", QP_NOW)?
+        assert !both_ar_tr.contains("t_tr_a") && !both_ar_tr.contains("t_in")
+    }
+}

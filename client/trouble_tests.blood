@@ -2053,3 +2053,70 @@ test "#148 manual retry does not certify previously extended or partial search s
     let _ = reduce(mut s, Act.PickAll)
     assert s.picks.pending == 0 && s.picks.keys.len() == 0
 }
+
+test "searching inside Trash and Spam preserves scope for local, server, messages, and actions" {
+    let s = sq_test_shell()
+    s.dir.places.push(Place { id: "@trash", name: "Trash", role: "trash", unified: true })
+    s.dir.places.push(Place { id: "@junk", name: "Spam", role: "junk", unified: true })
+    s.dir.places.push(Place { id: "a:trash", account: "a", name: "Trash", role: "trash" })
+
+    // Unified Trash keeps @trash for SearchMail, SearchServer, SearchMessages, and per-account server search.
+    s.list.scope = "@trash"
+    sq_test_submit(mut s, "ryan")
+    let local_tr = wire_pop(mut s) ?? ""
+    assert word(field(json_value(local_tr), "SearchMail"), "scope") == "@trash"
+    assert scope_role(s) == "trash"
+    assert word(field(json_value(find_command(s, .Messages { more: false })), "SearchMessages"), "scope") == "@trash"
+    wire_deliver(mut s, r#"{"ok":{"SearchPage":{"hits":[],"total":0,"revision":3,"more":false}}}"#)
+    let remote_tr = wire_pop(mut s) ?? ""
+    assert word(field(json_value(remote_tr), "SearchServer"), "scope") == "@trash"
+    wire_deliver(mut s, r#"{"ok":{"ServerSearch":{"ran":true,"searched":["a"],"partial":[],"not_searched":[],"hits":[]}}}"#)
+    let _ = wire_pop(mut s)
+    wire_deliver(mut s, r#"{"ok":{"SearchPage":{"hits":[],"total":0,"revision":3,"more":false}}}"#)
+    server_query_start(mut s, "a")
+    let one_tr = wire_pop(mut s) ?? ""
+    assert word(field(json_value(one_tr), "SearchServer"), "scope") == "a:trash"
+
+    // Single-account Trash stays scoped to a:trash.
+    let s2 = sq_test_shell()
+    s2.dir.places.push(Place { id: "a:trash", account: "a", name: "Trash", role: "trash" })
+    s2.list.scope = "a:trash"
+    sq_test_submit(mut s2, "ryan")
+    assert word(field(json_value(wire_pop(mut s2) ?? ""), "SearchMail"), "scope") == "a:trash"
+    assert scope_role(s2) == "trash"
+    wire_deliver(mut s2, r#"{"ok":{"SearchPage":{"hits":[],"total":0,"revision":3,"more":false}}}"#)
+    assert word(field(json_value(wire_pop(mut s2) ?? ""), "SearchServer"), "scope") == "a:trash"
+
+    // Unified Spam keeps @junk and per-account a:junk, and keeps role "junk" for Not spam actions.
+    let s3 = sq_test_shell()
+    s3.dir.places.push(Place { id: "@junk", name: "Spam", role: "junk", unified: true })
+    s3.list.scope = "@junk"
+    sq_test_submit(mut s3, "ryan")
+    assert word(field(json_value(wire_pop(mut s3) ?? ""), "SearchMail"), "scope") == "@junk"
+    assert scope_role(s3) == "junk"
+    wire_deliver(mut s3, r#"{"ok":{"SearchPage":{"hits":[],"total":0,"revision":3,"more":false}}}"#)
+    assert word(field(json_value(wire_pop(mut s3) ?? ""), "SearchServer"), "scope") == "@junk"
+    wire_deliver(mut s3, r#"{"ok":{"ServerSearch":{"ran":true,"searched":["a"],"partial":[],"not_searched":[],"hits":[]}}}"#)
+    let _ = wire_pop(mut s3)
+    wire_deliver(mut s3, r#"{"ok":{"SearchPage":{"hits":[],"total":0,"revision":3,"more":false}}}"#)
+    server_query_start(mut s3, "a")
+    assert word(field(json_value(wire_pop(mut s3) ?? ""), "SearchServer"), "scope") == "a:junk"
+
+    // Search field placeholder reflects Trash and Spam scopes.
+    let app = TmApp {}
+    app.s.vw = 900.0
+    app.s.vh = 700.0
+    app.s.dir.loaded = true
+    app.s.list.loaded = true
+    app.s.dir.places = [
+        Place { id: "@trash", name: "Trash", role: "trash", unified: true },
+        Place { id: "@junk", name: "Spam", role: "junk", unified: true },
+    ]
+    app.s.list.scope = "@trash"
+    app.s.search.open = true
+    let sc_tr = tm_render(app)
+    assert sc_tr.slab.v.decl.find(fid_search()) is .Some(ti) && tm_node_text(sc_tr, ti.to_u64()) == "Search Trash"
+    app.s.list.scope = "@junk"
+    let sc_sp = tm_render(app)
+    assert sc_sp.slab.v.decl.find(fid_search()) is .Some(si) && tm_node_text(sc_sp, si.to_u64()) == "Search Spam"
+}

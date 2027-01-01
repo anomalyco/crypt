@@ -140,7 +140,9 @@ pub fn adv_in_scope(scope: Scope) -> q_SearchScope {
 /// The condition on message `m` that it is placed in the search's scope, exactly as a compiled
 /// search writes it (it reads ?1, the scope's parameter); "1 = 1" for everywhere.
 pub fn adv_scope_sql(ss: q_SearchScope) -> str {
-    if ss.everywhere { return "1 = 1" }
+    if ss.everywhere {
+        return if ss.scope.account.len() > 0 { "m.account = ?1" } else { "1 = 1" }
+    }
     let sp: str = ss.scope.on("p.mailbox")
     "EXISTS (SELECT 1 FROM shown p WHERE p.rid = m.rid AND ${sp})"
 }
@@ -158,8 +160,9 @@ pub fn adv_narrow(mut s: adv_Search, cond: str) {
 }
 
 priv fn adv_built(move ss: q_SearchScope, parsed: q_ParsedSearch, order: adv_Order, ordered: bool, local_only: bool) -> adv_Search {
-    let (from_sql, where_sql, params) = q_build_search_sql(ss, parsed)
-    adv_Search { ss, from_sql, where_sql, params, order, ordered, local_only: local_only || parsed.marks.len() > 0, rejected: adv_copy_rejected(parsed.rejected) }
+    let eff: q_SearchScope = q_effective_search_scope(move ss, parsed)
+    let (from_sql, where_sql, params) = q_build_search_sql(eff, parsed)
+    adv_Search { ss: eff, from_sql, where_sql, params, order, ordered, local_only: local_only || parsed.marks.len() > 0, rejected: adv_copy_rejected(parsed.rejected) }
 }
 
 /// SearchMail's own search of `text` in `scope`, step for step: the same parser, the same SQL.
