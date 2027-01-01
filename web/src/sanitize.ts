@@ -402,11 +402,99 @@ export function senderAliasMatches(pattern: string, address: string): boolean {
   return a === p
 }
 
+// Permit UTF-8 mailboxes here without relaxing the ASCII-only sender-alias validator.
+function recipientCommentMailbox(address: string): boolean {
+  if (/[\p{C}\p{Z}\uFFFD]/u.test(address)) return false
+  if (!isValidMailbox(address.replace(/[^\x00-\x7f]/gu, "x"))) return false
+  const [local, domain] = address.split("@")
+  const bytes = new TextEncoder()
+  return !local.startsWith(".") && !local.endsWith(".") && bytes.encode(local).length <= 64
+    && bytes.encode(address).length <= 254 && domain.split(".").every((label) => bytes.encode(label).length <= 63)
+}
+
 export function parseRecipientInput(raw: string): string[] {
-  return raw
-    .split(/[,;\n]+/)
-    .map((s) => s.trim())
-    .filter(Boolean)
+  // Match desktop ASCII whitespace; Unicode spaces/BOM must not normalise an invalid mailbox.
+  const trim = (value: string) => value.replace(/^[\t\n\v\f\r ]+|[\t\n\v\f\r ]+$/g, "")
+  const entries: string[] = []
+  let start = 0
+  let quoted = false
+  let angle = 0
+  let angleStart = -1
+  let angleEnd = -1
+  let angles = 0
+  let comment = 0
+  let commentStart = -1
+  const comments: [number, number][] = []
+
+  const withoutComments = (from: number, to: number) => {
+    let value = ""
+    let at = from
+    for (const [lo, hi] of comments) {
+      if (lo < from || hi >= to) continue
+      value += raw.slice(at, lo) + " "
+      at = hi + 1
+    }
+    return trim(value + raw.slice(at, to))
+  }
+  const push = (end: number) => {
+    let entry = trim(raw.slice(start, end))
+    // The outbox understands quoted names, not comment syntax. Normalize only complete,
+    // recognised mailboxes; keep anything incomplete/malformed in the draft unchanged.
+    if (comments.length && !quoted && !comment && !angle && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(entry)) {
+      let address = ""
+      let name = ""
+      if (angles === 1 && angleEnd > angleStart && !withoutComments(angleEnd + 1, end)) {
+        const phrase = withoutComments(start, angleStart)
+        const unquoted = phrase.replace(/"(?:\\[\s\S]|[^"\\])*"/g, "")
+        if (!/[@<>()\\",;:]/.test(unquoted)) {
+          address = trim(raw.slice(angleStart + 1, angleEnd))
+          name = phrase
+        }
+      } else if (angles === 0 && comments.length === 1 && !trim(raw.slice(comments[0][1] + 1, end))) {
+        address = trim(raw.slice(start, comments[0][0]))
+      }
+      if (address && recipientCommentMailbox(address)) {
+        if (!name) {
+          name = comments.map(([lo, hi]) => raw.slice(lo + 1, hi).replace(/\\([\s\S])/g, "$1"))
+            .join(" ").replace(/\s+/g, " ").trim()
+          if (/[()<>\[\]:;@\\,."]/.test(name)) name = `"${name.replace(/[\\"]/g, "\\$&")}"`
+        }
+        entry = name ? `${name} <${address}>` : address
+      }
+    }
+    if (entry) entries.push(entry)
+    start = end + 1
+    comments.length = 0
+    angles = 0
+    angleStart = angleEnd = -1
+  }
+
+  // Delimiters inside a quoted string, comment or angle address belong to the same entry.
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i]
+    if (quoted) {
+      if (c === "\\") i++
+      else if (c === '"') quoted = false
+    } else if (comment) {
+      if (c === "\\") i++
+      else if (c === "(") comment++
+      else if (c === ")" && --comment === 0) comments.push([commentStart, i])
+    } else if (angle) {
+      if (c === '"') quoted = true
+      else if (c === "<") angle++
+      else if (c === ">" && --angle === 0) angleEnd = i
+    } else if (c === '"') quoted = true
+    else if (c === "(") {
+      comment = 1
+      commentStart = i
+    } else if (c === "<") {
+      angle = 1
+      angles++
+      angleStart = i
+    } else if (c === "," || c === ";" || c === "\n" || c === "\r") push(i)
+  }
+  push(raw.length)
+  return entries
 }
 
 export function fuzzyScore(query: string, text: string): number | null {
