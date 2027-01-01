@@ -78,6 +78,9 @@ pub struct LeftNav {
     /// The Folders sheet can show every row for customization or temporarily reveal hidden rows.
     folder_customize: bool = false
     folder_more: bool = false
+    /// Ancestors of `folded_scope` the person explicitly folded while viewing a folder inside them.
+    folded_scope: str = ""
+    folded_active: Vec<str> = []
 }
 
 /// One row that goes to a place (leftnav_model.blood), or one of the sidebar's own that is
@@ -144,13 +147,9 @@ pub fn leftnav_on(s: Shell) -> bool {
 pub fn leftnav_nodes(s: Shell) -> u64 {
     if !leftnav_on(s) { return 0 }
     let cap = NAV_LABELS_MAX + NAV_OTHER_ROWS + s.dir.accounts.len()
-    let count = s.dir.places.len()
-    for p in s.dir.places {
-        if count >= cap { break }
-        if p.role != "custom" || p.delimiter.len() == 0 { continue }
-        count += lnm_group_slots(p.name, p.delimiter)
-    }
-    let rows = std.num.min<u64>(count, cap)
+    let base = s.dir.places.len()
+    let extra = if base < cap { lnm_all_group_slots(s, cap - base) } else { 0u64 }
+    let rows = std.num.min<u64>(base + extra, cap)
     NAV_NODES + rows * NAV_ROW_NODES
 }
 
@@ -170,6 +169,8 @@ pub fn leftnav_account(s: Shell) -> str {
 pub fn leftnav_going(mut s: Shell, index: u64) {
     if index >= s.dir.places.len() { return }
     if s.dir.places[index].id == s.list.scope { return }
+    s.nav.folded_active.clear()
+    s.nav.folded_scope = ""
     let custom = s.dir.places[index].role == "custom" && !s.dir.places[index].unified
     let other = leftnav_account(s) != s.dir.places[index].account
     s.nav.pooled = leftnav_on(s) && custom && other
@@ -219,16 +220,26 @@ fn leftnav_show(mut s: Shell, on: bool) {
     red_resize(mut s)
 }
 
-/// A label's nested labels shown or put away, by its id (`ToggleLabel`). The label the list is
-/// under stays open whatever is kept here (`leftnav_list`).
+/// A label's nested labels shown or put away, by its id (`ToggleLabel`). An ancestor of the
+/// folder on screen opens automatically, and can still be folded for the current scope.
 fn leftnav_fold(mut s: Shell, id: str) {
     if id == "" || id.len() > NAV_ID_MAX { return }
-    for i in 0..s.prefs.sidebar_open.len() {
-        if s.prefs.sidebar_open[i] == id {
-            let _ = s.prefs.sidebar_open.remove(i) ?? ""
-            return
-        }
+    if s.nav.folded_scope != s.list.scope {
+        s.nav.folded_active.clear()
+        s.nav.folded_scope = s.list.scope.clone()
     }
+    let in_open = s.prefs.sidebar_open.contains(id)
+    let suppressed = s.nav.folded_active.contains(id)
+    let auto_open = lnm_is_active_ancestor(s, id)
+    if in_open || (auto_open && !suppressed) {
+        let _ = folders_remove(mut s.prefs.sidebar_open, id)
+        if auto_open && !suppressed {
+            if s.nav.folded_active.len() >= NAV_OPEN_MAX { let _ = s.nav.folded_active.remove(0) ?? "" }
+            s.nav.folded_active.push(id.clone())
+        }
+        return
+    }
+    let _ = folders_remove(mut s.nav.folded_active, id)
     // The oldest gives its place up: a settings file never grows by a label opened long ago.
     if s.prefs.sidebar_open.len() >= NAV_OPEN_MAX { let _ = s.prefs.sidebar_open.remove(0) ?? "" }
     s.prefs.sidebar_open.push(id.clone())

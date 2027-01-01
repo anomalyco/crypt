@@ -1039,16 +1039,27 @@ fn pane_folders(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
             pane_place(mut v, s, k, i, s.dir.places[i], true, order)
         }
         v.end(move favorites)
+        let customs: Vec<u64> = []
         for i in 0..s.dir.places.len() {
             let p = s.dir.places[i]
             if p.unified && (p.id == "@inboxes" || spaces_scope(p.id)) { continue }
-            if !p.unified {
-                if i == 0 || s.dir.places[i - 1].unified || s.dir.places[i - 1].account != p.account {
-                    pane_account_title(mut v, s, k, i, p.account)
-                }
+            if p.unified {
+                if customs.len() > 0 { pane_folders_custom(mut v, s, k, customs); customs.clear() }
+                if folders_visible(s, p) { pane_place(mut v, s, k, i, p, false, 0) }
+                continue
             }
-            if folders_visible(s, p) { pane_place(mut v, s, k, i, p, false, 0) }
+            if i == 0 || s.dir.places[i - 1].unified || s.dir.places[i - 1].account != p.account {
+                if customs.len() > 0 { pane_folders_custom(mut v, s, k, customs); customs.clear() }
+                pane_account_title(mut v, s, k, i, p.account)
+            }
+            if !folders_visible(s, p) { continue }
+            if !s.nav.folder_customize && p.role == "custom" {
+                customs.push(i)
+            } else {
+                pane_place(mut v, s, k, i, p, false, 0)
+            }
         }
+        if customs.len() > 0 { pane_folders_custom(mut v, s, k, customs) }
     }
     v.end(move places)
     rule(mut v, "hair", k.hair)
@@ -1115,10 +1126,49 @@ fn pane_account_name(s: Shell, id: str) -> str {
 
 /// A place: its name, stepped in by its depth, and how many are unread at the row's end. The
 /// place on screen is the lifted one; the pointer lifts any other.
+fn pane_folders_custom(mut v: ui.View<Act>, s: Shell, k: Look, labels: Vec<u64>) {
+    let anchor = if labels.len() > 0 { labels[0] } else { 0u64 }
+    for r in folders_sheet_custom(s, labels) {
+        if r.group {
+            pane_folder_group(mut v, s, k, anchor, r)
+        } else {
+            pane_place_named(mut v, s, k, r.place, s.dir.places[r.place], false, 0, r.label, r.depth)
+        }
+    }
+}
+
+/// A collapsible, non-selectable parent folder row in the Folders sheet (`\Noselect` ancestor).
+fn pane_folder_group(mut v: ui.View<Act>, s: Shell, k: Look, anchor: u64, r: NavRow) {
+    let cell = v.open_col_ix(ui.key("fgroup").index(anchor).index(r.place).bits, ui.Box { w: .Fill, h: .Fixed(32.0), gap: 0.0 })
+    let box = v.open_stack("row", ui.Box { w: .Fill, h: .Fill })
+    let said = if r.open { "Hide folders in ${r.label}" } else { "Show folders in ${r.label}" }
+    let _ = pane_hit(mut v, "pick", said, ui.Color.clear(), k.sheet_lift, s.hover,
+        R_SHEET_ROW, Act.Nav { act: NavAct.Fold { id: r.id.clone() } })
+    if r.open { v.describe(ui.EXPANDED, "") }
+    let c = v.open_row("c", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center })
+    v.decorative()
+    let depth: u64 = if r.depth > 6 { 6 } else { r.depth }
+    paper.v_pad(mut v, insets(12.0 + 12.0 * depth.to_f32(), 0.0, 12.0, 0.0))
+    nav_symbol(mut v, "glyph", if r.open { "chevron.down" } else { "chevron.right" }, 12.0, 9.0, k.faint)
+    line(mut v, "name", r.label, .Fill, PANE_WORDS_LH, font(PT_CONTROL, ui.FACE_REGULAR), k.muted)
+    if r.count > 0 {
+        line(mut v, "unread", fmt_count(r.count), .Hug, PANE_META_LH, font(PT_META, ui.FACE_REGULAR), k.faint)
+    }
+    v.end(move c)
+    v.end(move box)
+    v.end(move cell)
+}
+
 fn pane_place(mut v: ui.View<Act>, s: Shell, k: Look, i: u64, p: Place, favorite: bool, order: u64) {
-    let here = p.id == s.list.scope
     let depth: u64 = if favorite || s.nav.folder_customize { 0 } else if p.depth > 6 { 6 } else { p.depth }
     let name = if p.name.len() > 0 { p.name.clone() } else { p.id.clone() }
+    pane_place_named(mut v, s, k, i, p, favorite, order, name, depth)
+}
+
+fn pane_place_named(mut v: ui.View<Act>, s: Shell, k: Look, i: u64, p: Place, favorite: bool, order: u64, label_text: str, raw_depth: u64) {
+    let here = p.id == s.list.scope
+    let depth: u64 = if favorite || s.nav.folder_customize { 0 } else if raw_depth > 6 { 6 } else { raw_depth }
+    let name = label_text.clone()
     if favorite && !p.unified { name = "${name} · ${pane_account_name(s, p.account)}" }
     let cell = v.open_col_ix(i, ui.Box { w: .Fill, h: .Fixed(32.0), gap: 0.0 })
     if s.nav.folder_customize && folders_customizable(s, p.id) {

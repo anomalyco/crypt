@@ -235,6 +235,82 @@ test "leftnav_list groups folders under missing Noselect IMAP ancestors (#279)" 
     assert tm_has_text(sc, "Shared Folders") && tm_has_text(sc, "sales@example.com") && tm_has_text(sc, "INBOX")
 }
 
+test "folder groups show folded unread totals, fold while active, lift pinned leaves, and group in Folders sheet (#279)" {
+    let s = Shell {}
+    s.dir.loaded = true
+    s.dir.accounts.push(Account { id: "st", name: "Stalwart", address: "u@example.invalid", folders: true, imap: true })
+    s.dir.places = [
+        Place { id: "@inboxes", name: "Inbox", role: "inbox", unified: true },
+        Place { id: "st:inbox", name: "Inbox", account: "st", role: "inbox" },
+        Place { id: "st:b_in", name: "Shared Folders/billing@example.com/INBOX", account: "st", role: "custom", delimiter: "/", unread: 3, total: 10 },
+        Place { id: "st:b_dr", name: "Shared Folders/billing@example.com/Drafts", account: "st", role: "custom", delimiter: "/", unread: 1, total: 2 },
+        Place { id: "st:s_in", name: "Shared Folders/sales@example.com/INBOX", account: "st", role: "custom", delimiter: "/", unread: 5, total: 8 },
+        Place { id: "st:solo", name: "Shared Folders/solo@example.com/INBOX", account: "st", role: "custom", delimiter: "/", unread: 2, total: 2 },
+    ]
+    s.list.scope = "@inboxes"
+
+    // 1. Folded synthetic groups show summed descendant unread counts without double-counting when opened.
+    let n0 = leftnav_list(s)
+    assert n0.labels.len() == 1 && n0.labels[0].label == "Shared Folders" && n0.labels[0].count == 11
+    let root_id = n0.labels[0].id.clone()
+    let _ = reduce(mut s, Act.Nav { act: NavAct.Fold { id: root_id.clone() } })
+    let n1 = leftnav_list(s)
+    assert n1.labels[0].open && n1.labels[0].count == 0
+    assert n1.labels[1].label == "billing@example.com" && n1.labels[1].count == 4
+    assert n1.labels[2].label == "sales@example.com" && n1.labels[2].count == 5
+    assert n1.labels[3].label == "solo@example.com" && n1.labels[3].count == 2
+
+    // 2. A group can be folded even while a folder inside it is open, and re-opens on navigating elsewhere.
+    s.prefs.sidebar_open.clear()
+    s.list.scope = "st:b_in"
+    let n2 = leftnav_list(s)
+    assert n2.labels[0].open
+    let _ = reduce(mut s, Act.Nav { act: NavAct.Fold { id: root_id.clone() } })
+    let n3 = leftnav_list(s)
+    assert n3.labels.len() == 1 && !n3.labels[0].open && n3.labels[0].count == 11
+    assert !s.prefs.sidebar_open.contains(root_id)
+    // Clicking again re-opens it; switching to another child resets the transient fold.
+    let _ = reduce(mut s, Act.Nav { act: NavAct.Fold { id: root_id.clone() } })
+    assert leftnav_list(s).labels[0].open
+    s.prefs.sidebar_open.clear()
+    let _ = reduce(mut s, Act.Nav { act: NavAct.Fold { id: root_id.clone() } })
+    assert !leftnav_list(s).labels[0].open
+    red_place(mut s, 4) // st:s_in
+    assert leftnav_list(s).labels[0].open
+
+    // 3. Pinned nested folders are lifted to the top (never hidden in a folded group), with no empty
+    //    synthetic group left behind and no double-counted unread badge.
+    s.list.scope = "@inboxes"
+    s.prefs.sidebar_open.clear()
+    s.prefs.folders_favorites = ["st:solo", "st:b_in"]
+    let n4 = leftnav_list(s)
+    assert n4.labels.len() == 3
+    assert n4.labels[0].id == "st:solo" && n4.labels[0].label == "solo@example.com / INBOX" && n4.labels[0].depth == 0 && n4.labels[0].count == 2
+    assert n4.labels[1].id == "st:b_in" && n4.labels[1].label == "billing@example.com / INBOX" && n4.labels[1].depth == 0 && n4.labels[1].count == 3
+    assert n4.labels[2].label == "Shared Folders" && !n4.labels[2].open && n4.labels[2].count == 6 // b_dr (1) + s_in (5)
+    let _ = reduce(mut s, Act.Nav { act: NavAct.Fold { id: root_id.clone() } })
+    let n5 = leftnav_list(s)
+    let saw_solo_group = false
+    for r in n5.labels { if r.group && r.label == "solo@example.com" { saw_solo_group = true } }
+    assert !saw_solo_group
+
+    // 4. Folders sheet (G) groups missing ancestors and renders leaf names instead of full paths.
+    s.prefs.folders_favorites.clear()
+    s.prefs.sidebar_open.clear()
+    s.folders_open = true
+    let app = TmApp {}
+    app.s = s
+    app.s.vw = 900.0
+    app.s.vh = 700.0
+    let sc0 = tm_render(app)
+    assert tm_has_text(sc0, "Shared Folders")
+    assert !tm_has_text(sc0, "Shared Folders/billing@example.com/INBOX")
+    assert !tm_has_text(sc0, "billing@example.com")
+    let _ = reduce(mut app.s, Act.Nav { act: NavAct.Fold { id: root_id } })
+    let sc1 = tm_render(app)
+    assert tm_has_text(sc1, "billing@example.com") && tm_has_text(sc1, "sales@example.com")
+}
+
 
 test "parse_cgroup_pids_max distinguishes unlimited max from finite limits" {
     assert parse_cgroup_pids_max("max\n") is .None

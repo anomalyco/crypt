@@ -180,9 +180,54 @@ fn lnm_skip_group(prefix: str) -> bool {
         || prefix.eq_ignore_ascii_case("INBOX")
 }
 
+/// Whether `id` names a real or synthetic ancestor of the currently selected custom folder.
+pub fn lnm_is_active_ancestor(s: Shell, id: str) -> bool {
+    let .Some(si) = s.place_of(s.list.scope) else { return false }
+    let p = s.dir.places[si]
+    if p.unified || p.role != "custom" { return false }
+    let dlen = p.delimiter.len()
+    if dlen == 0 || p.name.len() <= dlen + 1 { return false }
+    let real_name = ""
+    let real_match = false
+    if !id.starts_with("@group:") {
+        let .Some(pi) = s.place_of(id) else { return false }
+        if s.dir.places[pi].unified || s.dir.places[pi].account != p.account { return false }
+        real_name = s.dir.places[pi].name.clone()
+        real_match = true
+    }
+    let pos: u64 = 1
+    while pos + dlen < p.name.len() {
+        if lnm_matches_at(p.name, pos, p.delimiter) {
+            let prefix = p.name[0..pos].clone()
+            if real_match {
+                if prefix == real_name { return true }
+            } else if id == "@group:${lnm_key(p.account, prefix)}" {
+                return true
+            }
+            pos += dlen
+        } else {
+            pos += 1
+        }
+    }
+    false
+}
+
+/// Total upper bound on synthetic parent rows across all custom places (for scene node reserves).
+pub fn lnm_all_group_slots(s: Shell, cap: u64) -> u64 {
+    let extra: u64 = 0
+    for p in s.dir.places {
+        if extra >= cap { return cap }
+        if p.role != "custom" || p.delimiter.len() == 0 { continue }
+        extra += lnm_group_slots(p.name, p.delimiter)
+    }
+    std.num.min<u64>(extra, cap)
+}
+
 /// Builds the tree's nodes in directory order, inserting a synthetic collapsible parent right
 /// before the first visible child whose ancestor prefix has no place in `s.dir.places`.
-fn lnm_build_nodes(s: Shell, labels: Vec<u64>) -> Vec<LnmNode> {
+/// When `lift_pinned` is true, pinned folders are shown directly at the top level and do not
+/// synthesize empty ancestor groups of their own.
+fn lnm_build_nodes(s: Shell, labels: Vec<u64>, lift_pinned: bool) -> Vec<LnmNode> {
     let real: Map<str, bool> = Map.new()
     for p in s.dir.places {
         if !p.unified { real.insert(lnm_key(p.account, p.name), true) }
@@ -192,8 +237,9 @@ fn lnm_build_nodes(s: Shell, labels: Vec<u64>) -> Vec<LnmNode> {
     let next_key: u64 = s.dir.places.len()
     for index in labels {
         let p = s.dir.places[index]
+        let lifted = lift_pinned && lnm_favorite_pos(s, p.id) is .Some(_)
         let dlen = p.delimiter.len()
-        if dlen > 0 && p.name.len() > dlen + 1 {
+        if !lifted && dlen > 0 && p.name.len() > dlen + 1 {
             let pos: u64 = 1
             let prev_end: u64 = 0
             let segs: u64 = 0
@@ -246,9 +292,10 @@ fn lnm_parent(node: LnmNode, names: Map<str, u64>, n: u64) -> u64 {
     n
 }
 
-/// The links between labels, each one's rank and favorite position, and the number at the top.
-/// `n` stands for no label, so `first[n]` is the first of the top-level labels.
-fn lnm_links(s: Shell, nodes: Vec<LnmNode>, mut parent: Vec<u64>, mut first: Vec<u64>, mut sibling: Vec<u64>, mut rank: Vec<u64>, mut pin: Vec<u64>) -> u64 {
+/// The links between labels, each one's rank, favorite position, and descendant unread total,
+/// plus the number at the top. `n` stands for no label, so `first[n]` is the first top-level node.
+fn lnm_links(s: Shell, nodes: Vec<LnmNode>, lift_pinned: bool, mut parent: Vec<u64>, mut first: Vec<u64>,
+    mut sibling: Vec<u64>, mut rank: Vec<u64>, mut pin: Vec<u64>, mut sub_unread: Vec<u64>) -> u64 {
     let n = nodes.len()
     let names: Map<str, u64> = Map.new()
     for i in 0..n {
@@ -257,6 +304,7 @@ fn lnm_links(s: Shell, nodes: Vec<LnmNode>, mut parent: Vec<u64>, mut first: Vec
         parent.push(n)
         first.push(n)
         sibling.push(n)
+        sub_unread.push(0)
         let pr: u64 = if node.group {
             NAV_OPEN_MAX
         } else {
@@ -281,21 +329,27 @@ fn lnm_links(s: Shell, nodes: Vec<LnmNode>, mut parent: Vec<u64>, mut first: Vec
     let pos = n
     while pos > 0 {
         pos -= 1
-        let up = lnm_parent(nodes[pos], names, n)
+        let up = if lift_pinned && !nodes[pos].group && pin[pos] < NAV_OPEN_MAX {
+            n
+        } else {
+            lnm_parent(nodes[pos], names, n)
+        }
         parent[pos] = up
         sibling[pos] = first[up]
         first[up] = pos
         if up == n { tops += 1 }
     }
-    // A branch's best rank and pin position climb to each of its parents. A parent can stand
-    // after its child (a label just made is the directory's last until it is read again).
+    // A branch's best rank, pin position, and descendant unread sum climb to each of its parents.
+    // A parent can stand after its child (a label just made is the directory's last until re-read).
     for i in 0..n {
         let r = rank[i]
         let pr = pin[i]
+        let u = if nodes[i].group { 0u64 } else { nodes[i].unread }
         let at = parent[i]
         while at < n {
             if rank[at] > r { rank[at] = r }
             if pin[at] > pr { pin[at] = pr }
+            if u > 0 { sub_unread[at] += u }
             at = parent[at]
         }
     }
@@ -342,11 +396,33 @@ fn lnm_kept(tops: u64, head: u64, sibling: Vec<u64>, rank: Vec<u64>, pin: Vec<u6
     kept
 }
 
-/// A label as it is read under its parent, or its whole path with room around each delimiter at the top.
-fn lnm_text(node: LnmNode, nodes: Vec<LnmNode>, up: u64) -> str {
+/// Short label for a pinned nested folder lifted to the top of the sidebar: its last two
+/// path segments (e.g. `billing@example.com / INBOX`) so shared prefixes do not truncate it.
+fn lnm_short_path(name: str, delimiter: str) -> str {
+    let dlen = delimiter.len()
+    if dlen == 0 { return name.clone() }
+    let hits: u64 = 0
+    let pos = name.len()
+    while pos > dlen {
+        pos -= 1
+        if lnm_matches_at(name, pos, delimiter) {
+            hits += 1
+            if hits == 2 && pos + dlen < name.len() {
+                let tail = name[(pos + dlen)..name.len()].clone()
+                if tail.trim() != "" { return tail.replace(delimiter, " / ") }
+                break
+            }
+        }
+    }
+    name.replace(delimiter, " / ")
+}
+
+/// A label as it is read under its parent, or its path with room around each delimiter at the top.
+fn lnm_text(node: LnmNode, nodes: Vec<LnmNode>, up: u64, short_top: bool) -> str {
     if up == nodes.len() {
         let name = if node.name.len() > 0 { node.name } else { node.id }
-        return if node.delimiter.len() > 0 { name.replace(node.delimiter, " / ") } else { name.clone() }
+        if node.delimiter.len() == 0 { return name.clone() }
+        return if short_top { lnm_short_path(name, node.delimiter) } else { name.replace(node.delimiter, " / ") }
     }
     let pos = nodes[up].name.len() + node.delimiter.len()
     if pos < node.name.len() {
@@ -356,17 +432,23 @@ fn lnm_text(node: LnmNode, nodes: Vec<LnmNode>, up: u64) -> str {
     node.name.clone()
 }
 
+fn lnm_auto_open(s: Shell, id: str, here: bool, r: u64) -> bool {
+    if here || r != 0 { return false }
+    !(s.nav.folded_scope == s.list.scope && s.nav.folded_active.contains(id))
+}
+
 /// The rows in sight, pinned favorites first in user order, then each open label followed by
 /// all that shows under it before its next sibling.
 fn lnm_labels(s: Shell, labels: Vec<u64>, folders: Map<str, bool>, lit: bool, mut out: NavList) {
-    let nodes = lnm_build_nodes(s, labels)
+    let nodes = lnm_build_nodes(s, labels, true)
     let n = nodes.len()
     let parent: Vec<u64> = []
     let first: Vec<u64> = []
     let sibling: Vec<u64> = []
     let rank: Vec<u64> = []
     let pin: Vec<u64> = []
-    let tops = lnm_links(s, nodes, mut parent, mut first, mut sibling, mut rank, mut pin)
+    let sub_unread: Vec<u64> = []
+    let tops = lnm_links(s, nodes, true, mut parent, mut first, mut sibling, mut rank, mut pin, mut sub_unread)
     // Two accounts can both have a folder named Projects. Distinguish them
     // at the top level, before a click changes accounts or opens the tree.
     let names: Map<str, u64> = Map.new()
@@ -419,18 +501,20 @@ fn lnm_labels(s: Shell, labels: Vec<u64>, folders: Map<str, bool>, lit: bool, mu
             let folder = folders.contains(node.account)
             let here = !node.group && node.id == s.list.scope
             let kids = first[at] < n
-            // Only the label on screen and its parents have rank zero. Its parents stay open.
-            let opened = kids && ((!here && rank[at] == 0) || expanded.contains(node.id))
+            // Ancestors of the active folder open automatically unless explicitly folded for this scope.
+            let opened = kids && (lnm_auto_open(s, node.id, here, rank[at]) || expanded.contains(node.id))
             let depth: u64 = if level > 4 { 4 } else { level }
-            let label = lnm_text(node, nodes, up)
+            let lifted = up == n && !node.group && pin[at] < NAV_OPEN_MAX
+            let label = lnm_text(node, nodes, up, lifted)
             if up == n && (names.lookup(std.text.ascii_lower_str(node.name)) ?? 0) > 1 {
                 let owner = pane_account_name(s, node.account)
                 label = "${label} · ${owner}"
             }
             let glyph = if folder { "folder" } else { "tag" }
+            let count = if node.group { if opened { 0u64 } else { sub_unread[at] } } else { node.unread }
             out.labels.push(NavRow {
                 place: node.place, id: node.id.clone(), label, glyph,
-                quiet: true, depth, count: node.unread, kids, open: opened,
+                quiet: true, depth, count, kids, open: opened,
                 current: lit && here, folders: folder, group: node.group
             })
             if opened {
@@ -448,4 +532,51 @@ fn lnm_labels(s: Shell, labels: Vec<u64>, folders: Map<str, bool>, lit: bool, mu
             at = sibling[at]
         }
     }
+}
+
+/// Custom-folder rows for one account in the Folders sheet (`G`): groups missing (`\Noselect`)
+/// ancestors into collapsible rows (showing summed unread counts while folded) and displays leaf
+/// names indented by depth, while keeping real parent folders expanded as the sheet always has.
+pub fn folders_sheet_custom(s: Shell, labels: Vec<u64>) -> Vec<NavRow> {
+    let rows: Vec<NavRow> = []
+    if labels.len() == 0 { return rows }
+    let nodes = lnm_build_nodes(s, labels, false)
+    let n = nodes.len()
+    let parent: Vec<u64> = []
+    let first: Vec<u64> = []
+    let sibling: Vec<u64> = []
+    let rank: Vec<u64> = []
+    let pin: Vec<u64> = []
+    let sub_unread: Vec<u64> = []
+    let _ = lnm_links(s, nodes, false, mut parent, mut first, mut sibling, mut rank, mut pin, mut sub_unread)
+    let expanded: Map<str, bool> = Map.new()
+    for id in s.prefs.sidebar_open { expanded.insert(id.clone(), true) }
+
+    let at = first[n]
+    let level: u64 = 0
+    while at < n {
+        let up = parent[at]
+        let node = nodes[at]
+        let here = !node.group && node.id == s.list.scope
+        let kids = first[at] < n
+        let opened = kids && (!node.group || lnm_auto_open(s, node.id, here, rank[at]) || expanded.contains(node.id))
+        let depth: u64 = if level > 6 { 6 } else { level }
+        let label = lnm_text(node, nodes, up, false)
+        let count = if node.group { if opened { 0u64 } else { sub_unread[at] } } else { node.unread }
+        rows.push(NavRow {
+            place: node.place, id: node.id.clone(), label,
+            depth, count, kids, open: opened, current: here, folders: true, group: node.group
+        })
+        if opened {
+            at = first[at]
+            level += 1
+            continue
+        }
+        while sibling[at] == n && parent[at] < n {
+            at = parent[at]
+            if level > 0 { level -= 1 }
+        }
+        at = sibling[at]
+    }
+    rows
 }
