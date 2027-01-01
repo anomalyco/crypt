@@ -438,15 +438,15 @@ function enterLogin(error = ""): void {
   state.draftRows = []
   state.reader = null
   state.compose = null
-  state.searchQuery = null
-  state.searchHits = []
-  state.searchTotal = 0
-  state.searchNext = null
+  resetSearchState()
   state.cursorKey = null
   state.tab = null
   state.undoStack = []
   state.loadingList = false
   state.loadingMore = false
+  state.listError = ""
+  viewNeedsReload = false
+  viewNeedsQuietReload = false
   state.epoch += 1
   state.palette = { kind: "closed" }
   state.settingsOpen = false
@@ -485,11 +485,28 @@ async function loadDraftRows(): Promise<void> {
   }
 }
 
+let viewNeedsReload = false
+let viewNeedsQuietReload = false
+
+function resetSearchState(): void {
+  state.searchQuery = null
+  state.searchHits = []
+  state.searchTotal = 0
+  state.searchNext = null
+}
+
 async function loadView(opts: { more?: boolean; quiet?: boolean; preserveScroll?: boolean } = {}): Promise<void> {
   const { more = false, quiet = false, preserveScroll = false } = opts
   const epoch = ++state.epoch
   if (more) state.loadingMore = true
-  else if (!quiet) state.loadingList = true
+  else {
+    state.loadingMore = false
+    if (quiet) viewNeedsQuietReload = true
+    else {
+      viewNeedsReload = true
+      state.loadingList = true
+    }
+  }
   state.listError = ""
   if (!quiet) render(preserveScroll)
 
@@ -518,6 +535,10 @@ async function loadView(opts: { more?: boolean; quiet?: boolean; preserveScroll?
       isDraftsScope(state) && !more ? loadDraftRows() : Promise.resolve(),
     ])
     if (epoch !== state.epoch) return
+    if (!more) {
+      viewNeedsReload = false
+      viewNeedsQuietReload = false
+    }
     const v = ans.View
     state.view = v
     if (v.revision >= state.revision) state.revision = v.revision
@@ -570,6 +591,7 @@ async function loadSearch(
   if (more) state.loadingMore = true
   else if (!quiet) {
     state.loadingList = true
+    state.loadingMore = false
     state.searchHits = []
     state.searchTotal = 0
     state.searchNext = null
@@ -587,8 +609,7 @@ async function loadSearch(
         after: more ? state.searchNext : null,
       },
     })
-    if (epoch !== state.epoch) return
-    if (quiet && state.searchQuery === null) return
+    if (epoch !== state.epoch || state.searchQuery === null) return
     const p = ans.SearchPage
     if (p.revision >= state.revision) state.revision = p.revision
     state.searchHits = more ? [...state.searchHits, ...p.hits] : p.hits
@@ -608,7 +629,7 @@ async function loadSearch(
     }
     render(more || preserveScroll)
   } catch (err) {
-    if (epoch !== state.epoch || err instanceof AuthError) return
+    if (epoch !== state.epoch || state.searchQuery === null || err instanceof AuthError) return
     state.loadingList = false
     state.loadingMore = false
     if (quiet) return
@@ -1092,9 +1113,7 @@ const actions: Actions = {
     state.screen = "list"
     state.scope = scope
     state.tab = scope === "@inboxes" ? tab : null
-    state.searchQuery = null
-    state.searchHits = []
-    state.searchNext = null
+    resetSearchState()
     state.rows = []
     state.nextCursor = null
     state.cursorKey = null
@@ -1122,7 +1141,7 @@ const actions: Actions = {
     state.screen = "list"
     state.reader = null
     state.tab = tabId
-    state.searchQuery = null
+    resetSearchState()
     state.rows = []
     state.nextCursor = null
     state.cursorKey = null
@@ -1223,8 +1242,8 @@ const actions: Actions = {
 
   loadMore() {
     if (state.loadingMore) return
-    if (state.searchQuery !== null && state.searchNext) {
-      void loadSearch(state.searchQuery, true)
+    if (state.searchQuery !== null) {
+      if (state.searchNext) void loadSearch(state.searchQuery, true)
     } else if (state.nextCursor) {
       void loadView({ more: true, preserveScroll: true })
     }
@@ -1245,12 +1264,20 @@ const actions: Actions = {
 
   exitSearch() {
     if (state.searchQuery === null) return
-    state.searchQuery = null
-    state.searchHits = []
-    state.searchNext = null
-    state.searchTotal = 0
+    state.epoch += 1
+    resetSearchState()
     state.cursorKey = null
+    state.listError = ""
+    state.loadingList = false
+    state.loadingMore = false
+    if (viewNeedsReload || state.view === null) {
+      void loadView()
+      return
+    }
     render()
+    if (viewNeedsQuietReload) {
+      void loadView({ quiet: true, preserveScroll: true })
+    }
   },
 
   async checkNow(account?: string) {
