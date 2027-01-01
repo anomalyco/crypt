@@ -97,7 +97,7 @@ priv fn id_server_reply(mut st: IdServerState, line: str) {
             .RefuseIdBad => st.out.push("${tag} BAD ID rejected\r\n"),
             .DropOnId => st.drop_next_read = true,
             _ => {
-                if words == "ID (\"name\" \"Crypt\" \"version\" \"0.3.9\" \"vendor\" \"Anomaly\")" {
+                if words == "ID (\"name\" \"Crypt\" \"version\" \"0.3.10\" \"vendor\" \"Anomaly\")" {
                     st.saw_id = true
                 }
                 st.out.push("* ID (\"name\" \"Coremail\" \"version\" \"1.0\")\r\n${tag} OK ID completed\r\n")
@@ -190,7 +190,7 @@ test "imap_open sends RFC 2971 ID before EXAMINE when server advertises ID (#161
         let synced = link.sync("INBOX", "INBOX", "", [])?
         assert synced.validity == 42
         assert IdServerScript.id_count() == 1
-        assert IdServerScript.id_line() == "ID (\"name\" \"Crypt\" \"version\" \"0.3.9\" \"vendor\" \"Anomaly\")"
+        assert IdServerScript.id_line() == "ID (\"name\" \"Crypt\" \"version\" \"0.3.10\" \"vendor\" \"Anomaly\")"
         // Refreshing folders on the same connection does not re-send ID.
         let refreshed = link.list()?
         assert refreshed.len() == 1
