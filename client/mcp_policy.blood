@@ -481,8 +481,57 @@ pub fn agent_write_json(mut out: post.Out, p: AgentPolicy) {
     out.end_obj()
 }
 
-/// Atomically saves `policies` to `<profile_dir>/agents.json` with mode 0600.
-pub fn agents_save(profile_dir: str, policies: Vec<AgentPolicy>) -> bool needs { std.sys.Fs } {
+const AGENT_WRITE_LOCK_WAIT_NS: u64 = 1_000_000_000
+const AGENT_WRITE_LOCK_STEP_NS: u64 = 25_000_000
+
+/// Guards all policy writers with a stable private sidecar lock. Atomic rename
+/// alone does not serialize read-modify-write (connection tracking can race a
+/// permission revocation). Never remove the sidecar: another process may still
+/// hold its inode. Use short bounded waits on a single opened descriptor rather
+/// than failing ordinary contention immediately or blocking the UI indefinitely.
+priv fn agents_write_lock_within(profile_dir: str, budget: u64) -> Option<std.os.Fd>
+    needs { std.sys.Fs, std.sys.Clock } {
+    let path = agents_path(profile_dir)
+    if path == "" { return .None }
+    let lock_path = "${path}.lock"
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreateNoFollow, 384u32)?
+    } catch { std.sys.IoError { .. } => return .None }
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch { _ => { std.sys.Fs.close_quiet(move fd); return .None } }
+    if !(st.kind is .File) || (!std.os.windows() && ((st.mode & 63u16) != 0u16 || st.nlink != 1)) {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    let by = std.sys.Clock.now()
+    let locked = false
+    loop {
+        // Retry transient contention across platform-specific lock error mappings.
+        // Every unsuccessful attempt is bounded by the monotonic deadline.
+        locked = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { _ => false }
+        if locked { break }
+        let elapsed = std.sys.Clock.now() - by
+        if elapsed >= budget { break }
+        let remain = budget - elapsed
+        let step = if remain < AGENT_WRITE_LOCK_STEP_NS { remain } else { AGENT_WRITE_LOCK_STEP_NS }
+        std.sys.Clock.sleep(std.time.Duration { ns: step.to_i64() })
+        if std.sys.Clock.now() - by >= budget { break }
+    }
+    if !locked { std.sys.Fs.close_quiet(move fd); return .None }
+    let same = try {
+        let named = std.sys.Fs.lstat(lock_path)?
+        named.kind is .File && named.dev == st.dev && named.inode == st.inode && named.inode_hi == st.inode_hi
+            && (st.inode != 0 || st.inode_hi != 0)
+    } catch { _ => false }
+    if !same { std.sys.Fs.close_quiet(move fd); return .None }
+    .Some(move fd)
+}
+
+priv fn agents_write_lock(profile_dir: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } {
+    agents_write_lock_within(profile_dir, AGENT_WRITE_LOCK_WAIT_NS)
+}
+
+/// Caller must hold agents_write_lock through the entire read-modify-write.
+priv fn agents_save_locked(profile_dir: str, policies: Vec<AgentPolicy>) -> bool needs { std.sys.Fs } {
     let path = agents_path(profile_dir)
     if path.len() == 0 { return false }
     let out = post.Out.new()
@@ -494,6 +543,24 @@ pub fn agents_save(profile_dir: str, policies: Vec<AgentPolicy>) -> bool needs {
     out.end_list()
     out.end_obj()
     fs_write_atomic_0600(path, "${out.finish()}\n")
+}
+
+/// Migrate only the exact legacy file observed by the caller. A concurrent
+/// policy writer may have already created a newer set of client records.
+pub fn agents_migrate_legacy_if_unchanged(profile_dir: str, expected: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(lock) = agents_write_lock(profile_dir) else { return false }
+    defer std.sys.Fs.close_quiet(move lock)
+    let path = agents_path(profile_dir)
+    let current = try {
+        let st = std.sys.Fs.lstat(path)?
+        if !(st.kind is .File) || st.len == 0 || st.len > 65_536 { return false }
+        if !std.os.windows() && (st.mode & 18u16) != 0u16 { return false }
+        std.sys.Fs.read_text(path)?
+    } catch { _ => return false }
+    if current != expected { return false }
+    let .Some(flat) = agent_parse_legacy_flat(json_value(current)) else { return false }
+    agents_save_locked(profile_dir, [flat])
 }
 
 /// Looks up `client_id` in `<profile_dir>/agents.json`. Missing file returns defaults;
@@ -509,46 +576,89 @@ pub fn agent_get(profile_dir: str, client_id: str) -> AgentPolicy needs { std.sy
     agent_default(id)
 }
 
-/// Inserts or updates a client policy in `<profile_dir>/agents.json`. Refuses to overwrite an unreadable/corrupt file.
-pub fn agent_upsert(profile_dir: str, move policy: AgentPolicy) -> bool needs { std.sys.Fs } {
-    let .Ok(all) = agents_load_checked(profile_dir) else { return false }
-    let replaced = false
+/// Updates one explicit owner edit against the current policy under the writer lock.
+/// Unspecified fields, other clients, and connection timestamps survive concurrent edits.
+pub struct AgentEdit {
+    send: Option<bool> = .None
+    manage: Option<bool> = .None
+    scope: Option<AgentScope> = .None
+    confirmed_all: bool = false
+    now_ms: Option<u64> = .None
+}
+
+priv fn agents_replace_locked(profile_dir: str, move all: Vec<AgentPolicy>, move policy: AgentPolicy) -> bool needs { std.sys.Fs } {
     for i in 0..all.len() {
         if all[i].id == policy.id {
             all[i] = policy.clone()
-            replaced = true
-            break
+            return agents_save_locked(profile_dir, all)
         }
     }
-    if !replaced {
-        // Never evict an existing client policy at capacity; dropping a restricted client
-        // would silently widen it back to the unrestricted default.
-        if all.len() >= AGENT_CLIENTS_MAX { return false }
-        all.push(move policy)
+    // Never evict a restricted client at capacity.
+    if all.len() >= AGENT_CLIENTS_MAX { return false }
+    all.push(move policy)
+    agents_save_locked(profile_dir, all)
+}
+
+/// Inserts or updates a whole policy snapshot. Primarily for explicit fixtures;
+/// production owner edits must merge only fields actually requested below.
+pub fn agent_upsert(profile_dir: str, move policy: AgentPolicy) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(lock) = agents_write_lock(profile_dir) else { return false }
+    defer std.sys.Fs.close_quiet(move lock)
+    let .Ok(all) = agents_load_checked(profile_dir) else { return false }
+    agents_replace_locked(profile_dir, move all, move policy)
+}
+
+pub fn agent_edit(profile_dir: str, client_id: str, edit: AgentEdit) -> Option<AgentPolicy>
+    needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(lock) = agents_write_lock(profile_dir) else { return .None }
+    defer std.sys.Fs.close_quiet(move lock)
+    let .Ok(all) = agents_load_checked(profile_dir) else { return .None }
+    let id = agent_clean_id(client_id)
+    let p = agent_default(id)
+    for i in 0..all.len() {
+        if all[i].id == id { p = all[i].clone(); break }
     }
-    agents_save(profile_dir, all)
+    if edit.send is .Some(on) { p.allow_send = on }
+    if edit.manage is .Some(on) { p.allow_manage = on }
+    if edit.scope is .Some(sc) {
+        // Confirmation was gathered before locking; do not silently widen a
+        // policy that was narrowed by another writer in the meantime.
+        if sc.is_all() && !p.scope.is_all() && !edit.confirmed_all { return .None }
+        p.scope = sc.clone()
+    }
+    if edit.now_ms is .Some(now) {
+        if p.first_ms == 0 { p.first_ms = now }
+        if now > p.seen_ms { p.seen_ms = now }
+    }
+    if !agents_replace_locked(profile_dir, move all, p.clone()) { return .None }
+    .Some(p)
 }
 
 /// Records that `client_id` connected, creating a default entry if not yet present.
-pub fn agent_touch(profile_dir: str, client_id: str, now_ms: u64) needs { std.sys.Fs } {
+pub fn agent_touch(profile_dir: str, client_id: str, now_ms: u64) needs { std.sys.Fs, std.sys.Clock } {
     if profile_dir.len() == 0 { return }
+    let .Some(lock) = agents_write_lock(profile_dir) else { return }
+    defer std.sys.Fs.close_quiet(move lock)
     let id = agent_clean_id(client_id)
     let .Ok(all) = agents_load_checked(profile_dir) else { return }
     for i in 0..all.len() {
         if all[i].id == id {
-            if now_ms > all[i].seen_ms + 60_000 {
+            if now_ms > all[i].seen_ms && now_ms - all[i].seen_ms > 60_000 {
                 all[i].seen_ms = now_ms
-                let _ = agents_save(profile_dir, all)
+                let _ = agents_save_locked(profile_dir, all)
             }
             return
         }
     }
-    let p = AgentPolicy { id, first_ms: now_ms, seen_ms: now_ms }
-    let _ = agent_upsert(profile_dir, move p)
+    if all.len() >= AGENT_CLIENTS_MAX { return }
+    all.push(AgentPolicy { id, first_ms: now_ms, seen_ms: now_ms })
+    let _ = agents_save_locked(profile_dir, all)
 }
 
 /// Removes `client_id` from `<profile_dir>/agents.json`. Returns true if it was present and saved.
-pub fn agent_forget(profile_dir: str, client_id: str) -> bool needs { std.sys.Fs } {
+pub fn agent_forget(profile_dir: str, client_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(lock) = agents_write_lock(profile_dir) else { return false }
+    defer std.sys.Fs.close_quiet(move lock)
     let id = agent_clean_id(client_id)
     let .Ok(all) = agents_load_checked(profile_dir) else { return false }
     let found = false
@@ -562,7 +672,7 @@ pub fn agent_forget(profile_dir: str, client_id: str) -> bool needs { std.sys.Fs
         }
     }
     if !found { return false }
-    agents_save(profile_dir, all)
+    agents_save_locked(profile_dir, all)
 }
 
 /// Whether `policy` allows an exact account ID (never prefix-matching `"acct:other"`).

@@ -177,6 +177,116 @@ test "agents.json fails closed on corrupt JSON or loose permissions without over
     }
 }
 
+test "agent policy writer waits for a bounded lock and preserves concurrent revocation" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = mcp_test_dir("agent-write-lock")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let granted = AgentPolicy { id: "fixture", allow_manage: true, allow_send: true, scope: .Only { ids: ["a"] }, seen_ms: 1 }
+        let revoked = AgentPolicy { id: "fixture", scope: .Only { ids: ["b"] }, seen_ms: 2 }
+        assert agent_upsert(dir, granted.clone())
+        {
+            // Holding the lock on this thread makes the timeout deterministic.
+            let .Some(lock) = agents_write_lock(dir) else { assert false; return }
+            defer std.sys.Fs.close_quiet(move lock)
+            let before = std.sys.Clock.now()
+            let blocked = agents_write_lock_within(dir, 50_000_000)
+            match move blocked {
+                .Some(fd) => { std.sys.Fs.close_quiet(move fd); assert false }
+                .None => ()
+            }
+            let elapsed = std.sys.Clock.now() - before
+            assert elapsed >= 50_000_000 && elapsed < 3_000_000_000
+            let still_granted = agent_get(dir, "fixture")
+            assert still_granted.allow_manage && still_granted.allow_send
+        }
+        let .Some(lock) = agents_write_lock(dir) else { assert false; return }
+        let ready = std.sync.Channel.new<u8>(1)
+        let ready_tx = ready.sink()
+        let done = std.sync.Channel.new<u8>(1)
+        let done_tx = done.sink()
+        scope {
+            // Hold the real sidecar lock while a competing connection tries to touch.
+            let worker = fork {
+                let _ = ready_tx.send(1u8)
+                agent_touch(dir, "fixture", 200_000)
+                let _ = done_tx.send(1u8)
+            }
+            let started = try { ready.recv()? == 1u8 } catch { _ => false }
+            std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+            let waited = done.len() == 0
+            let saved = agents_save_locked(dir, [revoked.clone()])
+            std.sys.Fs.close_quiet(move lock)
+            let _ = worker.join()
+            assert started && waited && saved
+        }
+        ready_tx.release()
+        done_tx.release()
+        ready.close()
+        done.close()
+        let _ = std.sync.Channel.into_vec(move ready)
+        let _ = std.sync.Channel.into_vec(move done)
+        let current = agent_get(dir, "fixture")
+        assert !current.allow_manage && !current.allow_send
+        assert current.scope == revoked.scope && current.seen_ms == 200_000
+        // A stale legacy migration must not resurrect the grant or erase new clients.
+        let stale_legacy = "{\"allow_manage\":true}"
+        assert !agents_migrate_legacy_if_unchanged(dir, stale_legacy)
+        assert !agent_get(dir, "fixture").allow_manage
+        agent_touch(dir, "fresh", 200_000)
+        assert !agent_get(dir, "fresh").allow_manage
+        assert agent_forget(dir, "fresh")
+        let legacy_dir = mcp_test_dir("agent-write-legacy")
+        defer { let _ = try std.sys.Fs.remove_tree(legacy_dir) }
+        assert fs_write_atomic_0600(agents_path(legacy_dir), stale_legacy)
+        assert agents_migrate_legacy_if_unchanged(legacy_dir, stale_legacy)
+        assert agent_get(legacy_dir, "default").allow_manage
+        assert !agents_migrate_legacy_if_unchanged(legacy_dir, stale_legacy)
+        // Invalid sidecars fail closed, rather than silently replacing the lock.
+        let sidecar = "${agents_path(dir)}.lock"
+        let _ = std.sys.Fs.remove(sidecar)?
+        std.sys.Fs.create_dir_mode(sidecar, 448u32)?
+        let unchanged = std.sys.Fs.read_text(agents_path(dir))?
+        agent_touch(dir, "fixture", 300_000)
+        assert !agent_upsert(dir, granted)
+        assert std.sys.Fs.read_text(agents_path(dir))? == unchanged
+    }
+}
+
+test "owner edits merge current permission fields and refuse stale widening" {
+    provide { std.sys.Host } {
+        let dir = mcp_test_dir("agent-owner-edit")
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        assert agent_upsert(dir, AgentPolicy { id: "default", allow_send: true, allow_manage: true, scope: .Only { ids: ["work"] }, first_ms: 10, seen_ms: 200 })
+        assert agent_upsert(dir, AgentPolicy { id: "other", scope: .Only { ids: ["other"] } })
+        // Real UI action queues the send toggle while its cached Manage is still true.
+        let shell = Shell {}
+        shell.native.profile_dir = dir.clone()
+        shell.native.agents = agent_get(dir, "default")
+        native_reduce(mut shell, .AgentAllowSend { on: false })
+        // Another owner command revokes Manage while the UI still holds its prior view.
+        assert agent_edit(dir, "default", AgentEdit { manage: .Some(false), now_ms: .Some(300) }) is .Some(_)
+        assert native_agents_save(shell)
+        let current = agent_get(dir, "default")
+        assert !current.allow_send && !current.allow_manage
+        assert current.scope == .Only { ids: ["work"] } && current.first_ms == 10 && current.seen_ms == 300
+        assert agent_get(dir, "other").scope == .Only { ids: ["other"] }
+        // A scope edit that did not gather widening confirmation cannot revive all-mail access.
+        assert agent_edit(dir, "default", AgentEdit { scope: .Some(.All) }) is .None
+        assert agent_get(dir, "default").scope == .Only { ids: ["work"] }
+        assert agent_edit(dir, "default", AgentEdit { scope: .Some(.All), confirmed_all: true }) is .Some(_)
+        let widened = agent_get(dir, "default")
+        assert widened.scope.is_all() && !widened.allow_send && !widened.allow_manage
+        // The inverse toggle preserves a separately revoked Send and a more recent timestamp.
+        assert agent_edit(dir, "default", AgentEdit { manage: .Some(true), now_ms: .Some(100) }) is .Some(_)
+        assert agent_get(dir, "default").seen_ms == 300
+        shell.native.agent_send_edit = .None
+        native_reduce(mut shell, .AgentAllowManage { on: false })
+        assert native_agents_save(shell)
+        let final = agent_get(dir, "default")
+        assert !final.allow_send && !final.allow_manage
+    }
+}
+
 test "mcp_catalog_list matches mcp_tool_tier, forward is destructive, and read_only exposes 6 base tools" {
     provide { std.sys.Host, NativeKeychain } {
         let all = json_value(mcp_catalog_list(McpConfig {}))

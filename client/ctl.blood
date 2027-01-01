@@ -1348,12 +1348,9 @@ priv fn ctl_agents(profile: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.s
             if !ctl_confirm_agent(id, desc, confirmed) { return 1 }
         }
         if !ctl_ensure_dir(profile) { return ctl_err("could not access profile directory") }
-        let now = wall_ms()
-        let p = agent_get(profile, id)
-        if p.first_ms == 0 { p.first_ms = now }
-        p.seen_ms = now
-        if tier == "send" { p.allow_send = on } else { p.allow_manage = on }
-        if !agent_upsert(profile, p.clone()) { return ctl_err("could not save agents.json") }
+        let edit = AgentEdit { send: if tier == "send" { .Some(on) } else { .None },
+            manage: if tier == "manage" { .Some(on) } else { .None }, now_ms: .Some(wall_ms()) }
+        let .Some(p) = agent_edit(profile, id, edit) else { return ctl_err("could not save agents.json (busy or invalid); retry") }
         ctl_println("client=${p.id} allow_send=${p.allow_send} allow_manage=${p.allow_manage} scope=${agent_scope_text(p)} send_hold_ms=${agent_hold_ms(p)}")
         return 0
     }
@@ -1374,16 +1371,14 @@ priv fn ctl_agents(profile: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.s
         let .Some(scope) = agent_parse_scope_arg(raw) else {
             return ctl_err("scope must be \"all\", a JSON array of account/mailbox ids, or {\"allowed_accounts\":[...]}")
         }
-        let p = agent_get(profile, id)
-        if scope.is_all() && !p.scope.is_all() {
+        let allowed_all = confirmed
+        if scope.is_all() && !agent_get(profile, id).scope.is_all() {
             if !ctl_confirm_agent(id, "see all mail", confirmed) { return 1 }
+            allowed_all = true
         }
         if !ctl_ensure_dir(profile) { return ctl_err("could not access profile directory") }
-        let now = wall_ms()
-        if p.first_ms == 0 { p.first_ms = now }
-        p.seen_ms = now
-        p.scope = move scope
-        if !agent_upsert(profile, p.clone()) { return ctl_err("could not save agents.json") }
+        let edit = AgentEdit { scope: .Some(move scope), confirmed_all: allowed_all, now_ms: .Some(wall_ms()) }
+        let .Some(p) = agent_edit(profile, id, edit) else { return ctl_err("could not save agents.json (busy, invalid or scope changed); retry") }
         ctl_println("client=${p.id} scope=${agent_scope_text(p)}")
         return 0
     }
@@ -1394,7 +1389,7 @@ priv fn ctl_agents(profile: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.s
             return ctl_err("pass --confirm to forget client \"${id}\". Nothing was changed.")
         }
         if !agent_forget(profile, id) {
-            return ctl_err("no client \"${id}\" in agents.json")
+            return ctl_err("could not forget client \"${id}\" in agents.json (missing, busy or invalid)")
         }
         ctl_println("forgot client=${id}")
         return 0

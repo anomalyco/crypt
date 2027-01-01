@@ -82,7 +82,8 @@ pub struct NativeState {
     keep_running_synced: bool = false
     keep_running_last: bool = false
     agents: AgentPolicy = AgentPolicy {}
-    agents_dirty: bool = false
+    agent_send_edit: Option<bool> = .None
+    agent_manage_edit: Option<bool> = .None
     agents_reload_next: bool = false
     prefs_dirty: bool = false
     auto_sync_dirty: bool = false
@@ -100,7 +101,7 @@ pub struct NativeState {
 }
 
 /// Initializes native state once when a window or capture starts. Never prompts the OS.
-pub fn native_init(mut s: Shell, l: Launch, settings_path: str) needs { NativeDesktop, std.sys.Fs } {
+pub fn native_init(mut s: Shell, l: Launch, settings_path: str) needs { NativeDesktop, std.sys.Fs, std.sys.Clock } {
     s.native.live = (l.mode is .Window) && !l.demo
     if settings_path != "" {
         let dir = std.path.parent_in(std.path.host_flavor(), settings_path) ?? ""
@@ -153,7 +154,7 @@ pub fn native_prefs_load(mut p: Prefs, v: std.json.Value) {
 /// Detects a legacy flat `{"allow_send":...}` `agents.json` (including one written before mode-0600
 /// enforcement, provided it is not group/world-writable) and optionally rewrites it to the unified
 /// `{"clients":[{"id":"default",...}]}` schema with mode 0600. Never creates a missing file.
-priv fn native_agents_migrate_legacy(profile_dir: str, persist: bool) -> Option<AgentPolicy> needs { std.sys.Fs } {
+priv fn native_agents_migrate_legacy(profile_dir: str, persist: bool) -> Option<AgentPolicy> needs { std.sys.Fs, std.sys.Clock } {
     let path = agents_path(profile_dir)
     if path.len() == 0 { return .None }
     let text = try {
@@ -165,14 +166,14 @@ priv fn native_agents_migrate_legacy(profile_dir: str, persist: bool) -> Option<
     let root = std.json.decode_value_bytes(text, 16) ?? std.json.Value.Null
     let pol = agent_parse_legacy_flat(root)?
     if persist {
-        let _ = agents_save(profile_dir, [pol.clone()])
+        if !agents_migrate_legacy_if_unchanged(profile_dir, text) { return .None }
     }
     .Some(pol)
 }
 
 /// Reads the `"default"` client entry from `<profile_dir>/agents.json` via `mcp_policy.blood`,
 /// gracefully migrating a legacy flat file when present. Never creates a missing file on read.
-pub fn native_agents_load(mut s: Shell) needs { std.sys.Fs } {
+pub fn native_agents_load(mut s: Shell) needs { std.sys.Fs, std.sys.Clock } {
     if s.native.profile_dir == "" { return }
     if native_agents_migrate_legacy(s.native.profile_dir, s.native.live) is .Some(migrated) {
         s.native.agents = migrated
@@ -181,16 +182,11 @@ pub fn native_agents_load(mut s: Shell) needs { std.sys.Fs } {
     s.native.agents = agent_get(s.native.profile_dir, "default")
 }
 
-/// Updates only the `"default"` client's send/manage toggles in `<profile_dir>/agents.json` via
-/// `mcp_policy.blood`, preserving all other clients, scope, timestamps, and mode 0600.
-pub fn native_agents_save(s: Shell) -> bool needs { std.sys.Fs } {
+/// Persist only the explicitly touched owner toggles, not the cached UI policy.
+pub fn native_agents_save(s: Shell) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if s.native.profile_dir == "" { return true }
-    let cur = native_agents_migrate_legacy(s.native.profile_dir, false)
-        ?? agent_get(s.native.profile_dir, "default")
-    cur.allow_send = s.native.agents.allow_send
-    cur.allow_manage = s.native.agents.allow_manage
-    if cur.send_hold_ms < AGENT_HOLD_MIN_MS { cur.send_hold_ms = AGENT_HOLD_DEFAULT_MS }
-    agent_upsert(s.native.profile_dir, move cur)
+    let edit = AgentEdit { send: s.native.agent_send_edit, manage: s.native.agent_manage_edit }
+    agent_edit(s.native.profile_dir, "default", edit) is .Some(_)
 }
 
 /// Returns true if `name` has an extension Quick Look draws safely without web views.
@@ -319,11 +315,11 @@ pub fn native_reduce(mut s: Shell, act: NativeAct) {
             if on && s.native.agents.send_hold_ms < AGENT_HOLD_MIN_MS {
                 s.native.agents.send_hold_ms = AGENT_HOLD_DEFAULT_MS
             }
-            s.native.agents_dirty = true
+            s.native.agent_send_edit = .Some(on)
         }
         .AgentAllowManage { on } => {
             s.native.agents.allow_manage = on
-            s.native.agents_dirty = true
+            s.native.agent_manage_edit = .Some(on)
         }
         .UpdatePress => {
             if s.native.update.status == UpdateStatus.Checking { return }
@@ -369,24 +365,26 @@ pub fn ql_prepare_dir(s: Shell) needs { std.sys.Fs } {
 /// pushes queued jobs to the background worker, and drains replies.
 pub fn native_turn(mut s: Shell, mut sh: ui.Window, ntx: std.sync.Sink<NativeJob>,
                    nrx: std.sync.Channel<NativeReply>) -> bool
-    needs { NativeDesktop, NativeKeychain, ui.WindowHost, std.sys.Fs, std.sys.Env } {
+    needs { NativeDesktop, NativeKeychain, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let changed = false
     if std.os.macos() && (!s.native.keep_running_synced || s.native.keep_running_last != s.prefs.keep_running) {
         let _ = NativeDesktop.set_keep_running(if s.prefs.keep_running { 1 } else { 0 })
         s.native.keep_running_synced = true
         s.native.keep_running_last = s.prefs.keep_running
     }
+    if s.native.agent_send_edit is .Some(_) || s.native.agent_manage_edit is .Some(_) {
+        let saved = native_agents_save(s)
+        s.native.agent_send_edit = .None
+        s.native.agent_manage_edit = .None
+        s.native.agents_reload_next = false
+        native_agents_load(mut s)
+        if !saved { s.say("Couldn’t save agent permissions.", .Warn, "", .Nothing, 6000) }
+        changed = true
+    }
     if s.native.agents_reload_next {
         s.native.agents_reload_next = false
         native_agents_load(mut s)
         changed = true
-    }
-    if s.native.agents_dirty {
-        s.native.agents_dirty = false
-        if !native_agents_save(s) {
-            s.say("Couldn’t save agent permissions.", .Warn, "", .Nothing, 6000)
-            changed = true
-        }
     }
     if s.native.login_open_next {
         s.native.login_open_next = false
