@@ -363,6 +363,16 @@ pub fn active_pull_folder_progress(active: ActivePull) -> Option<(u64, u64)> {
         _ => .None
     }
 }
+
+/// True while a user-initiated non-inbox folder pull is still authenticating, preparing, or
+/// listing headers before downloading message bodies.
+pub fn active_pull_is_user_folder_checking(active: ActivePull) -> bool {
+    match active {
+        .Imap { target: .Folder { origin: .User, .. }, phase, .. } =>
+            phase is .Authenticating { .. } | .Preparing { .. } | .Listing { .. }
+        _ => false
+    }
+}
 pub fn active_pull_stream_key(active: ActivePull) -> str {
     match active {
         .None | .Gmail { .. } => ""

@@ -1185,7 +1185,7 @@ pub fn reduce(mut s: Shell, act: Act) -> Cmd<Act> {
         .CheckMail => {
             request_manual(mut s, .CheckMail)
             refresh_begin(mut s)
-            if !s.search.open { folder_visible(mut s, s.list.scope) }
+            if !s.search.open { folder_visible_now(mut s, s.list.scope) }
         }
         .CheckAccount { account } => {
             if account != "" {

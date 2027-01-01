@@ -888,6 +888,8 @@ pub struct FolderProgress {
     total: u64 = 0
     /// True while seeded before the worker answers `Queued`; cleared if the request retires.
     pending: bool = false
+    /// True once every tracked server folder for this progress entry has completed a prior sync.
+    synced: bool = false
 }
 
 @derive(Copy)
@@ -1082,6 +1084,9 @@ pub struct Shell {
     bound_imap: Vec<str> = []
     /// In-flight non-inbox IMAP folder reads and their latest progress (mailboxes.blood).
     folder_progress: Vec<FolderProgress> = []
+    /// Last client-side check timestamps (`"${account}\x1f${folder}"` -> clock ms) for automatic
+    /// `folder_visible` freshness throttling.
+    folder_checked_ms: Map<str, u64> = Map.new()
     bound_write: Vec<str> = []
     online: bool = false
     automatic: bool = false

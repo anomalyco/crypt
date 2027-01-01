@@ -7,6 +7,8 @@ pub struct ImapFolder {
     suggested: str
     assigned: bool
     special_use: post.ImapSpecialUse = .None
+    synced: bool = false
+    synced_ms: u64 = 0
 }
 
 fn imap_folders(account: std.json.Value) -> Vec<ImapFolder> {
@@ -19,7 +21,8 @@ fn imap_folders(account: std.json.Value) -> Vec<ImapFolder> {
         if name == "" || role == "inbox" { continue }
         folders.push(ImapFolder { name, role, box: word(f, "mailbox"),
             suggested: word(f, "suggested_role"), assigned: wire_flag(f, "assigned"),
-            special_use: post.imap_special_use_of(word(f, "special_use")) })
+            special_use: post.imap_special_use_of(word(f, "special_use")),
+            synced: wire_flag(f, "synced"), synced_ms: wire_num(f, "synced_ms") })
     }
     folders
 }
@@ -91,7 +94,59 @@ fn folder_bound(s: Shell, account: str) -> bool {
     s.setup.signed.contains(account) || s.bound_imap.contains(account)
 }
 
-fn folder_visible(mut s: Shell, id: str) {
+/// Minimum interval between automatic `folder_visible` IMAP re-checks of the same folder when
+/// switching tabs. Manual refresh (`CheckMail` / `Check a folder…`) bypasses this cooldown.
+const FOLDER_RECHECK_MS: u64 = 60_000
+const FOLDER_CHECKED_MAX: u64 = 256
+
+fn folder_check_key(account: str, folder: str) -> str { "${account}\x1f${folder}" }
+
+fn folder_find(s: Shell, account: str, folder: str) -> Option<ImapFolder> {
+    for a in s.dir.accounts {
+        if a.id != account { continue }
+        for f in a.imap_folders {
+            if f.name == folder { return .Some(f.clone()) }
+        }
+        return .None
+    }
+    .None
+}
+
+fn folder_is_synced(s: Shell, account: str, folder: str) -> bool {
+    match folder_find(s, account, folder) {
+        .Some(f) => f.synced
+        .None => false
+    }
+}
+
+fn folder_fresh(s: Shell, account: str, folder: str) -> bool {
+    let now = s.clock.now_ms
+    if now == 0 { return false }
+    if folder_find(s, account, folder) is .Some(f) {
+        if f.synced && f.synced_ms > 0 && now >= f.synced_ms && now - f.synced_ms < FOLDER_RECHECK_MS {
+            return true
+        }
+    }
+    if s.folder_checked_ms.lookup(folder_check_key(account, folder)) is .Some(ts) {
+        if ts > 0 && now >= ts && now - ts < FOLDER_RECHECK_MS { return true }
+    }
+    false
+}
+
+fn folder_checked_note(mut s: Shell, account: str, folder: str) {
+    if s.clock.now_ms == 0 { return }
+    let key = folder_check_key(account, folder)
+    if s.folder_checked_ms.len() >= FOLDER_CHECKED_MAX && !s.folder_checked_ms.contains(key) {
+        s.folder_checked_ms.clear()
+    }
+    s.folder_checked_ms.insert(key, s.clock.now_ms)
+}
+
+fn folder_visible(mut s: Shell, id: str) { folder_visible_with(mut s, id, false) }
+
+fn folder_visible_now(mut s: Shell, id: str) { folder_visible_with(mut s, id, true) }
+
+fn folder_visible_with(mut s: Shell, id: str, force: bool) {
     if id == "" || s.dir.network == "Offline" || (limited_downloads(s) && !s.dir.download) { return }
     for place in s.dir.places {
         if place.id != id || place.role == "inbox" { continue }
@@ -108,6 +163,8 @@ fn folder_visible(mut s: Shell, id: str) {
                 }
             }
             if name != "" {
+                if !force && folder_fresh(s, a.id, name) { continue }
+                folder_checked_note(mut s, a.id, name)
                 folder_progress_seed(mut s, a.id, name, id)
                 request(mut s, .FolderRead { account: a.id.clone(), folder: name, scope: id.clone() })
             }
@@ -150,9 +207,11 @@ const FOLDER_PROGRESS_MAX: u64 = 16
 /// shows "Checking …" instead of "Nothing here" while the worker finishes an earlier step (#216).
 /// Never overwrites counts for a read already in flight.
 fn folder_progress_seed(mut s: Shell, account: str, folder: str, scope: str) {
+    let synced = folder_is_synced(s, account, folder)
     for i in 0..s.folder_progress.len() {
         if s.folder_progress[i].account == account && s.folder_progress[i].folder == folder {
             s.folder_progress[i].scope = scope.clone()
+            s.folder_progress[i].synced = synced
             return
         }
     }
@@ -160,7 +219,7 @@ fn folder_progress_seed(mut s: Shell, account: str, folder: str, scope: str) {
         let _ = try s.folder_progress.remove(0)
     }
     s.folder_progress.push(FolderProgress {
-        account: account.clone(), folder: folder.clone(), scope: scope.clone(), done: 0, total: 0, pending: true,
+        account: account.clone(), folder: folder.clone(), scope: scope.clone(), done: 0, total: 0, pending: true, synced,
     })
 }
 
@@ -192,6 +251,7 @@ fn folder_progress_set(mut s: Shell, account: str, folder: str, scope: str, done
     }
     s.folder_progress.push(FolderProgress {
         account: account.clone(), folder: folder.clone(), scope: scope.clone(), done: clamped, total, pending: false,
+        synced: folder_is_synced(s, account, folder),
     })
 }
 
@@ -219,6 +279,14 @@ fn folder_progress_clear(mut s: Shell, account: str, folder: str) {
     }
 }
 
+/// Whether an in-flight folder read should replace the empty-list state ("Nothing here"):
+/// true while actively downloading messages (`total > 0`) or before the folder has ever completed
+/// an initial sync (`!synced`). Already-synced empty folders show "Nothing here" immediately with
+/// the non-blocking footer chip instead.
+fn folder_progress_blocks_empty(fp: FolderProgress) -> bool {
+    fp.total > 0 || !fp.synced
+}
+
 /// Active folder-read progress for the list currently on screen, if any.
 /// Across a unified folder with multiple accounts in flight, combines counts so a queued or
 /// parked first account never hides another account's active download (#216).
@@ -227,11 +295,13 @@ fn folder_progress_here(s: Shell) -> Option<FolderProgress> {
     let count: u64 = 0
     let done: u64 = 0
     let total: u64 = 0
+    let all_synced = true
     let first = FolderProgress {}
     for p in s.folder_progress {
         if p.scope != "" && p.scope == s.list.scope {
             if count == 0 { first = p.clone() }
             count += 1
+            if !p.synced { all_synced = false }
             if p.total > 0 {
                 done += p.done
                 total += p.total
@@ -242,7 +312,7 @@ fn folder_progress_here(s: Shell) -> Option<FolderProgress> {
     if count > 1 {
         let label = if s.list.title != "" { s.list.title.clone() } else { first.folder.clone() }
         return .Some(FolderProgress {
-            account: "", folder: label, scope: s.list.scope.clone(), done, total, pending: false,
+            account: "", folder: label, scope: s.list.scope.clone(), done, total, pending: false, synced: all_synced,
         })
     }
     let unscoped: Option<FolderProgress> = .None
@@ -267,6 +337,11 @@ fn folder_progress_line(p: FolderProgress) -> str {
 }
 fn folder_finished(mut s: Shell, account: str, folder: str, scope: str, err: str, fallback: str) {
     folder_progress_clear(mut s, account, folder)
+    if err == "" {
+        folder_checked_note(mut s, account, folder)
+    } else {
+        let _ = s.folder_checked_ms.remove(folder_check_key(account, folder))
+    }
     if !folder_here(s, account, scope) { return }
     folder_updated(mut s, account)
     if err == "" {

@@ -2124,3 +2124,76 @@ test "unified folder opening seeds pending progress, aggregates accounts, clears
     assert s.folder_progress.len() == 1
     assert s.folder_progress[0].account == "b" && s.folder_progress[0].done == 5
 }
+
+test "already-synced empty folder stays non-blocking and honors 60s freshness cooldown until manual refresh" {
+    let s = Shell {}
+    s.dir.loaded = true
+    s.clock.now_ms = 500_000
+    s.dir.places = [
+        Place { id: "@inboxes", name: "Inbox", role: "inbox", unified: true },
+        Place { id: "@junk", name: "Spam", role: "junk", unified: true },
+    ]
+    let parsed = imap_folders(json_value("{\"imap_folders\":[{\"name\":\"[Gmail]/Spam\",\"role\":\"junk\",\"assigned\":false,\"synced\":true,\"synced_ms\":400000}]}"))
+    assert parsed.len() == 1 && parsed[0].synced && parsed[0].synced_ms == 400_000
+
+    s.dir.accounts = [
+        Account {
+            id: "a", imap: true, address: "a@example.invalid",
+            imap_folders: [ImapFolder { name: "[Gmail]/Spam", role: "junk", box: "a:junk", suggested: "", assigned: false, synced: true, synced_ms: 400_000 }],
+        },
+        Account {
+            id: "b", imap: true, address: "b@example.invalid",
+            imap_folders: [ImapFolder { name: "[Gmail]/Spam", role: "junk", box: "b:junk", suggested: "", assigned: false, synced: true, synced_ms: 400_000 }],
+        },
+    ]
+    s.bound_imap = ["a", "b"]
+
+    // Both accounts were previously synced (> 60s ago): queues FolderRead, marks synced=true so
+    // empty view shows "Nothing here" + footer chip instead of a blocking centered spinner.
+    red_place(mut s, 1)
+    let .Some(fp_all) = folder_progress_here(s) else { assert false; return }
+    assert fp_all.synced && !folder_progress_blocks_empty(fp_all)
+    assert s.net.queue.len() == 3 // View + 2 FolderReads
+
+    // Once downloading begins (total > 0), progress blocks the empty view with a progress bar.
+    folder_progress_set(mut s, "a", "[Gmail]/Spam", "@junk", 2, 10)
+    let .Some(fp_dl) = folder_progress_here(s) else { assert false; return }
+    assert fp_dl.total == 10 && folder_progress_blocks_empty(fp_dl)
+
+    // Finish both cleanly, then revisit within 60s: cooldown skips redundant FolderReads.
+    folder_finished(mut s, "a", "[Gmail]/Spam", "@junk", "", "")
+    folder_finished(mut s, "b", "[Gmail]/Spam", "@junk", "", "")
+    s.net.queue.clear()
+    s.clock.now_ms = 530_000
+    red_place(mut s, 0)
+    s.net.queue.clear()
+    red_place(mut s, 1)
+    let reads: u64 = 0
+    for q in s.net.queue { if q.kind is .FolderRead { .. } { reads += 1 } }
+    assert reads == 0
+
+    // Manual Command-R (Act.CheckMail) bypasses the 60s cooldown and checks immediately.
+    s.net.queue.clear()
+    let _ = reduce(mut s, Act.CheckMail)
+    let forced_reads: u64 = 0
+    for q in s.net.queue { if q.kind is .FolderRead { .. } { forced_reads += 1 } }
+    assert forced_reads == 2
+
+    // A failure clears the client cooldown so reopening can retry; mixed synced/unsynced stays blocking.
+    folder_finished(mut s, "a", "[Gmail]/Spam", "@junk", "Offline", "Offline")
+    folder_finished(mut s, "b", "[Gmail]/Spam", "@junk", "", "")
+    s.dir.accounts[0].imap_folders[0].synced = false
+    s.dir.accounts[0].imap_folders[0].synced_ms = 0
+    s.net.queue.clear()
+    s.clock.now_ms = 535_000
+    folder_visible(mut s, "@junk")
+    let retry_reads: u64 = 0
+    for q in s.net.queue { if q.kind is .FolderRead { .. } { retry_reads += 1 } }
+    assert retry_reads == 1
+    let .Some(fp_mix) = folder_progress_here(s) else { assert false; return }
+    assert !fp_mix.synced && folder_progress_blocks_empty(fp_mix)
+
+    // Backward clock jump never traps cooldown.
+    s.clock.now_ms = 10_000
+    assert !folder_fresh(s, "b", "[Gmail]/Spam")
+}

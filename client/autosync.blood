@@ -1891,11 +1891,27 @@ priv fn autosync_folder_one(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sche
     (true, post.revision(mut db)? != rev)
 }
 
+/// True when any account has an explicit inbox nudge (manual `CheckNow` or IMAP `IDLE` push).
+pub fn sched_has_nudged_inbox(sched: AutoSync) -> bool {
+    for p in sched.paces {
+        if p.nudged { return true }
+    }
+    false
+}
+
 /// Like `autosync_tick`, but opens a preemptible `ActivePull` instead of fetching all bodies
 /// synchronously so the desktop worker can interleave UI and service commands between messages.
 pub fn autosync_tick_interactive(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
                                  profile_dir: str, now_ms: u64, mut active: ActivePull, mut parked: ParkedPulls,
                                  rx: std.sync.Channel<Work>) -> AutoTurn
+    needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
+    fails { sqlite.SqliteError } {
+    autosync_tick_interactive_with(mut db, mut logins, mut sched, profile_dir, now_ms, mut active, mut parked, rx, true)?
+}
+
+pub fn autosync_tick_interactive_with(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut sched: AutoSync,
+                                      profile_dir: str, now_ms: u64, mut active: ActivePull, mut parked: ParkedPulls,
+                                      rx: std.sync.Channel<Work>, allow_pull: bool) -> AutoTurn
     needs { NativeKeychain, sqlite.SqliteSys, provider.MailWire, std.sys.Clock }
     fails { sqlite.SqliteError } {
     if !sched.enabled || logins.len() == 0 || rx.is_closed() {
@@ -1914,7 +1930,7 @@ pub fn autosync_tick_interactive(mut db: sqlite.Db, mut logins: Vec<SignIn>, mut
     let (f_try, f_chg) = autosync_flush_one(mut db, mut logins, mut sched, profile_dir, limited, now_ms)?
     if f_try { attempted = true }
     if f_chg { changed = true }
-    if !limited && active is .None {
+    if !limited && allow_pull && active is .None {
         let pb = active_pull_begin(mut db, mut logins, mut sched, profile_dir, now_ms, mut active, mut parked, rx)?
         if pb.attempted { attempted = true }
         if pb.changed { changed = true }

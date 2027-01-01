@@ -264,6 +264,13 @@ priv fn pending_folders_has_ready(pending: Vec<FolderJob>, parked: ParkedPulls) 
     false
 }
 
+priv fn pending_folders_has_user(pending: Vec<FolderJob>) -> bool {
+    for j in pending {
+        if j.origin == .User { return true }
+    }
+    false
+}
+
 priv fn pending_folders_take_bg_scope(mut pending: Vec<FolderJob>, scope: ConflictScope) -> Vec<FolderJob> {
     let taken: Vec<FolderJob> = []
     if scope is .None { return taken }
@@ -845,10 +852,13 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
             let pull_acct = active_pull_account(active)
             let skip_acct = if pull_folder is .Some(_) { "" } else { pull_acct.clone() }
             let skip_key = if pull_folder is .Some(_) { "" } else { active_pull_stream_key(active) }
-            let inbox_due = try {
-                bridge_inbox_eligible_due(mut db, logins, sched, skip_acct, step_now)?
-            } catch {
-                err => if bridge_is_busy(err.kind) { false } else { fail err }
+            let user_checking = active_pull_is_user_folder_checking(active) && !sched_has_nudged_inbox(sched)
+            let inbox_due = if user_checking { false } else {
+                try {
+                    bridge_inbox_eligible_due(mut db, logins, sched, skip_acct, step_now)?
+                } catch {
+                    err => if bridge_is_busy(err.kind) { false } else { fail err }
+                }
             }
             let initial_due = try {
                 bridge_initial_eligible_due(mut db, logins, pending_initial, sched, demo, setup, host, init_retry_after, step_now)?
@@ -1370,11 +1380,13 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                 else {
                     if !sched.enabled && autosync_enabled_for_path(path) { sched.enabled = true }
                     folder_yielded_for_inbox = false
+                    let nudged_inbox = sched_has_nudged_inbox(sched)
+                    let user_checking = active_pull_is_user_folder_checking(active)
                     if sched.enabled {
                         pending_initial.clear()
                         init_retry_after = 0
                         sched.pending_wake = 0
-                        if active_pull_is_folder(active) {
+                        if active_pull_is_folder(active) && (!user_checking || nudged_inbox) {
                             let flushed = active_pull_flush_open(mut db, mut active)
                             if flushed {
                                 svc_rev = try { post.revision(mut db)? } catch { err => if bridge_is_busy(err.kind) { svc_rev } else { fail err } }
@@ -1385,8 +1397,9 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
                             }
                         }
                     }
+                    let allow_inbox_pull = nudged_inbox || !pending_folders_has_user(pending_folders)
                     try {
-                        let turn = autosync_tick_interactive(mut db, mut logins, mut sched, profile_dir, wall_ms(), mut active, mut parked, rx)?
+                        let turn = autosync_tick_interactive_with(mut db, mut logins, mut sched, profile_dir, wall_ms(), mut active, mut parked, rx, allow_inbox_pull)?
                         if !turn.attempted && active is .None && !setup && sched.enabled
                             && pending_folders.len() == 0 && !parked_has_folder(parked)
                             && rx.len() == 0 && !rx.is_closed() {

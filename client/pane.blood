@@ -467,6 +467,11 @@ fn pane_list(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
     v.end(move port)
     if s.rows.len() == 0 || timed_out_stale {
         pane_state(mut v, s, k, m)
+        if !pane_sheet_up(s) && !s.list.stale && !timed_out_stale && s.list.fault.len() == 0 && s.dir.loaded && s.list.loaded {
+            if folder_progress_here(s) is .Some(fp) && !folder_progress_blocks_empty(fp) && fp.scope != "" {
+                pane_foot(mut v, s, k, false, folder_progress_line(fp))
+            }
+        }
     } else if !pane_sheet_up(s) && !s.list.stale {
         // A later page is asked for well ahead of the scroll, so its line shows only once the
         // rows on screen run out. While the service is down the notice has said why.
@@ -765,7 +770,7 @@ fn pane_state(mut v: ui.View<Act>, s: Shell, k: Look, m: Metrics) {
         pane_key_words(mut v, 30.0)
         v.spacer("r", .Fill, .Fixed(1.0))
         v.end(move again)
-    } else if folder_progress_here(s) is .Some(fp) {
+    } else if folder_progress_here(s) is .Some(fp) && folder_progress_blocks_empty(fp) {
         if s.dir.loaded && (s.list.loaded || s.clock.now_ms >= s.list.asked_ms + 300) {
             pane_folder_progress(mut v, k, fp)
         }
