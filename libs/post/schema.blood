@@ -685,6 +685,8 @@ priv fn count_cache_entry_matches(kind: str, name: str, tbl_name: str, sql: str)
 priv fn count_cache_create_sql(kind: str, sql: str) -> str {
     if kind == "table" {
         "CREATE TABLE main.${sql[13..]}"
+    } else if kind == "index" {
+        "CREATE INDEX main.${sql[13..]}"
     } else {
         "CREATE TRIGGER main.${sql[15..]}"
     }
@@ -858,6 +860,155 @@ priv fn ensure_calendar_cache(mut db: sqlite.Db) needs { sqlite.SqliteSys } fail
     reseed_calendar_cache(mut db)?
 }
 
+/// Trigger-maintained BLOB-free metadata cache of `attachments` ordered by `(date DESC, rid DESC,
+/// part_ord, part)` kept on schema 2 without bumping `SCHEMA_VERSION`, so `Files` listing, paging,
+/// and filtering avoid scanning multi-gigabyte attachment BLOBs and sorting across `messages`.
+priv const FILE_PARTS_CACHE_DDL: [(str, str, str, str); 8] = [
+    ("table", "file_parts", "file_parts", "CREATE TABLE file_parts (
+    date INTEGER NOT NULL,
+    rid INTEGER NOT NULL REFERENCES messages(rid) ON DELETE CASCADE,
+    part_ord INTEGER NOT NULL,
+    part TEXT NOT NULL,
+    name TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    account TEXT NOT NULL,
+    thread TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    address TEXT NOT NULL,
+    PRIMARY KEY (date DESC, rid DESC, part_ord, part)
+) WITHOUT ROWID"),
+    ("index", "file_parts_rid", "file_parts", "CREATE INDEX file_parts_rid ON file_parts (rid, part)"),
+    ("index", "file_parts_thread", "file_parts", "CREATE INDEX file_parts_thread ON file_parts (account, thread, date DESC, rid DESC, part_ord, part)"),
+    ("trigger", "file_parts_ai", "attachments", "CREATE TRIGGER file_parts_ai AFTER INSERT ON attachments
+BEGIN
+    INSERT OR REPLACE INTO file_parts (date, rid, part_ord, part, name, mime, size, account, thread, sender, address)
+    SELECT m.date, NEW.rid, CAST(NEW.part AS INTEGER), NEW.part, NEW.name, NEW.mime, NEW.size, m.account, m.thread, m.sender, m.address
+    FROM messages m WHERE m.rid = NEW.rid;
+END"),
+    ("trigger", "file_parts_ad", "attachments", "CREATE TRIGGER file_parts_ad AFTER DELETE ON attachments
+BEGIN
+    DELETE FROM file_parts WHERE rid = OLD.rid AND part = OLD.part;
+END"),
+    ("trigger", "file_parts_au", "attachments", "CREATE TRIGGER file_parts_au AFTER UPDATE OF rid, part, name, mime, size ON attachments
+BEGIN
+    DELETE FROM file_parts WHERE rid = OLD.rid AND part = OLD.part;
+    INSERT OR REPLACE INTO file_parts (date, rid, part_ord, part, name, mime, size, account, thread, sender, address)
+    SELECT m.date, NEW.rid, CAST(NEW.part AS INTEGER), NEW.part, NEW.name, NEW.mime, NEW.size, m.account, m.thread, m.sender, m.address
+    FROM messages m WHERE m.rid = NEW.rid;
+END"),
+    ("trigger", "file_parts_mu", "messages", "CREATE TRIGGER file_parts_mu AFTER UPDATE OF rid, date, account, thread, sender, address ON messages
+WHEN OLD.rid <> NEW.rid OR OLD.date <> NEW.date OR OLD.account <> NEW.account OR OLD.thread <> NEW.thread OR OLD.sender <> NEW.sender OR OLD.address <> NEW.address
+BEGIN
+    DELETE FROM file_parts WHERE rid = OLD.rid;
+    INSERT OR REPLACE INTO file_parts (date, rid, part_ord, part, name, mime, size, account, thread, sender, address)
+    SELECT NEW.date, a.rid, CAST(a.part AS INTEGER), a.part, a.name, a.mime, a.size, NEW.account, NEW.thread, NEW.sender, NEW.address
+    FROM attachments a WHERE a.rid = NEW.rid;
+END"),
+    ("trigger", "file_parts_md", "messages", "CREATE TRIGGER file_parts_md AFTER DELETE ON messages
+BEGIN
+    DELETE FROM file_parts WHERE rid = OLD.rid;
+END"),
+]
+
+priv const SQL_FILE_PARTS_CACHE_OBJECTS: str =
+    "SELECT type, name, tbl_name, coalesce(sql, '') FROM main.sqlite_master WHERE (type IN ('table', 'view', 'index') AND name COLLATE NOCASE IN ('file_parts', 'file_parts_rid', 'file_parts_thread')) OR (type = 'trigger' AND name COLLATE NOCASE IN ('file_parts_ai', 'file_parts_ad', 'file_parts_au', 'file_parts_mu', 'file_parts_md'))"
+
+priv fn file_parts_cache_entry_matches(kind: str, name: str, tbl_name: str, sql: str) -> bool {
+    for entry in FILE_PARTS_CACHE_DDL {
+        let (ek, en, et, es) = entry
+        if kind == ek && name == en && tbl_name == et && sql == es { return true }
+    }
+    false
+}
+
+priv fn file_parts_cache_state(mut db: sqlite.Db) -> CountCacheState needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare(SQL_FILE_PARTS_CACHE_OBJECTS)?
+    defer { let _ = try st.close() }
+    let matched: u64 = 0
+    let conflict: bool = false
+    let owned_trigger: bool = false
+    while st.step()? {
+        let kind = st.text(0)?
+        let name = st.text(1)?
+        let tbl_name = st.text(2)?
+        let sql = st.text(3)?
+        if file_parts_cache_entry_matches(kind, name, tbl_name, sql) {
+            matched += 1
+            if kind == "trigger" { owned_trigger = true }
+        } else {
+            conflict = true
+        }
+    }
+    if conflict {
+        if owned_trigger { .ConflictArmed } else { .Conflict }
+    } else if matched == FILE_PARTS_CACHE_DDL.len() {
+        .Ready
+    } else {
+        .Incomplete
+    }
+}
+
+fn file_parts_cache_ready(mut db: sqlite.Db) -> bool needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    file_parts_cache_state(mut db)? == .Ready
+}
+
+priv fn disarm_file_parts_cache_triggers(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let owned: Vec<str> = []
+    {
+        let st = db.prepare(SQL_FILE_PARTS_CACHE_OBJECTS)?
+        defer { let _ = try st.close() }
+        while st.step()? {
+            let kind = st.text(0)?
+            let name = st.text(1)?
+            let tbl_name = st.text(2)?
+            let sql = st.text(3)?
+            if kind == "trigger" && file_parts_cache_entry_matches(kind, name, tbl_name, sql) {
+                owned.push(name)
+            }
+        }
+    }
+    for name in owned {
+        db.exec("DROP TRIGGER main.${name}")?
+    }
+}
+
+fn reseed_file_parts_cache(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    if !file_parts_cache_ready(mut db)? { return }
+    db.exec("DELETE FROM main.file_parts;
+        INSERT INTO main.file_parts (date, rid, part_ord, part, name, mime, size, account, thread, sender, address)
+        SELECT m.date, a.rid, CAST(a.part AS INTEGER), a.part, a.name, a.mime, a.size, m.account, m.thread, m.sender, m.address
+        FROM main.attachments a JOIN main.messages m ON m.rid = a.rid;")?
+}
+
+priv fn ensure_file_parts_cache(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    match file_parts_cache_state(mut db)? {
+        .Ready | .Conflict => return
+        .ConflictArmed => {
+            disarm_file_parts_cache_triggers(mut db)?
+            return
+        }
+        .Incomplete => {}
+    }
+    let missing: Vec<str> = []
+    {
+        let st = db.prepare("SELECT 1 FROM main.sqlite_master WHERE type = ?1 AND name = ?2")?
+        defer { let _ = try st.close() }
+        for entry in FILE_PARTS_CACHE_DDL {
+            let (kind, name, _, sql) = entry
+            st.bind_text(1, kind)?
+            st.bind_text(2, name)?
+            let present: bool = st.step()?
+            st.reset()?
+            if !present { missing.push(count_cache_create_sql(kind, sql)) }
+        }
+    }
+    for sql in missing {
+        db.exec(sql)?
+    }
+    reseed_file_parts_cache(mut db)?
+}
+
 /// Drops only our own exact-definition maintenance triggers from `main` so surviving cache
 /// triggers cannot mutate a colliding table, view, or index. Foreign triggers and all tables are
 /// left untouched. Must run inside the caller's write transaction.
@@ -946,6 +1097,7 @@ priv fn backfill_partial_indexes(mut db: sqlite.Db) needs { sqlite.SqliteSys } f
             create_partial_indexes(mut db)?
             ensure_count_cache(mut db)?
             ensure_calendar_cache(mut db)?
+            ensure_file_parts_cache(mut db)?
         }
         db.exec("COMMIT")?
     } catch {
@@ -1010,6 +1162,7 @@ priv fn schema_bring_up(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { sq
     create_partial_indexes(mut db)?
     ensure_count_cache(mut db)?
     ensure_calendar_cache(mut db)?
+    ensure_file_parts_cache(mut db)?
 }
 
 /// Makes an empty database this store, brings a store an older build wrote up to this schema,
@@ -1047,9 +1200,11 @@ priv fn open_mail_schema(mut db: sqlite.Db) needs { sqlite.SqliteSys } fails { s
         if marks.version == SCHEMA_VERSION {
             let cache_state = count_cache_state(mut db)?
             let cal_state = calendar_cache_state(mut db)?
+            let fp_state = file_parts_cache_state(mut db)?
             if missing_partial_indexes(mut db)?.len() > 0
                 || cache_state == .Incomplete || cache_state == .ConflictArmed
-                || cal_state == .Incomplete || cal_state == .ConflictArmed {
+                || cal_state == .Incomplete || cal_state == .ConflictArmed
+                || fp_state == .Incomplete || fp_state == .ConflictArmed {
                 backfill_partial_indexes(mut db)?
             }
             return

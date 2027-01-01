@@ -507,3 +507,59 @@ test "read lane runs Agenda past Read/Star writes and blocks it behind Trash (#2
     request(mut s, .Meet { ask: .Agenda { generation: 1, from_ms: 1000, to_ms: 2000 } })
     assert wire_pop_read(mut s) is .None
 }
+
+test "read lane runs Files and Look past Read/Star writes and serializes behind conflicting writes" {
+    let s = Shell {}
+    s.dir.loaded = true
+    s.shelf.open = true
+    s.shelf.round = 1
+    let k1 = Key { account: "a", id: "t1" }
+    let k2 = Key { account: "a", id: "t2" }
+
+    // Files bypasses pure Read/Star single-thread Mail writes, but waits behind Trash.
+    s.net.flying = .Some(Req { kind: .Mail { key: k1.clone(), verb: .Read { on: true }, ticket: 0 } })
+    request(mut s, .Files { round: 1, more: false })
+    let .Some(fcmd) = wire_pop_read(mut s) else { assert false; return }
+    assert fcmd.contains("\"Files\"")
+
+    s.net.ro_flying = .None
+    s.net.queue.clear()
+    s.net.flying = .Some(Req { kind: .Mail { key: k1.clone(), verb: .Trash, ticket: 0 } })
+    request(mut s, .Files { round: 1, more: false })
+    assert wire_pop_read(mut s) is .None
+
+    // Look bypasses unrelated-thread Mail writes, but waits behind same-thread or global writes.
+    s.net.queue.clear()
+    s.shelf.files = [
+        ShelfFile { key: k2.clone(), message: "m2", part: "1", name: "a.txt", mime: "text/plain", size: 4, cached: true },
+        ShelfFile { key: k1.clone(), message: "m1", part: "1", name: "b.txt", mime: "text/plain", size: 4, cached: true },
+    ]
+    s.shelf.at = 0
+    s.shelf_look.phase = SlPhase.Asking
+    s.shelf_look.round = 1
+    s.shelf_look.ask = 1
+    s.shelf_look.key = k2.clone()
+    s.shelf_look.message = "m2"
+    s.shelf_look.part = "1"
+    request(mut s, .Look { key: k2.clone(), message: "m2", part: "1", ask: 1 })
+    let .Some(lcmd) = wire_pop_read(mut s) else { assert false; return }
+    assert lcmd.contains("\"Attachment\"")
+
+    s.net.ro_flying = .None
+    s.net.queue.clear()
+    s.shelf.at = 1
+    s.shelf_look.key = k1.clone()
+    s.shelf_look.message = "m1"
+    s.shelf_look.ask = 2
+    request(mut s, .Look { key: k1.clone(), message: "m1", part: "1", ask: 2 })
+    assert wire_pop_read(mut s) is .None
+
+    s.net.queue.clear()
+    s.net.flying = .Some(Req { kind: .UndoMail { op: 1 } })
+    s.shelf.at = 0
+    s.shelf_look.key = k2.clone()
+    s.shelf_look.message = "m2"
+    s.shelf_look.ask = 3
+    request(mut s, .Look { key: k2.clone(), message: "m2", part: "1", ask: 3 })
+    assert wire_pop_read(mut s) is .None
+}

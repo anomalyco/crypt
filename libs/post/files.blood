@@ -8,6 +8,7 @@ priv struct fl_Filter {
     where_sql: str
     params: Vec<sqlite.Value> = []
     unfiltered: bool = false
+    narrowed: bool = false
 }
 
 /// Whose files alone are listed: one account's messages from one address, both exactly as
@@ -100,29 +101,32 @@ priv fn fl_literal(word: str) -> str {
 /// with EXISTS so the result and the count both have exactly one row per part. One sender's
 /// files are that account's messages from that address, each compared whole: never as words
 /// to be found, which also match a name or an address that only reads alike.
-priv fn fl_filter(mut db: sqlite.Db, args: std.json.Value, who: fl_Sender) -> fl_Filter needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
+priv fn fl_filter(mut db: sqlite.Db, args: std.json.Value, who: fl_Sender, use_cache: bool) -> fl_Filter needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
     let text: str = want_text(args, "text")?
     if text.len() > 1024 { fail invalid() }
-    let q: fl_Filter = fl_Filter { where_sql: "" }
+    let narrowed: bool = who.address.len() > 0
+    let q: fl_Filter = fl_Filter { where_sql: "", narrowed }
     let conversation: std.json.Value = field(args, "conversation")
     if !is_null(conversation) {
         let key: Key = as_key(conversation)?
         if !thread_exists(mut db, key.account, key.id)? { fail invalid() }
-        q.where_sql.push("m.account = ?1 AND m.thread = ?2")
+        let alias: str = if use_cache { "a" } else { "m" }
+        q.where_sql.push("${alias}.account = ?1 AND ${alias}.thread = ?2")
         q.params.push(.Text(key.account.clone()))
         q.params.push(.Text(key.id.clone()))
         return q
     }
+    let meta: str = if use_cache && !narrowed { "a" } else { "m" }
     let requested: str = want_text(args, "scope")?
     if requested == "@everywhere" {
         q.where_sql.push("1")
     } else {
         let place: Scope = scope_of(mut db, requested)?
         let predicate: str = place.on("p.mailbox")
-        q.where_sql.push("EXISTS (SELECT 1 FROM shown p WHERE p.rid = m.rid AND ${predicate})")
+        q.where_sql.push("EXISTS (SELECT 1 FROM shown p WHERE p.rid = ${meta}.rid AND ${predicate})")
         q.params.push(place.param())
     }
-    if who.address.len() > 0 {
+    if narrowed {
         q.params.push(.Text(who.account.clone()))
         let account_n: u64 = q.params.len()
         q.params.push(.Text(who.address.clone()))
@@ -135,9 +139,9 @@ priv fn fl_filter(mut db: sqlite.Db, args: std.json.Value, who: fl_Sender) -> fl
         q.params.push(.Text(fl_literal(word)))
         let n: u64 = q.params.len()
         let like: str = "LIKE '%' || ?${n} || '%' ESCAPE '\\'"
-        q.where_sql.push(" AND (a.name ${like} OR m.sender ${like} OR m.address ${like} OR t.subject ${like})")
+        q.where_sql.push(" AND (a.name ${like} OR ${meta}.sender ${like} OR ${meta}.address ${like} OR t.subject ${like})")
     }
-    q.unfiltered = !has_text && who.address.len() == 0
+    q.unfiltered = !has_text && !narrowed
     q
 }
 
@@ -171,38 +175,70 @@ pub fn fl_files(mut db: sqlite.Db, args: std.json.Value, now_ms: u64, mut out: O
     let scope: str = if narrowed { want_text(args, "scope")? } else { "" }
     let offset: u64 = if narrowed { fl_sender_offset(after, scope, who)? } else { fl_offset(after)? }
     let limit: u64 = std.num.max<u64>(1, std.num.min<u64>(200, want_uint(args, "limit")?))
-    let q: fl_Filter = fl_filter(mut db, args, who)?
+    let cached: bool = file_parts_cache_ready(mut db)?
+    let q: fl_Filter = fl_filter(mut db, args, who, cached)?
     let counted: i64 = 0
     if after is .None {
-        counted = get_int(mut db, "SELECT count(*) FROM (SELECT 1 FROM attachments a JOIN messages m ON m.rid = a.rid
-            JOIN threads t ON t.account = m.account AND t.id = m.thread WHERE ${q.where_sql} LIMIT 5001)", q.params)?
+        let count_sql: str = if cached && !q.narrowed {
+            "SELECT count(*) FROM (SELECT 1 FROM main.file_parts a
+                JOIN threads t ON t.account = a.account AND t.id = a.thread
+                WHERE ${q.where_sql} LIMIT 5001)"
+        } else if cached {
+            "SELECT count(*) FROM (SELECT 1 FROM messages m
+                JOIN main.file_parts a ON a.rid = m.rid
+                JOIN threads t ON t.account = m.account AND t.id = m.thread
+                WHERE ${q.where_sql} LIMIT 5001)"
+        } else {
+            "SELECT count(*) FROM (SELECT 1 FROM attachments a JOIN messages m ON m.rid = a.rid
+                JOIN threads t ON t.account = m.account AND t.id = m.thread WHERE ${q.where_sql} LIMIT 5001)"
+        }
+        counted = get_int(mut db, count_sql, q.params)?
     }
     let take: u64 = q.params.len() + 1
     let skip: u64 = take + 1
     q.params.push(.UInt(limit + 1))
     q.params.push(.UInt(offset))
-    // Select candidates by actual `attachments` and `threads` membership (not `messages.files`,
-    // which can drift on migrated negative rowids, and `messages` has no FK to `threads`) so every
-    // row in `top` yields at least one file and the newest `offset + limit + 1` candidate messages
-    // always cover the page. `IN (SELECT rid ...)` scans `attachments` once sequentially instead
-    // of probing it per message.
-    let page_from: str = if q.unfiltered && offset <= 1000000000 {
-        let cap_at: u64 = skip + 1
-        q.params.push(.UInt(offset + limit + 1))
-        "FROM (SELECT m.rid AS rid FROM messages m
-            WHERE m.rid IN (SELECT rid FROM attachments) AND ${q.where_sql}
-                AND EXISTS (SELECT 1 FROM threads t WHERE t.account = m.account AND t.id = m.thread)
-            ORDER BY m.date DESC, m.rid DESC LIMIT ?${cap_at}) top
-        CROSS JOIN messages m ON m.rid = top.rid
-        CROSS JOIN attachments a ON a.rid = m.rid
-        JOIN threads t ON t.account = m.account AND t.id = m.thread"
-    } else {
-        "FROM attachments a JOIN messages m ON m.rid = a.rid
+    let page_sql: str = if cached && !q.narrowed {
+        "SELECT a.account, a.thread, m.id, a.part, a.name, a.mime, a.size, a.date, a.sender, a.address, m.from_me, t.subject
+        FROM main.file_parts a
+        CROSS JOIN threads t ON t.account = a.account AND t.id = a.thread
+        CROSS JOIN messages m ON m.rid = a.rid
+        WHERE ${q.where_sql}
+        ORDER BY a.date DESC, a.rid DESC, a.part_ord, a.part LIMIT ?${take} OFFSET ?${skip}"
+    } else if cached {
+        // Single-sender queries stay driven by `messages_sender` and probe `file_parts_rid`
+        // without touching attachment BLOBs.
+        "SELECT m.account, m.thread, m.id, a.part, a.name, a.mime, a.size, m.date, m.sender, m.address, m.from_me, t.subject
+        FROM messages m
+        JOIN main.file_parts a ON a.rid = m.rid
         JOIN threads t ON t.account = m.account AND t.id = m.thread
-        WHERE ${q.where_sql}"
+        WHERE ${q.where_sql}
+        ORDER BY m.date DESC, m.rid DESC, a.part_ord, a.part LIMIT ?${take} OFFSET ?${skip}"
+    } else {
+        // Select candidates by actual `attachments` and `threads` membership (not `messages.files`,
+        // which can drift on migrated negative rowids, and `messages` has no FK to `threads`) so every
+        // row in `top` yields at least one file and the newest `offset + limit + 1` candidate messages
+        // always cover the page. `IN (SELECT rid ...)` scans `attachments` once sequentially instead
+        // of probing it per message.
+        let page_from: str = if q.unfiltered && offset <= 1000000000 {
+            let cap_at: u64 = skip + 1
+            q.params.push(.UInt(offset + limit + 1))
+            "FROM (SELECT m.rid AS rid FROM messages m
+                WHERE m.rid IN (SELECT rid FROM attachments) AND ${q.where_sql}
+                    AND EXISTS (SELECT 1 FROM threads t WHERE t.account = m.account AND t.id = m.thread)
+                ORDER BY m.date DESC, m.rid DESC LIMIT ?${cap_at}) top
+            CROSS JOIN messages m ON m.rid = top.rid
+            CROSS JOIN attachments a ON a.rid = m.rid
+            JOIN threads t ON t.account = m.account AND t.id = m.thread"
+        } else {
+            "FROM attachments a JOIN messages m ON m.rid = a.rid
+            JOIN threads t ON t.account = m.account AND t.id = m.thread
+            WHERE ${q.where_sql}"
+        }
+        "SELECT m.account, m.thread, m.id, a.part, a.name, a.mime, a.size, m.date, m.sender, m.address, m.from_me, t.subject
+        ${page_from} ORDER BY m.date DESC, m.rid DESC, CAST(a.part AS INTEGER), a.part LIMIT ?${take} OFFSET ?${skip}"
     }
-    let st = db.prepare("SELECT m.account, m.thread, m.id, a.part, a.name, a.mime, a.size, m.date, m.sender, m.address, m.from_me, t.subject
-        ${page_from} ORDER BY m.date DESC, m.rid DESC, CAST(a.part AS INTEGER), a.part LIMIT ?${take} OFFSET ?${skip}")?
+    let st = db.prepare(page_sql)?
     defer { let _ = try st.close() }
     bind(mut st, q.params)?
     let n: u64 = 0

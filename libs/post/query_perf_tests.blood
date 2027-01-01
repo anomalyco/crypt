@@ -475,3 +475,109 @@ test "search in Trash/Spam scopes and explicit in:trash/in:spam from live and si
         assert !both_ar_tr.contains("t_tr_a") && !both_ar_tr.contains("t_in")
     }
 }
+
+test "file_parts cache stays in sync, matches fallback Files across scopes/filters/sender/conversation, and disarms on conflict" {
+    provide { sqlite.SqliteSys } {
+        let db = qp_db()?
+        defer { sqlite.Db.close(move db) ?? () }
+        assert file_parts_cache_ready(mut db)?
+        let _ = ensure_account(mut db, "a", "A", "local", "", "a@example.invalid", QP_NOW)?
+        let _ = ensure_account(mut db, "b", "B", "local", "", "b@example.invalid", QP_NOW)?
+        let t0: i64 = QP_NOW.to_i64()
+
+        let files1: Vec<in_File> = [
+            in_File { name: "invoice-1.pdf", mime: "application/pdf", data: b"pdf1".to_vec() },
+            in_File { name: "notes.txt", mime: "text/plain", data: b"txt".to_vec() },
+        ]
+        let files2: Vec<in_File> = [
+            in_File { name: "report.pdf", mime: "application/pdf", data: b"pdf2".to_vec() },
+        ]
+        let files3: Vec<in_File> = [
+            in_File { name: "trash-only.pdf", mime: "application/pdf", data: b"pdf3".to_vec() },
+        ]
+        assert in_store(mut db, in_Mail {
+            account: "a", id: "m1", thread: "t1", sender: "Ana Lima", address: "ana@example.invalid",
+            recipients: "", cc: "", subject: "Q1 Billing", text: "hi", html: "", date: t0 + 100,
+            unread: false, starred: false, mailbox: "inbox", files: move files1,
+        }, QP_NOW, false)?
+        assert in_store(mut db, in_Mail {
+            account: "b", id: "m2", thread: "t2", sender: "Ben Cole", address: "ben@example.invalid",
+            recipients: "", cc: "", subject: "Board Deck", text: "hi", html: "", date: t0 + 200,
+            unread: false, starred: false, mailbox: "inbox", files: move files2,
+        }, QP_NOW, false)?
+        assert in_store(mut db, in_Mail {
+            account: "a", id: "m3", thread: "t3", sender: "Ana Lima", address: "ana@example.invalid",
+            recipients: "", cc: "", subject: "Old Junk", text: "hi", html: "", date: t0 + 300,
+            unread: false, starred: false, mailbox: "trash", files: move files3,
+        }, QP_NOW, false)?
+
+        // Add part "10" on m1 to verify numeric part ordering ("2" before "10"), plus a migrated
+        // negative rid message and an orphan-thread message (must be excluded by both paths).
+        let m1_rid = get_int(mut db, "SELECT rid FROM messages WHERE account = 'a' AND id = 'm1'", [])?
+        exec(mut db, "INSERT INTO attachments (rid, part, name, mime, size, data) VALUES (?1, '10', 'appendix.csv', 'text/csv', 3, X'616263')", [.Int(m1_rid)])?
+        exec(mut db, "INSERT INTO threads (account, id, subject, category, basis, messages, date) VALUES ('a', 't_neg', 'Migrated Neg', 'People', '', 1, ?1)", [.Int(t0 + 50)])?
+        exec(mut db, "INSERT INTO messages (rid, account, id, thread, sender, address, recipients, subject, date, preview, text, html, unread, files) VALUES (-5, 'a', 'm_neg', 't_neg', 'Ana Lima', 'ana@example.invalid', '', 'Migrated Neg', ?1, '', '', '', 0, 1)", [.Int(t0 + 50)])?
+        exec(mut db, "INSERT INTO placements (rid, mailbox) VALUES (-5, 'a:all')", [])?
+        exec(mut db, "INSERT INTO attachments (rid, part, name, mime, size, data) VALUES (-5, '1', 'legacy.doc', 'application/msword', 2, X'6162')", [])?
+        exec(mut db, "INSERT INTO messages (rid, account, id, thread, sender, address, recipients, subject, date, preview, text, html, unread, files) VALUES (9999, 'a', 'm_orphan', 'no_thread', 'Ghost', 'g@example.invalid', '', 'Ghost', ?1, '', '', '', 0, 1)", [.Int(t0 + 400)])?
+        exec(mut db, "INSERT INTO placements (rid, mailbox) VALUES (9999, 'a:all')", [])?
+        exec(mut db, "INSERT INTO attachments (rid, part, name, mime, size, data) VALUES (9999, '1', 'orphan.pdf', 'application/pdf', 2, X'6162')", [])?
+
+        assert get_int(mut db, "SELECT count(*) FROM main.file_parts", [])? == 7
+
+        let q_live_p1 = "{\"Files\":{\"scope\":\"@live\",\"text\":\"\",\"limit\":2,\"after\":null}}"
+        let q_live_p2 = "{\"Files\":{\"scope\":\"@live\",\"text\":\"\",\"limit\":10,\"after\":\"files:2\"}}"
+        let q_every = "{\"Files\":{\"scope\":\"@everywhere\",\"text\":\"\",\"limit\":20,\"after\":null}}"
+        let q_pdf = "{\"Files\":{\"scope\":\"@live\",\"text\":\"pdf\",\"limit\":20,\"after\":null}}"
+        let q_sender_txt = "{\"Files\":{\"scope\":\"@live\",\"text\":\"ana billing\",\"limit\":20,\"after\":null}}"
+        let q_conv = "{\"Files\":{\"conversation\":{\"account\":\"a\",\"id\":\"t1\"},\"text\":\"\",\"limit\":20,\"after\":null}}"
+        let q_who = "{\"Files\":{\"scope\":\"@live\",\"sender\":{\"account\":\"a\",\"address\":\"ana@example.invalid\"},\"text\":\"\",\"limit\":2,\"after\":null}}"
+
+        let c_live_p1 = run(mut db, q_live_p1, QP_NOW)?
+        let c_live_p2 = run(mut db, q_live_p2, QP_NOW)?
+        let c_every = run(mut db, q_every, QP_NOW)?
+        let c_pdf = run(mut db, q_pdf, QP_NOW)?
+        let c_sender_txt = run(mut db, q_sender_txt, QP_NOW)?
+        let c_conv = run(mut db, q_conv, QP_NOW)?
+        let c_who = run(mut db, q_who, QP_NOW)?
+
+        assert qp_file_names(c_live_p1)? == ["report.pdf", "invoice-1.pdf"]
+        assert qp_file_names(c_live_p2)? == ["notes.txt", "appendix.csv", "legacy.doc"]
+        assert qp_file_names(c_conv)? == ["invoice-1.pdf", "notes.txt", "appendix.csv"]
+        assert qp_file_names(c_pdf)? == ["report.pdf", "invoice-1.pdf"]
+        assert qp_file_names(c_sender_txt)? == ["invoice-1.pdf", "notes.txt", "appendix.csv"]
+        assert qp_file_names(c_who)? == ["invoice-1.pdf", "notes.txt"]
+        assert !c_every.contains("orphan.pdf") && c_every.contains("trash-only.pdf")
+
+        // Trigger updates on attachment metadata and message sender/date stay exact.
+        exec(mut db, "UPDATE attachments SET name = 'renamed.pdf' WHERE rid = ?1 AND part = '1'", [.Int(m1_rid)])?
+        assert qp_file_names(run(mut db, q_conv, QP_NOW)?)? == ["renamed.pdf", "notes.txt", "appendix.csv"]
+        exec(mut db, "UPDATE attachments SET name = 'invoice-1.pdf' WHERE rid = ?1 AND part = '1'", [.Int(m1_rid)])?
+        exec(mut db, "UPDATE messages SET sender = 'Updated Sender' WHERE rid = ?1", [.Int(m1_rid)])?
+        assert qp_file_names(run(mut db, "{\"Files\":{\"scope\":\"@live\",\"text\":\"Updated\",\"limit\":20,\"after\":null}}", QP_NOW)?)? == ["invoice-1.pdf", "notes.txt", "appendix.csv"]
+        exec(mut db, "UPDATE messages SET sender = 'Ana Lima' WHERE rid = ?1", [.Int(m1_rid)])?
+
+        // Replacing file_parts with a colliding table disarms owned triggers and matches cached output byte-for-byte.
+        exec(mut db, "DROP TABLE main.file_parts", [])?
+        exec(mut db, "CREATE TABLE main.file_parts (x INTEGER)", [])?
+        assert !file_parts_cache_ready(mut db)?
+        ensure_file_parts_cache(mut db)?
+        assert !file_parts_cache_ready(mut db)?
+        assert get_int(mut db, "SELECT count(*) FROM main.sqlite_master WHERE type = 'trigger' AND name LIKE 'file_parts_%'", [])? == 0
+        assert run(mut db, q_live_p1, QP_NOW)? == c_live_p1
+        assert run(mut db, q_live_p2, QP_NOW)? == c_live_p2
+        assert run(mut db, q_every, QP_NOW)? == c_every
+        assert run(mut db, q_pdf, QP_NOW)? == c_pdf
+        assert run(mut db, q_sender_txt, QP_NOW)? == c_sender_txt
+        assert run(mut db, q_conv, QP_NOW)? == c_conv
+        assert run(mut db, q_who, QP_NOW)? == c_who
+
+        // Dropping the colliding table lets ensure_file_parts_cache rebuild and reseed; message delete cleans up.
+        exec(mut db, "DROP TABLE main.file_parts", [])?
+        ensure_file_parts_cache(mut db)?
+        assert file_parts_cache_ready(mut db)?
+        assert get_int(mut db, "SELECT count(*) FROM main.file_parts", [])? == 7
+        exec(mut db, "DELETE FROM messages WHERE account = 'b'", [])?
+        assert get_int(mut db, "SELECT count(*) FROM main.file_parts", [])? == 6
+    }
+}
