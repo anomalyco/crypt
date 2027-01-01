@@ -191,7 +191,7 @@ priv fn repeat_ascii(ch: u8, count: u64) -> str {
 
 test "ImapClientId encodes RFC 2971 quoted strings and enforces field bounds (#161)" {
     let def = ImapClientId.crypt()?
-    assert def.text() == "(\"name\" \"Crypt\" \"version\" \"0.3.7\" \"vendor\" \"Anomaly\")"
+    assert def.text() == "(\"name\" \"Crypt\" \"version\" \"0.3.8\" \"vendor\" \"Anomaly\")"
 
     // Quotes and backslashes are escaped; keys and values are always quoted strings, never atoms.
     let esc = ImapClientId.new("C\"r\\ypt", "1.0", "A B")?
@@ -289,7 +289,7 @@ test "ImapSession.id enforces state, sends quoted wire form, and parses untagged
     let while_busy = try { s.id(cid)?; false } catch { ProviderError.Protocol => true, _ => ? }
     assert while_busy
     let wire = std.text.from_utf8_slice(s.take_output().view_of())?
-    assert wire == "A2 ID (\"name\" \"Crypt\" \"version\" \"0.3.7\" \"vendor\" \"Anomaly\")\r\n"
+    assert wire == "A2 ID (\"name\" \"Crypt\" \"version\" \"0.3.8\" \"vendor\" \"Anomaly\")\r\n"
     s.receive(b"* ID (\"name\" \"Coremail\" \"version\" \"1.0\")\r\nA2 OK ID completed\r\n")?
     let .Some(d1) = s.poll() else { assert false; return }
     assert d1.kind == .Id && d1.status == .Ok && d1.skipped == 0
