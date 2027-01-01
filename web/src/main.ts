@@ -1622,13 +1622,13 @@ const actions: Actions = {
       render()
       return
     }
-    if (c.dirty || c.choseFrom) {
+    if (c.dirty || c.choseFrom || c.saving) {
       let ok = await actions.saveCompose(true)
       if (!ok) {
         if (state.compose === c) render()
         return
       }
-      while (c.dirty && state.compose === c) {
+      while (c.dirty && state.compose === c && !c.sending) {
         ok = await actions.saveCompose(true)
         if (!ok) {
           if (state.compose === c) render()
@@ -1636,7 +1636,7 @@ const actions: Actions = {
         }
       }
     }
-    if (state.compose !== c) return
+    if (state.compose !== c || c.sending) return
     c.sending = true
     c.error = ""
     render()
@@ -1884,7 +1884,7 @@ window.addEventListener("keydown", (ev) => {
     }
     return
   }
-  if (mod && !ev.altKey && !ev.shiftKey && key === "Enter" && state.screen === "compose" && state.compose) {
+  if (!ev.defaultPrevented && !ev.repeat && mod && !ev.altKey && !ev.shiftKey && key === "Enter" && state.screen === "compose" && state.compose) {
     ev.preventDefault()
     const acct = state.dir?.accounts.find((a) => a.info.id === state.compose!.draft.account)
     if (!acct || acct.rights.can_send) void actions.sendCompose()

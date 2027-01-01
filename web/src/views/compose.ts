@@ -23,6 +23,8 @@ export function renderCompose(state: AppState, actions: Actions): HTMLElement {
     const mod = ev.metaKey || ev.ctrlKey
     if (mod && ev.key === "Enter") {
       ev.preventDefault()
+      ev.stopPropagation()
+      if (ev.repeat) return
       if (canSend) void actions.sendCompose()
       else void actions.saveCompose(false)
     } else if (mod && ev.shiftKey && ev.key.toLowerCase() === "f") {
