@@ -609,10 +609,24 @@ pub fn req_is_local_write(kind: ReqKind) -> bool {
     !wire_is_read(kind)
 }
 
-fn wire_has_pending_write(s: Shell) -> bool {
-    if s.net.flying is .Some(r) && req_is_local_write(r.kind) { return true }
+/// Whether local write `write` must serialize ahead of snapshot read `read`. A single-thread
+/// `.Mail` edit (such as automatic mark-as-read on the previous email) blocks `.View` and reads
+/// of that same conversation, but never locks out opening a different cached thread (#246).
+fn wire_write_blocks_read(write: ReqKind, read: ReqKind) -> bool {
+    if !req_is_local_write(write) { return false }
+    if write is .Mail { key: wk, .. } {
+        return match read {
+            .Reader { key } | .FindHere { key } | .Find { ask: .Body { key, .. } } => wk.same(key)
+            _ => true
+        }
+    }
+    true
+}
+
+fn wire_read_blocked_by_writes(s: Shell, read: ReqKind) -> bool {
+    if s.net.flying is .Some(r) && wire_write_blocks_read(r.kind, read) { return true }
     for q in s.net.queue {
-        if req_is_local_write(q.kind) { return true }
+        if wire_write_blocks_read(q.kind, read) { return true }
     }
     false
 }
@@ -632,7 +646,7 @@ fn wire_same_snapshot_kind(a: ReqKind, b: ReqKind) -> bool {
 /// to settle so an older snapshot cannot overwrite a committed write, a newer refresh, or
 /// `FindHere`'s single `asked`/`asked_want` slot.
 fn wire_conflicts_with_ro(ro: ReqKind, main: ReqKind) -> bool {
-    req_is_local_write(main) || wire_same_snapshot_kind(ro, main)
+    wire_write_blocks_read(main, ro) || wire_same_snapshot_kind(ro, main)
 }
 
 /// Before the initial `Directory` lands (or while session restore waits for `place_directory` to
@@ -649,6 +663,7 @@ fn wire_pick_read_index(s: Shell) -> Option<u64> {
         let kind = s.net.queue[i].kind
         if kind is .Directory { dir_ahead = true; continue }
         if !wire_is_snapshot_read(s, kind) { continue }
+        if wire_read_blocked_by_writes(s, kind) { continue }
         if s.net.flying is .Some(f) && wire_same_snapshot_kind(f.kind, kind) { continue }
         match kind {
             .Reader { .. } | .FindHere { .. } | .Find { ask: .Body { .. } } => return .Some(i)
@@ -662,7 +677,7 @@ fn wire_pick_read_index(s: Shell) -> Option<u64> {
 /// Pop the next snapshot-eligible read when no snapshot read is in flight and no local write
 /// is in flight or queued.
 pub fn wire_pop_read(mut s: Shell) -> Option<str> {
-    if s.net.ro_flying is .Some(_) || wire_has_pending_write(s) { return .None }
+    if s.net.ro_flying is .Some(_) { return .None }
     while wire_pick_read_index(s) is .Some(pick) {
         let r = s.net.queue.remove(pick) ?? Req {}
         if wire_retired(mut s, r) { continue }
@@ -2591,6 +2606,19 @@ pub fn wire_notice(mut s: Shell, frame: str) {
         if !(change is .Null) { wire_changed(mut s, change, false) }
     } else if kind == "refresh_required" {
         wire_changed(mut s, std.json.Value.Null, true)
+    } else if kind == "bg_folder_changed" {
+        // Background non-inbox IMAP folder commit (#246): refresh counts, and refresh the list
+        // only when viewing a non-inbox place covering this account. Never re-fetch the open
+        // reader or clear pending echoes.
+        let account = word(root, "account")
+        request(mut s, .Directory)
+        if !s.search.open && scope_role(s) != "inbox" {
+            if s.place_of(s.list.scope) is .Some(pi) {
+                if s.dir.places[pi].unified || s.dir.places[pi].account == account {
+                    list_refresh(mut s)
+                }
+            }
+        }
     } else if kind == "outbound_hook_warning" {
         s.say("Command hooks disabled: check command-hooks.json or inboxctl command-hooks status.", .Warn, "", .Nothing, 10000)
     } else if kind == "outgoing" {

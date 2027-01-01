@@ -424,3 +424,66 @@ test "svc_listen_loopback probes registered range, honors skip, and refuses occu
         assert clash
     }
 }
+
+test "read lane allows Reader for another thread past pending Mail write and scopes bg_folder_changed (#246)" {
+    let s = Shell {}
+    s.dir.loaded = true
+    s.list.scope = "@inboxes"
+    s.dir.places = [
+        Place { id: "@inboxes", name: "Inbox", role: "inbox", unified: true },
+        Place { id: "@live", name: "All mail", role: "all", unified: true },
+        Place { id: "b:sent", account: "b", name: "Sent", role: "sent" },
+    ]
+    let k1 = Key { account: "a", id: "t1" }
+    let k2 = Key { account: "a", id: "t2" }
+
+    // Pending single-thread Mail write (e.g. auto mark-as-read on t1) blocks Reader(t1) and View,
+    // but lets Reader(t2) dispatch to the concurrent read-only snapshot lane.
+    s.net.flying = .Some(Req { kind: .Mail { key: k1.clone(), verb: .Read { on: true }, ticket: 0 } })
+    s.reader.open = true
+    s.reader.key = k1.clone()
+    request(mut s, .View { more: false, keep: false })
+    request(mut s, .Reader { key: k1.clone() })
+    assert wire_pop_read(mut s) is .None
+
+    s.net.queue.clear()
+    s.reader.key = k2.clone()
+    request(mut s, .View { more: false, keep: false })
+    request(mut s, .Reader { key: k2.clone() })
+    let .Some(cmd) = wire_pop_read(mut s) else { assert false; return }
+    assert cmd.contains("\"t2\"")
+    assert s.net.ro_flying is .Some(rf) && rf.kind is .Reader { .. }
+
+    // Global write (UndoMail) still blocks Reader(t2).
+    s.net.ro_flying = .None
+    s.net.queue.clear()
+    s.net.flying = .Some(Req { kind: .UndoMail { op: 1 } })
+    request(mut s, .Reader { key: k2.clone() })
+    assert wire_pop_read(mut s) is .None
+
+    // bg_folder_changed never re-requests Reader, and skips View when viewing Inbox or another account.
+    s.net.flying = .None
+    s.net.queue.clear()
+    s.list.scope = "@inboxes"
+    s.list.loaded = true
+    wire_notice(mut s, "{\"type\":\"bg_folder_changed\",\"account\":\"a\"}")
+    assert s.net.queue.len() == 1 && s.net.queue[0].kind is .Directory
+
+    s.net.queue.clear()
+    s.list.scope = "b:sent"
+    wire_notice(mut s, "{\"type\":\"bg_folder_changed\",\"account\":\"a\"}")
+    assert s.net.queue.len() == 1 && s.net.queue[0].kind is .Directory
+
+    s.net.queue.clear()
+    s.list.scope = "@live"
+    wire_notice(mut s, "{\"type\":\"bg_folder_changed\",\"account\":\"a\"}")
+    let saw_dir = false
+    let saw_view = false
+    let saw_reader = false
+    for q in s.net.queue {
+        if q.kind is .Directory { saw_dir = true }
+        if q.kind is .View { .. } { saw_view = true }
+        if q.kind is .Reader { .. } { saw_reader = true }
+    }
+    assert saw_dir && saw_view && !saw_reader
+}

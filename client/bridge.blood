@@ -814,6 +814,8 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
     }
     let active = ActivePull.None
     let last_folder_prog_ms: u64 = 0
+    let last_bg_notice_ms: u64 = 0
+    let bg_notice_pending = false
     defer active_pull_flush_close(mut db, move active)
     let parked = ParkedPulls.none()
     defer parked_pulls_close(move parked)
@@ -894,7 +896,27 @@ priv fn local_loop(path: str, demo: bool, setup: bool, auto_online: bool, initia
             }
             if step.committed {
                 svc_rev = try { post.revision(mut db)? } catch { err => if bridge_is_busy(err.kind) { svc_rev } else { fail err } }
-                if host != 0 && !emit_mail(tx, host, .Notice { frame: "{\"type\":\"refresh_required\"}" }) { break }
+                if host != 0 {
+                    if pull_folder is .Some(bg_job) && bg_job.origin == .Background {
+                        if step.done || last_bg_notice_ms == 0 || step_now >= last_bg_notice_ms + 2_000 {
+                            let frame = "{\"type\":\"bg_folder_changed\",\"account\":${std.json.encode(bg_job.account)}}"
+                            if !emit_mail(tx, host, .Notice { frame }) { break }
+                            last_bg_notice_ms = step_now
+                            bg_notice_pending = false
+                        } else {
+                            bg_notice_pending = true
+                        }
+                    } else if !emit_mail(tx, host, .Notice { frame: "{\"type\":\"refresh_required\"}" }) {
+                        break
+                    }
+                }
+            } else if step.done && bg_notice_pending && host != 0 {
+                if pull_folder is .Some(bg_job) && bg_job.origin == .Background {
+                    let frame = "{\"type\":\"bg_folder_changed\",\"account\":${std.json.encode(bg_job.account)}}"
+                    if !emit_mail(tx, host, .Notice { frame }) { break }
+                    last_bg_notice_ms = step_now
+                    bg_notice_pending = false
+                }
             }
             if host != 0 && step.folder_end is .None {
                 if pull_folder is .Some(job) && job.origin == .User && active_pull_folder_progress(active) is .Some((done, total)) {

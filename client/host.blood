@@ -367,7 +367,7 @@ fn pump(mut p: Pump, mut s: Shell, mut w: ui.Scene<Act>, tx: std.sync.Sink<Work>
                 // While a periodic mail check occupies the main worker and the read lane is busy
                 // with a snapshot, keep queued snapshot reads for `ro_tx` instead of queueing them
                 // behind `CheckIncoming` on `tx`.
-                let defer_snapshots = !blocking && p.link is .Ready && p.checking && p.read is .Flying
+                let defer_snapshots = !blocking && p.link is .Ready && p.read is .Flying
                 let .Some(json) = wire_pop_main(mut s, defer_snapshots) else {
                     if blocking && p.read is .Flying {
                         let event = try { rx.recv()? } catch { std.sync.ChannelClosed {} => return false }
