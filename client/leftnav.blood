@@ -104,6 +104,8 @@ pub struct NavRow {
     current: bool = false
     /// A folder account's own (its chevron says "folders").
     folders: bool = false
+    /// A synthetic non-selectable parent (e.g. an IMAP `\Noselect` ancestor): pressing folds it.
+    group: bool = false
 }
 
 /// The rows there are, section by section, in the order they are drawn (`leftnav_list`).
@@ -141,7 +143,14 @@ pub fn leftnav_on(s: Shell) -> bool {
 /// "More labels" unfolds.
 pub fn leftnav_nodes(s: Shell) -> u64 {
     if !leftnav_on(s) { return 0 }
-    let rows = std.num.min<u64>(s.dir.places.len(), NAV_LABELS_MAX + NAV_OTHER_ROWS + s.dir.accounts.len())
+    let cap = NAV_LABELS_MAX + NAV_OTHER_ROWS + s.dir.accounts.len()
+    let count = s.dir.places.len()
+    for p in s.dir.places {
+        if count >= cap { break }
+        if p.role != "custom" || p.delimiter.len() == 0 { continue }
+        count += lnm_group_slots(p.name, p.delimiter)
+    }
+    let rows = std.num.min<u64>(count, cap)
     NAV_NODES + rows * NAV_ROW_NODES
 }
 
@@ -537,8 +546,13 @@ fn nav_sections(mut v: ui.View<Act>, s: Shell, k: Look) {
 /// does (`Act.PlacePick`), past a message being written by way of `NavAct.Go`.
 fn nav_place(mut v: ui.View<Act>, s: Shell, k: Look, r: NavRow) {
     let cell = v.open_col_ix(r.place, ui.Box { w: .Fill, h: .Fixed(NAV_ROW), gap: 0.0 })
-    let go = if s.draft.open { Act.Nav { act: NavAct.Go { index: r.place } } } else { Act.PlacePick { index: r.place } }
-    nav_row(mut v, s, k, r, "", nav_chosen(r.current), move go)
+    if r.group {
+        let marks = if r.open { ui.EXPANDED } else { 0u8 }
+        nav_row(mut v, s, k, r, "", marks, Act.Nav { act: NavAct.Fold { id: r.id.clone() } })
+    } else {
+        let go = if s.draft.open { Act.Nav { act: NavAct.Go { index: r.place } } } else { Act.PlacePick { index: r.place } }
+        nav_row(mut v, s, k, r, "", nav_chosen(r.current), move go)
+    }
     v.end(move cell)
 }
 

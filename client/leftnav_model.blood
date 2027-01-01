@@ -142,16 +142,104 @@ fn lnm_matches_at(hay: str, at: u64, needle: str) -> bool {
     true
 }
 
-/// The nearest parent there is a place for (using the folder's hierarchy delimiter), or `n`.
-fn lnm_parent(p: Place, names: Map<str, u64>, n: u64) -> u64 {
-    let dlen = p.delimiter.len()
-    if dlen == 0 || p.name.len() <= dlen + 1 { return n }
-    let pos = p.name.len() - dlen
+const LNM_GROUP_DEPTH_MAX: u64 = 8
+
+/// Upper bound on synthetic parent rows one custom place can contribute (`leftnav_nodes`).
+pub fn lnm_group_slots(name: str, delimiter: str) -> u64 {
+    let dlen = delimiter.len()
+    if dlen == 0 || name.len() <= dlen + 1 { return 0 }
+    let slots: u64 = 0
+    let pos: u64 = 1
+    while pos + dlen < name.len() && slots < LNM_GROUP_DEPTH_MAX {
+        if lnm_matches_at(name, pos, delimiter) {
+            slots += 1
+            pos += dlen
+        } else {
+            pos += 1
+        }
+    }
+    slots
+}
+
+/// One node in the sidebar's label/folder tree: either a selectable `Place` or a synthetic
+/// non-selectable parent synthesized for a missing (`\Noselect`) IMAP ancestor (#279).
+priv struct LnmNode {
+    place: u64
+    id: str
+    account: str
+    name: str
+    delimiter: str
+    unread: u64 = 0
+    total: u64 = 0
+    group: bool = false
+}
+
+fn lnm_skip_group(prefix: str) -> bool {
+    prefix.eq_ignore_ascii_case("[Gmail]")
+        || prefix.eq_ignore_ascii_case("[Google Mail]")
+        || prefix.eq_ignore_ascii_case("INBOX")
+}
+
+/// Builds the tree's nodes in directory order, inserting a synthetic collapsible parent right
+/// before the first visible child whose ancestor prefix has no place in `s.dir.places`.
+fn lnm_build_nodes(s: Shell, labels: Vec<u64>) -> Vec<LnmNode> {
+    let real: Map<str, bool> = Map.new()
+    for p in s.dir.places {
+        if !p.unified { real.insert(lnm_key(p.account, p.name), true) }
+    }
+    let seen: Map<str, bool> = Map.new()
+    let nodes: Vec<LnmNode> = []
+    let next_key: u64 = s.dir.places.len()
+    for index in labels {
+        let p = s.dir.places[index]
+        let dlen = p.delimiter.len()
+        if dlen > 0 && p.name.len() > dlen + 1 {
+            let pos: u64 = 1
+            let prev_end: u64 = 0
+            let segs: u64 = 0
+            while pos + dlen < p.name.len() && segs < LNM_GROUP_DEPTH_MAX {
+                if lnm_matches_at(p.name, pos, p.delimiter) {
+                    if pos > prev_end {
+                        let prefix = p.name[0..pos].clone()
+                        let key = lnm_key(p.account, prefix)
+                        let gid = "@group:${key}"
+                        if prefix.trim() != "" && !lnm_skip_group(prefix) && gid.len() <= NAV_ID_MAX
+                            && !real.contains(key) && !seen.contains(key) {
+                            seen.insert(key, true)
+                            nodes.push(LnmNode {
+                                place: next_key, id: gid, account: p.account.clone(),
+                                name: prefix, delimiter: p.delimiter.clone(), group: true,
+                            })
+                            next_key += 1
+                        }
+                        segs += 1
+                    }
+                    pos += dlen
+                    prev_end = pos
+                } else {
+                    pos += 1
+                }
+            }
+        }
+        nodes.push(LnmNode {
+            place: index, id: p.id.clone(), account: p.account.clone(),
+            name: p.name.clone(), delimiter: p.delimiter.clone(),
+            unread: p.unread, total: p.total, group: false,
+        })
+    }
+    nodes
+}
+
+/// The nearest parent there is a node for (using the folder's hierarchy delimiter), or `n`.
+fn lnm_parent(node: LnmNode, names: Map<str, u64>, n: u64) -> u64 {
+    let dlen = node.delimiter.len()
+    if dlen == 0 || node.name.len() <= dlen + 1 { return n }
+    let pos = node.name.len() - dlen
     while pos > 1 {
         pos -= 1
-        if lnm_matches_at(p.name, pos, p.delimiter) {
-            let prefix = p.name[0..pos].clone()
-            let key = lnm_key(p.account, prefix)
+        if lnm_matches_at(node.name, pos, node.delimiter) {
+            let prefix = node.name[0..pos].clone()
+            let key = lnm_key(node.account, prefix)
             if names.lookup(key) is .Some(j) { return j }
         }
     }
@@ -160,25 +248,28 @@ fn lnm_parent(p: Place, names: Map<str, u64>, n: u64) -> u64 {
 
 /// The links between labels, each one's rank and favorite position, and the number at the top.
 /// `n` stands for no label, so `first[n]` is the first of the top-level labels.
-fn lnm_links(s: Shell, labels: Vec<u64>, mut parent: Vec<u64>, mut first: Vec<u64>, mut sibling: Vec<u64>, mut rank: Vec<u64>, mut pin: Vec<u64>) -> u64 {
-    let n = labels.len()
+fn lnm_links(s: Shell, nodes: Vec<LnmNode>, mut parent: Vec<u64>, mut first: Vec<u64>, mut sibling: Vec<u64>, mut rank: Vec<u64>, mut pin: Vec<u64>) -> u64 {
+    let n = nodes.len()
     let names: Map<str, u64> = Map.new()
     for i in 0..n {
-        let index = labels[i]
-        let p = s.dir.places[index]
-        names.insert(lnm_key(p.account, p.name), i)
+        let node = nodes[i]
+        names.insert(lnm_key(node.account, node.name), i)
         parent.push(n)
         first.push(n)
         sibling.push(n)
-        let pr: u64 = match lnm_favorite_pos(s, p.id) {
-            .Some(pos) => pos
-            .None => NAV_OPEN_MAX
+        let pr: u64 = if node.group {
+            NAV_OPEN_MAX
+        } else {
+            match lnm_favorite_pos(s, node.id) {
+                .Some(pos) => pos
+                .None => NAV_OPEN_MAX
+            }
         }
         pin.push(pr)
-        let r: u64 = if p.id == s.list.scope { 0 }
+        let r: u64 = if !node.group && node.id == s.list.scope { 0 }
             else if pr < NAV_OPEN_MAX { 1 + pr }
-            else if p.unread > 0 { 100 }
-            else if p.total > 0 { 200 }
+            else if node.unread > 0 { 100 }
+            else if node.total > 0 { 200 }
             else { 1000000 }
         rank.push(r)
     }
@@ -190,8 +281,7 @@ fn lnm_links(s: Shell, labels: Vec<u64>, mut parent: Vec<u64>, mut first: Vec<u6
     let pos = n
     while pos > 0 {
         pos -= 1
-        let index = labels[pos]
-        let up = lnm_parent(s.dir.places[index], names, n)
+        let up = lnm_parent(nodes[pos], names, n)
         parent[pos] = up
         sibling[pos] = first[up]
         first[up] = pos
@@ -253,38 +343,37 @@ fn lnm_kept(tops: u64, head: u64, sibling: Vec<u64>, rank: Vec<u64>, pin: Vec<u6
 }
 
 /// A label as it is read under its parent, or its whole path with room around each delimiter at the top.
-fn lnm_text(s: Shell, p: Place, labels: Vec<u64>, up: u64) -> str {
-    if up == labels.len() {
-        let name = if p.name.len() > 0 { p.name } else { p.id }
-        return if p.delimiter.len() > 0 { name.replace(p.delimiter, " / ") } else { name.clone() }
+fn lnm_text(node: LnmNode, nodes: Vec<LnmNode>, up: u64) -> str {
+    if up == nodes.len() {
+        let name = if node.name.len() > 0 { node.name } else { node.id }
+        return if node.delimiter.len() > 0 { name.replace(node.delimiter, " / ") } else { name.clone() }
     }
-    let index = labels[up]
-    let pos = s.dir.places[index].name.len() + p.delimiter.len()
-    if pos < p.name.len() {
-        let leaf = p.name[pos..p.name.len()].clone()
+    let pos = nodes[up].name.len() + node.delimiter.len()
+    if pos < node.name.len() {
+        let leaf = node.name[pos..node.name.len()].clone()
         if leaf.trim() != "" { return leaf }
     }
-    p.name.clone()
+    node.name.clone()
 }
 
 /// The rows in sight, pinned favorites first in user order, then each open label followed by
 /// all that shows under it before its next sibling.
 fn lnm_labels(s: Shell, labels: Vec<u64>, folders: Map<str, bool>, lit: bool, mut out: NavList) {
-    let n = labels.len()
+    let nodes = lnm_build_nodes(s, labels)
+    let n = nodes.len()
     let parent: Vec<u64> = []
     let first: Vec<u64> = []
     let sibling: Vec<u64> = []
     let rank: Vec<u64> = []
     let pin: Vec<u64> = []
-    let tops = lnm_links(s, labels, mut parent, mut first, mut sibling, mut rank, mut pin)
+    let tops = lnm_links(s, nodes, mut parent, mut first, mut sibling, mut rank, mut pin)
     // Two accounts can both have a folder named Projects. Distinguish them
     // at the top level, before a click changes accounts or opens the tree.
     let names: Map<str, u64> = Map.new()
     if s.dir.accounts.len() > 1 && leftnav_account(s) == "" {
         for i in 0..n {
             if parent[i] != n { continue }
-            let p = s.dir.places[labels[i]]
-            let key = std.text.ascii_lower_str(p.name)
+            let key = std.text.ascii_lower_str(nodes[i].name)
             let count = names.lookup(key) ?? 0
             names.insert(key, count + 1)
         }
@@ -326,22 +415,23 @@ fn lnm_labels(s: Shell, labels: Vec<u64>, folders: Map<str, bool>, lit: bool, mu
         let level: u64 = 0
         while at < n {
             let up = parent[at]
-            let index = labels[at]
-            let p = s.dir.places[index]
-            let folder = folders.contains(p.account)
-            let here = p.id == s.list.scope
+            let node = nodes[at]
+            let folder = folders.contains(node.account)
+            let here = !node.group && node.id == s.list.scope
             let kids = first[at] < n
             // Only the label on screen and its parents have rank zero. Its parents stay open.
-            let opened = kids && ((!here && rank[at] == 0) || expanded.contains(p.id))
+            let opened = kids && ((!here && rank[at] == 0) || expanded.contains(node.id))
             let depth: u64 = if level > 4 { 4 } else { level }
-            let label = lnm_text(s, p, labels, up)
-            if up == n && (names.lookup(std.text.ascii_lower_str(p.name)) ?? 0) > 1 {
-                let owner = pane_account_name(s, p.account)
+            let label = lnm_text(node, nodes, up)
+            if up == n && (names.lookup(std.text.ascii_lower_str(node.name)) ?? 0) > 1 {
+                let owner = pane_account_name(s, node.account)
                 label = "${label} · ${owner}"
             }
+            let glyph = if folder { "folder" } else { "tag" }
             out.labels.push(NavRow {
-                place: index, id: p.id.clone(), label, glyph: lnm_glyph(p, folder),
-                quiet: true, depth, count: p.unread, kids, open: opened, current: lit && here, folders: folder
+                place: node.place, id: node.id.clone(), label, glyph,
+                quiet: true, depth, count: node.unread, kids, open: opened,
+                current: lit && here, folders: folder, group: node.group
             })
             if opened {
                 at = first[at]

@@ -170,6 +170,71 @@ test "leftnav_list nests IMAP folders using advertised delimiter (#78)" {
     assert tabs_pin_name(Place { name: "Flat/NotChild", delimiter: "", depth: 1 }) == "Flat/NotChild"
 }
 
+test "leftnav_list groups folders under missing Noselect IMAP ancestors (#279)" {
+    let s = Shell {}
+    s.dir.loaded = true
+    s.dir.accounts.push(Account { id: "st", name: "Stalwart", address: "u@example.invalid", folders: true, imap: true })
+    s.dir.places = [
+        Place { id: "@inboxes", name: "Inbox", role: "inbox", unified: true },
+        Place { id: "st:b_in", name: "Shared Folders/billing@example.com/INBOX", account: "st", role: "custom", delimiter: "/", unread: 3, total: 10 },
+        Place { id: "st:b_dr", name: "Shared Folders/billing@example.com/Drafts", account: "st", role: "custom", delimiter: "/" },
+        Place { id: "st:b_se", name: "Shared Folders/billing@example.com/Sent Items", account: "st", role: "custom", delimiter: "/" },
+        Place { id: "st:s_in", name: "Shared Folders/sales@example.com/INBOX", account: "st", role: "custom", delimiter: "/" },
+        // Real parent listed after its child must not also get a synthetic group row.
+        Place { id: "st:p_sub", name: "Projects/2027", account: "st", role: "custom", delimiter: "/" },
+        Place { id: "st:p", name: "Projects", account: "st", role: "custom", delimiter: "/" },
+        // Hidden real parent must not be resurrected as a synthetic group.
+        Place { id: "st:h", name: "Hidden", account: "st", role: "custom", delimiter: "/" },
+        Place { id: "st:h_sub", name: "Hidden/Keep", account: "st", role: "custom", delimiter: "/" },
+    ]
+    s.prefs.folders_hidden = ["st:h"]
+    s.list.scope = "@inboxes"
+
+    // Collapsed by default: one synthetic "Shared Folders" group, plus real "Projects" and "Hidden / Keep".
+    let nav0 = leftnav_list(s)
+    assert nav0.labels.len() == 3
+    assert nav0.labels[0].label == "Shared Folders" && nav0.labels[0].group && nav0.labels[0].kids && !nav0.labels[0].open && nav0.labels[0].depth == 0
+    assert nav0.labels[1].label == "Projects" && !nav0.labels[1].group && nav0.labels[1].kids
+    assert nav0.labels[2].label == "Hidden / Keep" && !nav0.labels[2].group && nav0.labels[2].id == "st:h_sub"
+
+    // Expanding "Shared Folders" reveals both shared mailbox groups, still collapsed.
+    let root_id = nav0.labels[0].id.clone()
+    let _ = reduce(mut s, Act.Nav { act: NavAct.Fold { id: root_id } })
+    let nav1 = leftnav_list(s)
+    assert nav1.labels.len() == 5
+    assert nav1.labels[0].open
+    assert nav1.labels[1].label == "billing@example.com" && nav1.labels[1].group && nav1.labels[1].depth == 1 && !nav1.labels[1].open
+    assert nav1.labels[2].label == "sales@example.com" && nav1.labels[2].group && nav1.labels[2].depth == 1 && !nav1.labels[2].open
+
+    // Expanding "billing@example.com" reveals its three selectable leaf folders.
+    let bill_id = nav1.labels[1].id.clone()
+    let _ = reduce(mut s, Act.Nav { act: NavAct.Fold { id: bill_id } })
+    let nav2 = leftnav_list(s)
+    assert nav2.labels.len() == 8
+    assert nav2.labels[2].label == "INBOX" && !nav2.labels[2].group && nav2.labels[2].depth == 2 && nav2.labels[2].place == 1 && nav2.labels[2].count == 3
+    assert nav2.labels[3].label == "Drafts" && !nav2.labels[3].group && nav2.labels[3].depth == 2 && nav2.labels[3].place == 2
+    assert nav2.labels[4].label == "Sent Items" && !nav2.labels[4].group && nav2.labels[4].depth == 2 && nav2.labels[4].place == 3
+
+    // Selecting a nested shared folder auto-opens its synthetic ancestors even with sidebar_open empty.
+    s.prefs.sidebar_open.clear()
+    s.list.scope = "st:s_in"
+    let nav3 = leftnav_list(s)
+    assert nav3.labels[0].label == "Shared Folders" && nav3.labels[0].open && !nav3.labels[0].current
+    assert nav3.labels[1].label == "billing@example.com" && !nav3.labels[1].open
+    assert nav3.labels[2].label == "sales@example.com" && nav3.labels[2].open && !nav3.labels[2].current
+    assert nav3.labels[3].label == "INBOX" && nav3.labels[3].id == "st:s_in" && nav3.labels[3].current && nav3.labels[3].depth == 2
+
+    // Headless render with sidebar enabled and synthetic groups stays within node reserve.
+    let app = TmApp {}
+    app.s = s
+    app.s.vw = 1100.0
+    app.s.vh = 700.0
+    app.s.prefs.sidebar = true
+    assert leftnav_nodes(app.s) >= NAV_NODES + (app.s.dir.places.len() + 3) * NAV_ROW_NODES
+    let sc = tm_render(app)
+    assert tm_has_text(sc, "Shared Folders") && tm_has_text(sc, "sales@example.com") && tm_has_text(sc, "INBOX")
+}
+
 
 test "parse_cgroup_pids_max distinguishes unlimited max from finite limits" {
     assert parse_cgroup_pids_max("max\n") is .None
