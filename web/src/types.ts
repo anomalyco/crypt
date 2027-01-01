@@ -407,6 +407,8 @@ export interface ComposeState {
   status: string
   error: string
   returnTo: "list" | "reader"
+  isNew: boolean
+  sourceEntry: string | null
 }
 
 export interface ReaderState {

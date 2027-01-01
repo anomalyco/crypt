@@ -1034,7 +1034,11 @@ function isLoggedIn(): boolean {
   return state.screen !== "login"
 }
 
-function openDraftInCompose(draft: DraftData, returnTo: "list" | "reader"): void {
+function openDraftInCompose(
+  draft: DraftData,
+  returnTo: "list" | "reader",
+  opts: { isNew: boolean; sourceEntry?: string | null },
+): void {
   pendingDraftOpenKey = null
   state.compose = {
     draft,
@@ -1054,6 +1058,8 @@ function openDraftInCompose(draft: DraftData, returnTo: "list" | "reader"): void
     status: "Saved",
     error: "",
     returnTo,
+    isNew: opts.isNew,
+    sourceEntry: opts.sourceEntry ?? null,
   }
   state.screen = "compose"
   state.foldersOpen = false
@@ -1130,6 +1136,8 @@ async function closeComposeFlow(): Promise<boolean> {
     autosaveTimer = null
   }
   const empty =
+    c.isNew &&
+    !c.choseFrom &&
     !c.toText.trim() &&
     !c.ccText.trim() &&
     !c.bccText.trim() &&
@@ -1314,11 +1322,17 @@ const actions: Actions = {
   },
 
   async openDraftRow(row: DraftRowData) {
-    if (state.screen === "compose" && state.compose?.draft.id === row.id) {
+    const alreadyOpen =
+      state.screen === "compose" &&
+      !!state.compose &&
+      (row.local
+        ? state.compose.draft.id === row.id
+        : state.compose.draft.account === row.account && state.compose.sourceEntry === row.id)
+    if (alreadyOpen) {
       cancelDraftOpen()
       return
     }
-    const intentKey = `get:${row.account}:${row.id}`
+    const intentKey = `${row.local ? "get" : "continue"}:${row.account}:${row.id}`
     if (pendingDraftOpenKey === intentKey) return
     const seq = ++draftOpenSeq
     pendingDraftOpenKey = intentKey
@@ -1328,9 +1342,17 @@ const actions: Actions = {
         if (!(await closeComposeFlow())) return
         if (!isDraftOpenCurrent(seq)) return
       }
-      const ans = await cmd<{ Draft: DraftData }>({ GetDraft: row.id })
-      if (!isDraftOpenCurrent(seq)) return
-      if (ans?.Draft) openDraftInCompose(ans.Draft, "list")
+      const ans = row.local
+        ? await cmd<{ Draft: DraftData }>({ GetDraft: row.id })
+        : await cmd<{ Draft: DraftData }>({ ContinueDraft: { account: row.account, entry: row.id } })
+      if (!isDraftOpenCurrent(seq)) {
+        if (!row.local && ans?.Draft && isLoggedIn()) void loadDraftRows()
+        return
+      }
+      if (ans?.Draft) {
+        openDraftInCompose(ans.Draft, "list", { isNew: false, sourceEntry: row.local ? null : row.id })
+        if (!row.local) void loadDraftRows()
+      }
     } catch (err) {
       if (seq === draftOpenSeq && !(err instanceof AuthError)) {
         handleError(err, "Couldn't open draft.")
@@ -1676,7 +1698,7 @@ const actions: Actions = {
         if (ans?.Draft && isLoggedIn()) void loadDraftRows()
         return
       }
-      if (ans?.Draft) openDraftInCompose(ans.Draft, returnTo)
+      if (ans?.Draft) openDraftInCompose(ans.Draft, returnTo, { isNew: true })
     } catch (err) {
       if (seq === draftOpenSeq && !(err instanceof AuthError)) {
         handleError(err, "Couldn't start draft.")
