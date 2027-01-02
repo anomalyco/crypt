@@ -824,7 +824,8 @@ async function refreshReader(key: ConvKey, opts: { resetHistory?: boolean } = {}
 
 async function ensureMessageBody(key: ConvKey, messageId: string): Promise<void> {
   const r = state.reader
-  if (!r?.page) return
+  const seq = readerSeq
+  if (!r?.page || !isSameReader(key, seq)) return
   const msg = r.page.messages.find((m) => m.header.id === messageId)
   if (!msg) return
   const hasHtml =
@@ -835,11 +836,12 @@ async function ensureMessageBody(key: ConvKey, messageId: string): Promise<void>
     r.loadingBodies.add(messageId)
     try {
       await cmd({ Hydrate: { key, message: messageId } })
-      await refreshReader(key)
+      if (state.reader === r && isSameReader(key, seq)) await refreshReader(key)
     } catch {
       // ignore
     } finally {
-      state.reader?.loadingBodies.delete(messageId)
+      r.loadingBodies.delete(messageId)
+      if (state.reader === r && isSameReader(key, seq) && state.screen === "reader") render(true)
     }
     return
   }
@@ -847,17 +849,17 @@ async function ensureMessageBody(key: ConvKey, messageId: string): Promise<void>
   if (hasHtml && !r.bodies.has(messageId) && !r.loadingBodies.has(messageId)) {
     r.loadingBodies.add(messageId)
     try {
-      const ans = await cmd<{ RichBody: RichBodyData }>({
+      const ans = await cmd<{ RichBody: RichBodyData | null }>({
         RichBody: { key, message: messageId },
       })
-      if (isSameReader(key) && state.reader && ans?.RichBody?.html) {
-        state.reader.bodies.set(messageId, ans.RichBody.html)
-        render(true)
+      if (state.reader === r && isSameReader(key, seq) && ans?.RichBody?.html) {
+        r.bodies.set(messageId, ans.RichBody.html)
       }
     } catch {
       // Fall back to plain text
     } finally {
-      state.reader?.loadingBodies.delete(messageId)
+      r.loadingBodies.delete(messageId)
+      if (state.reader === r && isSameReader(key, seq) && state.screen === "reader") render(true)
     }
   }
 }
