@@ -97,6 +97,34 @@ priv fn ct_clean_email(raw: str) -> str fails { Fault } {
 }
 
 /// Upsert one contact. Returns `(id, was_updated)`.
+/// Matches an existing contact by normalized phone only when exactly one row holds that number
+/// and its identity does not conflict with the incoming record (#336).
+priv fn ct_match_by_phone(mut db: sqlite.Db, phone_norm: str, clean_name: str, clean_email: str,
+                          clean_org: str, clean_source: str, clean_uid: str) -> str
+    needs { sqlite.SqliteSys } fails { sqlite.SqliteError } {
+    let st = db.prepare("SELECT id, name, email, org, source, uid FROM contacts WHERE phone_norm=?1 LIMIT 2")?
+    defer { let _ = try st.close() }
+    st.bind_text(1, phone_norm)?
+    if !st.step()? { return "" }
+    let row_id = st.text(0)?
+    let row_name = st.text(1)?
+    let row_email = st.text(2)?
+    let row_org = st.text(3)?
+    let row_source = st.text(4)?
+    let row_uid = st.text(5)?
+    if st.step()? { return "" }
+    if clean_uid.len() > 0 && row_source == clean_source && row_uid.len() > 0 && row_uid != row_id && row_uid != clean_uid {
+        return ""
+    }
+    if clean_email.len() > 0 && row_email.len() > 0 && row_email != clean_email { return "" }
+    if clean_name.len() > 0 && row_name.len() > 0 && lower(row_name) != lower(clean_name) { return "" }
+    if clean_name.len() == 0 && row_name.len() == 0 && clean_email.len() == 0 && row_email.len() == 0
+        && clean_org.len() > 0 && row_org.len() > 0 && lower(row_org) != lower(clean_org) {
+        return ""
+    }
+    row_id
+}
+
 pub fn ct_upsert_row(mut db: sqlite.Db, explicit_id: str, name: str, email: str, phone: str,
                      org: str, note: str, source: str, uid: str, etag: str, href: str, now_ms: u64) -> (str, bool)
     needs { sqlite.SqliteSys } fails { sqlite.SqliteError, Fault } {
@@ -137,10 +165,7 @@ pub fn ct_upsert_row(mut db: sqlite.Db, explicit_id: str, name: str, email: str,
         }
     }
     if match_id.len() == 0 && phone_norm.len() > 0 {
-        if find_text(mut db, "SELECT id FROM contacts WHERE phone_norm=?1 LIMIT 1",
-            [.Text(phone_norm.clone())])? is .Some(found) {
-            match_id = found
-        }
+        match_id = ct_match_by_phone(mut db, phone_norm, clean_name, clean_email, clean_org, clean_source, clean_uid)?
     }
 
     let new_id = ""

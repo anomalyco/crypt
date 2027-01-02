@@ -306,3 +306,51 @@ test "RFC 8058 one-click unsubscribe checks topmost trusted Authentication-Resul
         assert done.how == "one_click"
     }
 }
+
+test "contacts phone fallback merges only unambiguous, identity-consistent rows (#336)" {
+    provide { sqlite.SqliteSys } {
+        let db = sqlite.Db.open_memory()?
+        defer { sqlite.Db.close(move db) ?? () }
+        init(mut db)?
+        init_contacts(mut db)?
+
+        // 1. Phone-only record can be enriched with name, email, and org.
+        let (p1, u1) = ct_upsert_row(mut db, "", "", "", "+1 (555) 000-1111", "", "", "local", "", "", "", LOGIC_NOW)?
+        assert !u1
+        let (p2, u2) = ct_upsert_row(mut db, "", "Alice", "alice@example.invalid", "+15550001111", "Acme", "", "local", "", "", "", LOGIC_NOW + 1)?
+        assert u2 && p2 == p1
+        assert (find_text(mut db, "SELECT name FROM contacts WHERE id=?1", [.Text(p1.clone())])? ?? "") == "Alice"
+        assert (find_text(mut db, "SELECT email FROM contacts WHERE id=?1", [.Text(p1.clone())])? ?? "") == "alice@example.invalid"
+
+        // 2. Different name sharing the same household/office phone stays separate.
+        let (b1, bu1) = ct_upsert_row(mut db, "", "Bob", "bob@example.invalid", "+15550001111", "Acme", "", "local", "", "", "", LOGIC_NOW + 2)?
+        assert !bu1 && b1 != p1
+
+        // 3. Once a phone is shared by 2+ contacts, a phone-only import does not guess either one.
+        let (x1, xu1) = ct_upsert_row(mut db, "", "", "", "+15550001111", "", "front desk", "local", "", "", "", LOGIC_NOW + 3)?
+        assert !xu1 && x1 != p1 && x1 != b1
+
+        // 4. Same name + shared phone + different email stays separate.
+        let (c1, cu1) = ct_upsert_row(mut db, "", "Sam", "sam1@example.invalid", "+15550002222", "", "", "local", "", "", "", LOGIC_NOW + 4)?
+        let (c2, cu2) = ct_upsert_row(mut db, "", "Sam", "sam2@example.invalid", "+15550002222", "", "", "local", "", "", "", LOGIC_NOW + 5)?
+        assert !cu1 && !cu2 && c1 != c2
+
+        // 5. Same name + shared phone + different explicit UIDs from the same source stay separate.
+        let (d1, du1) = ct_upsert_row(mut db, "", "Pat", "", "+15550003333", "", "", "vcf", "uid-1", "", "", LOGIC_NOW + 6)?
+        let (d2, du2) = ct_upsert_row(mut db, "", "Pat", "", "+15550003333", "", "", "vcf", "uid-2", "", "", LOGIC_NOW + 7)?
+        assert !du1 && !du2 && d1 != d2
+
+        // 6. Explicit ID, (source, uid), and email matching still update even on a shared phone.
+        let (d1b, du1b) = ct_upsert_row(mut db, "", "Pat Updated", "", "+15550003333", "", "", "vcf", "uid-1", "", "", LOGIC_NOW + 8)?
+        assert du1b && d1b == d1
+        let (b1b, bu1b) = ct_upsert_row(mut db, "", "Bob", "bob@example.invalid", "+15550001111", "Acme 2", "", "local", "", "", "", LOGIC_NOW + 9)?
+        assert bu1b && b1b == b1
+        let (p1b, pu1b) = ct_upsert_row(mut db, p1.clone(), "Alice R.", "alice@example.invalid", "+15550001111", "Acme", "", "local", "", "", "", LOGIC_NOW + 10)?
+        assert pu1b && p1b == p1
+
+        // 7. Two name-less, email-less contacts with different orgs sharing a phone stay separate.
+        let (o1, ou1) = ct_upsert_row(mut db, "", "", "", "+15550004444", "Org One", "", "local", "", "", "", LOGIC_NOW + 11)?
+        let (o2, ou2) = ct_upsert_row(mut db, "", "", "", "+15550004444", "Org Two", "", "local", "", "", "", LOGIC_NOW + 12)?
+        assert !ou1 && !ou2 && o1 != o2
+    }
+}
